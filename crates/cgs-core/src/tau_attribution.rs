@@ -149,7 +149,7 @@ pub fn attribute_tau_with_profiles(
         let s_kpc_opt = cell.s_kpc.is_finite().then_some(cell.s_kpc);
         let mut sum = 0.0_f64;
         for (idx, &w) in t_cell[..n].iter().enumerate() {
-            if w != 0.0 {
+            if w.is_finite() && w > 0.0 {
                 tau[idx] += w;
                 w_t[idx] += w * log_t;
                 if let Some(lnh) = log_nh_opt {
@@ -243,18 +243,30 @@ pub fn attribute_tau_with_profiles(
         cells.truncate(MAX_ATTRIBUTED_CELLS);
     }
     cells.sort_unstable_by(cmp_desc);
-    if tau_total > 0.0 {
+    if tau_total.is_finite() && tau_total > 0.0 {
         let inv_tot = 1.0 / tau_total;
         for c in &mut cells {
-            c.fraction = c.tau_sum * inv_tot;
+            let frac = c.tau_sum * inv_tot;
+            c.fraction = if frac.is_finite() { frac } else { 0.0 };
         }
     }
 
     if cell_profiles && !cells.is_empty() {
         // Key on (cell, path) so a cell the ray enters twice (periodic wrap) keeps one profile per entry.
-        let key = |idx: usize, s: f64| (idx, if s.is_finite() { s.to_bits() } else { 0.0_f64.to_bits() });
-        let slot: std::collections::HashMap<(usize, u64), usize> =
-            cells.iter().enumerate().map(|(i, c)| (key(c.cell_index, c.s_kpc), i)).collect();
+        // Normalize -0.0 to +0.0 so a corrupt non-finite s_kpc mapped to 0.0 matches consistently.
+        let key = |idx: usize, s: f64| {
+            let bits = if s.is_finite() && s != 0.0 {
+                s.to_bits()
+            } else {
+                0.0_f64.to_bits()
+            };
+            (idx, bits)
+        };
+        let slot: std::collections::HashMap<(usize, u64), usize> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (key(c.cell_index, c.s_kpc), i))
+            .collect();
         for cell in samples {
             if let Some(&i) = slot.get(&key(cell.cell_index, cell.s_kpc)) {
                 if eval.eval_cell_into(cell, &mut t_cell) {
@@ -262,8 +274,10 @@ pub fn attribute_tau_with_profiles(
                     if p.is_empty() {
                         p.resize(n, 0.0);
                     }
-                    for (a, b) in p.iter_mut().zip(&t_cell[..n]) {
-                        *a += b;
+                    for (a, &b) in p.iter_mut().zip(&t_cell[..n]) {
+                        if b.is_finite() && b > 0.0 {
+                            *a += b;
+                        }
                     }
                 }
             }
@@ -704,5 +718,71 @@ mod tests {
             let sum: f64 = c.profile.iter().sum();
             assert!((sum - c.tau_sum).abs() <= 1e-9 * c.tau_sum.max(1e-30));
         }
+    }
+
+    #[test]
+    fn edge_cases_empty_single_zero_temp_saturated_and_overflow_cells_stay_finite() {
+        let ion = IonId::HI;
+        let cfg = SynthesisConfig::default();
+
+        // 1. Single-cell zero-density and zero-velocity window (v_lo == v_hi)
+        let zero_cell = slab(ion, 0, 0.0, 0.0, 1.0e4, 1e-3, 0.0);
+        let a_zero = attribute_tau(ion, &[zero_cell], &cfg, -200.0, 200.0);
+        assert_eq!(a_zero.tau_total, 0.0);
+        assert_eq!(a_zero.num_contributing, 0);
+        assert!(a_zero.cells.is_empty());
+        assert!(a_zero.log_t.iter().all(Option::is_none));
+        assert!(a_zero.mean_log_t.is_none());
+
+        // Degenerate zero-width velocity window hitting at most one pixel
+        let one_cell = slab(ion, 1, 0.0, 0.0, 1.0e4, 1e-3, 1.0e-8);
+        let a_pt = attribute_tau(ion, &[one_cell.clone()], &cfg, 0.0, 0.0);
+        assert!(a_pt.velocity_kms.len() <= 1);
+        assert!(a_pt.tau_total.is_finite() && a_pt.tau.iter().all(|v| v.is_finite()));
+
+        // 2. Non-positive temp_k, nh_cm3, z_zsun and -0.0 s_kpc with profiles enabled
+        let mut edge_cell = slab(ion, 5, -0.0, 0.0, 0.0, -1.0, 3.0e-9);
+        edge_cell.z_zsun = -0.5;
+        let a_edge = attribute_tau_with_profiles(ion, &[edge_cell], &cfg, -200.0, 200.0, true);
+        assert_eq!(a_edge.cells.len(), 1);
+        assert!(a_edge.tau_total.is_finite() && a_edge.tau_total > 0.0);
+        assert!(a_edge.cells[0].log_t.is_finite());
+        assert!(a_edge.cells[0].log_nh.is_finite());
+        assert!(a_edge.cells[0].log_z.is_finite());
+        assert!(a_edge.cells[0].s_kpc.is_finite());
+        assert_eq!(a_edge.cells[0].profile.len(), a_edge.velocity_kms.len());
+        assert!(a_edge.cells[0].profile.iter().all(|v| v.is_finite()));
+
+        // 3. Heavily saturated column + overflowing n_ion*dl_kpc cell stay completely finite
+        let sat = slab(ion, 2, 10.0, 0.0, 1.0e4, 1.0, 1.0e-2);
+        let mut overflow = slab(ion, 3, 20.0, 0.0, 1.0e4, 1.0, 1.0e295);
+        overflow.dl_kpc = 10.0;
+        let a_sat = attribute_tau_with_profiles(ion, &[sat, overflow], &cfg, -600.0, 600.0, true);
+        assert!(a_sat.tau_total.is_finite() && a_sat.tau_total > 100.0);
+        assert!(a_sat.tau.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert_eq!(a_sat.num_contributing, 1);
+        assert_eq!(a_sat.cells[0].cell_index, 2);
+        assert!((a_sat.cells[0].fraction - 1.0).abs() < 1e-12);
+        assert!(a_sat.mean_log_t.is_some_and(f64::is_finite));
+        assert!(a_sat.cells[0].profile.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // 4. All-NaN cell metadata and densities produce clean empty attribution
+        let mut nan_cell = slab(ion, 9, f64::NAN, f64::NAN, f64::NAN, f64::NAN, f64::NAN);
+        nan_cell.dl_kpc = f64::NAN;
+        nan_cell.z_zsun = f64::NAN;
+        let a_nan = attribute_tau(ion, &[nan_cell], &cfg, -600.0, 600.0);
+        assert_eq!(a_nan.tau_total, 0.0);
+        assert_eq!(a_nan.num_contributing, 0);
+        assert!(a_nan.cells.is_empty());
+        assert!(a_nan.tau.iter().all(|&v| v == 0.0));
+
+        // 5. Degenerate cfg.num_pixels = 0 or 1 stays finite (sanitized by SynthesisConfig)
+        let cfg_small = SynthesisConfig {
+            num_pixels: 1,
+            ..SynthesisConfig::default()
+        };
+        let a_small = attribute_tau(ion, &[one_cell], &cfg_small, -600.0, 600.0);
+        assert!(a_small.tau_total.is_finite());
+        assert!(a_small.tau.iter().all(|v| v.is_finite()));
     }
 }
