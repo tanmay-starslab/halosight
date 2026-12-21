@@ -219,11 +219,17 @@ const KNOWN_MACRO_STEP_TYPES: ReadonlySet<string> = new Set<MacroStepKind['type'
   'generate_bibtex',
 ]);
 
-const FORBIDDEN_PARAM_KEYS: ReadonlySet<string> = new Set([
+const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   '__proto__',
   'constructor',
   'prototype',
+  '__defineGetter__',
+  '__defineSetter__',
+  '__lookupGetter__',
+  '__lookupSetter__',
 ]);
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 
 const VALID_MACRO_PARAM_KINDS: ReadonlySet<MacroParamKind> = new Set([
   'string',
@@ -233,7 +239,29 @@ const VALID_MACRO_PARAM_KINDS: ReadonlySet<MacroParamKind> = new Set([
 ]);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function emptyParamOverrides(): Record<string, MacroParam> {
+  return Object.create(null) as Record<string, MacroParam>;
+}
+
+function nextSeqFromSteps(steps: readonly MacroStep[]): number {
+  let maxNum = steps.length;
+  for (const step of steps) {
+    const match = /^step-(\d+)(?:-|$)/.exec(step.id);
+    if (match) {
+      const n = Number.parseInt(match[1], 10);
+      if (Number.isSafeInteger(n) && n > maxNum && n < 1_000_000_000) {
+        maxNum = n;
+      }
+    }
+  }
+  return maxNum + 1;
 }
 
 function isFiniteNum(value: unknown): value is number {
@@ -674,6 +702,7 @@ function validateMacroStep(
   if (!isPlainObject(raw)) {
     return { ok: false, error: `Malformed step at index ${idx}: expected a plain object` };
   }
+  let explicitId: string | null = null;
   if (raw.id !== undefined && raw.id !== null) {
     if (typeof raw.id !== 'string' || !raw.id.trim()) {
       return { ok: false, error: `Malformed step at index ${idx}: "id" must be a non-empty string` };
@@ -681,6 +710,14 @@ function validateMacroStep(
     if (raw.id.length > MAX_STEP_ID_CHARS) {
       return { ok: false, error: `Malformed step at index ${idx}: "id" exceeds ${MAX_STEP_ID_CHARS} characters` };
     }
+    const trimmedId = raw.id.trim();
+    if (FORBIDDEN_KEYS.has(trimmedId)) {
+      return { ok: false, error: `Malformed step at index ${idx}: reserved step id "${trimmedId}"` };
+    }
+    if (CONTROL_CHAR_RE.test(raw.id)) {
+      return { ok: false, error: `Malformed step at index ${idx}: "id" contains control characters` };
+    }
+    explicitId = trimmedId;
   }
   if (raw.label !== undefined && raw.label !== null) {
     if (typeof raw.label !== 'string' || !raw.label.trim()) {
@@ -704,7 +741,6 @@ function validateMacroStep(
   if (!kindRes.ok) {
     return { ok: false, error: `Malformed step at index ${idx}: ${kindRes.error}` };
   }
-  const explicitId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : null;
   return {
     ok: true,
     hasExplicitId: explicitId !== null,
@@ -751,8 +787,11 @@ function validateMacroParamEntry(
     return { ok: false, error: `Malformed param at index ${idx}: missing or invalid "name"` };
   }
   const name = raw.name.trim();
-  if (FORBIDDEN_PARAM_KEYS.has(name)) {
+  if (FORBIDDEN_KEYS.has(name)) {
     return { ok: true, value: null };
+  }
+  if (CONTROL_CHAR_RE.test(raw.name)) {
+    return { ok: false, error: `Malformed param at index ${idx}: "name" contains control characters` };
   }
   if (
     raw.kind !== undefined &&
@@ -782,10 +821,20 @@ function validateMacroParamEntry(
     if (!isFiniteNum(raw.value)) {
       return { ok: false, error: `Malformed param "${name}": expected finite ${kind} value` };
     }
-    value = kind === 'integer' ? Math.round(raw.value) : raw.value;
+    const normalized = kind === 'integer' ? Math.round(raw.value) : raw.value;
+    value = normalized === 0 ? 0 : normalized;
   } else {
-    if (raw.value !== undefined && raw.value !== null && typeof raw.value !== 'string' && typeof raw.value !== 'number' && typeof raw.value !== 'boolean') {
+    if (
+      raw.value !== undefined &&
+      raw.value !== null &&
+      typeof raw.value !== 'string' &&
+      typeof raw.value !== 'number' &&
+      typeof raw.value !== 'boolean'
+    ) {
       return { ok: false, error: `Malformed param "${name}": expected string value` };
+    }
+    if (typeof raw.value === 'number' && !Number.isFinite(raw.value)) {
+      return { ok: false, error: `Malformed param "${name}": expected finite numeric value` };
     }
     const strVal = typeof raw.value === 'string' ? raw.value : String(raw.value ?? '');
     if (strVal.length > MAX_DESCRIPTION_CHARS) {
@@ -801,8 +850,9 @@ function validateMacroParamEntry(
       label: isNonEmptyString(raw.label) ? raw.label.trim().slice(0, MAX_TITLE_CHARS) : name,
       kind,
       value,
-      unit: typeof raw.unit === 'string' ? raw.unit : null,
-      description: typeof raw.description === 'string' ? raw.description : '',
+      unit: typeof raw.unit === 'string' ? raw.unit.slice(0, MAX_STEP_ID_CHARS) : null,
+      description:
+        typeof raw.description === 'string' ? raw.description.slice(0, MAX_DESCRIPTION_CHARS) : '',
     },
   };
 }
@@ -815,7 +865,7 @@ function sanitizeMacroParam(raw: unknown): MacroParam | null {
 function validateParamOverrides(
   raw: unknown,
 ): { ok: true; value: Record<string, MacroParam> } | { ok: false; error: string } {
-  const overrides: Record<string, MacroParam> = Object.create(null);
+  const overrides = emptyParamOverrides();
   if (raw === undefined || raw === null) {
     return { ok: true, value: overrides };
   }
@@ -824,7 +874,7 @@ function validateParamOverrides(
     entries = raw;
   } else if (isPlainObject(raw)) {
     entries = Object.entries(raw)
-      .filter(([k]) => !FORBIDDEN_PARAM_KEYS.has(k))
+      .filter(([k]) => !FORBIDDEN_KEYS.has(k))
       .map(([, v]) => v);
   } else {
     return { ok: false, error: 'Invalid "params" field: expected an array or object' };
@@ -847,22 +897,37 @@ function validateParamOverrides(
   return { ok: true, value: overrides };
 }
 
-function sanitizeParamOverrides(raw: unknown): Record<string, MacroParam> {
-  const overrides: Record<string, MacroParam> = Object.create(null);
-  const entries: unknown[] = Array.isArray(raw)
-    ? raw
-    : isPlainObject(raw)
-      ? Object.entries(raw)
-          .filter(([k]) => !FORBIDDEN_PARAM_KEYS.has(k))
-          .map(([, v]) => v)
-      : [];
-  for (const item of entries.slice(0, MAX_MACRO_PARAMS)) {
-    const clean = sanitizeMacroParam(item);
-    if (clean) {
-      overrides[clean.name] = clean;
+function sanitizeParamOverridesWithStatus(
+  raw: unknown,
+): { value: Record<string, MacroParam>; didRepair: boolean } {
+  const overrides = emptyParamOverrides();
+  let didRepair = false;
+  let entries: unknown[];
+  if (Array.isArray(raw)) {
+    entries = raw;
+  } else if (isPlainObject(raw)) {
+    const allEntries = Object.entries(raw);
+    const safeEntries = allEntries.filter(([k]) => !FORBIDDEN_KEYS.has(k));
+    if (safeEntries.length !== allEntries.length) {
+      didRepair = true;
     }
+    entries = safeEntries.map(([, v]) => v);
+  } else {
+    return { value: overrides, didRepair: true };
   }
-  return overrides;
+  if (entries.length > MAX_MACRO_PARAMS) {
+    didRepair = true;
+  }
+  const limit = Math.min(entries.length, MAX_MACRO_PARAMS);
+  for (let idx = 0; idx < limit; idx++) {
+    const checked = validateMacroParamEntry(entries[idx], idx);
+    if (!checked.ok || !checked.value) {
+      didRepair = true;
+      continue;
+    }
+    overrides[checked.value.name] = checked.value;
+  }
+  return { value: overrides, didRepair };
 }
 
 function defaultServerUrl(): string {
@@ -1087,7 +1152,7 @@ export class MacroStore {
       description: 'Reproducible multi-ion CGM/ICM pipeline recorded from HaloSight.',
       activeObjectSummary: 'TNG50-1 #472 (CGM)',
       steps: [],
-      paramOverrides: {},
+      paramOverrides: emptyParamOverrides(),
       replayingStepId: null,
       lastSha256: null,
     };
@@ -1099,32 +1164,68 @@ export class MacroStore {
   }
 
   subscribe(listener: MacroListener): () => void {
+    if (typeof listener !== 'function') {
+      return () => {};
+    }
     this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
   }
 
-  private emit(): void {
-    this.persistToSession();
+  dispose(): void {
+    this.listeners.clear();
+  }
+
+  private emit(persist = true): void {
+    if (persist) {
+      this.persistToSession();
+    }
     for (const listener of Array.from(this.listeners)) {
       if (this.listeners.has(listener)) {
-        listener(this.state);
+        try {
+          listener(this.state);
+        } catch (err) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[MacroStore] Subscriber threw:', err);
+          }
+        }
       }
+    }
+  }
+
+  private removeCorruptSession(): void {
+    try {
+      if (typeof sessionStorage !== 'undefined' && typeof sessionStorage.removeItem === 'function') {
+        sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage cleanup errors in restricted environments
     }
   }
 
   private persistToSession(): boolean {
     try {
-      if (typeof sessionStorage === 'undefined') return true;
-      sessionStorage.setItem(
-        SESSION_STORAGE_KEY,
-        JSON.stringify({
-          title: this.state.title,
-          description: this.state.description,
-          activeObjectSummary: this.state.activeObjectSummary,
-          steps: this.state.steps,
-          paramOverrides: this.state.paramOverrides,
-        }),
-      );
+      if (typeof sessionStorage === 'undefined' || sessionStorage === null) return true;
+      const serialized = JSON.stringify({
+        title: this.state.title,
+        description: this.state.description,
+        activeObjectSummary: this.state.activeObjectSummary,
+        steps: this.state.steps,
+        paramOverrides: this.state.paramOverrides,
+      });
+      if (
+        serialized.length > MAX_MACRO_BUNDLE_BYTES ||
+        utf8ByteLength(serialized) > MAX_MACRO_BUNDLE_BYTES
+      ) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn(
+            `[MacroStore] Macro session exceeds maximum allowed (${MAX_MACRO_BUNDLE_BYTES} bytes); skipping persistence`,
+          );
+        }
+        return false;
+      }
+      sessionStorage.setItem(SESSION_STORAGE_KEY, serialized);
       return true;
     } catch (err) {
       if (typeof console !== 'undefined' && typeof console.warn === 'function') {
@@ -1136,51 +1237,87 @@ export class MacroStore {
 
   private restoreFromSession(): void {
     try {
-      if (typeof sessionStorage === 'undefined') return;
+      if (typeof sessionStorage === 'undefined' || sessionStorage === null) return;
       const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
+      if (raw === null) return;
       if (
-        !raw ||
+        !raw.trim() ||
         raw.length > MAX_MACRO_BUNDLE_BYTES ||
         utf8ByteLength(raw) > MAX_MACRO_BUNDLE_BYTES
       ) {
+        this.removeCorruptSession();
         return;
       }
       const parsed = JSON.parse(raw) as Partial<MacroStoreState> | null;
-      if (!isPlainObject(parsed)) return;
+      if (!isPlainObject(parsed)) {
+        this.removeCorruptSession();
+        return;
+      }
+      let didRepair = Object.keys(parsed).some((key) => FORBIDDEN_KEYS.has(key));
       if (typeof parsed.title === 'string' && parsed.title.trim()) {
-        this.state.title = parsed.title;
+        const cleanTitle = parsed.title.trim().slice(0, MAX_TITLE_CHARS);
+        if (cleanTitle !== parsed.title) didRepair = true;
+        this.state.title = cleanTitle;
+      } else if (parsed.title !== undefined) {
+        didRepair = true;
       }
       if (typeof parsed.description === 'string') {
-        this.state.description = parsed.description;
+        const cleanDesc = parsed.description.slice(0, MAX_DESCRIPTION_CHARS);
+        if (cleanDesc !== parsed.description) didRepair = true;
+        this.state.description = cleanDesc;
+      } else if (parsed.description !== undefined) {
+        didRepair = true;
       }
       if (typeof parsed.activeObjectSummary === 'string' && parsed.activeObjectSummary.trim()) {
-        this.state.activeObjectSummary = parsed.activeObjectSummary;
+        const cleanSummary = parsed.activeObjectSummary.trim().slice(0, MAX_TITLE_CHARS);
+        if (cleanSummary !== parsed.activeObjectSummary) didRepair = true;
+        this.state.activeObjectSummary = cleanSummary;
+      } else if (parsed.activeObjectSummary !== undefined) {
+        didRepair = true;
       }
       if (Array.isArray(parsed.steps)) {
         const drafts: Array<{ step: MacroStep; hasExplicitId: boolean }> = [];
         const usedIds = new Set<string>();
-        const limit = Math.min(parsed.steps.length, MAX_STEPS);
-        for (let idx = 0; idx < limit; idx++) {
+        const scanLimit = Math.min(parsed.steps.length, MAX_STEPS * 2);
+        if (parsed.steps.length > MAX_STEPS) {
+          didRepair = true;
+        }
+        let idx = 0;
+        for (; idx < scanLimit && drafts.length < MAX_STEPS; idx++) {
           const validated = validateMacroStep(parsed.steps[idx], idx);
-          if (!validated.ok) continue;
+          if (!validated.ok) {
+            didRepair = true;
+            continue;
+          }
           let hasExplicitId = validated.hasExplicitId;
           if (hasExplicitId) {
             if (usedIds.has(validated.value.id)) {
               hasExplicitId = false;
+              didRepair = true;
             } else {
               usedIds.add(validated.value.id);
             }
           }
           drafts.push({ step: validated.value, hasExplicitId });
         }
+        if (idx < parsed.steps.length) {
+          didRepair = true;
+        }
         this.state.steps = finalizeValidatedSteps(drafts, usedIds);
-        this.seq = this.state.steps.length + 1;
+        this.seq = nextSeqFromSteps(this.state.steps);
+      } else if (parsed.steps !== undefined) {
+        didRepair = true;
       }
-      if (parsed.paramOverrides && typeof parsed.paramOverrides === 'object') {
-        this.state.paramOverrides = sanitizeParamOverrides(parsed.paramOverrides);
+      if (parsed.paramOverrides !== undefined && parsed.paramOverrides !== null) {
+        const sanitized = sanitizeParamOverridesWithStatus(parsed.paramOverrides);
+        this.state.paramOverrides = sanitized.value;
+        if (sanitized.didRepair) didRepair = true;
+      }
+      if (didRepair) {
+        this.persistToSession();
       }
     } catch {
-      // ignore corrupt session state
+      this.removeCorruptSession();
     }
   }
 
@@ -1213,31 +1350,54 @@ export class MacroStore {
   }
 
   setTitle(title: string): void {
-    this.state = { ...this.state, title };
+    if (typeof title !== 'string') return;
+    const clamped = title.slice(0, MAX_TITLE_CHARS);
+    if (clamped === this.state.title) return;
+    this.state = { ...this.state, title: clamped };
     this.emit();
   }
 
   setActiveObjectSummary(summary: string): void {
-    if (!summary.trim() || summary === this.state.activeObjectSummary) return;
-    this.state = { ...this.state, activeObjectSummary: summary.trim() };
+    if (typeof summary !== 'string') return;
+    const cleaned = summary.trim().slice(0, MAX_TITLE_CHARS);
+    if (!cleaned || cleaned === this.state.activeObjectSummary) return;
+    this.state = { ...this.state, activeObjectSummary: cleaned };
     this.emit();
   }
 
   setLastSha256(sha: string | null): void {
+    if (sha !== null && (typeof sha !== 'string' || sha.length > 256)) return;
     if (this.state.lastSha256 === sha) return;
     this.state = { ...this.state, lastSha256: sha };
   }
 
   setReplayingStepId(stepId: string | null): void {
+    if (stepId !== null) {
+      if (typeof stepId !== 'string' || !this.state.steps.some((s) => s.id === stepId)) {
+        return;
+      }
+    }
     if (this.state.replayingStepId === stepId) return;
     this.state = { ...this.state, replayingStepId: stepId };
-    this.emit();
+    this.emit(false);
   }
 
   recordStep(label: string, kind: MacroStepKind, opts?: { force?: boolean }): MacroStep | null {
     if (!this.state.isRecording && !opts?.force) {
       return null;
     }
+    const kindRes = validateMacroStepKind(kind);
+    if (!kindRes.ok) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn(`[MacroStore] Refusing invalid macro step: ${kindRes.error}`);
+      }
+      return null;
+    }
+    const safeKind = kindRes.value;
+    const safeLabel =
+      typeof label === 'string' && label.trim()
+        ? label.trim().slice(0, MAX_TITLE_CHARS)
+        : safeKind.type;
     const now = Date.now();
     const ts = nowIso();
     const steps = [...this.state.steps];
@@ -1245,14 +1405,17 @@ export class MacroStore {
 
     // Coalesce rapid camera/rendering/sightline slider drags within 1.4s
     const coalesceable =
-      kind.type === 'set_camera' || kind.type === 'set_rendering' || kind.type === 'cast_sightline';
+      safeKind.type === 'set_camera' ||
+      safeKind.type === 'set_rendering' ||
+      safeKind.type === 'cast_sightline';
     if (
       coalesceable &&
       last &&
-      last.kind.type === kind.type &&
+      last.kind.type === safeKind.type &&
+      now >= this.lastRecordAt &&
       now - this.lastRecordAt <= COALESCE_WINDOW_MS
     ) {
-      const updated: MacroStep = { ...last, label, kind, timestamp_iso: ts };
+      const updated: MacroStep = { ...last, label: safeLabel, kind: safeKind, timestamp_iso: ts };
       steps[steps.length - 1] = updated;
       this.lastRecordAt = now;
       this.state = { ...this.state, steps };
@@ -1264,16 +1427,17 @@ export class MacroStore {
       return null;
     }
 
-    let id = `step-${this.seq++}-${now.toString(36).slice(-4)}`;
-    while (steps.some((s) => s.id === id)) {
-      id = `step-${this.seq++}-${now.toString(36).slice(-4)}`;
+    const usedIds = new Set(steps.map((s) => s.id));
+    let id = `step-${this.seq++}-${Math.abs(now).toString(36).slice(-4)}`;
+    while (usedIds.has(id) || FORBIDDEN_KEYS.has(id)) {
+      id = `step-${this.seq++}-${Math.abs(now).toString(36).slice(-4)}`;
     }
     const step: MacroStep = {
       id,
-      label,
+      label: safeLabel,
       enabled: true,
       timestamp_iso: ts,
-      kind,
+      kind: safeKind,
     };
     steps.push(step);
     this.lastRecordAt = now;
@@ -1283,6 +1447,8 @@ export class MacroStore {
   }
 
   toggleStep(stepId: string): void {
+    if (typeof stepId !== 'string' || !stepId) return;
+    if (!this.state.steps.some((s) => s.id === stepId)) return;
     const steps = this.state.steps.map((s) =>
       s.id === stepId ? { ...s, enabled: !s.enabled } : s,
     );
@@ -1291,16 +1457,33 @@ export class MacroStore {
   }
 
   removeStep(stepId: string): void {
+    if (typeof stepId !== 'string' || !stepId) return;
+    const idx = this.state.steps.findIndex((s) => s.id === stepId);
+    if (idx < 0) return;
+    if (idx === this.state.steps.length - 1) {
+      this.lastRecordAt = 0;
+    }
     const steps = this.state.steps.filter((s) => s.id !== stepId);
-    this.state = { ...this.state, steps };
+    this.state = {
+      ...this.state,
+      steps,
+      replayingStepId:
+        this.state.replayingStepId === stepId ? null : this.state.replayingStepId,
+    };
     this.emit();
   }
 
   moveStep(stepId: string, direction: 'up' | 'down'): void {
+    if (typeof stepId !== 'string' || !stepId) return;
+    if (direction !== 'up' && direction !== 'down') return;
     const idx = this.state.steps.findIndex((s) => s.id === stepId);
     if (idx < 0) return;
     const nextIdx = direction === 'up' ? idx - 1 : idx + 1;
     if (nextIdx < 0 || nextIdx >= this.state.steps.length) return;
+    const lastIdx = this.state.steps.length - 1;
+    if (idx === lastIdx || nextIdx === lastIdx) {
+      this.lastRecordAt = 0;
+    }
     const steps = [...this.state.steps];
     const [moved] = steps.splice(idx, 1);
     steps.splice(nextIdx, 0, moved);
@@ -1311,10 +1494,23 @@ export class MacroStore {
   setParamOverride(param: MacroParam): void {
     const clean = sanitizeMacroParam(param);
     if (!clean) return;
-    const nextOverrides: Record<string, MacroParam> = Object.assign(
-      Object.create(null),
-      this.state.paramOverrides,
-    );
+    const nextOverrides = emptyParamOverrides();
+    if (isPlainObject(this.state.paramOverrides)) {
+      for (const [key, value] of Object.entries(this.state.paramOverrides)) {
+        if (!FORBIDDEN_KEYS.has(key)) {
+          nextOverrides[key] = value;
+        }
+      }
+    }
+    const alreadyExists = Object.prototype.hasOwnProperty.call(nextOverrides, clean.name);
+    if (!alreadyExists && Object.keys(nextOverrides).length >= MAX_MACRO_PARAMS) {
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn(
+          `[MacroStore] Cannot add param override "${clean.name}": maximum allowed (${MAX_MACRO_PARAMS}) reached`,
+        );
+      }
+      return;
+    }
     nextOverrides[clean.name] = clean;
     this.state = {
       ...this.state,
@@ -1325,10 +1521,11 @@ export class MacroStore {
 
   clear(): void {
     this.createdAtIso = nowIso();
+    this.lastRecordAt = 0;
     this.state = {
       ...this.state,
       steps: [],
-      paramOverrides: {},
+      paramOverrides: emptyParamOverrides(),
       replayingStepId: null,
       lastSha256: null,
     };
@@ -1338,8 +1535,9 @@ export class MacroStore {
 
   loadDemoPipeline(): void {
     const demoSteps = buildDemoCgmSteps();
-    this.seq = demoSteps.length + 1;
+    this.seq = nextSeqFromSteps(demoSteps);
     this.createdAtIso = nowIso();
+    this.lastRecordAt = 0;
     this.state = {
       ...this.state,
       title: 'TNG50-1 CGM O VI Sightline & Radial Profile Pipeline',
@@ -1347,7 +1545,7 @@ export class MacroStore {
         'End-to-end reproducible circumgalactic absorption spectroscopy and thermodynamic shell analysis.',
       activeObjectSummary: 'TNG50-1 Subhalo #472 (CGM, z = 0.20)',
       steps: demoSteps,
-      paramOverrides: {},
+      paramOverrides: emptyParamOverrides(),
       replayingStepId: null,
     };
     this.emit();
@@ -1356,14 +1554,14 @@ export class MacroStore {
   buildPipelinePayload(): MacroPipeline {
     return {
       schema_version: '1.0',
-      title: this.state.title.trim() || 'HaloSight Pipeline',
+      title: this.state.title.trim().slice(0, MAX_TITLE_CHARS) || 'HaloSight Pipeline',
       description: this.state.description,
       cgs_version: APP_VERSION,
       created_at_iso: this.createdAtIso,
       server_url: defaultServerUrl(),
       active_object_summary: this.state.activeObjectSummary,
       params: Object.values(this.state.paramOverrides),
-      steps: this.state.steps,
+      steps: [...this.state.steps],
       sha256_fingerprint: this.state.lastSha256,
     };
   }
@@ -1461,7 +1659,8 @@ export class MacroStore {
       if (!paramsCheck.ok) {
         return { ok: false, error: paramsCheck.error };
       }
-      this.seq = cleanSteps.length + 1;
+      this.seq = nextSeqFromSteps(cleanSteps);
+      this.lastRecordAt = 0;
       this.state = {
         ...this.state,
         title:
