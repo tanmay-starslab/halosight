@@ -1548,8 +1548,9 @@ function normalizeAiToolPolicy(v: unknown): AiToolPolicy | undefined {
 }
 
 export function clampAiTemperature(v: unknown, fallback = 0.2): number {
-  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
-  return Math.round(Math.max(0, Math.min(2, v)) * 100) / 100;
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback === 0 ? 0 : fallback;
+  const clamped = Math.round(Math.max(0, Math.min(2, v)) * 100) / 100;
+  return clamped === 0 ? 0 : clamped;
 }
 
 export function clampAiMaxOutputTokens(v: unknown, fallback = 4096): number {
@@ -2622,6 +2623,7 @@ export class SettingsStore {
       this.persist();
     }
 
+    const epoch = this.disposeEpoch;
     const isOuter = !this.notifying;
     this.notifying = true;
     this.notifyQueue.push({ state: nextState, changed, aiChanged });
@@ -2629,7 +2631,6 @@ export class SettingsStore {
       this.syncExternalStores(changed, opts);
       if (!isOuter) return true;
 
-      const epoch = this.disposeEpoch;
       let steps = 0;
       while (this.notifyQueue.length > 0) {
         if (this.disposeEpoch !== epoch) break;
@@ -2746,99 +2747,72 @@ export class SettingsStore {
     }
   }
 
-  private applyDomAttributes(): void {
-    if (typeof document === 'undefined') return;
-    const s = this.state;
-    if (s.accentTheme !== 'sapphire') {
-      ensureOptionalAccentThemesStyles();
-    }
-    const logoOpt = getBrandLogoOption(s.brandLogo);
+  private applyDomAttributesToElement(el: HTMLElement | null, s: StudioSettings): void {
+    if (!el) return;
     const accentOpt = getAccentThemeOption(s.accentTheme);
     const accentTokens = s.theme === 'light' ? accentOpt.light : accentOpt.dark;
-    const apply = (el: HTMLElement | null) => {
-      if (!el) return;
-      el.dataset.brandLogo = s.brandLogo;
-      el.dataset.iconStyle = s.iconStyle;
-      el.dataset.accentTheme = s.accentTheme;
-      el.dataset.workspaceLayout = s.workspaceLayoutPreset;
-      el.dataset.mathMode = s.mathTypography;
-      el.dataset.density = s.uiDensity;
-      el.dataset.fontScale = String(s.fontScale);
-      el.dataset.uiBrightness = s.uiBrightness.toFixed(2);
-      el.dataset.viewportExposure = s.viewportExposure.toFixed(2);
-      el.dataset.reducedMotion = String(s.reducedMotion);
-      el.dataset.tooltipsEnabled = String(s.tooltipsEnabled);
-      el.dataset.experienceMode = s.experienceMode;
-      el.dataset.beginnerExplanations = String(s.showBeginnerExplanations);
-      el.dataset.perfFooter = String(s.showPerfFooter);
-      el.dataset.rendererPref = s.rendererPreference;
-      el.dataset.powerSave = String(s.powerSaveMode);
-      el.dataset.terminalFontSize = String(s.terminalFontSize);
-      el.dataset.terminalHeightPx = String(s.terminalHeightPx);
-      el.dataset.terminalAutoSave = String(s.terminalAutoSaveArtifacts);
-      el.dataset.defaultInstrument = s.defaultInstrument;
-      el.dataset.lsfMode = s.lsfMode;
-      el.dataset.velocityFrame = s.velocityFrame;
-      el.dataset.ionizationTable = s.ionizationTable;
-      el.dataset.continuumOrder = String(s.continuumOrder);
-      el.dataset.cosmologyPreset = s.cosmologyPreset;
-      el.dataset.cacheQuotaMb = String(s.cacheQuotaMb);
-      if (el === document.documentElement && el.style && typeof el.style.setProperty === 'function') {
-        el.style.setProperty('--cgs-font-scale', `${(s.fontScale / 100).toFixed(2)}`);
-        el.style.setProperty('--cgs-ui-brightness', s.uiBrightness.toFixed(2));
-        // Never set `filter` on <html>: CSS filter on root creates a containing block
-        // that breaks `position: fixed` modals/tooltips and degrades backdrop-filter blur.
-        // Instead, studio.css applies `--cgs-ui-brightness` on the `.studio-shell` wrapper.
+    el.dataset.brandLogo = s.brandLogo;
+    el.dataset.iconStyle = s.iconStyle;
+    el.dataset.accentTheme = s.accentTheme;
+    el.dataset.workspaceLayout = s.workspaceLayoutPreset;
+    el.dataset.mathMode = s.mathTypography;
+    el.dataset.density = s.uiDensity;
+    el.dataset.fontScale = String(s.fontScale);
+    el.dataset.uiBrightness = s.uiBrightness.toFixed(2);
+    el.dataset.viewportExposure = s.viewportExposure.toFixed(2);
+    el.dataset.reducedMotion = String(s.reducedMotion);
+    el.dataset.tooltipsEnabled = String(s.tooltipsEnabled);
+    el.dataset.experienceMode = s.experienceMode;
+    el.dataset.beginnerExplanations = String(s.showBeginnerExplanations);
+    el.dataset.perfFooter = String(s.showPerfFooter);
+    el.dataset.rendererPref = s.rendererPreference;
+    el.dataset.powerSave = String(s.powerSaveMode);
+    el.dataset.terminalFontSize = String(s.terminalFontSize);
+    el.dataset.terminalHeightPx = String(s.terminalHeightPx);
+    el.dataset.terminalAutoSave = String(s.terminalAutoSaveArtifacts);
+    el.dataset.defaultInstrument = s.defaultInstrument;
+    el.dataset.lsfMode = s.lsfMode;
+    el.dataset.velocityFrame = s.velocityFrame;
+    el.dataset.ionizationTable = s.ionizationTable;
+    el.dataset.continuumOrder = String(s.continuumOrder);
+    el.dataset.cosmologyPreset = s.cosmologyPreset;
+    el.dataset.cacheQuotaMb = String(s.cacheQuotaMb);
+    if (el === document.documentElement && el.style && typeof el.style.setProperty === 'function') {
+      el.style.setProperty('--cgs-font-scale', `${(s.fontScale / 100).toFixed(2)}`);
+      el.style.setProperty('--cgs-ui-brightness', s.uiBrightness.toFixed(2));
+      // Never set `filter` on <html>: CSS filter on root creates a containing block
+      // that breaks `position: fixed` modals/tooltips and degrades backdrop-filter blur.
+      // Instead, studio.css applies `--cgs-ui-brightness` on the `.studio-shell` wrapper.
+      if (typeof el.style.removeProperty === 'function') {
+        el.style.removeProperty('filter');
+      } else {
+        el.style.filter = '';
+      }
+      if (s.colorblindSafe) {
         if (typeof el.style.removeProperty === 'function') {
-          el.style.removeProperty('filter');
-        } else {
-          el.style.filter = '';
+          el.style.removeProperty('--accent');
+          el.style.removeProperty('--accent-soft');
+          el.style.removeProperty('--accent-border');
+          el.style.removeProperty('--accent-text');
+          el.style.removeProperty('--focus-ring');
+          el.style.removeProperty('--focus-ring-soft');
         }
-        if (s.colorblindSafe) {
-          if (typeof el.style.removeProperty === 'function') {
-            el.style.removeProperty('--accent');
-            el.style.removeProperty('--accent-soft');
-            el.style.removeProperty('--accent-border');
-            el.style.removeProperty('--accent-text');
-            el.style.removeProperty('--focus-ring');
-            el.style.removeProperty('--focus-ring-soft');
-          }
-        } else {
-          el.style.setProperty('--accent', accentTokens.accent);
-          el.style.setProperty('--accent-soft', accentTokens.accentSoft);
-          el.style.setProperty('--accent-border', accentTokens.accentBorder);
-          el.style.setProperty('--accent-text', accentTokens.accentText);
-          el.style.setProperty('--focus-ring', accentTokens.focusRing);
-          el.style.setProperty('--focus-ring-soft', accentTokens.focusRingSoft);
-        }
-        el.style.setProperty('--cgs-terminal-font-size', `${s.terminalFontSize}px`);
-        el.style.setProperty('--cgs-terminal-height', `${s.terminalHeightPx}px`);
+      } else {
+        el.style.setProperty('--accent', accentTokens.accent);
+        el.style.setProperty('--accent-soft', accentTokens.accentSoft);
+        el.style.setProperty('--accent-border', accentTokens.accentBorder);
+        el.style.setProperty('--accent-text', accentTokens.accentText);
+        el.style.setProperty('--focus-ring', accentTokens.focusRing);
+        el.style.setProperty('--focus-ring-soft', accentTokens.focusRingSoft);
       }
-    };
-    apply(document.documentElement);
-    if (document.body) {
-      if (
-        this.domContentLoadedHandler &&
-        typeof window !== 'undefined' &&
-        typeof window.removeEventListener === 'function'
-      ) {
-        window.removeEventListener('DOMContentLoaded', this.domContentLoadedHandler);
-        this.domContentLoadedHandler = null;
-      }
-      apply(document.body);
-    } else if (
-      !this.domContentLoadedHandler &&
-      typeof window !== 'undefined' &&
-      typeof window.addEventListener === 'function'
-    ) {
-      const onDomReady = () => {
-        this.domContentLoadedHandler = null;
-        apply(document.body);
-      };
-      this.domContentLoadedHandler = onDomReady;
-      window.addEventListener('DOMContentLoaded', onDomReady, { once: true });
+      el.style.setProperty('--cgs-terminal-font-size', `${s.terminalFontSize}px`);
+      el.style.setProperty('--cgs-terminal-height', `${s.terminalHeightPx}px`);
     }
+  }
 
+  private applyDocumentBrandDom(s: StudioSettings): void {
+    if (typeof document === 'undefined') return;
+    const logoOpt = getBrandLogoOption(s.brandLogo);
     if (typeof document.querySelector === 'function') {
       let link =
         document.querySelector<HTMLLinkElement>('link[rel="icon"][sizes="64x64"]') ??
@@ -2877,6 +2851,42 @@ export class SettingsStore {
         img.alt = `HaloSight (${logoOpt.label})`;
       });
     }
+  }
+
+  private applyDomAttributes(): void {
+    if (typeof document === 'undefined') return;
+    const s = this.state;
+    if (s.accentTheme !== 'sapphire') {
+      ensureOptionalAccentThemesStyles();
+    }
+    this.applyDomAttributesToElement(document.documentElement, s);
+    if (document.body) {
+      if (
+        this.domContentLoadedHandler &&
+        typeof window !== 'undefined' &&
+        typeof window.removeEventListener === 'function'
+      ) {
+        window.removeEventListener('DOMContentLoaded', this.domContentLoadedHandler);
+        this.domContentLoadedHandler = null;
+      }
+      this.applyDomAttributesToElement(document.body, s);
+    } else if (
+      !this.domContentLoadedHandler &&
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      const onDomReady = () => {
+        this.domContentLoadedHandler = null;
+        if (typeof document === 'undefined' || !document.body) return;
+        const current = this.state;
+        this.applyDomAttributesToElement(document.body, current);
+        this.applyDocumentBrandDom(current);
+      };
+      this.domContentLoadedHandler = onDomReady;
+      window.addEventListener('DOMContentLoaded', onDomReady, { once: true });
+    }
+
+    this.applyDocumentBrandDom(s);
   }
 
   private persist(): boolean {

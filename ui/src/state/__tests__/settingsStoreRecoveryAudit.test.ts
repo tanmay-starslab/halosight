@@ -14,6 +14,7 @@ import {
   SETTINGS_SCHEMA_VERSION,
   SETTINGS_STORAGE_KEY,
   SettingsStore,
+  clampAiTemperature,
   clearAiProviderApiKey,
   getAiKeyStorageMode,
   getAiModelCapabilities,
@@ -753,6 +754,55 @@ describe('settingsStore recovery audit: subscriber cleanup, re-entrancy, and res
       s.dispose();
     } finally {
       writeShowExplanationsPreference(null);
+      env.restore();
+    }
+  });
+
+  it('applies latest state (not initial snapshot) to document.body on DOMContentLoaded and normalizes clampAiTemperature(-0)', () => {
+    assert.ok(Object.is(clampAiTemperature(-0), 0), 'clampAiTemperature(-0) must return +0');
+    assert.ok(Object.is(clampAiTemperature(-0.001), 0), 'clampAiTemperature(-0.001) must return +0');
+    assert.ok(Object.is(clampAiTemperature(Number.NaN, -0), 0), 'clampAiTemperature(NaN, -0) must return +0');
+
+    const env = installFakeEnv({ withBody: false });
+    try {
+      const s = new SettingsStore();
+      const domListeners = env.windowListeners.get('DOMContentLoaded');
+      assert.equal(domListeners?.size, 1);
+
+      // Mutate settings while document.body is still null
+      s.update({ fontScale: 120, uiDensity: 'compact', accentTheme: 'crimson' });
+      assert.equal(env.fakeEl.dataset.fontScale, '120');
+      assert.equal(env.fakeEl.dataset.density, 'compact');
+      assert.equal(env.fakeEl.dataset.accentTheme, 'crimson');
+      assert.equal(domListeners?.size, 1, 'should not stack duplicate DOMContentLoaded listeners');
+
+      // Attach a distinct body element and fire DOMContentLoaded
+      const fakeBody = {
+        dataset: {} as Record<string, string>,
+      };
+      env.fakeDoc.body = fakeBody;
+      for (const fn of Array.from(domListeners ?? [])) {
+        domListeners?.delete(fn); // simulate { once: true }
+        fn({ type: 'DOMContentLoaded' });
+      }
+      assert.equal(fakeBody.dataset.fontScale, '120');
+      assert.equal(fakeBody.dataset.density, 'compact');
+      assert.equal(fakeBody.dataset.accentTheme, 'crimson');
+      assert.equal(domListeners?.size, 0);
+
+      // Synthetic DOMContentLoaded when document.body is still null must not re-register
+      env.fakeDoc.body = null;
+      const s2 = new SettingsStore();
+      assert.equal(domListeners?.size, 1);
+      for (const fn of Array.from(domListeners ?? [])) {
+        domListeners?.delete(fn);
+        fn({ type: 'DOMContentLoaded' });
+      }
+      assert.equal(domListeners?.size, 0, 'synthetic DOMContentLoaded with null body must not re-register');
+
+      s.dispose();
+      s2.dispose();
+    } finally {
       env.restore();
     }
   });
