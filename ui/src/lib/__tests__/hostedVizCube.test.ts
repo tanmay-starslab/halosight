@@ -12,6 +12,10 @@ import {
   hasHostedManifestFields,
   hostedAxisVelocityFields,
   hostedCubeFrame,
+  listHostedGasLevels,
+  MAX_HOSTED_VIZ_DIM,
+  MAX_HOSTED_VIZ_GUNZIP_BYTES,
+  MAX_HOSTED_VIZ_MANIFEST_BYTES,
   projectHostedRayTo2D,
   sha256Hex,
   sha256Js,
@@ -667,5 +671,411 @@ describe('per-field base_url (derived cubes in a separate dataset)', () => {
     await assert.rejects(run('https://huggingface.co/datasets/tanmay-starslab/../evil/'), /base_url/);
     await assert.rejects(run('https://huggingface.co/datasets/tanmay-starslab/%2e%2e/evil/'), /base_url/);
     await assert.rejects(run(ok, '../../../other/rho.gz'), /escapes|base_url|HTTP|no gz/);
+  });
+});
+
+describe('R5 Track 2 Wave 3: hostedVizCube header, dimension, truncation, and NaN/Inf hardening', () => {
+  const n = 2;
+  const rows = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  const baseObj = {
+    id: 'cgm-488530',
+    rawId: '488530',
+    name: 'Subhalo 488530',
+    scale: 'CGM',
+    suite: 'TNG50-1',
+    redshift: 0,
+    unit: 'kpc',
+    boxSize: 800,
+    vizBaseUrl: 'https://huggingface.co/datasets/tanmay-starslab/test-r5/resolve/main/',
+    vizManifestUrl: 'https://huggingface.co/datasets/tanmay-starslab/test-r5/resolve/main/manifest_v2.json',
+  } as unknown as CosmicObject;
+
+  const makeManifest = (overrides: Record<string, unknown> = {}) => ({
+    schema: 'tng50-viz/2',
+    encoding: { type: 'log10-u8', empty: 0, q_min: 1, q_max: 255 },
+    order: 'x-fastest: index = i + n*(j + n*k)',
+    galaxy: { subhalo_id: 488530, snapshot: 99, redshift: 0 },
+    frame: { rows },
+    levels: { L0: { half_kpc: 400, n, voxel_kpc: 400 } },
+    gas: {
+      levels: ['L0'],
+      fields: {
+        nH: {
+          cubes: {
+            L0: { vmin: -6, vmax: 0, raw_bytes: n ** 3, gz: { path: 'gas/L0/nH.u8.gz' } },
+          },
+        },
+      },
+    },
+    ...overrides,
+  });
+
+  const withMock = async (
+    urlTag: string,
+    manifestBody: string | Record<string, unknown>,
+    cubeBytes: Uint8Array<ArrayBuffer>,
+    fn: (o: CosmicObject) => Promise<void>,
+    manifestHeaders?: Record<string, string>,
+  ) => {
+    const origFetch = globalThis.fetch;
+    clearHostedVizManifestCache();
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes(urlTag)) {
+        const body = typeof manifestBody === 'string' ? manifestBody : JSON.stringify(manifestBody);
+        return new Response(body, { status: 200, headers: manifestHeaders });
+      }
+      return new Response(cubeBytes, { status: 200 });
+    }) as typeof fetch;
+    try {
+      await fn({ ...baseObj, vizManifestUrl: `${baseObj.vizBaseUrl}${urlTag}` });
+    } finally {
+      globalThis.fetch = origFetch;
+      clearHostedVizManifestCache();
+    }
+  };
+
+  it('validates manifest header JSON, quantization metadata, voxel order, structure, and prototype keys', async () => {
+    const raw = new Uint8Array(n ** 3).fill(128);
+    const gz = await gzip(raw);
+
+    await withMock('bad_json.json', '{not json', gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /valid JSON/i);
+    });
+    await withMock('array_root.json', '[]', gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /root must be an object/i);
+    });
+    await withMock(
+      'oversized_manifest.json',
+      makeManifest(),
+      gz,
+      async (o) => {
+        await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /Content-Length.*exceeds limit/i);
+      },
+      { 'content-length': String(MAX_HOSTED_VIZ_MANIFEST_BYTES + 1) },
+    );
+    await withMock('bad_empty.json', makeManifest({ encoding: { type: 'log10-u8', empty: 255, q_min: 1, q_max: 255 } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /quantization/i);
+    });
+    await withMock('bad_qmin.json', makeManifest({ encoding: { type: 'log10-u8', empty: 0, q_min: 0, q_max: 255 } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /quantization/i);
+    });
+    await withMock('bad_qmax.json', makeManifest({ encoding: { type: 'log10-u8', empty: 0, q_min: 1, q_max: 254 } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /quantization/i);
+    });
+    await withMock('bad_order.json', makeManifest({ order: 'z-fastest: k-inner' }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /voxel order/i);
+    });
+    await withMock('array_fields.json', makeManifest({ gas: { levels: ['L0'], fields: [] } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /no gas cubes/i);
+    });
+    await withMock('array_levels.json', makeManifest({ levels: [] }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /no gas cubes/i);
+    });
+    await withMock('non_string_level.json', makeManifest({ gas: { levels: [123], fields: {} } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /no gas cubes/i);
+    });
+    await withMock('array_galaxy.json', makeManifest({ galaxy: [] }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /galaxy metadata/i);
+    });
+    await withMock('bool_subhalo.json', makeManifest({ galaxy: { subhalo_id: true } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /subhalo_id/i);
+    });
+    await withMock('neg_subhalo.json', makeManifest({ galaxy: { subhalo_id: -1 } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /subhalo_id/i);
+    });
+    await withMock('proto_field.json', makeManifest(), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'toString', new AbortController().signal), /no hosted toString cube/i);
+      assert.deepEqual(await listHostedGasLevels(o, 'toString', new AbortController().signal), []);
+    });
+    await withMock('singular_rows.json', makeManifest({ frame: { rows: [[1, 0, 0], [1, 0, 0], [0, 0, 1]] } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /singular/i);
+    });
+    await assert.rejects(
+      () => fetchHostedGasCube({ ...baseObj, vizManifestUrl: undefined }, 'nH', new AbortController().signal),
+      /vizManifestUrl/i,
+    );
+    await assert.rejects(
+      () => fetchHostedGasCube(baseObj, '', new AbortController().signal),
+      /field key/i,
+    );
+  });
+
+  it('rejects zero, negative, oversized, non-cubic, mismatched raw_bytes/voxel_kpc, and overflowing range', async () => {
+    const raw = new Uint8Array(n ** 3).fill(128);
+    const gz = await gzip(raw);
+
+    for (const badN of [0, -2, 1.5, MAX_HOSTED_VIZ_DIM + 1, Number.NaN]) {
+      await withMock(`bad_n_${String(badN)}.json`, makeManifest({ levels: { L0: { half_kpc: 400, n: badN, voxel_kpc: 400 } } }), gz, async (o) => {
+        await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /invalid dimension/i);
+      });
+    }
+    await withMock('non_cubic_nx.json', makeManifest({ levels: { L0: { half_kpc: 400, n, nx: 2, ny: 3, nz: 2, voxel_kpc: 400 } } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /non-cubic/i);
+      assert.deepEqual(await listHostedGasLevels(o, 'nH', new AbortController().signal), []);
+    });
+    await withMock('non_cubic_shape.json', makeManifest({ levels: { L0: { half_kpc: 400, n, shape: [2, 2, 4], voxel_kpc: 400 } } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /non-cubic/i);
+      assert.deepEqual(await listHostedGasLevels(o, 'nH', new AbortController().signal), []);
+    });
+    await withMock('bad_voxel.json', makeManifest({ levels: { L0: { half_kpc: 400, n, voxel_kpc: 200 } } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /voxel_kpc/i);
+    });
+    await withMock('neg_voxel.json', makeManifest({ levels: { L0: { half_kpc: 400, n, voxel_kpc: -400 } } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /voxel_kpc/i);
+      assert.deepEqual(await listHostedGasLevels(o, 'nH', new AbortController().signal), []);
+    });
+    await withMock('neg_half.json', makeManifest({ levels: { L0: { half_kpc: -400, n, voxel_kpc: 400 } } }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /half_kpc/i);
+    });
+    await withMock('bad_raw_bytes_str.json', makeManifest({
+      gas: { levels: ['L0'], fields: { nH: { cubes: { L0: { vmin: -6, vmax: 0, raw_bytes: '8', gz: { path: 'gas/L0/nH.u8.gz' } } } } } },
+    }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /raw_bytes/i);
+    });
+    await withMock('bad_raw_bytes_mismatch.json', makeManifest({
+      gas: { levels: ['L0'], fields: { nH: { cubes: { L0: { vmin: -6, vmax: 0, raw_bytes: 12, gz: { path: 'gas/L0/nH.u8.gz' } } } } } },
+    }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /raw_bytes/i);
+      assert.deepEqual(await listHostedGasLevels(o, 'nH', new AbortController().signal), []);
+    });
+    await withMock('overflow_span.json', makeManifest({
+      gas: { levels: ['L0'], fields: { nH: { cubes: { L0: { vmin: -1e308, vmax: 1e308, raw_bytes: 8, gz: { path: 'gas/L0/nH.u8.gz' } } } } } },
+    }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /vmax/i);
+      assert.deepEqual(await listHostedGasLevels(o, 'nH', new AbortController().signal), []);
+    });
+    await withMock('null_encoding.json', makeManifest({
+      gas: { levels: ['L0'], fields: { nH: { encoding: null, cubes: { L0: { vmin: -6, vmax: 0, raw_bytes: 8, gz: { path: 'gas/L0/nH.u8.gz' } } } } } },
+    }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /encoding/i);
+    });
+    await withMock('empty_sha.json', makeManifest({
+      gas: { levels: ['L0'], fields: { nH: { cubes: { L0: { vmin: -6, vmax: 0, raw_bytes: 8, raw_sha256: '', gz: { path: 'gas/L0/nH.u8.gz' } } } } } },
+    }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /raw_sha256/i);
+    });
+    await withMock('short_sha.json', makeManifest({
+      gas: { levels: ['L0'], fields: { nH: { cubes: { L0: { vmin: -6, vmax: 0, raw_bytes: 8, raw_sha256: 'abcd', gz: { path: 'gas/L0/nH.u8.gz' } } } } } },
+    }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /raw_sha256/i);
+    });
+    await withMock('null_base_url.json', makeManifest({
+      gas: { levels: ['L0'], fields: { nH: { base_url: null, cubes: { L0: { vmin: -6, vmax: 0, raw_bytes: 8, gz: { path: 'gas/L0/nH.u8.gz' } } } } } },
+    }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /base_url/i);
+    });
+    await withMock('escaping_gz_with_webp.json', makeManifest({
+      gas: {
+        levels: ['L0'],
+        fields: {
+          nH: {
+            cubes: {
+              L0: {
+                vmin: -6,
+                vmax: 0,
+                raw_bytes: 8,
+                gz: { path: '../../../secret.gz' },
+                webp: { paths: ['gas/L0/nH.p0.webp'] },
+              },
+            },
+          },
+        },
+      },
+    }), gz, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /escapes/i);
+    });
+  });
+
+  it('rejects truncated/corrupt/trailing-garbage gzip and raw buffers, and guards oversized decodeLog10U8', async () => {
+    const raw = new Uint8Array(n ** 3).fill(128);
+    const gz = await gzip(raw);
+
+    // gunzipIfNeeded edge cases
+    await assert.rejects(() => gunzipIfNeeded(new Uint8Array([0x1f, 0x8b]), 64), /Truncated gzip/i);
+    await assert.rejects(() => gunzipIfNeeded(gz.slice(0, 10), 64), /Truncated gzip/i);
+    const badMethod = gz.slice();
+    badMethod[2] = 0x09;
+    await assert.rejects(() => gunzipIfNeeded(badMethod, 64), /compression method/i);
+    await assert.rejects(() => gunzipIfNeeded(gz.slice(0, gz.length - 3), 64), /TypeError|end|gzip/i);
+    const trailing = new Uint8Array(gz.length + 4);
+    trailing.set(gz);
+    trailing.set([0xde, 0xad, 0xbe, 0xef], gz.length);
+    await assert.rejects(() => gunzipIfNeeded(trailing, 64), /Trailing junk/i);
+    const badCrc = gz.slice();
+    badCrc[badCrc.length - 5] ^= 0xff;
+    await assert.rejects(() => gunzipIfNeeded(badCrc, 64));
+    await assert.rejects(() => gunzipIfNeeded(raw, 0), /byte limit/i);
+    await assert.rejects(() => gunzipIfNeeded(raw, -5), /byte limit/i);
+
+    // Raw truncated and raw with trailing garbage through fetchHostedGasCube
+    await withMock('raw_truncated.json', makeManifest(), raw.slice(0, 5), async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /5 bytes, expected 8/);
+    });
+    const rawTrailing = new Uint8Array(12).fill(128);
+    await withMock('raw_trailing.json', makeManifest(), rawTrailing, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /exceeds limit|12 bytes, expected 8/);
+    });
+    await withMock('gz_trailing.json', makeManifest(), trailing, async (o) => {
+      await assert.rejects(() => fetchHostedGasCube(o, 'nH', new AbortController().signal), /Trailing junk/i);
+    });
+
+    // decodeLog10U8 refuses oversized inputs without allocating >512 MiB Float32Array
+    const fakeOversized = { length: MAX_HOSTED_VIZ_GUNZIP_BYTES + 1 } as unknown as Uint8Array;
+    assert.throws(() => decodeLog10U8(fakeOversized), /exceeds limit/i);
+  });
+
+  it('hardens gasAtlasToRaw against bad dimensions, null parts, and NaN/Inf/out-of-range voxels', () => {
+    for (const badN of [0, -1, 1.5, MAX_HOSTED_VIZ_DIM + 1, Number.NaN]) {
+      assert.throws(() => gasAtlasToRaw([], badN), /dimension/i);
+    }
+    const len = 16 * 2 * 4 * 2 * 4;
+    assert.throws(() => gasAtlasToRaw(null as unknown as ArrayLike<number>[], 2), /atlas parts/i);
+    assert.throws(() => gasAtlasToRaw([null as unknown as ArrayLike<number>], 2), /atlas parts/i);
+    assert.throws(() => gasAtlasToRaw([new Uint8Array(len - 4)], 2), /atlas parts/i);
+
+    for (const badVal of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, -1, 256, 12.5]) {
+      const badPart = new Array<number>(len).fill(10);
+      badPart[0] = badVal;
+      assert.throws(() => gasAtlasToRaw([badPart], 2), /voxel value/i);
+    }
+    const validArrPart = new Array<number>(len).fill(0);
+    validArrPart[0] = 42;
+    assert.equal(gasAtlasToRaw([validArrPart], 2)[0], 42);
+  });
+
+  it('hardens projectHostedRayTo2D against non-finite endpoints/rows and extreme distance overflow', () => {
+    const id: [[number, number, number], [number, number, number], [number, number, number]] = [
+      [1, 0, 0],
+      [0, 1, 0],
+      [0, 0, 1],
+    ];
+    assert.throws(() => projectHostedRayTo2D([Number.NaN, 0, 0], [0, 0, 1], id, 'xy', 100), /endpoints/i);
+    assert.throws(() => projectHostedRayTo2D([0, 0, 0], [0, Number.POSITIVE_INFINITY, 1], id, 'xy', 100), /endpoints/i);
+    assert.throws(
+      () => projectHostedRayTo2D([0, 0, 0], [0, 0, 1], [[1, 0, Number.NaN], [0, 1, 0], [0, 0, 1]], 'xy', 100),
+      /rotation/i,
+    );
+    const far = projectHostedRayTo2D([-1e200, 10, 0], [1e200, 10, 0], id, 'xy', 100);
+    assert.ok(Number.isFinite(far.nx) && Number.isFinite(far.ny) && Number.isFinite(far.bNorm));
+    assert.ok(Math.abs(far.bNorm - 0.1) < 1e-12);
+    assert.equal(far.dirX, 1);
+    assert.equal(far.dirY, 0);
+  });
+
+  it('validates WebP fallback part count and bitmap dimensions while keeping valid WebP-only packs intact', async () => {
+    const W = 16 * n;
+    const H = 4 * n;
+    const raw = new Uint8Array(n ** 3).map((_, idx) => 50 + idx);
+    const rgba = new Uint8ClampedArray(W * H * 4);
+    for (let k = 0; k < n; k++) {
+      for (let j = 0; j < n; j++) {
+        for (let i = 0; i < n; i++) {
+          const s = k % 64;
+          const px = ((Math.floor(s / 16) * n + j) * W + (s % 16) * n + i) * 4;
+          const q = raw[i + n * (j + n * k)];
+          rgba.set([q, q, q, 255], px);
+        }
+      }
+    }
+    const sha = await sha256(raw);
+    const origFetch = globalThis.fetch;
+    const origCib = globalThis.createImageBitmap;
+    const origOffscreen = (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas;
+
+    let webpFetchCount = 0;
+    const runWebpManifest = async (urlTag: string, webpPaths: string[], bmpW: number, bmpH: number) => {
+      clearHostedVizManifestCache();
+      webpFetchCount = 0;
+      let closed = false;
+      (globalThis as { createImageBitmap: unknown }).createImageBitmap = async () => ({
+        width: bmpW,
+        height: bmpH,
+        close: () => {
+          closed = true;
+        },
+      });
+      (globalThis as { OffscreenCanvas: unknown }).OffscreenCanvas = class {
+        width: number;
+        height: number;
+        constructor(w: number, h: number) {
+          this.width = w;
+          this.height = h;
+        }
+        getContext() {
+          return {
+            drawImage: () => {},
+            getImageData: () => ({ data: rgba }),
+          };
+        }
+      };
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes(urlTag)) {
+          return new Response(
+            JSON.stringify(
+              makeManifest({
+                gas: {
+                  levels: ['L0'],
+                  fields: {
+                    nH: {
+                      cubes: {
+                        L0: {
+                          vmin: -6,
+                          vmax: 0,
+                          raw_bytes: n ** 3,
+                          raw_sha256: sha,
+                          webp: { paths: webpPaths },
+                        },
+                      },
+                    },
+                  },
+                },
+              }),
+            ),
+          );
+        }
+        webpFetchCount += 1;
+        return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+      }) as typeof fetch;
+      try {
+        const cube = await fetchHostedGasCube(
+          { ...baseObj, vizManifestUrl: `${baseObj.vizBaseUrl}${urlTag}` },
+          'nH',
+          new AbortController().signal,
+        );
+        assert.equal(closed, true, 'bitmap must be closed on success');
+        return cube;
+      } catch (err) {
+        if (webpFetchCount > 0) assert.equal(closed, true, 'bitmap must be closed on error');
+        throw err;
+      }
+    };
+
+    try {
+      await assert.rejects(
+        () => runWebpManifest('webp_wrong_parts.json', ['p0.webp', 'p1.webp'], W, H),
+        /expected 1/i,
+      );
+      assert.equal(webpFetchCount, 0, 'must reject wrong webp part count before fetching');
+
+      await assert.rejects(
+        () => runWebpManifest('webp_bad_dims.json', ['p0.webp'], W + 1, H),
+        /bitmap dimensions/i,
+      );
+
+      const cube = await runWebpManifest('webp_ok.json', ['p0.webp'], W, H);
+      assert.equal(cube.dim, n);
+      assert.ok(Math.abs(cube.data[0] - (50 - 1) / 254) < 1e-6);
+    } finally {
+      globalThis.fetch = origFetch;
+      (globalThis as { createImageBitmap?: unknown }).createImageBitmap = origCib;
+      (globalThis as { OffscreenCanvas?: unknown }).OffscreenCanvas = origOffscreen;
+      clearHostedVizManifestCache();
+    }
   });
 });
