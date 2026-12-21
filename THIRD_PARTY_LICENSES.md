@@ -6,65 +6,98 @@ The third-party software packages, fonts, and bundled tools redistributed or inc
 
 ---
 
-## 1. Portal JavaScript, CSS & Audio Assets (`portals/`)
+## 1. Bundled Portal JavaScript, CSS & Audio Assets (`portals/`)
 
 ### 1.1 Three.js (`0.172.0`)
-- **Files:** `portals/learn/how-a-spectrum-is-made/vendor/three/three.core.min.js`, `portals/learn/how-a-spectrum-is-made/vendor/three/three.module.min.js`, `portals/learn/how-a-spectrum-is-made/vendor/three/LICENSE`
+- **Files:** [`three.core.min.js`](portals/learn/how-a-spectrum-is-made/vendor/three/three.core.min.js), [`three.module.min.js`](portals/learn/how-a-spectrum-is-made/vendor/three/three.module.min.js)
+- **License file:** [portals/learn/how-a-spectrum-is-made/vendor/three/LICENSE](portals/learn/how-a-spectrum-is-made/vendor/three/LICENSE)
 - **Upstream:** <https://github.com/mrdoob/three.js>
-- **License:** MIT License (`Copyright 2010-2024 Three.js Authors`, `SPDX-License-Identifier: MIT`)
+- **License:** MIT License (`Copyright © 2010-2024 three.js authors`, `SPDX-License-Identifier: MIT`)
+- **Note on non-vendored portal importmaps:** `portals/{cgm,icm,igm,ism}/index.html` and `portals/local3d/index.html` load `three@0.169.0` via a `cdn.jsdelivr.net` importmap pinned with `sha384` Subresource Integrity hashes (not vendored in `vendor/`).
 
 ### 1.2 KaTeX (`0.16.47`)
-- **Files:** `portals/learn/how-a-spectrum-is-made/vendor/katex/katex.css`, `portals/learn/how-a-spectrum-is-made/vendor/katex/LICENSE`, `portals/learn/how-a-spectrum-is-made/vendor/katex/fonts/*.woff2` (`KaTeX_Caligraphic-Regular`, `KaTeX_Main-Regular`, `KaTeX_Math-Italic`, `KaTeX_Size1-Regular`, `KaTeX_Size3-Regular`)
+- **Files:** [`katex.css`](portals/learn/how-a-spectrum-is-made/vendor/katex/katex.css) (subset trimmed to the 5 bundled `.woff2` faces under `portals/learn/how-a-spectrum-is-made/vendor/katex/fonts/`: `KaTeX_Caligraphic-Regular.woff2`, `KaTeX_Main-Regular.woff2`, `KaTeX_Math-Italic.woff2`, `KaTeX_Size1-Regular.woff2`, `KaTeX_Size3-Regular.woff2`)
+- **License file:** [portals/learn/how-a-spectrum-is-made/vendor/katex/LICENSE](portals/learn/how-a-spectrum-is-made/vendor/katex/LICENSE)
 - **Upstream:** <https://github.com/KaTeX/KaTeX>
-- **License:** MIT License (`Copyright (c) 2013-2020 Khan Academy and other contributors`; full text in `portals/learn/how-a-spectrum-is-made/vendor/katex/LICENSE`)
+- **License:** MIT License (`Copyright (c) 2013-2020 Khan Academy and other contributors`)
 
 ### 1.3 uisfx (`0.4.0`)
-- **Files:** `portals/{cgm,icm,igm,ism}/vendor/uisfx/{uisfx.js,LICENSE,LICENSE-AUDIO,README.md}`
 - **Upstream:** <https://github.com/romainsimon/uisfx>
-- **License:**
-  - Code (`uisfx.js`): MIT License (`Copyright (c) 2026 Yuki Capital`; full text in `vendor/uisfx/LICENSE`)
-  - Audio recipes / assets: CC0-1.0 Universal Public Domain Dedication (`vendor/uisfx/LICENSE-AUDIO`)
+- **License:** Code (`uisfx.js`) is MIT (`Copyright (c) 2026 Yuki Capital`); audio recipes are CC0-1.0 Universal Public Domain Dedication.
+- **Bundled copies (`portals/{cgm,icm,igm,ism}/vendor/uisfx/`):**
+  - `cgm`: [portals/cgm/vendor/uisfx/LICENSE](portals/cgm/vendor/uisfx/LICENSE), [portals/cgm/vendor/uisfx/LICENSE-AUDIO](portals/cgm/vendor/uisfx/LICENSE-AUDIO), [`README.md`](portals/cgm/vendor/uisfx/README.md)
+  - `icm`: [portals/icm/vendor/uisfx/LICENSE](portals/icm/vendor/uisfx/LICENSE), [portals/icm/vendor/uisfx/LICENSE-AUDIO](portals/icm/vendor/uisfx/LICENSE-AUDIO), [`README.md`](portals/icm/vendor/uisfx/README.md)
+  - `igm`: [portals/igm/vendor/uisfx/LICENSE](portals/igm/vendor/uisfx/LICENSE), [portals/igm/vendor/uisfx/LICENSE-AUDIO](portals/igm/vendor/uisfx/LICENSE-AUDIO), [`README.md`](portals/igm/vendor/uisfx/README.md)
+  - `ism`: [portals/ism/vendor/uisfx/LICENSE](portals/ism/vendor/uisfx/LICENSE), [portals/ism/vendor/uisfx/LICENSE-AUDIO](portals/ism/vendor/uisfx/LICENSE-AUDIO), [`README.md`](portals/ism/vendor/uisfx/README.md)
 
 ### 1.4 Story Ambient Music (`portals/learn/how-a-spectrum-is-made/`)
-- **Files:** `portals/learn/how-a-spectrum-is-made/js/ui/sound.js`, `portals/learn/how-a-spectrum-is-made/media/music.json`, `portals/learn/how-a-spectrum-is-made/media/MUSIC_LICENSE.txt`
-- **License:** First-party procedural Web Audio API synthesis (`CC0-1.0` for synthesized audio output; `MIT` for `js/ui/sound.js`). No external or commercial audio recordings are bundled.
+- **Files:** [`sound.js`](portals/learn/how-a-spectrum-is-made/js/ui/sound.js), [`music.json`](portals/learn/how-a-spectrum-is-made/media/music.json)
+- **License file:** [portals/learn/how-a-spectrum-is-made/media/MUSIC_LICENSE.txt](portals/learn/how-a-spectrum-is-made/media/MUSIC_LICENSE.txt)
+- **License:** First-party procedural Web Audio API synthesis (`CC0-1.0` for synthesized audio output; `MIT` for `js/ui/sound.js`). No external or pre-recorded audio files are bundled.
 
 ---
 
-## 2. Self-Hosted Fonts (`portals/*/fonts/`, SIL Open Font License 1.1)
+## 2. Self-Hosted Fonts, Vector Glyphs & Zero-Google-Fonts CSP Privacy Note
 
-All webfont subsets are self-hosted with zero external CDN requests under the **SIL Open Font License, Version 1.1** (`OFL.txt` included alongside the font files):
+All portal webfont subsets are self-hosted locally with zero external CDN requests under the **SIL Open Font License, Version 1.1** (`OFL.txt` bundled beside each font set):
 
-1. **Space Grotesk** (`portals/{cgm,icm,igm,ism}/fonts/space-grotesk-*.woff2`)
-   - Copyright 2020 The Space Grotesk Project Authors (<https://github.com/floriankarsten/space-grotesk>)
-   - License: SIL OFL 1.1 (`portals/*/fonts/OFL.txt`)
-2. **JetBrains Mono** (`portals/{cgm,icm,igm,ism}/fonts/jetbrains-mono-*.woff2`)
-   - Copyright 2020 The JetBrains Mono Project Authors (<https://github.com/JetBrains/JetBrainsMono>)
-   - License: SIL OFL 1.1 (`portals/*/fonts/OFL.txt`)
-3. **Newsreader** (`portals/{cgm,icm,igm,ism}/fonts/newsreader/newsreader-display-latin*.woff2`)
-   - Copyright 2020 The Newsreader Project Authors (<http://github.com/productiontype/Newsreader>), sourced from `@fontsource-variable/newsreader` 5.3.0 (Modified Version per OFL §1 static instancing/subsetting via `fontTools`)
-   - License: SIL OFL 1.1 (`portals/*/fonts/newsreader/OFL.txt`)
+1. **Space Grotesk** & **JetBrains Mono** (`portals/{cgm,icm,igm,ism}/fonts/{space-grotesk-*,jetbrains-mono-*}.woff2`; fetched 2026-11-11 from `fonts.gstatic.com` as unmodified Google Fonts variable-weight `.woff2` subsets — see [`portals/cgm/fonts/README.md`](portals/cgm/fonts/README.md)):
+   - `Copyright 2020 The Space Grotesk Project Authors` (<https://github.com/floriankarsten/space-grotesk>)
+   - `Copyright 2020 The JetBrains Mono Project Authors` (<https://github.com/JetBrains/JetBrainsMono>)
+   - License files (SIL OFL 1.1): [portals/cgm/fonts/OFL.txt](portals/cgm/fonts/OFL.txt), [portals/icm/fonts/OFL.txt](portals/icm/fonts/OFL.txt), [portals/igm/fonts/OFL.txt](portals/igm/fonts/OFL.txt), [portals/ism/fonts/OFL.txt](portals/ism/fonts/OFL.txt)
+2. **Newsreader** (`portals/{cgm,icm,igm,ism}/fonts/newsreader/newsreader-display-latin*.woff2`; static display instances built with `fontTools` 4.68 from `@fontsource-variable/newsreader` 5.3.0 per OFL §1 — see [`portals/cgm/fonts/newsreader/README.md`](portals/cgm/fonts/newsreader/README.md)):
+   - `Copyright 2020 The Newsreader Project Authors` (<http://github.com/productiontype/Newsreader>)
+   - License files (SIL OFL 1.1): [portals/cgm/fonts/newsreader/OFL.txt](portals/cgm/fonts/newsreader/OFL.txt), [portals/icm/fonts/newsreader/OFL.txt](portals/icm/fonts/newsreader/OFL.txt), [portals/igm/fonts/newsreader/OFL.txt](portals/igm/fonts/newsreader/OFL.txt), [portals/ism/fonts/newsreader/OFL.txt](portals/ism/fonts/newsreader/OFL.txt)
+3. **Computer Modern Vector Glyph Outlines** ([`portals/shared/js/cm_font.js`](portals/shared/js/cm_font.js)):
+   - Vector glyph outlines (`cmr10`, `cmmi10`, `cmsy10`, `cmex10`) extracted from Matplotlib's `mpl-data/fonts/ttf/cm*.ttf` for offline PDF/SVG/Canvas figure rendering.
+
+### CSP & Zero-Google-Fonts Privacy Note
+- Neither the desktop/web UI ([`ui/index.html`](ui/index.html)) nor the Tauri desktop shell ([`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json)) loads fonts from `fonts.googleapis.com` or `fonts.gstatic.com`.
+- Both [`ui/index.html`](ui/index.html) (`<meta http-equiv="Content-Security-Policy">`) and [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) (`app.security.csp`) enforce `default-src 'self' tauri:` and `font-src 'self' data: http://127.0.0.1:*`.
+- [`crates/cgs-server/src/lib.rs`](crates/cgs-server/src/lib.rs) and [`crates/cgs-server/src/routes_hosted.rs`](crates/cgs-server/src/routes_hosted.rs) serve bundled `.woff2` fonts locally from `/portals/fonts/*`, attach `Referrer-Policy: no-referrer` on auth redirects, and [`crates/cgs-server/src/ai_workspace.rs`](crates/cgs-server/src/ai_workspace.rs) sets `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'` on its OAuth callback page.
 
 ---
 
-## 3. Web Frontend Dependencies (`ui/package.json`, `ui/package-lock.json`, bundled into `ui/dist/`)
+## 3. Bundled Scientific Lookup Tables & Atomic Data (`crates/cgs-core/data/`, `portals/*/data/`)
 
-Production runtime packages bundled into `ui/dist/` (shipped in Tauri desktop installers, Docker, and Apptainer images):
+Full scientific citations, DOIs, quantization details, and upstream data-use terms are documented in [USEOFDATA.md](USEOFDATA.md). Note that no upstream license text files are bundled for CLOUDY or STScI COS LSFs:
 
-| Package | Version | License | Purpose |
+- **CLOUDY `c17.03` (FG11 UVB) Lookup Tables:**
+  - Ionization fractions: [`crates/cgs-core/data/cloudy_ions_16.bin`](crates/cgs-core/data/cloudy_ions_16.bin), [`crates/cgs-core/data/cloudy_ions_meta.json`](crates/cgs-core/data/cloudy_ions_meta.json)
+  - Volume emissivity (`z = 0`): [`crates/cgs-core/data/cloudy_emissivity_z0.bin`](crates/cgs-core/data/cloudy_emissivity_z0.bin), [`crates/cgs-core/data/cloudy_emissivity_meta.json`](crates/cgs-core/data/cloudy_emissivity_meta.json) (also mirrored in `portals/{cgm,icm,igm,ism}/data/cloudy_emissivity_*`)
+- **CLOUDY `c23.01` (FG20 UVB) Lookup Tables:**
+  - Ionization fractions: [`crates/cgs-core/data/cloudy_ions_16_c23_fg20.bin`](crates/cgs-core/data/cloudy_ions_16_c23_fg20.bin), [`crates/cgs-core/data/cloudy_ions_extra_c23_fg20.bin`](crates/cgs-core/data/cloudy_ions_extra_c23_fg20.bin), [`crates/cgs-core/data/cloudy_ions_c23_fg20_meta.json`](crates/cgs-core/data/cloudy_ions_c23_fg20_meta.json)
+- **HST/COS Theoretical FUV Line Spread Functions:**
+  - [`crates/cgs-core/data/cos_lsf/README.md`](crates/cgs-core/data/cos_lsf/README.md), [`G130M_1291_LP4.txt`](crates/cgs-core/data/cos_lsf/G130M_1291_LP4.txt), [`G160M_1611_LP4.txt`](crates/cgs-core/data/cos_lsf/G160M_1611_LP4.txt) (derived from STScI `aa_LSFTable_{G130M_1291,G160M_1611}_LP4_cn.dat`)
+- **Atomic Transition Constants (Morton 2003, Verner et al. 1996, NIST ASD):**
+  - No external NIST ASD table files are bundled. Transition wavelengths, oscillator strengths, and damping constants are compiled in [`crates/cgs-core/src/ionization.rs`](crates/cgs-core/src/ionization.rs) (`ION_SPECS`, with `FeXVII` 15.014 Å `f_osc = 2.31` and `gamma_s = 2.28e13` from the NIST Atomic Spectra Database; see [`docs/VALIDATION_THOR_SALSA.md`](docs/VALIDATION_THOR_SALSA.md)), mirrored in [`python/cgs_client/cgs_client/atomic_data.py`](python/cgs_client/cgs_client/atomic_data.py) and [`ui/src/lib/lineListOverlay.ts`](ui/src/lib/lineListOverlay.ts).
+- **Trident Line Lists:**
+  - **No Trident line list data files are bundled in this repository.** [`crates/cgs-core/src/io/trident.rs`](crates/cgs-core/src/io/trident.rs) is a first-party Rust LightRay importer, and [`crates/cgs-core/src/io/temet_spectra.rs`](crates/cgs-core/src/io/temet_spectra.rs) (`SALSA_LINES`) stores Morton (2003) / `temet/spectra/util.py` constants. Optional `trident` is only fetched on demand into a user-installed `uv` environment via [`toolkits/envs/cgm/pyproject.toml`](toolkits/envs/cgm/pyproject.toml).
+
+---
+
+## 4. Web Frontend Dependencies (`ui/package.json`, `ui/package-lock.json`)
+
+Production runtime dependencies bundled into `ui/dist/` (shipped in Tauri desktop installers, Docker, and Apptainer images):
+
+| Package | Resolved Version | License | Purpose |
 | :--- | :--- | :--- | :--- |
 | `@xterm/xterm` | `6.0.0` | MIT | Embedded interactive terminal drawer |
 | `@xterm/addon-fit` | `0.11.0` | MIT | Terminal viewport auto-resize addon |
 
-CI checks the production tree against an allow list of permissive licences (`security-audit` job); the Rust tree is checked by `cargo deny` (`deny.toml`).
+Build- and test-time `devDependencies` (not shipped in runtime bundles; exact resolved versions in [`ui/package-lock.json`](ui/package-lock.json)):
+- `esbuild` `0.28.2` (MIT)
+- `happy-dom` `21.0.4` (MIT)
+- `typescript` `7.0.2` (Apache-2.0)
+- `vite` `8.4.1` (MIT)
 
-Build-time `devDependencies` (not shipped in runtime bundles): `vite` (`6.4.6`, MIT), `esbuild` (`0.25.12`, MIT), `typescript` (`5.9.3`, Apache-2.0), and their transitive `ui/package-lock.json` tree (`MIT`, `ISC`, `BSD-3-Clause`, `Apache-2.0`).
+Across all 101 locked packages in [`ui/package-lock.json`](ui/package-lock.json), declared licenses are `MIT`, `ISC`, `BSD-2-Clause`, `BSD-3-Clause`, `Apache-2.0`, and `MPL-2.0` (`lightningcss` dev-only transitive dependency of `vite`). Production packages are verified in CI against the permissive license allow-list.
 
 ---
 
-## 4. Bundled `uv` Environment Manager (`scripts/fetch_uv.sh`, `toolkits/envs/uv-pins.txt`)
+## 5. Bundled `uv` Environment Manager (`toolkits/envs/uv-pins.txt`, `scripts/fetch_uv.sh`)
 
-Desktop releases (`.github/workflows/release.yml`, bundled inside `toolkits/envs/`) and Docker/Apptainer container images (`/usr/local/bin/uv`) redistribute the pinned, SHA-256-verified **`uv`** (`0.12.19`) binary archive:
+Desktop releases (`.github/workflows/release.yml`) and Docker/Apptainer container images (`/usr/local/bin/uv`) redistribute the pinned, SHA-256-verified **`uv`** (`0.12.19`) binary archive configured in [`toolkits/envs/uv-pins.txt`](toolkits/envs/uv-pins.txt) and [`scripts/fetch_uv.sh`](scripts/fetch_uv.sh):
 
 - **Project:** `uv` — <https://github.com/astral-sh/uv>
 - **Copyright:** Astral Software Inc.
@@ -72,34 +105,39 @@ Desktop releases (`.github/workflows/release.yml`, bundled inside `toolkits/envs
 
 ---
 
-## 5. Rust Workspace & Tauri Desktop Dependencies (`Cargo.toml`, `crates/*/Cargo.toml`, `src-tauri/Cargo.toml`)
+## 6. Rust Workspace & Tauri Desktop Dependencies (`Cargo.lock`, `src-tauri/Cargo.lock`, `deny.toml`)
 
-HaloSight's Rust engine (`cgs-core`, `cgs-server`, `cgs-cli`, 274 external workspace crates) and Tauri desktop shell (`halosight-desktop` in `src-tauri/`, 591 external crates) link against crates.io dependencies under the following licenses (verified via `cargo metadata`):
+Exact crate versions, registries, and checksums are recorded in the workspace lockfile ([`Cargo.lock`](Cargo.lock)) and desktop shell lockfile ([`src-tauri/Cargo.lock`](src-tauri/Cargo.lock)), audited in CI by `cargo-deny` using [`deny.toml`](deny.toml):
 
-- **Permissive licenses:** `MIT`, `Apache-2.0`, `MIT OR Apache-2.0` (including `WITH LLVM-exception`), `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unlicense`, `0BSD`, `BSL-1.0`, `CC0-1.0`, `MIT-0`, `Unicode-3.0` (`icu_*`), `CDLA-Permissive-2.0` (`webpki-roots`).
-- **Weak-copyleft / dual-licensed crates:** `MPL-2.0` (Tauri Linux GTK/WebKit/tray bindings and transitive helpers; also `lightningcss`, a dev-only npm build dependency of vite 8 that is not shipped), and `LGPL-2.1-or-later` only as a disjunctive alternative in dual/triple-licensed crates (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, where the permissive `MIT` / `Apache-2.0` option applies).
-- **Direct workspace dependencies:** `axum`, `tokio`, `tokio-util`, `tower`, `tower-http`, `http-body-util`, `reqwest`, `rayon`, `kiddo`, `serde`, `serde_json`, `thiserror`, `byteorder`, `bytes`, `flate2`, `zip`, `clap`, `sysinfo`, `tracing`, `tracing-subscriber`, `portable-pty`, `toml`, `libc`, and `tauri` / `tauri-build` / `tauri-plugin-updater` / `tauri-plugin-opener` / `getrandom` / `webkit2gtk` in `src-tauri`.
-
----
-
-## 6. Container Runtime Python & System Packages (`Dockerfile`, `packaging/halosight.def`)
-
-The Docker and Apptainer container images install Python 3 (`PSF-2.0`), Debian Bookworm base packages (`ca-certificates`, `curl`), and scientific Python libraries:
-
-- `numpy` (BSD-3-Clause)
-- `h5py` (BSD-3-Clause)
-- `scipy` (BSD-3-Clause)
-- `yt` (`>=4.3,<5`, BSD-3-Clause)
-
-Optional browser-loaded features (not vendored in HaloSight): WebLLM / Qwen2.5-1.5B-Instruct weights (Apache-2.0) and MediaPipe Face Landmarker / Gesture Recognizer (Apache-2.0), downloaded directly by the user's browser only when explicitly enabled.
+- **Workspace ([`Cargo.toml`](Cargo.toml), [`Cargo.lock`](Cargo.lock)):** 294 packages (3 local workspace crates: `cgs-core`, `cgs-server`, `cgs-cli`, plus 291 external crates.io crates).
+- **Tauri Desktop Shell ([`src-tauri/Cargo.toml`](src-tauri/Cargo.toml), [`src-tauri/Cargo.lock`](src-tauri/Cargo.lock)):** 572 packages (`halosight-desktop`, local path crates `cgs-core` and `cgs-server`, plus 569 external crates.io crates).
+- **License expressions verified in lockfiles:**
+  - **Permissive:** `MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `0BSD`, `Unlicense`, `BSL-1.0`, `CC0-1.0`, `MIT-0`, `Unicode-3.0` (`icu_*`, `litemap`, `tinystr`, `writeable`, `yoke`, `zerofrom`, `zerotrie`, `zerovec`), and `CDLA-Permissive-2.0` (`webpki-roots`, `webpki-root-certs`).
+  - **Weak-copyleft / disjunctive:** `MPL-2.0` in `src-tauri` desktop dependencies (`cssparser`, `cssparser-macros`, `dtoa-short`, `option-ext`, `selectors`), and `LGPL-2.1-or-later` only as a disjunctive option in `r-efi` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, where `MIT` / `Apache-2.0` applies).
 
 ---
 
-The UI loads no web fonts from Google or any other CDN: fonts are self-hosted (Section 2) and the Content Security Policy in `ui/index.html` and `src-tauri/tauri.conf.json` names no Google Fonts host.
+## 7. Python SDK, Managed `uv` Lockfiles & Container Runtime Packages
 
-## 7. Standard License Texts
+- **Python Client SDK ([`python/cgs_client/pyproject.toml`](python/cgs_client/pyproject.toml)):** `cgs-client` `0.9.4`, licensed under `MIT`, with zero mandatory runtime dependencies (`dependencies = []`; optional `numpy>=1.22` extra and `dev` extras `pytest>=7.0`, `numpy>=1.22`, `h5py>=3.8`).
+- **Managed `uv` Toolkit Lockfiles (optional, not bundled in source/installers; resolved on demand by `uv` from PyPI/git):**
+  - [`toolkits/envs/cgm/pyproject.toml`](toolkits/envs/cgm/pyproject.toml) / [`toolkits/envs/cgm/uv.lock`](toolkits/envs/cgm/uv.lock) (144 locked packages)
+  - [`toolkits/envs/cigale/pyproject.toml`](toolkits/envs/cigale/pyproject.toml) / [`toolkits/envs/cigale/uv.lock`](toolkits/envs/cigale/uv.lock) (24 locked packages)
+  - [`toolkits/envs/dyn/pyproject.toml`](toolkits/envs/dyn/pyproject.toml) / [`toolkits/envs/dyn/uv.lock`](toolkits/envs/dyn/uv.lock) (102 locked packages)
+  - [`toolkits/envs/jax/pyproject.toml`](toolkits/envs/jax/pyproject.toml) / [`toolkits/envs/jax/uv.lock`](toolkits/envs/jax/uv.lock) (61 locked packages)
+  - [`toolkits/envs/ppxf/pyproject.toml`](toolkits/envs/ppxf/pyproject.toml) / [`toolkits/envs/ppxf/uv.lock`](toolkits/envs/ppxf/uv.lock) (19 locked packages)
+  - [`toolkits/envs/radex/pyproject.toml`](toolkits/envs/radex/pyproject.toml) / [`toolkits/envs/radex/uv.lock`](toolkits/envs/radex/uv.lock) (12 locked packages)
+  - [`toolkits/envs/sed/pyproject.toml`](toolkits/envs/sed/pyproject.toml) / [`toolkits/envs/sed/uv.lock`](toolkits/envs/sed/uv.lock) (55 locked packages)
+- **Container Runtime Python Packages ([`Dockerfile`](Dockerfile), [`packaging/halosight.def`](packaging/halosight.def)):**
+  - Debian Bookworm slim base packages (`ca-certificates`, `curl`, `python3`, `python3-venv`) and pinned scientific Python wheels: `numpy==2.4.6`, `h5py==3.16.0`, `scipy==1.17.1`, and `yt==4.4.4` (all BSD-3-Clause).
+- **Optional Browser-Loaded Features (not bundled in this repository):**
+  - WebLLM (`@mlc-ai/web-llm`, Apache-2.0) / Qwen2.5-1.5B-Instruct weights (Apache-2.0) via `cdn.jsdelivr.net` and MediaPipe Face Landmarker / Gesture Recognizer (Apache-2.0), loaded only when explicitly activated by the user.
 
-### MIT License (Three.js, KaTeX, uisfx, @xterm/*, uv MIT option)
+---
+
+## 8. Standard License Texts
+
+### MIT License (`LICENSE`, Three.js, KaTeX, uisfx, `@xterm/*`, `uv` MIT option)
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining a copy
@@ -121,7 +159,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Apache License, Version 2.0 (uv Apache-2.0 option, Rust Apache-2.0 crates, TypeScript)
+### Apache License, Version 2.0 (`uv` Apache-2.0 option, Rust Apache-2.0 crates, TypeScript)
 
 ```text
 Licensed under the Apache License, Version 2.0 (the "License");
@@ -139,4 +177,4 @@ limitations under the License.
 
 ### SIL Open Font License, Version 1.1 (Space Grotesk, JetBrains Mono, Newsreader)
 
-The full SIL Open Font License 1.1 text and per-font copyright lines are bundled with the font files in `portals/{cgm,icm,igm,ism}/fonts/OFL.txt` and `portals/{cgm,icm,igm,ism}/fonts/newsreader/OFL.txt` (also available at <https://scripts.sil.org/OFL>).
+The full SIL Open Font License 1.1 text and per-font copyright lines are bundled with the font files in [portals/cgm/fonts/OFL.txt](portals/cgm/fonts/OFL.txt) and [portals/cgm/fonts/newsreader/OFL.txt](portals/cgm/fonts/newsreader/OFL.txt) (and mirrored under `portals/{icm,igm,ism}/fonts/`, also available at <https://scripts.sil.org/OFL>).
