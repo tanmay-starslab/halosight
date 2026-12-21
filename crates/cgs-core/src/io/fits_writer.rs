@@ -132,9 +132,24 @@ fn finalize_card(card_str: &str) -> [u8; FITS_CARD_BYTES] {
     buf
 }
 
+/// Sanitize a FITS header keyword per FITS Standard §4.1.2.1 (`A-Z`, `0-9`, `-`, `_`, max 8 bytes).
+fn sanitize_fits_keyword(keyword: &str) -> String {
+    let mut out = String::with_capacity(8);
+    for ch in keyword.chars() {
+        if out.len() >= 8 {
+            break;
+        }
+        let up = ch.to_ascii_uppercase();
+        if up.is_ascii_uppercase() || up.is_ascii_digit() || up == '-' || up == '_' {
+            out.push(up);
+        }
+    }
+    out
+}
+
 /// Format a FITS header keyword into an exact 8-byte printable ASCII field without UTF-8 slicing.
 fn format_fits_keyword(keyword: &str) -> String {
-    format!("{:<8}", sanitize_fits_ascii(keyword, 8))
+    format!("{:<8}", sanitize_fits_keyword(keyword))
 }
 
 /// Build a standard 80-byte FITS logical header card (`T` / `F` at column 30).
@@ -171,7 +186,20 @@ fn format_fits_f64(val: f64) -> String {
             return normalized;
         }
     }
-    format!("{v:.10E}")
+    let exp = format!("{v:.10E}");
+    if exp.parse::<f64>().is_ok_and(f64::is_finite) {
+        return exp;
+    }
+    // Near f64::MAX/MIN, rounding at 10 decimal digits can overflow f64 on parse-back.
+    let exp_hi = format!("{v:.12E}");
+    if exp_hi.len() <= 20 && exp_hi.parse::<f64>().is_ok_and(f64::is_finite) {
+        return exp_hi;
+    }
+    if v.is_sign_negative() {
+        "-1.7976931348E+308".to_string()
+    } else {
+        "1.7976931348E+308".to_string()
+    }
 }
 
 /// Build a standard 80-byte FITS floating-point header card (right-aligned in columns 11..=30).
@@ -380,15 +408,17 @@ pub fn write_spectrum_fits_1d(
     } else {
         25.0
     };
-    let object_str = if meta.object.trim().is_empty() {
+    let clean_object = sanitize_fits_ascii(&meta.object, 64);
+    let object_str = if clean_object.is_empty() {
         "CGS-Sightline"
     } else {
-        meta.object.trim()
+        clean_object.as_str()
     };
-    let ion_str = if meta.ion.trim().is_empty() {
+    let clean_ion = sanitize_fits_ascii(&meta.ion, 64);
+    let ion_str = if clean_ion.is_empty() {
         "HI_1216"
     } else {
-        meta.ion.trim()
+        clean_ion.as_str()
     };
 
     let cards: Vec<[u8; FITS_CARD_BYTES]> = vec![
@@ -596,8 +626,16 @@ pub fn write_image_fits_2d_with_cards(
     {
         cards.push(card_string("DEPOSIT", dep, "SPH kernel deposition method"));
     }
+    const RESERVED_IMAGE_KEYWORDS: &[&str] = &[
+        "SIMPLE", "BITPIX", "NAXIS", "NAXIS1", "NAXIS2", "EXTEND", "END", "CONTINUE", "COMMENT",
+        "HISTORY",
+    ];
     for (k, v) in extra {
-        cards.push(card_string(k, v, "render setting"));
+        let sanitized = sanitize_fits_keyword(k);
+        if sanitized.is_empty() || RESERVED_IMAGE_KEYWORDS.contains(&sanitized.as_str()) {
+            continue;
+        }
+        cards.push(card_string(&sanitized, v, "render setting"));
     }
     cards.push(finalize_card("END"));
 
@@ -1016,5 +1054,200 @@ mod tests {
         let spec_cube = parse_fits_cube_from_bytes(&spec_bytes).unwrap();
         assert!(spec_cube.get(1, 1, 0).unwrap().is_nan(), "1D spectrum flux NaN must be preserved");
         assert!(spec_cube.get(1, 3, 0).unwrap().is_nan(), "1D spectrum tau NaN must be preserved");
+    }
+
+    #[test]
+    fn test_fits_keyword_sanitization_and_reserved_extra_card_filtering() {
+        // Every card produced from messy keywords stays strictly 80 printable ASCII bytes
+        // with only [A-Z0-9_-] padded right with spaces in bytes 0..8.
+        for raw_kw in [
+            "lowerkey",
+            "a=b/c'd",
+            "foo bar",
+            "VERY_LONG_KEYWORD_12345",
+            "A\nB\tC\0D",
+            "===",
+            "",
+        ] {
+            for card in [
+                card_logical(raw_kw, true, "c\nm"),
+                card_int(raw_kw, i64::MIN, "min"),
+                card_float(raw_kw, f64::MAX, "max"),
+                card_string(raw_kw, "val/'with'quotes\n\té", "x".repeat(120).as_str()),
+            ] {
+                assert_eq!(card.len(), FITS_CARD_BYTES);
+                assert!(card.iter().all(|&b| (0x20..=0x7E).contains(&b)));
+                let kw_field = std::str::from_utf8(&card[..8]).unwrap();
+                let trimmed = kw_field.trim_end_matches(' ');
+                assert!(
+                    trimmed
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-' || b == b'_'),
+                    "invalid keyword bytes in '{kw_field}' from '{raw_kw}'"
+                );
+                assert_eq!(&card[8..10], b"= ");
+            }
+        }
+
+        // write_image_fits_2d_with_cards drops empty/reserved extras and sanitizes valid extras
+        let extras = vec![
+            ("END".to_string(), "bad".to_string()),
+            ("simple".to_string(), "F".to_string()),
+            ("BITPIX".to_string(), "8".to_string()),
+            ("NAXIS".to_string(), "0".to_string()),
+            ("NAXIS1".to_string(), "999".to_string()),
+            ("NAXIS2".to_string(), "999".to_string()),
+            ("EXTEND".to_string(), "F".to_string()),
+            ("COMMENT".to_string(), "skip".to_string()),
+            ("HISTORY".to_string(), "skip".to_string()),
+            ("CONTINUE".to_string(), "skip".to_string()),
+            ("===".to_string(), "skip".to_string()),
+            ("my=key".to_string(), "ok'1".to_string()),
+        ];
+        let bytes = write_image_fits_2d_with_cards(
+            &[1.0_f32, 2.0, 3.0, 4.0],
+            2,
+            2,
+            &ImageFitsMeta::default(),
+            &extras,
+        );
+        assert_eq!(bytes.len() % FITS_BLOCK_BYTES, 0);
+        let hdr = std::str::from_utf8(&bytes[..FITS_BLOCK_BYTES]).unwrap();
+        let cards: Vec<&str> = hdr
+            .as_bytes()
+            .chunks_exact(FITS_CARD_BYTES)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect();
+        assert_eq!(cards.iter().filter(|c| c.starts_with("SIMPLE  ")).count(), 1);
+        assert_eq!(cards.iter().filter(|c| c.starts_with("BITPIX  ")).count(), 1);
+        assert_eq!(cards.iter().filter(|c| c.starts_with("NAXIS   ")).count(), 1);
+        assert_eq!(cards.iter().filter(|c| c.starts_with("NAXIS1  ")).count(), 1);
+        assert_eq!(cards.iter().filter(|c| c.starts_with("NAXIS2  ")).count(), 1);
+        assert_eq!(cards.iter().filter(|c| c.starts_with("END     ")).count(), 1);
+        assert!(cards.iter().any(|c| c.starts_with("MYKEY   = 'ok''1   '")));
+
+        let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
+        assert_eq!(cube.data, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn test_card_string_roundtrip_escaping_and_format_f64_bounds() {
+        // Exact round-trip for 33 single quotes (66 escaped bytes + 2 quotes = 68 <= 70)
+        // and safe non-splitting truncation for 34 single quotes
+        for (n_quotes, expected_roundtrip) in [(33usize, 33usize), (34usize, 33usize)] {
+            let val = "'".repeat(n_quotes);
+            let meta = ImageFitsMeta {
+                object: val,
+                bunit: "erg/s/cm2/A".to_string(),
+                ..ImageFitsMeta::default()
+            };
+            let bytes = write_image_fits_2d(&[1.0_f32], 1, 1, &meta);
+            let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
+            assert_eq!(cube.object, "'".repeat(expected_roundtrip));
+            assert_eq!(cube.unit, "erg/s/cm2/A");
+        }
+
+        // Embedded leading/trailing quotes + overlong string (>64 chars)
+        let meta = ImageFitsMeta {
+            object: "'NGC/1234'".to_string(),
+            map_kind: "x".repeat(100),
+            ..ImageFitsMeta::default()
+        };
+        let bytes = write_image_fits_2d(&[2.5_f32], 1, 1, &meta);
+        assert!(bytes[..FITS_BLOCK_BYTES]
+            .iter()
+            .all(|&b| (0x20..=0x7E).contains(&b)));
+        let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
+        assert_eq!(cube.object, "'NGC/1234'");
+
+        // format_fits_f64 always fits in 20 chars and sanitizes non-finite scalars
+        for v in [
+            0.0,
+            -0.0,
+            1e-4,
+            9.99999999e8,
+            f64::MAX,
+            f64::MIN,
+            f64::MIN_POSITIVE,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let s = format_fits_f64(v);
+            assert!(s.len() <= 20, "format_fits_f64({v}) exceeded 20 chars: '{s}'");
+            assert!(s.parse::<f64>().unwrap().is_finite());
+        }
+        assert_eq!(format_fits_f64(-0.0), "0.0");
+        assert_eq!(format_fits_f64(f64::NAN), "0.0");
+        assert_eq!(format_fits_f64(f64::INFINITY), "0.0");
+        assert_eq!(format_fits_f64(f64::NEG_INFINITY), "0.0");
+    }
+
+    #[test]
+    fn test_writers_handle_empty_short_and_non_finite_roundtrips() {
+        // 0x0 with empty slice clamps to 1x1 NaN valid FITS
+        let empty_img = write_image_fits_2d(&[], 0, 0, &ImageFitsMeta::default());
+        assert_eq!(empty_img.len(), FITS_BLOCK_BYTES * 2);
+        let cube_empty = parse_fits_cube_from_bytes(&empty_img).unwrap();
+        assert_eq!((cube_empty.nx, cube_empty.ny, cube_empty.nz), (1, 1, 1));
+        assert!(cube_empty.data[0].is_nan());
+        assert_eq!(cube_empty.finite_count, 0);
+
+        // Short slice + -Inf/+Inf/NaN pads missing tail with NaN and never leaks ±Inf
+        let partial_img = write_image_fits_2d(
+            &[1.0_f32, f32::NEG_INFINITY, f32::INFINITY],
+            2,
+            2,
+            &ImageFitsMeta {
+                bunit: "DIMENSIONLESS".to_string(),
+                crpix1: f64::NAN,
+                crpix2: f64::INFINITY,
+                crval1: f64::NEG_INFINITY,
+                cdelt1: 0.0,
+                cdelt2: f64::NAN,
+                redshift: f64::INFINITY,
+                ..ImageFitsMeta::default()
+            },
+        );
+        let cube_p = parse_fits_cube_from_bytes(&partial_img).unwrap();
+        assert_eq!(cube_p.unit, "");
+        assert_eq!(cube_p.data[0], 1.0);
+        assert!(cube_p.data[1].is_nan());
+        assert!(cube_p.data[2].is_nan());
+        assert!(cube_p.data[3].is_nan());
+        assert!(cube_p.data.iter().all(|v| !v.is_infinite()));
+        assert!(cube_p.crpix[0].is_finite() && cube_p.cdelt[0].is_finite());
+
+        // 1D spectrum with non-ASCII-only metadata, negative/non-finite error, huge velocities
+        let spec_meta = SpectrumExportMeta {
+            object: "\n\t\u{00e9}".to_string(),
+            ion: "\r\u{03bb}".to_string(),
+            lambda_rest_a: 1e30,
+            redshift: 1e20,
+            resolving_power: f64::NAN,
+            snr: -5.0,
+        };
+        let spec_bytes = write_spectrum_fits_1d(
+            &[-1e308, 0.0, 1e308],
+            &[f64::NEG_INFINITY, 0.5, f64::INFINITY],
+            &[-0.1, f64::INFINITY, 0.05],
+            &[f64::NAN, 1e300, -1.0],
+            &spec_meta,
+        )
+        .unwrap();
+        let spec_cube = parse_fits_cube_from_bytes(&spec_bytes).unwrap();
+        assert_eq!(spec_cube.object, "CGS-Sightline");
+        assert!(spec_cube.data.iter().all(|v| !v.is_infinite()));
+        assert!(spec_cube.get(0, 0, 0).unwrap().is_nan(), "f64->f32 overflow wavelength -> NaN");
+        assert!(spec_cube.get(0, 1, 0).unwrap().is_nan(), "-Inf flux -> NaN");
+        assert!((spec_cube.get(1, 1, 0).unwrap() - 0.5).abs() < 1e-6);
+        assert!(spec_cube.get(2, 1, 0).unwrap().is_nan(), "+Inf flux -> NaN");
+        assert!(spec_cube.get(0, 2, 0).unwrap().is_nan(), "negative error -> NaN");
+        assert!(spec_cube.get(1, 2, 0).unwrap().is_nan(), "+Inf error -> NaN");
+        assert!((spec_cube.get(2, 2, 0).unwrap() - 0.05).abs() < 1e-6);
+        assert!(spec_cube.get(0, 3, 0).unwrap().is_nan(), "NaN tau -> NaN");
+        assert!(spec_cube.get(1, 3, 0).unwrap().is_nan(), "overflow tau -> NaN");
+        assert!(spec_cube.get(2, 3, 0).unwrap().is_nan(), "negative tau -> NaN");
+        assert!(spec_cube.cdelt[0].is_finite());
     }
 }
