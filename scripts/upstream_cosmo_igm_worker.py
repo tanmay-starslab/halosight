@@ -473,13 +473,10 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
                 continue
             raw_m = None
             for key in ("log10_mass", "log_m", "logM", "log10_m200m", "log10_m200c", "M_halo", "mass"):
-                if (
-                    key in row
-                    and not isinstance(row[key], bool)
-                    and isinstance(row[key], (int, float))
-                    and math.isfinite(row[key])
-                ):
-                    cand = float(row[key])
+                if key in row and not isinstance(row[key], bool) and isinstance(row[key], (int, float)):
+                    cand = _finite_or_none(row[key])
+                    if cand is None:
+                        continue
                     if cand > 30.0:
                         cand = math.log10(cand)
                     elif cand <= 0.0:
@@ -490,16 +487,12 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
             if raw_m is None:
                 continue
             raw_z = row.get("z", row.get("redshift", z))
-            row_z = (
-                float(raw_z)
-                if (
-                    not isinstance(raw_z, bool)
-                    and isinstance(raw_z, (int, float))
-                    and math.isfinite(raw_z)
-                    and 0.0 <= float(raw_z) <= 15.0
-                )
-                else z
+            cand_z = (
+                _finite_or_none(raw_z)
+                if (not isinstance(raw_z, bool) and isinstance(raw_z, (int, float)))
+                else None
             )
+            row_z = cand_z if (cand_z is not None and 0.0 <= cand_z <= 15.0) else z
             m_val = 10.0**raw_m
             c_row = float(concentration.concentration(m_val, mdef, row_z, model=conc_model))
             hmf_row = float(
@@ -2639,7 +2632,7 @@ def run_cigale(req: dict[str, Any]) -> dict[str, Any]:
         fail("cigale", "pcigale_ini configuration must be a string")
     if "\x00" in raw_ini:
         fail("cigale", "pcigale_ini configuration contains forbidden NUL byte")
-    if len(raw_ini.encode("utf-8")) > _MAX_CIGALE_INI_BYTES:
+    if len(raw_ini) > _MAX_CIGALE_INI_BYTES or len(raw_ini.encode("utf-8")) > _MAX_CIGALE_INI_BYTES:
         fail("cigale", f"pcigale_ini exceeds {_MAX_CIGALE_INI_BYTES} byte limit")
     ini_text = raw_ini.strip()
     if not ini_text:

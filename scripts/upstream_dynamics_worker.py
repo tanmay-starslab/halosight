@@ -43,7 +43,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 
 _MAX_STDIN_CHARS = 16 * 1024 * 1024
-_MAX_IC_TEXT_BYTES = 16 * 1024 * 1024
+_MAX_IC_TEXT_BYTES = 25 * 1024 * 1024
 _MAX_IC_FITS_BYTES = 64 * 1024 * 1024
 _VALID_COMPONENT_KINDS = ("hernquist", "plummer", "miyamoto_nagai", "isothermal", "jaffe", "nfw")
 _VALID_HMF_MODELS = ("tinker08", "tinker10", "sheth99", "watson13", "press74")
@@ -929,6 +929,12 @@ def default_initial_conditions() -> List[Dict[str, Any]]:
     ]
 
 
+def _component_concentration(comp: Dict[str, Any], *, minimum: float = 1.5) -> float:
+    raw = comp.get("concentration")
+    val = 12.0 if raw is None else float(raw)
+    return max(val, minimum)
+
+
 def _component_phi_and_acc(
     comp: Dict[str, Any], x: np.ndarray, y: np.ndarray, z: np.ndarray
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -982,7 +988,7 @@ def _component_phi_and_acc(
         return phi, fac * x, fac * y, fac * z
 
     # Default: NFW halo where M_vir = mass_msun, r_s = scale_a_kpc, c = concentration (default 12)
-    c = max(float(comp.get("concentration", 12.0)), 1.5)
+    c = _component_concentration(comp)
     f_c = math.log(1.0 + c) - c / (1.0 + c)
     m_scale = mass / f_c
     gm_s = G_KPC_KMS2_MSUN * m_scale
@@ -1044,7 +1050,7 @@ def _component_density(
         return (mass * a) / (4.0 * math.pi * r2 * ((r + a) ** 2))
 
     # Default: NFW halo
-    c = max(float(comp.get("concentration", 12.0)), 1.5)
+    c = _component_concentration(comp)
     f_c = math.log(1.0 + c) - c / (1.0 + c)
     m_scale = mass / f_c
     return m_scale / (4.0 * math.pi * r * ((r + a) ** 2))
@@ -1384,9 +1390,13 @@ def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         raise ValueError(f"Unsupported mdef '{mdef}'")
 
     omega_m0 = _require_finite_float(cosmo_cfg, "omega_m", 0.3153, gt=0.0, hi=0.999)
+    omega_b = _require_finite_float(cosmo_cfg, "omega_b", 0.0493, gt=0.0, hi=0.999)
+    if omega_b >= omega_m0:
+        raise ValueError("cosmology.omega_b must be strictly less than cosmology.omega_m")
     omega_l0 = 1.0 - omega_m0
     h = _require_finite_float(cosmo_cfg, "h", 0.6736, gt=0.0, hi=2.0)
     sigma8 = _require_finite_float(cosmo_cfg, "sigma8", 0.8111, gt=0.0, hi=3.0)
+    _require_finite_float(cosmo_cfg, "n_s", 0.9649, gt=0.0, hi=5.0)
     raw_unit = cosmo_cfg.get("mass_unit", "msun")
     if not isinstance(raw_unit, str):
         raise ValueError("cosmology.mass_unit must be a string")
@@ -1921,7 +1931,7 @@ def _agama_pot_dict(comp: Dict[str, Any]) -> Dict[str, Any]:
     if kind == "jaffe":
         return {"type": "Spheroid", "mass": mass, "scaleRadius": a, "alpha": 1.0, "beta": 4.0, "gamma": 2.0}
     if kind == "nfw":
-        c = max(float(comp.get("concentration", 12.0)), 1.5)
+        c = _component_concentration(comp)
         f_c = math.log(1.0 + c) - c / (1.0 + c)
         return {"type": "NFW", "mass": mass / f_c, "scaleRadius": a}
     raise ValueError(f"Unsupported component kind '{kind}' for Agama potential")
@@ -2004,7 +2014,7 @@ def _build_gala_potential(components: List[Dict[str, Any]]) -> Any:
         elif kind == "jaffe":
             pot[name] = gp.JaffePotential(m=mass * u.Msun, c=a * u.kpc, units=galactic)
         elif kind == "nfw":
-            c = max(float(comp.get("concentration", 12.0)), 1.5)
+            c = _component_concentration(comp)
             f_c = math.log(1.0 + c) - c / (1.0 + c)
             pot[name] = gp.NFWPotential(m=(mass / f_c) * u.Msun, r_s=a * u.kpc, units=galactic)
         else:
@@ -2157,7 +2167,7 @@ def _build_galpy_potentials(components: List[Dict[str, Any]]) -> List[Any]:
         elif kind == "jaffe":
             pots.append(JaffePotential(amp=mass * u.Msun, a=a * u.kpc))
         elif kind == "nfw":
-            c = max(float(comp.get("concentration", 12.0)), 1.5)
+            c = _component_concentration(comp)
             f_c = math.log(1.0 + c) - c / (1.0 + c)
             pots.append(NFWPotential(amp=(mass / f_c) * u.Msun, a=a * u.kpc))
         else:
@@ -2407,7 +2417,7 @@ def _build_galax_potential_and_map(components: List[Dict[str, Any]]) -> Tuple[An
                 m_tot=u.Quantity(mass, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
             )
         elif kind == "nfw":
-            c = max(float(comp.get("concentration", 12.0)), 1.5)
+            c = _component_concentration(comp)
             f_c = math.log(1.0 + c) - c / (1.0 + c)
             comp_map[name] = gp.NFWPotential(
                 m=u.Quantity(mass / f_c, "Msun"), r_s=u.Quantity(a, "kpc"), units="galactic"
@@ -2927,6 +2937,7 @@ def build_reproducible_script(
     if workflow == "potential" and engine in ("colossus", "halox"):
         c0 = components[0] if components else default_potential_components()[-1]
         if engine == "colossus":
+            c0_conc = 12.0 if c0.get("concentration") is None else float(c0["concentration"])
             return (
                 "#!/usr/bin/env python3\n"
                 "# Reproducible HaloSight Phase B4 Script (colossus | workflow=potential)\n"
@@ -2934,7 +2945,7 @@ def build_reproducible_script(
                 "from colossus.cosmology import cosmology\n"
                 "from colossus.halo import profile_nfw\n\n"
                 "cosmology.setCosmology('planck18')\n"
-                f"prof = profile_nfw.NFWProfile(M={float(c0.get('mass_msun', 1.1e12))!r}, c={float(c0.get('concentration', 12.0))!r}, z=0.0, mdef='200c')\n"
+                f"prof = profile_nfw.NFWProfile(M={float(c0.get('mass_msun', 1.1e12))!r}, c={c0_conc!r}, z=0.0, mdef='200c')\n"
                 "r_kpc = np.geomspace(0.5, 100.0, 64)\n"
                 "vc_kms = prof.circularVelocity(r_kpc)\n"
                 "print('V_circ(8.122 kpc) [km/s]:', float(np.interp(8.122, r_kpc, vc_kms)))\n"
@@ -2979,7 +2990,7 @@ def build_reproducible_script(
             "    if k == 'plummer': return {'type': 'Plummer', 'mass': m, 'scaleRadius': a}\n"
             "    if k == 'isothermal': return {'type': 'Logarithmic', 'v0': math.sqrt(G_KPC_KMS2_MSUN * m / a), 'scaleRadius': a}\n"
             "    if k == 'jaffe': return {'type': 'Spheroid', 'mass': m, 'scaleRadius': a, 'alpha': 1.0, 'beta': 4.0, 'gamma': 2.0}\n"
-            "    cc = max(float(c.get('concentration', 12.0)), 1.5)\n"
+            "    cc = max(12.0 if c.get('concentration') is None else float(c['concentration']), 1.5)\n"
             "    fc = math.log(1.0 + cc) - cc / (1.0 + cc)\n"
             "    return {'type': 'NFW', 'mass': m / fc, 'scaleRadius': a}\n"
             "pot = agama.Potential(*[to_agama(c) for c in COMPONENTS])\n"
@@ -3004,7 +3015,7 @@ def build_reproducible_script(
             "    elif k == 'isothermal': pot[name] = gp.LogarithmicPotential(v_c=math.sqrt(G_KPC_KMS2_MSUN*m/a)*u.km/u.s, r_h=a*u.kpc, q1=1, q2=1, q3=1, units=galactic)\n"
             "    elif k == 'jaffe': pot[name] = gp.JaffePotential(m=m*u.Msun, c=a*u.kpc, units=galactic)\n"
             "    else:\n"
-            "        cc = max(float(c.get('concentration', 12.0)), 1.5)\n"
+            "        cc = max(12.0 if c.get('concentration') is None else float(c['concentration']), 1.5)\n"
             "        fc = math.log(1.0 + cc) - cc / (1.0 + cc)\n"
             "        pot[name] = gp.NFWPotential(m=(m / fc)*u.Msun, r_s=a*u.kpc, units=galactic)\n"
         )
@@ -3066,7 +3077,7 @@ def build_reproducible_script(
             "    elif k == 'isothermal': pots.append(LogarithmicHaloPotential(amp=(G_KPC_KMS2_MSUN*m/a)*(u.km/u.s)**2, core=a*u.kpc))\n"
             "    elif k == 'jaffe': pots.append(JaffePotential(amp=m*u.Msun, a=a*u.kpc))\n"
             "    else:\n"
-            "        cc = max(float(c.get('concentration', 12.0)), 1.5)\n"
+            "        cc = max(12.0 if c.get('concentration') is None else float(c['concentration']), 1.5)\n"
             "        fc = math.log(1.0 + cc) - cc / (1.0 + cc)\n"
             "        pots.append(NFWPotential(amp=(m / fc)*u.Msun, a=a*u.kpc))\n"
             f"# Cylindrical ICs converted from Cartesian ({ic0['x_kpc']}, {ic0['y_kpc']}, {ic0['z_kpc']}) kpc\n"
@@ -3111,7 +3122,7 @@ def build_reproducible_script(
         "    elif k == 'isothermal': comp_map[name] = gp.LogarithmicPotential(v_c=u.Quantity(math.sqrt(G_KPC_KMS2_MSUN*m/a), 'km/s'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
         "    elif k == 'jaffe': comp_map[name] = gp.JaffePotential(m_tot=u.Quantity(m, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
         "    else:\n"
-        "        cc = max(float(c.get('concentration', 12.0)), 1.5)\n"
+        "        cc = max(12.0 if c.get('concentration') is None else float(c['concentration']), 1.5)\n"
         "        fc = math.log(1.0 + cc) - cc / (1.0 + cc)\n"
         "        comp_map[name] = gp.NFWPotential(m=u.Quantity(m / fc, 'Msun'), r_s=u.Quantity(a, 'kpc'), units='galactic')\n"
         "try:\n"
@@ -3154,7 +3165,9 @@ def _validate_components(raw: Any) -> List[Dict[str, Any]]:
         item["mass_msun"] = _require_finite_float(comp, "mass_msun", 1.0e11, gt=0.0, hi=1e16)
         item["scale_a_kpc"] = _require_finite_float(comp, "scale_a_kpc", 1.0, gt=0.0, hi=1e4)
         item["scale_b_kpc"] = _require_finite_float(comp, "scale_b_kpc", 0.25, lo=0.0, hi=1e4)
-        if "concentration" in comp and comp["concentration"] is not None:
+        if comp.get("concentration") is None:
+            item.pop("concentration", None)
+        else:
             item["concentration"] = _require_finite_float(comp, "concentration", 12.0, gt=0.0, hi=200.0)
         validated.append(item)
     return validated

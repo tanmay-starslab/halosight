@@ -117,10 +117,20 @@ def _clamp(val: Any, lo: float, hi: float, default: float) -> float:
     return max(lo, min(hi, x))
 
 
-def _parse_clamped_float(payload: dict[str, Any], key: str, lo: float, hi: float, default: float) -> float:
-    if key not in payload or payload[key] is None:
-        return default
+def _parse_clamped_float(
+    payload: dict[str, Any],
+    key: str,
+    lo: float,
+    hi: float,
+    default: float,
+    *,
+    null_default: float | None = None,
+) -> float:
+    if key not in payload:
+        return max(lo, min(hi, default))
     raw = payload[key]
+    if raw is None:
+        return max(lo, min(hi, default)) if null_default is None else null_default
     if isinstance(raw, bool):
         raise ValueError(f"Parameter '{key}' must be a finite number")
     try:
@@ -206,12 +216,12 @@ def run_upstream_bagpipes(payload: dict[str, Any]) -> dict[str, Any]:
         sfh_key = "delayed" if sfh_raw in ("delayed", "delayed_tau", "delayedtau") else "dblplaw"
 
         tau_gyr = _parse_clamped_float(
-            payload, "tau_gyr", 0.05, max(0.1, t_univ * 0.95), min(2.5, t_univ * 0.5)
+            payload, "tau_gyr", 0.05, max(0.1, t_univ * 0.95), 2.5, null_default=min(2.5, t_univ * 0.5)
         )
         alpha = _parse_clamped_float(payload, "alpha", 0.1, 100.0, 3.0)
         beta = _parse_clamped_float(payload, "beta", 0.1, 100.0, 2.0)
         age_gyr = _parse_clamped_float(
-            payload, "age_gyr", 0.05, max(0.1, t_univ * 0.95), min(3.5, t_univ * 0.5)
+            payload, "age_gyr", 0.05, max(0.1, t_univ * 0.95), 3.5, null_default=min(3.5, t_univ * 0.5)
         )
 
         include_nebular = _parse_bool(payload, "include_nebular", True)
@@ -383,7 +393,9 @@ def run_upstream_prospector(payload: dict[str, Any]) -> dict[str, Any]:
         logzsol = _parse_clamped_float(payload, "logzsol", -2.0, 0.3, -0.2)
         sfh_raw = _parse_str(payload, "sfh_model", "continuity_nonparametric").strip().lower()
         is_continuity = sfh_raw in CONTINUITY_SFH_NAMES
-        tage_gyr = _parse_clamped_float(payload, "tage_gyr", 0.05, t_univ, min(5.0, t_univ * 0.6))
+        tage_gyr = _parse_clamped_float(
+            payload, "tage_gyr", 0.05, t_univ, 5.0, null_default=min(5.0, t_univ * 0.6)
+        )
         tau_gyr = _parse_clamped_float(payload, "tau_gyr", 0.05, 20.0, 1.5)
         dust2 = _parse_clamped_float(payload, "dust2", 0.0, 4.0, 0.4)
         add_neb = _parse_bool(payload, "add_neb_emission", True)

@@ -157,13 +157,16 @@ def test_bagpipes_prospector_cli_toolkit_validation_and_redaction(
     assert "Unsupported toolkit" in data_unk["error"]
 
     mod = _load_worker("upstream_bagpipes_prospector_worker.py", "bp_batch_a")
-    monkeypatch.setenv("HALOSIGHT_API_TOKEN", "super_secret_token_987654")
+    env_secret = "super_secret_" + "value_987654"
+    gh_pat_sample = "ghp_" + "1234567890abcdef"
+    bearer_sample = "abcdef" + "123456"
+    monkeypatch.setenv("HALOSIGHT_API_TOKEN", env_secret)
     redacted = mod._redact_secrets(
-        "Bearer abcdef123456 failed with ghp_1234567890abcdef and super_secret_token_987654"
+        f"Bearer {bearer_sample} failed with {gh_pat_sample} and {env_secret}"
     )
-    assert "abcdef123456" not in redacted
-    assert "ghp_1234567890abcdef" not in redacted
-    assert "super_secret_token_987654" not in redacted
+    assert bearer_sample not in redacted
+    assert gh_pat_sample not in redacted
+    assert env_secret not in redacted
     assert "[REDACTED]" in redacted
 
 
@@ -429,7 +432,9 @@ def test_cosmo_igm_cigale_blocks_ini_injection_secret_leaks_and_timeouts(
     fake_pcigale = types.ModuleType("pcigale")
     fake_pcigale.__version__ = "2022.1"
     monkeypatch.setitem(sys.modules, "pcigale", fake_pcigale)
-    monkeypatch.setenv("HALOSIGHT_SECRET_TOKEN", "very_secret_cigale_tok_12345")
+    cigale_secret = "cigale_test_" + "val_12345"
+    bearer_tok = "zzz" + "999888"
+    monkeypatch.setenv("HALOSIGHT_SECRET_TOKEN", cigale_secret)
 
     for bad_req in (
         {"pcigale_ini": 123},
@@ -450,7 +455,7 @@ def test_cosmo_igm_cigale_blocks_ini_injection_secret_leaks_and_timeouts(
     def fake_run_secret(cmd: list[str], cwd: str, env: dict[str, str], capture_output: bool, text: bool, timeout: int, check: bool) -> subprocess.CompletedProcess[str]:
         seen_env.append(dict(env))
         return subprocess.CompletedProcess(
-            cmd, 1, stdout="", stderr="auth failed: very_secret_cigale_tok_12345 Bearer zzz999888"
+            cmd, 1, stdout="", stderr=f"auth failed: {cigale_secret} Bearer {bearer_tok}"
         )
 
     monkeypatch.setattr(mod.subprocess, "run", fake_run_secret)
@@ -461,8 +466,8 @@ def test_cosmo_igm_cigale_blocks_ini_injection_secret_leaks_and_timeouts(
     assert exc.value.code == 2
     assert "HALOSIGHT_SECRET_TOKEN" not in seen_env[0]
     err_out = json.loads(buf.getvalue().strip())["error"]
-    assert "very_secret_cigale_tok_12345" not in err_out
-    assert "zzz999888" not in err_out
+    assert cigale_secret not in err_out
+    assert bearer_tok not in err_out
     assert "[REDACTED]" in err_out
 
     def fake_run_timeout(*args: Any, **kwargs: Any) -> Any:
@@ -542,10 +547,11 @@ def test_dsps_ssp_path_traversal_and_input_validation(
 
     # NUL byte in env vars handled safely
     real_env_get = os.environ.get
+    bad_nul_dir = str(tmp_path / "bad\x00dir")
     monkeypatch.setattr(
         mod.os.environ,
         "get",
-        lambda k, default=None: "/tmp/bad\x00dir" if k == "DSPS_DRN" else real_env_get(k, default),
+        lambda k, default=None: bad_nul_dir if k == "DSPS_DRN" else real_env_get(k, default),
     )
     assert mod._find_ssp_file({}) is None
 
@@ -576,8 +582,9 @@ def test_dsps_mocked_upstream_redacts_secrets_and_filters_non_finite(
 
     ssp_path = tmp_path / "ssp.h5"
     ssp_path.write_bytes(b"h5")
+    dsps_secret = "dsps_test_" + "val_654321"
     monkeypatch.setenv("CGS_DATA_ROOTS", str(tmp_path))
-    monkeypatch.setenv("DSPS_SECRET_TOKEN", "dsps_tok_secret_654321")
+    monkeypatch.setenv("DSPS_SECRET_TOKEN", dsps_secret)
 
     fake_dsps = types.ModuleType("dsps")
     fake_dsps.__version__ = "0.5.0"
@@ -635,7 +642,7 @@ def test_dsps_mocked_upstream_redacts_secrets_and_filters_non_finite(
     json.dumps(res, allow_nan=False)
 
     # Secret in SPS exception must be redacted in sps_note
-    fake_dsps.load_ssp_templates = lambda p: (_ for _ in ()).throw(RuntimeError("leak dsps_tok_secret_654321"))  # type: ignore[attr-defined]
+    fake_dsps.load_ssp_templates = lambda p: (_ for _ in ()).throw(RuntimeError(f"leak {dsps_secret}"))  # type: ignore[attr-defined]
     res_err = mod.run_upstream_dsps(
         {
             "redshift": 0.5,
@@ -645,7 +652,7 @@ def test_dsps_mocked_upstream_redacts_secrets_and_filters_non_finite(
         }
     )
     assert res_err["ok"] is True
-    assert "dsps_tok_secret_654321" not in res_err["sps_note"]
+    assert dsps_secret not in res_err["sps_note"]
     assert "[REDACTED]" in res_err["sps_note"]
 
 
@@ -706,6 +713,9 @@ def test_dynamics_path_size_type_and_run_validation(
         {"cosmology": {"n_mass_bins": 1}},
         {"cosmology": {"log10_m_min": 14.0, "log10_m_max": 12.0}},
         {"cosmology": {"omega_m": 1.2}},
+        {"cosmology": {"omega_b": "bad"}},
+        {"cosmology": {"omega_m": 0.2, "omega_b": 0.25}},
+        {"cosmology": {"n_s": float("nan")}},
         {"potential_components": [{"kind": "evil", "mass_msun": 1e11, "scale_a_kpc": 1.0}]},
         {"potential_components": [{"kind": "nfw", "mass_msun": -1.0, "scale_a_kpc": 1.0}]},
         {"initial_conditions": [{"x_kpc": 1.0}]},
@@ -732,16 +742,18 @@ def test_dynamics_script_repr_and_secret_redaction(monkeypatch: pytest.MonkeyPat
     assert "model=\"tinker08', x='1\"" in script
     assert "mdef=\"200m' + x\"" in script
 
-    monkeypatch.setenv("DYN_API_SECRET", "dyn_secret_value_778899")
+    dyn_secret = "dyn_test_" + "val_778899"
+    dyn_bearer = "tok_" + "999999"
+    monkeypatch.setenv("DYN_API_SECRET", dyn_secret)
 
     def fake_boom(*args: Any, **kwargs: Any) -> Any:
-        raise RuntimeError("boom with dyn_secret_value_778899 Bearer tok_999999")
+        raise RuntimeError(f"boom with {dyn_secret} Bearer {dyn_bearer}")
 
     monkeypatch.setattr(mod, "_try_run_upstream_agama", fake_boom)
     res = mod.handle_run({"engine": "agama", "workflow": "orbit", "t_max_gyr": 0.1, "n_steps": 16})
     assert res["engine_mode"] == "builtin_preview"
-    assert "dyn_secret_value_778899" not in (res["fallback_reason"] or "")
-    assert "tok_999999" not in (res["fallback_reason"] or "")
+    assert dyn_secret not in (res["fallback_reason"] or "")
+    assert dyn_bearer not in (res["fallback_reason"] or "")
     assert "[REDACTED]" in (res["fallback_reason"] or "")
     json.dumps(res, allow_nan=False)
 
@@ -753,13 +765,193 @@ def test_dynamics_script_repr_and_secret_redaction(monkeypatch: pytest.MonkeyPat
     assert mod.main(["prog", "run"]) == 0
     assert json.loads(out_buf.getvalue())["bad"] is None
 
-    monkeypatch.setattr(mod, "handle_run", lambda _p: (_ for _ in ()).throw(RuntimeError("err dyn_secret_value_778899")))
+    monkeypatch.setattr(mod, "handle_run", lambda _p: (_ for _ in ()).throw(RuntimeError(f"err {dyn_secret}")))
     monkeypatch.setattr(sys, "stdin", io.StringIO("{}"))
     out_buf2 = io.StringIO()
     err_buf2 = io.StringIO()
     monkeypatch.setattr(sys, "stdout", out_buf2)
     monkeypatch.setattr(sys, "stderr", err_buf2)
     assert mod.main(["prog", "run"]) == 1
-    assert "dyn_secret_value_778899" not in out_buf2.getvalue()
-    assert "dyn_secret_value_778899" not in err_buf2.getvalue()
+    assert dyn_secret not in out_buf2.getvalue()
+    assert dyn_secret not in err_buf2.getvalue()
     assert "[REDACTED]" in out_buf2.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# R1/Codex regression coverage
+# ---------------------------------------------------------------------------
+
+
+def test_bagpipes_prospector_preserve_omitted_age_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    np = pytest.importorskip("numpy")
+    mod = _load_worker("upstream_bagpipes_prospector_worker.py", "bp_defaults_r1")
+
+    seen_pipes: list[dict[str, Any]] = []
+    fake_pipes = types.ModuleType("bagpipes")
+    fake_pipes.__version__ = "1.2.0"
+
+    class _SpyModelGalaxy:
+        def __init__(self, components: dict[str, Any], filt_list: list[str], spec_wavs: Any, phot_units: str = "mujy") -> None:
+            seen_pipes.append(components)
+            self.sfh = None
+            self.photometry = np.zeros(len(filt_list), dtype=float)
+            self.spectrum = np.column_stack([np.asarray(spec_wavs, dtype=float), np.ones(len(spec_wavs), dtype=float)])
+
+    fake_pipes.model_galaxy = _SpyModelGalaxy  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "bagpipes", fake_pipes)
+    monkeypatch.setattr(mod, "_dist_version", lambda d, m: "1.2.0")
+
+    t_univ_z3 = mod._planck18_age_gyr(3.0)
+    expected_z3 = max(0.1, t_univ_z3 * 0.95)
+    assert mod.run_upstream_bagpipes({"redshift": 3.0, "sfh_kind": "delayed"})["ok"] is True
+    assert seen_pipes[-1]["delayed"]["tau"] == pytest.approx(expected_z3, rel=1e-9)
+    assert seen_pipes[-1]["delayed"]["age"] == pytest.approx(expected_z3, rel=1e-9)
+
+    assert mod.run_upstream_bagpipes({"redshift": 3.0, "sfh_kind": "delayed", "tau_gyr": None, "age_gyr": None})["ok"] is True
+    assert seen_pipes[-1]["delayed"]["tau"] == pytest.approx(min(2.5, t_univ_z3 * 0.5), rel=1e-9)
+    assert seen_pipes[-1]["delayed"]["age"] == pytest.approx(min(3.5, t_univ_z3 * 0.5), rel=1e-9)
+
+    seen_prospect: list[dict[str, Any]] = []
+    fake_prospect = types.ModuleType("prospect")
+    fake_models = types.ModuleType("prospect.models")
+    fake_templates = types.ModuleType("prospect.models.templates")
+    fake_transforms = types.ModuleType("prospect.models.transforms")
+
+    class _SpySpecModel:
+        def __init__(self, params: dict[str, Any]) -> None:
+            seen_prospect.append({k: v.get("init") if isinstance(v, dict) else v for k, v in params.items()})
+            self.params = seen_prospect[-1]
+            self.free_params = ["zred"]
+            self.theta = np.array([0.7], dtype=float)
+
+        def prior_product(self, theta: Any) -> float:
+            return 0.0
+
+    fake_models.SpecModel = _SpySpecModel  # type: ignore[attr-defined]
+    fake_models.transforms = fake_transforms  # type: ignore[attr-defined]
+    fake_templates.TemplateLibrary = {  # type: ignore[attr-defined]
+        "parametric_sfh": {"zred": {"init": 0.5}, "tage": {"init": 1.0}, "tau": {"init": 1.0}},
+        "nebular": {"gas_logu": {"init": -2.5}, "gas_logz": {"init": 0.0}},
+    }
+    monkeypatch.setitem(sys.modules, "prospect", fake_prospect)
+    monkeypatch.setitem(sys.modules, "prospect.models", fake_models)
+    monkeypatch.setitem(sys.modules, "prospect.models.templates", fake_templates)
+    monkeypatch.setitem(sys.modules, "prospect.models.transforms", fake_transforms)
+
+    assert mod.run_upstream_prospector({"redshift": 0.7, "sfh_model": "parametric_sfh"})["ok"] is True
+    assert seen_prospect[-1]["tage"] == pytest.approx(5.0, rel=1e-9)
+
+    t_univ_z07 = mod._planck18_age_gyr(0.7)
+    assert mod.run_upstream_prospector({"redshift": 0.7, "sfh_model": "parametric_sfh", "tage_gyr": None})["ok"] is True
+    assert seen_prospect[-1]["tage"] == pytest.approx(min(5.0, t_univ_z07 * 0.6), rel=1e-9)
+
+
+def test_dynamics_null_concentration_contract_and_scripts() -> None:
+    import ast
+
+    pytest.importorskip("numpy")
+    mod = _load_worker("upstream_dynamics_worker.py", "dyn_null_conc_r1")
+
+    comps_with_null = [
+        {"name": "halo", "kind": "nfw", "mass_msun": 1.1e12, "scale_a_kpc": 18.0, "scale_b_kpc": 0.0, "concentration": None}
+    ]
+    res = mod.handle_run({"engine": "colossus", "workflow": "potential", "potential_components": comps_with_null})
+    assert res["potential_profile"]
+    ast.parse(res["reproducible_script"])
+    assert "c=12.0" in res["reproducible_script"]
+
+    for eng, wf in (("colossus", "potential"), ("agama", "orbit"), ("gala", "orbit"), ("galpy", "orbit"), ("galax", "orbit")):
+        script = mod.build_reproducible_script(
+            eng,
+            wf,
+            comps_with_null,
+            mod.default_initial_conditions(),
+            1.0,
+            32,
+            {},
+        )
+        ast.parse(script)
+
+
+def test_cosmo_igm_colossus_uploaded_rows_handles_huge_int(monkeypatch: pytest.MonkeyPatch) -> None:
+    np = pytest.importorskip("numpy")
+    mod = _load_worker("upstream_cosmo_igm_worker.py", "cosmo_huge_int_r1")
+
+    fake_col = types.ModuleType("colossus")
+    fake_col.__version__ = "1.3.0"
+    fake_cosmo_pkg = types.ModuleType("colossus.cosmology")
+    fake_cosmo = types.ModuleType("colossus.cosmology.cosmology")
+
+    class _FakeCosmo:
+        h = 0.674
+        Om0 = 0.315
+
+        def growthFactor(self, z: float, derivative: int = 0) -> float:
+            return -0.5 if derivative == 1 else 1.0 / (1.0 + 0.55 * z)
+
+        def matterPowerSpectrum(self, k: Any, model: str = "eisenstein98") -> Any:
+            return np.full_like(np.asarray(k, dtype=float), 1e3)
+
+        def sigma(self, r: Any, z: float = 0.0) -> Any:
+            arr = np.asarray(r, dtype=float)
+            return 0.8 if arr.ndim == 0 else np.full_like(arr, 0.8)
+
+    fake_cosmo.setCosmology = lambda name, params: _FakeCosmo()  # type: ignore[attr-defined]
+    fake_cosmo_pkg.cosmology = fake_cosmo  # type: ignore[attr-defined]
+
+    class _FakeProfile:
+        def density(self, r_kpc: Any) -> Any:
+            return np.full_like(np.asarray(r_kpc, dtype=float), 1e6)
+
+    fake_halo = types.ModuleType("colossus.halo")
+    fake_conc = types.ModuleType("colossus.halo.concentration")
+    fake_conc.concentration = lambda m, mdef, z, model="diemer19": 6.0 if np.ndim(m) == 0 else np.full_like(np.asarray(m, dtype=float), 6.0)  # type: ignore[attr-defined]
+    fake_mass_adv = types.ModuleType("colossus.halo.mass_adv")
+    fake_mass_adv.changeMassDefinitionCModel = lambda m, z, m_in, m_out, c_model="diemer19": (float(m), 1000.0, 6.0)  # type: ignore[attr-defined]
+    fake_mass_defs = types.ModuleType("colossus.halo.mass_defs")
+    fake_mass_defs.changeMassDefinition = lambda m, c, z, m_in, m_out: (float(m), 1000.0, float(c))  # type: ignore[attr-defined]
+    fake_nfw = types.ModuleType("colossus.halo.profile_nfw")
+    fake_nfw.NFWProfile = lambda **kwargs: _FakeProfile()  # type: ignore[attr-defined]
+    fake_ein = types.ModuleType("colossus.halo.profile_einasto")
+    fake_ein.EinastoProfile = lambda **kwargs: _FakeProfile()  # type: ignore[attr-defined]
+    fake_dk14 = types.ModuleType("colossus.halo.profile_dk14")
+    fake_dk14.getDK14ProfileWithOuterTerms = lambda **kwargs: _FakeProfile()  # type: ignore[attr-defined]
+    fake_splash = types.ModuleType("colossus.halo.splashback")
+    fake_splash.splashbackModel = lambda *a, **kw: (0.8, np.array([True]))  # type: ignore[attr-defined]
+    fake_splash.splashbackRadius = lambda *a, **kw: (1000.0, np.array([True]))  # type: ignore[attr-defined]
+    fake_lss = types.ModuleType("colossus.lss")
+    fake_hmf = types.ModuleType("colossus.lss.mass_function")
+    fake_hmf.massFunction = lambda m, z, **kw: 1e-4 if np.ndim(m) == 0 else np.full_like(np.asarray(m, dtype=float), 1e-4)  # type: ignore[attr-defined]
+    fake_peaks = types.ModuleType("colossus.lss.peaks")
+    fake_peaks.lagrangianR = lambda m: np.asarray(m, dtype=float) ** (1.0 / 3.0)  # type: ignore[attr-defined]
+    fake_peaks.peakHeight = lambda m, z=0.0: 1.5 if np.ndim(m) == 0 else np.full_like(np.asarray(m, dtype=float), 1.5)  # type: ignore[attr-defined]
+
+    for name, m in (
+        ("colossus", fake_col),
+        ("colossus.cosmology", fake_cosmo_pkg),
+        ("colossus.cosmology.cosmology", fake_cosmo),
+        ("colossus.halo", fake_halo),
+        ("colossus.halo.concentration", fake_conc),
+        ("colossus.halo.mass_adv", fake_mass_adv),
+        ("colossus.halo.mass_defs", fake_mass_defs),
+        ("colossus.halo.profile_nfw", fake_nfw),
+        ("colossus.halo.profile_einasto", fake_ein),
+        ("colossus.halo.profile_dk14", fake_dk14),
+        ("colossus.halo.splashback", fake_splash),
+        ("colossus.lss", fake_lss),
+        ("colossus.lss.mass_function", fake_hmf),
+        ("colossus.lss.peaks", fake_peaks),
+    ):
+        monkeypatch.setitem(sys.modules, name, m)
+
+    out = mod.run_colossus(
+        {
+            "uploaded_rows": [
+                {"log10_mass": 10**400, "z": 0.5},
+                {"log10_mass": 12.0, "z": 10**400},
+            ]
+        }
+    )
+    assert out["ok"] is True
+    assert len(out["uploaded_results"]) == 1
+    assert out["uploaded_results"][0]["log10_mass"] == 12.0
