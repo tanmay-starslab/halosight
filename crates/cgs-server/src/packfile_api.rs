@@ -72,14 +72,14 @@ fn open_regular_nofollow(canonical_path: &Path) -> std::io::Result<File> {
 }
 
 fn is_symlink_or_non_regular_io_err(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::InvalidInput {
-        return true;
-    }
     #[cfg(unix)]
-    if err.raw_os_error() == Some(libc::ELOOP) {
-        return true;
+    {
+        err.kind() == std::io::ErrorKind::InvalidInput || err.raw_os_error() == Some(libc::ELOOP)
     }
-    false
+    #[cfg(not(unix))]
+    {
+        err.kind() == std::io::ErrorKind::InvalidInput
+    }
 }
 
 #[derive(Debug)]
