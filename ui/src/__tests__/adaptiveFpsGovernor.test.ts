@@ -16,8 +16,10 @@ import {
   GLOBAL_MIN_DPR,
   GLOBAL_MIN_RAYMARCH_STEPS,
   clampDprScale,
+  clampNumber,
   clampRaymarchSteps,
   classifyDeviceTier,
+  probeBrowserDeviceCapabilities,
   probeWebGpuAdapter,
   probeWebGpuWithFallback,
   type AdaptiveQualityDirective,
@@ -456,12 +458,67 @@ describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
         rendererString: 'NVIDIA GeForce RTX 3060',
       });
       const before = gov.getDirective();
-      for (const bad of [NaN, Infinity, -Infinity, 0, -5]) {
+      for (const bad of [NaN, Infinity, -Infinity, 0, -0, -5]) {
         const step = gov.recordFrame(bad);
         assert.equal(step.changed, false);
       }
       assert.equal(gov.getDirective().sampleCount, before.sampleCount);
       assert.equal(gov.getDirective().emaFrameMs, before.emaFrameMs);
+    });
+
+    test('clamps huge tab-switch spikes and survives non-finite GovernorConfig values', () => {
+      const gov = new AdaptiveFpsGovernor(
+        {
+          hasWebGpu: true,
+          webGpuAdapterAvailable: true,
+          rendererString: 'NVIDIA GeForce RTX 4080',
+        },
+        {
+          emaAlpha: Number.NaN,
+          minSampleMs: Number.NaN,
+          maxSampleMs: Number.POSITIVE_INFINITY,
+          downgradeBudgetRatio: Number.NaN,
+          upgradeBudgetRatio: Number.NaN,
+          downgradeConsecutiveSamples: Number.NaN,
+          upgradeConsecutiveSamples: Number.POSITIVE_INFINITY,
+          cooldownSamples: Number.POSITIVE_INFINITY,
+        },
+      );
+      for (let i = 0; i < 10; i++) {
+        assert.equal(gov.recordFrame(12).changed, false);
+      }
+      // Single huge tab-switch spike clamps to maxSampleMs (250 ms) and does not downgrade
+      const spike = gov.recordFrame(60_000);
+      assert.equal(spike.changed, false);
+      assert.ok(spike.directive.emaFrameMs <= 250);
+      assert.equal(gov.recordFrame(12).changed, false);
+
+      // Sustained slow frames still downgrade (proves NaN/Infinity config did not freeze governor)
+      let downgraded = false;
+      for (let i = 0; i < 40; i++) {
+        if (gov.recordFrame(40).changed) {
+          downgraded = true;
+          break;
+        }
+      }
+      assert.equal(downgraded, true);
+      assert.equal(gov.getDirective().targetFps, 30);
+    });
+
+    test('resetWebGpuDeviceLoss restores WebGPU even when webGpuAdapterAvailable was initially omitted', () => {
+      const gov = new AdaptiveFpsGovernor({
+        hasWebGpu: true,
+        rendererString: 'NVIDIA GeForce RTX 4090',
+        hardwareConcurrency: 16,
+        deviceMemoryGb: 32,
+      });
+      assert.equal(gov.getDirective().backend, 'webgpu');
+      gov.notifyWebGpuDeviceLost('driver reset');
+      assert.equal(gov.getDirective().backend, 'webgl2');
+      const recovered = gov.resetWebGpuDeviceLoss();
+      assert.equal(recovered.changed, true);
+      assert.equal(recovered.directive.backend, 'webgpu');
+      assert.equal(recovered.directive.deviceTier, 'webgpu-high');
     });
   });
 
@@ -480,6 +537,30 @@ describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
         // Never upscale above native DPR (e.g. 1.0x display)
         const native1Dpr = clampDprScale(2.0, profile, 1.0);
         assert.ok(native1Dpr <= 1.0, `DPR ${native1Dpr} exceeded nativeDpr 1.0 for tier ${profile.tier}`);
+      }
+      assert.equal(clampNumber(Number.NaN, 1, 5), 1);
+      assert.equal(clampNumber(Number.NEGATIVE_INFINITY, 1, 5), 1);
+      assert.equal(clampNumber(Number.POSITIVE_INFINITY, 1, 5), 5);
+      assert.equal(clampNumber(3, 5, 1), 5);
+
+      const origWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+      try {
+        Object.defineProperty(globalThis, 'window', {
+          configurable: true,
+          value: { devicePixelRatio: Number.POSITIVE_INFINITY },
+        });
+        assert.equal(probeBrowserDeviceCapabilities().devicePixelRatio, 1);
+        Object.defineProperty(globalThis, 'window', {
+          configurable: true,
+          value: { devicePixelRatio: -2 },
+        });
+        assert.equal(probeBrowserDeviceCapabilities().devicePixelRatio, 1);
+      } finally {
+        if (origWin) {
+          Object.defineProperty(globalThis, 'window', origWin);
+        } else {
+          delete (globalThis as Record<string, unknown>).window;
+        }
       }
     });
 

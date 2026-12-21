@@ -133,6 +133,88 @@ describe('camera path keyframes', () => {
     const parallel = Math.abs(view[0] * p.up[0] + view[1] * p.up[1] + view[2] * p.up[2]);
     assert.ok(parallel < 1e-9, `up must remain orthogonal to view, got dot=${parallel}`);
   });
+
+  it('handles out-of-range, NaN, and Infinity times/frames safely', () => {
+    const keys = [key([100, 0, 0], 2, [0, 0, 0], [0, 0, 1], 40), key([0, 100, 0], 2, [0, 0, 0], [0, 0, 1], 60)];
+    assert.deepEqual(poseAtTime(keys, -10).position, keys[0].position);
+    assert.deepEqual(poseAtTime(keys, Number.NEGATIVE_INFINITY).position, keys[0].position);
+    assert.deepEqual(poseAtTime(keys, Number.NaN).position, keys[0].position);
+    assert.deepEqual(poseAtTime(keys, Number.POSITIVE_INFINITY).position, keys[1].position);
+    assert.deepEqual(poseAtTime(keys, 999).position, keys[1].position);
+
+    assert.equal(frameCount(keys, 0), 0);
+    assert.equal(frameCount(keys, -30), 0);
+    assert.equal(frameCount(keys, Number.NaN), 0);
+    assert.equal(frameCount(keys, Number.POSITIVE_INFINITY), 0);
+    assert.equal(frameCount([keys[0]], 30), 1);
+    assert.equal(frameCount([], 30), 0);
+
+    assert.deepEqual(poseAtFrame(keys, 0, 5).position, keys[0].position);
+    assert.deepEqual(poseAtFrame(keys, -24, 5).position, keys[0].position);
+    assert.deepEqual(poseAtFrame(keys, 30, Number.NaN).position, keys[0].position);
+    assert.deepEqual(poseAtFrame(keys, 30, -5).position, keys[0].position);
+    assert.deepEqual(poseAtFrame(keys, 30, Number.POSITIVE_INFINITY).position, keys[1].position);
+    assert.throws(() => poseAtFrame([], 30, 0));
+  });
+
+  it('skips zero, negative, NaN, and Infinity segment durations without NaN output', () => {
+    const keys = [
+      key([100, 0, 0], 0),
+      key([0, 100, 0], -5),
+      key([-100, 0, 0], Number.NaN),
+      key([0, -100, 0], 2),
+      key([100, 0, 0], Number.POSITIVE_INFINITY),
+    ];
+    assert.equal(pathDuration(keys), 2);
+    assert.equal(frameCount(keys, 10), 21);
+    for (const t of [0, 0.5, 1, 1.5, 2, 10]) {
+      const p = poseAtTime(keys, t);
+      assert.ok(p.position.every(Number.isFinite), `non-finite position at t=${t}`);
+      assert.ok(p.target.every(Number.isFinite), `non-finite target at t=${t}`);
+      assert.ok(p.up.every(Number.isFinite), `non-finite up at t=${t}`);
+      assert.ok(Number.isFinite(p.fov), `non-finite fov at t=${t}`);
+    }
+    const mid = poseAtTime(keys, 1);
+    assert.ok(Math.abs(dist(mid.position, mid.target) - 100) < 1e-9);
+    // All-degenerate durations still return valid start/end poses.
+    const allZero = [key([10, 0, 0], 0), key([20, 0, 0], 0)];
+    assert.equal(pathDuration(allZero), 0);
+    assert.equal(frameCount(allZero, 30), 1);
+    assert.deepEqual(poseAtTime(allZero, 0).position, [10, 0, 0]);
+    assert.deepEqual(poseAtTime(allZero, 1).position, [20, 0, 0]);
+  });
+
+  it('sanitizes NaN/Inf positions, targets, up vectors, and slerpUnit inputs', () => {
+    const badKeys: CameraKeyframe[] = [
+      { position: [Number.NaN, 0, 0], target: [Number.POSITIVE_INFINITY, 0, 0], up: [0, 0, 0], fov: Number.NaN, duration: 2 },
+      { position: [10, 0, 0], target: [0, 0, 0], up: [0, 0, Number.POSITIVE_INFINITY], fov: 45, duration: 2 },
+      { position: [1e308, 0, 0], target: [-1e308, 0, 0], up: [0, 0, 1], fov: 50, duration: 2 },
+    ];
+    for (const t of [0, 0.5, 1, 2, 3, 4]) {
+      const p = poseAtTime(badKeys, t);
+      assert.ok(p.position.every(Number.isFinite), `position non-finite at t=${t}`);
+      assert.ok(p.target.every(Number.isFinite), `target non-finite at t=${t}`);
+      assert.ok(p.up.every(Number.isFinite), `up non-finite at t=${t}`);
+      assert.ok(Math.hypot(...p.up) > 0.99, `up degenerate at t=${t}`);
+      assert.ok(Number.isFinite(p.fov), `fov non-finite at t=${t}`);
+    }
+
+    const s1 = slerpUnit([Number.POSITIVE_INFINITY, 0, 0], [0, 1, 0], 0.5);
+    assert.ok(s1.every(Number.isFinite) && Math.abs(Math.hypot(...s1) - 1) < 1e-12);
+    const s2 = slerpUnit([1, 0, 0], [-1, 0, 0], 0.5, [Number.NaN, 0, 0]);
+    assert.ok(s2.every(Number.isFinite) && Math.abs(Math.hypot(...s2) - 1) < 1e-12);
+    const s3 = slerpUnit([1, 0, 0], [0, 1, 0], Number.NaN);
+    assert.deepEqual(s3, [1, 0, 0]);
+    const s4 = slerpUnit([1, 0, 0], [0, 1, 0], Number.POSITIVE_INFINITY);
+    assert.deepEqual(s4, [0, 1, 0]);
+
+    assert.equal(parseCameraPose({ position: [1, 0, 0], target: [0, 0, 0], up: [0, 0, 1], fov: null }), null);
+    assert.equal(parseCameraPose({ position: [1, 0, 0], target: [0, 0, 0], up: [0, 0, 1], fov: '' }), null);
+    assert.equal(parseCameraPose({ position: [1, 0, 0], target: [0, 0, 0], up: [0, 0, 1], fov: 0 }), null);
+    assert.equal(parseCameraPose({ position: [1, 0, 0], target: [0, 0, 0], up: [0, 0, 1], fov: 180 }), null);
+    assert.equal(parseCameraPose({ position: [1e308, 0, 0], target: [-1e308, 0, 0], up: [0, 0, 1], fov: 40 }), null);
+    assert.equal(parseCameraPose({ position: [1, 0, 0], target: [0, 0, 0], up: [0, Number.POSITIVE_INFINITY, 0], fov: 40 }), null);
+  });
 });
 
 describe('camera path wiring', () => {

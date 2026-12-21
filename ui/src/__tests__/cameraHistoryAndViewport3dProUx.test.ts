@@ -132,6 +132,56 @@ describe('CameraHistory (Wave 165A)', () => {
       ),
       false,
     );
+    // Non-finite or negative epsilons must fall back safely rather than breaking deduplication
+    assert.equal(cameraSnapshotEquals(base, makeSnap([100, 0, 0]), { position: Number.NaN }), false);
+    assert.equal(cameraSnapshotEquals(base, makeSnap([100, 0, 0]), { position: Number.POSITIVE_INFINITY }), false);
+    assert.equal(cameraSnapshotEquals(base, base, { position: -1 }), true);
+    // Corrupt snapshots never compare equal
+    assert.equal(cameraSnapshotEquals(base, makeSnap([Number.NaN, 0, 100])), false);
+    assert.equal(
+      cameraSnapshotEquals(
+        base,
+        makeSnap([0, 0, 100], { projection: 'ortho', orthoZoom: Number.NaN }),
+      ),
+      false,
+    );
+  });
+
+  it('rejects overflowed vectors, corrupt ortho metadata, and respects boundary/options hardening', () => {
+    const opts = { maxEntries: 1, epsilon: { position: 0.01 } };
+    const history = new CameraHistory(opts);
+    // maxEntries is clamped to at least 2
+    assert.equal(history.getMaxEntries(), 2);
+    // Mutating caller epsilon after construction must not affect history behavior
+    opts.epsilon.position = 1e6;
+
+    const p1 = makeSnap([10, 0, 100]);
+    const p2 = makeSnap([11, 0, 100]);
+    const p3 = makeSnap([12, 0, 100]);
+    assert.equal(history.record(p1), true);
+    // Corrupt entries must be rejected without touching existing entries or redo branch
+    assert.equal(history.record(makeSnap([1e308, 0, 0], { target: [-1e308, 0, 0] })), false);
+    assert.equal(history.record(makeSnap([0, 0, 100], { projection: 'ortho', orthoZoom: Number.NaN })), false);
+    assert.equal(history.record(makeSnap([0, 0, 100], { projection: 'ortho', orthoTop: -5 })), false);
+    assert.equal(history.record(makeSnap([0, 0, 100], { preset: 42 as unknown as string })), false);
+    assert.equal(history.size(), 1);
+
+    // Non-mutated epsilon still records 1-unit move
+    assert.equal(history.record(p2), true);
+    // Exact duplicate entry ignored
+    assert.equal(history.record(p2), false);
+    // Capacity 2 evicts oldest entry cleanly
+    assert.equal(history.record(p3), true);
+    assert.equal(history.size(), 2);
+    assert.deepEqual(history.undo()?.position, p2.position);
+    assert.equal(history.undo(), null);
+    assert.equal(history.index(), 0);
+    assert.deepEqual(history.redo()?.position, p3.position);
+    assert.equal(history.redo(), null);
+    assert.equal(history.index(), 1);
+
+    const nonFiniteMax = new CameraHistory({ maxEntries: Number.NaN });
+    assert.equal(nonFiniteMax.getMaxEntries(), DEFAULT_CAMERA_HISTORY_LIMIT);
   });
 });
 
@@ -139,17 +189,22 @@ describe('Smooth Fly-To Interpolation & Shortcuts (Wave 165A)', () => {
   it('cubicEaseOut is monotonic, clamped, and satisfies 1 - (1 - t)^3', () => {
     assert.equal(cubicEaseOut(-0.5), 0);
     assert.equal(cubicEaseOut(0), 0);
+    assert.equal(cubicEaseOut(Number.NaN), 0);
+    assert.equal(cubicEaseOut(Number.NEGATIVE_INFINITY), 0);
     assert.ok(Math.abs(cubicEaseOut(0.5) - 0.875) < 1e-12);
     assert.equal(cubicEaseOut(1), 1);
     assert.equal(cubicEaseOut(2), 1);
+    assert.equal(cubicEaseOut(Number.POSITIVE_INFINITY), 1);
   });
 
   it('interpolateCameraSnapshot preserves spherical orbit radius and handles antipodal views', () => {
-    const from = makeSnap([0, 0, 100], { up: [0, 1, 0], fov: 20 });
-    const to = makeSnap([100, 0, 0], { up: [0, 1, 0], fov: 30 });
+    const from = makeSnap([0, 0, 100], { up: [0, 1, 0], fov: 20, preset: 'face-on' });
+    const to = makeSnap([100, 0, 0], { up: [0, 1, 0], fov: 30, preset: 'edge-on' });
 
     assert.deepEqual(interpolateCameraSnapshot(from, to, 0).position, from.position);
+    assert.deepEqual(interpolateCameraSnapshot(from, to, Number.NaN), from);
     assert.deepEqual(interpolateCameraSnapshot(from, to, 1).position, to.position);
+    assert.deepEqual(interpolateCameraSnapshot(from, to, Number.POSITIVE_INFINITY).position, to.position);
 
     const mid = interpolateCameraSnapshot(from, to, 0.5);
     const midRadius = Math.hypot(...mid.position);
@@ -201,15 +256,22 @@ describe('Interactive Adaptive DPR Controller (Wave 165A)', () => {
     const lowScaled = computeInteractiveDprDirective(lowBase, 1.0);
     assert.equal(lowScaled.dprScale, 0.75);
     assert.equal(lowScaled.interactiveDprScale, 0.6);
+
+    // Non-finite DPR or cap must never propagate NaN
+    const infCap = computeInteractiveDprDirective(base, Number.POSITIVE_INFINITY);
+    assert.equal(infCap.dprScale, 2.0);
+    const nanBase = computeInteractiveDprDirective({ dprScale: Number.NaN, interactiveDprScale: Number.NaN }, 1.25);
+    assert.equal(nanBase.dprScale, 1.25);
+    assert.equal(nanBase.interactiveDprScale, 1.25);
   });
 
-  it('InteractiveDprController activates on drag/wheel and restores after 120ms settle', () => {
+  it('InteractiveDprController activates on drag/wheel, sanitizes settleMs, and cleans up timers on dispose', () => {
     const transitions: boolean[] = [];
     const timers = new Map<number, { fn: () => void; ms: number }>();
     let nextId = 1;
 
     const ctl = new InteractiveDprController({
-      settleMs: DEFAULT_INTERACTIVE_DPR_SETTLE_MS,
+      settleMs: Number.NaN,
       onActiveChange: (active) => transitions.push(active),
       scheduleTimer: (fn, ms) => {
         const id = nextId++;
@@ -229,7 +291,7 @@ describe('Interactive Adaptive DPR Controller (Wave 165A)', () => {
     assert.equal(ctl.isActive(), true);
     assert.equal(timers.size, 1);
     const [pending] = [...timers.values()];
-    assert.equal(pending.ms, 120);
+    assert.equal(pending.ms, DEFAULT_INTERACTIVE_DPR_SETTLE_MS);
 
     // Starting another drag cancels restore and stays active without duplicate callback
     ctl.beginDrag();
@@ -253,6 +315,13 @@ describe('Interactive Adaptive DPR Controller (Wave 165A)', () => {
     ctl.dispose();
     assert.equal(timers.size, 0);
     assert.equal(ctl.isActive(), false);
+    // Post-dispose calls must not schedule timers or emit transitions
+    ctl.beginDrag();
+    ctl.endDrag();
+    ctl.pulseWheel();
+    assert.equal(timers.size, 0);
+    assert.equal(ctl.isActive(), false);
+    assert.deepEqual(transitions, [true, false, true]);
   });
 });
 

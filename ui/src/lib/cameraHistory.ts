@@ -108,8 +108,11 @@ function vec3Normalize(
   v: readonly [number, number, number],
   fallback: readonly [number, number, number] = [0, 0, 1],
 ): [number, number, number] {
+  if (!isFiniteVec3(v)) {
+    return [fallback[0], fallback[1], fallback[2]];
+  }
   const len = vec3Len(v);
-  if (len <= 1e-9 || !Number.isFinite(len)) {
+  if (!Number.isFinite(len) || len <= 1e-9) {
     return [fallback[0], fallback[1], fallback[2]];
   }
   return [v[0] / len, v[1] / len, v[2] / len];
@@ -135,8 +138,12 @@ function lerp(a: number, b: number, t: number): number {
 }
 
 function clamp(v: number, lo: number, hi: number): number {
-  if (!Number.isFinite(v)) return lo;
+  if (Number.isNaN(v)) return lo;
   return v < lo ? lo : v > hi ? hi : v;
+}
+
+function safeEps(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
 /**
@@ -211,7 +218,7 @@ export function cloneCameraSnapshot(snap: CameraSnapshot): CameraSnapshot {
   if (typeof snap.orthoTop === 'number' && Number.isFinite(snap.orthoTop) && snap.orthoTop > 0) {
     out.orthoTop = snap.orthoTop;
   }
-  if (snap.preset !== undefined) {
+  if (typeof snap.preset === 'string' || snap.preset === null) {
     out.preset = snap.preset;
   }
   return out;
@@ -221,10 +228,19 @@ export function isValidCameraSnapshot(snap: unknown): snap is CameraSnapshot {
   if (!snap || typeof snap !== 'object') return false;
   const r = snap as Record<string, unknown>;
   if (!isFiniteVec3(r.position) || !isFiniteVec3(r.target) || !isFiniteVec3(r.up)) return false;
-  if (vec3Dist(r.position, r.target) <= 1e-9) return false;
-  if (vec3Len(r.up) <= 1e-9) return false;
+  const dist = vec3Dist(r.position, r.target);
+  if (!Number.isFinite(dist) || dist <= 1e-9) return false;
+  const upLen = vec3Len(r.up);
+  if (!Number.isFinite(upLen) || upLen <= 1e-9) return false;
   if (typeof r.fov !== 'number' || !Number.isFinite(r.fov) || r.fov <= 0) return false;
   if (r.projection !== 'persp' && r.projection !== 'ortho') return false;
+  if (r.orthoZoom !== undefined && (typeof r.orthoZoom !== 'number' || !Number.isFinite(r.orthoZoom) || r.orthoZoom <= 0)) {
+    return false;
+  }
+  if (r.orthoTop !== undefined && (typeof r.orthoTop !== 'number' || !Number.isFinite(r.orthoTop) || r.orthoTop <= 0)) {
+    return false;
+  }
+  if (r.preset !== undefined && r.preset !== null && typeof r.preset !== 'string') return false;
   return true;
 }
 
@@ -237,13 +253,14 @@ export function cameraSnapshotEquals(
   b: CameraSnapshot,
   epsilon?: CameraHistoryEpsilon,
 ): boolean {
+  if (!isValidCameraSnapshot(a) || !isValidCameraSnapshot(b)) return false;
   const eps: Required<CameraHistoryEpsilon> = {
-    position: epsilon?.position ?? DEFAULT_CAMERA_EPSILON.position,
-    target: epsilon?.target ?? DEFAULT_CAMERA_EPSILON.target,
-    up: epsilon?.up ?? DEFAULT_CAMERA_EPSILON.up,
-    fov: epsilon?.fov ?? DEFAULT_CAMERA_EPSILON.fov,
-    orthoZoom: epsilon?.orthoZoom ?? DEFAULT_CAMERA_EPSILON.orthoZoom,
-    orthoTop: epsilon?.orthoTop ?? DEFAULT_CAMERA_EPSILON.orthoTop,
+    position: safeEps(epsilon?.position, DEFAULT_CAMERA_EPSILON.position),
+    target: safeEps(epsilon?.target, DEFAULT_CAMERA_EPSILON.target),
+    up: safeEps(epsilon?.up, DEFAULT_CAMERA_EPSILON.up),
+    fov: safeEps(epsilon?.fov, DEFAULT_CAMERA_EPSILON.fov),
+    orthoZoom: safeEps(epsilon?.orthoZoom, DEFAULT_CAMERA_EPSILON.orthoZoom),
+    orthoTop: safeEps(epsilon?.orthoTop, DEFAULT_CAMERA_EPSILON.orthoTop),
   };
 
   if (a.projection !== b.projection) return false;
@@ -252,6 +269,7 @@ export function cameraSnapshotEquals(
   // Scale position/target tolerance slightly for large distances so sub-millimeter
   // jitter at 1000 kpc is still treated as identical while small-scale moves record.
   const distScale = Math.max(1, vec3Dist(a.position, a.target) * 1e-4);
+  if (!Number.isFinite(distScale)) return false;
   if (vec3Dist(a.position, b.position) > eps.position * distScale) return false;
   if (vec3Dist(a.target, b.target) > eps.target * distScale) return false;
 
@@ -287,7 +305,7 @@ export class CameraHistory {
     } else {
       const rawMax = options?.maxEntries ?? DEFAULT_CAMERA_HISTORY_LIMIT;
       this.maxEntries = Math.max(2, Math.floor(Number.isFinite(rawMax) ? rawMax : DEFAULT_CAMERA_HISTORY_LIMIT));
-      this.epsilon = options?.epsilon ?? {};
+      this.epsilon = options?.epsilon ? { ...options.epsilon } : {};
     }
   }
 
@@ -386,7 +404,7 @@ export function interpolateCameraSnapshot(
   to: CameraSnapshot,
   rawT: number,
 ): CameraSnapshot {
-  if (rawT <= 0) return cloneCameraSnapshot(from);
+  if (Number.isNaN(rawT) || rawT <= 0) return cloneCameraSnapshot(from);
   if (rawT >= 1) return cloneCameraSnapshot(to);
 
   const e = cubicEaseOut(rawT);
@@ -477,8 +495,10 @@ export function computeInteractiveDprDirective<T extends InteractiveDprDirective
   interactiveCap = DEFAULT_INTERACTIVE_DPR_CAP,
 ): T {
   const cap = clamp(interactiveCap, 0.5, 2.0);
-  const nextDpr = Math.max(0.5, Math.min(base.dprScale, cap));
-  const nextInteractiveDpr = Math.max(0.5, Math.min(base.interactiveDprScale, nextDpr));
+  const rawDpr = Number.isFinite(base.dprScale) ? base.dprScale : cap;
+  const nextDpr = Math.max(0.5, Math.min(rawDpr, cap));
+  const rawInteractive = Number.isFinite(base.interactiveDprScale) ? base.interactiveDprScale : nextDpr;
+  const nextInteractiveDpr = Math.max(0.5, Math.min(rawInteractive, nextDpr));
   return {
     ...base,
     dprScale: nextDpr,
@@ -502,7 +522,11 @@ export class InteractiveDprController {
   private disposed = false;
 
   constructor(opts: InteractiveDprControllerOptions) {
-    this.settleMs = Math.max(0, Math.round(opts.settleMs ?? DEFAULT_INTERACTIVE_DPR_SETTLE_MS));
+    const rawSettle = opts.settleMs;
+    this.settleMs =
+      typeof rawSettle === 'number' && Number.isFinite(rawSettle)
+        ? Math.max(0, Math.round(rawSettle))
+        : DEFAULT_INTERACTIVE_DPR_SETTLE_MS;
     this.onActiveChange = opts.onActiveChange;
     this.scheduleTimer =
       opts.scheduleTimer ??
