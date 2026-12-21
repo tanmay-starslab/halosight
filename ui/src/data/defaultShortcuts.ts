@@ -15,7 +15,7 @@ export const LABS_HUB_CATEGORIES_LITE: readonly LabsHubCategoryMeta[] = Object.f
   Object.freeze({ id: 'data-compute', label: 'Data & Compute' }),
 ] as const);
 
-export const LABS_HUB_IDS: readonly string[] = Object.freeze([
+export const LABS_HUB_IDS: readonly string[] = [
   'voigt-lab',
   'upstream-spec-pipeline',
   'voigtfit',
@@ -136,7 +136,8 @@ export const LABS_HUB_IDS: readonly string[] = Object.freeze([
   'agent-dashboard',
   'local-terminal',
   'upstream-dynamics-workbench',
-] as const);
+];
+Object.freeze(LABS_HUB_IDS);
 
 export const LABS_HUB_COUNT: number = LABS_HUB_IDS.length;
 
