@@ -209,14 +209,36 @@ export function sanitizeWidget(
   widget: TransferFunction2DWidget,
   index = 0,
 ): TransferFunction2DWidget {
+  const safeIndex = Number.isFinite(index) && index >= 0 ? Math.floor(index) : 0;
+  if (!widget || typeof widget !== 'object' || Array.isArray(widget)) {
+    return {
+      id: `widget-${safeIndex + 1}`,
+      label: `Widget ${safeIndex + 1}`,
+      kind: 'trapezoid',
+      enabled: false,
+      valueMin: 0,
+      valueLow: 0,
+      valueHigh: 1,
+      valueMax: 1,
+      gradientMin: 0,
+      gradientLow: 0,
+      gradientHigh: 1,
+      gradientMax: 1,
+      topWidthScale: 1.0,
+      colorLow: [0.2, 0.65, 0.95],
+      colorHigh: [0.98, 0.92, 0.78],
+      opacity: 0,
+      gradientPower: 1.0,
+    };
+  }
   const id =
     typeof widget.id === 'string' && widget.id.trim().length > 0
       ? widget.id.trim()
-      : `widget-${index + 1}`;
+      : `widget-${safeIndex + 1}`;
   const label =
     typeof widget.label === 'string' && widget.label.trim().length > 0
       ? widget.label.trim()
-      : `Widget ${index + 1}`;
+      : `Widget ${safeIndex + 1}`;
   const enabled = typeof widget.enabled === 'boolean' ? widget.enabled : true;
 
   if (widget.kind === 'gaussian') {
@@ -575,10 +597,7 @@ export function cloneTransferFunction2DConfig(
 }
 
 export function isTransferFunction2DPresetId(value: unknown): value is TransferFunction2DPresetId {
-  return (
-    typeof value === 'string' &&
-    Object.prototype.hasOwnProperty.call(PRESET_DEFINITIONS, value)
-  );
+  return typeof value === 'string' && Object.hasOwn(PRESET_DEFINITIONS, value);
 }
 
 export function listTransferFunction2DPresets(): ReadonlyArray<TransferFunction2DPresetSummary> {
@@ -740,24 +759,71 @@ export function evaluateWidget2D(
   return evaluateSanitizedWidget2D(sanitizeWidget(rawWidget), vRaw, gRaw);
 }
 
+const EMPTY_LUT_STATS: TransferFunction2DLutStats = {
+  minAlpha: 0,
+  maxAlpha: 0,
+  meanInteriorAlpha: 0,
+  meanBoundaryAlpha: 0,
+  boundaryContrastRatio: 1,
+};
+
+function normalizeLutDims(
+  rgba: unknown,
+  valueBinsRaw: number,
+  gradientBinsRaw: number,
+): [number, number] | null {
+  if (
+    !(rgba instanceof Uint8Array) ||
+    !Number.isFinite(valueBinsRaw) ||
+    !Number.isFinite(gradientBinsRaw)
+  ) {
+    return null;
+  }
+  const valueBins = Math.floor(valueBinsRaw);
+  const gradientBins = Math.floor(gradientBinsRaw);
+  if (valueBins < 1 || gradientBins < 1) {
+    return null;
+  }
+  const requiredBytes = valueBins * gradientBins * 4;
+  if (!Number.isSafeInteger(requiredBytes) || rgba.length < requiredBytes) {
+    return null;
+  }
+  return [valueBins, gradientBins];
+}
+
+function getValidLutDims(
+  lutData: TransferFunction2DLut | null | undefined,
+): [number, number] | null {
+  if (!lutData || typeof lutData !== 'object') {
+    return null;
+  }
+  return normalizeLutDims(lutData.rgba, lutData.valueBins, lutData.gradientBins);
+}
+
 function computeLutStats(
   rgba: Uint8Array<ArrayBuffer>,
   valueBins: number,
   gradientBins: number,
 ): TransferFunction2DLutStats {
+  const dims = normalizeLutDims(rgba, valueBins, gradientBins);
+  if (!dims) {
+    return { ...EMPTY_LUT_STATS };
+  }
+  const [vBins, gBins] = dims;
+
   let minAlpha = 255;
   let maxAlpha = 0;
-  const interiorRows = Math.max(1, Math.floor(gradientBins * 0.15));
-  const boundaryStartRow = Math.min(gradientBins - 1, Math.floor(gradientBins * 0.6));
+  const interiorRows = Math.max(1, Math.floor(gBins * 0.15));
+  const boundaryStartRow = Math.min(gBins - 1, Math.floor(gBins * 0.6));
 
   let interiorSum = 0;
   let interiorCount = 0;
   let boundarySum = 0;
   let boundaryCount = 0;
 
-  for (let gIdx = 0; gIdx < gradientBins; gIdx++) {
-    const rowBase = gIdx * valueBins * 4;
-    for (let vIdx = 0; vIdx < valueBins; vIdx++) {
+  for (let gIdx = 0; gIdx < gBins; gIdx++) {
+    const rowBase = gIdx * vBins * 4;
+    for (let vIdx = 0; vIdx < vBins; vIdx++) {
       const a = rgba[rowBase + vIdx * 4 + 3];
       if (a < minAlpha) minAlpha = a;
       if (a > maxAlpha) maxAlpha = a;
@@ -934,21 +1000,26 @@ export function sampleTransferFunction2DLut(
   vRaw: number,
   gRaw: number,
 ): [number, number, number, number] {
+  const dims = getValidLutDims(lutData);
+  if (!dims) {
+    return [0, 0, 0, 0];
+  }
+  const [valueBins, gradientBins] = dims;
   const v = clampUnit(vRaw, 0);
   const g = clampUnit(gRaw, 0);
-  const fx = v * (lutData.valueBins - 1);
-  const fy = g * (lutData.gradientBins - 1);
+  const fx = v * (valueBins - 1);
+  const fy = g * (gradientBins - 1);
   const x0 = Math.floor(fx);
   const y0 = Math.floor(fy);
-  const x1 = Math.min(lutData.valueBins - 1, x0 + 1);
-  const y1 = Math.min(lutData.gradientBins - 1, y0 + 1);
+  const x1 = Math.min(valueBins - 1, x0 + 1);
+  const y1 = Math.min(gradientBins - 1, y0 + 1);
   const tx = fx - x0;
   const ty = fy - y0;
 
-  const idx00 = (y0 * lutData.valueBins + x0) * 4;
-  const idx10 = (y0 * lutData.valueBins + x1) * 4;
-  const idx01 = (y1 * lutData.valueBins + x0) * 4;
-  const idx11 = (y1 * lutData.valueBins + x1) * 4;
+  const idx00 = (y0 * valueBins + x0) * 4;
+  const idx10 = (y0 * valueBins + x1) * 4;
+  const idx01 = (y1 * valueBins + x0) * 4;
+  const idx11 = (y1 * valueBins + x1) * 4;
 
   const out: [number, number, number, number] = [0, 0, 0, 0];
   for (let c = 0; c < 4; c++) {
@@ -969,14 +1040,24 @@ export function blendTransferFunction2DLuts(
   tRaw: number,
   options?: { smoothstep?: boolean },
 ): TransferFunction2DLut {
+  const toDims = getValidLutDims(to);
+  if (!toDims) {
+    return {
+      valueBins: 0,
+      gradientBins: 0,
+      rgba: new Uint8Array(0),
+      stats: { ...EMPTY_LUT_STATS },
+    };
+  }
   let t = clampUnit(tRaw, 0);
   if (options?.smoothstep) {
     t = t * t * (3 - 2 * t);
   }
-  const valueBins = to.valueBins;
-  const gradientBins = to.gradientBins;
+  const [valueBins, gradientBins] = toDims;
   const rgba = new Uint8Array(valueBins * gradientBins * 4);
-  const sameGrid = from.valueBins === valueBins && from.gradientBins === gradientBins;
+  const fromDims = getValidLutDims(from);
+  const sameGrid =
+    fromDims !== null && fromDims[0] === valueBins && fromDims[1] === gradientBins;
 
   if (sameGrid) {
     const invT = 1 - t;

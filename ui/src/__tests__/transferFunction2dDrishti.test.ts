@@ -349,4 +349,98 @@ describe('Wave 88E Drishti-Inspired 2D Gradient-Magnitude Transfer Function Engi
 
     assert.equal(JSON.stringify(viewerState), snapshotBefore);
   });
+
+  test('hardens null/array widgets, negative/NaN widget indices, empty/degenerate LUTs, and NaN/Inf blending', () => {
+    for (const badWidget of [null, undefined, 42, 'bad', []]) {
+      const clean = sanitizeWidget(badWidget as unknown as TrapezoidWidget2D, Number.NaN);
+      assert.equal(clean.id, 'widget-1');
+      assert.equal(clean.label, 'Widget 1');
+      assert.equal(clean.enabled, false);
+      assert.equal(clean.opacity, 0);
+      assert.deepEqual(evaluateWidget2D(badWidget as unknown as TrapezoidWidget2D, 0.5, 0.5), {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+      });
+    }
+
+    const negIdx = sanitizeWidget(null as unknown as TrapezoidWidget2D, -5);
+    assert.equal(negIdx.id, 'widget-1');
+
+    // Empty / degenerate / short / non-finite LUTs never throw or return NaN
+    const badLuts = [
+      null,
+      undefined,
+      { valueBins: 0, gradientBins: 0, rgba: new Uint8Array(0), stats: { minAlpha: 0, maxAlpha: 0, meanInteriorAlpha: 0, meanBoundaryAlpha: 0, boundaryContrastRatio: 1 } },
+      { valueBins: -4, gradientBins: 4, rgba: new Uint8Array(64), stats: { minAlpha: 0, maxAlpha: 0, meanInteriorAlpha: 0, meanBoundaryAlpha: 0, boundaryContrastRatio: 1 } },
+      { valueBins: Number.NaN, gradientBins: 4, rgba: new Uint8Array(64), stats: { minAlpha: 0, maxAlpha: 0, meanInteriorAlpha: 0, meanBoundaryAlpha: 0, boundaryContrastRatio: 1 } },
+      { valueBins: 4, gradientBins: 4, rgba: new Uint8Array(8), stats: { minAlpha: 0, maxAlpha: 0, meanInteriorAlpha: 0, meanBoundaryAlpha: 0, boundaryContrastRatio: 1 } },
+    ];
+    for (const bad of badLuts) {
+      assert.deepEqual(sampleTransferFunction2DLut(bad as ReturnType<typeof buildTransferFunction2DLut>, 0.5, 0.5), [0, 0, 0, 0]);
+      const blendedToBad = blendTransferFunction2DLuts(
+        bad as ReturnType<typeof buildTransferFunction2DLut>,
+        bad as ReturnType<typeof buildTransferFunction2DLut>,
+        0.5,
+      );
+      assert.equal(blendedToBad.valueBins, 0);
+      assert.equal(blendedToBad.gradientBins, 0);
+      assert.equal(blendedToBad.rgba.length, 0);
+      assert.equal(blendedToBad.stats.minAlpha, 0);
+      assert.equal(blendedToBad.stats.maxAlpha, 0);
+      assert.ok(Number.isFinite(blendedToBad.stats.boundaryContrastRatio));
+    }
+
+    // Valid 1x1 single-texel LUT samples cleanly without div-by-zero
+    const singleTexel = {
+      valueBins: 1,
+      gradientBins: 1,
+      rgba: new Uint8Array([10, 20, 30, 40]),
+      stats: { minAlpha: 40, maxAlpha: 40, meanInteriorAlpha: 40, meanBoundaryAlpha: 40, boundaryContrastRatio: 1 },
+    };
+    assert.deepEqual(sampleTransferFunction2DLut(singleTexel, 0.7, 0.3), [10, 20, 30, 40]);
+
+    // Blending from an invalid LUT into a valid LUT with NaN/Inf/out-of-range t yields finite bytes
+    const validTo = buildTransferFunction2DLut(getTransferFunction2DPreset('filament-shock-boundaries'), {
+      valueBins: 8,
+      gradientBins: 8,
+    });
+    for (const t of [Number.NaN, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, -2, 3]) {
+      const res = blendTransferFunction2DLuts(badLuts[2] as ReturnType<typeof buildTransferFunction2DLut>, validTo, t, { smoothstep: true });
+      assert.equal(res.valueBins, 8);
+      assert.equal(res.gradientBins, 8);
+      assert.equal(res.rgba.length, 8 * 8 * 4);
+      for (const b of res.rgba) {
+        assert.ok(Number.isFinite(b) && b >= 0 && b <= 255);
+      }
+    }
+
+    // blendScientificShading clamps NaN/negative/out-of-bounds shading params safely
+    const blendedShading = blendScientificShading(
+      { ambient: Number.NaN, diffuse: -1, specular: 5, shininess: 0, gradientEmphasis: -2, opacityScale: Number.POSITIVE_INFINITY, emissionBoost: 9 },
+      getTransferFunction2DPreset('iso-surface-shells').shading,
+      Number.NaN,
+    );
+    assert.equal(blendedShading.ambient, 0.28);
+    assert.equal(blendedShading.diffuse, 0);
+    assert.equal(blendedShading.specular, 1);
+    assert.equal(blendedShading.shininess, 1);
+    assert.equal(blendedShading.gradientEmphasis, 0);
+    assert.equal(blendedShading.opacityScale, 1);
+    assert.equal(blendedShading.emissionBoost, 2);
+
+    // Null/undefined config and JSON with __proto__ payload stay safe
+    const fromNullCfg = sanitizeTransferFunction2DConfig(null);
+    assert.equal(fromNullCfg.presetId, 'custom');
+    assert.ok(fromNullCfg.widgets.length > 0);
+    const fromSerializedNull = deserializeTransferFunction2DConfig(
+      serializeTransferFunction2DConfig(null as unknown as ReturnType<typeof getTransferFunction2DPreset>),
+    );
+    assert.equal(fromSerializedNull.presetId, 'custom');
+    const polluted = deserializeTransferFunction2DConfig('{"__proto__":{"polluted":true},"presetId":"__proto__","widgets":[]}');
+    assert.equal(({} as Record<string, unknown>).polluted, undefined);
+    assert.equal(polluted.presetId, 'custom');
+    assert.deepEqual(polluted.widgets, []);
+  });
 });
