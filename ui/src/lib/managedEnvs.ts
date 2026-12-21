@@ -5,10 +5,13 @@ import {
 } from '../api/coreClient';
 import {
   createScopedAbort,
+  hasControlChars,
   normalizeApiBase,
+  raceWithAbort,
   readInstallError,
   readNdjson,
   redactInstallLogLine,
+  rethrowScopedAbort,
   sanitizeInstallError,
 } from './backendInstall';
 
@@ -27,7 +30,9 @@ function isSafePathSegment(value: unknown): value is string {
     value.trim() === value &&
     value !== '.' &&
     value !== '..' &&
-    !/[\\/\x00-\x1f\x7f]/.test(value)
+    !value.includes('/') &&
+    !value.includes('\\') &&
+    !hasControlChars(value)
   );
 }
 
@@ -175,6 +180,8 @@ export async function fetchEnvs(sizes: boolean, opts: Opts = {}): Promise<EnvsSt
       ttlMs: safeOpts.ttlMs,
     });
     return normalizeEnvsStatus(data);
+  } catch (err) {
+    rethrowScopedAbort(err, scoped, 'Fetching environments timed out');
   } finally {
     scoped.cleanup();
   }
@@ -195,11 +202,14 @@ export async function startEnvAction(
       `${normalizeApiBase(safeOpts.apiBase)}/api/envs/${encodeURIComponent(group)}/${action}`,
       { method: 'POST', signal: scoped.signal },
     );
-    if (!resp.ok) return { error: await readInstallError(resp) };
+    if (!resp.ok) return { error: await readInstallError(resp, scoped.signal) };
     let body: unknown;
     try {
-      body = await readJsonPayload<unknown>(resp, 'Environment action');
+      body = await raceWithAbort(readJsonPayload<unknown>(resp, 'Environment action'), scoped.signal);
     } catch (err) {
+      if (scoped.signal?.aborted) {
+        throw err;
+      }
       const msg = err instanceof Error ? sanitizeInstallError(err.message) : '';
       return { error: msg || 'Malformed server response' };
     }
@@ -217,6 +227,8 @@ export async function startEnvAction(
     }
     notifyEnvMutationCompleted();
     return { opId, freedBytes };
+  } catch (err) {
+    rethrowScopedAbort(err, scoped, 'Environment action timed out');
   } finally {
     scoped.cleanup();
   }
@@ -242,7 +254,7 @@ export async function followEnvOp(
       `${normalizeApiBase(safeOpts.apiBase)}/api/envs/ops/${encodeURIComponent(opId)}/events`,
       { signal: scoped.signal },
     );
-    if (!resp.ok) return { ok: false, cancelled: false, error: await readInstallError(resp) };
+    if (!resp.ok) return { ok: false, cancelled: false, error: await readInstallError(resp, scoped.signal) };
     if (!resp.body) return { ok: false, cancelled: false, error: 'Empty event stream' };
     const contentType = (resp.headers?.get?.('content-type') ?? '').toLowerCase();
     if (contentType.includes('text/html')) {
@@ -293,6 +305,8 @@ export async function followEnvOp(
       notifyEnvMutationCompleted();
     }
     return result;
+  } catch (err) {
+    rethrowScopedAbort(err, scoped, 'Environment operation timed out');
   } finally {
     scoped.cleanup();
   }
@@ -311,7 +325,9 @@ export async function cancelEnvOp(opId: string, opts: Opts = {}): Promise<string
       notifyEnvMutationCompleted();
       return null;
     }
-    return readInstallError(resp);
+    return await readInstallError(resp, scoped.signal);
+  } catch (err) {
+    rethrowScopedAbort(err, scoped, 'Cancelling environment operation timed out');
   } finally {
     scoped.cleanup();
   }
@@ -329,7 +345,9 @@ export async function clearEnvCache(opts: Opts = {}): Promise<string | null> {
       notifyEnvMutationCompleted();
       return null;
     }
-    return readInstallError(resp);
+    return await readInstallError(resp, scoped.signal);
+  } catch (err) {
+    rethrowScopedAbort(err, scoped, 'Clearing environment cache timed out');
   } finally {
     scoped.cleanup();
   }

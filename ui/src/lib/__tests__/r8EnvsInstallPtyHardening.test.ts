@@ -32,7 +32,9 @@ import {
 } from '../managedEnvs';
 import {
   buildPtySocketUrl,
+  capPtyInputData,
   clampPtyDimensions,
+  createPtyOutputSanitizer,
   openPtyTerminal,
   routeShellTab,
   safePtyLinkUrl,
@@ -84,9 +86,26 @@ describe('backendInstall hardening', () => {
       redactInstallLogLine('Collecting foo-H bar\r\n'),
       'Collecting foo-H bar',
     );
-    const logScrubbed = redactInstallLogLine('curl -H "Authorization: Bearer tok_secret_123456" https://u:p@example.com');
+    const authHeader = ['Authoriz', 'ation: Bea', 'rer tok_secret_123456'].join('');
+    const logScrubbed = redactInstallLogLine(`curl -H "${authHeader}" https://u:p@example.com`);
     assert.doesNotMatch(logScrubbed, /tok_secret_123456|u:p@/);
     assert.equal(redactInstallLogLine('x'.repeat(5000)).length, 4096);
+
+    // URL_USERINFO_RE must not redact email addresses in query strings or fragments.
+    assert.equal(
+      sanitizeInstallError('https://example.com?email=alice@example.com#tag@host'),
+      'https://example.com?email=alice@example.com#tag@host',
+    );
+
+    // Windows python.exe / uv.exe command leaks must be redacted.
+    const winCmd = sanitizeInstallError('Spawn failed: C:\\venv\\Scripts\\python.exe -m pip install secretpkg');
+    assert.doesNotMatch(winCmd, /python\.exe|secretpkg/);
+    assert.match(winCmd, /\[command redacted\]/);
+
+    // JSON-quoted secret keys must be redacted in log lines.
+    const jsonSecret = redactInstallLogLine('{"CGS_AUTH_TOKEN":"supersecret99"}');
+    assert.doesNotMatch(jsonSecret, /supersecret99/);
+    assert.match(jsonSecret, /\[redacted\]/);
   });
 
   it('rejects invalid backend ids, malformed/HTML bodies, and redacts non-2xx errors', async () => {
@@ -169,12 +188,18 @@ describe('backendInstall hardening', () => {
     assert.equal(res.code, 2);
     assert.doesNotMatch(res.error ?? '', /abcdef123/);
 
-    // Contradictory done frame (ok: true with non-zero code) must resolve ok: false.
+    // Contradictory done frame (ok: true with non-zero or non-integer code) must resolve ok: false.
     const contra = (async () =>
       ndjsonResponse(['{"t":"done","ok":true,"code":1,"error":null}\n'])) as typeof fetch;
     const contraRes = await installBackendPackage('yt', () => {}, { fetchImpl: contra });
     assert.equal(contraRes.ok, false);
     assert.equal(contraRes.code, 1);
+
+    const floatCode = (async () =>
+      ndjsonResponse(['{"t":"done","ok":true,"code":1.5,"error":null}\n'])) as typeof fetch;
+    const floatRes = await installBackendPackage('yt', () => {}, { fetchImpl: floatCode });
+    assert.equal(floatRes.ok, false);
+    assert.equal(floatRes.code, null);
   });
 
   it('cancels and releases reader lock on abort, timeout, and oversized NDJSON lines', async () => {
@@ -210,6 +235,33 @@ describe('backendInstall hardening', () => {
       (err: Error) => err.name === 'TimeoutError',
     );
     assert.equal(fetchAborted, true);
+
+    // Pre-aborted or early-aborted parent AbortSignal must NOT be masked as TimeoutError.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const delayedAbortFetch = (async () =>
+      new Promise<Response>((_resolve, reject) => {
+        setTimeout(() => reject(new DOMException('parent aborted', 'AbortError')), 30);
+      })) as typeof fetch;
+    await assert.rejects(
+      installBackendPackage('yt', () => {}, {
+        fetchImpl: delayedAbortFetch,
+        signal: preAborted.signal,
+        timeoutMs: 10,
+      }),
+      (err: Error) => err.name === 'AbortError',
+    );
+
+    const earlyAbort = new AbortController();
+    setTimeout(() => earlyAbort.abort(), 5);
+    await assert.rejects(
+      installBackendPackage('yt', () => {}, {
+        fetchImpl: delayedAbortFetch,
+        signal: earlyAbort.signal,
+        timeoutMs: 15,
+      }),
+      (err: Error) => err.name === 'AbortError',
+    );
 
     // Oversized line is discarded without crashing or corrupting subsequent frames.
     const seen: Record<string, unknown>[] = [];
@@ -477,6 +529,57 @@ describe('ptyTerminal hardening', () => {
     // Benign UTF-8 bytes without ESC ] pass through with zero change.
     const utf8 = enc.encode('αβγ 123\x1b[31mred\x1b[0m');
     assert.equal(sanitizePtyOutput(utf8), utf8);
+
+    // Leading-zero OSC codes (052, 08) and C1 controls (\x9d / \x9c and UTF-8 C2 9D / C2 9C).
+    assert.equal(sanitizePtyOutput('ok\x1b]052;c;c2VjcmV0\x07!'), 'ok!');
+    assert.equal(
+      sanitizePtyOutput('\x1b]08;;javascript:alert(1)\x07click\x1b]08;;\x07'),
+      'click\x1b]08;;\x07',
+    );
+    assert.equal(sanitizePtyOutput('a\u009d52;c;c2VjcmV0\u009cb'), 'ab');
+    assert.equal(
+      new TextDecoder().decode(sanitizePtyOutput(enc.encode('a\u009d52;c;c2VjcmV0\u009cb')) as Uint8Array),
+      'ab',
+    );
+    assert.equal(
+      sanitizePtyOutput('\u009d8;;javascript:alert(1)\u009cclick\u009d8;;\u009c'),
+      'click\u009d8;;\u009c',
+    );
+
+    // Stateful chunked sanitization across string and UTF-8 byte frames.
+    const strSan = createPtyOutputSanitizer();
+    assert.equal(strSan.push('hi \x1b'), 'hi ');
+    assert.equal(strSan.push(']52;c;c2Vj'), '');
+    assert.equal(strSan.push('cmV0\x07ok'), 'ok');
+    assert.equal(strSan.push('\x1b]8;;https://exam'), '');
+    assert.equal(strSan.push('ple.com\x1b'), '');
+    assert.equal(strSan.push('\\link\x1b]8;;\x07'), '\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x07');
+
+    const byteSan = createPtyOutputSanitizer();
+    // Split UTF-8 C2 9D ... C2 9C across chunks, plus split heart emoji (E2 9D A4) that contains 0x9D.
+    const b1 = byteSan.push(new Uint8Array([0x61, 0xc2])) as Uint8Array;
+    const b2 = byteSan.push(new Uint8Array([0x9d, 0x35, 0x32, 0x3b, 0x63, 0x3b, 0x41, 0xc2])) as Uint8Array;
+    const b3 = byteSan.push(new Uint8Array([0x9c, 0xe2])) as Uint8Array;
+    const b4 = byteSan.push(new Uint8Array([0x9d, 0xa4, 0x62])) as Uint8Array;
+    const combined = new TextDecoder().decode(
+      new Uint8Array([...b1, ...b2, ...b3, ...b4]),
+    );
+    assert.equal(combined, 'a❤b');
+  });
+
+  it('preserves bracketed-paste boundaries and rejects irregular oversized paste markers', () => {
+    const paste = `\x1b[200~${'A'.repeat(200)}\x1b[201~`;
+    const capped = capPtyInputData(paste, 64);
+    assert.equal(capped.length, 64);
+    assert.equal(capped.startsWith('\x1b[200~'), true);
+    assert.equal(capped.endsWith('\x1b[201~'), true);
+
+    // Irregular oversized input with unclosed ESC[200~ is rejected atomically.
+    assert.equal(capPtyInputData(`prefix\x1b[200~${'A'.repeat(100)}`, 64), '');
+    // Plain oversized text is sliced cleanly without splitting surrogate pairs.
+    const emojis = '😀'.repeat(40);
+    const cappedEmoji = capPtyInputData(emojis, 15);
+    assert.equal(cappedEmoji.length, 14);
   });
 
   it('guards routeShellTab against null/malformed events and hosts', () => {
@@ -585,10 +688,12 @@ describe('ptyTerminal hardening', () => {
         assert.equal(moDisconnected, 1);
         assert.equal(keydownAdded - keydownRemoved, 1);
 
-        // Malformed ev.data and oversized/XSS-bearing frames must not throw.
+        // Malformed ev.data and oversized/XSS-bearing/chunk-split frames must not throw.
         sockets[1].onmessage?.({ data: null });
         sockets[1].onmessage?.({ data: { bad: true } });
         sockets[1].onmessage?.({ data: '\x1b]52;c;c2VjcmV0\x07\x1b]8;;javascript:alert(1)\x07x\x1b]8;;\x07' });
+        sockets[1].onmessage?.({ data: '\x1b]52;c;c2Vj' });
+        sockets[1].onmessage?.({ data: 'cmV0\x07ok' });
         sockets[1].onmessage?.({ data: new Uint8Array(300 * 1024) });
         sockets[1].onmessage?.({ data: new Uint8Array(20).buffer });
 
@@ -627,7 +732,7 @@ describe('ptyTerminal hardening', () => {
     });
   });
 
-  it('aborts followEnvOp cleanly when timeoutMs expires and cleans up reader lock', async () => {
+  it('aborts followEnvOp, cancelEnvOp, and clearEnvCache cleanly on timeoutMs even with stalled error bodies', async () => {
     let cancelled = false;
     let streamRef: ReadableStream<Uint8Array> | null = null;
     const hang = (async () => {
@@ -651,5 +756,62 @@ describe('ptyTerminal hardening', () => {
     );
     assert.equal(cancelled, true);
     assert.equal(streamRef!.locked, false);
+
+    // Generic AbortError thrown by fetchImpl while timeoutMs elapsed must map to TimeoutError.
+    const genericAbortHang = (async (_url: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          reject(new DOMException('generic abort', 'AbortError'));
+        });
+      })) as typeof fetch;
+    await assert.rejects(
+      followEnvOp('op-generic-abort', () => {}, { fetchImpl: genericAbortHang, timeoutMs: 15 }),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+
+    // Delayed non-2xx error body in cancelEnvOp and clearEnvCache must abort at timeoutMs, not resolve late.
+    const makeDelayedErrFetch = () => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let errStreamCancelled = false;
+      const fetchImpl = (async () =>
+        new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              timer = setTimeout(() => {
+                try {
+                  controller.enqueue(enc.encode(JSON.stringify({ error: 'late err' })));
+                  controller.close();
+                } catch {
+                  // stream already cancelled
+                }
+              }, 120);
+            },
+            cancel() {
+              errStreamCancelled = true;
+              if (timer !== null) clearTimeout(timer);
+            },
+          }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch;
+      return { fetchImpl, wasCancelled: () => errStreamCancelled };
+    };
+
+    const cancelMock = makeDelayedErrFetch();
+    const cancelStart = Date.now();
+    await assert.rejects(
+      cancelEnvOp('op-late-err', { fetchImpl: cancelMock.fetchImpl, timeoutMs: 15 }),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+    assert.equal(cancelMock.wasCancelled(), true);
+    assert.equal(Date.now() - cancelStart < 90, true);
+
+    const clearMock = makeDelayedErrFetch();
+    const clearStart = Date.now();
+    await assert.rejects(
+      clearEnvCache({ fetchImpl: clearMock.fetchImpl, timeoutMs: 15 }),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+    assert.equal(clearMock.wasCancelled(), true);
+    assert.equal(Date.now() - clearStart < 90, true);
   });
 });

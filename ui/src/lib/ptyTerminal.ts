@@ -1,4 +1,5 @@
 import { API_BASE, getDesktopAuthToken, sanitizeApiErrorText } from '../api/client';
+import { hasControlChars } from './backendInstall';
 
 const MIN_PTY_COLS = 10;
 const MAX_PTY_COLS = 1000;
@@ -14,7 +15,10 @@ const MAX_PTY_PENDING_BYTES = 1024 * 1024;
 /** Maximum input characters forwarded from a single xterm `onData` event. */
 const MAX_PTY_INPUT_CHARS = 1024 * 1024;
 
-const UNSAFE_OSC_RE = /\x1b\](52|8);([^\x07\x1b]*)(?:\x07|\x1b\\)/g;
+const BRACKET_PASTE_START = '\x1b[200~';
+const BRACKET_PASTE_END = '\x1b[201~';
+const MAX_OSC_CODE_DIGITS = 1024;
+const MAX_OSC8_PAYLOAD_BYTES = 16 * 1024;
 
 const activeHostDisposers = new WeakMap<HTMLElement, () => void>();
 const hostOpenSeq = new WeakMap<HTMLElement, number>();
@@ -36,7 +40,7 @@ export function clampPtyDimensions(cols: number, rows: number): { cols: number; 
 export function safePtyLinkUrl(raw: string): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
-  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
+  if (!trimmed || hasControlChars(trimmed)) return null;
   try {
     const parsed = new URL(trimmed);
     return parsed.protocol === 'https:' || parsed.protocol === 'http:' ? parsed.href : null;
@@ -52,78 +56,822 @@ function isSafeOsc8Payload(payload: string): boolean {
   return uri === '' || safePtyLinkUrl(uri) !== null;
 }
 
-function sanitizePtyOutputString(data: string): string {
-  if (!data.includes('\x1b]')) return data;
-  return data.replace(UNSAFE_OSC_RE, (full, code: string, payload: string) => {
-    if (code === '52') return '';
-    return isSafeOsc8Payload(payload) ? full : '';
-  });
+function isOscTargetCode(digits: readonly number[], target: readonly number[]): boolean {
+  if (digits.length === 0) return false;
+  let i = 0;
+  while (i < digits.length && digits[i] === 0x30) i += 1;
+  if (digits.length - i !== target.length) return false;
+  for (let j = 0; j < target.length; j++) {
+    if (digits[i + j] !== target[j]) return false;
+  }
+  return true;
 }
 
-function sanitizePtyOutputBytes(data: Uint8Array): Uint8Array {
-  let hasOsc = false;
-  for (let i = 0; i + 1 < data.length; i++) {
-    if (data[i] === 0x1b && data[i + 1] === 0x5d) {
-      hasOsc = true;
-      break;
-    }
+function isOsc52Digits(digits: readonly number[]): boolean {
+  return isOscTargetCode(digits, [0x35, 0x32]);
+}
+
+function isOsc8Digits(digits: readonly number[]): boolean {
+  return isOscTargetCode(digits, [0x38]);
+}
+
+function pushOscDigit(digits: number[], digitByte: number): boolean {
+  if (digitByte === 0x30 && digits.every((d) => d === 0x30)) {
+    if (digits.length < 16) digits.push(digitByte);
+    return true;
   }
-  if (!hasOsc) return data;
-  const spans: Array<[number, number]> = [];
-  let i = 0;
-  while (i + 3 < data.length) {
-    if (data[i] !== 0x1b || data[i + 1] !== 0x5d) {
-      i += 1;
-      continue;
-    }
-    const isOsc52 = data[i + 2] === 0x35 && data[i + 3] === 0x32 && data[i + 4] === 0x3b;
-    const isOsc8 = data[i + 2] === 0x38 && data[i + 3] === 0x3b;
-    if (!isOsc52 && !isOsc8) {
-      i += 2;
-      continue;
-    }
-    const payloadStart = isOsc52 ? i + 5 : i + 4;
-    let end = -1;
-    let payloadEnd = -1;
-    for (let j = payloadStart; j < data.length; j++) {
-      if (data[j] === 0x07) {
-        payloadEnd = j;
-        end = j + 1;
-        break;
-      }
-      if (data[j] === 0x1b && j + 1 < data.length && data[j + 1] === 0x5c) {
-        payloadEnd = j;
-        end = j + 2;
-        break;
-      }
-    }
-    if (end < 0) {
-      i += 2;
-      continue;
-    }
-    if (isOsc52) {
-      spans.push([i, end]);
-    } else {
-      const payload = new TextDecoder().decode(data.subarray(payloadStart, payloadEnd));
-      if (!isSafeOsc8Payload(payload)) spans.push([i, end]);
-    }
-    i = end;
+  if (digits.length < MAX_OSC_CODE_DIGITS) {
+    digits.push(digitByte);
+    return true;
   }
-  if (spans.length === 0) return data;
-  let removeBytes = 0;
-  for (const [start, end] of spans) removeBytes += end - start;
-  const out = new Uint8Array(data.length - removeBytes);
-  let src = 0;
-  let dst = 0;
-  for (const [start, end] of spans) {
-    if (start > src) {
-      out.set(data.subarray(src, start), dst);
-      dst += start - src;
-    }
-    src = end;
+  return false;
+}
+
+function concatUint8Arrays(chunks: Uint8Array[]): Uint8Array {
+  if (chunks.length === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  let total = 0;
+  for (const ch of chunks) total += ch.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const ch of chunks) {
+    out.set(ch, offset);
+    offset += ch.byteLength;
   }
-  if (src < data.length) out.set(data.subarray(src), dst);
   return out;
+}
+
+type OscState = 'TEXT' | 'ESC' | 'C2' | 'OSC_CODE' | 'OSC52_DROP' | 'OSC8_BUF';
+
+function createStringOscSanitizer() {
+  let state: OscState = 'TEXT';
+  let subEsc = false;
+  let oscIntro = '';
+  let oscDigits: number[] = [];
+  let oscCodeStr = '';
+  let osc8Payload = '';
+
+  const reset = () => {
+    state = 'TEXT';
+    subEsc = false;
+    oscIntro = '';
+    oscDigits = [];
+    oscCodeStr = '';
+    osc8Payload = '';
+  };
+
+  const push = (data: string): string => {
+    if (data.length === 0) return data;
+    if (state === 'TEXT' && !data.includes('\x1b') && !data.includes('\u009d')) {
+      return data;
+    }
+
+    const parts: string[] = [];
+    let copyStart = state === 'TEXT' ? 0 : data.length;
+    let modified = state !== 'TEXT';
+
+    const flushSlice = (end: number) => {
+      if (end > copyStart) parts.push(data.slice(copyStart, end));
+    };
+
+    for (let i = 0; i < data.length; i++) {
+      const code = data.charCodeAt(i);
+
+      if (state === 'TEXT') {
+        if (code === 0x1b) {
+          if (i + 1 < data.length) {
+            if (data.charCodeAt(i + 1) === 0x5d) {
+              flushSlice(i);
+              modified = true;
+              oscIntro = '\x1b]';
+              oscDigits = [];
+              oscCodeStr = '';
+              subEsc = false;
+              state = 'OSC_CODE';
+              i += 1;
+              copyStart = data.length;
+            }
+          } else {
+            flushSlice(i);
+            modified = true;
+            state = 'ESC';
+            copyStart = data.length;
+          }
+        } else if (code === 0x9d) {
+          flushSlice(i);
+          modified = true;
+          oscIntro = '\u009d';
+          oscDigits = [];
+          oscCodeStr = '';
+          subEsc = false;
+          state = 'OSC_CODE';
+          copyStart = data.length;
+        }
+        continue;
+      }
+
+      if (state === 'ESC') {
+        modified = true;
+        if (code === 0x5d) {
+          oscIntro = '\x1b]';
+          oscDigits = [];
+          oscCodeStr = '';
+          subEsc = false;
+          state = 'OSC_CODE';
+        } else {
+          parts.push('\x1b');
+          state = 'TEXT';
+          copyStart = 0;
+          i -= 1;
+        }
+        continue;
+      }
+
+      if (state === 'OSC_CODE') {
+        if (subEsc) {
+          subEsc = false;
+          if (code === 0x5c) {
+            if (!isOsc52Digits(oscDigits) && !isOsc8Digits(oscDigits)) {
+              parts.push(`${oscIntro}${oscCodeStr}\x1b\\`);
+            }
+            oscIntro = '';
+            oscDigits = [];
+            oscCodeStr = '';
+            state = 'TEXT';
+            copyStart = i + 1;
+          } else if (code === 0x5d) {
+            parts.push(`${oscIntro}${oscCodeStr}`);
+            oscIntro = '\x1b]';
+            oscDigits = [];
+            oscCodeStr = '';
+          } else {
+            parts.push(`${oscIntro}${oscCodeStr}\x1b`);
+            oscIntro = '';
+            oscDigits = [];
+            oscCodeStr = '';
+            state = 'TEXT';
+            copyStart = i;
+            i -= 1;
+          }
+          continue;
+        }
+        if (code >= 0x30 && code <= 0x39) {
+          if (pushOscDigit(oscDigits, code)) {
+            if (oscCodeStr.length < MAX_OSC_CODE_DIGITS) oscCodeStr += data[i];
+            continue;
+          }
+        }
+        if (code === 0x3b) {
+          if (isOsc52Digits(oscDigits)) {
+            oscIntro = '';
+            oscDigits = [];
+            oscCodeStr = '';
+            state = 'OSC52_DROP';
+          } else if (isOsc8Digits(oscDigits)) {
+            osc8Payload = '';
+            state = 'OSC8_BUF';
+          } else {
+            parts.push(`${oscIntro}${oscCodeStr};`);
+            oscIntro = '';
+            oscDigits = [];
+            oscCodeStr = '';
+            state = 'TEXT';
+            copyStart = i + 1;
+          }
+          continue;
+        }
+        if (code === 0x07 || code === 0x9c) {
+          if (!isOsc52Digits(oscDigits) && !isOsc8Digits(oscDigits)) {
+            parts.push(`${oscIntro}${oscCodeStr}${data[i]}`);
+          }
+          oscIntro = '';
+          oscDigits = [];
+          oscCodeStr = '';
+          state = 'TEXT';
+          copyStart = i + 1;
+          continue;
+        }
+        if (code === 0x1b) {
+          subEsc = true;
+          continue;
+        }
+        if (code === 0x9d) {
+          parts.push(`${oscIntro}${oscCodeStr}`);
+          oscIntro = '\u009d';
+          oscDigits = [];
+          oscCodeStr = '';
+          continue;
+        }
+        parts.push(`${oscIntro}${oscCodeStr}`);
+        oscIntro = '';
+        oscDigits = [];
+        oscCodeStr = '';
+        state = 'TEXT';
+        copyStart = i;
+        i -= 1;
+        continue;
+      }
+
+      // state === 'OSC52_DROP' || state === 'OSC8_BUF'
+      if (subEsc) {
+        subEsc = false;
+        if (code === 0x5c) {
+          if (state === 'OSC8_BUF' && isSafeOsc8Payload(osc8Payload)) {
+            parts.push(`${oscIntro}${oscCodeStr};${osc8Payload}\x1b\\`);
+          }
+          oscIntro = '';
+          oscDigits = [];
+          oscCodeStr = '';
+          osc8Payload = '';
+          state = 'TEXT';
+          copyStart = i + 1;
+        } else if (code === 0x5d) {
+          oscIntro = '\x1b]';
+          oscDigits = [];
+          oscCodeStr = '';
+          osc8Payload = '';
+          state = 'OSC_CODE';
+        } else if (code === 0x1b) {
+          oscIntro = '';
+          oscDigits = [];
+          oscCodeStr = '';
+          osc8Payload = '';
+          state = 'ESC';
+          copyStart = data.length;
+        } else {
+          parts.push('\x1b');
+          oscIntro = '';
+          oscDigits = [];
+          oscCodeStr = '';
+          osc8Payload = '';
+          state = 'TEXT';
+          copyStart = i;
+          i -= 1;
+        }
+        continue;
+      }
+      if (code === 0x07 || code === 0x9c) {
+        if (state === 'OSC8_BUF' && isSafeOsc8Payload(osc8Payload)) {
+          parts.push(`${oscIntro}${oscCodeStr};${osc8Payload}${data[i]}`);
+        }
+        oscIntro = '';
+        oscDigits = [];
+        oscCodeStr = '';
+        osc8Payload = '';
+        state = 'TEXT';
+        copyStart = i + 1;
+        continue;
+      }
+      if (code === 0x18 || code === 0x1a) {
+        oscIntro = '';
+        oscDigits = [];
+        oscCodeStr = '';
+        osc8Payload = '';
+        state = 'TEXT';
+        copyStart = i + 1;
+        continue;
+      }
+      if (code === 0x1b) {
+        subEsc = true;
+        continue;
+      }
+      if (code === 0x9d) {
+        oscIntro = '\u009d';
+        oscDigits = [];
+        oscCodeStr = '';
+        osc8Payload = '';
+        state = 'OSC_CODE';
+        continue;
+      }
+      if (state === 'OSC8_BUF') {
+        if (osc8Payload.length < MAX_OSC8_PAYLOAD_BYTES) {
+          osc8Payload += data[i];
+        } else {
+          oscIntro = '';
+          oscDigits = [];
+          oscCodeStr = '';
+          osc8Payload = '';
+          state = 'OSC52_DROP';
+        }
+      }
+    }
+
+    if (!modified) return data;
+    if (state === 'TEXT' && copyStart < data.length) {
+      parts.push(data.slice(copyStart));
+    }
+    return parts.join('');
+  };
+
+  const flush = (): string => {
+    let out = '';
+    if (state === 'ESC') {
+      out = '\x1b';
+    } else if (state === 'OSC_CODE' && !subEsc && !isOsc52Digits(oscDigits) && !isOsc8Digits(oscDigits)) {
+      out = `${oscIntro}${oscCodeStr}`;
+    }
+    reset();
+    return out;
+  };
+
+  return { push, flush, reset };
+}
+
+function createByteOscSanitizer() {
+  let state: OscState = 'TEXT';
+  let utf8Remaining = 0;
+  let subEsc = false;
+  let subC2 = false;
+  let oscIntro: number[] = [];
+  let oscDigits: number[] = [];
+  let oscCodeRaw: number[] = [];
+  let osc8Payload: number[] = [];
+  const decoder = new TextDecoder();
+
+  const reset = () => {
+    state = 'TEXT';
+    utf8Remaining = 0;
+    subEsc = false;
+    subC2 = false;
+    oscIntro = [];
+    oscDigits = [];
+    oscCodeRaw = [];
+    osc8Payload = [];
+  };
+
+  const emitOsc8IfSafe = (chunks: Uint8Array[], terminator: number[]) => {
+    const payload = decoder.decode(Uint8Array.from(osc8Payload));
+    if (isSafeOsc8Payload(payload)) {
+      chunks.push(
+        Uint8Array.from([...oscIntro, ...oscCodeRaw, 0x3b, ...osc8Payload, ...terminator]),
+      );
+    }
+  };
+
+  const utf8TrailCount = (b: number): number => {
+    if (b >= 0xc2 && b <= 0xdf) return 1;
+    if (b >= 0xe0 && b <= 0xef) return 2;
+    if (b >= 0xf0 && b <= 0xf4) return 3;
+    return 0;
+  };
+
+  const push = (data: Uint8Array): Uint8Array => {
+    if (data.byteLength === 0) return data;
+
+    const chunks: Uint8Array[] = [];
+    let copyStart = state === 'TEXT' ? 0 : data.byteLength;
+    let modified = state !== 'TEXT';
+
+    const flushSlice = (end: number) => {
+      if (end > copyStart) chunks.push(data.subarray(copyStart, end));
+    };
+
+    for (let i = 0; i < data.byteLength; i++) {
+      const b = data[i];
+
+      if (state === 'TEXT') {
+        if (utf8Remaining > 0) {
+          if (b >= 0x80 && b <= 0xbf) {
+            utf8Remaining -= 1;
+            continue;
+          }
+          utf8Remaining = 0;
+        }
+        if (b === 0x1b) {
+          if (i + 1 < data.byteLength) {
+            if (data[i + 1] === 0x5d) {
+              flushSlice(i);
+              modified = true;
+              oscIntro = [0x1b, 0x5d];
+              oscDigits = [];
+              oscCodeRaw = [];
+              subEsc = false;
+              subC2 = false;
+              state = 'OSC_CODE';
+              i += 1;
+              copyStart = data.byteLength;
+            }
+          } else {
+            flushSlice(i);
+            modified = true;
+            state = 'ESC';
+            copyStart = data.byteLength;
+          }
+          continue;
+        }
+        if (b === 0xc2) {
+          if (i + 1 < data.byteLength) {
+            if (data[i + 1] === 0x9d) {
+              flushSlice(i);
+              modified = true;
+              oscIntro = [0xc2, 0x9d];
+              oscDigits = [];
+              oscCodeRaw = [];
+              subEsc = false;
+              subC2 = false;
+              state = 'OSC_CODE';
+              i += 1;
+              copyStart = data.byteLength;
+            } else {
+              utf8Remaining = 1;
+            }
+          } else {
+            flushSlice(i);
+            modified = true;
+            state = 'C2';
+            copyStart = data.byteLength;
+          }
+          continue;
+        }
+        if (b === 0x9d) {
+          flushSlice(i);
+          modified = true;
+          oscIntro = [0x9d];
+          oscDigits = [];
+          oscCodeRaw = [];
+          subEsc = false;
+          subC2 = false;
+          state = 'OSC_CODE';
+          copyStart = data.byteLength;
+          continue;
+        }
+        utf8Remaining = utf8TrailCount(b);
+        continue;
+      }
+
+      if (state === 'ESC') {
+        modified = true;
+        if (b === 0x5d) {
+          oscIntro = [0x1b, 0x5d];
+          oscDigits = [];
+          oscCodeRaw = [];
+          subEsc = false;
+          subC2 = false;
+          state = 'OSC_CODE';
+        } else {
+          chunks.push(new Uint8Array([0x1b]));
+          state = 'TEXT';
+          copyStart = 0;
+          i -= 1;
+        }
+        continue;
+      }
+
+      if (state === 'C2') {
+        modified = true;
+        if (b === 0x9d) {
+          oscIntro = [0xc2, 0x9d];
+          oscDigits = [];
+          oscCodeRaw = [];
+          subEsc = false;
+          subC2 = false;
+          state = 'OSC_CODE';
+        } else {
+          chunks.push(new Uint8Array([0xc2]));
+          state = 'TEXT';
+          utf8Remaining = 1;
+          copyStart = 0;
+          i -= 1;
+        }
+        continue;
+      }
+
+      if (state === 'OSC_CODE') {
+        if (subEsc) {
+          subEsc = false;
+          if (b === 0x5c) {
+            if (!isOsc52Digits(oscDigits) && !isOsc8Digits(oscDigits)) {
+              chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw, 0x1b, 0x5c]));
+            }
+            oscIntro = [];
+            oscDigits = [];
+            oscCodeRaw = [];
+            state = 'TEXT';
+            copyStart = i + 1;
+          } else if (b === 0x5d) {
+            chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw]));
+            oscIntro = [0x1b, 0x5d];
+            oscDigits = [];
+            oscCodeRaw = [];
+          } else {
+            chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw, 0x1b]));
+            oscIntro = [];
+            oscDigits = [];
+            oscCodeRaw = [];
+            state = 'TEXT';
+            copyStart = i;
+            i -= 1;
+          }
+          continue;
+        }
+        if (subC2) {
+          subC2 = false;
+          if (b === 0x9c) {
+            if (!isOsc52Digits(oscDigits) && !isOsc8Digits(oscDigits)) {
+              chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw, 0xc2, 0x9c]));
+            }
+            oscIntro = [];
+            oscDigits = [];
+            oscCodeRaw = [];
+            state = 'TEXT';
+            copyStart = i + 1;
+          } else if (b === 0x9d) {
+            chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw]));
+            oscIntro = [0xc2, 0x9d];
+            oscDigits = [];
+            oscCodeRaw = [];
+          } else {
+            chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw, 0xc2]));
+            oscIntro = [];
+            oscDigits = [];
+            oscCodeRaw = [];
+            state = 'TEXT';
+            utf8Remaining = 1;
+            copyStart = i;
+            i -= 1;
+          }
+          continue;
+        }
+        if (b >= 0x30 && b <= 0x39) {
+          if (pushOscDigit(oscDigits, b)) {
+            if (oscCodeRaw.length < MAX_OSC_CODE_DIGITS) oscCodeRaw.push(b);
+            continue;
+          }
+        }
+        if (b === 0x3b) {
+          if (isOsc52Digits(oscDigits)) {
+            oscIntro = [];
+            oscDigits = [];
+            oscCodeRaw = [];
+            utf8Remaining = 0;
+            state = 'OSC52_DROP';
+          } else if (isOsc8Digits(oscDigits)) {
+            osc8Payload = [];
+            utf8Remaining = 0;
+            state = 'OSC8_BUF';
+          } else {
+            chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw, 0x3b]));
+            oscIntro = [];
+            oscDigits = [];
+            oscCodeRaw = [];
+            state = 'TEXT';
+            copyStart = i + 1;
+          }
+          continue;
+        }
+        if (b === 0x07 || b === 0x9c) {
+          if (!isOsc52Digits(oscDigits) && !isOsc8Digits(oscDigits)) {
+            chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw, b]));
+          }
+          oscIntro = [];
+          oscDigits = [];
+          oscCodeRaw = [];
+          state = 'TEXT';
+          copyStart = i + 1;
+          continue;
+        }
+        if (b === 0x1b) {
+          subEsc = true;
+          continue;
+        }
+        if (b === 0xc2) {
+          subC2 = true;
+          continue;
+        }
+        if (b === 0x9d) {
+          chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw]));
+          oscIntro = [0x9d];
+          oscDigits = [];
+          oscCodeRaw = [];
+          continue;
+        }
+        chunks.push(Uint8Array.from([...oscIntro, ...oscCodeRaw]));
+        oscIntro = [];
+        oscDigits = [];
+        oscCodeRaw = [];
+        state = 'TEXT';
+        copyStart = i;
+        i -= 1;
+        continue;
+      }
+
+      // state === 'OSC52_DROP' || state === 'OSC8_BUF'
+      if (subEsc) {
+        subEsc = false;
+        if (b === 0x5c) {
+          if (state === 'OSC8_BUF') emitOsc8IfSafe(chunks, [0x1b, 0x5c]);
+          oscIntro = [];
+          oscDigits = [];
+          oscCodeRaw = [];
+          osc8Payload = [];
+          utf8Remaining = 0;
+          state = 'TEXT';
+          copyStart = i + 1;
+        } else if (b === 0x5d) {
+          oscIntro = [0x1b, 0x5d];
+          oscDigits = [];
+          oscCodeRaw = [];
+          osc8Payload = [];
+          utf8Remaining = 0;
+          state = 'OSC_CODE';
+        } else if (b === 0x1b) {
+          oscIntro = [];
+          oscDigits = [];
+          oscCodeRaw = [];
+          osc8Payload = [];
+          utf8Remaining = 0;
+          state = 'ESC';
+          copyStart = data.byteLength;
+        } else {
+          chunks.push(new Uint8Array([0x1b]));
+          oscIntro = [];
+          oscDigits = [];
+          oscCodeRaw = [];
+          osc8Payload = [];
+          utf8Remaining = 0;
+          state = 'TEXT';
+          copyStart = i;
+          i -= 1;
+        }
+        continue;
+      }
+      if (subC2) {
+        subC2 = false;
+        if (b === 0x9c) {
+          if (state === 'OSC8_BUF') emitOsc8IfSafe(chunks, [0xc2, 0x9c]);
+          oscIntro = [];
+          oscDigits = [];
+          oscCodeRaw = [];
+          osc8Payload = [];
+          utf8Remaining = 0;
+          state = 'TEXT';
+          copyStart = i + 1;
+          continue;
+        }
+        if (b === 0x9d) {
+          oscIntro = [0xc2, 0x9d];
+          oscDigits = [];
+          oscCodeRaw = [];
+          osc8Payload = [];
+          utf8Remaining = 0;
+          state = 'OSC_CODE';
+          continue;
+        }
+        if (state === 'OSC8_BUF') {
+          if (osc8Payload.length + 2 <= MAX_OSC8_PAYLOAD_BYTES) {
+            osc8Payload.push(0xc2, b);
+          } else {
+            oscIntro = [];
+            oscDigits = [];
+            oscCodeRaw = [];
+            osc8Payload = [];
+            state = 'OSC52_DROP';
+          }
+        }
+        continue;
+      }
+      if (utf8Remaining > 0) {
+        if (b >= 0x80 && b <= 0xbf) {
+          utf8Remaining -= 1;
+          if (state === 'OSC8_BUF') {
+            if (osc8Payload.length < MAX_OSC8_PAYLOAD_BYTES) {
+              osc8Payload.push(b);
+            } else {
+              oscIntro = [];
+              oscDigits = [];
+              oscCodeRaw = [];
+              osc8Payload = [];
+              state = 'OSC52_DROP';
+            }
+          }
+          continue;
+        }
+        utf8Remaining = 0;
+      }
+      if (b === 0x07 || b === 0x9c) {
+        if (state === 'OSC8_BUF') emitOsc8IfSafe(chunks, [b]);
+        oscIntro = [];
+        oscDigits = [];
+        oscCodeRaw = [];
+        osc8Payload = [];
+        utf8Remaining = 0;
+        state = 'TEXT';
+        copyStart = i + 1;
+        continue;
+      }
+      if (b === 0x18 || b === 0x1a) {
+        oscIntro = [];
+        oscDigits = [];
+        oscCodeRaw = [];
+        osc8Payload = [];
+        utf8Remaining = 0;
+        state = 'TEXT';
+        copyStart = i + 1;
+        continue;
+      }
+      if (b === 0x1b) {
+        subEsc = true;
+        continue;
+      }
+      if (b === 0xc2) {
+        subC2 = true;
+        continue;
+      }
+      if (b === 0x9d) {
+        oscIntro = [0x9d];
+        oscDigits = [];
+        oscCodeRaw = [];
+        osc8Payload = [];
+        utf8Remaining = 0;
+        state = 'OSC_CODE';
+        continue;
+      }
+      utf8Remaining = utf8TrailCount(b);
+      if (state === 'OSC8_BUF') {
+        if (osc8Payload.length < MAX_OSC8_PAYLOAD_BYTES) {
+          osc8Payload.push(b);
+        } else {
+          oscIntro = [];
+          oscDigits = [];
+          oscCodeRaw = [];
+          osc8Payload = [];
+          state = 'OSC52_DROP';
+        }
+      }
+    }
+
+    if (!modified) return data;
+    if (state === 'TEXT' && copyStart < data.byteLength) {
+      chunks.push(data.subarray(copyStart));
+    }
+    return concatUint8Arrays(chunks);
+  };
+
+  const flush = (): Uint8Array => {
+    let out = new Uint8Array(0);
+    if (state === 'ESC') {
+      out = new Uint8Array([0x1b]);
+    } else if (state === 'C2') {
+      out = new Uint8Array([0xc2]);
+    } else if (
+      state === 'OSC_CODE' &&
+      !subEsc &&
+      !subC2 &&
+      !isOsc52Digits(oscDigits) &&
+      !isOsc8Digits(oscDigits)
+    ) {
+      out = Uint8Array.from([...oscIntro, ...oscCodeRaw]);
+    }
+    reset();
+    return out;
+  };
+
+  return { push, flush, reset };
+}
+
+export interface PtyOutputSanitizer {
+  push(data: string | Uint8Array): string | Uint8Array;
+  flush(): string | Uint8Array;
+  reset(): void;
+}
+
+/**
+ * Create a stateful PTY output sanitizer that strips unsafe OSC 52 / non-http(s) OSC 8 sequences
+ * across WebSocket chunk boundaries (covering 7-bit, 8-bit C1, UTF-8 C2 9D/9C, and leading zeros).
+ */
+export function createPtyOutputSanitizer(): PtyOutputSanitizer {
+  const strSanitizer = createStringOscSanitizer();
+  const byteSanitizer = createByteOscSanitizer();
+  let lastMode: 'string' | 'bytes' | null = null;
+
+  return {
+    push(data: string | Uint8Array): string | Uint8Array {
+      if (typeof data === 'string') {
+        if (lastMode === 'bytes') byteSanitizer.reset();
+        lastMode = 'string';
+        return strSanitizer.push(data);
+      }
+      if (lastMode === 'string') strSanitizer.reset();
+      lastMode = 'bytes';
+      return byteSanitizer.push(data);
+    },
+    flush(): string | Uint8Array {
+      if (lastMode === 'string') {
+        lastMode = null;
+        return strSanitizer.flush();
+      }
+      if (lastMode === 'bytes') {
+        lastMode = null;
+        return byteSanitizer.flush();
+      }
+      return '';
+    },
+    reset(): void {
+      lastMode = null;
+      strSanitizer.reset();
+      byteSanitizer.reset();
+    },
+  };
 }
 
 /**
@@ -131,7 +879,48 @@ function sanitizePtyOutputBytes(data: Uint8Array): Uint8Array {
  * while preserving normal ANSI formatting and UTF-8 byte streams.
  */
 export function sanitizePtyOutput(data: string | Uint8Array): string | Uint8Array {
-  return typeof data === 'string' ? sanitizePtyOutputString(data) : sanitizePtyOutputBytes(data);
+  const sanitizer = createPtyOutputSanitizer();
+  const main = sanitizer.push(data);
+  const tail = sanitizer.flush();
+  if (typeof data === 'string') {
+    const m = main as string;
+    const t = tail as string;
+    return t.length === 0 ? m : m + t;
+  }
+  const m = main as Uint8Array;
+  const t = tail as Uint8Array;
+  if (t.byteLength === 0) return m;
+  if (m.byteLength === 0) return t;
+  return concatUint8Arrays([m, t]);
+}
+
+/**
+ * Cap a single `onData` payload to `maxChars` without leaving a bracketed paste unclosed.
+ * Preserves `\x1b[200~` / `\x1b[201~` boundaries on oversized pastes, or rejects irregular
+ * oversized inputs containing unbalanced paste markers atomically.
+ */
+export function capPtyInputData(data: string, maxChars = MAX_PTY_INPUT_CHARS): string {
+  if (typeof data !== 'string' || data.length === 0 || maxChars <= 0) return '';
+  if (data.length <= maxChars) return data;
+  if (data.startsWith(BRACKET_PASTE_START) && data.endsWith(BRACKET_PASTE_END)) {
+    const overhead = BRACKET_PASTE_START.length + BRACKET_PASTE_END.length;
+    if (maxChars < overhead) return '';
+    let end = maxChars - BRACKET_PASTE_END.length;
+    if (end > BRACKET_PASTE_START.length) {
+      const lastCode = data.charCodeAt(end - 1);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+    }
+    return data.slice(0, end) + BRACKET_PASTE_END;
+  }
+  if (data.includes(BRACKET_PASTE_START) || data.includes(BRACKET_PASTE_END)) {
+    return '';
+  }
+  let end = maxChars;
+  if (end > 0) {
+    const lastCode = data.charCodeAt(end - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  }
+  return data.slice(0, end);
 }
 
 function boundPtyChunk(chunk: string | Uint8Array, maxBytes = MAX_PTY_OUTPUT_CHUNK_BYTES): string | Uint8Array {
@@ -289,12 +1078,14 @@ export async function openPtyTerminal(
   let inputSub: { dispose(): void } | null = null;
   let resizeSub: { dispose(): void } | null = null;
   let onTabCapture: ((ev: KeyboardEvent) => void) | null = null;
+  const outputSanitizer = createPtyOutputSanitizer();
 
   const dispose = () => {
     if (disposed) return;
     disposed = true;
     exited = true;
     pendingBytes = 0;
+    outputSanitizer.reset();
     if (activeHostDisposers.get(host) === dispose) {
       activeHostDisposers.delete(host);
     }
@@ -423,7 +1214,10 @@ export async function openPtyTerminal(
     if (disposed) return;
     const rawChunk = toPtyChunk(ev?.data);
     if (rawChunk === null) return;
-    const sanitized = sanitizePtyOutput(boundPtyChunk(rawChunk));
+    if (chunkSize(rawChunk) > MAX_PTY_OUTPUT_CHUNK_BYTES) {
+      outputSanitizer.reset();
+    }
+    const sanitized = outputSanitizer.push(boundPtyChunk(rawChunk));
     const size = chunkSize(sanitized);
     if (size === 0 || pendingBytes + size > MAX_PTY_PENDING_BYTES) return;
     pendingBytes += size;
@@ -447,7 +1241,7 @@ export async function openPtyTerminal(
   // The server caps one frame at 64 KiB; JSON escaping can grow text up to 6x, so send 8K chars at a time.
   inputSub = term.onData((d) => {
     if (disposed || typeof d !== 'string' || d.length === 0) return;
-    const capped = d.length > MAX_PTY_INPUT_CHARS ? d.slice(0, MAX_PTY_INPUT_CHARS) : d;
+    const capped = capPtyInputData(d);
     for (let i = 0; i < capped.length; i += 8192) {
       if (!send({ t: 'i', d: capped.slice(i, i + 8192) })) break;
     }

@@ -5,13 +5,13 @@ const MAX_NDJSON_LINE_CHARS = 1024 * 1024;
 const MAX_LOG_LINE_CHARS = 4096;
 const ALLOWED_GIT_HOSTS = new Set(['github.com', 'gitlab.lam.fr']);
 
-const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@]+@/gi;
+const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@?#]+@/gi;
 const ENV_SECRET_ASSIGN_RE =
-  /\b([A-Z0-9_]*(?:TOKEN|SECRET|API_KEY|APIKEY|PASSWORD|PASSWD|AUTH_HEADER|ACCESS_KEY))\s*([:=])\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&,;}\]]+)/gi;
+  /(?<![A-Za-z0-9_])(["']?[A-Z0-9_]*(?:TOKEN|SECRET|API_KEY|APIKEY|PASSWORD|PASSWD|AUTH_HEADER|ACCESS_KEY)["']?)\s*([:=])\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s&,;}\]]+)/gi;
 const CLI_SECRET_FLAG_RE =
   /(?<![A-Za-z0-9_-])(--(?:token|password|passwd|api[-_]?key|secret|auth[-_]?token|bearer|header)|-H)(?:=|\s+)(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\S+)/gi;
 const COMMAND_LEAK_RE =
-  /(?:\/[^\s"']+\/)?(?:python(?:\d+(?:\.\d+)?)?\s+-m\s+pip|uv\s+(?:pip\s+)?(?:install|sync))\s+[^\r\n]*/gi;
+  /(?:(?:[A-Za-z]:)?[\\/](?:[^\s"']+[\\/])?)?(?:python(?:\d+(?:\.\d+)?)?(?:\.exe)?\s+-m\s+pip|uv(?:\.exe)?\s+(?:pip\s+)?(?:install|sync))\s+[^\r\n]*/gi;
 const LOG_SECRET_LITERAL_RE =
   /(?:[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/=-]{6,}|[Bb][Aa][Ss][Ii][Cc]\s+[A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b)/g;
 
@@ -21,6 +21,15 @@ export interface BackendInstallResult {
   error: string | null;
 }
 
+/** Return true when `value` contains ASCII C0 or DEL control characters. @internal */
+export function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
 function makeNamedError(name: 'AbortError' | 'TimeoutError', message: string, reason?: unknown): Error {
   if (name === 'AbortError' && reason instanceof Error) return reason;
   const msg = typeof reason === 'string' && reason.trim() ? reason.trim() : message;
@@ -28,6 +37,48 @@ function makeNamedError(name: 'AbortError' | 'TimeoutError', message: string, re
   const err = new Error(msg);
   err.name = name;
   return err;
+}
+
+function abortReasonError(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : makeNamedError('AbortError', 'Aborted', signal.reason);
+}
+
+/** Race `promise` against an optional `AbortSignal`, rejecting immediately on abort. @internal */
+export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(abortReasonError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(abortReasonError(signal));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+/** Rethrow `err`, normalizing generic abort errors to `TimeoutError` when `scoped.timedOut()` is true. @internal */
+export function rethrowScopedAbort(
+  err: unknown,
+  scoped: { timedOut: () => boolean },
+  timeoutMessage: string,
+): never {
+  if (scoped.timedOut()) {
+    throw makeNamedError('TimeoutError', timeoutMessage);
+  }
+  throw err;
 }
 
 /** @internal */
@@ -76,11 +127,17 @@ export function redactInstallLogLine(raw: string): string {
 }
 
 /** @internal */
-export async function readInstallError(resp: Response): Promise<string> {
+export async function readInstallError(resp: Response, signal?: AbortSignal): Promise<string> {
   const status =
     resp && typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
   const fallback = status > 0 ? `HTTP ${status}` : 'HTTP error';
-  const raw = await readApiErrorMessage(resp, { jsonOnly: true, fields: ['error'], fallback });
+  const raw = await raceWithAbort(
+    readApiErrorMessage(resp, { jsonOnly: true, fields: ['error'], fallback, signal }),
+    signal,
+  );
+  if (signal?.aborted) {
+    throw abortReasonError(signal);
+  }
   return sanitizeInstallError(raw) || fallback;
 }
 
@@ -90,22 +147,29 @@ export function createScopedAbort(
   timeoutMs?: number,
 ): { signal: AbortSignal | undefined; timedOut: () => boolean; cleanup: () => void } {
   const hasTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
-  if (!hasTimeout) {
+  if (!hasTimeout || signal?.aborted) {
     return { signal, timedOut: () => false, cleanup: () => {} };
   }
   const safeDelay = Math.min(Math.floor(timeoutMs), MAX_TIMER_DELAY_MS);
   const ctrl = new AbortController();
   let didTimeout = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
   let onParentAbort: (() => void) | null = null;
   if (signal) {
-    if (signal.aborted) {
-      ctrl.abort(signal.reason);
-    } else {
-      onParentAbort = () => ctrl.abort(signal.reason);
-      signal.addEventListener('abort', onParentAbort, { once: true });
-    }
+    onParentAbort = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (!ctrl.signal.aborted) {
+        ctrl.abort(signal.reason);
+      }
+    };
+    signal.addEventListener('abort', onParentAbort, { once: true });
   }
-  const timer = setTimeout(() => {
+  timer = setTimeout(() => {
+    timer = null;
+    if (ctrl.signal.aborted) return;
     didTimeout = true;
     ctrl.abort(makeNamedError('TimeoutError', `Request timed out after ${safeDelay} ms`));
   }, safeDelay);
@@ -116,7 +180,10 @@ export function createScopedAbort(
     cleanup: () => {
       if (cleaned) return;
       cleaned = true;
-      clearTimeout(timer);
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
       if (signal && onParentAbort) {
         signal.removeEventListener('abort', onParentAbort);
       }
@@ -135,7 +202,7 @@ export async function installBackendPackage(
   opts: { apiBase?: string; fetchImpl?: typeof fetch; signal?: AbortSignal; timeoutMs?: number } = {},
 ): Promise<BackendInstallResult> {
   const cleanId = typeof id === 'string' ? id.trim() : '';
-  if (!cleanId || /[\x00-\x1f\x7f]/.test(cleanId)) {
+  if (!cleanId || hasControlChars(cleanId)) {
     return { ok: false, code: null, error: 'Invalid backend id' };
   }
   const emitLine = typeof onLine === 'function' ? onLine : () => {};
@@ -150,7 +217,7 @@ export async function installBackendPackage(
       signal: scoped.signal,
     });
     if (!resp.ok) {
-      return { ok: false, code: null, error: await readInstallError(resp) };
+      return { ok: false, code: null, error: await readInstallError(resp, scoped.signal) };
     }
     if (!resp.body) {
       return { ok: false, code: null, error: 'Empty install response stream' };
@@ -173,9 +240,10 @@ export async function installBackendPackage(
         } else if (frame.t === 'done') {
           done = true;
           const code = typeof frame.code === 'number' && Number.isInteger(frame.code) ? frame.code : null;
+          const codeCompatible = frame.code === null || frame.code === undefined || frame.code === 0;
           const rawErr = typeof frame.error === 'string' ? sanitizeInstallError(frame.error) : '';
           const error = rawErr || null;
-          const ok = frame.ok === true && (code === null || code === 0) && error === null;
+          const ok = frame.ok === true && codeCompatible && error === null;
           result = { ok, code, error };
         }
       },
@@ -183,10 +251,7 @@ export async function installBackendPackage(
     );
     return result;
   } catch (err) {
-    if (scoped.timedOut()) {
-      throw makeNamedError('TimeoutError', 'Backend install timed out');
-    }
-    throw err;
+    rethrowScopedAbort(err, scoped, 'Backend install timed out');
   } finally {
     scoped.cleanup();
   }
@@ -308,7 +373,7 @@ function isValidPipRequirement(token: string): boolean {
     return /^[A-Za-z0-9\-_./@#=+]+$/.test(rest);
   }
   if (token.includes('..')) return false;
-  return /^[A-Za-z0-9][A-Za-z0-9\-_.\[\],<>=!~]*$/.test(token);
+  return /^[A-Za-z0-9][A-Za-z0-9_.[\],<>=!~-]*$/.test(token);
 }
 
 /** Mirrors the server rule: only catalog `pip install` entries for Python packages can be installed. */
