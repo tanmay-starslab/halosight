@@ -532,4 +532,310 @@ describe('activityStore lifecycle and polling', () => {
 
     store.dispose();
   });
+
+  it('caps archive download and agent task history while preserving active jobs ahead of terminal history', async () => {
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      maxArchiveDownloads: 4,
+      maxAgentTasks: 3,
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/telemetry')) {
+          return mockJsonResponse({ engine_mode: 'native', cpu_cores: 4 });
+        }
+        if (url.endsWith('/api/tng/spectra/archive/status')) {
+          return mockJsonResponse({
+            jobs: [
+              ...Array.from({ length: 8 }, (_, i) => ({
+                job_id: `done-${i}`,
+                filename: `done_${i}.hdf5`,
+                status: i % 2 === 0 ? 'completed' : 'failed',
+                bytes_downloaded: 100,
+                total_bytes: 100,
+                updated_unix_s: 1_700_000_000 + i,
+              })),
+              {
+                job_id: 'active-1',
+                filename: 'active_1.hdf5',
+                status: 'downloading',
+                bytes_downloaded: 20,
+                total_bytes: 100,
+                updated_unix_s: 1_700_000_050,
+              },
+              {
+                job_id: 'active-2',
+                filename: 'active_2.hdf5',
+                status: 'pending',
+                bytes_downloaded: 0,
+                total_bytes: 100,
+                updated_unix_s: 1_700_000_051,
+              },
+            ],
+          });
+        }
+        if (url.endsWith('/api/ai/tasks')) {
+          return mockJsonResponse({
+            tasks: [
+              ...Array.from({ length: 6 }, (_, i) => ({
+                id: `task-done-${i}`,
+                title: `Done ${i}`,
+                status: 'completed',
+                progress: 100,
+                updated_at_ms: 1_700_000_000_000 + i * 1000,
+              })),
+              {
+                id: 'task-run',
+                title: 'Running',
+                status: 'running',
+                progress: 50,
+                updated_at_ms: 1_700_000_000_100,
+              },
+            ],
+          });
+        }
+        return mockJsonResponse({}, 404);
+      },
+    });
+
+    await store.pollNow();
+    const snap = store.get();
+    assert.equal(snap.archiveDownloads.length, 4);
+    assert.deepEqual(
+      snap.archiveDownloads.map((j) => j.jobId),
+      ['active-1', 'active-2', 'done-0', 'done-1'],
+    );
+    assert.equal(snap.activeArchiveCount, 2);
+    assert.equal(snap.failedArchiveCount, 1);
+
+    assert.equal(snap.agentTasks.length, 3);
+    assert.deepEqual(
+      snap.agentTasks.map((t) => t.id),
+      ['task-run', 'task-done-5', 'task-done-4'],
+    );
+    assert.equal(snap.activeTaskCount, 1);
+    store.dispose();
+  });
+
+  it('deduplicates duplicate job/task IDs, keeps newer status over stale updates, drops blank IDs, handles unknown cancels, and rejects non-object telemetry arrays', async () => {
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      fetchImpl: async (input) => {
+        const url = String(input);
+        if (url.endsWith('/api/telemetry')) {
+          return mockJsonResponse([{ unexpected: true }]);
+        }
+        if (url.endsWith('/api/tng/spectra/archive/status')) {
+          return mockJsonResponse({
+            jobs: [
+              { job_id: '   ', filename: 'blank.hdf5', status: 'downloading' },
+              {
+                job_id: ' dup-1 ',
+                filename: 'dup.hdf5',
+                status: 'cancelled',
+                bytes_downloaded: 40,
+                total_bytes: 100,
+                updated_unix_s: 200,
+              },
+              // Stale older duplicate must NOT revert cancelled job back to downloading
+              {
+                job_id: 'dup-1',
+                filename: 'dup.hdf5',
+                status: 'downloading',
+                bytes_downloaded: 10,
+                total_bytes: 100,
+                updated_unix_s: 150,
+              },
+              // Equal-timestamp later update/cancel wins
+              {
+                job_id: 'dup-eq',
+                filename: 'eq.hdf5',
+                status: 'downloading',
+                bytes_downloaded: 10,
+                total_bytes: 100,
+                updated_unix_s: 300,
+              },
+              {
+                job_id: 'dup-eq',
+                filename: '',
+                sim: '   ',
+                status: 'canceled',
+                bytes_downloaded: 20,
+                total_bytes: 100,
+                updated_unix_s: 300,
+              },
+              // Cancel arriving for previously unseen job ID
+              {
+                job_id: 'unknown-cancel',
+                filename: 'ghost.hdf5',
+                status: 'cancelled',
+                bytes_downloaded: 0,
+                total_bytes: null,
+                updated_unix_s: 400,
+              },
+            ],
+          });
+        }
+        if (url.endsWith('/api/ai/tasks')) {
+          return mockJsonResponse({
+            tasks: [
+              { id: '  ', title: 'Blank', status: 'running' },
+              { id: 't1', title: 'Old run', status: 'running', progress: 20, updated_at_ms: 100 },
+              { id: ' t1 ', title: 'New cancel', status: 'cancelled', progress: 20, updated_at_ms: 200 },
+              { id: 't1', title: 'Stale retry', status: 'running', progress: 50, updated_at_ms: 150 },
+              { id: 't2', title: 'Negative ts', status: 'completed', progress: 100, updated_at_ms: -50 },
+              { id: 't-ghost', title: 'Ghost cancel', status: 'canceled', progress: 0, updated_at_ms: 300 },
+            ],
+          });
+        }
+        return mockJsonResponse({}, 404);
+      },
+    });
+
+    await store.pollNow();
+    const snap = store.get();
+    assert.equal(snap.telemetry.connected, false);
+    assert.equal(snap.online, true);
+    assert.equal(snap.activeArchiveCount, 0);
+    assert.equal(snap.activeTaskCount, 0);
+    assert.equal(snap.totalActiveCount, 0);
+
+    assert.equal(snap.archiveDownloads.length, 3);
+    const dup1 = snap.archiveDownloads.find((j) => j.jobId === 'dup-1')!;
+    assert.equal(dup1.status, 'cancelled');
+    assert.equal(dup1.bytesDownloaded, 40);
+    const dupEq = snap.archiveDownloads.find((j) => j.jobId === 'dup-eq')!;
+    assert.equal(dupEq.status, 'cancelled');
+    assert.equal(dupEq.filename, 'dup-eq');
+    assert.equal(dupEq.sim, 'TNG');
+    assert.equal(
+      snap.archiveDownloads.find((j) => j.jobId === 'unknown-cancel')?.status,
+      'cancelled',
+    );
+
+    assert.equal(snap.agentTasks.length, 3);
+    const t1 = snap.agentTasks.find((t) => t.id === 't1')!;
+    assert.equal(t1.status, 'cancelled');
+    assert.equal(t1.title, 'New cancel');
+    assert.equal(snap.agentTasks.find((t) => t.id === 't2')?.updatedAtMs, 0);
+    assert.equal(snap.agentTasks.find((t) => t.id === 't-ghost')?.status, 'cancelled');
+    store.dispose();
+  });
+
+  it('sanitizes invalid option limits and recordApiTiming fields safely', () => {
+    const store = createActivityStore({
+      maxApiTimings: Number.NaN,
+      maxArchiveDownloads: Number.POSITIVE_INFINITY,
+      maxAgentTasks: -5,
+      pollIntervalMs: Number.NaN,
+      nowImpl: () => 1_700_000_123_000,
+    });
+
+    for (let i = 0; i < 30; i += 1) {
+      store.recordApiTiming({
+        endpoint: i === 29 ? (null as unknown as string) : `/api/x/${i}`,
+        status: i === 29 ? Number.NaN : 200,
+        durationMs: i === 29 ? Number.NaN : i,
+        ok: i === 29 ? (1 as unknown as boolean) : true,
+        timestampMs: i === 29 ? Number.NaN : 1_700_000_000_000 + i,
+      });
+    }
+    const timings = store.get().apiTimings;
+    assert.equal(timings.length, 24, 'NaN maxApiTimings must fall back to default 24');
+    assert.equal(timings[0].endpoint, '');
+    assert.equal(timings[0].status, null);
+    assert.equal(timings[0].durationMs, 0);
+    assert.equal(timings[0].ok, true);
+    assert.equal(timings[0].timestampMs, 1_700_000_123_000);
+    store.dispose();
+  });
+
+  it('isolates throwing listeners (Error and non-Error), cleans up subscribers cleanly during emit, and prevents leaks when closed/disposed synchronously inside a listener', async () => {
+    let fetchCalls = 0;
+    let intervalSets = 0;
+    const store = createActivityStore({
+      apiBase: 'http://127.0.0.1:8787',
+      setIntervalImpl: () => {
+        intervalSets += 1;
+        return intervalSets as unknown as ReturnType<typeof setInterval>;
+      },
+      clearIntervalImpl: () => {},
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return mockJsonResponse({});
+      },
+    });
+
+    const events: string[] = [];
+    const unsubThrowErr = store.subscribe(() => {
+      throw new Error('boom');
+    });
+    const unsubThrowStr = store.subscribe(() => {
+      throw 'non-error throw';
+    });
+    let lateCalls = 0;
+    const unsubLate = store.subscribe(() => {
+      lateCalls += 1;
+    });
+    let removedMidEmitCalls = 0;
+    let unsubRemovedMidEmit = () => {};
+    let addedMidEmitCalls = 0;
+    const unsubMutator = store.subscribe((snap) => {
+      events.push(`mut:${snap.apiTimings.length}`);
+      unsubRemovedMidEmit();
+      store.subscribe(() => {
+        addedMidEmitCalls += 1;
+      });
+    });
+    unsubRemovedMidEmit = store.subscribe(() => {
+      removedMidEmitCalls += 1;
+    });
+
+    store.recordApiTiming({
+      endpoint: '/api/check',
+      status: 200,
+      durationMs: 5,
+      ok: true,
+      timestampMs: 1_700_000_000_000,
+    });
+
+    assert.equal(lateCalls, 1);
+    assert.deepEqual(events, ['mut:1']);
+    assert.equal(removedMidEmitCalls, 0, 'listener unsubscribed earlier in emit must not run');
+    assert.equal(addedMidEmitCalls, 0, 'listener subscribed during emit must not run until next emit');
+
+    // Double unsubscribe is idempotent
+    unsubLate();
+    unsubLate();
+    unsubThrowErr();
+    unsubThrowStr();
+    unsubMutator();
+
+    // Synchronous close() inside open() listener must abort polling loop & timer scheduling
+    const unsubCloseOnOpen = store.subscribe((snap) => {
+      if (snap.isOpen) {
+        store.close();
+      }
+    });
+    store.open();
+    assert.equal(store.get().isOpen, false);
+    assert.equal(fetchCalls, 0);
+    assert.equal(intervalSets, 0);
+    unsubCloseOnOpen();
+
+    // Synchronous dispose() inside isPolling:true listener must prevent fetches and interval scheduling
+    store.subscribe((snap) => {
+      if (snap.isPolling) {
+        store.dispose();
+      }
+    });
+    store.open();
+    await flushAsync();
+    assert.equal(store.get().isOpen, false);
+    assert.equal(store.get().isPolling, false);
+    assert.equal(fetchCalls, 0);
+    assert.equal(intervalSets, 0);
+
+    // Calling dispose() twice is a safe no-op
+    store.dispose();
+  });
 });

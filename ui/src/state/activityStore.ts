@@ -108,6 +108,8 @@ export interface ActivityStoreOptions {
   apiBase?: string;
   pollIntervalMs?: number;
   maxApiTimings?: number;
+  maxArchiveDownloads?: number;
+  maxAgentTasks?: number;
   fetchImpl?: typeof fetch;
   nowImpl?: () => number;
   setIntervalImpl?: (fn: () => void, ms: number) => ReturnType<typeof setInterval>;
@@ -129,6 +131,13 @@ export interface ActivityStore {
 
 const DEFAULT_POLL_INTERVAL_MS = 2500;
 const DEFAULT_MAX_API_TIMINGS = 24;
+const DEFAULT_MAX_ARCHIVE_DOWNLOADS = 100;
+const DEFAULT_MAX_AGENT_TASKS = 100;
+
+function clampOptionInt(value: unknown, fallback: number, min: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.trunc(value));
+}
 
 function finiteNum(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
@@ -292,18 +301,21 @@ function isActiveTaskStatus(status: AgentTaskStatus): boolean {
   return status === 'running' || status === 'queued' || status === 'pending';
 }
 
-function parseArchiveDownloadsPayload(raw: unknown): ArchiveDownloadActivity[] {
+function parseArchiveDownloadsPayload(
+  raw: unknown,
+  maxEntries = DEFAULT_MAX_ARCHIVE_DOWNLOADS,
+): ArchiveDownloadActivity[] {
   const list = Array.isArray(raw)
     ? raw
     : raw && typeof raw === 'object' && Array.isArray((raw as { jobs?: unknown }).jobs)
       ? (raw as { jobs: unknown[] }).jobs
       : [];
 
-  const parsed: ArchiveDownloadActivity[] = [];
+  const byId = new Map<string, ArchiveDownloadActivity>();
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
-    const jobId = typeof rec.job_id === 'string' ? rec.job_id : '';
+    const jobId = typeof rec.job_id === 'string' ? rec.job_id.trim() : '';
     if (!jobId) continue;
     const status = normalizeArchiveStatus(rec.status);
     const bytesDownloaded = Math.max(0, finiteNum(rec.bytes_downloaded));
@@ -319,10 +331,10 @@ function parseArchiveDownloadsPayload(raw: unknown): ArchiveDownloadActivity[] {
     const snapshot =
       rec.snapshot !== null && rec.snapshot !== undefined ? nullableFiniteNum(rec.snapshot) : null;
     const zTag = typeof rec.z_tag === 'string' && rec.z_tag.trim() ? rec.z_tag.trim() : null;
-    parsed.push({
+    const next: ArchiveDownloadActivity = {
       jobId,
-      filename: typeof rec.filename === 'string' ? rec.filename : jobId,
-      sim: typeof rec.sim === 'string' ? rec.sim : 'TNG',
+      filename: typeof rec.filename === 'string' && rec.filename.trim() ? rec.filename : jobId,
+      sim: typeof rec.sim === 'string' && rec.sim.trim() ? rec.sim : 'TNG',
       snapshot,
       zTag,
       status,
@@ -332,30 +344,38 @@ function parseArchiveDownloadsPayload(raw: unknown): ArchiveDownloadActivity[] {
       cacheHit: Boolean(rec.cache_hit),
       error: typeof rec.error === 'string' && rec.error.trim() ? rec.error.trim() : null,
       updatedAtMs: updatedUnixS > 0 ? updatedUnixS * 1000 : 0,
-    });
+    };
+    const prev = byId.get(jobId);
+    if (!prev || next.updatedAtMs >= prev.updatedAtMs) {
+      byId.set(jobId, next);
+    }
   }
+  const parsed = Array.from(byId.values());
   parsed.sort(
     (a, b) => Number(isActiveArchiveStatus(b.status)) - Number(isActiveArchiveStatus(a.status)),
   );
-  return parsed;
+  return parsed.slice(0, maxEntries);
 }
 
-function parseAgentTasksPayload(raw: unknown): AgentTaskActivity[] {
+function parseAgentTasksPayload(
+  raw: unknown,
+  maxEntries = DEFAULT_MAX_AGENT_TASKS,
+): AgentTaskActivity[] {
   const list = Array.isArray(raw)
     ? raw
     : raw && typeof raw === 'object' && Array.isArray((raw as { tasks?: unknown }).tasks)
       ? (raw as { tasks: unknown[] }).tasks
       : [];
 
-  const parsed: AgentTaskActivity[] = [];
+  const byId = new Map<string, AgentTaskActivity>();
   for (const item of list) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
-    const id = typeof rec.id === 'string' ? rec.id : '';
+    const id = typeof rec.id === 'string' ? rec.id.trim() : '';
     if (!id) continue;
     const status = normalizeTaskStatus(rec.status);
     const rawProgress = finiteNum(rec.progress, status === 'completed' ? 100 : 0);
-    parsed.push({
+    const next: AgentTaskActivity = {
       id,
       title: typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : id,
       status,
@@ -366,21 +386,32 @@ function parseAgentTasksPayload(raw: unknown): AgentTaskActivity[] {
           ? rec.automation_id.trim()
           : null,
       summary: typeof rec.summary === 'string' ? rec.summary.trim() : '',
-      updatedAtMs: finiteNum(rec.updated_at_ms),
-    });
+      updatedAtMs: Math.max(0, finiteNum(rec.updated_at_ms)),
+    };
+    const prev = byId.get(id);
+    if (!prev || next.updatedAtMs >= prev.updatedAtMs) {
+      byId.set(id, next);
+    }
   }
+  const parsed = Array.from(byId.values());
   parsed.sort((a, b) => {
     const activeDiff = Number(isActiveTaskStatus(b.status)) - Number(isActiveTaskStatus(a.status));
     if (activeDiff !== 0) return activeDiff;
     return b.updatedAtMs - a.updatedAtMs;
   });
-  return parsed;
+  return parsed.slice(0, maxEntries);
 }
 
 export function createActivityStore(options: ActivityStoreOptions = {}): ActivityStore {
-  let apiBase = (options.apiBase ?? '').replace(/\/+$/, '');
-  const pollIntervalMs = Math.max(250, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
-  const maxApiTimings = Math.max(4, options.maxApiTimings ?? DEFAULT_MAX_API_TIMINGS);
+  let apiBase = (typeof options.apiBase === 'string' ? options.apiBase : '').replace(/\/+$/, '');
+  const pollIntervalMs = clampOptionInt(options.pollIntervalMs, DEFAULT_POLL_INTERVAL_MS, 250);
+  const maxApiTimings = clampOptionInt(options.maxApiTimings, DEFAULT_MAX_API_TIMINGS, 4);
+  const maxArchiveDownloads = clampOptionInt(
+    options.maxArchiveDownloads,
+    DEFAULT_MAX_ARCHIVE_DOWNLOADS,
+    1,
+  );
+  const maxAgentTasks = clampOptionInt(options.maxAgentTasks, DEFAULT_MAX_AGENT_TASKS, 1);
   const fetchImpl = options.fetchImpl ?? ((...args: Parameters<typeof fetch>) => fetch(...args));
   const nowImpl = options.nowImpl ?? (() => Date.now());
   const setIntervalImpl =
@@ -414,7 +445,8 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
   const listeners = new Set<ActivityListener>();
 
   const emit = () => {
-    for (const listener of listeners) {
+    for (const listener of Array.from(listeners)) {
+      if (disposed || !listeners.has(listener)) continue;
       try {
         listener(state);
       } catch {
@@ -425,8 +457,11 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
 
   const appendTiming = (entry: Omit<ApiTimingEntry, 'id'>): readonly ApiTimingEntry[] => {
     const next: ApiTimingEntry = {
-      ...entry,
+      endpoint: typeof entry.endpoint === 'string' ? entry.endpoint : '',
+      status: nullableFiniteNum(entry.status),
       durationMs: Math.max(0, finiteNum(entry.durationMs, 0)),
+      ok: Boolean(entry.ok),
+      timestampMs: finiteNum(entry.timestampMs, nowImpl()),
       id: timingSeq++,
     };
     const combined = [next, ...state.apiTimings];
@@ -499,6 +534,10 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     state = { ...state, isPolling: true };
     emit();
 
+    if (disposed || controller.signal.aborted || inFlightAbort !== controller) {
+      return;
+    }
+
     try {
       const [telRes, archRes, tasksRes] = await Promise.all([
         timedJsonFetch('/api/telemetry', controller.signal),
@@ -511,15 +550,20 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
       }
 
       const nextTelemetry =
-        telRes.ok && telRes.data && typeof telRes.data === 'object'
+        telRes.ok &&
+        telRes.data &&
+        typeof telRes.data === 'object' &&
+        !Array.isArray(telRes.data)
           ? parseTelemetryPayload(telRes.data as Record<string, unknown>)
           : { ...state.telemetry, connected: false };
 
       const nextArchives = archRes.ok
-        ? parseArchiveDownloadsPayload(archRes.data)
+        ? parseArchiveDownloadsPayload(archRes.data, maxArchiveDownloads)
         : state.archiveDownloads;
 
-      const nextTasks = tasksRes.ok ? parseAgentTasksPayload(tasksRes.data) : state.agentTasks;
+      const nextTasks = tasksRes.ok
+        ? parseAgentTasksPayload(tasksRes.data, maxAgentTasks)
+        : state.agentTasks;
 
       const anyOk = telRes.ok || archRes.ok || tasksRes.ok;
 
@@ -580,8 +624,9 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
   const startPollingLoop = () => {
     stopPollingLoop();
     void pollNow();
+    if (disposed || !state.isOpen) return;
     pollTimer = setIntervalImpl(() => {
-      if (!state.isOpen) {
+      if (disposed || !state.isOpen) {
         stopPollingLoop();
         return;
       }
@@ -595,7 +640,7 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     },
 
     subscribe(listener: ActivityListener): () => void {
-      if (disposed) return () => {};
+      if (disposed || typeof listener !== 'function') return () => {};
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
@@ -603,13 +648,14 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     },
 
     setApiBase(nextBase: string): void {
-      apiBase = nextBase.replace(/\/+$/, '');
+      apiBase = (typeof nextBase === 'string' ? nextBase : '').replace(/\/+$/, '');
     },
 
     open(): void {
       if (disposed || state.isOpen) return;
       state = { ...state, isOpen: true };
       emit();
+      if (disposed || !state.isOpen) return;
       startPollingLoop();
     },
 
