@@ -272,7 +272,7 @@ def _analyze_uploaded_rows(rows: list[dict[str, Any]], host_mass: float) -> dict
                 sub_log_mus.append(math.log10(mu))
         if m_val is not None and math.isfinite(m_val) and m_val > 0 and math.isfinite(host_mass) and host_mass > 0:
             masses_msun.append(m_val)
-            sub_log_mus.append(math.log10(m_val / host_mass))
+            sub_log_mus.append(math.log10(m_val) - math.log10(host_mass))
         if "spin_bullock" in r:
             sp = _safe_float(r.get("spin_bullock"), float("nan"))
             if math.isfinite(sp) and sp > 0:
@@ -616,12 +616,20 @@ def main() -> int:
     real_stdout = sys.stdout
     try:
         raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
-        if len(raw) > _MAX_STDIN_CHARS:
-            raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
-        raw_stripped = raw.strip()
-        if not raw_stripped:
-            _write_json(real_stdout, _rockstar_error("Empty stdin payload"))
-            return 0
+    except (UnicodeDecodeError, OSError) as exc:
+        _write_json(real_stdout, _rockstar_error(f"Failed to read stdin payload: {exc}"))
+        return 0
+    if len(raw) > _MAX_STDIN_CHARS:
+        _write_json(
+            real_stdout,
+            _rockstar_error(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit"),
+        )
+        return 0
+    raw_stripped = raw.strip()
+    if not raw_stripped:
+        _write_json(real_stdout, _rockstar_error("Empty stdin payload"))
+        return 0
+    try:
         payload = json.loads(raw_stripped, parse_constant=_reject_non_finite)
         _assert_finite_json(payload)
     except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError, OSError) as exc:

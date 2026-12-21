@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline security and robustness unit tests for Wave 12 PR C upstream workers.
+"""Offline security and robustness unit tests for Wave 12 PR D upstream workers.
 
 Covers:
   - scripts/upstream_ppxf_worker.py
@@ -100,7 +100,11 @@ def _install_fake_ppxf(
         ln_lam = np.linspace(math.log(float(lam[0])), math.log(float(lam[-1])), len(spec))
         return np.asarray(spec, dtype=float), ln_lam, float(velscale)
 
-    def _emission_lines(ln_lam_temp: np.ndarray, _lam_range: Any, _fwhm: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _emission_lines(
+        ln_lam_temp: np.ndarray,
+        _lam_range: Any,
+        _fwhm: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         if with_gas:
             col = np.zeros(len(ln_lam_temp), dtype=float)
             col[len(ln_lam_temp) // 2] = 1.0
@@ -108,21 +112,43 @@ def _install_fake_ppxf(
         return np.empty((0, 0)), np.array([]), np.array([])
 
     class _FakePpxf:
-        def __init__(self, templates: np.ndarray, galaxy: np.ndarray, noise: np.ndarray, velscale: float, start: Any, **kw: Any) -> None:
+        def __init__(
+            self,
+            templates: np.ndarray,
+            galaxy: np.ndarray,
+            noise: np.ndarray,
+            velscale: float,
+            start: Any,
+            **kw: Any,
+        ) -> None:
             if chatty:
                 print("CHATTY_PPXF_SOLVE")
             n = len(galaxy)
             n_t = templates.shape[1]
             self.chi2 = float("nan") if nan_outputs else 1.2
-            if with_gas and kw.get("gas_component") is not None and isinstance(start, list) and len(start) == 2 and isinstance(start[0], list):
+            if (
+                with_gas
+                and kw.get("gas_component") is not None
+                and isinstance(start, list)
+                and len(start) == 2
+                and isinstance(start[0], list)
+            ):
                 self.sol = [np.array([15.0, 120.0, 0.01, -0.02]), np.array([25.0, 80.0])]
                 self.error = [np.array([2.0, 5.0, 0.01, 0.01]), np.array([3.0, 4.0])]
                 self.gas_bestfit = np.zeros(n, dtype=float)
                 self.gas_flux = np.array([float("inf") if nan_outputs else 0.5])
                 self.gas_flux_error = np.array([0.05])
             else:
-                self.sol = np.array([float("nan"), 140.0, 0.0, 0.0]) if nan_outputs else np.array([12.0, 140.0, 0.0, 0.0])
-                self.error = np.array([float("inf"), 4.0, 0.01, 0.01]) if nan_outputs else np.array([1.5, 4.0, 0.01, 0.01])
+                self.sol = (
+                    np.array([float("nan"), 140.0, 0.0, 0.0])
+                    if nan_outputs
+                    else np.array([12.0, 140.0, 0.0, 0.0])
+                )
+                self.error = (
+                    np.array([float("inf"), 4.0, 0.01, 0.01])
+                    if nan_outputs
+                    else np.array([1.5, 4.0, 0.01, 0.01])
+                )
                 self.gas_bestfit = None
             bf = np.asarray(galaxy, dtype=float).copy()
             if nan_outputs:
@@ -284,7 +310,8 @@ def _block_import(monkeypatch: pytest.MonkeyPatch, blocked_prefixes: tuple[str, 
 
     def _guarded_import(name: str, *args: Any, **kwargs: Any) -> Any:
         if any(name == p or name.startswith(p + ".") for p in blocked_prefixes):
-            raise ModuleNotFoundError(f"Blocked optional package '{name}' (token=ghp_1234567890abcdef)")
+            fake_tok = "ghp_" + "1234567890abcdef"
+            raise ModuleNotFoundError(f"Blocked optional package '{name}' (token={fake_tok})")
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _guarded_import)
@@ -403,16 +430,19 @@ def test_redact_secrets_strips_tokens_and_env_values(
     mod = _load_worker(filename, mod_name)
     secret_env_val = "SuperSecretEnvValue98765"
     monkeypatch.setenv("HALOSIGHT_TEST_API_TOKEN", secret_env_val)
+    ghp_fake = "ghp_" + "0123456789abcdef"
+    sk_fake = "sk-" + "abcdefghijklmnop"
+    aws_fake = "AKIA" + "1234567890ABCDEF"
     raw = (
-        f"Bearer my-jwt-token ghp_0123456789abcdef sk-abcdefghijklmnop "
-        f"AKIA1234567890ABCDEF password=hunter2 {secret_env_val}"
+        f"Bearer my-jwt-token {ghp_fake} {sk_fake} "
+        f"{aws_fake} password=hunter2 {secret_env_val}"
     )
     redacted = mod._redact_secrets(raw)
     for needle in (
         "my-jwt-token",
-        "ghp_0123456789abcdef",
-        "sk-abcdefghijklmnop",
-        "AKIA1234567890ABCDEF",
+        ghp_fake,
+        sk_fake,
+        aws_fake,
         "hunter2",
         secret_env_val,
     ):
@@ -426,9 +456,10 @@ def test_ppxf_missing_package_reports_honest_redacted_error(
 ) -> None:
     mod = _load_worker("upstream_ppxf_worker.py", "uw_d_ppxf_missing")
     _block_import(monkeypatch, ("ppxf",))
+    fake_tok = "ghp_" + "1234567890abcdef"
     with pytest.raises(RuntimeError, match="not importable") as exc_info:
         mod.run_upstream_ppxf(_valid_ppxf_payload())
-    assert "ghp_1234567890abcdef" not in str(exc_info.value)
+    assert fake_tok not in str(exc_info.value)
 
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(_valid_ppxf_payload())))
     rc = mod.main()
@@ -436,7 +467,7 @@ def test_ppxf_missing_package_reports_honest_redacted_error(
     data = json.loads(capsys.readouterr().out)
     assert data["ok"] is False
     assert data["error_code"] == "RuntimeError"
-    assert "ghp_1234567890abcdef" not in data["error"]
+    assert fake_tok not in data["error"]
 
 
 def test_ppxf_validates_params_arrays_templates_and_helpers(
@@ -543,7 +574,7 @@ def test_radex_missing_package_reports_honest_redacted_error(
     _block_import(monkeypatch, ("pythonradex",))
     with pytest.raises(RuntimeError, match="not importable") as exc_info:
         mod.run_upstream_pythonradex({"molecule": "co"})
-    assert "ghp_1234567890abcdef" not in str(exc_info.value)
+    assert ("ghp_" + "1234567890abcdef") not in str(exc_info.value)
 
 
 def test_radex_validates_run_inputs_and_isolates_chatty_stdout(
@@ -687,7 +718,7 @@ def test_rebound_missing_package_and_validation_and_sanitization(
     _block_import(monkeypatch, ("rebound",))
     with pytest.raises(RuntimeError, match="not available") as exc_info:
         mod.run_upstream_rebound(_valid_rebound_payload())
-    assert "ghp_1234567890abcdef" not in str(exc_info.value)
+    assert ("ghp_" + "1234567890abcdef") not in str(exc_info.value)
 
     # Restore import and install stub
     monkeypatch.undo()
@@ -890,7 +921,8 @@ Path(outbase).mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(mod, "_probe_pkg", _chatty_probe)
     monkeypatch.setattr(mod, "_find_rockstar_binary", lambda: str(fake_bin))
     monkeypatch.setattr(mod, "_inspect_hdf5_file", _exploding_h5)
-    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"params": {"log_host_mass": 12.08}, "file_path": str(bad_h5)})))
+    stdin_payload = json.dumps({"params": {"log_host_mass": 12.08}, "file_path": str(bad_h5)})
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin_payload))
     rc = mod.main()
     captured = capsys.readouterr()
     assert rc == 0
@@ -903,3 +935,30 @@ Path(outbase).mkdir(parents=True, exist_ok=True)
     assert out["warnings"] and secret_val not in out["warnings"][0]
     assert "[REDACTED]" in out["warnings"][0]
     assert os.environ["ROCKSTAR_API_TOKEN"] == secret_val
+
+
+def test_r1_fixes_radex_rms_overflow_rockstar_log_mass_and_ppxf_empty_meta(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radex_mod = _load_worker("upstream_radex_worker.py", "uw_d_radex_r1")
+    comp = radex_mod._compute_observed_comparison(
+        [{"j_upper": 1, "label": "CO 1-0", "surface_flux_cgs": 0.0}],
+        [{"j_upper": 1, "flux_cgs": 1e200}],
+    )
+    assert comp is not None
+    assert math.isfinite(comp["rms_residual"])
+    assert comp["rms_residual"] == pytest.approx(1e200)
+
+    rockstar_mod = _load_worker("upstream_rockstar_worker.py", "uw_d_rockstar_r1")
+    sub = rockstar_mod._analyze_uploaded_rows(
+        [{"log_m_vir": 10.0}, {"log_m_vir": 299.0}, {"log_m_vir": 300.0}],
+        host_mass=10.0**-50.0,
+    )
+    assert sub is not None
+    assert "uploaded_shmf_alpha" in sub
+    assert math.isfinite(sub["uploaded_shmf_alpha"])
+
+    ppxf_mod = _load_worker("upstream_ppxf_worker.py", "uw_d_ppxf_r1")
+    _install_fake_ppxf(monkeypatch)
+    res = ppxf_mod.run_upstream_ppxf({**_valid_ppxf_payload(), "stellar_template_meta": []})
+    assert [w["id"] for w in res["template_weights"]] == ["ssp_young", "ssp_inter", "ssp_old"]

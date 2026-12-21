@@ -302,17 +302,18 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
     wave_temp = np.exp(ln_lam_temp)
 
     # Build stellar templates on the padded log-rebinned grid.
+    default_stellar_meta: List[Dict[str, Any]] = [
+        {"id": "ssp_young", "label": "Young SSP (0.5 Gyr, [M/H]=-0.2)", "age_gyr": 0.5, "metallicity_mh": -0.2},
+        {"id": "ssp_inter", "label": "Intermediate SSP (3.0 Gyr, [M/H]=0.0)", "age_gyr": 3.0, "metallicity_mh": 0.0},
+        {"id": "ssp_old", "label": "Old Metal-Rich SSP (12.0 Gyr, [M/H]=+0.2)", "age_gyr": 12.0, "metallicity_mh": 0.2},
+    ]
     raw_meta = payload.get("stellar_template_meta")
     if raw_meta is None:
-        stellar_meta: List[Dict[str, Any]] = [
-            {"id": "ssp_young", "label": "Young SSP (0.5 Gyr, [M/H]=-0.2)", "age_gyr": 0.5, "metallicity_mh": -0.2},
-            {"id": "ssp_inter", "label": "Intermediate SSP (3.0 Gyr, [M/H]=0.0)", "age_gyr": 3.0, "metallicity_mh": 0.0},
-            {"id": "ssp_old", "label": "Old Metal-Rich SSP (12.0 Gyr, [M/H]=+0.2)", "age_gyr": 12.0, "metallicity_mh": 0.2},
-        ]
+        stellar_meta = default_stellar_meta
     elif isinstance(raw_meta, (list, tuple)):
         if not all(isinstance(entry, dict) for entry in raw_meta):
             raise ValueError("Parameter 'stellar_template_meta' entries must be objects")
-        stellar_meta = list(raw_meta)
+        stellar_meta = list(raw_meta) if raw_meta else default_stellar_meta
     else:
         raise ValueError("Parameter 'stellar_template_meta' must be a list of objects")
 

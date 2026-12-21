@@ -340,7 +340,6 @@ def _compute_observed_comparison(
         raise ValueError("Parameter 'observed_sled' must be a list of objects")
     by_j = {int(t["j_upper"]): t for t in transitions}
     residuals = []
-    sum_sq = 0.0
     chi2_sum = 0.0
     chi2_count = 0
     quantity = "surface_flux_cgs"
@@ -394,7 +393,6 @@ def _compute_observed_comparison(
         diff = obs_val - mod_val
         if not math.isfinite(diff):
             continue
-        sum_sq += diff * diff
         unc_v = _opt_obs_float(obs, "uncertainty")
         unc = unc_v if unc_v is not None and unc_v > 0 else None
         if unc is not None:
@@ -413,7 +411,12 @@ def _compute_observed_comparison(
 
     if not residuals:
         return None
-    rms_res = math.sqrt(sum_sq / len(residuals)) if math.isfinite(sum_sq) else 0.0
+    max_abs = max(abs(float(r["residual"])) for r in residuals)
+    if max_abs > 0.0:
+        scaled_sq = sum((float(r["residual"]) / max_abs) ** 2 for r in residuals)
+        rms_res = max_abs * math.sqrt(scaled_sq / len(residuals))
+    else:
+        rms_res = 0.0
     red_chi2 = (chi2_sum / chi2_count) if chi2_count > 0 and math.isfinite(chi2_sum) else None
     return {
         "matched_lines": len(residuals),
