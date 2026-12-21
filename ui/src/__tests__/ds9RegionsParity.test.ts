@@ -56,6 +56,136 @@ function createMockTimers() {
 }
 
 describe('DS9 Region (.reg) Parser & Serializer Parity', () => {
+  it('rejects malformed coordinates, empty args, bare unit tokens, non-finite/negative radii, and prototype keys', () => {
+    const adversarial = [
+      'global __proto__=polluted constructor=bad prototype=nope color=cyan',
+      'image',
+      'circle(10,,20,5)', // empty interior arg
+      'circle(10,20,5,)', // trailing empty arg
+      'circle(10,20,NaN)',
+      'circle(10,20,Infinity)',
+      'circle(10,20,-Infinity)',
+      'circle(10,20,0)',
+      'circle(0x10,20,5)',
+      'circle(10,0b101,5)',
+      'annulus(10,20,",5)', // bare arcsec unit must not parse as 0
+      'annulus(10,20,d,5)', // bare deg unit must not parse as 0
+      'annulus(10,20,p,5)', // bare px unit must not parse as 0
+      'ellipse(10,20,5,3,d)', // bare angle unit must not parse as 0
+      'ellipse(10,20,5,3,0x10)',
+      'box(10,20,0,5,0)',
+      'box(10,20,5,-2,0)',
+      'fk5',
+      'circle(361,10,5")', // RA out of range
+      'circle(-361,10,5")',
+      'circle(12:0x10:00,10,5")', // hex HMS part
+      'circle(12:30:00,-+12:30:00,5")', // double sign DMS
+      'circle(12:30:00,+12:+30:00,5")', // interior sign DMS
+      'circle(12:30:00,+91:00:00,5")', // Dec > 90
+      'image',
+      'circle(42,84,12) # width=0x10 color=lime __proto__=x constructor=y text={Safe}',
+      'circle(50,60,8) # width=NaN color=red',
+      'circle(55,65,9) # width=-3 color=blue',
+    ].join('\n');
+
+    const parsed = parseDs9RegionFile(adversarial);
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed.globalAttributes, '__proto__'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed.globalAttributes, 'constructor'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed.globalAttributes, 'prototype'), false);
+    assert.equal(parsed.globalAttributes.color, 'cyan');
+    assert.equal(parsed.regions.length, 3);
+    assert.equal(parsed.skippedLines, 21);
+    assert.equal(parsed.warnings.length, 21);
+    assert.equal(parsed.regions[0].lineWidth, undefined);
+    assert.equal(parsed.regions[1].lineWidth, undefined);
+    assert.equal(parsed.regions[2].lineWidth, undefined);
+    assert.equal(parsed.regions[0].text, 'Safe');
+  });
+
+  it('guards non-string input, NaN parse options, invalid frames, and oversized/ReDoS input', () => {
+    const fromNull = parseDs9RegionFile(null as unknown as string);
+    assert.equal(fromNull.regions.length, 0);
+    assert.equal(fromNull.truncated, false);
+
+    const sample = 'image\ncircle(10,20,5)\ncircle(30,40,6)\n';
+    const nanOpts = parseDs9RegionFile(sample, {
+      maxLines: Number.NaN,
+      maxRegions: Number.NaN,
+      defaultFrame: 'invalid' as unknown as Ds9RegionFrame,
+    });
+    assert.equal(nanOpts.frame, 'image');
+    assert.equal(nanOpts.regions.length, 2);
+    assert.equal(nanOpts.truncated, false);
+
+    const huge = `${'circle(1,2,3)\n'.repeat(80_000)}`;
+    const t0 = Date.now();
+    const boundedHuge = parseDs9RegionFile(huge);
+    const elapsedHuge = Date.now() - t0;
+    assert.equal(boundedHuge.truncated, true);
+    assert.ok(boundedHuge.warnings.some((w) => w.includes('exceeded')));
+    assert.ok(elapsedHuge < 1000, `huge parse took ${elapsedHuge}ms`);
+
+    const pathological = [
+      `+${' '.repeat(5000)}${'a'.repeat(5000)}(${'1,'.repeat(2000)})`,
+      `${'a'.repeat(10000)}`,
+      `# Region file format: DS9 version ${'1'.repeat(10000)}.${'2'.repeat(10000)}`,
+      `circle(${'1'.repeat(5000)},2,3) # ${'k=v '.repeat(2000)}`,
+    ].join('\n');
+    const t1 = Date.now();
+    const resPath = parseDs9RegionFile(pathological);
+    const elapsedPath = Date.now() - t1;
+    assert.ok(elapsedPath < 500, `pathological regex input took ${elapsedPath}ms`);
+    assert.equal(resPath.regions.length, 0);
+  });
+
+  it('skips invalid regions and guards NaN precision/frame in serializeDs9RegionFile', () => {
+    const out = serializeDs9RegionFile(
+      [
+        { shape: 'circle', x: 10.25, y: 20.5, radius: 5.125 },
+        { shape: 'circle', x: 10, y: 20, radius: -5 },
+        { shape: 'circle', x: Number.NaN, y: 20, radius: 5 },
+        { shape: 'ellipse', x: 1, y: 2, rx: 0, ry: 3, angleDeg: 0 },
+        { shape: 'box', x: 1, y: 2, width: 4, height: Number.POSITIVE_INFINITY, angleDeg: 0 },
+        { shape: 'annulus', x: 1, y: 2, rInner: 5, rOuter: 3 },
+        { shape: 'point', x: Number.POSITIVE_INFINITY, y: 2 },
+        { shape: 'line', x1: 0, y1: 0, x2: Number.NaN, y2: 1 },
+        { shape: 'text', x: 0, y: Number.NaN },
+        { shape: 'polygon', vertices: [[0, 0], [1, 0], [Number.NaN, 1]] },
+      ],
+      { precision: Number.NaN, frame: 'bad' as unknown as Ds9RegionFrame },
+    );
+    assert.ok(out.includes('\nimage\n'));
+    assert.ok(out.includes('circle(10.25,20.5,5.125)'));
+    assert.ok(!out.includes('-5'));
+    assert.ok(!out.includes('NaN'));
+    assert.ok(!out.includes('Infinity'));
+    const reparsed = parseDs9RegionFile(out);
+    assert.equal(reparsed.regions.length, 1);
+  });
+
+  it('guards FrameBlinkController against NaN/Infinity/small frameCount', () => {
+    const mock = createMockTimers();
+    const steps: number[] = [];
+    const ctrl = new FrameBlinkController({
+      intervalMs: Number.NaN,
+      frameCount: Number.NaN,
+      onStep: (idx) => steps.push(idx),
+      timers: mock.timers,
+    });
+    assert.equal(ctrl.getIntervalMs(), 800);
+    ctrl.start();
+    mock.tickAll();
+    mock.tickAll();
+    assert.deepEqual(steps, [1, 0]);
+    ctrl.setFrameCount(Number.POSITIVE_INFINITY);
+    mock.tickAll();
+    assert.equal(ctrl.getFrameIndex(), 1);
+    ctrl.setFrameCount(1);
+    mock.tickAll();
+    assert.equal(ctrl.getFrameIndex(), 0);
+    ctrl.dispose();
+  });
+
   it('round-trips all supported region shapes with attributes in image frame', () => {
     const items: Ds9RegionItem[] = [
       { shape: 'circle', x: 128.5, y: 256.25, radius: 18.5, unit: 'px', color: 'cyan', text: 'NGC 1275 Core' },

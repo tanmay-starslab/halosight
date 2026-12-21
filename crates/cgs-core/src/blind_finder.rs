@@ -293,16 +293,16 @@ fn characteristic_flux_scale(flux: &[f64]) -> f64 {
         return 1.0;
     }
     let med = median_f64(&abs_finite);
-    if med.is_finite() && med > 0.0 {
+    if med.is_finite() && med >= f64::MIN_POSITIVE {
         return med;
     }
     let rms =
         (abs_finite.iter().map(|&v| v * v).sum::<f64>() / (abs_finite.len() as f64)).sqrt();
-    if rms.is_finite() && rms > 0.0 {
+    if rms.is_finite() && rms >= f64::MIN_POSITIVE {
         return rms;
     }
     let max_abs = abs_finite.iter().copied().fold(0.0_f64, f64::max);
-    if max_abs.is_finite() && max_abs > 0.0 {
+    if max_abs.is_finite() && max_abs >= f64::MIN_POSITIVE {
         max_abs
     } else {
         1.0
@@ -360,6 +360,9 @@ pub fn estimate_continuum(
         return Err("Spectrum contains no finite wavelength samples".into());
     }
     let w_span = (w_max - w_min).max(1e-9);
+    if !w_span.is_finite() {
+        return Err("Spectrum wavelength span overflows finite range".into());
+    }
     let inv_w_span_2 = 2.0 / w_span;
 
     // Normalize flux and errors by the spectrum's characteristic flux scale so that all
@@ -395,11 +398,17 @@ pub fn estimate_continuum(
         return Err("Insufficient finite flux pixels for continuum polynomial fit".into());
     }
 
-    // Precompute the flat n * m Chebyshev basis table T_k(x_i) once before sigma-clipping
+    // Precompute the flat n * m Chebyshev basis table T_k(x_i) once before sigma-clipping.
+    // Leave rows for non-finite wavelengths zeroed so they cannot inject Inf/NaN into covariance errors.
     let mut basis_table = vec![0.0_f64; n * m];
     for (i, &w) in wave_a[..n].iter().enumerate() {
+        if !w.is_finite() {
+            continue;
+        }
         let x = (w - w_min) * inv_w_span_2 - 1.0;
-        eval_chebyshev_basis(x, order, &mut basis_table[i * m..(i + 1) * m]);
+        if x.is_finite() {
+            eval_chebyshev_basis(x, order, &mut basis_table[i * m..(i + 1) * m]);
+        }
     }
     let inv_err2: Vec<f64> = errs_s.iter().map(|&e| 1.0 / (e * e)).collect();
 
@@ -549,10 +558,20 @@ pub fn estimate_continuum(
         }
     }
     let dof = n_kept.saturating_sub(m).max(1) as f64;
-    let chi2_red = chi2 / dof;
-    let rms = (sq_sum / (n_kept.max(1) as f64)).sqrt() * flux_scale;
+    let raw_chi2_red = chi2 / dof;
+    let chi2_red = if raw_chi2_red.is_finite() {
+        raw_chi2_red
+    } else {
+        0.0
+    };
+    let raw_rms = (sq_sum / (n_kept.max(1) as f64)).sqrt() * flux_scale;
+    let rms = if raw_rms.is_finite() { raw_rms } else { 0.0 };
     let cov = invert_small_stack(&normal_mat, m);
-    let cov_scale = chi2_red.max(1.0);
+    let cov_scale = if raw_chi2_red.is_finite() {
+        raw_chi2_red.max(1.0)
+    } else {
+        1.0
+    };
 
     let mut continuum = vec![flux_scale; n];
     let mut continuum_err = vec![0.0_f64; n];
@@ -575,16 +594,39 @@ pub fn estimate_continuum(
         } else {
             fallback_c_s
         };
-        let c_err_s = (var_c.max(0.0) * cov_scale).sqrt();
-        continuum[i] = c_val_s * flux_scale;
-        continuum_err[i] = c_err_s * flux_scale;
+        let raw_c_err_s = (var_c.max(0.0) * cov_scale).sqrt();
+        let c_err_s = if raw_c_err_s.is_finite() {
+            raw_c_err_s
+        } else {
+            0.0
+        };
+        let raw_c = c_val_s * flux_scale;
+        continuum[i] = if raw_c.is_finite() { raw_c } else { f64::MAX };
+        let raw_c_err = c_err_s * flux_scale;
+        continuum_err[i] = if raw_c_err.is_finite() {
+            raw_c_err
+        } else {
+            f64::MAX
+        };
 
         let inv_c_val_s = 1.0 / c_val_s;
         let f_norm = flux_s[i] * inv_c_val_s;
+        let f_norm_safe = if f_norm.is_finite() { f_norm } else { 1.0 };
         let rel_f = errs_s[i] * inv_c_val_s;
-        let rel_c = (f_norm * c_err_s) * inv_c_val_s;
-        flux_norm[i] = if f_norm.is_finite() { f_norm } else { 1.0 };
-        flux_norm_err[i] = (rel_f * rel_f + rel_c * rel_c).sqrt().max(1e-4);
+        let rel_c = (f_norm_safe * c_err_s) * inv_c_val_s;
+        let err_val = (rel_f * rel_f + rel_c * rel_c).sqrt();
+        let err_safe = if err_val.is_finite() {
+            err_val
+        } else {
+            let h = rel_f.hypot(rel_c);
+            if h.is_finite() {
+                h
+            } else {
+                1.0
+            }
+        };
+        flux_norm[i] = f_norm_safe;
+        flux_norm_err[i] = err_safe.max(1e-4);
     }
 
     Ok(ContinuumEstimate {
@@ -707,11 +749,17 @@ pub fn detect_absorption_lines(
     // Precompute inverse variance weights w_i = 1 / sigma_i^2 and weighted deficit d_i = w_i * (1 - F_i)
     let mut inv_var = vec![0.0_f64; n];
     let mut w_def = vec![0.0_f64; n];
+    let mut overflow_wdef = vec![false; n];
     for i in 0..n {
         if flux_norm[i].is_finite() && flux_norm_err[i].is_finite() && flux_norm_err[i] > 1e-6 {
             let w = 1.0 / (flux_norm_err[i] * flux_norm_err[i]);
-            inv_var[i] = w;
-            w_def[i] = w * (1.0 - flux_norm[i]);
+            let wd = w * (1.0 - flux_norm[i]);
+            if w.is_finite() && wd.is_finite() {
+                inv_var[i] = w;
+                w_def[i] = wd;
+            } else {
+                overflow_wdef[i] = true;
+            }
         }
     }
 
@@ -836,8 +884,27 @@ pub fn detect_absorption_lines(
         }
         if cnt > 0 {
             let inv_cnt = 1.0 / (cnt as f64);
-            flux_sm[i] = f_sum * inv_cnt;
-            err_sm[i] = (e2_sum.sqrt() * inv_cnt).max(1e-6);
+            let f_avg = f_sum * inv_cnt;
+            if f_avg.is_finite() {
+                flux_sm[i] = f_avg;
+            }
+            let e_raw = e2_sum.sqrt() * inv_cnt;
+            if e_raw.is_finite() {
+                err_sm[i] = e_raw.max(1e-6);
+            } else {
+                let mut e_hyp = 0.0_f64;
+                for j in lo_j..=hi_j {
+                    let fj = flux_norm[j];
+                    let ej = flux_norm_err[j];
+                    if fj.is_finite() && ej.is_finite() && ej > 0.0 {
+                        e_hyp = e_hyp.hypot(ej);
+                    }
+                }
+                let e_h = e_hyp * inv_cnt;
+                if e_h.is_finite() {
+                    err_sm[i] = e_h.max(1e-6);
+                }
+            }
         }
     }
 
@@ -975,7 +1042,12 @@ pub fn detect_absorption_lines(
             let wk = wave_a[k];
             let fk = flux_norm[k];
             let ek = flux_norm_err[k];
-            if !wk.is_finite() || !fk.is_finite() || !ek.is_finite() || ek <= 0.0 {
+            if !wk.is_finite()
+                || !fk.is_finite()
+                || !ek.is_finite()
+                || ek <= 0.0
+                || overflow_wdef[k]
+            {
                 continue;
             }
             if wk < lam_lo {
@@ -1004,8 +1076,14 @@ pub fn detect_absorption_lines(
         }
         let ew_err = ew_var.sqrt().max(1e-6);
         let ew_snr = ew / ew_err;
-        // Require positive finite absorption EW and genuine matched-filter peak
-        if !ew.is_finite() || ew <= 0.0 || !pk_snr.is_finite() || pk_snr < sigma_thresh {
+        // Require positive finite absorption EW, error, EW SNR, and genuine matched-filter peak
+        if !ew.is_finite()
+            || !ew_err.is_finite()
+            || !ew_snr.is_finite()
+            || ew <= 0.0
+            || !pk_snr.is_finite()
+            || pk_snr < sigma_thresh
+        {
             continue;
         }
 
@@ -1016,6 +1094,9 @@ pub fn detect_absorption_lines(
         } else {
             0.5 * (lam_lo + lam_hi)
         };
+        if !lam_obs.is_finite() {
+            continue;
+        }
 
         // Centroid variance from weighted second moment / SNR
         let mut m2 = 0.0_f64;
@@ -1023,7 +1104,7 @@ pub fn detect_absorption_lines(
             for k in lo..=hi {
                 let wk = wave_a[k];
                 let fk = flux_norm[k];
-                if !wk.is_finite() || !fk.is_finite() {
+                if !wk.is_finite() || !fk.is_finite() || overflow_wdef[k] {
                     continue;
                 }
                 let pos_def = (1.0 - fk).max(0.0);
@@ -1044,7 +1125,10 @@ pub fn detect_absorption_lines(
         let half_depth = 0.5 * depth_max;
         let mut left_w = lam_lo;
         for k in lo..=hi {
-            if wave_a[k].is_finite() && flux_norm[k].is_finite() && 1.0 - flux_norm[k] >= half_depth
+            if !overflow_wdef[k]
+                && wave_a[k].is_finite()
+                && flux_norm[k].is_finite()
+                && 1.0 - flux_norm[k] >= half_depth
             {
                 left_w = wave_a[k];
                 break;
@@ -1052,7 +1136,10 @@ pub fn detect_absorption_lines(
         }
         let mut right_w = lam_hi;
         for k in (lo..=hi).rev() {
-            if wave_a[k].is_finite() && flux_norm[k].is_finite() && 1.0 - flux_norm[k] >= half_depth
+            if !overflow_wdef[k]
+                && wave_a[k].is_finite()
+                && flux_norm[k].is_finite()
+                && 1.0 - flux_norm[k] >= half_depth
             {
                 right_w = wave_a[k];
                 break;
@@ -1067,6 +1154,17 @@ pub fn detect_absorption_lines(
         let v_min = C_KMS * (lam_lo - lam_obs) / lam_obs.max(1.0);
         let v_max = C_KMS * (lam_hi - lam_obs) / lam_obs.max(1.0);
         let peak_tau = -(f_min.clamp(0.005, 1.0)).ln();
+        let sig_sigma = pk_snr.max(ew_snr);
+        if !lam_err.is_finite()
+            || !fwhm_a.is_finite()
+            || !fwhm_kms.is_finite()
+            || !v_min.is_finite()
+            || !v_max.is_finite()
+            || !peak_tau.is_finite()
+            || !sig_sigma.is_finite()
+        {
+            continue;
+        }
 
         detections.push(DetectedLine {
             index: detections.len(),
@@ -1076,7 +1174,7 @@ pub fn detect_absorption_lines(
             lambda_max_a: lam_hi,
             pix_start: lo,
             pix_end: hi,
-            significance_sigma: pk_snr.max(ew_snr),
+            significance_sigma: sig_sigma,
             best_scale_kms: best_scale_kms[pk_idx],
             ew_obs_a: ew,
             ew_obs_err_a: ew_err,
@@ -1343,6 +1441,21 @@ fn resolved_doublet_specs() -> &'static [ResolvedDoubletSpec] {
     })
 }
 
+fn is_valid_detection(d: &DetectedLine) -> bool {
+    d.lambda_obs_a.is_finite()
+        && d.lambda_obs_a > 0.0
+        && d.lambda_err_a.is_finite()
+        && d.lambda_err_a >= 0.0
+        && d.ew_obs_a.is_finite()
+        && d.ew_obs_a > 0.0
+        && d.ew_obs_err_a.is_finite()
+        && d.ew_obs_err_a >= 0.0
+        && d.significance_sigma.is_finite()
+        && d.significance_sigma > 0.0
+        && d.fwhm_kms.is_finite()
+        && d.peak_tau_a.is_finite()
+}
+
 /// Identify and rank candidate absorber redshifts $z_{\rm abs}$ by cross-correlating
 /// detected absorption features against canonical metal doublets & multi-ion transitions.
 pub fn identify_doublet_systems(
@@ -1369,9 +1482,15 @@ pub fn identify_doublet_systems(
         primary_ids: [&'static str; 2],
     }
 
-    // Sort references by observed wavelength so inner pair loop can break early
-    // once obs_ratio exceeds the maximum catalog doublet ratio.
-    let mut sorted_dets: Vec<&DetectedLine> = detections.iter().collect();
+    // Filter out non-finite / non-positive detections and sort by observed wavelength
+    // so the inner pair loop can break early once obs_ratio exceeds the maximum catalog ratio.
+    let mut sorted_dets: Vec<&DetectedLine> = detections
+        .iter()
+        .filter(|d| is_valid_detection(d))
+        .collect();
+    if sorted_dets.len() < 2 {
+        return Vec::new();
+    }
     sorted_dets.sort_by(|a, b| a.lambda_obs_a.total_cmp(&b.lambda_obs_a));
     let max_lab_ratio = doublet_specs
         .iter()
@@ -1385,7 +1504,7 @@ pub fn identify_doublet_systems(
         let inv_short = 1.0 / d_short.lambda_obs_a.max(1e-6);
         for &d_long in &sorted_dets[(i + 1)..] {
             let obs_ratio = d_long.lambda_obs_a * inv_short;
-            if obs_ratio > ratio_cutoff {
+            if !obs_ratio.is_finite() || obs_ratio > ratio_cutoff {
                 break;
             }
             let pair_tol = vel_tol
@@ -1396,15 +1515,20 @@ pub fn identify_doublet_systems(
                 let spec = resolved.spec;
                 let lab_ratio = resolved.lab_ratio;
                 let dv = C_KMS * (obs_ratio - lab_ratio) / lab_ratio;
-                if dv.abs() > pair_tol {
+                if !dv.is_finite() || dv.abs() > pair_tol {
                     continue;
                 }
                 let z1 = d_short.lambda_obs_a / resolved.lambda_short_a - 1.0;
                 let z2 = d_long.lambda_obs_a / resolved.lambda_long_a - 1.0;
                 let w1 = d_short.significance_sigma * d_short.significance_sigma;
                 let w2 = d_long.significance_sigma * d_long.significance_sigma;
-                let z = (w1 * z1 + w2 * z2) / (w1 + w2).max(1e-6);
-                if !(-0.005..=10.0).contains(&z) {
+                let w_sum = w1 + w2;
+                let z = if w_sum.is_finite() && w_sum > 0.0 {
+                    (w1 * z1 + w2 * z2) / w_sum.max(1e-6)
+                } else {
+                    0.5 * (z1 + z2)
+                };
+                if !z.is_finite() || !(-0.005..=10.0).contains(&z) {
                     continue;
                 }
 
@@ -1414,14 +1538,24 @@ pub fn identify_doublet_systems(
                     (d_long, d_short)
                 };
                 let ew_ratio = d_strong.ew_obs_a / d_weak.ew_obs_a.max(1e-6);
-                let ew_ratio_err = ew_ratio
-                    * ((d_strong.ew_obs_err_a / d_strong.ew_obs_a.max(1e-6)).powi(2)
-                        + (d_weak.ew_obs_err_a / d_weak.ew_obs_a.max(1e-6)).powi(2))
-                    .sqrt();
+                let rel_strong = d_strong.ew_obs_err_a / d_strong.ew_obs_a.max(1e-6);
+                let rel_weak = d_weak.ew_obs_err_a / d_weak.ew_obs_a.max(1e-6);
+                let raw_ew_ratio_err =
+                    ew_ratio * (rel_strong.powi(2) + rel_weak.powi(2)).sqrt();
+                let ew_ratio_err = if raw_ew_ratio_err.is_finite() {
+                    raw_ew_ratio_err
+                } else {
+                    ew_ratio * rel_strong.hypot(rel_weak)
+                };
+                if !ew_ratio.is_finite() {
+                    continue;
+                }
 
                 let is_damped_hi = (spec.long_id == "HI_1216" || spec.short_id == "HI_1216")
                     && (d_strong.ew_obs_a / (1.0 + z).max(0.1) > 1.5 || d_strong.peak_tau_a > 4.0);
-                let ratio_ok = if spec.is_canonical_2to1 {
+                let ratio_ok = if !ew_ratio_err.is_finite() {
+                    false
+                } else if spec.is_canonical_2to1 {
                     (0.90..=2.35).contains(&ew_ratio)
                         || ((ew_ratio + 2.5 * ew_ratio_err >= 1.0)
                             && (ew_ratio - 1.5 * ew_ratio_err <= 2.35))
@@ -1433,13 +1567,16 @@ pub fn identify_doublet_systems(
                 };
 
                 // Reject severely inverted ratios (e.g., red line 3x stronger than blue line)
-                if ew_ratio + 2.0 * ew_ratio_err < 0.75 {
+                if ew_ratio_err.is_finite() && ew_ratio + 2.0 * ew_ratio_err < 0.75 {
                     continue;
                 }
 
                 let quality = (d_short.significance_sigma.hypot(d_long.significance_sigma))
                     * (-0.5 * (dv / 35.0).powi(2)).exp()
                     * if ratio_ok { 1.4 } else { 0.55 };
+                if !quality.is_finite() || quality <= 0.0 {
+                    continue;
+                }
 
                 seeds.push(SeedZ {
                     z,
@@ -1492,11 +1629,14 @@ pub fn identify_doublet_systems(
         // One-to-one matching of detected features to catalog transitions at z_init
         pairs.clear();
         for (det_pos, det) in detections.iter().enumerate() {
+            if !is_valid_detection(det) {
+                continue;
+            }
             let tol = vel_tol.max(0.5 * det.fwhm_kms).min(120.0);
             for (cat_idx, &line) in catalog.iter().enumerate() {
                 let lam_exp = line.lambda_rest_a * one_plus_z_init;
                 let dv = C_KMS * (det.lambda_obs_a - lam_exp) / lam_exp.max(1e-6);
-                if dv.abs() <= tol {
+                if dv.is_finite() && dv.abs() <= tol {
                     pairs.push((det_pos, cat_idx, dv));
                 }
             }
@@ -1538,6 +1678,9 @@ pub fn identify_doublet_systems(
         }
         let z_abs = zr_num / zr_den.max(1e-12);
         let z_err = (1.0 / zr_den.max(1e-12)).sqrt().max(1e-6);
+        if !z_abs.is_finite() || !z_err.is_finite() {
+            continue;
+        }
         let one_plus_z_abs = 1.0 + z_abs;
         let ew_rest_scale = 1000.0 / one_plus_z_abs.max(0.1);
 
@@ -1584,10 +1727,17 @@ pub fn identify_doublet_systems(
                     (ml, ms)
                 };
                 let ratio = m_strong.ew_rest_ma / m_weak.ew_rest_ma.max(1e-3);
-                let ratio_err = ratio
-                    * ((m_strong.ew_rest_err_ma / m_strong.ew_rest_ma.max(1e-3)).powi(2)
-                        + (m_weak.ew_rest_err_ma / m_weak.ew_rest_ma.max(1e-3)).powi(2))
-                    .sqrt();
+                let rel_strong = m_strong.ew_rest_err_ma / m_strong.ew_rest_ma.max(1e-3);
+                let rel_weak = m_weak.ew_rest_err_ma / m_weak.ew_rest_ma.max(1e-3);
+                let raw_ratio_err = ratio * (rel_strong.powi(2) + rel_weak.powi(2)).sqrt();
+                let ratio_err = if raw_ratio_err.is_finite() {
+                    raw_ratio_err
+                } else {
+                    ratio * rel_strong.hypot(rel_weak)
+                };
+                if !ratio.is_finite() || !ratio_err.is_finite() {
+                    continue;
+                }
 
                 let strong_peak_tau = detections
                     .iter()
@@ -1677,11 +1827,23 @@ pub fn identify_doublet_systems(
             / (matched_lines.len() as f64))
             .sqrt();
 
-        let combined_sig = matched_lines
+        let raw_combined_sig = matched_lines
             .iter()
             .map(|m| m.significance_sigma * m.significance_sigma)
             .sum::<f64>()
             .sqrt();
+        let combined_sig = if raw_combined_sig.is_finite() {
+            raw_combined_sig
+        } else {
+            let h = matched_lines
+                .iter()
+                .fold(0.0_f64, |acc, m| acc.hypot(m.significance_sigma));
+            if h.is_finite() {
+                h
+            } else {
+                f64::MAX
+            }
+        };
 
         let consistent_doublets = doublet_checks.iter().filter(|d| d.ratio_consistent).count();
         let bad_doublets = doublet_checks.len().saturating_sub(consistent_doublets);
@@ -1998,6 +2160,12 @@ fn sort_spectrum_ascending(
 /// $\mathrm{BIC}(k) = \chi^2 + 3k \ln N_{\rm pix}$, stopping when $\Delta\mathrm{BIC} > -6$.
 pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult, String> {
     let t0 = std::time::Instant::now();
+    if !req.redshift.is_finite() || req.redshift <= -1.0 {
+        return Err(format!(
+            "Redshift must be finite and > -1.0, got {}",
+            req.redshift
+        ));
+    }
     let max_k = req.max_components.clamp(1, 6);
     let delta_bic_thresh = if req.delta_bic_threshold.is_finite() {
         req.delta_bic_threshold.clamp(2.0, 30.0)
@@ -2303,17 +2471,24 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
             .transitions
             .iter()
             .flat_map(|t| t.flux_obs.iter().zip(t.flux_err.iter()))
+            .filter(|(&f, &e)| f.is_finite() && e.is_finite() && e > 0.0)
             .map(|(&f, &e)| ((f - 1.0) / e).powi(2))
             .sum::<f64>()
     });
-    if let Some(b0) = bic_null.filter(|&b0| bic_points[0].bic - b0 > -delta_bic_thresh) {
+    if let Some(b0) = bic_null.filter(|&b0| b0.is_finite() && bic_points[0].bic - b0 > -delta_bic_thresh) {
         let mut transitions = fit_results[0].transitions.clone();
         for t in &mut transitions {
             t.residuals_sigma = t
                 .flux_obs
                 .iter()
                 .zip(&t.flux_err)
-                .map(|(&f, &e)| (f - 1.0) / e)
+                .map(|(&f, &e)| {
+                    if f.is_finite() && e.is_finite() && e > 0.0 {
+                        (f - 1.0) / e
+                    } else {
+                        0.0
+                    }
+                })
                 .collect();
             t.model_flux = vec![1.0; t.model_flux.len()];
             t.component_fluxes.clear();
@@ -2590,18 +2765,26 @@ pub fn inject_line_components(
     components: &[(f64, f64, f64)],
     resolving_power: Option<f64>,
 ) {
+    if !redshift.is_finite() || redshift <= -1.0 {
+        return;
+    }
     let Some(entry) = lookup_line(line_id) else {
         return;
     };
+    let n = wave_a.len().min(flux_norm.len());
+    if n < 4 {
+        return;
+    }
+    let wave_s = &wave_a[..n];
     let lam_c = entry.lambda_rest_a * (1.0 + redshift);
     // Find sub-slice within ±1400 km/s so evaluation stays fast even on long spectra
     let half_w = lam_c * (1400.0 / C_KMS);
-    let lo = wave_a.partition_point(|&w| w < lam_c - half_w);
-    let hi = wave_a.partition_point(|&w| w <= lam_c + half_w);
+    let lo = wave_s.partition_point(|&w| w < lam_c - half_w);
+    let hi = wave_s.partition_point(|&w| w <= lam_c + half_w);
     if hi <= lo + 3 {
         return;
     }
-    let vel: Vec<f64> = wave_a[lo..hi]
+    let vel: Vec<f64> = wave_s[lo..hi]
         .iter()
         .map(|&w| C_KMS * (w - lam_c) / lam_c)
         .collect();
@@ -3310,9 +3493,21 @@ pub fn synthesize_active_sightline_spectrum(
     use crate::raycast::RaySpec;
     use crate::voigt::{synthesize_ion_spectrum, SynthesisConfig};
 
-    let z = redshift.clamp(0.05, 3.0);
-    let r = resolving_power.clamp(5_000.0, 100_000.0);
-    let snr = snr.clamp(5.0, 100.0);
+    let z = if redshift.is_finite() {
+        redshift.clamp(0.05, 3.0)
+    } else {
+        0.25
+    };
+    let r = if resolving_power.is_finite() {
+        resolving_power.clamp(5_000.0, 100_000.0)
+    } else {
+        20_000.0
+    };
+    let snr = if snr.is_finite() {
+        snr.clamp(5.0, 100.0)
+    } else {
+        30.0
+    };
 
     let r_vir = snapshot.meta.rvir_kpc.max(50.0);
     let b_kpc = 0.25 * r_vir;
@@ -4751,5 +4946,308 @@ mod tests {
             total_deblend_fps, 0,
             "Expected 0 non-null Voigt deblend false positives across {n_seeds} pure-noise spectra at 4-sigma"
         );
+    }
+
+    #[test]
+    fn blind_finder_empty_single_all_continuum_all_nan_zero_neg_err_and_saturated_flux() {
+        // 1. Empty and single-pixel spectra
+        let cfg = ContinuumConfig::default();
+        assert!(estimate_continuum(&[], &[], &[], &cfg).is_err());
+        assert!(estimate_continuum(&[4000.0], &[1.0], &[0.05], &cfg).is_err());
+        assert!(parse_blind_spectrum_text("").is_err());
+        assert!(parse_blind_spectrum_text("# comment only\n4000.0 1.0 0.05\n").is_err());
+        for n in [0usize, 1, 4] {
+            let w = vec![4000.0; n];
+            let f = vec![1.0; n];
+            let e = vec![0.05; n];
+            let mf = detect_absorption_lines(&w, &f, &e, 4.0, DEFAULT_FILTER_SCALES_KMS);
+            assert!(mf.detections.is_empty());
+            assert_eq!(mf.snr_profile.len(), n);
+            assert!(mf.snr_profile.iter().all(|s| s.is_finite()));
+        }
+        assert!(identify_doublet_systems(&[], 60.0).is_empty());
+
+        // 2. All-NaN wavelengths and fluxes
+        let n = 64usize;
+        let w_ok: Vec<f64> = (0..n).map(|i| 4000.0 + 0.1 * i as f64).collect();
+        assert!(estimate_continuum(&vec![f64::NAN; n], &vec![1.0; n], &vec![0.05; n], &cfg).is_err());
+        assert!(estimate_continuum(&w_ok, &vec![f64::NAN; n], &vec![0.05; n], &cfg).is_err());
+        let mf_nan = detect_absorption_lines(
+            &w_ok,
+            &vec![f64::NAN; n],
+            &vec![0.05; n],
+            4.0,
+            DEFAULT_FILTER_SCALES_KMS,
+        );
+        assert!(mf_nan.detections.is_empty());
+        assert!(mf_nan.snr_profile.iter().all(|&s| s == 0.0));
+
+        // 3. Inf/NaN flux and Inf wavelength pixels keep continuum_err and flux_norm_err finite
+        let mut w_inf = w_ok.clone();
+        w_inf[5] = f64::INFINITY;
+        w_inf[6] = f64::NAN;
+        let mut f_bad = vec![1.0; n];
+        f_bad[10] = f64::INFINITY;
+        f_bad[11] = f64::NEG_INFINITY;
+        f_bad[12] = f64::NAN;
+        let est_bad = estimate_continuum(&w_inf, &f_bad, &vec![0.05; n], &cfg)
+            .expect("continuum with isolated Inf/NaN pixels");
+        assert!(est_bad.continuum.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(est_bad.continuum_err.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(est_bad.flux_norm.iter().all(|v| v.is_finite()));
+        assert!(est_bad.flux_norm_err.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(est_bad.continuum_chi2_red.is_finite() && est_bad.continuum_rms.is_finite());
+
+        // Extreme wavelength span overflowing w_max - w_min returns Err instead of NaN
+        let mut w_huge = w_ok.clone();
+        w_huge[0] = -1e308;
+        w_huge[n - 1] = 1e308;
+        assert!(estimate_continuum(&w_huge, &vec![1.0; n], &vec![0.05; n], &cfg).is_err());
+
+        // Subnormal flux scale does not cause 1 / flux_scale overflow to Inf
+        let est_sub = estimate_continuum(&w_ok, &vec![1e-320; n], &vec![0.0; n], &cfg)
+            .expect("subnormal flux scale continuum");
+        assert!(est_sub.continuum.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(est_sub.flux_norm.iter().all(|v| v.is_finite()));
+        assert!(est_sub.flux_norm_err.iter().all(|v| v.is_finite() && *v > 0.0));
+
+        // 4. All-continuum spectrum and zero/negative error arrays
+        for err_val in [0.0, -0.05, f64::NAN, f64::INFINITY] {
+            let errs = vec![err_val; n];
+            let cont = estimate_continuum(&w_ok, &vec![1.0; n], &errs, &cfg)
+                .expect("all-continuum with degenerate errors");
+            assert!(cont.continuum.iter().all(|v| v.is_finite() && (*v - 1.0).abs() < 1e-6));
+            assert!(cont.flux_norm.iter().all(|v| v.is_finite() && (*v - 1.0).abs() < 1e-6));
+            assert!(cont.flux_norm_err.iter().all(|v| v.is_finite() && *v > 0.0));
+            let mf = detect_absorption_lines(&w_ok, &vec![1.0; n], &errs, 4.0, DEFAULT_FILTER_SCALES_KMS);
+            assert!(mf.detections.is_empty());
+            assert!(mf.snr_profile.iter().all(|&s| s == 0.0));
+        }
+
+        // 5. Saturated/zero flux spectrum and saturated line core (tau -> inf clamped cleanly)
+        let cont_zero = estimate_continuum(&w_ok, &vec![0.0; n], &vec![0.0; n], &cfg)
+            .expect("all-zero flux continuum");
+        assert!(cont_zero.continuum.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(cont_zero.flux_norm.iter().all(|v| v.is_finite() && *v == 0.0));
+        assert!(cont_zero.flux_norm_err.iter().all(|v| v.is_finite() && *v > 0.0));
+
+        let n_sat = 200usize;
+        let w_sat: Vec<f64> = (0..n_sat).map(|i| 4000.0 + 0.05 * i as f64).collect();
+        let mut f_sat = vec![1.0; n_sat];
+        for slot in &mut f_sat[95..105] {
+            *slot = 0.0;
+        }
+        let mf_sat = detect_absorption_lines(
+            &w_sat,
+            &f_sat,
+            &vec![0.02; n_sat],
+            4.0,
+            DEFAULT_FILTER_SCALES_KMS,
+        );
+        assert_eq!(mf_sat.detections.len(), 1);
+        let d_sat = &mf_sat.detections[0];
+        let expected_tau_cap = -(0.005_f64).ln();
+        assert_eq!(d_sat.flux_min, 0.0);
+        assert!(d_sat.peak_tau_a.is_finite() && (d_sat.peak_tau_a - expected_tau_cap).abs() < 1e-12);
+
+        // Extreme negative flux pixel (both far and adjacent inside [lo, hi]) does not overflow
+        // w_def or ew_snr to Inf or erase neighbor detections
+        let mut f_neg = f_sat.clone();
+        f_neg[10] = -1e305;
+        f_neg[94] = -2e307;
+        let mf_neg = detect_absorption_lines(
+            &w_sat,
+            &f_neg,
+            &vec![0.02; n_sat],
+            4.0,
+            DEFAULT_FILTER_SCALES_KMS,
+        );
+        assert!(mf_neg.snr_profile.iter().all(|s| s.is_finite()));
+        assert!(!mf_neg.detections.is_empty());
+        assert!(mf_neg.detections.iter().all(|d| {
+            d.lambda_obs_a.is_finite()
+                && d.ew_obs_a.is_finite()
+                && d.ew_obs_a < 10.0
+                && d.ew_obs_err_a.is_finite()
+                && d.significance_sigma.is_finite()
+                && d.peak_tau_a.is_finite()
+        }));
+
+        // Extreme flux scale keeps continuum and continuum_err finite
+        let f_huge_scale: Vec<f64> = (0..n_sat)
+            .map(|i| 2e307 + (i as f64) * (1.5e308 / (n_sat as f64)))
+            .collect();
+        let cont_huge = estimate_continuum(&w_sat, &f_huge_scale, &vec![1e306; n_sat], &cfg)
+            .expect("extreme flux scale continuum");
+        assert!(cont_huge.continuum.iter().all(|v| v.is_finite()));
+        assert!(cont_huge.continuum_err.iter().all(|v| v.is_finite()));
+
+        // 6. Huge finite flux_norm_err keeps err_sm finite (hypot fallback)
+        let mf_big_err = detect_absorption_lines(
+            &w_sat,
+            &f_sat,
+            &vec![1e200; n_sat],
+            4.0,
+            DEFAULT_FILTER_SCALES_KMS,
+        );
+        assert!(mf_big_err.detections.is_empty());
+        assert!(mf_big_err.snr_profile.iter().all(|s| s.is_finite()));
+
+        // 7. identify_doublet_systems ignores corrupt NaN/Inf/non-positive DetectedLine entries
+        let valid_pair = |idx: usize, lam_rest: f64, ew: f64| DetectedLine {
+            index: idx,
+            lambda_obs_a: lam_rest * 1.5,
+            lambda_err_a: 0.02,
+            lambda_min_a: lam_rest * 1.5 - 0.5,
+            lambda_max_a: lam_rest * 1.5 + 0.5,
+            pix_start: 10,
+            pix_end: 20,
+            significance_sigma: 10.0,
+            best_scale_kms: 25.0,
+            ew_obs_a: ew,
+            ew_obs_err_a: 0.02,
+            fwhm_a: 0.5,
+            fwhm_kms: 40.0,
+            v_min_kms: -30.0,
+            v_max_kms: 30.0,
+            flux_min: 0.5,
+            peak_tau_a: -(0.5_f64).ln(),
+        };
+        let mut corrupt_nan = valid_pair(2, 1548.204, 0.5);
+        corrupt_nan.ew_obs_a = f64::NAN;
+        let mut corrupt_inf_sig = valid_pair(3, 1550.781, 0.3);
+        corrupt_inf_sig.significance_sigma = f64::INFINITY;
+        let mut corrupt_lam = valid_pair(4, 1031.9261, 0.4);
+        corrupt_lam.lambda_obs_a = f64::NAN;
+        let sys = identify_doublet_systems(
+            &[
+                valid_pair(0, 2796.354, 0.6),
+                valid_pair(1, 2803.531, 0.35),
+                corrupt_nan,
+                corrupt_inf_sig,
+                corrupt_lam,
+            ],
+            60.0,
+        );
+        assert_eq!(sys.len(), 1);
+        assert!((sys[0].z_abs - 0.5).abs() < 1e-4);
+        assert!(sys[0].score.is_finite() && sys[0].z_err.is_finite());
+
+        // Huge finite errors/significances use hypot instead of clamping ratio_err to 0.0 or emitting Inf
+        let mut big_strong = valid_pair(0, 2796.354, 1.0);
+        big_strong.ew_obs_err_a = 1e200;
+        big_strong.significance_sigma = 1e200;
+        let mut big_weak = valid_pair(1, 2803.531, 2.0);
+        big_weak.significance_sigma = 1e200;
+        let sys_big = identify_doublet_systems(&[big_strong, big_weak], 60.0);
+        assert_eq!(sys_big.len(), 1);
+        assert!(sys_big[0].combined_significance.is_finite());
+        assert!(sys_big[0].score.is_finite());
+        assert_eq!(sys_big[0].doublet_checks.len(), 1);
+        assert!(sys_big[0].doublet_checks[0].ew_ratio_err.is_finite()
+            && sys_big[0].doublet_checks[0].ew_ratio_err > 1e199);
+
+        // Overflowing ratio uncertainty (> f64::MAX even with hypot) drops the ratio check cleanly
+        let mut ovf_strong = valid_pair(0, 2796.354, 1.0);
+        ovf_strong.ew_obs_err_a = 1e305;
+        let ovf_weak = valid_pair(1, 2803.531, 1e-4);
+        let sys_ovf = identify_doublet_systems(&[ovf_strong, ovf_weak], 60.0);
+        assert_eq!(sys_ovf.len(), 1);
+        assert!(sys_ovf[0].doublet_checks.is_empty());
+        assert!(sys_ovf[0].score.is_finite());
+
+        // 8. auto_deblend_voigt rejects empty/single-pixel/invalid redshift and handles all-continuum
+        assert!(auto_deblend_voigt(&AutoDeblendRequest {
+            wave_a: Vec::new(),
+            flux_norm: Vec::new(),
+            flux_norm_err: Vec::new(),
+            preset: None,
+            redshift: 0.2,
+            line_ids: vec!["CIV_1548".into()],
+            resolving_power: Some(20_000.0),
+            v_window_kms: 200.0,
+            max_components: 2,
+            delta_bic_threshold: 6.0,
+            object_name: None,
+            transitions: Vec::new(),
+            lsf: None,
+            null_test: true,
+        })
+        .is_err());
+        assert!(auto_deblend_voigt(&AutoDeblendRequest {
+            wave_a: vec![1857.8],
+            flux_norm: vec![1.0],
+            flux_norm_err: vec![0.02],
+            preset: None,
+            redshift: 0.2,
+            line_ids: vec!["CIV_1548".into()],
+            resolving_power: Some(20_000.0),
+            v_window_kms: 200.0,
+            max_components: 2,
+            delta_bic_threshold: 6.0,
+            object_name: None,
+            transitions: Vec::new(),
+            lsf: None,
+            null_test: true,
+        })
+        .is_err());
+        for bad_z in [f64::NAN, f64::INFINITY, -1.0, -2.0] {
+            assert!(auto_deblend_voigt(&AutoDeblendRequest {
+                wave_a: w_sat.clone(),
+                flux_norm: vec![1.0; n_sat],
+                flux_norm_err: vec![0.02; n_sat],
+                preset: None,
+                redshift: bad_z,
+                line_ids: vec!["CIV_1548".into()],
+                resolving_power: Some(20_000.0),
+                v_window_kms: 200.0,
+                max_components: 2,
+                delta_bic_threshold: 6.0,
+                object_name: None,
+                transitions: Vec::new(),
+                lsf: None,
+                null_test: true,
+            })
+            .is_err());
+        }
+        // All-continuum spectrum with zero errors returns null model (k = 0) with finite fields
+        let w_civ: Vec<f64> = (0..200).map(|i| 1850.0 + 0.08 * i as f64).collect();
+        let deb_cont = auto_deblend_voigt(&AutoDeblendRequest {
+            wave_a: w_civ.clone(),
+            flux_norm: vec![1.0; 200],
+            flux_norm_err: vec![0.0; 200],
+            preset: None,
+            redshift: 0.2,
+            line_ids: vec!["CIV_1548".into()],
+            resolving_power: Some(20_000.0),
+            v_window_kms: 250.0,
+            max_components: 2,
+            delta_bic_threshold: 6.0,
+            object_name: None,
+            transitions: Vec::new(),
+            lsf: None,
+            null_test: true,
+        })
+        .expect("all-continuum deblend with zero errors");
+        assert_eq!(deb_cont.optimal_n_comp, 0);
+        assert!(deb_cont.bic.is_finite() && deb_cont.chi2.is_finite());
+
+        // 9. inject_line_components handles NaN/<= -1 redshift and shorter flux_norm without panic
+        let mut short_flux = vec![1.0; 5];
+        inject_line_components(&w_civ, &mut short_flux, "CIV_1548", f64::NAN, &[(0.0, 14.0, 15.0)], Some(20_000.0));
+        inject_line_components(&w_civ, &mut short_flux, "CIV_1548", -1.0, &[(0.0, 14.0, 15.0)], Some(20_000.0));
+        assert!(short_flux.iter().all(|&v| v == 1.0));
+        inject_line_components(&w_civ, &mut short_flux, "CIV_1548", 0.2, &[(0.0, 14.0, 15.0)], Some(20_000.0));
+        assert!(short_flux.iter().all(|v| v.is_finite() && *v > 0.0));
+
+        // 10. synthesize_active_sightline_spectrum guards NaN redshift, resolving_power, snr
+        let snap = crate::snapshot::GasSnapshot::generate_synthetic_cgm(256, 3);
+        let idx = crate::raycast::SpatialIndex::build(&snap);
+        let b_nan = synthesize_active_sightline_spectrum(&snap, &idx, f64::NAN, f64::NAN, f64::NAN);
+        assert!(b_nan.true_redshift.is_finite());
+        assert!(b_nan.resolving_power.is_finite());
+        assert!(b_nan.snr.is_finite());
+        assert!(b_nan.flux_raw.iter().all(|v| v.is_finite()));
+        assert!(b_nan.flux_err.iter().all(|v| v.is_finite() && *v > 0.0));
     }
 }

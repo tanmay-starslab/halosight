@@ -21,22 +21,31 @@ export function pinDropdown(
   viewportHeight?: number,
 ): void {
   const r = trigger.getBoundingClientRect();
-  const maxAllowedWidth = Math.max(0, Math.round(viewportWidth - EDGE_GAP * 2));
-  const effectiveWidth = Math.min(dd.offsetWidth, maxAllowedWidth);
-  const maxLeft = Math.max(EDGE_GAP, viewportWidth - effectiveWidth - EDGE_GAP);
-  const top = Math.round(r.top + DROPDOWN_TOP_OFFSET);
+  const safeViewportWidth = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 0;
+  const safeOffsetWidth =
+    Number.isFinite(dd.offsetWidth) && dd.offsetWidth > 0 ? dd.offsetWidth : 0;
+  const safeLeft = Number.isFinite(r.left) ? r.left : EDGE_GAP;
+  const safeTop = Number.isFinite(r.top) ? r.top : 0;
+  const maxAllowedWidth = Math.max(0, Math.round(safeViewportWidth - EDGE_GAP * 2));
+  const effectiveWidth = Math.min(safeOffsetWidth, maxAllowedWidth);
+  const maxLeft = Math.max(EDGE_GAP, safeViewportWidth - effectiveWidth - EDGE_GAP);
+  const top = Math.round(safeTop + DROPDOWN_TOP_OFFSET);
   dd.style.position = 'fixed';
   dd.style.top = `${top}px`;
-  dd.style.left = `${Math.round(Math.min(Math.max(EDGE_GAP, r.left), maxLeft))}px`;
+  dd.style.left = `${Math.round(Math.min(Math.max(EDGE_GAP, safeLeft), maxLeft))}px`;
   dd.style.maxWidth = `${maxAllowedWidth}px`;
   const resolvedHeight =
-    typeof viewportHeight === 'number' && Number.isFinite(viewportHeight)
-      ? viewportHeight
-      : typeof window !== 'undefined' && Number.isFinite(window.innerHeight)
+    viewportHeight !== undefined
+      ? Number.isFinite(viewportHeight) && viewportHeight > 0
+        ? viewportHeight
+        : undefined
+      : typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
         ? window.innerHeight
         : undefined;
-  if (resolvedHeight !== undefined && resolvedHeight > 0) {
+  if (resolvedHeight !== undefined) {
     dd.style.maxHeight = `${Math.max(MIN_DROPDOWN_MAX_HEIGHT, Math.round(resolvedHeight - top - EDGE_GAP))}px`;
+  } else {
+    dd.style.maxHeight = '';
   }
 }
 
@@ -53,6 +62,15 @@ export function scrollSidewaysOnWheel(
   el: Pick<HTMLElement, 'scrollWidth' | 'clientWidth' | 'scrollLeft'>,
   e: Pick<WheelEvent, 'deltaX' | 'deltaY' | 'preventDefault'>,
 ): void {
+  if (
+    !Number.isFinite(el.scrollWidth) ||
+    !Number.isFinite(el.clientWidth) ||
+    !Number.isFinite(el.scrollLeft) ||
+    !Number.isFinite(e.deltaX) ||
+    !Number.isFinite(e.deltaY)
+  ) {
+    return;
+  }
   if (el.scrollWidth <= el.clientWidth || Math.abs(e.deltaX) >= Math.abs(e.deltaY)) return;
   el.scrollLeft += e.deltaY;
   e.preventDefault();

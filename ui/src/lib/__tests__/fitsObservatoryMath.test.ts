@@ -3,16 +3,23 @@ import { describe, it } from 'node:test';
 import {
   buildTangentWcs,
   computeAperturePhotometry,
+  computeLocalSkyJacobian,
+  computeWcsCompassVectors,
   computeWcsGridLines,
   computeZScale,
   exportDs9Regions,
   formatDecSexagesimal,
   formatRaSexagesimal,
+  invert2x2,
   parseDecString,
   parseDs9Regions,
   parseRaString,
   pixelToSky,
+  resolveWcsCdMatrix,
   skyToPixel,
+  transformBox2x2,
+  wcsPixelScaleArcsec,
+  wrapRaDeg,
   type Ds9Region,
   type WcsParams,
 } from '../fitsObservatoryMath';
@@ -523,5 +530,207 @@ describe('fitsObservatoryMath: Circular & Annular Aperture Photometry', () => {
     assert.ok(back !== null);
     assert.ok(Math.abs(back.x - 39.5) < 1e-9);
     assert.ok(Math.abs(back.y - 49.5) < 1e-9);
+  });
+});
+
+describe('fitsObservatoryMath: Defensive Guards & Edge Cases', () => {
+  it('guards wrapRaDeg, CD resolution, pixel scale, tangent WCS, and projections against null/NaN/overflow', () => {
+    assert.equal(wrapRaDeg(-1e-16), 0);
+    assert.equal(wrapRaDeg(-0), 0);
+    assert.ok(Number.isNaN(wrapRaDeg(Number.NaN)));
+    assert.ok(Number.isNaN(wrapRaDeg(Number.POSITIVE_INFINITY)));
+
+    const nullCdWcs: WcsParams = {
+      projection: 'TAN',
+      crpix1: 10,
+      crpix2: 10,
+      crval1: 180,
+      crval2: 0,
+      cd1_1: null as unknown as number,
+      cd1_2: null as unknown as number,
+      cd2_1: null as unknown as number,
+      cd2_2: null as unknown as number,
+      cdelt1: -0.001,
+      cdelt2: 0.001,
+      crota2: Number.NaN,
+    };
+    assert.deepEqual(resolveWcsCdMatrix(nullCdWcs), [-0.001, 0, 0, 0.001]);
+    assert.ok(Math.abs(wcsPixelScaleArcsec(nullCdWcs) - 3.6) < 1e-9);
+    assert.equal(wcsPixelScaleArcsec(null as unknown as WcsParams), 0);
+    assert.equal(
+      wcsPixelScaleArcsec({
+        projection: 'TAN',
+        crpix1: 1,
+        crpix2: 1,
+        crval1: 0,
+        crval2: 0,
+        cd1_1: 1e200,
+        cd2_2: 1e200,
+      }),
+      0,
+    );
+
+    const safeWcs = buildTangentWcs({
+      width: Number.NaN,
+      height: -5,
+      raDeg: Number.NaN,
+      decDeg: Number.POSITIVE_INFINITY,
+      halfExtentArcsec: Number.NaN,
+      projection: 'BOGUS' as unknown as 'TAN',
+    });
+    assert.equal(safeWcs.projection, 'TAN');
+    assert.ok(Number.isFinite(safeWcs.crpix1) && safeWcs.crpix1 === 1);
+    assert.ok(Number.isFinite(safeWcs.crpix2) && safeWcs.crpix2 === 1);
+    assert.ok(Number.isFinite(safeWcs.crval1) && safeWcs.crval1 === 0);
+    assert.ok(Number.isFinite(safeWcs.crval2) && safeWcs.crval2 === 0);
+    assert.ok(Number.isFinite(safeWcs.cdelt1) && Number.isFinite(safeWcs.cdelt2));
+
+    const nanDetWcs: WcsParams = {
+      projection: 'TAN',
+      crpix1: 10,
+      crpix2: 10,
+      crval1: 180,
+      crval2: 0,
+      cd1_1: Number.NaN,
+      cd1_2: 0,
+      cd2_1: 0,
+      cd2_2: 1,
+    };
+    assert.equal(pixelToSky(null as unknown as WcsParams, 0, 0), null);
+    assert.equal(pixelToSky(nanDetWcs, 0, 0), null);
+    assert.equal(skyToPixel(nanDetWcs, 180, 0), null);
+    assert.equal(
+      pixelToSky({ ...safeWcs, crval2: 95 }, 0, 0),
+      null,
+    );
+    assert.equal(
+      skyToPixel({ ...safeWcs, crval2: -95 }, 0, 0),
+      null,
+    );
+    assert.equal(
+      skyToPixel(
+        { projection: 'TAN', crpix1: 1, crpix2: 1, crval1: 0, crval2: 0, cd1_1: 1e-13, cd2_2: 1e-13 },
+        10,
+        10,
+      ),
+      null,
+    );
+    assert.equal(computeLocalSkyJacobian(nanDetWcs, 0, 0), null);
+    assert.equal(invert2x2([1e308, 0, 0, 1e-318]), null);
+    assert.equal(invert2x2([Number.NaN, 0, 0, 1]), null);
+    assert.equal(transformBox2x2([Number.NaN, 0, 0, 1], 10, 10, 0).isBox, false);
+    assert.deepEqual(computeWcsCompassVectors(nanDetWcs, 0, 0), {
+      north: [0, -1],
+      east: [-1, 0],
+    });
+    assert.deepEqual(computeWcsGridLines(safeWcs, Number.NaN, 100), []);
+    assert.deepEqual(computeWcsGridLines(safeWcs, 64, 64, Number.NaN), computeWcsGridLines(safeWcs, 64, 64, 4));
+  });
+
+  it('guards sexagesimal formatting/parsing and computeZScale against malformed/non-finite input', () => {
+    assert.equal(formatRaSexagesimal(Number.NaN, 2), '--:--:--');
+    assert.equal(formatDecSexagesimal(Number.NEGATIVE_INFINITY, 1), '--:--:--');
+    assert.equal(formatRaSexagesimal(187.70593, Number.NaN), '12:30:49.42');
+    assert.equal(formatDecSexagesimal(-12.5, Number.NaN), '-12:30:00.0');
+    assert.ok(formatRaSexagesimal(187.70593, 99).includes('.'));
+    assert.ok(formatDecSexagesimal(-12.5, -5).startsWith('-12:30:00'));
+
+    assert.equal(parseRaString(null as unknown as string), null);
+    assert.equal(parseRaString('12::30'), null);
+    assert.equal(parseRaString('12:30:00:99'), null);
+    assert.equal(parseRaString('25:00:00'), null);
+    assert.equal(parseRaString('12:99:00'), null);
+    assert.equal(parseRaString('12:0x10:00'), null);
+    assert.equal(parseRaString('0x10'), null);
+
+    assert.equal(parseDecString(undefined as unknown as string), null);
+    assert.equal(parseDecString('+12::30'), null);
+    assert.equal(parseDecString('-+12:30:00'), null);
+    assert.equal(parseDecString('+12:30:75'), null);
+    assert.equal(parseDecString('+12:0x10:00'), null);
+
+    const zsEmpty = computeZScale(null as unknown as number[]);
+    assert.equal(zsEmpty.converged, false);
+    assert.equal(zsEmpty.nSamples, 0);
+
+    const sample = Array.from({ length: 100 }, (_, i) => i * 0.5 + 10);
+    const zsNanOpts = computeZScale(sample, {
+      contrast: Number.NaN,
+      nSamples: Number.NaN,
+      maxReject: Number.NaN,
+      minNPixels: Number.NaN,
+      kSigma: Number.NaN,
+      maxIterations: Number.NaN,
+    });
+    assert.ok(Number.isFinite(zsNanOpts.z1) && Number.isFinite(zsNanOpts.z2));
+    assert.ok(zsNanOpts.nSamples === 100);
+
+    const zsZeroContrast = computeZScale(sample, { contrast: 0 });
+    assert.equal(zsZeroContrast.converged, false);
+
+    const zsExtreme = computeZScale([-1e308, 0, 1e308, -1e308, 1e308, 10, 20]);
+    assert.ok(Number.isFinite(zsExtreme.z1) && Number.isFinite(zsExtreme.z2));
+  });
+
+  it('hardens parseDs9Regions, exportDs9Regions, and computeAperturePhotometry', () => {
+    const emptyRes = parseDs9Regions(null as unknown as string);
+    assert.equal(emptyRes.regions.length, 0);
+
+    const badReg = [
+      'image',
+      'circle(10,,5)',
+      'annulus(10,20,",5)',
+      'box(10,20,4,5,0x10)',
+      'line(1,2,10,20) # width=... color=bad!color text={ok}',
+      'circle(10,20,5) # color=cyan text={good}',
+    ].join('\n');
+    const parsed = parseDs9Regions(badReg);
+    assert.equal(parsed.regions.length, 2);
+    assert.equal(parsed.regions[0].kind, 'slit');
+    if (parsed.regions[0].kind === 'slit') {
+      assert.equal(parsed.regions[0].width_px, 3.0);
+      assert.equal(parsed.regions[0].color, undefined);
+    }
+    assert.equal(parsed.regions[1].kind, 'circle');
+
+    const exported = exportDs9Regions(
+      [
+        { kind: 'circle', cx: Number.NaN, cy: 1, r: 5 },
+        { kind: 'circle', cx: 1, cy: 1, r: -2 },
+        { kind: 'annulus', cx: 1, cy: 1, r_inner: 5, r_outer: 3 },
+        { kind: 'box', cx: 1, cy: 1, width: 0, height: 2, angle_deg: 0 },
+        { kind: 'ellipse', cx: 1, cy: 1, rx: 2, ry: Number.POSITIVE_INFINITY, angle_deg: 0 },
+        { kind: 'slit', x0: 1, y0: 2, x1: 3, y1: 4, width_px: Number.NaN, label: 'A\nB{C}', color: 'bad color' },
+      ],
+      { frame: 'image', color: 'bad color' },
+    );
+    assert.ok(exported.includes('global color=green'));
+    assert.ok(exported.includes('width=3.00'));
+    assert.ok(exported.includes('text={A B C}'));
+    assert.ok(!exported.includes('NaN') && !exported.includes('Infinity'));
+    assert.ok(!exported.includes('circle(') && !exported.includes('annulus('));
+
+    const badPhot = computeAperturePhotometry(
+      new Float64Array([1, 2, 3, 4]),
+      Number.NaN,
+      2,
+      { cx: 1, cy: 1, r: Number.NaN },
+      { rInner: Number.NaN, rOuter: Number.POSITIVE_INFINITY },
+    );
+    assert.equal(badPhot.aperturePixels, 0);
+    assert.equal(badPhot.netFlux, 0);
+    assert.ok(Number.isFinite(badPhot.apertureRadiusPx));
+    assert.ok(Number.isFinite(badPhot.skyInnerRadiusPx));
+    assert.ok(Number.isFinite(badPhot.skyOuterRadiusPx));
+
+    const shortArrPhot = computeAperturePhotometry(
+      new Float64Array([10, 10]),
+      10,
+      10,
+      { cx: 1, cy: 0, r: 1 },
+    );
+    assert.equal(shortArrPhot.aperturePixels, 2);
+    assert.equal(shortArrPhot.rawFlux, 20);
+    assert.ok(Number.isFinite(shortArrPhot.netFlux));
   });
 });

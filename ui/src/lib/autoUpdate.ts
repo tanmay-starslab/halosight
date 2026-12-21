@@ -267,8 +267,14 @@ export function createUpdateController(
   function place() {
     if (!pop) return;
     const r = pill.getBoundingClientRect();
-    pop.style.top = `${Math.round(r.bottom + 6)}px`;
-    pop.style.right = `${Math.max(8, Math.round(window.innerWidth - r.right))}px`;
+    const top = Number.isFinite(r.bottom) ? Math.round(r.bottom + 6) : 8;
+    const vw =
+      typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+        ? window.innerWidth
+        : 0;
+    const right = vw > 0 && Number.isFinite(r.right) ? Math.max(8, Math.round(vw - r.right)) : 8;
+    pop.style.top = `${top}px`;
+    pop.style.right = `${right}px`;
   }
 
   function button(text: string, cls: string, tip: string, on: () => void, disabled = false) {
