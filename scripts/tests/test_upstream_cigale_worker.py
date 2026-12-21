@@ -80,7 +80,7 @@ def test_run_cigale_fails_when_pcigale_check_exits_nonzero(
     fake_pcigale = types.ModuleType("pcigale")
     fake_pcigale.__version__ = "2022.1"
 
-    def fake_run(cmd, cwd, capture_output, text, timeout, check):
+    def fake_run(cmd, cwd, capture_output, text, timeout, check, env=None):
         assert cmd[-2:] == ["pcigale", "check"]
         return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="invalid module parameter")
 
@@ -104,7 +104,7 @@ def test_run_cigale_fails_when_pcigale_run_exits_nonzero(
 
     calls: list[list[str]] = []
 
-    def fake_run(cmd, cwd, capture_output, text, timeout, check):
+    def fake_run(cmd, cwd, capture_output, text, timeout, check, env=None):
         calls.append(cmd)
         if cmd[-1] == "check":
             return subprocess.CompletedProcess(cmd, 0, stdout="check ok", stderr="")
@@ -131,7 +131,7 @@ def test_run_cigale_writes_observations_for_uploaded_rows_and_runs_both_steps(
 
     captured: dict[str, object] = {}
 
-    def fake_run(cmd, cwd, capture_output, text, timeout, check):
+    def fake_run(cmd, cwd, capture_output, text, timeout, check, env=None):
         if cmd[-1] == "check":
             captured["ini"] = (Path(cwd) / "pcigale.ini").read_text(encoding="utf-8")
             obs_file = Path(cwd) / "observations.txt"
@@ -180,7 +180,7 @@ def test_run_cigale_switches_to_savefluxes_when_no_uploaded_rows(
 
     captured_ini = ""
 
-    def fake_run(cmd, cwd, capture_output, text, timeout, check):
+    def fake_run(cmd, cwd, capture_output, text, timeout, check, env=None):
         nonlocal captured_ini
         if cmd[-1] == "check":
             captured_ini = (Path(cwd) / "pcigale.ini").read_text(encoding="utf-8")
