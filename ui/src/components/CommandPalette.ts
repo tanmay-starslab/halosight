@@ -46,6 +46,8 @@ interface PaletteItem {
   explorerSafe: boolean;
   /** Hidden from results while this returns false. */
   visible?: () => boolean;
+  /** Shown as unavailable and skipped by keyboard navigation / activation while this returns true. */
+  disabled?: () => boolean;
 }
 
 const cameraVisible = (): boolean =>
@@ -58,7 +60,10 @@ const cameraVisible = (): boolean =>
  * Context rules for Actions items, keyed by title (one table instead of per-call flags).
  * Objects and Cosmic Scales are Explorer-safe by group; everything else switches to Research first.
  */
-export const PALETTE_ITEM_CONTEXT: Record<string, { explorerSafe?: true; visible?: () => boolean }> = {
+export const PALETTE_ITEM_CONTEXT: Record<
+  string,
+  { explorerSafe?: true; visible?: () => boolean; disabled?: () => boolean }
+> = {
   'Switch to Guided Mode': {
     explorerSafe: true,
     visible: () => store.get().experienceMode !== 'guided',
@@ -96,6 +101,7 @@ const NUMERAL_TAIL = /^[ivx]+(?![\p{L}\p{N}])/u;
 
 /** First index where `token` starts a word and ends as `end` requires, else -1. */
 function wordIndex(text: string, token: string, end: WordEnd): number {
+  if (!token) return -1;
   for (let i = text.indexOf(token); i >= 0; i = text.indexOf(token, i + 1)) {
     if (isWordChar(text[i - 1])) continue;
     const j = i + token.length;
@@ -150,6 +156,7 @@ function fuzzyTokenScore(
   haystack: string,
   end: WordEnd,
 ): number {
+  if (!token) return -1;
   const titleWord = wordIndex(titleLower, token, end);
   const subLead = wordIndex(subtitleLower, token, end) === 0;
   // A title match whose subtitle also leads with the term is about that term ("Neutral Hydrogen (HI)", "HI ...").
@@ -374,6 +381,9 @@ export class CommandPalette {
   private selectedIndex = 0;
   private unsubStore: (() => void) | null = null;
   private focusTrap: ModalFocusTrap | null = null;
+  private focusRafId: number | null = null;
+  private listenerCleanups: Array<() => void> = [];
+  private disposed = false;
 
   constructor(
     private onCastRay: () => void,
@@ -386,6 +396,7 @@ export class CommandPalette {
     this.rebuildCatalogItems();
 
     const applyPaletteOpen = (isOpen: boolean): void => {
+      if (this.disposed) return;
       this.el.classList.toggle('open', isOpen);
       this.el.setAttribute('aria-hidden', isOpen ? 'false' : 'true');
       if (isOpen) {
@@ -394,16 +405,35 @@ export class CommandPalette {
         this.input.value = '';
         this.selectedIndex = 0;
         this.filterAndRender('');
-        requestAnimationFrame(() => this.input.focus());
+        this.cancelFocusRaf();
+        if (typeof requestAnimationFrame === 'function') {
+          let ranSync = false;
+          const rafId = requestAnimationFrame(() => {
+            ranSync = true;
+            this.focusRafId = null;
+            if (this.disposed || !store.get().paletteOpen) return;
+            this.input.focus();
+          });
+          if (!ranSync) {
+            this.focusRafId = rafId;
+          }
+        } else {
+          this.input.focus();
+        }
         if (!isFullCatalogLoaded()) {
           ensureFullCatalogLoaded()
-            .then(() => this.rebuildCatalogItems())
+            .then(() => {
+              if (this.disposed) return;
+              this.rebuildCatalogItems();
+            })
             .catch((err: unknown) => {
+              if (this.disposed) return;
               // The seed catalog stays listed; catalog.ts clears the failed promise so the next open retries.
               console.warn('[palette] full catalog failed to load', err);
             });
         }
       } else {
+        this.cancelFocusRaf();
         this.focusTrap?.deactivate();
         this.input.setAttribute('aria-expanded', 'false');
         this.input.removeAttribute('aria-activedescendant');
@@ -415,6 +445,7 @@ export class CommandPalette {
     }
 
     this.unsubStore = store.subscribe((state, changed) => {
+      if (this.disposed) return;
       if (changed.has('nativeSnapshots') || changed.has('engineMode')) {
         this.rebuildCatalogItems();
       }
@@ -424,11 +455,30 @@ export class CommandPalette {
     });
   }
 
+  private cancelFocusRaf(): void {
+    if (this.focusRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.focusRafId);
+      }
+      this.focusRafId = null;
+    }
+  }
+
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.cancelFocusRaf();
     this.clearPendingWorkspaceAction();
+    for (const cleanup of this.listenerCleanups.splice(0)) {
+      cleanup();
+    }
     this.focusTrap?.destroy();
+    this.focusTrap = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.items = [];
+    this.filtered = [];
+    this.resultsEl.innerHTML = '';
     this.el.remove();
   }
 
@@ -470,85 +520,133 @@ export class CommandPalette {
     this.metaEl = this.el.querySelector('[data-slot="meta"]')!;
 
     const card = this.el.querySelector<HTMLElement>('.palette-card');
-    card?.addEventListener('keydown', (e) => {
-      // Escape cancels IME composition; keep it from closing the palette here or in the global handler.
-      if (e.isComposing || e.keyCode === 229) {
-        e.stopPropagation();
-        return;
-      }
-      if (e.key === 'Escape') {
-        if (!store.get().paletteOpen) return;
-        consumeEscapeEvent(e);
-        e.stopPropagation();
-        uisfx.play('popover-close');
-        store.patch({ paletteOpen: false });
-        return;
-      }
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        if (document.activeElement !== this.input && this.filtered.length > 0) {
-          e.preventDefault();
-          const rows = Array.from(this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row'));
+    if (card) {
+      const onCardKeyDown = (e: KeyboardEvent) => {
+        if (this.disposed || !store.get().paletteOpen) return;
+        // Escape cancels IME composition; keep it from closing the palette here or in the global handler.
+        if (e.isComposing || e.keyCode === 229) {
+          e.stopPropagation();
+          return;
+        }
+        if (e.key === 'Escape') {
+          consumeEscapeEvent(e);
+          e.stopPropagation();
+          uisfx.play('popover-close');
+          store.patch({ paletteOpen: false });
+          return;
+        }
+        const isUnmodifiedEdge =
+          (e.key === 'Home' || e.key === 'End') &&
+          !e.shiftKey &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || isUnmodifiedEdge) {
+          if (document.activeElement !== this.input && this.filtered.length > 0) {
+            e.preventDefault();
+            const rows = this.getRows();
+            if (isUnmodifiedEdge) {
+              this.selectedIndex = this.findEdgeEnabledIndex(e.key === 'Home' ? 'first' : 'last', rows);
+            } else {
+              const focusedIdx =
+                document.activeElement instanceof HTMLButtonElement
+                  ? rows.indexOf(document.activeElement)
+                  : -1;
+              const baseIdx = focusedIdx >= 0 ? focusedIdx : this.selectedIndex;
+              const delta = e.key === 'ArrowDown' ? 1 : -1;
+              this.selectedIndex = this.stepSelection(baseIdx, delta, rows);
+            }
+            this.syncSelectedRow(rows);
+            if (this.selectedIndex >= 0) {
+              rows[this.selectedIndex]?.focus({ preventScroll: true });
+            }
+            return;
+          }
+        }
+        if (e.key === 'Enter' && document.activeElement !== this.input) {
+          const rows = this.getRows();
           const focusedIdx =
             document.activeElement instanceof HTMLButtonElement
               ? rows.indexOf(document.activeElement)
               : -1;
-          const baseIdx = focusedIdx >= 0 ? focusedIdx : this.selectedIndex;
-          const delta = e.key === 'ArrowDown' ? 1 : -1;
-          this.selectedIndex = (baseIdx + delta + this.filtered.length) % this.filtered.length;
-          this.syncSelectedRow();
-          rows[this.selectedIndex]?.focus({ preventScroll: true });
+          if (focusedIdx >= 0 && this.isIndexDisabled(focusedIdx, rows)) {
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+          }
+        }
+        if (e.key !== 'Tab') return;
+        const focusables = Array.from(
+          card.querySelectorAll<HTMLElement>(
+            'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+        if (focusables.length === 0) {
+          e.preventDefault();
           return;
         }
-      }
-      if (e.key !== 'Tab') return;
-      const focusables = Array.from(
-        card.querySelectorAll<HTMLElement>(
-          'input:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => el.offsetParent !== null || el === document.activeElement);
-      if (focusables.length === 0) {
-        e.preventDefault();
-        return;
-      }
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (e.shiftKey) {
-        if (document.activeElement === first || !card.contains(document.activeElement)) {
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        if (e.shiftKey) {
+          if (document.activeElement === first || !card.contains(document.activeElement)) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (document.activeElement === last || !card.contains(document.activeElement)) {
           e.preventDefault();
-          last.focus();
+          first.focus();
         }
-      } else if (document.activeElement === last || !card.contains(document.activeElement)) {
-        e.preventDefault();
-        first.focus();
-      }
-    });
+      };
+      card.addEventListener('keydown', onCardKeyDown);
+      this.listenerCleanups.push(() => card.removeEventListener('keydown', onCardKeyDown));
+    }
 
-    this.el.addEventListener('click', (e) => {
+    const onBackdropClick = (e: MouseEvent) => {
+      if (this.disposed || !store.get().paletteOpen) return;
       if (e.target === this.el) {
         uisfx.play('popover-close');
         store.patch({ paletteOpen: false });
       }
-    });
+    };
+    this.el.addEventListener('click', onBackdropClick);
+    this.listenerCleanups.push(() => this.el.removeEventListener('click', onBackdropClick));
 
-    this.input.addEventListener('input', () => {
+    const onInput = () => {
+      if (this.disposed) return;
       this.selectedIndex = 0;
       this.filterAndRender(this.input.value);
-    });
+    };
+    this.input.addEventListener('input', onInput);
+    this.listenerCleanups.push(() => this.input.removeEventListener('input', onInput));
 
-    this.input.addEventListener('keydown', (e) => {
+    const onInputKeyDown = (e: KeyboardEvent) => {
+      if (this.disposed || !store.get().paletteOpen) return;
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'ArrowDown') {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
         if (this.filtered.length === 0) return;
-        this.selectedIndex = (this.selectedIndex + 1) % this.filtered.length;
-        this.syncSelectedRow();
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
+        const rows = this.getRows();
+        const delta = e.key === 'ArrowDown' ? 1 : -1;
+        this.selectedIndex = this.stepSelection(this.selectedIndex, delta, rows);
+        this.syncSelectedRow(rows);
+      } else if (
+        (e.key === 'Home' || e.key === 'End') &&
+        !e.shiftKey &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey
+      ) {
         if (this.filtered.length === 0) return;
-        this.selectedIndex = (this.selectedIndex - 1 + this.filtered.length) % this.filtered.length;
-        this.syncSelectedRow();
+        e.preventDefault();
+        const rows = this.getRows();
+        this.selectedIndex = this.findEdgeEnabledIndex(e.key === 'Home' ? 'first' : 'last', rows);
+        this.syncSelectedRow(rows);
       } else if (e.key === 'Enter') {
         e.preventDefault();
+        if (e.repeat) return;
+        const rows = this.getRows();
+        if (this.selectedIndex < 0 || this.selectedIndex >= this.filtered.length) return;
+        if (this.isIndexDisabled(this.selectedIndex, rows)) return;
         const item = this.filtered[this.selectedIndex];
         if (item) {
           uisfx.play('select');
@@ -556,7 +654,9 @@ export class CommandPalette {
           this.runItem(item);
         }
       }
-    });
+    };
+    this.input.addEventListener('keydown', onInputKeyDown);
+    this.listenerCleanups.push(() => this.input.removeEventListener('keydown', onInputKeyDown));
   }
 
   private pushItem(
@@ -585,11 +685,13 @@ export class CommandPalette {
       run,
       explorerSafe,
       visible: ctx?.visible,
+      disabled: ctx?.disabled,
     });
   }
 
   /** Research items started from Explorer switch to Research first (as launchWorkflowStep does). */
   private runItem(item: PaletteItem): void {
+    if (this.disposed || item.disabled?.()) return;
     if (!item.explorerSafe && store.get().uiMode === 'explorer') {
       if (this.extraActions.onSetUiMode) this.extraActions.onSetUiMode('research');
       else store.setUiMode('research');
@@ -597,9 +699,16 @@ export class CommandPalette {
     item.run();
   }
 
+  private pendingWorkspaceActionRaf: number | null = null;
   private pendingWorkspaceActionTimer: ReturnType<typeof setTimeout> | null = null;
 
   private clearPendingWorkspaceAction(): void {
+    if (this.pendingWorkspaceActionRaf !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.pendingWorkspaceActionRaf);
+      }
+      this.pendingWorkspaceActionRaf = null;
+    }
     if (this.pendingWorkspaceActionTimer !== null) {
       clearTimeout(this.pendingWorkspaceActionTimer);
       this.pendingWorkspaceActionTimer = null;
@@ -658,6 +767,10 @@ export class CommandPalette {
     if (typeof document === 'undefined' || typeof document.querySelector !== 'function') return;
 
     const tryRun = (remaining: number) => {
+      if (this.disposed) {
+        this.pendingWorkspaceActionTimer = null;
+        return;
+      }
       const el = document.querySelector<T>(selector);
       if (el) {
         this.pendingWorkspaceActionTimer = null;
@@ -678,7 +791,16 @@ export class CommandPalette {
     if (!switched) {
       tryRun(0);
     } else if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => tryRun(maxAttempts));
+      let ranSync = false;
+      const rafId = requestAnimationFrame(() => {
+        ranSync = true;
+        this.pendingWorkspaceActionRaf = null;
+        if (this.disposed) return;
+        tryRun(maxAttempts);
+      });
+      if (!ranSync) {
+        this.pendingWorkspaceActionRaf = rafId;
+      }
     } else {
       tryRun(maxAttempts);
     }
@@ -709,6 +831,7 @@ export class CommandPalette {
   }
 
   private rebuildCatalogItems(): void {
+    if (this.disposed) return;
     const items: PaletteItem[] = [];
 
     this.pushItem(
@@ -2722,10 +2845,63 @@ export class CommandPalette {
   }
 
   refreshPresets(): void {
+    if (this.disposed) return;
     this.rebuildCatalogItems();
   }
 
+  private getRows(): HTMLButtonElement[] {
+    return Array.from(this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row'));
+  }
+
+  private isRowDisabled(row: HTMLButtonElement | undefined): boolean {
+    if (!row) return false;
+    return Boolean(row.disabled) || row.getAttribute('aria-disabled') === 'true';
+  }
+
+  private isIndexDisabled(idx: number, rows?: readonly HTMLButtonElement[]): boolean {
+    const item = this.filtered[idx];
+    if (!item) return true;
+    if (item.disabled?.()) return true;
+    return this.isRowDisabled(rows?.[idx]);
+  }
+
+  private findEnabledIndexFrom(
+    start: number,
+    delta: 1 | -1,
+    rows: readonly HTMLButtonElement[],
+  ): number {
+    const n = this.filtered.length;
+    if (n === 0) return -1;
+    for (let step = 0; step < n; step++) {
+      const idx = ((start + delta * step) % n + n) % n;
+      if (!this.isIndexDisabled(idx, rows)) return idx;
+    }
+    return -1;
+  }
+
+  private findEdgeEnabledIndex(
+    edge: 'first' | 'last',
+    rows: readonly HTMLButtonElement[],
+  ): number {
+    return edge === 'first'
+      ? this.findEnabledIndexFrom(0, 1, rows)
+      : this.findEnabledIndexFrom(this.filtered.length - 1, -1, rows);
+  }
+
+  private stepSelection(baseIdx: number, delta: 1 | -1, rows: readonly HTMLButtonElement[]): number {
+    const n = this.filtered.length;
+    if (n === 0) return -1;
+    const start =
+      baseIdx < 0 || baseIdx >= n
+        ? delta === 1
+          ? 0
+          : n - 1
+        : (baseIdx + delta + n) % n;
+    return this.findEnabledIndexFrom(start, delta, rows);
+  }
+
   private filterAndRender(query: string): void {
+    if (this.disposed) return;
     const q = query.trim().toLowerCase();
     const totalCatalog = CATALOG_OBJECTS.length + store.get().nativeSnapshots.length;
 
@@ -2767,16 +2943,22 @@ export class CommandPalette {
       this.filtered = top.sort((a, b) => groupRank.get(a.group)! - groupRank.get(b.group)!);
       this.metaEl.textContent = `${this.totalMatches} result${this.totalMatches === 1 ? '' : 's'}`;
     }
-    this.selectedIndex = Math.min(this.selectedIndex, Math.max(0, this.filtered.length - 1));
+    if (this.filtered.length === 0) {
+      this.selectedIndex = -1;
+    } else {
+      const clamped = Math.max(0, Math.min(this.selectedIndex, this.filtered.length - 1));
+      this.selectedIndex = this.isIndexDisabled(clamped)
+        ? this.findEdgeEnabledIndex('first', [])
+        : clamped;
+    }
 
     this.renderRows();
   }
 
-  private syncSelectedRow(): void {
-    const rows = this.resultsEl.querySelectorAll<HTMLButtonElement>('.palette-row');
+  private syncSelectedRow(rows: readonly HTMLButtonElement[] = this.getRows()): void {
     let activeId: string | null = null;
     rows.forEach((r, i) => {
-      const isSelected = i === this.selectedIndex;
+      const isSelected = i === this.selectedIndex && !this.isIndexDisabled(i, rows);
       r.classList.toggle('selected', isSelected);
       r.setAttribute('aria-selected', isSelected ? 'true' : 'false');
       if (isSelected) {
@@ -2815,24 +2997,36 @@ export class CommandPalette {
       row.type = 'button';
       row.id = `cgs-palette-opt-${idx}`;
       row.setAttribute('role', 'option');
-      row.setAttribute('aria-selected', idx === this.selectedIndex ? 'true' : 'false');
-      row.className = `palette-row${idx === this.selectedIndex ? ' selected' : ''}`;
+      const isDisabled = Boolean(item.disabled?.());
+      const isSelected = !isDisabled && idx === this.selectedIndex;
+      if (isDisabled) {
+        row.disabled = true;
+        row.setAttribute('aria-disabled', 'true');
+      }
+      row.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+      row.className = `palette-row${isSelected ? ' selected' : ''}`;
       row.innerHTML = `
         <span class="palette-row-title">${escapeHtml(item.title)}</span>
         <span class="palette-row-sub mono">${escapeHtml(item.subtitle)}</span>
       `;
       const syncHighlight = () => {
+        if (this.disposed || !store.get().paletteOpen || item.disabled?.() || this.isRowDisabled(row)) {
+          return;
+        }
         this.selectedIndex = idx;
         this.resultsEl.querySelectorAll('.palette-row').forEach((r, i) => {
-          const isSelected = i === idx;
-          r.classList.toggle('selected', isSelected);
-          r.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+          const active = i === idx;
+          r.classList.toggle('selected', active);
+          r.setAttribute('aria-selected', active ? 'true' : 'false');
         });
         this.input.setAttribute('aria-activedescendant', row.id);
       };
       row.addEventListener('mouseenter', syncHighlight);
       row.addEventListener('focus', syncHighlight);
       row.addEventListener('click', () => {
+        if (this.disposed || !store.get().paletteOpen || item.disabled?.() || this.isRowDisabled(row)) {
+          return;
+        }
         uisfx.play('select');
         store.patch({ paletteOpen: false });
         this.runItem(item);
@@ -2840,6 +3034,10 @@ export class CommandPalette {
       frag.appendChild(row);
     });
     this.resultsEl.appendChild(frag);
-    this.input.setAttribute('aria-activedescendant', `cgs-palette-opt-${this.selectedIndex}`);
+    if (this.selectedIndex >= 0 && this.selectedIndex < this.filtered.length) {
+      this.input.setAttribute('aria-activedescendant', `cgs-palette-opt-${this.selectedIndex}`);
+    } else {
+      this.input.removeAttribute('aria-activedescendant');
+    }
   }
 }
