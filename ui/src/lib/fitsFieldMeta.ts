@@ -23,29 +23,31 @@ export interface Map2DFieldMeta {
   signed?: boolean;
 }
 
-export const MAP_2D_FIELDS: readonly Map2DFieldMeta[] = [
-  { id: 'nH', label: 'Gas Surface Density', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'HI', label: 'H I Column', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'OVI', label: 'O VI Column', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'MgII', label: 'Mg II Column', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'CIV', label: 'C IV Column', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'OVII', label: 'O VII (X-Ray)', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'OVIII', label: 'O VIII (X-Ray)', unit: 'log₁₀(cm⁻²)', extensive: true },
-  { id: 'T', label: 'Temperature', unit: 'log₁₀(K)', extensive: false },
-  { id: 'Z', label: 'Metallicity', unit: 'log₁₀(Z/Z☉)', extensive: false },
-  { id: 'Pth', label: 'Thermal Pressure', unit: 'log₁₀(K cm⁻³)', extensive: false },
-  { id: 'K', label: 'Gas Entropy', unit: 'log₁₀(keV cm²)', extensive: false },
-  { id: 'vel_los', label: 'Velocity LOS', unit: 'km/s', extensive: false, signed: true },
-  { id: 'velsigma_los', label: 'LOS Dispersion', unit: 'km/s', extensive: false },
-] as const;
+export const MAP_2D_FIELDS: readonly Map2DFieldMeta[] = Object.freeze([
+  Object.freeze({ id: 'nH', label: 'Gas Surface Density', unit: 'log₁₀(cm⁻²)', extensive: true }),
+  Object.freeze({ id: 'HI', label: 'H I Column', unit: 'log₁₀(cm⁻²)', extensive: true }),
+  Object.freeze({ id: 'OVI', label: 'O VI Column', unit: 'log₁₀(cm⁻²)', extensive: true }),
+  Object.freeze({ id: 'MgII', label: 'Mg II Column', unit: 'log₁₀(cm⁻²)', extensive: true }),
+  Object.freeze({ id: 'CIV', label: 'C IV Column', unit: 'log₁₀(cm⁻²)', extensive: true }),
+  Object.freeze({ id: 'OVII', label: 'O VII (X-Ray)', unit: 'log₁₀(cm⁻²)', extensive: true }),
+  Object.freeze({ id: 'OVIII', label: 'O VIII (X-Ray)', unit: 'log₁₀(cm⁻²)', extensive: true }),
+  Object.freeze({ id: 'T', label: 'Temperature', unit: 'log₁₀(K)', extensive: false }),
+  Object.freeze({ id: 'Z', label: 'Metallicity', unit: 'log₁₀(Z/Z☉)', extensive: false }),
+  Object.freeze({ id: 'Pth', label: 'Thermal Pressure', unit: 'log₁₀(K cm⁻³)', extensive: false }),
+  Object.freeze({ id: 'K', label: 'Gas Entropy', unit: 'log₁₀(keV cm²)', extensive: false }),
+  Object.freeze({ id: 'vel_los', label: 'Velocity LOS', unit: 'km/s', extensive: false, signed: true }),
+  Object.freeze({ id: 'velsigma_los', label: 'LOS Dispersion', unit: 'km/s', extensive: false }),
+] as const);
 
 export const MAP_2D_FIELD_BY_ID: Readonly<Record<Map2DFieldId, Map2DFieldMeta>> =
-  MAP_2D_FIELDS.reduce(
-    (acc, item) => {
-      acc[item.id] = item;
-      return acc;
-    },
-    {} as Record<Map2DFieldId, Map2DFieldMeta>,
+  Object.freeze(
+    MAP_2D_FIELDS.reduce(
+      (acc, item) => {
+        acc[item.id] = item;
+        return acc;
+      },
+      Object.create(null) as Record<Map2DFieldId, Map2DFieldMeta>,
+    ),
   );
 
 /** Map a 3D View `FieldId` to the same 2D field, or null when 2D Maps has no map of that quantity (never a proxy). */

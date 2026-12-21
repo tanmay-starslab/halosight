@@ -110,6 +110,9 @@ const DS9_HEADER_VERSION_RE = /^#\s*Region file format:\s*DS9(?:\s+version\s+([0
 const SAFE_COLOR_RE = /^[a-zA-Z0-9#_-]{1,32}$/;
 const SAFE_POINT_SHAPE_RE = /^[a-zA-Z0-9_-]{1,24}$/;
 const SHAPE_CALL_RE = /^([+-])?\s*([a-zA-Z]+)\s*\(([^()]*)\)$/;
+const STRICT_FINITE_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+const UNSIGNED_DECIMAL_RE = /^\d+(?:\.\d+)?$/;
+const FORBIDDEN_META_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 const FRAME_ALIASES: Record<string, Ds9RegionFrame> = {
   image: 'image',
@@ -119,6 +122,14 @@ const FRAME_ALIASES: Record<string, Ds9RegionFrame> = {
   icrs: 'icrs',
 };
 
+function parseStrictFiniteNumber(raw: string): number | null {
+  const s = raw.trim();
+  if (!STRICT_FINITE_NUMBER_RE.test(s)) return null;
+  const v = Number(s);
+  if (!Number.isFinite(v)) return null;
+  return v === 0 ? 0 : v;
+}
+
 function isSkyFrame(frame: Ds9RegionFrame): boolean {
   return frame === 'fk5' || frame === 'icrs';
 }
@@ -126,28 +137,33 @@ function isSkyFrame(frame: Ds9RegionFrame): boolean {
 function parseRaDeg(raw: string): number | null {
   const s = raw.trim();
   if (!s) return null;
-  if (/^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s)) {
+  if (STRICT_FINITE_NUMBER_RE.test(s)) {
     const deg = Number(s);
-    return Number.isFinite(deg) ? deg : null;
+    if (!Number.isFinite(deg) || deg < -360 || deg > 360) return null;
+    return deg === 0 ? 0 : deg;
   }
   const hasHms = /[hH]/.test(s) || s.includes(':');
   if (!hasHms) return null;
   const cleaned = s.replace(/[hHmMsS]/g, ':').replace(/:+$/, '');
   const parts = cleaned.split(':').map((p) => p.trim());
-  if (parts.length < 2 || parts.length > 3 || parts.some((p) => p.length === 0)) return null;
+  if (parts.length < 2 || parts.length > 3 || parts.some((p) => !UNSIGNED_DECIMAL_RE.test(p))) {
+    return null;
+  }
   const nums = parts.map((p) => Number(p));
   if (nums.some((n) => !Number.isFinite(n))) return null;
   const [h, m, sec = 0] = nums;
   if (h < 0 || h >= 24 || m < 0 || m >= 60 || sec < 0 || sec >= 60) return null;
-  return (h + m / 60 + sec / 3600) * 15;
+  const deg = (h + m / 60 + sec / 3600) * 15;
+  return Number.isFinite(deg) ? deg : null;
 }
 
 function parseDecDeg(raw: string): number | null {
   const s = raw.trim();
   if (!s) return null;
-  if (/^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(s)) {
+  if (STRICT_FINITE_NUMBER_RE.test(s)) {
     const deg = Number(s);
-    return Number.isFinite(deg) && deg >= -90 && deg <= 90 ? deg : null;
+    if (!Number.isFinite(deg) || deg < -90 || deg > 90) return null;
+    return deg === 0 ? 0 : deg;
   }
   const sign = s.startsWith('-') ? -1 : 1;
   const unsigned = s.replace(/^[+-]/, '');
@@ -155,13 +171,16 @@ function parseDecDeg(raw: string): number | null {
   if (!hasDms) return null;
   const cleaned = unsigned.replace(/[dDmMsS'"]/g, ':').replace(/:+$/, '');
   const parts = cleaned.split(':').map((p) => p.trim());
-  if (parts.length < 2 || parts.length > 3 || parts.some((p) => p.length === 0)) return null;
+  if (parts.length < 2 || parts.length > 3 || parts.some((p) => !UNSIGNED_DECIMAL_RE.test(p))) {
+    return null;
+  }
   const nums = parts.map((p) => Number(p));
   if (nums.some((n) => !Number.isFinite(n))) return null;
   const [d, m, sec = 0] = nums;
   if (d < 0 || m < 0 || m >= 60 || sec < 0 || sec >= 60) return null;
   const val = sign * (d + m / 60 + sec / 3600);
-  return val >= -90 && val <= 90 ? val : null;
+  if (!Number.isFinite(val) || val < -90 || val > 90) return null;
+  return val === 0 ? 0 : val;
 }
 
 function parseCoordPair(
@@ -174,9 +193,9 @@ function parseCoordPair(
     const dec = parseDecDeg(yRaw);
     return ra !== null && dec !== null ? [ra, dec] : null;
   }
-  const x = Number(xRaw.trim());
-  const y = Number(yRaw.trim());
-  return Number.isFinite(x) && Number.isFinite(y) ? [x, y] : null;
+  const x = parseStrictFiniteNumber(xRaw);
+  const y = parseStrictFiniteNumber(yRaw);
+  return x !== null && y !== null ? [x, y] : null;
 }
 
 function parseLengthToken(
@@ -186,32 +205,32 @@ function parseLengthToken(
   const s = raw.trim();
   if (!s) return null;
   if (s.endsWith('"')) {
-    const v = Number(s.slice(0, -1));
-    return Number.isFinite(v) ? { value: v, unit: 'arcsec' } : null;
+    const v = parseStrictFiniteNumber(s.slice(0, -1));
+    return v !== null ? { value: v, unit: 'arcsec' } : null;
   }
   if (s.endsWith("'")) {
-    const v = Number(s.slice(0, -1));
-    return Number.isFinite(v) ? { value: v, unit: 'arcmin' } : null;
+    const v = parseStrictFiniteNumber(s.slice(0, -1));
+    return v !== null ? { value: v, unit: 'arcmin' } : null;
   }
   if (s.endsWith('d') || s.endsWith('D')) {
-    const v = Number(s.slice(0, -1));
-    return Number.isFinite(v) ? { value: v, unit: 'deg' } : null;
+    const v = parseStrictFiniteNumber(s.slice(0, -1));
+    return v !== null ? { value: v, unit: 'deg' } : null;
   }
   if (s.endsWith('p') || s.endsWith('P') || s.endsWith('i') || s.endsWith('I')) {
-    const v = Number(s.slice(0, -1));
-    return Number.isFinite(v) ? { value: v, unit: 'px' } : null;
+    const v = parseStrictFiniteNumber(s.slice(0, -1));
+    return v !== null ? { value: v, unit: 'px' } : null;
   }
-  const v = Number(s);
-  if (!Number.isFinite(v)) return null;
+  const v = parseStrictFiniteNumber(s);
+  if (v === null) return null;
   return { value: v, unit: isSkyFrame(frame) ? 'deg' : 'px' };
 }
 
 function parseAngleToken(raw: string | undefined): number | null {
   if (raw === undefined) return 0;
-  const s = raw.trim().replace(/[dD°]$/, '');
-  if (!s) return 0;
-  const v = Number(s);
-  return Number.isFinite(v) ? v : null;
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const s = trimmed.replace(/[dD°]$/, '');
+  return parseStrictFiniteNumber(s);
 }
 
 function parseKeyValueMeta(meta: string): Record<string, string> {
@@ -257,7 +276,9 @@ function parseKeyValueMeta(meta: string): Record<string, string> {
       while (i < len && !/\s/.test(meta[i])) i++;
       value = meta.slice(valStart, i);
     }
-    result[key] = value;
+    if (!FORBIDDEN_META_KEYS.has(key)) {
+      result[key] = value;
+    }
   }
   return result;
 }
@@ -297,8 +318,8 @@ function buildAttributes(
     attrs.text = metaMap.text;
   }
   if (metaMap.width !== undefined) {
-    const w = Number(metaMap.width);
-    if (Number.isFinite(w) && w > 0) {
+    const w = parseStrictFiniteNumber(metaMap.width);
+    if (w !== null && w > 0) {
       attrs.lineWidth = w;
     }
   }
@@ -319,17 +340,22 @@ export function parseDs9RegionFile(
   input: string,
   opts: Ds9ParseOptions = {},
 ): Ds9RegionFileResult {
-  const maxLines = Math.max(
-    1,
-    Math.min(HARD_MAX_DS9_LINES, Math.floor(opts.maxLines ?? DEFAULT_MAX_DS9_LINES)),
-  );
-  const maxRegions = Math.max(
-    1,
-    Math.min(HARD_MAX_DS9_REGIONS, Math.floor(opts.maxRegions ?? DEFAULT_MAX_DS9_REGIONS)),
-  );
+  const maxLines =
+    typeof opts.maxLines === 'number' && Number.isFinite(opts.maxLines)
+      ? Math.max(1, Math.min(HARD_MAX_DS9_LINES, Math.floor(opts.maxLines)))
+      : DEFAULT_MAX_DS9_LINES;
+  const maxRegions =
+    typeof opts.maxRegions === 'number' && Number.isFinite(opts.maxRegions)
+      ? Math.max(1, Math.min(HARD_MAX_DS9_REGIONS, Math.floor(opts.maxRegions)))
+      : DEFAULT_MAX_DS9_REGIONS;
 
   let version = '4.1';
-  let frame: Ds9RegionFrame = opts.defaultFrame ?? 'image';
+  const rawDefaultFrame = opts.defaultFrame;
+  let frame: Ds9RegionFrame =
+    typeof rawDefaultFrame === 'string' &&
+    Object.prototype.hasOwnProperty.call(FRAME_ALIASES, rawDefaultFrame)
+      ? FRAME_ALIASES[rawDefaultFrame]
+      : 'image';
   const globalAttributes: Record<string, string> = {};
   const regions: Ds9RegionItem[] = [];
   const warnings: string[] = [];
@@ -404,10 +430,12 @@ export function parseDs9RegionFile(
 
       const exclude = match[1] === '-';
       const shape = match[2].toLowerCase();
-      const args = match[3]
-        .split(',')
-        .map((a) => a.trim())
-        .filter((a) => a.length > 0);
+      const args = match[3].split(',').map((a) => a.trim());
+      if (args.some((a) => a.length === 0)) {
+        skippedLines++;
+        warnings.push(`Line ${lineIdx + 1}: empty argument in DS9 shape "${shape}"`);
+        continue;
+      }
       const attrs = buildAttributes(metaMap, frame, exclude);
 
       if (shape === 'circle' && args.length >= 3) {
@@ -599,9 +627,16 @@ export function serializeDs9RegionFile(
   regions: ReadonlyArray<Ds9RegionItem>,
   opts: Ds9SerializeOptions = {},
 ): string {
-  const frame: Ds9RegionFrame = opts.frame ?? 'image';
+  const rawFrame = opts.frame;
+  const frame: Ds9RegionFrame =
+    typeof rawFrame === 'string' && Object.prototype.hasOwnProperty.call(FRAME_ALIASES, rawFrame)
+      ? FRAME_ALIASES[rawFrame]
+      : 'image';
   const defaultColor = opts.color && SAFE_COLOR_RE.test(opts.color) ? opts.color : 'green';
-  const precision = Math.max(0, Math.min(8, Math.floor(opts.precision ?? 4)));
+  const precision =
+    typeof opts.precision === 'number' && Number.isFinite(opts.precision)
+      ? Math.max(0, Math.min(8, Math.floor(opts.precision)))
+      : 4;
   const includeGlobal = opts.includeGlobal !== false;
 
   const lines: string[] = ['# Region file format: DS9 version 4.1'];
@@ -617,34 +652,82 @@ export function serializeDs9RegionFile(
     const meta = formatMeta(reg, defaultColor);
 
     if (reg.shape === 'circle') {
+      if (!Number.isFinite(reg.x) || !Number.isFinite(reg.y) || !Number.isFinite(reg.radius) || reg.radius <= 0) {
+        continue;
+      }
       lines.push(
         `${prefix}circle(${fmtNum(reg.x, precision)},${fmtNum(reg.y, precision)},${fmtLength(reg.radius, reg.unit, frame, precision)})${meta}`,
       );
     } else if (reg.shape === 'ellipse') {
+      if (
+        !Number.isFinite(reg.x) ||
+        !Number.isFinite(reg.y) ||
+        !Number.isFinite(reg.rx) ||
+        !Number.isFinite(reg.ry) ||
+        !Number.isFinite(reg.angleDeg) ||
+        reg.rx <= 0 ||
+        reg.ry <= 0
+      ) {
+        continue;
+      }
       lines.push(
         `${prefix}ellipse(${fmtNum(reg.x, precision)},${fmtNum(reg.y, precision)},${fmtLength(reg.rx, reg.unit, frame, precision)},${fmtLength(reg.ry, reg.unit, frame, precision)},${fmtNum(reg.angleDeg, 2)})${meta}`,
       );
     } else if (reg.shape === 'box') {
+      if (
+        !Number.isFinite(reg.x) ||
+        !Number.isFinite(reg.y) ||
+        !Number.isFinite(reg.width) ||
+        !Number.isFinite(reg.height) ||
+        !Number.isFinite(reg.angleDeg) ||
+        reg.width <= 0 ||
+        reg.height <= 0
+      ) {
+        continue;
+      }
       lines.push(
         `${prefix}box(${fmtNum(reg.x, precision)},${fmtNum(reg.y, precision)},${fmtLength(reg.width, reg.unit, frame, precision)},${fmtLength(reg.height, reg.unit, frame, precision)},${fmtNum(reg.angleDeg, 2)})${meta}`,
       );
     } else if (reg.shape === 'annulus') {
+      if (
+        !Number.isFinite(reg.x) ||
+        !Number.isFinite(reg.y) ||
+        !Number.isFinite(reg.rInner) ||
+        !Number.isFinite(reg.rOuter) ||
+        reg.rInner < 0 ||
+        reg.rOuter <= reg.rInner
+      ) {
+        continue;
+      }
       lines.push(
         `${prefix}annulus(${fmtNum(reg.x, precision)},${fmtNum(reg.y, precision)},${fmtLength(reg.rInner, reg.unit, frame, precision)},${fmtLength(reg.rOuter, reg.unit, frame, precision)})${meta}`,
       );
     } else if (reg.shape === 'point') {
+      if (!Number.isFinite(reg.x) || !Number.isFinite(reg.y)) continue;
       lines.push(
         `${prefix}point(${fmtNum(reg.x, precision)},${fmtNum(reg.y, precision)})${meta}`,
       );
     } else if (reg.shape === 'line') {
+      if (
+        !Number.isFinite(reg.x1) ||
+        !Number.isFinite(reg.y1) ||
+        !Number.isFinite(reg.x2) ||
+        !Number.isFinite(reg.y2)
+      ) {
+        continue;
+      }
       lines.push(
         `${prefix}line(${fmtNum(reg.x1, precision)},${fmtNum(reg.y1, precision)},${fmtNum(reg.x2, precision)},${fmtNum(reg.y2, precision)})${meta}`,
       );
     } else if (reg.shape === 'text') {
+      if (!Number.isFinite(reg.x) || !Number.isFinite(reg.y)) continue;
       lines.push(
         `${prefix}text(${fmtNum(reg.x, precision)},${fmtNum(reg.y, precision)})${meta}`,
       );
     } else if (reg.shape === 'polygon' && reg.vertices.length >= 3) {
+      if (reg.vertices.some(([vx, vy]) => !Number.isFinite(vx) || !Number.isFinite(vy))) {
+        continue;
+      }
       const coords = reg.vertices
         .map(([vx, vy]) => `${fmtNum(vx, precision)},${fmtNum(vy, precision)}`)
         .join(',');
@@ -686,7 +769,7 @@ export class FrameBlinkController {
 
   constructor(opts: FrameBlinkOptions) {
     this.intervalMs = FrameBlinkController.clampInterval(opts.intervalMs ?? 800);
-    this.frameCount = Math.max(2, Math.floor(opts.frameCount ?? 2));
+    this.frameCount = FrameBlinkController.clampFrameCount(opts.frameCount ?? 2);
     this.onStep = opts.onStep;
     this.timers = opts.timers ?? {
       setInterval: (cb, ms) => globalThis.setInterval(cb, ms),
@@ -697,6 +780,11 @@ export class FrameBlinkController {
   private static clampInterval(ms: number): number {
     if (!Number.isFinite(ms)) return 800;
     return Math.max(150, Math.min(10000, Math.round(ms)));
+  }
+
+  private static clampFrameCount(count: number): number {
+    if (!Number.isFinite(count)) return 2;
+    return Math.max(2, Math.floor(count));
   }
 
   isActive(): boolean {
@@ -763,7 +851,7 @@ export class FrameBlinkController {
   }
 
   setFrameCount(count: number): void {
-    this.frameCount = Math.max(2, Math.floor(count));
+    this.frameCount = FrameBlinkController.clampFrameCount(count);
     if (this.frameIndex >= this.frameCount) {
       this.frameIndex = 0;
     }
