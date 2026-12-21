@@ -59,10 +59,10 @@ class TestThirdPartyLicenses(unittest.TestCase):
 
         ofl_files = sorted(
             p.relative_to(ROOT).as_posix()
-            for p in (ROOT / "portals").rglob("OFL.txt")
+            for p in ROOT.rglob("OFL.txt")
             if p.is_file()
         )
-        self.assertGreater(len(ofl_files), 0, "Expected at least one portals/**/OFL.txt file")
+        self.assertGreater(len(ofl_files), 0, "Expected at least one OFL.txt file")
 
         for rel_path in [*vendor_licenses, *music_licenses, *ofl_files]:
             full_path = ROOT / rel_path

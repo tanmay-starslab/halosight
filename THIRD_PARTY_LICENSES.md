@@ -13,7 +13,7 @@ The third-party software packages, fonts, and bundled tools redistributed or inc
 - **License file:** [portals/learn/how-a-spectrum-is-made/vendor/three/LICENSE](portals/learn/how-a-spectrum-is-made/vendor/three/LICENSE)
 - **Upstream:** <https://github.com/mrdoob/three.js>
 - **License:** MIT License (`Copyright © 2010-2024 three.js authors`, `SPDX-License-Identifier: MIT`)
-- **Note on non-vendored portal importmaps:** `portals/{cgm,icm,igm,ism}/index.html` and `portals/local3d/index.html` load `three@0.169.0` via a `cdn.jsdelivr.net` importmap pinned with `sha384` Subresource Integrity hashes (not vendored in `vendor/`).
+- **Note on non-vendored portal importmaps:** `portals/{cgm,icm,igm,ism}/index.html`, `portals/local3d/index.html`, and `portals/unified3d/index.html` load `three@0.169.0` via a `cdn.jsdelivr.net` importmap pinned with `sha384` Subresource Integrity hashes (not vendored in `vendor/`).
 
 ### 1.2 KaTeX (`0.16.47`)
 - **Files:** [`katex.css`](portals/learn/how-a-spectrum-is-made/vendor/katex/katex.css) (subset trimmed to the 5 bundled `.woff2` faces under `portals/learn/how-a-spectrum-is-made/vendor/katex/fonts/`: `KaTeX_Caligraphic-Regular.woff2`, `KaTeX_Main-Regular.woff2`, `KaTeX_Math-Italic.woff2`, `KaTeX_Size1-Regular.woff2`, `KaTeX_Size3-Regular.woff2`)
@@ -39,22 +39,26 @@ The third-party software packages, fonts, and bundled tools redistributed or inc
 
 ## 2. Self-Hosted Fonts, Vector Glyphs & Zero-Google-Fonts CSP Privacy Note
 
-All portal webfont subsets are self-hosted locally with zero external CDN requests under the **SIL Open Font License, Version 1.1** (`OFL.txt` bundled beside each font set):
+All portal and desktop/web UI webfont subsets are self-hosted locally with zero external CDN requests under the **SIL Open Font License, Version 1.1** (`OFL.txt` bundled beside each font set):
 
-1. **Space Grotesk** & **JetBrains Mono** (`portals/{cgm,icm,igm,ism}/fonts/{space-grotesk-*,jetbrains-mono-*}.woff2`; fetched 2026-11-11 from `fonts.gstatic.com` as unmodified Google Fonts variable-weight `.woff2` subsets — see [`portals/cgm/fonts/README.md`](portals/cgm/fonts/README.md)):
+1. **Plus Jakarta Sans** & **JetBrains Mono** (desktop/web UI: `ui/src/assets/fonts/{plus-jakarta-sans-*,jetbrains-mono-*}.woff2`, imported by [`ui/src/styles/fonts.css`](ui/src/styles/fonts.css) into `ui/dist/`):
+   - `Copyright 2020 The Plus Jakarta Sans Project Authors` (<https://github.com/tokotype/PlusJakartaSans>)
+   - `Copyright 2020 The JetBrains Mono Project Authors` (<https://github.com/JetBrains/JetBrainsMono>)
+   - License file (SIL OFL 1.1): [ui/src/assets/fonts/OFL.txt](ui/src/assets/fonts/OFL.txt)
+2. **Space Grotesk** & **JetBrains Mono** (portals: `portals/{cgm,icm,igm,ism}/fonts/{space-grotesk-*,jetbrains-mono-*}.woff2`; fetched 2026-11-11 from `fonts.gstatic.com` as unmodified Google Fonts variable-weight `.woff2` subsets — see [`portals/cgm/fonts/README.md`](portals/cgm/fonts/README.md)):
    - `Copyright 2020 The Space Grotesk Project Authors` (<https://github.com/floriankarsten/space-grotesk>)
    - `Copyright 2020 The JetBrains Mono Project Authors` (<https://github.com/JetBrains/JetBrainsMono>)
    - License files (SIL OFL 1.1): [portals/cgm/fonts/OFL.txt](portals/cgm/fonts/OFL.txt), [portals/icm/fonts/OFL.txt](portals/icm/fonts/OFL.txt), [portals/igm/fonts/OFL.txt](portals/igm/fonts/OFL.txt), [portals/ism/fonts/OFL.txt](portals/ism/fonts/OFL.txt)
-2. **Newsreader** (`portals/{cgm,icm,igm,ism}/fonts/newsreader/newsreader-display-latin*.woff2`; static display instances built with `fontTools` 4.68 from `@fontsource-variable/newsreader` 5.3.0 per OFL §1 — see [`portals/cgm/fonts/newsreader/README.md`](portals/cgm/fonts/newsreader/README.md)):
+3. **Newsreader** (`portals/{cgm,icm,igm,ism}/fonts/newsreader/newsreader-display-latin*.woff2`; static display instances built with `fontTools` 4.68 from `@fontsource-variable/newsreader` 5.3.0 per OFL §1 — see [`portals/cgm/fonts/newsreader/README.md`](portals/cgm/fonts/newsreader/README.md)):
    - `Copyright 2020 The Newsreader Project Authors` (<http://github.com/productiontype/Newsreader>)
    - License files (SIL OFL 1.1): [portals/cgm/fonts/newsreader/OFL.txt](portals/cgm/fonts/newsreader/OFL.txt), [portals/icm/fonts/newsreader/OFL.txt](portals/icm/fonts/newsreader/OFL.txt), [portals/igm/fonts/newsreader/OFL.txt](portals/igm/fonts/newsreader/OFL.txt), [portals/ism/fonts/newsreader/OFL.txt](portals/ism/fonts/newsreader/OFL.txt)
-3. **Computer Modern Vector Glyph Outlines** ([`portals/shared/js/cm_font.js`](portals/shared/js/cm_font.js)):
-   - Vector glyph outlines (`cmr10`, `cmmi10`, `cmsy10`, `cmex10`) extracted from Matplotlib's `mpl-data/fonts/ttf/cm*.ttf` for offline PDF/SVG/Canvas figure rendering.
+4. **Computer Modern Vector Glyph Outlines** ([`portals/shared/js/cm_font.js`](portals/shared/js/cm_font.js)):
+   - Vector glyph outlines (`cmr10`, `cmmi10`, `cmsy10`, `cmex10`) extracted from Matplotlib's `mpl-data/fonts/ttf/cm*.ttf` for offline PDF/SVG/Canvas figure rendering. No separate font license file is bundled in-repo for these extracted glyph outlines.
 
 ### CSP & Zero-Google-Fonts Privacy Note
 - Neither the desktop/web UI ([`ui/index.html`](ui/index.html)) nor the Tauri desktop shell ([`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json)) loads fonts from `fonts.googleapis.com` or `fonts.gstatic.com`.
 - Both [`ui/index.html`](ui/index.html) (`<meta http-equiv="Content-Security-Policy">`) and [`src-tauri/tauri.conf.json`](src-tauri/tauri.conf.json) (`app.security.csp`) enforce `default-src 'self' tauri:` and `font-src 'self' data: http://127.0.0.1:*`.
-- [`crates/cgs-server/src/lib.rs`](crates/cgs-server/src/lib.rs) and [`crates/cgs-server/src/routes_hosted.rs`](crates/cgs-server/src/routes_hosted.rs) serve bundled `.woff2` fonts locally from `/portals/fonts/*`, attach `Referrer-Policy: no-referrer` on auth redirects, and [`crates/cgs-server/src/ai_workspace.rs`](crates/cgs-server/src/ai_workspace.rs) sets `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'` on its OAuth callback page.
+- [`crates/cgs-server/src/routes_hosted.rs`](crates/cgs-server/src/routes_hosted.rs) serves bundled `.woff2` fonts locally from `/portals/fonts/*` and sets `referrer-policy: same-origin` on portal HTML responses, [`crates/cgs-server/src/lib.rs`](crates/cgs-server/src/lib.rs) skips compression for `font/woff2` / `font/woff` and attaches `Referrer-Policy: no-referrer` on auth redirects, and [`crates/cgs-server/src/ai_workspace.rs`](crates/cgs-server/src/ai_workspace.rs) sets `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'` on its OAuth callback page.
 
 ---
 
@@ -112,7 +116,7 @@ Exact crate versions, registries, and checksums are recorded in the workspace lo
 - **Workspace ([`Cargo.toml`](Cargo.toml), [`Cargo.lock`](Cargo.lock)):** 294 packages (3 local workspace crates: `cgs-core`, `cgs-server`, `cgs-cli`, plus 291 external crates.io crates).
 - **Tauri Desktop Shell ([`src-tauri/Cargo.toml`](src-tauri/Cargo.toml), [`src-tauri/Cargo.lock`](src-tauri/Cargo.lock)):** 572 packages (`halosight-desktop`, local path crates `cgs-core` and `cgs-server`, plus 569 external crates.io crates).
 - **License expressions verified in lockfiles:**
-  - **Permissive:** `MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `0BSD`, `Unlicense`, `BSL-1.0`, `CC0-1.0`, `MIT-0`, `Unicode-3.0` (`icu_*`, `litemap`, `tinystr`, `writeable`, `yoke`, `zerofrom`, `zerotrie`, `zerovec`), and `CDLA-Permissive-2.0` (`webpki-roots`, `webpki-root-certs`).
+  - **Permissive:** `MIT`, `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `0BSD`, `Unlicense`, `BSL-1.0`, `CC0-1.0`, `MIT-0`, `Unicode-3.0` (`icu_*`, `litemap`, `potential_utf`, `tinystr`, `unicode-ident`, `writeable`, `yoke`, `yoke-derive`, `zerofrom`, `zerofrom-derive`, `zerotrie`, `zerovec`, `zerovec-derive`), and `CDLA-Permissive-2.0` (`webpki-roots`, `webpki-root-certs`).
   - **Weak-copyleft / disjunctive:** `MPL-2.0` in `src-tauri` desktop dependencies (`cssparser`, `cssparser-macros`, `dtoa-short`, `option-ext`, `selectors`), and `LGPL-2.1-or-later` only as a disjunctive option in `r-efi` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`, where `MIT` / `Apache-2.0` applies).
 
 ---
@@ -131,7 +135,8 @@ Exact crate versions, registries, and checksums are recorded in the workspace lo
 - **Container Runtime Python Packages ([`Dockerfile`](Dockerfile), [`packaging/halosight.def`](packaging/halosight.def)):**
   - Debian Bookworm slim base packages (`ca-certificates`, `curl`, `python3`, `python3-venv`) and pinned scientific Python wheels: `numpy==2.4.6`, `h5py==3.16.0`, `scipy==1.17.1`, and `yt==4.4.4` (all BSD-3-Clause).
 - **Optional Browser-Loaded Features (not bundled in this repository):**
-  - WebLLM (`@mlc-ai/web-llm`, Apache-2.0) / Qwen2.5-1.5B-Instruct weights (Apache-2.0) via `cdn.jsdelivr.net` and MediaPipe Face Landmarker / Gesture Recognizer (Apache-2.0), loaded only when explicitly activated by the user.
+  - WebLLM (`@mlc-ai/web-llm`, Apache-2.0) ES module via `cdn.jsdelivr.net` (SRI-verified in [`portals/shared/js/chat.js`](portals/shared/js/chat.js)), `Qwen2.5-1.5B-Instruct` weights (Apache-2.0) via `huggingface.co`, and the MLC WebGPU WASM model library via `raw.githubusercontent.com`, loaded only when explicitly activated by the user.
+  - MediaPipe Face Landmarker / Gesture Recognizer (Apache-2.0), loaded only when explicitly activated by the user (and proxied on demand by [`crates/cgs-server/src/routes_hosted.rs`](crates/cgs-server/src/routes_hosted.rs) from `https://galaxies.tanmaysingh.uk/vendor/mediapipe` when not locally cached).
 
 ---
 
@@ -175,6 +180,6 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### SIL Open Font License, Version 1.1 (Space Grotesk, JetBrains Mono, Newsreader)
+### SIL Open Font License, Version 1.1 (Plus Jakarta Sans, Space Grotesk, JetBrains Mono, Newsreader)
 
-The full SIL Open Font License 1.1 text and per-font copyright lines are bundled with the font files in [portals/cgm/fonts/OFL.txt](portals/cgm/fonts/OFL.txt) and [portals/cgm/fonts/newsreader/OFL.txt](portals/cgm/fonts/newsreader/OFL.txt) (and mirrored under `portals/{icm,igm,ism}/fonts/`, also available at <https://scripts.sil.org/OFL>).
+The full SIL Open Font License 1.1 text and per-font copyright lines are bundled with the font files in [ui/src/assets/fonts/OFL.txt](ui/src/assets/fonts/OFL.txt), [portals/cgm/fonts/OFL.txt](portals/cgm/fonts/OFL.txt), and [portals/cgm/fonts/newsreader/OFL.txt](portals/cgm/fonts/newsreader/OFL.txt) (and mirrored under `portals/{icm,igm,ism}/fonts/`, also available at <https://scripts.sil.org/OFL>).
