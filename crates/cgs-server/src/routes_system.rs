@@ -611,9 +611,9 @@ fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
                 {
                     continue;
                 }
-                files += 1;
+                files = files.saturating_add(1);
                 if let Ok(meta) = entry.metadata() {
-                    bytes += meta.len();
+                    bytes = bytes.saturating_add(meta.len());
                 }
             }
         }
@@ -728,11 +728,11 @@ pub fn clear_cache_dir_safely(cache_root: &std::path::Path) -> CacheClearRespons
     }
 }
 
-pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearResponse> {
+pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Response {
     let cache = std::sync::Arc::clone(&state.cache);
     let derived_cache = std::sync::Arc::clone(&state.derived_cache);
     let snap_cache = state.snap_cache.clone();
-    let (cleared_files, freed_bytes) = tokio::task::spawn_blocking(move || {
+    let (cleared_files, freed_bytes) = match tokio::task::spawn_blocking(move || {
         let (own_files, own_bytes) = cache.clear_unpinned_owned();
         let (der_files, der_bytes) = derived_cache.clear_with_stats().unwrap_or((0, 0));
         let (snap_files, snap_bytes) = snap_cache
@@ -749,16 +749,31 @@ pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<C
         )
     })
     .await
-    .unwrap_or((0, 0));
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("Cache clear worker failed: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
     state.invalidate_stats_cache();
     state.invalidate_status_probe_caches();
     if let Ok(mut guard) = state.telemetry_cache.write() {
         *guard = None;
     }
-    Json(CacheClearResponse {
-        cleared_files,
-        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
-    })
+    (
+        StatusCode::OK,
+        Json(CacheClearResponse {
+            cleared_files,
+            freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
+        }),
+    )
+        .into_response()
 }
 
 #[derive(Debug, Deserialize)]
@@ -788,13 +803,13 @@ pub(crate) fn enforce_cache_quota_safely(
 pub(crate) async fn cache_quota_handler(
     State(state): State<AppState>,
     Json(req): Json<CacheQuotaRequest>,
-) -> Json<CacheQuotaResponse> {
+) -> Response {
     let quota_mb = req.quota_mb.clamp(256, 4096);
     let max_bytes = quota_mb.saturating_mul(1024 * 1024);
     let cache = std::sync::Arc::clone(&state.cache);
     let derived_cache = std::sync::Arc::clone(&state.derived_cache);
     let snap_cache = state.snap_cache.clone();
-    let (evicted_files, freed_bytes, remaining_bytes) = tokio::task::spawn_blocking(move || {
+    let (evicted_files, freed_bytes, remaining_bytes) = match tokio::task::spawn_blocking(move || {
         cache.set_max_bytes(max_bytes);
         let (_, _, owned_bytes) = cache.enforce_quota_owned(u64::MAX);
         let derived_bytes = derived_cache.stats().total_bytes;
@@ -842,19 +857,34 @@ pub(crate) async fn cache_quota_handler(
         )
     })
     .await
-    .unwrap_or((0, 0, 0));
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("Cache quota worker failed: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
     if evicted_files > 0 {
         state.invalidate_stats_cache();
         if let Ok(mut guard) = state.telemetry_cache.write() {
             *guard = None;
         }
     }
-    Json(CacheQuotaResponse {
-        quota_mb,
-        evicted_files,
-        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
-        remaining_mb: (remaining_bytes as f64) / (1024.0 * 1024.0),
-    })
+    (
+        StatusCode::OK,
+        Json(CacheQuotaResponse {
+            quota_mb,
+            evicted_files,
+            freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
+            remaining_mb: (remaining_bytes as f64) / (1024.0 * 1024.0),
+        }),
+    )
+        .into_response()
 }
 
 pub(crate) async fn ws_telemetry_handler(
@@ -2496,6 +2526,102 @@ mod bounded_http_tests {
         );
         let b4 = r4.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(b4, b1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r5_cache_stats_clear_and_quota_handle_empty_zero_byte_and_corrupt_sidecar_edge_cases() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::unique_test_dir("r5-sys-cache-edges");
+        let cache_dir = tmp.join("cache");
+        let state = AppState::new(tmp.join("ui"), &cache_dir);
+        let app = crate::build_router(state.clone());
+
+        // 1. Missing/empty cache dir: stats, clear, and quota all return honest 200 zeroed JSON
+        let empty_stats = collect_cache_stats(&cache_dir);
+        assert_eq!(empty_stats.cache_files, 0);
+        assert_eq!(empty_stats.cache_mb, 0.0);
+
+        let clear_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_empty.status(), StatusCode::OK);
+        let clear_empty_json: CacheClearResponse =
+            serde_json::from_slice(&clear_empty.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(clear_empty_json.cleared_files, 0);
+        assert_eq!(clear_empty_json.freed_mb, 0.0);
+
+        // quota_mb=0 clamps honestly to 256; quota_mb=99999 clamps to 4096
+        for (req_mb, expected_mb) in [(0u64, 256u64), (99_999u64, 4096u64)] {
+            let quota_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/cache/quota")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(format!(r#"{{"quota_mb":{req_mb}}}"#)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(quota_resp.status(), StatusCode::OK);
+            let qjson: serde_json::Value =
+                serde_json::from_slice(&quota_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(qjson["quota_mb"], expected_mb);
+            assert_eq!(qjson["evicted_files"], 0);
+            assert_eq!(qjson["freed_mb"], 0.0);
+            assert_eq!(qjson["remaining_mb"], 0.0);
+            assert_eq!(state.cache.max_bytes(), expected_mb * 1024 * 1024);
+        }
+
+        // 2. Zero-byte regular file + corrupted metadata sidecar + active .part file
+        let hf_dir = cache_dir.join("hf");
+        std::fs::create_dir_all(&hf_dir).unwrap();
+        let zero_file = hf_dir.join("empty.bin");
+        let corrupt_meta = hf_dir.join(".empty.bin.cgs-meta.json");
+        let active_part = hf_dir.join(".inflight.bin.part");
+        std::fs::write(&zero_file, b"").unwrap();
+        std::fs::write(&corrupt_meta, b"{corrupt").unwrap();
+        std::fs::write(&active_part, b"partial").unwrap();
+
+        let stats = collect_cache_stats(&cache_dir);
+        assert_eq!(stats.cache_files, 1, "stats must count regular file and ignore sidecar/.part");
+        assert_eq!(stats.cache_mb, 0.0);
+
+        let clear_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let cleared: CacheClearResponse =
+            serde_json::from_slice(&clear_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(cleared.cleared_files, 1);
+        assert_eq!(cleared.freed_mb, 0.0);
+        assert!(!zero_file.exists());
+        assert!(!corrupt_meta.exists(), "corrupt sidecar of cleared file must be removed");
+        assert!(active_part.exists(), "active .part file must be preserved");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
