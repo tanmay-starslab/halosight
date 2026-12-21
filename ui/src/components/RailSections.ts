@@ -26,9 +26,13 @@ export class RailSections {
   readonly el: HTMLElement;
   private open = readOpen();
   private recent = readRecent();
-  private offStore: () => void;
-  private offActivity: () => void;
+  private offStore: (() => void) | null = null;
+  private offActivity: (() => void) | null = null;
   private lastHtml: Partial<Record<SectionId, string>> = {};
+  private destroyed = false;
+  private reopenSeq = 0;
+  private readonly onClickBound = (e: Event) => this.onClick(e);
+  private readonly onKeyBound = (e: KeyboardEvent) => this.onKey(e);
 
   constructor(host: HTMLElement) {
     this.el = host;
@@ -42,15 +46,17 @@ export class RailSections {
         <div class="rail-sec-body" id="rail-sec-b-${id}" tabindex="0" role="region" aria-labelledby="rail-sec-h-${id}"></div>
       </section>`,
     ).join('');
-    this.el.addEventListener('click', (e) => this.onClick(e));
-    this.el.addEventListener('keydown', (e) => this.onKey(e));
+    this.el.addEventListener('click', this.onClickBound);
+    this.el.addEventListener('keydown', this.onKeyBound);
     this.noteObject();
     this.offStore = store.subscribe(() => {
+      if (this.destroyed) return;
       this.noteObject();
       this.render('recent');
       this.render('session');
     });
     this.offActivity = activityStore.subscribe(() => {
+      if (this.destroyed) return;
       this.render('activity');
       this.render('session');
     });
@@ -59,70 +65,120 @@ export class RailSections {
   }
 
   destroy(): void {
-    this.offStore();
-    this.offActivity();
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.reopenSeq += 1;
+    this.el.removeEventListener('click', this.onClickBound);
+    this.el.removeEventListener('keydown', this.onKeyBound);
+    this.offStore?.();
+    this.offStore = null;
+    this.offActivity?.();
+    this.offActivity = null;
   }
 
   private noteObject(): void {
-    const o = store.get().activeObject;
-    if (!o?.id || this.recent[0]?.id === o.id) return;
-    this.recent = pushRecent(this.recent, { id: o.id, name: o.name, suite: o.suite, scale: o.scale });
+    if (this.destroyed) return;
+    const o = store.get()?.activeObject;
+    if (!o?.id || typeof o.id !== 'string') return;
+    if (!Array.isArray(this.recent)) this.recent = [];
+    if (this.recent[0]?.id === o.id) return;
+    this.recent = pushRecent(this.recent, {
+      id: o.id,
+      name: typeof o.name === 'string' ? o.name : o.id,
+      suite: typeof o.suite === 'string' ? o.suite : '',
+      scale: typeof o.scale === 'string' ? o.scale : '',
+    });
     writeRecent(this.recent);
   }
 
   private renderAll(): void {
+    if (this.destroyed) return;
     for (const id of SECTION_IDS) {
-      const sec = this.el.querySelector<HTMLElement>(`[data-sec="${id}"]`)!;
-      sec.dataset.open = this.open[id] ? '1' : '0';
-      sec.querySelector('.rail-sec-head')!.setAttribute('aria-expanded', String(this.open[id]));
-      sec.querySelector<HTMLElement>('.rail-sec-body')!.hidden = !this.open[id];
+      const sec = this.el.querySelector<HTMLElement>(`[data-sec="${id}"]`);
+      if (!sec) continue;
+      const isOpen = Boolean(this.open?.[id]);
+      sec.dataset.open = isOpen ? '1' : '0';
+      sec.querySelector('.rail-sec-head')?.setAttribute('aria-expanded', String(isOpen));
+      const bodyEl = sec.querySelector<HTMLElement>('.rail-sec-body');
+      if (bodyEl) bodyEl.hidden = !isOpen;
       this.render(id);
     }
   }
 
   private render(id: SectionId): void {
+    if (this.destroyed) return;
     const sec = this.el.querySelector<HTMLElement>(`[data-sec="${id}"]`);
     if (!sec) return;
+    const countEl = sec.querySelector('[data-count]');
+    const body = sec.querySelector<HTMLElement>('.rail-sec-body');
+    if (!countEl || !body) return;
     const { html, count } = id === 'recent' ? this.recentHtml() : id === 'activity' ? this.activityHtml() : this.sessionHtml();
-    sec.querySelector('[data-count]')!.textContent = count;
+    countEl.textContent = count;
     if (this.lastHtml[id] === html) return; // unchanged: keep focus and scroll position
     this.lastHtml[id] = html;
-    const body = sec.querySelector<HTMLElement>('.rail-sec-body')!;
-    const focused = (document.activeElement as HTMLElement | null)?.dataset?.recent;
+    const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const focused = active && body.contains(active) ? active.dataset?.recent : undefined;
     body.innerHTML = html;
-    if (focused) Array.from(body.querySelectorAll<HTMLElement>('[data-recent]')).find((n) => n.dataset.recent === focused)?.focus({ preventScroll: true });
+    if (focused) {
+      Array.from(body.querySelectorAll<HTMLElement>('[data-recent]'))
+        .find((n) => n.dataset.recent === focused)
+        ?.focus({ preventScroll: true });
+    }
   }
 
   private recentHtml(): { html: string; count: string } {
-    if (!this.recent.length) return { html: '<p class="rail-sec-empty">Objects you open appear here</p>', count: '' };
-    const html = this.recent
+    const items = (Array.isArray(this.recent) ? this.recent : []).filter(
+      (e) => e && typeof e.id === 'string' && e.id.length > 0,
+    );
+    if (!items.length) return { html: '<p class="rail-sec-empty">Objects you open appear here</p>', count: '' };
+    const html = items
       .map(
-        (e) => `<button type="button" class="rail-row rail-recent" data-recent="${escapeHtml(e.id)}" data-tooltip="${escapeHtml(`${e.name}, ${e.suite}, ${e.scale}`)}">
-          <span class="rail-row-main">${escapeHtml(e.name)}</span><span class="rail-row-sub">${escapeHtml(`${e.suite} ${e.scale}`)}</span></button>`,
+        (e) => `<button type="button" class="rail-row rail-recent" data-recent="${escapeHtml(e.id)}" data-tooltip="${escapeHtml(`${e.name ?? e.id}, ${e.suite ?? ''}, ${e.scale ?? ''}`)}">
+          <span class="rail-row-main">${escapeHtml(e.name ?? e.id)}</span><span class="rail-row-sub">${escapeHtml(`${e.suite ?? ''} ${e.scale ?? ''}`.trim())}</span></button>`,
       )
       .join('');
-    return { html, count: String(this.recent.length) };
+    return { html, count: String(items.length) };
   }
 
   private activityHtml(): { html: string; count: string } {
-    const s: ActivitySnapshot = activityStore.get();
+    const s: ActivitySnapshot | null | undefined = activityStore.get();
+    const downloads = Array.isArray(s?.archiveDownloads) ? s.archiveDownloads : [];
+    const tasks = Array.isArray(s?.agentTasks) ? s.agentTasks : [];
     const live = (st: string) => st === 'running' || st === 'queued' || st === 'pending' || st === 'downloading';
     const jobs = [
-      ...s.archiveDownloads.map((d) => ({
-        key: `d${d.jobId}`, title: d.filename || d.sim, status: d.status, pct: d.progressPct, cancel: '', err: d.error,
-      })),
-      ...s.agentTasks.map((t) => ({
-        key: `t${t.id}`, title: t.title, status: t.status, pct: Number.isFinite(t.progress) ? Math.round(t.progress) : null, cancel: t.id, err: null as string | null,
-      })),
+      ...downloads
+        .filter((d) => d && typeof d === 'object')
+        .map((d) => ({
+          key: `d${String(d.jobId ?? '')}`,
+          title: String(d.filename || d.sim || d.jobId || 'Download'),
+          status: typeof d.status === 'string' && d.status ? d.status : 'pending',
+          pct: typeof d.progressPct === 'number' && Number.isFinite(d.progressPct)
+            ? Math.max(0, Math.min(100, Math.round(d.progressPct)))
+            : null,
+          cancel: '',
+          err: typeof d.error === 'string' && d.error ? d.error : null,
+        })),
+      ...tasks
+        .filter((t) => t && typeof t === 'object')
+        .map((t) => ({
+          key: `t${String(t.id ?? '')}`,
+          title: String(t.title || t.id || 'Task'),
+          status: typeof t.status === 'string' && t.status ? t.status : 'queued',
+          pct: typeof t.progress === 'number' && Number.isFinite(t.progress)
+            ? Math.max(0, Math.min(100, Math.round(t.progress)))
+            : null,
+          cancel: typeof t.id === 'string' ? t.id : '',
+          err: null as string | null,
+        })),
     ];
     const running = jobs.filter((j) => live(j.status));
     const done = jobs.filter((j) => !live(j.status)).slice(0, 3);
     if (!running.length && !done.length) {
-      return { html: `<p class="rail-sec-empty">${s.lastUpdatedMs === null && !s.online ? 'Server not reached' : 'Nothing running'}</p>`, count: '' };
+      return { html: `<p class="rail-sec-empty">${s?.lastUpdatedMs === null && !s?.online ? 'Server not reached' : 'Nothing running'}</p>`, count: '' };
     }
     const row = (j: (typeof jobs)[number], isLive: boolean) => `<div class="rail-row rail-job" data-job="${escapeHtml(j.key)}">
       <span class="rail-row-main">${escapeHtml(j.title)}</span>
-      <span class="rail-row-sub">${isLive ? (j.pct === null ? j.status : `${j.pct}%`) : escapeHtml(j.err ? 'failed' : j.status)}</span>
+      <span class="rail-row-sub">${isLive ? (j.pct === null ? escapeHtml(j.status) : `${j.pct}%`) : escapeHtml(j.err ? 'failed' : j.status)}</span>
       ${isLive && j.cancel ? `<button type="button" class="rail-text-btn" data-cancel="${escapeHtml(j.cancel)}" aria-label="Cancel ${escapeHtml(j.title)}">Cancel</button>` : ''}
       ${isLive ? `<span class="rail-bar"><span style="width:${j.pct ?? 35}%"></span></span>` : ''}</div>`;
     return {
@@ -134,54 +190,80 @@ export class RailSections {
   private sessionHtml(): { html: string; count: string } {
     const st = store.get();
     const a = serverOnline();
+    const objName = typeof st?.activeObject?.name === 'string' && st.activeObject.name ? st.activeObject.name : 'None';
+    const srcLabel = (st?.engineMode && SPECTRA_SOURCE_LABEL[st.engineMode]) || 'Unknown';
     const rows: Array<[string, string]> = [
-      ['Object', st.activeObject.name],
-      ['Source', SPECTRA_SOURCE_LABEL[st.engineMode]],
+      ['Object', objName],
+      ['Source', srcLabel],
       ['3D tier', gpuTierText() ?? 'Not reported yet'],
       ['Server', a === null ? 'Checking' : a ? 'Online' : 'Offline'],
     ];
     return {
       html: rows
-        .map(([k, v]) => `<div class="rail-kv" data-tooltip="${escapeHtml(v)}"><span>${k}</span><span class="rail-kv-v">${escapeHtml(v)}</span></div>`)
+        .map(([k, v]) => `<div class="rail-kv" data-tooltip="${escapeHtml(v)}"><span>${escapeHtml(k)}</span><span class="rail-kv-v">${escapeHtml(v)}</span></div>`)
         .join(''),
       count: '',
     };
   }
 
   private onClick(e: Event): void {
-    const t = e.target as HTMLElement;
-    const head = t.closest<HTMLElement>('.rail-sec-head');
+    if (this.destroyed) return;
+    const raw = e.target as { closest?: (sel: string) => HTMLElement | null } | null;
+    if (!raw || typeof raw.closest !== 'function') return;
+    const head = raw.closest('.rail-sec-head');
     if (head) {
-      const id = head.closest<HTMLElement>('[data-sec]')!.dataset.sec as SectionId;
+      const secEl = head.closest<HTMLElement>('[data-sec]');
+      const id = secEl?.dataset?.sec as SectionId | undefined;
+      if (!id || !SECTION_IDS.includes(id)) return;
+      if (!this.open || typeof this.open !== 'object') {
+        this.open = readOpen();
+      }
       this.open[id] = !this.open[id];
       writeOpen(this.open);
       this.renderAll();
       if (this.open[id] && id === 'activity') void activityStore.pollNow();
       return;
     }
-    const cancel = t.closest<HTMLElement>('[data-cancel]');
+    const cancel = raw.closest('[data-cancel]');
     if (cancel) {
-      void fetch(`${API_BASE}/api/ai/tasks/${encodeURIComponent(cancel.dataset.cancel!)}/cancel`, { method: 'POST' })
-        .then(() => activityStore.pollNow())
+      const cancelId = cancel.dataset?.cancel;
+      if (!cancelId) return;
+      void fetch(`${API_BASE}/api/ai/tasks/${encodeURIComponent(cancelId)}/cancel`, { method: 'POST' })
+        .then(() => {
+          if (!this.destroyed) return activityStore.pollNow();
+          return undefined;
+        })
         .catch(() => undefined);
       return;
     }
-    const row = t.closest<HTMLElement>('[data-recent]');
-    if (row) void this.reopen(row.dataset.recent!);
+    const row = raw.closest('[data-recent]');
+    if (row) {
+      const recentId = row.dataset?.recent;
+      if (recentId) void this.reopen(recentId);
+    }
   }
 
   private async reopen(id: string): Promise<void> {
+    if (this.destroyed || !id) return;
+    const seq = ++this.reopenSeq;
     const s = store.get();
-    const obj = s.nativeSnapshots.find((o) => o.id === id) ?? (await findCatalogObjectAsync((o) => o.id === id));
+    const native = Array.isArray(s?.nativeSnapshots) ? s.nativeSnapshots : [];
+    const obj = native.find((o) => o && o.id === id)
+      ?? (await findCatalogObjectAsync((o) => o.id === id).catch(() => null));
+    if (this.destroyed || seq !== this.reopenSeq) return;
     if (obj) store.selectObject(obj);
   }
 
   private onKey(e: KeyboardEvent): void {
+    if (this.destroyed) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-    const t = e.target as HTMLElement;
-    const items = Array.from(this.el.querySelectorAll<HTMLElement>('.rail-sec-head, .rail-recent'));
+    const t = e.target as HTMLElement | null;
+    if (!t) return;
+    const items = Array.from(this.el.querySelectorAll<HTMLElement>('.rail-sec-head, .rail-recent'))
+      .filter((item) => typeof item.closest !== 'function' || !item.closest('[hidden]'));
     const i = items.indexOf(t);
-    if (i < 0) return;
+    if (i < 0 || items.length === 0) return;
     e.preventDefault();
     items[Math.max(0, Math.min(items.length - 1, i + (e.key === 'ArrowDown' ? 1 : -1)))].focus();
   }
@@ -190,5 +272,5 @@ export class RailSections {
 /** null until the first probe has answered. */
 function serverOnline(): boolean | null {
   const s = activityStore.get();
-  return s.lastUpdatedMs === null ? null : s.online;
+  return !s || s.lastUpdatedMs === null ? null : Boolean(s.online);
 }

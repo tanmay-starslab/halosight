@@ -247,7 +247,10 @@ export {
 
 const ION_META_BY_ID = new Map(IONS_16.map((ion) => [ion.id, ion]));
 // logTpeak belongs to the ion stage, so the hosted Si IV 1403 member shares the 1394 row.
-ION_META_BY_ID.set('SiIV_1403', ION_META_BY_ID.get('SiIV_1394')!);
+const siIv1394Meta = ION_META_BY_ID.get('SiIV_1394');
+if (siIv1394Meta) {
+  ION_META_BY_ID.set('SiIV_1403', siIv1394Meta);
+}
 
 const ANALYSIS_STYLES_ID = 'cgs-analysis-wave10-styles';
 
@@ -564,12 +567,38 @@ const cloudyLocusInFlight = new Map<string, Promise<CloudyIonLocusSlice | null>>
 const cloudyRatioCache = new Map<string, CloudyIonRatioBand | null>();
 const cloudyRatioInFlight = new Map<string, Promise<CloudyIonRatioBand | null>>();
 
+function withCallerAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException('The operation was aborted.', 'AbortError'));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 async function fetchCloudyIonLocusCached(
   ionRaw: string,
   zRaw: number,
   modelId: CloudyModelId = 'c17-fg11',
   signal?: AbortSignal,
 ): Promise<CloudyIonLocusSlice | null> {
+  if (signal?.aborted) {
+    throw new DOMException('The operation was aborted.', 'AbortError');
+  }
   const normIon = normalizeCloudyIonKey(ionRaw);
   const zClean = Math.max(0, Number.isFinite(zRaw) ? zRaw : 0);
   const zKey = zClean.toFixed(3);
@@ -582,12 +611,12 @@ async function fetchCloudyIonLocusCached(
     return hit;
   }
   const inflight = cloudyLocusInFlight.get(cacheKey);
-  if (inflight) return inflight;
+  if (inflight) return withCallerAbort(inflight, signal);
 
   const url = `${API_BASE}/api/cloudy/ion-locus?ion=${encodeURIComponent(normIon)}&z=${encodeURIComponent(zKey)}&model=${encodeURIComponent(normModel)}`;
   const task = (async () => {
     try {
-      const res = await fetch(url, { signal });
+      const res = await fetch(url);
       if (!res.ok) {
         if (res.status === 400 || res.status === 404) {
           lruPut(cloudyLocusCache, cacheKey, null, 96);
@@ -598,8 +627,7 @@ async function fetchCloudyIonLocusCached(
       const parsed = parseCloudyIonLocus(json, normIon, zClean, normModel, normalizeCloudyModelId);
       lruPut(cloudyLocusCache, cacheKey, parsed, 96);
       return parsed;
-    } catch (err) {
-      if (signal?.aborted) throw err;
+    } catch {
       return null;
     } finally {
       cloudyLocusInFlight.delete(cacheKey);
@@ -607,7 +635,7 @@ async function fetchCloudyIonLocusCached(
   })();
 
   cloudyLocusInFlight.set(cacheKey, task);
-  return task;
+  return withCallerAbort(task, signal);
 }
 
 async function fetchCloudyIonRatioCached(
@@ -617,6 +645,9 @@ async function fetchCloudyIonRatioCached(
   modelId: CloudyModelId = 'c17-fg11',
   signal?: AbortSignal,
 ): Promise<CloudyIonRatioBand | null> {
+  if (signal?.aborted) {
+    throw new DOMException('The operation was aborted.', 'AbortError');
+  }
   const normNum = normalizeCloudyIonKey(ionNumRaw);
   const normDen = normalizeCloudyIonKey(ionDenRaw);
   if (normNum === normDen) return null;
@@ -632,12 +663,12 @@ async function fetchCloudyIonRatioCached(
     return hit;
   }
   const inflight = cloudyRatioInFlight.get(cacheKey);
-  if (inflight) return inflight;
+  if (inflight) return withCallerAbort(inflight, signal);
 
   const url = `${API_BASE}/api/cloudy/ion-ratio?ion_num=${encodeURIComponent(normNum)}&ion_den=${encodeURIComponent(normDen)}&z=${encodeURIComponent(zKey)}&model=${encodeURIComponent(normModel)}`;
   const task = (async () => {
     try {
-      const res = await fetch(url, { signal });
+      const res = await fetch(url);
       if (!res.ok) {
         if (res.status === 400 || res.status === 404) {
           lruPut(cloudyRatioCache, cacheKey, null, 192);
@@ -648,8 +679,7 @@ async function fetchCloudyIonRatioCached(
       const parsed = parseCloudyIonRatio(json, normNum, normDen, zClean, normModel, normalizeCloudyModelId);
       lruPut(cloudyRatioCache, cacheKey, parsed, 192);
       return parsed;
-    } catch (err) {
-      if (signal?.aborted) throw err;
+    } catch {
       return null;
     } finally {
       cloudyRatioInFlight.delete(cacheKey);
@@ -657,7 +687,7 @@ async function fetchCloudyIonRatioCached(
   })();
 
   cloudyRatioInFlight.set(cacheKey, task);
-  return task;
+  return withCallerAbort(task, signal);
 }
 
 
@@ -732,18 +762,21 @@ async function fetchCatalogCached(
   baseUrl: string,
   signal?: AbortSignal,
 ): Promise<HostedCatalog | null> {
+  if (signal?.aborted) {
+    throw new DOMException('The operation was aborted.', 'AbortError');
+  }
   if (catalogCache.has(baseUrl)) {
     const hit = catalogCache.get(baseUrl) ?? null;
     lruPut(catalogCache, baseUrl, hit, 24);
     return hit;
   }
   const inflight = catalogInFlight.get(baseUrl);
-  if (inflight) return inflight;
+  if (inflight) return withCallerAbort(inflight, signal);
 
   const url = toServerAssetUrl(`${baseUrl}catalog.json`);
   const task = (async () => {
     try {
-      const res = await fetch(url, { signal });
+      const res = await fetch(url);
       if (!res.ok) {
         lruPut(catalogCache, baseUrl, null, 24);
         return null;
@@ -755,8 +788,7 @@ async function fetchCatalogCached(
       }
       lruPut(catalogCache, baseUrl, data, 24);
       return data;
-    } catch (err) {
-      if (signal?.aborted) throw err;
+    } catch {
       return null;
     } finally {
       catalogInFlight.delete(baseUrl);
@@ -764,7 +796,7 @@ async function fetchCatalogCached(
   })();
 
   catalogInFlight.set(baseUrl, task);
-  return task;
+  return withCallerAbort(task, signal);
 }
 
 /**
@@ -851,12 +883,12 @@ export class AnalysisView {
   private comparePillTextEl!: HTMLElement;
   private gridEl!: HTMLElement;
   private radialCanvas!: HTMLCanvasElement;
-  private radialCtx!: CanvasRenderingContext2D;
+  private radialCtx: CanvasRenderingContext2D | null = null;
   private phaseCanvas!: HTMLCanvasElement;
-  private phaseCtx!: CanvasRenderingContext2D;
+  private phaseCtx: CanvasRenderingContext2D | null = null;
   private tooltipEl!: HTMLElement;
   private resizeObserver: ResizeObserver;
-  private unsubComparison: () => void;
+  private unsubComparison: (() => void) | null = null;
   private radialCssW = 0;
   private radialCssH = 0;
   private phaseCssW = 0;
@@ -920,7 +952,7 @@ export class AnalysisView {
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
   private compareMode: ComparisonViewMode = getCompareMode();
   private blinkSide: BlinkFrameSide = getBlinkSide();
-  private unsubCompareMode!: () => void;
+  private unsubCompareMode: (() => void) | null = null;
   private compareModesEl!: HTMLElement;
   private compareModesSepEl!: HTMLElement;
   private analysisRetryBarEl!: HTMLElement;
@@ -996,7 +1028,7 @@ export class AnalysisView {
     );
 
     this.onBrushKeyDownBound = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape' || e.defaultPrevented || hasOpenModalOverlay()) return;
+      if (this.destroyed || !this.isVisible || e.key !== 'Escape' || e.defaultPrevented || hasOpenModalOverlay()) return;
       const st = selectionStore.get();
       if (st.subsets.length > 0) {
         consumeEscapeEvent(e);
@@ -1034,6 +1066,7 @@ export class AnalysisView {
     this.syncHistoryUi();
 
     this.unsubComparison = subscribePinnedRef((ref) => {
+      if (this.destroyed) return;
       this.pinnedRef = ref;
       this.syncComparisonUi();
       if (this.isVisible) {
@@ -1041,6 +1074,7 @@ export class AnalysisView {
       }
     });
     this.unsubCompareMode = subscribeCompareMode((mode, side) => {
+      if (this.destroyed) return;
       this.compareMode = mode;
       this.blinkSide = side;
       this.syncComparisonUi();
@@ -1049,6 +1083,7 @@ export class AnalysisView {
       }
     });
     this.unsubSelection = selectionStore.subscribe(() => {
+      if (this.destroyed) return;
       if (this.isVisible) {
         this.draw();
       }
@@ -1057,13 +1092,21 @@ export class AnalysisView {
     window.addEventListener('keydown', this.onHistoryKeyDownBound);
 
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.isVisible) this.resize();
+      if (!this.destroyed && this.isVisible) this.resize();
     });
     this.resizeObserver.observe(this.gridEl);
   }
 
   private buildSelectionEvalContext(): EvaluateContext {
-    const obj = this.lastUpdate?.state.activeObject ?? store.get().activeObject;
+    const obj = this.lastUpdate?.state?.activeObject ?? store.get()?.activeObject;
+    if (!obj) {
+      return {
+        objectId: '',
+        scale: 'CGM',
+        suite: '',
+        boxSizeKpc: 400,
+      };
+    }
     const toKpc = unitToKpcFactor(obj.unit);
     const boxSizeKpc = Number.isFinite(obj.boxSize) && obj.boxSize > 0 ? obj.boxSize * toKpc : 400;
     const losParcels: LosParcelPayload[] = this.phaseParcels.slice(0, 256).map((p) => ({
@@ -1087,9 +1130,8 @@ export class AnalysisView {
 
   pinCurrentAsReference(): PinnedComparisonRef | null {
     const u = this.lastUpdate;
-    if (!u) return null;
-
-    const obj = u.state.activeObject;
+    const obj = u?.state?.activeObject;
+    if (!u || !obj) return null;
     const bounds = getPhysicalRayBounds(obj);
     const physB = Math.max(0, Math.min(bounds.maxImpact, u.state.ray.impactB * bounds.halfBox));
     const bKpc =
@@ -1540,10 +1582,11 @@ export class AnalysisView {
     catalog: HostedCatalog | null,
     meta?: { nRays: number; elapsedMs: number; model: string } | null,
   ): void {
+    if (this.destroyed) return;
     this.localSurveyObjectId = catalog ? objectId : null;
     this.localSurveyCatalog = catalog;
     this.localSurveyMeta = catalog && meta ? meta : null;
-    if (this.lastUpdate && this.lastUpdate.state.activeObject.id === objectId) {
+    if (this.lastUpdate?.state?.activeObject?.id === objectId) {
       this.activeCatalog = catalog;
       this.activeCatalogBaseUrl = null;
       this.azimuthalResultKey = null;
@@ -1582,13 +1625,13 @@ export class AnalysisView {
   }
 
   hydrateCatalogForRef(ref: PinnedComparisonRef, object: CosmicObject): void {
-    if (ref.catalog.length > 0) return;
+    if (this.destroyed || ref.catalog.length > 0) return;
     const baseUrl = resolveHostedBaseUrl(object);
     if (!baseUrl) return;
     const expectedTs = ref.pinnedAt;
     void fetchCatalogCached(baseUrl)
       .then((cat) => {
-        if (!cat || cat.entries.length === 0) return;
+        if (this.destroyed || !cat || !Array.isArray(cat.entries) || cat.entries.length === 0) return;
         patchPinnedRef(expectedTs, { catalog: [...cat.entries] });
       })
       .catch(() => {
@@ -1731,6 +1774,7 @@ export class AnalysisView {
       v_los_kms: number;
     }> | null,
   ): void {
+    if (this.destroyed) return;
     const normalized = normalizeLosProfileSamples(samples);
     if (normalized.length > 0) {
       this.externalLosSamples = normalized;
@@ -1753,6 +1797,7 @@ export class AnalysisView {
   }
 
   setVisible(visible: boolean): void {
+    if (this.destroyed) return;
     this.isVisible = visible;
     this.el.hidden = !visible;
     this.profilesPanel.setVisible(visible && this.analysisMode === 'profiles');
@@ -1785,7 +1830,8 @@ export class AnalysisView {
   }
 
   update(payload: AnalysisViewUpdate): void {
-    const prevObjId = this.lastUpdate?.state.activeObject.id ?? null;
+    if (this.destroyed || !payload?.state?.activeObject) return;
+    const prevObjId = this.lastUpdate?.state?.activeObject?.id ?? null;
     const prevRayKey = this.lastUpdate ? this.buildRaySig(this.lastUpdate) : '';
     this.lastUpdate = payload;
     const nextRayKey = this.buildRaySig(payload);
@@ -1802,11 +1848,45 @@ export class AnalysisView {
       this.hoveredFcBinIdx = null;
       this.hoveredIonIonIdx = null;
       this.hoveredLosIdx = null;
+      this.hoveredAzPolarIdx = null;
+      this.hoveredAzBinIdx = null;
+      this.hoveredObsPoint = null;
       this.clearLosVelocityHighlight();
       this.clearPhaseVelocityHighlight();
       this.hideTooltip();
+      this.catalogAbort?.abort();
+      this.catalogAbort = null;
+      this.samplesAbort?.abort();
+      this.samplesAbort = null;
+      this.azimuthalAbort?.abort();
+      this.azimuthalAbort = null;
+      this.mapFcAbort?.abort();
+      this.mapFcAbort = null;
+      if (this.mapFcTimer !== null) {
+        clearTimeout(this.mapFcTimer);
+        this.mapFcTimer = null;
+      }
+      this.obsCrossmatchAbort?.abort();
+      this.obsCrossmatchAbort = null;
       this.activeCatalog = null;
       this.activeCatalogBaseUrl = null;
+      this.phaseFromRustSamples = false;
+      this.phaseParcels = [];
+      this.azimuthalResult = null;
+      this.azimuthalResultKey = null;
+      this.mapFcStats = null;
+      this.mapFcStatsKey = '';
+      this.mapFcRequestKey = '';
+      this.activeObsCrossmatch = null;
+      this.obsCrossmatchKey = null;
+      this.obsRadialHits = [];
+      this.obsFcHits = [];
+      this.obsAzHits = [];
+      if (payload.losProfile === undefined) {
+        this.externalLosSamples = null;
+        this.externalLosRaySig = null;
+        this.losFromSalsa = false;
+      }
     } else if (nextRayKey !== prevRayKey) {
       this.hoveredLosIdx = null;
       this.clearLosVelocityHighlight();
@@ -1873,11 +1953,12 @@ export class AnalysisView {
 
   private syncCanvasBackingStore(
     canvas: HTMLCanvasElement,
-    ctx: CanvasRenderingContext2D,
+    ctx: CanvasRenderingContext2D | null,
     cssW: number,
     cssH: number,
     dpr: number,
   ): void {
+    if (!ctx) return;
     const targetW = Math.round(cssW * dpr);
     const targetH = Math.round(cssH * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -1888,7 +1969,7 @@ export class AnalysisView {
   }
 
   resize(): void {
-    if (!this.isVisible) return;
+    if (this.destroyed || !this.isVisible) return;
     if (this.analysisMode === 'map') {
       this.mapPanel.resize();
       return;
@@ -2450,9 +2531,9 @@ export class AnalysisView {
     this.comparePillTextEl = this.el.querySelector('[data-slot="compare-pill-text"]')!;
     this.gridEl = this.el.querySelector('[data-slot="analysis-grid"]')!;
     this.radialCanvas = this.el.querySelector('[data-slot="radial-canvas"]')!;
-    this.radialCtx = this.radialCanvas.getContext('2d')!;
+    this.radialCtx = this.radialCanvas.getContext('2d');
     this.phaseCanvas = this.el.querySelector('[data-slot="phase-canvas"]')!;
-    this.phaseCtx = this.phaseCanvas.getContext('2d')!;
+    this.phaseCtx = this.phaseCanvas.getContext('2d');
     this.tooltipEl = this.el.querySelector('[data-slot="analysis-tooltip"]')!;
     this.secondaryToolbarRowEl = this.el.querySelector('.analysis-toolbar-row.is-secondary')!;
     this.profilesHostEl = this.el.querySelector('[data-slot="profiles-host"]')!;
@@ -2753,7 +2834,7 @@ export class AnalysisView {
     });
 
     this.phaseStyleScheduler = createRafScheduler(() => {
-      if (this.isVisible && this.analysisMode === 'radial-phase') {
+      if (!this.destroyed && this.isVisible && this.analysisMode === 'radial-phase') {
         this.draw('phase');
       }
     });
@@ -2912,6 +2993,7 @@ export class AnalysisView {
     });
 
     this.fcSliderScheduler = createRafScheduler(() => {
+      if (this.destroyed) return;
       if (this.analysisMode === 'azimuthal') {
         this.refreshAzimuthalProfile();
       }
@@ -3029,7 +3111,7 @@ export class AnalysisView {
     this.radialMoveScheduler = createRafScheduler(() => {
       const e = this.pendingRadialMoveEv;
       this.pendingRadialMoveEv = null;
-      if (!e) return;
+      if (this.destroyed || !e) return;
       if (this.analysisMode === 'azimuthal') {
         this.handleAzPolarPointerMove(e);
       } else if (this.analysisMode === 'los') {
@@ -3042,20 +3124,24 @@ export class AnalysisView {
     });
 
     this.radialCanvas.addEventListener('pointermove', (e) => {
+      if (this.destroyed) return;
       this.pendingRadialMoveEv = e;
       this.radialMoveScheduler.schedule();
     });
     this.radialCanvas.addEventListener('pointerleave', () => {
+      if (this.destroyed) return;
       this.radialMoveScheduler.cancel();
       this.pendingRadialMoveEv = null;
       const hadHover =
         this.hoveredRadialIdx !== null ||
         this.hoveredFcBinIdx !== null ||
         this.hoveredLosIdx !== null ||
-        this.hoveredAzPolarIdx !== null;
+        this.hoveredAzPolarIdx !== null ||
+        this.hoveredObsPoint !== null;
       this.hoveredRadialIdx = null;
       this.hoveredFcBinIdx = null;
       this.hoveredAzPolarIdx = null;
+      this.hoveredObsPoint = null;
       const wasLos = this.hoveredLosIdx !== null;
       if (wasLos) {
         this.hoveredLosIdx = null;
@@ -3068,6 +3154,7 @@ export class AnalysisView {
       }
     });
     this.radialCanvas.addEventListener('click', (e) => {
+      if (this.destroyed) return;
       if (this.analysisMode === 'azimuthal') {
         this.handleAzPolarClick(e);
       } else if (this.analysisMode === 'radial-phase') {
@@ -3078,7 +3165,7 @@ export class AnalysisView {
     this.phaseMoveScheduler = createRafScheduler(() => {
       const e = this.pendingPhaseMoveEv;
       this.pendingPhaseMoveEv = null;
-      if (!e) return;
+      if (this.destroyed || !e) return;
       if (this.analysisMode === 'azimuthal') {
         this.handleAzProfilePointerMove(e);
       } else if (this.analysisMode === 'los') {
@@ -3091,20 +3178,24 @@ export class AnalysisView {
     });
 
     this.phaseCanvas.addEventListener('pointermove', (e) => {
+      if (this.destroyed) return;
       this.pendingPhaseMoveEv = e;
       this.phaseMoveScheduler.schedule();
     });
     this.phaseCanvas.addEventListener('pointerleave', () => {
+      if (this.destroyed) return;
       this.phaseMoveScheduler.cancel();
       this.pendingPhaseMoveEv = null;
       const hadHover =
         this.hoveredPhaseIdx !== null ||
         this.hoveredIonIonIdx !== null ||
         this.hoveredLosIdx !== null ||
-        this.hoveredAzBinIdx !== null;
+        this.hoveredAzBinIdx !== null ||
+        this.hoveredObsPoint !== null;
       this.hoveredPhaseIdx = null;
       this.hoveredIonIonIdx = null;
       this.hoveredAzBinIdx = null;
+      this.hoveredObsPoint = null;
       const wasLos = this.hoveredLosIdx !== null;
       if (wasLos) {
         this.hoveredLosIdx = null;
@@ -3118,9 +3209,11 @@ export class AnalysisView {
       }
     });
     this.phaseCanvas.addEventListener('mouseleave', () => {
+      if (this.destroyed) return;
       this.clearPhaseVelocityHighlight();
     });
     this.phaseCanvas.addEventListener('click', (e) => {
+      if (this.destroyed) return;
       if (this.analysisMode === 'fc-ion') {
         this.handleIonIonClick(e);
       }
@@ -3140,7 +3233,7 @@ export class AnalysisView {
   }
 
   private ensureCloudyLocusLoaded(): void {
-    if (!this.lastUpdate) return;
+    if (this.destroyed || !this.lastUpdate) return;
     const normIon = normalizeCloudyIonKey(this.selectedIon);
     const z = this.getActiveRedshift();
     const zKey = Math.max(0, Number.isFinite(z) ? z : 0).toFixed(3);
@@ -3174,7 +3267,7 @@ export class AnalysisView {
 
     void fetchCloudyIonLocusCached(normIon, z, modelId, ctrl.signal)
       .then((slice) => {
-        if (ctrl.signal.aborted) return;
+        if (this.destroyed || ctrl.signal.aborted) return;
         if (this.activeCloudySliceKey !== reqKey) return;
         this.activeCloudySlice = slice;
         this.syncPhaseStyleUi();
@@ -3191,7 +3284,7 @@ export class AnalysisView {
   }
 
   private ensureCloudyRatioLoaded(): void {
-    if (!this.showCloudyRatio || !this.lastUpdate) return;
+    if (this.destroyed || !this.showCloudyRatio || !this.lastUpdate) return;
     const normNum = normalizeCloudyIonKey(this.selectedIon);
     const normDen = normalizeCloudyIonKey(this.selectedIonX);
     if (normNum === normDen) {
@@ -3224,7 +3317,7 @@ export class AnalysisView {
 
     void fetchCloudyIonRatioCached(normNum, normDen, z, modelId, ctrl.signal)
       .then((ratio) => {
-        if (ctrl.signal.aborted) return;
+        if (this.destroyed || ctrl.signal.aborted) return;
         if (this.activeCloudyRatioKey !== reqKey) return;
         this.activeCloudyRatio = ratio;
         if (this.isVisible && this.analysisMode === 'fc-ion' && this.showCloudyRatio) {
@@ -3240,6 +3333,7 @@ export class AnalysisView {
   }
 
   private ensureDataLoaded(rayChanged = false): void {
+    if (this.destroyed) return;
     const u = this.lastUpdate;
     if (!u) return;
 
@@ -3254,8 +3348,8 @@ export class AnalysisView {
       if (this.analysisRetryBarEl) this.analysisRetryBarEl.hidden = true;
       void fetchCatalogCached(baseUrl, ctrl.signal)
         .then((cat) => {
-          if (ctrl.signal.aborted) return;
-          if (this.lastUpdate?.state.activeObject.id !== obj.id) return;
+          if (this.destroyed || ctrl.signal.aborted) return;
+          if (this.lastUpdate?.state?.activeObject?.id !== obj.id) return;
           this.activeCatalog = cat;
           this.rebuildRadialPoints();
           this.ensureCloudyLocusLoaded();
@@ -3264,7 +3358,7 @@ export class AnalysisView {
           this.draw();
         })
         .catch(() => {
-          if (ctrl.signal.aborted) return;
+          if (this.destroyed || ctrl.signal.aborted) return;
           if (this.analysisRetryBarEl && this.analysisRetryMsgEl) {
             this.analysisRetryMsgEl.textContent = 'Catalog fetch failed — click Retry.';
             this.analysisRetryBarEl.hidden = false;
@@ -3315,6 +3409,7 @@ export class AnalysisView {
 
   /** Debounced fetch of pixel f_c(R) from the server's full-precision ion column map. */
   private ensureMapFcLoaded(): void {
+    if (this.destroyed) return;
     const u = this.lastUpdate;
     const obj = u?.state.activeObject;
     const isLocal =
@@ -3368,6 +3463,7 @@ export class AnalysisView {
   }
 
   private async fetchRustRaySamples(u: AnalysisViewUpdate): Promise<void> {
+    if (this.destroyed) return;
     const sig = this.buildRaySig(u);
     const cachedPhase = raySamplesCache.get(sig);
     const cachedLos = losSamplesCache.get(sig);
@@ -3407,7 +3503,7 @@ export class AnalysisView {
         body: JSON.stringify(requestPayload),
         signal: ctrl.signal,
       });
-      if (!res.ok || ctrl.signal.aborted) return;
+      if (!res.ok || this.destroyed || ctrl.signal.aborted) return;
       const json = (await readPayload(res)) as {
         samples?: RawRayCellSample[];
         los_profile?: Array<{
@@ -3418,11 +3514,12 @@ export class AnalysisView {
           v_los_kms: number;
         }>;
       };
+      if (this.destroyed || ctrl.signal.aborted) return;
 
       const { phaseParcels: parsedPhase, losSamples: finalLos } =
         parseRustRayThermodynamicSamples(json.samples, geometry.halfLenKpc, json.los_profile);
 
-      if ((parsedPhase.length > 0 || finalLos.length > 0) && !ctrl.signal.aborted) {
+      if ((parsedPhase.length > 0 || finalLos.length > 0) && !this.destroyed && !ctrl.signal.aborted) {
         if (parsedPhase.length > 0) {
           lruPut(raySamplesCache, sig, parsedPhase, 24);
           this.phaseParcels = parsedPhase;
@@ -3529,7 +3626,11 @@ export class AnalysisView {
 
     const { activeObject: obj, ray } = u.state;
     const ionKey = this.selectedIon;
-    const ionOpt = ION_OPTION_MAP.get(ionKey)!;
+    const ionOpt = ION_OPTION_MAP.get(ionKey);
+    if (!ionOpt) {
+      this.radialPoints = [];
+      return;
+    }
     const activeSid = this.optimisticSid ?? u.activeHosted?.sid ?? null;
 
     const built = buildRadialPointsSeries({
@@ -3589,6 +3690,7 @@ export class AnalysisView {
   }
 
   private refreshAzimuthalProfile(): void {
+    if (this.destroyed) return;
     const src = this.getAzimuthalSourcePoints();
     const azDeg = src.map((p) => p.azimuthDeg);
     const logN = src.map((p) => p.logN);
@@ -3613,7 +3715,7 @@ export class AnalysisView {
       signal: ctrl.signal,
     })
       .then((res) => {
-        if (ctrl.signal.aborted || this.azimuthalResultKey !== key) return;
+        if (this.destroyed || ctrl.signal.aborted || this.azimuthalResultKey !== key) return;
         this.azimuthalResult = res;
         if (this.isVisible && this.analysisMode === 'azimuthal') {
           this.draw();
@@ -3636,13 +3738,19 @@ export class AnalysisView {
 
     const ionX = this.selectedIonX;
     const ionY = this.selectedIon;
+    const ionOptX = ION_OPTION_MAP.get(ionX);
+    const ionOptY = ION_OPTION_MAP.get(ionY);
+    if (!ionOptX || !ionOptY) {
+      this.ionIonPoints = [];
+      return;
+    }
     this.ionIonPoints = buildIonIonPointsSeries({
       activeObject: u.state.activeObject,
       ray: u.state.ray,
       ionX,
       ionY,
-      ionOptX: ION_OPTION_MAP.get(ionX)!,
-      ionOptY: ION_OPTION_MAP.get(ionY)!,
+      ionOptX,
+      ionOptY,
       activeSid: this.optimisticSid ?? u.activeHosted?.sid ?? null,
       activeCatalog: this.activeCatalog,
       radialPoints: this.radialPoints,
@@ -3716,6 +3824,7 @@ export class AnalysisView {
   }
 
   private draw(target: 'both' | 'radial' | 'phase' = 'both'): void {
+    if (this.destroyed) return;
     const u = this.lastUpdate;
     if (!u || !this.isVisible || this.analysisMode === 'map') return;
 
@@ -3734,17 +3843,18 @@ export class AnalysisView {
       }
       const rw = this.radialCssW;
       const rh = this.radialCssH;
-      if (rw > 0 && rh > 0) {
-        this.syncCanvasBackingStore(this.radialCanvas, this.radialCtx, rw, rh, dpr);
-        this.radialCtx.save();
-        this.radialCtx.clearRect(0, 0, rw, rh);
-        this.radialCtx.fillStyle = pal.cardBg;
-        this.radialCtx.fillRect(0, 0, rw, rh);
-        this.radialCtx.textBaseline = 'alphabetic';
-        this.radialCtx.textAlign = 'left';
+      const rCtx = this.radialCtx;
+      if (rCtx && rw > 0 && rh > 0) {
+        this.syncCanvasBackingStore(this.radialCanvas, rCtx, rw, rh, dpr);
+        rCtx.save();
+        rCtx.clearRect(0, 0, rw, rh);
+        rCtx.fillStyle = pal.cardBg;
+        rCtx.fillRect(0, 0, rw, rh);
+        rCtx.textBaseline = 'alphabetic';
+        rCtx.textAlign = 'left';
         if (isAz) {
           this.azPolarCache = this.drawAzimuthalPolarMap(
-            this.radialCtx,
+            rCtx,
             { x: 0, y: 0, w: rw, h: rh },
             pal,
             st,
@@ -3753,7 +3863,7 @@ export class AnalysisView {
           );
         } else if (isLos) {
           this.losStateCache = this.drawLosPhysicalState(
-            this.radialCtx,
+            rCtx,
             { x: 0, y: 0, w: rw, h: rh },
             pal,
             st,
@@ -3762,7 +3872,7 @@ export class AnalysisView {
           );
         } else if (isFc) {
           this.fcCache = this.drawCoveringFraction(
-            this.radialCtx,
+            rCtx,
             { x: 0, y: 0, w: rw, h: rh },
             pal,
             st,
@@ -3771,7 +3881,7 @@ export class AnalysisView {
           );
         } else {
           this.radialCache = this.drawRadialProfile(
-            this.radialCtx,
+            rCtx,
             { x: 0, y: 0, w: rw, h: rh },
             pal,
             st,
@@ -3779,7 +3889,7 @@ export class AnalysisView {
             false,
           );
         }
-        this.radialCtx.restore();
+        rCtx.restore();
       }
       this.radialBrushOverlay?.redrawPersisted();
     }
@@ -3791,17 +3901,18 @@ export class AnalysisView {
       }
       const pw = this.phaseCssW;
       const ph = this.phaseCssH;
-      if (pw > 0 && ph > 0) {
-        this.syncCanvasBackingStore(this.phaseCanvas, this.phaseCtx, pw, ph, dpr);
-        this.phaseCtx.save();
-        this.phaseCtx.clearRect(0, 0, pw, ph);
-        this.phaseCtx.fillStyle = pal.cardBg;
-        this.phaseCtx.fillRect(0, 0, pw, ph);
-        this.phaseCtx.textBaseline = 'alphabetic';
-        this.phaseCtx.textAlign = 'left';
+      const pCtx = this.phaseCtx;
+      if (pCtx && pw > 0 && ph > 0) {
+        this.syncCanvasBackingStore(this.phaseCanvas, pCtx, pw, ph, dpr);
+        pCtx.save();
+        pCtx.clearRect(0, 0, pw, ph);
+        pCtx.fillStyle = pal.cardBg;
+        pCtx.fillRect(0, 0, pw, ph);
+        pCtx.textBaseline = 'alphabetic';
+        pCtx.textAlign = 'left';
         if (isAz) {
           this.azProfileCache = this.drawAzimuthalBimodalityProfile(
-            this.phaseCtx,
+            pCtx,
             { x: 0, y: 0, w: pw, h: ph },
             pal,
             st,
@@ -3810,7 +3921,7 @@ export class AnalysisView {
           );
         } else if (isLos) {
           this.losKinCache = this.drawLosKinematics(
-            this.phaseCtx,
+            pCtx,
             { x: 0, y: 0, w: pw, h: ph },
             pal,
             st,
@@ -3819,7 +3930,7 @@ export class AnalysisView {
           );
         } else if (isFc) {
           this.ionIonCache = this.drawIonIonDiagnostic(
-            this.phaseCtx,
+            pCtx,
             { x: 0, y: 0, w: pw, h: ph },
             pal,
             st,
@@ -3828,7 +3939,7 @@ export class AnalysisView {
           );
         } else {
           this.phaseCache = this.drawPhaseDiagram(
-            this.phaseCtx,
+            pCtx,
             { x: 0, y: 0, w: pw, h: ph },
             pal,
             st,
@@ -3836,7 +3947,7 @@ export class AnalysisView {
             false,
           );
         }
-        this.phaseCtx.restore();
+        pCtx.restore();
       }
       this.phaseBrushOverlay?.redrawPersisted();
     }
@@ -3868,8 +3979,8 @@ export class AnalysisView {
 
     const headerH = isExport ? 30 : 0;
     if (isExport) {
-      const ionOpt = ION_OPTION_MAP.get(this.selectedIon)!;
-      const ionXOpt = ION_OPTION_MAP.get(this.selectedIonX)!;
+      const ionOpt = ION_OPTION_MAP.get(this.selectedIon) ?? ANALYSIS_IONS[0];
+      const ionXOpt = ION_OPTION_MAP.get(this.selectedIonX) ?? ANALYSIS_IONS[0];
       const activePt = this.radialPoints.find((p) => p.isActive);
       const bounds = getPhysicalRayBounds(st.activeObject);
       const bPhys = Math.max(0, Math.min(bounds.maxImpact, st.ray.impactB * bounds.halfBox));
@@ -3878,7 +3989,7 @@ export class AnalysisView {
         : 'Multiphase Sightline Profile';
       const activeTxt = isLos
         ? `   ${u.activeHosted?.sid ? `${u.activeHosted.sid} ` : ''}(b = ${formatPhysicalLength(bPhys, bounds.unit, true)})`
-        : activePt
+        : activePt && Number.isFinite(activePt.logN)
           ? `   Active: ${activePt.id} (b = ${formatPhysicalLength(activePt.bPhys, bounds.unit, true)}, logN = ${activePt.logN.toFixed(2)})`
           : '';
       const modeTxt = isAz
@@ -4302,8 +4413,8 @@ export class AnalysisView {
   ): IonIonPlotCache {
     const obj = st.activeObject;
     const bounds = getPhysicalRayBounds(obj);
-    const ionXOpt = ION_OPTION_MAP.get(this.selectedIonX)!;
-    const ionYOpt = ION_OPTION_MAP.get(this.selectedIon)!;
+    const ionXOpt = ION_OPTION_MAP.get(this.selectedIonX) ?? ANALYSIS_IONS[0];
+    const ionYOpt = ION_OPTION_MAP.get(this.selectedIon) ?? ANALYSIS_IONS[0];
 
     if (drawCardFrame) {
       drawAnalysisCardFrame(ctx, card, pal);
@@ -4661,8 +4772,9 @@ export class AnalysisView {
       ctx.fill();
       ctx.stroke();
 
-      const sign = item.logRatio >= 0 ? '+' : '';
-      const tag = `log Y/X ${sign}${item.logRatio.toFixed(2)}`;
+      const safeLogRatio = Number.isFinite(item.logRatio) ? item.logRatio : 0;
+      const sign = safeLogRatio >= 0 ? '+' : '';
+      const tag = `log Y/X ${sign}${safeLogRatio.toFixed(2)}`;
       ctx.font = `600 11.5px ${UI_MONO}`;
       const tw = ctx.measureText(tag).width + 10;
       const tx = sx + 11 + tw > plot.x + plot.w - 2 ? sx - tw - 10 : sx + 10;
@@ -5446,8 +5558,9 @@ export class AnalysisView {
       return;
     }
 
-    if (this.hoveredAzBinIdx !== null) {
+    if (this.hoveredAzBinIdx !== null || this.hoveredObsPoint !== null) {
       this.hoveredAzBinIdx = null;
+      this.hoveredObsPoint = null;
       setElementCursor(this.phaseCanvas, resolveAnalysisCursor({}));
       this.hideTooltip();
       this.draw();
@@ -5608,8 +5721,9 @@ export class AnalysisView {
       return;
     }
 
-    if (this.hoveredFcBinIdx !== null) {
+    if (this.hoveredFcBinIdx !== null || this.hoveredObsPoint !== null) {
       this.hoveredFcBinIdx = null;
+      this.hoveredObsPoint = null;
       setElementCursor(this.radialCanvas, resolveAnalysisCursor({}));
       this.hideTooltip();
       this.draw();
@@ -5695,13 +5809,16 @@ export class AnalysisView {
 
   private getActiveObsPoints(kind: 'radial' | 'fc' | 'azimuthal'): ObsPoint[] {
     const survey = this.activeObsSurvey;
-    if (!survey) return [];
+    if (!survey || !Array.isArray(survey.points)) return [];
     const ionKey = normalizeCloudyIonKey(this.selectedIon).toLowerCase();
     const wantSub = this.activeObsSubSample ? this.activeObsSubSample.toLowerCase() : null;
+    const surveyIons = Array.isArray(survey.ions) ? survey.ions : [];
+    const xUnitLow = typeof survey.x_unit === 'string' ? survey.x_unit.toLowerCase() : '';
 
     return survey.points.filter((pt) => {
+      if (!pt || typeof pt !== 'object') return false;
       const ptIon = pt.ion ? pt.ion.toLowerCase() : null;
-      const ionOk = !ptIon || ptIon === ionKey || (survey.is_custom && survey.ions.length <= 1);
+      const ionOk = !ptIon || ptIon === ionKey || (survey.is_custom && surveyIons.length <= 1);
       if (!ionOk) return false;
 
       const sub = (pt.sub_sample ?? '').toLowerCase();
@@ -5709,7 +5826,7 @@ export class AnalysisView {
         return survey.domain === 'cgm_covering' || sub === 'fc';
       }
       if (kind === 'azimuthal') {
-        return sub === 'azimuthal' || (survey.is_custom && survey.x_unit.toLowerCase() === 'deg');
+        return sub === 'azimuthal' || (survey.is_custom && xUnitLow === 'deg');
       }
       if (sub === 'fc' || sub === 'azimuthal') return false;
       if (wantSub && sub !== wantSub) return false;
@@ -5728,6 +5845,7 @@ export class AnalysisView {
   }
 
   private refreshObsCrossmatch(): void {
+    if (this.destroyed) return;
     const survey = this.activeObsSurvey;
     const u = this.lastUpdate;
     if (
@@ -5747,7 +5865,7 @@ export class AnalysisView {
     const r200Kpc =
       this.activeCatalog?.galaxy?.R200c_kpc ??
       (obj.r200c && obj.r200c > 0 ? obj.r200c : bounds.maxImpact * toKpc);
-    const xUnitLow = survey.x_unit.toLowerCase();
+    const xUnitLow = typeof survey.x_unit === 'string' ? survey.x_unit.toLowerCase() : '';
     const xIsRvir =
       xUnitLow.includes('r_vir') || xUnitLow.includes('r200') || xUnitLow.includes('rvir');
 
@@ -5759,6 +5877,7 @@ export class AnalysisView {
     if (this.analysisMode === 'radial-phase') {
       const pts = this.radialPoints;
       for (const p of pts) {
+        if (!Number.isFinite(p.bPhys) || !Number.isFinite(p.logN)) continue;
         const bKpc = p.bPhys * toKpc;
         simX.push(xIsRvir && r200Kpc > 0 ? bKpc / r200Kpc : bKpc);
         simY.push(p.logN);
@@ -5766,6 +5885,7 @@ export class AnalysisView {
     } else if (this.analysisMode === 'fc-ion') {
       const { bins } = this.computeCoveringFractionBins(this.radialPoints, this.fcThreshold);
       for (const b of bins) {
+        if (!Number.isFinite(b.bMid) || !Number.isFinite(b.fc)) continue;
         const bKpc = b.bMid * toKpc;
         simX.push(xIsRvir && r200Kpc > 0 ? bKpc / r200Kpc : bKpc);
         simY.push(b.fc);
@@ -5775,7 +5895,7 @@ export class AnalysisView {
     } else if (this.analysisMode === 'azimuthal') {
       const azRes = this.getOrComputeAzimuthalProfile();
       for (const b of azRes.bins) {
-        if (b.n_rays > 0 && b.median_log_n !== null) {
+        if (b.n_rays > 0 && b.median_log_n !== null && Number.isFinite(b.median_log_n)) {
           simX.push(0.5 * (b.phi_lo + b.phi_hi));
           simY.push(b.median_log_n);
         }
@@ -5797,8 +5917,9 @@ export class AnalysisView {
       return;
     }
 
+    const surveyIons = Array.isArray(survey.ions) ? survey.ions : [];
     const ionArg =
-      survey.is_custom && survey.ions.length === 0 ? null : normalizeCloudyIonKey(this.selectedIon);
+      survey.is_custom && surveyIons.length === 0 ? null : normalizeCloudyIonKey(this.selectedIon);
     const reqKey = `${survey.id}|${this.analysisMode}|${ionArg ?? ''}|${subSample ?? ''}|${obj.id}|${this.fcThreshold.toFixed(1)}|${simX.length}`;
     if (this.obsCrossmatchKey === reqKey && this.activeObsCrossmatch) {
       renderScorecardIntoElement(this.obsScorecardEl, this.activeObsCrossmatch, unitSuffix);
@@ -6087,6 +6208,7 @@ export class AnalysisView {
   }
 
   exportPng2x(): void {
+    if (this.destroyed) return;
     const u = this.lastUpdate;
     if (!u) return;
     const off = this.renderExportCanvas();
@@ -6100,7 +6222,7 @@ export class AnalysisView {
     );
 
     off.toBlob((blob) => {
-      if (!blob) return;
+      if (this.destroyed || !blob) return;
       triggerBlobDownload(blob, filename);
     }, 'image/png');
   }
@@ -6132,6 +6254,7 @@ export class AnalysisView {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     if (this.resizeRafId !== null) {
       cancelAnimationFrame(this.resizeRafId);
@@ -6150,8 +6273,10 @@ export class AnalysisView {
     this.clearAllLoadingJobs();
     this.clearLosVelocityHighlight();
     this.clearPhaseVelocityHighlight();
-    this.unsubComparison();
-    this.unsubCompareMode();
+    this.unsubComparison?.();
+    this.unsubComparison = null;
+    this.unsubCompareMode?.();
+    this.unsubCompareMode = null;
     this.unsubSelection?.();
     this.unsubSelection = null;
     window.removeEventListener('keydown', this.onBrushKeyDownBound);

@@ -278,6 +278,9 @@ export class LabView {
   private loadError: string | null = null;
   private renderedArtifactsFor: string | null = null;
   private resultsRenderSeq = 0;
+  private loadSeq = 0;
+  private pollSeq = 0;
+  private sessionSwitchSeq = 0;
   private objectUrls: string[] = [];
   private destroyed = false;
   private unsubscribeStore: (() => void) | null = null;
@@ -322,39 +325,75 @@ export class LabView {
 
   /** Load the manifest, the engine status and the last session, then render. */
   async load(): Promise<void> {
+    if (this.destroyed) return;
+    const seq = ++this.loadSeq;
+    const sidAtLoad = this.sid;
     this.render();
     try {
-      const { manifest, engine } = await labApi.getLab(this.toolkit);
+      const res = await labApi.getLab(this.toolkit);
+      if (this.destroyed || seq !== this.loadSeq) return;
+      const manifest = res?.manifest;
+      if (
+        !manifest ||
+        typeof manifest !== 'object' ||
+        !manifest.upstream ||
+        typeof manifest.upstream.package !== 'string' ||
+        !Array.isArray(manifest.inputs) ||
+        !Array.isArray(manifest.options) ||
+        !Array.isArray(manifest.actions)
+      ) {
+        throw new Error('Invalid lab manifest');
+      }
       this.manifest = manifest;
-      this.engine = engine;
+      this.engine = res?.engine ?? null;
       this.session.options = defaultOptions(manifest);
-      const saved = await labApi.getSession(this.sid).catch(() => null);
-      if (saved && saved.toolkit === this.toolkit) this.applySession(saved);
-      this.recent = await labApi.sessions(this.toolkit).catch(() => []);
+      const saved = await labApi.getSession(sidAtLoad).catch(() => null);
+      if (this.destroyed || seq !== this.loadSeq) return;
+      if (saved && saved.toolkit === this.toolkit && this.sid === sidAtLoad) this.applySession(saved);
+      const recent = await labApi.sessions(this.toolkit).catch(() => []);
+      if (this.destroyed || seq !== this.loadSeq) return;
+      this.recent = Array.isArray(recent) ? recent.filter((r) => r && typeof r.id === 'string') : [];
       this.loadError = null;
     } catch (e) {
+      if (this.destroyed || seq !== this.loadSeq) return;
       this.loadError = e instanceof Error ? e.message : String(e);
     }
-    if (this.destroyed) return;
+    if (this.destroyed || seq !== this.loadSeq) return;
     this.render();
     const last = this.session.jobs[this.session.jobs.length - 1];
-    if (last) void this.poll(last);
+    if (typeof last === 'string' && last) void this.poll(last);
   }
 
   private applySession(s: LabSession): void {
     const m = this.manifest;
-    if (!m) return;
+    if (!m || !s || typeof s !== 'object') return;
     const opts = defaultOptions(m);
+    const savedOpts = s.options && typeof s.options === 'object' && !Array.isArray(s.options) ? s.options : {};
     for (const o of m.options) {
-      const v = s.options?.[o.id];
+      const v = savedOpts[o.id];
       if (v !== undefined && checkOption(o, v) === null) opts[o.id] = v;
+    }
+    const cleanInputs: LabSession['inputs'] = {};
+    if (s.inputs && typeof s.inputs === 'object' && !Array.isArray(s.inputs)) {
+      for (const [k, raw] of Object.entries(s.inputs)) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        if (typeof raw.ref !== 'string' || typeof raw.name !== 'string') continue;
+        const entry: LabSession['inputs'][string] = { ref: raw.ref, name: raw.name };
+        if (typeof raw.bytes === 'number' && Number.isFinite(raw.bytes) && raw.bytes >= 0) {
+          entry.bytes = raw.bytes;
+        }
+        if (Array.isArray(raw.preview)) {
+          entry.preview = raw.preview.filter((line): line is string => typeof line === 'string');
+        }
+        cleanInputs[k] = entry;
+      }
     }
     this.session = {
       toolkit: this.toolkit,
-      title: s.title,
-      inputs: s.inputs ?? {},
+      title: typeof s.title === 'string' ? s.title : undefined,
+      inputs: cleanInputs,
       options: opts,
-      jobs: Array.isArray(s.jobs) ? s.jobs.filter((j) => typeof j === 'string').slice(-20) : [],
+      jobs: Array.isArray(s.jobs) ? s.jobs.filter((j): j is string => typeof j === 'string' && j.length > 0).slice(-20) : [],
       advanced: s.advanced === true,
     };
   }
@@ -366,7 +405,9 @@ export class LabView {
       this.saveTimer = null;
       if (this.destroyed) return;
       const first = Object.values(this.session.inputs)[0];
-      Object.assign(this.session, { title: first?.name ?? this.session.title ?? 'Untitled' });
+      Object.assign(this.session, {
+        title: first && typeof first.name === 'string' ? first.name : this.session.title ?? 'Untitled',
+      });
       void labApi.saveSession(this.sid, this.session).catch(() => undefined);
       try {
         localStorage.setItem(this.storageKey(), this.sid);
@@ -384,9 +425,13 @@ export class LabView {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
+    this.loadSeq += 1;
+    this.pollSeq += 1;
+    this.sessionSwitchSeq += 1;
     this.resultsRenderSeq += 1;
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
@@ -404,9 +449,14 @@ export class LabView {
 
   private render(): void {
     if (this.destroyed) return;
-    const focused = (document.activeElement as HTMLElement | null)?.dataset?.labOpt;
+    const active = typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
+    const focused = active && this.el.contains(active) ? active.dataset?.labOpt : undefined;
     this.renderInner();
-    if (focused) this.el.querySelector<HTMLElement>(`[data-lab-opt="${CSS.escape(focused)}"]`)?.focus();
+    if (focused) {
+      Array.from(this.el.querySelectorAll<HTMLElement>('[data-lab-opt]'))
+        .find((el) => el.dataset.labOpt === focused)
+        ?.focus();
+    }
   }
 
   private renderInner(): void {
@@ -472,13 +522,15 @@ export class LabView {
     const spec = m?.inputs.find((i) => i.id === slot);
     if (!m || !spec) return '';
     const cur = this.session.inputs[slot];
-    const accept = spec.extensions.join(',');
+    const accept = (Array.isArray(spec.extensions) ? spec.extensions : []).join(',');
     const sel = resolveSelectedObjectForSlot(m, spec, this.selectedObject());
     const safeSlot = escapeHtml(slot);
     const noteId = `lab-${this.viewId}-${slot.replace(/[^a-zA-Z0-9_-]/g, '_')}-selected-note`;
     const noteHtml = sel.supported
       ? `<span class="lab-obj-note" id="${noteId}" data-lab-selected-ready="${safeSlot}">Selected: ${escapeHtml(sel.name ?? '')}</span>`
       : `<span class="lab-obj-note" id="${noteId}" data-lab-selected-note="${safeSlot}">${escapeHtml(sel.reason)}</span>`;
+    const hasBytes = typeof cur?.bytes === 'number' && Number.isFinite(cur.bytes) && cur.bytes > 0;
+    const previewLines = Array.isArray(cur?.preview) ? cur.preview.filter((l): l is string => typeof l === 'string') : [];
     return `
       <div class="lab-field" data-lab-input="${safeSlot}">
         <span data-tooltip="${escapeHtml(spec.help ?? '')}">${formatInlineLatexHtml(spec.label)}${spec.required ? '' : ' (optional)'}</span>
@@ -488,8 +540,8 @@ export class LabView {
           <button type="button" class="lab-btn" data-lab-use-selected="${safeSlot}" data-tooltip="${escapeHtml(sel.reason)}" aria-describedby="${noteId}" ${sel.supported ? '' : 'disabled'}>Use selected object</button>
         </div>
         ${noteHtml}
-        ${cur ? `<span class="lab-file-name" data-lab-file-name>${escapeHtml(cur.name)}${cur.bytes ? ` (${escapeHtml(Number(cur.bytes).toLocaleString())} bytes)` : ''}</span>` : '<span>No file</span>'}
-        ${cur?.preview?.length ? `<details><summary>Preview</summary><pre class="lab-pre">${escapeHtml(cur.preview.join('\n'))}</pre></details>` : ''}
+        ${cur ? `<span class="lab-file-name" data-lab-file-name>${escapeHtml(cur.name)}${hasBytes ? ` (${escapeHtml(cur.bytes!.toLocaleString())} bytes)` : ''}</span>` : '<span>No file</span>'}
+        ${previewLines.length ? `<details><summary>Preview</summary><pre class="lab-pre">${escapeHtml(previewLines.join('\n'))}</pre></details>` : ''}
       </div>`;
   }
 
@@ -505,14 +557,17 @@ export class LabView {
     }
     let control: string;
     if (o.type === 'enum') {
-      control = `<select ${attrs}>${(o.choices ?? [])
+      const choices = Array.isArray(o.choices) ? o.choices : [];
+      control = `<select ${attrs}>${choices
         .map((c) => `<option value="${escapeHtml(c)}" ${c === v ? 'selected' : ''}>${escapeHtml(c)}</option>`)
         .join('')}</select>`;
     } else if (o.type === 'string') {
       control = `<input type="text" ${attrs} value="${escapeHtml(String(v ?? ''))}" />`;
     } else {
       const step = o.type === 'int' ? '1' : 'any';
-      control = `<input type="number" step="${step}" ${o.min != null ? `min="${o.min}"` : ''} ${o.max != null ? `max="${o.max}"` : ''} ${attrs} value="${escapeHtml(String(v ?? ''))}" />`;
+      const minAttr = typeof o.min === 'number' && Number.isFinite(o.min) ? `min="${o.min}"` : '';
+      const maxAttr = typeof o.max === 'number' && Number.isFinite(o.max) ? `max="${o.max}"` : '';
+      control = `<input type="number" step="${step}" ${minAttr} ${maxAttr} ${attrs} value="${escapeHtml(String(v ?? ''))}" />`;
     }
     return `<label class="lab-field" for="lab-${escapeHtml(this.toolkit)}-${escapeHtml(o.id)}" data-invalid="${bad ? '1' : '0'}">${label}${control}${bad ? `<span class="lab-err">Must be ${escapeHtml(bad)}</span>` : ''}</label>`;
   }
@@ -525,7 +580,7 @@ export class LabView {
   }
 
   private isRunning(): boolean {
-    const s = this.jobView?.job.status;
+    const s = this.jobView?.job?.status;
     return s === 'queued' || s === 'running';
   }
 
@@ -533,27 +588,31 @@ export class LabView {
     const host = this.el.querySelector<HTMLElement>('[data-lab-drawer]');
     if (!host) return;
     const jv = this.jobView;
-    if (!jv) {
+    if (!jv || !jv.job) {
       host.innerHTML = `<div class="lab-empty" style="padding:6px">${
         this.engine?.available ? 'Choose a file and run' : `${escapeHtml(this.manifest?.upstream.package ?? '')} is not installed in this interpreter. Install it, or use the built-in kernel.`
       }</div>`;
       return;
     }
-    const st = jv.job.status;
-    const indet = st === 'running' && jv.progress === null;
-    const pct = st === 'succeeded' ? 100 : Math.round((jv.progress ?? 0) * 100);
+    const st = typeof jv.job.status === 'string' && jv.job.status ? jv.job.status : 'unknown';
+    const statusLabel = st.charAt(0).toUpperCase() + st.slice(1);
+    const hasProgress = typeof jv.progress === 'number' && Number.isFinite(jv.progress);
+    const indet = st === 'running' && !hasProgress;
+    const pct = st === 'succeeded' ? 100 : indet ? 0 : Math.max(0, Math.min(100, Math.round((hasProgress ? jv.progress! : 0) * 100)));
+    const artifacts = Array.isArray(jv.artifacts) ? jv.artifacts : [];
+    const messages = Array.isArray(jv.messages) ? jv.messages : [];
     host.innerHTML = `
       <div class="lab-card-head">
-        <span data-lab-status="${escapeHtml(st)}">${escapeHtml(st[0].toUpperCase() + st.slice(1))}</span>
+        <span data-lab-status="${escapeHtml(st)}">${escapeHtml(statusLabel)}</span>
         <span style="color:var(--text-secondary,#94a3b8);font-weight:400">${escapeHtml(jv.stage ?? '')}</span>
         <span class="lab-spacer"></span>
         <button type="button" class="lab-btn" data-lab-log>Full log</button>
-        <button type="button" class="lab-btn" data-lab-runpy ${jv.artifacts.some((a) => a.path === 'run.py') ? '' : 'disabled'}>run.py</button>
-        <button type="button" class="lab-btn" data-lab-export ${TERMINAL_STATUSES.includes(st) ? '' : 'disabled'}>Export</button>
+        <button type="button" class="lab-btn" data-lab-runpy ${artifacts.some((a) => a && a.path === 'run.py') ? '' : 'disabled'}>run.py</button>
+        <button type="button" class="lab-btn" data-lab-export ${TERMINAL_STATUSES.includes(st as typeof TERMINAL_STATUSES[number]) ? '' : 'disabled'}>Export</button>
       </div>
       <div class="lab-progress" data-indeterminate="${indet ? '1' : '0'}" role="progressbar" aria-valuemin="0" aria-valuemax="100" ${indet ? '' : `aria-valuenow="${pct}"`}><div style="width:${indet ? 30 : pct}%"></div></div>
       ${jv.job.error ? `<div class="lab-error" role="alert">${escapeHtml(jv.job.error)}</div>` : ''}
-      <details ${st === 'failed' ? 'open' : ''}><summary>Log</summary><pre class="lab-log">${escapeHtml(jv.log_tail || jv.messages.join('\n'))}</pre></details>
+      <details ${st === 'failed' ? 'open' : ''}><summary>Log</summary><pre class="lab-log">${escapeHtml(jv.log_tail || messages.join('\n'))}</pre></details>
     `;
     const id = jv.job.job_id;
     host.querySelector('[data-lab-log]')?.addEventListener('click', () => void this.download(id, 'log', `${id}-log.txt`));
@@ -565,15 +624,16 @@ export class LabView {
     if (this.destroyed) return;
     const host = this.resultsEl;
     const jv = this.jobView;
-    const shown = jv?.artifacts.filter((a) => a.type === 'table' || a.type === 'figure') ?? [];
-    if (!jv || shown.length === 0) {
+    const artifacts = Array.isArray(jv?.artifacts) ? jv.artifacts : [];
+    const shown = artifacts.filter((a) => a && (a.type === 'table' || a.type === 'figure') && typeof a.path === 'string');
+    if (!jv || !jv.job || shown.length === 0) {
       this.resultsRenderSeq += 1;
       this.renderedArtifactsFor = null;
       this.revokeObjectUrls();
-      host.innerHTML = `<div class="lab-card lab-empty">${jv && !TERMINAL_STATUSES.includes(jv.job.status) ? 'Running' : 'Results appear here'}</div>`;
+      host.innerHTML = `<div class="lab-card lab-empty">${jv?.job && !TERMINAL_STATUSES.includes(jv.job.status) ? 'Running' : 'Results appear here'}</div>`;
       return;
     }
-    const key = `${jv.job.job_id}:${shown.length}`;
+    const key = `${jv.job.job_id}:${shown.map((a) => `${a.type}:${a.path}`).join(',')}`;
     if (this.renderedArtifactsFor === key) return;
     this.renderedArtifactsFor = key;
     const seq = ++this.resultsRenderSeq;
@@ -581,30 +641,45 @@ export class LabView {
     host.innerHTML = '';
     for (const a of shown) {
       if (this.destroyed || seq !== this.resultsRenderSeq) return;
+      const safeLabel = typeof a.label === 'string' && a.label ? a.label : a.path;
       const card = document.createElement('div');
       card.className = `lab-card ${a.type === 'figure' ? 'lab-figure' : ''}`;
       card.dataset.labArtifact = a.type;
-      card.innerHTML = `<div class="lab-card-head"><span>${formatInlineLatexHtml(a.label)}</span><span class="lab-spacer"></span></div><div class="lab-empty">Loading</div>`;
+      card.innerHTML = `<div class="lab-card-head"><span>${formatInlineLatexHtml(safeLabel)}</span><span class="lab-spacer"></span></div><div class="lab-empty">Loading</div>`;
       host.appendChild(card);
       try {
         const blob = await labApi.fileBlob(jv.job.job_id, a.path);
         if (this.destroyed || seq !== this.resultsRenderSeq) return;
-        const body = card.lastElementChild as HTMLElement;
+        const body = card.lastElementChild as HTMLElement | null;
+        if (!body) continue;
         if (a.type === 'figure') {
           const url = URL.createObjectURL(blob);
           this.objectUrls.push(url);
-          body.outerHTML = `<img src="${url}" alt="${escapeHtml(a.label.replace(/\$/g, ''))}" />`;
+          const img = document.createElement('img');
+          img.src = url;
+          img.alt = safeLabel.replace(/\$/g, '');
+          body.replaceWith(img);
         } else {
           const text = await blob.text();
           if (this.destroyed || seq !== this.resultsRenderSeq) return;
-          const table = JSON.parse(text) as LabTable;
-          body.outerHTML = this.tableHtml(table);
+          const parsed = JSON.parse(text) as LabTable | null;
+          if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.columns) || !Array.isArray(parsed.rows)) {
+            throw new Error('Invalid table payload');
+          }
+          const table: LabTable = {
+            columns: parsed.columns,
+            rows: parsed.rows.filter((r): r is LabValue[] => Array.isArray(r)),
+          };
+          const tmp = document.createElement('div');
+          tmp.innerHTML = this.tableHtml(table);
+          const wrap = tmp.firstElementChild;
+          if (wrap) body.replaceWith(wrap);
           const btn = document.createElement('button');
           btn.type = 'button';
           btn.className = 'lab-btn';
           btn.textContent = 'CSV';
           btn.addEventListener('click', () => {
-            const head = table.columns.map((c) => (c.unit ? `${c.id} [${c.unit}]` : c.id));
+            const head = table.columns.map((c) => (c?.unit ? `${String(c.id ?? '')} [${String(c.unit)}]` : String(c?.id ?? '')));
             const name = a.path.split('/').pop()?.replace(/\.json$/, '.csv') ?? 'table.csv';
             downloadTextFile(buildCsvContent(head, table.rows), name, 'text/csv;charset=utf-8');
           });
@@ -612,16 +687,26 @@ export class LabView {
         }
       } catch (e) {
         if (this.destroyed || seq !== this.resultsRenderSeq) return;
-        (card.lastElementChild as HTMLElement).textContent = `Could not load: ${e instanceof Error ? e.message : String(e)}`;
+        const errEl = card.lastElementChild as HTMLElement | null;
+        if (errEl) errEl.textContent = `Could not load: ${e instanceof Error ? e.message : String(e)}`;
       }
     }
   }
 
   private tableHtml(t: LabTable): string {
-    const head = t.columns
-      .map((c) => `<th>${formatInlineLatexHtml(c.label)}${c.unit ? ` <span style="font-weight:400">[${formatInlineLatexHtml(c.unit.replace('^-3', '$^{-3}$'))}]</span>` : ''}</th>`)
+    const cols = Array.isArray(t?.columns) ? t.columns : [];
+    const rowsData = Array.isArray(t?.rows) ? t.rows : [];
+    const head = cols
+      .map((c) => {
+        const label = typeof c?.label === 'string' ? c.label : String(c?.id ?? '');
+        const unit = typeof c?.unit === 'string' ? c.unit : '';
+        return `<th>${formatInlineLatexHtml(label)}${unit ? ` <span style="font-weight:400">[${formatInlineLatexHtml(unit.replace('^-3', '$^{-3}$'))}]</span>` : ''}</th>`;
+      })
       .join('');
-    const rows = t.rows.map((r) => `<tr>${r.map((v) => `<td>${escapeHtml(formatCell(v))}</td>`).join('')}</tr>`).join('');
+    const rows = rowsData
+      .filter((r): r is LabValue[] => Array.isArray(r))
+      .map((r) => `<tr>${r.map((v) => `<td>${escapeHtml(formatCell(v))}</td>`).join('')}</tr>`)
+      .join('');
     return `<div class="lab-table-wrap"><table class="lab-table"><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
@@ -654,8 +739,10 @@ export class LabView {
     });
     root.querySelectorAll<HTMLElement>('[data-lab-example]').forEach((el) => {
       el.addEventListener('click', () => {
+        if (this.destroyed) return;
         const slot = el.dataset.labExample ?? '';
-        const ex = this.manifest?.inputs.find((i) => i.id === slot)?.example ?? 'example';
+        const rawEx = this.manifest?.inputs.find((i) => i.id === slot)?.example;
+        const ex = typeof rawEx === 'string' && rawEx ? rawEx : 'example';
         this.session.inputs[slot] = { ref: 'example', name: ex.split('/').pop() ?? ex };
         this.scheduleSave();
         this.render();
@@ -683,21 +770,42 @@ export class LabView {
       el.addEventListener('click', () => void this.run(el.dataset.labRun ?? '')),
     );
     root.querySelector('[data-lab-cancel]')?.addEventListener('click', () => {
-      const id = this.jobView?.job.job_id;
-      if (id) void labApi.cancel(id).catch((e) => this.notify('Cancel failed', String(e)));
+      const id = this.jobView?.job?.job_id;
+      if (id) void labApi.cancel(id).catch((e) => { if (!this.destroyed) this.notify('Cancel failed', String(e)); });
     });
     root.querySelector('[data-lab-install]')?.addEventListener('click', () => void this.install());
     root.querySelector('[data-lab-builtin]')?.addEventListener('click', () => this.opts.onOpenBuiltin?.());
     root.querySelector('[data-lab-new]')?.addEventListener('click', () => this.switchSession(newSessionId(), null));
     root.querySelector<HTMLSelectElement>('[data-lab-recent]')?.addEventListener('change', (e) => {
+      if (this.destroyed) return;
       const sid = (e.target as HTMLSelectElement).value;
-      if (sid !== this.sid) void labApi.getSession(sid).then((s) => this.switchSession(sid, s));
+      if (!sid || sid === this.sid) return;
+      const seq = ++this.sessionSwitchSeq;
+      void labApi.getSession(sid)
+        .then((s) => {
+          if (this.destroyed || seq !== this.sessionSwitchSeq) return;
+          this.switchSession(sid, s);
+        })
+        .catch((err) => {
+          if (this.destroyed || seq !== this.sessionSwitchSeq) return;
+          this.notify('Session load failed', err instanceof Error ? err.message : String(err));
+        });
     });
   }
 
   private switchSession(sid: string, s: LabSession | null): void {
-    if (this.pollTimer) clearTimeout(this.pollTimer);
+    if (this.destroyed) return;
+    this.loadSeq += 1;
+    this.pollSeq += 1;
+    this.sessionSwitchSeq += 1;
+    this.resultsRenderSeq += 1;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    this.revokeObjectUrls();
     this.sid = sid;
+    this.busy = false;
     this.jobView = null;
     this.renderedArtifactsFor = null;
     this.session = { toolkit: this.toolkit, inputs: {}, options: this.manifest ? defaultOptions(this.manifest) : {}, jobs: [], advanced: this.session.advanced };
@@ -709,50 +817,73 @@ export class LabView {
     }
     this.render();
     const last = this.session.jobs[this.session.jobs.length - 1];
-    if (last) void this.poll(last);
+    if (typeof last === 'string' && last) void this.poll(last);
   }
 
   private async uploadFile(slot: string, file: File): Promise<void> {
+    if (this.destroyed || !slot) return;
+    const sid = this.sid;
+    const switchSeq = this.sessionSwitchSeq;
     try {
-      const r = await labApi.upload(this.sid, this.toolkit, slot, file);
+      const r = await labApi.upload(sid, this.toolkit, slot, file);
+      if (this.destroyed || this.sid !== sid || this.sessionSwitchSeq !== switchSeq) return;
       this.session.inputs[slot] = { ref: r.ref, name: r.name, bytes: r.bytes, preview: r.preview };
       this.scheduleSave();
     } catch (e) {
+      if (this.destroyed || this.sid !== sid || this.sessionSwitchSeq !== switchSeq) return;
       this.notify('Upload failed', e instanceof Error ? e.message : String(e));
     }
-    this.render();
+    if (!this.destroyed) this.render();
   }
 
   private async run(action: string): Promise<void> {
-    if (!this.canRun()) return;
+    if (this.destroyed || !this.canRun()) return;
+    const sid = this.sid;
+    const switchSeq = this.sessionSwitchSeq;
     this.busy = true;
     this.render();
     try {
       const inputs = Object.fromEntries(Object.entries(this.session.inputs).map(([k, v]) => [k, v.ref]));
-      const { job_id } = await labApi.run({ toolkit: this.toolkit, action, session_id: this.sid, inputs, options: this.session.options });
+      const { job_id } = await labApi.run({ toolkit: this.toolkit, action, session_id: sid, inputs, options: this.session.options });
+      if (this.destroyed || this.sid !== sid || this.sessionSwitchSeq !== switchSeq) return;
       this.session.jobs = [...this.session.jobs, job_id].slice(-20);
       this.scheduleSave();
       this.renderedArtifactsFor = null;
       await this.poll(job_id);
     } catch (e) {
+      if (this.destroyed || this.sid !== sid || this.sessionSwitchSeq !== switchSeq) return;
       this.notify('Run failed', e instanceof Error ? e.message : String(e));
     } finally {
-      this.busy = false;
-      this.render();
+      if (!this.destroyed && this.sid === sid && this.sessionSwitchSeq === switchSeq) {
+        this.busy = false;
+        this.render();
+      }
     }
   }
 
   private async poll(jobId: string): Promise<void> {
-    if (this.pollTimer) clearTimeout(this.pollTimer);
+    if (this.destroyed || !jobId) return;
+    const seq = ++this.pollSeq;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    let nextView: LabJobView;
     try {
-      this.jobView = await labApi.job(jobId);
+      nextView = await labApi.job(jobId);
     } catch {
-      if (this.destroyed) return;
+      if (this.destroyed || seq !== this.pollSeq) return;
       this.jobView = null;
       this.render();
       return;
     }
-    if (this.destroyed) return;
+    if (this.destroyed || seq !== this.pollSeq) return;
+    if (!nextView || typeof nextView !== 'object' || !nextView.job) {
+      this.jobView = null;
+      this.render();
+      return;
+    }
+    this.jobView = nextView;
     const done = TERMINAL_STATUSES.includes(this.jobView.job.status);
     if (done) {
       this.render();
@@ -762,27 +893,35 @@ export class LabView {
     this.renderDrawer();
     void this.renderResults();
     this.el.querySelector<HTMLButtonElement>('[data-lab-cancel]')?.removeAttribute('disabled');
-    this.pollTimer = setTimeout(() => void this.poll(jobId), POLL_MS);
+    this.pollTimer = setTimeout(() => {
+      this.pollTimer = null;
+      if (this.destroyed || seq !== this.pollSeq) return;
+      void this.poll(jobId);
+    }, POLL_MS);
   }
 
   private async install(): Promise<void> {
     const id = this.manifest?.upstream.backend_id;
-    if (!id || this.installing) return;
+    if (this.destroyed || !id || this.installing) return;
     this.installing = true;
     this.installLog = '';
     this.render();
     let last: string | null = null;
     const res = await installBackendPackage(id, (line) => {
+      if (this.destroyed) return;
       last = line;
       this.installLog = `${this.installLog}${line}\n`.slice(-6000);
       const pre = this.el.querySelector('[data-lab-install-log]');
       if (pre) pre.textContent = this.installLog;
     }).catch((e) => ({ ok: false, code: null, error: String(e) }));
+    if (this.destroyed) return;
     this.installing = false;
     if (res.ok) {
       this.installLog = '';
-      this.engine = (await labApi.getLab(this.toolkit).catch(() => null))?.engine ?? this.engine;
-      this.notify(`${this.manifest?.upstream.package} installed`);
+      const updated = await labApi.getLab(this.toolkit).catch(() => null);
+      if (this.destroyed) return;
+      this.engine = updated?.engine ?? this.engine;
+      this.notify(`${this.manifest?.upstream.package ?? 'Package'} installed`);
     } else {
       this.notify('Install failed', installFailureLine(res, last));
     }
@@ -791,17 +930,21 @@ export class LabView {
 
   private async download(id: string, what: 'log' | 'export', name: string): Promise<void> {
     try {
-      triggerBlobDownload(await labApi.blob(id, what), name);
+      const blob = await labApi.blob(id, what);
+      if (this.destroyed) return;
+      triggerBlobDownload(blob, name);
     } catch (e) {
-      this.notify('Download failed', String(e));
+      if (!this.destroyed) this.notify('Download failed', String(e));
     }
   }
 
   private async downloadFile(id: string, path: string, name: string): Promise<void> {
     try {
-      triggerBlobDownload(await labApi.fileBlob(id, path), name);
+      const blob = await labApi.fileBlob(id, path);
+      if (this.destroyed) return;
+      triggerBlobDownload(blob, name);
     } catch (e) {
-      this.notify('Download failed', String(e));
+      if (!this.destroyed) this.notify('Download failed', String(e));
     }
   }
 
