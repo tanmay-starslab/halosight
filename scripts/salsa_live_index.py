@@ -36,11 +36,18 @@ def main():
             if not key:
                 continue
             try:
-                files = json.loads(get(f"{BASE}/api/{sim}/files/{listing}/", key))["files"]
+                payload = json.loads(get(f"{BASE}/api/{sim}/files/{listing}/", key))
             except urllib.error.HTTPError as e:
                 print(f"{sim} {listing}: HTTP {e.code}", file=sys.stderr)
                 continue
-            names.update(u.rsplit("/", 1)[-1] for u in files)
+            except json.JSONDecodeError as e:
+                print(f"{sim} {listing}: invalid JSON ({e.msg})", file=sys.stderr)
+                continue
+            files = payload.get("files") if isinstance(payload, dict) else None
+            if not isinstance(files, list):
+                print(f"{sim} {listing}: missing 'files' list", file=sys.stderr)
+                continue
+            names.update(u.rsplit("/", 1)[-1] for u in files if isinstance(u, str))
     print("\n".join(sorted(names)))
 
 

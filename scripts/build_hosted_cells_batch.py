@@ -69,23 +69,51 @@ def sha256(path: Path) -> str:
 
 def verify(gas: str, galaxy_json: str, half_kpc: float = 400.0) -> dict:
     """Raise AssertionError on any failed check; return the facts that passed."""
-    gal = json.loads(Path(galaxy_json).read_text())
+    try:
+        gal = json.loads(Path(galaxy_json).read_text())
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AssertionError(f"invalid galaxy.json: {exc}") from exc
+    if not isinstance(gal, dict):
+        raise AssertionError("galaxy.json must be a JSON object")
+    for req_key in ("center_kpc", "xhat", "yhat", "Lhat"):
+        if req_key not in gal:
+            raise AssertionError(f"galaxy.json missing required key {req_key!r}")
+    try:
+        center = np.asarray(gal["center_kpc"], dtype=float)
+        want = np.asarray([gal["xhat"], gal["yhat"], gal["Lhat"]], dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise AssertionError(f"invalid galaxy.json frame/centre: {exc}") from exc
+    assert center.shape == (3,) and np.all(np.isfinite(center)), "invalid galaxy.json center_kpc"
+    assert want.shape == (3, 3) and np.all(np.isfinite(want)), "invalid galaxy.json frame"
     size = Path(gas).stat().st_size
     with open(gas, "rb") as f:
-        magic, ver, n, _z, _box, cx, cy, cz, rvir, code, flags = HEADER.unpack(f.read(HEADER.size))
+        hdr_bytes = f.read(HEADER.size)
+        assert len(hdr_bytes) == HEADER.size, f"truncated CGS1 header ({len(hdr_bytes)} < {HEADER.size} B)"
+        magic, ver, n, _z, _box, cx, cy, cz, rvir, code, flags = HEADER.unpack(hdr_bytes)
         assert magic == b"CGS1" and 1 <= ver <= 4, f"bad magic/version {magic} {ver}"
         assert n > 0, "empty bundle"
         assert code != SYNTHETIC_CODE, "Synthetic bundle"
         assert flags & FLAG["elem"] and flags & FLAG["hfrac"], "no tracked element fractions / X_H"
         assert not flags & (FLAG["bh"] | FLAG["star_kin"]), "stars or black holes present"
         assert size <= MAX_BYTES, f"{size} B exceeds the server cap"
-        assert np.allclose([cx, cy, cz], gal["center_kpc"], atol=CENTER_TOL_KPC), "header centre != galaxy.json"
+        assert np.allclose([cx, cy, cz], center, atol=CENTER_TOL_KPC), "header centre != galaxy.json"
         # Trailers sit at the end in the order cosmology, vsys, basis, periodic origin, crop radius.
         tail = (8 if flags & FLAG["crop"] else 0) + (24 if flags & FLAG["porigin"] else 0)
         assert flags & FLAG["basis"], "no file_to_local_basis trailer"
+        extra_cols = (
+            (3 if flags & FLAG["bfield"] else 0)
+            + (1 if flags & FLAG["ne"] else 0)
+            + (1 if flags & FLAG["sfr"] else 0)
+            + (1 if flags & FLAG["dust"] else 0)
+            + 7
+            + 1
+        )
+        cosmo_bytes = 24 if flags & FLAG["cosmo"] else 0
+        vsys_bytes = 24 if flags & FLAG["vsys"] else 0
+        min_size = HEADER.size + (12 + extra_cols) * n * 4 + 80 + cosmo_bytes + vsys_bytes + 72 + tail
+        assert size >= min_size, f"truncated CGS1 bundle ({size} < {min_size} B)"
         f.seek(size - tail - 72)
         basis = np.array(struct.unpack("<9d", f.read(72))).reshape(3, 3)
-        want = np.array([gal["xhat"], gal["yhat"], gal["Lhat"]])
         assert np.allclose(basis, want, atol=1e-6), "file_to_local_basis != [xhat; yhat; Lhat]"
         vsys = np.zeros(3)
         if flags & FLAG["vsys"]:
@@ -93,7 +121,9 @@ def verify(gas: str, galaxy_json: str, half_kpc: float = 400.0) -> dict:
             vsys = np.array(struct.unpack("<3d", f.read(24)))
         assert not vsys.any(), f"trailer vsys {vsys} != 0 (cells are already relative to SubhaloVel)"
         f.seek(HEADER.size)
-        cols = np.fromfile(f, dtype="<f4", count=12 * n).reshape(12, n)
+        raw_cols = np.fromfile(f, dtype="<f4", count=12 * n)
+        assert raw_cols.size == 12 * n, f"truncated CGS1 columns ({raw_cols.size} < {12 * n})"
+        cols = raw_cols.reshape(12, n)
     assert np.isfinite(cols).all(), "non-finite values in the first 12 columns"
     r = np.sqrt(cols[0] ** 2 + cols[1] ** 2 + cols[2] ** 2)
     # Cutouts keep every cell reaching into a cube (or sphere) of half-width 400 kpc about center_kpc in

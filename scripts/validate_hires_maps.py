@@ -126,15 +126,28 @@ class Srv:
 
 def decode_bin(raw):
     """CGSBIN01: header json with {"$cgsbin": [dtype, byte_offset, len]} placeholders into the data section."""
+    if len(raw) < 12 or raw[:8] != b"CGSBIN01":
+        raise ValueError("not a CGSBIN01 payload")
     hl = struct.unpack("<I", raw[8:12])[0]
+    if 12 + hl > len(raw):
+        raise ValueError("CGSBIN01 header overruns the payload")
     hdr = json.loads(raw[12 : 12 + hl])
     data = memoryview(raw)[(12 + hl + 7) // 8 * 8 :]
+    widths = {"f32": ("<f4", 4), "f64": ("<f8", 8)}
 
     def walk(o):
         if isinstance(o, dict):
             if "$cgsbin" in o:
-                dt, off, n = o["$cgsbin"]
-                return np.frombuffer(data, dtype="<f4" if dt == "f32" else "<f8", count=n, offset=off).copy()
+                ref = o["$cgsbin"]
+                if not (isinstance(ref, list) and len(ref) == 3 and ref[0] in widths):
+                    raise ValueError(f"invalid $cgsbin descriptor: {ref!r}")
+                dt, off, n = ref
+                if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (off, n)):
+                    raise ValueError(f"invalid $cgsbin bounds: {ref!r}")
+                np_dt, width = widths[dt]
+                if off + n * width > len(data):
+                    raise ValueError("CGSBIN01 block overruns the payload")
+                return np.frombuffer(data, dtype=np_dt, count=n, offset=off).copy()
             return {k: walk(v) for k, v in o.items()}
         if isinstance(o, list):
             return [walk(v) for v in o]
@@ -154,11 +167,12 @@ class Bundle:
         self.bytes = os.path.getsize(path)
         with open(path, "rb") as f:
             hdr = f.read(72)
+            if len(hdr) < 72:
+                raise ValueError(f"truncated CGS1 header ({len(hdr)} < 72 B)")
             self.magic, self.ver, self.n = struct.unpack("<4sIQ", hdr[:16])
             self.flags = struct.unpack("<I", hdr[68:72])[0]
             assert self.magic == b"CGS1", self.magic
             n = self.n
-            cols = np.fromfile(f, "<f4", 12 * n).reshape(12, n)
             skip = 0
             fl = self.flags
             if fl & 1:
@@ -168,9 +182,22 @@ class Bundle:
                     skip += 1
             if fl & (1 << 6):
                 skip += 7 + (1 if fl & (1 << 7) else 0)
+            min_bytes = 72 + (12 + skip) * 4 * n + 72 + 8
+            if self.bytes < min_bytes:
+                raise ValueError(f"truncated CGS1 bundle ({self.bytes} < {min_bytes} B)")
+            cols = np.fromfile(f, "<f4", 12 * n)
+            if cols.size != 12 * n:
+                raise ValueError(f"truncated CGS1 columns ({cols.size} < {12 * n})")
+            cols = cols.reshape(12, n)
             f.seek(skip * 4 * n, 1)
-            fr = struct.unpack("<9d", f.read(72))
-            nstar = struct.unpack("<Q", f.read(8))[0]
+            fr_raw = f.read(72)
+            if len(fr_raw) < 72:
+                raise ValueError("truncated CGS1 frame trailer")
+            fr = struct.unpack("<9d", fr_raw)
+            nstar_raw = f.read(8)
+            if len(nstar_raw) < 8:
+                raise ValueError("truncated CGS1 star count")
+            nstar = struct.unpack("<Q", nstar_raw)[0]
         self.xhat, self.yhat, self.lhat = (np.array(fr[i : i + 3]) for i in (0, 3, 6))
         self.nstar = nstar
         c = cols.astype(np.float64)

@@ -53,18 +53,29 @@ def to_viz_frame(
     With `subhalo_vel_kms` (box frame) velocities become R (v_box - SubhaloVel), the convention of the
     library spectra; the bridge itself subtracts its own inner-gas systemic velocity."""
     rows = np.asarray(rows, dtype=np.float64)
-    if not np.allclose(rows @ rows.T, np.eye(3), atol=1e-6):
+    if rows.shape != (3, 3) or not np.allclose(rows @ rows.T, np.eye(3), atol=1e-6):
         raise ValueError("viz frame rows are not orthonormal")
-    off = np.asarray(meta["center_kpc"], dtype=np.float64) - np.asarray(center, dtype=np.float64)
-    if np.linalg.norm(off) > CENTER_TOL_KPC:
+    meta_center = np.asarray(meta["center_kpc"], dtype=np.float64)
+    viz_center = np.asarray(center, dtype=np.float64)
+    if meta_center.shape != (3,) or viz_center.shape != (3,):
+        raise ValueError("centre coordinates must have shape (3,)")
+    off = meta_center - viz_center
+    if not np.all(np.isfinite(off)) or np.linalg.norm(off) > CENTER_TOL_KPC:
         raise ValueError(f"bridge centre differs from the viz centre by {off} kpc")
     voff = np.zeros(3)
     if subhalo_vel_kms is not None:
+        v_sys = np.asarray(meta["v_sys_box_kms"], dtype=np.float64)
+        v_sub = np.asarray(subhalo_vel_kms, dtype=np.float64)
+        if v_sys.shape != (3,) or v_sub.shape != (3,) or not np.all(np.isfinite(v_sys)) or not np.all(np.isfinite(v_sub)):
+            raise ValueError("velocity vectors must be finite with shape (3,)")
         # v_local = B (v_box - v_sys) so R (v_box - SubhaloVel) = R B^T v_local + R (v_sys - SubhaloVel).
-        voff = rows @ (np.asarray(meta["v_sys_box_kms"], dtype=np.float64) - np.asarray(subhalo_vel_kms, dtype=np.float64))
+        voff = rows @ (v_sys - v_sub)
     # Bridge cells are local = B (x_box - c_b); viz wants R (x_box - c_v) = R B^T local + R (c_b - c_v).
     poff = rows @ off
-    m = rows @ np.asarray(meta["file_to_local_basis"], dtype=np.float64).T
+    basis = np.asarray(meta["file_to_local_basis"], dtype=np.float64)
+    if basis.shape != (3, 3) or not np.all(np.isfinite(basis)):
+        raise ValueError("file_to_local_basis must be finite with shape (3, 3)")
+    m = rows @ basis.T
     # The bridge rotated gas, B field, stars and black holes alike; all must move together.
     for block in (arrays, stars, arrays.get("_black_holes")):
         if block is None:

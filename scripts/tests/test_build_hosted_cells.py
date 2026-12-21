@@ -119,3 +119,84 @@ def test_two_kpc_centre_offset_is_still_refused(bhc):
     meta, arrays, r, _, _ = _case(center)
     with pytest.raises(ValueError, match="centre"):
         bhc.to_viz_frame(meta, arrays, r.tolist(), (center + [2.0, 0, 0]).tolist(), 246.35, 400.0)
+
+
+def test_non_3x3_or_non_finite_rows_and_centres_refused(bhc):
+    center = np.array([100.0, 200.0, 300.0])
+    meta, arrays, r, _, _ = _case(center)
+    # (3, 4) matrix with orthonormal rows satisfies rows @ rows.T == eye(3) yet is not a 3D frame.
+    rect = np.hstack([np.eye(3), np.zeros((3, 1))])
+    with pytest.raises(ValueError, match="orthonormal"):
+        bhc.to_viz_frame(meta, arrays, rect.tolist(), center.tolist(), 246.35, 400.0)
+    with pytest.raises(ValueError, match="orthonormal"):
+        bhc.to_viz_frame(meta, arrays, np.eye(2).tolist(), center.tolist(), 246.35, 400.0)
+    with pytest.raises(ValueError, match="centre"):
+        bhc.to_viz_frame(meta, arrays, r.tolist(), [float("nan"), 200.0, 300.0], 246.35, 400.0)
+    with pytest.raises(ValueError, match="shape"):
+        bhc.to_viz_frame(meta, arrays, r.tolist(), [100.0, 200.0], 246.35, 400.0)
+    meta_bad_basis = dict(meta, file_to_local_basis=np.full((3, 3), np.nan).tolist())
+    with pytest.raises(ValueError, match="file_to_local_basis"):
+        bhc.to_viz_frame(meta_bad_basis, arrays, r.tolist(), center.tolist(), 246.35, 400.0)
+    meta_bad_vsys = dict(meta, v_sys_box_kms=(float("nan"), 0.0, 0.0))
+    with pytest.raises(ValueError, match="velocity"):
+        bhc.to_viz_frame(meta_bad_vsys, arrays, r.tolist(), center.tolist(), 246.35, 400.0, subhalo_vel_kms=[0.0, 0.0, 0.0])
+
+
+def test_empty_arrays_rotate_cleanly(bhc):
+    center = np.array([10.0, 20.0, 30.0])
+    r = _rot(7)
+    meta = {
+        "center_kpc": tuple(center),
+        "file_to_local_basis": _rot(5).tolist(),
+        "v_sys_box_kms": (0.0, 0.0, 0.0),
+        "rvir_kpc": 0.0,
+        "box_size_kpc": 0.0,
+    }
+    empty = np.array([], dtype="<f4")
+    arrays = {k: empty.copy() for keys in bhc.VECTOR_KEYS for k in keys}
+    stars = {k: empty.copy() for k in (*bhc.VECTOR_KEYS[0], *bhc.VECTOR_KEYS[1])}
+    bhc.to_viz_frame(meta, arrays, r.tolist(), center.tolist(), 150.0, 400.0, stars=stars, subhalo_vel_kms=[1.0, 2.0, 3.0])
+    for block in (arrays, stars):
+        for k, v in block.items():
+            assert v.shape == (0,) and v.dtype == np.dtype("<f4")
+    assert meta["rvir_kpc"] == 150.0
+    assert meta["box_size_kpc"] == 800.0
+
+
+def test_refuse_subsample_by_count_and_frame_from_galaxy_missing_keys(bhc):
+    with pytest.raises(ValueError, match="6000000"):
+        bhc.refuse_subsample("/native/fire2/m12i/cutout_slim_R400.hdf5", bhc.SUBSAMPLE_CELLS)
+    bhc.refuse_subsample("/native/tng50/488530/cutout_slim_R400.hdf5", bhc.SUBSAMPLE_CELLS)
+    bhc.refuse_subsample("/native/fire2/m12i/cutout_slim_R400.hdf5", bhc.SUBSAMPLE_CELLS + 1)
+
+    with pytest.raises(KeyError):
+        bhc.frame_from_galaxy({"xhat": [1, 0, 0]})
+    fr = bhc.frame_from_galaxy(
+        {"xhat": [1, 0, 0], "yhat": [0, 1, 0], "Lhat": [0, 0, 1], "center_kpc": [0, 0, 0], "R200c_kpc": 200.0}
+    )
+    assert fr["subhalo_vel"] is None
+
+
+def test_build_gas_only_rejects_missing_elements_and_corrupt_galaxy_json(bhc, tmp_path, monkeypatch):
+    import json
+    import types
+
+    fake_br = types.SimpleNamespace(
+        CGS1_ELEMENT_KEYS=("elem_c_frac",),
+        load_parttype0_multifile=lambda _p: ({"num_cells": 1}, {}, None, {}),
+        write_cgs1=lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(bhc, "load_bridge", lambda: fake_br)
+    with pytest.raises(ValueError, match="GFM_Metals"):
+        bhc.build_gas_only(str(tmp_path / "cutout.hdf5"), str(tmp_path / "galaxy.json"), str(tmp_path / "out.cgs1"))
+
+    fake_br.load_parttype0_multifile = lambda _p: ({"num_cells": 1}, {"elem_c_frac": np.ones(1), "elem_h_frac": np.ones(1)}, None, {})
+    gal = tmp_path / "galaxy.json"
+    gal.write_text("")
+    with pytest.raises(json.JSONDecodeError):
+        bhc.build_gas_only(str(tmp_path / "cutout.hdf5"), str(gal), str(tmp_path / "out.cgs1"))
+    gal.write_text(
+        json.dumps({"xhat": [1, 0, 0], "yhat": [0, 1, 0], "Lhat": [0, 0, 1], "center_kpc": [0, 0, 0], "R200c_kpc": 200.0})
+    )
+    with pytest.raises(ValueError, match="SubhaloVel_kms"):
+        bhc.build_gas_only(str(tmp_path / "cutout.hdf5"), str(gal), str(tmp_path / "out.cgs1"))
