@@ -514,6 +514,22 @@ def test_well_convert_snapshot_hardening_external_link_and_atomic(
     with pytest.raises(ValueError, match="external link"):
         conv.convert_snapshot(soft_rel_grp, bad_out, traj=0, timestep=0)
 
+    # HDF5 treats ".." as a literal group name, not parent traversal (must not collapse with normpath)
+    soft_dotdot = tmp_path / "soft_dotdot.hdf5"
+    _write_well_hdf5(soft_dotdot, n=4, n_traj=1, n_steps=1)
+    with h5py.File(soft_dotdot, "r+") as f:
+        del f["t0_fields/density"]
+        g = f.create_group("a/..")
+        g["ext"] = h5py.ExternalLink(str(target_h5), "/t0_fields/density")
+        f["t0_fields/density"] = h5py.SoftLink("/a/../ext")
+    with pytest.raises(ValueError, match="external link"):
+        conv.convert_snapshot(soft_dotdot, bad_out, traj=0, timestep=0)
+
+    # Defense-in-depth: _validate_hdf5_dataset rejects datasets resolved from a different HDF5 file ID
+    with h5py.File(good, "r") as fg, h5py.File(target_h5, "r") as ft:
+        with pytest.raises(ValueError, match="external file"):
+            conv._validate_hdf5_dataset(ft["t0_fields/density"], "t0_fields/density", fg)
+
     # Cyclic SoftLink rejection
     soft_cyc = tmp_path / "soft_cyc.hdf5"
     _write_well_hdf5(soft_cyc, n=4, n_traj=1, n_steps=1)

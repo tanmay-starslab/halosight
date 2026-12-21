@@ -59,7 +59,6 @@ import hashlib
 import json
 import math
 import os
-import posixpath
 import stat
 import sys
 import tempfile
@@ -134,7 +133,7 @@ def _reject_external_link(
     _visited: frozenset[tuple[str, tuple[str, ...]]] = frozenset(),
 ) -> None:
     """Reject HDF5 external/unsupported links and external-targeting or cyclic soft links along ``path``."""
-    parts = [p for p in path.strip("/").split("/") if p]
+    parts = [p for p in path.split("/") if p and p != "."]
     if not parts:
         raise ValueError(f"Invalid HDF5 path {path!r}")
     prefix = ""
@@ -153,20 +152,28 @@ def _reject_external_link(
             state = (prefix, remaining)
             if state in _visited or len(_visited) >= 32:
                 raise ValueError(f"Refusing cyclic or overly deep HDF5 soft link at {prefix!r}")
-            parent = prefix.rsplit("/", 1)[0] or "/"
-            base = link.path if link.path.startswith("/") else posixpath.join(parent, link.path)
-            target = posixpath.normpath(posixpath.join(base, *remaining) if remaining else base)
-            if target == "/":
+            link_parts = [p for p in link.path.split("/") if p and p != "."]
+            base_parts = link_parts if link.path.startswith("/") else parts[:idx] + link_parts
+            target_parts = [*base_parts, *remaining]
+            if not target_parts:
                 raise ValueError(f"Invalid HDF5 soft link target at {prefix!r}: {link.path!r}")
+            target = "/" + "/".join(target_parts)
             _reject_external_link(f, target, _visited | {state})
             return
         if not isinstance(link, h5py.HardLink):
             raise ValueError(f"Refusing unsupported HDF5 link at {prefix!r}: {type(link).__name__}")
 
 
-def _validate_hdf5_dataset(obj: object, path: str, label: str = "HDF5 path") -> h5py.Dataset:
+def _validate_hdf5_dataset(
+    obj: object,
+    path: str,
+    f: h5py.File,
+    label: str = "HDF5 path",
+) -> h5py.Dataset:
     if not isinstance(obj, h5py.Dataset):
         raise ValueError(f"{label} {path!r} is not a dataset")
+    if obj.file.id != f.id:
+        raise ValueError(f"Refusing HDF5 dataset resolving to external file at {path!r}")
     if obj.is_virtual:
         raise ValueError(f"Refusing HDF5 virtual dataset at {path!r}")
     if getattr(obj, "external", None):
@@ -178,7 +185,7 @@ def _require_dataset(f: h5py.File, path: str) -> h5py.Dataset:
     _reject_external_link(f, path)
     if path not in f:
         raise ValueError(f"Missing required HDF5 dataset {path!r}")
-    return _validate_hdf5_dataset(f[path], path)
+    return _validate_hdf5_dataset(f[path], path, f)
 
 
 def sha256_file(path: Path) -> str:
@@ -200,7 +207,7 @@ def _read_scalar_float(f: h5py.File, path: str, attr_name: str, default: float) 
     """Read a scalar simulation parameter from `scalars/<name>` or root attrs."""
     _reject_external_link(f, path)
     if path in f:
-        obj = _validate_hdf5_dataset(f[path], path, label="HDF5 scalar path")
+        obj = _validate_hdf5_dataset(f[path], path, f, label="HDF5 scalar path")
         if obj.size == 0:
             raise ValueError(f"Empty scalar dataset {path!r}")
         raw = obj[()] if obj.ndim == 0 else obj[(0,) * obj.ndim]
