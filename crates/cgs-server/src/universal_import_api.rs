@@ -128,8 +128,27 @@ fn verify_dir_tree_within_roots(
     allowed_roots: &[PathBuf],
 ) -> Result<(), UniversalImportError> {
     const MAX_ENTRIES: usize = 4096;
+    let root_canon = std::fs::canonicalize(root).map_err(|e| {
+        UniversalImportError::InvalidFormat(format!(
+            "Cannot inspect snapshot directory '{}': {e}",
+            sanitized_file_label(root)
+        ))
+    })?;
+    if !crate::security::is_within_allowed_roots(&root_canon, allowed_roots) {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Snapshot entry '{}' is outside allowed data roots",
+            sanitized_file_label(root)
+        )));
+    }
+    if crate::security::is_sensitive_home_path(&root_canon) {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Snapshot entry '{}' is in a restricted sensitive location",
+            sanitized_file_label(root)
+        )));
+    }
     let mut visited = 0usize;
-    let mut stack = vec![root.to_path_buf()];
+    let mut visited_dirs = std::collections::HashSet::from([root_canon.clone()]);
+    let mut stack = vec![root_canon];
     while let Some(dir) = stack.pop() {
         let entries = std::fs::read_dir(&dir).map_err(|e| {
             UniversalImportError::InvalidFormat(format!(
@@ -170,11 +189,21 @@ fn verify_dir_tree_within_roots(
                     sanitized_file_label(&ep)
                 )));
             }
-            let is_symlink = ep
-                .symlink_metadata()
-                .is_ok_and(|m| m.file_type().is_symlink());
-            if !is_symlink && canon.is_dir() {
-                stack.push(canon);
+            let meta = std::fs::metadata(&canon).map_err(|e| {
+                UniversalImportError::InvalidFormat(format!(
+                    "Cannot inspect snapshot entry '{}': {e}",
+                    sanitized_file_label(&ep)
+                ))
+            })?;
+            if meta.is_dir() {
+                if visited_dirs.insert(canon.clone()) {
+                    stack.push(canon);
+                }
+            } else if !meta.is_file() {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Snapshot entry '{}' must be a regular file or directory",
+                    sanitized_file_label(&ep)
+                )));
             }
         }
     }
@@ -185,6 +214,7 @@ fn verify_numeric_siblings_within_roots(
     canonical: &Path,
     allowed_roots: &[PathBuf],
 ) -> Result<(), UniversalImportError> {
+    const MAX_ENTRIES: usize = 65_536;
     let Some(parent) = canonical.parent() else {
         return Ok(());
     };
@@ -198,6 +228,7 @@ fn verify_numeric_siblings_within_roots(
             sanitized_file_label(parent)
         ))
     })?;
+    let mut visited = 0usize;
     for entry in entries {
         let entry = entry.map_err(|e| {
             UniversalImportError::InvalidFormat(format!(
@@ -205,6 +236,13 @@ fn verify_numeric_siblings_within_roots(
                 sanitized_file_label(parent)
             ))
         })?;
+        visited += 1;
+        if visited > MAX_ENTRIES {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "Snapshot shard directory '{}' exceeds maximum entry limit ({MAX_ENTRIES})",
+                sanitized_file_label(parent)
+            )));
+        }
         let ep = entry.path();
         let Some(name) = ep.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -262,7 +300,9 @@ fn validate_confined_amr_output(
     dir_scope: Option<&Path>,
     allowed_roots: &[PathBuf],
 ) -> Result<(), UniversalImportError> {
+    const MAX_ENTRIES: usize = 65_536;
     validate_confined_regular_file(amr_file, "AMR parameter file", allowed_roots)?;
+    let mut visited = 0usize;
     let mut hierarchy_os = amr_file.as_os_str().to_owned();
     hierarchy_os.push(".hierarchy");
     let hierarchy_path = PathBuf::from(hierarchy_os);
@@ -285,6 +325,13 @@ fn validate_confined_amr_output(
                         sanitized_file_label(parent)
                     ))
                 })?;
+                visited += 1;
+                if visited > MAX_ENTRIES {
+                    return Err(UniversalImportError::InvalidFormat(format!(
+                        "Enzo output directory '{}' exceeds maximum entry limit ({MAX_ENTRIES})",
+                        sanitized_file_label(parent)
+                    )));
+                }
                 let ep = entry.path();
                 let matches_stem = ep.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
                     n == stem
@@ -312,6 +359,13 @@ fn validate_confined_amr_output(
                     sanitized_file_label(dir)
                 ))
             })?;
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Import directory '{}' exceeds maximum entry limit ({MAX_ENTRIES})",
+                    sanitized_file_label(dir)
+                )));
+            }
             let ep = entry.path();
             let canon_ep = std::fs::canonicalize(&ep).map_err(|e| {
                 UniversalImportError::InvalidFormat(format!(
@@ -2677,6 +2731,50 @@ x,y,z,n_H,T_K,sfr_msun_yr
         assert!(
             err.to_string().contains("exceeds maximum entry limit"),
             "expected fail-closed entry cap error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_verify_dir_tree_within_roots_recurses_symlinked_subdirs_and_breaks_cycles() {
+        let base = crate::test_temp::unique_test_dir("cgs-r8-uimp-symlink-subdir");
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let plotfile = allowed.join("plt00010");
+        let other_dir = allowed.join("other_dir");
+        std::fs::create_dir_all(&plotfile).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let roots = vec![std::fs::canonicalize(&allowed).unwrap()];
+
+        std::fs::write(plotfile.join("Header"), "HyperCLaw-V1.1\n").unwrap();
+        std::fs::write(other_dir.join("Cell_H"), "header\n").unwrap();
+        std::fs::write(outside.join("secret.dat"), "secret").unwrap();
+
+        // Symlinked Level_0 inside allowed_roots with a directory cycle must succeed without looping.
+        std::os::unix::fs::symlink(&other_dir, plotfile.join("Level_0")).unwrap();
+        std::os::unix::fs::symlink(&plotfile, other_dir.join("cycle_to_root")).unwrap();
+        std::os::unix::fs::symlink(&other_dir, other_dir.join("cycle_to_self")).unwrap();
+        assert!(super::verify_dir_tree_within_roots(&plotfile, &roots).is_ok());
+        assert!(
+            super::validate_import_path_with_roots(&plotfile.to_string_lossy(), &roots).is_ok()
+        );
+
+        // Nested escaping symlink inside the symlinked Level_0 subdirectory must be rejected.
+        std::os::unix::fs::symlink(outside.join("secret.dat"), other_dir.join("Cell_D_00000"))
+            .unwrap();
+        let err_tree = super::verify_dir_tree_within_roots(&plotfile, &roots).unwrap_err();
+        assert!(
+            err_tree.to_string().contains("outside allowed data roots"),
+            "expected escaping nested symlink rejection from tree check: {err_tree}"
+        );
+        let err_validate =
+            super::validate_import_path_with_roots(&plotfile.to_string_lossy(), &roots).unwrap_err();
+        assert!(
+            err_validate.to_string().contains("outside allowed data roots"),
+            "expected escaping nested symlink rejection from validate_import_path: {err_validate}"
         );
 
         let _ = std::fs::remove_dir_all(&base);
