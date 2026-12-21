@@ -18,9 +18,12 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import h5py
 import numpy as np
+
+DEFAULT_RAYCAST_TIMEOUT_S = 300.0
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CGS_BIN = Path(os.environ.get("CGS_BIN", str(REPO_ROOT / "target" / "release" / "cgs")))
@@ -31,6 +34,29 @@ LUT_META = REPO_ROOT / "crates" / "cgs-core" / "data" / "cloudy_ions_meta.json"
 def _env_path(var_name: str) -> Path | None:
     raw = os.environ.get(var_name, "").strip()
     return Path(raw).expanduser() if raw else None
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _check_finite_json(value: Any, label: str) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON number in {label}: {value!r}")
+    if isinstance(value, dict):
+        for k, v in value.items():
+            _check_finite_json(v, f"{label}.{k}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _check_finite_json(item, f"{label}[{idx}]")
+
+
+def _load_json_object(raw_text: str, label: str) -> dict[str, Any]:
+    payload = json.loads(raw_text, parse_constant=_reject_non_finite_json)
+    _check_finite_json(payload, label)
+    if not isinstance(payload, dict):
+        raise ValueError(f"Expected JSON object in {label}")
+    return payload
 
 
 TNG50_CUTOUT: Path | None = _env_path("CGS_BENCH_TNG50_CUTOUT")
@@ -92,8 +118,11 @@ def quadrilinear_interp_uniform(
     log_t: np.ndarray,
 ) -> np.ndarray:
     """Vectorized 4D quadrilinear interpolation over (z, nH, Z, T) grid."""
+    grid = np.asarray(grid, dtype=np.float64)
     if grid.ndim != 4 or any(dim < 2 for dim in grid.shape):
         raise ValueError(f"Expected 4D grid with all axis lengths >= 2, got shape {grid.shape}")
+    if not np.all(np.isfinite(grid)):
+        raise ValueError("grid must contain only finite values")
     nz, nnh, nmet, nt = grid.shape
     z_grid = np.asarray(z_grid, dtype=np.float64)
     if z_grid.ndim != 1 or z_grid.shape[0] != nz:
@@ -107,13 +136,29 @@ def quadrilinear_interp_uniform(
     ):
         if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
             raise ValueError(f"Invalid {label} axis bounds: [{lo!r}, {hi!r}]")
-    zc = np.clip(z_val, z_grid[0], z_grid[-1])
+    z_arr = np.asarray(z_val, dtype=np.float64)
+    nh_arr = np.asarray(log_nh, dtype=np.float64)
+    met_arr = np.asarray(log_z, dtype=np.float64)
+    t_arr = np.asarray(log_t, dtype=np.float64)
+    if not (z_arr.shape == nh_arr.shape == met_arr.shape == t_arr.shape):
+        raise ValueError(
+            f"Query array shapes must match, got z={z_arr.shape}, log_nH={nh_arr.shape}, "
+            f"log_Z={met_arr.shape}, log_T={t_arr.shape}"
+        )
+    if not (
+        np.all(np.isfinite(z_arr))
+        and np.all(np.isfinite(nh_arr))
+        and np.all(np.isfinite(met_arr))
+        and np.all(np.isfinite(t_arr))
+    ):
+        raise ValueError("Query arrays must contain only finite values")
+    zc = np.clip(z_arr, z_grid[0], z_grid[-1])
     iz0 = np.clip(np.searchsorted(z_grid, zc, side="right") - 1, 0, nz - 2)
     fz = np.clip((zc - z_grid[iz0]) / (z_grid[iz0 + 1] - z_grid[iz0]), 0.0, 1.0)
 
-    x_nh = (np.clip(log_nh, nh_min, nh_max) - nh_min) / (nh_max - nh_min) * (nnh - 1)
-    x_z = (np.clip(log_z, z_min, z_max) - z_min) / (z_max - z_min) * (nmet - 1)
-    x_t = (np.clip(log_t, t_min, t_max) - t_min) / (t_max - t_min) * (nt - 1)
+    x_nh = (np.clip(nh_arr, nh_min, nh_max) - nh_min) / (nh_max - nh_min) * (nnh - 1)
+    x_z = (np.clip(met_arr, z_min, z_max) - z_min) / (z_max - z_min) * (nmet - 1)
+    x_t = (np.clip(t_arr, t_min, t_max) - t_min) / (t_max - t_min) * (nt - 1)
 
     i0 = np.clip(np.floor(x_nh).astype(np.int64), 0, nnh - 2)
     j0 = np.clip(np.floor(x_z).astype(np.int64), 0, nmet - 2)
@@ -123,7 +168,7 @@ def quadrilinear_interp_uniform(
     fmet = np.clip(x_z - j0, 0.0, 1.0)
     ft = np.clip(x_t - k0, 0.0, 1.0)
 
-    out = np.zeros_like(log_nh, dtype=np.float64)
+    out = np.zeros_like(nh_arr, dtype=np.float64)
     for dz, wz in ((0, 1.0 - fz), (1, fz)):
         for dnh, wnh in ((0, 1.0 - fnh), (1, fnh)):
             for dm, wm in ((0, 1.0 - fmet), (1, fmet)):
@@ -148,15 +193,28 @@ def benchmark_cloudy_lut_vs_hdf5(
     print("PART 1: Embedded cloudy_ions_16.bin vs. Full-Resolution grid_ions.hdf5")
     print("=" * 78)
 
-    meta = json.loads(LUT_META.read_text())
-    ions: list[str] = meta["ions"]
-    if not ions:
+    meta = _load_json_object(LUT_META.read_text(encoding="utf-8"), str(LUT_META))
+    ions = meta.get("ions")
+    if not isinstance(ions, list) or not ions or not all(isinstance(i, str) and i for i in ions):
         raise ValueError(f"LUT metadata contains no ions: {LUT_META}")
-    lut_u8 = np.fromfile(LUT_BIN, dtype=np.uint8).reshape(meta["shape"])
+    shape = meta.get("shape")
+    if not isinstance(shape, list) or len(shape) != 5 or any(isinstance(d, bool) or not isinstance(d, int) or d < 1 for d in shape):
+        raise ValueError(f"LUT metadata has invalid shape: {shape!r}")
+    if shape[0] != len(ions):
+        raise ValueError(f"LUT shape[0] ({shape[0]}) does not match len(ions) ({len(ions)})")
+    logf_min = float(meta["logf_min"])
+    logf_max = float(meta["logf_max"])
+    if not (math.isfinite(logf_min) and math.isfinite(logf_max) and logf_max > logf_min):
+        raise ValueError(f"LUT metadata has invalid logf bounds: [{logf_min!r}, {logf_max!r}]")
+    lut_raw = np.fromfile(LUT_BIN, dtype=np.uint8)
+    expected_size = math.prod(shape)
+    if lut_raw.size != expected_size:
+        raise ValueError(f"LUT binary size {lut_raw.size} does not match expected {expected_size}")
+    lut_u8 = lut_raw.reshape(shape)
     lut_logf = np.where(
         lut_u8 == 0,
-        meta["logf_min"],
-        meta["logf_min"] + (lut_u8.astype(np.float64) / 255.0) * (meta["logf_max"] - meta["logf_min"]),
+        logf_min,
+        logf_min + (lut_u8.astype(np.float64) / 255.0) * (logf_max - logf_min),
     )
     lut_z = np.asarray(meta["redshifts"], dtype=np.float64)
 
@@ -164,7 +222,12 @@ def benchmark_cloudy_lut_vs_hdf5(
     with h5py.File(cutout_path, "r") as f:
         hdr = f["Header"].attrs
         h = float(hdr["HubbleParam"])
-        a = 1.0 / (1.0 + float(hdr["Redshift"]))
+        redshift = float(hdr["Redshift"])
+        if not math.isfinite(h) or h <= 0.0:
+            raise ValueError(f"Invalid HubbleParam in {cutout_path}: {h!r}")
+        if not math.isfinite(redshift) or (1.0 + redshift) <= 0.0:
+            raise ValueError(f"Invalid Redshift in {cutout_path}: {redshift!r}")
+        a = 1.0 / (1.0 + redshift)
         pt0 = f["PartType0"]
         n_total = pt0["Density"].shape[0]
         if n_total == 0:
@@ -173,15 +236,31 @@ def benchmark_cloudy_lut_vs_hdf5(
         sl = slice(0, n_total, stride)
 
         rho_code = np.asarray(pt0["Density"][sl], dtype=np.float64)
+        u_raw = np.asarray(pt0["InternalEnergy"][sl], dtype=np.float64)
+        xe = np.asarray(pt0["ElectronAbundance"][sl], dtype=np.float64)
+        z_raw = np.asarray(pt0["GFM_Metallicity"][sl], dtype=np.float64)
+        if not (rho_code.shape == u_raw.shape == xe.shape == z_raw.shape):
+            raise ValueError(f"PartType0 gas array lengths do not match in {cutout_path}")
+        if not (
+            np.all(np.isfinite(rho_code))
+            and np.all(np.isfinite(u_raw))
+            and np.all(np.isfinite(xe))
+            and np.all(np.isfinite(z_raw))
+        ):
+            raise ValueError(f"Non-finite values in PartType0 gas datasets in {cutout_path}")
+
+        mu_denom = 1.0 + 3.0 * 0.76 + 4.0 * 0.76 * xe
+        if np.any(mu_denom <= 0.0):
+            raise ValueError(f"Invalid ElectronAbundance producing non-positive mean molecular weight in {cutout_path}")
+
         rho_cgs = rho_code * (1.989e43 / (3.085678e21 ** 3)) * (h ** 2) / (a ** 3)
         nh_cm3 = np.maximum(rho_cgs * 0.76 / 1.67262192369e-24, 1e-12)
 
-        u_int = np.asarray(pt0["InternalEnergy"][sl], dtype=np.float64) * 1e10
-        xe = np.asarray(pt0["ElectronAbundance"][sl], dtype=np.float64)
-        mu = 4.0 / (1.0 + 3.0 * 0.76 + 4.0 * 0.76 * xe)
+        u_int = u_raw * 1e10
+        mu = 4.0 / mu_denom
         temp_k = np.clip((2.0 / 3.0) * u_int * mu * 1.67262192369e-24 / 1.380649e-16, 10.0, 1e10)
 
-        z_zsun = np.clip(np.asarray(pt0["GFM_Metallicity"][sl], dtype=np.float64) / 0.0127, 1e-6, 1e2)
+        z_zsun = np.clip(z_raw / 0.0127, 1e-6, 1e2)
 
     log_nh = np.log10(nh_cm3)
     log_t = np.log10(temp_k)
@@ -197,6 +276,9 @@ def benchmark_cloudy_lut_vs_hdf5(
         h5_nh = np.asarray(hf.attrs["dens"], dtype=np.float64)
         h5_met = np.asarray(hf.attrs["metal"], dtype=np.float64)
         h5_t = np.asarray(hf.attrs["temp"], dtype=np.float64)
+        for ax_name, ax in (("redshift", h5_z), ("dens", h5_nh), ("metal", h5_met), ("temp", h5_t)):
+            if ax.ndim != 1 or ax.size < 2 or not np.all(np.isfinite(ax)):
+                raise ValueError(f"Invalid HDF5 axis attribute {ax_name!r} in {grid_path}")
 
         print(
             f"{'Ion':<8} {'Med |Δlogf| (z=0)':>18} {'Max |Δlogf| (z=0)':>18} "
@@ -209,8 +291,15 @@ def benchmark_cloudy_lut_vs_hdf5(
         all_dlogn = []
 
         for idx, ion in enumerate(ions):
+            if ion not in ION_TO_HDF5 or ion not in SOLAR_ABUND:
+                raise ValueError(f"Unknown ion in LUT metadata: {ion!r}")
             elem, state = ION_TO_HDF5[ion]
-            h5_grid = np.asarray(hf[elem][state], dtype=np.float64)
+            if elem not in hf:
+                raise ValueError(f"Missing element dataset {elem!r} in {grid_path}")
+            elem_ds = hf[elem]
+            if state < 0 or state >= elem_ds.shape[0]:
+                raise ValueError(f"Ion state index {state} out of range for {elem!r} in {grid_path}")
+            h5_grid = np.asarray(elem_ds[state], dtype=np.float64)
             # HDF5 values below -12 are clipped to -12 to match table floor
             h5_grid = np.clip(h5_grid, -12.0, 0.0)
 
@@ -259,9 +348,9 @@ def benchmark_cloudy_lut_vs_hdf5(
             # Integrated column density difference across all 20,000 cells (equal dl proxy)
             abund, scales_z = SOLAR_ABUND[ion]
             zfac = z_zsun if scales_z else 1.0
-            n_lut = np.sum(nh_cm3 * abund * zfac * np.where(f_lut_z0 <= -11.999, 0.0, 10.0 ** f_lut_z0))
-            n_h5 = np.sum(nh_cm3 * abund * zfac * np.where(f_h5_z0 <= -11.999, 0.0, 10.0 ** f_h5_z0))
-            dlogn = abs(math.log10(max(n_lut, 1e-30)) - math.log10(max(n_h5, 1e-30)))
+            n_lut = float(np.sum(nh_cm3 * abund * zfac * np.where(f_lut_z0 <= -11.999, 0.0, 10.0 ** f_lut_z0)))
+            n_h5 = float(np.sum(nh_cm3 * abund * zfac * np.where(f_h5_z0 <= -11.999, 0.0, 10.0 ** f_h5_z0)))
+            dlogn = abs(math.log10(max(1e-30, n_lut)) - math.log10(max(1e-30, n_h5)))
 
             med0 = float(np.median(diff0))
             max0 = float(np.max(diff0))
@@ -293,33 +382,52 @@ def run_cgs_raycast(
     *,
     tng50_cutout: Path | None = None,
     cgs_bin: Path | None = None,
+    timeout: float = DEFAULT_RAYCAST_TIMEOUT_S,
 ) -> dict:
     cutout_path = tng50_cutout or TNG50_CUTOUT
     binary_path = cgs_bin or CGS_BIN
     if cutout_path is None:
         raise ValueError("tng50_cutout must be provided via --tng50-cutout or CGS_BENCH_TNG50_CUTOUT")
-    if origin.shape != (3,) or direction.shape != (3,):
+    if "\x00" in str(cutout_path) or "\x00" in str(binary_path):
+        raise ValueError("Paths must not contain null bytes")
+    origin_arr = np.asarray(origin, dtype=np.float64)
+    direction_arr = np.asarray(direction, dtype=np.float64)
+    if origin_arr.shape != (3,) or direction_arr.shape != (3,):
         raise ValueError("origin and direction must be 3-element vectors")
-    if not math.isfinite(length) or length <= 0.0:
+    if not (np.all(np.isfinite(origin_arr)) and np.all(np.isfinite(direction_arr))):
+        raise ValueError("origin and direction must contain only finite values")
+    dir_norm = float(np.linalg.norm(direction_arr))
+    if not math.isfinite(dir_norm) or dir_norm == 0.0:
+        raise ValueError("direction must be finite and non-zero")
+    if isinstance(length, (bool, np.bool_)) or not math.isfinite(length) or length <= 0.0:
         raise ValueError(f"ray length must be finite and positive, got {length!r}")
-    if step_kpc is not None and (not math.isfinite(step_kpc) or step_kpc <= 0.0):
+    if step_kpc is not None and (
+        isinstance(step_kpc, (bool, np.bool_)) or not math.isfinite(step_kpc) or step_kpc <= 0.0
+    ):
         raise ValueError(f"step_kpc must be finite and positive, got {step_kpc!r}")
+    if isinstance(timeout, (bool, np.bool_)) or not math.isfinite(timeout) or timeout <= 0.0:
+        raise ValueError(f"timeout must be finite and positive, got {timeout!r}")
     cmd = [
         str(binary_path),
         "raycast",
         f"--snapshot={cutout_path}",
-        f"--origin={origin[0]:.6f},{origin[1]:.6f},{origin[2]:.6f}",
-        f"--direction={direction[0]:.8f},{direction[1]:.8f},{direction[2]:.8f}",
+        f"--origin={origin_arr[0]:.6f},{origin_arr[1]:.6f},{origin_arr[2]:.6f}",
+        f"--direction={direction_arr[0]:.8f},{direction_arr[1]:.8f},{direction_arr[2]:.8f}",
         f"--length={length:.6f}",
         "--json",
     ]
     if step_kpc is not None:
         cmd.append(f"--step-kpc={step_kpc:.8f}")
 
-    proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=True)
-    payload = json.loads(proc.stdout)
-    if not isinstance(payload, dict):
-        raise ValueError("Expected JSON object from cgs raycast")
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=timeout,
+    )
+    payload = _load_json_object(proc.stdout, "cgs raycast")
     return payload
 
 
@@ -341,22 +449,54 @@ def benchmark_salsa_vs_fixed_and_thor(
     print("=" * 78)
 
     # Load exact THOR sightline geometry for TNG50-1 subhalo 488530
-    thor = np.load(sightline_path, allow_pickle=False)
-    geom = json.loads(str(thor["geom"]))
-    start_kpc = np.asarray(geom["start_kpc"], dtype=np.float64)
-    end_kpc = np.asarray(geom["end_kpc"], dtype=np.float64)
-    n_los = np.asarray(geom["n_los"], dtype=np.float64)
-    n_los_norm = float(np.linalg.norm(n_los))
-    if not math.isfinite(n_los_norm) or n_los_norm == 0.0:
-        raise ValueError("THOR sightline n_los must be finite and non-zero")
-    n_los = n_los / n_los_norm
+    with np.load(sightline_path, allow_pickle=False) as thor:
+        if "geom" not in thor:
+            raise ValueError(f"THOR sightline archive missing 'geom' entry: {sightline_path}")
+        raw_geom = thor["geom"]
+        geom_val = raw_geom.item() if raw_geom.ndim == 0 else str(raw_geom)
+        if isinstance(geom_val, bytes):
+            geom_val = geom_val.decode("utf-8")
+        geom = _load_json_object(str(geom_val), f"{sightline_path}:geom")
+        for key in ("start_kpc", "end_kpc", "n_los", "b_kpc"):
+            if key not in geom:
+                raise ValueError(f"THOR sightline geom missing required key {key!r}")
+        start_kpc = np.asarray(geom["start_kpc"], dtype=np.float64)
+        end_kpc = np.asarray(geom["end_kpc"], dtype=np.float64)
+        n_los = np.asarray(geom["n_los"], dtype=np.float64)
+        b_kpc = float(geom["b_kpc"])
+        if start_kpc.shape != (3,) or end_kpc.shape != (3,) or n_los.shape != (3,):
+            raise ValueError("THOR sightline start_kpc, end_kpc, and n_los must be 3-element vectors")
+        if not (
+            np.all(np.isfinite(start_kpc))
+            and np.all(np.isfinite(end_kpc))
+            and np.all(np.isfinite(n_los))
+            and math.isfinite(b_kpc)
+        ):
+            raise ValueError("THOR sightline geometry values must be finite")
+        n_los_norm = float(np.linalg.norm(n_los))
+        if not math.isfinite(n_los_norm) or n_los_norm == 0.0:
+            raise ValueError("THOR sightline n_los must be finite and non-zero")
+        n_los = n_los / n_los_norm
+        thor_log_n: dict[str, float] = {
+            k: float(np.asarray(thor[k]).item()) for k in thor.files if k.startswith("logN_")
+        }
 
     # Match hdf5_mmap_bridge.py's median coordinate centering
     with h5py.File(cutout_path, "r") as f:
         hdr = f["Header"].attrs
         h = float(hdr["HubbleParam"])
-        a = 1.0 / (1.0 + float(hdr["Redshift"]))
-        coords = np.asarray(f["PartType0"]["Coordinates"], dtype=np.float64) * (a / h)
+        redshift = float(hdr["Redshift"])
+        if not math.isfinite(h) or h <= 0.0:
+            raise ValueError(f"Invalid HubbleParam in {cutout_path}: {h!r}")
+        if not math.isfinite(redshift) or (1.0 + redshift) <= 0.0:
+            raise ValueError(f"Invalid Redshift in {cutout_path}: {redshift!r}")
+        a = 1.0 / (1.0 + redshift)
+        coords_raw = np.asarray(f["PartType0"]["Coordinates"], dtype=np.float64)
+        if coords_raw.ndim != 2 or coords_raw.shape[1] != 3 or coords_raw.shape[0] == 0:
+            raise ValueError(f"PartType0/Coordinates must be non-empty (N, 3) in {cutout_path}")
+        if not np.all(np.isfinite(coords_raw)):
+            raise ValueError(f"Non-finite PartType0/Coordinates in {cutout_path}")
+        coords = coords_raw * (a / h)
         center_median = np.median(coords, axis=0)
 
     # Restrict ray to the cutout sphere (~ +/- 380 kpc around anchor) for apples-to-apples
@@ -367,7 +507,7 @@ def benchmark_salsa_vs_fixed_and_thor(
     origin_rel = start_kpc - center_median
 
     print(f"Snapshot:       {cutout_path.name} (TNG50-1 subhalo 488530)")
-    print(f"THOR sightline: {sightline_path.name} (b = {geom['b_kpc']:.2f} kpc, L = {full_length:.2f} kpc)")
+    print(f"THOR sightline: {sightline_path.name} (b = {b_kpc:.2f} kpc, L = {full_length:.2f} kpc)")
 
     res_salsa = run_cgs_raycast(
         origin_rel, n_los, full_length, step_kpc=None, tng50_cutout=cutout_path, cgs_bin=cgs_bin
@@ -398,16 +538,26 @@ def benchmark_salsa_vs_fixed_and_thor(
         ("Fixed-step 512", res_512),
         ("Fixed-step 8192", res_8192),
     ]:
-        dl_err = abs(r["total_dl_kpc"] - full_length)
-        log_nh = math.log10(max(r["total_nh_cm2"], 1.0))
+        total_dl = float(r["total_dl_kpc"])
+        total_nh = float(r["total_nh_cm2"])
+        raycast_ms = float(r["raycast_ms"])
+        if not (math.isfinite(total_dl) and math.isfinite(total_nh) and math.isfinite(raycast_ms)):
+            raise ValueError(f"Non-finite raycast metrics returned for {label}")
+        dl_err = abs(total_dl - full_length)
+        log_nh = math.log10(max(1.0, total_nh))
         print(
-            f"{label:<20} {r['raycast_ms']:11.3f} {r['num_segments']:10d} {dl_err:17.3e} {log_nh:12.4f}"
+            f"{label:<20} {raycast_ms:11.3f} {r['num_segments']:10d} {dl_err:17.3e} {log_nh:12.4f}"
         )
 
-    ions = json.loads(LUT_META.read_text())["ions"]
+    ions = _load_json_object(LUT_META.read_text(encoding="utf-8"), str(LUT_META)).get("ions")
+    if not isinstance(ions, list) or not ions:
+        raise ValueError(f"LUT metadata contains no ions: {LUT_META}")
     col_salsa = np.asarray(res_salsa["column_densities_cm2"], dtype=np.float64)
     col_512 = np.asarray(res_512["column_densities_cm2"], dtype=np.float64)
     col_8192 = np.asarray(res_8192["column_densities_cm2"], dtype=np.float64)
+    for label, cols in (("SALSA", col_salsa), ("Fixed-512", col_512), ("Fixed-8192", col_8192)):
+        if cols.ndim != 1 or cols.shape[0] < len(ions) or not np.all(np.isfinite(cols[: len(ions)])):
+            raise ValueError(f"Invalid column_densities_cm2 returned for {label}")
 
     print(
         f"\n{'Ion':<8} {'logN SALSA':>11} {'logN 8192':>11} {'|Δ(8192)|':>10} "
@@ -419,17 +569,19 @@ def benchmark_salsa_vs_fixed_and_thor(
     d_512_list = []
     d_thor_list = []
     for i, ion in enumerate(ions):
-        ls = math.log10(max(col_salsa[i], 1e-30))
-        l8 = math.log10(max(col_8192[i], 1e-30))
-        l5 = math.log10(max(col_512[i], 1e-30))
+        ls = math.log10(max(1e-30, float(col_salsa[i])))
+        l8 = math.log10(max(1e-30, float(col_8192[i])))
+        l5 = math.log10(max(1e-30, float(col_512[i])))
         d8 = abs(l8 - ls)
         d5 = abs(l5 - ls)
         d_8192_list.append(d8)
         d_512_list.append(d5)
 
         thor_key = f"logN_{ion}"
-        if thor_key in thor:
-            lt = float(thor[thor_key])
+        if thor_key in thor_log_n:
+            lt = thor_log_n[thor_key]
+            if not math.isfinite(lt):
+                raise ValueError(f"Non-finite THOR column density for {thor_key}")
             dt = ls - lt
             d_thor_list.append(abs(dt))
             thor_str = f"{lt:11.3f} {dt:+14.3f}"

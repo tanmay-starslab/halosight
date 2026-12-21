@@ -40,8 +40,10 @@ import json
 import math
 import os
 import platform
+import stat
 import statistics
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -345,14 +347,54 @@ def _import_h5py() -> Any:
     return h5py
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    """Atomically write UTF-8 text to `path`, preserving existing file mode when present."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write through symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    existing_mode: int | None = None
+    try:
+        existing_mode = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        existing_mode = None
+
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if existing_mode is not None:
+            os.chmod(tmp_path, existing_mode)
+        else:
+            current_umask = os.umask(0)
+            os.umask(current_umask)
+            os.chmod(tmp_path, 0o666 & ~current_umask)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _read_scalar_attr(attrs_list: Sequence[Any], names: Sequence[str], default: float | None = None) -> float | None:
     """Read a scalar float attribute from the first matching HDF5 attribute mapping."""
     for attrs in attrs_list:
         for name in names:
             if name in attrs:
                 raw = attrs[name]
+                if isinstance(raw, (bool, complex)):
+                    continue
                 arr = np.asarray(raw)
-                val = float(arr.flat[0]) if arr.size > 0 else float(raw)
+                if arr.size == 0 or arr.dtype.kind in ("b", "c"):
+                    continue
+                try:
+                    val = float(arr.flat[0])
+                except (TypeError, ValueError):
+                    continue
                 if math.isfinite(val):
                     return val
     return default
@@ -426,9 +468,13 @@ def load_hdf5_gas_particles(
     attributes (`UnitLength_in_cm`, `UnitMass_in_g`, `HubbleParam`, `Redshift`/`Time`,
     `BoxSize`) to convert coordinates and radii to physical kpc and masses to Msun.
     """
-    if hsml_to_sigma <= 0.0:
-        raise ValueError(f"hsml_to_sigma must be > 0, got {hsml_to_sigma}")
-    if max_particles is not None and max_particles < 1:
+    if isinstance(hsml_to_sigma, (bool, np.bool_)) or not math.isfinite(hsml_to_sigma) or hsml_to_sigma <= 0.0:
+        raise ValueError(f"hsml_to_sigma must be finite and > 0, got {hsml_to_sigma}")
+    if max_particles is not None and (
+        isinstance(max_particles, (bool, np.bool_))
+        or not isinstance(max_particles, (int, np.integer))
+        or int(max_particles) < 1
+    ):
         raise ValueError(f"max_particles must be >= 1, got {max_particles}")
 
     h5py = _import_h5py()
@@ -449,8 +495,7 @@ def load_hdf5_gas_particles(
             attr_sources.append(handle["Parameters"].attrs)
 
         hubble_param = _read_scalar_attr(attr_sources, ("HubbleParam", "h"), default=1.0)
-        assert hubble_param is not None
-        if hubble_param <= 0.0:
+        if hubble_param is None or not math.isfinite(hubble_param) or hubble_param <= 0.0:
             raise ValueError(f"HubbleParam must be strictly positive, got {hubble_param}")
 
         comoving_flag = _read_scalar_attr(attr_sources, ("ComovingIntegrationOn",), default=1.0)
@@ -487,19 +532,26 @@ def load_hdf5_gas_particles(
             ("UnitMass_in_g", "UnitMass_In_CGS", "Unit mass in cgs (U_M)"),
             default=DEFAULT_UNIT_MASS_IN_G,
         )
-        assert unit_length_in_cm is not None and unit_mass_in_g is not None
-        if unit_length_in_cm <= 0.0 or unit_mass_in_g <= 0.0:
+        if (
+            unit_length_in_cm is None
+            or unit_mass_in_g is None
+            or not math.isfinite(unit_length_in_cm)
+            or not math.isfinite(unit_mass_in_g)
+            or unit_length_in_cm <= 0.0
+            or unit_mass_in_g <= 0.0
+        ):
             raise ValueError("UnitLength_in_cm and UnitMass_in_g must be strictly positive")
 
         length_scale_kpc = (unit_length_in_cm / KPC_IN_CM) * (effective_a / effective_h)
         mass_scale_msun = (unit_mass_in_g / MSUN_IN_G) / effective_h
 
         box_size_code = _read_scalar_attr(attr_sources, ("BoxSize",), default=None)
-        box_size_kpc = (
+        raw_box_size_kpc = (
             box_size_code * length_scale_kpc
             if (box_size_code is not None and box_size_code > 0.0)
             else None
         )
+        box_size_kpc = raw_box_size_kpc if (raw_box_size_kpc is not None and math.isfinite(raw_box_size_kpc)) else None
 
         part0 = handle["PartType0"]
         part0_keys = set(part0.keys())
@@ -517,8 +569,13 @@ def load_hdf5_gas_particles(
 
         if "Masses" in part0:
             masses_code = np.asarray(part0["Masses"][:], dtype=np.float64).reshape(-1)
-        elif "MassTable" in header_attrs and len(header_attrs["MassTable"]) > 0 and float(header_attrs["MassTable"][0]) > 0.0:
-            masses_code = np.full(n_raw, float(header_attrs["MassTable"][0]), dtype=np.float64)
+        elif "MassTable" in header_attrs and len(header_attrs["MassTable"]) > 0:
+            mt0 = float(header_attrs["MassTable"][0])
+            if not math.isfinite(mt0) or mt0 <= 0.0:
+                raise ValueError(
+                    f"HDF5 snapshot '{path}' has non-finite or non-positive Header MassTable[0]: {mt0!r}"
+                )
+            masses_code = np.full(n_raw, mt0, dtype=np.float64)
         else:
             raise ValueError(
                 f"HDF5 snapshot '{path}' is missing 'PartType0/Masses' and positive Header MassTable[0]"
@@ -574,18 +631,31 @@ def load_hdf5_gas_particles(
     else:
         chosen = valid_indices
 
-    positions_kpc = coords_code[chosen] * length_scale_kpc
-    weights_msun = masses_code[chosen] * mass_scale_msun
-    sigma_kpc = np.maximum(radii_code[chosen] * length_scale_kpc * hsml_to_sigma, MIN_SIGMA_KPC)
+    with np.errstate(over="ignore"):
+        positions_kpc = coords_code[chosen] * length_scale_kpc
+        weights_msun = masses_code[chosen] * mass_scale_msun
+        sigma_kpc = np.maximum(radii_code[chosen] * length_scale_kpc * hsml_to_sigma, MIN_SIGMA_KPC)
+
+    if not (
+        np.all(np.isfinite(positions_kpc))
+        and np.all(np.isfinite(weights_msun))
+        and np.all(np.isfinite(sigma_kpc))
+    ):
+        raise ValueError(f"HDF5 snapshot '{path}' overflowed to non-finite values after unit scaling")
 
     total_mass = float(np.sum(weights_msun))
+    if not math.isfinite(total_mass) or total_mass <= 0.0:
+        raise ValueError(f"HDF5 snapshot '{path}' total scaled mass must be finite and positive")
     com_kpc = np.einsum("i,ij->j", weights_msun, positions_kpc) / total_mass
     if center:
         positions_kpc = positions_kpc - com_kpc[None, :]
 
     n_loaded = int(positions_kpc.shape[0])
     covariances = np.zeros((n_loaded, 3, 3), dtype=np.float64)
-    variances = sigma_kpc * sigma_kpc
+    with np.errstate(over="ignore"):
+        variances = sigma_kpc * sigma_kpc
+    if not np.all(np.isfinite(variances)):
+        raise ValueError(f"HDF5 snapshot '{path}' overflowed particle variances after unit scaling")
     covariances[:, 0, 0] = variances
     covariances[:, 1, 1] = variances
     covariances[:, 2, 2] = variances
@@ -627,15 +697,30 @@ def compute_global_moments(
     pos = np.asarray(positions, dtype=np.float64)
     cov = np.asarray(covariances, dtype=np.float64)
 
+    if w.ndim != 1 or w.size == 0:
+        raise ValueError("weights must be a non-empty 1D array")
+    n = w.shape[0]
+    if pos.shape != (n, 3):
+        raise ValueError(f"positions must have shape ({n}, 3), got {pos.shape}")
+    if cov.shape != (n, 3, 3):
+        raise ValueError(f"covariances must have shape ({n}, 3, 3), got {cov.shape}")
+    if not (np.all(np.isfinite(w)) and np.all(np.isfinite(pos)) and np.all(np.isfinite(cov))):
+        raise ValueError("positions, weights, and covariances must all be finite")
+    if np.any(w < 0.0):
+        raise ValueError("weights must be non-negative")
+
     total_mass = float(np.sum(w))
-    if total_mass <= 0.0:
+    if not math.isfinite(total_mass) or total_mass <= 0.0:
         raise ValueError("Total mass must be strictly positive")
 
-    com = np.einsum("i,ij->j", w, pos) / total_mass
-    dmu = pos - com[None, :]
-    # Exact parallel-axis global covariance: (1/W) sum w_k (Sigma_k + dmu_k dmu_k^T)
-    cov_sum = np.einsum("i,ijk->jk", w, cov) + np.einsum("i,ij,ik->jk", w, dmu, dmu)
-    global_cov = 0.5 * (cov_sum + cov_sum.T) / total_mass
+    with np.errstate(over="ignore", invalid="ignore"):
+        com = np.einsum("i,ij->j", w, pos) / total_mass
+        dmu = pos - com[None, :]
+        # Exact parallel-axis global covariance: (1/W) sum w_k (Sigma_k + dmu_k dmu_k^T)
+        cov_sum = np.einsum("i,ijk->jk", w, cov) + np.einsum("i,ij,ik->jk", w, dmu, dmu)
+        global_cov = 0.5 * (cov_sum + cov_sum.T) / total_mass
+    if not (np.all(np.isfinite(com)) and np.all(np.isfinite(global_cov))):
+        raise ValueError("Global moments overflowed to non-finite values")
     rms_radius = math.sqrt(max(float(np.trace(global_cov)), 0.0))
     return GlobalMoments(
         total_mass=total_mass,
@@ -657,15 +742,28 @@ def _part1by2(n: np.ndarray) -> np.ndarray:
 
 def _compute_morton_codes(positions: np.ndarray, max_depth: int = DEFAULT_OCTREE_MAX_DEPTH) -> np.ndarray:
     """Compute vectorized 3D Morton codes at `max_depth` (up to 10 -> 30-bit codes)."""
-    if not (1 <= max_depth <= 10):
-        raise ValueError(f"max_depth must be in [1, 10], got {max_depth}")
-    pmin = np.min(positions, axis=0)
-    pmax = np.max(positions, axis=0)
-    span = np.maximum(pmax - pmin, 1.0e-9)
+    if (
+        isinstance(max_depth, (bool, np.bool_))
+        or not isinstance(max_depth, (int, np.integer))
+        or not (1 <= int(max_depth) <= 10)
+    ):
+        raise ValueError(f"max_depth must be an integer in [1, 10], got {max_depth}")
+    max_depth = int(max_depth)
+    pos = np.asarray(positions, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[1] != 3 or pos.shape[0] == 0:
+        raise ValueError(f"positions must have shape (N, 3) with N >= 1, got {pos.shape}")
+    if not np.all(np.isfinite(pos)):
+        raise ValueError("positions must contain only finite values")
+    pmin = np.min(pos, axis=0)
+    pmax = np.max(pos, axis=0)
+    with np.errstate(over="ignore"):
+        span = np.maximum(pmax - pmin, 1.0e-9)
     # Cubic bounding box preserves isotropic octree cells
     max_span = float(np.max(span))
+    if not math.isfinite(max_span) or max_span <= 0.0:
+        raise ValueError("positions bounding span must be finite and positive")
     scale = float((1 << max_depth) - 1) / max_span
-    coords = np.clip(np.floor((positions - pmin[None, :]) * scale), 0, (1 << max_depth) - 1).astype(np.uint32)
+    coords = np.clip(np.floor((pos - pmin[None, :]) * scale), 0, (1 << max_depth) - 1).astype(np.uint32)
     return _part1by2(coords[:, 0]) | (_part1by2(coords[:, 1]) << np.uint32(1)) | (_part1by2(coords[:, 2]) << np.uint32(2))
 
 
@@ -760,13 +858,21 @@ def merge_octree_lod(
       - 1st moment: mu_c = (1 / W_c) sum_{k in c} w_k mu_k
       - 2nd moment: Sigma_c = (1 / W_c) sum_{k in c} w_k (Sigma_k + (mu_k - mu_c)(mu_k - mu_c)^T)
     """
-    if target_ratio < 1.0:
-        raise ValueError(f"target_ratio must be >= 1.0, got {target_ratio}")
+    if isinstance(target_ratio, bool) or not math.isfinite(target_ratio) or target_ratio < 1.0:
+        raise ValueError(f"target_ratio must be finite and >= 1.0, got {target_ratio}")
 
     t0 = time.perf_counter()
     n = ensemble.count
     if n == 0:
         raise ValueError("ParticleEnsemble must contain at least one particle")
+    if not (
+        np.all(np.isfinite(ensemble.positions_kpc))
+        and np.all(np.isfinite(ensemble.weights_msun))
+        and np.all(np.isfinite(ensemble.covariances_kpc2))
+    ):
+        raise ValueError("ParticleEnsemble arrays must contain only finite values")
+    if np.any(ensemble.weights_msun <= 0.0):
+        raise ValueError("ParticleEnsemble weights must be strictly positive")
 
     if target_ratio <= 1.0 + 1.0e-12:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -799,8 +905,13 @@ def merge_octree_lod(
 
     # Step 3: Exact vectorized 0th, 1st, 2nd moment accumulation via reduceat
     w_merged = np.add.reduceat(w_s, starts)
-    w_pos_sum = np.add.reduceat(pos_s * w_s[:, None], starts, axis=0)
-    mu_merged = w_pos_sum / w_merged[:, None]
+    if not np.all(np.isfinite(w_merged)) or np.any(w_merged <= 0.0):
+        raise ValueError("Merged cluster weights must be finite and strictly positive")
+    with np.errstate(over="ignore", invalid="ignore"):
+        w_pos_sum = np.add.reduceat(pos_s * w_s[:, None], starts, axis=0)
+        mu_merged = w_pos_sum / w_merged[:, None]
+    if not np.all(np.isfinite(mu_merged)):
+        raise ValueError("Merged cluster centers overflowed to non-finite values")
 
     # Repeat cluster COM to each member particle for centered two-pass covariance
     mu_expanded = np.repeat(mu_merged, counts, axis=0)
@@ -808,21 +919,24 @@ def merge_octree_lod(
 
     # Compute weighted (Sigma_k + dmu_k dmu_k^T) for the 6 unique symmetric entries
     w_s_col = w_s
-    cxx = w_s_col * (cov_s[:, 0, 0] + dmu[:, 0] * dmu[:, 0])
-    cyy = w_s_col * (cov_s[:, 1, 1] + dmu[:, 1] * dmu[:, 1])
-    czz = w_s_col * (cov_s[:, 2, 2] + dmu[:, 2] * dmu[:, 2])
-    cxy = w_s_col * (cov_s[:, 0, 1] + dmu[:, 0] * dmu[:, 1])
-    cxz = w_s_col * (cov_s[:, 0, 2] + dmu[:, 0] * dmu[:, 2])
-    cyz = w_s_col * (cov_s[:, 1, 2] + dmu[:, 1] * dmu[:, 2])
+    with np.errstate(over="ignore", invalid="ignore"):
+        cxx = w_s_col * (cov_s[:, 0, 0] + dmu[:, 0] * dmu[:, 0])
+        cyy = w_s_col * (cov_s[:, 1, 1] + dmu[:, 1] * dmu[:, 1])
+        czz = w_s_col * (cov_s[:, 2, 2] + dmu[:, 2] * dmu[:, 2])
+        cxy = w_s_col * (cov_s[:, 0, 1] + dmu[:, 0] * dmu[:, 1])
+        cxz = w_s_col * (cov_s[:, 0, 2] + dmu[:, 0] * dmu[:, 2])
+        cyz = w_s_col * (cov_s[:, 1, 2] + dmu[:, 1] * dmu[:, 2])
 
-    inv_w = 1.0 / w_merged
-    cov_merged = np.empty((m, 3, 3), dtype=np.float64)
-    cov_merged[:, 0, 0] = np.add.reduceat(cxx, starts) * inv_w
-    cov_merged[:, 1, 1] = np.add.reduceat(cyy, starts) * inv_w
-    cov_merged[:, 2, 2] = np.add.reduceat(czz, starts) * inv_w
-    cov_merged[:, 0, 1] = cov_merged[:, 1, 0] = np.add.reduceat(cxy, starts) * inv_w
-    cov_merged[:, 0, 2] = cov_merged[:, 2, 0] = np.add.reduceat(cxz, starts) * inv_w
-    cov_merged[:, 1, 2] = cov_merged[:, 2, 1] = np.add.reduceat(cyz, starts) * inv_w
+        inv_w = 1.0 / w_merged
+        cov_merged = np.empty((m, 3, 3), dtype=np.float64)
+        cov_merged[:, 0, 0] = np.add.reduceat(cxx, starts) * inv_w
+        cov_merged[:, 1, 1] = np.add.reduceat(cyy, starts) * inv_w
+        cov_merged[:, 2, 2] = np.add.reduceat(czz, starts) * inv_w
+        cov_merged[:, 0, 1] = cov_merged[:, 1, 0] = np.add.reduceat(cxy, starts) * inv_w
+        cov_merged[:, 0, 2] = cov_merged[:, 2, 0] = np.add.reduceat(cxz, starts) * inv_w
+        cov_merged[:, 1, 2] = cov_merged[:, 2, 1] = np.add.reduceat(cyz, starts) * inv_w
+    if not np.all(np.isfinite(cov_merged)):
+        raise ValueError("Merged cluster covariances overflowed to non-finite values")
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return SplatHierarchyLevel(
@@ -924,10 +1038,32 @@ def roundtrip_cgssplt1_quantization(
       - `quat`:         `[f32; 4]` (scalar-last `[x, y, z, w]` unit quaternion)
       - `weight`:       `f64`
     """
-    pos_rt = np.asarray(positions, dtype=np.float32).astype(np.float64)
-    w_rt = np.asarray(weights, dtype=np.float64)
+    pos_arr = np.asarray(positions, dtype=np.float64)
+    w_arr = np.asarray(weights, dtype=np.float64)
+    cov_arr = np.asarray(covariances, dtype=np.float64)
+    if pos_arr.ndim != 2 or pos_arr.shape[1] != 3:
+        raise ValueError(f"positions must have shape (N, 3), got {pos_arr.shape}")
+    n = pos_arr.shape[0]
+    if w_arr.shape != (n,):
+        raise ValueError(f"weights must have shape ({n},), got {w_arr.shape}")
+    if cov_arr.shape != (n, 3, 3):
+        raise ValueError(f"covariances must have shape ({n}, 3, 3), got {cov_arr.shape}")
+    if not (np.all(np.isfinite(pos_arr)) and np.all(np.isfinite(w_arr)) and np.all(np.isfinite(cov_arr))):
+        raise ValueError("positions, weights, and covariances must all be finite")
+    if n == 0:
+        return (
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0,), dtype=np.float64),
+            np.empty((0, 3, 3), dtype=np.float64),
+        )
 
-    cov_sym = 0.5 * (covariances + np.swapaxes(covariances, 1, 2))
+    with np.errstate(over="ignore"):
+        pos_rt = pos_arr.astype(np.float32).astype(np.float64)
+    if not np.all(np.isfinite(pos_rt)):
+        raise ValueError("positions overflowed float32 CGSSPLT1 quantization")
+    w_rt = w_arr.copy()
+
+    cov_sym = 0.5 * (cov_arr + np.swapaxes(cov_arr, 1, 2))
     eigvals, eigvecs = np.linalg.eigh(cov_sym)
     scales_f32 = np.sqrt(np.maximum(eigvals, MIN_VARIANCE_KPC2)).astype(np.float32)
 
@@ -951,10 +1087,20 @@ def evaluate_moment_conservation(
     merged: GlobalMoments,
 ) -> dict[str, float]:
     """Return exact relative conservation errors for 0th, 1st, and 2nd global moments."""
-    mass_rel_err = abs(merged.total_mass - orig.total_mass) / max(abs(orig.total_mass), 1.0e-30)
-    scale_len = max(orig.rms_radius_kpc, float(np.linalg.norm(orig.center_of_mass)), 1.0e-30)
+    if not (
+        math.isfinite(orig.total_mass)
+        and math.isfinite(merged.total_mass)
+        and math.isfinite(orig.rms_radius_kpc)
+        and np.all(np.isfinite(orig.center_of_mass))
+        and np.all(np.isfinite(merged.center_of_mass))
+        and np.all(np.isfinite(orig.covariance))
+        and np.all(np.isfinite(merged.covariance))
+    ):
+        raise ValueError("Global moments must contain only finite values")
+    mass_rel_err = abs(merged.total_mass - orig.total_mass) / max(1.0e-30, abs(orig.total_mass))
+    scale_len = max(1.0e-30, orig.rms_radius_kpc, float(np.linalg.norm(orig.center_of_mass)))
     com_rel_err = float(np.linalg.norm(merged.center_of_mass - orig.center_of_mass)) / scale_len
-    cov_norm = max(float(np.linalg.norm(orig.covariance, ord="fro")), 1.0e-30)
+    cov_norm = max(1.0e-30, float(np.linalg.norm(orig.covariance, ord="fro")))
     cov_rel_err = float(np.linalg.norm(merged.covariance - orig.covariance, ord="fro")) / cov_norm
     return {
         "mass_rel_err": mass_rel_err,
@@ -966,6 +1112,10 @@ def evaluate_moment_conservation(
 
 def make_camera_rotation(inclination_deg: float = 35.0, azimuth_deg: float = 25.0) -> np.ndarray:
     """Construct an orthonormal 3x3 viewing rotation matrix R in SO(3)."""
+    if not math.isfinite(inclination_deg) or not math.isfinite(azimuth_deg):
+        raise ValueError(
+            f"Camera angles must be finite, got inclination_deg={inclination_deg!r}, azimuth_deg={azimuth_deg!r}"
+        )
     inc = math.radians(inclination_deg)
     az = math.radians(azimuth_deg)
     cz, sz = math.cos(az), math.sin(az)
@@ -993,24 +1143,43 @@ def project_gaussians_2d(
     where sigma_pix = 0.5 * dx is the standard EWA pixel reconstruction filter
     that prevents sub-pixel aliasing while strictly conserving total integrated mass.
     """
-    if int(grid_size) < 1:
+    if isinstance(grid_size, bool) or int(grid_size) < 1:
         raise ValueError(f"grid_size must be >= 1, got {grid_size}")
-    if not math.isfinite(fov_kpc) or fov_kpc <= 0.0:
+    if isinstance(fov_kpc, bool) or not math.isfinite(fov_kpc) or fov_kpc <= 0.0:
         raise ValueError(f"fov_kpc must be finite and > 0, got {fov_kpc}")
+    if isinstance(cutoff_sigma, bool) or not math.isfinite(cutoff_sigma) or cutoff_sigma <= 0.0:
+        raise ValueError(f"cutoff_sigma must be finite and > 0, got {cutoff_sigma}")
+    if isinstance(tile_size, bool) or int(tile_size) < 1:
+        raise ValueError(f"tile_size must be >= 1, got {tile_size}")
+    rot = np.asarray(rotation, dtype=np.float64)
+    if rot.shape != (3, 3) or not np.all(np.isfinite(rot)):
+        raise ValueError(f"rotation must be a finite (3, 3) array, got shape {rot.shape}")
+    pos = np.asarray(positions, dtype=np.float64)
+    w = np.asarray(weights, dtype=np.float64)
+    cov = np.asarray(covariances, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[1] != 3:
+        raise ValueError(f"positions must have shape (N, 3), got {pos.shape}")
+    n = pos.shape[0]
+    if w.shape != (n,) or cov.shape != (n, 3, 3):
+        raise ValueError("positions, weights, and covariances must have compatible lengths")
+    if n == 0:
+        return np.zeros((int(grid_size), int(grid_size)), dtype=np.float64)
+    if not (np.all(np.isfinite(pos)) and np.all(np.isfinite(w)) and np.all(np.isfinite(cov))):
+        raise ValueError("positions, weights, and covariances must all be finite")
 
     half_fov = 0.5 * fov_kpc
     dx = fov_kpc / float(grid_size)
     pix_var = (0.5 * dx) ** 2
 
     # Rotate 3D centers and project to 2D (x, y)
-    pos_cam = positions @ rotation.T
+    pos_cam = pos @ rot.T
     mux = pos_cam[:, 0]
     muy = pos_cam[:, 1]
 
     # Exact marginal 2D covariance: (R Sigma R^T)_{xy}
-    r_xy = rotation[:2, :]  # (2, 3)
+    r_xy = rot[:2, :]  # (2, 3)
     # cov_2d[i] = r_xy @ covariances[i] @ r_xy.T
-    tmp = np.einsum("ab,ibc->iac", r_xy, covariances)
+    tmp = np.einsum("ab,ibc->iac", r_xy, cov)
     cov_2d = np.einsum("iac,dc->iad", tmp, r_xy)
 
     cxx = cov_2d[:, 0, 0] + pix_var
@@ -1022,7 +1191,7 @@ def project_gaussians_2d(
     inv_xx = cyy * inv_det
     inv_yy = cxx * inv_det
     inv_xy = -cxy * inv_det
-    amp = weights / (2.0 * math.pi * np.sqrt(det))
+    amp = w / (2.0 * math.pi * np.sqrt(det))
 
     # Conservative per-splat axis-aligned cutoff radius in kpc
     rx_cut = cutoff_sigma * np.sqrt(np.maximum(cxx, MIN_VARIANCE_KPC2))
@@ -1080,20 +1249,59 @@ def project_gaussians_2d(
 
 def compute_image_metrics(reference: np.ndarray, candidate: np.ndarray) -> dict[str, float | None]:
     """Compute 2D projected column-density relative L2 error, PSNR (dB), and flux parity."""
-    diff = candidate - reference
-    ref_norm = float(np.linalg.norm(reference))
-    rel_l2 = float(np.linalg.norm(diff)) / max(ref_norm, 1.0e-30)
+    ref = np.asarray(reference, dtype=np.float64)
+    cand = np.asarray(candidate, dtype=np.float64)
+    if ref.size == 0 or cand.size == 0:
+        raise ValueError("reference and candidate images must be non-empty")
+    if ref.shape != cand.shape:
+        raise ValueError(f"reference shape {ref.shape} != candidate shape {cand.shape}")
 
-    mse = float(np.mean(diff * diff))
-    peak = float(np.max(reference))
-    if mse <= 0.0 or peak <= 0.0 or not math.isfinite(mse) or not math.isfinite(peak):
+    scale = max(float(np.max(np.abs(ref))), float(np.max(np.abs(cand))))
+    peak = float(np.max(ref))
+    if not math.isfinite(scale):
+        diff = cand - ref
+        ref_norm = float(np.linalg.norm(ref))
+        rel_l2 = float(np.linalg.norm(diff)) / max(1.0e-30, ref_norm)
+        ref_sum = float(np.sum(ref))
+        cand_sum = float(np.sum(cand))
+        return {
+            "rel_l2": rel_l2,
+            "psnr_db": None,
+            "projected_flux_rel_err": abs(cand_sum - ref_sum) / max(1.0e-30, abs(ref_sum)),
+        }
+
+    if scale == 0.0:
+        return {
+            "rel_l2": 0.0,
+            "psnr_db": None,
+            "projected_flux_rel_err": 0.0,
+        }
+
+    ref_s = ref / scale
+    cand_s = cand / scale
+    diff_s = cand_s - ref_s
+    diff_norm_s = float(np.linalg.norm(diff_s))
+    ref_norm_s = float(np.linalg.norm(ref_s))
+
+    log_scale = math.log10(scale)
+    if ref_norm_s > 0.0 and (log_scale + math.log10(ref_norm_s)) >= -30.0:
+        rel_l2 = diff_norm_s / ref_norm_s
+    else:
+        rel_l2 = (scale * diff_norm_s) / 1.0e-30
+
+    mse_s = float(np.mean(diff_s * diff_s))
+    if not math.isfinite(mse_s) or mse_s <= 0.0 or peak <= 0.0:
         psnr_db: float | None = None
     else:
-        psnr_db = 10.0 * math.log10((peak * peak) / mse)
+        psnr_db = 20.0 * (math.log10(peak) - log_scale) - 10.0 * math.log10(mse_s)
 
-    ref_sum = float(np.sum(reference))
-    cand_sum = float(np.sum(candidate))
-    projected_flux_rel_err = abs(cand_sum - ref_sum) / max(abs(ref_sum), 1.0e-30)
+    ref_sum_s = float(np.sum(ref_s))
+    cand_sum_s = float(np.sum(cand_s))
+    abs_ref_sum_s = abs(ref_sum_s)
+    if abs_ref_sum_s > 0.0 and (log_scale + math.log10(abs_ref_sum_s)) >= -30.0:
+        projected_flux_rel_err = abs(cand_sum_s - ref_sum_s) / abs_ref_sum_s
+    else:
+        projected_flux_rel_err = (scale * abs(cand_sum_s - ref_sum_s)) / 1.0e-30
 
     return {
         "rel_l2": rel_l2,
@@ -1104,6 +1312,18 @@ def compute_image_metrics(reference: np.ndarray, candidate: np.ndarray) -> dict[
 
 def compute_memory_metrics(n_particles: int, n_splats: int) -> dict[str, float | int]:
     """Compute CGSSPLT1 binary footprint and compression ratios vs. 256^3 voxel grids."""
+    if (
+        isinstance(n_particles, (bool, np.bool_))
+        or not isinstance(n_particles, (int, np.integer))
+        or int(n_particles) < 0
+    ):
+        raise ValueError(f"n_particles must be an integer >= 0, got {n_particles}")
+    if (
+        isinstance(n_splats, (bool, np.bool_))
+        or not isinstance(n_splats, (int, np.integer))
+        or int(n_splats) < 0
+    ):
+        raise ValueError(f"n_splats must be an integer >= 0, got {n_splats}")
     splat_bytes = SPLAT_PACK_HEADER_BYTES + SPLAT_RECORD_BYTES * int(n_splats)
     splat_mb = splat_bytes / float(BYTES_PER_MB)
     grid_f32_mb = GRID_256_F32_BYTES / float(BYTES_PER_MB)
@@ -1179,6 +1399,8 @@ def _benchmark_ensemble(
         raise ValueError(f"warmup must be >= 0, got {warmup}")
     if int(repeats) < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats}")
+    if not ratios or any(isinstance(r, bool) or not math.isfinite(r) or r < 1.0 for r in ratios):
+        raise ValueError("ratios must be a non-empty sequence of finite values >= 1.0")
 
     orig_moments = compute_global_moments(
         ensemble.positions_kpc, ensemble.weights_msun, ensemble.covariances_kpc2
@@ -1202,7 +1424,8 @@ def _benchmark_ensemble(
         for _ in range(int(repeats)):
             lod = merge_octree_lod(ensemble, target_ratio=float(ratio))
             timings_ms.append(float(lod.build_time_ms))
-        assert lod is not None
+        if lod is None:
+            raise RuntimeError("merge_octree_lod returned no hierarchy level")
         median_build_ms = float(statistics.median(timings_ms))
 
         merged_moments = compute_global_moments(
@@ -1254,6 +1477,8 @@ def _benchmark_ensemble(
 
 def _summarize_results(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
     """Build the standardized summary block across all benchmark rows."""
+    if not results:
+        raise ValueError("results must be non-empty")
     max_global_moment_err = max(r["moments"]["max_moment_rel_err"] for r in results)
     cgssplt1_max_mass_err = max(r["cgssplt1_moments"]["mass_rel_err"] for r in results)
     cgssplt1_max_f32_err = max(
@@ -1292,6 +1517,10 @@ def run_benchmark(
         raise ValueError(f"warmup must be >= 0, got {warmup}")
     if int(repeats) < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats}")
+    if not counts:
+        raise ValueError("counts must be non-empty")
+    if not ratios or any(isinstance(r, bool) or not math.isfinite(r) or r < 1.0 for r in ratios):
+        raise ValueError("ratios must be a non-empty sequence of finite values >= 1.0")
 
     rotation = make_camera_rotation(inclination_deg=inclination_deg, azimuth_deg=azimuth_deg)
     results: list[dict[str, Any]] = []
@@ -1361,6 +1590,8 @@ def run_hdf5_benchmark(
         raise ValueError(f"warmup must be >= 0, got {warmup}")
     if int(repeats) < 1:
         raise ValueError(f"repeats must be >= 1, got {repeats}")
+    if not ratios or any(isinstance(r, bool) or not math.isfinite(r) or r < 1.0 for r in ratios):
+        raise ValueError("ratios must be a non-empty sequence of finite values >= 1.0")
 
     ensemble, metadata = load_hdf5_gas_particles(
         hdf5_path,
@@ -1669,15 +1900,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     md = render_markdown_report(report)
 
     if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(
+        _atomic_write_text(
+            args.json_out,
             json.dumps(report, indent=2, sort_keys=False, allow_nan=False) + "\n",
-            encoding="utf-8",
         )
 
     if args.md_out is not None:
-        args.md_out.parent.mkdir(parents=True, exist_ok=True)
-        args.md_out.write_text(md, encoding="utf-8")
+        _atomic_write_text(args.md_out, md)
 
     if not args.quiet:
         print(md)
