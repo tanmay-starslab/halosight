@@ -98,3 +98,55 @@ test('DUST_LAWS is the same table in catalog.ts and all four viewers', () => {
     assert.deepEqual(fork, ui, p);
   }
 });
+
+test('layerSyncPlan ignores unknown, missing, prototype, and invalid layer values without duplicating toggles', () => {
+  const next = Object.assign(Object.create(null), base(), {
+    unknownLayer: true,
+    extraOverlay: false,
+    stars: 'yes',
+    dustLaw: '   ',
+  });
+  delete next.virialShell;
+  const plan = layerSyncPlan(null, next);
+  const layers = plan.toggles.map((t) => t.layer);
+  assert.deepEqual(layers, ['gas', 'dust', 'sightline']);
+  assert.equal(new Set(layers).size, layers.length, 'no duplicate toggle IDs');
+  assert.deepEqual(plan.starRender, { mix: next.starMix, mu0: next.starMu0, dustStrength: next.dustOpacity });
+
+  // Non-object next returns an empty plan; non-object prev behaves like null.
+  assert.deepEqual(layerSyncPlan(base(), null as unknown as ReturnType<typeof base>), {
+    toggles: [],
+    starRender: null,
+  });
+  assert.deepEqual(layerSyncPlan('corrupt' as unknown as null, base()).toggles.length, 6);
+});
+
+test('layerSyncPlan suppresses non-finite starRender numbers and treats NaN === NaN as unchanged', () => {
+  const prev = { ...base(), starMix: Number.NaN };
+  assert.equal(layerSyncPlan(prev, { ...prev }).starRender, null);
+
+  const next = {
+    ...base(),
+    starMix: Number.NaN,
+    starMu0: Number.POSITIVE_INFINITY,
+    dustOpacity: Number.NEGATIVE_INFINITY,
+  };
+  assert.equal(layerSyncPlan(null, next).starRender, null);
+  assert.equal(layerSyncPlan(base(), next).starRender, null);
+
+  const partial = layerSyncPlan(null, { ...next, dustOpacity: 0.75 });
+  assert.deepEqual(partial.starRender, { dustStrength: 0.75 });
+});
+
+test('requestLayerResync is idempotent and takeLayerResync is strictly one-shot', () => {
+  try {
+    takeLayerResync();
+    assert.equal(takeLayerResync(), false);
+    requestLayerResync();
+    requestLayerResync();
+    assert.equal(takeLayerResync(), true);
+    assert.equal(takeLayerResync(), false);
+  } finally {
+    takeLayerResync();
+  }
+});

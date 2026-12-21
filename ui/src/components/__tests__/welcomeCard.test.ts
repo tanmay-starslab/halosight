@@ -76,6 +76,95 @@ describe('first-run welcome', () => {
     assert.equal(pickExample('x', []), undefined);
     assert.equal(pickExample('cgm-488530')?.id, 'icm-tngc_h14258311');
     assert.equal(pickExample('other')?.id, 'cgm-488530');
+    assert.equal(pickExample('other', null as unknown as typeof CATALOG_OBJECTS), undefined);
+    assert.equal(
+      pickExample('cgm-488530', [
+        null as unknown as (typeof CATALOG_OBJECTS)[number],
+        CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530')!,
+        undefined as unknown as (typeof CATALOG_OBJECTS)[number],
+        CATALOG_OBJECTS.find((o) => o.id === 'icm-tngc_h14258311')!,
+      ])?.id,
+      'icm-tngc_h14258311',
+    );
+  });
+
+  it('firstRun handles missing, null, throwing, and malformed localStorage safely', () => {
+    const origDesc = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const restore = (): void => {
+      if (origDesc) {
+        Object.defineProperty(globalThis, 'localStorage', origDesc);
+      } else {
+        delete (globalThis as { localStorage?: unknown }).localStorage;
+      }
+    };
+    try {
+      // Missing localStorage
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+      assert.equal(startFirstRun(), true);
+      assert.doesNotThrow(() => dismissWelcome());
+
+      // Null localStorage
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: null });
+      assert.equal(startFirstRun(), true);
+      assert.doesNotThrow(() => dismissWelcome());
+
+      // Storage object without getItem/setItem functions
+      Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {} });
+      assert.equal(startFirstRun(), true);
+      assert.doesNotThrow(() => dismissWelcome());
+
+      // Throwing localStorage getter
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        get() {
+          throw new Error('SecurityError');
+        },
+      });
+      assert.equal(startFirstRun(), true);
+      assert.doesNotThrow(() => dismissWelcome());
+
+      // Throwing getItem / setItem methods
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: {
+          getItem() {
+            throw new Error('SecurityError');
+          },
+          setItem() {
+            throw new Error('QuotaExceededError');
+          },
+        },
+      });
+      assert.equal(startFirstRun(), true);
+      assert.doesNotThrow(() => dismissWelcome());
+
+      // Non-string return from buggy getItem shim
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: {
+          getItem: (key: string) => (key === WELCOME_KEY ? undefined : null),
+          setItem: () => {},
+        },
+      });
+      assert.equal(startFirstRun(), true);
+    } finally {
+      restore();
+    }
+  });
+
+  it('firstRun ignores corrupt WELCOME_KEY flags and heals them for returning users', async () => {
+    await withDom(async () => {
+      for (const bad of ['', '   ', 'false', '0', 'null', 'true', '1', '{bad-json']) {
+        localStorage.clear();
+        localStorage.setItem(WELCOME_KEY, bad);
+        assert.equal(startFirstRun(), true, `fresh profile ignores corrupt flag ${JSON.stringify(bad)}`);
+      }
+      localStorage.clear();
+      localStorage.setItem(WELCOME_KEY, 'corrupt');
+      localStorage.setItem(RAIL_RECENT_KEY, JSON.stringify([{ id: 'cgm-488530', name: 'n', suite: 's', scale: 'CGM' }]));
+      assert.equal(startFirstRun(), false);
+      assert.equal(localStorage.getItem(WELCOME_KEY), 'dismissed', 'returning user heals corrupt flag');
+    });
   });
 
   it('copy has no dot or pipe separators and no emoji', async () => {
