@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
 import type { RadialProfilesResponse } from '../../api/client';
 import type { CosmicObject } from '../../types';
+import { frameCount, poseAtTime } from '../../lib/cameraPath';
 import { RadialProfilesPanel } from '../RadialProfilesPanel';
 import {
   RenderStudioPanel,
@@ -12,7 +13,12 @@ import {
   STARRED_PRESETS_STORAGE_KEY,
   type RenderStudioHost,
 } from '../RenderStudioPanel';
-import { RoiBundlePanel, type RoiBundleResponse, type RoiHistogramResponse } from '../RoiBundlePanel';
+import {
+  computeClientHistogram,
+  RoiBundlePanel,
+  type RoiBundleResponse,
+  type RoiHistogramResponse,
+} from '../RoiBundlePanel';
 
 function makeObject(overrides: Partial<CosmicObject> = {}): CosmicObject {
   return {
@@ -324,6 +330,18 @@ describe('R8 Track 7 Wave 7 — RadialProfilesPanel hardening', () => {
         // Empty CSV/LaTeX export clicks must be safe no-ops
         panel.el.querySelector<HTMLButtonElement>('[data-rp-export="csv"]')?.click();
         panel.el.querySelector<HTMLButtonElement>('[data-rp-export="latex"]')?.click();
+
+        // Hovering near the left edge must skip NaN-radius bin 0 and snap to finite-radius bin 1 (r=25 kpc)
+        const dtCanvas = panel.el.querySelector<HTMLCanvasElement>('[data-rp-canvas="density-temp"]')!;
+        Object.defineProperty(dtCanvas, 'clientWidth', { value: 400, configurable: true });
+        Object.defineProperty(dtCanvas, 'clientHeight', { value: 220, configurable: true });
+        dtCanvas.getBoundingClientRect = () =>
+          ({ left: 0, top: 0, width: 400, height: 220, right: 400, bottom: 220, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+        panel.draw();
+        dtCanvas.dispatchEvent(new MouseEvent('pointermove', { clientX: 52, clientY: 60, bubbles: true }));
+        const tip = panel.el.querySelector('[data-rp-tooltip]')?.textContent ?? '';
+        assert.match(tip, /r = 25\.0 kpc/);
+        assert.doesNotMatch(tip, /r = -- kpc/);
       } finally {
         panel.destroy();
         globalThis.fetch = origFetch;
@@ -391,11 +409,11 @@ describe('R8 Track 7 Wave 7 — RenderStudioPanel hardening', () => {
   it('sanitizeLoadedState falls back to defaults on NaN/Inf/null/empty/boolean while clamping finite values', () => {
     const def = createDefaultRenderStudioState();
     const res = sanitizeLoadedState({
-      volume: { opacity: NaN, gamma: Infinity, densityFloor: '', densityCeiling: null, isoThreshold: true },
-      stars: { pointSize: 'bad', crispness: -Infinity, brightness: false, gasStarsBlend: NaN, dustStrength: null },
+      volume: { opacity: NaN, gamma: Infinity, densityFloor: '   ', densityCeiling: null, isoThreshold: true },
+      stars: { pointSize: 'bad', crispness: -Infinity, brightness: false, gasStarsBlend: '\t\n', dustStrength: null },
       camera: { fov: NaN, orbitSpeed: Infinity },
-      postfx: { exposure: null, contrast: '', saturation: NaN, bloomStrength: Infinity, bloomThreshold: false, vignette: 'x' },
-      clip: { xMin: NaN, xMax: Infinity, yMin: null, yMax: '', zMin: true, zMax: NaN },
+      postfx: { exposure: null, contrast: '', saturation: '  ', bloomStrength: Infinity, bloomThreshold: false, vignette: 'x' },
+      clip: { xMin: NaN, xMax: Infinity, yMin: null, yMax: ' ', zMin: true, zMax: NaN },
     });
 
     assert.equal(res.volume.opacity, def.volume.opacity);
@@ -434,12 +452,14 @@ describe('R8 Track 7 Wave 7 — RenderStudioPanel hardening', () => {
         { id: '', name: 'missing-id' },
         { id: 'ok-1', name: 'Valid Look', createdAt: null, state: { camera: { fov: NaN } } },
         { id: 'ok-2', name: 'Bool TS', createdAt: false, state: {} },
+        { id: 'ok-3', name: 'Whitespace TS', createdAt: '   ', state: {} },
       ]),
     );
     const loaded = loadStarredPresets(storage);
-    assert.equal(loaded.length, 2);
+    assert.equal(loaded.length, 3);
     assert.ok(loaded[0].createdAt > 1_000_000_000);
     assert.ok(loaded[1].createdAt > 1_000_000_000);
+    assert.ok(loaded[2].createdAt > 1_000_000_000);
     assert.equal(loaded[0].state.camera.fov, createDefaultRenderStudioState().camera.fov);
   });
 
@@ -493,7 +513,7 @@ describe('R8 Track 7 Wave 7 — RenderStudioPanel hardening', () => {
     });
   });
 
-  it('catches rejected requestViewer in addCameraKey and aborts zero-duration movie safely', async () => {
+  it('catches rejected requestViewer in addCameraKey and aborts invalid/zero-duration movie safely', async () => {
     await withDom(async ({ document }) => {
       let fetchCalls = 0;
       const origFetch = globalThis.fetch;
@@ -514,6 +534,31 @@ describe('R8 Track 7 Wave 7 — RenderStudioPanel hardening', () => {
         panel.el.querySelector<HTMLButtonElement>('[data-rs-campath-add]')?.click();
         await flushMicrotasks(8);
         assert.match(panel.el.querySelector('[data-rs-campath-section] [data-rs-export-status]')?.textContent ?? '', /not ready/);
+        assert.equal(fetchCalls, 0);
+
+        // Render Movie with < 2 keys aborts safely
+        const renderBtn = panel.el.querySelector<HTMLButtonElement>('[data-rs-movie-render]')!;
+        renderBtn.click();
+        await flushMicrotasks(8);
+        assert.match(panel.el.textContent ?? '', /Add two or more keys in Camera/);
+        assert.equal(fetchCalls, 0);
+
+        // Zero-duration camera path yields 1 keyframe and never overflows or throws
+        const zeroKeys = [
+          { position: [0, 0, 10] as [number, number, number], target: [0, 0, 0] as [number, number, number], up: [0, 1, 0] as [number, number, number], fov: 40, duration: 0 },
+          { position: [2, 0, 10] as [number, number, number], target: [0, 0, 0] as [number, number, number], up: [0, 1, 0] as [number, number, number], fov: 40, duration: 0 },
+        ];
+        assert.equal(frameCount(zeroKeys, 30), 1);
+        assert.deepEqual(poseAtTime(zeroKeys, 0).position, [0, 0, 10]);
+
+        // Overflowing duration causes frameCount(...) === 0, which Render Movie aborts without fetching
+        panel.getCameraKeys = () => [
+          { ...zeroKeys[0], duration: 1e308 },
+          { ...zeroKeys[1], duration: 1e308 },
+        ];
+        renderBtn.click();
+        await flushMicrotasks(8);
+        assert.match(panel.el.textContent ?? '', /Invalid camera path duration/);
         assert.equal(fetchCalls, 0);
       } finally {
         panel.dispose();
@@ -714,6 +759,60 @@ describe('R8 Track 7 Wave 7 — RoiBundlePanel hardening', () => {
       URL.createObjectURL = origCreateObjectURL;
       URL.revokeObjectURL = origRevokeObjectURL;
       globalThis.fetch = origFetch;
+    });
+  });
+
+  it('preserves centered [v-0.5, v+0.5] domain for constant/near-constant samples and falls back on float64 absorption', async () => {
+    const posConst = computeClientHistogram('density', 'dex', [5, 5, 5, 5], 28);
+    assert.ok(Math.abs(posConst.bin_edges[0] - 4.5) < 1e-12);
+    assert.ok(Math.abs(posConst.bin_edges[posConst.bin_edges.length - 1] - 5.5) < 1e-12);
+    assert.equal(posConst.counts.reduce((a, b) => a + b, 0), 4);
+    assert.equal(posConst.counts[14], 4);
+
+    const negConst = computeClientHistogram('temp', 'dex', [-3.5, -3.5, -3.5], 28);
+    assert.ok(Math.abs(negConst.bin_edges[0] - -4.0) < 1e-12);
+    assert.ok(Math.abs(negConst.bin_edges[negConst.bin_edges.length - 1] - -3.0) < 1e-12);
+    assert.equal(negConst.counts[14], 3);
+
+    const nearConst = computeClientHistogram('z', 'dex', [5, 5 + 1e-12], 28);
+    assert.ok(Math.abs(nearConst.bin_edges[0] - 4.5) < 1e-9);
+    assert.ok(Math.abs(nearConst.bin_edges[nearConst.bin_edges.length - 1] - 5.5) < 1e-9);
+    assert.equal(nearConst.counts[13] + nearConst.counts[14], 2);
+    assert.equal(nearConst.counts.reduce((a, b) => a + b, 0), 2);
+
+    // Huge constant samples where +/-0.5 is absorbed by float64 fall back safely to [0, 1] without NaN
+    const absorbed = computeClientHistogram('huge', 'dex', [1e20, 1e20], 28);
+    assert.equal(absorbed.bin_edges[0], 0);
+    assert.equal(absorbed.bin_edges[absorbed.bin_edges.length - 1], 1);
+    assert.equal(absorbed.counts.reduce((a, b) => a + b, 0), 2);
+    assert.ok(absorbed.bin_edges.every((e) => Number.isFinite(e)));
+
+    // Mounted panel CSV export preserves [4.5, 5.5] bounds for constant 2D pixel samples
+    await withDom(async ({ document }) => {
+      const origCreate = URL.createObjectURL;
+      const origRevoke = URL.revokeObjectURL;
+      const exportedBlobs: Blob[] = [];
+      URL.createObjectURL = ((blob: Blob) => {
+        exportedBlobs.push(blob);
+        return 'blob:const-hist';
+      }) as typeof URL.createObjectURL;
+      URL.revokeObjectURL = () => {};
+      const panel = new RoiBundlePanel({ getActiveObject: () => makeObject() });
+      document.body.appendChild(panel.el);
+      try {
+        panel.open('2d-pixels');
+        panel.set2DPixelSamples([5, 5, 5, 5], 'const_field', 'dex');
+        panel.exportCsv();
+        assert.equal(exportedBlobs.length, 1);
+        const csvText = await exportedBlobs[0].text();
+        assert.match(csvText, /^4\.500000,/m);
+        assert.match(csvText, /,5\.500000,/m);
+        assert.doesNotMatch(csvText, /32\.500000/);
+      } finally {
+        panel.destroy();
+        URL.createObjectURL = origCreate;
+        URL.revokeObjectURL = origRevoke;
+      }
     });
   });
 

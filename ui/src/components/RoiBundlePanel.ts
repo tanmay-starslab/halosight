@@ -552,7 +552,7 @@ function sigmaClippedStats(sorted: number[], sigmaClip = 3.0, maxIters = 5): { m
   return { mean, std: safeStd(active, mean) };
 }
 
-function computeClientHistogram(
+export function computeClientHistogram(
   field: string,
   unit: string,
   values: ArrayLike<number> | null | undefined,
@@ -591,21 +591,24 @@ function computeClientHistogram(
   const minVal = sorted[0];
   const maxVal = sorted[sorted.length - 1];
   const rawRange = maxVal - minVal;
-  const degenerate = !Number.isFinite(rawRange) || rawRange < 1e-9;
-  const lo = Math.abs(rawRange) < 1e-9 ? minVal - 0.5 : minVal;
-  const hi = Math.abs(rawRange) < 1e-9 ? maxVal + 0.5 : maxVal;
-  const width = degenerate ? 1 : (hi - lo) / bins;
+  const nearConstant = Number.isFinite(rawRange) && rawRange < 1e-9;
+  const lo = nearConstant ? minVal - 0.5 : minVal;
+  const hi = nearConstant ? maxVal + 0.5 : maxVal;
+  const paddedRange = hi - lo;
+  const width = paddedRange / bins;
+  const useUnitFallback =
+    !Number.isFinite(rawRange) || !Number.isFinite(paddedRange) || !Number.isFinite(width) || width <= 0;
 
-  const bin_edges = degenerate && !Number.isFinite(rawRange)
+  const bin_edges = useUnitFallback
     ? Array.from({ length: bins + 1 }, (_, i) => i / bins)
     : Array.from({ length: bins + 1 }, (_, i) => lo + i * width);
-  const bin_centers = degenerate && !Number.isFinite(rawRange)
+  const bin_centers = useUnitFallback
     ? Array.from({ length: bins }, (_, i) => (i + 0.5) / bins)
     : Array.from({ length: bins }, (_, i) => lo + (i + 0.5) * width);
   const counts = new Array<number>(bins).fill(0);
 
   for (let i = 0; i < sorted.length; i += 1) {
-    const idx = degenerate && !Number.isFinite(rawRange)
+    const idx = useUnitFallback
       ? Math.min(bins - 1, Math.floor((i / sorted.length) * bins))
       : Math.max(0, Math.min(bins - 1, Math.floor((sorted[i] - lo) / width)));
     counts[idx] += 1;

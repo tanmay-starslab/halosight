@@ -566,12 +566,20 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
-function clampOrFallback(raw: unknown, fallback: number, lo: number, hi: number): number {
-  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') {
-    return clamp(fallback, lo, hi);
+function parseFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed === '') return null;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : null;
   }
-  const num = Number(raw);
-  if (!Number.isFinite(num)) return clamp(fallback, lo, hi);
+  return null;
+}
+
+function clampOrFallback(raw: unknown, fallback: number, lo: number, hi: number): number {
+  const num = parseFiniteNumber(raw);
+  if (num === null) return clamp(fallback, lo, hi);
   return Math.max(lo, Math.min(hi, num));
 }
 
@@ -698,15 +706,7 @@ export function loadStarredPresets(storage?: Pick<Storage, 'getItem'> | null): S
       const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
       const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 48) : '';
       if (!id || !name) continue;
-      const rawCreated = rec.createdAt;
-      const createdAt =
-        rawCreated !== null &&
-        rawCreated !== undefined &&
-        rawCreated !== '' &&
-        typeof rawCreated !== 'boolean' &&
-        Number.isFinite(Number(rawCreated))
-          ? Number(rawCreated)
-          : Date.now();
+      const createdAt = parseFiniteNumber(rec.createdAt) ?? Date.now();
       out.push({
         id,
         name,

@@ -2107,13 +2107,13 @@ export class RadialProfilesPanel {
     let bestIdx: number | null = null;
     let bestDist = Infinity;
     const bins = Array.isArray(this.data.bins) ? this.data.bins : [];
-    for (let i = 0; i < bins.length; i++) {
-      const b = bins[i];
-      if (!b || !Number.isFinite(b.cell_count) || b.cell_count <= 0) continue;
+    const populated = this.getPopulatedBins();
+    for (let i = 0; i < populated.length; i++) {
+      const { idx, bin: b } = populated[i];
       const d = Math.abs(Math.log10(this.getXVal(b)) - targetLogX);
       if (d < bestDist) {
         bestDist = d;
-        bestIdx = i;
+        bestIdx = idx;
       }
     }
 
