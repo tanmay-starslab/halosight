@@ -358,6 +358,18 @@ export class TopHeader {
   private readonly onOverlayActivated = (): void => {
     if (this.openMenu || this.pendingMenu) this.setMenu(null, false);
   };
+  private readonly onDocumentFocusIn = (e: FocusEvent): void => {
+    if (!this.openMenu && !this.pendingMenu) return;
+    const rawTarget = e.target as Node | null;
+    const el =
+      rawTarget && 'nodeType' in rawTarget && rawTarget.nodeType === 3
+        ? rawTarget.parentElement
+        : (rawTarget as Element | null);
+    if (el && typeof el.closest === 'function' && this.el.contains(el) && el.closest('[data-menu], [data-dropdown]')) {
+      return;
+    }
+    this.setMenu(null, false);
+  };
   private readonly repinOpenMenu = (): void => {
     if (this.openMenu) this.applyMenuDom(this.openMenu);
     this.syncHeaderDrawerOffset();
@@ -434,14 +446,16 @@ export class TopHeader {
         <nav class="menu-bar" aria-label="Application menu">
           <div class="menu-item-wrap">
             <button
+              id="cgs-menu-trigger-file"
               class="menu-trigger"
               data-menu="file"
               data-tip-title="File Menu"
               data-tip="Open local simulations, export spectra/figures, save sessions, or open Settings."
               aria-haspopup="menu"
+              aria-controls="cgs-menu-file"
               aria-expanded="false"
             >File</button>
-            <div class="menu-dropdown" data-dropdown="file" role="menu">
+            <div id="cgs-menu-file" class="menu-dropdown" data-dropdown="file" role="menu" aria-labelledby="cgs-menu-trigger-file">
               <button class="menu-option" role="menuitem" data-cmd="open-hdf5">
                 <span>Open Snapshot…</span>
                 <span class="menu-kbd">${formatShortcutLabel('Mod+O')}</span>
@@ -510,14 +524,16 @@ export class TopHeader {
 
           <div class="menu-item-wrap">
             <button
+              id="cgs-menu-trigger-view"
               class="menu-trigger"
               data-menu="view"
               data-tip-title="View Menu"
               data-tip="3D layers, camera, palette, theme and sound."
               aria-haspopup="menu"
+              aria-controls="cgs-menu-view"
               aria-expanded="false"
             >View</button>
-            <div class="menu-dropdown" data-dropdown="view" role="menu">
+            <div id="cgs-menu-view" class="menu-dropdown" data-dropdown="view" role="menu" aria-labelledby="cgs-menu-trigger-view">
               <button class="menu-option" role="menuitemcheckbox" aria-checked="true" data-cmd="toggle-rail">
                 <span>Atlas Sidebar</span>
                 <span class="menu-meta">
@@ -627,14 +643,16 @@ export class TopHeader {
 
           <div class="menu-item-wrap">
             <button
+              id="cgs-menu-trigger-help"
               class="menu-trigger"
               data-menu="help"
               data-tip-title="Help Menu"
               data-tip="Documentation, keyboard shortcuts, radiative-transfer explainer, and BibTeX citations."
               aria-haspopup="menu"
+              aria-controls="cgs-menu-help"
               aria-expanded="false"
             >Help</button>
-            <div class="menu-dropdown" data-dropdown="help" role="menu">
+            <div id="cgs-menu-help" class="menu-dropdown" data-dropdown="help" role="menu" aria-labelledby="cgs-menu-trigger-help">
               <button class="menu-option" role="menuitem" data-cmd="toggle-ask">
                 <span>Ask HaloSight</span>
                 <span class="menu-kbd">A</span>
@@ -873,7 +891,15 @@ export class TopHeader {
       btn.addEventListener('mouseenter', () => {
         const activeMenu = this.openMenu ?? this.pendingMenu;
         if (activeMenu && activeMenu !== menu) {
+          const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+          const activeInOtherDropdown =
+            activeEl instanceof Element &&
+            this.el.contains(activeEl) &&
+            Boolean(activeEl.closest('[data-dropdown]'));
           this.setMenu(menu);
+          if (activeInOtherDropdown) {
+            this.focusMenuTrigger(menu);
+          }
         }
       });
     });
@@ -907,8 +933,7 @@ export class TopHeader {
           const targetItem = e.key === 'Home' ? MENUBAR_ORDER[0] : MENUBAR_ORDER[MENUBAR_ORDER.length - 1];
           this.navigateMenubarTrigger(targetItem);
         } else if (e.key === 'Escape' && (this.openMenu || this.pendingMenu)) {
-          e.preventDefault();
-          e.stopPropagation();
+          consumeEscapeEvent(e);
           this.closeMenuAndRestoreFocus();
         } else if (
           (this.openMenu || this.pendingMenu) &&
@@ -927,13 +952,14 @@ export class TopHeader {
     this.el.querySelectorAll<HTMLElement>('[data-dropdown]').forEach((dd) => {
       const menu = dd.dataset.dropdown as OpenMenuName;
       dd.addEventListener('keydown', (e) => {
-        const items = this.getMenuItems(menu);
         if (e.key === 'Escape') {
-          e.preventDefault();
-          e.stopPropagation();
+          if (this.openMenu !== menu && this.pendingMenu !== menu) return;
+          consumeEscapeEvent(e);
           this.closeMenuAndRestoreFocus(menu);
           return;
         }
+        if (this.openMenu !== menu) return;
+        const items = this.getMenuItems(menu);
         if (e.key === 'Tab') {
           this.focusMenuTrigger(menu);
           this.setMenu(null);
@@ -1038,6 +1064,7 @@ export class TopHeader {
     window.addEventListener('pointerdown', this.onWindowPointerDownCapture, true);
     window.addEventListener('cgs:modal-opened', this.onOverlayActivated);
     window.addEventListener('cgs:floating-window-activated', this.onOverlayActivated);
+    document.addEventListener('focusin', this.onDocumentFocusIn);
     window.addEventListener('keydown', this.onWindowKeyDown);
     // An open dropdown is pinned in viewport coordinates, so follow the header when it moves.
     window.addEventListener('resize', this.repinOpenMenu);
@@ -1100,6 +1127,13 @@ export class TopHeader {
       dd.querySelectorAll<HTMLButtonElement>(
         '[role="menuitem"]:not([disabled]), [role="menuitemcheckbox"]:not([disabled])',
       ),
+    ).filter(
+      (item) =>
+        !item.hidden &&
+        !item.hasAttribute('hidden') &&
+        item.getAttribute('aria-hidden') !== 'true' &&
+        item.style?.display !== 'none' &&
+        item.style?.visibility !== 'hidden',
     );
   }
 
@@ -1661,8 +1695,10 @@ export class TopHeader {
     window.removeEventListener('pointerdown', this.onWindowPointerDownCapture, true);
     window.removeEventListener('cgs:modal-opened', this.onOverlayActivated);
     window.removeEventListener('cgs:floating-window-activated', this.onOverlayActivated);
+    document.removeEventListener('focusin', this.onDocumentFocusIn);
     window.removeEventListener('keydown', this.onWindowKeyDown);
     window.removeEventListener('resize', this.repinOpenMenu);
+    this.el.removeEventListener('scroll', this.repinOpenMenu);
     window.removeEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
     this.workspaceBar?.destroy();
     this.el.remove();

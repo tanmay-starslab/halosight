@@ -530,7 +530,11 @@ export class WorkspaceBar {
     if (!this.indicatorEl || !activeBtn) return;
     const apply = () => {
       const width = activeBtn.offsetWidth;
-      if (width <= 0) return;
+      if (width <= 0) {
+        this.tablistEl.classList.remove('has-indicator');
+        this.indicatorEl.style.opacity = '0';
+        return;
+      }
       this.tablistEl.classList.add('has-indicator');
       this.indicatorEl.style.width = `${width}px`;
       this.indicatorEl.style.transform = `translateX(${activeBtn.offsetLeft}px)`;

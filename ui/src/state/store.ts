@@ -385,7 +385,15 @@ export function resolveInitialLayoutMode(opts: {
       const params = new URLSearchParams(
         rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch,
       );
-      rawWs = (params.get('workspace') ?? params.get('ws') ?? params.get('tab') ?? '')
+      let candidate = '';
+      for (const key of ['workspace', 'ws', 'tab'] as const) {
+        const val = params.get(key);
+        if (val !== null && val.trim() !== '') {
+          candidate = val;
+          break;
+        }
+      }
+      rawWs = candidate
         .trim()
         .toLowerCase()
         .replace(/[\s_-]+/g, '');

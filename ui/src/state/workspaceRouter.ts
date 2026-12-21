@@ -129,13 +129,21 @@ export function normalizeWorkspaceId(raw: string | null | undefined): WorkspaceI
   return WORKSPACE_ALIASES[cleaned] ?? null;
 }
 
+function getRawWorkspaceParam(params: URLSearchParams): string | null {
+  for (const key of ['workspace', 'ws', 'tab'] as const) {
+    const val = params.get(key);
+    if (val !== null && val.trim() !== '') return val;
+  }
+  return null;
+}
+
 export function hasExplicitWorkspaceInSearch(
   search: string = typeof window !== 'undefined' ? window.location.search : '',
 ): boolean {
   if (!search) return false;
   try {
     const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
-    const raw = params.get('workspace') ?? params.get('ws') ?? params.get('tab');
+    const raw = getRawWorkspaceParam(params);
     return normalizeWorkspaceId(raw) !== null;
   } catch {
     return false;
@@ -148,7 +156,7 @@ export function parseWorkspaceFromSearch(
   if (!search) return 'cgm';
   try {
     const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
-    const raw = params.get('workspace') ?? params.get('ws') ?? params.get('tab');
+    const raw = getRawWorkspaceParam(params);
     return normalizeWorkspaceId(raw) ?? 'cgm';
   } catch {
     return 'cgm';
@@ -175,6 +183,7 @@ export function buildWorkspaceUrl(
   baseHref: string = typeof window !== 'undefined' ? window.location.href : 'http://localhost/',
   opts?: { popout?: boolean },
 ): string {
+  const safeWorkspace = normalizeWorkspaceId(workspace) ?? 'cgm';
   try {
     const url = new URL(baseHref);
     url.searchParams.delete('live_token');
@@ -184,7 +193,7 @@ export function buildWorkspaceUrl(
     url.searchParams.delete('ws');
     url.searchParams.delete('tab');
     url.searchParams.delete('window');
-    url.searchParams.set('workspace', workspace);
+    url.searchParams.set('workspace', safeWorkspace);
     if (opts?.popout === true) {
       url.searchParams.set('popout', '1');
     } else if (opts?.popout === false) {
@@ -202,7 +211,7 @@ export function buildWorkspaceUrl(
     params.delete('ws');
     params.delete('tab');
     params.delete('window');
-    params.set('workspace', workspace);
+    params.set('workspace', safeWorkspace);
     if (opts?.popout === true) {
       params.set('popout', '1');
     } else if (opts?.popout === false) {
@@ -568,7 +577,10 @@ export class WorkspaceRouter {
     senderId?: string;
     autoConnect?: boolean;
   }) {
-    this.active = opts?.initialWorkspace ?? parseWorkspaceFromSearch();
+    this.active =
+      opts?.initialWorkspace !== undefined
+        ? (normalizeWorkspaceId(opts.initialWorkspace) ?? 'cgm')
+        : parseWorkspaceFromSearch();
     this.activeToolkit =
       opts?.initialToolkit !== undefined
         ? normalizeToolkitId(opts.initialToolkit)
@@ -615,10 +627,11 @@ export class WorkspaceRouter {
     next: WorkspaceId,
     opts?: { updateUrl?: boolean; popout?: boolean; pushState?: boolean },
   ): void {
-    const changed = this.active !== next;
-    this.active = next;
+    const resolved = normalizeWorkspaceId(next) ?? 'cgm';
+    const changed = this.active !== resolved;
+    this.active = resolved;
     if (opts?.updateUrl !== false) {
-      syncWorkspaceToUrl(next, {
+      syncWorkspaceToUrl(resolved, {
         ...(opts?.popout !== undefined ? { popout: opts.popout } : {}),
         ...(changed && opts?.pushState ? { pushState: true } : {}),
       });
@@ -626,7 +639,7 @@ export class WorkspaceRouter {
     if (changed) {
       for (const fn of this.workspaceListeners) {
         try {
-          fn(next);
+          fn(resolved);
         } catch {
           // isolate subscriber failures
         }
