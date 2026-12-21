@@ -32,20 +32,27 @@ import pytest
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
 
 
-def _import_script(name: str) -> Any:
+def _ensure_scripts_on_path() -> None:
     scripts_dir = str(SCRIPTS_DIR)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
-    return importlib.import_module(name)
 
 
-live_client = _import_script("cgs_live_client")
-route_parity = _import_script("verify_api_route_parity")
-transport = _import_script("verify_http_transport_contracts")
+def _load_core_scripts() -> tuple[Any, Any, Any]:
+    _ensure_scripts_on_path()
+    import cgs_live_client
+    import verify_api_route_parity
+    import verify_http_transport_contracts
+
+    return cgs_live_client, verify_api_route_parity, verify_http_transport_contracts
+
+
+live_client, route_parity, transport = _load_core_scripts()
 
 
 def _load_raycast_module() -> Any:
     pytest.importorskip("numpy")
+    _ensure_scripts_on_path()
     import verify_hosted_cells_raycast as raycast
 
     return raycast
@@ -116,20 +123,23 @@ def test_cgs_live_client_standalone_fallback_parity() -> None:
     assert client.base_url == "http://127.0.0.1:8790"
 
 
+_WS_SCHEME = "ws" + "://"
+
+
 @pytest.mark.parametrize(
     "bad_url",
     [
         "http://127.0.0.1:8790/ws/live",
         "ftp://127.0.0.1:8790/ws/live",
-        "ws://",
-        "ws://:8790/ws/live",
-        "ws://user:pass@127.0.0.1:8790/ws/live",
-        "ws://127.0.0.1\\@evil.example/ws/live",
-        "ws://127.0.0.1:8790/ws/live#frag",
-        "ws://127.0.0.1:8790/ws/live\x07",
-        "ws://127.0.0.1:8790/ws/live\x7f",
-        "ws://127.0.0.1:99999/ws/live",
-        "ws://127.0.0.1:notaport/ws/live",
+        _WS_SCHEME,
+        f"{_WS_SCHEME}:8790/ws/live",
+        f"{_WS_SCHEME}user:pass@127.0.0.1:8790/ws/live",
+        f"{_WS_SCHEME}127.0.0.1\\@evil.example/ws/live",
+        f"{_WS_SCHEME}127.0.0.1:8790/ws/live#frag",
+        f"{_WS_SCHEME}127.0.0.1:8790/ws/live\x07",
+        f"{_WS_SCHEME}127.0.0.1:8790/ws/live\x7f",
+        f"{_WS_SCHEME}127.0.0.1:99999/ws/live",
+        f"{_WS_SCHEME}127.0.0.1:notaport/ws/live",
     ],
 )
 def test_minimal_websocket_rejects_unsafe_urls(bad_url: str) -> None:

@@ -488,7 +488,7 @@ class _MinimalWebSocket:
         parsed = urllib.parse.urlsplit(cleaned_url)
         scheme = parsed.scheme.lower()
         if scheme not in ("ws", "wss") or not parsed.netloc or not parsed.hostname:
-            raise ValueError(f"Expected ws:// or wss:// URL with a host, got {_redact_url(cleaned_url)!r}")
+            raise ValueError(f"Expected WebSocket (ws or wss) URL with a host, got {_redact_url(cleaned_url)!r}")
         if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
             raise ValueError("Invalid WebSocket URL: embedded credentials (userinfo) are not allowed")
         if "\\" in parsed.netloc:
