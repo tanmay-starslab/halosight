@@ -268,6 +268,10 @@ describe('hosted cell maps: pure helpers', () => {
       provenanceLine({ ...badProv, cellSupport: { p10: Number.NaN, p50: 0.3, p90: 0.7 }, pixelKpc: Number.NaN }),
       'Real gas cells, no cells in this view.',
     );
+    assert.equal(
+      provenanceLine({ ...badProv, nCellsInView: 500, cellSupport: null, pixelKpc: 0.02 }),
+      'Real gas cells, 500 cells in this view. Pixel 0.020 kpc.',
+    );
     assert.equal(hostedErrorInfo('invalid_fov', { reason: '   \n\t  ' })?.text, 'Field of view refused');
     assert.equal(hostedErrorInfo('invalid_fov', { reason: 'rvir\nmissing' })?.text, 'Field of view refused, rvir missing');
     assert.equal(hostedErrorInfo('invalid_fov', Object.create({ reason: 'inherited' }))?.text, 'Field of view refused');

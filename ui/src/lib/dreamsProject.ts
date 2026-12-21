@@ -203,7 +203,8 @@ const UNSAFE_PATH_CHAR_GLOBAL_RE = /[^A-Za-z0-9._/-]/g;
 const ENDPOINT_RE = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
 const MAX_LOCAL_PATH_LEN = 256;
 const MAX_REMOTE_PATH_LEN = 512;
-const REDACT_SECRET_RE = /\b((?:Bearer|Basic)\s+)\S+|\b(hf_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b|\b((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password)\s*[=:]\s*)\S+/gi;
+const REDACT_SECRET_RE =
+  /\b((?:Bearer|Basic)\s+)\S+|\b(hf_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b|(?<![A-Za-z0-9])((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password)\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)/gi;
 
 const hasControlChar = (s: string): boolean => {
   for (let i = 0; i < s.length; i++) {
@@ -441,9 +442,23 @@ export async function requestDreamsGlobusPlan(
           .map((f) => f.trim())
           .filter((f) => f.length > 0 && f.length <= 256 && !hasControlChar(f))
       : local.expected_files;
+    const synced = buildOfflineGlobusPlan({
+      ...(isRecord(req)
+        ? req
+        : {
+            dm_model: local.dm_model,
+            suite: local.suite,
+            code: local.code,
+            source_endpoint: '',
+            source_path: '',
+            local_endpoint: '',
+          }),
+      local_destination: normalised.sanitized,
+    });
     return {
       ...local,
       local_destination: normalised.sanitized,
+      globus_command: synced.globus_command,
       expected_files: expectedFiles,
       warnings: Array.from(new Set([...local.warnings, ...normalised.warnings])),
       source: 'api',

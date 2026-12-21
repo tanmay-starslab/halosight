@@ -163,7 +163,7 @@ function formatFixedSig2(x: number): string {
   if (!expMatch) return s;
   const [, sign, lead, frac = '', expStr] = expMatch;
   const exp = Number(expStr);
-  if (!Number.isFinite(exp) || exp < -18 || exp > 0) return s;
+  if (!Number.isFinite(exp) || exp < -18 || exp >= 0) return s;
   const digits = `${lead}${frac}`;
   const zeros = -exp - 1;
   return `${sign}0.${'0'.repeat(zeros)}${digits}`;
@@ -210,7 +210,15 @@ export const downloadLine = (bytes: number): string => {
 /** The one line under a real-cell map, from the server's own numbers. */
 export function provenanceLine(p: HostedProvenance): string {
   const c = validCellSupport(p?.cellSupport);
-  const cells = c ? `cell size ${sig2(c.p10)} to ${sig2(c.p90)} kpc (median ${sig2(c.p50)})` : 'no cells in this view';
+  const nCells =
+    typeof p?.nCellsInView === 'number' && Number.isFinite(p.nCellsInView) && p.nCellsInView > 0
+      ? Math.floor(p.nCellsInView)
+      : 0;
+  const cells = c
+    ? `cell size ${sig2(c.p10)} to ${sig2(c.p90)} kpc (median ${sig2(c.p50)})`
+    : nCells > 0
+      ? `${nCells} cells in this view`
+      : 'no cells in this view';
   const hasPixel = typeof p?.pixelKpc === 'number' && Number.isFinite(p.pixelKpc) && p.pixelKpc >= 0;
   const line = hasPixel
     ? `Real gas cells, ${cells}. Pixel ${sig2(p.pixelKpc)} kpc.`

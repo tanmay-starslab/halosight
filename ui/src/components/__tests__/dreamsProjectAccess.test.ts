@@ -229,19 +229,48 @@ describe('Wave 107B: The DREAMS Project UI, Globus Command Builder & /docs Integ
       local_endpoint: 'cccccccc-1111-2222-3333-dddddddddddd',
     };
 
-    // Server error containing tokens/control chars is redacted and sanitized
+    // Server error containing tokens/control chars (including underscore-prefixed keys & quoted values) is redacted
     const secretErr = await requestDreamsGlobusPlan(req, (async () =>
       new Response(
         JSON.stringify({
-          error: 'auth failed\nBearer supersecret.jwt.value hf_1234567890abcdef token=tokval999',
+          error:
+            'auth failed\nBearer supersecret.jwt.value hf_1234567890abcdef token=tokval999 client_secret=supersecret123 globus_token=gtok999 my_password=pwsecret x_api_key="spaced secret" oauth_access_token=\'single quoted\' api_key="a b"',
         }),
         { status: 401 },
       )) as typeof fetch);
     assert.equal(secretErr.source, 'offline');
-    assert.ok(!secretErr.notice?.includes('supersecret.jwt.value'));
-    assert.ok(!secretErr.notice?.includes('hf_1234567890abcdef'));
-    assert.ok(!secretErr.notice?.includes('tokval999'));
+    for (const leaked of [
+      'supersecret.jwt.value',
+      'hf_1234567890abcdef',
+      'tokval999',
+      'supersecret123',
+      'gtok999',
+      'pwsecret',
+      'spaced',
+      'secret"',
+      'single',
+      "quoted'",
+      'a b',
+      'b"',
+    ]) {
+      assert.ok(!secretErr.notice?.includes(leaked), `must redact ${leaked}: ${secretErr.notice}`);
+    }
     assert.ok(secretErr.notice?.includes('[redacted]'));
+
+    // Server echoing a different valid local_path keeps local_destination and globus_command aligned
+    const redirected = await requestDreamsGlobusPlan(req, (async () =>
+      new Response(
+        JSON.stringify({
+          local_path: '/other/dir/',
+          expected_files: ['snap_090.hdf5'],
+          commands: { transfer: 'globus transfer ...' },
+        }),
+        { status: 200 },
+      )) as typeof fetch);
+    assert.equal(redirected.source, 'api');
+    assert.equal(redirected.local_destination, '/other/dir/');
+    assert.ok(redirected.globus_command.includes('cccccccc-1111-2222-3333-dddddddddddd:/other/dir/'));
+    assert.ok(!redirected.globus_command.includes('/scratch/me/dreams/'));
 
     // Non-object 200 JSON, undefined fetch response, and unsafe echoed local_path
     const arrReply = await requestDreamsGlobusPlan(req, (async () => new Response('[]', { status: 200 })) as typeof fetch);

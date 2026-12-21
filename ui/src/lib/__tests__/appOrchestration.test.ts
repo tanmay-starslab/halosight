@@ -199,6 +199,10 @@ describe('lib/appOrchestration', () => {
       hasDraggedFiles({ dataTransfer: { types: { length: Number.POSITIVE_INFINITY } as ArrayLike<string>, files: [] } }),
       false,
     );
+    assert.equal(
+      hasDraggedFiles({ dataTransfer: { types: { length: 1e12 } as ArrayLike<string>, files: [] } }),
+      false,
+    );
 
     // extractNativePathFromDrop isolates throwing File.path and partial DataTransfer errors
     const badFile = Object.defineProperty({}, 'path', {

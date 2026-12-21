@@ -64,7 +64,7 @@ export function hasDraggedFiles(
     if (!dt) return false;
     const types = dt.types;
     if (types && typeof types.length === 'number' && Number.isFinite(types.length)) {
-      const len = Math.max(0, Math.floor(types.length));
+      const len = Math.min(256, Math.max(0, Math.floor(types.length)));
       for (let i = 0; i < len; i++) {
         const t = types[i];
         if (t === 'Files' || t === 'application/x-moz-file') return true;
