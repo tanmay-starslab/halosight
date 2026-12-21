@@ -709,7 +709,7 @@ function createSseAccumulator(maxBytes: number): SseAccumulator {
   };
 }
 
-function applySseFrame(acc: SseAccumulator, eventName: string, dataLines: string[]): 'ok' | 'error' | 'too_large' {
+function applySseFrame(acc: SseAccumulator, eventName: string, dataLines: string[]): 'ok' | 'error' {
   if (dataLines.length === 0) return 'ok';
   const rawData = dataLines.join('\n').trim();
   if (!rawData || rawData === '[DONE]') return 'ok';
@@ -780,12 +780,16 @@ function applySseFrame(acc: SseAccumulator, eventName: string, dataLines: string
     if (delta && delta.type === 'text_delta' && typeof delta.text === 'string' && rawIdx < MAX_CONTENT_BLOCKS) {
       const existing = acc.blocks[rawIdx];
       const prevText = existing && existing.type === 'text' && typeof existing.text === 'string' ? existing.text : '';
-      const combined = prevText + delta.text;
-      if (combined.length > MAX_ASSISTANT_MESSAGE_CHARS + 1024) {
-        acc.blocks[rawIdx] = { type: 'text', text: combined.slice(0, MAX_ASSISTANT_MESSAGE_CHARS + 1024) };
-        return 'too_large';
+      const maxBlockChars = MAX_ASSISTANT_MESSAGE_CHARS + 1024;
+      if (prevText.length >= maxBlockChars) {
+        if (!existing || existing.type !== 'text' || prevText.length > maxBlockChars) {
+          acc.blocks[rawIdx] = { type: 'text', text: prevText.slice(0, maxBlockChars) };
+        }
+      } else {
+        const remaining = maxBlockChars - prevText.length;
+        const appended = delta.text.length > remaining ? delta.text.slice(0, remaining) : delta.text;
+        acc.blocks[rawIdx] = { type: 'text', text: prevText + appended };
       }
-      acc.blocks[rawIdx] = { type: 'text', text: combined };
     }
     return 'ok';
   }

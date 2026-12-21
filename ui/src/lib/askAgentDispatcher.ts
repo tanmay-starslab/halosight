@@ -575,9 +575,15 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
         if (!Array.isArray(q.b_kpc) || q.b_kpc.length !== 2) {
           return { ok: false, ion, error: 'query.b_kpc must be a [min, max] pair' };
         }
-        const bLo = Number(q.b_kpc[0]);
-        const bHi = Number(q.b_kpc[1]);
-        if (!Number.isFinite(bLo) || !Number.isFinite(bHi) || bLo > bHi) {
+        const bLo = q.b_kpc[0];
+        const bHi = q.b_kpc[1];
+        if (
+          typeof bLo !== 'number' ||
+          typeof bHi !== 'number' ||
+          !Number.isFinite(bLo) ||
+          !Number.isFinite(bHi) ||
+          bLo > bHi
+        ) {
           return { ok: false, ion, error: 'query.b_kpc must contain finite numbers with min <= max' };
         }
         bRange = [bLo, bHi];

@@ -172,6 +172,31 @@ describe('AskChatDrawer SSE & JSON frame resilience and size capping', () => {
 
     const garbageRes = parseSseChatPayload('event: content_block\ndata: {{{bad\n\n: comment');
     assert.deepEqual(garbageRes, { ok: false, error: 'invalid_json' });
+
+    const chunk1 = 'A'.repeat(20_000);
+    const chunk2 = 'B'.repeat(20_000);
+    const clampedDeltaRes = parseSseChatPayload(
+      [
+        'event: content_block_start',
+        'data: {"index":0,"content_block":{"type":"text","text":""}}',
+        '',
+        'event: content_block_delta',
+        `data: {"index":0,"delta":{"type":"text_delta","text":"${chunk1}"}}`,
+        '',
+        'event: content_block_delta',
+        `data: {"index":0,"delta":{"type":"text_delta","text":"${chunk2}"}}`,
+        '',
+        'event: message_stop',
+        'data: {"stop_reason":"end_turn"}',
+      ].join('\n'),
+    );
+    assert.equal(clampedDeltaRes.ok, true);
+    if (clampedDeltaRes.ok) {
+      const p = clampedDeltaRes.payload as { content: Array<{ text: string }>; stop_reason: string };
+      assert.equal(p.stop_reason, 'end_turn');
+      assert.equal(p.content[0].text.length, MAX_ASSISTANT_MESSAGE_CHARS + 1024);
+      assert.ok(p.content[0].text.length > MAX_ASSISTANT_MESSAGE_CHARS);
+    }
   });
 
   it('cancels reader and rejects oversized JSON and SSE responses cleanly', async () => {
@@ -269,15 +294,24 @@ describe('AskChatDrawer HappyDOM lifecycle, abort cleanup & capping', () => {
   it('aborts in-flight status probe on close() and ignores stale probe resolution after destroy()', async () => {
     await withDom(async ({ document }) => {
       let probeAborted = false;
+      let callCount = 0;
+      const staleProbe: { resolve?: (res: Response) => void } = {};
       const drawer = new AskChatDrawer({
         getContext: () => SAMPLE_CTX,
         apiBase: 'http://127.0.0.1:8790',
         fetchImpl: ((_url: string, init?: RequestInit) => {
-          return new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => {
-              probeAborted = true;
-              reject(new DOMException('Aborted', 'AbortError'));
+          callCount += 1;
+          if (callCount === 1) {
+            return new Promise((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                probeAborted = true;
+                reject(new DOMException('Aborted', 'AbortError'));
+              });
             });
+          }
+          // Second probe deliberately ignores AbortSignal so it resolves after destroy().
+          return new Promise((resolve) => {
+            staleProbe.resolve = resolve;
           });
         }) as typeof fetch,
       });
@@ -290,8 +324,21 @@ describe('AskChatDrawer HappyDOM lifecycle, abort cleanup & capping', () => {
       drawer.open();
       await flushMicrotasks();
       drawer.destroy();
+      assert.ok(staleProbe.resolve, 'second probe should be pending before destroy()');
+      staleProbe.resolve(
+        new Response(JSON.stringify({ enabled: true, client_daily_used: 1, client_daily_limit: 20 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      await flushMicrotasks();
+
       assert.equal(drawer.isOpen(), false);
       assert.equal(drawer.el.isConnected, false);
+      const modePill = drawer.el.querySelector('[data-ask-mode]');
+      assert.equal(modePill?.getAttribute('data-ask-mode'), 'local');
+      assert.equal(modePill?.textContent, 'Local Physics');
+      assert.equal(drawer.el.querySelector<HTMLElement>('[data-ask-quota]')?.hidden, true);
     });
   });
 
@@ -393,6 +440,16 @@ describe('AskChatDrawer HappyDOM lifecycle, abort cleanup & capping', () => {
         assert.ok(removed.has('pointerup'));
         assert.ok(removed.has('pointercancel'));
         assert.ok(removed.has('blur'));
+
+        removed.clear();
+        handle.dispatchEvent(new MouseEvent('pointerdown', { button: 0, clientX: 900, bubbles: true }));
+        assert.ok(handle.classList.contains('is-resizing'));
+        drawer.close();
+        assert.equal(handle.classList.contains('is-resizing'), false);
+        assert.ok(removed.has('pointermove'));
+        assert.ok(removed.has('pointerup'));
+        assert.ok(removed.has('pointercancel'));
+        assert.ok(removed.has('blur'));
       } finally {
         drawer.destroy();
         window.removeEventListener = origRemove;
@@ -402,7 +459,7 @@ describe('AskChatDrawer HappyDOM lifecycle, abort cleanup & capping', () => {
 
   it('renders SSE answers, truncates oversized assistant text, falls back on malformed JSON, and caps DOM log size', async () => {
     await withDom(async ({ document }) => {
-      let mode: 'sse' | 'huge' | 'badjson' | 'proto_tool' | 'end_proto' | 'array' = 'sse';
+      let mode: 'sse' | 'huge' | 'huge_sse_delta' | 'badjson' | 'proto_tool' | 'end_proto' | 'array' = 'sse';
       const drawer = new AskChatDrawer({
         getContext: () => SAMPLE_CTX,
         apiBase: 'http://127.0.0.1:8790',
@@ -429,6 +486,15 @@ describe('AskChatDrawer HappyDOM lifecycle, abort cleanup & capping', () => {
               }),
               { status: 200, headers: { 'Content-Type': 'application/json' } },
             );
+          }
+          if (mode === 'huge_sse_delta') {
+            const half = Math.ceil((MAX_ASSISTANT_MESSAGE_CHARS + 5000) / 2);
+            return makeChunkedResponse([
+              'event: content_block_start\ndata: {"index":0,"content_block":{"type":"text","text":""}}\n\n',
+              `event: content_block_delta\ndata: {"index":0,"delta":{"type":"text_delta","text":"${'Y'.repeat(half)}"}}\n\n`,
+              `event: content_block_delta\ndata: {"index":0,"delta":{"type":"text_delta","text":"${'Y'.repeat(half)}"}}\n\n`,
+              'event: message_stop\ndata: {"stop_reason":"end_turn","quota":{"client_daily_used":2,"client_daily_limit":20}}\n\n',
+            ]).res;
           }
           if (mode === 'badjson') {
             return new Response('{corrupt', { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -464,6 +530,12 @@ describe('AskChatDrawer HappyDOM lifecycle, abort cleanup & capping', () => {
         mode = 'huge';
         await drawer.askQuestion('Huge reply');
         assert.match(drawer.el.textContent ?? '', /\[Response truncated at size limit\]/);
+
+        mode = 'huge_sse_delta';
+        await drawer.askQuestion('Huge SSE delta reply');
+        const assistantMsgs = drawer.el.querySelectorAll('.ask-msg-bot');
+        assert.match(assistantMsgs[assistantMsgs.length - 1]?.textContent ?? '', /\[Response truncated at size limit\]/);
+        assert.equal(drawer.el.querySelector('[data-ask-quota]')?.textContent, '18/20 today');
 
         mode = 'badjson';
         await drawer.askQuestion('Bad JSON');
@@ -513,6 +585,20 @@ describe('AskChatDrawer HappyDOM lifecycle, abort cleanup & capping', () => {
 
     const badRange = await handleAskToolCall('search_sightlines', { query: { ion: 'OVI', b_kpc: [150, 50] } });
     assert.equal(badRange.ok, false);
+
+    for (const badBounds of [
+      [null, 100],
+      ['', 100],
+      [false, true],
+      ['10', '100'],
+      [Number.NaN, 100],
+    ]) {
+      const coercedRange = await handleAskToolCall('search_sightlines', { query: { ion: 'OVI', b_kpc: badBounds } });
+      assert.equal(coercedRange.ok, false);
+    }
+
+    const validRange = await handleAskToolCall('search_sightlines', { query: { ion: 'OVI', b_kpc: [0, 100] } });
+    assert.equal(validRange.ok, true);
 
     const nanFilter = await handleAskToolCall('search_sightlines', { query: { ion: 'OVI', logN_min: Number.NaN } });
     assert.equal(nanFilter.ok, false);
