@@ -523,13 +523,21 @@ def test_upstream_inspect_path_confinement_backslash_tilde_and_symlink_loop(
     assert exc_tilde.value.code == "path_not_confined"
 
     # Symlink loop raises ValidationError(path_not_confined) instead of RuntimeError
+    # (mock non-strict Path.resolve failure on loop_a so Python 3.14+ is also deterministic)
     loop_a = out_dir / "loop_a"
     loop_b = out_dir / "loop_b"
     loop_a.symlink_to(loop_b)
     loop_b.symlink_to(loop_a)
-    with pytest.raises(cui.ValidationError) as exc_loop:
-        cui._confine_kwarg_value("output_file", "loop_a", [allowed.resolve()], out_dir)
-    assert exc_loop.value.code == "path_not_confined"
+    orig_resolve = Path.resolve
+
+    def failing_loop_resolve(self: Path, strict: bool = False) -> Path:
+        if self.name == "loop_a":
+            raise RuntimeError("Symlink loop")
+        return orig_resolve(self, strict=strict)
+
+    with pytest.raises(cui.ValidationError) as exc_loop_in:
+        cui._confine_kwarg_value("input_file", str(loop_a), [out_dir.resolve()], out_dir)
+    assert exc_loop_in.value.code == "path_not_confined"
 
     # Symlink escaping output_dir rejected
     outside = tmp_path / "outside.fits"
@@ -540,15 +548,22 @@ def test_upstream_inspect_path_confinement_backslash_tilde_and_symlink_loop(
         cui._confine_kwarg_value("output_file", "escape.fits", [allowed.resolve()], out_dir)
     assert exc_sym.value.code == "path_not_confined"
 
-    # Symlink loop in CGS_ALLOWED_ROOTS is skipped when another valid root exists
-    monkeypatch.setenv("CGS_ALLOWED_ROOTS", f"{loop_a}{os.pathsep}{allowed}")
-    assert cui._parse_allowed_roots() == [allowed.resolve()]
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "resolve", failing_loop_resolve)
 
-    # Sole symlink loop (or separator-only value) in CGS_ALLOWED_ROOTS fails closed
-    monkeypatch.setenv("CGS_ALLOWED_ROOTS", str(loop_a))
-    with pytest.raises(cui.ValidationError) as exc_roots:
-        cui._parse_allowed_roots()
-    assert exc_roots.value.code == "path_not_confined"
+        with pytest.raises(cui.ValidationError) as exc_loop:
+            cui._confine_kwarg_value("output_file", "loop_a", [allowed.resolve()], out_dir)
+        assert exc_loop.value.code == "path_not_confined"
+
+        # Resolution failure in CGS_ALLOWED_ROOTS is skipped when another valid root exists
+        mp.setenv("CGS_ALLOWED_ROOTS", f"{loop_a}{os.pathsep}{allowed}")
+        assert cui._parse_allowed_roots() == [allowed.resolve()]
+
+        # Sole unresolvable entry in CGS_ALLOWED_ROOTS fails closed
+        mp.setenv("CGS_ALLOWED_ROOTS", str(loop_a))
+        with pytest.raises(cui.ValidationError) as exc_roots:
+            cui._parse_allowed_roots()
+        assert exc_roots.value.code == "path_not_confined"
 
     monkeypatch.setenv("CGS_ALLOWED_ROOTS", os.pathsep)
     with pytest.raises(cui.ValidationError) as exc_sep:
