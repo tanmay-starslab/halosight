@@ -475,6 +475,70 @@ pub fn build_hop_tunnel_ssh_args(
 // Strict C5 Allowlist Validation (Zero Command Injection)
 // ============================================================================
 
+fn contains_control_or_unsafe_whitespace(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || c == '\0' || (c.is_whitespace() && c != ' '))
+}
+
+/// Quote a string as a single POSIX shell literal (`'...'` with internal `'` escaped as `'\''`).
+fn shell_quote_posix(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// Escape characters that are special inside POSIX double quotes (`\`, `"`, `$`, `` ` ``)
+/// and strip control/NUL characters so injected newlines cannot break out of shell lines,
+/// while leaving safe relative paths like `.cgs/run/rdv-1.txt` unchanged.
+fn escape_posix_double_quoted(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_control() || c == '\0' {
+            continue;
+        }
+        if matches!(c, '\\' | '"' | '$' | '`') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn is_safe_rendezvous_path(rdv: &str) -> bool {
+    let prefix = format!("{REMOTE_RUN_DIR}/");
+    rdv.starts_with(&prefix)
+        && rdv.len() > prefix.len()
+        && !rdv.ends_with('/')
+        && rdv == rdv.trim()
+        && validate_remote_path(rdv, "rendezvous").is_ok()
+}
+
+fn is_safe_proxy_jump(value: &str) -> bool {
+    if value.is_empty()
+        || value.len() > 256
+        || value.contains("..")
+        || contains_forbidden_metachar(value)
+        || !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '@' | ',' | '[' | ']'))
+    {
+        return false;
+    }
+    value.split(',').all(|hop| {
+        if hop.is_empty() || hop.starts_with('-') {
+            return false;
+        }
+        match hop.split_once('@') {
+            Some((user, host)) => {
+                !user.is_empty()
+                    && !user.starts_with('-')
+                    && !host.is_empty()
+                    && !host.starts_with('-')
+                    && !host.contains('@')
+            }
+            None => true,
+        }
+    })
+}
+
 fn contains_forbidden_metachar(s: &str) -> bool {
     s.chars().any(|c| {
         c.is_control()
@@ -503,6 +567,9 @@ fn contains_forbidden_metachar(s: &str) -> bool {
 }
 
 pub fn validate_ssh_host(raw: &str) -> Result<String, String> {
+    if contains_control_or_unsafe_whitespace(raw) {
+        return Err("ssh_host contains forbidden control or whitespace characters".into());
+    }
     let s = raw.trim();
     if s.is_empty() || s.len() > 128 {
         return Err("ssh_host must be 1..=128 characters".into());
@@ -526,6 +593,9 @@ pub fn validate_optional_username(raw: Option<&str>) -> Result<Option<String>, S
     let Some(r) = raw else {
         return Ok(None);
     };
+    if contains_control_or_unsafe_whitespace(r) {
+        return Err("user contains invalid characters".into());
+    }
     let s = r.trim();
     if s.is_empty() {
         return Ok(None);
@@ -554,6 +624,9 @@ pub fn validate_optional_partition(raw: Option<&str>) -> Result<Option<String>, 
     let Some(r) = raw else {
         return Ok(None);
     };
+    if contains_control_or_unsafe_whitespace(r) {
+        return Err("partition contains invalid characters".into());
+    }
     let s = r.trim();
     if s.is_empty() {
         return Ok(None);
@@ -574,6 +647,9 @@ pub fn validate_optional_account(raw: Option<&str>) -> Result<Option<String>, St
     let Some(r) = raw else {
         return Ok(None);
     };
+    if contains_control_or_unsafe_whitespace(r) {
+        return Err("account contains invalid characters".into());
+    }
     let s = r.trim();
     if s.is_empty() {
         return Ok(None);
@@ -594,6 +670,9 @@ pub fn validate_optional_gpu_type(raw: Option<&str>) -> Result<Option<String>, S
     let Some(r) = raw else {
         return Ok(None);
     };
+    if contains_control_or_unsafe_whitespace(r) {
+        return Err("gpu_type contains invalid characters".into());
+    }
     let s = r.trim();
     if s.is_empty() {
         return Ok(None);
@@ -611,6 +690,9 @@ pub fn validate_optional_gpu_type(raw: Option<&str>) -> Result<Option<String>, S
 }
 
 pub fn validate_walltime(raw: &str) -> Result<String, String> {
+    if contains_control_or_unsafe_whitespace(raw) {
+        return Err("walltime contains forbidden characters".into());
+    }
     let s = raw.trim();
     if contains_forbidden_metachar(s) {
         return Err("walltime contains forbidden characters".into());
@@ -621,6 +703,12 @@ pub fn validate_walltime(raw: &str) -> Result<String, String> {
     }
     if parts[0].is_empty() || parts[0].len() > 3 || parts[1].len() != 2 || parts[2].len() != 2 {
         return Err("walltime must use HH:MM:SS format (e.g. 02:00:00)".into());
+    }
+    if !parts
+        .iter()
+        .all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err("walltime components must contain only ASCII digits".into());
     }
     let hours: u32 = parts[0]
         .parse()
@@ -641,6 +729,11 @@ pub fn validate_walltime(raw: &str) -> Result<String, String> {
 }
 
 pub fn validate_remote_path(raw: &str, field_name: &str) -> Result<String, String> {
+    if contains_control_or_unsafe_whitespace(raw) {
+        return Err(format!(
+            "{field_name} contains forbidden control or whitespace characters"
+        ));
+    }
     let s = raw.trim();
     if s.is_empty() || s.len() > 256 {
         return Err(format!("{field_name} must be 1..=256 characters"));
@@ -669,6 +762,11 @@ pub fn validate_optional_remote_path(
     let Some(r) = raw else {
         return Ok(None);
     };
+    if contains_control_or_unsafe_whitespace(r) {
+        return Err(format!(
+            "{field_name} contains forbidden control or whitespace characters"
+        ));
+    }
     let s = r.trim();
     if s.is_empty() {
         return Ok(None);
@@ -677,6 +775,9 @@ pub fn validate_optional_remote_path(
 }
 
 pub fn validate_profile_id(raw: &str) -> Result<String, String> {
+    if contains_control_or_unsafe_whitespace(raw) {
+        return Err("profile id must be 1..=64 safe characters".into());
+    }
     let s = raw.trim();
     if s.is_empty() || s.len() > 64 || s.starts_with('-') {
         return Err("profile id must be 1..=64 safe characters".into());
@@ -691,6 +792,9 @@ pub fn validate_profile_id(raw: &str) -> Result<String, String> {
 }
 
 pub fn validate_profile_name(raw: &str) -> Result<String, String> {
+    if contains_control_or_unsafe_whitespace(raw) {
+        return Err("profile name cannot contain control characters".into());
+    }
     let s = raw.trim();
     if s.is_empty() || s.len() > 80 {
         return Err("profile name must be 1..=80 characters".into());
@@ -715,8 +819,17 @@ pub fn validate_resources(cpus: u16, ram_gb: u32, gpus: u8) -> Result<(), String
 }
 
 pub fn validate_job_id(raw: &str) -> Result<String, String> {
+    if contains_control_or_unsafe_whitespace(raw) {
+        return Err("invalid remote job id".into());
+    }
     let s = raw.trim();
-    if s.is_empty() || s.len() > 64 || s.starts_with('-') || contains_forbidden_metachar(s) {
+    if s.is_empty()
+        || s.len() > 64
+        || s.starts_with('-')
+        || s.contains("..")
+        || contains_forbidden_metachar(s)
+        || !s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
+    {
         return Err("invalid remote job id".into());
     }
     if !s
@@ -799,15 +912,32 @@ pub fn validate_profile(profile: &RemoteClusterProfile) -> Result<RemoteClusterP
 
 fn validate_launch_config(req: &LaunchConfigRequest) -> Result<RemoteClusterProfile, String> {
     let ssh_host = validate_ssh_host(&req.ssh_host)?;
-    let name = req
-        .profile_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&ssh_host)
-        .to_string();
-    let id = match req.profile_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(raw) => validate_profile_id(raw)?,
+    let name = match req.profile_name.as_deref() {
+        Some(raw) => {
+            if contains_control_or_unsafe_whitespace(raw) {
+                return Err("profile name cannot contain control characters".into());
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                ssh_host.clone()
+            } else {
+                trimmed.to_string()
+            }
+        }
+        None => ssh_host.clone(),
+    };
+    let id = match req.profile_id.as_deref() {
+        Some(raw) => {
+            if contains_control_or_unsafe_whitespace(raw) {
+                return Err("profile id must be 1..=64 safe characters".into());
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                slugify_profile_id(&name, &ssh_host)
+            } else {
+                validate_profile_id(trimmed)?
+            }
+        }
         None => slugify_profile_id(&name, &ssh_host),
     };
     let raw_profile = RemoteClusterProfile {
@@ -970,7 +1100,7 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshConfigHost> {
                         Some(crate::security::sanitized_path_label(Path::new(&value)));
                 }
                 "proxyjump"
-                    if entry.proxy_jump.is_none() && !contains_forbidden_metachar(&value) =>
+                    if entry.proxy_jump.is_none() && is_safe_proxy_jump(&value) =>
                 {
                     entry.proxy_jump = Some(value.clone());
                 }
@@ -1142,9 +1272,12 @@ pub fn collect_local_hardware() -> LocalHardwareSummary {
 /// Build the single read-only SSH probe command.
 pub fn build_probe_remote_command(custom_binary: Option<&str>) -> String {
     let bin_check = match custom_binary {
-        Some(bin) if !bin.is_empty() => format!(
-            "if [ -x '{bin}' ]; then printf '%s' '{bin}'; else command -v '{bin}' 2>/dev/null || command -v cgs-server 2>/dev/null || true; fi"
-        ),
+        Some(bin) if !bin.is_empty() => {
+            let q_bin = shell_quote_posix(bin);
+            format!(
+                "if [ -x {q_bin} ]; then printf '%s' {q_bin}; else command -v -- {q_bin} 2>/dev/null || command -v cgs-server 2>/dev/null || true; fi"
+            )
+        }
         _ => "command -v cgs-server 2>/dev/null || true".to_string(),
     };
     format!(
@@ -1406,6 +1539,9 @@ fn build_batch_worker_body(
     rendezvous_file: &str,
     remote_binary: &str,
 ) -> String {
+    let q_token = shell_quote_posix(auth_token);
+    let q_binary = shell_quote_posix(remote_binary);
+    let safe_rdv = escape_posix_double_quoted(rendezvous_file);
     format!(
         "umask 077\n\
 export RAYON_NUM_THREADS={cpus}\n\
@@ -1413,10 +1549,10 @@ export CGS_CACHE_MAX_MB={cache_max_mb}\n\
 {extra_exports}\
 NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\n\
 export CGS_BIND=\"127.0.0.1:{remote_port}\"\n\
-export CGS_PORT_FILE=\"${{HOME}}/{rendezvous_file}.port\"\n\
-export CGS_AUTH_TOKEN='{auth_token}'\n\
+export CGS_PORT_FILE=\"${{HOME}}/{safe_rdv}.port\"\n\
+export CGS_AUTH_TOKEN={q_token}\n\
 rm -f \"${{CGS_PORT_FILE}}\"\n\
-'{remote_binary}' &\n\
+{q_binary} &\n\
 SERVER_PID=$!\n\
 cleanup_worker() {{\n\
   rm -f \"${{CGS_PORT_FILE}}\"\n\
@@ -1439,7 +1575,7 @@ while [ ! -s \"${{CGS_PORT_FILE}}\" ]; do\n\
   sleep 0.05 2>/dev/null || sleep 1\n\
 done\n\
 BOUND_PORT=\"$(tr -d '[:space:]' < \"${{CGS_PORT_FILE}}\")\"\n\
-printf '%s:%s\\n' \"${{NODE_HOST}}\" \"${{BOUND_PORT}}\" > \"${{HOME}}/{rendezvous_file}\"\n\
+printf '%s:%s\\n' \"${{NODE_HOST}}\" \"${{BOUND_PORT}}\" > \"${{HOME}}/{safe_rdv}\"\n\
 wait \"${{SERVER_PID}}\"\n"
     )
 }
@@ -1463,15 +1599,25 @@ pub fn generate_launch_preview(
         port: profile.port,
     };
     let cache_max_mb = compute_cache_max_mb(profile.ram_gb);
+    let safe_partition = validate_optional_partition(profile.partition.as_deref())
+        .ok()
+        .flatten();
+    let safe_account = validate_optional_account(profile.account.as_deref())
+        .ok()
+        .flatten();
+    let safe_gpu_type = validate_optional_gpu_type(profile.gpu_type.as_deref())
+        .ok()
+        .flatten();
+    let safe_walltime = validate_walltime(&profile.walltime).ok();
     let cache_dir_export = profile
         .remote_cache_dir
         .as_deref()
-        .map(|d| format!("export CGS_CACHE_DIR='{d}'\n"))
+        .map(|d| format!("export CGS_CACHE_DIR={}\n", shell_quote_posix(d)))
         .unwrap_or_default();
     let snapshot_export = profile
         .remote_snapshot
         .as_deref()
-        .map(|s| format!("export CGS_SNAPSHOT='{s}'\n"))
+        .map(|s| format!("export CGS_SNAPSHOT={}\n", shell_quote_posix(s)))
         .unwrap_or_default();
     let extra_exports = format!("{cache_dir_export}{snapshot_export}");
 
@@ -1481,20 +1627,20 @@ pub fn generate_launch_preview(
                 format!("RAYON_NUM_THREADS={}", profile.cpus),
                 format!("CGS_CACHE_MAX_MB={cache_max_mb}"),
                 format!("CGS_BIND=127.0.0.1:{remote_port}"),
-                format!("CGS_AUTH_TOKEN='{auth_token}'"),
+                format!("CGS_AUTH_TOKEN={}", shell_quote_posix(auth_token)),
             ];
             if let Some(ref cache_dir) = profile.remote_cache_dir {
-                env_parts.push(format!("CGS_CACHE_DIR='{cache_dir}'"));
+                env_parts.push(format!("CGS_CACHE_DIR={}", shell_quote_posix(cache_dir)));
             }
             if let Some(ref snap) = profile.remote_snapshot {
-                env_parts.push(format!("CGS_SNAPSHOT='{snap}'"));
+                env_parts.push(format!("CGS_SNAPSHOT={}", shell_quote_posix(snap)));
             }
             // Piped to `sh -s` on stdin so the token and env vars never appear in argv / `ps`.
             // Logs live under private `${HOME}/.cgs/run` (mode 700), never world-writable `/tmp`.
+            let q_binary = shell_quote_posix(&profile.remote_binary);
             let script = format!(
-                "umask 077\nmkdir -p -m 700 \"${{HOME}}/{REMOTE_RUN_DIR}\" || exit 1\nexport {}\nnohup '{}' >\"${{HOME}}/{REMOTE_RUN_DIR}/cgs-direct-{remote_port}.log\" 2>&1 </dev/null & echo $!\n",
+                "umask 077\nmkdir -p -m 700 \"${{HOME}}/{REMOTE_RUN_DIR}\" || exit 1\nexport {}\nnohup {q_binary} >\"${{HOME}}/{REMOTE_RUN_DIR}/cgs-direct-{remote_port}.log\" 2>&1 </dev/null & echo $!\n",
                 env_parts.join(" "),
-                profile.remote_binary
             );
             let mut ssh_exec = vec!["ssh".to_string()];
             ssh_exec.extend(target.base_ssh_args(false));
@@ -1527,16 +1673,18 @@ pub fn generate_launch_preview(
                 "#SBATCH --ntasks=1".to_string(),
                 format!("#SBATCH --cpus-per-task={}", profile.cpus),
                 format!("#SBATCH --mem={}G", profile.ram_gb),
-                format!("#SBATCH --time={}", profile.walltime),
             ];
-            if let Some(ref part) = profile.partition {
+            if let Some(ref wt) = safe_walltime {
+                headers.push(format!("#SBATCH --time={wt}"));
+            }
+            if let Some(ref part) = safe_partition {
                 headers.push(format!("#SBATCH --partition={part}"));
             }
-            if let Some(ref acct) = profile.account {
+            if let Some(ref acct) = safe_account {
                 headers.push(format!("#SBATCH --account={acct}"));
             }
             if profile.gpus > 0 {
-                let gres = match profile.gpu_type.as_deref() {
+                let gres = match safe_gpu_type.as_deref() {
                     Some(gt) => format!("gpu:{gt}:{}", profile.gpus),
                     None => format!("gpu:{}", profile.gpus),
                 };
@@ -1580,7 +1728,7 @@ pub fn generate_launch_preview(
                     } else {
                         String::new()
                     },
-                    profile.walltime,
+                    safe_walltime.as_deref().unwrap_or("default"),
                     profile.cpus,
                     cache_max_mb
                 ),
@@ -1599,12 +1747,14 @@ pub fn generate_launch_preview(
                     "#PBS -l select=1:ncpus={}:mem={}gb{}",
                     profile.cpus, profile.ram_gb, gpu_suffix
                 ),
-                format!("#PBS -l walltime={}", profile.walltime),
             ];
-            if let Some(ref part) = profile.partition {
+            if let Some(ref wt) = safe_walltime {
+                headers.push(format!("#PBS -l walltime={wt}"));
+            }
+            if let Some(ref part) = safe_partition {
                 headers.push(format!("#PBS -q {part}"));
             }
-            if let Some(ref acct) = profile.account {
+            if let Some(ref acct) = safe_account {
                 headers.push(format!("#PBS -A {acct}"));
             }
             headers.push("#PBS -j oe".to_string());
@@ -1641,13 +1791,18 @@ pub fn generate_launch_preview(
                 cache_max_mb,
                 enforcement_summary: format!(
                     "PBS / OpenPBS allocation: select=1:ncpus={}:mem={}gb{}, walltime {}, plus RAYON_NUM_THREADS={} and CGS_CACHE_MAX_MB={} MB.",
-                    profile.cpus, profile.ram_gb, gpu_suffix, profile.walltime, profile.cpus, cache_max_mb
+                    profile.cpus,
+                    profile.ram_gb,
+                    gpu_suffix,
+                    safe_walltime.as_deref().unwrap_or("default"),
+                    profile.cpus,
+                    cache_max_mb
                 ),
             }
         }
         SchedulerKind::Lsf => {
             let mem_mb = (profile.ram_gb as u64) * 1024;
-            let wall_hhmm = walltime_to_lsf_hhmm(&profile.walltime);
+            let wall_hhmm = walltime_to_lsf_hhmm(safe_walltime.as_deref().unwrap_or("02:00:00"));
             let mut headers = vec![
                 "#!/usr/bin/env bash".to_string(),
                 "#BSUB -J cgs-server".to_string(),
@@ -1655,10 +1810,10 @@ pub fn generate_launch_preview(
                 format!("#BSUB -R \"span[hosts=1] rusage[mem={mem_mb}]\""),
                 format!("#BSUB -W {wall_hhmm}"),
             ];
-            if let Some(ref part) = profile.partition {
+            if let Some(ref part) = safe_partition {
                 headers.push(format!("#BSUB -q {part}"));
             }
-            if let Some(ref acct) = profile.account {
+            if let Some(ref acct) = safe_account {
                 headers.push(format!("#BSUB -P {acct}"));
             }
             if profile.gpus > 0 {
@@ -1719,12 +1874,14 @@ pub fn submit_command(scheduler: SchedulerKind) -> String {
 
 /// One ssh command that prints the rendezvous file, a `---` marker, then the scheduler state.
 pub fn rendezvous_poll_command(scheduler: SchedulerKind, job_id: &str, rdv_path: &str) -> String {
+    let q_job = shell_quote_posix(job_id);
+    let q_rdv = shell_quote_posix(rdv_path);
     let state = match scheduler {
-        SchedulerKind::Pbs => format!("qstat -f '{job_id}' 2>/dev/null | grep job_state"),
-        SchedulerKind::Lsf => format!("bjobs -noheader -o stat '{job_id}' 2>/dev/null"),
-        _ => format!("squeue -h -j '{job_id}' -o %T 2>/dev/null"),
+        SchedulerKind::Pbs => format!("qstat -f {q_job} 2>/dev/null | grep job_state"),
+        SchedulerKind::Lsf => format!("bjobs -noheader -o stat {q_job} 2>/dev/null"),
+        _ => format!("squeue -h -j {q_job} -o %T 2>/dev/null"),
     };
-    format!("cat '{rdv_path}' 2>/dev/null; echo '---'; {state}; true")
+    format!("cat {q_rdv} 2>/dev/null; echo '---'; {state}; true")
 }
 
 /// Split poll output into (rendezvous endpoint, scheduler state token).
@@ -2180,7 +2337,9 @@ fn load_persisted_session_file(path: &Path) -> Option<PersistedRemoteSession> {
         validate_job_id(jid).ok()?;
     }
     if let Some(ref rdv) = persisted.rendezvous_file {
-        validate_remote_path(rdv, "rendezvous").ok()?;
+        if !is_safe_rendezvous_path(rdv) {
+            return None;
+        }
     }
     Some(persisted)
 }
@@ -2474,8 +2633,18 @@ impl RemoteSshManager {
     }
 
     pub fn upsert_profile(&self, req: UpsertProfileRequest) -> Result<RemoteClusterProfile, String> {
-        let id = match req.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(existing) => validate_profile_id(existing)?,
+        let id = match req.id.as_deref() {
+            Some(raw) => {
+                if contains_control_or_unsafe_whitespace(raw) {
+                    return Err("profile id must be 1..=64 safe characters".into());
+                }
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    slugify_profile_id(&req.name, &req.ssh_host)
+                } else {
+                    validate_profile_id(trimmed)?
+                }
+            }
             None => slugify_profile_id(&req.name, &req.ssh_host),
         };
         let candidate = RemoteClusterProfile {
@@ -3247,11 +3416,12 @@ impl RemoteSshManager {
         jid: &str,
     ) -> String {
         let log = job_log_path(scheduler, jid);
+        let q_log = shell_quote_posix(&log);
         let tail = self
             .runner
             .run_remote_command(
                 target,
-                &format!("tail -n 40 '{log}' 2>/dev/null; true"),
+                &format!("tail -n 40 {q_log} 2>/dev/null; true"),
                 None,
                 Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
             )
@@ -3320,16 +3490,19 @@ impl RemoteSshManager {
         rendezvous_file: Option<&str>,
     ) -> Result<(), String> {
         let jid = validate_job_id(job_id)?;
+        let q_jid = shell_quote_posix(&jid);
         let cancel_bin = match scheduler {
             SchedulerKind::Slurm => "scancel",
             SchedulerKind::Pbs => "qdel",
             SchedulerKind::Lsf => "bkill",
             SchedulerKind::Direct | SchedulerKind::Auto => return Ok(()),
         };
-        let mut cmd = format!("{cancel_bin} '{jid}'");
+        let mut cmd = format!("{cancel_bin} {q_jid}");
         if let Some(rdv) = rendezvous_file {
-            if validate_remote_path(rdv, "rendezvous").is_ok() {
-                cmd.push_str(&format!("; rm -f '{rdv}' '{rdv}.port'"));
+            if is_safe_rendezvous_path(rdv) {
+                let q_rdv = shell_quote_posix(rdv);
+                let q_port = shell_quote_posix(&format!("{rdv}.port"));
+                cmd.push_str(&format!("; rm -f {q_rdv} {q_port}"));
             }
         }
         let _ = self
@@ -6864,5 +7037,314 @@ Host raven
             .unwrap();
         assert!(probe.reachable, "real sshd host should be reachable: {probe:?}");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_validators_reject_boundary_newlines_nulls_option_injection_and_signed_walltime() {
+        // Valid SSH/Slurm/PBS/LSF workflows remain intact
+        assert_eq!(validate_ssh_host("hpc.example.edu").unwrap(), "hpc.example.edu");
+        assert_eq!(validate_ssh_host(" sol ").unwrap(), "sol");
+        assert_eq!(validate_ssh_host("2001:db8::1").unwrap(), "2001:db8::1");
+        assert_eq!(validate_ssh_host("::1").unwrap(), "::1");
+        assert_eq!(
+            validate_optional_username(Some("first.last-1_a")).unwrap().as_deref(),
+            Some("first.last-1_a")
+        );
+        assert_eq!(validate_optional_username(Some("   ")).unwrap(), None);
+        assert_eq!(
+            validate_optional_partition(Some("general,highmem")).unwrap().as_deref(),
+            Some("general,highmem")
+        );
+        assert_eq!(
+            validate_optional_account(Some("proj:123_a")).unwrap().as_deref(),
+            Some("proj:123_a")
+        );
+        assert_eq!(
+            validate_optional_gpu_type(Some("a100:sxm4")).unwrap().as_deref(),
+            Some("a100:sxm4")
+        );
+        assert_eq!(validate_walltime("2:05:09").unwrap(), "02:05:09");
+        assert_eq!(validate_walltime("720:59:59").unwrap(), "720:59:59");
+        for valid_jid in ["9876543", "12345_0", "123.pbs01", "12345[1-4]", "job-1"] {
+            assert_eq!(validate_job_id(valid_jid).unwrap(), valid_jid);
+        }
+
+        // Reject leading/trailing/embedded control chars, newlines, tabs, null bytes, U+2028
+        for bad_ws in [
+            "sol\n",
+            "\nsol",
+            "sol\r\n",
+            "sol\t",
+            "sol\x0b",
+            "sol\x0c",
+            "sol\x7f",
+            "sol\0",
+            "sol\u{2028}",
+            "\n",
+            "\0",
+            "\t",
+        ] {
+            assert!(validate_ssh_host(bad_ws).is_err(), "host accepted {bad_ws:?}");
+            assert!(
+                validate_optional_username(Some(bad_ws)).is_err(),
+                "user accepted {bad_ws:?}"
+            );
+            assert!(
+                validate_optional_partition(Some(bad_ws)).is_err(),
+                "partition accepted {bad_ws:?}"
+            );
+            assert!(
+                validate_optional_account(Some(bad_ws)).is_err(),
+                "account accepted {bad_ws:?}"
+            );
+            assert!(
+                validate_optional_gpu_type(Some(bad_ws)).is_err(),
+                "gpu_type accepted {bad_ws:?}"
+            );
+            assert!(
+                validate_remote_path(bad_ws, "remote_binary").is_err(),
+                "remote_path accepted {bad_ws:?}"
+            );
+            assert!(
+                validate_optional_remote_path(Some(bad_ws), "remote_cache_dir").is_err(),
+                "optional remote_path accepted {bad_ws:?}"
+            );
+            assert!(
+                validate_profile_id(bad_ws).is_err(),
+                "profile_id accepted {bad_ws:?}"
+            );
+            assert!(
+                validate_profile_name(bad_ws).is_err(),
+                "profile_name accepted {bad_ws:?}"
+            );
+            assert!(
+                validate_job_id(bad_ws).is_err(),
+                "job_id accepted {bad_ws:?}"
+            );
+        }
+
+        // Reject option injection, traversal, and malformed job IDs / walltimes
+        for bad_jid in ["-9", "--help", "..", "12..34", ".123", "_123", "[123]", "123;id"] {
+            assert!(validate_job_id(bad_jid).is_err(), "job_id accepted {bad_jid:?}");
+        }
+        for bad_wt in ["+2:00:00", "02:+0:00", "02:00:00\n", "\n02:00:00", "02:00:00\0"] {
+            assert!(validate_walltime(bad_wt).is_err(), "walltime accepted {bad_wt:?}");
+        }
+
+        // validate_launch_config and upsert_profile reject newline-only optional profile_id/name
+        let mut bad_launch = slurm_request(19199);
+        bad_launch.profile_id = Some("\n".into());
+        assert!(validate_launch_config(&bad_launch).is_err());
+        bad_launch.profile_id = None;
+        bad_launch.profile_name = Some("Sol\n".into());
+        assert!(validate_launch_config(&bad_launch).is_err());
+
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-remote-upsert-ctrl");
+        let mgr = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new());
+        let res = mgr.upsert_profile(UpsertProfileRequest {
+            id: Some("\t".into()),
+            name: "Sol".into(),
+            ssh_host: "sol".into(),
+            user: None,
+            port: None,
+            scheduler: SchedulerKind::Slurm,
+            cpus: 4,
+            ram_gb: 16,
+            gpus: 0,
+            gpu_type: None,
+            partition: None,
+            account: None,
+            walltime: "01:00:00".into(),
+            remote_binary: "cgs-server".into(),
+            remote_cache_dir: None,
+            remote_snapshot: None,
+        });
+        assert!(res.is_err());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ssh_config_proxy_jump_rejects_option_injection_and_spaces() {
+        let cfg = "\
+Host good_jump
+    HostName cluster.example.edu
+    ProxyJump user@jump1:2222,user2@[2001:db8::1]:22
+
+Host bad_flag
+    HostName cluster.example.edu
+    ProxyJump -oProxyCommand=id
+
+Host bad_trav
+    HostName cluster.example.edu
+    ProxyJump ../evil
+
+Host bad_space
+    HostName cluster.example.edu
+    ProxyJump jump1 jump2
+
+Host bad_second_hop_flag
+    HostName cluster.example.edu
+    ProxyJump jump1,-v
+
+Host bad_empty_hop
+    HostName cluster.example.edu
+    ProxyJump jump1,,jump2
+
+Host bad_leading_comma
+    HostName cluster.example.edu
+    ProxyJump ,jump1
+
+Host bad_user_at_dash_host
+    HostName cluster.example.edu
+    ProxyJump user@-host
+
+Host bad_empty_user
+    HostName cluster.example.edu
+    ProxyJump @jump1
+";
+        let hosts = parse_ssh_config(cfg);
+        assert_eq!(hosts.len(), 9);
+        assert_eq!(
+            hosts[0].proxy_jump.as_deref(),
+            Some("user@jump1:2222,user2@[2001:db8::1]:22")
+        );
+        for host in &hosts[1..] {
+            assert_eq!(host.proxy_jump, None, "accepted unsafe ProxyJump for {}", host.alias);
+        }
+    }
+
+    #[test]
+    fn test_shell_quoting_hygiene_for_probe_poll_preview_and_persisted_rdv() {
+        // Probe escapes single quotes and uses `--` with `command -v`
+        let probe = build_probe_remote_command(Some("bin'$(id)"));
+        assert!(probe.contains("'bin'\\''$(id)'"));
+        assert!(probe.contains("command -v -- 'bin'\\''$(id)'"));
+
+        // Poll escapes single quotes for Slurm, PBS, and LSF
+        for sched in [SchedulerKind::Slurm, SchedulerKind::Pbs, SchedulerKind::Lsf] {
+            let poll = rendezvous_poll_command(sched, "42';id;'", ".cgs/run/a'b");
+            assert!(poll.contains("cat '.cgs/run/a'\\''b'"));
+            assert!(poll.contains("'42'\\'';id;'\\'''"));
+        }
+
+        // Direct caller to generate_launch_preview cannot break out of quotes or inject #SBATCH lines
+        let evil_profile = RemoteClusterProfile {
+            id: "evil".into(),
+            name: "Evil".into(),
+            ssh_host: "sol".into(),
+            user: None,
+            port: None,
+            scheduler: SchedulerKind::Slurm,
+            cpus: 4,
+            ram_gb: 16,
+            gpus: 1,
+            gpu_type: Some("a100\nrm -rf /".into()),
+            partition: Some("general\nrm -rf /".into()),
+            account: Some("acct\nrm -rf /".into()),
+            walltime: "01:00:00\nrm -rf /".into(),
+            remote_binary: "/bin/app'$(id)".into(),
+            remote_cache_dir: Some("/cache/'$(id)".into()),
+            remote_snapshot: Some("/snap/'$(id)".into()),
+        };
+        let slurm = generate_launch_preview(
+            &evil_profile,
+            SchedulerKind::Slurm,
+            18790,
+            0,
+            ".cgs/run/$(id)\"a`\nb",
+            "tok'$(id)",
+        );
+        assert!(!slurm.script.contains("\nrm -rf /"), "{}", slurm.script);
+        assert!(!slurm.script.contains("#SBATCH --partition="));
+        assert!(!slurm.script.contains("#SBATCH --account="));
+        assert!(!slurm.script.contains("#SBATCH --gres=gpu:a100"));
+        assert!(!slurm.script.contains("#SBATCH --time="));
+        assert!(slurm.script.contains("export CGS_AUTH_TOKEN='tok'\\''$(id)'"));
+        assert!(slurm.script.contains("'/bin/app'\\''$(id)' &"));
+        assert!(slurm.script.contains("export CGS_CACHE_DIR='/cache/'\\''$(id)'"));
+        assert!(slurm.script.contains("export CGS_SNAPSHOT='/snap/'\\''$(id)'"));
+        assert!(
+            slurm
+                .script
+                .contains("export CGS_PORT_FILE=\"${HOME}/.cgs/run/\\$(id)\\\"a\\`b.port\""),
+            "{}",
+            slurm.script
+        );
+
+        let direct = generate_launch_preview(
+            &evil_profile,
+            SchedulerKind::Direct,
+            18790,
+            18890,
+            "",
+            "tok'$(id)",
+        );
+        assert!(direct.script.contains("CGS_AUTH_TOKEN='tok'\\''$(id)'"));
+        assert!(direct.script.contains("nohup '/bin/app'\\''$(id)'"));
+
+        // Persisted rendezvous_file outside `.cgs/run/`, bare dir, or untrimmed whitespace must be rejected
+        assert!(is_safe_rendezvous_path(".cgs/run/rdv-1234.txt"));
+        assert!(!is_safe_rendezvous_path(".cgs/run/"));
+        assert!(!is_safe_rendezvous_path(".cgs/run/subdir/"));
+        assert!(!is_safe_rendezvous_path(".cgs/run/rdv-1.txt "));
+        assert!(!is_safe_rendezvous_path("/etc/passwd"));
+        assert!(!is_safe_rendezvous_path("other/rdv-1234.txt"));
+        assert!(!is_safe_rendezvous_path(".cgs/run/../secret"));
+
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-remote-bad-rdv");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let sess_path = tmp_dir.join(ACTIVE_SESSION_FILENAME);
+        let bad_persisted = PersistedRemoteSession {
+            scheduler: SchedulerKind::Slurm,
+            profile: RemoteClusterProfile {
+                id: "sol".into(),
+                name: "Sol".into(),
+                ssh_host: "sol".into(),
+                user: None,
+                port: None,
+                scheduler: SchedulerKind::Slurm,
+                cpus: 4,
+                ram_gb: 16,
+                gpus: 0,
+                gpu_type: None,
+                partition: None,
+                account: None,
+                walltime: "01:00:00".into(),
+                remote_binary: "cgs-server".into(),
+                remote_cache_dir: None,
+                remote_snapshot: None,
+            },
+            local_port: 19190,
+            remote_node: "c001".into(),
+            remote_port: 18890,
+            job_id: Some("12345".into()),
+            remote_pid: None,
+            rendezvous_file: Some("/home/user/important_data".into()),
+            tunnel_pid: None,
+            connected_since: 0,
+        };
+        write_persisted_session_file(&sess_path, &bad_persisted).unwrap();
+        assert!(load_persisted_session_file(&sess_path).is_none());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_cancel_remote_job_ignores_rendezvous_outside_run_dir() {
+        let (mgr, commands) = test_manager(MockSshRunner::slurm_cluster());
+        let target = SshTarget {
+            host: "sol".into(),
+            user: None,
+            port: None,
+        };
+        mgr.cancel_remote_job(
+            &target,
+            SchedulerKind::Slurm,
+            "9876543",
+            Some("/home/user/important_file"),
+        )
+        .await
+        .unwrap();
+        let seen = commands.lock().unwrap().clone();
+        assert_eq!(seen, vec!["scancel '9876543'".to_string()]);
     }
 }
