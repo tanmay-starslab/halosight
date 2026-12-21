@@ -85,3 +85,67 @@ def test_far_small_cell_refused(tmp_path):
     batch, gas, gal = _write(tmp_path, far_cell=(539.0, 5.0))
     with pytest.raises(AssertionError, match="outside the cutout"):
         batch.verify(gas, gal)
+
+
+def test_zero_byte_and_truncated_bundles_raise_assertion(tmp_path):
+    batch, gas, gal = _write(tmp_path)
+    zero = tmp_path / "zero.cgs1"
+    zero.write_bytes(b"")
+    with pytest.raises(AssertionError, match="truncated CGS1 header"):
+        batch.verify(str(zero), gal)
+
+    short = tmp_path / "short.cgs1"
+    short.write_bytes(b"CGS1\x04\x00\x00\x00")
+    with pytest.raises(AssertionError, match="truncated CGS1 header"):
+        batch.verify(str(short), gal)
+
+    # Valid header claiming huge n in a tiny file: caught before seek or allocation.
+    huge = tmp_path / "huge.cgs1"
+    hdr = batch.HEADER.pack(
+        b"CGS1", 4, 1_000_000, 0.0, 800.0, 100.0, 200.0, 300.0, 200.0, 0, batch.FLAG["elem"] | batch.FLAG["hfrac"] | batch.FLAG["basis"]
+    )
+    huge.write_bytes(hdr + b"\x00" * 8)
+    with pytest.raises(AssertionError, match="truncated CGS1 bundle"):
+        batch.verify(str(huge), gal)
+
+    empty_n = tmp_path / "empty_n.cgs1"
+    hdr_zero = batch.HEADER.pack(
+        b"CGS1", 4, 0, 0.0, 800.0, 100.0, 200.0, 300.0, 200.0, 0, batch.FLAG["elem"] | batch.FLAG["hfrac"] | batch.FLAG["basis"]
+    )
+    empty_n.write_bytes(hdr_zero)
+    with pytest.raises(AssertionError, match="empty bundle"):
+        batch.verify(str(empty_n), gal)
+
+    bad_magic = tmp_path / "bad_magic.cgs1"
+    bad_magic.write_bytes(b"XXXX" + Path(gas).read_bytes()[4:])
+    with pytest.raises(AssertionError, match="bad magic"):
+        batch.verify(str(bad_magic), gal)
+
+    # Missing columns while keeping enough bytes at the end for the trailer check.
+    trunc_cols = tmp_path / "trunc_cols.cgs1"
+    raw = Path(gas).read_bytes()
+    trunc_cols.write_bytes(raw[:-4])
+    with pytest.raises(AssertionError, match="truncated CGS1 bundle"):
+        batch.verify(str(trunc_cols), gal)
+
+
+def test_corrupt_or_incomplete_galaxy_json_raises_assertion(tmp_path):
+    batch, gas, _ = _write(tmp_path)
+    gal = tmp_path / "bad_gal.json"
+    for payload, msg in (
+        ("", "invalid galaxy.json"),
+        ("{bad", "invalid galaxy.json"),
+        ("[]", "JSON object"),
+        (json.dumps({"center_kpc": [100.0, 200.0, 300.0]}), "missing required key"),
+        (json.dumps({"center_kpc": [100.0, 200.0], "xhat": [1, 0, 0], "yhat": [0, 1, 0], "Lhat": [0, 0, 1]}), "center_kpc"),
+        (json.dumps({"center_kpc": [100.0, 200.0, 300.0], "xhat": [1, 0], "yhat": [0, 1, 0], "Lhat": [0, 0, 1]}), "frame"),
+    ):
+        gal.write_text(payload)
+        with pytest.raises(AssertionError, match=msg):
+            batch.verify(gas, str(gal))
+
+
+def test_objects_unknown_suite_exits(tmp_path):
+    batch = _load("build_hosted_cells_batch")
+    with pytest.raises(SystemExit, match="no CGM suite matches"):
+        batch.objects("NO_SUCH_SUITE", {"suites": []})

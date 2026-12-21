@@ -96,6 +96,8 @@ class Snapshot:
             os.path.join(snapdir, f"snapshot-{SNAP}.*.hdf5")
         )
         self.files = sorted(files, key=lambda p: int(p.rsplit(".", 2)[1]))
+        if not self.files:
+            raise SystemExit(f"no snapshot {SNAP:03d} chunk files found in {snapdir}")
         with h5py.File(self.files[0], "r") as f:
             h = dict(f["Header"].attrs)
         nfiles = int(h["NumFilesPerSnapshot"])
@@ -114,6 +116,10 @@ class Snapshot:
     def read(self, inds: np.ndarray, fields: dict[str, tuple[str, int | None]]) -> dict[str, np.ndarray]:
         inds = np.asarray(inds, dtype=np.int64)
         out = {k: np.empty(inds.size, dtype=np.float64) for k in fields}
+        if inds.size == 0:
+            return out
+        if int(inds.min()) < 0 or int(inds.max()) >= int(self.offsets[-1]):
+            raise IndexError(f"cell index out of range [0, {self.offsets[-1]})")
         chunk = np.searchsorted(self.offsets, inds, side="right") - 1
         for c in np.unique(chunk):
             sel = np.where(chunk == c)[0]
@@ -156,6 +162,8 @@ def load_ray(index: int, key: str) -> dict:
 def check_geometry(ray: dict, cells: dict, box: float) -> None:
     """The looked-up cells must lie on the published ray: path lengths sum to the box, and every
     cell generator is within a few cell radii of the ray (x, y) and of its segment along z."""
+    if ray["dl"].size == 0 or ray["total_dl"] <= 0:
+        raise SystemExit("empty ray or non-positive total_dl")
     if abs(ray["dl"].sum() - ray["total_dl"]) > 1e-3 * ray["total_dl"]:
         raise SystemExit(f"path lengths sum to {ray['dl'].sum()}, expected {ray['total_dl']}")
 
@@ -265,6 +273,8 @@ def select(snapdir: str, groupdir: str, key: str, want: int = 3) -> list[int]:
             pos.append(f["Group/GroupPos"][()])
             m200.append(f["Group/Group_M_Crit200"][()])
             r200.append(f["Group/Group_R_Crit200"][()])
+    if not pos:
+        raise SystemExit(f"no Group/GroupPos found in {groupdir}")
     pos, m200, r200 = np.concatenate(pos), np.concatenate(m200), np.concatenate(r200)
     logm = np.log10(np.maximum(m200, 1e-12) * 1e10 / hh)
     halos = np.where((logm > 11.8) & (logm < 12.3))[0]

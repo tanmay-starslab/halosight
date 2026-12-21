@@ -41,6 +41,8 @@ def suite(r):
 
 def pick(cat, total=40):
     cat = [dict(r, suite=suite(r)) for r in cat if r["bytes"] <= CAP]
+    if not cat:
+        return []
     cat.sort(key=lambda r: (r["bytes"], r["oid"]))
     chosen = {r["oid"]: r for r in cat[:3] + cat[-3:]}
     for r in cat:
@@ -48,8 +50,11 @@ def pick(cat, total=40):
             chosen[r["oid"]] = r
     for s, q in QUOTA.items():
         L = [r for r in cat if r["suite"] == s]
+        if not L:
+            continue
         have = sum(1 for r in chosen.values() if r["suite"] == s)
-        k = q - have
+        available = sum(1 for r in {x["oid"]: x for x in L}.values() if r["oid"] not in chosen)
+        k = min(q - have, available)
         # evenly spaced size quantiles, skipping bundles already chosen
         for j in range(max(k, 0)):
             idx = round((j + 0.5) / k * (len(L) - 1)) if k > 1 else len(L) // 2
@@ -71,4 +76,7 @@ if __name__ == "__main__":
     json.dump(s, open(sys.argv[2], "w"), indent=1)
     from collections import Counter
 
-    print(len(s), dict(Counter(r["suite"] for r in s)), "bytes", s[0]["bytes"], "..", s[-1]["bytes"])
+    if s:
+        print(len(s), dict(Counter(r["suite"] for r in s)), "bytes", s[0]["bytes"], "..", s[-1]["bytes"])
+    else:
+        print(0, {}, "bytes", None)

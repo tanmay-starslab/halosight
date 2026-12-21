@@ -33,26 +33,47 @@ FG20_SHA256 = "d0c04468e1fe8543d682ac67da2534404b9a999ab92f302450ddaf86f0b2bafe"
 
 def sigma_hi(nu_ryd: np.ndarray) -> np.ndarray:
     """Verner et al. (1996) H I photoionization cross-section [cm^2]."""
-    x = nu_ryd * RYD_EV / 0.4298
+    nu_ryd = np.asarray(nu_ryd, dtype=np.float64)
+    x = np.where(nu_ryd >= 1.0, nu_ryd * RYD_EV / 0.4298, 1.0)
     f = (x - 1.0) ** 2 * x ** (0.5 * 2.963 - 5.5) * (1.0 + np.sqrt(x / 32.88)) ** (-2.963)
     return np.where(nu_ryd >= 1.0, 5.475e4 * 1e-18 * f, 0.0)
 
 
 def phi_gamma(nu_ryd: np.ndarray, j21: np.ndarray) -> tuple[float, float]:
     """(log10 Phi_H, Gamma_HI) for J_nu in 1e-21 erg s^-1 cm^-2 Hz^-1 sr^-1 on a log-spaced nu grid."""
+    nu_ryd = np.asarray(nu_ryd, dtype=np.float64)
+    j21 = np.asarray(j21, dtype=np.float64)
+    if nu_ryd.ndim != 1 or j21.ndim != 1 or nu_ryd.size != j21.size or nu_ryd.size < 2:
+        raise ValueError("nu_ryd and j21 must be 1-D arrays of equal length >= 2")
+    if not (np.all(np.isfinite(nu_ryd)) and np.all(np.isfinite(j21)) and np.all(np.diff(nu_ryd) > 0)):
+        raise ValueError("nu_ryd must be finite and strictly increasing, and j21 must be finite")
+    if nu_ryd[0] > 1.0 or nu_ryd[-1] <= 1.0:
+        raise ValueError("nu_ryd must cover 1.0 Ryd and extend above 1.0 Ryd")
     j = j21 * 1e-21
     k = int(np.searchsorted(nu_ryd, 1.0))
-    j1 = np.exp(np.interp(0.0, np.log(nu_ryd[k - 1 : k + 1]), np.log(j[k - 1 : k + 1])))
+    if nu_ryd[k] == 1.0:
+        j1 = float(j[k])
+    else:
+        if j[k - 1] <= 0 or j[k] <= 0:
+            raise ValueError("j21 must be positive around 1.0 Ryd for log-log interpolation")
+        j1 = float(np.exp(np.interp(0.0, np.log(nu_ryd[k - 1 : k + 1]), np.log(j[k - 1 : k + 1]))))
     x = np.concatenate([[1.0], nu_ryd[nu_ryd > 1.0]])
     y = np.concatenate([[j1], j[nu_ryd > 1.0]])
     integrand = 4.0 * np.pi * y / H_ERG_S  # 4 pi J / (h nu) dnu = 4 pi J / h dln(nu)
     lnx = np.log(x)
-    return float(np.log10(TRAPZ(integrand, lnx))), float(TRAPZ(integrand * sigma_hi(x), lnx))
+    phi = float(TRAPZ(integrand, lnx))
+    if phi <= 0 or not np.isfinite(phi):
+        raise ValueError(f"non-positive or non-finite Phi_H: {phi!r}")
+    return float(np.log10(phi)), float(TRAPZ(integrand * sigma_hi(x), lnx))
 
 
 def treecool_gamma(path: Path, z: float) -> float:
-    tab = np.loadtxt(path)
+    tab = np.loadtxt(path, ndmin=2)
+    if tab.size == 0 or tab.shape[1] < 2:
+        raise ValueError(f"{path} must contain at least two columns and one row")
     good = tab[:, 1] > 0
+    if not np.any(good):
+        raise ValueError(f"{path} contains no positive Gamma_HI entries")
     return float(10 ** np.interp(np.log10(1 + z), tab[good, 0], np.log10(tab[good, 1])))
 
 

@@ -47,10 +47,14 @@ def link_cache(root: Path, cache: Path) -> None:
 
 def clip(p0: np.ndarray, p1: np.ndarray, rad: float):
     """Part of segment p0-p1 inside the sphere of radius rad about the origin, or None."""
+    p0 = np.asarray(p0, dtype=np.float64)
+    p1 = np.asarray(p1, dtype=np.float64)
+    if rad <= 0 or not (np.isfinite(rad) and np.all(np.isfinite(p0)) and np.all(np.isfinite(p1))):
+        return None
     d = p1 - p0
-    a, b, c = d @ d, 2 * p0 @ d, p0 @ p0 - rad**2
+    a, b, c = float(d @ d), float(2 * p0 @ d), float(p0 @ p0 - rad**2)
     disc = b * b - 4 * a * c
-    if disc <= 0:
+    if a <= 0 or not np.isfinite(disc) or disc <= 0:
         return None
     t0, t1 = max(0.0, (-b - disc**0.5) / (2 * a)), min(1.0, (-b + disc**0.5) / (2 * a))
     return (p0 + t0 * d, p0 + t1 * d) if t1 > t0 else None
