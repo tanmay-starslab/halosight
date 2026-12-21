@@ -30,7 +30,11 @@ def _attr_str(val_or_attrs: Any, key: str | None = None, default: str = "") -> s
     """
     if key is None:
         return _decode_scalar_str(val_or_attrs, errors="ignore")
-    if key not in val_or_attrs:
+    if (
+        val_or_attrs is None
+        or not hasattr(val_or_attrs, "__contains__")
+        or key not in val_or_attrs
+    ):
         return default
     try:
         return _decode_scalar_str(val_or_attrs[key], errors="replace").strip()
@@ -68,7 +72,11 @@ def _attr_float(
     """
     if isinstance(key_or_default, str):
         key = key_or_default
-        if key not in val_or_attrs:
+        if (
+            val_or_attrs is None
+            or not hasattr(val_or_attrs, "__contains__")
+            or key not in val_or_attrs
+        ):
             return default
         return _parse_finite_float(val_or_attrs[key], default)
     return _parse_finite_float(val_or_attrs, key_or_default)
@@ -82,6 +90,8 @@ def _sanitize_json(obj: Any) -> Any:
     """
     if obj is None or isinstance(obj, (bool, int, str)):
         return obj
+    if isinstance(obj, (bytes, bytearray)):
+        return obj.decode("utf-8", errors="replace")
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
     if isinstance(obj, dict):
