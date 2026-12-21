@@ -724,8 +724,11 @@ pub struct ParsedSalsaFilename {
 
 /// Parse an `abs_spectra_*.{ext}`, `spectra_*_combined.hdf5`, or `integral_*.hdf5` filename.
 pub fn parse_salsa_filename(filename: &str) -> Option<ParsedSalsaFilename> {
-    let base = filename.rsplit('/').next().unwrap_or(filename).trim();
+    let base = filename.rsplit(['/', '\\']).next().unwrap_or(filename).trim();
     let (stem, ext) = base.rsplit_once('.')?;
+    if ext.is_empty() || ext == "." || ext == ".." {
+        return None;
+    }
 
     if let Some(rest) = stem.strip_prefix("integral_") {
         // integral_{sim}_z{z}_{config}_{field}
@@ -735,7 +738,13 @@ pub fn parse_salsa_filename(filename: &str) -> Option<ParsedSalsaFilename> {
         }
         let z_tag = parts[1].strip_prefix('z')?;
         let redshift: f64 = z_tag.parse().ok()?;
-        if !redshift.is_finite() {
+        if !redshift.is_finite() || redshift < 0.0 {
+            return None;
+        }
+        if [parts[0], parts[2], parts[3]]
+            .iter()
+            .any(|p| p.is_empty() || *p == "." || *p == "..")
+        {
             return None;
         }
         return Some(ParsedSalsaFilename {
@@ -765,7 +774,13 @@ pub fn parse_salsa_filename(filename: &str) -> Option<ParsedSalsaFilename> {
     }
     let z_tag = parts[1].strip_prefix('z')?;
     let redshift: f64 = z_tag.parse().ok()?;
-    if !redshift.is_finite() {
+    if !redshift.is_finite() || redshift < 0.0 {
+        return None;
+    }
+    if [parts[0], parts[2], parts[3], parts[4]]
+        .iter()
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
+    {
         return None;
     }
 
@@ -791,10 +806,11 @@ pub fn parse_salsa_filename(filename: &str) -> Option<ParsedSalsaFilename> {
 #[inline]
 pub fn obs_wave_to_velocity_kms(wave_obs_a: f64, lambda0_a: f64, redshift: f64) -> f64 {
     let denom = lambda0_a * (1.0 + redshift);
-    if denom <= 0.0 || !denom.is_finite() {
+    if !wave_obs_a.is_finite() || denom <= 0.0 || !denom.is_finite() {
         return 0.0;
     }
-    C_LIGHT_KMS * (wave_obs_a / denom - 1.0)
+    let v = C_LIGHT_KMS * (wave_obs_a / denom - 1.0);
+    if v.is_finite() { v } else { 0.0 }
 }
 
 /// Convert a slice of observed-frame vacuum wavelengths [Å] to velocity [km/s].
@@ -808,9 +824,18 @@ pub fn obs_wave_grid_to_velocity_kms(
         return vec![0.0; wave_obs_a.len()];
     }
     let inv_denom = 1.0 / denom;
+    if !inv_denom.is_finite() {
+        return vec![0.0; wave_obs_a.len()];
+    }
     wave_obs_a
         .iter()
-        .map(|&w| C_LIGHT_KMS * (w * inv_denom - 1.0))
+        .map(|&w| {
+            if !w.is_finite() {
+                return 0.0;
+            }
+            let v = C_LIGHT_KMS * (w * inv_denom - 1.0);
+            if v.is_finite() { v } else { 0.0 }
+        })
         .collect()
 }
 
@@ -818,30 +843,61 @@ pub fn obs_wave_grid_to_velocity_kms(
 /// $\mathrm{EW}_{\rm rest} = \mathrm{EW}_{\rm obs} / (1 + z)$.
 #[inline]
 pub fn obs_ew_to_rest_ew_angstrom(ew_obs_a: f64, redshift: f64) -> f64 {
-    ew_obs_a / (1.0 + redshift)
+    let denom = 1.0 + redshift;
+    if !ew_obs_a.is_finite() || !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    let out = ew_obs_a / denom;
+    if out.is_finite() { out } else { 0.0 }
 }
 
 /// Convert comoving simulation length [`ckpc/h`] to physical kpc via $a / h = 1 / ((1 + z) h)$.
 #[inline]
 pub fn ckpc_h_to_physical_kpc(val_ckpc_h: f64, redshift: f64, little_h: f64) -> f64 {
-    let scale = 1.0 / ((1.0 + redshift) * little_h);
-    val_ckpc_h * scale
+    let denom = (1.0 + redshift) * little_h;
+    if !val_ckpc_h.is_finite() || !denom.is_finite() || denom <= 0.0 {
+        return 0.0;
+    }
+    let out = val_ckpc_h / denom;
+    if out.is_finite() { out } else { 0.0 }
 }
 
 /// Convert physical kpc to comoving simulation length [`ckpc/h`].
+/// Finite positive/negative overflow saturates to `f64::MAX`/`f64::MIN` instead of returning `0.0`.
 #[inline]
 pub fn physical_kpc_to_ckpc_h(val_kpc: f64, redshift: f64, little_h: f64) -> f64 {
-    val_kpc * (1.0 + redshift) * little_h
+    let scale = (1.0 + redshift) * little_h;
+    if !val_kpc.is_finite() || !scale.is_finite() || scale <= 0.0 {
+        return 0.0;
+    }
+    let out = val_kpc * scale;
+    if out.is_finite() {
+        out
+    } else if val_kpc > 0.0 {
+        f64::MAX
+    } else if val_kpc < 0.0 {
+        f64::MIN
+    } else {
+        0.0
+    }
 }
 
 /// Minimum-image periodic displacement in `[-box_size/2, +box_size/2)`.
 /// When `box_size <= 0.0`, returns `delta` unchanged (non-periodic).
 #[inline]
 pub fn periodic_min_image(delta: f64, box_size: f64) -> f64 {
-    if box_size <= 0.0 || !box_size.is_finite() {
+    if !delta.is_finite() || box_size <= 0.0 || !box_size.is_finite() {
         return delta;
     }
-    (delta + 0.5 * box_size).rem_euclid(box_size) - 0.5 * box_size
+    let half = 0.5 * box_size;
+    let r = delta.rem_euclid(box_size);
+    if r >= box_size || r == 0.0 {
+        0.0
+    } else if r >= half {
+        r - box_size
+    } else {
+        r
+    }
 }
 
 /// Normalize a 3D direction vector; defaults to `[0.0, 0.0, 1.0]` if degenerate.
@@ -1199,9 +1255,13 @@ pub fn uniform_fullbox_ray_index(
     let ty = iy / tile_n;
     let lx = ix % tile_n;
     let ly = iy % tile_n;
-    let tile_idx = tx * n_tiles_per_dim + ty;
-    let local_idx = lx * tile_n + ly;
-    tile_idx * (tile_n * tile_n) + local_idx
+    let tile_idx = tx
+        .saturating_mul(n_tiles_per_dim)
+        .saturating_add(ty);
+    let local_idx = lx.saturating_mul(tile_n).saturating_add(ly);
+    tile_idx
+        .saturating_mul(tile_n.saturating_mul(tile_n))
+        .saturating_add(local_idx)
 }
 
 /// Compute the `(x, y, 0.0)` starting position [`ckpc/h`] of ray `(ix, iy)` on a uniform
@@ -1214,6 +1274,9 @@ pub fn uniform_fullbox_ray_pos(
     box_size_ckpc_h: f64,
     cell_centered: bool,
 ) -> [f64; 3] {
+    if n_per_dim == 0 || !box_size_ckpc_h.is_finite() || box_size_ckpc_h <= 0.0 {
+        return [0.0, 0.0, 0.0];
+    }
     let dx = box_size_ckpc_h / (n_per_dim as f64);
     let offset = if cell_centered { 0.5 } else { 0.0 };
     [
@@ -1246,8 +1309,15 @@ pub fn match_uniform_fullbox_rays(
     limit: usize,
 ) -> Vec<UniformGridRayMatch> {
     if n_per_dim == 0
+        || n_per_dim > isize::MAX as usize
         || box_size_ckpc_h <= 0.0
         || !box_size_ckpc_h.is_finite()
+        || !subhalo_pos_ckpc_h[0].is_finite()
+        || !subhalo_pos_ckpc_h[1].is_finite()
+        || !redshift.is_finite()
+        || redshift <= -1.0
+        || !little_h.is_finite()
+        || little_h <= 0.0
         || max_b_kpc < 0.0
         || !max_b_kpc.is_finite()
         || limit == 0
@@ -1257,11 +1327,25 @@ pub fn match_uniform_fullbox_rays(
 
     let n = n_per_dim as isize;
     let dx = box_size_ckpc_h / (n_per_dim as f64);
-    let max_b_ckpc_h = physical_kpc_to_ckpc_h(max_b_kpc, redshift, little_h);
-    let max_b_sq_kpc = max_b_kpc * max_b_kpc;
-    let scale = 1.0 / ((1.0 + redshift) * little_h);
+    let scale_denom = (1.0 + redshift) * little_h;
+    if !dx.is_finite() || dx <= 0.0 || !scale_denom.is_finite() || scale_denom <= 0.0 {
+        return Vec::new();
+    }
+    let scale = 1.0 / scale_denom;
+    if !scale.is_finite() {
+        return Vec::new();
+    }
+    let max_b_ckpc_h = max_b_kpc * scale_denom;
+    let norm_az = |dy_p: f64, dx_p: f64| -> f64 {
+        let deg = dy_p.atan2(dx_p).to_degrees().rem_euclid(360.0);
+        if !deg.is_finite() || deg >= 360.0 {
+            0.0
+        } else {
+            deg
+        }
+    };
 
-    let full_scan = max_b_ckpc_h >= 0.5 * box_size_ckpc_h;
+    let full_scan = !max_b_ckpc_h.is_finite() || max_b_ckpc_h >= 0.5 * box_size_ckpc_h;
     let mut matches = Vec::new();
 
     if full_scan {
@@ -1270,15 +1354,15 @@ pub fn match_uniform_fullbox_rays(
                 let pos = uniform_fullbox_ray_pos(ix, iy, n_per_dim, box_size_ckpc_h, cell_centered);
                 let dx_phys = periodic_min_image(pos[0] - subhalo_pos_ckpc_h[0], box_size_ckpc_h) * scale;
                 let dy_phys = periodic_min_image(pos[1] - subhalo_pos_ckpc_h[1], box_size_ckpc_h) * scale;
-                let b2 = dx_phys * dx_phys + dy_phys * dy_phys;
-                if b2 <= max_b_sq_kpc + 1e-12 {
+                let b_kpc = dx_phys.hypot(dy_phys);
+                if b_kpc.is_finite() && b_kpc <= max_b_kpc + 1e-12 {
                     matches.push(UniformGridRayMatch {
                         ray_index: uniform_fullbox_ray_index(ix, iy, n_per_dim, n_tiles_per_dim),
                         ix,
                         iy,
                         ray_pos_ckpc_h: pos,
-                        b_kpc: b2.sqrt(),
-                        azimuth_deg: dy_phys.atan2(dx_phys).to_degrees().rem_euclid(360.0),
+                        b_kpc,
+                        azimuth_deg: norm_az(dy_phys, dx_phys),
                     });
                 }
             }
@@ -1289,35 +1373,41 @@ pub fn match_uniform_fullbox_rays(
         let sy = subhalo_pos_ckpc_h[1].rem_euclid(box_size_ckpc_h);
         let cx = ((sx / dx) - offset).round() as isize;
         let cy = ((sy / dx) - offset).round() as isize;
-        let half_cells = ((max_b_ckpc_h / dx).ceil() as isize + 1).min(n / 2);
+        let ratio = max_b_ckpc_h / dx;
+        let half_cells = if !ratio.is_finite() || ratio >= (n / 2) as f64 {
+            n / 2
+        } else {
+            (ratio.ceil() as isize).saturating_add(1).min(n / 2)
+        };
 
         // Ensure we never visit the same wrapped index twice even when half_cells == n / 2
-        let (lo_off, hi_off) = if 2 * half_cells + 1 >= n {
+        let (lo_off, hi_off) = if half_cells.saturating_mul(2).saturating_add(1) >= n {
             (0isize, n - 1)
         } else {
             (-half_cells, half_cells)
         };
+        let n_i128 = n as i128;
 
         for di in lo_off..=hi_off {
-            let ix = (cx + di).rem_euclid(n) as usize;
+            let ix = (cx as i128 + di as i128).rem_euclid(n_i128) as usize;
             let rx = ((ix as f64) + offset) * dx;
             let dx_phys = periodic_min_image(rx - subhalo_pos_ckpc_h[0], box_size_ckpc_h) * scale;
-            if dx_phys.abs() > max_b_kpc + 1e-9 {
+            if !dx_phys.is_finite() || dx_phys.abs() > max_b_kpc + 1e-9 {
                 continue;
             }
             for dj in lo_off..=hi_off {
-                let iy = (cy + dj).rem_euclid(n) as usize;
+                let iy = (cy as i128 + dj as i128).rem_euclid(n_i128) as usize;
                 let ry = ((iy as f64) + offset) * dx;
                 let dy_phys = periodic_min_image(ry - subhalo_pos_ckpc_h[1], box_size_ckpc_h) * scale;
-                let b2 = dx_phys * dx_phys + dy_phys * dy_phys;
-                if b2 <= max_b_sq_kpc + 1e-12 {
+                let b_kpc = dx_phys.hypot(dy_phys);
+                if b_kpc.is_finite() && b_kpc <= max_b_kpc + 1e-12 {
                     matches.push(UniformGridRayMatch {
                         ray_index: uniform_fullbox_ray_index(ix, iy, n_per_dim, n_tiles_per_dim),
                         ix,
                         iy,
                         ray_pos_ckpc_h: [rx, ry, 0.0],
-                        b_kpc: b2.sqrt(),
-                        azimuth_deg: dy_phys.atan2(dx_phys).to_degrees().rem_euclid(360.0),
+                        b_kpc,
+                        azimuth_deg: norm_az(dy_phys, dx_phys),
                     });
                 }
             }
@@ -1404,33 +1494,48 @@ pub struct TemetConvertedLine {
     pub ion_spectrum: Option<IonSpectrum>,
 }
 
-fn value_as_f64(v: &Value) -> Option<f64> {
+fn value_as_f64(mut v: &Value) -> Option<f64> {
+    while let Value::Array(arr) = v {
+        if arr.len() == 1 {
+            v = &arr[0];
+        } else {
+            return None;
+        }
+    }
     match v {
         Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
-        Value::Array(arr) if arr.len() == 1 => value_as_f64(&arr[0]),
         Value::String(s) => s.trim().parse::<f64>().ok().filter(|x| x.is_finite()),
         _ => None,
     }
 }
 
-fn value_as_usize(v: &Value) -> Option<usize> {
+fn value_as_usize(mut v: &Value) -> Option<usize> {
+    while let Value::Array(arr) = v {
+        if arr.len() == 1 {
+            v = &arr[0];
+        } else {
+            return None;
+        }
+    }
     match v {
-        Value::Number(n) => n.as_u64().map(|u| u as usize),
-        Value::Array(arr) if arr.len() == 1 => value_as_usize(&arr[0]),
+        Value::Number(n) => n.as_u64().and_then(|u| usize::try_from(u).ok()),
         Value::String(s) => s.trim().parse::<usize>().ok(),
         _ => None,
     }
 }
 
 fn value_as_vec_f64(v: &Value) -> Option<Vec<f64>> {
-    match v {
+    let mut cur = v;
+    // Unwrap a single 2D row wrapper `[[...]]` occasionally emitted by HDF5->JSON converters.
+    if let Value::Array(arr) = cur {
+        if arr.len() == 1 && arr[0].is_array() {
+            cur = &arr[0];
+        }
+    }
+    match cur {
         Value::Array(arr) => {
             if arr.is_empty() {
                 return Some(Vec::new());
-            }
-            // Handle 2D single-row arrays `[[...]]` occasionally emitted by HDF5->JSON converters
-            if arr.len() == 1 && arr[0].is_array() {
-                return value_as_vec_f64(&arr[0]);
             }
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
@@ -1541,7 +1646,12 @@ pub fn parse_temet_spectrum_json(raw: &str) -> Result<TemetSingleSpectrumPayload
 
     let sim_name = lookup_str(obj, &["simName", "sim_name", "sim"]).unwrap_or_default();
     let redshift = lookup_f64(obj, &["redshift", "z"]).unwrap_or(0.0);
-    let snapshot = lookup_usize(obj, &["snapshot", "snap"]).map(|s| s as u32);
+    if !redshift.is_finite() || redshift <= -1.0 {
+        return Err(format!(
+            "SALSA spectrum `redshift` ({redshift}) must be finite and > -1.0"
+        ));
+    }
+    let snapshot = lookup_usize(obj, &["snapshot", "snap"]).and_then(|s| u32::try_from(s).ok());
     let instrument =
         lookup_str(obj, &["instrument", "inst"]).unwrap_or_else(|| "idealized".to_string());
     let ray_index = lookup_usize(obj, &["ray_index", "index"]);
@@ -1558,13 +1668,23 @@ pub fn parse_temet_spectrum_json(raw: &str) -> Result<TemetSingleSpectrumPayload
         .and_then(value_as_f64);
 
     let mut lines: BTreeMap<String, TemetLineRawData> = BTreeMap::new();
+    let expected_len = wave_obs_a.len();
 
     // 1. Structured `lines` object (emitted by `scripts/tng_spectra_bridge.py --extract`)
     if let Some(Value::Object(lines_obj)) = obj.get("lines") {
         for (line_name, lv) in lines_obj {
             if let Some(lo) = lv.as_object() {
+                let tau = lo.get("tau").and_then(value_as_vec_f64);
+                if let Some(ref tau_vec) = tau {
+                    if tau_vec.len() != expected_len {
+                        return Err(format!(
+                            "SALSA spectrum `lines.{line_name}.tau` length ({}) does not match `wave`/`flux` length ({expected_len})",
+                            tau_vec.len()
+                        ));
+                    }
+                }
                 let entry = TemetLineRawData {
-                    tau: lo.get("tau").and_then(value_as_vec_f64),
+                    tau,
                     ew_obs_a: lo
                         .get("ew_obs_a")
                         .or_else(|| lo.get("ew_obs"))
@@ -1589,6 +1709,12 @@ pub fn parse_temet_spectrum_json(raw: &str) -> Result<TemetSingleSpectrumPayload
     for (k, v) in obj {
         if let Some(line_name) = k.strip_prefix("tau_") {
             if let Some(tau_vec) = value_as_vec_f64(v) {
+                if tau_vec.len() != expected_len {
+                    return Err(format!(
+                        "SALSA spectrum `{k}` length ({}) does not match `wave`/`flux` length ({expected_len})",
+                        tau_vec.len()
+                    ));
+                }
                 lines.entry(line_name.to_string()).or_default().tau = Some(tau_vec);
             }
         } else if let Some(line_name) = k.strip_prefix("EW_") {
@@ -1649,68 +1775,95 @@ fn compute_absorbed_flux_kinematics(velocity_kms: &[f64], tau: &[f64]) -> (f64, 
         return (0.0, 0.0);
     }
 
-    let mut weights = Vec::with_capacity(n);
+    let mut weights = vec![0.0_f64; n];
     let mut total = 0.0_f64;
     let mut v_sum = 0.0_f64;
+    let mut first_finite_v: Option<f64> = None;
+    let mut last_finite_v: Option<f64> = None;
     for i in 0..n {
+        let v_i = velocity_kms[i];
+        let t_i = tau[i];
+        if !v_i.is_finite() || !t_i.is_finite() {
+            continue;
+        }
         let dv = if i == 0 {
-            (velocity_kms[1] - velocity_kms[0]).abs()
+            (velocity_kms[1] - v_i).abs()
         } else if i == n - 1 {
-            (velocity_kms[n - 1] - velocity_kms[n - 2]).abs()
+            (v_i - velocity_kms[n - 2]).abs()
         } else {
             0.5 * (velocity_kms[i + 1] - velocity_kms[i - 1]).abs()
         };
-        let abs_flux = (1.0 - (-tau[i].max(0.0)).exp()).clamp(0.0, 1.0);
+        if !dv.is_finite() {
+            continue;
+        }
+        first_finite_v.get_or_insert(v_i);
+        last_finite_v = Some(v_i);
+        let abs_flux = (1.0 - (-t_i.max(0.0)).exp()).clamp(0.0, 1.0);
         let w = abs_flux * dv;
-        weights.push(w);
+        weights[i] = w;
         total += w;
-        v_sum += velocity_kms[i] * w;
+        v_sum += v_i * w;
     }
 
-    if total <= 1e-15 {
+    if !total.is_finite() || total <= 1e-15 {
         return (0.0, 0.0);
     }
     let v_cen = v_sum / total;
+    let v_cen = if v_cen.is_finite() { v_cen } else { 0.0 };
 
+    let fallback_v0 = first_finite_v.unwrap_or(0.0);
     let mut cum = 0.0_f64;
-    let mut v05 = velocity_kms[0];
-    let mut v95 = velocity_kms[n - 1];
+    let mut v05 = fallback_v0;
+    let mut v95 = last_finite_v.unwrap_or(fallback_v0);
     let mut found_05 = false;
+    let mut prev_v = fallback_v0;
     for i in 0..n {
+        let v_i = velocity_kms[i];
+        if !v_i.is_finite() {
+            continue;
+        }
         let prev = cum;
         cum += weights[i] / total;
         if !found_05 && cum >= 0.05 {
             let frac = if cum > prev { (0.05 - prev) / (cum - prev) } else { 0.0 };
-            let v_prev = if i > 0 { velocity_kms[i - 1] } else { velocity_kms[0] };
-            v05 = v_prev + frac * (velocity_kms[i] - v_prev);
+            v05 = prev_v + frac * (v_i - prev_v);
             found_05 = true;
         }
         if cum >= 0.95 {
             let frac = if cum > prev { (0.95 - prev) / (cum - prev) } else { 0.0 };
-            let v_prev = if i > 0 { velocity_kms[i - 1] } else { velocity_kms[0] };
-            v95 = v_prev + frac * (velocity_kms[i] - v_prev);
+            v95 = prev_v + frac * (v_i - prev_v);
             break;
         }
+        prev_v = v_i;
     }
 
-    (v_cen, (v95 - v05).abs())
+    let dv90 = (v95 - v05).abs();
+    (v_cen, if dv90.is_finite() { dv90 } else { 0.0 })
 }
 
 /// Integrate apparent optical depth column density $\log_{10}(N_{\rm AOD} / \mathrm{cm}^{-2})$
 /// via Savage & Sembach (1991) when `N_{line}` is absent from older SALSA files.
 fn compute_aod_log10_n(velocity_kms: &[f64], tau: &[f64], lambda0_a: f64, f_osc: f64) -> f64 {
     let n = velocity_kms.len().min(tau.len());
-    if n < 2 || lambda0_a <= 0.0 || f_osc <= 0.0 {
+    if n < 2 || !lambda0_a.is_finite() || lambda0_a <= 0.0 || !f_osc.is_finite() || f_osc <= 0.0 {
         return 0.0;
     }
     let mut integral = 0.0_f64;
     for i in 0..(n - 1) {
-        let dv = (velocity_kms[i + 1] - velocity_kms[i]).abs();
-        let t_avg = 0.5 * (tau[i].max(0.0) + tau[i + 1].max(0.0));
-        integral += t_avg * dv;
+        let (v0, v1) = (velocity_kms[i], velocity_kms[i + 1]);
+        let (t0, t1) = (tau[i], tau[i + 1]);
+        if !v0.is_finite() || !v1.is_finite() || !t0.is_finite() || !t1.is_finite() {
+            continue;
+        }
+        let dv = (v1 - v0).abs();
+        let t_avg = 0.5 * (t0.max(0.0) + t1.max(0.0));
+        let term = t_avg * dv;
+        if term.is_finite() {
+            integral += term;
+        }
     }
     let col_cm2 = (AOD_CONST / (f_osc * lambda0_a)) * integral;
-    if col_cm2 > 1.0 {
+    if col_cm2.is_finite() && col_cm2 > 1.0 {
         col_cm2.log10()
     } else {
         0.0
@@ -1725,10 +1878,18 @@ fn compute_rest_ew_from_flux(wave_obs_a: &[f64], flux: &[f64], redshift: f64) ->
     }
     let mut ew_obs = 0.0_f64;
     for i in 0..(n - 1) {
-        let dw = (wave_obs_a[i + 1] - wave_obs_a[i]).abs();
-        let a0 = (1.0 - flux[i]).clamp(0.0, 1.0);
-        let a1 = (1.0 - flux[i + 1]).clamp(0.0, 1.0);
-        ew_obs += 0.5 * (a0 + a1) * dw;
+        let (w0, w1) = (wave_obs_a[i], wave_obs_a[i + 1]);
+        let (f0, f1) = (flux[i], flux[i + 1]);
+        if !w0.is_finite() || !w1.is_finite() || !f0.is_finite() || !f1.is_finite() {
+            continue;
+        }
+        let dw = (w1 - w0).abs();
+        let a0 = (1.0 - f0).clamp(0.0, 1.0);
+        let a1 = (1.0 - f1).clamp(0.0, 1.0);
+        let term = 0.5 * (a0 + a1) * dw;
+        if term.is_finite() {
+            ew_obs += term;
+        }
     }
     obs_ew_to_rest_ew_angstrom(ew_obs, redshift)
 }
@@ -1738,6 +1899,13 @@ fn compute_rest_ew_from_flux(wave_obs_a: &[f64], flux: &[f64], redshift: f64) ->
 /// 16-ion set).
 pub fn temet_payload_to_ion_spectra(payload: &TemetSingleSpectrumPayload) -> Vec<TemetConvertedLine> {
     let z = payload.redshift;
+    if payload.wave_obs_a.is_empty()
+        || payload.wave_obs_a.len() != payload.flux.len()
+        || !z.is_finite()
+        || z <= -1.0
+    {
+        return Vec::new();
+    }
     let mut out = Vec::with_capacity(payload.lines.len());
 
     for (line_name, raw) in &payload.lines {
@@ -1756,7 +1924,13 @@ pub fn temet_payload_to_ion_spectra(payload: &TemetSingleSpectrumPayload) -> Vec
             _ => payload
                 .flux
                 .iter()
-                .map(|&f| -(f.clamp(1e-6, 1.0)).ln())
+                .map(|&f| {
+                    if f.is_finite() {
+                        -(f.clamp(1e-6, 1.0)).ln()
+                    } else {
+                        0.0
+                    }
+                })
                 .collect(),
         };
         let flux_true: Vec<f64> = tau.iter().map(|&t| (-t.max(0.0)).exp()).collect();
@@ -2515,5 +2689,168 @@ mod tests {
         assert_eq!(uniform_fullbox_ray_index(3, 5, 0, 4), 5);
         assert_eq!(uniform_fullbox_ray_index(0, 0, 0, 1), 0);
         assert_eq!(uniform_fullbox_ray_index(0, 0, 0, 0), 0);
+        // Extreme indices must saturate instead of panicking in debug builds
+        let _ = uniform_fullbox_ray_index(usize::MAX, usize::MAX, usize::MAX - 1, 2);
+    }
+
+    #[test]
+    fn test_parse_salsa_filename_rejects_malformed_negative_z_and_traversal() {
+        for bad in [
+            "abs_spectra_TNG50-1_z-0.5_n1000d2-fullbox_DESI_MgII.hdf5",
+            "abs_spectra__z0.7_n1000d2-fullbox_DESI_MgII.hdf5",
+            "abs_spectra_.._z0.7_n1000d2-fullbox_DESI_MgII.hdf5",
+            "integral_TNG50-1_z-1.0_n1000d2-fullbox_dm.hdf5",
+            "integral_.._z0.7_n1000d2-fullbox_dm.hdf5",
+            "abs_spectra_TNG50-1_z0.7_n1000d2-fullbox_DESI_MgII.",
+        ] {
+            assert!(
+                parse_salsa_filename(bad).is_none(),
+                "expected None for malformed filename {bad:?}"
+            );
+        }
+        let win = parse_salsa_filename(
+            "dir\\sub\\abs_spectra_TNG50-1_z0.7_n1000d2-fullbox_DESI_MgII.hdf5",
+        )
+        .unwrap();
+        assert_eq!(win.sim, "TNG50-1");
+        assert_eq!(win.ion, "MgII");
+    }
+
+    #[test]
+    fn test_unit_conversions_and_grid_matcher_guard_non_finite_and_invalid_z() {
+        assert_eq!(obs_wave_to_velocity_kms(f64::NAN, 1215.67, 0.5), 0.0);
+        assert_eq!(obs_wave_to_velocity_kms(1215.67, 1215.67, -1.0), 0.0);
+        assert_eq!(obs_wave_to_velocity_kms(1215.67, 1e-320, 0.0), 0.0);
+        let grid = obs_wave_grid_to_velocity_kms(&[f64::NAN, 1215.67, f64::INFINITY], 1215.67, 0.0);
+        assert!(grid.iter().all(|v| v.is_finite()));
+        assert_eq!(obs_wave_grid_to_velocity_kms(&[1215.67], 1e-320, 0.0), vec![0.0]);
+
+        assert_eq!(obs_ew_to_rest_ew_angstrom(1.0, -1.0), 0.0);
+        assert_eq!(obs_ew_to_rest_ew_angstrom(1.0, -2.0), 0.0);
+        assert_eq!(obs_ew_to_rest_ew_angstrom(f64::INFINITY, 0.5), 0.0);
+
+        assert_eq!(ckpc_h_to_physical_kpc(10.0, -1.0, 0.7), 0.0);
+        assert_eq!(ckpc_h_to_physical_kpc(10.0, 0.5, 0.0), 0.0);
+        assert_eq!(ckpc_h_to_physical_kpc(f64::NAN, 0.5, 0.7), 0.0);
+        assert_eq!(physical_kpc_to_ckpc_h(10.0, -1.0, 0.7), 0.0);
+        assert_eq!(physical_kpc_to_ckpc_h(10.0, 0.5, -0.7), 0.0);
+        assert_eq!(physical_kpc_to_ckpc_h(f64::INFINITY, 0.5, 0.7), 0.0);
+        assert_eq!(physical_kpc_to_ckpc_h(1e308, 1.0, 1.0), f64::MAX);
+        assert_eq!(physical_kpc_to_ckpc_h(-1e308, 1.0, 1.0), f64::MIN);
+
+        assert!(periodic_min_image(f64::INFINITY, 100.0).is_infinite());
+        assert_eq!(periodic_min_image(f64::MAX, f64::MAX), 0.0);
+        let p_pos = periodic_min_image(0.75 * f64::MAX, f64::MAX);
+        assert!(p_pos.is_finite() && (p_pos + 0.25 * f64::MAX).abs() <= 1e-15 * f64::MAX);
+        let p_neg = periodic_min_image(-0.75 * f64::MAX, f64::MAX);
+        assert!(p_neg.is_finite() && (p_neg - 0.25 * f64::MAX).abs() <= 1e-15 * f64::MAX);
+        assert_eq!(periodic_min_image(-1e-20, 100.0), 0.0);
+        assert_eq!(periodic_min_image(0.0, f64::from_bits(1)), 0.0);
+        assert_eq!(uniform_fullbox_ray_pos(0, 0, 0, 35_000.0, false), [0.0, 0.0, 0.0]);
+        assert_eq!(uniform_fullbox_ray_pos(1, 2, 10, f64::NAN, true), [0.0, 0.0, 0.0]);
+
+        // Bad inputs to match_uniform_fullbox_rays return empty vec without panic
+        assert!(match_uniform_fullbox_rays([f64::NAN, 0.0, 0.0], 35_000.0, 0.5, 0.6774, 100.0, 16, 4, false, 10).is_empty());
+        assert!(match_uniform_fullbox_rays([0.0, 0.0, 0.0], 35_000.0, -1.0, 0.6774, 100.0, 16, 4, false, 10).is_empty());
+        assert!(match_uniform_fullbox_rays([0.0, 0.0, 0.0], 35_000.0, 0.5, 0.0, 100.0, 16, 4, false, 10).is_empty());
+        assert!(match_uniform_fullbox_rays([0.0, 0.0, 0.0], f64::from_bits(1), 0.5, 0.6774, 100.0, 16, 4, false, 10).is_empty());
+        assert!(match_uniform_fullbox_rays([0.0, 0.0, 0.0], 35_000.0, 0.5, 0.6774, 100.0, usize::MAX, 4, false, 10).is_empty());
+        // Huge max_b_kpc avoids squaring overflow and conversion overflow (full-scan matches all 64)
+        let all = match_uniform_fullbox_rays([0.0, 0.0, 0.0], 1000.0, 0.0, 1.0, 1e200, 4, 1, false, 100);
+        assert_eq!(all.len(), 16);
+        assert!(all.iter().all(|m| m.b_kpc.is_finite() && m.azimuth_deg < 360.0));
+        let all_overflow = match_uniform_fullbox_rays([0.0, 0.0, 0.0], 1000.0, 1.0, 1.0, 1e308, 8, 1, false, 100);
+        assert_eq!(all_overflow.len(), 64);
+        assert!(all_overflow.iter().all(|m| m.b_kpc.is_finite() && m.azimuth_deg < 360.0));
+    }
+
+    #[test]
+    fn test_parse_and_convert_rejects_mismatched_tau_bad_z_and_handles_nan_direct_payload() {
+        // Empty wave/flux and length mismatch
+        assert!(parse_temet_spectrum_json(r#"{"wave":[],"flux":[]}"#).is_err());
+        assert!(parse_temet_spectrum_json(r#"{"wave":[1.0,2.0],"flux":[1.0]}"#).is_err());
+
+        // Unphysical redshift <= -1.0
+        for bad_z in [-1.0, -2.5] {
+            let s = serde_json::json!({"redshift": bad_z, "wave": [1215.0, 1216.0], "flux": [1.0, 1.0]}).to_string();
+            assert!(parse_temet_spectrum_json(&s).is_err(), "expected Err for z={bad_z}");
+        }
+
+        // Mismatched flat tau_* and structured lines.*.tau
+        let bad_flat = serde_json::json!({
+            "redshift": 0.5,
+            "wave": [1500.0, 1501.0, 1502.0],
+            "flux": [1.0, 0.8, 1.0],
+            "tau_MgII_2796": [0.0, 0.2]
+        }).to_string();
+        assert!(parse_temet_spectrum_json(&bad_flat).is_err());
+
+        let bad_struct = serde_json::json!({
+            "redshift": 0.5,
+            "wave": [1500.0, 1501.0, 1502.0],
+            "flux": [1.0, 0.8, 1.0],
+            "lines": {"MgII_2796": {"tau": [0.0]}}
+        }).to_string();
+        assert!(parse_temet_spectrum_json(&bad_struct).is_err());
+
+        // Nested single-element array and oversized snapshot (> u32::MAX)
+        let nested = serde_json::json!({
+            "redshift": 0.1,
+            "snapshot": 5_000_000_000_u64,
+            "ray_index": [[[[42]]]],
+            "wave": [1215.0, 1216.0],
+            "flux": [1.0, 0.9]
+        }).to_string();
+        let parsed = parse_temet_spectrum_json(&nested).unwrap();
+        assert_eq!(parsed.ray_index, Some(42));
+        assert_eq!(parsed.snapshot, None);
+
+        // Directly constructed payloads with mismatched shape / bad redshift / NaN & Inf values
+        let mut lines = BTreeMap::new();
+        lines.insert("HI_1215".to_string(), TemetLineRawData { tau: None, ew_obs_a: None, n_cm2: None, v90_kms: None });
+        let mismatch_payload = TemetSingleSpectrumPayload {
+            sim_name: "test".into(),
+            redshift: 0.0,
+            snapshot: None,
+            instrument: "idealized".into(),
+            ray_index: None,
+            count: None,
+            wave_obs_a: vec![1215.0, 1216.0],
+            flux: vec![1.0],
+            lines: lines.clone(),
+            ray_pos_ckpc_h: None,
+            ray_dir: None,
+            ray_total_dl_ckpc_h: None,
+        };
+        assert!(temet_payload_to_ion_spectra(&mismatch_payload).is_empty());
+
+        let mut bad_z_payload = mismatch_payload.clone();
+        bad_z_payload.flux = vec![1.0, 0.5];
+        bad_z_payload.redshift = -1.0;
+        assert!(temet_payload_to_ion_spectra(&bad_z_payload).is_empty());
+
+        let nan_payload = TemetSingleSpectrumPayload {
+            sim_name: "test".into(),
+            redshift: 0.2,
+            snapshot: None,
+            instrument: "idealized".into(),
+            ray_index: None,
+            count: None,
+            wave_obs_a: vec![f64::NAN, 1458.0, 1459.0, f64::INFINITY],
+            flux: vec![f64::NAN, 0.5, 0.8, f64::INFINITY],
+            lines,
+            ray_pos_ckpc_h: None,
+            ray_dir: None,
+            ray_total_dl_ckpc_h: None,
+        };
+        let converted = temet_payload_to_ion_spectra(&nan_payload);
+        assert_eq!(converted.len(), 1);
+        let c = &converted[0];
+        assert!(c.velocity_kms.iter().all(|v| v.is_finite()));
+        assert!(c.tau.iter().all(|v| v.is_finite()));
+        assert!(c.ew_rest_a.is_finite());
+        assert!(c.log10_n_cm2.is_finite());
+        assert!(c.dv90_kms.is_finite());
+        assert!(c.v_centroid_kms.is_finite());
     }
 }
