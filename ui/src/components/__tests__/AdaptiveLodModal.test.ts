@@ -429,7 +429,7 @@ describe('AdaptiveLodModal behavioral DOM tests (happy-dom)', () => {
           domain_half_size_kpc: 160,
           min_val: -6,
           max_val: -1,
-          values: new Array(16).fill(-3),
+          values: Array.from({ length: 16 }, () => -3),
           bricks: [
             null,
             { node_id: 1, depth: Number.NaN, u0: 0, v0: 0, u1: 0.5, v1: 0.5, empty: false, gradient_score: 1, is_hotspot: false },
