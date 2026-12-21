@@ -390,7 +390,10 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unsupported encoding '{}'. Supported: f32, u8, json", req.encoding)
+                "error": format!(
+                    "Unsupported encoding '{}'. Supported: f32, u8, json",
+                    crate::api_helpers::truncate_error_value(&req.encoding, 64)
+                )
             })),
         )
             .into_response();
@@ -418,7 +421,10 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)")
+                "error": format!(
+                    "Unsupported deposition '{}' (fast, exact_cubic, exact_wendland)",
+                    crate::api_helpers::truncate_error_value(dep_name, 64)
+                )
             })),
         )
             .into_response();
@@ -936,7 +942,10 @@ pub(crate) async fn volume_compare_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unsupported encoding '{}'. Supported: json, u8, f32", req.encoding)
+                "error": format!(
+                    "Unsupported encoding '{}'. Supported: json, u8, f32",
+                    crate::api_helpers::truncate_error_value(&req.encoding, 64)
+                )
             })),
         )
             .into_response();
@@ -1301,7 +1310,10 @@ async fn execute_multilevel_volume_request(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unsupported encoding '{}'. Supported: u8, raymarch, rgba8, json", req.encoding)
+                "error": format!(
+                    "Unsupported encoding '{}'. Supported: u8, raymarch, rgba8, json",
+                    crate::api_helpers::truncate_error_value(&req.encoding, 64)
+                )
             })),
         )
             .into_response();

@@ -427,6 +427,21 @@ impl BackendsState {
         }
     }
 
+    #[doc(hidden)]
+    pub fn seed_offline_probe_cache(&self, envs: &crate::envs::EnvsManager) {
+        let mut status = fallback_status("python3", String::new());
+        status.probe_error = None;
+        if let Ok(mut guard) = self.probe_cache.write() {
+            guard.epoch = guard.epoch.wrapping_add(1);
+            guard.entry = Some(BackendsProbeCacheEntry {
+                captured_at: Instant::now(),
+                env_gen: envs.generation(),
+                envs_snapshot: envs.installed_envs(),
+                response: status,
+            });
+        }
+    }
+
     pub fn snapshot_modes(&self) -> BTreeMap<String, BackendExecutionMode> {
         self.modes
             .read()
@@ -668,6 +683,21 @@ fn apply_modes_overlay(
     }
     response.modes = modes.clone();
     response
+}
+
+fn describe_io_error(err: &std::io::Error) -> &'static str {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "executable or file not found",
+        std::io::ErrorKind::PermissionDenied => "permission denied",
+        std::io::ErrorKind::TimedOut => "operation timed out",
+        std::io::ErrorKind::Interrupted => "operation interrupted",
+        std::io::ErrorKind::BrokenPipe => "broken pipe",
+        std::io::ErrorKind::UnexpectedEof => "unexpected end of output",
+        std::io::ErrorKind::InvalidInput => "invalid input",
+        std::io::ErrorKind::InvalidData => "invalid data",
+        std::io::ErrorKind::OutOfMemory => "out of memory",
+        _ => "I/O operation failed",
+    }
 }
 
 fn sanitize_executable_label(raw: &str) -> String {
@@ -1060,15 +1090,24 @@ pub(crate) async fn run_probe_uncached(
             (
                 fallback_status(
                     &py_label,
-                    format!("Failed to launch Python interpreter ({py_label}): {err}"),
+                    format!(
+                        "Failed to launch Python interpreter ({py_label}): {}",
+                        describe_io_error(&err)
+                    ),
                 ),
                 false,
             )
         }
-        Err(BoundedCommandError::Io(err)) => (
-            fallback_status(&py_bin, format!("Backend probe I/O error: {err}")),
-            false,
-        ),
+        Err(BoundedCommandError::Io(err)) => {
+            let py_label = sanitize_executable_label(&py_bin);
+            (
+                fallback_status(
+                    &py_label,
+                    format!("Backend probe I/O error: {}", describe_io_error(&err)),
+                ),
+                false,
+            )
+        }
     }
 }
 
@@ -2019,5 +2058,29 @@ mod tests {
             .unwrap()
             .to_string();
         assert_ne!(etag1, etag2, "ETag must change after mode mutation");
+    }
+
+    #[test]
+    fn describe_io_error_strips_raw_os_error_details() {
+        let not_found = std::io::Error::from_raw_os_error(libc_enoent());
+        let msg = describe_io_error(&not_found);
+        assert!(!msg.contains("os error"));
+        assert!(!msg.contains('/'));
+
+        let perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "/secret/path (os error 13)");
+        let perm_msg = describe_io_error(&perm);
+        assert_eq!(perm_msg, "permission denied");
+        assert!(!perm_msg.contains("/secret"));
+        assert!(!perm_msg.contains("os error"));
+    }
+
+    #[cfg(unix)]
+    fn libc_enoent() -> i32 {
+        2
+    }
+
+    #[cfg(not(unix))]
+    fn libc_enoent() -> i32 {
+        2
     }
 }

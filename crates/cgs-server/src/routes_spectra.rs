@@ -124,7 +124,8 @@ pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, B
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
                         "error": format!(
-                            "Unknown hi_model '{s}'. Supported values: snapshot, cloudy, eeos"
+                            "Unknown hi_model '{}'. Supported values: snapshot, cloudy, eeos",
+                            crate::api_helpers::truncate_error_value(s, 64)
                         ),
                     })),
                 )

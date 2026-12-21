@@ -504,9 +504,12 @@ async fn oversize_and_invalid_query_or_path_params_return_clean_4xx_without_leak
         ("volume", Method::GET, "/api/volume?field=%ff".into(), None),
         ("volume", Method::GET, format!("/api/volume?field={big}"), None),
         ("volume", Method::GET, format!("/api/volume?model={big}"), None),
+        ("volume", Method::GET, format!("/api/volume?encoding={big}"), None),
+        ("volume", Method::GET, format!("/api/volume?deposition={big}"), None),
         ("volume", Method::GET, "/api/volume/multilevel?resolution=-1".into(), None),
         ("volume", Method::GET, "/api/volume/multilevel?cx=-inf".into(), None),
         ("volume", Method::GET, format!("/api/volume/multilevel?field={big}"), None),
+        ("volume", Method::GET, format!("/api/volume/multilevel?encoding={big}"), None),
         ("volume", Method::GET, "/api/local-viz/manifest_v2.json?box_size=NaN".into(), None),
         ("volume", Method::GET, "/api/local-viz/manifest_v2.json?n=0".into(), None),
         ("volume", Method::GET, "/api/local-viz/manifest_v2.json?n=abc".into(), None),
@@ -583,11 +586,13 @@ async fn oversize_and_invalid_query_or_path_params_return_clean_4xx_without_leak
         let (status, err) = send_expect_json_error(&app, req, tmp.path(), &ctx).await;
         if !status.is_client_error() {
             failures.push(format!("{ctx}: expected 4xx, got {status} (err={err})"));
-        } else if err.len() > 1024 {
+        } else if err.len() > 512 {
             failures.push(format!(
                 "{ctx}: error message unexpectedly echoed oversize payload ({} bytes)",
                 err.len()
             ));
+        } else if err.chars().any(char::is_control) {
+            failures.push(format!("{ctx}: error message contained unstripped control chars: {err:?}"));
         }
     }
     // Backends mode endpoint with oversize toolkit/mode values: must never reflect unbounded input.
@@ -702,42 +707,61 @@ async fn oversize_and_invalid_query_or_path_params_return_clean_4xx_without_leak
         ));
     }
 
-    // Oversize field names on volume POST endpoints must also be truncated in error responses.
-    for (uri, payload) in [
-        ("/api/volume/compare", serde_json::json!({ "field_a": big })),
-        ("/api/volume/compare", serde_json::json!({ "field_a": "nH", "field_b": big })),
-        ("/api/local-viz/superres", serde_json::json!({ "field": big })),
-        ("/api/local-viz/clipmap", serde_json::json!({ "field": big })),
+    // Oversize + control-char field/encoding/deposition/model inputs on volume and hosted POST endpoints
+    // must be truncated and stripped of control characters in error responses.
+    let big_ctrl = format!("prefix\n\x00\x1b{}", "x".repeat(OVERSIZE_LEN));
+    for (group, uri, payload) in [
+        ("volume", "/api/volume", serde_json::json!({ "encoding": big_ctrl })),
+        ("volume", "/api/volume", serde_json::json!({ "deposition": big_ctrl })),
+        ("volume", "/api/volume/voxelize", serde_json::json!({ "encoding": big_ctrl })),
+        ("volume", "/api/volume/voxelize", serde_json::json!({ "deposition": big_ctrl })),
+        ("volume", "/api/volume/compare", serde_json::json!({ "field_a": big_ctrl })),
+        ("volume", "/api/volume/compare", serde_json::json!({ "field_a": "nH", "field_b": big_ctrl })),
+        ("volume", "/api/volume/compare", serde_json::json!({ "field_a": "nH", "encoding": big_ctrl })),
+        ("volume", "/api/volume/multilevel", serde_json::json!({ "encoding": big_ctrl })),
+        ("volume", "/api/local-viz/superres", serde_json::json!({ "field": big_ctrl })),
+        ("volume", "/api/local-viz/clipmap", serde_json::json!({ "field": big_ctrl })),
+        ("hosted", "/api/hosted/raycast", serde_json::json!({ "object_id": "cgm-488530", "model": big_ctrl })),
+        ("hosted", "/api/hosted/raycast", serde_json::json!({ "object_id": "cgm-488530", "hi_model": big_ctrl })),
     ] {
-        let req_vol = Request::builder()
+        let req_post = Request::builder()
             .method(Method::POST)
             .uri(uri)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(payload.to_string()))
             .unwrap();
-        let (st_vol, err_vol) = send_expect_json_error(
-            &app,
-            req_vol,
-            tmp.path(),
-            &format!("[volume] POST {uri} (oversize field)"),
-        )
-        .await;
-        if !st_vol.is_client_error() || err_vol.len() > 1024 {
+        let ctx_post = format!("[{group}] POST {uri} (oversize/ctrl input)");
+        let (st_post, err_post) = send_expect_json_error(&app, req_post, tmp.path(), &ctx_post).await;
+        if !st_post.is_client_error() || err_post.len() > 512 || err_post.chars().any(char::is_control) {
             failures.push(format!(
-                "[volume] POST {uri} (oversize field): status={st_vol}, err_len={}",
-                err_vol.len()
+                "{ctx_post}: status={st_post}, err_len={}, has_ctrl={}",
+                err_post.len(),
+                err_post.chars().any(char::is_control)
             ));
         }
     }
 
+    // Seed the backends probe cache on an isolated AppState so `/api/backends/status?refresh=%ff`
+    // and `/api/backends/install` run 100% deterministically offline without spawning host Python.
+    let seeded_tmp = TempDirGuard::new("backends-seeded");
+    let seeded_cache = seeded_tmp.path().join("cache");
+    std::fs::create_dir_all(&seeded_cache).expect("create seeded cache dir");
+    let seeded_state = AppState::new(seeded_tmp.path().join("no-ui"), &seeded_cache)
+        .without_http_rate_limit()
+        .with_terminal_enabled(true);
+    seeded_state.notebook.set_bind_addr("127.0.0.1:8791");
+    seeded_state.seed_offline_backends_probe_cache();
+    let seeded_app = build_router(seeded_state);
+
     // Invalid UTF-8 query param on `/api/backends/status`: `serde_urlencoded` may either
-    // reject with 400 JSON or lossily decode to a falsy `refresh` value (200 JSON) — never 5xx.
+    // reject with 400 JSON or lossily decode to a falsy `refresh` value (200 JSON from cache)
+    // — never 5xx, never spawning host Python, and never leaking internal details.
     let bad_backends_q = Request::builder()
         .method(Method::GET)
         .uri("/api/backends/status?refresh=%ff")
         .body(Body::empty())
         .unwrap();
-    let backends_resp = app.clone().oneshot(bad_backends_q).await.unwrap();
+    let backends_resp = seeded_app.clone().oneshot(bad_backends_q).await.unwrap();
     let backends_status = backends_resp.status();
     let backends_ct = backends_resp
         .headers()
@@ -753,6 +777,55 @@ async fn oversize_and_invalid_query_or_path_params_return_clean_4xx_without_leak
         !backends_status.is_server_error(),
         "/api/backends/status?refresh=%ff returned 5xx: {backends_status}"
     );
+    let backends_bytes = backends_resp.into_body().collect().await.unwrap().to_bytes();
+    let backends_json: serde_json::Value = serde_json::from_slice(&backends_bytes).unwrap_or_else(|e| {
+        panic!(
+            "expected valid JSON body for /api/backends/status?refresh=%ff (status={backends_status}): {e}"
+        )
+    });
+    if backends_status.is_success() {
+        assert_eq!(backends_json.get("ok").and_then(|v| v.as_bool()), Some(true));
+        if let Some(pe) = backends_json.get("probe_error").and_then(|v| v.as_str()) {
+            assert_no_internal_leaks(pe, seeded_tmp.path(), "/api/backends/status?refresh=%ff probe_error");
+        }
+        if let Some(pw) = backends_json.get("probe_warning").and_then(|v| v.as_str()) {
+            assert_no_internal_leaks(pw, seeded_tmp.path(), "/api/backends/status?refresh=%ff probe_warning");
+        }
+        if let Some(py) = backends_json.get("python_executable").and_then(|v| v.as_str()) {
+            assert_no_internal_leaks(py, seeded_tmp.path(), "/api/backends/status?refresh=%ff python_executable");
+        }
+    } else {
+        let err_msg = backends_json
+            .get("error")
+            .and_then(|v| v.as_str())
+            .expect("error string on non-2xx /api/backends/status?refresh=%ff");
+        assert_no_internal_leaks(err_msg, seeded_tmp.path(), "/api/backends/status?refresh=%ff error");
+    }
+
+    // Oversize + control-char backend id on `POST /api/backends/install` -> 404 truncated JSON error.
+    let req_install = Request::builder()
+        .method(Method::POST)
+        .uri("/api/backends/install")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(serde_json::json!({ "id": big_ctrl }).to_string()))
+        .unwrap();
+    let (st_inst, err_inst) = send_expect_json_error(
+        &seeded_app,
+        req_install,
+        seeded_tmp.path(),
+        "[backends] POST /api/backends/install (oversize/ctrl id)",
+    )
+    .await;
+    if st_inst != StatusCode::NOT_FOUND
+        || err_inst.len() > 512
+        || err_inst.chars().any(char::is_control)
+    {
+        failures.push(format!(
+            "[backends] POST /api/backends/install (oversize/ctrl id): status={st_inst}, err_len={}, has_ctrl={}",
+            err_inst.len(),
+            err_inst.chars().any(char::is_control)
+        ));
+    }
     assert!(
         failures.is_empty(),
         "Query/path hygiene failures ({}):\n  {}",

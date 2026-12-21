@@ -1621,5 +1621,19 @@ pub mod toolkit_guard {
             assert!(name_the_field("bad 'a' value", &s).is_none());
             assert!(name_the_field("invalid", &sent(json!({"a": 1, "b": 2}))).is_none());
         }
+
+        #[test]
+        fn truncate_error_value_handles_utf8_boundaries_and_control_chars() {
+            use crate::api_helpers::truncate_error_value;
+            assert_eq!(truncate_error_value("short", 16), "short");
+            assert_eq!(truncate_error_value("abcdef", 6), "abcdef");
+            assert_eq!(truncate_error_value("abcdefg", 6), "abcdef...");
+            assert_eq!(truncate_error_value("αβγδεζη", 4), "αβγδ...");
+            assert_eq!(truncate_error_value("αβγδ", 4), "αβγδ");
+            assert_eq!(truncate_error_value("ab\x00c\nd\te\x1bf", 6), "abcdef");
+            assert_eq!(truncate_error_value("ab\x00c\nd\te\x1bfg", 6), "abcdef...");
+            assert_eq!(truncate_error_value("\x00\n\r", 0), "");
+            assert_eq!(truncate_error_value("x", 0), "...");
+        }
     }
 }
