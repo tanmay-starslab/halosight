@@ -37,6 +37,7 @@ import argparse
 import array
 import base64
 import collections
+import contextlib
 import hashlib
 import html
 import http.client
@@ -134,11 +135,16 @@ except ImportError:
                 raise RuntimeError("CGSBIN01 decoder requires scripts/_cgs_http_common.py")
 
             def _is_retryable_request(method: str, headers: Any = None) -> bool:
-                if method.upper() in _IDEMPOTENT_HTTP_METHODS:
+                if not isinstance(method, str):
+                    return False
+                verb = method.strip().upper()
+                if not verb:
+                    return False
+                if verb in _IDEMPOTENT_HTTP_METHODS:
                     return True
                 if headers:
                     for k, v in headers.items():
-                        if k.lower() == "idempotency-key" and str(v).strip():
+                        if isinstance(k, str) and k.lower() == "idempotency-key" and isinstance(v, str) and v.strip():
                             return True
                 return False
 
@@ -158,14 +164,19 @@ except ImportError:
                 return task_id
 
             def _validate_no_crlf(value: str, field_name: str = "value") -> str:
-                if "\r" in value or "\n" in value:
+                if not isinstance(value, str):
+                    raise ValueError(f"Invalid {field_name}: expected a string")
+                if "\r" in value or "\n" in value or "\x00" in value:
                     raise ValueError(f"Invalid {field_name}: CR/LF characters are not allowed")
                 return value
 
             def _validate_timeout(value: float, name: str = "timeout") -> float:
                 if isinstance(value, bool):
                     raise ValueError(f"{name} must be a finite positive number, got {value!r}")
-                val = float(value)
+                try:
+                    val = float(value)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"{name} must be a finite positive number, got {value!r}") from exc
                 if not math.isfinite(val) or val <= 0.0:
                     raise ValueError(f"{name} must be a finite positive number, got {value!r}")
                 return val
@@ -176,21 +187,45 @@ except ImportError:
             ) -> ssl.SSLContext | None:
                 if ssl_context is not None:
                     return ssl_context
-                bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
+                raw_bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
+                if raw_bundle is None:
+                    return None
+                bundle = os.fspath(raw_bundle)
+                if isinstance(bundle, str):
+                    if "\x00" in bundle:
+                        raise ValueError("Invalid CA bundle path: NUL byte is not allowed")
+                    if ca_bundle is None:
+                        bundle = bundle.strip()
                 if bundle:
-                    return ssl.create_default_context(cafile=os.fspath(bundle))
+                    return ssl.create_default_context(cafile=bundle)
                 return None
 
             def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
                 return json.dumps(obj, allow_nan=False, **kwargs)
 
-            def validate_base_url(raw_url: str) -> str:
+            def validate_base_url(raw_url: str, *, allow_query: bool = True) -> str:
+                if not isinstance(raw_url, str):
+                    raise ValueError(f"Invalid CGS_URL {raw_url!r}: expected a string")
+                if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+                    raise ValueError("Invalid CGS_URL: control characters are not allowed")
                 cleaned = raw_url.strip()
                 parsed = urllib.parse.urlsplit(cleaned)
                 if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
                     raise ValueError(
                         f"Invalid CGS_URL '{raw_url}': only http:// and https:// URLs with a host are allowed"
                     )
+                if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+                    raise ValueError("Invalid CGS_URL: embedded credentials (userinfo) are not allowed")
+                if "\\" in parsed.netloc:
+                    raise ValueError("Invalid CGS_URL: backslash is not allowed in host authority")
+                if parsed.fragment or (not allow_query and parsed.query):
+                    raise ValueError("Invalid CGS_URL: query strings and fragments are not allowed")
+                try:
+                    port = parsed.port
+                except ValueError as exc:
+                    raise ValueError(f"Invalid port in CGS_URL '{raw_url}': {exc}") from exc
+                if port is not None and not (1 <= port <= 65535):
+                    raise ValueError(f"Invalid port {port} in CGS_URL '{raw_url}': must be in 1..=65535")
                 return cleaned.rstrip("/")
 
 CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
@@ -250,6 +285,60 @@ TOOLKIT_STATUS_SUBPATH: dict[str, str] = {
 }
 
 
+_MAX_ERROR_BODY_PREVIEW = 2048
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {"token", "auth", "auth_token", "live_token", "api_key", "apikey", "key", "secret", "password", "ticket"}
+)
+_SENSITIVE_HEADER_KEYS = frozenset({"authorization", "x-tng-api-key", "x-api-key", "api-key", "cookie"})
+_SECRET_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)[^\s\"',;]+|(\bhf_[A-Za-z0-9]{8,})")
+_URL_IN_TEXT_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>]+")
+
+
+def _reject_non_finite_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _redact_url(url: str) -> str:
+    """Strip userinfo and redact sensitive query parameters from a URL for safe error/log display."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = "***@" + netloc.rsplit("@", 1)[1]
+    query = parsed.query
+    if query:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        redacted_pairs = [
+            (k, "***" if k.lower() in _SENSITIVE_QUERY_KEYS else v) for k, v in pairs
+        ]
+        query = urllib.parse.urlencode(redacted_pairs)
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, ""))
+
+
+def _redact_path_query(path: str) -> str:
+    """Redact sensitive query parameters from a request path before embedding in error messages."""
+    if "?" not in path:
+        return path
+    base, query = path.split("?", 1)
+    pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+    redacted_pairs = [
+        (k, "***" if k.lower() in _SENSITIVE_QUERY_KEYS else v) for k, v in pairs
+    ]
+    return f"{base}?{urllib.parse.urlencode(redacted_pairs)}"
+
+
+def _redact_secrets(text: str, *, extra_secrets: Iterable[str | None] = ()) -> str:
+    """Redact known bearer/API tokens and sensitive URL parameters from error or log strings."""
+    out = _URL_IN_TEXT_RE.sub(lambda m: _redact_url(m.group(0)), text)
+    out = _SECRET_TOKEN_RE.sub(lambda m: f"{m.group(1)}***" if m.group(1) else "hf_***", out)
+    for secret in extra_secrets:
+        if isinstance(secret, str) and secret:
+            out = out.replace(secret, "***")
+    return out
+
+
 class LiveRpcError(RuntimeError):
     """Raised when the `/ws/live` JSON-RPC 2.0 server returns an error object."""
 
@@ -298,7 +387,7 @@ class CgsResult(dict):
 
         arrays: dict[str, Any] = {}
         for k, v in self.items():
-            if isinstance(v, list) and v and all(isinstance(x, (int, float)) for x in v):
+            if isinstance(v, list) and v and all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in v):
                 arrays[k] = np.asarray(v, dtype=float)
         return arrays
 
@@ -393,12 +482,28 @@ class _MinimalWebSocket:
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         _validate_no_crlf(url, "url")
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in ("ws", "wss"):
-            raise ValueError(f"Expected ws:// or wss:// URL, got {url!r}")
-        self.scheme = parsed.scheme
-        self.host = parsed.hostname or "127.0.0.1"
-        self.port = parsed.port or (443 if parsed.scheme == "wss" else 80)
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+            raise ValueError("Invalid WebSocket URL: control characters are not allowed")
+        cleaned_url = url.strip()
+        parsed = urllib.parse.urlsplit(cleaned_url)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("ws", "wss") or not parsed.netloc or not parsed.hostname:
+            raise ValueError(f"Expected WebSocket (ws or wss) URL with a host, got {_redact_url(cleaned_url)!r}")
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValueError("Invalid WebSocket URL: embedded credentials (userinfo) are not allowed")
+        if "\\" in parsed.netloc:
+            raise ValueError("Invalid WebSocket URL: backslash is not allowed in host authority")
+        if parsed.fragment:
+            raise ValueError("Invalid WebSocket URL: fragments are not allowed")
+        try:
+            explicit_port = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"Invalid port in WebSocket URL: {exc}") from exc
+        if explicit_port is not None and not (1 <= explicit_port <= 65535):
+            raise ValueError(f"Invalid port {explicit_port} in WebSocket URL: must be in 1..=65535")
+        self.scheme = scheme
+        self.host = parsed.hostname
+        self.port = explicit_port if explicit_port is not None else (443 if scheme == "wss" else 80)
         path = parsed.path or "/ws/live"
         if parsed.query:
             path = f"{path}?{parsed.query}"
@@ -411,10 +516,8 @@ class _MinimalWebSocket:
 
     def _close_sock_raw(self) -> None:
         if self._sock is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._sock.close()
-            except Exception:  # noqa: BLE001
-                pass
             self._sock = None
 
     def connect(self) -> None:
@@ -434,7 +537,7 @@ class _MinimalWebSocket:
             key_bytes = os.urandom(16)
             sec_key = base64.b64encode(key_bytes).decode("ascii")
             expected_accept = base64.b64encode(
-                hashlib.sha1((sec_key + _WS_MAGIC).encode("ascii")).digest()
+                hashlib.sha1((sec_key + _WS_MAGIC).encode("ascii"), usedforsecurity=False).digest()
             ).decode("ascii")
 
             host_hdr = f"[{self.host}]" if ":" in self.host else self.host
@@ -476,10 +579,14 @@ class _MinimalWebSocket:
             lines = header_block.split("\r\n")
             status_line = lines[0] if lines else ""
             parts = status_line.split(" ", 2)
-            status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            status_code = int(parts[1]) if len(parts) >= 2 and parts[1].isascii() and parts[1].isdigit() else 0
             if status_code != 101:
+                safe_line = _redact_secrets(
+                    status_line[:_MAX_ERROR_BODY_PREVIEW],
+                    extra_secrets=(self.token,),
+                )
                 raise PermissionError(
-                    f"WebSocket upgrade rejected with HTTP {status_code}: {status_line}"
+                    f"WebSocket upgrade rejected with HTTP {status_code}: {safe_line}"
                 )
 
             resp_headers: dict[str, str] = {}
@@ -496,14 +603,16 @@ class _MinimalWebSocket:
             raise
 
     def _read_exact(self, n: int, *, deadline: float | None = None) -> bytes:
-        assert self._sock is not None
+        sock = self._sock
+        if sock is None:
+            raise ConnectionError("WebSocket is not connected")
         while len(self._buf) < n:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0.0:
                     raise TimeoutError("WebSocket receive timed out")
-                self._sock.settimeout(remaining)
-            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+                sock.settimeout(remaining)
+            chunk = sock.recv(max(4096, n - len(self._buf)))
             if not chunk:
                 raise ConnectionError("WebSocket connection closed unexpectedly")
             self._buf.extend(chunk)
@@ -512,7 +621,9 @@ class _MinimalWebSocket:
         return out
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
-        assert self._sock is not None
+        sock = self._sock
+        if sock is None:
+            raise ConnectionError("WebSocket is not connected")
         header = bytearray()
         header.append(0x80 | (opcode & 0x0F))
         length = len(payload)
@@ -527,7 +638,7 @@ class _MinimalWebSocket:
         mask = os.urandom(4)
         header.extend(mask)
         masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self._sock.sendall(bytes(header) + masked)
+        sock.sendall(bytes(header) + masked)
 
     def send_text(self, text: str) -> None:
         self._send_frame(0x1, text.encode("utf-8"))
@@ -575,6 +686,9 @@ class _MinimalWebSocket:
                     self._send_frame(0xA, payload)
                 continue
             if opcode in (0x1, 0x2, 0x0):
+                if opcode == 0x0 and not fragments:
+                    self.close()
+                    raise ConnectionError("Unexpected WebSocket continuation frame")
                 total_bytes += len(payload)
                 if total_bytes > MAX_WS_FRAME_PAYLOAD_BYTES:
                     self.close()
@@ -590,20 +704,16 @@ class _MinimalWebSocket:
 
     def close(self) -> None:
         if self._sock is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._send_frame(0x8, b"")
-            except Exception:  # noqa: BLE001
-                pass
-            try:
+            with contextlib.suppress(OSError):
                 self._sock.close()
-            except Exception:  # noqa: BLE001
-                pass
             self._sock = None
 
 
 def decode_f32_le_base64(b64_str: str) -> list[float]:
     """Decode a little-endian float32 base64 plane into a Python list of floats."""
-    raw = base64.b64decode(b64_str)
+    raw = base64.b64decode("".join(b64_str.split()), validate=True)
     arr = array.array("f")
     arr.frombytes(raw)
     if sys.byteorder != "little":
@@ -641,12 +751,14 @@ class HaloSightLiveClient:
         retry_backoff_s: float = 0.25,
     ) -> None:
         raw_url = _validate_no_crlf(url, "url").strip() or "http://127.0.0.1:8790"
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+            raise ValueError("Invalid CGS_URL: control characters are not allowed")
         if "://" not in raw_url:
             raw_url = f"http://{raw_url}"
         parsed = urllib.parse.urlparse(raw_url)
         scheme = parsed.scheme.lower()
         if scheme not in ("http", "https", "ws", "wss"):
-            raise ValueError(f"Unsupported CGS server URL scheme: {url!r}")
+            raise ValueError(f"Unsupported CGS server URL scheme: {_redact_url(raw_url)!r}")
 
         is_tls = scheme in ("https", "wss")
         self._http_scheme = "https" if is_tls else "http"
@@ -704,9 +816,15 @@ class HaloSightLiveClient:
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
             raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
         self.max_retries = max_retries
-        if isinstance(retry_backoff_s, bool) or not math.isfinite(float(retry_backoff_s)) or float(retry_backoff_s) < 0.0:
+        if isinstance(retry_backoff_s, bool):
             raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
-        self.retry_backoff_s = float(retry_backoff_s)
+        try:
+            backoff_val = float(retry_backoff_s)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}") from exc
+        if not math.isfinite(backoff_val) or backoff_val < 0.0:
+            raise ValueError(f"retry_backoff_s must be a non-negative finite number, got {retry_backoff_s!r}")
+        self.retry_backoff_s = backoff_val
         self._ssl_context = _resolve_ssl_context(ssl_context, ca_bundle)
         self._ws: _MinimalWebSocket | None = None
         self._next_id = 1
@@ -775,6 +893,19 @@ class HaloSightLiveClient:
             redeem_path = resp.get("redeem_path") if isinstance(resp, Mapping) else "/auth/embed"
             if isinstance(ticket, str) and ticket.strip():
                 redeem = redeem_path.strip() if isinstance(redeem_path, str) and redeem_path.strip() else "/auth/embed"
+                if (
+                    not redeem.startswith("/")
+                    or redeem.startswith("//")
+                    or "\\" in redeem
+                    or "?" in redeem
+                    or "#" in redeem
+                    or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in redeem)
+                ):
+                    safe_redeem = _redact_secrets(
+                        _redact_path_query(redeem.split("#", 1)[0]) + ("#<redacted>" if "#" in redeem else ""),
+                        extra_secrets=(self.token, self.live_token),
+                    )
+                    raise ValueError(f"Invalid embed redeem_path returned by server: {safe_redeem!r}")
                 qs = urllib.parse.urlencode({"ticket": ticket.strip(), "next": next_path})
                 src = f"{self.base_url}{redeem}?{qs}"
 
@@ -813,7 +944,9 @@ class HaloSightLiveClient:
             reused_socket = self._ws is not None
             if self._ws is None:
                 self.connect()
-            assert self._ws is not None
+            ws = self._ws
+            if ws is None:
+                raise ConnectionError("WebSocket is not connected")
 
             req_id = self._next_id
             self._next_id += 1
@@ -828,27 +961,37 @@ class HaloSightLiveClient:
             skipped_notifications = 0
             received_any_frame = False
             try:
-                self._ws.send_text(encoded)
+                ws.send_text(encoded)
 
                 while True:
                     if time.monotonic() >= deadline:
                         raise TimeoutError(f"JSON-RPC call '{method}' timed out")
                     raw = (
-                        self._ws.recv_text(deadline=deadline)
-                        if isinstance(self._ws, _MinimalWebSocket)
-                        else self._ws.recv_text()
+                        ws.recv_text(deadline=deadline)
+                        if isinstance(ws, _MinimalWebSocket)
+                        else ws.recv_text()
                     )
                     received_any_frame = True
-                    msg = json.loads(raw)
+                    msg = json.loads(raw, parse_constant=_reject_non_finite_json_constant)
                     if not isinstance(msg, dict):
                         raise ValueError("Expected JSON-RPC object frame")
                     if msg.get("id") == req_id:
                         if "error" in msg and msg["error"] is not None:
                             err = msg["error"]
+                            if isinstance(err, dict):
+                                raw_code = err.get("code", -32000)
+                                try:
+                                    err_code = -32000 if isinstance(raw_code, bool) else int(raw_code)
+                                except (TypeError, ValueError):
+                                    err_code = -32000
+                                err_msg = _redact_secrets(
+                                    str(err.get("message", "Unknown JSON-RPC error")),
+                                    extra_secrets=(self.token, self.live_token),
+                                )
+                                raise LiveRpcError(err_code, err_msg, err.get("data"))
                             raise LiveRpcError(
-                                int(err.get("code", -32000)),
-                                str(err.get("message", "Unknown JSON-RPC error")),
-                                err.get("data"),
+                                -32000,
+                                _redact_secrets(str(err), extra_secrets=(self.token, self.live_token)),
                             )
                         res = msg.get("result")
                         if isinstance(res, dict):
@@ -861,6 +1004,9 @@ class HaloSightLiveClient:
                         )
                     self.notifications.append(msg)
             except LiveRpcError:
+                raise
+            except TimeoutError:
+                self.close()
                 raise
             except (ConnectionError, OSError):
                 self.close()
@@ -1019,7 +1165,16 @@ class HaloSightLiveClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if extra_headers:
+            for hk, hv in extra_headers.items():
+                _validate_no_crlf(hk, "header name")
+                _validate_no_crlf(hv, "header value")
             headers.update(extra_headers)
+        secrets: list[str | None] = [self.token, self.live_token]
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                if hk.lower() in _SENSITIVE_HEADER_KEYS:
+                    secrets.append(hv)
+        safe_path = _redact_path_query(full_path)
         body: bytes | None = None
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -1044,7 +1199,7 @@ class HaloSightLiveClient:
                 raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_HTTP_RESPONSE_BYTES:
                     raise ValueError(
-                        f"{method} {full_path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
+                        f"{method} {safe_path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
                     )
                 if can_retry and resp.status in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
@@ -1053,19 +1208,22 @@ class HaloSightLiveClient:
                     attempt += 1
                     continue
                 if resp.status >= 400:
-                    raise RuntimeError(
-                        f"{method} {full_path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
-                    )
+                    preview = _redact_secrets(
+                        raw[: _MAX_ERROR_BODY_PREVIEW * 4].decode("utf-8", "replace"),
+                        extra_secrets=secrets,
+                    )[:_MAX_ERROR_BODY_PREVIEW]
+                    raise RuntimeError(f"{method} {safe_path} returned HTTP {resp.status}: {preview}")
                 ct = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
                 try:
                     if ct == BINARY_MIME:
                         parsed = decode_binary_payload(raw)
                     else:
                         text = raw.decode("utf-8")
-                        parsed = json.loads(text) if text.strip() else {}
+                        parsed = json.loads(text, parse_constant=_reject_non_finite_json_constant) if text.strip() else {}
                 except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                    safe_exc = _redact_secrets(str(exc), extra_secrets=secrets)
                     raise RuntimeError(
-                        f"{method} {full_path} returned non-JSON HTTP {resp.status} response: {exc}"
+                        f"{method} {safe_path} returned non-JSON HTTP {resp.status} response: {safe_exc}"
                     ) from exc
                 if isinstance(parsed, dict):
                     return CgsResult(parsed, title=title or f"{method} {path}", endpoint=path)
@@ -1098,7 +1256,16 @@ class HaloSightLiveClient:
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if extra_headers:
+            for hk, hv in extra_headers.items():
+                _validate_no_crlf(hk, "header name")
+                _validate_no_crlf(hv, "header value")
             headers.update(extra_headers)
+        secrets: list[str | None] = [self.token, self.live_token]
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                if hk.lower() in _SENSITIVE_HEADER_KEYS:
+                    secrets.append(hv)
+        safe_path = _redact_path_query(full_path)
         body: bytes | None = None
         if payload is not None:
             headers["Content-Type"] = "application/json"
@@ -1123,7 +1290,7 @@ class HaloSightLiveClient:
                 raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_HTTP_RESPONSE_BYTES:
                     raise ValueError(
-                        f"{method} {full_path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
+                        f"{method} {safe_path} response exceeds {MAX_HTTP_RESPONSE_BYTES} bytes limit"
                     )
                 if can_retry and resp.status in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
@@ -1132,9 +1299,11 @@ class HaloSightLiveClient:
                     attempt += 1
                     continue
                 if resp.status >= 400:
-                    raise RuntimeError(
-                        f"{method} {full_path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
-                    )
+                    preview = _redact_secrets(
+                        raw[: _MAX_ERROR_BODY_PREVIEW * 4].decode("utf-8", "replace"),
+                        extra_secrets=secrets,
+                    )[:_MAX_ERROR_BODY_PREVIEW]
+                    raise RuntimeError(f"{method} {safe_path} returned HTTP {resp.status}: {preview}")
                 return raw
             except (http.client.HTTPException, TimeoutError, OSError):
                 if can_retry and attempt < self.max_retries:
@@ -1635,7 +1804,7 @@ class HaloSightLiveClient:
                 **extra,
             }
         )
-        extra_headers = {"X-TNG-API-Key": api_key} if api_key else None
+        extra_headers = {"X-TNG-API-Key": _validate_no_crlf(api_key, "api_key")} if api_key else None
         return self._http_json(
             "POST",
             "/api/tng/search",
@@ -2046,6 +2215,7 @@ def _run_offline_mock_self_test() -> None:
     server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_sock.bind(("127.0.0.1", 0))
     port = server_sock.getsockname()[1]
+    server_sock.settimeout(5.0)
     server_sock.listen(2)
 
     state: dict[str, Any] = {
@@ -2094,17 +2264,22 @@ def _run_offline_mock_self_test() -> None:
         return bytes(buf)
 
     def _serve_once() -> None:
-        conn, _ = server_sock.accept()
+        conn: socket.socket | None = None
         try:
+            conn, _ = server_sock.accept()
+            conn.settimeout(5.0)
             raw = b""
             while b"\r\n\r\n" not in raw:
-                raw += conn.recv(4096)
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                raw += chunk
             key = ""
             for line in raw.decode("latin-1").split("\r\n"):
                 if line.lower().startswith("sec-websocket-key:"):
                     key = line.split(":", 1)[1].strip()
             accept = base64.b64encode(
-                hashlib.sha1((key + _WS_MAGIC).encode("ascii")).digest()
+                hashlib.sha1((key + _WS_MAGIC).encode("ascii"), usedforsecurity=False).digest()
             ).decode("ascii")
             conn.sendall(
                 (
@@ -2181,7 +2356,9 @@ def _run_offline_mock_self_test() -> None:
                     }
                 _send_server_text(conn, _json_dumps_strict(resp))
         finally:
-            conn.close()
+            if conn is not None:
+                with contextlib.suppress(OSError):
+                    conn.close()
             server_sock.close()
 
     t = threading.Thread(target=_serve_once, daemon=True)
@@ -2189,62 +2366,75 @@ def _run_offline_mock_self_test() -> None:
 
     with CgsClient(f"ws://127.0.0.1:{port}/ws/live") as client:
         st = client.get_state()
-        assert st["capabilities"]["projection_bounds_supported"] is True
-        assert st["capabilities"]["ions_supported"] == 16
+        if st["capabilities"]["projection_bounds_supported"] is not True:
+            raise RuntimeError("Expected projection_bounds_supported=True")
+        if st["capabilities"]["ions_supported"] != 16:
+            raise RuntimeError("Expected ions_supported=16")
 
         res = client.set_projection_bounds(0.15, 0.85, sequence=2)
-        assert res["sequence"] == 2
-        assert abs(res["depth_bounds"]["start_dist"] - 0.15) < 1e-9
+        if res["sequence"] != 2:
+            raise RuntimeError(f"Expected sequence 2, got {res['sequence']!r}")
+        if abs(res["depth_bounds"]["start_dist"] - 0.15) >= 1e-9:
+            raise RuntimeError(f"Unexpected start_dist: {res['depth_bounds']['start_dist']!r}")
 
         superseded = False
         try:
             client.set_projection_bounds(0.2, 0.7, sequence=1)
         except LiveRpcError as err:
             superseded = err.is_superseded
-        assert superseded, "Expected Superseded error on stale sequence"
+        if not superseded:
+            raise RuntimeError("Expected Superseded error on stale sequence")
 
         frame = client.get_frame(nx=2, ny=2)
-        assert len(frame["value"]) == 4
-        assert abs(frame["value"][0] - (-3.5)) < 1e-5
-        assert abs(frame["weight"][3] - 4.0) < 1e-5
+        if len(frame["value"]) != 4:
+            raise RuntimeError(f"Expected 4 frame values, got {len(frame['value'])}")
+        if abs(frame["value"][0] - (-3.5)) >= 1e-5:
+            raise RuntimeError(f"Unexpected frame value[0]: {frame['value'][0]!r}")
+        if abs(frame["weight"][3] - 4.0) >= 1e-5:
+            raise RuntimeError(f"Unexpected frame weight[3]: {frame['weight'][3]!r}")
 
     t.join(timeout=2.0)
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise RuntimeError(message)
 
 
 def _run_live_self_test(url: str, token: str | None) -> None:
     with CgsClient(url, token=token) as client:
         st = client.get_state()
         caps = st.get("capabilities") or {}
-        assert caps.get("projection_bounds_supported") is True, f"Bad capabilities: {caps}"
-        assert caps.get("roi_bundle_supported") is True, f"Bad capabilities: {caps}"
-        assert caps.get("ions_supported") == 16, f"Bad ions_supported: {caps}"
+        _require(caps.get("projection_bounds_supported") is True, f"Bad capabilities: {caps}")
+        _require(caps.get("roi_bundle_supported") is True, f"Bad capabilities: {caps}")
+        _require(caps.get("ions_supported") == 16, f"Bad ions_supported: {caps}")
 
         seq0 = int(st.get("sequence", 0))
         upd = client.set_projection_bounds(0.15, 0.85, sequence=seq0 + 2)
-        assert upd["sequence"] == seq0 + 2
-        assert abs(upd["depth_bounds"]["start_dist"] - 0.15) < 1e-9
-        assert abs(upd["depth_bounds"]["dist_max"] - 0.85) < 1e-9
+        _require(upd["sequence"] == seq0 + 2, f"Unexpected sequence: {upd.get('sequence')!r}")
+        _require(abs(upd["depth_bounds"]["start_dist"] - 0.15) < 1e-9, "Unexpected start_dist")
+        _require(abs(upd["depth_bounds"]["dist_max"] - 0.85) < 1e-9, "Unexpected dist_max")
 
         superseded = False
         try:
             client.set_projection_bounds(0.25, 0.75, sequence=seq0 + 1)
         except LiveRpcError as err:
             superseded = err.is_superseded
-        assert superseded, "Expected Superseded error on stale sequence"
+        _require(superseded, "Expected Superseded error on stale sequence")
 
         cam = client.set_camera(projection="ortho", fov=38.0, preset="edge-on")
-        assert cam["projection"] == "ortho"
+        _require(cam["projection"] == "ortho", f"Unexpected projection: {cam.get('projection')!r}")
 
         frame = client.get_frame(nx=8, ny=8, components=("value", "weight"))
-        assert frame["nx"] == 8 and frame["ny"] == 8
-        assert len(frame["value"]) == 64
-        assert len(frame["weight"]) == 64
+        _require(frame["nx"] == 8 and frame["ny"] == 8, "Unexpected frame dimensions")
+        _require(len(frame["value"]) == 64, "Unexpected frame value length")
+        _require(len(frame["weight"]) == 64, "Unexpected frame weight length")
 
         client.set_projection_bounds(0.0, 1.0)
         client.set_camera(projection="perspective", fov=45.0, preset="reset")
 
 
-def main() -> int:
+def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="HaloSight Python SDK (REST + Live JSON-RPC 2.0)"
     )
@@ -2263,21 +2453,42 @@ def main() -> int:
         action="store_true",
         help="Run self-test against --url (or standalone loopback mock if --url omitted).",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    extra_secrets = (
+        args.token,
+        os.environ.get("CGS_AUTH_TOKEN"),
+        os.environ.get("CGS_LIVE_TOKEN"),
+    )
 
-    if args.self_test:
-        if args.url:
-            _run_live_self_test(args.url, args.token)
-            print(f"PASS: live self-test succeeded against {args.url}")
-        else:
-            _run_offline_mock_self_test()
-            print("PASS: standalone offline RFC 6455 + JSON-RPC self-test succeeded")
+    try:
+        if args.self_test:
+            if args.url:
+                _run_live_self_test(args.url, args.token)
+                print(f"PASS: live self-test succeeded against {_redact_url(args.url)}")
+            else:
+                _run_offline_mock_self_test()
+                print("PASS: standalone offline RFC 6455 + JSON-RPC self-test succeeded")
+            return 0
+
+        target = args.url or "ws://127.0.0.1:8790/ws/live"
+        with CgsClient(target, token=args.token) as client:
+            print(_json_dumps_strict(client.get_state(), indent=2))
         return 0
-
-    target = args.url or "ws://127.0.0.1:8790/ws/live"
-    with CgsClient(target, token=args.token) as client:
-        print(_json_dumps_strict(client.get_state(), indent=2))
-    return 0
+    except ValueError as exc:
+        print(f"ERROR: {_redact_secrets(str(exc), extra_secrets=extra_secrets)}", file=sys.stderr)
+        return 2
+    except (
+        RuntimeError,
+        LiveRpcError,
+        ConnectionError,
+        PermissionError,
+        TimeoutError,
+        OSError,
+        json.JSONDecodeError,
+        AssertionError,
+    ) as exc:
+        print(f"ERROR: {_redact_secrets(str(exc), extra_secrets=extra_secrets)}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
