@@ -104,4 +104,91 @@ describe('map request builder', () => {
     const maxBody = buildMapRequest({ ...DEFAULT_MAP_STATE, method: 'maxip' }, fields);
     assert.equal(depositionApplies(maxBody), false);
   });
+
+  it('guards NaN, Infinity, zero, negative, and fractional box sizes and resolutions', () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const b = buildMapRequest({ ...DEFAULT_MAP_STATE, widthRvir: bad, nPix: bad }, fields);
+      assert.equal(b.width_rvir, DEFAULT_MAP_STATE.widthRvir);
+      assert.equal(b.n_pix, DEFAULT_MAP_STATE.nPix);
+      assert.equal(Number.isFinite(b.width_rvir), true);
+      assert.equal(Number.isFinite(b.n_pix), true);
+    }
+    const zeroBody = buildMapRequest({ ...DEFAULT_MAP_STATE, widthRvir: 0, nPix: 0 }, fields);
+    assert.equal(zeroBody.width_rvir, 0.05);
+    assert.equal(zeroBody.n_pix, 16);
+
+    const negBody = buildMapRequest({ ...DEFAULT_MAP_STATE, widthRvir: -5, nPix: -64 }, fields);
+    assert.equal(negBody.width_rvir, 0.05);
+    assert.equal(negBody.n_pix, 16);
+
+    const negZero = buildMapRequest({ ...DEFAULT_MAP_STATE, widthRvir: -0, nPix: -0 }, fields);
+    assert.equal(Object.is(negZero.width_rvir, 0.05), true);
+    assert.equal(Object.is(negZero.n_pix, 16), true);
+
+    const frac = buildMapRequest({ ...DEFAULT_MAP_STATE, nPix: 127.6 }, fields);
+    assert.equal(frac.n_pix, 128);
+  });
+
+  it('falls back on invalid fields, methods, weights, views, depositions, and scale strings', () => {
+    const dirty = {
+      field: '../etc/passwd',
+      method: 'diagonal' as unknown as typeof DEFAULT_MAP_STATE.method,
+      weight: 'invalid' as unknown as typeof DEFAULT_MAP_STATE.weight,
+      view: 'iso' as unknown as typeof DEFAULT_MAP_STATE.view,
+      deposition: 'gauss' as unknown as typeof DEFAULT_MAP_STATE.deposition,
+      widthRvir: 2,
+      nPix: 256,
+    };
+    const body = buildMapRequest(dirty, fields, '  CGM  ');
+    assert.equal(body.field, 'nH');
+    assert.equal(body.method, 'column');
+    assert.equal(body.weight, 'mass');
+    assert.equal(body.view, 'face');
+    assert.equal('deposition' in body, false);
+    assert.equal(body.scale, 'CGM');
+
+    assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields, '   '), false);
+    assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields, 'CGM\nX-Inject: 1'), false);
+    assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields, 'CGM\x00'), false);
+    assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields, 'CGM\x7f'), false);
+    assert.equal(buildMapRequest({ ...DEFAULT_MAP_STATE, field: '  T  ' }, fields).field, 'T');
+    assert.equal(buildMapRequest({ ...DEFAULT_MAP_STATE, field: '__proto__' }, fields).field, 'nH');
+    assert.equal(buildMapRequest(undefined as unknown as typeof DEFAULT_MAP_STATE, fields).field, 'nH');
+
+    // JSON round-trip never produces null numeric fields or unexpected keys
+    const roundTripped = JSON.parse(JSON.stringify(buildMapRequest({ ...DEFAULT_MAP_STATE, widthRvir: Number.NaN, nPix: Number.POSITIVE_INFINITY }, fields))) as Record<string, unknown>;
+    assert.equal(roundTripped.width_rvir, DEFAULT_MAP_STATE.widthRvir);
+    assert.equal(roundTripped.n_pix, DEFAULT_MAP_STATE.nPix);
+  });
+
+  it('omits deposition for maxip/minip while preserving it on dispersion fallback to weighted', () => {
+    const maxBody = buildMapRequest({ ...DEFAULT_MAP_STATE, method: 'maxip', deposition: 'exact_cubic' }, fields);
+    assert.equal('deposition' in maxBody, false);
+    const minBody = buildMapRequest({ ...DEFAULT_MAP_STATE, method: 'minip', deposition: 'exact_wendland' }, fields);
+    assert.equal('deposition' in minBody, false);
+    const dispBody = buildMapRequest({ ...DEFAULT_MAP_STATE, field: 'velsigma_los', method: 'minip', deposition: 'exact_cubic' }, fields);
+    assert.equal(dispBody.method, 'weighted');
+    assert.equal(dispBody.deposition, 'exact_cubic');
+  });
+
+  it('sanitizes buildMapFields, ionSourceTag, depositionApplies, weightApplies, and mapErrorText', () => {
+    const sanitized = buildMapFields(['HI', ' HI ', '', '   ', 'nH', 'T', '../bad', '__proto__', 'a<b>', 'NeVIII']);
+    assert.deepEqual(
+      sanitized.map((f) => f.value),
+      ['nH', 'HI', 'NeVIII', 'T', 'Z', 'K', 'Pth', 'vrad', 'vel_los', 'velsigma_los'],
+    );
+    const bareStr = buildMapFields('HI' as unknown as string[]);
+    assert.deepEqual(
+      bareStr.map((f) => f.value),
+      ['nH', 'T', 'Z', 'K', 'Pth', 'vrad', 'vel_los', 'velsigma_los'],
+    );
+    const setFields = buildMapFields(new Set(['OVI']) as unknown as string[]);
+    assert.equal(setFields.some((f) => f.value === 'OVI'), true);
+    assert.equal(ionSourceTag(null as unknown as { field: string }), '');
+    assert.equal(ionSourceTag({ field: '' }), '');
+    assert.equal(depositionApplies({ ...DEFAULT_MAP_STATE, method: 'bogus' as 'column', width_rvir: 2, n_pix: 256, weight: 'mass', view: 'face' }), false);
+    assert.equal(depositionApplies(null as unknown as ReturnType<typeof buildMapRequest>), false);
+    assert.equal(weightApplies(null as unknown as ReturnType<typeof buildMapRequest>), false);
+    assert.equal(mapErrorText(Object.create(null)), 'Map request failed');
+  });
 });

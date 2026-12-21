@@ -38,15 +38,19 @@ export interface Maps2DFacts {
 }
 
 export function maps2DControlRules(f: Maps2DFacts): ControlRules {
-  const noMap = f.hasRealMap ? null : NO_MAP_REASON;
+  const hasRealMap = Boolean(f?.hasRealMap);
+  const noMap = hasRealMap ? null : NO_MAP_REASON;
+  const pvValid = f?.pvSource === 'snapshot' || f?.pvSource === 'ifu' || f?.pvSource === 'hosted-cube';
+  const trimmedPvReason = typeof f?.pvNoneReason === 'string' ? f.pvNoneReason.trim() : '';
+  const pvReason = trimmedPvReason.length > 0 ? trimmedPvReason : PV_NONE_REASON;
   return {
     export: noMap,
     regionTools: noMap,
-    blink: noMap ?? (f.hasReferenceMap ? null : BLINK_NEEDS_REFERENCE_REASON),
-    pvSlit: noMap ?? (f.pvSource === 'none' || f.pvSource === null ? f.pvNoneReason || PV_NONE_REASON : null),
-    mode: f.loadedFits ? FITS_MODE_REASON : null,
-    'mode:column': f.fieldExtensive ? null : COLUMN_INTENSIVE_REASON,
-    sliceDepth: f.hasVolumeCube ? null : SLICE_DEPTH_REASON,
+    blink: noMap ?? (f?.hasReferenceMap ? null : BLINK_NEEDS_REFERENCE_REASON),
+    pvSlit: noMap ?? (pvValid ? null : pvReason),
+    mode: f?.loadedFits ? FITS_MODE_REASON : null,
+    'mode:column': f?.fieldExtensive ? null : COLUMN_INTENSIVE_REASON,
+    sliceDepth: f?.hasVolumeCube ? null : SLICE_DEPTH_REASON,
   };
 }
 
@@ -87,18 +91,33 @@ export const COS_SEGMENT_GAP_A: Readonly<Record<UvLsfId, readonly [number, numbe
   cos_g160m_lp4: [1580, 1617],
 };
 
+const hasOwn = (obj: object, key: string): boolean =>
+  typeof key === 'string' && Object.prototype.hasOwnProperty.call(obj, key);
+
+const cosRange = (
+  table: Readonly<Record<UvLsfId, readonly [number, number]>>,
+  lsf: UvLsfId,
+): readonly [number, number] | null => {
+  if (!hasOwn(table, lsf)) return null;
+  const range = table[lsf];
+  if (!range || !Number.isFinite(range[0]) || !Number.isFinite(range[1]) || range[1] < range[0]) {
+    return null;
+  }
+  return range;
+};
+
 /** Whether observed wavelength `lambdaObsA` [A] falls inside this COS grating's table. */
 export function cosTableCovers(lsf: UvLsfId, lambdaObsA: number): boolean {
-  if (!Number.isFinite(lambdaObsA)) return false;
-  const [lo, hi] = COS_GRATING_RANGE_A[lsf];
-  return lambdaObsA >= lo && lambdaObsA <= hi;
+  const range = cosRange(COS_GRATING_RANGE_A, lsf);
+  if (!range || !Number.isFinite(lambdaObsA)) return false;
+  return lambdaObsA >= range[0] && lambdaObsA <= range[1];
 }
 
 /** Whether observed wavelength `lambdaObsA` [A] falls inside the COS FUVB/FUVA detector gap. */
 export function cosInSegmentGap(lsf: UvLsfId, lambdaObsA: number): boolean {
-  if (!Number.isFinite(lambdaObsA)) return false;
-  const [lo, hi] = COS_SEGMENT_GAP_A[lsf];
-  return lambdaObsA > lo && lambdaObsA < hi;
+  const range = cosRange(COS_SEGMENT_GAP_A, lsf);
+  if (!range || !Number.isFinite(lambdaObsA)) return false;
+  return lambdaObsA > range[0] && lambdaObsA < range[1];
 }
 
 export const SALSA_FIXED_REASON = 'Fixed by the SALSA spectrum (instrument, R); Clear to adjust';
@@ -124,45 +143,59 @@ export interface SpectraFacts {
 }
 
 export function cosGratingReason(lsf: UvLsfId, zObs: number, uvLinesRestA: readonly number[]): string | null {
-  const [lo, hi] = COS_GRATING_RANGE_A[lsf];
+  const range = cosRange(COS_GRATING_RANGE_A, lsf);
+  if (!range) return `Unknown COS grating: ${String(lsf ?? '')}`;
+  const [lo, hi] = range;
   const z = Number.isFinite(zObs) && zObs > 0 ? zObs : 0;
+  const lines = Array.isArray(uvLinesRestA) ? uvLinesRestA : [];
   // No spectra yet: nothing to check against, so the choice stays open until the first cast.
-  if (uvLinesRestA.length === 0 || uvLinesRestA.some((l) => l * (1 + z) >= lo && l * (1 + z) <= hi)) return null;
+  if (
+    lines.length === 0 ||
+    lines.some((l) => typeof l === 'number' && Number.isFinite(l) && l > 0 && l * (1 + z) >= lo && l * (1 + z) <= hi)
+  ) {
+    return null;
+  }
   return `No line falls in ${UV_LSF_NAMES[lsf]} (${lo} to ${hi} Å) at z = ${z.toFixed(2)}`;
 }
 
 export function spectraControlRules(f: SpectraFacts): ControlRules {
-  const salsa = f.salsaFixed ? SALSA_FIXED_REASON : null;
-  const lsfOff = f.lsfMode === 'none' ? LSF_OFF_REASON : null;
-  const uvLsf = salsa ?? lsfOff ?? (f.hosted ? HOSTED_COS_REASON : null);
-  const cos = uvLsf ?? (f.lsfMode === 'gaussian' ? LSF_GAUSSIAN_REASON : null);
+  const safeZ = Number.isFinite(f?.zObs) && f.zObs > 0 ? f.zObs : 0;
+  const presetLabel =
+    typeof f?.presetName === 'string' && f.presetName.trim().length > 0
+      ? f.presetName.trim()
+      : 'observatory';
+  const salsa = f?.salsaFixed ? SALSA_FIXED_REASON : null;
+  const lsfOff = f?.lsfMode === 'none' ? LSF_OFF_REASON : null;
+  const uvLsf = salsa ?? lsfOff ?? (f?.hosted ? HOSTED_COS_REASON : null);
+  const cos = uvLsf ?? (f?.lsfMode === 'gaussian' ? LSF_GAUSSIAN_REASON : null);
   const rules: ControlRules = {
     preset: salsa,
     uvLsf,
     rUV: salsa ?? lsfOff,
     rEUV: salsa ?? lsfOff,
     rXray: salsa ?? lsfOff,
-    snr: salsa ?? (f.showNoise ? null : NOISE_OFF_REASON),
-    frame: f.zObs > 0 ? null : FRAME_REST_ONLY_REASON,
+    snr: salsa ?? (f?.showNoise ? null : NOISE_OFF_REASON),
+    frame: safeZ > 0 ? null : FRAME_REST_ONLY_REASON,
   };
   for (const band of ['UV', 'EUV', 'X-ray'] as const) {
-    const seen = f.bandObservable?.[band];
+    const seen = f?.bandObservable?.[band];
     rules[`band:${band}`] =
-      seen === false ? `No ${band} line falls in the ${f.presetName ?? 'observatory'} window at z = ${f.zObs.toFixed(2)}` : null;
+      seen === false ? `No ${band} line falls in the ${presetLabel} window at z = ${safeZ.toFixed(2)}` : null;
   }
   for (const id of Object.keys(COS_GRATING_RANGE_A) as UvLsfId[]) {
-    rules[`uvLsf:${id}`] = cos ?? cosGratingReason(id, f.zObs, f.uvLinesRestA);
+    rules[`uvLsf:${id}`] = cos ?? cosGratingReason(id, safeZ, f?.uvLinesRestA ?? []);
   }
   return rules;
 }
 
 /** The tabulated UV LSF that is actually applied (undefined: Gaussian R or no LSF). Choosing it selects HST/COS. */
 export function effectiveUvLsf(stored: UvLsfId | undefined, presetId: string, f: SpectraFacts): UvLsfId | undefined {
-  if (!stored || presetId !== 'hst-cos') return undefined;
+  if (!stored || !hasOwn(COS_GRATING_RANGE_A, stored) || presetId !== 'hst-cos') return undefined;
   return spectraControlRules(f)[`uvLsf:${stored}`] ? undefined : stored;
 }
 
 function compactR(r: number): string {
+  if (!Number.isFinite(r) || r <= 0) return '—';
   if (r >= 1000) {
     const k = r / 1000;
     return Number.isInteger(k) ? `${k}k` : `${k.toFixed(1)}k`;
@@ -178,14 +211,24 @@ export function spectraLsfLabel(opts: {
   rActive: number;
   salsa?: { instrument?: string | null; resolutionR?: number | null } | null;
 }): string {
-  if (opts.salsa) {
+  if (opts?.salsa) {
     const r = opts.salsa.resolutionR;
-    const rText = typeof r === 'number' && r > 0 ? `R ${compactR(r)}` : '';
-    return [opts.salsa.instrument || 'SALSA', rText].filter(Boolean).join(' ');
+    const rText = typeof r === 'number' && Number.isFinite(r) && r > 0 ? `R ${compactR(r)}` : '';
+    const inst =
+      typeof opts.salsa.instrument === 'string' && opts.salsa.instrument.trim().length > 0
+        ? opts.salsa.instrument.trim()
+        : 'SALSA';
+    return [inst, rText].filter(Boolean).join(' ');
   }
-  if (opts.lsfMode === 'none') return 'No LSF';
-  if (opts.uvLsf && (opts.bandFilter === 'ALL' || opts.bandFilter === 'UV')) return UV_LSF_NAMES[opts.uvLsf];
-  return `R ${compactR(opts.rActive)}`;
+  if (opts?.lsfMode === 'none') return 'No LSF';
+  if (
+    opts?.uvLsf &&
+    hasOwn(UV_LSF_NAMES, opts.uvLsf) &&
+    (opts.bandFilter === 'ALL' || opts.bandFilter === 'UV')
+  ) {
+    return UV_LSF_NAMES[opts.uvLsf];
+  }
+  return `R ${compactR(opts?.rActive)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -210,5 +253,8 @@ const AXIS_DISK_LABELS: Readonly<Record<'xy' | 'xz' | 'yz', string>> = {
 };
 
 export function axisPlaneLabel(axis: 'xy' | 'xz' | 'yz', scale: ScaleId): string {
-  return scaleHasDisk(scale) ? AXIS_DISK_LABELS[axis] : `${axis.toUpperCase()} plane`;
+  if (scaleHasDisk(scale) && hasOwn(AXIS_DISK_LABELS, axis)) {
+    return AXIS_DISK_LABELS[axis];
+  }
+  return `${String(axis ?? '').toUpperCase()} plane`;
 }
