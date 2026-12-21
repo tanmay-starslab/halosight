@@ -321,6 +321,15 @@ export function computeClientZScale(
   return [res.z1, res.z2];
 }
 
+function normalizeUnit(val: number, lo: number, hi: number): number {
+  const rawSpan = hi - lo;
+  const u = Number.isFinite(rawSpan)
+    ? (val - lo) / rawSpan
+    : (val * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5);
+  if (!Number.isFinite(u)) return val >= hi ? 1 : 0;
+  return u <= 0 ? 0 : u >= 1 ? 1 : u;
+}
+
 /** Build a reusable 60 FPS stretch context for rasterizing a 2D map array. */
 export function prepareStretchContext(
   values: ArrayLike<number | null>,
@@ -344,25 +353,56 @@ export function prepareStretchContext(
     // DS9 Frame > Match > Scale and Limits: reuse the reference frame's limits verbatim.
     lo = lockedLimits[0];
     hi = lockedLimits[1];
-  } else if (mode === 'zscale' && !diverging) {
-    const [z1, z2] = computeClientZScale(values, baseLo, baseHi);
-    lo = z1;
-    hi = z2;
+  } else {
+    if (!Number.isFinite(lo) && !Number.isFinite(hi)) {
+      lo = 0;
+      hi = 1;
+    } else if (!Number.isFinite(lo)) {
+      const eps = Math.max(Math.abs(hi) * 1e-6, 1);
+      const nextLo = hi - eps;
+      if (Number.isFinite(nextLo) && nextLo < hi) {
+        lo = nextLo;
+      } else {
+        lo = 0;
+        hi = 1;
+      }
+    } else if (!Number.isFinite(hi)) {
+      const eps = Math.max(Math.abs(lo) * 1e-6, 1);
+      const nextHi = lo + eps;
+      if (Number.isFinite(nextHi) && nextHi > lo) {
+        hi = nextHi;
+      } else {
+        lo = 0;
+        hi = 1;
+      }
+    } else if (lo > hi) {
+      const tmp = lo;
+      lo = hi;
+      hi = tmp;
+    }
+    if (mode === 'zscale' && !diverging) {
+      const [z1, z2] = computeClientZScale(values, lo, hi);
+      if (Number.isFinite(z1) && Number.isFinite(z2)) {
+        lo = Math.min(z1, z2);
+        hi = Math.max(z1, z2);
+      }
+    }
   }
 
   let histCdf: Float64Array | null = null;
   if (mode === 'hist_eq') {
     const NBINS = 512;
     const counts = new Uint32Array(NBINS);
-    const span = Math.max(hi - lo, 1e-38);
     let total = 0;
-    for (let i = 0; i < values.length; i++) {
-      const v = values[i];
-      if (v === null || !Number.isFinite(v)) continue;
-      const u = Math.max(0, Math.min(1, (v - lo) / span));
-      const b = Math.min(NBINS - 1, Math.floor(u * NBINS));
-      counts[b]++;
-      total++;
+    if (hi > lo) {
+      for (let i = 0; i < values.length; i++) {
+        const v = values[i];
+        if (v === null || !Number.isFinite(v)) continue;
+        const u = normalizeUnit(v, lo, hi);
+        const b = Math.min(NBINS - 1, Math.floor(u * NBINS));
+        counts[b]++;
+        total++;
+      }
     }
     histCdf = new Float64Array(NBINS);
     if (total > 0) {
@@ -387,8 +427,8 @@ export function prepareStretchContext(
     hi,
     diverging,
     highDynamicRange,
-    contrast,
-    bias,
+    contrast: Number.isFinite(contrast) ? contrast : 1.0,
+    bias: Number.isFinite(bias) ? bias : 0.5,
     histCdf,
     customLimits: locked,
   };
@@ -396,32 +436,46 @@ export function prepareStretchContext(
 
 /** Evaluate a single pixel value through the active stretch curve + DS9 contrast/bias transfer. */
 export function evalStretchValue(ctx: StretchContext, val: number): number {
-  if (!Number.isFinite(val)) return ctx.diverging ? 0.5 : 0;
+  const fallback = ctx.diverging ? 0.5 : 0;
+  if (!Number.isFinite(val) || !Number.isFinite(ctx.lo) || !Number.isFinite(ctx.hi)) {
+    return fallback;
+  }
 
-  let base = 0;
-  if (ctx.mode === 'hist_eq' && ctx.histCdf) {
-    const span = Math.max(ctx.hi - ctx.lo, 1e-38);
-    const u = Math.max(0, Math.min(1, (val - ctx.lo) / span));
-    const b = Math.min(ctx.histCdf.length - 1, Math.floor(u * ctx.histCdf.length));
-    base = ctx.histCdf[b];
+  const lo = ctx.lo <= ctx.hi ? ctx.lo : ctx.hi;
+  const hi = ctx.lo <= ctx.hi ? ctx.hi : ctx.lo;
+  let base = fallback;
+
+  if (ctx.mode === 'hist_eq' && ctx.histCdf && ctx.histCdf.length > 0) {
+    if (!(hi > lo)) {
+      base = fallback;
+    } else {
+      const u = normalizeUnit(val, lo, hi);
+      const b = Math.min(ctx.histCdf.length - 1, Math.floor(u * ctx.histCdf.length));
+      const cdfVal = ctx.histCdf[b];
+      base = Number.isFinite(cdfVal) ? cdfVal : 0;
+    }
   } else if (ctx.mode === 'symlog') {
-    const lo = ctx.diverging && !ctx.customLimits ? -Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38) : ctx.lo;
-    const hi = ctx.diverging && !ctx.customLimits ? Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38) : ctx.hi;
-    const scale = Math.max(Math.abs(lo), Math.abs(hi), 1e-38);
-    const linthresh = scale * 0.03;
-    const symlogFn = (x: number): number => Math.sign(x) * Math.log10(1 + Math.abs(x) / linthresh);
-    const clamped = Math.max(lo, Math.min(hi, val));
-    const fLo = symlogFn(lo);
-    const fHi = symlogFn(hi);
-    base = (symlogFn(clamped) - fLo) / Math.max(1e-12, fHi - fLo);
+    const symLo = ctx.diverging && !ctx.customLimits ? -Math.max(Math.abs(lo), Math.abs(hi)) : lo;
+    const symHi = ctx.diverging && !ctx.customLimits ? Math.max(Math.abs(lo), Math.abs(hi)) : hi;
+    const scale = Math.max(Math.abs(symLo), Math.abs(symHi));
+    if (!(symHi > symLo) || !(scale > 0)) {
+      base = ctx.diverging ? 0.5 : 0;
+    } else {
+      const linthresh = Math.max(scale * 0.03, Number.MIN_VALUE);
+      const symlogFn = (x: number): number => Math.sign(x) * Math.log10(1 + Math.abs(x) / linthresh);
+      const clamped = Math.max(symLo, Math.min(symHi, val));
+      const fLo = symlogFn(symLo);
+      const fHi = symlogFn(symHi);
+      const fSpan = fHi - fLo;
+      base = fSpan > 0 ? (symlogFn(clamped) - fLo) / Math.max(1e-12, fSpan) : (ctx.diverging ? 0.5 : 0);
+    }
   } else if (ctx.diverging) {
     let u: number;
     if (ctx.customLimits) {
-      const span = Math.max(ctx.hi - ctx.lo, 1e-38);
-      u = Math.max(-1, Math.min(1, ((val - ctx.lo) / span) * 2 - 1));
+      u = !(hi > lo) ? 0 : normalizeUnit(val, lo, hi) * 2 - 1;
     } else {
-      const vmax = Math.max(Math.abs(ctx.lo), Math.abs(ctx.hi), 1e-38);
-      u = Math.max(-1, Math.min(1, val / vmax));
+      const vmax = Math.max(Math.abs(lo), Math.abs(hi));
+      u = !(vmax > 0) ? 0 : Math.max(-1, Math.min(1, val / vmax));
     }
     if (ctx.mode === 'asinh') {
       const s = 0.14;
@@ -434,17 +488,22 @@ export function evalStretchValue(ctx: StretchContext, val: number): number {
     } else {
       base = 0.5 + 0.5 * u;
     }
+  } else if (!(hi > lo)) {
+    base = 0;
   } else {
-    const span = Math.max(ctx.hi - ctx.lo, 1e-38);
-    const u = Math.max(0, Math.min(1, (val - ctx.lo) / span));
+    const u = normalizeUnit(val, lo, hi);
     if (ctx.mode === 'log') {
-      if (ctx.highDynamicRange && ctx.hi > 0) {
-        const posHi = Math.max(ctx.hi, 1e-38);
-        const posLo = Math.max(ctx.lo > 0 ? ctx.lo : posHi * 1e-4, posHi * 1e-5);
-        const clamped = Math.max(posLo, Math.min(posHi, val));
-        base =
-          (Math.log10(clamped) - Math.log10(posLo)) /
-          Math.max(1e-9, Math.log10(posHi) - Math.log10(posLo));
+      if (ctx.highDynamicRange && hi > 0) {
+        const posHi = Math.max(hi, 1e-38);
+        const posLo = Math.max(lo > 0 ? lo : posHi * 1e-4, posHi * 1e-5);
+        if (!(posHi > posLo)) {
+          base = 0;
+        } else {
+          const clamped = Math.max(posLo, Math.min(posHi, val));
+          base =
+            (Math.log10(clamped) - Math.log10(posLo)) /
+            Math.max(1e-9, Math.log10(posHi) - Math.log10(posLo));
+        }
       } else {
         base = Math.log10(1 + 1000 * u) / Math.log10(1001);
       }
@@ -459,8 +518,11 @@ export function evalStretchValue(ctx: StretchContext, val: number): number {
   }
 
   // DS9 Contrast & Bias transfer function
-  const t = (base - ctx.bias) * ctx.contrast + 0.5;
-  return Math.max(0, Math.min(1, t));
+  const safeBase = Number.isFinite(base) ? Math.max(0, Math.min(1, base)) : fallback;
+  const safeBias = Number.isFinite(ctx.bias) ? ctx.bias : 0.5;
+  const safeContrast = Number.isFinite(ctx.contrast) ? ctx.contrast : 1.0;
+  const t = (safeBase - safeBias) * safeContrast + 0.5;
+  return Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : fallback;
 }
 
 /**

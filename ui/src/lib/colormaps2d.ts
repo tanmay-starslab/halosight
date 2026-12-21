@@ -110,7 +110,8 @@ function clampByte(v: number): number {
 }
 
 function clamp01(v: number): number {
-  return v < 0 ? 0 : v > 1 ? 1 : v;
+  if (Number.isNaN(v)) return 0;
+  return v <= 0 ? 0 : v >= 1 ? 1 : v;
 }
 
 type RgbStop = readonly [number, number, number, number]; // [t, r, g, b] with r,g,b in 0..255
@@ -287,20 +288,21 @@ export function getColormap2DLut(
   inverted = false,
   n = 256,
 ): Uint8Array<ArrayBuffer> {
-  if (n <= 0) return new Uint8Array(0);
+  const count = Number.isFinite(n) ? Math.floor(n) : 0;
+  if (count <= 0) return new Uint8Array(0);
   const spec = parseColormap2DSpec(name, inverted);
-  const cacheKey = `${spec.base}|${spec.inverted ? 'r' : 'n'}|${n}`;
+  const cacheKey = `${spec.base}|${spec.inverted ? 'r' : 'n'}|${count}`;
   const cached = lutCache.get(cacheKey);
   if (cached) return cached;
 
-  const baseLut = buildBaseLut(spec.base, n);
+  const baseLut = buildBaseLut(spec.base, count);
   let result: Uint8Array<ArrayBuffer>;
   if (!spec.inverted) {
     result = baseLut;
   } else {
-    result = new Uint8Array(n * 4);
-    for (let k = 0; k < n; k++) {
-      const src = (n - 1 - k) * 4;
+    result = new Uint8Array(count * 4);
+    for (let k = 0; k < count; k++) {
+      const src = (count - 1 - k) * 4;
       const dst = k * 4;
       result[dst] = baseLut[src];
       result[dst + 1] = baseLut[src + 1];
@@ -314,7 +316,7 @@ export function getColormap2DLut(
 
 /** Generate a CSS `linear-gradient(90deg, ...)` string for live mini swatches. */
 export function colormap2DCssGradient(name: string, inverted = false, stops = 11): string {
-  const count = Math.max(2, stops);
+  const count = Number.isFinite(stops) ? Math.max(2, Math.floor(stops)) : 11;
   const table = getColormap2DLut(name, inverted, 256);
   const parts: string[] = [];
   for (let i = 0; i < count; i++) {
@@ -366,8 +368,15 @@ export function computePercentileRange(
   }
   if (sample.length === 0) return [0, 1];
   sample.sort((a, b) => a - b);
-  const loFrac = clamp01(pLo / 100);
-  const hiFrac = clamp01(pHi / 100);
+  const safeLo = Number.isFinite(pLo) ? pLo : 1;
+  const safeHi = Number.isFinite(pHi) ? pHi : 99;
+  let loFrac = clamp01(safeLo / 100);
+  let hiFrac = clamp01(safeHi / 100);
+  if (loFrac > hiFrac) {
+    const tmp = loFrac;
+    loFrac = hiFrac;
+    hiFrac = tmp;
+  }
   const loIdx = Math.min(sample.length - 1, Math.floor(loFrac * (sample.length - 1)));
   const hiIdx = Math.min(sample.length - 1, Math.ceil(hiFrac * (sample.length - 1)));
   const lo = sample[loIdx];

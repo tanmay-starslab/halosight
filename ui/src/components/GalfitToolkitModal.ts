@@ -567,8 +567,13 @@ function divergingColor(t: number): [number, number, number] {
 
 export function stretchValue(v: number, vmin: number, vmax: number, mode: StretchMode): number {
   if (!Number.isFinite(v) || !Number.isFinite(vmin) || !Number.isFinite(vmax)) return 0;
-  const span = Math.max(vmax - vmin, 1e-9);
-  const norm = Math.max(0, Math.min(1, (v - vmin) / span));
+  const lo = vmin <= vmax ? vmin : vmax;
+  const hi = vmin <= vmax ? vmax : vmin;
+  if (!(hi > lo)) return 0;
+  const rawSpan = hi - lo;
+  const norm = Number.isFinite(rawSpan)
+    ? Math.max(0, Math.min(1, (v - lo) / rawSpan))
+    : Math.max(0, Math.min(1, (v * 0.5 - lo * 0.5) / (hi * 0.5 - lo * 0.5)));
   if (mode === 'linear') return norm;
   if (mode === 'log') return Math.log10(1 + 999 * norm) / 3;
   return Math.asinh(25 * norm) / Math.asinh(25);
