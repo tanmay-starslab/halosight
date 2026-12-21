@@ -5,15 +5,22 @@ import { describe, it } from 'node:test';
 import type { CosmicObject } from '../../types';
 import {
   SAVED_SUITE_FILTER,
+  canonicalSuiteKey,
   collectSuiteKeys,
   filterCatalogObjects,
   formatObjectOptionLabel,
   getMassBandOptions,
+  massBandThresholds,
   matchesMassBand,
   matchesRedshiftBand,
+  objectLogMass,
   objectMassMetric,
+  resolvePickerView,
   shortSuiteLabel,
+  type MassBandId,
+  type RedshiftBandId,
 } from '../objectFilter';
+import type { ScaleId } from '../../types';
 
 const SAMPLE_OBJECTS: CosmicObject[] = [
   {
@@ -255,5 +262,204 @@ describe('objectFilter parameter-based catalog selection', () => {
     assert.ok(rail.includes('class="rail-quick-shortcuts"'));
     assert.ok(!rail.includes('data-slot="atlas-title"'));
     assert.ok(!rail.includes('class="rail-explore-panel"'));
+  });
+
+  it('hardens empty catalog, whitespace/regex-metachar queries, missing/null fields, and invalid enums', () => {
+    // Empty catalog
+    const emptyView = resolvePickerView([], {
+      scale: 'CGM',
+      suiteFilter: 'ALL',
+      searchQuery: '',
+      massBand: 'ALL',
+      sortBy: 'mass-desc',
+    });
+    assert.deepEqual(emptyView.objects, []);
+    assert.equal(emptyView.savedCount, 0);
+    assert.equal(emptyView.rules.redshiftSort.enabled, false);
+    assert.equal(emptyView.rules.savedToggle.enabled, false);
+    assert.equal(emptyView.rules.massSort.enabled, true);
+    assert.equal(emptyView.sortBy, 'mass-desc');
+    const emptyRedshiftView = resolvePickerView([], {
+      scale: 'CGM',
+      suiteFilter: 'ALL',
+      searchQuery: '',
+      massBand: 'ALL',
+      sortBy: 'redshift-desc',
+    });
+    assert.equal(emptyRedshiftView.sortBy, 'default');
+
+    // Empty / whitespace / runtime null searchQuery preserves all objects in scale
+    for (const q of ['', '   \t\n  ', null as unknown as string, undefined as unknown as string]) {
+      const res = filterCatalogObjects(SAMPLE_OBJECTS, {
+        scale: 'CGM',
+        suiteFilter: 'ALL',
+        searchQuery: q,
+        massBand: 'ALL',
+        sortBy: 'default',
+      });
+      assert.equal(res.length, 4);
+    }
+
+    // Regex metacharacters match literally without throwing or compiling RegExp
+    const metaObj: CosmicObject = {
+      id: 'cgm-meta[1]',
+      name: 'Halo (a+b?c*d)',
+      scale: 'CGM',
+      suite: 'Suite|X\\Y',
+      redshift: 0.4,
+      massLabel: 'M* = 10^10.5 Msun',
+      mstar: 3e10,
+      boxSize: 200,
+      unit: 'kpc',
+      cells: 64,
+    };
+    for (const literalQuery of ['[1]', '(a+b?c*d)', 'Suite|X\\Y', '10^10.5']) {
+      const hit = filterCatalogObjects([...SAMPLE_OBJECTS, metaObj], {
+        scale: 'CGM',
+        suiteFilter: 'ALL',
+        searchQuery: literalQuery,
+        massBand: 'ALL',
+        sortBy: 'default',
+      });
+      assert.deepEqual(
+        hit.map((o) => o.id),
+        ['cgm-meta[1]'],
+        `literal query ${literalQuery} must match only metaObj`,
+      );
+    }
+    for (const regexQuery of ['.*', '^TNG', 'CGM$', 'TNG(50|100)']) {
+      const miss = filterCatalogObjects([...SAMPLE_OBJECTS, metaObj], {
+        scale: 'CGM',
+        suiteFilter: 'ALL',
+        searchQuery: regexQuery,
+        massBand: 'ALL',
+        sortBy: 'default',
+      });
+      assert.deepEqual(miss, [], `regex pattern ${regexQuery} must not act as regex`);
+    }
+
+    // Missing/null fields and sparse/nullish array entries never throw
+    const malformed = {
+      id: undefined,
+      name: null,
+      scale: 'CGM',
+      suite: undefined,
+      redshift: Number.NaN,
+      massLabel: null,
+      mstar: Number.NaN,
+      m200c: 1e11,
+      boxSize: 100,
+      unit: 'kpc',
+      cells: 32,
+    } as unknown as CosmicObject;
+    const infMass = {
+      id: 'cgm-inf',
+      name: 'Infinite Mass',
+      scale: 'CGM',
+      suite: 'TNG50-1',
+      redshift: Number.POSITIVE_INFINITY,
+      massLabel: 'bad',
+      mstar: Number.POSITIVE_INFINITY,
+      m200c: Number.NEGATIVE_INFINITY,
+      boxSize: 100,
+      unit: 'kpc',
+      cells: 32,
+    } as CosmicObject;
+    const strMass = {
+      id: 'cgm-str',
+      name: 'String Mass',
+      scale: 'CGM',
+      suite: 'TNG50-1',
+      redshift: -0,
+      massLabel: '',
+      mstar: '1e10',
+      boxSize: 100,
+      unit: 'kpc',
+      cells: 32,
+    } as unknown as CosmicObject;
+
+    assert.equal(objectMassMetric(malformed), 1e11);
+    assert.ok(Number.isNaN(objectMassMetric(infMass)));
+    assert.ok(Number.isNaN(objectMassMetric(strMass)));
+    assert.ok(Number.isNaN(objectMassMetric(null as unknown as CosmicObject)));
+    assert.ok(Number.isNaN(objectLogMass({ ...infMass, mstar: 0, m200c: undefined })));
+    assert.ok(Number.isNaN(objectLogMass({ ...infMass, mstar: -1e10, m200c: undefined })));
+    assert.ok(Number.isFinite(objectLogMass({ ...infMass, mstar: Number.MIN_VALUE, m200c: undefined })));
+    assert.ok(Number.isFinite(objectLogMass({ ...infMass, mstar: Number.MAX_VALUE, m200c: undefined })));
+
+    const icmFallback = {
+      ...SAMPLE_OBJECTS[4],
+      m200c: Number.NaN,
+      mstar: 3e11,
+    };
+    assert.equal(objectMassMetric(icmFallback), 3e11);
+
+    const mixedPool = [null as unknown as CosmicObject, malformed, infMass, strMass, SAMPLE_OBJECTS[0]];
+    const desc = resolvePickerView(mixedPool, {
+      scale: 'CGM',
+      suiteFilter: null as unknown as string,
+      searchQuery: '  dwarf  ',
+      massBand: undefined as unknown as MassBandId,
+      sortBy: 'mass-desc',
+    });
+    assert.deepEqual(desc.objects.map((o) => o.id), ['cgm-tng-dwarf']);
+
+    const sortedDesc = filterCatalogObjects(mixedPool, {
+      scale: 'CGM',
+      suiteFilter: 'ALL',
+      searchQuery: '',
+      massBand: 'ALL',
+      sortBy: 'mass-desc',
+    });
+    assert.equal(sortedDesc[0], malformed);
+    assert.equal(sortedDesc[1].id, 'cgm-tng-dwarf');
+    // Non-finite masses (Infinity / non-number) must sort last in both directions
+    assert.ok(['cgm-inf', 'cgm-str'].includes(sortedDesc[2].id));
+    assert.ok(['cgm-inf', 'cgm-str'].includes(sortedDesc[3].id));
+
+    const sortedAsc = filterCatalogObjects(mixedPool, {
+      scale: 'CGM',
+      suiteFilter: 'ALL',
+      searchQuery: '',
+      massBand: 'ALL',
+      sortBy: 'mass-asc',
+    });
+    assert.equal(sortedAsc[0].id, 'cgm-tng-dwarf');
+    assert.equal(sortedAsc[1], malformed);
+
+    const sortedByName = filterCatalogObjects(mixedPool, {
+      scale: 'CGM',
+      suiteFilter: 'ALL',
+      searchQuery: '',
+      massBand: 'ALL',
+      sortBy: 'name-asc',
+    });
+    assert.equal(sortedByName.length, 4);
+
+    // Suite key collection ignores null entries and blank/missing suites
+    assert.deepEqual(
+      collectSuiteKeys([null as unknown as CosmicObject, malformed, { ...malformed, suite: '   ' }, SAMPLE_OBJECTS[0]]),
+      ['TNG50-1'],
+    );
+    assert.equal(canonicalSuiteKey(undefined as unknown as string), '');
+    assert.equal(shortSuiteLabel(null as unknown as string), '');
+    assert.equal(shortSuiteLabel('123456789012345678'), '123456789012345678');
+    assert.equal(shortSuiteLabel('1234567890123456789'), '12345678901234567…');
+
+    // Unknown runtime bands and scales fail closed instead of falling through to high/high-z
+    assert.equal(matchesMassBand(SAMPLE_OBJECTS[2], 'bogus' as MassBandId), false);
+    assert.equal(matchesRedshiftBand(SAMPLE_OBJECTS[3], 'bogus' as RedshiftBandId), false);
+    assert.equal(matchesMassBand(null as unknown as CosmicObject, 'high'), false);
+    assert.equal(matchesRedshiftBand(null as unknown as CosmicObject, 'z0'), false);
+    const unknownScaleThresh = massBandThresholds('UNKNOWN' as ScaleId);
+    assert.ok(Number.isNaN(unknownScaleThresh.lowMax));
+    assert.ok(Number.isNaN(unknownScaleThresh.midMax));
+    assert.deepEqual(getMassBandOptions('UNKNOWN' as ScaleId), [{ id: 'ALL', label: 'All Masses' }]);
+
+    // formatObjectOptionLabel handles null, missing fields, -0, and non-finite redshift cleanly
+    assert.equal(formatObjectOptionLabel(null as unknown as CosmicObject), '');
+    assert.equal(formatObjectOptionLabel(malformed, true), '[CGM] (z=0.0)');
+    assert.equal(formatObjectOptionLabel(strMass, false), 'String Mass (TNG50-1, z=0.0)');
+    assert.equal(formatObjectOptionLabel(infMass, false), 'Infinite Mass (TNG50-1, z=0.0)');
   });
 });

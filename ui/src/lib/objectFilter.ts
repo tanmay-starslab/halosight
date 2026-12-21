@@ -37,16 +37,20 @@ export function scaleHasMass(scale: ScaleId): boolean {
  * NaN when the object has no mass (local snapshots); a box size is never read as a mass.
  */
 export function objectMassMetric(obj: CosmicObject): number {
-  const m = obj.scale === 'ICM' ? (obj.m200c ?? obj.mstar) : (obj.mstar ?? obj.m200c);
-  return m ?? Number.NaN;
+  if (!obj) return Number.NaN;
+  const primary = obj.scale === 'ICM' ? obj.m200c : obj.mstar;
+  const secondary = obj.scale === 'ICM' ? obj.mstar : obj.m200c;
+  if (typeof primary === 'number' && Number.isFinite(primary)) return primary;
+  if (typeof secondary === 'number' && Number.isFinite(secondary)) return secondary;
+  return Number.NaN;
 }
 
 /**
- * Returns log10(mass / Msun) for mass-band classification, or NaN if non-positive.
+ * Returns log10(mass / Msun) for mass-band classification, or NaN if non-positive or non-finite.
  */
 export function objectLogMass(obj: CosmicObject): number {
   const m = objectMassMetric(obj);
-  return m > 0 ? Math.log10(m) : Number.NaN;
+  return Number.isFinite(m) && m > 0 ? Math.log10(m) : Number.NaN;
 }
 
 /**
@@ -61,6 +65,8 @@ export function massBandThresholds(scale: ScaleId): { lowMax: number; midMax: nu
       return { lowMax: 9.5, midMax: 11.0 };
     case 'ICM':
       return { lowMax: 14.0, midMax: 14.7 };
+    default:
+      return { lowMax: Number.NaN, midMax: Number.NaN };
   }
 }
 
@@ -83,15 +89,19 @@ export function getMassBandOptions(scale: ScaleId): MassBandOption[] {
         { id: 'mid', label: 'Cluster (14.0–14.7)' },
         { id: 'high', label: 'Rich (≥ 14.7)' },
       ];
+    default:
+      return [{ id: 'ALL', label: 'All Masses' }];
   }
 }
 
 export function matchesMassBand(obj: CosmicObject, band: MassBandId): boolean {
   if (band === 'ALL') return true;
-  if (!scaleHasMass(obj.scale)) return false;
+  if (band !== 'low' && band !== 'mid' && band !== 'high') return false;
+  if (!obj || !scaleHasMass(obj.scale)) return false;
   const logM = objectLogMass(obj);
   if (!Number.isFinite(logM)) return false;
   const { lowMax, midMax } = massBandThresholds(obj.scale);
+  if (!Number.isFinite(lowMax) || !Number.isFinite(midMax) || lowMax > midMax) return false;
   if (band === 'low') return logM < lowMax;
   if (band === 'mid') return logM >= lowMax && logM < midMax;
   return logM >= midMax;
@@ -99,6 +109,8 @@ export function matchesMassBand(obj: CosmicObject, band: MassBandId): boolean {
 
 export function matchesRedshiftBand(obj: CosmicObject, band: RedshiftBandId): boolean {
   if (band === 'ALL') return true;
+  if (band !== 'z0' && band !== 'mid-z' && band !== 'high-z') return false;
+  if (!obj) return false;
   const z = Number.isFinite(obj.redshift) ? obj.redshift : 0;
   if (band === 'z0') return z < 0.1;
   if (band === 'mid-z') return z >= 0.1 && z < 1.0;
@@ -106,16 +118,18 @@ export function matchesRedshiftBand(obj: CosmicObject, band: RedshiftBandId): bo
 }
 
 export function canonicalSuiteKey(suite: string): string {
-  return suite.startsWith('CAMELS') ? 'CAMELS' : suite;
+  const s = typeof suite === 'string' ? suite : '';
+  return s.startsWith('CAMELS') ? 'CAMELS' : s;
 }
 
 export function shortSuiteLabel(suite: string): string {
-  if (suite.startsWith('Gronke-Oh')) return 'Gronke-Oh';
-  if (suite.startsWith('STARFORGE')) return 'STARFORGE';
-  if (suite.startsWith('TIGRESS / PRFM')) return 'TIGRESS-SB';
-  if (suite.startsWith('McCourt-Gronke')) return 'McCourt';
-  if (suite.startsWith('CAMELS')) return 'CAMELS';
-  return suite.length > 18 ? `${suite.slice(0, 17)}…` : suite;
+  const s = typeof suite === 'string' ? suite : '';
+  if (s.startsWith('Gronke-Oh')) return 'Gronke-Oh';
+  if (s.startsWith('STARFORGE')) return 'STARFORGE';
+  if (s.startsWith('TIGRESS / PRFM')) return 'TIGRESS-SB';
+  if (s.startsWith('McCourt-Gronke')) return 'McCourt';
+  if (s.startsWith('CAMELS')) return 'CAMELS';
+  return s.length > 18 ? `${s.slice(0, 17)}…` : s;
 }
 
 /**
@@ -124,7 +138,9 @@ export function shortSuiteLabel(suite: string): string {
 export function collectSuiteKeys(objects: readonly CosmicObject[]): string[] {
   const suiteCounts = new Map<string, number>();
   for (const obj of objects) {
+    if (!obj) continue;
     const key = canonicalSuiteKey(obj.suite);
+    if (!key || !key.trim()) continue;
     suiteCounts.set(key, (suiteCounts.get(key) ?? 0) + 1);
   }
   return Array.from(suiteCounts.entries())
@@ -189,13 +205,13 @@ export interface PickerView {
   sortBy: CatalogSortId;
 }
 
-/** Known masses first, unknown (NaN) masses last, in either direction. */
+/** Known finite masses first, unknown (NaN/non-finite) masses last, in either direction. */
 function byMass(dir: 1 | -1): (a: CosmicObject, b: CosmicObject) => number {
   return (a, b) => {
     const ma = objectMassMetric(a);
     const mb = objectMassMetric(b);
-    const na = Number.isNaN(ma);
-    const nb = Number.isNaN(mb);
+    const na = !Number.isFinite(ma);
+    const nb = !Number.isFinite(mb);
     if (na || nb) return Number(na) - Number(nb);
     return dir * (ma - mb);
   };
@@ -210,13 +226,19 @@ export function resolvePickerView(
   allObjects: readonly CosmicObject[],
   criteria: ObjectFilterCriteria,
 ): PickerView {
-  const isSavedMode = Boolean(criteria.favoritesOnly) || isFavoritesFilter(criteria.suiteFilter);
+  const pool = Array.isArray(allObjects) ? allObjects.filter(Boolean) : [];
+  const suiteFilter = typeof criteria.suiteFilter === 'string' ? criteria.suiteFilter : 'ALL';
+  const isSavedMode = Boolean(criteria.favoritesOnly) || isFavoritesFilter(suiteFilter);
   const favorites = criteria.favorites;
-  const q = criteria.searchQuery.trim().toLowerCase();
+  const q = typeof criteria.searchQuery === 'string' ? criteria.searchQuery.trim().toLowerCase() : '';
   const redshiftBand: RedshiftBandId = criteria.redshiftBand ?? 'ALL';
 
-  const savedPool = allObjects.filter((obj) => (favorites ? favorites.has(obj.id) : false));
-  const sourcePool = isSavedMode ? savedPool : allObjects.filter((obj) => obj.scale === criteria.scale);
+  const savedPool = pool.filter((obj) =>
+    favorites && typeof favorites.has === 'function' && typeof obj.id === 'string'
+      ? favorites.has(obj.id)
+      : false,
+  );
+  const sourcePool = isSavedMode ? savedPool : pool.filter((obj) => obj.scale === criteria.scale);
 
   const normalizedRedshift = (o: CosmicObject): number =>
     Number.isFinite(o.redshift) ? o.redshift : 0;
@@ -227,26 +249,32 @@ export function resolvePickerView(
     savedCount: savedPool.length,
     distinctRedshifts: new Set(sourcePool.map(normalizedRedshift)).size,
   });
-  const massBand: MassBandId = rules.massFilter.enabled ? criteria.massBand : 'ALL';
+  const requestedMassBand: MassBandId = criteria.massBand ?? 'ALL';
+  const massBand: MassBandId = rules.massFilter.enabled ? requestedMassBand : 'ALL';
   const sortBy = effectiveSort(criteria.sortBy, rules);
 
   let filtered = sourcePool.filter((obj) => {
-    if (!isSavedMode && criteria.suiteFilter !== 'ALL') {
-      if (criteria.suiteFilter === 'CAMELS') {
-        if (!obj.suite.startsWith('CAMELS')) return false;
-      } else if (obj.suite !== criteria.suiteFilter) {
+    const suite = typeof obj.suite === 'string' ? obj.suite : '';
+    if (!isSavedMode && suiteFilter !== 'ALL') {
+      if (suiteFilter === 'CAMELS') {
+        if (!suite.startsWith('CAMELS')) return false;
+      } else if (suite !== suiteFilter) {
         return false;
       }
     }
     if (!matchesMassBand(obj, massBand)) return false;
     if (!matchesRedshiftBand(obj, redshiftBand)) return false;
     if (!q) return true;
+    const name = typeof obj.name === 'string' ? obj.name : '';
+    const massLabel = typeof obj.massLabel === 'string' ? obj.massLabel : '';
+    const id = typeof obj.id === 'string' ? obj.id : '';
+    const scale = typeof obj.scale === 'string' ? obj.scale : '';
     return (
-      obj.name.toLowerCase().includes(q) ||
-      obj.suite.toLowerCase().includes(q) ||
-      obj.massLabel.toLowerCase().includes(q) ||
-      obj.id.toLowerCase().includes(q) ||
-      (isSavedMode && obj.scale.toLowerCase().includes(q))
+      name.toLowerCase().includes(q) ||
+      suite.toLowerCase().includes(q) ||
+      massLabel.toLowerCase().includes(q) ||
+      id.toLowerCase().includes(q) ||
+      (isSavedMode && scale.toLowerCase().includes(q))
     );
   });
 
@@ -259,7 +287,11 @@ export function resolvePickerView(
       (a, b) => normalizedRedshift(b) - normalizedRedshift(a) || byMass(-1)(a, b),
     );
   } else if (sortBy === 'name-asc') {
-    filtered = [...filtered].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    filtered = [...filtered].sort((a, b) => {
+      const na = typeof a.name === 'string' ? a.name : '';
+      const nb = typeof b.name === 'string' ? b.name : '';
+      return na.localeCompare(nb, undefined, { numeric: true });
+    });
   }
 
   return { objects: filtered, rules, savedCount: savedPool.length, massBand, sortBy };
@@ -277,7 +309,13 @@ export function filterCatalogObjects(
  * with zero dot separators.
  */
 export function formatObjectOptionLabel(obj: CosmicObject, includeScale = false): string {
+  if (!obj) return '';
   const suite = shortSuiteLabel(obj.suite);
-  const prefix = includeScale ? `[${obj.scale}] ` : '';
-  return `${prefix}${obj.name} (${suite}, z=${obj.redshift.toFixed(1)})`;
+  const name = typeof obj.name === 'string' ? obj.name : '';
+  const scale = typeof obj.scale === 'string' ? obj.scale : '';
+  const rawZ = Number.isFinite(obj.redshift) ? obj.redshift : 0;
+  const z = Object.is(rawZ, -0) ? 0 : rawZ;
+  const prefix = includeScale && scale ? `[${scale}] ` : '';
+  const meta = suite ? `${suite}, z=${z.toFixed(1)}` : `z=${z.toFixed(1)}`;
+  return name ? `${prefix}${name} (${meta})` : `${prefix}(${meta})`;
 }

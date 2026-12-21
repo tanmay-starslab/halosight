@@ -58,6 +58,7 @@ export interface ScaleUnitConversion {
 
 const SUPERSCRIPT_MAP: Readonly<Record<string, string>> = {
   '-': '⁻',
+  '+': '⁺',
   '0': '⁰',
   '1': '¹',
   '2': '²',
@@ -68,11 +69,14 @@ const SUPERSCRIPT_MAP: Readonly<Record<string, string>> = {
   '7': '⁷',
   '8': '⁸',
   '9': '⁹',
+  e: 'ᵉ',
 };
 
 /** Format an integer exponent as Unicode superscript digits (e.g. `-9 -> ⁻⁹`). */
 export function toUnicodeSupInt(exp: number): string {
-  const s = String(Math.round(exp));
+  if (!Number.isFinite(exp)) return '⁰';
+  const rounded = Math.round(exp) || 0;
+  const s = String(rounded);
   let out = '';
   for (let i = 0; i < s.length; i += 1) {
     const ch = s[i];
@@ -84,18 +88,14 @@ export function toUnicodeSupInt(exp: number): string {
 /** Format a positive physical quantity cleanly without middle dots or NaN leaks. */
 export function formatSciValue(val: number): string {
   if (!Number.isFinite(val) || val <= 0) return '0';
-  if (val >= 0.1 && val < 1000) {
-    if (val >= 100) return val.toFixed(0);
-    if (val >= 10) return val.toFixed(1);
+  if (val >= 0.1 && val < 999.5) {
+    if (val >= 99.95) return val.toFixed(0);
+    if (val >= 9.995) return val.toFixed(1);
     return val.toFixed(2);
   }
-  let exp = Math.floor(Math.log10(val));
-  const mant = val / Math.pow(10, exp);
-  let mantStr = mant.toFixed(1);
-  if (mantStr === '10.0') {
-    exp += 1;
-    mantStr = '1.0';
-  }
+  const [mantStr, expStr] = val.toExponential(1).split('e');
+  const exp = Number.parseInt(expStr, 10);
+  if (!Number.isFinite(exp)) return '0';
   return `${mantStr} × 10${toUnicodeSupInt(exp)}`;
 }
 
@@ -126,6 +126,8 @@ export function formatDominantPhysicalSpan(pc: number): string {
       return `${formatSciValue(pc / 1e6)} Mpc`;
     case 'gpc':
       return `${formatSciValue(pc / 1e9)} Gpc`;
+    default:
+      return `${formatSciValue(pc * PC_TO_KM)} km`;
   }
 }
 
@@ -136,19 +138,44 @@ export function formatDominantPhysicalSpan(pc: number): string {
 export function formatLightTravelTime(pc: number): string {
   if (!Number.isFinite(pc) || pc <= 0) return '0 ms';
   const ly = pc * PC_TO_LY;
+  if (!Number.isFinite(ly)) {
+    return `${formatSciValue((pc / 1e9) * PC_TO_LY)} Gyr`;
+  }
   const sec = ly * SEC_PER_YR;
   if (sec < 1) {
     const ms = sec * 1000;
-    return `${ms >= 10 ? ms.toFixed(0) : ms.toFixed(1)} ms`;
+    if (ms >= 999.5) return '1.0 s';
+    if (ms < 0.05) return '< 0.1 ms';
+    return `${ms >= 9.95 ? ms.toFixed(0) : ms.toFixed(1)} ms`;
   }
-  if (sec < 60) return `${sec.toFixed(1)} s`;
-  if (sec < 3600) return `${(sec / 60).toFixed(1)} min`;
-  if (sec < 86400) return `${(sec / 3600).toFixed(1)} hr`;
+  if (sec < 60) {
+    return sec >= 59.95 ? '1.0 min' : `${sec.toFixed(1)} s`;
+  }
+  if (sec < 3600) {
+    const min = sec / 60;
+    return min >= 59.95 ? '1.0 hr' : `${min.toFixed(1)} min`;
+  }
+  if (sec < 86400) {
+    const hr = sec / 3600;
+    return hr >= 23.95 ? '1.0 days' : `${hr.toFixed(1)} hr`;
+  }
   if (ly < 1) return `${(sec / 86400).toFixed(1)} days`;
-  if (ly < 1e3) return `${ly < 10 ? ly.toFixed(2) : ly.toFixed(0)} yr`;
-  if (ly < 1e6) return `${(ly / 1e3).toFixed(ly < 1e4 ? 2 : 1)} kyr`;
-  if (ly < 1e9) return `${(ly / 1e6).toFixed(ly < 1e7 ? 2 : 1)} Myr`;
-  return `${(ly / 1e9).toFixed(2)} Gyr`;
+  if (ly < 1e3) {
+    if (ly >= 999.5) return '1.00 kyr';
+    return `${ly < 9.995 ? ly.toFixed(2) : ly.toFixed(0)} yr`;
+  }
+  if (ly < 1e6) {
+    const kyr = ly / 1e3;
+    if (kyr >= 999.95) return '1.00 Myr';
+    return `${kyr.toFixed(kyr < 9.995 ? 2 : 1)} kyr`;
+  }
+  if (ly < 1e9) {
+    const myr = ly / 1e6;
+    if (myr >= 999.95) return '1.00 Gyr';
+    return `${myr.toFixed(myr < 9.995 ? 2 : 1)} Myr`;
+  }
+  const gyr = ly / 1e9;
+  return gyr >= 999.995 ? `${formatSciValue(gyr)} Gyr` : `${gyr.toFixed(2)} Gyr`;
 }
 
 /**
@@ -158,7 +185,7 @@ export function formatLightTravelTime(pc: number): string {
  */
 export function logPcToUnits(log10Pc: number): ScaleUnitConversion {
   const safeLog = Number.isFinite(log10Pc)
-    ? Math.max(-15, Math.min(15, log10Pc))
+    ? Math.max(-15, Math.min(15, log10Pc)) || 0
     : 0;
   const pc = Math.pow(10, safeLog);
   const km = pc * PC_TO_KM;
@@ -196,10 +223,14 @@ export function findNearestRungIndex(
   if (rungs.length === 0) return 0;
   const safeLog = Number.isFinite(log10Pc) ? log10Pc : 0;
   let bestIdx = 0;
-  let bestDist = Math.abs(safeLog - rungs[0].log10Pc);
-  for (let i = 1; i < rungs.length; i += 1) {
-    const d = Math.abs(safeLog - rungs[i].log10Pc);
-    if (d < bestDist) {
+  let bestDist = Number.POSITIVE_INFINITY;
+  let foundFinite = false;
+  for (let i = 0; i < rungs.length; i += 1) {
+    const anchor = rungs[i]?.log10Pc;
+    if (!Number.isFinite(anchor)) continue;
+    const d = Math.abs(safeLog - anchor);
+    if (!foundFinite || d < bestDist) {
+      foundFinite = true;
       bestDist = d;
       bestIdx = i;
     }
