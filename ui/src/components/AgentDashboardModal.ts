@@ -325,8 +325,8 @@ const TASK_EXEC_TIMEOUT_MS = 90_000;
 const MAX_TASKS = 200;
 const MAX_TASK_TRACE_ENTRIES = 50;
 const MAX_ARTIFACTS = 200;
-const MAX_SKILLS = 100;
-const MAX_AUTOMATIONS = 100;
+const MAX_SKILLS = 200;
+const MAX_AUTOMATIONS = 200;
 const MAX_MANIFEST_TOOLS = 200;
 const MAX_AGENT_STEPS = 20;
 const MAX_CONTENT_PREVIEW_CHARS = 16_000;
@@ -1690,7 +1690,11 @@ export class AgentDashboardModal {
       if (!isCurrent()) return;
 
       const failedEndpoints: string[] = [];
-      const parseEndpointJson = async <T>(label: string, res: Response): Promise<T | null> => {
+      const parseEndpointJson = async <T>(
+        label: string,
+        res: Response,
+        arrayKey: string,
+      ): Promise<T | null> => {
         if (!res.ok) {
           failedEndpoints.push(`${label} (HTTP ${res.status})`);
           return null;
@@ -1701,6 +1705,10 @@ export class AgentDashboardModal {
             failedEndpoints.push(`${label} (invalid JSON)`);
             return null;
           }
+          if (!Array.isArray(parsed[arrayKey])) {
+            failedEndpoints.push(`${label} (unexpected payload)`);
+            return null;
+          }
           return parsed as T;
         } catch {
           failedEndpoints.push(`${label} (invalid JSON)`);
@@ -1709,11 +1717,11 @@ export class AgentDashboardModal {
       };
 
       const [tasksData, artData, skillsData, autoData, manifestData] = await Promise.all([
-        parseEndpointJson<{ tasks?: AiTask[] }>('tasks', tasksRes),
-        parseEndpointJson<{ artifacts?: AiArtifact[] }>('artifacts', artRes),
-        parseEndpointJson<{ skills?: AiSkill[]; skills_dir?: string }>('skills', skillsRes),
-        parseEndpointJson<{ automations?: AiAutomation[] }>('automations', autoRes),
-        parseEndpointJson<AiToolsManifest>('tools', toolsRes),
+        parseEndpointJson<{ tasks?: AiTask[] }>('tasks', tasksRes, 'tasks'),
+        parseEndpointJson<{ artifacts?: AiArtifact[] }>('artifacts', artRes, 'artifacts'),
+        parseEndpointJson<{ skills?: AiSkill[]; skills_dir?: string }>('skills', skillsRes, 'skills'),
+        parseEndpointJson<{ automations?: AiAutomation[] }>('automations', autoRes, 'automations'),
+        parseEndpointJson<AiToolsManifest>('tools', toolsRes, 'tools'),
       ]);
       if (!isCurrent()) return;
 
@@ -1727,33 +1735,37 @@ export class AgentDashboardModal {
         this.detectedProviders = detected;
         this.syncDefaultUseServerEnv();
       }
-      if (tasksData) {
-        this.tasks = Array.isArray(tasksData.tasks)
-          ? (tasksData.tasks.filter(isRecord).slice(-MAX_TASKS) as unknown as AiTask[])
-          : [];
+      if (tasksData && Array.isArray(tasksData.tasks)) {
+        this.tasks = tasksData.tasks.filter(isRecord).slice(-MAX_TASKS) as unknown as AiTask[];
       }
-      if (artData) {
-        this.artifacts = Array.isArray(artData.artifacts)
-          ? (artData.artifacts.filter(isRecord).slice(-MAX_ARTIFACTS) as unknown as AiArtifact[])
-          : [];
+      if (artData && Array.isArray(artData.artifacts)) {
+        this.artifacts = artData.artifacts.filter(isRecord).slice(-MAX_ARTIFACTS) as unknown as AiArtifact[];
       }
-      if (skillsData) {
-        this.skills = Array.isArray(skillsData.skills)
-          ? (skillsData.skills.filter(isRecord).slice(0, MAX_SKILLS) as unknown as AiSkill[])
-          : [];
+      if (skillsData && Array.isArray(skillsData.skills)) {
+        const validSkills = skillsData.skills.filter(isRecord);
+        if (validSkills.length <= MAX_SKILLS) {
+          this.skills = validSkills as unknown as AiSkill[];
+        } else {
+          const userSkills = validSkills.filter((s) => s.source === 'user').slice(-MAX_SKILLS);
+          const builtinBudget = Math.max(0, MAX_SKILLS - userSkills.length);
+          const builtinSkills = validSkills
+            .filter((s) => s.source !== 'user')
+            .slice(0, builtinBudget);
+          this.skills = [...builtinSkills, ...userSkills] as unknown as AiSkill[];
+        }
         if (typeof skillsData.skills_dir === 'string' && skillsData.skills_dir) {
           this.skillsDir = skillsData.skills_dir;
         }
       }
-      if (autoData) {
-        this.automations = Array.isArray(autoData.automations)
-          ? (autoData.automations.filter(isRecord).slice(0, MAX_AUTOMATIONS) as unknown as AiAutomation[])
-          : [];
+      if (autoData && Array.isArray(autoData.automations)) {
+        this.automations = autoData.automations
+          .filter(isRecord)
+          .slice(-MAX_AUTOMATIONS) as unknown as AiAutomation[];
       }
-      if (manifestData) {
-        const safeTools = Array.isArray(manifestData.tools)
-          ? (manifestData.tools.filter(isRecord).slice(0, MAX_MANIFEST_TOOLS) as unknown as AiToolSpec[])
-          : [];
+      if (manifestData && Array.isArray(manifestData.tools)) {
+        const safeTools = manifestData.tools
+          .filter(isRecord)
+          .slice(0, MAX_MANIFEST_TOOLS) as unknown as AiToolSpec[];
         this.manifest = {
           ...manifestData,
           tools: safeTools,
@@ -2506,7 +2518,7 @@ export class AgentDashboardModal {
         const selected = allowed && entry.name === allowedTools[0]?.name ? ' selected' : '';
         const disabled = allowed ? '' : ' disabled';
         const label = allowed ? entry.label : `${entry.label} (disabled in Settings)`;
-        return `<option value="${escapeHtml(entry.name)}"${selected}${disabled}>${escapeHtml(label)}</option>`;
+        return `<option value="${escapeText(entry.name)}"${selected}${disabled}>${escapeText(label)}</option>`;
       })
       .join('');
 
@@ -2529,7 +2541,7 @@ export class AgentDashboardModal {
             ${this.skills
               .map(
                 (s) =>
-                  `<option value="${escapeHtml(s.id)}">${escapeHtml(s.title)}</option>`,
+                  `<option value="${escapeText(s.id)}">${escapeText(s.title)}</option>`,
               )
               .join('')}
           </select>
@@ -2547,7 +2559,7 @@ export class AgentDashboardModal {
       ${
         this.pendingConfirmTask
           ? `<div class="agent-ws-goal-confirm" role="alert" data-task-confirm-banner>
-               <span>Confirmation required to run <strong>${escapeHtml(this.pendingConfirmTask.title)}</strong> under policy <code class="agent-ws-code">${escapeHtml(this.execPolicy)}</code>.</span>
+               <span>Confirmation required to run <strong>${escapeText(this.pendingConfirmTask.title)}</strong> under policy <code class="agent-ws-code">${escapeText(this.execPolicy)}</code>.</span>
                <div class="agent-ws-card-actions">
                  <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-task-confirm-run ${this.taskBusy ? 'disabled' : ''}>Confirm and Run</button>
                  <button type="button" class="agent-ws-btn" data-task-confirm-dismiss>Dismiss</button>
@@ -2686,7 +2698,7 @@ export class AgentDashboardModal {
             ${this.tasks
               .map(
                 (t) =>
-                  `<option value="${escapeHtml(t.id)}">${escapeHtml(t.id)} (${escapeHtml(t.title)})</option>`,
+                  `<option value="${escapeText(t.id)}">${escapeText(t.id)} (${escapeText(t.title)})</option>`,
               )
               .join('')}
           </select>
@@ -2939,15 +2951,15 @@ export class AgentDashboardModal {
       const lastRunHtml =
         lastRunStatus || auto.last_run_at
           ? `
-            <div class="agent-ws-meta-row" data-auto-last-run="${escapeHtml(auto.id)}">
+            <div class="agent-ws-meta-row" data-auto-last-run="${escapeText(auto.id)}">
               ${
                 lastRunStatus
-                  ? `<span class="agent-ws-pill is-${escapeHtml(lastRunStatus)}">${escapeHtml(lastRunStatus)}</span>`
+                  ? `<span class="agent-ws-pill is-${escapeText(lastRunStatus)}">${escapeText(lastRunStatus)}</span>`
                   : ''
               }
               ${
                 lastRunSummary
-                  ? `<span class="agent-ws-muted">${escapeHtml(lastRunSummary)}</span>`
+                  ? `<span class="agent-ws-muted">${escapeText(lastRunSummary)}</span>`
                   : ''
               }
               ${
@@ -2957,7 +2969,7 @@ export class AgentDashboardModal {
               }
               ${
                 lastArtifactId
-                  ? `<button type="button" class="agent-ws-btn" data-jump-auto-artifact="${escapeHtml(lastArtifactId)}" aria-label="View Artifact for ${escapeHtml(auto.name)}">View Artifact</button>`
+                  ? `<button type="button" class="agent-ws-btn" data-jump-auto-artifact="${escapeText(lastArtifactId)}" aria-label="View Artifact for ${escapeText(auto.name)}">View Artifact</button>`
                   : ''
               }
             </div>
@@ -2966,25 +2978,25 @@ export class AgentDashboardModal {
       card.innerHTML = `
         <div class="agent-ws-card-top">
           <div class="agent-ws-card-title-row">
-            <strong class="agent-ws-card-title">${escapeHtml(auto.name)}</strong>
-            <span class="agent-ws-badge">${escapeHtml(TRIGGER_LABELS[auto.trigger] ?? auto.trigger)}</span>
+            <strong class="agent-ws-card-title">${escapeText(auto.name)}</strong>
+            <span class="agent-ws-badge">${escapeText(TRIGGER_LABELS[auto.trigger] ?? auto.trigger)}</span>
             <span class="agent-ws-badge">${auto.require_confirmation ? 'Confirm first' : 'Auto run'}</span>
           </div>
           <div class="agent-ws-card-actions">
-            <button type="button" class="agent-ws-btn ${!runDisabled ? 'agent-ws-btn-primary' : ''}" data-run-auto="${escapeHtml(auto.id)}" aria-label="${escapeHtml(runLabel)} ${escapeHtml(auto.name)}" data-tooltip="${escapeHtml(runTitle)}" ${runDisabled ? 'disabled' : ''}>
-              ${escapeHtml(runLabel)}
+            <button type="button" class="agent-ws-btn ${!runDisabled ? 'agent-ws-btn-primary' : ''}" data-run-auto="${escapeText(auto.id)}" aria-label="${escapeText(runLabel)} ${escapeText(auto.name)}" data-tooltip="${escapeText(runTitle)}" ${runDisabled ? 'disabled' : ''}>
+              ${escapeText(runLabel)}
             </button>
             ${
               this.runningAutomationId === auto.id
-                ? `<button type="button" class="agent-ws-btn" data-cancel-auto="${escapeHtml(auto.id)}">Cancel</button>`
+                ? `<button type="button" class="agent-ws-btn" data-cancel-auto="${escapeText(auto.id)}">Cancel</button>`
                 : ''
             }
-            <button type="button" class="agent-ws-btn ${auto.enabled ? 'agent-ws-btn-primary' : ''}" data-toggle-auto="${escapeHtml(auto.id)}">
+            <button type="button" class="agent-ws-btn ${auto.enabled ? 'agent-ws-btn-primary' : ''}" data-toggle-auto="${escapeText(auto.id)}">
               ${auto.enabled ? 'Enabled' : 'Disabled'}
             </button>
           </div>
         </div>
-        ${auto.description ? `<p class="agent-ws-desc">${escapeHtml(auto.description)}</p>` : ''}
+        ${auto.description ? `<p class="agent-ws-desc">${escapeText(auto.description)}</p>` : ''}
         <div class="agent-ws-chip-row">${stepsHtml}</div>
         ${lastRunHtml}
       `;
@@ -3881,11 +3893,19 @@ export class AgentDashboardModal {
         return false;
       }
 
+      const artObj = isRecord(data.artifact) ? data.artifact : null;
+      const runObj = isRecord(data.run) ? data.run : null;
+      const artVer =
+        artObj && typeof artObj.version === 'number' && Number.isFinite(artObj.version)
+          ? artObj.version
+          : 1;
       this.onNotify?.(
         `Ran ${auto.name}`,
-        data.artifact
-          ? `Artifact ${data.artifact.name} v${data.artifact.version}`
-          : data.run?.summary,
+        artObj && typeof artObj.name === 'string'
+          ? `Artifact ${artObj.name} v${artVer}`
+          : typeof runObj?.summary === 'string'
+            ? runObj.summary
+            : undefined,
       );
       if (!this.destroyed && this.openState) {
         await this.refreshAll();

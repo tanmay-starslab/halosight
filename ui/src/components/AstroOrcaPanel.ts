@@ -1305,34 +1305,42 @@ export class AstroOrcaPanel {
     signal: AbortSignal,
   ): Promise<T> {
     const res = await this.fetchImpl(this.apiUrl(path), { ...init, signal });
-    let parsed: Record<string, unknown> = {};
+    let parsed: unknown = null;
+    let invalidJson = false;
+    let textFallbackError = '';
     if (typeof res.text === 'function') {
       const text = await res.text();
       if (text.trim()) {
         try {
-          const val = JSON.parse(text);
-          parsed = val && typeof val === 'object' ? (val as Record<string, unknown>) : {};
+          parsed = JSON.parse(text);
         } catch {
-          parsed = { error: text.trim().slice(0, 240) };
+          invalidJson = true;
+          textFallbackError = text.trim().slice(0, 240);
         }
+      } else {
+        invalidJson = true;
       }
     } else if (typeof res.json === 'function') {
-      const val = await res.json().catch(() => null);
-      if (val && typeof val === 'object') {
-        parsed = val as Record<string, unknown>;
+      try {
+        parsed = await res.json();
+      } catch {
+        invalidJson = true;
       }
     }
     if (!res.ok) {
       const detail =
-        typeof parsed.error === 'string' && parsed.error.trim()
+        isRecord(parsed) && typeof parsed.error === 'string' && parsed.error.trim()
           ? parsed.error.trim()
-          : '';
+          : textFallbackError;
       const msg = detail
         ? detail.includes(`HTTP ${res.status}`)
           ? detail
           : `HTTP ${res.status}: ${detail}`
         : `Request failed with HTTP ${res.status}.`;
       throw new Error(msg);
+    }
+    if (invalidJson || !isRecord(parsed)) {
+      throw new Error('Received invalid JSON payload.');
     }
     return parsed as T;
   }
@@ -1535,6 +1543,9 @@ export class AstroOrcaPanel {
         this.floatingHostEl = null;
         if (!this.containerEl) {
           this.clearSlurmPollTimer();
+          this.slurmStatusAbort?.abort();
+          this.slurmStatusAbort = null;
+          this.loadingSlurmStatus = false;
         }
         this.onFloatChange?.(false);
         this.render();
@@ -1592,16 +1603,18 @@ export class AstroOrcaPanel {
       let dagOk = false;
 
       if (tplRes.ok) {
-        this.templates = Array.isArray(tplRes.data.templates)
-          ? tplRes.data.templates
-              .map(normalizeDagTemplate)
-              .filter((t): t is DagTemplate => t !== null)
-              .slice(0, MAX_DAG_TEMPLATES)
-          : [];
-        if (!this.selectedTemplateId && this.templates.length > 0) {
-          this.selectedTemplateId = this.templates[0].id;
+        if (!isRecord(tplRes.data) || !Array.isArray(tplRes.data.templates)) {
+          errors.push('Failed to load starter templates: unexpected response payload.');
+        } else {
+          this.templates = tplRes.data.templates
+            .map(normalizeDagTemplate)
+            .filter((t): t is DagTemplate => t !== null)
+            .slice(0, MAX_DAG_TEMPLATES);
+          if (!this.selectedTemplateId && this.templates.length > 0) {
+            this.selectedTemplateId = this.templates[0].id;
+          }
+          tplOk = true;
         }
-        tplOk = true;
       } else {
         errors.push(
           tplRes.err instanceof Error
@@ -1611,39 +1624,41 @@ export class AstroOrcaPanel {
       }
 
       if (dagRes.ok) {
-        this.dags = Array.isArray(dagRes.data.dags)
-          ? dagRes.data.dags
-              .map(normalizeWorkflowDag)
-              .filter((d): d is WorkflowDag => d !== null)
-              .slice(0, MAX_DAGS_LIST)
-          : [];
-        const liveDagIds = new Set(this.dags.map((d) => d.id));
-        for (const key of Array.from(this.nodeSlurmStatus.keys())) {
-          const sep = key.indexOf(':');
-          const keyDagId = sep >= 0 ? key.slice(0, sep) : key;
-          if (!liveDagIds.has(keyDagId)) {
-            this.nodeSlurmStatus.delete(key);
+        if (!isRecord(dagRes.data) || !Array.isArray(dagRes.data.dags)) {
+          errors.push('Failed to load workflow DAGs: unexpected response payload.');
+        } else {
+          this.dags = dagRes.data.dags
+            .map(normalizeWorkflowDag)
+            .filter((d): d is WorkflowDag => d !== null)
+            .slice(0, MAX_DAGS_LIST);
+          const liveDagIds = new Set(this.dags.map((d) => d.id));
+          for (const key of Array.from(this.nodeSlurmStatus.keys())) {
+            const sep = key.indexOf(':');
+            const keyDagId = sep >= 0 ? key.slice(0, sep) : key;
+            if (!liveDagIds.has(keyDagId)) {
+              this.nodeSlurmStatus.delete(key);
+            }
           }
-        }
-        for (const key of Array.from(this.gateNotes.keys())) {
-          const sep = key.indexOf(':');
-          const keyDagId = sep >= 0 ? key.slice(0, sep) : key;
-          if (!liveDagIds.has(keyDagId)) {
-            this.gateNotes.delete(key);
+          for (const key of Array.from(this.gateNotes.keys())) {
+            const sep = key.indexOf(':');
+            const keyDagId = sep >= 0 ? key.slice(0, sep) : key;
+            if (!liveDagIds.has(keyDagId)) {
+              this.gateNotes.delete(key);
+            }
           }
+          this.onDagCountChange?.(this.dags.length);
+          if (this.activeDagId && !this.dags.some((d) => d.id === this.activeDagId)) {
+            this.activeDagId = this.dags[0]?.id ?? null;
+          } else if (!this.activeDagId && this.dags.length > 0) {
+            this.activeDagId = this.dags[0].id;
+          }
+          const active = this.getActiveDag();
+          if (active && (!this.selectedNodeId || !active.nodes.some((n) => n.id === this.selectedNodeId))) {
+            const pending = active.nodes.find((n) => n.status === 'pending_approval');
+            this.selectedNodeId = pending?.id ?? active.nodes[0]?.id ?? null;
+          }
+          dagOk = true;
         }
-        this.onDagCountChange?.(this.dags.length);
-        if (this.activeDagId && !this.dags.some((d) => d.id === this.activeDagId)) {
-          this.activeDagId = this.dags[0]?.id ?? null;
-        } else if (!this.activeDagId && this.dags.length > 0) {
-          this.activeDagId = this.dags[0].id;
-        }
-        const active = this.getActiveDag();
-        if (active && (!this.selectedNodeId || !active.nodes.some((n) => n.id === this.selectedNodeId))) {
-          const pending = active.nodes.find((n) => n.status === 'pending_approval');
-          this.selectedNodeId = pending?.id ?? active.nodes[0]?.id ?? null;
-        }
-        dagOk = true;
       } else {
         errors.push(
           dagRes.err instanceof Error

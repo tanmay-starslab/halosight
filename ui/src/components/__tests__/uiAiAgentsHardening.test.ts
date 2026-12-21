@@ -219,7 +219,8 @@ describe('ui.ai.agents hardening: WorkerSupervisorPanel', () => {
 
   it('recovers from malformed/empty API payloads and enforces worker/log/message/artifact bounds', async () => {
     await withDom(async ({ document }) => {
-      let mode: 'malformed_list' | 'null_list' | 'partial_and_huge' | 'bad_health' = 'malformed_list';
+      let mode: 'malformed_list' | 'null_list' | 'partial_and_huge' | 'bad_health' | 'bad_workers_prop' =
+        'malformed_list';
 
       const fetchFn: typeof fetch = (input) => {
         const url = String(input);
@@ -237,6 +238,9 @@ describe('ui.ai.agents hardening: WorkerSupervisorPanel', () => {
         }
         if (mode === 'null_list') {
           return Promise.resolve(makeJsonRes(null));
+        }
+        if (mode === 'bad_workers_prop') {
+          return Promise.resolve(makeJsonRes({ workers: 'bad' }));
         }
         const bigLine = 'X'.repeat(80_000);
         const workers = [
@@ -313,6 +317,18 @@ describe('ui.ai.agents hardening: WorkerSupervisorPanel', () => {
         mode = 'bad_health';
         await panel.refreshAll(false);
         assert.equal(panel.getWorkers().length, 200, 'malformed health JSON must not wipe valid worker roster');
+
+        mode = 'bad_workers_prop';
+        await panel.refreshAll(false);
+        assert.equal(
+          panel.getWorkers().length,
+          200,
+          'non-array workers payload must retain cached worker roster',
+        );
+        assert.ok(
+          container.querySelector('[data-worker-banner-alert]')?.textContent?.includes('unexpected payload'),
+          'non-array workers payload must display error banner',
+        );
 
         const spawnInvalid = await panel.spawnWorker({
           name: 'bad-resp',
@@ -422,6 +438,27 @@ describe('ui.ai.agents hardening: AstroOrcaPanel', () => {
           '<div data-marker="kept">kept</div>',
           'destroy must not re-render into docked container during dockStudio()',
         );
+
+        // Closing a floated window while detached must abort any in-flight slurmStatusAbort.
+        const panel2 = new AstroOrcaPanel({
+          apiBase: 'http://127.0.0.1:8790',
+          fetchImpl,
+          floatingWindowManager: mgr,
+        });
+        const floatHandle = panel2.floatStudio();
+        assert.ok(floatHandle);
+        let detachedSignal: AbortSignal | undefined;
+        slurmCalls = 0;
+        void panel2.refreshNodeSlurmStatus('dag-slurm-1', 'n-1');
+        detachedSignal = firstSignal;
+        assert.equal(detachedSignal?.aborted, false);
+        floatHandle.close();
+        assert.equal(
+          detachedSignal?.aborted,
+          true,
+          'closing floated window while detached must abort in-flight slurmStatusAbort',
+        );
+        panel2.destroy();
       } finally {
         panel.destroy();
         mgr.dispose();
@@ -434,10 +471,14 @@ describe('ui.ai.agents hardening: AstroOrcaPanel', () => {
       let phase = 1;
       const hugePayload = 'P'.repeat(25_000);
       const hugeTail = 'BEGIN-' + 'Z'.repeat(24_000) + '-TAIL-END';
+      const dagCounts: number[] = [];
 
       const fetchImpl: typeof fetch = (input) => {
         const url = String(input);
         if (url.endsWith('/api/orchestrator/templates')) {
+          if (phase === 3) {
+            return Promise.resolve(makeJsonRes({ templates: 'bad' }));
+          }
           return Promise.resolve(
             makeJsonRes({
               templates: [
@@ -449,7 +490,7 @@ describe('ui.ai.agents hardening: AstroOrcaPanel', () => {
           );
         }
         if (url.endsWith('/api/orchestrator/dags')) {
-          if (phase === 1) {
+          if (phase === 1 || phase === 2) {
             return Promise.resolve(
               makeJsonRes({
                 dags: [
@@ -485,6 +526,9 @@ describe('ui.ai.agents hardening: AstroOrcaPanel', () => {
               }),
             );
           }
+          if (phase === 3) {
+            return Promise.resolve(new Response('<html>502 Bad Gateway</html>', { status: 200 }));
+          }
           return Promise.resolve(makeJsonRes({ dags: [] }));
         }
         if (url.includes('/slurm-status')) {
@@ -509,6 +553,7 @@ describe('ui.ai.agents hardening: AstroOrcaPanel', () => {
       const panel = new AstroOrcaPanel({
         apiBase: 'http://127.0.0.1:8790',
         fetchImpl,
+        onDagCountChange: (count) => dagCounts.push(count),
       });
 
       try {
@@ -533,9 +578,37 @@ describe('ui.ai.agents hardening: AstroOrcaPanel', () => {
         // Null slurm-status payload must fail gracefully without overwriting cache.
         phase = 2;
         assert.equal(await panel.refreshNodeSlurmStatus('dag-1', 'n-1'), null);
+        assert.equal(
+          panel.getNodeSlurmStatus('dag-1', 'n-1')?.slurm_status,
+          'running',
+          'invalid slurm-status payload must preserve cached entry',
+        );
 
-        // Refreshing when dag-1 disappears must prune cached slurm status entry.
+        // Malformed HTTP 200 payloads (non-JSON HTML or non-array templates) must surface error & retain cached state.
+        phase = 3;
+        const countCallsBeforeMalformed = dagCounts.length;
         await panel.refresh();
+        assert.equal(panel.getTemplates().length, 1, 'malformed templates payload must retain cached templates');
+        assert.equal(panel.getDags().length, 1, 'malformed dags payload must retain cached dags');
+        assert.equal(
+          panel.getNodeSlurmStatus('dag-1', 'n-1')?.slurm_status,
+          'running',
+          'malformed dags payload must not prune cached nodeSlurmStatus',
+        );
+        assert.equal(
+          dagCounts.length,
+          countCallsBeforeMalformed,
+          'malformed dags payload must not emit onDagCountChange(0)',
+        );
+        assert.ok(
+          container.querySelector('.agent-ws-status.is-error[role="alert"]')?.textContent?.includes('Failed to load'),
+          'malformed list payload must display error message',
+        );
+
+        // Refreshing when dag-1 genuinely disappears must prune cached slurm status entry.
+        phase = 4;
+        await panel.refresh();
+        assert.equal(panel.getDags().length, 0);
         assert.equal(panel.getNodeSlurmStatus('dag-1', 'n-1'), null);
       } finally {
         panel.destroy();
@@ -551,6 +624,8 @@ describe('ui.ai.agents hardening: AgentDashboardModal', () => {
       (globalThis as Record<string, unknown>).FormData = (window as unknown as { FormData: unknown }).FormData;
       let execSignal: AbortSignal | undefined;
       let resolveExec!: (res: Response) => void;
+      let skillSignal: AbortSignal | undefined;
+      let resolveSkill!: (res: Response) => void;
       const notices: string[] = [];
 
       const fetchImpl: typeof fetch = (input, init) => {
@@ -560,6 +635,12 @@ describe('ui.ai.agents hardening: AgentDashboardModal', () => {
           execSignal = init?.signal ?? undefined;
           return new Promise<Response>((r) => {
             resolveExec = r;
+          });
+        }
+        if (url.endsWith('/api/ai/skills') && method === 'POST') {
+          skillSignal = init?.signal ?? undefined;
+          return new Promise<Response>((r) => {
+            resolveSkill = r;
           });
         }
         if (url.endsWith('/api/ai/tasks') && method === 'GET') {
@@ -625,6 +706,27 @@ describe('ui.ai.agents hardening: AgentDashboardModal', () => {
         await new Promise((r) => setTimeout(r, 10));
         assert.equal(notices.length, 0, 'aborted createTask response must not fire notification');
 
+        // Also verify mutationAborts path (saveSkill POST) is aborted on close().
+        modal.setTab('skills');
+        const skillForm = modal.el.querySelectorAll<HTMLFormElement>('form')[0];
+        skillForm.querySelector<HTMLInputElement>('input[name="id"]')!.value = 'abort-skill';
+        skillForm.querySelector<HTMLInputElement>('input[name="title"]')!.value = 'Abort Skill';
+        skillForm.querySelector<HTMLTextAreaElement>('textarea[name="body"]')!.value = '# Test';
+        skillForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 10));
+        assert.ok(skillSignal, 'saveSkill must pass AbortSignal to fetch');
+        assert.equal(skillSignal.aborted, false);
+        modal.close();
+        assert.equal(skillSignal.aborted, true, 'close() must abort in-flight mutationAborts fetch (saveSkill)');
+        resolveSkill(makeJsonRes({ error: 'late' }, 500));
+        await new Promise((r) => setTimeout(r, 10));
+        const skillBannerText = modal.el.querySelector('.agent-ws-status.is-error')?.textContent ?? '';
+        assert.equal(
+          skillBannerText.includes('Failed to save skill'),
+          false,
+          'aborted mutation must not surface error banner',
+        );
+
         // Destroy cleanly and ensure config/settings events do not throw or mutate detached DOM.
         modal.destroy();
         window.dispatchEvent(new window.CustomEvent('cgs:ai-config-changed'));
@@ -644,14 +746,24 @@ describe('ui.ai.agents hardening: AgentDashboardModal', () => {
       (globalThis as Record<string, unknown>).FormData = (window as unknown as { FormData: unknown }).FormData;
       const hugeText = 'A'.repeat(24_000);
 
+      let malformedRefresh = false;
+
       const fetchImpl: typeof fetch = (input) => {
         const url = String(input);
+        if (malformedRefresh) {
+          if (url.endsWith('/api/ai/tasks')) return Promise.resolve(makeJsonRes({ tasks: 'bad' }));
+          if (url.endsWith('/api/ai/artifacts')) return Promise.resolve(makeJsonRes({ artifacts: null }));
+          if (url.endsWith('/api/ai/skills')) return Promise.resolve(makeJsonRes({ skills: 'bad' }));
+          if (url.endsWith('/api/ai/automations')) return Promise.resolve(makeJsonRes({}));
+          if (url.endsWith('/api/ai/tools')) return Promise.resolve(makeJsonRes({ tools: 'bad' }));
+          if (url.endsWith('/api/ai/providers/detect')) return Promise.resolve(makeJsonRes(null));
+          return Promise.resolve(makeJsonRes({}));
+        }
         if (url.endsWith('/api/ai/tasks')) {
           return Promise.resolve(
             makeJsonRes({
               tasks: [
                 null,
-                { id: 't-partial', status: 'queued', tool_trace: 'bad', progress: Number.NaN },
                 ...Array.from({ length: 230 }, (_, i) => ({
                   id: `t-${i}`,
                   title: `Task ${i}`,
@@ -659,6 +771,7 @@ describe('ui.ai.agents hardening: AgentDashboardModal', () => {
                   progress: 100,
                   tool_trace: [],
                 })),
+                { id: 't-partial', title: 'Partial Task', status: 'queued', tool_trace: 'bad', progress: Number.NaN },
               ],
             }),
           );
@@ -721,6 +834,10 @@ describe('ui.ai.agents hardening: AgentDashboardModal', () => {
         const toolsCount = modal.el.querySelector('[data-agent-tab="tools"] .agent-ws-nav-count')?.textContent;
         assert.equal(tasksCount, '200', 'tasks list must be bounded to 200');
         assert.equal(toolsCount, '0', 'missing manifest tools array must report 0 instead of throwing');
+        const tasksText = modal.el.textContent ?? '';
+        assert.ok(tasksText.includes('Partial Task'), 'newest t-partial must be retained by slice(-200)');
+        assert.ok(tasksText.includes('Progress 0%'), 'NaN progress must render safely as 0%');
+        assert.equal(tasksText.includes('NaN%'), false, 'NaN progress must never render NaN%');
 
         modal.setTab('artifacts');
         const previewBtn = modal.el.querySelector<HTMLButtonElement>('[data-preview-art="a-huge"]')!;
@@ -738,6 +855,35 @@ describe('ui.ai.agents hardening: AgentDashboardModal', () => {
         modal.setTab('automations');
         assert.ok(modal.el.textContent?.includes('Bad Auto'));
 
+        // Subsequent malformed HTTP 200 list payloads must preserve previously loaded caches & surface error banner.
+        malformedRefresh = true;
+        await modal.refreshAll();
+        assert.equal(
+          modal.el.querySelector('[data-agent-tab="tasks"] .agent-ws-nav-count')?.textContent,
+          '200',
+          'malformed tasks payload must retain cached tasks',
+        );
+        assert.equal(
+          modal.el.querySelector('[data-agent-tab="artifacts"] .agent-ws-nav-count')?.textContent,
+          '1',
+          'malformed artifacts payload must retain cached artifacts',
+        );
+        assert.equal(
+          modal.el.querySelector('[data-agent-tab="skills"] .agent-ws-nav-count')?.textContent,
+          '1',
+          'malformed skills payload must retain cached skills',
+        );
+        assert.equal(
+          modal.el.querySelector('[data-agent-tab="automations"] .agent-ws-nav-count')?.textContent,
+          '1',
+          'malformed automations payload must retain cached automations',
+        );
+        assert.ok(
+          modal.el.querySelector('.agent-ws-status.is-error')?.textContent?.includes('cached state'),
+          'malformed list payloads must surface error banner',
+        );
+        malformedRefresh = false;
+
         modal.setTab('tools');
         const proxyForm = modal.el.querySelectorAll<HTMLFormElement>('form')[0];
         proxyForm.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')!.value = 'hello';
@@ -747,6 +893,116 @@ describe('ui.ai.agents hardening: AgentDashboardModal', () => {
       } finally {
         modal.destroy();
         (globalThis as Record<string, unknown>).FormData = prevFormData;
+      }
+    });
+  });
+
+  it('retains newest automations past 100/200 entries and guards runAutomation artifact/run notifications', async () => {
+    await withDom(async ({ document }) => {
+      let autoTotal = 120;
+      let runResponse: unknown = {
+        ok: true,
+        artifact: 'bad',
+        run: { summary: 'Completed summary' },
+      };
+      const notices: Array<{ title: string; body?: string }> = [];
+
+      const makeAutos = (count: number) =>
+        Array.from({ length: count }, (_, i) => ({
+          id: `auto-${i}`,
+          name: `Auto ${i}`,
+          trigger: 'manual_pipeline',
+          enabled: true,
+          require_confirmation: false,
+          description: '',
+          steps: [{ kind: 'tool', target: 'raycast' }],
+        }));
+
+      const fetchImpl: typeof fetch = (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/ai/automations') && method === 'GET') {
+          return Promise.resolve(makeJsonRes({ automations: makeAutos(autoTotal) }));
+        }
+        if (url.includes('/api/ai/automations/') && url.endsWith('/run') && method === 'POST') {
+          return Promise.resolve(makeJsonRes(runResponse));
+        }
+        if (url.endsWith('/api/ai/tasks') && method === 'POST') {
+          return Promise.resolve(makeJsonRes({ task: { id: 'task-pre-1' } }, 201));
+        }
+        if (url.endsWith('/api/ai/tasks')) return Promise.resolve(makeJsonRes({ tasks: [] }));
+        if (url.endsWith('/api/ai/artifacts')) return Promise.resolve(makeJsonRes({ artifacts: [] }));
+        if (url.endsWith('/api/ai/skills')) return Promise.resolve(makeJsonRes({ skills: [] }));
+        if (url.endsWith('/api/ai/tools')) {
+          return Promise.resolve(makeJsonRes({ schema_version: '1', server: 'test', mcp_compatible: true, tools: [] }));
+        }
+        if (url.endsWith('/api/ai/providers/detect')) {
+          return Promise.resolve(
+            makeJsonRes({
+              source: 'env',
+              server_env_allowed: false,
+              env_keys: { anthropic: false, openai: false, gemini: false, openrouter: false, tng: false },
+              local_clis: [],
+              ollama: { reachable: false, models: [] },
+            }),
+          );
+        }
+        return Promise.resolve(makeJsonRes({ dags: [], active_jobs: [], workers: [] }));
+      };
+
+      const modal = new AgentDashboardModal({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl,
+        getToolAllowlist: () => getDefaultAiToolAllowlist(),
+        onNotify: (title, body) => notices.push({ title, body }),
+      });
+      document.body.appendChild(modal.el);
+
+      try {
+        modal.open('automations');
+        await new Promise((r) => setTimeout(r, 25));
+
+        assert.equal(
+          modal.el.querySelector('[data-agent-tab="automations"] .agent-ws-nav-count')?.textContent,
+          '120',
+          'all 120 automations (including newly created ones past 100) must be retained',
+        );
+        assert.ok(
+          modal.el.querySelector('[data-run-auto="auto-119"]'),
+          'newly created automation auto-119 must be reachable in the dashboard',
+        );
+
+        // Exceeding 200 must keep the newest 200 entries (auto-15..auto-214).
+        autoTotal = 215;
+        await modal.refreshAll();
+        assert.equal(
+          modal.el.querySelector('[data-agent-tab="automations"] .agent-ws-nav-count')?.textContent,
+          '200',
+        );
+        assert.equal(modal.el.querySelector('[data-run-auto="auto-0"]'), null);
+        assert.ok(
+          modal.el.querySelector('[data-run-auto="auto-214"]'),
+          'newest automation auto-214 must be retained when list exceeds 200',
+        );
+
+        // Guarded runAutomation notification when artifact is malformed string.
+        modal.el.querySelector<HTMLButtonElement>('[data-run-auto="auto-214"]')?.click();
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(notices.length, 1);
+        assert.equal(notices[0].title, 'Ran Auto 214');
+        assert.equal(notices[0].body, 'Completed summary');
+
+        // Guarded runAutomation notification when artifact is a valid record.
+        runResponse = {
+          ok: true,
+          artifact: { id: 'a-1', name: 'pipeline.csv', version: 3 },
+        };
+        modal.el.querySelector<HTMLButtonElement>('[data-run-auto="auto-214"]')?.click();
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(notices.length, 2);
+        assert.equal(notices[1].body, 'Artifact pipeline.csv v3');
+      } finally {
+        modal.destroy();
       }
     });
   });

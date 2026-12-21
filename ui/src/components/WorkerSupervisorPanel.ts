@@ -725,17 +725,15 @@ export class WorkerSupervisorPanel {
       if (!isCurrent()) {
         return;
       }
-      if (!isRecord(rawList)) {
+      if (!isRecord(rawList) || !Array.isArray(rawList.workers)) {
         this.errorBanner = 'Failed to parse worker roster response (unexpected payload).';
         return;
       }
 
-      const parsedWorkers = Array.isArray(rawList.workers)
-        ? rawList.workers
-            .map(normalizeWorkerRecord)
-            .filter((w): w is WorkerRecord => w !== null)
-            .slice(0, MAX_WORKERS_LIST)
-        : [];
+      const parsedWorkers = rawList.workers
+        .map(normalizeWorkerRecord)
+        .filter((w): w is WorkerRecord => w !== null)
+        .slice(0, MAX_WORKERS_LIST);
       this.workers = parsedWorkers;
       this.errorBanner = null;
 
