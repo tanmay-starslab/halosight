@@ -1776,15 +1776,24 @@ mod tests {
         assert!(a.sigma_v_kms.is_finite() && a.log_t.is_finite());
         assert!(a.log_nh.is_finite() && a.log_z.is_finite());
 
-        // 5. salsa_compat with frac = 1.0 never sweeps zero/vacuum cells into the absorber,
-        //    and huge finite densities in salsa_cloud_method never produce NaN.
+        // 5. salsa_compat with frac = 1.0 drives `cut` down to `-0.001` on multi-tier rays,
+        //    never sweeps zero/vacuum or NaN cells into the absorber, and huge finite densities
+        //    in salsa_cloud_method never produce NaN.
         let compat_one = SpiceConfig {
             frac: 1.0,
             salsa_compat: true,
             ..Default::default()
         };
-        let slab = ray(&[(40, 45, 1e-8, 0.0)]);
-        assert_eq!(ranges(&spice_extract(&slab, IonId::HI, &compat_one)), vec![(40, 45)]);
+        let mut multi_tier = ray(&[(40, 44, 1e-8, 0.0), (44, 46, 1e-12, 0.0)]);
+        multi_tier[46].ion_densities[IonId::HI.index()] = f64::NAN;
+        assert_eq!(
+            ranges(&spice_extract(&multi_tier, IonId::HI, &compat_one)),
+            vec![(40, 46)]
+        );
+        assert_eq!(
+            salsa_cloud_method(&[1e-8, 1e-12, 0.0, f64::NAN], &[false; 4], 1.0),
+            Some(f64::MIN_POSITIVE)
+        );
         let huge_dens = [1e308_f64, 1e308_f64, 0.0];
         let thresh = salsa_cloud_method(&huge_dens, &[false, false, false], 0.8);
         assert!(thresh.is_some_and(|t| t.is_finite() && t > 0.0));

@@ -17,7 +17,6 @@ use crate::volume::VolumeField;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -232,20 +231,21 @@ impl CompareResult {
     }
 }
 
-/// Compute the median of a mutable slice in $O(N)$ expected time via `select_nth_unstable_by`.
-fn median_in_place(vals: &mut [f32]) -> f32 {
+/// Compute the median of a mutable `f64` slice in $O(N)$ expected time via `select_nth_unstable_by`.
+fn median_in_place(vals: &mut [f64]) -> f64 {
     let n = vals.len();
     if n == 0 {
         return 0.0;
     }
-    let cmp = |a: &f32, b: &f32| a.partial_cmp(b).unwrap_or(Ordering::Equal);
+    let cmp = |a: &f64, b: &f64| a.total_cmp(b);
     let mid = n / 2;
     let (_, &mut hi, _) = vals.select_nth_unstable_by(mid, cmp);
     if n % 2 == 1 {
         hi
     } else {
         let (_, &mut lo, _) = vals[..mid].select_nth_unstable_by(mid - 1, cmp);
-        (0.5_f64 * ((lo as f64) + (hi as f64))) as f32
+        // Halve before adding so even `[f64::MAX, f64::MAX]` avoids overflow.
+        0.5 * lo + 0.5 * hi
     }
 }
 
@@ -548,7 +548,7 @@ fn compare_cubes_internal(
         (la, ha, lb, hb, la.min(lb), ha.max(hb))
     };
 
-    let mut valid_diffs = Vec::with_capacity(n / 2);
+    let mut valid_diffs: Vec<f64> = Vec::with_capacity(n / 2);
     let mut overlap_voxels = 0usize;
     let mut non_overlap_voxels = 0usize;
     let mut empty_both_voxels = 0usize;
@@ -557,7 +557,7 @@ fn compare_cubes_internal(
         match (va.is_finite(), vb.is_finite()) {
             (true, true) => {
                 overlap_voxels += 1;
-                let d = vb - va;
+                let d = (vb as f64) - (va as f64);
                 if d.is_finite() {
                     valid_diffs.push(d);
                 }
@@ -574,40 +574,15 @@ fn compare_cubes_internal(
     let (delta_median, delta_mad, sigma_mad, sigma_f64) = if valid_diffs.is_empty() {
         (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f64)
     } else {
-        let med = median_in_place(&mut valid_diffs);
-        let med64 = med as f64;
-        let mut dev_overflow = false;
-        let mut abs_dev: Vec<f32> = valid_diffs
-            .iter()
-            .map(|&d| {
-                let a = ((d as f64) - med64).abs();
-                if a > f32::MAX as f64 {
-                    dev_overflow = true;
-                    f32::MAX
-                } else {
-                    a as f32
-                }
-            })
-            .collect();
-        let mad_f64 = if dev_overflow {
-            let mut abs_dev64: Vec<f64> = valid_diffs
-                .iter()
-                .map(|&d| ((d as f64) - med64).abs())
-                .collect();
-            let mid = abs_dev64.len() / 2;
-            let (_, &mut hi, _) =
-                abs_dev64.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-            if abs_dev64.len() % 2 == 1 {
-                hi
-            } else {
-                let (_, &mut lo, _) =
-                    abs_dev64[..mid].select_nth_unstable_by(mid - 1, |a, b| a.total_cmp(b));
-                0.5 * (lo + hi)
-            }
-        } else {
-            median_in_place(&mut abs_dev) as f64
-        };
+        let med64 = median_in_place(&mut valid_diffs);
+        let mut abs_dev: Vec<f64> = valid_diffs.iter().map(|&d| (d - med64).abs()).collect();
+        let mad_f64 = median_in_place(&mut abs_dev);
         let sig64 = 1.4826_f64 * mad_f64;
+        let med_f32 = if med64.is_finite() {
+            med64.clamp(-(f32::MAX as f64), f32::MAX as f64) as f32
+        } else {
+            0.0
+        };
         let mad_f32 = if mad_f64.is_finite() {
             mad_f64.min(f32::MAX as f64) as f32
         } else {
@@ -618,7 +593,7 @@ fn compare_cubes_internal(
         } else {
             0.0
         };
-        (med, mad_f32, sig_f32, sig64)
+        (med_f32, mad_f32, sig_f32, sig64)
     };
 
     // Fallback robust scale if MAD == 0 (e.g. piecewise constant region) so RobustSignificance never divides by 0
@@ -626,11 +601,11 @@ fn compare_cubes_internal(
         sigma_f64
     } else if !valid_diffs.is_empty() {
         let inv_n = 1.0 / (valid_diffs.len() as f64);
-        let mean = valid_diffs.iter().map(|&v| v as f64).sum::<f64>() * inv_n;
+        let mean = valid_diffs.iter().copied().sum::<f64>() * inv_n;
         let var = valid_diffs
             .iter()
             .map(|&v| {
-                let d = (v as f64) - mean;
+                let d = v - mean;
                 d * d
             })
             .sum::<f64>()
@@ -1832,7 +1807,7 @@ mod tests {
         assert!(res.data.iter().all(|v| v.is_nan()));
         assert!(res.quantized_delta.iter().all(|&q| q == 0));
 
-        // 4. Extreme finite f32 values where vb - va, lo + hi, hi - lo, and 1.4826 * mad overflow f32.
+        // 4. Extreme finite f32 values where vb - va, |d - median|, hi - lo, and 1.4826 * mad overflow f32.
         let big_a = [-3.0e38_f32, -2.0e38, -3.0e38, 3.0e38, -1.0e38, 2.0e38, -3.0e38, 3.0e38];
         let big_b = [3.0e38_f32, 2.0e38, 1.0e38, -3.0e38, 1.0e38, -2.0e38, -3.0e38, 3.0e38];
         let sig = compare_cubes_with_units(
@@ -1845,15 +1820,19 @@ mod tests {
             CompareUnitFamily::Dimensionless,
         )
         .expect("extreme f32 compare");
-        assert!(sig.delta_median.is_finite());
-        assert!(sig.delta_mad.is_finite());
-        assert!(sig.sigma_mad.is_finite());
+        assert_eq!(sig.delta_median, 1.0e38_f32);
+        assert_eq!(sig.delta_mad, 3.0e38_f32);
+        // 1.4826 * 3.0e38 = 4.4478e38 overflows f32 and saturates public summary field to f32::MAX,
+        // while RobustSignificance uses the un-saturated f64 scale internally.
+        assert_eq!(sig.sigma_mad, f32::MAX);
         assert!(sig.data.iter().all(|v| v.is_finite()));
+        assert!((sig.data[0] - (6.0e38_f64 / (1.4826_f64 * 3.0e38_f64)) as f32).abs() < 1e-4);
         assert!(sig.quantized_delta.iter().any(|&q| q != 0 && q != 128));
 
-        // 4b. Finite diffs where |d - median| and 1.4826 * MAD exceed f32::MAX stay finite and accurate.
-        let mad_a = [3.0e38_f32, 3.0e38, -3.0e38, -3.0e38];
-        let mad_b = [0.0_f32, 0.0, 0.0, 0.0];
+        // 4b. Asymmetric median where |d - med| > f32::MAX and 1.4826 * MAD > f32::MAX,
+        //     asserting explicit saturation of sigma_mad to f32::MAX and un-clamped f64 significance.
+        let mad_a = [0.0_f32, 0.0, 0.0, 0.0];
+        let mad_b = [-3.0e38_f32, -3.0e38, 2.0e38, 3.0e38];
         let mad_sig = compare_cubes(
             &mad_a,
             &mad_b,
@@ -1863,16 +1842,55 @@ mod tests {
             false,
         )
         .expect("mad overflow compare");
-        assert!(mad_sig.delta_mad.is_finite() && mad_sig.sigma_mad.is_finite());
-        assert!(
-            mad_sig.data.iter().all(|v| v.is_finite() && (v.abs() - (1.0 / 1.4826)).abs() < 1e-4),
-            "expected finite +-1/1.4826 significance, got {:?}",
-            mad_sig.data
-        );
+        let expected_med64 = 0.5_f64 * ((mad_b[1] as f64) + (mad_b[2] as f64));
+        let expected_mad64 = (mad_b[2] as f64) - expected_med64;
+        assert_eq!(mad_sig.delta_median, expected_med64 as f32);
+        assert_eq!(mad_sig.delta_mad, expected_mad64 as f32);
+        assert_eq!(mad_sig.sigma_mad, f32::MAX);
+        let expected_sig64 = 1.4826_f64 * expected_mad64;
+        for (i, &v) in mad_sig.data.iter().enumerate() {
+            let want = ((mad_b[i] as f64) / expected_sig64) as f32;
+            assert!(
+                v.is_finite() && (v - want).abs() < 1e-4,
+                "voxel {i}: expected {want}, got {v}"
+            );
+        }
 
-        // 5. median_in_place avoids f32 overflow on even-length extreme inputs.
-        let mut two = [3.0e38_f32, 3.0e38_f32];
-        assert!(median_in_place(&mut two).is_finite());
+        // 4c. Single f32-overflowing outlier with MAD == 0 falls back to std_dev across ALL
+        //     overlapping voxels (not dropping the outlier) and delta_median saturates cleanly.
+        let sp_a = [-3.0e38_f32, 0.0, 0.0, 0.0];
+        let sp_b = [3.0e38_f32, 0.0, 0.0, 0.0];
+        let sp_sig = compare_cubes(
+            &sp_a,
+            &sp_b,
+            2,
+            CompareMode::RobustSignificance,
+            StretchMode::MinMax,
+            false,
+        )
+        .expect("sparse overflowing outlier compare");
+        assert_eq!((sp_sig.delta_median, sp_sig.delta_mad, sp_sig.sigma_mad), (0.0, 0.0, 0.0));
+        let want_outlier = (4.0_f64 / 3.0_f64.sqrt()) as f32;
+        assert!(
+            sp_sig.data[0].is_finite() && (sp_sig.data[0] - want_outlier).abs() < 1e-4,
+            "expected ~{want_outlier}, got {}",
+            sp_sig.data[0]
+        );
+        assert!(sp_sig.data[1..].iter().all(|&v| v == 0.0));
+        let all_over = compare_cubes(
+            &[-3.0e38_f32; 4],
+            &[3.0e38_f32; 4],
+            2,
+            CompareMode::Diff,
+            StretchMode::MinMax,
+            false,
+        )
+        .expect("saturated delta_median compare");
+        assert_eq!(all_over.delta_median, f32::MAX);
+
+        // 5. median_in_place avoids f64 overflow on even-length extreme inputs.
+        let mut two = [f64::MAX, f64::MAX];
+        assert_eq!(median_in_place(&mut two), f64::MAX);
 
         // 6. All-NaN / constant 2D images return finite zero shift.
         let nan_img = vec![f32::NAN; 16];
