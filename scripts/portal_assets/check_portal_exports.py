@@ -34,6 +34,7 @@ EXPORT_DEFAULT_RE = re.compile(r"(?:^|[;\n])\s*export\s+default\b")
 IDENT_RE = re.compile(r"^[A-Za-z_$][\w$]*$")
 AS_SPLIT_RE = re.compile(r"\s+as\s+")
 TYPE_PREFIX_RE = re.compile(r"^type\s+")
+_REGEX_PREV_CHARS = frozenset({"", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "\n"})
 _REGEX_PREV_KEYWORDS = frozenset(
     {"return", "throw", "case", "typeof", "void", "delete", "in", "instanceof", "new", "of", "yield", "await"}
 )
@@ -41,6 +42,43 @@ _REGEX_PREV_KEYWORDS = frozenset(
 
 def _strip_clause_comments(clause: str) -> str:
     return LINE_COMMENT_RE.sub("", BLOCK_COMMENT_RE.sub("", clause))
+
+
+def _scan_regex_literal(text: str, start: int) -> int | None:
+    """Return the index after the closing `/` of a regex literal at `start`, or None."""
+    n = len(text)
+    if start + 1 >= n or text[start + 1] in ("/", "*"):
+        return None
+    j = start + 1
+    in_class = False
+    while j < n and text[j] != "\n":
+        rc = text[j]
+        if rc == "\\":
+            if j + 1 >= n or text[j + 1] == "\n":
+                return None
+            j += 2
+            continue
+        if rc == "[":
+            in_class = True
+        elif rc == "]":
+            in_class = False
+        elif rc == "/" and not in_class:
+            return j + 1
+        j += 1
+    return None
+
+
+def _next_js_sig_state(ch: str, last_sig_char: str, last_word: str) -> tuple[str, str]:
+    """Update `(last_sig_char, last_word)` after scanning a non-literal character."""
+    if not ch.isspace():
+        if ch.isalnum() or ch in ("_", "$"):
+            next_word = (last_word + ch) if (last_sig_char.isalnum() or last_sig_char in ("_", "$")) else ch
+        else:
+            next_word = ""
+        return ch, next_word
+    if ch == "\n":
+        return "\n", ""
+    return last_sig_char, last_word
 
 
 def _strip_js_comments(text: str) -> str:
@@ -101,42 +139,17 @@ def _strip_js_comments(text: str) -> str:
             last_sig_char = "`"
             last_word = ""
             continue
-        regex_ok = last_sig_char in ("", "(", ",", "=", ":", "[", "!", "&", "|", "?", "{", "}", ";", "\n")
-        if ch == "/" and (regex_ok or last_word in _REGEX_PREV_KEYWORDS):
+        if ch == "/" and (last_sig_char in _REGEX_PREV_CHARS or last_word in _REGEX_PREV_KEYWORDS):
             # Best-effort regex literal skipping so `/["']/` or `/\/\//` does not corrupt scanning.
-            j = i + 1
-            in_class = False
-            closed = False
-            while j < n and text[j] != "\n":
-                rc = text[j]
-                if rc == "\\":
-                    j += 2
-                    continue
-                if rc == "[":
-                    in_class = True
-                elif rc == "]":
-                    in_class = False
-                elif rc == "/" and not in_class:
-                    closed = True
-                    j += 1
-                    break
-                j += 1
-            if closed:
-                out.append(text[i:j])
-                i = j
+            end = _scan_regex_literal(text, i)
+            if end is not None:
+                out.append(text[i:end])
+                i = end
                 last_sig_char = "/"
                 last_word = ""
                 continue
         out.append(ch)
-        if not ch.isspace():
-            if ch.isalnum() or ch in ("_", "$"):
-                last_word = (last_word + ch) if last_sig_char.isalnum() or last_sig_char in ("_", "$") else ch
-            else:
-                last_word = ""
-            last_sig_char = ch
-        elif ch == "\n":
-            last_sig_char = "\n"
-            last_word = ""
+        last_sig_char, last_word = _next_js_sig_state(ch, last_sig_char, last_word)
         i += 1
     return "".join(out)
 
@@ -170,11 +183,13 @@ def _split_as_spec(part: str) -> tuple[str, str] | None:
 
 
 def _split_var_decls(decl: str) -> list[str]:
-    """Split a comma-separated JS variable declaration at depth 0, ignoring strings/templates."""
+    """Split a comma-separated JS variable declaration at depth 0, ignoring strings/templates/regexes."""
     parts: list[str] = []
     buf: list[str] = []
     depth = 0
     quote = ""
+    last_sig_char = ""
+    last_word = ""
     i = 0
     n = len(decl)
     while i < n:
@@ -185,21 +200,35 @@ def _split_var_decls(decl: str) -> list[str]:
                 i += 1
                 buf.append(decl[i])
             elif ch == quote:
+                last_sig_char = quote
+                last_word = ""
                 quote = ""
         elif ch in ("'", '"', "`"):
             quote = ch
             buf.append(ch)
-        elif ch in "{([":
-            depth += 1
+        elif ch == "/" and (last_sig_char in _REGEX_PREV_CHARS or last_word in _REGEX_PREV_KEYWORDS):
+            end = _scan_regex_literal(decl, i)
+            if end is not None:
+                buf.append(decl[i:end])
+                i = end
+                last_sig_char = "/"
+                last_word = ""
+                continue
             buf.append(ch)
-        elif ch in "})]":
-            depth = max(0, depth - 1)
-            buf.append(ch)
-        elif ch == "," and depth == 0:
-            parts.append("".join(buf))
-            buf = []
+            last_sig_char, last_word = _next_js_sig_state(ch, last_sig_char, last_word)
         else:
-            buf.append(ch)
+            if ch in "{([":
+                depth += 1
+                buf.append(ch)
+            elif ch in "})]":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                parts.append("".join(buf))
+                buf = []
+            else:
+                buf.append(ch)
+            last_sig_char, last_word = _next_js_sig_state(ch, last_sig_char, last_word)
         i += 1
     if buf:
         parts.append("".join(buf))
@@ -338,19 +367,22 @@ def _resolve_served(
     return None
 
 
-def _resolve_portal_spec(
+def _resolve_portal_spec_ctx(
     portals_dir: Path,
     fallback_portals_dir: Path | None,
     portal: str,
     importer_rel_dir: str,
     spec: str,
-) -> Path | None:
+) -> tuple[Path, str] | None:
+    """Resolve a relative or `/portals/...` spec to `(resolved_path, served_portal)`."""
     if "\x00" in spec or "\\" in spec:
         return None
     if spec.startswith("/portals/"):
         rel = spec[len("/portals/"):]
         parts = rel.split("/", 1)
-        return _resolve_served(portals_dir, fallback_portals_dir, parts[0], parts[1] if len(parts) > 1 else "")
+        req_portal = parts[0]
+        resolved = _resolve_served(portals_dir, fallback_portals_dir, req_portal, parts[1] if len(parts) > 1 else "")
+        return (resolved, req_portal) if resolved is not None else None
     if not spec.startswith(".") or not _is_safe_tree_name(portal):
         return None
     joined = "/".join(p for p in (portal, importer_rel_dir, spec) if p)
@@ -366,7 +398,20 @@ def _resolve_portal_spec(
             norm_parts.append(part)
     if not norm_parts:
         return None
-    return _resolve_served(portals_dir, fallback_portals_dir, norm_parts[0], "/".join(norm_parts[1:]))
+    req_portal = norm_parts[0]
+    resolved = _resolve_served(portals_dir, fallback_portals_dir, req_portal, "/".join(norm_parts[1:]))
+    return (resolved, req_portal) if resolved is not None else None
+
+
+def _resolve_portal_spec(
+    portals_dir: Path,
+    fallback_portals_dir: Path | None,
+    portal: str,
+    importer_rel_dir: str,
+    spec: str,
+) -> Path | None:
+    res = _resolve_portal_spec_ctx(portals_dir, fallback_portals_dir, portal, importer_rel_dir, spec)
+    return res[0] if res is not None else None
 
 
 def _resolve_ui_portal_spec(
@@ -416,6 +461,20 @@ def _rel_dir_in_portal(
     return portal, "js"
 
 
+def _effective_portal_and_rel_dir(
+    module_path: Path, portals_dir: Path, fallback_portals_dir: Path | None, portal: str
+) -> tuple[str, str]:
+    """Preserve virtual `portal` for fallback-served modules; switch for non-fallback trees."""
+    phys_tree, rel_to_portal = _rel_dir_in_portal(module_path, portals_dir, fallback_portals_dir, portal)
+    if phys_tree == portal:
+        return portal, rel_to_portal
+    if portal in ("local3d", "unified3d") and phys_tree == "cgm":
+        return portal, rel_to_portal
+    if phys_tree == "shared" and (rel_to_portal == "js" or rel_to_portal.startswith("js/")):
+        return portal, rel_to_portal
+    return phys_tree, rel_to_portal
+
+
 def _collect_exports_inner(
     module_path: Path,
     portals_dir: Path,
@@ -423,9 +482,15 @@ def _collect_exports_inner(
     portal: str,
     cache: dict[Path, set[str]],
     visiting: set[Path],
+    root_portal: str,
+    cross_cache: dict[tuple[Path, str], set[str]],
 ) -> tuple[set[str], bool]:
-    if module_path in cache:
-        return cache[module_path], False
+    eff_portal, rel_to_portal = _effective_portal_and_rel_dir(module_path, portals_dir, fallback_portals_dir, portal)
+    if eff_portal == root_portal:
+        if module_path in cache:
+            return cache[module_path], False
+    elif (module_path, eff_portal) in cross_cache:
+        return cross_cache[(module_path, eff_portal)], False
     if module_path in visiting:
         return set(), True
     seen = visiting | {module_path}
@@ -434,17 +499,17 @@ def _collect_exports_inner(
     names = _parse_direct_exports(text)
     hit_cycle = False
 
-    eff_portal, rel_to_portal = _rel_dir_in_portal(module_path, portals_dir, fallback_portals_dir, portal)
     clean = _strip_js_comments(text)
     for m in REEXPORT_FROM_RE.finditer(clean):
         clause = _strip_clause_comments(m.group(1)).strip()
         spec = _strip_spec_query(m.group(2))
-        target = _resolve_portal_spec(portals_dir, fallback_portals_dir, eff_portal, rel_to_portal, spec)
-        if target is None:
+        resolved = _resolve_portal_spec_ctx(portals_dir, fallback_portals_dir, eff_portal, rel_to_portal, spec)
+        if resolved is None:
             continue
+        target, next_portal = resolved
         if clause == "*":
             sub_names, sub_cycle = _collect_exports_inner(
-                target, portals_dir, fallback_portals_dir, eff_portal, cache, seen
+                target, portals_dir, fallback_portals_dir, next_portal, cache, seen, root_portal, cross_cache
             )
             names.update(sub_names - {"default"})
             hit_cycle = hit_cycle or sub_cycle
@@ -455,7 +520,10 @@ def _collect_exports_inner(
                     names.add(parsed[1])
 
     if not hit_cycle:
-        cache[module_path] = names
+        if eff_portal == root_portal:
+            cache[module_path] = names
+        else:
+            cross_cache[(module_path, eff_portal)] = names
     return names, hit_cycle
 
 
@@ -474,6 +542,8 @@ def _collect_exports(
         portal,
         cache,
         set() if visiting is None else set(visiting),
+        portal,
+        {},
     )
     return names
 
@@ -523,8 +593,12 @@ def check_portal_exports(repo_root: Path, portals_dir: Path | None = None) -> tu
             else:
                 if not spec.startswith((".", "/portals/")):
                     continue
-                target = _resolve_portal_spec(target_portals, fallback_portals, portal, rel_dir, spec)
-                target_portal = portal
+                resolved = _resolve_portal_spec_ctx(target_portals, fallback_portals, portal, rel_dir, spec)
+                if resolved is None:
+                    target = None
+                    target_portal = portal
+                else:
+                    target, target_portal = resolved
             if target is None:
                 violations.append(f"[{portal}] {label}: missing imported module {spec!r}")
                 continue

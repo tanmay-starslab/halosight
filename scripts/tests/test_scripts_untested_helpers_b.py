@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import array
 import base64
+import importlib
 import json
 import ssl
 import struct
@@ -24,9 +25,9 @@ for _p in (str(SCRIPTS_DIR), str(PORTAL_ASSETS_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import _cgs_http_common as http_common  # noqa: E402
-import check_portal_exports as cpe  # noqa: E402
-import release_checks  # noqa: E402
+http_common = importlib.import_module("_cgs_http_common")
+cpe = importlib.import_module("check_portal_exports")
+release_checks = importlib.import_module("release_checks")
 
 
 # ---------------------------------------------------------------------------
@@ -136,6 +137,7 @@ def test_cpe_parse_direct_exports_handles_strings_comments_and_multiline_as() ->
         "export function* gen() {}\n"
         "export class Widget {}\n"
         'export const label = "foo, bar, baz", count = fn(a, b), obj = { k: 1, m: 2 };\n'
+        "export const re = /[\"']/g, afterRegex = 1, divVal = a / 2, afterDiv = /[/,]/i;\n"
         "export const single = 1 // , ghost = 2\n"
         "export {\n"
         "  localOne,\n"
@@ -154,6 +156,10 @@ def test_cpe_parse_direct_exports_handles_strings_comments_and_multiline_as() ->
         "label",
         "count",
         "obj",
+        "re",
+        "afterRegex",
+        "divVal",
+        "afterDiv",
         "single",
         "localOne",
         "exportedTwo",
@@ -278,6 +284,55 @@ def test_cpe_collect_exports_cycle_does_not_poison_cache(tmp_path: Path) -> None
     assert cpe._collect_exports(c.resolve(), portals, None, "cgm", cache) == {"fb", "fc"}
     assert cpe._collect_exports(b.resolve(), portals, None, "cgm", cache) == {"fb", "fc"}
     assert cpe._collect_exports(reexp.resolve(), portals, None, "cgm", cache) == {"fd", "defD"}
+
+
+def test_cpe_fallback_reexports_preserve_virtual_portal_precedence(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    # Shared barrel re-exports ./leaf.js; cgm/js/leaf.js must shadow shared/js/leaf.js under /portals/cgm/
+    _write_file(repo / "portals" / "shared" / "js" / "barrel.js", 'export * from "./leaf.js";\n')
+    _write_file(repo / "portals" / "shared" / "js" / "leaf.js", "export const sharedOnly = 1;\n")
+    _write_file(repo / "portals" / "cgm" / "js" / "leaf.js", "export const cgmOnly = 2;\n")
+    _write_file(repo / "portals" / "cgm" / "js" / "app.js", 'import { cgmOnly } from "./barrel.js";\nexport { cgmOnly };\n')
+    _write_file(repo / "portals" / "icm" / "js" / "app.js", 'import { sharedOnly } from "./barrel.js";\nexport { sharedOnly };\n')
+    # Explicit /portals/shared/... resolves against shared rather than cgm
+    _write_file(
+        repo / "portals" / "cgm" / "js" / "explicit_shared.js",
+        'import { sharedOnly } from "/portals/shared/js/barrel.js";\nexport { sharedOnly };\n',
+    )
+    # local3d/unified3d fall back into cgm, while portal-specific overrides still win
+    _write_file(repo / "portals" / "cgm" / "js" / "v3d_barrel.js", 'export * from "./v3d_leaf.js";\n')
+    _write_file(repo / "portals" / "cgm" / "js" / "v3d_leaf.js", "export const cgmLeaf = 1;\n")
+    _write_file(repo / "portals" / "local3d" / "js" / "v3d_leaf.js", "export const local3dOnly = 3;\n")
+    _write_file(
+        repo / "portals" / "local3d" / "index.html",
+        '<script type="module">import { local3dOnly } from "./js/v3d_barrel.js";</script>',
+    )
+    _write_file(
+        repo / "portals" / "unified3d" / "index.html",
+        '<script type="module">import { cgmLeaf } from "./js/v3d_barrel.js";</script>',
+    )
+    # Non-fallback learn/ tree resolves relative re-exports within learn/
+    _write_file(repo / "portals" / "learn" / "guide" / "js" / "mod.js", 'export * from "./sub.js";\n')
+    _write_file(repo / "portals" / "learn" / "guide" / "js" / "sub.js", "export const guideSub = 4;\n")
+    _write_file(
+        repo / "portals" / "cgm" / "js" / "use_learn.js",
+        'import { guideSub } from "../learn/guide/js/mod.js";\nexport { guideSub };\n',
+    )
+    # ui/src entry into icm keeps icm as virtual portal across shared fallback
+    _write_file(repo / "portals" / "icm" / "js" / "icm_entry.js", 'export * from "./shared_to_icm.js";\n')
+    _write_file(repo / "portals" / "shared" / "js" / "shared_to_icm.js", 'export * from "./icm_leaf.js";\n')
+    _write_file(repo / "portals" / "shared" / "js" / "icm_leaf.js", "export const fallbackLeaf = 0;\n")
+    _write_file(repo / "portals" / "icm" / "js" / "icm_leaf.js", "export const icmLeaf = 5;\n")
+    _write_file(repo / "ui" / "src" / "main.ts", 'import { icmLeaf } from "../../portals/icm/js/icm_entry.js";\n')
+
+    checked, violations = cpe.check_portal_exports(repo)
+    assert checked >= 6
+    assert violations == []
+
+    # Under igm (which has no igm/js/leaf.js override), barrel.js falls back to shared/js/leaf.js (not cgm)
+    _write_file(repo / "portals" / "igm" / "js" / "bad_app.js", 'import { cgmOnly } from "./barrel.js";\n')
+    _, bad_violations = cpe.check_portal_exports(repo)
+    assert bad_violations == ["[igm] igm/js/bad_app.js: './barrel.js' (shared/js/barrel.js) does not export cgmOnly"]
 
 
 def test_cpe_check_portal_exports_end_to_end_and_main(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
