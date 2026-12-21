@@ -14,7 +14,73 @@ import {
 } from './deepLinks';
 
 export const CGS_PROJECT_SCHEMA_VERSION = '1.0.0';
+export const SUPPORTED_PROJECT_SCHEMA_VERSIONS: ReadonlySet<string> = new Set([
+  '1',
+  '1.0',
+  '1.0.0',
+]);
 export const MAX_PROJECT_BUNDLE_BYTES = 2 * 1024 * 1024;
+const MAX_PROJECT_BUNDLE_DEPTH = 32;
+const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+export function isSupportedProjectSchemaVersion(v: unknown): boolean {
+  return typeof v === 'string' && SUPPORTED_PROJECT_SCHEMA_VERSIONS.has(v.trim());
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function scanObjectSafety(value: unknown): 'forbidden' | 'depth' | null {
+  const seen = new WeakSet<object>();
+  const visit = (node: unknown, depth: number): 'forbidden' | 'depth' | null => {
+    if (!node || typeof node !== 'object') return null;
+    if (seen.has(node)) return null;
+    if (depth > MAX_PROJECT_BUNDLE_DEPTH) return 'depth';
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const res = visit(item, depth + 1);
+        if (res !== null) return res;
+      }
+      return null;
+    }
+    const record = node as Record<string, unknown>;
+    for (const key of Object.getOwnPropertyNames(record)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(key)) return 'forbidden';
+      const desc = Object.getOwnPropertyDescriptor(record, key);
+      if (desc && 'value' in desc) {
+        const res = visit(desc.value, depth + 1);
+        if (res !== null) return res;
+      }
+    }
+    return null;
+  };
+  return visit(value, 0);
+}
+
+function parseFiniteNumber(raw: unknown): number {
+  if (typeof raw === 'number') return raw;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed || /^0[xXbBoO]/.test(trimmed)) return Number.NaN;
+    return Number(trimmed);
+  }
+  return Number.NaN;
+}
+
+function measureUtf8Bytes(input: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(input).byteLength;
+  }
+  return input.length * 2;
+}
 
 export interface ProjectDatasetSpec {
   id: string;
@@ -159,6 +225,7 @@ export function isValidUiMode(v: string): v is UiMode {
 
 /** Generate a safe ASCII filename slug from a project title for `.cgsproj.json` export. */
 export function buildProjectSlug(title: string, fallback = 'halosight-project'): string {
+  if (typeof title !== 'string') return fallback;
   const slug = title
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
@@ -169,17 +236,43 @@ export function buildProjectSlug(title: string, fallback = 'halosight-project'):
 
 /** Build a canonical `?mode=...` deep-link query from a project bundle without server access. */
 export function buildLocalFallbackQuery(bundle: CgsProjectBundle): string {
+  if (!bundle || typeof bundle !== 'object') {
+    return formatDeepLinkQuery({ mode: 'research', theme: 'dark', layer: 'OVI', palette: 'inferno' });
+  }
   const mode: UiMode = isValidUiMode(bundle.ui_mode) ? bundle.ui_mode : 'research';
   const theme: ThemeMode = isValidThemeMode(bundle.theme) ? bundle.theme : 'dark';
   const layer = normalizeDeepLinkLayer(bundle.viewport?.layer) ?? 'OVI';
   const palette: ColormapId = isValidColormapId(bundle.viewport?.palette)
     ? bundle.viewport.palette
     : 'inferno';
-  const dataset = bundle.dataset?.id?.trim() || undefined;
+  const dataset = typeof bundle.dataset?.id === 'string' ? bundle.dataset.id.trim() || undefined : undefined;
   const lab = normalizeDeepLinkLabId(bundle.active_lab?.lab_id) ?? undefined;
-  const preset = lab ? bundle.active_lab?.preset_id?.trim() || undefined : undefined;
+  const preset =
+    lab && typeof bundle.active_lab?.preset_id === 'string'
+      ? bundle.active_lab.preset_id.trim() || undefined
+      : undefined;
 
-  const camSpec = bundle.viewport?.camera;
+  const isFiniteVec3 = (v: unknown): v is [number, number, number] =>
+    Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+  const rawCam = bundle.viewport?.camera;
+  const camSpec =
+    isPlainRecord(rawCam) &&
+    isFiniteVec3(rawCam.position) &&
+    isFiniteVec3(rawCam.target) &&
+    isFiniteVec3(rawCam.up) &&
+    typeof rawCam.fov === 'number' &&
+    Number.isFinite(rawCam.fov) &&
+    (() => {
+      const dist = Math.hypot(
+        rawCam.position[0] - rawCam.target[0],
+        rawCam.position[1] - rawCam.target[1],
+        rawCam.position[2] - rawCam.target[2],
+      );
+      const upLen = Math.hypot(rawCam.up[0], rawCam.up[1], rawCam.up[2]);
+      return Number.isFinite(dist) && dist > 1e-9 && Number.isFinite(upLen) && upLen > 1e-9;
+    })()
+      ? rawCam
+      : null;
   const r2 = (x: number) => (Object.is(Math.round(x * 100) / 100, -0) ? 0 : Math.round(x * 100) / 100);
   const r1 = (x: number) => (Object.is(Math.round(x * 10) / 10, -0) ? 0 : Math.round(x * 10) / 10);
 
@@ -232,7 +325,7 @@ function clampFinite(
   fieldLabel: string,
   warnings: string[],
 ): number {
-  const n = typeof raw === 'number' ? raw : Number(raw);
+  const n = parseFiniteNumber(raw);
   if (!Number.isFinite(n)) {
     if (raw !== undefined && raw !== null) {
       warnings.push(`${fieldLabel} was non-finite and reset to ${fallback}`);
@@ -257,23 +350,37 @@ export interface SanitizedProjectBundleResult {
  */
 export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResult {
   const warnings: string[] = [];
-  const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const rawDataset =
-    obj.dataset && typeof obj.dataset === 'object'
-      ? (obj.dataset as Record<string, unknown>)
-      : {};
-  const rawViewport =
-    obj.viewport && typeof obj.viewport === 'object'
-      ? (obj.viewport as Record<string, unknown>)
-      : {};
-  const rawSightline =
-    obj.sightline && typeof obj.sightline === 'object'
-      ? (obj.sightline as Record<string, unknown>)
-      : {};
-  const rawLab =
-    obj.active_lab && typeof obj.active_lab === 'object'
-      ? (obj.active_lab as Record<string, unknown>)
-      : null;
+  const rootValid = isPlainRecord(raw);
+  if (!rootValid) {
+    warnings.push('Invalid project bundle root defaulted to empty object');
+  } else {
+    const safetyIssue = scanObjectSafety(raw);
+    if (safetyIssue === 'forbidden') {
+      warnings.push('Removed forbidden prototype key(s) from project bundle');
+    } else if (safetyIssue === 'depth') {
+      warnings.push('Project bundle exceeded maximum nesting depth');
+    }
+  }
+  const obj = rootValid ? raw : {};
+  const rawDataset = isPlainRecord(obj.dataset) ? obj.dataset : {};
+  const rawViewport = isPlainRecord(obj.viewport) ? obj.viewport : {};
+  const rawSightline = isPlainRecord(obj.sightline) ? obj.sightline : {};
+  const rawLab = isPlainRecord(obj.active_lab) ? obj.active_lab : null;
+
+  let schemaVersion = CGS_PROJECT_SCHEMA_VERSION;
+  if (obj.schema_version !== undefined && obj.schema_version !== null) {
+    if (typeof obj.schema_version !== 'string') {
+      warnings.push(`Invalid schema_version type; defaulted to "${CGS_PROJECT_SCHEMA_VERSION}"`);
+    } else {
+      const trimmedSchema = obj.schema_version.trim();
+      schemaVersion = cleanText(obj.schema_version, CGS_PROJECT_SCHEMA_VERSION, 24);
+      if (trimmedSchema && !SUPPORTED_PROJECT_SCHEMA_VERSIONS.has(trimmedSchema)) {
+        warnings.push(
+          `Unsupported schema_version "${schemaVersion}" (supported: "1", "1.0", "1.0.0")`,
+        );
+      }
+    }
+  }
 
   const rawMode = typeof obj.ui_mode === 'string' ? obj.ui_mode.trim().toLowerCase() : '';
   let ui_mode: UiMode = 'research';
@@ -369,7 +476,13 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
     const normLab = normalizeDeepLinkLabId(rawLabId);
     if (normLab) {
       const rawPreset = typeof rawLab.preset_id === 'string' ? rawLab.preset_id.trim() : '';
-      const validPreset = rawPreset && /^[A-Za-z0-9._-]+$/.test(rawPreset) ? rawPreset : null;
+      const validPreset =
+        rawPreset &&
+        rawPreset.length <= 128 &&
+        !FORBIDDEN_OBJECT_KEYS.has(rawPreset.toLowerCase()) &&
+        /^[A-Za-z0-9._-]+$/.test(rawPreset)
+          ? rawPreset
+          : null;
       if (normLab !== rawLabId || (rawPreset && !validPreset)) {
         labMutated = true;
       }
@@ -380,35 +493,52 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
     }
   }
 
+  const appVersion = cleanText(obj.app_version, '0.6.0', 24);
   const title = cleanText(obj.title, 'Untitled HaloSight Project', 160);
   const author = cleanText(obj.author, '', 120);
   const notes = cleanMultilineText(obj.notes, '', 4000);
+  const createdUtc = cleanText(obj.created_utc, new Date(0).toISOString(), 40);
+  const datasetId = cleanText(rawDataset.id, 'native-tng50-472', 80);
+  const simCode = cleanText(rawDataset.simulation_code, 'TNG50-1', 48);
+  const haloId = cleanText(rawDataset.halo_id, 'Subhalo 472', 64);
   const textMutated =
+    (typeof obj.schema_version === 'string' &&
+      obj.schema_version.trim().length > 0 &&
+      schemaVersion !== obj.schema_version.trim()) ||
+    (typeof obj.app_version === 'string' && appVersion !== obj.app_version.trim()) ||
     (typeof obj.title === 'string' && title !== obj.title.trim()) ||
     (typeof obj.author === 'string' && author !== obj.author.trim()) ||
-    (typeof obj.notes === 'string' && notes !== obj.notes.trim());
+    (typeof obj.notes === 'string' && notes !== obj.notes.trim()) ||
+    (typeof obj.created_utc === 'string' && createdUtc !== obj.created_utc.trim()) ||
+    (typeof rawDataset.id === 'string' && datasetId !== rawDataset.id.trim()) ||
+    (typeof rawDataset.simulation_code === 'string' && simCode !== rawDataset.simulation_code.trim()) ||
+    (typeof rawDataset.halo_id === 'string' && haloId !== rawDataset.halo_id.trim());
 
-  const rawCam =
-    rawViewport.camera && typeof rawViewport.camera === 'object' && !Array.isArray(rawViewport.camera)
-      ? (rawViewport.camera as Record<string, unknown>)
-      : null;
+  const rawCam = isPlainRecord(rawViewport.camera) ? rawViewport.camera : null;
   let cameraSpec: ProjectCameraSpec | undefined;
   let cameraMutated = false;
   if (rawCam) {
     const parseVec3 = (val: unknown): [number, number, number] | null => {
       if (!Array.isArray(val) || val.length !== 3) return null;
-      const nums = val.map((x) => (typeof x === 'number' ? x : Number(x)));
+      const nums = val.map(parseFiniteNumber);
       return nums.every(Number.isFinite) ? [nums[0], nums[1], nums[2]] : null;
     };
     const pos = parseVec3(rawCam.position);
     const tgt = parseVec3(rawCam.target);
     const up = parseVec3(rawCam.up);
+    const dist =
+      pos && tgt
+        ? Math.hypot(pos[0] - tgt[0], pos[1] - tgt[1], pos[2] - tgt[2])
+        : Number.NaN;
+    const upLen = up ? Math.hypot(up[0], up[1], up[2]) : Number.NaN;
     if (
       pos &&
       tgt &&
       up &&
-      Math.hypot(pos[0] - tgt[0], pos[1] - tgt[1], pos[2] - tgt[2]) > 1e-9 &&
-      Math.hypot(up[0], up[1], up[2]) > 1e-9
+      Number.isFinite(dist) &&
+      dist > 1e-9 &&
+      Number.isFinite(upLen) &&
+      upLen > 1e-9
     ) {
       const fov = clampFinite(rawCam.fov, 22, 15, 90, 'viewport.camera.fov', warnings);
       const rawProj = typeof rawCam.projection === 'string' ? rawCam.projection.trim().toLowerCase() : 'persp';
@@ -453,18 +583,18 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
   }
 
   const bundle: CgsProjectBundle = {
-    schema_version: cleanText(obj.schema_version, CGS_PROJECT_SCHEMA_VERSION, 24),
-    app_version: cleanText(obj.app_version, '0.6.0', 24),
+    schema_version: schemaVersion,
+    app_version: appVersion,
     title,
     author,
     notes,
-    created_utc: cleanText(obj.created_utc, new Date(0).toISOString(), 40),
+    created_utc: createdUtc,
     ui_mode,
     theme,
     dataset: {
-      id: cleanText(rawDataset.id, 'native-tng50-472', 80),
-      simulation_code: cleanText(rawDataset.simulation_code, 'TNG50-1', 48),
-      halo_id: cleanText(rawDataset.halo_id, 'Subhalo 472', 64),
+      id: datasetId,
+      simulation_code: simCode,
+      halo_id: haloId,
       redshift: clampFinite(rawDataset.redshift, 0.0, 0.0, 30.0, 'dataset.redshift', warnings),
     },
     viewport: {
@@ -546,7 +676,7 @@ export function parseProjectBundleJson(
   if (typeof rawJson !== 'string' || !rawJson.trim()) {
     return { ok: false, error: 'Project bundle JSON is empty' };
   }
-  const byteLength = new TextEncoder().encode(rawJson).byteLength;
+  const byteLength = measureUtf8Bytes(rawJson);
   if (byteLength > MAX_PROJECT_BUNDLE_BYTES) {
     return {
       ok: false,
@@ -554,14 +684,44 @@ export function parseProjectBundleJson(
     };
   }
   try {
-    const parsed: unknown = JSON.parse(rawJson);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const parsed: unknown = JSON.parse(rawJson, (key, value) => {
+      if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+        throw new Error(`Forbidden key "${key}"`);
+      }
+      return value;
+    });
+    if (!isPlainRecord(parsed)) {
       return { ok: false, error: 'Project bundle root must be a JSON object' };
+    }
+    const safetyIssue = scanObjectSafety(parsed);
+    if (safetyIssue === 'forbidden') {
+      return { ok: false, error: 'Project bundle contains forbidden prototype keys' };
+    }
+    if (safetyIssue === 'depth') {
+      return { ok: false, error: 'Project bundle exceeds maximum nesting depth' };
+    }
+    if (parsed.schema_version !== undefined && parsed.schema_version !== null) {
+      if (typeof parsed.schema_version !== 'string') {
+        return {
+          ok: false,
+          error: 'Project bundle schema_version must be a string (supported: "1", "1.0", "1.0.0").',
+        };
+      }
+      const trimmedSchema = parsed.schema_version.trim();
+      if (trimmedSchema !== '' && !SUPPORTED_PROJECT_SCHEMA_VERSIONS.has(trimmedSchema)) {
+        return {
+          ok: false,
+          error: `Unsupported project bundle schema_version "${trimmedSchema.slice(0, 32)}" (supported: "1", "1.0", "1.0.0").`,
+        };
+      }
     }
     const { bundle, warnings } = sanitizeProjectBundle(parsed);
     return { ok: true, bundle, warnings };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith('Forbidden key')) {
+      return { ok: false, error: `Project bundle rejected: ${msg}` };
+    }
     return { ok: false, error: `Invalid JSON: ${msg}` };
   }
 }

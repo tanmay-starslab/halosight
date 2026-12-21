@@ -23,14 +23,40 @@ import {
   sanitizeSpectraControlsImport,
   sanitizeTransferImport,
 } from './mainLifecycleGuards';
+import { normalizeDeepLinkLabId } from './deepLinks';
+import { isSupportedProjectSchemaVersion } from './projectBundle';
 import { setObservedRedshift } from './observatories';
 import { requestLayerResync } from './layerSync';
 import {
   applyWorkspaceSession,
   captureWorkspaceSession,
+  isPlainRecord,
+  scanObjectSafety,
   type WorkspaceSessionBundleV1,
   type WorkspaceSessionRestoreSummary,
 } from './workspaceSession';
+
+function parseFiniteSessionNumber(val: unknown): number | null {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') {
+    const trimmed = val.trim();
+    if (!trimmed || /^0[xXbBoO]/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function describeUnknownValue(val: unknown): string {
+  if (typeof val === 'string') return val.slice(0, 32);
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (val === null) return 'null';
+  return typeof val;
+}
+
+function isFiniteVec3(v: unknown): v is [number, number, number] {
+  return Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+}
 
 export interface SessionImportHost {
   spectra: SpectraPane;
@@ -45,6 +71,34 @@ export async function handleImportSessionAction(
   host: SessionImportHost,
   session: Record<string, unknown>,
 ): Promise<void> {
+  if (!isPlainRecord(session)) {
+    host.showToast('Session import rejected', 'Session payload must be a JSON object.');
+    return;
+  }
+  const safetyIssue = scanObjectSafety(session);
+  if (safetyIssue === 'forbidden') {
+    host.showToast('Session import rejected', 'Session payload contains forbidden prototype keys.');
+    return;
+  }
+  if (safetyIssue === 'depth') {
+    host.showToast('Session import rejected', 'Session payload exceeds maximum nesting depth.');
+    return;
+  }
+  if (session.schema !== undefined && session.schema !== 'cgs-session') {
+    host.showToast(
+      'Session import rejected',
+      `Unsupported session schema "${describeUnknownValue(session.schema)}". Expected "cgs-session".`,
+    );
+    return;
+  }
+  if (session.schemaVersion !== undefined && session.schemaVersion !== 1) {
+    host.showToast(
+      'Session import rejected',
+      `Unsupported session schemaVersion "${describeUnknownValue(session.schemaVersion)}". Expected 1.`,
+    );
+    return;
+  }
+
   const st = store.get();
   const patch: Partial<typeof st> = {};
 
@@ -85,8 +139,8 @@ export async function handleImportSessionAction(
     typeof session.scale === 'string' ? (session.scale.trim().toUpperCase() as ScaleId) : null;
   const rawPinned = session.pinnedReference;
   const reqRefId =
-    rawPinned && typeof rawPinned === 'object' && typeof (rawPinned as Record<string, unknown>).id === 'string'
-      ? ((rawPinned as Record<string, unknown>).id as string).trim()
+    isPlainRecord(rawPinned) && typeof rawPinned.id === 'string'
+      ? rawPinned.id.trim()
       : '';
   const findAllObjs = () => [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
   let allObjs = findAllObjs();
@@ -110,15 +164,15 @@ export async function handleImportSessionAction(
     store.selectObject(targetObj);
   }
 
-  if (session.ray && typeof session.ray === 'object') {
-    const r = session.ray as Record<string, unknown>;
-    const impactB = Number(r.impactB);
-    const azimuthDeg = Number(r.azimuthDeg);
-    const inclinationDeg = Number(r.inclinationDeg);
+  if (isPlainRecord(session.ray)) {
+    const r = session.ray;
+    const impactB = parseFiniteSessionNumber(r.impactB);
+    const azimuthDeg = parseFiniteSessionNumber(r.azimuthDeg);
+    const inclinationDeg = parseFiniteSessionNumber(r.inclinationDeg);
     const rayPatch: Partial<typeof st.ray> = {};
-    if (Number.isFinite(impactB)) rayPatch.impactB = impactB;
-    if (Number.isFinite(azimuthDeg)) rayPatch.azimuthDeg = azimuthDeg;
-    if (Number.isFinite(inclinationDeg)) rayPatch.inclinationDeg = inclinationDeg;
+    if (impactB !== null) rayPatch.impactB = impactB;
+    if (azimuthDeg !== null) rayPatch.azimuthDeg = azimuthDeg;
+    if (inclinationDeg !== null) rayPatch.inclinationDeg = inclinationDeg;
 
     const sid = typeof session.selectedSightlineId === 'string' ? session.selectedSightlineId : null;
     if (session.customRayActive === true) {
@@ -153,26 +207,27 @@ export async function handleImportSessionAction(
     host.setActiveRightTab(host.spectra.el, tabRaw);
   }
 
-  if (session.analysis && typeof session.analysis === 'object') {
+  if (isPlainRecord(session.analysis) && typeof requestAnimationFrame === 'function') {
+    const analysisState = session.analysis;
     requestAnimationFrame(() => {
-      host.applyAnalysisSessionState(host.spectra.el, session.analysis as Record<string, unknown>);
+      host.applyAnalysisSessionState(host.spectra.el, analysisState);
     });
   }
 
   if (rawPinned === null) {
     clearPinnedRef();
-  } else if (rawPinned && typeof rawPinned === 'object') {
-    const p = rawPinned as Record<string, unknown>;
-    const refId = typeof p.id === 'string' ? p.id : '';
+  } else if (isPlainRecord(rawPinned)) {
+    const p = rawPinned;
+    const refId = typeof p.id === 'string' ? p.id.trim() : '';
     const refObj = refId ? allObjs.find((o) => o.id === refId) ?? null : null;
     if (refObj) {
       const ref: PinnedComparisonRef = {
         id: refObj.id,
-        label: typeof p.label === 'string' ? p.label : refObj.name,
-        suite: typeof p.suite === 'string' ? p.suite : refObj.suite,
+        label: typeof p.label === 'string' ? p.label.slice(0, 160) : refObj.name,
+        suite: typeof p.suite === 'string' ? p.suite.slice(0, 120) : refObj.suite,
         scale: refObj.scale,
-        bKpc: typeof p.bKpc === 'number' && Number.isFinite(p.bKpc) ? p.bKpc : 50,
-        rayLabel: typeof p.rayLabel === 'string' ? p.rayLabel : undefined,
+        bKpc: typeof p.bKpc === 'number' && Number.isFinite(p.bKpc) && p.bKpc >= 0 ? p.bKpc : 50,
+        rayLabel: typeof p.rayLabel === 'string' ? p.rayLabel.slice(0, 160) : undefined,
         catalog: [],
         spectrum: null,
         pinnedAt: Date.now(),
@@ -188,14 +243,12 @@ export async function handleImportSessionAction(
     store.patch({ autoOrbit: session.autoOrbit });
   }
 
-  if (session.camera && typeof session.camera === 'object' && host.viewport?.applyCameraPose) {
-    const cam = session.camera as Record<string, unknown>;
+  if (isPlainRecord(session.camera) && host.viewport?.applyCameraPose) {
+    const cam = session.camera;
     const pose: ViewportCameraPoseInput = {};
-    const isVec3 = (v: unknown): v is [number, number, number] =>
-      Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
-    if (isVec3(cam.position)) pose.position = [...cam.position];
-    if (isVec3(cam.target)) pose.target = [...cam.target];
-    if (isVec3(cam.up)) pose.up = [...cam.up];
+    if (isFiniteVec3(cam.position)) pose.position = [...cam.position];
+    if (isFiniteVec3(cam.target)) pose.target = [...cam.target];
+    if (isFiniteVec3(cam.up)) pose.up = [...cam.up];
     if (typeof cam.fov === 'number' && Number.isFinite(cam.fov)) pose.fov = cam.fov;
     if (cam.projection === 'persp' || cam.projection === 'ortho') pose.projection = cam.projection;
     if (typeof cam.orthoZoom === 'number' && Number.isFinite(cam.orthoZoom) && cam.orthoZoom > 0) {
@@ -339,7 +392,17 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
   };
 
   const applyProjectBundle = async (bundle: CgsProjectBundle, opts?: { openLab?: boolean }): Promise<void> => {
-    if (!bundle || typeof bundle !== 'object') return;
+    if (!isPlainRecord(bundle)) return;
+    if (scanObjectSafety(bundle) !== null) return;
+    if (
+      bundle.schema_version !== undefined &&
+      bundle.schema_version !== null &&
+      !(typeof bundle.schema_version === 'string' && bundle.schema_version.trim() === '') &&
+      !isSupportedProjectSchemaVersion(bundle.schema_version)
+    ) {
+      return;
+    }
+
     const modeRaw = typeof bundle.ui_mode === 'string' ? bundle.ui_mode.trim().toLowerCase() : '';
     if (modeRaw === 'explorer' || modeRaw === 'research') {
       host.setUiMode(modeRaw, { silentToast: true });
@@ -349,7 +412,11 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       store.patch({ theme: themeRaw as ThemeMode });
     }
 
-    const dsId = typeof bundle.dataset?.id === 'string' ? bundle.dataset.id.trim() : '';
+    const datasetRec = isPlainRecord(bundle.dataset) ? bundle.dataset : null;
+    const viewportRec = isPlainRecord(bundle.viewport) ? bundle.viewport : null;
+    const activeLabRec = isPlainRecord(bundle.active_lab) ? bundle.active_lab : null;
+
+    const dsId = datasetRec && typeof datasetRec.id === 'string' ? datasetRec.id.trim() : '';
     if (dsId) {
       let targetObj = resolveSessionObject(dsId);
       if (!targetObj) {
@@ -365,20 +432,20 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       }
     }
 
-    if (typeof bundle.dataset?.redshift === 'number' && Number.isFinite(bundle.dataset.redshift)) {
-      setObservedRedshift(Math.max(0, Math.min(30, bundle.dataset.redshift)));
+    if (datasetRec && typeof datasetRec.redshift === 'number' && Number.isFinite(datasetRec.redshift)) {
+      setObservedRedshift(Math.max(0, Math.min(30, datasetRec.redshift)));
     }
 
-    if (typeof bundle.viewport?.layer === 'string') {
-      host.applyLayerFromParam(bundle.viewport.layer);
+    if (viewportRec && typeof viewportRec.layer === 'string') {
+      host.applyLayerFromParam(viewportRec.layer);
     }
-    if (typeof bundle.viewport?.palette === 'string') {
-      host.applyPaletteFromParam(bundle.viewport.palette);
+    if (viewportRec && typeof viewportRec.palette === 'string') {
+      host.applyPaletteFromParam(viewportRec.palette);
     }
 
     const rawStretch =
-      typeof bundle.viewport?.stretch === 'string'
-        ? bundle.viewport.stretch.trim().toLowerCase()
+      viewportRec && typeof viewportRec.stretch === 'string'
+        ? viewportRec.stretch.trim().toLowerCase()
         : '';
     if (rawStretch === 'log' || rawStretch === 'asinh' || rawStretch === 'linear' || rawStretch === 'sqrt') {
       store.updateTransfer({ stretch: rawStretch });
@@ -387,47 +454,71 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
     const objNow = store.get().activeObject;
     const toKpc = Math.max(1e-9, unitToKpcFactor(objNow.unit));
     const halfBoxKpc = Math.max(1e-6, objNow.boxSize * 0.5 * toKpc);
-    if (
-      typeof bundle.viewport?.zoom_kpc === 'number' &&
-      Number.isFinite(bundle.viewport.zoom_kpc) &&
-      bundle.viewport.zoom_kpc > 0
-    ) {
+    const zoomKpc = viewportRec?.zoom_kpc;
+    if (typeof zoomKpc === 'number' && Number.isFinite(zoomKpc) && zoomKpc > 0) {
       const maxHalfExtent = Math.max(1e-6, objNow.boxSize * 0.5);
-      const zoomHalfExtent = Math.max(1e-6, Math.min(maxHalfExtent, bundle.viewport.zoom_kpc / toKpc));
+      const zoomHalfExtent = Math.max(1e-6, Math.min(maxHalfExtent, zoomKpc / toKpc));
       store.patch({ zoomHalfExtent });
     }
-    if (typeof bundle.viewport?.adaptive_svo_enabled === 'boolean') {
-      host.setAdaptiveLodOpen?.(bundle.viewport.adaptive_svo_enabled);
+    if (viewportRec && typeof viewportRec.adaptive_svo_enabled === 'boolean') {
+      host.setAdaptiveLodOpen?.(viewportRec.adaptive_svo_enabled);
     }
 
-    if (bundle.viewport?.camera) {
-      const cam = bundle.viewport.camera;
-      if (typeof cam.auto_orbit === 'boolean') {
-        store.patch({ autoOrbit: cam.auto_orbit });
+    const camRec = viewportRec && isPlainRecord(viewportRec.camera) ? viewportRec.camera : null;
+    if (
+      camRec &&
+      isFiniteVec3(camRec.position) &&
+      isFiniteVec3(camRec.target) &&
+      isFiniteVec3(camRec.up) &&
+      typeof camRec.fov === 'number' &&
+      Number.isFinite(camRec.fov) &&
+      (camRec.projection === 'persp' || camRec.projection === 'ortho')
+    ) {
+      const dist = Math.hypot(
+        camRec.position[0] - camRec.target[0],
+        camRec.position[1] - camRec.target[1],
+        camRec.position[2] - camRec.target[2],
+      );
+      const upLen = Math.hypot(camRec.up[0], camRec.up[1], camRec.up[2]);
+      if (Number.isFinite(dist) && dist > 1e-9 && Number.isFinite(upLen) && upLen > 1e-9) {
+        if (typeof camRec.auto_orbit === 'boolean') {
+          store.patch({ autoOrbit: camRec.auto_orbit });
+        }
+        host.viewport?.applyCameraPose({
+          position: [...camRec.position],
+          target: [...camRec.target],
+          up: [...camRec.up],
+          fov: camRec.fov,
+          projection: camRec.projection,
+          ...(typeof camRec.ortho_zoom === 'number' &&
+          Number.isFinite(camRec.ortho_zoom) &&
+          camRec.ortho_zoom > 0
+            ? { orthoZoom: camRec.ortho_zoom }
+            : {}),
+          ...(typeof camRec.ortho_top === 'number' &&
+          Number.isFinite(camRec.ortho_top) &&
+          camRec.ortho_top > 0
+            ? { orthoTop: camRec.ortho_top }
+            : {}),
+          ...(typeof camRec.auto_orbit === 'boolean' ? { autoOrbit: camRec.auto_orbit } : {}),
+        });
       }
-      host.viewport?.applyCameraPose({
-        position: [...cam.position],
-        target: [...cam.target],
-        up: [...cam.up],
-        fov: cam.fov,
-        projection: cam.projection,
-        ...(cam.ortho_zoom !== undefined ? { orthoZoom: cam.ortho_zoom } : {}),
-        ...(cam.ortho_top !== undefined ? { orthoTop: cam.ortho_top } : {}),
-        ...(typeof cam.auto_orbit === 'boolean' ? { autoOrbit: cam.auto_orbit } : {}),
-      });
     } else if (
       host.viewport &&
-      (Number.isFinite(bundle.viewport?.azimuth_deg) ||
-        Number.isFinite(bundle.viewport?.elevation_deg) ||
-        (typeof bundle.viewport?.zoom_kpc === 'number' &&
-          Number.isFinite(bundle.viewport.zoom_kpc) &&
-          bundle.viewport.zoom_kpc > 0))
+      viewportRec &&
+      ((typeof viewportRec.azimuth_deg === 'number' && Number.isFinite(viewportRec.azimuth_deg)) ||
+        (typeof viewportRec.elevation_deg === 'number' && Number.isFinite(viewportRec.elevation_deg)) ||
+        (typeof zoomKpc === 'number' && Number.isFinite(zoomKpc) && zoomKpc > 0))
     ) {
       host.viewport.applyCameraPose({
-        ...(Number.isFinite(bundle.viewport?.azimuth_deg) ? { azimuthDeg: bundle.viewport.azimuth_deg } : {}),
-        ...(Number.isFinite(bundle.viewport?.elevation_deg) ? { elevationDeg: bundle.viewport.elevation_deg } : {}),
-        ...(typeof bundle.viewport?.zoom_kpc === 'number' && bundle.viewport.zoom_kpc > 0
-          ? { zoomKpc: bundle.viewport.zoom_kpc }
+        ...(typeof viewportRec.azimuth_deg === 'number' && Number.isFinite(viewportRec.azimuth_deg)
+          ? { azimuthDeg: viewportRec.azimuth_deg }
+          : {}),
+        ...(typeof viewportRec.elevation_deg === 'number' && Number.isFinite(viewportRec.elevation_deg)
+          ? { elevationDeg: viewportRec.elevation_deg }
+          : {}),
+        ...(typeof zoomKpc === 'number' && Number.isFinite(zoomKpc) && zoomKpc > 0
+          ? { zoomKpc }
           : {}),
       });
     }
@@ -440,13 +531,29 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       store.updateRay(rayPatch);
     }
 
-    if (opts?.openLab && typeof bundle.active_lab?.lab_id === 'string' && bundle.active_lab.lab_id.trim()) {
-      const labId = bundle.active_lab.lab_id;
-      const presetId =
-        typeof bundle.active_lab.preset_id === 'string' ? bundle.active_lab.preset_id : undefined;
-      requestAnimationFrame(() => {
-        host.openLabByDeepLinkId(labId, presetId);
-      });
+    if (
+      opts?.openLab &&
+      activeLabRec &&
+      typeof activeLabRec.lab_id === 'string' &&
+      typeof requestAnimationFrame === 'function'
+    ) {
+      const labId = normalizeDeepLinkLabId(activeLabRec.lab_id);
+      if (labId) {
+        const rawPreset =
+          typeof activeLabRec.preset_id === 'string' ? activeLabRec.preset_id.trim() : '';
+        const presetId =
+          rawPreset &&
+          rawPreset.length <= 128 &&
+          rawPreset.toLowerCase() !== '__proto__' &&
+          rawPreset.toLowerCase() !== 'constructor' &&
+          rawPreset.toLowerCase() !== 'prototype' &&
+          /^[A-Za-z0-9._-]+$/.test(rawPreset)
+            ? rawPreset
+            : undefined;
+        requestAnimationFrame(() => {
+          host.openLabByDeepLinkId(labId, presetId);
+        });
+      }
     }
   };
 
@@ -479,6 +586,7 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
   };
 
   const resolveSessionObject = (objectId: string): CosmicObject | null => {
+    if (typeof objectId !== 'string') return null;
     const clean = objectId.trim();
     if (!clean) return null;
     const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];

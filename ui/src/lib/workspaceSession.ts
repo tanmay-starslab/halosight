@@ -30,6 +30,8 @@ export const WORKSPACE_SESSION_VERSION = 1 as const;
 export const WORKSPACE_SESSION_FILE_EXT = '.halosight.json' as const;
 export const MAX_WORKSPACE_SESSION_BYTES = 128 * 1024;
 export const MAX_BACKEND_MODE_OVERRIDES = 128;
+const MAX_TFS_ENTRIES = 64;
+const MAX_WORKSPACE_SESSION_DEPTH = 32;
 
 export type WorkspaceSessionErrorCode =
   | 'OVERSIZED_PAYLOAD'
@@ -235,24 +237,41 @@ const FORBIDDEN_OBJECT_KEYS: ReadonlySet<string> = new Set([
   'prototype',
 ]);
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
 }
 
-function containsForbiddenKeysDeep(value: unknown, depth = 0): boolean {
-  if (depth > 8 || !value || typeof value !== 'object') return false;
-  if (Array.isArray(value)) {
-    return value.some((item) => containsForbiddenKeysDeep(item, depth + 1));
-  }
-  for (const key of Object.keys(value as Record<string, unknown>)) {
-    if (FORBIDDEN_OBJECT_KEYS.has(key)) return true;
-    if (containsForbiddenKeysDeep((value as Record<string, unknown>)[key], depth + 1)) {
-      return true;
+export function scanObjectSafety(
+  value: unknown,
+  maxDepth = MAX_WORKSPACE_SESSION_DEPTH,
+): 'forbidden' | 'depth' | null {
+  const seen = new WeakSet<object>();
+  const visit = (node: unknown, depth: number): 'forbidden' | 'depth' | null => {
+    if (!node || typeof node !== 'object') return null;
+    if (seen.has(node)) return null;
+    if (depth > maxDepth) return 'depth';
+    seen.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const res = visit(item, depth + 1);
+        if (res !== null) return res;
+      }
+      return null;
     }
-  }
-  return false;
+    const record = node as Record<string, unknown>;
+    for (const key of Object.getOwnPropertyNames(record)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(key)) return 'forbidden';
+      const desc = Object.getOwnPropertyDescriptor(record, key);
+      if (desc && 'value' in desc) {
+        const res = visit(desc.value, depth + 1);
+        if (res !== null) return res;
+      }
+    }
+    return null;
+  };
+  return visit(value, 0);
 }
 
 function measureUtf8Bytes(input: string): number {
@@ -274,6 +293,7 @@ function sortBackendModes(
   const sorted: Record<string, BackendExecutionMode> = {};
   const keys = Object.keys(overrides).sort((a, b) => a.localeCompare(b));
   for (const key of keys) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key) || !BACKEND_TOOLKIT_ID_RE.test(key)) continue;
     const mode = overrides[key];
     if (mode === 'upstream' || mode === 'preview' || mode === 'auto') {
       sorted[key] = mode;
@@ -357,7 +377,14 @@ export function canonicalizeWorkspaceSession(
       ? {
           tfs: Object.fromEntries(
             Object.entries(bundle.tfs)
-              .filter(([k, v]) => typeof k === 'string' && k.length > 0 && typeof v === 'string' && v.length > 0)
+              .filter(
+                ([k, v]) =>
+                  typeof k === 'string' &&
+                  k.length > 0 &&
+                  !FORBIDDEN_OBJECT_KEYS.has(k) &&
+                  typeof v === 'string' &&
+                  v.length > 0,
+              )
               .sort(([a], [b]) => a.localeCompare(b)),
           ),
         }
@@ -405,11 +432,13 @@ export function captureWorkspaceSession(
   input: WorkspaceSessionCaptureInput,
 ): WorkspaceSessionBundleV1 {
   const cleanOverrides: Record<string, BackendExecutionMode> = {};
-  for (const [rawKey, rawMode] of Object.entries(input.backendModeByToolkit ?? {})) {
-    const key = rawKey.trim().toLowerCase();
-    if (!BACKEND_TOOLKIT_ID_RE.test(key)) continue;
-    if (rawMode === 'upstream' || rawMode === 'preview') {
-      cleanOverrides[key] = rawMode;
+  if (isPlainRecord(input.backendModeByToolkit)) {
+    for (const [rawKey, rawMode] of Object.entries(input.backendModeByToolkit)) {
+      const key = rawKey.trim().toLowerCase();
+      if (FORBIDDEN_OBJECT_KEYS.has(key) || !BACKEND_TOOLKIT_ID_RE.test(key)) continue;
+      if (rawMode === 'upstream' || rawMode === 'preview') {
+        cleanOverrides[key] = rawMode;
+      }
     }
   }
 
@@ -480,8 +509,12 @@ export function validateWorkspaceSessionObject(raw: unknown): WorkspaceSessionPa
   if (!isPlainRecord(raw)) {
     return fail('INVALID_ROOT', 'Workspace session must be a JSON object.');
   }
-  if (containsForbiddenKeysDeep(raw)) {
+  const safetyIssue = scanObjectSafety(raw);
+  if (safetyIssue === 'forbidden') {
     return fail('FORBIDDEN_KEY', 'Workspace session contains forbidden prototype keys.');
+  }
+  if (safetyIssue === 'depth') {
+    return fail('INVALID_FIELD', 'Workspace session exceeds maximum nesting depth.');
   }
 
   if (raw.schema !== WORKSPACE_SESSION_SCHEMA) {
@@ -669,7 +702,14 @@ export function validateWorkspaceSessionObject(raw: unknown): WorkspaceSessionPa
       return fail('INVALID_FIELD', 'Field "tfs" must be a key-value map of encoded transfer functions.');
     }
     cleanTfs = {};
-    for (const [k, v] of Object.entries(raw.tfs)) {
+    const tfEntries = Object.entries(raw.tfs);
+    if (tfEntries.length > MAX_TFS_ENTRIES) {
+      return fail(
+        'INVALID_FIELD',
+        `Field "tfs" exceeds maximum of ${MAX_TFS_ENTRIES} entries.`,
+      );
+    }
+    for (const [k, v] of tfEntries) {
       if (FORBIDDEN_OBJECT_KEYS.has(k) || !/^[A-Za-z][A-Za-z0-9_]*$/.test(k) || typeof v !== 'string' || v.length > 1024) {
         return fail('INVALID_FIELD', `Invalid transfer function entry for field "${k}".`);
       }
@@ -694,8 +734,16 @@ export function validateWorkspaceSessionObject(raw: unknown): WorkspaceSessionPa
       raw.camera.position[2] - raw.camera.target[2],
     );
     const upLen = Math.hypot(raw.camera.up[0], raw.camera.up[1], raw.camera.up[2]);
-    if (dist <= 1e-9 || upLen <= 1e-9) {
-      return fail('INVALID_FIELD', 'Field "camera" must have non-zero view distance and up vector.');
+    if (!Number.isFinite(dist) || dist <= 1e-9 || !Number.isFinite(upLen) || upLen <= 1e-9) {
+      return fail('INVALID_FIELD', 'Field "camera" must have finite non-zero view distance and up vector.');
+    }
+    const allRoundedFinite = [
+      ...raw.camera.position,
+      ...raw.camera.target,
+      ...raw.camera.up,
+    ].every((x) => Number.isFinite(roundFixed(x, 4)));
+    if (!allRoundedFinite) {
+      return fail('INVALID_FIELD', 'Field "camera" coordinates exceed representable precision.');
     }
     if (
       typeof raw.camera.fov !== 'number' ||
@@ -818,7 +866,11 @@ export function parseWorkspaceSessionJson(
   if (typeof rawJson !== 'string') {
     return fail('INVALID_JSON', 'Workspace session input must be a JSON string.');
   }
-  const maxBytes = opts?.maxBytes ?? MAX_WORKSPACE_SESSION_BYTES;
+  const rawMax = opts?.maxBytes;
+  const maxBytes =
+    typeof rawMax === 'number' && Number.isFinite(rawMax) && rawMax > 0
+      ? rawMax
+      : MAX_WORKSPACE_SESSION_BYTES;
   const byteLength = measureUtf8Bytes(rawJson);
   if (byteLength > maxBytes) {
     return fail(
@@ -855,10 +907,13 @@ export function parseWorkspaceSessionJson(
  * `schema: "halosight.workspace-session"`.
  */
 export function isWorkspaceSessionCandidate(filename: string, rawJson: string): boolean {
+  if (typeof filename !== 'string' || typeof rawJson !== 'string') {
+    return false;
+  }
   if (filename.trim().toLowerCase().endsWith(WORKSPACE_SESSION_FILE_EXT)) {
     return true;
   }
-  const trimmed = typeof rawJson === 'string' ? rawJson.trim() : '';
+  const trimmed = rawJson.trim();
   if (!trimmed || !trimmed.startsWith('{') || !trimmed.includes(`"${WORKSPACE_SESSION_SCHEMA}"`)) {
     return false;
   }
@@ -868,6 +923,7 @@ export function isWorkspaceSessionCandidate(filename: string, rawJson: string): 
       parsed &&
         typeof parsed === 'object' &&
         !Array.isArray(parsed) &&
+        Object.prototype.hasOwnProperty.call(parsed, 'schema') &&
         (parsed as Record<string, unknown>).schema === WORKSPACE_SESSION_SCHEMA,
     );
   } catch {
@@ -883,10 +939,26 @@ export function applyWorkspaceSession(
   session: WorkspaceSessionBundleV1,
   adapters: WorkspaceSessionApplyAdapters,
 ): WorkspaceSessionRestoreSummary {
+  const checked = validateWorkspaceSessionObject(session);
+  if (!checked.ok) {
+    return {
+      appliedObjectId: null,
+      objectMatched: false,
+      workspaceTab: 'cgm',
+      layoutMode: 'split',
+      theme: 'dark',
+      iconStyle: 'monochrome-integrated',
+      brandLogo: 'solar_sapphire',
+      colormap: 'inferno',
+      backendOverrideCount: 0,
+      warnings: [checked.error],
+    };
+  }
+  const safeSession = checked.session;
   const warnings: string[] = [];
 
   // 1. Active object / halo (or fallback to scale)
-  const resolvedObj = adapters.resolveObject(session.object.id);
+  const resolvedObj = adapters.resolveObject(safeSession.object.id);
   let appliedObjectId: string | null = null;
   let objectMatched = false;
   if (resolvedObj) {
@@ -894,49 +966,50 @@ export function applyWorkspaceSession(
     appliedObjectId = resolvedObj.id;
     objectMatched = true;
   } else {
-    adapters.setScale(session.object.scale);
+    adapters.setScale(safeSession.object.scale);
     warnings.push(
-      `Object "${session.object.id}" was not found in the active catalog; restored scale ${session.object.scale}.`,
+      `Object "${safeSession.object.id}" was not found in the active catalog; restored scale ${safeSession.object.scale}.`,
     );
   }
 
   // 2. Theme & appearance
-  adapters.setTheme(session.theme, session.themePreference, session.accentTheme);
+  adapters.setTheme(safeSession.theme, safeSession.themePreference, safeSession.accentTheme);
 
   // 3. Icon & logo style
-  adapters.setIconAndLogoStyle(session.iconStyle, session.brandLogo);
+  adapters.setIconAndLogoStyle(safeSession.iconStyle, safeSession.brandLogo);
 
   // 4. Workspace tab (activate before layoutMode so workspace activation does not clobber restored layout)
-  adapters.setWorkspaceTab(session.workspaceTab);
+  adapters.setWorkspaceTab(safeSession.workspaceTab);
 
   // 5. Layout mode
-  adapters.setLayoutMode(session.layoutMode, session.swapPanes);
+  adapters.setLayoutMode(safeSession.layoutMode, safeSession.swapPanes);
 
   // 6. Active colormap & field
-  adapters.setColormap(session.colormap, session.activeField);
+  adapters.setColormap(safeSession.colormap, safeSession.activeField);
 
   // 6b. Optional 2D TF preset and per-field encoded TFs
-  if (session.transferFunction2dPreset !== undefined) {
-    adapters.setTransferFunction2dPreset?.(session.transferFunction2dPreset);
+  if (safeSession.transferFunction2dPreset !== undefined) {
+    adapters.setTransferFunction2dPreset?.(safeSession.transferFunction2dPreset);
   }
-  if (session.tfs && Object.keys(session.tfs).length > 0) {
-    adapters.setTfs?.({ ...session.tfs });
+  if (safeSession.tfs && Object.keys(safeSession.tfs).length > 0) {
+    adapters.setTfs?.({ ...safeSession.tfs });
   }
 
   // 7. Active sightline & 3D camera
-  adapters.setSightline({ ...session.sightline });
-  if (session.camera) {
+  adapters.setSightline({ ...safeSession.sightline });
+  if (safeSession.camera) {
     adapters.setCamera?.({
-      ...session.camera,
-      position: [...session.camera.position],
-      target: [...session.camera.target],
-      up: [...session.camera.up],
+      ...safeSession.camera,
+      position: [...safeSession.camera.position],
+      target: [...safeSession.camera.target],
+      up: [...safeSession.camera.up],
     });
   }
 
   // 8. Backend mode overrides (replace cleanly)
   const normalizedOverrides: Record<string, BackendExecutionMode> = {};
-  for (const [key, mode] of Object.entries(session.backendModeByToolkit)) {
+  for (const [key, mode] of Object.entries(safeSession.backendModeByToolkit)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key) || !BACKEND_TOOLKIT_ID_RE.test(key)) continue;
     if (mode === 'upstream' || mode === 'preview') {
       normalizedOverrides[key] = mode;
     }
@@ -946,12 +1019,12 @@ export function applyWorkspaceSession(
   return {
     appliedObjectId,
     objectMatched,
-    workspaceTab: session.workspaceTab,
-    layoutMode: session.layoutMode,
-    theme: session.theme,
-    iconStyle: session.iconStyle,
-    brandLogo: session.brandLogo,
-    colormap: session.colormap,
+    workspaceTab: safeSession.workspaceTab,
+    layoutMode: safeSession.layoutMode,
+    theme: safeSession.theme,
+    iconStyle: safeSession.iconStyle,
+    brandLogo: safeSession.brandLogo,
+    colormap: safeSession.colormap,
     backendOverrideCount: Object.keys(normalizedOverrides).length,
     warnings,
   };
