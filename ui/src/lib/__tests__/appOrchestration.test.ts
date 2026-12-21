@@ -166,5 +166,111 @@ describe('lib/appOrchestration', () => {
     assert.equal(findFirstObjectForScale('ICM', native, catalog)?.id, 'native-icm');
     assert.equal(findFirstObjectForScale('CGM', native, catalog)?.id, 'cat-cgm');
     assert.equal(findFirstObjectForScale('IGM', native, catalog), undefined);
+    assert.equal(
+      findFirstObjectForScale(
+        'CGM',
+        null as unknown as readonly CosmicObject[],
+        [null as unknown as CosmicObject, ...catalog],
+      )?.id,
+      'cat-cgm',
+    );
+  });
+
+  it('isolates runtime errors and rejects non-string/control-char inputs safely', () => {
+    assert.equal(basenameOf(null as unknown as string), '');
+    assert.equal(isAbsoluteFilePath(undefined as unknown as string), false);
+    assert.equal(isAbsoluteFilePath('/tmp/snap\nnext'), false);
+    assert.equal(isAbsoluteFilePath('/tmp/snap\0bad'), false);
+    assert.equal(parseFileUri(123 as unknown as string), null);
+    assert.equal(parseFileUri('file:///tmp/a%00b.hdf5'), null);
+    assert.equal(parseFileUri('file://evil.example/etc/passwd'), null);
+
+    // hasDraggedFiles isolates throwing getters and non-finite lengths
+    assert.equal(hasDraggedFiles(null as unknown as { dataTransfer: null }), false);
+    assert.equal(
+      hasDraggedFiles({
+        get dataTransfer(): never {
+          throw new Error('blocked');
+        },
+      }),
+      false,
+    );
+    assert.equal(
+      hasDraggedFiles({ dataTransfer: { types: { length: Number.POSITIVE_INFINITY } as ArrayLike<string>, files: [] } }),
+      false,
+    );
+    assert.equal(
+      hasDraggedFiles({ dataTransfer: { types: { length: 1e12 } as ArrayLike<string>, files: [] } }),
+      false,
+    );
+
+    // extractNativePathFromDrop isolates throwing File.path and partial DataTransfer errors
+    const badFile = Object.defineProperty({}, 'path', {
+      get() {
+        throw new Error('restricted');
+      },
+    }) as Partial<File> & { path?: unknown };
+    assert.equal(
+      extractNativePathFromDrop(badFile, {
+        getData: (t: string) => {
+          if (t === 'text/uri-list') throw new Error('uri blocked');
+          return ' /mnt/recovered.h5 ';
+        },
+      }),
+      '/mnt/recovered.h5',
+    );
+    assert.equal(
+      extractNativePathFromDrop(null, {
+        getData: (t: string) => (t === 'text/plain' ? '/not/a/path\nline two' : ''),
+      }),
+      null,
+    );
+
+    // readFavoriteIds deduplicates and writeFavoriteIds isolates storage & dispatch errors
+    mem.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(['a', 'b', 'a', '  ', 'b']));
+    assert.deepEqual(readFavoriteIds(), ['a', 'b']);
+    assert.deepEqual(writeFavoriteIds(null as unknown as string[]), []);
+
+    const origWindow = globalThis.window;
+    const origStorageEvent = globalThis.StorageEvent;
+    let dispatched = 0;
+    const throwingWindow = {
+      dispatchEvent: () => {
+        dispatched += 1;
+        throw new Error('listener boom');
+      },
+    } as unknown as Window & typeof globalThis;
+    Object.defineProperty(globalThis, 'window', { value: throwingWindow, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'StorageEvent', {
+      value: class FakeStorageEvent {
+        constructor(public type: string, public init?: unknown) {}
+      },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      assert.deepEqual(writeFavoriteIds(['x', 'x', 'y']), ['x', 'y']);
+      assert.equal(dispatched, 1);
+      assert.deepEqual(readFavoriteIds(), ['x', 'y']);
+
+      // When localStorage.setItem throws, dispatchEvent is skipped and cleaned IDs are returned
+      dispatched = 0;
+      Object.defineProperty(globalThis, 'localStorage', {
+        value: {
+          ...mem,
+          setItem: () => {
+            throw new Error('quota exceeded');
+          },
+          getItem: (k: string) => mem.getItem(k),
+        },
+        configurable: true,
+        writable: true,
+      });
+      assert.deepEqual(writeFavoriteIds(['z']), ['z']);
+      assert.equal(dispatched, 0);
+    } finally {
+      Object.defineProperty(globalThis, 'window', { value: origWindow, configurable: true, writable: true });
+      Object.defineProperty(globalThis, 'StorageEvent', { value: origStorageEvent, configurable: true, writable: true });
+    }
   });
 });

@@ -196,22 +196,65 @@ const VALID_DM_SET = new Set<string>(DREAMS_DM_MODELS.map((m) => m.id));
 const VALID_SUITE_SET = new Set<string>(DREAMS_SUITES.map((s) => s.id));
 const VALID_CODE_SET = new Set<string>(DREAMS_SIMULATION_CODES.map((c) => c.id));
 
-const SHELL_METACHAR_RE = /[;&|$`(){}[\]<>!\\"'*?\r\n\t\0]/;
+const SHELL_METACHAR_RE = /[;&|$`(){}[\]<>!\\"'*?]/;
+const SHELL_METACHAR_GLOBAL_RE = /[;&|$`(){}[\]<>!\\"'*?]/g;
 // Same alphabet as the server's validate_safe_local_path.
-const UNSAFE_PATH_CHAR_RE = /[^A-Za-z0-9._/-]/g;
+const UNSAFE_PATH_CHAR_GLOBAL_RE = /[^A-Za-z0-9._/-]/g;
 const ENDPOINT_RE = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
+const MAX_LOCAL_PATH_LEN = 256;
+const MAX_REMOTE_PATH_LEN = 512;
+const REDACT_SECRET_RE =
+  /\b((?:Bearer|Basic)\s+)\S+|\b(hf_[A-Za-z0-9]{10,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})\b|(?<![A-Za-z0-9])((?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|password)\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)/gi;
+
+const hasControlChar = (s: string): boolean => {
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
+const removeControlChars = (s: string): string => {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (code > 0x1f && code !== 0x7f) out += s[i];
+  }
+  return out;
+};
+const replaceControlCharsWithSpace = (s: string): string => {
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    out += code <= 0x1f || code === 0x7f ? ' ' : s[i];
+  }
+  return out;
+};
+
+const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+const hasOwn = (obj: Record<string, unknown>, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key);
+const own = (obj: Record<string, unknown>, key: string): unknown => (hasOwn(obj, key) ? obj[key] : undefined);
+
+function sanitizeErrorDetail(raw: string): string {
+  const collapsed = replaceControlCharsWithSpace(raw).replace(/\s+/g, ' ').trim();
+  const redacted = collapsed.replace(REDACT_SECRET_RE, (_m, bearer?: string, _tok?: string, kv?: string) => {
+    if (bearer) return `${bearer}[redacted]`;
+    if (kv) return `${kv}[redacted]`;
+    return '[redacted]';
+  });
+  return redacted.length > 240 ? `${redacted.slice(0, 237)}...` : redacted;
+}
 
 export function normalizeDmModel(raw: string): DreamsDmModelId {
-  return VALID_DM_SET.has(raw) ? (raw as DreamsDmModelId) : 'cdm';
+  return typeof raw === 'string' && VALID_DM_SET.has(raw) ? (raw as DreamsDmModelId) : 'cdm';
 }
 
 export function normalizeSuite(raw: string): DreamsSuiteId {
-  return VALID_SUITE_SET.has(raw) ? (raw as DreamsSuiteId) : 'mass_varied';
+  return typeof raw === 'string' && VALID_SUITE_SET.has(raw) ? (raw as DreamsSuiteId) : 'mass_varied';
 }
 
 export function normalizeCode(raw: string | undefined, suite: DreamsSuiteId): DreamsCodeId {
   const suiteSpec = DREAMS_SUITES.find((s) => s.id === suite) ?? DREAMS_SUITES[0];
-  if (raw && VALID_CODE_SET.has(raw)) {
+  if (typeof raw === 'string' && VALID_CODE_SET.has(raw)) {
     return raw as DreamsCodeId;
   }
   return suiteSpec.codes[0] ?? 'illustristng_arepo';
@@ -224,29 +267,41 @@ export function normalizeCode(raw: string | undefined, suite: DreamsSuiteId): Dr
  */
 export function sanitizeLocalDestinationPath(rawPath: string): SanitizedDestinationResult {
   const warnings: string[] = [];
-  const trimmed = (rawPath ?? '').trim();
+  if (rawPath === null || rawPath === undefined) {
+    return { sanitized: '', modified: false, warnings };
+  }
+  if (typeof rawPath !== 'string') {
+    warnings.push('Use an absolute folder such as /scratch/you/dreams.');
+    return { sanitized: '', modified: true, warnings };
+  }
+  const trimmed = rawPath.trim();
   if (!trimmed) return { sanitized: '', modified: false, warnings };
 
   let cleaned = trimmed;
-  if (SHELL_METACHAR_RE.test(cleaned)) {
+  if (SHELL_METACHAR_RE.test(cleaned) || hasControlChar(cleaned)) {
     warnings.push('Removed shell characters from the folder.');
-    cleaned = cleaned.replace(new RegExp(SHELL_METACHAR_RE.source, 'g'), '');
+    cleaned = removeControlChars(cleaned).replace(SHELL_METACHAR_GLOBAL_RE, '');
   }
-  if (UNSAFE_PATH_CHAR_RE.test(cleaned)) {
+  const safeChars = cleaned.replace(UNSAFE_PATH_CHAR_GLOBAL_RE, '_');
+  if (safeChars !== cleaned) {
     warnings.push('Replaced unsupported characters in the folder.');
-    cleaned = cleaned.replace(UNSAFE_PATH_CHAR_RE, '_');
+    cleaned = safeChars;
   }
 
   const segments: string[] = [];
   let strippedTraversal = false;
+  let strippedLeadingDash = false;
   for (const seg of cleaned.split('/').filter((x) => x.length > 0)) {
-    if (seg === '..' || seg === '.') {
+    const noDash = seg.replace(/^-+/, '');
+    if (noDash !== seg) strippedLeadingDash = true;
+    if (!noDash) continue;
+    if (noDash === '..' || noDash === '.') {
       strippedTraversal = true;
       continue;
     }
-    const noDash = seg.replace(/^-+/, '');
-    if (noDash) segments.push(noDash);
+    segments.push(noDash);
   }
+  if (strippedLeadingDash) warnings.push('Removed leading dashes from folder segments.');
   if (strippedTraversal) warnings.push('Removed . and .. from the folder.');
 
   if (!cleaned.startsWith('/') || segments.length === 0) {
@@ -254,6 +309,10 @@ export function sanitizeLocalDestinationPath(rawPath: string): SanitizedDestinat
     return { sanitized: '', modified: true, warnings };
   }
   const rebuilt = `/${segments.join('/')}/`;
+  if (rebuilt.length > MAX_LOCAL_PATH_LEN) {
+    warnings.push(`Local folder exceeds ${MAX_LOCAL_PATH_LEN} characters.`);
+    return { sanitized: '', modified: true, warnings };
+  }
   return { sanitized: rebuilt, modified: rebuilt !== trimmed && `${trimmed}/` !== rebuilt, warnings };
 }
 
@@ -263,8 +322,11 @@ function expectedFilesFor(code: DreamsCodeId): string[] {
 }
 
 function cleanRemotePath(raw: string): string {
-  const t = (raw ?? '').trim();
-  if (!t.startsWith('/') || /[^A-Za-z0-9._/-]/.test(t) || t.split('/').includes('..')) return '';
+  if (typeof raw !== 'string') return '';
+  const t = raw.trim();
+  if (!t.startsWith('/') || t.length > MAX_REMOTE_PATH_LEN || /[^A-Za-z0-9._/-]/.test(t)) return '';
+  const segs = t.split('/').filter((s) => s.length > 0);
+  if (segs.length === 0 || segs.some((s) => s === '..' || s === '.' || s.startsWith('-'))) return '';
   return t;
 }
 
@@ -273,13 +335,17 @@ function cleanRemotePath(raw: string): string {
  * collection endpoint, remote path, own endpoint and local folder are all present and valid.
  */
 export function buildOfflineGlobusPlan(req: DreamsGlobusPlanRequest): DreamsGlobusPlanResponse {
-  const dmModel = normalizeDmModel(req.dm_model);
-  const suite = normalizeSuite(req.suite);
-  const code = normalizeCode(req.code, suite);
-  const dest = sanitizeLocalDestinationPath(req.local_destination);
-  const srcEp = (req.source_endpoint ?? '').trim();
-  const dstEp = (req.local_endpoint ?? '').trim();
-  const srcPath = cleanRemotePath(req.source_path);
+  const r = isRecord(req) ? req : {};
+  const dmModel = normalizeDmModel(own(r, 'dm_model') as string);
+  const suite = normalizeSuite(own(r, 'suite') as string);
+  const code = normalizeCode(own(r, 'code') as string | undefined, suite);
+  const dest = sanitizeLocalDestinationPath(own(r, 'local_destination') as string);
+  const rawSrcEp = own(r, 'source_endpoint');
+  const rawDstEp = own(r, 'local_endpoint');
+  const rawSrcPath = own(r, 'source_path');
+  const srcEp = typeof rawSrcEp === 'string' ? rawSrcEp.trim() : '';
+  const dstEp = typeof rawDstEp === 'string' ? rawDstEp.trim() : '';
+  const srcPath = cleanRemotePath(rawSrcPath as string);
 
   const missing: string[] = [];
   if (!ENDPOINT_RE.test(srcEp)) missing.push('Collection endpoint ID');
@@ -326,39 +392,75 @@ export async function requestDreamsGlobusPlan(
       code: API_CODE[local.code],
       local_path: local.local_destination,
     };
-    if (ENDPOINT_RE.test((req.local_endpoint ?? '').trim())) {
-      body.local_endpoint_id = req.local_endpoint.trim();
+    const rawDstEp = isRecord(req) ? own(req, 'local_endpoint') : undefined;
+    const dstEp = typeof rawDstEp === 'string' ? rawDstEp.trim() : '';
+    if (ENDPOINT_RE.test(dstEp)) {
+      body.local_endpoint_id = dstEp;
     }
     const res = await fetchImpl(`${API_BASE}/api/dreams/globus-plan`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
+    if (!res || typeof res !== 'object') {
+      return fail('Server reply was not a DREAMS plan.');
+    }
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try {
-        const err = (await res.json()) as { error?: unknown };
-        if (typeof err?.error === 'string') detail = err.error;
+        const err = await res.json();
+        if (isRecord(err)) {
+          const errText = own(err, 'error');
+          if (typeof errText === 'string') {
+            const cleanedErr = sanitizeErrorDetail(errText);
+            if (cleanedErr) detail = cleanedErr;
+          }
+        }
       } catch {
         /* keep status text */
       }
       return fail(`Server rejected the request: ${detail}`);
     }
-    const p = (await res.json()) as {
-      local_path?: unknown;
-      expected_files?: unknown;
-      commands?: { transfer?: unknown };
-    } | null;
-    if (!p || typeof p.local_path !== 'string' || typeof p.commands?.transfer !== 'string') {
+    const p = await res.json();
+    if (!isRecord(p)) {
       return fail('Server reply was not a DREAMS plan.');
     }
-    const normalised = sanitizeLocalDestinationPath(p.local_path);
+    const localPath = own(p, 'local_path');
+    const commands = own(p, 'commands');
+    const transfer = isRecord(commands) ? own(commands, 'transfer') : undefined;
+    if (typeof localPath !== 'string' || typeof transfer !== 'string') {
+      return fail('Server reply was not a DREAMS plan.');
+    }
+    const normalised = sanitizeLocalDestinationPath(localPath);
+    if (!normalised.sanitized) {
+      return fail('Server returned an invalid local folder.');
+    }
+    const rawExpected = own(p, 'expected_files');
+    const expectedFiles = Array.isArray(rawExpected)
+      ? rawExpected
+          .filter((f): f is string => typeof f === 'string')
+          .map((f) => f.trim())
+          .filter((f) => f.length > 0 && f.length <= 256 && !hasControlChar(f))
+      : local.expected_files;
+    const synced = buildOfflineGlobusPlan({
+      ...(isRecord(req)
+        ? req
+        : {
+            dm_model: local.dm_model,
+            suite: local.suite,
+            code: local.code,
+            source_endpoint: '',
+            source_path: '',
+            local_endpoint: '',
+          }),
+      local_destination: normalised.sanitized,
+    });
     return {
       ...local,
-      local_destination: normalised.sanitized || local.local_destination,
-      expected_files: Array.isArray(p.expected_files)
-        ? p.expected_files.filter((f): f is string => typeof f === 'string')
-        : local.expected_files,
+      local_destination: normalised.sanitized,
+      globus_command: synced.globus_command,
+      expected_files: expectedFiles,
+      warnings: Array.from(new Set([...local.warnings, ...normalised.warnings])),
       source: 'api',
     };
   } catch {
