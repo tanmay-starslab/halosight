@@ -55,52 +55,81 @@ export const NELSON16 = {field: "T", emis: "nH", gamma: 1, win: [4.4, 6.3],
           {c: 5.5, w0: 0.003, a: 0.5, rgb: [255, 215, 50]},
           {c: 6.0, w0: 0.003, a: 0.7, rgb: [225, 45, 35]}].map(b => ({...b, w: Math.max(b.w0, NELSON16_WMIN)}))};
 
-const clamp01 = x => (x < 0 ? 0 : x > 1 ? 1 : x);
+const clamp01 = x => (x <= 0 || Number.isNaN(x) ? 0 : x >= 1 ? 1 : x);
+const clamp255 = x => (x <= 0 || Number.isNaN(x) ? 0 : x >= 255 ? 255 : x);
 
 /* band width slider (tfeditor.js): log scale, slider position = log10 w over W_MIN..W_MAX dex; the state keeps w in dex */
 export const W_MIN = 0.01, W_MAX = 2;
 export const wPos = w => Math.log10(Math.min(W_MAX, Math.max(W_MIN, +w || W_MIN)));
-export const posW = p => Math.min(W_MAX, Math.max(W_MIN, Math.round(10 ** p * 1000) / 1000));
+export const posW = p => { const x = +p; return Number.isNaN(x) ? W_MIN : Math.min(W_MAX, Math.max(W_MIN, Math.round(10 ** x * 1000) / 1000)); };
 export const fmtW = w => (+w).toFixed(w < 0.1 ? 3 : 2);
-const sstep = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const sstep = (a, b, x) => { if (!(b > a)) return x < a ? 0 : 1; const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 const G_SOFT = 0.04;        /* soft edge of a band's gradient range (normalised units) */
 
 /* gradient mask of a band at normalised gradient magnitude g (1 when the band has no range) */
 export function gradMask(band, g) {
-  if (!band.g) return 1;
-  const [g0, g1] = band.g, lo = g0 <= 0 ? 1 : sstep(g0 - G_SOFT, g0 + G_SOFT, g), hi = g1 >= 1 ? 1 : 1 - sstep(g1 - G_SOFT, g1 + G_SOFT, g);
+  if (!band || !Array.isArray(band.g) || band.g.length < 2) return 1;
+  const a = Number(band.g[0]), b = Number(band.g[1]);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return 1;
+  const g0 = a <= b ? a : b, g1 = a <= b ? b : a, gn = +g, gg = Number.isNaN(gn) ? 0 : gn;
+  const lo = g0 <= 0 ? 1 : sstep(g0 - G_SOFT, g0 + G_SOFT, gg), hi = g1 >= 1 ? 1 : 1 - sstep(g1 - G_SOFT, g1 + G_SOFT, gg);
   return lo * hi; }
 
 /* colormap colour at x (lut: Uint8Array(256·4) from colormaps.lut, or null = grey ramp) */
-function cmapAt(lut, x) { const i = Math.round(clamp01(x) * 255) * 4;
-  return lut ? [lut[i], lut[i + 1], lut[i + 2]] : [255 * clamp01(x), 255 * clamp01(x), 255 * clamp01(x)]; }
+function cmapAt(lut, x) { const u = clamp01(x), i = Math.round(u * 255) * 4;
+  return lut && lut.length > i + 2
+    ? [clamp255(+lut[i]), clamp255(+lut[i + 1]), clamp255(+lut[i + 2])]
+    : [255 * u, 255 * u, 255 * u]; }
 
 /* RGBA (alpha and colour 0..1 / 0..255 floats) of the TF at log value v and normalised gradient g */
 export function evalTF(state, v, g = 0, lut = null) {
+  if (!state || !Number.isFinite(+v)) return [0, 0, 0, 0];
+  const vv = +v;
   let sa = 0, r = 0, gg = 0, b = 0, wr = 0, nr = 0, ng = 0, nb = 0;
   const add = (al, wt, c) => { sa += al; r += al * c[0]; gg += al * c[1]; b += al * c[2]; wr += wt; nr += wt * c[0]; ng += wt * c[1]; nb += wt * c[2]; };
+  const hasWin = Array.isArray(state.win) && state.win.length >= 2 && Number.isFinite(+state.win[0]) && Number.isFinite(+state.win[1]);
+  const winLo = hasWin ? Math.min(+state.win[0], +state.win[1]) : 0;
+  const winHi = hasWin ? Math.max(+state.win[0], +state.win[1]) : 0;
+  const winSpan = winHi - winLo;
   const rp = state.ramp;
-  if (rp && rp.a > 0) { const x = clamp01((v - rp.lo) / Math.max(rp.hi - rp.lo, 1e-9)), gm = state.twoD && rp.g ? gradMask(rp, g) : 1;
-    add(rp.a * x * x * gm, 1e-9 + x * 1e-6, cmapAt(lut, x)); }
-  for (const bd of state.bands || []) {
+  if (rp) {
+    const rpa = clamp01(+rp.a), rlo0 = +rp.lo, rhi0 = +rp.hi;
+    if (rpa > 0 && Number.isFinite(rlo0) && Number.isFinite(rhi0)) {
+      const lo = Math.min(rlo0, rhi0), hi = Math.max(rlo0, rhi0);
+      const x = clamp01((vv - lo) / Math.max(hi - lo, 1e-9)), gm = state.twoD && rp.g ? gradMask(rp, g) : 1;
+      add(rpa * x * x * gm, 1e-9 + x * 1e-6, cmapAt(lut, x)); } }
+  for (const bd of Array.isArray(state.bands) ? state.bands : []) {
+    if (!bd || !Number.isFinite(+bd.c)) continue;
+    const ba = clamp01(+bd.a), bwRaw = +bd.w, bw = Number.isFinite(bwRaw) ? Math.abs(bwRaw) : 0;
     /* a band narrower than ~one texel of the window would alias (or vanish) in the 256-texel bake: σ ≥ 0.6 texel */
-    const z = (v - bd.c) / Math.max(bd.w, 1e-6, state.win ? 0.6 * (state.win[1] - state.win[0]) / (TF_W - 1) : 0), e = Math.exp(-0.5 * z * z), gm = state.twoD ? gradMask(bd, g) : 1;
-    const c = bd.rgb || cmapAt(lut, state.win ? (v - state.win[0]) / Math.max(state.win[1] - state.win[0], 1e-9) : 0.5);
+    const z = (vv - +bd.c) / Math.max(bw, 1e-6, hasWin ? 0.6 * winSpan / (TF_W - 1) : 0), e = Math.exp(-0.5 * z * z), gm = state.twoD ? gradMask(bd, g) : 1;
+    const c = Array.isArray(bd.rgb) && bd.rgb.length >= 3
+      ? [clamp255(+bd.rgb[0]), clamp255(+bd.rgb[1]), clamp255(+bd.rgb[2])]
+      : cmapAt(lut, hasWin ? (vv - winLo) / Math.max(winSpan, 1e-9) : 0.5);
     /* fallback weight for empty texels: the band's Gaussian without its height, floored so the nearest band still wins */
-    add(bd.a * e * gm, Math.max(e, 1e-300) * 1e-6 + Math.exp(-Math.min(Math.abs(z), 700)) * 1e-12, c); }
-  if (sa > 1e-7) return [r / sa, gg / sa, b / sa, Math.min(1, sa)];
-  if (wr > 0) return [nr / wr, ng / wr, nb / wr, 0];
+    add(ba * e * gm, Math.max(e, 1e-300) * 1e-6 + Math.exp(-Math.min(Math.abs(z), 700)) * 1e-12, c); }
+  if (sa > 1e-7) return [clamp255(r / sa), clamp255(gg / sa), clamp255(b / sa), clamp01(sa)];
+  if (wr > 0) return [clamp255(nr / wr), clamp255(ng / wr), clamp255(nb / wr), 0];
   return [0, 0, 0, 0]; }
 
 /* band list -> TF texture bytes (Uint8Array(TF_W·TF_H·4)). win defaults to state.win. A 1D state (twoD false) has
    identical rows; it is built once and copied. */
-export function buildTF(state, lut = null, win = state.win) {
-  const out = new Uint8Array(TF_W * TF_H * 4), st = {...state, win}, rows = state.twoD ? TF_H : 1;
+export function buildTF(state, lut = null, win = state?.win) {
+  const out = new Uint8Array(TF_W * TF_H * 4);
+  if (!state) return out;
+  const rawWin = Array.isArray(win) && win.length >= 2 ? win
+    : (Array.isArray(state.win) && state.win.length >= 2 ? state.win : null);
+  const w0 = rawWin && Number.isFinite(+rawWin[0]) ? +rawWin[0] : 0;
+  const w1 = rawWin && Number.isFinite(+rawWin[1]) ? +rawWin[1] : 1;
+  const safeWin = w0 <= w1 ? [w0, w1] : [w1, w0], wSpan = safeWin[1] - safeWin[0];
+  const st = {...state, win: safeWin}, rows = state.twoD ? TF_H : 1;
   for (let j = 0; j < rows; j++) {
     const g = j / (TF_H - 1);
     for (let i = 0; i < TF_W; i++) {
-      const v = win[0] + (i / (TF_W - 1)) * (win[1] - win[0]), c = evalTF(st, v, g, lut), o = (j * TF_W + i) * 4;
-      out[o] = Math.round(c[0]); out[o + 1] = Math.round(c[1]); out[o + 2] = Math.round(c[2]); out[o + 3] = Math.round(255 * c[3]); } }
+      const t = i / (TF_W - 1);
+      const v = Number.isFinite(wSpan) ? safeWin[0] + t * wSpan : safeWin[0] * (1 - t) + safeWin[1] * t;
+      const c = evalTF(st, v, g, lut), o = (j * TF_W + i) * 4;
+      out[o] = Math.round(clamp255(c[0])); out[o + 1] = Math.round(clamp255(c[1])); out[o + 2] = Math.round(clamp255(c[2])); out[o + 3] = Math.round(255 * clamp01(c[3])); } }
   if (rows === 1) for (let j = 1; j < TF_H; j++) out.copyWithin(j * TF_W * 4, 0, TF_W * 4);
   return out; }
 
@@ -111,19 +140,24 @@ export function buildTF(state, lut = null, win = state.win) {
    iso    three narrow colormap bands at ¼, ½, ¾ of the volume window, shaded (0.6) so the iso-surfaces read in 3D
    clouds the ramp restricted to the upper ¾ of the gradient range, with shading: edges of clouds and filaments */
 export function preset(name, ctx) {
-  const vw = ctx.volWin || [ctx.vmin, ctx.vmax], win = [ctx.vmin, ctx.vmax], base = {twoD: false, shade: 0, emis: "", gamma: 1, win, gmax: GMAX_DEFAULT, bands: [], ramp: null};
-  const hiT = ctx && Number.isFinite(ctx.vmin) && ctx.vmin > 5.5;
+  const c = ctx || {}, vmin = Number.isFinite(+c.vmin) ? +c.vmin : 0, vmax = Number.isFinite(+c.vmax) ? +c.vmax : 1;
+  const win = vmin <= vmax ? [vmin, vmax] : [vmax, vmin];
+  const rawVw = Array.isArray(c.volWin) && c.volWin.length >= 2 && Number.isFinite(+c.volWin[0]) && Number.isFinite(+c.volWin[1])
+    ? [+c.volWin[0], +c.volWin[1]] : win;
+  const vw = rawVw[0] <= rawVw[1] ? rawVw : [rawVw[1], rawVw[0]];
+  const base = {twoD: false, shade: 0, emis: "", gamma: 1, win, gmax: GMAX_DEFAULT, bands: [], ramp: null};
+  const hiT = Number.isFinite(c.vmin) && c.vmin > 5.5;
   if (name === "thor") return hiT
-    ? {...base, preset: "thor", field: THOR.field, win: [ctx.vmin, ctx.vmax], emis: THOR.emis, gamma: THOR.gamma,
+    ? {...base, preset: "thor", field: THOR.field, win: win.slice(), emis: THOR.emis, gamma: THOR.gamma,
        bands: [{c: 7.05, w: 0.18, a: 0.75, rgb: [70, 140, 255]}, {c: 7.52, w: 0.12, a: 0.40, rgb: [255, 160, 40]}, {c: 7.85, w: 0.10, a: 0.35, rgb: [235, 45, 35]}]}
     : {...base, preset: "thor", field: THOR.field, win: THOR.win.slice(), emis: THOR.emis, gamma: THOR.gamma, bands: THOR.bands.map(b => ({...b, rgb: b.rgb.slice()}))};
   if (name === "nelson16") return hiT
-    ? {...base, preset: "nelson16", field: NELSON16.field, win: [ctx.vmin, ctx.vmax], emis: NELSON16.emis, gamma: NELSON16.gamma,
+    ? {...base, preset: "nelson16", field: NELSON16.field, win: win.slice(), emis: NELSON16.emis, gamma: NELSON16.gamma,
        bands: [{c: 6.85, w: 0.07, a: 0.30, rgb: [35, 65, 175]}, {c: 7.25, w: 0.07, a: 0.45, rgb: [100, 185, 255]}, {c: 7.58, w: 0.06, a: 0.55, rgb: [255, 215, 50]}, {c: 7.88, w: 0.06, a: 0.75, rgb: [225, 45, 35]}]}
     : {...base, preset: "nelson16", field: NELSON16.field, win: NELSON16.win.slice(), emis: NELSON16.emis, gamma: NELSON16.gamma,
        bands: NELSON16.bands.map(({c, w, a, rgb}) => ({c, w, a, rgb: rgb.slice()}))};
   if (name === "iso") { const s = vw[1] - vw[0];
-    return {...base, preset: "iso", shade: 0.6, bands: [0.25, 0.5, 0.75].map((f, i) => ({c: vw[0] + f * s, w: 0.025 * s, a: [0.5, 0.7, 0.9][i], rgb: null}))}; }
+    return {...base, preset: "iso", shade: 0.6, bands: [0.25, 0.5, 0.75].map((f, i) => ({c: vw[0] + f * s, w: s > 0 ? 0.025 * s : W_MIN, a: [0.5, 0.7, 0.9][i], rgb: null}))}; }
   if (name === "clouds") return {...base, preset: "clouds", twoD: true, shade: 0.6, ramp: {lo: vw[0], hi: vw[1], a: 1, g: [0.25, 1]}};
   return {...base, preset: "ramp", ramp: {lo: vw[0], hi: vw[1], a: 1}}; }
 export const GMAX_DEFAULT = 0.5;      /* dex per voxel: |∇ log v| at which the gradient axis saturates */
@@ -134,12 +168,16 @@ export const GMAX_DEFAULT = 0.5;      /* dex per voxel: |∇ log v| at which the
    B<c>_<w>_<a>_<hex|m>[_<g0>_<g1>]  band (m = colormap colour)
    D 2D on · S<shade> · E<field>_<gamma> · W<lo>_<hi> · G<gmax> */
 const num = x => String(+(+x).toFixed(3));
-const hex = c => c.map(x => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, "0")).join("");
+const hex = c => c.map(x => Math.round(clamp255(+x)).toString(16).padStart(2, "0")).join("");
 export function encodeTF(state, ctx = null) {
+  if (!state) return "X";
   if (ctx && state.preset && sameState(state, preset(state.preset, ctx))) return "P" + state.preset;
   const t = [], gr = o => (o.g ? `_${num(o.g[0])}_${num(o.g[1])}` : "");
   if (state.ramp) t.push(`R${num(state.ramp.lo)}_${num(state.ramp.hi)}_${num(state.ramp.a)}${gr(state.ramp)}`);
-  for (const b of state.bands || []) t.push(`B${num(b.c)}_${num(b.w)}_${num(b.a)}_${b.rgb ? hex(b.rgb) : "m"}${gr(b)}`);
+  for (const b of state.bands || []) {
+    if (!b) continue;
+    t.push(`B${num(b.c)}_${num(b.w)}_${num(b.a)}_${Array.isArray(b.rgb) && b.rgb.length >= 3 ? hex(b.rgb.slice(0, 3)) : "m"}${gr(b)}`);
+  }
   if (state.twoD) t.push("D");
   if (state.shade) t.push("S" + num(state.shade));
   if (state.emis) t.push(`E${state.emis}_${num(state.gamma)}`);
@@ -233,7 +271,7 @@ export function sanitizeTF(state, ctx = null) {
     const g = fixG(state.ramp.g);
     ramp = {lo, hi, a: clamp01(Number.isFinite(+state.ramp.a) ? +state.ramp.a : 1), ...(g ? {g} : {})};
   }
-  const bands = Array.isArray(state?.bands) ? state.bands.slice(0, MAX_BANDS).map(b => {
+  const bands = Array.isArray(state?.bands) ? state.bands.filter(b => b && typeof b === "object").slice(0, MAX_BANDS).map(b => {
     const c = Number.isFinite(+b?.c) ? +b.c : (win[0] + win[1]) * 0.5;
     const w = Math.max(W_MIN, Number.isFinite(+b?.w) ? Math.abs(+b.w) : 0.1);
     const a = clamp01(Number.isFinite(+b?.a) ? +b.a : 0.8);
@@ -260,11 +298,15 @@ function sameState(a, b) { return encodeTF({...a, preset: null}) === encodeTF({.
    histogram: counts of the non-empty voxels in `bins` bins over win (values outside win are dropped), plus
    logc = log10(1 + count) / max (0..1, for drawing). stride subsamples voxels (1 = all). */
 export function histogram(cube, vmin, vmax, win = [vmin, vmax], bins = 128, stride = 1) {
+  const nb = Math.max(1, Math.floor(Number.isFinite(+bins) ? +bins : 128));
+  const counts = new Float64Array(nb);
+  if (!cube || !cube.length || !Number.isFinite(+vmin) || !Number.isFinite(+vmax)) return {counts, logc: normLog(counts)};
+  const step = Math.max(1, Math.floor(Number.isFinite(+stride) ? +stride : 1));
   const qc = new Float64Array(256);
-  for (let i = 0; i < cube.length; i += stride) qc[cube[i]]++;
-  const counts = new Float64Array(bins), s = (vmax - vmin) / 254, ws = Math.max(win[1] - win[0], 1e-9);
+  for (let i = 0; i < cube.length; i += step) qc[cube[i]]++;
+  const s = (vmax - vmin) / 254, ws = Math.max(win[1] - win[0], 1e-9);
   for (let q = 1; q < 256; q++) { if (!qc[q]) continue; const v = vmin + (q - 1) * s, x = (v - win[0]) / ws;
-    if (x < 0 || x > 1) continue; counts[Math.min(bins - 1, Math.floor(x * bins))] += qc[q]; }
+    if (!(x >= 0 && x <= 1)) continue; counts[Math.min(nb - 1, Math.floor(x * nb))] += qc[q]; }
   return {counts, logc: normLog(counts)}; }
 function normLog(c) { let m = 0; const o = new Float64Array(c.length);
   for (let i = 0; i < c.length; i++) { o[i] = Math.log10(1 + c[i]); if (o[i] > m) m = o[i]; }
@@ -272,6 +314,7 @@ function normLog(c) { let m = 0; const o = new Float64Array(c.length);
 /* |∇ log v| by central differences in dex per voxel at voxel (x, y, z) of an n³ cube, or -1 where it or a neighbour
    is empty or at the border (the shader's definition, on the voxel grid) */
 export function gradAt(cube, n, vmin, vmax, x, y, z) {
+  if (!cube || !Number.isFinite(+vmin) || !Number.isFinite(+vmax)) return -1;
   if (x < 1 || y < 1 || z < 1 || x >= n - 1 || y >= n - 1 || z >= n - 1) return -1;
   const i = (z * n + y) * n + x, nb = [i + 1, i - 1, i + n, i - n, i + n * n, i - n * n];
   if (!cube[i]) return -1; for (const j of nb) if (!cube[j]) return -1;
@@ -280,22 +323,28 @@ export function gradAt(cube, n, vmin, vmax, x, y, z) {
 /* 2D histogram (value × normalised gradient) for the 2D editor: counts[gb][vb] over win × [0, gmax], logc as above;
    p99 = the 99th percentile of |∇ log v| (a suggested gmax). stride subsamples along each axis. */
 export function histogram2D(cube, n, vmin, vmax, win = [vmin, vmax], gmax = GMAX_DEFAULT, vbins = 128, gbins = 32, stride = 2) {
-  const counts = new Float64Array(vbins * gbins), s = (vmax - vmin) / 254, ws = Math.max(win[1] - win[0], 1e-9), gm = Math.max(gmax, 1e-9), gh = new Float64Array(1024);
+  const vbN = Math.max(1, Math.floor(Number.isFinite(+vbins) ? +vbins : 128));
+  const gbN = Math.max(1, Math.floor(Number.isFinite(+gbins) ? +gbins : 32));
+  const counts = new Float64Array(vbN * gbN);
+  if (!cube || !cube.length || !Number.isFinite(+vmin) || !Number.isFinite(+vmax)) return {counts, logc: normLog(counts), vbins: vbN, gbins: gbN, p99: 0};
+  const step = Math.max(1, Math.floor(Number.isFinite(+stride) ? +stride : 2));
+  const s = (vmax - vmin) / 254, ws = Math.max(win[1] - win[0], 1e-9), gm = Math.max(Number.isFinite(+gmax) ? +gmax : GMAX_DEFAULT, 1e-9), gh = new Float64Array(1024);
   let ng = 0;
-  for (let z = 1; z < n - 1; z += stride) for (let y = 1; y < n - 1; y += stride) for (let x = 1; x < n - 1; x += stride) {
-    const g = gradAt(cube, n, vmin, vmax, x, y, z); if (g < 0) continue;
+  for (let z = 1; z < n - 1; z += step) for (let y = 1; y < n - 1; y += step) for (let x = 1; x < n - 1; x += step) {
+    const g = gradAt(cube, n, vmin, vmax, x, y, z); if (!(g >= 0) || !Number.isFinite(g)) continue;
     gh[Math.min(1023, Math.floor(g / 4 * 1024))]++; ng++;          /* percentile table over 0..4 dex/voxel */
-    const v = vmin + (cube[(z * n + y) * n + x] - 1) * s, xv = (v - win[0]) / ws; if (xv < 0 || xv > 1) continue;
-    const vb = Math.min(vbins - 1, Math.floor(xv * vbins)), gb = Math.min(gbins - 1, Math.floor(Math.min(g / gm, 1) * gbins));
-    counts[gb * vbins + vb]++; }
+    const v = vmin + (cube[(z * n + y) * n + x] - 1) * s, xv = (v - win[0]) / ws; if (!(xv >= 0 && xv <= 1)) continue;
+    const vb = Math.min(vbN - 1, Math.floor(xv * vbN)), gb = Math.min(gbN - 1, Math.floor(Math.min(g / gm, 1) * gbN));
+    counts[gb * vbN + vb]++; }
   let p99 = 0, acc = 0; for (let i = 0; i < 1024; i++) { acc += gh[i]; if (acc >= 0.99 * ng) { p99 = (i + 1) / 1024 * 4; break; } }
-  return {counts, logc: normLog(counts), vbins, gbins, p99}; }
+  return {counts, logc: normLog(counts), vbins: vbN, gbins: gbN, p99}; }
 
 /* plain uniform values for the shader (the viewer copies them into raymarch.js's uniforms; see makeMaterial):
    ctx.wRef = log10 of the emissivity reference w_ref (default: defaultWRef, low in the weight field's volume window). */
 export function tfUniforms(state, ctx = {}) {
-  return {uTFOn: 1, uTFWin: state.win || [ctx.vmin, ctx.vmax], uTF2D: state.twoD ? 1 : 0, uShade: state.shade || 0,
-    uGradMax: state.gmax || GMAX_DEFAULT, uTFW: state.emis ? 1 : 0, uGamma: state.emis ? state.gamma : 0, uWRef: ctx.wRef ?? 0}; }
+  const s = state || {};
+  return {uTFOn: 1, uTFWin: s.win || [ctx.vmin, ctx.vmax], uTF2D: s.twoD ? 1 : 0, uShade: clamp01(+s.shade || 0),
+    uGradMax: Number.isFinite(+s.gmax) && +s.gmax > 0 ? +s.gmax : GMAX_DEFAULT, uTFW: s.emis ? 1 : 0, uGamma: s.emis && Number.isFinite(+s.gamma) ? +s.gamma : 0, uWRef: ctx.wRef ?? 0}; }
 /* default log10 w_ref of an emissivity field: a tenth of the way up its volume window (n_H: −3.92 for [−4.4, 0.4]), so
    the faint, volume-filling CGM (n_H ~ 1e−5 … 1e−3.5) has W ~ 0.1 … 3 and the dense clouds and the disk are brighter
    (the shader's soft knee keeps them from clipping). The middle of the window (n_H: −2.0) left the CGM 100x too dark. */
