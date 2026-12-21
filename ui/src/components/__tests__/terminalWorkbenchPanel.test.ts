@@ -5,6 +5,7 @@ import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
 import {
   MAX_WORKBENCH_CHUNK_CHARS,
+  MAX_WORKBENCH_COMMAND_CHARS,
   MAX_WORKBENCH_TOTAL_CHARS,
   MAX_WORKBENCH_UI_CHUNKS,
   type TerminalEventSourceLike,
@@ -1172,7 +1173,13 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
           },
           { seq: 3, command_id: 2, stream: 'stdout', text: oversizedText, timestamp_ms: 3 },
         ];
-        await panel.fetchSessionOutput('cap-1');
+        await panel.refresh();
+        // Assert surrogate-pair boundary truncation on oversizedText BEFORE SSE eviction
+        const chunksBeforeEviction = Array.from(panel.el.querySelectorAll('.tw-chunk'));
+        const oversizedRendered = chunksBeforeEviction[chunksBeforeEviction.length - 1]?.textContent ?? '';
+        assert.equal(oversizedRendered.length, MAX_WORKBENCH_CHUNK_CHARS - 1);
+        const lastUnit = oversizedRendered.charCodeAt(oversizedRendered.length - 1);
+        assert.ok(!(lastUnit >= 0xd800 && lastUnit <= 0xdbff), 'workbench chunk must not end with lone high surrogate');
         // Push 5 more max-sized chunks via SSE to trigger total-char eviction
         for (let i = 0; i < 5; i += 1) {
           for (const fn of streamListeners.get('chunk') ?? []) {
@@ -1408,6 +1415,54 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
         assert.ok(panel.el.textContent?.includes('live-newest'));
         assert.ok(!panel.el.textContent?.includes('stale-old'));
 
+        // 2b. Stale fetchSessionOutput does not regress metadata (cwd/running) or chunks when SSE is newer
+        holdOutput = true;
+        const staleMetaFetch = panel.fetchSessionOutput('s1');
+        emitOn(streamInstances.length - 1, 'status', JSON.stringify({
+          session_id: 's1',
+          label: 'Tab 1',
+          cwd: '/tmp/newer-cwd',
+          running: true,
+          next_seq: 8,
+        }));
+        holdOutput = false;
+        resolveDelayedOutput(
+          new Response(
+            JSON.stringify({
+              session_id: 's1',
+              label: 'Tab 1',
+              cwd: '/tmp/stale-cwd',
+              running: false,
+              chunks: [{ seq: 1, command_id: 1, stream: 'stdout', text: 'stale-meta', timestamp_ms: 1 }],
+              next_seq: 2,
+              dropped_chunks: 0,
+              total_bytes: 10,
+              max_bytes: 524288,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          ),
+        );
+        await staleMetaFetch;
+        assert.equal(panel.getActiveSession()?.cwd, '/tmp/newer-cwd');
+        assert.equal(panel.getActiveSession()?.running, true);
+        emitOn(streamInstances.length - 1, 'status', JSON.stringify({
+          session_id: 's1',
+          label: 'Tab 1',
+          cwd: '/tmp/s1',
+          running: false,
+          next_seq: 8,
+        }));
+
+        // 2c. Non-finite SSE seq does not poison next_seq, and command chunks cap at MAX_WORKBENCH_COMMAND_CHARS
+        emitOn(streamInstances.length - 1, 'chunk', JSON.stringify({
+          seq: Number.NaN,
+          command_id: 2,
+          stream: 'stdout',
+          text: 'nan-seq-safe',
+          timestamp_ms: 6,
+        }));
+        assert.ok(Number.isFinite(panel.getActiveSession()?.next_seq));
+
         // 3. clearActiveTab prevents in-flight fetchSessionOutput from resurrecting output
         holdOutput = true;
         const clearedFetch = panel.fetchSessionOutput('s1');
@@ -1478,12 +1533,24 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
         assert.equal(pill.textContent, 'Disabled');
         assert.ok(panel.el.querySelector('.tw-banner')?.textContent?.includes('Local terminal disabled'));
 
-        // 7. TerminalWorkbenchDrawer yields to IME Escape and closes on normal Escape
+        // 7. TerminalWorkbenchDrawer yields to IME Escape, activeElement inside PTY, and closes on normal Escape
         const drawer = new TerminalWorkbenchDrawer({ apiBase: 'http://127.0.0.1:8790', fetchImpl: fakeFetch });
         document.body.appendChild(drawer.el);
         drawer.open();
         window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true, cancelable: true }));
         assert.equal(drawer.isOpen(), true);
+        // Active element inside .tw-pty protects against window-targeted Escape even when ev.target is outside PTY
+        const ptyHost = drawer.panel.el.querySelector<HTMLElement>('.tw-pty')!;
+        ptyHost.hidden = false;
+        const ptyTextarea = document.createElement('textarea');
+        ptyTextarea.className = 'xterm-helper-textarea';
+        ptyHost.appendChild(ptyTextarea);
+        ptyTextarea.focus();
+        window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+        assert.equal(drawer.isOpen(), true);
+        ptyHost.hidden = true;
+        ptyTextarea.remove();
+        (document.body as HTMLElement).focus?.();
         window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
         assert.equal(drawer.isOpen(), false);
         drawer.destroy();
@@ -1492,6 +1559,178 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
         panel.destroy();
       }
     });
+  });
+
+  it('preserves concurrent createSession results, disables + New Tab while creating, caps optimistic commands, and handles >1 MiB burst SSE frames', async () => {
+    await withDom(async ({ document }) => {
+      const createSignals: AbortSignal[] = [];
+      const createResolvers: Array<(r: Response) => void> = [];
+
+      const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/terminal/sessions') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              requires_auth: false,
+              loopback_bind: true,
+              snippets: WORKBENCH_QUICK_SNIPPETS,
+              sessions: [
+                {
+                  id: 'base-1',
+                  label: 'Base Tab',
+                  cwd: '/tmp/base',
+                  activate_env: false,
+                  running: false,
+                  command_count: 0,
+                  last_exit_code: 0,
+                  buffered_bytes: 0,
+                  next_seq: 1,
+                  created_at_ms: 1,
+                  updated_at_ms: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/terminal/sessions') && method === 'POST') {
+          if (init?.signal) createSignals.push(init.signal);
+          return new Promise<Response>((resolve) => {
+            createResolvers.push(resolve);
+          });
+        }
+        if (url.endsWith('/output')) {
+          return new Response(
+            JSON.stringify({
+              session_id: 'base-1',
+              label: 'Base Tab',
+              cwd: '/tmp/base',
+              running: false,
+              chunks: [],
+              next_seq: 1,
+              dropped_chunks: 0,
+              total_bytes: 0,
+              max_bytes: 524288,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/exec') && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              session_id: 'base-1',
+              command_id: 1,
+              command: 'x'.repeat(MAX_WORKBENCH_COMMAND_CHARS),
+              cwd: '/tmp/base',
+              active_env: null,
+              exit_code: 0,
+              stdout: '',
+              stderr: '',
+              truncated: false,
+              timed_out: false,
+              cancelled: false,
+              duration_ms: 1,
+              next_seq: 2,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 200 });
+      }) as typeof fetch;
+
+      const panel = new TerminalWorkbenchPanel({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: fakeFetch,
+      });
+      document.body.appendChild(panel.el);
+
+      try {
+        await panel.refresh();
+        const newTabBtn = panel.el.querySelector<HTMLButtonElement>('[aria-label="Open new terminal tab"]')!;
+        assert.equal(newTabBtn.disabled, false);
+
+        // Overlapping createSession calls must NOT abort one another and must disable + New Tab while pending
+        const p1 = panel.createSession('Tab A');
+        assert.equal(newTabBtn.disabled, true);
+        const p2 = panel.createSession('Tab B');
+        assert.equal(createSignals.length, 2);
+        assert.equal(createSignals[0].aborted, false);
+        assert.equal(createSignals[1].aborted, false);
+
+        const makeSess = (id: string, label: string) =>
+          new Response(
+            JSON.stringify({
+              id,
+              label,
+              cwd: '/tmp',
+              activate_env: true,
+              running: false,
+              command_count: 0,
+              last_exit_code: null,
+              buffered_bytes: 0,
+              next_seq: 1,
+              created_at_ms: 2,
+              updated_at_ms: 2,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        createResolvers[0](makeSess('tab-a', 'Tab A'));
+        const s1 = await p1;
+        assert.equal(s1?.id, 'tab-a');
+        // Still disabled while second createSession is pending
+        assert.equal(newTabBtn.disabled, true);
+
+        createResolvers[1](makeSess('tab-b', 'Tab B'));
+        const s2 = await p2;
+        assert.equal(s2?.id, 'tab-b');
+        assert.equal(newTabBtn.disabled, false);
+        assert.equal(panel.getActiveSessionCount(), 3);
+
+        // Optimistic command chunk is capped at MAX_WORKBENCH_COMMAND_CHARS
+        await panel.selectTab('base-1');
+        await panel.runCommand('x'.repeat(MAX_WORKBENCH_COMMAND_CHARS + 500));
+        const cmdChunk = panel.el.querySelector('.tw-chunk.tw-stream-command')?.textContent ?? '';
+        assert.ok(cmdChunk.length <= MAX_WORKBENCH_COMMAND_CHARS);
+      } finally {
+        panel.destroy();
+      }
+    });
+
+    // Valid >1 MiB burst read of newline-delimited SSE frames is drained without dropping
+    const encoder = new TextEncoder();
+    const framePayload = 'a'.repeat(1024);
+    const frame = `event: chunk\ndata: ${framePayload}\n\n`;
+    const burst = frame.repeat(1100); // > 1 MiB in a single chunk, each frame ~1 KiB
+    const received: string[] = [];
+    const burstFetch = (async () => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(burst));
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+      });
+    }) as typeof fetch;
+    const es = createAuthenticatedFetchEventSource(
+      'http://127.0.0.1:8790/api/terminal/sessions/s1/stream',
+      burstFetch,
+      'http://127.0.0.1:8790',
+    );
+    await new Promise<void>((resolveDone) => {
+      es.addEventListener('chunk', (ev) => {
+        received.push(String((ev as MessageEvent).data));
+      });
+      es.addEventListener('error', () => {
+        resolveDone();
+      });
+    });
+    assert.equal(received.length, 1100);
+    es.close();
   });
 
   it('aborts oversized unterminated SSE lines in createAuthenticatedFetchEventSource', async () => {

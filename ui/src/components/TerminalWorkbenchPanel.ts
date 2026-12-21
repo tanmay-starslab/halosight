@@ -282,16 +282,16 @@ export function createAuthenticatedFetchEventSource(
             break;
           }
           buffer += decoder.decode(value, { stream: true });
-          if (buffer.length > MAX_SSE_BUFFER_CHARS) {
-            overflowed = true;
-            buffer = '';
-            dataLines = [];
-            dataChars = 0;
-            void reader.cancel().catch(() => {});
-            break;
-          }
           let nlIdx = buffer.indexOf('\n');
           while (nlIdx >= 0) {
+            if (nlIdx > MAX_SSE_BUFFER_CHARS) {
+              overflowed = true;
+              buffer = '';
+              dataLines = [];
+              dataChars = 0;
+              void reader.cancel().catch(() => {});
+              break;
+            }
             const rawLine = buffer.slice(0, nlIdx).replace(/\r$/, '');
             buffer = buffer.slice(nlIdx + 1);
             if (rawLine === '') {
@@ -317,6 +317,13 @@ export function createAuthenticatedFetchEventSource(
               } else if (field === 'id') eventId = val;
             }
             nlIdx = buffer.indexOf('\n');
+          }
+          if (!overflowed && buffer.length > MAX_SSE_BUFFER_CHARS) {
+            overflowed = true;
+            buffer = '';
+            dataLines = [];
+            dataChars = 0;
+            void reader.cancel().catch(() => {});
           }
           if (overflowed) break;
         }
@@ -968,10 +975,12 @@ function truncateWorkbenchText(text: string, maxChars: number): string {
 }
 
 function normalizeWorkbenchChunk(chunk: TerminalOutputChunk): TerminalOutputChunk {
+  const stream = sanitizeChunkStream(chunk.stream);
+  const maxChars = stream === 'command' ? MAX_WORKBENCH_COMMAND_CHARS : MAX_WORKBENCH_CHUNK_CHARS;
   return {
     ...chunk,
-    stream: sanitizeChunkStream(chunk.stream),
-    text: truncateWorkbenchText(chunk.text, MAX_WORKBENCH_CHUNK_CHARS),
+    stream,
+    text: truncateWorkbenchText(chunk.text, maxChars),
   };
 }
 
@@ -1091,7 +1100,7 @@ export class TerminalWorkbenchPanel {
   private activeTabId: string | null = null;
   private activeAbortCtrls = new Map<string, AbortController>();
   private refreshAbortCtrl: AbortController | null = null;
-  private createAbortCtrl: AbortController | null = null;
+  private createAbortCtrls = new Set<AbortController>();
   private outputAbortCtrls = new Map<string, AbortController>();
   private streams = new Map<string, TerminalEventSourceLike>();
   private streamConnected = new Set<string>();
@@ -1564,7 +1573,9 @@ export class TerminalWorkbenchPanel {
         current.session.cwd = snap.cwd;
         current.session.active_env = snap.active_env;
         current.session.running = snap.running;
-        current.session.next_seq = Math.max(current.session.next_seq, snap.next_seq);
+        if (Number.isFinite(snap.next_seq)) {
+          current.session.next_seq = Math.max(current.session.next_seq, snap.next_seq);
+        }
         current.running = snap.running;
         if (this.activeTabId === sessionId) {
           this.renderAll();
@@ -1613,7 +1624,9 @@ export class TerminalWorkbenchPanel {
         if (typeof status.exit_code !== 'undefined') {
           current.session.last_exit_code = status.exit_code;
         }
-        current.session.next_seq = Math.max(current.session.next_seq, status.next_seq);
+        if (Number.isFinite(status.next_seq)) {
+          current.session.next_seq = Math.max(current.session.next_seq, status.next_seq);
+        }
         if (this.activeTabId === sessionId) {
           this.renderAll();
         } else {
@@ -1675,7 +1688,9 @@ export class TerminalWorkbenchPanel {
       tab.chunks.push(normalized);
     }
     capTabChunks(tab);
-    tab.session.next_seq = Math.max(tab.session.next_seq, normalized.seq + 1);
+    if (Number.isFinite(normalized.seq)) {
+      tab.session.next_seq = Math.max(tab.session.next_seq, normalized.seq + 1);
+    }
     if (this.activeTabId === sessionId) {
       this.renderOutput();
       this.copyBtn.disabled = !this.enabled || tab.chunks.length === 0;
@@ -1720,8 +1735,10 @@ export class TerminalWorkbenchPanel {
     this.requestEpoch += 1;
     this.refreshAbortCtrl?.abort();
     this.refreshAbortCtrl = null;
-    this.createAbortCtrl?.abort();
-    this.createAbortCtrl = null;
+    for (const ctrl of this.createAbortCtrls) {
+      ctrl.abort();
+    }
+    this.createAbortCtrls.clear();
     for (const ctrl of this.outputAbortCtrls.values()) {
       ctrl.abort();
     }
@@ -2061,9 +2078,9 @@ export class TerminalWorkbenchPanel {
     if (opts.cwd?.trim()) {
       bodyPayload.cwd = opts.cwd.trim();
     }
-    this.createAbortCtrl?.abort();
     const controller = new AbortController();
-    this.createAbortCtrl = controller;
+    this.createAbortCtrls.add(controller);
+    this.newTabBtn.disabled = true;
     const epoch = this.requestEpoch;
     try {
       const resp = await this.fetchImpl(`${this.apiBase}/api/terminal/sessions`, {
@@ -2072,14 +2089,20 @@ export class TerminalWorkbenchPanel {
         body: JSON.stringify(bodyPayload),
         signal: controller.signal,
       });
-      const data = await resp.json();
+      const rawData: unknown = await resp.json().catch(() => null);
       if (this.destroyed || controller.signal.aborted || epoch !== this.requestEpoch) return null;
-      if (!resp.ok) {
-        const msg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
+      const data = rawData && typeof rawData === 'object' ? (rawData as Record<string, unknown>) : null;
+      if (!resp.ok || !data) {
+        const msg =
+          typeof data?.error === 'string'
+            ? data.error
+            : resp.ok
+              ? 'Invalid JSON response from terminal server'
+              : `HTTP ${resp.status}`;
         this.onNotify?.('Terminal tab failed', msg);
         return null;
       }
-      const summary = data as TerminalSessionSummary;
+      const summary = data as unknown as TerminalSessionSummary;
       this.tabs.set(summary.id, {
         session: summary,
         chunks: [],
@@ -2096,6 +2119,7 @@ export class TerminalWorkbenchPanel {
       this.pollingPaused = false;
       this.selectTabSeq += 1;
       this.activeTabId = summary.id;
+      this.createAbortCtrls.delete(controller);
       this.connectSessionStream(summary.id);
       this.renderAll();
       this.focusInput();
@@ -2105,8 +2129,10 @@ export class TerminalWorkbenchPanel {
       this.onNotify?.('Terminal tab failed', err instanceof Error ? err.message : String(err));
       return null;
     } finally {
-      if (this.createAbortCtrl === controller) {
-        this.createAbortCtrl = null;
+      this.createAbortCtrls.delete(controller);
+      if (!this.destroyed) {
+        this.newTabBtn.disabled =
+          !this.enabled || this.isShellOpen() || this.createAbortCtrls.size > 0;
       }
     }
   }
@@ -2199,23 +2225,33 @@ export class TerminalWorkbenchPanel {
         },
       );
       if (!resp.ok) return;
-      const payload = (await resp.json()) as SessionOutputPayload;
+      const rawPayload: unknown = await resp.json().catch(() => null);
       if (
         this.destroyed ||
         controller.signal.aborted ||
         epoch !== this.requestEpoch ||
         this.tabs.get(sessionId) !== tab ||
-        tab.clearEpoch !== startClearEpoch
+        tab.clearEpoch !== startClearEpoch ||
+        !rawPayload ||
+        typeof rawPayload !== 'object'
       ) {
         return;
       }
-      tab.session.cwd = payload.cwd;
-      tab.session.active_env = payload.active_env;
-      tab.session.running = payload.running;
-      tab.running = payload.running;
-      const hasNewerStreamChunk = tab.session.next_seq > startSeq && payload.next_seq < tab.session.next_seq;
+      const payload = rawPayload as SessionOutputPayload;
+      const payloadNextSeq = Number.isFinite(payload.next_seq)
+        ? payload.next_seq
+        : tab.session.next_seq;
+      const hasNewerStreamChunk =
+        tab.session.next_seq > startSeq && payloadNextSeq < tab.session.next_seq;
       if (!hasNewerStreamChunk) {
-        tab.session.next_seq = Math.max(payload.next_seq, startSeq === tab.session.next_seq ? payload.next_seq : tab.session.next_seq);
+        tab.session.cwd = payload.cwd;
+        tab.session.active_env = payload.active_env;
+        tab.session.running = payload.running;
+        tab.running = payload.running;
+        tab.session.next_seq = Math.max(
+          payloadNextSeq,
+          startSeq === tab.session.next_seq ? payloadNextSeq : tab.session.next_seq,
+        );
         if ((payload.chunks && payload.chunks.length > 0) || !payload.running) {
           tab.chunks = (payload.chunks ?? []).map(normalizeWorkbenchChunk);
           capTabChunks(tab);
@@ -2858,7 +2894,7 @@ export class TerminalWorkbenchPanel {
     }
 
     const shellOpen = this.isShellOpen();
-    this.newTabBtn.disabled = !this.enabled || shellOpen;
+    this.newTabBtn.disabled = !this.enabled || shellOpen || this.createAbortCtrls.size > 0;
     // The command tabs are hidden behind the shell, so their strip is greyed out and inert.
     this.tabListEl.inert = shellOpen;
     this.shellBtn.disabled = !this.enabled && !shellOpen;

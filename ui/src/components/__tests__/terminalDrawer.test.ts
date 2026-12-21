@@ -530,6 +530,31 @@ describe('TerminalDrawer (Phase B Opt-In Local Terminal)', () => {
         assert.equal(pill.textContent, 'Disabled');
         assert.equal(inputEl.disabled, true);
 
+        // JSON null responses in refreshStatus & runCommand are handled safely, and 403 exec clears statusError
+        statusResp = async () =>
+          new Response('null', { status: 200, headers: { 'Content-Type': 'application/json' } });
+        await drawer.refreshStatus();
+        assert.equal(pill.textContent, 'Error');
+        assert.ok(drawer.el.querySelector('.terminal-optin-banner')?.textContent?.includes('invalid JSON'));
+
+        // Re-enable via valid status while keeping a simulated statusError, then 403 exec clears banner error
+        statusResp = async () => new Response('boom', { status: 500 });
+        await drawer.refreshStatus();
+        assert.equal(pill.textContent, 'Error');
+        statusResp = async () =>
+          new Response(
+            JSON.stringify({ enabled: true, shell: '/bin/sh', cwd: '/tmp', requires_auth: false }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        await drawer.refreshStatus();
+        const errRun = drawer.runCommand('echo will-403');
+        execResolvers[2].resolve(
+          new Response('null', { status: 403, headers: { 'Content-Type': 'application/json' } }),
+        );
+        await errRun;
+        assert.equal(pill.textContent, 'Disabled');
+        assert.ok(!drawer.el.querySelector('.terminal-optin-banner')?.textContent?.includes('HTTP 500'));
+
         // Resize drag cursor lock and window listener cleanup on blur/close
         const handle = drawer.el.querySelector<HTMLElement>('.terminal-drawer-resize-handle')!;
         handle.dispatchEvent(new window.MouseEvent('pointerdown', { button: 0, clientY: 500, bubbles: true }) as unknown as Event);

@@ -777,12 +777,14 @@ export class TerminalDrawer {
 
   private pushEntry(entry: TerminalEntry): void {
     const cmd = truncateTerminalText(entry.command, MAX_TERMINAL_COMMAND_CHARS);
+    const cwd = truncateTerminalText(entry.cwd, MAX_TERMINAL_ERROR_CHARS).text;
     const out = truncateTerminalText(entry.stdout, MAX_TERMINAL_ENTRY_OUTPUT_CHARS);
     const err = truncateTerminalText(entry.stderr, MAX_TERMINAL_ENTRY_OUTPUT_CHARS);
     const note = entry.error !== undefined ? truncateTerminalText(entry.error, MAX_TERMINAL_ERROR_CHARS).text : undefined;
     this.entries.push({
       ...entry,
       command: cmd.text,
+      cwd,
       stdout: out.text,
       stderr: err.text,
       truncated: Boolean(entry.truncated) || out.truncated || err.truncated,
@@ -791,13 +793,15 @@ export class TerminalDrawer {
     if (this.entries.length > MAX_TERMINAL_DRAWER_ENTRIES) {
       this.entries.splice(0, this.entries.length - MAX_TERMINAL_DRAWER_ENTRIES);
     }
+    const entryCharLen = (item: TerminalEntry): number =>
+      item.command.length + item.cwd.length + item.stdout.length + item.stderr.length + (item.error?.length ?? 0);
     let totalChars = 0;
     for (const item of this.entries) {
-      totalChars += item.stdout.length + item.stderr.length + (item.error?.length ?? 0);
+      totalChars += entryCharLen(item);
     }
     while (this.entries.length > 1 && totalChars > MAX_TERMINAL_DRAWER_TOTAL_CHARS) {
       const dropped = this.entries.shift()!;
-      totalChars -= dropped.stdout.length + dropped.stderr.length + (dropped.error?.length ?? 0);
+      totalChars -= entryCharLen(dropped);
     }
   }
 
@@ -968,7 +972,9 @@ export class TerminalDrawer {
       if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
       if (!resp.ok) {
         if (resp.status === 401 || resp.status === 403) {
-          const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
+          const rawErrBody: unknown = await resp.json().catch(() => ({}));
+          const errBody =
+            rawErrBody && typeof rawErrBody === 'object' ? (rawErrBody as { error?: unknown }) : {};
           if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
           this.status = {
             ...this.status,
@@ -986,9 +992,15 @@ export class TerminalDrawer {
         this.renderLog();
         return;
       }
-      const data = (await resp.json()) as TerminalStatusPayload;
+      const rawData: unknown = await resp.json().catch(() => null);
       if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
-      this.status = data;
+      if (!rawData || typeof rawData !== 'object') {
+        this.statusError = 'Status check failed (invalid JSON response). Refresh to retry.';
+        this.renderStatus();
+        this.renderLog();
+        return;
+      }
+      this.status = rawData as TerminalStatusPayload;
       this.statusError = '';
       this.renderStatus();
       this.renderLog();
@@ -1035,9 +1047,11 @@ export class TerminalDrawer {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
-      const data = (await resp.json().catch(() => ({}))) as Partial<TerminalExecPayload> & {
-        error?: string;
-      };
+      const rawData: unknown = await resp.json().catch(() => ({}));
+      const data =
+        rawData && typeof rawData === 'object'
+          ? (rawData as Partial<TerminalExecPayload> & { error?: unknown })
+          : {};
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
 
       if (!resp.ok) {
@@ -1060,6 +1074,7 @@ export class TerminalDrawer {
           this.status.enabled = false;
           this.status.disabled_reason =
             typeof data.error === 'string' ? data.error : this.status.disabled_reason;
+          this.statusError = '';
         }
       } else {
         const entry: TerminalEntry = {
@@ -1103,13 +1118,15 @@ export class TerminalDrawer {
       if (this.execAbortController === controller) {
         this.execAbortController = null;
       }
-      if (seq !== this.execSeq) return;
-      this.running = false;
-      if (this.destroyed) return;
-      this.renderStatus();
-      this.renderLog();
-      if (this.openState && !this.inputEl.disabled) {
-        this.inputEl.focus();
+      if (seq === this.execSeq) {
+        this.running = false;
+        if (!this.destroyed) {
+          this.renderStatus();
+          this.renderLog();
+          if (this.openState && !this.inputEl.disabled) {
+            this.inputEl.focus();
+          }
+        }
       }
     }
   }
@@ -1132,11 +1149,17 @@ export class TerminalDrawer {
       });
       if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) {
-        const errBody = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errBody.error || `HTTP ${resp.status}`);
+        const rawErrBody: unknown = await resp.json().catch(() => ({}));
+        const errBody =
+          rawErrBody && typeof rawErrBody === 'object' ? (rawErrBody as { error?: unknown }) : {};
+        throw new Error(typeof errBody.error === 'string' && errBody.error ? errBody.error : `HTTP ${resp.status}`);
       }
-      const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      const rawData: unknown = await resp.json().catch(() => null);
       if (this.destroyed || controller.signal.aborted) return;
+      const data =
+        rawData && typeof rawData === 'object'
+          ? (rawData as { artifact?: { name: string; version: number } })
+          : {};
       const ver = data.artifact?.version ?? 1;
       entry.savedArtifactLabel = `Saved v${ver}`;
       btn.textContent = entry.savedArtifactLabel;
@@ -1255,8 +1278,12 @@ export class TerminalDrawer {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || !resp.ok) return;
-      const data = (await resp.json()) as { artifact?: { name: string; version: number } };
+      const rawData: unknown = await resp.json().catch(() => null);
       if (this.destroyed || controller.signal.aborted) return;
+      const data =
+        rawData && typeof rawData === 'object'
+          ? (rawData as { artifact?: { name: string; version: number } })
+          : {};
       const ver = data.artifact?.version ?? 1;
       entry.savedArtifactLabel = `Saved v${ver}`;
       this.onNotify?.('Auto-Saved Terminal Artifact', `${data.artifact?.name ?? payload.name} v${ver}`);
