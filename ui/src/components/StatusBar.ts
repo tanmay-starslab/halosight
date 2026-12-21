@@ -283,6 +283,9 @@ function ensureStatusBarStyles(): void {
     .status-bar .sb-activity-led.busy {
       background: var(--gold);
     }
+    .status-bar .sb-activity-led.err {
+      background: var(--accent-crimson);
+    }
     .status-bar .sb-activity-count {
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
@@ -384,6 +387,7 @@ export class StatusBar {
   private unsubWorkspace: (() => void) | null = null;
   private unsubMacro: (() => void) | null = null;
   private unsubSettings: (() => void) | null = null;
+  private destroyed = false;
 
   constructor(actions: StatusBarActions = {}) {
     ensureStatusBarStyles();
@@ -461,6 +465,7 @@ export class StatusBar {
   }
 
   setTelemetry(sample: Partial<StatusBarTelemetrySample>): void {
+    if (this.destroyed) return;
     const nextFps =
       sample.fps !== undefined && sample.fps !== null && Number.isFinite(sample.fps)
         ? Math.round(sample.fps)
@@ -708,6 +713,7 @@ export class StatusBar {
   }
 
   private syncInFlight(snap: InFlightSnapshot): void {
+    if (this.destroyed) return;
     this.inFlightSnap = snap;
     const fmt = formatInFlightStatus(snap);
     if (this.computingPillEl) {
@@ -729,12 +735,19 @@ export class StatusBar {
   }
 
   private syncActivity(snap: ActivitySnapshot): void {
+    if (this.destroyed) return;
     this.activityBtnEl.setAttribute('aria-expanded', String(snap.isOpen));
     const connected = store.get().telemetry.connected || snap.online;
     const activeCount = snap.online ? snap.totalActiveCount : 0;
+    const failedCount = snap.online ? snap.totalFailedCount : 0;
     const anyBusy = activeCount > 0 || this.inFlightSnap.activeCount > 0;
     this.activityLedEl.classList.toggle('busy', anyBusy);
-    this.activityLedEl.classList.toggle('live', connected && !anyBusy);
+    this.activityLedEl.classList.toggle('err', !anyBusy && failedCount > 0);
+    this.activityLedEl.classList.toggle('live', connected && !anyBusy && failedCount === 0);
+    const labelParts = ['Background Activity'];
+    if (activeCount > 0) labelParts.push(`${activeCount} active`);
+    if (failedCount > 0) labelParts.push(`${failedCount} failed`);
+    this.activityBtnEl.setAttribute('aria-label', labelParts.join(', '));
     if (activeCount > 0) {
       this.activityCountEl.textContent = String(activeCount);
       this.activityCountEl.hidden = false;
@@ -763,6 +776,7 @@ export class StatusBar {
   }
 
   private sync(state: StudioState): void {
+    if (this.destroyed) return;
     const t = state.telemetry;
     const obj = state.activeObject;
     const ws = this.activeWorkspace;
@@ -1148,6 +1162,8 @@ export class StatusBar {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.unsubStore?.();
     this.unsubStore = null;
     this.unsubActivity?.();

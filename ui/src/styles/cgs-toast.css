@@ -67,8 +67,21 @@
   }
 }
 
+.cgs-toast.is-error {
+  border-color: color-mix(in srgb, var(--accent-crimson) 55%, transparent);
+}
+
+.cgs-toast.is-error .cgs-toast-dot {
+  background: var(--accent-crimson);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent-crimson) 60%, transparent);
+}
+
 [data-theme='light'] .cgs-toast {
   background: rgba(255, 255, 253, 0.96);
   border-color: rgba(154, 101, 8, 0.45);
   box-shadow: 0 12px 30px rgba(15, 18, 26, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.98);
+}
+
+[data-theme='light'] .cgs-toast.is-error {
+  border-color: rgba(185, 28, 28, 0.55);
 }

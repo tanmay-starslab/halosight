@@ -44,7 +44,7 @@ export interface TelemetryActivity {
   diskHitRatePct: number | null;
 }
 
-export type ArchiveJobStatus = 'pending' | 'downloading' | 'completed' | 'failed';
+export type ArchiveJobStatus = 'pending' | 'downloading' | 'completed' | 'failed' | 'cancelled';
 
 export interface ArchiveDownloadActivity {
   jobId: string;
@@ -93,6 +93,9 @@ export interface ActivitySnapshot {
   activeArchiveCount: number;
   activeTaskCount: number;
   totalActiveCount: number;
+  failedArchiveCount: number;
+  failedTaskCount: number;
+  totalFailedCount: number;
   telemetry: TelemetryActivity;
   archiveDownloads: readonly ArchiveDownloadActivity[];
   agentTasks: readonly AgentTaskActivity[];
@@ -207,15 +210,23 @@ export function defaultTelemetryActivity(): TelemetryActivity {
 }
 
 function normalizeArchiveStatus(raw: unknown): ArchiveJobStatus {
-  const s = typeof raw === 'string' ? raw.toLowerCase() : '';
-  if (s === 'downloading' || s === 'completed' || s === 'failed' || s === 'pending') {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'canceled') return 'cancelled';
+  if (
+    s === 'downloading' ||
+    s === 'completed' ||
+    s === 'failed' ||
+    s === 'cancelled' ||
+    s === 'pending'
+  ) {
     return s;
   }
   return 'pending';
 }
 
 function normalizeTaskStatus(raw: unknown): AgentTaskStatus {
-  const s = typeof raw === 'string' ? raw.toLowerCase() : '';
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+  if (s === 'canceled') return 'cancelled';
   if (
     s === 'queued' ||
     s === 'pending' ||
@@ -295,8 +306,9 @@ function parseArchiveDownloadsPayload(raw: unknown): ArchiveDownloadActivity[] {
     const jobId = typeof rec.job_id === 'string' ? rec.job_id : '';
     if (!jobId) continue;
     const status = normalizeArchiveStatus(rec.status);
-    const bytesDownloaded = finiteNum(rec.bytes_downloaded);
-    const totalBytes = nullableFiniteNum(rec.total_bytes);
+    const bytesDownloaded = Math.max(0, finiteNum(rec.bytes_downloaded));
+    const rawTotalBytes = nullableFiniteNum(rec.total_bytes);
+    const totalBytes = rawTotalBytes !== null && rawTotalBytes >= 0 ? rawTotalBytes : null;
     let progressPct: number | null = null;
     if (status === 'completed') {
       progressPct = 100;
@@ -385,6 +397,9 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     activeArchiveCount: 0,
     activeTaskCount: 0,
     totalActiveCount: 0,
+    failedArchiveCount: 0,
+    failedTaskCount: 0,
+    totalFailedCount: 0,
     telemetry: defaultTelemetryActivity(),
     archiveDownloads: [],
     agentTasks: [],
@@ -395,17 +410,23 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
   let pollTimer: ReturnType<typeof setInterval> | null = null;
   let inFlightAbort: AbortController | null = null;
   let pollInFlight = false;
+  let disposed = false;
   const listeners = new Set<ActivityListener>();
 
   const emit = () => {
     for (const listener of listeners) {
-      listener(state);
+      try {
+        listener(state);
+      } catch {
+        // Isolate subscriber failures so other status surfaces stay in sync.
+      }
     }
   };
 
   const appendTiming = (entry: Omit<ApiTimingEntry, 'id'>): readonly ApiTimingEntry[] => {
     const next: ApiTimingEntry = {
       ...entry,
+      durationMs: Math.max(0, finiteNum(entry.durationMs, 0)),
       id: timingSeq++,
     };
     const combined = [next, ...state.apiTimings];
@@ -470,7 +491,7 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
   };
 
   const pollNow = async (): Promise<void> => {
-    if (pollInFlight) return;
+    if (disposed || pollInFlight) return;
     pollInFlight = true;
     const controller = new AbortController();
     inFlightAbort = controller;
@@ -485,7 +506,7 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
         timedJsonFetch('/api/ai/tasks', controller.signal),
       ]);
 
-      if (controller.signal.aborted || inFlightAbort !== controller) {
+      if (disposed || controller.signal.aborted || inFlightAbort !== controller) {
         return;
       }
 
@@ -510,6 +531,14 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
         anyOk && tasksRes.ok
           ? nextTasks.filter((t) => isActiveTaskStatus(t.status)).length
           : 0;
+      const failedArchiveCount =
+        anyOk && archRes.ok
+          ? nextArchives.filter((j) => j.status === 'failed').length
+          : 0;
+      const failedTaskCount =
+        anyOk && tasksRes.ok
+          ? nextTasks.filter((t) => t.status === 'failed').length
+          : 0;
 
       let nextTimings = state.apiTimings;
       for (const r of [telRes, archRes, tasksRes]) {
@@ -527,6 +556,9 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
         activeArchiveCount,
         activeTaskCount,
         totalActiveCount: activeArchiveCount + activeTaskCount,
+        failedArchiveCount,
+        failedTaskCount,
+        totalFailedCount: failedArchiveCount + failedTaskCount,
         telemetry: nextTelemetry,
         archiveDownloads: nextArchives,
         agentTasks: nextTasks,
@@ -563,6 +595,7 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     },
 
     subscribe(listener: ActivityListener): () => void {
+      if (disposed) return () => {};
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
@@ -574,20 +607,21 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     },
 
     open(): void {
-      if (state.isOpen) return;
+      if (disposed || state.isOpen) return;
       state = { ...state, isOpen: true };
       emit();
       startPollingLoop();
     },
 
     close(): void {
-      if (!state.isOpen) return;
+      if (disposed || !state.isOpen) return;
       stopPollingLoop();
       state = { ...state, isOpen: false, isPolling: false };
       emit();
     },
 
     toggle(): boolean {
+      if (disposed) return false;
       if (state.isOpen) {
         this.close();
         return false;
@@ -599,6 +633,7 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     pollNow,
 
     recordApiTiming(entry: Omit<ApiTimingEntry, 'id'>): void {
+      if (disposed) return;
       state = {
         ...state,
         apiTimings: appendTiming(entry),
@@ -607,13 +642,16 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     },
 
     clearApiTimings(): void {
-      if (state.apiTimings.length === 0) return;
+      if (disposed || state.apiTimings.length === 0) return;
       state = { ...state, apiTimings: [] };
       emit();
     },
 
     dispose(): void {
+      if (disposed) return;
+      disposed = true;
       stopPollingLoop();
+      state = { ...state, isOpen: false, isPolling: false };
       listeners.clear();
     },
   };

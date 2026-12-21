@@ -1,20 +1,43 @@
 import { noteToastForFeedback } from './feedbackToastLog';
 import { setInlineParts } from './inlineParts';
+export type ToastTone = 'info' | 'error';
+
+export interface ToastShowOptions {
+  /** Use `'error'` for failure notifications that need assertive alert semantics. */
+  tone?: ToastTone;
+}
+
 export interface ToastControllerOptions {
   /** Dynamic CSS loader; must resolve when toast stylesheet is active. */
   loadCss?: () => Promise<unknown>;
-  /** Auto-dismiss delay in milliseconds (default: 2400). */
+  /** Auto-dismiss delay in milliseconds (default: 2400; error tone defaults to 4000). */
   durationMs?: number;
   /** Maximum concurrent stacked toast notifications (default: 3). */
   maxVisible?: number;
+  /** Optional abort signal to clean up active timers and pending loads on unmount. */
+  signal?: AbortSignal;
+}
+
+export interface ToastController {
+  (message: string, sub?: ToastSub, opts?: ToastShowOptions): void;
+  dismissAll(): void;
+  dispose(): void;
+  getActiveCount(): number;
 }
 
 interface ActiveToastEntry {
   el: HTMLElement;
-  timer: number | null;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+interface PendingToastEntry {
+  message: string;
+  sub?: ToastSub;
+  opts?: ToastShowOptions;
 }
 
 const DEFAULT_TOAST_DURATION_MS = 2400;
+const DEFAULT_ERROR_TOAST_DURATION_MS = 4000;
 const DEFAULT_MAX_VISIBLE_TOASTS = 3;
 const TOAST_STACK_STEP_PX = 44;
 
@@ -29,14 +52,26 @@ export type ToastSub = string | readonly string[];
 export function createToastController(
   root: HTMLElement,
   options: ToastControllerOptions = {},
-): (message: string, sub?: ToastSub) => void {
-  const durationMs = Math.max(100, options.durationMs ?? DEFAULT_TOAST_DURATION_MS);
-  const maxVisible = Math.max(1, Math.floor(options.maxVisible ?? DEFAULT_MAX_VISIBLE_TOASTS));
+): ToastController {
+  const hasExplicitDuration =
+    typeof options.durationMs === 'number' && Number.isFinite(options.durationMs);
+  const durationMs = hasExplicitDuration
+    ? Math.max(100, options.durationMs!)
+    : DEFAULT_TOAST_DURATION_MS;
+  const errorDurationMs = hasExplicitDuration
+    ? durationMs
+    : DEFAULT_ERROR_TOAST_DURATION_MS;
+  const maxVisible =
+    typeof options.maxVisible === 'number' && Number.isFinite(options.maxVisible)
+      ? Math.max(1, Math.floor(options.maxVisible))
+      : DEFAULT_MAX_VISIBLE_TOASTS;
   const loadCss = options.loadCss ?? (() => Promise.resolve());
 
   let toastCssLoaded = false;
   let toastCssPromise: Promise<boolean> | null = null;
+  let disposed = false;
   const activeToasts: ActiveToastEntry[] = [];
+  const pendingQueue: PendingToastEntry[] = [];
 
   const syncOffsets = () => {
     for (let i = 0; i < activeToasts.length; i += 1) {
@@ -47,7 +82,7 @@ export function createToastController(
 
   const dismissEntry = (entry: ActiveToastEntry) => {
     if (entry.timer !== null) {
-      window.clearTimeout(entry.timer);
+      globalThis.clearTimeout(entry.timer);
       entry.timer = null;
     }
     entry.el.classList.remove('visible');
@@ -59,17 +94,28 @@ export function createToastController(
     syncOffsets();
   };
 
-  const showNow = (message: string, sub?: ToastSub) => {
+  const dismissAll = () => {
+    pendingQueue.length = 0;
+    while (activeToasts.length > 0) {
+      const entry = activeToasts[0];
+      if (!entry) break;
+      dismissEntry(entry);
+    }
+  };
+
+  const showNow = (message: string, sub?: ToastSub, opts?: ToastShowOptions) => {
+    if (disposed) return;
     while (activeToasts.length >= maxVisible) {
       const oldest = activeToasts[0];
       if (!oldest) break;
       dismissEntry(oldest);
     }
 
+    const isError = opts?.tone === 'error';
     const toastEl = document.createElement('div');
-    toastEl.className = 'cgs-toast';
-    toastEl.setAttribute('role', 'status');
-    toastEl.setAttribute('aria-live', 'polite');
+    toastEl.className = isError ? 'cgs-toast is-error' : 'cgs-toast';
+    toastEl.setAttribute('role', isError ? 'alert' : 'status');
+    toastEl.setAttribute('aria-live', isError ? 'assertive' : 'polite');
     toastEl.setAttribute('aria-atomic', 'true');
 
     const dot = document.createElement('span');
@@ -93,17 +139,45 @@ export function createToastController(
     root.appendChild(toastEl);
     toastEl.classList.add('visible');
 
-    entry.timer = window.setTimeout(() => {
+    entry.timer = globalThis.setTimeout(() => {
       dismissEntry(entry);
-    }, durationMs);
+    }, isError ? errorDurationMs : durationMs);
   };
 
-  return (message: string, sub?: ToastSub) => {
+  const enqueuePending = (entry: PendingToastEntry) => {
+    pendingQueue.push(entry);
+    while (pendingQueue.length > maxVisible) {
+      pendingQueue.shift();
+    }
+  };
+
+  const onAbort = () => {
+    dispose();
+  };
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    options.signal?.removeEventListener('abort', onAbort);
+    dismissAll();
+  };
+
+  if (options.signal) {
+    if (options.signal.aborted) {
+      disposed = true;
+    } else {
+      options.signal.addEventListener('abort', onAbort, { once: true });
+    }
+  }
+
+  const showToast = (message: string, sub?: ToastSub, opts?: ToastShowOptions) => {
+    if (disposed || typeof message !== 'string' || !message.trim()) return;
     noteToastForFeedback(message, sub);
     if (toastCssLoaded) {
-      showNow(message, sub);
+      showNow(message, sub, opts);
       return;
     }
+    enqueuePending({ message, sub, opts });
     if (!toastCssPromise) {
       toastCssPromise = loadCss()
         .then(() => {
@@ -114,12 +188,25 @@ export function createToastController(
         .catch(() => {
           toastCssLoaded = false;
           toastCssPromise = null;
+          pendingQueue.length = 0;
           return false;
         });
+      void toastCssPromise.then((loaded) => {
+        if (disposed || !loaded || !toastCssLoaded) {
+          pendingQueue.length = 0;
+          return;
+        }
+        const batch = pendingQueue.splice(0, pendingQueue.length);
+        for (const item of batch) {
+          showNow(item.message, item.sub, item.opts);
+        }
+      });
     }
-    void toastCssPromise.then((loaded) => {
-      if (!loaded || !toastCssLoaded) return;
-      showNow(message, sub);
-    });
   };
+
+  return Object.assign(showToast, {
+    dismissAll,
+    dispose,
+    getActiveCount: () => activeToasts.length,
+  });
 }

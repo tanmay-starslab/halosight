@@ -506,7 +506,7 @@ describe('activityStore lifecycle and polling', () => {
     assert.equal(snap.agentTasks[0].id, 't-run');
     assert.equal(snap.agentTasks[1].id, 't-done');
 
-    // Archive endpoint failure clears stale activeArchiveCount even when telemetry succeeds
+    // Archive endpoint failure clears stale activeArchiveCount and failedArchiveCount even when telemetry succeeds
     mode = 'arch-fail';
     await store.pollNow();
     snap = store.get();
@@ -514,8 +514,11 @@ describe('activityStore lifecycle and polling', () => {
     assert.equal(snap.activeArchiveCount, 0);
     assert.equal(snap.activeTaskCount, 1);
     assert.equal(snap.totalActiveCount, 1);
+    assert.equal(snap.failedArchiveCount, 0);
+    assert.equal(snap.failedTaskCount, 0);
+    assert.equal(snap.totalFailedCount, 0);
 
-    // Full server offline clears all active counts
+    // Full server offline clears all active and failed counts
     mode = 'offline';
     await store.pollNow();
     snap = store.get();
@@ -523,6 +526,9 @@ describe('activityStore lifecycle and polling', () => {
     assert.equal(snap.activeArchiveCount, 0);
     assert.equal(snap.activeTaskCount, 0);
     assert.equal(snap.totalActiveCount, 0);
+    assert.equal(snap.failedArchiveCount, 0);
+    assert.equal(snap.failedTaskCount, 0);
+    assert.equal(snap.totalFailedCount, 0);
 
     store.dispose();
   });

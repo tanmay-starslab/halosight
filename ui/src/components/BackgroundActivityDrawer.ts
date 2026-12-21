@@ -13,6 +13,47 @@ import { uisfx } from '../utils/uisfx';
 
 export { BACKGROUND_ACTIVITY_DRAWER_ID };
 
+const COLLAPSED_JOB_LIMIT = 5;
+const TIMINGS_LIMIT = 8;
+
+function clampPct(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(100, Math.round(value))) : 0;
+}
+
+function buildOverflowBar(
+  shownCount: number,
+  totalCount: number,
+  hiddenItems: ReadonlyArray<{ status: string }>,
+  expanded: boolean,
+  action: string,
+  sectionLabel: string,
+): string {
+  if (totalCount <= COLLAPSED_JOB_LIMIT) return '';
+  const failedHidden = expanded
+    ? 0
+    : hiddenItems.filter((item) => item.status === 'failed').length;
+  const cancelledHidden = expanded
+    ? 0
+    : hiddenItems.filter((item) => item.status === 'cancelled').length;
+  const countParts = [`Showing ${shownCount} of ${totalCount}`];
+  if (failedHidden > 0) countParts.push(`${failedHidden} failed`);
+  if (cancelledHidden > 0) countParts.push(`${cancelledHidden} cancelled`);
+  const summaryHtml = countParts.map((part) => `<span>${escapeHtml(part)}</span>`).join('');
+  const btnLabel = expanded ? 'Show fewer' : 'Show all';
+  return `
+    <div class="bg-act-overflow-bar">
+      <div class="bg-act-overflow-note">${summaryHtml}</div>
+      <button
+        type="button"
+        class="bg-act-link-btn"
+        data-action="${action}"
+        aria-expanded="${String(expanded)}"
+        aria-label="${escapeHtml(expanded ? `Show fewer ${sectionLabel}` : `Show all ${totalCount} ${sectionLabel}`)}"
+      >${escapeHtml(btnLabel)}</button>
+    </div>
+  `;
+}
+
 let drawerStylesInjected = false;
 function ensureDrawerStyles(): void {
   if (drawerStylesInjected || typeof document === 'undefined') return;
@@ -335,12 +376,64 @@ function ensureDrawerStyles(): void {
       color: var(--accent-crimson);
     }
 
+    .bg-act-overflow-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 2px;
+    }
+
     .bg-act-overflow-note {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
       font-size: 11px;
       color: var(--text-muted);
-      text-align: right;
-      padding-top: 2px;
       font-family: var(--font-mono);
+    }
+
+    .bg-act-link-btn {
+      min-height: 24px;
+      padding: 0 6px;
+      border-radius: 5px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--accent-text);
+      font-family: inherit;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .bg-act-link-btn:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-hairline);
+    }
+
+    .bg-act-link-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 1px;
+    }
+
+    .bg-act-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .bg-act-sr-live {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
     }
 
     .bg-act-empty {
@@ -401,9 +494,17 @@ export class BackgroundActivityDrawer {
   private bodyEl!: HTMLElement;
   private statusPillEl!: HTMLElement;
   private updatedEl!: HTMLElement;
+  private liveAnnounceEl!: HTMLElement;
   private triggerEls = new Set<HTMLElement>();
   private lastTriggerEl: HTMLElement | null = null;
   private lastBodyHtml = '';
+  private archivesExpanded = false;
+  private tasksExpanded = false;
+  private disposed = false;
+  private hasLiveBaseline = false;
+  private lastOnline = false;
+  private lastArchiveStatuses = new Map<string, string>();
+  private lastTaskStatuses = new Map<string, string>();
 
   constructor(storeInstance: ActivityStore = activityStore) {
     ensureDrawerStyles();
@@ -449,11 +550,13 @@ export class BackgroundActivityDrawer {
           <button type="button" class="bg-act-btn" data-action="close" aria-label="Close Background Activity">Close</button>
         </div>
       </header>
+      <div class="bg-act-sr-live" data-slot="live-announce" role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="bg-act-body" data-slot="body"></div>
     `;
 
     this.statusPillEl = this.el.querySelector('[data-slot="live-pill"]')!;
     this.updatedEl = this.el.querySelector('[data-slot="updated"]')!;
+    this.liveAnnounceEl = this.el.querySelector('[data-slot="live-announce"]')!;
     this.bodyEl = this.el.querySelector('[data-slot="body"]')!;
 
     this.el.querySelector('[data-action="refresh"]')?.addEventListener('click', () => {
@@ -472,6 +575,18 @@ export class BackgroundActivityDrawer {
       if (target?.closest('[data-action="clear-timings"]')) {
         uisfx.play('click');
         this.store.clearApiTimings();
+        return;
+      }
+      if (target?.closest('[data-action="toggle-archives-expanded"]')) {
+        uisfx.play('click');
+        this.archivesExpanded = !this.archivesExpanded;
+        this.sync(this.store.get());
+        return;
+      }
+      if (target?.closest('[data-action="toggle-tasks-expanded"]')) {
+        uisfx.play('click');
+        this.tasksExpanded = !this.tasksExpanded;
+        this.sync(this.store.get());
       }
     });
   }
@@ -557,9 +672,66 @@ export class BackgroundActivityDrawer {
     this.store.close();
   };
 
+  private resetLiveBaseline(): void {
+    this.hasLiveBaseline = false;
+    this.lastOnline = false;
+    this.lastArchiveStatuses.clear();
+    this.lastTaskStatuses.clear();
+    if (this.liveAnnounceEl) {
+      this.liveAnnounceEl.textContent = '';
+    }
+  }
+
+  private updateLiveAnnouncements(snap: ActivitySnapshot): void {
+    // Wait until the first completed poll populates the baseline so pre-existing
+    // failed/cancelled history is not announced when opening the drawer.
+    if (snap.lastUpdatedMs === null && !this.hasLiveBaseline) return;
+
+    const nextArchives = new Map<string, string>();
+    const nextTasks = new Map<string, string>();
+    const events: string[] = [];
+
+    for (const job of snap.archiveDownloads) {
+      nextArchives.set(job.jobId, job.status);
+      if (!this.hasLiveBaseline) continue;
+      const prev = this.lastArchiveStatuses.get(job.jobId);
+      if (prev !== job.status && (job.status === 'failed' || job.status === 'cancelled')) {
+        events.push(`Download ${job.status}: ${job.filename}`);
+      }
+    }
+
+    for (const task of snap.agentTasks) {
+      nextTasks.set(task.id, task.status);
+      if (!this.hasLiveBaseline) continue;
+      const prev = this.lastTaskStatuses.get(task.id);
+      if (prev !== task.status && (task.status === 'failed' || task.status === 'cancelled')) {
+        events.push(`Task ${task.status}: ${task.title}`);
+      }
+    }
+
+    if (this.hasLiveBaseline && this.lastOnline && !snap.online) {
+      events.push('Background activity offline');
+    }
+
+    this.hasLiveBaseline = true;
+    this.lastOnline = snap.online;
+    this.lastArchiveStatuses = nextArchives;
+    this.lastTaskStatuses = nextTasks;
+
+    if (events.length > 0) {
+      this.liveAnnounceEl.textContent = events.slice(0, 3).join('. ');
+    }
+  }
+
   private sync(snap: ActivitySnapshot): void {
+    if (this.disposed) return;
     this.el.hidden = !snap.isOpen;
-    if (!snap.isOpen) return;
+    if (!snap.isOpen) {
+      this.resetLiveBaseline();
+      return;
+    }
+
+    this.updateLiveAnnouncements(snap);
 
     this.statusPillEl.classList.toggle('online', snap.online);
     this.statusPillEl.textContent = snap.online
@@ -594,11 +766,17 @@ export class BackgroundActivityDrawer {
         Number(b.status === 'pending' || b.status === 'downloading') -
         Number(a.status === 'pending' || a.status === 'downloading'),
     );
-    const visibleArchives = orderedArchives.slice(0, 5);
-    const archivesOverflowHtml =
-      orderedArchives.length > 5
-        ? `<div class="bg-act-overflow-note">Showing 5 of ${orderedArchives.length}</div>`
-        : '';
+    const visibleArchives = this.archivesExpanded
+      ? orderedArchives
+      : orderedArchives.slice(0, COLLAPSED_JOB_LIMIT);
+    const archivesOverflowHtml = buildOverflowBar(
+      visibleArchives.length,
+      orderedArchives.length,
+      orderedArchives.slice(COLLAPSED_JOB_LIMIT),
+      this.archivesExpanded,
+      'toggle-archives-expanded',
+      'archive downloads',
+    );
 
     const archivesHtml =
       orderedArchives.length === 0
@@ -607,7 +785,10 @@ export class BackgroundActivityDrawer {
             .map((job) => {
               const isActive = job.status === 'pending' || job.status === 'downloading';
               const isFailed = job.status === 'failed';
-              const pct = job.progressPct ?? (isActive ? 15 : 0);
+              const isCancelled = job.status === 'cancelled';
+              const isIndeterminate = isActive && job.progressPct === null;
+              const pct =
+                job.progressPct !== null ? clampPct(job.progressPct) : isActive ? 15 : 0;
               const bytesText =
                 job.totalBytes !== null
                   ? `${formatBytes(job.bytesDownloaded)} / ${formatBytes(job.totalBytes)}`
@@ -618,9 +799,17 @@ export class BackgroundActivityDrawer {
                   ? 'bg-act-status ok'
                   : isFailed
                     ? 'bg-act-status err'
-                    : 'bg-act-status';
+                    : isCancelled
+                      ? 'bg-act-status cancelled'
+                      : 'bg-act-status';
               const barCls =
-                job.status === 'completed' ? 'ok' : isFailed ? 'err' : '';
+                job.status === 'completed'
+                  ? 'ok'
+                  : isFailed
+                    ? 'err'
+                    : isCancelled
+                      ? 'cancelled'
+                      : '';
               const epochLabel =
                 job.snapshot !== null
                   ? `${job.sim} snap ${job.snapshot}`
@@ -628,15 +817,18 @@ export class BackgroundActivityDrawer {
                     ? `${job.sim} ${job.zTag}`
                     : job.sim;
               const errorHtml = job.error
-                ? `<div class="bg-act-row-diag err">${escapeHtml(job.error)}</div>`
+                ? `<div class="bg-act-row-diag${isFailed ? ' err' : ''}">${escapeHtml(job.error)}</div>`
                 : '';
+              const valueAttrs = isIndeterminate
+                ? 'aria-valuetext="In progress"'
+                : `aria-valuenow="${pct}"`;
               return `
                 <div class="bg-act-row">
                   <div class="bg-act-row-top">
                     <span class="bg-act-row-name" data-tooltip="${escapeHtml(job.filename)}">${escapeHtml(job.filename)}</span>
                     <span class="${statusCls}">${escapeHtml(job.status)}</span>
                   </div>
-                  <div class="bg-act-bar-track" role="progressbar" aria-label="Download progress for ${escapeHtml(job.filename)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+                  <div class="bg-act-bar-track" role="progressbar" aria-label="Download progress for ${escapeHtml(job.filename)}" aria-valuemin="0" aria-valuemax="100" ${valueAttrs}>
                     <div class="bg-act-bar-fill ${barCls}" style="width:${pct}%"></div>
                   </div>
                   <div class="bg-act-row-sub">
@@ -650,16 +842,24 @@ export class BackgroundActivityDrawer {
             })
             .join('')}${archivesOverflowHtml}</div>`;
 
-    const orderedTasks = [...snap.agentTasks].sort(
-      (a, b) =>
+    const orderedTasks = [...snap.agentTasks].sort((a, b) => {
+      const activeDiff =
         Number(b.status === 'running' || b.status === 'queued' || b.status === 'pending') -
-        Number(a.status === 'running' || a.status === 'queued' || a.status === 'pending'),
+        Number(a.status === 'running' || a.status === 'queued' || a.status === 'pending');
+      if (activeDiff !== 0) return activeDiff;
+      return b.updatedAtMs - a.updatedAtMs;
+    });
+    const visibleTasks = this.tasksExpanded
+      ? orderedTasks
+      : orderedTasks.slice(0, COLLAPSED_JOB_LIMIT);
+    const tasksOverflowHtml = buildOverflowBar(
+      visibleTasks.length,
+      orderedTasks.length,
+      orderedTasks.slice(COLLAPSED_JOB_LIMIT),
+      this.tasksExpanded,
+      'toggle-tasks-expanded',
+      'tasks',
     );
-    const visibleTasks = orderedTasks.slice(0, 5);
-    const tasksOverflowHtml =
-      orderedTasks.length > 5
-        ? `<div class="bg-act-overflow-note">Showing 5 of ${orderedTasks.length}</div>`
-        : '';
 
     const tasksHtml =
       orderedTasks.length === 0
@@ -670,6 +870,7 @@ export class BackgroundActivityDrawer {
                 task.status === 'running' || task.status === 'queued' || task.status === 'pending';
               const isFailed = task.status === 'failed';
               const isCancelled = task.status === 'cancelled';
+              const pct = clampPct(task.progress);
               const statusCls = isActive
                 ? 'bg-act-status active'
                 : task.status === 'completed'
@@ -701,12 +902,12 @@ export class BackgroundActivityDrawer {
                     <span class="bg-act-row-name" data-tooltip="${escapeHtml(task.title)}">${escapeHtml(task.title)}</span>
                     <span class="${statusCls}">${escapeHtml(task.status)}</span>
                   </div>
-                  <div class="bg-act-bar-track" role="progressbar" aria-label="Task progress for ${escapeHtml(task.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${task.progress}">
-                    <div class="bg-act-bar-fill ${barCls}" style="width:${task.progress}%"></div>
+                  <div class="bg-act-bar-track" role="progressbar" aria-label="Task progress for ${escapeHtml(task.title)}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+                    <div class="bg-act-bar-fill ${barCls}" style="width:${pct}%"></div>
                   </div>
                   <div class="bg-act-row-sub">
                     <span>${escapeHtml(tag)}</span>
-                    <span>${task.progress}%</span>
+                    <span>${pct}%</span>
                     <span>${formatTimestamp(task.updatedAtMs)}</span>
                   </div>
                   ${summaryHtml}
@@ -715,11 +916,15 @@ export class BackgroundActivityDrawer {
             })
             .join('')}${tasksOverflowHtml}</div>`;
 
+    const visibleTimings = snap.apiTimings.slice(0, TIMINGS_LIMIT);
+    const timingsOverflowHtml =
+      snap.apiTimings.length > TIMINGS_LIMIT
+        ? `<div class="bg-act-overflow-note"><span>Showing ${visibleTimings.length} of ${snap.apiTimings.length}</span></div>`
+        : '';
     const timingsHtml =
       snap.apiTimings.length === 0
         ? '<div class="bg-act-empty">No API timings recorded yet</div>'
-        : `<div class="bg-act-timing-table">${snap.apiTimings
-            .slice(0, 8)
+        : `<div class="bg-act-timing-table">${visibleTimings
             .map((entry) => {
               const statusText = entry.status !== null ? String(entry.status) : 'ERR';
               const statusCls = entry.ok ? 'bg-act-timing-right' : 'bg-act-timing-right bg-act-timing-err';
@@ -732,7 +937,7 @@ export class BackgroundActivityDrawer {
                 </div>
               `;
             })
-            .join('')}</div>`;
+            .join('')}${timingsOverflowHtml}</div>`;
 
     const archivesCountMeta = snap.online ? `${snap.activeArchiveCount} active` : 'offline';
     const tasksCountMeta = snap.online ? `${snap.activeTaskCount} active` : 'offline';
@@ -831,7 +1036,7 @@ export class BackgroundActivityDrawer {
       <section class="bg-act-section">
         <div class="bg-act-section-head">
           <h3 class="bg-act-section-title">Recent API Timings</h3>
-          <button type="button" class="bg-act-btn" data-action="clear-timings">Clear</button>
+          <button type="button" class="bg-act-btn" data-action="clear-timings"${snap.apiTimings.length === 0 ? ' disabled' : ''}>Clear</button>
         </div>
         ${timingsHtml}
       </section>
@@ -847,16 +1052,25 @@ export class BackgroundActivityDrawer {
     this.lastBodyHtml = nextBodyHtml;
     this.bodyEl.innerHTML = nextBodyHtml;
     if (activeAction) {
-      this.bodyEl
-        .querySelector<HTMLElement>(`[data-action="${activeAction}"]`)
-        ?.focus({ preventScroll: true });
+      const nextBtn = Array.from(this.bodyEl.querySelectorAll<HTMLElement>('[data-action]')).find(
+        (el) => el.dataset.action === activeAction,
+      );
+      nextBtn?.focus({ preventScroll: true });
     }
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
     this.unsubscribe();
     document.removeEventListener('keydown', this.handleKeydown);
     document.removeEventListener('pointerdown', this.handleOutsidePointer);
+    this.resetLiveBaseline();
+    this.triggerEls.clear();
+    this.lastTriggerEl = null;
+    this.lastBodyHtml = '';
+    this.archivesExpanded = false;
+    this.tasksExpanded = false;
     this.el.remove();
   }
 }

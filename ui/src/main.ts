@@ -928,6 +928,7 @@ function bootstrap(): () => void {
   const showToast = createToastController(root, {
     loadCss: () => import('./styles/cgs-toast.css'),
   });
+  disposers.push(() => showToast.dispose());
   const modalManager = new ModalManager();
 
   // Complete any pending OpenRouter OAuth PKCE redirect only when OAuth callback params are present.
@@ -1117,7 +1118,7 @@ function bootstrap(): () => void {
     getTriggerEl: () => statusBar.getActivityTriggerEl(),
     onError: (err) => {
       const msg = err instanceof Error ? err.message : String(err);
-      showToast('Failed to load background activity drawer', msg);
+      showToast('Failed to load background activity drawer', msg, { tone: 'error' });
     },
   });
   disposers.push(() => bgActivityController.dispose());
