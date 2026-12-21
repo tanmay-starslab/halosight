@@ -37,12 +37,20 @@ function readModifierFlag(obj: object, prop: string): boolean | null {
 }
 
 /** macOS and iOS use Cmd as the command key; Ctrl stays with Cocoa text editing (Ctrl+K, Ctrl+O). */
-export function isMacPlatform(nav: PlatformNavigator | undefined = globalThis.navigator): boolean {
-  if (!nav || typeof nav !== 'object') return false;
+export function isMacPlatform(nav?: PlatformNavigator): boolean {
+  let targetNav = nav;
+  if (targetNav === undefined) {
+    try {
+      targetNav = globalThis.navigator;
+    } catch {
+      return false;
+    }
+  }
+  if (!targetNav || typeof targetNav !== 'object') return false;
   let uadPlatform = '';
   let navPlatform = '';
   try {
-    const uad = nav.userAgentData;
+    const uad = targetNav.userAgentData;
     if (uad && typeof uad === 'object' && typeof uad.platform === 'string') {
       uadPlatform = uad.platform;
     }
@@ -50,8 +58,8 @@ export function isMacPlatform(nav: PlatformNavigator | undefined = globalThis.na
     // Ignore throwing userAgentData/platform getters
   }
   try {
-    if (typeof nav.platform === 'string') {
-      navPlatform = nav.platform;
+    if (typeof targetNav.platform === 'string') {
+      navPlatform = targetNav.platform;
     }
   } catch {
     // Ignore throwing platform getter
@@ -196,7 +204,7 @@ export function primaryShortcutAction(
   }
   const primary = mac ? meta && !ctrl : ctrl && !meta;
   if (!primary || alt) return null;
-  switch (shortcutKey(e)) {
+  switch (shortcutKey({ key: rawKey, code: rawCode })) {
     case ',':
       return shift ? null : 'settings';
     case 'z':

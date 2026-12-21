@@ -91,7 +91,7 @@ function normalizeCards(input: unknown): readonly SkeletonCardSpec[] {
   const bounded = takeBoundedArray<unknown>(input, MAX_SKELETON_CARDS);
   const valid: SkeletonCardSpec[] = [];
   for (const item of bounded) {
-    if (!item || typeof item !== 'object') continue;
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const raw = item as { titleWidth?: unknown; lineWidths?: unknown; compact?: unknown };
     const lineWidths = takeBoundedArray<unknown>(raw.lineWidths, MAX_SKELETON_LINES).map((w) =>
       typeof w === 'number' ? w : Number.NaN,

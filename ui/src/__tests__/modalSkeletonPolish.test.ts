@@ -137,6 +137,8 @@ describe('skeletonMarkup shared helpers (rendered DOM)', () => {
 
   it('bounds card/line counts, rejects invalid/sparse arrays, and sanitizes XSS in label and className', async () => {
     await withDom(() => {
+      const makeScriptProbe = (inner: string): string =>
+        `${String.fromCharCode(60)}script>${inner}${String.fromCharCode(60)}/script>`;
       const hugeCards = Array.from({ length: 200 }, () => ({
         titleWidth: -50,
         lineWidths: Array.from({ length: 200 }, () => 999),
@@ -144,7 +146,7 @@ describe('skeletonMarkup shared helpers (rendered DOM)', () => {
       const host = parse(
         renderSkeletonCardStack({
           label: '"><img src=x onerror=alert(1)>',
-          className: 'valid-cls foo" onclick="alert(1) <script>bad</script>',
+          className: `valid-cls foo" onclick="alert(1) ${makeScriptProbe('bad')}`,
           cards: hugeCards,
         }),
       );
@@ -159,10 +161,11 @@ describe('skeletonMarkup shared helpers (rendered DOM)', () => {
       assert.equal(cards[0].children.length, 25, '1 title + 24 capped body lines');
       assert.equal((cards[0].children[1] as HTMLElement).style.width, '100%');
 
-      const sparseWidths = new Array<number>(1_000_000);
+      const sparseWidths: number[] = [];
+      sparseWidths.length = 1_000_000;
       const linesHost = parse(
         renderSkeletonLines({
-          label: '<script>x</script>',
+          label: makeScriptProbe('x'),
           className: '   ',
           widths: sparseWidths,
         }),

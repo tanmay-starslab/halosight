@@ -863,20 +863,28 @@ var CANVAS_MATH_PREPROCESS = [
 ];
 
 // src/lib/shortcutKeys.ts
-function isMacPlatform(nav = globalThis.navigator) {
-  if (!nav || typeof nav !== "object") return false;
+function isMacPlatform(nav) {
+  let targetNav = nav;
+  if (targetNav === void 0) {
+    try {
+      targetNav = globalThis.navigator;
+    } catch {
+      return false;
+    }
+  }
+  if (!targetNav || typeof targetNav !== "object") return false;
   let uadPlatform = "";
   let navPlatform = "";
   try {
-    const uad = nav.userAgentData;
+    const uad = targetNav.userAgentData;
     if (uad && typeof uad === "object" && typeof uad.platform === "string") {
       uadPlatform = uad.platform;
     }
   } catch {
   }
   try {
-    if (typeof nav.platform === "string") {
-      navPlatform = nav.platform;
+    if (typeof targetNav.platform === "string") {
+      navPlatform = targetNav.platform;
     }
   } catch {
   }
