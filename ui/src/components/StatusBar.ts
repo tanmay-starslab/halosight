@@ -739,10 +739,7 @@ export class StatusBar {
     this.activityBtnEl.setAttribute('aria-expanded', String(snap.isOpen));
     const connected = store.get().telemetry.connected || snap.online;
     const activeCount = snap.online ? snap.totalActiveCount : 0;
-    const failedCount = snap.online
-      ? snap.archiveDownloads.filter((j) => j.status === 'failed').length +
-        snap.agentTasks.filter((t) => t.status === 'failed').length
-      : 0;
+    const failedCount = snap.online ? snap.totalFailedCount : 0;
     const anyBusy = activeCount > 0 || this.inFlightSnap.activeCount > 0;
     this.activityLedEl.classList.toggle('busy', anyBusy);
     this.activityLedEl.classList.toggle('err', !anyBusy && failedCount > 0);

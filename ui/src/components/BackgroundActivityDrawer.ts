@@ -39,7 +39,7 @@ function buildOverflowBar(
   if (failedHidden > 0) countParts.push(`${failedHidden} failed`);
   if (cancelledHidden > 0) countParts.push(`${cancelledHidden} cancelled`);
   const summaryHtml = countParts.map((part) => `<span>${escapeHtml(part)}</span>`).join('');
-  const btnLabel = expanded ? 'Show fewer' : `Show all (${totalCount})`;
+  const btnLabel = expanded ? 'Show fewer' : 'Show all';
   return `
     <div class="bg-act-overflow-bar">
       <div class="bg-act-overflow-note">${summaryHtml}</div>

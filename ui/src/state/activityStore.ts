@@ -93,6 +93,9 @@ export interface ActivitySnapshot {
   activeArchiveCount: number;
   activeTaskCount: number;
   totalActiveCount: number;
+  failedArchiveCount: number;
+  failedTaskCount: number;
+  totalFailedCount: number;
   telemetry: TelemetryActivity;
   archiveDownloads: readonly ArchiveDownloadActivity[];
   agentTasks: readonly AgentTaskActivity[];
@@ -394,6 +397,9 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
     activeArchiveCount: 0,
     activeTaskCount: 0,
     totalActiveCount: 0,
+    failedArchiveCount: 0,
+    failedTaskCount: 0,
+    totalFailedCount: 0,
     telemetry: defaultTelemetryActivity(),
     archiveDownloads: [],
     agentTasks: [],
@@ -525,6 +531,14 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
         anyOk && tasksRes.ok
           ? nextTasks.filter((t) => isActiveTaskStatus(t.status)).length
           : 0;
+      const failedArchiveCount =
+        anyOk && archRes.ok
+          ? nextArchives.filter((j) => j.status === 'failed').length
+          : 0;
+      const failedTaskCount =
+        anyOk && tasksRes.ok
+          ? nextTasks.filter((t) => t.status === 'failed').length
+          : 0;
 
       let nextTimings = state.apiTimings;
       for (const r of [telRes, archRes, tasksRes]) {
@@ -542,6 +556,9 @@ export function createActivityStore(options: ActivityStoreOptions = {}): Activit
         activeArchiveCount,
         activeTaskCount,
         totalActiveCount: activeArchiveCount + activeTaskCount,
+        failedArchiveCount,
+        failedTaskCount,
+        totalFailedCount: failedArchiveCount + failedTaskCount,
         telemetry: nextTelemetry,
         archiveDownloads: nextArchives,
         agentTasks: nextTasks,

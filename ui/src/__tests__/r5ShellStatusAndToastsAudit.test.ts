@@ -301,6 +301,8 @@ describe('R5 Track 3 Wave 4 PR B — ui.shell.status & toasts audit (happy-dom)'
           '[data-action="toggle-archives-expanded"]',
         )!;
         assert.equal(expandBtn.getAttribute('aria-expanded'), 'false');
+        assert.equal(expandBtn.textContent?.trim(), 'Show all');
+        assert.equal(expandBtn.getAttribute('aria-label'), 'Show all 8 archive downloads');
         expandBtn.focus();
         expandBtn.click();
         assert.match(drawer.el.textContent ?? '', /hidden_fail\.hdf5/);
@@ -309,6 +311,7 @@ describe('R5 Track 3 Wave 4 PR B — ui.shell.status & toasts audit (happy-dom)'
           '[data-action="toggle-archives-expanded"]',
         )!;
         assert.equal(collapseBtn.getAttribute('aria-expanded'), 'true');
+        assert.equal(collapseBtn.textContent?.trim(), 'Show fewer');
         assert.equal(document.activeElement, collapseBtn);
 
         // Routine progress poll stays silent in polite live region and preserves focus
@@ -373,12 +376,15 @@ describe('R5 Track 3 Wave 4 PR B — ui.shell.status & toasts audit (happy-dom)'
   it('StatusBar surfaces failed state on Activity LED and aria-label without assertive spam and stops syncing after destroy()', async () => {
     await withDom(async ({ document }) => {
       const prevFetch = globalThis.fetch;
-      let mode: 'failed' | 'offline' = 'failed';
+      let mode: 'failed' | 'partial-503' | 'offline' = 'failed';
       globalThis.fetch = (async (input: RequestInfo | URL) => {
         const url = String(input);
         if (mode === 'offline') throw new Error('offline');
         if (url.endsWith('/api/telemetry')) return mockJson({ engine_mode: 'native' });
         if (url.endsWith('/api/tng/spectra/archive/status')) {
+          if (mode === 'partial-503') {
+            return mockJson({ error: 'archive unavailable' }, 503);
+          }
           return mockJson({
             jobs: [
               {
@@ -395,6 +401,9 @@ describe('R5 Track 3 Wave 4 PR B — ui.shell.status & toasts audit (happy-dom)'
             ],
           });
         }
+        if (url.endsWith('/api/ai/tasks') && mode === 'partial-503') {
+          return mockJson({ error: 'tasks unavailable' }, 503);
+        }
         return mockJson({ tasks: [] });
       }) as typeof fetch;
 
@@ -410,6 +419,18 @@ describe('R5 Track 3 Wave 4 PR B — ui.shell.status & toasts audit (happy-dom)'
         assert.equal(led.classList.contains('live'), false);
         assert.equal(trigger.getAttribute('aria-label'), 'Background Activity, 1 failed');
         assert.equal(trigger.hasAttribute('aria-live'), false);
+
+        // Partial outage (telemetry 200, archive/tasks 503) must clear stale failedCount
+        mode = 'partial-503';
+        await activityStore.pollNow();
+        assert.equal(activityStore.get().online, true);
+        assert.equal(activityStore.get().totalFailedCount, 0);
+        assert.equal(led.classList.contains('err'), false);
+        assert.equal(trigger.getAttribute('aria-label'), 'Background Activity');
+
+        mode = 'failed';
+        await activityStore.pollNow();
+        assert.equal(led.classList.contains('err'), true);
 
         mode = 'offline';
         await activityStore.pollNow();
@@ -522,16 +543,34 @@ describe('R5 Track 3 Wave 4 PR B — ui.shell.status & toasts audit (happy-dom)'
     await withDom(async ({ window, document }) => {
       let rafCalls = 0;
       const origSetTimeout = globalThis.setTimeout;
+      const origPerfDescriptor = Object.getOwnPropertyDescriptor(performance, 'now');
+      const origPerfNow = performance.now.bind(performance);
+      let nowMs = 5000;
       let timerCallsAfterDestroy = 0;
       let countingTimers = false;
+      const scheduledExpiryDelays: number[] = [];
+      let lastExpiryCallback: (() => void) | null = null;
+
+      Object.defineProperty(performance, 'now', {
+        configurable: true,
+        writable: true,
+        value: () => nowMs,
+      });
+
       window.requestAnimationFrame = (() => {
         rafCalls += 1;
         return rafCalls;
       }) as unknown as typeof window.requestAnimationFrame;
       window.cancelAnimationFrame = (() => {}) as unknown as typeof window.cancelAnimationFrame;
       globalThis.setTimeout = ((fn: TimerHandler, ms?: number, ...args: unknown[]) => {
-        if (countingTimers && typeof ms === 'number' && ms >= 1000) {
-          timerCallsAfterDestroy += 1;
+        if (typeof ms === 'number' && ms >= 1000) {
+          scheduledExpiryDelays.push(ms);
+          if (typeof fn === 'function') {
+            lastExpiryCallback = () => (fn as (...a: unknown[]) => void)(...args);
+          }
+          if (countingTimers) {
+            timerCallsAfterDestroy += 1;
+          }
         }
         return origSetTimeout(fn, ms, ...args);
       }) as unknown as typeof setTimeout;
@@ -539,8 +578,47 @@ describe('R5 Track 3 Wave 4 PR B — ui.shell.status & toasts audit (happy-dom)'
       try {
         const hud = new PerfHud();
         document.body.appendChild(hud.el);
-        hud.setVisible(true);
+
+        // Negative clock skew on setVisible(true): lastIframeUpdateMs=5000, now=1000 (elapsed < 0)
+        // Must treat iframe telemetry as expired (fallback RAF) instead of scheduling delay > 2500ms
+        nowMs = 5000;
         hud.updateGpuTelemetry({ fps: 60, frameMs: 16.7, renderer: 'Apple M3 Pro' });
+        nowMs = 1000;
+        const rafBeforeShowSkew = rafCalls;
+        const delaysBeforeShowSkew = scheduledExpiryDelays.length;
+        hud.setVisible(true);
+        assert.equal(
+          rafCalls,
+          rafBeforeShowSkew + 1,
+          'Negative clock skew on show must fall back to RAF immediately',
+        );
+        assert.equal(
+          scheduledExpiryDelays.length,
+          delaysBeforeShowSkew,
+          'Negative clock skew must not schedule an extended expiry timer > IFRAME_TELEMETRY_TTL_MS',
+        );
+
+        // Negative clock skew when an already-scheduled expiry timer fires:
+        // updateGpuTelemetry at now=5000 schedules 2500ms timer, then clock jumps back to now=1000
+        nowMs = 5000;
+        hud.updateGpuTelemetry({ fps: 60, frameMs: 16.7, renderer: 'Apple M3 Pro' });
+        assert.equal(scheduledExpiryDelays[scheduledExpiryDelays.length - 1], 2500);
+        const capturedExpiryCb = lastExpiryCallback as (() => void) | null;
+        assert.ok(capturedExpiryCb, 'Expected expiry callback to be captured');
+        nowMs = 1000;
+        const rafBeforeTimerSkew = rafCalls;
+        const delaysBeforeTimerSkew = scheduledExpiryDelays.length;
+        capturedExpiryCb();
+        assert.equal(
+          rafCalls,
+          rafBeforeTimerSkew + 1,
+          'Negative clock skew inside expiry callback must fall back to RAF',
+        );
+        assert.equal(
+          scheduledExpiryDelays.length,
+          delaysBeforeTimerSkew,
+          'Negative clock skew inside expiry callback must not reschedule delay > IFRAME_TELEMETRY_TTL_MS',
+        );
 
         // Destroy while visible must prevent late telemetry or setVisible from reviving timers/RAF
         const rafBeforeDestroy = rafCalls;
@@ -554,11 +632,106 @@ describe('R5 Track 3 Wave 4 PR B — ui.shell.status & toasts audit (happy-dom)'
         assert.equal(hud.el.isConnected, false);
       } finally {
         globalThis.setTimeout = origSetTimeout;
+        if (origPerfDescriptor) {
+          Object.defineProperty(performance, 'now', origPerfDescriptor);
+        } else {
+          Object.defineProperty(performance, 'now', {
+            configurable: true,
+            writable: true,
+            value: origPerfNow,
+          });
+        }
       }
     });
   });
 
   it('keeps shell status/activity/toast files free of native title=, dot/pipe separators, emojis, and <section aria-live>', () => {
+    const extractStringChunks = (src: string): string[] => {
+      const chunks: string[] = [];
+      let i = 0;
+      const n = src.length;
+      const readTemplate = (): void => {
+        let cur = '';
+        i += 1; // skip opening `
+        while (i < n) {
+          const ch = src[i];
+          if (ch === '\\') {
+            cur += src.slice(i, i + 2);
+            i += 2;
+            continue;
+          }
+          if (ch === '`') {
+            chunks.push(cur);
+            i += 1;
+            return;
+          }
+          if (ch === '$' && src[i + 1] === '{') {
+            chunks.push(cur);
+            cur = '';
+            i += 2;
+            let depth = 1;
+            while (i < n && depth > 0) {
+              const inner = src[i];
+              if (inner === "'" || inner === '"') {
+                readQuoted(inner);
+              } else if (inner === '`') {
+                readTemplate();
+              } else if (inner === '{') {
+                depth += 1;
+                i += 1;
+              } else if (inner === '}') {
+                depth -= 1;
+                i += 1;
+              } else {
+                i += 1;
+              }
+            }
+            continue;
+          }
+          cur += ch;
+          i += 1;
+        }
+        chunks.push(cur);
+      };
+      const readQuoted = (quote: string): void => {
+        let cur = '';
+        i += 1;
+        while (i < n) {
+          const ch = src[i];
+          if (ch === '\\') {
+            cur += src.slice(i, i + 2);
+            i += 2;
+            continue;
+          }
+          if (ch === quote || ch === '\n') {
+            chunks.push(cur);
+            i += 1;
+            return;
+          }
+          cur += ch;
+          i += 1;
+        }
+        chunks.push(cur);
+      };
+      while (i < n) {
+        const ch = src[i];
+        if (ch === '/' && src[i + 1] === '/') {
+          while (i < n && src[i] !== '\n') i += 1;
+        } else if (ch === '/' && src[i + 1] === '*') {
+          i += 2;
+          while (i < n && !(src[i] === '*' && src[i + 1] === '/')) i += 1;
+          i += 2;
+        } else if (ch === "'" || ch === '"') {
+          readQuoted(ch);
+        } else if (ch === '`') {
+          readTemplate();
+        } else {
+          i += 1;
+        }
+      }
+      return chunks;
+    };
+
     const files = [
       'src/components/StatusBar.ts',
       'src/components/BackgroundActivityDrawer.ts',
@@ -569,6 +742,9 @@ describe('R5 Track 3 Wave 4 PR B — ui.shell.status & toasts audit (happy-dom)'
       const src = readFileSync(resolve(process.cwd(), rel), 'utf8');
       assert.ok(!/(?<![A-Za-z0-9_-])title\s*=/.test(src), `${rel} must not use native title=`);
       assert.ok(!/[\u00b7\u2022]/.test(src), `${rel} must not contain dot separators`);
+      for (const chunk of extractStringChunks(src)) {
+        assert.ok(!chunk.includes(' | '), `${rel} must not contain pipe separators (' | ')`);
+      }
       assert.ok(
         !/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(src),
         `${rel} must not contain emojis`,
