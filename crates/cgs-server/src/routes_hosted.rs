@@ -3417,7 +3417,10 @@ pub(crate) async fn hosted_spectrum_handler(
     .cloned()
     else {
         let msg = match q.sid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(sid) => format!("Sightline '{sid}' not found in catalog"),
+            Some(sid) => format!(
+                "Sightline '{}' not found in catalog",
+                crate::api_helpers::truncate_error_value(sid, 64)
+            ),
             None => "Catalog has no sightline entries".to_string(),
         };
         return (

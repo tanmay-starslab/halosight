@@ -2307,7 +2307,7 @@ print(json.dumps({
         if !ALLOWED_TOOLKITS.contains(&toolkit.as_str()) {
             return bad_request(format!(
                 "Unsupported toolkit '{}'. Expected one of: {}",
-                toolkit,
+                crate::api_helpers::truncate_error_value(&toolkit, 64),
                 ALLOWED_TOOLKITS.join(", ")
             ));
         }

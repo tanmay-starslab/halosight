@@ -102,7 +102,8 @@ pub(crate) fn resolve_ionization_model(raw: Option<&str>) -> Result<IonizationMo
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
                         "error": format!(
-                            "Unknown ionization model '{s}'. Supported models: c17-fg11, c23-fg20"
+                            "Unknown ionization model '{}'. Supported models: c17-fg11, c23-fg20",
+                            crate::api_helpers::truncate_error_value(s, 64)
                         ),
                     })),
                 )
@@ -123,7 +124,8 @@ pub(crate) fn resolve_hi_model(raw: Option<&str>) -> Result<cgs_core::HiModel, B
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
                         "error": format!(
-                            "Unknown hi_model '{s}'. Supported values: snapshot, cloudy, eeos"
+                            "Unknown hi_model '{}'. Supported values: snapshot, cloudy, eeos",
+                            crate::api_helpers::truncate_error_value(s, 64)
                         ),
                     })),
                 )

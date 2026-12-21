@@ -206,7 +206,13 @@ pub async fn backends_install_handler(
         );
     }
     let Some(pkg) = status.packages.iter().find(|p| p.id == id) else {
-        return json_error(StatusCode::NOT_FOUND, format!("Unknown backend {id:?}"));
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "Unknown backend {:?}",
+                crate::api_helpers::truncate_error_value(&id, 64)
+            ),
+        );
     };
     if pkg.kind == "binary" {
         return json_error(

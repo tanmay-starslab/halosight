@@ -1169,6 +1169,13 @@ impl AppState {
         self.backends.invalidate_probe_cache();
     }
 
+    /// Seed the in-memory backends probe cache with a synthetic offline fallback status
+    /// so offline tests can exercise `/api/backends/*` without spawning host Python.
+    #[doc(hidden)]
+    pub fn seed_offline_backends_probe_cache(&self) {
+        self.backends.seed_offline_probe_cache(&self.envs);
+    }
+
     pub fn with_portals_dir(mut self, portals_dir: impl Into<PathBuf>) -> Self {
         self.portals_dir = portals_dir.into();
         self

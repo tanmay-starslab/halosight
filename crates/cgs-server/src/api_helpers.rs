@@ -36,6 +36,20 @@ pub fn sanitized_file_label(path: &Path) -> String {
         .to_string()
 }
 
+/// Cap user-supplied values echoed inside API error messages so oversize inputs are never
+/// reflected verbatim, and strip ASCII/Unicode control characters.
+pub fn truncate_error_value(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars));
+    let mut chars = raw.chars().filter(|c| !c.is_control());
+    for c in chars.by_ref().take(max_chars) {
+        out.push(c);
+    }
+    if chars.next().is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
 /// Places a bundled `scripts/<name>` may live, in order: `CGS_SCRIPTS_DIR` (set by the desktop app
 /// and the container images), then cwd- and source-relative `scripts/` for dev runs.
 pub fn script_candidates(name: &str) -> Vec<PathBuf> {
@@ -1606,6 +1620,20 @@ pub mod toolkit_guard {
             assert_eq!(name_the_field("invalid value", &s).as_deref(), Some("a"));
             assert!(name_the_field("bad 'a' value", &s).is_none());
             assert!(name_the_field("invalid", &sent(json!({"a": 1, "b": 2}))).is_none());
+        }
+
+        #[test]
+        fn truncate_error_value_handles_utf8_boundaries_and_control_chars() {
+            use crate::api_helpers::truncate_error_value;
+            assert_eq!(truncate_error_value("short", 16), "short");
+            assert_eq!(truncate_error_value("abcdef", 6), "abcdef");
+            assert_eq!(truncate_error_value("abcdefg", 6), "abcdef...");
+            assert_eq!(truncate_error_value("αβγδεζη", 4), "αβγδ...");
+            assert_eq!(truncate_error_value("αβγδ", 4), "αβγδ");
+            assert_eq!(truncate_error_value("ab\x00c\nd\te\x1bf", 6), "abcdef");
+            assert_eq!(truncate_error_value("ab\x00c\nd\te\x1bfg", 6), "abcdef...");
+            assert_eq!(truncate_error_value("\x00\n\r", 0), "");
+            assert_eq!(truncate_error_value("x", 0), "...");
         }
     }
 }
