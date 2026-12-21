@@ -2537,3 +2537,140 @@ fn group_python_resolution_and_validation_edges() {
     assert!(explicit_err.contains("CGS_PYTHON"), "{explicit_err}");
     assert!(!explicit_err.contains("fallback"), "{explicit_err}");
 }
+
+#[tokio::test]
+async fn group_and_action_injection_traversal_and_oversize_are_rejected_cleanly() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    for valid in ["cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale", "legacy-compat", "my_env"] {
+        assert!(is_safe_group_id(valid), "rejected valid group {valid:?}");
+    }
+    let long_id = "a".repeat(65);
+    for bad in [
+        "",
+        "..",
+        "../cgm",
+        "cgm/sub",
+        "cgm\\sub",
+        "cgm;id",
+        "$(whoami)",
+        "`id`",
+        "cgm\n",
+        "cgm\0",
+        "-rf",
+        ".hidden",
+        long_id.as_str(),
+    ] {
+        assert!(!is_safe_group_id(bad), "accepted unsafe group {bad:?}");
+    }
+
+    // Even if a caller somehow registers an unsafe GroupSpec, manager methods refuse it.
+    let tmp = crate::test_temp::TestTempDir::new("envs-unsafe-group-hardening");
+    let bad_spec = GroupSpec::new("../escape", MINI_PYPROJECT, MINI_LOCK);
+    let mgr = Arc::new(EnvsManager::new(Some(tmp.path().join("root")), vec![mini(), bad_spec]));
+    assert!(mgr.group("../escape").is_none());
+    assert!(mgr.group_dir("../escape").is_none());
+    assert!(mgr.lock_path("../escape").is_none());
+    assert_eq!(mgr.start("../escape", "install").await.unwrap_err().0, StatusCode::NOT_FOUND);
+    assert_eq!(mgr.remove("../escape").unwrap_err().0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        mgr.preflight_group_install("../escape").unwrap_err().0,
+        StatusCode::NOT_FOUND
+    );
+
+    let state = AppState::new(tmp.path().join("ui-nonexistent"), tmp.path().join("cache"))
+        .with_envs_manager(EnvsManager::new(
+            Some(tmp.path().join("root")),
+            vec![mini(), GroupSpec::new("../escape", MINI_PYPROJECT, MINI_LOCK)],
+        ))
+        .with_terminal_enabled(true);
+    let app = crate::build_router(state);
+
+    let big_ctrl = format!("{}x\x07\n{}", "g".repeat(200), "y".repeat(200));
+    for uri in [
+        "/api/envs/..%2F..%2Fetc/install".to_string(),
+        "/api/envs/..%2F..%2Ftmp/remove".to_string(),
+        "/api/envs/cgm%3Brm%20-rf%20%2F/install".to_string(),
+        "/api/envs/$(id)/install".to_string(),
+        "/api/envs/unknown_group/install".to_string(),
+        format!("/api/envs/{}/install", big_ctrl.replace('\n', "%0A").replace('\x07', "%07")),
+        format!("/api/envs/mini/{}", big_ctrl.replace('\n', "%0A").replace('\x07', "%07")),
+        "/api/envs/ops/..%2F..%2Fetc/cancel".to_string(),
+        "/api/envs/ops/not-hex-id/cancel".to_string(),
+    ] {
+        let resp = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(&uri)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let code = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(code.is_client_error(), "uri={uri} status={code}");
+        let val: Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|e| panic!("expected JSON 4xx for {uri}: {e}"));
+        let err = val.get("error").and_then(Value::as_str).expect("error string");
+        assert!(err.len() <= 256, "oversize error for {uri}: len={}", err.len());
+        assert!(!err.chars().any(char::is_control), "control char in {err:?}");
+    }
+}
+
+#[tokio::test]
+async fn corrupt_and_empty_env_metadata_json_never_panics() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let tmp = crate::test_temp::TestTempDir::new("envs-corrupt-json");
+    let root = tmp.path().join("root");
+    let env_name = format!("{}-{}", lock_hash("a"), lock_hash("b"));
+    let gdir = root.join("envs").join("mini");
+    let env_dir = gdir.join(&env_name);
+    std::fs::create_dir_all(venv_python(&env_dir).parent().unwrap()).unwrap();
+    std::fs::create_dir_all(env_dir.join("project")).unwrap();
+    std::fs::write(venv_python(&env_dir), "").unwrap();
+    std::fs::write(gdir.join("current"), &env_name).unwrap();
+    std::fs::write(env_dir.join("project").join("uv.lock"), MINI_LOCK).unwrap();
+    // Corrupt and empty metadata files must degrade to null/fallback without panicking.
+    std::fs::write(env_dir.join("selftest.json"), b"{corrupt").unwrap();
+    std::fs::write(env_dir.join("size.json"), b"").unwrap();
+    std::fs::write(gdir.join("last_error.json"), b"not-json").unwrap();
+
+    let mgr = EnvsManager::new(Some(root.clone()), vec![mini()]);
+    let status = mgr.status(true);
+    let g = &status["groups"][0];
+    assert_eq!(g["id"], "mini");
+    assert!(g["selftest"].is_null());
+    assert!(g["size_bytes"].is_null());
+    assert!(g["last_error"].is_null());
+
+    // Corrupt and empty lines in an op log stream cleanly via GET /api/envs/ops/{op}/events.
+    let op_id = "0123456789abcdef";
+    let ops_dir = root.join("ops");
+    std::fs::create_dir_all(&ops_dir).unwrap();
+    std::fs::write(
+        ops_dir.join(format!("{op_id}.ndjson")),
+        b"\n{bad json\n{\"t\":\"done\",\"ok\":true}\n",
+    )
+    .unwrap();
+    let state = AppState::new(tmp.path().join("ui-nonexistent"), tmp.path().join("cache"))
+        .with_envs_manager(mgr);
+    let resp = crate::build_router(state)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri(format!("/api/envs/ops/{op_id}/events"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&body);
+    assert!(text.contains("\"t\":\"done\""), "{text}");
+}

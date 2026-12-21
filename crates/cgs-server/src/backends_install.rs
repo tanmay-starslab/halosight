@@ -15,7 +15,9 @@
 //! `{"t":"done","ok":bool,"code":int|null,"error":...}`. If the client disconnects, pip keeps
 //! running to completion (killing it mid-write could leave the venv half-installed).
 
-use crate::backends_api::{resolve_python_executable, run_probe_uncached};
+use crate::backends_api::{
+    is_known_backend_id, resolve_python_executable, run_probe_uncached, BackendPackageStatus,
+};
 use crate::AppState;
 use axum::{
     body::Body,
@@ -46,8 +48,12 @@ pub struct InstallRequest {
 fn is_valid_requirement(token: &str) -> bool {
     if let Some(rest) = token.strip_prefix("git+https://") {
         let host = rest.split('/').next().unwrap_or("");
+        let path_ok = rest
+            .strip_prefix(host)
+            .and_then(|s| s.strip_prefix('/'))
+            .is_some_and(|p| p.contains('/') && p.split('/').all(|seg| !seg.is_empty()));
         return ALLOWED_GIT_HOSTS.contains(&host)
-            && rest.len() > host.len() + 1
+            && path_ok
             && !rest.contains("..")
             && rest
                 .chars()
@@ -73,6 +79,42 @@ pub fn pip_requirements(install_cmd: &str) -> Result<Vec<String>, String> {
         return Err(format!("Refusing requirement {bad:?}"));
     }
     Ok(tokens)
+}
+
+fn format_binary_install_error(pkg: &BackendPackageStatus) -> String {
+    let cmd = pkg.install_cmd.trim();
+    if cmd.is_empty() {
+        format!("{} is a binary and cannot be installed with pip.", pkg.name)
+    } else if cmd.to_ascii_lowercase().starts_with("no ") {
+        format!(
+            "{} is a binary and cannot be installed with pip. {cmd}",
+            pkg.name
+        )
+    } else {
+        format!(
+            "{} is a binary and cannot be installed with pip; install it with: {cmd}",
+            pkg.name
+        )
+    }
+}
+
+fn format_non_pip_install_error(pkg: &BackendPackageStatus, err: &str) -> String {
+    let cmd = pkg.install_cmd.trim();
+    if cmd.is_empty() {
+        format!(
+            "{} cannot be installed with pip (no install command in catalog).",
+            pkg.name
+        )
+    } else if cmd.to_ascii_lowercase().starts_with("no ") {
+        format!("{} cannot be installed with pip. {cmd}", pkg.name)
+    } else if !cmd.starts_with("pip install ") {
+        format!(
+            "{} cannot be installed with pip; install it with: {cmd}",
+            pkg.name
+        )
+    } else {
+        err.to_string()
+    }
 }
 
 fn json_error(status: StatusCode, msg: impl Into<String>) -> Response {
@@ -122,8 +164,12 @@ pub async fn run_pip<F: FnMut(String)>(
     {
         let tx = tx.clone();
         tokio::spawn(async move {
-            let mut lines = BufReader::new(pipe).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
+            // Bytes, not `lines()`: one non-UTF-8 line would end the reader and SIGPIPE pip.
+            let mut lines = BufReader::new(pipe).split(b'\n');
+            while let Ok(Some(raw)) = lines.next_segment().await {
+                let line = String::from_utf8_lossy(&raw)
+                    .trim_end_matches('\r')
+                    .to_string();
                 if tx.send(line).is_err() {
                     break;
                 }
@@ -189,6 +235,27 @@ pub async fn backends_install_handler(
         return resp;
     }
     let id = req.id.trim().to_ascii_lowercase();
+    if req.id.chars().any(char::is_control) {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "Unknown backend {:?}",
+                crate::api_helpers::truncate_error_value(&req.id, 64)
+            ),
+        );
+    }
+    if id.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Missing backend 'id'.");
+    }
+    if !is_known_backend_id(&req.id) {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "Unknown backend {:?}",
+                crate::api_helpers::truncate_error_value(&req.id, 64)
+            ),
+        );
+    }
     let Ok(lock) = state.backends.install_lock.clone().try_lock_owned() else {
         return json_error(StatusCode::CONFLICT, "Another install is running.");
     };
@@ -215,10 +282,7 @@ pub async fn backends_install_handler(
         );
     };
     if pkg.kind == "binary" {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            format!("{} is a binary; install it with: {}", pkg.name, pkg.install_cmd),
-        );
+        return json_error(StatusCode::BAD_REQUEST, format_binary_install_error(pkg));
     }
     if let Some(group) = pkg.env_group.as_deref() {
         // Runs use the locked group env, so a pip install elsewhere would change nothing.
@@ -230,16 +294,21 @@ pub async fn backends_install_handler(
             ),
         );
     }
+    let requirements = match pip_requirements(&pkg.install_cmd) {
+        Ok(r) => r,
+        Err(err) => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                format_non_pip_install_error(pkg, &err),
+            );
+        }
+    };
     if let Some(warn) = status.probe_warning.as_deref() {
         return json_error(
             StatusCode::CONFLICT,
             format!("Cannot install into this Python environment: {warn}"),
         );
     }
-    let requirements = match pip_requirements(&pkg.install_cmd) {
-        Ok(r) => r,
-        Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
-    };
     let python = resolve_python_executable();
     let cmd = pip_command(&python, &requirements);
 
@@ -310,6 +379,9 @@ mod tests {
             "pip install ../local",
             "pip install git+https://evil.example/x.git",
             "pip install git+https://github.com/../x",
+            "pip install git+https://github.com//",
+            "pip install git+https://github.com/only-one-segment",
+            "pip install git+https://github.com/a//b",
             "pip install git+ssh://github.com/a/b.git",
             "pip install https://github.com/a/b.zip",
             "pip install $(id)",
@@ -474,5 +546,138 @@ mod tests {
         assert!(body.contains("3.9.6"), "{body}");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn invalid_ids_and_non_pip_or_binary_errors_are_honest_4xx_json() {
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::TestTempDir::new("cgs-install-honest-errors");
+        let state = AppState::new(tmp.path().join("ui-nonexistent"), tmp.path().join("cache"))
+            .with_terminal_enabled(true);
+
+        // Seed a probe response with a Python 3.9 warning and a poisoned pip install_cmd
+        // to verify ID validation short-circuits before probe and error messages stay honest.
+        let mut status = crate::backends_api::fallback_status_for_test("python3", None);
+        status.probe_warning = Some("Host Python fallback (python3) is 3.9.6.".to_string());
+        if let Some(pkg) = status.packages.iter_mut().find(|p| p.id == "pyneb") {
+            pkg.install_cmd = "pip install pyneb; id".to_string();
+        }
+        {
+            let mut guard = state.backends.probe_cache.write().unwrap();
+            guard.entry = Some(crate::backends_api::BackendsProbeCacheEntry {
+                captured_at: std::time::Instant::now(),
+                env_gen: state.envs.generation(),
+                envs_snapshot: state.envs.installed_envs(),
+                response: status,
+            });
+        }
+
+        let app = crate::build_router(state.clone());
+        let call = |id: &str| {
+            let body = serde_json::json!({ "id": id }).to_string();
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/api/backends/install")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body))
+                .unwrap();
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.unwrap();
+                let code = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (code, val["error"].as_str().unwrap().to_string())
+            }
+        };
+
+        // Empty / whitespace id -> 400
+        let (code, err) = call("").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+        let (code, err) = call("   ").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+
+        // Traversal / shell-injection / control-char / unknown ids -> 404 (even if probe fails)
+        for bad in [
+            "../etc/passwd",
+            "yt; rm -rf /",
+            "$(id)",
+            "`whoami`",
+            "yt\n",
+            "yt\0",
+            "nonexistent_pkg",
+        ] {
+            let (code, err) = call(bad).await;
+            assert_eq!(code, StatusCode::NOT_FOUND, "id={bad:?} err={err}");
+            assert!(!err.chars().any(char::is_control), "control char in {err:?}");
+        }
+
+        // Combined slug not present in package catalog -> 404
+        let (code, err) = call("yt-workbench").await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{err}");
+
+        // Mamba binary -> 400 honest binary message
+        let (code, err) = call("cloudy").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+        assert!(err.contains("binary") && err.contains("cannot be installed with pip"), "{err}");
+        assert!(err.contains("mamba install -c conda-forge cloudy"), "{err}");
+
+        // Source-only binaries -> no awkward "install it with: No pip package:"
+        for id in ["vpfit", "rascas", "thor"] {
+            let (code, err) = call(id).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{id}: {err}");
+            assert!(err.contains("binary") && err.contains("cannot be installed with pip"), "{err}");
+            assert!(!err.contains("install it with: No "), "{id}: {err}");
+        }
+
+        // Non-pip Python packages -> honest 400 even with Python 3.9 probe_warning
+        for id in ["smart", "athena"] {
+            let (code, err) = call(id).await;
+            assert_eq!(code, StatusCode::BAD_REQUEST, "{id}: {err}");
+            assert!(err.contains("cannot be installed with pip"), "{id}: {err}");
+            assert!(!err.contains("Not a pip install:"), "{id}: {err}");
+            assert!(!err.contains("is a binary"), "{id}: {err}");
+        }
+
+        // Poisoned requirement token in catalog -> 400 refused
+        let (code, err) = call("pyneb").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+        assert!(err.contains("Refusing requirement"), "{err}");
+
+        // Confirm unknown/injection IDs also bypass probe error / lock completely
+        let unseeded = AppState::new(tmp.path().join("ui-none"), tmp.path().join("cache-empty"))
+            .with_terminal_enabled(true);
+        let _held = unseeded.backends.install_lock.clone().lock_owned().await;
+        let resp = crate::build_router(unseeded)
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/install")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(r#"{"id":"../etc/passwd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_pip_handles_non_utf8_output_lossily() {
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.args(["-c", r"printf 'caf\351\n'; printf 'ok\n'"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0);
+        let mut lines = Vec::new();
+        let code = run_pip(cmd, Duration::from_secs(10), |l| lines.push(l))
+            .await
+            .unwrap();
+        assert_eq!(code, Some(0));
+        assert!(lines.iter().any(|l| l.contains("caf\u{FFFD}")), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "ok"), "{lines:?}");
     }
 }
