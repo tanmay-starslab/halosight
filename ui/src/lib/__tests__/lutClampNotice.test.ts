@@ -168,4 +168,163 @@ describe('lutClampNotice', () => {
     assert.equal(notice.visible, true);
     assert.equal(notice.badgeLabel, 'Compound LUT z-clamped');
   });
+
+  it('ignores NaN, Infinity, -Infinity, negative, and non-numeric fractions in formatLutOutOfRangeAxes', () => {
+    assert.deepEqual(formatLutOutOfRangeAxes(undefined), []);
+    assert.deepEqual(formatLutOutOfRangeAxes(null), []);
+    assert.deepEqual(formatLutOutOfRangeAxes('bad' as unknown as null), []);
+    assert.deepEqual(formatLutOutOfRangeAxes([] as unknown as null), []);
+
+    assert.deepEqual(
+      formatLutOutOfRangeAxes({
+        z_clamped: 'false' as unknown as boolean,
+        frac_path_z: Infinity,
+        frac_path_nh_low: NaN,
+        frac_path_nh_high: -0.2,
+        frac_path_t_low: -Infinity,
+        frac_path_t_high: '0.5' as unknown as number,
+        frac_path_z_met_low: 1.4,
+        frac_path_z_met_high: 0,
+        frac_path_any: NaN,
+      }),
+      ['Z low 100%'],
+    );
+
+    assert.deepEqual(
+      formatLutOutOfRangeAxes({
+        z_clamped: true,
+        frac_path_z: -0.1,
+        frac_path_nh_low: 0,
+        frac_path_nh_high: 0,
+        frac_path_t_low: 0,
+        frac_path_t_high: 0,
+        frac_path_z_met_low: 0,
+        frac_path_z_met_high: 0,
+        frac_path_any: 0,
+      }),
+      ['z edge clamped'],
+    );
+  });
+
+  it('handles NaN/Infinity/negative/overshoot fractions and malformed inputs in buildLutClampNotice', () => {
+    // Infinity path fraction must not fabricate a 100% warning notice.
+    const infCap = makeCapsule({
+      lut_clamped_fraction: 0,
+      lut_out_of_range: {
+        z_clamped: false,
+        frac_path_z: 0,
+        frac_path_nh_low: 0,
+        frac_path_nh_high: 0,
+        frac_path_t_low: 0,
+        frac_path_t_high: 0,
+        frac_path_z_met_low: 0,
+        frac_path_z_met_high: 0,
+        frac_path_any: Infinity,
+      },
+    });
+    assert.equal(buildLutClampNotice(infCap, []).visible, false);
+
+    // Negative/NaN path fraction falls back cleanly to valid cell fraction.
+    const negPathCap = makeCapsule({
+      lut_clamped_fraction: 0.2,
+      lut_out_of_range: {
+        z_clamped: false,
+        frac_path_z: 0,
+        frac_path_nh_low: 0,
+        frac_path_nh_high: 0,
+        frac_path_t_low: 0,
+        frac_path_t_high: 0,
+        frac_path_z_met_low: 0,
+        frac_path_z_met_high: 0,
+        frac_path_any: -0.5,
+      },
+    });
+    const negNotice = buildLutClampNotice(negPathCap, []);
+    assert.equal(negNotice.visible, true);
+    assert.equal(negNotice.severity, 'info');
+    assert.equal(negNotice.badgeLabel, 'LUT clamped 20%');
+    assert.ok(negNotice.tooltipLines.includes('Clamped cells: 20.0%'));
+
+    // Finite overshoot > 1 clamps cleanly to 100%.
+    const overCap = makeCapsule({
+      cloudy_table: '',
+      lut_clamped_fraction: 1.5,
+      lut_out_of_range: {
+        z_clamped: false,
+        frac_path_z: 0,
+        frac_path_nh_low: 0,
+        frac_path_nh_high: 0,
+        frac_path_t_low: 0,
+        frac_path_t_high: 0,
+        frac_path_z_met_low: 0,
+        frac_path_z_met_high: 0,
+        frac_path_any: 2.3,
+      },
+    });
+    const overNotice = buildLutClampNotice(overCap, []);
+    assert.equal(overNotice.visible, true);
+    assert.equal(overNotice.severity, 'warning');
+    assert.equal(overNotice.badgeLabel, 'LUT clamped 100%');
+    assert.ok(overNotice.tooltipLines.includes('Path-weighted clamped: 100.0% (cells: 100.0%)'));
+    assert.ok(!overNotice.tooltipLines.some((l) => l.startsWith('Table:')));
+
+    // Null/non-object cap, anomalies, opts, and sparse anomaly elements must not throw.
+    assert.equal(
+      buildLutClampNotice(
+        'bad' as unknown as null,
+        null as unknown as SightlineAnomalyFlag[],
+        null as unknown as undefined,
+      ).visible,
+      false,
+    );
+    const sparseFlagNotice = buildLutClampNotice(
+      null,
+      [
+        null as unknown as SightlineAnomalyFlag,
+        undefined as unknown as SightlineAnomalyFlag,
+        { kind: 'LutBoundaryClamped', severity: 'critical', summary: '   ' },
+      ],
+    );
+    assert.equal(sparseFlagNotice.visible, true);
+    assert.equal(sparseFlagNotice.severity, 'warning');
+    assert.equal(sparseFlagNotice.badgeLabel, 'LUT clamped 0.0%');
+    assert.deepEqual(sparseFlagNotice.tooltipLines, []);
+  });
+
+  it('respects exact visibility and severity thresholds (0.05 and 0.25)', () => {
+    assert.equal(buildLutClampNotice(makeCapsule({ lut_clamped_fraction: 0.05 }), []).visible, false);
+    const at25 = buildLutClampNotice(makeCapsule({ lut_clamped_fraction: 0.25 }), []);
+    assert.equal(at25.visible, true);
+    assert.equal(at25.severity, 'info');
+    const above25 = buildLutClampNotice(makeCapsule({ lut_clamped_fraction: 0.26 }), []);
+    assert.equal(above25.visible, true);
+    assert.equal(above25.severity, 'warning');
+  });
+
+  it('filters malformed provenance and anomaly entries in parseCompoundRayDiagnostics', () => {
+    assert.deepEqual(parseCompoundRayDiagnostics([]), {
+      provenanceCapsule: null,
+      anomalies: [],
+    });
+    assert.deepEqual(parseCompoundRayDiagnostics(new Date()), {
+      provenanceCapsule: null,
+      anomalies: [],
+    });
+    assert.equal(parseCompoundRayDiagnostics({ provenance: new Map(), anomalies: [] }).provenanceCapsule, null);
+    const parsed = parseCompoundRayDiagnostics({
+      provenance: [],
+      anomalies: [
+        null,
+        undefined,
+        'oops',
+        [],
+        {},
+        { kind: '' },
+        { kind: 'LutBoundaryClamped', severity: 'warning', summary: 'clamped' },
+      ],
+    });
+    assert.equal(parsed.provenanceCapsule, null);
+    assert.equal(parsed.anomalies.length, 1);
+    assert.equal(parsed.anomalies[0]?.kind, 'LutBoundaryClamped');
+  });
 });
