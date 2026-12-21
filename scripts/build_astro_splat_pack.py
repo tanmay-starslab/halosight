@@ -41,6 +41,7 @@ import io
 import json
 import math
 import struct
+import sys
 import zlib
 from pathlib import Path
 from typing import BinaryIO, Sequence
@@ -476,9 +477,15 @@ def splats_from_particles(
     else:
         vels = None
 
+    if not math.isfinite(float(min_scale_kpc)) or float(min_scale_kpc) <= 0.0:
+        raise SplatFormatError("min_scale_kpc must be finite and strictly positive")
+    if not math.isfinite(float(max_anisotropy)) or float(max_anisotropy) < 1.0:
+        raise SplatFormatError("max_anisotropy must be finite and >= 1.0")
+    if not math.isfinite(float(shear_v_scale_kms)) or float(shear_v_scale_kms) <= 0.0:
+        raise SplatFormatError("shear_v_scale_kms must be finite and strictly positive")
     min_s = max(float(min_scale_kpc), MIN_SCALE_KPC)
-    ratio_max = max(float(max_anisotropy), 1.0)
-    v_scale = max(float(shear_v_scale_kms), 1.0e-6)
+    ratio_max = float(max_anisotropy)
+    v_scale = float(shear_v_scale_kms)
     h_factor = float(hsml_to_sigma)
     if not math.isfinite(h_factor) or h_factor <= 0.0:
         raise SplatFormatError("hsml_to_sigma must be finite and strictly positive")
@@ -506,6 +513,10 @@ def splats_from_particles(
                 scale_kpc = (s0, s0, s0)
                 quat = (0.0, 0.0, 0.0, 1.0)
 
+        try:
+            phase_val = SplatPhase(int(phase_ints[i]))
+        except ValueError as exc:
+            raise SplatFormatError(f"Invalid SplatPhase discriminant: {phase_ints[i]}") from exc
         splat = AstroGaussianSplat(
             position_kpc=(float(pos[i, 0]), float(pos[i, 1]), float(pos[i, 2])),
             scale_kpc=scale_kpc,
@@ -514,7 +525,7 @@ def splats_from_particles(
             temperature_k=float(temps[i]),
             metallicity_zsun=float(metals[i]),
             opacity_kappa=float(kappas[i]),
-            phase=SplatPhase(int(phase_ints[i])),
+            phase=phase_val,
         )
         splat.validate()
         splats.append(splat)
@@ -545,6 +556,12 @@ def splats_from_cube(
     dens = np.asarray(density_cube, dtype=np.float64)
     if dens.ndim != 3:
         raise SplatFormatError(f"density_cube must be 3D, got shape {dens.shape}")
+    if not np.all(np.isfinite(dens)):
+        raise SplatFormatError("density_cube must contain only finite values")
+    if not math.isfinite(float(density_threshold)):
+        raise SplatFormatError("density_threshold must be finite")
+    if isinstance(box_size_kpc, bool):
+        raise SplatFormatError("box_size_kpc must be a float or 3-tuple")
     nx, ny, nz = dens.shape
     if nx == 0 or ny == 0 or nz == 0:
         return []
@@ -582,11 +599,20 @@ def splats_from_cube(
         if len(origin_kpc) != 3:
             raise SplatFormatError("origin_kpc must have length 3")
         orig = (float(origin_kpc[0]), float(origin_kpc[1]), float(origin_kpc[2]))
+        if not all(math.isfinite(o) for o in orig):
+            raise SplatFormatError("origin_kpc components must be finite")
 
     dx, dy, dz = box[0] / nx, box[1] / ny, box[2] / nz
     voxel_vol = dx * dy * dz
     if not math.isfinite(voxel_sigma_factor) or voxel_sigma_factor <= 0.0:
         raise SplatFormatError("voxel_sigma_factor must be finite and positive")
+    kappa = float(opacity_kappa)
+    if not math.isfinite(kappa) or kappa < 0.0:
+        raise SplatFormatError("opacity_kappa must be finite and non-negative")
+    try:
+        ph = SplatPhase(phase)
+    except ValueError as exc:
+        raise SplatFormatError(f"invalid SplatPhase: {phase}") from exc
     scale = (
         max(dx * voxel_sigma_factor, MIN_SCALE_KPC),
         max(dy * voxel_sigma_factor, MIN_SCALE_KPC),
@@ -605,8 +631,6 @@ def splats_from_cube(
     weights = vals if density_is_mass else (vals * voxel_vol)
     t_vals = temps[ix, iy, iz]
     z_vals = metals[ix, iy, iz]
-    ph = SplatPhase(phase)
-    kappa = float(opacity_kappa)
 
     splats: list[AstroGaussianSplat] = []
     for k in range(ix.size):
@@ -1044,6 +1068,9 @@ def build_demo_halo_splats(
     *, n_gas: int = 256, n_filaments: int = 64, n_dust: int = 32, seed: int = 42
 ) -> list[AstroGaussianSplat]:
     """Generate a deterministic synthetic multi-phase CGM halo for testing/demos."""
+    for name, val in (("n_gas", n_gas), ("n_filaments", n_filaments), ("n_dust", n_dust)):
+        if isinstance(val, bool) or val < 0:
+            raise SplatFormatError(f"{name} must be a non-negative integer, got {val!r}")
     rng = np.random.default_rng(seed)
 
     # 1. Warm-hot CGM + cool disk gas
@@ -1118,6 +1145,10 @@ def build_demo_halo_splats(
 
 def _cmd_particles(args: argparse.Namespace) -> int:
     with np.load(args.input, allow_pickle=False) as data:
+        required = ("positions_kpc", "smoothing_h_kpc", "masses_msun", "temps_k", "metallicities_zsun")
+        missing = [k for k in required if k not in data]
+        if missing:
+            raise SplatFormatError(f"particle .npz missing required arrays: {missing}")
         splats = splats_from_particles(
             positions_kpc=data["positions_kpc"],
             smoothing_h_kpc=data["smoothing_h_kpc"],
@@ -1138,17 +1169,23 @@ def _cmd_particles(args: argparse.Namespace) -> int:
         "bytes": Path(args.output).stat().st_size,
         "header": header.to_dict(),
     }
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2, allow_nan=False))
     return 0
 
 
 def _cmd_cube(args: argparse.Namespace) -> int:
     with np.load(args.input, allow_pickle=False) as data:
+        if "density_cube" not in data:
+            raise SplatFormatError("cube .npz missing required array 'density_cube'")
         density = data["density_cube"]
         temps = data["temp_cube"] if "temp_cube" in data else args.default_temp_k
         metals = (
             data["metallicity_cube"] if "metallicity_cube" in data else args.default_metallicity
         )
+    if not math.isfinite(args.default_temp_k) or args.default_temp_k < 0.0:
+        raise SplatFormatError("default_temp_k must be finite and non-negative")
+    if not math.isfinite(args.default_metallicity) or args.default_metallicity < 0.0:
+        raise SplatFormatError("default_metallicity must be finite and non-negative")
     splats = splats_from_cube(
         density,
         temps,
@@ -1165,7 +1202,7 @@ def _cmd_cube(args: argparse.Namespace) -> int:
         "bytes": Path(args.output).stat().st_size,
         "header": header.to_dict(),
     }
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2, allow_nan=False))
     return 0
 
 
@@ -1180,7 +1217,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
         "bytes": Path(args.output).stat().st_size,
         "header": header.to_dict(),
     }
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2, allow_nan=False))
     return 0
 
 
@@ -1204,7 +1241,7 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "prefix_10pct_count": len(pref_splats),
         "prefix_10pct_mass_fraction": prefix_mass_fraction,
     }
-    print(json.dumps(summary, indent=2))
+    print(json.dumps(summary, indent=2, allow_nan=False))
     if not monotone:
         return 2
     return 0
@@ -1253,7 +1290,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (SplatPackError, OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -314,6 +314,10 @@ class PackVerifyReport:
 
 def validate_key_parts(object_id: str, level: int = 0, field: str = "density") -> tuple[str, int, str]:
     """Validate and return canonical ``(object_id, level, field)`` tuple."""
+    if not isinstance(object_id, str) or not isinstance(field, str):
+        raise ValueError("object_id and field must be strings")
+    if isinstance(level, bool) or not isinstance(level, int):
+        raise ValueError(f"level must be an integer, got {level!r}")
     obj = object_id.strip()
     fld = field.strip()
     if not obj or not fld:
@@ -1154,6 +1158,8 @@ def generate_synthetic_halo_cube(
     seed: int = 42,
 ) -> np.ndarray:
     """Generate a deterministic, realistic sparse radial halo u8/RGBA volume cube."""
+    if isinstance(dim, bool) or dim <= 0:
+        raise ValueError(f"synthetic cube dim must be positive, got {dim}")
     rng = np.random.default_rng(seed)
     axis = np.linspace(-1.0, 1.0, dim, dtype=np.float32)
     zz, yy, xx = np.meshgrid(axis, axis, axis, indexing="ij")
@@ -1236,6 +1242,8 @@ def _parse_raw_shape(spec: str | None) -> tuple[int, ...] | None:
     parts = [int(x.strip()) for x in spec.split(",") if x.strip()]
     if len(parts) not in (3, 4) or any(p <= 0 for p in parts):
         raise ValueError(f"invalid --raw-shape {spec!r}; expected D,H,W or D,H,W,C")
+    if len(parts) == 4 and parts[3] not in (2, 3, 4):
+        raise ValueError(f"invalid --raw-shape {spec!r}; 4D channel count must be 2, 3, or 4")
     return tuple(parts)
 
 
@@ -1343,6 +1351,8 @@ def _collect_inputs(args: argparse.Namespace) -> list[VolumeItem]:
         if not isinstance(entries, list):
             raise ValueError("manifest JSON must be a list of object entries")
         for entry in entries:
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not entry["path"].strip():
+                raise ValueError("each manifest entry must be an object with a non-empty string 'path'")
             p = Path(entry["path"])
             if not p.is_absolute():
                 p = manifest_path.parent / p
@@ -1403,6 +1413,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.verify:
+        if args.lookup_iters <= 0:
+            parser.error("--lookup-iters must be >= 1")
         try:
             report = verify_pack(args.verify, lookup_iterations=args.lookup_iters)
         except (PackFormatError, OSError, ValueError) as exc:
@@ -1419,21 +1431,39 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not args.output:
         parser.error("--output is required when building a pack (or pass --verify PACK_PATH)")
+    if args.synthetic < 0:
+        parser.error("--synthetic must be >= 0")
+    if args.synthetic_dim <= 0:
+        parser.error("--synthetic-dim must be >= 1")
+    if not (1 <= args.target_dim <= 0xFFFF):
+        parser.error("--target-dim must be in [1, 65535]")
+    if not (0 <= args.level <= 9):
+        parser.error("--level must be in [0, 9]")
+    if not (0 <= args.lod_level <= 0xFFFF):
+        parser.error("--lod-level must be in [0, 65535]")
 
-    items = _collect_inputs(args)
+    try:
+        items = _collect_inputs(args)
+    except (PackFormatError, OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        print(f"CGSPACK1 build FAILED: {exc}", file=sys.stderr)
+        return 2
     if not items:
         parser.error("no input volumes provided (use --input, --manifest, or --synthetic N)")
 
-    report = build_pack(
-        items,
-        args.output,
-        target_dim=args.target_dim,
-        codec=args.codec,
-        compression_level=args.level,
-    )
-    payload = report.to_dict()
-    if args.json_report:
-        Path(args.json_report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    try:
+        report = build_pack(
+            items,
+            args.output,
+            target_dim=args.target_dim,
+            codec=args.codec,
+            compression_level=args.level,
+        )
+        payload = report.to_dict()
+        if args.json_report:
+            Path(args.json_report).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    except (PackFormatError, OSError, ValueError) as exc:
+        print(f"CGSPACK1 build FAILED: {exc}", file=sys.stderr)
+        return 2
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
