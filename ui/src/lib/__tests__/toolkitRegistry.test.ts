@@ -11,7 +11,14 @@ import {
   type BroadcastChannelLike,
   type WorkspaceSyncPayload,
 } from '../../state/workspaceRouter';
-import { normalizeToolkitId as normalizeKnownToolkitId } from '../toolkitIds';
+import {
+  BUILTIN_TOOLKIT_IDS,
+  TOOLKIT_ID_ALIASES,
+  hasControlChars,
+  normalizeToolkitId as normalizeKnownToolkitId,
+  registerKnownToolkitId,
+  unregisterKnownToolkitId,
+} from '../toolkitIds';
 import {
   EXTENDED_TOOLKIT_SPECS,
   FLAGSHIP_TOOLKIT_SPECS,
@@ -497,5 +504,115 @@ describe('?toolkit=<id> pop-out routing and BroadcastChannel sync', () => {
     assert.equal(sanitizeDownloadBasename('../../etc/passwd'), 'passwd');
     assert.equal(sanitizeDownloadBasename('..\\..\\evil\nname.py'), 'evilname.py');
     assert.equal(sanitizeDownloadBasename('   '), 'toolkit_deck.txt');
+
+    // Extended toolkit grizli must also JSON-escape hostile objectName values
+    const grizliSpec = getToolkitById('grizli');
+    assert.ok(grizliSpec);
+    const grizliDeck = generateCanonicalDeckPreview(grizliSpec, hostileCtx);
+    assert.ok(!grizliDeck.includes('\r'));
+    assert.ok(!grizliDeck.includes('MultiBeam("NGC"'));
+    assert.ok(grizliDeck.includes('multifit.MultiBeam("'));
+
+    // Malformed spec/ctx inputs must never throw
+    assert.equal(generateCanonicalDeckPreview(null as unknown as ExternalToolkitSpec), '');
+    assert.equal(
+      generateCanonicalDeckPreview(grizliSpec, null as unknown as Record<string, never>).includes(
+        grizliSpec.canonicalDeckFilename,
+      ),
+      true,
+    );
+  });
+
+  it('guards toolkitIds and toolkitRegistry against prototype pollution, malformed IDs, and non-strings', () => {
+    // All alias targets must point to known built-in toolkit IDs
+    const builtinSet = new Set(BUILTIN_TOOLKIT_IDS);
+    for (const [alias, target] of Object.entries(TOOLKIT_ID_ALIASES)) {
+      assert.ok(builtinSet.has(target), `Alias "${alias}" points to unknown target "${target}"`);
+    }
+
+    const pollutedKey = 'r8_proto_alias_probe';
+    (Object.prototype as Record<string, unknown>)[pollutedKey] = 'cloudy';
+    try {
+      assert.equal(normalizeKnownToolkitId(pollutedKey), null);
+      assert.equal(normalizeToolkitId(pollutedKey), null);
+      assert.equal(getToolkitById(pollutedKey), null);
+    } finally {
+      delete (Object.prototype as Record<string, unknown>)[pollutedKey];
+    }
+
+    const badIds: unknown[] = [
+      null,
+      undefined,
+      '',
+      '   ',
+      123,
+      {},
+      [],
+      true,
+      '__proto__',
+      'constructor',
+      'CONSTRUCTOR',
+      'prototype',
+      'toString',
+      'valueOf',
+      'hasOwnProperty',
+      'isPrototypeOf',
+      'toLocaleString',
+      'propertyIsEnumerable',
+      '../cloudy',
+      'cloudy!',
+      'cl!oudy',
+      'cloudy\n',
+      'cloudy\r\n',
+      'cloudy\x00',
+      'cloudy/extra',
+      'a'.repeat(129),
+    ];
+    for (const bad of badIds) {
+      assert.equal(normalizeKnownToolkitId(bad as string), null, `normalizeKnownToolkitId(${String(bad)})`);
+      assert.equal(normalizeToolkitId(bad as string), null, `normalizeToolkitId(${String(bad)})`);
+      assert.equal(getToolkitById(bad as string), null, `getToolkitById(${String(bad)})`);
+      registerKnownToolkitId(bad as string);
+      assert.equal(normalizeKnownToolkitId(bad as string), null);
+    }
+
+    // registerToolkitSpec rejects prototype keys, control chars, arrays, inherited id, and overlong IDs
+    for (const badId of ['__proto__', 'constructor', 'prototype', 'toString', 'bad\nid', 'a'.repeat(129)]) {
+      assert.throws(() =>
+        registerToolkitSpec({
+          ...FLAGSHIP_TOOLKIT_SPECS[0],
+          id: badId,
+        }),
+      );
+    }
+    const inherited = Object.create(FLAGSHIP_TOOLKIT_SPECS[0]) as ExternalToolkitSpec;
+    assert.throws(() => registerToolkitSpec(inherited), /Invalid toolkit spec/);
+    const arrSpec = Object.assign([], { id: 'arr-toolkit' }) as unknown as ExternalToolkitSpec;
+    assert.throws(() => registerToolkitSpec(arrSpec), /Invalid toolkit spec/);
+
+    // Non-string/control/prototype unregister calls are safe no-ops
+    assert.equal(hasControlChars('cloudy'), false);
+    assert.equal(hasControlChars('cloudy\n'), true);
+    assert.equal(hasControlChars('cloudy\x7f'), true);
+    unregisterKnownToolkitId(null as unknown as string);
+    unregisterKnownToolkitId('bad\nid');
+    unregisterKnownToolkitId('constructor');
+    assert.equal(unregisterToolkitSpec('constructor'), false);
+    assert.equal(unregisterToolkitSpec('cloudy\n'), false);
+
+    // Valid whitespace/case normalization still works for register/unregister
+    registerKnownToolkitId('  Custom-Alpha  ');
+    assert.equal(normalizeKnownToolkitId('  CUSTOM-ALPHA  '), 'custom-alpha');
+    unregisterKnownToolkitId('  custom-alpha  ');
+    assert.equal(normalizeKnownToolkitId('custom-alpha'), null);
+
+    // filterToolkitSpecs ignores array entries
+    assert.equal(
+      filterToolkitSpecs('', 'all', [
+        [] as unknown as ExternalToolkitSpec,
+        FLAGSHIP_TOOLKIT_SPECS[0],
+      ]).length,
+      1,
+    );
   });
 });
