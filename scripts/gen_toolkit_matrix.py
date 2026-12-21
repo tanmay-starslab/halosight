@@ -18,6 +18,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import urllib.error
@@ -49,6 +50,7 @@ _SENSITIVE_QUERY_KEYS = frozenset(
     }
 )
 _SECRET_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)[^\s\"']+|(\bhf_[A-Za-z0-9]{8,})")
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s\"'<>]+")
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -56,7 +58,8 @@ def _reject_json_constant(token: str) -> Any:
 
 
 def _redact_secrets(text: str) -> str:
-    return _SECRET_TOKEN_RE.sub(lambda m: f"{m.group(1)}***" if m.group(1) else "hf_***", text)
+    redacted = _URL_IN_TEXT_RE.sub(lambda m: _redact_url(m.group(0)), text)
+    return _SECRET_TOKEN_RE.sub(lambda m: f"{m.group(1)}***" if m.group(1) else "hf_***", redacted)
 
 
 def _redact_url(url: str) -> str:
@@ -88,6 +91,8 @@ def _redact_url(url: str) -> str:
 def _validate_http_url(url: str, *, allow_query_or_fragment: bool = True) -> str:
     if not isinstance(url, str) or not url:
         raise ValueError("URL must be a non-empty string")
+    if "\\" in url:
+        raise ValueError("URL must not contain backslashes")
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch.isspace() for ch in url):
         raise ValueError("URL must not contain whitespace or control characters")
     parts = urllib.parse.urlsplit(url)
@@ -104,9 +109,39 @@ def _validate_http_url(url: str, *, allow_query_or_fragment: bool = True) -> str
     return url
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that re-validates every redirect target with _validate_http_url."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        try:
+            _validate_http_url(newurl)
+        except ValueError:
+            fp.close()
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 def _atomic_write_text(path: Path, text: str) -> None:
     if path.is_symlink():
         raise ValueError(f"Refusing to write through symlink: {path}")
+    target_mode = _target_file_mode(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: str | None = None
     try:
@@ -122,6 +157,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, path)
         tmp_path = None
     finally:
@@ -209,8 +245,9 @@ def fetch(url: str, body: dict | None = None, timeout: int = 300):
     data = json.dumps(body, allow_nan=False).encode("utf-8") if body is not None else None
     req = urllib.request.Request(safe_url, data=data, method="POST" if body is not None else "GET",
                                  headers={"content-type": "application/json"})
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as f:  # nosec B310 - scheme validated by _validate_http_url
+        with opener.open(req, timeout=timeout) as f:
             raw = f.read()
             try:
                 return f.status, json.loads(raw, parse_constant=_reject_json_constant)
@@ -300,6 +337,10 @@ def main(argv: list[str] | None = None) -> int:
                 if meas_out is not None
                 else None
             )
+            if SNAP.is_symlink():
+                raise ValueError(f"Refusing to write through symlink: {SNAP}")
+            if meas_text is not None and MEAS.is_symlink():
+                raise ValueError(f"Refusing to write through symlink: {MEAS}")
             _atomic_write_text(SNAP, snap_text)
             if meas_text is not None:
                 _atomic_write_text(MEAS, meas_text)

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import builtins
+import http.server
 import importlib.util
 import io
 import json
+import os
 import socket
+import stat
 import subprocess
 import sys
+import threading
 import urllib.error
 from pathlib import Path
 from typing import Any
@@ -59,6 +63,17 @@ def _leftover_tmp(directory: Path) -> list[str]:
     if not directory.exists():
         return []
     return sorted(p.name for p in directory.iterdir() if p.name.endswith(".tmp"))
+
+
+class _FakeOpener:
+    def __init__(self, *, return_value: Any = None, side_effect: Any = None) -> None:
+        self._return_value = return_value
+        self._side_effect = side_effect
+
+    def open(self, *_args: Any, **_kwargs: Any) -> Any:
+        if self._side_effect is not None:
+            raise self._side_effect
+        return self._return_value
 
 
 class _FakeResp:
@@ -129,6 +144,8 @@ def test_gen_toolkit_matrix_url_validation_and_secret_redaction(monkeypatch: pyt
         "http://127.0.0.1:8080/bad path",
         "http://127.0.0.1:8080/bad\nheader",
         "http://127.0.0.1:8080/bad\x00null",
+        r"https://example.org\@evil.com",
+        r"http://127.0.0.1:8080/a\b",
     ):
         with pytest.raises(ValueError):
             gtm.fetch(bad_url)
@@ -147,7 +164,9 @@ def test_gen_toolkit_matrix_url_validation_and_secret_redaction(monkeypatch: pyt
     assert "key456" not in redacted
     assert "ok=1" in redacted
 
-    with mock.patch.object(gtm.urllib.request, "urlopen", return_value=_FakeResp(b"{not-json")):
+    with mock.patch.object(
+        gtm.urllib.request, "build_opener", return_value=_FakeOpener(return_value=_FakeResp(b"{not-json"))
+    ):
         with pytest.raises(ValueError, match="Malformed JSON") as exc:
             gtm.fetch(secret_url)
     msg = str(exc.value)
@@ -155,11 +174,62 @@ def test_gen_toolkit_matrix_url_validation_and_secret_redaction(monkeypatch: pyt
     assert "tok123" not in msg
     assert "key456" not in msg
 
-    scrubbed = gtm._redact_secrets("Bearer my_secret_token_99 hf_1234567890abcdef")
+    scrubbed = gtm._redact_secrets(
+        "Bearer my_secret_token_99 hf_1234567890abcdef failed http://u:p@host/x?token=mysecret"
+    )
     assert "my_secret_token_99" not in scrubbed
     assert "hf_1234567890abcdef" not in scrubbed
+    assert "u:p" not in scrubbed
+    assert "mysecret" not in scrubbed
     assert "Bearer ***" in scrubbed
     assert "hf_***" in scrubbed
+
+
+def test_gen_toolkit_matrix_redirect_handler_blocks_ftp_and_backslash() -> None:
+    gtm = _load("gen_toolkit_matrix")
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/redir-ftp":
+                self.send_response(302)
+                self.send_header("Location", "ftp://127.0.0.1:1/secret")
+                self.end_headers()
+            elif self.path == "/redir-backslash":
+                self.send_response(302)
+                self.send_header("Location", r"https://example.org\@evil.com")
+                self.end_headers()
+            elif self.path == "/redir-ok":
+                self.send_response(302)
+                self.send_header("Location", "/ok")
+                self.end_headers()
+            elif self.path == "/ok":
+                body = b'{"ok": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *_args: Any) -> None:
+            return None
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(ValueError, match="Unsupported URL scheme"):
+            gtm.fetch(f"{base}/redir-ftp", timeout=5)
+        with pytest.raises(ValueError, match="backslash"):
+            gtm.fetch(f"{base}/redir-backslash", timeout=5)
+        assert gtm.fetch(f"{base}/redir-ok", timeout=5) == (200, {"ok": True})
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
 
 def test_gen_toolkit_matrix_fetch_timeout_nan_and_utf8(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,12 +244,14 @@ def test_gen_toolkit_matrix_fetch_timeout_nan_and_utf8(monkeypatch: pytest.Monke
         gtm.fetch("http://127.0.0.1:1/ok", body={"x": float("nan")})
 
     for raw in (b'{"v": NaN}', b'{"v": Infinity}', b'{"v": -Infinity}', b"\xff\xfe"):
-        with mock.patch.object(gtm.urllib.request, "urlopen", return_value=_FakeResp(raw)):
+        with mock.patch.object(
+            gtm.urllib.request, "build_opener", return_value=_FakeOpener(return_value=_FakeResp(raw))
+        ):
             with pytest.raises(ValueError, match="Malformed JSON"):
                 gtm.fetch("http://127.0.0.1:1/bad")
 
     err_nan = urllib.error.HTTPError("http://127.0.0.1:1/e", 500, "err", {}, io.BytesIO(b'{"x": NaN}'))
-    with mock.patch.object(gtm.urllib.request, "urlopen", side_effect=err_nan):
+    with mock.patch.object(gtm.urllib.request, "build_opener", return_value=_FakeOpener(side_effect=err_nan)):
         assert gtm.fetch("http://127.0.0.1:1/e") == (500, {})
 
 
@@ -238,8 +310,16 @@ def test_gen_toolkit_matrix_render_and_atomic_write_edge_cases(tmp_path: Path) -
     assert _leftover_tmp(tmp_path) == []
 
     dest = tmp_path / "sub" / "out.txt"
-    gtm._atomic_write_text(dest, "hello\n")
-    assert dest.read_text(encoding="utf-8") == "hello\n"
+    old_umask = os.umask(0o022)
+    try:
+        gtm._atomic_write_text(dest, "hello\n")
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o644
+        os.chmod(dest, 0o640)
+        gtm._atomic_write_text(dest, "world\n")
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_umask)
+    assert dest.read_text(encoding="utf-8") == "world\n"
     assert _leftover_tmp(dest.parent) == []
 
 
@@ -343,6 +423,30 @@ def test_gen_toolkit_matrix_main_hardening_and_no_clobber(
     assert snap_path.read_text(encoding="utf-8") == orig_snap
     assert meas_path.read_text(encoding="utf-8") == orig_meas
 
+    # Symlink on MEAS must fail BEFORE overwriting SNAP.
+    decoy_meas = tmp_path / "decoy_meas.json"
+    decoy_meas.write_text('{"keep": true}', encoding="utf-8")
+    sym_meas_path = tmp_path / "sym_meas.json"
+    sym_meas_path.symlink_to(decoy_meas)
+    monkeypatch.setattr(gtm, "MEAS", sym_meas_path)
+    with mock.patch.object(
+        gtm,
+        "fetch",
+        side_effect=[
+            (200, orig_snap_obj),
+            (200, {"version": "1.0.0"}),
+            (200, {"engine_used": "builtin"}),
+            (200, {"engine_used": "builtin"}),
+            (200, {"engine_used": "upstream_yt"}),
+            (200, {"engine_used": "upstream_yt"}),
+            (200, orig_snap_obj),
+        ],
+    ):
+        assert gtm.main(["--snapshot", "http://127.0.0.1:9999", "--measure"]) == 1
+    assert snap_path.read_text(encoding="utf-8") == orig_snap
+    assert decoy_meas.read_text(encoding="utf-8") == '{"keep": true}'
+    monkeypatch.setattr(gtm, "MEAS", meas_path)
+
     # NaN in SNAP on disk is rejected by --check.
     snap_path.write_text('{"toolkits": [], "x": NaN}', encoding="utf-8")
     assert gtm.main(["--check"]) == 1
@@ -425,9 +529,25 @@ def test_tng_catalog_bridge_atomic_demo_bundle_and_bh_helpers(tmp_path: Path) ->
     tcb = _load("tng_catalog_bridge")
 
     out_dir = tmp_path / "demo"
-    res = tcb.generate_demo_tng_bundle(str(out_dir))
-    assert len(res["files"]) == 6
-    assert _leftover_tmp(out_dir) == []
+    old_umask = os.umask(0o022)
+    try:
+        res = tcb.generate_demo_tng_bundle(str(out_dir))
+        assert len(res["files"]) == 6
+        assert _leftover_tmp(out_dir) == []
+        for fpath_str in res["files"]:
+            assert stat.S_IMODE(Path(fpath_str).stat().st_mode) == 0o644
+
+        # Overwriting an existing HDF5 file preserves its permissions.
+        perm_h5 = tmp_path / "perm.hdf5"
+        with tcb._atomic_hdf5_file(perm_h5) as f:
+            f.create_dataset("x", data=np.array([1], dtype=np.int64))
+        assert stat.S_IMODE(perm_h5.stat().st_mode) == 0o644
+        os.chmod(perm_h5, 0o640)
+        with tcb._atomic_hdf5_file(perm_h5) as f:
+            f.create_dataset("x", data=np.array([2], dtype=np.int64))
+        assert stat.S_IMODE(perm_h5.stat().st_mode) == 0o640
+    finally:
+        os.umask(old_umask)
 
     # Symlink target inside out_dir is refused cleanly.
     sym_dir = tmp_path / "sym_demo"
@@ -479,6 +599,14 @@ def test_tng_catalog_bridge_atomic_demo_bundle_and_bh_helpers(tmp_path: Path) ->
     assert len(events) == 496
     assert events[0]["redshift"] == 0.0  # 1/1e-320 overflows to inf -> _safe_float default 0.0
     assert events[0]["mass_out_msun"] == 0.0
+
+    # 2D dataset of shape (1, 600) is still capped at 500 events after flattening.
+    mrg_2d = tmp_path / "bh_mergers_2d.hdf5"
+    with h5py.File(mrg_2d, "w") as f:
+        f.create_dataset("time", data=np.full((1, 600), 0.5, dtype=np.float64))
+        f.create_dataset("mass_in", data=np.ones((1, 600), dtype=np.float64))
+        f.create_dataset("mass_out", data=np.ones((1, 600), dtype=np.float64))
+    assert len(tcb._read_optional_bh_mergers(str(mrg_2d))) == 500
 
 
 def test_tng_catalog_bridge_merger_tree_validation_and_cycles(tmp_path: Path) -> None:
@@ -733,20 +861,32 @@ def test_tng_spectra_bridge_validation_edges_and_cli_errors(tmp_path: Path) -> N
     # match_subhalo validates all numeric arguments (including direct Python API calls).
     bad_calls = [
         ((float("nan"), 0.0, 0.0), 1000.0, 100.0, 10, None, 100.0),
+        ((None, 0.0, 0.0), 1000.0, 100.0, 10, None, 100.0),
+        ((np.bool_(True), 0.0, 0.0), 1000.0, 100.0, 10, None, 100.0),
         ((0.0, 0.0), 1000.0, 100.0, 10, None, 100.0),
         ((0.0, 0.0, 0.0), float("inf"), 100.0, 10, None, 100.0),
         ((0.0, 0.0, 0.0), True, 100.0, 10, None, 100.0),
+        ((0.0, 0.0, 0.0), np.bool_(True), 100.0, 10, None, 100.0),
         ((0.0, 0.0, 0.0), 1000.0, float("nan"), 10, None, 100.0),
+        ((0.0, 0.0, 0.0), 1000.0, np.bool_(True), 10, None, 100.0),
         ((0.0, 0.0, 0.0), 1000.0, -1.0, 10, None, 100.0),
         ((0.0, 0.0, 0.0), 1000.0, 100.0, -1, None, 100.0),
         ((0.0, 0.0, 0.0), 1000.0, 100.0, True, None, 100.0),
+        ((0.0, 0.0, 0.0), 1000.0, 100.0, np.bool_(True), None, 100.0),
         ((0.0, 0.0, 0.0), 1000.0, 100.0, 10, float("nan"), 100.0),
+        ((0.0, 0.0, 0.0), 1000.0, 100.0, 10, np.bool_(True), 100.0),
         ((0.0, 0.0, 0.0), 1000.0, 100.0, 10, None, float("inf")),
+        ((0.0, 0.0, 0.0), 1000.0, 100.0, 10, None, np.bool_(True)),
         ((0.0, 0.0, 0.0), 1000.0, 100.0, 10, None, -10.0),
     ]
     for pos, box, max_b, lim, lh, ch in bad_calls:
         with pytest.raises(ValueError):
             tsb.match_subhalo(h5_path, pos, box, max_b, lim, lh, ch)  # type: ignore[arg-type]
+
+    # np.int64(1) is accepted for limit and extract_spectrum index.
+    matched_np = tsb.match_subhalo(h5_path, (10.0, 20.0, 0.0), 35000.0, 100.0, np.int64(1), None, 100.0)  # type: ignore[arg-type]
+    assert len(matched_np["matches"]) == 1
+    assert tsb.extract_spectrum(h5_path, np.int64(0))["ray_index"] == 0  # type: ignore[arg-type]
 
     # limit=0 returns all valid matches while NaN ray_pos is safely excluded.
     matched = tsb.match_subhalo(h5_path, (10.0, 20.0, 0.0), 35000.0, 100.0, 0, None, 100.0)
@@ -788,8 +928,8 @@ def test_tng_spectra_bridge_validation_edges_and_cli_errors(tmp_path: Path) -> N
     ext_neg1 = tsb.extract_spectrum(z_neg1, 0)
     assert ext_neg1["lines"]["MgII_2796"]["ew_rest_a"] is None
 
-    # extract_spectrum rejects bool / float / negative index.
-    for bad_idx in (True, False, 0.5):
+    # extract_spectrum rejects bool / np.bool_ / float / negative index.
+    for bad_idx in (True, False, np.bool_(True), 0.5):
         with pytest.raises(ValueError, match="integer"):
             tsb.extract_spectrum(h5_path, bad_idx)  # type: ignore[arg-type]
     with pytest.raises(IndexError):

@@ -580,6 +580,24 @@ _NONZERO_PERIODIC_SHIFTS = tuple(
 )
 
 
+def _require_finite_real(value: Any, name: str) -> float:
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, (int, float, np.integer, np.floating))
+    ):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    fval = float(value)
+    if not math.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return fval
+
+
+def _require_int(value: Any, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    return int(value)
+
+
 def match_subhalo(
     path: Path,
     pos_ckpc_h: tuple[float, float, float],
@@ -589,19 +607,29 @@ def match_subhalo(
     little_h: float | None,
     cutout_half_kpc: float,
 ) -> dict[str, Any]:
-    if len(pos_ckpc_h) != 3 or not all(
-        not isinstance(v, bool) and math.isfinite(float(v)) for v in pos_ckpc_h
+    if (
+        not isinstance(pos_ckpc_h, (tuple, list, np.ndarray))
+        or (isinstance(pos_ckpc_h, np.ndarray) and pos_ckpc_h.ndim != 1)
+        or len(pos_ckpc_h) != 3
     ):
         raise ValueError(f"Expected 3 finite coordinates x,y,z, got: {pos_ckpc_h!r}")
-    if box_size is not None and (isinstance(box_size, bool) or not math.isfinite(box_size)):
-        raise ValueError(f"box_size must be finite, got {box_size!r}")
-    if little_h is not None and (isinstance(little_h, bool) or not math.isfinite(little_h)):
-        raise ValueError(f"little_h must be finite, got {little_h!r}")
-    if isinstance(max_b_kpc, bool) or not math.isfinite(max_b_kpc) or max_b_kpc < 0.0:
+    pos_ckpc_h = (
+        _require_finite_real(pos_ckpc_h[0], "pos_ckpc_h[0]"),
+        _require_finite_real(pos_ckpc_h[1], "pos_ckpc_h[1]"),
+        _require_finite_real(pos_ckpc_h[2], "pos_ckpc_h[2]"),
+    )
+    if box_size is not None:
+        box_size = _require_finite_real(box_size, "box_size")
+    if little_h is not None:
+        little_h = _require_finite_real(little_h, "little_h")
+    max_b_kpc = _require_finite_real(max_b_kpc, "max_b_kpc")
+    if max_b_kpc < 0.0:
         raise ValueError(f"max_b_kpc must be a finite non-negative number, got {max_b_kpc!r}")
-    if isinstance(cutout_half_kpc, bool) or not math.isfinite(cutout_half_kpc) or cutout_half_kpc < 0.0:
+    cutout_half_kpc = _require_finite_real(cutout_half_kpc, "cutout_half_kpc")
+    if cutout_half_kpc < 0.0:
         raise ValueError(f"cutout_half_kpc must be a finite non-negative number, got {cutout_half_kpc!r}")
-    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+    limit = _require_int(limit, "limit")
+    if limit < 0:
         raise ValueError(f"limit must be a non-negative integer, got {limit!r}")
 
     with h5py.File(path, "r") as f:
@@ -865,8 +893,7 @@ def match_subhalo(
 
 
 def extract_spectrum(path: Path, index: int) -> dict[str, Any]:
-    if isinstance(index, bool) or not isinstance(index, int):
-        raise ValueError(f"ray index must be an integer, got {index!r}")
+    index = _require_int(index, "ray index")
     with h5py.File(path, "r") as f:
         kind = _detect_file_kind(f)
         sim_name = _attr_str(f.attrs, "simName", "")

@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 import tempfile
 import time
@@ -252,10 +253,20 @@ def _safe_group_get(grp: h5py.Group, key: str) -> Any | None:
         return None
 
 
+def _target_file_mode(path: Path) -> int:
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        umask = os.umask(0)
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 @contextmanager
 def _atomic_hdf5_file(final_path: Path) -> Iterator[h5py.File]:
     if final_path.is_symlink():
         raise ValueError(f"Refusing to write through symlink: {final_path}")
+    target_mode = _target_file_mode(final_path)
     final_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: str | None = None
     try:
@@ -268,6 +279,7 @@ def _atomic_hdf5_file(final_path: Path) -> Iterator[h5py.File]:
             tmp_path = fh.name
         with h5py.File(tmp_path, "w") as h5f:
             yield h5f
+        os.chmod(tmp_path, target_mode)
         os.replace(tmp_path, final_path)
         tmp_path = None
     finally:
@@ -966,8 +978,16 @@ def _read_optional_bh_details(bh_details_path: str | None) -> dict[int, tuple[fl
             kin_k = keys.get("bh_cumegyinjection_rm") or keys.get("cum_egy_kin") or keys.get("egy_kin")
             if snap_k and (therm_k or kin_k):
                 snaps = np.asarray(grp[snap_k][:], dtype=np.int64).ravel()
-                therms = np.asarray(grp[therm_k][:], dtype=np.float64).ravel() if therm_k else np.zeros_like(snaps, dtype=np.float64)
-                kins = np.asarray(grp[kin_k][:], dtype=np.float64).ravel() if kin_k else np.zeros_like(snaps, dtype=np.float64)
+                therms = (
+                    np.asarray(grp[therm_k][:], dtype=np.float64).ravel()
+                    if therm_k
+                    else np.zeros_like(snaps, dtype=np.float64)
+                )
+                kins = (
+                    np.asarray(grp[kin_k][:], dtype=np.float64).ravel()
+                    if kin_k
+                    else np.zeros_like(snaps, dtype=np.float64)
+                )
                 for s, et, ek in zip(snaps.tolist(), therms.tolist(), kins.tolist()):
                     out[int(s)] = (_safe_float(et), _safe_float(ek))
     except Exception:
@@ -994,9 +1014,13 @@ def _read_optional_bh_mergers(bh_mergers_path: str | None) -> list[dict[str, Any
             m_in_k = keys.get("mass_in")
             m_out_k = keys.get("mass_out")
             if time_k and m_in_k and m_out_k:
-                times = np.asarray(bf[time_k][:500], dtype=np.float64).ravel()
-                m_in = np.asarray(bf[m_in_k][:500], dtype=np.float64).ravel()
-                m_out = np.asarray(bf[m_out_k][:500], dtype=np.float64).ravel()
+                def _read_capped(ds: h5py.Dataset) -> np.ndarray:
+                    raw = ds[:500] if ds.ndim == 1 else ds[...]
+                    return np.asarray(raw, dtype=np.float64).ravel()[:500]
+
+                times = _read_capped(bf[time_k])
+                m_in = _read_capped(bf[m_in_k])
+                m_out = _read_capped(bf[m_out_k])
                 for a, mi, mo in zip(times.tolist(), m_in.tolist(), m_out.tolist()):
                     if math.isfinite(a) and a > 0:
                         events.append(
