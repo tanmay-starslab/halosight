@@ -225,8 +225,18 @@ const DEFAULT_CONFIG: Required<GovernorConfig> = {
 };
 
 export function clampNumber(value: number, min: number, max: number): number {
-  if (!Number.isFinite(value)) return min;
+  if (Number.isNaN(value) || min > max) return min;
   return Math.max(min, Math.min(max, value));
+}
+
+function safeConfigNumber(value: number | undefined, fallback: number, min: number, max: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return clampNumber(value, min, max);
+}
+
+function safeConfigInt(value: number | undefined, fallback: number, min: number, max = 10_000): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(value)));
 }
 
 export function fpsToBudgetMs(fps: TargetFpsTier): number {
@@ -397,8 +407,13 @@ export function probeBrowserDeviceCapabilities(
         isMobile = /Mobi|Android|iPhone|iPad|iPod/i.test(nav.userAgent);
       }
     }
-    if (typeof window !== 'undefined' && typeof window.devicePixelRatio === 'number') {
-      devicePixelRatio = window.devicePixelRatio || 1;
+    if (
+      typeof window !== 'undefined' &&
+      typeof window.devicePixelRatio === 'number' &&
+      Number.isFinite(window.devicePixelRatio) &&
+      window.devicePixelRatio > 0
+    ) {
+      devicePixelRatio = window.devicePixelRatio;
     }
   } catch {
     // Non-throwing probe
@@ -593,31 +608,32 @@ export class AdaptiveFpsGovernor {
   constructor(probe: DeviceCapabilityProbe = {}, config: GovernorConfig = {}) {
     this.probe = { ...probe };
     this.config = {
-      emaAlpha: clampNumber(config.emaAlpha ?? DEFAULT_CONFIG.emaAlpha, 0.01, 1.0),
-      minSampleMs: clampNumber(config.minSampleMs ?? DEFAULT_CONFIG.minSampleMs, 0.5, 16),
-      maxSampleMs: clampNumber(config.maxSampleMs ?? DEFAULT_CONFIG.maxSampleMs, 50, 1000),
-      downgradeBudgetRatio: clampNumber(
-        config.downgradeBudgetRatio ?? DEFAULT_CONFIG.downgradeBudgetRatio,
+      emaAlpha: safeConfigNumber(config.emaAlpha, DEFAULT_CONFIG.emaAlpha, 0.01, 1.0),
+      minSampleMs: safeConfigNumber(config.minSampleMs, DEFAULT_CONFIG.minSampleMs, 0.5, 16),
+      maxSampleMs: safeConfigNumber(config.maxSampleMs, DEFAULT_CONFIG.maxSampleMs, 50, 1000),
+      downgradeBudgetRatio: safeConfigNumber(
+        config.downgradeBudgetRatio,
+        DEFAULT_CONFIG.downgradeBudgetRatio,
         1.02,
         2.5,
       ),
-      upgradeBudgetRatio: clampNumber(
-        config.upgradeBudgetRatio ?? DEFAULT_CONFIG.upgradeBudgetRatio,
+      upgradeBudgetRatio: safeConfigNumber(
+        config.upgradeBudgetRatio,
+        DEFAULT_CONFIG.upgradeBudgetRatio,
         0.3,
         0.95,
       ),
-      downgradeConsecutiveSamples: Math.max(
+      downgradeConsecutiveSamples: safeConfigInt(
+        config.downgradeConsecutiveSamples,
+        DEFAULT_CONFIG.downgradeConsecutiveSamples,
         1,
-        Math.round(config.downgradeConsecutiveSamples ?? DEFAULT_CONFIG.downgradeConsecutiveSamples),
       ),
-      upgradeConsecutiveSamples: Math.max(
+      upgradeConsecutiveSamples: safeConfigInt(
+        config.upgradeConsecutiveSamples,
+        DEFAULT_CONFIG.upgradeConsecutiveSamples,
         1,
-        Math.round(config.upgradeConsecutiveSamples ?? DEFAULT_CONFIG.upgradeConsecutiveSamples),
       ),
-      cooldownSamples: Math.max(
-        0,
-        Math.round(config.cooldownSamples ?? DEFAULT_CONFIG.cooldownSamples),
-      ),
+      cooldownSamples: safeConfigInt(config.cooldownSamples, DEFAULT_CONFIG.cooldownSamples, 0),
     };
 
     this.classification = classifyDeviceTier(this.probe);
@@ -820,7 +836,9 @@ export class AdaptiveFpsGovernor {
     const resolvedAdapter =
       adapterAvailable !== undefined
         ? adapterAvailable
-        : (this.preLossWebGpuAdapterAvailable ?? this.probe.webGpuAdapterAvailable ?? true);
+        : this.probe.webGpuDeviceLost
+          ? this.preLossWebGpuAdapterAvailable
+          : this.probe.webGpuAdapterAvailable;
     this.preLossWebGpuAdapterAvailable = undefined;
     return this.updateProbe({
       webGpuDeviceLost: false,
