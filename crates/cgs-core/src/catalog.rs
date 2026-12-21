@@ -560,6 +560,7 @@ impl JoinedCatalogStore {
         let mut col_index: HashMap<String, usize> = HashMap::new();
         let mut col_table_idx: Vec<usize> = Vec::new();
         let mut summaries: Vec<JoinedCatalogSummary> = Vec::with_capacity(tables.len());
+        let mut seen_summary_ids: HashSet<String> = HashSet::with_capacity(tables.len());
 
         for (t_idx, tbl) in tables.iter().enumerate() {
             // Single-HashMap scatter mapping: joined_row -> local_row (usize::MAX if unmatched)
@@ -597,6 +598,11 @@ impl JoinedCatalogStore {
                 };
                 if col_index.contains_key(&final_key) {
                     final_key = format!("{prefix}{t_idx}.{raw_key}");
+                    let mut dup_n = 2usize;
+                    while col_index.contains_key(&final_key) {
+                        final_key = format!("{prefix}{t_idx}_{dup_n}.{raw_key}");
+                        dup_n += 1;
+                    }
                 }
 
                 let src = &col.values;
@@ -647,8 +653,21 @@ impl JoinedCatalogStore {
                 });
             }
 
+            let mut summary_id = tbl.id.clone();
+            if !seen_summary_ids.insert(summary_id.clone()) {
+                let mut dup_n = 2usize;
+                loop {
+                    let candidate = format!("{}#{dup_n}", tbl.id);
+                    if seen_summary_ids.insert(candidate.clone()) {
+                        summary_id = candidate;
+                        break;
+                    }
+                    dup_n += 1;
+                }
+            }
+
             summaries.push(JoinedCatalogSummary {
-                id: tbl.id.clone(),
+                id: summary_id,
                 name: tbl.name.clone(),
                 path: tbl.path.clone(),
                 family: tbl.family,
@@ -1555,8 +1574,33 @@ fn detect_delimiter(content: &str) -> char {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        let tabs = trimmed.matches('\t').count();
-        let commas = trimmed.matches(',').count();
+        let mut in_quotes = false;
+        let mut at_field_start = true;
+        let mut tabs = 0usize;
+        let mut commas = 0usize;
+        let mut chars = trimmed.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if in_quotes {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+            } else if ch == '"' && at_field_start {
+                in_quotes = true;
+                at_field_start = false;
+            } else if ch == '\t' {
+                tabs += 1;
+                at_field_start = true;
+            } else if ch == ',' {
+                commas += 1;
+                at_field_start = true;
+            } else if !ch.is_whitespace() {
+                at_field_start = false;
+            }
+        }
         return if tabs > commas { '\t' } else { ',' };
     }
     ','
@@ -1568,6 +1612,7 @@ fn push_delimited_record(
     records: &mut Vec<Vec<String>>,
     row: &mut Vec<String>,
     header_cols: &mut Option<usize>,
+    total_cells: &mut usize,
 ) -> Result<(), String> {
     if row.len() == 1 && row[0].trim().is_empty() {
         row.clear();
@@ -1583,6 +1628,14 @@ fn push_delimited_record(
             "Catalog '{name}' has {cols} columns, exceeding maximum allowed ({MAX_CSV_CATALOG_COLS})"
         ));
     }
+    let next_total_cells = total_cells
+        .checked_add(cols)
+        .filter(|&c| c <= MAX_CSV_CATALOG_CELLS)
+        .ok_or_else(|| {
+            format!(
+                "Catalog '{name}' exceeds maximum allowed cell count ({MAX_CSV_CATALOG_CELLS})"
+            )
+        })?;
     match *header_cols {
         None => {
             *header_cols = Some(cols);
@@ -1604,6 +1657,7 @@ fn push_delimited_record(
             }
         }
     }
+    *total_cells = next_total_cells;
     records.push(std::mem::take(row));
     Ok(())
 }
@@ -1618,8 +1672,10 @@ fn parse_delimited_records(
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
+    let mut quote_closed = false;
     let mut at_field_start = true;
     let mut header_cols: Option<usize> = None;
+    let mut total_cells: usize = 0;
     let mut chars = content.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -1630,13 +1686,11 @@ fn parse_delimited_records(
                     field.push('"');
                 } else {
                     in_quotes = false;
+                    quote_closed = true;
                 }
             } else {
                 field.push(ch);
             }
-        } else if ch == '"' && at_field_start {
-            in_quotes = true;
-            at_field_start = false;
         } else if ch == delimiter {
             if row.len() >= MAX_CSV_CATALOG_COLS {
                 return Err(format!(
@@ -1644,18 +1698,43 @@ fn parse_delimited_records(
                 ));
             }
             row.push(std::mem::take(&mut field));
+            quote_closed = false;
             at_field_start = true;
         } else if ch == '\n' {
             row.push(std::mem::take(&mut field));
-            push_delimited_record(name, &mut records, &mut row, &mut header_cols)?;
+            push_delimited_record(
+                name,
+                &mut records,
+                &mut row,
+                &mut header_cols,
+                &mut total_cells,
+            )?;
+            quote_closed = false;
             at_field_start = true;
         } else if ch == '\r' {
             if chars.peek() == Some(&'\n') {
                 chars.next();
             }
             row.push(std::mem::take(&mut field));
-            push_delimited_record(name, &mut records, &mut row, &mut header_cols)?;
+            push_delimited_record(
+                name,
+                &mut records,
+                &mut row,
+                &mut header_cols,
+                &mut total_cells,
+            )?;
+            quote_closed = false;
             at_field_start = true;
+        } else if quote_closed {
+            if ch.is_whitespace() {
+                continue;
+            }
+            return Err(format!(
+                "Catalog '{name}' has unexpected character '{ch}' after closing quote"
+            ));
+        } else if ch == '"' && at_field_start {
+            in_quotes = true;
+            at_field_start = false;
         } else {
             if ch == '\u{feff}' && at_field_start {
                 continue;
@@ -1667,9 +1746,21 @@ fn parse_delimited_records(
         }
     }
 
+    if in_quotes {
+        return Err(format!(
+            "Catalog '{name}' has an unterminated quoted field"
+        ));
+    }
+
     if !field.is_empty() || !row.is_empty() {
         row.push(field);
-        push_delimited_record(name, &mut records, &mut row, &mut header_cols)?;
+        push_delimited_record(
+            name,
+            &mut records,
+            &mut row,
+            &mut header_cols,
+            &mut total_cells,
+        )?;
     }
 
     Ok(records)
@@ -1836,14 +1927,19 @@ pub fn parse_csv_catalog_str(
                 ));
             }
         } else {
-            // Skip gigantic multiline repr blobs > 200 chars on average to keep memory lean
+            // Skip gigantic multiline repr blobs (> 180 chars on average or any cell > 64 KiB) to keep memory lean
             let total_chars: usize = data_rows
                 .iter()
                 .take(16)
                 .map(|r| r.get(c).map(|s| s.len()).unwrap_or(0))
                 .sum();
             let avg_len = total_chars / data_rows.len().clamp(1, 16);
-            if avg_len <= 180 {
+            let max_cell_len = data_rows
+                .iter()
+                .map(|r| r.get(c).map(|s| s.len()).unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            if avg_len <= 180 && max_cell_len <= 65_536 {
                 let strs: Vec<String> = data_rows
                     .iter()
                     .map(|r| r.get(c).map(|s| s.trim().to_string()).unwrap_or_default())
@@ -2144,7 +2240,11 @@ fn deterministic_stratified_subsample(
         .enumerate()
         .map(|(i, p)| (p.x, i))
         .collect();
-    indexed.sort_by(|a, b| a.0.total_cmp(&b.0));
+    indexed.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| points[a.1].id.cmp(&points[b.1].id))
+            .then_with(|| a.1.cmp(&b.1))
+    });
 
     let step = n as f64 / max_points as f64;
     let mut out = Vec::with_capacity(max_points);
@@ -3012,5 +3112,214 @@ mod tests {
             detect_catalog_family("custom.hdf5", &["k_0".into()]),
             CatalogFamily::TngClusterCoolCore
         );
+    }
+
+    #[test]
+    fn csv_parser_rejects_unclosed_quote_trailing_quote_garbage_and_ragged_huge_rows() {
+        // 1. Unterminated quoted field must return Err
+        let unclosed = "SubfindID,notes\n1,\"unterminated\n2,ok\n";
+        let err_unclosed = parse_csv_catalog_str("unclosed.csv", "unclosed.csv", unclosed, ',').unwrap_err();
+        assert!(err_unclosed.contains("unterminated quoted field"), "got: {err_unclosed}");
+
+        // 2. Non-whitespace trailing garbage after closing quote must return Err
+        let trailing = "SubfindID,notes\n1,\"hello\"world\n";
+        let err_trailing = parse_csv_catalog_str("trailing.csv", "trailing.csv", trailing, ',').unwrap_err();
+        assert!(err_trailing.contains("after closing quote"), "got: {err_trailing}");
+
+        // 3. Valid escaped quotes, embedded CRLF/LF newlines, and whitespace after closing quote still parse
+        let valid = "SubfindID,notes,val\r\n1,\"a \"\"b\"\"\r\nc\" ,1.5\r\n2,\"x, y\",2.5\r\n";
+        let tbl = parse_csv_catalog_str("valid.csv", "valid.csv", valid, ',').unwrap();
+        assert_eq!(tbl.row_ids, vec![1, 2]);
+        let notes = tbl.columns.iter().find(|c| c.meta.key == "notes").unwrap();
+        assert_eq!(notes.str_values.as_ref().unwrap()[0], "a \"b\"\r\nc");
+        assert_eq!(notes.str_values.as_ref().unwrap()[1], "x, y");
+
+        // 4. Delimiter detection ignores tabs/commas inside quoted headers
+        assert_eq!(detect_delimiter("\"Mass\\t(Msun)\",\"SFR\\t(Msun/yr)\"\n1,2\n"), ',');
+        assert_eq!(detect_delimiter("\"Mass\t(Msun)\",\"SFR\t(Msun/yr)\"\n1,2\n"), ',');
+        assert_eq!(detect_delimiter("\"Mass,a\"\t\"SFR,b\"\n1\t2\n"), '\t');
+
+        // 5. Ragged rows: 2-col header + 13,000 rows x 4,000 cols = 52,000,000 cells > MAX_CSV_CATALOG_CELLS
+        let mut ragged = String::from("a,b\n");
+        let wide_row = {
+            let mut s = String::with_capacity(4_000);
+            for _ in 0..3_999 {
+                s.push(',');
+            }
+            s.push('\n');
+            s
+        };
+        for _ in 0..13_000 {
+            ragged.push_str(&wide_row);
+        }
+        let err_ragged = parse_csv_catalog_str("ragged.csv", "ragged.csv", &ragged, ',').unwrap_err();
+        assert!(err_ragged.contains("maximum allowed cell count"), "got: {err_ragged}");
+
+        // 6. String column with a >64 KiB blob after row 16 is skipped instead of retained
+        let mut big_blob_csv = String::from("SubfindID,notes,val\n");
+        for i in 0..17 {
+            if i == 16 {
+                big_blob_csv.push_str(&format!("{i},\"{}\",1.0\n", "x".repeat(65_537)));
+            } else {
+                big_blob_csv.push_str(&format!("{i},\"\",1.0\n"));
+            }
+        }
+        let tbl_blob = parse_csv_catalog_str("blob.csv", "blob.csv", &big_blob_csv, ',').unwrap();
+        assert!(tbl_blob.columns.iter().all(|c| c.meta.key != "notes"));
+        assert!(tbl_blob.columns.iter().any(|c| c.meta.key == "val"));
+    }
+
+    #[test]
+    fn empty_nan_inf_filter_columns_and_numeric_sort_determinism() {
+        let csv = concat!(
+            "SubfindID,val_x,val_y,all_empty,all_nan,all_inf,mixed_inf\n",
+            "1,1.0,2.0,,NaN,inf,inf\n",
+            "2,2.0,4.0,,nan,-inf,1.5\n",
+            "3,3.0,6.0,,NA,Infinity,2.5\n"
+        );
+        let tbl = parse_csv_catalog_str("edge.csv", "/edge.csv", csv, ',').unwrap();
+        let store = JoinedCatalogStore::join_tables(vec![tbl], JoinMode::Left).unwrap();
+
+        for filter_col in ["all_empty", "all_nan", "all_inf"] {
+            let resp = store
+                .query_scatter(&ScatterQueryRequest {
+                    x_col: "val_x".into(),
+                    y_col: "val_y".into(),
+                    color_col: None,
+                    x_log: false,
+                    y_log: false,
+                    color_log: false,
+                    filters: vec![ColumnFilter {
+                        column: filter_col.into(),
+                        min: Some(0.0),
+                        max: Some(10.0),
+                    }],
+                    max_points: Some(0),
+                })
+                .unwrap();
+            assert_eq!(resp.total_matched, 0, "filter {filter_col} should match 0 rows");
+            assert!(resp.points.is_empty());
+            assert_eq!(resp.pearson_r, None);
+            assert_eq!(resp.spearman_rho, None);
+            assert_eq!(resp.slope, None);
+            assert_eq!(resp.intercept, None);
+            assert!(resp.median_y_binned.is_empty());
+        }
+
+        // Mixed inf column maps inf -> NaN and filters to finite rows only
+        let mixed = store
+            .query_scatter(&ScatterQueryRequest {
+                x_col: "val_x".into(),
+                y_col: "val_y".into(),
+                color_col: None,
+                x_log: false,
+                y_log: false,
+                color_log: false,
+                filters: vec![ColumnFilter {
+                    column: "mixed_inf".into(),
+                    min: Some(1.0),
+                    max: Some(3.0),
+                }],
+                max_points: None,
+            })
+            .unwrap();
+        assert_eq!(mixed.total_matched, 2);
+        assert_eq!(mixed.points.iter().map(|p| p.id).collect::<Vec<_>>(), vec![2, 3]);
+
+        // Direct non-finite filter bounds and direct Inf column values are handled cleanly
+        for bad_bound in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(store
+                .query_scatter(&ScatterQueryRequest {
+                    x_col: "val_x".into(),
+                    y_col: "val_y".into(),
+                    color_col: None,
+                    x_log: false,
+                    y_log: false,
+                    color_log: false,
+                    filters: vec![ColumnFilter {
+                        column: "val_x".into(),
+                        min: Some(bad_bound),
+                        max: None,
+                    }],
+                    max_points: None,
+                })
+                .is_err());
+        }
+
+        let direct_tbl = CatalogTable {
+            id: "direct".into(),
+            name: "direct".into(),
+            path: "/direct".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "id".into(),
+            row_ids: vec![1, 2, 3, 4],
+            row_count: 4,
+            columns: vec![
+                CatalogColumn::from_f64("x", CatalogFamily::GenericTabular, vec![f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -0.0], None, None),
+                CatalogColumn::from_f64("y", CatalogFamily::GenericTabular, vec![1.0, 2.0, 3.0, 4.0], None, None),
+            ],
+        };
+        assert_eq!(direct_tbl.columns[0].meta.finite_count, 1);
+        assert_eq!(direct_tbl.columns[0].meta.min, Some(-0.0));
+        let direct_store = JoinedCatalogStore::join_tables(vec![direct_tbl], JoinMode::Left).unwrap();
+        let dr = direct_store
+            .query_scatter(&ScatterQueryRequest {
+                x_col: "x".into(),
+                y_col: "y".into(),
+                color_col: None,
+                x_log: false,
+                y_log: false,
+                color_log: false,
+                filters: vec![],
+                max_points: None,
+            })
+            .unwrap();
+        assert_eq!(dr.total_matched, 1);
+        assert_eq!(dr.points[0].id, 4);
+
+        // Stratified subsampling is deterministic even when input row order is reversed
+        let pts_fwd: Vec<ScatterPoint> = (0..100)
+            .map(|i| ScatterPoint {
+                id: i,
+                x: if i % 2 == 0 { 0.0 } else { -0.0 },
+                y: i as f64,
+                color: None,
+            })
+            .collect();
+        let mut pts_rev = pts_fwd.clone();
+        pts_rev.reverse();
+        let sub_fwd: Vec<i64> = deterministic_stratified_subsample(&pts_fwd, 20)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let sub_rev: Vec<i64> = deterministic_stratified_subsample(&pts_rev, 20)
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(sub_fwd, sub_rev);
+    }
+
+    #[test]
+    fn join_tables_disambiguates_three_way_column_collisions_and_duplicate_table_ids() {
+        let csv_a = "SubfindID,cat.a,a,a,a\n10,1.0,2.0,3.0,4.0\n20,5.0,6.0,7.0,8.0\n";
+        let tbl_a = parse_csv_catalog_str("same.csv", "/dir_a/same.csv", csv_a, ',').unwrap();
+        let tbl_b = parse_csv_catalog_str("same.csv", "/dir_b/same.csv", "SubfindID,a\n10,9.0\n20,10.0\n", ',').unwrap();
+        assert_eq!(tbl_a.id, tbl_b.id);
+
+        let store = JoinedCatalogStore::join_tables(vec![tbl_a, tbl_b], JoinMode::Left).unwrap();
+        // Summary IDs must be unique while underlying table IDs remain untouched for append dedup
+        assert_eq!(store.summaries[0].id, "cat:same.csv");
+        assert_eq!(store.summaries[1].id, "cat:same.csv#2");
+        assert_eq!(store.tables[0].id, "cat:same.csv");
+        assert_eq!(store.tables[1].id, "cat:same.csv");
+
+        // Every joined column must have a unique key represented in col_index
+        assert_eq!(store.col_index.len(), store.columns.len());
+        let keys: HashSet<&str> = store.columns.iter().map(|c| c.meta.key.as_str()).collect();
+        assert_eq!(keys.len(), store.columns.len());
+        for (idx, col) in store.columns.iter().enumerate() {
+            assert_eq!(store.col_index.get(&col.meta.key), Some(&idx));
+        }
     }
 }
