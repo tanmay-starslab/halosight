@@ -1822,6 +1822,29 @@ fn normalize_lexical_path(path: &Path) -> PathBuf {
     out
 }
 
+/// Return `true` when a standalone `cd` target depends on `current_cwd` (i.e. relative paths).
+fn cd_target_uses_current_cwd(raw_target: Option<&str>) -> bool {
+    let Some(target) = raw_target.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if target == "~"
+        || target.starts_with(r"\\")
+        || target.starts_with(r"\??\")
+        || target.starts_with("//?/")
+        || target.starts_with("//./")
+    {
+        return false;
+    }
+    if target.starts_with("~/")
+        && std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .is_ok()
+    {
+        return false;
+    }
+    !Path::new(target).is_absolute()
+}
+
 fn expand_cd_target(current_cwd: &Path, raw_target: Option<&str>, fallback_root: &Path) -> PathBuf {
     match raw_target.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("~") => std::env::var("HOME")
@@ -2682,8 +2705,12 @@ pub async fn session_exec_handler(
     let allowed_roots = effective_allowed_roots(&state);
 
     // Determine effective starting cwd (validating any explicit override against allowed roots).
+    // Evaluate standalone `cd` before requiring `guard.cwd` to pass confinement so absolute/home
+    // `cd` commands can still recover a session whose cwd was deleted or swapped to an outside
+    // symlink; relative `cd` targets and shell-spawning commands still validate `guard.cwd`.
     let (start_cwd, active_env_cfg, command_id, cancel_token) = {
         let mut guard = session.lock_inner();
+        let standalone_cd = parse_standalone_cd(command);
         let base_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(raw) => match validate_confined_cwd(Path::new(raw), &allowed_roots) {
                 Ok(valid) => {
@@ -2692,13 +2719,23 @@ pub async fn session_exec_handler(
                 }
                 Err(err) => return confinement_error_response(err),
             },
-            None => match validate_confined_cwd(&guard.cwd, &allowed_roots) {
-                Ok(valid) => {
-                    guard.cwd = valid.clone();
-                    valid
+            None => {
+                let needs_valid_guard_cwd = match standalone_cd.as_ref() {
+                    None => true,
+                    Some(cd_target) => cd_target_uses_current_cwd(cd_target.as_deref()),
+                };
+                if needs_valid_guard_cwd {
+                    match validate_confined_cwd(&guard.cwd, &allowed_roots) {
+                        Ok(valid) => {
+                            guard.cwd = valid.clone();
+                            valid
+                        }
+                        Err(err) => return confinement_error_response(err),
+                    }
+                } else {
+                    guard.cwd.clone()
                 }
-                Err(err) => return confinement_error_response(err),
-            },
+            }
         };
 
         guard.command_seq = guard.command_seq.saturating_add(1);
@@ -2710,7 +2747,7 @@ pub async fn session_exec_handler(
             .send(TerminalStreamEvent::Chunk(cmd_chunk));
 
         // Fast-path standalone `cd` commands with strict confinement enforcement.
-        if let Some(cd_target) = parse_standalone_cd(command) {
+        if let Some(cd_target) = standalone_cd {
             let fallback = allowed_roots
                 .first()
                 .cloned()
@@ -2984,15 +3021,38 @@ pub async fn session_exec_handler(
     }
     guard.disarm();
 
-    let mut truncated = stdout_trunc
-        || stderr_trunc
-        || stdout_bytes.len().saturating_add(stderr_bytes.len()) > MAX_OUTPUT_BYTES;
+    let mut truncated = stdout_trunc || stderr_trunc;
     let raw_stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let (mut stdout_clean, buf_parsed_cwd) =
         extract_cwd_sentinel(&raw_stdout, &marker_prefix, marker_suffix);
     let maybe_new_cwd = stdout_parsed_cwd.or(buf_parsed_cwd);
     let mut stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
-    if cap_combined_utf8(&mut stdout_clean, &mut stderr_str, MAX_OUTPUT_BYTES) {
+
+    let cwd_validation = maybe_new_cwd.as_ref().map(|parsed_cwd| {
+        validate_confined_cwd(parsed_cwd, &allowed_roots).map_err(|_| {
+            format!(
+                "Working directory change rejected: '{}' is outside allowed workspace roots.",
+                crate::security::sanitized_path_label(parsed_cwd)
+            )
+        })
+    });
+
+    if let Some(Err(ref note)) = cwd_validation {
+        let sep_len = usize::from(!stderr_str.is_empty() && !stderr_str.ends_with('\n'));
+        let reserved = sep_len.saturating_add(note.len());
+        let payload_budget = MAX_OUTPUT_BYTES.saturating_sub(reserved);
+        if cap_combined_utf8(&mut stdout_clean, &mut stderr_str, payload_budget) {
+            truncated = true;
+        }
+        if !stderr_str.is_empty() && !stderr_str.ends_with('\n') {
+            stderr_str.push('\n');
+        }
+        stderr_str.push_str(note);
+        if stdout_clean.len().saturating_add(stderr_str.len()) > MAX_OUTPUT_BYTES {
+            let _ = cap_combined_utf8(&mut stdout_clean, &mut stderr_str, MAX_OUTPUT_BYTES);
+            truncated = true;
+        }
+    } else if cap_combined_utf8(&mut stdout_clean, &mut stderr_str, MAX_OUTPUT_BYTES) {
         truncated = true;
     }
 
@@ -3008,20 +3068,12 @@ pub async fn session_exec_handler(
         inner.updated_at_ms = now_epoch_ms();
         let mut emitted: Vec<TerminalOutputChunk> = Vec::new();
 
-        if let Some(parsed_cwd) = maybe_new_cwd {
-            match validate_confined_cwd(&parsed_cwd, &allowed_roots) {
+        if let Some(result) = cwd_validation {
+            match result {
                 Ok(valid_cwd) => {
                     inner.cwd = valid_cwd;
                 }
-                Err(_) => {
-                    let note = format!(
-                        "Working directory change rejected: '{}' is outside allowed workspace roots.",
-                        crate::security::sanitized_path_label(&parsed_cwd)
-                    );
-                    if !stderr_str.is_empty() && !stderr_str.ends_with('\n') {
-                        stderr_str.push('\n');
-                    }
-                    stderr_str.push_str(&note);
+                Err(note) => {
                     emitted.push(inner.ring.push_and_clone(command_id, "stderr", note));
                 }
             }
@@ -5898,6 +5950,323 @@ mod tests {
         assert_eq!(exec_resp.status(), StatusCode::FORBIDDEN);
         let body = read_json(exec_resp).await;
         assert!(body.get("error").and_then(|v| v.as_str()).is_some());
+
+        // Relative `cd` from an outside-symlink cwd is also rejected with 403.
+        let rel_cd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"cd sub"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rel_cd_resp.status(), StatusCode::FORBIDDEN);
+
+        // Standalone `cd /allowed/other` recovers the session without passing `cwd`.
+        let other = allowed.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let canon_other = std::fs::canonicalize(&other).unwrap();
+        let recover_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "command": format!("cd '{}'", canon_other.to_string_lossy()) })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(recover_resp.status(), StatusCode::OK);
+        let recover_body = read_json(recover_resp).await;
+        assert_eq!(recover_body["exit_code"], 0);
+        assert_eq!(
+            recover_body["cwd"].as_str(),
+            Some(canon_other.to_string_lossy().as_ref())
+        );
+
+        let pwd_after = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"pwd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pwd_after.status(), StatusCode::OK);
+        let pwd_after_body = read_json(pwd_after).await;
+        assert_eq!(
+            pwd_after_body["stdout"].as_str().map(str::trim),
+            Some(canon_other.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_exec_standalone_cd_recovers_deleted_cwd_and_bare_cd() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-deleted-cwd");
+        let allowed = root.join("allowed");
+        let doomed = allowed.join("doomed");
+        let fallback_other = allowed.join("other");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&doomed).unwrap();
+        std::fs::create_dir_all(&fallback_other).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canon_allowed = std::fs::canonicalize(&allowed).unwrap();
+        let canon_doomed = std::fs::canonicalize(&doomed).unwrap();
+        let canon_other = std::fs::canonicalize(&fallback_other).unwrap();
+        let canon_outside = std::fs::canonicalize(&outside).unwrap();
+
+        let bare_cd_dest = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .ok()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .and_then(|p| std::fs::canonicalize(p).ok())
+            .unwrap_or_else(|| canon_allowed.clone());
+        let mut allowed_roots = vec![canon_allowed.clone()];
+        if !allowed_roots.contains(&bare_cd_dest) {
+            allowed_roots.push(bare_cd_dest.clone());
+        }
+
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(canon_allowed.clone())
+            .with_allowed_roots_override(allowed_roots);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "cwd": canon_doomed.to_string_lossy(), "activate_env": false })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Delete the session's current directory.
+        std::fs::remove_dir(&canon_doomed).unwrap();
+
+        // `pwd` must fail with 400 Not Found.
+        let pwd_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"pwd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pwd_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Escaping to an outside directory must not recover the session cwd.
+        let bad_cd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "command": format!("cd '{}'", canon_outside.to_string_lossy()) })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_cd.status(), StatusCode::OK);
+        assert_eq!(read_json(bad_cd).await["exit_code"], 1);
+
+        let pwd_still_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"pwd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pwd_still_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Bare `cd` recovers the session cleanly.
+        let bare_cd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"cd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bare_cd.status(), StatusCode::OK);
+        let bare_body = read_json(bare_cd).await;
+        assert_eq!(bare_body["exit_code"], 0);
+        assert_eq!(
+            bare_body["cwd"].as_str(),
+            Some(bare_cd_dest.to_string_lossy().as_ref())
+        );
+
+        // Move to `canon_other` and verify `pwd` works again.
+        let cd_other = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "command": format!("cd '{}'", canon_other.to_string_lossy()) })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cd_other.status(), StatusCode::OK);
+        assert_eq!(
+            read_json(cd_other).await["cwd"].as_str(),
+            Some(canon_other.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_exec_sentinel_does_not_falsely_trigger_truncated_and_rejected_cwd_respects_cap() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-sentinel-cap");
+        let allowed = root.join("allowed");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canon_allowed = std::fs::canonicalize(&allowed).unwrap();
+        let canon_outside = std::fs::canonicalize(&outside).unwrap();
+
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(canon_allowed.clone())
+            .with_allowed_roots_override(vec![canon_allowed.clone()]);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "cwd": canon_allowed.to_string_lossy(), "activate_env": false })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Emit exact MAX_OUTPUT_BYTES split across stdout (300_000) + stderr (MAX_OUTPUT_BYTES - 300_000);
+        // the stripped CWD sentinel must not trigger a false-positive `truncated: true`.
+        let err_len = MAX_OUTPUT_BYTES - 300_000;
+        let exact_cmd = format!(
+            "head -c 300000 /dev/zero | tr '\\0' 'a'; head -c {err_len} /dev/zero | tr '\\0' 'b' >&2"
+        );
+        let exact_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "command": exact_cmd }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact_resp.status(), StatusCode::OK);
+        let exact_body = read_json(exact_resp).await;
+        assert_eq!(exact_body["truncated"], false);
+        assert_eq!(
+            exact_body["stdout"].as_str().unwrap().len()
+                + exact_body["stderr"].as_str().unwrap().len(),
+            MAX_OUTPUT_BYTES
+        );
+
+        // Saturating output + rejected `cd` must keep stdout.len() + stderr.len() <= MAX_OUTPUT_BYTES.
+        let sat_cmd = format!(
+            "head -c 530000 /dev/zero | tr '\\0' 'x'; cd '{}'",
+            canon_outside.to_string_lossy()
+        );
+        let sat_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "command": sat_cmd }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sat_resp.status(), StatusCode::OK);
+        let sat_body = read_json(sat_resp).await;
+        assert_eq!(sat_body["truncated"], true);
+        let total_len = sat_body["stdout"].as_str().unwrap().len()
+            + sat_body["stderr"].as_str().unwrap().len();
+        assert!(
+            total_len <= MAX_OUTPUT_BYTES,
+            "stdout + stderr ({total_len}) exceeded MAX_OUTPUT_BYTES ({MAX_OUTPUT_BYTES})"
+        );
+        assert!(
+            sat_body["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("Working directory change rejected"),
+            "expected rejected-cwd diagnostic note in stderr"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
