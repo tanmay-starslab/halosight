@@ -8,9 +8,68 @@
 
 import type { AnalysisIonKey, CloudyModelId } from '../types';
 import type { AnalysisPhaseColorMode, AnalysisSubMode } from '../components/analysis/analysisTypes';
-import type { Colormap2DId } from './colormaps2d';
+import { isColormap2DId, type Colormap2DId } from './colormaps2d';
 
 export const DEFAULT_ANALYSIS_HISTORY_LIMIT = 50;
+const MAX_ANALYSIS_HISTORY_LIMIT = 10_000;
+
+const VALID_ANALYSIS_MODES: ReadonlySet<string> = new Set([
+  'radial-phase',
+  'fc-ion',
+  'los',
+  'azimuthal',
+  'profiles',
+  'map',
+]);
+
+const VALID_ANALYSIS_IONS: ReadonlySet<string> = new Set([
+  'HI',
+  'MgII',
+  'SiII',
+  'SiIII',
+  'CIV',
+  'OVI',
+  'NeVIII',
+  'OVII',
+  'OVIII',
+  'FeXVII',
+]);
+
+const VALID_PHASE_COLOR_MODES: ReadonlySet<string> = new Set([
+  'metallicity',
+  'phase',
+  'fion',
+]);
+
+const VALID_CLOUDY_MODELS: ReadonlySet<string> = new Set([
+  'c17-fg11',
+  'c23-fg20',
+]);
+
+function normalizeMaxSize(maxSize: number): number {
+  if (typeof maxSize !== 'number' || !Number.isFinite(maxSize)) {
+    return DEFAULT_ANALYSIS_HISTORY_LIMIT;
+  }
+  return Math.min(MAX_ANALYSIS_HISTORY_LIMIT, Math.max(1, Math.floor(maxSize)));
+}
+
+function defaultAnalysisSnapshot(): AnalysisHistorySnapshot {
+  return {
+    analysisMode: 'radial-phase',
+    selectedIon: 'OVI',
+    selectedIonX: 'HI',
+    fcThreshold: 13.5,
+    phaseColorMode: 'metallicity',
+    phaseColormap: 'viridis',
+    phaseColormapInverted: false,
+    phaseVmin: null,
+    phaseVmax: null,
+    showCloudyContours: true,
+    showCloudyRatio: true,
+    selectedCloudyModel: 'c17-fg11',
+    showMapFc: false,
+  };
+}
 
 export interface AnalysisHistorySnapshot {
   analysisMode: AnalysisSubMode;
@@ -48,36 +107,76 @@ export interface AnalysisHistoryShortcutContext {
 export type AnalysisHistoryShortcutAction = 'undo' | 'redo';
 
 function sanitizeNullableNumber(v: number | null | undefined): number | null {
-  if (v === null || v === undefined) return null;
-  return Number.isFinite(v) ? v : null;
+  if (typeof v !== 'number' || !Number.isFinite(v)) return null;
+  return v === 0 ? 0 : v;
 }
 
-function nullableNumClose(a: number | null, b: number | null, eps = 1e-6): boolean {
-  if (a === null && b === null) return true;
-  if (a === null || b === null) return false;
-  return Math.abs(a - b) <= eps;
+function sanitizeFcThreshold(v: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 13.5;
+  const rounded = Number(v.toFixed(4));
+  return rounded === 0 ? 0 : rounded;
+}
+
+function sanitizeEps(eps: number): number {
+  return typeof eps === 'number' && Number.isFinite(eps) && eps >= 0 ? eps : 1e-6;
+}
+
+function nullableNumClose(a: number | null | undefined, b: number | null | undefined, eps = 1e-6): boolean {
+  const sa = sanitizeNullableNumber(a);
+  const sb = sanitizeNullableNumber(b);
+  if (sa === null && sb === null) return true;
+  if (sa === null || sb === null) return false;
+  return Math.abs(sa - sb) <= sanitizeEps(eps);
 }
 
 function numClose(a: number, b: number, eps = 1e-6): boolean {
   if (Number.isNaN(a) && Number.isNaN(b)) return true;
-  return Math.abs(a - b) <= eps;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return a === b;
+  return Math.abs(a - b) <= sanitizeEps(eps);
 }
 
 export function cloneAnalysisSnapshot(snap: AnalysisHistorySnapshot): AnalysisHistorySnapshot {
+  if (!snap || typeof snap !== 'object') {
+    return defaultAnalysisSnapshot();
+  }
+  const analysisMode =
+    typeof snap.analysisMode === 'string' && VALID_ANALYSIS_MODES.has(snap.analysisMode)
+      ? snap.analysisMode
+      : 'radial-phase';
+  const selectedIon =
+    typeof snap.selectedIon === 'string' && VALID_ANALYSIS_IONS.has(snap.selectedIon)
+      ? snap.selectedIon
+      : 'OVI';
+  const selectedIonX =
+    typeof snap.selectedIonX === 'string' && VALID_ANALYSIS_IONS.has(snap.selectedIonX)
+      ? snap.selectedIonX
+      : 'HI';
+  const phaseColorMode =
+    typeof snap.phaseColorMode === 'string' && VALID_PHASE_COLOR_MODES.has(snap.phaseColorMode)
+      ? snap.phaseColorMode
+      : 'metallicity';
+  const phaseColormap =
+    typeof snap.phaseColormap === 'string' && isColormap2DId(snap.phaseColormap)
+      ? snap.phaseColormap
+      : 'viridis';
+  const selectedCloudyModel =
+    typeof snap.selectedCloudyModel === 'string' && VALID_CLOUDY_MODELS.has(snap.selectedCloudyModel)
+      ? snap.selectedCloudyModel
+      : 'c17-fg11';
   return {
-    analysisMode: snap.analysisMode,
-    selectedIon: snap.selectedIon,
-    selectedIonX: snap.selectedIonX,
-    fcThreshold: Number.isFinite(snap.fcThreshold) ? Number(snap.fcThreshold.toFixed(4)) : 13.5,
-    phaseColorMode: snap.phaseColorMode,
-    phaseColormap: snap.phaseColormap,
-    phaseColormapInverted: Boolean(snap.phaseColormapInverted),
+    analysisMode,
+    selectedIon,
+    selectedIonX,
+    fcThreshold: sanitizeFcThreshold(snap.fcThreshold),
+    phaseColorMode,
+    phaseColormap,
+    phaseColormapInverted: snap.phaseColormapInverted === true,
     phaseVmin: sanitizeNullableNumber(snap.phaseVmin),
     phaseVmax: sanitizeNullableNumber(snap.phaseVmax),
-    showCloudyContours: Boolean(snap.showCloudyContours),
-    showCloudyRatio: Boolean(snap.showCloudyRatio),
-    selectedCloudyModel: snap.selectedCloudyModel,
-    showMapFc: Boolean(snap.showMapFc),
+    showCloudyContours: snap.showCloudyContours === true,
+    showCloudyRatio: snap.showCloudyRatio === true,
+    selectedCloudyModel,
+    showMapFc: snap.showMapFc === true,
   };
 }
 
@@ -85,6 +184,7 @@ export function analysisSnapshotsEqual(
   a: AnalysisHistorySnapshot,
   b: AnalysisHistorySnapshot,
 ): boolean {
+  if (!a || typeof a !== 'object' || !b || typeof b !== 'object') return false;
   return (
     a.analysisMode === b.analysisMode &&
     a.selectedIon === b.selectedIon &&
@@ -92,13 +192,13 @@ export function analysisSnapshotsEqual(
     numClose(a.fcThreshold, b.fcThreshold) &&
     a.phaseColorMode === b.phaseColorMode &&
     a.phaseColormap === b.phaseColormap &&
-    Boolean(a.phaseColormapInverted) === Boolean(b.phaseColormapInverted) &&
+    (a.phaseColormapInverted === true) === (b.phaseColormapInverted === true) &&
     nullableNumClose(a.phaseVmin, b.phaseVmin) &&
     nullableNumClose(a.phaseVmax, b.phaseVmax) &&
-    Boolean(a.showCloudyContours) === Boolean(b.showCloudyContours) &&
-    Boolean(a.showCloudyRatio) === Boolean(b.showCloudyRatio) &&
+    (a.showCloudyContours === true) === (b.showCloudyContours === true) &&
+    (a.showCloudyRatio === true) === (b.showCloudyRatio === true) &&
     a.selectedCloudyModel === b.selectedCloudyModel &&
-    Boolean(a.showMapFc) === Boolean(b.showMapFc)
+    (a.showMapFc === true) === (b.showMapFc === true)
   );
 }
 
@@ -113,6 +213,9 @@ export function resolveAnalysisHistoryShortcut(
   ev: AnalysisHistoryShortcutKeyLike,
   ctx: AnalysisHistoryShortcutContext,
 ): AnalysisHistoryShortcutAction | null {
+  if (!ev || typeof ev !== 'object' || !ctx || typeof ctx !== 'object') {
+    return null;
+  }
   if (
     ev.defaultPrevented ||
     !ctx.isVisible ||
@@ -127,8 +230,8 @@ export function resolveAnalysisHistoryShortcut(
   const hasPrimaryMod = ev.ctrlKey || ev.metaKey;
   if (!hasPrimaryMod) return null;
 
-  const keyLower = (ev.key || '').toLowerCase();
-  const code = ev.code || '';
+  const keyLower = typeof ev.key === 'string' ? ev.key.toLowerCase() : '';
+  const code = typeof ev.code === 'string' ? ev.code : '';
 
   if (keyLower === 'z' || code === 'KeyZ') {
     return ev.shiftKey ? 'redo' : 'undo';
@@ -153,10 +256,7 @@ export class AnalysisHistory {
     initial: AnalysisHistorySnapshot,
     maxSize = DEFAULT_ANALYSIS_HISTORY_LIMIT,
   ) {
-    this._maxSize = Math.max(
-      1,
-      Math.floor(Number.isFinite(maxSize) ? maxSize : DEFAULT_ANALYSIS_HISTORY_LIMIT),
-    );
+    this._maxSize = normalizeMaxSize(maxSize);
     this.present = cloneAnalysisSnapshot(initial);
   }
 
@@ -210,7 +310,7 @@ export class AnalysisHistory {
     if (this.redoStack.length > this._maxSize) {
       this.redoStack.splice(0, this.redoStack.length - this._maxSize);
     }
-    this.present = prev;
+    this.present = cloneAnalysisSnapshot(prev);
     return this.current();
   }
 
@@ -222,7 +322,7 @@ export class AnalysisHistory {
     if (this.undoStack.length > this._maxSize) {
       this.undoStack.splice(0, this.undoStack.length - this._maxSize);
     }
-    this.present = next;
+    this.present = cloneAnalysisSnapshot(next);
     return this.current();
   }
 

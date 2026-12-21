@@ -50,29 +50,223 @@ export interface ApertureShortcutKeyLike {
 export type ApertureShortcutAction = 'undo' | 'redo' | 'delete';
 
 export const DEFAULT_APERTURE_HISTORY_LIMIT = 50;
+const MAX_APERTURE_HISTORY_LIMIT = 10_000;
+
+function normalizeMaxSize(maxSize: number): number {
+  if (typeof maxSize !== 'number' || !Number.isFinite(maxSize)) {
+    return DEFAULT_APERTURE_HISTORY_LIMIT;
+  }
+  return Math.min(MAX_APERTURE_HISTORY_LIMIT, Math.max(1, Math.floor(maxSize)));
+}
+
+function normalizeZero(v: number): number {
+  return v === 0 ? 0 : v;
+}
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function pickRegionMeta(region: Region2DMeta): Region2DMeta {
+  const meta: Region2DMeta = {};
+  if (typeof region.label === 'string') meta.label = region.label;
+  if (typeof region.color === 'string') meta.color = region.color;
+  if (typeof region.exclude === 'boolean') meta.exclude = region.exclude;
+  return meta;
+}
+
+function sanitizeRegion(raw: unknown): Region2D | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const r = raw as Record<string, unknown>;
+  const kind = r.kind;
+  if (typeof kind !== 'string') return null;
+  const meta = pickRegionMeta(r as Region2DMeta);
+  switch (kind) {
+    case 'circle':
+      if (!isFiniteNum(r.cx) || !isFiniteNum(r.cy) || !isFiniteNum(r.r) || r.r < 0) return null;
+      return { kind: 'circle', cx: normalizeZero(r.cx), cy: normalizeZero(r.cy), r: normalizeZero(r.r), ...meta };
+    case 'annulus':
+      if (
+        !isFiniteNum(r.cx) ||
+        !isFiniteNum(r.cy) ||
+        !isFiniteNum(r.r_inner) ||
+        !isFiniteNum(r.r_outer) ||
+        r.r_inner < 0 ||
+        r.r_outer < r.r_inner
+      ) {
+        return null;
+      }
+      return {
+        kind: 'annulus',
+        cx: normalizeZero(r.cx),
+        cy: normalizeZero(r.cy),
+        r_inner: normalizeZero(r.r_inner),
+        r_outer: normalizeZero(r.r_outer),
+        ...meta,
+      };
+    case 'box':
+      if (
+        !isFiniteNum(r.cx) ||
+        !isFiniteNum(r.cy) ||
+        !isFiniteNum(r.width) ||
+        !isFiniteNum(r.height) ||
+        !isFiniteNum(r.angle_deg) ||
+        r.width < 0 ||
+        r.height < 0
+      ) {
+        return null;
+      }
+      return {
+        kind: 'box',
+        cx: normalizeZero(r.cx),
+        cy: normalizeZero(r.cy),
+        width: normalizeZero(r.width),
+        height: normalizeZero(r.height),
+        angle_deg: normalizeZero(r.angle_deg),
+        ...meta,
+      };
+    case 'ellipse':
+      if (
+        !isFiniteNum(r.cx) ||
+        !isFiniteNum(r.cy) ||
+        !isFiniteNum(r.rx) ||
+        !isFiniteNum(r.ry) ||
+        !isFiniteNum(r.angle_deg) ||
+        r.rx < 0 ||
+        r.ry < 0
+      ) {
+        return null;
+      }
+      return {
+        kind: 'ellipse',
+        cx: normalizeZero(r.cx),
+        cy: normalizeZero(r.cy),
+        rx: normalizeZero(r.rx),
+        ry: normalizeZero(r.ry),
+        angle_deg: normalizeZero(r.angle_deg),
+        ...meta,
+      };
+    case 'slit':
+      if (
+        !isFiniteNum(r.x0) ||
+        !isFiniteNum(r.y0) ||
+        !isFiniteNum(r.x1) ||
+        !isFiniteNum(r.y1) ||
+        !isFiniteNum(r.width_px) ||
+        r.width_px < 0
+      ) {
+        return null;
+      }
+      return {
+        kind: 'slit',
+        x0: normalizeZero(r.x0),
+        y0: normalizeZero(r.y0),
+        x1: normalizeZero(r.x1),
+        y1: normalizeZero(r.y1),
+        width_px: normalizeZero(r.width_px),
+        ...meta,
+      };
+    case 'polygon': {
+      if (!Array.isArray(r.vertices)) return null;
+      const vertices: Array<[number, number]> = [];
+      for (const v of r.vertices) {
+        if (!Array.isArray(v) || v.length < 2 || !isFiniteNum(v[0]) || !isFiniteNum(v[1])) {
+          return null;
+        }
+        vertices.push([normalizeZero(v[0]), normalizeZero(v[1])]);
+      }
+      return { kind: 'polygon', vertices, ...meta };
+    }
+    default:
+      return null;
+  }
+}
 
 export function cloneRegion<T extends Region2D>(region: T): T {
-  if (region.kind === 'polygon') {
-    return {
-      ...region,
-      vertices: region.vertices.map(([x, y]): [number, number] => [x, y]),
-    };
+  const sanitized = sanitizeRegion(region);
+  if (sanitized) return sanitized as T;
+  if (!region || typeof region !== 'object') {
+    return { kind: 'polygon', vertices: [] } as unknown as T;
   }
-  return { ...region };
+  const meta = pickRegionMeta(region);
+  if (region.kind === 'polygon') {
+    const rawVerts = Array.isArray(region.vertices) ? region.vertices : [];
+    const vertices: Array<[number, number]> = [];
+    for (const v of rawVerts) {
+      if (Array.isArray(v) && v.length >= 2 && isFiniteNum(v[0]) && isFiniteNum(v[1])) {
+        vertices.push([normalizeZero(v[0]), normalizeZero(v[1])]);
+      }
+    }
+    return { kind: 'polygon', vertices, ...meta } as T;
+  }
+  switch (region.kind) {
+    case 'circle':
+      return { kind: 'circle', cx: region.cx, cy: region.cy, r: region.r, ...meta } as T;
+    case 'annulus':
+      return {
+        kind: 'annulus',
+        cx: region.cx,
+        cy: region.cy,
+        r_inner: region.r_inner,
+        r_outer: region.r_outer,
+        ...meta,
+      } as T;
+    case 'box':
+      return {
+        kind: 'box',
+        cx: region.cx,
+        cy: region.cy,
+        width: region.width,
+        height: region.height,
+        angle_deg: region.angle_deg,
+        ...meta,
+      } as T;
+    case 'ellipse':
+      return {
+        kind: 'ellipse',
+        cx: region.cx,
+        cy: region.cy,
+        rx: region.rx,
+        ry: region.ry,
+        angle_deg: region.angle_deg,
+        ...meta,
+      } as T;
+    case 'slit':
+      return {
+        kind: 'slit',
+        x0: region.x0,
+        y0: region.y0,
+        x1: region.x1,
+        y1: region.y1,
+        width_px: region.width_px,
+        ...meta,
+      } as T;
+    default:
+      return { kind: 'polygon', vertices: [], ...meta } as unknown as T;
+  }
 }
 
 export function cloneRegions(regions: readonly Region2D[]): Region2D[] {
-  return regions.map((r) => cloneRegion(r));
+  if (!Array.isArray(regions)) return [];
+  const out: Region2D[] = [];
+  for (const r of regions) {
+    const clean = sanitizeRegion(r);
+    if (clean) out.push(clean);
+  }
+  return out;
 }
 
 function numClose(a: number, b: number, eps = 1e-6): boolean {
   if (Number.isNaN(a) && Number.isNaN(b)) return true;
-  return Math.abs(a - b) <= eps;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return a === b;
+  const safeEps = Number.isFinite(eps) && eps >= 0 ? eps : 1e-6;
+  return Math.abs(a - b) <= safeEps;
 }
 
 export function regionEquals(a: Region2D, b: Region2D): boolean {
+  if (!a || typeof a !== 'object' || !b || typeof b !== 'object') return false;
   if (a.kind !== b.kind) return false;
-  if (a.label !== b.label || a.color !== b.color || Boolean(a.exclude) !== Boolean(b.exclude)) {
+  if (a.label !== b.label || a.color !== b.color || (a.exclude === true) !== (b.exclude === true)) {
     return false;
   }
   switch (a.kind) {
@@ -121,18 +315,27 @@ export function regionEquals(a: Region2D, b: Region2D): boolean {
     }
     case 'polygon': {
       const bb = b as Extract<Region2D, { kind: 'polygon' }>;
+      if (!Array.isArray(a.vertices) || !Array.isArray(bb.vertices)) return false;
       if (a.vertices.length !== bb.vertices.length) return false;
       for (let i = 0; i < a.vertices.length; i++) {
-        if (!numClose(a.vertices[i][0], bb.vertices[i][0]) || !numClose(a.vertices[i][1], bb.vertices[i][1])) {
+        const va = a.vertices[i];
+        const vb = bb.vertices[i];
+        if (!Array.isArray(va) || !Array.isArray(vb) || va.length < 2 || vb.length < 2) {
+          return false;
+        }
+        if (!numClose(va[0], vb[0]) || !numClose(va[1], vb[1])) {
           return false;
         }
       }
       return true;
     }
+    default:
+      return false;
   }
 }
 
 export function regionsEqual(a: readonly Region2D[], b: readonly Region2D[]): boolean {
+  if (!Array.isArray(a) || !Array.isArray(b)) return false;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i++) {
     if (!regionEquals(a[i], b[i])) return false;
@@ -141,16 +344,21 @@ export function regionsEqual(a: readonly Region2D[], b: readonly Region2D[]): bo
 }
 
 export function snapshotsEqual(a: ApertureSnapshot, b: ApertureSnapshot): boolean {
+  if (!a || typeof a !== 'object' || !b || typeof b !== 'object') return false;
   return a.activeIndex === b.activeIndex && regionsEqual(a.regions, b.regions);
 }
 
 function normalizeActiveIndex(regions: readonly Region2D[], activeIndex: number): number {
   if (regions.length === 0) return -1;
-  if (!Number.isFinite(activeIndex) || activeIndex < 0) return -1;
-  return Math.min(regions.length - 1, Math.floor(activeIndex));
+  if (typeof activeIndex !== 'number' || !Number.isFinite(activeIndex) || activeIndex < 0) return -1;
+  const idx = Math.floor(activeIndex);
+  return idx === 0 ? 0 : Math.min(regions.length - 1, idx);
 }
 
 function cloneSnapshot(snap: ApertureSnapshot): ApertureSnapshot {
+  if (!snap || typeof snap !== 'object') {
+    return { regions: [], activeIndex: -1 };
+  }
   const regions = cloneRegions(snap.regions);
   return {
     regions,
@@ -170,7 +378,7 @@ export class ApertureHistory {
   private present: ApertureSnapshot;
 
   constructor(maxSize = DEFAULT_APERTURE_HISTORY_LIMIT, initial?: ApertureSnapshot) {
-    this._maxSize = Math.max(1, Math.floor(Number.isFinite(maxSize) ? maxSize : DEFAULT_APERTURE_HISTORY_LIMIT));
+    this._maxSize = normalizeMaxSize(maxSize);
     this.present = initial
       ? cloneSnapshot(initial)
       : { regions: [], activeIndex: -1 };
@@ -224,16 +432,20 @@ export class ApertureHistory {
 
   /** Add a new region, select it, and commit a single history snapshot. */
   add(region: Region2D): ApertureSnapshot {
-    const nextRegions = [...cloneRegions(this.present.regions), cloneRegion(region)];
+    const clean = sanitizeRegion(region);
+    if (!clean) return this.current();
+    const nextRegions = [...cloneRegions(this.present.regions), clean];
     this.commit(nextRegions, nextRegions.length - 1);
     return this.current();
   }
 
   /** Replace an existing region at `index` and commit a single history snapshot. */
   updateAt(index: number, region: Region2D, activeIndex?: number): ApertureSnapshot | null {
-    if (index < 0 || index >= this.present.regions.length) return null;
+    if (!Number.isInteger(index) || index < 0 || index >= this.present.regions.length) return null;
+    const clean = sanitizeRegion(region);
+    if (!clean) return null;
     const nextRegions = cloneRegions(this.present.regions);
-    nextRegions[index] = cloneRegion(region);
+    nextRegions[index] = clean;
     const nextActive = activeIndex !== undefined ? activeIndex : index;
     const changed = this.commit(nextRegions, nextActive);
     return changed ? this.current() : null;
@@ -241,7 +453,7 @@ export class ApertureHistory {
 
   /** Delete the region at `index` and commit a single history snapshot. */
   deleteAt(index: number): ApertureSnapshot | null {
-    if (index < 0 || index >= this.present.regions.length) return null;
+    if (!Number.isInteger(index) || index < 0 || index >= this.present.regions.length) return null;
     const nextRegions = cloneRegions(this.present.regions);
     nextRegions.splice(index, 1);
     const nextActive =
@@ -255,8 +467,7 @@ export class ApertureHistory {
     if (this.present.regions.length === 0 && this.present.activeIndex === -1) {
       return null;
     }
-    this.commit([], -1);
-    return this.current();
+    return this.commit([], -1) ? this.current() : null;
   }
 
   /** Step backward one snapshot. Returns the restored snapshot or `null`. */
@@ -298,7 +509,7 @@ function pointInPolygon(px: number, py: number, vertices: readonly [number, numb
   for (let i = 0, j = vertices.length - 1; i < vertices.length; j = i++) {
     const [xi, yi] = vertices[i];
     const [xj, yj] = vertices[j];
-    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi + 1e-12) + xi;
+    const intersect = yi > py !== yj > py && px < ((xj - xi) * (py - yi)) / (yj - yi) + xi;
     if (intersect) inside = !inside;
   }
   return inside;
@@ -320,55 +531,57 @@ function hitTestSingleRegion(
   hitTolPx: number,
   handlesOnly: boolean,
 ): ApertureHitMode | null {
-  const tol = Math.max(1, hitTolPx);
-  switch (reg.kind) {
+  const clean = sanitizeRegion(reg);
+  if (!clean) return null;
+  const tol = Number.isFinite(hitTolPx) ? Math.max(1, hitTolPx) : 1;
+  switch (clean.kind) {
     case 'circle': {
-      const dist = Math.hypot(px - reg.cx, py - reg.cy);
-      const rimTol = Math.min(tol, Math.max(1, reg.r * 0.35));
-      if (Math.abs(dist - reg.r) <= rimTol) return 'resize-r';
-      if (!handlesOnly && dist <= reg.r) return 'move';
+      const dist = Math.hypot(px - clean.cx, py - clean.cy);
+      const rimTol = Math.min(tol, Math.max(1, clean.r * 0.35));
+      if (Math.abs(dist - clean.r) <= rimTol) return 'resize-r';
+      if (!handlesOnly && dist <= clean.r) return 'move';
       return null;
     }
     case 'annulus': {
-      const dist = Math.hypot(px - reg.cx, py - reg.cy);
-      const gap = Math.max(1, reg.r_outer - reg.r_inner);
-      const rimTol = Math.min(tol, Math.max(1, Math.min(reg.r_inner * 0.35, gap * 0.4)));
-      const dIn = Math.abs(dist - reg.r_inner);
-      const dOut = Math.abs(dist - reg.r_outer);
+      const dist = Math.hypot(px - clean.cx, py - clean.cy);
+      const gap = Math.max(1, clean.r_outer - clean.r_inner);
+      const rimTol = Math.min(tol, Math.max(1, Math.min(clean.r_inner * 0.35, gap * 0.4)));
+      const dIn = Math.abs(dist - clean.r_inner);
+      const dOut = Math.abs(dist - clean.r_outer);
       if (dIn <= rimTol || dOut <= rimTol) {
         return dIn <= dOut ? 'resize-inner' : 'resize-outer';
       }
-      if (!handlesOnly && dist <= reg.r_outer) return 'move';
+      if (!handlesOnly && dist <= clean.r_outer) return 'move';
       return null;
     }
     case 'box': {
       if (handlesOnly) return null;
-      const rad = (-reg.angle_deg * Math.PI) / 180;
-      const dx = px - reg.cx;
-      const dy = py - reg.cy;
+      const rad = (-clean.angle_deg * Math.PI) / 180;
+      const dx = px - clean.cx;
+      const dy = py - clean.cy;
       const lx = dx * Math.cos(rad) - dy * Math.sin(rad);
       const ly = dx * Math.sin(rad) + dy * Math.cos(rad);
-      return Math.abs(lx) <= reg.width * 0.5 && Math.abs(ly) <= reg.height * 0.5 ? 'move' : null;
+      return Math.abs(lx) <= clean.width * 0.5 && Math.abs(ly) <= clean.height * 0.5 ? 'move' : null;
     }
     case 'ellipse': {
       if (handlesOnly) return null;
-      const rad = (-reg.angle_deg * Math.PI) / 180;
-      const dx = px - reg.cx;
-      const dy = py - reg.cy;
+      const rad = (-clean.angle_deg * Math.PI) / 180;
+      const dx = px - clean.cx;
+      const dy = py - clean.cy;
       const lx = dx * Math.cos(rad) - dy * Math.sin(rad);
       const ly = dx * Math.sin(rad) + dy * Math.cos(rad);
-      const rx = Math.max(1e-6, reg.rx);
-      const ry = Math.max(1e-6, reg.ry);
+      const rx = Math.max(1e-6, clean.rx);
+      const ry = Math.max(1e-6, clean.ry);
       return (lx * lx) / (rx * rx) + (ly * ly) / (ry * ry) <= 1 ? 'move' : null;
     }
     case 'slit': {
       if (handlesOnly) return null;
-      const d = distToSegment(px, py, reg.x0, reg.y0, reg.x1, reg.y1);
-      return d <= Math.max(tol, reg.width_px * 0.5) ? 'move' : null;
+      const d = distToSegment(px, py, clean.x0, clean.y0, clean.x1, clean.y1);
+      return d <= Math.max(tol, clean.width_px * 0.5) ? 'move' : null;
     }
     case 'polygon': {
       if (handlesOnly) return null;
-      return reg.vertices.length >= 3 && pointInPolygon(px, py, reg.vertices) ? 'move' : null;
+      return clean.vertices.length >= 3 && pointInPolygon(px, py, clean.vertices) ? 'move' : null;
     }
   }
 }
@@ -385,7 +598,8 @@ export function hitTestApertureRegions(
   hitTolPx: number,
   activeIndex = -1,
 ): ApertureHitResult | null {
-  if (activeIndex >= 0 && activeIndex < regions.length) {
+  if (!Array.isArray(regions) || !Number.isFinite(px) || !Number.isFinite(py)) return null;
+  if (Number.isInteger(activeIndex) && activeIndex >= 0 && activeIndex < regions.length) {
     const handleHit = hitTestSingleRegion(regions[activeIndex], px, py, hitTolPx, true);
     if (handleHit) return { index: activeIndex, mode: handleHit };
   }
@@ -397,8 +611,8 @@ export function hitTestApertureRegions(
 }
 
 function clampCoord(val: number, max?: number): number {
-  if (max === undefined || !Number.isFinite(max) || max <= 0) return val;
-  return Math.max(0, Math.min(max, val));
+  if (max === undefined || !Number.isFinite(max) || max <= 0) return normalizeZero(val);
+  return normalizeZero(Math.max(0, Math.min(max, val)));
 }
 
 /** Translate a region by `(dx, dy)` in map pixel coordinates. */
@@ -408,59 +622,72 @@ export function translateRegion(
   dy: number,
   bounds?: ApertureMapBounds,
 ): Region2D {
-  const maxW = bounds?.width;
-  const maxH = bounds?.height;
-  switch (region.kind) {
+  const base = cloneRegion(region);
+  const safeDx = Number.isFinite(dx) ? dx : 0;
+  const safeDy = Number.isFinite(dy) ? dy : 0;
+  const maxW = bounds && isFiniteNum(bounds.width) && bounds.width > 0 ? bounds.width : undefined;
+  const maxH = bounds && isFiniteNum(bounds.height) && bounds.height > 0 ? bounds.height : undefined;
+  switch (base.kind) {
     case 'circle':
     case 'annulus':
     case 'box':
     case 'ellipse':
       return {
-        ...region,
-        cx: clampCoord(region.cx + dx, maxW),
-        cy: clampCoord(region.cy + dy, maxH),
+        ...base,
+        cx: isFiniteNum(base.cx) ? clampCoord(base.cx + safeDx, maxW) : base.cx,
+        cy: isFiniteNum(base.cy) ? clampCoord(base.cy + safeDy, maxH) : base.cy,
       };
     case 'slit': {
-      let effDx = dx;
-      let effDy = dy;
-      if (maxW !== undefined && maxW > 0) {
-        const minX = Math.min(region.x0, region.x1);
-        const maxX = Math.max(region.x0, region.x1);
+      if (!isFiniteNum(base.x0) || !isFiniteNum(base.y0) || !isFiniteNum(base.x1) || !isFiniteNum(base.y1)) {
+        return base;
+      }
+      let effDx = safeDx;
+      let effDy = safeDy;
+      if (maxW !== undefined) {
+        const minX = Math.min(base.x0, base.x1);
+        const maxX = Math.max(base.x0, base.x1);
         effDx = Math.max(-minX, Math.min(maxW - maxX, effDx));
       }
-      if (maxH !== undefined && maxH > 0) {
-        const minY = Math.min(region.y0, region.y1);
-        const maxY = Math.max(region.y0, region.y1);
+      if (maxH !== undefined) {
+        const minY = Math.min(base.y0, base.y1);
+        const maxY = Math.max(base.y0, base.y1);
         effDy = Math.max(-minY, Math.min(maxH - maxY, effDy));
       }
       return {
-        ...region,
-        x0: region.x0 + effDx,
-        y0: region.y0 + effDy,
-        x1: region.x1 + effDx,
-        y1: region.y1 + effDy,
+        ...base,
+        x0: normalizeZero(base.x0 + effDx),
+        y0: normalizeZero(base.y0 + effDy),
+        x1: normalizeZero(base.x1 + effDx),
+        y1: normalizeZero(base.y1 + effDy),
       };
     }
     case 'polygon': {
-      let effDx = dx;
-      let effDy = dy;
-      if (bounds && region.vertices.length > 0) {
+      let effDx = safeDx;
+      let effDy = safeDy;
+      if (base.vertices.length > 0 && (maxW !== undefined || maxH !== undefined)) {
         let minX = Infinity;
         let maxX = -Infinity;
         let minY = Infinity;
         let maxY = -Infinity;
-        for (const [vx, vy] of region.vertices) {
+        for (const [vx, vy] of base.vertices) {
           if (vx < minX) minX = vx;
           if (vx > maxX) maxX = vx;
           if (vy < minY) minY = vy;
           if (vy > maxY) maxY = vy;
         }
-        effDx = Math.max(-minX, Math.min(bounds.width - maxX, effDx));
-        effDy = Math.max(-minY, Math.min(bounds.height - maxY, effDy));
+        if (maxW !== undefined) {
+          effDx = Math.max(-minX, Math.min(maxW - maxX, effDx));
+        }
+        if (maxH !== undefined) {
+          effDy = Math.max(-minY, Math.min(maxH - maxY, effDy));
+        }
       }
       return {
-        ...region,
-        vertices: region.vertices.map(([vx, vy]): [number, number] => [vx + effDx, vy + effDy]),
+        ...base,
+        vertices: base.vertices.map(([vx, vy]): [number, number] => [
+          normalizeZero(vx + effDx),
+          normalizeZero(vy + effDy),
+        ]),
       };
     }
   }
@@ -474,23 +701,39 @@ export function resizeRegion(
   py: number,
   bounds?: ApertureMapBounds,
 ): Region2D {
-  const maxR = bounds ? Math.max(4, Math.hypot(bounds.width, bounds.height)) : 1e6;
-  if (region.kind === 'circle' && mode === 'resize-r') {
-    const r = Math.max(1.5, Math.min(maxR, Math.hypot(px - region.cx, py - region.cy)));
-    return { ...region, r };
+  const base = cloneRegion(region);
+  if (!Number.isFinite(px) || !Number.isFinite(py)) {
+    return base;
   }
-  if (region.kind === 'annulus') {
-    const dist = Math.hypot(px - region.cx, py - region.cy);
+  const hasValidBounds =
+    Boolean(bounds) &&
+    isFiniteNum(bounds!.width) &&
+    isFiniteNum(bounds!.height) &&
+    bounds!.width > 0 &&
+    bounds!.height > 0;
+  const maxR = hasValidBounds ? Math.max(4, Math.hypot(bounds!.width, bounds!.height)) : 1e6;
+  if (base.kind === 'circle' && mode === 'resize-r' && isFiniteNum(base.cx) && isFiniteNum(base.cy)) {
+    const r = Math.max(1.5, Math.min(maxR, Math.hypot(px - base.cx, py - base.cy)));
+    return { ...base, r: normalizeZero(r) };
+  }
+  if (
+    base.kind === 'annulus' &&
+    isFiniteNum(base.cx) &&
+    isFiniteNum(base.cy) &&
+    isFiniteNum(base.r_inner) &&
+    isFiniteNum(base.r_outer)
+  ) {
+    const dist = Math.hypot(px - base.cx, py - base.cy);
     if (mode === 'resize-inner') {
-      const r_inner = Math.max(1.0, Math.min(Math.max(1.0, region.r_outer - 1.0), dist));
-      return { ...region, r_inner };
+      const r_inner = Math.max(1.0, Math.min(Math.max(1.0, base.r_outer - 1.0), dist));
+      return { ...base, r_inner: normalizeZero(r_inner) };
     }
     if (mode === 'resize-outer') {
-      const r_outer = Math.max(region.r_inner + 1.0, Math.min(maxR, dist));
-      return { ...region, r_outer };
+      const r_outer = Math.max(base.r_inner + 1.0, Math.min(maxR, dist));
+      return { ...base, r_outer: normalizeZero(r_outer) };
     }
   }
-  return cloneRegion(region);
+  return base;
 }
 
 /**
@@ -500,6 +743,7 @@ export function resizeRegion(
  * - `Delete` / `Backspace` (unmodified) -> `'delete'`
  */
 export function matchApertureShortcut(e: ApertureShortcutKeyLike): ApertureShortcutAction | null {
+  if (!e || typeof e !== 'object') return null;
   const key = typeof e.key === 'string' ? e.key : '';
   const lower = key.toLowerCase();
   if ((e.ctrlKey || e.metaKey) && !e.altKey) {
