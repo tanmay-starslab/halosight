@@ -12,14 +12,17 @@
 
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Default persistent derived cache budget (`512 MB`), overridable via `CGS_DERIVED_CACHE_MAX_MB`.
 pub const DEFAULT_DERIVED_CACHE_MAX_MB: u64 = 512;
+
+/// Minimum age before an orphaned `.cgsbin.tmp.*` file is reaped during eviction sweeps.
+const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -224,10 +227,11 @@ impl DerivedDiskCache {
     }
 
     fn entry_path(&self, digest: &str) -> PathBuf {
-        let mut path = PathBuf::with_capacity(self.dir.as_os_str().len() + digest.len() + 12);
-        path.push(&self.dir);
-        path.push(&digest[..2]);
-        if digest.len() == 64 && digest.is_ascii() {
+        let is_safe_hex = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+        if is_safe_hex {
+            let mut path = PathBuf::with_capacity(self.dir.as_os_str().len() + 76);
+            path.push(&self.dir);
+            path.push(&digest[..2]);
             let mut fname = [0u8; 71];
             fname[..64].copy_from_slice(digest.as_bytes());
             fname[64..].copy_from_slice(b".cgsbin");
@@ -236,8 +240,119 @@ impl DerivedDiskCache {
                 return path;
             }
         }
-        path.push(format!("{digest}.cgsbin"));
-        path
+        // Defense in depth: never slice short/non-UTF-8 strings or allow path traversal.
+        let safe_digest = sha256_hex(digest.as_bytes());
+        self.dir
+            .join(&safe_digest[..2])
+            .join(format!("{safe_digest}.cgsbin"))
+    }
+
+    fn ensure_shard_dir_not_symlink(parent: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "derived cache shard directory is not a regular directory",
+            )),
+            Ok(_) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn drop_lru_entry(&self, digest: &str) {
+        if let Ok(mut map) = self.lru_lock.lock() {
+            map.remove(digest);
+        }
+    }
+
+    fn open_regular_entry(path: &Path) -> io::Result<fs::File> {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        opts.open(path)
+    }
+
+    fn read_entry_bytes(&self, digest: &str) -> Option<(Vec<u8>, PathBuf)> {
+        let path = self.entry_path(digest);
+        if let Some(parent) = path.parent() {
+            if Self::ensure_shard_dir_not_symlink(parent).is_err() {
+                self.drop_lru_entry(digest);
+                return None;
+            }
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) => {
+                if err.kind() == io::ErrorKind::NotFound {
+                    self.drop_lru_entry(digest);
+                }
+                return None;
+            }
+        };
+        if !meta.file_type().is_file() {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&path);
+            }
+            self.drop_lru_entry(digest);
+            return None;
+        }
+        if meta.len() > self.max_bytes {
+            let _ = fs::remove_file(&path);
+            self.drop_lru_entry(digest);
+            return None;
+        }
+        let file = match Self::open_regular_entry(&path) {
+            Ok(f) => f,
+            Err(_) => {
+                self.drop_lru_entry(digest);
+                return None;
+            }
+        };
+        let Ok(open_meta) = file.metadata() else {
+            return None;
+        };
+        if !open_meta.is_file() || open_meta.len() > self.max_bytes {
+            if open_meta.is_file() && open_meta.len() > self.max_bytes {
+                let _ = fs::remove_file(&path);
+            }
+            self.drop_lru_entry(digest);
+            return None;
+        }
+        let cap = open_meta.len().min(self.max_bytes).min(usize::MAX as u64) as usize;
+        let mut buf = Vec::with_capacity(cap);
+        if file
+            .take(self.max_bytes.saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return None;
+        }
+        if (buf.len() as u64) > self.max_bytes {
+            let _ = fs::remove_file(&path);
+            self.drop_lru_entry(digest);
+            return None;
+        }
+        Some((buf, path))
+    }
+
+    fn touch_entry_hit(&self, digest: &str, path: &Path) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+        self.record_access(digest);
+        // Best-effort mtime touch so cross-restart LRU eviction reflects recent hits.
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        if let Ok(file) = opts.open(path) {
+            let _ = file.set_modified(SystemTime::now());
+        }
     }
 
     fn record_access(&self, digest: &str) {
@@ -256,18 +371,12 @@ impl DerivedDiskCache {
     pub fn get(&self, key: &DerivedCacheKey) -> Option<Vec<u8>> {
         let _clear_guard = self.clear_lock.read().unwrap_or_else(|e| e.into_inner());
         let digest = key.digest_hex();
-        let path = self.entry_path(&digest);
-        match fs::read(&path) {
-            Ok(bytes) => {
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                self.record_access(&digest);
-                // Best-effort mtime touch so cross-restart LRU eviction reflects recent hits.
-                if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
-                    let _ = file.set_modified(SystemTime::now());
-                }
+        match self.read_entry_bytes(&digest) {
+            Some((bytes, path)) => {
+                self.touch_entry_hit(&digest, &path);
                 Some(bytes)
             }
-            Err(_) => {
+            None => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
                 None
             }
@@ -283,10 +392,54 @@ impl DerivedDiskCache {
     pub fn remove(&self, key: &DerivedCacheKey) {
         let _clear_guard = self.clear_lock.read().unwrap_or_else(|e| e.into_inner());
         let digest = key.digest_hex();
-        let _ = fs::remove_file(self.entry_path(&digest));
-        if let Ok(mut map) = self.lru_lock.lock() {
-            map.remove(&digest);
+        let target = self.entry_path(&digest);
+        if let Some(parent) = target.parent() {
+            if Self::ensure_shard_dir_not_symlink(parent).is_ok() {
+                let _ = fs::remove_file(&target);
+            }
         }
+        self.drop_lru_entry(&digest);
+    }
+
+    fn create_unique_tmp_file(target: &Path) -> io::Result<(PathBuf, fs::File)> {
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = target.with_extension(format!("cgsbin.tmp.{pid}.{seq}"));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)
+            {
+                Ok(file) => return Ok((tmp_path, file)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary cache file",
+        ))
+    }
+
+    fn write_and_commit_tmp(&self, digest: &str, target: &Path, parts: &[&[u8]]) -> io::Result<()> {
+        let (tmp_path, mut file) = Self::create_unique_tmp_file(target)?;
+        let write_res = (|| -> io::Result<()> {
+            for part in parts {
+                file.write_all(part)?;
+            }
+            file.flush()?;
+            drop(file);
+            fs::rename(&tmp_path, target)
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.record_access(digest);
+        let _ = self.enforce_lru_budget(digest);
+        Ok(())
     }
 
     /// Like [`Self::put`], but writes the concatenation of `parts` without building it in memory.
@@ -294,6 +447,9 @@ impl DerivedDiskCache {
         let _clear_guard = self.clear_lock.read().unwrap_or_else(|e| e.into_inner());
         let digest = key.digest_hex();
         let target = self.entry_path(&digest);
+        if let Some(parent) = target.parent() {
+            Self::ensure_shard_dir_not_symlink(parent)?;
+        }
         let total_part_bytes: u64 = parts
             .iter()
             .fold(0u64, |acc, p| acc.saturating_add(p.len() as u64));
@@ -302,9 +458,7 @@ impl DerivedDiskCache {
         // removing any stale entry for `key` without evicting unrelated cache entries.
         if total_part_bytes > self.max_bytes {
             let _ = fs::remove_file(&target);
-            if let Ok(mut map) = self.lru_lock.lock() {
-                map.remove(&digest);
-            }
+            self.drop_lru_entry(&digest);
             return Ok(());
         }
 
@@ -315,62 +469,46 @@ impl DerivedDiskCache {
 
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)?;
+            Self::ensure_shard_dir_not_symlink(parent)?;
         }
-
-        let write_tmp = |tmp_path: &Path| -> io::Result<()> {
-            let mut file = fs::File::create(tmp_path)?;
-            for part in parts {
-                file.write_all(part)?;
-            }
-            file.flush()
-        };
-
-        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let tmp_path = target.with_extension(format!("cgsbin.tmp.{pid}.{seq}"));
 
         // A failed write (e.g. disk full) must not leave a tmp file the LRU scan never counts.
         // On ENOSPC / StorageFull, evict remaining cache entries once and retry the write.
-        if let Err(err) = write_tmp(&tmp_path) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Err(err) = self.write_and_commit_tmp(&digest, &target, parts) {
             if is_disk_full_error(&err) {
                 let (evicted, _, _) = self.enforce_lru_budget_to(&digest, 0);
                 if evicted > 0 {
-                    let retry_seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let retry_tmp =
-                        target.with_extension(format!("cgsbin.tmp.{pid}.{retry_seq}"));
-                    if let Err(retry_err) = write_tmp(&retry_tmp) {
-                        let _ = fs::remove_file(&retry_tmp);
-                        return Err(retry_err);
-                    }
-                    if let Err(rename_err) = fs::rename(&retry_tmp, &target) {
-                        let _ = fs::remove_file(&retry_tmp);
-                        return Err(rename_err);
-                    }
-                    self.writes.fetch_add(1, Ordering::Relaxed);
-                    self.record_access(&digest);
-                    let _ = self.enforce_lru_budget(&digest);
-                    return Ok(());
+                    return self.write_and_commit_tmp(&digest, &target, parts);
                 }
             }
             return Err(err);
         }
-
-        if let Err(err) = fs::rename(&tmp_path, &target) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
-        }
-
-        self.writes.fetch_add(1, Ordering::Relaxed);
-        self.record_access(&digest);
-        let _ = self.enforce_lru_budget(&digest);
         Ok(())
     }
 
     /// Look up and deserialize a JSON-encoded derived product.
+    ///
+    /// Automatically removes corrupt or schema-mismatched entries so they cannot pin
+    /// cache budget or repeatedly fail deserialization.
     pub fn get_json<T: DeserializeOwned>(&self, key: &DerivedCacheKey) -> Option<T> {
-        let bytes = self.get(key)?;
-        serde_json::from_slice(&bytes).ok()
+        let _clear_guard = self.clear_lock.read().unwrap_or_else(|e| e.into_inner());
+        let digest = key.digest_hex();
+        let Some((bytes, path)) = self.read_entry_bytes(&digest) else {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            return None;
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(value) => {
+                self.touch_entry_hit(&digest, &path);
+                Some(value)
+            }
+            Err(_) => {
+                let _ = fs::remove_file(&path);
+                self.drop_lru_entry(&digest);
+                self.misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     /// Serialize and atomically store a JSON-encoded derived product.
@@ -393,7 +531,7 @@ impl DerivedDiskCache {
         let _evict_guard = self.evict_lock.lock().unwrap_or_else(|e| e.into_inner());
         let entries = self.scan_entries();
         let cleared_files = entries.len() as u64;
-        let freed_bytes: u64 = entries.iter().map(|e| e.size).sum();
+        let freed_bytes: u64 = entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.size));
         if self.dir.exists() {
             if let Err(err) = fs::remove_dir_all(&self.dir) {
                 if err.kind() != io::ErrorKind::NotFound {
@@ -417,7 +555,7 @@ impl DerivedDiskCache {
     /// Scan `<cache_root>/derived` and return entry count, total bytes, and counters.
     pub fn stats(&self) -> DerivedCacheStats {
         let entries = self.scan_entries();
-        let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+        let total_bytes: u64 = entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.size));
         DerivedCacheStats {
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
@@ -435,7 +573,10 @@ impl DerivedDiskCache {
         };
         for shard in shards.flatten() {
             let shard_path = shard.path();
-            if !shard_path.is_dir() {
+            let Ok(shard_meta) = shard.metadata() else {
+                continue;
+            };
+            if !shard_meta.is_dir() {
                 continue;
             }
             let Ok(files) = fs::read_dir(&shard_path) else {
@@ -446,28 +587,74 @@ impl DerivedDiskCache {
                 let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
                     continue;
                 };
-                let Some(stem) = fname.strip_suffix(".cgsbin") else {
-                    continue;
-                };
                 if let Ok(meta) = file.metadata() {
-                    let digest = stem.to_string();
-                    let mtime_ns = meta
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                        .map(|d| d.as_nanos())
-                        .unwrap_or(0);
-                    out.push(DiskEntryMeta {
-                        path: p,
-                        digest,
-                        size: meta.len(),
-                        mtime_ns,
-                        seq: 0,
-                    });
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    if let Some(stem) = fname.strip_suffix(".cgsbin") {
+                        let digest = stem.to_string();
+                        let mtime_ns = meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_nanos())
+                            .unwrap_or(0);
+                        out.push(DiskEntryMeta {
+                            path: p,
+                            digest,
+                            size: meta.len(),
+                            mtime_ns,
+                            seq: 0,
+                        });
+                    }
                 }
             }
         }
         out
+    }
+
+    fn cleanup_stale_tmp_files(&self) {
+        let now = SystemTime::now();
+        let Ok(shards) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for shard in shards.flatten() {
+            let Ok(shard_meta) = shard.metadata() else {
+                continue;
+            };
+            if !shard_meta.is_dir() {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let p = file.path();
+                let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Some((stem, _)) = fname.split_once(".cgsbin.tmp.") else {
+                    continue;
+                };
+                if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let Ok(meta) = file.metadata() else {
+                    continue;
+                };
+                if !meta.is_file() {
+                    continue;
+                }
+                let is_stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age >= STALE_TMP_AGE);
+                if is_stale {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+        }
     }
 
     fn enforce_lru_budget(&self, keep_digest: &str) -> io::Result<()> {
@@ -478,14 +665,13 @@ impl DerivedDiskCache {
     fn enforce_lru_budget_to(&self, keep_digest: &str, target_bytes: u64) -> (u64, u64, u64) {
         // Serialize eviction sweeps separately from `lru_lock` so concurrent `get()` /
         // `record_access()` calls never stall behind 256-shard directory scans or unlinks.
-        let Ok(_evict_guard) = self.evict_lock.lock() else {
-            return (0, 0, 0);
-        };
+        let _evict_guard = self.evict_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut entries = self.scan_entries();
-        let mut total_bytes: u64 = entries.iter().map(|e| e.size).sum();
+        let mut total_bytes: u64 = entries.iter().fold(0u64, |acc, e| acc.saturating_add(e.size));
         if total_bytes <= target_bytes {
             return (0, 0, total_bytes);
         }
+        self.cleanup_stale_tmp_files();
 
         // Briefly lock `lru_lock` only to snapshot in-memory access sequence numbers in place.
         if let Ok(access_map) = self.lru_lock.lock() {
@@ -1217,5 +1403,159 @@ mod tests {
 
         fs::set_permissions(&derived_dir, fs::Permissions::from_mode(0o755)).unwrap();
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_derived_cache_entry_path_guards_traversal_and_short_digests() {
+        let root = unique_temp_dir("entry-path-safe");
+        let cache = DerivedDiskCache::new(&root);
+
+        for bad in ["", "a", "../escape", "../../etc/passwd", "éééé"] {
+            let p = cache.entry_path(bad);
+            assert!(
+                p.starts_with(cache.dir()),
+                "entry_path({bad:?}) escaped cache dir: {}",
+                p.display()
+            );
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap();
+            assert_eq!(stem.len(), 64);
+            assert!(stem.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_derived_cache_get_json_recovers_corrupt_and_nan_entries() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Payload {
+            values: Vec<f64>,
+        }
+        let root = unique_temp_dir("json-recover");
+        let cache = DerivedDiskCache::new(&root).with_max_bytes(16 * 1024);
+
+        // 1. Corrupt truncated JSON is evicted on read and counted as a miss.
+        let k_corrupt = DerivedCacheKey::from_parts("snap.h5", 10, 1, "corrupt");
+        cache.put(&k_corrupt, b"{\"values\":[1.0, ").unwrap();
+        assert_eq!(cache.stats().entry_count, 1);
+        assert!(cache.get_json::<Payload>(&k_corrupt).is_none());
+        assert_eq!(cache.stats().hits, 0);
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().entry_count, 0);
+        assert_eq!(cache.lru_len(), 0);
+
+        // 2. NaN/Inf floats serialize to JSON null via serde_json; reading back into Vec<f64>
+        //    fails deserialization, removes the poisoned entry, and returns None cleanly.
+        let k_nan = DerivedCacheKey::from_parts("snap.h5", 10, 1, "nan");
+        let poisoned = Payload {
+            values: vec![1.0, f64::NAN, f64::INFINITY],
+        };
+        cache.put_json(&k_nan, &poisoned).unwrap();
+        assert_eq!(cache.stats().entry_count, 1);
+        assert!(cache.get_json::<Payload>(&k_nan).is_none());
+        assert_eq!(cache.stats().entry_count, 0);
+        assert_eq!(cache.lru_len(), 0);
+
+        // Subsequent valid write under the same key succeeds.
+        let good = Payload {
+            values: vec![1.0, 2.0, 3.0],
+        };
+        cache.put_json(&k_nan, &good).unwrap();
+        assert_eq!(cache.get_json::<Payload>(&k_nan), Some(good));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_derived_cache_rejects_oversized_on_disk_entry_and_reaps_stale_tmp() {
+        let root = unique_temp_dir("oversized-disk-and-tmp");
+        let cache = DerivedDiskCache::new(&root).with_max_bytes(2048);
+
+        // Plant an oversized file (> max_bytes) directly at a key path.
+        let k_huge = DerivedCacheKey::from_parts("snap.h5", 10, 1, "huge-on-disk");
+        let digest = k_huge.digest_hex();
+        let target = cache.entry_path(&digest);
+        fs::create_dir_all(target.parent().unwrap()).unwrap();
+        fs::write(&target, vec![0xAAu8; 4096]).unwrap();
+        assert!(cache.get(&k_huge).is_none());
+        assert!(!target.exists(), "oversized entry on disk must be removed on get()");
+
+        // Plant an old orphan tmp file and a fresh active tmp file.
+        let stale_tmp = target.with_extension("cgsbin.tmp.99999.1");
+        let fresh_tmp = target.with_extension("cgsbin.tmp.99999.2");
+        fs::write(&stale_tmp, b"orphan").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        fs::write(&fresh_tmp, b"in-flight").unwrap();
+
+        // Trigger eviction sweep by inserting > max_bytes across two entries.
+        let k1 = DerivedCacheKey::from_parts("snap.h5", 10, 1, "a");
+        let k2 = DerivedCacheKey::from_parts("snap.h5", 10, 1, "b");
+        cache.put(&k1, &[1u8; 1500]).unwrap();
+        cache.put(&k2, &[2u8; 1500]).unwrap();
+        assert!(!stale_tmp.exists(), "stale orphan tmp file must be reaped");
+        assert!(fresh_tmp.exists(), "fresh in-flight tmp file must be preserved");
+        assert!(cache.stats().total_bytes <= 2048);
+
+        // Directory masquerading as .cgsbin is ignored by scan_entries and get().
+        let k_dir = DerivedCacheKey::from_parts("snap.h5", 10, 1, "fake-dir");
+        let dir_entry = cache.entry_path(&k_dir.digest_hex());
+        fs::create_dir_all(&dir_entry).unwrap();
+        assert!(cache.get(&k_dir).is_none());
+        assert_eq!(cache.stats().entry_count, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_derived_cache_rejects_symlink_entry_and_symlink_shard_dir() {
+        use std::os::unix::fs::symlink;
+
+        let root = unique_temp_dir("symlink-safety");
+        let outside = root.join("outside.txt");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, b"secret-outside-data").unwrap();
+
+        let cache = DerivedDiskCache::new(&root).with_max_bytes(16 * 1024);
+        let k_link = DerivedCacheKey::from_parts("snap.h5", 10, 1, "sym-entry");
+        let entry = cache.entry_path(&k_link.digest_hex());
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        symlink(&outside, &entry).unwrap();
+
+        assert!(cache.get(&k_link).is_none(), "symlink cache entry must be rejected");
+        assert!(!entry.exists() && fs::symlink_metadata(&entry).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"secret-outside-data");
+
+        // Symlinked shard directory must be rejected by put() and get().
+        let k_dir_link = DerivedCacheKey::from_parts("snap.h5", 10, 1, "sym-shard-dir");
+        let target_in_dir = cache.entry_path(&k_dir_link.digest_hex());
+        let shard_dir = target_in_dir.parent().unwrap();
+        let outside_dir = root.join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        if shard_dir.exists() {
+            fs::remove_dir_all(shard_dir).unwrap();
+        }
+        symlink(&outside_dir, shard_dir).unwrap();
+
+        assert!(cache.put(&k_dir_link, b"nope").is_err());
+        assert!(cache.get(&k_dir_link).is_none());
+        assert!(fs::read_dir(&outside_dir).unwrap().next().is_none());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_derived_cache_key_disambiguates_query_and_rejects_empty_paths() {
+        assert!(DerivedCacheKey::from_paths::<&Path>(&[], "q=1").is_err());
+        let a = DerivedCacheKey::from_parts("/sim/a.h5", 100, 1, "field=nH|r=10");
+        let b = DerivedCacheKey::from_parts("/sim/a.h5", 100, 1, "field=nH|r=20");
+        let c = DerivedCacheKey::from_parts("/sim/a.h5", 101, 1, "field=nH|r=10");
+        let d = DerivedCacheKey::from_parts("/sim/a.h5", 100, 2, "field=nH|r=10");
+        let digests = [a.digest_hex(), b.digest_hex(), c.digest_hex(), d.digest_hex()];
+        let unique: std::collections::HashSet<&str> = digests.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), 4);
     }
 }
