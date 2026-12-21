@@ -30,6 +30,17 @@ export const WORKSPACE_STORAGE_KEY = 'cgs_workspace_v1';
 export const UI_MODE_STORAGE_KEY = 'cgs.uiMode';
 export const EXPERIENCE_MODE_STORAGE_KEY = 'cgs.experienceMode';
 const LEGACY_THEME_KEY = 'cgs-theme';
+const FORBIDDEN_STATE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function getOwnProp(obj: Record<string, unknown>, key: string): unknown {
+  return !FORBIDDEN_STATE_KEYS.has(key) && Object.prototype.hasOwnProperty.call(obj, key)
+    ? obj[key]
+    : undefined;
+}
 
 export interface PersistedWorkspaceState {
   scale: ScaleId;
@@ -235,12 +246,12 @@ export function readPersistedDefaultScale(): ScaleId | undefined {
     if (typeof localStorage === 'undefined') return undefined;
     const raw = localStorage.getItem('cgs_studio_settings_v1');
     if (!raw) return undefined;
-    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    const candidate =
-      parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)
-        ? (parsed.settings as Record<string, unknown>).defaultScale
-        : parsed.defaultScale;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainRecord(parsed)) return undefined;
+    const settings = getOwnProp(parsed, 'settings');
+    const candidate = isPlainRecord(settings)
+      ? getOwnProp(settings, 'defaultScale')
+      : getOwnProp(parsed, 'defaultScale');
     if (isValidScale(candidate)) return candidate;
   } catch {
     // ignore storage errors
@@ -250,6 +261,7 @@ export function readPersistedDefaultScale(): ScaleId | undefined {
 
 function readPersistedUiMode(): UiMode | undefined {
   try {
+    if (typeof localStorage === 'undefined') return undefined;
     const saved = localStorage.getItem(UI_MODE_STORAGE_KEY);
     if (isValidUiMode(saved)) return saved;
   } catch {
@@ -271,6 +283,7 @@ export function readPersistedExperienceMode(): ExperienceMode | undefined {
 
 function readLegacyTheme(): ThemeMode | undefined {
   try {
+    if (typeof localStorage === 'undefined') return undefined;
     const saved = localStorage.getItem(LEGACY_THEME_KEY);
     if (isValidTheme(saved)) return saved;
   } catch {
@@ -281,42 +294,53 @@ function readLegacyTheme(): ThemeMode | undefined {
 
 function readPersistedWorkspace(): Partial<PersistedWorkspaceState> {
   try {
+    if (typeof localStorage === 'undefined') return {};
     const raw = localStorage.getItem(WORKSPACE_STORAGE_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== 'object') return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!isPlainRecord(parsed)) return {};
 
     const out: Partial<PersistedWorkspaceState> = {};
-    if (typeof parsed.scale === 'string') {
-      const up = parsed.scale.trim().toUpperCase();
+    const rawScale = getOwnProp(parsed, 'scale');
+    if (typeof rawScale === 'string') {
+      const up = rawScale.trim().toUpperCase();
       if (isValidScale(up)) out.scale = up;
     }
-    if (typeof parsed.objectId === 'string' && parsed.objectId.trim().length > 0) {
-      out.objectId = parsed.objectId.trim();
+    const rawObjectId = getOwnProp(parsed, 'objectId');
+    if (typeof rawObjectId === 'string' && rawObjectId.trim().length > 0) {
+      out.objectId = rawObjectId.trim();
     }
-    if (isValidTheme(parsed.theme)) {
-      out.theme = parsed.theme;
+    const rawTheme = getOwnProp(parsed, 'theme');
+    if (isValidTheme(rawTheme)) {
+      out.theme = rawTheme;
     }
-    if (isValidLayout(parsed.layoutMode)) {
-      out.layoutMode = parsed.layoutMode;
+    const rawLayout = getOwnProp(parsed, 'layoutMode');
+    if (isValidLayout(rawLayout)) {
+      out.layoutMode = rawLayout;
     }
-    if (typeof parsed.swapPanes === 'boolean') {
-      out.swapPanes = parsed.swapPanes;
+    const rawSwap = getOwnProp(parsed, 'swapPanes');
+    if (typeof rawSwap === 'boolean') {
+      out.swapPanes = rawSwap;
     }
-    if (typeof parsed.railCollapsed === 'boolean') {
-      out.railCollapsed = parsed.railCollapsed;
+    const rawRail = getOwnProp(parsed, 'railCollapsed');
+    if (typeof rawRail === 'boolean') {
+      out.railCollapsed = rawRail;
     }
-    if (isValidUiMode(parsed.uiMode)) {
-      out.uiMode = parsed.uiMode;
+    const rawUiMode = getOwnProp(parsed, 'uiMode');
+    if (isValidUiMode(rawUiMode)) {
+      out.uiMode = rawUiMode;
     }
-    if (isValidExperienceMode(parsed.experienceMode)) {
-      out.experienceMode = parsed.experienceMode;
+    const rawExpMode = getOwnProp(parsed, 'experienceMode');
+    if (isValidExperienceMode(rawExpMode)) {
+      out.experienceMode = rawExpMode;
     }
-    if (typeof parsed.soundMuted === 'boolean') {
-      out.soundMuted = parsed.soundMuted;
+    const rawMuted = getOwnProp(parsed, 'soundMuted');
+    if (typeof rawMuted === 'boolean') {
+      out.soundMuted = rawMuted;
     }
-    if (typeof parsed.colorblindSafe === 'boolean') {
-      out.colorblindSafe = parsed.colorblindSafe;
+    const rawCvd = getOwnProp(parsed, 'colorblindSafe');
+    if (typeof rawCvd === 'boolean') {
+      out.colorblindSafe = rawCvd;
     }
     return out;
   } catch {
@@ -793,26 +817,27 @@ export class StudioStore {
       syncHash &&
       !pendingObj &&
       !this.suppressHashSync &&
-      typeof window !== 'undefined' &&
-      typeof window.history?.replaceState === 'function'
+      typeof window !== 'undefined'
     ) {
-      const nextHash = this.getShareableHash();
-      const sp = new URLSearchParams(window.location.search);
-      const hadModeParam = sp.has('mode');
-      if (this.state.uiMode === 'explorer' || hadModeParam) {
-        sp.set('mode', this.state.uiMode);
-      }
-      const nextSearch = sp.toString() ? `?${sp.toString()}` : '';
-      if (window.location.hash !== nextHash || window.location.search !== nextSearch) {
-        try {
-          window.history.replaceState(
-            window.history.state,
-            '',
-            `${window.location.pathname}${nextSearch}${nextHash}`,
-          );
-        } catch {
-          // ignore restricted history environments
+      try {
+        if (typeof window.history?.replaceState === 'function') {
+          const nextHash = this.getShareableHash();
+          const sp = new URLSearchParams(window.location.search);
+          const hadModeParam = sp.has('mode');
+          if (this.state.uiMode === 'explorer' || hadModeParam) {
+            sp.set('mode', this.state.uiMode);
+          }
+          const nextSearch = sp.toString() ? `?${sp.toString()}` : '';
+          if (window.location.hash !== nextHash || window.location.search !== nextSearch) {
+            window.history.replaceState(
+              window.history.state,
+              '',
+              `${window.location.pathname}${nextSearch}${nextHash}`,
+            );
+          }
         }
+      } catch {
+        // ignore restricted history environments
       }
     }
   }
@@ -823,6 +848,7 @@ export class StudioStore {
     const parsed = parseWorkspaceHash(hashStr);
     if (Object.keys(parsed).length === 0) return false;
 
+    const prevSuppress = this.suppressHashSync;
     this.suppressHashSync = true;
     try {
       if (parsed.soundMuted !== undefined && uisfx.isEnabled() === parsed.soundMuted) {
@@ -865,13 +891,18 @@ export class StudioStore {
       if (!targetObj && !deferredHashObject && parsed.scale && parsed.scale !== this.state.activeScale) {
         targetObj = getDefaultObjectForScale(parsed.scale);
       }
+      if (!deferredHashObject && (parsed.objectId || parsed.scale)) {
+        // Cancel any stale deferred object lookup so it cannot hijack after this navigation settles.
+        this.pendingCatalogObject = null;
+        this.pendingCatalogToken += 1;
+      }
       if (targetObj && targetObj.id !== this.state.activeObject.id) {
         this.selectObject(targetObj);
       } else if (deferredHashObject) {
         this.schedulePendingCatalogReconcile();
       }
     } finally {
-      this.suppressHashSync = false;
+      this.suppressHashSync = prevSuppress;
     }
 
     this.persistWorkspace(true);
@@ -879,34 +910,46 @@ export class StudioStore {
   }
 
   patch(partial: Partial<StudioState>): void {
+    if (!partial || typeof partial !== 'object') return;
     const changed = new Set<keyof StudioState>();
+    const safePatch: Partial<StudioState> = {};
     for (const key of Object.keys(partial) as (keyof StudioState)[]) {
+      if (FORBIDDEN_STATE_KEYS.has(key)) continue;
       if (this.state[key] !== partial[key]) {
         changed.add(key);
+        (safePatch as Record<string, unknown>)[key] = partial[key];
       }
     }
     if (changed.size === 0) return;
 
-    this.state = { ...this.state, ...partial };
+    this.state = { ...this.state, ...safePatch };
 
-    if (changed.has('theme')) {
-      document.documentElement.classList.add('theme-switching');
-      document.documentElement.setAttribute('data-theme', this.state.theme);
-      void document.documentElement.offsetWidth;
-      requestAnimationFrame(() => document.documentElement.classList.remove('theme-switching'));
+    const rootEl = typeof document !== 'undefined' ? document.documentElement : null;
+    if (rootEl && changed.has('theme')) {
+      const canRaf = typeof requestAnimationFrame === 'function';
+      if (canRaf) {
+        rootEl.classList.add('theme-switching');
+      }
+      rootEl.setAttribute('data-theme', this.state.theme);
+      if (canRaf) {
+        void rootEl.offsetWidth;
+        requestAnimationFrame(() => rootEl.classList.remove('theme-switching'));
+      }
     }
 
-    if (changed.has('colorblindSafe')) {
-      document.documentElement.setAttribute('data-cvd', String(this.state.colorblindSafe));
+    if (rootEl && changed.has('colorblindSafe')) {
+      rootEl.setAttribute('data-cvd', String(this.state.colorblindSafe));
     }
 
-    if (changed.has('uiMode')) {
-      document.documentElement.dataset.uiMode = this.state.uiMode;
+    if (rootEl && changed.has('uiMode')) {
+      rootEl.dataset.uiMode = this.state.uiMode;
     }
 
     if (changed.has('experienceMode')) {
       this.hasExplicitExperienceMode = true;
-      document.documentElement.dataset.experienceMode = this.state.experienceMode;
+      if (rootEl) {
+        rootEl.dataset.experienceMode = this.state.experienceMode;
+      }
       // An explicit Guided/Advanced choice resets per-surface overrides so every surface follows it.
       writeShowExplanationsPreference(null);
     }
@@ -925,8 +968,16 @@ export class StudioStore {
       this.persistWorkspace(true);
     }
 
-    for (const listener of this.listeners) {
-      listener(this.state, changed);
+    const snapshot = Array.from(this.listeners);
+    for (const listener of snapshot) {
+      if (!this.listeners.has(listener)) continue;
+      try {
+        listener(this.state, new Set(changed));
+      } catch (err) {
+        if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+          console.warn('[StudioStore] Subscriber error during emit:', err);
+        }
+      }
     }
   }
 
@@ -936,11 +987,12 @@ export class StudioStore {
   ): void {
     if (ws !== 'cgm' || this.state.layoutMode !== 'spectra') return;
     if (opts?.syncHash === false) {
+      const prevSuppress = this.suppressHashSync;
       this.suppressHashSync = true;
       try {
         this.patch({ layoutMode: '3d' });
       } finally {
-        this.suppressHashSync = false;
+        this.suppressHashSync = prevSuppress;
       }
       return;
     }
@@ -1028,6 +1080,9 @@ export class StudioStore {
             Math.min(scaleCfg.maxVelWindow, this.state.spectraControls.velWindow),
           ),
         };
+    const fallbackHalfExtent = getDefaultObjectForScale(obj.scale).boxSize / 2;
+    const zoomHalfExtent =
+      Number.isFinite(obj.boxSize) && obj.boxSize > 0 ? obj.boxSize / 2 : fallbackHalfExtent;
     this.patch({
       engineMode: isLocal ? 'rust-local' : 'hf-cloud',
       activeScale: obj.scale,
@@ -1039,7 +1094,7 @@ export class StudioStore {
       ray: nextRay,
       spectraControls: nextSpectraControls,
       zoomCenter: [0, 0, 0],
-      zoomHalfExtent: obj.boxSize / 2,
+      zoomHalfExtent,
       lodLevel: 3,
       telemetry: {
         ...this.state.telemetry,
@@ -1077,7 +1132,9 @@ export class StudioStore {
   }
 
   applyTransferPreset(preset: TransferPresetId): void {
+    if (!Object.prototype.hasOwnProperty.call(TRANSFER_PRESETS, preset)) return;
     const cfg = TRANSFER_PRESETS[preset];
+    if (!cfg) return;
     const nextTransfer: TransferState = {
       ...this.state.transfer,
       preset,
