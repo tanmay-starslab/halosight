@@ -22,6 +22,7 @@ export const C_KMS = 299792.458;
  * Mirrors `snr_per_pixel` in crates/cgs-core/src/voigt.rs.
  */
 export function snrPerPixel(snrRes: number, dvKms: number, R: number): number {
+  if (!Number.isFinite(snrRes) || !(snrRes > 0)) return 0;
   if (!(R > 10) || !(dvKms > 0)) return snrRes;
   return snrRes * Math.sqrt(Math.min(1, (dvKms * R) / C_KMS));
 }
@@ -98,7 +99,7 @@ export function getIonAtomicLine(
   ionIdOrLabel: string,
   overrideLambda0A?: number,
 ): IonAtomicLine {
-  const raw = ionIdOrLabel.trim();
+  const raw = typeof ionIdOrLabel === 'string' ? ionIdOrLabel.trim() : '';
   const exact = ION_ATOMIC_MAP[raw];
   const norm = raw.toLowerCase().replace(/[\s_-]+/g, '');
   const byNorm = exact ?? ION_ATOMIC_BY_NORM.get(norm);
@@ -173,12 +174,13 @@ export interface LatexKinematicsRow {
 
 /** Convert velocity offset v [km/s] to rest-frame wavelength λ_rest [Å]. */
 export function velocityToRestWavelength(vKms: number, lambda0A: number): number {
+  if (!Number.isFinite(lambda0A) || !(lambda0A > 0) || !Number.isFinite(vKms)) return 0;
   return lambda0A * (1 + vKms / C_KMS);
 }
 
 /** Convert rest-frame wavelength λ_rest [Å] to velocity offset v [km/s]. */
 export function restWavelengthToVelocity(lambdaA: number, lambda0A: number): number {
-  if (!(lambda0A > 0)) return 0;
+  if (!Number.isFinite(lambda0A) || !(lambda0A > 0) || !Number.isFinite(lambdaA)) return 0;
   return ((lambdaA / lambda0A) - 1) * C_KMS;
 }
 
@@ -279,6 +281,19 @@ export function computeKinematics(
 
   const saturated = minFlux < 0.05;
 
+  if (!Number.isFinite(vArr[m - 1] - vArr[0])) {
+    return {
+      ewMa: 0,
+      ewErrMa: 0,
+      dv90Kms: 0,
+      v05Kms: 0,
+      v95Kms: 0,
+      vCentroidKms: 0,
+      logNAod: 0,
+      saturated,
+    };
+  }
+
   // Trapezoidal nodal pixel widths w_i [km/s] matching cgs_core::kinematics::compute_kinematics
   const weights = new Float64Array(m);
   weights[0] = 0.5 * Math.abs(vArr[1] - vArr[0]);
@@ -308,10 +323,12 @@ export function computeKinematics(
     cumTau[i + 1] = cumTau[i] + (dv > 0 ? 0.5 * (tauArr[i] + tauArr[i + 1]) * dv : 0);
   }
 
-  const ewMa = Math.max(0, ewDvIntegral * mAPerKms);
-  const ewErrMa = sigmaF > 0 ? mAPerKms * Math.sqrt(sumW2) * sigmaF : 0;
+  const rawEwMa = ewDvIntegral * mAPerKms;
+  const ewMa = Number.isFinite(rawEwMa) ? Math.max(0, rawEwMa) : 0;
+  const rawEwErrMa = sigmaF > 0 ? mAPerKms * Math.sqrt(sumW2) * sigmaF : 0;
+  const ewErrMa = Number.isFinite(rawEwErrMa) ? rawEwErrMa : 0;
 
-  if (!(totalTauDv > 1e-12)) {
+  if (!Number.isFinite(totalTauDv) || !Number.isFinite(cumTau[m - 1]) || !(totalTauDv > 1e-12)) {
     return {
       ewMa,
       ewErrMa,
@@ -339,7 +356,8 @@ export function computeKinematics(
   const v05Kms = findQuantileVel(0.05);
   const v95Kms = findQuantileVel(0.95);
   const dv90Kms = Math.max(0, v95Kms - v05Kms);
-  const vCentroidKms = tauVIntegral / totalTauDv;
+  const rawCentroid = tauVIntegral / totalTauDv;
+  const vCentroidKms = Number.isFinite(rawCentroid) ? rawCentroid : 0;
 
   // Savage & Sembach (1991) AOD column density (require N_AOD > 1 cm^-2 so log10 N_AOD > 0)
   const nAod = (AOD_CONST / (fOsc * lambda0A)) * totalTauDv;
@@ -366,9 +384,9 @@ function fmtWaveLatex(lambda0A: number): string {
 
 function fmtEwLatex(ewMa: number, ewErrMa: number): string {
   if (!Number.isFinite(ewMa)) return '---';
-  const dec = ewMa >= 10 || ewErrMa >= 1 ? 1 : 2;
-  const errStr = Number.isFinite(ewErrMa) ? ewErrMa.toFixed(dec) : '0.0';
-  return `$${ewMa.toFixed(dec)} \\pm ${errStr}$`;
+  const safeErr = Number.isFinite(ewErrMa) && ewErrMa >= 0 ? ewErrMa : 0;
+  const dec = ewMa >= 10 || safeErr >= 1 ? 1 : 2;
+  return `$${ewMa.toFixed(dec)} \\pm ${safeErr.toFixed(dec)}$`;
 }
 
 /**
@@ -381,13 +399,14 @@ export function formatLatexTable(
 ): string {
   const haloEsc = escapeLatex(meta.haloLabel || 'Sightline');
   const suiteEsc = escapeLatex(meta.suite || 'Simulation');
-  const bStr = Number.isFinite(meta.bKpc)
-    ? meta.bKpc < 1
-      ? meta.bKpc.toFixed(2)
-      : meta.bKpc < 100
-        ? meta.bKpc.toFixed(1)
-        : Math.round(meta.bKpc).toString()
-    : '0.0';
+  const bStr =
+    Number.isFinite(meta.bKpc) && meta.bKpc >= 0
+      ? meta.bKpc < 1
+        ? meta.bKpc.toFixed(2)
+        : meta.bKpc < 100
+          ? meta.bKpc.toFixed(1)
+          : Math.round(meta.bKpc).toString()
+      : '0.0';
 
   const bodyLines = rows.map((row) => {
     const ionEsc = escapeLatex(row.ion);
@@ -466,7 +485,7 @@ export interface RadialEnsembleStats {
  * for a binomial covering fraction k / n (matching `cgs_core::wilson_ci68`).
  */
 export function wilsonCi68(k: number, n: number): [number, number] {
-  if (!(n > 0)) return [0, 0];
+  if (!Number.isFinite(n) || !(n > 0) || !Number.isFinite(k)) return [0, 0];
   const clampedK = Math.max(0, Math.min(n, k));
   const p = clampedK / n;
   const z = 1.0;
@@ -481,12 +500,15 @@ export function wilsonCi68(k: number, n: number): [number, number] {
 function linearSortedQuantile(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
   if (sorted.length === 1) return sorted[0];
-  const qc = Math.max(0, Math.min(1, q));
+  const qc = Number.isFinite(q) ? Math.max(0, Math.min(1, q)) : 0;
   const pos = qc * (sorted.length - 1);
   const lo = Math.floor(pos);
   const hi = Math.min(sorted.length - 1, lo + 1);
   const frac = pos - lo;
-  return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
+  if (frac === 0) return sorted[lo];
+  if (frac === 1) return sorted[hi];
+  const diff = sorted[hi] - sorted[lo];
+  return Number.isFinite(diff) ? sorted[lo] + frac * diff : (1 - frac) * sorted[lo] + frac * sorted[hi];
 }
 
 function censoredSortedQuantile(sorted: number[], q: number): number | null {
@@ -526,9 +548,13 @@ export function computeRadialEnsembleStats(
 
   if (edges.length < 2) {
     const maxB = valid.reduce((acc, s) => Math.max(acc, s.bKpc), 0);
-    const top = maxB > 0 ? Math.ceil(maxB / 10) * 10 : 250;
+    const roundedTop = Math.ceil(maxB / 10) * 10;
+    const top = maxB > 0 ? (Number.isFinite(roundedTop) ? roundedTop : maxB) : 250;
     const nAuto = 5;
-    edges = Array.from({ length: nAuto + 1 }, (_, i) => (i * top) / nAuto);
+    edges = Array.from({ length: nAuto + 1 }, (_, i) => {
+      const edge = (i * top) / nAuto;
+      return Number.isFinite(edge) ? edge : top * (i / nAuto);
+    });
   }
 
   const nBins = edges.length - 1;
@@ -627,13 +653,17 @@ export function computeRadialEnsembleStats(
 }
 
 function fmtBinEdgeKpc(v: number): string {
+  if (!Number.isFinite(v)) return '---';
   return Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : v.toFixed(1);
 }
 
 function fmtWilsonLatex(fc: number, lo: number, hi: number): string {
-  const errHi = Math.max(0, hi - fc);
-  const errLo = Math.max(0, fc - lo);
-  return `$${fc.toFixed(2)}^{+${errHi.toFixed(2)}}_{-${errLo.toFixed(2)}}$`;
+  const safeFc = Number.isFinite(fc) ? fc : 0;
+  const safeLo = Number.isFinite(lo) ? lo : safeFc;
+  const safeHi = Number.isFinite(hi) ? hi : safeFc;
+  const errHi = Math.max(0, safeHi - safeFc);
+  const errLo = Math.max(0, safeFc - safeLo);
+  return `$${safeFc.toFixed(2)}^{+${errHi.toFixed(2)}}_{-${errLo.toFixed(2)}}$`;
 }
 
 /**
@@ -644,13 +674,14 @@ export function formatRadialEnsembleLatex(stats: RadialEnsembleStats): string {
   const haloEsc = escapeLatex(stats.haloName || 'Halo Ensemble');
   const ionEsc = escapeLatex(stats.ion || 'Ion');
   const labelSlug = (stats.ion || 'ion').replace(/[^a-zA-Z0-9]+/g, '').toLowerCase() || 'ion';
+  const threshStr = Number.isFinite(stats.logNThreshold) ? stats.logNThreshold.toFixed(2) : '---';
 
   const lines: string[] = [
     '% Generated by HaloSight (ApJ deluxetable radial ensemble summary)',
     '\\begin{deluxetable}{crccc}',
     `\\tablecaption{Radial ${ionEsc} Column Density and Covering Fraction Summary for ${haloEsc} \\label{tab:radial_${labelSlug}}}`,
     '\\tablehead{',
-    `\\colhead{$b$} & \\colhead{$N_{\\rm rays}$} & \\colhead{Median $\\log N$} & \\colhead{IQR $[p_{25}, p_{75}]$} & \\colhead{$f_c$ ($\\log N \\ge ${stats.logNThreshold.toFixed(2)}$)} \\\\`,
+    `\\colhead{$b$} & \\colhead{$N_{\\rm rays}$} & \\colhead{Median $\\log N$} & \\colhead{IQR $[p_{25}, p_{75}]$} & \\colhead{$f_c$ ($\\log N \\ge ${threshStr}$)} \\\\`,
     '\\colhead{(kpc)} & \\colhead{} & \\colhead{(cm$^{-2}$)} & \\colhead{(cm$^{-2}$)} & \\colhead{(68\\% Wilson CI)}',
     '}',
     '\\startdata',
@@ -658,24 +689,37 @@ export function formatRadialEnsembleLatex(stats: RadialEnsembleStats): string {
 
   for (const bin of stats.bins) {
     const bRange = `$${fmtBinEdgeKpc(bin.bMinKpc)}\\text{--}${fmtBinEdgeKpc(bin.bMaxKpc)}$`;
-    if (bin.nRays === 0 || bin.medianLogN === null || bin.p25LogN === null || bin.p75LogN === null) {
-      lines.push(`${bRange} & 0 & \\nodata & \\nodata & \\nodata \\\\`);
+    const nRays = Number.isFinite(bin.nRays) && bin.nRays > 0 ? bin.nRays : 0;
+    if (
+      nRays === 0 ||
+      bin.medianLogN === null ||
+      !Number.isFinite(bin.medianLogN) ||
+      bin.p25LogN === null ||
+      !Number.isFinite(bin.p25LogN) ||
+      bin.p75LogN === null ||
+      !Number.isFinite(bin.p75LogN)
+    ) {
+      lines.push(`${bRange} & ${nRays} & \\nodata & \\nodata & \\nodata \\\\`);
     } else {
       const fcStr = fmtWilsonLatex(bin.coveringFraction, bin.fcCi68Lo, bin.fcCi68Hi);
       lines.push(
-        `${bRange} & ${bin.nRays} & $${bin.medianLogN.toFixed(2)}$ & $[${bin.p25LogN.toFixed(2)},\\,${bin.p75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
+        `${bRange} & ${nRays} & $${bin.medianLogN.toFixed(2)}$ & $[${bin.p25LogN.toFixed(2)},\\,${bin.p75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
       );
     }
   }
 
   lines.push('\\hline');
+  const totalRays = Number.isFinite(stats.totalRays) && stats.totalRays > 0 ? stats.totalRays : 0;
   if (
-    stats.totalRays === 0 ||
+    totalRays === 0 ||
     stats.overallMedianLogN === null ||
+    !Number.isFinite(stats.overallMedianLogN) ||
     stats.overallP25LogN === null ||
-    stats.overallP75LogN === null
+    !Number.isFinite(stats.overallP25LogN) ||
+    stats.overallP75LogN === null ||
+    !Number.isFinite(stats.overallP75LogN)
   ) {
-    lines.push('All & 0 & \\nodata & \\nodata & \\nodata \\\\');
+    lines.push(`All & ${totalRays} & \\nodata & \\nodata & \\nodata \\\\`);
   } else {
     const fcStr = fmtWilsonLatex(
       stats.overallCoveringFraction,
@@ -683,13 +727,13 @@ export function formatRadialEnsembleLatex(stats: RadialEnsembleStats): string {
       stats.overallFcCi68Hi,
     );
     lines.push(
-      `All & ${stats.totalRays} & $${stats.overallMedianLogN.toFixed(2)}$ & $[${stats.overallP25LogN.toFixed(2)},\\,${stats.overallP75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
+      `All & ${totalRays} & $${stats.overallMedianLogN.toFixed(2)}$ & $[${stats.overallP25LogN.toFixed(2)},\\,${stats.overallP75LogN.toFixed(2)}]$ & ${fcStr} \\\\`,
     );
   }
 
   lines.push('\\enddata');
   lines.push(
-    `\\tablecomments{Radial ensemble statistics for ${ionEsc} across ${haloEsc}. Covering fraction $f_c$ is evaluated at $\\log_{10}(N / \\mathrm{cm}^{-2}) \\ge ${stats.logNThreshold.toFixed(2)}$ with 68\\% ($1\\sigma$) Wilson score confidence intervals.}`,
+    `\\tablecomments{Radial ensemble statistics for ${ionEsc} across ${haloEsc}. Covering fraction $f_c$ is evaluated at $\\log_{10}(N / \\mathrm{cm}^{-2}) \\ge ${threshStr}$ with 68\\% ($1\\sigma$) Wilson score confidence intervals.}`,
   );
   lines.push('\\end{deluxetable}');
   return lines.join('\n');
@@ -704,23 +748,24 @@ export function formatRadialEnsembleCsv(stats: RadialEnsembleStats): string {
   const haloCsv = escapeCsvCell(stats.haloName);
   const ionCsv = escapeCsvCell(stats.ion);
   const fmtOpt = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(4) : '');
+  const fmtNum = (v: number, digits: number) => (Number.isFinite(v) ? v.toFixed(digits) : '');
 
   const rows = stats.bins.map((bin) =>
     [
       haloCsv,
       ionCsv,
-      stats.logNThreshold.toFixed(4),
-      bin.bMinKpc.toFixed(3),
-      bin.bMaxKpc.toFixed(3),
-      String(bin.nRays),
-      String(bin.nDetected),
+      fmtNum(stats.logNThreshold, 4),
+      fmtNum(bin.bMinKpc, 3),
+      fmtNum(bin.bMaxKpc, 3),
+      String(Number.isFinite(bin.nRays) ? bin.nRays : 0),
+      String(Number.isFinite(bin.nDetected) ? bin.nDetected : 0),
       fmtOpt(bin.medianLogN),
       fmtOpt(bin.p25LogN),
       fmtOpt(bin.p75LogN),
       fmtOpt(bin.iqrLogN),
-      bin.coveringFraction.toFixed(4),
-      bin.fcCi68Lo.toFixed(4),
-      bin.fcCi68Hi.toFixed(4),
+      fmtNum(bin.coveringFraction, 4),
+      fmtNum(bin.fcCi68Lo, 4),
+      fmtNum(bin.fcCi68Hi, 4),
     ].join(','),
   );
 
@@ -834,8 +879,8 @@ export function decomposeThermalTurbulent(
       fThermal: 0,
       regime: 'multiphase_unresolved',
       isUpperLimitT: false,
-      massLightAmu: Number.isFinite(massLightAmu) ? massLightAmu : 0,
-      massHeavyAmu: Number.isFinite(massHeavyAmu) ? massHeavyAmu : 0,
+      massLightAmu: Number.isFinite(massLightAmu) && massLightAmu > 0 ? massLightAmu : 0,
+      massHeavyAmu: Number.isFinite(massHeavyAmu) && massHeavyAmu > 0 ? massHeavyAmu : 0,
     };
   }
 
@@ -879,12 +924,33 @@ export function decomposeThermalTurbulent(
   const ln10 = Math.LN10;
   const bNtSqRaw = (m2 * b2Sq - m1 * b1Sq) / (m2 - m1);
   const fpEps = 1e-12 * b1Sq;
+  const unresolvedResult = (): ThermalDecompResult => ({
+    temperatureK: null,
+    logTK: null,
+    errLogT: null,
+    bThLightKms: 0,
+    bThHeavyKms: 0,
+    bNtKms: null,
+    errBNtKms: null,
+    fThermal: 0,
+    regime: 'multiphase_unresolved',
+    isUpperLimitT: false,
+    massLightAmu: m1,
+    massHeavyAmu: m2,
+  });
+
+  if (!Number.isFinite(b1Sq) || !Number.isFinite(b2Sq) || !Number.isFinite(bNtSqRaw)) {
+    return unresolvedResult();
+  }
 
   if (bNtSqRaw < -fpEps) {
     const tMax = (m1 * b1Sq) / TWO_KB_OVER_MP_KMS2_PER_K;
+    if (!Number.isFinite(tMax) || !(tMax > 0)) return unresolvedResult();
     const logTMax = Math.log10(tMax);
-    const errLogT = (2 / ln10) * (e1 / b1);
-    const bThHeavy = Math.sqrt((TWO_KB_OVER_MP_KMS2_PER_K * tMax) / m2);
+    const errLogTRaw = (2 / ln10) * (e1 / b1);
+    const errLogT = Number.isFinite(errLogTRaw) ? errLogTRaw : null;
+    const bThHeavyRaw = Math.sqrt((TWO_KB_OVER_MP_KMS2_PER_K * tMax) / m2);
+    const bThHeavy = Number.isFinite(bThHeavyRaw) ? bThHeavyRaw : 0;
     return {
       temperatureK: tMax,
       logTK: logTMax,
@@ -903,6 +969,7 @@ export function decomposeThermalTurbulent(
 
   const invMDiff = 1 / m1 - 1 / m2;
   const tempK = (b1Sq - b2Sq) / (TWO_KB_OVER_MP_KMS2_PER_K * invMDiff);
+  if (!Number.isFinite(tempK) || !(tempK > 0)) return unresolvedResult();
   const logTK = Math.log10(tempK);
 
   const bNtSq = bNtSqRaw <= fpEps ? 0 : bNtSqRaw;
@@ -915,15 +982,17 @@ export function decomposeThermalTurbulent(
   const fThermal = Math.max(0, Math.min(1, bThLightSq / b1Sq));
 
   const errBDiffSq = Math.hypot(2 * b1 * e1, 2 * b2 * e2);
-  const errLogT = errBDiffSq / ((b1Sq - b2Sq) * ln10);
+  const errLogTRaw = errBDiffSq / ((b1Sq - b2Sq) * ln10);
+  const errLogT = Number.isFinite(errLogTRaw) ? errLogTRaw : null;
 
   const errBNtSq = (2 / (m2 - m1)) * Math.hypot(m2 * b2 * e2, m1 * b1 * e1);
-  const errBNt =
+  const errBNtRaw =
     errBNtSq === 0
       ? 0
       : bNt > 1e-6
         ? errBNtSq / (2 * bNt)
         : Math.sqrt(errBNtSq);
+  const errBNt = Number.isFinite(errBNtRaw) ? errBNtRaw : null;
 
   const regime: ThermalRegime =
     fThermal >= 0.65
@@ -985,18 +1054,26 @@ export function matchAndDecomposeComponents(
   if (
     activeComps.length === 0 ||
     partnerComps.length === 0 ||
+    !Number.isFinite(activeMassAmu) ||
+    !Number.isFinite(partnerMassAmu) ||
     !(activeMassAmu > 0) ||
     !(partnerMassAmu > 0) ||
-    Math.abs(activeMassAmu - partnerMassAmu) <= 1e-6
+    Math.abs(activeMassAmu - partnerMassAmu) <= 1e-6 ||
+    !(maxDvKms >= 0) ||
+    !Number.isFinite(maxDvKms)
   ) {
     return [];
   }
 
   const candidates: Array<{ ai: number; pi: number; absDv: number }> = [];
   for (let ai = 0; ai < activeComps.length; ai++) {
+    const av = activeComps[ai].vCenter;
+    if (!Number.isFinite(av)) continue;
     for (let pi = 0; pi < partnerComps.length; pi++) {
-      const absDv = Math.abs(activeComps[ai].vCenter - partnerComps[pi].vCenter);
-      if (absDv <= maxDvKms) {
+      const pv = partnerComps[pi].vCenter;
+      if (!Number.isFinite(pv)) continue;
+      const absDv = Math.abs(av - pv);
+      if (Number.isFinite(absDv) && absDv <= maxDvKms) {
         candidates.push({ ai, pi, absDv });
       }
     }
@@ -1086,30 +1163,39 @@ export function formatThermalDecompLatex(
   const suiteEsc = escapeLatex(meta.suite || 'Simulation');
   const lightEsc = escapeLatex(lightLabel);
   const heavyEsc = escapeLatex(heavyLabel);
-  const bStr = Number.isFinite(meta.bKpc)
-    ? meta.bKpc < 1
-      ? meta.bKpc.toFixed(2)
-      : meta.bKpc < 100
-        ? meta.bKpc.toFixed(1)
-        : Math.round(meta.bKpc).toString()
-    : '0.0';
+  const bStr =
+    Number.isFinite(meta.bKpc) && meta.bKpc >= 0
+      ? meta.bKpc < 1
+        ? meta.bKpc.toFixed(2)
+        : meta.bKpc < 100
+          ? meta.bKpc.toFixed(1)
+          : Math.round(meta.bKpc).toString()
+      : '0.0';
 
   const bodyLines = rows.map((row) => {
-    const vStr = `$${row.vCenKms >= 0 ? '+' : ''}${row.vCenKms.toFixed(1)}$`;
-    const dvStr = `$${row.dvKms >= 0 ? '+' : ''}${row.dvKms.toFixed(1)}$`;
-    const blStr = row.hasErrLight
-      ? `$${row.bLightKms.toFixed(1)} \\pm ${row.errBLightKms.toFixed(1)}$`
-      : `$${row.bLightKms.toFixed(1)}$`;
-    const bhStr = row.hasErrHeavy
-      ? `$${row.bHeavyKms.toFixed(1)} \\pm ${row.errBHeavyKms.toFixed(1)}$`
-      : `$${row.bHeavyKms.toFixed(1)}$`;
+    const vStr = Number.isFinite(row.vCenKms)
+      ? `$${row.vCenKms >= 0 ? '+' : ''}${row.vCenKms.toFixed(1)}$`
+      : '---';
+    const dvStr = Number.isFinite(row.dvKms)
+      ? `$${row.dvKms >= 0 ? '+' : ''}${row.dvKms.toFixed(1)}$`
+      : '---';
+    const blStr = !Number.isFinite(row.bLightKms)
+      ? '---'
+      : row.hasErrLight && Number.isFinite(row.errBLightKms) && row.errBLightKms >= 0
+        ? `$${row.bLightKms.toFixed(1)} \\pm ${row.errBLightKms.toFixed(1)}$`
+        : `$${row.bLightKms.toFixed(1)}$`;
+    const bhStr = !Number.isFinite(row.bHeavyKms)
+      ? '---'
+      : row.hasErrHeavy && Number.isFinite(row.errBHeavyKms) && row.errBHeavyKms >= 0
+        ? `$${row.bHeavyKms.toFixed(1)} \\pm ${row.errBHeavyKms.toFixed(1)}$`
+        : `$${row.bHeavyKms.toFixed(1)}$`;
 
     const d = row.decomp;
     let logTStr = '---';
     if (d.logTK !== null && Number.isFinite(d.logTK)) {
       if (d.isUpperLimitT) {
         logTStr = `$< ${d.logTK.toFixed(2)}$`;
-      } else if (d.errLogT !== null && d.errLogT > 0) {
+      } else if (d.errLogT !== null && Number.isFinite(d.errLogT) && d.errLogT > 0) {
         logTStr = `$${d.logTK.toFixed(2)} \\pm ${d.errLogT.toFixed(2)}$`;
       } else {
         logTStr = `$${d.logTK.toFixed(2)}$`;
@@ -1120,7 +1206,7 @@ export function formatThermalDecompLatex(
     if (d.bNtKms !== null && Number.isFinite(d.bNtKms)) {
       if (d.isUpperLimitT) {
         bNtStr = '$0.0$';
-      } else if (d.errBNtKms !== null && d.errBNtKms > 0) {
+      } else if (d.errBNtKms !== null && Number.isFinite(d.errBNtKms) && d.errBNtKms > 0) {
         bNtStr = `$${d.bNtKms.toFixed(1)} \\pm ${d.errBNtKms.toFixed(1)}$`;
       } else {
         bNtStr = `$${d.bNtKms.toFixed(1)}$`;

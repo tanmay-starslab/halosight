@@ -12,6 +12,7 @@ import {
   normalizeVelocityWindow,
   pixelXToVelocity,
   resolveSubsetOverlaySeries,
+  resolveSubsetStrokeColor,
   velocityToPixelX,
 } from '../velocityBrush';
 import { selectionStore, type SubsetIonFluxOverlay } from '../../state/selection';
@@ -279,5 +280,243 @@ describe('subset overlay data resolution & fallback', () => {
       badgeIdx < canvasWrapIdx,
       'subset badge must appear in the toolbar before .spectra-canvas-wrap so it never occludes spectrum headers',
     );
+  });
+});
+
+describe('velocityBrush edge-case hardening', () => {
+  it('guards pixelXToVelocity and velocityToPixelX against zero/negative widths, NaN, and Infinity', () => {
+    assert.equal(pixelXToVelocity(Number.NaN, 40, 200, 500), 0);
+    assert.equal(pixelXToVelocity(100, Number.NaN, 200, 500), 0);
+    assert.equal(pixelXToVelocity(Number.POSITIVE_INFINITY, 40, 200, 500), 500);
+    assert.equal(pixelXToVelocity(Number.NEGATIVE_INFINITY, 40, 200, 500), -500);
+    assert.equal(pixelXToVelocity(40, 40, 0, 0), -1);
+    assert.equal(pixelXToVelocity(41, 40, -100, Number.NaN), 1);
+    assert.equal(pixelXToVelocity(140, 40, Number.POSITIVE_INFINITY, Number.POSITIVE_INFINITY), 1);
+
+    assert.equal(velocityToPixelX(Number.NaN, 40, 200, 500), 140);
+    assert.equal(velocityToPixelX(Number.POSITIVE_INFINITY, 40, 200, 500), 240);
+    assert.equal(velocityToPixelX(Number.NEGATIVE_INFINITY, 40, 200, 500), 40);
+    assert.equal(velocityToPixelX(0, Number.NaN, Number.NaN, Number.NaN), 0.5);
+    assert.equal(velocityToPixelX(0, 40, -50, 0), 40.5);
+    // Avoids 2 * safeWin overflow to Infinity for extreme finite velocity windows
+    const extremePx = velocityToPixelX(1e308, 40, 200, 1e308);
+    assert.ok(Number.isFinite(extremePx));
+    assert.equal(extremePx, 240);
+  });
+
+  it('guards normalizeVelocityWindow against inverted ranges, zero/negative/NaN/Inf minWidthKms, and non-finite inputs', () => {
+    assert.deepEqual(normalizeVelocityWindow(80, -30, 500), [-30, 80]);
+    assert.equal(normalizeVelocityWindow(10, 10, 500, Number.NaN), null);
+    assert.equal(normalizeVelocityWindow(10, 50, 500, Number.POSITIVE_INFINITY), null);
+    assert.deepEqual(normalizeVelocityWindow(10, 10, 500, 0), [10, 10]);
+    assert.deepEqual(normalizeVelocityWindow(10, 10, 500, -5), [10, 10]);
+    assert.equal(normalizeVelocityWindow(Number.NEGATIVE_INFINITY, 50, 500), null);
+    assert.equal(normalizeVelocityWindow(-50, 50, Number.NaN), null);
+    assert.deepEqual(normalizeVelocityWindow(-10, 10, 0, 2), [-1, 1]);
+  });
+
+  it('handles empty subsets, inverted/non-finite predicates, and missing predicates array in extractActiveVelocityRange', () => {
+    assert.equal(extractActiveVelocityRange([]), null);
+    const bad = [
+      {
+        id: 'bad-1',
+        name: 'bad',
+        color: '#38bdf8',
+        predicates: [{ kind: 'range1d' as const, field: 'vlos_kms' as const, min: Number.NaN, max: 50 }],
+        combine_op: 'union' as const,
+        enabled: true,
+      },
+      {
+        id: 'missing',
+        name: 'missing',
+        color: '#10b981',
+        predicates: undefined as unknown as [],
+        combine_op: 'union' as const,
+        enabled: true,
+      },
+    ];
+    assert.equal(extractActiveVelocityRange(bad), null);
+    const inverted = extractActiveVelocityRange([
+      {
+        id: 'inv',
+        name: 'inv',
+        color: '#f59e0b',
+        predicates: [{ kind: 'range1d' as const, field: 'vlos_kms' as const, min: 120, max: -40 }],
+        combine_op: 'union' as const,
+        enabled: true,
+      },
+    ]);
+    assert.deepEqual(inverted, { vMin: -40, vMax: 120, color: '#f59e0b', name: 'inv' });
+  });
+
+  it('handles empty spectra, length mismatches, inverted windows, and NaN/Inf inputs in buildLocalSubsetFluxFallback and resolveSubsetOverlaySeries', () => {
+    const emptyRes = buildLocalSubsetFluxFallback({ velocity: [], intrinsic: [], voigtFit: [] }, -50, 50);
+    assert.deepEqual(emptyRes, { velocity_kms: [], flux_subset: [] });
+
+    const mismatch = buildLocalSubsetFluxFallback(
+      { velocity: [-100, 0, 100], intrinsic: [0.2], voigtFit: [0.3, 0.4] },
+      -50,
+      50,
+    );
+    assert.deepEqual(mismatch.flux_subset, [1, 1, 1]);
+
+    const nonFinite = buildLocalSubsetFluxFallback(
+      {
+        velocity: [-100, Number.NaN, 0, 50, 100],
+        intrinsic: [0.1, 0.2, Number.NaN, Number.NEGATIVE_INFINITY, 0.2],
+        voigtFit: [],
+      },
+      50,
+      -50,
+      Number.POSITIVE_INFINITY,
+    );
+    // Infinite taper falls back to finite default (8 km/s), non-finite v/flux become continuum 1.0
+    assert.deepEqual(nonFinite.flux_subset, [1, 1, 1, 1, 1]);
+
+    const nanWin = buildLocalSubsetFluxFallback(
+      { velocity: [-10, 0, 10], intrinsic: [0.2, 0.2, 0.2], voigtFit: [] },
+      Number.NaN,
+      50,
+    );
+    assert.deepEqual(nanWin.flux_subset, [1, 1, 1]);
+
+    const subsets = [
+      {
+        id: 's1',
+        name: 'vel',
+        color: '',
+        predicates: [{ kind: 'range1d' as const, field: 'vlos_kms' as const, min: -40, max: 40 }],
+        combine_op: 'union' as const,
+        enabled: true,
+      },
+    ];
+    const spec = {
+      ionId: 'OVI_1032',
+      label: 'O VI 1031.9',
+      velocity: [-100, 0, 100],
+      intrinsic: [1, 0.4, 1],
+      voigtFit: [1, 0.4, 1],
+    };
+    assert.equal(resolveSubsetOverlaySeries(spec, subsets, [], [Number.NaN, 10]), null);
+    const nanBackend: SubsetIonFluxOverlay[] = [
+      {
+        ion: 'OVI',
+        label: 'O VI 1031.9',
+        velocity_kms: [-100, 0, 100],
+        tau_subset: [0, 1, 0],
+        flux_subset: [1, Number.NaN, 1],
+        tau_total: [0, 1, 0],
+        flux_total: [1, 0.4, 1],
+      },
+    ];
+    const fallback = resolveSubsetOverlaySeries(spec, subsets, nanBackend, null, false);
+    assert.ok(fallback);
+    assert.equal(fallback.isExactBackend, false);
+    assert.equal(fallback.color, '#38bdf8');
+    assert.equal(resolveSubsetStrokeColor('#38bdf8', true), '#0369a1');
+    assert.equal(resolveSubsetStrokeColor('#123456', true), '#123456');
+  });
+
+  it('guards formatSubsetBadgeLabel and buildLosParcelsFromProfile against non-finite values', () => {
+    const label = formatSubsetBadgeLabel({
+      activeSubsetName: 'Custom',
+      brushIonLabel: 'O VI',
+      velocityWindow: [Number.NaN, 50],
+      selectedIonId: 'OVI_1032',
+      ionContributions: [
+        {
+          ion: 'OVI',
+          label: 'O VI 1031.9',
+          subset_log_n: Number.POSITIVE_INFINITY,
+          total_log_n: 14.5,
+          contribution_frac: Number.NaN,
+        },
+        {
+          ion: 'HI',
+          label: 'H I 1215.7',
+          subset_log_n: 15.0,
+          total_log_n: 15.5,
+          contribution_frac: 0.4,
+        },
+      ],
+      massFraction: Number.NaN,
+      hasExplicitLos: true,
+    });
+    assert.doesNotMatch(label, /NaN|Infinity/);
+    assert.equal(label, 'Brushed: H I 40% of log N (15.00 / 15.50)');
+
+    // When the brushed ion itself has positive finite contribution, preserve brushIonLabel formatting
+    const matchingLabel = formatSubsetBadgeLabel({
+      activeSubsetName: 'Custom',
+      brushIonLabel: 'O VI 1031.9',
+      velocityWindow: [-50, 50],
+      selectedIonId: 'OVI_1032',
+      ionContributions: [
+        {
+          ion: 'OVI',
+          label: 'O VI 1031.9',
+          subset_log_n: 14.1,
+          total_log_n: 14.5,
+          contribution_frac: 0.4,
+        },
+        {
+          ion: 'HI',
+          label: 'H I 1215.7',
+          subset_log_n: 15.0,
+          total_log_n: 15.5,
+          contribution_frac: 0.6,
+        },
+      ],
+      massFraction: 0.25,
+      hasExplicitLos: true,
+    });
+    assert.equal(matchingLabel, 'Brushed: O VI 1031.9 40% of log N (14.10 / 14.50)');
+
+    const hostedBadWin = formatSubsetBadgeLabel({
+      activeSubsetName: 'Fallback Subset',
+      brushIonLabel: 'HI 1216',
+      velocityWindow: [Number.NEGATIVE_INFINITY, 10],
+      selectedIonId: null,
+      ionContributions: [],
+      massFraction: Number.POSITIVE_INFINITY,
+      hasExplicitLos: false,
+    });
+    assert.equal(hostedBadWin, 'Brushed: Fallback Subset');
+
+    assert.equal(buildLosParcelsFromProfile([], 200), undefined);
+    assert.equal(
+      buildLosParcelsFromProfile(
+        [{ s_kpc: 0, log_nh: Number.NaN, log_t: 5, log_z: -1, v_los_kms: 0 }],
+        Number.NaN,
+      ),
+      undefined,
+    );
+    const parcels = buildLosParcelsFromProfile(
+      [
+        { s_kpc: -1e308, log_nh: -3, log_t: 5, log_z: -0.5, v_los_kms: 10, dl_kpc: -5 },
+        { s_kpc: 1e308, log_nh: -3, log_t: 5, log_z: -0.5, v_los_kms: 20 },
+        { s_kpc: Number.NaN, log_nh: -3, log_t: 5, log_z: -0.5, v_los_kms: 30 },
+        { s_kpc: 10, log_nh: Number.POSITIVE_INFINITY, log_t: 5, log_z: -0.5, v_los_kms: 40 },
+      ],
+      Number.NaN,
+    );
+    assert.ok(parcels);
+    assert.equal(parcels.length, 3);
+    assert.equal(parcels[0].dl_kpc, 0.5);
+    assert.equal(parcels[2].radius_kpc, 0);
+    for (const p of parcels) {
+      assert.ok(Number.isFinite(p.dl_kpc) && p.dl_kpc > 0);
+      assert.ok(typeof p.radius_kpc === 'number' && Number.isFinite(p.radius_kpc) && p.radius_kpc >= 0);
+    }
+
+    // Caps output at 256 parcels even with > 300 valid samples
+    const many = Array.from({ length: 300 }, (_, i) => ({
+      s_kpc: i,
+      log_nh: -3,
+      log_t: 5,
+      log_z: -0.5,
+      v_los_kms: i - 150,
+    }));
+    assert.equal(buildLosParcelsFromProfile(many, 300)?.length, 256);
   });
 });

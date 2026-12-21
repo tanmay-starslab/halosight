@@ -43,54 +43,78 @@ function numArray(x: unknown): number[] {
   return Array.isArray(x) ? x.map((v) => (typeof v === 'number' && Number.isFinite(v) ? v : 0)) : [];
 }
 
+function nonNegNumArray(x: unknown): number[] {
+  return Array.isArray(x)
+    ? x.map((v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0))
+    : [];
+}
+
 /** Parse the `attribution` object of a ray response; null when absent or malformed. */
 export function parseCellAttribution(raw: unknown, rayLengthKpc: number): CellAttribution | null {
   if (!raw || typeof raw !== 'object') return null;
   const a = raw as Record<string, unknown>;
-  const vLo = num(a.v_lo_kms);
-  const vHi = num(a.v_hi_kms);
+  const rawVLo = num(a.v_lo_kms);
+  const rawVHi = num(a.v_hi_kms);
   const tauTotal = num(a.tau_total);
-  if (vLo === null || vHi === null || tauTotal === null || !Array.isArray(a.cells)) return null;
+  if (rawVLo === null || rawVHi === null || tauTotal === null || !Array.isArray(a.cells)) return null;
+  const vLo = Math.min(rawVLo, rawVHi);
+  const vHi = Math.max(rawVLo, rawVHi);
+  const safeTauTotal = Math.max(0, tauTotal);
+  const safeRayLength = Number.isFinite(rayLengthKpc) && rayLengthKpc > 0 ? rayLengthKpc : 0;
+  const velocityKms = numArray(a.velocity_kms);
+  const rawTau = nonNegNumArray(a.tau);
+  const tau = rawTau.length === velocityKms.length ? rawTau : [];
   const cells: AttributedCell[] = [];
   for (const item of a.cells as unknown[]) {
-    const c = (item ?? {}) as Record<string, unknown>;
-    const sKpc = num(c.s_kpc);
-    const fraction = num(c.fraction);
-    if (sKpc === null || fraction === null) continue;
+    if (!item || typeof item !== 'object') continue;
+    const c = item as Record<string, unknown>;
+    const sKpcRaw = num(c.s_kpc);
+    const fractionRaw = num(c.fraction);
+    if (sKpcRaw === null || fractionRaw === null) continue;
+    const rawIdx = num(c.cell_index);
+    const rawProfile = nonNegNumArray(c.profile);
     cells.push({
-      cellIndex: num(c.cell_index) ?? -1,
-      sKpc,
+      cellIndex: rawIdx !== null && Number.isInteger(rawIdx) && rawIdx >= 0 ? rawIdx : -1,
+      sKpc: Math.max(0, sKpcRaw),
       vLosKms: num(c.v_los_kms) ?? 0,
       logT: num(c.log_t) ?? Number.NaN,
       logNh: num(c.log_nh) ?? Number.NaN,
       logZ: num(c.log_z) ?? Number.NaN,
-      tauSum: num(c.tau_sum) ?? 0,
-      fraction,
-      profile: numArray(c.profile),
+      tauSum: Math.max(0, num(c.tau_sum) ?? 0),
+      fraction: Math.max(0, Math.min(1, fractionRaw)),
+      profile: rawProfile.length === velocityKms.length ? rawProfile : [],
     });
   }
+  const rawNumContrib = num(a.num_contributing);
   return {
     vLoKms: vLo,
     vHiKms: vHi,
-    velocityKms: numArray(a.velocity_kms),
-    tau: numArray(a.tau),
-    tauTotal,
-    numContributing: num(a.num_contributing) ?? cells.length,
+    velocityKms,
+    tau,
+    tauTotal: safeTauTotal,
+    numContributing:
+      rawNumContrib !== null ? Math.max(cells.length, Math.floor(rawNumContrib)) : cells.length,
     cells,
-    rayLengthKpc,
+    rayLengthKpc: safeRayLength,
   };
 }
 
 /** Share of the window tau held by the first `n` cells (already sorted largest first). */
 export function topShare(cells: readonly AttributedCell[], n: number): number {
+  if (!(n > 0) || cells.length === 0) return 0;
+  const limit = Math.min(Math.floor(n), cells.length);
   let s = 0;
-  for (let i = 0; i < Math.min(n, cells.length); i++) s += cells[i].fraction;
-  return s;
+  for (let i = 0; i < limit; i++) {
+    const f = cells[i].fraction;
+    if (Number.isFinite(f) && f > 0) s += f;
+  }
+  return Math.min(1, s);
 }
 
 /** 0..1 position of a cell on the ray, for the 3D parcel marker. */
 export function pathFraction(sKpc: number, rayLengthKpc: number): number {
-  if (!(rayLengthKpc > 0)) return 0.5;
+  if (!Number.isFinite(rayLengthKpc) || !(rayLengthKpc > 0)) return 0.5;
+  if (Number.isNaN(sKpc)) return 0.5;
   return Math.max(0, Math.min(1, sKpc / rayLengthKpc));
 }
 
@@ -112,7 +136,9 @@ export const CELL_COLOR_RANGE: Record<CellColorBy, readonly [number, number]> = 
 export function cellRampColor(value: number, by: CellColorBy): string {
   if (!Number.isFinite(value)) return 'rgb(128,128,128)';
   const [lo, hi] = CELL_COLOR_RANGE[by];
-  const f = Math.max(0, Math.min(1, (value - lo) / (hi - lo)));
+  const span = hi - lo;
+  if (!(span > 0)) return 'rgb(128,128,128)';
+  const f = Math.max(0, Math.min(1, (value - lo) / span));
   const x = f * (RAMP.length - 1);
   const i = Math.min(RAMP.length - 2, Math.floor(x));
   const t = x - i;
@@ -124,7 +150,10 @@ export function cellRampColor(value: number, by: CellColorBy): string {
 export function windowFromComponent(v: number, b: number): [number, number] | null {
   if (!Number.isFinite(v)) return null;
   const half = Math.max(10, 2 * (Number.isFinite(b) ? Math.abs(b) : 0));
-  return [v - half, v + half];
+  const lo = v - half;
+  const hi = v + half;
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return null;
+  return [lo, hi];
 }
 
 export const CELL_CSV_HEADERS = [
@@ -142,14 +171,14 @@ export function cellCsvRows(
   cells: readonly AttributedCell[],
 ): (string | number)[][] {
   return cells.map((c) => [
-    c.cellIndex,
-    c.fraction.toPrecision(6),
-    c.tauSum.toPrecision(6),
-    c.sKpc.toFixed(4),
+    Number.isFinite(c.cellIndex) ? c.cellIndex : -1,
+    Number.isFinite(c.fraction) ? c.fraction.toPrecision(6) : '',
+    Number.isFinite(c.tauSum) ? c.tauSum.toPrecision(6) : '',
+    Number.isFinite(c.sKpc) ? c.sKpc.toFixed(4) : '',
     Number.isFinite(c.logT) ? c.logT.toFixed(3) : '',
     Number.isFinite(c.logNh) ? c.logNh.toFixed(3) : '',
     Number.isFinite(c.logZ) ? c.logZ.toFixed(3) : '',
-    c.vLosKms.toFixed(2),
+    Number.isFinite(c.vLosKms) ? c.vLosKms.toFixed(2) : '',
   ]);
 }
 
