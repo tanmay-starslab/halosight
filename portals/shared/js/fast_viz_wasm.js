@@ -35,10 +35,70 @@ export const DEFAULT_ATOMS = Object.freeze([
 ]);
 
 const nowMs = () => (globalThis.performance && performance.now ? performance.now() : Date.now());
+const align4 = x => (x + 3) & ~3;
+const isObj = x => x !== null && typeof x === "object";
+const isArrayLike = x => x !== null && typeof x === "object" && typeof x.length === "number" && Number.isFinite(x.length) && x.length >= 0;
+const MAX_RAY_STEPS = 65535;
+const MAX_VOIGT_GRID = 200000;
 
-let wasmInstance = null;
+function isValidWasmExports(exp) {
+  return !!(
+    exp &&
+    typeof exp === "object" &&
+    exp.memory &&
+    exp.memory.buffer instanceof ArrayBuffer &&
+    typeof exp.wasm_alloc === "function" &&
+    typeof exp.wasm_free === "function"
+  );
+}
+
+function isValidWasmRange(buf, ptr, byteLength) {
+  return (
+    buf instanceof ArrayBuffer &&
+    Number.isInteger(ptr) &&
+    ptr > 0 &&
+    Number.isInteger(byteLength) &&
+    byteLength >= 0 &&
+    ptr + byteLength <= buf.byteLength
+  );
+}
+
+function safeFree(ptr, byteLength) {
+  if (wasmExports && typeof wasmExports.wasm_free === "function" && Number.isInteger(ptr) && ptr > 0) {
+    try {
+      wasmExports.wasm_free(ptr, byteLength);
+    } catch {
+      /* ignore teardown error */
+    }
+  }
+}
+
+function clampSteps(n, fallback = 512) {
+  return Number.isFinite(n) && n >= 1 ? Math.min(MAX_RAY_STEPS, Math.floor(n)) : fallback;
+}
+
+function safeVec3(v, fallback) {
+  if (isArrayLike(v) && v.length >= 3 && Number.isFinite(v[0]) && Number.isFinite(v[1]) && Number.isFinite(v[2])) {
+    return [v[0], v[1], v[2]];
+  }
+  return [fallback[0], fallback[1], fallback[2]];
+}
+
+function toFloat32View(arr, expectedLen) {
+  if (arr instanceof Float32Array) {
+    return arr.length === expectedLen ? arr : arr.subarray(0, expectedLen);
+  }
+  const out = new Float32Array(expectedLen);
+  for (let i = 0; i < expectedLen; i++) {
+    const v = arr[i];
+    out[i] = typeof v === "number" ? v : Number.NaN;
+  }
+  return out;
+}
+
 let wasmExports = null;
 let wasmInitPromise = null;
+let wasmInitUrl = null;
 
 // Persistent arena state: CUBE_CACHE maps a JS Uint8Array cube to its pointer in WASM linear memory
 // so repeated ray-marches across small/medium cached 3D cube sets perform zero memory copies.
@@ -46,24 +106,25 @@ let wasmInitPromise = null;
 let cubeCache = new WeakMap();
 let cubeSetCache = new WeakMap();
 let cubeCacheBytes = 0;
-let scratchBasePtr = 0;
 
 export function getMaxCubeCacheBytes() {
   const nav = globalThis.navigator;
   const memGb = Number(nav && nav.deviceMemory);
-  const isMob = !!(
-    (nav && nav.userAgentData && nav.userAgentData.mobile) ||
-    (typeof globalThis.matchMedia === "function" &&
-      globalThis.matchMedia("(max-width: 820px), (pointer: coarse)").matches)
-  );
-  if (isMob || (memGb > 0 && memGb <= 4)) return 32 * 1024 * 1024; // 32 MiB on mobile / <= 4 GB RAM devices
-  if (memGb > 0 && memGb <= 8) return 64 * 1024 * 1024; // 64 MiB on 8 GB devices
+  let isMob = !!(nav && nav.userAgentData && nav.userAgentData.mobile);
+  if (!isMob && typeof globalThis.matchMedia === "function") {
+    try {
+      isMob = !!globalThis.matchMedia("(max-width: 820px), (pointer: coarse)").matches;
+    } catch {
+      isMob = false;
+    }
+  }
+  if (isMob || (Number.isFinite(memGb) && memGb > 0 && memGb <= 4)) return 32 * 1024 * 1024; // 32 MiB on mobile / <= 4 GB RAM devices
+  if (Number.isFinite(memGb) && memGb > 0 && memGb <= 8) return 64 * 1024 * 1024; // 64 MiB on 8 GB devices
   return 96 * 1024 * 1024; // 96 MiB cap on desktop/Node — never duplicate 1.4 GiB cube sets in WASM
 }
-const MAX_CUBE_CACHE_BYTES = getMaxCubeCacheBytes();
 
 export function wasmReady() {
-  return !!wasmExports;
+  return isValidWasmExports(wasmExports);
 }
 
 export function getWasmExports() {
@@ -71,12 +132,20 @@ export function getWasmExports() {
 }
 
 export async function initFastVizWasm(customUrl = null) {
-  if (wasmExports) return wasmExports;
-  if (wasmInitPromise) return wasmInitPromise;
+  if (isValidWasmExports(wasmExports)) return wasmExports;
+  let targetUrl;
+  try {
+    targetUrl = customUrl ? new URL(customUrl, import.meta.url).href : new URL("./fast_viz.wasm", import.meta.url).href;
+  } catch {
+    return null;
+  }
+  if (wasmInitPromise && wasmInitUrl === targetUrl) return wasmInitPromise;
 
-  wasmInitPromise = (async () => {
+  wasmInitUrl = targetUrl;
+  const loadPromise = (async () => {
     try {
-      const url = customUrl ? new URL(customUrl, import.meta.url) : new URL("./fast_viz.wasm", import.meta.url);
+      if (typeof WebAssembly === "undefined") throw new Error("WebAssembly unavailable");
+      const url = new URL(targetUrl);
       let bytes = null;
       const isNode = typeof process !== "undefined" && !!(process.versions && process.versions.node);
       if (isNode && url.protocol === "file:") {
@@ -88,12 +157,16 @@ export async function initFastVizWasm(customUrl = null) {
         if (WebAssembly.instantiateStreaming) {
           try {
             const res = await WebAssembly.instantiateStreaming(resp, {});
-            wasmInstance = res.instance;
-            wasmExports = wasmInstance.exports;
+            const inst = res && res.instance ? res.instance : res;
+            const exps = inst && inst.exports ? inst.exports : null;
+            if (!isValidWasmExports(exps)) throw new Error("Incomplete fast_viz.wasm exports");
+            if (isValidWasmExports(wasmExports)) return wasmExports;
+            wasmExports = exps;
             return wasmExports;
           } catch {
             // Fall back to arrayBuffer if MIME type is not application/wasm
             const r2 = await fetch(url);
+            if (!r2.ok) throw new Error(`HTTP ${r2.status}`);
             bytes = await r2.arrayBuffer();
           }
         } else {
@@ -102,16 +175,25 @@ export async function initFastVizWasm(customUrl = null) {
       }
       if (!bytes) throw new Error("Unable to load fast_viz.wasm bytes");
       const res = await WebAssembly.instantiate(bytes, {});
-      wasmInstance = res.instance || res;
-      wasmExports = wasmInstance.exports;
+      const inst = res && res.instance ? res.instance : res;
+      const exps = inst && inst.exports ? inst.exports : null;
+      if (!isValidWasmExports(exps)) throw new Error("Incomplete fast_viz.wasm exports");
+      if (isValidWasmExports(wasmExports)) return wasmExports;
+      wasmExports = exps;
       return wasmExports;
     } catch {
-      wasmExports = null;
+      if (wasmInitPromise === loadPromise) {
+        wasmInitPromise = null;
+        wasmInitUrl = null;
+      }
+      if (!isValidWasmExports(wasmExports)) {
+        wasmExports = null;
+      }
       return null;
     }
   })();
-
-  return wasmInitPromise;
+  wasmInitPromise = loadPromise;
+  return loadPromise;
 }
 
 // Kick off background initialization automatically in Node.js so synchronous callers get WASM right away
@@ -124,17 +206,21 @@ export function resetWasmCubeCache() {
   cubeCache = new WeakMap();
   cubeSetCache = new WeakMap();
   cubeCacheBytes = 0;
-  scratchBasePtr = 0;
-  if (wasmExports && wasmExports.wasm_reset_arena) {
-    wasmExports.wasm_reset_arena();
+  if (wasmExports && typeof wasmExports.wasm_reset_arena === "function") {
+    try {
+      wasmExports.wasm_reset_arena();
+    } catch {
+      /* ignore reset failure */
+    }
   }
 }
 
 // Pre-stage a loaded u8 cube into WASM linear memory when it fits within the device-aware cache budget.
 // If allowReset is false (when building an atomic multi-cube pointer table), never reset the arena mid-table;
 // return 0 on budget overflow so the caller can reset once or fall back to zero-duplication streaming ray sampling.
-export function stageCubeInWasm(u8, {allowReset = true} = {}) {
-  if (!wasmExports || !(u8 instanceof Uint8Array) || u8.length === 0) return 0;
+export function stageCubeInWasm(u8, opts = {}) {
+  const allowReset = isObj(opts) && opts.allowReset !== undefined ? !!opts.allowReset : true;
+  if (!isValidWasmExports(wasmExports) || !(u8 instanceof Uint8Array) || u8.length === 0) return 0;
   const maxBytes = getMaxCubeCacheBytes();
   if (u8.length > maxBytes) return 0;
   const hit = cubeCache.get(u8);
@@ -144,11 +230,14 @@ export function stageCubeInWasm(u8, {allowReset = true} = {}) {
     resetWasmCubeCache();
   }
   const ptr = wasmExports.wasm_alloc(u8.length);
-  if (!ptr) return 0;
-  new Uint8Array(wasmExports.memory.buffer, ptr, u8.length).set(u8);
+  const mem = wasmExports.memory.buffer;
+  if (!isValidWasmRange(mem, ptr, u8.length)) {
+    safeFree(ptr, u8.length);
+    return 0;
+  }
+  new Uint8Array(mem, ptr, u8.length).set(u8);
   cubeCache.set(u8, ptr);
   cubeCacheBytes += u8.length;
-  scratchBasePtr = 0;
   return ptr;
 }
 
@@ -158,12 +247,19 @@ export function stageCubeInWasm(u8, {allowReset = true} = {}) {
 // and samples each (level, field) Uint8Array cube in-place as it arrives, so
 // callers never need to retain all 90 (1.41 GiB) cubes in JS or duplicate them in WASM.
 // -----------------------------------------------------------------------------
-export function createStreamingRaySampler({manifest = null, p0d = [0, 0, -200], p1d = [0, 0, 200], nSteps = 512, trilinear = true} = {}) {
+export function createStreamingRaySampler(opts = {}) {
+  const o = isObj(opts) ? opts : {};
+  const manifest = isObj(o.manifest) ? o.manifest : null;
+  const p0d = safeVec3(o.p0d, [0, 0, -200]);
+  const p1d = safeVec3(o.p1d, [0, 0, 200]);
+  const nSteps = clampSteps(o.nSteps, 512);
+  const trilinear = o.trilinear !== false;
   const t0 = nowMs();
   const numLevels = WASM_LEVEL_KEYS.length;
   const numFields = WASM_FIELD_KEYS.length;
   const dx = p1d[0] - p0d[0], dy = p1d[1] - p0d[1], dz = p1d[2] - p0d[2];
-  const rayLenKpc = Math.hypot(dx, dy, dz);
+  const rawLen = Math.hypot(dx, dy, dz);
+  const rayLenKpc = Number.isFinite(rawLen) ? rawLen : 0;
   const dlKpc = rayLenKpc / nSteps;
   const dlCm = dlKpc * CM_PER_KPC;
   const nd = rayLenKpc > 1e-12 ? [dx / rayLenKpc, dy / rayLenKpc, dz / rayLenKpc] : [0, 0, 1];
@@ -173,8 +269,8 @@ export function createStreamingRaySampler({manifest = null, p0d = [0, 0, -200], 
   for (let l = 0; l < numLevels; l++) {
     const L = WASM_LEVEL_KEYS[l];
     const mLvl = manifest?.levels?.[L];
-    levelN[l] = mLvl?.n || 0;
-    levelHalf[l] = mLvl?.half_kpc || WASM_LEVEL_HALF_DEFAULT[l];
+    levelN[l] = Number.isInteger(mLvl?.n) && mLvl.n > 0 ? mLvl.n : 0;
+    levelHalf[l] = Number.isFinite(mLvl?.half_kpc) && mLvl.half_kpc > 0 ? mLvl.half_kpc : WASM_LEVEL_HALF_DEFAULT[l];
   }
 
   const vminArr = new Float32Array(numFields);
@@ -261,9 +357,10 @@ export function createStreamingRaySampler({manifest = null, p0d = [0, 0, -200], 
   }
 
   function levelNeedsLoading(levelKey) {
+    if (typeof levelKey !== "string") return false;
     const l = WASM_LEVEL_KEYS.indexOf(levelKey);
     if (l < 0) return false;
-    const h = levelHalf[l] || WASM_LEVEL_HALF_DEFAULT[l];
+    const h = Number.isFinite(levelHalf[l]) && levelHalf[l] > 0 ? levelHalf[l] : WASM_LEVEL_HALF_DEFAULT[l];
     const bound = l === 0 ? h : h * 0.96;
     for (let s = 0; s < nSteps; s++) {
       if (stepMaxAbs[s] < bound) return true;
@@ -274,13 +371,18 @@ export function createStreamingRaySampler({manifest = null, p0d = [0, 0, -200], 
   function ingestCube(levelKey, fieldKey, u8, meta = {}) {
     const l = typeof levelKey === "number" ? levelKey : WASM_LEVEL_KEYS.indexOf(levelKey);
     const f = typeof fieldKey === "number" ? fieldKey : WASM_FIELD_KEYS.indexOf(fieldKey);
-    if (l < 0 || f < 0 || !(u8 instanceof Uint8Array) || u8.length === 0) return;
-    const n = meta.n || levelN[l] || Math.round(Math.cbrt(u8.length));
-    const h = meta.half || levelHalf[l] || WASM_LEVEL_HALF_DEFAULT[l];
-    if (!n || !(h > 0)) return;
-    const lo = Number.isFinite(meta.vmin) ? meta.vmin : vminArr[f];
-    const hi = Number.isFinite(meta.vmax) ? meta.vmax : vmaxArr[f];
-    const scale = (hi - lo) / 254.0;
+    if (!Number.isInteger(l) || l < 0 || l >= numLevels || !Number.isInteger(f) || f < 0 || f >= numFields) return;
+    if (!(u8 instanceof Uint8Array) || u8.length === 0) return;
+    const m = isObj(meta) ? meta : {};
+    const nRaw = m.n !== undefined ? m.n : (levelN[l] || Math.round(Math.cbrt(u8.length)));
+    const n = Number.isInteger(nRaw) && nRaw > 0 ? nRaw : 0;
+    const hRaw = m.half !== undefined ? m.half : (levelHalf[l] || WASM_LEVEL_HALF_DEFAULT[l]);
+    const h = Number.isFinite(hRaw) && hRaw > 0 ? hRaw : 0;
+    if (!n || !h || n * n * n > u8.length) return;
+    const lo = Number.isFinite(m.vmin) ? m.vmin : vminArr[f];
+    const hi = Number.isFinite(m.vmax) ? m.vmax : vmaxArr[f];
+    const span = hi - lo;
+    const scale = Number.isFinite(span) ? span / 254.0 : 0;
     const tab = getLevelStepTable(l, n, h);
     const {count, steps, idx, w} = tab;
 
@@ -324,14 +426,15 @@ export function createStreamingRaySampler({manifest = null, p0d = [0, 0, -200], 
     for (let s = 0; s < nSteps; s++) {
       const base = s * numFields;
       const lgT = samples[base + 1];
-      temp[s] = Number.isFinite(lgT) ? 10 ** lgT : 2e4;
+      const tVal = Number.isFinite(lgT) ? 10 ** lgT : 2e4;
+      temp[s] = Number.isFinite(tVal) && tVal >= 0 ? tVal : 2e4;
       const vx = samples[base + 15];
       const vy = samples[base + 16];
       const vz = samples[base + 17];
       const vl = (Number.isFinite(vx) ? vx : 0) * nd[0] +
                  (Number.isFinite(vy) ? vy : 0) * nd[1] +
                  (Number.isFinite(vz) ? vz : 0) * nd[2];
-      vlos[s] = Math.min(1480, Math.max(-1480, vl));
+      vlos[s] = Number.isFinite(vl) ? Math.min(1480, Math.max(-1480, vl)) : 0;
     }
     return {
       samples, vlos, temp, nSteps, rayLenKpc, dlKpc, dlCm,
@@ -350,17 +453,20 @@ const SQPI = Math.sqrt(Math.PI);
 const ISQPI = 1 / SQPI;
 
 export function voigtHumlicekJs(x, a) {
+  if (!Number.isFinite(x) || !Number.isFinite(a) || a < 0) return 0.0;
   const ax = Math.abs(x);
   const s = ax + a;
   if (s >= 15.0) {
     const d = x * x + a * a;
+    if (!(d > 0) || !Number.isFinite(d)) return 0.0;
     const invD = 1.0 / d;
     const zr = x * invD, zi = -a * invD;
     const q2r = zr * zr - zi * zi, q2i = 2.0 * zr * zi;
     const q4r = q2r * q2r - q2i * q2i, q4i = 2.0 * q2r * q2i;
     const sr = 1.0 + 0.5 * q2r + 0.75 * q4r, si = 0.5 * q2i + 0.75 * q4i;
     const pi = zr * si + zi * sr;
-    return Math.max(0.0, -pi * ISQPI);
+    const out = -pi * ISQPI;
+    return Number.isFinite(out) && out > 0.0 ? out : 0.0;
   }
   if (s >= 5.5) {
     const u = x * x;
@@ -370,9 +476,12 @@ export function voigtHumlicekJs(x, a) {
     const numr = tr * n1r - ti * n1i, numi = tr * n1i + ti * n1r;
     const t4r = t2r * t2r - t2i * t2i, t4i = 2.0 * t2r * t2i;
     const denr = t4r + 3.0 * t2r + 0.75, deni = t4i + 3.0 * t2i;
-    const norm = 1.0 / (denr * denr + deni * deni);
+    const denSq = denr * denr + deni * deni;
+    if (!(denSq > 0) || !Number.isFinite(denSq)) return 0.0;
+    const norm = 1.0 / denSq;
     const res = (numr * denr + numi * deni) * norm;
-    return Math.max(0.0, ax < 5.8 ? res + Math.exp(-u) : res);
+    const out = ax < 5.8 ? res + Math.exp(-u) : res;
+    return Number.isFinite(out) && out > 0.0 ? out : 0.0;
   }
   const tr = a, ti = -ax;
   let pr = 0.5642236, pi = 0.0;
@@ -385,8 +494,11 @@ export function voigtHumlicekJs(x, a) {
     const nr = qr * tr - qi * ti + c, ni = qr * ti + qi * tr;
     qr = nr; qi = ni;
   }
-  const qNorm = 1.0 / (qr * qr + qi * qi);
-  return Math.max(0.0, (pr * qr + pi * qi) * qNorm);
+  const qSq = qr * qr + qi * qi;
+  if (!(qSq > 0) || !Number.isFinite(qSq)) return 0.0;
+  const qNorm = 1.0 / qSq;
+  const out = (pr * qr + pi * qi) * qNorm;
+  return Number.isFinite(out) && out > 0.0 ? out : 0.0;
 }
 
 // -----------------------------------------------------------------------------
@@ -396,20 +508,23 @@ export function voigtHumlicekJs(x, a) {
 // where `cubes` is `{L0: {nH: {data, n, half, vmin, vmax}, ...}, L1: {...}, ...}`
 // -----------------------------------------------------------------------------
 export function wasm_cast_cube_ray(...args) {
-  if (typeof args[0] === "number" && wasmExports) {
-    return wasmExports.wasm_cast_cube_ray(...args);
+  if (typeof args[0] === "number") {
+    return isValidWasmExports(wasmExports) && typeof wasmExports.wasm_cast_cube_ray === "function"
+      ? wasmExports.wasm_cast_cube_ray(...args)
+      : 0;
   }
-  const opts = args[0] || {};
+  const opts = isObj(args[0]) ? args[0] : {};
   const t0 = nowMs();
-  const cubes = opts.cubes || {};
-  const manifest = opts.manifest || null;
-  const p0d = opts.p0d || [0, 0, -200];
-  const p1d = opts.p1d || [0, 0, 200];
-  const nSteps = opts.nSteps || 512;
+  const cubes = isObj(opts.cubes) ? opts.cubes : {};
+  const manifest = isObj(opts.manifest) ? opts.manifest : null;
+  const p0d = safeVec3(opts.p0d, [0, 0, -200]);
+  const p1d = safeVec3(opts.p1d, [0, 0, 200]);
+  const nSteps = clampSteps(opts.nSteps, 512);
   const trilinear = opts.trilinear !== false;
 
   const dx = p1d[0] - p0d[0], dy = p1d[1] - p0d[1], dz = p1d[2] - p0d[2];
-  const rayLenKpc = Math.hypot(dx, dy, dz);
+  const rawLen = Math.hypot(dx, dy, dz);
+  const rayLenKpc = Number.isFinite(rawLen) ? rawLen : 0;
   const dlKpc = rayLenKpc / nSteps;
   const dlCm = dlKpc * CM_PER_KPC;
 
@@ -426,15 +541,15 @@ export function wasm_cast_cube_ray(...args) {
     for (let l = 0; l < numLevels; l++) {
       const L = WASM_LEVEL_KEYS[l];
       const mLvl = manifest?.levels?.[L];
-      let n = mLvl?.n || 0;
-      let half = mLvl?.half_kpc || WASM_LEVEL_HALF_DEFAULT[l];
+      let n = Number.isInteger(mLvl?.n) && mLvl.n > 0 ? mLvl.n : 0;
+      let half = Number.isFinite(mLvl?.half_kpc) && mLvl.half_kpc > 0 ? mLvl.half_kpc : WASM_LEVEL_HALF_DEFAULT[l];
       const cLvl = cubes[L];
-      if (cLvl) {
+      if (isObj(cLvl)) {
         for (const fKey of WASM_FIELD_KEYS) {
           const c = cLvl[fKey];
           if (c && c.data) {
-            if (!n && c.n) n = c.n;
-            if (c.half) half = c.half;
+            if (!n && Number.isInteger(c.n) && c.n > 0) n = c.n;
+            if (Number.isFinite(c.half) && c.half > 0) half = c.half;
             break;
           }
         }
@@ -460,7 +575,7 @@ export function wasm_cast_cube_ray(...args) {
     }
 
     let ptrTable = null;
-    if (wasmExports) {
+    if (isValidWasmExports(wasmExports) && typeof wasmExports.wasm_cast_cube_ray === "function") {
       // Preflight total bytes required for this cube set before staging so we never reset the arena mid-set
       let totalSetBytes = 0;
       let uncachedSetBytes = 0;
@@ -468,7 +583,7 @@ export function wasm_cast_cube_ray(...args) {
       for (let l = 0; l < numLevels; l++) {
         const L = WASM_LEVEL_KEYS[l];
         const cLvl = cubes[L];
-        if (!cLvl) continue;
+        if (!isObj(cLvl)) continue;
         for (let f = 0; f < numFields; f++) {
           const fKey = WASM_FIELD_KEYS[f];
           const c = cLvl[fKey];
@@ -499,38 +614,37 @@ export function wasm_cast_cube_ray(...args) {
 
   const {levelN, levelHalf, vminArr, vmaxArr, ptrTable} = meta;
 
-  if (wasmExports && ptrTable) {
-    {
-      // Allocate small scratch buffers for parameters and outputs
-      const scratchBytes =
-        ptrTable.byteLength +
-        levelN.byteLength +
-        levelHalf.byteLength +
-        vminArr.byteLength +
-        vmaxArr.byteLength +
-        24 + // p0 + p1
-        nSteps * numFields * 4 + // out_samples
-        nSteps * 4 + // out_vlos
-        nSteps * 4 + 256; // out_temp + alignment padding
+  if (isValidWasmExports(wasmExports) && typeof wasmExports.wasm_cast_cube_ray === "function" && ptrTable) {
+    // Allocate small scratch buffers for parameters and outputs
+    const scratchBytes =
+      ptrTable.byteLength +
+      levelN.byteLength +
+      levelHalf.byteLength +
+      vminArr.byteLength +
+      vmaxArr.byteLength +
+      24 + // p0 + p1
+      nSteps * numFields * 4 + // out_samples
+      nSteps * 4 + // out_vlos
+      nSteps * 4 + 256; // out_temp + alignment padding
 
-      const base = wasmExports.wasm_alloc(scratchBytes);
-      if (base) {
-        try {
-          let off = base;
-          const align4 = x => (x + 3) & ~3;
+    const base = wasmExports.wasm_alloc(scratchBytes);
+    if (Number.isInteger(base) && base > 0) {
+      try {
+        let off = align4(base);
 
-          const ptrsP = off; off = align4(off + ptrTable.byteLength);
-          const lvlNP = off; off = align4(off + levelN.byteLength);
-          const lvlHP = off; off = align4(off + levelHalf.byteLength);
-          const vminP = off; off = align4(off + vminArr.byteLength);
-          const vmaxP = off; off = align4(off + vmaxArr.byteLength);
-          const p0P = off;   off = align4(off + 12);
-          const p1P = off;   off = align4(off + 12);
-          const outSampP = off; off = align4(off + nSteps * numFields * 4);
-          const outVlosP = off; off = align4(off + nSteps * 4);
-          const outTempP = off; off = align4(off + nSteps * 4);
+        const ptrsP = off; off = align4(off + ptrTable.byteLength);
+        const lvlNP = off; off = align4(off + levelN.byteLength);
+        const lvlHP = off; off = align4(off + levelHalf.byteLength);
+        const vminP = off; off = align4(off + vminArr.byteLength);
+        const vmaxP = off; off = align4(off + vmaxArr.byteLength);
+        const p0P = off;   off = align4(off + 12);
+        const p1P = off;   off = align4(off + 12);
+        const outSampP = off; off = align4(off + nSteps * numFields * 4);
+        const outVlosP = off; off = align4(off + nSteps * 4);
+        const outTempP = off; off = align4(off + nSteps * 4);
 
-          const mem = wasmExports.memory.buffer;
+        const mem = wasmExports.memory.buffer;
+        if (isValidWasmRange(mem, base, off - base)) {
           new Uint32Array(mem, ptrsP, ptrTable.length).set(ptrTable);
           new Uint32Array(mem, lvlNP, levelN.length).set(levelN);
           new Float32Array(mem, lvlHP, levelHalf.length).set(levelHalf);
@@ -546,16 +660,22 @@ export function wasm_cast_cube_ray(...args) {
           );
 
           const memAfter = wasmExports.memory.buffer;
-          const samples = new Float32Array(memAfter, outSampP, nSteps * numFields).slice();
-          const vlos = new Float32Array(memAfter, outVlosP, nSteps).slice();
-          const temp = new Float32Array(memAfter, outTempP, nSteps).slice();
-          return {
-            samples, vlos, temp, nSteps, rayLenKpc, dlKpc, dlCm,
-            usedWasm: true, ms: nowMs() - t0
-          };
-        } finally {
-          wasmExports.wasm_free(base, scratchBytes);
+          if (
+            isValidWasmRange(memAfter, outSampP, nSteps * numFields * 4) &&
+            isValidWasmRange(memAfter, outVlosP, nSteps * 4) &&
+            isValidWasmRange(memAfter, outTempP, nSteps * 4)
+          ) {
+            const samples = new Float32Array(memAfter, outSampP, nSteps * numFields).slice();
+            const vlos = new Float32Array(memAfter, outVlosP, nSteps).slice();
+            const temp = new Float32Array(memAfter, outTempP, nSteps).slice();
+            return {
+              samples, vlos, temp, nSteps, rayLenKpc, dlKpc, dlCm,
+              usedWasm: true, ms: nowMs() - t0
+            };
+          }
         }
+      } finally {
+        safeFree(base, scratchBytes);
       }
     }
   }
@@ -565,15 +685,15 @@ export function wasm_cast_cube_ray(...args) {
   for (let l = numLevels - 1; l >= 0; l--) {
     const L = WASM_LEVEL_KEYS[l];
     const cLvl = cubes[L];
-    if (!cLvl) continue;
+    if (!isObj(cLvl)) continue;
     for (let f = 0; f < numFields; f++) {
       const fKey = WASM_FIELD_KEYS[f];
       const c = cLvl[fKey];
       const u8 = c?.data instanceof Uint8Array ? c.data : (c instanceof Uint8Array ? c : null);
       if (u8 && u8.length > 0) {
         sampler.ingestCube(l, f, u8, {
-          n: c?.n || levelN[l],
-          half: c?.half || levelHalf[l],
+          n: Number.isInteger(c?.n) && c.n > 0 ? c.n : levelN[l],
+          half: Number.isFinite(c?.half) && c.half > 0 ? c.half : levelHalf[l],
           vmin: Number.isFinite(c?.vmin) ? c.vmin : vminArr[f],
           vmax: Number.isFinite(c?.vmax) ? c.vmax : vmaxArr[f]
         });
@@ -591,21 +711,29 @@ export function wasm_cast_cube_ray(...args) {
 // synthesis directly from the ray-marched sightline cells in < 1.0 ms.
 // -----------------------------------------------------------------------------
 export function wasm_synthesize_voigt_12ions(...args) {
-  if (typeof args[0] === "number" && wasmExports) {
-    return wasmExports.wasm_synthesize_voigt_12ions(...args);
+  if (typeof args[0] === "number") {
+    return isValidWasmExports(wasmExports) && typeof wasmExports.wasm_synthesize_voigt_12ions === "function"
+      ? wasmExports.wasm_synthesize_voigt_12ions(...args)
+      : 0;
   }
-  const opts = args[0] || {};
+  const opts = isObj(args[0]) ? args[0] : {};
   const t0 = nowMs();
-  const samples = opts.samples;
-  const vlos = opts.vlos;
-  const temp = opts.temp;
-  const nSteps = opts.nSteps || (vlos ? vlos.length : 512);
-  const dlCm = opts.dlCm || CM_PER_KPC;
-  const u0 = opts.u0 ?? -1500;
-  const du = opts.du ?? 1;
-  const nGrid = opts.nGrid ?? 3001;
-  const ionDict = opts.ions || null;
-  const regKeys = opts.regKeys || WASM_ION_KEYS;
+  const samples = isArrayLike(opts.samples) ? opts.samples : null;
+  const vlos = isArrayLike(opts.vlos) ? opts.vlos : null;
+  const temp = isArrayLike(opts.temp) ? opts.temp : null;
+  const numFields = WASM_FIELD_KEYS.length;
+  if (!samples || !vlos || !temp) {
+    return {lines: {}, logNMap: {}, compRows: {}, aodMap: {}, tauByIon: {}, usedWasm: false, ms: nowMs() - t0};
+  }
+  const maxSteps = Math.min(Math.floor(samples.length / numFields), vlos.length, temp.length);
+  const reqSteps = Number.isFinite(opts.nSteps) && opts.nSteps >= 0 ? Math.floor(opts.nSteps) : vlos.length;
+  const nSteps = Math.max(0, Math.min(reqSteps, maxSteps));
+  const dlCm = Number.isFinite(opts.dlCm) && opts.dlCm > 0 ? opts.dlCm : CM_PER_KPC;
+  const u0 = Number.isFinite(opts.u0) ? opts.u0 : -1500;
+  const du = Number.isFinite(opts.du) && opts.du > 0 ? opts.du : 1;
+  const nGrid = Number.isFinite(opts.nGrid) && opts.nGrid >= 1 ? Math.min(MAX_VOIGT_GRID, Math.floor(opts.nGrid)) : 3001;
+  const ionDict = isObj(opts.ions) ? opts.ions : null;
+  const regKeys = Array.isArray(opts.regKeys) ? opts.regKeys : WASM_ION_KEYS;
   const wantTau = !!opts.wantTau;
 
   const numIons = WASM_ION_KEYS.length;
@@ -613,19 +741,27 @@ export function wasm_synthesize_voigt_12ions(...args) {
   for (let i = 0; i < numIons; i++) {
     const k = WASM_ION_KEYS[i];
     const d = DEFAULT_ATOMS[i];
-    const custom = ionDict && ionDict[k];
-    atomArr[i * 5]     = custom?.lam0_A ?? d.lam0_A;
-    atomArr[i * 5 + 1] = custom?.f ?? d.f;
-    atomArr[i * 5 + 2] = custom?.gamma_s ?? d.gamma_s;
-    atomArr[i * 5 + 3] = custom?.mass_amu ?? d.mass_amu;
-    atomArr[i * 5 + 4] = custom?.fit?.b_min ?? custom?.b_min ?? d.b_min;
+    const custom = ionDict && isObj(ionDict[k]) ? ionDict[k] : null;
+    const lam0 = custom?.lam0_A;
+    const fOsc = custom?.f;
+    const gamma = custom?.gamma_s;
+    const mass = custom?.mass_amu;
+    const bMin = custom?.fit?.b_min ?? custom?.b_min;
+    atomArr[i * 5]     = Number.isFinite(lam0) && lam0 > 0 ? lam0 : d.lam0_A;
+    atomArr[i * 5 + 1] = Number.isFinite(fOsc) && fOsc >= 0 ? fOsc : d.f;
+    atomArr[i * 5 + 2] = Number.isFinite(gamma) && gamma >= 0 ? gamma : d.gamma_s;
+    atomArr[i * 5 + 3] = Number.isFinite(mass) && mass > 0 ? mass : d.mass_amu;
+    atomArr[i * 5 + 4] = Number.isFinite(bMin) && bMin > 0 ? bMin : d.b_min;
   }
 
-  if (wasmExports && samples && vlos && temp) {
+  if (nSteps > 0 && isValidWasmExports(wasmExports) && typeof wasmExports.wasm_synthesize_voigt_12ions === "function") {
+    const sampF32 = toFloat32View(samples, nSteps * numFields);
+    const vlosF32 = toFloat32View(vlos, nSteps);
+    const tempF32 = toFloat32View(temp, nSteps);
     const totalFloats =
-      samples.length +
-      vlos.length +
-      temp.length +
+      sampF32.length +
+      vlosF32.length +
+      tempF32.length +
       atomArr.length +
       (wantTau ? numIons * nGrid : 0) +
       numIons * nGrid + // flux
@@ -634,13 +770,12 @@ export function wasm_synthesize_voigt_12ions(...args) {
       numIons; // ncomps
     const totalBytes = totalFloats * 4 + 256;
     const base = wasmExports.wasm_alloc(totalBytes);
-    if (base) {
+    if (Number.isInteger(base) && base > 0) {
       try {
-        let off = base;
-        const align4 = x => (x + 3) & ~3;
-        const sampP = off; off = align4(off + samples.byteLength);
-        const vlosP = off; off = align4(off + vlos.byteLength);
-        const tempP = off; off = align4(off + temp.byteLength);
+        let off = align4(base);
+        const sampP = off; off = align4(off + sampF32.byteLength);
+        const vlosP = off; off = align4(off + vlosF32.byteLength);
+        const tempP = off; off = align4(off + tempF32.byteLength);
         const atomP = off; off = align4(off + atomArr.byteLength);
         const tauP  = wantTau ? off : 0;
         if (wantTau) off = align4(off + numIons * nGrid * 4);
@@ -650,68 +785,84 @@ export function wasm_synthesize_voigt_12ions(...args) {
         const ncmpP = off; off = align4(off + numIons * 4);
 
         const mem = wasmExports.memory.buffer;
-        new Float32Array(mem, sampP, samples.length).set(samples);
-        new Float32Array(mem, vlosP, vlos.length).set(vlos);
-        new Float32Array(mem, tempP, temp.length).set(temp);
-        new Float32Array(mem, atomP, atomArr.length).set(atomArr);
+        if (isValidWasmRange(mem, base, off - base)) {
+          new Float32Array(mem, sampP, sampF32.length).set(sampF32);
+          new Float32Array(mem, vlosP, vlosF32.length).set(vlosF32);
+          new Float32Array(mem, tempP, tempF32.length).set(tempF32);
+          new Float32Array(mem, atomP, atomArr.length).set(atomArr);
 
-        wasmExports.wasm_synthesize_voigt_12ions(
-          sampP, vlosP, tempP, nSteps, dlCm, atomP,
-          u0, du, nGrid,
-          tauP, fluxP, lognP, compP, ncmpP
-        );
+          wasmExports.wasm_synthesize_voigt_12ions(
+            sampP, vlosP, tempP, nSteps, dlCm, atomP,
+            u0, du, nGrid,
+            tauP, fluxP, lognP, compP, ncmpP
+          );
 
-        const memAfter = wasmExports.memory.buffer;
-        const fluxAll = new Float32Array(memAfter, fluxP, numIons * nGrid);
-        const tauAll = wantTau ? new Float32Array(memAfter, tauP, numIons * nGrid) : null;
-        const lognAll = new Float32Array(memAfter, lognP, numIons);
-        const compAll = new Float32Array(memAfter, compP, numIons * 15);
-        const ncmpAll = new Uint32Array(memAfter, ncmpP, numIons);
+          const memAfter = wasmExports.memory.buffer;
+          if (
+            (!wantTau || isValidWasmRange(memAfter, tauP, numIons * nGrid * 4)) &&
+            isValidWasmRange(memAfter, fluxP, numIons * nGrid * 4) &&
+            isValidWasmRange(memAfter, lognP, numIons * 4) &&
+            isValidWasmRange(memAfter, compP, numIons * 15 * 4) &&
+            isValidWasmRange(memAfter, ncmpP, numIons * 4)
+          ) {
+            const fluxAll = new Float32Array(memAfter, fluxP, numIons * nGrid);
+            const tauAll = wantTau ? new Float32Array(memAfter, tauP, numIons * nGrid) : null;
+            const lognAll = new Float32Array(memAfter, lognP, numIons);
+            const compAll = new Float32Array(memAfter, compP, numIons * 15);
+            const ncmpAll = new Uint32Array(memAfter, ncmpP, numIons);
 
-        const lines = {}, logNMap = {}, compRows = {}, aodMap = {}, tauByIon = {};
-        for (let i = 0; i < numIons; i++) {
-          const k = WASM_ION_KEYS[i];
-          if (!regKeys.includes(k)) continue;
-          const rest = atomArr[i * 5];
-          const flux32 = new Float32Array(fluxAll.subarray(i * nGrid, (i + 1) * nGrid));
-          lines[k] = {n: nGrid, u0, du, rest, flux: flux32};
-          if (tauAll) {
-            tauByIon[k] = new Float32Array(tauAll.subarray(i * nGrid, (i + 1) * nGrid));
-          }
-          const logN = Math.round(lognAll[i] * 100) / 100;
-          logNMap[k] = logN;
-          const nc = ncmpAll[i];
-          const seeds = [];
-          for (let s = 0; s < nc; s++) {
-            const sv = compAll[i * 15 + s * 3];
-            const sl = compAll[i * 15 + s * 3 + 1];
-            const sb = compAll[i * 15 + s * 3 + 2];
-            seeds.push([sv, sl, sb]);
-          }
-          compRows[k] = seeds.map(s => [
-            Math.round(s[0] * 10) / 10, 1.0,
-            Math.round(s[1] * 100) / 100, 0.08,
-            Math.round(s[2] * 10) / 10, 1.5,
-            0, 0, null
-          ]);
-          if (seeds.length) {
-            const vlo = Math.max(-1480, Math.floor(Math.min(...seeds.map(s => s[0] - 2.5 * s[2])) - 15));
-            const vhi = Math.min(1480, Math.ceil(Math.max(...seeds.map(s => s[0] + 2.5 * s[2])) + 15));
-            aodMap[k] = [logN, [[0, vlo, vhi, logN, 0]]];
-          } else {
-            aodMap[k] = [null, []];
+            const lines = {}, logNMap = {}, compRows = {}, aodMap = {}, tauByIon = {};
+            for (let i = 0; i < numIons; i++) {
+              const k = WASM_ION_KEYS[i];
+              if (!regKeys.includes(k)) continue;
+              const rest = atomArr[i * 5];
+              const flux32 = new Float32Array(fluxAll.subarray(i * nGrid, (i + 1) * nGrid));
+              lines[k] = {n: nGrid, u0, du, rest, flux: flux32};
+              if (tauAll) {
+                tauByIon[k] = new Float32Array(tauAll.subarray(i * nGrid, (i + 1) * nGrid));
+              }
+              const logN = Number.isFinite(lognAll[i]) ? Math.round(lognAll[i] * 100) / 100 : 10.0;
+              logNMap[k] = logN;
+              const nc = Math.min(5, ncmpAll[i]);
+              const seeds = [];
+              for (let s = 0; s < nc; s++) {
+                const sv = compAll[i * 15 + s * 3];
+                const sl = compAll[i * 15 + s * 3 + 1];
+                const sb = compAll[i * 15 + s * 3 + 2];
+                if (Number.isFinite(sv) && Number.isFinite(sl) && Number.isFinite(sb) && sb > 0) {
+                  seeds.push([sv, sl, sb]);
+                }
+              }
+              compRows[k] = seeds.map(s => [
+                Math.round(s[0] * 10) / 10, 1.0,
+                Math.round(s[1] * 100) / 100, 0.08,
+                Math.round(s[2] * 10) / 10, 1.5,
+                0, 0, null
+              ]);
+              if (seeds.length) {
+                let minV = Infinity, maxV = -Infinity;
+                for (const s of seeds) {
+                  minV = Math.min(minV, s[0] - 2.5 * s[2]);
+                  maxV = Math.max(maxV, s[0] + 2.5 * s[2]);
+                }
+                const vlo = Math.max(-1480, Math.floor(minV) - 15);
+                const vhi = Math.min(1480, Math.ceil(maxV) + 15);
+                aodMap[k] = [logN, [[0, vlo, vhi, logN, 0]]];
+              } else {
+                aodMap[k] = [null, []];
+              }
+            }
+            return {lines, logNMap, compRows, aodMap, tauByIon, usedWasm: true, ms: nowMs() - t0};
           }
         }
-        return {lines, logNMap, compRows, aodMap, tauByIon, usedWasm: true, ms: nowMs() - t0};
       } finally {
-        wasmExports.wasm_free(base, totalBytes);
+        safeFree(base, totalBytes);
       }
     }
   }
 
   // Pure-JS fallback using voigtHumlicekJs
   const lines = {}, logNMap = {}, compRows = {}, aodMap = {}, tauByIon = {};
-  const numFields = WASM_FIELD_KEYS.length;
   for (let i = 0; i < numIons; i++) {
     const k = WASM_ION_KEYS[i];
     if (!regKeys.includes(k)) continue;
@@ -724,17 +875,28 @@ export function wasm_synthesize_voigt_12ions(...args) {
       const lgN = samples[s * numFields + fieldIdx];
       if (!Number.isFinite(lgN)) continue;
       const dN = (10 ** lgN) * dlCm;
-      if (!(dN > 0)) continue;
+      if (!Number.isFinite(dN) || !(dN > 0)) continue;
+      const vs = vlos[s];
+      if (!Number.isFinite(vs)) continue;
+      const ts = temp[s];
+      const thermal = Number.isFinite(ts) && ts > 0 ? 0.016629 * ts / mass : 0;
+      const b2 = Math.max(bMin * bMin, thermal + 64);
+      if (!Number.isFinite(b2) || !(b2 > 0)) continue;
       totN += dN;
-      const b2 = Math.max(bMin * bMin, 0.016629 * temp[s] / mass + 64);
-      const vb = Math.round(vlos[s] / 2) * 2;
+      const vb = Math.round(vs / 2) * 2;
       const cur = byV.get(vb);
-      if (cur) { cur.vN += vlos[s] * dN; cur.b2N += b2 * dN; cur.N += dN; }
-      else byV.set(vb, {vN: vlos[s] * dN, b2N: b2 * dN, N: dN});
+      if (cur) { cur.vN += vs * dN; cur.b2N += b2 * dN; cur.N += dN; }
+      else byV.set(vb, {vN: vs * dN, b2N: b2 * dN, N: dN});
     }
     const vComps = [];
     for (const c of byV.values()) {
-      if (c.N > 1e8) vComps.push([c.vN / c.N, Math.log10(c.N), Math.min(180, Math.sqrt(c.b2N / c.N)), c.N]);
+      if (c.N > 1e8 && Number.isFinite(c.N)) {
+        const vc = c.vN / c.N;
+        const bc = Math.min(180, Math.sqrt(Math.max(0, c.b2N / c.N)));
+        if (Number.isFinite(vc) && Number.isFinite(bc) && bc > 0) {
+          vComps.push([vc, Math.log10(c.N), bc, c.N]);
+        }
+      }
     }
     const lamCm = lam0 * 1e-8;
     const kTau = SIGMA0 * fOsc * lamCm / (SQPI * 1e5);
@@ -743,6 +905,7 @@ export function wasm_synthesize_voigt_12ions(...args) {
     for (const c of vComps) {
       const vc = c[0], b = c[2], Nc = c[3];
       const ib = 1 / b, ampIb = kTau * Nc * ib, a = a0 * ib;
+      if (!Number.isFinite(ampIb) || !Number.isFinite(a) || a < 0) continue;
       const wingC = ampIb * a * ISQPI;
       const xWing = wingC > 1e-8 * 225 ? Math.min(10000, Math.sqrt(wingC * 1e8)) : 15;
       const i0 = Math.max(0, Math.floor((vc - xWing * b - u0) / du));
@@ -753,21 +916,23 @@ export function wasm_synthesize_voigt_12ions(...args) {
       }
     }
     const flux = new Float64Array(nGrid);
-    for (let j = 0; j < nGrid; j++) flux[j] = Math.exp(-tau[j]);
+    for (let j = 0; j < nGrid; j++) flux[j] = Number.isFinite(tau[j]) ? Math.exp(-tau[j]) : 0;
     if (wantTau) tauByIon[k] = tau;
     lines[k] = {n: nGrid, u0, du, rest: lam0, flux};
-    const logN = totN > 0 ? Math.round(Math.log10(totN) * 100) / 100 : 10.0;
+    const logN = Number.isFinite(totN) && totN > 0 ? Math.round(Math.log10(totN) * 100) / 100 : 10.0;
     logNMap[k] = logN;
-    const sortedC = [...vComps].sort((a, b) => b[1] - a[1]);
+    const sortedC = vComps.slice().sort((a, b) => b[1] - a[1]);
     const seeds = [];
     for (const c of sortedC) {
       if (c[1] < 11.2) continue;
       const hit = seeds.find(s => Math.abs(s[0] - c[0]) < Math.max(18, 1.2 * s[2]));
       if (hit) {
         const n1 = 10 ** hit[1], n2 = 10 ** c[1], ns = n1 + n2;
-        hit[0] = (hit[0] * n1 + c[0] * n2) / ns;
-        hit[1] = Math.log10(ns);
-        hit[2] = Math.min(180, Math.sqrt((hit[2] * hit[2] * n1 + c[2] * c[2] * n2) / ns));
+        if (Number.isFinite(ns) && ns > 0) {
+          hit[0] = (hit[0] * n1 + c[0] * n2) / ns;
+          hit[1] = Math.log10(ns);
+          hit[2] = Math.min(180, Math.sqrt((hit[2] * hit[2] * n1 + c[2] * c[2] * n2) / ns));
+        }
       } else if (seeds.length < 5) seeds.push([c[0], c[1], c[2]]);
     }
     seeds.sort((a, b) => a[0] - b[0]);
@@ -778,8 +943,13 @@ export function wasm_synthesize_voigt_12ions(...args) {
       0, 0, null
     ]);
     if (seeds.length) {
-      const vlo = Math.max(-1480, Math.floor(Math.min(...seeds.map(s => s[0] - 2.5 * s[2])) - 15));
-      const vhi = Math.min(1480, Math.ceil(Math.max(...seeds.map(s => s[0] + 2.5 * s[2])) + 15));
+      let minV = Infinity, maxV = -Infinity;
+      for (const s of seeds) {
+        minV = Math.min(minV, s[0] - 2.5 * s[2]);
+        maxV = Math.max(maxV, s[0] + 2.5 * s[2]);
+      }
+      const vlo = Math.max(-1480, Math.floor(minV) - 15);
+      const vhi = Math.min(1480, Math.ceil(maxV) + 15);
       aodMap[k] = [logN, [[0, vlo, vhi, logN, 0]]];
     } else aodMap[k] = [null, []];
   }
@@ -794,65 +964,89 @@ export function wasm_synthesize_voigt_12ions(...args) {
 // - High-level TypedArray invocation: wasm_decode_lut_volume(q, vmin, vmax, {mode = 0, lutRgba = null})
 // -----------------------------------------------------------------------------
 export function wasm_decode_lut_volume(...args) {
-  if (typeof args[0] === "number" && wasmExports) {
-    return wasmExports.wasm_decode_lut_volume(...args);
+  if (typeof args[0] === "number") {
+    return isValidWasmExports(wasmExports) && typeof wasmExports.wasm_decode_lut_volume === "function"
+      ? wasmExports.wasm_decode_lut_volume(...args)
+      : 0;
   }
-  const [q, vmin = 0, vmax = 1, opts = {}] = args;
+  const [q, rawVmin = 0, rawVmax = 1, rawOpts = {}] = args;
   if (!(q instanceof Uint8Array)) throw new Error("wasm_decode_lut_volume: expected Uint8Array");
+  const opts = isObj(rawOpts) ? rawOpts : {};
+  const vmin = Number.isFinite(rawVmin) ? rawVmin : 0;
+  const vmax = Number.isFinite(rawVmax) ? rawVmax : 1;
   const len = q.length;
-  const mode = opts.mode ?? 0;
+  const mode = Number.isInteger(opts.mode) ? opts.mode : 0;
   const lutRgba = opts.lutRgba || null;
+  const hasLut = !!(mode === 2 && lutRgba && ArrayBuffer.isView(lutRgba) && lutRgba.byteLength >= 1024);
+  const effMode = mode === 2 && !hasLut ? 0 : mode;
 
   if (len === 0) {
-    return mode === 2 ? new Uint8Array(0) : new Float32Array(0);
+    return effMode === 2 ? new Uint8Array(0) : new Float32Array(0);
   }
 
-  if (wasmExports) {
-    const lutBytes = mode === 2 && lutRgba ? 1024 : 0;
+  if (isValidWasmExports(wasmExports) && typeof wasmExports.wasm_decode_lut_volume === "function") {
+    const lutBytes = hasLut ? 1024 : 0;
     const totalBytes = len + lutBytes + len * 4 + 64;
     const base = wasmExports.wasm_alloc(totalBytes);
-    if (base) {
+    if (Number.isInteger(base) && base > 0) {
       try {
-        const align4 = x => (x + 3) & ~3;
-        let off = base;
+        let off = align4(base);
         const qP = off; off = align4(off + len);
         const lutP = lutBytes ? off : 0;
         if (lutBytes) off = align4(off + lutBytes);
         const outP = off;
+        const endOff = outP + len * 4;
 
         const mem = wasmExports.memory.buffer;
-        new Uint8Array(mem, qP, len).set(q);
-        if (lutBytes) {
-          new Uint8Array(mem, lutP, 1024).set(
-            lutRgba instanceof Uint8Array ? lutRgba.subarray(0, 1024) : new Uint8Array(lutRgba.buffer, lutRgba.byteOffset, 1024)
-          );
-        }
+        if (isValidWasmRange(mem, base, endOff - base)) {
+          new Uint8Array(mem, qP, len).set(q);
+          if (lutBytes) {
+            new Uint8Array(mem, lutP, 1024).set(
+              lutRgba instanceof Uint8Array
+                ? lutRgba.subarray(0, 1024)
+                : new Uint8Array(lutRgba.buffer, lutRgba.byteOffset, 1024)
+            );
+          }
 
-        wasmExports.wasm_decode_lut_volume(qP, len, vmin, vmax, mode, lutP, outP);
-        const memAfter = wasmExports.memory.buffer;
-        if (mode === 2) {
-          return new Uint8Array(memAfter, outP, len * 4).slice();
+          wasmExports.wasm_decode_lut_volume(qP, len, vmin, vmax, effMode, lutP, outP);
+          const memAfter = wasmExports.memory.buffer;
+          if (isValidWasmRange(memAfter, outP, len * 4)) {
+            if (effMode === 2) {
+              return new Uint8Array(memAfter, outP, len * 4).slice();
+            }
+            return new Float32Array(memAfter, outP, len).slice();
+          }
         }
-        return new Float32Array(memAfter, outP, len).slice();
       } finally {
-        wasmExports.wasm_free(base, totalBytes);
+        safeFree(base, totalBytes);
       }
     }
   }
 
   // Pure-JS LUT fallback
-  if (mode === 2 && lutRgba) {
-    const src32 = new Uint32Array(lutRgba.buffer, lutRgba.byteOffset, 256);
+  if (effMode === 2 && hasLut) {
+    let src32;
+    if (lutRgba.byteOffset % 4 === 0) {
+      src32 = new Uint32Array(lutRgba.buffer, lutRgba.byteOffset, 256);
+    } else {
+      const aligned = new Uint8Array(1024);
+      aligned.set(new Uint8Array(lutRgba.buffer, lutRgba.byteOffset, 1024));
+      src32 = new Uint32Array(aligned.buffer);
+    }
     const out8 = new Uint8Array(len * 4);
     const out32 = new Uint32Array(out8.buffer);
     for (let i = 0; i < len; i++) out32[i] = src32[q[i]];
     return out8;
   }
   const lut = new Float32Array(256);
-  const s = (vmax - vmin) / 254.0;
-  if (mode === 1) {
+  const span = vmax - vmin;
+  const s = Number.isFinite(span) ? span / 254.0 : 0;
+  if (effMode === 1) {
     lut[0] = 0.0;
-    for (let i = 1; i < 256; i++) lut[i] = 10 ** (vmin + (i - 1) * s);
+    for (let i = 1; i < 256; i++) {
+      const v = 10 ** (vmin + (i - 1) * s);
+      lut[i] = Number.isFinite(v) ? v : 0.0;
+    }
   } else {
     lut[0] = NaN;
     for (let i = 1; i < 256; i++) lut[i] = vmin + (i - 1) * s;
@@ -864,29 +1058,44 @@ export function wasm_decode_lut_volume(...args) {
 
 // Fast SIMD velocity packer wrapper (qx, qy, qz -> 4*N RGBA8 Uint8Array)
 export function wasm_pack_velocity(qx, qy, qz) {
+  if (!isArrayLike(qx) || !isArrayLike(qy) || !isArrayLike(qz)) {
+    throw new Error("packVelocity: expected component cubes");
+  }
   const N = qx.length;
   if (qy.length !== N || qz.length !== N) {
     throw new Error("packVelocity: the component cubes differ in size");
   }
-  if (wasmExports && N > 0) {
+  if (
+    isValidWasmExports(wasmExports) &&
+    typeof wasmExports.wasm_pack_velocity === "function" &&
+    qx instanceof Uint8Array &&
+    qy instanceof Uint8Array &&
+    qz instanceof Uint8Array &&
+    N > 0
+  ) {
     const totalBytes = N * 7 + 64;
     const base = wasmExports.wasm_alloc(totalBytes);
-    if (base) {
+    if (Number.isInteger(base) && base > 0) {
       try {
-        const align4 = x => (x + 3) & ~3;
-        let off = base;
+        let off = align4(base);
         const px = off; off = align4(off + N);
         const py = off; off = align4(off + N);
         const pz = off; off = align4(off + N);
         const po = off;
+        const endOff = po + 4 * N;
         const mem = wasmExports.memory.buffer;
-        new Uint8Array(mem, px, N).set(qx);
-        new Uint8Array(mem, py, N).set(qy);
-        new Uint8Array(mem, pz, N).set(qz);
-        wasmExports.wasm_pack_velocity(px, py, pz, N, po);
-        return new Uint8Array(wasmExports.memory.buffer, po, 4 * N).slice();
+        if (isValidWasmRange(mem, base, endOff - base)) {
+          new Uint8Array(mem, px, N).set(qx);
+          new Uint8Array(mem, py, N).set(qy);
+          new Uint8Array(mem, pz, N).set(qz);
+          wasmExports.wasm_pack_velocity(px, py, pz, N, po);
+          const memAfter = wasmExports.memory.buffer;
+          if (isValidWasmRange(memAfter, po, 4 * N)) {
+            return new Uint8Array(memAfter, po, 4 * N).slice();
+          }
+        }
       } finally {
-        wasmExports.wasm_free(base, totalBytes);
+        safeFree(base, totalBytes);
       }
     }
   }
