@@ -196,7 +196,10 @@ pub(crate) async fn cloudy_ion_locus_handler(Query(q): Query<CloudyIonLocusQuery
         None => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unknown ion '{}'", q.ion),
+                "error": format!(
+                    "Unknown ion '{}'",
+                    crate::api_helpers::truncate_error_value(&q.ion, 64)
+                ),
             })),
         )
             .into_response(),
@@ -245,7 +248,11 @@ pub(crate) async fn cloudy_ion_ratio_handler(Query(q): Query<CloudyIonRatioQuery
         None => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unknown ion in ratio '{}/{}'", q.ion_num, q.ion_den),
+                "error": format!(
+                    "Unknown ion in ratio '{}/{}'",
+                    crate::api_helpers::truncate_error_value(&q.ion_num, 64),
+                    crate::api_helpers::truncate_error_value(&q.ion_den, 64)
+                ),
             })),
         )
             .into_response(),
@@ -290,7 +297,10 @@ fn parse_finite_query_f64(
             (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
-                    "error": format!("Query parameter '{name}' must be a finite number, got '{s}'"),
+                    "error": format!(
+                        "Query parameter '{name}' must be a finite number, got '{}'",
+                        crate::api_helpers::truncate_error_value(s, 64)
+                    ),
                 })),
             )
                 .into_response(),
@@ -424,7 +434,10 @@ pub(crate) async fn kinematics_cog_handler(Query(q): Query<KinematicsCogQuery>) 
                         return (
                             StatusCode::BAD_REQUEST,
                             Json(serde_json::json!({
-                                "error": format!("Invalid Doppler parameter b token '{tok}'"),
+                                "error": format!(
+                                    "Invalid Doppler parameter b token '{}'",
+                                    crate::api_helpers::truncate_error_value(tok, 64)
+                                ),
                             })),
                         )
                             .into_response();
@@ -465,6 +478,24 @@ pub(crate) async fn kinematics_cog_handler(Query(q): Query<KinematicsCogQuery>) 
 }
 
 const MAX_SPECTRUM_API_PIXELS: usize = 65_536;
+/// Upper bound on finite spectrum/broadening magnitudes to prevent squaring overflow
+/// (`f64::powi(2)` -> `Inf` -> `NaN` in variance or thermal-decomposition differences).
+const MAX_FINITE_SPECTRUM_VALUE: f64 = 1.0e100;
+
+fn all_bounded_finite(values: &[f64]) -> bool {
+    values
+        .iter()
+        .all(|v| v.is_finite() && v.abs() <= MAX_FINITE_SPECTRUM_VALUE)
+}
+
+fn validate_box_size(box_size: Option<f64>) -> Result<(), String> {
+    if let Some(b) = box_size {
+        if !b.is_finite() || b <= 0.0 {
+            return Err(format!("box_size must be a finite positive number, got {b}"));
+        }
+    }
+    Ok(())
+}
 
 fn default_xcorr_max_lag_kms() -> f64 {
     250.0
@@ -506,6 +537,18 @@ pub(crate) async fn kinematics_xcorr_handler(Json(req): Json<KinematicsXcorrRequ
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "max_lag_kms must be a positive finite number",
+            })),
+        )
+            .into_response();
+    }
+    if !all_bounded_finite(&req.vel_kms)
+        || !all_bounded_finite(&req.flux_a)
+        || !all_bounded_finite(&req.flux_b)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "vel_kms, flux_a, and flux_b must contain finite values within [-1e100, 1e100]",
             })),
         )
             .into_response();
@@ -649,6 +692,76 @@ pub(crate) async fn spectra_continuum_fit_handler(
         )
             .into_response();
     }
+    if !all_bounded_finite(&req.vel_kms)
+        || !all_bounded_finite(&req.flux)
+        || !all_bounded_finite(&req.flux_err)
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "vel_kms, flux, and flux_err must contain finite values within [-1e100, 1e100]",
+            })),
+        )
+            .into_response();
+    }
+    if !req
+        .windows
+        .iter()
+        .all(|[a, b]| a.is_finite() && b.is_finite())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "windows must contain finite velocity bounds",
+            })),
+        )
+            .into_response();
+    }
+    if let Some(lam) = req.lambda0_a {
+        if !lam.is_finite() || lam <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("lambda0_a must be a positive finite number, got {lam}"),
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(f_osc) = req.f_osc {
+        if !f_osc.is_finite() || f_osc <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("f_osc must be a positive finite number, got {f_osc}"),
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(snr) = req.snr {
+        if !snr.is_finite() || snr < 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("snr must be a non-negative finite number, got {snr}"),
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some([v_lo, v_hi]) = req.measure_window {
+        let span = v_hi - v_lo;
+        if !v_lo.is_finite() || !v_hi.is_finite() || !span.is_finite() || span.abs() <= f64::EPSILON {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "measure_window must define a finite non-empty velocity interval",
+                })),
+            )
+                .into_response();
+        }
+    }
 
     let task = tokio::task::spawn_blocking(move || {
         let windows: Vec<(f64, f64)> = req.windows.iter().map(|&[a, b]| (a, b)).collect();
@@ -776,6 +889,24 @@ pub(crate) async fn kinematics_azimuthal_handler(Json(req): Json<KinematicsAzimu
         )
             .into_response();
     }
+    if !req.az_deg.iter().all(|v| v.is_finite()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "az_deg must contain finite angles",
+            })),
+        )
+            .into_response();
+    }
+    if req.log_n.iter().any(|v| v.is_nan() || *v == f64::INFINITY) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "log_n must not contain NaN or +Infinity values",
+            })),
+        )
+            .into_response();
+    }
 
     let az_deg = req.az_deg;
     let log_n = req.log_n;
@@ -855,8 +986,12 @@ fn evaluate_thermal_pair(pair: &ThermalPairInput) -> Result<ThermalPairResponse,
     let m_light = match (pair.mass_light_amu, pair.ion_light.as_deref()) {
         (Some(m), _) if m.is_finite() && m > 0.0 => m,
         (Some(m), _) => return Err(format!("mass_light_amu must be positive finite, got {m}")),
-        (None, Some(name)) => ion_atomic_mass_amu(name)
-            .ok_or_else(|| format!("Unknown light ion '{name}'"))?,
+        (None, Some(name)) => ion_atomic_mass_amu(name).ok_or_else(|| {
+            format!(
+                "Unknown light ion '{}'",
+                crate::api_helpers::truncate_error_value(name, 64)
+            )
+        })?,
         (None, None) => {
             return Err("Provide either 'ion_light' or positive 'mass_light_amu'".to_string())
         }
@@ -864,8 +999,12 @@ fn evaluate_thermal_pair(pair: &ThermalPairInput) -> Result<ThermalPairResponse,
     let m_heavy = match (pair.mass_heavy_amu, pair.ion_heavy.as_deref()) {
         (Some(m), _) if m.is_finite() && m > 0.0 => m,
         (Some(m), _) => return Err(format!("mass_heavy_amu must be positive finite, got {m}")),
-        (None, Some(name)) => ion_atomic_mass_amu(name)
-            .ok_or_else(|| format!("Unknown heavy ion '{name}'"))?,
+        (None, Some(name)) => ion_atomic_mass_amu(name).ok_or_else(|| {
+            format!(
+                "Unknown heavy ion '{}'",
+                crate::api_helpers::truncate_error_value(name, 64)
+            )
+        })?,
         (None, None) => {
             return Err("Provide either 'ion_heavy' or positive 'mass_heavy_amu'".to_string())
         }
@@ -876,29 +1015,51 @@ fn evaluate_thermal_pair(pair: &ThermalPairInput) -> Result<ThermalPairResponse,
                 .to_string(),
         );
     }
-    if !pair.b_light_kms.is_finite() || pair.b_light_kms <= 0.0 {
+    if !pair.b_light_kms.is_finite()
+        || pair.b_light_kms <= 0.0
+        || pair.b_light_kms > MAX_FINITE_SPECTRUM_VALUE
+    {
         return Err(format!(
-            "b_light_kms must be positive finite, got {}",
+            "b_light_kms must be positive finite in (0, 1e100], got {}",
             pair.b_light_kms
         ));
     }
-    if !pair.b_heavy_kms.is_finite() || pair.b_heavy_kms <= 0.0 {
+    if !pair.b_heavy_kms.is_finite()
+        || pair.b_heavy_kms <= 0.0
+        || pair.b_heavy_kms > MAX_FINITE_SPECTRUM_VALUE
+    {
         return Err(format!(
-            "b_heavy_kms must be positive finite, got {}",
+            "b_heavy_kms must be positive finite in (0, 1e100], got {}",
             pair.b_heavy_kms
         ));
     }
-    if !pair.err_b_light_kms.is_finite() || pair.err_b_light_kms < 0.0 {
+    if !pair.err_b_light_kms.is_finite()
+        || pair.err_b_light_kms < 0.0
+        || pair.err_b_light_kms > MAX_FINITE_SPECTRUM_VALUE
+    {
         return Err(format!(
-            "err_b_light_kms must be non-negative finite, got {}",
+            "err_b_light_kms must be non-negative finite in [0, 1e100], got {}",
             pair.err_b_light_kms
         ));
     }
-    if !pair.err_b_heavy_kms.is_finite() || pair.err_b_heavy_kms < 0.0 {
+    if !pair.err_b_heavy_kms.is_finite()
+        || pair.err_b_heavy_kms < 0.0
+        || pair.err_b_heavy_kms > MAX_FINITE_SPECTRUM_VALUE
+    {
         return Err(format!(
-            "err_b_heavy_kms must be non-negative finite, got {}",
+            "err_b_heavy_kms must be non-negative finite in [0, 1e100], got {}",
             pair.err_b_heavy_kms
         ));
+    }
+    if let Some(v_cen) = pair.v_cen_kms {
+        if !v_cen.is_finite() {
+            return Err(format!("v_cen_kms must be finite, got {v_cen}"));
+        }
+    }
+    if let Some(dv) = pair.dv_kms {
+        if !dv.is_finite() {
+            return Err(format!("dv_kms must be finite, got {dv}"));
+        }
     }
 
     let decomp = decompose_thermal_turbulent(
@@ -1013,8 +1174,37 @@ pub(crate) async fn analysis_radial_profiles_handler(
     State(state): State<AppState>,
     Json(req): Json<AnalysisRadialProfilesRequest>,
 ) -> Response {
+    if req.n_bins == Some(0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "n_bins must be >= 1"
+            })),
+        )
+            .into_response();
+    }
+    for (name, val) in [
+        ("r_min_kpc", req.r_min_kpc),
+        ("r_max_kpc", req.r_max_kpc),
+        ("r200c_kpc", req.r200c_kpc),
+        ("r500c_kpc", req.r500c_kpc),
+        ("m200c_msun", req.m200c_msun),
+        ("mstar_msun", req.mstar_msun),
+    ] {
+        if let Some(v) = val {
+            if !v.is_finite() || v <= 0.0 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("{name} must be a positive finite number, got {v}")
+                    })),
+                )
+                    .into_response();
+            }
+        }
+    }
     if let (Some(rmin), Some(rmax)) = (req.r_min_kpc, req.r_max_kpc) {
-        if !rmin.is_finite() || !rmax.is_finite() || rmin <= 0.0 || rmax <= rmin {
+        if rmax <= rmin {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
@@ -1022,6 +1212,36 @@ pub(crate) async fn analysis_radial_profiles_handler(
                 })),
             )
                 .into_response();
+        }
+    }
+    if let Some(ref meta) = req.halo_meta {
+        for (name, val) in [
+            ("halo_meta.m200c", meta.m200c),
+            ("halo_meta.r200c", meta.r200c),
+            ("halo_meta.mstar", meta.mstar),
+        ] {
+            if let Some(v) = val {
+                if !v.is_finite() || v <= 0.0 {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": format!("{name} must be a positive finite number, got {v}")
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+        if let Some(z) = meta.redshift {
+            if !z.is_finite() || z < 0.0 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("halo_meta.redshift must be a non-negative finite number, got {z}")
+                    })),
+                )
+                    .into_response();
+            }
         }
     }
 
@@ -1080,7 +1300,10 @@ pub(crate) async fn analysis_radial_profiles_handler(
                 demo_scale.as_deref().map(str::trim).filter(|s| !s.is_empty())
             {
                 let snap = GasSnapshot::load_preset(scale_str, Some(48_000)).ok_or_else(|| {
-                    format!("Unsupported demo_scale '{scale_str}' (expected cgm, icm, ism, or igm)")
+                    format!(
+                        "Unsupported demo_scale '{}' (expected cgm, icm, ism, or igm)",
+                        crate::api_helpers::truncate_error_value(scale_str, 64)
+                    )
                 })?;
                 compute_radial_profiles(&snap, &profile_req)
             } else if !prefer_hosted_ref {
@@ -1242,6 +1465,60 @@ pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportReques
         )
             .into_response();
     }
+    if req.error.len() > MAX_SPECTRUM_API_PIXELS || req.tau.len() > MAX_SPECTRUM_API_PIXELS {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("error/tau length exceeds maximum {MAX_SPECTRUM_API_PIXELS} pixels"),
+            })),
+        )
+            .into_response();
+    }
+    if !req.lambda_rest_a.is_finite() || req.lambda_rest_a <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "lambda_rest_a must be a positive finite number, got {}",
+                    req.lambda_rest_a
+                ),
+            })),
+        )
+            .into_response();
+    }
+    if !req.redshift.is_finite() || req.redshift < 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "redshift must be a non-negative finite number, got {}",
+                    req.redshift
+                ),
+            })),
+        )
+            .into_response();
+    }
+    if !req.resolving_power.is_finite() || req.resolving_power <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!(
+                    "resolving_power must be a positive finite number, got {}",
+                    req.resolving_power
+                ),
+            })),
+        )
+            .into_response();
+    }
+    if !req.snr.is_finite() || req.snr < 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("snr must be a non-negative finite number, got {}", req.snr),
+            })),
+        )
+            .into_response();
+    }
 
     let fmt = req.format.trim().to_ascii_lowercase();
     let meta = SpectrumExportMeta {
@@ -1334,7 +1611,10 @@ pub(crate) async fn spectrum_export_handler(Json(req): Json<SpectrumExportReques
         other => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unsupported export format '{other}' (expected 'fits' or 'ascii')"),
+                "error": format!(
+                    "Unsupported export format '{}' (expected 'fits' or 'ascii')",
+                    crate::api_helpers::truncate_error_value(other, 64)
+                ),
             })),
         )
             .into_response(),
@@ -1553,8 +1833,8 @@ pub(crate) fn validate_ray_spec(ray: &RaySpec) -> Result<(), String> {
     }
     let dir_norm =
         (ray.direction[0].powi(2) + ray.direction[1].powi(2) + ray.direction[2].powi(2)).sqrt();
-    if dir_norm <= 1e-12 {
-        return Err("ray.direction must be non-zero".to_string());
+    if !dir_norm.is_finite() || dir_norm <= 1e-12 {
+        return Err("ray.direction must be non-zero with finite magnitude".to_string());
     }
     if !ray.length_kpc.is_finite() || ray.length_kpc <= 0.0 {
         return Err(format!(
@@ -1570,8 +1850,11 @@ pub(crate) fn validate_ray_spec(ray: &RaySpec) -> Result<(), String> {
         }
     }
     if let Some(n) = ray.num_samples {
-        if n == 0 {
-            return Err("ray.num_samples must be >= 1".to_string());
+        if n == 0 || n > cgs_core::raycast::MAX_FIXED_STEPS {
+            return Err(format!(
+                "ray.num_samples must be in 1..={}",
+                cgs_core::raycast::MAX_FIXED_STEPS
+            ));
         }
     }
     if let Some(z) = ray.redshift {
@@ -1591,9 +1874,10 @@ pub(crate) fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), S
     if !synth.v_min_kms.is_finite() || !synth.v_max_kms.is_finite() {
         return Err("synthesis.v_min_kms and synthesis.v_max_kms must be finite".to_string());
     }
-    if synth.v_min_kms >= synth.v_max_kms {
+    let span = synth.v_max_kms - synth.v_min_kms;
+    if !span.is_finite() || synth.v_min_kms >= synth.v_max_kms {
         return Err(format!(
-            "synthesis.v_min_kms ({}) must be strictly less than synthesis.v_max_kms ({})",
+            "synthesis.v_min_kms ({}) must be strictly less than synthesis.v_max_kms ({}) with a finite span",
             synth.v_min_kms, synth.v_max_kms
         ));
     }
@@ -1603,11 +1887,15 @@ pub(crate) fn validate_synthesis_config(synth: &SynthesisConfig) -> Result<(), S
             synth.b_turb_kms
         ));
     }
-    if let Some(r) = synth.resolving_power {
-        if !r.is_finite() || r <= 0.0 {
-            return Err(format!(
-                "synthesis.resolving_power must be a finite positive number, got {r}"
-            ));
+    for (name, opt_r) in [
+        ("synthesis.resolving_power", synth.resolving_power),
+        ("synthesis.resolving_power_euv", synth.resolving_power_euv),
+        ("synthesis.resolving_power_xray", synth.resolving_power_xray),
+    ] {
+        if let Some(r) = opt_r {
+            if !r.is_finite() || r <= 0.0 {
+                return Err(format!("{name} must be a finite positive number, got {r}"));
+            }
         }
     }
     if let Some(snr) = synth.snr {
@@ -1630,9 +1918,10 @@ pub(crate) fn validate_attribution_request(attr: &AttributionRequest) -> Result<
     if !attr.v_lo_kms.is_finite() || !attr.v_hi_kms.is_finite() {
         return Err("attribution.v_lo_kms and attribution.v_hi_kms must be finite".to_string());
     }
-    if (attr.v_lo_kms - attr.v_hi_kms).abs() <= f64::EPSILON {
+    let span = attr.v_hi_kms - attr.v_lo_kms;
+    if !span.is_finite() || span.abs() <= f64::EPSILON {
         return Err(format!(
-            "attribution.v_lo_kms ({}) and attribution.v_hi_kms ({}) must define a non-empty window",
+            "attribution.v_lo_kms ({}) and attribution.v_hi_kms ({}) must define a finite non-empty window",
             attr.v_lo_kms, attr.v_hi_kms
         ));
     }
@@ -1657,6 +1946,9 @@ pub(crate) async fn ray_cast_handler(
         return bad(msg);
     }
     if let Err(msg) = validate_synthesis_config(&req.synthesis) {
+        return bad(msg);
+    }
+    if let Err(msg) = validate_box_size(req.box_size) {
         return bad(msg);
     }
     if let Some(ref attr) = req.attribution {
@@ -1928,8 +2220,8 @@ pub(crate) async fn compound_ray_cast_handler(
         + req.direction[1].powi(2)
         + req.direction[2].powi(2))
     .sqrt();
-    if dir_norm <= 1e-12 {
-        return bad("direction must be non-zero".to_string());
+    if !dir_norm.is_finite() || dir_norm <= 1e-12 {
+        return bad("direction must be non-zero with finite magnitude".to_string());
     }
     if !req.total_length_kpc.is_finite()
         || req.total_length_kpc <= 0.0
@@ -1944,6 +2236,12 @@ pub(crate) async fn compound_ray_cast_handler(
         if !z.is_finite() || !(0.0..=20.0).contains(&z) {
             return bad(format!("z_start must be finite in [0, 20], got {z}"));
         }
+    }
+    if let Err(msg) = validate_synthesis_config(&req.synthesis) {
+        return bad(msg);
+    }
+    if let Err(msg) = validate_box_size(req.box_size) {
+        return bad(msg);
     }
 
     req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
@@ -2270,6 +2568,25 @@ pub(crate) async fn roi_histogram_handler(
     State(state): State<AppState>,
     Json(req): Json<RoiHistogramApiRequest>,
 ) -> Response {
+    if let Err(msg) = validate_box_size(req.box_size) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    if let Some(ref raw_roi) = req.roi {
+        if !raw_roi.is_valid() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid ROI box: coordinates and depth fractions must be finite with non-zero area and depth span."
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let (loaded, _source) = match resolve_snapshot_or_default(
         &state,
         req.object_id,
@@ -2282,18 +2599,6 @@ pub(crate) async fn roi_histogram_handler(
         Ok(v) => v,
         Err(resp) => return *resp,
     };
-
-    if let Some(ref raw_roi) = req.roi {
-        if !raw_roi.is_valid() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "Invalid ROI box: coordinates and depth fractions must be finite with non-zero area and depth span."
-                })),
-            )
-                .into_response();
-        }
-    }
 
     let n_bins = req.n_bins.clamp(4, 128);
     let center = loaded.snapshot.effective_center_kpc();
@@ -2358,11 +2663,50 @@ pub(crate) async fn ray_bundle_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unknown ion '{}'. Supported: HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII", req.ion),
+                "error": format!(
+                    "Unknown ion '{}'. Supported: HI, OI, MgII, FeII, SiII, CII, SiIII, CIII, SiIV, CIV, NV, OVI, NeVIII, OVII, OVIII, FeXVII",
+                    crate::api_helpers::truncate_error_value(&req.ion, 64)
+                ),
             })),
         )
             .into_response();
     };
+    if let Err(msg) = validate_box_size(req.box_size) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response();
+    }
+    if !req.log_n_thresh.is_finite() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("log_n_thresh must be a finite number, got {}", req.log_n_thresh),
+            })),
+        )
+            .into_response();
+    }
+    if let Some(ref synth) = req.synthesis {
+        if let Err(msg) = validate_synthesis_config(synth) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref raw_roi) = req.roi {
+        if !raw_roi.is_valid() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid ROI box: coordinates and depth fractions must be finite with non-zero area and depth span."
+                })),
+            )
+                .into_response();
+        }
+    }
 
     let (loaded, _source) = match resolve_snapshot_or_default(
         &state,
@@ -2377,24 +2721,8 @@ pub(crate) async fn ray_bundle_handler(
         Err(resp) => return *resp,
     };
 
-    if let Some(ref raw_roi) = req.roi {
-        if !raw_roi.is_valid() {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "Invalid ROI box: coordinates and depth fractions must be finite with non-zero area and depth span."
-                })),
-            )
-                .into_response();
-        }
-    }
-
     let grid_n = req.grid_n.clamp(1, 12);
-    let log_n_thresh = if req.log_n_thresh.is_finite() {
-        req.log_n_thresh
-    } else {
-        default_bundle_log_n_thresh()
-    };
+    let log_n_thresh = req.log_n_thresh;
     let center = loaded.snapshot.effective_center_kpc();
     let half_default = (loaded.snapshot.effective_half_span_kpc(center) * 0.5).max(1.0);
     let roi = req
@@ -2726,6 +3054,9 @@ async fn execute_spectrum_request(
             return bad(msg);
         }
     }
+    if let Err(msg) = validate_box_size(req.box_size) {
+        return bad(msg);
+    }
 
     let model = match resolve_ionization_model(req.model.as_deref()) {
         Ok(m) => m,
@@ -2957,6 +3288,9 @@ pub(crate) async fn spectrum_get_handler(
     }
     if q.num_samples == 0 {
         return bad("Query parameter 'num_samples' must be >= 1".to_string());
+    }
+    if let Err(msg) = validate_box_size(q.box_size) {
+        return bad(msg);
     }
 
     let mut synth = SynthesisConfig::default();
@@ -3285,5 +3619,319 @@ mod kinematics_noise_tests {
             assert_eq!(s.kinematics.ew_err_stat_ma, 0.0);
             assert_eq!(s.kinematics.log_n_aod_err_stat, 0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod r4_t4w2_hardening_tests {
+    use super::*;
+    use crate::{build_router, AppState};
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    fn test_app() -> axum::Router {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r4-t4w2-spectra"),
+        );
+        build_router(state)
+    }
+
+    async fn assert_bad_json(resp: axum::response::Response, label: &str) -> serde_json::Value {
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{label}");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).expect("UTF-8 JSON error body");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON error");
+        let obj = json.as_object().expect("JSON error object");
+        assert_eq!(obj.len(), 1, "{label}: {json}");
+        assert!(json["error"].as_str().is_some_and(|e| !e.is_empty()), "{label}: {json}");
+        json
+    }
+
+    async fn post_json(app: &axum::Router, uri: &str, body: serde_json::Value) -> axum::response::Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cloudy_and_cog_reject_invalid_numeric_and_truncate_reflected_errors() {
+        let app = test_app();
+        let long_tok = "X".repeat(256);
+
+        for uri in [
+            format!("/api/cloudy/ion-locus?ion={long_tok}"),
+            "/api/cloudy/ion-locus?ion=OVI&z=NaN".to_string(),
+            "/api/cloudy/ion-locus?ion=OVI&z=inf".to_string(),
+            "/api/cloudy/ion-locus?ion=OVI&z=-0.1".to_string(),
+            format!("/api/cloudy/ion-ratio?ion_num={long_tok}&ion_den=CIV"),
+            "/api/cloudy/ion-ratio?ion_num=OVI&ion_den=CIV&z=-1".to_string(),
+            "/api/cloudy/ion-ratio?ion_num=OVI&ion_den=CIV&z=inf".to_string(),
+            "/api/cloudy/ion-ratio?ion_num=OVI&ion_den=CIV&log_z=NaN".to_string(),
+            "/api/cloudy/ion-ratio?ion_num=OVI&ion_den=CIV&log_z=-inf".to_string(),
+            format!("/api/cloudy/ion-fractions?log_nh={long_tok}&log_t=5.0"),
+            "/api/cloudy/ion-fractions?log_nh=NaN&log_t=5.0".to_string(),
+            "/api/cloudy/ion-fractions?log_nh=-2.0&log_t=inf".to_string(),
+            "/api/cloudy/ion-fractions?log_nh=-2.0&log_t=5.0&log_z=-inf".to_string(),
+            "/api/cloudy/ion-fractions?log_nh=-2.0&log_t=5.0&z=-0.1".to_string(),
+            "/api/cloudy/emissivities?path_kpc=0".to_string(),
+            "/api/cloudy/emissivities?path_kpc=-5".to_string(),
+            "/api/cloudy/emissivities?path_kpc=NaN".to_string(),
+            "/api/cloudy/emissivities?path_kpc=inf".to_string(),
+            "/api/cloudy/emissivities?z=-0.2".to_string(),
+            "/api/cloudy/emissivities?z=NaN".to_string(),
+            "/api/kinematics/cog?ion=OVI&b=0".to_string(),
+            "/api/kinematics/cog?ion=OVI&b=-10".to_string(),
+            "/api/kinematics/cog?ion=OVI&b=NaN".to_string(),
+            "/api/kinematics/cog?ion=OVI&b=inf".to_string(),
+            "/api/kinematics/cog?ion=OVI&b=1001".to_string(),
+            format!("/api/kinematics/cog?ion=OVI&b={long_tok}"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().method("GET").uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let err_json = assert_bad_json(resp, &uri).await;
+            let err = err_json["error"].as_str().unwrap();
+            assert!(!err.contains(&long_tok), "untruncated reflection for {uri}: {err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn kinematics_profiles_and_export_reject_edge_cases() {
+        let app = test_app();
+        let long_tok = "Z".repeat(200);
+        let vel = vec![-100.0, 0.0, 100.0];
+        let flux = vec![1.0, 0.5, 1.0];
+
+        // xcorr overflow / non-positive lag / oversized array
+        for body in [
+            serde_json::json!({"vel_kms": vel, "flux_a": [-1e308, 0.0, 1e308], "flux_b": flux}),
+            serde_json::json!({"vel_kms": [-1e308, 0.0, 1e308], "flux_a": flux, "flux_b": flux}),
+            serde_json::json!({"vel_kms": vel, "flux_a": flux, "flux_b": flux, "max_lag_kms": 0.0}),
+            serde_json::json!({"vel_kms": vel, "flux_a": flux, "flux_b": flux, "max_lag_kms": -10.0}),
+        ] {
+            assert_bad_json(post_json(&app, "/api/kinematics/xcorr", body).await, "xcorr").await;
+        }
+
+        // continuum-fit invalid wavelength, f_osc, snr, windows, measure_window, extreme values
+        for body in [
+            serde_json::json!({"vel_kms": vel, "flux": flux, "lambda0_a": 0.0, "f_osc": 0.1}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "lambda0_a": -1215.67, "f_osc": 0.1}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "lambda0_a": 1215.67, "f_osc": 0.0}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "lambda0_a": 1215.67, "f_osc": -0.1}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "snr": -1.0}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "measure_window": [10.0, 10.0]}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "measure_window": [-1e308, 1e308]}),
+            serde_json::json!({"vel_kms": [-1e308, 0.0, 1e308], "flux": flux}),
+            serde_json::json!({"vel_kms": vel, "flux": [1.0, 1e308, 1.0]}),
+        ] {
+            assert_bad_json(
+                post_json(&app, "/api/spectra/continuum-fit", body).await,
+                "continuum-fit",
+            )
+            .await;
+        }
+
+        // thermal-decomp zero/negative/overflow b-parameter and truncated unknown ion
+        for body in [
+            serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 0.0, "b_heavy_kms": 10.0}),
+            serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": -5.0, "b_heavy_kms": 10.0}),
+            serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 1e200, "b_heavy_kms": 10.0}),
+            serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 20.0, "b_heavy_kms": 1e200}),
+            serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 20.0, "b_heavy_kms": 10.0, "err_b_light_kms": -1.0}),
+            serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 20.0, "b_heavy_kms": 10.0, "err_b_heavy_kms": 1e200}),
+            serde_json::json!({"ion_light": long_tok, "ion_heavy": "OVI", "b_light_kms": 20.0, "b_heavy_kms": 10.0}),
+        ] {
+            let err_json = assert_bad_json(
+                post_json(&app, "/api/kinematics/thermal-decomp", body).await,
+                "thermal-decomp",
+            )
+            .await;
+            assert!(!err_json["error"].as_str().unwrap().contains(&long_tok));
+        }
+
+        // radial-profiles individual invalid bounds, zero n_bins, bad halo_meta, truncated demo_scale
+        for body in [
+            serde_json::json!({"n_bins": 0}),
+            serde_json::json!({"r_min_kpc": 0.0}),
+            serde_json::json!({"r_min_kpc": -5.0}),
+            serde_json::json!({"r_max_kpc": 0.0}),
+            serde_json::json!({"r200c_kpc": -10.0}),
+            serde_json::json!({"r500c_kpc": 0.0}),
+            serde_json::json!({"m200c_msun": -1.0}),
+            serde_json::json!({"mstar_msun": 0.0}),
+            serde_json::json!({"halo_meta": {"redshift": -0.5}}),
+            serde_json::json!({"halo_meta": {"r200c": 0.0}}),
+            serde_json::json!({"demo_scale": long_tok}),
+        ] {
+            let err_json = assert_bad_json(
+                post_json(&app, "/api/analysis/radial-profiles", body).await,
+                "radial-profiles",
+            )
+            .await;
+            assert!(!err_json["error"].as_str().unwrap().contains(&long_tok));
+        }
+
+        // spectrum/export invalid wavelength, redshift, R, snr, oversized error/tau, truncated format
+        let big_arr = vec![0.0_f64; MAX_SPECTRUM_API_PIXELS + 1];
+        for body in [
+            serde_json::json!({"vel_kms": vel, "flux": flux, "lambda_rest_a": 0.0}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "lambda_rest_a": -100.0}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "redshift": -0.1}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "resolving_power": 0.0}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "resolving_power": -100.0}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "snr": -1.0}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "error": big_arr}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "tau": big_arr}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "format": long_tok}),
+        ] {
+            let err_json = assert_bad_json(
+                post_json(&app, "/api/spectrum/export", body).await,
+                "spectrum/export",
+            )
+            .await;
+            assert!(!err_json["error"].as_str().unwrap().contains(&long_tok));
+        }
+    }
+
+    #[tokio::test]
+    async fn raycast_compound_roi_bundle_and_spectrum_reject_overflow_and_bounds() {
+        let app = test_app();
+        let long_ion = "Q".repeat(200);
+
+        // /api/ray/cast
+        for body in [
+            serde_json::json!({"ray": {"origin_kpc": [0, 0, 0], "direction": [1e200, 0, 0], "length_kpc": 100.0}}),
+            serde_json::json!({"ray": {"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "length_kpc": 100.0, "num_samples": 1_000_000}}),
+            serde_json::json!({"ray": {"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "length_kpc": 100.0}, "synthesis": {"v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 64, "b_turb_kms": 5.0, "resolving_power_euv": 0.0, "noise_seed": 1, "run_voigt_fit": false}}),
+            serde_json::json!({"ray": {"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "length_kpc": 100.0}, "synthesis": {"v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 64, "b_turb_kms": 5.0, "resolving_power_xray": -10.0, "noise_seed": 1, "run_voigt_fit": false}}),
+            serde_json::json!({"ray": {"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "length_kpc": 100.0}, "synthesis": {"v_min_kms": -1e308, "v_max_kms": 1e308, "num_pixels": 64, "b_turb_kms": 5.0, "noise_seed": 1, "run_voigt_fit": false}}),
+            serde_json::json!({"ray": {"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "length_kpc": 100.0}, "attribution": {"ion": "OVI", "v_lo_kms": -1e308, "v_hi_kms": 1e308}}),
+            serde_json::json!({"ray": {"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "length_kpc": 100.0}, "box_size": 0.0}),
+        ] {
+            assert_bad_json(post_json(&app, "/api/ray/cast", body).await, "ray/cast").await;
+        }
+
+        // /api/raycast/compound
+        for body in [
+            serde_json::json!({"origin_kpc": [0, 0, 0], "direction": [1e200, 0, 0], "total_length_kpc": 100.0}),
+            serde_json::json!({"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "total_length_kpc": 100.0, "box_size": -5.0}),
+            serde_json::json!({"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "total_length_kpc": 100.0, "synthesis": {"v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 0, "b_turb_kms": 5.0, "noise_seed": 1, "run_voigt_fit": false}}),
+            serde_json::json!({"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "total_length_kpc": 100.0, "synthesis": {"v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 64, "b_turb_kms": -1.0, "noise_seed": 1, "run_voigt_fit": false}}),
+            serde_json::json!({"origin_kpc": [0, 0, 0], "direction": [1, 0, 0], "total_length_kpc": 100.0, "synthesis": {"v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 64, "b_turb_kms": 5.0, "redshift": -0.5, "noise_seed": 1, "run_voigt_fit": false}}),
+        ] {
+            assert_bad_json(
+                post_json(&app, "/api/raycast/compound", body).await,
+                "raycast/compound",
+            )
+            .await;
+        }
+
+        // /api/roi/histogram rejects bad box_size and invalid ROI before loading snapshot
+        for body in [
+            serde_json::json!({"box_size": 0.0}),
+            serde_json::json!({"box_size": -10.0}),
+            serde_json::json!({"roi": {"x0_kpc": 5.0, "y0_kpc": -5.0, "x1_kpc": 5.0, "y1_kpc": 5.0, "depth_start_frac": 0.0, "depth_end_frac": 1.0}}),
+        ] {
+            assert_bad_json(
+                post_json(&app, "/api/roi/histogram", body).await,
+                "roi/histogram",
+            )
+            .await;
+        }
+
+        // /api/ray/bundle rejects invalid synthesis, box_size, and truncates unknown ion
+        for body in [
+            serde_json::json!({"ion": long_ion}),
+            serde_json::json!({"ion": "OVI", "box_size": -1.0}),
+            serde_json::json!({"ion": "OVI", "synthesis": {"v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 0, "b_turb_kms": 5.0, "noise_seed": 1, "run_voigt_fit": false}}),
+            serde_json::json!({"ion": "OVI", "synthesis": {"v_min_kms": -600.0, "v_max_kms": 600.0, "num_pixels": 64, "b_turb_kms": -2.0, "noise_seed": 1, "run_voigt_fit": false}}),
+        ] {
+            let err_json = assert_bad_json(
+                post_json(&app, "/api/ray/bundle", body).await,
+                "ray/bundle",
+            )
+            .await;
+            assert!(!err_json["error"].as_str().unwrap().contains(&long_ion));
+        }
+
+        // GET /api/spectrum rejects invalid box_size and redshift
+        for uri in [
+            "/api/spectrum?box_size=0",
+            "/api/spectrum?box_size=-10",
+            "/api/spectrum?box_size=NaN",
+            "/api/spectrum?z_obs=-0.1",
+            "/api/spectrum?z_obs=inf",
+            "/api/spectrum?z_obs=NaN",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().method("GET").uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_bad_json(resp, uri).await;
+        }
+
+        // Direct handler checks for JSON-unrepresentable NaN / +Inf while keeping -Inf censored log_n
+        let resp_nan_az = kinematics_azimuthal_handler(Json(KinematicsAzimuthalRequest {
+            az_deg: vec![f64::NAN, 10.0],
+            log_n: vec![13.0, 14.0],
+            threshold: 13.5,
+            n_bins: 3,
+        }))
+        .await;
+        assert_bad_json(resp_nan_az, "azimuthal NaN az_deg").await;
+
+        let resp_pos_inf_ln = kinematics_azimuthal_handler(Json(KinematicsAzimuthalRequest {
+            az_deg: vec![5.0, 10.0],
+            log_n: vec![f64::INFINITY, 14.0],
+            threshold: 13.5,
+            n_bins: 3,
+        }))
+        .await;
+        assert_bad_json(resp_pos_inf_ln, "azimuthal +Inf log_n").await;
+
+        let resp_neg_inf_ln = kinematics_azimuthal_handler(Json(KinematicsAzimuthalRequest {
+            az_deg: vec![5.0, 80.0],
+            log_n: vec![f64::NEG_INFINITY, 14.5],
+            threshold: 13.5,
+            n_bins: 2,
+        }))
+        .await;
+        assert_eq!(resp_neg_inf_ln.status(), StatusCode::OK);
+
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r4-t4w2-bundle-nan"),
+        );
+        let resp_nan_thresh = ray_bundle_handler(
+            State(state),
+            HeaderMap::new(),
+            Json(RayBundleApiRequest {
+                roi: None,
+                grid_n: 2,
+                ion: "OVI".to_string(),
+                log_n_thresh: f64::NAN,
+                synthesis: None,
+                object_id: Some("cgm-488530".to_string()),
+                scale: Some("CGM".to_string()),
+                suite: None,
+                box_size: None,
+            }),
+        )
+        .await;
+        assert_bad_json(resp_nan_thresh, "ray_bundle NaN log_n_thresh").await;
     }
 }
