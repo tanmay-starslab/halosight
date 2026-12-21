@@ -520,4 +520,405 @@ describe('createLazyModal + ModalManager', () => {
     await p1;
     assert.equal(modal.isOpen(), true, 'stale superseded open resolving later must not close active modal');
   });
+
+  it('does not close a reopened modal when a pre-close async open resolves later', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    const resolvers: Array<() => void> = [];
+
+    class AsyncOpenModal extends StubModal {
+      async open(...args: unknown[]): Promise<void> {
+        await new Promise<void>((res) => {
+          resolvers.push(res);
+        });
+        super.open(...args);
+      }
+    }
+
+    const modal = createLazyModal(
+      'reopenRaceLab',
+      async () => ({ AsyncOpenModal }),
+      (m) => new m.AsyncOpenModal(),
+      { modalManager: manager, mountRoot },
+    );
+
+    const p1 = modal.open('first');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(resolvers.length, 1);
+
+    modal.close({ silent: true });
+    assert.equal(modal.isOpen(), false);
+
+    const p2 = modal.open('second');
+    assert.equal(resolvers.length, 2);
+
+    resolvers[1]();
+    await p2;
+    assert.equal(modal.isOpen(), true);
+
+    resolvers[0]();
+    await p1;
+    assert.equal(modal.isOpen(), true, 'stale pre-close open must not close a reopened modal');
+  });
+
+  it('skips invoke() when close() runs right after chunk init/mount before open continuation', async () => {
+    const manager = new ModalManager();
+    const rootFake = makeFakeElement();
+    const mountRoot = rootFake as unknown as HTMLElement;
+    let resolveChunk!: () => void;
+    let invokeCalls = 0;
+    let modal!: ReturnType<typeof createLazyModal<StubModal, { StubModal: typeof StubModal }>>;
+
+    modal = createLazyModal(
+      'closeAfterResolveLab',
+      async () => {
+        await new Promise<void>((res) => {
+          resolveChunk = res;
+        });
+        return { StubModal };
+      },
+      (m) => {
+        const inst = new m.StubModal();
+        queueMicrotask(() => {
+          modal.close({ silent: true });
+        });
+        return inst;
+      },
+      { modalManager: manager, mountRoot },
+    );
+
+    const pending = modal.openWith((inst) => {
+      invokeCalls += 1;
+      inst.open('should-not-run');
+    });
+
+    resolveChunk();
+    const inst = await pending;
+    assert.ok(inst !== null);
+    assert.equal(rootFake.children.length, 1);
+    assert.equal(invokeCalls, 0, 'close() right after init/mount must prevent invoke()');
+    assert.equal(modal.isOpen(), false);
+  });
+
+  it('closes auto-opening instances when a pending first-load open was cancelled before resolve', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    let resolveChunk!: () => void;
+
+    class AutoOpenModal extends StubModal {
+      constructor() {
+        super();
+        super.open('auto');
+      }
+    }
+
+    const modal = createLazyModal(
+      'autoOpenCancelLab',
+      async () => {
+        await new Promise<void>((res) => {
+          resolveChunk = res;
+        });
+        return { AutoOpenModal };
+      },
+      (m) => new m.AutoOpenModal(),
+      { modalManager: manager, mountRoot },
+    );
+
+    const pending = modal.open('requested');
+    modal.close({ silent: true });
+    resolveChunk();
+    const inst = await pending;
+    assert.ok(inst !== null);
+    assert.equal(modal.isOpen(), false, 'cancelled first-load open must not stay open after init()');
+    assert.equal(inst.closeCalls.length, 1);
+  });
+
+  it('does not invoke a stale open cancelled reentrantly during ModalManager mutual exclusion', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    let loadCount = 0;
+
+    let targetModal!: ReturnType<typeof createLazyModal<StubModal, { StubModal: typeof StubModal }>>;
+    const closingPeer: { close: () => void; isOpen: () => boolean } = {
+      isOpen: () => true,
+      close: () => {
+        targetModal.close({ silent: true });
+      },
+    };
+    manager.register({ id: 'reentrantPeer', isOpen: () => closingPeer.isOpen(), close: () => closingPeer.close() });
+
+    targetModal = createLazyModal(
+      'reentrantTarget',
+      async () => {
+        loadCount += 1;
+        return { StubModal };
+      },
+      (m) => new m.StubModal(),
+      { modalManager: manager, mountRoot },
+    );
+
+    const res = await targetModal.open('blocked');
+    assert.equal(res, null);
+    assert.equal(loadCount, 0, 'reentrantly cancelled open must not start loading');
+    assert.equal(targetModal.isOpen(), false);
+  });
+
+  it('recovers from synchronous loader() throw and failed mountRoot.appendChild() on retry', async () => {
+    const manager = new ModalManager();
+    const rootFake = makeFakeElement();
+    const baseAppend = rootFake.appendChild.bind(rootFake);
+    const errors: Array<{ err: unknown; id: string }> = [];
+    let attempt = 0;
+    let failAppend = true;
+
+    rootFake.appendChild = (child: FakeElement) => {
+      if (failAppend) {
+        failAppend = false;
+        throw new Error('simulated appendChild failure');
+      }
+      return baseAppend(child);
+    };
+
+    const modal = createLazyModal(
+      'syncAndMountFailLab',
+      () => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new Error('simulated synchronous loader throw');
+        }
+        return Promise.resolve({ StubModal });
+      },
+      (m) => new m.StubModal(),
+      {
+        modalManager: manager,
+        mountRoot: rootFake as unknown as HTMLElement,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+
+    // Attempt 1: sync throw in loader() must resolve to null, clean stack, and report onError
+    const first = await modal.open('try-1');
+    assert.equal(first, null);
+    assert.equal(modal.isOpen(), false);
+    assert.equal(modal.isLoaded(), false);
+    assert.deepEqual(manager.getOpenIds(), []);
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0].err), /synchronous loader throw/);
+
+    // Attempt 2: appendChild() throws -> must NOT permanently cache unmounted instance
+    const second = await modal.open('try-2');
+    assert.equal(second, null);
+    assert.equal(modal.isOpen(), false);
+    assert.equal(modal.isLoaded(), false);
+    assert.equal(modal.getInstance(), null);
+    assert.deepEqual(manager.getOpenIds(), []);
+    assert.equal(errors.length, 2);
+    assert.match(String(errors[1].err), /appendChild failure/);
+
+    // Attempt 3: succeeds cleanly and mounts once
+    const third = await modal.open('try-3');
+    assert.ok(third !== null);
+    assert.equal(modal.isLoaded(), true);
+    assert.equal(modal.isOpen(), true);
+    assert.equal(rootFake.children.length, 1);
+    assert.deepEqual(third.openCalls, [['try-3']]);
+  });
+
+  it('deduplicates concurrent failing opens, reports onError once, and retries cleanly', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    const errors: Array<{ err: unknown; id: string }> = [];
+    let attempt = 0;
+    let rejectFirst!: (err: unknown) => void;
+
+    const modal = createLazyModal(
+      'concurrentFailRetryLab',
+      () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return new Promise<{ StubModal: typeof StubModal }>((_res, rej) => {
+            rejectFirst = rej;
+          });
+        }
+        return Promise.resolve({ StubModal });
+      },
+      (m) => new m.StubModal(),
+      {
+        modalManager: manager,
+        mountRoot,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+
+    const p1 = modal.open('first');
+    const p2 = modal.open('second');
+    assert.equal(attempt, 1);
+
+    rejectFirst(new Error('offline chunk error'));
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1, null);
+    assert.equal(r2, null);
+    assert.equal(errors.length, 1, 'only the winning concurrent open should report onError');
+    assert.equal(modal.isOpen(), false);
+    assert.equal(modal.isLoaded(), false);
+    assert.deepEqual(manager.getOpenIds(), []);
+
+    const r3 = await modal.open('retry');
+    assert.ok(r3 !== null);
+    assert.equal(attempt, 2);
+    assert.equal(modal.isOpen(), true);
+    assert.deepEqual(r3.openCalls, [['retry']]);
+  });
+
+  it('cleans up pending loads, suppresses late mount/invoke/onError, and closes open modals on dispose()', async () => {
+    const manager = new ModalManager();
+    const rootFake = makeFakeElement();
+    const mountRoot = rootFake as unknown as HTMLElement;
+    const errors: Array<{ err: unknown; id: string }> = [];
+    let initCount = 0;
+    let resolveLoad!: () => void;
+
+    const pendingModal = createLazyModal(
+      'disposeMidLoad',
+      async () => {
+        await new Promise<void>((res) => {
+          resolveLoad = res;
+        });
+        return { StubModal };
+      },
+      (m) => {
+        initCount += 1;
+        return new m.StubModal();
+      },
+      {
+        modalManager: manager,
+        mountRoot,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+
+    const pendingOpen = pendingModal.open('before-unmount');
+    assert.equal(pendingModal.isOpen(), true);
+    pendingModal.dispose();
+    pendingModal.dispose(); // idempotent
+    assert.equal(pendingModal.isOpen(), false);
+    assert.equal(manager.getRegisteredIds().includes('disposeMidLoad'), false);
+
+    resolveLoad();
+    const pendingRes = await pendingOpen;
+    assert.equal(pendingRes, null);
+    assert.equal(initCount, 0, 'disposed modal must not instantiate after late chunk resolve');
+    assert.equal(rootFake.children.length, 0, 'disposed modal must not mount into DOM after late chunk resolve');
+    assert.equal(errors.length, 0, 'disposed modal must not invoke onError');
+
+    assert.equal(await pendingModal.open('after-dispose'), null);
+    await assert.rejects(() => pendingModal.ensureLoaded(), /disposed/);
+
+    // Also verify disposing while a failing load is pending suppresses onError
+    let rejectLoad!: (err: unknown) => void;
+    const failingModal = createLazyModal(
+      'disposeMidFail',
+      () =>
+        new Promise<{ StubModal: typeof StubModal }>((_res, rej) => {
+          rejectLoad = rej;
+        }),
+      (m) => new m.StubModal(),
+      {
+        modalManager: manager,
+        mountRoot,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+    const failingOpen = failingModal.open('boom');
+    failingModal.dispose();
+    rejectLoad(new Error('late chunk failure'));
+    assert.equal(await failingOpen, null);
+    assert.equal(errors.length, 0, 'disposed modal must suppress late chunk failure onError');
+
+    // Also verify disposing an already-open modal silently closes it
+    let unloadedClosed = 0;
+    const openModal = createLazyModal(
+      'disposeWhileOpen',
+      async () => ({ StubModal }),
+      (m) => new m.StubModal(),
+      {
+        modalManager: manager,
+        mountRoot,
+        isOpenWhenUnloaded: () => true,
+        onCloseWhenUnloaded: () => {
+          unloadedClosed += 1;
+        },
+      },
+    );
+    const inst = await openModal.open('live');
+    assert.ok(inst !== null);
+    assert.equal(openModal.isOpen(), true);
+    openModal.dispose();
+    assert.equal(openModal.isOpen(), false);
+    assert.deepEqual(inst.closeCalls, [{ silent: true }]);
+    openModal.close();
+    assert.equal(unloadedClosed, 0);
+  });
+
+  it('clears pendingOpen and closes half-open modal even if id was unregistered from ModalManager before rejection', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    const errors: Array<{ err: unknown; id: string }> = [];
+
+    class HalfOpenRejectModal extends StubModal {
+      async open(...args: unknown[]): Promise<void> {
+        super.open(...args);
+        manager.unregister('unregisteredOnFail');
+        throw new Error('invoke failed after unregister');
+      }
+    }
+
+    const modal = createLazyModal(
+      'unregisteredOnFail',
+      async () => ({ HalfOpenRejectModal }),
+      (m) => new m.HalfOpenRejectModal(),
+      {
+        modalManager: manager,
+        mountRoot,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+
+    const res = await modal.open('trigger');
+    assert.equal(res, null);
+    assert.equal(modal.isOpen(), false, 'fallback cleanup must clear pendingOpen and close half-open instance');
+    assert.equal(errors.length, 1);
+    assert.match(String(errors[0].err), /invoke failed after unregister/);
+  });
+
+  it('rejects ensureLoaded() and skips mounting if init() calls dispose() synchronously', async () => {
+    const manager = new ModalManager();
+    const rootFake = makeFakeElement();
+    const mountRoot = rootFake as unknown as HTMLElement;
+    const errors: Array<{ err: unknown; id: string }> = [];
+
+    let ctrl!: ReturnType<typeof createLazyModal<StubModal, { StubModal: typeof StubModal }>>;
+    ctrl = createLazyModal(
+      'selfDisposeInInit',
+      async () => ({ StubModal }),
+      (m) => {
+        const inst = new m.StubModal();
+        inst.open('init-open');
+        ctrl.dispose();
+        return inst;
+      },
+      {
+        modalManager: manager,
+        mountRoot,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+
+    const res = await ctrl.open('go');
+    assert.equal(res, null);
+    assert.equal(ctrl.isLoaded(), false);
+    assert.equal(ctrl.isOpen(), false);
+    assert.equal(rootFake.children.length, 0);
+    assert.equal(errors.length, 0);
+  });
 });

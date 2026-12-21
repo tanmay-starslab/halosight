@@ -81,29 +81,55 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
   let loadPromise: Promise<T> | null = null;
   let pendingOpen = false;
   let openToken = 0;
-  let cancelledByClose = false;
+  let activeOpenToken: number | null = null;
+  let disposed = false;
 
   const ensureLoaded = (): Promise<T> => {
+    if (disposed) {
+      return Promise.reject(new Error(`Lazy modal "${id}" is disposed`));
+    }
     if (instance) return Promise.resolve(instance);
     if (!loadPromise) {
-      loadPromise = loader()
+      let rawLoad: Promise<M>;
+      try {
+        rawLoad = Promise.resolve(loader());
+      } catch (err) {
+        return Promise.reject(err);
+      }
+      const createdPromise: Promise<T> = rawLoad
         .then((mod) => {
+          if (disposed) {
+            throw new Error(`Lazy modal "${id}" was disposed before loading completed`);
+          }
           const created = init(mod);
-          instance = created;
+          if (disposed) {
+            if (checkOpen(created)) {
+              created.close({ silent: true });
+            }
+            throw new Error(`Lazy modal "${id}" was disposed before mounting completed`);
+          }
           if (!created.el.isConnected) {
             mountRoot.appendChild(created.el);
+          }
+          instance = created;
+          if (loadPromise === createdPromise) {
+            loadPromise = null;
           }
           return created;
         })
         .catch((err) => {
-          loadPromise = null;
+          if (loadPromise === createdPromise) {
+            loadPromise = null;
+          }
           throw err;
         });
+      loadPromise = createdPromise;
     }
     return loadPromise;
   };
 
   const isOpen = (): boolean => {
+    if (disposed) return false;
     if (pendingOpen) return true;
     if (instance) return checkOpen(instance);
     return opts.isOpenWhenUnloaded ? opts.isOpenWhenUnloaded() : false;
@@ -111,8 +137,9 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
 
   const close = (closeOpts?: { silent?: boolean }): void => {
     openToken += 1;
+    activeOpenToken = null;
     pendingOpen = false;
-    cancelledByClose = true;
+    if (disposed) return;
     if (instance) {
       if (checkOpen(instance)) {
         instance.close(closeOpts);
@@ -134,31 +161,61 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
     suppressShortcuts: opts.suppressShortcuts,
   };
 
-  const dispose = modalManager.register(managedEntry);
+  const unregisterModal = modalManager.register(managedEntry);
+
+  const dispose = (): void => {
+    if (disposed) return;
+    disposed = true;
+    openToken += 1;
+    activeOpenToken = null;
+    pendingOpen = false;
+    loadPromise = null;
+    unregisterModal();
+    if (instance && checkOpen(instance)) {
+      instance.close({ silent: true });
+    }
+  };
 
   const openWith = (invoke: (inst: T) => unknown): Promise<T | null> => {
+    if (disposed) {
+      return Promise.resolve(null);
+    }
     const token = ++openToken;
-    cancelledByClose = false;
+    activeOpenToken = token;
     let resolvedPromise: Promise<T | null> = Promise.resolve(null);
 
     const cleanupFailedOpen = (err: unknown): null => {
-      if (token === openToken) {
+      if (!disposed && token === openToken) {
         // Ensure ModalManager pops `id`, closes any half-open instance, and restores trigger focus.
         pendingOpen = true;
         modalManager.close(id, { silent: true, restoreFocus: true });
-        opts.onError?.(err, id);
+        if (activeOpenToken === token) {
+          // Fallback if `id` was externally unregistered or replaced in ModalManager.
+          openToken += 1;
+          activeOpenToken = null;
+          pendingOpen = false;
+          if (instance && checkOpen(instance)) {
+            instance.close({ silent: true });
+          }
+        }
+        if (!disposed) {
+          opts.onError?.(err, id);
+        }
       }
       return null;
     };
 
     modalManager.open(id, () => {
+      if (disposed || token !== openToken) {
+        return;
+      }
       if (instance) {
         const cached = instance;
         pendingOpen = false;
         try {
           resolvedPromise = Promise.resolve(invoke(cached))
             .then(() => {
-              if (cancelledByClose && checkOpen(cached)) {
+              if (activeOpenToken === null && checkOpen(cached)) {
                 cached.close({ silent: true });
               }
               return cached;
@@ -173,18 +230,19 @@ export function createLazyModal<T extends ModalHandle, M = Record<string, unknow
       pendingOpen = true;
       resolvedPromise = ensureLoaded()
         .then((loaded) => {
-          if (token !== openToken) {
+          if (disposed || token !== openToken) {
+            if (activeOpenToken === null && checkOpen(loaded)) {
+              loaded.close({ silent: true });
+            }
             return loaded;
           }
           pendingOpen = false;
-          return Promise.resolve()
-            .then(() => invoke(loaded))
-            .then(() => {
-              if (cancelledByClose && checkOpen(loaded)) {
-                loaded.close({ silent: true });
-              }
-              return loaded;
-            });
+          return Promise.resolve(invoke(loaded)).then(() => {
+            if (activeOpenToken === null && checkOpen(loaded)) {
+              loaded.close({ silent: true });
+            }
+            return loaded;
+          });
         })
         .catch(cleanupFailedOpen);
     });
