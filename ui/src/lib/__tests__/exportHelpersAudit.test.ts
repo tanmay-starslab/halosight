@@ -531,4 +531,101 @@ describe('render.export UI helpers audit — offline HTML export hardening', () 
     assert.ok(!metaMatch[1].includes('<') && !metaMatch[1].includes('>'));
     assert.ok(!metaMatch[1].includes('\u2028') && !metaMatch[1].includes('\u2029'));
   });
+
+  it('hardens sanitizeExportFilename against C1/bidi chars and unsafe fallbacks, and guards JSON/CSV/Blob edge cases', () => {
+    // Unsafe fallback and bidi/C1 control characters
+    assert.equal(sanitizeExportFilename('report\u202egnp\u0085.csv'), 'reportgnp.csv');
+    assert.equal(sanitizeExportFilename('', '../../CON\x00.csv'), '_CON.csv');
+    assert.equal(sanitizeExportFilename(null, '///'), 'download');
+
+    // Empty/non-array/corrupt CSV inputs
+    assert.equal(buildCsvContent([], []), '');
+    assert.equal(buildCsvContent([], [[1, 2]]), '1,2\n');
+    assert.equal(
+      buildCsvContent(['a', 'b'], [null as unknown as string[], [1, Object.create(null)], [2, Symbol('x') as unknown as string]]),
+      'a,b\n1,\n2,\n',
+    );
+
+    // JSON/CSV/Blob NaN, Infinity, null, circular, BigInt, negative blob size, and throwing setTimeout
+    withDownloadMocks((state) => {
+      const circular: Record<string, unknown> = {};
+      circular.self = circular;
+      downloadJsonFile(null, 'null.json');
+      downloadJsonFile(Number.NaN, 'nan.json');
+      downloadJsonFile(Number.POSITIVE_INFINITY, 'inf.json');
+      downloadJsonFile(circular, 'circular.json');
+      downloadJsonFile({ n: 1n }, 'bigint.json');
+      downloadCsvFile([], [null as unknown as string[]], 'corrupt.csv');
+      triggerBlobDownload({ size: -5 } as unknown as Blob, 'neg.bin');
+      triggerBlobDownload({ size: Number.NaN } as unknown as Blob, 'nan.bin');
+      assert.equal(state.createdUrls, 0);
+      assert.equal(state.downloads.length, 0);
+    });
+
+    // If timer scheduling throws, URL.revokeObjectURL must still execute synchronously without leaking
+    const g = globalThis as Record<string, unknown>;
+    withDownloadMocks((state) => {
+      const origWin = g.window;
+      g.window = {
+        setTimeout() {
+          throw new Error('timer broken');
+        },
+      };
+      try {
+        triggerBlobDownload(new Blob(['ok']), 'safe.txt');
+        assert.deepEqual(state.revokedUrls, ['blob:audit-1']);
+      } finally {
+        g.window = origWin;
+      }
+    });
+
+    // parseExportCube & buildOfflineVolumeHtml reject prototype-inherited fields, NaN/Inf metadata, and empty/corrupt cubes
+    const protoCube = Object.create(makeRawCube());
+    assert.equal(parseExportCube(protoCube), 'Cube size is out of range');
+    assert.equal(parseExportCube([]), 'The 3D view did not answer');
+    assert.equal(parseExportCube({ ...makeRawCube(), half: 1e308 }), 'Cube metadata is incomplete');
+    assert.equal(parseExportCube({ ...makeRawCube(), volK: 1e200, opacity: 1e200 }), 'Cube metadata is incomplete');
+    assert.equal(parseExportCube({ ...makeRawCube(), lo: Number.MAX_VALUE, hi: Number.MAX_VALUE }), 'Cube metadata is incomplete');
+    assert.equal(
+      parseExportCube({ ...makeRawCube(), camera: { pos: [0, 0, 1], target: [0, 0, 0], up: [1.5e308, 1.5e308, 0], fov: 40 } }),
+      'Camera is missing',
+    );
+    const nanIdCube = parseExportCube({ ...makeRawCube(), galaxy: { sim: 'TNG', id: Number.NaN, z: Number.POSITIVE_INFINITY } });
+    assert.ok(typeof nanIdCube !== 'string');
+    assert.equal(nanIdCube.galaxy.id, '');
+    assert.equal(nanIdCube.galaxy.z, null);
+
+    const valid = parseExportCube(makeRawCube());
+    assert.ok(typeof valid !== 'string');
+    for (const badCube of [
+      { ...valid, half: Number.NaN },
+      { ...valid, half: 0 },
+      { ...valid, lo: Number.NaN },
+      { ...valid, lo: 2, hi: 2 },
+      { ...valid, vmin: Number.POSITIVE_INFINITY },
+      { ...valid, stride: 0 },
+      { ...valid, mask: -1 },
+      { ...valid, opacity: Number.NaN },
+      { ...valid, volK: -1 },
+      { ...valid, camera: { pos: [0, 0, 1], target: [0, 0, 0], up: [0, 0, 0], fov: 40 } },
+      { ...valid, data: new Uint8Array(0) },
+    ]) {
+      assert.throws(() => buildOfflineVolumeHtml(badCube), /invalid export cube/i);
+    }
+
+    // XSS in title, units, cmap, galaxy.sim, galaxy.id, and NaN galaxy.z in direct buildOfflineVolumeHtml call
+    const xssHtml = buildOfflineVolumeHtml({
+      ...valid,
+      label: '" onclick="alert(1)',
+      units: 'cm^-3<script>alert(2)</script>',
+      cmap: '<img src=x onerror=alert(3)>',
+      galaxy: { sim: '<svg/onload=alert(4)>', id: Number.NaN, z: Number.NaN },
+    });
+    assert.ok(!xssHtml.includes('<script>alert(2)'));
+    assert.ok(!xssHtml.includes('<img src=x'));
+    assert.ok(!xssHtml.includes('<svg/onload='));
+    assert.ok(!xssHtml.includes('aria-label="" onclick='));
+    assert.ok(!xssHtml.includes('z = NaN'));
+    assert.ok(xssHtml.includes('cm<sup>-3</sup>&lt;script&gt;'));
+  });
 });

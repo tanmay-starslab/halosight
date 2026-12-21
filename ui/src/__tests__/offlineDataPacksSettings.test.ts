@@ -638,3 +638,271 @@ describe('Wave 84E: 3-tier overview and Calm Graphite UX invariants', () => {
     }
   });
 });
+
+describe('R8 Track 7: offlineDataPacks hardening (corrupt metadata, URL/path validation, prototype safety)', () => {
+  it('handles corrupt/missing/negative/non-finite pack metadata and non-string storage values cleanly', () => {
+    const weirdStorage = {
+      getItem: () => 123 as unknown as string,
+      length: Number.POSITIVE_INFINITY,
+      key: () => 456 as unknown as string,
+      removeItem: () => {
+        throw new Error('must not be called');
+      },
+      clear: () => {},
+      setItem: () => {},
+    } as unknown as Storage;
+    assert.equal(getPreferLocalOfflinePacks(weirdStorage), true);
+    assert.equal(clearBrowserDatasetMetadataCache(weirdStorage).storageKeysRemoved, 0);
+
+    // Non-object telemetry/packStatus must not report serverReachable = true
+    const scalarSummary = buildOfflinePacksStatusSummary({
+      telemetry: 'bad' as unknown as null,
+      packStatus: [] as unknown as null,
+      browserOnline: true,
+      preferLocalPacks: true,
+      browserMemoryCacheBytes: Number.NaN,
+    });
+    assert.equal(scalarSummary.serverReachable, false);
+    assert.equal(scalarSummary.browserMemoryCacheBytes, 0);
+
+    // Negative/non-finite sizes fall through to next valid field; null/scalar/blank/empty pack entries ignored
+    const mixedSummary = buildOfflinePacksStatusSummary({
+      telemetry: { cache_files: -3, cache_mb: Number.NaN },
+      packStatus: {
+        pack_dir_configured: true,
+        total_mb: -5,
+        total_bytes: Number.POSITIVE_INFINITY,
+        total_size_bytes: 10 * 1024 * 1024,
+        total_entries: -1,
+        packs: [
+          null,
+          undefined,
+          42,
+          '   ',
+          {},
+          { filename: 'bad.cgs-pack', valid: false },
+          { filename: 'str-valid.cgs-pack', valid: 'false' as unknown as boolean },
+          { filename: 'good.cgs-pack', valid: true, entry_count: Number.POSITIVE_INFINITY },
+        ],
+        browser_unused: true,
+      } as never,
+      browserOnline: true,
+      preferLocalPacks: true,
+      browserMemoryCacheBytes: -100,
+    });
+    assert.equal(mixedSummary.cacheFiles, null);
+    assert.equal(mixedSummary.packMb, 10);
+    assert.equal(mixedSummary.cacheMb, 10);
+    assert.equal(mixedSummary.localPackCount, 1);
+    assert.equal(mixedSummary.totalEntries, null);
+    assert.equal(mixedSummary.browserMemoryCacheBytes, 0);
+    assert.equal(mixedSummary.previewPackReady, false);
+
+    // Non-integer preview dims must not satisfy <=64^3 preview detection
+    const fracDimsSummary = buildOfflinePacksStatusSummary({
+      telemetry: null,
+      packStatus: {
+        pack_dir_configured: true,
+        files: [
+          {
+            filename: 'volume.cgs-pack',
+            valid: true,
+            entry_count: 1,
+            entries: [{ level: 0, dims: [64.5, 64, 64] }],
+          },
+        ],
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(fracDimsSummary.previewPackReady, false);
+
+    // Hand-constructed summary with NaN/negative values renders safely
+    const badRender = renderOfflinePackTiersHtml({
+      ...mixedSummary,
+      localPackCount: -2,
+      cacheMb: Number.NaN,
+    });
+    assert.equal(badRender.includes('NaN'), false);
+    assert.equal(badRender.includes('-2 pack'), false);
+  });
+
+  it('rejects unsafe apiBase URLs, traversal/scheme pack_dir paths, and non-object JSON bodies', async () => {
+    let fetchCalls = 0;
+    const countingFetch = (async () => {
+      fetchCalls += 1;
+      return new Response(JSON.stringify(['not-an-object']), { status: 200 });
+    }) as typeof fetch;
+
+    for (const badBase of [
+      'javascript:alert(1)',
+      'data:text/html,hi',
+      'file:///etc/passwd',
+      '//evil.example.com',
+      'http://user:pass@127.0.0.1:8790',
+      'http://127.0.0.1:8790/../secret',
+      'http://127.0.0.1:8790/%2e%2e/secret',
+      'http://127.0.0.1:8790?x=1',
+      '/api\r\n/bad',
+      '/../escape',
+    ]) {
+      const res = await probeOfflinePacksStatus(badBase, countingFetch);
+      assert.equal(res.serverReachable, false, `must reject unsafe apiBase: ${badBase}`);
+    }
+    assert.equal(fetchCalls, 0, 'unsafe apiBase must never invoke fetchImpl');
+
+    // Valid trailing slash is normalized (no //api/...) and valid same-origin "" / relative prefix work
+    const seenUrls: string[] = [];
+    const okFetch = (async (input: RequestInfo | URL) => {
+      seenUrls.push(String(input));
+      return new Response(JSON.stringify(['corrupt-array']), { status: 200 });
+    }) as typeof fetch;
+    const slashRes = await probeOfflinePacksStatus('http://127.0.0.1:8790/', okFetch);
+    assert.equal(slashRes.serverReachable, false, 'JSON array payload must be treated as corrupt/null');
+    assert.deepEqual(seenUrls, [
+      'http://127.0.0.1:8790/api/telemetry',
+      'http://127.0.0.1:8790/api/packfile/status',
+    ]);
+
+    seenUrls.length = 0;
+    await probeOfflinePacksStatus('', okFetch);
+    assert.deepEqual(seenUrls, ['/api/telemetry', '/api/packfile/status']);
+
+    seenUrls.length = 0;
+    await probeOfflinePacksStatus('/proxy/', okFetch);
+    assert.deepEqual(seenUrls, ['/proxy/api/telemetry', '/proxy/api/packfile/status']);
+
+    // cache_dir / pack_dir rejects traversal, control chars, and non-drive URI schemes
+    for (const badDir of ['../../etc', '/data/\x00packs', 'javascript:alert(1)', 'file:///tmp/packs']) {
+      const s = buildOfflinePacksStatusSummary({
+        telemetry: null,
+        packStatus: { pack_dir: badDir, cache_dir: '/safe/packs' },
+        browserOnline: true,
+        preferLocalPacks: true,
+      });
+      assert.equal(s.cacheDir, '/safe/packs', `unsafe pack_dir must be skipped: ${badDir}`);
+    }
+    const winDir = buildOfflinePacksStatusSummary({
+      telemetry: null,
+      packStatus: { pack_dir: 'C:\\Users\\astro\\cgs-packs' },
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(winDir.cacheDir, 'C:\\Users\\astro\\cgs-packs');
+
+    // Traversal preview filename must not trigger previewPackReady
+    const traversalPreview = buildOfflinePacksStatusSummary({
+      telemetry: null,
+      packStatus: {
+        pack_dir_configured: true,
+        files: [{ filename: '../preview64.cgs-pack', valid: true }],
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(traversalPreview.previewPackReady, false);
+  });
+
+  it('uses prototype-safe lookups and halts pagination when server stalls with zero new entries', async () => {
+    const proto = {
+      total_mb: 999,
+      pack_count: 77,
+      preview_pack_ready: true,
+      pack_dir: '/evil/proto',
+      valid: false,
+      level: 0,
+      dims: [16, 16, 16],
+      filename: 'preview_proto.cgs-pack',
+    };
+    const statusObj = Object.create(proto) as Record<string, unknown>;
+    statusObj.files = [Object.create(proto)];
+    const summary = buildOfflinePacksStatusSummary({
+      telemetry: Object.create({ cache_files: 55, cache_mb: 123 }),
+      packStatus: statusObj,
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(summary.cacheFiles, null);
+    assert.equal(summary.cacheMb, null);
+    assert.equal(summary.localPackCount, 0);
+    assert.equal(summary.previewPackReady, false);
+    assert.equal(summary.cacheDir, null);
+
+    // Null-prototype packStatus + filename "__proto__" during pagination + stall break
+    let pageCalls = 0;
+    const stallFetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes('/api/telemetry')) {
+        return new Response(JSON.stringify({ cache_files: 0, cache_mb: 0 }), { status: 200 });
+      }
+      if (u.includes('offset=')) {
+        pageCalls += 1;
+        return new Response(
+          JSON.stringify({
+            files: [{ filename: '__proto__', valid: true, entries_truncated: true, entries: [] }],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          pack_dir_configured: true,
+          files: [
+            {
+              filename: '__proto__',
+              valid: true,
+              entry_count: 200,
+              entries_truncated: true,
+              entries: [{ level: 2, dims: [128, 128, 128] }],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    const stalled = await probeOfflinePacksStatus('http://127.0.0.1:8790', stallFetch);
+    assert.equal(pageCalls, 1, 'pagination must stop immediately when page yields zero new entries');
+    assert.equal(stalled.previewPackReady, null);
+
+    // Pagination succeeds cleanly when filename is "constructor" and page 1 supplies preview entry
+    const ctorFetch = (async (input: RequestInfo | URL) => {
+      const u = String(input);
+      if (u.includes('/api/telemetry')) {
+        return new Response(JSON.stringify({ cache_files: 0, cache_mb: 0 }), { status: 200 });
+      }
+      if (u.includes('offset=128')) {
+        return new Response(
+          JSON.stringify({
+            files: [
+              {
+                filename: 'constructor',
+                valid: true,
+                entries_truncated: false,
+                entries: [{ level: 0, dims: [32, 32, 32] }],
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          pack_dir_configured: true,
+          files: [
+            {
+              filename: 'constructor',
+              valid: true,
+              entry_count: 150,
+              entries_truncated: true,
+              entries: [{ level: 2, dims: [128, 128, 128] }],
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+    const ctorSummary = await probeOfflinePacksStatus('http://127.0.0.1:8790', ctorFetch);
+    assert.equal(ctorSummary.previewPackReady, true);
+  });
+});

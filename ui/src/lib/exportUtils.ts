@@ -22,28 +22,21 @@ const DEFAULT_MAX_FILENAME_LENGTH = 200;
  * - Truncates to `maxLength` while preserving a short trailing extension
  * - Falls back to `fallback` when the result is empty or has no alphanumeric characters
  */
-export function sanitizeExportFilename(
-  filename: string | null | undefined,
-  fallback = DEFAULT_EXPORT_FILENAME,
-  maxLength = DEFAULT_MAX_FILENAME_LENGTH,
-): string {
-  const safeFallback =
-    typeof fallback === 'string' && fallback.trim().length > 0
-      ? fallback.trim()
-      : DEFAULT_EXPORT_FILENAME;
-  if (typeof filename !== 'string') return safeFallback;
+const UNSAFE_FILENAME_CTRL_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g;
 
-  // eslint-disable-next-line no-control-regex
-  const withoutControls = filename.replace(/[\x00-\x1f\x7f]+/g, '');
+function sanitizeSingleFilename(raw: unknown, maxLength: number): string | null {
+  if (typeof raw !== 'string') return null;
+
+  const withoutControls = raw.replace(UNSAFE_FILENAME_CTRL_RE, '');
   const trimmed = withoutControls.trim();
-  if (!trimmed) return safeFallback;
+  if (!trimmed) return null;
 
   // Reject trailing separator (e.g. "dir/") rather than turning a directory name into a file.
-  if (/[/\\]$/.test(trimmed)) return safeFallback;
+  if (/[/\\]$/.test(trimmed)) return null;
 
   // Keep only the final path segment across POSIX and Windows separators.
   const basename = (trimmed.split(/[/\\]+/).pop() ?? '').trim();
-  if (!basename) return safeFallback;
+  if (!basename) return null;
 
   let safe = basename
     .replace(/[<>:"/\\|?*]+/g, '_')
@@ -52,7 +45,7 @@ export function sanitizeExportFilename(
     .replace(/[. ]+$/, '');
 
   if (!safe || !/[a-zA-Z0-9]/.test(safe)) {
-    return safeFallback;
+    return null;
   }
 
   if (WINDOWS_RESERVED_NAME_RE.test(safe)) {
@@ -73,9 +66,20 @@ export function sanitizeExportFilename(
   }
 
   if (!safe || !/[a-zA-Z0-9]/.test(safe)) {
-    return safeFallback;
+    return null;
   }
   return safe;
+}
+
+export function sanitizeExportFilename(
+  filename: string | null | undefined,
+  fallback = DEFAULT_EXPORT_FILENAME,
+  maxLength = DEFAULT_MAX_FILENAME_LENGTH,
+): string {
+  const safeName = sanitizeSingleFilename(filename, maxLength);
+  if (safeName !== null) return safeName;
+  const safeFallback = sanitizeSingleFilename(fallback, maxLength);
+  return safeFallback ?? DEFAULT_EXPORT_FILENAME;
 }
 
 function neutralizeCsvFormula(value: string): string {
@@ -122,7 +126,9 @@ const LATEX_ESCAPE_MAP: Readonly<Record<string, string>> = {
  * sequences (such as `\textbackslash{}`) are never re-escaped.
  */
 export function escapeLatex(text: string): string {
-  return text.replace(/[\\#$%&_{}^~]/g, (ch) => LATEX_ESCAPE_MAP[ch] ?? ch);
+  return text.replace(/[\\#$%&_{}^~]/g, (ch) =>
+    Object.prototype.hasOwnProperty.call(LATEX_ESCAPE_MAP, ch) ? LATEX_ESCAPE_MAP[ch] : ch,
+  );
 }
 
 /**
@@ -139,7 +145,14 @@ export function escapeCsvCell(value: string | number | boolean | null | undefine
   if (typeof value === 'boolean') {
     return value ? 'true' : 'false';
   }
-  const s = neutralizeCsvFormula(String(value));
+  if (typeof value === 'symbol') return '';
+  let raw: string;
+  try {
+    raw = String(value);
+  } catch {
+    return '';
+  }
+  const s = neutralizeCsvFormula(raw);
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -184,7 +197,13 @@ export function triggerBlobDownload(
 ): void {
   if (typeof document === 'undefined' || typeof URL === 'undefined') return;
   if (!document.body || typeof URL.createObjectURL !== 'function') return;
-  if (!blob || (typeof blob.size === 'number' && blob.size === 0)) return;
+  if (
+    !blob ||
+    typeof blob !== 'object' ||
+    (typeof blob.size === 'number' && (!Number.isFinite(blob.size) || blob.size <= 0))
+  ) {
+    return;
+  }
   const safeName = sanitizeExportFilename(filename);
   const safeDelay = Number.isFinite(revokeDelayMs) && revokeDelayMs >= 0 ? revokeDelayMs : 1000;
   const schedule =
@@ -192,6 +211,19 @@ export function triggerBlobDownload(
       ? window.setTimeout.bind(window)
       : setTimeout;
   const url = URL.createObjectURL(blob);
+  if (typeof url !== 'string' || url.length === 0) return;
+  let revoked = false;
+  const revoke = () => {
+    if (revoked) return;
+    revoked = true;
+    try {
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      // ignore revocation errors in torn-down environments
+    }
+  };
   let a: HTMLAnchorElement | null = null;
   try {
     a = document.createElement('a');
@@ -201,16 +233,16 @@ export function triggerBlobDownload(
     document.body.appendChild(a);
     a.click();
   } finally {
-    a?.remove();
-    schedule(() => {
-      try {
-        if (typeof URL.revokeObjectURL === 'function') {
-          URL.revokeObjectURL(url);
-        }
-      } catch {
-        // ignore revocation errors in torn-down environments
-      }
-    }, safeDelay);
+    try {
+      a?.remove();
+    } catch {
+      // ignore DOM teardown errors so URL revocation still runs
+    }
+    try {
+      schedule(revoke, safeDelay);
+    } catch {
+      revoke();
+    }
   }
 }
 
@@ -224,7 +256,8 @@ export function downloadTextFile(
   revokeDelayMs = 1000,
 ): void {
   if (typeof content !== 'string' || content.length === 0) return;
-  triggerBlobDownload(new Blob([content], { type: mime }), filename, revokeDelayMs);
+  const safeMime = typeof mime === 'string' && mime.trim().length > 0 ? mime : 'text/plain;charset=utf-8';
+  triggerBlobDownload(new Blob([content], { type: safeMime }), filename, revokeDelayMs);
 }
 
 export type CsvCellValue = string | number | boolean | null | undefined;
@@ -237,11 +270,17 @@ export function buildCsvContent(
   headers: readonly string[],
   rows: readonly (readonly CsvCellValue[])[],
 ): string {
-  const lines: string[] = [headers.map((h) => escapeCsvCell(h)).join(',')];
-  for (const row of rows) {
+  const safeHeaders = Array.isArray(headers) ? headers : [];
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const lines: string[] = [];
+  if (safeHeaders.length > 0) {
+    lines.push(safeHeaders.map((h) => escapeCsvCell(h)).join(','));
+  }
+  for (const row of safeRows) {
+    if (!Array.isArray(row)) continue;
     lines.push(row.map((cell) => escapeCsvCell(cell)).join(','));
   }
-  return `${lines.join('\n')}\n`;
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
 }
 
 /**
@@ -253,7 +292,15 @@ export function downloadJsonFile(
   indent = 2,
   revokeDelayMs = 1000,
 ): void {
-  const json = typeof data === 'string' ? data : JSON.stringify(data, null, indent);
+  if (data === undefined || data === null) return;
+  if (typeof data === 'number' && !Number.isFinite(data)) return;
+  const safeIndent = Number.isFinite(indent) && indent >= 0 ? indent : 2;
+  let json: string | undefined;
+  try {
+    json = typeof data === 'string' ? data : JSON.stringify(data, null, safeIndent);
+  } catch {
+    return;
+  }
   if (typeof json !== 'string' || json.length === 0) return;
   downloadTextFile(json, filename, 'application/json;charset=utf-8', revokeDelayMs);
 }
@@ -267,8 +314,9 @@ export function downloadCsvFile(
   filename: string,
   revokeDelayMs = 1000,
 ): void {
-  if (headers.length === 0 && rows.length === 0) return;
-  downloadTextFile(buildCsvContent(headers, rows), filename, 'text/csv;charset=utf-8', revokeDelayMs);
+  const csv = buildCsvContent(headers, rows);
+  if (csv.length === 0) return;
+  downloadTextFile(csv, filename, 'text/csv;charset=utf-8', revokeDelayMs);
 }
 
 /**
@@ -310,9 +358,10 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
       // Fall through to execCommand fallback
     }
   }
-  if (typeof document === 'undefined') return false;
+  if (typeof document === 'undefined' || !document.body) return false;
+  let ta: HTMLTextAreaElement | null = null;
   try {
-    const ta = document.createElement('textarea');
+    ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', 'true');
     ta.style.position = 'fixed';
@@ -322,11 +371,15 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     document.body.appendChild(ta);
     ta.focus();
     ta.select();
-    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
-    document.body.removeChild(ta);
-    return ok;
+    return typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
   } catch {
     return false;
+  } finally {
+    try {
+      ta?.remove();
+    } catch {
+      // ignore teardown errors
+    }
   }
 }
 
@@ -364,12 +417,23 @@ export async function copyTextWithFeedback(
       typeof window !== 'undefined' && typeof window.setTimeout === 'function'
         ? window.setTimeout.bind(window)
         : setTimeout;
-    schedule(() => {
+    const safeDuration =
+      typeof opts.durationMs === 'number' && Number.isFinite(opts.durationMs) && opts.durationMs >= 0
+        ? opts.durationMs
+        : 1500;
+    try {
+      schedule(() => {
+        if (btn.textContent === (opts.copiedLabel ?? 'Copied')) {
+          btn.textContent = prev;
+        }
+        delete btn.dataset.origLabel;
+      }, safeDuration);
+    } catch {
       if (btn.textContent === (opts.copiedLabel ?? 'Copied')) {
         btn.textContent = prev;
       }
       delete btn.dataset.origLabel;
-    }, opts.durationMs ?? 1500);
+    }
   }
   if (opts.onNotify && opts.notifyTitle) {
     opts.onNotify(opts.notifyTitle, opts.notifySub);

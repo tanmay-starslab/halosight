@@ -39,49 +39,132 @@ export interface ExportCube {
 
 const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const vec3 = (v: unknown): v is number[] => Array.isArray(v) && v.length === 3 && v.every(finite);
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+const ownGet = (obj: Record<string, unknown>, key: string): unknown =>
+  Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+
+function validateCamera(raw: unknown): ExportCube['camera'] | null {
+  if (!isRecord(raw)) return null;
+  const pos = ownGet(raw, 'pos');
+  const target = ownGet(raw, 'target');
+  const up = ownGet(raw, 'up');
+  const fov = ownGet(raw, 'fov');
+  if (!vec3(pos) || !vec3(target) || !vec3(up) || !finite(fov)) return null;
+  if (!(fov > 0 && fov < 180)) return null;
+  const upLen = Math.hypot(up[0], up[1], up[2]);
+  if (!(Number.isFinite(upLen) && upLen > 0)) return null;
+  return { pos: [pos[0], pos[1], pos[2]], target: [target[0], target[1], target[2]], up: [up[0], up[1], up[2]], fov };
+}
+
+function validateCubeCore(c: Record<string, unknown>): {
+  n: number;
+  half: number;
+  data: Uint8Array;
+  stride: number;
+  mask: number;
+  vmin: number;
+  vmax: number;
+  lo: number;
+  hi: number;
+  opacity: number;
+  volK: number;
+  volGain: number;
+  lut: Uint8Array;
+  camera: ExportCube['camera'];
+} | string {
+  const n = ownGet(c, 'n');
+  if (!finite(n) || !Number.isInteger(n) || n < 8 || n > 256) return 'Cube size is out of range';
+  const data = ownGet(c, 'data');
+  if (!(data instanceof Uint8Array) || data.length !== n * n * n) return 'Cube data does not match its size';
+  const lut = ownGet(c, 'lut');
+  if (!(lut instanceof Uint8Array) || lut.length !== 1024) return 'Colour map is missing';
+  const half = ownGet(c, 'half');
+  const vmin = ownGet(c, 'vmin');
+  const vmax = ownGet(c, 'vmax');
+  const lo = ownGet(c, 'lo');
+  const hi = ownGet(c, 'hi');
+  const opacity = ownGet(c, 'opacity');
+  const volK = ownGet(c, 'volK');
+  const volGain = ownGet(c, 'volGain');
+  const stride = ownGet(c, 'stride');
+  const mask = ownGet(c, 'mask');
+  if (![half, vmin, vmax, lo, hi, opacity, volK, volGain, stride, mask].every(finite)) {
+    return 'Cube metadata is incomplete';
+  }
+  const nHalf = half as number;
+  const nVmin = vmin as number;
+  const nVmax = vmax as number;
+  const nLo = lo as number;
+  const nHi = hi as number;
+  const nOpacity = opacity as number;
+  const nVolK = volK as number;
+  const nVolGain = volGain as number;
+  const nStride = stride as number;
+  const nMask = mask as number;
+  if (!Number.isInteger(nStride) || nStride < 1 || nMask < 0) return 'Cube metadata is incomplete';
+  if (!(nVmax > nVmin) || !(nHalf > 0) || !Number.isFinite(2 * nHalf)) return 'Cube metadata is incomplete';
+  if (nOpacity < 0 || nVolK < 0 || nVolGain < 0) return 'Cube metadata is incomplete';
+  if (!Number.isFinite(nVolK * nOpacity * nOpacity)) return 'Cube metadata is incomplete';
+  const camera = validateCamera(ownGet(c, 'camera'));
+  if (!camera) return 'Camera is missing';
+  return {
+    n,
+    half: nHalf,
+    data,
+    stride: nStride,
+    mask: nMask,
+    vmin: nVmin,
+    vmax: nVmax,
+    lo: nLo,
+    hi: nHi,
+    opacity: nOpacity,
+    volK: nVolK,
+    volGain: nVolGain,
+    lut,
+    camera,
+  };
+}
 
 /** Validate the cross-frame payload; returns the cube or a short reason it cannot be exported. */
 export function parseExportCube(raw: unknown): ExportCube | string {
-  if (!raw || typeof raw !== 'object') return 'The 3D view did not answer';
-  const c = raw as Record<string, unknown>;
-  if (typeof c.error === 'string') return c.error;
-  const n = c.n;
-  if (!finite(n) || !Number.isInteger(n) || n < 8 || n > 256) return 'Cube size is out of range';
-  if (!(c.data instanceof Uint8Array) || c.data.length !== n * n * n) return 'Cube data does not match its size';
-  if (!(c.lut instanceof Uint8Array) || c.lut.length !== 1024) return 'Colour map is missing';
-  if (![c.half, c.vmin, c.vmax, c.lo, c.hi, c.opacity, c.volK, c.volGain, c.stride, c.mask].every(finite)) return 'Cube metadata is incomplete';
-  if (!Number.isInteger(c.stride) || (c.stride as number) < 1 || (c.mask as number) < 0) return 'Cube metadata is incomplete';
-  if (!((c.vmax as number) > (c.vmin as number)) || !((c.half as number) > 0)) return 'Cube metadata is incomplete';
-  if ((c.opacity as number) < 0 || (c.volK as number) < 0 || (c.volGain as number) < 0) return 'Cube metadata is incomplete';
-  const cam = c.camera as ExportCube['camera'] | undefined;
-  if (!cam || !vec3(cam.pos) || !vec3(cam.target) || !vec3(cam.up) || !finite(cam.fov)) return 'Camera is missing';
-  if (!(cam.fov > 0 && cam.fov < 180)) return 'Camera is missing';
-  if (!(Math.hypot(cam.up[0], cam.up[1], cam.up[2]) > 0)) return 'Camera is missing';
-  const g = (c.galaxy && typeof c.galaxy === 'object' ? c.galaxy : {}) as Record<string, unknown>;
+  if (!isRecord(raw)) return 'The 3D view did not answer';
+  const errorMsg = ownGet(raw, 'error');
+  if (typeof errorMsg === 'string' && errorMsg.trim().length > 0) return errorMsg;
+  const core = validateCubeCore(raw);
+  if (typeof core === 'string') return core;
+  const hi = Math.max(core.hi, core.lo + Math.max(1e-6, Math.abs(core.lo) * 1e-12));
+  if (!Number.isFinite(hi) || !(hi > core.lo)) return 'Cube metadata is incomplete';
+  const gRaw = ownGet(raw, 'galaxy');
+  const g = isRecord(gRaw) ? gRaw : {};
+  const gId = ownGet(g, 'id');
+  const gZ = ownGet(g, 'z');
+  const field = String(ownGet(raw, 'field') ?? '');
+  const labelRaw = ownGet(raw, 'label');
   return {
-    n,
-    half: c.half as number,
-    level: String(c.level ?? ''),
-    data: c.data,
-    stride: c.stride as number,
-    mask: c.mask as number,
-    field: String(c.field ?? ''),
-    label: String(c.label ?? c.field ?? ''),
-    units: String(c.units ?? ''),
-    vmin: c.vmin as number,
-    vmax: c.vmax as number,
-    lo: c.lo as number,
-    hi: Math.max(c.hi as number, (c.lo as number) + 1e-6),
-    opacity: c.opacity as number,
-    volK: c.volK as number,
-    volGain: c.volGain as number,
-    cmap: String(c.cmap ?? ''),
-    lut: c.lut,
-    camera: cam,
+    n: core.n,
+    half: core.half,
+    level: String(ownGet(raw, 'level') ?? ''),
+    data: core.data,
+    stride: core.stride,
+    mask: core.mask,
+    field,
+    label: String(labelRaw ?? field),
+    units: String(ownGet(raw, 'units') ?? ''),
+    vmin: core.vmin,
+    vmax: core.vmax,
+    lo: core.lo,
+    hi,
+    opacity: core.opacity,
+    volK: core.volK,
+    volGain: core.volGain,
+    cmap: String(ownGet(raw, 'cmap') ?? ''),
+    lut: core.lut,
+    camera: core.camera,
     galaxy: {
-      sim: String(g.sim ?? ''),
-      id: typeof g.id === 'number' ? g.id : String(g.id ?? ''),
-      z: finite(g.z) ? g.z : null,
+      sim: String(ownGet(g, 'sim') ?? ''),
+      id: typeof gId === 'number' ? (Number.isFinite(gId) ? gId : '') : String(gId ?? ''),
+      z: finite(gZ) ? gZ : null,
     },
   };
 }
@@ -96,14 +179,21 @@ function toBase64(bytes: Uint8Array): string {
   return chunks.join('');
 }
 
-const escHtml = (s: string) =>
-  s.replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] as string);
+const escHtml = (s: unknown) =>
+  String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] as string);
 
 /** Escaped units with exponents as superscripts (cm^-3 -> cm<sup>-3</sup>). */
-const unitsHtml = (u: string) => escHtml(u).replace(/\^\{?(-?\d+(?:\.\d+)?)\}?/g, '<sup>$1</sup>');
+const unitsHtml = (u: unknown) => escHtml(u).replace(/\^\{?(-?\d+(?:\.\d+)?)\}?/g, '<sup>$1</sup>');
 
 export function offlineVolumeFilename(c: ExportCube): string {
-  const slug = `${c.galaxy.sim}-${c.galaxy.id}-${c.field}`
+  const rec = isRecord(c) ? c : {};
+  const gRaw = ownGet(rec, 'galaxy');
+  const g = isRecord(gRaw) ? gRaw : {};
+  const sim = String(ownGet(g, 'sim') ?? '');
+  const idRaw = ownGet(g, 'id');
+  const id = typeof idRaw === 'number' && !Number.isFinite(idRaw) ? '' : String(idRaw ?? '');
+  const field = String(ownGet(rec, 'field') ?? '');
+  const slug = `${sim}-${id}-${field}`
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/\.{2,}/g, '-')
@@ -114,40 +204,52 @@ export function offlineVolumeFilename(c: ExportCube): string {
 }
 
 export function buildOfflineVolumeHtml(c: ExportCube): string {
-  if (
-    !c ||
-    !Number.isInteger(c.n) ||
-    c.n < 8 ||
-    c.n > 256 ||
-    !(c.data instanceof Uint8Array) ||
-    c.data.length !== c.n * c.n * c.n ||
-    !(c.lut instanceof Uint8Array) ||
-    c.lut.length !== 1024
-  ) {
+  if (!isRecord(c)) {
     throw new Error('Cannot build offline HTML from an invalid export cube');
   }
+  const core = validateCubeCore(c);
+  if (typeof core === 'string' || !(core.hi > core.lo)) {
+    throw new Error('Cannot build offline HTML from an invalid export cube');
+  }
+  const gRaw = ownGet(c, 'galaxy');
+  const g = isRecord(gRaw) ? gRaw : {};
+  const sim = String(ownGet(g, 'sim') ?? '');
+  const gIdRaw = ownGet(g, 'id');
+  const gId =
+    typeof gIdRaw === 'number'
+      ? Number.isFinite(gIdRaw)
+        ? String(gIdRaw)
+        : ''
+      : gIdRaw !== null && gIdRaw !== undefined && gIdRaw !== ''
+        ? String(gIdRaw)
+        : '';
+  const gZ = ownGet(g, 'z');
+  const label = String(ownGet(c, 'label') ?? '');
+  const units = String(ownGet(c, 'units') ?? '');
+  const level = String(ownGet(c, 'level') ?? '');
+  const cmap = String(ownGet(c, 'cmap') ?? '');
   const meta = {
-    n: c.n,
-    half: c.half,
-    stride: c.stride,
-    mask: c.mask,
-    vmin: c.vmin,
-    vmax: c.vmax,
-    lo: c.lo,
-    hi: c.hi,
-    opacity: c.opacity,
-    volK: c.volK,
-    volGain: c.volGain,
-    camera: c.camera,
+    n: core.n,
+    half: core.half,
+    stride: core.stride,
+    mask: core.mask,
+    vmin: core.vmin,
+    vmax: core.vmax,
+    lo: core.lo,
+    hi: core.hi,
+    opacity: core.opacity,
+    volK: core.volK,
+    volGain: core.volGain,
+    camera: core.camera,
   };
-  const title = [c.galaxy.sim, c.galaxy.id !== '' ? String(c.galaxy.id) : '', c.label].filter(Boolean).join(' ');
-  const z = c.galaxy.z !== null ? `, z = ${c.galaxy.z.toFixed(2)}` : '';
+  const title = [sim, gId, label].filter(Boolean).join(' ');
+  const z = finite(gZ) ? `, z = ${gZ.toFixed(2)}` : '';
   const caption =
-    `Volume render of log<sub>10</sub> ${escHtml(c.label)}${c.units ? ` [${unitsHtml(c.units)}]` : ''}, window ` +
-    `${c.lo.toFixed(2)} to ${c.hi.toFixed(2)}${escHtml(z)}`;
+    `Volume render of log<sub>10</sub> ${escHtml(label)}${units ? ` [${unitsHtml(units)}]` : ''}, window ` +
+    `${core.lo.toFixed(2)} to ${core.hi.toFixed(2)}${escHtml(z)}`;
   const provenance =
-    `Gas only, ${c.n}<sup>3</sup> voxels over ${(2 * c.half).toFixed(0)} kpc (level ${escHtml(c.level)}, ` +
-    `downsampled from the live view), colour map ${escHtml(c.cmap)}. Drag to rotate, scroll to zoom.`;
+    `Gas only, ${core.n}<sup>3</sup> voxels over ${(2 * core.half).toFixed(0)} kpc (level ${escHtml(level)}, ` +
+    `downsampled from the live view), colour map ${escHtml(cmap)}. Drag to rotate, scroll to zoom.`;
   const metaJson = JSON.stringify(meta)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
@@ -172,8 +274,8 @@ canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
 <div class="cap"><div>${caption}</div><div class="p">${provenance}</div></div>
 <div class="err" id="err">This file needs a browser with WebGL2.</div>
 <script id="meta" type="application/json">${metaJson}</script>
-<script id="cube" type="application/octet-stream">${toBase64(c.data)}</script>
-<script id="lut" type="application/octet-stream">${toBase64(c.lut)}</script>
+<script id="cube" type="application/octet-stream">${toBase64(core.data)}</script>
+<script id="lut" type="application/octet-stream">${toBase64(core.lut)}</script>
 <script>
 (function () {
   "use strict";
