@@ -231,7 +231,7 @@ def _scan_rust_src_dir(root: Path, src_dir: Path, violations: List[str]) -> int:
                 match = PLACEHOLDER_RUST_RE.search(line)
                 if match:
                     violations.append(
-                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Rust: {_redact_secrets(line.strip()[:100])}"
+                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Rust: {_redact_secrets(line.strip())[:100]}"
                     )
                 continue
 
@@ -283,7 +283,7 @@ def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
                 match = PLACEHOLDER_TS_RE.search(line)
                 if match:
                     violations.append(
-                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Python SDK: {_redact_secrets(line.strip()[:100])}"
+                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Python SDK: {_redact_secrets(line.strip())[:100]}"
                     )
 
     ui_src = root / "ui" / "src"
@@ -307,7 +307,7 @@ def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
                 match = PLACEHOLDER_TS_RE.search(line)
                 if match:
                     violations.append(
-                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production TypeScript: {_redact_secrets(line.strip()[:100])}"
+                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production TypeScript: {_redact_secrets(line.strip())[:100]}"
                     )
 
     return checked, violations
@@ -370,7 +370,10 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
     )
     for rel in json_version_files:
         path = root / rel
-        if not _is_within_root(path, root) or not path.is_file():
+        if not _is_within_root(path, root):
+            violations.append(f"{rel} resolves outside repository root")
+            continue
+        if not path.is_file():
             continue
         try:
             parsed = json.loads(path.read_text(encoding="utf-8"))
@@ -397,7 +400,10 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
     )
     for rel, field_label, pattern in regex_version_specs:
         path = root / rel
-        if not _is_within_root(path, root) or not path.is_file():
+        if not _is_within_root(path, root):
+            violations.append(f"{rel} resolves outside repository root")
+            continue
+        if not path.is_file():
             continue
         try:
             content = path.read_text(encoding="utf-8", errors="replace")
@@ -429,7 +435,10 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
     )
     for rel, pkg_names in lock_specs:
         lock_path = root / rel
-        if not _is_within_root(lock_path, root) or not lock_path.is_file():
+        if not _is_within_root(lock_path, root):
+            violations.append(f"{rel} resolves outside repository root")
+            continue
+        if not lock_path.is_file():
             continue
         try:
             lock_versions = _parse_cargo_lock_versions(lock_path)
@@ -697,7 +706,7 @@ def check_no_raw_title_in_new_ui_components(
         for lineno, stripped in _find_raw_title_attr_lines(text):
             violations.append(
                 f"{rel}:{lineno}: raw HTML title= attribute in new UI component "
-                f"(use data-tip / data-tip-title): {_redact_secrets(stripped[:100])}"
+                f"(use data-tip / data-tip-title): {_redact_secrets(stripped)[:100]}"
             )
 
     return len(unique_targets), violations

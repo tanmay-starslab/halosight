@@ -280,6 +280,7 @@ fn build_malformed() -> ObsSurvey {
     assert not summary.ok
     assert "invalid_number" in codes
     assert "invalid_schema" in codes
+    assert "non_finite_value" not in codes
 
 
 def test_obs_cosmic_web_null_id_and_record_field_types(tmp_path: Path) -> None:
@@ -397,6 +398,63 @@ def test_release_blocks_symlink_and_relative_path_traversal(tmp_path: Path) -> N
 
     _, pkg_violations = rel_audit.check_packaging_artifacts(repo)
     assert any("Dockerfile" in v and "outside repository root" in v for v in pkg_violations)
+
+
+def test_release_reports_out_of_root_optional_version_files(tmp_path: Path) -> None:
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    repo = _scaffold_release_repo(tmp_path / "repo", version="0.6.0")
+    external_targets = {
+        "scripts/cgs_live_client.py": 'SDK_VERSION = "0.0.1"\n',
+        "python/cgs_client/cgs_client/mcp.py": 'SERVER_VERSION = "0.0.1"\n',
+        "ui/src/data/catalog.ts": "export const APP_VERSION = '0.0.1';\n",
+        "docs/GUIDE.md": "# HaloSight — User Guide (v0.0.1)\n",
+        "ui/package.json": json.dumps({"name": "halosight-ui", "version": "0.0.1"}),
+        "Cargo.lock": '[[package]]\nname = "cgs-core"\nversion = "0.0.1"\n',
+    }
+    for rel, content in external_targets.items():
+        ext = outside_dir / rel.replace("/", "_")
+        ext.write_text(content, encoding="utf-8")
+        target = repo / rel
+        target.unlink()
+        target.symlink_to(ext)
+
+    _, pkg_violations = rel_audit.check_packaging_artifacts(repo)
+    for rel in external_targets:
+        assert any(rel in v and "outside repository root" in v for v in pkg_violations), (rel, pkg_violations)
+
+
+def test_release_redacts_secrets_crossing_truncation_boundary(tmp_path: Path) -> None:
+    repo = _scaffold_release_repo(tmp_path)
+    pad = "x" * 85
+    (repo / "crates/cgs-core/src/lib.rs").write_text(
+        f"// TODO: {pad} {SYNTH_GH_TOKEN}\n",
+        encoding="utf-8",
+    )
+    (repo / "python/cgs_client/cgs_client/client.py").write_text(
+        f"# TODO: {pad} {SYNTH_GH_TOKEN}\n",
+        encoding="utf-8",
+    )
+    (repo / "ui/src/main.ts").write_text(
+        f"// FIXME: {pad} {SYNTH_GH_TOKEN}\n",
+        encoding="utf-8",
+    )
+    (repo / "ui/src/components/LocalDataBrowserModal.ts").write_text(
+        f'<button title="{pad} {SYNTH_GH_TOKEN}">x</button>\n',
+        encoding="utf-8",
+    )
+
+    _, prod_violations = rel_audit.check_no_placeholders_in_prod(repo)
+    joined_prod = "\n".join(prod_violations)
+    assert len(prod_violations) == 3
+    assert "ghp_" not in joined_prod
+    assert SYNTH_GH_TOKEN not in joined_prod
+
+    _, ui_violations = rel_audit.check_no_raw_title_in_new_ui_components(repo)
+    joined_ui = "\n".join(ui_violations)
+    assert len(ui_violations) == 1
+    assert "ghp_" not in joined_ui
+    assert SYNTH_GH_TOKEN not in joined_ui
 
 
 def test_release_handles_non_dict_json_read_errors_and_redacts_secrets(
@@ -562,7 +620,14 @@ def test_uv_handles_invalid_utf8_deep_toml_and_resolve_error(
     assert "UV_PINS_READ_ERROR" in codes
 
     grp_summary, _ = uv_audit.audit_env_group("alpha", grp_dir, "3.12", {}, repo)
-    assert {v.code for v in grp_summary.violations} >= {"READ_ERROR"}
+    grp_codes = {v.code for v in grp_summary.violations}
+    assert "READ_ERROR" in grp_codes
+    assert "MISSING_PROJECT_TABLE" not in grp_codes
+    assert "MISSING_HALOSIGHT_TOOL" not in grp_codes
+
+    nl_summary, _ = uv_audit.audit_env_group("alpha\n", grp_dir, "3.12", {}, repo)
+    assert "INVALID_ENV_GROUP_NAME" in {v.code for v in nl_summary.violations}
+    assert uv_audit.SAFE_GROUP_NAME_RE.match("alpha\n") is None
 
     _, lab_violations = uv_audit.audit_lab_manifests(repo, {"alpha"}, {"alpha": set()})
     assert any(v.code == "READ_ERROR" for v in lab_violations)
@@ -596,6 +661,32 @@ def test_uv_scan_text_hygiene_redacts_secrets() -> None:
     assert SYNTH_GH_TOKEN not in joined
     assert "<redacted>" in joined
 
+    long_pad = "x" * 95
+    boundary_violations: list[object] = []
+    uv_audit._scan_text_hygiene(
+        f'url = "http://{SYNTH_URL_USER}:{SYNTH_URL_PASS}{long_pad}@example.org/x"\n',
+        "pyproject.toml",
+        boundary_violations,
+    )
+    uv_audit._scan_text_hygiene(
+        f'url = "http://example.org/{long_pad}/{SYNTH_GH_TOKEN}"\n',
+        "pyproject.toml",
+        boundary_violations,
+    )
+    assert len(boundary_violations) == 2
+    boundary_joined = " ".join(v.message for v in boundary_violations)
+    assert SYNTH_URL_USER not in boundary_joined
+    assert SYNTH_URL_PASS not in boundary_joined
+    assert "ghp_" not in boundary_joined
+    assert SYNTH_GH_TOKEN not in boundary_joined
+
+    at_pass = "p@ssword123"
+    redacted_at = uv_audit._redact_secrets(
+        f"https://{SYNTH_URL_USER}:{at_pass}@example.org/pkg"
+    )
+    assert redacted_at == "https://<redacted>@example.org/pkg"
+    assert "ssword123" not in redacted_at
+
 
 # ---------------------------------------------------------------------------
 # 4. scripts/verify_modal_pro_ux_coverage.py
@@ -614,12 +705,18 @@ def test_modal_blocks_symlink_escape_skips_dir_and_handles_invalid_utf8(
     # Directory ending in Modal.ts should be skipped cleanly.
     (components / "FolderModal.ts").mkdir()
 
-    # Symlink escaping repo root must fail with exit code 2.
+    # Symlink escaping repo root must fail with exit code 2 (both valid and dangling).
     escape = components / "EscapeModal.ts"
     escape.symlink_to(outside)
     assert modal_audit.main(["--repo-root", str(repo)]) == 2
     assert "escapes repository root" in capsys.readouterr().err
     escape.unlink()
+
+    dangling = components / "DanglingEscapeModal.ts"
+    dangling.symlink_to(tmp_path / "nonexistent_outside.ts")
+    assert modal_audit.main(["--repo-root", str(repo)]) == 2
+    assert "escapes repository root" in capsys.readouterr().err
+    dangling.unlink()
 
     # Invalid UTF-8 modal must emit unreadable-file violation and exit 1 with valid JSON.
     bad_utf8 = components / "CorruptModal.ts"

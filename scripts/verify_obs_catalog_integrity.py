@@ -712,11 +712,11 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
         # Validate inline ObsEnvelopeBand { band_x: vec![...], band_lo: vec![...], ... }
         for bm in re.finditer(r"\bObsEnvelopeBand\s*\{", fn_body):
             band_body, _ = _extract_brace_block(fn_body, bm.end() - 1)
-            vecs: Dict[str, List[float]] = {}
+            vecs: Dict[str, List[Optional[float]]] = {}
             for vname in ("band_x", "band_lo", "band_med", "band_hi"):
                 vm = re.search(rf"\b{vname}\s*:\s*vec!\[([^\]]*)\]", band_body, re.DOTALL)
                 if vm:
-                    parsed_vec: List[float] = []
+                    parsed_vec: List[Optional[float]] = []
                     for t in vm.group(1).split(","):
                         tok = t.strip()
                         if not tok:
@@ -731,7 +731,7 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
                                     "invalid_number",
                                     f"{tag}: ObsEnvelopeBand.{vname} has unparseable value {tok!r}",
                                 )
-                                parsed_vec.append(float("nan"))
+                                parsed_vec.append(None)
                     vecs[vname] = parsed_vec
             if len(vecs) == 4:
                 lengths = {len(v) for v in vecs.values()}
@@ -739,19 +739,19 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
                     summary.add("band_length_mismatch", f"{tag}: ObsEnvelopeBand vector length mismatch")
                 else:
                     for idx in range(len(vecs["band_x"])):
-                        bx, blo, bmed, bhi = (
-                            vecs["band_x"][idx],
-                            vecs["band_lo"][idx],
-                            vecs["band_med"][idx],
-                            vecs["band_hi"][idx],
-                        )
-                        if not all(math.isfinite(v) for v in (bx, blo, bmed, bhi)):
+                        bx = vecs["band_x"][idx]
+                        blo = vecs["band_lo"][idx]
+                        bmed = vecs["band_med"][idx]
+                        bhi = vecs["band_hi"][idx]
+                        finite_vals = [v for v in (bx, blo, bmed, bhi) if v is not None]
+                        if any(not math.isfinite(v) for v in finite_vals):
                             summary.add("non_finite_value", f"{tag}: ObsEnvelopeBand[{idx}] non-finite")
-                        elif not (blo <= bmed <= bhi):
-                            summary.add(
-                                "unordered_envelope",
-                                f"{tag}: ObsEnvelopeBand[{idx}] lo={blo} med={bmed} hi={bhi}",
-                            )
+                        elif bx is not None and blo is not None and bmed is not None and bhi is not None:
+                            if not (blo <= bmed <= bhi):
+                                summary.add(
+                                    "unordered_envelope",
+                                    f"{tag}: ObsEnvelopeBand[{idx}] lo={blo} med={bmed} hi={bhi}",
+                                )
 
         if pt_count_for_survey == 0:
             summary.add("empty_survey_points", f"{tag}: zero observational data points extracted")

@@ -482,11 +482,11 @@ def audit_repository(repo_root: Path) -> AuditReport:
     all_violations: List[Violation] = []
 
     for modal_path in modal_paths:
-        if not modal_path.is_file():
-            continue
         rel_path = modal_path.relative_to(resolved_root).as_posix()
         if not _is_within_root(modal_path, resolved_root):
             raise ValueError(f"Modal file escapes repository root: {rel_path}")
+        if not modal_path.is_file():
+            continue
         try:
             raw_source = modal_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
