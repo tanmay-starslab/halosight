@@ -1566,7 +1566,7 @@ fn has_1e10_before_msun(lower: &str) -> bool {
     let Some(msun_pos) = lower.find("msun") else {
         return false;
     };
-    let prefix = lower[..msun_pos].trim_end_matches(|c: char| matches!(c, ' ' | '_' | '*' | '(' | '['));
+    let prefix = lower[..msun_pos].trim_end_matches([' ', '_', '*', '(', '[']);
     for marker in ["1e10", "10^10"] {
         if let Some(rest) = prefix.strip_suffix(marker) {
             if rest.is_empty() || !rest.ends_with(|c: char| c.is_ascii_alphanumeric()) {
@@ -2033,31 +2033,104 @@ fn parse_exact_row_id(raw: &str) -> Option<i64> {
     if let Ok(iv) = raw.parse::<i64>() {
         return Some(iv);
     }
-    // Parse exact fixed-point integers with trailing `.0+` directly so 64-bit IDs above 2^53
-    // (e.g. "9007199254740993.0") never round silently via f64 into a neighboring ID.
-    if let Some((int_part, frac_part)) = raw.split_once('.') {
-        if !int_part.is_empty()
-            && !frac_part.is_empty()
-            && frac_part.bytes().all(|b| b == b'0')
-        {
-            if let Ok(iv) = int_part.parse::<i64>() {
-                return Some(iv);
+
+    // Strictly parse decimal/scientific notation without float rounding so fractional,
+    // empty-integer (`+.0`/`-.0`), and underflowing (`1e-400`) strings never alias to integers.
+    let (neg, unsigned) = if let Some(rest) = raw.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, raw)
+    };
+
+    let (mantissa, exp, has_exponent) = match unsigned.split_once(['e', 'E']) {
+        Some((m, e_str)) => {
+            let (exp_neg, exp_digits) = if let Some(r) = e_str.strip_prefix('-') {
+                (true, r)
+            } else if let Some(r) = e_str.strip_prefix('+') {
+                (false, r)
+            } else {
+                (false, e_str)
+            };
+            if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
+            let abs_exp = exp_digits.parse::<i32>().ok()?;
+            let signed_exp = if exp_neg { -abs_exp } else { abs_exp };
+            // Reject extreme/underflowing exponents such as `1e-400`.
+            if !(-308..=308).contains(&signed_exp) {
+                return None;
+            }
+            (m, signed_exp, true)
+        }
+        None => (unsigned, 0_i32, false),
+    };
+
+    let (int_digits, frac_digits) = match mantissa.split_once('.') {
+        Some((int_part, frac_part)) => {
+            if int_part.is_empty() || frac_part.is_empty() {
+                return None;
+            }
+            (int_part, frac_part)
+        }
+        None => {
+            if mantissa.is_empty() {
+                return None;
+            }
+            (mantissa, "")
+        }
+    };
+
+    if !int_digits.bytes().all(|b| b.is_ascii_digit())
+        || !frac_digits.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+
+    let split_pos = (int_digits.len() as i64) + (exp as i64);
+    let total_digits = int_digits.len() + frac_digits.len();
+    let digit_at = |idx: usize| -> u8 {
+        if idx < int_digits.len() {
+            int_digits.as_bytes()[idx] - b'0'
+        } else {
+            frac_digits.as_bytes()[idx - int_digits.len()] - b'0'
+        }
+    };
+
+    let int_len = if split_pos <= 0 {
+        if (0..total_digits).any(|idx| digit_at(idx) != 0) {
+            return None;
+        }
+        0usize
+    } else {
+        let split = split_pos as usize;
+        if split < total_digits && (split..total_digits).any(|idx| digit_at(idx) != 0) {
+            return None;
+        }
+        split
+    };
+
+    // Accumulate as negative i64 so i64::MIN (-9223372036854775808) is handled without overflow.
+    let mut acc: i64 = 0;
+    let present_int = int_len.min(total_digits);
+    for idx in 0..present_int {
+        acc = acc.checked_mul(10)?.checked_sub(digit_at(idx) as i64)?;
+    }
+    if int_len > present_int && acc != 0 {
+        for _ in present_int..int_len {
+            acc = acc.checked_mul(10)?;
         }
     }
-    // Only accept scientific-notation/other integral floats strictly within (-2^53, 2^53),
-    // where IEEE-754 f64 represents every integer uniquely.
-    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
-    let fv = raw.parse::<f64>().ok()?;
-    if fv.is_finite()
-        && fv.fract() == 0.0
-        && fv > -MAX_EXACT_F64_INT
-        && fv < MAX_EXACT_F64_INT
-    {
-        Some(fv as i64)
-    } else {
-        None
+
+    let val = if neg { acc } else { acc.checked_neg()? };
+    // Scientific notation is only trusted strictly within (-2^53, 2^53), where f64 integers
+    // are uniquely representable (rejecting imprecise float exports like `1e17` or `9007199254740993.0e0`).
+    const MAX_EXACT_F64_ABS: u64 = 1_u64 << 53;
+    if has_exponent && val.unsigned_abs() >= MAX_EXACT_F64_ABS {
+        return None;
     }
+    Some(val)
 }
 
 fn compute_finite_stats(values: &[f64]) -> (Option<f64>, Option<f64>, usize) {
@@ -3492,12 +3565,42 @@ mod tests {
 
     #[test]
     fn join_keys_reject_imprecise_or_non_finite_ids_and_handle_empty_disjoint_and_duplicates() {
-        // Non-finite, missing, and sentinel ID strings must return Err
-        for bad_id in ["NaN", "inf", "-inf", "Infinity", "", "null", "none", "NA", "--", "1.5", "1e17", "9007199254740993.0e0"] {
+        // Non-finite, missing, fractional, underflowing, and imprecise ID strings must return Err
+        for bad_id in [
+            "NaN",
+            "inf",
+            "-inf",
+            "Infinity",
+            "",
+            "null",
+            "none",
+            "NA",
+            "--",
+            "1.5",
+            "1e17",
+            "9007199254740993.0e0",
+            "9007199254740992.0e0",
+            "9007199254740991.4",
+            "9007199254740990.6",
+            "5000000000000000.4",
+            "1.0000000000000001",
+            "1e-400",
+            "0e-400",
+            "+.0",
+            "-.0",
+            ".0",
+            "1.",
+            "1.25e1",
+        ] {
             let csv = format!("SubfindID,val\n10,1.0\n{bad_id},2.0\n");
             let err = parse_csv_catalog_str("bad_id.csv", "bad_id.csv", &csv, ',');
             assert!(err.is_err(), "expected ID '{bad_id}' to be rejected");
         }
+
+        // Exact scientific-notation integers strictly within (-2^53, 2^53) parse cleanly
+        let sci_csv = "SubfindID,val\n1.25e2,1.0\n1200e-2,2.0\n-2.5e3,3.0\n9007199254740991.0e0,4.0\n";
+        let sci_tbl = parse_csv_catalog_str("sci.csv", "/sci.csv", sci_csv, ',').unwrap();
+        assert_eq!(sci_tbl.row_ids, vec![125, 12, -2500, 9_007_199_254_740_991]);
 
         // Exact `.0` fixed-point IDs > 2^53 must stay distinct (no silent f64 rounding collision)
         let hi_a = "SubfindID,val_a\n9007199254740992.0,1.0\n9007199254740993.0,2.0\n";
