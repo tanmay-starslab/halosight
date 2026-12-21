@@ -32,6 +32,7 @@ import os
 import struct
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import numpy as np
 
@@ -41,31 +42,121 @@ MSUN_G, PROTON_G, XH = 1.988409870698051e33, 1.67262192369e-24, 0.76
 VOLC = MSUN_G * XH / (PROTON_G * KPC_CM**3)  # kpc^3 per (Msun / (cm^-3))
 HGV = 3.0 / (4.0 * math.pi)
 MAXR = 24  # MAX_KERNEL_RADIUS_PIX
-SIZES = tuple(int(x) for x in os.environ.get("HV_SIZES", "512,2048,4096").split(","))
+
+
+def _parse_sizes(raw):
+    sizes = []
+    for part in raw.split(","):
+        val = int(part.strip())
+        if val <= 0:
+            raise ValueError(f"HV_SIZES entries must be positive integers, got {val!r}")
+        sizes.append(val)
+    if not sizes:
+        raise ValueError("HV_SIZES must contain at least one positive integer")
+    return tuple(sizes)
+
+
+SIZES = _parse_sizes(os.environ.get("HV_SIZES", "512,2048,4096"))
 FOVS = (400.0, 100.0, 20.0)  # full width in kpc
 FIELDS = (("nH", "column"), ("T", "weighted"), ("Z", "weighted"))
 VIEWS = ("face", "edge")
+
+
+def _require_safe_id(value, label="object_id"):
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or value in (".", "..")
+        or "\x00" in value
+        or "/" in value
+        or "\\" in value
+        or ".." in value
+    ):
+        raise ValueError(f"unsafe {label}: {value!r}")
+    return value
+
+
+def _safe_output_path(out_dir, filename):
+    _require_safe_id(filename, "output filename")
+    out_real = os.path.realpath(out_dir)
+    target = os.path.join(out_real, filename)
+    target_real = os.path.realpath(target)
+    if os.path.commonpath([out_real, target_real]) != out_real:
+        raise ValueError(f"output path escapes directory {out_dir!r}: {filename!r}")
+    return target
+
+
+def _write_json(path, payload):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
+
+
+def _read_proc_mem(pid, dest):
+    if pid is None or isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith(("VmHWM", "VmRSS")):
+                    parts = ln.split()
+                    if len(parts) >= 2:
+                        dest[parts[0].rstrip(":")] = int(parts[1]) * 1024
+    except (OSError, ValueError):
+        pass
+
+
+def _validate_http_url(url, allowed_schemes=("http", "https"), allowed_hosts=None):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in allowed_schemes or not parsed.netloc:
+        raise ValueError(f"unsupported URL {url!r}")
+    if allowed_hosts is not None and parsed.netloc not in allowed_hosts:
+        raise ValueError(f"disallowed host in URL {url!r}")
+    return url
+
+
+def _require_positive_box(half, n):
+    if isinstance(half, (bool, np.bool_)) or not isinstance(half, (int, float, np.integer, np.floating)):
+        raise ValueError(f"half must be a finite positive number, got {half!r}")
+    hf = float(half)
+    if not math.isfinite(hf) or hf <= 0.0:
+        raise ValueError(f"half must be a finite positive number, got {half!r}")
+    if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or int(n) <= 0:
+        raise ValueError(f"n must be a positive integer, got {n!r}")
+    return hf, int(n)
+
+
+def _reject_json_constant(token):
+    raise ValueError(f"non-finite JSON constant {token!r} is not allowed")
+
 
 # ---------------------------------------------------------------- HTTP
 
 
 class Srv:
     def __init__(self, base):
-        self.base = base.rstrip("/")
+        if not isinstance(base, str) or not base.strip():
+            raise ValueError(f"server URL must be a non-empty string, got {base!r}")
+        cleaned = base.rstrip("/")
+        _validate_http_url(cleaned)
+        self.base = cleaned
 
     def call(self, method, path, body=None, binary=False, timeout=900):
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise ValueError(f"request path must start with '/': {path!r}")
+        url = _validate_http_url(self.base + path)
         h = {"content-type": "application/json"}
         if binary:
             h["accept"] = "application/x-cgs-bin"
         req = urllib.request.Request(
-            self.base + path, None if body is None else json.dumps(body).encode(), h, method=method
+            url, None if body is None else json.dumps(body).encode(), h, method=method
         )
         t0 = time.time()
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=timeout) as r:  # nosec B310
                 raw, st = r.read(), r.status
         except urllib.error.HTTPError as e:
-            raw, st = e.read(), e.code
+            with e:
+                raw, st = e.read(), e.code
         dt = time.time() - t0
         try:
             return st, (decode_bin(raw) if raw[:8] == b"CGSBIN01" else json.loads(raw)), dt
@@ -80,17 +171,25 @@ class Srv:
         if st == 409 and isinstance(r, dict) and r.get("code") == "use_jobs":
             path = "job"
             st, j, _ = self.call("POST", "/api/maps/jobs", body)
-            if st != 202:
+            if st != 202 or not isinstance(j, dict) or not j.get("id"):
                 return dict(
                     status=st,
                     err=j,
-                    code=j.get("code") if isinstance(j, dict) else None,
+                    code=j.get("code") if isinstance(j, dict) else "invalid_response",
                     wall_s=time.time() - t0,
                     path=path,
                 )
-            jid = j["id"]
+            jid = urllib.parse.quote(str(j["id"]), safe="")
+            g = {}
             while time.time() - t0 < timeout:
-                s2, g, _ = self.call("GET", f"/api/maps/jobs/{jid}?result=false")
+                s2, g_resp, _ = self.call("GET", f"/api/maps/jobs/{jid}?result=false")
+                if not isinstance(g_resp, dict):
+                    g = {"state": "failed", "error_status": s2, "error_code": "invalid_response", "raw": g_resp}
+                    break
+                g = g_resp
+                if s2 != 200:
+                    g = dict(g, state="failed", error_status=g.get("error_status", s2))
+                    break
                 if g.get("state") in ("done", "failed", "cancelled"):
                     break
                 time.sleep(poll)
@@ -104,19 +203,33 @@ class Srv:
                     stages=g.get("stages"),
                 )
             st, full, _ = self.call("GET", f"/api/maps/jobs/{jid}", binary=True)
-            r = full.get("result", {})
+            r = full.get("result", {}) if isinstance(full, dict) else {}
             stages = g.get("stages")
         else:
             stages = None
         wall = time.time() - t0
         if st != 200:
             return dict(status=st, err=r, code=r.get("code") if isinstance(r, dict) else None, wall_s=wall, path=path)
+        if not isinstance(r, dict) or "values" not in r or "height" not in r or "width" not in r:
+            return dict(status=st, err=r, code="invalid_response", wall_s=wall, path=path, stages=stages)
+        h_dim, w_dim = r["height"], r["width"]
+        if (
+            isinstance(h_dim, bool)
+            or isinstance(w_dim, bool)
+            or not isinstance(h_dim, int)
+            or not isinstance(w_dim, int)
+            or h_dim <= 0
+            or w_dim <= 0
+        ):
+            return dict(status=st, err=r, code="invalid_response", wall_s=wall, path=path, stages=stages)
         v = np.asarray(r["values"], dtype=np.float32) if not isinstance(r["values"], np.ndarray) else r["values"]
+        if v.size != h_dim * w_dim:
+            return dict(status=st, err=r, code="invalid_response", wall_s=wall, path=path, stages=stages)
         v = np.where(np.isnan(v), np.nan, v).astype(np.float32)
         return dict(
             status=200,
             map=r,
-            vals=v.reshape(r["height"], r["width"]),
+            vals=v.reshape(h_dim, w_dim),
             prov=r.get("provenance"),
             wall_s=wall,
             path=path,
@@ -126,12 +239,14 @@ class Srv:
 
 def decode_bin(raw):
     """CGSBIN01: header json with {"$cgsbin": [dtype, byte_offset, len]} placeholders into the data section."""
-    if len(raw) < 12 or raw[:8] != b"CGSBIN01":
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ValueError("CGSBIN01 payload must be bytes-like")
+    if len(raw) < 12 or bytes(raw[:8]) != b"CGSBIN01":
         raise ValueError("not a CGSBIN01 payload")
     hl = struct.unpack("<I", raw[8:12])[0]
     if 12 + hl > len(raw):
         raise ValueError("CGSBIN01 header overruns the payload")
-    hdr = json.loads(raw[12 : 12 + hl])
+    hdr = json.loads(bytes(raw[12 : 12 + hl]), parse_constant=_reject_json_constant)
     data = memoryview(raw)[(12 + hl + 7) // 8 * 8 :]
     widths = {"f32": ("<f4", 4), "f64": ("<f8", 8)}
 
@@ -163,6 +278,9 @@ class Bundle:
     """CGS1 gas bundle read straight from disk (format: snapshot.rs write_cgs1)."""
 
     def __init__(self, path):
+        raw_path = str(path)
+        if not raw_path or "\x00" in raw_path:
+            raise ValueError(f"invalid CGS1 path: {path!r}")
         self.path = path
         self.bytes = os.path.getsize(path)
         with open(path, "rb") as f:
@@ -171,7 +289,8 @@ class Bundle:
                 raise ValueError(f"truncated CGS1 header ({len(hdr)} < 72 B)")
             self.magic, self.ver, self.n = struct.unpack("<4sIQ", hdr[:16])
             self.flags = struct.unpack("<I", hdr[68:72])[0]
-            assert self.magic == b"CGS1", self.magic
+            if self.magic != b"CGS1":
+                raise ValueError(f"invalid CGS1 magic: {self.magic!r}")
             n = self.n
             skip = 0
             fl = self.flags
@@ -199,6 +318,8 @@ class Bundle:
                 raise ValueError("truncated CGS1 star count")
             nstar = struct.unpack("<Q", nstar_raw)[0]
         self.xhat, self.yhat, self.lhat = (np.array(fr[i : i + 3]) for i in (0, 3, 6))
+        if not all(np.all(np.isfinite(vec)) for vec in (self.xhat, self.yhat, self.lhat)):
+            raise ValueError("non-finite CGS1 frame basis vectors")
         self.nstar = nstar
         c = cols.astype(np.float64)
         self.x, self.y, self.z, self.vx, self.vy, self.vz, self.nh, self.T, self.Z, self.hsml, self.m, self.xhi = c
@@ -227,15 +348,26 @@ class Bundle:
 
 
 def find_bundle(cache, oid):
-    g = glob.glob(os.path.join(cache, "hf", "**", oid, "gas.cgs1"), recursive=True)
+    _require_safe_id(oid, "object_id")
+    if not cache or not isinstance(cache, (str, os.PathLike)) or "\x00" in str(cache):
+        return None
+    cache_real = os.path.realpath(cache)
+    if not os.path.isdir(cache_real):
+        return None
+    escaped_oid = glob.escape(oid)
+    g = glob.glob(os.path.join(cache_real, "hf", "**", escaped_oid, "gas.cgs1"), recursive=True)
     if not g and oid in (
         "488530",
         "cgm-488530",
     ):  # pilot repo keeps it at <repo>/resolve/main/gas.cgs1, no object directory
         g = glob.glob(
-            os.path.join(cache, "hf", "**", "tng50-sub488530-viz", "resolve", "main", "gas.cgs1"), recursive=True
+            os.path.join(cache_real, "hf", "**", "tng50-sub488530-viz", "resolve", "main", "gas.cgs1"),
+            recursive=True,
         )
-    return g[0] if g else None
+    safe = sorted(
+        cand for cand in g if os.path.commonpath([cache_real, os.path.realpath(cand)]) == cache_real
+    )
+    return safe[0] if safe else None
 
 
 # ---------------------------------------------------------------- reference quantities
@@ -244,18 +376,21 @@ def find_bundle(cache, oid):
 def ref_mass_bounds(B, view, half, n):
     """Gas mass [Msun] (X_H=0.76 bookkeeping used by the kernels) the map must hold: cells wholly inside the
     view box (lower) and every cell whose support reaches it (upper). Support is the one the deposit uses."""
+    half, n = _require_positive_box(half, n)
     pix = 2 * half / n
     u, v, _ = B.uvw(view)
     r = np.clip(B.h, 1.35 * pix, MAXR * pix)
     inside = (np.abs(u) + r <= half) & (np.abs(v) + r <= half)
     reach = (np.abs(u) - r < half) & (np.abs(v) - r < half)
-    B.m * 1.0
-    w = np.where(B.ok, B.m, B.nh * B.vol / VOLC)  # m_i for valid cells, nh V / VOLC otherwise
+    fallback_ok = np.isfinite(B.nh) & np.isfinite(B.vol) & (B.nh > 0) & (B.vol > 0)
+    fallback = np.where(fallback_ok, B.nh * B.vol / VOLC, 0.0)
+    w = np.where(B.ok, B.m, fallback)  # m_i for valid cells, nh V / VOLC otherwise
     return float(w[inside].sum()), float(w[reach].sum())
 
 
 def capped_mass_frac(B, view, half, n):
     """Mass fraction in cells whose kernel support exceeds the deposit's 24-pixel cap (their footprint is truncated)."""
+    half, n = _require_positive_box(half, n)
     pix = 2 * half / n
     u, v, _ = B.uvw(view)
     inview = (np.abs(u) - B.h < half) & (np.abs(v) - B.h < half)
@@ -265,29 +400,42 @@ def capped_mass_frac(B, view, half, n):
 
 
 def map_mass(vals, half, n):
+    half, n = _require_positive_box(half, n)
     pix = 2 * half / n
-    lin = np.where(np.isfinite(vals), 10.0 ** vals.astype(np.float64), 0.0)
+    arr = np.asarray(vals, dtype=np.float64)
+    lin = np.where(np.isfinite(arr), 10.0 ** arr, 0.0)
     return float(lin.sum() * pix * pix / KPC_TO_CM / VOLC)
 
 
 def ref_prov(B, view, half, n, depth=None):
-    2 * half / n
+    half, n = _require_positive_box(half, n)
+    if depth is not None:
+        if isinstance(depth, (bool, np.bool_)) or not isinstance(depth, (int, float, np.integer, np.floating)):
+            raise ValueError(f"depth must be a finite positive number or None, got {depth!r}")
+        depth = float(depth)
+        if not math.isfinite(depth) or depth <= 0.0:
+            raise ValueError(f"depth must be a finite positive number or None, got {depth!r}")
     u, v, w = B.uvw(view)
     h = B.h
     keep = (np.abs(u) + h >= -half) & (np.abs(u) - h <= half) & (np.abs(v) - h <= half) & (np.abs(v) + h >= -half)
-    if depth:
+    if depth is not None:
         keep &= np.abs(w) - h <= depth / 2
     hs = np.sort(h[keep])
     k = len(hs)
     if k == 0:
         return k, None
+
     def at(p):
         return hs[int(math.floor(p / 100 * (k - 1) + 0.5))]  # Rust f64::round: half away from zero
+
     return k, [at(10), at(50), at(90)]
 
 
 def m4_projected_table(nb=512):
     """Projected (line-of-sight integrated) M4 cubic spline, normalised to 1 at the centre, 512 bins."""
+    if isinstance(nb, (bool, np.bool_)) or not isinstance(nb, (int, np.integer)) or int(nb) < 1:
+        raise ValueError(f"nb must be a positive integer, got {nb!r}")
+    nb = int(nb)
 
     def W(q):
         return np.where(q < 0.5, 1 - 6 * q * q + 6 * q**3, np.where(q < 1, 2 * (1 - q) ** 3, 0.0))
@@ -311,20 +459,38 @@ def kern(q):
     global _TAB
     if _TAB is None:
         _TAB = m4_projected_table()
-    q = np.abs(q)
-    u = np.minimum(q * 512, 511.9999999)
+    q_arr = np.abs(np.asarray(q, dtype=np.float64))
+    q_safe = np.where(np.isfinite(q_arr), q_arr, 1.0)
+    u = np.minimum(q_safe * 512, 511.9999999)
     i = u.astype(int)
     t = u - i
     out = _TAB[i] + t * (_TAB[i + 1] - _TAB[i])
-    return np.where(q < 1.0, np.where(q == 0, 1.0, out), 0.0)
+    res = np.where(q_arr < 1.0, np.where(q_arr == 0.0, 1.0, out), 0.0)
+    return np.where(np.isnan(q_arr), np.nan, res)
 
 
 def brute_fast(B, view, half, n, fields, shift=(0, 0)):
     """Independent numpy Fast deposition for views with a modest number of cells. Returns {field: log10 map}.
     nH column in cm^-2 and mass-weighted T, Z; follows the documented rules (support floor 1.35 px, cap 24 px,
     pixel-centre sampling, renormalise by the full stencil weight)."""
+    half, n = _require_positive_box(half, n)
+    if (
+        not isinstance(shift, (tuple, list, np.ndarray))
+        or len(shift) != 2
+        or any(
+            isinstance(x, (bool, np.bool_))
+            or not isinstance(x, (int, float, np.integer, np.floating))
+            or not math.isfinite(float(x))
+            for x in shift
+        )
+    ):
+        raise ValueError(f"shift must be a 2-element sequence of finite numbers, got {shift!r}")
+    field_list = list(fields)
+    unknown = [f for f in field_list if f not in ("nH", "T", "Z")]
+    if unknown:
+        raise ValueError(f"unsupported field(s): {unknown!r}")
     pix = 2 * half / n
-    u, v, _ = B.uvw(view, (shift[0], shift[1], 0))
+    u, v, _ = B.uvw(view, (float(shift[0]), float(shift[1]), 0.0))
     r = np.clip(B.h, 1.35 * pix, MAXR * pix)
     sel = (u + r >= -half) & (u - r <= half) & (v + r >= -half) & (v - r <= half) & B.ok
     u, v, r = u[sel], v[sel], r[sel]
@@ -355,7 +521,7 @@ def brute_fast(B, view, half, n, fields, shift=(0, 0)):
             for key, a in num.items():
                 acc[key] += np.bincount(idx, weights=(a * k)[ok], minlength=n * n)
     out = {}
-    for f in fields:
+    for f in field_list:
         if f == "nH":
             lin = acc["nH"] * KPC_TO_CM
         else:
@@ -367,13 +533,27 @@ def brute_fast(B, view, half, n, fields, shift=(0, 0)):
 
 def blockmean(a, f):
     """Linear block mean of a log map by integer factor, ignoring NaN as zero emission (column)"""
-    n = a.shape[0] // f
-    lin = np.where(np.isfinite(a), 10.0 ** a.astype(np.float64), 0.0)
+    if isinstance(f, (bool, np.bool_)) or not isinstance(f, (int, np.integer)) or int(f) <= 0:
+        raise ValueError(f"blockmean factor must be a positive integer, got {f!r}")
+    f = int(f)
+    arr = np.asarray(a, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] != arr.shape[1] or arr.shape[0] == 0 or arr.shape[0] % f != 0:
+        raise ValueError(f"blockmean requires a non-empty square 2D array divisible by {f}, got shape {arr.shape}")
+    n = arr.shape[0] // f
+    lin = np.where(np.isfinite(arr), 10.0 ** arr, 0.0)
     return lin.reshape(n, f, n, f).mean(axis=(1, 3))
 
 
 def dex_stats(a, b, mask):
-    d = np.abs(a - b)[mask & np.isfinite(a) & np.isfinite(b)]
+    a_arr = np.asarray(a, dtype=np.float64)
+    b_arr = np.asarray(b, dtype=np.float64)
+    m_arr = np.asarray(mask, dtype=bool)
+    if not (a_arr.shape == b_arr.shape == m_arr.shape):
+        raise ValueError(
+            f"dex_stats shape mismatch: a={a_arr.shape}, b={b_arr.shape}, mask={m_arr.shape}"
+        )
+    valid = m_arr & np.isfinite(a_arr) & np.isfinite(b_arr)
+    d = np.abs(a_arr[valid] - b_arr[valid])
     if d.size == 0:
         return dict(n=0)
     return dict(
@@ -426,14 +606,18 @@ def cmd_run(a):
     )
     if first["status"] != 200:
         res["fatal"] = "cold render failed"
-        json.dump(res, open(os.path.join(a.out, f"{oid}.run.json"), "w"), indent=1, default=str)
+        _write_json(_safe_output_path(a.out, f"{oid}.run.json"), res)
         return
     path = find_bundle(a.cache, oid)
+    if path is None:
+        raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
     B = Bundle(path)
+    with open(path, "rb") as fh:
+        bundle_sha = hashlib.sha256(fh.read()).hexdigest()
     res["bundle"] = dict(
         bytes=B.bytes,
         n=int(B.n),
-        sha256=hashlib.sha256(open(path, "rb").read()).hexdigest(),
+        sha256=bundle_sha,
         nstar=int(B.nstar),
         flags=int(B.flags),
         n_invalid_cells=int((~B.ok).sum()),
@@ -620,19 +804,8 @@ def cmd_run(a):
         str(s): sum(1 for m in res["maps"] if m["status"] == s) for s in sorted({m["status"] for m in res["maps"]})
     }
     res["timings"]["total_s"] = time.time() - t0
-    if a.pid:
-        try:
-            for ln in open(f"/proc/{a.pid}/status"):
-                if ln.startswith(("VmHWM", "VmRSS")):
-                    res["timings"][ln.split(":")[0]] = int(ln.split()[1]) * 1024
-        except OSError:
-            pass
-    json.dump(
-        res,
-        open(os.path.join(a.out, f"{oid}.run.json"), "w"),
-        indent=1,
-        default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o),
-    )
+    _read_proc_mem(a.pid, res["timings"])
+    _write_json(_safe_output_path(a.out, f"{oid}.run.json"), res)
     bad = [c for c in chk if not c["ok"]]
     print(f"{oid}: {len(res['maps'])} maps, {len(chk)} checks, {len(bad)} failed, {res['timings']['total_s']:.0f}s")
     for c in bad[:8]:
@@ -655,9 +828,12 @@ def cmd_extra(a):
     r0 = S.map(body(oid, "face", "nH", "column", 64, 400.0))
     if r0["status"] != 200:
         res["fatal"] = str(r0.get("err"))
-        json.dump(res, open(os.path.join(a.out, f"{oid}.extra.json"), "w"), indent=1, default=str)
+        _write_json(_safe_output_path(a.out, f"{oid}.extra.json"), res)
         return
-    B = Bundle(find_bundle(a.cache, oid))
+    bpath = find_bundle(a.cache, oid)
+    if bpath is None:
+        raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
+    B = Bundle(bpath)
     # zoom. (a) same pixel grid: 100 kpc at 2500 px and 20 kpc at 500 px both have 0.04 kpc pixels, so the 20 kpc map must
     # equal the central 500 x 500 crop of the 100 kpc map. (b) different pixels: 20 kpc at 4000 px block-averaged by 8
     # (0.039 kpc) against the same crop resampled by area overlap (conservative), the case a user sees when zooming.
@@ -900,12 +1076,7 @@ def cmd_extra(a):
                 identity_rms=[r_[1] for r_ in rows if r_[0] == (0, 0, 0)][0],
                 n=int(good.sum()),
             )
-    json.dump(
-        res,
-        open(os.path.join(a.out, f"{oid}.extra.json"), "w"),
-        indent=1,
-        default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o),
-    )
+    _write_json(_safe_output_path(a.out, f"{oid}.extra.json"), res)
     bad = [c for c in res["checks"] if not c["ok"]]
     print(f"{oid}: extra {len(res['checks'])} checks, {len(bad)} failed")
     for c in bad[:8]:
@@ -916,11 +1087,15 @@ def cmd_prov(a):
     """Recompute only the provenance checks of an existing run.json against the bundle (after a harness fix)."""
     S = Srv(a.server)
     oid = a.object
-    f = os.path.join(a.out, f"{oid}.run.json")
-    res = json.load(open(f))
+    f = _safe_output_path(a.out, f"{oid}.run.json")
+    with open(f, encoding="utf-8") as fh:
+        res = json.load(fh)
     r0 = S.map(body(oid, "face", "nH", "column", 64, 400.0))
     print(oid, "warm status", r0["status"], r0.get("code"))
-    B = Bundle(find_bundle(a.cache, oid))
+    bpath = find_bundle(a.cache, oid)
+    if bpath is None:
+        raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
+    B = Bundle(bpath)
     res["checks"] = [c for c in res["checks"] if c["name"] != "provenance"]
     bad = 0
     for m in res["maps"]:
@@ -954,7 +1129,7 @@ def cmd_prov(a):
                 ok_parts=[okc, oks, okp, okf, okt],
             )
         )
-    json.dump(res, open(f, "w"), indent=1, default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
+    _write_json(f, res)
     print(oid, "provenance recheck, failed:", bad)
 
 
@@ -965,7 +1140,10 @@ def cmd_cap(a):
     oid = a.object
     res = dict(object_id=oid, rows=[])
     S.map(body(oid, "face", "nH", "column", 64, 400.0))
-    B = Bundle(find_bundle(a.cache, oid))
+    bpath = find_bundle(a.cache, oid)
+    if bpath is None:
+        raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
+    B = Bundle(bpath)
     try:
         from temet.util.sphMap import sphMap
     except Exception:
@@ -1031,7 +1209,12 @@ def cmd_cap(a):
                 ],
                 flush=True,
             )
-    json.dump(res, open(os.path.join(a.out, f"{oid}.cap.json"), "w"), indent=1, default=str)
+    _write_json(_safe_output_path(a.out, f"{oid}.cap.json"), res)
+
+
+def _check(cond, msg=""):
+    if not cond:
+        raise AssertionError(msg)
 
 
 def cmd_selftest(a):
@@ -1040,7 +1223,7 @@ def cmd_selftest(a):
 
     # 1 the projected kernel table: unit centre, zero at the edge, monotone, integrates to the analytic 2D normalisation
     k = kern(np.linspace(0, 1, 513))
-    assert k[0] == 1.0 and k[-1] == 0.0 and (np.diff(k) <= 1e-12).all()
+    _check(k[0] == 1.0 and k[-1] == 0.0 and (np.diff(k) <= 1e-12).all(), "kernel monotonicity failed")
 
     # 2 brute_fast on one isolated cell conserves its column mass and is symmetric
     class One(Bundle):
@@ -1062,45 +1245,51 @@ def cmd_selftest(a):
     out = brute_fast(o, "face", half, n, ["nH", "T", "Z"])
     lin = 10.0 ** out["nH"]
     tot = np.nansum(lin) * pix * pix / KPC_TO_CM
-    assert abs(tot / (o.nh[0] * o.vol[0]) - 1) < 1e-9, tot  # column mass = nH V
-    assert np.allclose(np.nanmax(np.abs(out["T"] - 5.0)), 0, atol=1e-9) and np.allclose(
-        np.nanmax(np.abs(out["Z"] - math.log10(0.3))), 0, atol=1e-9
+    _check(abs(tot / (o.nh[0] * o.vol[0]) - 1) < 1e-9, str(tot))  # column mass = nH V
+    _check(
+        np.allclose(np.nanmax(np.abs(out["T"] - 5.0)), 0, atol=1e-9)
+        and np.allclose(np.nanmax(np.abs(out["Z"] - math.log10(0.3))), 0, atol=1e-9),
+        "weighted T/Z mismatch",
     )
-    assert np.allclose(out["nH"], out["nH"][::-1, ::-1], equal_nan=True)  # point symmetric about the centre
+    _check(np.allclose(out["nH"], out["nH"][::-1, ::-1], equal_nan=True), "asymmetric nH kernel")
     # 3 mass bounds bracket the truth for a cell inside / straddling the edge
     lo, hi = ref_mass_bounds(o, "face", half, n)
-    assert lo == hi == o.m[0]
+    _check(lo == hi == o.m[0], "inside mass bounds mismatch")
     o.pos[0] = [half - 0.5, 0, 0]
     lo, hi = ref_mass_bounds(o, "face", half, n)
-    assert lo == 0 and hi == o.m[0]
+    _check(lo == 0 and hi == o.m[0], "straddling mass bounds mismatch")
     # 4 blockmean and the cgsbin decoder
     a_ = np.log10(np.arange(1, 17, dtype=np.float32).reshape(4, 4))
-    assert abs(blockmean(a_, 2)[0, 0] - np.mean([1, 2, 5, 6])) < 1e-6
+    _check(abs(blockmean(a_, 2)[0, 0] - np.mean([1, 2, 5, 6])) < 1e-6, "blockmean mismatch")
     hdr = json.dumps({"width": 4, "values": {"$cgsbin": ["f32", 0, 4]}}).encode()
     hdr += b" " * ((-(12 + len(hdr))) % 8)
     raw = b"CGSBIN01" + struct.pack("<I", len(hdr)) + hdr + np.array([1, 2, 3, np.nan], "<f4").tobytes()
     d = decode_bin(raw)
-    assert d["width"] == 4 and d["values"][2] == 3.0 and np.isnan(d["values"][3])
+    _check(d["width"] == 4 and d["values"][2] == 3.0 and np.isnan(d["values"][3]), "decode_bin mismatch")
     # 5 CGS1 reader on a file we write ourselves (header, 12 columns, element block, frame trailer)
     n_ = 5
     cols = np.arange(12 * n_, dtype="<f4").reshape(12, n_) + 1
     cols[10] = 1.0
     cols[6] = 1.0
     flags = (1 << 6) | (1 << 7)
-    with tempfile.NamedTemporaryFile(suffix=".cgs1", delete=False) as f:
-        f.write(
-            struct.pack("<4sIQ", b"CGS1", 4, n_)
-            + struct.pack("<6d", 0, 0, 0, 0, 0, 100.0)
-            + struct.pack("<II", 0, flags)
-        )
-        f.write(cols.tobytes())
-        f.write(np.zeros((8, n_), "<f4").tobytes())
-        f.write(struct.pack("<9d", 1, 0, 0, 0, 1, 0, 0, 0, 1))
-        f.write(struct.pack("<Q", 0))
-    f.close()
-    b = Bundle(f.name)
-    os.unlink(f.name)
-    assert b.n == n_ and np.allclose(b.x, cols[0]) and np.allclose(b.xhat, [1, 0, 0]) and b.nstar == 0
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".cgs1", delete=False) as f:
+            tmp_name = f.name
+            f.write(
+                struct.pack("<4sIQ", b"CGS1", 4, n_)
+                + struct.pack("<6d", 0, 0, 0, 0, 0, 100.0)
+                + struct.pack("<II", 0, flags)
+            )
+            f.write(cols.tobytes())
+            f.write(np.zeros((8, n_), "<f4").tobytes())
+            f.write(struct.pack("<9d", 1, 0, 0, 0, 1, 0, 0, 0, 1))
+            f.write(struct.pack("<Q", 0))
+        b = Bundle(tmp_name)
+    finally:
+        if tmp_name and os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+    _check(b.n == n_ and np.allclose(b.x, cols[0]) and np.allclose(b.xhat, [1, 0, 0]) and b.nstar == 0, "CGS1 mismatch")
     print("selftest ok")
 
 
@@ -1110,7 +1299,10 @@ def cmd_convx(a):
     oid = a.object
     res = dict(object_id=oid, rows=[])
     S.map(body(oid, "face", "nH", "column", 64, 400.0))
-    B = Bundle(find_bundle(a.cache, oid))
+    bpath = find_bundle(a.cache, oid)
+    if bpath is None:
+        raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
+    B = Bundle(bpath)
     for fov in (100.0, 40.0):
         for dep in ("fast", "exact_cubic"):
             lo = S.map(body(oid, "face", "nH", "column", 512, fov, deposition=dep))
@@ -1136,7 +1328,7 @@ def cmd_convx(a):
             print(
                 oid, json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in row.items()}), flush=True
             )
-    json.dump(res, open(os.path.join(a.out, f"{oid}.convx.json"), "w"), indent=1, default=str)
+    _write_json(_safe_output_path(a.out, f"{oid}.convx.json"), res)
 
 
 def _decode_nh_cube(repo, oid, level):
@@ -1144,16 +1336,31 @@ def _decode_nh_cube(repo, oid, level):
     import io
     from PIL import Image
 
+    _require_safe_id(repo, "repo")
+    _require_safe_id(oid, "object_id")
     base = f"https://huggingface.co/datasets/tanmay-starslab/{repo}/resolve/main/{oid}/viz/"
-    man = json.loads(urllib.request.urlopen(base + "manifest_v2.json", timeout=60).read())
+    man_url = _validate_http_url(
+        base + "manifest_v2.json", allowed_schemes=("https",), allowed_hosts=("huggingface.co",)
+    )
+    with urllib.request.urlopen(man_url, timeout=60) as resp:  # nosec B310
+        man = json.loads(resp.read())
     lv = man["levels"][level]
     n = lv["n"]
+    if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
+        raise ValueError(f"invalid cube dimension n={n!r}")
     spec = man["gas"]["fields"]["nH"]["cubes"][level]
+    paths = spec["webp"]["paths"]
+    if not isinstance(paths, list) or not paths:
+        raise ValueError("cube manifest has empty webp paths")
     q = np.zeros((n, n, n), np.uint8)
-    for pi, path in enumerate(spec["webp"]["paths"]):
-        im = np.asarray(
-            Image.open(io.BytesIO(urllib.request.urlopen(base + path, timeout=120).read())).convert("RGBA")
-        )[..., 0]
+    for pi, path in enumerate(paths):
+        if not isinstance(path, str) or not path or "\x00" in path or path.startswith("/") or "\\" in path:
+            raise ValueError(f"unsafe cube webp path: {path!r}")
+        if ".." in path.split("/"):
+            raise ValueError(f"cube webp path escapes base URL: {path!r}")
+        img_url = _validate_http_url(base + path, allowed_schemes=("https",), allowed_hosts=("huggingface.co",))
+        with urllib.request.urlopen(img_url, timeout=120) as resp:  # nosec B310
+            im = np.asarray(Image.open(io.BytesIO(resp.read())).convert("RGBA"))[..., 0]
         for s_ in range(64):
             k = 64 * pi + s_
             if k >= n:
@@ -1172,7 +1379,8 @@ def cmd_cubes(a):
 
     S = Srv(a.server)
     oid = a.object
-    cat = {r["oid"]: r for r in json.load(open(a.catalog))}
+    with open(a.catalog, encoding="utf-8") as fh:
+        cat = {r["oid"]: r for r in json.load(fh)}
     S.map(body(oid, "face", "nH", "column", 64, 400.0))
     res = dict(object_id=oid, checks=[])
     for level in ("L1", "L2"):
@@ -1219,7 +1427,7 @@ def cmd_cubes(a):
                     n=int(good.sum()),
                 )
             )
-    json.dump(res, open(os.path.join(a.out, f"{oid}.cubes.json"), "w"), indent=1, default=str)
+    _write_json(_safe_output_path(a.out, f"{oid}.cubes.json"), res)
     for c in res["checks"]:
         print(oid, json.dumps({k: (round(v, 4) if isinstance(v, float) else v) for k, v in c.items()}))
 
@@ -1255,7 +1463,7 @@ def cmd_holes(a):
                 row[f"{tag}_support_capped_cells"] = prov.get("support_capped_cells", m["map"].get("support_capped_cells"))
                 row[f"{tag}_coarse_cells"] = m["map"].get("coarse_cells")
         res["rows"].append(row)
-    json.dump(res, open(os.path.join(a.out, f"{oid}.holes.json"), "w"), indent=1, default=str)
+    _write_json(_safe_output_path(a.out, f"{oid}.holes.json"), res)
     print(
         oid,
         [
@@ -1289,7 +1497,11 @@ def cmd_cmp(a):
             out.append(dict(key=(view, f, n, fov), ok=False, status=(ra["status"], rb["status"])))
             continue
         eq = bool(np.array_equal(ra["vals"], rb["vals"], equal_nan=True))
-        d = np.nanmax(np.abs(ra["vals"] - rb["vals"])) if not eq else 0.0
+        if eq:
+            d = 0.0
+        else:
+            diff = np.abs(ra["vals"] - rb["vals"])
+            d = float(np.nanmax(diff)) if np.any(~np.isnan(diff)) else float("nan")
         out.append(
             dict(
                 key=(view, f, n, fov),
@@ -1299,11 +1511,9 @@ def cmd_cmp(a):
                 wall=(ra["wall_s"], rb["wall_s"]),
             )
         )
-    json.dump(
+    _write_json(
+        _safe_output_path(a.out, f"{a.object}.threads.json"),
         dict(object_id=a.object, checks=out, server=a.server, server2=a.server2),
-        open(os.path.join(a.out, f"{a.object}.threads.json"), "w"),
-        indent=1,
-        default=str,
     )
     print(a.object, [(o["key"], o["ok"]) for o in out])
 
@@ -1357,8 +1567,27 @@ def cmd_conc(a):
                     retries=0,
                     render_ms=None,
                 )
-            while True:
-                s2, g, _ = S.call("GET", f"/api/maps/jobs/{j['id']}?result=false")
+            jid = urllib.parse.quote(str(j["id"]), safe="") if isinstance(j, dict) and j.get("id") else None
+            if jid is None:
+                return dict(
+                    client=k,
+                    oid=oid,
+                    status=st,
+                    code="invalid_response",
+                    wall_s=time.time() - t,
+                    retries=0,
+                    render_ms=None,
+                )
+            g = {}
+            while time.time() - t < 1800:
+                s2, g_resp, _ = S.call("GET", f"/api/maps/jobs/{jid}?result=false")
+                if not isinstance(g_resp, dict):
+                    g = {"state": "failed", "error_status": s2, "error_code": "invalid_response"}
+                    break
+                g = g_resp
+                if s2 != 200:
+                    g = dict(g, state="failed", error_status=g.get("error_status", s2))
+                    break
                 if g.get("state") in ("done", "failed", "cancelled"):
                     break
                 time.sleep(0.2)
@@ -1412,11 +1641,8 @@ def cmd_conc(a):
         with cf.ThreadPoolExecutor(a.clients) as ex:
             res["stampede"] = list(ex.map(cold, range(a.clients)))
         res["stampede_wall_s"] = time.time() - t
-    if a.pid:
-        for ln in open(f"/proc/{a.pid}/status"):
-            if ln.startswith(("VmHWM", "VmRSS")):
-                res[ln.split(":")[0]] = int(ln.split()[1]) * 1024
-    json.dump(res, open(os.path.join(a.out, "concurrency.json"), "w"), indent=1, default=str)
+    _read_proc_mem(a.pid, res)
+    _write_json(_safe_output_path(a.out, "concurrency.json"), res)
     ok = sum(1 for p in par if p["status"] == 200)
     print(
         f"concurrency: {ok}/{len(par)} ok, wall {res['parallel_wall_s']:.1f}s, serial first {res['serial'][0]['wall_s']:.1f}s"
@@ -1433,7 +1659,10 @@ def cmd_temet(a):
     oid = a.object
     S.map(body(oid, "face", "nH", "column", 64, 400.0))
     res = dict(object_id=oid, rows=[])
-    B = Bundle(find_bundle(a.cache, oid))
+    bpath = find_bundle(a.cache, oid)
+    if bpath is None:
+        raise FileNotFoundError(f"bundle not found for object {oid!r} under {a.cache!r}")
+    B = Bundle(bpath)
     for view in VIEWS:
         for fov in (a.fov,):
             half = fov / 2
@@ -1501,7 +1730,7 @@ def cmd_temet(a):
                     row = dict(view=view, field=fld, **dex_stats(r["vals"], t, mask))
                 row.update(fov=fov, n=n, cells=int(sel.sum()), cell_pix_med=float(np.median(h) / pix))
                 res["rows"].append(row)
-    json.dump(res, open(os.path.join(a.out, f"{oid}.temet.json"), "w"), indent=1, default=str)
+    _write_json(_safe_output_path(a.out, f"{oid}.temet.json"), res)
     for r in res["rows"]:
         print(oid, {k: (round(v, 5) if isinstance(v, float) else v) for k, v in r.items()})
 
@@ -1531,7 +1760,33 @@ def main():
         q.add_argument("--fov", type=float, default=40.0)
         q.add_argument("--catalog")
     a = p.parse_args()
+    if a.n <= 0:
+        p.error("--n must be a positive integer")
+    if a.clients <= 0:
+        p.error("--clients must be a positive integer")
+    if not math.isfinite(a.fov) or a.fov <= 0.0:
+        p.error("--fov must be a finite positive number")
+    if not math.isfinite(a.cube_half) or a.cube_half <= 0.0:
+        p.error("--cube-half must be a finite positive number")
+    if a.pid is not None and a.pid <= 0:
+        p.error("--pid must be a positive integer")
+    if a.object is not None:
+        try:
+            _require_safe_id(a.object, "--object")
+        except ValueError as exc:
+            p.error(str(exc))
+    if a.cold is not None:
+        try:
+            _require_safe_id(a.cold, "--cold")
+        except ValueError as exc:
+            p.error(str(exc))
     if a.cmd != "selftest":
+        try:
+            _validate_http_url(a.server)
+            if a.server2 is not None:
+                _validate_http_url(a.server2)
+        except ValueError as exc:
+            p.error(str(exc))
         os.makedirs(a.out, exist_ok=True)
     dict(
         run=cmd_run,
