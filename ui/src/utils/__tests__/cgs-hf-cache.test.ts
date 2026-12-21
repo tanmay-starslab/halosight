@@ -645,7 +645,7 @@ describe('portals/shared/js/cgs-hf-cache.js', () => {
         callerAc.abort(new Error('caller cancelled during body stream'));
         assert.equal((forwardedSignal as AbortSignal | null)?.aborted, true);
         await assert.rejects(() => bodyPromise);
-        for (const finish of [...releasePendingChunks]) finish();
+        for (const finish of releasePendingChunks) finish();
       }
 
       // 2. Headers-only timeout does NOT abort a slow healthy body stream once headers arrive
@@ -679,7 +679,7 @@ describe('portals/shared/js/cgs-hf-cache.js', () => {
       const slowRes = await (slowWin.fetch as typeof fetch)(hfUrl);
       assert.equal(await slowRes.text(), 'chunk1-chunk2');
     } finally {
-      for (const finish of [...releasePendingChunks]) finish();
+      for (const finish of releasePendingChunks) finish();
       await new Promise<void>((res) => server.close(() => res()));
     }
   });
