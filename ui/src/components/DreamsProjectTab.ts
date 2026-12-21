@@ -144,11 +144,12 @@ export class DreamsProjectTab {
   }
 
   private getOwnOverlayScope(): HTMLElement | null {
-    return (
-      this.el.closest<HTMLElement>(
-        '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay',
-      ) ?? this.el.closest<HTMLElement>('[role="dialog"][aria-modal="true"]')
+    const backdrop = this.el.closest<HTMLElement>(
+      '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay',
     );
+    if (backdrop) return backdrop;
+    const dialog = this.el.closest<HTMLElement>('[role="dialog"]');
+    return dialog?.getAttribute('aria-modal') === 'true' ? dialog : null;
   }
 
   private isPopoverVisibleForInteraction(): boolean {

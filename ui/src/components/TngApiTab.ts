@@ -2950,11 +2950,12 @@ export class TngApiTab {
   }
 
   private getOwnOverlayScope(): HTMLElement | null {
-    return (
-      this.el.closest<HTMLElement>(
-        '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay',
-      ) ?? this.el.closest<HTMLElement>('[role="dialog"][aria-modal="true"]')
+    const backdrop = this.el.closest<HTMLElement>(
+      '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay',
     );
+    if (backdrop) return backdrop;
+    const dialog = this.el.closest<HTMLElement>('[role="dialog"]');
+    return dialog?.getAttribute('aria-modal') === 'true' ? dialog : null;
   }
 
   private isSalsaPopoverVisibleForInteraction(): boolean {
@@ -3976,17 +3977,19 @@ export class TngApiTab {
     this.metadataReqSeq += 1;
     this.salsaMetadataReqSeq += 1;
     this.stopArchivePolling();
-    if (this.pasteSyncTimer !== null) {
+    if (this.pasteSyncTimer != null) {
       clearTimeout(this.pasteSyncTimer);
       this.pasteSyncTimer = null;
     }
-    for (const [timer, url] of this.revokeTimers) {
-      clearTimeout(timer);
-      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-        URL.revokeObjectURL(url);
+    if (this.revokeTimers) {
+      for (const [timer, url] of this.revokeTimers) {
+        clearTimeout(timer);
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
       }
+      this.revokeTimers.clear();
     }
-    this.revokeTimers.clear();
     if (this.apiKeyInput && this.keyVisible) {
       this.keyVisible = false;
       this.apiKeyInput.type = 'password';
