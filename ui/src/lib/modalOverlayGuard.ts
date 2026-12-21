@@ -31,18 +31,37 @@ const INTERACTIVE_SPACE_SELECTOR = [
 
 function isOverlayVisible(el: HTMLElement): boolean {
   if (!el.isConnected || el.hidden) return false;
-  if (el.closest('[hidden]')) return false;
-  if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) {
+  if ('inert' in el && Boolean((el as HTMLElement & { inert?: boolean }).inert)) return false;
+  if (typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) return false;
+  if (typeof el.closest === 'function' && el.closest('[hidden], [inert], [aria-hidden="true"]')) {
+    return false;
+  }
+  if (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true') {
     return false;
   }
   const hasComputedStyle =
     typeof window !== 'undefined' && typeof window.getComputedStyle === 'function';
+  let elVisibility = '';
   let cur: HTMLElement | null = el;
   while (cur) {
-    if (cur.hidden || cur.getAttribute('aria-hidden') === 'true') return false;
+    if (cur.hidden) return false;
+    if ('inert' in cur && Boolean((cur as HTMLElement & { inert?: boolean }).inert)) return false;
+    if (typeof cur.hasAttribute === 'function' && cur.hasAttribute('inert')) return false;
+    if (typeof cur.getAttribute === 'function' && cur.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
     if (hasComputedStyle) {
       const style = window.getComputedStyle(cur);
-      if (style.display === 'none' || style.visibility === 'hidden') return false;
+      if (style.display === 'none') return false;
+      if (cur === el) {
+        if (style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+        elVisibility = style.visibility;
+      } else if (
+        (style.visibility === 'hidden' || style.visibility === 'collapse') &&
+        elVisibility !== 'visible'
+      ) {
+        return false;
+      }
     }
     cur = cur.parentElement;
   }
@@ -166,4 +185,127 @@ export function consumeEscapeEvent(e: {
   e.preventDefault?.();
   e.stopPropagation?.();
   e.stopImmediatePropagation?.();
+}
+
+export interface OverlayClickGuard {
+  /** Record a `pointerdown` / `mousedown` event so drag origin is tracked. */
+  handlePointerDown: (ev: { target: EventTarget | null; button?: number }) => void;
+  /** Record a `pointerup` / `mouseup` event so outside/iframe drags released on the backdrop are blocked. */
+  handlePointerUp: () => void;
+  /** Clear pending pointer gesture state (e.g. on `pointercancel`, window `blur`, or close). */
+  reset: () => void;
+  /**
+   * Decide whether a `click` event should close `backdrop`, then reset gesture state.
+   * Blocks drag-start-inside/release-outside, drag-start-outside/release-inside,
+   * presses originating outside the document (such as an iframe), non-primary buttons,
+   * and already `defaultPrevented` clicks. Programmatic `backdrop.click()` (with no
+   * preceding pointerdown/pointerup) is allowed.
+   */
+  shouldCloseOnClick: (
+    backdrop: HTMLElement,
+    ev: { target: EventTarget | null; button?: number; defaultPrevented?: boolean },
+  ) => boolean;
+}
+
+/**
+ * Create a reusable state guard preventing accidental backdrop closes when a pointer
+ * drag starts inside a modal dialog (or iframe) and is released on the overlay backdrop.
+ */
+export function createOverlayClickGuard(): OverlayClickGuard {
+  let hasDown = false;
+  let downTarget: EventTarget | null = null;
+  let downButton = 0;
+  let sawUpWithoutDown = false;
+
+  const reset = (): void => {
+    hasDown = false;
+    downTarget = null;
+    downButton = 0;
+    sawUpWithoutDown = false;
+  };
+
+  return {
+    handlePointerDown(ev) {
+      hasDown = true;
+      downTarget = ev.target;
+      downButton = typeof ev.button === 'number' ? ev.button : 0;
+      sawUpWithoutDown = false;
+    },
+    handlePointerUp() {
+      if (!hasDown) {
+        sawUpWithoutDown = true;
+      }
+    },
+    reset,
+    shouldCloseOnClick(backdrop, ev) {
+      const prevHasDown = hasDown;
+      const prevDownTarget = downTarget;
+      const prevDownButton = downButton;
+      const prevSawUpWithoutDown = sawUpWithoutDown;
+      reset();
+
+      if (ev.defaultPrevented) return false;
+      if (ev.target !== backdrop) return false;
+      if (typeof ev.button === 'number' && ev.button !== 0) return false;
+      if (prevHasDown) {
+        return prevDownButton === 0 && prevDownTarget === backdrop;
+      }
+      if (prevSawUpWithoutDown) {
+        return false;
+      }
+      return true;
+    },
+  };
+}
+
+/**
+ * Attach a drag-safe backdrop click handler using capture-phase pointer/mouse down tracking
+ * so drags starting inside child widgets (even ones calling `stopPropagation()`) do not
+ * accidentally close the modal when released on `backdrop`.
+ */
+export function bindBackdropClickGuard(
+  backdrop: HTMLElement,
+  onClose: (ev: MouseEvent) => void,
+): () => void {
+  const guard = createOverlayClickGuard();
+
+  const onPointerDown = (ev: Event): void => {
+    const pe = ev as PointerEvent | MouseEvent;
+    guard.handlePointerDown({ target: pe.target, button: pe.button });
+  };
+  const onPointerUp = (): void => {
+    guard.handlePointerUp();
+  };
+  const onReset = (): void => {
+    guard.reset();
+  };
+  const onClick = (ev: Event): void => {
+    const me = ev as MouseEvent;
+    if (guard.shouldCloseOnClick(backdrop, me)) {
+      onClose(me);
+    }
+  };
+
+  backdrop.addEventListener('pointerdown', onPointerDown, true);
+  backdrop.addEventListener('mousedown', onPointerDown, true);
+  backdrop.addEventListener('pointerup', onPointerUp, true);
+  backdrop.addEventListener('mouseup', onPointerUp, true);
+  backdrop.addEventListener('pointercancel', onReset, true);
+  backdrop.addEventListener('click', onClick);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('blur', onReset);
+  }
+
+  return () => {
+    guard.reset();
+    backdrop.removeEventListener('pointerdown', onPointerDown, true);
+    backdrop.removeEventListener('mousedown', onPointerDown, true);
+    backdrop.removeEventListener('pointerup', onPointerUp, true);
+    backdrop.removeEventListener('mouseup', onPointerUp, true);
+    backdrop.removeEventListener('pointercancel', onReset, true);
+    backdrop.removeEventListener('click', onClick);
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('blur', onReset);
+    }
+  };
 }
