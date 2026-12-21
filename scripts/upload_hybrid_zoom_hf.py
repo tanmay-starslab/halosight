@@ -109,7 +109,7 @@ def _call_with_retry(
     for attempt in range(max_attempts):
         try:
             return fn()
-        except Exception as exc:  # noqa: BLE001 huggingface_hub raises several HTTP error types
+        except Exception as exc:  # huggingface_hub raises several HTTP error types
             if not _is_http_429(exc) or attempt == max_attempts - 1:
                 raise
             if base_sec == 0:
@@ -249,7 +249,7 @@ def main(argv=None) -> int:
                 commit_message="Add hybrid-zoom native gas pack (cgs-native-pack/1)",
             )
         )  # one commit: the files stay consistent with pack.json
-    except Exception as e:  # noqa: BLE001 - never leak HF tokens in unhandled tracebacks
+    except Exception as e:  # never leak HF tokens in unhandled tracebacks
         print(_redact_secrets(f"ERROR: {type(e).__name__}: {e}"), file=sys.stderr)
         return 1
     print(f"uploaded; set CGS_HYBRID_ZOOM_SRC_<DATASET>=https://huggingface.co/datasets/{a.repo}/resolve/main")
