@@ -73,14 +73,52 @@ impl SnapshotOpenRequest {
         self.max_cells.or(self.num_cells)
     }
 
-    fn subvolume_filter(&self) -> SubvolumeFilter {
+    fn raw_subvolume_filter(&self) -> SubvolumeFilter {
         SubvolumeFilter {
             center_kpc: self.center_kpc,
             radius_kpc: self.radius_kpc,
             max_cells: self.effective_max_cells(),
         }
-        .sanitized()
     }
+}
+
+/// Upper bound on synthetic demo preset cell count to prevent OOM allocations on open requests.
+const MAX_SYNTHETIC_PRESET_CELLS: usize = 1_000_000;
+/// Upper bound on survey impact parameter [kpc] so `b_min^2` / `b_max^2` cannot overflow to Inf/NaN.
+const MAX_SURVEY_IMPACT_KPC: f64 = 1.0e9;
+
+fn is_builtin_preset_name(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "demo-cgm" | "cgm" | "demo-icm" | "icm" | "demo-ism" | "ism" | "demo-igm" | "igm"
+    )
+}
+
+fn validate_open_params(
+    subvolume: &SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
+) -> Result<(), String> {
+    if let Some(c) = subvolume.center_kpc {
+        if !c.iter().all(|v| v.is_finite()) {
+            return Err("center_kpc must contain three finite numbers".to_string());
+        }
+    }
+    if let Some(r) = subvolume.radius_kpc {
+        if !r.is_finite() || r <= 0.0 {
+            return Err(format!(
+                "radius_kpc must be a finite positive number, got {r}"
+            ));
+        }
+    }
+    if subvolume.max_cells == Some(0) {
+        return Err("max_cells must be >= 1 (got 0)".to_string());
+    }
+    if let Some(b) = bbox {
+        if !b.iter().all(|v| v.is_finite()) {
+            return Err("bbox must contain six finite coordinates".to_string());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -192,13 +230,12 @@ impl SimulationOpenRequest {
         self.max_cells.or(self.num_cells)
     }
 
-    fn subvolume_filter(&self) -> SubvolumeFilter {
+    fn raw_subvolume_filter(&self) -> SubvolumeFilter {
         SubvolumeFilter {
             center_kpc: self.center_kpc,
             radius_kpc: self.radius_kpc,
             max_cells: self.effective_max_cells(),
         }
-        .sanitized()
     }
 }
 
@@ -1007,17 +1044,37 @@ fn fits_cube_to_gas_snapshot(
     let total_voxels = nx.saturating_mul(ny).saturating_mul(nz);
     let cap = max_cells.unwrap_or(500_000).max(64);
 
-    // Compute uniform stride across axes if cube exceeds cap
-    let stride = if total_voxels > cap {
-        let ratio = (total_voxels as f64 / cap as f64).cbrt().ceil() as usize;
-        ratio.max(1)
+    // Compute uniform stride across active axes if cube exceeds cap (sqrt for 2D images, cbrt for 3D),
+    // then advance stride whenever axis clamping causes the strided cell count to still exceed `cap`.
+    let active_dims = usize::from(nx > 1) + usize::from(ny > 1) + usize::from(nz > 1);
+    let mut stride = if total_voxels > cap {
+        let ratio = match active_dims {
+            0 | 1 => (total_voxels as f64 / cap as f64).ceil(),
+            2 => (total_voxels as f64 / cap as f64).sqrt().ceil(),
+            _ => (total_voxels as f64 / cap as f64).cbrt().ceil(),
+        };
+        (ratio as usize).max(1)
     } else {
         1
     };
 
-    let sx = if nx > 1 { stride.min(nx) } else { 1 };
-    let sy = if ny > 1 { stride.min(ny) } else { 1 };
-    let sz = if nz > 1 { stride.min(nz) } else { 1 };
+    let clamp_axes = |s: usize| -> (usize, usize, usize) {
+        (
+            if nx > 1 { s.min(nx) } else { 1 },
+            if ny > 1 { s.min(ny) } else { 1 },
+            if nz > 1 { s.min(nz) } else { 1 },
+        )
+    };
+    let (mut sx, mut sy, mut sz) = clamp_axes(stride);
+    while nx
+        .div_ceil(sx)
+        .saturating_mul(ny.div_ceil(sy))
+        .saturating_mul(nz.div_ceil(sz))
+        > cap
+    {
+        stride = stride.saturating_add(1);
+        (sx, sy, sz) = clamp_axes(stride);
+    }
 
     let max_dim = nx.max(ny).max(nz) as f64;
     let cunit0 = cube.cunit[0].trim().to_ascii_lowercase();
@@ -1095,7 +1152,10 @@ fn fits_cube_to_gas_snapshot(
         0.0
     };
 
-    let est_n = nx.div_ceil(sx) * ny.div_ceil(sy) * nz.div_ceil(sz);
+    let est_n = nx
+        .div_ceil(sx)
+        .saturating_mul(ny.div_ceil(sy))
+        .saturating_mul(nz.div_ceil(sz));
     let mut x_kpc = Vec::with_capacity(est_n);
     let mut y_kpc = Vec::with_capacity(est_n);
     let mut z_kpc = Vec::with_capacity(est_n);
@@ -2063,12 +2123,19 @@ fn open_simulation_blocking_with_roots(
     if clean.is_empty() {
         return Err("Missing 'path' parameter".to_string());
     }
-    if subvolume.max_cells == Some(0) {
-        return Err("max_cells must be >= 1 (got 0)".to_string());
-    }
+    validate_open_params(&subvolume, bbox)?;
     let filter = subvolume.sanitized();
 
     // 1. Instant built-in synthetic presets
+    if is_builtin_preset_name(&clean) {
+        if let Some(n) = filter.max_cells {
+            if n > MAX_SYNTHETIC_PRESET_CELLS {
+                return Err(format!(
+                    "max_cells ({n}) exceeds maximum allowed {MAX_SYNTHETIC_PRESET_CELLS} for synthetic demo presets"
+                ));
+            }
+        }
+    }
     if let Some(preset_snap) = GasSnapshot::load_preset(&clean, filter.max_cells) {
         let (final_snap, stats) =
             if filter.radius_kpc.is_some() || filter.center_kpc.is_some() || bbox.is_some() {
@@ -2238,8 +2305,11 @@ pub(crate) async fn simulation_open_handler(
     Json(req): Json<SimulationOpenRequest>,
 ) -> Response {
     let target = req.effective_path();
-    let subvolume = req.subvolume_filter();
+    let subvolume = req.raw_subvolume_filter();
     let bbox = req.bbox;
+    if let Err(msg) = validate_open_params(&subvolume, bbox) {
+        return bad_request(msg);
+    }
     let res = tokio::task::spawn_blocking(move || {
         open_simulation_blocking(&state, target, subvolume, bbox)
     })
@@ -2345,16 +2415,16 @@ pub(crate) async fn simulation_cast_survey_handler(
     }
 
     if let Some(v) = req.b_min_kpc {
-        if !v.is_finite() || v < 0.0 {
+        if !v.is_finite() || v < 0.0 || v > MAX_SURVEY_IMPACT_KPC {
             return bad(format!(
-                "b_min_kpc must be a finite non-negative number, got {v}"
+                "b_min_kpc must be a finite number in [0, {MAX_SURVEY_IMPACT_KPC:e}], got {v}"
             ));
         }
     }
     if let Some(v) = req.b_max_kpc {
-        if !v.is_finite() || v < 0.0 {
+        if !v.is_finite() || v < 0.0 || v > MAX_SURVEY_IMPACT_KPC {
             return bad(format!(
-                "b_max_kpc must be a finite non-negative number, got {v}"
+                "b_max_kpc must be a finite number in [0, {MAX_SURVEY_IMPACT_KPC:e}], got {v}"
             ));
         }
     }
@@ -2519,13 +2589,17 @@ pub(crate) async fn survey_absorber_catalog_handler(
     };
 
     if let Some(v) = req.b_min_kpc {
-        if !v.is_finite() || v < 0.0 {
-            return bad(format!("b_min_kpc must be a finite non-negative number, got {v}"));
+        if !v.is_finite() || v < 0.0 || v > MAX_SURVEY_IMPACT_KPC {
+            return bad(format!(
+                "b_min_kpc must be a finite number in [0, {MAX_SURVEY_IMPACT_KPC:e}], got {v}"
+            ));
         }
     }
     if let Some(v) = req.b_max_kpc {
-        if !v.is_finite() || v < 0.0 {
-            return bad(format!("b_max_kpc must be a finite non-negative number, got {v}"));
+        if !v.is_finite() || v < 0.0 || v > MAX_SURVEY_IMPACT_KPC {
+            return bad(format!(
+                "b_max_kpc must be a finite number in [0, {MAX_SURVEY_IMPACT_KPC:e}], got {v}"
+            ));
         }
     }
     if let (Some(lo), Some(hi)) = (req.b_min_kpc, req.b_max_kpc) {
@@ -2557,7 +2631,12 @@ pub(crate) async fn survey_absorber_catalog_handler(
                             parsed.push(ion);
                         }
                     }
-                    None => return bad(format!("Unknown ion '{name}'")),
+                    None => {
+                        return bad(format!(
+                            "Unknown ion '{}'",
+                            crate::api_helpers::truncate_error_value(&name, 64)
+                        ))
+                    }
                 }
             }
             parsed
@@ -2584,7 +2663,8 @@ pub(crate) async fn survey_absorber_catalog_handler(
         SurveyExportFormat::CddfCsv
     } else {
         return bad(format!(
-            "Unsupported format '{fmt_raw}'. Supported formats: json, csv, cddf_csv"
+            "Unsupported format '{}'. Supported formats: json, csv, cddf_csv",
+            crate::api_helpers::truncate_error_value(fmt_raw, 64)
         ));
     };
 
@@ -2734,9 +2814,12 @@ pub(crate) async fn snapshot_open_handler(
     State(state): State<AppState>,
     Json(req): Json<SnapshotOpenRequest>,
 ) -> Response {
-    let subvolume = req.subvolume_filter();
+    let subvolume = req.raw_subvolume_filter();
     let target = req.path_or_preset;
     let bbox = req.bbox;
+    if let Err(msg) = validate_open_params(&subvolume, bbox) {
+        return bad_request(msg);
+    }
     let res = tokio::task::spawn_blocking(move || {
         open_simulation_blocking(&state, target, subvolume, bbox)
     })
@@ -4011,5 +4094,217 @@ for idx, n in [(0, 3), (1, 5)]:
         assert!(slot.lock().unwrap().is_some(), "daemon must survive application error");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod r4_t4w2_sim_hardening_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{header, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn assert_bad_json(resp: axum::response::Response, label: &str) -> serde_json::Value {
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{label}");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).expect("UTF-8 JSON error body");
+        let json: serde_json::Value = serde_json::from_str(&text).expect("valid JSON error");
+        let obj = json.as_object().expect("JSON error object");
+        assert_eq!(obj.len(), 1, "{label}: {json}");
+        assert!(json["error"].as_str().is_some_and(|e| !e.is_empty()), "{label}: {json}");
+        json
+    }
+
+    async fn post_json(
+        app: &axum::Router,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> axum::response::Response {
+        app.clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn open_routes_reject_zero_negative_and_oom_preset_bounds() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-r4-t4w2-sim-open");
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        let app = crate::build_router(state.clone());
+
+        for body in [
+            serde_json::json!({"path": "demo-cgm", "max_cells": 0}),
+            serde_json::json!({"path": "demo-cgm", "num_cells": 0}),
+            serde_json::json!({"path": "demo-cgm", "radius_kpc": 0.0}),
+            serde_json::json!({"path": "demo-cgm", "radius_kpc": -10.0}),
+            serde_json::json!({"path": "demo-cgm", "num_cells": 1_000_000_000usize}),
+            serde_json::json!({"path": "cgm", "max_cells": 5_000_000usize}),
+            serde_json::json!({"path": "demo-icm", "num_cells": 999_999_999_999u64}),
+        ] {
+            assert_bad_json(
+                post_json(&app, "/api/simulation/open", body).await,
+                "simulation/open",
+            )
+            .await;
+        }
+
+        for body in [
+            serde_json::json!({"path_or_preset": "demo-cgm", "max_cells": 0}),
+            serde_json::json!({"path_or_preset": "demo-cgm", "num_cells": 0}),
+            serde_json::json!({"path_or_preset": "demo-cgm", "radius_kpc": -5.0}),
+            serde_json::json!({"path_or_preset": "demo-cgm", "radius_kpc": 0.0}),
+            serde_json::json!({"path_or_preset": "demo-ism", "num_cells": 1_000_000_000usize}),
+        ] {
+            assert_bad_json(
+                post_json(&app, "/api/snapshot/open", body).await,
+                "snapshot/open",
+            )
+            .await;
+        }
+
+        // Direct validation covers JSON-unrepresentable NaN / Inf coordinates
+        for (filter, bbox, label) in [
+            (
+                SubvolumeFilter {
+                    center_kpc: Some([f64::NAN, 0.0, 0.0]),
+                    radius_kpc: None,
+                    max_cells: Some(128),
+                },
+                None,
+                "NaN center_kpc",
+            ),
+            (
+                SubvolumeFilter {
+                    center_kpc: None,
+                    radius_kpc: Some(f64::INFINITY),
+                    max_cells: Some(128),
+                },
+                None,
+                "Inf radius_kpc",
+            ),
+            (
+                SubvolumeFilter {
+                    center_kpc: None,
+                    radius_kpc: None,
+                    max_cells: Some(128),
+                },
+                Some([0.0, 0.0, 0.0, f64::NAN, 10.0, 10.0]),
+                "NaN bbox",
+            ),
+        ] {
+            let err = open_simulation_blocking(&state, "demo-cgm".to_string(), filter, bbox)
+                .expect_err(label);
+            assert!(!err.is_empty(), "{label}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn survey_and_recenter_reject_overflow_impact_and_truncate_errors() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-r4-t4w2-sim-survey");
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        let snap = GasSnapshot::load_preset("demo-cgm", Some(256)).unwrap();
+        state.load_snapshot_blocking(snap, "demo-cgm".into());
+        let app = crate::build_router(state);
+        let long_tok = "K".repeat(200);
+
+        for body in [
+            serde_json::json!({"n_rays": 0}),
+            serde_json::json!({"n_rays": 257}),
+            serde_json::json!({"n_rays": 4, "b_min_kpc": -1.0}),
+            serde_json::json!({"n_rays": 4, "b_max_kpc": -1.0}),
+            serde_json::json!({"n_rays": 4, "b_min_kpc": 1e200}),
+            serde_json::json!({"n_rays": 4, "b_max_kpc": 1e200}),
+            serde_json::json!({"n_rays": 4, "b_min_kpc": 100.0, "b_max_kpc": 10.0}),
+        ] {
+            assert_bad_json(
+                post_json(&app, "/api/simulation/cast-survey", body).await,
+                "cast-survey",
+            )
+            .await;
+        }
+
+        for body in [
+            serde_json::json!({"num_rays": 0}),
+            serde_json::json!({"num_rays": 257}),
+            serde_json::json!({"num_rays": 4, "b_min_kpc": -5.0}),
+            serde_json::json!({"num_rays": 4, "b_min_kpc": 1e200}),
+            serde_json::json!({"num_rays": 4, "b_max_kpc": 1e200}),
+            serde_json::json!({"num_rays": 4, "radial_bins": 0}),
+            serde_json::json!({"num_rays": 4, "radial_bins": 33}),
+            serde_json::json!({"num_rays": 4, "ions": [long_tok]}),
+            serde_json::json!({"num_rays": 4, "format": long_tok}),
+        ] {
+            let err_json = assert_bad_json(
+                post_json(&app, "/api/survey/absorber-catalog", body).await,
+                "absorber-catalog",
+            )
+            .await;
+            assert!(!err_json["error"].as_str().unwrap().contains(&long_tok));
+        }
+
+        for body in [
+            serde_json::json!({"radius_kpc": 0.0}),
+            serde_json::json!({"radius_kpc": -1.0}),
+            serde_json::json!({"radius_kpc": 1.0e6}),
+        ] {
+            assert_bad_json(
+                post_json(&app, "/api/simulation/recenter", body).await,
+                "recenter",
+            )
+            .await;
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn fits_cube_to_gas_snapshot_2d_bounds_cell_count() {
+        let make_cube = |nx: usize, ny: usize, nz: usize| FitsCube3D {
+            nx,
+            ny,
+            nz,
+            data: vec![1.0_f32; nx * ny * nz],
+            vmin: 1.0,
+            vmax: 2.0,
+            finite_count: nx * ny * nz,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "VELO".into()],
+            cunit: ["kpc".into(), "kpc".into(), "km/s".into()],
+            crval: [0.0, 0.0, 0.0],
+            crpix: [1.0, 1.0, 1.0],
+            cdelt: [1.0, 1.0, 1.0],
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            unit: "Jy/beam".into(),
+            object: "Image2D".into(),
+            telescope: String::new(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+
+        for (label, nx, ny, nz) in [
+            ("isotropic 2D", 200usize, 200usize, 1usize),
+            ("anisotropic 2D", 10_000usize, 2usize, 1usize),
+            ("thin 3D", 100usize, 100usize, 2usize),
+        ] {
+            let cube = make_cube(nx, ny, nz);
+            let snap = fits_cube_to_gas_snapshot(&cube, "img", Some(1_000));
+            assert!(
+                snap.len() <= 1_000,
+                "{label} FITS ({nx}x{ny}x{nz}) stride must respect max_cells cap (got {})",
+                snap.len()
+            );
+        }
     }
 }
