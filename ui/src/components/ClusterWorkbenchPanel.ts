@@ -306,21 +306,24 @@ export interface WorkflowDagSlurmProjection {
 export function extractSlurmDagNodes(
   dags: ReadonlyArray<WorkflowDagSlurmProjection>,
 ): SlurmDagNodeEntry[] {
+  if (!Array.isArray(dags)) return [];
   const entries: SlurmDagNodeEntry[] = [];
   for (const dag of dags) {
-    for (const node of dag.nodes ?? []) {
+    if (!dag || typeof dag !== 'object' || !Array.isArray(dag.nodes)) continue;
+    for (const node of dag.nodes) {
+      if (!node || typeof node !== 'object') continue;
       if (node.execution_target !== 'slurm' && !node.slurm_spec) continue;
       const rawScript = node.output_artifact?.payload?.script;
       entries.push({
-        dagId: dag.id,
-        dagName: dag.name,
-        nodeId: node.id,
-        nodeLabel: node.label,
-        tool: node.tool,
-        status: node.status,
-        slurmStatus: node.slurm_status ?? 'pending',
-        slurmJobId: node.slurm_job_id ?? null,
-        slurmSpec: node.slurm_spec ?? null,
+        dagId: typeof dag.id === 'string' ? dag.id : '',
+        dagName: typeof dag.name === 'string' ? dag.name : '',
+        nodeId: typeof node.id === 'string' ? node.id : '',
+        nodeLabel: typeof node.label === 'string' ? node.label : '',
+        tool: typeof node.tool === 'string' ? node.tool : '',
+        status: typeof node.status === 'string' ? node.status : 'pending',
+        slurmStatus: typeof node.slurm_status === 'string' ? node.slurm_status : 'pending',
+        slurmJobId: typeof node.slurm_job_id === 'string' ? node.slurm_job_id : null,
+        slurmSpec: node.slurm_spec && typeof node.slurm_spec === 'object' ? node.slurm_spec : null,
         sbatchPreview: typeof rawScript === 'string' && rawScript.trim() ? rawScript : null,
       });
     }
@@ -350,6 +353,50 @@ export interface ClusterWorkbenchPanelOptions {
 
 const SHELL_META_RE = /[;|&$`()<>\\'"*?[\]{}!#\r\n\t\0]/;
 const WALLTIME_RE = /^(?:(\d{1,2})-)?(\d{1,3}):([0-5]\d):([0-5]\d)$/;
+const MAX_CLUSTER_ERROR_CHARS = 400;
+const MAX_CLUSTER_LOG_CHARS = 64_000;
+const MAX_CLUSTER_PREVIEW_CHARS = 64_000;
+const MAX_DAG_SBATCH_PREVIEW_CHARS = 16_000;
+const CLUSTER_SECRET_LITERAL_RE =
+  /(?:[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/=-]{6,}|[Bb][Aa][Ss][Ii][Cc]\s+[A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b)/g;
+const CLUSTER_SECRET_QUERY_RE =
+  /(?:(?<![A-Za-z0-9_-])|(?<=%(?:3[Ff]|26|3[Bb]|20|22|27)))(x-tng-api-key|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|code[_-]?verifier|password|secret|token)(=|%3[Dd])(?:(?!%(?:26|23|3[Bb]|20|22|27))[^\s&;#"'<>])+/gi;
+const CLUSTER_SECRET_KV_RE =
+  /(\\"|["']?)\b(x-tng-api-key|proxy-authorization|authorization|set-cookie|cookie|passwd|pwd|password|client[_-]?secret|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|code[_-]?verifier|api[_-]?key|secret|token)\1\s*([:=])\s*(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:(?:bearer|basic|token|api[_-]?key|key|oauth)\s+)?[^\s&,;}\]"'<>]+)/gi;
+const CLUSTER_URL_USERINFO_RE = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@?#]+@/g;
+
+function sanitizeClusterErrorText(raw: string, maxLen = MAX_CLUSTER_ERROR_CHARS): string {
+  if (typeof raw !== 'string') return '';
+  const bounded = raw.length > 4096 ? raw.slice(0, 4096) : raw;
+  let stripped = '';
+  for (let i = 0; i < bounded.length; i += 1) {
+    const code = bounded.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      stripped += ' ';
+    } else if (code >= 0x20 && code !== 0x7f) {
+      stripped += bounded[i];
+    }
+  }
+  const redacted = stripped
+    .replace(CLUSTER_URL_USERINFO_RE, '$1[redacted]@')
+    .replace(CLUSTER_SECRET_LITERAL_RE, '[redacted]')
+    .replace(CLUSTER_SECRET_QUERY_RE, '$1$2[redacted]')
+    .replace(CLUSTER_SECRET_KV_RE, '$1$2$1$3[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (redacted.length <= maxLen) return redacted;
+  return `${redacted.slice(0, Math.max(1, maxLen - 3)).trimEnd()}...`;
+}
+
+function truncateClusterHead(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n... (truncated)`;
+}
+
+function truncateClusterTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `... (truncated)\n${text.slice(-maxChars)}`;
+}
 
 export function createDefaultSbatchDraft(toolkit: SlurmToolkitId = 'yt'): SbatchFormDraft {
   const preset =
@@ -613,6 +660,7 @@ export class ClusterWorkbenchPanel {
   private submitAbort: AbortController | null = null;
   private cancelAbort: AbortController | null = null;
   private logAbort: AbortController | null = null;
+  private destroyed = false;
 
   constructor(options: ClusterWorkbenchPanelOptions = {}) {
     this.apiBase = (options.apiBase ?? '').replace(/\/+$/, '');
@@ -637,6 +685,7 @@ export class ClusterWorkbenchPanel {
    * Focus a Slurm-targeted Astro-Orca DAG node when jumping from the Orchestrator tab.
    */
   focusDagNode(target: ClusterDagFocusTarget): void {
+    if (this.destroyed || !target || typeof target !== 'object') return;
     this.focusedDagTarget = { ...target };
     if (target.slurmSpec?.partition?.trim()) {
       this.draft.partition = target.slurmSpec.partition.trim();
@@ -649,6 +698,7 @@ export class ClusterWorkbenchPanel {
         (this.logData !== null && this.logData.job_id !== focusedJobId);
       if (switchingJob) {
         this.logAbort?.abort();
+        this.logAbort = null;
         this.logLoading = false;
         this.logData = null;
         this.logError = '';
@@ -678,6 +728,7 @@ export class ClusterWorkbenchPanel {
   }
 
   mount(container: HTMLElement): void {
+    if (this.destroyed) return;
     this.containerEl = container;
     this.render();
     if (!this.status && !this.loadingStatus) {
@@ -703,15 +754,30 @@ export class ClusterWorkbenchPanel {
   }
 
   isMountedIn(container: HTMLElement): boolean {
-    return this.containerEl === container && container.querySelector('[data-cluster-workbench]') !== null;
+    return (
+      !this.destroyed &&
+      this.containerEl === container &&
+      container.querySelector('[data-cluster-workbench]') !== null
+    );
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.statusAbort?.abort();
+    this.statusAbort = null;
     this.previewAbort?.abort();
+    this.previewAbort = null;
     this.submitAbort?.abort();
+    this.submitAbort = null;
     this.cancelAbort?.abort();
+    this.cancelAbort = null;
     this.logAbort?.abort();
+    this.logAbort = null;
+    this.loadingStatus = false;
+    this.previewLoading = false;
+    this.submitting = false;
+    this.cancellingJobId = null;
+    this.logLoading = false;
     this.containerEl = null;
   }
 
@@ -744,9 +810,9 @@ export class ClusterWorkbenchPanel {
     if (!resp.ok) {
       const msg =
         parsedObj && typeof parsedObj.error === 'string' && parsedObj.error.trim()
-          ? parsedObj.error
+          ? sanitizeClusterErrorText(parsedObj.error)
           : `Request failed with HTTP ${resp.status}`;
-      throw new Error(msg);
+      throw new Error(msg || `Request failed with HTTP ${resp.status}`);
     }
     if (!parsedObj) {
       throw new Error('Invalid JSON response from server');
@@ -755,6 +821,7 @@ export class ClusterWorkbenchPanel {
   }
 
   async refreshStatus(): Promise<void> {
+    if (this.destroyed) return;
     this.statusAbort?.abort();
     const ctrl = new AbortController();
     this.statusAbort = ctrl;
@@ -767,7 +834,7 @@ export class ClusterWorkbenchPanel {
         undefined,
         ctrl.signal,
       );
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.destroyed || this.statusAbort !== ctrl) return;
       if (
         !Array.isArray(data.partitions) ||
         !Array.isArray(data.active_jobs) ||
@@ -777,7 +844,10 @@ export class ClusterWorkbenchPanel {
       ) {
         throw new Error('Invalid cluster status payload from server');
       }
-      this.status = data;
+      this.status = {
+        ...data,
+        recent_jobs: Array.isArray(data.recent_jobs) ? data.recent_jobs : [],
+      };
       if (data.partitions.length > 0 && (!this.partitionUserEdited || !this.draft.partition.trim())) {
         const defaultPart = data.partitions.find((p) => p.is_default) ?? data.partitions[0];
         if (defaultPart && defaultPart.name !== this.draft.partition) {
@@ -792,7 +862,7 @@ export class ClusterWorkbenchPanel {
           undefined,
           ctrl.signal,
         );
-        if (!ctrl.signal.aborted) {
+        if (!ctrl.signal.aborted && !this.destroyed && this.statusAbort === ctrl) {
           this.dagSlurmNodes = Array.isArray(dagData.dags)
             ? extractSlurmDagNodes(dagData.dags)
             : [];
@@ -801,17 +871,23 @@ export class ClusterWorkbenchPanel {
         // Non-fatal: Cluster Workbench remains fully functional even if orchestrator DAGs are empty/unavailable.
       }
     } catch (err) {
-      if (ctrl.signal.aborted) return;
-      this.statusError = err instanceof Error ? err.message : String(err);
+      if (ctrl.signal.aborted || this.destroyed || this.statusAbort !== ctrl) return;
+      this.statusError = sanitizeClusterErrorText(
+        err instanceof Error ? err.message : String(err),
+      );
     } finally {
-      if (!ctrl.signal.aborted) {
+      if (this.statusAbort === ctrl) {
+        this.statusAbort = null;
         this.loadingStatus = false;
-        this.render();
+        if (!ctrl.signal.aborted && !this.destroyed) {
+          this.render();
+        }
       }
     }
   }
 
   async requestPreview(): Promise<void> {
+    if (this.destroyed) return;
     const validationErr = validateSbatchFormDraft(this.draft);
     if (validationErr) {
       this.previewError = validationErr;
@@ -839,22 +915,39 @@ export class ClusterWorkbenchPanel {
         },
         ctrl.signal,
       );
-      if (ctrl.signal.aborted) return;
-      this.preview = data;
+      if (ctrl.signal.aborted || this.destroyed || this.previewAbort !== ctrl) return;
+      if (typeof data.script !== 'string') {
+        throw new Error('Invalid sbatch preview payload from server');
+      }
+      this.preview = {
+        ...data,
+        script_filename:
+          typeof data.script_filename === 'string' && data.script_filename.trim()
+            ? data.script_filename
+            : 'job.sbatch',
+        warnings: Array.isArray(data.warnings)
+          ? data.warnings.filter((w): w is string => typeof w === 'string')
+          : [],
+      };
       this.previewPayloadJson = JSON.stringify(payload);
     } catch (err) {
-      if (ctrl.signal.aborted) return;
-      this.previewError = err instanceof Error ? err.message : String(err);
+      if (ctrl.signal.aborted || this.destroyed || this.previewAbort !== ctrl) return;
+      this.previewError = sanitizeClusterErrorText(
+        err instanceof Error ? err.message : String(err),
+      );
     } finally {
-      if (!ctrl.signal.aborted) {
+      if (this.previewAbort === ctrl) {
+        this.previewAbort = null;
         this.previewLoading = false;
-        this.render();
+        if (!ctrl.signal.aborted && !this.destroyed) {
+          this.render();
+        }
       }
     }
   }
 
   async submitBatchJob(): Promise<void> {
-    if (this.submitting) return;
+    if (this.destroyed || this.submitting) return;
     if (!this.hasCurrentPreview()) {
       this.confirmChecked = false;
       this.submitError = 'Generate and review a current sbatch preview before submitting to Slurm.';
@@ -891,7 +984,10 @@ export class ClusterWorkbenchPanel {
         },
         ctrl.signal,
       );
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.destroyed || this.submitAbort !== ctrl) return;
+      if (typeof data.job_id !== 'string' || !data.job_id.trim()) {
+        throw new Error('Invalid sbatch submit payload from server');
+      }
       this.submitResult = data;
       if (this.selectedLogJobId !== data.job_id) {
         this.logData = null;
@@ -900,19 +996,27 @@ export class ClusterWorkbenchPanel {
       this.selectedLogJobId = data.job_id;
       this.confirmChecked = false;
       this.onNotify?.('Slurm job submitted', `Job ${data.job_id} (${data.job_name})`);
-      void this.refreshStatus();
+      if (this.containerEl && !this.destroyed) {
+        void this.refreshStatus();
+      }
     } catch (err) {
-      if (ctrl.signal.aborted) return;
-      this.submitError = err instanceof Error ? err.message : String(err);
+      if (ctrl.signal.aborted || this.destroyed || this.submitAbort !== ctrl) return;
+      this.submitError = sanitizeClusterErrorText(
+        err instanceof Error ? err.message : String(err),
+      );
     } finally {
-      if (!ctrl.signal.aborted) {
+      if (this.submitAbort === ctrl) {
+        this.submitAbort = null;
         this.submitting = false;
-        this.render();
+        if (!ctrl.signal.aborted && !this.destroyed) {
+          this.render();
+        }
       }
     }
   }
 
   async cancelJob(jobId: string): Promise<void> {
+    if (this.destroyed) return;
     const trimmed = jobId.trim();
     if (!trimmed || this.cancellingJobId) return;
     this.cancelAbort?.abort();
@@ -927,21 +1031,29 @@ export class ClusterWorkbenchPanel {
         { method: 'POST' },
         ctrl.signal,
       );
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.destroyed || this.cancelAbort !== ctrl) return;
       this.onNotify?.('Slurm job cancelled', `Cancellation requested for job ${trimmed}`);
-      void this.refreshStatus();
+      if (this.containerEl && !this.destroyed) {
+        void this.refreshStatus();
+      }
     } catch (err) {
-      if (ctrl.signal.aborted) return;
-      this.statusError = err instanceof Error ? err.message : String(err);
+      if (ctrl.signal.aborted || this.destroyed || this.cancelAbort !== ctrl) return;
+      this.statusError = sanitizeClusterErrorText(
+        err instanceof Error ? err.message : String(err),
+      );
     } finally {
-      if (!ctrl.signal.aborted) {
+      if (this.cancelAbort === ctrl) {
+        this.cancelAbort = null;
         this.cancellingJobId = null;
-        this.render();
+        if (!ctrl.signal.aborted && !this.destroyed) {
+          this.render();
+        }
       }
     }
   }
 
   async loadJobLogs(jobId: string): Promise<void> {
+    if (this.destroyed) return;
     const trimmed = jobId.trim();
     if (!trimmed) {
       this.logError = 'Enter a Slurm Job ID to inspect logs.';
@@ -962,16 +1074,36 @@ export class ClusterWorkbenchPanel {
         undefined,
         ctrl.signal,
       );
-      if (ctrl.signal.aborted) return;
-      this.logData = data;
+      if (ctrl.signal.aborted || this.destroyed || this.logAbort !== ctrl) return;
+      this.logData = {
+        ...data,
+        job_id: typeof data.job_id === 'string' && data.job_id ? data.job_id : trimmed,
+        stdout_path: typeof data.stdout_path === 'string' ? data.stdout_path : null,
+        stderr_path: typeof data.stderr_path === 'string' ? data.stderr_path : null,
+        stdout: truncateClusterTail(
+          typeof data.stdout === 'string' ? data.stdout : '',
+          MAX_CLUSTER_LOG_CHARS,
+        ),
+        stderr: truncateClusterTail(
+          typeof data.stderr === 'string' ? data.stderr : '',
+          MAX_CLUSTER_LOG_CHARS,
+        ),
+        stdout_truncated: Boolean(data.stdout_truncated),
+        stderr_truncated: Boolean(data.stderr_truncated),
+      };
     } catch (err) {
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.destroyed || this.logAbort !== ctrl) return;
       this.logData = null;
-      this.logError = err instanceof Error ? err.message : String(err);
+      this.logError = sanitizeClusterErrorText(
+        err instanceof Error ? err.message : String(err),
+      );
     } finally {
-      if (!ctrl.signal.aborted) {
+      if (this.logAbort === ctrl) {
+        this.logAbort = null;
         this.logLoading = false;
-        this.render();
+        if (!ctrl.signal.aborted && !this.destroyed) {
+          this.render();
+        }
       }
     }
   }
@@ -989,10 +1121,15 @@ export class ClusterWorkbenchPanel {
     const field = active.getAttribute('data-cluster-field');
     const pickPart = active.getAttribute('data-cluster-pick-part');
     const tailJob = active.getAttribute('data-cluster-tail-job');
+    const cancelJob = active.getAttribute('data-cluster-cancel-job');
+    const tailDagJob = active.getAttribute('data-cluster-tail-dag-job');
     let selector: string | null = null;
     if (field) selector = `[data-cluster-field="${esc(field)}"]`;
     else if (pickPart) selector = `[data-cluster-pick-part="${esc(pickPart)}"]`;
     else if (tailJob) selector = `[data-cluster-tail-job="${esc(tailJob)}"]`;
+    else if (cancelJob) selector = `[data-cluster-cancel-job="${esc(cancelJob)}"]`;
+    else if (tailDagJob) selector = `[data-cluster-tail-dag-job="${esc(tailDagJob)}"]`;
+    else if (active.hasAttribute('data-cluster-handoff-dismiss')) selector = '[data-cluster-handoff-dismiss]';
     else if (active.hasAttribute('data-cluster-confirm-check')) selector = '[data-cluster-confirm-check]';
     else if (active.hasAttribute('data-cluster-refresh')) selector = '[data-cluster-refresh]';
     else if (active.hasAttribute('data-cluster-preview-btn')) selector = '[data-cluster-preview-btn]';
@@ -1009,7 +1146,7 @@ export class ClusterWorkbenchPanel {
   }
 
   private render(): void {
-    if (!this.containerEl) return;
+    if (!this.containerEl || this.destroyed) return;
     const root = this.containerEl;
     const focusState = this.captureFocusSelector(root);
     root.innerHTML = '';
@@ -1145,8 +1282,8 @@ export class ClusterWorkbenchPanel {
     const queueCard = document.createElement('section');
     queueCard.className = 'agent-ws-card cluster-wb-card';
     queueCard.setAttribute('aria-label', 'Active Slurm Queue');
-    const jobs = this.status?.active_jobs ?? [];
-    const canCancel = this.status?.binaries.scancel !== false;
+    const jobs = Array.isArray(this.status?.active_jobs) ? this.status.active_jobs : [];
+    const canCancel = this.status?.binaries?.scancel !== false;
 
     const isColdQueueLoad = !this.status && this.loadingStatus;
     const jobsBody = isColdQueueLoad
@@ -1166,13 +1303,13 @@ export class ClusterWorkbenchPanel {
         : `<div class="cluster-wb-table-wrap"><table class="cluster-wb-table">
             <thead>
               <tr>
-                <th>Job ID</th>
-                <th>Name</th>
-                <th>Partition</th>
-                <th>State</th>
-                <th>Elapsed / Limit</th>
-                <th>Res</th>
-                <th>Actions</th>
+                <th scope="col">Job ID</th>
+                <th scope="col">Name</th>
+                <th scope="col">Partition</th>
+                <th scope="col">State</th>
+                <th scope="col">Elapsed / Limit</th>
+                <th scope="col">Res</th>
+                <th scope="col">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -1184,7 +1321,7 @@ export class ClusterWorkbenchPanel {
                     <td>${escapeHtml(j.partition)}</td>
                     <td><span class="cluster-wb-state-badge">${escapeHtml(j.state)}</span></td>
                     <td>${escapeHtml(j.elapsed)} / ${escapeHtml(j.timelimit)}</td>
-                    <td>${j.nodes}N ${j.cpus}C</td>
+                    <td>${Number.isFinite(j.nodes) ? j.nodes : 0}N ${Number.isFinite(j.cpus) ? j.cpus : 0}C</td>
                     <td>
                       <div class="agent-ws-form-actions">
                         <button type="button" class="agent-ws-btn cluster-wb-btn-sm" data-cluster-tail-job="${escapeHtml(j.job_id)}" data-cursor="${j.log_available ? 'pointer' : 'not-allowed'}" data-tooltip="${
@@ -1209,7 +1346,7 @@ export class ClusterWorkbenchPanel {
             </tbody>
           </table></div>`;
 
-    const recentJobs = this.status?.recent_jobs ?? [];
+    const recentJobs = Array.isArray(this.status?.recent_jobs) ? this.status.recent_jobs : [];
     const recentHtml =
       recentJobs.length > 0
         ? `<div class="cluster-wb-recent-block" data-cluster-recent-jobs>
@@ -1219,13 +1356,13 @@ export class ClusterWorkbenchPanel {
             <div class="cluster-wb-table-wrap"><table class="cluster-wb-table">
               <thead>
                 <tr>
-                  <th>Job ID</th>
-                  <th>Name</th>
-                  <th>Partition</th>
-                  <th>State</th>
-                  <th>Exit</th>
-                  <th>Elapsed</th>
-                  <th>Logs</th>
+                  <th scope="col">Job ID</th>
+                  <th scope="col">Name</th>
+                  <th scope="col">Partition</th>
+                  <th scope="col">State</th>
+                  <th scope="col">Exit</th>
+                  <th scope="col">Elapsed</th>
+                  <th scope="col">Logs</th>
                 </tr>
               </thead>
               <tbody>
@@ -1303,23 +1440,23 @@ export class ClusterWorkbenchPanel {
         : `<div class="cluster-wb-table-wrap"><table class="cluster-wb-table">
             <thead>
               <tr>
-                <th>Partition</th>
-                <th>Avail</th>
-                <th>State</th>
-                <th>Nodes (Idle/Tot)</th>
-                <th>CPUs</th>
-                <th>GRES</th>
-                <th>Limit</th>
+                <th scope="col">Partition</th>
+                <th scope="col">Avail</th>
+                <th scope="col">State</th>
+                <th scope="col">Nodes (Idle/Tot)</th>
+                <th scope="col">CPUs</th>
+                <th scope="col">GRES</th>
+                <th scope="col">Limit</th>
               </tr>
             </thead>
             <tbody>
               ${parts
                 .map(
-                  (p) => `<tr class="cluster-wb-part-row" tabindex="0" role="button" data-cursor="pointer" aria-label="Use partition ${escapeHtml(p.name)} in sbatch builder" data-cluster-pick-part="${escapeHtml(p.name)}" data-tooltip="Click or press Enter to use partition ${escapeHtml(p.name)} in sbatch builder">
+                  (p) => `<tr class="cluster-wb-part-row" tabindex="0" role="button" aria-pressed="${p.name === this.draft.partition ? 'true' : 'false'}" data-cursor="pointer" aria-label="Use partition ${escapeHtml(p.name)} in sbatch builder" data-cluster-pick-part="${escapeHtml(p.name)}" data-tooltip="Click or press Enter to use partition ${escapeHtml(p.name)} in sbatch builder">
                     <td><strong>${escapeHtml(p.name)}</strong>${p.is_default ? ' <span class="cluster-wb-state-badge" data-cluster-default-part>default</span>' : ''}</td>
                     <td>${escapeHtml(p.availability)}</td>
                     <td>${escapeHtml(p.state)}</td>
-                    <td>${typeof p.idle_nodes === 'number' ? `${p.idle_nodes} / ${p.nodes}` : String(p.nodes)}</td>
+                    <td>${typeof p.idle_nodes === 'number' && Number.isFinite(p.idle_nodes) ? `${p.idle_nodes} / ${Number.isFinite(p.nodes) ? p.nodes : 0}` : escapeHtml(String(p.nodes ?? ''))}</td>
                     <td>${escapeHtml(p.cpus_per_node)}</td>
                     <td><code>${escapeHtml(p.gres)}</code></td>
                     <td>${escapeHtml(p.timelimit)}</td>
@@ -1407,7 +1544,7 @@ export class ClusterWorkbenchPanel {
                       item.sbatchPreview && item.status === 'pending_approval'
                         ? `<details class="cluster-wb-dag-preview" open>
                             <summary data-cursor="pointer">Pending Approval Gate: sbatch Script Preview</summary>
-                            <pre class="cluster-wb-code" data-cluster-dag-sbatch-preview><code>${escapeHtml(item.sbatchPreview)}</code></pre>
+                            <pre class="cluster-wb-code" tabindex="0" aria-label="Pending sbatch script preview" data-cluster-dag-sbatch-preview><code>${escapeHtml(truncateClusterHead(item.sbatchPreview, MAX_DAG_SBATCH_PREVIEW_CHARS))}</code></pre>
                           </details>`
                         : ''
                     }
@@ -1479,10 +1616,10 @@ export class ClusterWorkbenchPanel {
           </div>
           ${
             this.preview.warnings.length > 0
-              ? `<div class="cluster-wb-notice">${this.preview.warnings.map((w) => `<div>${escapeHtml(w)}</div>`).join('')}</div>`
+              ? `<div class="cluster-wb-notice" role="status">${this.preview.warnings.map((w) => `<div>${escapeHtml(w)}</div>`).join('')}</div>`
               : ''
           }
-          <pre class="cluster-wb-code"><code>${escapeHtml(this.preview.script)}</code></pre>
+          <pre class="cluster-wb-code" tabindex="0" aria-label="Generated sbatch script preview"><code>${escapeHtml(truncateClusterHead(this.preview.script, MAX_CLUSTER_PREVIEW_CHARS))}</code></pre>
         </div>
       `
         : '';
@@ -1721,8 +1858,16 @@ export class ClusterWorkbenchPanel {
 
     card.querySelector<HTMLButtonElement>('[data-cluster-copy-script]')?.addEventListener('click', () => {
       if (this.preview?.script) {
-        void copyTextToClipboard(this.preview.script);
-        this.onNotify?.('Copied sbatch script', this.preview.script_filename);
+        const filename = this.preview.script_filename;
+        void copyTextToClipboard(this.preview.script)
+          .then((ok) => {
+            if (!this.destroyed && ok) {
+              this.onNotify?.('Copied sbatch script', filename);
+            }
+          })
+          .catch(() => {
+            // Clipboard unavailable in this context
+          });
       }
     });
 
@@ -1741,9 +1886,20 @@ export class ClusterWorkbenchPanel {
       const submitEl = card.querySelector<HTMLButtonElement>('[data-cluster-submit-btn]');
       if (submitEl) {
         const currentPreview = this.hasCurrentPreview();
-        const canSub = Boolean(this.status?.binaries.sbatch) && currentPreview && this.confirmChecked && !this.submitting;
+        const sbatchAvail = Boolean(this.status?.binaries?.sbatch);
+        const canSub = sbatchAvail && currentPreview && this.confirmChecked && !this.submitting;
         submitEl.disabled = !canSub;
         submitEl.dataset.cursor = canSub ? 'pointer' : 'not-allowed';
+        submitEl.setAttribute(
+          'data-tooltip',
+          !currentPreview
+            ? 'Generate a current sbatch preview for these settings before confirming submission'
+            : !sbatchAvail
+              ? 'Slurm sbatch is unavailable on this host; download the preview script instead'
+              : this.confirmChecked
+                ? 'Write validated script to workspace and submit via argv-only sbatch'
+                : 'Confirm script review before submitting to Slurm',
+        );
       }
     });
 
@@ -1774,14 +1930,14 @@ export class ClusterWorkbenchPanel {
               <span>stdout ${this.logData.stdout_truncated ? '(truncated tail)' : ''}</span>
               <code>${escapeHtml(this.logData.stdout_path ?? 'none')}</code>
             </div>
-            <pre class="cluster-wb-code cluster-wb-log-pre">${escapeHtml(this.logData.stdout || '(empty stdout)')}</pre>
+            <pre class="cluster-wb-code cluster-wb-log-pre" tabindex="0" role="log" aria-label="Job stdout log">${escapeHtml(this.logData.stdout || '(empty stdout)')}</pre>
           </div>
           <div class="cluster-wb-log-pane">
             <div class="cluster-wb-log-head">
               <span>stderr ${this.logData.stderr_truncated ? '(truncated tail)' : ''}</span>
               <code>${escapeHtml(this.logData.stderr_path ?? 'none')}</code>
             </div>
-            <pre class="cluster-wb-code cluster-wb-log-pre">${escapeHtml(this.logData.stderr || '(empty stderr)')}</pre>
+            <pre class="cluster-wb-code cluster-wb-log-pre" tabindex="0" role="log" aria-label="Job stderr log">${escapeHtml(this.logData.stderr || '(empty stderr)')}</pre>
           </div>
         </div>
       `
@@ -1809,6 +1965,12 @@ export class ClusterWorkbenchPanel {
     const inputEl = card.querySelector<HTMLInputElement>('[data-cluster-log-job-id]');
     inputEl?.addEventListener('input', () => {
       this.selectedLogJobId = inputEl.value;
+    });
+    inputEl?.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        void this.loadJobLogs(this.selectedLogJobId);
+      }
     });
     card.querySelector<HTMLButtonElement>('[data-cluster-load-logs]')?.addEventListener('click', () => {
       void this.loadJobLogs(this.selectedLogJobId);

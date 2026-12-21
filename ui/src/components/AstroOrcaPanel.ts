@@ -637,6 +637,9 @@ export function classifyEdgeState(
  * Collect the reachable downstream node IDs starting from `startNodeId` (inclusive).
  */
 export function collectDownstreamNodeIds(dag: WorkflowDag, startNodeId: string): string[] {
+  const edges = Array.isArray(dag?.edges) ? dag.edges : [];
+  const nodes = Array.isArray(dag?.nodes) ? dag.nodes : [];
+  const topoOrder = Array.isArray(dag?.topological_order) ? dag.topological_order : [];
   const visited = new Set<string>();
   const queue: string[] = [startNodeId];
   visited.add(startNodeId);
@@ -644,7 +647,7 @@ export function collectDownstreamNodeIds(dag: WorkflowDag, startNodeId: string):
   while (queue.length > 0) {
     const current = queue.shift();
     if (!current) continue;
-    for (const edge of dag.edges) {
+    for (const edge of edges) {
       if (edge.from === current && !visited.has(edge.to)) {
         visited.add(edge.to);
         queue.push(edge.to);
@@ -653,9 +656,9 @@ export function collectDownstreamNodeIds(dag: WorkflowDag, startNodeId: string):
   }
 
   const order =
-    dag.topological_order.length === dag.nodes.length
-      ? dag.topological_order
-      : dag.nodes.map((n) => n.id);
+    topoOrder.length === nodes.length
+      ? topoOrder
+      : nodes.map((n) => n.id);
   const ordered = order.filter((id) => visited.has(id));
   for (const id of visited) {
     if (!ordered.includes(id)) ordered.push(id);
@@ -671,8 +674,9 @@ export function estimateGateResourceImpact(
   dag: WorkflowDag,
   gateNode: DagNode,
 ): GateResourceEstimate {
+  const dagNodes = Array.isArray(dag?.nodes) ? dag.nodes : [];
   const reachableIds = collectDownstreamNodeIds(dag, gateNode.id);
-  const nodeMap = new Map(dag.nodes.map((n) => [n.id, n]));
+  const nodeMap = new Map(dagNodes.map((n) => [n.id, n]));
 
   let totalCpu = 0;
   let totalDisk = 0;
@@ -780,6 +784,9 @@ export function buildForkSubgraphRequest(
   dag: WorkflowDag,
   startNodeId: string,
 ): ForkSubgraphPayload | null {
+  if (!dag || !Array.isArray(dag.nodes) || !startNodeId) return null;
+  const dagEdges = Array.isArray(dag.edges) ? dag.edges : [];
+  const topoOrder = Array.isArray(dag.topological_order) ? dag.topological_order : [];
   const startNode = dag.nodes.find((n) => n.id === startNodeId);
   if (!startNode) return null;
 
@@ -793,7 +800,7 @@ export function buildForkSubgraphRequest(
   while (prereqQueue.length > 0) {
     const current = prereqQueue.shift();
     if (!current) continue;
-    for (const edge of dag.edges) {
+    for (const edge of dagEdges) {
       if (edge.to === current && !idSet.has(edge.from)) {
         idSet.add(edge.from);
         prereqQueue.push(edge.from);
@@ -802,8 +809,8 @@ export function buildForkSubgraphRequest(
   }
 
   const order =
-    dag.topological_order.length === dag.nodes.length
-      ? dag.topological_order
+    topoOrder.length === dag.nodes.length
+      ? topoOrder
       : dag.nodes.map((n) => n.id);
   const includedIds = order.filter((id) => idSet.has(id));
   for (const id of idSet) {
@@ -836,7 +843,7 @@ export function buildForkSubgraphRequest(
     });
   }
 
-  const edges: DagEdge[] = dag.edges
+  const edges: DagEdge[] = dagEdges
     .filter((e) => idSet.has(e.from) && idSet.has(e.to))
     .map((e) => ({
       from: e.from,
@@ -882,7 +889,8 @@ export function resolveKeyboardNextNodeId(
   }
 
   if (key === 'ArrowRight') {
-    const directChildren = dag.edges
+    const dagEdges = Array.isArray(dag?.edges) ? dag.edges : [];
+    const directChildren = dagEdges
       .filter((e) => e.from === currentNodeId)
       .map((e) => layout.byId.get(e.to))
       .filter((entry): entry is DagLayoutNode => Boolean(entry))
@@ -898,7 +906,8 @@ export function resolveKeyboardNextNodeId(
   }
 
   if (key === 'ArrowLeft') {
-    const directParents = dag.edges
+    const dagEdges = Array.isArray(dag?.edges) ? dag.edges : [];
+    const directParents = dagEdges
       .filter((e) => e.to === currentNodeId)
       .map((e) => layout.byId.get(e.from))
       .filter((entry): entry is DagLayoutNode => Boolean(entry))
@@ -930,6 +939,39 @@ const MAX_ARTIFACT_PREVIEW_CHARS = 16_000;
 const MAX_SBATCH_PREVIEW_CHARS = 16_000;
 const MAX_SLURM_LOG_CHARS = 16_000;
 const MAX_SLURM_WARNINGS = 50;
+const MAX_DAG_NODES = 200;
+const MAX_DAG_EDGES = 500;
+const MAX_ORCA_ERROR_CHARS = 400;
+const ORCA_SECRET_LITERAL_RE =
+  /(?:[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/=-]{6,}|[Bb][Aa][Ss][Ii][Cc]\s+[A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b)/g;
+const ORCA_SECRET_QUERY_RE =
+  /(?:(?<![A-Za-z0-9_-])|(?<=%(?:3[Ff]|26|3[Bb]|20|22|27)))(x-tng-api-key|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|code[_-]?verifier|password|secret|token)(=|%3[Dd])(?:(?!%(?:26|23|3[Bb]|20|22|27))[^\s&;#"'<>])+/gi;
+const ORCA_SECRET_KV_RE =
+  /(\\"|["']?)\b(x-tng-api-key|proxy-authorization|authorization|set-cookie|cookie|passwd|pwd|password|client[_-]?secret|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|code[_-]?verifier|api[_-]?key|secret|token)\1\s*([:=])\s*(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:(?:bearer|basic|token|api[_-]?key|key|oauth)\s+)?[^\s&,;}\]"'<>]+)/gi;
+const ORCA_URL_USERINFO_RE = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@?#]+@/g;
+
+function sanitizeOrcaErrorText(raw: string, maxLen = MAX_ORCA_ERROR_CHARS): string {
+  if (typeof raw !== 'string') return '';
+  const bounded = raw.length > 4096 ? raw.slice(0, 4096) : raw;
+  let stripped = '';
+  for (let i = 0; i < bounded.length; i += 1) {
+    const code = bounded.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      stripped += ' ';
+    } else if (code >= 0x20 && code !== 0x7f) {
+      stripped += bounded[i];
+    }
+  }
+  const redacted = stripped
+    .replace(ORCA_URL_USERINFO_RE, '$1[redacted]@')
+    .replace(ORCA_SECRET_LITERAL_RE, '[redacted]')
+    .replace(ORCA_SECRET_QUERY_RE, '$1$2[redacted]')
+    .replace(ORCA_SECRET_KV_RE, '$1$2$1$3[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (redacted.length <= maxLen) return redacted;
+  return `${redacted.slice(0, Math.max(1, maxLen - 3)).trimEnd()}...`;
+}
 
 const VALID_WORKER_STATES: ReadonlySet<WorkerState> = new Set([
   'idle',
@@ -1065,7 +1107,7 @@ function normalizeDagNode(raw: unknown): DagNode | null {
       typeof raw.completed_at_ms === 'number' && Number.isFinite(raw.completed_at_ms)
         ? raw.completed_at_ms
         : null,
-    error: typeof raw.error === 'string' ? raw.error : null,
+    error: typeof raw.error === 'string' ? sanitizeOrcaErrorText(raw.error) : null,
   };
 }
 
@@ -1089,10 +1131,16 @@ function normalizeWorkflowDag(raw: unknown): WorkflowDag | null {
     ? (rawWorkerState as WorkerState)
     : status;
   const nodes = Array.isArray(raw.nodes)
-    ? raw.nodes.map(normalizeDagNode).filter((n): n is DagNode => n !== null)
+    ? raw.nodes
+        .map(normalizeDagNode)
+        .filter((n): n is DagNode => n !== null)
+        .slice(0, MAX_DAG_NODES)
     : [];
   const edges = Array.isArray(raw.edges)
-    ? raw.edges.map(normalizeDagEdge).filter((e): e is DagEdge => e !== null)
+    ? raw.edges
+        .map(normalizeDagEdge)
+        .filter((e): e is DagEdge => e !== null)
+        .slice(0, MAX_DAG_EDGES)
     : [];
   const executionLog: ExecutionLogEntry[] = Array.isArray(raw.execution_log)
     ? raw.execution_log
@@ -1328,10 +1376,11 @@ export class AstroOrcaPanel {
       }
     }
     if (!res.ok) {
-      const detail =
+      const detailRaw =
         isRecord(parsed) && typeof parsed.error === 'string' && parsed.error.trim()
           ? parsed.error.trim()
           : textFallbackError;
+      const detail = detailRaw ? sanitizeOrcaErrorText(detailRaw) : '';
       const msg = detail
         ? detail.includes(`HTTP ${res.status}`)
           ? detail
@@ -1397,7 +1446,9 @@ export class AstroOrcaPanel {
       if (isAbortError(err, ctrl.signal) || this.destroyed || this.slurmStatusAbort !== ctrl) {
         return null;
       }
-      this.errorMessage = err instanceof Error ? err.message : 'Unable to query node Slurm status.';
+      this.errorMessage = sanitizeOrcaErrorText(
+        err instanceof Error ? err.message : 'Unable to query node Slurm status.',
+      );
       return null;
     } finally {
       if (this.slurmStatusAbort === ctrl) {
@@ -1453,6 +1504,7 @@ export class AstroOrcaPanel {
   }
 
   mount(container: HTMLElement): void {
+    if (this.destroyed) return;
     this.containerEl = container;
     this.render();
     if (!this.loadedOnce) {
@@ -1483,11 +1535,13 @@ export class AstroOrcaPanel {
     this.runningDagId = null;
     this.cancelling = false;
     this.loadingSlurmStatus = false;
+    this.renderedNodeEls.clear();
     this.containerEl = null;
   }
 
   isMountedIn(container: HTMLElement): boolean {
     return (
+      !this.destroyed &&
       this.containerEl === container &&
       (container.querySelector('[data-astro-orca-panel]') !== null ||
         container.querySelector('[data-orca-floated-placeholder]') !== null)
@@ -1507,6 +1561,7 @@ export class AstroOrcaPanel {
     this.runningDagId = null;
     this.cancelling = false;
     this.loadingSlurmStatus = false;
+    this.renderedNodeEls.clear();
     this.containerEl = null;
     this.dockStudio();
   }
@@ -1516,6 +1571,7 @@ export class AstroOrcaPanel {
    * window so users can position it right next to the 3D Render Studio.
    */
   floatStudio(): FloatingWindowHandle | null {
+    if (this.destroyed) return null;
     this.onBeforeFloat?.();
     if (this.floatingHandle) {
       this.floatingHandle.restore();
@@ -1528,29 +1584,35 @@ export class AstroOrcaPanel {
     host.setAttribute('data-orca-floating-host', '');
     this.floatingHostEl = host;
 
-    const handle = this.windowManager.openWindow({
-      id: FLOATING_DAG_WINDOW_ID,
-      title: 'Visual Science DAG',
-      badge: 'Astro-Orca',
-      content: host,
-      width: 920,
-      height: 640,
-      minWidth: 520,
-      minHeight: 380,
-      onClose: () => {
-        if (this.floatingHandle === null && this.floatingHostEl === null) return;
-        this.floatingHandle = null;
-        this.floatingHostEl = null;
-        if (!this.containerEl) {
-          this.clearSlurmPollTimer();
-          this.slurmStatusAbort?.abort();
-          this.slurmStatusAbort = null;
-          this.loadingSlurmStatus = false;
-        }
-        this.onFloatChange?.(false);
-        this.render();
-      },
-    });
+    let handle: FloatingWindowHandle;
+    try {
+      handle = this.windowManager.openWindow({
+        id: FLOATING_DAG_WINDOW_ID,
+        title: 'Visual Science DAG',
+        badge: 'Astro-Orca',
+        content: host,
+        width: 920,
+        height: 640,
+        minWidth: 520,
+        minHeight: 380,
+        onClose: () => {
+          if (this.floatingHandle === null && this.floatingHostEl === null) return;
+          this.floatingHandle = null;
+          this.floatingHostEl = null;
+          if (!this.containerEl) {
+            this.clearSlurmPollTimer();
+            this.slurmStatusAbort?.abort();
+            this.slurmStatusAbort = null;
+            this.loadingSlurmStatus = false;
+          }
+          this.onFloatChange?.(false);
+          this.render();
+        },
+      });
+    } catch (err) {
+      this.floatingHostEl = null;
+      throw err;
+    }
 
     this.floatingHandle = handle;
     this.onFloatChange?.(true);
@@ -1618,7 +1680,7 @@ export class AstroOrcaPanel {
       } else {
         errors.push(
           tplRes.err instanceof Error
-            ? `Failed to load starter templates: ${tplRes.err.message}`
+            ? `Failed to load starter templates: ${sanitizeOrcaErrorText(tplRes.err.message)}`
             : 'Failed to load starter templates.',
         );
       }
@@ -1662,7 +1724,7 @@ export class AstroOrcaPanel {
       } else {
         errors.push(
           dagRes.err instanceof Error
-            ? `Failed to load workflow DAGs: ${dagRes.err.message}`
+            ? `Failed to load workflow DAGs: ${sanitizeOrcaErrorText(dagRes.err.message)}`
             : 'Failed to load workflow DAGs.',
         );
       }
@@ -1673,8 +1735,9 @@ export class AstroOrcaPanel {
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      this.errorMessage =
-        err instanceof Error ? err.message : 'Unable to reach Astro-Orca orchestrator API.';
+      this.errorMessage = sanitizeOrcaErrorText(
+        err instanceof Error ? err.message : 'Unable to reach Astro-Orca orchestrator API.',
+      );
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
@@ -1745,7 +1808,9 @@ export class AstroOrcaPanel {
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      this.errorMessage = err instanceof Error ? err.message : 'Unable to create workflow DAG.';
+      this.errorMessage = sanitizeOrcaErrorText(
+        err instanceof Error ? err.message : 'Unable to create workflow DAG.',
+      );
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
@@ -1800,7 +1865,9 @@ export class AstroOrcaPanel {
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      this.errorMessage = err instanceof Error ? err.message : 'Unable to fork workflow DAG.';
+      this.errorMessage = sanitizeOrcaErrorText(
+        err instanceof Error ? err.message : 'Unable to fork workflow DAG.',
+      );
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
@@ -1857,7 +1924,9 @@ export class AstroOrcaPanel {
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      this.errorMessage = err instanceof Error ? err.message : 'Unable to switch execution mode.';
+      this.errorMessage = sanitizeOrcaErrorText(
+        err instanceof Error ? err.message : 'Unable to switch execution mode.',
+      );
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
@@ -1909,7 +1978,9 @@ export class AstroOrcaPanel {
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      this.errorMessage = err instanceof Error ? err.message : 'Unable to run workflow DAG.';
+      this.errorMessage = sanitizeOrcaErrorText(
+        err instanceof Error ? err.message : 'Unable to run workflow DAG.',
+      );
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.runningDagId = null;
@@ -1966,7 +2037,9 @@ export class AstroOrcaPanel {
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      this.errorMessage = err instanceof Error ? err.message : 'Unable to submit approval decision.';
+      this.errorMessage = sanitizeOrcaErrorText(
+        err instanceof Error ? err.message : 'Unable to submit approval decision.',
+      );
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
@@ -2014,7 +2087,9 @@ export class AstroOrcaPanel {
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      this.errorMessage = err instanceof Error ? err.message : 'Unable to retry node.';
+      this.errorMessage = sanitizeOrcaErrorText(
+        err instanceof Error ? err.message : 'Unable to retry node.',
+      );
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.busy = false;
@@ -2054,7 +2129,9 @@ export class AstroOrcaPanel {
       }
     } catch (err) {
       if (seq !== this.requestSeq || ctrl.signal.aborted || this.destroyed) return;
-      this.errorMessage = err instanceof Error ? err.message : 'Unable to cancel workflow DAG.';
+      this.errorMessage = sanitizeOrcaErrorText(
+        err instanceof Error ? err.message : 'Unable to cancel workflow DAG.',
+      );
     } finally {
       if (seq === this.requestSeq && !ctrl.signal.aborted && !this.destroyed) {
         this.cancelling = false;
@@ -2066,7 +2143,9 @@ export class AstroOrcaPanel {
     }
   }
 
-  private captureFocusSelector(container: HTMLElement): string | null {
+  private captureFocusSelector(
+    container: HTMLElement,
+  ): { selector: string; selectionStart: number | null; selectionEnd: number | null } | null {
     if (typeof document === 'undefined') return null;
     const active = document.activeElement;
     if (!(active instanceof HTMLElement) || typeof container.contains !== 'function' || !container.contains(active)) {
@@ -2076,17 +2155,53 @@ export class AstroOrcaPanel {
       typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
         ? CSS.escape(v)
         : v.replace(/["\\]/g, '\\$&');
+    let selector: string | null = null;
     const nodeSelect = active.getAttribute('data-orca-node-select');
-    if (nodeSelect) return `[data-orca-node-select="${esc(nodeSelect)}"]`;
     const nodeId = active.getAttribute('data-orca-node-id');
-    if (nodeId) return `[data-orca-node-select="${esc(nodeId)}"]`;
-    if (active.hasAttribute('data-orca-template-select')) return '[data-orca-template-select]';
-    if (active.hasAttribute('data-orca-dag-select')) return '[data-orca-dag-select]';
-    if (active.hasAttribute('data-orca-refresh')) return '[data-orca-refresh]';
-    if (active.hasAttribute('data-orca-instantiate')) return '[data-orca-instantiate]';
-    if (active.hasAttribute('data-orca-run')) return '[data-orca-run]';
-    if (active.hasAttribute('data-orca-cancel')) return '[data-orca-cancel]';
-    return null;
+    const bannerNote = active.getAttribute('data-orca-banner-note');
+    const inspectorNote = active.getAttribute('data-orca-inspector-note');
+    const bannerApprove = active.getAttribute('data-orca-banner-approve');
+    const bannerReject = active.getAttribute('data-orca-banner-reject');
+    const bannerInspect = active.getAttribute('data-orca-banner-inspect');
+    const inspectorApprove = active.getAttribute('data-orca-inspector-approve');
+    const inspectorReject = active.getAttribute('data-orca-inspector-reject');
+    const forkNode = active.getAttribute('data-orca-fork-node');
+    const retryNode = active.getAttribute('data-orca-retry-node');
+    const refreshSlurm = active.getAttribute('data-orca-refresh-slurm-status');
+    if (nodeSelect) selector = `[data-orca-node-select="${esc(nodeSelect)}"]`;
+    else if (nodeId) selector = `[data-orca-node-select="${esc(nodeId)}"]`;
+    else if (bannerNote) selector = `[data-orca-banner-note="${esc(bannerNote)}"]`;
+    else if (inspectorNote) selector = `[data-orca-inspector-note="${esc(inspectorNote)}"]`;
+    else if (bannerApprove) selector = `[data-orca-banner-approve="${esc(bannerApprove)}"]`;
+    else if (bannerReject) selector = `[data-orca-banner-reject="${esc(bannerReject)}"]`;
+    else if (bannerInspect) selector = `[data-orca-banner-inspect="${esc(bannerInspect)}"]`;
+    else if (inspectorApprove) selector = `[data-orca-inspector-approve="${esc(inspectorApprove)}"]`;
+    else if (inspectorReject) selector = `[data-orca-inspector-reject="${esc(inspectorReject)}"]`;
+    else if (forkNode) selector = `[data-orca-fork-node="${esc(forkNode)}"]`;
+    else if (retryNode) selector = `[data-orca-retry-node="${esc(retryNode)}"]`;
+    else if (refreshSlurm) selector = `[data-orca-refresh-slurm-status="${esc(refreshSlurm)}"]`;
+    else if (active.hasAttribute('data-orca-template-select')) selector = '[data-orca-template-select]';
+    else if (active.hasAttribute('data-orca-execution-mode')) selector = '[data-orca-execution-mode]';
+    else if (active.hasAttribute('data-orca-dag-select')) selector = '[data-orca-dag-select]';
+    else if (active.hasAttribute('data-orca-toggle-mode')) selector = '[data-orca-toggle-mode]';
+    else if (active.hasAttribute('data-orca-toggle-drawer')) selector = '[data-orca-toggle-drawer]';
+    else if (active.hasAttribute('data-orca-close-drawer')) selector = '[data-orca-close-drawer]';
+    else if (active.hasAttribute('data-orca-float-studio')) selector = '[data-orca-float-studio]';
+    else if (active.hasAttribute('data-orca-dock-studio')) selector = '[data-orca-dock-studio]';
+    else if (active.hasAttribute('data-orca-refresh')) selector = '[data-orca-refresh]';
+    else if (active.hasAttribute('data-orca-instantiate')) selector = '[data-orca-instantiate]';
+    else if (active.hasAttribute('data-orca-run')) selector = '[data-orca-run]';
+    else if (active.hasAttribute('data-orca-cancel')) selector = '[data-orca-cancel]';
+    if (!selector) return null;
+    const isTextInput =
+      typeof HTMLInputElement !== 'undefined' &&
+      active instanceof HTMLInputElement &&
+      active.type === 'text';
+    return {
+      selector,
+      selectionStart: isTextInput ? active.selectionStart : null,
+      selectionEnd: isTextInput ? active.selectionEnd : null,
+    };
   }
 
   render(): void {
@@ -2159,7 +2274,7 @@ export class AstroOrcaPanel {
   }
 
   private renderStudioInto(target: HTMLElement, floatedMode: boolean): void {
-    const focusSelector = this.captureFocusSelector(target);
+    const focusState = this.captureFocusSelector(target);
     target.innerHTML = '';
     this.renderedNodeEls.clear();
 
@@ -2222,15 +2337,24 @@ export class AstroOrcaPanel {
       this.pendingFocusNodeId = null;
       const focusEl = this.renderedNodeEls.get(focusId) ?? null;
       focusEl?.focus?.();
-    } else if (focusSelector && typeof target.querySelector === 'function') {
+    } else if (focusState && typeof target.querySelector === 'function') {
       try {
-        const focusTarget = target.querySelector<HTMLElement>(focusSelector);
+        const focusTarget = target.querySelector<HTMLElement>(focusState.selector);
         if (
           focusTarget &&
           typeof focusTarget.focus === 'function' &&
           !(focusTarget as HTMLButtonElement).disabled
         ) {
           focusTarget.focus({ preventScroll: true });
+          if (
+            typeof HTMLInputElement !== 'undefined' &&
+            focusTarget instanceof HTMLInputElement &&
+            focusTarget.type === 'text' &&
+            focusState.selectionStart !== null &&
+            focusState.selectionEnd !== null
+          ) {
+            focusTarget.setSelectionRange(focusState.selectionStart, focusState.selectionEnd);
+          }
         }
       } catch {
         // Ignore focus/selector errors in non-interactive environments
@@ -2679,6 +2803,7 @@ export class AstroOrcaPanel {
     const layout = computeDagLayers(dag);
     const viewport = document.createElement('div');
     viewport.className = 'astro-orca-graph-viewport';
+    viewport.tabIndex = 0;
     viewport.setAttribute('data-orca-graph', '');
     viewport.setAttribute('role', 'region');
     viewport.setAttribute(
@@ -2741,9 +2866,10 @@ export class AstroOrcaPanel {
       marker.append(arrowPath);
       return marker;
     };
+    const safeDagMarkerId = dag.id.replace(/[^A-Za-z0-9_-]/g, '_');
     defs.append(
-      makeMarker(`orca-arrow-${dag.id}`, 'astro-orca-arrow-idle'),
-      makeMarker(`orca-arrow-active-${dag.id}`, 'astro-orca-arrow-active'),
+      makeMarker(`orca-arrow-${safeDagMarkerId}`, 'astro-orca-arrow-idle'),
+      makeMarker(`orca-arrow-active-${safeDagMarkerId}`, 'astro-orca-arrow-active'),
     );
     svg.append(defs);
 
@@ -2762,8 +2888,8 @@ export class AstroOrcaPanel {
       path.setAttribute(
         'marker-end',
         edgeState.active || edgeState.flowing
-          ? `url(#orca-arrow-active-${dag.id})`
-          : `url(#orca-arrow-${dag.id})`,
+          ? `url(#orca-arrow-active-${safeDagMarkerId})`
+          : `url(#orca-arrow-${safeDagMarkerId})`,
       );
       svg.append(path);
     }
@@ -3213,6 +3339,9 @@ export class AstroOrcaPanel {
           if (live.stdout_tail) {
             const logPre = document.createElement('pre');
             logPre.className = 'astro-orca-artifact-pre';
+            logPre.tabIndex = 0;
+            logPre.setAttribute('role', 'log');
+            logPre.setAttribute('aria-label', 'Live Slurm stdout log tail');
             logPre.textContent = truncateTail(live.stdout_tail, MAX_SLURM_LOG_CHARS);
             liveBox.append(logPre);
           }
@@ -3266,6 +3395,8 @@ export class AstroOrcaPanel {
             preLabel.textContent = 'Validated sbatch Script Preview';
             const pre = document.createElement('pre');
             pre.className = 'astro-orca-artifact-pre astro-orca-sbatch-pre';
+            pre.tabIndex = 0;
+            pre.setAttribute('aria-label', 'Validated sbatch script preview');
             pre.setAttribute('data-orca-gate-sbatch-preview', selected.id);
             pre.textContent = truncateHead(sbatchPreview, MAX_SBATCH_PREVIEW_CHARS);
             gateBox.append(preLabel, pre);
@@ -3353,7 +3484,7 @@ export class AstroOrcaPanel {
           dd.textContent =
             typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
               ? String(value)
-              : JSON.stringify(value);
+              : safePrettyJson(value, 500);
           paramGrid.append(dt, dd);
         }
         drawer.append(paramGrid);
@@ -3404,6 +3535,8 @@ export class AstroOrcaPanel {
         summary.textContent = `${selected.output_artifact.name} (${selected.output_artifact.mime_type}): ${selected.output_artifact.summary}`;
         const pre = document.createElement('pre');
         pre.className = 'astro-orca-artifact-pre';
+        pre.tabIndex = 0;
+        pre.setAttribute('aria-label', 'Node output artifact JSON preview');
         pre.setAttribute('data-orca-artifact-preview', selected.output_artifact.id);
         pre.textContent = safePrettyJson(selected.output_artifact.payload, MAX_ARTIFACT_PREVIEW_CHARS);
         drawer.append(artModeBadge, summary, pre);

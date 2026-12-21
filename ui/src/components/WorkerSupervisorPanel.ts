@@ -289,7 +289,7 @@ export function matchWorkerForDagHint(
   workers: readonly WorkerRecord[],
   hint: WorkerFocusHint,
 ): WorkerRecord | null {
-  if (workers.length === 0) return null;
+  if (!Array.isArray(workers) || workers.length === 0 || !hint) return null;
   const slurmId = hint.slurmJobId?.trim().toLowerCase() ?? '';
   if (slurmId) {
     const byJob = workers.find(
@@ -337,6 +337,36 @@ const MAX_WORKER_ARTIFACTS = 200;
 const MAX_WORKER_MESSAGES = 200;
 const MAX_STALLED_WORKERS = 100;
 const MAX_ERROR_TEXT_CHARS = 400;
+const WORKER_SECRET_LITERAL_RE =
+  /(?:[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/=-]{6,}|[Bb][Aa][Ss][Ii][Cc]\s+[A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b)/g;
+const WORKER_SECRET_QUERY_RE =
+  /(?:(?<![A-Za-z0-9_-])|(?<=%(?:3[Ff]|26|3[Bb]|20|22|27)))(x-tng-api-key|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|api[_-]?key|code[_-]?verifier|password|secret|token)(=|%3[Dd])(?:(?!%(?:26|23|3[Bb]|20|22|27))[^\s&;#"'<>])+/gi;
+const WORKER_SECRET_KV_RE =
+  /(\\"|["']?)\b(x-tng-api-key|proxy-authorization|authorization|set-cookie|cookie|passwd|pwd|password|client[_-]?secret|live[_-]?token|session[_-]?token|auth[_-]?token|bearer[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|code[_-]?verifier|api[_-]?key|secret|token)\1\s*([:=])\s*(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:(?:bearer|basic|token|api[_-]?key|key|oauth)\s+)?[^\s&,;}\]"'<>]+)/gi;
+const WORKER_URL_USERINFO_RE = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@?#]+@/g;
+
+function sanitizeWorkerErrorText(raw: string, maxLen = MAX_ERROR_TEXT_CHARS): string {
+  if (typeof raw !== 'string') return '';
+  const bounded = raw.length > 4096 ? raw.slice(0, 4096) : raw;
+  let stripped = '';
+  for (let i = 0; i < bounded.length; i += 1) {
+    const code = bounded.charCodeAt(i);
+    if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      stripped += ' ';
+    } else if (code >= 0x20 && code !== 0x7f) {
+      stripped += bounded[i];
+    }
+  }
+  const redacted = stripped
+    .replace(WORKER_URL_USERINFO_RE, '$1[redacted]@')
+    .replace(WORKER_SECRET_LITERAL_RE, '[redacted]')
+    .replace(WORKER_SECRET_QUERY_RE, '$1$2[redacted]')
+    .replace(WORKER_SECRET_KV_RE, '$1$2$1$3[redacted]')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (redacted.length <= maxLen) return redacted;
+  return `${redacted.slice(0, Math.max(1, maxLen - 3)).trimEnd()}...`;
+}
 
 const VALID_WORKER_KINDS: ReadonlySet<WorkerKind> = new Set([
   'python_science',
@@ -458,7 +488,7 @@ function normalizeWorkerRecord(raw: unknown): WorkerRecord | null {
       typeof raw.exit_code === 'number' && Number.isFinite(raw.exit_code)
         ? raw.exit_code
         : null,
-    error: typeof raw.error === 'string' ? raw.error : null,
+    error: typeof raw.error === 'string' ? sanitizeWorkerErrorText(raw.error) : null,
     pid: typeof raw.pid === 'number' && Number.isFinite(raw.pid) ? raw.pid : null,
     command_preview: typeof raw.command_preview === 'string' ? raw.command_preview : '',
     stdout_tail: boundLogLines(raw.stdout_tail),
@@ -614,6 +644,9 @@ export class WorkerSupervisorPanel {
    * Astro-Orca DAG node.
    */
   public focusForDagNode(hint: WorkerFocusHint): void {
+    if (this.destroyed || !hint || typeof hint !== 'object') {
+      return;
+    }
     this.focusHint = { ...hint };
     const matched = matchWorkerForDagHint(this.workers, this.focusHint);
     if (matched) {
@@ -696,19 +729,21 @@ export class WorkerSupervisorPanel {
     try {
       const [listRes, healthRes] = await Promise.all([
         this.fetchFn(`${this.apiBase}/api/workers`, { signal: ctrl.signal }),
-        this.fetchFn(`${this.apiBase}/api/workers/health`, { signal: ctrl.signal }),
+        this.fetchFn(`${this.apiBase}/api/workers/health`, { signal: ctrl.signal }).catch(
+          () => null,
+        ),
       ]);
 
       if (!isCurrent()) {
         return;
       }
 
-      if (!listRes.ok) {
-        const errText = await readErrorText(listRes);
+      if (!listRes || !listRes.ok) {
+        const errText = listRes ? await readErrorText(listRes) : 'No response';
         if (!isCurrent()) {
           return;
         }
-        this.errorBanner = `Failed to load workers (${listRes.status}): ${errText}`;
+        this.errorBanner = `Failed to load workers (${listRes ? listRes.status : 'network'}): ${errText}`;
         return;
       }
 
@@ -737,7 +772,7 @@ export class WorkerSupervisorPanel {
       this.workers = parsedWorkers;
       this.errorBanner = null;
 
-      if (healthRes.ok) {
+      if (healthRes && healthRes.ok) {
         try {
           const rawHealth = await healthRes.json();
           if (!isCurrent()) {
@@ -787,7 +822,7 @@ export class WorkerSupervisorPanel {
       if (isAbortError(err, ctrl.signal) || !isCurrent()) {
         return;
       }
-      this.errorBanner = `Worker runtime unreachable: ${err instanceof Error ? err.message : String(err)}`;
+      this.errorBanner = `Worker runtime unreachable: ${sanitizeWorkerErrorText(err instanceof Error ? err.message : String(err))}`;
     } finally {
       if (this.activeAbort === ctrl) {
         this.activeAbort = null;
@@ -859,7 +894,7 @@ export class WorkerSupervisorPanel {
       if (isAbortError(err, ctrl.signal) || this.destroyed || epoch !== this.mountEpoch) {
         return null;
       }
-      this.errorBanner = `Spawn error: ${err instanceof Error ? err.message : String(err)}`;
+      this.errorBanner = `Spawn error: ${sanitizeWorkerErrorText(err instanceof Error ? err.message : String(err))}`;
       return null;
     } finally {
       this.mutationAborts.delete(ctrl);
@@ -873,7 +908,7 @@ export class WorkerSupervisorPanel {
   }
 
   public async killWorker(id: string): Promise<boolean> {
-    if (this.destroyed || this.killingIds.has(id)) {
+    if (this.destroyed || !id.trim() || this.killingIds.has(id)) {
       return false;
     }
     const ctrl = new AbortController();
@@ -918,7 +953,7 @@ export class WorkerSupervisorPanel {
       if (isAbortError(err, ctrl.signal) || this.destroyed || epoch !== this.mountEpoch) {
         return false;
       }
-      this.errorBanner = `Kill error: ${err instanceof Error ? err.message : String(err)}`;
+      this.errorBanner = `Kill error: ${sanitizeWorkerErrorText(err instanceof Error ? err.message : String(err))}`;
       return false;
     } finally {
       this.mutationAborts.delete(ctrl);
@@ -932,7 +967,7 @@ export class WorkerSupervisorPanel {
   }
 
   public async sendMessage(id: string, sender: string, body: string): Promise<boolean> {
-    if (this.destroyed || this.sendingMessage) {
+    if (this.destroyed || !id.trim() || this.sendingMessage) {
       return false;
     }
     const trimmedBody = body.trim();
@@ -995,7 +1030,7 @@ export class WorkerSupervisorPanel {
       if (isAbortError(err, ctrl.signal) || this.destroyed || epoch !== this.mountEpoch) {
         return false;
       }
-      this.errorBanner = `Message error: ${err instanceof Error ? err.message : String(err)}`;
+      this.errorBanner = `Message error: ${sanitizeWorkerErrorText(err instanceof Error ? err.message : String(err))}`;
       return false;
     } finally {
       this.mutationAborts.delete(ctrl);
@@ -1097,6 +1132,7 @@ export class WorkerSupervisorPanel {
       } else {
         const errBox = document.createElement('div');
         errBox.className = 'worker-sup-alert';
+        errBox.setAttribute('role', 'alert');
         errBox.setAttribute('data-worker-detail-error', w.id);
         errBox.textContent = w.error;
         const header = existingInspector.querySelector('.worker-sup-detail-header');
@@ -1230,6 +1266,7 @@ export class WorkerSupervisorPanel {
     spawnBtn.type = 'button';
     spawnBtn.className = 'agent-ws-btn agent-ws-btn-primary';
     spawnBtn.setAttribute('data-worker-open-spawn', '');
+    spawnBtn.setAttribute('aria-expanded', this.spawnDialogOpen ? 'true' : 'false');
     spawnBtn.setAttribute(
       'data-tooltip',
       'Open the Spawn Worker form to launch an isolated worker slot',
@@ -1360,6 +1397,15 @@ export class WorkerSupervisorPanel {
     card.setAttribute('role', 'region');
     card.setAttribute('aria-label', 'Spawn Worker Dialog');
     card.setAttribute('data-worker-spawn-dialog', '');
+    card.addEventListener('keydown', (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.spawnDialogOpen = false;
+        this.render();
+        this.container?.querySelector<HTMLButtonElement>('[data-worker-open-spawn]')?.focus();
+      }
+    });
 
     const title = document.createElement('h4');
     title.className = 'worker-sup-subhead';
@@ -1781,6 +1827,7 @@ export class WorkerSupervisorPanel {
     if (w.error) {
       const errBox = document.createElement('div');
       errBox.className = 'worker-sup-alert';
+      errBox.setAttribute('role', 'alert');
       errBox.setAttribute('data-worker-detail-error', w.id);
       errBox.textContent = w.error;
       col.append(errBox);
@@ -1795,6 +1842,9 @@ export class WorkerSupervisorPanel {
     logTitle.textContent = `Live Log Tail (${w.stdout_tail.length} lines)`;
     const logPre = document.createElement('pre');
     logPre.className = 'worker-sup-log-tail';
+    logPre.tabIndex = 0;
+    logPre.setAttribute('role', 'log');
+    logPre.setAttribute('aria-label', 'Selected worker live log tail');
     logPre.setAttribute('data-worker-log-tail', '');
     logPre.textContent =
       w.stdout_tail.length > 0
@@ -1814,6 +1864,9 @@ export class WorkerSupervisorPanel {
 
     const feed = document.createElement('div');
     feed.className = 'worker-sup-message-feed';
+    feed.setAttribute('role', 'log');
+    feed.setAttribute('aria-live', 'polite');
+    feed.setAttribute('aria-label', 'Inter-agent message feed');
     feed.setAttribute('data-worker-message-feed', '');
     this.populateMessageFeed(feed, w.messages);
     msgSection.append(feed);
@@ -1911,10 +1964,10 @@ async function readErrorText(res: Response): Promise<string> {
   try {
     const data = (await res.json()) as unknown;
     if (isRecord(data) && typeof data.error === 'string' && data.error.trim()) {
-      return data.error.trim().slice(0, MAX_ERROR_TEXT_CHARS);
+      return sanitizeWorkerErrorText(data.error, MAX_ERROR_TEXT_CHARS);
     }
   } catch {
     // Fallback to statusText
   }
-  return (res.statusText || 'Unknown error').slice(0, MAX_ERROR_TEXT_CHARS);
+  return sanitizeWorkerErrorText(res.statusText || 'Unknown error', MAX_ERROR_TEXT_CHARS);
 }
