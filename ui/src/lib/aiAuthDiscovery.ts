@@ -132,18 +132,55 @@ export interface AiAuthDiscoverySummary {
 }
 
 const SECRET_LIKE_RE =
-  /\b(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{12,}|Bearer\s+[A-Za-z0-9._-]{8,})\b/g;
+  /(?:[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/=-]{8,}|Basic\s+[A-Za-z0-9._~+/=-]{8,}|basic\s+(?=[A-Za-z0-9+/=]*[A-Z0-9+/=])[A-Za-z0-9+/=]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b)/g;
+
+const SECRET_ASSIGNMENT_RE =
+  /(?:(?<![A-Za-z0-9_-])|(?<=%(?:3[Ff]|26|3[Bb]|20|22|27)))(code|code_verifier|state|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|auth[_-]?token|bearer[_-]?token|token|key)(=|%3[Dd])(?:(?!%(?:26|23|3[Bb]|20|22|27))[^\s&;#"',])+/gi;
+
+const SECRET_KV_RE =
+  /(\\"|["']?)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|code_verifier|client_secret|auth[_-]?token|bearer[_-]?token|authorization)\1\s*([:=])\s*(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:(?:bearer|basic|token|api[_-]?key|key|oauth)\s+)?[^\s&,;}\]]+)/gi;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function stripControlChars(text: string): string {
+  let out = '';
+  let last = 0;
+  let inRun = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const isControl = code < 0x20 || code === 0x7f;
+    if (isControl) {
+      if (!inRun) {
+        if (i > last) out += text.slice(last, i);
+        out += ' ';
+        inRun = true;
+      }
+      last = i + 1;
+    } else {
+      inRun = false;
+    }
+  }
+  if (last === 0) return text;
+  if (last < text.length) out += text.slice(last);
+  return out;
+}
 
 /** Defensively redact any token-like substring so secrets can never surface in UI text. */
 export function sanitizeDiscoveryText(raw: string): string {
-  return raw
+  if (typeof raw !== 'string') return '';
+  return stripControlChars(raw)
     .replace(SECRET_LIKE_RE, '[redacted]')
+    .replace(SECRET_ASSIGNMENT_RE, '$1$2[redacted]')
+    .replace(SECRET_KV_RE, '$1$2$1$3[redacted]')
     .replace(/[\u00b7\u2022]/g, '|')
     .trim();
 }
 
 function escapeHtml(text: string): string {
-  return text
+  const safe = typeof text === 'string' ? text : '';
+  return safe
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -151,11 +188,27 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function isCliAvailable(detected: DetectedAiProviders | null, id: string): boolean {
+function isCliAvailable(detected: Record<string, unknown> | null, id: string): boolean {
   if (!detected || !Array.isArray(detected.local_clis)) return false;
   return detected.local_clis.some(
-    (entry) => String(entry?.id ?? '').toLowerCase() === id.toLowerCase() && Boolean(entry?.available),
+    (entry) =>
+      isPlainRecord(entry) &&
+      typeof entry.id === 'string' &&
+      entry.id.trim().toLowerCase() === id.toLowerCase() &&
+      entry.available === true,
   );
+}
+
+function resolveStorageMode(
+  hasKey: boolean,
+  explicit: unknown,
+  sessionStorageOptIn: boolean,
+): OAuthSignInStatus['storageMode'] {
+  if (!hasKey) return 'none';
+  if (explicit === 'device' || explicit === 'session' || explicit === 'memory') {
+    return explicit;
+  }
+  return sessionStorageOptIn ? 'session' : 'memory';
 }
 
 /**
@@ -166,18 +219,22 @@ export function buildAiAuthDiscoverySummary(
   detected: DetectedAiProviders | null,
   ctx: AiAuthDiscoveryContext,
 ): AiAuthDiscoverySummary {
-  const probing = Boolean(ctx.probing);
-  const probeError = ctx.probeError ? sanitizeDiscoveryText(ctx.probeError) : null;
-  // Never surface stale server-side detection results after a failed probe.
-  const effectiveDetected = probeError ? null : detected;
+  const safeCtx = isPlainRecord(ctx) ? (ctx as Partial<AiAuthDiscoveryContext>) : {};
+  const probing = Boolean(safeCtx.probing);
+  const probeError =
+    typeof safeCtx.probeError === 'string' && safeCtx.probeError.trim().length > 0
+      ? sanitizeDiscoveryText(safeCtx.probeError) || null
+      : null;
+  // Never surface stale server-side detection results or non-object payloads.
+  const normalizedDetected = isPlainRecord(detected) ? detected : null;
+  const effectiveDetected = probeError ? null : normalizedDetected;
 
-  const oauthStorageMode: OAuthSignInStatus['storageMode'] = !ctx.hasOpenRouterSessionKey
-    ? 'none'
-    : ctx.openRouterStorageMode && ctx.openRouterStorageMode !== 'none'
-      ? ctx.openRouterStorageMode
-      : ctx.sessionStorageOptIn
-        ? 'session'
-        : 'memory';
+  const hasOpenRouterSessionKey = Boolean(safeCtx.hasOpenRouterSessionKey);
+  const oauthStorageMode = resolveStorageMode(
+    hasOpenRouterSessionKey,
+    safeCtx.openRouterStorageMode,
+    Boolean(safeCtx.sessionStorageOptIn),
+  );
 
   const oauthLabel =
     oauthStorageMode === 'none'
@@ -189,7 +246,7 @@ export function buildAiAuthDiscoverySummary(
           : 'OAuth / Session Key (Memory)';
 
   const oauthStatus: OAuthSignInStatus = {
-    connected: ctx.hasOpenRouterSessionKey,
+    connected: hasOpenRouterSessionKey,
     storageMode: oauthStorageMode,
     label: oauthLabel,
   };
@@ -197,7 +254,7 @@ export function buildAiAuthDiscoverySummary(
   const candidates: DetectedProviderCandidate[] = [];
 
   // 1. OpenRouter OAuth / Session / Device Sign-In
-  if (ctx.hasOpenRouterSessionKey) {
+  if (hasOpenRouterSessionKey) {
     const statusLabel =
       oauthStorageMode === 'device'
         ? 'Device Ready'
@@ -221,15 +278,17 @@ export function buildAiAuthDiscoverySummary(
       recommendedModel: AI_PROVIDER_DEFAULTS.openrouter.modelId,
       recommendedBaseUrl: AI_PROVIDER_DEFAULTS.openrouter.baseUrl,
       detail,
-      isActive: ctx.activeProvider === 'openrouter' && !ctx.useServerEnv,
+      isActive: safeCtx.activeProvider === 'openrouter' && !safeCtx.useServerEnv,
     });
   }
 
   // 2. Local Ollama endpoint
-  const ollamaReachable = Boolean(effectiveDetected?.ollama?.reachable);
-  const ollamaModels = Array.isArray(effectiveDetected?.ollama?.models)
-    ? effectiveDetected.ollama.models
-        .map((m) => sanitizeDiscoveryText(String(m)))
+  const ollamaObj = isPlainRecord(effectiveDetected?.ollama) ? effectiveDetected.ollama : null;
+  const ollamaReachable = ollamaObj?.reachable === true;
+  const ollamaModels = Array.isArray(ollamaObj?.models)
+    ? ollamaObj.models
+        .filter((m): m is string => typeof m === 'string')
+        .map((m) => sanitizeDiscoveryText(m))
         .filter((m) => m.length > 0)
     : [];
   if (ollamaReachable) {
@@ -251,18 +310,25 @@ export function buildAiAuthDiscoverySummary(
       oneClickSelectable: true,
       recommendedModel: firstModel,
       recommendedBaseUrl: AI_PROVIDER_DEFAULTS.ollama.baseUrl,
-      detail: modelPreview,
-      isActive: ctx.activeProvider === 'ollama',
+      detail: sanitizeDiscoveryText(modelPreview),
+      isActive: safeCtx.activeProvider === 'ollama',
     });
   }
 
   // 3. Server Environment Keys (booleans only, never raw secrets)
-  const serverEnvAllowed = effectiveDetected?.server_env_allowed !== false;
+  const rawServerEnvAllowed = effectiveDetected?.server_env_allowed;
+  const serverEnvAllowed =
+    rawServerEnvAllowed === undefined
+      ? true
+      : typeof rawServerEnvAllowed === 'boolean'
+        ? rawServerEnvAllowed
+        : false;
+  const envKeysObj = isPlainRecord(effectiveDetected?.env_keys) ? effectiveDetected.env_keys : null;
   const envProviders: Array<{ id: AiProviderId; present: boolean }> = [
-    { id: 'anthropic', present: Boolean(effectiveDetected?.env_keys?.anthropic) },
-    { id: 'openai', present: Boolean(effectiveDetected?.env_keys?.openai) },
-    { id: 'gemini', present: Boolean(effectiveDetected?.env_keys?.gemini) },
-    { id: 'openrouter', present: Boolean(effectiveDetected?.env_keys?.openrouter) },
+    { id: 'anthropic', present: envKeysObj?.anthropic === true },
+    { id: 'openai', present: envKeysObj?.openai === true },
+    { id: 'gemini', present: envKeysObj?.gemini === true },
+    { id: 'openrouter', present: envKeysObj?.openrouter === true },
   ];
   const envReadyProviders: AiProviderId[] = [];
   for (const envEntry of envProviders) {
@@ -286,9 +352,9 @@ export function buildAiAuthDiscoverySummary(
         : 'Server env key detected; enable CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN to use',
       isActive:
         serverEnvAllowed &&
-        ctx.activeProvider === envEntry.id &&
-        Boolean(ctx.useServerEnv) &&
-        !ctx.hasActiveProviderKey,
+        safeCtx.activeProvider === envEntry.id &&
+        Boolean(safeCtx.useServerEnv) &&
+        !safeCtx.hasActiveProviderKey,
     });
   }
 
@@ -413,12 +479,24 @@ function pickRecommendedCandidate(
 export function resolveDetectedProviderPatch(
   candidate: DetectedProviderCandidate,
 ): Partial<StudioSettings> {
-  const def = AI_PROVIDER_DEFAULTS[candidate.providerId];
+  const providerId: AiProviderId =
+    candidate &&
+    typeof candidate.providerId === 'string' &&
+    Object.prototype.hasOwnProperty.call(AI_PROVIDER_DEFAULTS, candidate.providerId)
+      ? candidate.providerId
+      : 'ollama';
+  const def = AI_PROVIDER_DEFAULTS[providerId];
   return {
-    aiProvider: candidate.providerId,
-    aiBaseUrl: candidate.recommendedBaseUrl || def.baseUrl,
-    aiModelId: candidate.recommendedModel || def.modelId,
-    aiUseServerEnv: candidate.sourceKind === 'env_key',
+    aiProvider: providerId,
+    aiBaseUrl:
+      typeof candidate?.recommendedBaseUrl === 'string' && candidate.recommendedBaseUrl.trim()
+        ? candidate.recommendedBaseUrl.trim()
+        : def.baseUrl,
+    aiModelId:
+      typeof candidate?.recommendedModel === 'string' && candidate.recommendedModel.trim()
+        ? candidate.recommendedModel.trim()
+        : def.modelId,
+    aiUseServerEnv: candidate?.sourceKind === 'env_key',
   };
 }
 
@@ -428,38 +506,66 @@ export function resolveDetectedProviderPatch(
  * zero emojis, and fully escaped dynamic text.
  */
 export function renderDetectedAuthSummaryHtml(summary: AiAuthDiscoverySummary): string {
-  const pillClass = summary.probing
+  const safeSummary = isPlainRecord(summary) ? (summary as Partial<AiAuthDiscoverySummary>) : {};
+  const probing = Boolean(safeSummary.probing);
+  const readyCount =
+    typeof safeSummary.readyCount === 'number' &&
+    Number.isFinite(safeSummary.readyCount) &&
+    safeSummary.readyCount > 0
+      ? Math.floor(safeSummary.readyCount)
+      : 0;
+  const hasZeroFrictionOption = Boolean(safeSummary.hasZeroFrictionOption) && readyCount > 0;
+  const pillClass = probing
     ? 'is-warn'
-    : summary.hasZeroFrictionOption
+    : hasZeroFrictionOption
       ? 'is-on'
       : 'is-off';
-  const pillText = summary.probing
+  const pillText = probing
     ? 'Checking'
-    : summary.hasZeroFrictionOption
-      ? `${summary.readyCount} Ready`
+    : hasZeroFrictionOption
+      ? `${readyCount} Ready`
       : 'Manual Setup';
 
+  const candidates = Array.isArray(safeSummary.candidates)
+    ? safeSummary.candidates.filter((c): c is DetectedProviderCandidate => isPlainRecord(c))
+    : [];
+  const oauthLabel =
+    isPlainRecord(safeSummary.oauthStatus) && typeof safeSummary.oauthStatus.label === 'string'
+      ? sanitizeDiscoveryText(safeSummary.oauthStatus.label) || 'Not Signed In'
+      : 'Not Signed In';
+  const headline = escapeHtml(
+    sanitizeDiscoveryText(typeof safeSummary.headline === 'string' ? safeSummary.headline : ''),
+  );
+  const subline = escapeHtml(
+    sanitizeDiscoveryText(typeof safeSummary.subline === 'string' ? safeSummary.subline : ''),
+  );
+
   const listSectionHtml =
-    summary.candidates.length > 0
+    candidates.length > 0
       ? `<div class="settings-auth-discovery-list" role="list" aria-label="Ready AI providers">
-        ${summary.candidates
+        ${candidates
           .map((cand) => {
+            const safeId = escapeHtml(sanitizeDiscoveryText(cand.id));
+            const safeProviderId = escapeHtml(sanitizeDiscoveryText(cand.providerId));
+            const safeLabel = escapeHtml(sanitizeDiscoveryText(cand.label));
+            const safeStatusLabel = escapeHtml(sanitizeDiscoveryText(cand.statusLabel));
+            const safeDetail = escapeHtml(sanitizeDiscoveryText(cand.detail));
             const statusPillClass = cand.ready ? 'is-on' : 'is-off';
             const actionHtml =
               cand.isActive && cand.ready
-                ? `<span class="settings-status-pill is-on" data-active-detected-provider="${escapeHtml(cand.id)}">Active</span>`
+                ? `<span class="settings-status-pill is-on" data-active-detected-provider="${safeId}">Active</span>`
                 : cand.oneClickSelectable && cand.ready
-                  ? `<button type="button" class="mini-pill-btn settings-auth-use-btn" data-action="use-detected-provider" data-candidate-id="${escapeHtml(cand.id)}" data-provider-id="${escapeHtml(cand.providerId)}" aria-label="Use detected provider ${escapeHtml(cand.label)}">Use Detected Provider</button>`
-                  : `<span class="settings-status-pill is-off" data-nonselectable-detected-provider="${escapeHtml(cand.id)}">Manual Setup</span>`;
+                  ? `<button type="button" class="mini-pill-btn settings-auth-use-btn" data-action="use-detected-provider" data-candidate-id="${safeId}" data-provider-id="${safeProviderId}" aria-label="Use detected provider ${safeLabel}">Use Detected Provider</button>`
+                  : `<span class="settings-status-pill is-off" data-nonselectable-detected-provider="${safeId}">Manual Setup</span>`;
 
             return `
-              <div class="settings-auth-discovery-item" role="listitem" data-detected-candidate="${escapeHtml(cand.id)}">
+              <div class="settings-auth-discovery-item" role="listitem" data-detected-candidate="${safeId}">
                 <div class="settings-auth-discovery-meta">
                   <div class="settings-auth-discovery-name-row">
-                    <span class="settings-auth-discovery-name">${escapeHtml(cand.label)}</span>
-                    <span class="settings-status-pill ${statusPillClass}">${escapeHtml(cand.statusLabel)}</span>
+                    <span class="settings-auth-discovery-name">${safeLabel}</span>
+                    <span class="settings-status-pill ${statusPillClass}">${safeStatusLabel}</span>
                   </div>
-                  <div class="settings-auth-discovery-detail">${escapeHtml(cand.detail)}</div>
+                  <div class="settings-auth-discovery-detail">${safeDetail}</div>
                 </div>
                 <div class="settings-auth-discovery-actions">
                   ${actionHtml}
@@ -469,18 +575,18 @@ export function renderDetectedAuthSummaryHtml(summary: AiAuthDiscoverySummary): 
           })
           .join('')}
       </div>`
-      : `<div class="settings-auth-discovery-empty">${escapeHtml(summary.subline)}</div>`;
+      : `<div class="settings-auth-discovery-empty">${subline}</div>`;
 
   return `
-    <div class="settings-auth-discovery" data-auth-discovery-state="${summary.probing ? 'probing' : summary.hasZeroFrictionOption ? 'ready' : 'empty'}">
+    <div class="settings-auth-discovery" data-auth-discovery-state="${probing ? 'probing' : hasZeroFrictionOption ? 'ready' : 'empty'}">
       <div class="settings-auth-discovery-head">
         <div class="settings-auth-discovery-title-wrap">
           <span class="settings-auth-discovery-title">Detected Local Providers &amp; Sign-In Status</span>
           <span class="settings-status-pill ${pillClass}" data-slot="ai-discovery-ready-pill">${escapeHtml(pillText)}</span>
         </div>
-        <span class="settings-auth-discovery-oauth" data-slot="ai-oauth-status-label">OAuth: ${escapeHtml(summary.oauthStatus.label)}</span>
+        <span class="settings-auth-discovery-oauth" data-slot="ai-oauth-status-label">OAuth: ${escapeHtml(oauthLabel)}</span>
       </div>
-      <div class="settings-auth-discovery-headline">${escapeHtml(summary.headline)}</div>
+      <div class="settings-auth-discovery-headline">${headline}</div>
       ${listSectionHtml}
     </div>
   `;

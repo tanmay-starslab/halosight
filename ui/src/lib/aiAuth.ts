@@ -27,10 +27,18 @@ import {
   type EffectiveAiKeyStorageMode,
   type StudioSettings,
 } from '../state/settingsStore';
+import { sanitizeDiscoveryText } from './aiAuthDiscovery';
 
 export const OPENROUTER_AUTH_BASE_URL = 'https://openrouter.ai/auth';
 export const PKCE_VERIFIER_SESSION_KEY = 'cgs_openrouter_pkce_verifier';
 export const OAUTH_STATE_SESSION_KEY = 'cgs_openrouter_oauth_state';
+export const DEFAULT_DETECT_TIMEOUT_MS = 10_000;
+export const DEFAULT_EXCHANGE_TIMEOUT_MS = 15_000;
+export const DEFAULT_DESKTOP_OAUTH_TIMEOUT_MS = 300_000;
+
+const MAX_DETECT_RESPONSE_BYTES = 256 * 1024;
+const MAX_EXCHANGE_RESPONSE_BYTES = 64 * 1024;
+const MAX_ERROR_MESSAGE_LENGTH = 240;
 
 const PKCE_CHARSET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
 const OAUTH_STATE_RE = /^[A-Za-z0-9._~-]{16,128}$/;
@@ -99,7 +107,8 @@ export function base64UrlEncode(bytes: Uint8Array): string {
  * of length 43..128 using unreserved URI characters `[A-Za-z0-9-._~]`.
  */
 export function generatePkceVerifier(length = 64): string {
-  const clamped = Math.max(43, Math.min(128, Math.floor(length)));
+  const finiteLen = Number.isFinite(length) ? Math.floor(length) : 64;
+  const clamped = Math.max(43, Math.min(128, finiteLen));
   const random = new Uint8Array(clamped);
   const cryptoObj = globalThis.crypto;
   if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
@@ -117,7 +126,7 @@ export function generatePkceVerifier(length = 64): string {
  * Compute RFC 7636 PKCE `S256` challenge: `BASE64URL(SHA-256(ASCII(verifier)))`.
  */
 export async function computePkceChallenge(verifier: string): Promise<string> {
-  const trimmed = verifier.trim();
+  const trimmed = typeof verifier === 'string' ? verifier.trim() : '';
   if (trimmed.length < 43 || trimmed.length > 128) {
     throw new Error('PKCE verifier must be between 43 and 128 characters');
   }
@@ -139,7 +148,8 @@ export async function createPkcePair(length = 64): Promise<PkcePair> {
 
 /** Generate a cryptographically random OAuth `state` CSRF nonce (16..128 unreserved chars). */
 export function generateOAuthState(length = 32): string {
-  const clamped = Math.max(16, Math.min(128, Math.floor(length)));
+  const finiteLen = Number.isFinite(length) ? Math.floor(length) : 32;
+  const clamped = Math.max(16, Math.min(128, finiteLen));
   const random = new Uint8Array(clamped);
   const cryptoObj = globalThis.crypto;
   if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
@@ -205,7 +215,8 @@ export function consumePkceVerifier(): string | null {
   try {
     const val = sessionStorage.getItem(PKCE_VERIFIER_SESSION_KEY);
     sessionStorage.removeItem(PKCE_VERIFIER_SESSION_KEY);
-    return val && val.trim().length >= 43 ? val.trim() : null;
+    const trimmed = typeof val === 'string' ? val.trim() : '';
+    return trimmed.length >= 43 && trimmed.length <= 128 ? trimmed : null;
   } catch {
     return null;
   }
@@ -278,10 +289,364 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-function formatOAuthErrorMessage(error: string, errorDescription?: string | null): string {
-  const cleanErr = error.replace(/[\r\n]+/g, ' ').trim();
-  const cleanDesc = errorDescription ? errorDescription.replace(/[\r\n]+/g, ' ').trim() : '';
-  return cleanDesc ? `${cleanErr}: ${cleanDesc}` : cleanErr;
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function sanitizeAuthErrorText(
+  raw: string,
+  extraSecrets: readonly string[] = [],
+  fallback = 'Authentication request failed',
+): string {
+  let out = sanitizeDiscoveryText(raw);
+  for (const secret of extraSecrets) {
+    if (typeof secret !== 'string') continue;
+    const trimmed = secret.trim();
+    if (trimmed.length < 16) continue;
+    out = out.split(trimmed).join('[redacted]');
+    const encoded = encodeURIComponent(trimmed);
+    if (encoded !== trimmed) {
+      out = out.split(encoded).join('[redacted]');
+    }
+  }
+  out = out.trim();
+  if (!out) return fallback;
+  if (out.length > MAX_ERROR_MESSAGE_LENGTH) {
+    return `${out.slice(0, MAX_ERROR_MESSAGE_LENGTH - 3).trimEnd()}...`;
+  }
+  return out;
+}
+
+function formatOAuthErrorMessage(
+  error: string,
+  errorDescription?: string | null,
+  extraSecrets: readonly string[] = [],
+): string {
+  const cleanErr = sanitizeAuthErrorText(error, extraSecrets, 'oauth_error');
+  const cleanDesc =
+    typeof errorDescription === 'string' && errorDescription.trim().length > 0
+      ? sanitizeAuthErrorText(errorDescription, extraSecrets, '')
+      : '';
+  const combined = cleanDesc ? `${cleanErr}: ${cleanDesc}` : cleanErr;
+  if (combined.length > MAX_ERROR_MESSAGE_LENGTH) {
+    return `${combined.slice(0, MAX_ERROR_MESSAGE_LENGTH - 3).trimEnd()}...`;
+  }
+  return combined;
+}
+
+function normalizeTimeoutMs(timeoutMs: number | undefined, fallbackMs: number): number {
+  if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return fallbackMs;
+  }
+  return Math.max(1, Math.floor(timeoutMs));
+}
+
+function makeAbortError(reason?: unknown, fallbackMessage = 'Aborted'): Error {
+  if (reason instanceof Error) {
+    if (reason.name === 'AbortError' || reason.name === 'TimeoutError') {
+      return reason;
+    }
+    const err = new Error(sanitizeAuthErrorText(reason.message, [], fallbackMessage));
+    err.name = 'AbortError';
+    return err;
+  }
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(fallbackMessage, 'AbortError');
+  }
+  const err = new Error(fallbackMessage);
+  err.name = 'AbortError';
+  return err;
+}
+
+function makeTimeoutError(message: string): Error {
+  if (typeof DOMException !== 'undefined') {
+    return new DOMException(message, 'TimeoutError');
+  }
+  const err = new Error(message);
+  err.name = 'TimeoutError';
+  return err;
+}
+
+interface ScopedAbort {
+  signal: AbortSignal;
+  timedOut: () => boolean;
+  abortError: () => Error;
+  race: <T>(promise: Promise<T>, onCancel?: () => void) => Promise<T>;
+  dispose: () => void;
+}
+
+function createScopedAbort(
+  externalSignal: AbortSignal | undefined,
+  timeoutMs: number,
+  timeoutMessage: string,
+): ScopedAbort {
+  const controller = new AbortController();
+  let didTimeout = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const onExternalAbort = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal?.aborted) {
+    controller.abort(externalSignal.reason);
+  } else {
+    if (externalSignal) {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    timer = setTimeout(() => {
+      timer = null;
+      didTimeout = true;
+      controller.abort(makeTimeoutError(timeoutMessage));
+    }, timeoutMs);
+  }
+
+  const abortError = () =>
+    didTimeout
+      ? makeTimeoutError(timeoutMessage)
+      : makeAbortError(externalSignal?.reason ?? controller.signal.reason);
+
+  const race = <T>(promise: Promise<T>, onCancel?: () => void): Promise<T> => {
+    promise.catch(() => {});
+
+    if (controller.signal.aborted) {
+      try {
+        onCancel?.();
+      } catch {
+        // Ignore cleanup errors
+      }
+      return Promise.reject(abortError());
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      let cancelQueued = false;
+
+      const cleanup = () => {
+        controller.signal.removeEventListener('abort', onAbort);
+      };
+
+      const onAbort = () => {
+        if (settled || cancelQueued) return;
+        cancelQueued = true;
+        try {
+          onCancel?.();
+        } catch {
+          // Ignore cleanup errors
+        }
+        const err = abortError();
+        if (didTimeout || onCancel) {
+          settled = true;
+          cleanup();
+          reject(err);
+          return;
+        }
+        // Defer one microtask so cooperative fetchImpl rejections win while stalled mocks still reject cleanly.
+        queueMicrotask(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        });
+      };
+
+      controller.signal.addEventListener('abort', onAbort, { once: true });
+
+      promise.then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(value);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          reject(err);
+        },
+      );
+    });
+  };
+
+  const dispose = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
+
+  return {
+    signal: controller.signal,
+    timedOut: () => didTimeout,
+    abortError,
+    race,
+    dispose,
+  };
+}
+
+function cancelResponseBody(res: Response): void {
+  try {
+    const p = res.body?.cancel?.();
+    if (p && typeof p.catch === 'function') {
+      void p.catch(() => {});
+    }
+  } catch {
+    // Ignore stream cancel errors
+  }
+}
+
+type JsonReadResult =
+  | { ok: true; value: unknown }
+  | { ok: false; reason: 'empty' | 'invalid_json' | 'too_large' };
+
+function formatJsonReadFailureReason(reason: 'empty' | 'invalid_json' | 'too_large'): string {
+  if (reason === 'empty') return 'empty response';
+  if (reason === 'too_large') return 'response too large';
+  return 'invalid JSON response';
+}
+
+async function readJsonPayloadSafe(
+  res: Response,
+  scoped: ScopedAbort,
+  maxBytes: number,
+): Promise<JsonReadResult> {
+  if (scoped.signal.aborted) {
+    cancelResponseBody(res);
+    throw scoped.abortError();
+  }
+
+  if (typeof res.body?.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let canceled = false;
+    const cancelReader = () => {
+      if (canceled) return;
+      canceled = true;
+      void reader.cancel().catch(() => {});
+    };
+    try {
+      while (true) {
+        const chunk = await scoped.race(reader.read(), cancelReader);
+        if (scoped.signal.aborted) {
+          cancelReader();
+          throw scoped.abortError();
+        }
+        if (chunk.done) break;
+        if (!(chunk.value instanceof Uint8Array)) continue;
+        totalBytes += chunk.value.byteLength;
+        if (totalBytes > maxBytes) {
+          cancelReader();
+          return { ok: false, reason: 'too_large' };
+        }
+        chunks.push(chunk.value);
+      }
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // Ignore releaseLock errors
+      }
+    }
+    if (scoped.signal.aborted) {
+      throw scoped.abortError();
+    }
+    if (totalBytes === 0) return { ok: false, reason: 'empty' };
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const part of chunks) {
+      merged.set(part, offset);
+      offset += part.byteLength;
+    }
+    const raw = new TextDecoder().decode(merged);
+    if (!raw.trim()) return { ok: false, reason: 'empty' };
+    try {
+      return { ok: true, value: JSON.parse(raw) };
+    } catch {
+      return { ok: false, reason: 'invalid_json' };
+    }
+  }
+
+  if (typeof res.text === 'function') {
+    const raw = await scoped.race(res.text(), () => cancelResponseBody(res));
+    if (scoped.signal.aborted) {
+      throw scoped.abortError();
+    }
+    if (typeof raw !== 'string' || !raw.trim()) return { ok: false, reason: 'empty' };
+    if (new TextEncoder().encode(raw).byteLength > maxBytes) {
+      return { ok: false, reason: 'too_large' };
+    }
+    try {
+      return { ok: true, value: JSON.parse(raw) };
+    } catch {
+      return { ok: false, reason: 'invalid_json' };
+    }
+  }
+
+  if (typeof res.json === 'function') {
+    try {
+      const value = await scoped.race(res.json(), () => cancelResponseBody(res));
+      if (scoped.signal.aborted) {
+        throw scoped.abortError();
+      }
+      return { ok: true, value };
+    } catch {
+      if (scoped.signal.aborted) throw scoped.abortError();
+      return { ok: false, reason: 'invalid_json' };
+    }
+  }
+
+  return { ok: false, reason: 'empty' };
+}
+
+function normalizeDetectedAiProviders(raw: unknown): DetectedAiProviders {
+  if (!isPlainRecord(raw)) {
+    throw new Error('Provider detection failed (invalid payload)');
+  }
+  const envKeys = isPlainRecord(raw.env_keys) ? raw.env_keys : null;
+  const ollama = isPlainRecord(raw.ollama) ? raw.ollama : null;
+  return {
+    source: 'env',
+    ...(typeof raw.server_env_allowed === 'boolean'
+      ? { server_env_allowed: raw.server_env_allowed }
+      : {}),
+    env_keys: {
+      anthropic: envKeys?.anthropic === true,
+      openai: envKeys?.openai === true,
+      gemini: envKeys?.gemini === true,
+      openrouter: envKeys?.openrouter === true,
+      tng: envKeys?.tng === true,
+    },
+    local_clis: Array.isArray(raw.local_clis)
+      ? raw.local_clis
+          .filter(
+            (c): c is { id: string; available?: unknown } =>
+              isPlainRecord(c) && typeof c.id === 'string' && c.id.trim().length > 0,
+          )
+          .map((c) => ({
+            id: sanitizeDiscoveryText(c.id),
+            available: c.available === true,
+          }))
+          .filter((c) => c.id.length > 0)
+      : [],
+    ollama: {
+      reachable: ollama?.reachable === true,
+      models: Array.isArray(ollama?.models)
+        ? ollama.models
+            .filter((m): m is string => typeof m === 'string')
+            .map((m) => sanitizeDiscoveryText(m))
+            .filter((m) => m.length > 0)
+        : [],
+    },
+  };
 }
 
 /**
@@ -292,40 +657,51 @@ export async function detectLocalAiProviders(
   apiBase = '',
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal,
+  timeoutMs: number = DEFAULT_DETECT_TIMEOUT_MS,
 ): Promise<DetectedAiProviders> {
-  const res = await fetchImpl(`${apiBase}/api/ai/providers/detect`, {
-    method: 'GET',
+  const effectiveTimeout = normalizeTimeoutMs(timeoutMs, DEFAULT_DETECT_TIMEOUT_MS);
+  const scoped = createScopedAbort(
     signal,
-  });
-  if (!res.ok) {
-    throw new Error(`Provider detection failed (HTTP ${res.status})`);
+    effectiveTimeout,
+    'Provider detection timed out',
+  );
+  try {
+    if (scoped.signal.aborted) {
+      throw makeAbortError(signal?.reason);
+    }
+    const res = await scoped.race(
+      fetchImpl(`${apiBase}/api/ai/providers/detect`, {
+        method: 'GET',
+        signal: scoped.signal,
+      }),
+    );
+    if (!res || typeof res !== 'object') {
+      throw new Error('Provider detection failed (invalid response)');
+    }
+    if (!res.ok) {
+      cancelResponseBody(res);
+      const statusLabel = Number.isFinite(res.status) ? String(res.status) : 'unknown';
+      throw new Error(`Provider detection failed (HTTP ${statusLabel})`);
+    }
+    const parsed = await readJsonPayloadSafe(res, scoped, MAX_DETECT_RESPONSE_BYTES);
+    if (!parsed.ok) {
+      throw new Error(`Provider detection failed (${formatJsonReadFailureReason(parsed.reason)})`);
+    }
+    return normalizeDetectedAiProviders(parsed.value);
+  } catch (err) {
+    if (scoped.timedOut()) {
+      throw makeTimeoutError('Provider detection timed out');
+    }
+    if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+      throw err;
+    }
+    if (err instanceof Error) {
+      throw new Error(sanitizeAuthErrorText(err.message, [], 'Provider detection failed'));
+    }
+    throw new Error('Provider detection failed');
+  } finally {
+    scoped.dispose();
   }
-  const data = (await res.json()) as Partial<DetectedAiProviders>;
-  return {
-    source: 'env',
-    ...(typeof data.server_env_allowed === 'boolean'
-      ? { server_env_allowed: data.server_env_allowed }
-      : {}),
-    env_keys: {
-      anthropic: Boolean(data.env_keys?.anthropic),
-      openai: Boolean(data.env_keys?.openai),
-      gemini: Boolean(data.env_keys?.gemini),
-      openrouter: Boolean(data.env_keys?.openrouter),
-      tng: Boolean(data.env_keys?.tng),
-    },
-    local_clis: Array.isArray(data.local_clis)
-      ? data.local_clis.map((c) => ({
-          id: String(c?.id ?? ''),
-          available: Boolean(c?.available),
-        }))
-      : [],
-    ollama: {
-      reachable: Boolean(data.ollama?.reachable),
-      models: Array.isArray(data.ollama?.models)
-        ? data.ollama.models.map((m) => String(m)).filter((m) => m.length > 0)
-        : [],
-    },
-  };
 }
 
 /**
@@ -337,27 +713,86 @@ export async function exchangeOpenRouterPkceCode(
   codeVerifier: string,
   apiBase = '',
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+  timeoutMs: number = DEFAULT_EXCHANGE_TIMEOUT_MS,
 ): Promise<OpenRouterExchangeResult> {
-  const res = await fetchImpl(`${apiBase}/api/ai/oauth/openrouter/exchange`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      code: code.trim(),
-      code_verifier: codeVerifier.trim(),
-      code_challenge_method: 'S256',
-    }),
-  });
-  const body = (await res.json().catch(() => ({}))) as Partial<OpenRouterExchangeResult> & {
-    error?: string;
-  };
-  if (!res.ok || !body.key) {
-    throw new Error(body.error || `OpenRouter OAuth exchange failed (HTTP ${res.status})`);
+  const cleanCode = typeof code === 'string' ? code.trim() : '';
+  const cleanVerifier = typeof codeVerifier === 'string' ? codeVerifier.trim() : '';
+  if (!cleanCode || !cleanVerifier) {
+    throw new Error('OpenRouter OAuth exchange missing required code or verifier');
   }
-  return {
-    key: String(body.key),
-    provider: String(body.provider ?? 'openrouter'),
-    source: String(body.source ?? 'oauth_pkce'),
-  };
+  const secrets = [cleanCode, cleanVerifier];
+  const effectiveTimeout = normalizeTimeoutMs(timeoutMs, DEFAULT_EXCHANGE_TIMEOUT_MS);
+  const scoped = createScopedAbort(
+    signal,
+    effectiveTimeout,
+    'OpenRouter OAuth exchange timed out',
+  );
+  try {
+    if (scoped.signal.aborted) {
+      throw makeAbortError(signal?.reason);
+    }
+    const res = await scoped.race(
+      fetchImpl(`${apiBase}/api/ai/oauth/openrouter/exchange`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          code: cleanCode,
+          code_verifier: cleanVerifier,
+          code_challenge_method: 'S256',
+        }),
+        signal: scoped.signal,
+      }),
+    );
+    if (!res || typeof res !== 'object') {
+      throw new Error('OpenRouter OAuth exchange failed (invalid response)');
+    }
+    const statusLabel = Number.isFinite(res.status) ? String(res.status) : 'unknown';
+    const parsed = await readJsonPayloadSafe(res, scoped, MAX_EXCHANGE_RESPONSE_BYTES);
+    const body = parsed.ok && isPlainRecord(parsed.value) ? parsed.value : {};
+    const rawKey = typeof body.key === 'string' ? body.key.trim() : '';
+    const rawErr = typeof body.error === 'string' ? body.error : '';
+    const bodySecrets = rawKey ? [...secrets, rawKey] : secrets;
+    const safeErr = rawErr ? sanitizeAuthErrorText(rawErr, bodySecrets, '') : '';
+
+    if (!res.ok) {
+      throw new Error(safeErr || `OpenRouter OAuth exchange failed (HTTP ${statusLabel})`);
+    }
+    if (!parsed.ok) {
+      throw new Error(
+        `OpenRouter OAuth exchange failed (${formatJsonReadFailureReason(parsed.reason)})`,
+      );
+    }
+    if (!rawKey) {
+      throw new Error(safeErr || `OpenRouter OAuth exchange failed (HTTP ${statusLabel})`);
+    }
+    return {
+      key: rawKey,
+      provider:
+        typeof body.provider === 'string' && body.provider.trim().length > 0
+          ? body.provider.trim()
+          : 'openrouter',
+      source:
+        typeof body.source === 'string' && body.source.trim().length > 0
+          ? body.source.trim()
+          : 'oauth_pkce',
+    };
+  } catch (err) {
+    if (scoped.timedOut()) {
+      throw makeTimeoutError('OpenRouter OAuth exchange timed out');
+    }
+    if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+      throw err;
+    }
+    if (err instanceof Error) {
+      throw new Error(
+        sanitizeAuthErrorText(err.message, secrets, 'OpenRouter OAuth exchange failed'),
+      );
+    }
+    throw new Error('OpenRouter OAuth exchange failed');
+  } finally {
+    scoped.dispose();
+  }
 }
 
 export interface CompleteOpenRouterOAuthOptions {
@@ -367,6 +802,8 @@ export interface CompleteOpenRouterOAuthOptions {
   locationSearch?: string;
   locationHref?: string;
   replaceUrl?: (cleanedUrl: string) => void;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 export type OpenRouterOAuthCompletionResult =
@@ -385,6 +822,9 @@ async function exchangeAndPersistOpenRouterCode(params: {
   apiBase?: string;
   fetchImpl?: typeof fetch;
   onNotify?: (title: string, subtitle?: string) => void;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  rethrowAbort?: boolean;
 }): Promise<OpenRouterOAuthCompletionResult> {
   try {
     const exchanged = await exchangeOpenRouterPkceCode(
@@ -392,7 +832,12 @@ async function exchangeAndPersistOpenRouterCode(params: {
       params.verifier,
       params.apiBase ?? '',
       params.fetchImpl ?? fetch,
+      params.signal,
+      params.timeoutMs,
     );
+    if (params.signal?.aborted) {
+      throw makeAbortError(params.signal.reason);
+    }
     const preferredMode = getAiKeyStorageMode('openrouter');
     setAiProviderApiKey('openrouter', exchanged.key, preferredMode);
     const effectiveMode = getEffectiveAiKeyStorageMode('openrouter');
@@ -423,13 +868,29 @@ async function exchangeAndPersistOpenRouterCode(params: {
       storageMode: effectiveMode,
     };
   } catch (err) {
+    if (params.rethrowAbort) {
+      if (params.signal?.aborted) {
+        throw makeAbortError(params.signal.reason);
+      }
+      if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+        throw err;
+      }
+    }
     params.onNotify?.(
       'OpenRouter OAuth exchange failed',
       'Please retry sign-in from Settings',
     );
+    const safeError =
+      err instanceof Error
+        ? sanitizeAuthErrorText(
+            err.message,
+            [params.code, params.verifier],
+            'OpenRouter OAuth exchange failed',
+          )
+        : 'OpenRouter OAuth exchange failed';
     return {
       status: 'failed',
-      error: err instanceof Error ? err.message : 'OpenRouter OAuth exchange failed',
+      error: safeError,
     };
   }
 }
@@ -442,24 +903,31 @@ export async function completePendingOpenRouterOAuth(
   options: CompleteOpenRouterOAuthOptions = {},
 ): Promise<OpenRouterOAuthCompletionResult> {
   const hasWindow = typeof window !== 'undefined';
-  const search = options.locationSearch ?? (hasWindow ? window.location.search : '');
+  const rawSearch = options.locationSearch ?? (hasWindow ? window.location.search : '');
+  const search = typeof rawSearch === 'string' ? rawSearch : '';
   const code = extractOpenRouterCallbackCode(search);
   const callbackState = extractOpenRouterCallbackState(search);
   const errorInfo = extractOpenRouterCallbackError(search);
 
-  const searchParams = new URLSearchParams(search);
+  let hasRawOAuthParam = false;
+  try {
+    const searchParams = new URLSearchParams(search);
+    hasRawOAuthParam =
+      searchParams.has('code') ||
+      searchParams.has('state') ||
+      searchParams.has('error') ||
+      searchParams.has('error_description');
+  } catch {
+    hasRawOAuthParam = false;
+  }
+
   const hasOAuthParams =
-    Boolean(code) ||
-    Boolean(callbackState) ||
-    Boolean(errorInfo) ||
-    searchParams.has('code') ||
-    searchParams.has('state') ||
-    searchParams.has('error') ||
-    searchParams.has('error_description');
+    Boolean(code) || Boolean(callbackState) || Boolean(errorInfo) || hasRawOAuthParam;
 
   if (!hasOAuthParams) return { status: 'idle' };
 
-  const href = options.locationHref ?? (hasWindow ? window.location.href : '');
+  const rawHref = options.locationHref ?? (hasWindow ? window.location.href : '');
+  const href = typeof rawHref === 'string' ? rawHref : '';
   if (href) {
     try {
       const cleanedUrl = new URL(href);
@@ -482,7 +950,12 @@ export async function completePendingOpenRouterOAuth(
   const expectedState = consumeOAuthState();
 
   if (errorInfo) {
-    const errMsg = formatOAuthErrorMessage(errorInfo.error, errorInfo.errorDescription);
+    const errMsg = formatOAuthErrorMessage(errorInfo.error, errorInfo.errorDescription, [
+      code ?? '',
+      verifier ?? '',
+      expectedState ?? '',
+      callbackState ?? '',
+    ]);
     options.onNotify?.('OpenRouter sign-in cancelled or failed', errMsg);
     return { status: 'failed', error: errMsg };
   }
@@ -515,6 +988,8 @@ export async function completePendingOpenRouterOAuth(
     apiBase: options.apiBase,
     fetchImpl: options.fetchImpl,
     onNotify: options.onNotify,
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
   });
 }
 
@@ -533,6 +1008,8 @@ export interface RunDesktopOpenRouterOAuthOptions {
   onStatus?: (message: string) => void;
   onListenerStarted?: (listenerId: string) => void;
   bridge?: DesktopOpenRouterOAuthBridge;
+  signal?: AbortSignal;
+  timeoutMs?: number;
 }
 
 /**
@@ -555,38 +1032,79 @@ export async function runDesktopOpenRouterOAuth(
   const awaitCallback = bridge.awaitCallback ?? awaitDesktopOpenRouterOAuthCallback;
   const cancelListener = bridge.cancelListener ?? cancelDesktopOpenRouterOAuthListener;
 
-  const { verifier, challenge } = await createPkcePair(64);
-  const expectedState = generateOAuthState();
+  const effectiveTimeout = normalizeTimeoutMs(
+    options.timeoutMs,
+    DEFAULT_DESKTOP_OAUTH_TIMEOUT_MS,
+  );
+  const scoped = createScopedAbort(
+    options.signal,
+    effectiveTimeout,
+    'OpenRouter OAuth sign-in timed out',
+  );
+  if (scoped.signal.aborted) {
+    scoped.dispose();
+    throw makeAbortError(options.signal?.reason);
+  }
 
+  let verifier = '';
+  let expectedState = '';
   let listenerId = '';
   try {
-    const started = await startListener();
-    listenerId = started.listener_id;
+    const pair = await scoped.race(createPkcePair(64));
+    verifier = pair.verifier;
+    expectedState = generateOAuthState();
+
+    const started = await scoped.race(startListener());
+    if (!isPlainRecord(started)) {
+      throw new Error('Desktop OAuth loopback listener returned invalid metadata');
+    }
+    const rawListenerId =
+      typeof started.listener_id === 'string' ? started.listener_id.trim() : '';
+    if (!rawListenerId) {
+      throw new Error('Desktop OAuth loopback listener missing listener_id');
+    }
+    listenerId = rawListenerId;
     options.onListenerStarted?.(listenerId);
 
-    const authUrl = buildOpenRouterAuthUrl(started.callback_url, challenge, expectedState);
+    const rawCallbackUrl =
+      typeof started.callback_url === 'string' ? started.callback_url : '';
+    const authUrl = buildOpenRouterAuthUrl(rawCallbackUrl, pair.challenge, expectedState);
     options.onStatus?.('Opening OpenRouter sign-in in your system browser...');
-    await openExternal(authUrl);
+    await scoped.race(openExternal(authUrl));
     options.onStatus?.('Waiting for OpenRouter sign-in callback in your browser...');
 
-    const callback = await awaitCallback(listenerId);
+    const callback = await scoped.race(awaitCallback(listenerId));
     listenerId = '';
 
-    const cbError = callback.error?.trim() ?? '';
+    if (!isPlainRecord(callback)) {
+      const errMsg = 'OpenRouter OAuth callback payload was invalid';
+      options.onNotify?.('OpenRouter sign-in failed', errMsg);
+      return { status: 'failed', error: errMsg };
+    }
+
+    const cbError = typeof callback.error === 'string' ? callback.error.trim() : '';
+    const cbErrorDesc =
+      typeof callback.error_description === 'string' ? callback.error_description : null;
+    const cbCode = typeof callback.code === 'string' ? callback.code.trim() : '';
+    const cbState = typeof callback.state === 'string' ? callback.state.trim() : '';
+
     if (cbError) {
-      const errMsg = formatOAuthErrorMessage(cbError, callback.error_description);
+      const errMsg = formatOAuthErrorMessage(cbError, cbErrorDesc, [
+        cbCode,
+        verifier,
+        expectedState,
+        cbState,
+      ]);
       options.onNotify?.('OpenRouter sign-in cancelled or failed', errMsg);
       return { status: 'failed', error: errMsg };
     }
 
-    const cbCode = callback.code?.trim() ?? '';
     if (!cbCode) {
       const errMsg = 'OpenRouter OAuth callback missing authorization code';
       options.onNotify?.('OpenRouter sign-in failed', errMsg);
       return { status: 'failed', error: errMsg };
     }
 
-    const cbState = callback.state?.trim() ?? '';
     if (!cbState || !constantTimeEqual(cbState, expectedState)) {
       const errMsg = 'OpenRouter OAuth state mismatch';
       options.onNotify?.(
@@ -596,16 +1114,39 @@ export async function runDesktopOpenRouterOAuth(
       return { status: 'failed', error: errMsg };
     }
 
-    return exchangeAndPersistOpenRouterCode({
+    return await exchangeAndPersistOpenRouterCode({
       code: cbCode,
       verifier,
       apiBase: options.apiBase,
       fetchImpl: options.fetchImpl,
       onNotify: options.onNotify,
+      signal: scoped.signal,
+      timeoutMs: Math.min(effectiveTimeout, DEFAULT_EXCHANGE_TIMEOUT_MS),
+      rethrowAbort: true,
     });
+  } catch (err) {
+    if (scoped.timedOut()) {
+      throw makeTimeoutError('OpenRouter OAuth sign-in timed out');
+    }
+    if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+      throw err;
+    }
+    if (err instanceof Error) {
+      throw new Error(
+        sanitizeAuthErrorText(
+          err.message,
+          [verifier, expectedState],
+          'OpenRouter OAuth sign-in failed',
+        ),
+      );
+    }
+    throw new Error('OpenRouter OAuth sign-in failed');
   } finally {
+    scoped.dispose();
     if (listenerId) {
-      await cancelListener(listenerId);
+      await Promise.resolve()
+        .then(() => cancelListener(listenerId))
+        .catch(() => {});
     }
   }
 }
