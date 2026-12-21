@@ -2111,23 +2111,34 @@ async fn host_origin_guard(
     use axum::response::IntoResponse;
     // Scoped so no borrow of `req` is held across the await (keeps the future `Send`).
     let allowed = {
-        // Non-UTF-8 values map to "\0", which no allowlist entry matches.
-        let header = |name| {
-            req.headers()
-                .get(name)
-                .map(|v: &HeaderValue| v.to_str().unwrap_or("\0"))
-        };
         let loopback = jupyter_bridge::is_loopback_bind_addr(&state.notebook.bind_addr());
         let allow_loopback_origins = loopback || state.allow_localhost_cors_remote;
-        let host = header(axum::http::header::HOST);
-        let origin = header(axum::http::header::ORIGIN);
-        is_request_host_origin_allowed_with_policy(
-            host,
-            origin,
-            loopback,
-            &extra_origins,
-            allow_loopback_origins,
-        )
+        // Inspect every Host and Origin header so duplicate/ambiguous values cannot bypass checks.
+        let mut hosts = req.headers().get_all(axum::http::header::HOST).iter();
+        let host_ok = match (hosts.next(), hosts.next()) {
+            (_, Some(_)) => false,
+            (first, None) => {
+                // Non-UTF-8 values map to "\0", which no allowlist entry matches.
+                let host = first.map(|v| v.to_str().unwrap_or("\0"));
+                is_request_host_origin_allowed_with_policy(
+                    host,
+                    None,
+                    loopback,
+                    &extra_origins,
+                    allow_loopback_origins,
+                )
+            }
+        };
+        let origins_ok = req
+            .headers()
+            .get_all(axum::http::header::ORIGIN)
+            .iter()
+            .all(|v| {
+                v.to_str().is_ok_and(|o| {
+                    is_cors_origin_allowed_for_bind(o, &extra_origins, allow_loopback_origins)
+                })
+            });
+        host_ok && origins_ok
     };
     if allowed {
         return next.run(req).await;
@@ -4458,6 +4469,9 @@ pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
         "/api/vo/temp",
         "/api/mcmc-sim",
         "/api/wave3d",
+        "/api/toolkit-upload",
+        "/api/cosmo-evo/scan-dir",
+        "/api/movie",
     ]
     .iter()
     .any(|prefix| path_matches_segment(path, prefix));
