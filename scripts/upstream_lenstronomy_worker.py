@@ -18,17 +18,280 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import contextlib
 import io
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
+try:
+    import numpy as np  # type: ignore
+except Exception:
+    np = None  # type: ignore[assignment]
+
+_MAX_STDIN_CHARS = 18 * 1024 * 1024
+_MAX_UPLOAD_BASE64_BYTES = 16 * 1024 * 1024
+_MAX_UPLOAD_DECODED_BYTES = 12 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 4096 * 4096
+_MAX_OBS_IMAGES = 10_000
+_MAX_TABLE_LINES = 50_000
+_ALLOWED_UPLOAD_EXTENSIONS = (".fits", ".fit", ".hdf5", ".h5", ".csv", ".dat", ".txt", ".json")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Iteratively reject non-finite floats (including overflowed literals like 1e500)."""
+    stack: List[Any] = [obj]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, bool):
+            continue
+        if isinstance(cur, float):
+            if not math.isfinite(cur):
+                raise ValueError("Non-finite JSON number not allowed")
+        elif isinstance(cur, dict):
+            stack.extend(cur.values())
+        elif isinstance(cur, list):
+            stack.extend(cur)
+
+
+def _require_numpy() -> Any:
+    if np is None:
+        raise RuntimeError("numpy package is not installed")
+    return np
+
+
+def _sanitize_version(raw: Any, fallback: str = "installed") -> str:
+    ver = str(raw) if raw is not None else fallback
+    ver = ver.strip()
+    if not ver or len(ver) > 64 or "/" in ver or "\\" in ver:
+        return fallback
+    return ver
+
+
+def _parse_finite_float_value(raw: Any, label: str) -> float:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"Parameter '{label}' must be a finite number")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Parameter '{label}' must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Parameter '{label}' must be finite")
+    return val
+
+
+def _parse_required_float(
+    payload: Dict[str, Any],
+    key: str,
+    *,
+    lo: Optional[float] = None,
+    hi: Optional[float] = None,
+    gt: Optional[float] = None,
+) -> float:
+    if key not in payload:
+        raise ValueError(f"Missing required parameter '{key}'")
+    val = _parse_finite_float_value(payload[key], key)
+    if gt is not None and val <= gt:
+        raise ValueError(f"Parameter '{key}' must be > {gt}")
+    if lo is not None and val < lo:
+        raise ValueError(f"Parameter '{key}' must be >= {lo}")
+    if hi is not None and val > hi:
+        raise ValueError(f"Parameter '{key}' must be <= {hi}")
+    return val
+
+
+def _parse_optional_float(
+    payload: Dict[str, Any],
+    key: str,
+    default: float,
+    *,
+    gt: Optional[float] = None,
+) -> float:
+    if key not in payload:
+        return default
+    val = _parse_finite_float_value(payload[key], key)
+    if gt is not None and val <= gt:
+        raise ValueError(f"Parameter '{key}' must be > {gt}")
+    return val
+
+
+def _parse_bool_param(payload: Dict[str, Any], key: str, default: bool) -> bool:
+    if key not in payload:
+        return default
+    raw = payload[key]
+    if not isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be a boolean")
+    return raw
+
+
+def _parse_int_param(
+    payload: Dict[str, Any],
+    key: str,
+    default: Optional[int],
+    *,
+    lo: int,
+    hi: int,
+    clamp: bool = False,
+) -> int:
+    if key not in payload:
+        if default is None:
+            raise ValueError(f"Missing required parameter '{key}'")
+        return default
+    raw = payload[key]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"Parameter '{key}' must be an integer")
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"Parameter '{key}' must be a finite integer")
+        try:
+            val = int(raw)
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be a finite integer") from exc
+    else:
+        val = raw
+    if clamp:
+        return max(lo, min(val, hi))
+    if val < lo or val > hi:
+        raise ValueError(f"Parameter '{key}' must be in [{lo}, {hi}]")
+    return val
+
+
+def _sanitize_filename(raw: Any) -> Tuple[str, str]:
+    if raw is None:
+        filename = "upload.dat"
+    elif isinstance(raw, str):
+        filename = raw.strip()
+        if not filename:
+            raise ValueError("Parameter 'filename' must be a non-empty string")
+    else:
+        raise ValueError("Parameter 'filename' must be a string")
+    if len(filename) > 255:
+        raise ValueError("Parameter 'filename' exceeds 255 characters")
+    if (
+        "/" in filename
+        or "\\" in filename
+        or "\x00" in filename
+        or "\r" in filename
+        or "\n" in filename
+        or filename in (".", "..")
+    ):
+        raise ValueError("Invalid filename: path separators and traversal segments are not allowed")
+    ext = os.path.splitext(filename.lower())[1]
+    if ext not in _ALLOWED_UPLOAD_EXTENSIONS:
+        raise ValueError(
+            f"Unsupported file extension '{ext}'; expected one of: {', '.join(_ALLOWED_UPLOAD_EXTENSIONS)}"
+        )
+    return filename, ext
+
+
+def _fits_axes_within_limit(hdr: Any, prefix: str, max_pixels: int) -> bool:
+    naxis = hdr.get(prefix, 0)
+    if isinstance(naxis, bool) or not isinstance(naxis, int) or naxis < 2:
+        return False
+    total = 1
+    for axis_idx in range(1, naxis + 1):
+        dim = hdr.get(f"{prefix}{axis_idx}", 0)
+        if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
+            return False
+        total *= dim
+        if total > max_pixels:
+            return False
+    return True
+
+
+def _fits_hdu_within_pixel_limit(hdu: Any, max_pixels: int) -> bool:
+    hdr = getattr(hdu, "header", None)
+    if hdr is None:
+        return False
+    if not _fits_axes_within_limit(hdr, "NAXIS", max_pixels):
+        return False
+    if hdr.get("ZNAXIS") is not None and not _fits_axes_within_limit(hdr, "ZNAXIS", max_pixels):
+        return False
+    return True
+
+
+def _validate_observed_inputs(
+    observed_images: Any,
+    observed_cutout: Any,
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[Dict[str, Any]]]:
+    clean_imgs: Optional[List[Dict[str, Any]]] = None
+    if observed_images is not None:
+        if not isinstance(observed_images, list):
+            raise ValueError("Parameter 'observed_images' must be a list")
+        if len(observed_images) > _MAX_OBS_IMAGES:
+            raise ValueError(f"observed_images exceeds limit ({_MAX_OBS_IMAGES})")
+        clean_imgs = []
+        for idx, obs in enumerate(observed_images):
+            if not isinstance(obs, dict):
+                raise ValueError(f"observed_images[{idx}] must be a JSON object")
+            if "x_arcsec" not in obs or "y_arcsec" not in obs:
+                raise ValueError(f"observed_images[{idx}] must contain 'x_arcsec' and 'y_arcsec'")
+            item: Dict[str, Any] = {
+                "x_arcsec": _parse_finite_float_value(obs["x_arcsec"], f"observed_images[{idx}].x_arcsec"),
+                "y_arcsec": _parse_finite_float_value(obs["y_arcsec"], f"observed_images[{idx}].y_arcsec"),
+            }
+            if obs.get("time_delay_days") is not None:
+                item["time_delay_days"] = _parse_finite_float_value(
+                    obs["time_delay_days"], f"observed_images[{idx}].time_delay_days"
+                )
+            clean_imgs.append(item)
+
+    clean_cutout: Optional[Dict[str, Any]] = None
+    if observed_cutout is not None:
+        if not isinstance(observed_cutout, dict):
+            raise ValueError("Parameter 'observed_cutout' must be a JSON object")
+        raw_pixels = observed_cutout.get("pixels")
+        if raw_pixels is not None:
+            if not isinstance(raw_pixels, list):
+                raise ValueError("observed_cutout.pixels must be a list")
+            if len(raw_pixels) > 1024 * 1024:
+                raise ValueError("observed_cutout.pixels exceeds limit")
+            px_clean = [
+                _parse_finite_float_value(v, "observed_cutout.pixels")
+                for v in raw_pixels
+            ]
+            clean_cutout = {"pixels": px_clean}
+            if "name" in observed_cutout and observed_cutout["name"] is not None:
+                if not isinstance(observed_cutout["name"], str):
+                    raise ValueError("observed_cutout.name must be a string")
+                clean_cutout["name"] = observed_cutout["name"]
+            if "grid_size" in observed_cutout and observed_cutout["grid_size"] is not None:
+                clean_cutout["grid_size"] = _parse_int_param(
+                    observed_cutout, "grid_size", None, lo=4, hi=1024, clamp=False
+                )
+        else:
+            clean_cutout = {}
+    return clean_imgs, clean_cutout
 
 # Speed of light [m/s], Mpc [m], day [s], arcsec [rad]
 C_M_S = 299_792_458.0
@@ -44,10 +307,12 @@ def _time_delay_days_per_mpc_arcsec2() -> float:
 
 
 def _finite_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -268,6 +533,33 @@ def _compare_observed_data(
 def run_upstream_lenstronomy(payload: Dict[str, Any]) -> Dict[str, Any]:
     t0 = time.perf_counter()
 
+    z_lens = _parse_required_float(payload, "z_lens", lo=0.0)
+    z_source = _parse_required_float(payload, "z_source", gt=z_lens)
+    h0 = _parse_required_float(payload, "h0_kms_mpc", gt=0.0)
+    omega_m = _parse_required_float(payload, "omega_m", lo=0.0, hi=1.0)
+    theta_e = _parse_required_float(payload, "theta_e_arcsec", gt=0.0)
+    q = _parse_required_float(payload, "axis_ratio_q", gt=0.0, hi=1.0)
+    lens_pa_deg = _parse_required_float(payload, "lens_pa_deg")
+    gamma_ext = _parse_required_float(payload, "gamma_ext", lo=0.0)
+    gamma_ext_pa_deg = _parse_required_float(payload, "gamma_ext_pa_deg")
+    subhalo_enabled = _parse_bool_param(payload, "subhalo_enabled", False)
+    subhalo_log10_m200 = _parse_optional_float(payload, "subhalo_log10_m200", 9.2)
+    subhalo_c200 = _parse_optional_float(payload, "subhalo_c200", 18.0, gt=0.0)
+    subhalo_x = _parse_optional_float(payload, "subhalo_x_arcsec", 1.15)
+    subhalo_y = _parse_optional_float(payload, "subhalo_y_arcsec", 0.75)
+    source_x = _parse_required_float(payload, "source_x_arcsec")
+    source_y = _parse_required_float(payload, "source_y_arcsec")
+    source_r_eff = _parse_required_float(payload, "source_r_eff_arcsec", gt=0.0)
+    source_sersic_n = _parse_required_float(payload, "source_sersic_n", gt=0.0)
+    source_q = _parse_required_float(payload, "source_axis_ratio", gt=0.0, hi=1.0)
+    source_pa_deg = _parse_required_float(payload, "source_pa_deg")
+    fov = _parse_required_float(payload, "fov_half_arcsec", gt=0.0)
+    grid_size = _parse_int_param(payload, "grid_size", None, lo=4, hi=256, clamp=False)
+    clean_obs_images, clean_obs_cutout = _validate_observed_inputs(
+        payload.get("observed_images"), payload.get("observed_cutout")
+    )
+    _require_numpy()
+
     with contextlib.redirect_stdout(sys.stderr):
         try:
             import lenstronomy as ls_pkg
@@ -278,32 +570,11 @@ def run_upstream_lenstronomy(payload: Dict[str, Any]) -> Dict[str, Any]:
             from lenstronomy.LightModel.light_model import LightModel
             import lenstronomy.Util.param_util as param_util
         except Exception as exc:
-            raise RuntimeError(f"lenstronomy package is not importable: {exc}") from exc
+            raise RuntimeError(
+                f"lenstronomy package is not importable: {_redact_secrets(str(exc))}"
+            ) from exc
 
-        ls_version = str(getattr(ls_pkg, "__version__", "unknown"))
-
-        z_lens = float(payload["z_lens"])
-        z_source = float(payload["z_source"])
-        h0 = float(payload["h0_kms_mpc"])
-        omega_m = float(payload["omega_m"])
-        theta_e = float(payload["theta_e_arcsec"])
-        q = float(payload["axis_ratio_q"])
-        lens_pa_deg = float(payload["lens_pa_deg"])
-        gamma_ext = float(payload["gamma_ext"])
-        gamma_ext_pa_deg = float(payload["gamma_ext_pa_deg"])
-        subhalo_enabled = bool(payload.get("subhalo_enabled", False))
-        subhalo_log10_m200 = float(payload.get("subhalo_log10_m200", 9.2))
-        subhalo_c200 = float(payload.get("subhalo_c200", 18.0))
-        subhalo_x = float(payload.get("subhalo_x_arcsec", 1.15))
-        subhalo_y = float(payload.get("subhalo_y_arcsec", 0.75))
-        source_x = float(payload["source_x_arcsec"])
-        source_y = float(payload["source_y_arcsec"])
-        source_r_eff = float(payload["source_r_eff_arcsec"])
-        source_sersic_n = float(payload["source_sersic_n"])
-        source_q = float(payload["source_axis_ratio"])
-        source_pa_deg = float(payload["source_pa_deg"])
-        fov = float(payload["fov_half_arcsec"])
-        grid_size = int(payload["grid_size"])
+        ls_version = _sanitize_version(getattr(ls_pkg, "__version__", "unknown"), fallback="unknown")
 
         cosmo = FlatLambdaCDM(H0=h0, Om0=omega_m)
         lens_cosmo = LensCosmo(z_lens=z_lens, z_source=z_source, cosmo=cosmo)
@@ -579,8 +850,8 @@ def run_upstream_lenstronomy(payload: Dict[str, Any]) -> Dict[str, Any]:
         observed_comparison = _compare_observed_data(
             images,
             lensed_norm.reshape((grid_size, grid_size)),
-            payload.get("observed_images"),
-            payload.get("observed_cutout"),
+            clean_obs_images,
+            clean_obs_cutout,
         )
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -669,35 +940,53 @@ def _downsample_2d_to_grid(img2d: np.ndarray, target_n: int = 64) -> List[float]
 
 def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Parse uploaded .fits/.hdf5/.h5/.csv/.dat/.json observed lens data."""
-    filename = str(payload.get("filename", "upload.dat")).strip() or "upload.dat"
-    ext = os.path.splitext(filename.lower())[1]
+    filename, ext = _sanitize_filename(payload.get("filename"))
     raw_b64 = payload.get("content_base64")
     if not isinstance(raw_b64, str) or not raw_b64:
         raise ValueError("Missing content_base64 in upload payload")
-    raw_bytes = base64.b64decode(raw_b64)
-    target_grid = max(32, min(96, int(payload.get("grid_size", 64))))
+    if len(raw_b64) > _MAX_UPLOAD_BASE64_BYTES:
+        raise ValueError(f"Uploaded base64 payload exceeds {_MAX_UPLOAD_BASE64_BYTES} byte limit")
+    b64_compact = "".join(raw_b64.split())
+    try:
+        raw_bytes = base64.b64decode(b64_compact, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid base64 encoding in content_base64: {exc}") from exc
+    if not raw_bytes:
+        raise ValueError("Uploaded file content is empty")
+    if len(raw_bytes) > _MAX_UPLOAD_DECODED_BYTES:
+        raise ValueError(f"Decoded upload exceeds {_MAX_UPLOAD_DECODED_BYTES} byte limit")
+    target_grid = _parse_int_param(payload, "grid_size", 64, lo=32, hi=96, clamp=True)
 
     if ext in (".fits", ".fit"):
+        np_mod = _require_numpy()
         with contextlib.redirect_stdout(sys.stderr):
             from astropy.io import fits  # type: ignore
 
-            with fits.open(io.BytesIO(raw_bytes)) as hdul:
+            with fits.open(io.BytesIO(raw_bytes), memmap=False) as hdul:
                 # Prefer first 2D image HDU; otherwise check binary table for x_arcsec/y_arcsec
                 for hdu in hdul:
-                    if hdu.data is not None and getattr(hdu.data, "ndim", 0) >= 2:
-                        pixels = _downsample_2d_to_grid(np.asarray(hdu.data, dtype=float), target_grid)
+                    if not _fits_hdu_within_pixel_limit(hdu, _MAX_IMAGE_PIXELS):
+                        continue
+                    data_obj = hdu.data
+                    if (
+                        data_obj is not None
+                        and getattr(data_obj, "ndim", 0) >= 2
+                        and getattr(getattr(data_obj, "dtype", None), "kind", None) in ("i", "u", "f")
+                        and 0 < int(data_obj.size) <= _MAX_IMAGE_PIXELS
+                    ):
+                        pixels = _downsample_2d_to_grid(np_mod.asarray(data_obj, dtype=float), target_grid)
                         pixscale = None
                         hdr = hdu.header
                         for key in ("PIXSCALE", "CDELT2", "CD2_2"):
                             if key in hdr:
-                                val = abs(float(hdr[key]))
+                                val = abs(_finite_float(hdr[key], 0.0))
                                 if key in ("CDELT2", "CD2_2"):
                                     val *= 3600.0
                                 if math.isfinite(val) and val > 0:
                                     pixscale = val
                                     break
                         fov_half = (
-                            0.5 * pixscale * min(hdu.data.shape[-2], hdu.data.shape[-1])
+                            0.5 * pixscale * min(data_obj.shape[-2], data_obj.shape[-1])
                             if pixscale
                             else None
                         )
@@ -713,9 +1002,10 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
                             },
                             "observed_images": [],
                         }
-                raise ValueError("FITS file contains no 2D image HDU")
+                raise ValueError("FITS file contains no 2D image HDU within safety limits")
 
     if ext in (".hdf5", ".h5"):
+        np_mod = _require_numpy()
         with contextlib.redirect_stdout(sys.stderr):
             import h5py  # type: ignore
 
@@ -725,14 +1015,25 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
                 with h5py.File(tmp.name, "r") as hf:
                     found_arr: Optional[np.ndarray] = None
 
-                    def _visit(_name: str, obj: Any) -> None:
+                    def _visit(name: str) -> None:
                         nonlocal found_arr
-                        if found_arr is None and isinstance(obj, h5py.Dataset) and obj.ndim >= 2:
-                            found_arr = np.asarray(obj[()], dtype=float)
+                        if found_arr is not None:
+                            return
+                        link = hf.get(name, getlink=True)
+                        if not isinstance(link, h5py.HardLink):
+                            return
+                        obj = hf.get(name)
+                        if (
+                            isinstance(obj, h5py.Dataset)
+                            and obj.ndim >= 2
+                            and obj.dtype.kind in ("i", "u", "f")
+                            and 0 < int(obj.size) <= _MAX_IMAGE_PIXELS
+                        ):
+                            found_arr = np_mod.asarray(obj[()], dtype=float)
 
-                    hf.visititems(_visit)
+                    hf.visit(_visit)
                     if found_arr is None:
-                        raise ValueError("HDF5 file contains no 2D image dataset")
+                        raise ValueError("HDF5 file contains no 2D image dataset within safety limits")
                     pixels = _downsample_2d_to_grid(found_arr, target_grid)
                     return {
                         "kind": "cutout",
@@ -748,34 +1049,38 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
                     }
 
     if ext == ".json":
-        obj = json.loads(raw_bytes.decode("utf-8"))
+        obj = json.loads(raw_bytes.decode("utf-8"), parse_constant=_reject_non_finite)
+        _assert_finite_json(obj)
         if isinstance(obj, dict) and isinstance(obj.get("images"), list):
             imgs = obj["images"]
         elif isinstance(obj, list):
             imgs = obj
         else:
             raise ValueError("JSON must be an array of observed images or an object with an 'images' array")
+        if len(imgs) > _MAX_OBS_IMAGES:
+            raise ValueError(f"JSON observed image count exceeds limit ({_MAX_OBS_IMAGES})")
         parsed_imgs = []
         for idx, row in enumerate(imgs):
             if not isinstance(row, dict):
                 raise ValueError(f"Observed image entry at index {idx} must be a JSON object")
-            x = float(row.get("x_arcsec", row.get("x", row.get("ra"))))
-            y = float(row.get("y_arcsec", row.get("y", row.get("dec"))))
-            if not (math.isfinite(x) and math.isfinite(y)):
-                raise ValueError("Observed image coordinates must be finite")
+            raw_x = row["x_arcsec"] if "x_arcsec" in row else row["x"] if "x" in row else row.get("ra")
+            raw_y = row["y_arcsec"] if "y_arcsec" in row else row["y"] if "y" in row else row.get("dec")
+            x = _parse_finite_float_value(raw_x, f"images[{idx}].x_arcsec")
+            y = _parse_finite_float_value(raw_y, f"images[{idx}].y_arcsec")
+            raw_label = row["label"] if "label" in row and row["label"] is not None else chr(65 + (idx % 26))
+            if not isinstance(raw_label, str):
+                raise ValueError(f"Observed image label at index {idx} must be a string")
             item: Dict[str, Any] = {
-                "label": str(row.get("label", chr(65 + (idx % 26)))),
+                "label": raw_label,
                 "x_arcsec": x,
                 "y_arcsec": y,
             }
             if row.get("flux_ratio") is not None:
-                fr = float(row["flux_ratio"])
-                if math.isfinite(fr):
-                    item["flux_ratio"] = fr
+                item["flux_ratio"] = _parse_finite_float_value(row["flux_ratio"], f"images[{idx}].flux_ratio")
             if row.get("time_delay_days") is not None:
-                td = float(row["time_delay_days"])
-                if math.isfinite(td):
-                    item["time_delay_days"] = td
+                item["time_delay_days"] = _parse_finite_float_value(
+                    row["time_delay_days"], f"images[{idx}].time_delay_days"
+                )
             parsed_imgs.append(item)
         if not parsed_imgs:
             raise ValueError("No observed image entries found in JSON")
@@ -792,9 +1097,13 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
     lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     if not lines:
         raise ValueError("Uploaded table is empty")
+    if len(lines) > _MAX_TABLE_LINES:
+        raise ValueError(f"Uploaded table exceeds line limit ({_MAX_TABLE_LINES})")
     parsed_imgs = []
     delimiter = "," if "," in lines[0] else None
     for idx, line in enumerate(lines):
+        if len(parsed_imgs) >= _MAX_OBS_IMAGES:
+            raise ValueError(f"Uploaded table exceeds row limit ({_MAX_OBS_IMAGES})")
         cols = [c.strip() for c in (line.split(delimiter) if delimiter else line.split())]
         if len(cols) < 2:
             continue
@@ -804,14 +1113,14 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
             y = float(cols[1])
             label = chr(65 + (len(parsed_imgs) % 26))
             rest = cols[2:]
-        except ValueError:
+        except (ValueError, OverflowError):
             if len(cols) >= 3:
                 try:
                     x = float(cols[1])
                     y = float(cols[2])
                     label = cols[0]
                     rest = cols[3:]
-                except ValueError:
+                except (ValueError, OverflowError):
                     if idx == 0:
                         continue
                     continue
@@ -827,14 +1136,14 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
                 fr = float(rest[0])
                 if math.isfinite(fr):
                     item["flux_ratio"] = fr
-            except ValueError:
+            except (ValueError, OverflowError):
                 pass
         if len(rest) >= 2:
             try:
                 td = float(rest[1])
                 if math.isfinite(td):
                     item["time_delay_days"] = td
-            except ValueError:
+            except (ValueError, OverflowError):
                 pass
         parsed_imgs.append(item)
     if not parsed_imgs:
@@ -852,7 +1161,7 @@ def probe_status() -> Dict[str, Any]:
     try:
         with contextlib.redirect_stdout(sys.stderr):
             import lenstronomy as ls_pkg
-        ver = str(getattr(ls_pkg, "__version__", "installed"))
+        ver = _sanitize_version(getattr(ls_pkg, "__version__", "installed"))
         return {"installed": True, "version": ver}
     except Exception:
         return {"installed": False, "version": None}
@@ -864,10 +1173,11 @@ def _reject_non_finite(token: str) -> Any:
 
 class _JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> Any:
-        err = {"ok": False, "error": message, "error_code": "ArgumentError"}
+        safe_msg = _redact_secrets(message)
+        err = {"ok": False, "error": safe_msg, "error_code": "ArgumentError"}
         sys.stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
         sys.stdout.flush()
-        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        sys.stderr.write(f"{self.prog}: error: {safe_msg}\n")
         raise SystemExit(2)
 
 
@@ -882,8 +1192,11 @@ def main() -> int:
             if args.mode == "status":
                 res = probe_status()
             else:
-                raw = sys.stdin.read()
+                raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+                if len(raw) > _MAX_STDIN_CHARS:
+                    raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
                 payload = json.loads(raw, parse_constant=_reject_non_finite) if raw.strip() else {}
+                _assert_finite_json(payload)
                 if not isinstance(payload, dict):
                     raise ValueError("Input JSON must be an object")
                 if args.mode == "load-data":
@@ -894,10 +1207,11 @@ def main() -> int:
         real_stdout.flush()
         return 0
     except Exception as exc:
-        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        safe_exc = _redact_secrets(str(exc))
+        err = {"ok": False, "error": safe_exc, "error_code": type(exc).__name__}
         real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
         real_stdout.flush()
-        sys.stderr.write(f"upstream_lenstronomy_worker error: {exc}\n")
+        sys.stderr.write(f"upstream_lenstronomy_worker error: {safe_exc}\n")
         return 1
 
 
