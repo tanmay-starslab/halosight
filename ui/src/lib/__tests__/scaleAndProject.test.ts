@@ -24,6 +24,7 @@ import {
   PC_TO_AU,
   PC_TO_KM,
   PC_TO_LY,
+  SEC_PER_YR,
   toUnicodeSupInt,
 } from '../scaleUnits';
 
@@ -155,6 +156,91 @@ describe('Cosmic Scale Ladder logarithmic unit conversions (18 orders of magnitu
     assert.equal(findNearestRungIndex(6.6), 6); // icm
     assert.equal(findNearestRungIndex(8.2), 7); // cosmicweb
     assert.equal(findNearestRungIndex(12.0), 7); // clamped above 1 Gpc
+  });
+
+  it('hardens superscript, scientific, span, light-travel, and rung edge cases (NaN/Inf/zero/negative/subnormal/overflow/rounding)', () => {
+    // Superscript integer edge cases
+    assert.equal(toUnicodeSupInt(0), '⁰');
+    assert.equal(toUnicodeSupInt(-0), '⁰');
+    assert.equal(toUnicodeSupInt(-0.4), '⁰');
+    assert.equal(toUnicodeSupInt(2.6), '³');
+    assert.equal(toUnicodeSupInt(Number.NaN), '⁰');
+    assert.equal(toUnicodeSupInt(Number.POSITIVE_INFINITY), '⁰');
+    assert.equal(toUnicodeSupInt(Number.NEGATIVE_INFINITY), '⁰');
+    assert.equal(toUnicodeSupInt(1e25), '¹ᵉ⁺²⁵');
+
+    // formatSciValue non-finite, zero, negative, subnormal, extreme, and rounding boundaries
+    for (const bad of [0, -0, -1, -1e30, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.equal(formatSciValue(bad), '0');
+    }
+    assert.equal(formatSciValue(Number.MIN_VALUE), '4.9 × 10⁻³²⁴');
+    assert.equal(formatSciValue(1e-320), '1.0 × 10⁻³²⁰');
+    assert.equal(formatSciValue(9.99e307), '1.0 × 10³⁰⁸');
+    assert.equal(formatSciValue(Number.MAX_VALUE), '1.8 × 10³⁰⁸');
+    assert.equal(formatSciValue(9.994), '9.99');
+    assert.equal(formatSciValue(9.995), '10.0');
+    assert.equal(formatSciValue(99.94), '99.9');
+    assert.equal(formatSciValue(99.95), '100');
+    assert.equal(formatSciValue(999.4), '999');
+    assert.equal(formatSciValue(999.5), '1.0 × 10³');
+
+    // Dominant unit & span fallbacks for non-finite, zero, negative, and extreme scales
+    for (const bad of [0, -0, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.equal(getDominantUnit(bad), 'km');
+      assert.equal(formatDominantPhysicalSpan(bad), '0 km');
+      assert.equal(formatLightTravelTime(bad), '0 ms');
+    }
+    assert.equal(getDominantUnit(1e-320), 'km');
+    assert.equal(getDominantUnit(1e300), 'gpc');
+    assert.equal(formatDominantPhysicalSpan(1e300), '1.0 × 10²⁹¹ Gpc');
+    assert.ok(!/NaN|Infinity/.test(formatDominantPhysicalSpan(1e-320)));
+
+    // Light-travel precision rollovers, tiny positive, and overflow safety
+    const secToPc = (sec: number) => sec / (PC_TO_LY * SEC_PER_YR);
+    assert.equal(formatLightTravelTime(1e-15), '< 0.1 ms');
+    assert.equal(formatLightTravelTime(1e-320), '< 0.1 ms');
+    assert.equal(formatLightTravelTime(secToPc(0.9999)), '1.0 s');
+    assert.equal(formatLightTravelTime(secToPc(59.99)), '1.0 min');
+    assert.equal(formatLightTravelTime(secToPc(3599)), '1.0 hr');
+    assert.equal(formatLightTravelTime(secToPc(86399)), '1.0 days');
+    assert.equal(formatLightTravelTime(9.996 / PC_TO_LY), '10 yr');
+    assert.equal(formatLightTravelTime(999.8 / PC_TO_LY), '1.00 kyr');
+    assert.equal(formatLightTravelTime(999960 / PC_TO_LY), '1.00 Myr');
+    assert.equal(formatLightTravelTime(999960000 / PC_TO_LY), '1.00 Gyr');
+    assert.equal(formatLightTravelTime(1e12), '3.3 × 10³ Gyr');
+    const secOverflow = formatLightTravelTime(1e301);
+    assert.equal(secOverflow, '3.3 × 10²⁹² Gyr');
+    const lyOverflow = formatLightTravelTime(Number.MAX_VALUE);
+    assert.equal(lyOverflow, '5.9 × 10²⁹⁹ Gyr');
+
+    // logPcToUnits normalizes -0 and ±Infinity safely with clean clamped labels
+    assert.equal(Object.is(logPcToUnits(-0).log10Pc, 0), true);
+    for (const badLog of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const u = logPcToUnits(badLog);
+      assert.equal(u.log10Pc, 0);
+      assert.equal(u.pc, 1);
+      assert.ok(!/NaN|Infinity/.test(u.dominantSpanLabel));
+      assert.ok(!/NaN|Infinity/.test(u.lightTravelLabel));
+    }
+    const clampedHi = logPcToUnits(1e6);
+    assert.equal(clampedHi.log10Pc, 15);
+    assert.equal(clampedHi.lightTravelLabel, '3.3 × 10⁶ Gyr');
+    const clampedLo = logPcToUnits(-1e6);
+    assert.equal(clampedLo.log10Pc, -15);
+    assert.equal(clampedLo.lightTravelLabel, '< 0.1 ms');
+
+    // findNearestRungIndex edge cases: empty, non-finite query, non-finite anchors, ties
+    assert.equal(findNearestRungIndex(0, []), 0);
+    assert.equal(findNearestRungIndex(Number.NaN), 2); // gmcs at log10Pc = 0.0
+    assert.equal(findNearestRungIndex(Number.POSITIVE_INFINITY), 2);
+    assert.equal(findNearestRungIndex(Number.NEGATIVE_INFINITY), 2);
+    assert.equal(findNearestRungIndex(0, [{ log10Pc: Number.NaN }, { log10Pc: 5 }]), 1);
+    assert.equal(
+      findNearestRungIndex(1e308, [{ log10Pc: Number.POSITIVE_INFINITY }, { log10Pc: -1e308 }]),
+      1,
+    );
+    assert.equal(findNearestRungIndex(0, [{ log10Pc: Number.NaN }, { log10Pc: Number.NEGATIVE_INFINITY }]), 0);
+    assert.equal(findNearestRungIndex(1, [{ log10Pc: 0 }, { log10Pc: 2 }]), 0);
   });
 });
 
