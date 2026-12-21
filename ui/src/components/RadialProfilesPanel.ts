@@ -12,7 +12,7 @@ import {
 } from '../api/client';
 import type { CosmicObject, EngineMode, ThemeMode } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { drawMathText, formatMathHtml } from '../utils/mathFormat';
+import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import {
   ObsOverlayPicker,
@@ -524,6 +524,38 @@ function fmtSci(val: number, digits = 2): string {
   return val.toExponential(digits - 1);
 }
 
+function fmtFixed(val: number, digits: number): string {
+  if (!Number.isFinite(val)) return '--';
+  return val.toFixed(digits);
+}
+
+function fmtSigned(val: number, digits: number): string {
+  if (!Number.isFinite(val)) return '--';
+  return `${val >= 0 ? '+' : ''}${val.toFixed(digits)}`;
+}
+
+function safeLog10(val: number, floor: number): number {
+  const safe = Number.isFinite(val) && val > floor ? val : floor;
+  return Math.log10(safe);
+}
+
+function finiteMinMax(
+  values: readonly number[],
+  fallbackMin: number,
+  fallbackMax: number,
+): [number, number] {
+  let lo = Infinity;
+  let hi = -Infinity;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return [fallbackMin, fallbackMax];
+  return [lo, hi];
+}
+
 function fmtCompact(val: number, digits = 1): string {
   if (!Number.isFinite(val)) return '--';
   const a = Math.abs(val);
@@ -569,6 +601,7 @@ export class RadialProfilesPanel {
   private ctxs!: Record<PanelId, CanvasRenderingContext2D>;
   private plotMetas: Partial<Record<PanelId, ChartPlotMeta>> = {};
   private resizeObserver: ResizeObserver;
+  private listenerAbort = new AbortController();
   private destroyed = false;
   private resizeRafId: number | null = null;
   private exportFlashTimers = new Set<number>();
@@ -581,7 +614,7 @@ export class RadialProfilesPanel {
     this.bindEvents();
 
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.isVisible) this.resize();
+      if (!this.destroyed && this.isVisible) this.resize();
     });
     this.resizeObserver.observe(this.gridEl);
   }
@@ -736,12 +769,14 @@ export class RadialProfilesPanel {
       defaultUploadDomain: 'icm_profile',
       showSubsamplePills: true,
       onChange: (sel) => {
+        if (this.destroyed) return;
         this.activeObsSurvey = sel.survey;
         this.activeObsSubSample = sel.subSample;
         this.obsCrossmatch = null;
         this.obsCrossmatchKey = null;
         if (!sel.survey) {
           this.obsCrossmatchAbort?.abort();
+          this.obsCrossmatchAbort = null;
           renderScorecardIntoElement(this.obsScorecardEl, null);
         } else {
           this.refreshObsCrossmatch();
@@ -771,6 +806,7 @@ export class RadialProfilesPanel {
   }
 
   private bindEvents(): void {
+    const signal = this.listenerAbort.signal;
     this.el.querySelectorAll<HTMLButtonElement>('[data-rp-sector]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const next = (btn.dataset.rpSector as RadialProfileSector) || 'all_sky';
@@ -783,7 +819,7 @@ export class RadialProfilesPanel {
         this.hoveredBinIdx = null;
         this.hideTooltip();
         this.refresh(true);
-      });
+      }, { signal });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-rp-xaxis]').forEach((btn) => {
@@ -796,19 +832,19 @@ export class RadialProfilesPanel {
           b.classList.toggle('active', b.dataset.rpXaxis === next);
         });
         this.draw();
-      });
+      }, { signal });
     });
 
     this.csvBtnEl.addEventListener('click', () => {
-      if (!this.data) return;
+      if (!this.data || typeof this.data.csv !== 'string' || !this.data.csv) return;
       uisfx.play('click');
       const slug = this.safeSlug();
       triggerDownload(this.data.csv, `halosight_radial_profile_${slug}_${this.sector}.csv`, 'text/csv;charset=utf-8');
       this.flashExportButton(this.csvBtnEl, 'CSV');
-    });
+    }, { signal });
 
     this.latexBtnEl.addEventListener('click', () => {
-      if (!this.data) return;
+      if (!this.data || typeof this.data.latex !== 'string' || !this.data.latex) return;
       uisfx.play('click');
       const slug = this.safeSlug();
       triggerDownload(this.data.latex, `halosight_radial_profile_${slug}_${this.sector}.tex`, 'application/x-tex;charset=utf-8');
@@ -816,12 +852,12 @@ export class RadialProfilesPanel {
         navigator.clipboard.writeText(this.data.latex).catch(() => {});
       }
       this.flashExportButton(this.latexBtnEl, 'LaTeX');
-    });
+    }, { signal });
 
     const panelIds: PanelId[] = ['density-temp', 'entropy', 'precipitation', 'mdot'];
     for (const pid of panelIds) {
       const canvas = this.canvases[pid];
-      canvas.addEventListener('pointermove', (e) => this.handlePointerMove(pid, canvas, e));
+      canvas.addEventListener('pointermove', (e) => this.handlePointerMove(pid, canvas, e), { signal });
       canvas.addEventListener('pointerleave', () => {
         if (this.hoveredBinIdx !== null || this.hoveredPanel !== null) {
           this.hoveredBinIdx = null;
@@ -829,7 +865,7 @@ export class RadialProfilesPanel {
           this.hideTooltip();
           this.draw();
         }
-      });
+      }, { signal });
     }
   }
 
@@ -848,8 +884,8 @@ export class RadialProfilesPanel {
   }
 
   private safeSlug(): string {
-    const raw = this.lastUpdate?.object.id || this.data?.snapshot_name || 'halo';
-    return raw.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const raw = this.lastUpdate?.object?.id || this.data?.snapshot_name || 'halo';
+    return String(raw).replace(/[^a-zA-Z0-9_-]/g, '_') || 'halo';
   }
 
   setVisible(visible: boolean): void {
@@ -889,20 +925,20 @@ export class RadialProfilesPanel {
   }
 
   private buildKey(u: RadialProfilesPanelUpdate | null): string {
-    if (!u) return '';
+    if (!u || !u.object) return '';
     return [
       u.engineMode,
       u.lastSource,
-      u.object.id,
+      u.object.id ?? '',
       u.object.hdf5Path ?? '',
-      u.object.cells,
+      u.object.cells ?? '',
       this.sector,
     ].join('|');
   }
 
   refresh(force: boolean): void {
     const u = this.lastUpdate;
-    if (!u) return;
+    if (this.destroyed || !u || !u.object) return;
     const key = this.buildKey(u);
     if (!force && this.lastFetchKey === key && this.data) {
       this.draw();
@@ -922,9 +958,9 @@ export class RadialProfilesPanel {
       n_bins: 24,
       sector: this.sector,
       engine_mode: u.engineMode,
-      r200c_kpc: obj.r200c && obj.r200c > 0 ? obj.r200c : undefined,
-      m200c_msun: obj.m200c && obj.m200c > 0 ? obj.m200c : undefined,
-      mstar_msun: obj.mstar && obj.mstar > 0 ? obj.mstar : undefined,
+      r200c_kpc: Number.isFinite(obj.r200c) && (obj.r200c as number) > 0 ? obj.r200c : undefined,
+      m200c_msun: Number.isFinite(obj.m200c) && (obj.m200c as number) > 0 ? obj.m200c : undefined,
+      mstar_msun: Number.isFinite(obj.mstar) && (obj.mstar as number) > 0 ? obj.mstar : undefined,
       halo_meta: {
         name: obj.name,
         scale: obj.scale,
@@ -937,7 +973,23 @@ export class RadialProfilesPanel {
 
     fetchRadialProfiles(req, ctrl.signal)
       .then((res) => {
-        if (ctrl.signal.aborted) return;
+        if (this.destroyed || ctrl.signal.aborted || this.abortCtrl !== ctrl) return;
+        if (
+          !res ||
+          typeof res !== 'object' ||
+          !Array.isArray(res.bins) ||
+          !res.scorecard ||
+          typeof res.scorecard !== 'object'
+        ) {
+          this.lastFetchKey = null;
+          this.loadingEl.classList.remove('active');
+          this.coldSkeletonEl.hidden = true;
+          if (!this.data) {
+            this.ccPillEl.textContent = 'Profile unavailable';
+            this.scorecardMetricsEl.innerHTML = '';
+          }
+          return;
+        }
         this.data = res;
         this.loadingEl.classList.remove('active');
         this.coldSkeletonEl.hidden = true;
@@ -946,9 +998,15 @@ export class RadialProfilesPanel {
         this.resize();
       })
       .catch((err) => {
-        if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        if (
+          this.destroyed ||
+          ctrl.signal.aborted ||
+          this.abortCtrl !== ctrl ||
+          (err instanceof DOMException && err.name === 'AbortError')
+        ) {
           return;
         }
+        this.lastFetchKey = null;
         this.loadingEl.classList.remove('active');
         this.coldSkeletonEl.hidden = true;
         if (!this.data) {
@@ -960,7 +1018,11 @@ export class RadialProfilesPanel {
 
   private syncHeaderAndScorecard(res: RadialProfilesResponse): void {
     const sc: CoolCoreScorecard = res.scorecard;
-    const code = sc.classification_code || 'WCC';
+    const rawCode = typeof sc.classification_code === 'string' ? sc.classification_code.trim() : '';
+    const code = rawCode === 'SCC' || rawCode === 'NCC' || rawCode === 'WCC' ? rawCode : 'WCC';
+    const classification = typeof sc.classification === 'string' && sc.classification.trim()
+      ? sc.classification
+      : code;
     this.ccPillEl.classList.remove('is-scc', 'is-wcc', 'is-ncc');
     this.ccPillEl.classList.add(
       code === 'SCC' ? 'is-scc' : code === 'NCC' ? 'is-ncc' : 'is-wcc',
@@ -968,26 +1030,37 @@ export class RadialProfilesPanel {
     this.ccPillEl.innerHTML = formatMathHtml(
       `${code}, t_c/t_ff ${fmtCompact(sc.min_tcool_tff, 1)}, K_0 ${fmtCompact(sc.k0_kev_cm2, 1)}`,
     );
-    this.ccPillEl.dataset.tooltip = `${sc.classification}, min(t(cool)/t(ff)) = ${fmtCompact(sc.min_tcool_tff, 2)}, t(cool,0) = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr, K₀ = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm²`;
+    this.ccPillEl.dataset.tooltip = `${classification}, min(t(cool)/t(ff)) = ${fmtCompact(sc.min_tcool_tff, 2)}, t(cool,0) = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr, K₀ = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm²`;
 
-    const isLocal = res.source_kind.toLowerCase().includes('voronoi');
+    const sourceKind = typeof res.source_kind === 'string' && res.source_kind.trim()
+      ? res.source_kind
+      : 'Unknown';
+    const snapshotName = typeof res.snapshot_name === 'string' && res.snapshot_name.trim()
+      ? res.snapshot_name
+      : 'halo';
+    const numCells = Number.isFinite(res.num_cells) && res.num_cells > 0 ? res.num_cells : 0;
+    const elapsedMs = Number.isFinite(res.elapsed_ms) && res.elapsed_ms >= 0 ? res.elapsed_ms : 0;
+    const isLocal = sourceKind.toLowerCase().includes('voronoi');
     const shortSrc = isLocal ? '3D Voronoi' : 'Virial Ref';
-    const msStr = res.elapsed_ms < 10 ? res.elapsed_ms.toFixed(1) : Math.round(res.elapsed_ms).toString();
+    const msStr = elapsedMs < 10 ? elapsedMs.toFixed(1) : Math.round(elapsedMs).toString();
     this.sourceTagEl.textContent = `${shortSrc}, ${msStr} ms`;
-    this.sourceTagEl.dataset.tooltip = `${res.source_kind}, ${res.snapshot_name}${res.num_cells > 0 ? ` (${res.num_cells.toLocaleString()} cells)` : ''}, Computed in ${res.elapsed_ms.toFixed(1)} ms`;
+    this.sourceTagEl.dataset.tooltip = `${sourceKind}, ${snapshotName}${numCells > 0 ? ` (${numCells.toLocaleString()} cells)` : ''}, Computed in ${elapsedMs.toFixed(1)} ms`;
 
-    const relaxCls = sc.relaxedness_label === 'Relaxed' ? 'is-relaxed' : 'is-disturbed';
+    const relaxedLabel = typeof sc.relaxedness_label === 'string' && sc.relaxedness_label.trim()
+      ? sc.relaxedness_label
+      : 'Unknown';
+    const relaxCls = relaxedLabel === 'Relaxed' ? 'is-relaxed' : 'is-disturbed';
     const bhseStr = sc.b_hse_median != null && Number.isFinite(sc.b_hse_median)
-      ? `${sc.b_hse_median >= 0 ? '+' : ''}${sc.b_hse_median.toFixed(2)}`
+      ? fmtSigned(sc.b_hse_median, 2)
       : '--';
 
     this.scorecardMetricsEl.innerHTML = `
       <span class="rp-metric" data-tooltip="Central adiabatic entropy K0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('K_0')}</span><span class="rp-metric-v">${formatMathHtml(`${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2`)}</span></span>
       <span class="rp-metric" data-tooltip="Central radiative cooling time t_cool,0 inside 0.012 R500c"><span class="rp-metric-k">${formatMathHtml('t_cool,0')}</span><span class="rp-metric-v">${fmtCompact(sc.tcool0_gyr, 2)} Gyr</span></span>
-      <span class="rp-metric" data-tooltip="X-ray surface-brightness concentration S_X(<40 kpc)/S_X(<400 kpc)"><span class="rp-metric-k">${formatMathHtml('c_SB')}</span><span class="rp-metric-v">${sc.c_sb.toFixed(3)}</span></span>
-      <span class="rp-metric" data-tooltip="Central electron density cuspiness -d ln(ne)/d ln(r) at 0.04 R500c"><span class="rp-metric-k">${formatMathHtml('alpha_SB')}</span><span class="rp-metric-v">${sc.alpha_sb.toFixed(2)}</span></span>
+      <span class="rp-metric" data-tooltip="X-ray surface-brightness concentration S_X(<40 kpc)/S_X(<400 kpc)"><span class="rp-metric-k">${formatMathHtml('c_SB')}</span><span class="rp-metric-v">${fmtFixed(sc.c_sb, 3)}</span></span>
+      <span class="rp-metric" data-tooltip="Central electron density cuspiness -d ln(ne)/d ln(r) at 0.04 R500c"><span class="rp-metric-k">${formatMathHtml('alpha_SB')}</span><span class="rp-metric-v">${fmtFixed(sc.alpha_sb, 2)}</span></span>
       <span class="rp-metric" data-tooltip="Minimum precipitation ratio min(t_cool/t_ff) across 0.01-0.5 R200c"><span class="rp-metric-k">${formatMathHtml('min t_c/t_ff')}</span><span class="rp-metric-v">${fmtCompact(sc.min_tcool_tff, 1)}</span></span>
-      <span class="rp-metric" data-tooltip="Gas center-of-mass offset Delta r / R200c (< 0.07 = Relaxed)"><span class="rp-metric-k">${formatMathHtml('Δr/R_200c')}</span><span class="rp-metric-v">${sc.com_offset_r200.toFixed(3)}</span><span class="rp-relax-tag ${relaxCls}">${sc.relaxedness_label}</span></span>
+      <span class="rp-metric" data-tooltip="Gas center-of-mass offset Delta r / R200c (< 0.07 = Relaxed)"><span class="rp-metric-k">${formatMathHtml('Δr/R_200c')}</span><span class="rp-metric-v">${fmtFixed(sc.com_offset_r200, 3)}</span><span class="rp-relax-tag ${relaxCls}">${escapeHtml(relaxedLabel)}</span></span>
       <span class="rp-metric" data-tooltip="Median hydrostatic mass bias b_HSE = 1 - M_HSE / M_true"><span class="rp-metric-k">${formatMathHtml('b_HSE')}</span><span class="rp-metric-v">${bhseStr}</span></span>
     `;
   }
@@ -1010,7 +1083,9 @@ export class RadialProfilesPanel {
   }
 
   private getXVal(b: RadialShellBin): number {
-    return this.xAxisMode === 'r200' ? Math.max(1e-4, b.r_over_r200) : Math.max(1e-3, b.r_mid_kpc);
+    const raw = this.xAxisMode === 'r200' ? b.r_over_r200 : b.r_mid_kpc;
+    const floor = this.xAxisMode === 'r200' ? 1e-4 : 1e-3;
+    return Number.isFinite(raw) && raw > floor ? raw : floor;
   }
 
   private getXLabel(): string {
@@ -1018,11 +1093,15 @@ export class RadialProfilesPanel {
   }
 
   private getPopulatedBins(): Array<{ idx: number; bin: RadialShellBin }> {
-    if (!this.data) return [];
+    if (!this.data || !Array.isArray(this.data.bins)) return [];
     const out: Array<{ idx: number; bin: RadialShellBin }> = [];
     for (let i = 0; i < this.data.bins.length; i++) {
       const b = this.data.bins[i];
-      if (b.cell_count > 0) out.push({ idx: i, bin: b });
+      if (!b || typeof b !== 'object') continue;
+      const xRaw = this.xAxisMode === 'r200' ? b.r_over_r200 : b.r_mid_kpc;
+      if (Number.isFinite(b.cell_count) && b.cell_count > 0 && Number.isFinite(xRaw)) {
+        out.push({ idx: i, bin: b });
+      }
     }
     return out;
   }
@@ -1057,6 +1136,7 @@ export class RadialProfilesPanel {
     height: number,
     themeOverride?: 'light' | 'dark',
   ): void {
+    if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return;
     const isLight =
       themeOverride !== undefined
         ? themeOverride === 'light'
@@ -1074,8 +1154,8 @@ export class RadialProfilesPanel {
 
     ctx.fillStyle = pal.textPrimary;
     ctx.font = `600 13px ${UI_SANS}`;
-    const title = this.data
-      ? `${this.data.snapshot_name}, ${this.data.source_kind}, ${this.data.scorecard.classification}`
+    const title = this.data && this.data.scorecard
+      ? `${this.data.snapshot_name || 'halo'}, ${this.data.source_kind || 'Unknown'}, ${this.data.scorecard.classification || ''}`
       : 'Radial Thermodynamic Profiles';
     ctx.fillText(title, pad + 2, 22);
 
@@ -1104,12 +1184,12 @@ export class RadialProfilesPanel {
       ctx.restore();
     }
 
-    if (this.data) {
+    if (this.data && this.data.scorecard) {
       const sc = this.data.scorecard;
       ctx.fillStyle = pal.textSecondary;
       ctx.font = `500 11px ${UI_SANS}`;
-      const foot = `K_0 = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2, t_cool,0 = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr, c_SB = ${sc.c_sb.toFixed(3)}, alpha_SB = ${sc.alpha_sb.toFixed(2)}, min(t_cool/t_ff) = ${fmtCompact(sc.min_tcool_tff, 1)}, Δr/R_200c = ${sc.com_offset_r200.toFixed(3)} (${sc.relaxedness_label})`;
-      drawMathText(ctx, foot, pad + 2, height - 9, { maxWidth: width - pad * 2 - 4 });
+      const foot = `K_0 = ${fmtCompact(sc.k0_kev_cm2, 1)} keV cm^2, t_cool,0 = ${fmtCompact(sc.tcool0_gyr, 2)} Gyr, c_SB = ${fmtFixed(sc.c_sb, 3)}, alpha_SB = ${fmtFixed(sc.alpha_sb, 2)}, min(t_cool/t_ff) = ${fmtCompact(sc.min_tcool_tff, 1)}, Δr/R_200c = ${fmtFixed(sc.com_offset_r200, 3)} (${sc.relaxedness_label || 'Unknown'})`;
+      drawMathText(ctx, foot, pad + 2, height - 9, { maxWidth: Math.max(10, width - pad * 2 - 4) });
     }
     ctx.restore();
   }
@@ -1148,8 +1228,9 @@ export class RadialProfilesPanel {
     }
 
     const xLogs = pop.map(({ bin }) => Math.log10(this.getXVal(bin)));
-    const xMin = Math.min(...xLogs) - 0.06;
-    const xMax = Math.max(...xLogs) + 0.06;
+    const [rawXMin, rawXMax] = finiteMinMax(xLogs, -2, 0.2);
+    const xMin = rawXMin - 0.06;
+    const xMax = rawXMax + 0.06;
     const mapX = (lx: number) => rect.x + ((lx - xMin) / Math.max(1e-6, xMax - xMin)) * rect.w;
 
     // Vertical log-x gridlines & ticks
@@ -1204,9 +1285,9 @@ export class RadialProfilesPanel {
     ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
 
     // Synchronized vertical hover crosshair across all 4 panels
-    if (!isExport && this.hoveredBinIdx !== null && this.data.bins[this.hoveredBinIdx]) {
+    if (!isExport && this.hoveredBinIdx !== null && Array.isArray(this.data.bins) && this.data.bins[this.hoveredBinIdx]) {
       const hb = this.data.bins[this.hoveredBinIdx];
-      if (hb.cell_count > 0) {
+      if (Number.isFinite(hb.cell_count) && hb.cell_count > 0) {
         const sx = mapX(Math.log10(this.getXVal(hb)));
         if (sx >= rect.x && sx <= rect.x + rect.w) {
           ctx.save();
@@ -1226,30 +1307,31 @@ export class RadialProfilesPanel {
   }
 
   private mapObsRadiusLogX(xVal: number, survey: ObsSurvey): number {
-    const r500 = this.data?.r500c_kpc || 150;
-    const r200 = this.data?.r200c_kpc || 220;
-    const xLow = survey.x_unit.toLowerCase();
-    let physVal = xVal;
+    const r500 = Number.isFinite(this.data?.r500c_kpc) && (this.data?.r500c_kpc ?? 0) > 0 ? this.data!.r500c_kpc : 150;
+    const r200 = Number.isFinite(this.data?.r200c_kpc) && (this.data?.r200c_kpc ?? 0) > 0 ? this.data!.r200c_kpc : 220;
+    const xLow = typeof survey.x_unit === 'string' ? survey.x_unit.toLowerCase() : '';
+    let physVal = Number.isFinite(xVal) && xVal > 0 ? xVal : 1e-4;
     if (xLow.includes('r_500') || xLow.includes('r500')) {
-      physVal = this.xAxisMode === 'r200' ? xVal * (r500 / Math.max(1e-3, r200)) : xVal * r500;
+      physVal = this.xAxisMode === 'r200' ? physVal * (r500 / Math.max(1e-3, r200)) : physVal * r500;
     } else if (xLow.includes('r_200') || xLow.includes('r200') || xLow.includes('r_vir')) {
-      physVal = this.xAxisMode === 'r200' ? xVal : xVal * r200;
+      physVal = this.xAxisMode === 'r200' ? physVal : physVal * r200;
     } else if (xLow === 'kpc') {
-      physVal = this.xAxisMode === 'r200' ? xVal / Math.max(1e-3, r200) : xVal;
+      physVal = this.xAxisMode === 'r200' ? physVal / Math.max(1e-3, r200) : physVal;
     }
-    return Math.log10(Math.max(1e-4, physVal));
+    return safeLog10(physVal, 1e-4);
   }
 
   private getObsPointsForQuantity(qty: string): ObsPoint[] {
     const survey = this.activeObsSurvey;
-    if (!survey) return [];
+    if (!survey || !Array.isArray(survey.points)) return [];
     const qLow = qty.toLowerCase();
     const subFilter = this.activeObsSubSample?.toLowerCase() ?? null;
     return survey.points.filter((p) => {
-      const pIon = p.ion?.toLowerCase() ?? null;
+      if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) return false;
+      const pIon = typeof p.ion === 'string' ? p.ion.toLowerCase() : null;
       const ionOk = pIon === qLow || (survey.is_custom && !pIon && qLow === 'k');
       if (!ionOk) return false;
-      if (subFilter && (p.sub_sample?.toLowerCase() ?? '') !== subFilter) return false;
+      if (subFilter && (typeof p.sub_sample === 'string' ? p.sub_sample.toLowerCase() : '') !== subFilter) return false;
       return true;
     });
   }
@@ -1274,16 +1356,30 @@ export class RadialProfilesPanel {
       return;
     }
 
-    const xLow = survey.x_unit.toLowerCase();
-    const simX = pop.map(({ bin }) =>
-      xLow === 'kpc'
+    const xLow = typeof survey.x_unit === 'string' ? survey.x_unit.toLowerCase() : '';
+    const simX: number[] = [];
+    const simY: number[] = [];
+    for (const { bin } of pop) {
+      const xv = xLow === 'kpc'
         ? bin.r_mid_kpc
         : xLow.includes('r_200') || xLow.includes('r200')
           ? bin.r_over_r200
-          : bin.r_over_r500,
-    );
-    const simY = pop.map(({ bin }) => (qty === 'K' ? bin.entropy_kev_cm2 : bin.ne_cm3));
-    const subSample = this.activeObsSubSample ?? (survey.sub_samples.includes('SCC') ? 'SCC' : null);
+          : bin.r_over_r500;
+      const yv = qty === 'K' ? bin.entropy_kev_cm2 : bin.ne_cm3;
+      if (Number.isFinite(xv) && Number.isFinite(yv)) {
+        simX.push(xv);
+        simY.push(yv);
+      }
+    }
+    if (simX.length < 2) {
+      this.obsCrossmatch = null;
+      this.obsCrossmatchKey = null;
+      renderScorecardIntoElement(this.obsScorecardEl, null);
+      return;
+    }
+    const subSamples = Array.isArray(survey.sub_samples) ? survey.sub_samples : [];
+    const ions = Array.isArray(survey.ions) ? survey.ions : [];
+    const subSample = this.activeObsSubSample ?? (subSamples.includes('SCC') ? 'SCC' : null);
 
     const key = `${survey.id}|${qty}|${subSample ?? ''}|${this.data.snapshot_name}|${this.sector}`;
     if (this.obsCrossmatchKey === key && this.obsCrossmatch) {
@@ -1298,7 +1394,7 @@ export class RadialProfilesPanel {
     void runObsCrossmatch(
       {
         survey_id: survey.id,
-        ion: survey.is_custom && survey.ions.length === 0 ? null : qty,
+        ion: survey.is_custom && ions.length === 0 ? null : qty,
         sub_sample: subSample,
         use_log_y: true,
         sim_x: simX,
@@ -1307,12 +1403,13 @@ export class RadialProfilesPanel {
       ctrl.signal,
     )
       .then((res) => {
-        if (ctrl.signal.aborted || this.obsCrossmatchKey !== key) return;
+        if (this.destroyed || ctrl.signal.aborted || this.obsCrossmatchKey !== key || this.obsCrossmatchAbort !== ctrl) return;
         this.obsCrossmatch = res;
         renderScorecardIntoElement(this.obsScorecardEl, res, 'dex');
       })
       .catch(() => {
-        if (ctrl.signal.aborted) return;
+        if (this.destroyed || ctrl.signal.aborted || this.obsCrossmatchAbort !== ctrl) return;
+        this.obsCrossmatchKey = null;
         renderScorecardIntoElement(this.obsScorecardEl, null);
       });
   }
@@ -1328,31 +1425,33 @@ export class RadialProfilesPanel {
     pal: PanelPalette,
     compact: boolean,
   ): void {
-    const neLogs = pop.map(({ bin }) => Math.log10(Math.max(1e-10, bin.ne_cm3)));
-    const neLo = pop.map(({ bin }) => Math.log10(Math.max(1e-10, bin.ne_p16 || bin.ne_cm3)));
-    const neHi = pop.map(({ bin }) => Math.log10(Math.max(1e-10, bin.ne_p84 || bin.ne_cm3)));
+    const neLogs = pop.map(({ bin }) => safeLog10(bin.ne_cm3, 1e-10));
+    const neLo = pop.map(({ bin }) => safeLog10(bin.ne_p16 || bin.ne_cm3, 1e-10));
+    const neHi = pop.map(({ bin }) => safeLog10(bin.ne_p84 || bin.ne_cm3, 1e-10));
     const obsNePts = this.getObsPointsForQuantity('ne');
     const obsNeLogs = obsNePts.filter((p) => p.y > 0).map((p) => Math.log10(p.y));
-    let yNeMin = Math.floor(Math.min(...neLogs, ...neLo, ...obsNeLogs) - 0.3);
-    let yNeMax = Math.ceil(Math.max(...neLogs, ...neHi, ...obsNeLogs) + 0.3);
+    const [neMinRaw, neMaxRaw] = finiteMinMax([...neLogs, ...neLo, ...neHi, ...obsNeLogs], -5, 0);
+    let yNeMin = Math.floor(neMinRaw - 0.3);
+    let yNeMax = Math.ceil(neMaxRaw + 0.3);
     if (yNeMax - yNeMin < 2) {
       yNeMin -= 1;
       yNeMax += 1;
     }
 
-    const tLogs = pop.map(({ bin }) => Math.log10(Math.max(100, bin.t_mw_k)));
+    const tLogs = pop.map(({ bin }) => safeLog10(bin.t_mw_k, 100));
     const tslLogs = pop
-      .filter(({ bin }) => bin.t_sl_kev != null && bin.t_sl_kev > 0)
-      .map(({ bin }) => Math.log10(Math.max(100, (bin.t_sl_kev as number) / K_B_KEV)));
-    let yTMin = Math.floor(Math.min(...tLogs, ...(tslLogs.length ? tslLogs : tLogs)) - 0.3);
-    let yTMax = Math.ceil(Math.max(...tLogs, ...(tslLogs.length ? tslLogs : tLogs)) + 0.3);
+      .filter(({ bin }) => bin.t_sl_kev != null && Number.isFinite(bin.t_sl_kev) && bin.t_sl_kev > 0)
+      .map(({ bin }) => safeLog10((bin.t_sl_kev as number) / K_B_KEV, 100));
+    const [tMinRaw, tMaxRaw] = finiteMinMax([...tLogs, ...(tslLogs.length ? tslLogs : tLogs)], 4, 8);
+    let yTMin = Math.floor(tMinRaw - 0.3);
+    let yTMax = Math.ceil(tMaxRaw + 0.3);
     if (yTMax - yTMin < 1.5) {
       yTMin -= 0.75;
       yTMax += 0.75;
     }
 
-    const mapYNe = (v: number) => rect.y + rect.h - ((v - yNeMin) / (yNeMax - yNeMin)) * rect.h;
-    const mapYT = (v: number) => rect.y + rect.h - ((v - yTMin) / (yTMax - yTMin)) * rect.h;
+    const mapYNe = (v: number) => rect.y + rect.h - ((v - yNeMin) / Math.max(1e-6, yNeMax - yNeMin)) * rect.h;
+    const mapYT = (v: number) => rect.y + rect.h - ((v - yTMin) / Math.max(1e-6, yTMax - yTMin)) * rect.h;
 
     // Horizontal grid & Left Y ticks (log10 ne)
     ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_MONO}`;
@@ -1437,9 +1536,9 @@ export class RadialProfilesPanel {
       ctx.beginPath();
       let started = false;
       for (const { bin } of pop) {
-        if (bin.t_sl_kev != null && bin.t_sl_kev > 0) {
+        if (bin.t_sl_kev != null && Number.isFinite(bin.t_sl_kev) && bin.t_sl_kev > 0) {
           const sx = mapX(Math.log10(this.getXVal(bin)));
-          const sy = mapYT(Math.log10(bin.t_sl_kev / K_B_KEV));
+          const sy = mapYT(safeLog10(bin.t_sl_kev / K_B_KEV, 100));
           if (!started) {
             ctx.moveTo(sx, sy);
             started = true;
@@ -1459,20 +1558,22 @@ export class RadialProfilesPanel {
       const survey = this.activeObsSurvey;
       const obsPal = getObsDrawPalette(pal.isLight, false);
       const subFilter = this.activeObsSubSample?.toLowerCase() ?? null;
-      for (const band of survey.bands) {
+      const bands = Array.isArray(survey.bands) ? survey.bands : [];
+      for (const band of bands) {
+        if (!band || typeof band.quantity !== 'string') continue;
         const q = band.quantity.toLowerCase();
-        if (subFilter && band.sub_sample.toLowerCase() !== subFilter) continue;
+        if (subFilter && (typeof band.sub_sample === 'string' ? band.sub_sample.toLowerCase() : '') !== subFilter) continue;
         if (q === 'ne') {
           drawObsEnvelopeBand(ctx, band, mapX, mapYNe, obsPal, {
-            isSecondary: band.sub_sample.toLowerCase() === 'ncc',
+            isSecondary: (band.sub_sample || '').toLowerCase() === 'ncc',
             xTransform: (xv) => this.mapObsRadiusLogX(xv, survey),
-            yTransform: (yv) => Math.log10(Math.max(1e-10, yv)),
+            yTransform: (yv) => safeLog10(yv, 1e-10),
           });
         } else if (q === 't_sl') {
           drawObsEnvelopeBand(ctx, band, mapX, mapYT, obsPal, {
             isSecondary: true,
             xTransform: (xv) => this.mapObsRadiusLogX(xv, survey),
-            yTransform: (yv) => Math.log10(Math.max(1e4, yv / K_B_KEV)),
+            yTransform: (yv) => safeLog10(yv / K_B_KEV, 1e4),
           });
         }
       }
@@ -1480,10 +1581,10 @@ export class RadialProfilesPanel {
         drawObsPoints(ctx, obsNePts, survey, mapX, mapYNe, obsPal, {
           markerRadius: 3.4,
           xTransform: (p) => this.mapObsRadiusLogX(p.x, survey),
-          yTransform: (y) => Math.log10(Math.max(1e-10, y)),
+          yTransform: (y) => safeLog10(y, 1e-10),
           yErrTransform: (y, elo, ehi) => [
-            Math.log10(Math.max(1e-10, y - elo)),
-            Math.log10(Math.max(1e-10, y + ehi)),
+            safeLog10(y - elo, 1e-10),
+            safeLog10(y + ehi, 1e-10),
           ],
         });
       }
@@ -1541,29 +1642,34 @@ export class RadialProfilesPanel {
     pal: PanelPalette,
     compact: boolean,
   ): void {
-    const kLogs = pop.map(({ bin }) => Math.log10(Math.max(1e-4, bin.entropy_kev_cm2)));
-    const kLo = pop.map(({ bin }) => Math.log10(Math.max(1e-4, bin.entropy_p16 || bin.entropy_kev_cm2)));
-    const kHi = pop.map(({ bin }) => Math.log10(Math.max(1e-4, bin.entropy_p84 || bin.entropy_kev_cm2)));
+    const kLogs = pop.map(({ bin }) => safeLog10(bin.entropy_kev_cm2, 1e-4));
+    const kLo = pop.map(({ bin }) => safeLog10(bin.entropy_p16 || bin.entropy_kev_cm2, 1e-4));
+    const kHi = pop.map(({ bin }) => safeLog10(bin.entropy_p84 || bin.entropy_kev_cm2, 1e-4));
 
     // Self-similar ACCEPT (Cavagnolo+09 / Voit+05) CC/NCC reference envelope
-    const m200 = this.data?.m200c_msun || 1.2e12;
+    const m200 = Number.isFinite(this.data?.m200c_msun) && (this.data?.m200c_msun ?? 0) > 0
+      ? this.data!.m200c_msun!
+      : 1.2e12;
     const kScale = 550.0 * Math.pow(Math.max(1e9, m200) / 5.0e14, 2.0 / 3.0);
-    const acceptCC = pop.map(({ bin }) =>
-      Math.log10(Math.max(1e-4, kScale * (0.03 + 1.1 * Math.pow(Math.max(1e-3, bin.r_over_r500), 1.1)))),
-    );
-    const acceptNCC = pop.map(({ bin }) =>
-      Math.log10(Math.max(1e-4, kScale * (0.30 + 1.1 * Math.pow(Math.max(1e-3, bin.r_over_r500), 1.1)))),
-    );
+    const acceptCC = pop.map(({ bin }) => {
+      const r500 = Number.isFinite(bin.r_over_r500) && bin.r_over_r500 > 1e-3 ? bin.r_over_r500 : 1e-3;
+      return safeLog10(kScale * (0.03 + 1.1 * Math.pow(r500, 1.1)), 1e-4);
+    });
+    const acceptNCC = pop.map(({ bin }) => {
+      const r500 = Number.isFinite(bin.r_over_r500) && bin.r_over_r500 > 1e-3 ? bin.r_over_r500 : 1e-3;
+      return safeLog10(kScale * (0.30 + 1.1 * Math.pow(r500, 1.1)), 1e-4);
+    });
 
     const obsKPts = this.getObsPointsForQuantity('K');
     const obsKLogs = obsKPts.filter((p) => p.y > 0).map((p) => Math.log10(p.y));
-    let yMin = Math.floor(Math.min(...kLogs, ...kLo, ...acceptCC, ...obsKLogs) - 0.25);
-    let yMax = Math.ceil(Math.max(...kLogs, ...kHi, ...acceptNCC, ...obsKLogs) + 0.25);
+    const [kMinRaw, kMaxRaw] = finiteMinMax([...kLogs, ...kLo, ...kHi, ...acceptCC, ...acceptNCC, ...obsKLogs], 0, 3);
+    let yMin = Math.floor(kMinRaw - 0.25);
+    let yMax = Math.ceil(kMaxRaw + 0.25);
     if (yMax - yMin < 1.8) {
       yMin -= 0.9;
       yMax += 0.9;
     }
-    const mapY = (v: number) => rect.y + rect.h - ((v - yMin) / (yMax - yMin)) * rect.h;
+    const mapY = (v: number) => rect.y + rect.h - ((v - yMin) / Math.max(1e-6, yMax - yMin)) * rect.h;
 
     // Horizontal grid & Y ticks
     ctx.font = `500 ${compact ? 9.5 : 10}px ${UI_MONO}`;
@@ -1658,23 +1764,24 @@ export class RadialProfilesPanel {
       const survey = this.activeObsSurvey;
       const obsPal = getObsDrawPalette(pal.isLight, false);
       const subFilter = this.activeObsSubSample?.toLowerCase() ?? null;
-      for (const band of survey.bands) {
-        if (band.quantity.toLowerCase() !== 'k') continue;
-        if (subFilter && band.sub_sample.toLowerCase() !== subFilter) continue;
+      const bands = Array.isArray(survey.bands) ? survey.bands : [];
+      for (const band of bands) {
+        if (!band || typeof band.quantity !== 'string' || band.quantity.toLowerCase() !== 'k') continue;
+        if (subFilter && (typeof band.sub_sample === 'string' ? band.sub_sample.toLowerCase() : '') !== subFilter) continue;
         drawObsEnvelopeBand(ctx, band, mapX, mapY, obsPal, {
-          isSecondary: band.sub_sample.toLowerCase() === 'ncc',
+          isSecondary: (band.sub_sample || '').toLowerCase() === 'ncc',
           xTransform: (xv) => this.mapObsRadiusLogX(xv, survey),
-          yTransform: (yv) => Math.log10(Math.max(1e-4, yv)),
+          yTransform: (yv) => safeLog10(yv, 1e-4),
         });
       }
       if (obsKPts.length > 0) {
         drawObsPoints(ctx, obsKPts, survey, mapX, mapY, obsPal, {
           markerRadius: 3.6,
           xTransform: (p) => this.mapObsRadiusLogX(p.x, survey),
-          yTransform: (y) => Math.log10(Math.max(1e-4, y)),
+          yTransform: (y) => safeLog10(y, 1e-4),
           yErrTransform: (y, elo, ehi) => [
-            Math.log10(Math.max(1e-4, y - elo)),
-            Math.log10(Math.max(1e-4, y + ehi)),
+            safeLog10(y - elo, 1e-4),
+            safeLog10(y + ehi, 1e-4),
           ],
         });
       }
@@ -1719,12 +1826,13 @@ export class RadialProfilesPanel {
     pal: PanelPalette,
     compact: boolean,
   ): void {
-    const valid = pop.filter(({ bin }) => bin.tcool_over_tff > 0 && Number.isFinite(bin.tcool_over_tff));
+    const valid = pop.filter(({ bin }) => Number.isFinite(bin.tcool_over_tff) && bin.tcool_over_tff > 0);
     const rLogs = valid.map(({ bin }) => Math.log10(bin.tcool_over_tff));
 
     // Always include Voit+15 precipitation band [5..20] => log10 [0.70..1.30]
-    let yMin = Math.min(0.2, ...(rLogs.length ? rLogs : [0.5])) - 0.25;
-    let yMax = Math.max(1.6, ...(rLogs.length ? rLogs : [1.5])) + 0.25;
+    const [rMinRaw, rMaxRaw] = finiteMinMax(rLogs, 0.5, 1.5);
+    let yMin = Math.min(0.2, rMinRaw) - 0.25;
+    let yMax = Math.max(1.6, rMaxRaw) + 0.25;
     yMin = Math.max(-2.5, Math.floor(yMin * 2) / 2);
     yMax = Math.min(4.0, Math.ceil(yMax * 2) / 2);
     const mapY = (v: number) => rect.y + rect.h - ((v - yMin) / Math.max(0.5, yMax - yMin)) * rect.h;
@@ -1846,17 +1954,18 @@ export class RadialProfilesPanel {
     pal: PanelPalette,
     compact: boolean,
   ): void {
+    const absFinite = (v: number) => (Number.isFinite(v) ? Math.abs(v) : 0);
     let maxAbs = 0.2;
     for (const { bin } of pop) {
       maxAbs = Math.max(
         maxAbs,
-        Math.abs(bin.mdot_in_cold),
-        Math.abs(bin.mdot_out_cold),
-        Math.abs(bin.mdot_in_warm),
-        Math.abs(bin.mdot_out_warm),
-        Math.abs(bin.mdot_in_hot),
-        Math.abs(bin.mdot_out_hot),
-        Math.abs(bin.mdot_net_msun_yr),
+        absFinite(bin.mdot_in_cold),
+        absFinite(bin.mdot_out_cold),
+        absFinite(bin.mdot_in_warm),
+        absFinite(bin.mdot_out_warm),
+        absFinite(bin.mdot_in_hot),
+        absFinite(bin.mdot_out_hot),
+        absFinite(bin.mdot_net_msun_yr),
       );
     }
 
@@ -1900,11 +2009,21 @@ export class RadialProfilesPanel {
       ctx.lineWidth = width;
       if (dashed) ctx.setLineDash([4, 3]);
       ctx.beginPath();
-      pop.forEach(({ bin }, i) => {
+      let started = false;
+      pop.forEach(({ bin }) => {
+        const val = getter(bin);
+        if (!Number.isFinite(val)) {
+          started = false;
+          return;
+        }
         const sx = mapX(Math.log10(this.getXVal(bin)));
-        const sy = mapY(getter(bin));
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
+        const sy = mapY(val);
+        if (!started) {
+          ctx.moveTo(sx, sy);
+          started = true;
+        } else {
+          ctx.lineTo(sx, sy);
+        }
       });
       ctx.stroke();
       ctx.restore();
@@ -1987,9 +2106,10 @@ export class RadialProfilesPanel {
     const targetLogX = meta.xMin + frac * (meta.xMax - meta.xMin);
     let bestIdx: number | null = null;
     let bestDist = Infinity;
-    for (let i = 0; i < this.data.bins.length; i++) {
-      const b = this.data.bins[i];
-      if (b.cell_count <= 0) continue;
+    const bins = Array.isArray(this.data.bins) ? this.data.bins : [];
+    for (let i = 0; i < bins.length; i++) {
+      const b = bins[i];
+      if (!b || !Number.isFinite(b.cell_count) || b.cell_count <= 0) continue;
       const d = Math.abs(Math.log10(this.getXVal(b)) - targetLogX);
       if (d < bestDist) {
         bestDist = d;
@@ -2007,15 +2127,15 @@ export class RadialProfilesPanel {
     this.hoveredPanel = pid;
     if (changed) this.draw();
 
-    const b = this.data.bins[bestIdx];
+    const b = bins[bestIdx];
     const lines = [
-      `r = ${fmtCompact(b.r_mid_kpc, 1)} kpc (${b.r_over_r200.toFixed(3)} R200c), N=${b.cell_count.toLocaleString()}`,
-      `nₑ = ${fmtSci(b.ne_cm3, 2)} cm⁻³, T(mw) = ${fmtSci(b.t_mw_k, 2)} K${b.t_sl_kev != null ? `, T(sl) = ${b.t_sl_kev.toFixed(2)} keV` : ''}`,
+      `r = ${fmtCompact(b.r_mid_kpc, 1)} kpc (${fmtFixed(b.r_over_r200, 3)} R200c), N=${b.cell_count.toLocaleString()}`,
+      `nₑ = ${fmtSci(b.ne_cm3, 2)} cm⁻³, T(mw) = ${fmtSci(b.t_mw_k, 2)} K${b.t_sl_kev != null && Number.isFinite(b.t_sl_kev) ? `, T(sl) = ${b.t_sl_kev.toFixed(2)} keV` : ''}`,
       `K = ${fmtCompact(b.entropy_kev_cm2, 1)} keV cm², t(cool)/t(ff) = ${fmtCompact(b.tcool_over_tff, 2)} (${fmtCompact(b.tcool_gyr, 2)}/${fmtCompact(b.tff_gyr, 2)} Gyr)`,
-      `Ṁ [M☉ yr⁻¹] Cold ${b.mdot_in_cold.toFixed(1)}/+${b.mdot_out_cold.toFixed(1)}, Hot ${b.mdot_in_hot.toFixed(1)}/+${b.mdot_out_hot.toFixed(1)}, Net ${b.mdot_net_msun_yr >= 0 ? '+' : ''}${b.mdot_net_msun_yr.toFixed(1)}`,
+      `Ṁ [M☉ yr⁻¹] Cold ${fmtFixed(b.mdot_in_cold, 1)}/+${fmtFixed(b.mdot_out_cold, 1)}, Hot ${fmtFixed(b.mdot_in_hot, 1)}/+${fmtFixed(b.mdot_out_hot, 1)}, Net ${fmtSigned(b.mdot_net_msun_yr, 1)}`,
     ];
     if (b.b_hse != null && Number.isFinite(b.b_hse)) {
-      lines.push(`b(HSE) = ${b.b_hse >= 0 ? '+' : ''}${b.b_hse.toFixed(2)}, M(enc) = ${fmtSci(b.m_enc_total_msun, 2)} M☉`);
+      lines.push(`b(HSE) = ${fmtSigned(b.b_hse, 2)}, M(enc) = ${fmtSci(b.m_enc_total_msun, 2)} M☉`);
     }
 
     this.showTooltip(canvas, px, py, lines.join('\n'));
@@ -2061,6 +2181,8 @@ export class RadialProfilesPanel {
     this.abortCtrl = null;
     this.obsCrossmatchAbort?.abort();
     this.obsCrossmatchAbort = null;
+    this.listenerAbort.abort();
+    this.hideTooltip();
     this.obsPicker.dispose();
     this.resizeObserver.disconnect();
   }
