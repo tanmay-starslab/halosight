@@ -2319,18 +2319,29 @@ mod tests {
 
     fn extract_hf_dataset_repo(url: &str) -> Option<&str> {
         let rest = url.strip_prefix("https://huggingface.co/datasets/")?;
-        rest.split("/resolve/main/").next()
+        let (repo, subpath) = rest.split_once("/resolve/main/")?;
+        if repo.is_empty() || subpath.is_empty() {
+            return None;
+        }
+        Some(repo)
     }
 
-    fn assert_safe_catalog_url(url: &str, ctx: &str, allowed_repos: &HashSet<&str>) {
+    fn assert_hf_dataset_url(
+        url: &str,
+        ctx: &str,
+        allowed_repos: &HashSet<&str>,
+        require_trailing_slash: bool,
+    ) {
         assert!(!url.trim().is_empty(), "{ctx}: URL must not be empty");
+        assert_eq!(
+            url,
+            url.trim(),
+            "{ctx}: URL must not have leading/trailing whitespace: {url:?}"
+        );
         assert!(
             !url.contains("github.io"),
             "{ctx}: URL must not reference github.io: {url:?}"
         );
-        if url == "data/gal/" {
-            return;
-        }
         assert!(
             url.starts_with("https://huggingface.co/datasets/"),
             "{ctx}: unexpected URL scheme/host: {url:?}"
@@ -2340,16 +2351,26 @@ mod tests {
             !after_scheme.contains("//"),
             "{ctx}: URL must not contain double slashes: {url:?}"
         );
-        assert!(
-            url.ends_with('/'),
-            "{ctx}: HF base URL must end with '/': {url:?}"
-        );
-        let repo = extract_hf_dataset_repo(url)
-            .unwrap_or_else(|| panic!("{ctx}: missing /resolve/main/ in HF URL {url:?}"));
+        if require_trailing_slash {
+            assert!(
+                url.ends_with('/'),
+                "{ctx}: HF base URL must end with '/': {url:?}"
+            );
+        }
+        let repo = extract_hf_dataset_repo(url).unwrap_or_else(|| {
+            panic!("{ctx}: missing /resolve/main/<subpath> in HF URL {url:?}")
+        });
         assert!(
             allowed_repos.contains(repo),
-            "{ctx}: HF repo {repo:?} missing from AtlasRegistry::hf_shard_repos"
+            "{ctx}: HF repo {repo:?} missing from allowed HF repos"
         );
+    }
+
+    fn assert_safe_catalog_url(url: &str, ctx: &str, allowed_repos: &HashSet<&str>) {
+        if url == "data/gal/" {
+            return;
+        }
+        assert_hf_dataset_url(url, ctx, allowed_repos, true);
     }
 
     #[test]
@@ -2453,7 +2474,14 @@ mod tests {
             .as_array()
             .expect("dataset_registry.json datasets must be an array");
 
-        // Ensure global catalog_901 IDs are unique.
+        let reg = AtlasRegistry::new();
+        let known_scales: HashSet<String> = reg
+            .atlases
+            .iter()
+            .map(|e| e.slug.to_ascii_uppercase())
+            .collect();
+
+        // Ensure global catalog_901 IDs are unique and scales are known.
         let mut seen_global_ids = HashSet::new();
         for item in cat901 {
             let gid = item["id"].as_str().expect("catalog_901 item id string");
@@ -2461,15 +2489,40 @@ mod tests {
                 seen_global_ids.insert(gid),
                 "duplicate global id {gid:?} in catalog_901.json"
             );
+            let scale = item["scale"].as_str().expect("catalog_901 item scale string");
+            assert!(
+                known_scales.contains(scale),
+                "unknown scale {scale:?} in catalog_901.json for {gid:?}"
+            );
+        }
+        for d in dataset_records {
+            let scale = d["scale"].as_str().expect("dataset_registry scale string");
+            assert!(
+                known_scales.contains(scale),
+                "unknown scale {scale:?} in dataset_registry.json"
+            );
         }
 
-        // Reject duplicate keys in the strict JSON helper itself.
+        // Reject duplicate keys and malformed HF URLs in the test helpers themselves.
         let dup_probe = std::panic::catch_unwind(|| {
             parse_json_no_duplicate_keys(r#"{"a":1,"a":2}"#, "dup_probe")
         });
         assert!(dup_probe.is_err(), "NoDupValue must reject duplicate JSON keys");
+        assert_eq!(
+            extract_hf_dataset_repo("https://huggingface.co/datasets/org/repo"),
+            None
+        );
+        assert_eq!(
+            extract_hf_dataset_repo("https://huggingface.co/datasets/org/repo/resolve/main/"),
+            None
+        );
+        assert_eq!(
+            extract_hf_dataset_repo(
+                "https://huggingface.co/datasets/org/repo/resolve/main/subpath"
+            ),
+            Some("org/repo")
+        );
 
-        let reg = AtlasRegistry::new();
         for entry in &reg.atlases {
             let slug = entry.slug.as_str();
             let scale_upper = slug.to_ascii_uppercase();
@@ -2699,6 +2752,7 @@ mod tests {
                 .filter(|v| v["scale"].as_str() == Some(scale_upper.as_str()))
                 .collect();
             let mut c901_by_id: HashMap<String, &serde_json::Value> = HashMap::new();
+            let mut c901_suite_counts: HashMap<&str, usize> = HashMap::new();
             for item in &scale_901 {
                 let raw_id = json_id_string(&item["rawId"])
                     .unwrap_or_else(|| panic!("catalog_901 {scale_upper}: missing rawId"));
@@ -2712,6 +2766,8 @@ mod tests {
                     c901_by_id.insert(raw_id.clone(), item).is_none(),
                     "catalog_901 {scale_upper}: duplicate rawId {raw_id:?}"
                 );
+                let suite = item["suite"].as_str().expect("catalog_901 suite");
+                *c901_suite_counts.entry(suite).or_insert(0) += 1;
             }
 
             let portal_id_set: HashSet<&str> = portal_by_id.keys().map(String::as_str).collect();
@@ -2850,23 +2906,19 @@ mod tests {
                             "{gj_label}: duplicate real_cell_bundles id {bid:?}"
                         );
                         for key in ["gas_cgs1_url", "manifest_url", "viz_manifest_url"] {
-                            if let Some(u) = b.get(key).and_then(|v| v.as_str()) {
-                                assert!(
-                                    u.starts_with("https://huggingface.co/datasets/"),
-                                    "{gj_label}: {bid}.{key} must use HTTPS HF URL: {u:?}"
-                                );
-                                assert!(
-                                    !u.contains("github.io"),
-                                    "{gj_label}: {bid}.{key} must not use github.io: {u:?}"
-                                );
-                                let repo = extract_hf_dataset_repo(u).unwrap_or_else(|| {
-                                    panic!("{gj_label}: {bid}.{key} missing /resolve/main/: {u:?}")
+                            let u = b
+                                .get(key)
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or_else(|| {
+                                    panic!("{gj_label}: {bid}.{key} must be a non-empty string")
                                 });
-                                assert!(
-                                    bundle_repo.contains(repo),
-                                    "{gj_label}: {bid}.{key} unexpected bundle repo {repo:?}"
-                                );
-                            }
+                            assert_hf_dataset_url(
+                                u,
+                                &format!("{gj_label}: {bid}.{key}"),
+                                &bundle_repo,
+                                false,
+                            );
                         }
                     }
                 }
@@ -2877,18 +2929,25 @@ mod tests {
                 .iter()
                 .filter(|d| d["scale"].as_str() == Some(scale_upper.as_str()))
                 .collect();
-            let ds_count: usize = ds_items
-                .iter()
-                .map(|d| d["object_count"].as_u64().expect("dataset object_count") as usize)
-                .sum();
+            let mut ds_suite_counts: HashMap<&str, usize> = HashMap::new();
+            for d in &ds_items {
+                let suite = d["suite"].as_str().expect("dataset suite");
+                let count = d["object_count"].as_u64().expect("dataset object_count") as usize;
+                assert!(
+                    ds_suite_counts.insert(suite, count).is_none(),
+                    "{scale_upper}: duplicate suite {suite:?} in dataset_registry.json"
+                );
+            }
+            assert_eq!(
+                ds_suite_counts, c901_suite_counts,
+                "{scale_upper}: dataset_registry.json per-suite object_count != catalog_901.json"
+            );
+            let ds_count: usize = ds_suite_counts.values().sum();
             assert_eq!(
                 ds_count, entry.object_count,
                 "{scale_upper}: dataset_registry.json count != AtlasRegistry::object_count"
             );
-            let ds_suites: HashSet<&str> = ds_items
-                .iter()
-                .map(|d| d["suite"].as_str().expect("dataset suite"))
-                .collect();
+            let ds_suites: HashSet<&str> = ds_suite_counts.keys().copied().collect();
             assert_eq!(
                 ds_suites, allowed_sims,
                 "{scale_upper}: dataset_registry.json suites != AtlasRegistry::simulations"
