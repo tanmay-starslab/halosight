@@ -301,7 +301,23 @@ export function buildBulkMissingBackendsCommand(
 function normalizeTabId(tab: SettingsTabId): SettingsCategoryId {
   if (tab === 'tooltips' || tab === 'audio') return 'appearance';
   if (tab === 'diagnostics') return 'data_hpc';
-  return tab;
+  return CATEGORY_ORDER.includes(tab) ? tab : 'appearance';
+}
+
+function parseFiniteInputNumber(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : null;
+}
+
+function clampToInputBounds(input: HTMLInputElement, value: number): number {
+  const min = parseFiniteInputNumber(input.min);
+  const max = parseFiniteInputNumber(input.max);
+  let out = value;
+  if (min !== null) out = Math.max(min, out);
+  if (max !== null) out = Math.min(max, out);
+  return out;
 }
 
 function formatChatModeLabel(mode: string | undefined, enabled: boolean | undefined): string {
@@ -444,6 +460,8 @@ export class SettingsModal {
     this._rovingTablistCleanups = [];
   }
   private _focusTrap: ModalFocusTrap | null = null;
+  private readonly listenerCleanups: Array<() => void> = [];
+  private destroyed = false;
   readonly el: HTMLDivElement;
   private openState = false;
   private activeTab: SettingsCategoryId = 'appearance';
@@ -480,6 +498,9 @@ export class SettingsModal {
     this.el.className = 'modal-backdrop settings-modal-backdrop';
     this.el.setAttribute('data-settings-modal', '');
     this.el.setAttribute('aria-hidden', 'true');
+    this._focusTrap = new ModalFocusTrap(this.el, {
+      onEscape: () => this.handleEscape(),
+    });
     this.render();
     this.bindEvents();
     this.syncUI(settingsStore.get());
@@ -499,7 +520,46 @@ export class SettingsModal {
     return this.openState;
   }
 
+  private listen<K extends keyof HTMLElementEventMap>(
+    target: EventTarget | null | undefined,
+    type: K,
+    handler: (ev: HTMLElementEventMap[K]) => void,
+    capture?: boolean,
+  ): void;
+  private listen(
+    target: EventTarget | null | undefined,
+    type: string,
+    handler: (ev: Event) => void,
+    capture?: boolean,
+  ): void;
+  private listen(
+    target: EventTarget | null | undefined,
+    type: string,
+    handler: (ev: never) => void,
+    capture = false,
+  ): void {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    const wrapped = handler as EventListener;
+    target.addEventListener(type, wrapped, capture);
+    this.listenerCleanups.push(() => {
+      target.removeEventListener?.(type, wrapped, capture);
+    });
+  }
+
+  private handleEscape(): void {
+    if (!this.openState || this.destroyed) return;
+    if (this.searchQuery.trim().length > 0) {
+      this.setSearchQuery('');
+      return;
+    }
+    if (this.searchQuery.length > 0) {
+      this.setSearchQuery('');
+    }
+    this.close();
+  }
+
   open(tab?: SettingsTabId): void {
+    if (this.destroyed) return;
     const wasOpen = this.openState;
     if (tab) this.setTab(tab);
     if (!this.openState) {
@@ -536,6 +596,14 @@ export class SettingsModal {
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    if (
+      typeof document !== 'undefined' &&
+      typeof HTMLElement !== 'undefined' &&
+      document.activeElement instanceof HTMLElement &&
+      this.el.contains(document.activeElement)
+    ) {
+      document.activeElement.blur();
+    }
     this.diagAbort?.abort();
     this.diagAbort = null;
     this.abortBackendsProbe();
@@ -543,6 +611,7 @@ export class SettingsModal {
     this.resetAiKeyInputState();
     this.abortDetectProbe();
     this.abortDesktopOAuth();
+    this.clearAllCopyButtonTimers();
     this.disarmResetButtons();
     if (!opts.silent) {
       uisfx.play('popover-close');
@@ -550,6 +619,7 @@ export class SettingsModal {
   }
 
   toggle(tab?: SettingsTabId): void {
+    if (this.destroyed) return;
     if (this.openState) {
       this.close();
     } else {
@@ -558,6 +628,7 @@ export class SettingsModal {
   }
 
   setTab(tab: SettingsTabId): void {
+    if (this.destroyed) return;
     const normalized = normalizeTabId(tab);
     this.activeTab = normalized;
     if (this.searchQuery) {
@@ -2055,7 +2126,8 @@ export class SettingsModal {
 
   private bindEvents(): void {
     // Capture phase: a control marked aria-disabled by applyControlRules never acts.
-    this.el.addEventListener(
+    this.listen(
+      this.el,
       'click',
       (e) => {
         if ((e.target as Element | null)?.closest?.('[aria-disabled="true"]')) {
@@ -2065,75 +2137,52 @@ export class SettingsModal {
       },
       true,
     );
-    this.el.addEventListener('click', (e) => {
+    this.listen(this.el, 'click', (e) => {
       if (e.target === this.el) {
         this.close();
       }
     });
 
-    this.el.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.openState) {
-      consumeEscapeEvent(e);
-        if (this.searchQuery.trim().length > 0) {
-          e.preventDefault();
-          e.stopPropagation();
-          this.setSearchQuery('');
-          return;
-        }
-        e.preventDefault();
-        this.close();
+    this.listen(this.el, 'keydown', (e) => {
+      if (e.key === 'Escape' && this.openState && !e.defaultPrevented) {
+        consumeEscapeEvent(e);
+        this.handleEscape();
       }
     });
 
-    this.el.querySelector('[data-action="close-settings"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="close-settings"]'), 'click', () => {
       this.close();
     });
 
     // Search input
     const searchInput = this.el.querySelector<HTMLInputElement>('[data-slot="settings-search"]');
-    searchInput?.addEventListener('input', () => {
-      this.setSearchQuery(searchInput.value);
+    this.listen(searchInput, 'input', () => {
+      if (searchInput) this.setSearchQuery(searchInput.value);
     });
-    this.el.querySelector('[data-action="clear-search"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="clear-search"]'), 'click', () => {
       this.setSearchQuery('');
       searchInput?.focus();
     });
-    this.el.querySelector('[data-action="clear-search-banner"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="clear-search-banner"]'), 'click', () => {
       this.setSearchQuery('');
       searchInput?.focus();
     });
 
-    // Left-rail navigation + WCAG keyboard arrow nav
+    // Left-rail navigation (keyboard roving handled by bindRovingTablist on open)
     const navBtns = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-settings-nav]'));
     navBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tab = btn.dataset.settingsNav as SettingsCategoryId;
-        if (tab) {
+      this.listen(btn, 'click', () => {
+        const tab = btn.dataset.settingsNav as SettingsCategoryId | undefined;
+        if (tab && CATEGORY_ORDER.includes(tab)) {
           uisfx.play('select');
           this.setTab(tab);
-        }
-      });
-      btn.addEventListener('keydown', (e) => {
-        const idx = CATEGORY_ORDER.indexOf(btn.dataset.settingsNav as SettingsCategoryId);
-        if (idx < 0) return;
-        let nextIdx = -1;
-        if (e.key === 'ArrowDown') nextIdx = (idx + 1) % CATEGORY_ORDER.length;
-        else if (e.key === 'ArrowUp') nextIdx = (idx - 1 + CATEGORY_ORDER.length) % CATEGORY_ORDER.length;
-        else if (e.key === 'Home') nextIdx = 0;
-        else if (e.key === 'End') nextIdx = CATEGORY_ORDER.length - 1;
-        if (nextIdx >= 0) {
-          e.preventDefault();
-          const nextTab = CATEGORY_ORDER[nextIdx];
-          this.setTab(nextTab);
-          const nextBtn = this.el.querySelector<HTMLButtonElement>(`[data-settings-nav="${nextTab}"]`);
-          nextBtn?.focus();
         }
       });
     });
 
     // Boolean switches
     this.el.querySelectorAll<HTMLButtonElement>('[data-setting]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         const key = btn.dataset.setting as keyof StudioSettings;
         const cur = settingsStore.get();
         const next = !Boolean(cur[key]);
@@ -2146,7 +2195,7 @@ export class SettingsModal {
 
     // Workspace switches (StudioStore-backed)
     this.el.querySelectorAll<HTMLButtonElement>('[data-workspace-setting]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         if (btn.dataset.workspaceSetting === 'swapPanes') {
           const next = store.toggleSwapPanes();
           uisfx.play(next ? 'toggle-on' : 'toggle-off');
@@ -2160,7 +2209,7 @@ export class SettingsModal {
 
     // Segmented controls
     this.el.querySelectorAll<HTMLButtonElement>('[data-setting-seg]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         const key = btn.dataset.settingSeg;
         const val = btn.dataset.value;
         if (!key || val === undefined) return;
@@ -2256,7 +2305,7 @@ export class SettingsModal {
 
     // Multi-provider profile cards
     this.el.querySelectorAll<HTMLButtonElement>('[data-ai-provider-card]').forEach((card) => {
-      card.addEventListener('click', () => {
+      this.listen(card, 'click', () => {
         const nextProvider = card.dataset.aiProviderCard as AiProviderId;
         if (!nextProvider) return;
         uisfx.play('select');
@@ -2270,7 +2319,8 @@ export class SettingsModal {
 
     // Model preset selector -> updates active provider profile modelId
     const presetSel = this.el.querySelector<HTMLSelectElement>('[data-slot="ai-model-preset"]');
-    presetSel?.addEventListener('change', () => {
+    this.listen(presetSel, 'change', () => {
+      if (!presetSel) return;
       if (presetSel.value === '__custom__') {
         const modelInput = this.el.querySelector<HTMLInputElement>('[data-setting-input="aiModelId"]');
         modelInput?.focus();
@@ -2283,7 +2333,7 @@ export class SettingsModal {
     });
 
     // Reset Base URL to provider default
-    this.el.querySelector('[data-action="reset-ai-url"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="reset-ai-url"]'), 'click', () => {
       const cur = settingsStore.get();
       const defUrl = AI_PROVIDER_DEFAULTS[cur.aiProvider].baseUrl;
       uisfx.play('select');
@@ -2293,7 +2343,7 @@ export class SettingsModal {
 
     // Reasoning effort segmented buttons
     this.el.querySelectorAll<HTMLButtonElement>('[data-ai-effort]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         if (btn.getAttribute('aria-disabled') === 'true') return;
         const effort = btn.dataset.aiEffort as AiReasoningEffort;
         if (!effort) return;
@@ -2304,17 +2354,18 @@ export class SettingsModal {
     });
 
     // Temperature & Max Output Tokens
-    const parseFiniteInputNumber = (raw: string): number | null => {
-      const trimmed = raw.trim();
-      if (!trimmed) return null;
-      const n = Number(trimmed);
-      return Number.isFinite(n) ? n : null;
-    };
-
     const tempInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]');
-    tempInput?.addEventListener('change', () => {
-      if (tempInput.readOnly || tempInput.getAttribute('aria-disabled') === 'true') return;
+    this.listen(tempInput, 'change', () => {
+      if (!tempInput) return;
       const cur = settingsStore.get();
+      if (tempInput.readOnly || tempInput.getAttribute('aria-disabled') === 'true') {
+        const activeProfile = cur.aiProfiles[cur.aiProvider];
+        const caps = getAiModelCapabilities(cur.aiProvider, activeProfile?.modelId ?? '');
+        tempInput.value = String(
+          caps.fixedTemperature !== null ? caps.fixedTemperature : (activeProfile?.temperature ?? 0.2),
+        );
+        return;
+      }
       const n = parseFiniteInputNumber(tempInput.value);
       if (n !== null) {
         settingsStore.updateAiProviderProfile(cur.aiProvider, { temperature: n });
@@ -2323,7 +2374,8 @@ export class SettingsModal {
       tempInput.value = String(next.aiProfiles[next.aiProvider]?.temperature ?? 0.2);
     });
     const maxTokInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-tokens"]');
-    maxTokInput?.addEventListener('change', () => {
+    this.listen(maxTokInput, 'change', () => {
+      if (!maxTokInput) return;
       const cur = settingsStore.get();
       const n = parseFiniteInputNumber(maxTokInput.value);
       if (n !== null) {
@@ -2335,7 +2387,7 @@ export class SettingsModal {
 
     // Tool allowlist checkboxes
     this.el.querySelectorAll<HTMLInputElement>('[data-ai-tool-toggle]').forEach((cb) => {
-      cb.addEventListener('change', () => {
+      this.listen(cb, 'change', () => {
         const toolId = cb.dataset.aiToolToggle as AiToolId;
         if (!toolId) return;
         uisfx.play(cb.checked ? 'toggle-on' : 'toggle-off');
@@ -2345,14 +2397,16 @@ export class SettingsModal {
 
     // Fallback provider, max tool steps, token budget
     const fallbackSel = this.el.querySelector<HTMLSelectElement>('[data-slot="ai-fallback-provider"]');
-    fallbackSel?.addEventListener('change', () => {
+    this.listen(fallbackSel, 'change', () => {
+      if (!fallbackSel) return;
       uisfx.play('select');
       settingsStore.update({
         aiFallbackProvider: fallbackSel.value as AiFallbackProviderId,
       });
     });
     const maxStepsInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-steps"]');
-    maxStepsInput?.addEventListener('change', () => {
+    this.listen(maxStepsInput, 'change', () => {
+      if (!maxStepsInput) return;
       const n = parseFiniteInputNumber(maxStepsInput.value);
       if (n !== null) {
         settingsStore.update({ aiMaxToolSteps: n });
@@ -2360,7 +2414,8 @@ export class SettingsModal {
       maxStepsInput.value = String(settingsStore.get().aiMaxToolSteps);
     });
     const tokenBudgetInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-token-budget"]');
-    tokenBudgetInput?.addEventListener('change', () => {
+    this.listen(tokenBudgetInput, 'change', () => {
+      if (!tokenBudgetInput) return;
       const n = parseFiniteInputNumber(tokenBudgetInput.value);
       if (n !== null) {
         settingsStore.update({ aiTokenBudget: n });
@@ -2369,19 +2424,20 @@ export class SettingsModal {
     });
 
     // Test Connection button
-    this.el.querySelector('[data-action="test-ai-connection"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="test-ai-connection"]'), 'click', () => {
       uisfx.play('click');
       void this.testAiProviderConnection();
     });
 
     // Copy MCP / External Agent config snippet
-    this.el.querySelector('[data-action="copy-mcp-config"]')?.addEventListener('click', async () => {
+    this.listen(this.el.querySelector('[data-action="copy-mcp-config"]'), 'click', async () => {
       const btn = this.el.querySelector<HTMLButtonElement>('[data-action="copy-mcp-config"]');
       const snippet = buildMcpBridgeSnippet(resolveAiToolsEndpointUrl(), settingsStore.get());
       const copied = await this.writeClipboardText(snippet);
+      if (this.destroyed) return;
       if (copied) {
         uisfx.play('select');
-        if (btn) {
+        if (btn && this.openState) {
           this.flashCopyButtonFeedback(btn, 'Copied!', 'Copy Config', 1500);
         }
         this.opts.onNotify?.('MCP config copied', 'Ready to paste into Orca, Claude Code, Codex, or Antigravity');
@@ -2392,25 +2448,41 @@ export class SettingsModal {
 
     // Range sliders
     this.el.querySelectorAll<HTMLInputElement>('[data-setting-range]').forEach((input) => {
-      input.addEventListener('input', () => {
+      this.listen(input, 'input', () => {
         const key = input.dataset.settingRange;
+        const parsed = parseFiniteInputNumber(input.value);
+        if (parsed !== null) {
+          const bounded = clampToInputBounds(input, parsed);
+          if (key === 'defaultSpectraSplitPct') {
+            settingsStore.update({ defaultSpectraSplitPct: bounded });
+          } else if (key === 'viewportExposure') {
+            settingsStore.update({ viewportExposure: bounded });
+          } else if (key === 'uiBrightness') {
+            settingsStore.update({ uiBrightness: bounded / 100 });
+          } else if (key === 'terminalFontSize') {
+            settingsStore.update({ terminalFontSize: bounded });
+          } else if (key === 'terminalHeightPx') {
+            settingsStore.update({ terminalHeightPx: bounded });
+          }
+        }
+        const next = settingsStore.get();
         if (key === 'defaultSpectraSplitPct') {
-          settingsStore.update({ defaultSpectraSplitPct: Number(input.value) });
+          input.value = String(next.defaultSpectraSplitPct);
         } else if (key === 'viewportExposure') {
-          settingsStore.update({ viewportExposure: Number(input.value) });
+          input.value = String(next.viewportExposure);
         } else if (key === 'uiBrightness') {
-          settingsStore.update({ uiBrightness: Number(input.value) / 100 });
+          input.value = String(Math.round(next.uiBrightness * 100));
         } else if (key === 'terminalFontSize') {
-          settingsStore.update({ terminalFontSize: Number(input.value) });
+          input.value = String(next.terminalFontSize);
         } else if (key === 'terminalHeightPx') {
-          settingsStore.update({ terminalHeightPx: Number(input.value) });
+          input.value = String(next.terminalHeightPx);
         }
       });
     });
 
     // Select dropdowns
     this.el.querySelectorAll<HTMLSelectElement>('[data-setting-select]').forEach((sel) => {
-      sel.addEventListener('change', () => {
+      this.listen(sel, 'change', () => {
         const key = sel.dataset.settingSelect;
         if (key === 'defaultInstrument') {
           uisfx.play('select');
@@ -2421,7 +2493,7 @@ export class SettingsModal {
 
     // Text inputs
     this.el.querySelectorAll<HTMLInputElement>('[data-setting-input]').forEach((input) => {
-      input.addEventListener('change', () => {
+      this.listen(input, 'change', () => {
         const key = input.dataset.settingInput;
         if (key === 'slurmPartition') {
           settingsStore.update({ slurmPartition: input.value });
@@ -2447,7 +2519,7 @@ export class SettingsModal {
 
     // Number inputs
     this.el.querySelectorAll<HTMLInputElement>('[data-setting-number]').forEach((input) => {
-      input.addEventListener('change', () => {
+      this.listen(input, 'change', () => {
         const key = input.dataset.settingNumber;
         if (key === 'slurmCores') {
           const n = parseFiniteInputNumber(input.value);
@@ -2462,12 +2534,13 @@ export class SettingsModal {
     // TNG API key session controls
     const tngInput = this.el.querySelector<HTMLInputElement>('[data-slot="tng-key-input"]');
     const tngRemember = this.el.querySelector<HTMLInputElement>('[data-slot="tng-remember-session"]');
-    tngRemember?.addEventListener('change', () => {
+    this.listen(tngRemember, 'change', () => {
+      if (!tngRemember) return;
       setTngRememberSessionEnabled(tngRemember.checked);
       this.syncKeyBadges();
       if (this.openState) void this.refreshDiagnostics();
     });
-    this.el.querySelector('[data-action="save-tng-key"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="save-tng-key"]'), 'click', () => {
       if (!tngInput) return;
       const saved = setTngSessionApiKey(tngInput.value, tngRemember?.checked ?? true);
       tngInput.value = '';
@@ -2486,7 +2559,7 @@ export class SettingsModal {
       this.syncKeyBadges();
       void this.refreshDiagnostics();
     });
-    this.el.querySelector('[data-action="clear-tng-key"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="clear-tng-key"]'), 'click', () => {
       setTngSessionApiKey('');
       uisfx.play('select');
       this.opts.onNotify?.('IllustrisTNG API key forgotten', 'Removed from browser storage');
@@ -2498,7 +2571,7 @@ export class SettingsModal {
     const preferLocalBtn = this.el.querySelector<HTMLButtonElement>(
       '[data-offline-setting="preferLocalPacks"]',
     );
-    preferLocalBtn?.addEventListener('click', () => {
+    this.listen(preferLocalBtn, 'click', () => {
       const next = !getPreferLocalOfflinePacks();
       setPreferLocalOfflinePacks(next);
       uisfx.play(next ? 'toggle-on' : 'toggle-off');
@@ -2512,12 +2585,13 @@ export class SettingsModal {
       void this.refreshDiagnostics();
     });
 
-    this.el.querySelector('[data-action="copy-offline-pack-cli"]')?.addEventListener('click', async () => {
+    this.listen(this.el.querySelector('[data-action="copy-offline-pack-cli"]'), 'click', async () => {
       const btn = this.el.querySelector<HTMLButtonElement>('[data-action="copy-offline-pack-cli"]');
       const copied = await this.writeClipboardText(OFFLINE_PACK_CLI_COMMAND);
+      if (this.destroyed) return;
       if (copied) {
         uisfx.play('select');
-        if (btn) {
+        if (btn && this.openState) {
           this.flashCopyButtonFeedback(btn, 'Copied', 'Copy Command', 1500);
         }
         this.opts.onNotify?.('CLI command copied', OFFLINE_PACK_CLI_COMMAND);
@@ -2526,7 +2600,7 @@ export class SettingsModal {
       }
     });
 
-    this.el.querySelector('[data-action="clear-browser-dataset-cache"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="clear-browser-dataset-cache"]'), 'click', () => {
       const result = clearBrowserDatasetMetadataCache();
       uisfx.play('select');
       const totalItems = result.memoryEntries + result.storageKeysRemoved;
@@ -2542,17 +2616,19 @@ export class SettingsModal {
     // BYO-AI key storage controls (per-provider)
     const aiKeyInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-key-input"]');
     const toggleKeyVisBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-ai-key-vis"]');
-    toggleKeyVisBtn?.addEventListener('click', () => {
+    this.listen(toggleKeyVisBtn, 'click', () => {
       this.aiKeyVisible = !this.aiKeyVisible;
       if (aiKeyInput) {
         aiKeyInput.type = this.aiKeyVisible ? 'text' : 'password';
       }
-      toggleKeyVisBtn.textContent = this.aiKeyVisible ? 'Hide' : 'Show';
-      toggleKeyVisBtn.setAttribute('aria-pressed', String(this.aiKeyVisible));
+      if (toggleKeyVisBtn) {
+        toggleKeyVisBtn.textContent = this.aiKeyVisible ? 'Hide' : 'Show';
+        toggleKeyVisBtn.setAttribute('aria-pressed', String(this.aiKeyVisible));
+      }
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ai-key-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         const mode = btn.dataset.aiKeyMode as AiKeyStorageMode;
         if (mode !== 'session' && mode !== 'device') return;
         const provider = settingsStore.get().aiProvider;
@@ -2562,7 +2638,7 @@ export class SettingsModal {
       });
     });
 
-    this.el.querySelector('[data-action="save-ai-key"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="save-ai-key"]'), 'click', () => {
       if (!aiKeyInput) return;
       const provider = settingsStore.get().aiProvider;
       const mode = getAiKeyStorageMode(provider);
@@ -2583,7 +2659,7 @@ export class SettingsModal {
       this.syncKeyBadges();
     });
 
-    this.el.querySelector('[data-action="clear-ai-key"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="clear-ai-key"]'), 'click', () => {
       const provider = settingsStore.get().aiProvider;
       clearAiProviderApiKey(provider);
       if (aiKeyInput) aiKeyInput.value = '';
@@ -2596,15 +2672,15 @@ export class SettingsModal {
     });
 
     // Zero-Friction AI Auth: Detect Local Providers + OpenRouter OAuth PKCE
-    this.el.querySelector('[data-action="detect-local-ai"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="detect-local-ai"]'), 'click', () => {
       uisfx.play('click');
       void this.runLocalProviderDetection();
     });
-    this.el.querySelector('[data-action="openrouter-oauth-signin"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="openrouter-oauth-signin"]'), 'click', () => {
       uisfx.play('select');
       void this.startOpenRouterOAuth();
     });
-    this.el.querySelector('[data-action="use-detected-ollama"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="use-detected-ollama"]'), 'click', () => {
       const firstModel = this.lastDetected?.ollama.models[0] || AI_PROVIDER_DEFAULTS.ollama.modelId;
       uisfx.play('select');
       this.abortAiTestProbe();
@@ -2617,7 +2693,7 @@ export class SettingsModal {
       });
       this.opts.onNotify?.('Switched to Local Ollama', `Model set to ${firstModel}`);
     });
-    this.el.querySelector('[data-slot="ai-auth-discovery-summary"]')?.addEventListener('click', (ev) => {
+    this.listen(this.el.querySelector('[data-slot="ai-auth-discovery-summary"]'), 'click', (ev) => {
       const target = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>(
         '[data-action="use-detected-provider"]',
       );
@@ -2639,7 +2715,7 @@ export class SettingsModal {
     });
 
     // Export / Import JSON
-    this.el.querySelector('[data-action="export-settings"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="export-settings"]'), 'click', () => {
       uisfx.play('click');
       const json = settingsStore.exportJson();
       const blob = new Blob([json], { type: 'application/json' });
@@ -2648,10 +2724,11 @@ export class SettingsModal {
     });
 
     const importInput = this.el.querySelector<HTMLInputElement>('[data-slot="settings-import-input"]');
-    this.el.querySelector('[data-action="import-settings"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="import-settings"]'), 'click', () => {
       importInput?.click();
     });
-    importInput?.addEventListener('change', async () => {
+    this.listen(importInput, 'change', async () => {
+      if (!importInput) return;
       const file = importInput.files?.[0];
       importInput.value = '';
       if (!file) return;
@@ -2679,31 +2756,31 @@ export class SettingsModal {
     });
 
     // Navigation shortcuts & diagnostics refresh & reset
-    this.el.querySelector('[data-action="open-shortcuts"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="open-shortcuts"]'), 'click', () => {
       this.close({ silent: true });
       this.opts.onOpenShortcuts?.();
     });
 
-    this.el.querySelector('[data-action="open-tng-tab"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="open-tng-tab"]'), 'click', () => {
       this.close({ silent: true });
       this.opts.onOpenTngApiTab?.();
     });
 
     this.el.querySelectorAll('[data-action="refresh-diag"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         uisfx.play('click');
         void this.refreshDiagnostics();
       });
     });
 
-    this.el.querySelector('[data-action="reset-display"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="reset-display"]'), 'click', () => {
       uisfx.play('select');
       window.dispatchEvent(new CustomEvent(RESET_DISPLAY_EVENT));
       this.opts.onNotify?.('Display settings restored to defaults');
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-action="reset-settings"]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         if (btn.dataset.resetArmed !== 'true') {
           if (!btn.dataset.origLabel) {
             btn.dataset.origLabel = btn.textContent?.trim() || 'Reset Defaults';
@@ -2805,6 +2882,7 @@ export class SettingsModal {
     fallbackOrig: string,
     durationMs: number,
   ): void {
+    if (this.destroyed || !this.openState) return;
     if (!btn.dataset.origLabel) {
       btn.dataset.origLabel = btn.textContent?.trim() || fallbackOrig;
     }
@@ -2816,6 +2894,7 @@ export class SettingsModal {
     btn.classList.add('is-copied');
     const timer = window.setTimeout(() => {
       this.copyBtnTimers.delete(btn);
+      if (this.destroyed) return;
       btn.textContent = btn.dataset.origLabel || fallbackOrig;
       btn.classList.remove('is-copied');
     }, durationMs);
@@ -3147,20 +3226,21 @@ export class SettingsModal {
   }
 
   private bindBackendsEvents(): void {
-    this.el.querySelector('[data-action="refresh-backends"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="refresh-backends"]'), 'click', () => {
       uisfx.play('select');
       void this.refreshBackendsStatus(true);
       void this.managedEnvs?.refresh(true);
     });
 
     const searchInput = this.el.querySelector<HTMLInputElement>('[data-slot="backends-search"]');
-    searchInput?.addEventListener('input', () => {
+    this.listen(searchInput, 'input', () => {
+      if (!searchInput) return;
       this.backendsSearch = searchInput.value;
       this.renderBackendsList();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-backends-filter]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         const next = btn.dataset.backendsFilter as BackendFilterStatus | undefined;
         if (!next) return;
         this.backendsFilterStatus = next;
@@ -3175,7 +3255,7 @@ export class SettingsModal {
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-backends-cmd-flavor]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.listen(btn, 'click', () => {
         const next = btn.dataset.backendsCmdFlavor as BackendCmdFlavor | undefined;
         if (!next) return;
         this.backendsCmdFlavor = next;
@@ -3189,7 +3269,7 @@ export class SettingsModal {
       });
     });
 
-    this.el.querySelector('[data-action="copy-missing-backends"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="copy-missing-backends"]'), 'click', () => {
       if (!this.backendsPayload) return;
       const cmd = buildBulkMissingBackendsCommand(
         this.backendsPayload.packages,
@@ -3203,7 +3283,7 @@ export class SettingsModal {
     });
 
     const listEl = this.el.querySelector<HTMLElement>('[data-slot="backends-list"]');
-    listEl?.addEventListener('click', (ev) => {
+    this.listen(listEl, 'click', (ev) => {
       const target = ev.target instanceof HTMLElement ? ev.target : null;
       if (!target) return;
 
@@ -3246,8 +3326,9 @@ export class SettingsModal {
     btn?: HTMLButtonElement,
   ): Promise<void> {
     const copied = await this.writeClipboardText(cmd);
+    if (this.destroyed) return;
     if (copied) {
-      if (btn) {
+      if (btn && this.openState) {
         this.flashCopyButtonFeedback(btn, 'Copied', 'Copy Cmd', 1400);
       }
       this.opts.onNotify?.(toastTitle, cmd);
@@ -3783,6 +3864,7 @@ export class SettingsModal {
   }
 
   private syncUI(settings: StudioSettings): void {
+    if (this.destroyed) return;
     const boolKeys: Array<keyof StudioSettings> = [
       'tooltipsEnabled',
       'tooltipShowShortcuts',
@@ -3946,6 +4028,7 @@ export class SettingsModal {
   }
 
   private syncWorkspaceSwitches(swapPanes: boolean): void {
+    if (this.destroyed) return;
     const swapBtn = this.el.querySelector<HTMLButtonElement>('[data-workspace-setting="swapPanes"]');
     if (swapBtn) {
       swapBtn.setAttribute('aria-checked', String(swapPanes));
@@ -4300,8 +4383,16 @@ export class SettingsModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this._unbindRovingTablists();
     this.close({ silent: true });
+    if (Array.isArray(this.listenerCleanups)) {
+      for (const cleanup of this.listenerCleanups) {
+        cleanup();
+      }
+      this.listenerCleanups.length = 0;
+    }
     if (this.backendModeAborts) {
       for (const ctrl of this.backendModeAborts.values()) {
         ctrl.abort();
