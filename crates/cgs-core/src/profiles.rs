@@ -517,8 +517,48 @@ pub fn electron_density_cm3(nh_cm3: f64, x_hi: f64) -> f64 {
     nh_cm3.max(1.0e-12) * ion_frac * NE_OVER_NH_IONIZED
 }
 
-/// Linear-time $O(N)$ quantile extraction on a mutable slice of finite `f64` values.
+/// Partition finite values to the front of `vals` in-place (zero allocation, leaving
+/// all-finite slices untouched in their original order).
+fn partition_finite_f64(vals: &mut [f64]) -> &mut [f64] {
+    let mut valid = 0usize;
+    for i in 0..vals.len() {
+        if vals[i].is_finite() {
+            if i != valid {
+                vals.swap(i, valid);
+            }
+            valid += 1;
+        }
+    }
+    &mut vals[..valid]
+}
+
+/// Partition finite values to the front of `vals` in-place (zero allocation, leaving
+/// all-finite slices untouched in their original order).
+fn partition_finite_f32(vals: &mut [f32]) -> &mut [f32] {
+    let mut valid = 0usize;
+    for i in 0..vals.len() {
+        if vals[i].is_finite() {
+            if i != valid {
+                vals.swap(i, valid);
+            }
+            valid += 1;
+        }
+    }
+    &mut vals[..valid]
+}
+
+#[inline]
+fn finite_or_zero(x: f64) -> f64 {
+    if x.is_finite() { x } else { 0.0 }
+}
+
+/// Linear-time $O(N)$ quantile extraction on a mutable slice of `f64` values,
+/// ignoring any non-finite (`NaN`/`Inf`) entries and returning `0.0` if empty or `q` is non-finite.
 fn fast_quantile(vals: &mut [f64], q: f64) -> f64 {
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let vals = partition_finite_f64(vals);
     let n = vals.len();
     if n == 0 {
         return 0.0;
@@ -531,9 +571,14 @@ fn fast_quantile(vals: &mut [f64], q: f64) -> f64 {
     *mid
 }
 
-/// Linear-time $O(N)$ quantile extraction on a mutable slice of finite `f32` values.
+/// Linear-time $O(N)$ quantile extraction on a mutable slice of `f32` values,
+/// ignoring any non-finite (`NaN`/`Inf`) entries and returning `0.0` if empty or `q` is non-finite.
 #[cfg(test)]
 fn fast_quantile_f32(vals: &mut [f32], q: f64) -> f64 {
+    if !q.is_finite() {
+        return 0.0;
+    }
+    let vals = partition_finite_f32(vals);
     let n = vals.len();
     if n == 0 {
         return 0.0;
@@ -547,8 +592,10 @@ fn fast_quantile_f32(vals: &mut [f32], q: f64) -> f64 {
 }
 
 /// Extract `(p16, p50, p84)` quantiles in a single divide-and-conquer pass over `vals`,
-/// partitioning at `i50` first, then partitioning only `..i50` for `p16` and `i50+1..` for `p84`.
+/// ignoring any non-finite (`NaN`/`Inf`) entries, partitioning at `i50` first, then
+/// partitioning only `..i50` for `p16` and `i50+1..` for `p84`.
 fn fast_quantiles_16_50_84_f32(vals: &mut [f32]) -> (f64, f64, f64) {
+    let vals = partition_finite_f32(vals);
     let n = vals.len();
     if n == 0 {
         return (0.0, 0.0, 0.0);
@@ -753,7 +800,11 @@ pub fn compute_radial_profiles(
     let t0 = Instant::now();
     let n_bins = req.n_bins.clamp(MIN_PROFILE_BINS, MAX_PROFILE_BINS);
     let n_cells = snap.len();
-    let redshift = snap.meta.redshift.max(0.0);
+    let redshift = if snap.meta.redshift.is_finite() && snap.meta.redshift >= 0.0 {
+        snap.meta.redshift
+    } else {
+        0.0
+    };
     let center = snap.effective_center_kpc();
     let v_bulk = snap.bulk_velocity_kms();
     let lhat = normalize_axis(snap.meta.lhat);
@@ -787,16 +838,24 @@ pub fn compute_radial_profiles(
         .r_min_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(r_min_default);
-    let r_max_default = (1.5 * r200c_kpc).max(r_min_kpc * 10.0);
+    let r_max_default = if (r_min_kpc * 10.0).is_finite() {
+        (1.5 * r200c_kpc).max(r_min_kpc * 10.0)
+    } else {
+        r_min_kpc
+    };
     let r_max_kpc = req
         .r_max_kpc
-        .filter(|v| v.is_finite() && *v > r_min_kpc)
+        .filter(|v| v.is_finite() && *v > r_min_kpc && v.ln() > r_min_kpc.ln())
         .unwrap_or(r_max_default);
 
     let ln_rmin = r_min_kpc.ln();
     let ln_rmax = r_max_kpc.ln();
     let dlnr = (ln_rmax - ln_rmin) / (n_bins as f64);
-    let inv_dlnr = 1.0 / dlnr;
+    let inv_dlnr = if dlnr.is_finite() && dlnr > 0.0 {
+        1.0 / dlnr
+    } else {
+        0.0
+    };
 
     // Precompute shell edges
     let mut r_edges = Vec::with_capacity(n_bins + 1);
@@ -887,6 +946,18 @@ pub fn compute_radial_profiles(
                     }
                     let nh_raw = nh_slice[i] as f64;
                     let temp_raw = t_slice[i] as f64;
+                    let mass_raw = mass_slice[i] as f64;
+                    // Reject non-finite or non-positive n_H, T, or mass BEFORE flooring so
+                    // NaN / -Inf / 0.0 cannot silently become 1e-12 cm^-3 or 10 K via f64::max.
+                    if !nh_raw.is_finite()
+                        || !temp_raw.is_finite()
+                        || !mass_raw.is_finite()
+                        || nh_raw <= 0.0
+                        || temp_raw <= 0.0
+                        || mass_raw <= 0.0
+                    {
+                        continue;
+                    }
                     let nh = nh_raw.max(1.0e-12);
                     let temp = temp_raw.max(10.0);
                     let met_raw = met_slice[i] as f64;
@@ -895,10 +966,7 @@ pub fn compute_radial_profiles(
                     } else {
                         1.0e-4
                     };
-                    let mass = (mass_slice[i] as f64).max(0.0);
-                    if !nh.is_finite() || !temp.is_finite() || !mass.is_finite() || mass <= 0.0 {
-                        continue;
-                    }
+                    let mass = mass_raw;
                     // Loaded n_e when the bridge filled ne_cm3, else derived via hoisted 3D HI LUT.
                     let ne = if let Some(ns) = ne_slice {
                         let v = ns[i] as f64;
@@ -913,11 +981,25 @@ pub fn compute_radial_profiles(
                             x_hi_raw.min(1.0)
                         } else if let Some(ref lut) = hi_lut {
                             let log_nh = nh.log10().clamp(NH_MIN, NH_MAX);
-                            let log_z = met_raw.max(1.0e-6).log10().clamp(Z_MIN, Z_MAX);
+                            let log_z = if met_raw.is_finite() {
+                                met_raw.max(1.0e-6).log10().clamp(Z_MIN, Z_MAX)
+                            } else {
+                                Z_MIN
+                            };
                             let log_t = temp.log10().clamp(T_MIN, T_MAX);
-                            lut.ion_fraction_from_log(IonId::HI, log_nh, log_z, log_t)
+                            let frac = lut.ion_fraction_from_log(IonId::HI, log_nh, log_z, log_t);
+                            if frac.is_finite() {
+                                frac.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            }
                         } else {
                             snap.neutral_fraction(i)
+                        };
+                        let x_hi = if x_hi.is_finite() {
+                            x_hi.clamp(0.0, 1.0)
+                        } else {
+                            0.0
                         };
                         (nh_raw.max(0.0) * (1.0 - x_hi).max(1.0e-4) * NE_OVER_NH_IONIZED)
                             .max(1.0e-16)
@@ -979,7 +1061,10 @@ pub fn compute_radial_profiles(
                         continue;
                     }
                     let bin_f = (r2.ln() - ln_rmin_sq) * half_inv_dlnr;
-                    let bin_idx = (bin_f as usize).min(n_bins - 1);
+                    if !bin_f.is_finite() {
+                        continue;
+                    }
+                    let bin_idx = (bin_f.max(0.0) as usize).min(n_bins - 1);
                     local.all_sky_shell_mass[bin_idx] += mass;
 
                     // Sector filter in squared space (avoids r2.sqrt() for rejected cells)
@@ -1026,8 +1111,14 @@ pub fn compute_radial_profiles(
                     // Per-cell entropy K = k_B T n_e^{-2/3} [keV cm^2]
                     let ne_cbrt = ne.cbrt();
                     let k_cell = (K_B_KEV * temp) / (ne_cbrt * ne_cbrt);
-                    sh.ne_samples.push(ne as f32);
-                    sh.k_samples.push(k_cell as f32);
+                    let ne_f32 = ne as f32;
+                    if ne_f32.is_finite() {
+                        sh.ne_samples.push(ne_f32);
+                    }
+                    let k_f32 = k_cell as f32;
+                    if k_f32.is_finite() {
+                        sh.k_samples.push(k_f32);
+                    }
 
                     // Radial velocity & multi-phase mass flux (halo rest frame)
                     let vx = vx_slice[i] as f64 - v_bulk[0];
@@ -1036,22 +1127,24 @@ pub fn compute_radial_profiles(
                     let v_rad = (dx * vx + dy * vy + dz * vz) / r2.sqrt();
                     if v_rad.is_finite() {
                         let mv = mass * v_rad;
-                        if temp < T_COLD_MAX_K {
-                            if mv >= 0.0 {
-                                sh.mdot_out_cold += mv;
+                        if mv.is_finite() {
+                            if temp < T_COLD_MAX_K {
+                                if mv >= 0.0 {
+                                    sh.mdot_out_cold += mv;
+                                } else {
+                                    sh.mdot_in_cold += mv;
+                                }
+                            } else if temp < T_WARM_MAX_K {
+                                if mv >= 0.0 {
+                                    sh.mdot_out_warm += mv;
+                                } else {
+                                    sh.mdot_in_warm += mv;
+                                }
+                            } else if mv >= 0.0 {
+                                sh.mdot_out_hot += mv;
                             } else {
-                                sh.mdot_in_cold += mv;
+                                sh.mdot_in_hot += mv;
                             }
-                        } else if temp < T_WARM_MAX_K {
-                            if mv >= 0.0 {
-                                sh.mdot_out_warm += mv;
-                            } else {
-                                sh.mdot_in_warm += mv;
-                            }
-                        } else if mv >= 0.0 {
-                            sh.mdot_out_hot += mv;
-                        } else {
-                            sh.mdot_in_hot += mv;
                         }
                     }
                 }
@@ -1067,7 +1160,12 @@ pub fn compute_radial_profiles(
     if mstar_total > 0.0 {
         if let Some(stars) = &snap.stars {
             if !stars.is_empty() {
-                let n_stars = stars.len();
+                let n_stars = stars
+                    .len()
+                    .min(stars.x_kpc.len())
+                    .min(stars.y_kpc.len())
+                    .min(stars.z_kpc.len())
+                    .min(stars.lum_r.len());
                 let (total_w, inner_w, mut shells_w) = if n_stars >= CHUNK {
                     let n_star_chunks = n_stars.div_ceil(CHUNK);
                     (0..n_star_chunks)
@@ -1082,14 +1180,23 @@ pub fn compute_radial_profiles(
                                     let dy = stars.y_kpc[i] as f64 - center[1];
                                     let dz = stars.z_kpc[i] as f64 - center[2];
                                     let r2 = dx * dx + dy * dy + dz * dz;
-                                    let w = (stars.lum_r[i] as f64).max(1.0e-12);
-                                    acc_s.0 += w;
+                                    let w_raw = stars.lum_r[i] as f64;
+                                    if !r2.is_finite() || !w_raw.is_finite() {
+                                        continue;
+                                    }
+                                    let w = w_raw.max(1.0e-12);
                                     if r2 < r_min_sq {
+                                        acc_s.0 += w;
                                         acc_s.1 += w;
                                     } else if r2 < r_max_sq {
-                                        let b = (((r2.ln() - ln_rmin_sq) * half_inv_dlnr) as usize)
-                                            .min(n_bins - 1);
-                                        acc_s.2[b] += w;
+                                        let bf = (r2.ln() - ln_rmin_sq) * half_inv_dlnr;
+                                        if bf.is_finite() {
+                                            let b = (bf.max(0.0) as usize).min(n_bins - 1);
+                                            acc_s.0 += w;
+                                            acc_s.2[b] += w;
+                                        }
+                                    } else {
+                                        acc_s.0 += w;
                                     }
                                 }
                                 acc_s
@@ -1115,19 +1222,28 @@ pub fn compute_radial_profiles(
                         let dy = stars.y_kpc[i] as f64 - center[1];
                         let dz = stars.z_kpc[i] as f64 - center[2];
                         let r2 = dx * dx + dy * dy + dz * dz;
-                        let w = (stars.lum_r[i] as f64).max(1.0e-12);
-                        total_w += w;
+                        let w_raw = stars.lum_r[i] as f64;
+                        if !r2.is_finite() || !w_raw.is_finite() {
+                            continue;
+                        }
+                        let w = w_raw.max(1.0e-12);
                         if r2 < r_min_sq {
+                            total_w += w;
                             inner_w += w;
                         } else if r2 < r_max_sq {
-                            let b = (((r2.ln() - ln_rmin_sq) * half_inv_dlnr) as usize)
-                                .min(n_bins - 1);
-                            shells_w[b] += w;
+                            let bf = (r2.ln() - ln_rmin_sq) * half_inv_dlnr;
+                            if bf.is_finite() {
+                                let b = (bf.max(0.0) as usize).min(n_bins - 1);
+                                total_w += w;
+                                shells_w[b] += w;
+                            }
+                        } else {
+                            total_w += w;
                         }
                     }
                     (total_w, inner_w, shells_w)
                 };
-                if total_w > 0.0 {
+                if total_w.is_finite() && total_w > 0.0 {
                     star_inner_frac = inner_w / total_w;
                     for v in &mut shells_w {
                         *v /= total_w;
@@ -1196,13 +1312,18 @@ pub fn compute_radial_profiles(
             // Gravitational free-fall time t_ff(r) = sqrt(2 r / g(r)) = sqrt(2 r^3 / (G M_enc))
             let r_cm = r_mid * KPC_CM;
             let g_cgs = G_CGS * (m_enc_tot * MSUN_G) / (r_cm * r_cm);
-            let tff_gyr = if g_cgs > 0.0 {
-                (2.0 * r_cm / g_cgs).sqrt() / GYR_S
+            let tff_gyr = if g_cgs.is_finite() && g_cgs > 0.0 {
+                finite_or_zero((2.0 * r_cm / g_cgs).sqrt() / GYR_S)
             } else {
                 0.0
             };
 
-            if sh.cell_count == 0 || sh.sum_vol <= 0.0 || sh.sum_mass <= 0.0 {
+            if sh.cell_count == 0
+                || !sh.sum_vol.is_finite()
+                || sh.sum_vol <= 0.0
+                || !sh.sum_mass.is_finite()
+                || sh.sum_mass <= 0.0
+            {
                 return RadialShellBin {
                     r_inner_kpc: r_in,
                     r_mid_kpc: r_mid,
@@ -1240,15 +1361,24 @@ pub fn compute_radial_profiles(
                 };
             }
 
-            let ne_vw = sh.sum_ne_vol / sh.sum_vol;
-            let nh_vw = sh.sum_nh_vol / sh.sum_vol;
-            let pth_vw = sh.sum_pth_vol / sh.sum_vol;
-            let t_mw_k = sh.sum_mass_t / sh.sum_mass;
-            let t_mw_kev = t_mw_k * K_B_KEV;
-            let z_mw_zsun = sh.sum_mass_z / sh.sum_mass;
+            let ne_vw = finite_or_zero(sh.sum_ne_vol / sh.sum_vol);
+            let nh_vw = finite_or_zero(sh.sum_nh_vol / sh.sum_vol);
+            let pth_vw = finite_or_zero(sh.sum_pth_vol / sh.sum_vol);
+            let t_mw_k = finite_or_zero(sh.sum_mass_t / sh.sum_mass);
+            let t_mw_kev = finite_or_zero(t_mw_k * K_B_KEV);
+            let z_mw_zsun = finite_or_zero(sh.sum_mass_z / sh.sum_mass);
 
-            let t_sl_kev = if sh.sum_tsl_den > 0.0 && sh.sum_tsl_num > 0.0 {
-                Some((sh.sum_tsl_num / sh.sum_tsl_den) * K_B_KEV)
+            let t_sl_kev = if sh.sum_tsl_den.is_finite()
+                && sh.sum_tsl_den > 0.0
+                && sh.sum_tsl_num.is_finite()
+                && sh.sum_tsl_num > 0.0
+            {
+                let v = (sh.sum_tsl_num / sh.sum_tsl_den) * K_B_KEV;
+                if v.is_finite() && v > 0.0 {
+                    Some(v)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1261,27 +1391,33 @@ pub fn compute_radial_profiles(
             let n_tot = ne_vw + N_NUCLEI_OVER_NH * nh_vw;
             let lambda = cooling_lambda_cgs(t_mw_k, z_mw_zsun);
             let denom = ne_vw * nh_vw * lambda;
-            let tcool_gyr = if denom > 0.0 {
-                (1.5 * n_tot * K_B_ERG * t_mw_k / denom) / GYR_S
+            let tcool_gyr = if denom.is_finite() && denom > 0.0 {
+                finite_or_zero((1.5 * n_tot * K_B_ERG * t_mw_k / denom) / GYR_S)
             } else {
                 0.0
             };
-            let tcool_over_tff = if tff_gyr > 0.0 { tcool_gyr / tff_gyr } else { 0.0 };
+            let tcool_over_tff = if tff_gyr.is_finite() && tff_gyr > 0.0 && tcool_gyr.is_finite() {
+                finite_or_zero(tcool_gyr / tff_gyr)
+            } else {
+                0.0
+            };
 
             // Multi-phase radial mass flux [Msun / yr]
             let flux_scale = MDOT_KMS_OVER_KPC_TO_PER_YR / dr_kpc;
-            let mdot_in_cold = sh.mdot_in_cold * flux_scale;
-            let mdot_out_cold = sh.mdot_out_cold * flux_scale;
-            let mdot_in_warm = sh.mdot_in_warm * flux_scale;
-            let mdot_out_warm = sh.mdot_out_warm * flux_scale;
-            let mdot_in_hot = sh.mdot_in_hot * flux_scale;
-            let mdot_out_hot = sh.mdot_out_hot * flux_scale;
-            let mdot_net_msun_yr = mdot_in_cold
-                + mdot_out_cold
-                + mdot_in_warm
-                + mdot_out_warm
-                + mdot_in_hot
-                + mdot_out_hot;
+            let mdot_in_cold = finite_or_zero(sh.mdot_in_cold * flux_scale);
+            let mdot_out_cold = finite_or_zero(sh.mdot_out_cold * flux_scale);
+            let mdot_in_warm = finite_or_zero(sh.mdot_in_warm * flux_scale);
+            let mdot_out_warm = finite_or_zero(sh.mdot_out_warm * flux_scale);
+            let mdot_in_hot = finite_or_zero(sh.mdot_in_hot * flux_scale);
+            let mdot_out_hot = finite_or_zero(sh.mdot_out_hot * flux_scale);
+            let mdot_net_msun_yr = finite_or_zero(
+                mdot_in_cold
+                    + mdot_out_cold
+                    + mdot_in_warm
+                    + mdot_out_warm
+                    + mdot_in_hot
+                    + mdot_out_hot,
+            );
 
             RadialShellBin {
                 r_inner_kpc: r_in,
@@ -1326,7 +1462,15 @@ pub fn compute_radial_profiles(
     let populated: Vec<usize> = bins
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.cell_count > 0 && b.pth_erg_cm3 > 0.0 && b.nh_cm3 > 0.0)
+        .filter(|(_, b)| {
+            b.cell_count > 0
+                && b.r_mid_kpc.is_finite()
+                && b.r_mid_kpc > 0.0
+                && b.pth_erg_cm3.is_finite()
+                && b.pth_erg_cm3 > 0.0
+                && b.nh_cm3.is_finite()
+                && b.nh_cm3 > 0.0
+        })
         .map(|(idx, _)| idx)
         .collect();
 
@@ -1342,8 +1486,9 @@ pub fn compute_radial_profiles(
                 (populated[pos - 1], populated[pos + 1])
             };
             let dr_ln = bins[i_hi].r_mid_kpc.ln() - bins[i_lo].r_mid_kpc.ln();
-            if dr_ln.abs() > 1.0e-12 {
-                Some((bins[i_hi].pth_erg_cm3.ln() - bins[i_lo].pth_erg_cm3.ln()) / dr_ln)
+            if dr_ln.is_finite() && dr_ln.abs() > 1.0e-12 {
+                let slope = (bins[i_hi].pth_erg_cm3.ln() - bins[i_lo].pth_erg_cm3.ln()) / dr_ln;
+                slope.is_finite().then_some(slope)
             } else {
                 None
             }
@@ -1358,10 +1503,12 @@ pub fn compute_radial_profiles(
             let m_hse_msun = m_hse_g / MSUN_G;
             if m_hse_msun.is_finite() && m_hse_msun > 0.0 {
                 let b_hse = 1.0 - m_hse_msun / bins[i].m_enc_total_msun.max(1.0);
-                bins[i].m_hse_msun = Some(m_hse_msun);
-                bins[i].b_hse = Some(b_hse);
-                if bins[i].r_over_r200 >= 0.05 && bins[i].r_over_r200 <= 1.0 {
-                    b_hse_values.push(b_hse);
+                if b_hse.is_finite() {
+                    bins[i].m_hse_msun = Some(m_hse_msun);
+                    bins[i].b_hse = Some(b_hse);
+                    if bins[i].r_over_r200 >= 0.05 && bins[i].r_over_r200 <= 1.0 {
+                        b_hse_values.push(b_hse);
+                    }
                 }
             }
         }
@@ -1380,16 +1527,26 @@ pub fn compute_radial_profiles(
     };
 
     // Cool-Core & Relaxedness Scorecard (Hudson+10 & TNG-Cluster Lehle+24)
-    let (ne0_cm3, k0_kev_cm2, tcool0_gyr) = if acc.core_count > 0 && acc.core_vol > 0.0 && acc.core_mass > 0.0 {
-        let ne0 = acc.core_ne_vol / acc.core_vol;
-        let nh0 = acc.core_nh_vol / acc.core_vol;
-        let t0_k = acc.core_mass_t / acc.core_mass;
-        let z0 = acc.core_mass_z / acc.core_mass;
+    let (ne0_cm3, k0_kev_cm2, tcool0_gyr) = if acc.core_count > 0
+        && acc.core_vol.is_finite()
+        && acc.core_vol > 0.0
+        && acc.core_mass.is_finite()
+        && acc.core_mass > 0.0
+    {
+        let ne0 = finite_or_zero(acc.core_ne_vol / acc.core_vol);
+        let nh0 = finite_or_zero(acc.core_nh_vol / acc.core_vol);
+        let t0_k = finite_or_zero(acc.core_mass_t / acc.core_mass);
+        let z0 = finite_or_zero(acc.core_mass_z / acc.core_mass);
         let ne0_cbrt = ne0.max(1.0e-12).cbrt();
-        let k0 = (K_B_KEV * t0_k) / (ne0_cbrt * ne0_cbrt);
+        let k0 = finite_or_zero((K_B_KEV * t0_k) / (ne0_cbrt * ne0_cbrt));
         let n_tot0 = ne0 + N_NUCLEI_OVER_NH * nh0;
         let lam0 = cooling_lambda_cgs(t0_k, z0);
-        let tc0 = (1.5 * n_tot0 * K_B_ERG * t0_k / (ne0 * nh0 * lam0).max(1.0e-60)) / GYR_S;
+        let core_denom = ne0 * nh0 * lam0;
+        let tc0 = if core_denom.is_finite() {
+            finite_or_zero((1.5 * n_tot0 * K_B_ERG * t0_k / core_denom.max(1.0e-60)) / GYR_S)
+        } else {
+            0.0
+        };
         (ne0, k0, tc0)
     } else if let Some(first) = bins.iter().find(|b| b.cell_count > 0) {
         (first.ne_cm3, first.entropy_kev_cm2, first.tcool_gyr)
@@ -1398,9 +1555,15 @@ pub fn compute_radial_profiles(
     };
 
     // X-ray surface brightness concentration c_SB = S_X(<40 kpc) / S_X(<400 kpc)
-    let c_sb = if acc.sx_outer_xray > 0.0 {
+    let c_sb = if acc.sx_outer_xray.is_finite()
+        && acc.sx_outer_xray > 0.0
+        && acc.sx_inner_xray.is_finite()
+    {
         (acc.sx_inner_xray / acc.sx_outer_xray).clamp(0.0, 1.0)
-    } else if acc.sx_outer_bol > 0.0 {
+    } else if acc.sx_outer_bol.is_finite()
+        && acc.sx_outer_bol > 0.0
+        && acc.sx_inner_bol.is_finite()
+    {
         (acc.sx_inner_bol / acc.sx_outer_bol).clamp(0.0, 1.0)
     } else {
         0.0
@@ -1435,11 +1598,11 @@ pub fn compute_radial_profiles(
     let (classification_str, classification_code) = classify_cool_core(tcool0_gyr, k0_kev_cm2);
 
     // Gas center-of-mass offset Delta r / R200c
-    let com_offset_r200 = if acc.com_m > 0.0 && r200c_kpc > 0.0 {
+    let com_offset_r200 = if acc.com_m.is_finite() && acc.com_m > 0.0 && r200c_kpc > 0.0 {
         let cx = acc.com_mx / acc.com_m;
         let cy = acc.com_my / acc.com_m;
         let cz = acc.com_mz / acc.com_m;
-        (cx * cx + cy * cy + cz * cz).sqrt() / r200c_kpc
+        finite_or_zero((cx * cx + cy * cy + cz * cz).sqrt() / r200c_kpc)
     } else {
         0.0
     };
@@ -1496,7 +1659,12 @@ fn compute_cuspiness_alpha(bins: &[RadialShellBin], target_r_kpc: f64) -> f64 {
     let mut best_ratio = f64::INFINITY;
 
     for (idx, b) in bins.iter().enumerate() {
-        if b.cell_count == 0 || b.ne_cm3 <= 0.0 {
+        if b.cell_count == 0
+            || !b.ne_cm3.is_finite()
+            || b.ne_cm3 <= 0.0
+            || !b.r_mid_kpc.is_finite()
+            || b.r_mid_kpc <= 0.0
+        {
             continue;
         }
         pop_count += 1;
@@ -1531,10 +1699,10 @@ fn compute_cuspiness_alpha(bins: &[RadialShellBin], target_r_kpc: f64) -> f64 {
         (None, None) => return 0.0,
     };
     let dlnr = (b_hi.r_mid_kpc / b_lo.r_mid_kpc).ln();
-    if dlnr.abs() < 1.0e-12 {
+    if !dlnr.is_finite() || dlnr.abs() < 1.0e-12 {
         return 0.0;
     }
-    -(b_hi.ne_cm3 / b_lo.ne_cm3).ln() / dlnr
+    finite_or_zero(-(b_hi.ne_cm3 / b_lo.ne_cm3).ln() / dlnr)
 }
 
 /// Exact dimensionless double-$\beta$ spherical volume integral over $[x_{\mathrm{lo}}, x_{\mathrm{hi}}]$
@@ -1568,7 +1736,7 @@ fn double_beta_vol_integral(x_lo: f64, x_hi: f64) -> f64 {
     const INV_XC1_SQ: f64 = INV_XC1 * INV_XC1;
     const INV_XC2_SQ: f64 = INV_XC2 * INV_XC2;
 
-    if x_hi <= x_lo {
+    if !x_lo.is_finite() || !x_hi.is_finite() || x_hi <= x_lo {
         return 0.0;
     }
 
@@ -1665,10 +1833,14 @@ pub fn compute_virial_reference_profile(
         .r_min_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or((0.01 * r200c_kpc).max(0.5));
-    let r_max_default = (1.5 * r200c_kpc).max(r_min_kpc * 10.0);
+    let r_max_default = if (r_min_kpc * 10.0).is_finite() {
+        (1.5 * r200c_kpc).max(r_min_kpc * 10.0)
+    } else {
+        r_min_kpc
+    };
     let r_max_kpc = req
         .r_max_kpc
-        .filter(|v| v.is_finite() && *v > r_min_kpc)
+        .filter(|v| v.is_finite() && *v > r_min_kpc && v.ln() > r_min_kpc.ln())
         .unwrap_or(r_max_default);
 
     let ln_rmin = r_min_kpc.ln();
@@ -1785,9 +1957,13 @@ pub fn compute_virial_reference_profile(
         let z_mw_zsun = ((0.65 * (1.0 + x200_sq * INV_025_SQ).powf(-0.35)) * z_sec).clamp(0.05, 2.5);
 
         let ne_cbrt = ne.cbrt();
-        let entropy = (K_B_KEV * t_mw_k) / (ne_cbrt * ne_cbrt);
-        let pth = NTOT_OVER_NE_IONIZED * ne * K_B_ERG * t_mw_k;
-        ln_pth_bins.push(pth.ln());
+        let entropy = if ne > 0.0 {
+            finite_or_zero((K_B_KEV * t_mw_k) / (ne_cbrt * ne_cbrt))
+        } else {
+            0.0
+        };
+        let pth = finite_or_zero(NTOT_OVER_NE_IONIZED * ne * K_B_ERG * t_mw_k);
+        ln_pth_bins.push(if pth > 0.0 { pth.ln() } else { f64::NEG_INFINITY });
 
         // Analytical enclosed gas mass inside r_mid from the unmodulated all-sky double-beta
         // profile so spherical gravity g(r), t_ff(r), and M_enc_total(<r) are both sector-invariant
@@ -1804,10 +1980,23 @@ pub fn compute_virial_reference_profile(
 
         let r_cm = r_mid * KPC_CM;
         let g_cgs = G_CGS * (m_enc_total * MSUN_G) / (r_cm * r_cm);
-        let tff_gyr = (2.0 * r_cm / g_cgs).sqrt() * INV_GYR_S;
+        let tff_gyr = if g_cgs.is_finite() && g_cgs > 0.0 {
+            finite_or_zero((2.0 * r_cm / g_cgs).sqrt() * INV_GYR_S)
+        } else {
+            0.0
+        };
         let lam = cooling_lambda_cgs(t_mw_k, z_mw_zsun);
-        let tcool_gyr = (1.5 * NTOT_OVER_NE_IONIZED * K_B_ERG * t_mw_k / (nh * lam)) * INV_GYR_S;
-        let tcool_over_tff = if tff_gyr > 0.0 { tcool_gyr / tff_gyr } else { 0.0 };
+        let cool_denom = nh * lam;
+        let tcool_gyr = if cool_denom.is_finite() && cool_denom > 0.0 {
+            finite_or_zero((1.5 * NTOT_OVER_NE_IONIZED * K_B_ERG * t_mw_k / cool_denom) * INV_GYR_S)
+        } else {
+            0.0
+        };
+        let tcool_over_tff = if tff_gyr.is_finite() && tff_gyr > 0.0 && tcool_gyr.is_finite() {
+            finite_or_zero(tcool_gyr / tff_gyr)
+        } else {
+            0.0
+        };
 
         // Accumulate analytical c_SB reusing `lam` and `shell_r3`
         if r_mid <= r_sb_out {
@@ -1884,10 +2073,12 @@ pub fn compute_virial_reference_profile(
         let m_hse_msun = (-(r_cm * bins[i].pth_erg_cm3 / (G_CGS * rho_gas_cgs)) * slope) / MSUN_G;
         if m_hse_msun.is_finite() && m_hse_msun > 0.0 {
             let b_hse = 1.0 - m_hse_msun / bins[i].m_enc_total_msun.max(1.0);
-            bins[i].m_hse_msun = Some(m_hse_msun);
-            bins[i].b_hse = Some(b_hse);
-            if bins[i].r_over_r200 >= 0.05 && bins[i].r_over_r200 <= 1.0 {
-                b_hse_vals.push(b_hse);
+            if b_hse.is_finite() {
+                bins[i].m_hse_msun = Some(m_hse_msun);
+                bins[i].b_hse = Some(b_hse);
+                if bins[i].r_over_r200 >= 0.05 && bins[i].r_over_r200 <= 1.0 {
+                    b_hse_vals.push(b_hse);
+                }
             }
         }
     }
@@ -1902,7 +2093,12 @@ pub fn compute_virial_reference_profile(
     let alpha_sb = compute_cuspiness_alpha(&bins, 0.04 * r500c_kpc);
     let min_tcool_tff = bins
         .iter()
-        .filter(|b| b.r_over_r200 >= 0.01 && b.r_over_r200 <= 0.5 && b.tcool_over_tff > 0.0)
+        .filter(|b| {
+            b.r_over_r200 >= 0.01
+                && b.r_over_r200 <= 0.5
+                && b.tcool_over_tff > 0.0
+                && b.tcool_over_tff.is_finite()
+        })
         .map(|b| b.tcool_over_tff)
         .fold(f64::INFINITY, f64::min);
 
@@ -3243,5 +3439,277 @@ mod tests {
             (actual_ratio - expected_ratio).abs() / expected_ratio < 1e-12,
             "expected m200c ratio (73/67.36)^2 = {expected_ratio:.8}, got {actual_ratio:.8}"
         );
+    }
+
+    #[test]
+    fn profiles_empty_snapshot_and_degenerate_inputs_stay_finite() {
+        let empty = make_empty_snapshot("empty-halo", 220.0);
+        let res = compute_radial_profiles(&empty, &RadialProfileRequest::default());
+        assert_eq!(res.num_cells, 0);
+        assert_eq!(res.bins.len(), DEFAULT_PROFILE_BINS);
+        assert!(res.bins.iter().all(|b| b.cell_count == 0));
+        assert!(res.bins.iter().all(|b| b.m_hse_msun.is_none() && b.b_hse.is_none() && b.t_sl_kev.is_none()));
+        assert!(res.bins.iter().all(|b| b.tcool_gyr == 0.0 && b.tcool_over_tff == 0.0 && b.tff_gyr.is_finite()));
+        assert_eq!(res.scorecard.ne0_cm3, 0.0);
+        assert_eq!(res.scorecard.k0_kev_cm2, 0.0);
+        assert_eq!(res.scorecard.tcool0_gyr, 0.0);
+        assert_eq!(res.scorecard.c_sb, 0.0);
+        assert_eq!(res.scorecard.alpha_sb, 0.0);
+        assert_eq!(res.scorecard.min_tcool_tff, 0.0);
+        assert!(res.scorecard.b_hse_median.is_none());
+        let csv = res.to_csv();
+        assert_eq!(csv.lines().count(), DEFAULT_PROFILE_BINS + 1);
+        assert!(res.to_apj_latex().contains("\\nodata"));
+
+        // Non-positive, NaN, and Inf request radii/masses/redshift must fall back cleanly
+        let mut bad_meta = empty;
+        bad_meta.meta.redshift = f64::INFINITY;
+        bad_meta.meta.rvir_kpc = -50.0;
+        for &bad in &[0.0, -10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let req = RadialProfileRequest {
+                n_bins: 0,
+                r_min_kpc: Some(bad),
+                r_max_kpc: Some(bad),
+                r200c_kpc: Some(bad),
+                r500c_kpc: Some(bad),
+                m200c_msun: Some(bad),
+                mstar_msun: Some(bad),
+                sector: RadialProfileSector::AllSky,
+            };
+            let prof = compute_radial_profiles(&bad_meta, &req);
+            assert_eq!(prof.bins.len(), MIN_PROFILE_BINS);
+            assert!(prof.r200c_kpc.is_finite() && prof.r200c_kpc > 0.0);
+            assert!(prof.r500c_kpc.is_finite() && prof.r500c_kpc > 0.0);
+            assert!(prof.m200c_msun.is_finite() && prof.m200c_msun > 0.0);
+            assert!(prof.redshift.is_finite() && prof.redshift >= 0.0);
+            for b in &prof.bins {
+                assert!(b.r_outer_kpc > b.r_inner_kpc);
+                assert!(b.tff_gyr.is_finite());
+            }
+
+            let vmeta = HaloReferenceMeta {
+                name: Some("bad-meta".to_string()),
+                scale: Some("CGM".to_string()),
+                m200c: Some(bad),
+                r200c: Some(bad),
+                mstar: Some(bad),
+                redshift: Some(bad),
+            };
+            let vprof = compute_virial_reference_profile(&vmeta, &req);
+            assert_eq!(vprof.bins.len(), MIN_PROFILE_BINS);
+            for b in &vprof.bins {
+                assert!(b.ne_cm3.is_finite() && b.t_mw_k.is_finite());
+                assert!(b.entropy_kev_cm2.is_finite() && b.tcool_gyr.is_finite() && b.tff_gyr.is_finite());
+                assert!(b.tcool_over_tff.is_finite() && b.mdot_net_msun_yr.is_finite());
+            }
+            assert!(vprof.scorecard.tcool0_gyr.is_finite());
+            assert!(vprof.scorecard.k0_kev_cm2.is_finite());
+            assert!(vprof.scorecard.c_sb.is_finite());
+            assert!(vprof.scorecard.alpha_sb.is_finite());
+        }
+    }
+
+    #[test]
+    fn profiles_skip_zero_mass_non_positive_and_non_finite_cells() {
+        let mut snap = make_empty_snapshot("corrupt-cells", 200.0);
+        snap.meta.vsys_kms = Some([0.0, 0.0, 0.0]);
+        let mut push_cell = |pos: [f32; 3], vel: [f32; 3], nh: f32, t: f32, z: f32, m: f32| {
+            snap.x_kpc.push(pos[0]);
+            snap.y_kpc.push(pos[1]);
+            snap.z_kpc.push(pos[2]);
+            snap.vx_kms.push(vel[0]);
+            snap.vy_kms.push(vel[1]);
+            snap.vz_kms.push(vel[2]);
+            snap.nh_cm3.push(nh);
+            snap.temp_k.push(t);
+            snap.metallicity_zsun.push(z);
+            snap.hsml_kpc.push(1.0);
+            snap.mass_msun.push(m);
+            snap.x_hi.push(0.0);
+        };
+
+        // Valid baseline cell at r = 50 kpc with T = 1e6 K, nH = 1e-2 cm^-3, v_r = +100 km/s
+        push_cell([50.0, 0.0, 0.0], [100.0, 0.0, 0.0], 1.0e-2, 1.0e6, 0.5, 1.0e6);
+        // Valid cell at r = 50 kpc with NaN velocity: MUST contribute to thermodynamics, NOT mdot
+        push_cell([0.0, 50.0, 0.0], [f32::NAN, f32::INFINITY, 0.0], 1.0e-2, 1.0e6, 0.5, 1.0e6);
+        // Cell at exact origin r = 0 (must be skipped safely)
+        push_cell([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0e-2, 1.0e6, 0.5, 1.0e7);
+        // Corrupt cells that MUST be skipped without fabricating 1e-12 cm^-3 or 10 K
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 1.0e-2, 1.0e6, 0.5, 0.0);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 1.0e-2, 1.0e6, 0.5, -1.0e5);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 1.0e-2, 1.0e6, 0.5, f32::NAN);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 1.0e-2, 1.0e6, 0.5, f32::INFINITY);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 0.0, 1.0e6, 0.5, 1.0e9);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], -1.0e-2, 1.0e6, 0.5, 1.0e9);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], f32::NAN, 1.0e6, 0.5, 1.0e9);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], f32::NEG_INFINITY, 1.0e6, 0.5, 1.0e9);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], f32::INFINITY, 1.0e6, 0.5, 1.0e9);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 1.0e-2, 0.0, 0.5, 1.0e9);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 1.0e-2, -500.0, 0.5, 1.0e9);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 1.0e-2, f32::NAN, 0.5, 1.0e9);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 1.0e-2, f32::NEG_INFINITY, 0.5, 1.0e9);
+        push_cell([50.0, 0.0, 0.0], [50.0, 0.0, 0.0], 1.0e-2, f32::INFINITY, 0.5, 1.0e9);
+        push_cell([f32::NAN, 50.0, 0.0], [0.0, 0.0, 0.0], 1.0e-2, 1.0e6, 0.5, 1.0e9);
+        push_cell([f32::INFINITY, 0.0, 0.0], [0.0, 0.0, 0.0], 1.0e-2, 1.0e6, 0.5, 1.0e9);
+        snap.meta.num_cells = snap.len();
+
+        let req = RadialProfileRequest {
+            n_bins: 8,
+            r_min_kpc: Some(10.0),
+            r_max_kpc: Some(200.0),
+            ..Default::default()
+        };
+        let res = compute_radial_profiles(&snap, &req);
+        let total_cells: usize = res.bins.iter().map(|b| b.cell_count).sum();
+        assert_eq!(total_cells, 2, "only the 2 valid cells should be binned");
+        let b = res.bins.iter().find(|b| b.cell_count == 2).unwrap();
+        assert!((b.nh_cm3 - 1.0e-2).abs() < 1.0e-8, "corrupt cells poisoned nh_cm3: {}", b.nh_cm3);
+        assert!((b.t_mw_k - 1.0e6).abs() < 1.0, "corrupt cells poisoned t_mw_k: {}", b.t_mw_k);
+        assert!((b.m_enc_gas_msun - 1.0e6).abs() < 1.0e-3, "mid-shell gas mass should reflect only 2e6 Msun");
+        let dr = b.r_outer_kpc - b.r_inner_kpc;
+        let expected_mdot = (100.0 * 1.0e6 / dr) * MDOT_KMS_OVER_KPC_TO_PER_YR;
+        assert!((b.mdot_out_hot - expected_mdot).abs() < 1.0e-9);
+        assert_eq!(b.mdot_in_hot, 0.0);
+        assert!(b.mdot_net_msun_yr.is_finite());
+
+        // Extreme f32::MAX-scale temperature with tiny n_e must not overflow entropy quantiles to Inf
+        let mut ext = make_empty_snapshot("extreme-entropy", 200.0);
+        ext.x_kpc = vec![50.0];
+        ext.y_kpc = vec![0.0];
+        ext.z_kpc = vec![0.0];
+        ext.vx_kms = vec![0.0];
+        ext.vy_kms = vec![0.0];
+        ext.vz_kms = vec![0.0];
+        ext.nh_cm3 = vec![1.0e-12];
+        ext.ne_cm3 = vec![1.0e-16];
+        ext.temp_k = vec![1.0e36];
+        ext.metallicity_zsun = vec![0.3];
+        ext.hsml_kpc = vec![1.0];
+        ext.mass_msun = vec![1.0e6];
+        ext.x_hi = vec![0.0];
+        ext.meta.num_cells = 1;
+        let ext_res = compute_radial_profiles(&ext, &req);
+        let eb = ext_res.bins.iter().find(|b| b.cell_count == 1).unwrap();
+        assert!(eb.entropy_kev_cm2.is_finite());
+        assert!(eb.entropy_p16.is_finite());
+        assert!(eb.entropy_p84.is_finite());
+        assert!(eb.ne_median_cm3.is_finite());
+    }
+
+    #[test]
+    fn profiles_star_particles_ignore_non_finite_positions_and_luminosities() {
+        let mut snap = make_empty_snapshot("bad-stars", 250.0);
+        snap.x_kpc = vec![50.0];
+        snap.y_kpc = vec![0.0];
+        snap.z_kpc = vec![0.0];
+        snap.vx_kms = vec![0.0];
+        snap.vy_kms = vec![0.0];
+        snap.vz_kms = vec![0.0];
+        snap.nh_cm3 = vec![1.0e-3];
+        snap.temp_k = vec![1.0e6];
+        snap.metallicity_zsun = vec![0.3];
+        snap.mass_msun = vec![1.0e7];
+        snap.x_hi = vec![0.0];
+        snap.meta.num_cells = 1;
+
+        for &n_stars in &[4usize, 9_000usize] {
+            let mut sx = vec![5.0_f32; n_stars];
+            let sy = vec![0.0_f32; n_stars];
+            let sz = vec![0.0_f32; n_stars];
+            let mut lum = vec![2.0_f32; n_stars];
+            sx[0] = f32::NAN;
+            sx[1] = f32::INFINITY;
+            lum[2] = f32::NAN;
+            lum[3] = f32::INFINITY;
+            snap.stars = Some(crate::snapshot::StarParticles {
+                x_kpc: sx,
+                y_kpc: sy,
+                z_kpc: sz,
+                hsml_kpc: vec![1.0; n_stars],
+                lum_g: lum.clone(),
+                lum_r: lum.clone(),
+                lum_i: lum,
+                vx_kms: Vec::new(),
+                vy_kms: Vec::new(),
+                vz_kms: Vec::new(),
+                mass_msun: Vec::new(),
+                age_gyr: Vec::new(),
+                metallicity_zsun: Vec::new(),
+            });
+            let res = compute_radial_profiles(
+                &snap,
+                &RadialProfileRequest {
+                    n_bins: 8,
+                    r_min_kpc: Some(10.0),
+                    r_max_kpc: Some(250.0),
+                    r200c_kpc: Some(250.0),
+                    m200c_msun: Some(1.0e12),
+                    mstar_msun: Some(5.0e10),
+                    ..Default::default()
+                },
+            );
+            for b in &res.bins {
+                assert!(b.m_enc_total_msun.is_finite() && b.m_enc_total_msun > 0.0);
+                assert!(b.tff_gyr.is_finite() && b.tff_gyr > 0.0);
+            }
+            if n_stars == 4 {
+                // All 4 stars were corrupt -> stellar enclosed contribution must be 0
+                let c200 = nfw_concentration_c200(1.0e12, 0.0);
+                let dm0 = (1.0e12 - 1.0e7 - 5.0e10_f64)
+                    * nfw_enclosed_fraction(res.bins[0].r_mid_kpc, 250.0, c200);
+                assert!((res.bins[0].m_enc_total_msun - dm0).abs() / dm0 < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn profiles_quantile_cuspiness_and_quadrature_edge_cases() {
+        // fast_quantile (f64)
+        assert_eq!(fast_quantile(&mut [], 0.5), 0.0);
+        assert_eq!(fast_quantile(&mut [42.0], 0.5), 42.0);
+        assert_eq!(fast_quantile(&mut [f64::NAN], 0.5), 0.0);
+        assert_eq!(fast_quantile(&mut [f64::INFINITY], 0.5), 0.0);
+        assert_eq!(fast_quantile(&mut [3.5, 3.5, 3.5, 3.5], 0.16), 3.5);
+        assert_eq!(fast_quantile(&mut [3.5, 3.5, 3.5, 3.5], 0.84), 3.5);
+        assert_eq!(fast_quantile(&mut [f64::NAN, 10.0, f64::INFINITY, 2.0, f64::NEG_INFINITY, 6.0], 0.5), 6.0);
+        assert_eq!(fast_quantile(&mut [f64::NAN, f64::INFINITY], 0.5), 0.0);
+        assert_eq!(fast_quantile(&mut [1.0, 2.0, 3.0], f64::NAN), 0.0);
+        assert_eq!(fast_quantile(&mut [1.0, 2.0, 3.0], f64::INFINITY), 0.0);
+
+        // fast_quantile_f32 and fast_quantiles_16_50_84_f32
+        assert_eq!(fast_quantile_f32(&mut [], 0.5), 0.0);
+        assert_eq!(fast_quantile_f32(&mut [7.0], 0.5), 7.0);
+        assert_eq!(fast_quantile_f32(&mut [f32::NAN], 0.5), 0.0);
+        assert_eq!(fast_quantile_f32(&mut [1.0, 2.0, 3.0], f64::NAN), 0.0);
+        assert_eq!(fast_quantiles_16_50_84_f32(&mut []), (0.0, 0.0, 0.0));
+        assert_eq!(fast_quantiles_16_50_84_f32(&mut [9.0]), (9.0, 9.0, 9.0));
+        assert_eq!(fast_quantiles_16_50_84_f32(&mut [f32::NAN, f32::INFINITY]), (0.0, 0.0, 0.0));
+        assert_eq!(fast_quantiles_16_50_84_f32(&mut [4.25, 4.25, 4.25, 4.25]), (4.25, 4.25, 4.25));
+        assert_eq!(
+            fast_quantiles_16_50_84_f32(&mut [f32::NAN, 10.0, f32::NEG_INFINITY, 2.0, 6.0, f32::INFINITY]),
+            (2.0, 6.0, 10.0)
+        );
+
+        // double_beta_vol_integral non-finite and inverted bounds
+        assert_eq!(double_beta_vol_integral(f64::NAN, 1.0), 0.0);
+        assert_eq!(double_beta_vol_integral(0.0, f64::INFINITY), 0.0);
+        assert_eq!(double_beta_vol_integral(0.5, 0.2), 0.0);
+        assert_eq!(double_beta_vol_integral(0.5, 0.5), 0.0);
+
+        // compute_cuspiness_alpha empty, single-bin, and non-finite bin guards
+        assert_eq!(compute_cuspiness_alpha(&[], 10.0), 0.0);
+        let empty_prof = compute_radial_profiles(&make_empty_snapshot("cusp-empty", 200.0), &RadialProfileRequest::default());
+        assert_eq!(compute_cuspiness_alpha(&empty_prof.bins, 10.0), 0.0);
+        let mut bad_bins = empty_prof.bins;
+        bad_bins[0].cell_count = 1;
+        bad_bins[0].ne_cm3 = 1.0e-2;
+        bad_bins[1].cell_count = 1;
+        bad_bins[1].ne_cm3 = f64::NAN;
+        bad_bins[2].cell_count = 1;
+        bad_bins[2].ne_cm3 = 0.0;
+        bad_bins[3].cell_count = 1;
+        bad_bins[3].r_mid_kpc = f64::NAN;
+        bad_bins[3].ne_cm3 = 1.0e-3;
+        assert_eq!(compute_cuspiness_alpha(&bad_bins, 10.0), 0.0);
     }
 }
