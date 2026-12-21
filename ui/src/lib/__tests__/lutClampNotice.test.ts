@@ -306,6 +306,11 @@ describe('lutClampNotice', () => {
       provenanceCapsule: null,
       anomalies: [],
     });
+    assert.deepEqual(parseCompoundRayDiagnostics(new Date()), {
+      provenanceCapsule: null,
+      anomalies: [],
+    });
+    assert.equal(parseCompoundRayDiagnostics({ provenance: new Map(), anomalies: [] }).provenanceCapsule, null);
     const parsed = parseCompoundRayDiagnostics({
       provenance: [],
       anomalies: [

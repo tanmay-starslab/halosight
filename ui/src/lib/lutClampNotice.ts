@@ -29,7 +29,9 @@ function parsePositiveFrac(v: unknown): number | null {
 }
 
 function isPlainRecord(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === 'object' && !Array.isArray(v);
+  if (v === null || typeof v !== 'object' || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
 }
 
 function fmtPct(frac: number): string {

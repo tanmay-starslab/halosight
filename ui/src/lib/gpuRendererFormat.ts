@@ -72,15 +72,39 @@ function trimEdgePunctuation(text: string): string {
   return start === 0 && end === text.length ? text : text.slice(start, end);
 }
 
-function truncateWithEllipsis(label: string, limit: number): string {
-  if (label.length <= limit) return label;
-  let cut = label.slice(0, limit - 1);
-  if (cut.length > 0) {
-    const lastCode = cut.charCodeAt(cut.length - 1);
+function sliceSafe(text: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  let end = maxLen;
+  if (end > 0) {
+    const lastCode = text.charCodeAt(end - 1);
     if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
-      cut = cut.slice(0, -1);
+      end -= 1;
     }
   }
+  return text.slice(0, end);
+}
+
+function replaceControlRunsWithSpace(text: string): string {
+  let out = '';
+  let inControl = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      if (!inControl) {
+        out += ' ';
+        inControl = true;
+      }
+    } else {
+      out += text[i];
+      inControl = false;
+    }
+  }
+  return out;
+}
+
+function truncateWithEllipsis(label: string, limit: number): string {
+  if (label.length <= limit) return label;
+  const cut = sliceSafe(label, limit - 1);
   return `${cut.trimEnd()}…`;
 }
 
@@ -93,11 +117,8 @@ export function formatCompactGpuRenderer(raw: string, maxChars = 22): string {
   const trimmed = raw.trim();
   if (!trimmed) return 'WebGL2';
 
-  const bounded =
-    trimmed.length > MAX_RENDERER_INPUT_CHARS
-      ? trimmed.slice(0, MAX_RENDERER_INPUT_CHARS)
-      : trimmed;
-  const cleaned = bounded.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  const bounded = sliceSafe(trimmed, MAX_RENDERER_INPUT_CHARS);
+  const cleaned = replaceControlRunsWithSpace(bounded).trim();
   if (!cleaned) return 'WebGL2';
 
   const limit = Number.isFinite(maxChars) ? Math.max(2, Math.floor(maxChars)) : 22;

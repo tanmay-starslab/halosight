@@ -83,12 +83,26 @@ describe('gpuTierInfo', () => {
     const text = gpuTierText();
     assert.ok(text);
     assert.match(text, /^high \(/);
-    assert.ok(!/[\u0000-\u001f\u007f]/.test(text));
+    for (let i = 0; i < text.length; i += 1) {
+      const code = text.charCodeAt(i);
+      assert.ok(code >= 0x20 && code !== 0x7f, `Unexpected control character code ${code}`);
+    }
 
     const whyMatch = /^high \(([^)]*)\); GPU "([^"]*)"; pixel ratio 2$/.exec(text);
     assert.ok(whyMatch, `Unexpected format: ${text}`);
     assert.equal(whyMatch[1].length, 80);
     assert.equal(whyMatch[2].length, 120);
+
+    // Surrogate pair sitting at max boundary (80 / 120) must not leave a lone high surrogate.
+    setGpuTierInfo({
+      tier: 'mid',
+      why: 'w'.repeat(79) + '😀',
+      renderer: 'r'.repeat(119) + '😀',
+      dpr: 1,
+    });
+    const surrogateText = gpuTierText();
+    assert.ok(surrogateText);
+    assert.equal(surrogateText, `mid (${'w'.repeat(79)}); GPU "${'r'.repeat(119)}"; pixel ratio 1`);
   });
 
   it('normalizes invalid or out-of-bounds dpr values to 1 without throwing', () => {
@@ -107,6 +121,9 @@ describe('gpuTierInfo', () => {
       '   ',
       'abc',
       '99',
+      '0x2',
+      '0b10',
+      '0o7',
       '0x0' + '0'.repeat(40),
       true,
       false,
