@@ -458,7 +458,7 @@ def _parse_router_functions(
     """Extract all `fn name(...) -> ...Router... { ... }` definitions from cleaned Rust source."""
     fns: List[_RustRouterFn] = []
     fn_re = re.compile(
-        r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*->[^{]*Router[^{]*\{"
+        r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>]*>)?\s*\([^)]*\)\s*->[^{;]*Router[^{;]*\{"
     )
     for m in fn_re.finditer(clean_code):
         name = m.group(1)
@@ -1183,7 +1183,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         report = audit_api_route_parity(args.repo_root)
-    except (FileNotFoundError, SyntaxError, OSError) as exc:
+    except (FileNotFoundError, SyntaxError, UnicodeDecodeError, ValueError, OSError, RecursionError) as exc:
         if args.as_json:
             print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
         else:

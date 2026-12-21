@@ -32,7 +32,9 @@ import dataclasses
 import gzip
 import html.parser
 import http.client
+import io
 import json
+import math
 import re
 import sys
 import time
@@ -48,6 +50,114 @@ DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_ORIGIN = "http://localhost:5173"
 MIN_IMMUTABLE_MAX_AGE_SECONDS = 86400
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
+MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024  # 64 MiB gzip-bomb cap
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {"token", "auth", "auth_token", "live_token", "api_key", "apikey", "key", "secret", "password"}
+)
+_SECRET_TOKEN_RE = re.compile(r"(?i)(Bearer\s+)[^\s\"',;]+|(\bhf_[A-Za-z0-9]{8,})")
+_URL_IN_TEXT_RE = re.compile(r"(?:https?|wss?)://[^\s\"'<>]+")
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _validate_no_ctl(value: str, field_name: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {field_name}: expected a string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError(f"Invalid {field_name}: control characters are not allowed")
+    return value
+
+
+def _validate_timeout(timeout: float) -> float:
+    if isinstance(timeout, bool):
+        raise ValueError(f"--timeout must be a finite positive number, got {timeout!r}")
+    try:
+        val = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"--timeout must be a finite positive number, got {timeout!r}") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"--timeout must be a finite positive number, got {timeout!r}")
+    return val
+
+
+def _redact_url(url: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "<invalid-url>"
+    netloc = parsed.netloc
+    if "@" in netloc:
+        netloc = "***@" + netloc.rsplit("@", 1)[1]
+    query = parsed.query
+    if query:
+        pairs = urllib.parse.parse_qsl(query, keep_blank_values=True)
+        query = urllib.parse.urlencode(
+            [(k, "***" if k.lower() in _SENSITIVE_QUERY_KEYS else v) for k, v in pairs]
+        )
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, ""))
+
+
+def _redact_secrets(text: str) -> str:
+    out = _URL_IN_TEXT_RE.sub(lambda m: _redact_url(m.group(0)), text)
+    return _SECRET_TOKEN_RE.sub(lambda m: f"{m.group(1)}***" if m.group(1) else "hf_***", out)
+
+
+def _validate_http_url(url: str, *, allow_query: bool = True, label: str = "HTTP(S) URL") -> str:
+    if not isinstance(url, str):
+        raise ValueError(f"Invalid {label}: expected a string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(f"Invalid {label}: control characters are not allowed")
+    cleaned = url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Invalid {label}: {_redact_url(cleaned)!r}")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError(f"Invalid {label}: embedded credentials are not allowed")
+    if "\\" in parsed.netloc:
+        raise ValueError(f"Invalid {label}: backslash is not allowed in host authority")
+    if parsed.fragment or (not allow_query and parsed.query):
+        raise ValueError(f"Invalid {label}: query strings and fragments are not allowed")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in {label}: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port {port} in {label}: must be in 1..=65535")
+    return cleaned
+
+
+def _origin_tuple(url: str) -> Tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return (scheme, (parsed.hostname or "").lower(), port)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that permits only validated http(s) targets and strips auth cross-origin."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        try:
+            safe_url = _validate_http_url(newurl, allow_query=True, label="redirect URL")
+        except ValueError:
+            fp.close()
+            raise
+        redirected = super().redirect_request(req, fp, code, msg, headers, safe_url)
+        if redirected is not None and _origin_tuple(req.full_url) != _origin_tuple(safe_url):
+            for hdr_name in list(redirected.headers.keys()):
+                if hdr_name.lower() in {"authorization", "cookie", "x-tng-api-key", "x-api-key"}:
+                    del redirected.headers[hdr_name]
+        return redirected
 
 REQUIRED_CORS_EXPOSE_HEADERS: Tuple[str, ...] = (
     "x-cgs-cache",
@@ -150,7 +260,7 @@ class _ViteAssetParser(html.parser.HTMLParser):
 def _normalize_vite_asset_ref(ref: str) -> Optional[str]:
     """Resolve relative/absolute asset references to a canonical /assets/... path."""
     cleaned = ref.strip()
-    if not cleaned:
+    if not cleaned or "\\" in cleaned or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
         return None
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme or parsed.netloc:
@@ -172,11 +282,7 @@ def extract_vite_assets(html_text: str) -> List[str]:
 
 def normalize_base_url(url: str) -> str:
     """Validate and normalize a base HTTP(S) URL."""
-    cleaned = url.strip()
-    parsed = urllib.parse.urlsplit(cleaned)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-        raise ValueError(f"Invalid HTTP(S) base URL: {url!r}")
-    return cleaned.rstrip("/")
+    return _validate_http_url(url, allow_query=False, label="HTTP(S) base URL").rstrip("/")
 
 
 def parse_header_tokens(header_value: str) -> Set[str]:
@@ -264,13 +370,19 @@ def check_cors_expose_headers(
 def decompress_if_gzip(
     raw_body: bytes,
     content_encoding: str,
+    *,
+    max_bytes: int = MAX_DECOMPRESSED_BYTES,
 ) -> Tuple[bytes, bool, Optional[str]]:
-    """Decompress gzip body when Content-Encoding advertises gzip."""
+    """Decompress gzip body when Content-Encoding advertises gzip (bounded against bombs)."""
     encodings = parse_header_tokens(content_encoding)
     if "gzip" not in encodings:
         return raw_body, False, None
     try:
-        return gzip.decompress(raw_body), True, None
+        with gzip.GzipFile(fileobj=io.BytesIO(raw_body)) as gz:
+            data = gz.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            return raw_body, True, f"gzip decompression exceeded {max_bytes} byte safety limit"
+        return data, True, None
     except (OSError, EOFError, zlib.error) as exc:
         return raw_body, True, f"gzip decompression failed: {exc}"
 
@@ -300,24 +412,36 @@ def http_get(
     max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> HttpResponse:
     """Perform a raw HTTP GET request without transparent gzip decoding."""
-    url = f"{base_url.rstrip('/')}{path}"
-    req_headers = dict(headers or {})
+    safe_base = normalize_base_url(base_url)
+    _validate_no_ctl(path, "request path")
+    if not path.startswith("/") or path.startswith("//") or "\\" in path:
+        raise ValueError(f"Invalid request path: {path!r}")
+    timeout_s = _validate_timeout(timeout)
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+    url = f"{safe_base}{path}"
+    safe_url = _redact_url(url)
+    req_headers: Dict[str, str] = {}
+    if headers:
+        for hk, hv in headers.items():
+            req_headers[_validate_no_ctl(hk, "header name")] = _validate_no_ctl(hv, "header value")
     request = urllib.request.Request(url, headers=req_headers, method="GET")
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
+    redirect_handler = _SafeRedirectHandler()
     opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        urllib.request.build_opener(urllib.request.ProxyHandler({}), redirect_handler)
         if host in {"127.0.0.1", "localhost", "::1"}
-        else urllib.request.build_opener()
+        else urllib.request.build_opener(redirect_handler)
     )
     t0 = time.perf_counter()
     try:
-        with opener.open(request, timeout=timeout) as resp:
+        with opener.open(request, timeout=timeout_s) as resp:
             raw_body = resp.read(max_bytes + 1)
             elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
             resp_headers = _extract_lowercased_headers(resp.headers)
             if len(raw_body) > max_bytes:
                 return HttpResponse(
-                    url=url,
+                    url=safe_url,
                     status=resp.status,
                     headers=resp_headers,
                     raw_body=raw_body[:max_bytes],
@@ -325,7 +449,7 @@ def http_get(
                     error=f"Response exceeded {max_bytes} byte safety limit",
                 )
             return HttpResponse(
-                url=url,
+                url=safe_url,
                 status=resp.status,
                 headers=resp_headers,
                 raw_body=raw_body,
@@ -337,39 +461,42 @@ def http_get(
             body = exc.read(max_bytes)
         except (OSError, http.client.HTTPException):
             body = b""
+        finally:
+            exc.close()
         return HttpResponse(
-            url=url,
+            url=safe_url,
             status=exc.code,
             headers=_extract_lowercased_headers(exc.headers),
             raw_body=body,
             elapsed_ms=elapsed_ms,
-            error=f"HTTP {exc.code}: {exc.reason}",
+            error=_redact_secrets(f"HTTP {exc.code}: {exc.reason}"),
         )
     except http.client.IncompleteRead as exc:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         partial = (exc.partial or b"")[:max_bytes]
         return HttpResponse(
-            url=url,
+            url=safe_url,
             status=None,
             headers={},
             raw_body=partial,
             elapsed_ms=elapsed_ms,
-            error=f"Incomplete HTTP response: {exc}",
+            error=_redact_secrets(f"Incomplete HTTP response: {exc}"),
         )
     except (
         urllib.error.URLError,
         http.client.HTTPException,
         TimeoutError,
         OSError,
+        ValueError,
     ) as exc:
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return HttpResponse(
-            url=url,
+            url=safe_url,
             status=None,
             headers={},
             raw_body=b"",
             elapsed_ms=elapsed_ms,
-            error=str(exc),
+            error=_redact_secrets(str(exc)),
         )
 
 
@@ -563,9 +690,12 @@ def verify_json_api_endpoint(
 
     json_type: Optional[str] = None
     try:
-        parsed = json.loads(decoded_body.decode("utf-8"))
+        parsed = json.loads(
+            decoded_body.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
         json_type = type(parsed).__name__
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         errors.append(f"Invalid JSON payload: {exc}")
 
     cors_ok, missing_cors = check_cors_expose_headers(expose_headers)
@@ -701,11 +831,15 @@ def run_verification(
 ) -> VerificationReport:
     """Run all HTTP transport & caching contract checks against ``base_url``."""
     normalized_url = normalize_base_url(base_url)
+    timeout_s = _validate_timeout(timeout)
+    _validate_no_ctl(origin, "origin")
+    if isinstance(min_max_age, bool) or not isinstance(min_max_age, int) or min_max_age < 0:
+        raise ValueError(f"min_max_age must be a non-negative integer, got {min_max_age!r}")
     checks: List[CheckResult] = []
 
     index_check, assets = verify_index_html(
         normalized_url,
-        timeout=timeout,
+        timeout=timeout_s,
         origin=origin,
     )
     checks.append(index_check)
@@ -715,7 +849,7 @@ def run_verification(
             verify_vite_asset(
                 normalized_url,
                 asset_path,
-                timeout=timeout,
+                timeout=timeout_s,
                 origin=origin,
                 min_max_age=min_max_age,
             )
@@ -726,7 +860,7 @@ def run_verification(
             verify_json_api_endpoint(
                 normalized_url,
                 endpoint,
-                timeout=timeout,
+                timeout=timeout_s,
                 origin=origin,
             )
         )
@@ -734,7 +868,7 @@ def run_verification(
     checks.append(
         verify_backends_status_cache_lifecycle(
             normalized_url,
-            timeout=timeout,
+            timeout=timeout_s,
             origin=origin,
         )
     )
@@ -826,34 +960,38 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    if args.timeout <= 0:
-        print("Error: --timeout must be positive.", file=sys.stderr)
-        return 2
-    if args.min_max_age < 0:
-        print("Error: --min-max-age must be non-negative.", file=sys.stderr)
-        return 2
     try:
+        timeout = _validate_timeout(args.timeout)
+        _validate_no_ctl(args.origin, "--origin")
+        if args.min_max_age < 0:
+            raise ValueError("--min-max-age must be non-negative.")
         base_url = normalize_base_url(args.url)
+        if args.output is not None and args.output.is_symlink():
+            raise ValueError(f"Refusing to write report through symlink: {args.output}")
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        print(f"Error: {_redact_secrets(str(exc))}", file=sys.stderr)
         return 2
 
     report = run_verification(
         base_url,
-        timeout=args.timeout,
+        timeout=timeout,
         origin=args.origin,
         min_max_age=args.min_max_age,
     )
+    report_json = json.dumps(report.to_dict(), indent=2, allow_nan=False)
 
     if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(
-            json.dumps(report.to_dict(), indent=2) + "\n",
-            encoding="utf-8",
-        )
+        try:
+            if args.output.is_symlink():
+                raise ValueError(f"Refusing to write report through symlink: {args.output}")
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(report_json + "\n", encoding="utf-8")
+        except (OSError, ValueError) as exc:
+            print(f"Error writing report: {_redact_secrets(str(exc))}", file=sys.stderr)
+            return 2
 
     if args.json:
-        print(json.dumps(report.to_dict(), indent=2))
+        print(report_json)
     else:
         print(format_report_text(report))
 
