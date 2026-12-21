@@ -231,6 +231,7 @@ export class ScaleRail {
   private lastSuitesKey = '';
   private lastMassScale: ScaleId | null = null;
   private lastScale: ScaleId | null = null;
+  private lastExpandedScale: ScaleId | null = null;
   private lastSavedMode: boolean | null = null;
   private lastSavedCount: number | null = null;
   private lastActiveCardKey = '';
@@ -265,11 +266,12 @@ export class ScaleRail {
   private destroyed = false;
   private sections: RailSections | null = null;
   private readonly onWindowStorage = (ev: StorageEvent): void => {
-    if (ev.key === FAVORITES_STORAGE_KEY) {
+    if (ev.key === FAVORITES_STORAGE_KEY || ev.key === null) {
       this.favorites = readSavedFavorites();
       this.favoritesVersion += 1;
       this.sync(store.get());
-    } else if (ev.key === SHORTCUTS_STORAGE_KEY) {
+    }
+    if (ev.key === SHORTCUTS_STORAGE_KEY || ev.key === null) {
       shortcutsStore.reloadFromStorage();
     }
   };
@@ -556,7 +558,7 @@ export class ScaleRail {
             </div>
 
             <div class="rail-objects-header">
-              <span class="rail-object-count" data-slot="object-count"></span>
+              <span class="rail-object-count" data-slot="object-count" aria-live="polite" aria-atomic="true"></span>
               <div class="rail-header-actions">
                 <button
                   type="button"
@@ -861,8 +863,13 @@ export class ScaleRail {
     });
 
     this.resetShortcutsBtn.addEventListener('click', () => {
+      const hadFocus =
+        typeof document !== 'undefined' && document.activeElement === this.resetShortcutsBtn;
       uisfx.play('click');
       shortcutsStore.resetDefaults();
+      if (hadFocus && this.resetShortcutsBtn.disabled) {
+        this.shortcutsSearchInput.focus({ preventScroll: true });
+      }
     });
 
     this.shortcutsSearchInput.addEventListener('input', () => {
@@ -1239,9 +1246,27 @@ export class ScaleRail {
     replaceChildrenKeepingFocus(this.activeCardEl, frag, 'data-action');
   }
 
+  /** Deduplicated union of local HDF5 snapshots and loaded catalog objects (local wins on ID match). */
+  private collectRailObjects(state: StudioState): CosmicObject[] {
+    if (state.nativeSnapshots.length === 0) return CATALOG_OBJECTS;
+    const seen = new Set<string>();
+    const out: CosmicObject[] = [];
+    for (const obj of state.nativeSnapshots) {
+      if (seen.has(obj.id)) continue;
+      seen.add(obj.id);
+      out.push(obj);
+    }
+    for (const obj of CATALOG_OBJECTS) {
+      if (seen.has(obj.id)) continue;
+      seen.add(obj.id);
+      out.push(obj);
+    }
+    return out;
+  }
+
   /** Saved-toggle rule for controls synced outside the list view (the activity rail shows when collapsed). */
   private savedToggleRule(state: StudioState): ControlRule {
-    const savedCount = [...state.nativeSnapshots, ...CATALOG_OBJECTS].filter((o) => this.favorites.has(o.id)).length;
+    const savedCount = this.collectRailObjects(state).filter((o) => this.favorites.has(o.id)).length;
     return pickerControlRules({
       scale: state.activeScale,
       isSavedMode: isFavoritesFilter(state.suiteFilter),
@@ -1254,28 +1279,50 @@ export class ScaleRail {
     this.el.classList.toggle('collapsed', state.railCollapsed);
     this.syncThemeButton(state.theme);
     this.syncActivityHighlight(workspaceRouter.getActive(), state);
+
+    const isSavedMode = isFavoritesFilter(state.suiteFilter);
+    const scaleChanged = this.lastScale !== null && this.lastScale !== state.activeScale;
+    if (scaleChanged && !isSavedMode && this.searchDebounceTimer !== null) {
+      this.clearSearchDebounce();
+    }
     if (this.searchDebounceTimer === null && this.searchInput.value !== state.searchQuery) {
       this.searchInput.value = state.searchQuery;
     }
 
-    const isSavedMode = isFavoritesFilter(state.suiteFilter);
     // Reset mass band when switching scale or toggling Saved mode
     if (
-      (this.lastScale !== null && this.lastScale !== state.activeScale) ||
+      scaleChanged ||
       (this.lastSavedMode !== null && this.lastSavedMode !== isSavedMode)
     ) {
       this.massBand = 'ALL';
     }
+    this.lastScale = state.activeScale;
     this.lastSavedMode = isSavedMode;
 
+    const allObjects = this.collectRailObjects(state);
+    const nativeSig = JSON.stringify(
+      state.nativeSnapshots.map((s) => [
+        s.id,
+        s.scale,
+        s.suite,
+        s.name,
+        s.redshift,
+        s.massLabel,
+        s.mstar ?? null,
+        s.m200c ?? null,
+        s.reader ?? null,
+        s.hdf5Path ?? null,
+      ]),
+    );
+
     // 4-column scale switcher: counts come from the loaded catalog plus Local HDF5 snapshots
-    const scalesKey = `${state.activeScale}|${state.railCollapsed}|${isFullCatalogLoaded()}|${CATALOG_OBJECTS.length}|${state.nativeSnapshots.map((s) => s.scale).join(',')}`;
+    const scalesKey = `${state.activeScale}|${state.railCollapsed}|${isFullCatalogLoaded()}|${CATALOG_OBJECTS.length}|${nativeSig}`;
     if (scalesKey !== this.lastScalesKey) {
       this.lastScalesKey = scalesKey;
       const scalesFrag = document.createDocumentFragment();
       for (const scaleId of SCALE_ORDER) {
         const meta = SCALES[scaleId];
-        const scaleCount = [...state.nativeSnapshots, ...CATALOG_OBJECTS].filter((o) => o.scale === scaleId).length;
+        const scaleCount = allObjects.filter((o) => o.scale === scaleId).length;
         const isActive = state.activeScale === scaleId;
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -1311,13 +1358,12 @@ export class ScaleRail {
 
     if (state.railCollapsed) return;
 
-    const allObjects = [...state.nativeSnapshots, ...CATALOG_OBJECTS];
     const allForScale = allObjects.filter((obj) => obj.scale === state.activeScale);
 
     const suiteKeys = collectSuiteKeys(allForScale);
 
     const viewKey = `${state.activeScale}|${state.suiteFilter}|${this.massBand}|${state.searchQuery}|${state.sortBy}`;
-    const listKey = `${viewKey}|${state.nativeSnapshots.length}|${state.activeObject.id}|fav:${this.favoritesVersion}|browse:${this.browseExpanded}`;
+    const listKey = `${viewKey}|${isFullCatalogLoaded()}|${CATALOG_OBJECTS.length}|${nativeSig}|${state.activeObject.id}|fav:${this.favoritesVersion}|browse:${this.browseExpanded}`;
     if (listKey === this.lastListKey) return;
     const preserveScroll = viewKey === this.lastViewKey;
     const prevScrollTop = preserveScroll ? this.objectListEl.scrollTop : 0;
@@ -1390,8 +1436,13 @@ export class ScaleRail {
       ? `Order catalog objects. ${sortDisabled.join('. ')}.`
       : 'Order catalog objects by default curated sequence, mass, redshift, or name.';
 
-    // Sync native Suite <select> without clobbering options unnecessarily
-    const suitesKey = `${state.activeScale}|${suiteKeys.join(',')}`;
+    // Sync native Suite <select> without clobbering options unnecessarily.
+    // Surface non-canonical or stale active suiteFilter explicitly so the select never lies "All Suites".
+    const extraSuite =
+      !isSavedMode && state.suiteFilter !== 'ALL' && !suiteKeys.includes(state.suiteFilter)
+        ? state.suiteFilter
+        : null;
+    const suitesKey = `${state.activeScale}|${suiteKeys.join(',')}|${extraSuite ?? ''}`;
     if (suitesKey !== this.lastSuitesKey) {
       this.lastSuitesKey = suitesKey;
       const optionsFrag = document.createDocumentFragment();
@@ -1399,20 +1450,31 @@ export class ScaleRail {
       allOpt.value = 'ALL';
       allOpt.textContent = 'All Suites';
       optionsFrag.appendChild(allOpt);
+      const usedLabels = new Set<string>();
       for (const s of suiteKeys) {
+        const label = shortSuiteLabel(s);
+        usedLabels.add(label);
         const opt = document.createElement('option');
         opt.value = s;
-        opt.textContent = shortSuiteLabel(s);
+        opt.textContent = label;
+        optionsFrag.appendChild(opt);
+      }
+      if (extraSuite !== null) {
+        const candidate = shortSuiteLabel(extraSuite);
+        const opt = document.createElement('option');
+        opt.value = extraSuite;
+        opt.textContent = usedLabels.has(candidate)
+          ? extraSuite.length > 18
+            ? `${extraSuite.slice(0, 17)}…`
+            : extraSuite
+          : candidate;
         optionsFrag.appendChild(opt);
       }
       this.suiteSelect.innerHTML = '';
       this.suiteSelect.appendChild(optionsFrag);
     }
 
-    const selectTargetValue =
-      isSavedMode || (state.suiteFilter !== 'ALL' && !suiteKeys.includes(state.suiteFilter))
-        ? 'ALL'
-        : state.suiteFilter;
+    const selectTargetValue = isSavedMode ? 'ALL' : state.suiteFilter;
     if (this.suiteSelect.value !== selectTargetValue) {
       this.suiteSelect.value = selectTargetValue;
     }
@@ -1459,7 +1521,12 @@ export class ScaleRail {
     }
 
     if (isSavedMode) {
-      this.objectCountEl.textContent = q ? `${filtered.length} of ${savedCount} saved` : `${savedCount} saved`;
+      this.objectCountEl.textContent =
+        savedCount === 0
+          ? '0 saved'
+          : q
+            ? `${filtered.length} of ${savedCount} saved`
+            : `${savedCount} saved`;
     } else if (!isFullCatalogLoaded()) {
       this.objectCountEl.textContent = 'Loading catalog';
     } else if (filtered.length === allForScale.length) {
@@ -1470,7 +1537,7 @@ export class ScaleRail {
 
     // Populate compact <select> object picker with ALL matching objects
     const activeInFiltered = filtered.some((o) => o.id === state.activeObject.id);
-    const objectSelectKey = `${isSavedMode}|${activeInFiltered}|${filtered.length === 0 ? savedCount : filtered.map((o) => o.id).join(',')}`;
+    const objectSelectKey = `${isSavedMode}|${nativeSig}|${activeInFiltered}|${filtered.length === 0 ? savedCount : filtered.map((o) => o.id).join(',')}`;
     if (objectSelectKey !== this.lastObjectSelectKey) {
       this.lastObjectSelectKey = objectSelectKey;
       const pickerFrag = document.createDocumentFragment();
@@ -1506,7 +1573,14 @@ export class ScaleRail {
         this.objectSelect.value = targetVal;
       }
     }
+    const objectSelectWasFocused =
+      filtered.length === 0 &&
+      typeof document !== 'undefined' &&
+      document.activeElement === this.objectSelect;
     this.objectSelect.disabled = filtered.length === 0;
+    if (objectSelectWasFocused) {
+      this.searchInput.focus({ preventScroll: true });
+    }
 
     // Render crisp Active Object summary card
     this.renderActiveObjectCard(state.activeObject);
@@ -1520,7 +1594,15 @@ export class ScaleRail {
       const hadFocusInList = this.objectListEl.contains(document.activeElement);
       const activeFilteredIdx = filtered.findIndex((o) => o.id === state.activeObject.id);
       const rovingIdx = activeFilteredIdx >= 0 ? activeFilteredIdx : 0;
-      const browseListKey = `${isSavedMode}|fav:${this.favoritesVersion}|empty:${filtered.length === 0 ? `${q.length > 0}` : filtered.map((o) => o.id).join(',')}`;
+      const emptyStateKey =
+        filtered.length === 0
+          ? isSavedMode && savedCount === 0
+            ? 'nosaved'
+            : q.length > 0
+              ? 'nomatch'
+              : 'empty'
+          : '';
+      const browseListKey = `${isSavedMode}|${nativeSig}|fav:${this.favoritesVersion}|${emptyStateKey ? `empty:${emptyStateKey}` : `ids:${filtered.map((o) => o.id).join(',')}`}`;
 
       if (browseListKey === this.lastBrowseListKey && filtered.length > 0 && this.vl) {
         const vl = this.vl;
@@ -1541,10 +1623,13 @@ export class ScaleRail {
         if (filtered.length === 0) {
           const empty = document.createElement('div');
           empty.className = 'rail-empty-state';
+          empty.setAttribute('role', 'presentation');
           empty.textContent = isSavedMode
-            ? q
-              ? 'No saved objects match this search.'
-              : 'No saved objects yet. Click the star icon to pin favorite halos, clusters, or volumes.'
+            ? savedCount === 0
+              ? 'No saved objects yet. Click the star icon to pin favorite halos, clusters, or volumes.'
+              : q
+                ? 'No saved objects match this search.'
+                : 'No matching objects.'
             : 'No matching objects.';
           frag.appendChild(empty);
         } else {
@@ -1599,13 +1684,13 @@ export class ScaleRail {
         else if (filtered.length > 0) this.focusRow(rovingIdx);
         else if (hadFocusInList) this.browseToggleBtn.focus({ preventScroll: true });
       }
-      if (this.lastScale !== null && this.lastScale !== state.activeScale) {
+      if (this.lastExpandedScale !== null && this.lastExpandedScale !== state.activeScale) {
         this.objectListEl.classList.remove('scale-enter');
         void this.objectListEl.offsetWidth;
         this.objectListEl.classList.add('scale-enter');
       }
+      this.lastExpandedScale = state.activeScale;
     }
-    this.lastScale = state.activeScale;
   }
 
   /** One Browse row. Rows are built on demand by renderWindow, so a keyboard move may target a row that does not exist yet. */
@@ -1672,6 +1757,7 @@ export class ScaleRail {
     });
     item.addEventListener('keydown', (e) => {
       if (e.target !== item) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'f' || e.key === 'F') {
         e.preventDefault();
         e.stopPropagation();
@@ -1785,19 +1871,20 @@ export class ScaleRail {
   }
 
   private selectScale(scaleId: ScaleId): void {
-    this.clearSearchDebounce();
     const current = store.get();
     if (current.activeScale === scaleId) {
       if (isFavoritesFilter(current.suiteFilter)) {
+        this.clearSearchDebounce();
         this.massBand = 'ALL';
         store.patch({ suiteFilter: 'ALL', searchQuery: '', sortBy: 'default' });
       }
       return;
     }
+    this.clearSearchDebounce();
     uisfx.play('scale');
     void ensureFullCatalogLoaded();
     this.massBand = 'ALL';
-    const first = [...current.nativeSnapshots, ...CATALOG_OBJECTS].find((o) => o.scale === scaleId);
+    const first = this.collectRailObjects(current).find((o) => o.scale === scaleId);
     // An explicit scale switch leaves Saved and clears the search/sort (selectObject keeps Saved otherwise).
     store.patch({ suiteFilter: 'ALL', searchQuery: '', sortBy: 'default' });
     if (first) {
