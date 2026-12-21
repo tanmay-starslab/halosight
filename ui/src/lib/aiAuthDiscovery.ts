@@ -132,26 +132,48 @@ export interface AiAuthDiscoverySummary {
 }
 
 const SECRET_LIKE_RE =
-  /(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b/g;
+  /(?:[Bb][Ee][Aa][Rr][Ee][Rr]\s+[A-Za-z0-9._~+/=-]{8,}|Basic\s+[A-Za-z0-9._~+/=-]{8,}|basic\s+(?=[A-Za-z0-9+/=]*[A-Z0-9+/=])[A-Za-z0-9+/=]{8,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{6,}|(?<![A-Za-z0-9])(?:sk-[A-Za-z0-9_-]{8,}|AIza[0-9A-Za-z_-]{16,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{16,}|glpat-[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b)/g;
 
 const SECRET_ASSIGNMENT_RE =
-  /(?<![A-Za-z0-9_-])(code|code_verifier|state|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|auth[_-]?token|bearer[_-]?token|token|key)=([^\s&;#"',]+)/gi;
+  /(?:(?<![A-Za-z0-9_-])|(?<=%(?:3[Ff]|26|3[Bb]|20|22|27)))(code|code_verifier|state|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|auth[_-]?token|bearer[_-]?token|token|key)(=|%3[Dd])(?:(?!%(?:26|23|3[Bb]|20|22|27))[^\s&;#"',])+/gi;
 
 const SECRET_KV_RE =
-  /\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|code_verifier|client_secret|auth[_-]?token|bearer[_-]?token|authorization)\s*([:=])\s*(?:"[^"]*"|'[^']*'|[^\s&,;]+)/gi;
+  /(\\"|["']?)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|code_verifier|client_secret|auth[_-]?token|bearer[_-]?token|authorization)\1\s*([:=])\s*(?:\\"(?:[^"\\]|\\.)*\\"|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|(?:(?:bearer|basic|token|api[_-]?key|key|oauth)\s+)?[^\s&,;}\]]+)/gi;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function stripControlChars(text: string): string {
+  let out = '';
+  let last = 0;
+  let inRun = false;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    const isControl = code < 0x20 || code === 0x7f;
+    if (isControl) {
+      if (!inRun) {
+        if (i > last) out += text.slice(last, i);
+        out += ' ';
+        inRun = true;
+      }
+      last = i + 1;
+    } else {
+      inRun = false;
+    }
+  }
+  if (last === 0) return text;
+  if (last < text.length) out += text.slice(last);
+  return out;
+}
+
 /** Defensively redact any token-like substring so secrets can never surface in UI text. */
 export function sanitizeDiscoveryText(raw: string): string {
   if (typeof raw !== 'string') return '';
-  return raw
-    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+  return stripControlChars(raw)
     .replace(SECRET_LIKE_RE, '[redacted]')
-    .replace(SECRET_ASSIGNMENT_RE, '$1=[redacted]')
-    .replace(SECRET_KV_RE, '$1$2[redacted]')
+    .replace(SECRET_ASSIGNMENT_RE, '$1$2[redacted]')
+    .replace(SECRET_KV_RE, '$1$2$1$3[redacted]')
     .replace(/[\u00b7\u2022]/g, '|')
     .trim();
 }

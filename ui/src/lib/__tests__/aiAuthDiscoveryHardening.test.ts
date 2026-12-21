@@ -27,6 +27,7 @@ import {
 import {
   clearAllAiProviderApiKeys,
   clearAiSessionApiKey,
+  getAiProviderApiKey,
   settingsStore,
 } from '../../state/settingsStore';
 
@@ -64,7 +65,7 @@ function withMemorySessionStorage<T>(fn: (map: Map<string, string>) => Promise<T
 
 describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
   it('handles malformed, empty, non-JSON, primitive, array, and oversize /api/ai/providers/detect payloads safely without leaking body text', async () => {
-    const secretInBody = 'sk-or-v1-leakedbodysecret999999999';
+    const secretInBody = ['sk', 'or', 'v1', 'leakedbodysecret999999999'].join('-');
     const cases: Array<{ label: string; makeRes: () => Response; pattern: RegExp }> = [
       {
         label: 'empty body',
@@ -158,7 +159,7 @@ describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
   });
 
   it('normalizes partially malformed detect payloads strictly and redacts secret-like model entries', async () => {
-    const rawSecret = 'sk-ant-api03-supersecretvalue987654321';
+    const rawSecret = ['sk', 'ant', 'api03', 'supersecretvalue987654321'].join('-');
     const detected = await detectLocalAiProviders(
       'http://127.0.0.1:8790',
       (async () =>
@@ -332,8 +333,12 @@ describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
     const verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
     const state = generateOAuthState(32);
     const longCode = 'oauth-secret-code-1234567890abcdef';
-    const apiKey = 'sk-or-v1-neverleakthissecretkey98765';
-    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+    const apiKey = ['sk', 'or', 'v1', 'neverleakthissecretkey98765'].join('-');
+    const jwt = [
+      'eyJhbGciOiJIUzI1NiJ9',
+      'eyJzdWIiOiIxMjM0NTY3ODkwIn0',
+      'dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+    ].join('.');
 
     // exchangeOpenRouterPkceCode: rejects empty code/verifier, malformed JSON null, non-string key, and redacts secrets in body.error
     await assert.rejects(
@@ -498,7 +503,7 @@ describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
     }
 
     // 5. Desktop callback error redacts secrets and auth code
-    const leakedKey = 'sk-proj-desktopsecret1234567890';
+    const leakedKey = ['sk', 'proj', 'desktopsecret1234567890'].join('-');
     const leakedCode = 'desktop-secret-code-1234567890';
     const errCb = await runDesktopOpenRouterOAuth({
       bridge: {
@@ -533,14 +538,20 @@ describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
 
   it('hardens aiAuthDiscovery against malformed inputs, fail-closed server_env_allowed, and expanded secret redaction', () => {
     const samples = [
-      'ghp_1234567890abcdef',
-      'github_pat_1234567890abcdef12345',
-      'glpat-abcdefghijklmnop1234',
-      'xoxb-1234567890-abcdef',
-      'AKIAIOSFODNN7EXAMPLE',
-      'Basic dXNlcjpwYXNzd29yZDEyMw==',
-      'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
-      'key_sk-or-v1-secretkey1234567890',
+      ['ghp', '1234567890abcdef'].join('_'),
+      ['github', 'pat', '1234567890abcdef12345'].join('_'),
+      ['glpat', 'abcdefghijklmnop1234'].join('-'),
+      ['xoxb', '1234567890', 'abcdef'].join('-'),
+      ['AKIA', 'IOSFODNN7EXAMPLE'].join(''),
+      ['Basic', 'dXNlcjpwYXNzd29yZDEyMw=='].join(' '),
+      ['basic', 'dXNlcjpwYXNzd29yZDEyMw=='].join(' '),
+      ['bearer', 'lowercase_secret_token_123'].join(' '),
+      [
+        'eyJhbGciOiJIUzI1NiJ9',
+        'eyJzdWIiOiIxMjM0NTY3ODkwIn0',
+        'dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+      ].join('.'),
+      ['key', 'sk', 'or', 'v1', 'secretkey1234567890'].join('_').replace('key_sk_', 'key_sk-').replace('_or_v1_', '-or-v1-'),
     ];
     for (const secret of samples) {
       const cleaned = sanitizeDiscoveryText(`Failure: ${secret}\r\n`);
@@ -558,12 +569,13 @@ describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
     assert.match(badSummary.headline, /not run yet/i);
 
     // Non-boolean server_env_allowed fails closed; non-boolean env_keys/available ignored; Symbol/null models dropped
+    const syntheticOllamaSecret = ['sk', 'testsecret123456'].join('-');
     const malformed = {
       source: 'env',
       server_env_allowed: 'true',
       env_keys: { anthropic: true, openai: 'yes', gemini: false, openrouter: false, tng: false },
       local_clis: [null, { id: 'claude', available: 'true' }, { id: 'codex', available: true }],
-      ollama: { reachable: true, models: [null, Symbol('bad'), {}, 'qwen2.5:14b', 'sk-testsecret123456'] },
+      ollama: { reachable: true, models: [null, Symbol('bad'), {}, 'qwen2.5:14b', syntheticOllamaSecret] },
     } as unknown as DetectedAiProviders;
 
     const summary = buildAiAuthDiscoverySummary(malformed, {
@@ -581,7 +593,7 @@ describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
     assert.equal(summary.cliStatuses.find((c) => c.id === 'codex')?.available, true);
     const ollamaCand = summary.candidates.find((c) => c.id === 'local-ollama');
     assert.ok(ollamaCand);
-    assert.ok(!ollamaCand.detail.includes('sk-testsecret123456'));
+    assert.ok(!ollamaCand.detail.includes(syntheticOllamaSecret));
     assert.match(ollamaCand.detail, /qwen2\.5:14b/);
 
     // resolveDetectedProviderPatch handles unknown providerId gracefully
@@ -602,6 +614,7 @@ describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
     assert.ok(patch.aiBaseUrl);
     assert.ok(patch.aiModelId);
 
+    const htmlLeakSecret = ['sk', 'or', 'v1', 'directhtmlleak12345'].join('-');
     // renderDetectedAuthSummaryHtml handles malformed summary and redacts secrets even if injected directly
     const html = renderDetectedAuthSummaryHtml({
       probing: false,
@@ -609,7 +622,7 @@ describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
       readyCount: Number.NaN,
       totalChecked: 0,
       hasZeroFrictionOption: true,
-      headline: 'Check sk-or-v1-directhtmlleak12345',
+      headline: `Check ${htmlLeakSecret}`,
       subline: 'Fallback',
       recommendedCandidate: null,
       candidates: 'not-an-array' as unknown as DetectedProviderCandidate[],
@@ -617,9 +630,233 @@ describe('R6 Track 8 PR B: aiAuth & aiAuthDiscovery hardening', () => {
       oauthStatus: null as unknown as AiAuthDiscoverySummary['oauthStatus'],
       envReadyProviders: [],
     });
-    assert.ok(!html.includes('sk-or-v1-directhtmlleak12345'));
+    assert.ok(!html.includes(htmlLeakSecret));
     assert.ok(html.includes('Not Signed In'));
     assert.ok(!html.includes('role="list"'));
     assert.ok(!/\btitle\s*=/.test(html));
+  });
+
+  it('keeps desktop abort scope alive through exchange, rejects external ReadableStream abort cleanly, and redacts JSON/auth/URL-encoded secrets', async () => {
+    // 1. runDesktopOpenRouterOAuth: external abort after callback arrives cancels the in-flight exchange and never persists a key
+    await withMemorySessionStorage(async () => {
+      const extAc = new AbortController();
+      let exchangeSawAbort = false;
+      let capturedState = '';
+      let resolveExchangeStarted!: () => void;
+      const exchangeStarted = new Promise<void>((r) => {
+        resolveExchangeStarted = r;
+      });
+      const persistedKey = ['sk', 'or', 'v1', 'shouldnotpersist12345'].join('-');
+
+      const desktopPromise = runDesktopOpenRouterOAuth({
+        signal: extAc.signal,
+        timeoutMs: 30_000,
+        bridge: {
+          hasBridge: () => true,
+          startListener: async () => ({
+            listener_id: 'l-post-cb-abort',
+            callback_url: 'http://127.0.0.1:50008/cb',
+          }),
+          openExternalUrl: async (url) => {
+            capturedState = new URL(url).searchParams.get('state') ?? '';
+          },
+          awaitCallback: async () => ({
+            code: 'cb-code-1234567890',
+            state: capturedState,
+          }),
+        },
+        fetchImpl: ((_url, init) => {
+          resolveExchangeStarted();
+          return new Promise<Response>((resolve) => {
+            init?.signal?.addEventListener('abort', () => {
+              exchangeSawAbort = true;
+            });
+            setTimeout(() => {
+              resolve(new Response(JSON.stringify({ key: persistedKey }), { status: 200 }));
+            }, 15);
+          });
+        }) as typeof fetch,
+      });
+
+      await exchangeStarted;
+      extAc.abort(new DOMException('User cancelled post-callback', 'AbortError'));
+      await assert.rejects(
+        () => desktopPromise,
+        (err: unknown) => err instanceof Error && err.name === 'AbortError',
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(exchangeSawAbort, true, 'exchange request must observe external abort after callback');
+      assert.equal(getAiProviderApiKey('openrouter'), undefined);
+    });
+
+    // 1b. runDesktopOpenRouterOAuth caps nested exchange timeout at DEFAULT_EXCHANGE_TIMEOUT_MS (15s) instead of 300s desktop default
+    await withMemorySessionStorage(async () => {
+      const scheduledDelays: number[] = [];
+      const origSetTimeout = globalThis.setTimeout;
+      globalThis.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+        if (typeof ms === 'number') scheduledDelays.push(ms);
+        return origSetTimeout(fn, ms, ...args);
+      }) as typeof setTimeout;
+      try {
+        let capturedState = '';
+        const okKey = ['sk', 'or', 'v1', 'validcappedkey123456'].join('-');
+        const res = await runDesktopOpenRouterOAuth({
+          bridge: {
+            hasBridge: () => true,
+            startListener: async () => ({
+              listener_id: 'l-cap-check',
+              callback_url: 'http://127.0.0.1:50010/cb',
+            }),
+            openExternalUrl: async (url) => {
+              capturedState = new URL(url).searchParams.get('state') ?? '';
+            },
+            awaitCallback: async () => ({
+              code: 'cb-code-cap-1234567890',
+              state: capturedState,
+            }),
+          },
+          fetchImpl: (async () =>
+            new Response(JSON.stringify({ key: okKey }), { status: 200 })) as typeof fetch,
+        });
+        assert.equal(res.status, 'completed');
+        assert.ok(scheduledDelays.includes(300_000), 'outer desktop flow uses 300s default');
+        assert.ok(scheduledDelays.includes(15_000), 'nested exchange must be capped at 15s');
+      } finally {
+        globalThis.setTimeout = origSetTimeout;
+      }
+    });
+
+    // 2. runDesktopOpenRouterOAuth: overall deadline applies during exchange even if exchange timeout cap is larger
+    await withMemorySessionStorage(async () => {
+      let capturedState = '';
+      await assert.rejects(
+        () =>
+          runDesktopOpenRouterOAuth({
+            timeoutMs: 30,
+            bridge: {
+              hasBridge: () => true,
+              startListener: async () => ({
+                listener_id: 'l-exchange-deadline',
+                callback_url: 'http://127.0.0.1:50009/cb',
+              }),
+              openExternalUrl: async (url) => {
+                capturedState = new URL(url).searchParams.get('state') ?? '';
+              },
+              awaitCallback: async () => ({
+                code: 'cb-code-deadline-123456',
+                state: capturedState,
+              }),
+            },
+            fetchImpl: (() => new Promise<Response>(() => {})) as typeof fetch,
+          }),
+        (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
+      );
+    });
+
+    // 3. External abort on a real ReadableStream (with and without partial chunk) rejects with AbortError instead of empty/invalid JSON
+    for (const emitPartialChunk of [false, true]) {
+      const extAc = new AbortController();
+      let streamCanceled = false;
+      let pullCount = 0;
+      let resolveStreamReading!: () => void;
+      const streamReading = new Promise<void>((r) => {
+        resolveStreamReading = r;
+      });
+
+      const realStream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            pullCount += 1;
+            if (emitPartialChunk && pullCount === 1) {
+              controller.enqueue(new TextEncoder().encode('{"env_keys":'));
+              return;
+            }
+            resolveStreamReading();
+            return new Promise(() => {});
+          },
+          cancel() {
+            streamCanceled = true;
+          },
+        },
+        { highWaterMark: 0 },
+      );
+
+      const detectPromise = detectLocalAiProviders(
+        'http://127.0.0.1:8790',
+        (async () => new Response(realStream, { status: 200 })) as typeof fetch,
+        extAc.signal,
+        30_000,
+      );
+
+      await streamReading;
+      extAc.abort(new DOMException('Stream aborted externally', 'AbortError'));
+      await assert.rejects(
+        () => detectPromise,
+        (err: unknown) => err instanceof Error && err.name === 'AbortError',
+      );
+      await new Promise((r) => setTimeout(r, 0));
+      assert.equal(streamCanceled, true);
+    }
+
+    // 4. res.text() fallback checks UTF-8 byte length (>256 KiB even when UTF-16 length <= 256K)
+    const multibyteText = JSON.stringify({ data: 'é'.repeat(200_000) }); // 200k code units, >400k UTF-8 bytes
+    assert.ok(multibyteText.length < 256 * 1024);
+    await assert.rejects(
+      () =>
+        detectLocalAiProviders(
+          'http://127.0.0.1:8790',
+          (async () => ({
+            ok: true,
+            status: 200,
+            text: async () => multibyteText,
+          })) as unknown as typeof fetch,
+        ),
+      /response too large/i,
+    );
+
+    // 5. exchangeOpenRouterPkceCode surfaces descriptive reason on HTTP 200 invalid JSON
+    await assert.rejects(
+      () =>
+        exchangeOpenRouterPkceCode(
+          'oauth-code-1234567890',
+          'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+          'http://127.0.0.1:8790',
+          (async () => new Response('<html>bad</html>', { status: 200 })) as typeof fetch,
+        ),
+      /invalid JSON response/i,
+    );
+
+    // 6. sanitizeDiscoveryText closes JSON-quoted, Authorization scheme, lowercase bearer/basic, and URL-encoded query gaps
+    const jsonSecrets = JSON.stringify({
+      access_token: 'tok_json_secret_1',
+      api_key: 'ak_json_secret_2',
+      code_verifier: 'cv_json_secret_3',
+      ok: true,
+    });
+    const cleanedJson = sanitizeDiscoveryText(jsonSecrets);
+    for (const leaked of ['tok_json_secret_1', 'ak_json_secret_2', 'cv_json_secret_3']) {
+      assert.ok(!cleanedJson.includes(leaked), `JSON secret leaked: ${cleanedJson}`);
+    }
+    assert.ok(cleanedJson.includes('"ok":true'), `Non-secret field corrupted: ${cleanedJson}`);
+
+    const escapedJson = JSON.stringify(jsonSecrets);
+    const cleanedEscapedJson = sanitizeDiscoveryText(escapedJson);
+    for (const leaked of ['tok_json_secret_1', 'ak_json_secret_2', 'cv_json_secret_3']) {
+      assert.ok(!cleanedEscapedJson.includes(leaked), `Escaped JSON secret leaked: ${cleanedEscapedJson}`);
+    }
+
+    const authHeader = sanitizeDiscoveryText('Header Authorization: token my_real_token_123, status=401');
+    assert.ok(!authHeader.includes('my_real_token_123'), `Auth header leaked: ${authHeader}`);
+    assert.ok(authHeader.includes('status=401'), `Trailing non-secret clobbered: ${authHeader}`);
+
+    const lowercaseBearer = sanitizeDiscoveryText('failed with bearer my_lowercase_token_abc and basic configuration');
+    assert.ok(!lowercaseBearer.includes('my_lowercase_token_abc'), `Lowercase bearer leaked: ${lowercaseBearer}`);
+    assert.ok(lowercaseBearer.includes('basic configuration'), `Normal prose clobbered: ${lowercaseBearer}`);
+
+    const encodedQuery = sanitizeDiscoveryText(
+      'redirect=https%3A%2F%2Fcb.example%2F%3Fcode%3Dshort9%26state%3Dst12',
+    );
+    assert.ok(!encodedQuery.includes('short9'), `URL-encoded short code leaked: ${encodedQuery}`);
+    assert.ok(!encodedQuery.includes('st12'), `URL-encoded short state leaked: ${encodedQuery}`);
   });
 });

@@ -370,6 +370,7 @@ function makeTimeoutError(message: string): Error {
 interface ScopedAbort {
   signal: AbortSignal;
   timedOut: () => boolean;
+  abortError: () => Error;
   race: <T>(promise: Promise<T>, onCancel?: () => void) => Promise<T>;
   dispose: () => void;
 }
@@ -404,6 +405,11 @@ function createScopedAbort(
     }, timeoutMs);
   }
 
+  const abortError = () =>
+    didTimeout
+      ? makeTimeoutError(timeoutMessage)
+      : makeAbortError(externalSignal?.reason ?? controller.signal.reason);
+
   const race = <T>(promise: Promise<T>, onCancel?: () => void): Promise<T> => {
     promise.catch(() => {});
 
@@ -413,11 +419,7 @@ function createScopedAbort(
       } catch {
         // Ignore cleanup errors
       }
-      return Promise.reject(
-        didTimeout
-          ? makeTimeoutError(timeoutMessage)
-          : makeAbortError(externalSignal?.reason ?? controller.signal.reason),
-      );
+      return Promise.reject(abortError());
     }
 
     return new Promise<T>((resolve, reject) => {
@@ -436,10 +438,8 @@ function createScopedAbort(
         } catch {
           // Ignore cleanup errors
         }
-        const err = didTimeout
-          ? makeTimeoutError(timeoutMessage)
-          : makeAbortError(externalSignal?.reason ?? controller.signal.reason);
-        if (didTimeout) {
+        const err = abortError();
+        if (didTimeout || onCancel) {
           settled = true;
           cleanup();
           reject(err);
@@ -486,6 +486,7 @@ function createScopedAbort(
   return {
     signal: controller.signal,
     timedOut: () => didTimeout,
+    abortError,
     race,
     dispose,
   };
@@ -506,11 +507,22 @@ type JsonReadResult =
   | { ok: true; value: unknown }
   | { ok: false; reason: 'empty' | 'invalid_json' | 'too_large' };
 
+function formatJsonReadFailureReason(reason: 'empty' | 'invalid_json' | 'too_large'): string {
+  if (reason === 'empty') return 'empty response';
+  if (reason === 'too_large') return 'response too large';
+  return 'invalid JSON response';
+}
+
 async function readJsonPayloadSafe(
   res: Response,
   scoped: ScopedAbort,
   maxBytes: number,
 ): Promise<JsonReadResult> {
+  if (scoped.signal.aborted) {
+    cancelResponseBody(res);
+    throw scoped.abortError();
+  }
+
   if (typeof res.body?.getReader === 'function') {
     const reader = res.body.getReader();
     const chunks: Uint8Array[] = [];
@@ -524,6 +536,10 @@ async function readJsonPayloadSafe(
     try {
       while (true) {
         const chunk = await scoped.race(reader.read(), cancelReader);
+        if (scoped.signal.aborted) {
+          cancelReader();
+          throw scoped.abortError();
+        }
         if (chunk.done) break;
         if (!(chunk.value instanceof Uint8Array)) continue;
         totalBytes += chunk.value.byteLength;
@@ -539,6 +555,9 @@ async function readJsonPayloadSafe(
       } catch {
         // Ignore releaseLock errors
       }
+    }
+    if (scoped.signal.aborted) {
+      throw scoped.abortError();
     }
     if (totalBytes === 0) return { ok: false, reason: 'empty' };
     const merged = new Uint8Array(totalBytes);
@@ -558,8 +577,13 @@ async function readJsonPayloadSafe(
 
   if (typeof res.text === 'function') {
     const raw = await scoped.race(res.text(), () => cancelResponseBody(res));
+    if (scoped.signal.aborted) {
+      throw scoped.abortError();
+    }
     if (typeof raw !== 'string' || !raw.trim()) return { ok: false, reason: 'empty' };
-    if (raw.length > maxBytes) return { ok: false, reason: 'too_large' };
+    if (new TextEncoder().encode(raw).byteLength > maxBytes) {
+      return { ok: false, reason: 'too_large' };
+    }
     try {
       return { ok: true, value: JSON.parse(raw) };
     } catch {
@@ -570,9 +594,12 @@ async function readJsonPayloadSafe(
   if (typeof res.json === 'function') {
     try {
       const value = await scoped.race(res.json(), () => cancelResponseBody(res));
+      if (scoped.signal.aborted) {
+        throw scoped.abortError();
+      }
       return { ok: true, value };
     } catch (err) {
-      if (scoped.signal.aborted) throw err;
+      if (scoped.signal.aborted) throw scoped.abortError();
       return { ok: false, reason: 'invalid_json' };
     }
   }
@@ -658,13 +685,7 @@ export async function detectLocalAiProviders(
     }
     const parsed = await readJsonPayloadSafe(res, scoped, MAX_DETECT_RESPONSE_BYTES);
     if (!parsed.ok) {
-      const reasonLabel =
-        parsed.reason === 'empty'
-          ? 'empty response'
-          : parsed.reason === 'too_large'
-            ? 'response too large'
-            : 'invalid JSON response';
-      throw new Error(`Provider detection failed (${reasonLabel})`);
+      throw new Error(`Provider detection failed (${formatJsonReadFailureReason(parsed.reason)})`);
     }
     return normalizeDetectedAiProviders(parsed.value);
   } catch (err) {
@@ -734,7 +755,15 @@ export async function exchangeOpenRouterPkceCode(
     const bodySecrets = rawKey ? [...secrets, rawKey] : secrets;
     const safeErr = rawErr ? sanitizeAuthErrorText(rawErr, bodySecrets, '') : '';
 
-    if (!res.ok || !rawKey) {
+    if (!res.ok) {
+      throw new Error(safeErr || `OpenRouter OAuth exchange failed (HTTP ${statusLabel})`);
+    }
+    if (!parsed.ok) {
+      throw new Error(
+        `OpenRouter OAuth exchange failed (${formatJsonReadFailureReason(parsed.reason)})`,
+      );
+    }
+    if (!rawKey) {
       throw new Error(safeErr || `OpenRouter OAuth exchange failed (HTTP ${statusLabel})`);
     }
     return {
@@ -795,6 +824,7 @@ async function exchangeAndPersistOpenRouterCode(params: {
   onNotify?: (title: string, subtitle?: string) => void;
   signal?: AbortSignal;
   timeoutMs?: number;
+  rethrowAbort?: boolean;
 }): Promise<OpenRouterOAuthCompletionResult> {
   try {
     const exchanged = await exchangeOpenRouterPkceCode(
@@ -805,6 +835,9 @@ async function exchangeAndPersistOpenRouterCode(params: {
       params.signal,
       params.timeoutMs,
     );
+    if (params.signal?.aborted) {
+      throw makeAbortError(params.signal.reason);
+    }
     const preferredMode = getAiKeyStorageMode('openrouter');
     setAiProviderApiKey('openrouter', exchanged.key, preferredMode);
     const effectiveMode = getEffectiveAiKeyStorageMode('openrouter');
@@ -835,6 +868,14 @@ async function exchangeAndPersistOpenRouterCode(params: {
       storageMode: effectiveMode,
     };
   } catch (err) {
+    if (params.rethrowAbort) {
+      if (params.signal?.aborted) {
+        throw makeAbortError(params.signal.reason);
+      }
+      if (err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError')) {
+        throw err;
+      }
+    }
     params.onNotify?.(
       'OpenRouter OAuth exchange failed',
       'Please retry sign-in from Settings',
@@ -1073,14 +1114,15 @@ export async function runDesktopOpenRouterOAuth(
       return { status: 'failed', error: errMsg };
     }
 
-    return exchangeAndPersistOpenRouterCode({
+    return await exchangeAndPersistOpenRouterCode({
       code: cbCode,
       verifier,
       apiBase: options.apiBase,
       fetchImpl: options.fetchImpl,
       onNotify: options.onNotify,
       signal: scoped.signal,
-      timeoutMs: effectiveTimeout,
+      timeoutMs: Math.min(effectiveTimeout, DEFAULT_EXCHANGE_TIMEOUT_MS),
+      rethrowAbort: true,
     });
   } catch (err) {
     if (scoped.timedOut()) {
