@@ -116,10 +116,7 @@ where
 
     /// Clock-injectable lookup for deterministic testing.
     pub fn get_at(&mut self, key: &K, now: Instant) -> Option<&V> {
-        let expired = self
-            .entries
-            .get(key)
-            .is_some_and(|e| self.is_expired(e, now));
+        let expired = self.is_expired(self.entries.get(key)?, now);
         if expired {
             if let Some(removed) = self.entries.remove(key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
@@ -147,10 +144,10 @@ where
     where
         V: Clone,
     {
-        let expired = self
-            .entries
-            .get(key)
-            .is_some_and(|e| self.is_expired(e, now));
+        let expired = match self.entries.get(key) {
+            None => return (None, 0),
+            Some(e) => self.is_expired(e, now),
+        };
         if expired {
             if let Some(removed) = self.entries.remove(key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.byte_size);
@@ -215,7 +212,6 @@ where
 
         let seq = self.next_seq();
         let now_ns = self.now_ns(now);
-        self.total_bytes = self.total_bytes.saturating_add(byte_size);
         self.entries.insert(
             key,
             CacheEntry {
@@ -226,6 +222,7 @@ where
                 byte_size,
             },
         );
+        self.total_bytes = self.total_bytes.saturating_add(byte_size);
         evicted
     }
 
@@ -428,6 +425,13 @@ impl CircuitBreakerRegistry {
         }
     }
 
+    #[inline]
+    fn checked_open_until(&self, now: Instant) -> Instant {
+        now.checked_add(self.cooldown)
+            .or_else(|| now.checked_add(Duration::from_secs(365 * 86_400)))
+            .unwrap_or(now)
+    }
+
     /// Number of host circuits currently tracked in memory.
     pub fn tracked_host_count(&self) -> usize {
         self.hosts.lock().map(|g| g.len()).unwrap_or(0)
@@ -468,6 +472,7 @@ impl CircuitBreakerRegistry {
             }
             entry.probe_in_flight = true;
             entry.probe_generation = entry.probe_generation.wrapping_add(1);
+            entry.last_activity = Some(now);
             let gen = entry.probe_generation;
             return Some(CircuitPermit {
                 registry: self.clone(),
@@ -547,7 +552,7 @@ impl CircuitBreakerRegistry {
                 }
                 entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
                 entry.last_activity = Some(now);
-                entry.open_until = Some(now + self.cooldown);
+                entry.open_until = Some(self.checked_open_until(now));
                 entry.probe_in_flight = false;
                 return;
             }
@@ -581,11 +586,14 @@ impl CircuitBreakerRegistry {
                 v.last_activity
                     .is_some_and(|ts| now.saturating_duration_since(ts) < stale_after)
             });
-            // 2. If still at capacity, evict the least-recently-active host entry.
+            // 2. If still at capacity, evict the least-recently-active host entry,
+            //    preferring entries without an active half-open probe.
             while guard.len() >= self.max_hosts {
                 let oldest_key = guard
                     .iter()
+                    .filter(|(_, v)| !v.probe_in_flight)
                     .min_by_key(|(_, v)| v.last_activity)
+                    .or_else(|| guard.iter().min_by_key(|(_, v)| v.last_activity))
                     .map(|(k, _)| k.clone());
                 if let Some(k) = oldest_key {
                     guard.remove(&k);
@@ -594,11 +602,12 @@ impl CircuitBreakerRegistry {
                 }
             }
         }
+        let open_until = self.checked_open_until(now);
         let entry = guard.entry(key).or_default();
         entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         entry.last_activity = Some(now);
         if entry.probe_in_flight || entry.consecutive_failures >= self.failure_threshold {
-            entry.open_until = Some(now + self.cooldown);
+            entry.open_until = Some(open_until);
             entry.probe_in_flight = false;
         }
     }
@@ -632,7 +641,7 @@ pub fn extract_url_host(url: &str) -> String {
         .map(|(_, rest)| rest)
         .unwrap_or_else(|| url.trim());
     let authority = without_scheme
-        .split(['/', '?', '#'])
+        .split(['/', '?', '#', '\\'])
         .next()
         .unwrap_or("unknown");
     let host_port = authority
@@ -640,9 +649,10 @@ pub fn extract_url_host(url: &str) -> String {
         .map(|(_, hp)| hp)
         .unwrap_or(authority);
     if host_port.starts_with('[') {
-        if let Some(end) = host_port.find(']') {
-            return host_port[..=end].to_ascii_lowercase();
-        }
+        return match host_port.find(']') {
+            Some(end) if end > 1 => host_port[..=end].to_ascii_lowercase(),
+            _ => "unknown".to_string(),
+        };
     }
     host_port
         .split(':')
@@ -947,6 +957,109 @@ mod tests {
         probe.record_success();
         assert_eq!(cb.state_at("api.example.org", t1), CircuitState::Closed);
     }
+
+    #[test]
+    fn test_lru_ttl_cache_boundaries_zero_cap_zero_ttl_and_poisoned_rwlock() {
+        let t0 = Instant::now();
+
+        // max_entries == 0 rejects inserts safely
+        let mut zero_entries = LruTtlCache::new(0, 1024, Duration::from_secs(60));
+        assert_eq!(zero_entries.insert_at("k", 1u8, 1, t0), 0);
+        assert!(zero_entries.is_empty());
+        assert_eq!(zero_entries.total_bytes(), 0);
+
+        // max_bytes == 0 accepts only zero-byte entries and rejects non-zero entries
+        let mut zero_bytes = LruTtlCache::new(2, 0, Duration::from_secs(60));
+        assert_eq!(zero_bytes.insert_at("z", (), 0, t0), 0);
+        assert_eq!(zero_bytes.len(), 1);
+        assert_eq!(zero_bytes.insert_at("nz", (), 1, t0), 0);
+        assert_eq!(zero_bytes.len(), 1);
+
+        // ttl == Duration::ZERO expires immediately on lookup
+        let mut zero_ttl = LruTtlCache::new(2, 1024, Duration::ZERO);
+        zero_ttl.insert_at("e", 7u8, 4, t0);
+        assert_eq!(zero_ttl.get_tracked_at(&"e", t0), (None, 1));
+        assert!(zero_ttl.is_empty());
+        assert_eq!(zero_ttl.total_bytes(), 0);
+
+        // Lookup misses must not advance seq counter unnecessarily
+        let mut cache: LruTtlCache<&str, u8> =
+            LruTtlCache::new(4, 1024, Duration::from_secs(60));
+        let seq_before = cache.seq.load(Ordering::Relaxed);
+        assert!(cache.get_at(&"missing", t0).is_none());
+        assert_eq!(cache.get_tracked_at(&"missing", t0), (None, 0));
+        assert_eq!(cache.seq.load(Ordering::Relaxed), seq_before);
+
+        // Poisoned RwLock degrades safely to (None, 0) without panicking
+        let lock = Arc::new(RwLock::new(LruTtlCache::new(2, 1024, Duration::from_secs(60))));
+        lock.write().unwrap().insert("k".to_string(), 9u32, 4);
+        let lock_poison = Arc::clone(&lock);
+        let _ = std::thread::spawn(move || {
+            let _guard = lock_poison.write().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert_eq!(lookup_rwlock_cache(&lock, &"k".to_string()), (None, 0));
+
+        // Expired entry upgrade path in lookup_rwlock_cache evicts entry and reports 1 eviction
+        let exp_lock = RwLock::new(LruTtlCache::new(2, 1024, Duration::ZERO));
+        exp_lock.write().unwrap().insert("old".to_string(), 5u32, 4);
+        assert_eq!(lookup_rwlock_cache(&exp_lock, &"old".to_string()), (None, 1));
+        assert!(exp_lock.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_circuit_breaker_huge_cooldown_eviction_and_poisoned_mutex() {
+        let t0 = Instant::now();
+
+        // Duration::MAX cooldown must not panic on Instant arithmetic overflow
+        let huge_cb = CircuitBreakerRegistry::with_max_hosts(0, Duration::MAX, 0);
+        huge_cb.record_failure_at("  API.Example.COM ", t0);
+        assert_eq!(huge_cb.tracked_host_count(), 1);
+        assert_eq!(huge_cb.state_at("api.example.com", t0), CircuitState::Open);
+        assert!(huge_cb.allow_request_at("api.example.com", t0).is_none());
+
+        // Eviction prefers idle non-probe entries over an active HalfOpen probe
+        let cb = CircuitBreakerRegistry::with_max_hosts(1, Duration::from_secs(10), 2);
+        cb.record_failure_at("probe.example.com", t0);
+        cb.record_failure_at("idle.example.com", t0 + Duration::from_secs(1));
+        let t_probe = t0 + Duration::from_secs(11);
+        let _probe = cb
+            .allow_request_at("probe.example.com", t_probe)
+            .expect("probe slot should open");
+        // Adding a 3rd host must evict idle.example.com, keeping active probe.example.com
+        cb.record_failure_at("third.example.com", t_probe);
+        assert_eq!(cb.tracked_host_count(), 2);
+        assert_eq!(cb.state_at("probe.example.com", t_probe), CircuitState::HalfOpen);
+        assert_eq!(cb.state_at("third.example.com", t_probe), CircuitState::Open);
+        assert_eq!(cb.state_at("idle.example.com", t_probe), CircuitState::Closed);
+
+        // Poisoned mutex fails safe without panicking
+        let poisoned = CircuitBreakerRegistry::new(1, Duration::from_secs(10));
+        let hosts_clone = Arc::clone(&poisoned.hosts);
+        let _ = std::thread::spawn(move || {
+            let _guard = hosts_clone.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert_eq!(poisoned.tracked_host_count(), 0);
+        assert_eq!(poisoned.state_at("example.com", t0), CircuitState::Closed);
+        poisoned.record_failure_at("example.com", t0);
+        poisoned.record_success("example.com");
+        assert!(poisoned.allow_request_at("example.com", t0).is_some());
+    }
+
+    #[test]
+    fn test_extract_url_host_malformed_and_delimiters() {
+        assert_eq!(extract_url_host("https://[::1/path"), "unknown");
+        assert_eq!(extract_url_host("https://[]/path"), "unknown");
+        assert_eq!(extract_url_host("https://good.com\\@evil.com/path"), "good.com");
+        assert_eq!(extract_url_host("https://user@/path"), "unknown");
+        assert_eq!(extract_url_host("https://user:pass@:8080/"), "unknown");
+        assert_eq!(extract_url_host("https://EXAMPLE.ORG:443/x"), "example.org");
+        assert_eq!(extract_url_host(""), "unknown");
+        assert_eq!(extract_url_host("://"), "unknown");
+    }
 }
 
 
@@ -1172,7 +1285,11 @@ pub mod status_cache {
         let Some(toolkit_id) = rest.strip_suffix("/status") else {
             return false;
         };
-        !toolkit_id.is_empty() && !toolkit_id.contains('/')
+        !toolkit_id.is_empty()
+            && toolkit_id != "."
+            && toolkit_id != ".."
+            && !toolkit_id.contains(['/', '\\', '%', '\0'])
+            && !toolkit_id.chars().any(char::is_control)
     }
 
     fn is_truthy_flag(val: &str) -> bool {
@@ -1212,12 +1329,23 @@ pub mod status_cache {
         val.is_some_and(is_truthy_flag)
     }
 
-    fn append_refresh_query(uri: &Uri) -> Option<Uri> {
+    fn rewrite_refresh_query(uri: &Uri) -> Option<Uri> {
         let path = uri.path();
-        let next_pq = match uri.query() {
-            Some(q) if !q.is_empty() => format!("{path}?{q}&refresh=true"),
-            _ => format!("{path}?refresh=true"),
-        };
+        let mut kept: Vec<&str> = Vec::new();
+        if let Some(q) = uri.query() {
+            for pair in q.split('&') {
+                if pair.is_empty() {
+                    continue;
+                }
+                let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+                if key.eq_ignore_ascii_case("refresh") {
+                    continue;
+                }
+                kept.push(pair);
+            }
+        }
+        kept.push("refresh=true");
+        let next_pq = format!("{path}?{}", kept.join("&"));
         let mut parts = uri.clone().into_parts();
         parts.path_and_query = next_pq.parse().ok();
         Uri::from_parts(parts).ok()
@@ -1268,8 +1396,8 @@ pub mod status_cache {
             }
         } else if nocache_flag && !refresh_flag {
             // Ensure inner toolkit handlers that only check `?refresh=...` also bypass any
-            // module-local cache when the caller passed `?nocache=1`.
-            if let Some(rewritten) = append_refresh_query(req.uri()) {
+            // module-local cache when the caller passed `?nocache=1`, without duplicating `refresh`.
+            if let Some(rewritten) = rewrite_refresh_query(req.uri()) {
                 *req.uri_mut() = rewritten;
             }
         }
@@ -1287,9 +1415,12 @@ pub mod status_cache {
             .get(header::CONTENT_TYPE)
             .cloned()
             .unwrap_or_else(|| HeaderValue::from_static("application/json"));
-        let is_json = content_type
-            .to_str()
-            .is_ok_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+        let is_json = content_type.to_str().is_ok_and(|ct| {
+            ct.split(';')
+                .next()
+                .map(str::trim)
+                .is_some_and(|mt| mt.eq_ignore_ascii_case("application/json"))
+        });
         let exceeds_hint = resp
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -1334,7 +1465,11 @@ pub mod status_cache {
                     );
                 }
                 if crate::if_none_match_matches(&inm_headers, &etag) {
-                    return crate::not_modified_response(&etag, "private, no-cache");
+                    let mut not_mod = crate::not_modified_response(&etag, "private, no-cache");
+                    not_mod
+                        .headers_mut()
+                        .insert(X_CGS_CACHE_HEADER, HeaderValue::from_static("MISS"));
+                    return not_mod;
                 }
                 parts
                     .headers
@@ -1382,6 +1517,12 @@ pub mod status_cache {
             assert!(!is_toolkit_status_path("/api/toolkits//status"));
             assert!(!is_toolkit_status_path("/api/toolkits/rebound/run"));
             assert!(!is_toolkit_status_path("/api/toolkits/a/b/status"));
+            assert!(!is_toolkit_status_path("/api/toolkits/./status"));
+            assert!(!is_toolkit_status_path("/api/toolkits/../status"));
+            assert!(!is_toolkit_status_path("/api/toolkits/a%2fb/status"));
+            assert!(!is_toolkit_status_path("/api/toolkits/a\\b/status"));
+            assert!(!is_toolkit_status_path("/api/toolkits/a\0b/status"));
+            assert!(!is_toolkit_status_path("/api/toolkits/a\nb/status"));
             assert!(!is_toolkit_status_path("/api/backends/status"));
 
             assert!(is_refresh_query(Some("refresh=true")));
@@ -1941,6 +2082,7 @@ pub mod status_cache {
 
             // 4. Warm GET with mismatched If-None-Match -> 200 OK with full body, HIT
             let r4 = app
+                .clone()
                 .oneshot(
                     Request::builder()
                         .uri("/api/toolkits/testkit/status")
@@ -1957,6 +2099,193 @@ pub mod status_cache {
                 .unwrap();
             assert!(!b4.is_empty());
             assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            // 5. ?refresh=true with mismatched If-None-Match -> 200 OK, MISS (probe ran!)
+            let r5 = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/toolkits/testkit/status?refresh=true")
+                        .header(header::IF_NONE_MATCH, "\"stale\"")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r5.status(), StatusCode::OK);
+            assert_eq!(r5.headers().get(&X_CGS_CACHE_HEADER).unwrap(), "MISS");
+            assert_eq!(calls.load(Ordering::SeqCst), 2);
+        }
+
+        #[test]
+        fn unit_rewrite_refresh_query_deduplicates_refresh_and_preserves_other_params() {
+            let u1: Uri = "/api/toolkits/agama/status?refresh=false&nocache=1"
+                .parse()
+                .unwrap();
+            assert_eq!(
+                rewrite_refresh_query(&u1).unwrap().to_string(),
+                "/api/toolkits/agama/status?nocache=1&refresh=true"
+            );
+            let u2: Uri = "/api/toolkits/agama/status?foo=bar&REFRESH=0&nocache=1"
+                .parse()
+                .unwrap();
+            assert_eq!(
+                rewrite_refresh_query(&u2).unwrap().to_string(),
+                "/api/toolkits/agama/status?foo=bar&nocache=1&refresh=true"
+            );
+            let u3: Uri = "/api/toolkits/agama/status".parse().unwrap();
+            assert_eq!(
+                rewrite_refresh_query(&u3).unwrap().to_string(),
+                "/api/toolkits/agama/status?refresh=true"
+            );
+        }
+
+        #[test]
+        fn unit_status_probe_cache_poisoned_rwlock_degrades_safely() {
+            let cache = Arc::new(StatusProbeCache::new());
+            let fp = sample_fingerprint(0);
+            cache.insert(
+                "/api/toolkits/a/status".into(),
+                Bytes::from_static(br#"{"ok":true}"#),
+                json_headers(),
+                fp.clone(),
+            );
+            let inner_clone = Arc::clone(&cache);
+            let _ = std::thread::spawn(move || {
+                let _guard = inner_clone.inner.write().unwrap();
+                panic!("intentional poison");
+            })
+            .join();
+            assert_eq!(cache.epoch(), 0);
+            assert_eq!(cache.len(), 0);
+            assert!(cache.is_empty());
+            assert!(cache.get("/api/toolkits/a/status", &fp).is_none());
+            assert!(!cache.insert_if_epoch(
+                0,
+                "/api/toolkits/b/status".into(),
+                Bytes::from_static(br#"{"ok":true}"#),
+                json_headers(),
+                fp,
+            ));
+            cache.invalidate_all();
+        }
+
+        #[tokio::test]
+        async fn middleware_skips_non_json_content_type_and_reports_miss_on_refresh_304() {
+            let tmp = crate::test_temp::TestTempDir::new("cgs-status-cache-hardening");
+            let state = AppState::new("ui/dist", tmp.path());
+            let jsonl_calls = Arc::new(AtomicUsize::new(0));
+            let jsonl_calls_c = Arc::clone(&jsonl_calls);
+            let stable_calls = Arc::new(AtomicUsize::new(0));
+            let stable_calls_c = Arc::clone(&stable_calls);
+
+            let app = Router::new()
+                .route(
+                    "/api/toolkits/streamkit/status",
+                    get(move || {
+                        let c = Arc::clone(&jsonl_calls_c);
+                        async move {
+                            let n = c.fetch_add(1, Ordering::SeqCst) + 1;
+                            (
+                                [(header::CONTENT_TYPE, "application/jsonl")],
+                                format!("{{\"n\":{n}}}\n"),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/api/toolkits/stablekit/status",
+                    get(move || {
+                        let c = Arc::clone(&stable_calls_c);
+                        async move {
+                            c.fetch_add(1, Ordering::SeqCst);
+                            Json(serde_json::json!({ "ok": true }))
+                        }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    state,
+                    status_probe_cache_middleware,
+                ));
+
+            // application/jsonl must NOT be cached as application/json
+            for expected in [1usize, 2usize] {
+                let r = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/toolkits/streamkit/status")
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), StatusCode::OK);
+                assert_eq!(r.headers().get(&X_CGS_CACHE_HEADER).unwrap(), "MISS");
+                assert_eq!(jsonl_calls.load(Ordering::SeqCst), expected);
+            }
+
+            // Warm stablekit to capture its ETag, then force-refresh with matching If-None-Match
+            let r1 = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/toolkits/stablekit/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let etag = r1
+                .headers()
+                .get(header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
+            let r2 = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/toolkits/stablekit/status?refresh=true")
+                        .header(header::IF_NONE_MATCH, &etag)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
+            assert_eq!(r2.headers().get(&X_CGS_CACHE_HEADER).unwrap(), "MISS");
+            assert_eq!(stable_calls.load(Ordering::SeqCst), 2);
+        }
+
+        #[tokio::test]
+        async fn middleware_nocache_with_refresh_false_does_not_duplicate_refresh_param() {
+            let tmp = crate::test_temp::TestTempDir::new("cgs-status-cache-dedup-refresh");
+            let state = AppState::new("ui/dist", tmp.path());
+            let app = Router::new()
+                .route(
+                    "/api/toolkits/agama/status",
+                    get(crate::agama_toolkit_api::agama_status_handler),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    state,
+                    status_probe_cache_middleware,
+                ));
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/toolkits/agama/status?refresh=false&nocache=1")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "rewritten refresh query must not trigger duplicate-field 400"
+            );
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.headers().get(&X_CGS_CACHE_HEADER).unwrap(), "MISS");
         }
     }
 }
