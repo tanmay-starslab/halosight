@@ -242,10 +242,44 @@ describe('apertureHistory hardening (R8 T7 W5)', () => {
     assert.equal(new ApertureHistory(0).maxSize, 1);
     assert.equal(new ApertureHistory(1e9).maxSize, 10_000);
 
-    const corruptInit = { regions: [null, { kind: 'circle', cx: 5, cy: 5, r: 3 }], activeIndex: 1 } as unknown as ApertureSnapshot;
+    const circleA: Region2D = { kind: 'circle', cx: 5, cy: 5, r: 3 };
+    const circleB: Region2D = { kind: 'circle', cx: 15, cy: 15, r: 6 };
+    const corruptInit = { regions: [null, circleA, circleB], activeIndex: 1 } as unknown as ApertureSnapshot;
     const hist = new ApertureHistory(2, corruptInit);
-    assert.equal(hist.count, 1);
-    assert.equal(hist.current().activeIndex, 0);
+    assert.equal(hist.count, 2);
+    assert.deepEqual(hist.current(), { regions: [circleA, circleB], activeIndex: 0 });
+
+    // Remapping preserves selection on kept entries and clears selection when the active entry is dropped
+    const secondSelected = new ApertureHistory(2, {
+      regions: [null, circleA, circleB],
+      activeIndex: 2,
+    } as unknown as ApertureSnapshot);
+    assert.deepEqual(secondSelected.current(), { regions: [circleA, circleB], activeIndex: 1 });
+
+    const droppedHeadSelected = new ApertureHistory(2, {
+      regions: [null, circleA],
+      activeIndex: 0,
+    } as unknown as ApertureSnapshot);
+    assert.deepEqual(droppedHeadSelected.current(), { regions: [circleA], activeIndex: -1 });
+
+    const droppedTailSelected = new ApertureHistory(2, {
+      regions: [circleA, null],
+      activeIndex: 1,
+    } as unknown as ApertureSnapshot);
+    assert.deepEqual(droppedTailSelected.current(), { regions: [circleA], activeIndex: -1 });
+
+    const outOfBoundsSelected = new ApertureHistory(2, {
+      regions: [circleA, circleB],
+      activeIndex: 5,
+    } as unknown as ApertureSnapshot);
+    assert.deepEqual(outOfBoundsSelected.current(), { regions: [circleA, circleB], activeIndex: 1 });
+
+    // Commit with leading invalid region also remaps activeIndex
+    assert.equal(hist.commit([null as unknown as Region2D, circleB, circleA], 1), true);
+    assert.deepEqual(hist.current(), { regions: [circleB, circleA], activeIndex: 0 });
+
+    // Reset back to single region for mutation checks below
+    hist.reset({ regions: [circleA], activeIndex: 0 });
 
     // Invalid add does not corrupt state or push history
     const afterBadAdd = hist.add({ kind: 'circle', cx: Number.NaN, cy: 0, r: 2 });
@@ -320,7 +354,16 @@ describe('apertureHistory hardening (R8 T7 W5)', () => {
       },
     );
 
-    // resizeRegion guards NaN pointer coords and NaN/zero bounds
+    // translateRegion without bounds avoids Infinity overflow on extreme finite coordinates
+    const hugeCircle: Region2D = { kind: 'circle', cx: Number.MAX_VALUE, cy: 10, r: 2 };
+    assert.deepEqual(translateRegion(hugeCircle, Number.MAX_VALUE, 5), {
+      kind: 'circle',
+      cx: Number.MAX_VALUE,
+      cy: 15,
+      r: 2,
+    });
+
+    // resizeRegion guards NaN pointer coords and NaN/zero bounds, and preserves r_inner <= r_outer when r_outer < 1
     assert.deepEqual(resizeRegion(c, 'resize-r', Number.NaN, 10, { width: 64, height: 64 }), c);
     assert.deepEqual(resizeRegion(c, 'resize-r', 20, 10, { width: Number.NaN, height: 0 }), {
       kind: 'circle',
@@ -328,6 +371,12 @@ describe('apertureHistory hardening (R8 T7 W5)', () => {
       cy: 10,
       r: 10,
     });
+    const smallAnnulus: Region2D = { kind: 'annulus', cx: 10, cy: 10, r_inner: 0.2, r_outer: 0.6 };
+    const resizedSmallInner = resizeRegion(smallAnnulus, 'resize-inner', 15, 10) as Extract<
+      Region2D,
+      { kind: 'annulus' }
+    >;
+    assert.ok(resizedSmallInner.r_inner >= 0 && resizedSmallInner.r_inner <= resizedSmallInner.r_outer);
 
     // matchApertureShortcut tolerates null/non-object events
     assert.equal(matchApertureShortcut(null as unknown as Parameters<typeof matchApertureShortcut>[0]), null);

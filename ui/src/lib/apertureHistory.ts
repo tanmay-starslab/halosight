@@ -348,21 +348,41 @@ export function snapshotsEqual(a: ApertureSnapshot, b: ApertureSnapshot): boolea
   return a.activeIndex === b.activeIndex && regionsEqual(a.regions, b.regions);
 }
 
-function normalizeActiveIndex(regions: readonly Region2D[], activeIndex: number): number {
-  if (regions.length === 0) return -1;
-  if (typeof activeIndex !== 'number' || !Number.isFinite(activeIndex) || activeIndex < 0) return -1;
-  const idx = Math.floor(activeIndex);
-  return idx === 0 ? 0 : Math.min(regions.length - 1, idx);
-}
-
 function cloneSnapshot(snap: ApertureSnapshot): ApertureSnapshot {
   if (!snap || typeof snap !== 'object') {
     return { regions: [], activeIndex: -1 };
   }
-  const regions = cloneRegions(snap.regions);
+  const rawRegions = snap.regions;
+  if (!Array.isArray(rawRegions) || rawRegions.length === 0) {
+    return { regions: [], activeIndex: -1 };
+  }
+  const rawActive = snap.activeIndex;
+  const hasValidActiveNum =
+    typeof rawActive === 'number' && Number.isFinite(rawActive) && rawActive >= 0;
+  const origIdx = hasValidActiveNum ? Math.floor(rawActive) : -1;
+
+  const regions: Region2D[] = [];
+  let remappedActive = -1;
+  for (let i = 0; i < rawRegions.length; i++) {
+    const clean = sanitizeRegion(rawRegions[i]);
+    if (!clean) continue;
+    if (i === origIdx) {
+      remappedActive = regions.length;
+    }
+    regions.push(clean);
+  }
+
+  let activeIndex = -1;
+  if (regions.length > 0 && hasValidActiveNum) {
+    if (origIdx < rawRegions.length) {
+      activeIndex = remappedActive;
+    } else {
+      activeIndex = regions.length - 1;
+    }
+  }
   return {
     regions,
-    activeIndex: normalizeActiveIndex(regions, snap.activeIndex),
+    activeIndex: activeIndex === 0 ? 0 : activeIndex,
   };
 }
 
@@ -615,6 +635,14 @@ function clampCoord(val: number, max?: number): number {
   return normalizeZero(Math.max(0, Math.min(max, val)));
 }
 
+function addFiniteCoord(coord: number, delta: number, max?: number): number {
+  if (max !== undefined && Number.isFinite(max) && max > 0) {
+    return clampCoord(coord + delta, max);
+  }
+  const sum = coord + delta;
+  return Number.isFinite(sum) ? normalizeZero(sum) : normalizeZero(coord);
+}
+
 /** Translate a region by `(dx, dy)` in map pixel coordinates. */
 export function translateRegion(
   region: Region2D,
@@ -634,8 +662,8 @@ export function translateRegion(
     case 'ellipse':
       return {
         ...base,
-        cx: isFiniteNum(base.cx) ? clampCoord(base.cx + safeDx, maxW) : base.cx,
-        cy: isFiniteNum(base.cy) ? clampCoord(base.cy + safeDy, maxH) : base.cy,
+        cx: isFiniteNum(base.cx) ? addFiniteCoord(base.cx, safeDx, maxW) : base.cx,
+        cy: isFiniteNum(base.cy) ? addFiniteCoord(base.cy, safeDy, maxH) : base.cy,
       };
     case 'slit': {
       if (!isFiniteNum(base.x0) || !isFiniteNum(base.y0) || !isFiniteNum(base.x1) || !isFiniteNum(base.y1)) {
@@ -653,12 +681,19 @@ export function translateRegion(
         const maxY = Math.max(base.y0, base.y1);
         effDy = Math.max(-minY, Math.min(maxH - maxY, effDy));
       }
+      const nx0 = base.x0 + effDx;
+      const ny0 = base.y0 + effDy;
+      const nx1 = base.x1 + effDx;
+      const ny1 = base.y1 + effDy;
+      if (!Number.isFinite(nx0) || !Number.isFinite(ny0) || !Number.isFinite(nx1) || !Number.isFinite(ny1)) {
+        return base;
+      }
       return {
         ...base,
-        x0: normalizeZero(base.x0 + effDx),
-        y0: normalizeZero(base.y0 + effDy),
-        x1: normalizeZero(base.x1 + effDx),
-        y1: normalizeZero(base.y1 + effDy),
+        x0: normalizeZero(nx0),
+        y0: normalizeZero(ny0),
+        x1: normalizeZero(nx1),
+        y1: normalizeZero(ny1),
       };
     }
     case 'polygon': {
@@ -682,12 +717,18 @@ export function translateRegion(
           effDy = Math.max(-minY, Math.min(maxH - maxY, effDy));
         }
       }
+      const vertices: Array<[number, number]> = [];
+      for (const [vx, vy] of base.vertices) {
+        const nx = vx + effDx;
+        const ny = vy + effDy;
+        if (!Number.isFinite(nx) || !Number.isFinite(ny)) {
+          return base;
+        }
+        vertices.push([normalizeZero(nx), normalizeZero(ny)]);
+      }
       return {
         ...base,
-        vertices: base.vertices.map(([vx, vy]): [number, number] => [
-          normalizeZero(vx + effDx),
-          normalizeZero(vy + effDy),
-        ]),
+        vertices,
       };
     }
   }
@@ -725,7 +766,9 @@ export function resizeRegion(
   ) {
     const dist = Math.hypot(px - base.cx, py - base.cy);
     if (mode === 'resize-inner') {
-      const r_inner = Math.max(1.0, Math.min(Math.max(1.0, base.r_outer - 1.0), dist));
+      const maxInner = Math.max(0, base.r_outer - 1.0);
+      const minInner = Math.min(1.0, maxInner);
+      const r_inner = Math.max(minInner, Math.min(maxInner, dist));
       return { ...base, r_inner: normalizeZero(r_inner) };
     }
     if (mode === 'resize-outer') {
