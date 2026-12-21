@@ -85,6 +85,15 @@ describe('ArchiveCollectorModal hardened helpers and offline lifecycle', () => {
 
     const okTrailingDot = validateObsArchiveUrl('https://MAST.STSCI.EDU./spec.fits', allowed);
     assert.equal(okTrailingDot.ok, true);
+    if (okTrailingDot.ok) {
+      assert.equal(okTrailingDot.url, 'https://mast.stsci.edu/spec.fits');
+    }
+
+    // Fail closed on empty allowlist; default allowlist applies when omitted.
+    assert.equal(validateObsArchiveUrl('https://evil.example.org/spec.fits', []).ok, false);
+    assert.equal(validateObsArchiveUrl('https://mast.stsci.edu/spec.fits', []).ok, false);
+    assert.equal(validateObsArchiveUrl('https://mast.stsci.edu/spec.fits').ok, true);
+    assert.equal(validateObsArchiveUrl('https://evil.example.org/spec.fits').ok, false);
 
     assert.equal(validateObsArchiveUrl('', allowed).ok, false);
     assert.equal(validateObsArchiveUrl('not a url', allowed).ok, false);
@@ -340,7 +349,89 @@ describe('ArchiveCollectorModal hardened helpers and offline lifecycle', () => {
           else delete (document as { execCommand?: unknown }).execCommand;
         }
         assert.ok(!notices.some((n) => n.msg === 'Copied ADS BibTeX'));
+
+        // Non-string data.adql from cone-search and NaN pair_count / missing pairs must not crash.
+        const internalState = modal as unknown as {
+          adqlText: string;
+          crossmatchResult: { pair_count: number; pairs: unknown[] } | null;
+          renderBody: () => void;
+          runAdqlQuery: () => Promise<void>;
+          ingestActiveDataset: (usePairs?: boolean) => Promise<unknown>;
+        };
+        internalState.adqlText = undefined as unknown as string;
+        await internalState.runAdqlQuery();
+        assert.match(modal.el.querySelector('[role="alert"]')?.textContent ?? '', /ADQL SELECT/);
+
+        modal.el.querySelector<HTMLButtonElement>('[data-arch-tab="crossmatch"]')!.click();
+        internalState.crossmatchResult = { pair_count: Number.NaN, pairs: [] };
+        internalState.renderBody();
+        const ingestPairsBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="ingest-pairs"]');
+        assert.equal(ingestPairsBtn?.disabled, true);
       } finally {
+        modal.destroy();
+        globalThis.fetch = prevFetch;
+      }
+    });
+  });
+
+  it('fails closed on custom URLs before catalog completes and clamps rest wavelength strictly above 10 A', async () => {
+    await withDom(async ({ document }) => {
+      const prevFetch = globalThis.fetch;
+      const postedBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+      let releaseCatalog!: () => void;
+      const catalogGate = new Promise<void>((r) => {
+        releaseCatalog = r;
+      });
+
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/obs-archive/catalog')) {
+          await catalogGate;
+          return makeJsonResponse({ targets: [], allowlisted_hosts: [], max_fetch_bytes: 16777216, cache_dir: '/tmp' });
+        }
+        if (url.includes('/api/obs-archive/fetch')) {
+          postedBodies.push({ url, body: JSON.parse(String(init?.body ?? '{}')) });
+          return makeJsonResponse({
+            target_id: 'custom',
+            name: 'Custom',
+            source_mode: 'live_archive',
+            citation: 'Test',
+            instrument: 'COS',
+            resolution_r: 20000,
+            elapsed_ms: 5,
+            spectrum: { n_pixels: 10, ew_milli_a: 100, snr_median: 15 },
+          });
+        }
+        return makeJsonResponse({ providers: [], presets: [], cached_datasets: [], cache_dir: '', ingested_survey_count: 0 });
+      }) as typeof fetch;
+
+      const modal = new ArchiveCollectorModal();
+      document.body.appendChild(modal.el);
+
+      try {
+        modal.open('spectra');
+        // Before catalog completes, evil host must be rejected against DEFAULT_OBS_ARCHIVE_HOSTS.
+        const urlInput = modal.el.querySelector<HTMLInputElement>('[data-bind="obs-custom-url"]')!;
+        urlInput.value = 'https://evil.example.org/spec.fits';
+        urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+        modal.el.querySelector<HTMLButtonElement>('[data-action="fetch-obs-custom-url"]')!.click();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(postedBodies.length, 0);
+        assert.match(modal.el.querySelector('[role="alert"]')?.textContent ?? '', /allowlist/i);
+
+        // Allowlisted URL with trailing dot normalizes host and rejects rest wavelength == 10.
+        const waveInput = modal.el.querySelector<HTMLInputElement>('[data-bind="obs-custom-wave"]')!;
+        waveInput.value = '10';
+        waveInput.dispatchEvent(new Event('change', { bubbles: true }));
+        urlInput.value = 'https://MAST.STSCI.EDU./spec.fits';
+        urlInput.dispatchEvent(new Event('input', { bubbles: true }));
+        modal.el.querySelector<HTMLButtonElement>('[data-action="fetch-obs-custom-url"]')!.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(postedBodies.length, 1);
+        assert.equal(postedBodies[0].body.url, 'https://mast.stsci.edu/spec.fits');
+        assert.ok(Number(postedBodies[0].body.rest_wavelength_a) > 10);
+      } finally {
+        releaseCatalog();
         modal.destroy();
         globalThis.fetch = prevFetch;
       }
@@ -409,13 +500,13 @@ describe('FigureComposerModal hardened helpers and offline lifecycle', () => {
         sel.dispatchEvent(new Event('change', { bubbles: true }));
         assert.ok(modal.buildLatexSnippet().includes('figure*'));
 
-        // Escape closes and cancels retry loop without firing more captures.
+        // Escape closes and cancels retry loop (>700 ms exceeds the 650 ms retry timer delay).
         const callsAtClose = captureCalls;
         document.dispatchEvent(makeEscapeEvent(window));
         assert.equal(modal.isOpen(), false);
         assert.equal(closeCount, 1);
         assert.equal(modal.el.getAttribute('aria-hidden'), 'true');
-        await new Promise((r) => setTimeout(r, 40));
+        await new Promise((r) => setTimeout(r, 800));
         assert.equal(captureCalls, callsAtClose);
 
         // Destroy prevents re-open and removes element.
@@ -496,6 +587,20 @@ describe('FigureComposerModal hardened helpers and offline lifecycle', () => {
         assert.match(
           modal.el.querySelector('[data-composer-status]')?.textContent ?? '',
           /SVG export failed/,
+        );
+
+        // Subsequent UI controls must not throw uncaught errors when lastCtx is null and getContext() throws.
+        modal.el.querySelector<HTMLButtonElement>('[data-composer-layout="hero-1x2"]')!.click();
+        modal.el.querySelector<HTMLButtonElement>('[data-composer-theme="light"]')!.click();
+        const titleInput = modal.el.querySelector<HTMLInputElement>('[data-composer-title-input]')!;
+        titleInput.value = 'Updated Title';
+        titleInput.dispatchEvent(new Event('input', { bubbles: true }));
+        const captionInput = modal.el.querySelector<HTMLTextAreaElement>('[data-composer-caption-input]')!;
+        captionInput.value = 'Updated Caption';
+        captionInput.dispatchEvent(new Event('input', { bubbles: true }));
+        assert.match(
+          modal.el.querySelector('[data-composer-status]')?.textContent ?? '',
+          /context unavailable/,
         );
 
         shouldThrow = false;

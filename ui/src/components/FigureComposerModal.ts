@@ -869,6 +869,7 @@ export class FigureComposerModal {
     uisfx.play('popover-open');
 
     let ctx: FigureComposerContext;
+    this.lastCtx = null;
     try {
       ctx = this.opts.getContext();
     } catch (err) {
@@ -1105,7 +1106,18 @@ export class FigureComposerModal {
     const g = canvas.getContext('2d');
     if (!g) return;
 
-    const ctx = this.lastCtx ?? this.opts.getContext();
+    let ctx: FigureComposerContext;
+    try {
+      ctx = this.lastCtx ?? this.opts.getContext();
+      this.lastCtx = ctx;
+    } catch (err) {
+      const isLight = this.figTheme === 'light';
+      g.fillStyle = isLight ? '#ffffff' : '#090a0e';
+      g.fillRect(0, 0, w, h);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `Unable to read figure context: ${msg}`;
+      return;
+    }
     const isLight = this.figTheme === 'light';
     const bg = isLight ? '#ffffff' : '#090a0e';
     const panelBg = isLight ? '#f8f8f6' : '#11131a';
@@ -1305,9 +1317,9 @@ export class FigureComposerModal {
     const rows: Array<[string, string]> = [
       ['Target Halo', `${ctx.galaxyLabel} (${ctx.suite})`],
       ['Cosmic Scale', `${ctx.scale}\u2003z = ${formatNum(ctx.redshift, 2)}`],
-      ['Impact Param', `b = ${formatNum(ctx.bKpc, 1)} kpc (${formatNum(ctx.bKpc / Math.max(1, ctx.rVirKpc), 2)} R200c)`],
+      ['Impact Param', `b = ${formatNum(ctx.bKpc, 1)} kpc (${formatNum(ctx.bKpc / Math.max(1, safeFiniteNum(ctx.rVirKpc, 1)), 2)} R200c)`],
       ['Virial Radius', `R200c = ${formatNum(ctx.rVirKpc, 1)} kpc`],
-      ['Spectrograph', `R = ${Math.round(ctx.resolvingPower)}\u2003S/N = ${Math.round(ctx.snr)}`],
+      ['Spectrograph', `R = ${Math.round(safeFiniteNum(ctx.resolvingPower, 0))}\u2003S/N = ${Math.round(safeFiniteNum(ctx.snr, 0))}`],
       ['Active Field', ctx.fieldLabel],
     ];
     for (const [k, v] of rows) {
@@ -1581,7 +1593,13 @@ export class FigureComposerModal {
   }
 
   private updateLatexPreview(): void {
-    this.latexPreEl.textContent = this.buildLatexSnippet();
+    try {
+      this.latexPreEl.textContent = this.buildLatexSnippet();
+    } catch (err) {
+      this.latexPreEl.textContent = '';
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `Unable to read figure context: ${msg}`;
+    }
   }
 
   private redrawAll(): void {

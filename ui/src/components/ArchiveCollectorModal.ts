@@ -244,13 +244,24 @@ export function sanitizeArchiveSlug(raw: string | null | undefined, fallback = '
   return cleaned || fallback;
 }
 
+export const DEFAULT_OBS_ARCHIVE_HOSTS: readonly string[] = [
+  'skyserver.sdss.org',
+  'dr17.sdss.org',
+  'data.sdss.org',
+  'mast.stsci.edu',
+  'archive.stsci.edu',
+  'archive.eso.org',
+  'dataportal.eso.org',
+  'koa.ipac.caltech.edu',
+];
+
 /**
  * Validate a custom observed-spectrum archive URL against the strict HTTPS,
  * no-credentials, standard-port, and host-allowlist policy.
  */
 export function validateObsArchiveUrl(
   raw: string,
-  allowlistedHosts: readonly string[] = [],
+  allowlistedHosts: readonly string[] = DEFAULT_OBS_ARCHIVE_HOSTS,
 ): { ok: true; url: string } | { ok: false; error: string } {
   const trimmed = String(raw ?? '').trim();
   if (!trimmed) {
@@ -275,14 +286,17 @@ export function validateObsArchiveUrl(
   if (!host) {
     return { ok: false, error: 'Archive URL is missing a host.' };
   }
-  if (allowlistedHosts.length > 0) {
-    const allowed = allowlistedHosts.some(
-      (h) => String(h ?? '').trim().toLowerCase().replace(/\.+$/, '') === host,
-    );
-    if (!allowed) {
-      return { ok: false, error: `Host "${host}" is not on the HTTPS archive allowlist.` };
-    }
+  const normalizedAllowlist = allowlistedHosts
+    .map((h) => String(h ?? '').trim().toLowerCase().replace(/\.+$/, ''))
+    .filter(Boolean);
+  if (normalizedAllowlist.length === 0) {
+    return { ok: false, error: 'HTTPS archive host allowlist is empty.' };
   }
+  if (!normalizedAllowlist.includes(host)) {
+    return { ok: false, error: `Host "${host}" is not on the HTTPS archive allowlist.` };
+  }
+  // Normalize hostname (strip trailing dot / uppercase) so returned URL matches backend host check.
+  parsed.hostname = host;
   return { ok: true, url: parsed.toString() };
 }
 
@@ -788,7 +802,9 @@ export class ArchiveCollectorModal {
   private async fetchObsSpectrum(opts: { targetId?: string; url?: string }): Promise<void> {
     let validatedUrl: string | null = null;
     if (!opts.targetId && opts.url !== undefined) {
-      const check = validateObsArchiveUrl(opts.url, this.obsAllowlistedHosts);
+      const allowlist =
+        this.obsAllowlistedHosts.length > 0 ? this.obsAllowlistedHosts : DEFAULT_OBS_ARCHIVE_HOSTS;
+      const check = validateObsArchiveUrl(opts.url, allowlist);
       if (!check.ok) {
         this.errorMsg = check.error;
         if (this.statusEl) this.statusEl.textContent = 'Invalid archive URL';
@@ -810,7 +826,8 @@ export class ArchiveCollectorModal {
       } else if (validatedUrl) {
         body.url = validatedUrl;
         body.z_abs = clampFinite(safeFinite(this.obsCustomZAbs, 0), 0, 14);
-        body.rest_wavelength_a = clampFinite(safeFinite(this.obsCustomRestWave, 1215.6701), 10, 100000);
+        const rawWave = safeFinite(this.obsCustomRestWave, 1215.6701);
+        body.rest_wavelength_a = rawWave > 10 ? Math.min(100000, rawWave) : 1215.6701;
       }
       const resp = await fetch(`${API_BASE}/api/obs-archive/fetch`, {
         method: 'POST',
@@ -855,7 +872,7 @@ export class ArchiveCollectorModal {
       this.cachedDatasets = Array.isArray(data.cached_datasets) ? data.cached_datasets : [];
       this.cacheDir = typeof data.cache_dir === 'string' ? data.cache_dir : '';
       this.ingestedCount = safeFinite(data.ingested_survey_count, 0);
-      if (!this.adqlText && this.presets.length > 0) {
+      if (!this.adqlText && this.presets.length > 0 && typeof this.presets[0]?.adql === 'string') {
         this.adqlText = this.presets[0].adql;
       }
     } catch (err) {
@@ -909,8 +926,12 @@ export class ArchiveCollectorModal {
       const data = await readJsonResponse<TapTableResult>(resp);
       if (!this.isOpCurrent('coneSearch', gen, controller)) return;
       this.activeTable = data;
-      this.adqlText = data.adql;
-      this.ingestName = data.title;
+      if (typeof data.adql === 'string') {
+        this.adqlText = data.adql;
+      }
+      if (typeof data.title === 'string' && data.title) {
+        this.ingestName = data.title;
+      }
       this.crossmatchResult = null;
       this.lastIngest = null;
       this.statusEl.textContent = `Loaded ${safeFinite(data.row_count, 0)} rows from ${data.provider_name} (${data.source_mode}, ${fmtFixed(data.elapsed_ms, 1, '0.0')} ms)`;
@@ -927,7 +948,7 @@ export class ArchiveCollectorModal {
   }
 
   private async runAdqlQuery(): Promise<void> {
-    if (!this.adqlText.trim()) {
+    if (typeof this.adqlText !== 'string' || !this.adqlText.trim()) {
       this.errorMsg = 'Enter a read-only ADQL SELECT query first.';
       if (this.statusEl) this.statusEl.textContent = 'ADQL query is empty';
       this.renderBody();
@@ -1031,7 +1052,7 @@ export class ArchiveCollectorModal {
         bibtex: this.activeTable?.bibtex,
         ion: this.ingestIon,
       };
-      if (usePairs && this.crossmatchResult && this.crossmatchResult.pairs.length > 0) {
+      if (usePairs && this.crossmatchResult && Array.isArray(this.crossmatchResult.pairs) && this.crossmatchResult.pairs.length > 0) {
         payload.pairs = this.crossmatchResult.pairs;
       } else if (this.activeTable) {
         payload.table = this.activeTable;
@@ -1048,13 +1069,14 @@ export class ArchiveCollectorModal {
       const data = await readJsonResponse<ArchiveIngestResponse>(resp);
       if (!this.isOpCurrent('ingest', gen, controller)) return null;
       this.lastIngest = data;
-      this.ingestedCount = data.total_custom_surveys;
-      this.statusEl.textContent = `Ingested "${data.survey_name}" (${data.points_ingested} points) into CGS Observational Surveys`;
+      this.ingestedCount = safeFinite(data.total_custom_surveys, this.ingestedCount);
+      const pointsIngested = safeFinite(data.points_ingested, 0);
+      this.statusEl.textContent = `Ingested "${data.survey_name}" (${pointsIngested} points) into CGS Observational Surveys`;
       this.opts.onNotify?.(
         `Ingested ${data.survey_name}`,
-        `${data.points_ingested} measurements ready in Scaling Explorer & Observational Overlays`,
+        `${pointsIngested} measurements ready in Scaling Explorer & Observational Overlays`,
       );
-      this.opts.onIngested?.(data.survey_id, data.survey_name, data.points_ingested);
+      this.opts.onIngested?.(data.survey_id, data.survey_name, pointsIngested);
       return data;
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('ingest', gen, controller)) return null;
@@ -1413,7 +1435,7 @@ export class ArchiveCollectorModal {
               <button type="button" class="arch-btn primary" data-action="run-crossmatch" ${this.busy ? 'disabled' : ''}>
                 ${this.busy ? 'Matching...' : 'Run Planck18 Cross-Match'}
               </button>
-              <button type="button" class="arch-btn" data-action="ingest-pairs" ${!xm || xm.pair_count === 0 ? 'disabled' : ''}>
+              <button type="button" class="arch-btn" data-action="ingest-pairs" ${!xm || xmPairCount === 0 || xmPairs.length === 0 ? 'disabled' : ''}>
                 Send Pairs to Catalog
               </button>
             </div>
@@ -1529,10 +1551,9 @@ export class ArchiveCollectorModal {
       `
         : '';
 
-      const hostList =
-        this.obsAllowlistedHosts.length > 0
-          ? this.obsAllowlistedHosts.join(', ')
-          : 'skyserver.sdss.org, dr17.sdss.org, data.sdss.org, mast.stsci.edu, archive.stsci.edu, archive.eso.org, dataportal.eso.org, koa.ipac.caltech.edu';
+      const hostList = (
+        this.obsAllowlistedHosts.length > 0 ? this.obsAllowlistedHosts : DEFAULT_OBS_ARCHIVE_HOSTS
+      ).join(', ');
 
       this.bodyEl.innerHTML = `
         ${errHtml}
@@ -1609,7 +1630,7 @@ export class ArchiveCollectorModal {
             </div>
             <div class="arch-field" style="width:120px;">
               <label for="arch-obs-wave"><span class="cgs-math">&lambda;<sub>0</sub></span> [&Aring;]</label>
-              <input id="arch-obs-wave" class="arch-input" type="number" step="0.1" min="10" max="100000" value="${this.obsCustomRestWave}" data-bind="obs-custom-wave" />
+              <input id="arch-obs-wave" class="arch-input" type="number" step="0.1" min="10.1" max="100000" value="${this.obsCustomRestWave}" data-bind="obs-custom-wave" />
             </div>
             <button
               type="button"
@@ -1895,7 +1916,7 @@ export class ArchiveCollectorModal {
 
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-custom-wave"]')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
-      if (Number.isFinite(v) && v >= 10) this.obsCustomRestWave = clampFinite(v, 10, 100000);
+      if (Number.isFinite(v) && v > 10) this.obsCustomRestWave = clampFinite(v, 10.1, 100000);
     });
 
     this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-fetch-obs-target]').forEach((btn) => {
@@ -1964,8 +1985,16 @@ export class ArchiveCollectorModal {
         const pw = w - padL - padR;
         const ph = h - padT - padB;
 
-        const maxX = Math.max(1.3, ...phasePairs.map((p) => Math.max(0, p.rho_over_r200) * 1.15));
-        const maxY = Math.max(200, ...phasePairs.map((p) => Math.abs(safeFinite(p.dv_kms, 0)) * 1.25));
+        let maxX = 1.3;
+        let maxY = 200;
+        for (const p of phasePairs) {
+          const xBase = Math.max(0, p.rho_over_r200);
+          const xScaled = Number.isFinite(xBase * 1.15) ? xBase * 1.15 : xBase;
+          if (Number.isFinite(xScaled) && xScaled > maxX) maxX = xScaled;
+          const yBase = Math.abs(safeFinite(p.dv_kms, 0));
+          const yScaled = Number.isFinite(yBase * 1.25) ? yBase * 1.25 : yBase;
+          if (Number.isFinite(yScaled) && yScaled > maxY) maxY = yScaled;
+        }
 
         const toX = (x: number) => padL + (x / maxX) * pw;
         const toY = (dv: number) => padT + (0.5 - dv / (2 * maxY)) * ph;
