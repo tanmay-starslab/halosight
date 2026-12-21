@@ -268,7 +268,9 @@ describe('portals/shared/js/fit.js defensive hardening', () => {
 
     assert.deepEqual(fit.lsfWidth(0, 1), { s: 0, h: 0 });
     assert.deepEqual(fit.lsfWidth(Number.NaN, 1), { s: 0, h: 0 });
-    const w = fit.lsfWidth(15000, Number.NaN, Number.POSITIVE_INFINITY);
+    assert.deepEqual(fit.lsfWidth(15000, 0), { s: 0, h: 0 });
+    assert.deepEqual(fit.lsfWidth(15000, Number.NaN), { s: 0, h: 0 });
+    const w = fit.lsfWidth(15000, 1, Number.POSITIVE_INFINITY);
     assert.ok(Number.isFinite(w.s) && w.s > 0 && w.h >= 1);
 
     assert.equal(fit.arange(0, 10, 0).length, 0);
@@ -297,6 +299,7 @@ describe('portals/shared/js/fit.js defensive hardening', () => {
 
     const badLine = { n: 0, u0: -10, du: 0, flux: new Float64Array(0) };
     assert.equal(fit.degradeV(badLine, 15000, 20, 0).v.length, 0);
+    assert.equal(fit.degradeV({ n: 0.5, u0: -10, du: 1, flux: new Float64Array([1]) }, 15000, 20, 0).v.length, 0);
 
     const line = { n: 201, u0: -100, du: 1, flux: new Float64Array(201).fill(1) };
     line.flux[100] = 0.2;
@@ -466,8 +469,20 @@ describe('portals/shared/js/picker.js defensive hardening', () => {
     const sparse = [0, 0, 50];
     delete (sparse as unknown[])[1];
     assert.equal(picker.validate(sparse, [0, 0, -50]).ok, false);
-    assert.equal(picker.validate([-1e308, 0, 0], [1e308, 0, 0]).ok, false);
-    assert.equal(picker.validate([-1e308, 0, 0], [1e308, 0, 0]).metrics, null);
+    const asymHuge = picker.validate([1e308, 0, 0], [100, 0, 0]);
+    assert.equal(asymHuge.ok, false);
+    assert.equal(asymHuge.metrics, null);
+    assert.deepEqual(asymHuge.p0, [Number.POSITIVE_INFINITY, 0, 0]);
+    assert.ok(asymHuge.errors.some((e: string) => /Infinity kpc exceeds/.test(e)));
+    const asymBorder = picker.validate([2e307, 0, 0], [100, 0, 0]);
+    assert.equal(asymBorder.ok, false);
+    assert.equal(asymBorder.metrics, null);
+    assert.deepEqual(asymBorder.p0, [Number.POSITIVE_INFINITY, 0, 0]);
+    assert.ok(asymBorder.errors.some((e: string) => /Infinity kpc exceeds/.test(e)));
+    const symHuge = picker.validate([-1e308, 0, 0], [1e308, 0, 0]);
+    assert.equal(symHuge.ok, false);
+    assert.equal(symHuge.metrics, null);
+    assert.ok(symHuge.errors.some((e: string) => /length Infinity kpc/.test(e)));
     assert.equal(picker.validate([0, 0, -50], [0, 0, 50], [0, 0, 1], { rMax: -5, lMin: Number.NaN, lMax: -1 }).ok, true);
   });
 

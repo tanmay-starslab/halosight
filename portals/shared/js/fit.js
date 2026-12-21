@@ -168,12 +168,11 @@ export function lsfKernel(R, du) {
 // Width of the sampling Gaussian (tngsight.degrade.lsf_width): s^2 = sigma_LSF^2 - box^2/12 (box = the box average
 // already in the samples: du for the web flux, 0 for point samples), floored at (LSF_FLOOR du)^2; h taps a side.
 export function lsfWidth(R, du, box = du) {
-  const d = du > 0 && Number.isFinite(du) ? du : 1;
-  if (noLSF(R)) return {s: 0, h: 0};
-  const b = Number.isFinite(box) ? box : d;
-  const sig = (C_KMS / R) * FWHM_TO_SIGMA, s = Math.sqrt(Math.max(sig * sig - b * b / 12, (LSF_FLOOR * d) ** 2));
+  if (noLSF(R) || !(du > 0) || !Number.isFinite(du)) return {s: 0, h: 0};
+  const b = Number.isFinite(box) ? box : du;
+  const sig = (C_KMS / R) * FWHM_TO_SIGMA, s = Math.sqrt(Math.max(sig * sig - b * b / 12, (LSF_FLOOR * du) ** 2));
   if (!Number.isFinite(s)) return {s: 0, h: 0};
-  return {s, h: Math.min(MAX_WEB_N, Math.max(1, Math.ceil(LSF_HALF * s / d)))};
+  return {s, h: Math.min(MAX_WEB_N, Math.max(1, Math.ceil(LSF_HALF * s / du)))};
 }
 
 // numpy float arange: length ceil((hi - lo)/step), v[i] = lo + i*delta with delta = (lo + step) - lo.
@@ -286,7 +285,7 @@ function makeSampler(vOut, u0, du, n, vSys, R, box, jLo = 0, jHi = n - 1) {
 // line = {n, u0, du, flux, box?}: box is the box average already in the samples (default du: the stored web flux; 0 for
 // point samples). o = {vwin, vcenter, seed, pix}. Returns {v, flux (noisy, clipped at 0), model, sigma (per pixel)}.
 export function degradeV(line, R, snr, vSys, o = {}) {
-  if (!line || typeof line !== "object" || !line.flux || !line.flux.length || !(line.n > 0) || !Number.isFinite(line.n)
+  if (!line || typeof line !== "object" || !line.flux || !line.flux.length || !Number.isFinite(line.n) || !(Math.floor(line.n) > 0)
       || !(line.du > 0) || !Number.isFinite(line.du) || !Number.isFinite(line.u0) || !Number.isFinite(vSys)) {
     return {v: new Float64Array(0), flux: new Float64Array(0), model: new Float64Array(0), sigma: 0};
   }
@@ -449,7 +448,13 @@ function makeWindow(ctx, lo, hi, dataIdx) {
     for (let i = j0; i <= j1; i++) {
       const x = (Vf[i] - vc) * ib; wofz4(x, a, w4, asymU);
       const H = w4[0], t = A * H * ib; if (Number.isFinite(t)) tau[i] += t;
-      if (D) { const Hu = w4[2], Ha = -w4[3]; D[0][i] = -A * Hu * ib * ib; D[1][i] = t * LN10; D[2][i] = -(A * ib * ib) * (H + x * Hu + a * Ha); }
+      if (D) {
+        const Hu = w4[2], Ha = -w4[3];
+        const d0 = -A * Hu * ib * ib, d1 = t * LN10, d2 = -(A * ib * ib) * (H + x * Hu + a * Ha);
+        D[0][i] = Number.isFinite(d0) ? d0 : 0;
+        D[1][i] = Number.isFinite(d1) ? d1 : 0;
+        D[2][i] = Number.isFinite(d2) ? d2 : 0;
+      }
     }
   };
   const W = {lo, hi, dataIdx, vd, d, N, nf,
@@ -551,7 +556,7 @@ export function fitPanel(req) {
     const ck = Array.isArray(req.compKeys) ? req.compKeys : ["v", "dv", "logN", "dlogN", "b", "db", "region", "flag", "EW"];
     const iv = ck.indexOf("v"), iN = ck.indexOf("logN"), ib = ck.indexOf("b"), ir = ck.indexOf("region");
     if (iv < 0 || iN < 0 || ib < 0 || ir < 0) return {...base, status: "error", message: "compKeys missing required column", ms: now() - t0, model: new Float32Array(0), profiles: []};
-    if (!(line.n > 0) || !line.flux || !line.flux.length || !(line.du > 0) || !Number.isFinite(line.du) || !Number.isFinite(line.u0) || !Number.isFinite(req.vSys)) {
+    if (!Number.isFinite(line.n) || !(Math.floor(line.n) > 0) || !line.flux || !line.flux.length || !(line.du > 0) || !Number.isFinite(line.du) || !Number.isFinite(line.u0) || !Number.isFinite(req.vSys)) {
       return {...base, status: "error", message: "invalid line grid", ms: now() - t0, model: new Float32Array(0), profiles: []};
     }
     const {kTau, a0} = atomCoeffs(atom);

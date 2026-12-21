@@ -261,7 +261,7 @@ export function createSpectra(els, P) {
   function dispOf(r, v, nLen) {
     const n = Number.isFinite(nLen) ? nLen : (v ? v.length : 0);
     const cached = r && dispCache.get(r);
-    if (cached && cached.n === n) return cached.disp;
+    if (cached && cached.n === n && cached.v === v) return cached.disp;
     const W = Array.isArray(r && r.windows) ? r.windows.filter(w => Array.isArray(w) && w.length >= 2 && Number.isFinite(w[0]) && Number.isFinite(w[1])) : [];
     const inW = new Uint8Array(n);
     for (let i = 0; i < n; i++) {
@@ -275,7 +275,7 @@ export function createSpectra(els, P) {
     };
     const pf = Array.isArray(r && r.profilesFull) ? r.profilesFull : [], pw = Array.isArray(r && r.profiles) ? r.profiles : [];
     const disp = {model: mix(r && r.model, r && r.modelFull), profiles: pf.map((f, k) => mix(pw[k], f))};
-    if (r && typeof r === "object") dispCache.set(r, {n, disp});
+    if (r && typeof r === "object") dispCache.set(r, {n, v, disp});
     return disp;
   }
   function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath(); }

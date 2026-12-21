@@ -54,7 +54,10 @@ export function roundHalfEven(x) {
   const f = Math.floor(x), r = x - f;
   return (r > 0.5 ? f + 1 : r < 0.5 ? f : (f % 2 === 0 ? f : f + 1)) + 0;
 }
-export const tenths = p => Array.isArray(p) ? p.map(x => roundHalfEven(10 * x) + 0) : [];
+export const tenths = p => Array.isArray(p) ? p.map(x => {
+  const s = 10 * x;
+  return Number.isFinite(s) ? roundHalfEven(s) + 0 : s;
+}) : [];
 export function canonical(p) { return tenths(p).map(t => t / 10 + 0); }
 async function sha1hex(s) {
   const c = globalThis.crypto?.subtle; if (!c) throw new Error("crypto.subtle unavailable");
@@ -189,7 +192,7 @@ export function attachPicker(viewer, root, app) {
     const fix = (o, px) => { o.onBeforeRender = (r, sc, cam) => { o.scale.setScalar(Math.max(1e-3, px * kpcPerPx(cam, o.position) / 10)); o.updateMatrixWorld(true); }; };
     fix(G.h0, 7); fix(G.h1, 7); for (const o of [G.h0, G.h1, G.cone, G.line]) o.frustumCulled = false;
     G.cone.onBeforeRender = (r, sc, cam) => { if (!P.p0 || !P.p1 || !isVec3(P.p0) || !isVec3(P.p1)) return;
-      const delta = sub(P.p1, P.p0); if (!(norm(delta) > 0)) return;
+      const delta = sub(P.p1, P.p0), dLen = norm(delta); if (!(dLen > 0) || !Number.isFinite(dLen)) return;
       const k = kpcPerPx(cam, new T.Vector3(...P.p1)), d = new T.Vector3(...delta).normalize();
       G.cone.scale.setScalar(Math.max(1e-3, 0.8 * k)); G.cone.position.set(...P.p1).addScaledVector(d, -9 * 0.8 * k); G.cone.updateMatrixWorld(true); };
     G.line.onBeforeRender = (r, sc, cam) => { if (!viewer.controls?.target) return; const k = Math.max(1e-4, kpcPerPx(cam, viewer.controls.target)); G.line.material.dashSize = 9 * k; G.line.material.gapSize = 6 * k; };
@@ -273,7 +276,7 @@ export function attachPicker(viewer, root, app) {
     if (viewer.hooks) { viewer.hooks.togglePick = () => (mode ? exit() : enter()); viewer.hooks.exitPick = exit; }
   } else { bMode.disabled = true; bMode.dataset.tip = "Needs the 3D view (WebGL2); type the endpoints instead"; }
   bMode.addEventListener("click", () => (mode ? exit() : enter()));
-  const onKey = ev => { if (ev && ev.key === "Escape" && mode) exit(); };
+  const onKey = ev => { if (ev.key === "Escape" && mode) exit(); };
   onGlobal?.("keydown", onKey);
   bClear.addEventListener("click", () => { if (msg.dataset.kind !== "job") setMsg("", ""); setEndpoints(null, null); live.textContent = mode ? "Cleared; click the start point." : "Endpoints cleared."; });
   bUse.addEventListener("click", () => { const st = stateOf(), e = st.id && safeApp.entry?.(st.id);
@@ -310,7 +313,8 @@ export function attachPicker(viewer, root, app) {
   refresh(false);
   return {enter, exit, setEndpoints: (a, b) => setEndpoints(a, b), getEndpoints: () => ({p0: P.p0 && [...P.p0], p1: P.p1 && [...P.p1], id: lastId}),
     destroy() { if (destroyed) return; destroyed = true; exit(); stopCasting();
-      offGlobal?.("keydown", onKey); offGlobal?.("tng:done", onDone); offGlobal?.("tng:error", onErr); offGlobal?.("tng:catalog", onAny);
+      if (typeof removeEventListener === "function") removeEventListener("keydown", onKey);
+      offGlobal?.("tng:done", onDone); offGlobal?.("tng:error", onErr); offGlobal?.("tng:catalog", onAny);
       offGlobal?.("tng:backend", onAny); if (T) { viewer.el?.removeEventListener?.("pointerdown", onDown, true); offGlobal?.("pointermove", onMove);
         offGlobal?.("pointerup", onUp, true);
         if (viewer.hooks) { delete viewer.hooks.togglePick; delete viewer.hooks.exitPick; }
