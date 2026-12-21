@@ -297,6 +297,12 @@ describe('R8 Track 8 Wave 5 PR B: volume2dProjection hardening', () => {
     assert.ok(Number.isFinite(dwExtreme.values[0]));
     assert.ok(Math.abs(dwExtreme.values[0] - 40) < 1e-10, `expected 40, got ${dwExtreme.values[0]}`);
 
+    // Subnormal wRel * fRel also recovers exact combined log-sum-exp ratio without subnormal rounding loss
+    const wvSubnormal = new Float64Array([10, -310]);
+    const dwSubnormal = computeVolumeProjection2D(fv, 1, 1, 2, 'xy', 'density_weighted', 1, null, wvSubnormal);
+    assert.ok(Number.isFinite(dwSubnormal.values[0]));
+    assert.ok(Math.abs(dwSubnormal.values[0] - 80) < 1e-12, `expected 80, got ${dwSubnormal.values[0]}`);
+
     // Zero/invalid physical range overflow [-1e308, 1e308] decodes cleanly without NaN at endpoints
     const norm = new Float64Array([0, 1]);
     const sSpan = computeVolumeSlice2D(norm, 1, 2, 1, 'xy', 0, [-1e308, 1e308]);
@@ -335,6 +341,28 @@ describe('R8 Track 8 Wave 5 PR B: volume2dProjection hardening', () => {
       );
       assert.ok(Array.from(res.values).every((v) => Number.isFinite(v)), `mode=${mode} produced non-finite`);
     }
+
+    // Overflowing numTerm (denTerm + fv = Infinity) must not poison maxDenTerm for remaining finite voxels
+    const nan1 = new Float64Array([Number.NaN, Number.NaN]);
+    const ovfF = new Float64Array([1e308, 2]);
+    const ovfW = new Float64Array([1e308, 0]);
+    const nestedFineOvf = computeNestedVolumeProjection2D(
+      nan1, 1, 1, 2, 100, null,
+      ovfF, 1, 1, 2, 25, null,
+      'xy', 'density_weighted',
+      nan1, ovfW,
+      { isLogField: true },
+    );
+    assert.ok(Number.isFinite(nestedFineOvf.values[0]) && Math.abs(nestedFineOvf.values[0] - 2) < 1e-12);
+
+    const nestedCoarseOvf = computeNestedVolumeProjection2D(
+      ovfF, 1, 1, 2, 100, null,
+      nan1, 1, 1, 2, 25, null,
+      'xy', 'density_weighted',
+      ovfW, nan1,
+      { isLogField: true },
+    );
+    assert.ok(Number.isFinite(nestedCoarseOvf.values[0]) && Math.abs(nestedCoarseOvf.values[0] - 2) < 1e-12);
 
     assert.equal(computeNestedVolumeSlice2D(0, 100, 0, f, 2, 2, 2, 25, 'xy'), null);
     assert.equal(computeNestedVolumeSlice2D(4, Number.NaN, 0, f, 2, 2, 2, 25, 'xy'), null);

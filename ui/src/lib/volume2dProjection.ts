@@ -410,11 +410,12 @@ export function computeVolumeProjection2D(
         let out = Number.NaN;
         if (den > 0) {
           if (isLogField) {
-            if (num > 0) {
+            // Threshold at IEEE 754 float64 smallest normal (2^-1022) so subnormal wRel * fRel also uses combined log-sum-exp.
+            if (num >= 2.2250738585072014e-308) {
               const cand = maxFLog + Math.log10(num / den);
               if (Number.isFinite(cand)) out = cand;
             } else {
-              // Recover exact ratio via combined log-sum-exp when wRel * fRel underflowed separately.
+              // Recover exact ratio via combined log-sum-exp when wRel * fRel underflowed or became subnormal.
               let maxNumTerm = -Infinity;
               for (let k = depthStart; k <= depthEnd; k++) {
                 const idx = voxelIndex(axis, ix, iy, k, nx, ny);
@@ -815,12 +816,12 @@ export function computeNestedVolumeProjection2D(
           }
           const denTerm = wv + outerLog10DlKpc[m];
           if (!Number.isFinite(denTerm)) continue;
-          if (denTerm > maxDenTerm) maxDenTerm = denTerm;
           if (isLogField) {
             const numTerm = denTerm + fv;
             if (!Number.isFinite(numTerm)) continue;
             if (numTerm > maxNumTerm) maxNumTerm = numTerm;
           }
+          if (denTerm > maxDenTerm) maxDenTerm = denTerm;
           finiteCount++;
         }
 
@@ -889,12 +890,12 @@ export function computeNestedVolumeProjection2D(
           }
           const denTerm = wv + log10FineDlKpc;
           if (!Number.isFinite(denTerm)) continue;
-          if (denTerm > maxDenTerm) maxDenTerm = denTerm;
           if (isLogField) {
             const numTerm = denTerm + fv;
             if (!Number.isFinite(numTerm)) continue;
             if (numTerm > maxNumTerm) maxNumTerm = numTerm;
           }
+          if (denTerm > maxDenTerm) maxDenTerm = denTerm;
           finiteCount++;
         }
 
