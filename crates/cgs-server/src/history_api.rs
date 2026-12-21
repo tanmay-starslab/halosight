@@ -160,9 +160,19 @@ pub(crate) fn parse_bounded_sublink_json(
 
 async fn read_bounded_json_file(path: &Path, max_bytes: usize) -> Result<String, String> {
     let label = sanitized_file_label(path);
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("Failed to read '{label}': {e}"))?;
+    let file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(e) => {
+            // Windows fails File::open on directories with AccessDenied before fstat can run.
+            if tokio::fs::metadata(path)
+                .await
+                .is_ok_and(|meta| !meta.is_file())
+            {
+                return Err(format!("Merger tree JSON '{label}' must be a regular file"));
+            }
+            return Err(format!("Failed to read '{label}': {e}"));
+        }
+    };
     let meta = file
         .metadata()
         .await
