@@ -274,8 +274,9 @@ export function createVolCore({T, renderer, manifest, base = "", fallbackBase = 
     let total = gpuBytes(); if (total <= safeBudgetBytes) return;
     for (const [kind, bpp] of [["rgba", 4], ["r8", 1]]) {
       while (total > safeBudgetBytes && free[kind].length > 0) {
-        const t = free[kind].pop(), n = validDim(t.userData?.n) ? t.userData.n : nOf("L0");
-        t.dispose?.(); poolN = Math.max(0, poolN - 1); total -= bpp * n * n * n;
+        const t = free[kind].pop();
+        t.dispose?.(); poolN = Math.max(0, poolN - 1);
+        total -= validDim(t.userData?.n) ? bpp * t.userData.n ** 3 : 0;
       }
     }
     if (total <= safeBudgetBytes) return;

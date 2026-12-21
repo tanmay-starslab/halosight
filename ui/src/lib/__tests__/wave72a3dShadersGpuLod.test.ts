@@ -646,4 +646,26 @@ test('volcore sanitizes slices/budgetMs/budgetBytes options, prewarm args, and r
   core.entries.get('good|L0').bytes = Number.NaN;
   assert.ok(Number.isFinite(core.gpuBytes()));
   core.dispose();
+
+  // Invalid pool texture dimensions count as 0 bytes in both gpuBytes() and evict()
+  let invalidDisposed = 0;
+  let validDisposed = 0;
+  const evictCore = createVolCore({
+    T,
+    renderer: makeVolStubRenderer(),
+    manifest: { levels: { L0: { n: 2, half_kpc: 400 } }, gas: { fields: {} } },
+    loader: unusedVolLoader,
+    budgetBytes: 8,
+    slices: 2,
+  });
+  const fitProm = evictCore.setSynthetic('fit', 'L0', new Uint8Array(8).fill(7));
+  // Push pooled textures after setSynthetic() so allocate() does not consume the valid n=2 slot before evict()
+  evictCore.pool.r8.push({ userData: { pool: 'r8', n: 2 }, dispose() { validDisposed++; } });
+  evictCore.pool.r8.push({ userData: { pool: 'r8', n: -1 }, dispose() { invalidDisposed++; } });
+  evictCore.pump();
+  await fitProm;
+  assert.equal(invalidDisposed, 1, 'invalid pooled texture should be popped/disposed');
+  assert.equal(validDisposed, 1, 'valid pooled texture must also be evicted without under-counting total');
+  assert.ok(evictCore.gpuBytes() <= 8, `expected gpuBytes <= 8, got ${evictCore.gpuBytes()}`);
+  evictCore.dispose();
 });

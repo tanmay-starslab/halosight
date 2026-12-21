@@ -12,10 +12,17 @@
   var HF_PREFIX = "https://huggingface.co/datasets/tanmay-starslab/";
   var PREFER_LOCAL_KEY = "cgs.offline.preferLocalPacks";
   var MAX_HF_CACHE_URL_LEN = 2048;
-  var CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
   var HTTP_ORIGIN_RE = /^https?:\/\/[^/?#\\\s]+$/i;
+  function hasControlChar(str) {
+    for (var i = 0; i < str.length; i++) {
+      var code = str.charCodeAt(i);
+      if (code <= 0x1f || code === 0x7f) return true;
+    }
+    return false;
+  }
   var authToken = "";
   var urlToken = "";
+  var hasPresetProp = typeof root.__CGS_PORTAL_TOKEN__ !== "undefined";
   var rawPreset = typeof root.__CGS_PORTAL_TOKEN__ === "string" ? root.__CGS_PORTAL_TOKEN__ : "";
   try {
     var searchStr = (root.location && typeof root.location.search === "string" && root.location.search) || "";
@@ -23,17 +30,22 @@
       var params = new URLSearchParams(searchStr);
       urlToken = params.get("token") || "";
     }
-  } catch (_e) {
+  } catch {
     urlToken = "";
   }
-  var candidateToken = String(rawPreset || urlToken || "").trim();
-  if (candidateToken && !CONTROL_CHAR_RE.test(candidateToken)) {
-    authToken = candidateToken;
+  var presetValid = Boolean(rawPreset && !hasControlChar(rawPreset) && rawPreset.trim());
+  var urlValid = Boolean(urlToken && !hasControlChar(urlToken) && urlToken.trim());
+  if (presetValid) {
+    authToken = rawPreset.trim();
+    root.__CGS_PORTAL_TOKEN__ = authToken;
+    root.__CGS_API_AUTH_HOOKED__ = true;
+  } else if (urlValid) {
+    authToken = urlToken.trim();
     root.__CGS_PORTAL_TOKEN__ = authToken;
     root.__CGS_API_AUTH_HOOKED__ = true;
   } else {
     authToken = "";
-    if (rawPreset && CONTROL_CHAR_RE.test(rawPreset.trim())) {
+    if (hasPresetProp) {
       root.__CGS_PORTAL_TOKEN__ = "";
     }
   }
@@ -54,7 +66,7 @@
         "",
         cleanUrl.pathname + cleanUrl.search + cleanUrl.hash
       );
-    } catch (_e) {
+    } catch {
       // Preserve extracted authToken even if history.replaceState throws SecurityError/QuotaExceededError
     }
   }
@@ -73,7 +85,7 @@
           if (norm === "true" || norm === "1" || norm === "on") return "1";
         }
       }
-    } catch (_e) {
+    } catch {
       // Fall back to offline-first default when storage is restricted (e.g., worker or private mode)
     }
     return "1";
@@ -99,7 +111,7 @@
           (parsed.protocol === "http:" || parsed.protocol === "https:") &&
           parsed.origin === origin
         );
-      } catch (_e) {
+      } catch {
         return false;
       }
     }
@@ -107,7 +119,7 @@
   }
 
   function isSameOriginApiUrl(rawUrl) {
-    if (!rawUrl || typeof rawUrl !== "string" || CONTROL_CHAR_RE.test(rawUrl)) return false;
+    if (!rawUrl || typeof rawUrl !== "string" || hasControlChar(rawUrl)) return false;
     try {
       var baseHref = (root.location && root.location.href) || "";
       var origin = (root.location && root.location.origin) || "";
@@ -121,7 +133,7 @@
           (resolved.pathname.indexOf("/portals/") === 0 &&
             resolved.pathname.indexOf("/vendor/mediapipe/") !== -1))
       );
-    } catch (_e) {
+    } catch {
       return false;
     }
   }
@@ -130,7 +142,7 @@
     if (!rawUrl || typeof rawUrl !== "string" || rawUrl.indexOf(HF_PREFIX) !== 0) {
       return { kind: "not-hf" };
     }
-    if (CONTROL_CHAR_RE.test(rawUrl)) {
+    if (hasControlChar(rawUrl)) {
       return { kind: "invalid", reason: "control characters are not permitted" };
     }
     if (rawUrl.length > MAX_HF_CACHE_URL_LEN) {
@@ -158,7 +170,7 @@
         if (new URL(rawUrl).href !== rawUrl) {
           return { kind: "invalid", reason: "non-canonical URL" };
         }
-      } catch (_e) {
+      } catch {
         return { kind: "invalid", reason: "malformed URL" };
       }
     }
@@ -195,6 +207,17 @@
     return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : 0;
   }
 
+  var bodyCleanupRegistry =
+    typeof FinalizationRegistry === "function"
+      ? new FinalizationRegistry(function (fn) {
+          try {
+            fn();
+          } catch {
+            // ignore cleanup errors during GC
+          }
+        })
+      : null;
+
   function fetchWithOptionalTimeout(doFetch, input, init) {
     var timeoutMs = getTimeoutMs();
     if (!timeoutMs || typeof AbortController !== "function" || typeof setTimeout !== "function") {
@@ -204,55 +227,88 @@
       (init && init.signal) ||
       (typeof Request !== "undefined" && input instanceof Request ? input.signal : null) ||
       null;
+    // Timeout bounds waiting for response headers (TTFB/connect) so large cube streams are not aborted
+    // mid-download; callerSignal cancellation remains connected through response body consumption.
     var ac = new AbortController();
     var timedOut = false;
     var timer = null;
     var onCallerAbort = null;
-    var cleaned = false;
-    var cleanup = function () {
-      if (cleaned) return;
-      cleaned = true;
+    var detached = false;
+    var clearTimer = function () {
       if (timer !== null) {
         if (typeof clearTimeout === "function") clearTimeout(timer);
         timer = null;
       }
+    };
+    var detachCallerSignal = function () {
+      if (detached) return;
+      detached = true;
       if (callerSignal && onCallerAbort && typeof callerSignal.removeEventListener === "function") {
         callerSignal.removeEventListener("abort", onCallerAbort);
       }
     };
+    var requestSignal = ac.signal;
+    var usedSignalAny = false;
     if (callerSignal) {
-      if (callerSignal.aborted) {
-        ac.abort(callerSignal.reason);
-      } else if (typeof callerSignal.addEventListener === "function") {
-        onCallerAbort = function () {
-          cleanup();
+      if (typeof AbortSignal === "function" && typeof AbortSignal.any === "function") {
+        try {
+          requestSignal = AbortSignal.any([callerSignal, ac.signal]);
+          usedSignalAny = true;
+        } catch {
+          requestSignal = ac.signal;
+          usedSignalAny = false;
+        }
+      }
+      if (!usedSignalAny) {
+        if (callerSignal.aborted) {
           ac.abort(callerSignal.reason);
-        };
-        callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        } else if (typeof callerSignal.addEventListener === "function") {
+          onCallerAbort = function () {
+            clearTimer();
+            detachCallerSignal();
+            ac.abort(callerSignal.reason);
+          };
+          callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+        }
       }
     }
-    if (!ac.signal.aborted) {
+    if (!requestSignal.aborted) {
       timer = setTimeout(function () {
         timedOut = true;
-        cleanup();
+        clearTimer();
+        detachCallerSignal();
         ac.abort(new Error("HF cache proxy request timed out after " + timeoutMs + " ms"));
       }, timeoutMs);
     }
-    var mergedInit = init ? Object.assign({}, init, { signal: ac.signal }) : { signal: ac.signal };
+    var mergedInit = init ? Object.assign({}, init, { signal: requestSignal }) : { signal: requestSignal };
     var p;
     try {
       p = doFetch(mergedInit);
     } catch (syncErr) {
-      cleanup();
+      clearTimer();
+      detachCallerSignal();
       throw syncErr;
     }
     return Promise.resolve(p).then(
       function (res) {
-        cleanup();
+        clearTimer();
+        if (!usedSignalAny && callerSignal && onCallerAbort && !detached) {
+          if (!res || !res.body) {
+            detachCallerSignal();
+          } else if (bodyCleanupRegistry && typeof res === "object") {
+            try {
+              var regTarget = typeof res.body === "object" && res.body !== null ? res.body : res;
+              bodyCleanupRegistry.register(regTarget, detachCallerSignal);
+            } catch {
+              // ignore non-registerable response objects
+            }
+          }
+        }
         return res;
       },
       function (err) {
-        cleanup();
+        clearTimer();
+        detachCallerSignal();
         if (timedOut) {
           var te = new Error("HF cache proxy request timed out after " + timeoutMs + " ms");
           te.name = "TimeoutError";
@@ -272,7 +328,7 @@
           : input && typeof input.url === "string"
             ? input.url
             : "";
-    } catch (_e) {
+    } catch {
       return "";
     }
   }
@@ -310,7 +366,7 @@
         if (authToken && isSameOriginApiUrl(url)) {
           return origFetch(input, withBearerIfApi(url, input, init));
         }
-      } catch (_err) {
+      } catch {
         // Fall through to native fetch on any unexpected input
       }
       return origFetch(input, init);
@@ -355,7 +411,7 @@
               : url == null
                 ? ""
                 : String(url);
-      } catch (_e) {
+      } catch {
         rawUrl = "";
       }
       var hfCheck = classifyHfUrl(rawUrl);
@@ -394,7 +450,7 @@
           try {
             origSetHeader.call(this, "Authorization", "Bearer " + authToken);
             this.__cgsHfHasAuthHeader = true;
-          } catch (_e) {}
+          } catch {}
         }
         return origSend.apply(this, arguments);
       } finally {

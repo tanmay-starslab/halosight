@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -210,6 +211,38 @@ describe('portals/shared/js/cgs-hf-cache.js', () => {
       await (env.window.fetch as typeof fetch)(hfUrl);
       assert.match(String(env.fetchCalls[0].input), /prefer_local=1$/);
     }
+    const throwingStoreCalls: string[] = [];
+    const throwingStoreWin: Record<string, unknown> = {
+      location: {
+        href: 'http://127.0.0.1:8765/portals/cgm/index.html',
+        origin: 'http://127.0.0.1:8765',
+        search: '',
+      },
+      fetch(input: unknown) {
+        throwingStoreCalls.push(String(input));
+        return Promise.resolve({ ok: true });
+      },
+    };
+    vm.runInContext(
+      SCRIPT_SOURCE,
+      vm.createContext({
+        window: throwingStoreWin,
+        self: throwingStoreWin,
+        localStorage: {
+          getItem() {
+            throw new Error('SecurityError: storage disabled');
+          },
+        },
+        URL,
+        URLSearchParams,
+        Headers,
+        Request,
+      }),
+    );
+    await (throwingStoreWin.fetch as typeof fetch)(
+      'https://huggingface.co/datasets/tanmay-starslab/cgm/resolve/main/throw.bin',
+    );
+    assert.match(throwingStoreCalls[0], /prefer_local=1$/);
 
     // 2. Fallback to window.localStorage when global localStorage is absent
     const winCalls: string[] = [];
@@ -265,27 +298,29 @@ describe('portals/shared/js/cgs-hf-cache.js', () => {
     await (quotaWin.fetch as typeof fetch)('/api/health');
     assert.equal(new Headers(quotaCalls[0].init?.headers).get('Authorization'), 'Bearer keep-me-tok');
 
-    // 4. Non-string corrupt preset token and CR/LF control-char tokens are rejected
-    const badTokCalls: FetchCall[] = [];
-    const badTokWin: Record<string, unknown> = {
-      __CGS_PORTAL_TOKEN__: 'evil\r\nX-Injected: 1',
-      location: {
-        href: 'http://127.0.0.1:8765/portals/cgm/index.html',
-        origin: 'http://127.0.0.1:8765',
-        search: '',
-      },
-      fetch(input: unknown, init?: RequestInit) {
-        badTokCalls.push({ input, init });
-        return Promise.resolve({ ok: true });
-      },
-    };
-    vm.runInContext(
-      SCRIPT_SOURCE,
-      vm.createContext({ window: badTokWin, self: badTokWin, URL, URLSearchParams, Headers, Request }),
-    );
-    assert.equal(badTokWin.__CGS_PORTAL_TOKEN__, '');
-    await (badTokWin.fetch as typeof fetch)('/api/health');
-    assert.equal(badTokCalls[0].init, undefined);
+    // 4. Non-string, control-only, trailing-control, and CR/LF control-char preset tokens are rejected & cleared
+    for (const corruptPreset of ['evil\r\nX-Injected: 1', 'tok\r\n', '   \r\n  ', 123, { bad: true }]) {
+      const badTokCalls: FetchCall[] = [];
+      const badTokWin: Record<string, unknown> = {
+        __CGS_PORTAL_TOKEN__: corruptPreset,
+        location: {
+          href: 'http://127.0.0.1:8765/portals/cgm/index.html',
+          origin: 'http://127.0.0.1:8765',
+          search: '',
+        },
+        fetch(input: unknown, init?: RequestInit) {
+          badTokCalls.push({ input, init });
+          return Promise.resolve({ ok: true });
+        },
+      };
+      vm.runInContext(
+        SCRIPT_SOURCE,
+        vm.createContext({ window: badTokWin, self: badTokWin, URL, URLSearchParams, Headers, Request }),
+      );
+      assert.equal(badTokWin.__CGS_PORTAL_TOKEN__, '');
+      await (badTokWin.fetch as typeof fetch)('/api/health');
+      assert.equal(badTokCalls[0].init, undefined);
+    }
 
     // 5. Look-alike non-http origin (http-evil://) must NOT rewrite HF URLs
     const evilOriginEnv = loadHookInSandbox({
@@ -452,7 +487,7 @@ describe('portals/shared/js/cgs-hf-cache.js', () => {
     await assert.rejects(() => (sandboxWin.fetch as typeof fetch)(hfUrl, { signal: preAborted.signal }), /Aborted/i);
     assert.equal(activeTimers, 0);
 
-    // 5. XHR clears auth flags on abort() and on send(), preventing cross-origin token leaks on reuse
+    // 5. XHR clears auth flags on abort(), error, timeout, loadend, and send(), preventing cross-origin token leaks on reuse
     const sentXhr: Array<{ url: string; headers: Record<string, string> }> = [];
     class ReusableXHR {
       _url = '';
@@ -493,13 +528,20 @@ describe('portals/shared/js/cgs-hf-cache.js', () => {
       SCRIPT_SOURCE,
       vm.createContext({ window: xhrWin, self: xhrWin, URL, URLSearchParams, Headers, Request, XMLHttpRequest: ReusableXHR }),
     );
-    const x = new ReusableXHR();
-    x.open('GET', '/api/first');
-    x.abort();
-    assert.equal((x as unknown as Record<string, unknown>).__cgsHfAuthApiUrl, false);
-    x.open('GET', 'https://example.org/second');
-    x.send();
-    assert.equal(sentXhr[0].headers['Authorization'], undefined);
+    for (const evt of ['abort', 'error', 'timeout', 'loadend'] as const) {
+      const x = new ReusableXHR();
+      x.open('GET', '/api/first');
+      x.setRequestHeader('Authorization', 'Bearer custom');
+      assert.equal((x as unknown as Record<string, unknown>).__cgsHfAuthApiUrl, true);
+      assert.equal((x as unknown as Record<string, unknown>).__cgsHfHasAuthHeader, true);
+      if (evt === 'abort') x.abort();
+      else x.emit(evt);
+      assert.equal((x as unknown as Record<string, unknown>).__cgsHfAuthApiUrl, false);
+      assert.equal((x as unknown as Record<string, unknown>).__cgsHfHasAuthHeader, false);
+      x.open('GET', 'https://example.org/second');
+      x.send();
+      assert.equal(sentXhr[sentXhr.length - 1].headers['Authorization'], undefined);
+    }
 
     // Reloading hook on already-hooked window is idempotent
     const prevFetch = sandboxWin.fetch;
@@ -508,5 +550,137 @@ describe('portals/shared/js/cgs-hf-cache.js', () => {
       vm.createContext({ window: sandboxWin, self: sandboxWin, URL, URLSearchParams, Headers, Request }),
     );
     assert.equal(sandboxWin.fetch, prevFetch);
+  });
+
+  it('preserves caller cancellation while streaming response body when timeout is enabled', async () => {
+    const hfUrl = 'https://huggingface.co/datasets/tanmay-starslab/cgm/resolve/main/stream.bin';
+    const releasePendingChunks = new Set<() => void>();
+    const server = createServer((req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.write('chunk1-');
+      if (req.url?.includes('auto_finish=1')) {
+        setTimeout(() => {
+          if (!res.destroyed) res.end('chunk2');
+        }, 60);
+        return;
+      }
+      const finish = () => {
+        releasePendingChunks.delete(finish);
+        if (!res.destroyed) res.end('chunk2');
+      };
+      releasePendingChunks.add(finish);
+      req.on('close', () => {
+        releasePendingChunks.delete(finish);
+      });
+    });
+
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', () => res()));
+    const addr = server.address();
+    assert.ok(addr && typeof addr === 'object');
+    const origin = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      for (const includeAbortSignal of [true, false]) {
+        let forwardedSignal: AbortSignal | null = null;
+        let activeTimers = 0;
+        const timerMap = new Map<number, ReturnType<typeof setTimeout>>();
+        let nextTimerId = 1;
+        const trackedSetTimeout = (fn: () => void, ms: number) => {
+          activeTimers++;
+          const id = nextTimerId++;
+          const handle = setTimeout(() => {
+            timerMap.delete(id);
+            activeTimers--;
+            fn();
+          }, ms);
+          timerMap.set(id, handle);
+          return id;
+        };
+        const trackedClearTimeout = (id: number) => {
+          const handle = timerMap.get(id);
+          if (handle !== undefined) {
+            clearTimeout(handle);
+            timerMap.delete(id);
+            activeTimers--;
+          }
+        };
+
+        const streamWin: Record<string, unknown> = {
+          __CGS_PORTAL_TOKEN__: 'stream-tok',
+          __CGS_HF_CACHE_TIMEOUT_MS__: 5000,
+          location: {
+            href: `${origin}/portals/cgm/index.html`,
+            origin,
+            search: '',
+          },
+          fetch(input: RequestInfo | URL, init?: RequestInit) {
+            forwardedSignal = init?.signal ?? null;
+            return globalThis.fetch(input, init);
+          },
+        };
+        const globals: Record<string, unknown> = {
+          window: streamWin,
+          self: streamWin,
+          URL,
+          URLSearchParams,
+          Headers,
+          Request,
+          AbortController,
+          setTimeout: trackedSetTimeout,
+          clearTimeout: trackedClearTimeout,
+        };
+        if (includeAbortSignal) {
+          globals.AbortSignal = AbortSignal;
+          globals.FinalizationRegistry = FinalizationRegistry;
+        }
+        vm.runInContext(SCRIPT_SOURCE, vm.createContext(globals));
+
+        // 1. Aborting callerSignal AFTER response headers arrive must still abort forwarded signal & body read
+        const callerAc = new AbortController();
+        const res = await (streamWin.fetch as typeof fetch)(hfUrl, { signal: callerAc.signal });
+        assert.equal(activeTimers, 0, 'header timeout timer must clear once headers resolve');
+        assert.equal((forwardedSignal as AbortSignal | null)?.aborted, false);
+
+        const bodyPromise = res.text();
+        callerAc.abort(new Error('caller cancelled during body stream'));
+        assert.equal((forwardedSignal as AbortSignal | null)?.aborted, true);
+        await assert.rejects(() => bodyPromise);
+        for (const finish of [...releasePendingChunks]) finish();
+      }
+
+      // 2. Headers-only timeout does NOT abort a slow healthy body stream once headers arrive
+      const slowWin: Record<string, unknown> = {
+        __CGS_HF_CACHE_TIMEOUT_MS__: 25,
+        location: {
+          href: `${origin}/portals/cgm/index.html`,
+          origin,
+          search: '',
+        },
+        fetch(input: RequestInfo | URL, init?: RequestInit) {
+          const urlWithFlag = `${String(input)}&auto_finish=1`;
+          return globalThis.fetch(urlWithFlag, init);
+        },
+      };
+      vm.runInContext(
+        SCRIPT_SOURCE,
+        vm.createContext({
+          window: slowWin,
+          self: slowWin,
+          URL,
+          URLSearchParams,
+          Headers,
+          Request,
+          AbortController,
+          AbortSignal,
+          setTimeout,
+          clearTimeout,
+        }),
+      );
+      const slowRes = await (slowWin.fetch as typeof fetch)(hfUrl);
+      assert.equal(await slowRes.text(), 'chunk1-chunk2');
+    } finally {
+      for (const finish of [...releasePendingChunks]) finish();
+      await new Promise<void>((res) => server.close(() => res()));
+    }
   });
 });
