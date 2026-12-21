@@ -414,8 +414,8 @@ export function ensureObsOverlayStyles(): void {
 }
 
 export async function copyBibtexSafe(bibtex: string): Promise<boolean> {
-  if (!bibtex) return false;
-  if (navigator.clipboard?.writeText) {
+  if (typeof bibtex !== 'string' || !bibtex) return false;
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
     try {
       await navigator.clipboard.writeText(bibtex);
       return true;
@@ -423,18 +423,20 @@ export async function copyBibtexSafe(bibtex: string): Promise<boolean> {
       // fallback below
     }
   }
+  if (typeof document === 'undefined' || !document.body) return false;
+  let ta: HTMLTextAreaElement | null = null;
   try {
-    const ta = document.createElement('textarea');
+    ta = document.createElement('textarea');
     ta.value = bibtex;
     ta.style.position = 'fixed';
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    const ok = document.execCommand('copy');
-    ta.remove();
-    return ok;
+    return document.execCommand('copy');
   } catch {
     return false;
+  } finally {
+    ta?.remove();
   }
 }
 
@@ -485,20 +487,119 @@ const DEFAULT_CSV_TEMPLATES: Record<ObsDomain, string> = {
   ].join('\n'),
 };
 
+const VALID_OBS_DOMAINS = new Set<ObsDomain>([
+  'cgm_radial',
+  'cgm_covering',
+  'icm_profile',
+  'sz_scaling',
+]);
+
+function normalizeObsSurvey(raw: unknown): ObsSurvey | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+  if (!id) return null;
+  const isCustom = Boolean(rec.is_custom);
+  const rawDomain = typeof rec.domain === 'string' ? (rec.domain.trim() as ObsDomain) : null;
+  const domain: ObsDomain | null =
+    rawDomain && VALID_OBS_DOMAINS.has(rawDomain)
+      ? rawDomain
+      : isCustom
+        ? 'cgm_radial'
+        : null;
+  if (!domain) return null;
+  const rawName = typeof rec.name === 'string' ? rec.name.trim() : '';
+  const rawShort = typeof rec.short_label === 'string' ? rec.short_label.trim() : '';
+  const name = rawName || rawShort || id;
+  const shortLabel = rawShort || rawName || id;
+  const ions = Array.isArray(rec.ions)
+    ? rec.ions.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    : [];
+  const subSamples = Array.isArray(rec.sub_samples)
+    ? rec.sub_samples.filter(
+        (item): item is string => typeof item === 'string' && item.trim().length > 0,
+      )
+    : [];
+  const points = Array.isArray(rec.points)
+    ? rec.points.filter(
+        (p): p is ObsPoint =>
+          Boolean(p) &&
+          typeof p === 'object' &&
+          !Array.isArray(p) &&
+          Number.isFinite((p as ObsPoint).x) &&
+          Number.isFinite((p as ObsPoint).y),
+      )
+    : [];
+  const bands = Array.isArray(rec.bands)
+    ? rec.bands.filter(
+        (b): b is ObsEnvelopeBand =>
+          Boolean(b) &&
+          typeof b === 'object' &&
+          !Array.isArray(b) &&
+          Array.isArray((b as ObsEnvelopeBand).band_x) &&
+          Array.isArray((b as ObsEnvelopeBand).band_lo) &&
+          Array.isArray((b as ObsEnvelopeBand).band_med) &&
+          Array.isArray((b as ObsEnvelopeBand).band_hi),
+      )
+    : [];
+  return {
+    id,
+    name,
+    short_label: shortLabel,
+    citation: typeof rec.citation === 'string' ? rec.citation.trim() : '',
+    bibcode: typeof rec.bibcode === 'string' ? rec.bibcode.trim() : '',
+    doi: typeof rec.doi === 'string' ? rec.doi : null,
+    bibtex: typeof rec.bibtex === 'string' ? rec.bibtex : '',
+    redshift_range: typeof rec.redshift_range === 'string' ? rec.redshift_range.trim() : '',
+    domain,
+    x_label: typeof rec.x_label === 'string' ? rec.x_label : '',
+    y_label: typeof rec.y_label === 'string' ? rec.y_label : '',
+    x_unit: typeof rec.x_unit === 'string' ? rec.x_unit : '',
+    x_alt_unit: typeof rec.x_alt_unit === 'string' ? rec.x_alt_unit : null,
+    y_unit: typeof rec.y_unit === 'string' ? rec.y_unit : '',
+    ions,
+    sub_samples: subSamples,
+    is_custom: isCustom,
+    points,
+    bands,
+  };
+}
+
+function normalizeObsSurveyList(raw: unknown): ObsSurvey[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: ObsSurvey[] = [];
+  for (const item of raw) {
+    const normalized = normalizeObsSurvey(item);
+    if (!normalized || seen.has(normalized.id)) continue;
+    seen.add(normalized.id);
+    out.push(normalized);
+  }
+  return out;
+}
+
+const bibtexResetTimers = new WeakMap<HTMLButtonElement, number>();
+
 export class ObsOverlayPicker {
   readonly btnEl: HTMLButtonElement;
   private popoverEl: HTMLElement;
   private readonly opts: ObsOverlayPickerOptions;
-  private surveys: ObsSurvey[] = getCachedObsSurveys();
+  private surveys: ObsSurvey[] = normalizeObsSurveyList(getCachedObsSurveys());
   private selectedId: string | null = null;
   private selectedSubSample: string | null = null;
   private isOpen = false;
   private loadingSurveys = false;
   private disposed = false;
+  private openGen = 0;
   private unsubSurveys: (() => void) | null = null;
   private closeActiveUploadModal: (() => void) | null = null;
+  private btnClickHandler: (e: MouseEvent) => void;
+  private btnKeyDownHandler: (e: KeyboardEvent) => void;
+  private popoverKeyDownHandler: (e: KeyboardEvent) => void;
+  private popoverFocusOutHandler: (e: FocusEvent) => void;
   private docClickHandler: (e: MouseEvent) => void;
   private keyDownHandler: (e: KeyboardEvent) => void;
+  private resizeHandler: () => void;
 
   constructor(opts: ObsOverlayPickerOptions) {
     ensureObsOverlayStyles();
@@ -536,15 +637,76 @@ export class ObsOverlayPicker {
       }
     };
 
-    this.btnEl.addEventListener('click', (e) => {
+    this.resizeHandler = () => {
+      if (this.isOpen && !this.disposed) this.positionPopover();
+    };
+
+    this.popoverKeyDownHandler = (e: KeyboardEvent) => {
+      if (!this.isOpen || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp' && e.key !== 'Home' && e.key !== 'End') {
+        return;
+      }
+      const items = this.getPopoverFocusableButtons();
+      if (items.length === 0) return;
+      e.preventDefault();
+      const active = document.activeElement as HTMLElement | null;
+      const idx = active ? items.indexOf(active as HTMLButtonElement) : -1;
+      let nextIdx = 0;
+      if (e.key === 'Home') {
+        nextIdx = 0;
+      } else if (e.key === 'End') {
+        nextIdx = items.length - 1;
+      } else if (e.key === 'ArrowDown') {
+        nextIdx = idx < 0 ? 0 : (idx + 1) % items.length;
+      } else {
+        nextIdx = idx < 0 ? items.length - 1 : (idx - 1 + items.length) % items.length;
+      }
+      items[nextIdx]?.focus({ preventScroll: true });
+    };
+
+    this.popoverFocusOutHandler = (e: FocusEvent) => {
+      if (!this.isOpen) return;
+      const next = e.relatedTarget;
+      if (
+        next &&
+        typeof Node !== 'undefined' &&
+        next instanceof Node &&
+        !this.popoverEl.contains(next) &&
+        !this.btnEl.contains(next)
+      ) {
+        this.close();
+      }
+    };
+
+    this.btnClickHandler = (e: MouseEvent) => {
       e.stopPropagation();
       uisfx.play('click');
       if (this.isOpen) this.close();
       else this.open();
-    });
+    };
+
+    this.btnKeyDownHandler = (e: KeyboardEvent) => {
+      if (this.disposed || this.isOpen || e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) {
+        return;
+      }
+      if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+      e.preventDefault();
+      this.open();
+      const items = this.getPopoverFocusableButtons();
+      if (items.length > 0) {
+        const target = e.key === 'ArrowUp' ? items[items.length - 1] : items[0];
+        target?.focus({ preventScroll: true });
+      }
+    };
+
+    this.btnEl.addEventListener('click', this.btnClickHandler);
+    this.btnEl.addEventListener('keydown', this.btnKeyDownHandler);
+    this.popoverEl.addEventListener('keydown', this.popoverKeyDownHandler);
+    this.popoverEl.addEventListener('focusout', this.popoverFocusOutHandler);
 
     this.unsubSurveys = subscribeObsSurveys((list) => {
-      this.surveys = list;
+      if (this.disposed) return;
+      this.surveys = normalizeObsSurveyList(list);
       this.loadingSurveys = false;
       if (this.isOpen) this.renderPopover();
       this.syncButtonLabel();
@@ -559,21 +721,31 @@ export class ObsOverlayPicker {
         // handled gracefully if offline
       })
       .finally(() => {
+        if (this.disposed) return;
         this.loadingSurveys = false;
-        if (this.isOpen && !this.disposed) this.renderPopover();
+        if (this.isOpen) this.renderPopover();
       });
+  }
+
+  private getPopoverFocusableButtons(): HTMLButtonElement[] {
+    return Array.from(
+      this.popoverEl.querySelectorAll<HTMLButtonElement>(
+        '[data-obs-select]:not(:disabled), [data-obs-sub]:not(:disabled), [data-obs-open-upload]:not(:disabled)',
+      ),
+    ).filter((btn) => !btn.hidden);
   }
 
   getSelection(): ObsOverlaySelection {
     const survey = this.selectedId
       ? this.surveys.find((s) => s.id === this.selectedId) ?? null
       : null;
-    return { survey, subSample: this.selectedSubSample };
+    return { survey, subSample: survey ? this.selectedSubSample : null };
   }
 
   setSelection(surveyId: string | null, subSample: string | null = null, emit = true): void {
+    if (this.disposed) return;
     this.selectedId = surveyId;
-    this.selectedSubSample = subSample;
+    this.selectedSubSample = surveyId ? subSample : null;
     this.syncButtonLabel();
     if (this.isOpen) this.renderPopover();
     if (emit) {
@@ -598,7 +770,8 @@ export class ObsOverlayPicker {
           ? ` ${this.selectedSubSample}`
           : '';
       this.btnEl.innerHTML = `<span class="obs-picker-dot" aria-hidden="true"></span><span>${escapeHtml(short)}${escapeHtml(subTag)}</span><span class="obs-picker-caret" aria-hidden="true">▾</span>`;
-      this.btnEl.setAttribute('data-tooltip', `Active Overlay: ${active.name} (${active.citation})`);
+      const citSuffix = active.citation ? ` (${active.citation})` : '';
+      this.btnEl.setAttribute('data-tooltip', `Active Overlay: ${active.name}${citSuffix}`);
     } else {
       this.btnEl.innerHTML = `<span>${escapeHtml(this.opts.label)}</span><span class="obs-picker-caret" aria-hidden="true">▾</span>`;
       this.btnEl.setAttribute('data-tooltip', 'Overlay literature observational benchmarks or upload custom CSV/TSV');
@@ -606,10 +779,12 @@ export class ObsOverlayPicker {
   }
 
   open(): void {
-    if (this.isOpen) return;
+    if (this.isOpen || this.disposed) return;
     this.isOpen = true;
+    this.openGen += 1;
+    const gen = this.openGen;
     this.btnEl.setAttribute('aria-expanded', 'true');
-    if (!this.popoverEl.isConnected && document.body) {
+    if (!this.popoverEl.isConnected && typeof document !== 'undefined' && document.body) {
       document.body.appendChild(this.popoverEl);
     }
     if (this.surveys.length === 0) {
@@ -620,12 +795,20 @@ export class ObsOverlayPicker {
     this.positionPopover();
     document.addEventListener('mousedown', this.docClickHandler);
     document.addEventListener('keydown', this.keyDownHandler, true);
+    if (typeof window !== 'undefined') {
+      window.addEventListener('resize', this.resizeHandler, { passive: true });
+    }
+    const activeItem =
+      this.popoverEl.querySelector<HTMLButtonElement>('.obs-pop-item.active') ??
+      this.getPopoverFocusableButtons()[0];
+    activeItem?.focus({ preventScroll: true });
     if (this.surveys.length === 0) {
       void fetchObsSurveys(true)
         .catch(() => {})
         .finally(() => {
+          if (this.disposed || !this.isOpen || gen !== this.openGen) return;
           this.loadingSurveys = false;
-          if (this.isOpen && !this.disposed) this.renderPopover();
+          this.renderPopover();
         });
     }
   }
@@ -633,19 +816,29 @@ export class ObsOverlayPicker {
   close(): void {
     if (!this.isOpen) return;
     this.isOpen = false;
+    this.openGen += 1;
     this.btnEl.setAttribute('aria-expanded', 'false');
     this.popoverEl.hidden = true;
     document.removeEventListener('mousedown', this.docClickHandler);
     document.removeEventListener('keydown', this.keyDownHandler, true);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('resize', this.resizeHandler);
+    }
   }
 
   dispose(): void {
+    if (this.disposed) return;
     this.closeActiveUploadModal?.();
     this.closeActiveUploadModal = null;
     this.disposed = true;
     this.close();
+    this.btnEl.removeEventListener('click', this.btnClickHandler);
+    this.btnEl.removeEventListener('keydown', this.btnKeyDownHandler);
+    this.popoverEl.removeEventListener('keydown', this.popoverKeyDownHandler);
+    this.popoverEl.removeEventListener('focusout', this.popoverFocusOutHandler);
     this.unsubSurveys?.();
     this.unsubSurveys = null;
+    this.surveys = [];
     this.popoverEl.remove();
   }
 
@@ -653,21 +846,40 @@ export class ObsOverlayPicker {
     const br = this.btnEl.getBoundingClientRect();
     const popW = Math.max(272, this.popoverEl.offsetWidth || 280);
     const popH = this.popoverEl.offsetHeight || 260;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let left = br.left;
+    const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 1024;
+    const vh = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 768;
+    const brLeft = Number.isFinite(br.left) ? br.left : 10;
+    const brRight = Number.isFinite(br.right) ? br.right : brLeft;
+    const brTop = Number.isFinite(br.top) ? br.top : 10;
+    const brBottom = Number.isFinite(br.bottom) ? br.bottom : brTop;
+    let left = brLeft;
     if (left + popW > vw - 10) {
-      left = Math.max(10, br.right - popW);
+      left = Math.max(10, brRight - popW);
     }
-    let top = br.bottom + 5;
-    if (top + popH > vh - 10 && br.top - popH - 6 > 10) {
-      top = br.top - popH - 5;
+    let top = brBottom + 5;
+    if (top + popH > vh - 10 && brTop - popH - 6 > 10) {
+      top = brTop - popH - 5;
     }
-    this.popoverEl.style.left = `${Math.round(left)}px`;
-    this.popoverEl.style.top = `${Math.round(top)}px`;
+    this.popoverEl.style.left = `${Math.round(Math.max(0, left))}px`;
+    this.popoverEl.style.top = `${Math.round(Math.max(0, top))}px`;
   }
 
   private renderPopover(): void {
+    const prevActive =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const focusRestore: { attr: string; value: string } | null =
+      prevActive && this.popoverEl.contains(prevActive)
+        ? prevActive.hasAttribute('data-obs-select')
+          ? { attr: 'data-obs-select', value: prevActive.getAttribute('data-obs-select') ?? '' }
+          : prevActive.hasAttribute('data-obs-sub')
+            ? { attr: 'data-obs-sub', value: prevActive.getAttribute('data-obs-sub') ?? '' }
+            : prevActive.hasAttribute('data-obs-open-upload')
+              ? { attr: 'data-obs-open-upload', value: prevActive.getAttribute('data-obs-open-upload') ?? '' }
+              : null
+        : null;
+
     const list = this.getFilteredSurveys();
     const activeSurvey = this.selectedId
       ? list.find((s) => s.id === this.selectedId) ?? null
@@ -675,7 +887,7 @@ export class ObsOverlayPicker {
 
     const itemsHtml = [
       `
-        <button type="button" class="obs-pop-item${!this.selectedId ? ' active' : ''}" data-obs-select="">
+        <button type="button" class="obs-pop-item${!this.selectedId ? ' active' : ''}" data-obs-select=""${!this.selectedId ? ' aria-current="true"' : ''}>
           <div class="obs-pop-row">
             <span class="obs-pop-title">Off (Simulation Only)</span>
             <span class="obs-pop-tag">None</span>
@@ -684,14 +896,17 @@ export class ObsOverlayPicker {
       `,
       ...list.map((s) => {
         const isAct = this.selectedId === s.id;
-        const ionsBadge = s.ions.length > 0 ? s.ions.slice(0, 4).join(' ') : s.y_unit;
+        const ionsBadge = s.ions.length > 0 ? s.ions.slice(0, 4).join(' ') : s.y_unit || 'Table';
+        const tag = s.is_custom ? 'Custom' : s.redshift_range ? `z ${s.redshift_range}` : 'Survey';
+        const metaParts = [ionsBadge, `${s.points.length} pts`];
+        if (s.bibcode) metaParts.push(s.bibcode);
         return `
-          <button type="button" class="obs-pop-item${isAct ? ' active' : ''}" data-obs-select="${escapeHtml(s.id)}">
+          <button type="button" class="obs-pop-item${isAct ? ' active' : ''}" data-obs-select="${escapeHtml(s.id)}"${isAct ? ' aria-current="true"' : ''}>
             <div class="obs-pop-row">
               <span class="obs-pop-title">${escapeHtml(s.short_label)}</span>
-              <span class="obs-pop-tag">${escapeHtml(s.is_custom ? 'Custom' : `z ${s.redshift_range}`)}</span>
+              <span class="obs-pop-tag">${escapeHtml(tag)}</span>
             </div>
-            <div class="obs-pop-sub">${escapeHtml(ionsBadge)}, ${s.points.length} pts, ${escapeHtml(s.bibcode)}</div>
+            <div class="obs-pop-sub">${escapeHtml(metaParts.join(', '))}</div>
           </button>
         `;
       }),
@@ -709,7 +924,7 @@ export class ObsOverlayPicker {
               .map((sub) => {
                 const isAct =
                   (sub === 'All' && !this.selectedSubSample) || this.selectedSubSample === sub;
-                return `<button type="button" class="obs-sub-pill${isAct ? ' active' : ''}" data-obs-sub="${escapeHtml(sub)}">${escapeHtml(sub)}</button>`;
+                return `<button type="button" class="obs-sub-pill${isAct ? ' active' : ''}" data-obs-sub="${escapeHtml(sub)}" aria-pressed="${String(isAct)}">${escapeHtml(sub)}</button>`;
               })
               .join('')}
           </div>
@@ -717,6 +932,10 @@ export class ObsOverlayPicker {
         : '';
 
     const isColdLoading = this.loadingSurveys && list.length === 0;
+    const emptyHtml =
+      !isColdLoading && list.length === 0
+        ? '<div class="obs-pop-sub" style="padding:6px 8px;" role="status" data-obs-empty>No observational benchmarks available.</div>'
+        : '';
     const skeletonHtml = isColdLoading
       ? renderSkeletonCardStack({
           label: 'Loading observational benchmarks',
@@ -733,7 +952,7 @@ export class ObsOverlayPicker {
         <span>Observational Benchmarks</span>
         <span>${isColdLoading ? 'Syncing…' : `${list.length} available`}</span>
       </div>
-      <div>${itemsHtml}${skeletonHtml}</div>
+      <div>${itemsHtml}${emptyHtml}${skeletonHtml}</div>
       ${subHtml}
       <div class="obs-pop-sep"></div>
       <button type="button" class="obs-pop-upload-btn" data-obs-open-upload>
@@ -743,6 +962,7 @@ export class ObsOverlayPicker {
 
     this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-obs-select]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.disposed) return;
         const nextId = btn.dataset.obsSelect || null;
         uisfx.play('select');
         const nextSurvey = nextId ? list.find((s) => s.id === nextId) ?? null : null;
@@ -756,11 +976,13 @@ export class ObsOverlayPicker {
         this.syncButtonLabel();
         this.opts.onChange(this.getSelection());
         this.close();
+        this.btnEl.focus({ preventScroll: true });
       });
     });
 
     this.popoverEl.querySelectorAll<HTMLButtonElement>('[data-obs-sub]').forEach((btn) => {
       btn.addEventListener('click', (e) => {
+        if (this.disposed) return;
         e.stopPropagation();
         const raw = btn.dataset.obsSub || 'All';
         uisfx.play('click');
@@ -774,26 +996,42 @@ export class ObsOverlayPicker {
     this.popoverEl
       .querySelector<HTMLButtonElement>('[data-obs-open-upload]')
       ?.addEventListener('click', (e) => {
+        if (this.disposed) return;
         e.stopPropagation();
         this.close();
         this.openUploadModal();
       });
 
+    if (focusRestore) {
+      const target = this.getPopoverFocusableButtons().find(
+        (btn) => (btn.getAttribute(focusRestore.attr) ?? '') === focusRestore.value && btn.hasAttribute(focusRestore.attr),
+      );
+      target?.focus({ preventScroll: true });
+    }
+
     this.positionPopover();
   }
 
   openUploadModal(): void {
+    if (this.disposed) return;
     this.closeActiveUploadModal?.();
     this.closeActiveUploadModal = null;
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const defaultDomain = this.opts.defaultUploadDomain ?? this.opts.domains[0] ?? 'cgm_radial';
     const backdrop = document.createElement('div');
     backdrop.className = 'obs-upload-backdrop';
-    const curatedTables = getCuratedLiteratureTables();
+    const rawCurated = getCuratedLiteratureTables();
+    const curatedTables = Array.isArray(rawCurated)
+      ? rawCurated.filter((t) => {
+          if (!t || typeof t !== 'object') return false;
+          const { id, title: entryTitle } = t as { id?: unknown; title?: unknown };
+          return typeof id === 'string' && typeof entryTitle === 'string';
+        })
+      : [];
     const curatedOptionsHtml = curatedTables
       .map(
         (t) =>
-          `<option value="${escapeHtml(t.id)}">${escapeHtml(t.title)} (${escapeHtml(t.regime)})</option>`,
+          `<option value="${escapeHtml(t.id)}">${escapeHtml(t.title)} (${escapeHtml(typeof t.regime === 'string' ? t.regime : '')})</option>`,
       )
       .join('');
 
@@ -851,6 +1089,7 @@ export class ObsOverlayPicker {
     `;
 
     let closed = false;
+    const uploadAc = new AbortController();
     const focusTrap = new ModalFocusTrap(backdrop);
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -871,6 +1110,7 @@ export class ObsOverlayPicker {
     const closeModal = (restoreFocus = true) => {
       if (closed) return;
       closed = true;
+      uploadAc.abort();
       focusTrap.destroy();
       if (this.closeActiveUploadModal === disposeModal) {
         this.closeActiveUploadModal = null;
@@ -916,9 +1156,9 @@ export class ObsOverlayPicker {
       const selected = curatedTables.find((t) => t.id === curatedSelect.value);
       if (!selected) return;
       nameInput.value = selected.title;
-      domainSelect.value = selected.provenance.domain ?? defaultDomain;
-      ionInput.value = selected.defaultMapping.defaultIon ?? '';
-      citInput.value = selected.provenance.citation ?? '';
+      domainSelect.value = selected.provenance?.domain ?? defaultDomain;
+      ionInput.value = selected.defaultMapping?.defaultIon ?? '';
+      citInput.value = selected.provenance?.citation ?? '';
       csvArea.value = exportLiteratureTableToCsv(selected, { includeProvenanceComments: true });
       errBox.hidden = true;
     });
@@ -939,10 +1179,12 @@ export class ObsOverlayPicker {
       void f
         .text()
         .then((txt) => {
+          if (closed || this.disposed || uploadAc.signal.aborted) return;
           errBox.hidden = true;
           csvArea.value = txt;
         })
         .catch((err) => {
+          if (closed || this.disposed || uploadAc.signal.aborted) return;
           const msg = err instanceof Error ? err.message : String(err);
           errBox.textContent = `Failed to read file: ${msg}`;
           errBox.hidden = false;
@@ -950,6 +1192,7 @@ export class ObsOverlayPicker {
     });
 
     submitBtn.addEventListener('click', () => {
+      if (closed || this.disposed || uploadAc.signal.aborted) return;
       errBox.hidden = true;
       submitBtn.disabled = true;
       submitBtn.textContent = 'Parsing...';
@@ -997,18 +1240,27 @@ export class ObsOverlayPicker {
         citation: uploadCitation,
       })
         .then((survey) => {
+          if (closed || this.disposed || uploadAc.signal.aborted) return;
+          const normalized = normalizeObsSurvey(survey);
+          if (!normalized) {
+            errBox.textContent = 'Uploaded survey payload was invalid.';
+            errBox.hidden = false;
+            return;
+          }
           uisfx.play('select');
-          this.selectedId = survey.id;
+          this.selectedId = normalized.id;
           this.selectedSubSample = null;
           this.syncButtonLabel();
-          this.opts.onChange({ survey, subSample: null });
+          this.opts.onChange({ survey: normalized, subSample: null });
           closeModal();
         })
         .catch((err) => {
+          if (closed || this.disposed || uploadAc.signal.aborted) return;
           errBox.textContent = err instanceof Error ? err.message : String(err);
           errBox.hidden = false;
         })
         .finally(() => {
+          if (closed || this.disposed || uploadAc.signal.aborted) return;
           submitBtn.disabled = false;
           submitBtn.textContent = 'Ingest & Overlay';
         });
@@ -1110,6 +1362,15 @@ export function drawObsEnvelopeBand(
     yTransform?: (y: number) => number;
   } = {},
 ): void {
+  if (
+    !band ||
+    !Array.isArray(band.band_x) ||
+    !Array.isArray(band.band_lo) ||
+    !Array.isArray(band.band_hi) ||
+    !Array.isArray(band.band_med)
+  ) {
+    return;
+  }
   const n = Math.min(band.band_x.length, band.band_lo.length, band.band_hi.length, band.band_med.length);
   if (n < 2) return;
   const tx = opts.xTransform ?? ((v: number) => v);
@@ -1123,12 +1384,14 @@ export function drawObsEnvelopeBand(
     if (!Number.isFinite(xv) || !Number.isFinite(yLo) || !Number.isFinite(yMed) || !Number.isFinite(yHi)) {
       continue;
     }
-    pts.push({
-      sx: mapX(xv),
-      syLo: mapY(yLo),
-      syMed: mapY(yMed),
-      syHi: mapY(yHi),
-    });
+    const sx = mapX(xv);
+    const syLo = mapY(yLo);
+    const syMed = mapY(yMed);
+    const syHi = mapY(yHi);
+    if (!Number.isFinite(sx) || !Number.isFinite(syLo) || !Number.isFinite(syMed) || !Number.isFinite(syHi)) {
+      continue;
+    }
+    pts.push({ sx, syLo, syMed, syHi });
   }
   if (pts.length < 2) return;
 
@@ -1174,12 +1437,14 @@ export function drawObsPoints(
   } = {},
 ): ObsScreenHit[] {
   const hits: ObsScreenHit[] = [];
+  if (!Array.isArray(points) || points.length === 0) return hits;
   const rBase = opts.markerRadius ?? 4.4;
   const xFn = opts.xTransform ?? ((p: ObsPoint) => p.x);
   const yFn = opts.yTransform ?? ((y: number) => y);
 
   ctx.save();
   for (const pt of points) {
+    if (!pt || typeof pt !== 'object') continue;
     const xVal = xFn(pt);
     const yVal = yFn(pt.y);
     if (!Number.isFinite(xVal) || !Number.isFinite(yVal)) continue;
@@ -1189,7 +1454,7 @@ export function drawObsPoints(
 
     hits.push({ pt, sx, sy, survey });
 
-    const sub = (pt.sub_sample ?? '').toLowerCase();
+    const sub = typeof pt.sub_sample === 'string' ? pt.sub_sample.toLowerCase() : '';
     const isSecondary = sub === 'passive' || sub === 'ncc';
     const strokeCol = isSecondary ? pal.secondaryStroke : pal.primaryStroke;
     const fillCol = isSecondary ? pal.secondaryFill : pal.primaryFill;
@@ -1198,22 +1463,26 @@ export function drawObsPoints(
 
     if (pt.limit_flag === 'detection') {
       // Asymmetric vertical error bar + crisp end caps
+      const errLo = Number.isFinite(pt.y_err_lo) ? Math.max(0, pt.y_err_lo) : 0;
+      const errHi = Number.isFinite(pt.y_err_hi) ? Math.max(0, pt.y_err_hi) : 0;
       const [yLoVal, yHiVal] = opts.yErrTransform
-        ? opts.yErrTransform(pt.y, pt.y_err_lo, pt.y_err_hi)
-        : [yVal - pt.y_err_lo, yVal + pt.y_err_hi];
+        ? opts.yErrTransform(pt.y, errLo, errHi)
+        : [yVal - errLo, yVal + errHi];
       const syLo = mapY(yLoVal);
       const syHi = mapY(yHiVal);
 
-      ctx.strokeStyle = strokeCol;
-      ctx.lineWidth = isHov ? 1.8 : 1.3;
-      ctx.beginPath();
-      ctx.moveTo(sx, syHi);
-      ctx.lineTo(sx, syLo);
-      ctx.moveTo(sx - 3, syHi);
-      ctx.lineTo(sx + 3, syHi);
-      ctx.moveTo(sx - 3, syLo);
-      ctx.lineTo(sx + 3, syLo);
-      ctx.stroke();
+      if (Number.isFinite(syLo) && Number.isFinite(syHi)) {
+        ctx.strokeStyle = strokeCol;
+        ctx.lineWidth = isHov ? 1.8 : 1.3;
+        ctx.beginPath();
+        ctx.moveTo(sx, syHi);
+        ctx.lineTo(sx, syLo);
+        ctx.moveTo(sx - 3, syHi);
+        ctx.lineTo(sx + 3, syHi);
+        ctx.moveTo(sx - 3, syLo);
+        ctx.lineTo(sx + 3, syLo);
+        ctx.stroke();
+      }
 
       // CVD-safe marker: diamond for primary (SF/SCC/All), hollow square for secondary (Passive/NCC)
       ctx.beginPath();
@@ -1305,9 +1574,11 @@ export function formatObsPointTooltip(hit: ObsScreenHit): string {
   const { pt, survey } = hit;
   const limPrefix =
     pt.limit_flag === 'upper_limit' ? '< ' : pt.limit_flag === 'lower_limit' ? '> ' : '';
+  const errHi = Number.isFinite(pt.y_err_hi) ? pt.y_err_hi : 0;
+  const errLo = Number.isFinite(pt.y_err_lo) ? pt.y_err_lo : 0;
   const errStr =
     pt.limit_flag === 'detection'
-      ? ` (+${pt.y_err_hi.toFixed(2)}/-${pt.y_err_lo.toFixed(2)})`
+      ? ` (+${errHi.toFixed(2)}/-${errLo.toFixed(2)})`
       : pt.limit_flag === 'upper_limit'
         ? ' (Upper Limit)'
         : ' (Lower Limit)';
@@ -1320,8 +1591,13 @@ export function formatObsPointTooltip(hit: ObsScreenHit): string {
     typeof pt.x_alt === 'number' && Number.isFinite(pt.x_alt)
       ? ` (${pt.x_alt.toFixed(xAltDigits)}${xAltUnit ? ` ${xAltUnit}` : ''})`
       : '';
-  const yFmt = Math.abs(pt.y) >= 1e-2 && Math.abs(pt.y) < 1e4 ? pt.y.toFixed(2) : pt.y.toExponential(2);
-  return `${survey.short_label}${subTag}\n${nameTag}x = ${pt.x.toFixed(2)} ${survey.x_unit}${xAltStr}, ${ionTag}${limPrefix}${yFmt}${errStr}\n${survey.citation}`;
+  const xFmt = Number.isFinite(pt.x) ? pt.x.toFixed(2) : 'N/A';
+  const yFmt = !Number.isFinite(pt.y)
+    ? 'N/A'
+    : Math.abs(pt.y) >= 1e-2 && Math.abs(pt.y) < 1e4
+      ? pt.y.toFixed(2)
+      : pt.y.toExponential(2);
+  return `${survey.short_label}${subTag}\n${nameTag}x = ${xFmt} ${survey.x_unit}${xAltStr}, ${ionTag}${limPrefix}${yFmt}${errStr}\n${survey.citation}`;
 }
 
 export function renderScorecardIntoElement(
@@ -1334,27 +1610,34 @@ export function renderScorecardIntoElement(
     el.innerHTML = '';
     return;
   }
-  const pStr = result.ks_p < 0.001 ? '<0.001' : result.ks_p.toFixed(2);
-  const sign = result.median_offset >= 0 ? '+' : '';
-  const offStr = `${sign}${result.median_offset.toFixed(2)}${unitSuffix ? ` ${unitSuffix}` : ''}`;
+  const ksD = Number.isFinite(result.ks_d) ? result.ks_d : 0;
+  const ksP = Number.isFinite(result.ks_p) ? result.ks_p : 1;
+  const chi2Red = Number.isFinite(result.chi2_red) ? result.chi2_red : 0;
+  const medOffset = Number.isFinite(result.median_offset) ? result.median_offset : 0;
+  const madScatter = Number.isFinite(result.mad_scatter) ? result.mad_scatter : 0;
+  const dof = Number.isFinite(result.dof) ? result.dof : 0;
+  const limFrac = Number.isFinite(result.limit_satisfaction_frac) ? result.limit_satisfaction_frac : 0;
+  const pStr = ksP < 0.001 ? '<0.001' : ksP.toFixed(2);
+  const sign = medOffset >= 0 ? '+' : '';
+  const offStr = `${sign}${medOffset.toFixed(2)}${unitSuffix ? ` ${unitSuffix}` : ''}`;
   el.hidden = false;
   el.setAttribute(
     'data-tooltip',
     [
-      `${result.survey_name} (${result.survey_citation})`,
-      `2-Sample KS: D = ${result.ks_d.toFixed(3)}, p = ${result.ks_p.toExponential(2)} (N_sim=${result.n_sim}, N_det=${result.n_det}, N_lim=${result.n_limits})`,
-      `Survival-Aware Chi2_nu = ${result.chi2_red.toFixed(2)} (dof=${result.dof}, limits satisfied ${(result.limit_satisfaction_frac * 100).toFixed(0)}%)`,
-      `Median Offset = ${offStr}, MAD Scatter = ${result.mad_scatter.toFixed(2)} ${unitSuffix}`,
-      `ApJ LaTeX: ${result.latex_row}`,
+      `${result.survey_name ?? ''} (${result.survey_citation ?? ''})`,
+      `2-Sample KS: D = ${ksD.toFixed(3)}, p = ${ksP.toExponential(2)} (N_sim=${result.n_sim}, N_det=${result.n_det}, N_lim=${result.n_limits})`,
+      `Survival-Aware Chi2_nu = ${chi2Red.toFixed(2)} (dof=${dof}, limits satisfied ${(limFrac * 100).toFixed(0)}%)`,
+      `Median Offset = ${offStr}, MAD Scatter = ${madScatter.toFixed(2)} ${unitSuffix}`,
+      `ApJ LaTeX: ${result.latex_row ?? ''}`,
     ].join('\n'),
   );
 
   el.innerHTML = `
-    <span>KS <span class="obs-scorecard-val cgs-math"><var class="cgs-var">D</var>=${result.ks_d.toFixed(2)} <var class="cgs-var">p</var>=${pStr}</span></span>
+    <span>KS <span class="obs-scorecard-val cgs-math"><var class="cgs-var">D</var>=${ksD.toFixed(2)} <var class="cgs-var">p</var>=${escapeHtml(pStr)}</span></span>
     <span class="obs-scorecard-sep">|</span>
-    <span>${formatMathHtml('chi^2_nu')}=<span class="obs-scorecard-val">${result.chi2_red.toFixed(2)}</span></span>
+    <span>${formatMathHtml('chi^2_nu')}=<span class="obs-scorecard-val">${chi2Red.toFixed(2)}</span></span>
     <span class="obs-scorecard-sep">|</span>
-    <span>Δ=<span class="obs-scorecard-val">${offStr}</span></span>
+    <span>Δ=<span class="obs-scorecard-val">${escapeHtml(offStr)}</span></span>
     <span class="obs-scorecard-sep">|</span>
     <button type="button" class="obs-bibtex-btn" data-obs-copy-bibtex data-tooltip="Copy BibTeX citation & ApJ LaTeX row">BibTeX</button>
   `;
@@ -1363,14 +1646,17 @@ export function renderScorecardIntoElement(
   btn?.addEventListener('click', (e) => {
     e.stopPropagation();
     uisfx.play('click');
-    const payload = `${result.bibtex}\n% ${result.latex_row}\n`;
+    const payload = `${typeof result.bibtex === 'string' ? result.bibtex : ''}\n% ${typeof result.latex_row === 'string' ? result.latex_row : ''}\n`;
     void copyBibtexSafe(payload).then((ok) => {
-      if (btn && ok) {
-        btn.textContent = 'Copied';
-        window.setTimeout(() => {
-          btn.textContent = 'BibTeX';
-        }, 1200);
-      }
+      if (!btn || !btn.isConnected || !ok) return;
+      const prevTimer = bibtexResetTimers.get(btn);
+      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      btn.textContent = 'Copied';
+      const timerId = window.setTimeout(() => {
+        bibtexResetTimers.delete(btn);
+        if (btn.isConnected) btn.textContent = 'BibTeX';
+      }, 1200);
+      bibtexResetTimers.set(btn, timerId);
     });
   });
 }
