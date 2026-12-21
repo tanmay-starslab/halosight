@@ -223,7 +223,10 @@ var StandaloneTooltipSettingsStore = class {
     if (changed.size === 0) return;
     const snap = { ...this.current };
     for (const listener of this.listeners) {
-      listener(snap, changed);
+      try {
+        listener(snap, changed);
+      } catch {
+      }
     }
   }
   subscribe(listener) {
@@ -914,6 +917,17 @@ var TOOLTIP_ELEMENT_ID = "cgs-unified-tooltip";
 var AUTO_ARIA_LABEL_ATTR = "data-cgs-auto-aria-label";
 var AUTO_TOOLTIP_ATTR = "data-cgs-auto-tooltip";
 var CROSS_FRAME_HIDE_MSG_TYPE = "cgs-hide-tooltip";
+var MAX_SHOW_DELAY_MS = 1e4;
+function safeContains(container, node) {
+  if (!container || !node || typeof node !== "object" || typeof container.contains !== "function") {
+    return false;
+  }
+  try {
+    return container.contains(node);
+  } catch {
+    return false;
+  }
+}
 var TAURI_ORIGINS = /* @__PURE__ */ new Set([
   "tauri://localhost",
   "http://tauri.localhost",
@@ -923,20 +937,21 @@ function isLoopbackHost(hostname) {
   return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
 }
 function isAllowedTooltipOrigin(origin) {
-  if (typeof window === "undefined" || !window.location) return false;
-  const expected = window.location.origin;
-  if (expected === "null") return origin === "null";
-  if (origin === expected) return true;
-  if (isLoopbackHost(window.location.hostname) && TAURI_ORIGINS.has(origin)) {
-    return true;
-  }
-  if (TAURI_ORIGINS.has(expected)) {
-    try {
+  if (typeof origin !== "string" || origin.length === 0) return false;
+  try {
+    if (typeof window === "undefined" || !window.location) return false;
+    const expected = window.location.origin;
+    if (expected === "null") return origin === "null";
+    if (origin === expected) return true;
+    if (isLoopbackHost(window.location.hostname) && TAURI_ORIGINS.has(origin)) {
+      return true;
+    }
+    if (TAURI_ORIGINS.has(expected)) {
       const parsed = new URL(origin);
       return (parsed.protocol === "http:" || parsed.protocol === "https:") && isLoopbackHost(parsed.hostname);
-    } catch {
-      return false;
     }
+  } catch {
+    return false;
   }
   return false;
 }
@@ -997,7 +1012,7 @@ function shouldPromoteTitle(el) {
   return el.hasAttribute("title");
 }
 function promoteNativeTitle(el) {
-  if (!shouldPromoteTitle(el)) return null;
+  if (!isElementLike(el) || !shouldPromoteTitle(el)) return null;
   const raw = el.getAttribute("title");
   el.removeAttribute("title");
   if (raw === null) return null;
@@ -1035,6 +1050,7 @@ function promoteNativeTitle(el) {
   return null;
 }
 function syncTooltipAriaLabel(el) {
+  if (!isElementLike(el)) return;
   if (el.hasAttribute("data-cgs-title")) return;
   const text = (el.getAttribute("data-tooltip") ?? "").trim();
   const isAutoAria = el.getAttribute(AUTO_ARIA_LABEL_ATTR) === "1";
@@ -1051,6 +1067,7 @@ function syncTooltipAriaLabel(el) {
   el.setAttribute(AUTO_ARIA_LABEL_ATTR, "1");
 }
 function promoteSubtreeTitles(root) {
+  if (!root || typeof root !== "object") return;
   if (isElementLike(root)) {
     promoteNativeTitle(root);
     syncTooltipAriaLabel(root);
@@ -1098,8 +1115,9 @@ function extractLegacyShortcut(raw) {
   return { text: stripped, shortcut: candidate };
 }
 function tipLinesHtml(text) {
+  const raw = String(text ?? "");
   const open = (s) => (s.match(/[([{]/g) ?? []).length - (s.match(/[)\]}]/g) ?? []).length;
-  const pieces = text.split(/(\s+\|\s+)/);
+  const pieces = raw.split(/(\s+\|\s+)/);
   const lines = [pieces[0]];
   for (let i = 1; i < pieces.length; i += 2) {
     const last = lines.length - 1;
@@ -1142,6 +1160,7 @@ function parseSingleLineOrMultiline(raw, explicitPhysics, explicitShortcut, plac
   };
 }
 function parseTooltipPayload(el) {
+  if (!isElementLike(el)) return null;
   if (el.hasAttribute("data-tip-ignore")) return null;
   promoteNativeTitle(el);
   const explicitTitle = (el.getAttribute("data-tip-title") ?? "").trim();
@@ -1173,13 +1192,23 @@ function hasRenderedOpenMenu(doc) {
   const openers = doc.querySelectorAll("[aria-haspopup]");
   for (let i = 0; i < openers.length; i++) {
     const o = openers[i];
-    if (o.getAttribute("aria-haspopup") === "menu" && o.getAttribute("aria-expanded") === "true" && (typeof o.getClientRects !== "function" || o.getClientRects().length > 0)) {
+    let isRendered = true;
+    if (typeof o.getClientRects === "function") {
+      try {
+        const rects = o.getClientRects();
+        isRendered = rects ? rects.length > 0 : true;
+      } catch {
+        isRendered = true;
+      }
+    }
+    if (o.getAttribute("aria-haspopup") === "menu" && o.getAttribute("aria-expanded") === "true" && isRendered) {
       return true;
     }
   }
   return false;
 }
 function anchorPopupOpen(anchor) {
+  if (!isElementLike(anchor)) return false;
   if (anchor.getAttribute("aria-expanded") !== "true") return false;
   const ctrlId = anchor.getAttribute("aria-controls");
   const doc = anchor.ownerDocument ?? (typeof document !== "undefined" ? document : null);
@@ -1239,9 +1268,10 @@ function sanitizeTooltipHtml(html) {
   );
 }
 function setSafeTooltipSlot(slot, text) {
-  const rendered = tipLinesHtml(text);
+  const safeText = String(text ?? "");
+  const rendered = tipLinesHtml(safeText);
   if (!rendered.includes("<")) {
-    slot.textContent = text;
+    slot.textContent = safeText;
   } else {
     slot.innerHTML = sanitizeTooltipHtml(rendered);
   }
@@ -1360,7 +1390,8 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     this.onMessageBound = (e) => {
       const msgEv = e;
       const data = msgEv?.data;
-      if (!data || typeof data !== "object") return;
+      if (!data || typeof data !== "object" || Array.isArray(data)) return;
+      if (!Object.prototype.hasOwnProperty.call(data, "type")) return;
       const msgType = data.type;
       if (msgType !== CROSS_FRAME_HIDE_MSG_TYPE && msgType !== "cgs-settings-sync") {
         return;
@@ -1526,7 +1557,7 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
               this.renderForAnchor(this.activeAnchor);
             }
           } else if (rec.type === "attributes" && (rec.attributeName === "disabled" || rec.attributeName === "hidden" || rec.attributeName === "data-tip-ignore") && isElementLike(rec.target)) {
-            const affectsActive = this.activeAnchor !== null && (this.activeAnchor === rec.target || typeof rec.target.contains === "function" && rec.target.contains(this.activeAnchor));
+            const affectsActive = this.activeAnchor !== null && (this.activeAnchor === rec.target || safeContains(rec.target, this.activeAnchor));
             if (affectsActive && this.activeAnchor) {
               const target = rec.target;
               const anchor = this.activeAnchor;
@@ -1562,24 +1593,29 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
           this.hide();
         }
       });
-      this.observer.observe(observeRoot, {
-        subtree: true,
-        childList: true,
-        attributes: true,
-        attributeFilter: [
-          "title",
-          "data-tooltip",
-          "data-tip",
-          "data-tip-title",
-          "data-tip-physics",
-          "data-tip-shortcut",
-          "data-tip-placement",
-          "data-tip-ignore",
-          "aria-expanded",
-          "disabled",
-          "hidden"
-        ]
-      });
+      try {
+        this.observer.observe(observeRoot, {
+          subtree: true,
+          childList: true,
+          attributes: true,
+          attributeFilter: [
+            "title",
+            "data-tooltip",
+            "data-tip",
+            "data-tip-title",
+            "data-tip-physics",
+            "data-tip-shortcut",
+            "data-tip-placement",
+            "data-tip-ignore",
+            "aria-expanded",
+            "disabled",
+            "hidden"
+          ]
+        });
+      } catch {
+        this.observer.disconnect();
+        this.observer = null;
+      }
     }
     doc.addEventListener("pointerenter", this.onPointerEnterBound, true);
     doc.addEventListener("pointerover", this.onPointerOverBound, true);
@@ -1653,7 +1689,7 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
   }
   handlePointerOver(e) {
     if (e.pointerType === "touch") return;
-    if (this.el && e.target && typeof this.el.contains === "function" && this.el.contains(e.target)) {
+    if (safeContains(this.el, e.target)) {
       this.clearHideTimer();
       return;
     }
@@ -1682,20 +1718,18 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     if (!this.activeAnchor) return;
     const related = e.relatedTarget;
     if (related) {
-      if (typeof this.activeAnchor.contains === "function" && this.activeAnchor.contains(related) || findTooltipAnchor(related) === this.activeAnchor) {
+      if (safeContains(this.activeAnchor, related) || findTooltipAnchor(related) === this.activeAnchor) {
         this.clearHideTimer();
         return;
       }
-      if (this.el && typeof this.el.contains === "function" && this.el.contains(related)) {
+      if (safeContains(this.el, related)) {
         this.clearHideTimer();
         return;
       }
     }
     const target = e.target;
-    const fromAnchor = !target || typeof this.activeAnchor.contains === "function" && this.activeAnchor.contains(target) || findTooltipAnchor(target) === this.activeAnchor;
-    const fromTooltip = Boolean(
-      this.el && target && typeof this.el.contains === "function" && this.el.contains(target)
-    );
+    const fromAnchor = !target || safeContains(this.activeAnchor, target) || findTooltipAnchor(target) === this.activeAnchor;
+    const fromTooltip = safeContains(this.el, target);
     if (!fromAnchor && !fromTooltip) return;
     this.scheduleHide();
   }
@@ -1730,13 +1764,13 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
   handleFocusOut(e) {
     if (!this.activeAnchor) return;
     const target = e.target;
-    const fromAnchor = !target || target === this.activeAnchor || typeof this.activeAnchor.contains === "function" && this.activeAnchor.contains(target) || findTooltipAnchor(target) === this.activeAnchor;
+    const fromAnchor = !target || target === this.activeAnchor || safeContains(this.activeAnchor, target) || findTooltipAnchor(target) === this.activeAnchor;
     const fromTooltip = Boolean(
-      this.el && target && (target === this.el || typeof this.el.contains === "function" && this.el.contains(target))
+      this.el && target && (target === this.el || safeContains(this.el, target))
     );
     if (!fromAnchor && !fromTooltip) return;
     const related = e.relatedTarget;
-    if (related && (typeof this.activeAnchor.contains === "function" && this.activeAnchor.contains(related) || findTooltipAnchor(related) === this.activeAnchor || this.el && typeof this.el.contains === "function" && this.el.contains(related))) {
+    if (related && (safeContains(this.activeAnchor, related) || findTooltipAnchor(related) === this.activeAnchor || safeContains(this.el, related))) {
       return;
     }
     this.hide();
@@ -1751,7 +1785,7 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     const doc = this.installedDoc ?? (typeof document !== "undefined" ? document : null);
     const isScrollContainer = isElementLike(target) && target !== doc?.documentElement && target !== doc?.body;
     if (isScrollContainer) {
-      if (typeof target.contains === "function" && !target.contains(this.activeAnchor)) {
+      if (typeof target.contains === "function" && !safeContains(target, this.activeAnchor)) {
         return;
       }
       if (!this.visible) {
@@ -1899,7 +1933,7 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     this.clearTimer();
     this.unlinkDescribedBy();
     this.activeAnchor = anchor;
-    const safeDelay = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 0;
+    const safeDelay = Number.isFinite(delayMs) ? Math.min(MAX_SHOW_DELAY_MS, Math.max(0, delayMs)) : 0;
     if (this.visible || safeDelay <= 0) {
       this.renderForAnchor(anchor);
       return;

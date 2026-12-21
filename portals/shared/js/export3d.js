@@ -18,8 +18,47 @@ const SUB = Array.from({length: ACC_N}, (_, i) =>
   i ? [((0.5 + i * 0.7548776662) % 1) - 0.5, ((0.5 + i * 0.5698402910) % 1) - 0.5] : [0, 0]
 );
 
-const escXml = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;"})[c]);
+const hasOwn = (obj, key) => typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key);
+function stripControlChars(str, keepXmlWhitespace = false) {
+  const s = String(str ?? "");
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    if (keepXmlWhitespace) {
+      if (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) continue;
+    } else if (code < 0x20 || code === 0x7f) {
+      continue;
+    }
+    out += s[i];
+  }
+  return out;
+}
+function sanitizeDownloadFilename(filename) {
+  const raw = String(filename || "export");
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    const code = raw.charCodeAt(i);
+    out += (code === 0 || code === 10 || code === 13 || ch === "/" || ch === "\\") ? "_" : ch;
+  }
+  return out;
+}
+const escXml = s => stripControlChars(s, true)
+  .replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;"})[c]);
 const escHtml = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
+function sanitizeSafeHref(url) {
+  const raw = stripControlChars(url, false).trim();
+  if (!raw) return "#";
+  if (/^(?:\/(?![/\\])|\.\.?\/|\?|#)/.test(raw)) return raw;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") return raw;
+  } catch { /* fall through */ }
+  return "#";
+}
+function sanitizePngDataUrl(url) {
+  return typeof url === "string" && /^data:image\/png;base64,[A-Za-z0-9+/=]+$/.test(url) ? url : "";
+}
 const LATEX_ESC_MAP = {
   "\\": "\\textbackslash{}",
   "#": "\\#",
@@ -40,7 +79,12 @@ function decodePngDataUrl(dataUrl) {
   const prefix = "data:image/png;base64,";
   if (!dataUrl.startsWith(prefix)) return null;
   if (typeof atob !== "function") return null;
-  const bin = atob(dataUrl.slice(prefix.length));
+  let bin;
+  try {
+    bin = atob(dataUrl.slice(prefix.length));
+  } catch {
+    return null;
+  }
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes.length >= 33 ? bytes : null;
@@ -57,29 +101,53 @@ function getStageBackdrop(viewer, oldBg) {
   if (pfx?.backdrop === "deep-space") {
     return { hex: BG_HEX, rgb: BG_RGB, vec: [BG_RGB[0] / 255, BG_RGB[1] / 255, BG_RGB[2] / 255] };
   }
-  if (oldBg && (oldBg.r > 0.5 || oldBg.g > 0.5 || oldBg.b > 0.5)) {
-    const r = Math.round(oldBg.r * 255);
-    const g = Math.round(oldBg.g * 255);
-    const b = Math.round(oldBg.b * 255);
+  if (
+    oldBg &&
+    Number.isFinite(oldBg.r) &&
+    Number.isFinite(oldBg.g) &&
+    Number.isFinite(oldBg.b) &&
+    (oldBg.r > 0.5 || oldBg.g > 0.5 || oldBg.b > 0.5)
+  ) {
+    const cr = Math.max(0, Math.min(1, oldBg.r));
+    const cg = Math.max(0, Math.min(1, oldBg.g));
+    const cb = Math.max(0, Math.min(1, oldBg.b));
+    const r = Math.round(cr * 255);
+    const g = Math.round(cg * 255);
+    const b = Math.round(cb * 255);
     return {
       hex: `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`,
       rgb: [r, g, b],
-      vec: [oldBg.r, oldBg.g, oldBg.b],
+      vec: [cr, cg, cb],
     };
   }
   return { hex: BG_HEX, rgb: BG_RGB, vec: [BG_RGB[0] / 255, BG_RGB[1] / 255, BG_RGB[2] / 255] };
 }
 
 function triggerDownload(blob, filename) {
-  if (typeof document === "undefined") return;
+  if (
+    typeof document === "undefined" ||
+    !document.body ||
+    !blob ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return;
+  }
   const a = document.createElement("a");
   const url = URL.createObjectURL(blob);
   a.href = url;
-  a.download = filename;
+  a.download = sanitizeDownloadFilename(filename);
   document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 5000);
+  try {
+    a.click();
+  } finally {
+    a.remove();
+    if (typeof setTimeout === "function") {
+      setTimeout(() => {
+        try { URL.revokeObjectURL?.(url); } catch { /* ignore revoke errors */ }
+      }, 5000);
+    }
+  }
 }
 
 /* ---- PNG 400 DPI pHYs chunk injector ---- */
@@ -100,10 +168,19 @@ function crc32(buf, start, end) {
 }
 
 export function injectPngDpi(pngBytes, dpi = 400) {
+  if (pngBytes == null) return new Uint8Array(0);
   const u8 = pngBytes instanceof Uint8Array ? pngBytes : new Uint8Array(pngBytes);
   // PNG signature (8 bytes) + IHDR chunk (4 len + 4 type + 13 data + 4 crc = 25 bytes) -> offset 33
-  if (u8.length < 33 || u8[0] !== 0x89 || u8[1] !== 0x50 || u8[2] !== 0x4e || u8[3] !== 0x47) return u8;
-  const ppm = Math.round(dpi / 0.0254); // 400 dpi = 15748 pixels per meter
+  if (
+    u8.length < 33 ||
+    u8[0] !== 0x89 || u8[1] !== 0x50 || u8[2] !== 0x4e || u8[3] !== 0x47 ||
+    u8[4] !== 0x0d || u8[5] !== 0x0a || u8[6] !== 0x1a || u8[7] !== 0x0a
+  ) {
+    return u8;
+  }
+  const safeDpi = Number(dpi);
+  if (!Number.isFinite(safeDpi) || safeDpi <= 0) return u8;
+  const ppm = Math.min(0xffffffff, Math.max(1, Math.round(safeDpi / 0.0254))); // 400 dpi = 15748 pixels per meter
   const phys = new Uint8Array(21);
   const dv = new DataView(phys.buffer);
   dv.setUint32(0, 9, false); // chunk data length = 9
@@ -252,7 +329,7 @@ export function layoutCMText(str) {
           ast: ["sy", "ast"], star: ["sy", "star"],
           langle: ["ex", "langle"], rangle: ["ex", "rangle"]
         };
-        if (SYM_MAP[cmd]) {
+        if (hasOwn(SYM_MAP, cmd)) {
           const [fk, gk] = SYM_MAP[cmd];
           const [adv, d] = lookupGlyph(fk, gk);
           if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv});
@@ -262,26 +339,26 @@ export function layoutCMText(str) {
         continue;
       }
       // Unicode symbol shorthands
-      if (ch === "Δ") { const [adv, d] = lookupGlyph("r", "Delta"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "σ") { const [adv, d] = lookupGlyph("i", "sigma"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "μ") { const [adv, d] = lookupGlyph("i", "mu"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "φ") { const [adv, d] = lookupGlyph("i", "phi"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "γ") { const [adv, d] = lookupGlyph("i", "gamma"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "⟨") { const [adv, d] = lookupGlyph("ex", "langle"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "⟩") { const [adv, d] = lookupGlyph("ex", "rangle"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "☉") { const [adv, d] = lookupGlyph("sy", "odot"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "∝") { const [adv, d] = lookupGlyph("sy", "propto"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "±") { const [adv, d] = lookupGlyph("sy", "pm"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "×") { const [adv, d] = lookupGlyph("sy", "times"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
-      if (ch === "°") { const [adv, d] = lookupGlyph("sy", "circ"); glyphs.push({d, x: cursorX, y: yOff + 380 * scale, scale: scale * 0.7, adv}); cursorX += adv * scale * 0.7; i++; continue; }
+      if (ch === "Δ") { const [adv, d] = lookupGlyph("r", "Delta"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "σ") { const [adv, d] = lookupGlyph("i", "sigma"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "μ") { const [adv, d] = lookupGlyph("i", "mu"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "φ") { const [adv, d] = lookupGlyph("i", "phi"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "γ") { const [adv, d] = lookupGlyph("i", "gamma"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "⟨") { const [adv, d] = lookupGlyph("ex", "langle"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "⟩") { const [adv, d] = lookupGlyph("ex", "rangle"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "☉") { const [adv, d] = lookupGlyph("sy", "odot"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "∝") { const [adv, d] = lookupGlyph("sy", "propto"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "±") { const [adv, d] = lookupGlyph("sy", "pm"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "×") { const [adv, d] = lookupGlyph("sy", "times"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "°") { const [adv, d] = lookupGlyph("sy", "circ"); if (d) glyphs.push({d, x: cursorX, y: yOff + 380 * scale, scale: scale * 0.7, adv}); cursorX += adv * scale * 0.7; i++; continue; }
       if (ch === "−" || (ch === "-" && (inMath || /^[\d.]/.test(text.slice(i + 1))) && !(i > 0 && /[a-zA-Z0-9]/.test(text[i - 1]) && !inMath))) {
         const [adv, d] = lookupGlyph("sy", "minus");
-        glyphs.push({d, x: cursorX, y: yOff, scale, adv});
+        if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv});
         cursorX += adv * scale;
         i++;
         continue;
       }
-      if (ch === "*") { const [adv, d] = lookupGlyph("sy", "*"); glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
+      if (ch === "*") { const [adv, d] = lookupGlyph("sy", "*"); if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv}); cursorX += adv * scale; i++; continue; }
       if (ch === " ") {
         cursorX += (inMath ? 220 : 333.3) * scale;
         i++;
@@ -301,7 +378,9 @@ export function layoutCMText(str) {
 }
 
 export function measureCMText(str, fontSizePt) {
-  return layoutCMText(str).widthEm * fontSizePt;
+  const fs = Number(fontSizePt);
+  if (!Number.isFinite(fs) || fs <= 0) return 0;
+  return layoutCMText(str).widthEm * fs;
 }
 
 // Parse path string "M... L... Q... C... Z" into command tokens
@@ -318,18 +397,22 @@ function parseGlyphOps(d) {
 }
 
 // Render Computer Modern string onto a 2D Canvas context (y-down coordinates)
-export function drawCMCanvas(ctx, str, x, y, fontSizePx, {align = "left", color = "#111111", rotateDeg = 0} = {}) {
+export function drawCMCanvas(ctx, str, x, y, fontSizePx, opts = {}) {
+  const {align = "left", color = "#111111", rotateDeg = 0} = opts && typeof opts === "object" ? opts : {};
+  const fs = Number(fontSizePx), px = Number(x), py = Number(y);
+  if (!ctx || !Number.isFinite(fs) || fs <= 0 || !Number.isFinite(px) || !Number.isFinite(py)) return 0;
+  const rot = Number.isFinite(+rotateDeg) ? +rotateDeg : 0;
   const layout = layoutCMText(str);
-  const totalW = layout.widthEm * fontSizePx;
+  const totalW = layout.widthEm * fs;
   ctx.save();
-  ctx.translate(x, y);
-  if (rotateDeg) ctx.rotate((rotateDeg * Math.PI) / 180);
+  ctx.translate(px, py);
+  if (rot) ctx.rotate((rot * Math.PI) / 180);
   let x0 = 0;
   if (align === "center") x0 = -totalW / 2;
   else if (align === "right") x0 = -totalW;
 
   ctx.fillStyle = color;
-  const unit = fontSizePx / 1000;
+  const unit = fs / 1000;
   for (const g of layout.glyphs) {
     if (!g.d) continue;
     const gx = x0 + g.x * unit;
@@ -351,20 +434,27 @@ export function drawCMCanvas(ctx, str, x, y, fontSizePx, {align = "left", color 
 
 // Render Computer Modern string into PDF 1.4 vector path commands (y-up coordinates!)
 // Converts quadratic Beziers (Q x1 y1 x2 y2) to exact cubic Beziers (c) for PDF 1.4.
-export function drawCMPdf(cmds, str, x, y, fontSizePt, {align = "left", rgb = [0.07, 0.07, 0.07], rotateDeg = 0} = {}) {
+export function drawCMPdf(cmds, str, x, y, fontSizePt, opts = {}) {
+  const {align = "left", rgb = [0.07, 0.07, 0.07], rotateDeg = 0} = opts && typeof opts === "object" ? opts : {};
+  const fs = Number(fontSizePt), sx = Number(x), sy = Number(y);
+  if (!Array.isArray(cmds) || !Number.isFinite(fs) || fs <= 0 || !Number.isFinite(sx) || !Number.isFinite(sy)) return 0;
+  const rot = Number.isFinite(+rotateDeg) ? +rotateDeg : 0;
+  const rgbSafe = Array.isArray(rgb) && rgb.length >= 3
+    ? rgb.slice(0, 3).map(v => Number.isFinite(+v) ? Math.max(0, Math.min(1, +v)) : 0)
+    : [0.07, 0.07, 0.07];
   const layout = layoutCMText(str);
-  const totalW = layout.widthEm * fontSizePt;
+  const totalW = layout.widthEm * fs;
   let x0 = 0;
   if (align === "center") x0 = -totalW / 2;
   else if (align === "right") x0 = -totalW;
 
-  const rad = (rotateDeg * Math.PI) / 180;
+  const rad = (rot * Math.PI) / 180;
   const cos = Math.cos(rad), sin = Math.sin(rad);
-  const tx = (px, py) => +(x + px * cos - py * sin).toFixed(2);
-  const ty = (px, py) => +(y + px * sin + py * cos).toFixed(2);
+  const tx = (px, py) => +(sx + px * cos - py * sin).toFixed(2);
+  const ty = (px, py) => +(sy + px * sin + py * cos).toFixed(2);
 
-  cmds.push("q", `${rgb[0].toFixed(3)} ${rgb[1].toFixed(3)} ${rgb[2].toFixed(3)} rg`);
-  const unit = fontSizePt / 1000;
+  cmds.push("q", `${rgbSafe[0].toFixed(3)} ${rgbSafe[1].toFixed(3)} ${rgbSafe[2].toFixed(3)} rg`);
+  const unit = fs / 1000;
   for (const g of layout.glyphs) {
     if (!g.d) continue;
     const gx = x0 + g.x * unit;
@@ -402,14 +492,20 @@ export function drawCMPdf(cmds, str, x, y, fontSizePt, {align = "left", rgb = [0
 }
 
 // Render Computer Modern string into SVG <g><path .../></g> elements (y-down coordinates)
-export function drawCMSvg(str, x, y, fontSizePx, {align = "left", color = "#111111", rotateDeg = 0} = {}) {
+export function drawCMSvg(str, x, y, fontSizePx, opts = {}) {
+  const {align = "left", color = "#111111", rotateDeg = 0} = opts && typeof opts === "object" ? opts : {};
+  const fs = Number(fontSizePx);
+  if (!Number.isFinite(fs) || fs <= 0) return "";
+  const sx = Number.isFinite(+x) ? +x : 0;
+  const sy = Number.isFinite(+y) ? +y : 0;
+  const rot = Number.isFinite(+rotateDeg) ? +rotateDeg : 0;
   const layout = layoutCMText(str);
-  const totalW = layout.widthEm * fontSizePx;
+  const totalW = layout.widthEm * fs;
   let x0 = 0;
   if (align === "center") x0 = -totalW / 2;
   else if (align === "right") x0 = -totalW;
 
-  const unit = fontSizePx / 1000;
+  const unit = fs / 1000;
   const paths = [];
   for (const g of layout.glyphs) {
     if (!g.d) continue;
@@ -418,21 +514,25 @@ export function drawCMSvg(str, x, y, fontSizePx, {align = "left", color = "#1111
     const gs = +(g.scale * unit).toFixed(4);
     paths.push(`<path transform="translate(${gx},${gy}) scale(${gs},-${gs})" d="${g.d}"/>`);
   }
-  const tr = rotateDeg ? `translate(${x.toFixed(2)},${y.toFixed(2)}) rotate(${rotateDeg})` : `translate(${x.toFixed(2)},${y.toFixed(2)})`;
-  return `<g transform="${tr}" fill="${color}">${paths.join("")}</g>`;
+  const tr = rot ? `translate(${sx.toFixed(2)},${sy.toFixed(2)}) rotate(${rot})` : `translate(${sx.toFixed(2)},${sy.toFixed(2)})`;
+  return `<g transform="${tr}" fill="${escXml(color)}">${paths.join("")}</g>`;
 }
 
 // Word-wrap a LaTeX-aware string to a maximum width in points using Computer Modern metrics.
 // Keeps inline $...$ math expressions balanced across line breaks so math mode never leaks to the next line.
 export function wrapCMText(str, fontSizePt, maxWidthPt) {
-  const words = String(str ?? "").trim().split(/\s+/);
+  const trimmed = String(str ?? "").trim();
+  if (!trimmed) return [];
+  const fs = Number(fontSizePt), maxW = Number(maxWidthPt);
+  if (!Number.isFinite(fs) || fs <= 0 || !Number.isFinite(maxW) || maxW <= 0) return [trimmed];
+  const words = trimmed.split(/\s+/);
   const lines = [];
   let cur = "";
   const hasOddDollars = s => ((s.match(/\$/g) || []).length % 2) === 1;
   for (const w of words) {
     const cand = cur ? `${cur} ${w}` : w;
     const measureCand = hasOddDollars(cand) ? `${cand}$` : cand;
-    if (cur && measureCMText(measureCand, fontSizePt) > maxWidthPt) {
+    if (cur && measureCMText(measureCand, fs) > maxW) {
       if (hasOddDollars(cur)) {
         lines.push(`${cur}$`);
         cur = `$${w}`;
@@ -466,12 +566,13 @@ const DUST_LAW_SHORT = {
 };
 
 export function sceneMeta(viewer) {
-  const snap = typeof viewer.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : {};
-  const app = viewer.app || (typeof window !== "undefined" ? window.tngApp : null);
+  const v = viewer && typeof viewer === "object" ? viewer : {};
+  const snap = (typeof v.getSceneSnapshot === "function" ? v.getSceneSnapshot() : null) || {};
+  const app = v.app || (typeof window !== "undefined" ? window.tngApp : null);
   const cfg = app?.config || {};
-  const g = cfg.galaxy || viewer.manifest?.galaxy || {};
+  const g = cfg.galaxy || v.manifest?.galaxy || {};
   const galId = (typeof app?.galaxy === "function" ? app.galaxy() : null) ?? g.subhalo_id ?? g.id ?? "galaxy";
-  const gixList = cfg.galaxies?.list || [];
+  const gixList = Array.isArray(cfg.galaxies?.list) ? cfg.galaxies.list : [];
   const gixEntry = gixList.find(e => String(e?.id) === String(galId)) || null;
   const simRaw = String(gixEntry?.sim || g.sim || (/^m\d|^Romeo|^Juliet|^Romulus|^Remus|^Thelma|^Louise/i.test(String(galId)) ? "FIRE-2" : /^simba\d+_/i.test(String(galId)) ? "SIMBA" : /^(?:Au(?:\d+|L\d+|D\d+)(?:_L\d+)?|auriga_)/i.test(String(galId)) ? "Auriga" : /^tng100_/i.test(String(galId)) ? "TNG100-1" : /^tng300_/i.test(String(galId)) ? "TNG300-1" : /^illustris1?_/i.test(String(galId)) ? "Illustris-1" : /^agora_/i.test(String(galId)) ? "AGORA" : /^camels_/i.test(String(galId)) ? "CAMELS" : "TNG50-1"));
   const isFire = /fire/i.test(simRaw);
@@ -486,18 +587,20 @@ export function sceneMeta(viewer) {
   const noun = (isFire || isAuriga || isAgora || isCamels) ? "Halo" : isSimba ? "Galaxy" : "Subhalo";
   const nounLower = noun.toLowerCase();
   const snapshot = g.snapshot ?? g.snap ?? gixEntry?.snapshot ?? (isFire ? 600 : isSimba ? 151 : isAuriga ? 127 : isIllustris ? 135 : isAgora ? 336 : isCamels ? 90 : 99);
-  const z = g.redshift ?? gixEntry?.redshift ?? 0;
-  const species = viewer.species || snap.species || "nH";
-  const mode = viewer.mode || snap.mode || "integral";
-  const R200c = viewer.frame?.R200c || gixEntry?.R200c || g.R200c_kpc || 246.35;
+  const rawZ = g.redshift ?? gixEntry?.redshift ?? 0;
+  const z = Number.isFinite(+rawZ) ? +rawZ : 0;
+  const species = v.species || snap.species || "nH";
+  const mode = v.mode || snap.mode || "integral";
+  const rawR200c = [v.frame?.R200c, gixEntry?.R200c, g.R200c_kpc].find(x => Number.isFinite(+x) && +x > 0);
+  const R200c = rawR200c !== undefined ? +rawR200c : 246.35;
   const rawMstar = gixEntry?.Mstar ?? g.Mstar_Msun ?? g.Mstar ?? null;
   const rawM200c = gixEntry?.M200c ?? g.M200c_Msun ?? g.M200c ?? null;
   const logMstar = g.log_Mstar ?? g.logMstar ?? (Number.isFinite(+rawMstar) && +rawMstar > 0 ? +(Math.log10(+rawMstar)).toFixed(2) : null);
   const logM200c = g.log_M200c ?? g.logM200c ?? (Number.isFinite(+rawM200c) && +rawM200c > 0 ? +(Math.log10(+rawM200c)).toFixed(2) : null);
   const sfr = gixEntry?.SFR ?? g.SFR_Msun_yr ?? g.SFR ?? null;
   const dustLaw = snap.layers?.dustLaw || "skirt";
-  const dustLawName = DUST_LAW_NAMES[dustLaw] || DUST_LAW_NAMES.skirt;
-  const dustLawShort = DUST_LAW_SHORT[dustLaw] || DUST_LAW_SHORT.skirt;
+  const dustLawName = hasOwn(DUST_LAW_NAMES, dustLaw) ? DUST_LAW_NAMES[dustLaw] : DUST_LAW_NAMES.skirt;
+  const dustLawShort = hasOwn(DUST_LAW_SHORT, dustLaw) ? DUST_LAW_SHORT[dustLaw] : DUST_LAW_SHORT.skirt;
   return {
     prefix, sim: simRaw, isFire, snapshot, noun, nounLower, galId, z, species, mode,
     R200c, logMstar, logM200c, sfr, dustLaw, dustLawName, dustLawShort, snap, app
@@ -505,35 +608,42 @@ export function sceneMeta(viewer) {
 }
 
 export function formatGalaxyHeaderLines(m) {
-  const line1 = `${escLatex(m.sim)} (Snap ${m.snapshot})    ${escLatex(m.noun)} ${escLatex(m.galId)}    $z = ${Number(m.z).toFixed(2)}$`;
+  const meta = m && typeof m === "object" ? m : {};
+  const zNum = Number.isFinite(+meta.z) ? +meta.z : 0;
+  const r200Num = Number.isFinite(+meta.R200c) ? +meta.R200c : 0;
+  const line1 = `${escLatex(meta.sim)} (Snap ${escLatex(meta.snapshot ?? "")})    ${escLatex(meta.noun)} ${escLatex(meta.galId)}    $z = ${zNum.toFixed(2)}$`;
   const props = [];
-  if (m.logMstar !== null && Number.isFinite(+m.logMstar)) {
-    props.push(`$\\log_{10}(M_{*}/\\mathrm{M}_{\\odot}) = ${(+m.logMstar).toFixed(2)}$`);
+  if (meta.logMstar !== null && meta.logMstar !== undefined && Number.isFinite(+meta.logMstar)) {
+    props.push(`$\\log_{10}(M_{*}/\\mathrm{M}_{\\odot}) = ${(+meta.logMstar).toFixed(2)}$`);
   }
-  if (m.logM200c !== null && Number.isFinite(+m.logM200c)) {
-    props.push(`$\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M}_{\\odot}) = ${(+m.logM200c).toFixed(2)}$`);
+  if (meta.logM200c !== null && meta.logM200c !== undefined && Number.isFinite(+meta.logM200c)) {
+    props.push(`$\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M}_{\\odot}) = ${(+meta.logM200c).toFixed(2)}$`);
   }
-  props.push(`$R_{200\\mathrm{c}} = ${Math.round(m.R200c)}\\ \\mathrm{kpc}$`);
+  props.push(`$R_{200\\mathrm{c}} = ${Math.round(r200Num)}\\ \\mathrm{kpc}$`);
   const line2 = props.join("    ");
   return {line1, line2};
 }
 
 export function buildFilename(viewer, W, H, ext) {
   const {prefix, galId, species, mode} = sceneMeta(viewer);
-  const cleanGal = String(galId).replace(/[^a-zA-Z0-9_-]/g, "");
-  const cleanSp = String(species).replace(/[^a-zA-Z0-9_-]/g, "");
-  const cleanMd = String(mode).replace(/[^a-zA-Z0-9_-]/g, "");
-  if (W && H) return `${prefix}_${cleanGal}_${cleanSp}_${cleanMd}_${W}x${H}.${ext}`;
-  return `${prefix}_${cleanGal}_${cleanSp}_${cleanMd}.${ext}`;
+  const cleanGal = String(galId).replace(/[^a-zA-Z0-9_-]/g, "") || "galaxy";
+  const cleanSp = String(species).replace(/[^a-zA-Z0-9_-]/g, "") || "field";
+  const cleanMd = String(mode).replace(/[^a-zA-Z0-9_-]/g, "") || "mode";
+  const cleanExt = String(ext ?? "bin").replace(/[^a-zA-Z0-9]/g, "") || "bin";
+  if (Number.isFinite(+W) && +W > 0 && Number.isFinite(+H) && +H > 0) {
+    return `${prefix}_${cleanGal}_${cleanSp}_${cleanMd}_${Math.round(+W)}x${Math.round(+H)}.${cleanExt}`;
+  }
+  return `${prefix}_${cleanGal}_${cleanSp}_${cleanMd}.${cleanExt}`;
 }
 
 export function buildDeepLink(viewer) {
-  if (typeof viewer.getDeepLink === "function") return viewer.getDeepLink();
-  const snap = typeof viewer.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : {};
+  if (typeof viewer?.getDeepLink === "function") return viewer.getDeepLink();
+  const snap = (typeof viewer?.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : null) || {};
   const loc = typeof location !== "undefined" ? location : {origin: "https://galaxies.tanmaysingh.uk", pathname: "/tng50/", search: "", hash: ""};
   const parts = String(loc.search || "").replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|proj|fov|oz|ot)=/.test(x));
-  if (snap.camera) {
-    const c = snap.camera.position || [0, 0, 520], u = snap.camera.up || [0, 1, 0];
+  if (snap.camera && typeof snap.camera === "object") {
+    const c = Array.isArray(snap.camera.position) && snap.camera.position.length >= 3 ? snap.camera.position.slice(0, 3) : [0, 0, 520];
+    const u = Array.isArray(snap.camera.up) && snap.camera.up.length >= 3 ? snap.camera.up.slice(0, 3) : [0, 1, 0];
     parts.push("cam=" + [...c, ...u].map(r2).join(","));
     if (snap.camera.projection === "ortho") {
       parts.push("proj=ortho");
@@ -548,8 +658,15 @@ export function buildDeepLink(viewer) {
       parts.push("fov=" + Math.round(+snap.camera.fov));
     }
   }
-  if (snap.pivot && Math.hypot(snap.pivot[0], snap.pivot[1], snap.pivot[2]) > 0.5) {
-    parts.push("pv=" + snap.pivot.map(x => Math.round(x * 10) / 10).join(","));
+  if (
+    Array.isArray(snap.pivot) &&
+    snap.pivot.length >= 3 &&
+    Number.isFinite(+snap.pivot[0]) &&
+    Number.isFinite(+snap.pivot[1]) &&
+    Number.isFinite(+snap.pivot[2]) &&
+    Math.hypot(+snap.pivot[0], +snap.pivot[1], +snap.pivot[2]) > 0.5
+  ) {
+    parts.push("pv=" + snap.pivot.slice(0, 3).map(x => Math.round(+x * 10) / 10).join(","));
   }
   if (snap.mode === "volume" && snap.species) {
     parts.push("tf=" + (snap.tfEncoded ? `${snap.species}~${snap.tfEncoded}` : snap.species));
@@ -565,36 +682,39 @@ function isOrthoCamera(cam) {
 
 function getCameraViewHeightKpc(cam, target, fallbackSnapCam) {
   const tgt = target || {x: 0, y: 0, z: 0};
-  const tx = Array.isArray(tgt) ? (tgt[0] || 0) : (tgt.x || 0);
-  const ty = Array.isArray(tgt) ? (tgt[1] || 0) : (tgt.y || 0);
-  const tz = Array.isArray(tgt) ? (tgt[2] || 0) : (tgt.z || 0);
+  const tx = Array.isArray(tgt) ? (Number.isFinite(+tgt[0]) ? +tgt[0] : 0) : (Number.isFinite(+tgt.x) ? +tgt.x : 0);
+  const ty = Array.isArray(tgt) ? (Number.isFinite(+tgt[1]) ? +tgt[1] : 0) : (Number.isFinite(+tgt.y) ? +tgt.y : 0);
+  const tz = Array.isArray(tgt) ? (Number.isFinite(+tgt[2]) ? +tgt[2] : 0) : (Number.isFinite(+tgt.z) ? +tgt.z : 0);
   const pos = cam?.position || fallbackSnapCam?.position;
-  const px = Array.isArray(pos) ? (pos[0] || 0) : (pos?.x ?? 0);
-  const py = Array.isArray(pos) ? (pos[1] || 0) : (pos?.y ?? 0);
-  const pz = Array.isArray(pos) ? (pos[2] || 0) : (pos?.z ?? 520);
-  const d = Math.hypot(px - tx, py - ty, pz - tz);
+  const px = Array.isArray(pos) ? (Number.isFinite(+pos[0]) ? +pos[0] : 0) : (Number.isFinite(+pos?.x) ? +pos.x : 0);
+  const py = Array.isArray(pos) ? (Number.isFinite(+pos[1]) ? +pos[1] : 0) : (Number.isFinite(+pos?.y) ? +pos.y : 0);
+  const pz = Array.isArray(pos) ? (Number.isFinite(+pos[2]) ? +pos[2] : 520) : (Number.isFinite(+pos?.z) ? +pos.z : 520);
+  const rawD = Math.hypot(px - tx, py - ty, pz - tz);
+  const d = Number.isFinite(rawD) ? rawD : 520;
   if (isOrthoCamera(cam)) {
     const top = Number(cam.top);
     const bottom = Number(cam.bottom);
-    const zoom = Math.max(1e-6, Number(cam.zoom) || 1);
+    const zoom = Math.max(1e-6, Number.isFinite(+cam.zoom) && +cam.zoom > 0 ? +cam.zoom : 1);
     const span = Number.isFinite(top) && Number.isFinite(bottom) && Math.abs(top - bottom) > 1e-12
       ? Math.abs(top - bottom)
       : 200;
     return {d, fovH: span / zoom, isOrtho: true, fovDeg: null};
   }
   if (!cam && fallbackSnapCam?.projection === "ortho" && Number.isFinite(+fallbackSnapCam.orthoTop)) {
-    const zoom = Math.max(1e-6, Number(fallbackSnapCam.orthoZoom) || 1);
+    const zoom = Math.max(1e-6, Number.isFinite(+fallbackSnapCam.orthoZoom) && +fallbackSnapCam.orthoZoom > 0 ? +fallbackSnapCam.orthoZoom : 1);
     return {d, fovH: (2 * Math.abs(+fallbackSnapCam.orthoTop)) / zoom, isOrtho: true, fovDeg: null};
   }
-  const fovDeg = Number.isFinite(cam?.fov) && cam.fov > 0
+  const rawFovDeg = Number.isFinite(cam?.fov) && cam.fov > 0
     ? cam.fov
     : (Number.isFinite(+fallbackSnapCam?.fov) && +fallbackSnapCam.fov > 0 ? +fallbackSnapCam.fov : 22);
+  const fovDeg = Math.min(179, Math.max(1e-3, rawFovDeg));
   return {d, fovH: 2 * d * Math.tan((fovDeg * Math.PI) / 360), isOrtho: false, fovDeg};
 }
 
 export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_6563") {
   const integ = mode === "integral", emis = mode === "emission";
-  const wTex = weight === "nH" ? "n_{\\mathrm{H}}" : `n_{\\mathrm{${ION_TEX[weight] || weight}}}`;
+  const wStr = String(weight ?? "nH");
+  const wTex = wStr === "nH" ? "n_{\\mathrm{H}}" : `n_{\\mathrm{${hasOwn(ION_TEX, wStr) ? ION_TEX[wStr] : escLatex(wStr)}}}`;
   const isVel = ["vlos", "vr", "vphi", "vmag", "sigmalos"].includes(species);
   if (emis && !isVel) {
     const LINE_TEX = {
@@ -606,7 +726,7 @@ export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_656
       "OVII_21.6": "\\mathrm{O\\,VII}\\ 21.6\\,\\mathrm{\\AA}", "OVIII_18.97": "\\mathrm{O\\,VIII}\\ 18.97\\,\\mathrm{\\AA}",
       "FeXXV_1.85": "\\mathrm{Fe\\,XXV}\\ 1.85\\,\\mathrm{\\AA}",
     };
-    const lt = LINE_TEX[emisLine] || "\\mathrm{H}\\alpha\\ 6563\\,\\mathrm{\\AA}";
+    const lt = hasOwn(LINE_TEX, emisLine) ? LINE_TEX[emisLine] : "\\mathrm{H}\\alpha\\ 6563\\,\\mathrm{\\AA}";
     return {
       math: `$${lt}\\ \\log_{10}\\,\\mathrm{SB}\\ [\\mathrm{erg\\,s^{-1}\\,cm^{-2}\\,arcsec^{-2}}]$`,
       desc: `CLOUDY c17.03 $${lt}$ line emission surface brightness $\\log_{10}\\,\\mathrm{SB}$`,
@@ -635,7 +755,7 @@ export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_656
     tcool: ["t_{\\mathrm{cool}}", "radiative cooling time", "\\mathrm{Myr}"],
     Mach: ["\\mathcal{M}", "thermal Mach number", ""]
   };
-  if (DER_MAP[species]) {
+  if (hasOwn(DER_MAP, species)) {
     const [sym, name, u] = DER_MAP[species];
     if (species === "EM" && integ) {
       return {math: "$\\log_{10} \\int n_{\\mathrm{H}}^2 T^{1/2}\\,ds\\ [\\mathrm{cm^{-5}\\,K^{1/2}}]$", desc: "projected bremsstrahlung emission measure", unitTex: "\\mathrm{cm^{-5}\\,K^{1/2}}"};
@@ -645,7 +765,7 @@ export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_656
       ? {math: `$\\log_{10} \\langle ${sym}\\rangle${uBr}$`, desc: `${emis ? "EM" : "$n_{\\mathrm{H}}$"}-weighted ${name} $\\log_{10} \\langle ${sym}\\rangle$`, unitTex: u}
       : {math: `$\\log_{10} ${sym}${uBr}$`, desc: `${name} $\\log_{10} ${sym}$`, unitTex: u};
   }
-  if (ION_TEX[species]) {
+  if (hasOwn(ION_TEX, species)) {
     const ion = ION_TEX[species];
     if (emis) {
       return {math: `$\\log_{10} \\int n_{\\mathrm{H}} n_{\\mathrm{${ion}}}\\,ds\\ [\\mathrm{cm^{-5}}]$`, desc: `projected $\\mathrm{${ion}}$ line surface brightness`, unitTex: "\\mathrm{cm^{-5}}"};
@@ -661,7 +781,7 @@ export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_656
     vmag: ["|v|", "gas velocity magnitude"],
     sigmalos: ["\\sigma_{\\mathrm{LOS}}", "line-of-sight velocity dispersion"]
   };
-  if (VEL_MAP[species]) {
+  if (hasOwn(VEL_MAP, species)) {
     const [sym, name] = VEL_MAP[species];
     if (species === "sigmalos") {
       return {math: `$\\sigma_{\\mathrm{LOS}}\\ [\\mathrm{km\\,s^{-1}}]$`, desc: `${name} ($${wTex}$-weighted)`, unitTex: "\\mathrm{km\\,s^{-1}}"};
@@ -670,53 +790,58 @@ export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_656
       ? {math: `$\\langle ${sym}\\rangle_{${wTex}}\\ [\\mathrm{km\\,s^{-1}}]$`, desc: `$${wTex}$-weighted mean ${name} $\\langle ${sym}\\rangle$`, unitTex: "\\mathrm{km\\,s^{-1}}"}
       : {math: `$${sym}\\ [\\mathrm{km\\,s^{-1}}]$`, desc: `${name} $${sym}$ (opacity weighted by $${wTex}$)`, unitTex: "\\mathrm{km\\,s^{-1}}"};
   }
-  return {math: `$${species}$`, desc: species, unitTex: ""};
+  const spStr = String(species ?? "");
+  return {math: `$${escLatex(spStr)}$`, desc: spStr, unitTex: ""};
 }
 
 export function buildLatexCaption(viewer) {
-  const m = sceneMeta(viewer);
-  const info = getLegendInfo(viewer);
-  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "Ha_6563");
+  const v = viewer && typeof viewer === "object" ? viewer : {};
+  const m = sceneMeta(v);
+  const info = getLegendInfo(v);
+  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", v.emissionLine || m.snap.emissionLine || "Ha_6563");
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
-  const {fovH} = viewer.camera
-    ? getCameraViewHeightKpc(viewer.camera, viewer.controls?.target ?? cam.target, cam)
-    : (typeof viewer.hVis === "function"
-      ? {fovH: 2 * viewer.hVis()}
+  const {fovH} = v.camera
+    ? getCameraViewHeightKpc(v.camera, v.controls?.target ?? cam.target, cam)
+    : (typeof v.hVis === "function"
+      ? {fovH: 2 * v.hVis()}
       : getCameraViewHeightKpc(null, cam.target, cam));
-  const fovKpc = +fovH.toFixed(1);
+  const safeFovH = Number.isFinite(fovH) && fovH > 0 ? fovH : 0;
+  const fovKpc = +safeFovH.toFixed(1);
   const fovStr = fovKpc < 2 ? `${Math.round(fovKpc * 1000)}\\,\\mathrm{pc}` : `${Math.round(fovKpc)}\\,\\mathrm{kpc}`;
-  const starsNote = viewer.stars ? `, composited with $g, r, i$ asinh stellar light${m.snap.layers?.dust !== false ? ` and 3D ${m.dustLawName} dust attenuation` : ""}` : "";
+  const starsNote = v.stars ? `, composited with $g, r, i$ asinh stellar light${m.snap.layers?.dust !== false ? ` and 3D ${m.dustLawName} dust attenuation` : ""}` : "";
   const sel = m.snap.selectedSightline ? `, with sightline \\texttt{${escLatex(m.snap.selectedSightline)}} highlighted` : "";
-  const massTex = (m.logMstar !== null && m.logM200c !== null)
+  const massTex = (m.logMstar !== null && m.logM200c !== null && Number.isFinite(+m.logMstar) && Number.isFinite(+m.logM200c))
     ? `$\\log_{10}(M_*/\\mathrm{M_\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M_\\odot}) = ${(+m.logM200c).toFixed(2)}$, `
     : "";
-  return `\\caption{Three-dimensional ${m.mode === "volume" ? "ray-marched volume rendering" : "projected integral map"} of ${fTex.desc} (${info.lo} to ${info.hi}) across the circumgalactic medium of ${escLatex(m.sim)} (Snap ${m.snapshot}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} at $z = ${Number(m.z).toFixed(2)}$ (${massTex}$R_{200\\mathrm{c}} = ${Math.round(m.R200c)}\\,\\mathrm{kpc}$, field of view ${fovStr}${starsNote}${sel}).}`;
+  return `\\caption{Three-dimensional ${m.mode === "volume" ? "ray-marched volume rendering" : "projected integral map"} of ${fTex.desc} (${info.lo} to ${info.hi}) across the circumgalactic medium of ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} at $z = ${Number(m.z).toFixed(2)}$ (${massTex}$R_{200\\mathrm{c}} = ${Math.round(m.R200c)}\\,\\mathrm{kpc}$, field of view ${fovStr}${starsNote}${sel}).}`;
 }
 
 export function buildFigureVisualCaption(viewer) {
-  const m = sceneMeta(viewer);
-  const info = getLegendInfo(viewer);
-  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "Ha_6563");
+  const v = viewer && typeof viewer === "object" ? viewer : {};
+  const m = sceneMeta(v);
+  const info = getLegendInfo(v);
+  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", v.emissionLine || m.snap.emissionLine || "Ha_6563");
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
-  const {fovH: fovKpc} = viewer.camera
-    ? getCameraViewHeightKpc(viewer.camera, viewer.controls?.target ?? cam.target, cam)
-    : (typeof viewer.hVis === "function"
-      ? {fovH: 2 * viewer.hVis()}
+  const {fovH} = v.camera
+    ? getCameraViewHeightKpc(v.camera, v.controls?.target ?? cam.target, cam)
+    : (typeof v.hVis === "function"
+      ? {fovH: 2 * v.hVis()}
       : getCameraViewHeightKpc(null, cam.target, cam));
+  const fovKpc = Number.isFinite(fovH) && fovH > 0 ? fovH : 0;
   const fovStr = fovKpc < 2 ? `${Math.round(fovKpc * 1000)} pc` : `${Math.round(fovKpc)} kpc`;
-  const starsNote = viewer.stars ? `, with $g, r, i$ stellar composite${m.snap.layers?.dust !== false ? ` and 3D dust (${m.dustLawShort})` : ""}` : "";
+  const starsNote = v.stars ? `, with $g, r, i$ stellar composite${m.snap.layers?.dust !== false ? ` and 3D dust (${m.dustLawShort})` : ""}` : "";
   const sel = m.snap.selectedSightline ? `; selected ray ${escLatex(m.snap.selectedSightline)}` : "";
-  const massNote = (m.logMstar !== null && m.logM200c !== null)
+  const massNote = (m.logMstar !== null && m.logM200c !== null && Number.isFinite(+m.logMstar) && Number.isFinite(+m.logM200c))
     ? `, $\\log_{10}(M_{*}/\\mathrm{M}_{\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M}_{\\odot}) = ${(+m.logM200c).toFixed(2)}$`
     : "";
-  return `Figure: ${escLatex(m.sim)} (Snap ${m.snapshot}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} ($z = ${Number(m.z).toFixed(2)}$${massNote}, $R_{200\\mathrm{c}} = ${Math.round(m.R200c)}$ kpc). ${m.mode === "volume" ? "Ray-marched 3D volume render" : "Projected 3D map"} of ${fTex.math} over [${info.lo}, ${info.hi}] across a ${fovStr} field of view${starsNote}${sel}.`;
+  return `Figure: ${escLatex(m.sim)} (Snap ${escLatex(m.snapshot ?? "")}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} ($z = ${Number(m.z).toFixed(2)}$${massNote}, $R_{200\\mathrm{c}} = ${Math.round(m.R200c)}$ kpc). ${m.mode === "volume" ? "Ray-marched 3D volume render" : "Projected 3D map"} of ${fTex.math} over [${info.lo}, ${info.hi}] across a ${fovStr} field of view${starsNote}${sel}.`;
 }
 
 export function buildLatexFigureBlock(viewer, pdfFilename) {
   const m = sceneMeta(viewer);
-  const fn = pdfFilename || buildFilename(viewer, null, null, "pdf");
+  const fn = String(pdfFilename || buildFilename(viewer, null, null, "pdf")).replace(/[\r\n{}]/g, "");
   const cap = buildLatexCaption(viewer);
-  const cleanGal = String(m.galId).replace(/[^a-zA-Z0-9_-]/g, "");
+  const cleanGal = String(m.galId).replace(/[^a-zA-Z0-9_-]/g, "") || "galaxy";
   return [
     "\\begin{figure}",
     "  \\centering",
@@ -729,11 +854,12 @@ export function buildLatexFigureBlock(viewer, pdfFilename) {
 
 /* ---- Colorbar & physical scale calculation ---- */
 export function getLegendInfo(viewer) {
-  const snap = typeof viewer.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : {};
-  const species = viewer.species || snap.species || "nH";
-  const mode = viewer.mode || snap.mode || "integral";
-  const weight = viewer.weightBound || viewer.weight || snap.weight || "nH";
-  const legEl = viewer.el?.querySelector?.(".v3d-leg");
+  const v = viewer && typeof viewer === "object" ? viewer : {};
+  const snap = (typeof v.getSceneSnapshot === "function" ? v.getSceneSnapshot() : null) || {};
+  const species = v.species || snap.species || "nH";
+  const mode = v.mode || snap.mode || "integral";
+  const weight = v.weightBound || v.weight || snap.weight || "nH";
+  const legEl = v.el?.querySelector?.(".v3d-leg");
   const domTitle = legEl?.querySelector?.(".ttl")?.textContent?.trim();
   const tr = snap.transfer || {lo: 13.5, hi: 21.5, cmap: "tng_dusk"};
   let lo = Number.isFinite(+tr.lo) ? +tr.lo : 13.5;
@@ -743,28 +869,39 @@ export function getLegendInfo(viewer) {
   // Build 128 RGB stops [r, g, b] for smooth vertical publication colorbar
   const N_STOPS = 128;
   const stops = [];
-  const tfOn = typeof viewer.tfOn === "function" && viewer.tfOn();
-  const tfSt = tfOn && typeof viewer.tfState === "function" ? viewer.tfState() : null;
-  if (tfSt && Array.isArray(tfSt.win) && tfSt.win.length === 2) {
+  const tfOn = typeof v.tfOn === "function" && v.tfOn();
+  const tfSt = tfOn && typeof v.tfState === "function" ? v.tfState() : null;
+  let usedTf = false;
+  if (
+    tfSt &&
+    Array.isArray(tfSt.win) &&
+    tfSt.win.length === 2 &&
+    Number.isFinite(+tfSt.win[0]) &&
+    Number.isFinite(+tfSt.win[1])
+  ) {
     lo = +tfSt.win[0];
     hi = +tfSt.win[1];
     const b = buildTF(tfSt, lut(cmap), tfSt.win);
-    const row = b.slice(0, TF_W * 4);
-    if (tfSt.twoD) {
-      for (let i = 0; i < TF_W; i++) {
-        for (let j = 1; j < TF_H; j++) {
-          const o = 4 * (j * TF_W + i);
-          if (b[o + 3] > row[4 * i + 3]) row.set(b.subarray(o, o + 4), 4 * i);
+    if (b && b.length >= TF_W * TF_H * 4) {
+      usedTf = true;
+      const row = b.slice(0, TF_W * 4);
+      if (tfSt.twoD) {
+        for (let i = 0; i < TF_W; i++) {
+          for (let j = 1; j < TF_H; j++) {
+            const o = 4 * (j * TF_W + i);
+            if (b[o + 3] > row[4 * i + 3]) row.set(b.subarray(o, o + 4), 4 * i);
+          }
         }
       }
+      for (let i = 0; i < N_STOPS; i++) {
+        const idx = 4 * Math.round((i / (N_STOPS - 1)) * (TF_W - 1));
+        const a = row[idx + 3] / 255;
+        const mix = (c, bg) => Math.round(bg + (c - bg) * Math.min(1, 1.6 * a));
+        stops.push([mix(row[idx], 5), mix(row[idx + 1], 7), mix(row[idx + 2], 11)]);
+      }
     }
-    for (let i = 0; i < N_STOPS; i++) {
-      const idx = 4 * Math.round((i / (N_STOPS - 1)) * (TF_W - 1));
-      const a = row[idx + 3] / 255;
-      const mix = (c, bg) => Math.round(bg + (c - bg) * Math.min(1, 1.6 * a));
-      stops.push([mix(row[idx], 5), mix(row[idx + 1], 7), mix(row[idx + 2], 11)]);
-    }
-  } else {
+  }
+  if (!usedTf) {
     const L = lut(cmap, N_STOPS);
     for (let i = 0; i < N_STOPS; i++) {
       stops.push([L[4 * i], L[4 * i + 1], L[4 * i + 2]]);
@@ -774,26 +911,33 @@ export function getLegendInfo(viewer) {
   // Generate major & minor ticks for the vertical colorbar
   const span = Math.max(1e-6, hi - lo);
   const isVel = ["vlos", "vr", "vphi", "vmag", "sigmalos"].includes(species);
-  const step = isVel
+  let step = isVel
     ? ([10, 20, 25, 50, 100, 200, 250, 500, 1000].find(x => span / x <= 5.5) || 500)
     : (span > 6 ? 2 : span > 2.5 ? 1 : span > 1.2 ? 0.5 : span > 0.5 ? 0.2 : 0.1);
+  if (span / step > 12) {
+    step = Math.pow(10, Math.ceil(Math.log10(span / 6)));
+  }
   const minorStep = step / (step === 2 || step === 0.2 || step === 20 || step === 200 ? 4 : 5);
   const ticks = [];
-  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + 1e-9; v += step) {
-    const frac = Math.max(0, Math.min(1, (v - lo) / span));
-    const label = isVel
-      ? ((v < -1e-9 ? "$-$" : v > 1e-9 && lo < 0 ? "$+$" : "") + Math.round(Math.abs(v)))
-      : ((v < -1e-9 ? "$-$" : "") + Math.abs(+v.toFixed(1)));
-    const plainLabel = label.replace(/\$/g, "");
-    ticks.push({v: +v.toFixed(2), frac, label: plainLabel, mathLabel: label});
+  if (hi >= lo && Number.isFinite(step) && step > 0) {
+    for (let val = Math.ceil(lo / step - 1e-9) * step, guard = 0; val <= hi + 1e-9 && guard < 64; val += step, guard++) {
+      const frac = Math.max(0, Math.min(1, (val - lo) / span));
+      const label = isVel
+        ? ((val < -1e-9 ? "$-$" : val > 1e-9 && lo < 0 ? "$+$" : "") + Math.round(Math.abs(val)))
+        : ((val < -1e-9 ? "$-$" : "") + Math.abs(+val.toFixed(1)));
+      const plainLabel = label.replace(/\$/g, "");
+      ticks.push({v: +val.toFixed(2), frac, label: plainLabel, mathLabel: label});
+    }
   }
   const minorTicks = [];
-  for (let v = Math.ceil(lo / minorStep - 1e-9) * minorStep; v <= hi + 1e-9; v += minorStep) {
-    const frac = Math.max(0, Math.min(1, (v - lo) / span));
-    minorTicks.push({v: +v.toFixed(3), frac});
+  if (hi >= lo && Number.isFinite(minorStep) && minorStep > 0) {
+    for (let val = Math.ceil(lo / minorStep - 1e-9) * minorStep, guard = 0; val <= hi + 1e-9 && guard < 256; val += minorStep, guard++) {
+      const frac = Math.max(0, Math.min(1, (val - lo) / span));
+      minorTicks.push({v: +val.toFixed(3), frac});
+    }
   }
 
-  const fTex = getFieldTexInfo(species, mode, weight, viewer.emissionLine || snap.emissionLine || "Ha_6563");
+  const fTex = getFieldTexInfo(species, mode, weight, v.emissionLine || snap.emissionLine || "Ha_6563");
   const titlePlain = domTitle || (isVel
     ? `${species} [km/s] (${mode})`
     : `log10 ${species} [${mode === "integral" ? "cm^-2" : "cm^-3"}]`);
@@ -801,13 +945,16 @@ export function getLegendInfo(viewer) {
 }
 
 export function getScaleInfo(viewer, widthPx, heightPx) {
-  const cam = viewer.camera;
-  const tgt = viewer.controls?.target || {x: 0, y: 0, z: 0};
-  const {d, fovH} = getCameraViewHeightKpc(cam, tgt);
-  const aspect = (widthPx || 600) / Math.max(1, heightPx || 600);
+  const cam = viewer?.camera;
+  const tgt = viewer?.controls?.target || {x: 0, y: 0, z: 0};
+  const {d, fovH: rawFovH} = getCameraViewHeightKpc(cam, tgt);
+  const wPx = Number.isFinite(+widthPx) && +widthPx > 0 ? +widthPx : 600;
+  const hPx = Number.isFinite(+heightPx) && +heightPx > 0 ? +heightPx : 600;
+  const fovH = Math.max(1e-12, Number.isFinite(rawFovH) && rawFovH > 0 ? rawFovH : 1e-12);
+  const aspect = wPx / hPx;
   const fovW = fovH * aspect;
-  const pxPerKpc = (heightPx || 600) / Math.max(1e-12, fovH);
-  const minBarPx = (heightPx || 600) * 0.12;
+  const pxPerKpc = hPx / fovH;
+  const minBarPx = hPx * 0.12;
   const candidates = [
     5e-9, 1e-8, 2e-8, 5e-8, 1e-7, 2e-7, 5e-7,
     1e-6, 2e-6, 5e-6, 1e-5, 2e-5, 5e-5,
@@ -816,7 +963,7 @@ export function getScaleInfo(viewer, widthPx, heightPx) {
     1, 2, 5, 10, 20, 25, 50, 100, 200, 500,
     1000, 2000, 5000, 10000, 20000, 25000, 50000, 100000, 200000, 500000
   ];
-  const barKpc = candidates.find(v => v * pxPerKpc >= minBarPx) || 10000;
+  const barKpc = candidates.find(val => val * pxPerKpc >= minBarPx) || 10000;
   const barPx = barKpc * pxPerKpc;
   const label = barKpc >= 1000
     ? `${+(barKpc / 1000).toPrecision(4)} Mpc`
@@ -827,7 +974,10 @@ export function getScaleInfo(viewer, widthPx, heightPx) {
         : `${Math.round(barKpc * 206264806.247)} AU`;
 
   // Compute physical frame major and minor ticks along [-fovW/2, +fovW/2] and [-fovH/2, +fovH/2]
-  const tickStep = candidates.find(s => fovW / s <= 6.5) || 10000;
+  let tickStep = candidates.find(s => fovW / s <= 6.5) || 10000;
+  if (fovW / tickStep > 20) {
+    tickStep = Math.pow(10, Math.ceil(Math.log10(fovW / 6)));
+  }
   const minorStep = tickStep / (String(tickStep).startsWith("2") ? 4 : 5);
   const useAu = tickStep < 5e-5;
   const usePc = !useAu && tickStep < 1;
@@ -837,8 +987,8 @@ export function getScaleInfo(viewer, widthPx, heightPx) {
   const xTicks = [], yTicks = [], xMinor = [], yMinor = [];
   const halfW = fovW / 2, halfH = fovH / 2;
 
-  for (let v = Math.ceil(-halfW / tickStep - 1e-9) * tickStep; v <= halfW + 1e-12; v += tickStep) {
-    const val = Math.abs(v) < 1e-12 ? 0 : v;
+  for (let val0 = Math.ceil(-halfW / tickStep - 1e-9) * tickStep, guard = 0; val0 <= halfW + 1e-12 && guard < 64; val0 += tickStep, guard++) {
+    const val = Math.abs(val0) < 1e-12 ? 0 : val0;
     const frac = (val + halfW) / fovW;
     if (frac >= 0.03 && frac <= 0.97) {
       const num = useAu ? Math.round(Math.abs(val) * unitMult) : +(Math.abs(val) * unitMult).toPrecision(4);
@@ -846,12 +996,12 @@ export function getScaleInfo(viewer, widthPx, heightPx) {
       xTicks.push({kpc: val, frac, label: `${sign}${num}`, mathLabel: val < -1e-12 ? `$-$${num}` : `${num}`});
     }
   }
-  for (let v = Math.ceil(-halfW / minorStep - 1e-9) * minorStep; v <= halfW + 1e-12; v += minorStep) {
-    const frac = (v + halfW) / fovW;
+  for (let val0 = Math.ceil(-halfW / minorStep - 1e-9) * minorStep, guard = 0; val0 <= halfW + 1e-12 && guard < 256; val0 += minorStep, guard++) {
+    const frac = (val0 + halfW) / fovW;
     if (frac >= 0.01 && frac <= 0.99) xMinor.push({frac});
   }
-  for (let v = Math.ceil(-halfH / tickStep - 1e-9) * tickStep; v <= halfH + 1e-12; v += tickStep) {
-    const val = Math.abs(v) < 1e-12 ? 0 : v;
+  for (let val0 = Math.ceil(-halfH / tickStep - 1e-9) * tickStep, guard = 0; val0 <= halfH + 1e-12 && guard < 64; val0 += tickStep, guard++) {
+    const val = Math.abs(val0) < 1e-12 ? 0 : val0;
     const frac = (halfH - val) / fovH; // top = +halfH, bottom = -halfH
     if (frac >= 0.03 && frac <= 0.97) {
       const num = useAu ? Math.round(Math.abs(val) * unitMult) : +(Math.abs(val) * unitMult).toPrecision(4);
@@ -859,8 +1009,8 @@ export function getScaleInfo(viewer, widthPx, heightPx) {
       yTicks.push({kpc: val, frac, label: `${sign}${num}`, mathLabel: val < -1e-12 ? `$-$${num}` : `${num}`});
     }
   }
-  for (let v = Math.ceil(-halfH / minorStep - 1e-9) * minorStep; v <= halfH + 1e-12; v += minorStep) {
-    const frac = (halfH - v) / fovH;
+  for (let val0 = Math.ceil(-halfH / minorStep - 1e-9) * minorStep, guard = 0; val0 <= halfH + 1e-12 && guard < 256; val0 += minorStep, guard++) {
+    const frac = (halfH - val0) / fovH;
     if (frac >= 0.01 && frac <= 0.99) yMinor.push({frac});
   }
   return {d, fovW, fovH, pxPerKpc, barKpc, barPx, label, tickStep, minorStep, unitLabel, xTicks, yTicks, xMinor, yMinor};
@@ -868,37 +1018,40 @@ export function getScaleInfo(viewer, widthPx, heightPx) {
 
 /* ---- 3D -> 2D projection helper for SVG / PDF / HTML overlays ---- */
 export function projectVisibleSightlines(viewer, width, height) {
-  const T = viewer.THREE;
-  const cam = viewer.camera;
-  const app = viewer.app || (typeof window !== "undefined" ? window.tngApp : null);
-  if (!T || !cam || !app || typeof app.entries !== "function") return [];
+  const T = viewer?.THREE;
+  const cam = viewer?.camera;
+  const app = viewer?.app || (typeof window !== "undefined" ? window.tngApp : null);
+  const w = Number(width), h = Number(height);
+  if (!T || !cam || !app || typeof app.entries !== "function" || !Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return [];
+  }
 
   const isOrtho = isOrthoCamera(cam);
   const oldAspect = cam.aspect;
   const oldLeft = cam.left;
   const oldRight = cam.right;
-  const targetAspect = (Number(width) || 0) / Math.max(1, Number(height) || 1);
+  const targetAspect = w / h;
 
   try {
-    if (width > 0 && height > 0) {
-      if (isOrtho) {
-        const oHalf = Math.abs((cam.top ?? 100) - (cam.bottom ?? -100)) * 0.5 || 100;
-        cam.left = -oHalf * targetAspect;
-        cam.right = oHalf * targetAspect;
-      } else {
-        cam.aspect = targetAspect;
-      }
+    if (isOrtho) {
+      const oHalf = Math.abs((cam.top ?? 100) - (cam.bottom ?? -100)) * 0.5 || 100;
+      cam.left = -oHalf * targetAspect;
+      cam.right = oHalf * targetAspect;
+    } else {
+      cam.aspect = targetAspect;
     }
-    cam.updateMatrixWorld(true);
-    cam.updateProjectionMatrix();
+    cam.updateMatrixWorld?.(true);
+    cam.updateProjectionMatrix?.();
 
-    const snap = typeof viewer.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : {};
+    const snap = (typeof viewer.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : null) || {};
     const linesMode = snap.linesMode || "selected";
     const selId = snap.selectedSightline || app.getState?.()?.id || null;
     if (linesMode === "none") return [];
 
     const all = app.entries() || [];
-    const hasEnds = e => !!e && Array.isArray(e.p0) && Array.isArray(e.p1) && e.p0.length === 3 && e.p1.length === 3;
+    if (!Array.isArray(all)) return [];
+    const finiteVec3 = a => Array.isArray(a) && a.length === 3 && Number.isFinite(+a[0]) && Number.isFinite(+a[1]) && Number.isFinite(+a[2]);
+    const hasEnds = e => !!e && finiteVec3(e.p0) && finiteVec3(e.p1);
     const filtered = all.filter(hasEnds).filter(e =>
       linesMode === "all" ||
       (linesMode === "showcase" && (e.star || +e.n_showcase_ions >= 1 || e.source === "generated")) ||
@@ -909,24 +1062,25 @@ export function projectVisibleSightlines(viewer, width, height) {
     const v1 = new T.Vector3();
     const zNear = -Math.max(cam.near || 1e-4, 1e-4);
     const clipAndProject = (p0, p1) => {
-      v0.set(p0[0], p0[1], p0[2]).applyMatrix4(cam.matrixWorldInverse);
-      v1.set(p1[0], p1[1], p1[2]).applyMatrix4(cam.matrixWorldInverse);
+      v0.set(+p0[0], +p0[1], +p0[2]).applyMatrix4(cam.matrixWorldInverse);
+      v1.set(+p1[0], +p1[1], +p1[2]).applyMatrix4(cam.matrixWorldInverse);
       if (!isOrtho) {
         if (v0.z > zNear && v1.z > zNear) return null;
+        const dz = v1.z - v0.z;
         if (v0.z > zNear) {
-          const t = (zNear - v0.z) / (v1.z - v0.z);
-          v0.lerp(v1, t);
+          if (Math.abs(dz) < 1e-12) return null;
+          v0.lerp(v1, (zNear - v0.z) / dz);
         } else if (v1.z > zNear) {
-          const t = (zNear - v1.z) / (v0.z - v1.z);
-          v1.lerp(v0, t);
+          if (Math.abs(dz) < 1e-12) return null;
+          v1.lerp(v0, (zNear - v1.z) / -dz);
         }
       }
       v0.applyMatrix4(cam.projectionMatrix);
       v1.applyMatrix4(cam.projectionMatrix);
-      return [
-        [((v0.x + 1) / 2) * width, ((1 - v0.y) / 2) * height],
-        [((v1.x + 1) / 2) * width, ((1 - v1.y) / 2) * height],
-      ];
+      const ax = ((v0.x + 1) / 2) * w, ay = ((1 - v0.y) / 2) * h;
+      const bx = ((v1.x + 1) / 2) * w, by = ((1 - v1.y) / 2) * h;
+      if (!Number.isFinite(ax) || !Number.isFinite(ay) || !Number.isFinite(bx) || !Number.isFinite(by)) return null;
+      return [[ax, ay], [bx, by]];
     };
 
     const out = [];
@@ -960,13 +1114,13 @@ export function projectVisibleSightlines(viewer, width, height) {
     } else {
       cam.aspect = oldAspect;
     }
-    cam.updateProjectionMatrix();
+    cam.updateProjectionMatrix?.();
   }
 }
 
 /* ---- Composite active WebGPU / Astro-3DGS overlays aspect-preservingly ---- */
 function compositeActiveStageOverlays(targetCanvas, viewer) {
-  if (!targetCanvas || targetCanvas.width <= 0 || targetCanvas.height <= 0) return targetCanvas;
+  if (!targetCanvas || targetCanvas.width <= 0 || targetCanvas.height <= 0 || typeof targetCanvas.getContext !== "function") return targetCanvas;
   const stageEl = viewer?.el?.closest?.("#v3d-stage") || viewer?.el?.parentElement || null;
   if (!stageEl || typeof stageEl.querySelector !== "function") return targetCanvas;
   const candidates = [];
@@ -1029,11 +1183,16 @@ function compositeActiveStageOverlays(targetCanvas, viewer) {
 
 /* ---- Exact 8-frame Sub-Pixel Accumulated High-DPI Renderer ---- */
 export async function renderHighDPI(viewer, opts = {}) {
-  const scale = Number(opts.scale) || 2;
+  const o = opts && typeof opts === "object" ? opts : {};
+  const v = viewer && typeof viewer === "object" ? viewer : {};
+  const rawScale = Number(o.scale);
+  const scale = Number.isFinite(rawScale) && rawScale > 0 ? rawScale : 2;
   const maxDim = scale >= 4 ? 2400 : scale >= 2 ? 1600 : 1024;
-  const baseW = viewer.el?.clientWidth || viewer.canvas?.clientWidth || 680;
-  const baseH = viewer.el?.clientHeight || viewer.canvas?.clientHeight || 680;
-  const explicitAspect = Number.isFinite(+opts.aspect) && +opts.aspect > 0 ? +opts.aspect : null;
+  const rawBaseW = Number(v.el?.clientWidth || v.canvas?.clientWidth);
+  const rawBaseH = Number(v.el?.clientHeight || v.canvas?.clientHeight);
+  const baseW = Number.isFinite(rawBaseW) && rawBaseW > 0 ? rawBaseW : 680;
+  const baseH = Number.isFinite(rawBaseH) && rawBaseH > 0 ? rawBaseH : 680;
+  const explicitAspect = Number.isFinite(+o.aspect) && +o.aspect > 0 ? +o.aspect : null;
   const aspect = explicitAspect ?? (baseW / Math.max(1, baseH));
   let W, H;
   if (explicitAspect !== null) {
@@ -1041,50 +1200,56 @@ export async function renderHighDPI(viewer, opts = {}) {
     if (aspect >= 1) { H = Math.round(baseDim * scale); W = Math.max(1, Math.round(H * aspect)); }
     else { W = Math.round(baseDim * scale); H = Math.max(1, Math.round(W / aspect)); }
   } else {
-    W = Math.round(baseW * scale);
-    H = Math.round(baseH * scale);
+    W = Math.max(1, Math.round(baseW * scale));
+    H = Math.max(1, Math.round(baseH * scale));
   }
   if (Math.max(W, H) > maxDim) {
     if (W >= H) { W = maxDim; H = Math.max(1, Math.round(maxDim / aspect)); }
     else { H = maxDim; W = Math.max(1, Math.round(maxDim * aspect)); }
   }
 
-  const transparent = opts.background === "transparent";
-  const includeSceneLines = opts.sceneLines !== false;
-  const backdrop = getStageBackdrop(viewer, null);
+  const transparent = o.background === "transparent";
+  const includeSceneLines = o.sceneLines !== false;
+  const backdrop = getStageBackdrop(v, null);
 
-  const T = viewer.THREE;
-  const renderer = viewer.renderer;
-  const U = viewer.uniforms;
-  if (!T || !renderer || !U || !viewer.volScene || !viewer.camera) {
+  if (typeof document === "undefined") {
+    throw new Error("Document is unavailable for high-DPI canvas export");
+  }
+
+  const T = v.THREE;
+  const renderer = v.renderer;
+  const U = v.uniforms;
+  const hasUniforms = Boolean(U && U.uPxAng && U.uSpv && U.uExact && U.uSub?.value && U.uAccW && U.uBg?.value?.clone);
+  if (!T || !renderer || !hasUniforms || !v.volScene || !v.camera) {
     const cv = document.createElement("canvas");
     cv.width = W; cv.height = H;
-    const ctx = cv.getContext("2d");
+    const ctx = cv.getContext?.("2d");
     if (!ctx) return {canvas: cv, width: W, height: H, scale};
     if (!transparent) { ctx.fillStyle = backdrop.hex; ctx.fillRect(0, 0, W, H); }
-    if (viewer.canvas) {
+    if (v.canvas) {
       try {
-        const srcW = viewer.canvas.width || W, srcH = viewer.canvas.height || H;
+        const srcW = Number(v.canvas.width) > 0 ? Number(v.canvas.width) : W;
+        const srcH = Number(v.canvas.height) > 0 ? Number(v.canvas.height) : H;
         const srcAspect = srcW / Math.max(1, srcH);
         if (Math.abs(srcAspect - aspect) < 1e-3) {
-          ctx.drawImage(viewer.canvas, 0, 0, W, H);
+          ctx.drawImage(v.canvas, 0, 0, W, H);
         } else if (srcAspect > aspect) {
           const cropW = srcH * aspect;
-          ctx.drawImage(viewer.canvas, (srcW - cropW) * 0.5, 0, cropW, srcH, 0, 0, W, H);
+          ctx.drawImage(v.canvas, (srcW - cropW) * 0.5, 0, cropW, srcH, 0, 0, W, H);
         } else {
           const drawW = H * srcAspect;
-          ctx.drawImage(viewer.canvas, 0, 0, srcW, srcH, (W - drawW) * 0.5, 0, drawW, H);
+          ctx.drawImage(v.canvas, 0, 0, srcW, srcH, (W - drawW) * 0.5, 0, drawW, H);
         }
       } catch { /* ignore */ }
     }
-    const postCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
-    const finalCv = compositeActiveStageOverlays(postCv, viewer);
+    const postCv = typeof v.compositePostFxToCanvas === "function" ? v.compositePostFxToCanvas(cv) : cv;
+    const finalCv = compositeActiveStageOverlays(postCv, v);
     return {canvas: finalCv, width: W, height: H, scale};
   }
 
-  if (typeof viewer.drawNow === "function") viewer.drawNow();
+  if (typeof v.drawNow === "function") v.drawNow();
 
-  const cam = viewer.camera;
+  const cam = v.camera;
   const isOrtho = isOrthoCamera(cam);
   const oldAspect = cam.aspect;
   const oldLeft = cam.left;
@@ -1096,7 +1261,7 @@ export async function renderHighDPI(viewer, opts = {}) {
   const oldAccW = U.uAccW.value;
   const oldFrame = U.uFrame ? U.uFrame.value : undefined;
   const oldBg = U.uBg.value.clone();
-  const activeBackdrop = getStageBackdrop(viewer, oldBg);
+  const activeBackdrop = getStageBackdrop(v, oldBg);
   const prevTarget = renderer.getRenderTarget();
   const prevAutoClear = renderer.autoClear;
   const prevClearColor = typeof renderer.getClearColor === "function" && T.Color
@@ -1109,35 +1274,46 @@ export async function renderHighDPI(viewer, opts = {}) {
   const rtOpts = {type: accType, format: T.RGBAFormat, depthBuffer: false, stencilBuffer: false, minFilter: T.NearestFilter, magFilter: T.NearestFilter, generateMipmaps: false};
 
   const render8Pass = bgVec => {
-    const rt = new T.WebGLRenderTarget(W, H, rtOpts);
-    const readRT = new T.WebGLRenderTarget(W, H, {type: T.UnsignedByteType, format: T.RGBAFormat, depthBuffer: true, stencilBuffer: false});
-    const blitSc = new T.Scene(), blitCm = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    const viewerBlitMat = viewer.blitMat || (typeof viewer.getBlitMaterial === "function" ? viewer.getBlitMaterial() : null);
-    const useViewerBlit = Boolean(viewerBlitMat && viewerBlitMat.uniforms?.uTex);
-    const blitMt = useViewerBlit
-      ? viewerBlitMat
-      : new T.ShaderMaterial({
-          uniforms: {uTex: {value: rt.texture}},
-          depthTest: false, depthWrite: false,
-          vertexShader: `out vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
-          fragmentShader: `uniform sampler2D uTex; in vec2 vUv; out vec4 o; void main() { o = vec4(texture(uTex, vUv).rgb, 1.0); }`,
-          glslVersion: T.GLSL3
-        });
-    const prevBlitTex = useViewerBlit ? blitMt.uniforms.uTex.value : null;
-    const prevBlitTexelX = useViewerBlit ? blitMt.uniforms.uTexel?.value?.x : undefined;
-    const prevBlitTexelY = useViewerBlit ? blitMt.uniforms.uTexel?.value?.y : undefined;
-    const quad = new T.Mesh(new T.PlaneGeometry(2, 2), blitMt);
-    blitSc.add(quad);
+    let rt = null;
+    let readRT = null;
+    let blitMt = null;
+    let quadGeom = null;
+    let quad = null;
+    let useViewerBlit = false;
+    let prevBlitTex = null;
+    let prevBlitTexelX;
+    let prevBlitTexelY;
 
     try {
+      rt = new T.WebGLRenderTarget(W, H, rtOpts);
+      readRT = new T.WebGLRenderTarget(W, H, {type: T.UnsignedByteType, format: T.RGBAFormat, depthBuffer: true, stencilBuffer: false});
+      const blitSc = new T.Scene(), blitCm = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+      const viewerBlitMat = v.blitMat || (typeof v.getBlitMaterial === "function" ? v.getBlitMaterial() : null);
+      useViewerBlit = Boolean(viewerBlitMat && viewerBlitMat.uniforms?.uTex);
+      blitMt = useViewerBlit
+        ? viewerBlitMat
+        : new T.ShaderMaterial({
+            uniforms: {uTex: {value: rt.texture}},
+            depthTest: false, depthWrite: false,
+            vertexShader: `out vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+            fragmentShader: `uniform sampler2D uTex; in vec2 vUv; out vec4 o; void main() { o = vec4(texture(uTex, vUv).rgb, 1.0); }`,
+            glslVersion: T.GLSL3
+          });
+      prevBlitTex = useViewerBlit ? blitMt.uniforms.uTex.value : null;
+      prevBlitTexelX = useViewerBlit ? blitMt.uniforms.uTexel?.value?.x : undefined;
+      prevBlitTexelY = useViewerBlit ? blitMt.uniforms.uTexel?.value?.y : undefined;
+      quadGeom = new T.PlaneGeometry(2, 2);
+      quad = new T.Mesh(quadGeom, blitMt);
+      blitSc.add(quad);
+
       U.uBg.value.set(bgVec[0], bgVec[1], bgVec[2]);
       U.uExact.value = 1;
-      const {fovH} = getCameraViewHeightKpc(cam, viewer.controls?.target || new T.Vector3());
+      const {fovH} = getCameraViewHeightKpc(cam, v.controls?.target || new T.Vector3());
       const hVis = fovH * 0.5;
       U.uSpv.value = hVis < 30 ? 2.0 : 1.0;
       U.uPxAng.value = isOrtho
         ? fovH / Math.max(H, 1)
-        : (2 * Math.tan(((Number.isFinite(cam.fov) ? cam.fov : 22) * Math.PI) / 360)) / Math.max(H, 1);
+        : (2 * Math.tan(((Number.isFinite(cam.fov) ? Math.min(179, Math.max(1e-3, cam.fov)) : 22) * Math.PI) / 360)) / Math.max(H, 1);
 
       renderer.setRenderTarget(rt);
       renderer.setClearColor(new T.Color(bgVec[0], bgVec[1], bgVec[2]), 1);
@@ -1148,7 +1324,7 @@ export async function renderHighDPI(viewer, opts = {}) {
         U.uSub.value.set((2 * sx) / W, (2 * sy) / H);
         U.uAccW.value = 1 / (k + 1);
         if (U.uFrame) U.uFrame.value = (k + 1) % 1024;
-        renderer.render(viewer.volScene, cam);
+        renderer.render(v.volScene, cam);
       }
 
       if (useViewerBlit) {
@@ -1161,23 +1337,23 @@ export async function renderHighDPI(viewer, opts = {}) {
       renderer.autoClear = true;
       renderer.render(blitSc, blitCm);
 
-      if (includeSceneLines && viewer.scene) {
-        const guidesWas = viewer.scene.children[0]?.visible;
-        const linesWas = viewer.scene.children[1]?.visible;
-        const selWas = viewer.scene.children[2]?.visible;
-        if (opts.guides === false && viewer.scene.children[0]) viewer.scene.children[0].visible = false;
-        if (opts.sightlines === false) {
-          if (viewer.scene.children[1]) viewer.scene.children[1].visible = false;
-          if (viewer.scene.children[2]) viewer.scene.children[2].visible = false;
+      if (includeSceneLines && v.scene) {
+        const guidesWas = v.scene.children[0]?.visible;
+        const linesWas = v.scene.children[1]?.visible;
+        const selWas = v.scene.children[2]?.visible;
+        if (o.guides === false && v.scene.children[0]) v.scene.children[0].visible = false;
+        if (o.sightlines === false) {
+          if (v.scene.children[1]) v.scene.children[1].visible = false;
+          if (v.scene.children[2]) v.scene.children[2].visible = false;
         }
         try {
           renderer.autoClear = false;
           renderer.clearDepth?.();
-          renderer.render(viewer.scene, cam);
+          renderer.render(v.scene, cam);
         } finally {
-          if (viewer.scene.children[0] && guidesWas !== undefined) viewer.scene.children[0].visible = guidesWas;
-          if (viewer.scene.children[1] && linesWas !== undefined) viewer.scene.children[1].visible = linesWas;
-          if (viewer.scene.children[2] && selWas !== undefined) viewer.scene.children[2].visible = selWas;
+          if (v.scene.children[0] && guidesWas !== undefined) v.scene.children[0].visible = guidesWas;
+          if (v.scene.children[1] && linesWas !== undefined) v.scene.children[1].visible = linesWas;
+          if (v.scene.children[2] && selWas !== undefined) v.scene.children[2].visible = selWas;
         }
       }
 
@@ -1185,17 +1361,17 @@ export async function renderHighDPI(viewer, opts = {}) {
       renderer.readRenderTargetPixels(readRT, 0, 0, W, H, pixels);
       return pixels;
     } finally {
-      if (useViewerBlit) {
+      if (useViewerBlit && blitMt?.uniforms?.uTex) {
         blitMt.uniforms.uTex.value = prevBlitTex;
         if (blitMt.uniforms.uTexel?.value?.set && prevBlitTexelX !== undefined && prevBlitTexelY !== undefined) {
           blitMt.uniforms.uTexel.value.set(prevBlitTexelX, prevBlitTexelY);
         }
       } else {
-        blitMt.dispose?.();
+        blitMt?.dispose?.();
       }
-      quad.geometry?.dispose?.();
-      readRT.dispose?.();
-      rt.dispose?.();
+      (quad?.geometry ?? quadGeom)?.dispose?.();
+      readRT?.dispose?.();
+      rt?.dispose?.();
     }
   };
 
@@ -1215,7 +1391,7 @@ export async function renderHighDPI(viewer, opts = {}) {
     } else {
       const pxBlack = render8Pass([0, 0, 0]);
       const pxWhite = render8Pass([1, 1, 1]);
-      const viewerBlitMat = viewer.blitMat || (typeof viewer.getBlitMaterial === "function" ? viewer.getBlitMaterial() : null);
+      const viewerBlitMat = v.blitMat || (typeof v.getBlitMaterial === "function" ? v.getBlitMaterial() : null);
       const evalBlitScalar = (x) => {
         const u = viewerBlitMat?.uniforms;
         if (!u) return x;
@@ -1269,13 +1445,13 @@ export async function renderHighDPI(viewer, opts = {}) {
     } else {
       renderer.setClearColor(oldBg, 1);
     }
-    if (typeof viewer.drawNow === "function") viewer.drawNow();
+    if (typeof v.drawNow === "function") v.drawNow();
   }
 
   const cv = document.createElement("canvas");
   cv.width = W;
   cv.height = H;
-  const ctx = cv.getContext("2d");
+  const ctx = cv.getContext?.("2d");
   if (!ctx) return {canvas: cv, width: W, height: H, scale};
   const imgData = ctx.createImageData(W, H);
   const dst = imgData.data;
@@ -1286,8 +1462,8 @@ export async function renderHighDPI(viewer, opts = {}) {
     dst.set(outPixels.subarray(srcOff, srcOff + rowBytes), dstOff);
   }
   ctx.putImageData(imgData, 0, 0);
-  const postCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
-  const finalCv = compositeActiveStageOverlays(postCv, viewer);
+  const postCv = typeof v.compositePostFxToCanvas === "function" ? v.compositePostFxToCanvas(cv) : cv;
+  const finalCv = compositeActiveStageOverlays(postCv, v);
   return {canvas: finalCv, width: W, height: H, scale};
 }
 
@@ -1320,21 +1496,23 @@ export function getPubLayout(viewer, opts = {}) {
 
 /* ---- 1. exportPNG: 400 DPI Publication PNG Figure (or clean stage-only PNG when opts.rawStage) ---- */
 export async function exportPNG(viewer, opts = {}) {
-  const L = getPubLayout(viewer, opts);
-  const volRender = await renderHighDPI(viewer, {aspect: L.fw / L.fh, ...opts});
-  const dpi = Number(opts.dpi) || 400;
+  const o = opts && typeof opts === "object" ? opts : {};
+  const L = getPubLayout(viewer, o);
+  const volRender = await renderHighDPI(viewer, {aspect: L.fw / L.fh, ...o});
+  const rawDpi = Number(o.dpi);
+  const dpi = Number.isFinite(rawDpi) && rawDpi > 0 ? rawDpi : 400;
   const scaleFactor = dpi / 72; // 400 / 72 = 5.5556 px per pt
-  const W = Math.round(L.PW * scaleFactor);
-  const H = Math.round(L.PH * scaleFactor);
+  const W = Math.max(1, Math.round(L.PW * scaleFactor));
+  const H = Math.max(1, Math.round(L.PH * scaleFactor));
 
   const figCanvas = document.createElement("canvas");
   figCanvas.width = W;
   figCanvas.height = H;
-  const ctx = figCanvas.getContext("2d");
+  const ctx = figCanvas.getContext?.("2d");
   if (!ctx) throw new Error("2D canvas context unavailable for PNG export");
 
-  const darkTheme = opts.background === "dark";
-  const transparent = opts.background === "transparent";
+  const darkTheme = o.background === "dark";
+  const transparent = o.background === "transparent";
   const pageBg = darkTheme ? BG_HEX : "#ffffff";
   const ink = darkTheme ? "#e9eef4" : "#111111";
   const muted = darkTheme ? "#b3bdc9" : "#2b2b2b";
@@ -1364,7 +1542,7 @@ export async function exportPNG(viewer, opts = {}) {
 
   // R200c dashed circle inside the 3D panel when guides enabled or within view
   const r200Px = sc.pxPerKpc * m.R200c * s;
-  if (opts.guides !== false && r200Px > 14 * s && r200Px < fw * 0.68) {
+  if (o.guides !== false && r200Px > 14 * s && r200Px < fw * 0.68) {
     ctx.save();
     ctx.beginPath();
     ctx.rect(fx, fy, fw, fh);
@@ -1381,7 +1559,7 @@ export async function exportPNG(viewer, opts = {}) {
   }
 
   // Physical scale bar inside bottom-right of the 3D panel (clean publication rule + larger CM label)
-  if (opts.scaleBar !== false) {
+  if (o.scaleBar !== false) {
     const bw = sc.barPx * s;
     const bx = fx + fw - 16 * s - bw, by = fy + fh - 16 * s;
     ctx.save();
@@ -1400,7 +1578,7 @@ export async function exportPNG(viewer, opts = {}) {
   }
 
   // Sightlines legend inside top-left of the 3D panel (frameless publication legend, larger font)
-  if (opts.sightlines !== false && m.snap.linesMode !== "none") {
+  if (o.sightlines !== false && m.snap.linesMode !== "none") {
     const items = [
       ["#e9eef4", "selected ray", 2.2],
       ["#8d97a6", "library", 1.3],
@@ -1423,7 +1601,7 @@ export async function exportPNG(viewer, opts = {}) {
   }
 
   // Stars & dust annotation inside bottom-left of the 3D panel when star layer is active
-  if (viewer.stars) {
+  if (viewer?.stars) {
     const stTxt = m.snap.layers?.dust !== false ? `stars: $g, r, i$ asinh + 3D dust (${m.dustLawShort})` : "stars: $g, r, i$ asinh";
     drawCMCanvas(ctx, stTxt, fx + 12 * s, fy + fh - 13 * s, 9.6 * s, {color: "#d9c38c"});
   }
@@ -1475,16 +1653,17 @@ export async function exportPNG(viewer, opts = {}) {
   drawCMCanvas(ctx, `$\\Delta y\\ [\\mathrm{${sc.unitLabel}}]$`, fx - 38 * s, fy + fh / 2, 12.2 * s, {align: "center", color: ink, rotateDeg: -90});
 
   // Collective Galaxy Properties Header above the 3D panel (centered over the plot box, no "integral/volume mode")
-  if (opts.stamp !== false) {
+  if (o.stamp !== false) {
     const {line1, line2} = formatGalaxyHeaderLines(m);
     drawCMCanvas(ctx, line1, fx + fw / 2, fy - 24 * s, 11.4 * s, {align: "center", color: ink});
     drawCMCanvas(ctx, line2, fx + fw / 2, fy - 9 * s, 10.2 * s, {align: "center", color: muted});
   }
 
   // Full-height Vertical Colorbar on the right of the 3D panel
-  if (opts.legend !== false) {
+  if (o.legend !== false) {
     const cbX = L.cbX * s, cbY = fy, cbW = L.cbW * s, cbH = fh;
-    const sh = cbH / leg.stops.length;
+    const stopCount = Math.max(1, leg.stops.length);
+    const sh = cbH / stopCount;
     ctx.save();
     // Draw stops bottom-to-top so index 0 (lo) is at bottom (cbY + cbH) and index N-1 (hi) is at top (cbY)
     leg.stops.forEach(([r, g, b], i) => {
@@ -1528,8 +1707,12 @@ export async function exportPNG(viewer, opts = {}) {
     }
   }
 
-  const filename = opts.filename || buildFilename(viewer, volRender.width, volRender.height, "png");
-  const rawBlob = await new Promise(res => figCanvas.toBlob(res, "image/png"));
+  const filename = o.filename || buildFilename(viewer, volRender.width, volRender.height, "png");
+  const dataUrl = typeof figCanvas.toDataURL === "function" ? figCanvas.toDataURL("image/png") : "";
+  const stageDataUrl = typeof volRender.canvas?.toDataURL === "function" ? volRender.canvas.toDataURL("image/png") : "";
+  const rawBlob = typeof figCanvas.toBlob === "function"
+    ? await new Promise(res => figCanvas.toBlob(res, "image/png"))
+    : null;
   let blob = rawBlob;
   if (rawBlob) {
     try {
@@ -1537,25 +1720,31 @@ export async function exportPNG(viewer, opts = {}) {
       const withDpi = injectPngDpi(arr, dpi);
       blob = new Blob([withDpi], {type: "image/png"});
     } catch { blob = rawBlob; }
+  } else {
+    const bytes = decodePngDataUrl(dataUrl);
+    if (bytes) {
+      blob = new Blob([injectPngDpi(bytes, dpi)], {type: "image/png"});
+    }
   }
-  if (opts.download !== false && blob) triggerDownload(blob, filename);
-  return {blob, filename, width: volRender.width, height: volRender.height, figWidth: W, figHeight: H, dpi, dataUrl: figCanvas.toDataURL("image/png"), stageDataUrl: volRender.canvas.toDataURL("image/png")};
+  if (o.download !== false && blob) triggerDownload(blob, filename);
+  return {blob, filename, width: volRender.width, height: volRender.height, figWidth: W, figHeight: H, dpi, dataUrl, stageDataUrl};
 }
 
 /* ---- 2. exportSVG: Publication Vector SVG with Computer Modern vector glyphs & vertical colorbar ---- */
 export async function exportSVG(viewer, opts = {}) {
-  const L = getPubLayout(viewer, opts);
-  const volRender = await renderHighDPI(viewer, {aspect: L.fw / L.fh, ...opts, sceneLines: false});
-  const pngDataUrl = volRender.canvas.toDataURL("image/png");
+  const o = opts && typeof opts === "object" ? opts : {};
+  const L = getPubLayout(viewer, o);
+  const volRender = await renderHighDPI(viewer, {aspect: L.fw / L.fh, ...o, sceneLines: false});
+  const pngDataUrl = typeof volRender.canvas?.toDataURL === "function" ? volRender.canvas.toDataURL("image/png") : "";
   const m = sceneMeta(viewer);
   const leg = getLegendInfo(viewer);
   const sc = getScaleInfo(viewer, L.fw, L.fh);
-  const lines = opts.sightlines === false ? [] : projectVisibleSightlines(viewer, L.fw, L.fh);
+  const lines = o.sightlines === false ? [] : projectVisibleSightlines(viewer, L.fw, L.fh);
   const latex = buildLatexCaption(viewer);
   const stageBg = getStageBackdrop(viewer, viewer?.uniforms?.uBg?.value || null);
 
-  const darkTheme = opts.background === "dark";
-  const transparent = opts.background === "transparent";
+  const darkTheme = o.background === "dark";
+  const transparent = o.background === "transparent";
   const pageBg = darkTheme ? BG_HEX : "#ffffff";
   const ink = darkTheme ? "#e9eef4" : "#111111";
   const muted = darkTheme ? "#b3bdc9" : "#2b2b2b";
@@ -1676,7 +1865,7 @@ export async function exportSVG(viewer, opts = {}) {
   ${stampSvg}
   <g clip-path="url(#stage-clip)">
     ${transparent ? "" : `<rect x="${fx}" y="${fy}" width="${fw}" height="${fh}" fill="${stageBg.hex}"/>`}
-    <image href="${pngDataUrl}" x="${fx}" y="${fy}" width="${fw}" height="${fh}" preserveAspectRatio="xMidYMid meet"/>
+    <image href="${sanitizePngDataUrl(pngDataUrl)}" x="${fx}" y="${fy}" width="${fw}" height="${fh}" preserveAspectRatio="xMidYMid meet"/>
     ${guideSvg}
     ${linesSvg}
     ${scaleSvg}
@@ -1692,9 +1881,9 @@ export async function exportSVG(viewer, opts = {}) {
   ${capSvg}
 </svg>`;
 
-  const filename = opts.filename || buildFilename(viewer, volRender.width, volRender.height, "svg");
+  const filename = o.filename || buildFilename(viewer, volRender.width, volRender.height, "svg");
   const blob = new Blob([svg], {type: "image/svg+xml;charset=utf-8"});
-  if (opts.download !== false) triggerDownload(blob, filename);
+  if (o.download !== false) triggerDownload(blob, filename);
   return {blob, filename, svg, latex};
 }
 
@@ -1704,9 +1893,10 @@ async function deflateBytes(uint8) {
     try {
       const cs = new CompressionStream("deflate");
       const writer = cs.writable.getWriter();
-      writer.write(uint8);
-      writer.close();
-      const buf = await new Response(cs.readable).arrayBuffer();
+      const bufPromise = new Response(cs.readable).arrayBuffer();
+      await writer.write(uint8);
+      await writer.close();
+      const buf = await bufPromise;
       return new Uint8Array(buf);
     } catch { /* fallback to uncompressed zlib wrapper */ }
   }
@@ -1739,14 +1929,16 @@ async function deflateBytes(uint8) {
 }
 
 export async function exportPDF(viewer, opts = {}) {
-  const L = getPubLayout(viewer, opts);
-  const {canvas, width: W, height: H} = await renderHighDPI(viewer, {aspect: L.fw / L.fh, ...opts});
-  const ctx = canvas.getContext("2d");
+  const o = opts && typeof opts === "object" ? opts : {};
+  const L = getPubLayout(viewer, o);
+  const {canvas, width: W, height: H} = await renderHighDPI(viewer, {aspect: L.fw / L.fh, ...o});
+  const ctx = canvas.getContext?.("2d");
   if (!ctx) throw new Error("2D canvas context unavailable for PDF export");
   const stageBg = getStageBackdrop(viewer, viewer?.uniforms?.uBg?.value || null);
   const rgba = ctx.getImageData(0, 0, W, H).data;
+  if (!rgba || rgba.length < W * H * 4) throw new Error("Canvas pixel buffer incomplete for PDF export");
   const rgb = new Uint8Array(W * H * 3);
-  for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+  for (let i = 0, j = 0; i < W * H * 4; i += 4, j += 3) {
     const a = rgba[i + 3] / 255;
     rgb[j] = Math.round(rgba[i] * a + stageBg.rgb[0] * (1 - a));
     rgb[j + 1] = Math.round(rgba[i + 1] * a + stageBg.rgb[1] * (1 - a));
@@ -1762,8 +1954,8 @@ export async function exportPDF(viewer, opts = {}) {
   const fx = L.fx, fy = L.fyPdf, fw = L.fw, fh = L.fh;
   const cmds = [];
 
-  const darkTheme = opts.background === "dark";
-  const transparent = opts.background === "transparent";
+  const darkTheme = o.background === "dark";
+  const transparent = o.background === "transparent";
   const inkRgb = darkTheme ? [0.914, 0.933, 0.957] : [0.067, 0.067, 0.067];
   const mutedRgb = darkTheme ? [0.702, 0.741, 0.788] : [0.169, 0.169, 0.169];
   const spineRgb = darkTheme ? [0.702, 0.741, 0.788] : [0.067, 0.067, 0.067];
@@ -1778,7 +1970,7 @@ export async function exportPDF(viewer, opts = {}) {
 
   // Dashed R200c circle inside the 3D frame when guides enabled or within view
   const r200Pt = sc.pxPerKpc * m.R200c;
-  if (opts.guides !== false && r200Pt > 14 && r200Pt < fw * 0.68) {
+  if (o.guides !== false && r200Pt > 14 && r200Pt < fw * 0.68) {
     const cx = fx + fw / 2, cy = fy + fh / 2, r = r200Pt, k = 0.55228475 * r;
     cmds.push(
       "q", `${fx} ${fy} ${fw} ${fh} re W n`,
@@ -1795,7 +1987,7 @@ export async function exportPDF(viewer, opts = {}) {
   }
 
   // Vector physical scale bar inside bottom-right of the 3D frame
-  if (opts.scaleBar !== false) {
+  if (o.scaleBar !== false) {
     const bw = +sc.barPx.toFixed(2);
     const bx = +(fx + fw - 16 - bw).toFixed(2), by = fy + 16;
     cmds.push(
@@ -1808,7 +2000,7 @@ export async function exportPDF(viewer, opts = {}) {
   }
 
   // Sightlines legend inside top-left of the 3D frame (larger 9.8 pt font)
-  if (opts.sightlines !== false && m.snap.linesMode !== "none") {
+  if (o.sightlines !== false && m.snap.linesMode !== "none") {
     const items = [
       [[0.914, 0.933, 0.957], "selected ray", 2.2],
       [[0.553, 0.592, 0.651], "library", 1.3],
@@ -1824,7 +2016,7 @@ export async function exportPDF(viewer, opts = {}) {
   }
 
   // Stars & dust note inside bottom-left of the 3D frame when stars are active
-  if (viewer.stars) {
+  if (viewer?.stars) {
     const stTxt = m.snap.layers?.dust !== false ? `stars: $g, r, i$ asinh + 3D dust (${m.dustLawShort})` : "stars: $g, r, i$ asinh";
     drawCMPdf(cmds, stTxt, fx + 12, fy + 13, 9.6, {rgb: [0.851, 0.765, 0.549]});
   }
@@ -1861,16 +2053,16 @@ export async function exportPDF(viewer, opts = {}) {
   drawCMPdf(cmds, `$\\Delta y\\ [\\mathrm{${sc.unitLabel}}]$`, fx - 38, fy + fh / 2, 12.2, {align: "center", rgb: inkRgb, rotateDeg: 90});
 
   // Collective Galaxy Properties Header above the 3D panel (centered over the plot box, no "integral/volume mode")
-  if (opts.stamp !== false) {
+  if (o.stamp !== false) {
     const {line1, line2} = formatGalaxyHeaderLines(m);
     drawCMPdf(cmds, line1, fx + fw / 2, fy + fh + 24, 11.4, {align: "center", rgb: inkRgb});
     drawCMPdf(cmds, line2, fx + fw / 2, fy + fh + 9, 10.2, {align: "center", rgb: mutedRgb});
   }
 
   // Full-height Vertical Colorbar on the right of the 3D panel
-  if (opts.legend !== false) {
+  if (o.legend !== false) {
     const cbX = L.cbX, cbY = fy, cbW = L.cbW, cbH = fh;
-    const sh = cbH / leg.stops.length;
+    const sh = cbH / Math.max(1, leg.stops.length);
     leg.stops.forEach(([r, g, b], i) => {
       const ry = +(cbY + i * sh).toFixed(2);
       cmds.push(`${(r / 255).toFixed(3)} ${(g / 255).toFixed(3)} ${(b / 255).toFixed(3)} rg`, `${cbX} ${ry} ${cbW} ${(sh + 0.35).toFixed(2)} re f`);
@@ -1946,35 +2138,43 @@ export async function exportPDF(viewer, opts = {}) {
   let p = 0;
   for (const chunk of parts) { pdfBytes.set(chunk, p); p += chunk.length; }
 
-  const filename = opts.filename || buildFilename(viewer, W, H, "pdf");
+  const filename = o.filename || buildFilename(viewer, W, H, "pdf");
   const blob = new Blob([pdfBytes], {type: "application/pdf"});
-  if (opts.download !== false) triggerDownload(blob, filename);
+  if (o.download !== false) triggerDownload(blob, filename);
   return {blob, filename, bytes: pdfBytes, width: W, height: H, pageWidthPt: PW, pageHeightPt: PH};
 }
 
 /* ---- 4. Client-Side Publication Spectra Figure Export (PDF & 400 dpi PNG when server is offline or non-default galaxy) ---- */
 export async function exportSpectraPublication(spectraCanvas, meta = {}, fmt = "pdf") {
+  if (!spectraCanvas || typeof spectraCanvas !== "object") {
+    throw new Error("Spectra canvas is required for publication export");
+  }
+  const m = meta && typeof meta === "object" ? meta : {};
   const PW = 540.0; // 7.50 in * 72 pt/in
-  const cw = spectraCanvas.width || 800, ch = spectraCanvas.height || 600;
+  const cw = Number.isFinite(+spectraCanvas.width) && +spectraCanvas.width > 0 ? +spectraCanvas.width : 800;
+  const ch = Number.isFinite(+spectraCanvas.height) && +spectraCanvas.height > 0 ? +spectraCanvas.height : 600;
   const fx = 52, fw = 466, fh = +(fw * (ch / Math.max(1, cw))).toFixed(1);
   const topPad = 32, botPad = 42;
-  const simTex = escLatex(meta.sim || "TNG50-1");
-  const nounTex = escLatex(meta.noun || "Subhalo");
-  const galTex = escLatex(meta.galId || "");
-  const rayTex = escLatex(meta.sightlineId || "sightline");
-  const hdrTitle = `${simTex}    ${nounTex} ${galTex}    Sightline ${escLatex(meta.sightlineId || "")}`;
-  const capText = meta.caption || `Figure: ${simTex} ${escLatex(meta.noun || "subhalo")} ${galTex} (${rayTex}). Absorption spectra across [${meta.vLo ?? -400}, ${meta.vHi ?? 400}] km s$^{-1}$ relative to $V_{\\mathrm{sys}}$.`;
+  const simTex = escLatex(m.sim || "TNG50-1");
+  const nounTex = escLatex(m.noun || "Subhalo");
+  const galTex = escLatex(m.galId || "");
+  const rayTex = escLatex(m.sightlineId || "sightline");
+  const vLo = Number.isFinite(+m.vLo) ? +m.vLo : -400;
+  const vHi = Number.isFinite(+m.vHi) ? +m.vHi : 400;
+  const hdrTitle = `${simTex}    ${nounTex} ${galTex}    Sightline ${escLatex(m.sightlineId || "")}`;
+  const capText = m.caption || `Figure: ${simTex} ${escLatex(m.noun || "subhalo")} ${galTex} (${rayTex}). Absorption spectra across [${vLo}, ${vHi}] km s$^{-1}$ relative to $V_{\\mathrm{sys}}$.`;
   const capLines = wrapCMText(capText, 9.8, 464);
   const capSpace = capLines.length * 14.0 + 14;
   const PH = +(topPad + fh + botPad + capSpace).toFixed(1);
   const centerX = +(PW / 2).toFixed(1);
 
   if (fmt === "png") {
+    if (typeof document === "undefined") throw new Error("Document is unavailable for spectra PNG export");
     const dpi = 400, s = dpi / 72;
-    const W = Math.round(PW * s), H = Math.round(PH * s);
+    const W = Math.max(1, Math.round(PW * s)), H = Math.max(1, Math.round(PH * s));
     const cv = document.createElement("canvas");
     cv.width = W; cv.height = H;
-    const ctx = cv.getContext("2d");
+    const ctx = cv.getContext?.("2d");
     if (!ctx) throw new Error("2D canvas context unavailable for spectra PNG export");
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, W, H);
@@ -1990,10 +2190,16 @@ export async function exportSpectraPublication(spectraCanvas, meta = {}, fmt = "
       drawCMCanvas(ctx, line, centerX * s, cy, 9.8 * s, {align: "center", color: "#2b2b2b"});
       cy += 14.0 * s;
     }
-    const rawBlob = await new Promise(res => cv.toBlob(res, "image/png"));
+    const rawBlob = typeof cv.toBlob === "function"
+      ? await new Promise(res => cv.toBlob(res, "image/png"))
+      : null;
     if (rawBlob) {
-      const arr = new Uint8Array(await rawBlob.arrayBuffer());
-      return new Blob([injectPngDpi(arr, 400)], {type: "image/png"});
+      try {
+        const arr = new Uint8Array(await rawBlob.arrayBuffer());
+        return new Blob([injectPngDpi(arr, 400)], {type: "image/png"});
+      } catch {
+        return rawBlob;
+      }
     }
     const dataUrl = typeof cv.toDataURL === "function" ? cv.toDataURL("image/png") : "";
     const bytes = decodePngDataUrl(dataUrl);
@@ -2004,11 +2210,12 @@ export async function exportSpectraPublication(spectraCanvas, meta = {}, fmt = "
   }
 
   // Vector PDF 1.4 with Computer Modern axes & centered caption
-  const ctx = spectraCanvas.getContext("2d");
+  const ctx = typeof spectraCanvas.getContext === "function" ? spectraCanvas.getContext("2d") : null;
   if (!ctx) throw new Error("2D canvas context unavailable for spectra PDF export");
   const rgba = ctx.getImageData(0, 0, cw, ch).data;
+  if (!rgba || rgba.length < cw * ch * 4) throw new Error("Spectra canvas pixel buffer incomplete for PDF export");
   const rgb = new Uint8Array(cw * ch * 3);
-  for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
+  for (let i = 0, j = 0; i < cw * ch * 4; i += 4, j += 3) {
     const a = rgba[i + 3] / 255;
     rgb[j] = Math.round(rgba[i] * a + 255 * (1 - a));
     rgb[j + 1] = Math.round(rgba[i + 1] * a + 255 * (1 - a));
@@ -2066,6 +2273,7 @@ export async function exportSpectraPublication(spectraCanvas, meta = {}, fmt = "
 
 /* ---- 5. exportHTML & exportJSON (Programmatic API & Self-Contained Interactive Figure Card) ---- */
 export function exportJSON(viewer, opts = {}) {
+  const o = opts && typeof opts === "object" ? opts : {};
   const m = sceneMeta(viewer);
   const payload = {
     version: 2,
@@ -2076,20 +2284,27 @@ export function exportJSON(viewer, opts = {}) {
     scene: m.snap
   };
   const json = JSON.stringify(payload, null, 2);
-  const filename = opts.filename || buildFilename(viewer, null, null, "json");
+  const filename = o.filename || buildFilename(viewer, null, null, "json");
   const blob = new Blob([json], {type: "application/json;charset=utf-8"});
-  if (opts.download !== false) triggerDownload(blob, filename);
+  if (o.download !== false) triggerDownload(blob, filename);
   return {blob, filename, json, snapshot: m.snap};
 }
 
 export async function exportHTML(viewer, opts = {}) {
-  const pngRes = await exportPNG(viewer, {...opts, download: false});
+  const o = opts && typeof opts === "object" ? opts : {};
+  const pngRes = await exportPNG(viewer, {...o, download: false});
   const m = sceneMeta(viewer);
-  const L = getPubLayout(viewer, opts);
+  const L = getPubLayout(viewer, o);
   const lines = projectVisibleSightlines(viewer, L.fw, L.fh);
   const deepLink = buildDeepLink(viewer);
+  const safeDeepLink = sanitizeSafeHref(deepLink);
+  const safeImgSrc = sanitizePngDataUrl(pngRes.dataUrl);
   const latex = buildLatexFigureBlock(viewer);
-  const sceneJson = JSON.stringify(m.snap, null, 2);
+  const sceneJson = JSON.stringify(m.snap, null, 2)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
 
   // Map sightlines into the publication figure's 3D panel coordinates (fx..fx+fw, fyTop..fyTop+fh)
   const svgLines = lines.map(l => {
@@ -2133,7 +2348,7 @@ export async function exportHTML(viewer, opts = {}) {
 <body>
   <div class="wrap">
     <div class="stage">
-      <img src="${pngRes.dataUrl}" alt="Publication 3D CGM figure">
+      <img src="${escHtml(safeImgSrc)}" alt="Publication 3D CGM figure">
       <svg viewBox="0 0 ${L.PW} ${L.PH}" aria-label="Interactive sightline overlay">
         ${svgLines}
       </svg>
@@ -2149,10 +2364,10 @@ export async function exportHTML(viewer, opts = {}) {
       <h2>LaTeX Figure Block</h2>
       <textarea id="latex-cap" readonly>${escHtml(latex)}</textarea>
       <button type="button" class="btn sec" id="copy-cap">Copy LaTeX figure</button>
-      <a class="btn" href="${escHtml(deepLink)}" target="_blank" rel="noopener">Open Live 3D View in Explorer</a>
+      <a class="btn" href="${escHtml(safeDeepLink)}" target="_blank" rel="noopener">Open Live 3D View in Explorer</a>
     </div>
   </div>
-  <script id="scene-state" type="application/json">${sceneJson.replace(/<\//g, "<\\/")}</script>
+  <script id="scene-state" type="application/json">${sceneJson}</script>
   <script>
     const info = document.getElementById("sl-info");
     document.querySelectorAll(".sl").forEach(el => {
@@ -2184,8 +2399,8 @@ export async function exportHTML(viewer, opts = {}) {
 </body>
 </html>`;
 
-  const filename = opts.filename || buildFilename(viewer, pngRes.width, pngRes.height, "html");
+  const filename = o.filename || buildFilename(viewer, pngRes.width, pngRes.height, "html");
   const blob = new Blob([html], {type: "text/html;charset=utf-8"});
-  if (opts.download !== false) triggerDownload(blob, filename);
+  if (o.download !== false) triggerDownload(blob, filename);
   return {blob, filename, html, deepLink, latex};
 }

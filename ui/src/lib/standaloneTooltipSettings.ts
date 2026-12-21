@@ -258,7 +258,11 @@ class StandaloneTooltipSettingsStore {
     if (changed.size === 0) return;
     const snap = { ...this.current };
     for (const listener of this.listeners) {
-      listener(snap, changed);
+      try {
+        listener(snap, changed);
+      } catch {
+        // Isolate subscriber errors so remaining listeners still receive updates
+      }
     }
   }
 
