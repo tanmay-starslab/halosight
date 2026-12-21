@@ -275,7 +275,7 @@ impl AtlasRegistry {
         let mut parts = trimmed.splitn(2, '/');
         let scale_slug = parts.next()?;
         let rel = parts.next()?.trim_start_matches('/');
-        if rel.is_empty() {
+        if !is_safe_rel_path(rel) {
             return None;
         }
         let scale = AtlasScale::from_slug(scale_slug)?;
@@ -306,6 +306,26 @@ pub struct DiskPruneReport {
     pub lru_removed: u64,
     pub bytes_freed: u64,
     pub remaining_bytes: u64,
+}
+
+fn is_safe_rel_path(rel_path: &str) -> bool {
+    if rel_path.is_empty() || rel_path.contains(['\\', '\0']) {
+        return false;
+    }
+    let mut pushed_normal = false;
+    for comp in Path::new(rel_path).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.is_empty() {
+                    return false;
+                }
+                pushed_normal = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    pushed_normal
 }
 
 fn default_max_bytes_from_env() -> u64 {
@@ -638,26 +658,14 @@ impl DiskCache {
 
     /// Compute a safe cache file path under `self.root` for `(scale, rel_path)`.
     pub fn safe_path(&self, scale: AtlasScale, rel_path: &str) -> Option<PathBuf> {
-        if rel_path.is_empty() || rel_path.contains(['\\', '\0']) {
+        if !is_safe_rel_path(rel_path) {
             return None;
         }
         let mut out = self.root.join(scale.slug());
-        let mut pushed_normal = false;
         for comp in Path::new(rel_path).components() {
-            match comp {
-                Component::Normal(seg) => {
-                    if seg.is_empty() {
-                        return None;
-                    }
-                    out.push(seg);
-                    pushed_normal = true;
-                }
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+            if let Component::Normal(seg) = comp {
+                out.push(seg);
             }
-        }
-        if !pushed_normal {
-            return None;
         }
         Some(out)
     }
@@ -2183,5 +2191,29 @@ mod tests {
         assert!(is_retryable_concurrent_dir_race(
             &io::Error::from_raw_os_error(libc::EINVAL)
         ));
+    }
+
+    #[test]
+    fn test_resolve_hf_url_rejects_traversal_and_unsafe_paths() {
+        let reg = AtlasRegistry::new();
+        for bad in [
+            "cgm",
+            "cgm/",
+            "cgm/.",
+            "cgm/./",
+            "cgm/../../etc/passwd",
+            "cgm/a/../../b",
+            "cgm/a\\b",
+            "cgm/a\0b",
+            "unknown/catalog.json",
+        ] {
+            assert!(
+                reg.resolve_hf_url(bad).is_none(),
+                "resolve_hf_url must reject {bad:?}"
+            );
+        }
+        let (_, rel, url) = reg.resolve_hf_url("cgm/catalog.json").unwrap();
+        assert_eq!(rel, "catalog.json");
+        assert!(url.ends_with("/resolve/main/catalog.json"));
     }
 }

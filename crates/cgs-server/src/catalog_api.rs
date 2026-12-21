@@ -266,7 +266,9 @@ fn run_catalog_bridge_bytes(args: &[String], max_stdout_bytes: usize) -> Result<
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push(bridge.to_string_lossy().into_owned());
     full_args.extend_from_slice(args);
-    tokio::runtime::Handle::current().block_on(run_command_bounded_bytes(
+    let handle = tokio::runtime::Handle::try_current()
+        .map_err(|_| "Catalog HDF5 bridge requires an active Tokio runtime".to_string())?;
+    handle.block_on(run_command_bounded_bytes(
         &python,
         &full_args,
         CATALOG_BRIDGE_TIMEOUT,
@@ -281,9 +283,19 @@ fn run_catalog_bridge(args: &[String], max_stdout_bytes: usize) -> Result<serde_
         .map_err(|e| format!("Invalid JSON from tng_catalog_bridge.py: {e}"))
 }
 
+fn redact_path_in_error(err: String, path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let label = sanitized_file_label(path);
+    if raw.is_empty() || raw.as_ref() == label {
+        err
+    } else {
+        err.replace(raw.as_ref(), &label)
+    }
+}
+
 fn inspect_csv_file(path: &Path) -> Result<serde_json::Value, String> {
     let t0 = std::time::Instant::now();
-    let tbl = load_csv_catalog(path)?;
+    let tbl = load_csv_catalog(path).map_err(|e| redact_path_in_error(e, path))?;
     let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let datasets: Vec<serde_json::Value> = tbl
         .columns
@@ -474,6 +486,65 @@ fn build_extract_bridge_args(
     args
 }
 
+fn build_table_from_bridge_payload(
+    parsed: BridgeExtractPayload,
+    path: &Path,
+) -> Result<CatalogTable, String> {
+    let expected_rows = parsed.row_ids.len();
+    let label = sanitized_file_label(path);
+    if parsed.row_count != expected_rows {
+        return Err(format!(
+            "Malformed extract response for '{label}': row_count ({}) does not match row_ids length ({expected_rows})",
+            parsed.row_count
+        ));
+    }
+
+    let family = CatalogFamily::from_str_loose(&parsed.family);
+    let mut columns: Vec<CatalogColumn> = Vec::with_capacity(parsed.columns.len());
+    for c in parsed.columns {
+        if c.values.len() != expected_rows {
+            return Err(format!(
+                "Malformed extract response for '{label}': column '{}' length ({}) does not match row_ids length ({expected_rows})",
+                c.key,
+                c.values.len()
+            ));
+        }
+        let vals: Vec<f64> = c
+            .values
+            .into_iter()
+            .map(|opt| opt.unwrap_or(f64::NAN))
+            .collect();
+        let unit = if c.unit.trim().is_empty() {
+            None
+        } else {
+            Some(c.unit)
+        };
+        columns.push(CatalogColumn::from_f64(c.key, family, vals, unit, None));
+    }
+
+    let id = match parsed
+        .group
+        .as_deref()
+        .map(|g| g.trim().trim_matches('/'))
+        .filter(|g| !g.is_empty())
+    {
+        Some(g) => format!("{}:{}:{}", family.short_prefix(), parsed.name, g),
+        None => format!("{}:{}", family.short_prefix(), parsed.name),
+    };
+
+    Ok(CatalogTable {
+        id,
+        name: parsed.name,
+        path: parsed.path,
+        family,
+        snapshot_num: parsed.snapshot_num,
+        id_column: parsed.id_column,
+        row_ids: parsed.row_ids,
+        row_count: expected_rows,
+        columns,
+    })
+}
+
 fn load_single_hdf5_table(
     path: &Path,
     snapshot: Option<i32>,
@@ -493,46 +564,7 @@ fn load_single_hdf5_table(
         )
     })?;
 
-    let family = CatalogFamily::from_str_loose(&parsed.family);
-    let columns: Vec<CatalogColumn> = parsed
-        .columns
-        .into_iter()
-        .map(|c| {
-            let vals: Vec<f64> = c
-                .values
-                .into_iter()
-                .map(|opt| opt.unwrap_or(f64::NAN))
-                .collect();
-            let unit = if c.unit.trim().is_empty() {
-                None
-            } else {
-                Some(c.unit)
-            };
-            CatalogColumn::from_f64(c.key, family, vals, unit, None)
-        })
-        .collect();
-
-    let id = match parsed
-        .group
-        .as_deref()
-        .map(str::trim)
-        .filter(|g| !g.is_empty() && *g != "/")
-    {
-        Some(g) => format!("{}:{}:{}", family.short_prefix(), parsed.name, g),
-        None => format!("{}:{}", family.short_prefix(), parsed.name),
-    };
-
-    Ok(CatalogTable {
-        id,
-        name: parsed.name,
-        path: parsed.path,
-        family,
-        snapshot_num: parsed.snapshot_num,
-        id_column: parsed.id_column,
-        row_ids: parsed.row_ids,
-        row_count: parsed.row_count,
-        columns,
-    })
+    build_table_from_bridge_payload(parsed, path)
 }
 
 fn load_catalog_tables_blocking(
@@ -606,7 +638,7 @@ fn load_catalog_tables_blocking(
     let mut tables = Vec::with_capacity(expanded_files.len());
     for file_path in expanded_files {
         let tbl = if is_csv_path(&file_path) {
-            load_csv_catalog(&file_path)?
+            load_csv_catalog(&file_path).map_err(|e| redact_path_in_error(e, &file_path))?
         } else {
             load_single_hdf5_table(&file_path, req.snapshot, req.group.as_deref(), max_rows)?
         };
@@ -1814,5 +1846,221 @@ with h5py.File({fof:?}, "w") as f:
             0,
             "in-flight load must not resurrect cleared catalog store"
         );
+    }
+
+    #[tokio::test]
+    async fn api_catalog_malformed_csv_empty_filters_and_unique_summary_ids() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-r4-catalog-hardening");
+        let dir_a = tmp.join("private_dir_a");
+        let dir_b = tmp.join("private_dir_b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let bad_csv = dir_a.join("broken.csv");
+        std::fs::write(&bad_csv, "SubfindID,notes\n1,\"unterminated\n2,ok\n").unwrap();
+        let csv_a = dir_a.join("same.csv");
+        let csv_b = dir_b.join("same.csv");
+        std::fs::write(
+            &csv_a,
+            "SubfindID,val_x,val_y,all_nan,all_inf\n1,1.0,2.0,NaN,inf\n2,2.0,4.0,nan,-inf\n",
+        )
+        .unwrap();
+        std::fs::write(&csv_b, "SubfindID,val_z\n1,9.0\n2,10.0\n").unwrap();
+
+        let state = AppState::new(&tmp, &tmp);
+        let app = build_router(state);
+
+        // 1. Malformed CSV returns 400 and never leaks host directory prefix
+        for uri in ["/api/catalog/inspect", "/api/catalog/load"] {
+            let body = if uri.ends_with("inspect") {
+                serde_json::json!({ "path": bad_csv.to_string_lossy().as_ref() })
+            } else {
+                serde_json::json!({ "paths": [bad_csv.to_string_lossy().as_ref()] })
+            };
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri} must return 400");
+            let raw = String::from_utf8_lossy(
+                &resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .into_owned();
+            assert!(!raw.contains("private_dir_a"), "{uri} leaked host path: {raw}");
+            assert!(raw.contains("unterminated"), "unexpected error: {raw}");
+        }
+
+        // 2. Same-basename CSVs from distinct directories get unique summary IDs while deduplicating on re-append
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "paths": [csv_a.to_string_lossy().as_ref()] })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "paths": [csv_b.to_string_lossy().as_ref()],
+                            "append": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let j2: serde_json::Value = serde_json::from_slice(
+            &r2.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j2["loaded_count"].as_u64().unwrap(), 2);
+        assert_eq!(j2["catalogs"][0]["id"].as_str().unwrap(), "cat:same.csv");
+        assert_eq!(j2["catalogs"][1]["id"].as_str().unwrap(), "cat:same.csv#2");
+
+        // Re-appending csv_a deduplicates cleanly instead of creating a 3rd entry
+        let r3 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/catalog/load")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "paths": [csv_a.to_string_lossy().as_ref()],
+                            "append": true,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        let j3: serde_json::Value = serde_json::from_slice(
+            &r3.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j3["loaded_count"].as_u64().unwrap(), 2);
+
+        // 3. Filtering on all-NaN / all-Inf columns returns 200 with 0 matches and null stats
+        for col in ["all_nan", "all_inf"] {
+            let q = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/catalog/query")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "x_col": "val_x",
+                                "y_col": "val_y",
+                                "filters": [{ "column": col, "min": 0.0, "max": 10.0 }],
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(q.status(), StatusCode::OK);
+            let qj: serde_json::Value = serde_json::from_slice(
+                &q.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(qj["total_matched"].as_u64().unwrap(), 0);
+            assert!(qj["pearson_r"].is_null());
+            assert!(qj["spearman_rho"].is_null());
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bridge_payload_validation_rejects_mismatched_lengths_and_normalizes_group_slashes() {
+        let path = Path::new("/tmp/fof_subhalo_tab_099.0.hdf5");
+        let bad_row_count = BridgeExtractPayload {
+            name: "fof".into(),
+            path: path.to_string_lossy().into_owned(),
+            family: "TngGroupCatalog".into(),
+            group: Some("Subhalo".into()),
+            snapshot_num: Some(99),
+            id_column: "SubfindID".into(),
+            row_ids: vec![1, 2],
+            row_count: 3,
+            columns: vec![BridgeColumnPayload {
+                key: "M".into(),
+                unit: "Msun".into(),
+                values: vec![Some(1.0), Some(2.0)],
+            }],
+        };
+        assert!(build_table_from_bridge_payload(bad_row_count, path)
+            .unwrap_err()
+            .contains("row_count"));
+
+        let bad_col_len = BridgeExtractPayload {
+            name: "fof".into(),
+            path: path.to_string_lossy().into_owned(),
+            family: "TngGroupCatalog".into(),
+            group: Some("Subhalo".into()),
+            snapshot_num: Some(99),
+            id_column: "SubfindID".into(),
+            row_ids: vec![1, 2],
+            row_count: 2,
+            columns: vec![BridgeColumnPayload {
+                key: "M".into(),
+                unit: "Msun".into(),
+                values: vec![Some(1.0)],
+            }],
+        };
+        assert!(build_table_from_bridge_payload(bad_col_len, path)
+            .unwrap_err()
+            .contains("does not match row_ids length"));
+
+        let make_ok = |group: &str| BridgeExtractPayload {
+            name: "fof".into(),
+            path: path.to_string_lossy().into_owned(),
+            family: "TngGroupCatalog".into(),
+            group: Some(group.into()),
+            snapshot_num: Some(99),
+            id_column: "SubfindID".into(),
+            row_ids: vec![1, 2],
+            row_count: 2,
+            columns: vec![BridgeColumnPayload {
+                key: "M".into(),
+                unit: "Msun".into(),
+                values: vec![Some(1.0), None],
+            }],
+        };
+        let t1 = build_table_from_bridge_payload(make_ok("Subhalo"), path).unwrap();
+        let t2 = build_table_from_bridge_payload(make_ok("/Subhalo/"), path).unwrap();
+        assert_eq!(t1.id, t2.id);
+        assert_eq!(t1.id, "subfind:fof:Subhalo");
     }
 }
