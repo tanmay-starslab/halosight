@@ -51,10 +51,30 @@ export const VIEW3D_RULES_EVENT = 'cgs:view3d-rules';
 
 let latest: View3dRulesMessage | null = null;
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function readOwnReason(rules: View3dRules | null | undefined, key: string): string | null {
+  if (!isPlainRecord(rules) || !Object.hasOwn(rules, key)) return null;
+  const raw = rules[key];
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw : null;
+}
+
 /** Record the latest rules and broadcast them (Viewport3D calls this for each `cgs:view3d-rules` message). */
 export function publishView3dRules(msg: View3dRulesMessage): void {
-  latest = msg;
-  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent<View3dRulesMessage>(VIEW3D_RULES_EVENT, { detail: msg }));
+  if (!isPlainRecord(msg)) return;
+  const safeMsg: View3dRulesMessage =
+    isPlainRecord(msg.rules) && isPlainRecord(msg.view)
+      ? msg
+      : {
+          rules: isPlainRecord(msg.rules) ? (msg.rules as View3dRules) : {},
+          view: isPlainRecord(msg.view) ? (msg.view as View3dView) : {},
+        };
+  latest = safeMsg;
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+    window.dispatchEvent(new CustomEvent<View3dRulesMessage>(VIEW3D_RULES_EVENT, { detail: safeMsg }));
+  }
 }
 
 /** The latest published rules, for surfaces built after the iframe evaluated them. */
@@ -64,8 +84,8 @@ export function latestView3dRules(): View3dRulesMessage | null {
 
 /** Why the header Stars and Dust menu toggles do not apply (null = they do), from the latest rules. */
 export function starToggleReasons(rules: View3dRules | null | undefined): { stars: string | null; dust: string | null } {
-  const stars = rules?.starsToggle ?? null;
-  return { stars, dust: stars ?? rules?.starDependents ?? null };
+  const stars = readOwnReason(rules, 'starsToggle');
+  return { stars, dust: stars ?? readOwnReason(rules, 'starDependents') };
 }
 
 /**
@@ -78,11 +98,21 @@ export function starLayerBackSync(
   layers: Pick<LayerState, 'stars' | 'dust' | 'dustLaw'>,
   uiMode: UiMode,
 ): Partial<Pick<LayerState, 'stars' | 'dust' | 'dustLaw'>> | null {
-  if (uiMode === 'explorer' || view.starsAvailable !== true) return null;
+  if (uiMode !== 'research' || !isPlainRecord(view) || !isPlainRecord(layers)) return null;
+  if (!Object.hasOwn(view, 'starsAvailable') || view.starsAvailable !== true) return null;
   const patch: Partial<Pick<LayerState, 'stars' | 'dust' | 'dustLaw'>> = {};
-  if (typeof view.starsOn === 'boolean' && view.starsOn !== layers.stars) patch.stars = view.starsOn;
-  if (typeof view.dustOn === 'boolean' && view.dustOn !== layers.dust) patch.dust = view.dustOn;
-  if (typeof view.dustLaw === 'string' && VALID_DUST_LAWS.has(view.dustLaw) && view.dustLaw !== layers.dustLaw) {
+  if (Object.hasOwn(view, 'starsOn') && typeof view.starsOn === 'boolean' && view.starsOn !== layers.stars) {
+    patch.stars = view.starsOn;
+  }
+  if (Object.hasOwn(view, 'dustOn') && typeof view.dustOn === 'boolean' && view.dustOn !== layers.dust) {
+    patch.dust = view.dustOn;
+  }
+  if (
+    Object.hasOwn(view, 'dustLaw') &&
+    typeof view.dustLaw === 'string' &&
+    VALID_DUST_LAWS.has(view.dustLaw) &&
+    view.dustLaw !== layers.dustLaw
+  ) {
     patch.dustLaw = view.dustLaw as LayerState['dustLaw'];
   }
   return Object.keys(patch).length ? patch : null;
@@ -90,32 +120,58 @@ export function starLayerBackSync(
 
 /** Same contract as gateControl in view3d_rules.js: disable with the reason as tooltip, or restore the element's own state. */
 export function gateControl(el: HTMLElement | null, reason: string | null | undefined): void {
-  if (!el) return;
+  if (
+    !el ||
+    !el.dataset ||
+    typeof el.hasAttribute !== 'function' ||
+    typeof el.getAttribute !== 'function' ||
+    typeof el.setAttribute !== 'function' ||
+    typeof el.removeAttribute !== 'function'
+  ) {
+    return;
+  }
   const ctl = el as HTMLElement & { disabled?: boolean };
   // unifiedTooltip reads data-tip-title/data-tip ahead of data-tooltip and shows data-tip bodies only when Settings
   // asks for details, so a titled control takes the reason as its title.
   const titled = el.hasAttribute('data-tip') || el.hasAttribute('data-tip-title');
   const attr = titled ? 'data-tip-title' : 'data-tooltip';
   const gated = el.dataset.ruleOff !== undefined;
-  if (reason) {
+  const safeReason = typeof reason === 'string' && reason.trim().length > 0 ? reason : null;
+  if (safeReason) {
     if (!gated) {
       el.dataset.ruleOff = ctl.disabled ? '1' : '0';
       el.dataset.ruleTip = el.getAttribute(attr) ?? '';
+      el.dataset.ruleTipAttr = attr;
     }
+    const targetAttr = el.dataset.ruleTipAttr || attr;
     if (!ctl.disabled) ctl.disabled = true;
-    if (el.getAttribute(attr) !== reason) el.setAttribute(attr, reason);
+    if (el.getAttribute(targetAttr) !== safeReason) el.setAttribute(targetAttr, safeReason);
   } else if (gated) {
+    const restoreAttr = el.dataset.ruleTipAttr || attr;
     ctl.disabled = el.dataset.ruleOff === '1';
-    if (el.dataset.ruleTip) el.setAttribute(attr, el.dataset.ruleTip);
-    else el.removeAttribute(attr);
+    if (el.dataset.ruleTip) el.setAttribute(restoreAttr, el.dataset.ruleTip);
+    else el.removeAttribute(restoreAttr);
     delete el.dataset.ruleOff;
     delete el.dataset.ruleTip;
+    delete el.dataset.ruleTipAttr;
   }
 }
 
 /** Gate every element under `root` matched by the selectors listed for each rule key. */
 export function applyRuleTargets(root: ParentNode, targets: Record<string, readonly string[]>, rules: View3dRules): void {
+  if (!root || typeof root.querySelectorAll !== 'function' || !isPlainRecord(targets)) return;
   for (const [key, sels] of Object.entries(targets)) {
-    for (const sel of sels) root.querySelectorAll<HTMLElement>(sel).forEach((el) => gateControl(el, rules[key]));
+    if (!Array.isArray(sels)) continue;
+    const reason = readOwnReason(rules, key);
+    for (const sel of sels) {
+      if (typeof sel !== 'string' || !sel.trim()) continue;
+      let matched: NodeListOf<HTMLElement>;
+      try {
+        matched = root.querySelectorAll<HTMLElement>(sel);
+      } catch {
+        continue;
+      }
+      matched.forEach((el) => gateControl(el, reason));
+    }
   }
 }
