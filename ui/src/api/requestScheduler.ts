@@ -53,11 +53,16 @@ export class KeyedAbortController {
   /** Abort any prior controller for `key` and register a fresh one. */
   next(key: string): AbortController {
     const prev = this.controllers.get(key);
-    if (prev) {
-      prev.abort();
-    }
     const ctrl = new AbortController();
     this.controllers.set(key, ctrl);
+    if (prev) {
+      try {
+        prev.abort();
+      } catch (err) {
+        this.release(key, ctrl);
+        throw err;
+      }
+    }
     return ctrl;
   }
 
@@ -84,10 +89,24 @@ export class KeyedAbortController {
 
   /** Abort all tracked slots (e.g. on component destroy/unmount). */
   abortAll(): void {
-    for (const ctrl of this.controllers.values()) {
-      ctrl.abort();
-    }
+    if (this.controllers.size === 0) return;
+    const pending = Array.from(this.controllers.values());
     this.controllers.clear();
+    let firstError: unknown;
+    let hasError = false;
+    for (const ctrl of pending) {
+      try {
+        ctrl.abort();
+      } catch (err) {
+        if (!hasError) {
+          hasError = true;
+          firstError = err;
+        }
+      }
+    }
+    if (hasError) {
+      throw firstError;
+    }
   }
 
   get activeSize(): number {
@@ -116,6 +135,8 @@ export interface DebouncedAbortableTask<TArgs extends unknown[]> {
   isPending(): boolean;
 }
 
+const MAX_TIMEOUT_MS = 2_147_483_647;
+
 /**
  * Creates a debounced, abort-aware task runner for rapid scrubbing/panning/zooming.
  * Each invocation receives a fresh `AbortSignal` that is automatically aborted if
@@ -125,10 +146,13 @@ export function createDebouncedAbortableTask<TArgs extends unknown[]>(
   fn: (signal: AbortSignal, ...args: TArgs) => void | Promise<void>,
   opts: DebouncedAbortOptions,
 ): DebouncedAbortableTask<TArgs> {
-  const delayMs = Math.max(0, opts.delayMs);
+  const delayMs = Number.isNaN(opts.delayMs)
+    ? 0
+    : Math.min(MAX_TIMEOUT_MS, Math.max(0, opts.delayMs));
   const abortOnTrigger = opts.abortOnTrigger !== false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let activeCtrl: AbortController | null = null;
+  let generation = 0;
 
   const clearTimer = (): void => {
     if (timer !== null) {
@@ -146,8 +170,12 @@ export function createDebouncedAbortableTask<TArgs extends unknown[]>(
   };
 
   const runNow = (args: TArgs): void => {
+    const gen = ++generation;
     clearTimer();
     abortActive();
+    if (gen !== generation) {
+      return;
+    }
     const ctrl = new AbortController();
     activeCtrl = ctrl;
     try {
@@ -171,9 +199,13 @@ export function createDebouncedAbortableTask<TArgs extends unknown[]>(
 
   return {
     trigger(...args: TArgs): void {
+      const gen = ++generation;
       clearTimer();
       if (abortOnTrigger) {
         abortActive();
+      }
+      if (gen !== generation) {
+        return;
       }
       if (delayMs === 0) {
         runNow(args);
@@ -181,6 +213,7 @@ export function createDebouncedAbortableTask<TArgs extends unknown[]>(
       }
       timer = setTimeout(() => {
         timer = null;
+        if (gen !== generation) return;
         runNow(args);
       }, delayMs);
     },
@@ -188,6 +221,7 @@ export function createDebouncedAbortableTask<TArgs extends unknown[]>(
       runNow(args);
     },
     cancel(): void {
+      generation++;
       clearTimer();
       abortActive();
     },
@@ -210,29 +244,49 @@ export function createLinkedAbort(
     return { signal: externalSignal, cleanup: () => {} };
   }
   const ctrl = registry.next(cancelKey);
+  if (ctrl.signal.aborted) {
+    registry.release(cancelKey, ctrl);
+    return { signal: ctrl.signal, cleanup: () => {} };
+  }
   if (!externalSignal) {
+    let cleaned = false;
     return {
       signal: ctrl.signal,
-      cleanup: () => registry.release(cancelKey, ctrl),
+      cleanup: () => {
+        if (cleaned) return;
+        cleaned = true;
+        registry.release(cancelKey, ctrl);
+      },
     };
   }
   if (externalSignal.aborted) {
+    registry.release(cancelKey, ctrl);
     ctrl.abort(externalSignal.reason);
     return {
       signal: ctrl.signal,
-      cleanup: () => registry.release(cancelKey, ctrl),
+      cleanup: () => {},
     };
   }
+  let cleaned = false;
+  const cleanup = (): void => {
+    if (cleaned) return;
+    cleaned = true;
+    externalSignal.removeEventListener('abort', onExternalAbort);
+    ctrl.signal.removeEventListener('abort', onInternalAbort);
+    registry.release(cancelKey, ctrl);
+  };
   const onExternalAbort = (): void => {
+    cleanup();
     ctrl.abort(externalSignal.reason);
   };
+  const onInternalAbort = (): void => {
+    cleanup();
+  };
   externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  ctrl.signal.addEventListener('abort', onInternalAbort, { once: true });
   return {
     signal: ctrl.signal,
-    cleanup: () => {
-      externalSignal.removeEventListener('abort', onExternalAbort);
-      registry.release(cancelKey, ctrl);
-    },
+    cleanup,
   };
 }
 
