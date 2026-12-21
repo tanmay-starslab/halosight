@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  formatShortcutLabel,
   isMacPlatform,
   isPtyShellTarget,
   isTerminalShortcutTarget,
@@ -41,6 +42,36 @@ describe('isMacPlatform', () => {
     assert.equal(isMacPlatform({ platform: 'Linux x86_64' }), false);
     assert.equal(isMacPlatform(undefined), false);
   });
+
+  it('handles null, blank userAgentData, non-string values, and throwing getters', () => {
+    assert.equal(isMacPlatform(null as unknown as undefined), false);
+    assert.equal(isMacPlatform({ userAgentData: { platform: '   ' }, platform: 'MacIntel' }), true);
+    assert.equal(
+      isMacPlatform({ userAgentData: { platform: 123 as unknown as string }, platform: 'MacIntel' }),
+      true,
+    );
+    assert.equal(isMacPlatform({ userAgentData: { platform: 'Windows' }, platform: 'MacIntel' }), false);
+    assert.equal(
+      isMacPlatform({
+        get userAgentData(): { platform?: string } {
+          throw new Error('blocked');
+        },
+        platform: 'iPhone',
+      }),
+      true,
+    );
+    assert.equal(
+      isMacPlatform({
+        get userAgentData(): { platform?: string } {
+          throw new Error('blocked');
+        },
+        get platform(): string {
+          throw new Error('blocked');
+        },
+      }),
+      false,
+    );
+  });
 });
 
 describe('shortcutKey layout fallback', () => {
@@ -65,6 +96,26 @@ describe('shortcutKey layout fallback', () => {
     assert.equal(shortcutKey(ev('Dead', 'BracketLeft')), 'dead'); // AZERTY ^ key
     assert.equal(shortcutKey(ev('Dead', 'Backquote')), 'dead');
   });
+
+  it('handles null, malformed, throwing, and prototype-key event inputs safely', () => {
+    assert.equal(shortcutKey(null as unknown as ShortcutKeyLike), '');
+    assert.equal(shortcutKey(undefined as unknown as ShortcutKeyLike), '');
+    assert.equal(shortcutKey('k' as unknown as ShortcutKeyLike), '');
+    assert.equal(shortcutKey({ key: 42 as unknown as string, code: null as unknown as string }), '');
+    assert.equal(
+      shortcutKey({
+        get key(): string {
+          throw new Error('key boom');
+        },
+        code: 'KeyK',
+      }),
+      '',
+    );
+    // Prototype properties must never be returned as fallback characters for non-Latin letters
+    assert.equal(shortcutKey(ev('л', 'constructor')), 'л');
+    assert.equal(shortcutKey(ev('л', 'toString')), 'л');
+    assert.equal(shortcutKey(ev('л', '__proto__')), 'л');
+  });
 });
 
 describe('isTypedCharChord (AltGr / Option punctuation)', () => {
@@ -76,6 +127,46 @@ describe('isTypedCharChord (AltGr / Option punctuation)', () => {
     assert.equal(isTypedCharChord(ev('[', 'Digit8', { ctrlKey: true, altKey: true }), true), false);
     assert.equal(isTypedCharChord(ev('[', 'BracketLeft', { ctrlKey: true }), false), false);
     assert.equal(isTypedCharChord(ev('[', 'BracketLeft', { metaKey: true }), true), false);
+  });
+
+  it('fails closed on null, malformed, duplicate, or throwing modifier events', () => {
+    assert.equal(isTypedCharChord(null as unknown as ShortcutKeyLike, false), false);
+    assert.equal(isTypedCharChord(undefined as unknown as ShortcutKeyLike, true), false);
+    assert.equal(
+      isTypedCharChord(ev('[', 'BracketLeft', { metaKey: 'false' as unknown as boolean }), false),
+      false,
+    );
+    assert.equal(
+      isTypedCharChord(ev('[', 'BracketLeft', { ctrlKey: 1 as unknown as boolean }), false),
+      false,
+    );
+    assert.equal(
+      isTypedCharChord(ev('[', 'BracketLeft', { altKey: 'yes' as unknown as boolean }), false),
+      false,
+    );
+    assert.equal(
+      isTypedCharChord(
+        {
+          key: '[',
+          code: 'BracketLeft',
+          get metaKey(): boolean {
+            throw new Error('boom');
+          },
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: false,
+        },
+        false,
+      ),
+      false,
+    );
+    assert.equal(
+      isTypedCharChord(ev('[', 'Digit8', { metaKey: true, ctrlKey: true, altKey: true }), false),
+      false,
+    );
+    // Partial objects omitting optional modifier booleans remain accepted
+    assert.equal(isTypedCharChord({ key: '[', code: 'BracketLeft' } as ShortcutKeyLike, false), true);
+    assert.equal(isTypedCharChord(ev('[', 'Digit8', { ctrlKey: true, altKey: true }), 'false' as unknown as boolean), true);
   });
 });
 
@@ -195,9 +286,99 @@ describe('primaryShortcutAction in editable targets', () => {
     assert.equal(isTerminalShortcutTarget(fakeClosest('.tw-panel')), true);
     assert.equal(isTerminalShortcutTarget(fakeClosest('.terminal-drawer')), true);
     assert.equal(isTerminalShortcutTarget(fakeClosest(null)), false);
+    assert.equal(isTerminalShortcutTarget(null), false);
+    assert.equal(
+      isTerminalShortcutTarget({
+        get closest() {
+          throw new Error('denied');
+        },
+      } as unknown as EventTarget),
+      false,
+    );
+    assert.equal(
+      isPtyShellTarget({
+        closest: () => {
+          throw new Error('invalid selector');
+        },
+      } as unknown as EventTarget),
+      false,
+    );
     assert.equal(isPtyShellTarget(fakeClosest('.xterm')), true);
     assert.equal(isPtyShellTarget(fakeClosest('.tw-pty')), true);
     assert.equal(isPtyShellTarget(fakeClosest('.tw-panel')), false);
+  });
+
+  it('returns null for null/malformed events, malformed contexts, and throwing getters', () => {
+    assert.equal(primaryShortcutAction(null as unknown as ShortcutKeyLike, ctx()), null);
+    assert.equal(primaryShortcutAction(undefined as unknown as ShortcutKeyLike, ctx()), null);
+    assert.equal(
+      primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true }), null as unknown as PrimaryShortcutContext),
+      null,
+    );
+    assert.equal(
+      primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: 1 as unknown as boolean }), ctx()),
+      null,
+    );
+    assert.equal(
+      primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true, metaKey: 'false' as unknown as boolean }), ctx()),
+      null,
+    );
+    assert.equal(
+      primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true }), {
+        ...ctx(),
+        mac: 'true' as unknown as boolean,
+      }),
+      null,
+    );
+    assert.equal(
+      primaryShortcutAction(ev('k', 'KeyK', { ctrlKey: true, metaKey: true }), ctx()),
+      null,
+    );
+    assert.equal(
+      primaryShortcutAction(
+        {
+          key: 'k',
+          code: 'KeyK',
+          metaKey: false,
+          get ctrlKey(): boolean {
+            throw new Error('boom');
+          },
+          altKey: false,
+          shiftKey: false,
+        },
+        ctx(),
+      ),
+      null,
+    );
+    // Partial objects omitting unset modifier booleans still match
+    assert.equal(
+      primaryShortcutAction({ key: 'k', code: 'KeyK', ctrlKey: true } as ShortcutKeyLike, ctx()),
+      'palette',
+    );
+  });
+});
+
+describe('formatShortcutLabel edge cases', () => {
+  it('handles non-string input, duplicate modifiers, dangling modifiers, and strict mac flag', () => {
+    assert.equal(formatShortcutLabel(null as unknown as string, true), '');
+    assert.equal(formatShortcutLabel(undefined as unknown as string, false), '');
+    assert.equal(formatShortcutLabel(123 as unknown as string, false), '');
+    assert.equal(formatShortcutLabel('Mod+Mod+K', true), '⌘K');
+    assert.equal(formatShortcutLabel('Mod+Mod+K', false), 'Ctrl+K');
+    assert.equal(formatShortcutLabel('Mod+Shift+Shift+Z', true), '⌘⇧Z');
+    assert.equal(formatShortcutLabel('Mod+Shift+Shift+Z', false), 'Ctrl+Shift+Z');
+    assert.equal(formatShortcutLabel('Mod+Shift+Mod+K', true), '⌘⇧K');
+    assert.equal(formatShortcutLabel('Mod+Shift+Mod+K', false), 'Ctrl+Shift+K');
+    assert.equal(formatShortcutLabel('⌘⇧⌘J', false), 'Ctrl+Shift+J');
+    assert.equal(formatShortcutLabel('⌘⌘K', false), 'Ctrl+K');
+    assert.equal(formatShortcutLabel('⌘⌘K', true), '⌘K');
+    assert.equal(formatShortcutLabel('Mod+M', true), '⌘M');
+    assert.equal(formatShortcutLabel('Mod+S', false), 'Ctrl+S');
+    assert.equal(formatShortcutLabel('Mod+Shift+', false), 'Mod+Shift+');
+    assert.equal(formatShortcutLabel('Mod+Mod+', true), 'Mod+Mod+');
+    assert.equal(formatShortcutLabel('⌘⇧', false), '⌘⇧');
+    assert.equal(formatShortcutLabel('⌘⌘', true), '⌘⌘');
+    assert.equal(formatShortcutLabel('Mod+K', 'false' as unknown as boolean), 'Ctrl+K');
   });
 });
 

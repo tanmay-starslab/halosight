@@ -134,6 +134,81 @@ describe('skeletonMarkup shared helpers (rendered DOM)', () => {
   });
 
   itSharedSkeletonCss('Loading agent tasks');
+
+  it('bounds card/line counts, rejects invalid/sparse arrays, and sanitizes XSS in label and className', async () => {
+    await withDom(() => {
+      const makeScriptProbe = (inner: string): string =>
+        `${String.fromCharCode(60)}script>${inner}${String.fromCharCode(60)}/script>`;
+      const hugeCards = Array.from({ length: 200 }, () => ({
+        titleWidth: -50,
+        lineWidths: Array.from({ length: 200 }, () => 999),
+      }));
+      const host = parse(
+        renderSkeletonCardStack({
+          label: '"><img src=x onerror=alert(1)>',
+          className: `valid-cls foo" onclick="alert(1) ${makeScriptProbe('bad')}`,
+          cards: hugeCards,
+        }),
+      );
+      const stack = host.querySelector<HTMLElement>('.cgs-skeleton-stack')!;
+      assert.equal(stack.className, 'cgs-skeleton-stack valid-cls');
+      assert.equal(stack.getAttribute('aria-label'), '"><img src=x onerror=alert(1)>');
+      assert.equal(host.querySelector('img, script'), null);
+      assert.equal(stack.getAttribute('onclick'), null);
+      const cards = Array.from(stack.querySelectorAll<HTMLElement>('.cgs-skeleton-card'));
+      assert.equal(cards.length, 24, 'cards must be capped at MAX_SKELETON_CARDS (24)');
+      assert.equal((cards[0].children[0] as HTMLElement).style.width, '10%');
+      assert.equal(cards[0].children.length, 25, '1 title + 24 capped body lines');
+      assert.equal((cards[0].children[1] as HTMLElement).style.width, '100%');
+
+      const sparseWidths: number[] = [];
+      sparseWidths.length = 1_000_000;
+      const linesHost = parse(
+        renderSkeletonLines({
+          label: makeScriptProbe('x'),
+          className: '   ',
+          widths: sparseWidths,
+        }),
+      );
+      const linesStack = linesHost.querySelector<HTMLElement>('.cgs-skeleton-stack')!;
+      assert.equal(linesStack.className, 'cgs-skeleton-stack');
+      assert.equal(linesHost.querySelector('script'), null);
+      assert.equal(linesStack.children.length, 24, 'sparse huge widths must be capped at 24');
+      assert.equal((linesStack.children[0] as HTMLElement).style.width, '50%');
+
+      const domStack = createSkeletonCardStackElement({
+        label: 'Bounded DOM',
+        className: 'dom-cls bad"attr',
+        cards: [
+          null as unknown as { titleWidth: number; lineWidths: number[] },
+          { titleWidth: Number.NaN, lineWidths: [] },
+          { titleWidth: Number.POSITIVE_INFINITY, lineWidths: 'bad' as unknown as number[] },
+        ],
+      });
+      assert.equal(domStack.className, 'cgs-skeleton-stack dom-cls');
+      assert.equal(domStack.children.length, 2, 'null card entries must be skipped');
+      assert.equal(domStack.children[0].children.length, 1, 'explicit empty lineWidths keeps title bar only');
+      assert.equal((domStack.children[0].children[0] as HTMLElement).style.width, '50%');
+      assert.equal(domStack.children[1].children.length, 1, 'non-array lineWidths degrades safely');
+
+      const fallbackHost = parse(
+        renderSkeletonCardStack({
+          label: 123 as unknown as string,
+          cards: [null, undefined] as unknown as [],
+        }),
+      );
+      const fallbackStack = fallbackHost.querySelector<HTMLElement>('.cgs-skeleton-stack')!;
+      assert.equal(fallbackStack.getAttribute('aria-label'), '');
+      assert.equal(fallbackStack.children.length, 3, 'all-invalid cards fall back to 3 default cards');
+    });
+  });
+
+  it('handles null/non-object options without throwing', () => {
+    const html1 = renderSkeletonCardStack(null as unknown as { label: string });
+    const html2 = renderSkeletonLines(undefined as unknown as { label: string });
+    assert.ok(html1.includes('role="status"') && html1.includes('aria-label=""'));
+    assert.ok(html2.includes('role="status"') && html2.includes('aria-label=""'));
+  });
 });
 
 describe('Wave 170A modal shimmer skeletons (mounted)', () => {

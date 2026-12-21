@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
+import { primaryShortcutAction } from '../../lib/shortcutKeys';
 import { ModalManager } from '../../state/modalManager';
 import {
   MAX_TERMINAL_DRAWER_ENTRIES,
@@ -106,7 +107,15 @@ describe('TerminalDrawer (Phase B Opt-In Local Terminal)', () => {
     const hub = readSrc('data/labsHubCatalog.ts');
 
     assert.ok(main.includes("case 'terminal':"), 'main.ts must wire Ctrl+` shortcut');
-    assert.ok(readSrc('lib/shortcutKeys.ts').includes("e.code === 'Backquote'"), 'Ctrl+` must match the physical key');
+    assert.ok(readSrc('lib/shortcutKeys.ts').includes("'Backquote'"), 'Ctrl+` must match the physical key');
+    assert.equal(
+      primaryShortcutAction(
+        { key: '§', code: 'Backquote', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false },
+        { mac: false, editable: false, terminal: false, cgm: false },
+      ),
+      'terminal',
+      'Ctrl+` must match the physical Backquote key across keyboard layouts',
+    );
     assert.ok(main.includes('toggleTerminalDrawer'), 'main.ts must define toggleTerminalDrawer');
     assert.ok(palette.includes("'Local Terminal'"), 'CommandPalette must expose Local Terminal');
     assert.ok(hub.includes("title: 'Local Terminal'"), 'LabsHubModal must expose Local Terminal');
