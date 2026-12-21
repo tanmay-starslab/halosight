@@ -177,6 +177,9 @@ pub enum BackendExecutionMode {
 
 impl BackendExecutionMode {
     pub fn parse(raw: &str) -> Option<Self> {
+        if raw.chars().any(char::is_control) {
+            return None;
+        }
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "upstream" => Some(Self::Upstream),
@@ -257,12 +260,18 @@ pub struct BackendsStatusResponse {
 
 #[derive(Debug, Deserialize)]
 struct ProbeScriptPayload {
+    #[serde(default)]
+    ok: Option<bool>,
     python_version: String,
     python_executable: String,
     env_type: String,
     env_name: Option<String>,
     probe_duration_ms: u64,
+    #[serde(default)]
+    #[allow(dead_code)]
     total_packages: usize,
+    #[serde(default)]
+    #[allow(dead_code)]
     installed_packages: usize,
     toolkit_count: usize,
     packages: Vec<BackendPackageStatus>,
@@ -496,6 +505,9 @@ fn load_persisted_modes(path: &Path) -> BTreeMap<String, BackendExecutionMode> {
 }
 
 pub fn is_known_backend_id(id: &str) -> bool {
+    if id.chars().any(char::is_control) {
+        return false;
+    }
     let normalized = id.trim().to_ascii_lowercase();
     KNOWN_BACKEND_IDS.contains(&normalized.as_str())
 }
@@ -773,7 +785,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 "vpfit" => (
                     "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
                     "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
-                    format!("mamba install -c conda-forge {pip_package}"),
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
                 ),
                 "powderday" => (
                     "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
@@ -795,8 +807,18 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 ),
                 "rascas" => (
                     "No pip package: build RASCAS from source".to_string(),
-                    format!("pip install --upgrade {pip_package}"),
-                    format!("mamba install -c conda-forge {pip_package}"),
+                    "No pip package: build RASCAS from source".to_string(),
+                    "No pip package: build RASCAS from source".to_string(),
+                ),
+                "athena" => (
+                    "No pip package: copy vis/python/athena_read.py from https://github.com/PrincetonUniversity/athena".to_string(),
+                    "No pip package: copy vis/python/athena_read.py from https://github.com/PrincetonUniversity/athena".to_string(),
+                    "No pip package: copy vis/python/athena_read.py from https://github.com/PrincetonUniversity/athena".to_string(),
+                ),
+                "xspec" => (
+                    "mamba install -c conda-forge heasoft".to_string(),
+                    "mamba update -c conda-forge heasoft".to_string(),
+                    "mamba install -c conda-forge heasoft".to_string(),
                 ),
                 "halotools" | "halomod" => (
                     "pip install halotools halomod".to_string(),
@@ -912,6 +934,142 @@ fn apply_group_probe(
     }
 }
 
+fn parse_probe_payload(stdout: &[u8]) -> Result<ProbeScriptPayload, String> {
+    if stdout.iter().all(|b| b.is_ascii_whitespace()) {
+        return Err("Backend probe returned empty output.".to_string());
+    }
+    let parsed: ProbeScriptPayload = serde_json::from_slice(stdout)
+        .map_err(|err| format!("Failed to parse backend probe JSON: {err}"))?;
+    if parsed.ok == Some(false) {
+        return Err("Backend probe reported ok=false.".to_string());
+    }
+    if parsed.packages.is_empty() {
+        return Err("Backend probe returned an empty package catalog.".to_string());
+    }
+    if parsed.packages.iter().any(|p| p.id.trim().is_empty()) {
+        return Err("Backend probe returned a package entry with an empty id.".to_string());
+    }
+    Ok(parsed)
+}
+
+fn sanitize_stderr_preview(stderr: &[u8], max_chars: usize) -> String {
+    let text = String::from_utf8_lossy(stderr);
+    let mut out = String::new();
+    let mut chars = text
+        .trim()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c });
+    for c in chars.by_ref().take(max_chars) {
+        out.push(c);
+    }
+    if chars.next().is_some() {
+        out.push_str("...");
+    }
+    out.trim().to_string()
+}
+
+fn finalize_probe_output(
+    py_bin: &str,
+    explicit_cgs_python: bool,
+    result: Result<crate::pyneb_toolkit_api::BoundedCommandOutput, BoundedCommandError>,
+) -> (BackendsStatusResponse, bool) {
+    match result {
+        Ok(out) if out.status.success() && !out.stdout_truncated => {
+            match parse_probe_payload(&out.stdout) {
+                Ok(mut parsed) => {
+                    for pkg in &mut parsed.packages {
+                        if let Some(raw_bin) = pkg.binary_path.as_deref() {
+                            pkg.binary_path = Some(sanitize_executable_label(raw_bin));
+                        }
+                        // `env_group` is authoritative only when set by Rust's `overlay_group_envs`.
+                        pkg.env_group = None;
+                    }
+                    let total_packages = parsed.packages.len();
+                    let installed_packages = parsed.packages.iter().filter(|p| p.installed).count();
+                    let mut resp = BackendsStatusResponse {
+                        ok: true,
+                        python_version: parsed.python_version,
+                        python_executable: sanitize_executable_label(&parsed.python_executable),
+                        env_type: parsed.env_type,
+                        env_name: parsed.env_name,
+                        probe_duration_ms: parsed.probe_duration_ms,
+                        probe_cached: false,
+                        probe_error: None,
+                        probe_warning: None,
+                        total_packages,
+                        installed_packages,
+                        toolkit_count: parsed.toolkit_count,
+                        modes: BTreeMap::new(),
+                        packages: parsed.packages,
+                    };
+                    let py_source = if explicit_cgs_python {
+                        crate::envs::HostPythonSource::ExplicitCgsPython
+                    } else if resp.env_type != "system" {
+                        crate::envs::HostPythonSource::Environment
+                    } else {
+                        crate::envs::HostPythonSource::Fallback
+                    };
+                    if let Err(diag) = crate::envs::validate_host_python_version_for_source(
+                        &resp.python_executable,
+                        &resp.python_version,
+                        py_source,
+                    ) {
+                        resp.probe_warning = Some(diag);
+                    }
+                    (resp, true)
+                }
+                Err(err) => (fallback_status(py_bin, err), false),
+            }
+        }
+        Ok(out) if out.stdout_truncated => (
+            fallback_status(
+                py_bin,
+                "Backend probe output exceeded maximum buffer size.".to_string(),
+            ),
+            false,
+        ),
+        Ok(out) => {
+            let stderr_preview = sanitize_stderr_preview(&out.stderr, 200);
+            let msg = if stderr_preview.is_empty() {
+                format!("Backend probe exited with status {}", out.status)
+            } else {
+                format!("Backend probe failed: {stderr_preview}")
+            };
+            (fallback_status(py_bin, msg), false)
+        }
+        Err(BoundedCommandError::Timeout) => (
+            fallback_status(
+                py_bin,
+                format!("Backend probe timed out after {}s.", PROBE_TIMEOUT.as_secs()),
+            ),
+            false,
+        ),
+        Err(BoundedCommandError::Spawn(err)) => {
+            let py_label = sanitize_executable_label(py_bin);
+            (
+                fallback_status(
+                    &py_label,
+                    format!(
+                        "Failed to launch Python interpreter ({py_label}): {}",
+                        describe_io_error(&err)
+                    ),
+                ),
+                false,
+            )
+        }
+        Err(BoundedCommandError::Io(err)) => {
+            let py_label = sanitize_executable_label(py_bin);
+            (
+                fallback_status(
+                    &py_label,
+                    format!("Backend probe I/O error: {}", describe_io_error(&err)),
+                ),
+                false,
+            )
+        }
+    }
+}
+
 /// Probe once per installed managed env (only groups that own catalog rows) and overlay the
 /// rows of that group, so the status describes the interpreter a run will actually use.
 /// shortcut: re-probes each installed group on every uncached refresh (TTL cache), not cached
@@ -938,10 +1096,11 @@ async fn overlay_group_envs(
         )
         .await
         {
-            Ok(out) if out.status.success() && !out.stdout_truncated => {
-                serde_json::from_slice::<ProbeScriptPayload>(&out.stdout)
-                    .map(|p| p.packages)
-                    .map_err(|e| format!("unparsable output: {e}"))
+            Ok(out) if out.stdout_truncated => {
+                Err("output exceeded maximum buffer size".to_string())
+            }
+            Ok(out) if out.status.success() => {
+                parse_probe_payload(&out.stdout).map(|p| p.packages)
             }
             Ok(out) => Err(format!("exited with {}", out.status)),
             Err(_) => Err("could not run or timed out".to_string()),
@@ -1002,113 +1161,19 @@ pub(crate) async fn run_probe_uncached(
 
     let script_arg = script_path.to_string_lossy().into_owned();
     let args = [script_arg.as_str()];
-    match run_bounded_command(
+    let out = run_bounded_command(
         &py_bin,
         &args,
         PROBE_TIMEOUT,
         PROBE_MAX_STDOUT_BYTES,
         PROBE_MAX_STDERR_BYTES,
     )
-    .await
-    {
-        Ok(out) if out.status.success() && !out.stdout_truncated => {
-            match serde_json::from_slice::<ProbeScriptPayload>(&out.stdout) {
-                Ok(mut parsed) => {
-                    for pkg in &mut parsed.packages {
-                        if let Some(raw_bin) = pkg.binary_path.as_deref() {
-                            pkg.binary_path = Some(sanitize_executable_label(raw_bin));
-                        }
-                    }
-                    let mut resp = BackendsStatusResponse {
-                        ok: true,
-                        python_version: parsed.python_version,
-                        python_executable: sanitize_executable_label(&parsed.python_executable),
-                        env_type: parsed.env_type,
-                        env_name: parsed.env_name,
-                        probe_duration_ms: parsed.probe_duration_ms,
-                        probe_cached: false,
-                        probe_error: None,
-                        probe_warning: None,
-                        total_packages: parsed.total_packages,
-                        installed_packages: parsed.installed_packages,
-                        toolkit_count: parsed.toolkit_count,
-                        modes: BTreeMap::new(),
-                        packages: parsed.packages,
-                    };
-                    let py_source = if explicit_cgs_python {
-                        crate::envs::HostPythonSource::ExplicitCgsPython
-                    } else if resp.env_type != "system" {
-                        crate::envs::HostPythonSource::Environment
-                    } else {
-                        crate::envs::HostPythonSource::Fallback
-                    };
-                    if let Err(diag) = crate::envs::validate_host_python_version_for_source(
-                        &resp.python_executable,
-                        &resp.python_version,
-                        py_source,
-                    ) {
-                        resp.probe_warning = Some(diag);
-                    }
-                    overlay_group_envs(&script_arg, envs, &mut resp).await;
-                    (resp, true)
-                }
-                Err(err) => (
-                    fallback_status(&py_bin, format!("Failed to parse backend probe JSON: {err}")),
-                    false,
-                ),
-            }
-        }
-        Ok(out) if out.stdout_truncated => (
-            fallback_status(
-                &py_bin,
-                "Backend probe output exceeded maximum buffer size.".to_string(),
-            ),
-            false,
-        ),
-        Ok(out) => {
-            let stderr_preview = String::from_utf8_lossy(&out.stderr)
-                .trim()
-                .chars()
-                .take(200)
-                .collect::<String>();
-            let msg = if stderr_preview.is_empty() {
-                format!("Backend probe exited with status {}", out.status)
-            } else {
-                format!("Backend probe failed: {stderr_preview}")
-            };
-            (fallback_status(&py_bin, msg), false)
-        }
-        Err(BoundedCommandError::Timeout) => (
-            fallback_status(
-                &py_bin,
-                format!("Backend probe timed out after {}s.", PROBE_TIMEOUT.as_secs()),
-            ),
-            false,
-        ),
-        Err(BoundedCommandError::Spawn(err)) => {
-            let py_label = sanitize_executable_label(&py_bin);
-            (
-                fallback_status(
-                    &py_label,
-                    format!(
-                        "Failed to launch Python interpreter ({py_label}): {}",
-                        describe_io_error(&err)
-                    ),
-                ),
-                false,
-            )
-        }
-        Err(BoundedCommandError::Io(err)) => {
-            let py_label = sanitize_executable_label(&py_bin);
-            (
-                fallback_status(
-                    &py_label,
-                    format!("Backend probe I/O error: {}", describe_io_error(&err)),
-                ),
-                false,
-            )
-        }
+    .await;
+    let (mut resp, cacheable) = finalize_probe_output(&py_bin, explicit_cgs_python, out);
+    if cacheable {
+        overlay_group_envs(&script_arg, envs, &mut resp).await;
     }
+    (resp, cacheable)
 }
 
 const BACKENDS_STATUS_CACHE_CONTROL: &str = "private, no-cache";
@@ -1251,8 +1316,7 @@ pub async fn backends_mode_handler(
                 .into_response();
         }
         for (raw_id, raw_mode) in bulk {
-            let id = raw_id.trim().to_ascii_lowercase();
-            if !is_known_backend_id(&id) {
+            if !is_known_backend_id(&raw_id) {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
@@ -1265,6 +1329,7 @@ pub async fn backends_mode_handler(
                 )
                     .into_response();
             }
+            let id = raw_id.trim().to_ascii_lowercase();
             let Some(mode) = BackendExecutionMode::parse(&raw_mode) else {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -1282,9 +1347,53 @@ pub async fn backends_mode_handler(
         }
     }
 
-    if let Some(raw_id) = req.toolkit.or(req.id) {
-        let id = raw_id.trim().to_ascii_lowercase();
-        if !is_known_backend_id(&id) {
+    let selected_id = match (req.toolkit, req.id) {
+        (Some(toolkit), Some(id)) => {
+            if !is_known_backend_id(&toolkit) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!(
+                            "Unknown backend/toolkit id: '{}'",
+                            crate::api_helpers::truncate_error_value(&toolkit, 64)
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+            if !is_known_backend_id(&id) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": format!(
+                            "Unknown backend/toolkit id: '{}'",
+                            crate::api_helpers::truncate_error_value(&id, 64)
+                        )
+                    })),
+                )
+                    .into_response();
+            }
+            if canonical_mode_key(&toolkit) != canonical_mode_key(&id) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "ok": false,
+                        "error": "Conflicting 'toolkit' and 'id' fields"
+                    })),
+                )
+                    .into_response();
+            }
+            Some(toolkit)
+        }
+        (Some(toolkit), None) => Some(toolkit),
+        (None, Some(id)) => Some(id),
+        (None, None) => None,
+    };
+
+    if let Some(raw_id) = selected_id {
+        if !is_known_backend_id(&raw_id) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
@@ -1297,6 +1406,7 @@ pub async fn backends_mode_handler(
             )
                 .into_response();
         }
+        let id = raw_id.trim().to_ascii_lowercase();
         let Some(raw_mode) = req.mode.as_deref() else {
             return (
                 StatusCode::BAD_REQUEST,
@@ -2082,5 +2192,247 @@ mod tests {
     #[cfg(not(unix))]
     fn libc_enoent() -> i32 {
         2
+    }
+
+    #[test]
+    fn rejects_traversal_shell_injection_and_control_chars_in_ids_and_modes() {
+        for bad in [
+            "",
+            "   ",
+            "../etc/passwd",
+            "..\\windows\\system32",
+            "yt; rm -rf /",
+            "yt && id",
+            "$(whoami)",
+            "`id`",
+            "pyneb\n",
+            "pyneb\r\n",
+            "pyneb\0",
+            "pyneb\t",
+            "not_a_real_toolkit",
+        ] {
+            assert!(!is_known_backend_id(bad), "accepted bad backend id {bad:?}");
+        }
+        assert!(is_known_backend_id("  PyNeb  "));
+        assert!(is_known_backend_id("yt-workbench"));
+
+        assert_eq!(BackendExecutionMode::parse("preview\n"), None);
+        assert_eq!(BackendExecutionMode::parse("auto\0"), None);
+        assert_eq!(BackendExecutionMode::parse("upstream\r"), None);
+        assert_eq!(
+            BackendExecutionMode::parse(" preview "),
+            Some(BackendExecutionMode::Preview)
+        );
+    }
+
+    #[tokio::test]
+    async fn backends_mode_rejects_injection_control_chars_and_conflicting_fields() {
+        use http_body_util::BodyExt;
+
+        let tmp = crate::test_temp::TestTempDir::new("cgs-backends-mode-harden");
+        let state = AppState::new(tmp.path().join("ui-nonexistent"), tmp.path().join("cache"));
+        let app = crate::build_router(state);
+
+        for body in [
+            serde_json::json!({ "toolkit": "../etc/passwd", "mode": "preview" }),
+            serde_json::json!({ "toolkit": "yt; rm -rf /", "mode": "preview" }),
+            serde_json::json!({ "toolkit": "$(id)", "mode": "preview" }),
+            serde_json::json!({ "toolkit": "pyneb\n", "mode": "preview" }),
+            serde_json::json!({ "toolkit": "pyneb\0", "mode": "preview" }),
+            serde_json::json!({ "toolkit": "pyneb", "mode": "preview\n" }),
+            serde_json::json!({ "toolkit": "pyneb", "id": "../evil", "mode": "preview" }),
+            serde_json::json!({ "toolkit": "pyneb", "id": "yt", "mode": "preview" }),
+            serde_json::json!({ "modes": { "pyneb\n": "preview" } }),
+            serde_json::json!({ "modes": { "$(id)": "upstream" } }),
+            serde_json::json!({ "modes": {} }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/backends/mode")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let code = resp.status();
+            let raw = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(code, StatusCode::BAD_REQUEST, "body={body} resp={val}");
+            assert_eq!(val["ok"], false, "body={body} resp={val}");
+            let err = val["error"].as_str().expect("error string");
+            assert!(!err.chars().any(char::is_control), "control char in {err:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn corrupt_empty_and_spoofed_probe_outputs_fall_back_without_panicking() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let ok_status = std::process::ExitStatus::from_raw(0);
+        let fail_status = std::process::ExitStatus::from_raw(256); // exit code 1
+
+        let mk_out = |stdout: Vec<u8>, stderr: Vec<u8>, status, truncated: bool| {
+            Ok(crate::pyneb_toolkit_api::BoundedCommandOutput {
+                status,
+                stdout,
+                stderr,
+                stdout_truncated: truncated,
+            })
+        };
+
+        // Empty / whitespace / corrupt / invalid UTF-8 / truncated stdout
+        for (label, bytes, truncated) in [
+            ("empty", b"".to_vec(), false),
+            ("whitespace", b"  \n\t  ".to_vec(), false),
+            ("corrupt", b"{not valid json".to_vec(), false),
+            ("invalid_utf8", vec![0xff, 0xfe, 0x00, b'{'], false),
+            ("truncated", b"{\"ok\":true".to_vec(), true),
+        ] {
+            let (resp, cacheable) = finalize_probe_output(
+                "/secret/venv/bin/python3",
+                false,
+                mk_out(bytes, Vec::new(), ok_status, truncated),
+            );
+            assert!(!cacheable, "{label} must not be cached");
+            assert!(resp.ok, "{label} keeps fallback catalog shape");
+            assert!(resp.probe_error.is_some(), "{label} must set probe_error");
+            assert_eq!(resp.python_executable, "python3");
+            assert!(!resp.packages.is_empty());
+        }
+
+        // Valid JSON shape with ok=false or empty packages or empty package id
+        let base_pkg = serde_json::to_value(
+            fallback_status("python3", String::new())
+                .packages
+                .into_iter()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut empty_id_pkg = base_pkg.clone();
+        empty_id_pkg["id"] = serde_json::json!("  ");
+        for (label, payload) in [
+            (
+                "ok_false",
+                serde_json::json!({
+                    "ok": false,
+                    "python_version": "3.12.1",
+                    "python_executable": "/bin/python3",
+                    "env_type": "system",
+                    "env_name": null,
+                    "probe_duration_ms": 1,
+                    "toolkit_count": 46,
+                    "packages": [base_pkg.clone()],
+                }),
+            ),
+            (
+                "empty_packages",
+                serde_json::json!({
+                    "ok": true,
+                    "python_version": "3.12.1",
+                    "python_executable": "/bin/python3",
+                    "env_type": "system",
+                    "env_name": null,
+                    "probe_duration_ms": 1,
+                    "toolkit_count": 46,
+                    "packages": [],
+                }),
+            ),
+            (
+                "empty_pkg_id",
+                serde_json::json!({
+                    "ok": true,
+                    "python_version": "3.12.1",
+                    "python_executable": "/bin/python3",
+                    "env_type": "system",
+                    "env_name": null,
+                    "probe_duration_ms": 1,
+                    "toolkit_count": 46,
+                    "packages": [empty_id_pkg],
+                }),
+            ),
+        ] {
+            let (resp, cacheable) = finalize_probe_output(
+                "python3",
+                false,
+                mk_out(serde_json::to_vec(&payload).unwrap(), Vec::new(), ok_status, false),
+            );
+            assert!(!cacheable, "{label} must not be cached");
+            assert!(resp.probe_error.is_some(), "{label} must set probe_error");
+        }
+
+        // Valid payload with spoofed env_group, raw binary_path, and mismatched counts is sanitized.
+        let mut spoofed_pkg = base_pkg;
+        spoofed_pkg["installed"] = serde_json::json!(true);
+        spoofed_pkg["env_group"] = serde_json::json!("spoofed");
+        spoofed_pkg["binary_path"] = serde_json::json!("/private/user/bin/cloudy");
+        let valid = serde_json::json!({
+            "ok": true,
+            "python_version": "3.12.4",
+            "python_executable": "/private/user/venv/bin/python3",
+            "env_type": "venv",
+            "env_name": "astro",
+            "probe_duration_ms": 5,
+            "total_packages": 999,
+            "installed_packages": 999,
+            "toolkit_count": 46,
+            "packages": [spoofed_pkg],
+        });
+        let (resp, cacheable) = finalize_probe_output(
+            "python3",
+            false,
+            mk_out(serde_json::to_vec(&valid).unwrap(), Vec::new(), ok_status, false),
+        );
+        assert!(cacheable);
+        assert!(resp.probe_error.is_none());
+        assert_eq!(resp.total_packages, 1);
+        assert_eq!(resp.installed_packages, 1);
+        assert_eq!(resp.python_executable, "python3");
+        assert_eq!(resp.packages[0].binary_path.as_deref(), Some("cloudy"));
+        assert_eq!(resp.packages[0].env_group, None);
+
+        // Non-zero exit strips control characters from stderr preview.
+        let (resp, cacheable) = finalize_probe_output(
+            "python3",
+            false,
+            mk_out(
+                Vec::new(),
+                b"boom\x1b[31m\r\nbad\x00stderr".to_vec(),
+                fail_status,
+                false,
+            ),
+        );
+        assert!(!cacheable);
+        let err = resp.probe_error.unwrap();
+        assert!(!err.chars().any(char::is_control), "control char in {err:?}");
+        assert!(err.contains("boom"), "{err}");
+
+        // Fallback commands stay honest for non-pip / binary entries.
+        let fb = fallback_status("python3", "offline".to_string());
+        for (id, expected_kind, must_contain, must_not_contain) in [
+            ("athena", "python", "No pip package:", "pip install"),
+            ("smart", "python", "No pip package:", "pip install"),
+            ("vpfit", "binary", "No conda/pip package:", "mamba install"),
+            ("rascas", "binary", "No pip package:", "pip install"),
+            ("xspec", "binary", "heasoft", "pyxspec"),
+        ] {
+            let pkg = fb.packages.iter().find(|p| p.id == id).unwrap();
+            assert_eq!(pkg.kind, expected_kind, "{id}");
+            assert!(pkg.install_cmd.contains(must_contain), "{id}: {}", pkg.install_cmd);
+            assert!(pkg.upgrade_cmd.contains(must_contain), "{id}: {}", pkg.upgrade_cmd);
+            assert!(pkg.mamba_cmd.contains(must_contain), "{id}: {}", pkg.mamba_cmd);
+            assert!(!pkg.install_cmd.contains(must_not_contain), "{id}: {}", pkg.install_cmd);
+        }
+
+        // Corrupt persisted modes JSON loads cleanly as empty map without panicking.
+        let dir = crate::test_temp::TestTempDir::new("cgs-corrupt-modes-json");
+        std::fs::write(dir.path().join("backends_modes.json"), b"{corrupt").unwrap();
+        let state = BackendsState::new(dir.path());
+        assert!(state.snapshot_modes().is_empty());
     }
 }

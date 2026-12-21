@@ -1364,6 +1364,16 @@ pub fn is_env_dir_name(name: &str) -> bool {
             .all(|(i, c)| i == 16 || c.is_ascii_hexdigit())
 }
 
+/// Strict allowlist check for managed environment group IDs (`[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}`).
+pub fn is_safe_group_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 fn is_op_id(id: &str) -> bool {
     id.len() == 16 && id.chars().all(|c| c.is_ascii_hexdigit())
 }
@@ -1778,14 +1788,23 @@ impl EnvsManager {
     }
 
     pub fn group(&self, id: &str) -> Option<&GroupSpec> {
+        if !is_safe_group_id(id) {
+            return None;
+        }
         self.groups.iter().find(|g| g.id == id)
     }
 
     fn group_dir(&self, id: &str) -> Option<PathBuf> {
+        if !is_safe_group_id(id) {
+            return None;
+        }
         Some(self.root.as_ref()?.join("envs").join(id))
     }
 
     fn lock_path(&self, id: &str) -> Option<PathBuf> {
+        if !is_safe_group_id(id) {
+            return None;
+        }
         Some(self.root.as_ref()?.join("locks").join(format!("{id}.lock")))
     }
 
@@ -2385,10 +2404,15 @@ impl EnvsManager {
         &self,
         group: &str,
     ) -> Result<GroupPreflightReport, (StatusCode, String)> {
-        let spec = self.group(group).ok_or((
-            StatusCode::NOT_FOUND,
-            format!("Unknown environment {group:?}"),
-        ))?;
+        let spec = self.group(group).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!(
+                    "Unknown environment {:?}",
+                    crate::api_helpers::truncate_error_value(group, 64)
+                ),
+            )
+        })?;
         Ok(self.preflight_group_install_spec(spec, None))
     }
 
@@ -2561,10 +2585,15 @@ impl EnvsManager {
         group: &str,
         kind: &str,
     ) -> Result<String, (StatusCode, String)> {
-        let spec = self.group(group).cloned().ok_or((
-            StatusCode::NOT_FOUND,
-            format!("Unknown environment {group:?}"),
-        ))?;
+        let spec = self.group(group).cloned().ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!(
+                    "Unknown environment {:?}",
+                    crate::api_helpers::truncate_error_value(group, 64)
+                ),
+            )
+        })?;
         let uv = self.find_uv();
         let bootstrap = self.bootstrap_pin();
         if uv.is_none() && bootstrap.is_none() {
@@ -2822,10 +2851,15 @@ impl EnvsManager {
 
     /// Delete a group's environments. Returns the bytes freed.
     pub fn remove(&self, group: &str) -> Result<u64, (StatusCode, String)> {
-        self.group(group).ok_or((
-            StatusCode::NOT_FOUND,
-            format!("Unknown environment {group:?}"),
-        ))?;
+        self.group(group).ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                format!(
+                    "Unknown environment {:?}",
+                    crate::api_helpers::truncate_error_value(group, 64)
+                ),
+            )
+        })?;
         if self.active_op(group).is_some() {
             return Err((
                 StatusCode::CONFLICT,
@@ -3130,7 +3164,13 @@ pub async fn envs_action_handler(
                 Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
             }
         }
-        _ => json_error(StatusCode::NOT_FOUND, format!("Unknown action {action:?}")),
+        _ => json_error(
+            StatusCode::NOT_FOUND,
+            format!(
+                "Unknown action {:?}",
+                crate::api_helpers::truncate_error_value(&action, 64)
+            ),
+        ),
     }
 }
 
