@@ -37,6 +37,33 @@ HTML_TAG_SPACED_TITLE_RE = re.compile(
 JS_VAR_DECL_BEFORE_RE = re.compile(r"\b(?:let|const|var)\s+$")
 IFRAME_TAG_OPEN_RE = re.compile(r"^<iframe(?:\s|$)", re.IGNORECASE)
 CFG_TEST_RE = re.compile(r"^\s*#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]")
+GIT_SUBPROCESS_TIMEOUT_S = 30
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*['\"]?)"
+    r"([A-Za-z0-9._+/=-]{8,})"
+)
+_KNOWN_TOKEN_RE = re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{16,})\b")
+
+
+def _redact_secrets(text: str) -> str:
+    """Mask common credential/token patterns before emitting snippets."""
+    redacted = _SECRET_VALUE_RE.sub(lambda m: f"{m.group(1)}<redacted>", text)
+    return _KNOWN_TOKEN_RE.sub("<redacted>", redacted)
+
+
+def _is_within_root(path: Path, root: Path) -> bool:
+    """Return True if ``path`` resolves inside ``root`` (prevents symlink traversal)."""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _is_safe_git_ref(ref: str) -> bool:
+    """Reject empty, whitespace-containing, NUL-containing, or option-like git refs."""
+    if not ref or ref.startswith("-") or any(ch.isspace() or ch == "\x00" for ch in ref):
+        return False
+    return True
 
 REQUIRED_PACKAGING_FILES: Tuple[str, ...] = (
     "Dockerfile",
@@ -75,9 +102,12 @@ MODERN_UI_COMPONENT_DIRS: Tuple[str, ...] = (
 
 def _read_workspace_version(root: Path) -> str | None:
     cargo_toml = root / "Cargo.toml"
-    if not cargo_toml.is_file():
+    if not _is_within_root(cargo_toml, root) or not cargo_toml.is_file():
         return None
-    text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+    try:
+        text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
     match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
     return match.group(1) if match else None
 
@@ -162,9 +192,16 @@ def _scan_rust_src_dir(root: Path, src_dir: Path, violations: List[str]) -> int:
     for path in sorted(src_dir.rglob("*.rs")):
         if "tests" in path.relative_to(src_dir).parts:
             continue
-        checked += 1
         rel = path.relative_to(root).as_posix()
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        if not _is_within_root(path, root):
+            violations.append(f"{rel}: path resolves outside repository root")
+            continue
+        checked += 1
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            violations.append(f"{rel}: failed to read file: {exc}")
+            continue
         cfg_test_state = "none"  # "none" | "pending" | "in_block"
         brace_depth = 0
         block_comment_depth = 0
@@ -194,7 +231,7 @@ def _scan_rust_src_dir(root: Path, src_dir: Path, violations: List[str]) -> int:
                 match = PLACEHOLDER_RUST_RE.search(line)
                 if match:
                     violations.append(
-                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Rust: {line.strip()[:100]}"
+                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Rust: {_redact_secrets(line.strip()[:100])}"
                     )
                 continue
 
@@ -232,13 +269,21 @@ def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
         for path in sorted(py_sdk_dir.rglob("*.py")):
             if not path.is_file():
                 continue
-            checked += 1
             rel = path.relative_to(root).as_posix()
-            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if not _is_within_root(path, root):
+                violations.append(f"{rel}: path resolves outside repository root")
+                continue
+            checked += 1
+            try:
+                py_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as exc:
+                violations.append(f"{rel}: failed to read file: {exc}")
+                continue
+            for lineno, line in enumerate(py_lines, 1):
                 match = PLACEHOLDER_TS_RE.search(line)
                 if match:
                     violations.append(
-                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Python SDK: {line.strip()[:100]}"
+                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Python SDK: {_redact_secrets(line.strip()[:100])}"
                     )
 
     ui_src = root / "ui" / "src"
@@ -248,13 +293,21 @@ def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
                 continue
             if _is_test_ts_path(path):
                 continue
-            checked += 1
             rel = path.relative_to(root).as_posix()
-            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+            if not _is_within_root(path, root):
+                violations.append(f"{rel}: path resolves outside repository root")
+                continue
+            checked += 1
+            try:
+                ts_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError as exc:
+                violations.append(f"{rel}: failed to read file: {exc}")
+                continue
+            for lineno, line in enumerate(ts_lines, 1):
                 match = PLACEHOLDER_TS_RE.search(line)
                 if match:
                     violations.append(
-                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production TypeScript: {line.strip()[:100]}"
+                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production TypeScript: {_redact_secrets(line.strip()[:100])}"
                     )
 
     return checked, violations
@@ -287,14 +340,22 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
     for rel in REQUIRED_PACKAGING_FILES:
         checked += 1
         path = root / rel
+        if not _is_within_root(path, root):
+            violations.append(f"Packaging artifact path resolves outside repository root: {rel}")
+            continue
         if not path.is_file():
             violations.append(f"Missing required packaging artifact: {rel}")
             continue
-        if path.stat().st_size == 0:
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            violations.append(f"Failed to stat packaging artifact {rel}: {exc}")
+            continue
+        if size == 0:
             violations.append(f"Packaging artifact is empty: {rel}")
 
     hpc_script = root / "scripts" / "halosight-hpc"
-    if hpc_script.is_file() and not os.access(hpc_script, os.X_OK):
+    if _is_within_root(hpc_script, root) and hpc_script.is_file() and not os.access(hpc_script, os.X_OK):
         violations.append("scripts/halosight-hpc is not executable")
 
     ws_version = _read_workspace_version(root)
@@ -309,14 +370,19 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
     )
     for rel in json_version_files:
         path = root / rel
-        if not path.is_file():
+        if not _is_within_root(path, root) or not path.is_file():
             continue
         try:
-            found_ver = json.loads(path.read_text(encoding="utf-8")).get("version")
-            if found_ver != ws_version:
-                violations.append(f"{rel} version ({found_ver}) != Cargo.toml ({ws_version})")
-        except (OSError, json.JSONDecodeError) as exc:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, json.JSONDecodeError, RecursionError) as exc:
             violations.append(f"Invalid JSON in {rel}: {exc}")
+            continue
+        if not isinstance(parsed, dict):
+            violations.append(f"Invalid JSON in {rel}: top-level value must be an object")
+            continue
+        found_ver = parsed.get("version")
+        if found_ver != ws_version:
+            violations.append(f"{rel} version ({found_ver}) != Cargo.toml ({ws_version})")
 
     regex_version_specs = (
         ("src-tauri/Cargo.toml", "version", r'(?m)^version\s*=\s*"([^"]+)"'),
@@ -331,20 +397,31 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
     )
     for rel, field_label, pattern in regex_version_specs:
         path = root / rel
-        if not path.is_file():
+        if not _is_within_root(path, root) or not path.is_file():
             continue
-        m_ver = re.search(pattern, path.read_text(encoding="utf-8", errors="replace"))
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            violations.append(f"Failed to read {rel}: {exc}")
+            continue
+        m_ver = re.search(pattern, content)
         if not m_ver or m_ver.group(1) != ws_version:
             found = m_ver.group(1) if m_ver else "<missing>"
             violations.append(f"{rel} {field_label} ({found}) != Cargo.toml ({ws_version})")
 
     docs_site_path = root / "docs-site" / "index.html"
-    if docs_site_path.is_file():
-        docs_html = docs_site_path.read_text(encoding="utf-8", errors="replace")
-        if f'<span class="brand-badge">v{ws_version}</span>' not in docs_html:
-            violations.append(f"docs-site/index.html missing brand-badge v{ws_version}")
-        if f"HaloSight v{ws_version} |" not in docs_html:
-            violations.append(f"docs-site/index.html missing footer HaloSight v{ws_version}")
+    if not _is_within_root(docs_site_path, root):
+        violations.append("docs-site/index.html resolves outside repository root")
+    elif docs_site_path.is_file():
+        try:
+            docs_html = docs_site_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            violations.append(f"Failed to read docs-site/index.html: {exc}")
+        else:
+            if f'<span class="brand-badge">v{ws_version}</span>' not in docs_html:
+                violations.append(f"docs-site/index.html missing brand-badge v{ws_version}")
+            if f"HaloSight v{ws_version} |" not in docs_html:
+                violations.append(f"docs-site/index.html missing footer HaloSight v{ws_version}")
 
     lock_specs = (
         ("Cargo.lock", ("cgs-core", "cgs-server", "cgs-cli")),
@@ -352,21 +429,31 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
     )
     for rel, pkg_names in lock_specs:
         lock_path = root / rel
-        if not lock_path.is_file():
+        if not _is_within_root(lock_path, root) or not lock_path.is_file():
             continue
-        lock_versions = _parse_cargo_lock_versions(lock_path)
+        try:
+            lock_versions = _parse_cargo_lock_versions(lock_path)
+        except OSError as exc:
+            violations.append(f"Failed to read {rel}: {exc}")
+            continue
         for pkg in pkg_names:
             found_lock = lock_versions.get(pkg, "<missing>")
             if found_lock != ws_version:
                 violations.append(f"{rel} package {pkg} ({found_lock}) != Cargo.toml ({ws_version})")
 
     paper_path = root / "paper" / "paper.md"
-    if paper_path.is_file():
-        paper_text = paper_path.read_text(encoding="utf-8", errors="replace")
-        if f"**HaloSight** (v{ws_version}," not in paper_text:
-            violations.append(f"paper/paper.md summary missing **HaloSight** (v{ws_version},")
-        if f"HaloSight v{ws_version}." not in paper_text:
-            violations.append(f"paper/paper.md table caption missing HaloSight v{ws_version}.")
+    if not _is_within_root(paper_path, root):
+        violations.append("paper/paper.md resolves outside repository root")
+    elif paper_path.is_file():
+        try:
+            paper_text = paper_path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            violations.append(f"Failed to read paper/paper.md: {exc}")
+        else:
+            if f"**HaloSight** (v{ws_version}," not in paper_text:
+                violations.append(f"paper/paper.md summary missing **HaloSight** (v{ws_version},")
+            if f"HaloSight v{ws_version}." not in paper_text:
+                violations.append(f"paper/paper.md table caption missing HaloSight v{ws_version}.")
 
     return checked, violations
 
@@ -378,10 +465,15 @@ def check_changelog_has_current_version(root: Path) -> Tuple[int, List[str]]:
         return 0, ["Could not parse workspace version from Cargo.toml"]
 
     changelog_path = root / "CHANGELOG.md"
+    if not _is_within_root(changelog_path, root):
+        return 0, ["CHANGELOG.md resolves outside repository root"]
     if not changelog_path.is_file():
         return 0, ["Missing root CHANGELOG.md"]
 
-    text = changelog_path.read_text(encoding="utf-8", errors="replace")
+    try:
+        text = changelog_path.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return 0, [f"Failed to read CHANGELOG.md: {exc}"]
     violations: List[str] = []
 
     if not re.search(r"(?m)^##\s+\[Unreleased\]", text):
@@ -425,10 +517,14 @@ def check_changelog_has_current_version(root: Path) -> Tuple[int, List[str]]:
 
 def _resolve_git_base_ref(root: Path, base_ref: str) -> str | None:
     """Resolve the requested git base ref, falling back to local 'main' for default 'origin/main'."""
+    if not _is_safe_git_ref(base_ref):
+        return None
     candidates = [base_ref]
     if base_ref == "origin/main":
         candidates.append("main")
     for ref in candidates:
+        if not _is_safe_git_ref(ref):
+            continue
         try:
             proc = subprocess.run(
                 ["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
@@ -436,8 +532,9 @@ def _resolve_git_base_ref(root: Path, base_ref: str) -> str | None:
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=GIT_SUBPROCESS_TIMEOUT_S,
             )
-        except OSError:
+        except (OSError, subprocess.SubprocessError):
             return None
         if proc.returncode == 0:
             return ref
@@ -470,8 +567,9 @@ def _git_new_ui_component_paths(root: Path, base_ref: str) -> Tuple[List[Path], 
                 capture_output=True,
                 text=True,
                 check=False,
+                timeout=GIT_SUBPROCESS_TIMEOUT_S,
             )
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             errors.append(f"Unable to run {' '.join(cmd)}: {exc}")
             continue
         if proc.returncode != 0:
@@ -483,6 +581,9 @@ def _git_new_ui_component_paths(root: Path, base_ref: str) -> Tuple[List[Path], 
             if not rel:
                 continue
             p = root / rel
+            if not _is_within_root(p, root):
+                errors.append(f"Git-discovered UI component escapes repository root: {rel}")
+                continue
             if p.is_file() and p.suffix in (".ts", ".tsx") and not _is_test_ts_path(p):
                 discovered.append(p)
     return discovered, errors
@@ -549,14 +650,23 @@ def check_no_raw_title_in_new_ui_components(
 
     for rel in MODERN_UI_COMPONENTS:
         p = root / rel
+        if not _is_within_root(p, root):
+            violations.append(f"{rel}: path resolves outside repository root")
+            continue
         if p.is_file():
             targets.append(p)
 
     for rel_dir in MODERN_UI_COMPONENT_DIRS:
         d = root / rel_dir
+        if not _is_within_root(d, root):
+            violations.append(f"{rel_dir}: path resolves outside repository root")
+            continue
         if d.is_dir():
             for p in sorted(d.rglob("*")):
                 if p.is_file() and p.suffix in (".ts", ".tsx") and not _is_test_ts_path(p):
+                    if not _is_within_root(p, root):
+                        violations.append(f"{p.relative_to(root).as_posix()}: path resolves outside repository root")
+                        continue
                     targets.append(p)
 
     git_targets, discovery_errors = _git_new_ui_component_paths(root, base_ref)
@@ -566,6 +676,9 @@ def check_no_raw_title_in_new_ui_components(
     if extra_ui_paths:
         for raw_p in extra_ui_paths:
             p = raw_p if raw_p.is_absolute() else (root / raw_p)
+            if not raw_p.is_absolute() and not _is_within_root(p, root):
+                violations.append(f"{raw_p.as_posix()}: relative UI path escapes repository root")
+                continue
             if p.is_file() and p.suffix in (".ts", ".tsx") and not _is_test_ts_path(p):
                 targets.append(p)
 
@@ -576,10 +689,15 @@ def check_no_raw_title_in_new_ui_components(
             rel = path.relative_to(root.resolve()).as_posix()
         except ValueError:
             rel = path.as_posix()
-        text = path.read_text(encoding="utf-8", errors="replace")
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            violations.append(f"{rel}: failed to read file: {exc}")
+            continue
         for lineno, stripped in _find_raw_title_attr_lines(text):
             violations.append(
-                f"{rel}:{lineno}: raw HTML title= attribute in new UI component (use data-tip / data-tip-title): {stripped[:100]}"
+                f"{rel}:{lineno}: raw HTML title= attribute in new UI component "
+                f"(use data-tip / data-tip-title): {_redact_secrets(stripped[:100])}"
             )
 
     return len(unique_targets), violations
@@ -650,7 +768,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Emit machine-readable JSON summary instead of human-readable report",
     )
     args = parser.parse_args(argv)
-    root = args.root.resolve()
+    try:
+        root = args.root.resolve()
+    except (OSError, RuntimeError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"passed": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: Invalid repository root: {exc}", file=sys.stderr)
+        return 1
 
     report = run_all_checks(root, base_ref=args.base_ref, extra_ui_paths=args.new_ui_paths)
 
