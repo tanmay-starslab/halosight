@@ -31,6 +31,7 @@ describe('fileDropRouter sanitization and edge-case hardening', () => {
     assert.equal(basenameOfPath('.'), '');
     assert.equal(basenameOfPath('..'), '');
     assert.equal(basenameOfPath('/data/..'), '');
+    assert.equal(basenameOfPath('/data/dir/ . '), '');
     assert.equal(basenameOfPath(null as unknown as string), '');
     assert.equal(basenameOfPath(undefined as unknown as string), '');
   });
@@ -122,6 +123,14 @@ describe('fileDropRouter sanitization and edge-case hardening', () => {
     assert.deepEqual(
       distinctDirs.routes.map((r) => r.item),
       ['/simA/snap_099.0.hdf5', '/simB/snap_099.1.hdf5'],
+    );
+
+    // Root-level '/snap_099.0.hdf5' and relative 'snap_099.1.hdf5' stay in distinct dir keys
+    const rootVsRelative = planMultiFileDrop(['/snap_099.0.hdf5', 'snap_099.1.hdf5'], (p) => p);
+    assert.equal(rootVsRelative.collapsedShardGroups, 0);
+    assert.deepEqual(
+      rootVsRelative.routes.map((r) => r.item),
+      ['/snap_099.0.hdf5', 'snap_099.1.hdf5'],
     );
 
     // Overflowing shard index and null byte return null

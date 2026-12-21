@@ -131,7 +131,15 @@ describe('updateBus', () => {
     });
     assert.equal(lateCalls, 0);
 
-    // Runtime non-function clears handler safely instead of crashing on emit
+    // Runtime non-function clears queued pending state and active handler safely
+    requestUpdateCheck();
+    setManualUpdateCheck('not-a-fn' as unknown as (() => void));
+    let afterInvalidCalls = 0;
+    setManualUpdateCheck(() => {
+      afterInvalidCalls += 1;
+    });
+    assert.equal(afterInvalidCalls, 0);
+
     setManualUpdateCheck('not-a-fn' as unknown as (() => void));
     assert.doesNotThrow(() => requestUpdateCheck());
   });

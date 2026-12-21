@@ -178,6 +178,7 @@ export class RequestCoalescer {
   private readonly now: () => number;
   private readonly cache = new Map<string, CacheEntry>();
   private readonly inflight = new Map<string, InflightEntry>();
+  private readonly initializingInflight: Array<{ key: string; entry: InflightEntry }> = [];
   private readonly invalidationListeners = new Set<InvalidationListener>();
   private globalGeneration = 0;
 
@@ -240,17 +241,15 @@ export class RequestCoalescer {
         superseded.stale = true;
         this.inflight.delete(key);
       }
+      for (const init of this.initializingInflight) {
+        if (init.key === key) {
+          init.entry.stale = true;
+        }
+      }
     }
     const startGlobalGen = this.globalGeneration;
     const requestKey = refresh ? appendRefreshQueryParam(key) : key;
     const sharedController = new AbortController();
-
-    let rawPromise: Promise<T>;
-    try {
-      rawPromise = Promise.resolve(fetcher(requestKey, sharedController.signal));
-    } catch (syncErr) {
-      return Promise.reject(syncErr);
-    }
 
     const entry: InflightEntry = {
       promise: undefined as unknown as Promise<unknown>,
@@ -258,6 +257,18 @@ export class RequestCoalescer {
       activeCallers: 0,
       stale: false,
     };
+    const initRecord = { key, entry };
+    this.initializingInflight.push(initRecord);
+
+    let rawPromise: Promise<T>;
+    try {
+      rawPromise = Promise.resolve(fetcher(requestKey, sharedController.signal));
+    } catch (syncErr) {
+      return Promise.reject(syncErr);
+    } finally {
+      const idx = this.initializingInflight.indexOf(initRecord);
+      if (idx >= 0) this.initializingInflight.splice(idx, 1);
+    }
 
     const sharedPromise = rawPromise
       .then((value) => {
@@ -282,7 +293,9 @@ export class RequestCoalescer {
     sharedPromise.catch(() => undefined);
 
     entry.promise = sharedPromise;
-    this.inflight.set(key, entry);
+    if (!entry.stale && this.globalGeneration === startGlobalGen) {
+      this.inflight.set(key, entry);
+    }
     return attachCallerSignal<T>(entry, key, this.inflight, opts.signal);
   }
 
@@ -296,6 +309,9 @@ export class RequestCoalescer {
       this.cache.clear();
       for (const entry of this.inflight.values()) {
         entry.stale = true;
+      }
+      for (const init of this.initializingInflight) {
+        init.entry.stale = true;
       }
       this.inflight.clear();
     } else if (keyOrPrefix.length === 0) {
@@ -312,9 +328,14 @@ export class RequestCoalescer {
           this.inflight.delete(k);
         }
       }
+      for (const init of this.initializingInflight) {
+        if (matchesKeyOrPrefix(init.key, keyOrPrefix)) {
+          init.entry.stale = true;
+        }
+      }
     }
 
-    for (const listener of [...this.invalidationListeners]) {
+    for (const listener of Array.from(this.invalidationListeners)) {
       if (!this.invalidationListeners.has(listener)) continue;
       try {
         listener(keyOrPrefix);

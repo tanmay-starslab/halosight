@@ -65,15 +65,22 @@ export interface ParsedSpectrumTable {
 }
 
 function stripControlChars(value: string): string {
-  // eslint-disable-next-line no-control-regex
-  return value.replace(/[\u0000-\u001f\u007f]+/g, '');
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += value[i];
+    }
+  }
+  return out;
 }
 
 function dirKeyOfPath(pathOrName: string): string {
   const cleaned = stripControlChars(pathOrName).trim().replace(/[\\/]+$/, '');
   const lastSep = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
   if (lastSep < 0) return '';
-  return cleaned.slice(0, lastSep).replace(/\\/g, '/').replace(/\/+$/, '');
+  const dir = cleaned.slice(0, lastSep).replace(/\\/g, '/').replace(/\/+$/, '');
+  return dir || (cleaned.startsWith('/') || cleaned.startsWith('\\') ? '/' : '');
 }
 
 export function basenameOfPath(pathOrName: string): string {
@@ -81,7 +88,7 @@ export function basenameOfPath(pathOrName: string): string {
   const cleaned = stripControlChars(pathOrName).trim().replace(/[\\/]+$/, '');
   if (!cleaned) return '';
   const parts = cleaned.split(/[\\/]/);
-  const last = parts[parts.length - 1] ?? '';
+  const last = (parts[parts.length - 1] ?? '').trim();
   if (!last || last === '.' || last === '..') return '';
   return last;
 }
@@ -952,22 +959,27 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
 
   const safeFallbackName =
     typeof fallbackName === 'string' ? stripControlChars(fallbackName).trim() || 'Dropped FITS' : 'Dropped FITS';
+  const rawObjectName = stripControlChars(stripQuotes(headers.get('OBJECT'), safeFallbackName)).trim();
+  const safeCtype1 = stripControlChars(ctype1);
+  const safeCtype2 = stripControlChars(ctype2);
+  const safeCunit1 = stripControlChars(cunit1);
+  const safeCunit2 = stripControlChars(cunit2);
   return {
     width: naxis1,
     height: naxis2,
     values,
     bitpix,
-    objectName: stripControlChars(stripQuotes(headers.get('OBJECT'), safeFallbackName)),
+    objectName: rawObjectName || safeFallbackName,
     bunit: stripControlChars(stripQuotes(headers.get('BUNIT'), 'counts')),
     raDeg,
     decDeg,
     pixScaleArcsec,
     pixScaleKpc,
     redshift,
-    ctype1: ctype1 || undefined,
-    ctype2: ctype2 || undefined,
-    cunit1: cunit1 || undefined,
-    cunit2: cunit2 || undefined,
+    ctype1: safeCtype1 || undefined,
+    ctype2: safeCtype2 || undefined,
+    cunit1: safeCunit1 || undefined,
+    cunit2: safeCunit2 || undefined,
     wcs,
   };
 }

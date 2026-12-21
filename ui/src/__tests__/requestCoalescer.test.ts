@@ -694,4 +694,15 @@ describe('RequestCoalescer hardening', () => {
     assert.deepEqual(events, ['first-throws', 'third:/api/foo']);
     assert.equal(addedDuringEmitCalls, 0);
   });
+
+  it('prevents synchronously invalidated or superseded re-entrant fetches from polluting cache', async () => {
+    const coalescer = new RequestCoalescer({ defaultTtlMs: 15_000 });
+    const val = await coalescer.get('/api/sync-inv', async () => {
+      coalescer.invalidate('/api/sync-inv');
+      return { stale: true };
+    });
+    assert.deepEqual(val, { stale: true });
+    assert.equal(coalescer.peek('/api/sync-inv'), undefined);
+    assert.equal(coalescer.inflightCount(), 0);
+  });
 });
