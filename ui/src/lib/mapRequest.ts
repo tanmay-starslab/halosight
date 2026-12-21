@@ -75,7 +75,13 @@ const MAP_WEIGHTS: readonly MapWeightUi[] = ['mass', 'volume', 'none'];
 const MAP_VIEWS: readonly MapViewUi[] = ['face', 'edge', 'xy', 'xz', 'yz'];
 const MAP_DEPOSITIONS: readonly MapDepositionUi[] = ['fast', 'exact_cubic', 'exact_wendland'];
 const BUILTIN_FIELD_IDS = new Set(['nH', 'T', 'Z', 'K', 'Pth', 'vrad', 'vel_los', 'velsigma_los']);
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const hasControlChar = (value: string): boolean => {
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+};
 const ionLabel = (ion: string): string => ion.replace(ION_RE, '$1 $2');
 
 const isSafeFieldId = (value: unknown): value is string =>
@@ -102,7 +108,7 @@ export function ionSourceTag(map: { field: string; model?: string; hi_source?: s
 export function buildMapFields(ions: readonly string[]): MapFieldOption[] {
   const seen = new Set<string>(BUILTIN_FIELD_IDS);
   const ionOptions: MapFieldOption[] = [];
-  if (ions && typeof ions[Symbol.iterator] === 'function') {
+  if (ions && typeof ions === 'object' && !(ions instanceof String) && typeof ions[Symbol.iterator] === 'function') {
     for (const raw of ions) {
       if (typeof raw !== 'string') continue;
       const trimmed = raw.trim();
@@ -165,7 +171,7 @@ export function buildMapRequest(
     body.deposition = deposition;
   }
   const cleanScale = typeof scale === 'string' ? scale.trim() : '';
-  if (cleanScale && !CONTROL_CHAR_RE.test(cleanScale)) {
+  if (cleanScale && !hasControlChar(cleanScale)) {
     body.scale = cleanScale;
   }
   return body;

@@ -214,6 +214,7 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
 
     // Invalid/missing pvSource disables PV slit safely, whitespace pvNoneReason falls back.
     assert.equal(maps2DControlRules({ ...realMap, pvSource: undefined as unknown as 'none', pvNoneReason: '   ' }).pvSlit, PV_NONE_REASON);
+    assert.equal(maps2DControlRules({ ...realMap, pvSource: 'none', pvNoneReason: '  hosted pack  ' }).pvSlit, 'hosted pack');
     assert.equal(maps2DControlRules({ ...realMap, pvSource: 'bogus' as unknown as 'none' }).pvSlit, PV_NONE_REASON);
     assert.equal(axisPlaneLabel('zz' as unknown as 'xy', 'CGM'), 'ZZ plane');
 

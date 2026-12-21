@@ -41,10 +41,8 @@ export function maps2DControlRules(f: Maps2DFacts): ControlRules {
   const hasRealMap = Boolean(f?.hasRealMap);
   const noMap = hasRealMap ? null : NO_MAP_REASON;
   const pvValid = f?.pvSource === 'snapshot' || f?.pvSource === 'ifu' || f?.pvSource === 'hosted-cube';
-  const pvReason =
-    typeof f?.pvNoneReason === 'string' && f.pvNoneReason.trim().length > 0
-      ? f.pvNoneReason
-      : PV_NONE_REASON;
+  const trimmedPvReason = typeof f?.pvNoneReason === 'string' ? f.pvNoneReason.trim() : '';
+  const pvReason = trimmedPvReason.length > 0 ? trimmedPvReason : PV_NONE_REASON;
   return {
     export: noMap,
     regionTools: noMap,

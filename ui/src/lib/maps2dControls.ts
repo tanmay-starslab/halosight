@@ -291,7 +291,8 @@ export function hostedMapLimits(lim: MapsLimits): MapsLimits {
   const hostedMax = lim?.hostedCells?.maxPix;
   if (typeof hostedMax === 'number' && Number.isFinite(hostedMax) && hostedMax >= MAPS2D_MIN_PIX) {
     const maxPix = Math.floor(hostedMax);
-    return { ...lim, minPix: Math.min(lim.minPix, maxPix), maxPix };
+    const [minPix] = safePixBounds({ minPix: lim.minPix, maxPix });
+    return { ...lim, minPix, maxPix };
   }
   return lim;
 }
@@ -492,6 +493,9 @@ export function applyMapOptions(
   if (hasCap(lim, 'rectangular_pixels') && p.rect) {
     out.n_pix_x = safeClampPix(p.nPixX, lim, DEFAULT_MAPS2D_PREFS.nPixX);
     out.n_pix_y = safeClampPix(p.nPixY, lim, DEFAULT_MAPS2D_PREFS.nPixY);
+  } else {
+    delete out.n_pix_x;
+    delete out.n_pix_y;
   }
   out.n_pix = safeClampPix(p.nPix, lim, bodyNPix);
   if (!lim || lim.legacy) return out;
@@ -644,6 +648,22 @@ export function buildExportBody(
 ): Record<string, unknown> {
   const format = pick(p.exportFormat, EXPORT_FORMATS, DEFAULT_MAPS2D_PREFS.exportFormat);
   const body: Record<string, unknown> = { ...render, format };
+  const [minPix] = safePixBounds(lim);
+  body.n_pix = safeClampPix(render?.n_pix, lim, DEFAULT_MAPS2D_PREFS.nPix);
+  if (render?.n_pix_x !== undefined || render?.n_pix_y !== undefined) {
+    if (
+      typeof render.n_pix_x === 'number' &&
+      Number.isFinite(render.n_pix_x) &&
+      typeof render.n_pix_y === 'number' &&
+      Number.isFinite(render.n_pix_y)
+    ) {
+      body.n_pix_x = safeClampPix(render.n_pix_x, lim, DEFAULT_MAPS2D_PREFS.nPixX);
+      body.n_pix_y = safeClampPix(render.n_pix_y, lim, DEFAULT_MAPS2D_PREFS.nPixY);
+    } else {
+      delete body.n_pix_x;
+      delete body.n_pix_y;
+    }
+  }
   if (format !== 'png') return body;
   if (
     typeof vmin === 'number' &&
@@ -652,11 +672,10 @@ export function buildExportBody(
     Number.isFinite(vmax) &&
     vmin < vmax
   ) {
-    body.vmin = vmin;
-    body.vmax = vmax;
+    body.vmin = normalizeZero(vmin);
+    body.vmax = normalizeZero(vmax);
   }
   body.colormap = typeof cmap === 'string' && MAPS2D_SERVER_CMAPS.includes(cmap) ? cmap : 'inferno';
-  const [minPix] = safePixBounds(lim);
   if (
     typeof p.rasterW === 'number' &&
     typeof p.rasterH === 'number' &&
@@ -689,9 +708,12 @@ export function requestedPixels(b: MapRenderBody): [number, number | null] {
 
 /** Histogram of finite values on `[lo, hi]` (log counts are drawn by the caller). */
 export function histogramCounts(values: ArrayLike<number | null>, lo: number, hi: number, bins = 64): number[] {
-  const safeBins = typeof bins === 'number' && Number.isFinite(bins) ? Math.max(0, Math.floor(bins)) : 64;
+  const safeBins =
+    typeof bins === 'number' && Number.isFinite(bins)
+      ? Math.min(4096, Math.max(0, Math.floor(bins)))
+      : 64;
   if (safeBins === 0) return [];
-  const out = new Array<number>(safeBins).fill(0);
+  const out = Array.from({ length: safeBins }, () => 0);
   if (!values || !Number.isFinite(lo) || !Number.isFinite(hi) || !(hi > lo)) return out;
   const span = hi - lo;
   const useHalfSpan = !Number.isFinite(span) || span <= 0;

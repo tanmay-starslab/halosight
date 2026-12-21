@@ -149,6 +149,8 @@ describe('map request builder', () => {
 
     assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields, '   '), false);
     assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields, 'CGM\nX-Inject: 1'), false);
+    assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields, 'CGM\x00'), false);
+    assert.equal('scale' in buildMapRequest(DEFAULT_MAP_STATE, fields, 'CGM\x7f'), false);
     assert.equal(buildMapRequest({ ...DEFAULT_MAP_STATE, field: '  T  ' }, fields).field, 'T');
     assert.equal(buildMapRequest({ ...DEFAULT_MAP_STATE, field: '__proto__' }, fields).field, 'nH');
     assert.equal(buildMapRequest(undefined as unknown as typeof DEFAULT_MAP_STATE, fields).field, 'nH');
@@ -175,6 +177,13 @@ describe('map request builder', () => {
       sanitized.map((f) => f.value),
       ['nH', 'HI', 'NeVIII', 'T', 'Z', 'K', 'Pth', 'vrad', 'vel_los', 'velsigma_los'],
     );
+    const bareStr = buildMapFields('HI' as unknown as string[]);
+    assert.deepEqual(
+      bareStr.map((f) => f.value),
+      ['nH', 'T', 'Z', 'K', 'Pth', 'vrad', 'vel_los', 'velsigma_los'],
+    );
+    const setFields = buildMapFields(new Set(['OVI']) as unknown as string[]);
+    assert.equal(setFields.some((f) => f.value === 'OVI'), true);
     assert.equal(ionSourceTag(null as unknown as { field: string }), '');
     assert.equal(ionSourceTag({ field: '' }), '');
     assert.equal(depositionApplies({ ...DEFAULT_MAP_STATE, method: 'bogus' as 'column', width_rvir: 2, n_pix: 256, weight: 'mass', view: 'face' }), false);

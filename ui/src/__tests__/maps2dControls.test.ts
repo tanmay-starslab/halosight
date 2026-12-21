@@ -141,6 +141,9 @@ describe('2D maps controls: pure helpers', () => {
     assert.equal(weirdLim.particleTypes[0].count, 0);
     assert.equal(weirdLim.particleTypes[0].reason, null);
     assert.equal(hostedMapLimits({ ...weirdLim, hostedCells: { maxPix: Number.NaN, syncMaxDownloadBytes: 1, exactBudgetPixelCells: 1, alwaysAsync: false } }).maxPix, 512);
+    const nanMinHosted = hostedMapLimits({ ...weirdLim, minPix: Number.NaN, hostedCells: { maxPix: 256, syncMaxDownloadBytes: 1, exactBudgetPixelCells: 1, alwaysAsync: false } });
+    assert.equal(nanMinHosted.minPix, 16);
+    assert.equal(nanMinHosted.maxPix, 256);
 
     // parseNPix / parseAngle / parseRange guard bad bounds and normalize -0.
     assert.equal(parseNPix('256', Number.NaN), 256);
@@ -184,26 +187,32 @@ describe('2D maps controls: pure helpers', () => {
       method: 'weighted' as const,
       deposition: 'bogus' as unknown as typeof DEFAULT_MAPS2D_PREFS.deposition,
     };
-    const out = applyMapOptions(baseBody, badPrefs, fullLim);
-    assert.equal(out.n_pix, 256);
-    assert.equal(out.n_pix_x, 512);
-    assert.equal(out.n_pix_y, 16);
-    assert.equal(out.width_rvir, 2);
-    assert.equal('fov_width' in out, false);
-    assert.equal('hsml_fac' in out, false);
-    assert.equal('smooth_fwhm_kpc' in out, false);
-    assert.equal('depth_kpc' in out, false);
-    assert.equal('inclination_deg' in out, false);
-    assert.equal('azimuth_deg' in out, false);
-    assert.equal('center_shift_kpc' in out, false);
-    assert.equal('deposition' in out, false);
-    assert.equal(out.weight, 'mass');
+    const out = applyMapOptions({ ...baseBody, n_pix_x: Number.NaN, n_pix_y: Number.POSITIVE_INFINITY }, { ...badPrefs, rect: false }, fullLim);
+    assert.equal('n_pix_x' in out, false);
+    assert.equal('n_pix_y' in out, false);
+    const rectOut = applyMapOptions(baseBody, badPrefs, fullLim);
+    assert.equal(rectOut.n_pix, 256);
+    assert.equal(rectOut.n_pix_x, 512);
+    assert.equal(rectOut.n_pix_y, 16);
+    assert.equal(rectOut.width_rvir, 2);
+    assert.equal('fov_width' in rectOut, false);
+    assert.equal('hsml_fac' in rectOut, false);
+    assert.equal('smooth_fwhm_kpc' in rectOut, false);
+    assert.equal('depth_kpc' in rectOut, false);
+    assert.equal('inclination_deg' in rectOut, false);
+    assert.equal('azimuth_deg' in rectOut, false);
+    assert.equal('center_shift_kpc' in rectOut, false);
+    assert.equal('deposition' in rectOut, false);
+    assert.equal(rectOut.weight, 'mass');
     assert.equal(optionApplicability('column', 'invalid' as unknown as 'ortho').smooth, true);
 
     // Export, mismatch, requestedPixels, matchCanvasPixels, estimates, shouldUseJob.
-    const exp = buildExportBody(baseBody, { ...DEFAULT_MAPS2D_PREFS, rasterW: Number.POSITIVE_INFINITY, rasterH: 100 }, fullLim, 5, 5, 'viridis');
-    assert.equal('vmin' in exp, false);
+    const exp = buildExportBody({ ...baseBody, n_pix: Number.NaN }, { ...DEFAULT_MAPS2D_PREFS, rasterW: Number.POSITIVE_INFINITY, rasterH: 100 }, fullLim, -0, 5, 'viridis');
+    assert.equal(exp.n_pix, 256);
+    assert.equal(Object.is(exp.vmin, 0), true);
     assert.equal('raster_width' in exp, false);
+    const expDegenerate = buildExportBody(baseBody, DEFAULT_MAPS2D_PREFS, fullLim, 5, 5, 'viridis');
+    assert.equal('vmin' in expDegenerate, false);
     assert.equal(pixelMismatchNote(256, Number.NaN, 256), 'Server returned unknown size');
     assert.deepEqual(requestedPixels({ ...baseBody, n_pix_x: Number.POSITIVE_INFINITY, n_pix_y: 128, n_pix: 256 }), [256, 256]);
     assert.equal(matchCanvasPixels(Number.NaN, -10, Number.POSITIVE_INFINITY, { minPix: 100, maxPix: 50, legacy: false, caps: { rectangular_pixels: true } }).nPixX, 50);
@@ -230,6 +239,8 @@ describe('2D maps controls: pure helpers', () => {
     assert.deepEqual(histogramCounts([0, 1], Number.NEGATIVE_INFINITY, 1, 4), [0, 0, 0, 0]);
     assert.deepEqual(histogramCounts([-1e308, 0, 1e308], -1e308, 1e308, 4), [1, 0, 1, 1]);
     assert.deepEqual(histogramCounts([0, 1e-323, 2e-323], 0, 2e-323, 4), [1, 0, 1, 1]);
+    assert.equal(histogramCounts([1, 2, 3], 0, 4, 1e9).length, 4096);
+    assert.equal(histogramCounts([1, 2, 3], 0, 4, 2 ** 32).length, 4096);
 
     // autoRangeBounds always yields finite strictly increasing bounds even for extreme constants.
     for (const vals of [[], [Number.NaN, null], [5, 5, 5], [1e20, 1e20], [Number.MAX_VALUE, Number.MAX_VALUE], [-Number.MAX_VALUE, -Number.MAX_VALUE]]) {
