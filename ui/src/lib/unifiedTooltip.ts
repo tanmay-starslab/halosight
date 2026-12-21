@@ -505,6 +505,72 @@ function findTooltipAnchor(target: EventTarget | null): Element | null {
   return null;
 }
 
+const ALLOWED_TIP_TAG_RE =
+  /^<(?:br|span class="cgs-(?:math|supsub)"|\/span|var class="cgs-var"|\/var|sub|\/sub|sup|\/sup)>$/;
+
+function sanitizeTooltipHtml(html: string): string {
+  return html.replace(/<[^>]*>|</g, (tok) =>
+    ALLOWED_TIP_TAG_RE.test(tok) ? tok : tok.replace(/</g, '&lt;').replace(/>/g, '&gt;'),
+  );
+}
+
+function setSafeTooltipSlot(slot: HTMLElement, text: string): void {
+  const rendered = tipLinesHtml(text);
+  if (!rendered.includes('<')) {
+    // Plain text: write via textContent with zero innerHTML parsing
+    slot.textContent = text;
+  } else {
+    slot.innerHTML = sanitizeTooltipHtml(rendered);
+  }
+}
+
+interface ValidRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
+type RectReadResult =
+  | { kind: 'valid'; rect: ValidRect }
+  | { kind: 'zero' }
+  | { kind: 'invalid' };
+
+function readElementRect(el: Element): RectReadResult {
+  if (typeof el.getBoundingClientRect !== 'function') return { kind: 'invalid' };
+  let r: DOMRect;
+  try {
+    r = el.getBoundingClientRect();
+  } catch {
+    return { kind: 'invalid' };
+  }
+  if (!r || typeof r !== 'object') return { kind: 'invalid' };
+  if (
+    !Number.isFinite(r.left) ||
+    !Number.isFinite(r.top) ||
+    !Number.isFinite(r.width) ||
+    !Number.isFinite(r.height) ||
+    r.width < 0 ||
+    r.height < 0
+  ) {
+    return { kind: 'invalid' };
+  }
+  if (r.width === 0 && r.height === 0) return { kind: 'zero' };
+  if (r.width === 0 || r.height === 0) return { kind: 'invalid' };
+  const right = Number.isFinite(r.right) ? r.right : r.left + r.width;
+  const bottom = Number.isFinite(r.bottom) ? r.bottom : r.top + r.height;
+  return {
+    kind: 'valid',
+    rect: { left: r.left, top: r.top, right, bottom, width: r.width, height: r.height },
+  };
+}
+
+function isClippingOverflow(value: string | undefined | null): boolean {
+  return value === 'auto' || value === 'scroll' || value === 'hidden' || value === 'clip';
+}
+
 export class UnifiedTooltipController {
   private el: HTMLDivElement | null = null;
   private headEl: HTMLElement | null = null;
@@ -516,6 +582,7 @@ export class UnifiedTooltipController {
   private static readonly HIDE_GRACE_MS = 150;
 
   private activeAnchor: Element | null = null;
+  private activePlacement: ParsedTooltipPayload['placement'] = 'auto';
   private describedAnchor: Element | null = null;
   private prevDescribedBy: string | null = null;
   private visible = false;
@@ -530,7 +597,7 @@ export class UnifiedTooltipController {
       .then(() => {
         this.tooltipCssLoaded = true;
         this.tooltipCssPromise = null;
-        if (this.visible && this.activeAnchor && this.activeAnchor.isConnected) {
+        if (this.installed && this.visible && this.activeAnchor && this.activeAnchor.isConnected) {
           this.renderForAnchor(this.activeAnchor);
         }
       })
@@ -554,10 +621,14 @@ export class UnifiedTooltipController {
   private onFocusInBound: (e: Event) => void;
   private onFocusOutBound: (e: Event) => void;
   private onKeyDownBound: (e: Event) => void;
-  private onScrollBound: () => void;
+  private onScrollBound: (e: Event) => void;
+  private onResizeBound: () => void;
+  private onFullscreenChangeBound: () => void;
   private onBlurBound: () => void;
   private onMessageBound: (e: Event) => void;
-  private installedDoc: object | null = null;
+  private installedDoc: Document | null = null;
+  private installedDocEl: Element | null = null;
+  private installedWin: Window | null = null;
   private verifiedParentOrigin: string | null = null;
 
   constructor() {
@@ -579,7 +650,9 @@ export class UnifiedTooltipController {
     this.onKeyDownBound = (e) => {
       if ((e as KeyboardEvent).key === 'Escape') this.hide();
     };
-    this.onScrollBound = () => this.hide();
+    this.onScrollBound = (e) => this.handleScroll(e);
+    this.onResizeBound = () => this.handleResize();
+    this.onFullscreenChangeBound = () => this.hide();
     this.onBlurBound = () => this.hide();
     this.onMessageBound = (e) => {
       const msgEv = e as MessageEvent;
@@ -701,11 +774,17 @@ export class UnifiedTooltipController {
       existingController.dispose();
     }
 
+    const doc = document;
+    const docEl = doc.documentElement ?? null;
+    const win = typeof window !== 'undefined' ? window : null;
+
     this.installed = true;
-    this.installedDoc = document;
-    activeControllerByDoc.set(document, this);
-    if (document.documentElement && typeof document.documentElement.setAttribute === 'function') {
-      document.documentElement.setAttribute('data-cgs-unified-tooltip', '1');
+    this.installedDoc = doc;
+    this.installedDocEl = docEl;
+    this.installedWin = win;
+    activeControllerByDoc.set(doc, this);
+    if (docEl && typeof docEl.setAttribute === 'function') {
+      docEl.setAttribute('data-cgs-unified-tooltip', '1');
     }
 
     // Deduplicate any stale tooltip surfaces so strictly ONE unified tooltip exists in DOM
@@ -833,44 +912,6 @@ export class UnifiedTooltipController {
             }
           } else if (
             rec.type === 'attributes' &&
-            (rec.attributeName === 'disabled' ||
-              rec.attributeName === 'hidden' ||
-              rec.attributeName === 'data-tip-ignore') &&
-            isElementLike(rec.target)
-          ) {
-            const affectsActive =
-              this.activeAnchor !== null &&
-              (this.activeAnchor === rec.target ||
-                (typeof rec.target.contains === 'function' && rec.target.contains(this.activeAnchor)));
-            if (affectsActive && this.activeAnchor) {
-              const target = rec.target as Element & { disabled?: boolean; hidden?: boolean };
-              const anchor = this.activeAnchor as Element & { disabled?: boolean; hidden?: boolean };
-              if (
-                rec.attributeName === 'data-tip-ignore' &&
-                (target.hasAttribute('data-tip-ignore') || anchor.hasAttribute('data-tip-ignore'))
-              ) {
-                this.hide();
-              } else if (
-                rec.attributeName === 'hidden' &&
-                (target.hasAttribute('hidden') ||
-                  target.hidden === true ||
-                  anchor.hasAttribute('hidden') ||
-                  anchor.hidden === true)
-              ) {
-                this.hide();
-              } else if (
-                rec.attributeName === 'disabled' &&
-                (rec.target === this.activeAnchor || rec.target.tagName.toUpperCase() === 'FIELDSET') &&
-                (target.hasAttribute('disabled') ||
-                  target.disabled === true ||
-                  anchor.hasAttribute('disabled') ||
-                  anchor.disabled === true)
-              ) {
-                this.hide();
-              }
-            }
-          } else if (
-            rec.type === 'attributes' &&
             (rec.attributeName === 'data-tooltip' ||
               rec.attributeName === 'data-tip' ||
               rec.attributeName === 'data-tip-title' ||
@@ -918,23 +959,23 @@ export class UnifiedTooltipController {
       });
     }
 
-    document.addEventListener('pointerenter', this.onPointerEnterBound, true);
-    document.addEventListener('pointerover', this.onPointerOverBound, true);
-    document.addEventListener('pointerout', this.onPointerOutBound, true);
-    document.addEventListener('pointerdown', this.onPointerDownBound, true);
-    document.addEventListener('click', this.onClickBound, true);
-    document.addEventListener('focusin', this.onFocusInBound, true);
-    document.addEventListener('focusout', this.onFocusOutBound, true);
-    document.addEventListener('keydown', this.onKeyDownBound, true);
-    document.addEventListener('fullscreenchange', this.onScrollBound);
-    if (document.documentElement && typeof document.documentElement.addEventListener === 'function') {
-      document.documentElement.addEventListener('pointerleave', this.onDocPointerLeaveBound);
+    doc.addEventListener('pointerenter', this.onPointerEnterBound, true);
+    doc.addEventListener('pointerover', this.onPointerOverBound, true);
+    doc.addEventListener('pointerout', this.onPointerOutBound, true);
+    doc.addEventListener('pointerdown', this.onPointerDownBound, true);
+    doc.addEventListener('click', this.onClickBound, true);
+    doc.addEventListener('focusin', this.onFocusInBound, true);
+    doc.addEventListener('focusout', this.onFocusOutBound, true);
+    doc.addEventListener('keydown', this.onKeyDownBound, true);
+    doc.addEventListener('fullscreenchange', this.onFullscreenChangeBound);
+    if (docEl && typeof docEl.addEventListener === 'function') {
+      docEl.addEventListener('pointerleave', this.onDocPointerLeaveBound);
     }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('scroll', this.onScrollBound, true);
-      window.addEventListener('resize', this.onScrollBound);
-      window.addEventListener('blur', this.onBlurBound);
-      window.addEventListener('message', this.onMessageBound);
+    if (win) {
+      win.addEventListener('scroll', this.onScrollBound, true);
+      win.addEventListener('resize', this.onResizeBound);
+      win.addEventListener('blur', this.onBlurBound);
+      win.addEventListener('message', this.onMessageBound);
     }
 
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
@@ -1145,109 +1186,131 @@ export class UnifiedTooltipController {
     this.hide();
   }
 
-  private scheduleShow(anchor: Element, delayMs: number): void {
-    this.ensureTooltipCss();
-    this.clearTimer();
-    this.unlinkDescribedBy();
-    this.activeAnchor = anchor;
-
-    if (this.visible || delayMs <= 0) {
-      this.renderForAnchor(anchor);
+  private handleScroll(e?: Event): void {
+    if (!this.visible || !this.activeAnchor) {
+      if (this.activeAnchor && !this.activeAnchor.isConnected) {
+        this.hide();
+      }
       return;
     }
-
-    this.showTimer = setTimeout(() => {
-      this.showTimer = null;
-      if (this.activeAnchor !== anchor || !anchor.isConnected) return;
-      if (!settingsStore.get().tooltipsEnabled) {
-        this.hide();
+    if (!this.activeAnchor.isConnected) {
+      this.hide();
+      return;
+    }
+    const target = e?.target;
+    const doc = this.installedDoc ?? (typeof document !== 'undefined' ? document : null);
+    const isScrollContainer =
+      isElementLike(target) &&
+      target !== doc?.documentElement &&
+      target !== doc?.body;
+    if (isScrollContainer) {
+      if (typeof target.contains === 'function' && !target.contains(this.activeAnchor)) {
         return;
       }
-      this.renderForAnchor(anchor);
-    }, Math.max(0, delayMs));
+      const cRes = readElementRect(target);
+      if (cRes.kind === 'valid') {
+        const aRect = this.resolveAnchorRect(this.activeAnchor);
+        if (!aRect) {
+          this.hide();
+          return;
+        }
+        const win = this.installedWin ?? (typeof window !== 'undefined' ? window : null);
+        const style =
+          win && typeof win.getComputedStyle === 'function'
+            ? win.getComputedStyle(target)
+            : null;
+        const clipsX = isClippingOverflow(style?.overflowX);
+        const clipsY = isClippingOverflow(style?.overflowY);
+        if (
+          (clipsY && (aRect.bottom <= cRes.rect.top || aRect.top >= cRes.rect.bottom)) ||
+          (clipsX && (aRect.right <= cRes.rect.left || aRect.left >= cRes.rect.right))
+        ) {
+          this.hide();
+          return;
+        }
+      }
+    }
+    this.positionTooltip(this.activeAnchor, this.activePlacement, { hideIfOffscreen: true });
   }
 
-  private renderForAnchor(anchor: Element): void {
-    this.ensureTooltipCss();
-    if (!this.el || !this.headEl || !this.titleEl || !this.shortcutEl || !this.bodyEl || !this.physicsEl) {
+  private handleResize(): void {
+    if (!this.visible || !this.activeAnchor) {
+      if (this.activeAnchor && !this.activeAnchor.isConnected) {
+        this.hide();
+      }
       return;
     }
-    const settings = settingsStore.get();
-    if (!settings.tooltipsEnabled) {
+    if (!this.activeAnchor.isConnected) {
       this.hide();
       return;
     }
+    this.positionTooltip(this.activeAnchor, this.activePlacement, { hideIfOffscreen: false });
+  }
 
-    const payload = parseTooltipPayload(anchor);
-    if (!payload || menuOpenElsewhere(anchor) || anchorPopupOpen(anchor)) {
+  private resolveAnchorRect(anchor: Element): ValidRect | null {
+    const primary = readElementRect(anchor);
+    if (primary.kind === 'valid') return primary.rect;
+    if (primary.kind === 'invalid') return null;
+    const fallback =
+      (typeof anchor.closest === 'function' ? anchor.closest('label') : null) ??
+      anchor.parentElement;
+    if (!fallback) return null;
+    const fbRes = readElementRect(fallback);
+    return fbRes.kind === 'valid' ? fbRes.rect : null;
+  }
+
+  private positionTooltip(
+    anchor: Element,
+    placement: ParsedTooltipPayload['placement'],
+    options?: { hideIfOffscreen?: boolean },
+  ): boolean {
+    if (!this.el || !anchor.isConnected) {
       this.hide();
-      return;
+      return false;
     }
 
-    const fsHost =
-      typeof document !== 'undefined'
-        ? ((document as { fullscreenElement?: Element | null }).fullscreenElement ?? document.body)
-        : null;
-    if (fsHost && this.el.parentElement !== fsHost && typeof fsHost.appendChild === 'function') {
-      fsHost.appendChild(this.el);
-    }
-
-    const { showShortcut, showPhysics, showTitle, showBody } = tooltipSlots(payload, settings);
-
-    if (!showTitle && !showBody && !showPhysics) {
+    const rect = this.resolveAnchorRect(anchor);
+    if (!rect) {
       this.hide();
-      return;
+      return false;
     }
 
-    this.titleEl.innerHTML = showTitle ? tipLinesHtml(payload.title) : '';
-    this.titleEl.hidden = !showTitle;
-
-    this.shortcutEl.textContent = formatShortcutLabel(payload.shortcut);
-    this.shortcutEl.hidden = !showShortcut;
-
-    this.headEl.hidden = !showTitle && !showShortcut;
-
-    this.bodyEl.innerHTML = showBody ? tipLinesHtml(payload.body) : '';
-    this.bodyEl.hidden = !showBody;
-
-    this.physicsEl.innerHTML = showPhysics ? tipLinesHtml(payload.physics) : '';
-    this.physicsEl.hidden = !showPhysics;
+    const win = this.installedWin ?? (typeof window !== 'undefined' ? window : null);
+    const doc = this.installedDoc ?? (typeof document !== 'undefined' ? document : null);
 
     // Account for CSS zoom on <html> (standalone portal pages scale by 1.12 at >= 1400 px)
     const rawZoom =
-      typeof window !== 'undefined' &&
-      typeof window.getComputedStyle === 'function' &&
-      typeof document !== 'undefined' &&
-      document.documentElement
-        ? parseFloat((window.getComputedStyle(document.documentElement) as { zoom?: string }).zoom || '1')
+      win && typeof win.getComputedStyle === 'function' && doc?.documentElement
+        ? parseFloat((win.getComputedStyle(doc.documentElement) as { zoom?: string }).zoom || '1')
         : 1;
     const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
 
-    // Measure off-frame before showing
+    const vw =
+      win && Number.isFinite(win.innerWidth) && win.innerWidth > 0 ? win.innerWidth : 1280;
+    const vh =
+      win && Number.isFinite(win.innerHeight) && win.innerHeight > 0 ? win.innerHeight : 720;
+
+    if (
+      options?.hideIfOffscreen &&
+      (rect.bottom <= 0 || rect.top >= vh || rect.right <= 0 || rect.left >= vw)
+    ) {
+      this.hide();
+      return false;
+    }
+
+    // Measure off-frame before showing/repositioning
     this.el.style.left = '-9999px';
     this.el.style.top = '-9999px';
     this.el.classList.add('is-measuring');
 
-    const tipW = (this.el.offsetWidth || 220) * zoom;
-    const tipH = (this.el.offsetHeight || 48) * zoom;
+    const rawW = Number(this.el.offsetWidth);
+    const rawH = Number(this.el.offsetHeight);
+    const tipW = (Number.isFinite(rawW) && rawW > 0 ? rawW : 220) * zoom;
+    const tipH = (Number.isFinite(rawH) && rawH > 0 ? rawH : 48) * zoom;
     this.el.classList.remove('is-measuring');
 
-    let rect = anchor.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) {
-      const fallback =
-        (typeof anchor.closest === 'function' ? anchor.closest('label') : null) ??
-        anchor.parentElement;
-      if (fallback && typeof fallback.getBoundingClientRect === 'function') {
-        rect = fallback.getBoundingClientRect();
-      }
-    }
-    if (rect.width === 0 && rect.height === 0) {
-      this.hide();
-      return;
-    }
-
-    const vw = typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight || 720 : 720;
+    const marginX = vw > VIEWPORT_MARGIN * 2 ? VIEWPORT_MARGIN : 0;
+    const marginY = vh > VIEWPORT_MARGIN * 2 ? VIEWPORT_MARGIN : 0;
 
     const place = (side: 'top' | 'bottom' | 'left' | 'right') => {
       if (side === 'bottom') {
@@ -1274,17 +1337,15 @@ export class UnifiedTooltipController {
       };
     };
 
-    const fitsVert = (top: number) =>
-      top >= VIEWPORT_MARGIN && top + tipH <= vh - VIEWPORT_MARGIN;
-    const fitsHoriz = (left: number) =>
-      left >= VIEWPORT_MARGIN && left + tipW <= vw - VIEWPORT_MARGIN;
+    const fitsVert = (top: number) => top >= marginY && top + tipH <= vh - marginY;
+    const fitsHoriz = (left: number) => left >= marginX && left + tipW <= vw - marginX;
 
     const order: Array<'top' | 'bottom' | 'left' | 'right'> =
-      payload.placement === 'top'
+      placement === 'top'
         ? ['top', 'bottom', 'right', 'left']
-        : payload.placement === 'right'
+        : placement === 'right'
           ? ['right', 'bottom', 'top', 'left']
-          : payload.placement === 'left'
+          : placement === 'left'
             ? ['left', 'bottom', 'top', 'right']
             : ['bottom', 'top', 'right', 'left'];
 
@@ -1304,18 +1365,125 @@ export class UnifiedTooltipController {
       }
     }
 
-    const maxLeft = Math.max(VIEWPORT_MARGIN, vw - tipW - VIEWPORT_MARGIN);
-    const maxTop = Math.max(VIEWPORT_MARGIN, vh - tipH - VIEWPORT_MARGIN);
-    let clampedLeft = Math.max(VIEWPORT_MARGIN, Math.min(maxLeft, Math.round(pos.left)));
+    const maxLeft = Math.max(marginX, vw - tipW - marginX);
+    const maxTop = Math.max(marginY, vh - tipH - marginY);
+    let clampedLeft = Math.max(marginX, Math.min(maxLeft, Math.round(pos.left)));
     if (chosenSide === 'right') {
       clampedLeft = Math.max(rect.right + 6, Math.min(maxLeft, Math.round(pos.left)));
       clampedLeft = Math.min(maxLeft, clampedLeft);
     }
-    const clampedTop = Math.max(VIEWPORT_MARGIN, Math.min(maxTop, Math.round(pos.top)));
+    const clampedTop = Math.max(marginY, Math.min(maxTop, Math.round(pos.top)));
+
+    const finalLeft = Math.round(clampedLeft / zoom);
+    const finalTop = Math.round(clampedTop / zoom);
+    if (!Number.isFinite(finalLeft) || !Number.isFinite(finalTop)) {
+      this.hide();
+      return false;
+    }
 
     this.el.setAttribute('data-placement', chosenSide);
-    this.el.style.left = `${Math.round(clampedLeft / zoom)}px`;
-    this.el.style.top = `${Math.round(clampedTop / zoom)}px`;
+    this.el.style.left = `${finalLeft}px`;
+    this.el.style.top = `${finalTop}px`;
+    return true;
+  }
+
+  private scheduleShow(anchor: Element, delayMs: number): void {
+    if (!this.installed || !anchor.isConnected) {
+      this.hide();
+      return;
+    }
+    this.ensureTooltipCss();
+    this.clearTimer();
+    this.unlinkDescribedBy();
+    this.activeAnchor = anchor;
+
+    const safeDelay = Number.isFinite(delayMs) ? Math.max(0, delayMs) : 0;
+    if (this.visible || safeDelay <= 0) {
+      this.renderForAnchor(anchor);
+      return;
+    }
+
+    this.showTimer = setTimeout(() => {
+      this.showTimer = null;
+      if (!this.installed || this.activeAnchor !== anchor || !anchor.isConnected) {
+        if (this.activeAnchor === anchor) this.hide();
+        return;
+      }
+      if (!settingsStore.get().tooltipsEnabled) {
+        this.hide();
+        return;
+      }
+      this.renderForAnchor(anchor);
+    }, safeDelay);
+  }
+
+  private renderForAnchor(anchor: Element): void {
+    if (!this.installed || !anchor.isConnected) {
+      this.hide();
+      return;
+    }
+    this.ensureTooltipCss();
+    if (!this.el || !this.headEl || !this.titleEl || !this.shortcutEl || !this.bodyEl || !this.physicsEl) {
+      return;
+    }
+    const settings = settingsStore.get();
+    if (!settings.tooltipsEnabled) {
+      this.hide();
+      return;
+    }
+
+    const payload = parseTooltipPayload(anchor);
+    if (!payload || menuOpenElsewhere(anchor) || anchorPopupOpen(anchor)) {
+      this.hide();
+      return;
+    }
+
+    const doc = this.installedDoc ?? (typeof document !== 'undefined' ? document : null);
+    const fsHost = doc
+      ? ((doc as { fullscreenElement?: Element | null }).fullscreenElement ?? doc.body)
+      : null;
+    if (fsHost && this.el.parentElement !== fsHost && typeof fsHost.appendChild === 'function') {
+      fsHost.appendChild(this.el);
+    }
+
+    const { showShortcut, showPhysics, showTitle, showBody } = tooltipSlots(payload, settings);
+
+    if (!showTitle && !showBody && !showPhysics) {
+      this.hide();
+      return;
+    }
+
+    if (showTitle) {
+      setSafeTooltipSlot(this.titleEl, payload.title);
+    } else {
+      this.titleEl.textContent = '';
+    }
+    this.titleEl.hidden = !showTitle;
+
+    this.shortcutEl.textContent = formatShortcutLabel(payload.shortcut);
+    this.shortcutEl.hidden = !showShortcut;
+
+    this.headEl.hidden = !showTitle && !showShortcut;
+
+    if (showBody) {
+      setSafeTooltipSlot(this.bodyEl, payload.body);
+    } else {
+      this.bodyEl.textContent = '';
+    }
+    this.bodyEl.hidden = !showBody;
+
+    if (showPhysics) {
+      setSafeTooltipSlot(this.physicsEl, payload.physics);
+    } else {
+      this.physicsEl.textContent = '';
+    }
+    this.physicsEl.hidden = !showPhysics;
+
+    this.activePlacement = payload.placement;
+    if (!this.positionTooltip(anchor, payload.placement, { hideIfOffscreen: false })) {
+      return;
+    }
+
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.add('visible');
     this.visible = true;
@@ -1327,12 +1495,14 @@ export class UnifiedTooltipController {
     this.clearTimer();
     this.unlinkDescribedBy();
     this.activeAnchor = null;
-    if (!this.el) return;
-    if (this.visible) {
-      this.el.classList.remove('visible');
-      this.el.setAttribute('aria-hidden', 'true');
+    this.activePlacement = 'auto';
+    if (!this.el) {
       this.visible = false;
+      return;
     }
+    this.el.classList.remove('visible');
+    this.el.setAttribute('aria-hidden', 'true');
+    this.visible = false;
   }
 
   dispose(): void {
@@ -1341,43 +1511,47 @@ export class UnifiedTooltipController {
     this.observer = null;
     this.unsubSettings?.();
     this.unsubSettings = null;
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('pointerenter', this.onPointerEnterBound, true);
-      document.removeEventListener('pointerover', this.onPointerOverBound, true);
-      document.removeEventListener('pointerout', this.onPointerOutBound, true);
-      document.removeEventListener('pointerdown', this.onPointerDownBound, true);
-      document.removeEventListener('click', this.onClickBound, true);
-      document.removeEventListener('focusin', this.onFocusInBound, true);
-      document.removeEventListener('focusout', this.onFocusOutBound, true);
-      document.removeEventListener('keydown', this.onKeyDownBound, true);
-      document.removeEventListener('fullscreenchange', this.onScrollBound);
-      if (
-        document.documentElement &&
-        typeof document.documentElement.removeEventListener === 'function'
-      ) {
-        document.documentElement.removeEventListener('pointerleave', this.onDocPointerLeaveBound);
-      }
+    const doc = this.installedDoc;
+    const docEl = this.installedDocEl;
+    const win = this.installedWin;
+    if (doc) {
+      doc.removeEventListener('pointerenter', this.onPointerEnterBound, true);
+      doc.removeEventListener('pointerover', this.onPointerOverBound, true);
+      doc.removeEventListener('pointerout', this.onPointerOutBound, true);
+      doc.removeEventListener('pointerdown', this.onPointerDownBound, true);
+      doc.removeEventListener('click', this.onClickBound, true);
+      doc.removeEventListener('focusin', this.onFocusInBound, true);
+      doc.removeEventListener('focusout', this.onFocusOutBound, true);
+      doc.removeEventListener('keydown', this.onKeyDownBound, true);
+      doc.removeEventListener('fullscreenchange', this.onFullscreenChangeBound);
     }
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('scroll', this.onScrollBound, true);
-      window.removeEventListener('resize', this.onScrollBound);
-      window.removeEventListener('blur', this.onBlurBound);
-      window.removeEventListener('message', this.onMessageBound);
+    if (docEl && typeof docEl.removeEventListener === 'function') {
+      docEl.removeEventListener('pointerleave', this.onDocPointerLeaveBound);
+    }
+    if (win) {
+      win.removeEventListener('scroll', this.onScrollBound, true);
+      win.removeEventListener('resize', this.onResizeBound);
+      win.removeEventListener('blur', this.onBlurBound);
+      win.removeEventListener('message', this.onMessageBound);
     }
     this.el?.remove();
     this.el = null;
-    if (this.installedDoc && activeControllerByDoc.get(this.installedDoc) === this) {
-      activeControllerByDoc.delete(this.installedDoc);
-      if (
-        typeof document !== 'undefined' &&
-        document.documentElement &&
-        typeof document.documentElement.removeAttribute === 'function'
-      ) {
-        document.documentElement.removeAttribute('data-cgs-unified-tooltip');
+    this.headEl = null;
+    this.titleEl = null;
+    this.shortcutEl = null;
+    this.bodyEl = null;
+    this.physicsEl = null;
+    if (doc && activeControllerByDoc.get(doc) === this) {
+      activeControllerByDoc.delete(doc);
+      if (docEl && typeof docEl.removeAttribute === 'function') {
+        docEl.removeAttribute('data-cgs-unified-tooltip');
       }
     }
     this.installedDoc = null;
+    this.installedDocEl = null;
+    this.installedWin = null;
     this.verifiedParentOrigin = null;
+    this.lastPointerDownAt = 0;
     this.installed = false;
   }
 }
