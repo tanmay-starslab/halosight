@@ -334,28 +334,42 @@ pub struct LiveWsQuery {
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = a.len() ^ b.len();
     for (i, &yb) in b.iter().enumerate() {
-        let xa = if i < a.len() { a[i] } else { 0 };
+        let xa = a.get(i).copied().unwrap_or(0);
         diff |= usize::from(xa ^ yb);
     }
     std::hint::black_box(diff) == 0
 }
 
-/// Check whether any `Cookie` header carries a `cgs_token=<val>` matching `expected`.
-pub(crate) fn has_matching_cgs_token_cookie(headers: &HeaderMap, expected: &str) -> bool {
-    for cookie_hdr in headers.get_all(header::COOKIE) {
-        let Ok(raw) = cookie_hdr.to_str() else {
-            continue;
-        };
-        for pair in raw.split(';') {
-            if let Some(val) = pair.trim().strip_prefix("cgs_token=") {
-                let val = val.trim();
-                if !val.is_empty() && constant_time_eq(val.as_bytes(), expected.as_bytes()) {
-                    return true;
-                }
+/// Iterate over non-empty `cgs_token` cookie values across all `Cookie` headers.
+///
+/// Enforces exact RFC 6265 cookie-name matching (`cgs_token`, case-sensitive, no whitespace
+/// before `=`) and skips malformed/valueless pairs and non-UTF-8 headers while preserving `=`
+/// inside cookie values (e.g. base64 tokens).
+pub(crate) fn cgs_token_cookie_values(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|hdr| hdr.to_str().ok())
+        .flat_map(|raw| raw.split(';'))
+        .filter_map(|pair| {
+            let (name, val) = pair.trim().split_once('=')?;
+            if name != "cgs_token" {
+                return None;
             }
-        }
+            let val = val.trim();
+            (!val.is_empty()).then_some(val)
+        })
+}
+
+/// Check whether any `Cookie` header carries a `cgs_token=<val>` matching `expected`
+/// without short-circuiting across multiple `cgs_token` cookies.
+pub(crate) fn has_matching_cgs_token_cookie(headers: &HeaderMap, expected: &str) -> bool {
+    let expected_bytes = expected.as_bytes();
+    let mut matched = false;
+    for val in cgs_token_cookie_values(headers) {
+        matched |= constant_time_eq(val.as_bytes(), expected_bytes);
     }
-    false
+    matched
 }
 
 /// Verify optional `CGS_LIVE_TOKEN` authentication via `?token=...`,
@@ -380,14 +394,13 @@ pub fn verify_live_token(
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
     {
-        let trimmed = auth_val.trim();
-        let bearer = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-            .map(str::trim);
-        if let Some(tok) = bearer {
-            if constant_time_eq(tok.as_bytes(), expected.as_bytes()) {
-                return true;
+        if let Some((scheme, rest)) = auth_val.trim().split_once(|c: char| c.is_ascii_whitespace())
+        {
+            if scheme.eq_ignore_ascii_case("bearer") {
+                let tok = rest.trim();
+                if !tok.is_empty() && constant_time_eq(tok.as_bytes(), expected.as_bytes()) {
+                    return true;
+                }
             }
         }
     }
@@ -400,14 +413,36 @@ pub fn verify_live_token(
 /// Enforces optional `CGS_LIVE_TOKEN` authentication BEFORE WebSocket upgrade so
 /// unauthorized HTTP/WS probes receive `401 Unauthorized` immediately.
 pub async fn ws_live_handler(
-    Query(query): Query<LiveWsQuery>,
+    query: Result<Query<LiveWsQuery>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
     State(state): State<AppState>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let expected = state.live_rpc.active_token();
+    let expected_trimmed = expected.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let Ok(Query(query)) = query else {
+        let mut resp = if expected_trimmed.is_some() {
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "Unauthorized: invalid authentication query parameters"
+                })),
+            )
+                .into_response()
+        } else {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "Invalid query parameters"
+                })),
+            )
+                .into_response()
+        };
+        crate::set_sensitive_auth_headers(resp.headers_mut());
+        return resp;
+    };
     let live_matches_auth = match (
-        expected.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        expected_trimmed,
         state
             .auth_token
             .as_deref()
@@ -422,13 +457,15 @@ pub async fn ws_live_handler(
     let live_authed = verify_live_token(expected.as_deref(), query.token.as_deref(), &headers)
         || (live_matches_auth && state.verify_embed_session_cookie(&headers));
     if !live_authed {
-        return (
+        let mut resp = (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
                 "error": "Unauthorized: CGS_LIVE_TOKEN is enabled. Provide ?token=..., Authorization: Bearer <token>, or a cgs_token cookie."
             })),
         )
             .into_response();
+        crate::set_sensitive_auth_headers(resp.headers_mut());
+        return resp;
     }
 
     let Some(client_guard) = state.live_rpc.try_acquire_client_guard() else {

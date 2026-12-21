@@ -12524,5 +12524,404 @@ EOF
         let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 
+    #[test]
+    fn auth_cookie_parsing_handles_multiple_headers_whitespace_empty_and_malformed_pairs() {
+        // Basic, surrounding whitespace, empty segments, malformed valueless pairs, duplicate cookies, and `=` inside value.
+        let mut h = axum::http::HeaderMap::new();
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static("flag; =noval; ; theme=dark; cgs_token= ; cgs_token=bad"),
+        );
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_bytes(b"\xff\xfeinvalid").unwrap(),
+        );
+        h.append(
+            header::COOKIE,
+            HeaderValue::from_static("  CGS_TOKEN=wrong; my_cgs_token=wrong; cgs_token_x=wrong; cgs_token =wrong; cgs_token=  tok=with==eq  ; lang=en "),
+        );
+
+        let vals: Vec<&str> = live_rpc::cgs_token_cookie_values(&h).collect();
+        assert_eq!(vals, vec!["bad", "tok=with==eq"]);
+        assert!(live_rpc::has_matching_cgs_token_cookie(&h, "tok=with==eq"));
+        assert!(!live_rpc::has_matching_cgs_token_cookie(&h, "wrong"));
+        assert!(!live_rpc::has_matching_cgs_token_cookie(&h, "tok=with"));
+
+        // Quoted value must not match unquoted secret.
+        let mut quoted = axum::http::HeaderMap::new();
+        quoted.insert(header::COOKIE, HeaderValue::from_static("cgs_token=\"secret\""));
+        assert!(!live_rpc::has_matching_cgs_token_cookie(&quoted, "secret"));
+
+        // Empty/whitespace-only cgs_token and bare cgs_token must be ignored.
+        let mut empty = axum::http::HeaderMap::new();
+        empty.insert(header::COOKIE, HeaderValue::from_static("cgs_token; cgs_token=; cgs_token=   "));
+        assert_eq!(live_rpc::cgs_token_cookie_values(&empty).count(), 0);
+
+        // Embed session cookie verification shares the same parser and rejects expired/mismatched cookies.
+        let tmp = crate::test_temp::TestTempDir::new("cgs_r5_embed_cookie_parse");
+        let state = AppState::new("ui/dist", tmp.path()).with_auth_token("root-secret");
+        {
+            let mut guard = state.embed_sessions.lock().unwrap();
+            guard.insert(
+                "cgs_embed_active_tok".to_string(),
+                Instant::now() + Duration::from_secs(60),
+            );
+            guard.insert(
+                "cgs_embed_stale_tok".to_string(),
+                Instant::now() - Duration::from_secs(1),
+            );
+        }
+        let mut embed_h = axum::http::HeaderMap::new();
+        embed_h.append(
+            header::COOKIE,
+            HeaderValue::from_static("cgs_token=cgs_embed_stale_tok; cgs_token=not-real"),
+        );
+        assert!(!state.verify_embed_session_cookie(&embed_h));
+        embed_h.append(
+            header::COOKIE,
+            HeaderValue::from_static("a=1; cgs_token=cgs_embed_active_tok"),
+        );
+        assert!(state.verify_embed_session_cookie(&embed_h));
+    }
+
+    #[test]
+    fn auth_bearer_scheme_and_constant_time_eq_hygiene() {
+        assert!(live_rpc::constant_time_eq(b"", b""));
+        assert!(live_rpc::constant_time_eq(b"tok-1234", b"tok-1234"));
+        assert!(!live_rpc::constant_time_eq(b"tok-1235", b"tok-1234"));
+        assert!(!live_rpc::constant_time_eq(b"tok-123", b"tok-1234"));
+        assert!(!live_rpc::constant_time_eq(b"tok-12345", b"tok-1234"));
+        assert!(!live_rpc::constant_time_eq(b"", b"tok-1234"));
+        assert!(!live_rpc::constant_time_eq(b"tok-1234", b""));
+        let long_a = vec![b'a'; 1024];
+        let mut long_b = long_a.clone();
+        long_b[1023] = b'b';
+        assert!(!live_rpc::constant_time_eq(&long_a, &long_b));
+
+        // RFC 9110 case-insensitive Bearer scheme with SP/HTAB and strict rejection of malformed schemes.
+        for ok_header in [
+            "Bearer s3cret",
+            "bearer s3cret",
+            "BEARER s3cret",
+            "BeArEr\t  s3cret  ",
+        ] {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(header::AUTHORIZATION, HeaderValue::from_static(ok_header));
+            assert!(
+                live_rpc::verify_live_token(Some("s3cret"), None, &h),
+                "expected valid Bearer header: {ok_header:?}"
+            );
+        }
+        for bad_header in [
+            "Bearer",
+            "Bearer   ",
+            "Bearer_x s3cret",
+            "Basic s3cret",
+            "Token s3cret",
+            "Bearer s3creT",
+            "Bearer s3cret extra",
+        ] {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(header::AUTHORIZATION, HeaderValue::from_static(bad_header));
+            assert!(
+                !live_rpc::verify_live_token(Some("s3cret"), None, &h),
+                "expected rejected Authorization header: {bad_header:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_tokens_never_echoed_in_errors_and_sensitive_headers_set() {
+        let tmp = crate::test_temp::TestTempDir::new("cgs_r5_auth_no_echo");
+        let ui_dir = tmp.path().join("ui");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<!doctype html><html></html>").unwrap();
+        let state = AppState::new(&ui_dir, tmp.path()).with_auth_token("real-root-token-xyz");
+        let app = build_router(state);
+
+        let sentinel = "SENTINEL_SECRET_987654";
+        let checks = [
+            Request::builder()
+                .uri(format!("/?token={sentinel}"))
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri(format!("/api/health?token={sentinel}"))
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri("/api/health")
+                .header(header::AUTHORIZATION, format!("Bearer {sentinel}"))
+                .body(Body::empty())
+                .unwrap(),
+            Request::builder()
+                .uri("/api/health")
+                .header(header::COOKIE, format!("cgs_token={sentinel}"))
+                .body(Body::empty())
+                .unwrap(),
+        ];
+
+        for req in checks {
+            let uri = req.uri().to_string();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "missing Cache-Control: no-store on {uri}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer"),
+                "missing Referrer-Policy: no-referrer on {uri}"
+            );
+            assert!(resp.headers().get(header::SET_COOKIE).is_none(), "{uri}");
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(
+                !text.contains(sentinel) && !text.contains("real-root-token-xyz"),
+                "error response leaked token on {uri}: {text}"
+            );
+        }
+
+        // Redirect strips both `token` and mixed-case `TOKEN` query params.
+        let handoff = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?token=real-root-token-xyz&TOKEN=leakme&workspace=spectra")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/?workspace=spectra")
+        );
+
+        // Cookie-unsafe auth token on GET /?token=... returns 400 with no-store/no-referrer and no token echo.
+        let unsafe_tok = "bad\"token\\xyz";
+        let unsafe_state = AppState::new(&ui_dir, tmp.path()).with_auth_token(unsafe_tok);
+        let unsafe_app = build_router(unsafe_state);
+        let bad_cookie_resp = unsafe_app
+            .oneshot(
+                Request::builder()
+                    .uri("/?token=bad%22token%5Cxyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_cookie_resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            bad_cookie_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            bad_cookie_resp
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let body = axum::body::to_bytes(bad_cookie_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(!text.contains(unsafe_tok) && !text.contains("bad%22token"));
+    }
+
+    #[test]
+    fn auth_cookie_attributes_reject_rfc6265_delimiters_and_contradictory_proxy_headers() {
+        for bad in [
+            "",
+            "has space",
+            "has;semi",
+            "has,comma",
+            "has\"quote",
+            "has\\slash",
+            "has\x01ctrl",
+            "has\x7fdel",
+            "nonascii-\u{00e9}",
+        ] {
+            assert!(
+                build_cgs_token_cookie(bad, true, true, Some(60)).is_none(),
+                "expected cookie rejection for {bad:?}"
+            );
+        }
+
+        let sc_https_embed = build_cgs_token_cookie("cgs_embed_abc123", true, true, Some(3600))
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            sc_https_embed,
+            "cgs_token=cgs_embed_abc123; Path=/; Max-Age=3600; HttpOnly; SameSite=None; Secure"
+        );
+
+        // Trusted peer sending X-Forwarded-Proto: http alongside Forwarded: proto=https must fail closed.
+        let trusted = parse_trusted_proxies_env("10.0.0.0/8");
+        let peer = Some(std::net::IpAddr::from([10, 0, 0, 2]));
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-forwarded-proto", HeaderValue::from_static("http"));
+        h.insert(header::FORWARDED, HeaderValue::from_static("proto=https"));
+        assert!(!is_request_https(&h, Some("http"), peer, &trusted));
+    }
+
+    #[tokio::test]
+    async fn auth_embed_ticket_rejects_expired_malformed_and_bad_query_without_leaks() {
+        let tmp = crate::test_temp::TestTempDir::new("cgs_r5_embed_reject");
+        let state = AppState::new("ui/dist", tmp.path()).with_auth_token("embed-root-tok");
+        let expired_ticket = "deadbeef".repeat(8);
+        {
+            let mut guard = state.embed_auth_tickets.lock().unwrap();
+            guard.insert(expired_ticket.clone(), Instant::now() - Duration::from_secs(1));
+        }
+        let app = build_router(state.clone());
+
+        let cases = [
+            format!("/auth/embed?ticket={expired_ticket}"),
+            "/auth/embed".to_string(),
+            "/auth/embed?ticket=".to_string(),
+            "/auth/embed?ticket=%20%20%20".to_string(),
+            "/auth/embed?ticket=SHORT_SENTINEL_BAD".to_string(),
+            "/auth/embed?ticket=DUP_SENTINEL_A&ticket=DUP_SENTINEL_B".to_string(),
+            "/auth/embed?ticket=%ZZ_MALFORMED_SENTINEL".to_string(),
+        ];
+
+        for uri in cases {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{uri}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer"),
+                "{uri}"
+            );
+            assert!(resp.headers().get(header::SET_COOKIE).is_none(), "{uri}");
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("expected JSON error for {uri}: {e}"));
+            let err_msg = json["error"].as_str().unwrap_or("");
+            assert!(
+                !err_msg.contains("SENTINEL") && !err_msg.contains(&expired_ticket),
+                "embed error leaked ticket input on {uri}: {err_msg}"
+            );
+        }
+
+        // Expired ticket must have been evicted from pending map.
+        assert!(state.embed_auth_tickets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn auth_cors_origin_edge_cases_reject_null_wildcard_ports_and_double_slash() {
+        let parsed = parse_cors_origins_env(
+            "*, null, bare-host, https://ok.example.org/, https://bad.example.org//, https://ctrl\n.example.org, https://sp .example.org",
+        );
+        assert_eq!(parsed, vec!["https://ok.example.org"]);
+
+        let hostile_extra = vec!["null".to_string(), "*".to_string()];
+        for rejected in [
+            "null",
+            "*",
+            "http://localhost:0",
+            "http://localhost:08790",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:0080",
+            "http://[::1]:0",
+            "http://tauri.localhost//",
+            "http://127.0.0.1:8790//",
+            "http://127.0.0.1:8790\0",
+            "http://127.0.0.1:8790\r\n",
+            "http://127.0.0.1@evil.example",
+        ] {
+            assert!(
+                !is_cors_origin_allowed(rejected, &hostile_extra),
+                "expected CORS rejection for {rejected:?}"
+            );
+        }
+        assert!(is_cors_origin_allowed("http://tauri.localhost/", &[]));
+        assert!(is_cors_origin_allowed("http://localhost:5173", &[]));
+        assert!(is_cors_origin_allowed("https://ok.example.org", &parsed));
+    }
+
+    #[tokio::test]
+    async fn auth_ws_live_malformed_query_returns_json_without_echoing_token() {
+        let tmp = crate::test_temp::TestTempDir::new("cgs_r5_ws_live_bad_query");
+        let state = AppState::new("ui/dist", tmp.path()).with_live_token("ws-live-secret-tok");
+        let app = build_router(state);
+
+        for uri in [
+            "/ws/live?token=SENTINEL_1&token=SENTINEL_2",
+            "/ws/live?token=%ZZSENTINEL",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header(header::CONNECTION, "upgrade")
+                        .header(header::UPGRADE, "websocket")
+                        .header("sec-websocket-version", "13")
+                        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store"),
+                "{uri}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::REFERRER_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-referrer"),
+                "{uri}"
+            );
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&body)
+                .unwrap_or_else(|e| panic!("expected JSON error for {uri}: {e}"));
+            let err_msg = json["error"].as_str().unwrap_or("");
+            assert!(!err_msg.contains("SENTINEL") && !err_msg.contains("ws-live-secret-tok"));
+        }
+    }
+
 
 
