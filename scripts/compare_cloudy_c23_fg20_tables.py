@@ -9,37 +9,77 @@ Verdict "clean": on cells with old q > 0, <= 0.1 % of cells differ by more than 
 """
 import argparse
 import json
+import sys
 from pathlib import Path
 import numpy as np
 
 STEP = 12.0 / 255.0
 
 
+def _read_table(bin_path: Path, shape: object, ions: object) -> tuple[np.ndarray, list[str]]:
+    valid_dims = (
+        isinstance(shape, list)
+        and bool(shape)
+        and all(isinstance(s, int) and not isinstance(s, bool) and s >= 0 for s in shape)
+    )
+    if not valid_dims:
+        raise ValueError(f"Invalid table shape for {bin_path}: {shape!r}")
+    if not isinstance(ions, list) or not all(isinstance(nm, str) for nm in ions):
+        raise ValueError(f"Invalid ion list for {bin_path}: {ions!r}")
+    if shape[0] != len(ions):
+        raise ValueError(f"Shape/ion count mismatch for {bin_path}: shape[0]={shape[0]}, len(ions)={len(ions)}")
+    expected = int(np.prod(shape, dtype=np.int64))
+    raw = np.fromfile(bin_path, np.uint8)
+    if raw.size != expected:
+        raise ValueError(f"Binary size mismatch for {bin_path}: expected {expected} bytes, got {raw.size}")
+    return raw.reshape(shape), ions
+
+
 def load(d):
     d = Path(d)
-    meta = json.loads((d / "cloudy_ions_c23_fg20_meta.json").read_text())
-    a = np.fromfile(d / "cloudy_ions_16_c23_fg20.bin", np.uint8).reshape(meta["shape"])
-    b = np.fromfile(d / "cloudy_ions_extra_c23_fg20.bin", np.uint8).reshape(meta["extra"]["shape"])
-    return np.concatenate([a, b]), meta["ions"] + meta["extra"]["ions"]
+    if not d.is_dir():
+        raise NotADirectoryError(f"Table directory not found: {d}")
+    meta_path = d / "cloudy_ions_c23_fg20_meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if not isinstance(meta, dict) or not isinstance(meta.get("extra"), dict):
+        raise ValueError(f"Invalid metadata schema in {meta_path}")
+    a, names_a = _read_table(d / "cloudy_ions_16_c23_fg20.bin", meta["shape"], meta["ions"])
+    b, names_b = _read_table(d / "cloudy_ions_extra_c23_fg20.bin", meta["extra"]["shape"], meta["extra"]["ions"])
+    return np.concatenate([a, b]), names_a + names_b
 
 
-def main():
+def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("old")
     ap.add_argument("new")
     ap.add_argument("--json")
-    a = ap.parse_args()
-    (o, names), (n, names2) = load(a.old), load(a.new)
-    assert names == names2 and o.shape == n.shape
+    a = ap.parse_args(argv)
+    try:
+        (o, names), (n, names2) = load(a.old), load(a.new)
+        if names != names2 or o.shape != n.shape:
+            raise ValueError(f"Table mismatch: old=({o.shape}, {names}) vs new=({n.shape}, {names2})")
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     rows, clean = [], True
     for i, nm in enumerate(names):
         q0, q1 = o[i].astype(np.int16), n[i].astype(np.int16)
         live = q0 > 0
-        d = np.abs(q1 - q0)[live] * STEP
         fl = ~live
+        if live.any():
+            d = np.abs(q1 - q0)[live] * STEP
+            median = float(np.median(d))
+            p99 = float(np.percentile(d, 99))
+            max_d = float(d.max())
+            frac_gt_0p1 = float((d > 0.1).mean())
+        else:
+            median = 0.0
+            p99 = 0.0
+            max_d = 0.0
+            frac_gt_0p1 = 0.0
         r = dict(ion=nm, cells=int(q0.size), old_floor=int(fl.sum()), floor_now_live=int((fl & (q1 > 0)).sum()),
-                 live_cells=int(live.sum()), median=float(np.median(d)), p99=float(np.percentile(d, 99)),
-                 max=float(d.max()), frac_gt_0p1=float((d > 0.1).mean()), live_now_floor=int((live & (q1 == 0)).sum()))
+                 live_cells=int(live.sum()), median=median, p99=p99,
+                 max=max_d, frac_gt_0p1=frac_gt_0p1, live_now_floor=int((live & (q1 == 0)).sum()))
         r["clean"] = r["median"] == 0 and r["frac_gt_0p1"] <= 1e-3
         clean &= r["clean"]
         rows.append(r)
@@ -49,8 +89,9 @@ def main():
               f"{r['p99']:6.3f} {r['max']:6.3f} {r['frac_gt_0p1']:8.1e}{'' if r['clean'] else '  *'}")
     print("VERDICT:", "CLEAN" if clean else "NOT CLEAN")
     if a.json:
-        Path(a.json).write_text(json.dumps(dict(clean=clean, ions=rows), indent=1))
+        Path(a.json).write_text(json.dumps(dict(clean=clean, ions=rows), indent=1, allow_nan=False), encoding="utf-8")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

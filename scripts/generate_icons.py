@@ -41,11 +41,19 @@ SUPERSAMPLE = 2048
 
 
 def _hex_to_rgb01(hex_color: str) -> np.ndarray:
-    h = hex_color.lstrip("#")
-    return np.array([int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)], dtype=np.float32)
+    h = hex_color.removeprefix("#")
+    if len(h) != 6:
+        raise ValueError(f"Expected 6-digit hex color, got {hex_color!r}")
+    try:
+        vals = [int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4)]
+    except ValueError as exc:
+        raise ValueError(f"Invalid hex color {hex_color!r}") from exc
+    return np.array(vals, dtype=np.float32)
 
 
 def _smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    if not (math.isfinite(edge0) and math.isfinite(edge1)) or edge1 == edge0:
+        raise ValueError(f"Invalid smoothstep edges: edge0={edge0!r}, edge1={edge1!r}")
     t = np.clip((x - edge0) / (edge1 - edge0), 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 
@@ -61,6 +69,8 @@ def _rounded_square_sdf(x: np.ndarray, y: np.ndarray, half_size: float, radius: 
 
 def render_master_icon(size: int = SUPERSAMPLE) -> Image.Image:
     """Render the 2048x2048 supersampled RGBA master artwork."""
+    if size <= 0:
+        raise ValueError(f"Icon size must be positive, got {size}")
     # Normalized coordinate grid in [-1, 1]
     coords = np.linspace(-1.0, 1.0, size, dtype=np.float32)
     xx, yy = np.meshgrid(coords, coords)
@@ -249,6 +259,8 @@ def write_icns(master: Image.Image, out_path: Path) -> None:
 def verify_icns(path: Path) -> list[tuple[str, int]]:
     """Parse and validate Apple ICNS header and chunk table."""
     data = path.read_bytes()
+    if len(data) < 8:
+        raise ValueError(f"ICNS file too short ({len(data)} bytes); expected at least 8-byte header")
     magic, total_len = struct.unpack(">4sI", data[:8])
     if magic != b"icns":
         raise ValueError(f"Invalid ICNS magic: {magic!r}")
@@ -258,7 +270,15 @@ def verify_icns(path: Path) -> list[tuple[str, int]]:
     found: list[tuple[str, int]] = []
     offset = 8
     while offset < len(data):
+        if offset + 8 > len(data):
+            raise ValueError(f"Truncated ICNS chunk header at offset {offset}")
         ostype, chunk_len = struct.unpack(">4sI", data[offset : offset + 8])
+        if chunk_len < 8:
+            raise ValueError(f"Invalid ICNS chunk length {chunk_len} for {ostype!r} at offset {offset}")
+        if offset + chunk_len > len(data):
+            raise ValueError(
+                f"Truncated ICNS chunk {ostype!r}: ends at {offset + chunk_len}, actual={len(data)}"
+            )
         payload = data[offset + 8 : offset + chunk_len]
         if payload[:8] != b"\x89PNG\r\n\x1a\n":
             raise ValueError(f"ICNS chunk {ostype!r} is not a valid PNG")
@@ -292,7 +312,7 @@ def resolve_master_icon(source: Path | None, legacy_procedural: bool) -> Image.I
     return render_master_icon(SUPERSAMPLE)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         description="Generate HaloSight Tauri v2 native OS icons from existing HaloSight artwork."
     )
@@ -307,7 +327,7 @@ def main() -> None:
         action="store_true",
         help="Force legacy procedural artwork renderer instead of existing HaloSight artwork.",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     ICONS_DIR.mkdir(parents=True, exist_ok=True)
     master = resolve_master_icon(args.source, args.legacy_procedural)

@@ -92,7 +92,21 @@ def quadrilinear_interp_uniform(
     log_t: np.ndarray,
 ) -> np.ndarray:
     """Vectorized 4D quadrilinear interpolation over (z, nH, Z, T) grid."""
+    if grid.ndim != 4 or any(dim < 2 for dim in grid.shape):
+        raise ValueError(f"Expected 4D grid with all axis lengths >= 2, got shape {grid.shape}")
     nz, nnh, nmet, nt = grid.shape
+    z_grid = np.asarray(z_grid, dtype=np.float64)
+    if z_grid.ndim != 1 or z_grid.shape[0] != nz:
+        raise ValueError(f"z_grid must be 1D with length {nz}, got shape {z_grid.shape}")
+    if not np.all(np.isfinite(z_grid)) or not np.all(np.diff(z_grid) > 0):
+        raise ValueError("z_grid must be finite and strictly increasing")
+    for label, lo, hi in (
+        ("log_nH", nh_min, nh_max),
+        ("log_Z", z_min, z_max),
+        ("log_T", t_min, t_max),
+    ):
+        if not (math.isfinite(lo) and math.isfinite(hi) and hi > lo):
+            raise ValueError(f"Invalid {label} axis bounds: [{lo!r}, {hi!r}]")
     zc = np.clip(z_val, z_grid[0], z_grid[-1])
     iz0 = np.clip(np.searchsorted(z_grid, zc, side="right") - 1, 0, nz - 2)
     fz = np.clip((zc - z_grid[iz0]) / (z_grid[iz0 + 1] - z_grid[iz0]), 0.0, 1.0)
@@ -136,6 +150,8 @@ def benchmark_cloudy_lut_vs_hdf5(
 
     meta = json.loads(LUT_META.read_text())
     ions: list[str] = meta["ions"]
+    if not ions:
+        raise ValueError(f"LUT metadata contains no ions: {LUT_META}")
     lut_u8 = np.fromfile(LUT_BIN, dtype=np.uint8).reshape(meta["shape"])
     lut_logf = np.where(
         lut_u8 == 0,
@@ -151,6 +167,8 @@ def benchmark_cloudy_lut_vs_hdf5(
         a = 1.0 / (1.0 + float(hdr["Redshift"]))
         pt0 = f["PartType0"]
         n_total = pt0["Density"].shape[0]
+        if n_total == 0:
+            raise ValueError(f"Empty PartType0/Density dataset in {cutout_path}")
         stride = max(1, n_total // 20_000)
         sl = slice(0, n_total, stride)
 
@@ -280,6 +298,12 @@ def run_cgs_raycast(
     binary_path = cgs_bin or CGS_BIN
     if cutout_path is None:
         raise ValueError("tng50_cutout must be provided via --tng50-cutout or CGS_BENCH_TNG50_CUTOUT")
+    if origin.shape != (3,) or direction.shape != (3,):
+        raise ValueError("origin and direction must be 3-element vectors")
+    if not math.isfinite(length) or length <= 0.0:
+        raise ValueError(f"ray length must be finite and positive, got {length!r}")
+    if step_kpc is not None and (not math.isfinite(step_kpc) or step_kpc <= 0.0):
+        raise ValueError(f"step_kpc must be finite and positive, got {step_kpc!r}")
     cmd = [
         str(binary_path),
         "raycast",
@@ -293,7 +317,10 @@ def run_cgs_raycast(
         cmd.append(f"--step-kpc={step_kpc:.8f}")
 
     proc = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, check=True)
-    return json.loads(proc.stdout)
+    payload = json.loads(proc.stdout)
+    if not isinstance(payload, dict):
+        raise ValueError("Expected JSON object from cgs raycast")
+    return payload
 
 
 def benchmark_salsa_vs_fixed_and_thor(
@@ -319,7 +346,10 @@ def benchmark_salsa_vs_fixed_and_thor(
     start_kpc = np.asarray(geom["start_kpc"], dtype=np.float64)
     end_kpc = np.asarray(geom["end_kpc"], dtype=np.float64)
     n_los = np.asarray(geom["n_los"], dtype=np.float64)
-    n_los = n_los / np.linalg.norm(n_los)
+    n_los_norm = float(np.linalg.norm(n_los))
+    if not math.isfinite(n_los_norm) or n_los_norm == 0.0:
+        raise ValueError("THOR sightline n_los must be finite and non-zero")
+    n_los = n_los / n_los_norm
 
     # Match hdf5_mmap_bridge.py's median coordinate centering
     with h5py.File(cutout_path, "r") as f:
@@ -332,6 +362,8 @@ def benchmark_salsa_vs_fixed_and_thor(
     # Restrict ray to the cutout sphere (~ +/- 380 kpc around anchor) for apples-to-apples
     # raycast comparison inside the R400 cutout, and also run the full THOR length!
     full_length = float(np.linalg.norm(end_kpc - start_kpc))
+    if not math.isfinite(full_length) or full_length <= 0.0:
+        raise ValueError(f"THOR sightline length must be finite and positive, got {full_length!r}")
     origin_rel = start_kpc - center_median
 
     print(f"Snapshot:       {cutout_path.name} (TNG50-1 subhalo 488530)")
@@ -478,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
         ("--grid-ions-hdf5 / CGS_BENCH_GRID_IONS_HDF5", args.grid_ions_hdf5),
     ]
     for label, p in required:
-        if p is None or not p.exists():
+        if p is None or not p.is_file():
             print(f"ERROR: Missing required file ({label}): {p}", file=sys.stderr)
             return 1
     benchmark_cloudy_lut_vs_hdf5(
