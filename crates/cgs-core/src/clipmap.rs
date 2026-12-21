@@ -173,6 +173,47 @@ impl AdaptiveClipmapBrick {
         }
     }
 
+    /// Validate brick geometry and return `(hw, voxel_size_kpc, inv_dx, [min_x, min_y, min_z])`.
+    #[inline]
+    fn validate_brick_geometry(
+        center_kpc: [f64; 3],
+        half_size_kpc: f64,
+        resolution: usize,
+    ) -> Option<(f64, f64, f64, [f64; 3])> {
+        if resolution == 0
+            || !center_kpc.iter().all(|v| v.is_finite())
+            || !half_size_kpc.is_finite()
+            || half_size_kpc <= 0.0
+        {
+            return None;
+        }
+        let hw = half_size_kpc.max(MIN_HALF_SIZE_KPC);
+        let span_kpc = 2.0 * hw;
+        let voxel_size_kpc = span_kpc / (resolution as f64);
+        let inv_dx = 1.0 / voxel_size_kpc;
+        let min_x = center_kpc[0] - hw;
+        let min_y = center_kpc[1] - hw;
+        let min_z = center_kpc[2] - hw;
+        let max_x = center_kpc[0] + hw;
+        let max_y = center_kpc[1] + hw;
+        let max_z = center_kpc[2] + hw;
+        if !span_kpc.is_finite()
+            || !voxel_size_kpc.is_finite()
+            || voxel_size_kpc <= 0.0
+            || !inv_dx.is_finite()
+            || inv_dx <= 0.0
+            || !min_x.is_finite()
+            || !min_y.is_finite()
+            || !min_z.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+            || !max_z.is_finite()
+        {
+            return None;
+        }
+        Some((hw, voxel_size_kpc, inv_dx, [min_x, min_y, min_z]))
+    }
+
     pub fn build(
         snapshot: &GasSnapshot,
         index: Option<&SpatialIndex>,
@@ -193,10 +234,6 @@ impl AdaptiveClipmapBrick {
         if !half_size_kpc.is_finite() || half_size_kpc <= 0.0 {
             return Self::empty_brick(center_kpc, 0.0, n, 0.0, field, t0);
         }
-        let hw = half_size_kpc.max(MIN_HALF_SIZE_KPC);
-        let span_kpc = 2.0 * hw;
-        let voxel_size_kpc = span_kpc / (n as f64);
-        let inv_dx = 1.0 / voxel_size_kpc;
         let raw_z_red = redshift.unwrap_or(snapshot.meta.redshift);
         let z_red = if raw_z_red.is_finite() {
             raw_z_red.max(0.0)
@@ -204,27 +241,18 @@ impl AdaptiveClipmapBrick {
             0.0
         };
 
-        let min_x = center_kpc[0] - hw;
-        let min_y = center_kpc[1] - hw;
-        let min_z = center_kpc[2] - hw;
-        let max_x = center_kpc[0] + hw;
-        let max_y = center_kpc[1] + hw;
-        let max_z = center_kpc[2] + hw;
-        if !center_kpc.iter().all(|v| v.is_finite())
-            || !span_kpc.is_finite()
-            || !voxel_size_kpc.is_finite()
-            || voxel_size_kpc <= 0.0
-            || !inv_dx.is_finite()
-            || inv_dx <= 0.0
-            || !min_x.is_finite()
-            || !min_y.is_finite()
-            || !min_z.is_finite()
-            || !max_x.is_finite()
-            || !max_y.is_finite()
-            || !max_z.is_finite()
-        {
-            return Self::empty_brick(center_kpc, hw, n, 0.0, field, t0);
-        }
+        let Some((hw, voxel_size_kpc, inv_dx, [min_x, min_y, min_z])) =
+            Self::validate_brick_geometry(center_kpc, half_size_kpc, n)
+        else {
+            return Self::empty_brick(
+                center_kpc,
+                half_size_kpc.max(MIN_HALF_SIZE_KPC),
+                n,
+                0.0,
+                field,
+                t0,
+            );
+        };
 
         let n_snap = snapshot_cell_count(snapshot);
         if n_snap == 0 {
@@ -422,6 +450,7 @@ impl AdaptiveClipmapBrick {
         let (mut fine_cells, mut coarse_cells): (Vec<ActiveBrickCell>, Vec<ActiveBrickCell>) =
             if let Some(idx) = index.filter(|idx| {
                 idx.max_kernel_kpc.is_finite()
+                    && idx.max_kernel_kpc >= 0.0
                     && idx.center_kpc.iter().all(|v| v.is_finite())
             }) {
                 // classify_cell accepts a cell whose centre lies in the brick grown by its deposit
@@ -454,9 +483,20 @@ impl AdaptiveClipmapBrick {
                 let cull_r = (3.0_f64.sqrt() * (hw + max_rad + c_abs * f32::EPSILON as f64)
                     * (1.0 + 1e-5)
                     + voxel_size_kpc) as f32;
+                let shifts_ok = if periodic {
+                    query_center.iter().all(|&c| {
+                        (c as f32).is_finite()
+                            && ((c - period_kpc) as f32).is_finite()
+                            && ((c + period_kpc) as f32).is_finite()
+                    })
+                } else {
+                    query_center.iter().all(|&c| (c as f32).is_finite())
+                };
                 let query_ok = query_center.iter().all(|v| v.is_finite())
                     && cull_r.is_finite()
-                    && cull_r >= 0.0;
+                    && (cull_r * cull_r).is_finite()
+                    && cull_r >= 0.0
+                    && shifts_ok;
                 if query_ok {
                     let query = |shift: [f64; 3]| -> Vec<usize> {
                         let qx = (query_center[0] + shift[0]) as f32;
@@ -709,9 +749,12 @@ impl AdaptiveClipmapBrick {
         hysteresis: &ClipmapHysteresis,
         redshift: Option<f64>,
     ) -> bool {
-        if !new_center_kpc.iter().all(|v| v.is_finite())
-            || !new_half_size_kpc.is_finite()
-            || new_half_size_kpc <= 0.0
+        if Self::validate_brick_geometry(
+            new_center_kpc,
+            new_half_size_kpc,
+            self.resolution.clamp(16, 256),
+        )
+        .is_none()
         {
             return false;
         }
@@ -796,18 +839,20 @@ impl AdaptiveClipmapCascade {
         } else {
             1e-4
         };
-        let dist = if cam_dist_kpc.is_finite() {
-            cam_dist_kpc.max(1e-4)
-        } else if cam_dist_kpc.is_infinite() && cam_dist_kpc.is_sign_positive() {
+        let h2 = if cam_dist_kpc.is_infinite() && cam_dist_kpc.is_sign_positive() {
             max_h2
         } else {
-            1e-4
-        };
-        let h2_raw = 1.2 * dist * tan_half;
-        let h2 = if h2_raw.is_finite() {
-            h2_raw.clamp(1e-4, max_h2)
-        } else {
-            max_h2
+            let dist = if cam_dist_kpc.is_finite() {
+                cam_dist_kpc.max(1e-4)
+            } else {
+                1e-4
+            };
+            let h2_raw = 1.2 * dist * tan_half;
+            if h2_raw.is_finite() {
+                h2_raw.clamp(1e-4, max_h2)
+            } else {
+                max_h2
+            }
         };
         [h2, 0.25 * h2, 0.0625 * h2]
     }
@@ -859,6 +904,16 @@ impl AdaptiveClipmapCascade {
         }
         let halves =
             Self::compute_level_half_sizes(global_half_width_kpc, new_cam_dist_kpc, fov_deg);
+        if self.levels.iter().zip(halves).any(|(level, h)| {
+            AdaptiveClipmapBrick::validate_brick_geometry(
+                new_focus_kpc,
+                h,
+                level.resolution.clamp(16, 256),
+            )
+            .is_none()
+        }) {
+            return false;
+        }
         let hysteresis = self.hysteresis;
         let mut any = false;
         for (level, h) in self.levels.iter_mut().zip(halves) {
@@ -2296,6 +2351,8 @@ mod tests {
         assert!(!brick.update_if_needed(&snap, None, [f64::NAN, 0.0, 0.0], 25.0, &hyst, None));
         assert!(!brick.update_if_needed(&snap, None, [0.0; 3], 0.0, &hyst, None));
         assert!(!brick.update_if_needed(&snap, None, [0.0; 3], f64::INFINITY, &hyst, None));
+        assert!(!brick.update_if_needed(&snap, None, [0.0; 3], 1e308, &hyst, None));
+        assert!(!brick.update_if_needed(&snap, None, [-1e308, 0.0, 0.0], 1e308, &hyst, None));
         assert!(brick
             .values
             .iter()
@@ -2314,10 +2371,35 @@ mod tests {
             hyst,
             None,
         );
+        let cascade_before: Vec<Vec<f32>> =
+            cascade.levels.iter().map(|l| l.values.clone()).collect();
         assert!(!cascade.update_if_needed(&snap, None, [f64::NAN, 0.0, 0.0], 200.0, 60.0, 45.0, None));
         assert!(!cascade.update_if_needed(&snap, None, [0.0; 3], f64::INFINITY, 60.0, 45.0, None));
         assert!(!cascade.update_if_needed(&snap, None, [0.0; 3], 200.0, f64::NAN, 45.0, None));
         assert!(!cascade.update_if_needed(&snap, None, [0.0; 3], 200.0, 60.0, f64::NAN, None));
+        assert!(!cascade.update_if_needed(
+            &snap,
+            None,
+            [-1.7e308, 0.0, 0.0],
+            1e308,
+            1e308,
+            90.0,
+            None,
+        ));
+        for (lvl, prev) in cascade.levels.iter().zip(&cascade_before) {
+            assert!(lvl.voxel_size_kpc > 0.0);
+            assert!(lvl
+                .values
+                .iter()
+                .zip(prev)
+                .all(|(a, b)| a.to_bits() == b.to_bits()));
+        }
+
+        // Positive infinite cam_dist saturates h2 directly to max_h2 regardless of small FOV.
+        assert_eq!(
+            AdaptiveClipmapCascade::compute_level_half_sizes(400.0, f64::INFINITY, 1.0),
+            [100.0, 25.0, 6.25]
+        );
 
         // compute_level_half_sizes always returns ordered finite positive bounds.
         for (gw, dist, fov) in [
@@ -2421,5 +2503,17 @@ mod tests {
         );
         assert_eq!(with_bad_idx.active_cells_used, baseline.active_cells_used);
         assert_eq!(with_bad_idx.non_empty_voxels, baseline.non_empty_voxels);
+        bad_idx.max_kernel_kpc = -1.0;
+        let with_neg_idx = AdaptiveClipmapBrick::build(
+            &clean_snap,
+            Some(&bad_idx),
+            [0.0; 3],
+            25.0,
+            16,
+            VolumeField::NH,
+            None,
+        );
+        assert_eq!(with_neg_idx.active_cells_used, baseline.active_cells_used);
+        assert_eq!(with_neg_idx.non_empty_voxels, baseline.non_empty_voxels);
     }
 }

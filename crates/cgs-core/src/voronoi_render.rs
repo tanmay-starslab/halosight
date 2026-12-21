@@ -236,6 +236,25 @@ pub struct LocalVoronoiIndex {
 }
 
 impl LocalVoronoiIndex {
+    /// Compute active cell selection half-bound `h + ghost` with overflow saturation.
+    #[inline]
+    fn compute_select_bound(h: f64, region_max_hsml: f64) -> f64 {
+        let ghost_hsml = region_max_hsml * 2.5;
+        let ghost_ext = h * 0.35;
+        let ghost = if ghost_hsml.is_finite() {
+            ghost_hsml.max(ghost_ext)
+        } else if ghost_hsml.is_infinite() && ghost_hsml.is_sign_positive() {
+            f64::MAX
+        } else {
+            ghost_ext
+        };
+        if (h + ghost).is_finite() {
+            h + ghost
+        } else {
+            f64::MAX
+        }
+    }
+
     /// Build a camera-target-local Voronoi index from a [`GasSnapshot`].
     ///
     /// - If `half_extent_kpc` is `Some(h)`, selects active cells inside
@@ -341,18 +360,7 @@ impl LocalVoronoiIndex {
             if aborted.load(Ordering::Relaxed) || is_cancelled(cancel_token, seq) {
                 return None;
             }
-            let ghost_hsml = region_max_hsml * 2.5;
-            let ghost_ext = h * 0.35;
-            let ghost = if ghost_hsml.is_finite() {
-                ghost_hsml.max(ghost_ext)
-            } else {
-                ghost_ext
-            };
-            let select_bound = if (h + ghost).is_finite() {
-                h + ghost
-            } else {
-                f64::MAX
-            };
+            let select_bound = Self::compute_select_bound(h, region_max_hsml);
 
             // Pass 2: Select all cells inside target_kpc ± select_bound in deterministic ascending cell order
             // without a 2x-RAM intermediate `selected` buffer.
@@ -1011,18 +1019,7 @@ impl LocalVoronoiIndex {
                 }
                 acc
             };
-            let ghost_hsml = region_max_hsml * 2.5;
-            let ghost_ext = h * 0.35;
-            let ghost = if ghost_hsml.is_finite() {
-                ghost_hsml.max(ghost_ext)
-            } else {
-                ghost_ext
-            };
-            let select_bound = if (h + ghost).is_finite() {
-                h + ghost
-            } else {
-                f64::MAX
-            };
+            let select_bound = Self::compute_select_bound(h, region_max_hsml);
 
             let (mut local_positions, mut local_hsml, mut cell_ids, mut max_hsml) = if n >= 16_384 {
                 const CHUNK: usize = 16_384;
@@ -1468,7 +1465,12 @@ impl LocalVoronoiIndex {
         let local_idx = nn.item as usize;
         let cid = match &self.cell_ids {
             Some(ids) => (*ids.get(local_idx)?) as usize,
-            None => local_idx,
+            None => {
+                if local_idx >= self.local_positions.len() {
+                    return None;
+                }
+                local_idx
+            }
         };
         let dist = nn.distance.sqrt();
         dist.is_finite().then_some((cid, dist))
