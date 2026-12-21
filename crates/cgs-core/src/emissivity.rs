@@ -2028,4 +2028,65 @@ mod oii_emissivity_golden {
             assert!((got / want).log10().abs() < 0.05, "n_e/n_H at log n_H {lnh}: {got:.3e} vs {want:.3e}");
         }
     }
+
+    #[test]
+    fn r8_emissivity_edge_cases_zero_negative_nan_inf() {
+        use crate::ionization::IonizationModel;
+
+        // 1. line_index_by_id on empty, whitespace, and unknown strings
+        assert_eq!(line_index_by_id(""), None);
+        assert_eq!(line_index_by_id("   "), None);
+        assert_eq!(line_index_by_id("unknown_line_9999"), None);
+
+        // 2. uvb_redshift_warning and sb_line_warning boundaries & non-finite inputs
+        assert!(uvb_redshift_warning(0.0).is_none());
+        assert!(uvb_redshift_warning(-0.0).is_none());
+        assert!(uvb_redshift_warning(-1.0).is_none());
+        assert!(uvb_redshift_warning(1e-4).is_none());
+        assert!(uvb_redshift_warning(f64::NAN).is_none());
+        assert!(uvb_redshift_warning(f64::INFINITY).is_none());
+        assert!(uvb_redshift_warning(f64::NEG_INFINITY).is_none());
+        assert!(uvb_redshift_warning(1e-3).is_some());
+        assert!(sb_line_warning(0.0, IonizationModel::Cloudy17Fg11).is_none());
+        assert!(sb_line_warning(0.0, IonizationModel::Cloudy23Fg20).is_some());
+        assert!(sb_line_warning(0.5, IonizationModel::Cloudy23Fg20).is_some());
+
+        // 3. surface_brightness_cgs / log10_surface_brightness on zero, neg, -0.0, NaN, Inf, huge z/integral
+        for &bad_int in &[0.0, -0.0, -1e-5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(surface_brightness_cgs(bad_int, 0.0), 0.0);
+            assert_eq!(log10_surface_brightness(bad_int, 0.0), EPS_NEGLIGIBLE);
+        }
+        assert_eq!(surface_brightness_cgs(1e-5, 1e100), 0.0);
+        assert!(log10_surface_brightness(1e-5, f64::MAX).is_finite());
+        assert!(surface_brightness_cgs(f64::MAX, 0.0).is_finite());
+        assert!(surface_brightness_cgs(f64::MIN_POSITIVE, 0.0).is_finite());
+        assert!(log10_surface_brightness(f64::MIN_POSITIVE, f64::NAN).is_finite());
+        assert!(log10_surface_brightness(f64::MAX, f64::NEG_INFINITY).is_finite());
+
+        // 4. slab_log10_surface_brightness on zero/neg/non-finite path_kpc and out-of-range line_idx
+        for &bad_ds in &[0.0, -0.0, -10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(slab_log10_surface_brightness(0, -2.0, 0.0, 4.2, bad_ds, 0.0), EPS_NEGLIGIBLE);
+        }
+        assert_eq!(slab_log10_surface_brightness(NUM_LINES, -2.0, 0.0, 4.2, 10.0, 0.0), EPS_NEGLIGIBLE);
+        assert_eq!(emissivity_cgs(NUM_LINES, -2.0, 0.0, 4.2), 0.0);
+
+        // 5. Negative zero, f64::MIN_POSITIVE, f64::MAX, and NEG_INFINITY path/redshift across both models
+        for model in [IonizationModel::Cloudy17Fg11, IonizationModel::Cloudy23Fg20] {
+            let r_neg0 = evaluate_all_emissivities_at_z_with_model(-0.0, 4.2, -0.0, -0.0, -0.0, model);
+            assert_eq!(r_neg0.path_kpc, 1.0);
+            assert_eq!(r_neg0.redshift, 0.0);
+            assert!(r_neg0.lines.iter().all(|l| l.log_emissivity.is_finite() && l.log_sb.is_finite()));
+
+            for &(path, z) in &[
+                (f64::NEG_INFINITY, f64::MAX),
+                (f64::MIN_POSITIVE, 0.0),
+                (f64::MAX, f64::MAX),
+            ] {
+                let r = evaluate_all_emissivities_at_z_with_model(-2.0, 5.0, -0.5, path, z, model);
+                assert!(r.path_kpc.is_finite() && r.path_kpc > 0.0);
+                assert!(r.redshift.is_finite() && r.redshift >= 0.0);
+                assert!(r.lines.iter().all(|l| l.log_emissivity.is_finite() && l.log_sb.is_finite()));
+            }
+        }
+    }
 }

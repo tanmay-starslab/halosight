@@ -681,7 +681,8 @@ pub fn tsz_delta_t_k(compton_y: f64, nu_ghz: f64) -> f64 {
     if !compton_y.is_finite() {
         return 0.0;
     }
-    XRISM_T_CMB_K * compton_y * tsz_spectral_distortion_gx(tsz_dimensionless_frequency(nu_ghz))
+    let dt = XRISM_T_CMB_K * compton_y * tsz_spectral_distortion_gx(tsz_dimensionless_frequency(nu_ghz));
+    if dt.is_finite() { dt } else { 0.0 }
 }
 
 /// Relativistic thermal Sunyaev-Zel'dovich spectral distortion function
@@ -740,9 +741,10 @@ pub fn tsz_delta_t_k_rel(compton_y: f64, nu_ghz: f64, kt_kev: f64) -> f64 {
     if !compton_y.is_finite() {
         return 0.0;
     }
-    XRISM_T_CMB_K
+    let dt = XRISM_T_CMB_K
         * compton_y
-        * tsz_spectral_distortion_gx_rel(tsz_dimensionless_frequency(nu_ghz), kt_kev)
+        * tsz_spectral_distortion_gx_rel(tsz_dimensionless_frequency(nu_ghz), kt_kev);
+    if dt.is_finite() { dt } else { 0.0 }
 }
 
 /// Non-relativistic thermal SZ null frequency $\nu_{\mathrm{null}}$ in GHz
@@ -817,7 +819,8 @@ where
         }
     }
     let integral_kpc = 2.0 * a * sum;
-    (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * integral_kpc * XRISM_KPC_TO_CM
+    let y = (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * integral_kpc * XRISM_KPC_TO_CM;
+    if y.is_finite() && y >= 0.0 { y } else { 0.0 }
 }
 
 /// Fused single-pass LOS quadrature computing `(compton_y, tau_e_los, sx_los)` simultaneously
@@ -866,7 +869,14 @@ where
         }
     }
     let scale = (XRISM_SIGMA_T_CM2 / XRISM_ME_KEV) * (2.0 * a) * XRISM_KPC_TO_CM;
-    (scale * sum_y, scale * XRISM_ME_KEV * sum_tau, scale * sum_sx)
+    let y = scale * sum_y;
+    let tau = scale * XRISM_ME_KEV * sum_tau;
+    let sx = scale * sum_sx;
+    (
+        if y.is_finite() && y >= 0.0 { y } else { 0.0 },
+        if tau.is_finite() && tau >= 0.0 { tau } else { 0.0 },
+        if sx.is_finite() && sx >= 0.0 { sx } else { 0.0 },
+    )
 }
 
 /// Non-thermal pressure support fraction:
@@ -914,9 +924,31 @@ pub fn compute_hse_mass_profile(
     if n < 2 {
         return vec![0.0; n];
     }
-    let ln_r: Vec<f64> = r_kpc[..n].iter().map(|&r| r.max(1e-30).ln()).collect();
+    let ln_r: Vec<f64> = r_kpc[..n]
+        .iter()
+        .map(|&r| {
+            if r.is_finite() && r > 0.0 {
+                r.ln()
+            } else {
+                f64::NAN
+            }
+        })
+        .collect();
     let ln_p: Vec<f64> = (0..n)
-        .map(|i| (ne_cm3[i].max(1e-30) * kt_kev[i].max(1e-30)).ln())
+        .map(|i| {
+            let ne = ne_cm3[i];
+            let kt = kt_kev[i];
+            if ne.is_finite() && kt.is_finite() && ne > 0.0 && kt > 0.0 {
+                let p = ne * kt;
+                if p.is_finite() && p > 0.0 {
+                    p.ln()
+                } else {
+                    ne.ln() + kt.ln()
+                }
+            } else {
+                f64::NAN
+            }
+        })
         .collect();
 
     // Evaluate exact Lagrange polynomial derivative at x_eval using stencil indices `idx`.
@@ -999,7 +1031,7 @@ pub fn compute_hse_mass_profile(
         / (XRISM_G_CGS * XRISM_MU_ICM * XRISM_MP_G * XRISM_MSUN_G);
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
-        let dln_p = if !r_kpc[i].is_finite() || r_kpc[i] <= 0.0 {
+        let dln_p = if !ln_r[i].is_finite() || !ln_p[i].is_finite() {
             0.0
         } else if n >= 5 {
             let stencil: [usize; 5] = if i < 2 {
@@ -1027,7 +1059,7 @@ pub fn compute_hse_mass_profile(
             })
         } else {
             let dr = ln_r[1] - ln_r[0];
-            if !dr.is_finite() || dr.abs() < 1e-12 {
+            if !dr.is_finite() || dr.abs() < 1e-12 || !ln_p[0].is_finite() || !ln_p[1].is_finite() {
                 0.0
             } else {
                 (ln_p[1] - ln_p[0]) / dr
@@ -1195,6 +1227,7 @@ pub fn cie_fe_k_emissivities(kt_kev: f64, z_fe_solar: f64) -> [f64; 6] {
     let e_lya2 = z_fe * fe26_env * 0.43; // exact 2:1 fine-structure statistical weight
 
     [e_w, e_x, e_y, e_z, e_lya1, e_lya2]
+        .map(|v| if v.is_finite() && v >= 0.0 { v } else { 0.0 })
 }
 
 /// Thermal bremsstrahlung Gaunt factor approximation in the hard X-ray band.
@@ -1211,7 +1244,11 @@ fn derive_params_from_snapshot(snapshot: &GasSnapshot) -> XrismClusterPresetSpec
         return base;
     }
     let center = snapshot.effective_center_kpc();
-    let rvir = snapshot.meta.rvir_kpc.max(200.0);
+    let rvir = if snapshot.meta.rvir_kpc.is_finite() {
+        snapshot.meta.rvir_kpc.max(200.0)
+    } else {
+        200.0
+    };
     let r500 = (rvir * 0.65).max(300.0);
 
     let accumulate = |t_min_k: f64| -> (f64, f64, f64, f64, f64, f64, f64) {
@@ -1256,18 +1293,29 @@ fn derive_params_from_snapshot(snapshot: &GasSnapshot) -> XrismClusterPresetSpec
             let t_kev = t_k * XRISM_KB_KEV_K;
             let em_w = ne * nh * t_kev.sqrt() * vol_kpc3;
             let vz = snapshot.vz_kms[i] as f64;
-            let z_fe = (snapshot.metallicity_zsun[i] as f64).clamp(0.05, 2.5);
-            if !em_w.is_finite() || !vz.is_finite() {
+            let z_raw = snapshot.metallicity_zsun[i] as f64;
+            if !em_w.is_finite() || !vz.is_finite() || !z_raw.is_finite() {
+                continue;
+            }
+            let z_fe = z_raw.clamp(0.05, 2.5);
+            let w_t = em_w * t_kev;
+            let w_v = em_w * vz;
+            let w_v2 = w_v * vz;
+            let w_z = em_w * z_fe;
+            if !w_t.is_finite() || !w_v.is_finite() || !w_v2.is_finite() || !w_z.is_finite() {
                 continue;
             }
             w_sum += em_w;
-            t_sum += em_w * t_kev;
-            v_sum += em_w * vz;
-            v2_sum += em_w * vz * vz;
-            z_sum += em_w * z_fe;
+            t_sum += w_t;
+            v_sum += w_v;
+            v2_sum += w_v2;
+            z_sum += w_z;
             if r < 0.08 * r500 {
-                core_ne_vol += ne * vol_kpc3;
-                core_vol += vol_kpc3;
+                let ne_v = ne * vol_kpc3;
+                if ne_v.is_finite() {
+                    core_ne_vol += ne_v;
+                    core_vol += vol_kpc3;
+                }
             }
         }
         (w_sum, t_sum, v_sum, v2_sum, z_sum, core_ne_vol, core_vol)
@@ -1280,20 +1328,36 @@ fn derive_params_from_snapshot(snapshot: &GasSnapshot) -> XrismClusterPresetSpec
     }
     let (w_sum, t_sum, v_sum, v2_sum, z_sum, core_ne_vol, core_vol) = stats;
 
-    if w_sum > 0.0 {
-        let kt = (t_sum / w_sum).clamp(0.8, 18.0);
-        let vb = (v_sum / w_sum).clamp(-1500.0, 1500.0);
-        let sig = ((v2_sum / w_sum) - vb * vb).max(0.0).sqrt().clamp(20.0, 900.0);
-        let zfe = (z_sum / w_sum).clamp(0.05, 2.5);
-        base.kt_kev = kt;
-        base.v_bulk_kms = vb;
-        base.sigma_turb_kms = sig;
-        base.z_fe_solar = zfe;
-        base.r500_kpc = r500;
-        if core_vol > 0.0 {
-            base.ne0_cm3 = (core_ne_vol / core_vol).clamp(5e-4, 0.25);
+    if w_sum.is_finite() && w_sum > 0.0 {
+        let kt_raw = t_sum / w_sum;
+        let vb_raw = v_sum / w_sum;
+        let zfe_raw = z_sum / w_sum;
+        if kt_raw.is_finite() {
+            base.kt_kev = kt_raw.clamp(0.8, 18.0);
         }
-        base.redshift = snapshot.meta.redshift.max(0.005);
+        if vb_raw.is_finite() {
+            let vb = vb_raw.clamp(-1500.0, 1500.0);
+            base.v_bulk_kms = vb;
+            let sig_raw = ((v2_sum / w_sum) - vb * vb).max(0.0).sqrt();
+            if sig_raw.is_finite() {
+                base.sigma_turb_kms = sig_raw.clamp(20.0, 900.0);
+            }
+        }
+        if zfe_raw.is_finite() {
+            base.z_fe_solar = zfe_raw.clamp(0.05, 2.5);
+        }
+        base.r500_kpc = r500;
+        if core_vol.is_finite() && core_vol > 0.0 {
+            let ne0_raw = core_ne_vol / core_vol;
+            if ne0_raw.is_finite() {
+                base.ne0_cm3 = ne0_raw.clamp(5e-4, 0.25);
+            }
+        }
+        base.redshift = if snapshot.meta.redshift.is_finite() {
+            snapshot.meta.redshift.max(0.005)
+        } else {
+            base.redshift
+        };
         base.label = format!("Active Snapshot ({})", snapshot.meta.name);
     }
     base
@@ -2213,7 +2277,11 @@ pub fn compute_xrism_sz_hydrostatic(
     let ne0 = req.ne0_cm3.filter(|v| v.is_finite()).unwrap_or(spec.ne0_cm3).clamp(5e-4, 0.25);
     let rc_kpc = req.rc_kpc.filter(|v| v.is_finite()).unwrap_or(spec.rc_kpc).clamp(8.0, 600.0);
     let beta = req.beta.filter(|v| v.is_finite()).unwrap_or(spec.beta).clamp(0.42, 1.10);
-    let r500_kpc = spec.r500_kpc.max(400.0);
+    let r500_kpc = if spec.r500_kpc.is_finite() {
+        spec.r500_kpc.max(400.0)
+    } else {
+        1210.0
+    };
     let cool_core = spec.cool_core;
     let alpha_nt = spec.alpha_nt_radial;
     let v_slosh = spec.v_slosh_kms;
@@ -2535,16 +2603,16 @@ pub fn compute_xrism_sz_hydrostatic(
             let idx = row + px;
             let yv = compton_y_map[idx];
             let kv = ksz_dt_uk_map[idx];
-            if yv > y_peak {
+            if yv.is_finite() && yv > y_peak {
                 y_peak = yv;
             }
-            if yv > 0.0 && yv < y_min_pos {
+            if yv.is_finite() && yv > 0.0 && yv < y_min_pos {
                 y_min_pos = yv;
             }
-            if kv.abs() > ksz_abs_max_uk {
+            if kv.is_finite() && kv.abs() > ksz_abs_max_uk {
                 ksz_abs_max_uk = kv.abs();
             }
-            if x_kpc * x_kpc + y2 <= r500_kpc2 {
+            if yv.is_finite() && x_kpc * x_kpc + y2 <= r500_kpc2 {
                 y500_sum += yv;
             }
         }
@@ -2699,7 +2767,10 @@ fn build_snapshot_radial_bins_and_lx(
 
         if r <= r500_kpc {
             let lambda_x = 1.8e-23 * (kt / 5.0).powf(0.45);
-            lx_erg_s += ne * nh * lambda_x * vol_cm3;
+            let lx_add = ne * nh * lambda_x * vol_cm3;
+            if lx_add.is_finite() {
+                lx_erg_s += lx_add;
+            }
         }
 
         if r >= r_grid[0] * 0.5 && r <= r_grid[n_radial - 1] * 1.25 {
@@ -2707,13 +2778,21 @@ fn build_snapshot_radial_bins_and_lx(
             let b = idx_f.clamp(0, (n_radial - 1) as isize) as usize;
             let em_w = ne * nh * kt.sqrt() * vol_kpc3;
             let vz = snapshot.vz_kms[i] as f64;
-            shell_vol[b] += vol_kpc3;
-            shell_ne_vol[b] += ne * vol_kpc3;
+            let ne_v = ne * vol_kpc3;
+            if ne_v.is_finite() {
+                shell_vol[b] += vol_kpc3;
+                shell_ne_vol[b] += ne_v;
+            }
             if em_w.is_finite() && vz.is_finite() {
-                shell_em_w[b] += em_w;
-                shell_kt_w[b] += em_w * kt;
-                shell_vz_w[b] += em_w * vz;
-                shell_vz2_w[b] += em_w * vz * vz;
+                let w_kt = em_w * kt;
+                let w_vz = em_w * vz;
+                let w_vz2 = w_vz * vz;
+                if w_kt.is_finite() && w_vz.is_finite() && w_vz2.is_finite() {
+                    shell_em_w[b] += em_w;
+                    shell_kt_w[b] += w_kt;
+                    shell_vz_w[b] += w_vz;
+                    shell_vz2_w[b] += w_vz2;
+                }
             }
         }
     }
@@ -2923,7 +3002,11 @@ fn project_snapshot_sz_maps_scaled(
                     return acc;
                 }
                 // Kernel support radius in kpc (h_kpc is full diameter/smoothing length; 0.5*h_kpc is radius)
-                let r_kern_kpc = (0.5 * h_kpc).min(0.25 * half_extent_kpc);
+                let r_kern_kpc = if h_kpc.is_finite() && h_kpc > 0.0 {
+                    (0.5 * h_kpc).min(0.25 * half_extent_kpc)
+                } else {
+                    0.0
+                };
                 if dx.abs() >= half_extent_kpc + r_kern_kpc
                     || dy.abs() >= half_extent_kpc + r_kern_kpc
                 {
@@ -2936,8 +3019,16 @@ fn project_snapshot_sz_maps_scaled(
                 // Surface-averaged LOS contribution: \int f dl = (f * V_cell) / A_pixel
                 let ne_dl = ne * (vol_cm3 * inv_pixel_area_cm2);
                 let dy_tot = y_coeff * ne_dl * kt_kev;
-                let dk_tot = ksz_coeff * ne_dl * vz;
+                let dk_tot = if vz.is_finite() {
+                    let dk = ksz_coeff * ne_dl * vz;
+                    if dk.is_finite() { dk } else { 0.0 }
+                } else {
+                    0.0
+                };
                 let ds_tot = ne_dl * nh * kt_kev.sqrt();
+                if !ne_dl.is_finite() || !dy_tot.is_finite() || !ds_tot.is_finite() {
+                    return acc;
+                }
 
                 let fx = (dx + half_extent_kpc) * inv_pixel_kpc - 0.5;
                 let fy = (dy + half_extent_kpc) * inv_pixel_kpc - 0.5;
@@ -4707,5 +4798,198 @@ mod tests {
         let res_b = synthesize_xrism_fe_k_spectrum(None, &req_b);
         assert_eq!(res_a1.recovered_sigma_turb_kms, res_a2.recovered_sigma_turb_kms);
         assert_ne!(res_a1.recovered_sigma_turb_kms, res_b.recovered_sigma_turb_kms);
+    }
+
+    #[test]
+    fn r8_sz_edge_cases_pressure_density_temp_metallicity_and_empty() {
+        // 1. ln_gamma and analytical_beta_model_compton_y on zero/neg/NaN/Inf/sub-critical beta
+        assert!(ln_gamma(0.0).is_nan());
+        assert!(ln_gamma(-2.5).is_nan());
+        assert!(ln_gamma(f64::NAN).is_nan());
+        assert!(ln_gamma(f64::NEG_INFINITY).is_nan());
+        assert!(ln_gamma(f64::INFINITY).is_infinite());
+
+        for &bad in &[0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(analytical_beta_model_compton_y(0.0, bad, 50.0, 0.67, 5.0), 0.0);
+            assert_eq!(analytical_beta_model_compton_y(0.0, 0.02, bad, 0.67, 5.0), 0.0);
+            assert_eq!(analytical_beta_model_compton_y(0.0, 0.02, 50.0, bad, 5.0), 0.0);
+            assert_eq!(analytical_beta_model_compton_y(0.0, 0.02, 50.0, 0.67, bad), 0.0);
+        }
+        assert_eq!(analytical_beta_model_compton_y(f64::NAN, 0.02, 50.0, 0.67, 5.0), 0.0);
+        assert_eq!(analytical_beta_model_compton_y(f64::INFINITY, 0.02, 50.0, 0.67, 5.0), 0.0);
+        assert_eq!(analytical_beta_model_compton_y(0.0, 0.02, 50.0, 0.33, 5.0), 0.0);
+        assert_eq!(analytical_beta_model_compton_y(0.0, 1e300, 1e300, 1e300, 5.0), 0.0);
+
+        // 2. tSZ frequency/distortion/delta-T edge cases and overflow protection
+        for &bad in &[0.0, -10.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(tsz_dimensionless_frequency(bad), 0.0);
+            assert_eq!(tsz_spectral_distortion_gx(bad), -2.0);
+            assert!(tsz_spectral_distortion_gx_rel(bad, 10.0).is_finite());
+        }
+        for &bad_kt in &[0.0, -5.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                tsz_spectral_distortion_gx_rel(2.0, bad_kt).to_bits(),
+                tsz_spectral_distortion_gx(2.0).to_bits()
+            );
+            assert_eq!(non_thermal_pressure_fraction(bad_kt, 164.0), 0.0);
+            assert_eq!(icm_sound_speed_kms(bad_kt), 0.0);
+        }
+        for &bad_y in &[0.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+            assert_eq!(tsz_delta_t_k(bad_y, 150.0), 0.0);
+            assert_eq!(tsz_delta_t_k_rel(bad_y, 150.0, 8.0), 0.0);
+        }
+        assert_eq!(non_thermal_pressure_fraction(5.0, f64::NAN), 0.0);
+        assert_eq!(non_thermal_pressure_fraction(5.0, f64::INFINITY), 0.0);
+        assert_eq!(non_thermal_pressure_fraction(5.0, 0.0), 0.0);
+        assert_eq!(non_thermal_pressure_fraction(1e-320, 100.0), 0.999);
+
+        // 3. integrate_compton_y_los & integrate_sz_and_sx_los on bad density/pressure/radius
+        assert_eq!(integrate_compton_y_los(f64::NAN, 50.0, |_| 1.0, |_| 5.0), 0.0);
+        assert_eq!(integrate_compton_y_los(0.0, f64::INFINITY, |_| 1.0, |_| 5.0), 0.0);
+        assert_eq!(integrate_compton_y_los(0.0, 50.0, |_| 0.0, |_| 5.0), 0.0);
+        assert_eq!(integrate_compton_y_los(0.0, 50.0, |_| -1.0, |_| 5.0), 0.0);
+        assert_eq!(integrate_compton_y_los(0.0, 50.0, |_| f64::NAN, |_| f64::NAN), 0.0);
+        assert_eq!(integrate_compton_y_los(0.0, 50.0, |_| f64::INFINITY, |_| 5.0), 0.0);
+        assert_eq!(integrate_compton_y_los(0.0, 50.0, |_| 1e300, |_| 1e20), 0.0);
+        let (yf, tf, sf) = integrate_sz_and_sx_los(0.0, 50.0, &|_| 1e300, &|_| 1e20);
+        assert_eq!(yf, 0.0);
+        assert!(tf.is_finite() && tf >= 0.0);
+        assert_eq!(sf, 0.0);
+        let (yn, tn, sn) = integrate_sz_and_sx_los(0.0, 50.0, &|_| f64::NAN, &|_| -5.0);
+        assert_eq!((yn, tn, sn), (0.0, 0.0, 0.0));
+
+        // 4. cie_fe_k_emissivities on zero/neg/NaN/Inf/overflow metallicity and temperature
+        for &bad in &[0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(cie_fe_k_emissivities(bad, 0.6), [0.0; 6]);
+            assert_eq!(cie_fe_k_emissivities(4.5, bad), [0.0; 6]);
+        }
+        assert!(cie_fe_k_emissivities(4.5, f64::MAX).iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // 5. compute_hse_mass_profile: empty, mismatched, and poisoned cells do not corrupt neighbors
+        assert!(compute_hse_mass_profile(&[], &[], &[]).is_empty());
+        assert_eq!(compute_hse_mass_profile(&[10.0], &[1e-2], &[5.0]), vec![0.0]);
+        assert_eq!(compute_hse_mass_profile(&[10.0, 20.0, 30.0], &[1e-2], &[5.0, 4.0]).len(), 1);
+        assert_eq!(compute_hse_mass_profile(&[10.0, 20.0], &[f64::NAN, 1e-2], &[5.0, 5.0]), vec![0.0, 0.0]);
+        assert_eq!(compute_hse_mass_profile(&[10.0, 20.0], &[0.0, 1e-2], &[5.0, 5.0]), vec![0.0, 0.0]);
+
+        let r_ref: Vec<f64> = (0..12).map(|i| 20.0 * 1.35_f64.powi(i)).collect();
+        let (ne_ref, kt_ref, m_true) =
+            polytropic_hydrostatic_profile(&r_ref, 0.04, 6.0, 80.0, 0.65, 1.15);
+        // Inject NaN radius, zero density, negative temperature, and Inf density at isolated shells
+        let mut r_bad = r_ref.clone();
+        let mut ne_bad = ne_ref.clone();
+        let mut kt_bad = kt_ref.clone();
+        r_bad[2] = f64::NAN;
+        ne_bad[4] = 0.0;
+        ne_bad[5] = f64::NAN;
+        kt_bad[7] = -2.0;
+        ne_bad[9] = f64::INFINITY;
+        let m_bad = compute_hse_mass_profile(&r_bad, &ne_bad, &kt_bad);
+        for &bad_idx in &[2usize, 4, 5, 7, 9] {
+            assert_eq!(m_bad[bad_idx], 0.0, "invalid shell {bad_idx} must return 0.0");
+        }
+        // Valid neighbor shells stay well-behaved (not poisoned to 0 or orders-of-magnitude spikes)
+        for &ok_idx in &[1usize, 3, 6, 8, 10] {
+            let rel = (m_bad[ok_idx] - m_true[ok_idx]).abs() / m_true[ok_idx];
+            assert!(
+                rel < 0.10,
+                "neighbor shell {ok_idx} poisoned by invalid cell: got {:.4e} vs true {:.4e} (rel={rel:.4})",
+                m_bad[ok_idx],
+                m_true[ok_idx]
+            );
+        }
+        // Single isolated NaN density shell leaves adjacent shells accurate to < 1%
+        let mut ne_one_nan = ne_ref.clone();
+        ne_one_nan[5] = f64::NAN;
+        let m_one_nan = compute_hse_mass_profile(&r_ref, &ne_one_nan, &kt_ref);
+        assert_eq!(m_one_nan[5], 0.0);
+        for &adj in &[4usize, 6] {
+            let rel = (m_one_nan[adj] - m_true[adj]).abs() / m_true[adj];
+            assert!(
+                rel < 0.01,
+                "adjacent shell {adj} to single NaN density drifted: got {:.4e} vs true {:.4e} (rel={rel:.4})",
+                m_one_nan[adj],
+                m_true[adj]
+            );
+        }
+
+        // 6. polytropic_hydrostatic_profile on empty, zero, negative, NaN, Inf
+        assert_eq!(polytropic_hydrostatic_profile(&[], 0.04, 6.0, 80.0, 0.65, 1.2), (vec![], vec![], vec![]));
+        let (ne0_z, kt0_z, m_z) = polytropic_hydrostatic_profile(&[10.0, 50.0], 0.0, 6.0, 80.0, 0.65, 1.2);
+        assert_eq!(ne0_z, vec![0.0, 0.0]);
+        assert!(kt0_z.iter().all(|v| v.is_finite() && *v > 0.0));
+        assert!(m_z.iter().all(|v| v.is_finite() && *v > 0.0));
+        let (_, kt_zero, m_kt_zero) = polytropic_hydrostatic_profile(&[10.0, 50.0], 0.04, 0.0, 80.0, 0.65, 1.2);
+        assert_eq!(kt_zero, vec![0.0, 0.0]);
+        assert_eq!(m_kt_zero, vec![0.0, 0.0]);
+        assert_eq!(
+            polytropic_hydrostatic_profile(&[10.0, 50.0], -0.01, 6.0, 80.0, 0.65, 1.2),
+            (vec![0.0, 0.0], vec![0.0, 0.0], vec![0.0, 0.0])
+        );
+        assert_eq!(
+            polytropic_hydrostatic_profile(&[10.0, 50.0], 0.04, 6.0, 0.0, 0.65, 1.2),
+            (vec![0.0, 0.0], vec![0.0, 0.0], vec![0.0, 0.0])
+        );
+        let (_, _, m_bad_p) = polytropic_hydrostatic_profile(&[10.0, f64::NAN, -5.0, f64::INFINITY], f64::NAN, 6.0, 80.0, 0.65, 1.2);
+        assert_eq!(m_bad_p, vec![0.0, 0.0, 0.0, 0.0]);
+
+        // 7. Empty and poisoned ActiveSnapshot in derive_params_from_snapshot, project_snapshot_sz_maps, and public entrypoints
+        let mut empty_snap = make_synthetic_cluster_snapshot(1, 2000.0, false, [0.0, 0.0, 0.0], 5.0, 0.0, 100.0, 1e9, 20.0);
+        empty_snap.x_kpc.clear();
+        empty_snap.y_kpc.clear();
+        empty_snap.z_kpc.clear();
+        empty_snap.vx_kms.clear();
+        empty_snap.vy_kms.clear();
+        empty_snap.vz_kms.clear();
+        empty_snap.nh_cm3.clear();
+        empty_snap.temp_k.clear();
+        empty_snap.metallicity_zsun.clear();
+        empty_snap.hsml_kpc.clear();
+        empty_snap.mass_msun.clear();
+        empty_snap.x_hi.clear();
+        empty_snap.meta.num_cells = 0;
+
+        let p_empty = derive_params_from_snapshot(&empty_snap);
+        assert!(p_empty.kt_kev.is_finite() && p_empty.kt_kev > 0.0);
+        let spec_empty = synthesize_xrism_fe_k_spectrum(
+            Some(&empty_snap),
+            &XrismSpectrumRequest { preset: XrismClusterPreset::ActiveSnapshot, ..Default::default() },
+        );
+        assert!(spec_empty.counts_model.iter().all(|v| v.is_finite()));
+        let sz_empty = compute_xrism_sz_hydrostatic(
+            Some(&empty_snap),
+            &XrismSzHydrostaticRequest { preset: XrismClusterPreset::ActiveSnapshot, map_size: 32, ..Default::default() },
+        );
+        assert!(sz_empty.y500_mpc2.is_finite());
+
+        // Poisoned cells (NaN metallicity, NaN/Inf vz, negative/zero nh & temp, NaN hsml, Inf rvir & redshift)
+        let mut poisoned = make_synthetic_cluster_snapshot(160, 4000.0, false, [0.0, 0.0, 0.0], 6.0, 50.0, 120.0, 1.5e9, 30.0);
+        poisoned.meta.rvir_kpc = f64::INFINITY;
+        poisoned.meta.redshift = f64::INFINITY;
+        poisoned.metallicity_zsun[0] = f32::NAN;
+        poisoned.metallicity_zsun[1] = f32::INFINITY;
+        poisoned.vz_kms[2] = f32::NAN;
+        poisoned.vz_kms[3] = f32::INFINITY;
+        poisoned.nh_cm3[4] = 0.0;
+        poisoned.nh_cm3[5] = -1e-2;
+        poisoned.temp_k[6] = f32::NAN;
+        poisoned.temp_k[7] = -1e7;
+        poisoned.hsml_kpc[8] = f32::NAN;
+        poisoned.mass_msun[8] = 0.0;
+        let p_bad = derive_params_from_snapshot(&poisoned);
+        assert!(p_bad.z_fe_solar.is_finite() && p_bad.r500_kpc.is_finite() && p_bad.redshift.is_finite());
+        let sz_bad = compute_xrism_sz_hydrostatic(
+            Some(&poisoned),
+            &XrismSzHydrostaticRequest { preset: XrismClusterPreset::ActiveSnapshot, map_size: 32, n_radial_bins: 16, ..Default::default() },
+        );
+        assert!(sz_bad.compton_y_map.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(sz_bad.ksz_dt_uk_map.iter().all(|v| v.is_finite()));
+        assert!(sz_bad.sx_map.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(sz_bad.y500_mpc2.is_finite() && sz_bad.ksz_abs_max_uk.is_finite());
+        assert!(sz_bad.lx_erg_s.is_finite());
+
+        // Exporters with (None, None)
+        assert!(format_xrism_sz_csv(None, None).contains("HaloSight"));
+        assert!(format_xrism_sz_apj_latex(None, None).contains("\\end{deluxetable*}"));
     }
 }

@@ -395,7 +395,8 @@ pub fn bremsstrahlung_emissivity_cgs(ne: f64, nh: f64, temp_k: f64, energy_kev: 
         return 0.0;
     }
     let g_ff = brems_gaunt_factor(energy_kev, t_kev);
-    BREMS_PREFACTOR_CGS * ne * nh * temp_k.sqrt().recip() * g_ff * (-x).exp()
+    let val = BREMS_PREFACTOR_CGS * ne * nh * temp_k.sqrt().recip() * g_ff * (-x).exp();
+    if val.is_finite() { val } else { 0.0 }
 }
 
 /// Soft X-ray (0.5-2.0 keV) cooling function $\Lambda_{\rm soft}(T, Z)$ [erg cm^3 s^-1].
@@ -423,7 +424,8 @@ pub fn xray_cooling_soft_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let lam_lines = z
         * boltz_soft
         * (2.8e-23 * (-0.5 * d1 * d1).exp() + 1.6e-23 * (-0.5 * d2 * d2).exp());
-    lam_ff + lam_lines
+    let total = lam_ff + lam_lines;
+    if total.is_finite() { total } else { 0.0 }
 }
 
 /// Hard X-ray (2.0-10.0 keV) cooling function $\Lambda_{\rm hard}(T, Z)$ [erg cm^3 s^-1].
@@ -448,7 +450,8 @@ pub fn xray_cooling_hard_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let d1 = (log_t - 7.65) * (1.0 / 0.35);
     let boltz_hard = (e_lo * HARD_LINE_BOLTZ_NORM).min(1.0);
     let lam_lines = z * boltz_hard * 4.5e-24 * (-0.5 * d1 * d1).exp();
-    lam_ff + lam_lines
+    let total = lam_ff + lam_lines;
+    if total.is_finite() { total } else { 0.0 }
 }
 
 /// Total volume emissivity [erg s^-1 cm^-3] for a specific X-ray emission line complex.
@@ -477,7 +480,8 @@ pub fn line_complex_emissivity_cgs(
         return 0.0;
     }
     let cie_curve = (-0.5 * dt * dt).exp();
-    ne * nh * z_zsun * complex.peak_lambda_cgs() * cie_curve
+    let eps = ne * nh * z_zsun * complex.peak_lambda_cgs() * cie_curve;
+    if eps.is_finite() { eps } else { 0.0 }
 }
 
 /// Single gas cell inside an X-ray microcalorimeter extraction beam.
@@ -670,7 +674,10 @@ pub fn extract_beam_cells_with_options(
                             metallicity_zsun,
                         );
                         if scale.is_finite() && scale >= 0.0 {
-                            line_metallicity_zsun *= scale;
+                            let scaled = line_metallicity_zsun * scale;
+                            if scaled.is_finite() {
+                                line_metallicity_zsun = scaled;
+                            }
                         }
                     }
                     Some(XrayBeamCell {
@@ -749,7 +756,7 @@ fn add_gaussian_recurrence(
     amp: f64,
     inv_2s2: f64,
 ) {
-    if j0 > j1 {
+    if j0 > j1 || !amp.is_finite() || amp == 0.0 {
         return;
     }
     let e_min_minus_mu = e_min - mu;
@@ -994,37 +1001,54 @@ pub fn synthesize_xray_microcalorimeter(
                 * boltz_soft
                 * (2.8e-23 * (-0.5 * d_s1 * d_s1).exp() + 1.6e-23 * (-0.5 * d_s2 * d_s2).exp());
             let lam_lines_hard = z_met * boltz_hard * 4.5e-24 * (-0.5 * d_h1 * d_h1).exp();
-            a.lx_soft += ne_nh_v * (lam_ff_soft + lam_lines_soft);
-            a.lx_hard += ne_nh_v * (lam_ff_hard + lam_lines_hard);
+            let soft_add = ne_nh_v * (lam_ff_soft + lam_lines_soft);
+            let hard_add = ne_nh_v * (lam_ff_hard + lam_lines_hard);
+            if soft_add.is_finite() {
+                a.lx_soft += soft_add;
+            }
+            if hard_add.is_finite() {
+                a.lx_hard += hard_add;
+            }
 
             // Mazzotta+04 T_sl (hot X-ray plasma T >= 0.5 keV): T^(-0.75) = inv_sqrt_t * sqrt(inv_sqrt_t)
             if t_k >= TSL_T_MIN_K {
                 let w_sl = ne_nh_v * (inv_sqrt_t * inv_sqrt_t.sqrt());
-                a.tsl_num += w_sl * t_kev;
-                a.tsl_den += w_sl;
+                let w_sl_t = w_sl * t_kev;
+                if w_sl.is_finite() && w_sl_t.is_finite() {
+                    a.tsl_num += w_sl_t;
+                    a.tsl_den += w_sl;
+                }
             }
             // Mass-weighted hot gas temperature
             let mass_proxy = cell.nh_cm3 * cell.vol_cm3;
-            a.tmw_num += mass_proxy * t_kev;
-            a.tmw_den += mass_proxy;
+            let mass_t = mass_proxy * t_kev;
+            if mass_proxy.is_finite() && mass_t.is_finite() {
+                a.tmw_num += mass_t;
+                a.tmw_den += mass_proxy;
+            }
 
             // Thermal bremsstrahlung continuum evaluated at rest energy E_rest = E_obs * (1 + z)
             // Using uniform energy grid recurrence for exp(-E_rest / T_keV) and separable Gaunt factor.
             let x_0 = e_rest_0 * inv_t_kev;
-            if x_0 < 70.0 {
+            if x_0.is_finite() && x_0 < 70.0 {
                 let cont_pref = BREMS_PREFACTOR_CGS * ne_nh_v * inv_sqrt_t * one_plus_z;
                 let dx = de_rest * inv_t_kev;
-                let exp_step = (-dx).exp();
-                let mut exp_val = (-x_0).exp();
-                let mut x = x_0;
-                for j in 0..n_bins {
-                    if x >= 70.0 {
-                        break;
+                if cont_pref.is_finite() && dx.is_finite() {
+                    let exp_step = (-dx).exp();
+                    let mut exp_val = (-x_0).exp();
+                    let mut x = x_0;
+                    for j in 0..n_bins {
+                        if x >= 70.0 {
+                            break;
+                        }
+                        let g_ff = (t_pow * e_rest_pow_neg03[j]).clamp(0.75, 2.5);
+                        let cont_add = cont_pref * g_ff * exp_val;
+                        if cont_add.is_finite() {
+                            a.cont[j] += cont_add;
+                        }
+                        exp_val *= exp_step;
+                        x += dx;
                     }
-                    let g_ff = (t_pow * e_rest_pow_neg03[j]).clamp(0.75, 2.5);
-                    a.cont[j] += cont_pref * g_ff * exp_val;
-                    exp_val *= exp_step;
-                    x += dx;
                 }
             }
 
@@ -1046,18 +1070,29 @@ pub fn synthesize_xray_microcalorimeter(
                 return a;
             }
 
-            a.w_line_sum += l_line;
-            a.w_v_sum += l_line * cell.v_los_kms;
-            a.w_v2_sum += l_line * cell.v_los_kms * cell.v_los_kms;
-            a.w_t_line_sum += l_line * t_kev;
+            let lv = l_line * cell.v_los_kms;
+            let lv2 = lv * cell.v_los_kms;
+            let lt = l_line * t_kev;
+            if lv.is_finite() && lv2.is_finite() && lt.is_finite() {
+                a.w_line_sum += l_line;
+                a.w_v_sum += lv;
+                a.w_v2_sum += lv2;
+                a.w_t_line_sum += lt;
+            }
 
             let doppler = 1.0 - cell.v_los_kms * inv_c_kms;
+            if !doppler.is_finite() {
+                return a;
+            }
             let th_frac = (t_kev * inv_ion_mass_kev).max(0.0).sqrt();
 
             for ci in 0..n_comps {
                 let e_obs_c = comp_obs_e[ci];
                 let l_comp = l_line * comp_weight[ci];
                 let e_i = e_obs_c * doppler;
+                if !l_comp.is_finite() || !e_i.is_finite() {
+                    continue;
+                }
                 let sigma_th = e_obs_c * th_frac;
                 let sigma_th2 = sigma_th * sigma_th;
                 let sigma_tot = (sigma_th2 + sigma_lsf2).sqrt().max(1e-7);
@@ -1065,44 +1100,55 @@ pub fn synthesize_xray_microcalorimeter(
 
                 // Convolved instrument profile
                 let half_span_tot = 5.5 * sigma_tot;
-                let j0 = (((e_i - half_span_tot - e_min) * inv_de).floor() as isize).max(0) as usize;
-                let j1 = (((e_i + half_span_tot - e_min) * inv_de).ceil() as isize)
-                    .min((n_bins - 1) as isize)
-                    .max(0) as usize;
-                let norm_tot = l_comp * inv_sqrt_2pi / sigma_tot;
-                let inv_2s2_tot = 0.5 / (sigma_tot * sigma_tot);
-                add_gaussian_recurrence(
-                    &mut a.conv_line,
-                    e_min,
-                    de,
-                    inv_de,
-                    j0,
-                    j1,
-                    e_i,
-                    norm_tot,
-                    inv_2s2_tot,
-                );
+                let j0_f = (e_i - half_span_tot - e_min) * inv_de;
+                let j1_f = (e_i + half_span_tot - e_min) * inv_de;
+                if j0_f.is_finite() && j1_f.is_finite() && j1_f >= 0.0 && j0_f <= (n_bins - 1) as f64 {
+                    let j0 = (j0_f.floor() as isize).max(0) as usize;
+                    let j1 = (j1_f.ceil() as isize)
+                        .min((n_bins - 1) as isize)
+                        .max(0) as usize;
+                    let norm_tot = l_comp * inv_sqrt_2pi / sigma_tot;
+                    let inv_2s2_tot = 0.5 / (sigma_tot * sigma_tot);
+                    if norm_tot.is_finite() && inv_2s2_tot.is_finite() {
+                        add_gaussian_recurrence(
+                            &mut a.conv_line,
+                            e_min,
+                            de,
+                            inv_de,
+                            j0,
+                            j1,
+                            e_i,
+                            norm_tot,
+                            inv_2s2_tot,
+                        );
+                    }
+                }
 
                 // Intrinsic (un-convolved) thermal + Doppler profile
                 let half_span_intr = 5.5 * sigma_intr;
-                let k0 =
-                    (((e_i - half_span_intr - e_min) * inv_de).floor() as isize).max(0) as usize;
-                let k1 = (((e_i + half_span_intr - e_min) * inv_de).ceil() as isize)
-                    .min((n_bins - 1) as isize)
-                    .max(0) as usize;
-                let norm_intr = l_comp * inv_sqrt_2pi / sigma_intr;
-                let inv_2s2_intr = 0.5 / (sigma_intr * sigma_intr);
-                add_gaussian_recurrence(
-                    &mut a.intr_line,
-                    e_min,
-                    de,
-                    inv_de,
-                    k0,
-                    k1,
-                    e_i,
-                    norm_intr,
-                    inv_2s2_intr,
-                );
+                let k0_f = (e_i - half_span_intr - e_min) * inv_de;
+                let k1_f = (e_i + half_span_intr - e_min) * inv_de;
+                if k0_f.is_finite() && k1_f.is_finite() && k1_f >= 0.0 && k0_f <= (n_bins - 1) as f64 {
+                    let k0 = (k0_f.floor() as isize).max(0) as usize;
+                    let k1 = (k1_f.ceil() as isize)
+                        .min((n_bins - 1) as isize)
+                        .max(0) as usize;
+                    let norm_intr = l_comp * inv_sqrt_2pi / sigma_intr;
+                    let inv_2s2_intr = 0.5 / (sigma_intr * sigma_intr);
+                    if norm_intr.is_finite() && inv_2s2_intr.is_finite() {
+                        add_gaussian_recurrence(
+                            &mut a.intr_line,
+                            e_min,
+                            de,
+                            inv_de,
+                            k0,
+                            k1,
+                            e_i,
+                            norm_intr,
+                            inv_2s2_intr,
+                        );
+                    }
+                }
             }
 
             a
@@ -1126,31 +1172,37 @@ pub fn synthesize_xray_microcalorimeter(
             a
         });
 
-    let true_v_bulk_kms = if acc.w_line_sum > 0.0 {
-        acc.w_v_sum / acc.w_line_sum
+    let true_v_bulk_kms = if acc.w_line_sum.is_finite() && acc.w_line_sum > 0.0 {
+        let v = acc.w_v_sum / acc.w_line_sum;
+        if v.is_finite() { v } else { 0.0 }
     } else {
         0.0
     };
-    let true_sigma_turb_kms = if acc.w_line_sum > 0.0 {
+    let true_sigma_turb_kms = if acc.w_line_sum.is_finite() && acc.w_line_sum > 0.0 {
         let mean_v2 = acc.w_v2_sum / acc.w_line_sum;
-        (mean_v2 - true_v_bulk_kms * true_v_bulk_kms).max(0.0).sqrt()
+        let s = (mean_v2 - true_v_bulk_kms * true_v_bulk_kms).max(0.0).sqrt();
+        if s.is_finite() { s } else { 0.0 }
     } else {
         0.0
     };
-    let t_line_kev = if acc.w_line_sum > 0.0 {
-        acc.w_t_line_sum / acc.w_line_sum
-    } else if acc.tmw_den > 0.0 {
-        acc.tmw_num / acc.tmw_den
+    let t_line_kev = if acc.w_line_sum.is_finite() && acc.w_line_sum > 0.0 {
+        let t = acc.w_t_line_sum / acc.w_line_sum;
+        if t.is_finite() { t } else { 0.0 }
+    } else if acc.tmw_den.is_finite() && acc.tmw_den > 0.0 {
+        let t = acc.tmw_num / acc.tmw_den;
+        if t.is_finite() { t } else { 0.0 }
     } else {
         0.0
     };
-    let t_mw_kev = if acc.tmw_den > 0.0 {
-        acc.tmw_num / acc.tmw_den
+    let t_mw_kev = if acc.tmw_den.is_finite() && acc.tmw_den > 0.0 {
+        let t = acc.tmw_num / acc.tmw_den;
+        if t.is_finite() { t } else { t_line_kev }
     } else {
         t_line_kev
     };
-    let t_sl_kev = if acc.tsl_den > 0.0 {
-        acc.tsl_num / acc.tsl_den
+    let t_sl_kev = if acc.tsl_den.is_finite() && acc.tsl_den > 0.0 {
+        let t = acc.tsl_num / acc.tsl_den;
+        if t.is_finite() { t } else { t_mw_kev }
     } else {
         t_mw_kev
     };
@@ -1223,9 +1275,15 @@ fn recover_microcalorimeter_kinematics(
     let rel_sum = complex.total_rel_strength().max(1e-12);
     let e0_rest = complex.rest_energy_kev();
     let e0_obs = e0_rest * inv_1pz;
+    if !e0_obs.is_finite() || e0_obs <= 0.0 {
+        return (0.0, 0.0);
+    }
     let de = (energy_kev[n - 1] - energy_kev[0]) / ((n - 1) as f64);
-    let total_line_area: f64 = line_flux.iter().sum::<f64>() * de;
-    if total_line_area <= 0.0 {
+    if !de.is_finite() || de <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let total_line_area: f64 = line_flux[..n].iter().sum::<f64>() * de;
+    if !total_line_area.is_finite() || total_line_area <= 0.0 {
         return (0.0, 0.0);
     }
 
@@ -1432,7 +1490,14 @@ fn recover_microcalorimeter_kinematics(
     let sigma_turb_e2 = (sigma_obs * sigma_obs - sigma_th_mw * sigma_th_mw - sigma_lsf2).max(0.0);
     let sigma_turb_kms = C_KMS * sigma_turb_e2.sqrt() / e0_obs;
 
-    (v_bulk, sigma_turb_kms)
+    (
+        if v_bulk.is_finite() { v_bulk } else { 0.0 },
+        if sigma_turb_kms.is_finite() {
+            sigma_turb_kms
+        } else {
+            0.0
+        },
+    )
 }
 
 /// Solve a 3x3 linear system `A x = b` via Gaussian elimination with partial pivoting.
@@ -2614,5 +2679,194 @@ mod tests {
         assert!((spec_c.lx_soft_erg_s - spec_s.lx_soft_erg_s).abs() <= 1e-12 * spec_c.lx_soft_erg_s);
         assert!((spec_c.lx_hard_erg_s - spec_s.lx_hard_erg_s).abs() <= 1e-12 * spec_c.lx_hard_erg_s);
         assert!((spec_c.recovered_v_bulk_kms - spec_s.recovered_v_bulk_kms).abs() < 1e-6);
+    }
+
+    #[test]
+    fn r8_xray_zero_negative_nan_inf_and_empty_edge_cases() {
+        // 1. Empty snapshot extracts zero cells cleanly
+        let mut empty_snap = GasSnapshot::generate_synthetic_icm(4, 1);
+        empty_snap.x_kpc.clear();
+        empty_snap.y_kpc.clear();
+        empty_snap.z_kpc.clear();
+        empty_snap.vx_kms.clear();
+        empty_snap.vy_kms.clear();
+        empty_snap.vz_kms.clear();
+        empty_snap.nh_cm3.clear();
+        empty_snap.temp_k.clear();
+        empty_snap.metallicity_zsun.clear();
+        empty_snap.hsml_kpc.clear();
+        empty_snap.mass_msun.clear();
+        empty_snap.x_hi.clear();
+        empty_snap.ne_cm3.clear();
+        empty_snap.sfr_msun_yr.clear();
+        empty_snap.meta.num_cells = 0;
+        let ext_empty = extract_beam_cells_with_options(
+            &empty_snap,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            0.0,
+            25.0,
+            Some(100.0),
+            Some(XrayLineComplex::FeXXV),
+        );
+        assert!(ext_empty.cells.is_empty());
+
+        // 2. Non-finite/negative beam parameters still yield finite extraction
+        let snap = GasSnapshot::generate_synthetic_icm(32, 7);
+        let ext_bad_ap = extract_beam_cells_with_options(
+            &snap,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            Some(f64::NAN),
+            Some(XrayLineComplex::OVII),
+        );
+        assert!(ext_bad_ap.requested_aperture_kpc.is_finite() && ext_bad_ap.requested_aperture_kpc > 0.0);
+        assert!(ext_bad_ap.effective_aperture_kpc.is_finite() && ext_bad_ap.effective_aperture_kpc > 0.0);
+
+        // 3. Zero/negative/NaN/Inf density, temperature, metallicity, and huge overflow scalars
+        for &bad in &[0.0, -1.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(bremsstrahlung_emissivity_cgs(bad, 1e-3, 1e7, 1.0), 0.0);
+            assert_eq!(bremsstrahlung_emissivity_cgs(1e-3, bad, 1e7, 1.0), 0.0);
+            assert_eq!(bremsstrahlung_emissivity_cgs(1e-3, 1e-3, bad, 1.0), 0.0);
+            assert_eq!(bremsstrahlung_emissivity_cgs(1e-3, 1e-3, 1e7, bad), 0.0);
+            assert_eq!(xray_cooling_soft_cgs(bad, 1.0), 0.0);
+            assert_eq!(xray_cooling_hard_cgs(bad, 1.0), 0.0);
+            assert_eq!(
+                line_complex_emissivity_cgs(XrayLineComplex::FeXXV, bad, 1e-3, 4e7, 1.0),
+                0.0
+            );
+            assert_eq!(
+                line_complex_emissivity_cgs(XrayLineComplex::FeXXV, 1e-3, bad, 4e7, 1.0),
+                0.0
+            );
+            assert_eq!(
+                line_complex_emissivity_cgs(XrayLineComplex::FeXXV, 1e-3, 1e-3, bad, 1.0),
+                0.0
+            );
+            assert_eq!(
+                line_complex_emissivity_cgs(XrayLineComplex::FeXXV, 1e-3, 1e-3, 4e7, bad),
+                0.0
+            );
+            assert!(xray_cooling_soft_cgs(1e7, bad).is_finite());
+            assert!(xray_cooling_hard_cgs(4e7, bad).is_finite());
+        }
+        // Overflowing products return finite 0.0 rather than +Inf
+        assert_eq!(bremsstrahlung_emissivity_cgs(1e200, 1e200, 1e7, 1.0), 0.0);
+        assert_eq!(
+            line_complex_emissivity_cgs(XrayLineComplex::FeXXV, 1e200, 1e200, 4e7, 1.0),
+            0.0
+        );
+        assert!(xray_cooling_soft_cgs(f64::MAX, 1.0).is_finite());
+        assert!(xray_cooling_hard_cgs(f64::MAX, 1.0).is_finite());
+
+        // 4. All-zero / all-negative / primordial Z=0 / overflowing finite XrayBeamCell slices
+        let degenerate_sets = [
+            vec![XrayBeamCell {
+                ne_cm3: 0.0,
+                nh_cm3: 0.0,
+                temp_k: 0.0,
+                metallicity_zsun: 0.0,
+                line_metallicity_zsun: 0.0,
+                v_los_kms: 0.0,
+                vol_cm3: 0.0,
+            }],
+            vec![XrayBeamCell {
+                ne_cm3: -1e-3,
+                nh_cm3: -1e-3,
+                temp_k: -1e7,
+                metallicity_zsun: -0.5,
+                line_metallicity_zsun: -0.5,
+                v_los_kms: 0.0,
+                vol_cm3: -1e65,
+            }],
+            vec![XrayBeamCell {
+                ne_cm3: 1e150,
+                nh_cm3: 1e150,
+                temp_k: f64::MAX,
+                metallicity_zsun: f64::MAX,
+                line_metallicity_zsun: f64::MAX,
+                v_los_kms: 1e200,
+                vol_cm3: 1.0,
+            }],
+            vec![XrayBeamCell {
+                ne_cm3: 1e-100,
+                nh_cm3: 1e200,
+                temp_k: 4e7,
+                metallicity_zsun: 1e250,
+                line_metallicity_zsun: 1e250,
+                v_los_kms: 1e200,
+                vol_cm3: 1e200,
+            }],
+        ];
+        for cells in &degenerate_sets {
+            let spec = synthesize_xray_microcalorimeter(cells, &XraySynthesisConfig::default());
+            assert!(spec.flux.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(spec.intrinsic_flux.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(spec.continuum.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(spec.recovered_v_bulk_kms.is_finite());
+            assert!(spec.recovered_sigma_turb_kms.is_finite());
+            assert!(spec.true_v_bulk_kms.is_finite());
+            assert!(spec.true_sigma_turb_kms.is_finite());
+            assert!(spec.t_sl_kev.is_finite());
+            assert!(spec.t_mw_kev.is_finite());
+            assert!(spec.lx_soft_erg_s.is_finite());
+            assert!(spec.lx_hard_erg_s.is_finite());
+        }
+
+        // Primordial Z = 0 gas keeps bremsstrahlung continuum & cooling without line emission
+        let primordial = vec![XrayBeamCell {
+            ne_cm3: 2e-3,
+            nh_cm3: 1.7e-3,
+            temp_k: 4e7,
+            metallicity_zsun: 0.0,
+            line_metallicity_zsun: 0.0,
+            v_los_kms: 50.0,
+            vol_cm3: 1e66,
+        }];
+        let p_spec = synthesize_xray_microcalorimeter(&primordial, &XraySynthesisConfig::default());
+        assert!(p_spec.lx_soft_erg_s > 0.0 && p_spec.lx_hard_erg_s > 0.0);
+        assert_eq!(p_spec.flux, p_spec.continuum);
+        assert_eq!(p_spec.true_v_bulk_kms, 0.0);
+        assert_eq!(p_spec.recovered_v_bulk_kms, 0.0);
+
+        // Extreme redshift (underflowing e0_obs) and NaN/Inf/negative redshift stay finite
+        let valid = synthetic_turbulent_beam(64, 50.0, 120.0, 4.0);
+        for &z in &[-1.0, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
+            let spec = synthesize_xray_microcalorimeter(
+                &valid,
+                &XraySynthesisConfig {
+                    instrument: XrayInstrument::Lem,
+                    line_complex: XrayLineComplex::OVII,
+                    redshift: z,
+                    num_bins: 128,
+                },
+            );
+            assert!(spec.flux.iter().all(|v| v.is_finite() && *v >= 0.0));
+            assert!(spec.recovered_v_bulk_kms.is_finite());
+            assert!(spec.recovered_sigma_turb_kms.is_finite());
+        }
+
+        // Direct recover_microcalorimeter_kinematics guards on NaN flux and non-positive grid
+        assert_eq!(
+            recover_microcalorimeter_kinematics(&[], &[], XrayLineComplex::FeXXV, 0.0, 0.002, 4.0),
+            (0.0, 0.0)
+        );
+        let e_grid: Vec<f64> = (0..32).map(|i| 6.5 + 0.01 * i as f64).collect();
+        let mut nan_flux = vec![1.0_f64; 32];
+        nan_flux[5] = f64::NAN;
+        assert_eq!(
+            recover_microcalorimeter_kinematics(&e_grid, &nan_flux, XrayLineComplex::FeXXV, 0.0, 0.002, 4.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            recover_microcalorimeter_kinematics(&vec![6.7; 32], &vec![1.0; 32], XrayLineComplex::FeXXV, 0.0, 0.002, 4.0),
+            (0.0, 0.0)
+        );
     }
 }
