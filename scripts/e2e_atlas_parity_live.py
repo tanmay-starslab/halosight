@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import multiprocessing as mp
 import os
 import re
@@ -52,32 +53,112 @@ def galaxies():
     return json.loads(GAL.read_text())["galaxies"]
 
 
+def _validate_http_url(url: str) -> str:
+    """Validate that a URL uses http:// or https:// with a clean host and valid port."""
+    if not isinstance(url, str):
+        raise ValueError(f"Invalid URL {url!r}: expected a string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("Invalid URL: control characters are not allowed")
+    cleaned = url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Invalid URL {url!r}: only http:// and https:// URLs with a host are allowed")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Invalid URL: embedded credentials (userinfo) are not allowed")
+    if "\\" in parsed.netloc:
+        raise ValueError("Invalid URL: backslash is not allowed in host authority")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in URL {url!r}: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port {port} in URL {url!r}: must be in 1..=65535")
+    return cleaned
+
+
+def _validate_hf_url(url: str) -> str:
+    """Validate that a URL is a safe https:// URL confined to HF_PREFIX without '..' segments."""
+    cleaned = _validate_http_url(url)
+    if not cleaned.startswith(HF_PREFIX):
+        raise ValueError(f"URL {url!r} is outside {HF_PREFIX}")
+    decoded_path = urllib.parse.unquote(urllib.parse.urlsplit(cleaned).path)
+    if ".." in decoded_path.split("/"):
+        raise ValueError(f"URL {url!r} contains path traversal segment")
+    return cleaned
+
+
+def _parse_retry_after(headers, fallback: float, max_seconds: float = 60.0) -> float:
+    """Parse numeric Retry-After seconds safely, falling back on missing/non-numeric/non-finite values."""
+    if not headers:
+        return min(max_seconds, fallback)
+    raw = str(headers.get("Retry-After") or "").strip()
+    if not raw:
+        return min(max_seconds, fallback)
+    try:
+        val = float(raw)
+    except ValueError:
+        return min(max_seconds, fallback)
+    if not math.isfinite(val) or val < 0.0:
+        return min(max_seconds, fallback)
+    return min(max_seconds, val)
+
+
+def _parse_size(spec: str) -> list[int]:
+    """Parse a positive integer canvas size formatted as 'WxH'."""
+    parts = spec.lower().split("x")
+    if len(parts) != 2 or not all(p.strip().isascii() and p.strip().isdigit() for p in parts):
+        raise ValueError(f"Invalid --size {spec!r}: expected WxH with positive integers")
+    w, h = int(parts[0]), int(parts[1])
+    if w <= 0 or h <= 0:
+        raise ValueError(f"Invalid --size {spec!r}: width and height must be positive")
+    return [w, h]
+
+
 # ---------------------------------------------------------------- static servers with a retrying Hugging Face cache
 def hf_fetch(url: str, cache: Path) -> tuple[Path, str]:
     """Download url once into cache (shared by every process); retry 429 and 5xx with backoff. Returns (file, content type)."""
-    f = cache / hashlib.sha1(url.encode(), usedforsecurity=False).hexdigest()
-    if f.exists():
-        return f, f.with_suffix(".ct").read_text()
-    last = None
+    clean_url = _validate_http_url(url)
+    cache.mkdir(parents=True, exist_ok=True)
+    # nosemgrep: python.lang.security.insecure-hash-algorithms.insecure-hash-algorithm-sha1
+    f = cache / hashlib.sha1(clean_url.encode(), usedforsecurity=False).hexdigest()
+    ct_path = f.with_suffix(".ct")
+    if f.exists() and ct_path.exists():
+        return f, ct_path.read_text(encoding="utf-8")
+    last: Exception | None = None
     for k in range(7):
+        tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        ct_tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.ct.tmp")
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "halosight-atlas-parity"}), timeout=180) as r:
-                tmp = f.with_name(f"{f.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            req = urllib.request.Request(clean_url, headers={"User-Agent": "halosight-atlas-parity"})
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            with urllib.request.urlopen(req, timeout=180) as r:  # nosec B310
                 with open(tmp, "wb") as o:
                     shutil.copyfileobj(r, o, 1 << 20)
-                ct = r.headers.get("Content-Type", "application/octet-stream")
-            f.with_suffix(".ct").write_text(ct)
+                ct = (r.headers.get("Content-Type") if r.headers else None) or "application/octet-stream"
+            ct_tmp.write_text(ct, encoding="utf-8")
             os.replace(tmp, f)
+            os.replace(ct_tmp, ct_path)
             return f, ct
         except urllib.error.HTTPError as e:
             last = e
             if e.code == 404 or (e.code < 500 and e.code != 429):
                 raise
-            time.sleep(min(60, float(e.headers.get("Retry-After") or 2 ** (k + 1))))
+            delay = _parse_retry_after(e.headers, float(2 ** (k + 1)))
+            e.close()
+            time.sleep(delay)
         except Exception as e:  # network blips
             last = e
             time.sleep(2 ** (k + 1))
-    raise last
+        finally:
+            for leftover in (tmp, ct_tmp):
+                if leftover.exists():
+                    try:
+                        leftover.unlink()
+                    except OSError:
+                        pass
+    if last is not None:
+        raise last
+    raise RuntimeError(f"Failed to fetch {clean_url}")
 
 
 def serve(directory: Path, cache: Path) -> ThreadingHTTPServer:
@@ -97,7 +178,9 @@ def serve(directory: Path, cache: Path) -> ThreadingHTTPServer:
             if u.path != "/api/hf-cache":
                 return super().do_GET()
             url = urllib.parse.parse_qs(u.query).get("url", [""])[0]
-            if not url.startswith(HF_PREFIX):
+            try:
+                url = _validate_hf_url(url)
+            except ValueError:
                 return s.send_error(403)
             try:
                 f, ct = hf_fetch(url, cache)
@@ -234,17 +317,26 @@ def star_gz_gaps(manifest_urls: list[str], cache: Path) -> list[str]:
     for mu in dict.fromkeys(manifest_urls):
         u = urllib.parse.urlparse(mu)
         murl = urllib.parse.parse_qs(u.query).get("url", [mu])[0] if u.path == "/api/hf-cache" else mu
-        if not murl.startswith(HF_PREFIX):
+        try:
+            murl = _validate_hf_url(murl)
+        except ValueError:
             continue
         try:
             m = json.loads(hf_fetch(murl, cache)[0].read_bytes())
         except Exception:
             continue
+        if not isinstance(m, dict):
+            continue
         base = murl.rsplit("/", 1)[0] + "/"
         for c in walk_cubes(m.get("stars") or {}, "/stars"):  # tng50-viz/2 keeps star cubes under stars.cubes
             if c["gz"]:
                 try:
-                    hf_head(urllib.parse.urljoin(base, c["gz"]))
+                    gz_url = _validate_hf_url(urllib.parse.urljoin(base, c["gz"]))
+                except ValueError:
+                    gaps.append(c["gz"])
+                    continue
+                try:
+                    hf_head(gz_url)
                 except urllib.error.HTTPError as e:
                     if e.code == 404:
                         gaps.append(c["gz"])
@@ -255,7 +347,7 @@ def walk_cubes(o, name=""):
     """Every dict in a manifest that has a gz.path, with the key path it sits under."""
     if isinstance(o, dict):
         gz = o.get("gz")
-        if isinstance(gz, dict) and gz.get("path"):
+        if isinstance(gz, dict) and isinstance(gz.get("path"), str) and gz["path"].strip():
             yield dict(name=name, gz=gz["path"])
         for k, v in o.items():
             yield from walk_cubes(v, f"{name}/{k}")
@@ -265,23 +357,30 @@ def walk_cubes(o, name=""):
 
 
 def hf_head(url: str):
+    clean_url = _validate_http_url(url)
     for k in range(6):
         try:
-            with urllib.request.urlopen(urllib.request.Request(url, method="HEAD", headers={"User-Agent": "halosight-atlas-parity"}), timeout=60):
+            req = urllib.request.Request(clean_url, method="HEAD", headers={"User-Agent": "halosight-atlas-parity"})
+            # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+            with urllib.request.urlopen(req, timeout=60):  # nosec B310
                 return
         except urllib.error.HTTPError as e:
             if e.code != 429 and e.code < 500:
                 raise
-            time.sleep(min(60, 2 ** (k + 1)))
-    raise urllib.error.HTTPError(url, 429, "rate limited", None, None)
+            delay = _parse_retry_after(e.headers, float(2 ** (k + 1)))
+            e.close()
+            time.sleep(delay)
+    raise urllib.error.HTTPError(clean_url, 429, "rate limited", None, None)
 
 
 # ---------------------------------------------------------------- comparison and montages
 def compare(a_png: str, h_png: str):
     import numpy as np
     from PIL import Image
-    a = Image.open(a_png).convert("RGB")
-    h = Image.open(h_png).convert("RGB")
+    with Image.open(a_png) as img_a:
+        a = img_a.convert("RGB")
+    with Image.open(h_png) as img_h:
+        h = img_h.convert("RGB")
     if h.size != a.size:  # the portal's software-GL branch draws at half the pixel ratio; upscale it to the Atlas frame
         h = h.resize(a.size, Image.BILINEAR)
     A, H = np.asarray(a, np.int16), np.asarray(h, np.int16)
@@ -329,6 +428,19 @@ def main() -> int:
     except ImportError as e:
         print(f"ERROR: Playwright, NumPy and Pillow are required ({e})", file=sys.stderr)
         return 2
+    try:
+        size = _parse_size(a.size)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    views = [v.strip() for v in a.views.split(",") if v.strip()]
+    orients = [o.strip() for o in a.orient.split(",") if o.strip()]
+    if not views or any(v not in VIEWS for v in views):
+        print(f"ERROR: invalid --views {a.views!r} (known: {sorted(VIEWS)})", file=sys.stderr)
+        return 2
+    if not orients or a.jobs < 1 or a.n < 0 or a.settle <= 0 or a.timeout <= 0 or not math.isfinite(a.mean_tol) or a.mean_tol < 0:
+        print("ERROR: invalid numeric or orientation arguments", file=sys.stderr)
+        return 2
     want = [s for s in a.only.split(",") if s]
     gal = [g for g in galaxies() if g["label"] in want] if want else galaxies()[: a.n]
     if want and len(gal) != len(want):
@@ -342,10 +454,9 @@ def main() -> int:
         adir, sha = atlas_dir(a.atlas_dir, tmp)
         hs_sha = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
         servers = {"atlas": serve(adir, cache), "halosight": serve(halosight_dir(tmp), cache)}
-        size = [int(x) for x in a.size.split("x")]
-        print(f"Atlas {sha}, HaloSight {hs_sha}, {len(gal)} galaxies, views {a.views} x {a.orient}, canvas {a.size}, software GL")
+        print(f"Atlas {sha}, HaloSight {hs_sha}, {len(gal)} galaxies, views {','.join(views)} x {','.join(orients)}, canvas {a.size}, software GL")
         jobs = [dict(build=b, label=g["label"], hash=g["hash"], port=servers[b].server_address[1], out=str(a.out / "raw"), size=size,
-                     views=a.views.split(","), orient=a.orient.split(","), settle=a.settle, timeout=a.timeout, no_gz=a.simulate_no_gz) for g in gal for b in ("atlas", "halosight")]
+                     views=views, orient=orients, settle=a.settle, timeout=a.timeout, no_gz=a.simulate_no_gz) for g in gal for b in ("atlas", "halosight")]
         with ProcessPoolExecutor(a.jobs, mp_context=mp.get_context("spawn")) as ex:
             results = list(ex.map(render_job, jobs))
         by = {(r["build"], r["label"]): r for r in results}

@@ -29,13 +29,16 @@ from __future__ import annotations
 
 import argparse
 import gzip
+import io
 import json
+import math
 import statistics
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -176,23 +179,78 @@ DEFAULT_RUN_SAMPLE_TOOLKITS: tuple[str, ...] = (
 )
 
 
+MAX_DECODED_BYTES = 64 * 1024 * 1024
+
+
+def _validate_http_url(url: str, *, allow_query_fragment: bool = False) -> str:
+    """Validate that a URL uses http:// or https:// with a clean host and valid port."""
+    if not isinstance(url, str):
+        raise ValueError(f"Invalid URL {url!r}: expected a string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError("Invalid URL: control characters are not allowed")
+    cleaned = url.strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"Invalid URL {url!r}: only http:// and https:// URLs with a host are allowed")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Invalid URL: embedded credentials (userinfo) are not allowed")
+    if "\\" in parsed.netloc:
+        raise ValueError("Invalid URL: backslash is not allowed in host authority")
+    if not allow_query_fragment and (parsed.query or parsed.fragment):
+        raise ValueError("Invalid URL: query strings and fragments are not allowed in base_url")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in URL {url!r}: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid port {port} in URL {url!r}: must be in 1..=65535")
+    return cleaned
+
+
+def _validate_timeout(timeout: float) -> float:
+    if isinstance(timeout, bool):
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+    val = float(timeout)
+    if not math.isfinite(val) or val <= 0.0:
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+    return val
+
+
 def compute_gzip_savings_pct(wire_bytes: int, decoded_bytes: int) -> float:
     """Return gzip compression savings percentage (0.0 when uncompressed or empty)."""
-    if decoded_bytes <= 0 or wire_bytes <= 0:
+    if (
+        isinstance(wire_bytes, bool)
+        or isinstance(decoded_bytes, bool)
+        or not math.isfinite(wire_bytes)
+        or not math.isfinite(decoded_bytes)
+        or decoded_bytes <= 0
+        or wire_bytes <= 0
+    ):
         return 0.0
     return round((1.0 - (wire_bytes / decoded_bytes)) * 100.0, 2)
 
 
 def compute_speedup_ratio(cold_ms: float, warm_ms: float) -> float | None:
-    """Return ``cold_ms / warm_ms`` rounded to 2 decimals, or ``None`` if non-positive."""
-    if cold_ms <= 0.0 or warm_ms <= 0.0:
+    """Return ``cold_ms / warm_ms`` rounded to 2 decimals, or ``None`` if non-positive/non-finite."""
+    if (
+        isinstance(cold_ms, bool)
+        or isinstance(warm_ms, bool)
+        or not math.isfinite(cold_ms)
+        or not math.isfinite(warm_ms)
+        or cold_ms <= 0.0
+        or warm_ms <= 0.0
+    ):
         return None
     return round(cold_ms / warm_ms, 2)
 
 
-def _decode_body(raw: bytes, content_encoding: str) -> bytes:
+def _decode_body(raw: bytes, content_encoding: str, *, max_bytes: int = MAX_DECODED_BYTES) -> bytes:
     if "gzip" in content_encoding.lower() and raw.startswith(b"\x1f\x8b"):
-        return gzip.decompress(raw)
+        with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz:
+            decoded = gz.read(max_bytes + 1)
+        if len(decoded) > max_bytes:
+            raise ValueError(f"Decompressed gzip body exceeds {max_bytes} bytes")
+        return decoded
     return raw
 
 
@@ -205,11 +263,17 @@ def probe_http(
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Execute a single HTTP request with ``Accept-Encoding: gzip`` and return metrics."""
-    url = base_url.rstrip("/") + path
+    clean_base = _validate_http_url(base_url, allow_query_fragment=False).rstrip("/")
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        raise ValueError(f"Invalid request path {path!r}: must start with a single '/'")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in path):
+        raise ValueError("Invalid request path: control characters are not allowed")
+    valid_timeout = _validate_timeout(timeout)
+    url = _validate_http_url(clean_base + path, allow_query_fragment=True)
     headers: dict[str, str] = {"Accept-Encoding": "gzip"}
     body_bytes: bytes | None = None
     if payload is not None:
-        body_bytes = json.dumps(payload).encode("utf-8")
+        body_bytes = json.dumps(payload, allow_nan=False).encode("utf-8")
         headers["Content-Type"] = "application/json"
 
     req = urllib.request.Request(url, data=body_bytes, headers=headers, method=method)
@@ -220,20 +284,30 @@ def probe_http(
     error_msg: str | None = None
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        # nosemgrep: python.lang.security.audit.dynamic-urllib-use-detected.dynamic-urllib-use-detected
+        with urllib.request.urlopen(req, timeout=valid_timeout) as resp:  # nosec B310
             status_code = int(resp.status)
-            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()} if resp.headers else {}
             raw_bytes = resp.read()
     except urllib.error.HTTPError as exc:
-        status_code = int(exc.code)
-        resp_headers = {k.lower(): v for k, v in exc.headers.items()}
-        raw_bytes = exc.read()
+        try:
+            status_code = int(exc.code)
+            resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            raw_bytes = exc.read()
+        finally:
+            exc.close()
     except Exception as exc:  # noqa: BLE001
         error_msg = f"{type(exc).__name__}: {exc}"
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
     content_encoding = resp_headers.get("content-encoding", "")
-    decoded_bytes = _decode_body(raw_bytes, content_encoding) if raw_bytes else b""
+    decoded_bytes = b""
+    if raw_bytes:
+        try:
+            decoded_bytes = _decode_body(raw_bytes, content_encoding)
+        except (OSError, EOFError, zlib.error, ValueError) as exc:
+            error_msg = error_msg or f"{type(exc).__name__}: {exc}"
+            decoded_bytes = b""
 
     parsed_json: Any = None
     if decoded_bytes:
@@ -356,9 +430,14 @@ def _strip_json_payload(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _summarize_latencies(values: list[float]) -> dict[str, float]:
-    if not values:
+    clean = [
+        float(v)
+        for v in values
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    ]
+    if not clean:
         return {"min_ms": 0.0, "median_ms": 0.0, "p95_ms": 0.0, "max_ms": 0.0}
-    ordered = sorted(values)
+    ordered = sorted(clean)
     p95_idx = min(len(ordered) - 1, int(round(0.95 * (len(ordered) - 1))))
     return {
         "min_ms": round(ordered[0], 2),
@@ -379,6 +458,9 @@ def run_verification(
     timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Run the full live verification and benchmark matrix against ``base_url``."""
+    base_url = _validate_http_url(base_url, allow_query_fragment=False).rstrip("/")
+    hosted_base_url = _validate_http_url(hosted_base_url, allow_query_fragment=False)
+    timeout = _validate_timeout(timeout)
     started_at = datetime.now(timezone.utc).isoformat()
 
     # 1. Core endpoints (including #2201 cold/warm/refresh TTL cache verification)
@@ -514,7 +596,10 @@ def run_verification(
         },
         "raycast_ssrf_reject": {
             **_strip_json_payload(hosted_raycast_ssrf_res),
-            "rejected_400": hosted_raycast_ssrf_res["status_code"] == 400,
+            "rejected_400": (
+                hosted_raycast_ssrf_res["status_code"] == 400
+                and hosted_raycast_ssrf_res["error"] is None
+            ),
         },
     }
 
@@ -536,6 +621,7 @@ def run_verification(
                 "env_group": payload.get("env_group"),
                 "provenance": prov,
                 "status_code": res["status_code"],
+                "error": res["error"],
                 "latency_ms": res["latency_ms"],
                 "cache_status": res["cache_status"],
                 "gzip_enabled": res["gzip_enabled"],
@@ -543,6 +629,7 @@ def run_verification(
                 "decoded_bytes": res["decoded_bytes"],
                 "gzip_savings_pct": res["gzip_savings_pct"],
                 "warm_status_code": warm_res["status_code"],
+                "warm_error": warm_res["error"],
                 "warm_latency_ms": warm_res["latency_ms"],
                 "warm_cache_status": warm_res["cache_status"],
                 "warm_gzip_enabled": warm_res["gzip_enabled"],
@@ -572,6 +659,7 @@ def run_verification(
                 "engine_mode": payload.get("engine_mode") or payload.get("mode"),
                 "provenance": prov,
                 "status_code": res["status_code"],
+                "error": res["error"],
                 "latency_ms": res["latency_ms"],
                 "gzip_enabled": res["gzip_enabled"],
                 "wire_bytes": res["wire_bytes"],
@@ -599,6 +687,7 @@ def run_verification(
                 "engine_mode": up_json.get("engine_mode"),
                 "provenance": classify_run_provenance(up_json),
                 "status_code": up_res["status_code"],
+                "error": up_res["error"],
                 "latency_ms": up_res["latency_ms"],
                 "gzip_enabled": up_res["gzip_enabled"],
                 "wire_bytes": up_res["wire_bytes"],
@@ -608,8 +697,12 @@ def run_verification(
         )
 
     # Aggregate summary
-    status_ok = sum(1 for r in toolkit_status_rows if r["status_code"] == 200)
-    status_warm_ok = sum(1 for r in toolkit_status_rows if r["warm_status_code"] == 200)
+    status_ok = sum(
+        1 for r in toolkit_status_rows if r["status_code"] == 200 and r["error"] is None
+    )
+    status_warm_ok = sum(
+        1 for r in toolkit_status_rows if r["warm_status_code"] == 200 and r["warm_error"] is None
+    )
     status_cold_miss = sum(1 for r in toolkit_status_rows if r["cache_status"] == "MISS")
     status_warm_hit = sum(1 for r in toolkit_status_rows if r["warm_cache_status"] == "HIT")
     status_cache_header_present = any(
@@ -620,7 +713,9 @@ def run_verification(
     status_real_upstream = sum(1 for r in toolkit_status_rows if r["provenance"] == "real_upstream")
     uv_status_rows = [r for r in toolkit_status_rows if r["uv_managed"]]
     bin_status_rows = [r for r in toolkit_status_rows if r["compiled_binary"]]
-    run_ok = sum(1 for r in toolkit_run_rows if r["status_code"] == 200)
+    run_ok = sum(
+        1 for r in toolkit_run_rows if r["status_code"] == 200 and r["error"] is None
+    )
 
     status_cold_summary = _summarize_latencies([r["latency_ms"] for r in toolkit_status_rows])
     status_warm_summary = _summarize_latencies([r["warm_latency_ms"] for r in toolkit_status_rows])
@@ -657,32 +752,48 @@ def run_verification(
         )
     )
 
-    hosted_live_ok = (
-        hosted_raycast_live_res["status_code"] == 200 and live_rc_json.get("available") is True
-    ) or (
-        hosted_raycast_live_res["status_code"] == 404
-        and live_rc_json.get("source") == "hosted_option_b_unavailable"
+    hosted_live_ok = hosted_raycast_live_res["error"] is None and (
+        (
+            hosted_raycast_live_res["status_code"] == 200
+            and live_rc_json.get("available") is True
+        )
+        or (
+            hosted_raycast_live_res["status_code"] == 404
+            and live_rc_json.get("source") == "hosted_option_b_unavailable"
+        )
     )
     local_rc_json = (
         hosted_raycast_local_res["json"]
         if isinstance(hosted_raycast_local_res["json"], dict)
         else {}
     )
-    hosted_local_ok = hosted_raycast_local_res["status_code"] == 200 or (
-        hosted_raycast_local_res["status_code"] == 404
-        and local_rc_json.get("source") == "hosted_option_b_unavailable"
+    hosted_local_ok = hosted_raycast_local_res["error"] is None and (
+        hosted_raycast_local_res["status_code"] == 200
+        or (
+            hosted_raycast_local_res["status_code"] == 404
+            and local_rc_json.get("source") == "hosted_option_b_unavailable"
+        )
     )
-    upstream_exec_ok = all(r["status_code"] == 200 for r in upstream_exec_rows)
+    upstream_exec_ok = all(
+        r["status_code"] == 200 and r["error"] is None for r in upstream_exec_rows
+    )
 
     overall_ok = (
         health_res["status_code"] == 200
+        and health_res["error"] is None
         and backends_res["status_code"] == 200
+        and backends_res["error"] is None
         and backends_warm_res["status_code"] == 200
+        and backends_warm_res["error"] is None
         and backends_refresh_res["status_code"] == 200
+        and backends_refresh_res["error"] is None
         and backends_cache_ok
         and envs_res["status_code"] == 200
+        and envs_res["error"] is None
         and hosted_catalog_res["status_code"] == 200
+        and hosted_catalog_res["error"] is None
         and hosted_spectrum_res["status_code"] == 200
+        and hosted_spectrum_res["error"] is None
         and hosted_live_ok
         and hosted_local_ok
         and hosted_section["raycast_ssrf_reject"]["rejected_400"]
@@ -899,14 +1010,18 @@ def main(argv: list[str] | None = None) -> int:
         if args.toolkits.strip()
         else CANONICAL_TOOLKITS
     )
-    report = run_verification(
-        args.base_url,
-        hosted_base_url=args.hosted_base_url,
-        hosted_object_id=args.hosted_object_id,
-        toolkits=toolkits,
-        skip_upstream_exec=args.skip_upstream_exec,
-        timeout=args.timeout,
-    )
+    try:
+        report = run_verification(
+            args.base_url,
+            hosted_base_url=args.hosted_base_url,
+            hosted_object_id=args.hosted_object_id,
+            toolkits=toolkits,
+            skip_upstream_exec=args.skip_upstream_exec,
+            timeout=args.timeout,
+        )
+    except ValueError as exc:
+        print(f"[verify_live_upstream_matrix] ERROR: {exc}", file=sys.stderr)
+        return 2
 
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
