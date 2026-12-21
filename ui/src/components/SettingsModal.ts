@@ -2357,8 +2357,16 @@ export class SettingsModal {
     // Temperature & Max Output Tokens
     const tempInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]');
     this.listen(tempInput, 'change', () => {
-      if (!tempInput || tempInput.readOnly || tempInput.getAttribute('aria-disabled') === 'true') return;
+      if (!tempInput) return;
       const cur = settingsStore.get();
+      if (tempInput.readOnly || tempInput.getAttribute('aria-disabled') === 'true') {
+        const activeProfile = cur.aiProfiles[cur.aiProvider];
+        const caps = getAiModelCapabilities(cur.aiProvider, activeProfile?.modelId ?? '');
+        tempInput.value = String(
+          caps.fixedTemperature !== null ? caps.fixedTemperature : (activeProfile?.temperature ?? 0.2),
+        );
+        return;
+      }
       const n = parseFiniteInputNumber(tempInput.value);
       if (n !== null) {
         settingsStore.updateAiProviderProfile(cur.aiProvider, { temperature: n });
@@ -2427,9 +2435,10 @@ export class SettingsModal {
       const btn = this.el.querySelector<HTMLButtonElement>('[data-action="copy-mcp-config"]');
       const snippet = buildMcpBridgeSnippet(resolveAiToolsEndpointUrl(), settingsStore.get());
       const copied = await this.writeClipboardText(snippet);
+      if (this.destroyed) return;
       if (copied) {
         uisfx.play('select');
-        if (btn) {
+        if (btn && this.openState) {
           this.flashCopyButtonFeedback(btn, 'Copied!', 'Copy Config', 1500);
         }
         this.opts.onNotify?.('MCP config copied', 'Ready to paste into Orca, Claude Code, Codex, or Antigravity');
@@ -2580,9 +2589,10 @@ export class SettingsModal {
     this.listen(this.el.querySelector('[data-action="copy-offline-pack-cli"]'), 'click', async () => {
       const btn = this.el.querySelector<HTMLButtonElement>('[data-action="copy-offline-pack-cli"]');
       const copied = await this.writeClipboardText(OFFLINE_PACK_CLI_COMMAND);
+      if (this.destroyed) return;
       if (copied) {
         uisfx.play('select');
-        if (btn) {
+        if (btn && this.openState) {
           this.flashCopyButtonFeedback(btn, 'Copied', 'Copy Command', 1500);
         }
         this.opts.onNotify?.('CLI command copied', OFFLINE_PACK_CLI_COMMAND);
@@ -2873,6 +2883,7 @@ export class SettingsModal {
     fallbackOrig: string,
     durationMs: number,
   ): void {
+    if (this.destroyed || !this.openState) return;
     if (!btn.dataset.origLabel) {
       btn.dataset.origLabel = btn.textContent?.trim() || fallbackOrig;
     }
@@ -2884,6 +2895,7 @@ export class SettingsModal {
     btn.classList.add('is-copied');
     const timer = window.setTimeout(() => {
       this.copyBtnTimers.delete(btn);
+      if (this.destroyed) return;
       btn.textContent = btn.dataset.origLabel || fallbackOrig;
       btn.classList.remove('is-copied');
     }, durationMs);
@@ -3315,8 +3327,9 @@ export class SettingsModal {
     btn?: HTMLButtonElement,
   ): Promise<void> {
     const copied = await this.writeClipboardText(cmd);
+    if (this.destroyed) return;
     if (copied) {
-      if (btn) {
+      if (btn && this.openState) {
         this.flashCopyButtonFeedback(btn, 'Copied', 'Copy Cmd', 1400);
       }
       this.opts.onNotify?.(toastTitle, cmd);

@@ -283,10 +283,15 @@ describe('SettingsModal hardening (happy-dom)', () => {
         // Fixed-temperature models must ignore edits
         settingsStore.updateAiProviderProfile('anthropic', { modelId: 'claude-sonnet-4-20250514' });
         const fixedTemp = modal.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]')!;
+        const tempBeforeFixedEdit = settingsStore.get().aiProfiles.anthropic.temperature;
+        const fixedDomBefore = fixedTemp.value;
         fixedTemp.value = '0.1';
         fixedTemp.dispatchEvent(new Event('change', { bubbles: true }));
         assert.equal(fixedTemp.readOnly, true);
         assert.equal(fixedTemp.getAttribute('aria-disabled'), 'true');
+        assert.equal(settingsStore.get().aiProfiles.anthropic.temperature, tempBeforeFixedEdit);
+        assert.notEqual(settingsStore.get().aiProfiles.anthropic.temperature, 0.1);
+        assert.equal(fixedTemp.value, fixedDomBefore);
 
         // Range sliders reject raw empty/NaN/Infinity values (bypassing HTML range midpoint sanitization)
         // and clamp out-of-range values strictly to declared [min, max]
@@ -450,6 +455,7 @@ describe('SettingsModal hardening (happy-dom)', () => {
   it('cleans up listeners, timers, and store subscriptions across repeated open/close cycles and destroy()', async () => {
     await withDom(async ({ window, document }) => {
       const origFetch = globalThis.fetch;
+      const origClipboardDesc = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
       globalThis.fetch = (async () => new Response('{}', { status: 404 })) as typeof fetch;
       Object.defineProperty(navigator, 'clipboard', {
         value: { writeText: async () => {} },
@@ -495,12 +501,50 @@ describe('SettingsModal hardening (happy-dom)', () => {
           }
         }
 
+        // In-flight clipboard write resolved after close() must not spawn timers or mutate copy button
+        modal.open('ai_providers');
+        let releaseAfterClose!: () => void;
+        Object.defineProperty(navigator, 'clipboard', {
+          value: {
+            writeText: () =>
+              new Promise<void>((res) => {
+                releaseAfterClose = res;
+              }),
+          },
+          configurable: true,
+        });
+        const mcpCopyBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="copy-mcp-config"]')!;
+        mcpCopyBtn.click();
+        modal.close({ silent: true });
+        releaseAfterClose();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(probe.timers.size, 0, 'post-close clipboard resolution must not spawn timer');
+        assert.equal(mcpCopyBtn.textContent, 'Copy Config', 'post-close clipboard resolution must not mutate label');
+
+        // In-flight clipboard write resolved after destroy() must not spawn timers, mutate DOM, or notify
+        modal.open('ai_providers');
+        let releaseAfterDestroy!: () => void;
+        Object.defineProperty(navigator, 'clipboard', {
+          value: {
+            writeText: () =>
+              new Promise<void>((res) => {
+                releaseAfterDestroy = res;
+              }),
+          },
+          configurable: true,
+        });
+        mcpCopyBtn.click();
+
         // Destroy detaches element, stops store subscriptions, and removes all element listeners
         const retainedEl = modal.el;
         const notificationsBeforeDestroy = notified.length;
         modal.destroy();
         // Idempotent second destroy
         modal.destroy();
+        releaseAfterDestroy();
+        await new Promise((r) => setTimeout(r, 10));
+        assert.equal(mcpCopyBtn.textContent, 'Copy Config', 'post-destroy clipboard resolution must not mutate label');
+        assert.equal(notified.length, notificationsBeforeDestroy, 'post-destroy clipboard resolution must not notify');
 
         assert.equal(retainedEl.isConnected, false);
         assert.equal(probe.timers.size, 0);
@@ -539,6 +583,11 @@ describe('SettingsModal hardening (happy-dom)', () => {
         settingsStore.reset();
         store.patch({ swapPanes: false });
         globalThis.fetch = origFetch;
+        if (origClipboardDesc) {
+          Object.defineProperty(navigator, 'clipboard', origClipboardDesc);
+        } else {
+          delete (navigator as unknown as { clipboard?: unknown }).clipboard;
+        }
       }
     });
   });
