@@ -2,7 +2,10 @@
 // postMessage bridge for hosted 3D iframe shells (portals/local3d/index.html).
 
 export function compositeStageOverlays(baseCanvas, opts = {}) {
-  if (!baseCanvas || baseCanvas.width <= 0 || baseCanvas.height <= 0) return baseCanvas;
+  const bw = Number(baseCanvas?.width);
+  const bh = Number(baseCanvas?.height);
+  if (!baseCanvas || !Number.isFinite(bw) || !Number.isFinite(bh) || bw <= 0 || bh <= 0) return baseCanvas;
+  const safeOpts = opts && typeof opts === "object" ? opts : {};
   const {
     stageEl = null,
     webgpuCtrl = null,
@@ -11,13 +14,15 @@ export function compositeStageOverlays(baseCanvas, opts = {}) {
     voronoiCanvas = null,
     voronoiOpacity = 0.85,
     includeVoronoi = true,
-  } = opts;
+  } = safeOpts;
 
   const isVisibleCanvas = (el) => {
     if (!el || el === baseCanvas) return false;
     if (el.hidden) return false;
     if (el.style?.display === "none") return false;
-    return Number(el.width) > 0 && Number(el.height) > 0;
+    const w = Number(el.width);
+    const h = Number(el.height);
+    return Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0;
   };
 
   const wgpuModeActive = webgpuActive !== undefined
@@ -49,8 +54,8 @@ export function compositeStageOverlays(baseCanvas, opts = {}) {
     !vCanvas.hidden &&
     vCanvas.style?.display !== "none" &&
     (vCanvas.classList ? vCanvas.classList.contains("visible") : true) &&
-    Number(vCanvas.width) > 0 &&
-    Number(vCanvas.height) > 0
+    Number.isFinite(Number(vCanvas.width)) && Number(vCanvas.width) > 0 &&
+    Number.isFinite(Number(vCanvas.height)) && Number(vCanvas.height) > 0
   );
 
   if (!wgpuVisible && !splatVisible && !voronoiVisible) {
@@ -80,7 +85,7 @@ export function compositeStageOverlays(baseCanvas, opts = {}) {
   if (wgpuVisible) {
     try {
       cctx.save();
-      const blend = wgpuCanvas.style?.mixBlendMode;
+      const blend = typeof wgpuCanvas.style?.mixBlendMode === "string" ? wgpuCanvas.style.mixBlendMode.trim() : "";
       cctx.globalCompositeOperation = blend && blend !== "normal" ? blend : "screen";
       const op = Number.parseFloat(wgpuCanvas.style?.opacity || "");
       cctx.globalAlpha = Number.isFinite(op) ? Math.max(0, Math.min(1, op)) : 0.42;
@@ -92,7 +97,7 @@ export function compositeStageOverlays(baseCanvas, opts = {}) {
   if (splatVisible) {
     try {
       cctx.save();
-      const blend = splatCanvas.style?.mixBlendMode;
+      const blend = typeof splatCanvas.style?.mixBlendMode === "string" ? splatCanvas.style.mixBlendMode.trim() : "";
       if (blend && blend !== "normal") {
         cctx.globalCompositeOperation = blend;
       }
@@ -118,24 +123,29 @@ export function compositeStageOverlays(baseCanvas, opts = {}) {
 }
 
 export function createTelemetryTracker(opts = {}) {
+  const safeOpts = opts && typeof opts === "object" ? opts : {};
+  const rawEmit = safeOpts.emitIntervalMs;
   const emitIntervalMs =
-    Number.isFinite(Number(opts.emitIntervalMs)) && Number(opts.emitIntervalMs) > 0
-      ? Number(opts.emitIntervalMs)
+    typeof rawEmit !== "boolean" && rawEmit !== null && rawEmit !== "" &&
+    Number.isFinite(Number(rawEmit)) && Number(rawEmit) > 0
+      ? Number(rawEmit)
       : 250;
+  const rawIdle = safeOpts.idleGapMs;
   const idleGapMs =
-    Number.isFinite(Number(opts.idleGapMs)) && Number(opts.idleGapMs) > 0
-      ? Number(opts.idleGapMs)
+    typeof rawIdle !== "boolean" && rawIdle !== null && rawIdle !== "" &&
+    Number.isFinite(Number(rawIdle)) && Number(rawIdle) > 0
+      ? Number(rawIdle)
       : 500;
   const windowSize =
-    Number.isInteger(opts.windowSize) && opts.windowSize > 0
-      ? opts.windowSize
+    Number.isInteger(safeOpts.windowSize) && safeOpts.windowSize > 0
+      ? Math.min(safeOpts.windowSize, 1024)
       : 16;
   const nowFn =
-    typeof opts.now === "function"
-      ? opts.now
+    typeof safeOpts.now === "function"
+      ? safeOpts.now
       : () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
-  const canEmit = typeof opts.canEmit === "function" ? opts.canEmit : () => true;
-  const onEmit = typeof opts.onEmit === "function" ? opts.onEmit : () => {};
+  const canEmit = typeof safeOpts.canEmit === "function" ? safeOpts.canEmit : () => true;
+  const onEmit = typeof safeOpts.onEmit === "function" ? safeOpts.onEmit : () => {};
 
   let enabled = false;
   let deltas = [];
@@ -190,10 +200,11 @@ export function createTelemetryTracker(opts = {}) {
   function recordFrame(renderMs = 0) {
     if (!enabled || !canEmit()) return false;
     const now = nowFn();
+    if (!Number.isFinite(now)) return false;
     if (lastFrameTs > 0) {
       const dt = now - lastFrameTs;
-      if (dt >= idleGapMs) {
-        // Clear stale sliding-window samples after an idle pause in on-demand rendering.
+      if (dt < 0 || dt >= idleGapMs) {
+        // Clear stale sliding-window samples after an idle pause or clock rollback.
         deltas = [];
         renderDurations = [];
         lastEmitTs = now;
@@ -204,7 +215,7 @@ export function createTelemetryTracker(opts = {}) {
     }
     lastFrameTs = now;
 
-    if (Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
+    if (typeof renderMs === "number" && Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
       renderDurations.push(renderMs);
       if (renderDurations.length > windowSize) renderDurations.shift();
     }
@@ -228,7 +239,8 @@ export function createTelemetryTracker(opts = {}) {
     deltas = [];
     renderDurations = [];
     lastFrameTs = 0;
-    lastEmitTs = nowFn();
+    const t = nowFn();
+    lastEmitTs = Number.isFinite(t) ? t : 0;
     initialEmitted = false;
     if (enabled && canEmit()) {
       initialEmitted = true;
@@ -246,7 +258,8 @@ export function createTelemetryTracker(opts = {}) {
   function notifyUnpaused() {
     if (enabled && canEmit() && !initialEmitted) {
       initialEmitted = true;
-      lastEmitTs = nowFn();
+      const t = nowFn();
+      lastEmitTs = Number.isFinite(t) ? t : 0;
       emitSample();
     }
   }
@@ -264,6 +277,7 @@ export function createTelemetryTracker(opts = {}) {
 }
 
 export function createStudioHostBridge(opts = {}) {
+  const safeOpts = opts && typeof opts === "object" ? opts : {};
   const {
     getViewer = () => null,
     getStageEl = () => null,
@@ -275,9 +289,52 @@ export function createStudioHostBridge(opts = {}) {
     getVoronoiOpacity = null,
     onCameraPreset = null,
     onAdaptiveQuality = null,
+    isAllowedOrigin: isAllowedOriginOpt = null,
+    expectedOrigin: expectedOriginOpt = undefined,
     exportPrefix = "halosight-3d",
     now = undefined,
-  } = opts;
+  } = safeOpts;
+  const safePost = typeof postToParent === "function" ? postToParent : () => {};
+  const safeExportPrefix =
+    (typeof exportPrefix === "string" ? exportPrefix : "halosight-3d")
+      .replace(/[^A-Za-z0-9._-]+/g, "-")
+      .replace(/^-+|-+$/g, "") || "halosight-3d";
+
+  function sanitizeRequestId(raw) {
+    if (typeof raw === "string") return raw.length <= 256 ? raw : null;
+    if (typeof raw === "number" && Number.isFinite(raw)) return raw;
+    return null;
+  }
+
+  function isAllowedMessageEvent(ev) {
+    if (!ev || typeof ev !== "object") return false;
+    if (typeof window !== "undefined") {
+      if (ev.source && ev.source !== window.parent && ev.source !== window) return false;
+    }
+    const origin = typeof ev.origin === "string" ? ev.origin : "";
+    if (typeof isAllowedOriginOpt === "function") {
+      try { return Boolean(isAllowedOriginOpt(origin, ev)); } catch { return false; }
+    }
+    if (typeof expectedOriginOpt === "string") {
+      return expectedOriginOpt.length > 0 && origin === expectedOriginOpt;
+    }
+    if (typeof window !== "undefined" && window.location) {
+      const expected = window.location.origin;
+      if (typeof expected !== "string" || !expected) return false;
+      const host = window.location.hostname;
+      const isLoopbackHost =
+        host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+      const isTauriParentOrigin =
+        isLoopbackHost &&
+        (origin === "tauri://localhost" ||
+          origin === "http://tauri.localhost" ||
+          origin === "https://tauri.localhost");
+      return expected === "null"
+        ? origin === "null"
+        : origin === expected || isTauriParentOrigin;
+    }
+    return false;
+  }
 
   let hostRenderPaused = false;
   let telemetryCachedRenderer = "";
@@ -294,16 +351,19 @@ export function createStudioHostBridge(opts = {}) {
     if (detail.active && pendingHandsFreeConfig) {
       const cfg = pendingHandsFreeConfig;
       pendingHandsFreeConfig = null;
-      window.__cgsHeadCtl?.configure?.(cfg);
+      if (typeof window !== "undefined") {
+        window.__cgsHeadCtl?.configure?.(cfg);
+      }
     }
-    postToParent({
+    const sens = finiteStarNum(detail.sensitivity);
+    safePost({
       type: "cgs-handsfree-state",
       active: Boolean(detail.active),
       starting: Boolean(detail.starting),
       status: typeof detail.status === "string" ? detail.status : "",
       ctrl: typeof detail.ctrl === "string" ? detail.ctrl : "",
       error: typeof detail.error === "string" ? detail.error : null,
-      sensitivity: Number.isFinite(Number(detail.sensitivity)) ? Number(detail.sensitivity) : undefined,
+      sensitivity: sens !== null ? sens : undefined,
       mode: detail.mode === "window" || detail.mode === "orbit" ? detail.mode : undefined,
       invert: typeof detail.invert === "boolean" ? detail.invert : undefined,
       hands: typeof detail.hands === "boolean" ? detail.hands : undefined,
@@ -315,8 +375,8 @@ export function createStudioHostBridge(opts = {}) {
     if (isCancelled()) return;
     const action = ev?.detail?.action;
     if (action === "next" || action === "prev") {
-      ev.preventDefault();
-      postToParent({ type: "cgs-step-sightline", delta: action === "next" ? 1 : -1 });
+      ev.preventDefault?.();
+      safePost({ type: "cgs-step-sightline", delta: action === "next" ? 1 : -1 });
     }
   };
 
@@ -332,17 +392,17 @@ export function createStudioHostBridge(opts = {}) {
     if (typeof window !== "undefined") {
       window.__cgsHeadCtl?.stop?.();
     }
-    if (typeof document !== "undefined") {
+    if (typeof document !== "undefined" && typeof document.getElementById === "function") {
       const headBtn = document.getElementById("v3-head");
-      if (headBtn?.getAttribute("aria-pressed") === "true") {
-        headBtn.setAttribute("aria-pressed", "false");
+      if (headBtn?.getAttribute?.("aria-pressed") === "true") {
+        headBtn.setAttribute?.("aria-pressed", "false");
       }
     }
   }
 
   function disposeHandsFree() {
     stopHandsFreeInternal();
-    if (hfListenersBound && typeof document !== "undefined") {
+    if (hfListenersBound && typeof document !== "undefined" && typeof document.removeEventListener === "function") {
       hfListenersBound = false;
       document.removeEventListener("cgs:headctl-state", onHeadCtlState);
       document.removeEventListener("cgs:headctl-action", onHeadCtlAction);
@@ -350,10 +410,10 @@ export function createStudioHostBridge(opts = {}) {
   }
 
   async function triggerHandsFree() {
-    if (typeof document === "undefined") return;
+    if (typeof document === "undefined" || typeof document.getElementById !== "function") return;
     const headBtn = document.getElementById("v3-head");
     if (!getViewer() || !headBtn) {
-      postToParent({
+      safePost({
         type: "cgs-handsfree-state",
         active: false,
         starting: false,
@@ -362,11 +422,13 @@ export function createStudioHostBridge(opts = {}) {
       });
       return;
     }
-    const wasActive = headBtn.getAttribute("aria-pressed") === "true";
+    const wasActive = headBtn.getAttribute?.("aria-pressed") === "true";
     if (wasActive) {
       handsFreeStartGen++;
-      window.__cgsHeadCtl?.stop?.();
-      if (headBtn.getAttribute("aria-pressed") === "true") headBtn.click();
+      if (typeof window !== "undefined") {
+        window.__cgsHeadCtl?.stop?.();
+      }
+      if (headBtn.getAttribute?.("aria-pressed") === "true") headBtn.click?.();
       return;
     }
     const gen = ++handsFreeStartGen;
@@ -378,46 +440,63 @@ export function createStudioHostBridge(opts = {}) {
     if (!isTouchOnly) {
       if (typeof navigator === "undefined" || !navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== "function") {
         const msg = "Hands-Free requires webcam access (unavailable in this browser context).";
-        postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: msg, error: msg });
+        safePost({ type: "cgs-handsfree-state", active: false, starting: false, status: msg, error: msg });
         return;
       }
       try {
         const devices = await navigator.mediaDevices.enumerateDevices();
         if (isCancelled() || gen !== handsFreeStartGen) return;
-        const hasCam = Array.isArray(devices) && devices.some((d) => d.kind === "videoinput");
+        const hasCam = Array.isArray(devices) && devices.some((d) => d?.kind === "videoinput");
         if (!hasCam) {
           const msg = "No webcam detected — connect a camera to use Hands-Free head and hand tracking.";
-          postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: msg, error: msg });
+          safePost({ type: "cgs-handsfree-state", active: false, starting: false, status: msg, error: msg });
           return;
         }
       } catch {
         if (isCancelled() || gen !== handsFreeStartGen) return;
         const msg = "Camera access unavailable — allow webcam permissions for Hands-Free tracking.";
-        postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: msg, error: msg });
+        safePost({ type: "cgs-handsfree-state", active: false, starting: false, status: msg, error: msg });
         return;
       }
     }
     if (isCancelled() || gen !== handsFreeStartGen) return;
-    headBtn.click();
+    headBtn.click?.();
+  }
+
+  function stripControlChars(s) {
+    let out = "";
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      out += (c <= 0x1f || c === 0x7f) ? " " : s[i];
+    }
+    return out;
+  }
+
+  function hasControlChars(s) {
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c <= 0x1f || c === 0x7f) return true;
+    }
+    return false;
   }
 
   function queryGpuRenderer() {
     if (telemetryCachedRenderer) return telemetryCachedRenderer;
     try {
       const gl = getViewer()?.renderer?.getContext?.();
-      if (!gl) return "WebGL2";
+      if (!gl || typeof gl.getParameter !== "function") return "WebGL2";
       let name = "";
-      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      const dbg = typeof gl.getExtension === "function" ? gl.getExtension("WEBGL_debug_renderer_info") : null;
       if (dbg) {
         const unmasked = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
         if (typeof unmasked === "string" && unmasked.trim()) {
-          name = unmasked.trim();
+          name = stripControlChars(unmasked).trim().slice(0, 256);
         }
       }
       if (!name) {
         const fallback = gl.getParameter(gl.RENDERER);
         if (typeof fallback === "string" && fallback.trim()) {
-          name = fallback.trim();
+          name = stripControlChars(fallback).trim().slice(0, 256);
         }
       }
       if (name) {
@@ -442,8 +521,10 @@ export function createStudioHostBridge(opts = {}) {
     onEmit: (sample) => {
       const viewer = getViewer();
       const stageEl = getStageEl();
-      const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
-      postToParent({
+      const canvas = viewer?.canvas || stageEl?.querySelector?.("canvas") || null;
+      const rawW = canvas ? Number(canvas.width) : Number(stageEl?.clientWidth);
+      const rawH = canvas ? Number(canvas.height) : Number(stageEl?.clientHeight);
+      safePost({
         type: "cgs:telemetry",
         fps: sample.fps,
         frameMs: sample.frameMs,
@@ -451,8 +532,8 @@ export function createStudioHostBridge(opts = {}) {
         renderMs: sample.renderMs,
         continuous: sample.continuous,
         renderer: queryGpuRenderer(),
-        width: canvas ? canvas.width : (stageEl?.clientWidth || 0),
-        height: canvas ? canvas.height : (stageEl?.clientHeight || 0),
+        width: Number.isFinite(rawW) && rawW >= 0 ? rawW : 0,
+        height: Number.isFinite(rawH) && rawH >= 0 ? rawH : 0,
       });
     },
   });
@@ -476,21 +557,42 @@ export function createStudioHostBridge(opts = {}) {
   }
 
   async function renderMovieFrameToParent(msg) {
-    const requestId = msg.requestId ?? null;
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      safePost({
+        type: "cgs:movie-frame-result",
+        requestId: null,
+        error: "Invalid movie frame request",
+      });
+      return;
+    }
+    const requestId = sanitizeRequestId(msg.requestId);
     try {
       const viewer = getViewer();
       if (!viewer?.renderMovieFrame) throw new Error("Not available for this scale");
-      const w = Math.round(Number(msg.width));
-      const h = Math.round(Number(msg.height));
-      if (!(w >= 16 && h >= 16 && w <= 3840 && h <= 2160)) {
+      const rawW = finiteStarNum(msg.width);
+      const rawH = finiteStarNum(msg.height);
+      const w = rawW !== null ? Math.round(rawW) : NaN;
+      const h = rawH !== null ? Math.round(rawH) : NaN;
+      if (!(Number.isFinite(w) && Number.isFinite(h) && w >= 16 && h >= 16 && w <= 3840 && h <= 2160)) {
         throw new Error("Frame size must be within 3840x2160");
       }
-      const { canvas: out, dropped } = await viewer.renderMovieFrame(msg.pose, w, h);
+      if (msg.pose !== undefined && msg.pose !== null && (typeof msg.pose !== "object" || Array.isArray(msg.pose))) {
+        throw new Error("Invalid camera pose");
+      }
+      const res = await viewer.renderMovieFrame(msg.pose, w, h);
+      const out = res?.canvas;
+      const dropped = res?.dropped;
       let buf;
       try {
+        if (!out || typeof out.toBlob !== "function") {
+          throw new Error("Movie frame canvas unavailable");
+        }
         const blob = await new Promise((resolve, reject) => {
           out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
         });
+        if (typeof blob?.arrayBuffer !== "function") {
+          throw new Error("PNG encoding failed");
+        }
         buf = await blob.arrayBuffer();
       } finally {
         if (out && out !== viewer?.canvas) {
@@ -498,19 +600,23 @@ export function createStudioHostBridge(opts = {}) {
           out.height = 0;
         }
       }
-      postToParent(
-        {
-          type: "cgs:movie-frame-result",
-          requestId,
-          png: buf,
-          width: w,
-          height: h,
-          dropped,
-        },
-        [buf],
-      );
+      if (isCancelled()) return;
+      const payload = {
+        type: "cgs:movie-frame-result",
+        requestId,
+        png: buf,
+        width: w,
+        height: h,
+        dropped,
+      };
+      if (typeof ArrayBuffer !== "undefined" && buf instanceof ArrayBuffer) {
+        safePost(payload, [buf]);
+      } else {
+        safePost(payload);
+      }
     } catch (err) {
-      postToParent({
+      if (isCancelled()) return;
+      safePost({
         type: "cgs:movie-frame-result",
         requestId,
         error: String(err?.message || err),
@@ -520,15 +626,18 @@ export function createStudioHostBridge(opts = {}) {
 
   function capture3dFrameToParent(requestId) {
     if (isCancelled()) return;
+    const reqId = sanitizeRequestId(requestId);
     const runCapture = () => {
       if (isCancelled()) return;
       const viewer = getViewer();
       const stageEl = getStageEl();
-      const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
-      if (!canvas || canvas.width <= 0 || canvas.height <= 0) {
-        postToParent({
+      const canvas = viewer?.canvas || stageEl?.querySelector?.("canvas") || null;
+      const cw = Number(canvas?.width);
+      const ch = Number(canvas?.height);
+      if (!canvas || !Number.isFinite(cw) || !Number.isFinite(ch) || cw <= 0 || ch <= 0) {
+        safePost({
           type: "cgs:capture-frame-result",
-          requestId,
+          requestId: reqId,
           dataUrl: null,
           width: 0,
           height: 0,
@@ -548,29 +657,32 @@ export function createStudioHostBridge(opts = {}) {
           astroSplatCtrl: typeof getAstroSplatController === "function" ? getAstroSplatController() : null,
           voronoiOpacity: vOp,
         });
+        if (typeof capCanvas?.toDataURL !== "function") {
+          throw new Error("Canvas export unavailable");
+        }
         let dataUrl = capCanvas.toDataURL("image/png");
         if (typeof beforeCapture === "function") {
           const override = beforeCapture(capCanvas, dataUrl);
-          if (typeof override === "string" && override.length > 0) dataUrl = override;
+          if (typeof override === "string" && override.startsWith("data:image/")) dataUrl = override;
         }
         const uWin = viewer?.uniforms?.uWin?.value;
         const fieldRange =
           uWin && Number.isFinite(uWin.x) && Number.isFinite(uWin.y) && uWin.y > uWin.x
             ? [Number(uWin.x), Number(uWin.y)]
             : undefined;
-        postToParent({
+        safePost({
           type: "cgs:capture-frame-result",
-          requestId,
+          requestId: reqId,
           dataUrl,
-          width: canvas.width,
-          height: canvas.height,
+          width: cw,
+          height: ch,
           fieldRange,
         });
       } catch (err) {
         console.warn("[studioHostBridge] cgs:capture-frame failed:", err);
-        postToParent({
+        safePost({
           type: "cgs:capture-frame-result",
-          requestId,
+          requestId: reqId,
           dataUrl: null,
           width: 0,
           height: 0,
@@ -582,14 +694,34 @@ export function createStudioHostBridge(opts = {}) {
   }
 
   function finiteStarNum(v) {
-    return (v !== null && v !== undefined && v !== "" && typeof v !== "boolean" && Number.isFinite(Number(v)))
-      ? Number(v)
-      : null;
+    if (v === null || v === undefined || typeof v === "boolean" || typeof v === "symbol") return null;
+    if (typeof v === "object") return null;
+    if (typeof v === "string" && v.trim() === "") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function finiteVec3(arr, fallback) {
+    if (
+      Array.isArray(arr) &&
+      arr.length >= 3 &&
+      typeof arr[0] === "number" && Number.isFinite(arr[0]) &&
+      typeof arr[1] === "number" && Number.isFinite(arr[1]) &&
+      typeof arr[2] === "number" && Number.isFinite(arr[2]) &&
+      (arr[0] * arr[0] + arr[1] * arr[1] + arr[2] * arr[2]) > 1e-12
+    ) {
+      return [arr[0], arr[1], arr[2]];
+    }
+    return fallback;
   }
 
   function syncPerspectiveNearPlane(cam, target) {
     if (!cam || cam.isOrthographicCamera || !cam.position) return;
     const tgt = target || { x: 0, y: 0, z: 0 };
+    if (
+      !Number.isFinite(cam.position.x) || !Number.isFinite(cam.position.y) || !Number.isFinite(cam.position.z) ||
+      !Number.isFinite(tgt.x) || !Number.isFinite(tgt.y) || !Number.isFinite(tgt.z)
+    ) return;
     const dist = Math.hypot(cam.position.x - tgt.x, cam.position.y - tgt.y, cam.position.z - tgt.z);
     if (!Number.isFinite(dist) || dist <= 0) return;
     if (cam.__baseNear === undefined && Number.isFinite(cam.near) && cam.near > 0) {
@@ -606,35 +738,41 @@ export function createStudioHostBridge(opts = {}) {
 
   function applyStudioCameraPreset(rawPreset) {
     const viewer = getViewer();
-    if (!viewer) return false;
-    const p = String(rawPreset || "").trim().toLowerCase();
+    if (!viewer || typeof rawPreset !== "string") return false;
+    const p = rawPreset.trim().toLowerCase();
     if (!p) return false;
     if (p === "face-on" || p === "edge-on" || p === "sightline" || p === "reset") {
       viewer.setPreset?.(p);
-      postToParent({ type: "cgs:camera-preset-applied", preset: p });
+      safePost({ type: "cgs:camera-preset-applied", preset: p });
       return true;
     }
     const T = viewer.THREE;
     const cam = viewer.camera;
     const ctrl = viewer.controls;
-    if (!T || !cam || !ctrl) return false;
-    const lvArr = viewer.frame?.Lhat || viewer.manifest?.galaxy?.Lhat || [0, 0, 1];
-    const xvArr = viewer.frame?.xhat || viewer.manifest?.galaxy?.xhat || [1, 0, 0];
-    const yvArr = viewer.frame?.yhat || viewer.manifest?.galaxy?.yhat || [0, 1, 0];
+    if (!T || !cam?.position || !cam?.up || !ctrl?.target) return false;
+    const lvArr = finiteVec3(viewer.frame?.Lhat || viewer.manifest?.galaxy?.Lhat, [0, 0, 1]);
+    const xvArr = finiteVec3(viewer.frame?.xhat || viewer.manifest?.galaxy?.xhat, [1, 0, 0]);
+    const yvArr = finiteVec3(viewer.frame?.yhat || viewer.manifest?.galaxy?.yhat, [0, 1, 0]);
     const Lv = new T.Vector3(...lvArr).normalize();
     const Xv = new T.Vector3(...xvArr).normalize();
     const Yv = new T.Vector3(...yvArr).normalize();
     const c0 = ctrl.target.clone();
-    const h0 = viewer.manifest?.levels?.L0?.half_kpc || 400;
-    const r200c = viewer.frame?.R200c || viewer.manifest?.galaxy?.R200c_kpc || h0 * 0.5;
+    const rawH0 = finiteStarNum(viewer.manifest?.levels?.L0?.half_kpc);
+    const h0 = rawH0 !== null && rawH0 > 0 ? rawH0 : 400;
+    const rawR200c = finiteStarNum(viewer.frame?.R200c ?? viewer.manifest?.galaxy?.R200c_kpc);
+    const r200c = rawR200c !== null && rawR200c > 0 ? rawR200c : h0 * 0.5;
     let dir = cam.position.clone().sub(c0);
-    if (dir.lengthSq() < 1e-6) dir.set(0.3, 0.3, 0.9).normalize();
+    if (!Number.isFinite(dir.lengthSq()) || dir.lengthSq() < 1e-6) dir.set(0.3, 0.3, 0.9).normalize();
     else dir.normalize();
     let dist = cam.position.distanceTo(c0);
-    let up = cam.up.clone().normalize();
+    if (!Number.isFinite(dist) || dist <= 0) dist = Math.max(0.4, h0 * 2.0);
+    let up = cam.up.clone();
+    if (!Number.isFinite(up.lengthSq()) || up.lengthSq() < 1e-12) up.set(0, 1, 0);
+    else up.normalize();
     const orthoBaseTop = Number.isFinite(cam.top) && cam.top > 0 ? cam.top : h0 * 0.5;
     const minZoom = Number.isFinite(ctrl.minZoom) && ctrl.minZoom > 0 ? ctrl.minZoom : 0.05;
-    const maxZoom = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom > 0 ? ctrl.maxZoom : 200;
+    const maxZoom = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom >= minZoom ? ctrl.maxZoom : Math.max(minZoom, 200);
+    const minDist = Number.isFinite(ctrl.minDistance) && ctrl.minDistance > 0 ? ctrl.minDistance : 0.4;
     if (p === "iso") {
       const elev = (35.264 * Math.PI) / 180;
       const az = (45 * Math.PI) / 180;
@@ -644,20 +782,21 @@ export function createStudioHostBridge(opts = {}) {
       up = Lv.clone().addScaledVector(dir, -Lv.dot(dir));
       up = up.lengthSq() > 1e-8 ? up.normalize() : Yv.clone();
     } else if (p === "zoom-core") {
-      const coreHalf = viewer.manifest?.levels?.L2?.half_kpc || h0 * 0.0625;
-      dist = Math.max(ctrl.minDistance || 0.4, coreHalf * 2.2);
+      const rawCore = finiteStarNum(viewer.manifest?.levels?.L2?.half_kpc);
+      const coreHalf = rawCore !== null && rawCore > 0 ? rawCore : h0 * 0.0625;
+      dist = Math.max(minDist, coreHalf * 2.2);
       if (cam.isOrthographicCamera) {
         cam.zoom = Math.max(minZoom, Math.min(maxZoom, orthoBaseTop / Math.max(1e-4, coreHalf * 0.85)));
         cam.updateProjectionMatrix?.();
       }
     } else if (p === "virial-r200c") {
-      dist = Math.max(ctrl.minDistance || 0.4, r200c * 2.4);
+      dist = Math.max(minDist, r200c * 2.4);
       if (cam.isOrthographicCamera) {
         cam.zoom = Math.max(minZoom, Math.min(maxZoom, orthoBaseTop / Math.max(1e-4, r200c * 1.1)));
         cam.updateProjectionMatrix?.();
       }
     } else if (p === "wide-halo") {
-      dist = Math.max(ctrl.minDistance || 0.4, h0 * 2.6);
+      dist = Math.max(minDist, h0 * 2.6);
       if (cam.isOrthographicCamera) {
         cam.zoom = Math.max(minZoom, Math.min(maxZoom, orthoBaseTop / Math.max(1e-4, h0 * 1.3)));
         cam.updateProjectionMatrix?.();
@@ -669,16 +808,18 @@ export function createStudioHostBridge(opts = {}) {
     cam.up.copy(up);
     syncPerspectiveNearPlane(cam, c0);
     cam.lookAt(c0);
-    ctrl.update();
+    ctrl.update?.();
     viewer.render?.();
-    postToParent({ type: "cgs:camera-preset-applied", preset: p });
-    postToParent({ type: "cgs:camera-pose-changed", pose: viewer.getCameraPose?.() });
+    safePost({ type: "cgs:camera-preset-applied", preset: p });
+    safePost({ type: "cgs:camera-pose-changed", pose: viewer.getCameraPose?.() });
     return true;
   }
 
   function applyStudioCameraStep(step) {
     const viewer = getViewer();
-    if (!step || !viewer || !viewer.THREE || !viewer.camera || !viewer.controls) return false;
+    if (!step || typeof step !== "object" || !viewer?.THREE || !viewer?.camera?.position || !viewer?.camera?.up || !viewer?.controls?.target) {
+      return false;
+    }
     const T = viewer.THREE;
     const cam = viewer.camera;
     const ctrl = viewer.controls;
@@ -688,11 +829,14 @@ export function createStudioHostBridge(opts = {}) {
     const off = cam.position.clone().sub(ctrl.target);
 
     if (kind === "orbit") {
-      const dAz = ((Number(step.dAzimuthDeg) || 0) * Math.PI) / 180;
-      const dEl = ((Number(step.dElevationDeg) || 0) * Math.PI) / 180;
+      if (step.dAzimuthDeg !== undefined && step.dAzimuthDeg !== null && finiteStarNum(step.dAzimuthDeg) === null) return false;
+      if (step.dElevationDeg !== undefined && step.dElevationDeg !== null && finiteStarNum(step.dElevationDeg) === null) return false;
+      const dAz = (clampNum(finiteStarNum(step.dAzimuthDeg) ?? 0, -3600, 3600) * Math.PI) / 180;
+      const dEl = (clampNum(finiteStarNum(step.dElevationDeg) ?? 0, -3600, 3600) * Math.PI) / 180;
       const r = off.length();
+      if (!Number.isFinite(r)) return false;
       if (r > 1e-8) {
-        const upAxis = cam.up.lengthSq() > 1e-8 ? cam.up.clone().normalize() : new T.Vector3(0, 1, 0);
+        const upAxis = Number.isFinite(cam.up.lengthSq()) && cam.up.lengthSq() > 1e-8 ? cam.up.clone().normalize() : new T.Vector3(0, 1, 0);
         if (dAz !== 0) off.applyAxisAngle(upAxis, -dAz);
         if (dEl !== 0) {
           const offDir = off.clone().multiplyScalar(1 / r);
@@ -714,33 +858,45 @@ export function createStudioHostBridge(opts = {}) {
         cam.position.copy(ctrl.target).add(off);
       }
     } else if (kind === "pan") {
-      const dx = Number(step.dx) || 0;
-      const dy = Number(step.dy) || 0;
-      const dist = Math.max(1e-3, off.length());
+      if (step.dx !== undefined && step.dx !== null && finiteStarNum(step.dx) === null) return false;
+      if (step.dy !== undefined && step.dy !== null && finiteStarNum(step.dy) === null) return false;
+      const dx = clampNum(finiteStarNum(step.dx) ?? 0, -1e6, 1e6);
+      const dy = clampNum(finiteStarNum(step.dy) ?? 0, -1e6, 1e6);
+      const len = off.length();
+      if (!Number.isFinite(len)) return false;
+      const dist = Math.max(1e-3, len);
       cam.updateMatrixWorld?.();
       let right = new T.Vector3(1, 0, 0);
       let up = new T.Vector3(0, 1, 0);
-      if (cam.matrixWorld?.elements) {
+      if (cam.matrixWorld?.elements && cam.matrixWorld.elements.length >= 7) {
         const e = cam.matrixWorld.elements;
-        right.set(e[0], e[1], e[2]).normalize();
-        up.set(e[4], e[5], e[6]).normalize();
+        if (Number.isFinite(e[0]) && Number.isFinite(e[1]) && Number.isFinite(e[2])) {
+          const rCand = new T.Vector3(e[0], e[1], e[2]);
+          if (rCand.lengthSq() > 1e-12) right = rCand.normalize();
+        }
+        if (Number.isFinite(e[4]) && Number.isFinite(e[5]) && Number.isFinite(e[6])) {
+          const uCand = new T.Vector3(e[4], e[5], e[6]);
+          if (uCand.lengthSq() > 1e-12) up = uCand.normalize();
+        }
       }
       const delta = right.multiplyScalar(dx * dist).addScaledVector(up, dy * dist);
       cam.position.addScaledVector(delta, 1);
       ctrl.target.addScaledVector(delta, 1);
     } else if (kind === "zoom") {
-      const factor = Number(step.factor);
-      if (!Number.isFinite(factor) || factor <= 0) return false;
+      const factor = finiteStarNum(step.factor);
+      if (factor === null || factor <= 0) return false;
       if (cam.isOrthographicCamera) {
         const minZoom = Number.isFinite(ctrl.minZoom) && ctrl.minZoom > 0 ? ctrl.minZoom : 0.05;
-        const maxZoom = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom > 0 ? ctrl.maxZoom : 200;
+        const maxZoom = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom >= minZoom ? ctrl.maxZoom : Math.max(minZoom, 200);
         const curZoom = Number.isFinite(cam.zoom) && cam.zoom > 0 ? cam.zoom : 1;
         cam.zoom = clampNum(curZoom / factor, minZoom, maxZoom);
         cam.updateProjectionMatrix?.();
       } else {
         const minDist = Number.isFinite(ctrl.minDistance) && ctrl.minDistance > 0 ? ctrl.minDistance : 0.1;
         const maxDist = Number.isFinite(ctrl.maxDistance) && ctrl.maxDistance > minDist ? ctrl.maxDistance : 1e6;
-        const nextDist = clampNum(off.length() * factor, minDist, maxDist);
+        const len = off.length();
+        if (!Number.isFinite(len)) return false;
+        const nextDist = clampNum(len * factor, minDist, maxDist);
         if (off.lengthSq() > 1e-8) {
           off.normalize().multiplyScalar(nextDist);
           cam.position.copy(ctrl.target).addScaledVector(off, 1);
@@ -750,18 +906,21 @@ export function createStudioHostBridge(opts = {}) {
     }
 
     cam.lookAt(ctrl.target);
-    ctrl.update();
+    ctrl.update?.();
     viewer.render?.();
-    postToParent({ type: "cgs:camera-pose-changed", pose: viewer.getCameraPose?.() });
+    safePost({ type: "cgs:camera-pose-changed", pose: viewer.getCameraPose?.() });
     return true;
   }
 
-  function handleStudioMessage(msg) {
-    if (!msg || typeof msg !== "object" || isCancelled()) return false;
+  function handleStudioMessage(msg, ev) {
+    if (ev !== undefined && !isAllowedMessageEvent(ev)) return false;
+    if (!msg || typeof msg !== "object" || Array.isArray(msg) || typeof msg.type !== "string" || !msg.type || isCancelled()) {
+      return false;
+    }
     const viewer = getViewer();
 
     if (msg.type === "cgs:renderStudio" || msg.type === "cgs:render-studio") {
-      if (msg.state && typeof msg.state === "object") {
+      if (msg.state && typeof msg.state === "object" && !Array.isArray(msg.state)) {
         viewer?.applyRenderStudio?.(msg.state);
       }
       return true;
@@ -781,17 +940,19 @@ export function createStudioHostBridge(opts = {}) {
     if (msg.type === "cgs:camera") {
       viewer?.setCameraControls?.(msg);
       if (msg.reset) {
-        if (onCameraPreset) onCameraPreset("reset");
+        if (typeof onCameraPreset === "function") onCameraPreset("reset");
         else applyStudioCameraPreset("reset");
-      } else if (typeof msg.bookmark === "string" && msg.bookmark) {
-        if (onCameraPreset) onCameraPreset(msg.bookmark);
+      } else if (typeof msg.bookmark === "string" && msg.bookmark.trim()) {
+        if (typeof onCameraPreset === "function") onCameraPreset(msg.bookmark);
         else applyStudioCameraPreset(msg.bookmark);
       }
       return true;
     }
     if (msg.type === "cgs:camera-preset") {
-      if (onCameraPreset) onCameraPreset(msg.preset, msg);
-      else applyStudioCameraPreset(msg.preset);
+      if (typeof msg.preset === "string" && msg.preset.trim()) {
+        if (typeof onCameraPreset === "function") onCameraPreset(msg.preset, msg);
+        else applyStudioCameraPreset(msg.preset);
+      }
       return true;
     }
     if (msg.type === "cgs:camera-step") {
@@ -799,14 +960,22 @@ export function createStudioHostBridge(opts = {}) {
     }
     if (msg.type === "cgs:set-species" && typeof msg.species === "string") {
       const sp = msg.species.trim();
-      if (sp && viewer?.setSpecies) void viewer.setSpecies(sp, { nonBlocking: true });
+      if (sp && sp.length <= 128 && !hasControlChars(sp) && viewer?.setSpecies) {
+        try {
+          Promise.resolve(viewer.setSpecies(sp, { nonBlocking: true })).catch(() => {});
+        } catch {
+          // ignore synchronous setSpecies error
+        }
+      }
       return true;
     }
     if (msg.type === "cgs:set-star-render") {
       const patch = {};
       if (typeof msg.on === "boolean") patch.on = msg.on;
       if (typeof msg.dust === "boolean") patch.dust = msg.dust;
-      if (typeof msg.dustLaw === "string") patch.dustLaw = msg.dustLaw;
+      if (typeof msg.dustLaw === "string" && msg.dustLaw.length > 0 && msg.dustLaw.length <= 64) {
+        patch.dustLaw = msg.dustLaw;
+      }
       const dustStrength = finiteStarNum(msg.dustStrength ?? msg.dustOpacity);
       if (dustStrength !== null) patch.dustStrength = dustStrength;
       const mix = finiteStarNum(msg.mix ?? msg.starMix);
@@ -829,22 +998,28 @@ export function createStudioHostBridge(opts = {}) {
       return true;
     }
     if (msg.type === "cgs:set-depth-bounds") {
-      const s = Number.isFinite(Number(msg.startFrac)) ? Number(msg.startFrac)
-        : Number.isFinite(Number(msg.near)) ? Number(msg.near)
-        : Array.isArray(msg.bounds) ? Number(msg.bounds[0]) : 0;
-      const e = Number.isFinite(Number(msg.endFrac)) ? Number(msg.endFrac)
-        : Number.isFinite(Number(msg.far)) ? Number(msg.far)
-        : Array.isArray(msg.bounds) ? Number(msg.bounds[1]) : 1;
-      viewer?.setDepthBounds?.(s, e);
+      const rawS = finiteStarNum(msg.startFrac)
+        ?? finiteStarNum(msg.near)
+        ?? (Array.isArray(msg.bounds) ? finiteStarNum(msg.bounds[0]) : null)
+        ?? 0;
+      const rawE = finiteStarNum(msg.endFrac)
+        ?? finiteStarNum(msg.far)
+        ?? (Array.isArray(msg.bounds) ? finiteStarNum(msg.bounds[1]) : null)
+        ?? 1;
+      const cs = Math.max(0, Math.min(1, rawS));
+      const ce = Math.max(0, Math.min(1, rawE));
+      viewer?.setDepthBounds?.(Math.min(cs, ce), Math.max(cs, ce));
       return true;
     }
     if (msg.type === "cgs:set-projection") {
-      if (typeof msg.mode === "string") viewer?.setProjectionMode?.(msg.mode);
-      if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+      if (typeof msg.mode === "string" && msg.mode.trim()) viewer?.setProjectionMode?.(msg.mode);
+      const fov = finiteStarNum(msg.fov);
+      if (fov !== null) viewer?.setFov?.(fov);
       return true;
     }
     if (msg.type === "cgs:set-fov") {
-      if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+      const fov = finiteStarNum(msg.fov);
+      if (fov !== null) viewer?.setFov?.(fov);
       return true;
     }
     if (msg.type === "cgs:colorbar-autorange") {
@@ -860,8 +1035,10 @@ export function createStudioHostBridge(opts = {}) {
       if (typeof viewer?.setOrbit === "function") {
         viewer.setOrbit(msg.value);
       } else {
-        const orbBtn = typeof document !== "undefined" ? document.getElementById("v3-orbit") : null;
-        if (orbBtn && (orbBtn.getAttribute("aria-pressed") === "true") !== msg.value) orbBtn.click();
+        const orbBtn = typeof document !== "undefined" && typeof document.getElementById === "function"
+          ? document.getElementById("v3-orbit")
+          : null;
+        if (orbBtn && (orbBtn.getAttribute?.("aria-pressed") === "true") !== msg.value) orbBtn.click?.();
       }
       return true;
     }
@@ -873,14 +1050,14 @@ export function createStudioHostBridge(opts = {}) {
           viewer?.setStars?.({ gasMix: restoreMix });
         } else {
           const curMix = viewer?.getSceneSnapshot?.()?.layers?.gasMix;
-          if (Number.isFinite(curMix) && curMix > 0) parkedGasMix = curMix;
+          if (typeof curMix === "number" && Number.isFinite(curMix) && curMix > 0) parkedGasMix = curMix;
           viewer?.setStars?.({ gasMix: 0 });
         }
       } else if (msg.layer === "stars" && typeof msg.value === "boolean") {
         viewer?.setStars?.({ on: msg.value });
       } else if (msg.layer === "dust" && typeof msg.value === "boolean") {
         viewer?.setStars?.({ dust: msg.value });
-      } else if (msg.layer === "dustLaw" && typeof msg.value === "string") {
+      } else if (msg.layer === "dustLaw" && typeof msg.value === "string" && msg.value.length > 0 && msg.value.length <= 64) {
         viewer?.setStars?.({ dustLaw: msg.value });
       } else if (msg.layer === "dustOpacity" || msg.layer === "dustStrength") {
         const val = finiteStarNum(msg.value);
@@ -916,13 +1093,13 @@ export function createStudioHostBridge(opts = {}) {
       } catch (err) {
         cube = { error: String(err?.message || err) };
       }
-      postToParent({ type: "cgs:export-cube-result", requestId: msg.requestId ?? null, cube });
+      safePost({ type: "cgs:export-cube-result", requestId: sanitizeRequestId(msg.requestId), cube });
       return true;
     }
     if (msg.type === "cgs:camera-pose") {
       let pose = null;
       try { pose = viewer?.getCameraPose ? viewer.getCameraPose() : null; } catch { pose = null; }
-      postToParent({ type: "cgs:camera-pose-result", requestId: msg.requestId ?? null, pose });
+      safePost({ type: "cgs:camera-pose-result", requestId: sanitizeRequestId(msg.requestId), pose });
       return true;
     }
     if (msg.type === "cgs:movie-frame") {
@@ -931,7 +1108,7 @@ export function createStudioHostBridge(opts = {}) {
     }
     if (msg.type === "cgs:movie-end") {
       try { viewer?.endMovie?.(); } catch (err) { console.warn("[studioHostBridge] cgs:movie-end failed:", err); }
-      postToParent({ type: "cgs:movie-end-result", requestId: msg.requestId ?? null });
+      safePost({ type: "cgs:movie-end-result", requestId: sanitizeRequestId(msg.requestId) });
       return true;
     }
     if (msg.type === "cgs:capture-frame") {
@@ -939,11 +1116,11 @@ export function createStudioHostBridge(opts = {}) {
       return true;
     }
     if (msg.type === "cgs:set-adaptive-quality") {
-      if (typeof document !== "undefined" && document.documentElement) {
-        if (typeof msg.deviceTier === "string" && msg.deviceTier) {
+      if (typeof document !== "undefined" && document.documentElement?.dataset) {
+        if (typeof msg.deviceTier === "string" && /^[A-Za-z0-9._-]{1,64}$/.test(msg.deviceTier)) {
           document.documentElement.dataset.adaptiveTier = msg.deviceTier;
         }
-        const tFps = Number(msg.targetFps);
+        const tFps = finiteStarNum(msg.targetFps);
         if (tFps === 24 || tFps === 30 || tFps === 60) {
           document.documentElement.dataset.adaptiveTargetFps = String(tFps);
         }
@@ -952,7 +1129,7 @@ export function createStudioHostBridge(opts = {}) {
         }
       }
       viewer?.setAdaptiveQuality?.(msg);
-      onAdaptiveQuality?.(msg);
+      if (typeof onAdaptiveQuality === "function") onAdaptiveQuality(msg);
       return true;
     }
     if (msg.type === "cgs:telemetry-subscribe") {
@@ -964,9 +1141,19 @@ export function createStudioHostBridge(opts = {}) {
       return true;
     }
     if (msg.type === "cgs-handsfree-config") {
-      const cfg = msg.config || msg;
-      if (cfg && typeof cfg === "object") {
-        pendingHandsFreeConfig = { ...(pendingHandsFreeConfig || {}), ...cfg };
+      const cfg = msg.config !== undefined ? msg.config : msg;
+      if (cfg && typeof cfg === "object" && !Array.isArray(cfg)) {
+        const merged = {};
+        if (pendingHandsFreeConfig) {
+          for (const k of Object.keys(pendingHandsFreeConfig)) {
+            merged[k] = pendingHandsFreeConfig[k];
+          }
+        }
+        for (const k of Object.keys(cfg)) {
+          if (k === "__proto__" || k === "constructor" || k === "prototype" || k === "type") continue;
+          merged[k] = cfg[k];
+        }
+        pendingHandsFreeConfig = merged;
         if (typeof window !== "undefined") {
           window.__cgsHeadCtl?.configure?.(pendingHandsFreeConfig);
         }
@@ -982,7 +1169,7 @@ export function createStudioHostBridge(opts = {}) {
     }
     if (msg.type === "cgs-handsfree-stop") {
       stopHandsFreeInternal();
-      postToParent({ type: "cgs-handsfree-state", active: false, starting: false, status: "", error: null });
+      safePost({ type: "cgs-handsfree-state", active: false, starting: false, status: "", error: null });
       return true;
     }
     if (msg.type === "cgs:set-render-paused") {
@@ -999,7 +1186,9 @@ export function createStudioHostBridge(opts = {}) {
     if (msg.type === "cgs-export-png") {
       const stageEl = getStageEl();
       const canvas = viewer?.canvas || stageEl?.querySelector?.("canvas") || null;
-      if (canvas && canvas.width > 0 && canvas.height > 0) {
+      const cw = Number(canvas?.width);
+      const ch = Number(canvas?.height);
+      if (canvas && Number.isFinite(cw) && Number.isFinite(ch) && cw > 0 && ch > 0 && typeof document !== "undefined" && typeof document.createElement === "function") {
         try {
           viewer?.drawNow?.();
           const baked =
@@ -1013,10 +1202,15 @@ export function createStudioHostBridge(opts = {}) {
             astroSplatCtrl: typeof getAstroSplatController === "function" ? getAstroSplatController() : null,
             voronoiOpacity: vOp,
           });
+          if (typeof exportSrc?.toDataURL !== "function") throw new Error("Canvas export unavailable");
+          const dataUrl = exportSrc.toDataURL("image/png");
+          if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:image/png;")) {
+            throw new Error("Invalid PNG export data URL");
+          }
           const a = document.createElement("a");
-          a.href = exportSrc.toDataURL("image/png");
-          a.download = `${exportPrefix}-${Date.now()}.png`;
-          a.click();
+          a.href = dataUrl;
+          a.download = `${safeExportPrefix}-${Date.now()}.png`;
+          a.click?.();
         } catch (e) {
           console.warn("PNG export failed:", e);
         }
@@ -1040,22 +1234,28 @@ export function createStudioHostBridge(opts = {}) {
 
 export function renderUnified3dEmptyState(root, reason, title, body) {
   if (!root) return;
-  root.innerHTML = "";
-  const doc = root.ownerDocument || document;
+  root.textContent = "";
+  const doc = root.ownerDocument || (typeof document !== "undefined" ? document : null);
+  if (!doc || typeof doc.createElement !== "function") return;
   const wrap = doc.createElement("div");
   wrap.className = "v3d-empty-state";
   wrap.setAttribute("role", "status");
   wrap.setAttribute("aria-live", "polite");
-  wrap.dataset.emptyReason = reason;
+  if (wrap.dataset) wrap.dataset.emptyReason = String(reason ?? "");
   const card = doc.createElement("div");
   card.className = "v3d-empty-card";
   const h = doc.createElement("h2");
   h.className = "v3d-empty-title";
-  h.textContent = title;
+  h.textContent = String(title ?? "");
   const p = doc.createElement("p");
   p.className = "v3d-empty-body";
-  p.textContent = body;
-  card.append(h, p);
+  p.textContent = String(body ?? "");
+  if (typeof card.append === "function") {
+    card.append(h, p);
+  } else {
+    card.appendChild(h);
+    card.appendChild(p);
+  }
   wrap.appendChild(card);
   root.appendChild(wrap);
 }
@@ -1065,6 +1265,7 @@ export function renderUnified3dEmptyState(root, reason, title, body) {
  * when 3D cannot render (missing WebGL2, dependency load failure, or missing manifest).
  */
 export function applyUnified3dEmptyState(viewer, opts = {}) {
+  const safeOpts = opts && typeof opts === "object" ? opts : {};
   const {
     root = null,
     docEl = typeof document !== "undefined" ? document.documentElement : null,
@@ -1073,7 +1274,8 @@ export function applyUnified3dEmptyState(viewer, opts = {}) {
     snapshot = "local-hdf5",
     halfKpc = 200,
     postToParent = () => {},
-  } = opts;
+  } = safeOpts;
+  const safePost = typeof postToParent === "function" ? postToParent : () => {};
 
   const vMessage =
     typeof viewer?.message === "string" && viewer.message.trim() ? viewer.message.trim() : "";
@@ -1084,7 +1286,7 @@ export function applyUnified3dEmptyState(viewer, opts = {}) {
       (/three\.js|cdn\.jsdelivr\.net|orbitcontrols/i.test(vMessage) && !/webgl2/i.test(vMessage));
 
     if (isDependencyFailure) {
-      if (docEl) {
+      if (docEl?.dataset) {
         delete docEl.dataset.webglMissing;
         docEl.dataset.viewportEmpty = "1";
       }
@@ -1094,7 +1296,7 @@ export function applyUnified3dEmptyState(viewer, opts = {}) {
           ? "Could not load 3D dependencies. Spectra and 2D Maps still work."
           : "Could not load 3D dependencies.");
       renderUnified3dEmptyState(root, "dependency-error", "3D View failed to load", body);
-      postToParent({
+      safePost({
         type: "cgs-unified3d-ready",
         mode,
         webgl2: true,
@@ -1106,7 +1308,7 @@ export function applyUnified3dEmptyState(viewer, opts = {}) {
         halfKpc,
       });
     } else {
-      if (docEl) {
+      if (docEl?.dataset) {
         docEl.dataset.webglMissing = "1";
         delete docEl.dataset.viewportEmpty;
       }
@@ -1116,7 +1318,7 @@ export function applyUnified3dEmptyState(viewer, opts = {}) {
           ? "This browser does not provide WebGL2. Spectra and 2D Maps still work."
           : "This browser does not provide WebGL2.");
       renderUnified3dEmptyState(root, "no-webgl", "3D View needs WebGL2", body);
-      postToParent({
+      safePost({
         type: "cgs-unified3d-ready",
         mode,
         webgl2: false,
@@ -1131,11 +1333,11 @@ export function applyUnified3dEmptyState(viewer, opts = {}) {
     return true;
   }
 
-  if (docEl) {
+  if (docEl?.dataset) {
     delete docEl.dataset.webglMissing;
   }
   if (!viewer.manifest) {
-    if (docEl) {
+    if (docEl?.dataset) {
       docEl.dataset.viewportEmpty = "1";
     }
     const existingMsg = root?.querySelector?.(".v3d-msg")?.textContent?.trim() || "";
@@ -1145,7 +1347,7 @@ export function applyUnified3dEmptyState(viewer, opts = {}) {
         ? "3D volume data is unavailable for this object. Spectra and 2D Maps still work."
         : "3D volume data is unavailable for this object.");
     renderUnified3dEmptyState(root, "no-data", "No 3D volume data", body);
-    postToParent({
+    safePost({
       type: "cgs-unified3d-ready",
       mode,
       webgl2: true,
@@ -1159,7 +1361,7 @@ export function applyUnified3dEmptyState(viewer, opts = {}) {
     return true;
   }
 
-  if (docEl) {
+  if (docEl?.dataset) {
     delete docEl.dataset.viewportEmpty;
   }
   return false;
