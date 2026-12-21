@@ -505,7 +505,23 @@ def test_emcee_dynesty_mocked_samplers_sanitize_and_redact(
     assert np.all(seen_p0[0][:, 0] >= 1.0) and np.all(seen_p0[0][:, 0] <= 1.0 + 1e-6)
     json.dumps(res, allow_nan=False)
 
-    # Empty emcee chain & secret redaction on failure
+    # Empty emcee chain fails cleanly
+    class _EmptyChainSampler:
+        def __init__(self, *a: Any, **kw: Any) -> None:
+            pass
+
+        def run_mcmc(self, *a: Any, **kw: Any) -> None:
+            return None
+
+        def get_chain(self, discard: int = 0, flat: bool = True) -> Any:
+            return np.empty((0, 3), dtype=np.float64)
+
+    fake_emcee.EnsembleSampler = _EmptyChainSampler  # type: ignore[attr-defined]
+    empty_res = mod.run_upstream_sampler(_valid_emcee_payload())
+    assert empty_res["ok"] is False
+    assert "empty" in empty_res["error"].lower()
+
+    # Secret redaction on emcee failure
     class _BoomSampler:
         def __init__(self, *a: Any, **kw: Any) -> None:
             pass
@@ -805,13 +821,64 @@ def test_lenstronomy_fits_and_hdf5_safety_guards(monkeypatch: pytest.MonkeyPatch
     np = pytest.importorskip("numpy")
     mod = _load_worker("upstream_lenstronomy_worker.py", "lens_bin_b")
 
-    # FITS header guard prevents decompression bomb before touching .data
+    # FITS header guard prevents decompression bomb / shadow bypasses before touching .data
+    assert mod._fits_hdu_within_pixel_limit(types.SimpleNamespace(header=None), mod._MAX_IMAGE_PIXELS) is False
     big_hdu = types.SimpleNamespace(header={"NAXIS": 2, "NAXIS1": 10000, "NAXIS2": 10000})
     assert mod._fits_hdu_within_pixel_limit(big_hdu, mod._MAX_IMAGE_PIXELS) is False
     comp_hdu = types.SimpleNamespace(header={"NAXIS": 2, "ZNAXIS": 2, "ZNAXIS1": 10000, "ZNAXIS2": 10000})
     assert mod._fits_hdu_within_pixel_limit(comp_hdu, mod._MAX_IMAGE_PIXELS) is False
+    shadow_naxis_hdu = types.SimpleNamespace(
+        header={"NAXIS": 2, "NAXIS1": 5000, "NAXIS2": 5000, "ZNAXIS": 2, "ZNAXIS1": 4, "ZNAXIS2": 4}
+    )
+    assert mod._fits_hdu_within_pixel_limit(shadow_naxis_hdu, mod._MAX_IMAGE_PIXELS) is False
+    assert (
+        mod._fits_hdu_within_pixel_limit(
+            types.SimpleNamespace(
+                header={"NAXIS": 2, "NAXIS1": 100, "NAXIS2": 100, "ZNAXIS": 2, "ZNAXIS1": 4, "ZNAXIS2": 4}
+            ),
+            16,
+        )
+        is False
+    )
+    shadow_znaxis_hdu = types.SimpleNamespace(
+        header={"NAXIS": 2, "NAXIS1": 4, "NAXIS2": 4, "ZNAXIS": 2, "ZNAXIS1": 5000, "ZNAXIS2": 5000}
+    )
+    assert mod._fits_hdu_within_pixel_limit(shadow_znaxis_hdu, mod._MAX_IMAGE_PIXELS) is False
     ok_hdu = types.SimpleNamespace(header={"NAXIS": 2, "NAXIS1": 32, "NAXIS2": 32})
     assert mod._fits_hdu_within_pixel_limit(ok_hdu, mod._MAX_IMAGE_PIXELS) is True
+
+    # Real astropy CompImageHDU & truncated PrimaryHDU regression check (when astropy is installed)
+    try:
+        from astropy.io import fits as real_fits  # type: ignore
+    except ImportError:
+        real_fits = None
+    if real_fits is not None:
+        comp_buf = io.BytesIO()
+        real_fits.HDUList(
+            [real_fits.PrimaryHDU(), real_fits.CompImageHDU(np.ones((8, 8), dtype=np.float32))]
+        ).writeto(comp_buf)
+        comp_out = mod.load_observed_data(
+            {
+                "filename": "comp.fits",
+                "content_base64": base64.b64encode(comp_buf.getvalue()).decode("ascii"),
+                "grid_size": 32,
+            }
+        )
+        assert comp_out["kind"] == "cutout"
+        assert len(comp_out["observed_cutout"]["pixels"]) == 32 * 32
+
+        # Truncated 5000x5000 PrimaryHDU with bogus ZNAXIS=2,4x4 must be rejected by header guard without touching .data
+        hdr_only = real_fits.PrimaryHDU().header
+        hdr_only["NAXIS"] = 2
+        hdr_only["NAXIS1"] = 5000
+        hdr_only["NAXIS2"] = 5000
+        hdr_only["ZNAXIS"] = 2
+        hdr_only["ZNAXIS1"] = 4
+        hdr_only["ZNAXIS2"] = 4
+        raw_trunc = hdr_only.tostring().encode("ascii")
+        trunc_b64 = base64.b64encode(raw_trunc).decode("ascii")
+        with pytest.raises(ValueError, match="within safety limits"):
+            mod.load_observed_data({"filename": "trunc.fits", "content_base64": trunc_b64})
 
     # Mocked FITS verifies memmap=False and non-finite PIXSCALE handling
     memmap_flags: list[Any] = []
@@ -877,10 +944,12 @@ def test_lenstronomy_fits_and_hdf5_safety_guards(monkeypatch: pytest.MonkeyPatch
         def __init__(self, _name: str, _mode: str) -> None:
             self._objs = {
                 "ext": _Dataset(np.zeros((8, 8), dtype=np.float32)),
+                "soft": _Dataset(np.zeros((8, 8), dtype=np.float32)),
                 "img": _Dataset(np.full((8, 8), 2.5, dtype=np.float32)),
             }
             self._links = {
                 "ext": _ExternalLink(),
+                "soft": _SoftLink(),
                 "img": _HardLink(),
             }
 
@@ -891,14 +960,14 @@ def test_lenstronomy_fits_and_hdf5_safety_guards(monkeypatch: pytest.MonkeyPatch
             return None
 
         def visit(self, cb: Any) -> None:
-            for k in ("ext", "img"):
+            for k in ("ext", "soft", "img"):
                 cb(k)
 
         def get(self, name: str, getlink: bool = False) -> Any:
             if getlink:
                 return self._links[name]
-            if name == "ext":
-                raise AssertionError("ExternalLink must not be dereferenced")
+            if name in ("ext", "soft"):
+                raise AssertionError(f"{type(self._links[name]).__name__} must not be dereferenced")
             return self._objs[name]
 
     fake_h5py.HardLink = _HardLink  # type: ignore[attr-defined]

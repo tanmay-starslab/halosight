@@ -214,14 +214,10 @@ def _sanitize_filename(raw: Any) -> Tuple[str, str]:
     return filename, ext
 
 
-def _fits_hdu_within_pixel_limit(hdu: Any, max_pixels: int) -> bool:
-    hdr = getattr(hdu, "header", None)
-    if hdr is None:
-        return True
-    naxis = hdr.get("ZNAXIS", hdr.get("NAXIS", 0))
+def _fits_axes_within_limit(hdr: Any, prefix: str, max_pixels: int) -> bool:
+    naxis = hdr.get(prefix, 0)
     if isinstance(naxis, bool) or not isinstance(naxis, int) or naxis < 2:
         return False
-    prefix = "ZNAXIS" if "ZNAXIS" in hdr else "NAXIS"
     total = 1
     for axis_idx in range(1, naxis + 1):
         dim = hdr.get(f"{prefix}{axis_idx}", 0)
@@ -230,6 +226,17 @@ def _fits_hdu_within_pixel_limit(hdu: Any, max_pixels: int) -> bool:
         total *= dim
         if total > max_pixels:
             return False
+    return True
+
+
+def _fits_hdu_within_pixel_limit(hdu: Any, max_pixels: int) -> bool:
+    hdr = getattr(hdu, "header", None)
+    if hdr is None:
+        return False
+    if not _fits_axes_within_limit(hdr, "NAXIS", max_pixels):
+        return False
+    if hdr.get("ZNAXIS") is not None and not _fits_axes_within_limit(hdr, "ZNAXIS", max_pixels):
+        return False
     return True
 
 
@@ -1013,7 +1020,7 @@ def load_observed_data(payload: Dict[str, Any]) -> Dict[str, Any]:
                         if found_arr is not None:
                             return
                         link = hf.get(name, getlink=True)
-                        if not isinstance(link, (h5py.HardLink, h5py.SoftLink)):
+                        if not isinstance(link, h5py.HardLink):
                             return
                         obj = hf.get(name)
                         if (
