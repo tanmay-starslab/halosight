@@ -1217,4 +1217,193 @@ def test_bagpipes_dust_law_case_insensitive_normalization(monkeypatch: pytest.Mo
     assert all(dt == "Salim" for dt in seen_dust_types)
 
 
+@pytest.mark.parametrize("engine", ["dsps", "galapy"])
+def test_dsps_and_galapy_honor_engine_mode_and_prefer_upstream_flags(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, engine: str
+) -> None:
+    """Verify upstream_sed_worker honors prefer_upstream and engine_mode parity for dsps and galapy."""
+    import types
+    import numpy as np
+
+    calls = {"upstream": 0}
+    pts = [
+        {"label": "F115W", "wave_um": 1.154, "flux_ujy": 0.35, "err_ujy": 0.04},
+        {"label": "F200W", "wave_um": 1.989, "flux_ujy": 0.50, "err_ujy": 0.05},
+        {"label": "F356W", "wave_um": 3.568, "flux_ujy": 0.65, "err_ujy": 0.06},
+    ]
+    extra: dict = {}
+
+    if engine == "dsps":
+        ssp_path = tmp_path / "ssp_parity.h5"
+        ssp_path.write_bytes(b"fake-hdf5")
+        extra = {"ssp_file": str(ssp_path), "allowed_roots": [str(tmp_path)]}
+
+        class _SSP:
+            ssp_wave = np.geomspace(1000.0, 20000.0, 60)
+            ssp_lgmet = np.linspace(-2.0, 0.2, 4)
+            ssp_lg_age_gyr = np.linspace(-2.0, 1.0, 5)
+            ssp_flux = np.ones((4, 5, 60))
+
+        class _SedInfo:
+            rest_sed = np.full(60, 1e-18)
+
+        fake_dsps = types.ModuleType("dsps")
+        fake_dsps.__version__ = "0.4.8-mock"
+        fake_dsps.load_ssp_templates = lambda _p: _SSP()
+
+        def _calc(*_a):
+            calls["upstream"] += 1
+            return _SedInfo()
+
+        fake_dsps.calc_rest_sed_sfh_table_lognormal_mdf = _calc
+        fake_dust = types.ModuleType("dsps.dust")
+        fake_att = types.ModuleType("dsps.dust.att_curves")
+        fake_att.calzetti00_k_lambda = lambda w: np.full_like(np.asarray(w, dtype=float), 4.05)
+        fake_dust.att_curves = fake_att
+        fake_jax = types.ModuleType("jax")
+        fake_jax.numpy = np
+        for name, m in [
+            ("dsps", fake_dsps),
+            ("dsps.dust", fake_dust),
+            ("dsps.dust.att_curves", fake_att),
+            ("jax", fake_jax),
+            ("jax.numpy", np),
+        ]:
+            monkeypatch.setitem(sys.modules, name, m)
+    else:
+        class _GXY:
+            def __init__(self, age=1e9, redshift=2.0):
+                self._z = redshift
+                self.sfh = lambda t: np.ones_like(np.asarray(t, dtype=float))
+
+            def set_parameters(self, **kwargs):
+                if "redshift" in kwargs:
+                    self._z = kwargs["redshift"]
+
+            def wl(self, obs=True):
+                base = np.geomspace(1000.0, 1e6, 60)
+                return base * (1.0 + self._z) if obs else base
+
+            def get_SED(self):
+                calls["upstream"] += 1
+                return np.full(60, 5e-4)
+
+        fake_galapy = types.ModuleType("galapy")
+        fake_galapy.__version__ = "0.6.3-mock"
+        fake_galaxy = types.ModuleType("galapy.Galaxy")
+        fake_galaxy.GXY = _GXY
+        fake_galapy.Galaxy = fake_galaxy
+        monkeypatch.setitem(sys.modules, "galapy", fake_galapy)
+        monkeypatch.setitem(sys.modules, "galapy.Galaxy", fake_galaxy)
+
+    mod = _load_worker_module()
+
+    # 1. prefer_upstream=False and engine_mode="preview" skip upstream completely
+    for flags in (
+        {"prefer_upstream": False},
+        {"engine_mode": "preview", "prefer_upstream": True},
+        {"engine_mode": "native_rust"},
+    ):
+        calls["upstream"] = 0
+        out = mod.handle_run(
+            {"engine": engine, "sampler": "builtin_affine_mcmc", "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 3, **extra, **flags}
+        )
+        assert out["engine_mode"] == "analytical_preview"
+        assert calls["upstream"] == 0
+
+    # 2. prefer_upstream=True and engine_mode="upstream" run upstream when available
+    for flags in ({"prefer_upstream": True}, {"engine_mode": "upstream"}):
+        calls["upstream"] = 0
+        out = mod.handle_run(
+            {"engine": engine, "sampler": "builtin_affine_mcmc", "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 3, **extra, **flags}
+        )
+        assert out["engine_mode"] == "upstream"
+        assert calls["upstream"] > 0
+
+    # 3. engine_mode="upstream" fails strictly (ok=False) when upstream is unavailable
+    if engine == "dsps":
+        monkeypatch.delenv("CGS_DSPS_SSP_FILE", raising=False)
+        monkeypatch.delenv("DSPS_SSP_FILE", raising=False)
+        monkeypatch.delenv("DSPS_DRN", raising=False)
+        fail_extra: dict = {}
+    else:
+        class _BrokenGXY:
+            def __init__(self, **_kw):
+                raise FileNotFoundError("GalaPy SSP database missing")
+
+        sys.modules["galapy.Galaxy"].GXY = _BrokenGXY  # type: ignore[attr-defined]
+        fail_extra = {}
+
+    out_strict = mod.handle_run(
+        {"engine": engine, "engine_mode": "upstream", "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 3, **fail_extra}
+    )
+    assert out_strict["ok"] is False
+    assert out_strict["engine_mode"] == "analytical_preview"
+    assert out_strict["fallback_reason"]
+
+    out_fallback = mod.handle_run(
+        {"engine": engine, "prefer_upstream": True, "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 3, **fail_extra}
+    )
+    assert out_fallback["engine_mode"] == "analytical_preview"
+    assert out_fallback["fallback_reason"]
+
+
+def _managed_env_python(group: str) -> str | None:
+    root = os.environ.get("CGS_TEST_ENVS_ROOT")
+    if not root:
+        return None
+    cur_file = Path(root) / "envs" / group / "current"
+    if not cur_file.is_file():
+        return None
+    cur = cur_file.read_text(encoding="utf-8").strip()
+    py = Path(root) / "envs" / group / cur / "venv" / "bin" / "python"
+    return str(py) if py.is_file() else None
+
+
+@pytest.mark.parametrize("engine,group,expected_ver", [("dsps", "jax", "0.4.8"), ("galapy", "sed", "0.6.3")])
+def test_dsps_and_galapy_real_managed_env_routing_parity(
+    engine: str, group: str, expected_ver: str
+) -> None:
+    """Real-env parity check against CGS_TEST_ENVS_ROOT (jax=dsps 0.4.8, sed=galapy-fit 0.6.3)."""
+    py = _managed_env_python(group)
+    if py is None:
+        pytest.skip(f"CGS_TEST_ENVS_ROOT managed '{group}' env not configured")
+
+    def _run_managed(payload: dict) -> dict:
+        proc = subprocess.run(
+            [py, "-I", str(WORKER), "--mode", "run"],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=180,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr[-1200:]
+        return json.loads(proc.stdout)
+
+    base = {
+        "engine": engine,
+        "sampler": "builtin_affine_mcmc",
+        "data_kind": "photometry",
+        "n_walkers": 10,
+        "n_steps": 40,
+        "seed": 11,
+    }
+    prev = _run_managed({**base, "engine_mode": "preview"})
+    assert prev["engine_mode"] == "analytical_preview"
+
+    prev_false = _run_managed({**base, "prefer_upstream": False})
+    assert prev_false["engine_mode"] == "analytical_preview"
+
+    up = _run_managed({**base, "prefer_upstream": True})
+    if up["engine_mode"] == "upstream":
+        assert expected_ver in str(up["engine_version"])
+    else:
+        assert up["fallback_reason"]
+        strict = _run_managed({**base, "engine_mode": "upstream"})
+        assert strict["ok"] is False
+        assert strict["engine_mode"] == "analytical_preview"
+        assert strict["fallback_reason"]
+
+
 

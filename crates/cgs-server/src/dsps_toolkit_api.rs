@@ -9,8 +9,9 @@
 //!   filters, exact analytic parameter gradients d(SED)/d(lgm_crit, t_quench, A_V), and canonical
 //!   `run_dsps.py` + BibTeX.
 
-use crate::backends_api::BackendExecutionMode;
-use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
+use crate::cosmo_igm_upstream::{
+    prefer_upstream_from_request, probe_managed_packages, run_managed_python_worker_value,
+};
 use crate::AppState;
 use axum::{
     extract::State,
@@ -20,11 +21,38 @@ use axum::{
 };
 use cgs_core::dsps_toolkit::{
     detect_local_dsps_bridge_with_python, resolve_dsps_request_from_json, run_dsps_toolkit,
-    DspsToolkitResult,
+    DspsBridgeStatus, DspsToolkitResult,
 };
 
 /// `GET /api/toolkits/dsps/status`
 pub async fn dsps_status_handler(State(state): State<AppState>) -> Response {
+    if state.envs.managed_python_for_toolkit("dsps").is_some() {
+        let probe = probe_managed_packages(&state, "dsps", &["dsps", "diffstar", "jax"]).await;
+        if probe.python_available {
+            let dsps_version = probe.packages.get("dsps").cloned().flatten();
+            let diffstar_version = probe.packages.get("diffstar").cloned().flatten();
+            let jax_version = probe.packages.get("jax").cloned().flatten();
+            let dsps_available = dsps_version.is_some();
+            let diffstar_available = diffstar_version.is_some();
+            let jax_available = jax_version.is_some();
+            let status = DspsBridgeStatus {
+                native_engine:
+                    "cgs-core::dsps_toolkit (Native Rust Analytical Diffstar SFH + Preview SSP + Dust)"
+                        .to_string(),
+                native_available: true,
+                python_version: probe.python_version,
+                dsps_available,
+                dsps_version,
+                diffstar_available,
+                diffstar_version,
+                jax_available,
+                jax_version,
+                external_bridge_ready: dsps_available && diffstar_available && jax_available,
+                install_command: "pip install dsps diffstar jax jaxlib".to_string(),
+            };
+            return (StatusCode::OK, Json(status)).into_response();
+        }
+    }
     let managed_py = state
         .envs
         .managed_python_for_toolkit("dsps")
@@ -50,7 +78,10 @@ pub async fn dsps_run_handler(
     Json(raw): Json<serde_json::Value>,
 ) -> Response {
     let backend_pref = crate::toolkit_guard::backend_mode(&state, "dsps");
-    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
+    let choice = crate::toolkit_guard::choose_engine_for("dsps", backend_pref, &raw);
+    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw)
+        || choice != crate::toolkit_guard::EngineChoice::Preview;
+    let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
     let req = match resolve_dsps_request_from_json(raw) {
         Ok(r) => r,
         Err(msg) => {
@@ -145,16 +176,37 @@ pub async fn dsps_run_handler(
                 }
                 return (StatusCode::OK, Json(out_val)).into_response();
             }
-        } else if backend_pref == BackendExecutionMode::Upstream {
+        } else if strict_upstream {
+            let err_status = if status == StatusCode::GATEWAY_TIMEOUT {
+                StatusCode::GATEWAY_TIMEOUT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
             let err_msg = val
                 .get("error")
                 .and_then(|v| v.as_str())
-                .unwrap_or("Backend execution mode for dsps is set to 'upstream', but dsps/jax is not installed in the managed 'jax' environment.");
+                .unwrap_or("Upstream execution for dsps was requested, but dsps/jax is not installed in the managed 'jax' environment.");
             return (
-                StatusCode::SERVICE_UNAVAILABLE,
+                err_status,
                 Json(serde_json::json!({ "error": err_msg })),
             )
                 .into_response();
+        } else {
+            let err_msg = val
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("upstream dsps worker unavailable");
+            let fallback_reason =
+                crate::toolkit_guard::fallback_reason("dsps", status, err_msg);
+            if let Ok(mut out_val) = serde_json::to_value(&payload) {
+                if let Some(obj) = out_val.as_object_mut() {
+                    obj.insert(
+                        "fallback_reason".to_string(),
+                        serde_json::json!(fallback_reason),
+                    );
+                }
+                return (StatusCode::OK, Json(out_val)).into_response();
+            }
         }
     }
 
@@ -308,6 +360,339 @@ mod tests {
         let val2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
         assert_eq!(val2["redshift"], 6.0);
         assert_eq!(val2["a_v"], 1.25);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_dsps_prefer_upstream_and_engine_mode_honest_fallback() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-dsps-upstream-fallback-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // Auto mode + prefer_upstream=true falls back honestly when dsps is absent
+        let pref_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/dsps/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "highz_jwst_z6", "prefer_upstream": true })
+                    .to_string(),
+            ))
+            .unwrap();
+        let pref_resp = app.clone().oneshot(pref_req).await.unwrap();
+        assert_eq!(pref_resp.status(), StatusCode::OK);
+        let pref_val: serde_json::Value =
+            serde_json::from_slice(&pref_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let eng = pref_val["engine_used"].as_str().unwrap_or("");
+        assert!(
+            eng.starts_with("upstream_dsps (") || pref_val["fallback_reason"].is_string(),
+            "unexpected fallback payload: {pref_val}"
+        );
+
+        // Auto mode + engine_mode="upstream" is strict (RequireUpstream): 503 when absent
+        if pref_val["engine_mode"] != "upstream" && !eng.starts_with("upstream_dsps (") {
+            let strict_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/dsps/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "preset_id": "highz_jwst_z6", "engine_mode": "upstream" })
+                        .to_string(),
+                ))
+                .unwrap();
+            let strict_resp = app.oneshot(strict_req).await.unwrap();
+            assert_eq!(strict_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_toolkits_dsps_dual_engine_mock_parity() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.to_string_lossy().trim().is_empty()) {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-dsps-mock-parity-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let root = tmp.join("managed_envs");
+        let name = "1111111111111111-1111111111111111";
+        let group = root.join("envs").join("jax");
+        let bin = group.join(name).join("venv").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mode_file = tmp.join("worker_mode");
+        std::fs::write(&mode_file, "sps").unwrap();
+        let py = bin.join("python");
+        let shim = format!(
+            r#"#!/bin/sh
+case "$*" in
+  *find_spec*) echo '{{"python_version":"3.12.1","packages":{{"dsps":"0.4.8","diffstar":"1.0.3","jax":"0.12.1"}}}}'; exit 0;;
+esac
+cat >/dev/null
+case "$(cat {mode})" in
+  sps) echo '{{"ok":true,"toolkit":"dsps","engine_mode":"upstream","version":"0.4.8","t_obs_gyr":8.41,"upstream_scope":"sps","ssp_file":"ssp.h5","sed_samples":[]}}';;
+  cosmo) echo '{{"ok":true,"toolkit":"dsps","engine_mode":"upstream","version":"0.4.8","t_obs_gyr":8.42,"upstream_scope":"cosmology_dust"}}';;
+  *) echo '{{"ok":false,"toolkit":"dsps","engine_mode":"analytical_preview","error":"mock dsps failure"}}';;
+esac
+"#,
+            mode = mode_file.display()
+        );
+        std::fs::write(&py, shim).unwrap();
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(group.join("current"), format!("{name}\n")).unwrap();
+
+        let envs = crate::envs::EnvsManager::new(Some(root), crate::envs::bundled_groups());
+        let state = AppState::new(tmp.clone(), tmp.join("ui")).with_envs_manager(envs);
+        let app = build_router(state);
+
+        // Status fast-probes managed jax env without timing out on heavy imports
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/dsps/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_val: serde_json::Value =
+            serde_json::from_slice(&st_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(st_val["dsps_available"], true);
+        assert_eq!(st_val["dsps_version"], "0.4.8");
+        assert_eq!(st_val["diffstar_version"], "1.0.3");
+        assert_eq!(st_val["jax_version"], "0.12.1");
+        assert_eq!(st_val["external_bridge_ready"], true);
+        assert_eq!(st_val["engine"]["upstream_importable"], true);
+
+        async fn post(app: &axum::Router, uri: &str, body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let val = serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+            (status, val)
+        }
+
+        // Auto + {} defaults to upstream for dsps
+        let (st, v) = post(&app, "/api/toolkits/dsps/run", serde_json::json!({})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["engine_mode"], "upstream");
+        assert_eq!(v["engine_used"], "upstream_dsps (0.4.8)");
+        assert_eq!(v["upstream_scope"], "sps");
+        assert_eq!(v["env_group"], "jax");
+        assert_eq!(v["engine_provenance"]["kind"], "upstream");
+
+        // Auto + prefer_upstream=false and engine_mode="preview" stay native preview
+        for body in [
+            serde_json::json!({ "prefer_upstream": false }),
+            serde_json::json!({ "engine_mode": "preview", "prefer_upstream": true }),
+        ] {
+            let (st, v) = post(&app, "/api/toolkits/dsps/run", body).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(v["engine_mode"], "native_analytical_preview");
+            assert_eq!(v["engine_provenance"]["kind"], "preview");
+        }
+
+        // cosmology_dust scope stays honest preview headline while recording upstream_dsps
+        std::fs::write(&mode_file, "cosmo").unwrap();
+        let (st, v) = post(
+            &app,
+            "/api/toolkits/dsps/run",
+            serde_json::json!({ "prefer_upstream": true }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["engine_mode"], "native_analytical_preview");
+        assert_eq!(v["engine_used"], "upstream_dsps (0.4.8)");
+        assert_eq!(v["upstream_scope"], "cosmology_dust");
+        assert_eq!(v["engine_provenance"]["kind"], "preview");
+
+        // Failure handling: prefer_upstream=true falls back with reason; engine_mode="upstream" -> 503
+        std::fs::write(&mode_file, "fail").unwrap();
+        let (st, v) = post(
+            &app,
+            "/api/toolkits/dsps/run",
+            serde_json::json!({ "prefer_upstream": true }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["engine_mode"], "native_analytical_preview");
+        assert!(v["fallback_reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("mock dsps failure")));
+
+        let (st, _) = post(
+            &app,
+            "/api/toolkits/dsps/run",
+            serde_json::json!({ "engine_mode": "upstream" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+        // Saved backend mode overrides request flags
+        let _ = post(
+            &app,
+            "/api/backends/mode",
+            serde_json::json!({ "toolkit": "dsps", "mode": "preview" }),
+        )
+        .await;
+        std::fs::write(&mode_file, "sps").unwrap();
+        let (st, v) = post(
+            &app,
+            "/api/toolkits/dsps/run",
+            serde_json::json!({ "engine_mode": "upstream" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["engine_mode"], "native_analytical_preview");
+
+        let _ = post(
+            &app,
+            "/api/backends/mode",
+            serde_json::json!({ "toolkit": "dsps", "mode": "upstream" }),
+        )
+        .await;
+        std::fs::write(&mode_file, "fail").unwrap();
+        let (st, _) = post(
+            &app,
+            "/api/toolkits/dsps/run",
+            serde_json::json!({ "engine_mode": "preview" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_dsps_real_env_parity() {
+        let Ok(root) = std::env::var("CGS_REAL_ENVS_DIR") else {
+            return;
+        };
+        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.to_string_lossy().trim().is_empty()) {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-dsps-real-parity-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let envs = crate::envs::EnvsManager::new(
+            Some(std::path::PathBuf::from(root)),
+            crate::envs::bundled_groups(),
+        );
+        let state = AppState::new(tmp.clone(), tmp.join("ui")).with_envs_manager(envs);
+        let app = build_router(state);
+
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/dsps/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_val: serde_json::Value =
+            serde_json::from_slice(&st_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(st_val["dsps_available"], true, "status={st_val}");
+        assert_eq!(st_val["dsps_version"], "0.4.8", "status={st_val}");
+        assert_eq!(st_val["jax_available"], true, "status={st_val}");
+        assert_eq!(st_val["engine"]["upstream_importable"], true);
+        assert!(st_val.get("python_executable").is_none());
+
+        for body in [
+            serde_json::json!({ "preset_id": "quenched_elliptical_z05", "prefer_upstream": true }),
+            serde_json::json!({ "preset_id": "quenched_elliptical_z05", "engine_mode": "upstream" }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/dsps/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(v["engine_used"], "upstream_dsps (0.4.8)", "payload={v}");
+            assert_eq!(v["env_group"], "jax");
+            let scope = v["upstream_scope"].as_str().unwrap_or("");
+            assert!(scope == "sps" || scope == "cosmology_dust", "scope={scope}");
+            if scope == "sps" {
+                assert_eq!(v["engine_mode"], "upstream");
+            } else {
+                assert_eq!(v["engine_mode"], "native_analytical_preview");
+            }
+        }
+
+        for body in [
+            serde_json::json!({ "preset_id": "quenched_elliptical_z05", "prefer_upstream": false }),
+            serde_json::json!({ "preset_id": "quenched_elliptical_z05", "engine_mode": "preview" }),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/dsps/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let v: serde_json::Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(v["engine_mode"], "native_analytical_preview");
+            assert_eq!(v["engine_provenance"]["kind"], "preview");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
