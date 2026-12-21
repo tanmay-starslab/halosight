@@ -478,9 +478,13 @@ pub(crate) async fn kinematics_cog_handler(Query(q): Query<KinematicsCogQuery>) 
 }
 
 const MAX_SPECTRUM_API_PIXELS: usize = 65_536;
-/// Upper bound on finite spectrum/broadening magnitudes to prevent squaring overflow
-/// (`f64::powi(2)` -> `Inf` -> `NaN` in variance or thermal-decomposition differences).
-const MAX_FINITE_SPECTRUM_VALUE: f64 = 1.0e100;
+/// Upper bound on finite spectrum/broadening magnitudes so `N^2 * x^4` fits in `f64`
+/// for `N <= 65_536` (`x <= 1e70` => `N^2 * x^4 <= 4.3e289 < f64::MAX`), preventing
+/// squaring or cross-correlation denominator overflow to `Inf`/`NaN`.
+const MAX_FINITE_SPECTRUM_VALUE: f64 = 1.0e70;
+const MIN_THERMAL_B_KMS: f64 = 1.0e-50;
+const MIN_THERMAL_MASS_AMU: f64 = 1.0e-6;
+const MAX_THERMAL_MASS_AMU: f64 = 1.0e3;
 
 fn all_bounded_finite(values: &[f64]) -> bool {
     values
@@ -548,7 +552,7 @@ pub(crate) async fn kinematics_xcorr_handler(Json(req): Json<KinematicsXcorrRequ
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "vel_kms, flux_a, and flux_b must contain finite values within [-1e100, 1e100]",
+                "error": "vel_kms, flux_a, and flux_b must contain finite values within [-1e70, 1e70]",
             })),
         )
             .into_response();
@@ -699,7 +703,7 @@ pub(crate) async fn spectra_continuum_fit_handler(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "vel_kms, flux, and flux_err must contain finite values within [-1e100, 1e100]",
+                "error": "vel_kms, flux, and flux_err must contain finite values within [-1e70, 1e70]",
             })),
         )
             .into_response();
@@ -982,75 +986,60 @@ struct ThermalDecompBatchResponse {
     results: Vec<ThermalPairResponse>,
 }
 
+fn validate_thermal_mass_amu(
+    mass: Option<f64>,
+    ion: Option<&str>,
+    role: &str,
+) -> Result<f64, String> {
+    match (mass, ion) {
+        (Some(m), _)
+            if m.is_finite() && (MIN_THERMAL_MASS_AMU..=MAX_THERMAL_MASS_AMU).contains(&m) =>
+        {
+            Ok(m)
+        }
+        (Some(m), _) => Err(format!(
+            "mass_{role}_amu must be finite in [1e-6, 1e3], got {m}"
+        )),
+        (None, Some(name)) => ion_atomic_mass_amu(name).ok_or_else(|| {
+            format!(
+                "Unknown {role} ion '{}'",
+                crate::api_helpers::truncate_error_value(name, 64)
+            )
+        }),
+        (None, None) => Err(format!(
+            "Provide either 'ion_{role}' or finite 'mass_{role}_amu' in [1e-6, 1e3]"
+        )),
+    }
+}
+
+fn validate_thermal_b_kms(val: f64, field: &str, allow_zero: bool) -> Result<(), String> {
+    let min_val = if allow_zero { 0.0 } else { MIN_THERMAL_B_KMS };
+    if !val.is_finite() || val < min_val || val > MAX_FINITE_SPECTRUM_VALUE {
+        let range = if allow_zero {
+            "[0, 1e70]"
+        } else {
+            "[1e-50, 1e70]"
+        };
+        return Err(format!("{field} must be finite in {range}, got {val}"));
+    }
+    Ok(())
+}
+
 fn evaluate_thermal_pair(pair: &ThermalPairInput) -> Result<ThermalPairResponse, String> {
-    let m_light = match (pair.mass_light_amu, pair.ion_light.as_deref()) {
-        (Some(m), _) if m.is_finite() && m > 0.0 => m,
-        (Some(m), _) => return Err(format!("mass_light_amu must be positive finite, got {m}")),
-        (None, Some(name)) => ion_atomic_mass_amu(name).ok_or_else(|| {
-            format!(
-                "Unknown light ion '{}'",
-                crate::api_helpers::truncate_error_value(name, 64)
-            )
-        })?,
-        (None, None) => {
-            return Err("Provide either 'ion_light' or positive 'mass_light_amu'".to_string())
-        }
-    };
-    let m_heavy = match (pair.mass_heavy_amu, pair.ion_heavy.as_deref()) {
-        (Some(m), _) if m.is_finite() && m > 0.0 => m,
-        (Some(m), _) => return Err(format!("mass_heavy_amu must be positive finite, got {m}")),
-        (None, Some(name)) => ion_atomic_mass_amu(name).ok_or_else(|| {
-            format!(
-                "Unknown heavy ion '{}'",
-                crate::api_helpers::truncate_error_value(name, 64)
-            )
-        })?,
-        (None, None) => {
-            return Err("Provide either 'ion_heavy' or positive 'mass_heavy_amu'".to_string())
-        }
-    };
+    let m_light =
+        validate_thermal_mass_amu(pair.mass_light_amu, pair.ion_light.as_deref(), "light")?;
+    let m_heavy =
+        validate_thermal_mass_amu(pair.mass_heavy_amu, pair.ion_heavy.as_deref(), "heavy")?;
     if (m_light - m_heavy).abs() <= 1e-6 {
         return Err(
             "Light and heavy species must have distinct atomic masses for thermal/non-thermal decomposition"
                 .to_string(),
         );
     }
-    if !pair.b_light_kms.is_finite()
-        || pair.b_light_kms <= 0.0
-        || pair.b_light_kms > MAX_FINITE_SPECTRUM_VALUE
-    {
-        return Err(format!(
-            "b_light_kms must be positive finite in (0, 1e100], got {}",
-            pair.b_light_kms
-        ));
-    }
-    if !pair.b_heavy_kms.is_finite()
-        || pair.b_heavy_kms <= 0.0
-        || pair.b_heavy_kms > MAX_FINITE_SPECTRUM_VALUE
-    {
-        return Err(format!(
-            "b_heavy_kms must be positive finite in (0, 1e100], got {}",
-            pair.b_heavy_kms
-        ));
-    }
-    if !pair.err_b_light_kms.is_finite()
-        || pair.err_b_light_kms < 0.0
-        || pair.err_b_light_kms > MAX_FINITE_SPECTRUM_VALUE
-    {
-        return Err(format!(
-            "err_b_light_kms must be non-negative finite in [0, 1e100], got {}",
-            pair.err_b_light_kms
-        ));
-    }
-    if !pair.err_b_heavy_kms.is_finite()
-        || pair.err_b_heavy_kms < 0.0
-        || pair.err_b_heavy_kms > MAX_FINITE_SPECTRUM_VALUE
-    {
-        return Err(format!(
-            "err_b_heavy_kms must be non-negative finite in [0, 1e100], got {}",
-            pair.err_b_heavy_kms
-        ));
-    }
+    validate_thermal_b_kms(pair.b_light_kms, "b_light_kms", false)?;
+    validate_thermal_b_kms(pair.b_heavy_kms, "b_heavy_kms", false)?;
+    validate_thermal_b_kms(pair.err_b_light_kms, "err_b_light_kms", true)?;
+    validate_thermal_b_kms(pair.err_b_heavy_kms, "err_b_heavy_kms", true)?;
     if let Some(v_cen) = pair.v_cen_kms {
         if !v_cen.is_finite() {
             return Err(format!("v_cen_kms must be finite, got {v_cen}"));
@@ -3631,12 +3620,10 @@ mod r4_t4w2_hardening_tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn test_app() -> axum::Router {
-        let state = AppState::new(
-            "nonexistent-ui-dir",
-            crate::test_temp::unique_test_dir("cgs-r4-t4w2-spectra"),
-        );
-        build_router(state)
+    fn test_app() -> (axum::Router, std::path::PathBuf) {
+        let dir = crate::test_temp::unique_test_dir("cgs-r4-t4w2-spectra");
+        let state = AppState::new("nonexistent-ui-dir", dir.clone());
+        (build_router(state), dir)
     }
 
     async fn assert_bad_json(resp: axum::response::Response, label: &str) -> serde_json::Value {
@@ -3666,7 +3653,7 @@ mod r4_t4w2_hardening_tests {
 
     #[tokio::test]
     async fn cloudy_and_cog_reject_invalid_numeric_and_truncate_reflected_errors() {
-        let app = test_app();
+        let (app, tmp_dir) = test_app();
         let long_tok = "X".repeat(256);
 
         for uri in [
@@ -3706,11 +3693,12 @@ mod r4_t4w2_hardening_tests {
             let err = err_json["error"].as_str().unwrap();
             assert!(!err.contains(&long_tok), "untruncated reflection for {uri}: {err}");
         }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test]
     async fn kinematics_profiles_and_export_reject_edge_cases() {
-        let app = test_app();
+        let (app, tmp_dir) = test_app();
         let long_tok = "Z".repeat(200);
         let vel = vec![-100.0, 0.0, 100.0];
         let flux = vec![1.0, 0.5, 1.0];
@@ -3718,6 +3706,7 @@ mod r4_t4w2_hardening_tests {
         // xcorr overflow / non-positive lag / oversized array
         for body in [
             serde_json::json!({"vel_kms": vel, "flux_a": [-1e308, 0.0, 1e308], "flux_b": flux}),
+            serde_json::json!({"vel_kms": vel, "flux_a": [1.0, -1e100, 1.0], "flux_b": [1.0, -1e100, 1.0]}),
             serde_json::json!({"vel_kms": [-1e308, 0.0, 1e308], "flux_a": flux, "flux_b": flux}),
             serde_json::json!({"vel_kms": vel, "flux_a": flux, "flux_b": flux, "max_lag_kms": 0.0}),
             serde_json::json!({"vel_kms": vel, "flux_a": flux, "flux_b": flux, "max_lag_kms": -10.0}),
@@ -3725,13 +3714,37 @@ mod r4_t4w2_hardening_tests {
             assert_bad_json(post_json(&app, "/api/kinematics/xcorr", body).await, "xcorr").await;
         }
 
-        // continuum-fit invalid wavelength, f_osc, snr, windows, measure_window, extreme values
+        // Identical signals at the upper xcorr bound must correlate cleanly (r_max ~ 1.0, aligned = true)
+        let xcorr_ok = post_json(
+            &app,
+            "/api/kinematics/xcorr",
+            serde_json::json!({
+                "vel_kms": [-100.0, -50.0, 0.0, 50.0, 100.0],
+                "flux_a": [1.0, 0.0, -1e70, 0.0, 1.0],
+                "flux_b": [1.0, 0.0, -1e70, 0.0, 1.0]
+            }),
+        )
+        .await;
+        assert_eq!(xcorr_ok.status(), StatusCode::OK);
+        let xcorr_json: serde_json::Value =
+            serde_json::from_slice(&xcorr_ok.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(xcorr_json["aligned"], serde_json::json!(true));
+        assert!(
+            (xcorr_json["r_max"].as_f64().unwrap() - 1.0).abs() < 1e-9,
+            "expected r_max ~ 1.0, got {xcorr_json}"
+        );
+
+        // continuum-fit invalid wavelength, f_osc, snr, windows, flux_err, measure_window, extreme values
         for body in [
             serde_json::json!({"vel_kms": vel, "flux": flux, "lambda0_a": 0.0, "f_osc": 0.1}),
             serde_json::json!({"vel_kms": vel, "flux": flux, "lambda0_a": -1215.67, "f_osc": 0.1}),
             serde_json::json!({"vel_kms": vel, "flux": flux, "lambda0_a": 1215.67, "f_osc": 0.0}),
             serde_json::json!({"vel_kms": vel, "flux": flux, "lambda0_a": 1215.67, "f_osc": -0.1}),
             serde_json::json!({"vel_kms": vel, "flux": flux, "snr": -1.0}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "flux_err": [0.1, 0.1]}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "flux_err": [0.1, 1e100, 0.1]}),
+            serde_json::json!({"vel_kms": vel, "flux": flux, "windows": vec![[-50.0, 50.0]; cgs_core::kinematics::MAX_CONTINUUM_WINDOWS + 1]}),
             serde_json::json!({"vel_kms": vel, "flux": flux, "measure_window": [10.0, 10.0]}),
             serde_json::json!({"vel_kms": vel, "flux": flux, "measure_window": [-1e308, 1e308]}),
             serde_json::json!({"vel_kms": [-1e308, 0.0, 1e308], "flux": flux}),
@@ -3744,14 +3757,19 @@ mod r4_t4w2_hardening_tests {
             .await;
         }
 
-        // thermal-decomp zero/negative/overflow b-parameter and truncated unknown ion
+        // thermal-decomp zero/negative/overflow b-parameter, out-of-range masses, and truncated unknown ion
         for body in [
             serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 0.0, "b_heavy_kms": 10.0}),
             serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": -5.0, "b_heavy_kms": 10.0}),
+            serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 1e-200, "b_heavy_kms": 1e-201}),
             serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 1e200, "b_heavy_kms": 10.0}),
             serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 20.0, "b_heavy_kms": 1e200}),
             serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 20.0, "b_heavy_kms": 10.0, "err_b_light_kms": -1.0}),
             serde_json::json!({"ion_light": "HI", "ion_heavy": "OVI", "b_light_kms": 20.0, "b_heavy_kms": 10.0, "err_b_heavy_kms": 1e200}),
+            serde_json::json!({"mass_light_amu": 1e200, "mass_heavy_amu": 1e201, "b_light_kms": 1e70, "b_heavy_kms": 1e69, "err_b_light_kms": 1.0, "err_b_heavy_kms": 1.0}),
+            serde_json::json!({"mass_light_amu": 1e307, "mass_heavy_amu": 2e307, "b_light_kms": 20.0, "b_heavy_kms": 10.0, "err_b_light_kms": 1.0, "err_b_heavy_kms": 1.0}),
+            serde_json::json!({"mass_light_amu": 1e-308, "mass_heavy_amu": 16.0, "b_light_kms": 20.0, "b_heavy_kms": 10.0}),
+            serde_json::json!({"mass_light_amu": 1001.0, "mass_heavy_amu": 16.0, "b_light_kms": 20.0, "b_heavy_kms": 10.0}),
             serde_json::json!({"ion_light": long_tok, "ion_heavy": "OVI", "b_light_kms": 20.0, "b_heavy_kms": 10.0}),
         ] {
             let err_json = assert_bad_json(
@@ -3760,6 +3778,56 @@ mod r4_t4w2_hardening_tests {
             )
             .await;
             assert!(!err_json["error"].as_str().unwrap().contains(&long_tok));
+        }
+
+        // Valid extreme-but-bounded thermal-decomp must produce all finite JSON numbers (no null leaks)
+        let td_ok = post_json(
+            &app,
+            "/api/kinematics/thermal-decomp",
+            serde_json::json!({
+                "mass_light_amu": 1.0,
+                "mass_heavy_amu": 1000.0,
+                "b_light_kms": 1e70,
+                "b_heavy_kms": 1e69,
+                "err_b_light_kms": 1e70,
+                "err_b_heavy_kms": 1e69
+            }),
+        )
+        .await;
+        assert_eq!(td_ok.status(), StatusCode::OK);
+        let td_json: serde_json::Value =
+            serde_json::from_slice(&td_ok.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        for key in [
+            "temperature_k",
+            "log_t_k",
+            "err_log_t",
+            "b_th_light_kms",
+            "b_th_heavy_kms",
+            "b_nt_kms",
+            "err_b_nt_kms",
+        ] {
+            assert!(
+                td_json[key].as_f64().is_some_and(|v| v.is_finite()),
+                "expected finite {key}, got {td_json}"
+            );
+        }
+
+        // Non-finite v_cen_kms / dv_kms rejected by evaluate_thermal_pair
+        for (v_cen, dv) in [(Some(f64::NAN), None), (None, Some(f64::INFINITY))] {
+            let pair = ThermalPairInput {
+                ion_light: Some("HI".to_string()),
+                ion_heavy: Some("OVI".to_string()),
+                mass_light_amu: None,
+                mass_heavy_amu: None,
+                b_light_kms: 20.0,
+                err_b_light_kms: 1.0,
+                b_heavy_kms: 10.0,
+                err_b_heavy_kms: 1.0,
+                v_cen_kms: v_cen,
+                dv_kms: dv,
+                label: None,
+            };
+            assert!(evaluate_thermal_pair(&pair).is_err());
         }
 
         // radial-profiles individual invalid bounds, zero n_bins, bad halo_meta, truncated demo_scale
@@ -3804,11 +3872,12 @@ mod r4_t4w2_hardening_tests {
             .await;
             assert!(!err_json["error"].as_str().unwrap().contains(&long_tok));
         }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[tokio::test]
     async fn raycast_compound_roi_bundle_and_spectrum_reject_overflow_and_bounds() {
-        let app = test_app();
+        let (app, tmp_dir) = test_app();
         let long_ion = "Q".repeat(200);
 
         // /api/ray/cast
@@ -3912,10 +3981,8 @@ mod r4_t4w2_hardening_tests {
         .await;
         assert_eq!(resp_neg_inf_ln.status(), StatusCode::OK);
 
-        let state = AppState::new(
-            "nonexistent-ui-dir",
-            crate::test_temp::unique_test_dir("cgs-r4-t4w2-bundle-nan"),
-        );
+        let bundle_tmp_dir = crate::test_temp::unique_test_dir("cgs-r4-t4w2-bundle-nan");
+        let state = AppState::new("nonexistent-ui-dir", bundle_tmp_dir.clone());
         let resp_nan_thresh = ray_bundle_handler(
             State(state),
             HeaderMap::new(),
@@ -3933,5 +4000,7 @@ mod r4_t4w2_hardening_tests {
         )
         .await;
         assert_bad_json(resp_nan_thresh, "ray_bundle NaN log_n_thresh").await;
+        let _ = std::fs::remove_dir_all(&bundle_tmp_dir);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

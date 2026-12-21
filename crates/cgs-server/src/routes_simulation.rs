@@ -1044,9 +1044,10 @@ fn fits_cube_to_gas_snapshot(
     let total_voxels = nx.saturating_mul(ny).saturating_mul(nz);
     let cap = max_cells.unwrap_or(500_000).max(64);
 
-    // Compute uniform stride across active axes if cube exceeds cap (sqrt for 2D images, cbrt for 3D).
+    // Compute uniform stride across active axes if cube exceeds cap (sqrt for 2D images, cbrt for 3D),
+    // then advance stride whenever axis clamping causes the strided cell count to still exceed `cap`.
     let active_dims = usize::from(nx > 1) + usize::from(ny > 1) + usize::from(nz > 1);
-    let stride = if total_voxels > cap {
+    let mut stride = if total_voxels > cap {
         let ratio = match active_dims {
             0 | 1 => (total_voxels as f64 / cap as f64).ceil(),
             2 => (total_voxels as f64 / cap as f64).sqrt().ceil(),
@@ -1057,9 +1058,23 @@ fn fits_cube_to_gas_snapshot(
         1
     };
 
-    let sx = if nx > 1 { stride.min(nx) } else { 1 };
-    let sy = if ny > 1 { stride.min(ny) } else { 1 };
-    let sz = if nz > 1 { stride.min(nz) } else { 1 };
+    let clamp_axes = |s: usize| -> (usize, usize, usize) {
+        (
+            if nx > 1 { s.min(nx) } else { 1 },
+            if ny > 1 { s.min(ny) } else { 1 },
+            if nz > 1 { s.min(nz) } else { 1 },
+        )
+    };
+    let (mut sx, mut sy, mut sz) = clamp_axes(stride);
+    while nx
+        .div_ceil(sx)
+        .saturating_mul(ny.div_ceil(sy))
+        .saturating_mul(nz.div_ceil(sz))
+        > cap
+    {
+        stride = stride.saturating_add(1);
+        (sx, sy, sz) = clamp_axes(stride);
+    }
 
     let max_dim = nx.max(ny).max(nz) as f64;
     let cunit0 = cube.cunit[0].trim().to_ascii_lowercase();
@@ -4254,16 +4269,14 @@ mod r4_t4w2_sim_hardening_tests {
 
     #[test]
     fn fits_cube_to_gas_snapshot_2d_bounds_cell_count() {
-        let nx = 200usize;
-        let ny = 200usize;
-        let cube = FitsCube3D {
+        let make_cube = |nx: usize, ny: usize, nz: usize| FitsCube3D {
             nx,
             ny,
-            nz: 1,
-            data: vec![1.0_f32; nx * ny],
+            nz,
+            data: vec![1.0_f32; nx * ny * nz],
             vmin: 1.0,
             vmax: 2.0,
-            finite_count: nx * ny,
+            finite_count: nx * ny * nz,
             ctype: ["RA---TAN".into(), "DEC--TAN".into(), "VELO".into()],
             cunit: ["kpc".into(), "kpc".into(), "km/s".into()],
             crval: [0.0, 0.0, 0.0],
@@ -4279,11 +4292,19 @@ mod r4_t4w2_sim_hardening_tests {
             dq_data: None,
             wcs_tab_wave: None,
         };
-        let snap = fits_cube_to_gas_snapshot(&cube, "img2d", Some(1_000));
-        assert!(
-            snap.len() <= 1_000,
-            "2D FITS stride must respect max_cells cap (got {})",
-            snap.len()
-        );
+
+        for (label, nx, ny, nz) in [
+            ("isotropic 2D", 200usize, 200usize, 1usize),
+            ("anisotropic 2D", 10_000usize, 2usize, 1usize),
+            ("thin 3D", 100usize, 100usize, 2usize),
+        ] {
+            let cube = make_cube(nx, ny, nz);
+            let snap = fits_cube_to_gas_snapshot(&cube, "img", Some(1_000));
+            assert!(
+                snap.len() <= 1_000,
+                "{label} FITS ({nx}x{ny}x{nz}) stride must respect max_cells cap (got {})",
+                snap.len()
+            );
+        }
     }
 }

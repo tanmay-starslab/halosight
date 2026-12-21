@@ -1651,7 +1651,7 @@ pub fn compute_velocity_xcorr(
         }
 
         let r = if den_a > 1e-12 && den_b > 1e-12 {
-            (num / (den_a * den_b).sqrt()).clamp(-1.0, 1.0)
+            (num / (den_a.sqrt() * den_b.sqrt())).clamp(-1.0, 1.0)
         } else {
             0.0
         };
@@ -4918,5 +4918,16 @@ mod tests {
             .collect();
         let res_narrow = compute_velocity_xcorr(&v_u, &f_broad, &f_broad, 10.0);
         assert_eq!(res_narrow.fwhm_kms, 0.0, "unresolved FWHM must return 0.0, got {}", res_narrow.fwhm_kms);
+
+        // Large-magnitude identical signals must not overflow den_a * den_b to Inf.
+        let v_big = [-100.0, -50.0, 0.0, 50.0, 100.0];
+        let f_big = [1.0, 0.0, -1.0e100, 0.0, 1.0];
+        let res_big = compute_velocity_xcorr(&v_big, &f_big, &f_big, 250.0);
+        assert!(res_big.aligned, "identical 1e100-scale signals must align");
+        assert!(
+            (res_big.r_max - 1.0).abs() < 1e-9,
+            "identical 1e100-scale signals must yield r_max ~ 1.0, got {}",
+            res_big.r_max
+        );
     }
 }
