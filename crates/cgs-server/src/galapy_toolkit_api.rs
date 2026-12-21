@@ -7,7 +7,7 @@
 //!   `scripts/upstream_galapy_worker.py` when backend mode is `Upstream` or JSON
 //!   `prefer_upstream=true` / `engine_mode="upstream"` is requested.
 
-use crate::cosmo_igm_upstream::{prefer_upstream_from_request, run_managed_python_worker_value};
+use crate::cosmo_igm_upstream::run_managed_python_worker_value;
 use crate::AppState;
 use axum::{
     extract::State,
@@ -19,6 +19,8 @@ use cgs_core::galapy_toolkit::{
     detect_local_galapy_bridge, galapy_presets, run_galapy_toolkit, GalapyToolkitRequest,
     GalapyToolkitResult,
 };
+use std::process::Stdio;
+use std::time::Duration;
 
 fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
     match (base, overlay) {
@@ -61,9 +63,6 @@ fn resolve_galapy_request(raw: serde_json::Value) -> Result<GalapyToolkitRequest
     serde_json::from_value::<GalapyToolkitRequest>(merged)
         .map_err(|e| format!("invalid galapy request payload: {e}"))
 }
-
-use std::process::Stdio;
-use std::time::Duration;
 
 fn sanitize_galapy_version(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -188,8 +187,7 @@ pub async fn galapy_run_handler(
 ) -> Response {
     let backend_pref = crate::toolkit_guard::backend_mode(&state, "galapy");
     let choice = crate::toolkit_guard::choose_engine_for("galapy", backend_pref, &raw);
-    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw)
-        || choice != crate::toolkit_guard::EngineChoice::Preview;
+    let prefer_upstream = choice != crate::toolkit_guard::EngineChoice::Preview;
     let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
     let req = match resolve_galapy_request(raw) {
         Ok(req) => req,
@@ -608,6 +606,7 @@ esac
         assert_eq!(v["engine_used"], "upstream_galapy (0.6.3)");
         assert_eq!(v["upstream_execution_path"], "galapy.Galaxy.GXY");
         assert_eq!(v["env_group"], "sed");
+        assert_eq!(v["engine_provenance"]["kind"], "upstream");
 
         // CSM+SFH partial path keeps engine_mode honest while reporting upstream_galapy
         std::fs::write(&mode_file, "csm").unwrap();
@@ -624,6 +623,7 @@ esac
             v["upstream_execution_path"],
             "galapy.Cosmology.CSM+StarFormationHistory.SFH"
         );
+        assert_eq!(v["engine_provenance"]["kind"], "preview");
 
         // engine_mode="preview" overrides prefer_upstream=true
         std::fs::write(&mode_file, "gxy").unwrap();
@@ -786,9 +786,11 @@ esac
             let path = v["upstream_execution_path"].as_str().unwrap_or("");
             if path == "galapy.Galaxy.GXY" {
                 assert_eq!(v["engine_mode"], "upstream");
+                assert_eq!(v["engine_provenance"]["kind"], "upstream", "payload={v}");
             } else {
                 assert_eq!(path, "galapy.Cosmology.CSM+StarFormationHistory.SFH");
                 assert_eq!(v["engine_mode"], "native_analytical_preview");
+                assert_eq!(v["engine_provenance"]["kind"], "preview", "payload={v}");
             }
         }
 

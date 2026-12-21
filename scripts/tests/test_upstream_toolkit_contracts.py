@@ -496,7 +496,9 @@ def test_w154_real_upstream_toolkit_endpoint_wiring_and_workers() -> None:
     }
     for filename, marker in expected_wiring.items():
         text = (server_src / filename).read_text(encoding="utf-8")
-        assert "prefer_upstream_from_request" in text, f"{filename} missing prefer_upstream_from_request"
+        assert (
+            "prefer_upstream_from_request" in text or "choose_engine_for" in text
+        ), f"{filename} missing prefer_upstream_from_request/choose_engine_for"
         assert marker in text, f"{filename} missing upstream marker {marker!r}"
 
     # Honest fallback when upstream packages are absent
@@ -742,7 +744,7 @@ def test_w155_galapy_galax_real_upstream_wiring_and_worker() -> None:
 
     server_src = REPO_ROOT / "crates" / "cgs-server" / "src"
     galapy_rs = (server_src / "galapy_toolkit_api.rs").read_text(encoding="utf-8")
-    assert "prefer_upstream_from_request" in galapy_rs
+    assert "prefer_upstream_from_request" in galapy_rs or "choose_engine_for" in galapy_rs
     assert "run_managed_python_worker_value" in galapy_rs
     assert "upstream_galapy_worker.py" in galapy_rs
 

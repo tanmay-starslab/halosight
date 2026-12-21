@@ -9,9 +9,7 @@
 //!   filters, exact analytic parameter gradients d(SED)/d(lgm_crit, t_quench, A_V), and canonical
 //!   `run_dsps.py` + BibTeX.
 
-use crate::cosmo_igm_upstream::{
-    prefer_upstream_from_request, probe_managed_packages, run_managed_python_worker_value,
-};
+use crate::cosmo_igm_upstream::{probe_managed_packages, run_managed_python_worker_value};
 use crate::AppState;
 use axum::{
     extract::State,
@@ -20,48 +18,38 @@ use axum::{
     Json,
 };
 use cgs_core::dsps_toolkit::{
-    detect_local_dsps_bridge_with_python, resolve_dsps_request_from_json, run_dsps_toolkit,
-    DspsBridgeStatus, DspsToolkitResult,
+    detect_local_dsps_bridge, resolve_dsps_request_from_json, run_dsps_toolkit, DspsBridgeStatus,
+    DspsToolkitResult,
 };
 
 /// `GET /api/toolkits/dsps/status`
 pub async fn dsps_status_handler(State(state): State<AppState>) -> Response {
     if state.envs.managed_python_for_toolkit("dsps").is_some() {
         let probe = probe_managed_packages(&state, "dsps", &["dsps", "diffstar", "jax"]).await;
-        if probe.python_available {
-            let dsps_version = probe.packages.get("dsps").cloned().flatten();
-            let diffstar_version = probe.packages.get("diffstar").cloned().flatten();
-            let jax_version = probe.packages.get("jax").cloned().flatten();
-            let dsps_available = dsps_version.is_some();
-            let diffstar_available = diffstar_version.is_some();
-            let jax_available = jax_version.is_some();
-            let status = DspsBridgeStatus {
-                native_engine:
-                    "cgs-core::dsps_toolkit (Native Rust Analytical Diffstar SFH + Preview SSP + Dust)"
-                        .to_string(),
-                native_available: true,
-                python_version: probe.python_version,
-                dsps_available,
-                dsps_version,
-                diffstar_available,
-                diffstar_version,
-                jax_available,
-                jax_version,
-                external_bridge_ready: dsps_available && diffstar_available && jax_available,
-                install_command: "pip install dsps diffstar jax jaxlib".to_string(),
-            };
-            return (StatusCode::OK, Json(status)).into_response();
-        }
+        let dsps_version = probe.packages.get("dsps").cloned().flatten();
+        let diffstar_version = probe.packages.get("diffstar").cloned().flatten();
+        let jax_version = probe.packages.get("jax").cloned().flatten();
+        let dsps_available = dsps_version.is_some();
+        let diffstar_available = diffstar_version.is_some();
+        let jax_available = jax_version.is_some();
+        let status = DspsBridgeStatus {
+            native_engine:
+                "cgs-core::dsps_toolkit (Native Rust Analytical Diffstar SFH + Preview SSP + Dust)"
+                    .to_string(),
+            native_available: true,
+            python_version: probe.python_version,
+            dsps_available,
+            dsps_version,
+            diffstar_available,
+            diffstar_version,
+            jax_available,
+            jax_version,
+            external_bridge_ready: dsps_available && diffstar_available && jax_available,
+            install_command: "pip install dsps diffstar jax jaxlib".to_string(),
+        };
+        return (StatusCode::OK, Json(status)).into_response();
     }
-    let managed_py = state
-        .envs
-        .managed_python_for_toolkit("dsps")
-        .map(|(_, p)| p.to_string_lossy().into_owned());
-    let isolate_managed = managed_py.is_some();
-    let res = tokio::task::spawn_blocking(move || {
-        detect_local_dsps_bridge_with_python(managed_py.as_deref(), isolate_managed)
-    })
-    .await;
+    let res = tokio::task::spawn_blocking(detect_local_dsps_bridge).await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -79,8 +67,7 @@ pub async fn dsps_run_handler(
 ) -> Response {
     let backend_pref = crate::toolkit_guard::backend_mode(&state, "dsps");
     let choice = crate::toolkit_guard::choose_engine_for("dsps", backend_pref, &raw);
-    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw)
-        || choice != crate::toolkit_guard::EngineChoice::Preview;
+    let prefer_upstream = choice != crate::toolkit_guard::EngineChoice::Preview;
     let strict_upstream = choice == crate::toolkit_guard::EngineChoice::RequireUpstream;
     let req = match resolve_dsps_request_from_json(raw) {
         Ok(r) => r,
@@ -443,7 +430,9 @@ mod tests {
         let shim = format!(
             r#"#!/bin/sh
 case "$*" in
-  *find_spec*) echo '{{"python_version":"3.12.1","packages":{{"dsps":"0.4.8","diffstar":"1.0.3","jax":"0.12.1"}}}}'; exit 0;;
+  *find_spec*)
+    if [ "$(cat {mode})" = "probe_fail" ]; then exit 1; fi
+    echo '{{"python_version":"3.12.1","packages":{{"dsps":"0.4.8","diffstar":"1.0.3","jax":"0.12.1"}}}}'; exit 0;;
 esac
 cat >/dev/null
 case "$(cat {mode})" in
@@ -592,6 +581,27 @@ esac
         .await;
         assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
 
+        // When the managed env probe fails/times out, dsps status must not fall back to host PATH
+        std::fs::write(&mode_file, "probe_fail").unwrap();
+        let st_fail = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/dsps/status?nocache=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_fail.status(), StatusCode::OK);
+        let st_fail_val: serde_json::Value =
+            serde_json::from_slice(&st_fail.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(st_fail_val["dsps_available"], false);
+        assert_eq!(st_fail_val["external_bridge_ready"], false);
+        assert!(st_fail_val["python_version"].is_null());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -665,8 +675,10 @@ esac
             assert!(scope == "sps" || scope == "cosmology_dust", "scope={scope}");
             if scope == "sps" {
                 assert_eq!(v["engine_mode"], "upstream");
+                assert_eq!(v["engine_provenance"]["kind"], "upstream", "payload={v}");
             } else {
                 assert_eq!(v["engine_mode"], "native_analytical_preview");
+                assert_eq!(v["engine_provenance"]["kind"], "preview", "payload={v}");
             }
         }
 

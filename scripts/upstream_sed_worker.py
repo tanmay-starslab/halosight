@@ -3099,13 +3099,22 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     strict_upstream = bool(payload.get("strict_upstream", False))
     raw_engine_mode = str(payload.get("engine_mode") or "").strip().lower()
     raw_prefer_upstream = payload.get("prefer_upstream")
-    if not force_analytical_preview:
-        if raw_engine_mode in ("preview", "native_rust", "native_rust_rbcodes", "analytical_preview"):
-            force_analytical_preview = True
-        elif raw_engine_mode == "upstream":
-            strict_upstream = True
-        elif raw_prefer_upstream is False:
-            force_analytical_preview = True
+    if force_analytical_preview:
+        strict_upstream = False
+    elif raw_engine_mode in (
+        "preview",
+        "native_rust",
+        "native_rust_rbcodes",
+        "analytical_preview",
+        "native_analytical_preview",
+    ):
+        force_analytical_preview = True
+        strict_upstream = False
+    elif raw_engine_mode == "upstream":
+        strict_upstream = True
+    elif raw_prefer_upstream is False:
+        force_analytical_preview = True
+        strict_upstream = False
     sfh_model = str(payload.get("sfh_model") or "exponential").strip()
     dust_law = str(payload.get("dust_law") or "Calzetti").strip()
     ssp_file = payload.get("ssp_file")

@@ -1298,16 +1298,20 @@ def test_dsps_and_galapy_honor_engine_mode_and_prefer_upstream_flags(
 
     mod = _load_worker_module()
 
-    # 1. prefer_upstream=False and engine_mode="preview" skip upstream completely
+    # 1. prefer_upstream=False and preview engine_mode variants skip upstream completely
+    #    (even if strict_upstream=True is also passed in the payload)
     for flags in (
         {"prefer_upstream": False},
         {"engine_mode": "preview", "prefer_upstream": True},
+        {"engine_mode": "preview", "strict_upstream": True},
+        {"engine_mode": "native_analytical_preview"},
         {"engine_mode": "native_rust"},
     ):
         calls["upstream"] = 0
         out = mod.handle_run(
             {"engine": engine, "sampler": "builtin_affine_mcmc", "points": pts, "n_walkers": 10, "n_steps": 40, "seed": 3, **extra, **flags}
         )
+        assert out.get("ok") is not False
         assert out["engine_mode"] == "analytical_preview"
         assert calls["upstream"] == 0
 

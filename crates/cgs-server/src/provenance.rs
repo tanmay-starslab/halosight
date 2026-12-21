@@ -93,8 +93,12 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
     let named_upstream = engine_used.starts_with("upstream")
         || engine_used.starts_with("external_")
         || engine_used.starts_with("python_");
-    // dsps labels `engine_used` upstream even when only cosmology and dust ran upstream.
-    let partial = slug == "dsps" && str_of(body, "upstream_scope") != Some("sps");
+    // dsps labels `engine_used` upstream even when only cosmology and dust ran upstream,
+    // and galapy does the same when only CSM+SFH ran without a full GXY SED synthesis.
+    let partial_dsps = slug == "dsps" && str_of(body, "upstream_scope") != Some("sps");
+    let partial_galapy =
+        slug == "galapy" && str_of(body, "upstream_execution_path") != Some("galapy.Galaxy.GXY");
+    let partial = partial_dsps || partial_galapy;
     let upstream = (named_upstream || exec_upstream) && !partial;
     let call = if !engine_used.is_empty() && engine_used != crate::TOOLKIT_ENGINE_USED_BUILTIN {
         engine_used.to_string()
@@ -122,8 +126,10 @@ pub fn build(slug: &str, body: &Value, run_ms: u128, extra: Extra) -> Value {
     let env_note = (env_missing && group.is_some())
         .then(|| format!("managed env '{}' is not installed", group.unwrap_or_default()));
     let worker = noted.map(|n| short(&n));
-    let reason = if partial && named_upstream {
+    let reason = if partial_dsps && named_upstream {
         Some("dsps ran only the cosmology and dust curve upstream, the SED is the built-in model".to_string())
+    } else if partial_galapy && named_upstream {
+        Some("galapy ran only the cosmology and SFH upstream (full GXY SED skipped), the SED is the built-in model".to_string())
     } else {
         (match (env_note, worker) {
             (Some(e), Some(w)) => Some(format!("{e}, {w}")),
@@ -211,6 +217,24 @@ mod tests {
         assert_eq!(pre["reason"], "no env");
         let part = build("dsps", &json!({"engine_used":"upstream_dsps (0.4.8)","upstream_scope":"cosmology"}), 5, ex(None));
         assert_eq!(part["kind"], "preview");
+        let gal_part = build(
+            "galapy",
+            &json!({"engine_used":"upstream_galapy (0.6.3)","upstream_execution_path":"galapy.Cosmology.CSM+StarFormationHistory.SFH"}),
+            5,
+            ex(None),
+        );
+        assert_eq!(gal_part["kind"], "preview");
+        assert!(gal_part["reason"].as_str().unwrap().contains("galapy"));
+        let gal_full = build(
+            "galapy",
+            &json!({"engine_used":"upstream_galapy (0.6.3)","upstream_execution_path":"galapy.Galaxy.GXY"}),
+            5,
+            ex(None),
+        );
+        assert_eq!(
+            (gal_full["kind"].as_str(), gal_full["package"].as_str(), gal_full["version"].as_str()),
+            (Some("upstream"), Some("galapy"), Some("0.6.3"))
+        );
         let rb = build("rebound", &json!({"execution_mode":"upstream","external_bridge":{"rebound_version":"4.4.3"}}), 5, ex(None));
         assert_eq!(rb["kind"], "upstream");
     }
