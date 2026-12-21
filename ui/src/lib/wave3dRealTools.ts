@@ -1,4 +1,16 @@
-import { API_BASE } from '../api/client';
+import {
+  API_BASE,
+  isAbortError,
+  readApiErrorMessage,
+  readJsonPayload,
+} from '../api/client';
+import {
+  createScopedAbort,
+  normalizeApiBase,
+  raceWithAbort,
+  rethrowScopedAbort,
+  sanitizeInstallError,
+} from './backendInstall';
 import { triggerBlobDownload } from './exportUtils';
 import {
   cancelEnvOp,
@@ -15,7 +27,12 @@ import {
   encodeBytesToBase64,
   formatEngineProvenanceLabel,
   formatUploadSummary,
+  normalizeUploadMetadata,
+  normalizeUploadedInspection,
+  normalizeUpstreamRunResponse,
   rowsToCsv,
+  sanitizeRealToolsError,
+  sanitizeScriptCommentValue,
   validateUploadExtension,
   type EngineProvenanceMode,
   type UploadedDatasetInspection,
@@ -92,11 +109,14 @@ export function buildWave3dScriptHeader(opts: {
   envGroup: string;
   inputFilename: string | null;
 }): string {
+  const safeToolkit = sanitizeScriptCommentValue(opts.toolkit, 'unknown');
+  const safeEnvGroup = sanitizeScriptCommentValue(opts.envGroup, 'managed');
+  const safeInput = sanitizeScriptCommentValue(opts.inputFilename, 'preset synthetic benchmark');
   const lines = [
-    `# HaloSight Reproducible Export - ${opts.toolkit}`,
+    `# HaloSight Reproducible Export - ${safeToolkit}`,
     `# Engine provenance: ${opts.engineMode === 'upstream' ? 'Upstream' : 'Analytical Preview (Built-in Rust)'}`,
-    `# Managed uv environment group: ${opts.envGroup}`,
-    `# Input dataset: ${opts.inputFilename ?? 'preset synthetic benchmark'}`,
+    `# Managed uv environment group: ${safeEnvGroup}`,
+    `# Input dataset: ${safeInput}`,
     '',
   ];
   return lines.join('\n');
@@ -109,17 +129,7 @@ export function buildWave3dProvenanceJsonPayload(opts: {
   upstreamResult: UpstreamRunResponse | null;
   previewResult: unknown;
 }): string {
-  const uploadMeta = opts.upload
-    ? {
-        filename: opts.upload.filename,
-        format: opts.upload.format,
-        byte_size: opts.upload.byte_size,
-        columns: opts.upload.columns,
-        row_count: opts.upload.row_count,
-        shape: opts.upload.shape ?? null,
-        hdf5_groups: opts.upload.hdf5_groups ?? [],
-      }
-    : null;
+  const uploadMeta = normalizeUploadMetadata(opts.upload);
   return JSON.stringify(
     {
       provenance: opts.provenance,
@@ -138,49 +148,48 @@ export async function inspectWave3dUploadedFile(
   file: File,
   apiBase: string = API_BASE,
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<UploadedDatasetInspection> {
-  if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
+  if (!Number.isFinite(file.size) || file.size < 0 || file.size > MAX_CLIENT_UPLOAD_BYTES) {
     throw new Error(`File "${file.name}" exceeds the 12 MiB upload limit.`);
   }
-  const buf = new Uint8Array(await file.arrayBuffer());
-  const contentBase64 = encodeBytesToBase64(buf);
-  const resp = await fetchImpl(`${apiBase}/api/wave3d/inspect-upload`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      toolkit,
-      filename: file.name,
-      content_base64: contentBase64,
-      max_rows: 8,
-    }),
-  });
-  const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!resp.ok) {
-    throw new Error(
-      typeof payload.error === 'string'
-        ? payload.error
-        : `Upload inspect failed (HTTP ${resp.status})`,
-    );
+  const scoped = createScopedAbort(signal, timeoutMs);
+  try {
+    const buf = new Uint8Array(await raceWithAbort(file.arrayBuffer(), scoped.signal));
+    if (buf.byteLength > MAX_CLIENT_UPLOAD_BYTES) {
+      throw new Error(`File "${file.name}" exceeds the 12 MiB upload limit.`);
+    }
+    const contentBase64 = encodeBytesToBase64(buf);
+    const resp = await fetchImpl(`${normalizeApiBase(apiBase)}/api/wave3d/inspect-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        toolkit,
+        filename: file.name,
+        content_base64: contentBase64,
+        max_rows: 8,
+      }),
+      signal: scoped.signal,
+    });
+    if (!resp.ok) {
+      const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
+      const fallback = status > 0 ? `Upload inspect failed (HTTP ${status})` : 'Upload inspect failed';
+      const errMsg = await readApiErrorMessage(resp, {
+        jsonOnly: true,
+        fields: ['error', 'detail', 'message'],
+        fallback,
+        signal: scoped.signal,
+      });
+      throw new Error(sanitizeRealToolsError(errMsg) || fallback);
+    }
+    const payload = await raceWithAbort(readJsonPayload<unknown>(resp, 'Upload inspect'), scoped.signal);
+    return normalizeUploadedInspection(payload, file, contentBase64);
+  } catch (err) {
+    rethrowScopedAbort(err, scoped, 'Upload inspect timed out');
+  } finally {
+    scoped.cleanup();
   }
-  return {
-    filename: typeof payload.filename === 'string' ? payload.filename : file.name,
-    format: typeof payload.format === 'string' ? payload.format : 'unknown',
-    byte_size: typeof payload.byte_size === 'number' ? payload.byte_size : file.size,
-    columns: Array.isArray(payload.columns) ? payload.columns.map(String) : [],
-    row_count: typeof payload.row_count === 'number' ? payload.row_count : 0,
-    shape: Array.isArray(payload.shape) ? payload.shape.map(Number) : null,
-    hdu_names: Array.isArray(payload.hdu_names) ? payload.hdu_names.map(String) : [],
-    hdf5_groups: Array.isArray(payload.hdf5_groups) ? payload.hdf5_groups.map(String) : [],
-    header_cards:
-      payload.header_cards && typeof payload.header_cards === 'object'
-        ? (payload.header_cards as Record<string, string>)
-        : {},
-    preview_rows: Array.isArray(payload.preview_rows)
-      ? (payload.preview_rows as Array<Record<string, string>>)
-      : [],
-    warnings: Array.isArray(payload.warnings) ? payload.warnings.map(String) : [],
-    contentBase64,
-  };
 }
 
 export async function runUpstreamWave3d(
@@ -189,36 +198,41 @@ export async function runUpstreamWave3d(
   params: Record<string, unknown>,
   apiBase: string = API_BASE,
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<UpstreamRunResponse> {
-  const body: Record<string, unknown> = { toolkit, params };
-  if (upload) {
+  const safeParams = params !== null && typeof params === 'object' && !Array.isArray(params) ? params : {};
+  const body: Record<string, unknown> = { toolkit, params: safeParams };
+  if (upload && typeof upload.filename === 'string' && typeof upload.contentBase64 === 'string') {
     body.filename = upload.filename;
     body.content_base64 = upload.contentBase64;
   }
-  const resp = await fetchImpl(`${apiBase}/api/wave3d/upstream-run`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!resp.ok) {
-    throw new Error(
-      typeof payload.error === 'string'
-        ? payload.error
-        : `Upstream run failed (HTTP ${resp.status})`,
-    );
+  const scoped = createScopedAbort(signal, timeoutMs);
+  try {
+    const resp = await fetchImpl(`${normalizeApiBase(apiBase)}/api/wave3d/upstream-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: scoped.signal,
+    });
+    if (!resp.ok) {
+      const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
+      const fallback = status > 0 ? `Upstream run failed (HTTP ${status})` : 'Upstream run failed';
+      const errMsg = await readApiErrorMessage(resp, {
+        jsonOnly: true,
+        fields: ['error', 'detail', 'message'],
+        fallback,
+        signal: scoped.signal,
+      });
+      throw new Error(sanitizeRealToolsError(errMsg) || fallback);
+    }
+    const payload = await raceWithAbort(readJsonPayload<unknown>(resp, 'Upstream run'), scoped.signal);
+    return normalizeUpstreamRunResponse(payload);
+  } catch (err) {
+    rethrowScopedAbort(err, scoped, 'Upstream run timed out');
+  } finally {
+    scoped.cleanup();
   }
-  return {
-    engine_mode: payload.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview',
-    upstream_available: payload.upstream_available === true,
-    env_group: typeof payload.env_group === 'string' ? payload.env_group : null,
-    packages: Array.isArray(payload.packages) ? (payload.packages as UpstreamPackageProbe[]) : [],
-    warnings: Array.isArray(payload.warnings) ? payload.warnings.map(String) : [],
-    result:
-      payload.result && typeof payload.result === 'object'
-        ? (payload.result as Record<string, unknown>)
-        : null,
-  };
 }
 
 const STYLE_ID = 'hs-wave3d-realtools-css';
@@ -427,6 +441,12 @@ export class Wave3dRealToolsBar {
   private upload: UploadedDatasetInspection | null = null;
   private lastUpstream: UpstreamRunResponse | null = null;
   private abortController: AbortController | null = null;
+  private uploadAbortController: AbortController | null = null;
+  private upstreamAbortController: AbortController | null = null;
+  private envOpAbortController: AbortController | null = null;
+  private uploadGeneration = 0;
+  private upstreamGeneration = 0;
+  private disposed = false;
 
   private badgeEl!: HTMLSpanElement;
   private envMetaEl!: HTMLSpanElement;
@@ -486,25 +506,51 @@ export class Wave3dRealToolsBar {
   }
 
   public async refreshEnvStatus(): Promise<void> {
+    if (this.disposed) return;
     this.abortController?.abort();
-    this.abortController = new AbortController();
+    const controller = new AbortController();
+    this.abortController = controller;
     try {
-      const status = await fetchEnvs(false, { signal: this.abortController.signal });
+      const status = await fetchEnvs(false, { signal: controller.signal });
+      if (this.disposed || controller.signal.aborted) return;
       this.uvAvailable = envsUvAvailable(status);
-      this.envGroupState = status.groups.find((g) => g.id === this.cfg.envGroup) ?? null;
-      if (this.envGroupState?.op && !this.activeOpId) {
+      const groups = Array.isArray(status?.groups) ? status.groups : [];
+      this.envGroupState = groups.find((g) => g.id === this.cfg.envGroup) ?? null;
+      if (
+        this.envGroupState?.op &&
+        typeof this.envGroupState.op.id === 'string' &&
+        this.envGroupState.op.id &&
+        !this.activeOpId
+      ) {
         this.activeOpId = this.envGroupState.op.id;
       }
     } catch {
+      if (this.disposed || controller.signal.aborted) return;
       this.envGroupState = null;
       this.uvAvailable = false;
+    } finally {
+      if (this.abortController === controller) {
+        this.abortController = null;
+      }
     }
-    this.renderState();
+    if (!this.disposed && !controller.signal.aborted) {
+      this.renderState();
+    }
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.uploadGeneration += 1;
+    this.upstreamGeneration += 1;
     this.abortController?.abort();
     this.abortController = null;
+    this.uploadAbortController?.abort();
+    this.uploadAbortController = null;
+    this.upstreamAbortController?.abort();
+    this.upstreamAbortController = null;
+    this.envOpAbortController?.abort();
+    this.envOpAbortController = null;
+    this.activeOpId = null;
   }
 
   private buildDom(): void {
@@ -559,6 +605,15 @@ export class Wave3dRealToolsBar {
     });
 
     this.clearUploadBtn.addEventListener('click', () => {
+      if (this.disposed) return;
+      this.uploadGeneration += 1;
+      this.upstreamGeneration += 1;
+      this.uploadAbortController?.abort();
+      this.uploadAbortController = null;
+      this.upstreamAbortController?.abort();
+      this.upstreamAbortController = null;
+      this.uploadBtn.disabled = false;
+      this.runUpstreamBtn.disabled = false;
       this.upload = null;
       this.lastUpstream = null;
       this.engineMode = 'analytical_preview';
@@ -571,8 +626,8 @@ export class Wave3dRealToolsBar {
     });
 
     this.cancelBtn.addEventListener('click', () => {
-      if (!this.activeOpId) return;
-      void cancelEnvOp(this.activeOpId);
+      if (this.disposed || !this.activeOpId) return;
+      void cancelEnvOp(this.activeOpId).catch(() => {});
     });
 
     this.runUpstreamBtn.addEventListener('click', () => {
@@ -637,89 +692,171 @@ export class Wave3dRealToolsBar {
   }
 
   private async handleFileSelected(file: File): Promise<void> {
+    if (this.disposed) return;
     const extErr = validateUploadExtension(file.name, this.cfg.acceptExtensions);
     if (extErr) {
       this.showSummary(`Upload rejected: ${extErr}`);
       return;
     }
+    this.uploadAbortController?.abort();
+    const controller = new AbortController();
+    this.uploadAbortController = controller;
+    const gen = ++this.uploadGeneration;
     this.uploadBtn.disabled = true;
     this.showSummary(`Inspecting ${file.name}...`);
     try {
-      const inspected = await inspectWave3dUploadedFile(this.cfg.toolkit, file);
+      const inspected = await inspectWave3dUploadedFile(
+        this.cfg.toolkit,
+        file,
+        API_BASE,
+        fetch,
+        controller.signal,
+      );
+      if (this.disposed || gen !== this.uploadGeneration) return;
       this.upload = inspected;
       this.cfg.onUploadChanged?.(inspected);
       this.renderState();
       this.cfg.onNotify?.(`Loaded ${inspected.filename}`, formatUploadSummary(inspected));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.disposed || gen !== this.uploadGeneration || controller.signal.aborted || isAbortError(err)) {
+        return;
+      }
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeRealToolsError(rawMsg) || 'Upload failed';
       this.showSummary(`Upload failed: ${msg}`);
     } finally {
-      this.uploadBtn.disabled = false;
+      if (this.uploadAbortController === controller) {
+        this.uploadAbortController = null;
+      }
+      if (!this.disposed && gen === this.uploadGeneration) {
+        this.uploadBtn.disabled = false;
+      }
     }
   }
 
   private async handleInstallEnv(): Promise<void> {
+    if (this.disposed || this.activeOpId !== null) return;
     const action = this.envGroupState
       ? primaryEnvAction(this.envGroupState) ?? 'install'
       : 'install';
+    this.envOpAbortController?.abort();
+    const controller = new AbortController();
+    this.envOpAbortController = controller;
+    let opId: string | null = null;
+    let refreshed = false;
     this.installBtn.disabled = true;
     this.showSummary(`Starting managed ${this.cfg.envGroup} env ${action}...`);
-    const started = await startEnvAction(this.cfg.envGroup, action);
-    if (started.error || !started.opId) {
-      this.showSummary(`Managed env ${action} failed: ${started.error ?? 'Unknown error'}`);
-      this.installBtn.disabled = false;
-      return;
-    }
-    this.activeOpId = started.opId;
-    this.cancelBtn.hidden = false;
-    const outcome = await followEnvOp(started.opId, (p) => {
-      const stepInfo = p.of > 0 ? ` (${p.step}/${p.of})` : '';
-      const phaseText = p.phase ? `${p.phase}${stepInfo}` : 'installing';
-      this.showSummary(
-        `Managed ${this.cfg.envGroup} env: ${phaseText}${p.line ? `, ${p.line}` : ''}`,
+    try {
+      const started = await startEnvAction(this.cfg.envGroup, action, { signal: controller.signal });
+      if (this.disposed || controller.signal.aborted) return;
+      if (started.error || !started.opId) {
+        const errMsg = sanitizeInstallError(started.error ?? '') || 'Unknown error';
+        this.showSummary(`Managed env ${action} failed: ${errMsg}`);
+        return;
+      }
+      opId = started.opId;
+      this.activeOpId = opId;
+      this.cancelBtn.hidden = false;
+      const outcome = await followEnvOp(
+        opId,
+        (p) => {
+          if (this.disposed || controller.signal.aborted) return;
+          const stepInfo = Number.isFinite(p.of) && p.of > 0 ? ` (${p.step}/${p.of})` : '';
+          const phaseText = p.phase ? `${p.phase}${stepInfo}` : 'installing';
+          const line = p.line ? `, ${sanitizeInstallError(p.line)}` : '';
+          this.showSummary(`Managed ${this.cfg.envGroup} env: ${phaseText}${line}`);
+        },
+        { signal: controller.signal },
       );
-    });
-    this.activeOpId = null;
-    this.cancelBtn.hidden = true;
-    this.installBtn.disabled = false;
-    if (outcome.ok) {
-      this.showSummary(`Managed ${this.cfg.envGroup} environment is ready.`);
-      await this.refreshEnvStatus();
-    } else if (outcome.cancelled) {
-      this.showSummary(`Managed ${this.cfg.envGroup} install cancelled.`);
-    } else {
-      this.showSummary(
-        `Managed ${this.cfg.envGroup} install failed: ${outcome.error ?? 'Unknown error'}`,
-      );
+      if (this.disposed || controller.signal.aborted) return;
+      if (outcome.ok) {
+        this.showSummary(`Managed ${this.cfg.envGroup} environment is ready.`);
+        this.activeOpId = null;
+        this.cancelBtn.hidden = true;
+        this.installBtn.disabled = false;
+        refreshed = true;
+        await this.refreshEnvStatus();
+      } else if (outcome.cancelled) {
+        this.showSummary(`Managed ${this.cfg.envGroup} install cancelled.`);
+      } else {
+        const errMsg = sanitizeInstallError(outcome.error ?? '') || 'Unknown error';
+        this.showSummary(`Managed ${this.cfg.envGroup} install failed: ${errMsg}`);
+      }
+    } catch (err) {
+      if (this.disposed || controller.signal.aborted || isAbortError(err)) return;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = sanitizeInstallError(rawMsg) || 'Unknown error';
+      this.showSummary(`Managed ${this.cfg.envGroup} install failed: ${errMsg}`);
+    } finally {
+      if (this.envOpAbortController === controller) {
+        this.envOpAbortController = null;
+      }
+      if (!this.disposed && !controller.signal.aborted && !refreshed) {
+        if (this.activeOpId === opId) {
+          this.activeOpId = null;
+        }
+        this.cancelBtn.hidden = this.activeOpId === null;
+        this.installBtn.disabled = false;
+      }
     }
   }
 
   private async handleRunUpstream(): Promise<void> {
+    if (this.disposed) return;
+    this.upstreamAbortController?.abort();
+    const controller = new AbortController();
+    this.upstreamAbortController = controller;
+    const gen = ++this.upstreamGeneration;
     this.runUpstreamBtn.disabled = true;
     this.showSummary(
       `Running real upstream ${this.cfg.upstreamLabel} in managed ${this.cfg.envGroup} env...`,
     );
     try {
-      const res = await runUpstreamWave3d(this.cfg.toolkit, this.upload, this.cfg.getParams());
+      const res = await runUpstreamWave3d(
+        this.cfg.toolkit,
+        this.upload,
+        this.cfg.getParams(),
+        API_BASE,
+        fetch,
+        controller.signal,
+      );
+      if (this.disposed || gen !== this.upstreamGeneration) return;
       this.lastUpstream = res;
       this.engineMode = res.engine_mode;
       this.resultsCollapsed = false;
       this.cfg.onUpstreamResult?.(res);
       this.renderState();
       if (res.engine_mode === 'upstream' && res.result) {
-        const engineTag = typeof res.result.engine === 'string' ? res.result.engine : this.cfg.upstreamLabel;
-        const srcTag = typeof res.result.input_source === 'string' ? res.result.input_source : 'parameters';
+        const engineTag =
+          typeof res.result.engine === 'string'
+            ? sanitizeRealToolsError(res.result.engine)
+            : this.cfg.upstreamLabel;
+        const srcTag =
+          typeof res.result.input_source === 'string'
+            ? sanitizeRealToolsError(res.result.input_source)
+            : 'parameters';
         this.showSummary(`Upstream ${engineTag} completed (${srcTag}).`);
       } else if (res.warnings.length > 0) {
-        this.showSummary(`Analytical Preview active: ${res.warnings.join(', ')}`);
+        this.showSummary(`Analytical Preview active: ${sanitizeRealToolsError(res.warnings.join(', '))}`);
+      } else if (res.engine_mode !== 'upstream') {
+        this.showSummary('Analytical Preview active.');
       }
     } catch (err) {
+      if (this.disposed || gen !== this.upstreamGeneration || controller.signal.aborted || isAbortError(err)) {
+        return;
+      }
       this.engineMode = 'analytical_preview';
       this.renderState();
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeRealToolsError(rawMsg) || 'Unknown error';
       this.showSummary(`Upstream run unavailable (using Analytical Preview): ${msg}`);
     } finally {
-      this.runUpstreamBtn.disabled = false;
+      if (this.upstreamAbortController === controller) {
+        this.upstreamAbortController = null;
+      }
+      if (!this.disposed && gen === this.upstreamGeneration) {
+        this.runUpstreamBtn.disabled = false;
+      }
     }
   }
 
@@ -763,7 +900,8 @@ export class Wave3dRealToolsBar {
 
     this.clearUploadBtn.hidden = this.upload === null;
     if (this.upload && (!this.summaryEl.textContent || this.summaryEl.hidden)) {
-      const warn = this.upload.warnings.length > 0 ? `, Note: ${this.upload.warnings[0]}` : '';
+      const firstWarn = this.upload.warnings.length > 0 ? sanitizeRealToolsError(this.upload.warnings[0]) : '';
+      const warn = firstWarn ? `, Note: ${firstWarn}` : '';
       this.showSummary(`${formatUploadSummary(this.upload)}${warn}`);
     } else if (!this.upload && !this.lastUpstream && !this.activeOpId) {
       this.showSummary('');
@@ -773,8 +911,26 @@ export class Wave3dRealToolsBar {
     this.cfg.onStatusChanged?.(this.engineMode, label, envReady);
   }
 
+  private formatDisplayScalar(v: unknown): string {
+    if (v === null || v === undefined) return '';
+    if (typeof v === 'number') {
+      if (!Number.isFinite(v)) return 'N/A';
+      return Math.abs(v) >= 1e4 || (Math.abs(v) > 0 && Math.abs(v) < 1e-3)
+        ? v.toExponential(3)
+        : String(Number(v.toFixed(5)));
+    }
+    if (typeof v === 'boolean' || typeof v === 'string') return String(v);
+    try {
+      return JSON.stringify(v).slice(0, 80);
+    } catch {
+      return '[object]';
+    }
+  }
+
   private renderInteractiveResults(): void {
-    const upstreamData = this.lastUpstream?.engine_mode === 'upstream' ? this.lastUpstream.result : null;
+    const rawResult = this.lastUpstream?.engine_mode === 'upstream' ? this.lastUpstream.result : null;
+    const upstreamData =
+      rawResult && typeof rawResult === 'object' && !Array.isArray(rawResult) ? rawResult : null;
     const upload = this.upload;
     if (!upstreamData && !upload) {
       this.resultsEl.hidden = true;
@@ -807,8 +963,8 @@ export class Wave3dRealToolsBar {
     ];
 
     if (upstreamData) {
-      const pkgs = (this.lastUpstream?.packages ?? [])
-        .filter((p) => p.installed)
+      const pkgs = (Array.isArray(this.lastUpstream?.packages) ? this.lastUpstream.packages : [])
+        .filter((p) => p && typeof p === 'object' && p.installed === true && typeof p.name === 'string')
         .map((p) => `${p.name}${p.version ? ` ${p.version}` : ''}`)
         .join(', ');
       if (pkgs) {
@@ -820,17 +976,19 @@ export class Wave3dRealToolsBar {
       let sampleTitle = '';
       for (const [k, v] of Object.entries(upstreamData)) {
         if (Array.isArray(v)) {
-          if (v.length > 0 && typeof v[0] === 'object' && v[0] !== null) {
-            sampleRows = v as Array<Record<string, unknown>>;
+          if (v.length > 0 && typeof v[0] === 'object' && v[0] !== null && !Array.isArray(v[0])) {
+            sampleRows = v.filter(
+              (item): item is Record<string, unknown> =>
+                item !== null && typeof item === 'object' && !Array.isArray(item),
+            );
             sampleTitle = k;
           } else if (v.length > 0) {
-            kpis.push([k, v.join(', ')]);
+            const shown = v.slice(0, 8).map((item) => this.formatDisplayScalar(item)).join(', ');
+            const suffix = v.length > 8 ? ` (+${v.length - 8} more)` : '';
+            kpis.push([k, `${shown}${suffix}`]);
           }
         } else if (v !== null && v !== undefined && typeof v !== 'object') {
-          const valStr = typeof v === 'number'
-            ? (Math.abs(v) >= 1e4 || (Math.abs(v) > 0 && Math.abs(v) < 1e-3) ? v.toExponential(3) : String(Number(v.toFixed(5))))
-            : String(v);
-          kpis.push([k, valStr]);
+          kpis.push([k, this.formatDisplayScalar(v)]);
         }
       }
 
@@ -853,33 +1011,39 @@ export class Wave3dRealToolsBar {
             .slice(0, 6)
             .map(
               (r) =>
-                `<tr>${cols.map((c) => `<td>${escapeHtml(String(r[c] ?? ''))}</td>`).join('')}</tr>`,
+                `<tr>${cols.map((c) => `<td>${escapeHtml(this.formatDisplayScalar(r[c]))}</td>`).join('')}</tr>`,
             )
             .join('')}</tbody></table>`,
         );
       }
     }
 
-    if (upload && upload.preview_rows.length > 0) {
-      const cols = upload.columns.slice(0, 8);
+    const previewRows = upload && Array.isArray(upload.preview_rows) ? upload.preview_rows : [];
+    const headerCards =
+      upload && upload.header_cards && typeof upload.header_cards === 'object' && !Array.isArray(upload.header_cards)
+        ? upload.header_cards
+        : {};
+    if (upload && previewRows.length > 0) {
+      const cols = (Array.isArray(upload.columns) ? upload.columns : []).slice(0, 8);
       parts.push(
-        `<div class="hs-rt-meta">Uploaded table preview: ${escapeHtml(upload.filename)} (${upload.row_count} rows)</div>`,
-        `<table class="hs-rt-table"><thead><tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead><tbody>${upload.preview_rows
+        `<div class="hs-rt-meta">Uploaded table preview: ${escapeHtml(upload.filename)} (${Math.floor(Number.isFinite(upload.row_count) && upload.row_count >= 0 ? upload.row_count : 0)} rows)</div>`,
+        `<table class="hs-rt-table"><thead><tr>${cols.map((c) => `<th>${escapeHtml(c)}</th>`).join('')}</tr></thead><tbody>${previewRows
           .slice(0, 5)
+          .filter((r) => r && typeof r === 'object')
           .map(
             (r) =>
               `<tr>${cols.map((c) => `<td>${escapeHtml(String(r[c] ?? ''))}</td>`).join('')}</tr>`,
           )
           .join('')}</tbody></table>`,
       );
-    } else if (upload && Object.keys(upload.header_cards ?? {}).length > 0) {
-      const cardEntries = Object.entries(upload.header_cards ?? {}).slice(0, 8);
+    } else if (upload && Object.keys(headerCards).length > 0) {
+      const cardEntries = Object.entries(headerCards).slice(0, 8);
       parts.push(
         `<div class="hs-rt-meta">Uploaded header metadata (${escapeHtml(upload.filename)})</div>`,
         `<div class="hs-rt-kpi-grid">${cardEntries
           .map(
             ([k, v]) =>
-              `<div class="hs-rt-kpi"><div class="hs-rt-kpi-k">${escapeHtml(k)}</div><div class="hs-rt-kpi-v">${escapeHtml(v)}</div></div>`,
+              `<div class="hs-rt-kpi"><div class="hs-rt-kpi-k">${escapeHtml(k)}</div><div class="hs-rt-kpi-v">${escapeHtml(String(v ?? ''))}</div></div>`,
           )
           .join('')}</div>`,
       );

@@ -1,4 +1,18 @@
-import { API_BASE } from '../api/client';
+import {
+  API_BASE,
+  isAbortError,
+  readApiErrorMessage,
+  readJsonPayload,
+  sanitizeApiErrorText,
+} from '../api/client';
+import {
+  createScopedAbort,
+  hasControlChars,
+  normalizeApiBase,
+  raceWithAbort,
+  rethrowScopedAbort,
+  sanitizeInstallError,
+} from './backendInstall';
 import { escapeCsvCell, triggerBlobDownload } from './exportUtils';
 import {
   cancelEnvOp,
@@ -90,7 +104,193 @@ export interface McmcSimRealToolsConfig {
 
 export const MAX_CLIENT_UPLOAD_BYTES = 12 * 1024 * 1024;
 
+const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)[^\s/@?#]+@/gi;
+const DANGEROUS_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** @internal */
+export function sanitizeRealToolsError(raw: string): string {
+  if (typeof raw !== 'string') return '';
+  return sanitizeApiErrorText(raw.replace(URL_USERINFO_RE, '$1[redacted]@'));
+}
+
+/** @internal */
+export function sanitizeScriptCommentValue(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  let cleaned = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      cleaned += value[i];
+    } else {
+      cleaned += ' ';
+    }
+  }
+  const trimmed = cleaned.replace(/\s+/g, ' ').trim();
+  return trimmed || fallback;
+}
+
+/** @internal */
+export function safeJsonPreview(value: unknown, maxLen = 260): string {
+  try {
+    const raw = JSON.stringify(value);
+    if (typeof raw !== 'string') return '';
+    return sanitizeRealToolsError(raw.slice(0, maxLen));
+  } catch {
+    return '[unserializable result]';
+  }
+}
+
+function finiteNonNegative(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function normalizeStringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string' || typeof item === 'number' || typeof item === 'boolean') {
+      out.push(String(item));
+    }
+  }
+  return out;
+}
+
+function normalizeShape(value: unknown): number[] | null {
+  if (!Array.isArray(value)) return null;
+  const out: number[] = [];
+  for (const dim of value) {
+    if (typeof dim === 'number' && Number.isFinite(dim) && dim >= 0) {
+      out.push(dim);
+    } else if (typeof dim === 'string' && dim.trim() !== '') {
+      const parsed = Number(dim);
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        out.push(parsed);
+      }
+    }
+  }
+  return out;
+}
+
+function normalizeStringRecord(value: unknown): Record<string, string> {
+  if (!isPlainRecord(value)) return {};
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(value)) {
+    if (DANGEROUS_RECORD_KEYS.has(k)) continue;
+    if (v === null || v === undefined) continue;
+    if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+      out[k] = String(v);
+    }
+  }
+  return out;
+}
+
+function normalizePreviewRows(value: unknown): Array<Record<string, string>> {
+  if (!Array.isArray(value)) return [];
+  const out: Array<Record<string, string>> = [];
+  for (const row of value) {
+    if (isPlainRecord(row)) {
+      out.push(normalizeStringRecord(row));
+    }
+  }
+  return out;
+}
+
+function normalizePackages(value: unknown): UpstreamPackageProbe[] {
+  if (!Array.isArray(value)) return [];
+  const out: UpstreamPackageProbe[] = [];
+  for (const item of value) {
+    if (!isPlainRecord(item)) continue;
+    if (typeof item.name !== 'string' || !item.name.trim()) continue;
+    out.push({
+      name: item.name,
+      installed: item.installed === true,
+      version: typeof item.version === 'string' ? item.version : null,
+    });
+  }
+  return out;
+}
+
+/** @internal */
+export function normalizeUploadMetadata(upload: UploadedDatasetInspection | null): {
+  filename: string;
+  format: string;
+  byte_size: number;
+  columns: string[];
+  row_count: number;
+  shape: number[] | null;
+  hdf5_groups: string[];
+} | null {
+  if (!upload || typeof upload !== 'object') return null;
+  return {
+    filename: typeof upload.filename === 'string' ? upload.filename : '',
+    format: typeof upload.format === 'string' ? upload.format : 'unknown',
+    byte_size: finiteNonNegative(upload.byte_size, 0),
+    columns: normalizeStringList(upload.columns),
+    row_count: Math.floor(finiteNonNegative(upload.row_count, 0)),
+    shape: normalizeShape(upload.shape),
+    hdf5_groups: normalizeStringList(upload.hdf5_groups),
+  };
+}
+
+/** @internal */
+export function normalizeUploadedInspection(
+  payload: unknown,
+  file: Pick<File, 'name' | 'size'>,
+  contentBase64: string,
+): UploadedDatasetInspection {
+  if (!isPlainRecord(payload)) {
+    throw new Error('Upload inspect: Malformed response payload');
+  }
+  const fallbackSize = finiteNonNegative(file.size, 0);
+  const rawWarnings = normalizeStringList(payload.warnings).map(sanitizeRealToolsError).filter(Boolean);
+  return {
+    filename:
+      typeof payload.filename === 'string' && payload.filename.trim()
+        ? payload.filename
+        : file.name,
+    format:
+      typeof payload.format === 'string' && payload.format.trim()
+        ? payload.format
+        : 'unknown',
+    byte_size: finiteNonNegative(payload.byte_size, fallbackSize),
+    columns: normalizeStringList(payload.columns),
+    row_count: Math.floor(finiteNonNegative(payload.row_count, 0)),
+    shape: normalizeShape(payload.shape),
+    hdu_names: normalizeStringList(payload.hdu_names),
+    hdf5_groups: normalizeStringList(payload.hdf5_groups),
+    header_cards: normalizeStringRecord(payload.header_cards),
+    preview_rows: normalizePreviewRows(payload.preview_rows),
+    warnings: rawWarnings,
+    contentBase64,
+  };
+}
+
+/** @internal */
+export function normalizeUpstreamRunResponse(payload: unknown): UpstreamRunResponse {
+  if (!isPlainRecord(payload)) {
+    throw new Error('Upstream run: Malformed response payload');
+  }
+  const upstreamAvailable = payload.upstream_available === true;
+  const engineMode: EngineProvenanceMode =
+    payload.engine_mode === 'upstream' && payload.upstream_available !== false
+      ? 'upstream'
+      : 'analytical_preview';
+  return {
+    engine_mode: engineMode,
+    upstream_available: upstreamAvailable,
+    env_group: typeof payload.env_group === 'string' ? payload.env_group : null,
+    packages: normalizePackages(payload.packages),
+    warnings: normalizeStringList(payload.warnings).map(sanitizeRealToolsError).filter(Boolean),
+    result: isPlainRecord(payload.result) ? payload.result : null,
+  };
+}
+
 export function encodeBytesToBase64(bytes: Uint8Array): string {
+  if (!bytes || bytes.byteLength === 0) return '';
   const chunkSize = 0x8000;
   let binary = '';
   for (let i = 0; i < bytes.length; i += chunkSize) {
@@ -104,14 +304,26 @@ export function validateUploadExtension(
   filename: string,
   allowedExts: readonly string[],
 ): string | null {
+  if (typeof filename !== 'string') return 'Filename cannot be empty.';
   const trimmed = filename.trim();
   if (!trimmed) return 'Filename cannot be empty.';
-  const dot = trimmed.lastIndexOf('.');
-  if (dot < 0) {
-    return `File must have one of the supported extensions: ${allowedExts.join(', ')}`;
+  if (hasControlChars(trimmed)) return 'Filename contains invalid control characters.';
+  const normalized = Array.isArray(allowedExts)
+    ? allowedExts
+        .filter((e): e is string => typeof e === 'string' && e.trim().length > 0)
+        .map((e) => {
+          const clean = e.trim().toLowerCase();
+          return clean.startsWith('.') ? clean : `.${clean}`;
+        })
+    : [];
+  const slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  const base = slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+  if (!base) return 'Filename cannot be empty.';
+  const dot = base.lastIndexOf('.');
+  if (dot < 0 || dot === base.length - 1) {
+    return `File must have one of the supported extensions: ${normalized.join(', ')}`;
   }
-  const ext = trimmed.slice(dot).toLowerCase();
-  const normalized = allowedExts.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`));
+  const ext = base.slice(dot).toLowerCase();
   if (!normalized.includes(ext)) {
     return `Unsupported extension "${ext}". Supported: ${normalized.join(', ')}`;
   }
@@ -134,18 +346,27 @@ export function formatEngineProvenanceLabel(
 }
 
 export function formatUploadSummary(info: UploadedDatasetInspection): string {
-  const parts: string[] = [info.filename, info.format.toUpperCase(), formatBytes(info.byte_size) || `${info.byte_size} B`];
-  if (info.shape && info.shape.length > 0) {
-    parts.push(`shape ${info.shape.join('x')}`);
+  const safeBytes = finiteNonNegative(info.byte_size, 0);
+  const safeRows = Math.floor(finiteNonNegative(info.row_count, 0));
+  const safeShape = normalizeShape(info.shape);
+  const safeCols = normalizeStringList(info.columns);
+  const safeGroups = normalizeStringList(info.hdf5_groups);
+  const parts: string[] = [
+    typeof info.filename === 'string' ? info.filename : 'unknown',
+    (typeof info.format === 'string' && info.format.trim() ? info.format : 'unknown').toUpperCase(),
+    formatBytes(safeBytes) || `${Math.round(safeBytes)} B`,
+  ];
+  if (safeShape && safeShape.length > 0) {
+    parts.push(`shape ${safeShape.join('x')}`);
   }
-  if (info.row_count > 0) {
-    parts.push(`${info.row_count} rows`);
+  if (safeRows > 0) {
+    parts.push(`${safeRows} rows`);
   }
-  if (info.columns.length > 0) {
-    parts.push(`${info.columns.length} cols (${info.columns.slice(0, 4).join(', ')}${info.columns.length > 4 ? ', ...' : ''})`);
+  if (safeCols.length > 0) {
+    parts.push(`${safeCols.length} cols (${safeCols.slice(0, 4).join(', ')}${safeCols.length > 4 ? ', ...' : ''})`);
   }
-  if (info.hdf5_groups && info.hdf5_groups.length > 0) {
-    parts.push(`HDF5 groups: ${info.hdf5_groups.slice(0, 4).join(', ')}`);
+  if (safeGroups.length > 0) {
+    parts.push(`HDF5 groups: ${safeGroups.slice(0, 4).join(', ')}`);
   }
   return parts.join(', ');
 }
@@ -154,8 +375,11 @@ export function rowsToCsv(
   headers: readonly string[],
   rows: ReadonlyArray<ReadonlyArray<string | number | boolean | null | undefined>>,
 ): string {
-  const lines = [headers.map((h) => escapeCsvCell(h)).join(',')];
-  for (const row of rows) {
+  const safeHeaders = Array.isArray(headers) ? headers : [];
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const lines = [safeHeaders.map((h) => escapeCsvCell(h)).join(',')];
+  for (const row of safeRows) {
+    if (!Array.isArray(row)) continue;
     lines.push(row.map((cell) => escapeCsvCell(cell)).join(','));
   }
   return `${lines.join('\n')}\n`;
@@ -167,11 +391,14 @@ export function buildReproducibleScriptHeader(opts: {
   envGroup: string;
   inputFilename: string | null;
 }): string {
+  const safeToolkit = sanitizeScriptCommentValue(opts.toolkit, 'unknown');
+  const safeEnvGroup = sanitizeScriptCommentValue(opts.envGroup, 'managed');
+  const safeInput = sanitizeScriptCommentValue(opts.inputFilename, 'preset synthetic benchmark');
   const lines = [
-    `# HaloSight Reproducible Export - ${opts.toolkit}`,
+    `# HaloSight Reproducible Export - ${safeToolkit}`,
     `# Engine provenance: ${opts.engineMode === 'upstream' ? 'Upstream' : 'Analytical Preview (Built-in Rust)'}`,
-    `# Managed uv environment group: ${opts.envGroup}`,
-    `# Input dataset: ${opts.inputFilename ?? 'preset synthetic benchmark'}`,
+    `# Managed uv environment group: ${safeEnvGroup}`,
+    `# Input dataset: ${safeInput}`,
     '',
   ];
   return lines.join('\n');
@@ -184,17 +411,7 @@ export function buildProvenanceJsonPayload(opts: {
   upstreamResult: UpstreamRunResponse | null;
   previewResult: unknown;
 }): string {
-  const uploadMeta = opts.upload
-    ? {
-        filename: opts.upload.filename,
-        format: opts.upload.format,
-        byte_size: opts.upload.byte_size,
-        columns: opts.upload.columns,
-        row_count: opts.upload.row_count,
-        shape: opts.upload.shape ?? null,
-        hdf5_groups: opts.upload.hdf5_groups ?? [],
-      }
-    : null;
+  const uploadMeta = normalizeUploadMetadata(opts.upload);
   return JSON.stringify(
     {
       provenance: opts.provenance,
@@ -214,46 +431,47 @@ export async function inspectUploadedFile(
   apiBase: string = API_BASE,
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<UploadedDatasetInspection> {
-  if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
+  if (!Number.isFinite(file.size) || file.size < 0 || file.size > MAX_CLIENT_UPLOAD_BYTES) {
     throw new Error(`File "${file.name}" exceeds the 12 MiB upload limit.`);
   }
-  const buf = new Uint8Array(await file.arrayBuffer());
-  const contentBase64 = encodeBytesToBase64(buf);
-  const resp = await fetchImpl(`${apiBase}/api/mcmc-sim/inspect-upload`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      toolkit,
-      filename: file.name,
-      content_base64: contentBase64,
-      max_rows: 8,
-    }),
-    signal,
-  });
-  const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!resp.ok) {
-    throw new Error(typeof payload.error === 'string' ? payload.error : `Upload inspect failed (HTTP ${resp.status})`);
+  const scoped = createScopedAbort(signal, timeoutMs);
+  try {
+    const buf = new Uint8Array(await raceWithAbort(file.arrayBuffer(), scoped.signal));
+    if (buf.byteLength > MAX_CLIENT_UPLOAD_BYTES) {
+      throw new Error(`File "${file.name}" exceeds the 12 MiB upload limit.`);
+    }
+    const contentBase64 = encodeBytesToBase64(buf);
+    const resp = await fetchImpl(`${normalizeApiBase(apiBase)}/api/mcmc-sim/inspect-upload`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        toolkit,
+        filename: file.name,
+        content_base64: contentBase64,
+        max_rows: 8,
+      }),
+      signal: scoped.signal,
+    });
+    if (!resp.ok) {
+      const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
+      const fallback = status > 0 ? `Upload inspect failed (HTTP ${status})` : 'Upload inspect failed';
+      const errMsg = await readApiErrorMessage(resp, {
+        jsonOnly: true,
+        fields: ['error', 'detail', 'message'],
+        fallback,
+        signal: scoped.signal,
+      });
+      throw new Error(sanitizeRealToolsError(errMsg) || fallback);
+    }
+    const payload = await raceWithAbort(readJsonPayload<unknown>(resp, 'Upload inspect'), scoped.signal);
+    return normalizeUploadedInspection(payload, file, contentBase64);
+  } catch (err) {
+    rethrowScopedAbort(err, scoped, 'Upload inspect timed out');
+  } finally {
+    scoped.cleanup();
   }
-  return {
-    filename: typeof payload.filename === 'string' ? payload.filename : file.name,
-    format: typeof payload.format === 'string' ? payload.format : 'unknown',
-    byte_size: typeof payload.byte_size === 'number' ? payload.byte_size : file.size,
-    columns: Array.isArray(payload.columns) ? payload.columns.map(String) : [],
-    row_count: typeof payload.row_count === 'number' ? payload.row_count : 0,
-    shape: Array.isArray(payload.shape) ? payload.shape.map(Number) : null,
-    hdu_names: Array.isArray(payload.hdu_names) ? payload.hdu_names.map(String) : [],
-    hdf5_groups: Array.isArray(payload.hdf5_groups) ? payload.hdf5_groups.map(String) : [],
-    header_cards:
-      payload.header_cards && typeof payload.header_cards === 'object'
-        ? (payload.header_cards as Record<string, string>)
-        : {},
-    preview_rows: Array.isArray(payload.preview_rows)
-      ? (payload.preview_rows as Array<Record<string, string>>)
-      : [],
-    warnings: Array.isArray(payload.warnings) ? payload.warnings.map(String) : [],
-    contentBase64,
-  };
 }
 
 export async function runUpstreamMcmcSim(
@@ -263,30 +481,42 @@ export async function runUpstreamMcmcSim(
   apiBase: string = API_BASE,
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal,
+  timeoutMs?: number,
 ): Promise<UpstreamRunResponse> {
-  const body: Record<string, unknown> = { toolkit, params };
-  if (upload) {
+  const body: Record<string, unknown> = {
+    toolkit,
+    params: isPlainRecord(params) ? params : {},
+  };
+  if (upload && typeof upload.filename === 'string' && typeof upload.contentBase64 === 'string') {
     body.filename = upload.filename;
     body.content_base64 = upload.contentBase64;
   }
-  const resp = await fetchImpl(`${apiBase}/api/mcmc-sim/upstream-run`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  });
-  const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!resp.ok) {
-    throw new Error(typeof payload.error === 'string' ? payload.error : `Upstream run failed (HTTP ${resp.status})`);
+  const scoped = createScopedAbort(signal, timeoutMs);
+  try {
+    const resp = await fetchImpl(`${normalizeApiBase(apiBase)}/api/mcmc-sim/upstream-run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal: scoped.signal,
+    });
+    if (!resp.ok) {
+      const status = typeof resp.status === 'number' && Number.isFinite(resp.status) ? resp.status : 0;
+      const fallback = status > 0 ? `Upstream run failed (HTTP ${status})` : 'Upstream run failed';
+      const errMsg = await readApiErrorMessage(resp, {
+        jsonOnly: true,
+        fields: ['error', 'detail', 'message'],
+        fallback,
+        signal: scoped.signal,
+      });
+      throw new Error(sanitizeRealToolsError(errMsg) || fallback);
+    }
+    const payload = await raceWithAbort(readJsonPayload<unknown>(resp, 'Upstream run'), scoped.signal);
+    return normalizeUpstreamRunResponse(payload);
+  } catch (err) {
+    rethrowScopedAbort(err, scoped, 'Upstream run timed out');
+  } finally {
+    scoped.cleanup();
   }
-  return {
-    engine_mode: payload.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview',
-    upstream_available: payload.upstream_available === true,
-    env_group: typeof payload.env_group === 'string' ? payload.env_group : null,
-    packages: Array.isArray(payload.packages) ? (payload.packages as UpstreamPackageProbe[]) : [],
-    warnings: Array.isArray(payload.warnings) ? payload.warnings.map(String) : [],
-    result: payload.result && typeof payload.result === 'object' ? (payload.result as Record<string, unknown>) : null,
-  };
 }
 
 const STYLE_ID = 'hs-mcmc-sim-realtools-css';
@@ -422,6 +652,7 @@ export class McmcSimRealToolsBar {
   private abortController: AbortController | null = null;
   private uploadAbortController: AbortController | null = null;
   private upstreamAbortController: AbortController | null = null;
+  private envOpAbortController: AbortController | null = null;
   private uploadGeneration = 0;
   private upstreamGeneration = 0;
   private disposed = false;
@@ -482,14 +713,17 @@ export class McmcSimRealToolsBar {
   }
 
   public async refreshEnvStatus(): Promise<void> {
+    if (this.disposed) return;
     this.abortController?.abort();
     const controller = new AbortController();
     this.abortController = controller;
     try {
       const status = await fetchEnvs(false, { signal: controller.signal });
+      if (this.disposed || controller.signal.aborted) return;
       this.uvAvailable = envsUvAvailable(status);
-      this.envGroupState = status.groups.find((g) => g.id === this.cfg.envGroup) ?? null;
-      if (this.envGroupState?.op && !this.activeOpId) {
+      const groups = Array.isArray(status?.groups) ? status.groups : [];
+      this.envGroupState = groups.find((g) => g.id === this.cfg.envGroup) ?? null;
+      if (this.envGroupState?.op && typeof this.envGroupState.op.id === 'string' && this.envGroupState.op.id && !this.activeOpId) {
         this.activeOpId = this.envGroupState.op.id;
       }
     } catch {
@@ -497,6 +731,10 @@ export class McmcSimRealToolsBar {
       // Server offline or static build; stay honestly in Analytical Preview
       this.envGroupState = null;
       this.uvAvailable = false;
+    } finally {
+      if (this.abortController === controller) {
+        this.abortController = null;
+      }
     }
     if (!this.disposed && !controller.signal.aborted) {
       this.renderState();
@@ -514,6 +752,7 @@ export class McmcSimRealToolsBar {
     this.upstreamGeneration += 1;
     this.upstreamAbortController?.abort();
     this.upstreamAbortController = null;
+    this.runUpstreamBtn.disabled = false;
     if (this.engineMode !== 'analytical_preview' || this.lastUpstream !== null) {
       this.lastUpstream = null;
       this.engineMode = 'analytical_preview';
@@ -531,6 +770,9 @@ export class McmcSimRealToolsBar {
     this.uploadAbortController = null;
     this.upstreamAbortController?.abort();
     this.upstreamAbortController = null;
+    this.envOpAbortController?.abort();
+    this.envOpAbortController = null;
+    this.activeOpId = null;
   }
 
   private buildDom(): void {
@@ -583,12 +825,15 @@ export class McmcSimRealToolsBar {
     });
 
     this.clearUploadBtn.addEventListener('click', () => {
+      if (this.disposed) return;
       this.uploadGeneration += 1;
       this.upstreamGeneration += 1;
       this.uploadAbortController?.abort();
       this.uploadAbortController = null;
       this.upstreamAbortController?.abort();
       this.upstreamAbortController = null;
+      this.uploadBtn.disabled = false;
+      this.runUpstreamBtn.disabled = false;
       this.upload = null;
       this.lastUpstream = null;
       this.engineMode = 'analytical_preview';
@@ -601,8 +846,8 @@ export class McmcSimRealToolsBar {
     });
 
     this.cancelBtn.addEventListener('click', () => {
-      if (!this.activeOpId) return;
-      void cancelEnvOp(this.activeOpId);
+      if (this.disposed || !this.activeOpId) return;
+      void cancelEnvOp(this.activeOpId).catch(() => {});
     });
 
     this.runUpstreamBtn.addEventListener('click', () => {
@@ -682,12 +927,16 @@ export class McmcSimRealToolsBar {
       this.renderState();
       this.cfg.onNotify?.(`Loaded ${inspected.filename}`, formatUploadSummary(inspected));
     } catch (err) {
-      if (this.disposed || gen !== this.uploadGeneration || (err as { name?: string } | null)?.name === 'AbortError') {
+      if (this.disposed || gen !== this.uploadGeneration || controller.signal.aborted || isAbortError(err)) {
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeRealToolsError(rawMsg) || 'Upload failed';
       this.showSummary(`Upload failed: ${msg}`);
     } finally {
+      if (this.uploadAbortController === controller) {
+        this.uploadAbortController = null;
+      }
       if (!this.disposed && gen === this.uploadGeneration) {
         this.uploadBtn.disabled = false;
       }
@@ -695,32 +944,67 @@ export class McmcSimRealToolsBar {
   }
 
   private async handleInstallEnv(): Promise<void> {
+    if (this.disposed || this.activeOpId !== null) return;
     const action = this.envGroupState ? primaryEnvAction(this.envGroupState) ?? 'install' : 'install';
+    this.envOpAbortController?.abort();
+    const controller = new AbortController();
+    this.envOpAbortController = controller;
+    let opId: string | null = null;
+    let refreshed = false;
     this.installBtn.disabled = true;
     this.showSummary(`Starting managed ${this.cfg.envGroup} env ${action}...`);
-    const started = await startEnvAction(this.cfg.envGroup, action);
-    if (started.error || !started.opId) {
-      this.showSummary(`Managed env ${action} failed: ${started.error ?? 'Unknown error'}`);
-      this.installBtn.disabled = false;
-      return;
-    }
-    this.activeOpId = started.opId;
-    this.cancelBtn.hidden = false;
-    const outcome = await followEnvOp(started.opId, (p) => {
-      const stepInfo = p.of > 0 ? ` (${p.step}/${p.of})` : '';
-      const phaseText = p.phase ? `${p.phase}${stepInfo}` : 'installing';
-      this.showSummary(`Managed ${this.cfg.envGroup} env: ${phaseText}${p.line ? `, ${p.line}` : ''}`);
-    });
-    this.activeOpId = null;
-    this.cancelBtn.hidden = true;
-    this.installBtn.disabled = false;
-    if (outcome.ok) {
-      this.showSummary(`Managed ${this.cfg.envGroup} environment is ready.`);
-      await this.refreshEnvStatus();
-    } else if (outcome.cancelled) {
-      this.showSummary(`Managed ${this.cfg.envGroup} install cancelled.`);
-    } else {
-      this.showSummary(`Managed ${this.cfg.envGroup} install failed: ${outcome.error ?? 'Unknown error'}`);
+    try {
+      const started = await startEnvAction(this.cfg.envGroup, action, { signal: controller.signal });
+      if (this.disposed || controller.signal.aborted) return;
+      if (started.error || !started.opId) {
+        const errMsg = sanitizeInstallError(started.error ?? '') || 'Unknown error';
+        this.showSummary(`Managed env ${action} failed: ${errMsg}`);
+        return;
+      }
+      opId = started.opId;
+      this.activeOpId = opId;
+      this.cancelBtn.hidden = false;
+      const outcome = await followEnvOp(
+        opId,
+        (p) => {
+          if (this.disposed || controller.signal.aborted) return;
+          const stepInfo = Number.isFinite(p.of) && p.of > 0 ? ` (${p.step}/${p.of})` : '';
+          const phaseText = p.phase ? `${p.phase}${stepInfo}` : 'installing';
+          const line = p.line ? `, ${sanitizeInstallError(p.line)}` : '';
+          this.showSummary(`Managed ${this.cfg.envGroup} env: ${phaseText}${line}`);
+        },
+        { signal: controller.signal },
+      );
+      if (this.disposed || controller.signal.aborted) return;
+      if (outcome.ok) {
+        this.showSummary(`Managed ${this.cfg.envGroup} environment is ready.`);
+        this.activeOpId = null;
+        this.cancelBtn.hidden = true;
+        this.installBtn.disabled = false;
+        refreshed = true;
+        await this.refreshEnvStatus();
+      } else if (outcome.cancelled) {
+        this.showSummary(`Managed ${this.cfg.envGroup} install cancelled.`);
+      } else {
+        const errMsg = sanitizeInstallError(outcome.error ?? '') || 'Unknown error';
+        this.showSummary(`Managed ${this.cfg.envGroup} install failed: ${errMsg}`);
+      }
+    } catch (err) {
+      if (this.disposed || controller.signal.aborted || isAbortError(err)) return;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const errMsg = sanitizeInstallError(rawMsg) || 'Unknown error';
+      this.showSummary(`Managed ${this.cfg.envGroup} install failed: ${errMsg}`);
+    } finally {
+      if (this.envOpAbortController === controller) {
+        this.envOpAbortController = null;
+      }
+      if (!this.disposed && !controller.signal.aborted && !refreshed) {
+        if (this.activeOpId === opId) {
+          this.activeOpId = null;
+        }
+        this.cancelBtn.hidden = this.activeOpId === null;
+        this.installBtn.disabled = false;
+      }
     }
   }
 
@@ -747,19 +1031,25 @@ export class McmcSimRealToolsBar {
       this.cfg.onUpstreamResult?.(res);
       this.renderState();
       if (res.engine_mode === 'upstream' && res.result) {
-        this.showSummary(`Upstream ${this.cfg.upstreamLabel} completed: ${JSON.stringify(res.result).slice(0, 260)}`);
+        this.showSummary(`Upstream ${this.cfg.upstreamLabel} completed: ${safeJsonPreview(res.result, 260)}`);
       } else if (res.warnings.length > 0) {
-        this.showSummary(`Analytical Preview active: ${res.warnings.join(', ')}`);
+        this.showSummary(`Analytical Preview active: ${sanitizeRealToolsError(res.warnings.join(', '))}`);
+      } else if (res.engine_mode !== 'upstream') {
+        this.showSummary('Analytical Preview active.');
       }
     } catch (err) {
-      if (this.disposed || gen !== this.upstreamGeneration || (err as { name?: string } | null)?.name === 'AbortError') {
+      if (this.disposed || gen !== this.upstreamGeneration || controller.signal.aborted || isAbortError(err)) {
         return;
       }
       this.engineMode = 'analytical_preview';
       this.renderState();
-      const msg = err instanceof Error ? err.message : String(err);
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeRealToolsError(rawMsg) || 'Unknown error';
       this.showSummary(`Upstream run unavailable (using Analytical Preview): ${msg}`);
     } finally {
+      if (this.upstreamAbortController === controller) {
+        this.upstreamAbortController = null;
+      }
       if (!this.disposed && gen === this.upstreamGeneration) {
         this.runUpstreamBtn.disabled = false;
       }
@@ -806,7 +1096,8 @@ export class McmcSimRealToolsBar {
 
     this.clearUploadBtn.hidden = this.upload === null;
     if (this.upload && (!this.summaryEl.textContent || this.summaryEl.hidden)) {
-      const warn = this.upload.warnings.length > 0 ? `, Note: ${this.upload.warnings[0]}` : '';
+      const firstWarn = this.upload.warnings.length > 0 ? sanitizeRealToolsError(this.upload.warnings[0]) : '';
+      const warn = firstWarn ? `, Note: ${firstWarn}` : '';
       this.showSummary(`${formatUploadSummary(this.upload)}${warn}`);
     } else if (!this.upload && !this.lastUpstream && !this.activeOpId) {
       this.showSummary('');

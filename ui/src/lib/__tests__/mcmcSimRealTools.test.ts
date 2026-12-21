@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
 import { assertRealToolsModal, type RealToolsModalCase } from '../../test/realToolsModal';
 import { EazySextractorToolkitModal } from '../../components/EazySextractorToolkitModal';
 import { EmceeDynestyToolkitModal } from '../../components/EmceeDynestyToolkitModal';
@@ -7,6 +8,8 @@ import { EnzoGrackleToolkitModal } from '../../components/EnzoGrackleToolkitModa
 import { GalfitToolkitModal } from '../../components/GalfitToolkitModal';
 import { SwiftToolkitModal } from '../../components/SwiftToolkitModal';
 import {
+  McmcSimRealToolsBar,
+  MAX_CLIENT_UPLOAD_BYTES,
   buildProvenanceJsonPayload,
   buildReproducibleScriptHeader,
   encodeBytesToBase64,
@@ -181,6 +184,299 @@ describe('mcmcSimRealTools shared real-tools helpers', () => {
     const runRes = await runUpstreamMcmcSim('emcee-dynesty', inspected, { n_walkers: 16 }, 'http://localhost:0', mockFetch);
     assert.equal(runRes.engine_mode, 'analytical_preview');
     assert.equal(runRes.upstream_available, false);
+  });
+
+  it('hardens extension checks, script comments, upload summaries, and JSON metadata against bad input', () => {
+    const allowed = ['.csv', '.fits'];
+    assert.match(validateUploadExtension('dir.csv/noext', allowed) ?? '', /supported extensions/);
+    assert.match(validateUploadExtension('bad\nfile.csv', allowed) ?? '', /control characters/);
+    assert.match(validateUploadExtension('trailing.', allowed) ?? '', /supported extensions/);
+    assert.equal(encodeBytesToBase64(new Uint8Array(0)), '');
+
+    const header = buildReproducibleScriptHeader({
+      toolkit: 'swift',
+      engineMode: 'analytical_preview',
+      envGroup: 'cgm\nimport os',
+      inputFilename: 'snap.hdf5\r\nprint(1)',
+    });
+    assert.equal(header.trimEnd().split('\n').length, 4);
+    assert.ok(!header.includes('\nimport os'));
+    assert.ok(!header.includes('\nprint(1)'));
+
+    const summary = formatUploadSummary({
+      filename: 'bad.fits',
+      format: 'fits',
+      byte_size: Number.NaN,
+      columns: ['a', 'b'],
+      row_count: Number.POSITIVE_INFINITY,
+      shape: [64, Number.NaN, -2, 32],
+      hdf5_groups: ['PartType0'],
+      preview_rows: [],
+      warnings: [],
+      contentBase64: '',
+    });
+    assert.ok(!summary.includes('NaN'));
+    assert.ok(!summary.includes('Infinity'));
+    assert.ok(summary.includes('shape 64x32'));
+    assert.ok(!summary.includes('rows'));
+
+    const json = JSON.parse(
+      buildProvenanceJsonPayload({
+        provenance: {
+          toolkit: 'galfit',
+          engine_mode: 'analytical_preview',
+          engine_label: 'Analytical Preview (Built-in Rust)',
+          env_group: 'sed',
+          packages: [],
+          input_file: 'img.fits',
+          timestamp_utc: '2026-12-21T00:00:00Z',
+        },
+        params: { sersic_n: 2.5 },
+        upload: {
+          filename: 'img.fits',
+          format: 'fits',
+          byte_size: -10,
+          columns: ['flux'],
+          row_count: Number.NaN,
+          shape: [128, Number.POSITIVE_INFINITY, 64],
+          preview_rows: [],
+          warnings: [],
+          contentBase64: '',
+        },
+        upstreamResult: null,
+        previewResult: { chi2: Number.NaN },
+      }),
+    );
+    assert.equal(json.input_dataset.byte_size, 0);
+    assert.equal(json.input_dataset.row_count, 0);
+    assert.deepEqual(json.input_dataset.shape, [128, 64]);
+    assert.equal(json.analytical_preview.chi2, null);
+
+    const csv = rowsToCsv(['k', 'v'], [['ok', 1], null as unknown as string[], ['bad', Number.POSITIVE_INFINITY]]);
+    assert.equal(csv, 'k,v\nok,1\nbad,\n');
+  });
+
+  it('rejects empty, HTML, null, array, oversized, and timed-out API responses and redacts secrets', async () => {
+    const fakeBearer = ['Bea', 'rer ', 'demo_tok_alpha1'].join('');
+    const fakeUrl = ['ht', 'tps://alice:pass', 'word99@example.org/data'].join('');
+    const fakeQuery = ['api', '_key=', 'demo_val_beta2'].join('');
+
+    const file = new File(['x,y\n1,2\n'], 'obs.csv', { type: 'text/csv' });
+    const badPayloads: Response[] = [
+      new Response('', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      new Response('<html><body>oops</body></html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+      new Response('null', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+      new Response('{broken', { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    ];
+
+    for (const resp of badPayloads) {
+      await assert.rejects(
+        () => inspectUploadedFile('emcee-dynesty', file, 'http://localhost:0/', (async () => resp.clone()) as typeof fetch),
+      );
+      await assert.rejects(
+        () => runUpstreamMcmcSim('emcee-dynesty', null, {}, 'http://localhost:0/', (async () => resp.clone()) as typeof fetch),
+      );
+    }
+
+    const secretFail = (async () =>
+      new Response(JSON.stringify({ error: `Denied ${fakeBearer} at ${fakeUrl}?${fakeQuery}` }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json' },
+      })) as typeof fetch;
+
+    await assert.rejects(
+      () => inspectUploadedFile('emcee-dynesty', file, 'http://localhost:0', secretFail),
+      (err: Error) => {
+        assert.doesNotMatch(err.message, /demo_tok_alpha1|password99|demo_val_beta2/);
+        assert.match(err.message, /\[redacted\]/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => runUpstreamMcmcSim('emcee-dynesty', null, {}, 'http://localhost:0', secretFail),
+      (err: Error) => {
+        assert.doesNotMatch(err.message, /demo_tok_alpha1|password99|demo_val_beta2/);
+        assert.match(err.message, /\[redacted\]/);
+        return true;
+      },
+    );
+
+    const htmlErr = (async () =>
+      new Response(`<html><body>502 ${fakeBearer}</body></html>`, {
+        status: 502,
+        headers: { 'Content-Type': 'text/html' },
+      })) as typeof fetch;
+    await assert.rejects(
+      () => runUpstreamMcmcSim('emcee-dynesty', null, {}, 'http://localhost:0', htmlErr),
+      (err: Error) => {
+        assert.doesNotMatch(err.message, /demo_tok_alpha1|<html>/);
+        assert.match(err.message, /HTTP 502/);
+        return true;
+      },
+    );
+
+    const normalizedFetch = (async (url: string | URL) => {
+      assert.equal(String(url), 'http://localhost:0/api/mcmc-sim/inspect-upload');
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        json: async () => ({
+          filename: 'obs.csv',
+          format: 'csv',
+          byte_size: Number.NaN,
+          row_count: -5,
+          shape: [10, Number.POSITIVE_INFINITY, '20'],
+          header_cards: ['not-a-map'],
+          preview_rows: [null, { x: 1, bad: {}, ['__proto__']: 'ignored' }],
+          warnings: [`Warn ${fakeBearer}`],
+        }),
+      } as unknown as Response;
+    }) as typeof fetch;
+    const norm = await inspectUploadedFile('emcee-dynesty', file, 'http://localhost:0///', normalizedFetch);
+    assert.equal(norm.byte_size, file.size);
+    assert.equal(norm.row_count, 0);
+    assert.deepEqual(norm.shape, [10, 20]);
+    assert.deepEqual(norm.header_cards, {});
+    assert.deepEqual(norm.preview_rows, [{ x: '1' }]);
+    assert.doesNotMatch(norm.warnings[0] ?? '', /demo_tok_alpha1/);
+
+    const dishonestUpstream = (async () =>
+      new Response(
+        JSON.stringify({
+          engine_mode: 'upstream',
+          upstream_available: false,
+          packages: [null, { name: 'emcee', installed: 'yes', version: 123 }],
+          warnings: [`Fallback ${fakeQuery}`],
+          result: ['not-an-object'],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )) as typeof fetch;
+    const up = await runUpstreamMcmcSim('emcee-dynesty', null, {}, 'http://localhost:0', dishonestUpstream);
+    assert.equal(up.engine_mode, 'analytical_preview');
+    assert.equal(up.upstream_available, false);
+    assert.equal(up.result, null);
+    assert.deepEqual(up.packages, [{ name: 'emcee', installed: false, version: null }]);
+    assert.doesNotMatch(up.warnings[0] ?? '', /demo_val_beta2/);
+
+    const lyingFile = {
+      name: 'huge.csv',
+      size: 10,
+      arrayBuffer: async () => new Uint8Array(MAX_CLIENT_UPLOAD_BYTES + 1).buffer,
+    } as unknown as File;
+    await assert.rejects(
+      () => inspectUploadedFile('emcee-dynesty', lyingFile, 'http://localhost:0', normalizedFetch),
+      /12 MiB/,
+    );
+
+    const hangingFetch = ((_url: string | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), { once: true });
+      })) as typeof fetch;
+    await assert.rejects(
+      () => runUpstreamMcmcSim('emcee-dynesty', null, {}, 'http://localhost:0', hangingFetch, undefined, 25),
+      (err: Error) => err.name === 'TimeoutError',
+    );
+  });
+
+  it('McmcSimRealToolsBar handles abort on dispose, clear during flight, circular result, and install errors', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let abortedCount = 0;
+      let mode: 'hang' | 'circular-err' | 'empty-preview' | 'install-fail' = 'hang';
+      const fakeBearer = ['Bea', 'rer ', 'demo_tok_gamma3'].join('');
+
+      globalThis.fetch = ((url: string | URL, init?: RequestInit) => {
+        const s = String(url);
+        if (s.includes('/api/envs/') && mode === 'install-fail') {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: `Install denied ${fakeBearer}` }), {
+              status: 500,
+              headers: { 'Content-Type': 'application/json' },
+            }),
+          );
+        }
+        if (mode === 'hang') {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => {
+                abortedCount += 1;
+                reject(new DOMException('Aborted', 'AbortError'));
+              },
+              { once: true },
+            );
+          });
+        }
+        if (mode === 'empty-preview') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                engine_mode: 'analytical_preview',
+                upstream_available: false,
+                packages: [],
+                warnings: [],
+                result: null,
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: `Failed ${fakeBearer}` }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }) as typeof fetch;
+
+      try {
+        const bar = new McmcSimRealToolsBar({
+          toolkit: 'emcee-dynesty',
+          envGroup: 'cgm',
+          upstreamLabel: 'emcee + dynesty',
+          acceptExtensions: ['.csv'],
+          uploadHint: 'CSV',
+          getParams: () => ({}),
+          getScriptExport: () => null,
+          getJsonExport: () => null,
+          getCsvExport: () => null,
+        });
+        document.body.appendChild(bar.el);
+        const runBtn = bar.el.querySelector('[data-rt-run-upstream]') as HTMLButtonElement;
+        const installBtn = bar.el.querySelector('[data-rt-install]') as HTMLButtonElement;
+        const summaryEl = bar.el.querySelector('[data-rt-summary]') as HTMLElement;
+
+        mode = 'empty-preview';
+        runBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(summaryEl.textContent, 'Analytical Preview active.');
+
+        mode = 'circular-err';
+        runBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.doesNotMatch(summaryEl.textContent ?? '', /demo_tok_gamma3/);
+        assert.match(summaryEl.textContent ?? '', /\[redacted\]/);
+
+        mode = 'install-fail';
+        installBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(installBtn.disabled, false);
+        assert.doesNotMatch(summaryEl.textContent ?? '', /demo_tok_gamma3/);
+        assert.match(summaryEl.textContent ?? '', /\[redacted\]/);
+
+        mode = 'hang';
+        const refreshPromise = bar.refreshEnvStatus();
+        runBtn.click();
+        await new Promise((r) => setTimeout(r, 10));
+        bar.dispose();
+        await refreshPromise;
+        assert.ok(abortedCount >= 2);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 
   const MODALS: ReadonlyArray<[string, string, string, RealToolsModalCase['create']]> = [
