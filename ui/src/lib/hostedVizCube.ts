@@ -94,7 +94,7 @@ export const MAX_HOSTED_VIZ_GUNZIP_BYTES = 128 * 1024 * 1024;
 export const MAX_HOSTED_VIZ_MANIFEST_BYTES = 16 * 1024 * 1024;
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
-const X_FASTEST_ORDER_RE = /^x-fastest\b/;
+const X_FASTEST_ORDER_RE = /^x-fastest(?:[:\s]|$)/;
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
@@ -205,7 +205,7 @@ function loadManifest(url: string, signal: AbortSignal): Promise<HostedVizManife
       const bytes = await readResponseBytesBounded(res, MAX_HOSTED_VIZ_MANIFEST_BYTES);
       let parsed: unknown;
       try {
-        parsed = JSON.parse(new TextDecoder().decode(bytes));
+        parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
       } catch {
         throw new Error('hosted viz manifest is not valid JSON');
       }
@@ -271,10 +271,10 @@ export async function gunzipIfNeeded(
   buf: Uint8Array<ArrayBuffer>,
   maxBytes: number = MAX_HOSTED_VIZ_GUNZIP_BYTES,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  if (Number.isFinite(maxBytes) && Math.floor(maxBytes) < 1) {
+  if (!Number.isFinite(maxBytes) || Math.floor(maxBytes) < 1) {
     throw new Error(`Invalid gzip byte limit (${maxBytes})`);
   }
-  const cap = Number.isFinite(maxBytes) ? Math.floor(maxBytes) : MAX_HOSTED_VIZ_GUNZIP_BYTES;
+  const cap = Math.floor(maxBytes);
   // The proxy may already have removed the gzip layer (Content-Encoding), so test the magic bytes.
   if (buf.length < 2 || buf[0] !== 0x1f || buf[1] !== 0x8b) {
     if (buf.length > cap) {
@@ -331,10 +331,17 @@ export function gasAtlasToRaw(parts: ArrayLike<number>[], n: number): Uint8Array
   const W = 16 * n;
   const H = 4 * n;
   const expectedPartLen = W * H * 4;
-  if (!Array.isArray(parts) || parts.length !== expectedParts || parts.some((p) => !p || p.length !== expectedPartLen)) {
+  if (!Array.isArray(parts) || parts.length !== expectedParts) {
     throw new Error('bad WebP atlas parts');
   }
-  const isByteArray = parts.map((p) => p instanceof Uint8Array || p instanceof Uint8ClampedArray);
+  const isByteArray: boolean[] = [];
+  for (let p = 0; p < expectedParts; p++) {
+    const part = hasOwn(parts, String(p)) ? parts[p] : undefined;
+    if (!part || part.length !== expectedPartLen) {
+      throw new Error('bad WebP atlas parts');
+    }
+    isByteArray.push(part instanceof Uint8Array || part instanceof Uint8ClampedArray);
+  }
   const out = new Uint8Array(n * n * n);
   for (let k = 0; k < n; k++) {
     const partIdx = k >> 6;
@@ -446,10 +453,10 @@ async function readResponseBytesBounded(
   res: Response,
   maxBytes: number,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  if (Number.isFinite(maxBytes) && Math.floor(maxBytes) < 1) {
+  if (!Number.isFinite(maxBytes) || Math.floor(maxBytes) < 1) {
     throw new Error(`Invalid hosted payload byte limit (${maxBytes})`);
   }
-  const cap = Number.isFinite(maxBytes) ? Math.floor(maxBytes) : MAX_HOSTED_VIZ_GUNZIP_BYTES;
+  const cap = Math.floor(maxBytes);
   const cl = res.headers?.get?.('content-length');
   if (cl !== null && cl !== undefined && cl.trim() !== '') {
     const parsedLen = Number(cl);
@@ -661,7 +668,12 @@ export async function listHostedGasLevels(
     if (!Number.isFinite(candLevel.half_kpc) || candLevel.half_kpc <= 0) continue;
     if (!Number.isInteger(candLevel.n) || candLevel.n < 1 || candLevel.n > MAX_HOSTED_VIZ_DIM) continue;
     if (!hasValidCubicLevelShape(candLevel, candLevel.n)) continue;
-    if (candLevel.voxel_kpc !== undefined && (!Number.isFinite(candLevel.voxel_kpc) || candLevel.voxel_kpc <= 0)) {
+    if (
+      candLevel.voxel_kpc !== undefined &&
+      (!Number.isFinite(candLevel.voxel_kpc) ||
+        candLevel.voxel_kpc <= 0 ||
+        Math.abs(candLevel.voxel_kpc - (2 * candLevel.half_kpc) / candLevel.n) > 1e-6 * candLevel.half_kpc)
+    ) {
       continue;
     }
     if (
@@ -849,9 +861,10 @@ export async function fetchHostedGasCube(
       throw new Error(`hosted ${fieldKey} cube has invalid raw_sha256`);
     }
   }
+  const rawGzPath = spec.gz?.path;
   const gzUrl =
-    spec.gz?.path !== undefined && spec.gz?.path !== null
-      ? fieldFileUrl(obj, fieldEntry, spec.gz.path)
+    rawGzPath !== undefined && rawGzPath !== null && rawGzPath !== ''
+      ? fieldFileUrl(obj, fieldEntry, rawGzPath)
       : null;
   const t0 = performance.now();
   let raw: Uint8Array<ArrayBuffer>;
@@ -951,13 +964,63 @@ export function projectHostedRayTo2D(
   if (!a.every(Number.isFinite) || !b.every(Number.isFinite)) {
     throw new Error('sightline rotation overflowed to non-finite coordinates');
   }
+  let ux = 0;
+  let uy = 0;
+  let uz = 0;
+  let hasDir = false;
   const d: Vec3 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
   const dLen = Math.hypot(d[0], d[1], d[2]);
-  const ux = dLen > 0 ? d[0] / dLen : 0;
-  const uy = dLen > 0 ? d[1] / dLen : 0;
-  const uz = dLen > 0 ? d[2] / dLen : 0;
-  const tUnit = dLen > 0 ? -(a[0] * ux + a[1] * uy + a[2] * uz) : 0;
-  const c: Vec3 = [a[0] + tUnit * ux, a[1] + tUnit * uy, a[2] + tUnit * uz];
+  if (Number.isFinite(dLen)) {
+    if (dLen > 0) {
+      ux = d[0] / dLen;
+      uy = d[1] / dLen;
+      uz = d[2] / dLen;
+      hasDir = true;
+    }
+  } else {
+    const maxCoord = Math.max(
+      Math.abs(a[0]),
+      Math.abs(a[1]),
+      Math.abs(a[2]),
+      Math.abs(b[0]),
+      Math.abs(b[1]),
+      Math.abs(b[2]),
+    );
+    if (maxCoord > 0) {
+      const sx = b[0] / maxCoord - a[0] / maxCoord;
+      const sy = b[1] / maxCoord - a[1] / maxCoord;
+      const sz = b[2] / maxCoord - a[2] / maxCoord;
+      const sLen = Math.hypot(sx, sy, sz);
+      if (Number.isFinite(sLen) && sLen > 0) {
+        ux = sx / sLen;
+        uy = sy / sLen;
+        uz = sz / sLen;
+        hasDir = true;
+      }
+    }
+  }
+  let c: Vec3 = [a[0], a[1], a[2]];
+  if (hasDir) {
+    const tUnit = -(a[0] * ux + a[1] * uy + a[2] * uz);
+    if (Number.isFinite(tUnit)) {
+      c = [
+        a[0] + (ux === 0 ? 0 : tUnit * ux),
+        a[1] + (uy === 0 ? 0 : tUnit * uy),
+        a[2] + (uz === 0 ? 0 : tUnit * uz),
+      ];
+    } else {
+      const maxA = Math.max(Math.abs(a[0]), Math.abs(a[1]), Math.abs(a[2]));
+      const axScaled = a[0] / maxA;
+      const ayScaled = a[1] / maxA;
+      const azScaled = a[2] / maxA;
+      const tScaled = -(axScaled * ux + ayScaled * uy + azScaled * uz);
+      c = [
+        (axScaled + tScaled * ux) * maxA,
+        (ayScaled + tScaled * uy) * maxA,
+        (azScaled + tScaled * uz) * maxA,
+      ];
+    }
+  }
   const pick = (v: Vec3): [number, number] =>
     axis === 'xy' ? [v[0], v[1]] : axis === 'xz' ? [v[0], v[2]] : [v[1], v[2]];
   const [cx, cy] = pick(c);
