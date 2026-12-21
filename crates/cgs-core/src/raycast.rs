@@ -193,6 +193,31 @@ fn support_pad(hsml: f32, vol_kpc3: f64, max_r_eq_cap: f64) -> f64 {
     }
 }
 
+/// Compute `(h_floor_kpc, delta_min_kpc, delta_max_kpc)` for adaptive Voronoi bisector
+/// ray-marching forward probe steps.
+///
+/// For galaxy/CGM/ICM boxes (`box_size_kpc >= 1.0`, or unset non-finite / non-positive box
+/// sizes), returns the legacy `(0.05, 1e-3, 15.0)` kpc constants bit-for-bit unchanged.
+///
+/// For sub-kpc ISM/molecular-cloud boxes (`0.0 < box_size_kpc < 1.0`), scales probe bounds
+/// linearly with `box_size_kpc` using empirically calibrated heuristic factors `(1e-4, 1e-5,
+/// 0.25)` paired with the `0.8 * h_i` Voronoi probe-and-bisect rule so dense clumps are not
+/// skipped in a single probe step while staying above floating-point underflow (motivated by
+/// cell-resolution / optical-depth adaptive stepping; e.g., Rybicki & Lightman 1979; Harries 2015).
+/// On a `0.002 kpc` (`2 pc`) box such as `bundle_dhandha_m57_s1000` (median `hsml = 8.91e-6 kpc`,
+/// min `hsml = 2.54e-7 kpc`), this yields `(2.0e-7, 2.0e-8, 5.0e-4)` kpc.
+#[inline]
+fn voronoi_probe_step_bounds(box_size_kpc: f64) -> (f64, f64, f64) {
+    if box_size_kpc.is_finite() && box_size_kpc > 0.0 && box_size_kpc < 1.0 {
+        let h_floor = (box_size_kpc * 1e-4).max(1e-12);
+        let delta_min = (box_size_kpc * 1e-5).max(1e-12);
+        let delta_max = (box_size_kpc * 0.25).min(15.0).max(delta_min);
+        (h_floor, delta_min, delta_max)
+    } else {
+        (0.05, 1e-3, 15.0)
+    }
+}
+
 impl SpatialIndex {
     /// Build an immutable KD-tree over all cells in the snapshot.
     ///
@@ -1503,6 +1528,8 @@ impl SpatialIndex {
 
         // Guard against pathological degenerate inputs (e.g., identical overlapping seeds)
         let max_crossings = (snapshot.len().saturating_mul(4)).clamp(1024, 2_000_000);
+        let (h_floor, delta_min, delta_max) =
+            voronoi_probe_step_bounds(snapshot.meta.box_size_kpc);
 
         for _ in 0..max_crossings {
             if s_entry >= length_kpc {
@@ -1513,8 +1540,8 @@ impl SpatialIndex {
                 break;
             }
 
-            let h_i = (snapshot.hsml_kpc[cell_i % n] as f64).max(0.05);
-            let mut delta = (0.8 * h_i).clamp(1e-3, 15.0).min(remaining);
+            let h_i = (snapshot.hsml_kpc[cell_i % n] as f64).max(h_floor);
+            let mut delta = (0.8 * h_i).clamp(delta_min, delta_max).min(remaining);
             let mut s_safe = s_entry;
 
             // Step 1-3: Adaptive forward probe until we exit cell_i or reach length_kpc
@@ -5722,5 +5749,254 @@ mod tests {
                 assert!(rel <= 1e-12, "mixed ray {ray_i} ion {ion_i} rel={rel:.3e}");
             }
         }
+    }
+
+    #[test]
+    fn voronoi_probe_step_bounds_scales_subpc_and_preserves_cgm() {
+        // Legacy galaxy/CGM/ICM boxes (>= 1.0 kpc) and unset/invalid sizes stay exact.
+        for b in [1.0, 4.0, 40.0, 300.0, 100_000.0, 0.0, -5.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(voronoi_probe_step_bounds(b), (0.05, 1e-3, 15.0), "box={b}");
+        }
+
+        // Sub-pc box (bundle_dhandha_m57_s1000: box_size_kpc = 0.002, hsml_med = 8.907e-6 kpc)
+        let (h_floor, d_min, d_max) = voronoi_probe_step_bounds(0.002);
+        assert!((h_floor - 2.0e-7).abs() < 1e-18, "h_floor={h_floor}");
+        assert!((d_min - 2.0e-8).abs() < 1e-19, "d_min={d_min}");
+        assert!((d_max - 5.0e-4).abs() < 1e-18, "d_max={d_max}");
+        assert!(h_floor < 2.535e-7 && d_min < 8.907e-6 && 0.8 * 8.907e-6 < d_max);
+
+        // Well boxes stay resolved without jumping over cells.
+        for b in [0.060, 0.129266, 0.278495] {
+            let (hf, dm, dx) = voronoi_probe_step_bounds(b);
+            let cell_dx = b / 64.0;
+            assert!(hf < cell_dx && dm < 0.8 * cell_dx && 0.8 * cell_dx < dx);
+        }
+    }
+
+    #[test]
+    fn subpc_box_voronoi_raycast_resolves_all_cells_accurately() {
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+
+        // 0.002 kpc (2 pc) box with 41 cells placed every 5e-5 kpc along x in [-0.001, 0.001]
+        // plus a thin high-density molecular clump at x = 0 flanked by ~8.9e-6 kpc neighbors.
+        let box_kpc = 0.002_f64;
+        let xs: Vec<f64> = {
+            let mut v = Vec::new();
+            let mut x = -0.000_95_f64;
+            while x <= 0.000_95 + 1e-12 {
+                if x.abs() > 4.0e-5 {
+                    v.push(x);
+                }
+                x += 5.0e-5;
+            }
+            // Insert tightly spaced sub-10mpc cells around origin (~8.9e-6 kpc spacing)
+            for k in -3..=3 {
+                v.push(k as f64 * 8.9e-6);
+            }
+            v.sort_by(f64::total_cmp);
+            v
+        };
+        let n_cells = xs.len();
+        let nh_vals: Vec<f32> = xs
+            .iter()
+            .map(|&x| {
+                if x.abs() < 1e-6 {
+                    1.0e7_f32 // dense core cell (clump)
+                } else if x.abs() < 3.0e-5 {
+                    1.0e5_f32 // envelope
+                } else {
+                    1.0e2_f32 // diffuse background
+                }
+            })
+            .collect();
+        let hsml_vals: Vec<f32> = xs
+            .iter()
+            .map(|&x| if x.abs() < 3.0e-5 { 8.907e-6 } else { 5.0e-5 })
+            .collect();
+
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
+                name: "subpc_dhandha_like".into(),
+                format: SimFormat::YtGeneric,
+                num_cells: n_cells,
+                redshift: 0.0,
+                box_size_kpc: box_kpc,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 0.5 * box_kpc,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc: xs.iter().map(|&x| x as f32).collect(),
+            y_kpc: vec![0.0_f32; n_cells],
+            z_kpc: vec![0.0_f32; n_cells],
+            vx_kms: vec![0.0_f32; n_cells],
+            vy_kms: vec![0.0_f32; n_cells],
+            vz_kms: vec![0.0_f32; n_cells],
+            nh_cm3: nh_vals.clone(),
+            temp_k: vec![28.0_f32; n_cells],
+            metallicity_zsun: vec![0.3785_f32; n_cells],
+            hsml_kpc: hsml_vals,
+            mass_msun: vec![1.0e-2_f32; n_cells],
+            x_hi: vec![1.0_f32; n_cells],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            eeos_hi: None,
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        };
+
+        // Analytical 1D Voronoi column across [-0.001, 0.001]
+        let s_start = -0.001_f64;
+        let s_end = 0.001_f64;
+        let mut expected_nh = 0.0_f64;
+        for i in 0..n_cells {
+            let left = if i == 0 {
+                s_start
+            } else {
+                0.5 * (xs[i - 1] + xs[i])
+            };
+            let right = if i + 1 == n_cells {
+                s_end
+            } else {
+                0.5 * (xs[i] + xs[i + 1])
+            };
+            expected_nh += (nh_vals[i] as f64) * (right - left) * KPC_TO_CM;
+        }
+
+        let idx = SpatialIndex::build(&snap);
+        let segs = idx.trace_voronoi_bisector_unclipped(
+            &snap,
+            [s_start, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            box_kpc,
+            None,
+        );
+        assert_eq!(segs.len(), n_cells, "ray skipped or merged Voronoi cells in 2 pc box");
+        let dl_sum: f64 = segs.iter().map(|s| s.2).sum();
+        assert!((dl_sum - box_kpc).abs() <= 1e-12, "dl_sum={dl_sum} != {box_kpc}");
+
+        let spec = RaySpec {
+            origin_kpc: [s_start, 0.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            length_kpc: box_kpc,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+            hubble_flow: false,
+        };
+        let res = idx.cast_ray(&snap, &spec);
+        assert!(res.total_nh_cm2.is_finite() && res.total_nh_cm2 > 0.0);
+        let rel_err = (res.total_nh_cm2 - expected_nh).abs() / expected_nh;
+        assert!(
+            rel_err < 1e-5,
+            "sub-pc column mismatch: got {:.6e}, expected {:.6e} (rel_err={:.3e})",
+            res.total_nh_cm2,
+            expected_nh,
+            rel_err
+        );
+    }
+
+    #[test]
+    fn cgm_300kpc_box_voronoi_raycast_matches_legacy_exact_integration() {
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+
+        let box_kpc = 300.0_f64;
+        let centers: Vec<f64> = (0..12).map(|i| -137.5 + i as f64 * 25.0).collect();
+        let n_cells = centers.len();
+        let nh_vals: Vec<f32> = (0..n_cells)
+            .map(|i| if i == 5 || i == 6 { 1.0e-3 } else { 1.0e-4 })
+            .collect();
+        let snap = GasSnapshot {
+            meta: SnapshotMeta {
+                periodic: false,
+                periodic_origin_kpc: None,
+                crop_radius_kpc: None,
+                name: "cgm_300kpc".into(),
+                format: SimFormat::ArepoTng,
+                num_cells: n_cells,
+                redshift: 0.2,
+                box_size_kpc: box_kpc,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 150.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc: centers.iter().map(|&x| x as f32).collect(),
+            y_kpc: vec![0.0_f32; n_cells],
+            z_kpc: vec![0.0_f32; n_cells],
+            vx_kms: vec![0.0_f32; n_cells],
+            vy_kms: vec![0.0_f32; n_cells],
+            vz_kms: vec![0.0_f32; n_cells],
+            nh_cm3: nh_vals.clone(),
+            temp_k: vec![2.0e5_f32; n_cells],
+            metallicity_zsun: vec![0.3_f32; n_cells],
+            hsml_kpc: vec![12.5_f32; n_cells],
+            mass_msun: vec![1.0e6_f32; n_cells],
+            x_hi: vec![0.0_f32; n_cells],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            eeos_hi: None,
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        };
+
+        assert_eq!(voronoi_probe_step_bounds(snap.meta.box_size_kpc), (0.05, 1e-3, 15.0));
+        let idx = SpatialIndex::build(&snap);
+        let segs = idx.trace_voronoi_bisector_unclipped(
+            &snap,
+            [-150.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            box_kpc,
+            None,
+        );
+        assert_eq!(segs.len(), n_cells);
+        for (seg_i, &(_, mid, dl)) in segs.iter().enumerate() {
+            assert!((dl - 25.0).abs() <= 1e-12, "cell {seg_i} dl={dl}");
+            let expected_mid = (seg_i as f64 + 0.5) * 25.0;
+            assert!((mid - expected_mid).abs() <= 1e-12, "cell {seg_i} mid={mid}");
+        }
+
+        let expected_nh: f64 = nh_vals.iter().map(|&n| n as f64 * 25.0 * KPC_TO_CM).sum();
+        let res = idx.cast_ray(
+            &snap,
+            &RaySpec {
+                origin_kpc: [-150.0, 0.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+                length_kpc: box_kpc,
+                step_kpc: None,
+                num_samples: None,
+                redshift: Some(0.2),
+                hubble_flow: false,
+            },
+        );
+        let rel_err = (res.total_nh_cm2 - expected_nh).abs() / expected_nh;
+        assert!(rel_err < 1e-12, "CGM 300 kpc rel_err={rel_err:.3e}");
     }
 }
