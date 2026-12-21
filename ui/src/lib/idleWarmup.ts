@@ -80,29 +80,46 @@ export interface IdleWarmupHandle {
 }
 
 function getDefaultNavigator(): NavigatorLike | null {
-  if (typeof navigator === 'undefined') return null;
-  return navigator as NavigatorLike;
+  try {
+    if (typeof navigator === 'undefined') return null;
+    return navigator as NavigatorLike;
+  } catch {
+    return null;
+  }
 }
 
 function getDefaultDocument(): DocumentLike | null {
-  if (typeof document === 'undefined') return null;
-  return document as DocumentLike;
+  try {
+    if (typeof document === 'undefined') return null;
+    return document as DocumentLike;
+  } catch {
+    return null;
+  }
 }
 
 /** Returns `true` when the user agent signals Data Saver (`navigator.connection.saveData`). */
 export function isSaveDataEnabled(nav: NavigatorLike | null | undefined = getDefaultNavigator()): boolean {
-  return Boolean(nav?.connection?.saveData);
+  try {
+    return Boolean(nav?.connection?.saveData);
+  } catch {
+    return false;
+  }
 }
 
 /** Returns `true` when the page is currently hidden (`document.hidden`). */
 export function isDocumentHidden(doc: DocumentLike | null | undefined = getDefaultDocument()): boolean {
-  return Boolean(doc?.hidden);
+  try {
+    return Boolean(doc?.hidden);
+  } catch {
+    return false;
+  }
 }
 
 /** Returns `true` when background idle warm-up should be skipped. */
 export function shouldSkipIdleWarmup(env: IdleWarmupEnv = {}): boolean {
-  const nav = env.navigator !== undefined ? env.navigator : getDefaultNavigator();
-  const doc = env.document !== undefined ? env.document : getDefaultDocument();
+  const safeEnv = env ?? {};
+  const nav = safeEnv.navigator !== undefined ? safeEnv.navigator : getDefaultNavigator();
+  const doc = safeEnv.document !== undefined ? safeEnv.document : getDefaultDocument();
   return isSaveDataEnabled(nav) || isDocumentHidden(doc);
 }
 
@@ -120,28 +137,40 @@ export function createDefaultStatusWarmupTasks(
   ];
 }
 
+function normalizeDelayMs(value: number | undefined, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : fallback;
+}
+
 function resolveRequestIdleCallback(
   override: ScheduleIdleWarmupOptions['requestIdleCallback'],
 ): ((cb: () => void, opts?: { timeout?: number }) => number) | null {
-  if (override !== undefined) return override;
-  const g = globalThis as unknown as {
-    requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
-  };
-  return typeof g.requestIdleCallback === 'function'
-    ? (cb, opts) => g.requestIdleCallback!(cb, opts)
-    : null;
+  if (override !== undefined) return typeof override === 'function' ? override : null;
+  try {
+    const g = globalThis as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+    };
+    return typeof g.requestIdleCallback === 'function'
+      ? (cb, opts) => g.requestIdleCallback!(cb, opts)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 function resolveCancelIdleCallback(
   override: ScheduleIdleWarmupOptions['cancelIdleCallback'],
 ): ((id: number) => void) | null {
-  if (override !== undefined) return override;
-  const g = globalThis as unknown as {
-    cancelIdleCallback?: (id: number) => void;
-  };
-  return typeof g.cancelIdleCallback === 'function'
-    ? (id) => g.cancelIdleCallback!(id)
-    : null;
+  if (override !== undefined) return typeof override === 'function' ? override : null;
+  try {
+    const g = globalThis as unknown as {
+      cancelIdleCallback?: (id: number) => void;
+    };
+    return typeof g.cancelIdleCallback === 'function'
+      ? (id) => g.cancelIdleCallback!(id)
+      : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -153,6 +182,7 @@ export function scheduleIdleWarmup(opts: ScheduleIdleWarmupOptions = {}): IdleWa
   let completed = false;
   let skipped = false;
   let settled = false;
+  let started = false;
 
   let idleId: number | null = null;
   let timerId: ReturnType<typeof setTimeout> | null = null;
@@ -237,7 +267,11 @@ export function scheduleIdleWarmup(opts: ScheduleIdleWarmupOptions = {}): IdleWa
 
   if (opts.signal?.aborted) {
     cancelled = true;
-    controller.abort(opts.signal.reason);
+    try {
+      controller.abort(opts.signal.reason);
+    } catch {
+      // Ignore abort edge cases
+    }
     notifySettled('cancelled');
     return handle;
   }
@@ -252,23 +286,32 @@ export function scheduleIdleWarmup(opts: ScheduleIdleWarmupOptions = {}): IdleWa
     opts.signal.addEventListener('abort', onExternalAbort, { once: true });
   }
 
-  const tasks = opts.tasks ?? createDefaultStatusWarmupTasks();
-  const fallbackDelayMs = Math.max(
-    0,
-    opts.fallbackDelayMs ?? DEFAULT_IDLE_WARMUP_FALLBACK_DELAY_MS,
+  const rawTasks = opts.tasks ?? createDefaultStatusWarmupTasks();
+  const tasks = Array.isArray(rawTasks) ? rawTasks.slice() : [];
+  const fallbackDelayMs = normalizeDelayMs(
+    opts.fallbackDelayMs,
+    DEFAULT_IDLE_WARMUP_FALLBACK_DELAY_MS,
   );
-  const idleTimeoutMs = Math.max(
-    0,
-    opts.idleTimeoutMs ?? DEFAULT_IDLE_WARMUP_TIMEOUT_MS,
+  const idleTimeoutMs = normalizeDelayMs(
+    opts.idleTimeoutMs,
+    DEFAULT_IDLE_WARMUP_TIMEOUT_MS,
   );
 
   const runWarmup = (): void => {
     idleId = null;
     timerId = null;
-    if (cancelled || controller.signal.aborted) {
+    if (started) return;
+    if (cancelled || completed || skipped) {
       detachExternalSignal();
       return;
     }
+    if (controller.signal.aborted) {
+      cancelled = true;
+      detachExternalSignal();
+      notifySettled('cancelled');
+      return;
+    }
+    started = true;
     if (shouldSkipIdleWarmup(env)) {
       skipped = true;
       detachExternalSignal();
@@ -276,27 +319,54 @@ export function scheduleIdleWarmup(opts: ScheduleIdleWarmupOptions = {}): IdleWa
       return;
     }
 
-    const runs = tasks.map((task) => {
+    const runs: Promise<unknown>[] = [];
+    for (const task of tasks) {
+      if (cancelled || controller.signal.aborted) break;
+      if (typeof task !== 'function') continue;
       try {
-        return Promise.resolve(task(controller.signal)).catch(() => undefined);
+        runs.push(Promise.resolve(task(controller.signal)).catch(() => undefined));
       } catch {
-        return Promise.resolve(undefined);
+        runs.push(Promise.resolve(undefined));
       }
-    });
+    }
 
     void Promise.allSettled(runs).then(() => {
       detachExternalSignal();
-      if (!cancelled) {
-        completed = true;
-        notifySettled('completed');
+      if (settled) return;
+      if (cancelled || controller.signal.aborted) {
+        cancelled = true;
+        notifySettled('cancelled');
+        return;
       }
+      completed = true;
+      notifySettled('completed');
     });
   };
 
+  let scheduled = false;
   if (rIC) {
-    idleId = rIC(runWarmup, { timeout: idleTimeoutMs });
-  } else {
-    timerId = scheduleTimeout(runWarmup, fallbackDelayMs);
+    try {
+      const id = rIC(runWarmup, { timeout: idleTimeoutMs });
+      scheduled = true;
+      if (!started && !cancelled && !skipped && !completed && id != null) {
+        idleId = id;
+      }
+    } catch {
+      // Fall back to setTimeout when requestIdleCallback throws
+    }
+  }
+  if (!scheduled && !started && !cancelled && !skipped && !completed) {
+    try {
+      const id = scheduleTimeout(runWarmup, fallbackDelayMs);
+      scheduled = true;
+      if (!started && !cancelled && !skipped && !completed && id != null) {
+        timerId = id;
+      }
+    } catch {
+      skipped = true;
+      detachExternalSignal();
+      notifySettled('skipped');
+    }
   }
 
   return handle;

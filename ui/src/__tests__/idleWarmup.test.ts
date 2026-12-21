@@ -62,6 +62,22 @@ describe('idleWarmup environment guards', () => {
       }),
       false,
     );
+
+    const throwingNav = {} as { connection?: { saveData?: boolean } };
+    Object.defineProperty(throwingNav, 'connection', {
+      get() {
+        throw new Error('blocked connection API');
+      },
+    });
+    const throwingDoc = {} as { hidden?: boolean };
+    Object.defineProperty(throwingDoc, 'hidden', {
+      get() {
+        throw new Error('blocked visibility API');
+      },
+    });
+    assert.equal(isSaveDataEnabled(throwingNav), false);
+    assert.equal(isDocumentHidden(throwingDoc), false);
+    assert.equal(shouldSkipIdleWarmup({ navigator: throwingNav, document: throwingDoc }), false);
   });
 });
 
@@ -354,6 +370,241 @@ describe('scheduleIdleWarmup', () => {
     } finally {
       console.error = origError;
     }
+  });
+
+  it('falls back to setTimeout when requestIdleCallback throws, and skips cleanly if both throw', async () => {
+    let timerCb: (() => void) | null = null;
+    let ran = false;
+    const done = new Promise<IdleWarmupStatus>((res) => {
+      scheduleIdleWarmup({
+        navigator: null,
+        document: { hidden: false },
+        fallbackDelayMs: Number.NaN,
+        idleTimeoutMs: Number.POSITIVE_INFINITY,
+        requestIdleCallback: () => {
+          throw new Error('rIC unsupported');
+        },
+        setTimeout: (cb, ms) => {
+          assert.equal(ms, DEFAULT_IDLE_WARMUP_FALLBACK_DELAY_MS);
+          timerCb = cb;
+          return 11 as unknown as ReturnType<typeof setTimeout>;
+        },
+        clearTimeout: () => undefined,
+        tasks: [
+          () => {
+            ran = true;
+          },
+        ],
+        onSettled: res,
+      });
+    });
+    invokeCallback(timerCb);
+    assert.equal(await done, 'completed');
+    assert.equal(ran, true);
+
+    const external = new AbortController();
+    let settled: IdleWarmupStatus | null = null;
+    let removed = false;
+    const origRemove = external.signal.removeEventListener.bind(external.signal);
+    external.signal.removeEventListener = ((...args: Parameters<AbortSignal['removeEventListener']>) => {
+      removed = true;
+      return origRemove(...args);
+    }) as AbortSignal['removeEventListener'];
+
+    const h = scheduleIdleWarmup({
+      navigator: null,
+      document: { hidden: false },
+      signal: external.signal,
+      requestIdleCallback: () => {
+        throw new Error('rIC boom');
+      },
+      setTimeout: () => {
+        throw new Error('setTimeout boom');
+      },
+      onSettled: (s) => {
+        settled = s;
+      },
+    });
+    assert.equal(h.skipped, true);
+    assert.equal(settled, 'skipped');
+    assert.equal(removed, true, 'must detach abort listener when scheduling fails');
+  });
+
+  it('prevents duplicate execution, ignores bogus cancel for sync callbacks, cancels handle 0, and isolates cancel/onSettled errors', async () => {
+    // 1. Handle id 0 is cancelled on cancel()
+    let cancelledId: number | null = null;
+    const hZero = scheduleIdleWarmup({
+      navigator: null,
+      document: { hidden: false },
+      requestIdleCallback: () => 0,
+      cancelIdleCallback: (id) => {
+        cancelledId = id;
+      },
+      tasks: [() => undefined],
+    });
+    hZero.cancel();
+    assert.equal(cancelledId, 0);
+
+    // 2. Sync rIC invocation does not call cancelIdleCallback on later cancel; duplicate call is ignored
+    // and keeps the external AbortSignal attached while tasks are in flight
+    const externalSync = new AbortController();
+    let savedCb: (() => void) | null = null;
+    let cancelCalls = 0;
+    let taskCalls = 0;
+    let syncTaskSignalAborted = false;
+    let resolveTask!: () => void;
+    const hSync = scheduleIdleWarmup({
+      navigator: null,
+      document: { hidden: false },
+      signal: externalSync.signal,
+      requestIdleCallback: (cb) => {
+        savedCb = cb;
+        cb();
+        return 77;
+      },
+      cancelIdleCallback: () => {
+        cancelCalls += 1;
+      },
+      tasks: [
+        (signal) =>
+          new Promise<void>((resolve) => {
+            taskCalls += 1;
+            signal.addEventListener(
+              'abort',
+              () => {
+                syncTaskSignalAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
+            resolveTask = resolve;
+          }),
+      ],
+    });
+    invokeCallback(savedCb);
+    assert.equal(taskCalls, 1, 'duplicate idle callback invocation must not re-run tasks');
+    externalSync.abort(new Error('pagehide'));
+    assert.equal(hSync.cancelled, true, 'external AbortSignal must still cancel after duplicate callback');
+    assert.equal(hSync.controller.signal.aborted, true);
+    assert.equal(syncTaskSignalAborted, true, 'task signal must abort after duplicate callback');
+    assert.equal(cancelCalls, 0, 'already-started sync callback must not be cancelled by stale id');
+    resolveTask();
+    await Promise.resolve();
+
+    // 2b. Direct handle.controller.abort() settles as cancelled rather than completed
+    let directAbortStatus: IdleWarmupStatus | null = null;
+    let directAbortCb: (() => void) | null = null;
+    let directAbortHandle: ReturnType<typeof scheduleIdleWarmup> | null = null;
+    directAbortHandle = scheduleIdleWarmup({
+      navigator: null,
+      document: { hidden: false },
+      requestIdleCallback: (cb) => {
+        directAbortCb = cb;
+        return 78;
+      },
+      tasks: [
+        (signal) =>
+          new Promise<void>((resolve) => {
+            signal.addEventListener('abort', () => resolve(), { once: true });
+            directAbortHandle?.controller.abort(new Error('direct-abort'));
+          }),
+      ],
+      onSettled: (s) => {
+        directAbortStatus = s;
+      },
+    });
+    invokeCallback(directAbortCb);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(directAbortHandle.cancelled, true);
+    assert.equal(directAbortHandle.completed, false);
+    assert.equal(directAbortStatus, 'cancelled');
+
+    // 3. Task calling handle.cancel() synchronously stops subsequent tasks and suppresses completed settlement
+    let secondTaskRan = false;
+    let settledStatus: IdleWarmupStatus | null = null;
+    let cancelCb: (() => void) | null = null;
+    let throwingCancelCalled = false;
+    let hRef: ReturnType<typeof scheduleIdleWarmup> | null = null;
+    hRef = scheduleIdleWarmup({
+      navigator: null,
+      document: { hidden: false },
+      requestIdleCallback: (cb) => {
+        cancelCb = cb;
+        return 88;
+      },
+      cancelIdleCallback: () => {
+        throwingCancelCalled = true;
+        throw new Error('cancelIdleCallback failed');
+      },
+      tasks: [
+        () => {
+          hRef?.cancel();
+        },
+        () => {
+          secondTaskRan = true;
+        },
+        null as unknown as () => void,
+      ],
+      onSettled: (s) => {
+        settledStatus = s;
+        throw new Error('observer boom');
+      },
+    });
+    invokeCallback(cancelCb);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(hRef.cancelled, true);
+    assert.equal(hRef.completed, false);
+    assert.equal(settledStatus, 'cancelled');
+    assert.equal(secondTaskRan, false);
+    assert.equal(throwingCancelCalled, false, 'cancel after callback started skips cancelIdleCallback');
+
+    // 4. Throwing cancelIdleCallback during pending cancel still marks cancelled and aborts controller
+    let settledPending: IdleWarmupStatus | null = null;
+    const hPending = scheduleIdleWarmup({
+      navigator: null,
+      document: { hidden: false },
+      requestIdleCallback: () => 91,
+      cancelIdleCallback: () => {
+        throw new Error('cIC boom');
+      },
+      onSettled: (s) => {
+        settledPending = s;
+        throw new Error('observer boom');
+      },
+    });
+    assert.doesNotThrow(() => hPending.cancel());
+    assert.equal(hPending.cancelled, true);
+    assert.equal(hPending.controller.signal.aborted, true);
+    assert.equal(settledPending, 'cancelled');
+  });
+
+  it('snapshots tasks and skips non-function task entries without failing', async () => {
+    let cbRef: (() => void) | null = null;
+    const calls: string[] = [];
+    const tasks = [
+      () => {
+        calls.push('a');
+      },
+      'not-a-function' as unknown as () => void,
+    ];
+    const done = new Promise<IdleWarmupStatus>((res) => {
+      scheduleIdleWarmup({
+        navigator: null,
+        document: { hidden: false },
+        requestIdleCallback: (cb) => {
+          cbRef = cb;
+          return 12;
+        },
+        tasks,
+        onSettled: res,
+      });
+    });
+    tasks.push(() => {
+      calls.push('mutated');
+    });
+    invokeCallback(cbRef);
+    assert.equal(await done, 'completed');
+    assert.deepEqual(calls, ['a']);
   });
 
   it('warms statusRequestCoalescer caches so subsequent Settings/Envs/Toolkit opens hit in 0 ms', async () => {
