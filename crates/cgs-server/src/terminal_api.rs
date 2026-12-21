@@ -1208,6 +1208,82 @@ fn decode_utf8_incremental(tail: &mut Vec<u8>, incoming: &[u8]) -> String {
     out
 }
 
+fn truncate_utf8_to_bytes(s: &mut String, max_bytes: usize) -> bool {
+    if s.len() <= max_bytes {
+        return false;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    s.truncate(cut);
+    true
+}
+
+/// Enforce a strict combined UTF-8 byte cap across `stdout` and `stderr`,
+/// cutting on valid character boundaries so lossy decoding of binary/multi-byte
+/// output can never expand the returned strings beyond `max_bytes`.
+fn cap_combined_utf8(stdout: &mut String, stderr: &mut String, max_bytes: usize) -> bool {
+    if stdout.len().saturating_add(stderr.len()) <= max_bytes {
+        return false;
+    }
+    if truncate_utf8_to_bytes(stdout, max_bytes) {
+        stderr.clear();
+        return true;
+    }
+    let remaining = max_bytes.saturating_sub(stdout.len());
+    let _ = truncate_utf8_to_bytes(stderr, remaining);
+    true
+}
+
+fn trim_front_to_tail(buf: &mut String, max_bytes: usize) {
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let mut drop_len = buf.len() - max_bytes;
+    while drop_len < buf.len() && !buf.is_char_boundary(drop_len) {
+        drop_len += 1;
+    }
+    buf.drain(..drop_len);
+}
+
+/// Validate a user-supplied terminal command before trimming so leading/trailing
+/// padding cannot bypass `MAX_COMMAND_BYTES`.
+fn validate_command(raw: &str) -> Result<&str, Response> {
+    if raw.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Command must not contain NUL bytes." })),
+        )
+            .into_response());
+    }
+    if raw.len() > MAX_COMMAND_BYTES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!("Command exceeds maximum length of {MAX_COMMAND_BYTES} bytes.")
+            })),
+        )
+            .into_response());
+    }
+    let command = raw.trim();
+    if command.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Command must not be empty." })),
+        )
+            .into_response());
+    }
+    Ok(command)
+}
+
+/// Clamp requested timeout seconds to `[1, MAX_TIMEOUT_SECS]`, defaulting to `DEFAULT_TIMEOUT_SECS`.
+fn clamp_timeout_secs(timeout_secs: Option<u64>) -> u64 {
+    timeout_secs
+        .unwrap_or(DEFAULT_TIMEOUT_SECS)
+        .clamp(1, MAX_TIMEOUT_SECS)
+}
+
 const SENTINEL_TAIL_CAP: usize = 8192;
 
 /// Read up to `limit` bytes from an async reader while incrementally publishing
@@ -1307,16 +1383,12 @@ async fn read_bounded_streaming<R: tokio::io::AsyncRead + Unpin>(
                                         pending.drain(..drop_len);
                                     }
                                 }
-                            } else if pending.len() < SENTINEL_TAIL_CAP {
-                                let avail = SENTINEL_TAIL_CAP - pending.len();
-                                let mut take_chars = 0;
-                                for ch in overflow_decoded.chars() {
-                                    if take_chars + ch.len_utf8() > avail {
-                                        break;
-                                    }
-                                    take_chars += ch.len_utf8();
-                                }
-                                pending.push_str(&overflow_decoded[..take_chars]);
+                            } else {
+                                // Keep a bounded sliding tail so an earlier spoofed marker
+                                // followed by >SENTINEL_TAIL_CAP bytes cannot hide the real
+                                // trailing CWD sentinel.
+                                pending.push_str(&overflow_decoded);
+                                trim_front_to_tail(&mut pending, SENTINEL_TAIL_CAP);
                             }
                         }
                     }
@@ -1494,30 +1566,10 @@ pub async fn terminal_exec_handler(
             .into_response();
     }
 
-    let command = req.command.trim();
-    if command.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Command must not be empty." })),
-        )
-            .into_response();
-    }
-    if command.contains('\0') {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Command must not contain NUL bytes." })),
-        )
-            .into_response();
-    }
-    if command.len() > MAX_COMMAND_BYTES {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("Command exceeds maximum length of {MAX_COMMAND_BYTES} bytes.")
-            })),
-        )
-            .into_response();
-    }
+    let command = match validate_command(&req.command) {
+        Ok(cmd) => cmd,
+        Err(resp) => return resp,
+    };
 
     let allowed_roots = effective_allowed_roots(&state);
     let target_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1543,10 +1595,7 @@ pub async fn terminal_exec_handler(
             .into_response();
     };
 
-    let timeout_secs = req
-        .timeout_secs
-        .unwrap_or(DEFAULT_TIMEOUT_SECS)
-        .clamp(1, MAX_TIMEOUT_SECS);
+    let timeout_secs = clamp_timeout_secs(req.timeout_secs);
     let shell = resolve_posix_shell();
 
     let mut cmd = Command::new(&shell);
@@ -1628,7 +1677,7 @@ pub async fn terminal_exec_handler(
     } else {
         Duration::from_secs(2)
     };
-    let ((mut stdout_bytes, stdout_trunc), (mut stderr_bytes, stderr_trunc)) =
+    let ((stdout_bytes, stdout_trunc), (stderr_bytes, stderr_trunc)) =
         match tokio::time::timeout(drain_budget, async {
             let (out, err) = tokio::join!(stdout_task, stderr_task);
             (out.unwrap_or_default(), err.unwrap_or_default())
@@ -1649,17 +1698,15 @@ pub async fn terminal_exec_handler(
     }
     guard.disarm();
 
-    // Enforce combined 512 KiB cap across stdout + stderr.
-    let mut truncated = stdout_trunc || stderr_trunc;
-    if stdout_bytes.len().saturating_add(stderr_bytes.len()) > MAX_OUTPUT_BYTES {
+    // Enforce combined 512 KiB UTF-8 cap across stdout + stderr (after lossy decoding so
+    // replacement characters from binary or split multi-byte bytes cannot exceed MAX_OUTPUT_BYTES).
+    let mut truncated = stdout_trunc
+        || stderr_trunc
+        || stdout_bytes.len().saturating_add(stderr_bytes.len()) > MAX_OUTPUT_BYTES;
+    let mut stdout_str = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let mut stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if cap_combined_utf8(&mut stdout_str, &mut stderr_str, MAX_OUTPUT_BYTES) {
         truncated = true;
-        if stdout_bytes.len() > MAX_OUTPUT_BYTES {
-            stdout_bytes.truncate(MAX_OUTPUT_BYTES);
-            stderr_bytes.clear();
-        } else {
-            let remaining = MAX_OUTPUT_BYTES.saturating_sub(stdout_bytes.len());
-            stderr_bytes.truncate(remaining);
-        }
     }
 
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -1675,8 +1722,8 @@ pub async fn terminal_exec_handler(
         command: command.to_string(),
         cwd: cwd.to_string_lossy().to_string(),
         exit_code,
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stdout: stdout_str,
+        stderr: stderr_str,
         truncated,
         timed_out,
         duration_ms,
@@ -1729,6 +1776,7 @@ fn apply_python_env(cmd: &mut Command, env: &ActivatedPythonEnv) {
 fn parse_standalone_cd(command: &str) -> Option<Option<String>> {
     let trimmed = command.trim();
     if trimmed.contains('\n')
+        || trimmed.contains('\r')
         || trimmed.contains(';')
         || trimmed.contains('&')
         || trimmed.contains('|')
@@ -1918,6 +1966,31 @@ pub async fn create_session_handler(
         Err(err) => return confinement_error_response(err),
     };
 
+    if req.label.as_deref().is_some_and(|s| s.contains('\0')) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Session label must not contain NUL bytes." })),
+        )
+            .into_response();
+    }
+    if req
+        .python_env
+        .as_deref()
+        .is_some_and(|s| s.contains('\0'))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Python environment path must not contain NUL bytes." })),
+        )
+            .into_response();
+    }
+
+    let req_label_clean = req.label.as_deref().map(|s| {
+        s.chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+    });
+
     let activate_env = req.activate_env.unwrap_or(true);
     let python_env = if activate_env {
         if let Some(raw_env) = req
@@ -1943,8 +2016,7 @@ pub async fn create_session_handler(
         .next_session_seq
         .fetch_add(1, Ordering::Relaxed);
     let id = format!("term-{seq}");
-    let label = req
-        .label
+    let label = req_label_clean
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2585,30 +2657,10 @@ pub async fn session_exec_handler(
         return forbidden_policy_response(reason);
     }
 
-    let command = req.command.trim();
-    if command.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Command must not be empty." })),
-        )
-            .into_response();
-    }
-    if command.contains('\0') {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Command must not contain NUL bytes." })),
-        )
-            .into_response();
-    }
-    if command.len() > MAX_COMMAND_BYTES {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "error": format!("Command exceeds maximum length of {MAX_COMMAND_BYTES} bytes.")
-            })),
-        )
-            .into_response();
-    }
+    let command = match validate_command(&req.command) {
+        Ok(cmd) => cmd,
+        Err(resp) => return resp,
+    };
 
     let session = {
         let sessions = state.terminal.read_sessions();
@@ -2640,7 +2692,13 @@ pub async fn session_exec_handler(
                 }
                 Err(err) => return confinement_error_response(err),
             },
-            None => guard.cwd.clone(),
+            None => match validate_confined_cwd(&guard.cwd, &allowed_roots) {
+                Ok(valid) => {
+                    guard.cwd = valid.clone();
+                    valid
+                }
+                Err(err) => return confinement_error_response(err),
+            },
         };
 
         guard.command_seq = guard.command_seq.saturating_add(1);
@@ -2756,10 +2814,7 @@ pub async fn session_exec_handler(
 
     let mut session_drop_guard = SessionExecDropGuard::new(Arc::clone(&session));
 
-    let timeout_secs = req
-        .timeout_secs
-        .unwrap_or(DEFAULT_TIMEOUT_SECS)
-        .clamp(1, MAX_TIMEOUT_SECS);
+    let timeout_secs = clamp_timeout_secs(req.timeout_secs);
     let shell = resolve_posix_shell();
 
     let marker_prefix = format!("__CGS_CWD_{}_{}__", std::process::id(), command_id);
@@ -2908,7 +2963,7 @@ pub async fn session_exec_handler(
     } else {
         Duration::from_secs(2)
     };
-    let ((mut stdout_bytes, stdout_trunc, stdout_parsed_cwd), (mut stderr_bytes, stderr_trunc, _)) =
+    let ((stdout_bytes, stdout_trunc, stdout_parsed_cwd), (stderr_bytes, stderr_trunc, _)) =
         match tokio::time::timeout(drain_budget, async {
             let (out, err) = tokio::join!(stdout_task, stderr_task);
             (out.unwrap_or_default(), err.unwrap_or_default())
@@ -2929,23 +2984,17 @@ pub async fn session_exec_handler(
     }
     guard.disarm();
 
-    let mut truncated = stdout_trunc || stderr_trunc;
-    if stdout_bytes.len().saturating_add(stderr_bytes.len()) > MAX_OUTPUT_BYTES {
-        truncated = true;
-        if stdout_bytes.len() > MAX_OUTPUT_BYTES {
-            stdout_bytes.truncate(MAX_OUTPUT_BYTES);
-            stderr_bytes.clear();
-        } else {
-            let remaining = MAX_OUTPUT_BYTES.saturating_sub(stdout_bytes.len());
-            stderr_bytes.truncate(remaining);
-        }
-    }
-
+    let mut truncated = stdout_trunc
+        || stderr_trunc
+        || stdout_bytes.len().saturating_add(stderr_bytes.len()) > MAX_OUTPUT_BYTES;
     let raw_stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let (stdout_clean, buf_parsed_cwd) =
+    let (mut stdout_clean, buf_parsed_cwd) =
         extract_cwd_sentinel(&raw_stdout, &marker_prefix, marker_suffix);
     let maybe_new_cwd = stdout_parsed_cwd.or(buf_parsed_cwd);
     let mut stderr_str = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if cap_combined_utf8(&mut stdout_clean, &mut stderr_str, MAX_OUTPUT_BYTES) {
+        truncated = true;
+    }
 
     let duration_ms = started.elapsed().as_millis() as u64;
 
@@ -5477,5 +5526,447 @@ mod tests {
         assert!(session_raw.starts_with("\"cd /d \"C:\\tmp\\outside\" && echo ran & "));
         assert!(!session_raw.starts_with("\"("));
         assert!(!session_raw.contains("\\\""));
+    }
+
+    #[test]
+    fn clamp_timeout_secs_and_command_bounds_unit() {
+        assert_eq!(clamp_timeout_secs(None), DEFAULT_TIMEOUT_SECS);
+        assert_eq!(clamp_timeout_secs(Some(0)), 1);
+        assert_eq!(clamp_timeout_secs(Some(1)), 1);
+        assert_eq!(clamp_timeout_secs(Some(12)), 12);
+        assert_eq!(clamp_timeout_secs(Some(MAX_TIMEOUT_SECS + 1)), MAX_TIMEOUT_SECS);
+        assert_eq!(clamp_timeout_secs(Some(u64::MAX)), MAX_TIMEOUT_SECS);
+
+        // Leading/trailing whitespace padding must not bypass MAX_COMMAND_BYTES.
+        let padded = format!("{}echo ok", " ".repeat(MAX_COMMAND_BYTES));
+        assert!(validate_command(&padded).is_err());
+        assert_eq!(validate_command(&padded).unwrap_err().status(), StatusCode::BAD_REQUEST);
+
+        // Empty, whitespace-only, and NUL-containing commands must fail with 400.
+        for bad in ["", "   \t\n  ", "echo hi\0there", "\0", "  \0  "] {
+            let err_resp = validate_command(bad).expect_err("invalid command must be rejected");
+            assert_eq!(err_resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        // Exact MAX_COMMAND_BYTES valid command is accepted.
+        let exact = "a".repeat(MAX_COMMAND_BYTES);
+        assert_eq!(validate_command(&exact).ok(), Some(exact.as_str()));
+        assert_eq!(validate_command("  echo ok  ").ok(), Some("echo ok"));
+
+        // Standalone cd rejects bare CR so it falls back to the sentinel-confined shell path.
+        assert_eq!(parse_standalone_cd("cd foo\rbar"), None);
+        assert_eq!(parse_standalone_cd("cd runs"), Some(Some("runs".to_string())));
+    }
+
+    #[test]
+    fn cap_combined_utf8_bounds_binary_expansion_and_multibyte_chars() {
+        // Simulates 0xFF binary bytes expanded 3x to U+FFFD by from_utf8_lossy.
+        let mut out = "\u{FFFD}".repeat(MAX_OUTPUT_BYTES);
+        let mut err = "trailing-err".to_string();
+        assert!(cap_combined_utf8(&mut out, &mut err, MAX_OUTPUT_BYTES));
+        assert!(out.len() + err.len() <= MAX_OUTPUT_BYTES);
+        assert!(out.is_empty() || out.is_char_boundary(out.len()));
+        assert!(err.is_empty());
+
+        // Multi-byte UTF-8: when stdout alone exceeds the cap, stderr is cleared cleanly.
+        let mut out_only = "α".repeat(300_000);
+        let mut err_cleared = "🔥".repeat(10);
+        assert!(cap_combined_utf8(&mut out_only, &mut err_cleared, MAX_OUTPUT_BYTES));
+        assert_eq!(out_only.len(), MAX_OUTPUT_BYTES);
+        assert!(err_cleared.is_empty());
+
+        // Multi-byte UTF-8 split across stdout + stderr keeps exact char boundaries and bound.
+        let mut out2 = "α".repeat(200_000); // 400_000 bytes
+        let mut err2 = "🔥".repeat(100_000); // 400_000 bytes
+        assert!(cap_combined_utf8(&mut out2, &mut err2, MAX_OUTPUT_BYTES));
+        assert!(out2.len() + err2.len() <= MAX_OUTPUT_BYTES);
+        assert_eq!(out2.len(), 400_000);
+        assert_eq!(err2.len() % 4, 0);
+        assert_eq!(err2.len(), (MAX_OUTPUT_BYTES - 400_000) / 4 * 4);
+
+        // Under-cap input is untouched and reports false.
+        let mut small_out = "ok".to_string();
+        let mut small_err = "warn".to_string();
+        assert!(!cap_combined_utf8(&mut small_out, &mut small_err, MAX_OUTPUT_BYTES));
+        assert_eq!(small_out, "ok");
+        assert_eq!(small_err, "warn");
+
+        // Sliding tail keeps trailing sentinel intact and respects char boundaries.
+        let mut tail = format!("{}__CGS_CWD_1_1__/tmp/ok__END__", "é".repeat(5000));
+        trim_front_to_tail(&mut tail, SENTINEL_TAIL_CAP);
+        assert!(tail.len() <= SENTINEL_TAIL_CAP);
+        assert!(tail.ends_with("__CGS_CWD_1_1__/tmp/ok__END__"));
+    }
+
+    #[tokio::test]
+    async fn terminal_endpoints_reject_empty_nul_oversized_and_malformed_json_with_4xx_json() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-malformed");
+        std::fs::create_dir_all(&root).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(canon_root.clone())
+            .with_allowed_roots_override(vec![canon_root.clone()]);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"label":"ok-tab","activate_env":false}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let padded_cmd = format!("{}echo hi", " ".repeat(MAX_COMMAND_BYTES));
+        let bad_bodies: Vec<(&str, &str, String)> = vec![
+            (
+                "/api/terminal/exec",
+                "application/json",
+                r#"{"command":""}"#.to_string(),
+            ),
+            (
+                "/api/terminal/exec",
+                "application/json",
+                r#"{"command":"   \n\t  "}"#.to_string(),
+            ),
+            (
+                "/api/terminal/exec",
+                "application/json",
+                json!({ "command": "echo a\0b" }).to_string(),
+            ),
+            (
+                "/api/terminal/exec",
+                "application/json",
+                json!({ "command": "a".repeat(MAX_COMMAND_BYTES + 1) }).to_string(),
+            ),
+            (
+                "/api/terminal/exec",
+                "application/json",
+                json!({ "command": padded_cmd }).to_string(),
+            ),
+            (
+                "/api/terminal/exec",
+                "application/json",
+                json!({ "command": "echo ok", "cwd": format!("{}\0bad", canon_root.display()) })
+                    .to_string(),
+            ),
+            (
+                "/api/terminal/exec",
+                "application/json",
+                "{not-json".to_string(),
+            ),
+            (
+                "/api/terminal/exec",
+                "application/json",
+                r#"{}"#.to_string(),
+            ),
+            (
+                "/api/terminal/exec",
+                "application/json",
+                r#"{"command":"echo ok","timeout_secs":-5}"#.to_string(),
+            ),
+            (
+                "/api/terminal/exec",
+                "text/plain",
+                r#"{"command":"echo ok"}"#.to_string(),
+            ),
+            (
+                "/api/terminal/sessions",
+                "application/json",
+                json!({ "label": "bad\0label", "activate_env": false }).to_string(),
+            ),
+            (
+                "/api/terminal/sessions",
+                "application/json",
+                json!({ "python_env": "bad\0venv", "activate_env": false }).to_string(),
+            ),
+            (
+                "/api/terminal/sessions",
+                "application/json",
+                "{broken".to_string(),
+            ),
+        ];
+
+        let session_exec_uri = format!("/api/terminal/sessions/{session_id}/exec");
+        let mut all_cases = bad_bodies;
+        all_cases.extend([
+            (
+                session_exec_uri.as_str(),
+                "application/json",
+                r#"{"command":"   "}"#.to_string(),
+            ),
+            (
+                session_exec_uri.as_str(),
+                "application/json",
+                json!({ "command": "printf x\0y" }).to_string(),
+            ),
+            (
+                session_exec_uri.as_str(),
+                "application/json",
+                json!({ "command": padded_cmd }).to_string(),
+            ),
+            (
+                session_exec_uri.as_str(),
+                "application/json",
+                r#"{"command":"echo ok","timeout_secs":"fast"}"#.to_string(),
+            ),
+        ]);
+
+        for (uri, ct, payload) in all_cases {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, ct)
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = resp.status();
+            let resp_ct = resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            assert!(
+                status.is_client_error(),
+                "expected 4xx for {uri} ({ct}) payload len={}, got {status}",
+                payload.len()
+            );
+            assert!(
+                resp_ct.to_ascii_lowercase().starts_with("application/json"),
+                "expected JSON content-type for {uri}, got '{resp_ct}' (status={status})"
+            );
+            let body = read_json(resp).await;
+            assert!(
+                body.get("error").and_then(|v| v.as_str()).is_some_and(|s| !s.is_empty()),
+                "expected non-empty JSON error field for {uri}, got {body}"
+            );
+        }
+
+        // Control characters in session labels are stripped while printable characters stay intact.
+        let ctrl_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "label": "Astro\r\n\x1bTab", "activate_env": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ctrl_resp.status(), StatusCode::CREATED);
+        assert_eq!(read_json(ctrl_resp).await["label"], "AstroTab");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_exec_caps_binary_and_timeout_zero_clamps_to_one_sec() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-bounds-live");
+        std::fs::create_dir_all(&root).unwrap();
+        let canon_root = std::fs::canonicalize(&root).unwrap();
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(canon_root.clone())
+            .with_allowed_roots_override(vec![canon_root.clone()]);
+        let app = build_router(state);
+
+        // 600 KiB of invalid UTF-8 (0xFF) must still stay <= MAX_OUTPUT_BYTES after lossy decode.
+        let bin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"command":"head -c 600000 /dev/zero | tr '\\0' '\\377'"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bin_resp.status(), StatusCode::OK);
+        let bin_body = read_json(bin_resp).await;
+        assert_eq!(bin_body["truncated"], true);
+        let total_utf8 = bin_body["stdout"].as_str().unwrap().len()
+            + bin_body["stderr"].as_str().unwrap().len();
+        assert!(
+            total_utf8 <= MAX_OUTPUT_BYTES,
+            "lossy UTF-8 expansion exceeded MAX_OUTPUT_BYTES: {total_utf8} > {MAX_OUTPUT_BYTES}"
+        );
+
+        // timeout_secs: 0 clamps to 1s (not unbounded / instant panic).
+        let zero_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/exec")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"sleep 5","timeout_secs":0}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero_resp.status(), StatusCode::OK);
+        let zero_body = read_json(zero_resp).await;
+        assert_eq!(zero_body["timed_out"], true);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_exec_revalidates_cwd_if_swapped_to_outside_symlink() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-toctou-cwd");
+        let allowed = root.join("allowed");
+        let sub = allowed.join("work");
+        let outside = root.join("outside_secret");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let canon_allowed = std::fs::canonicalize(&allowed).unwrap();
+        let canon_sub = std::fs::canonicalize(&sub).unwrap();
+        let canon_outside = std::fs::canonicalize(&outside).unwrap();
+
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(canon_allowed.clone())
+            .with_allowed_roots_override(vec![canon_allowed.clone()]);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "cwd": canon_sub.to_string_lossy(), "activate_env": false })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Replace the session's cwd directory with a symlink pointing outside allowed roots.
+        std::fs::remove_dir(&canon_sub).unwrap();
+        std::os::unix::fs::symlink(&canon_outside, &canon_sub).unwrap();
+
+        let exec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"command":"pwd"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::FORBIDDEN);
+        let body = read_json(exec_resp).await;
+        assert!(body.get("error").and_then(|v| v.as_str()).is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_exec_tracks_real_cwd_past_spoofed_marker_and_overflow() {
+        let root = crate::test_temp::unique_test_dir("cgs-term-spoof-marker");
+        let work = root.join("work");
+        let target = work.join("real_dest");
+        std::fs::create_dir_all(&target).unwrap();
+        let canon_work = std::fs::canonicalize(&work).unwrap();
+        let canon_target = std::fs::canonicalize(&target).unwrap();
+
+        let mut state = test_state().with_terminal_enabled(true);
+        state.terminal = state
+            .terminal
+            .with_cwd_override(canon_work.clone())
+            .with_allowed_roots_override(vec![canon_work.clone()]);
+        let app = build_router(state);
+
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/terminal/sessions")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "cwd": canon_work.to_string_lossy(), "activate_env": false })
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let session_id = read_json(create_resp).await["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // First command gets command_id = 1; emit its marker prefix early, dump >550 KiB so
+        // SENTINEL_TAIL_CAP would freeze without a sliding tail, then cd to target.
+        let pid = std::process::id();
+        let cmd = format!(
+            "printf '__CGS_CWD_{pid}_1__FAKE__END__\\n'; head -c 560000 /dev/zero | tr '\\0' 'z'; cd '{}'",
+            canon_target.to_string_lossy()
+        );
+        let exec_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/terminal/sessions/{session_id}/exec"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "command": cmd }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_resp.status(), StatusCode::OK);
+        let body = read_json(exec_resp).await;
+        assert_eq!(body["truncated"], true);
+        assert_eq!(
+            body["cwd"].as_str(),
+            Some(canon_target.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

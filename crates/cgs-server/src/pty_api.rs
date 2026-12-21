@@ -45,11 +45,20 @@ pub struct PtySlot(&'static AtomicUsize);
 
 impl PtySlot {
     pub fn try_acquire(counter: &'static AtomicUsize) -> Option<Self> {
-        if counter.fetch_add(1, Ordering::AcqRel) < MAX_PTY_SESSIONS {
-            Some(Self(counter))
-        } else {
-            counter.fetch_sub(1, Ordering::AcqRel);
-            None
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_PTY_SESSIONS {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => cur = actual,
+            }
         }
     }
 }
@@ -251,6 +260,7 @@ pub async fn pty_ws_handler(
     };
     let shutdown_rx = state.subscribe_shutdown();
     ws.max_message_size(MAX_PTY_FRAME_BYTES)
+        .max_frame_size(MAX_PTY_FRAME_BYTES)
         .on_upgrade(move |socket| run_pty_socket(socket, shell, reader, slot, shutdown_rx))
 }
 
