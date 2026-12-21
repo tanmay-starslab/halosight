@@ -367,7 +367,18 @@ export class ModalFocusTrap {
   }
 
   isLiveContainer(): boolean {
-    return this.container.isConnected !== false && isElementVisibleForFocus(this.container);
+    if (this.container.hidden) return false;
+    if (
+      typeof this.container.getAttribute === 'function' &&
+      this.container.getAttribute('aria-hidden') === 'true'
+    ) {
+      return false;
+    }
+    if (this.container.isConnected === false) return false;
+    if (this.container.isConnected && !isElementVisibleForFocus(this.container)) {
+      return false;
+    }
+    return true;
   }
 
   isContainerMatch(el: HTMLElement): boolean {
