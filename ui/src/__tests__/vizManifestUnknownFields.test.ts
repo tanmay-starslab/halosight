@@ -127,18 +127,39 @@ function makeGzCube(stem: string, vmin: number, vmax: number, n: number, seed: s
   return cube;
 }
 
-function makeGzOnlyL0Manifest({
+function makeGzOnlyManifest({
   withBmag,
+  levels = ['L0'],
+  halfKpc = 2.0,
   cubeWebp,
   includeUnknown,
 }: {
   withBmag: boolean;
+  levels?: readonly ('L0' | 'L1')[];
+  halfKpc?: number;
   cubeWebp?: null;
   includeUnknown?: boolean;
 }): Record<string, any> {
   const n = 128;
-  const halfKpc = 2.0;
   const V = 250.0;
+  const makeCubes = (
+    field: string,
+    vmin: number,
+    vmax: number,
+    l0Seed: string,
+    l1Seed: string,
+    l0Bytes: number,
+    l1Bytes: number,
+  ): Record<string, any> => {
+    const cubes: Record<string, any> = {};
+    for (const L of levels) {
+      const seed = L === 'L0' ? l0Seed : l1Seed;
+      const bytes = L === 'L0' ? l0Bytes : l1Bytes;
+      cubes[L] = makeGzCube(`gas/${L}/${field}`, vmin, vmax, n, seed, bytes, cubeWebp);
+    }
+    return cubes;
+  };
+
   const fields: Record<string, any> = {
     nH: {
       label: 'n_H',
@@ -149,7 +170,7 @@ function makeGzOnlyL0Manifest({
       cmap: 'tng_dusk',
       proj: { kind: 'column', units: 'cm^-2', vmin: 19.0, vmax: 22.0 },
       vol_window: [-1.0, 2.0],
-      cubes: { L0: makeGzCube('gas/L0/nH', -3.0, 2.0, n, '1', 912345, cubeWebp) },
+      cubes: makeCubes('nH', -3.0, 2.0, '1', '8', 912345, 712345),
     },
     T: {
       label: 'T',
@@ -160,7 +181,7 @@ function makeGzOnlyL0Manifest({
       cmap: 'inferno',
       proj: { kind: 'weighted_mean', weight: 'nH', units: 'K', vmin: 2.0, vmax: 6.5 },
       vol_window: [3.0, 6.5],
-      cubes: { L0: makeGzCube('gas/L0/T', 1.5, 7.0, n, '2', 845120, cubeWebp) },
+      cubes: makeCubes('T', 1.5, 7.0, '2', '9', 845120, 645120),
     },
     vx: {
       label: 'vx',
@@ -171,7 +192,7 @@ function makeGzOnlyL0Manifest({
       vmin: -V,
       vmax: V,
       cmap: 'tng_dusk',
-      cubes: { L0: makeGzCube('gas/L0/vx', -V, V, n, '3', 734010, cubeWebp) },
+      cubes: makeCubes('vx', -V, V, '3', 'a', 734010, 534010),
     },
     vy: {
       label: 'vy',
@@ -182,7 +203,7 @@ function makeGzOnlyL0Manifest({
       vmin: -V,
       vmax: V,
       cmap: 'tng_dusk',
-      cubes: { L0: makeGzCube('gas/L0/vy', -V, V, n, '4', 734020, cubeWebp) },
+      cubes: makeCubes('vy', -V, V, '4', 'b', 734020, 534020),
     },
     vz: {
       label: 'vz',
@@ -193,7 +214,7 @@ function makeGzOnlyL0Manifest({
       vmin: -V,
       vmax: V,
       cmap: 'tng_dusk',
-      cubes: { L0: makeGzCube('gas/L0/vz', -V, V, n, '5', 734030, cubeWebp) },
+      cubes: makeCubes('vz', -V, V, '5', 'c', 734030, 534030),
     },
   };
 
@@ -207,7 +228,7 @@ function makeGzOnlyL0Manifest({
       cmap: 'viridis',
       proj: { kind: 'weighted_mean', weight: 'nH', units: 'uG', vmin: -1.0, vmax: 2.0 },
       vol_window: [-0.5, 2.0],
-      cubes: { L0: makeGzCube('gas/L0/Bmag', -1.5, 2.5, n, '6', 654321, cubeWebp) },
+      cubes: makeCubes('Bmag', -1.5, 2.5, '6', 'd', 654321, 554321),
     };
   }
   if (includeUnknown) {
@@ -220,8 +241,14 @@ function makeGzOnlyL0Manifest({
       cmap: 'viridis',
       proj: { kind: 'column', vmin: -5, vmax: 0 },
       vol_window: [-26, -21],
-      cubes: { L0: makeGzCube('gas/L0/rho', -27, -20, n, '7', 111111, cubeWebp) },
+      cubes: makeCubes('rho', -27, -20, '7', 'e', 111111, 222222),
     };
+  }
+
+  const levelsObj: Record<string, any> = {};
+  for (const L of levels) {
+    const levelHalf = L === 'L0' ? halfKpc : halfKpc / 4;
+    levelsObj[L] = { half_kpc: levelHalf, n, voxel_kpc: (2 * levelHalf) / n, r_mask_kpc: null };
   }
 
   return {
@@ -252,11 +279,9 @@ function makeGzOnlyL0Manifest({
     formats: {
       gz: { gzip: 'level 9', gas_raw: 'n^3 bytes' },
     },
-    levels: {
-      L0: { half_kpc: halfKpc, n, voxel_kpc: (2 * halfKpc) / n, r_mask_kpc: null },
-    },
+    levels: levelsObj,
     gas: {
-      levels: ['L0'],
+      levels: [...levels],
       fields,
       vectors: {
         v: { components: ['vx', 'vy', 'vz'], units: 'km/s', frame: 'box', V },
@@ -269,6 +294,14 @@ function makeGzOnlyL0Manifest({
       cubes: {},
     },
   };
+}
+
+function makeGzOnlyL0Manifest(opts: {
+  withBmag: boolean;
+  cubeWebp?: null;
+  includeUnknown?: boolean;
+}): Record<string, any> {
+  return makeGzOnlyManifest({ ...opts, levels: ['L0'] });
 }
 
 describe('ISM portal vizdata & viewer3d regression (#2961)', () => {
@@ -371,5 +404,75 @@ describe('ISM portal vizdata & viewer3d regression (#2961)', () => {
     assert.equal(ismViewer.cubeDownloadBytes({}), 0);
     assert.equal(ismViewer.cubeDownloadBytes(null), 0);
     assert.equal(ismViewer.cubeDownloadBytes(undefined), 0);
+  });
+
+  it('(d) 2-level ["L0", "L1"] gz-only manifest without Bmag validates L1 = L0/4 and plans L0+L1', async () => {
+    const m = makeGzOnlyManifest({ withBmag: false, levels: ['L0', 'L1'] });
+    const loaded = await ism.loadManifestV2('http://offline.local/wibking_hydro1000/viz/manifest_v2.json', {
+      fetchText: async () => JSON.stringify(m),
+    });
+    assert.equal(loaded.formats.webp, undefined);
+    assert.deepEqual(loaded.stars.levels, []);
+    assert.deepEqual(loaded.gas.levels, ['L0', 'L1']);
+    assert.equal(loaded.levels.L1.half_kpc, loaded.levels.L0.half_kpc / 4);
+    assert.equal(loaded.levels.L1.r_mask_kpc, null);
+    assert.deepEqual(Object.keys(loaded.gas.fields).sort(), ['nH', 'T', 'vx', 'vy', 'vz'].sort());
+    assert.deepEqual(ism.multiMessengerList(loaded), []);
+
+    for (const L of ['L0', 'L1'] as const) {
+      const nhCube = ism.cubeRef(loaded, 'gas', 'nH', L);
+      assert.deepEqual(ism.cubeUrls(nhCube, 'https://offline.local/'), {
+        webp: [],
+        gz: `https://offline.local/${nhCube.gz.path}`,
+      });
+      assert.match(nhCube.gz.path, new RegExp(`^gas/${L}/nH\\.[0-9a-f]{12}\\.u8\\.gz$`));
+    }
+    const nhL1 = ism.cubeRef(loaded, 'gas', 'nH', 'L1');
+    assert.equal(ismViewer.cubeDownloadBytes(nhL1), 712345);
+    assert.deepEqual(ism.viewPlan({ ratio: { L1: 1.0 }, hVisKpc: loaded.levels.L0.half_kpc, stars: false }).gas, [
+      'L0',
+      'L1',
+    ]);
+  });
+
+  it('(d) 2-level ["L0", "L1"] gz-only manifest with Bmag validates L1 = L0/4, drops unknown fields, and returns Bmag', async () => {
+    for (const cubeWebp of [undefined, null] as const) {
+      const m = makeGzOnlyManifest({
+        withBmag: true,
+        levels: ['L0', 'L1'],
+        cubeWebp,
+        includeUnknown: true,
+      });
+      const loaded = await ism.loadManifestV2('http://offline.local/wibking_mhd570/viz/manifest_v2.json', {
+        fetchText: async () => JSON.stringify(m),
+      });
+      assert.deepEqual(loaded.gas.levels, ['L0', 'L1']);
+      assert.equal(loaded.levels.L1.half_kpc, loaded.levels.L0.half_kpc / 4);
+      assert.ok('Bmag' in loaded.gas.fields, 'Bmag must be preserved');
+      assert.ok(!('rho' in loaded.gas.fields), 'unknown field rho must still be dropped');
+
+      const bmagL0 = ism.cubeRef(loaded, 'gas', 'Bmag', 'L0');
+      const bmagL1 = ism.cubeRef(loaded, 'gas', 'Bmag', 'L1');
+      assert.deepEqual(ism.cubeUrls(bmagL1, 'https://offline.local/'), {
+        webp: [],
+        gz: `https://offline.local/${bmagL1.gz.path}`,
+      });
+      assert.match(bmagL1.gz.path, /^gas\/L1\/Bmag\.[0-9a-f]{12}\.u8\.gz$/);
+      assert.equal(ismViewer.cubeDownloadBytes(bmagL0), 654321);
+      assert.equal(ismViewer.cubeDownloadBytes(bmagL1), 554321);
+
+      const mm = ism.multiMessengerList(loaded);
+      assert.equal(mm.length, 1);
+      assert.equal(mm[0].key, 'Bmag');
+      assert.equal(mm[0].available, true);
+    }
+
+    const missingL1 = makeGzOnlyManifest({ withBmag: true, levels: ['L0', 'L1'] });
+    delete missingL1.gas.fields.Bmag.cubes.L1;
+    assert.throws(() => ism.validateManifestV2(missingL1), /gas\.fields\.Bmag\.cubes\.L1/);
+
+    const badMask = makeGzOnlyManifest({ withBmag: false, levels: ['L0', 'L1'] });
+    badMask.levels.L1.r_mask_kpc = 0.5;
+    assert.throws(() => ism.validateManifestV2(badMask), /levels\.L1\.r_mask_kpc/);
   });
 });

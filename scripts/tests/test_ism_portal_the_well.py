@@ -174,6 +174,18 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             self.assertEqual(b["viz_manifest_url"], f"{expected_viz_dir}manifest_v2.json")
             self.assertRegex(b["viz_manifest_sha256"], r"^[0-9a-f]{64}$")
             self.assertIn(b["viz_resolution"], (64, 128))
+            expected_levels = (
+                ["L0", "L1"]
+                if oid
+                in (
+                    "wibking_mhd570_solar_circle",
+                    "wibking_hydro1000_solar_circle",
+                    "bundle_dhandha_m57_s1000",
+                    "bundle_dhandha_s57_s1000",
+                )
+                else ["L0"]
+            )
+            self.assertEqual(b["viz_levels"], expected_levels)
             expected_fields = ["nH", "T", "vx", "vy", "vz", "Bmag"] if oid == "wibking_mhd570_solar_circle" else ["nH", "T", "vx", "vy", "vz"]
             self.assertEqual(b["viz_fields"], expected_fields)
 
