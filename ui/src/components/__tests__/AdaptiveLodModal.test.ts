@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
-import { AdaptiveLodModal } from '../AdaptiveLodModal';
+import {
+  AdaptiveLodModal,
+  clampGradThreshold,
+  clampLodDepth,
+  clampSightlineBoost,
+  clampVramBudgetMb,
+} from '../AdaptiveLodModal';
 import type { AdaptiveLodViewportState } from '../Viewport3D';
 
 function makeMockManifest(overrides: Record<string, unknown> = {}) {
@@ -228,6 +234,161 @@ describe('AdaptiveLodModal behavioral DOM tests (happy-dom)', () => {
         assert.equal(syncedStates[syncedStates.length - 1].focusHotspot?.node_id, 7);
 
         modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('clamps empty, zero, negative, NaN, non-finite, and out-of-range LOD/budget parameters', () => {
+    assert.equal(clampLodDepth(undefined), 4);
+    assert.equal(clampLodDepth(''), 4);
+    assert.equal(clampLodDepth('   '), 4);
+    assert.equal(clampLodDepth(0), 4);
+    assert.equal(clampLodDepth(-3), 4);
+    assert.equal(clampLodDepth(Number.NaN), 4);
+    assert.equal(clampLodDepth(Number.POSITIVE_INFINITY), 4);
+    assert.equal(clampLodDepth(true), 4);
+    assert.equal(clampLodDepth(1), 2);
+    assert.equal(clampLodDepth(3.4), 3);
+    assert.equal(clampLodDepth(40), 5);
+
+    assert.equal(clampVramBudgetMb(undefined), 256);
+    assert.equal(clampVramBudgetMb(''), 256);
+    assert.equal(clampVramBudgetMb(0), 256);
+    assert.equal(clampVramBudgetMb(-128), 256);
+    assert.equal(clampVramBudgetMb(Number.NaN), 256);
+    assert.equal(clampVramBudgetMb(32), 64);
+    assert.equal(clampVramBudgetMb(4096), 512);
+    assert.equal(clampVramBudgetMb('128'), 128);
+
+    assert.equal(clampGradThreshold(0), 0.35);
+    assert.equal(clampGradThreshold(-0.5), 0.35);
+    assert.equal(clampGradThreshold(''), 0.35);
+    assert.equal(clampGradThreshold(0.01), 0.1);
+    assert.equal(clampGradThreshold(5.0), 1.2);
+
+    assert.equal(clampSightlineBoost(0), 4.0);
+    assert.equal(clampSightlineBoost(-2), 4.0);
+    assert.equal(clampSightlineBoost(Number.NaN), 4.0);
+    assert.equal(clampSightlineBoost(0.2), 1.0);
+    assert.equal(clampSightlineBoost(99), 8.0);
+  });
+
+  it('closes on Escape, restores focus to opener, aborts in-flight requests on level switch, and cleans up listeners on destroy', async () => {
+    await withDom(async ({ window, document }) => {
+      const origFetch = globalThis.fetch;
+      const manifestSignals: AbortSignal[] = [];
+      const bricksSignals: AbortSignal[] = [];
+      let resolveFirstBricks!: (r: Response) => void;
+      let fetchCount = 0;
+
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        fetchCount++;
+        const url = String(input);
+        const signal = init?.signal as AbortSignal;
+        if (url.includes('/api/volume/svo-manifest')) {
+          manifestSignals.push(signal);
+          return Promise.resolve(
+            new Response(
+              JSON.stringify(
+                makeMockManifest({
+                  elapsed_ms: Number.NaN,
+                  level_histogram: undefined,
+                  midplane_slice: { axis: 'z', resolution: 0, min_val: 0, max_val: 0, values: [] },
+                }),
+              ),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        bricksSignals.push(signal);
+        if (bricksSignals.length === 1) {
+          return new Promise<Response>((resolve) => {
+            resolveFirstBricks = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify(makeMockBricks()), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        );
+      }) as typeof fetch;
+
+      try {
+        const opener = document.createElement('button');
+        opener.textContent = 'Open LOD';
+        document.body.appendChild(opener);
+        opener.focus();
+
+        let closeCount = 0;
+        let inspectCount = 0;
+        const modal = new AdaptiveLodModal({
+          onClose: () => {
+            closeCount++;
+          },
+          onInspectHotspot: () => {
+            inspectCount++;
+          },
+        });
+        document.body.appendChild(modal.el);
+
+        modal.open();
+        await flushMicrotasks();
+        assert.equal(modal.isOpen(), true);
+        assert.equal(bricksSignals.length, 1);
+        assert.equal(bricksSignals[0].aborted, false);
+
+        // Switching depth must abort the previous bricks request immediately, even before the new manifest finishes.
+        modal.el.querySelector<HTMLButtonElement>('[data-depth="5"]')?.click();
+        assert.equal(bricksSignals[0].aborted, true, 'level switch must abort stale bricks fetch');
+        resolveFirstBricks(new Response(JSON.stringify(makeMockBricks()), { status: 200 }));
+        await flushMicrotasks();
+
+        // Missing/NaN elapsed_ms must not emit "SVO error" or "NaN".
+        const statusText = modal.el.querySelector('[data-slot="status-text"]')?.textContent ?? '';
+        assert.equal(statusText.includes('NaN'), false);
+        assert.equal(statusText.includes('SVO error'), false);
+
+        // Pressing Escape dismisses the modal, aborts pending fetches, and restores focus to opener.
+        const esc = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+        document.dispatchEvent(esc as unknown as Event);
+        assert.equal(modal.isOpen(), false);
+        assert.equal(closeCount, 1);
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(document.activeElement, opener, 'Escape close must restore focus to opener');
+
+        // Re-open with an invalid data-depth attribute and verify it clamps safely instead of overflowing 1 << d.
+        const depthBtn = modal.el.querySelector<HTMLButtonElement>('[data-depth="5"]')!;
+        depthBtn.dataset.depth = '40';
+        const fetchesBeforeClamp = fetchCount;
+        modal.open();
+        await flushMicrotasks();
+        depthBtn.click();
+        assert.equal(modal.el.querySelector('[data-slot="depth-val"]')?.textContent, 'L5 (512³)');
+        assert.ok(fetchCount > fetchesBeforeClamp);
+        await flushMicrotasks();
+
+        // Destroy detaches listeners, is idempotent, and blocks subsequent open() calls.
+        const fetchesBeforeDestroy = fetchCount;
+        const closesBeforeDestroy = closeCount;
+        modal.destroy();
+        modal.destroy();
+        assert.equal(modal.isOpen(), false);
+        assert.equal(closeCount, closesBeforeDestroy + 1, 'destroy closes open modal once and second destroy is a no-op');
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event);
+        assert.equal(closeCount, closesBeforeDestroy + 1, 'Escape listener must be detached on destroy');
+        modal.el.querySelector<HTMLButtonElement>('[data-depth="3"]')?.click();
+        modal.el.querySelector<HTMLButtonElement>('[data-inspect-hotspot="7"]')?.click();
+        assert.equal(inspectCount, 0, 'delegated hotspot listener must be removed on destroy');
+        assert.equal(fetchCount, fetchesBeforeDestroy, 'destroyed modal must not fetch on button click');
+
+        modal.open();
+        await flushMicrotasks();
+        assert.equal(modal.isOpen(), false, 'open() after destroy() must be a no-op');
+        assert.equal(fetchCount, fetchesBeforeDestroy, 'open() after destroy() must not start fetches');
+        assert.ok(manifestSignals.length >= 2);
       } finally {
         globalThis.fetch = origFetch;
       }

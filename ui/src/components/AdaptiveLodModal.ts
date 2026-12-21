@@ -698,6 +698,37 @@ function ensureStyles(): void {
   document.head.appendChild(style);
 }
 
+function parsePositiveFinite(value: unknown): number | null {
+  if (value == null || typeof value === 'boolean') return null;
+  if (typeof value === 'string' && value.trim() === '') return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function clampLodDepth(value: unknown, fallback = 4): number {
+  const n = parsePositiveFinite(value);
+  if (n === null) return fallback;
+  return Math.max(2, Math.min(5, Math.round(n)));
+}
+
+export function clampVramBudgetMb(value: unknown, fallback = 256): number {
+  const n = parsePositiveFinite(value);
+  if (n === null) return fallback;
+  return Math.max(64, Math.min(512, Math.round(n)));
+}
+
+export function clampGradThreshold(value: unknown, fallback = 0.35): number {
+  const n = parsePositiveFinite(value);
+  if (n === null) return fallback;
+  return Math.max(0.1, Math.min(1.2, n));
+}
+
+export function clampSightlineBoost(value: unknown, fallback = 4.0): number {
+  const n = parsePositiveFinite(value);
+  if (n === null) return fallback;
+  return Math.max(1.0, Math.min(8.0, n));
+}
+
 export class AdaptiveLodModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
@@ -728,7 +759,8 @@ export class AdaptiveLodModal {
   private histMetaEl!: HTMLElement;
   private wireframeBtn!: HTMLButtonElement;
   private streamingBtn!: HTMLButtonElement;
-  private unsubStore: () => void;
+  private unsubStore: (() => void) | null = null;
+  private listenerAbort = new AbortController();
 
   constructor(private opts: AdaptiveLodModalOptions = {}) {
     ensureStyles();
@@ -938,15 +970,17 @@ export class AdaptiveLodModal {
   }
 
   private bindEvents(): void {
+    const signal = this.listenerAbort.signal;
+
     this.el.addEventListener('click', (ev) => {
       if (ev.target === this.el) {
         this.close();
       }
-    });
+    }, { signal });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
       this.close();
-    });
+    }, { signal });
 
     this.wireframeBtn.addEventListener('click', () => {
       this.wireframe3dEnabled = !this.wireframe3dEnabled;
@@ -957,19 +991,19 @@ export class AdaptiveLodModal {
         this.wireframe3dEnabled ? '3D SVO Brick Wireframe enabled' : '3D SVO Brick Wireframe hidden',
         `${this.manifest?.non_empty_leaf_nodes ?? 0} active leaf bricks`,
       );
-    });
+    }, { signal });
 
     this.streamingBtn.addEventListener('click', () => {
       this.progressiveStreamingEnabled = !this.progressiveStreamingEnabled;
       uisfx.play(this.progressiveStreamingEnabled ? 'toggle-on' : 'toggle-off');
       this.syncToggleButtons();
       this.pushViewportLodState(null);
-    });
+    }, { signal });
 
     this.el.querySelector('[data-action="stream-bricks"]')?.addEventListener('click', () => {
       uisfx.play('click');
       void this.fetchBricksOnly();
-    });
+    }, { signal });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -999,7 +1033,7 @@ export class AdaptiveLodModal {
           if (modeVal) modeVal.textContent = 'Simulation-Driven';
         }
         void this.fetchManifestAndBricks();
-      });
+      }, { signal });
     });
 
     this.el.querySelector<HTMLSelectElement>('[data-input="field"]')?.addEventListener('change', (ev) => {
@@ -1009,41 +1043,42 @@ export class AdaptiveLodModal {
       if (valEl) valEl.textContent = this.field;
       uisfx.play('select');
       void this.fetchManifestAndBricks();
-    });
+    }, { signal });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-depth]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const d = Number(btn.dataset.depth) || 4;
+        const d = clampLodDepth(btn.dataset.depth);
         this.maxDepth = d;
         uisfx.play('select');
         this.el.querySelectorAll<HTMLButtonElement>('[data-depth]').forEach((b) => {
-          const isActive = b === btn;
+          const isActive = clampLodDepth(b.dataset.depth, -1) === d;
           b.classList.toggle('active', isActive);
           b.setAttribute('aria-pressed', String(isActive));
         });
-        const eff = 16 * (1 << d);
+        const eff = 16 * Math.pow(2, d);
         const valEl = this.el.querySelector('[data-slot="depth-val"]');
         if (valEl) valEl.textContent = `L${d} (${eff}³)`;
         void this.fetchManifestAndBricks();
-      });
+      }, { signal });
     });
 
-    this.el.querySelector<HTMLInputElement>('[data-input="grad"]')?.addEventListener('input', (ev) => {
+    const gradInput = this.el.querySelector<HTMLInputElement>('[data-input="grad"]');
+    gradInput?.addEventListener('input', (ev) => {
       const inp = ev.target as HTMLInputElement;
-      this.gradThreshold = Number(inp.value) || 0.35;
+      this.gradThreshold = clampGradThreshold(inp.value);
       const valEl = this.el.querySelector('[data-slot="grad-val"]');
       if (valEl) valEl.textContent = `${this.gradThreshold.toFixed(2)} dex`;
-    });
-    this.el.querySelector<HTMLInputElement>('[data-input="grad"]')?.addEventListener('change', () => {
+    }, { signal });
+    gradInput?.addEventListener('change', () => {
       void this.fetchManifestAndBricks();
-    });
+    }, { signal });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-vram]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        this.vramBudgetMb = Number(btn.dataset.vram) || 256;
+        this.vramBudgetMb = clampVramBudgetMb(btn.dataset.vram);
         uisfx.play('select');
         this.el.querySelectorAll<HTMLButtonElement>('[data-vram]').forEach((b) => {
-          const isActive = b === btn;
+          const isActive = clampVramBudgetMb(b.dataset.vram, -1) === this.vramBudgetMb;
           b.classList.toggle('active', isActive);
           b.setAttribute('aria-pressed', String(isActive));
         });
@@ -1054,21 +1089,45 @@ export class AdaptiveLodModal {
         }
         void this.fetchBricksOnly();
         this.redrawHistogramCanvas();
-      });
+      }, { signal });
     });
 
-    this.el.querySelector<HTMLInputElement>('[data-input="boost"]')?.addEventListener('input', (ev) => {
+    const boostInput = this.el.querySelector<HTMLInputElement>('[data-input="boost"]');
+    boostInput?.addEventListener('input', (ev) => {
       const inp = ev.target as HTMLInputElement;
-      this.sightlineBoost = Number(inp.value) || 4.0;
+      this.sightlineBoost = clampSightlineBoost(inp.value);
       const valEl = this.el.querySelector('[data-slot="boost-val"]');
       if (valEl) valEl.textContent = `${this.sightlineBoost.toFixed(1)}x`;
-    });
-    this.el.querySelector<HTMLInputElement>('[data-input="boost"]')?.addEventListener('change', () => {
+    }, { signal });
+    boostInput?.addEventListener('change', () => {
       if (this.wireframe3dEnabled) {
         this.pushViewportLodState(null);
       }
       void this.fetchBricksOnly();
-    });
+    }, { signal });
+
+    this.hotspotTbodyEl.addEventListener('click', (ev) => {
+      const target = ev.target as { closest?: (sel: string) => Element | null } | null;
+      const btn = target?.closest?.('[data-inspect-hotspot]') as HTMLButtonElement | null;
+      if (!btn || !this.hotspotTbodyEl.contains(btn)) return;
+      const nodeId = Number(btn.dataset.inspectHotspot);
+      if (!Number.isFinite(nodeId)) return;
+      const hotspots = Array.isArray(this.manifest?.hotspots) ? this.manifest.hotspots : [];
+      const hotspot = hotspots.find((h) => h.node_id === nodeId);
+      if (!hotspot) return;
+      this.selectedHotspotId = hotspot.node_id;
+      this.wireframe3dEnabled = true;
+      this.syncToggleButtons();
+      uisfx.play('select');
+      const lodState = this.pushViewportLodState(hotspot);
+      this.opts.onInspectHotspot?.(hotspot, lodState);
+      this.renderHotspotsTable();
+      this.redrawSliceCanvas();
+      this.opts.onNotify?.(
+        `Focused ${hotspot.classification} in 3D`,
+        joinInlineParts([`r = ${safeFixed(hotspot.radius_kpc, 1)} kpc`, `L${hotspot.depth} (dx = ${safeFixed(hotspot.voxel_size_kpc, 2)} kpc)`]),
+      );
+    }, { signal });
   }
 
   private syncToggleButtons(): void {
@@ -1097,7 +1156,7 @@ export class AdaptiveLodModal {
             node_id: focusHotspot.node_id,
             center_kpc: focusHotspot.center_kpc,
             half_size_kpc: focusHotspot.half_size_kpc,
-            label: `${focusHotspot.classification} (r = ${focusHotspot.radius_kpc.toFixed(1)} kpc)`,
+            label: `${focusHotspot.classification} (r = ${safeFixed(focusHotspot.radius_kpc, 1)} kpc)`,
           }
         : null,
     };
@@ -1118,7 +1177,8 @@ export class AdaptiveLodModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    if (this.destroyed) return;
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.openState = true;
     this.el.classList.add('open');
     uisfx.play('popover-open');
@@ -1169,10 +1229,10 @@ export class AdaptiveLodModal {
 
   private async fetchManifestAndBricks(): Promise<void> {
     if (this.destroyed) return;
-    this.manifestAbortController?.abort();
+    this.abortPendingRequests();
     const controller = new AbortController();
     this.manifestAbortController = controller;
-    const seq = ++this.requestSeq;
+    const seq = this.requestSeq;
     this.statusEl.textContent = 'Building SVO octree…';
 
     try {
@@ -1195,6 +1255,12 @@ export class AdaptiveLodModal {
       const parsed = (await res.json()) as SvoManifestResponse;
       if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
       this.manifest = parsed;
+      if (
+        this.selectedHotspotId !== null &&
+        (!Array.isArray(parsed.hotspots) || !parsed.hotspots.some((h) => h.node_id === this.selectedHotspotId))
+      ) {
+        this.selectedHotspotId = null;
+      }
       this.renderKpis();
       this.renderHotspotsTable();
       this.redrawAllCanvases();
@@ -1203,7 +1269,10 @@ export class AdaptiveLodModal {
       }
       await this.fetchBricksOnly(seq);
       if (!this.destroyed && !controller.signal.aborted && seq === this.requestSeq) {
-        this.statusEl.textContent = `${this.manifest.source_label} (${this.manifest.elapsed_ms.toFixed(1)} ms)`;
+        const elapsedText = Number.isFinite(this.manifest.elapsed_ms)
+          ? ` (${safeFixed(this.manifest.elapsed_ms, 1)} ms)`
+          : '';
+        this.statusEl.textContent = `${this.manifest.source_label}${elapsedText}`;
       }
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
@@ -1223,14 +1292,22 @@ export class AdaptiveLodModal {
     this.bricksAbortController = controller;
     const seq = expectedSeq ?? this.requestSeq;
     const st = store.get();
-    const hw = this.manifest?.domain_half_size_kpc ?? Math.max(80, st.activeObject.boxSize * 0.5);
+    const boxSize = Number.isFinite(st.activeObject.boxSize) ? st.activeObject.boxSize : 0;
+    const hwRaw = this.manifest?.domain_half_size_kpc ?? Math.max(80, boxSize * 0.5);
+    const hw = Number.isFinite(hwRaw) && hwRaw > 0 ? hwRaw : 80;
     const bKpc = st.ray.impactB * hw * 0.7;
     const azRad = (st.ray.azimuthDeg * Math.PI) / 180;
     const rayX = bKpc * Math.cos(azRad);
     const rayY = bKpc * Math.sin(azRad);
 
-    const hotspot = this.manifest?.hotspots.find((h) => h.is_off_center) ?? this.manifest?.hotspots[0];
-    const camPos: [number, number, number] = hotspot
+    const hotspots = Array.isArray(this.manifest?.hotspots) ? this.manifest.hotspots : [];
+    const hotspot = hotspots.find((h) => h.is_off_center) ?? hotspots[0];
+    const hasCenter =
+      hotspot &&
+      Array.isArray(hotspot.center_kpc) &&
+      Number.isFinite(hotspot.center_kpc[0]) &&
+      Number.isFinite(hotspot.center_kpc[1]);
+    const camPos: [number, number, number] = hasCenter
       ? [hotspot.center_kpc[0] * 0.65, hotspot.center_kpc[1] * 0.65, hw * 1.35]
       : [hw * 0.25, hw * 0.15, hw * 1.35];
 
@@ -1280,7 +1357,7 @@ export class AdaptiveLodModal {
     if (!m) return;
     const base = m.origin_pinned_baseline;
     const gainText = base
-      ? `${base.off_center_resolution_gain.toFixed(1)}x`
+      ? `${safeFixed(base.off_center_resolution_gain, 1)}x`
       : '1.0x';
     const gainSub = base && base.off_center_hotspot_radius_kpc > 0
       ? `At r = ${safeFixed(base.off_center_hotspot_radius_kpc, 0)} kpc (${safeFixed(base.adaptive_hotspot_dx_kpc, 2)} vs ${safeFixed(base.origin_pinned_hotspot_dx_kpc, 2)} kpc)`
@@ -1313,28 +1390,30 @@ export class AdaptiveLodModal {
   private renderStreamStrip(): void {
     const p = this.bricksPlan;
     if (!p) return;
-    const sightlineCount = p.bricks.filter((b) => b.intersects_sightline).length;
+    const bricks = Array.isArray(p.bricks) ? p.bricks : [];
+    const sightlineCount = bricks.filter((b) => b.intersects_sightline).length;
     this.streamMetricsEl.innerHTML = `
-      <span>Frustum Culled: <strong>${p.frustum_cull_pct.toFixed(1)}%</strong> (${p.frustum_culled_bricks}/${p.total_non_empty_bricks})</span>
+      <span>Frustum Culled: <strong>${safeFixed(p.frustum_cull_pct, 1)}%</strong> (${p.frustum_culled_bricks}/${p.total_non_empty_bricks})</span>
       <span class="svo-sep" aria-hidden="true"></span>
       <span>Progressive Queue: <strong>${p.progressive_coarse_count}</strong> coarse + <strong>${p.fine_leaf_count}</strong> fine</span>
       <span class="svo-sep" aria-hidden="true"></span>
       <span>Sightline-Boosted: <strong>${sightlineCount}</strong></span>
       <span class="svo-sep" aria-hidden="true"></span>
-      <span>Resident VRAM: <strong>${p.resident_vram_mb.toFixed(2)} / ${p.vram_budget_mb.toFixed(0)} MB</strong> (Evictions: ${p.evicted_count})</span>
+      <span>Resident VRAM: <strong>${safeFixed(p.resident_vram_mb, 2)} / ${safeFixed(p.vram_budget_mb, 0)} MB</strong> (Evictions: ${p.evicted_count})</span>
       <span class="svo-sep" aria-hidden="true"></span>
-      <span>${formatMathHtml(`Beer-Lambert $\\Delta s_{\\rm ref}$`)}: <strong>${p.beer_lambert_step_ref_kpc.toFixed(2)} kpc</strong></span>
+      <span>${formatMathHtml(`Beer-Lambert $\\Delta s_{\\rm ref}$`)}: <strong>${safeFixed(p.beer_lambert_step_ref_kpc, 2)} kpc</strong></span>
     `;
   }
 
   private renderHotspotsTable(): void {
     const m = this.manifest;
-    if (!m || m.hotspots.length === 0) {
+    const hotspots = Array.isArray(m?.hotspots) ? m.hotspots : [];
+    if (!m || hotspots.length === 0) {
       this.hotspotTbodyEl.innerHTML = `<tr><td colspan="8" style="text-align:center;opacity:0.7;">No refined hotspots detected at current threshold. Lower Gradient Threshold to capture subtle filaments.</td></tr>`;
       return;
     }
 
-    this.hotspotTbodyEl.innerHTML = m.hotspots
+    this.hotspotTbodyEl.innerHTML = hotspots
       .map((h, idx) => {
         const tagClass = h.is_off_center ? 'svo-pill-tag off-center' : 'svo-pill-tag';
         const isSel = this.selectedHotspotId === h.node_id;
@@ -1342,11 +1421,11 @@ export class AdaptiveLodModal {
           <tr>
             <td class="mono">${idx + 1}</td>
             <td><span class="${tagClass}">${escapeHtml(h.classification)}</span></td>
-            <td class="mono">${h.radius_kpc.toFixed(1)}</td>
+            <td class="mono">${safeFixed(h.radius_kpc, 1)}</td>
             <td class="mono">L${h.depth}</td>
-            <td class="mono">${h.voxel_size_kpc.toFixed(2)}</td>
-            <td class="mono">${h.peak_val.toFixed(2)}</td>
-            <td class="mono">${h.gradient_score.toFixed(2)}</td>
+            <td class="mono">${safeFixed(h.voxel_size_kpc, 2)}</td>
+            <td class="mono">${safeFixed(h.peak_val, 2)}</td>
+            <td class="mono">${safeFixed(h.gradient_score, 2)}</td>
             <td>
               <button type="button" class="svo-btn ${isSel ? 'active' : ''}" data-inspect-hotspot="${h.node_id}" style="height:24px;padding:0 9px;font-size:11px;">
                 Inspect in 3D
@@ -1356,26 +1435,6 @@ export class AdaptiveLodModal {
         `;
       })
       .join('');
-
-    this.hotspotTbodyEl.querySelectorAll<HTMLButtonElement>('[data-inspect-hotspot]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const nodeId = Number(btn.dataset.inspectHotspot);
-        const hotspot = this.manifest?.hotspots.find((h) => h.node_id === nodeId);
-        if (!hotspot) return;
-        this.selectedHotspotId = hotspot.node_id;
-        this.wireframe3dEnabled = true;
-        this.syncToggleButtons();
-        uisfx.play('select');
-        const lodState = this.pushViewportLodState(hotspot);
-        this.opts.onInspectHotspot?.(hotspot, lodState);
-        this.renderHotspotsTable();
-        this.redrawSliceCanvas();
-        this.opts.onNotify?.(
-          `Focused ${hotspot.classification} in 3D`,
-          joinInlineParts([`r = ${hotspot.radius_kpc.toFixed(1)} kpc`, `L${hotspot.depth} (dx = ${hotspot.voxel_size_kpc.toFixed(2)} kpc)`]),
-        );
-      });
-    });
   }
 
   private redrawAllCanvases(): void {
@@ -1402,7 +1461,14 @@ export class AdaptiveLodModal {
     }
 
     const slice = m.midplane_slice;
-    const res = slice.resolution;
+    const res = slice && Number.isFinite(slice.resolution) ? Math.floor(slice.resolution) : 0;
+    if (!slice || res <= 0 || !Array.isArray(slice.values) || slice.values.length < res * res) {
+      ctx.fillStyle = pal.muted;
+      ctx.font = `12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('Midplane slice unavailable', w * 0.5, h * 0.5);
+      return;
+    }
     const padL = 44;
     const padR = 54;
     const padT = 22;
@@ -1415,18 +1481,21 @@ export class AdaptiveLodModal {
     const off = document.createElement('canvas');
     off.width = res;
     off.height = res;
-    const octx = off.getContext('2d')!;
+    const octx = off.getContext('2d');
+    if (!octx) return;
     const img = octx.createImageData(res, res);
     const cvd = store.get().colorblindSafe;
-    const span = Math.max(1e-4, slice.max_val - slice.min_val);
+    const minVal = Number.isFinite(slice.min_val) ? slice.min_val : 0;
+    const maxVal = Number.isFinite(slice.max_val) ? slice.max_val : minVal + 1;
+    const span = Math.max(1e-4, maxVal - minVal);
 
     for (let row = 0; row < res; row++) {
       // Flip Y so +Y is upward
       const srcRow = res - 1 - row;
       for (let col = 0; col < res; col++) {
         const val = slice.values[srcRow * res + col];
-        const t = (val - slice.min_val) / span;
-        const [r, g, b] = val < slice.min_val - 0.1
+        const t = (val - minVal) / span;
+        const [r, g, b] = !Number.isFinite(val) || val < minVal - 0.1
           ? (pal.isLight ? [232, 236, 244] : [9, 13, 22])
           : sampleThermalRgb(t, cvd);
         const idx = (row * res + col) * 4;
@@ -1442,6 +1511,7 @@ export class AdaptiveLodModal {
 
     // 2. Overlay Octree Leaf Brick Wireframes (or Split Compare: Left = Simulation-Driven, Right = Origin-Pinned)
     const drawBoxes = (boxes: SliceBrickBox[], clipX0: number, clipW: number) => {
+      if (!Array.isArray(boxes)) return;
       ctx.save();
       ctx.beginPath();
       ctx.rect(clipX0, py0, clipW, plotSide);
@@ -1460,7 +1530,7 @@ export class AdaptiveLodModal {
           ctx.strokeRect(x, y, bw, bh);
           ctx.setLineDash([]);
         } else {
-          const dColor = pal.depthColors[Math.min(bx.depth, pal.depthColors.length - 1)];
+          const dColor = pal.depthColors[Math.max(0, Math.min(bx.depth, pal.depthColors.length - 1))];
           ctx.strokeStyle = dColor;
           ctx.lineWidth = bx.is_hotspot ? 1.8 : bx.depth >= 3 ? 1.15 : 0.85;
           ctx.globalAlpha = bx.is_hotspot ? 0.96 : 0.72;
@@ -1497,26 +1567,31 @@ export class AdaptiveLodModal {
     }
 
     // 3. Draw hotspot reticles
-    const hw = m.domain_half_size_kpc;
-    const c = m.domain_center_kpc;
-    for (let i = 0; i < Math.min(5, m.hotspots.length); i++) {
-      const hs = m.hotspots[i];
-      const u = ((hs.center_kpc[0] - c[0]) + hw) / (2 * hw);
-      const v = ((hs.center_kpc[1] - c[1]) + hw) / (2 * hw);
-      const hx = px0 + u * plotSide;
-      const hy = py0 + (1 - v) * plotSide;
-      const isSelected = this.selectedHotspotId === hs.node_id;
+    const hw = Number.isFinite(m.domain_half_size_kpc) && m.domain_half_size_kpc > 0 ? m.domain_half_size_kpc : 0;
+    const c = Array.isArray(m.domain_center_kpc) && m.domain_center_kpc.length === 3 ? m.domain_center_kpc : [0, 0, 0];
+    const hotspots = Array.isArray(m.hotspots) ? m.hotspots : [];
+    if (hw > 0) {
+      for (let i = 0; i < Math.min(5, hotspots.length); i++) {
+        const hs = hotspots[i];
+        if (!Array.isArray(hs.center_kpc) || hs.center_kpc.length < 2) continue;
+        const u = ((hs.center_kpc[0] - c[0]) + hw) / (2 * hw);
+        const v = ((hs.center_kpc[1] - c[1]) + hw) / (2 * hw);
+        if (!Number.isFinite(u) || !Number.isFinite(v)) continue;
+        const hx = px0 + u * plotSide;
+        const hy = py0 + (1 - v) * plotSide;
+        const isSelected = this.selectedHotspotId === hs.node_id;
 
-      ctx.strokeStyle = isSelected ? '#ffffff' : hs.is_off_center ? '#fb7185' : '#fbbf24';
-      ctx.lineWidth = isSelected ? 2.2 : 1.4;
-      ctx.beginPath();
-      ctx.arc(hx, hy, isSelected ? 8 : 5.5, 0, Math.PI * 2);
-      ctx.stroke();
+        ctx.strokeStyle = isSelected ? '#ffffff' : hs.is_off_center ? '#fb7185' : '#fbbf24';
+        ctx.lineWidth = isSelected ? 2.2 : 1.4;
+        ctx.beginPath();
+        ctx.arc(hx, hy, isSelected ? 8 : 5.5, 0, Math.PI * 2);
+        ctx.stroke();
 
-      ctx.font = `700 10px ${UI_MONO}`;
-      ctx.fillStyle = isSelected ? '#ffffff' : hs.is_off_center ? '#fda4af' : '#fde68a';
-      ctx.textAlign = 'left';
-      ctx.fillText(`H${i + 1}`, hx + 7, hy - 5);
+        ctx.font = `700 10px ${UI_MONO}`;
+        ctx.fillStyle = isSelected ? '#ffffff' : hs.is_off_center ? '#fda4af' : '#fde68a';
+        ctx.textAlign = 'left';
+        ctx.fillText(`H${i + 1}`, hx + 7, hy - 5);
+      }
     }
 
     // 4. Border, axes, and colorbar
@@ -1527,9 +1602,9 @@ export class AdaptiveLodModal {
     ctx.fillStyle = pal.muted;
     ctx.font = `10.5px ${UI_MONO}`;
     ctx.textAlign = 'center';
-    ctx.fillText(`-${hw.toFixed(0)}`, px0, py0 + plotSide + 14);
+    ctx.fillText(`-${safeFixed(hw, 0)}`, px0, py0 + plotSide + 14);
     ctx.fillText('0', px0 + plotSide * 0.5, py0 + plotSide + 14);
-    ctx.fillText(`+${hw.toFixed(0)}`, px0 + plotSide, py0 + plotSide + 14);
+    ctx.fillText(`+${safeFixed(hw, 0)}`, px0 + plotSide, py0 + plotSide + 14);
     drawMathText(ctx, 'x [kpc]', px0 + plotSide * 0.5, py0 + plotSide + 28, {
       color: pal.text,
       size: 11,
@@ -1556,8 +1631,8 @@ export class AdaptiveLodModal {
     ctx.fillStyle = pal.muted;
     ctx.font = `10px ${UI_MONO}`;
     ctx.textAlign = 'left';
-    ctx.fillText(slice.max_val.toFixed(1), cbX + cbW + 4, py0 + 8);
-    ctx.fillText(slice.min_val.toFixed(1), cbX + cbW + 4, py0 + plotSide);
+    ctx.fillText(safeFixed(maxVal, 1), cbX + cbW + 4, py0 + 8);
+    ctx.fillText(safeFixed(minVal, 1), cbX + cbW + 4, py0 + plotSide);
 
     // Depth legend at top
     ctx.font = `600 10px ${UI_MONO}`;
@@ -1604,10 +1679,11 @@ export class AdaptiveLodModal {
     ctx.strokeStyle = pal.grid;
     ctx.strokeRect(padL, topY0, plotW, topH);
 
-    const levels = m.level_histogram;
+    const levels = Array.isArray(m.level_histogram) ? m.level_histogram : [];
+    const safeCount = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
     const maxCount = Math.max(
       1,
-      ...levels.map((l) => l.non_empty_leaves + l.empty_leaves),
+      ...levels.map((l) => safeCount(l.non_empty_leaves) + safeCount(l.empty_leaves)),
     );
 
     // Gridlines
@@ -1631,14 +1707,16 @@ export class AdaptiveLodModal {
     levels.forEach((lvl, i) => {
       const cx = padL + (i + 0.5) * slotW;
       const x = cx - barW * 0.5;
-      const activeH = (lvl.non_empty_leaves / maxCount) * (topH - 8);
-      const emptyH = (lvl.empty_leaves / maxCount) * (topH - 8);
+      const activeCount = safeCount(lvl.non_empty_leaves);
+      const emptyCount = safeCount(lvl.empty_leaves);
+      const activeH = (activeCount / maxCount) * (topH - 8);
+      const emptyH = (emptyCount / maxCount) * (topH - 8);
 
       const activeY = topY0 + topH - activeH;
       const emptyY = activeY - emptyH;
 
       // Active bricks bar
-      ctx.fillStyle = pal.depthColors[Math.min(lvl.depth, pal.depthColors.length - 1)];
+      ctx.fillStyle = pal.depthColors[Math.max(0, Math.min(lvl.depth, pal.depthColors.length - 1))];
       ctx.fillRect(x, activeY, barW, activeH);
 
       // Empty skipped bricks stacked on top
@@ -1651,12 +1729,12 @@ export class AdaptiveLodModal {
       }
 
       // Count label
-      const tot = lvl.non_empty_leaves + lvl.empty_leaves;
+      const tot = activeCount + emptyCount;
       if (tot > 0) {
         ctx.fillStyle = pal.text;
         ctx.font = `600 10px ${UI_MONO}`;
         ctx.textAlign = 'center';
-        ctx.fillText(`${lvl.non_empty_leaves}`, cx, Math.max(topY0 + 10, emptyY - 3));
+        ctx.fillText(`${activeCount}`, cx, Math.max(topY0 + 10, emptyY - 3));
       }
 
       // Level + voxel size label
@@ -1666,7 +1744,7 @@ export class AdaptiveLodModal {
       ctx.fillText(`L${lvl.depth}`, cx, topY0 + topH + 13);
       ctx.fillStyle = pal.muted;
       ctx.font = `9.5px ${UI_MONO}`;
-      ctx.fillText(`${lvl.voxel_size_kpc.toFixed(1)} kpc`, cx, topY0 + topH + 24);
+      ctx.fillText(`${safeFixed(lvl.voxel_size_kpc, 1)} kpc`, cx, topY0 + topH + 24);
     });
 
     ctx.fillStyle = pal.text;
@@ -1683,15 +1761,20 @@ export class AdaptiveLodModal {
     ctx.textAlign = 'left';
     ctx.fillText('GPU VRAM Footprint Comparison (Log Scale, MB)', padL, botY0 - 6);
 
+    const svoMb = Number.isFinite(m.total_bricks_vram_mb) ? Math.max(0.1, m.total_bricks_vram_mb) : 0.1;
+    const budgetMb = Math.max(1, clampVramBudgetMb(this.vramBudgetMb));
+    const u512 = Number.isFinite(m.uniform_512_vram_mb) && m.uniform_512_vram_mb > 0 ? m.uniform_512_vram_mb : 0.1;
+    const u1024 = Number.isFinite(m.uniform_1024_vram_mb) && m.uniform_1024_vram_mb > 0 ? m.uniform_1024_vram_mb : 0.1;
+
     const bars: Array<{ label: string; mb: number; color: string }> = [
-      { label: 'SVO Atlas', mb: Math.max(0.1, m.total_bricks_vram_mb), color: pal.emerald },
-      { label: 'VRAM Cap', mb: Math.max(1, this.vramBudgetMb), color: pal.gold },
-      { label: 'Uniform 512³', mb: m.uniform_512_vram_mb, color: pal.blue },
-      { label: 'Uniform 1024³', mb: m.uniform_1024_vram_mb, color: pal.coral },
+      { label: 'SVO Atlas', mb: svoMb, color: pal.emerald },
+      { label: 'VRAM Cap', mb: budgetMb, color: pal.gold },
+      { label: 'Uniform 512³', mb: u512, color: pal.blue },
+      { label: 'Uniform 1024³', mb: u1024, color: pal.coral },
     ];
 
     const logMin = -1; // 0.1 MB
-    const logMax = Math.log10(Math.max(4096, m.uniform_1024_vram_mb * 1.4));
+    const logMax = Math.log10(Math.max(4096, u1024 * 1.4));
     const rowH = botH / bars.length;
     const labelW = 92;
     const barAreaW = Math.max(80, w - padL - labelW - 64);
@@ -1715,11 +1798,11 @@ export class AdaptiveLodModal {
       ctx.fillStyle = pal.text;
       ctx.font = `600 10.5px ${UI_MONO}`;
       ctx.textAlign = 'left';
-      const mbLabel = b.mb >= 1000 ? `${(b.mb / 1024).toFixed(1)} GB` : `${b.mb.toFixed(1)} MB`;
+      const mbLabel = b.mb >= 1000 ? `${safeFixed(b.mb / 1024, 1)} GB` : `${safeFixed(b.mb, 1)} MB`;
       ctx.fillText(mbLabel, padL + labelW + barAreaW * frac + 6, y + bh * 0.72);
     });
 
-    this.histMetaEl.textContent = `${m.memory_savings_factor.toFixed(1)}x savings vs uniform ${m.effective_uniform_dim}³`;
+    this.histMetaEl.textContent = `${safeFixed(m.memory_savings_factor, 1)}x savings vs uniform ${m.effective_uniform_dim}³`;
   }
 
   dispose(): void {
@@ -1727,12 +1810,15 @@ export class AdaptiveLodModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     this.close({ silent: true });
     this.abortPendingRequests();
+    this.listenerAbort.abort();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubStore?.();
+    this.unsubStore = null;
     this.el.remove();
   }
 }
