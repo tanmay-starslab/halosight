@@ -1,9 +1,9 @@
 import '../styles/shortcuts-modal.css';
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { ModalFocusTrap, isElementFocusable, resolveModalOpenerElement } from '../lib/modalFocusTrap';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
-import { formatShortcutLabel } from '../lib/shortcutKeys';
+import { formatShortcutLabel, isPtyShellTarget } from '../lib/shortcutKeys';
 import { isShortcutLabelResearchOnly } from '../lib/controlRules';
 
 import { escapeHtml } from '../utils/mathFormat';
@@ -49,6 +49,218 @@ export function shortcutExplorerNote(group: ShortcutGroup, item: ShortcutItem): 
   // Keys scoped to the focused 3D iframe (camera arrows/+/-) act inside the 3D view, not via handleGlobalShortcut.
   if (shortcutScope(group, item) === IN_3D_VIEW_SCOPE) return '';
   return item.keys.some((k) => isShortcutLabelResearchOnly(k)) ? RESEARCH_ONLY_SHORTCUT_NOTE : '';
+}
+
+export interface NormalizeShortcutOptions {
+  /** When set, collapses that platform's primary modifier (`⌘`/`meta` on macOS, `ctrl` elsewhere) to `mod`. */
+  mac?: boolean;
+}
+
+export interface ShortcutConflictEntry {
+  groupId: ShortcutGroup['id'];
+  description: string;
+  rawKey: string;
+}
+
+export interface ShortcutConflict {
+  chord: string;
+  scope: string;
+  entries: readonly ShortcutConflictEntry[];
+}
+
+type CanonicalModifier = 'mod' | 'ctrl' | 'meta' | 'alt' | 'shift';
+
+const MODIFIER_ORDER: readonly CanonicalModifier[] = ['mod', 'ctrl', 'meta', 'alt', 'shift'];
+
+const MODIFIER_GLYPHS: Readonly<Record<string, CanonicalModifier>> = {
+  '⌘': 'meta',
+  '⌃': 'ctrl',
+  '⌥': 'alt',
+  '⇧': 'shift',
+};
+
+const MODIFIER_ALIASES: Readonly<Record<string, CanonicalModifier>> = {
+  mod: 'mod',
+  primary: 'mod',
+  cmdorctrl: 'mod',
+  commandorcontrol: 'mod',
+  ctrl: 'ctrl',
+  control: 'ctrl',
+  ctl: 'ctrl',
+  meta: 'meta',
+  cmd: 'meta',
+  command: 'meta',
+  super: 'meta',
+  alt: 'alt',
+  opt: 'alt',
+  option: 'alt',
+  shift: 'shift',
+};
+
+const KEY_ALIASES: Readonly<Record<string, string>> = {
+  '←': 'arrowleft',
+  left: 'arrowleft',
+  arrowleft: 'arrowleft',
+  '→': 'arrowright',
+  right: 'arrowright',
+  arrowright: 'arrowright',
+  '↑': 'arrowup',
+  up: 'arrowup',
+  arrowup: 'arrowup',
+  '↓': 'arrowdown',
+  down: 'arrowdown',
+  arrowdown: 'arrowdown',
+  esc: 'escape',
+  escape: 'escape',
+  '⎋': 'escape',
+  space: 'space',
+  spacebar: 'space',
+  enter: 'enter',
+  return: 'enter',
+  '↩': 'enter',
+  '⏎': 'enter',
+  tab: 'tab',
+  '⇥': 'tab',
+  backspace: 'backspace',
+  '⌫': 'backspace',
+  delete: 'delete',
+  del: 'delete',
+  '⌦': 'delete',
+  '−': '-',
+  minus: '-',
+  plus: '+',
+  backquote: '`',
+  grave: '`',
+  backslash: '\\',
+  comma: ',',
+  bracketleft: '[',
+  bracketright: ']',
+};
+
+const NON_KEYBOARD_LABEL_RE = /\b(?:Click|Drag|Scroll|Toolbar)\b/i;
+
+function canonicalizeModifier(mod: CanonicalModifier, mac: boolean | undefined): CanonicalModifier {
+  if (mac === true && mod === 'meta') return 'mod';
+  if (mac === false && mod === 'ctrl') return 'mod';
+  return mod;
+}
+
+/**
+ * Normalize a shortcut chord into a case- and order-invariant canonical form
+ * across macOS glyphs (`⌘`, `⌥`, `⌃`, `⇧`, `⌫`, `⎋`) and Linux/Windows names.
+ */
+export function normalizeShortcutChord(
+  raw: string,
+  opts: NormalizeShortcutOptions = {},
+): string {
+  if (typeof raw !== 'string') return '';
+  if (raw === ' ') return 'space';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed === '+') return '+';
+
+  let body = trimmed;
+  let forcedPlusKey = false;
+  if (/(?:\+|\s|[⌘⌃⌥⇧])\+$/.test(trimmed)) {
+    forcedPlusKey = true;
+    body = trimmed.slice(0, -1).trimEnd();
+  }
+
+  const rawParts = body
+    .split('+')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+
+  const mods = new Set<CanonicalModifier>();
+  const extraParts: string[] = [];
+  let keyToken = forcedPlusKey ? '+' : '';
+
+  for (let i = 0; i < rawParts.length; i += 1) {
+    let seg = rawParts[i];
+    const isLastKey = !forcedPlusKey && i === rawParts.length - 1;
+
+    while (seg.length > 0) {
+      const first = seg[0];
+      const glyphMod = MODIFIER_GLYPHS[first];
+      if (!glyphMod) break;
+      if (isLastKey && seg.length === 1) break;
+      mods.add(canonicalizeModifier(glyphMod, opts.mac));
+      seg = seg.slice(1).trimStart();
+    }
+
+    if (!seg) continue;
+
+    const lower = seg.toLowerCase();
+    const aliasMod = MODIFIER_ALIASES[lower];
+    if (aliasMod && (!isLastKey || forcedPlusKey)) {
+      mods.add(canonicalizeModifier(aliasMod, opts.mac));
+      continue;
+    }
+
+    if (isLastKey) {
+      keyToken = KEY_ALIASES[seg] ?? KEY_ALIASES[lower] ?? lower;
+    } else if (aliasMod) {
+      mods.add(canonicalizeModifier(aliasMod, opts.mac));
+    } else {
+      extraParts.push(KEY_ALIASES[seg] ?? KEY_ALIASES[lower] ?? lower);
+    }
+  }
+
+  const orderedMods = MODIFIER_ORDER.filter((m) => mods.has(m));
+  const out = [...orderedMods, ...extraParts];
+  if (keyToken) out.push(keyToken);
+  return out.join('+');
+}
+
+function expandNormalizedChord(normalized: string): string[] {
+  const m = /^(.*?)(\d)\.\.(\d)$/.exec(normalized);
+  if (!m) return [normalized];
+  const [, prefix, startChar, endChar] = m;
+  const start = Number(startChar);
+  const end = Number(endChar);
+  if (start > end) return [normalized];
+  const expanded: string[] = [];
+  for (let d = start; d <= end; d += 1) {
+    expanded.push(`${prefix}${d}`);
+  }
+  return expanded;
+}
+
+/**
+ * Detect keyboard shortcuts whose normalized chord collides within the same scope.
+ * Pointer/toolbar labels (`Click`, `Drag`, `Scroll`, `Toolbar`) are ignored.
+ */
+export function findShortcutConflicts(
+  groups: readonly ShortcutGroup[],
+  opts: NormalizeShortcutOptions = {},
+): ShortcutConflict[] {
+  const buckets = new Map<string, { chord: string; scope: string; entries: ShortcutConflictEntry[] }>();
+
+  for (const group of groups) {
+    for (const item of group.items) {
+      const scope = shortcutScope(group, item);
+      for (const rawKey of item.keys) {
+        if (NON_KEYBOARD_LABEL_RE.test(rawKey)) continue;
+        const normalized = normalizeShortcutChord(rawKey, opts);
+        if (!normalized) continue;
+        for (const chord of expandNormalizedChord(normalized)) {
+          const bucketKey = `${scope}\0${chord}`;
+          let bucket = buckets.get(bucketKey);
+          if (!bucket) {
+            bucket = { chord, scope, entries: [] };
+            buckets.set(bucketKey, bucket);
+          }
+          bucket.entries.push({
+            groupId: group.id,
+            description: item.description,
+            rawKey,
+          });
+        }
+      }
+    }
+  }
+
+  return Array.from(buckets.values()).filter((bucket) => bucket.entries.length > 1);
 }
 
 export interface ShortcutsModalOptions {
@@ -357,8 +569,14 @@ export class ShortcutsModal {
   private cardEl!: HTMLElement;
   private closeBtnEl!: HTMLButtonElement;
   private openState = false;
+  private disposed = false;
   private previousFocus: HTMLElement | null = null;
+  private previousActiveRaw: HTMLElement | null = null;
+  private openRafId: number | null = null;
+  private restoreRafId: number | null = null;
   private readonly onKeyDownBound: (e: KeyboardEvent) => void;
+  private readonly onBackdropClickBound: (e: MouseEvent) => void;
+  private readonly onCloseClickBound: () => void;
 
   constructor(opts: ShortcutsModalOptions = {}) {
     this.opts = opts;
@@ -371,6 +589,14 @@ export class ShortcutsModal {
     this.el.setAttribute('aria-hidden', 'true');
 
     this.onKeyDownBound = (e) => this.handleKeyDown(e);
+    this.onBackdropClickBound = (e) => {
+      if (!e.defaultPrevented && e.target === this.el) {
+        this.close();
+      }
+    };
+    this.onCloseClickBound = () => {
+      this.close();
+    };
 
     this.render();
     this.bindEvents();
@@ -379,7 +605,7 @@ export class ShortcutsModal {
   private render(): void {
     const groupsHtml = SHORTCUT_GROUPS.map(
       (group) => `
-        <section class="shortcuts-group" data-shortcuts-group="${group.id}" aria-label="${escapeHtml(group.title)}">
+        <section class="shortcuts-group" data-shortcuts-group="${escapeHtml(group.id)}" aria-label="${escapeHtml(group.title)}">
           <h3 class="shortcuts-group-title">${escapeHtml(group.title)}${
             group.scope ? ` <span class="shortcuts-scope">${escapeHtml(group.scope)}</span>` : ''
           }</h3>
@@ -447,15 +673,17 @@ export class ShortcutsModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
+    this.el.addEventListener('click', this.onBackdropClickBound);
+    this.closeBtnEl.addEventListener('click', this.onCloseClickBound);
+  }
 
-    this.closeBtnEl.addEventListener('click', () => {
-      this.close();
-    });
+  private cancelPendingFocusRafs(): void {
+    if (typeof cancelAnimationFrame === 'function') {
+      if (this.openRafId !== null) cancelAnimationFrame(this.openRafId);
+      if (this.restoreRafId !== null) cancelAnimationFrame(this.restoreRafId);
+    }
+    this.openRafId = null;
+    this.restoreRafId = null;
   }
 
   private focusTrap: ModalFocusTrap | null = null;
@@ -465,14 +693,22 @@ export class ShortcutsModal {
   }
 
   open(): void {
-    if (this.openState) return;
+    if (this.openState || this.disposed) return;
+
+    this.cancelPendingFocusRafs();
 
     if (!this.el.isConnected && typeof document !== 'undefined' && document.body) {
       document.body.appendChild(this.el);
     }
 
-    this.previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    this.previousActiveRaw = active && !this.el.contains(active) ? active : null;
+    this.previousFocus = this.previousActiveRaw
+      ? resolveModalOpenerElement(this.previousActiveRaw)
+      : null;
 
     this.openState = true;
     this.el.classList.add('open');
@@ -482,14 +718,32 @@ export class ShortcutsModal {
     uisfx.play('popover-open');
     document.addEventListener('keydown', this.onKeyDownBound, true);
 
-    requestAnimationFrame(() => {
-      if (!this.openState) return;
-      (this.closeBtnEl ?? this.cardEl).focus({ preventScroll: true });
-    });
+    const focusInitial = (): void => {
+      if (this.disposed || !this.openState) return;
+      try {
+        (this.closeBtnEl ?? this.cardEl).focus({ preventScroll: true });
+      } catch {
+        // Ignore in headless/mock DOM
+      }
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      let ranSync = false;
+      const rafId = requestAnimationFrame(() => {
+        ranSync = true;
+        this.openRafId = null;
+        focusInitial();
+      });
+      if (!ranSync) {
+        this.openRafId = rafId;
+      }
+    } else {
+      focusInitial();
+    }
   }
 
   close(opts: { silent?: boolean } = {}): void {
     if (!this.openState) return;
+    this.cancelPendingFocusRafs();
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('open');
@@ -501,19 +755,52 @@ export class ShortcutsModal {
     }
 
     const target = this.previousFocus;
+    const rawOpener = this.previousActiveRaw;
     this.previousFocus = null;
-    if (target && target.isConnected) {
-      requestAnimationFrame(() => {
-        if (!this.openState && target.isConnected) {
-          target.focus({ preventScroll: true });
+    this.previousActiveRaw = null;
+    if (!this.disposed && target && target.isConnected) {
+      const restore = (): void => {
+        if (this.disposed || this.openState) return;
+        if (!target.isConnected || !isElementFocusable(target)) return;
+        if (hasOpenModalOverlay(this.el)) return;
+        if (typeof document !== 'undefined') {
+          const active = document.activeElement;
+          if (
+            active &&
+            active !== document.body &&
+            active !== document.documentElement &&
+            active !== rawOpener &&
+            !this.el.contains(active)
+          ) {
+            return;
+          }
         }
-      });
+        try {
+          target.focus({ preventScroll: true });
+        } catch {
+          // Ignore in headless/mock DOM
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        let ranSync = false;
+        const rafId = requestAnimationFrame(() => {
+          ranSync = true;
+          this.restoreRafId = null;
+          restore();
+        });
+        if (!ranSync) {
+          this.restoreRafId = rafId;
+        }
+      } else {
+        restore();
+      }
     }
 
     this.opts.onClose?.();
   }
 
   toggle(): void {
+    if (this.disposed) return;
     if (this.openState) {
       this.close();
     } else {
@@ -522,15 +809,37 @@ export class ShortcutsModal {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.cancelPendingFocusRafs();
+    this.openState = false;
+    this.previousFocus = null;
+    this.previousActiveRaw = null;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     this.focusTrap?.destroy();
+    this.focusTrap = null;
     document.removeEventListener('keydown', this.onKeyDownBound, true);
+    this.el.removeEventListener('click', this.onBackdropClickBound);
+    this.closeBtnEl.removeEventListener('click', this.onCloseClickBound);
     this.el.remove();
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
-    if (!this.openState) return;
+    if (!this.openState || this.disposed) return;
+    if (this.el.getAttribute('aria-hidden') === 'true') return;
 
-    if (e.key === 'Escape' && !e.defaultPrevented) {
+    if (
+      e.key === 'Escape' &&
+      !e.defaultPrevented &&
+      !e.isComposing &&
+      e.keyCode !== 229 &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !isPtyShellTarget(e.target) &&
+      !hasOpenModalOverlay(this.el)
+    ) {
       consumeEscapeEvent(e);
       this.close();
       return;

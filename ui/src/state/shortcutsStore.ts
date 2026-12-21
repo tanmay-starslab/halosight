@@ -3,13 +3,11 @@ import type { LabHubEntry } from '../data/labsHubCatalog';
 
 export const SHORTCUTS_STORAGE_KEY = 'cgs_sidebar_shortcuts_v1';
 
-export const DEFAULT_SHORTCUT_IDS: readonly string[] = [
-  'voigt-lab',
-  'ion-zoom',
-  'blind-finder',
-  'multisim-compare',
-  'remote-compute',
-] as const;
+const MAX_SHORTCUTS_STORAGE_BYTES = 64 * 1024;
+
+export const DEFAULT_SHORTCUT_IDS: readonly string[] = Object.freeze(
+  DEFAULT_SHORTCUT_ENTRIES.map((entry) => entry.id),
+);
 
 export interface ShortcutsStorageLike {
   getItem(key: string): string | null;
@@ -20,28 +18,39 @@ const CATALOG_BY_ID = new Map<string, LabHubEntry>(
   DEFAULT_SHORTCUT_ENTRIES.map((entry) => [entry.id, entry]),
 );
 
+function normalizeLabId(id: unknown): string {
+  return typeof id === 'string' ? id.trim() : '';
+}
+
 function isKnownLabId(id: string): boolean {
-  return LABS_HUB_ID_SET.has(id) || CATALOG_BY_ID.has(id);
+  return id.length > 0 && (LABS_HUB_ID_SET.has(id) || CATALOG_BY_ID.has(id));
 }
 
 /**
  * Hydrate full `LabHubEntry` metadata once the lazy `labsHubCatalog` chunk loads.
  */
 export function registerLabsHubCatalog(entries: readonly LabHubEntry[]): void {
+  if (!Array.isArray(entries)) return;
   for (const entry of entries) {
-    CATALOG_BY_ID.set(entry.id, entry);
+    if (!entry || typeof entry !== 'object') continue;
+    const id = normalizeLabId(entry.id);
+    if (!id) continue;
+    CATALOG_BY_ID.set(id, entry);
   }
 }
 
 export function hasUnresolvedShortcutIds(ids: readonly string[]): boolean {
+  if (!Array.isArray(ids)) return false;
   for (const id of ids) {
-    if (!CATALOG_BY_ID.has(id)) return true;
+    const normalized = normalizeLabId(id);
+    if (normalized && !CATALOG_BY_ID.has(normalized)) return true;
   }
   return false;
 }
 
 export function getLabCatalogEntry(id: string): LabHubEntry | undefined {
-  return CATALOG_BY_ID.get(id);
+  const normalized = normalizeLabId(id);
+  return normalized ? CATALOG_BY_ID.get(normalized) : undefined;
 }
 
 /**
@@ -52,8 +61,7 @@ export function sanitizeShortcutIds(raw: unknown): string[] {
   const seen = new Set<string>();
   const valid: string[] = [];
   for (const item of raw) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
+    const trimmed = normalizeLabId(item);
     if (!trimmed || seen.has(trimmed)) continue;
     if (!isKnownLabId(trimmed)) continue;
     seen.add(trimmed);
@@ -64,7 +72,14 @@ export function sanitizeShortcutIds(raw: unknown): string[] {
 
 function getDefaultStorage(): ShortcutsStorageLike | null {
   try {
-    if (typeof localStorage !== 'undefined') return localStorage;
+    if (
+      typeof localStorage !== 'undefined' &&
+      localStorage !== null &&
+      typeof localStorage.getItem === 'function' &&
+      typeof localStorage.setItem === 'function'
+    ) {
+      return localStorage;
+    }
   } catch {
     // ignore private browsing / SSR restrictions
   }
@@ -73,13 +88,17 @@ function getDefaultStorage(): ShortcutsStorageLike | null {
 
 export function loadPinnedShortcutIds(storage?: ShortcutsStorageLike | null): string[] {
   const storeRef = storage === undefined ? getDefaultStorage() : storage;
-  if (!storeRef) return [...DEFAULT_SHORTCUT_IDS];
+  if (!storeRef || typeof storeRef.getItem !== 'function') return [...DEFAULT_SHORTCUT_IDS];
   try {
     const raw = storeRef.getItem(SHORTCUTS_STORAGE_KEY);
-    if (raw === null) return [...DEFAULT_SHORTCUT_IDS];
+    if (typeof raw !== 'string' || raw.length > MAX_SHORTCUTS_STORAGE_BYTES) {
+      return [...DEFAULT_SHORTCUT_IDS];
+    }
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [...DEFAULT_SHORTCUT_IDS];
-    return sanitizeShortcutIds(parsed);
+    if (parsed.length === 0) return [];
+    const cleaned = sanitizeShortcutIds(parsed);
+    return cleaned.length > 0 ? cleaned : [...DEFAULT_SHORTCUT_IDS];
   } catch {
     return [...DEFAULT_SHORTCUT_IDS];
   }
@@ -89,10 +108,11 @@ export function savePinnedShortcutIds(
   ids: readonly string[],
   storage?: ShortcutsStorageLike | null,
 ): void {
+  if (!Array.isArray(ids)) return;
   const storeRef = storage === undefined ? getDefaultStorage() : storage;
-  if (!storeRef) return;
+  if (!storeRef || typeof storeRef.setItem !== 'function') return;
   try {
-    storeRef.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(ids));
+    storeRef.setItem(SHORTCUTS_STORAGE_KEY, JSON.stringify(sanitizeShortcutIds(ids)));
   } catch {
     // ignore quota / privacy errors
   }
@@ -113,15 +133,21 @@ export interface ShortcutsStore {
 }
 
 export function createShortcutsStore(storage?: ShortcutsStorageLike | null): ShortcutsStore {
-  let pinnedIds: string[] = loadPinnedShortcutIds(storage);
+  let pinnedIds: readonly string[] = Object.freeze(loadPinnedShortcutIds(storage));
   const listeners = new Set<() => void>();
 
   const emit = (): void => {
-    for (const fn of listeners) fn();
+    for (const fn of [...listeners]) {
+      try {
+        fn();
+      } catch {
+        // isolate subscriber errors so store commits and sibling listeners still complete
+      }
+    }
   };
 
   const commit = (next: string[]): void => {
-    pinnedIds = next;
+    pinnedIds = Object.freeze([...next]);
     savePinnedShortcutIds(pinnedIds, storage);
     emit();
   };
@@ -141,29 +167,33 @@ export function createShortcutsStore(storage?: ShortcutsStorageLike | null): Sho
     },
 
     isPinned(id: string): boolean {
-      return pinnedIds.includes(id);
+      const normalized = normalizeLabId(id);
+      return normalized.length > 0 && pinnedIds.includes(normalized);
     },
 
     pin(id: string): boolean {
-      if (!isKnownLabId(id)) return false;
-      if (pinnedIds.includes(id)) return false;
-      commit([...pinnedIds, id]);
+      const normalized = normalizeLabId(id);
+      if (!isKnownLabId(normalized)) return false;
+      if (pinnedIds.includes(normalized)) return false;
+      commit([...pinnedIds, normalized]);
       return true;
     },
 
     unpin(id: string): boolean {
-      if (!pinnedIds.includes(id)) return false;
-      commit(pinnedIds.filter((x) => x !== id));
+      const normalized = normalizeLabId(id);
+      if (!normalized || !pinnedIds.includes(normalized)) return false;
+      commit(pinnedIds.filter((x) => x !== normalized));
       return true;
     },
 
     toggle(id: string): boolean {
-      if (!isKnownLabId(id)) return false;
-      if (pinnedIds.includes(id)) {
-        commit(pinnedIds.filter((x) => x !== id));
+      const normalized = normalizeLabId(id);
+      if (!isKnownLabId(normalized)) return false;
+      if (pinnedIds.includes(normalized)) {
+        commit(pinnedIds.filter((x) => x !== normalized));
         return false;
       }
-      commit([...pinnedIds, id]);
+      commit([...pinnedIds, normalized]);
       return true;
     },
 
@@ -184,11 +214,14 @@ export function createShortcutsStore(storage?: ShortcutsStorageLike | null): Sho
     },
 
     reloadFromStorage(): void {
-      pinnedIds = loadPinnedShortcutIds(storage);
+      pinnedIds = Object.freeze(loadPinnedShortcutIds(storage));
       emit();
     },
 
     subscribe(listener: () => void): () => void {
+      if (typeof listener !== 'function') {
+        return () => undefined;
+      }
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
