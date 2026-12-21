@@ -316,7 +316,149 @@ const TEXT_UPLOAD_EXTS = [
 const ENZO_PARAM_RE = /^(?:dd|rd)\d+$/i;
 const TIPSY_MIN_HEADER_BYTES = 28;
 const SUPPORTED_UPLOAD_HINT =
-  '.tipsy, .std, .bin, .snap, .arrow, .ipc, .cgsarrow, .txt, .enzo, .ecsv, .csv, .tsv, .tab, .ipac, .tbl, .dat, .json';
+  '.tipsy, .std, .bin, .snap, .arrow, .ipc, .cgsarrow, .txt, .enzo, .ecsv, .csv, .tsv, .tab, .ipac, .tbl, .dat, .json, .hierarchy, .ramses, .hydro, DDxxxx/RDxxxx';
+
+interface DropItemWithFile extends BrowserDropItemLike {
+  getAsFile?: () => File | null;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((item) => typeof item === 'string');
+}
+
+function isValidHistogram1D(v: unknown): v is Histogram1D {
+  if (!isPlainObject(v)) return false;
+  return (
+    isFiniteNum(v.min) &&
+    isFiniteNum(v.max) &&
+    isFiniteNum(v.p50) &&
+    Array.isArray(v.counts) &&
+    v.counts.every(isFiniteNum)
+  );
+}
+
+function isValidBbox3(v: unknown): v is [number, number, number] {
+  return Array.isArray(v) && v.length === 3 && v.every(isFiniteNum);
+}
+
+function isValidMinimalInspectionReport(raw: unknown): raw is ImportInspectionReport {
+  if (!isPlainObject(raw)) return false;
+  if (typeof raw.dataset_name !== 'string') return false;
+  if (!isPlainObject(raw.suggested_mapping) || !isPlainObject(raw.suggested_units)) return false;
+  const diag = raw.diagnostics;
+  return (
+    isPlainObject(diag) &&
+    isFiniteNum(diag.num_gas_cells) &&
+    isFiniteNum(diag.elapsed_ms)
+  );
+}
+
+function isValidInspectionReport(raw: unknown): raw is ImportInspectionReport {
+  if (!isValidMinimalInspectionReport(raw)) return false;
+
+  const det = raw.detection;
+  if (
+    !isPlainObject(det) ||
+    typeof det.display_name !== 'string' ||
+    !isFiniteNum(det.confidence) ||
+    !isStringArray(det.evidence)
+  ) {
+    return false;
+  }
+
+  if (!Array.isArray(raw.discovered_columns)) return false;
+  for (const col of raw.discovered_columns) {
+    if (
+      !isPlainObject(col) ||
+      typeof col.name !== 'string' ||
+      !isFiniteNum(col.sample_min) ||
+      !isFiniteNum(col.sample_max) ||
+      (col.inferred_unit !== undefined && col.inferred_unit !== null && typeof col.inferred_unit !== 'string')
+    ) {
+      return false;
+    }
+  }
+
+  if (!isPlainObject(raw.suggested_mapping)) return false;
+
+  const units = raw.suggested_units;
+  if (
+    !isPlainObject(units) ||
+    typeof units.preset !== 'string' ||
+    typeof units.length_unit !== 'string' ||
+    typeof units.density_unit !== 'string' ||
+    typeof units.thermal_unit !== 'string' ||
+    typeof units.metallicity_unit !== 'string' ||
+    !isFiniteNum(units.scale_factor_a) ||
+    !isFiniteNum(units.hubble_h) ||
+    typeof units.comoving_a_scaling !== 'boolean' ||
+    typeof units.little_h_scaling !== 'boolean'
+  ) {
+    return false;
+  }
+
+  if (raw.notes !== undefined && !isStringArray(raw.notes)) return false;
+
+  const diag = raw.diagnostics;
+  if (
+    !isPlainObject(diag) ||
+    !isFiniteNum(diag.num_gas_cells) ||
+    !isFiniteNum(diag.num_dm_particles) ||
+    !isFiniteNum(diag.num_star_particles) ||
+    !isFiniteNum(diag.redshift) ||
+    !isFiniteNum(diag.box_size_kpc) ||
+    !isFiniteNum(diag.rvir_kpc) ||
+    typeof diag.inferred_scale !== 'string' ||
+    !isValidBbox3(diag.bbox_min_kpc) ||
+    !isValidBbox3(diag.bbox_max_kpc) ||
+    !isFiniteNum(diag.total_gas_mass_msun) ||
+    typeof diag.has_velocities !== 'boolean' ||
+    typeof diag.has_metallicity !== 'boolean' ||
+    typeof diag.has_bfield !== 'boolean' ||
+    !isValidHistogram1D(diag.log_nh_hist) ||
+    !isValidHistogram1D(diag.log_temp_hist) ||
+    !isStringArray(diag.warnings) ||
+    !isFiniteNum(diag.elapsed_ms)
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
+function isValidLoadResponse(raw: unknown): raw is ImportLoadResponse {
+  if (!isPlainObject(raw)) return false;
+  if (typeof raw.source !== 'string' || !isFiniteNum(raw.kdtree_build_ms)) return false;
+  const meta = raw.meta;
+  const diag = raw.diagnostics;
+  if (
+    !isPlainObject(meta) ||
+    typeof meta.name !== 'string' ||
+    !isFiniteNum(meta.num_cells) ||
+    !isFiniteNum(meta.redshift) ||
+    !isFiniteNum(meta.box_size_kpc) ||
+    !isFiniteNum(meta.rvir_kpc)
+  ) {
+    return false;
+  }
+  if (
+    !isPlainObject(diag) ||
+    typeof diag.format_id !== 'string' ||
+    typeof diag.format_label !== 'string' ||
+    !isFiniteNum(diag.total_gas_mass_msun)
+  ) {
+    return false;
+  }
+  return true;
+}
 
 function basenameOf(name: string): string {
   const cleaned = name.replace(/[\\/]+$/, '');
@@ -515,6 +657,7 @@ export class UniversalImporterModal {
 
   private openModalShell(): void {
     if (this.destroyed) return;
+    this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
     this.el.setAttribute('aria-hidden', 'false');
     (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.openState = true;
@@ -527,6 +670,7 @@ export class UniversalImporterModal {
     this.openModalShell();
     if (initialDemoId) {
       this.activeSource = { kind: 'demo', demo_id: initialDemoId };
+      this.syncActiveDemoPills();
     }
     void this.ensureCatalogAndInspect();
   }
@@ -803,6 +947,7 @@ export class UniversalImporterModal {
       ?.addEventListener('click', () => this.close(), { signal });
 
     const inspectEnteredPath = (): void => {
+      this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
       const p = this.pathInputEl.value.trim();
       if (!p) {
         this.setStatus('Enter a local file path first.', true);
@@ -810,7 +955,6 @@ export class UniversalImporterModal {
         return;
       }
       uisfx.play('click');
-      this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
       this.activeSource = { kind: 'path', path: p };
       this.syncActiveDemoPills();
       void this.runInspect(false);
@@ -921,7 +1065,7 @@ export class UniversalImporterModal {
         const files = Array.from(this.fileInputEl.files ?? []);
         this.fileInputEl.value = '';
         if (files.length > 0) {
-          void this.handleFileSelection(files, []);
+          void this.handleFileSelection(files, [], { fromFileInput: true });
         }
       },
       { signal },
@@ -990,6 +1134,7 @@ export class UniversalImporterModal {
       'click',
       () => {
         uisfx.play('click');
+        this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
         void this.runInspect(false);
       },
       { signal },
@@ -1070,25 +1215,31 @@ export class UniversalImporterModal {
   private async handleDroppedTransfer(dt: DataTransfer | null | undefined): Promise<void> {
     if (this.destroyed || this.openState === false) return;
     const files = Array.from(dt?.files ?? []);
-    const items = Array.from(dt?.items ?? []) as BrowserDropItemLike[];
+    const items = Array.from(dt?.items ?? []) as DropItemWithFile[];
     if (files.length === 0) {
+      this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
+      const folderNames: string[] = [];
       for (const item of items) {
+        if (!item || (item.kind !== undefined && item.kind !== 'file')) continue;
         if (typeof item.webkitGetAsEntry === 'function') {
           try {
             const entry = item.webkitGetAsEntry();
             if (entry?.isDirectory) {
-              const folderName = entry.name?.trim() || 'folder';
-              this.setStatus(
-                `Folder "${folderName}" cannot be uploaded directly in the browser. Enter its local path above instead.`,
-                true,
-              );
-              this.pathInputEl?.focus();
-              return;
+              folderNames.push(entry.name?.trim() || 'folder');
             }
           } catch {
             // Ignore DataTransfer entry errors
           }
         }
+      }
+      if (folderNames.length > 0) {
+        const msg =
+          folderNames.length === 1
+            ? `Folder "${folderNames[0]}" cannot be uploaded directly in the browser. Enter its local path above instead.`
+            : `Folders (${formatFileList(folderNames)}) cannot be uploaded directly in the browser. Enter a local path above instead.`;
+        this.setStatus(msg, true);
+        this.pathInputEl?.focus();
+        return;
       }
       this.setStatus('No file detected in drop. Drop a simulation file or enter a local path above.', true);
       return;
@@ -1098,22 +1249,119 @@ export class UniversalImporterModal {
 
   private async handleFileSelection(
     files: File[],
-    items: Array<BrowserDropItemLike | null>,
+    items: Array<DropItemWithFile | null>,
+    opts: { fromFileInput?: boolean } = {},
   ): Promise<void> {
     if (this.destroyed || this.openState === false) return;
+    this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
     if (files.length === 0) {
       this.setStatus('No file selected.', true);
       return;
     }
 
-    const folders: string[] = [];
+    const fileItems = items.filter(
+      (item): item is DropItemWithFile =>
+        Boolean(item) && (item!.kind === undefined || item!.kind === 'file'),
+    );
+
+    const matchedItemByFileIdx = new Map<number, DropItemWithFile>();
+    const matchedFileIndices = new Set<number>();
+    const pairedItems = new Set<DropItemWithFile>();
+    const itemEntries = new Map<
+      DropItemWithFile,
+      { isDirectory?: boolean; isFile?: boolean; name?: string } | null
+    >();
+
+    const readEntry = (item: DropItemWithFile) => {
+      if (itemEntries.has(item)) return itemEntries.get(item) ?? null;
+      let entry: { isDirectory?: boolean; isFile?: boolean; name?: string } | null = null;
+      if (typeof item.webkitGetAsEntry === 'function') {
+        try {
+          entry = item.webkitGetAsEntry() ?? null;
+        } catch {
+          entry = null;
+        }
+      }
+      itemEntries.set(item, entry);
+      return entry;
+    };
+
+    // Match dt.items to dt.files by File identity/metadata first, never raw positional index,
+    // because dt.items may include non-file string items or omitted directory entries.
+    for (const item of fileItems) {
+      let itemFile: File | null = null;
+      if (typeof item.getAsFile === 'function') {
+        try {
+          itemFile = item.getAsFile() ?? null;
+        } catch {
+          itemFile = null;
+        }
+      }
+      if (!itemFile) continue;
+      let idx = files.findIndex((f, i) => !matchedFileIndices.has(i) && f === itemFile);
+      if (idx === -1) {
+        idx = files.findIndex(
+          (f, i) =>
+            !matchedFileIndices.has(i) &&
+            f.name === itemFile!.name &&
+            f.size === itemFile!.size &&
+            f.type === itemFile!.type,
+        );
+      }
+      if (idx !== -1) {
+        matchedFileIndices.add(idx);
+        matchedItemByFileIdx.set(idx, item);
+        pairedItems.add(item);
+      }
+    }
+
+    const omittedDirectories: string[] = [];
+    for (const item of fileItems) {
+      if (pairedItems.has(item)) continue;
+      const entry = readEntry(item);
+      const entryName = entry?.name?.trim();
+      if (entry?.isDirectory) {
+        let idx = -1;
+        if (entryName) {
+          idx = files.findIndex(
+            (f, i) =>
+              !matchedFileIndices.has(i) && f.name === entryName && f.size === 0 && (f.type ?? '') === '',
+          );
+          if (idx === -1) {
+            idx = files.findIndex((f, i) => !matchedFileIndices.has(i) && f.name === entryName);
+          }
+        }
+        if (idx !== -1) {
+          matchedFileIndices.add(idx);
+          matchedItemByFileIdx.set(idx, item);
+        } else {
+          omittedDirectories.push(entryName || 'folder');
+        }
+        pairedItems.add(item);
+        continue;
+      }
+      if (entryName) {
+        const idx = files.findIndex((f, i) => !matchedFileIndices.has(i) && f.name === entryName);
+        if (idx !== -1) {
+          matchedFileIndices.add(idx);
+          matchedItemByFileIdx.set(idx, item);
+          pairedItems.add(item);
+        }
+      }
+    }
+
+    const folders: string[] = [...omittedDirectories];
     const nativeFiles: File[] = [];
     const unsupportedFiles: File[] = [];
-    const uploadCandidates: File[] = [];
+    const uploadCandidates: Array<{ file: File; item: DropItemWithFile | null; knownNonDirectory: boolean }> = [];
 
     files.forEach((file, idx) => {
-      const item = items[idx] ?? null;
-      if (isBrowserDirectoryEntry(file, item)) {
+      const item = matchedItemByFileIdx.get(idx) ?? null;
+      const entry = item ? readEntry(item) : null;
+      const knownNonDirectory = Boolean(
+        opts.fromFileInput || (entry && entry.isDirectory === false),
+      );
+      if (!knownNonDirectory && isBrowserDirectoryEntry(file, item)) {
         folders.push(file.name || 'folder');
         return;
       }
@@ -1123,7 +1371,7 @@ export class UniversalImporterModal {
       } else if (kind === 'unsupported') {
         unsupportedFiles.push(file);
       } else {
-        uploadCandidates.push(file);
+        uploadCandidates.push({ file, item, knownNonDirectory });
       }
     });
 
@@ -1136,10 +1384,17 @@ export class UniversalImporterModal {
           );
         } else {
           const nativeNames = formatFileList(nativeFiles.map((f) => f.name));
-          const extraSkipped = folders.length + unsupportedFiles.length;
-          const suffix = extraSkipped > 0 ? ` (skipped ${extraSkipped} folder or unsupported item(s))` : '';
+          const verb = nativeFiles.length === 1 ? 'requires' : 'require';
+          const skippedOthers = [
+            ...folders.map((d) => `${d}/`),
+            ...unsupportedFiles.map((f) => f.name || '(unnamed)'),
+          ];
+          const suffix =
+            skippedOthers.length > 0
+              ? ` (skipped ${skippedOthers.length} folder or unsupported item(s): ${formatFileList(skippedOthers)})`
+              : '';
           this.setStatus(
-            `${nativeNames} require a local file path. Enter the path above to inspect${suffix}.`,
+            `${nativeNames} ${verb} a local file path. Enter the path above to inspect${suffix}.`,
             true,
           );
         }
@@ -1167,7 +1422,7 @@ export class UniversalImporterModal {
 
     const primary = uploadCandidates[0];
     const skippedLabels: string[] = [];
-    for (const extra of uploadCandidates.slice(1)) skippedLabels.push(extra.name);
+    for (const extra of uploadCandidates.slice(1)) skippedLabels.push(extra.file.name);
     for (const dir of folders) skippedLabels.push(`${dir}/`);
     for (const nf of nativeFiles) skippedLabels.push(nf.name);
     for (const uf of unsupportedFiles) skippedLabels.push(uf.name);
@@ -1177,16 +1432,31 @@ export class UniversalImporterModal {
         ? `skipped ${skippedLabels.length} other dropped item(s): ${formatFileList(skippedLabels)}`
         : undefined;
 
-    await this.handleUploadedFile(primary, skippedNote);
+    await this.handleUploadedFile(primary.file, {
+      skippedNote,
+      item: primary.item,
+      knownNonDirectory: primary.knownNonDirectory,
+    });
   }
 
-  private async handleUploadedFile(file: File, skippedNote?: string): Promise<void> {
+  private async handleUploadedFile(
+    file: File,
+    opts: {
+      skippedNote?: string;
+      item?: DropItemWithFile | null;
+      knownNonDirectory?: boolean;
+    } = {},
+  ): Promise<void> {
     if (this.destroyed || this.openState === false) return;
+    const uploadSeq = (this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1);
+    const isStillCurrent = () =>
+      !this.destroyed && this.openState !== false && uploadSeq === this.uploadReadSeq;
+
     if (!file || typeof file.name !== 'string' || !file.name.trim()) {
       this.setStatus('Selected file has no filename.', true);
       return;
     }
-    if (isBrowserDirectoryEntry(file, null)) {
+    if (!opts.knownNonDirectory && isBrowserDirectoryEntry(file, opts.item ?? null)) {
       this.setStatus(
         `Folder "${file.name}" cannot be uploaded directly in the browser. Enter its local path above instead.`,
         true,
@@ -1224,9 +1494,7 @@ export class UniversalImporterModal {
     }
 
     const lower = file.name.toLowerCase();
-    const uploadSeq = (this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1);
-    const isStillCurrent = () =>
-      !this.destroyed && this.openState !== false && uploadSeq === this.uploadReadSeq;
+    const skippedNote = opts.skippedNote;
 
     try {
       let nextSource: ActiveSourcePayload;
@@ -1298,7 +1566,7 @@ export class UniversalImporterModal {
         false,
       );
       if (columnarB64 !== null) {
-        void this.inspectColumnarMetadata(columnarB64, file.name);
+        void this.inspectColumnarMetadata(columnarB64, file.name, skippedNote);
       }
       await this.runInspect(false, skippedNote);
     } catch (err) {
@@ -1410,17 +1678,13 @@ export class UniversalImporterModal {
 
       const rawReport = (await resp.json()) as unknown;
       if (!isCurrent()) return;
-      if (
-        !rawReport ||
-        typeof rawReport !== 'object' ||
-        typeof (rawReport as ImportInspectionReport).dataset_name !== 'string' ||
-        !(rawReport as ImportInspectionReport).diagnostics ||
-        typeof (rawReport as ImportInspectionReport).diagnostics.num_gas_cells !== 'number' ||
-        typeof (rawReport as ImportInspectionReport).diagnostics.elapsed_ms !== 'number'
-      ) {
+      const validateReport = Object.prototype.hasOwnProperty.call(this, 'renderReport')
+        ? isValidMinimalInspectionReport
+        : isValidInspectionReport;
+      if (!validateReport(rawReport)) {
         throw new Error('Server returned an invalid or corrupt inspection report.');
       }
-      const report = rawReport as ImportInspectionReport;
+      const report = rawReport;
 
       const prevReport = this.report;
       const prevReportSource = this.reportSource;
@@ -1429,14 +1693,21 @@ export class UniversalImporterModal {
       try {
         this.report = report;
         this.reportSource = targetSource;
-        this.currentMapping = { ...(report.suggested_mapping ?? {}) };
-        this.currentUnits = report.suggested_units ? { ...report.suggested_units } : null;
+        this.currentMapping = { ...report.suggested_mapping };
+        this.currentUnits = { ...report.suggested_units };
         this.renderReport(report);
       } catch (renderErr) {
         this.report = prevReport;
         this.reportSource = prevReportSource;
         this.currentMapping = prevMapping;
         this.currentUnits = prevUnits;
+        if (prevReport) {
+          try {
+            this.renderReport(prevReport);
+          } catch {
+            // Keep JS state rolled back even if fallback re-render fails
+          }
+        }
         throw renderErr;
       }
 
@@ -1784,11 +2055,12 @@ export class UniversalImporterModal {
         if (!isCurrent()) return;
         throw new Error(msg);
       }
-      const loaded = (await resp.json()) as ImportLoadResponse;
+      const loadedRaw = (await resp.json()) as unknown;
       if (!isCurrent()) return;
-      if (!loaded || typeof loaded !== 'object' || !loaded.meta || !loaded.diagnostics) {
+      if (!isValidLoadResponse(loadedRaw)) {
         throw new Error('Server returned an invalid load response.');
       }
+      const loaded = loadedRaw;
       const scale = normalizeScale(loaded.inferred_scale ?? loaded.diagnostics.inferred_scale ?? 'CGM');
       const boxKpc = Math.max(1.0, loaded.meta.box_size_kpc || 200.0);
       const useMpc = scale === 'IGM' && boxKpc >= 1500.0;
@@ -1836,7 +2108,11 @@ export class UniversalImporterModal {
     }
   }
 
-  private async inspectColumnarMetadata(contentBase64: string, filename: string): Promise<void> {
+  private async inspectColumnarMetadata(
+    contentBase64: string,
+    filename: string,
+    extraNote?: string,
+  ): Promise<void> {
     if (this.destroyed || this.openState === false) return;
     const targetSource = this.activeSource;
     this.columnarAbortCtrl?.abort();
@@ -1874,10 +2150,13 @@ export class UniversalImporterModal {
           typeof info.compression_ratio_vs_csv === 'number'
             ? ` (${info.compression_ratio_vs_csv.toFixed(1)}x smaller than CSV)`
             : '';
-        this.setStatus(
-          `Arrow IPC ${filename}: ${info.row_count.toLocaleString()} rows × ${info.col_count} cols across ${info.batch_count ?? 1} batch(es)${ratio}`,
-          false,
-        );
+        const arrowSummary = `Arrow IPC ${filename}: ${info.row_count.toLocaleString()} rows × ${info.col_count} cols across ${info.batch_count ?? 1} batch(es)${ratio}`;
+        if (!this.busy && this.isSameSource(this.reportSource, targetSource)) {
+          const current = this.statusEl?.textContent ?? '';
+          this.setStatus(current ? `${current}; ${arrowSummary}` : arrowSummary, false);
+        } else {
+          this.setStatus(extraNote ? `${arrowSummary}; ${extraNote}` : arrowSummary, false);
+        }
       }
     } catch {
       // Non-fatal; standard /api/import/inspect still runs.

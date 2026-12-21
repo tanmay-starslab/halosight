@@ -121,7 +121,11 @@ function makeStubFile(
 function dispatchDrop(
   target: HTMLElement,
   files: File[],
-  items: Array<{ kind?: string; webkitGetAsEntry?: () => { isDirectory?: boolean; isFile?: boolean; name?: string } | null }> = [],
+  items: Array<{
+    kind?: string;
+    getAsFile?: () => File | null;
+    webkitGetAsEntry?: () => { isDirectory?: boolean; isFile?: boolean; name?: string } | null;
+  }> = [],
 ): void {
   const ev = new Event('drop', { bubbles: true, cancelable: true }) as Event & { dataTransfer?: unknown };
   Object.defineProperty(ev, 'dataTransfer', {
@@ -197,6 +201,56 @@ describe('UniversalImporterModal HappyDOM hardening', () => {
         assert.match(statusEl.textContent ?? '', /halo_b\.csv/);
         assert.match(statusEl.textContent ?? '', /sim_folder\//);
         assert.match(statusEl.textContent ?? '', /notes\.pdf/);
+
+        // 3. Mismatched dt.files vs dt.items: string item + omitted leading directory + valid CSV
+        const countBeforeMismatch = inspectBodies.length;
+        const mismatchCsv = makeStubFile('aligned_ok.csv', { content: 'x,y,z,n_H,T_K\n1,2,3,0.1,1e5\n' });
+        dispatchDrop(
+          dropZone,
+          [mismatchCsv],
+          [
+            { kind: 'string', webkitGetAsEntry: () => ({ isDirectory: true, name: 'ignored_string' }) },
+            { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true, name: 'omitted_leading_dir' }) },
+            { kind: 'file', getAsFile: () => mismatchCsv, webkitGetAsEntry: () => ({ isDirectory: false, name: 'aligned_ok.csv' }) },
+          ],
+        );
+        await flushAsync();
+        assert.equal(inspectBodies.length, countBeforeMismatch + 1);
+        assert.equal(inspectBodies[inspectBodies.length - 1].filename, 'aligned_ok.csv');
+        assert.equal(statusEl.classList.contains('is-error'), false);
+        assert.match(statusEl.textContent ?? '', /aligned_ok\.csv/);
+        assert.match(statusEl.textContent ?? '', /skipped 1 other dropped item/i);
+        assert.match(statusEl.textContent ?? '', /omitted_leading_dir\//);
+
+        // 4. Trailing directory omitted from dt.files must not be silently dropped
+        const trailingCsv = makeStubFile('trailing_ok.csv', { content: 'x,y,z,n_H,T_K\n1,2,3,0.1,1e5\n' });
+        dispatchDrop(
+          dropZone,
+          [trailingCsv],
+          [
+            { kind: 'file', getAsFile: () => trailingCsv, webkitGetAsEntry: () => ({ isDirectory: false, name: 'trailing_ok.csv' }) },
+            { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true, name: 'omitted_trailing_dir' }) },
+          ],
+        );
+        await flushAsync();
+        assert.equal(statusEl.classList.contains('is-error'), false);
+        assert.match(statusEl.textContent ?? '', /trailing_ok\.csv/);
+        assert.match(statusEl.textContent ?? '', /skipped 1 other dropped item/i);
+        assert.match(statusEl.textContent ?? '', /omitted_trailing_dir\//);
+
+        // 5. Single native file + skipped folder uses singular verb and names the skipped folder
+        dispatchDrop(
+          dropZone,
+          [makeStubFile('snap.hdf5', { size: 512 })],
+          [
+            { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: false, name: 'snap.hdf5' }) },
+            { kind: 'file', webkitGetAsEntry: () => ({ isDirectory: true, name: 'aux_dir' }) },
+          ],
+        );
+        await flushAsync();
+        assert.equal(statusEl.classList.contains('is-error'), true);
+        assert.match(statusEl.textContent ?? '', /snap\.hdf5 requires a local file path/i);
+        assert.match(statusEl.textContent ?? '', /aux_dir\//);
       } finally {
         modal.destroy();
         globalThis.fetch = origFetch;
@@ -274,7 +328,17 @@ describe('UniversalImporterModal HappyDOM hardening', () => {
         assert.match(statusEl.textContent ?? '', /local path required/i);
         assert.equal(inspectCalls.length, baselineInspects);
 
-        // 5. Extensionless Enzo param file DD0036 is accepted
+        // 5. Extensionless Enzo param file DD0036 is accepted, and 0-byte DD0036 with isDirectory: false reports empty file
+        dispatchDrop(
+          dropZone,
+          [makeStubFile('DD0036', { size: 0, content: '' })],
+          [{ kind: 'file', webkitGetAsEntry: () => ({ isDirectory: false, name: 'DD0036' }) }],
+        );
+        await flushAsync();
+        assert.equal(statusEl.classList.contains('is-error'), true);
+        assert.match(statusEl.textContent ?? '', /File "DD0036" is empty \(0 bytes\)/i);
+        assert.equal(inspectCalls.length, baselineInspects);
+
         dispatchDrop(dropZone, [makeStubFile('DD0036', { content: 'InitialTime = 0\nStopTime = 1\n' })]);
         await flushAsync();
         assert.equal(inspectCalls.length, baselineInspects + 1);
@@ -305,6 +369,7 @@ describe('UniversalImporterModal HappyDOM hardening', () => {
 
       const modal = new UniversalImporterModal();
       document.body.appendChild(modal.el);
+      const origSnapshots = store.get().nativeSnapshots;
       try {
         modal.open();
         await flushAsync();
@@ -314,8 +379,14 @@ describe('UniversalImporterModal HappyDOM hardening', () => {
         const statusEl = modal.el.querySelector<HTMLElement>('[data-slot="status"]')!;
         const loadBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="load-studio"]')!;
         const pathInput = modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]')!;
+        const badgeEl = modal.el.querySelector<HTMLElement>('[data-slot="format-badge"]')!;
+        const kpiEl = modal.el.querySelector<HTMLElement>('[data-slot="kpi-strip"]')!;
+        const mappingEl = modal.el.querySelector<HTMLElement>('[data-slot="mapping-tbody"]')!;
 
         assert.equal(loadBtn.disabled, false);
+        const initialBadge = badgeEl.textContent;
+        const initialKpiHtml = kpiEl.innerHTML;
+        const initialMappingHtml = mappingEl.innerHTML;
 
         // 1. Empty 0-byte CSV
         const zeroReads: string[] = [];
@@ -380,15 +451,52 @@ describe('UniversalImporterModal HappyDOM hardening', () => {
         assert.match(statusEl.textContent ?? '', /Enter a local file path first/i);
         assert.equal(inspectCount, baselineInspects);
 
-        // 9. Corrupt 200 JSON response from /api/import/inspect rolls back state & disables Load
-        nextInspectBody = { dataset_name: 'corrupt.csv' }; // missing diagnostics
+        // 9. Corrupt 200 JSON passing top-level checks yet lacking suggested_units / log_nh_hist
+        //    must fail before mutating DOM (leaving previous badge/KPIs/mapping untouched) & disable Load
+        const partialCorrupt = makeValidReport('partial_corrupt.csv');
+        delete partialCorrupt.suggested_units;
+        delete (partialCorrupt.diagnostics as Record<string, unknown>).log_nh_hist;
+        nextInspectBody = partialCorrupt;
         dispatchDrop(dropZone, [makeStubFile('valid_name.csv', { content: 'x,y,z,n_H,T_K\n1,2,3,0.1,1e5\n' })]);
         await flushAsync();
         assert.equal(inspectCount, baselineInspects + 1);
         assert.equal(statusEl.classList.contains('is-error'), true);
         assert.match(statusEl.textContent ?? '', /invalid or corrupt inspection report/i);
         assert.equal(loadBtn.disabled, true);
+        assert.equal(badgeEl.textContent, initialBadge);
+        assert.equal(kpiEl.innerHTML, initialKpiHtml);
+        assert.equal(mappingEl.innerHTML, initialMappingHtml);
+
+        // 10. Malformed /api/import/load response (missing kdtree_build_ms) must fail without mutating store
+        nextInspectBody = makeValidReport('load_guard.csv');
+        dispatchDrop(dropZone, [makeStubFile('load_guard.csv', { content: 'x,y,z,n_H,T_K\n1,2,3,0.1,1e5\n' })]);
+        await flushAsync();
+        assert.equal(loadBtn.disabled, false);
+
+        const prevFetch = globalThis.fetch;
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          if (String(input).endsWith('/api/import/load')) {
+            return jsonResponse({
+              status: 'ok',
+              source: 'load_guard.csv',
+              inferred_scale: 'CGM',
+              meta: { name: 'load_guard.csv', num_cells: 10, redshift: 0, box_size_kpc: 50, rvir_kpc: 20 },
+              diagnostics: { format_id: 'csv_table', format_label: 'CSV Table', total_gas_mass_msun: 1e7 },
+            });
+          }
+          return jsonResponse({ error: 'not found' }, 404);
+        }) as typeof fetch;
+        try {
+          loadBtn.click();
+          await flushAsync();
+          assert.equal(statusEl.classList.contains('is-error'), true);
+          assert.match(statusEl.textContent ?? '', /invalid load response/i);
+          assert.equal(store.get().nativeSnapshots, origSnapshots);
+        } finally {
+          globalThis.fetch = prevFetch;
+        }
       } finally {
+        store.patch({ nativeSnapshots: origSnapshots });
         modal.destroy();
         globalThis.fetch = origFetch;
       }
@@ -426,6 +534,7 @@ describe('UniversalImporterModal HappyDOM hardening', () => {
         return jsonResponse({ error: 'not found' }, 404);
       }) as typeof fetch;
 
+      const origTheme = store.get().theme;
       const modal = new UniversalImporterModal();
       document.body.appendChild(modal.el);
 
@@ -471,15 +580,101 @@ describe('UniversalImporterModal HappyDOM hardening', () => {
         } as unknown as File;
 
         const dropZone = modal.el.querySelector<HTMLElement>('[data-slot="drop-zone"]')!;
+        const statusEl = modal.el.querySelector<HTMLElement>('[data-slot="status"]')!;
         dispatchDrop(dropZone, [slowFile]);
         modal.close({ silent: true });
         slowText.resolve('x,y,z,n_H,T_K\n1,2,3,0.1,1e5\n');
         await flushAsync();
         assert.equal(inspectCalls, inspectBeforeSlowRead, 'late file.text() after close must not inspect');
 
-        // 3. Re-open, start columnar inspect + export, and close mid-flight -> both AbortSignals abort & button resets
+        // 2b. Pending file.text() invalidated by early rejection (bad.png) and by openWithPath()
         modal.open();
         await flushAsync();
+        const slowText2 = deferred<string>();
+        const slowFile2 = {
+          name: 'slow2.csv',
+          size: 32,
+          type: 'text/csv',
+          text: () => slowText2.promise,
+          arrayBuffer: async () => new ArrayBuffer(32),
+        } as unknown as File;
+        dispatchDrop(dropZone, [slowFile2]);
+        dispatchDrop(dropZone, [makeStubFile('bad.png', { size: 64 })]);
+        assert.equal(statusEl.classList.contains('is-error'), true);
+        assert.match(statusEl.textContent ?? '', /Unsupported file "bad\.png"/i);
+        slowText2.resolve('x,y,z,n_H,T_K\n1,2,3,0.1,1e5\n');
+        await flushAsync();
+        assert.equal(inspectCalls, inspectBeforeSlowRead + 1, 'late file.text() after early rejection must not inspect');
+        assert.match(statusEl.textContent ?? '', /Unsupported file "bad\.png"/i);
+
+        const slowText3 = deferred<string>();
+        const slowFile3 = {
+          name: 'slow3.csv',
+          size: 32,
+          type: 'text/csv',
+          text: () => slowText3.promise,
+          arrayBuffer: async () => new ArrayBuffer(32),
+        } as unknown as File;
+        dispatchDrop(dropZone, [slowFile3]);
+        modal.openWithPath('');
+        assert.match(statusEl.textContent ?? '', /Enter a local file path first/i);
+        slowText3.resolve('x,y,z,n_H,T_K\n1,2,3,0.1,1e5\n');
+        await flushAsync();
+        assert.equal(inspectCalls, inspectBeforeSlowRead + 1, 'late file.text() after openWithPath must not inspect');
+
+        // 2c. Direct /api/import/inspect fetch aborts on close()
+        const inspectDeferred = deferred<Response>();
+        const inspectAbortSignals: Array<AbortSignal | undefined> = [];
+        const restoreQuickFetch = globalThis.fetch;
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith('/api/import/formats')) {
+            return jsonResponse({ supported_formats: [], unit_presets: [], demo_fixtures: [], canonical_targets: [] });
+          }
+          if (url.endsWith('/api/import/inspect')) {
+            inspectAbortSignals.push(init?.signal ?? undefined);
+            return inspectDeferred.promise;
+          }
+          return jsonResponse({ error: 'not found' }, 404);
+        }) as typeof fetch;
+        modal.open('enzo_filament');
+        await flushAsync(1);
+        assert.equal(inspectAbortSignals.length, 1);
+        assert.equal(inspectAbortSignals[0]?.aborted, false);
+        modal.close({ silent: true });
+        assert.equal(inspectAbortSignals[0]?.aborted, true, 'close must abort in-flight /api/import/inspect fetch');
+        inspectDeferred.resolve(jsonResponse(makeValidReport('late_abort.csv')));
+        await flushAsync();
+        globalThis.fetch = restoreQuickFetch;
+
+        // 3. Re-open, start columnar inspect + export, and close mid-flight -> both AbortSignals abort & button resets
+        //    Also test that late columnar/inspect after runInspect(false, skippedNote) preserves skippedNote!
+        modal.open();
+        await flushAsync();
+
+        const lateColumnar = deferred<Response>();
+        const prevFetchBeforeArrow = globalThis.fetch;
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          fetchSignals.push({ url, signal: init?.signal ?? undefined });
+          if (url.endsWith('/api/import/columnar/inspect')) return lateColumnar.promise;
+          if (url.endsWith('/api/import/inspect')) {
+            inspectCalls += 1;
+            return jsonResponse(makeValidReport('batch.arrow'));
+          }
+          return prevFetchBeforeArrow(input, init);
+        }) as typeof fetch;
+
+        const arrowPrimary = makeStubFile('batch.arrow', { content: new Uint8Array(64) });
+        const arrowExtra = makeStubFile('extra.csv', { content: 'x,y,z,n_H,T_K\n1,2,3,0.1,1e5\n' });
+        dispatchDrop(dropZone, [arrowPrimary, arrowExtra]);
+        await flushAsync();
+        assert.match(statusEl.textContent ?? '', /skipped 1 other dropped item/i);
+        lateColumnar.resolve(jsonResponse({ row_count: 100, col_count: 5, batch_count: 1, compression_ratio_vs_csv: 2.4 }));
+        await flushAsync();
+        assert.match(statusEl.textContent ?? '', /skipped 1 other dropped item/i, 'late columnar/inspect must preserve skippedNote');
+        assert.match(statusEl.textContent ?? '', /Arrow IPC batch\.arrow/i);
+        globalThis.fetch = prevFetchBeforeArrow;
 
         const arrowFile = makeStubFile('test.arrow', { content: new Uint8Array(64) });
         dispatchDrop(dropZone, [arrowFile]);
@@ -487,8 +682,8 @@ describe('UniversalImporterModal HappyDOM hardening', () => {
         const exportBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="export-columnar"]')!;
         exportBtn.click();
 
-        const colSig = fetchSignals.find((f) => f.url.endsWith('/api/import/columnar/inspect'))?.signal;
-        const expSig = fetchSignals.find((f) => f.url.endsWith('/api/import/columnar/export'))?.signal;
+        const colSig = fetchSignals.filter((f) => f.url.endsWith('/api/import/columnar/inspect')).pop()?.signal;
+        const expSig = fetchSignals.filter((f) => f.url.endsWith('/api/import/columnar/export')).pop()?.signal;
         assert.ok(colSig && expSig);
         assert.equal(exportBtn.disabled, true);
 
@@ -535,6 +730,7 @@ describe('UniversalImporterModal HappyDOM hardening', () => {
         await flushAsync();
         assert.equal(inspectCalls, inspectAfterDestroy, 'destroyed modal must ignore late DOM events');
       } finally {
+        store.patch({ theme: origTheme });
         modal.destroy();
         globalThis.fetch = origFetch;
         URL.createObjectURL = origCreateObjUrl;
