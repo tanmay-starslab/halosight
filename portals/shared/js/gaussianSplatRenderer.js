@@ -404,15 +404,50 @@ export function projectSplatCov2D(cov3d, viewMatrix, focalX = 1.0, focalY = 1.0,
 const _f32Scratch = new Float32Array(1);
 const _u32Scratch = new Uint32Array(_f32Scratch.buffer);
 const _radixCountsScratch = new Uint32Array(65536);
+const NON_FINITE_SORT_KEY = 0xffffffff;
 
 /**
- * Convert an IEEE-754 float32 into an order-preserving unsigned 32-bit integer key.
- * Ascending uint32 order corresponds identically to ascending float32 order.
+ * Convert an IEEE-754 float into an order-preserving unsigned 32-bit sort key.
+ * Ascending uint32 order corresponds identically to ascending float32 order
+ * for all finite values. `-0.0` is normalized to `+0.0` for tie stability, and
+ * non-finite values (`NaN`, `-NaN`, `±Infinity`, or float32 overflow) always map
+ * to `NON_FINITE_SORT_KEY` (`0xffffffff`) so they sort stably to the tail in
+ * both back-to-front and front-to-back order.
  */
-function floatToSortableUint32(val) {
-  _f32Scratch[0] = val;
+function depthToSortableKey(val, frontToBack) {
+  if (!Number.isFinite(val)) return NON_FINITE_SORT_KEY;
+  _f32Scratch[0] = val === 0 ? 0 : val;
   const bits = _u32Scratch[0];
-  return (bits & 0x80000000) ? (~bits >>> 0) : ((bits ^ 0x80000000) >>> 0);
+  // Catch float64 values that overflow float32 to +/-Infinity (exponent 0xff).
+  if ((bits & 0x7f800000) === 0x7f800000) return NON_FINITE_SORT_KEY;
+  const k = (bits & 0x80000000) ? (~bits >>> 0) : ((bits ^ 0x80000000) >>> 0);
+  return frontToBack ? (~k >>> 0) : k;
+}
+
+function extractCameraDepthRow(viewMatrix) {
+  if (viewMatrix == null) {
+    return { m2: 0, m6: 0, m10: 1, m14: 0, degenerate: false };
+  }
+  const m2 = Number(viewMatrix[2]);
+  const m6 = Number(viewMatrix[6]);
+  const m10 = Number(viewMatrix[10]);
+  const m14 = Number(viewMatrix[14]);
+  const degenerate =
+    viewMatrix.length < 15 ||
+    !Number.isFinite(m2) ||
+    !Number.isFinite(m6) ||
+    !Number.isFinite(m10) ||
+    !Number.isFinite(m14) ||
+    !(Math.hypot(m2, m6, m10) > 1e-12);
+  return { m2, m6, m10, m14, degenerate };
+}
+
+function isValidMat4(mat) {
+  if (!mat || mat.length < 16) return false;
+  for (let i = 0; i < 16; i++) {
+    if (!Number.isFinite(Number(mat[i]))) return false;
+  }
+  return true;
 }
 
 /**
@@ -441,11 +476,22 @@ function floatToSortableUint32(val) {
  * }}
  */
 export function sortSplatsByDepth(positions, viewMatrix, options = {}) {
-  const count = options.count != null
-    ? Math.max(0, Math.min(Math.floor(positions.length / 3), Math.floor(options.count)))
-    : Math.floor(positions.length / 3);
-  const mode = options.mode || ASTRO_SPLAT_MODE_BEER_LAMBERT;
-  const order = options.order || "back-to-front";
+  const opts = options || {};
+  const posLen = positions?.length ?? 0;
+  const maxCount = Math.floor(posLen / 3);
+  let count;
+  if (opts.count != null) {
+    const rawCount = Number(opts.count);
+    if (Number.isFinite(rawCount)) {
+      count = Math.max(0, Math.min(maxCount, Math.floor(rawCount)));
+    } else {
+      count = rawCount === Infinity ? maxCount : 0;
+    }
+  } else {
+    count = maxCount;
+  }
+  const mode = opts.mode || ASTRO_SPLAT_MODE_BEER_LAMBERT;
+  const order = opts.order || "back-to-front";
 
   // Optically-thin additive projection is strictly order-independent: bypass sort!
   if (mode === ASTRO_SPLAT_MODE_OPTICALLY_THIN) {
@@ -454,14 +500,20 @@ export function sortSplatsByDepth(positions, viewMatrix, options = {}) {
     return { indices, depths: null, bypassed: true, order: "none", count };
   }
 
-  const scratch = options.scratch || null;
+  const scratch = opts.scratch || null;
   let indices;
   let depths;
   let keys;
   let tmpIndices;
   let tmpKeys;
   if (scratch) {
-    if (!scratch.indices || scratch.indices.length < count) {
+    if (
+      !scratch.indices || scratch.indices.length < count ||
+      !scratch.depths || scratch.depths.length < count ||
+      !scratch.keys || scratch.keys.length < count ||
+      !scratch.tmpIndices || scratch.tmpIndices.length < count ||
+      !scratch.tmpKeys || scratch.tmpKeys.length < count
+    ) {
       scratch.indices = new Uint32Array(count);
       scratch.depths = new Float32Array(count);
       scratch.keys = new Uint32Array(count);
@@ -484,10 +536,15 @@ export function sortSplatsByDepth(positions, viewMatrix, options = {}) {
     return { indices, depths, bypassed: false, order, count: 0 };
   }
 
-  const m2 = viewMatrix ? viewMatrix[2] : 0;
-  const m6 = viewMatrix ? viewMatrix[6] : 0;
-  const m10 = viewMatrix ? viewMatrix[10] : 1;
-  const m14 = viewMatrix ? viewMatrix[14] : 0;
+  const { m2, m6, m10, m14, degenerate } = extractCameraDepthRow(viewMatrix);
+  if (degenerate) {
+    const safeDepth = Number.isFinite(m14) ? m14 : 0;
+    for (let i = 0; i < count; i++) {
+      indices[i] = i;
+      depths[i] = safeDepth;
+    }
+    return { indices, depths, bypassed: true, order: "none", count };
+  }
 
   const frontToBack = order === "front-to-back";
 
@@ -496,9 +553,8 @@ export function sortSplatsByDepth(positions, viewMatrix, options = {}) {
     const zCam = m2 * positions[off] + m6 * positions[off + 1] + m10 * positions[off + 2] + m14;
     depths[i] = zCam;
     indices[i] = i;
-    // back-to-front => ascending zCam; front-to-back => descending zCam (invert bits)
-    const k = floatToSortableUint32(zCam);
-    keys[i] = frontToBack ? (~k >>> 0) : k;
+    // back-to-front => ascending zCam; front-to-back => descending zCam (invert finite bits only)
+    keys[i] = depthToSortableKey(zCam, frontToBack);
   }
 
   if (count <= 1) {
@@ -1077,6 +1133,7 @@ void main() {
     any(isnan(aSplatPos)) || any(isinf(aSplatPos)) ||
     any(isnan(aSplatScale)) || any(isinf(aSplatScale)) ||
     any(isnan(aSplatQuat)) || any(isinf(aSplatQuat)) ||
+    any(isnan(aSplatColor)) || any(isinf(aSplatColor)) ||
     isnan(aSplatWeight) || isinf(aSplatWeight) ||
     isnan(aSplatOpacity) || isinf(aSplatOpacity) ||
     isnan(aSplatPhase) || isinf(aSplatPhase);
@@ -1311,81 +1368,38 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   let sigmaRadius = Math.max(0.5, Number.isFinite(options.sigmaRadius) ? options.sigmaRadius : 3.0);
   let lowPassVar = Math.max(0.0, Number.isFinite(options.lowPassVar) ? options.lowPassVar : 0.3);
   let disposed = false;
+  let contextLost = false;
 
-  const vertShader = compileShader(gl, gl.VERTEX_SHADER, ASTRO_SPLAT_VERTEX_SHADER);
-  let fragShader = null;
-  let program = null;
-  try {
-    fragShader = compileShader(gl, gl.FRAGMENT_SHADER, ASTRO_SPLAT_FRAGMENT_SHADER);
-    program = gl.createProgram();
-    if (!program) {
-      throw new Error("Failed to allocate WebGL2 program object");
+  function isGlContextLost() {
+    try {
+      return typeof gl.isContextLost === "function" && Boolean(gl.isContextLost());
+    } catch {
+      return true;
     }
-    gl.attachShader(program, vertShader);
-    gl.attachShader(program, fragShader);
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      const log = gl.getProgramInfoLog(program) || "Unknown program link error";
-      throw new Error(`Astro-3DGS program link error: ${log}`);
-    }
-  } catch (err) {
-    if (program) gl.deleteProgram(program);
-    if (fragShader) gl.deleteShader(fragShader);
-    gl.deleteShader(vertShader);
-    throw err;
   }
 
-  const uniforms = {
-    uViewMatrix: gl.getUniformLocation(program, "uViewMatrix"),
-    uProjMatrix: gl.getUniformLocation(program, "uProjMatrix"),
-    uViewport: gl.getUniformLocation(program, "uViewport"),
-    uFocal: gl.getUniformLocation(program, "uFocal"),
-    uSigmaRadius: gl.getUniformLocation(program, "uSigmaRadius"),
-    uLowPassVar: gl.getUniformLocation(program, "uLowPassVar"),
-    uMode: gl.getUniformLocation(program, "uMode"),
-    uDimmingFactor: gl.getUniformLocation(program, "uDimmingFactor"),
-  };
+  function safeGlCall(fn) {
+    try {
+      fn();
+    } catch {
+      // Ignore GL teardown/state errors during unmount or context loss
+    }
+  }
 
-  // Allocate VAO + per-vertex quad VBO + per-instance attribute VBOs
-  const vao = gl.createVertexArray();
-  const quadVbo = gl.createBuffer();
-  const posVbo = gl.createBuffer();
-  const scaleVbo = gl.createBuffer();
-  const quatVbo = gl.createBuffer();
-  const colorVbo = gl.createBuffer();
-  const weightVbo = gl.createBuffer();
-  const opacityVbo = gl.createBuffer();
-  const phaseVbo = gl.createBuffer();
-
-  const allVbos = [quadVbo, posVbo, scaleVbo, quatVbo, colorVbo, weightVbo, opacityVbo, phaseVbo];
-
-  gl.bindVertexArray(vao);
-
-  // Location 0: Unit quad corners (TRIANGLE_STRIP, divisor 0)
-  const quadVerts = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
-  gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
-  gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
-  gl.enableVertexAttribArray(0);
-  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-  gl.vertexAttribDivisor(0, 0);
-
-  const bindInstancedAttrib = (vbo, loc, size) => {
-    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.enableVertexAttribArray(loc);
-    gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
-    gl.vertexAttribDivisor(loc, 1);
-  };
-
-  bindInstancedAttrib(posVbo, 1, 3);
-  bindInstancedAttrib(scaleVbo, 2, 3);
-  bindInstancedAttrib(quatVbo, 3, 4);
-  bindInstancedAttrib(colorVbo, 4, 4);
-  bindInstancedAttrib(weightVbo, 5, 1);
-  bindInstancedAttrib(opacityVbo, 6, 1);
-  bindInstancedAttrib(phaseVbo, 7, 1);
-
-  gl.bindVertexArray(null);
-  gl.bindBuffer(gl.ARRAY_BUFFER, null);
+  let vertShader = null;
+  let fragShader = null;
+  let program = null;
+  let uniforms = null;
+  let vao = null;
+  let quadVbo = null;
+  let posVbo = null;
+  let scaleVbo = null;
+  let quatVbo = null;
+  let colorVbo = null;
+  let weightVbo = null;
+  let opacityVbo = null;
+  let phaseVbo = null;
+  let allVbos = [];
 
   // Host-side mirrors and reusable scratch pools for Beer-Lambert depth re-ordering
   let splatCount = 0;
@@ -1395,6 +1409,118 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   let sortedScratch = null;
   let sortScratch = null;
   let lastSortState = null;
+
+  function releaseGpuResources({ callGl }) {
+    if (callGl) {
+      safeGlCall(() => gl.bindVertexArray(null));
+      safeGlCall(() => gl.bindBuffer(gl.ARRAY_BUFFER, null));
+      safeGlCall(() => gl.useProgram(null));
+      if (vao) safeGlCall(() => gl.deleteVertexArray(vao));
+      for (const vbo of allVbos) {
+        if (vbo) safeGlCall(() => gl.deleteBuffer(vbo));
+      }
+      if (vertShader) safeGlCall(() => gl.deleteShader(vertShader));
+      if (fragShader) safeGlCall(() => gl.deleteShader(fragShader));
+      if (program) safeGlCall(() => gl.deleteProgram(program));
+    }
+    vao = null;
+    quadVbo = null;
+    posVbo = null;
+    scaleVbo = null;
+    quatVbo = null;
+    colorVbo = null;
+    weightVbo = null;
+    opacityVbo = null;
+    phaseVbo = null;
+    allVbos = [];
+    vertShader = null;
+    fragShader = null;
+    program = null;
+    uniforms = null;
+    gpuAllocatedCount = 0;
+    lastSortState = null;
+  }
+
+  function initGpuResources() {
+    if (isGlContextLost()) {
+      throw new Error("Astro-3DGS WebGL2 context is lost");
+    }
+    try {
+      vertShader = compileShader(gl, gl.VERTEX_SHADER, ASTRO_SPLAT_VERTEX_SHADER);
+      fragShader = compileShader(gl, gl.FRAGMENT_SHADER, ASTRO_SPLAT_FRAGMENT_SHADER);
+      program = gl.createProgram();
+      if (!program) {
+        throw new Error("Failed to allocate WebGL2 program object");
+      }
+      gl.attachShader(program, vertShader);
+      gl.attachShader(program, fragShader);
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        const log = gl.getProgramInfoLog(program) || "Unknown program link error";
+        throw new Error(`Astro-3DGS program link error: ${log}`);
+      }
+
+      uniforms = {
+        uViewMatrix: gl.getUniformLocation(program, "uViewMatrix"),
+        uProjMatrix: gl.getUniformLocation(program, "uProjMatrix"),
+        uViewport: gl.getUniformLocation(program, "uViewport"),
+        uFocal: gl.getUniformLocation(program, "uFocal"),
+        uSigmaRadius: gl.getUniformLocation(program, "uSigmaRadius"),
+        uLowPassVar: gl.getUniformLocation(program, "uLowPassVar"),
+        uMode: gl.getUniformLocation(program, "uMode"),
+        uDimmingFactor: gl.getUniformLocation(program, "uDimmingFactor"),
+      };
+
+      // Allocate VAO + per-vertex quad VBO + per-instance attribute VBOs
+      vao = gl.createVertexArray();
+      quadVbo = gl.createBuffer();
+      posVbo = gl.createBuffer();
+      scaleVbo = gl.createBuffer();
+      quatVbo = gl.createBuffer();
+      colorVbo = gl.createBuffer();
+      weightVbo = gl.createBuffer();
+      opacityVbo = gl.createBuffer();
+      phaseVbo = gl.createBuffer();
+
+      allVbos = [quadVbo, posVbo, scaleVbo, quatVbo, colorVbo, weightVbo, opacityVbo, phaseVbo];
+      if (!vao || allVbos.some((vbo) => !vbo)) {
+        throw new Error("Failed to allocate WebGL2 VAO or buffer objects");
+      }
+
+      gl.bindVertexArray(vao);
+
+      // Location 0: Unit quad corners (TRIANGLE_STRIP, divisor 0)
+      const quadVerts = new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]);
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadVbo);
+      gl.bufferData(gl.ARRAY_BUFFER, quadVerts, gl.STATIC_DRAW);
+      gl.enableVertexAttribArray(0);
+      gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+      gl.vertexAttribDivisor(0, 0);
+
+      const bindInstancedAttrib = (vbo, loc, size) => {
+        gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, size, gl.FLOAT, false, 0, 0);
+        gl.vertexAttribDivisor(loc, 1);
+      };
+
+      bindInstancedAttrib(posVbo, 1, 3);
+      bindInstancedAttrib(scaleVbo, 2, 3);
+      bindInstancedAttrib(quatVbo, 3, 4);
+      bindInstancedAttrib(colorVbo, 4, 4);
+      bindInstancedAttrib(weightVbo, 5, 1);
+      bindInstancedAttrib(opacityVbo, 6, 1);
+      bindInstancedAttrib(phaseVbo, 7, 1);
+
+      gl.bindVertexArray(null);
+      gl.bindBuffer(gl.ARRAY_BUFFER, null);
+    } catch (err) {
+      releaseGpuResources({ callGl: !isGlContextLost() });
+      throw err;
+    }
+  }
+
+  initGpuResources();
 
   function ensureNotDisposed() {
     if (disposed) {
@@ -1412,6 +1538,7 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     phases,
     count,
   ) {
+    if (contextLost || isGlContextLost() || !allVbos.length) return false;
     const useSubData = count === gpuAllocatedCount && typeof gl.bufferSubData === "function";
     const uploadOne = (vbo, data) => {
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
@@ -1432,6 +1559,49 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     if (!useSubData) {
       gpuAllocatedCount = count;
     }
+    return true;
+  }
+
+  const canvas = gl.canvas && typeof gl.canvas.addEventListener === "function"
+    ? gl.canvas
+    : null;
+
+  function onContextLost(ev) {
+    if (disposed) return;
+    if (ev && typeof ev.preventDefault === "function") {
+      ev.preventDefault();
+    }
+    contextLost = true;
+    // Handles from the lost context are invalidated; drop references without calling gl.delete*.
+    releaseGpuResources({ callGl: false });
+  }
+
+  function onContextRestored() {
+    if (disposed || isGlContextLost()) return;
+    try {
+      initGpuResources();
+      contextLost = false;
+      if (hostData && splatCount > 0) {
+        uploadBuffersToGpu(
+          hostData.positions,
+          hostData.scales,
+          hostData.quaternions,
+          hostData.colors,
+          hostData.weights,
+          hostData.opacityKappas,
+          hostData.phases,
+          splatCount,
+        );
+      }
+    } catch {
+      contextLost = true;
+      releaseGpuResources({ callGl: false });
+    }
+  }
+
+  if (canvas) {
+    canvas.addEventListener("webglcontextlost", onContextLost);
+    canvas.addEventListener("webglcontextrestored", onContextRestored);
   }
 
   /**
@@ -1439,14 +1609,31 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
    */
   function uploadSplats(splatData) {
     ensureNotDisposed();
-    const count = splatData?.count ?? Math.floor((splatData?.positions?.length || 0) / 3);
-    splatCount = Math.max(0, count);
+    const posLen = Math.floor((splatData?.positions?.length || 0) / 3);
+    const rawCount = splatData?.count != null ? Number(splatData.count) : posLen;
+    const requestedCount = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
+    const availableCount = Math.min(
+      requestedCount,
+      posLen,
+      Math.floor((splatData?.scales?.length || 0) / 3),
+      Math.floor((splatData?.quaternions?.length || 0) / 4),
+      Math.floor((splatData?.colors?.length || 0) / 4),
+      splatData?.weights?.length || 0,
+      splatData?.opacityKappas != null ? (splatData.opacityKappas.length || 0) : requestedCount,
+      splatData?.phases != null ? (splatData.phases.length || 0) : requestedCount,
+    );
+    splatCount = Math.max(0, availableCount);
     splatVersion += 1;
     lastSortState = null;
     if (splatCount === 0) {
       hostData = null;
+      sortedScratch = null;
+      sortScratch = null;
       gpuAllocatedCount = 0;
-      return { count: 0, preserveViewState: true };
+      const lost = contextLost || isGlContextLost();
+      return lost
+        ? { count: 0, preserveViewState: true, contextLost: true }
+        : { count: 0, preserveViewState: true };
     }
     const positions = splatData.positions instanceof Float32Array
       ? splatData.positions
@@ -1482,8 +1669,19 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
 
     hostData = { positions, scales, quaternions, colors, weights, opacityKappas, phases };
     sortedScratch = null;
-    uploadBuffersToGpu(positions, scales, quaternions, colors, weights, opacityKappas, phases, splatCount);
-    return { count: splatCount, preserveViewState: true };
+    const uploaded = uploadBuffersToGpu(
+      positions,
+      scales,
+      quaternions,
+      colors,
+      weights,
+      opacityKappas,
+      phases,
+      splatCount,
+    );
+    return uploaded
+      ? { count: splatCount, preserveViewState: true }
+      : { count: splatCount, preserveViewState: true, contextLost: true };
   }
 
   /**
@@ -1498,11 +1696,13 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   }
 
   function reorderForBeerLambert(viewMatrix) {
-    if (!hostData || splatCount <= 1) return { sorted: false, sortCached: false };
-    const m2 = viewMatrix ? Number(viewMatrix[2]) || 0 : 0;
-    const m6 = viewMatrix ? Number(viewMatrix[6]) || 0 : 0;
-    const m10 = viewMatrix ? Number(viewMatrix[10]) || 0 : 1;
-    const m14 = viewMatrix ? Number(viewMatrix[14]) || 0 : 0;
+    if (!hostData || splatCount <= 1 || contextLost || isGlContextLost()) {
+      return { sorted: false, sortCached: false };
+    }
+    const { m2, m6, m10, m14, degenerate } = extractCameraDepthRow(viewMatrix);
+    if (degenerate) {
+      return { sorted: false, sortCached: false };
+    }
     if (
       lastSortState &&
       lastSortState.version === splatVersion &&
@@ -1516,12 +1716,16 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     if (!sortScratch) {
       sortScratch = { counts: new Uint32Array(65536) };
     }
-    const { indices } = sortSplatsByDepth(hostData.positions, viewMatrix, {
+    const sortRes = sortSplatsByDepth(hostData.positions, viewMatrix, {
       mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
       order: "back-to-front",
       count: splatCount,
       scratch: sortScratch,
     });
+    if (sortRes.bypassed) {
+      return { sorted: false, sortCached: false };
+    }
+    const { indices } = sortRes;
     if (!sortedScratch || sortedScratch.count !== splatCount) {
       sortedScratch = {
         count: splatCount,
@@ -1593,9 +1797,15 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     const activeMode = frame?.mode || mode;
     const isBeerLambert = activeMode === ASTRO_SPLAT_MODE_BEER_LAMBERT;
 
+    if (contextLost || isGlContextLost() || !program || !vao) {
+      return { mode: activeMode, splatCount: 0, sorted: false, sortCached: false, contextLost: true };
+    }
+
     if (frame?.viewport && typeof gl.viewport === "function") {
-      const vpW = Math.max(1, Math.floor(Number(frame.viewport[0]) || 1));
-      const vpH = Math.max(1, Math.floor(Number(frame.viewport[1]) || 1));
+      const rawVpW = Number(frame.viewport[0]);
+      const rawVpH = Number(frame.viewport[1]);
+      const vpW = Number.isFinite(rawVpW) ? Math.max(1, Math.floor(rawVpW)) : 1;
+      const vpH = Number.isFinite(rawVpH) ? Math.max(1, Math.floor(rawVpH)) : 1;
       gl.viewport(0, 0, vpW, vpH);
     }
 
@@ -1615,6 +1825,10 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
       return { mode: activeMode, splatCount: 0, sorted: false };
     }
 
+    if (!isValidMat4(frame?.viewMatrix) || !isValidMat4(frame?.projMatrix)) {
+      return { mode: activeMode, splatCount: 0, sorted: false, sortCached: false };
+    }
+
     let sorted = false;
     let sortCached = false;
     if (isBeerLambert) {
@@ -1623,45 +1837,54 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
       sortCached = sortRes.sortCached;
     }
 
-    gl.useProgram(program);
-    gl.bindVertexArray(vao);
-
-    gl.enable(gl.BLEND);
-    gl.depthMask(false);
-    if (isBeerLambert) {
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    } else {
-      gl.blendFunc(gl.ONE, gl.ONE);
-    }
-
     const viewMat = frame.viewMatrix instanceof Float32Array
       ? frame.viewMatrix
       : new Float32Array(frame.viewMatrix);
     const projMat = frame.projMatrix instanceof Float32Array
       ? frame.projMatrix
       : new Float32Array(frame.projMatrix);
-
-    gl.uniformMatrix4fv(uniforms.uViewMatrix, false, viewMat);
-    gl.uniformMatrix4fv(uniforms.uProjMatrix, false, projMat);
-    gl.uniform2f(uniforms.uViewport, frame.viewport[0], frame.viewport[1]);
-    gl.uniform2f(uniforms.uFocal, frame.focal[0], frame.focal[1]);
+    const vpX = Number.isFinite(Number(frame?.viewport?.[0])) ? Math.max(1.0, Number(frame.viewport[0])) : 1.0;
+    const vpY = Number.isFinite(Number(frame?.viewport?.[1])) ? Math.max(1.0, Number(frame.viewport[1])) : 1.0;
+    const focalX = Number.isFinite(Number(frame?.focal?.[0])) ? Math.max(1.0, Number(frame.focal[0])) : 1.0;
+    const focalY = Number.isFinite(Number(frame?.focal?.[1])) ? Math.max(1.0, Number(frame.focal[1])) : 1.0;
     const activeSigmaRadius = Math.max(
       0.5,
-      Number.isFinite(frame.sigmaRadius) ? frame.sigmaRadius : sigmaRadius,
+      Number.isFinite(frame?.sigmaRadius) ? frame.sigmaRadius : sigmaRadius,
     );
     const activeLowPassVar = Math.max(
       0.0,
-      Number.isFinite(frame.lowPassVar) ? frame.lowPassVar : lowPassVar,
+      Number.isFinite(frame?.lowPassVar) ? frame.lowPassVar : lowPassVar,
     );
-    gl.uniform1f(uniforms.uSigmaRadius, activeSigmaRadius);
-    gl.uniform1f(uniforms.uLowPassVar, activeLowPassVar);
-    gl.uniform1i(uniforms.uMode, isBeerLambert ? 1 : 0);
-    gl.uniform1f(uniforms.uDimmingFactor, frame.dimmingFactor ?? 1.0);
+    const activeDimmingFactor = Number.isFinite(frame?.dimmingFactor)
+      ? Math.max(0.0, frame.dimmingFactor)
+      : 1.0;
 
-    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, splatCount);
+    try {
+      gl.useProgram(program);
+      gl.bindVertexArray(vao);
 
-    gl.bindVertexArray(null);
-    gl.depthMask(true);
+      gl.enable(gl.BLEND);
+      gl.depthMask(false);
+      if (isBeerLambert) {
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      } else {
+        gl.blendFunc(gl.ONE, gl.ONE);
+      }
+
+      gl.uniformMatrix4fv(uniforms.uViewMatrix, false, viewMat);
+      gl.uniformMatrix4fv(uniforms.uProjMatrix, false, projMat);
+      gl.uniform2f(uniforms.uViewport, vpX, vpY);
+      gl.uniform2f(uniforms.uFocal, focalX, focalY);
+      gl.uniform1f(uniforms.uSigmaRadius, activeSigmaRadius);
+      gl.uniform1f(uniforms.uLowPassVar, activeLowPassVar);
+      gl.uniform1i(uniforms.uMode, isBeerLambert ? 1 : 0);
+      gl.uniform1f(uniforms.uDimmingFactor, activeDimmingFactor);
+
+      gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, splatCount);
+    } finally {
+      safeGlCall(() => gl.bindVertexArray(null));
+      safeGlCall(() => gl.depthMask(true));
+    }
     return { mode: activeMode, splatCount, sorted, sortCached };
   }
 
@@ -1681,21 +1904,16 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   function dispose() {
     if (disposed) return;
     disposed = true;
-    gl.bindVertexArray(null);
-    gl.bindBuffer(gl.ARRAY_BUFFER, null);
-    gl.useProgram(null);
-    if (vao) gl.deleteVertexArray(vao);
-    for (const vbo of allVbos) {
-      if (vbo) gl.deleteBuffer(vbo);
+    if (canvas && typeof canvas.removeEventListener === "function") {
+      safeGlCall(() => canvas.removeEventListener("webglcontextlost", onContextLost));
+      safeGlCall(() => canvas.removeEventListener("webglcontextrestored", onContextRestored));
     }
-    if (vertShader) gl.deleteShader(vertShader);
-    if (fragShader) gl.deleteShader(fragShader);
-    if (program) gl.deleteProgram(program);
+    const lost = contextLost || isGlContextLost();
+    releaseGpuResources({ callGl: !lost });
     hostData = null;
     sortedScratch = null;
     sortScratch = null;
     lastSortState = null;
-    gpuAllocatedCount = 0;
     splatCount = 0;
   }
 
@@ -1706,6 +1924,7 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     setMode,
     getMode: () => mode,
     getSplatCount: () => splatCount,
+    isContextLost: () => contextLost || isGlContextLost(),
     isDisposed: () => disposed,
     getShaderSources: () => ({
       vertex: ASTRO_SPLAT_VERTEX_SHADER,

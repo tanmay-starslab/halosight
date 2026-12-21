@@ -727,4 +727,337 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
 
     renderer.dispose();
   });
+
+  test('sortSplatsByDepth handles NaN, -NaN, +/-Infinity, f32 overflow, -0.0, and tie stability in both orders', () => {
+    const viewMat = viewMatrixFromQuatAndTranslation([0, 0, 0, 1], [0, 0, 0]);
+    const positions = new Float32Array([
+      0, 0, 5,           // 0: finite +5
+      0, 0, Number.NaN,  // 1: +NaN
+      0, 0, -0.0,        // 2: -0.0
+      0, 0, 5,           // 3: finite +5 (tie with 0)
+      0, 0, Infinity,    // 4: +Infinity
+      0, 0, 0.0,         // 5: +0.0 (tie with 2)
+      0, 0, -10,         // 6: finite -10
+      0, 0, -Infinity,   // 7: -Infinity
+      0, 0, -Number.NaN, // 8: -NaN
+      0, 0, 1e40,        // 9: f32 overflow (+Infinity in float32)
+    ]);
+
+    const b2f = sortSplatsByDepth(positions, viewMat, {
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+      order: 'back-to-front',
+    });
+    assert.equal(b2f.bypassed, false);
+    // Finite entries first in ascending zCam with stable tie order (2 before 5, 0 before 3);
+    // all non-finite entries stably grouped at the tail (1, 4, 7, 8, 9).
+    assert.deepEqual(Array.from(b2f.indices), [6, 2, 5, 0, 3, 1, 4, 7, 8, 9]);
+
+    const f2b = sortSplatsByDepth(positions, viewMat, {
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+      order: 'front-to-back',
+    });
+    assert.equal(f2b.bypassed, false);
+    // Finite entries first in descending zCam with stable tie order (0 before 3, 2 before 5);
+    // all non-finite entries still stably grouped at the tail (1, 4, 7, 8, 9).
+    assert.deepEqual(Array.from(f2b.indices), [0, 3, 2, 5, 6, 1, 4, 7, 8, 9]);
+
+    // Also test a negative-sign NaN bit pattern explicitly in a Float64 array-like input
+    const negNanView = new DataView(new ArrayBuffer(4));
+    negNanView.setUint32(0, 0xffc00001, false);
+    const negNan = negNanView.getFloat32(0, false);
+    assert.ok(Number.isNaN(negNan));
+    const mixedPos = [0, 0, 1, 0, 0, negNan, 0, 0, -2];
+    const negNanRes = sortSplatsByDepth(mixedPos, viewMat, {
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+      order: 'back-to-front',
+    });
+    assert.deepEqual(Array.from(negNanRes.indices), [2, 0, 1]);
+  });
+
+  test('sortSplatsByDepth guards empty, single, NaN-single, short/null, count overrides, and degenerate camera vectors', () => {
+    const viewMat = viewMatrixFromQuatAndTranslation([0, 0, 0, 1], [0, 0, -10]);
+
+    // Empty and null positions
+    const empty = sortSplatsByDepth(new Float32Array(0), viewMat);
+    assert.equal(empty.count, 0);
+    assert.equal(empty.indices.length, 0);
+    assert.equal(empty.depths!.length, 0);
+    const nullPos = sortSplatsByDepth(null as unknown as Float32Array, viewMat);
+    assert.equal(nullPos.count, 0);
+    assert.equal(nullPos.indices.length, 0);
+
+    // Single valid splat and single NaN splat
+    const oneValid = sortSplatsByDepth(new Float32Array([0, 0, -5]), viewMat);
+    assert.equal(oneValid.count, 1);
+    assert.deepEqual(Array.from(oneValid.indices), [0]);
+    assert.equal(oneValid.depths![0], -15);
+    assert.equal(oneValid.bypassed, false);
+
+    const oneNan = sortSplatsByDepth(new Float32Array([0, Number.NaN, -5]), viewMat);
+    assert.equal(oneNan.count, 1);
+    assert.deepEqual(Array.from(oneNan.indices), [0]);
+    assert.ok(Number.isNaN(oneNan.depths![0]));
+
+    // Bad options.count values
+    const threePos = new Float32Array([0, 0, 3, 0, 0, 1, 0, 0, 2]);
+    assert.equal(sortSplatsByDepth(threePos, viewMat, { count: Number.NaN }).count, 0);
+    assert.equal(sortSplatsByDepth(threePos, viewMat, { count: -4 }).count, 0);
+    assert.deepEqual(
+      Array.from(sortSplatsByDepth(threePos, viewMat, { count: Infinity }).indices),
+      [1, 2, 0],
+    );
+
+    // Partial scratch pool must not throw
+    const partialScratch = { indices: new Uint32Array(1) };
+    const scratchRes = sortSplatsByDepth(threePos, viewMat, { scratch: partialScratch });
+    assert.deepEqual(Array.from(scratchRes.indices), [1, 2, 0]);
+
+    // Degenerate camera matrices: zero-length depth vector, NaN entry, Infinity entry, short array
+    const degenerateMatrices: Array<ArrayLike<number>> = [
+      new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, -7, 1]),
+      new Float32Array([1, 0, Number.NaN, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, -10, 1]),
+      new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, Infinity, 0, 0, 0, -10, 1]),
+      [],
+    ];
+    for (const badView of degenerateMatrices) {
+      const res = sortSplatsByDepth(threePos, badView, { mode: ASTRO_SPLAT_MODE_BEER_LAMBERT });
+      assert.equal(res.bypassed, true);
+      assert.equal(res.order, 'none');
+      assert.deepEqual(Array.from(res.indices), [0, 1, 2]);
+      for (let i = 0; i < res.count; i++) {
+        assert.ok(Number.isFinite(res.depths![i]), 'degenerate camera fallback must emit finite depths');
+      }
+    }
+
+    // Null viewMatrix retains identity default along +Z
+    const nullViewRes = sortSplatsByDepth(threePos, null as unknown as Float32Array);
+    assert.equal(nullViewRes.bypassed, false);
+    assert.deepEqual(Array.from(nullViewRes.indices), [1, 2, 0]);
+  });
+
+  test('WebGL2 renderer guards empty, single, short/NaN buffers, bad frames, and aSplatColor NaN/Inf', () => {
+    assert.ok(
+      ASTRO_SPLAT_VERTEX_SHADER.includes('any(isnan(aSplatColor)) || any(isinf(aSplatColor))'),
+      'Vertex shader must cull splats with non-finite colors',
+    );
+
+    const mock = createMockWebGL2Context();
+    const renderer = createAstroSplatWebGL2Renderer(mock.gl as unknown as WebGL2RenderingContext, {
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+    });
+    const viewMat = viewMatrixFromQuatAndTranslation([0, 0, 0, 1], [0, 0, -25]);
+    const projMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+    // Empty render clears framebuffer without drawing
+    const emptyRes = renderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [640, 480],
+      focal: [320, 240],
+      clearValue: { r: 0, g: 0, b: 0, a: 1 },
+    });
+    assert.equal(emptyRes.splatCount, 0);
+    assert.equal(mock.drawCalls.length, 0);
+    assert.equal(mock.clearCalls.length, 1);
+
+    // Non-finite count clamps to 0
+    assert.equal(renderer.uploadSplats({ count: Number.NaN, positions: new Float32Array(9) }).count, 0);
+    assert.equal(renderer.getSplatCount(), 0);
+
+    // Single-splat upload and Beer-Lambert render skips sort and draws 1 instance
+    const single = packCgsSplats([{ position: [0, 0, -5], scale: [1, 1, 1], weight: 4 }]);
+    assert.equal(renderer.uploadProgressivePrefix(single, 1.0).count, 1);
+    const singleRes = renderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [640, 480],
+      focal: [320, 240],
+    });
+    assert.equal(singleRes.splatCount, 1);
+    assert.equal(singleRes.sorted, false);
+    assert.equal(mock.drawCalls.length, 1);
+    assert.equal(mock.drawCalls[0].instances, 1);
+
+    // Short/mismatched buffers clamp to shortest available attribute array
+    const clamped = renderer.uploadSplats({
+      count: 10,
+      positions: new Float32Array(6),
+      scales: new Float32Array(6).fill(1),
+      quaternions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1]),
+      colors: new Float32Array(8).fill(0.5),
+      weights: new Float32Array([1, 2]),
+    });
+    assert.equal(clamped.count, 2);
+    assert.equal(renderer.getSplatCount(), 2);
+
+    // Invalid/NaN/short viewMatrix or projMatrix skips draw safely
+    const drawsBeforeBad = mock.drawCalls.length;
+    const nanView = new Float32Array(viewMat);
+    nanView[12] = Number.NaN;
+    assert.equal(
+      renderer.render({ viewMatrix: nanView, projMatrix: projMat, viewport: [640, 480], focal: [320, 240] }).splatCount,
+      0,
+    );
+    assert.equal(
+      renderer.render({ viewMatrix: viewMat, projMatrix: new Float32Array(4), viewport: [640, 480], focal: [320, 240] }).splatCount,
+      0,
+    );
+    assert.equal(mock.drawCalls.length, drawsBeforeBad);
+
+    // Degenerate zero-length camera depth row does not sort or throw
+    const zeroDepthView = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, -5, 1]);
+    const degRes = renderer.render({
+      viewMatrix: zeroDepthView,
+      projMatrix: projMat,
+      viewport: [Number.NaN, -5],
+      focal: [Number.NaN, 0],
+      dimmingFactor: Number.NaN,
+    });
+    assert.equal(degRes.sorted, false);
+    assert.equal(degRes.sortCached, false);
+    assert.equal(degRes.splatCount, 2);
+
+    // Uploading empty clears active splat count
+    assert.equal(renderer.uploadSplats({ count: 0 }).count, 0);
+    assert.equal(renderer.getSplatCount(), 0);
+
+    renderer.dispose();
+    assert.deepEqual(mock.deleted.buffers, mock.allocated.buffers);
+  });
+
+  test('WebGL2 renderer handles context loss, restore, partial-init cleanup, and throwing dispose without leaks', () => {
+    // 1. Already-lost context rejects construction cleanly without allocating resources
+    const alreadyLostMock = createMockWebGL2Context();
+    const alreadyLostGl = { ...alreadyLostMock.gl, isContextLost: () => true };
+    assert.throws(
+      () => createAstroSplatWebGL2Renderer(alreadyLostGl as unknown as WebGL2RenderingContext),
+      /context is lost/i,
+    );
+    assert.equal(alreadyLostMock.allocated.shaders.size, 0);
+    assert.equal(alreadyLostMock.allocated.buffers.size, 0);
+
+    // 2. Partial allocation failure cleans up shaders, program, VAO, and created VBOs
+    const partialMock = createMockWebGL2Context();
+    let bufCalls = 0;
+    const partialGl = {
+      ...partialMock.gl,
+      createBuffer: () => {
+        bufCalls += 1;
+        return bufCalls === 4 ? null : partialMock.gl.createBuffer();
+      },
+    };
+    assert.throws(
+      () => createAstroSplatWebGL2Renderer(partialGl as unknown as WebGL2RenderingContext),
+      /allocate WebGL2/i,
+    );
+    assert.deepEqual(partialMock.deleted.shaders, partialMock.allocated.shaders);
+    assert.deepEqual(partialMock.deleted.programs, partialMock.allocated.programs);
+    assert.deepEqual(partialMock.deleted.vaos, partialMock.allocated.vaos);
+    assert.deepEqual(partialMock.deleted.buffers, partialMock.allocated.buffers);
+
+    // 3. Context loss + restore lifecycle via canvas listeners
+    const listeners = new Map<string, Set<(ev?: { preventDefault?: () => void }) => void>>();
+    const canvas = {
+      addEventListener: (type: string, fn: (ev?: { preventDefault?: () => void }) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev?: { preventDefault?: () => void }) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    const fire = (type: string, ev?: { preventDefault?: () => void }) => {
+      for (const fn of listeners.get(type) ?? []) fn(ev);
+    };
+
+    let lostFlag = false;
+    const mock = createMockWebGL2Context();
+    const gl = {
+      ...mock.gl,
+      canvas,
+      isContextLost: () => lostFlag,
+    };
+    const renderer = createAstroSplatWebGL2Renderer(gl as unknown as WebGL2RenderingContext);
+    assert.equal(listeners.get('webglcontextlost')?.size, 1);
+    assert.equal(listeners.get('webglcontextrestored')?.size, 1);
+
+    const packed = packCgsSplats([
+      { position: [0, 0, -5], scale: [1, 1, 1], weight: 6 },
+      { position: [1, 0, -10], scale: [2, 1, 1], weight: 3 },
+    ]);
+    renderer.uploadProgressivePrefix(packed, 1.0);
+    const viewMat = viewMatrixFromQuatAndTranslation([0, 0, 0, 1], [0, 0, -20]);
+    const projMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+    // Trigger webglcontextlost
+    let prevented = false;
+    lostFlag = true;
+    fire('webglcontextlost', { preventDefault: () => { prevented = true; } });
+    assert.equal(prevented, true);
+    assert.equal(renderer.isContextLost(), true);
+
+    const drawsBeforeLost = mock.drawCalls.length;
+    const lostRender = renderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [640, 480],
+      focal: [320, 240],
+    });
+    assert.equal(lostRender.contextLost, true);
+    assert.equal(lostRender.splatCount, 0);
+    assert.equal(mock.drawCalls.length, drawsBeforeLost);
+
+    const lostUpload = renderer.uploadProgressivePrefix(packed, 1.0);
+    assert.equal(lostUpload.count, 2);
+    assert.equal(renderer.getSplatCount(), 2);
+
+    // Restore context: rebuilds pipeline and re-uploads host splats
+    const allocsBeforeRestore = mock.allocated.buffers.size;
+    lostFlag = false;
+    fire('webglcontextrestored');
+    assert.equal(renderer.isContextLost(), false);
+    assert.ok(mock.allocated.buffers.size > allocsBeforeRestore);
+
+    const restoredRender = renderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [640, 480],
+      focal: [320, 240],
+    });
+    assert.equal(restoredRender.contextLost, undefined);
+    assert.equal(restoredRender.splatCount, 2);
+    assert.equal(mock.drawCalls.length, drawsBeforeLost + 1);
+
+    // Disposing while context is lost removes listeners, skips dead GL delete calls, and does not throw
+    const deletedBeforeLostDispose = mock.deleted.buffers.size;
+    lostFlag = true;
+    fire('webglcontextlost', { preventDefault: () => {} });
+    assert.doesNotThrow(() => renderer.dispose());
+    assert.equal(renderer.isDisposed(), true);
+    assert.equal(listeners.get('webglcontextlost')?.size, 0);
+    assert.equal(listeners.get('webglcontextrestored')?.size, 0);
+    assert.equal(mock.deleted.buffers.size, deletedBeforeLostDispose);
+
+    // 4. Throwing gl.deleteBuffer during unmount still frees remaining resources without uncaught throw
+    const throwMock = createMockWebGL2Context();
+    let thrownOnce = false;
+    const throwGl = {
+      ...throwMock.gl,
+      deleteBuffer: (id: number) => {
+        if (!thrownOnce) {
+          thrownOnce = true;
+          throw new Error('simulated driver teardown error');
+        }
+        throwMock.gl.deleteBuffer(id);
+      },
+    };
+    const throwRenderer = createAstroSplatWebGL2Renderer(throwGl as unknown as WebGL2RenderingContext);
+    assert.doesNotThrow(() => throwRenderer.dispose());
+    assert.equal(throwRenderer.isDisposed(), true);
+    assert.equal(thrownOnce, true);
+    assert.deepEqual(throwMock.deleted.vaos, throwMock.allocated.vaos);
+    assert.deepEqual(throwMock.deleted.shaders, throwMock.allocated.shaders);
+    assert.deepEqual(throwMock.deleted.programs, throwMock.allocated.programs);
+    assert.equal(throwMock.deleted.buffers.size, throwMock.allocated.buffers.size - 1);
+  });
 });
