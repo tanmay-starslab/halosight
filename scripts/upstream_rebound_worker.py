@@ -16,16 +16,107 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
+import re
 import sys
 import time
 from typing import Any, Dict, List, Optional
 
+_MAX_STDIN_CHARS = 16 * 1024 * 1024
+_MAX_BODIES = 512
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
+
+
+def _parse_finite_float(mapping: Dict[str, Any], key: str, default: float) -> float:
+    raw = mapping.get(key, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be a finite number, not bool")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Parameter '{key}' must be finite") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Parameter '{key}' must be finite")
+    return val
+
+
+def _parse_int(mapping: Dict[str, Any], key: str, default: int) -> int:
+    raw = mapping.get(key, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be an integer, not bool")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"Parameter '{key}' must be a finite integer")
+        return int(raw)
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be an integer") from exc
+    raise ValueError(f"Parameter '{key}' must be an integer")
+
+
+def _parse_bool(mapping: Dict[str, Any], key: str, default: bool) -> bool:
+    raw = mapping.get(key, default)
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be a boolean")
+    return raw
+
 
 def _safe_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -50,13 +141,26 @@ def run_upstream_rebound(payload: Dict[str, Any]) -> Dict[str, Any]:
     try:
         import rebound  # type: ignore[import-not-found]
     except Exception as exc:
-        raise RuntimeError(f"Upstream Python package 'rebound' is not available: {exc}") from exc
+        raise RuntimeError(
+            f"Upstream Python package 'rebound' is not available: {_redact_secrets(str(exc))}"
+        ) from exc
+
+    if not isinstance(payload, dict):
+        raise ValueError("Input JSON must be an object")
 
     bodies_in = payload.get("bodies")
     if not isinstance(bodies_in, list) or len(bodies_in) < 2:
         raise ValueError("Payload 'bodies' must be a list of at least 2 particles")
+    if len(bodies_in) > _MAX_BODIES:
+        raise ValueError(f"Payload 'bodies' exceeds maximum count of {_MAX_BODIES}")
 
-    integrator_req = str(payload.get("integrator", "whfast")).strip().lower()
+    integrator_raw = payload.get("integrator", "whfast")
+    if integrator_raw is None:
+        integrator_req = "whfast"
+    elif isinstance(integrator_raw, str):
+        integrator_req = integrator_raw.strip().lower()
+    else:
+        raise ValueError("Parameter 'integrator' must be a string")
     if integrator_req in ("velocity_verlet", "leapfrog"):
         rebound_integrator = "leapfrog"
     elif integrator_req == "whfast":
@@ -64,13 +168,15 @@ def run_upstream_rebound(payload: Dict[str, Any]) -> Dict[str, Any]:
     else:
         raise ValueError(f"Unsupported integrator '{integrator_req}'")
 
-    t_end_code = _safe_float(payload.get("t_end_code"), 0.0)
-    dt_code = _safe_float(payload.get("dt_code"), 0.0)
-    time_scale = _safe_float(payload.get("time_scale"), 1.0 / (2.0 * math.pi))
-    softening = max(0.0, _safe_float(payload.get("softening"), 0.0))
-    n_samples = max(2, min(400, int(payload.get("n_samples", 180))))
-    enable_megno = bool(payload.get("enable_megno", True))
-    tracked_idx = int(payload.get("tracked_body_index", 1))
+    t_end_code = _parse_finite_float(payload, "t_end_code", 0.0)
+    dt_code = _parse_finite_float(payload, "dt_code", 0.0)
+    time_scale = _parse_finite_float(payload, "time_scale", 1.0 / (2.0 * math.pi))
+    softening = _parse_finite_float(payload, "softening", 0.0)
+    if softening < 0.0:
+        raise ValueError("softening must be a finite non-negative number")
+    n_samples = max(2, min(400, _parse_int(payload, "n_samples", 180)))
+    enable_megno = _parse_bool(payload, "enable_megno", True)
+    tracked_idx = _parse_int(payload, "tracked_body_index", 1)
 
     if t_end_code <= 0.0 or dt_code <= 0.0 or time_scale <= 0.0:
         raise ValueError("t_end_code, dt_code, and time_scale must be finite positive numbers")
@@ -92,18 +198,24 @@ def run_upstream_rebound(payload: Dict[str, Any]) -> Dict[str, Any]:
     for idx, b in enumerate(bodies_in):
         if not isinstance(b, dict):
             raise ValueError(f"Body entry {idx} must be an object")
-        m = _safe_float(b.get("mass"), -1.0)
+        m = _parse_finite_float(b, "mass", -1.0)
         if m < 0.0:
             raise ValueError(f"Body {idx} has invalid mass")
-        x = _safe_float(b.get("x"), 0.0)
-        y = _safe_float(b.get("y"), 0.0)
-        z = _safe_float(b.get("z"), 0.0)
-        vx = _safe_float(b.get("vx"), 0.0)
-        vy = _safe_float(b.get("vy"), 0.0)
-        vz = _safe_float(b.get("vz"), 0.0)
+        x = _parse_finite_float(b, "x", 0.0)
+        y = _parse_finite_float(b, "y", 0.0)
+        z = _parse_finite_float(b, "z", 0.0)
+        vx = _parse_finite_float(b, "vx", 0.0)
+        vy = _parse_finite_float(b, "vy", 0.0)
+        vz = _parse_finite_float(b, "vz", 0.0)
+        raw_name = b.get("name")
+        if raw_name is not None and not isinstance(raw_name, str):
+            raise ValueError(f"Body {idx} field 'name' must be a string")
+        raw_color = b.get("color")
+        if raw_color is not None and not isinstance(raw_color, str):
+            raise ValueError(f"Body {idx} field 'color' must be a string")
         sim.add(m=m, x=x, y=y, z=z, vx=vx, vy=vy, vz=vz)
-        names.append(str(b.get("name") or f"Body {idx}"))
-        colors.append(str(b.get("color") or "#38bdf8"))
+        names.append(raw_name or f"Body {idx}")
+        colors.append(raw_color or "#38bdf8")
         masses.append(m)
 
     sim.move_to_com()
@@ -308,10 +420,16 @@ def _reject_non_finite(token: str) -> Any:
 def main() -> int:
     real_stdout = sys.stdout
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+        if len(raw) > _MAX_STDIN_CHARS:
+            raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
         if not raw.strip():
             raise ValueError("Empty stdin payload")
-        payload = json.loads(raw, parse_constant=_reject_non_finite)
+        try:
+            payload = json.loads(raw, parse_constant=_reject_non_finite)
+            _assert_finite_json(payload)
+        except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError, OSError) as exc:
+            raise ValueError(f"Invalid JSON payload: {exc}") from exc
         if not isinstance(payload, dict):
             raise ValueError("Input JSON must be an object")
         with contextlib.redirect_stdout(sys.stderr):
@@ -321,10 +439,11 @@ def main() -> int:
         real_stdout.flush()
         return 0
     except Exception as exc:
-        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        safe_err = _redact_secrets(str(exc))
+        err = {"ok": False, "error": safe_err, "error_code": type(exc).__name__}
         real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
         real_stdout.flush()
-        sys.stderr.write(f"upstream_rebound_worker error: {exc}\n")
+        sys.stderr.write(f"upstream_rebound_worker error: {safe_err}\n")
         return 1
 
 

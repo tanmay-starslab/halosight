@@ -16,12 +16,14 @@ Contract:
 
 from __future__ import annotations
 
+import contextlib
 import importlib
 import importlib.metadata
 import importlib.util
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -31,6 +33,144 @@ from typing import Any
 
 G_ASTRO = 4.300917270036e-6  # kpc * (km/s)^2 / M_sun
 RHO_CRIT_100_KPC3 = 277.536627  # M_sun / kpc^3 for h = 1
+_MAX_STDIN_CHARS = 16 * 1024 * 1024
+_LOG_HOST_MASS_LIMIT = 50.0
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+_KNOWN_NUMERIC_PARAMS = (
+    "log_host_mass",
+    "redshift",
+    "concentration",
+    "target_spin",
+    "n_particles",
+    "h0",
+    "omega_m",
+    "omega_l",
+    "seed",
+    "fof_linking_length",
+    "fof_fraction",
+    "min_halo_particles",
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
+
+
+def _is_within(child: Path, root: Path) -> bool:
+    try:
+        return child.is_relative_to(root)
+    except AttributeError:
+        try:
+            child.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
+
+def _enforce_data_roots(path: Path, label: str) -> None:
+    """If CGS_DATA_ROOTS is configured, require a resolved path to stay inside it."""
+    env_roots = os.environ.get("CGS_DATA_ROOTS", "").strip()
+    if not env_roots:
+        return
+    roots: list[Path] = []
+    for entry in env_roots.split(os.pathsep):
+        entry = entry.strip()
+        if not entry or "\x00" in entry:
+            continue
+        try:
+            rc = Path(os.path.expanduser(entry)).resolve(strict=True)
+            if rc.is_dir():
+                roots.append(rc)
+        except OSError:
+            continue
+    if not roots:
+        raise ValueError(f"Invalid {label}: no valid CGS_DATA_ROOTS directories configured")
+    canonical = path.resolve(strict=False)
+    if not any(_is_within(canonical, root) for root in roots):
+        raise ValueError(f"Invalid {label}: '{path.name}' is outside allowed data roots")
+
+
+def _validate_file_path(raw_path: Any) -> str | None:
+    if raw_path is None or raw_path == "":
+        return None
+    if not isinstance(raw_path, str):
+        raise ValueError("Parameter 'file_path' must be a string path")
+    trimmed = raw_path.strip()
+    if not trimmed:
+        return None
+    if "\x00" in trimmed:
+        raise ValueError("Invalid 'file_path': contains NUL byte")
+    if trimmed.startswith("-"):
+        raise ValueError("Invalid 'file_path': leading '-' is not permitted")
+    p = Path(trimmed)
+    if ".." in p.parts:
+        raise ValueError("Invalid 'file_path': path traversal ('..') is not permitted")
+    _enforce_data_roots(p, "file_path")
+    if p.is_dir():
+        raise ValueError("Invalid 'file_path': directory path is not permitted")
+    return trimmed
+
+
+def _sanitized_subprocess_env() -> dict[str, str]:
+    allowed = ("PATH", "HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH")
+    env: dict[str, str] = {}
+    for key in allowed:
+        val = os.environ.get(key)
+        if val is not None and not _SECRET_ENV_KEY_RE.search(key):
+            env[key] = val
+    return env
+
+
+def _validate_params(params: dict[str, Any]) -> None:
+    for key in _KNOWN_NUMERIC_PARAMS:
+        if key not in params or params[key] is None:
+            continue
+        raw = params[key]
+        if isinstance(raw, bool):
+            raise ValueError(f"Parameter '{key}' must be a finite number, not bool")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be a finite number") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"Parameter '{key}' must be finite")
+        if key == "log_host_mass" and abs(val) > _LOG_HOST_MASS_LIMIT:
+            raise ValueError(f"Parameter 'log_host_mass' must be within [-{_LOG_HOST_MASS_LIMIT}, {_LOG_HOST_MASS_LIMIT}]")
 
 
 def _probe_pkg(import_name: str, dist_name: str | None = None) -> dict[str, Any]:
@@ -57,7 +197,7 @@ def _probe_pkg(import_name: str, dist_name: str | None = None) -> dict[str, Any]
 
 def _find_rockstar_binary() -> str | None:
     env_exe = os.environ.get("ROCKSTAR_EXE", "").strip()
-    if env_exe and os.path.isfile(env_exe) and os.access(env_exe, os.X_OK):
+    if env_exe and "\x00" not in env_exe and os.path.isfile(env_exe) and os.access(env_exe, os.X_OK):
         return env_exe
     for name in ("rockstar", "rockstar-galaxies"):
         found = shutil.which(name)
@@ -67,18 +207,24 @@ def _find_rockstar_binary() -> str | None:
 
 
 def _safe_float(val: Any, default: float) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
+    if isinstance(val, bool):
+        return default
     try:
+        if isinstance(val, float) and not math.isfinite(val):
+            return default
         n = int(val)
         return max(lo, min(hi, n))
-    except Exception:
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -114,7 +260,7 @@ def _analyze_uploaded_rows(rows: list[dict[str, Any]], host_mass: float) -> dict
             m_val = _safe_float(r.get("m_sub"), float("nan"))
         elif "log_m_vir" in r:
             lm = _safe_float(r.get("log_m_vir"), float("nan"))
-            if math.isfinite(lm):
+            if math.isfinite(lm) and abs(lm) <= 300.0:
                 m_val = 10.0**lm
         elif "log_mu" in r:
             lmu = _safe_float(r.get("log_mu"), float("nan"))
@@ -124,7 +270,7 @@ def _analyze_uploaded_rows(rows: list[dict[str, Any]], host_mass: float) -> dict
             mu = _safe_float(r.get("mu"), float("nan"))
             if math.isfinite(mu) and mu > 0:
                 sub_log_mus.append(math.log10(mu))
-        if m_val is not None and math.isfinite(m_val) and m_val > 0 and host_mass > 0:
+        if m_val is not None and math.isfinite(m_val) and m_val > 0 and math.isfinite(host_mass) and host_mass > 0:
             masses_msun.append(m_val)
             sub_log_mus.append(math.log10(m_val / host_mass))
         if "spin_bullock" in r:
@@ -161,7 +307,7 @@ def _run_pynbody_halo_analysis(
     import numpy as np
     import pynbody  # type: ignore
 
-    log_m = _safe_float(params.get("log_host_mass"), 12.08)
+    log_m = max(-_LOG_HOST_MASS_LIMIT, min(_LOG_HOST_MASS_LIMIT, _safe_float(params.get("log_host_mass"), 12.08)))
     z = max(0.0, _safe_float(params.get("redshift"), 0.0))
     c_vir = max(2.5, min(25.0, _safe_float(params.get("concentration"), 10.5)))
     target_spin = max(0.005, min(0.15, _safe_float(params.get("target_spin"), 0.036)))
@@ -282,7 +428,7 @@ def _run_ytree_analysis(
 ) -> dict[str, Any]:
     import ytree  # type: ignore
 
-    log_m = _safe_float(params.get("log_host_mass"), 12.08)
+    log_m = max(-_LOG_HOST_MASS_LIMIT, min(_LOG_HOST_MASS_LIMIT, _safe_float(params.get("log_host_mass"), 12.08)))
     host_mass = 10.0**log_m
     upload_summary = _analyze_uploaded_rows(uploaded_rows, host_mass)
 
@@ -320,6 +466,8 @@ def _run_ytree_analysis(
 
 
 def _inspect_hdf5_file(file_path: str) -> dict[str, Any] | None:
+    if not os.path.isfile(file_path):
+        return None
     try:
         import h5py  # type: ignore
     except Exception:
@@ -350,7 +498,7 @@ def _try_run_rockstar_binary(
     params: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Invoke local `rockstar` binary on a small ASCII particle sample in single-process mode."""
-    log_m = _safe_float(params.get("log_host_mass"), 12.08)
+    log_m = max(-_LOG_HOST_MASS_LIMIT, min(_LOG_HOST_MASS_LIMIT, _safe_float(params.get("log_host_mass"), 12.08)))
     h0 = max(0.5, min(0.9, _safe_float(params.get("h0"), 0.6774)))
     om = max(0.05, min(0.95, _safe_float(params.get("omega_m"), 0.3089)))
     ol = max(0.0, min(0.95, _safe_float(params.get("omega_l"), 0.6911)))
@@ -379,6 +527,9 @@ def _try_run_rockstar_binary(
             lines.append(f"{x:.6f} {y:.6f} {z:.6f} {vx:.3f} {vy:.3f} {vz:.3f} {i}\n")
         part_file.write_text("".join(lines), encoding="utf-8")
 
+        outbase_str = str(outbase)
+        if any(ch in outbase_str for ch in ('"', "\n", "\r")):
+            return None
         cfg_file.write_text(
             "\n".join(
                 [
@@ -392,7 +543,7 @@ def _try_run_rockstar_binary(
                     f"FOF_FRACTION = {fof_f:.3f}",
                     f"MIN_HALO_OUTPUT_SIZE = {min_p}",
                     "PARALLEL_IO = 0",
-                    f'OUTBASE = "{outbase}"',
+                    f'OUTBASE = "{outbase_str}"',
                     'OUTPUT_FORMAT = "ASCII"',
                 ]
             )
@@ -405,6 +556,7 @@ def _try_run_rockstar_binary(
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
+                env=_sanitized_subprocess_env(),
                 timeout=10,
                 check=False,
             )
@@ -451,131 +603,152 @@ def _rockstar_error(message: str, packages: list[dict[str, Any]] | None = None) 
         "package": None,
         "version": None,
         "packages": packages if packages is not None else [],
-        "error": message,
+        "error": _redact_secrets(message),
     }
 
 
+def _write_json(stream: Any, payload: dict[str, Any]) -> None:
+    stream.write(json.dumps(_sanitize_json(payload), allow_nan=False) + "\n")
+    stream.flush()
+
+
 def main() -> int:
+    real_stdout = sys.stdout
     try:
-        raw = sys.stdin.read()
-        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw.strip() else {}
-    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
-        print(json.dumps(_sanitize_json(_rockstar_error(f"Invalid JSON payload: {exc}")), allow_nan=False))
+        raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+        if len(raw) > _MAX_STDIN_CHARS:
+            raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
+        raw_stripped = raw.strip()
+        if not raw_stripped:
+            _write_json(real_stdout, _rockstar_error("Empty stdin payload"))
+            return 0
+        payload = json.loads(raw_stripped, parse_constant=_reject_non_finite)
+        _assert_finite_json(payload)
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError, OSError) as exc:
+        _write_json(real_stdout, _rockstar_error(f"Invalid JSON payload: {exc}"))
         return 0
     if not isinstance(payload, dict):
-        err = _rockstar_error("Upstream request body must be a JSON object")
-        print(json.dumps(_sanitize_json(err), allow_nan=False))
+        _write_json(real_stdout, _rockstar_error("Upstream request body must be a JSON object"))
         return 0
 
     try:
-        params = payload.get("params") if isinstance(payload.get("params"), dict) else payload
-        uploaded_rows = payload.get("uploaded_rows") if isinstance(payload.get("uploaded_rows"), list) else []
-        file_path = payload.get("file_path") if isinstance(payload.get("file_path"), str) else None
-
-        ytree_probe = _probe_pkg("ytree")
-        pynbody_probe = _probe_pkg("pynbody")
-        yt_probe = _probe_pkg("yt")
-        h5py_probe = _probe_pkg("h5py")
-        rockstar_bin = _find_rockstar_binary()
-
-        packages = [
-            ytree_probe,
-            pynbody_probe,
-            yt_probe,
-            h5py_probe,
-            {
-                "name": "rockstar",
-                "installed": rockstar_bin is not None,
-                "version": "detected" if rockstar_bin else None,
-            },
-        ]
-        # yt alone runs no analysis below, so it must not turn the answer into "upstream".
-        if not (rockstar_bin or ytree_probe["installed"] or pynbody_probe["installed"]):
-            print(
-                json.dumps(
-                    _sanitize_json(
-                        _rockstar_error(
-                            "Neither rockstar binary nor managed cgm packages (ytree, pynbody) are installed. "
-                            "Install the managed cgm environment to run real upstream halo/merger-tree analysis.",
-                            packages=packages,
-                        )
-                    ),
-                    allow_nan=False,
-                )
-            )
+        raw_params = payload.get("params")
+        if raw_params is not None and not isinstance(raw_params, dict):
+            _write_json(real_stdout, _rockstar_error("Parameter 'params' must be a JSON object"))
             return 0
+        params = raw_params if isinstance(raw_params, dict) else payload
+        _validate_params(params)
 
-        warnings: list[str] = []
-        summary: dict[str, Any] = {}
-        primary_pkg = "ytree"
-        primary_ver: str | None = ytree_probe["version"]
+        raw_rows = payload.get("uploaded_rows")
+        if raw_rows is not None and not isinstance(raw_rows, list):
+            _write_json(real_stdout, _rockstar_error("Parameter 'uploaded_rows' must be a JSON array"))
+            return 0
+        uploaded_rows = raw_rows if isinstance(raw_rows, list) else []
 
-        if rockstar_bin:
-            bin_res = _try_run_rockstar_binary(rockstar_bin, params)
-            if bin_res:
-                summary.update(bin_res)
-                primary_pkg = "rockstar"
-                primary_ver = "local"
+        file_path = _validate_file_path(payload.get("file_path"))
 
-        if pynbody_probe["installed"]:
-            try:
-                pb_summary = _run_pynbody_halo_analysis(params, file_path, uploaded_rows)
-                summary.update(pb_summary)
-                if not summary.get("rockstar_binary_executed"):
-                    primary_pkg = "pynbody"
-                    primary_ver = pynbody_probe["version"]
-            except Exception as exc:
-                warnings.append(f"pynbody analysis fallback ({exc})")
+        with contextlib.redirect_stdout(sys.stderr):
+            ytree_probe = _probe_pkg("ytree")
+            pynbody_probe = _probe_pkg("pynbody")
+            yt_probe = _probe_pkg("yt")
+            h5py_probe = _probe_pkg("h5py")
+            rockstar_bin = _find_rockstar_binary()
 
-        if ytree_probe["installed"]:
-            try:
-                yt_summary = _run_ytree_analysis(params, file_path, uploaded_rows)
-                for k, v in yt_summary.items():
-                    summary.setdefault(k, v)
-                if not summary.get("rockstar_binary_executed"):
-                    if pynbody_probe["installed"]:
-                        primary_pkg = "ytree + pynbody"
-                        primary_ver = ytree_probe["version"] or pynbody_probe["version"]
-                    else:
-                        primary_pkg = "ytree"
-                        primary_ver = ytree_probe["version"]
-            except Exception as exc:
-                warnings.append(f"ytree analysis warning ({exc})")
+            packages = [
+                ytree_probe,
+                pynbody_probe,
+                yt_probe,
+                h5py_probe,
+                {
+                    "name": "rockstar",
+                    "installed": rockstar_bin is not None,
+                    "version": "detected" if rockstar_bin else None,
+                },
+            ]
+            # yt alone runs no analysis below, so it must not turn the answer into "upstream".
+            if not (rockstar_bin or ytree_probe["installed"] or pynbody_probe["installed"]):
+                _write_json(
+                    real_stdout,
+                    _rockstar_error(
+                        "Neither rockstar binary nor managed cgm packages (ytree, pynbody) are installed. "
+                        "Install the managed cgm environment to run real upstream halo/merger-tree analysis.",
+                        packages=packages,
+                    ),
+                )
+                return 0
 
-        if file_path and Path(file_path).suffix.lower() in (".hdf5", ".h5"):
-            h5_info = _inspect_hdf5_file(file_path)
-            if h5_info:
-                summary.update(h5_info)
+            warnings: list[str] = []
+            summary: dict[str, Any] = {}
+            primary_pkg = "ytree"
+            primary_ver: str | None = ytree_probe["version"]
 
-        if not summary and uploaded_rows:
-            u_sum = _analyze_uploaded_rows(
-                uploaded_rows, 10.0 ** _safe_float(params.get("log_host_mass"), 12.08)
-            )
-            if u_sum:
-                summary.update(u_sum)
+            if rockstar_bin:
+                bin_res = _try_run_rockstar_binary(rockstar_bin, params)
+                if bin_res:
+                    summary.update(bin_res)
+                    primary_pkg = "rockstar"
+                    primary_ver = "local"
 
-        print(
-            json.dumps(
-                _sanitize_json(
-                    {
-                        "ok": True,
-                        "toolkit": "rockstar",
-                        "engine_mode": "upstream",
-                        "upstream_available": True,
-                        "env_group": "cgm",
-                        "package": primary_pkg,
-                        "version": primary_ver,
-                        "packages": packages,
-                        "summary": summary,
-                        "warnings": warnings,
-                    }
-                ),
-                allow_nan=False,
-            )
+            if pynbody_probe["installed"]:
+                try:
+                    pb_summary = _run_pynbody_halo_analysis(params, file_path, uploaded_rows)
+                    summary.update(pb_summary)
+                    if not summary.get("rockstar_binary_executed"):
+                        primary_pkg = "pynbody"
+                        primary_ver = pynbody_probe["version"]
+                except Exception as exc:
+                    warnings.append(f"pynbody analysis fallback ({_redact_secrets(str(exc))})")
+
+            if ytree_probe["installed"]:
+                try:
+                    yt_summary = _run_ytree_analysis(params, file_path, uploaded_rows)
+                    for k, v in yt_summary.items():
+                        summary.setdefault(k, v)
+                    if not summary.get("rockstar_binary_executed"):
+                        if pynbody_probe["installed"]:
+                            primary_pkg = "ytree + pynbody"
+                            primary_ver = ytree_probe["version"] or pynbody_probe["version"]
+                        else:
+                            primary_pkg = "ytree"
+                            primary_ver = ytree_probe["version"]
+                except Exception as exc:
+                    warnings.append(f"ytree analysis warning ({_redact_secrets(str(exc))})")
+
+            if file_path and Path(file_path).suffix.lower() in (".hdf5", ".h5"):
+                try:
+                    h5_info = _inspect_hdf5_file(file_path)
+                    if h5_info:
+                        summary.update(h5_info)
+                except Exception as exc:
+                    warnings.append(f"hdf5 inspect warning ({_redact_secrets(str(exc))})")
+
+            if not summary and uploaded_rows:
+                log_m = max(
+                    -_LOG_HOST_MASS_LIMIT,
+                    min(_LOG_HOST_MASS_LIMIT, _safe_float(params.get("log_host_mass"), 12.08)),
+                )
+                u_sum = _analyze_uploaded_rows(uploaded_rows, 10.0**log_m)
+                if u_sum:
+                    summary.update(u_sum)
+
+        _write_json(
+            real_stdout,
+            {
+                "ok": True,
+                "toolkit": "rockstar",
+                "engine_mode": "upstream",
+                "upstream_available": True,
+                "env_group": "cgm",
+                "package": primary_pkg,
+                "version": primary_ver,
+                "packages": packages,
+                "summary": summary,
+                "warnings": warnings,
+            },
         )
         return 0
     except Exception as exc:
-        print(json.dumps(_sanitize_json(_rockstar_error(f"Upstream rockstar worker failed: {exc}")), allow_nan=False))
+        _write_json(real_stdout, _rockstar_error(f"Upstream rockstar worker failed: {exc}"))
         return 0
 
 

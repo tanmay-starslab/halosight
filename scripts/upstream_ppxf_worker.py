@@ -14,6 +14,8 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
+import re
 import sys
 import time
 from typing import Any, Dict, List, Tuple
@@ -21,13 +23,122 @@ from typing import Any, Dict, List, Tuple
 import numpy as np
 
 C_KMS = 299_792.458
+_MAX_STDIN_CHARS = 32 * 1024 * 1024
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
+
+
+def _parse_finite_float(payload: Dict[str, Any], key: str, default: float) -> float:
+    raw = payload.get(key, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"{key} must be a finite number, not bool")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{key} must be finite") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"{key} must be finite")
+    return val
+
+
+def _parse_int(payload: Dict[str, Any], key: str, default: int) -> int:
+    raw = payload.get(key, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be an integer, not bool")
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ValueError(f"Parameter '{key}' must be a finite integer")
+        return int(raw)
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be an integer") from exc
+    raise ValueError(f"Parameter '{key}' must be an integer")
+
+
+def _parse_bool(payload: Dict[str, Any], key: str, default: bool) -> bool:
+    raw = payload.get(key, default)
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be a boolean")
+    return raw
+
+
+def _parse_float_array(raw: Any, key: str) -> np.ndarray:
+    if isinstance(raw, np.ndarray):
+        if raw.dtype == bool:
+            raise ValueError(f"Parameter '{key}' must contain finite numbers, not booleans")
+        try:
+            arr = np.asarray(raw, dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be a 1D numeric array") from exc
+    elif isinstance(raw, (list, tuple)):
+        if any(isinstance(v, bool) or v is None for v in raw):
+            raise ValueError(f"Parameter '{key}' must contain only finite numbers")
+        try:
+            arr = np.asarray(raw, dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be a 1D numeric array") from exc
+    else:
+        raise ValueError(f"Parameter '{key}' must be a 1D numeric array")
+    if arr.ndim != 1:
+        raise ValueError(f"Parameter '{key}' must be a 1D numeric array")
+    return arr
 
 
 def _finite_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -49,7 +160,7 @@ def _sanitize_json(obj: Any) -> Any:
 
 
 def _is_uniform_log_grid(wave: np.ndarray, velscale_kms: float) -> bool:
-    if len(wave) < 2:
+    if len(wave) < 2 or not math.isfinite(velscale_kms) or velscale_kms <= 0.0 or np.any(wave <= 0.0):
         return False
     expected_dln = velscale_kms / C_KMS
     dln = np.diff(np.log(wave))
@@ -111,34 +222,47 @@ def run_upstream_ppxf(payload: Dict[str, Any]) -> Dict[str, Any]:
 def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
     t0 = time.perf_counter()
 
+    if not isinstance(payload, dict):
+        raise ValueError("Input JSON must be an object")
+
     try:
         import ppxf as ppxf_pkg
         from ppxf import ppxf_util
         from ppxf.ppxf import ppxf as PpxfSolver
     except Exception as exc:
-        raise RuntimeError(f"ppxf package is not importable: {exc}") from exc
+        raise RuntimeError(f"ppxf package is not importable: {_redact_secrets(str(exc))}") from exc
 
     ppxf_version = str(getattr(ppxf_pkg, "__version__", "unknown"))
 
     for key in ("wavelength_a", "flux", "flux_err"):
         if key not in payload:
             raise ValueError(f"Missing required field '{key}'")
-    wave_in = np.asarray(payload["wavelength_a"], dtype=float)
-    flux_in = np.asarray(payload["flux"], dtype=float)
-    err_in = np.asarray(payload["flux_err"], dtype=float)
-    velscale_kms = float(payload.get("velscale_kms", 65.0))
-    if not math.isfinite(velscale_kms) or velscale_kms <= 0.0:
+    wave_in = _parse_float_array(payload["wavelength_a"], "wavelength_a")
+    flux_in = _parse_float_array(payload["flux"], "flux")
+    err_in = _parse_float_array(payload["flux_err"], "flux_err")
+    velscale_kms = _parse_finite_float(payload, "velscale_kms", 65.0)
+    if velscale_kms <= 0.0:
         raise ValueError("velscale_kms must be finite and positive")
-    degree = int(payload.get("degree", 2))
-    mdegree = int(payload.get("mdegree", 2))
-    fit_gas = bool(payload.get("fit_gas", True))
-    tie_gas = bool(payload.get("tie_gas_kinematics", False))
-    fit_moments_4 = bool(payload.get("fit_moments_4", True))
+    if velscale_kms < 0.1:
+        raise ValueError("velscale_kms must be at least 0.1 km/s")
+    degree = _parse_int(payload, "degree", 2)
+    mdegree = _parse_int(payload, "mdegree", 2)
+    if degree < -1 or degree > 50:
+        raise ValueError("degree must be in [-1, 50]")
+    if mdegree < 0 or mdegree > 50:
+        raise ValueError("mdegree must be in [0, 50]")
+    fit_gas = _parse_bool(payload, "fit_gas", True)
+    tie_gas = _parse_bool(payload, "tie_gas_kinematics", False)
+    fit_moments_4 = _parse_bool(payload, "fit_moments_4", True)
 
     if len(wave_in) < 32 or len(wave_in) != len(flux_in) or len(wave_in) != len(err_in):
         raise ValueError("wavelength_a, flux, and flux_err must have equal length >= 32")
     if not (np.all(np.isfinite(wave_in)) and np.all(np.isfinite(flux_in)) and np.all(np.isfinite(err_in))):
         raise ValueError("wavelength_a, flux, and flux_err must contain only finite values")
+    if np.any(wave_in <= 0.0):
+        raise ValueError("wavelength_a must contain only strictly positive values")
+    if np.any(np.diff(wave_in) <= 0.0):
+        raise ValueError("wavelength_a must be strictly increasing")
     if np.any(err_in <= 0.0):
         raise ValueError("flux_err must contain only strictly positive values")
 
@@ -147,6 +271,8 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
         wave_in, flux_in, err_in, velscale_kms
     )
     n_pix = len(wave)
+    if n_pix < 2:
+        raise ValueError("Rebinned spectrum must contain at least 2 pixels")
 
     # Scale-invariant normalization (handles physical cgs ~1e-17 spectra cleanly)
     flux_scale = _normalize_scale(galaxy_phys)
@@ -154,12 +280,14 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
     noise = np.maximum(noise_phys / flux_scale, np.finfo(float).tiny)
 
     # Initial kinematics guess
-    v_init = float(payload.get("start_v_kms", 0.0))
-    sig_init = float(payload.get("start_sigma_kms", 150.0))
-    gv_init = float(payload.get("start_gas_v_kms", v_init))
-    gs_init = float(payload.get("start_gas_sigma_kms", min(sig_init, 120.0)))
-    if not all(math.isfinite(x) for x in (v_init, sig_init, gv_init, gs_init)):
-        raise ValueError("Initial kinematic guesses must be finite")
+    v_init = _parse_finite_float(payload, "start_v_kms", 0.0)
+    sig_init = _parse_finite_float(payload, "start_sigma_kms", 150.0)
+    gv_init = _parse_finite_float(payload, "start_gas_v_kms", v_init)
+    gs_init = _parse_finite_float(payload, "start_gas_sigma_kms", min(sig_init, 120.0))
+    if abs(v_init) >= C_KMS or abs(gv_init) >= C_KMS:
+        raise ValueError("Initial velocity guesses must have magnitude < c")
+    if sig_init <= 0.0 or sig_init >= C_KMS or gs_init <= 0.0 or gs_init >= C_KMS:
+        raise ValueError("Initial velocity dispersion guesses must be finite in (0, c)")
 
     # Build padded template log-wavelength grid covering ppxf's default velocity
     # search bounds (start +/- 2900 km/s per Cappellari 2023 eq. 5c).
@@ -174,14 +302,42 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
     wave_temp = np.exp(ln_lam_temp)
 
     # Build stellar templates on the padded log-rebinned grid.
-    stellar_meta = payload.get("stellar_template_meta") or [
-        {"id": "ssp_young", "label": "Young SSP (0.5 Gyr, [M/H]=-0.2)", "age_gyr": 0.5, "metallicity_mh": -0.2},
-        {"id": "ssp_inter", "label": "Intermediate SSP (3.0 Gyr, [M/H]=0.0)", "age_gyr": 3.0, "metallicity_mh": 0.0},
-        {"id": "ssp_old", "label": "Old Metal-Rich SSP (12.0 Gyr, [M/H]=+0.2)", "age_gyr": 12.0, "metallicity_mh": 0.2},
-    ]
+    raw_meta = payload.get("stellar_template_meta")
+    if raw_meta is None:
+        stellar_meta: List[Dict[str, Any]] = [
+            {"id": "ssp_young", "label": "Young SSP (0.5 Gyr, [M/H]=-0.2)", "age_gyr": 0.5, "metallicity_mh": -0.2},
+            {"id": "ssp_inter", "label": "Intermediate SSP (3.0 Gyr, [M/H]=0.0)", "age_gyr": 3.0, "metallicity_mh": 0.0},
+            {"id": "ssp_old", "label": "Old Metal-Rich SSP (12.0 Gyr, [M/H]=+0.2)", "age_gyr": 12.0, "metallicity_mh": 0.2},
+        ]
+    elif isinstance(raw_meta, (list, tuple)):
+        if not all(isinstance(entry, dict) for entry in raw_meta):
+            raise ValueError("Parameter 'stellar_template_meta' entries must be objects")
+        stellar_meta = list(raw_meta)
+    else:
+        raise ValueError("Parameter 'stellar_template_meta' must be a list of objects")
+
     raw_templates = payload.get("stellar_templates")
-    if raw_templates is not None and len(raw_templates) > 0 and len(raw_templates[0]) == len(wave_temp):
-        stars_templates = np.column_stack([np.asarray(t, dtype=float) for t in raw_templates])
+    if raw_templates is not None:
+        if not isinstance(raw_templates, (list, tuple)):
+            raise ValueError("Parameter 'stellar_templates' must be a list of 1D arrays")
+        if len(raw_templates) > 0:
+            first_tmpl = raw_templates[0]
+            if not isinstance(first_tmpl, (list, tuple, np.ndarray)):
+                raise ValueError("Parameter 'stellar_templates' entries must be 1D numeric arrays")
+            if len(first_tmpl) == len(wave_temp):
+                cols = []
+                for idx, t in enumerate(raw_templates):
+                    col = _parse_float_array(t, f"stellar_templates[{idx}]")
+                    if len(col) != len(wave_temp):
+                        raise ValueError("All stellar_templates must match the padded wavelength grid length")
+                    if not np.all(np.isfinite(col)):
+                        raise ValueError("stellar_templates must contain only finite values")
+                    cols.append(col)
+                stars_templates = np.column_stack(cols)
+            else:
+                stars_templates = _build_optical_ssp_templates(wave_temp)
+        else:
+            stars_templates = _build_optical_ssp_templates(wave_temp)
     else:
         stars_templates = _build_optical_ssp_templates(wave_temp)
 
@@ -355,10 +511,10 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
         w = _finite_float(star_weights_raw[idx], 0.0)
         template_weights.append({
-            "id": str(meta["id"]),
-            "label": str(meta["label"]),
-            "age_gyr": _finite_float(meta["age_gyr"], 1.0),
-            "metallicity_mh": _finite_float(meta["metallicity_mh"], 0.0),
+            "id": str(meta.get("id", f"ssp_{idx}")),
+            "label": str(meta.get("label", f"SSP Template {idx + 1}")),
+            "age_gyr": _finite_float(meta.get("age_gyr", 1.0), 1.0),
+            "metallicity_mh": _finite_float(meta.get("metallicity_mh", 0.0), 0.0),
             "weight": _finite_float(w * flux_scale, 0.0),
             "light_fraction": _finite_float(w / w_sum, 0.0),
         })
@@ -461,12 +617,15 @@ def _reject_non_finite(token: str) -> Any:
 def main() -> int:
     real_stdout = sys.stdout
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+        if len(raw) > _MAX_STDIN_CHARS:
+            raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
         if not raw.strip():
             raise ValueError("Empty stdin payload")
         try:
             payload = json.loads(raw, parse_constant=_reject_non_finite)
-        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError) as exc:
+            _assert_finite_json(payload)
+        except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError, OSError) as exc:
             raise ValueError(f"Invalid JSON payload: {exc}") from exc
         if not isinstance(payload, dict):
             raise ValueError("Input JSON must be an object")
@@ -476,7 +635,11 @@ def main() -> int:
         real_stdout.flush()
         return 0
     except Exception as exc:
-        err_payload = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        err_payload = {
+            "ok": False,
+            "error": _redact_secrets(str(exc)),
+            "error_code": type(exc).__name__,
+        }
         real_stdout.write(json.dumps(_sanitize_json(err_payload), allow_nan=False))
         real_stdout.flush()
         return 1
