@@ -522,6 +522,9 @@ pub fn deposit_levels(
             } else {
                 deposit_cube(SphKernel::CubicSpline, &chunk, nm, with_den)
             };
+            if a.len() != nm3 || (with_den && b.len() != nm3) {
+                return Err(BuildError::BadRequest("deposit buffer allocation failed".into()));
+            }
             lnum.iter_mut().zip(&a).for_each(|(x, y)| *x += y);
             lden.iter_mut().zip(&b).for_each(|(x, y)| *x += y);
             start = end;
@@ -589,9 +592,18 @@ pub fn deposit_cube_fast(parts: &[CubeParticle], n: usize, with_den: bool) -> (V
             let span = (hi[k] as i128 - lo[k] as i128 + 1).max(0) as u128;
             acc.saturating_mul(span)
         });
+        let use_analytic_norm = evals > MAX_FAST_FOOTPRINT_EVALS;
+        let h3 = if use_analytic_norm {
+            let h3 = h * h * h;
+            if !(h3 > 0.0 && h3.is_finite()) {
+                continue;
+            }
+            h3
+        } else {
+            0.0
+        };
         w.clear();
         let mut sum = 0.0;
-        let use_analytic_norm = evals > MAX_FAST_FOOTPRINT_EVALS;
         let (loop_lo, loop_hi) = if use_analytic_norm {
             (lo.map(|v| v.max(0)), hi.map(|v| v.min(last)))
         } else {
@@ -605,38 +617,37 @@ pub fn deposit_cube_fast(parts: &[CubeParticle], n: usize, with_den: bool) -> (V
                         let r2: f64 = (0..3).map(|k| (d[k] - p.g[k]).powi(2)).sum();
                         let k = kernel_3d(SphKernel::CubicSpline, r2.sqrt() / h);
                         if k > 0.0 {
-                            if !use_analytic_norm {
+                            if use_analytic_norm {
+                                let v = ix as usize + n * (iy as usize + n * iz as usize);
+                                num[v] += p.num * k / h3;
+                                if with_den {
+                                    den[v] += p.den * k / h3;
+                                }
+                            } else {
                                 sum += k;
-                            }
-                            if inside(ix) && inside(iy) && inside(iz) {
-                                w.push((ix as usize + n * (iy as usize + n * iz as usize), k));
+                                if inside(ix) && inside(iy) && inside(iz) {
+                                    w.push((ix as usize + n * (iy as usize + n * iz as usize), k));
+                                }
                             }
                         }
                     }
                 }
             }
-            if use_analytic_norm {
-                let h3 = h * h * h;
-                if h3 > 0.0 && h3.is_finite() {
-                    sum = h3;
-                } else {
-                    w.clear();
-                    sum = 0.0;
+        }
+        if !use_analytic_norm {
+            if sum <= 0.0 {
+                let i = p.g.map(|g| g.floor() as i64);
+                if i.iter().all(|v| inside(*v)) {
+                    w.push((i[0] as usize + n * (i[1] as usize + n * i[2] as usize), 1.0));
+                    sum = 1.0;
                 }
             }
-        }
-        if sum <= 0.0 && !use_analytic_norm {
-            let i = p.g.map(|g| g.floor() as i64);
-            if i.iter().all(|v| inside(*v)) {
-                w.push((i[0] as usize + n * (i[1] as usize + n * i[2] as usize), 1.0));
-                sum = 1.0;
-            }
-        }
-        if sum > 0.0 && sum.is_finite() {
-            for &(v, k) in &w {
-                num[v] += p.num * k / sum;
-                if with_den {
-                    den[v] += p.den * k / sum;
+            if sum > 0.0 && sum.is_finite() {
+                for &(v, k) in &w {
+                    num[v] += p.num * k / sum;
+                    if with_den {
+                        den[v] += p.den * k / sum;
+                    }
                 }
             }
         }
@@ -1321,6 +1332,30 @@ mod tests {
         assert_eq!(num.len(), 512);
         assert!(num.iter().all(|v| v.is_finite() && *v >= 0.0));
         assert!(den.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // Analytic-norm path with h^3 = +inf must short-circuit before the n^3 loop even at n=256
+        let overflow_h = [CubeParticle {
+            g: [128.0, 128.0, 128.0],
+            h: 1e120,
+            num: 1.0,
+            den: 1.0,
+        }];
+        let (num256, den256) = deposit_cube_fast(&overflow_h, 256, false);
+        assert_eq!(num256.len(), 256 * 256 * 256);
+        assert!(den256.is_empty());
+        assert!(num256.iter().all(|&v| v == 0.0));
+
+        // Finite analytic-norm path (evals > MAX_FAST_FOOTPRINT_EVALS) deposits directly without w
+        let huge_finite = [CubeParticle {
+            g: [4.0, 4.0, 4.0],
+            h: 200.0,
+            num: 10.0,
+            den: 2.0,
+        }];
+        let (num_an, den_an) = deposit_cube_fast(&huge_finite, 8, true);
+        assert_eq!(num_an.len(), 512);
+        assert!(num_an.iter().any(|&v| v > 0.0) && num_an.iter().all(|v| v.is_finite()));
+        assert!(den_an.iter().any(|&v| v > 0.0) && den_an.iter().all(|v| v.is_finite()));
 
         // deposit_levels validates grid params and skips bad cells
         let go = AtomicBool::new(false);

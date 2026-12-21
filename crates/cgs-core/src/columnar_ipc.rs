@@ -924,6 +924,9 @@ pub fn encode_columnar_stream(table: &ColumnarTable) -> Result<Vec<u8>, Columnar
     let schema_body_len = 1usize.checked_add(schema_buf.len()).ok_or_else(|| {
         ColumnarIpcError::CorruptFraming("schema frame length overflow".into())
     })?;
+    let _ = u32::try_from(schema_body_len).map_err(|_| {
+        ColumnarIpcError::CorruptFraming("IPC message payload exceeds 4 GiB".into())
+    })?;
     let mut total_bytes = 16usize // stream header
         .checked_add(8) // schema frame header
         .and_then(|v| v.checked_add(schema_body_len))
@@ -1804,12 +1807,9 @@ pub fn columnar_from_gas_snapshot(
             cols.push(ColumnarArray::utf8_repeated("gas", n));
             cols
         } else {
-            let mut cell_id = Vec::with_capacity(n);
-            let mut idx = row_start * stride;
-            for _ in 0..n {
-                cell_id.push(idx as i64);
-                idx += stride;
-            }
+            let cell_id: Vec<i64> = (row_start..row_end)
+                .map(|r| r.saturating_mul(stride) as i64)
+                .collect();
             let x = gather_strided_f32(&snap.x_kpc, row_start, row_end, stride, 0.0);
             let y = gather_strided_f32(&snap.y_kpc, row_start, row_end, stride, 0.0);
             let z = gather_strided_f32(&snap.z_kpc, row_start, row_end, stride, 0.0);
