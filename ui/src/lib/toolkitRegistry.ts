@@ -1721,13 +1721,41 @@ export function getToolkitById(id: string | null | undefined): ExternalToolkitSp
   return registryMap.get(normalized) ?? null;
 }
 
+const MAX_TOOLKIT_ID_LENGTH = 128;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const VALID_TOOLKIT_ID_RE = /^[a-z0-9][a-z0-9_-]*$/;
+const FORBIDDEN_TOOLKIT_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  'tostring',
+  'valueof',
+  'hasownproperty',
+  'isprototypeof',
+  'tolocalestring',
+  'propertyisenumerable',
+]);
+
 export function registerToolkitSpec(spec: ExternalToolkitSpec): ExternalToolkitSpec {
-  if (!spec || typeof spec !== 'object' || typeof spec.id !== 'string') {
+  if (
+    !spec ||
+    typeof spec !== 'object' ||
+    Array.isArray(spec) ||
+    !Object.hasOwn(spec, 'id') ||
+    typeof spec.id !== 'string'
+  ) {
     throw new Error('Invalid toolkit spec: expected an object with a string id');
   }
-  const cleanedId = spec.id.trim().toLowerCase();
-  if (!cleanedId || !/^[a-z0-9][a-z0-9_-]*$/.test(cleanedId)) {
+  if (CONTROL_CHAR_RE.test(spec.id)) {
     throw new Error(`Invalid toolkit id "${spec.id}": must match /^[a-z0-9][a-z0-9_-]*$/`);
+  }
+  const cleanedId = spec.id.trim().toLowerCase();
+  if (!cleanedId || cleanedId.length > MAX_TOOLKIT_ID_LENGTH || !VALID_TOOLKIT_ID_RE.test(cleanedId)) {
+    throw new Error(`Invalid toolkit id "${spec.id}": must match /^[a-z0-9][a-z0-9_-]*$/`);
+  }
+  if (FORBIDDEN_TOOLKIT_KEYS.has(cleanedId)) {
+    throw new Error(`Invalid toolkit id "${spec.id}": reserved prototype key`);
   }
   const normalized: ExternalToolkitSpec = {
     ...spec,
@@ -1739,9 +1767,11 @@ export function registerToolkitSpec(spec: ExternalToolkitSpec): ExternalToolkitS
 }
 
 export function unregisterToolkitSpec(id: string): boolean {
-  if (typeof id !== 'string') return false;
+  if (typeof id !== 'string' || CONTROL_CHAR_RE.test(id)) return false;
   const cleaned = id.trim().toLowerCase();
-  if (!cleaned) return false;
+  if (!cleaned || cleaned.length > MAX_TOOLKIT_ID_LENGTH || FORBIDDEN_TOOLKIT_KEYS.has(cleaned)) {
+    return false;
+  }
   unregisterKnownToolkitId(cleaned);
   return registryMap.delete(cleaned);
 }
@@ -1763,7 +1793,7 @@ export function filterToolkitSpecs(
   const seenIds = new Set<string>();
   const out: ExternalToolkitSpec[] = [];
   for (const spec of pool) {
-    if (!spec || typeof spec !== 'object') continue;
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) continue;
     const rawId = typeof spec.id === 'string' ? spec.id.trim().toLowerCase() : '';
     if (rawId) {
       if (seenIds.has(rawId)) continue;
@@ -1855,15 +1885,22 @@ export function generateCanonicalDeckPreview(
   spec: ExternalToolkitSpec,
   ctx: ToolkitDeckContext = {},
 ): string {
-  const target = sanitizeDeckSingleLine(ctx.objectName || ctx.objectId, 'TNG50_Subhalo_0', MAX_DECK_TOKEN_LEN);
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return '';
+  const safeCtx: ToolkitDeckContext =
+    ctx && typeof ctx === 'object' && !Array.isArray(ctx) ? ctx : {};
+  const target = sanitizeDeckSingleLine(
+    safeCtx.objectName || safeCtx.objectId,
+    'TNG50_Subhalo_0',
+    MAX_DECK_TOKEN_LEN,
+  );
   const targetStem = sanitizeDeckFilenameStem(target, 'tng50_subhalo_0');
   const targetCloudyTitle = sanitizeDeckQuotedText(target, 'TNG50_Subhalo_0');
-  const scale = sanitizeDeckQuotedText(sanitizeDeckSingleLine(ctx.scale, 'CGM', 32), 'CGM');
-  const z = typeof ctx.redshift === 'number' && Number.isFinite(ctx.redshift) ? ctx.redshift : 0.2;
-  const b = typeof ctx.impactB === 'number' && Number.isFinite(ctx.impactB) ? ctx.impactB : 0.35;
-  const az = typeof ctx.azimuthDeg === 'number' && Number.isFinite(ctx.azimuthDeg) ? ctx.azimuthDeg : 45;
-  const inc = typeof ctx.inclinationDeg === 'number' && Number.isFinite(ctx.inclinationDeg) ? ctx.inclinationDeg : 60;
-  const rawFits = sanitizeDeckSingleLine(ctx.fitsPath, '', MAX_DECK_PATH_LEN).replace(/["'#]/g, '').trim();
+  const scale = sanitizeDeckQuotedText(sanitizeDeckSingleLine(safeCtx.scale, 'CGM', 32), 'CGM');
+  const z = typeof safeCtx.redshift === 'number' && Number.isFinite(safeCtx.redshift) ? safeCtx.redshift : 0.2;
+  const b = typeof safeCtx.impactB === 'number' && Number.isFinite(safeCtx.impactB) ? safeCtx.impactB : 0.35;
+  const az = typeof safeCtx.azimuthDeg === 'number' && Number.isFinite(safeCtx.azimuthDeg) ? safeCtx.azimuthDeg : 45;
+  const inc = typeof safeCtx.inclinationDeg === 'number' && Number.isFinite(safeCtx.inclinationDeg) ? safeCtx.inclinationDeg : 60;
+  const rawFits = sanitizeDeckSingleLine(safeCtx.fitsPath, '', MAX_DECK_PATH_LEN).replace(/["'#]/g, '').trim();
   const fitsFile = rawFits || `${targetStem.toLowerCase()}.fits`;
   const deckHeaderName = sanitizeDownloadBasename(spec.canonicalDeckFilename, 'toolkit_deck.txt');
 
@@ -2438,7 +2475,7 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight grizli Bridge: gbrammer/grizli)`,
         `from grizli import multifit, utils`,
         `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
-        `mb = multifit.MultiBeam("${target}_00001.beams.fits", fcontam=0.2, psf=True)`,
+        `mb = multifit.MultiBeam(${JSON.stringify(`${targetStem}_00001.beams.fits`)}, fcontam=0.2, psf=True)`,
         `t0 = utils.load_templates(fwhm=1200, line_complexes=True)`,
         `fit, fig = mb.fit_redshift(zr=[${Math.max(0.1, z - 0.8).toFixed(2)}, ${(z + 0.8).toFixed(2)}], templates=t0)`,
         `print('Best-fit grism z:', fit['zbest'])`,
@@ -2489,7 +2526,7 @@ export function generateCanonicalDeckPreview(
 
     default:
       return [
-        `# ${deckHeaderName} (${sanitizeDeckSingleLine(spec.externalCodeName, spec.id, 64)})`,
+        `# ${deckHeaderName} (${sanitizeDeckSingleLine(spec.externalCodeName, typeof spec.id === 'string' ? spec.id : 'toolkit', 64)})`,
         `# Target: ${target}; Scale: ${scale}; z=${z.toFixed(4)}`,
         `# Install: ${sanitizeDeckSingleLine(spec.installCmd, '', 160)}`,
       ].join('\n');
