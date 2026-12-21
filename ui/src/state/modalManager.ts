@@ -187,13 +187,49 @@ export class ModalManager {
       return null;
     }
 
-    for (const modal of this.registry.values()) {
-      if (modal.id === id) continue;
-      if (!modal.isOpen()) continue;
+    const getOrderedOpenModals = (): ManagedModal[] => {
+      const seen = new Set<string>();
+      const ordered: ManagedModal[] = [];
+      for (let i = this.openStack.length - 1; i >= 0; i -= 1) {
+        const modal = this.registry.get(this.openStack[i]);
+        if (modal && modal.id !== id && modal.isOpen() && !seen.has(modal.id)) {
+          seen.add(modal.id);
+          ordered.push(modal);
+        }
+      }
+      for (const modal of this.registry.values()) {
+        if (modal.id !== id && modal.isOpen() && !seen.has(modal.id)) {
+          seen.add(modal.id);
+          ordered.push(modal);
+        }
+      }
+      return ordered;
+    };
+
+    const openModals = getOrderedOpenModals();
+    const resolveInheritedTarget = (initialModal: ManagedModal): HTMLElement | null => {
+      const visited = new Set<string>([initialModal.id]);
+      let candidate = this.returnFocusTargets.get(initialModal.id) ?? null;
+      while (candidate) {
+        const enclosing = openModals.find(
+          (m) =>
+            !visited.has(m.id) &&
+            shouldCloseOthers &&
+            !m.nonExclusive &&
+            Boolean(m.el && m.el.contains(candidate)),
+        );
+        if (!enclosing) break;
+        visited.add(enclosing.id);
+        candidate = this.returnFocusTargets.get(enclosing.id) ?? null;
+      }
+      return candidate;
+    };
+
+    for (const modal of openModals) {
       if (modal.el && modal.el.contains(active)) {
         const willBeClosed = shouldCloseOthers && !modal.nonExclusive;
         if (willBeClosed) {
-          return this.returnFocusTargets.get(modal.id) ?? null;
+          return resolveInheritedTarget(modal);
         }
         return resolveModalOpenerElement(active);
       }

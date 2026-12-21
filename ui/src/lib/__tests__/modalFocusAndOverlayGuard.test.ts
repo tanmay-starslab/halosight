@@ -171,8 +171,16 @@ describe('modalFocusTrap: nested stacking, focusable filtering & Tab wrap edge c
         await flushRaf();
         assert.equal(document.activeElement, fallbackBtn);
 
-        // Closing a lower trap while a child trap is on top must not steal focus from child
+        // Re-open child, then remove triggerBtn from DOM before closing -> must fall back to p-fallback
         triggerBtn.disabled = false;
+        childTrap.activate();
+        await flushRaf();
+        triggerBtn.remove();
+        childTrap.deactivate();
+        await flushRaf();
+        assert.equal(document.activeElement, fallbackBtn);
+
+        // Closing a lower trap while a child trap is on top must not steal focus from child
         childTrap.activate();
         await flushRaf();
         parentTrap.deactivate();
@@ -213,8 +221,11 @@ describe('modalFocusTrap: nested stacking, focusable filtering & Tab wrap edge c
           <button id="details-closed-btn">Closed Details Btn</button>
         </details>
         <details open>
+          <summary id="summary-open-first">Open Summary 1</summary>
+          <summary id="summary-open-second">Open Summary 2</summary>
           <button id="details-open-btn">Open Details Btn</button>
         </details>
+        <summary id="orphan-summary">Orphan Summary</summary>
         <div id="tab-neg1" tabindex="-1">Neg 1</div>
         <div id="tab-neg2" tabindex="-2">Neg 2</div>
         <div id="tab-bad" tabindex="abc">Bad Tabindex</div>
@@ -230,6 +241,7 @@ describe('modalFocusTrap: nested stacking, focusable filtering & Tab wrap edge c
         'vis-override-btn',
         'legend1-btn',
         'summary-first',
+        'summary-open-first',
         'details-open-btn',
         'aria-disabled-btn',
         'ok-last',
@@ -414,8 +426,65 @@ describe('modalFocusTrap: nested stacking, focusable filtering & Tab wrap edge c
         await flushRaf();
         await flushRaf();
         assert.equal(document.activeElement, outsideBtn);
+
+        // Simultaneous parent + child close in the same sync cycle -> must return focus to outsideBtn
+        outsideBtn.focus();
+        parent.hidden = false;
+        parent.classList.add('open');
+        await flushRaf();
+        await flushRaf();
+        dpOpen.focus();
+        child.hidden = false;
+        child.classList.add('open');
+        await flushRaf();
+        await flushRaf();
+        assert.equal(document.activeElement, dcOnly);
+
+        parent.classList.remove('open');
+        parent.hidden = true;
+        child.classList.remove('open');
+        child.hidden = true;
+        await flushRaf();
+        await flushRaf();
+        assert.equal(document.activeElement, outsideBtn);
       } finally {
         dispose();
+      }
+    });
+  });
+
+  it('ModalFocusTrap onKeyDown still handles Tab/Escape if a higher trap becomes hidden without deactivate', async () => {
+    await withDom(async ({ window, document }) => {
+      const lower = document.createElement('div');
+      lower.setAttribute('role', 'dialog');
+      lower.innerHTML = '<button id="l1">L1</button><button id="l2">L2</button>';
+      document.body.appendChild(lower);
+
+      const upper = document.createElement('div');
+      upper.setAttribute('role', 'dialog');
+      upper.innerHTML = '<button id="u1">U1</button>';
+      document.body.appendChild(upper);
+
+      const l1 = lower.querySelector<HTMLButtonElement>('#l1')!;
+      const l2 = lower.querySelector<HTMLButtonElement>('#l2')!;
+      const lowerTrap = new ModalFocusTrap(lower);
+      const upperTrap = new ModalFocusTrap(upper);
+
+      try {
+        lowerTrap.activate();
+        await flushRaf();
+        upperTrap.activate();
+        await flushRaf();
+
+        // Upper container is hidden without deactivate()
+        upper.hidden = true;
+        l2.focus();
+        const ev = dispatchKey(window, l2, 'Tab');
+        assert.equal(ev.defaultPrevented, true);
+        assert.equal(document.activeElement, l1);
+      } finally {
+        upperTrap.destroy();
+        lowerTrap.destroy();
       }
     });
   });
@@ -454,11 +523,19 @@ describe('modalOverlayGuard: drag-start-inside/release-outside & inert/collapse 
         dispatchPointerOrMouse(window, backdrop, 'click');
         assert.equal(closeCount, 0);
 
-        // 3. Drag starts on backdrop, releases inside card -> blocked
+        // 3. Drag starts on backdrop, releases inside card, and browser dispatches click on backdrop -> blocked
         dispatchPointerOrMouse(window, backdrop, 'pointerdown');
         dispatchPointerOrMouse(window, card, 'pointerup');
-        dispatchPointerOrMouse(window, card, 'click');
+        dispatchPointerOrMouse(window, backdrop, 'click');
         assert.equal(closeCount, 0);
+
+        // 3b. Abandoned drag starting inside input and releasing outside modal on body clears state
+        dispatchPointerOrMouse(window, input, 'pointerdown');
+        dispatchPointerOrMouse(window, document.body, 'pointerup');
+        dispatchPointerOrMouse(window, document.body, 'click');
+        backdrop.click();
+        assert.equal(closeCount, 1);
+        closeCount = 0;
 
         // 4. Release on backdrop without matching down (iframe drag) -> blocked
         dispatchPointerOrMouse(window, backdrop, 'pointerup');
@@ -505,9 +582,13 @@ describe('modalOverlayGuard: drag-start-inside/release-outside & inert/collapse 
       // Direct unit check on pure guard state reset
       const guard = createOverlayClickGuard();
       guard.handlePointerDown({ target: input, button: 0 });
-      guard.handlePointerUp();
+      guard.handlePointerUp({ target: backdrop, button: 0 });
       assert.equal(guard.shouldCloseOnClick(backdrop, { target: backdrop, button: 0 }), false);
       assert.equal(guard.shouldCloseOnClick(backdrop, { target: backdrop, button: 0 }), true);
+
+      guard.handlePointerDown({ target: backdrop, button: 0 });
+      guard.handlePointerUp({ target: card, button: 0 });
+      assert.equal(guard.shouldCloseOnClick(backdrop, { target: backdrop, button: 0 }), false);
     });
   });
 
@@ -540,6 +621,12 @@ describe('modalOverlayGuard: drag-start-inside/release-outside & inert/collapse 
         // Drag from inside input and release on backdrop -> blocked before bubble listener
         dispatchPointerOrMouse(window, input, 'mousedown');
         dispatchPointerOrMouse(window, backdrop, 'mouseup');
+        dispatchPointerOrMouse(window, backdrop, 'click');
+        assert.equal(closed, 0);
+
+        // Drag from backdrop and release inside card with click on backdrop -> blocked before bubble listener
+        dispatchPointerOrMouse(window, backdrop, 'mousedown');
+        dispatchPointerOrMouse(window, card, 'mouseup');
         dispatchPointerOrMouse(window, backdrop, 'click');
         assert.equal(closed, 0);
 
@@ -721,6 +808,44 @@ describe('ModalManager: nested stacking, focus inheritance & stale-rAF safety', 
       mm.close('B');
       await flushRaf();
       assert.equal(document.activeElement, outsideBtn);
+
+      // Multi-hop inheritance across stacked exclusive modals opened with { closeOthers: false }
+      const modalCEl = document.createElement('div');
+      modalCEl.innerHTML = '<button id="c-btn">In C</button>';
+      document.body.appendChild(modalCEl);
+      const cBtn = modalCEl.querySelector<HTMLButtonElement>('#c-btn')!;
+      mm.register({
+        id: 'C_EXCL',
+        el: modalCEl,
+        isOpen: () => openC,
+        close: () => {
+          openC = false;
+        },
+      });
+      outsideBtn.focus();
+      mm.open('A', () => {
+        openA = true;
+        aBtn.focus();
+      });
+      mm.open(
+        'B',
+        () => {
+          openB = true;
+          bBtn.focus();
+        },
+        { closeOthers: false },
+      );
+      mm.open('C_EXCL', () => {
+        openC = true;
+        cBtn.focus();
+      });
+      assert.equal(openA, false);
+      assert.equal(openB, false);
+      assert.equal(openC, true);
+      mm.close('C_EXCL');
+      await flushRaf();
+      assert.equal(document.activeElement, outsideBtn);
+      mm.unregister('C_EXCL');
 
       // Lower modal A closes while non-exclusive child B stays open (closeOthers: false)
       mm.open('A', () => {

@@ -171,6 +171,14 @@ function isElementVisibleForFocus(el: HTMLElement, root?: HTMLElement): boolean 
   return true;
 }
 
+function isDetailsFirstSummary(el: HTMLElement): boolean {
+  const parent = el.parentElement;
+  if (!parent) return false;
+  const parentTag = typeof parent.tagName === 'string' ? parent.tagName.toUpperCase() : '';
+  if (parentTag !== 'DETAILS') return false;
+  return getFirstDirectChildByTag(parent, 'SUMMARY') === el;
+}
+
 function isElementTabbable(el: HTMLElement): boolean {
   const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
   if (typeof el.hasAttribute === 'function' && el.hasAttribute('tabindex')) {
@@ -178,11 +186,11 @@ function isElementTabbable(el: HTMLElement): boolean {
     if (/^[+-]?\d+$/.test(raw)) {
       return Number.parseInt(raw, 10) >= 0;
     }
-    if (tag === 'SUMMARY') return true;
+    if (tag === 'SUMMARY' && isDetailsFirstSummary(el)) return true;
     return typeof el.tabIndex === 'number' && el.tabIndex >= 0;
   }
-  // HappyDOM reports tabIndex === -1 on native <summary> even though browsers make it tabbable.
-  if (tag === 'SUMMARY') return true;
+  // HappyDOM reports tabIndex === -1 on native <summary> even though browsers make the first <summary> of <details> tabbable.
+  if (tag === 'SUMMARY') return isDetailsFirstSummary(el);
   return typeof el.tabIndex !== 'number' || el.tabIndex >= 0;
 }
 
@@ -301,7 +309,7 @@ export class ModalFocusTrap {
 
   private readonly onKeyDown = (ev: KeyboardEvent): void => {
     if (!this.active || ev.defaultPrevented) return;
-    if (activeTrapStack.length > 0 && activeTrapStack[activeTrapStack.length - 1] !== this) {
+    if (findTopLiveTrap() !== this) {
       return;
     }
     if (
@@ -633,7 +641,13 @@ export function installDocumentModalFocusTrap(deps: DocumentModalFocusTrapDeps):
             above.returnFocusTo = removed.returnFocusTo;
           }
         }
-        if (!restoreTarget && !suppressed && removed.returnFocusTo) {
+        // If both parent and child close in the same sync cycle, walk restoreTarget through the closed chain.
+        if (
+          restoreTarget &&
+          (removed.backdrop === restoreTarget || removed.backdrop.contains(restoreTarget))
+        ) {
+          restoreTarget = !suppressed ? removed.returnFocusTo : null;
+        } else if (!restoreTarget && !suppressed && removed.returnFocusTo) {
           restoreTarget = removed.returnFocusTo;
         }
       }
@@ -735,8 +749,8 @@ export function installDocumentModalFocusTrap(deps: DocumentModalFocusTrapDeps):
     overlayClickGuard.handlePointerDown({ target: e.target, button: e.button });
   };
 
-  const onPointerUp = () => {
-    overlayClickGuard.handlePointerUp();
+  const onPointerUp = (e: PointerEvent | MouseEvent) => {
+    overlayClickGuard.handlePointerUp({ target: e.target, button: e.button });
   };
 
   const onOverlayReset = () => {

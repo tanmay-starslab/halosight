@@ -190,8 +190,8 @@ export function consumeEscapeEvent(e: {
 export interface OverlayClickGuard {
   /** Record a `pointerdown` / `mousedown` event so drag origin is tracked. */
   handlePointerDown: (ev: { target: EventTarget | null; button?: number }) => void;
-  /** Record a `pointerup` / `mouseup` event so outside/iframe drags released on the backdrop are blocked. */
-  handlePointerUp: () => void;
+  /** Record a `pointerup` / `mouseup` event so release target/button and outside/iframe drags are tracked. */
+  handlePointerUp: (ev?: { target: EventTarget | null; button?: number }) => void;
   /** Clear pending pointer gesture state (e.g. on `pointercancel`, window `blur`, or close). */
   reset: () => void;
   /**
@@ -209,18 +209,25 @@ export interface OverlayClickGuard {
 
 /**
  * Create a reusable state guard preventing accidental backdrop closes when a pointer
- * drag starts inside a modal dialog (or iframe) and is released on the overlay backdrop.
+ * drag starts inside a modal dialog (or iframe) and is released on the overlay backdrop,
+ * or starts on the backdrop and is released inside a descendant widget.
  */
 export function createOverlayClickGuard(): OverlayClickGuard {
   let hasDown = false;
   let downTarget: EventTarget | null = null;
   let downButton = 0;
+  let hasUp = false;
+  let upTarget: EventTarget | null = null;
+  let upButton = 0;
   let sawUpWithoutDown = false;
 
   const reset = (): void => {
     hasDown = false;
     downTarget = null;
     downButton = 0;
+    hasUp = false;
+    upTarget = null;
+    upButton = 0;
     sawUpWithoutDown = false;
   };
 
@@ -229,11 +236,20 @@ export function createOverlayClickGuard(): OverlayClickGuard {
       hasDown = true;
       downTarget = ev.target;
       downButton = typeof ev.button === 'number' ? ev.button : 0;
+      hasUp = false;
+      upTarget = null;
+      upButton = 0;
       sawUpWithoutDown = false;
     },
-    handlePointerUp() {
+    handlePointerUp(ev) {
       if (!hasDown) {
         sawUpWithoutDown = true;
+        return;
+      }
+      if (ev !== undefined) {
+        hasUp = true;
+        upTarget = ev.target;
+        upButton = typeof ev.button === 'number' ? ev.button : 0;
       }
     },
     reset,
@@ -241,6 +257,9 @@ export function createOverlayClickGuard(): OverlayClickGuard {
       const prevHasDown = hasDown;
       const prevDownTarget = downTarget;
       const prevDownButton = downButton;
+      const prevHasUp = hasUp;
+      const prevUpTarget = upTarget;
+      const prevUpButton = upButton;
       const prevSawUpWithoutDown = sawUpWithoutDown;
       reset();
 
@@ -248,7 +267,9 @@ export function createOverlayClickGuard(): OverlayClickGuard {
       if (ev.target !== backdrop) return false;
       if (typeof ev.button === 'number' && ev.button !== 0) return false;
       if (prevHasDown) {
-        return prevDownButton === 0 && prevDownTarget === backdrop;
+        if (prevDownButton !== 0 || prevDownTarget !== backdrop) return false;
+        if (prevHasUp && (prevUpButton !== 0 || prevUpTarget !== backdrop)) return false;
+        return true;
       }
       if (prevSawUpWithoutDown) {
         return false;
@@ -260,23 +281,32 @@ export function createOverlayClickGuard(): OverlayClickGuard {
 
 /**
  * Attach a drag-safe backdrop click handler using capture-phase pointer/mouse down tracking
- * so drags starting inside child widgets (even ones calling `stopPropagation()`) do not
- * accidentally close the modal when released on `backdrop`.
+ * so drags starting inside child widgets (even ones calling `stopPropagation()`) or
+ * releasing outside/inside child widgets do not accidentally close the modal.
  */
 export function bindBackdropClickGuard(
   backdrop: HTMLElement,
   onClose: (ev: MouseEvent) => void,
 ): () => void {
   const guard = createOverlayClickGuard();
+  const doc = backdrop.ownerDocument ?? (typeof document !== 'undefined' ? document : null);
 
   const onPointerDown = (ev: Event): void => {
     const pe = ev as PointerEvent | MouseEvent;
     guard.handlePointerDown({ target: pe.target, button: pe.button });
   };
-  const onPointerUp = (): void => {
-    guard.handlePointerUp();
+  const onPointerUp = (ev: Event): void => {
+    const pe = ev as PointerEvent | MouseEvent;
+    guard.handlePointerUp({ target: pe.target, button: pe.button });
   };
   const onReset = (): void => {
+    guard.reset();
+  };
+  const onDocClickReset = (ev: Event): void => {
+    const target = ev.target;
+    if (typeof Node !== 'undefined' && target instanceof Node && backdrop.contains(target)) {
+      return;
+    }
     guard.reset();
   };
   const onClick = (ev: Event): void => {
@@ -292,6 +322,12 @@ export function bindBackdropClickGuard(
   backdrop.addEventListener('mouseup', onPointerUp, true);
   backdrop.addEventListener('pointercancel', onReset, true);
   backdrop.addEventListener('click', onClick);
+  if (doc) {
+    doc.addEventListener('pointerup', onPointerUp, true);
+    doc.addEventListener('mouseup', onPointerUp, true);
+    doc.addEventListener('pointercancel', onReset, true);
+    doc.addEventListener('click', onDocClickReset, true);
+  }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
     window.addEventListener('blur', onReset);
   }
@@ -304,6 +340,12 @@ export function bindBackdropClickGuard(
     backdrop.removeEventListener('mouseup', onPointerUp, true);
     backdrop.removeEventListener('pointercancel', onReset, true);
     backdrop.removeEventListener('click', onClick);
+    if (doc) {
+      doc.removeEventListener('pointerup', onPointerUp, true);
+      doc.removeEventListener('mouseup', onPointerUp, true);
+      doc.removeEventListener('pointercancel', onReset, true);
+      doc.removeEventListener('click', onDocClickReset, true);
+    }
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('blur', onReset);
     }
