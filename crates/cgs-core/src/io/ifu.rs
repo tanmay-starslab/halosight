@@ -40,7 +40,11 @@ pub fn air_to_vacuum_angstrom(lambda_air_a: f64) -> f64 {
     for _ in 0..3 {
         let s2 = (1.0e4 / lam_vac).powi(2);
         let n_air = 1.0 + 0.000_083_425_4 + 0.024_061_47 / (130.0 - s2) + 0.000_159_98 / (38.9 - s2);
-        lam_vac = lambda_air_a * n_air;
+        let next = lambda_air_a * n_air;
+        if !next.is_finite() {
+            return lambda_air_a;
+        }
+        lam_vac = next;
     }
     lam_vac
 }
@@ -372,8 +376,13 @@ impl IfuCube {
         let nspec = self.cube.nz;
         let v_axis = &self.spectral_axis.velocity_kms;
         let data = &self.cube.data;
-        let total_voxels = nx.saturating_mul(ny).saturating_mul(nspec);
-        if nx == 0 || ny == 0 || nspec == 0 || data.len() < total_voxels || v_axis.len() < nspec {
+        let Some(stride_z) = nx.checked_mul(ny) else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        let Some(total_voxels) = stride_z.checked_mul(nspec) else {
+            return (Vec::new(), Vec::new(), Vec::new());
+        };
+        if total_voxels == 0 || data.len() < total_voxels || v_axis.len() < nspec {
             return (Vec::new(), Vec::new(), Vec::new());
         }
         let c0 = ch_min.min(nspec.saturating_sub(1));
@@ -388,9 +397,13 @@ impl IfuCube {
         } else {
             0.0
         };
-        let pix_thresh = clip_sigma * self.rms_noise;
+        let rms = if self.rms_noise.is_finite() && self.rms_noise > 0.0 {
+            self.rms_noise
+        } else {
+            0.0
+        };
+        let pix_thresh = clip_sigma * rms;
         const MOMENT_STRIP: usize = 256;
-        let stride_z = nx * ny;
         let min_m0 = if clip_sigma > 0.0 {
             pix_thresh * dv * 1.25
         } else {
@@ -418,6 +431,9 @@ impl IfuCube {
 
                 // Single L1-streaming pass across channels using West/Welford weighted variance
                 for (ch, &v_ch) in v_axis.iter().enumerate().take(c1 + 1).skip(c0) {
+                    if !v_ch.is_finite() {
+                        continue;
+                    }
                     let row = &data[ch * stride_z + xy0..ch * stride_z + xy0 + w];
                     if clip_sigma <= 0.0 {
                         for k in 0..w {
@@ -506,11 +522,57 @@ impl IfuCube {
         } else {
             0.0
         };
+        let rms = if self.rms_noise.is_finite() && self.rms_noise > 0.0 {
+            self.rms_noise
+        } else {
+            0.0
+        };
+        let pix_thresh = clip * rms;
+        let json_threshold = if pix_thresh.is_finite() {
+            pix_thresh
+        } else {
+            f64::MAX
+        };
+        let channel_v_kms = self
+            .spectral_axis
+            .velocity_kms
+            .get(ch)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
 
-        let total_voxels = nx.saturating_mul(ny).saturating_mul(nspec);
-        if nx == 0
-            || ny == 0
-            || nspec == 0
+        let dims = nx
+            .checked_mul(ny)
+            .and_then(|s| s.checked_mul(nspec).map(|t| (s, t)));
+        let Some((stride_z, total_voxels)) = dims else {
+            return MomentMaps {
+                nx,
+                ny,
+                ch_min: c0,
+                ch_max: c1,
+                channel: ch,
+                channel_v_kms,
+                sigma_clip: clip,
+                rms_noise: rms,
+                threshold: json_threshold,
+                dv_kms: dv,
+                m0: Vec::new(),
+                m1: Vec::new(),
+                m2: Vec::new(),
+                channel_slice: Vec::new(),
+                m0_min: 0.0,
+                m0_max: 0.0,
+                m1_min: 0.0,
+                m1_max: 0.0,
+                m2_min: 0.0,
+                m2_max: 0.0,
+                slice_min: 0.0,
+                slice_max: 0.0,
+                valid_spaxels: 0,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            };
+        };
+        if total_voxels == 0
             || self.cube.data.len() < total_voxels
             || self.spectral_axis.velocity_kms.len() < nspec
         {
@@ -520,15 +582,10 @@ impl IfuCube {
                 ch_min: c0,
                 ch_max: c1,
                 channel: ch,
-                channel_v_kms: self
-                    .spectral_axis
-                    .velocity_kms
-                    .get(ch)
-                    .copied()
-                    .unwrap_or(0.0),
+                channel_v_kms,
                 sigma_clip: clip,
-                rms_noise: self.rms_noise,
-                threshold: clip * self.rms_noise,
+                rms_noise: rms,
+                threshold: json_threshold,
                 dv_kms: dv,
                 m0: Vec::new(),
                 m1: Vec::new(),
@@ -548,15 +605,13 @@ impl IfuCube {
         }
 
         const MOMENT_STRIP: usize = 256;
-        let stride_z = nx * ny;
         let data = &self.cube.data;
         let dq_data = self
             .cube
             .dq_data
             .as_deref()
-            .filter(|dq| dq.len() >= total_voxels);
+            .filter(|dq| dq.len() == total_voxels);
         let v_axis = &self.spectral_axis.velocity_kms;
-        let pix_thresh = clip * self.rms_noise;
         let min_m0 = if clip > 0.0 {
             pix_thresh * dv * 1.25
         } else {
@@ -648,6 +703,9 @@ impl IfuCube {
                 let mut finite_any = [false; MOMENT_STRIP];
 
                 for (c_idx, &v_ch) in v_axis.iter().enumerate().take(c1 + 1).skip(c0) {
+                    if !v_ch.is_finite() {
+                        continue;
+                    }
                     let row = &data[c_idx * stride_z + xy0..c_idx * stride_z + xy0 + w];
                     let dq_row = dq_data.map(|dq| &dq[c_idx * stride_z + xy0..c_idx * stride_z + xy0 + w]);
                     if clip <= 0.0 {
@@ -771,15 +829,10 @@ impl IfuCube {
             ch_min: c0,
             ch_max: c1,
             channel: ch,
-            channel_v_kms: self
-                .spectral_axis
-                .velocity_kms
-                .get(ch)
-                .copied()
-                .unwrap_or(0.0),
+            channel_v_kms,
             sigma_clip: clip,
-            rms_noise: self.rms_noise,
-            threshold: clip * self.rms_noise,
+            rms_noise: rms,
+            threshold: json_threshold,
             dv_kms: dv,
             m0,
             m1,
@@ -810,8 +863,17 @@ impl IfuCube {
         let nx = self.cube.nx;
         let ny = self.cube.ny;
         let nspec = self.cube.nz;
-        let total_voxels = nx.saturating_mul(ny).saturating_mul(nspec);
-        if nx == 0 || ny == 0 || nspec == 0 || self.cube.data.len() < total_voxels {
+        let Some(stride_z) = nx.checked_mul(ny) else {
+            return Err(format!(
+                "IFU cube dimensions ({nx}, {ny}, {nspec}) overflow usize"
+            ));
+        };
+        let Some(total_voxels) = stride_z.checked_mul(nspec) else {
+            return Err(format!(
+                "IFU cube dimensions ({nx}, {ny}, {nspec}) overflow usize"
+            ));
+        };
+        if total_voxels == 0 || self.cube.data.len() < total_voxels {
             return Err(format!(
                 "IFU cube data is empty or truncated for dimensions ({nx}, {ny}, {nspec}) (len={})",
                 self.cube.data.len()
@@ -834,7 +896,6 @@ impl IfuCube {
         let x1 = x.saturating_add(r).min(nx - 1);
         let y0 = y.saturating_sub(r);
         let y1 = y.saturating_add(r).min(ny - 1);
-        let stride_z = nx * ny;
 
         let mut flux = vec![0.0_f64; nspec];
         let mut counts = vec![0usize; nspec];
@@ -843,7 +904,7 @@ impl IfuCube {
             .cube
             .dq_data
             .as_deref()
-            .filter(|d| d.len() == stride_z.saturating_mul(nspec));
+            .filter(|d| d.len() == total_voxels);
         for py in y0..=y1 {
             for px in x0..=x1 {
                 npix_box += 1;
@@ -894,26 +955,37 @@ impl IfuCube {
         if !peak_flux.is_finite() {
             peak_flux = 0.0;
         }
+        if !integrated_flux.is_finite() {
+            integrated_flux = 0.0;
+        }
         let peak_v_kms = self
             .spectral_axis
             .velocity_kms
             .get(peak_idx)
             .copied()
+            .filter(|v| v.is_finite())
             .unwrap_or(0.0);
 
+        let rms = if self.rms_noise.is_finite() && self.rms_noise > 0.0 {
+            self.rms_noise
+        } else {
+            0.0
+        };
         // Compute intensity-weighted centroid and dispersion over positive flux above 20% of peak (or 2*rms)
-        let weight_floor = (0.15 * peak_flux).max(1.5 * self.rms_noise * inv_n.sqrt());
+        let weight_floor = (0.15 * peak_flux).max(1.5 * rms * inv_n.sqrt());
         let mut sum_w = 0.0_f64;
         let mut sum_wv = 0.0_f64;
         for ch in c0..=c1 {
             let f = flux[ch];
-            if f > weight_floor {
+            let v_ch = self.spectral_axis.velocity_kms[ch];
+            if f > weight_floor && v_ch.is_finite() {
                 sum_w += f;
-                sum_wv += f * self.spectral_axis.velocity_kms[ch];
+                sum_wv += f * v_ch;
             }
         }
         let v_centroid_kms = if sum_w > 0.0 {
-            sum_wv / sum_w
+            let c = sum_wv / sum_w;
+            if c.is_finite() { c } else { peak_v_kms }
         } else {
             peak_v_kms
         };
@@ -922,18 +994,21 @@ impl IfuCube {
         if sum_w > 0.0 {
             for ch in c0..=c1 {
                 let f = flux[ch];
-                if f > weight_floor {
-                    let d = self.spectral_axis.velocity_kms[ch] - v_centroid_kms;
+                let v_ch = self.spectral_axis.velocity_kms[ch];
+                if f > weight_floor && v_ch.is_finite() {
+                    let d = v_ch - v_centroid_kms;
                     sum_w_dv2 += f * d * d;
                 }
             }
         }
         let sigma_v_kms = if sum_w > 0.0 {
-            (sum_w_dv2 / sum_w).max(0.0).sqrt()
+            let s = (sum_w_dv2 / sum_w).max(0.0).sqrt();
+            if s.is_finite() { s } else { 0.0 }
         } else {
             0.0
         };
-        let fwhm_kms = sigma_v_kms * FWHM_OVER_SIGMA;
+        let fwhm_raw = sigma_v_kms * FWHM_OVER_SIGMA;
+        let fwhm_kms = if fwhm_raw.is_finite() { fwhm_raw } else { 0.0 };
 
         Ok(SpaxelSpectrum {
             x,
@@ -1034,7 +1109,9 @@ fn normalize_cube_spectral_axis_last(mut cube: FitsCube3D) -> FitsCube3D {
     let old_nx = cube.nx;
     let old_ny = cube.ny;
     let old_nz = cube.nz;
-    let expected = old_nx.saturating_mul(old_ny).saturating_mul(old_nz);
+    let Some(expected) = old_nx.checked_mul(old_ny).and_then(|n| n.checked_mul(old_nz)) else {
+        return cube;
+    };
     if cube.data.len() != expected {
         return cube;
     }
@@ -1197,13 +1274,27 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
 
     let raw_offset = |ch: usize| -> f64 { ((ch as f64) + 1.0 - crpix3) * cdelt3 };
     let raw_coord = |ch: usize| -> f64 { crval3 + raw_offset(ch) };
+    let positive_finite = |v: f64| -> Option<f64> { (v.is_finite() && v > 0.0).then_some(v) };
+    let finite_or_zero = |v: f64| -> f64 { if v.is_finite() { v } else { 0.0 } };
+    let finite_fallback = |v: f64| -> f64 {
+        let a = v.abs();
+        if a.is_finite() && a > 0.0 { a.max(1.0) } else { 1.0 }
+    };
     let eval_log_coord = |ch: usize| -> f64 {
         if is_log_unit || crval3 <= 0.0 {
-            10.0_f64.powf(raw_coord(ch))
+            let exp_arg = raw_coord(ch);
+            if exp_arg.is_finite() {
+                let v = 10.0_f64.powf(exp_arg.clamp(-300.0, 300.0));
+                if v.is_finite() { v } else { crval3 }
+            } else {
+                crval3
+            }
         } else {
             // FITS WCS Paper III §5.1 Eq. 58: S(k) = CRVAL * exp((CDELT / CRVAL) * (k + 1 - CRPIX))
             // (matches MaNGA WAVE-LOG where CD3_3 = CRVAL3 * ln(10) * dlog10)
-            crval3 * ((cdelt3 / crval3) * ((ch as f64) + 1.0 - crpix3)).exp()
+            let exp_arg = ((cdelt3 / crval3) * ((ch as f64) + 1.0 - crpix3)).clamp(-700.0, 700.0);
+            let v = crval3 * exp_arg.exp();
+            if v.is_finite() { v } else { crval3 }
         }
     };
 
@@ -1218,31 +1309,42 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
             } else {
                 m // already Angstrom in some non-standard FITS headers
             }
-        });
+        })
+        .and_then(positive_finite);
     let safe_rest_freq_hz = cube.rest_freq_hz.filter(|f| f.is_finite() && *f > 0.0);
 
     if ctype_u.starts_with("ZOPT") {
         let z_vals: Vec<f64> = (0..nspec)
-            .map(|k| match algo {
-                Some("LOG") => eval_log_coord(k),
-                Some("F2W") => {
-                    // WCS Paper III Eq. 54 in redshift form: 1 + z = (1 + z_r) / (1 - x / (1 + z_r))
-                    let x = raw_offset(k);
-                    let one_plus_zr = 1.0 + crval3;
-                    let denom = one_plus_zr - x;
-                    if denom.abs() > 1e-12 {
-                        crval3 + (one_plus_zr * x) / denom
-                    } else {
-                        raw_coord(k)
+            .map(|k| {
+                let z = match algo {
+                    Some("LOG") => eval_log_coord(k),
+                    Some("F2W") => {
+                        // WCS Paper III Eq. 54 in redshift form: 1 + z = (1 + z_r) / (1 - x / (1 + z_r))
+                        let x = raw_offset(k);
+                        let one_plus_zr = 1.0 + crval3;
+                        let denom = one_plus_zr - x;
+                        if denom.abs() > 1e-12 {
+                            let v = crval3 + (one_plus_zr * x) / denom;
+                            if v.is_finite() { v } else { raw_coord(k) }
+                        } else {
+                            raw_coord(k)
+                        }
                     }
-                }
-                _ => raw_coord(k),
+                    _ => raw_coord(k),
+                };
+                finite_or_zero(z)
             })
             .collect();
-        let lam_ref = rest_wav_a.or_else(|| safe_rest_freq_hz.map(|f| (C_MS * 1e10) / f));
-        let wavelength_a = lam_ref.map(|l0| z_vals.iter().map(|&z| l0 * (1.0 + z)).collect());
-        let velocity_kms: Vec<f64> = z_vals.iter().map(|&z| C_KMS * z).collect();
-        let dv_kms = median_abs_step(&velocity_kms, (cdelt3 * C_KMS).abs().max(1.0));
+        let lam_ref = rest_wav_a
+            .or_else(|| safe_rest_freq_hz.and_then(|f| positive_finite((C_MS * 1e10) / f)));
+        let wavelength_a = lam_ref.map(|l0| {
+            z_vals
+                .iter()
+                .map(|&z| finite_or_zero(l0 * (1.0 + z)))
+                .collect()
+        });
+        let velocity_kms: Vec<f64> = z_vals.iter().map(|&z| finite_or_zero(C_KMS * z)).collect();
+        let dv_kms = median_abs_step(&velocity_kms, finite_fallback(cdelt3 * C_KMS));
         return SpectralAxis {
             velocity_kms,
             wavelength_a,
@@ -1285,7 +1387,8 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                         let c_plus_vr = c_native + crval3;
                         let denom = c_plus_vr - x;
                         if denom.abs() > 1e-12 {
-                            crval3 + (c_plus_vr * x) / denom
+                            let v = crval3 + (c_plus_vr * x) / denom;
+                            if v.is_finite() { v } else { raw_coord(k) }
                         } else {
                             raw_coord(k)
                         }
@@ -1296,7 +1399,8 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                         let c_minus_vr = c_native - crval3;
                         let denom = c_minus_vr + x;
                         if denom.abs() > 1e-12 {
-                            crval3 + (c_minus_vr * x) / denom
+                            let v = crval3 + (c_minus_vr * x) / denom;
+                            if v.is_finite() { v } else { raw_coord(k) }
                         } else {
                             raw_coord(k)
                         }
@@ -1307,19 +1411,23 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                         let beta_r = (crval3 / c_native).clamp(-0.999_999, 0.999_999);
                         let ratio_r = ((1.0 + beta_r) / (1.0 - beta_r)).sqrt();
                         let ratio = ratio_r * (1.0 + (x / c_native) / (1.0 - beta_r * beta_r));
-                        if ratio > 0.0 {
-                            let r2 = ratio * ratio;
-                            c_native * (r2 - 1.0) / (r2 + 1.0)
+                        if ratio.is_finite() && ratio > 0.0 {
+                            if ratio > 1e150 {
+                                c_native
+                            } else {
+                                let r2 = ratio * ratio;
+                                c_native * (r2 - 1.0) / (r2 + 1.0)
+                            }
                         } else {
                             raw_coord(k)
                         }
                     }
                     _ => raw_coord(k),
                 };
-                v_native * scale_to_kms
+                finite_or_zero(v_native * scale_to_kms)
             })
             .collect();
-        let dv_kms = median_abs_step(&velocity_kms, (cdelt3 * scale_to_kms).abs().max(1.0));
+        let dv_kms = median_abs_step(&velocity_kms, finite_fallback(cdelt3 * scale_to_kms));
         return SpectralAxis {
             velocity_kms,
             wavelength_a: None,
@@ -1348,12 +1456,12 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                     .and_then(|t| t.first().copied())
                     .unwrap_or_else(|| {
                         if algo == Some("LOG") && is_log_unit {
-                            10.0_f64.powf(crval3)
+                            10.0_f64.powf(crval3.clamp(-300.0, 300.0))
                         } else {
                             crval3
                         }
                     });
-                if probe.abs() > 0.0 && probe.abs() < 1e-2 {
+                if probe.is_finite() && probe.abs() > 0.0 && probe.abs() < 1e-2 {
                     1e10
                 } else {
                     1.0
@@ -1361,13 +1469,17 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
             }
         };
         let lam0_native = rest_wav_a
-            .or_else(|| safe_rest_freq_hz.map(|f| (C_MS * 1e10) / f))
-            .map(|l_a| l_a / to_angstrom);
+            .or_else(|| safe_rest_freq_hz.and_then(|f| positive_finite((C_MS * 1e10) / f)))
+            .and_then(|l_a| positive_finite(l_a / to_angstrom));
         let mut wavelength_a: Vec<f64> = if let Some(ref tab) = cube.wcs_tab_wave {
-            if tab.len() == nspec {
-                tab.iter().map(|&v| v * to_angstrom).collect()
+            if tab.len() == nspec && tab.iter().all(|v| v.is_finite()) {
+                tab.iter()
+                    .map(|&v| finite_or_zero(v * to_angstrom))
+                    .collect()
             } else {
-                (0..nspec).map(|k| raw_coord(k) * to_angstrom).collect()
+                (0..nspec)
+                    .map(|k| finite_or_zero(raw_coord(k) * to_angstrom))
+                    .collect()
             }
         } else {
             (0..nspec)
@@ -1379,7 +1491,8 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                             let x = raw_offset(k);
                             let denom = crval3 - x;
                             if crval3 > 0.0 && denom > 1e-18 {
-                                (crval3 * crval3) / denom
+                                let v = crval3 * (crval3 / denom);
+                                if v.is_finite() { v } else { raw_coord(k) }
                             } else {
                                 raw_coord(k)
                             }
@@ -1389,17 +1502,22 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                             if let Some(l0) = lam0_native.filter(|&l| l > 0.0 && crval3 > 0.0) {
                                 let x = raw_offset(k);
                                 let r2 = (crval3 / l0).powi(2);
-                                let beta_r = (r2 - 1.0) / (r2 + 1.0);
-                                let beta = (beta_r + ((1.0 - beta_r * beta_r) / crval3) * x)
-                                    .clamp(-0.999_999, 0.999_999);
-                                l0 * ((1.0 + beta) / (1.0 - beta)).sqrt()
+                                if r2.is_finite() {
+                                    let beta_r = ((r2 - 1.0) / (r2 + 1.0)).clamp(-0.999_999, 0.999_999);
+                                    let beta = (beta_r + ((1.0 - beta_r * beta_r) / crval3) * x)
+                                        .clamp(-0.999_999, 0.999_999);
+                                    let v = l0 * ((1.0 + beta) / (1.0 - beta)).sqrt();
+                                    if v.is_finite() { v } else { raw_coord(k) }
+                                } else {
+                                    raw_coord(k)
+                                }
                             } else {
                                 raw_coord(k)
                             }
                         }
                         _ => raw_coord(k),
                     };
-                    native_lam * to_angstrom
+                    finite_or_zero(native_lam * to_angstrom)
                 })
                 .collect()
         };
@@ -1411,7 +1529,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
             }
         }
         let lam_ref = rest_wav_a
-            .or_else(|| safe_rest_freq_hz.map(|f| (C_MS * 1e10) / f))
+            .or_else(|| safe_rest_freq_hz.and_then(|f| positive_finite((C_MS * 1e10) / f)))
             .unwrap_or_else(|| {
                 let mid = wavelength_a[nspec / 2];
                 if mid.is_finite() && mid > 0.0 {
@@ -1423,7 +1541,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
         rest_wav_a = Some(lam_ref);
         let velocity_kms: Vec<f64> = wavelength_a
             .iter()
-            .map(|&lam| C_KMS * (lam - lam_ref) / lam_ref)
+            .map(|&lam| finite_or_zero(C_KMS * (lam - lam_ref) / lam_ref))
             .collect();
         let dv_kms = median_abs_step(&velocity_kms, 1.0);
         return SpectralAxis {
@@ -1448,7 +1566,8 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                     let x = raw_offset(k);
                     let denom = crval3 - x;
                     if crval3 > 0.0 && denom > 1e-18 {
-                        (crval3 * crval3) / denom
+                        let v = crval3 * (crval3 / denom);
+                        if v.is_finite() { v } else { raw_coord(k) }
                     } else {
                         raw_coord(k)
                     }
@@ -1465,7 +1584,9 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                 "khz" => 1e3,
                 _ => 1.0,
             };
-            (0..nspec).map(|k| eval_freq_native(k) * to_hz).collect()
+            (0..nspec)
+                .map(|k| finite_or_zero(eval_freq_native(k) * to_hz))
+                .collect()
         } else if ctype_u.starts_with("ENER") {
             let to_joules = match stripped_unit.as_str() {
                 "j" | "joule" | "joules" | "" => 1.0,
@@ -1477,7 +1598,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                 _ => 1.0,
             };
             (0..nspec)
-                .map(|k| eval_freq_native(k) * to_joules / H_PLANCK_J_S)
+                .map(|k| finite_or_zero(eval_freq_native(k) * to_joules / H_PLANCK_J_S))
                 .collect()
         } else {
             // WAVN: wavenumber (1/lambda) -> frequency nu = c * wavenumber
@@ -1490,7 +1611,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                 _ => 1.0,
             };
             (0..nspec)
-                .map(|k| eval_freq_native(k) * to_inv_m * C_MS)
+                .map(|k| finite_or_zero(eval_freq_native(k) * to_inv_m * C_MS))
                 .collect()
         };
 
@@ -1498,7 +1619,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
             .or_else(|| {
                 rest_wav_a
                     .filter(|&lam| lam.is_finite() && lam > 0.0)
-                    .map(|lam_a| (C_MS * 1e10) / lam_a)
+                    .and_then(|lam_a| positive_finite((C_MS * 1e10) / lam_a))
             })
             .unwrap_or_else(|| {
                 let mid = freqs_hz[nspec / 2];
@@ -1511,7 +1632,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
         // Radio velocity definition: v = c * (f_rest - f) / f_rest
         let velocity_kms: Vec<f64> = freqs_hz
             .iter()
-            .map(|&f| C_KMS * (f_rest - f) / f_rest)
+            .map(|&f| finite_or_zero(C_KMS * (f_rest - f) / f_rest))
             .collect();
         let dv_kms = median_abs_step(&velocity_kms, 1.0);
         return SpectralAxis {
@@ -1528,11 +1649,14 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
     // Fallback: channel velocity axis centered at 0
     let center = 0.5 * ((nspec.saturating_sub(1)) as f64);
     let step = if cdelt3.is_finite() && cdelt3 != 0.0 {
-        cdelt3.abs()
+        let a = cdelt3.abs();
+        if a.is_finite() && a > 0.0 { a } else { 10.0 }
     } else {
         10.0
     };
-    let velocity_kms: Vec<f64> = (0..nspec).map(|k| ((k as f64) - center) * step).collect();
+    let velocity_kms: Vec<f64> = (0..nspec)
+        .map(|k| finite_or_zero(((k as f64) - center) * step))
+        .collect();
     SpectralAxis {
         velocity_kms,
         wavelength_a: None,
@@ -1550,9 +1674,13 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
     let nx = cube.nx;
     let ny = cube.ny;
     let nz = cube.nz;
-    let stride_z = nx.saturating_mul(ny);
-    let total_voxels = stride_z.saturating_mul(nz);
-    if stride_z == 0 || nz == 0 || cube.data.len() < total_voxels {
+    let Some(stride_z) = nx.checked_mul(ny) else {
+        return 0.0;
+    };
+    let Some(total_voxels) = stride_z.checked_mul(nz) else {
+        return 0.0;
+    };
+    if total_voxels == 0 || cube.data.len() < total_voxels {
         return 0.0;
     }
 
@@ -1563,7 +1691,7 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
             let dq = cube
                 .dq_data
                 .as_deref()
-                .filter(|d| d.len() >= total_voxels);
+                .filter(|d| d.len() == total_voxels);
             for i in (0..total_voxels).step_by(step) {
                 if dq.is_some_and(|d| d[i] != 0) {
                     continue;
@@ -1591,7 +1719,7 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
     let dq = cube
         .dq_data
         .as_deref()
-        .filter(|d| d.len() >= total_voxels);
+        .filter(|d| d.len() == total_voxels);
     let mut counter = 0usize;
     for &ch in &edge_channels {
         let off = ch * stride_z;
@@ -1619,13 +1747,17 @@ fn estimate_cube_rms(cube: &FitsCube3D) -> f64 {
     abs_dev.sort_by(|a, b| a.total_cmp(b));
     let mad = abs_dev[abs_dev.len() / 2];
     let sigma = 1.4826 * mad;
-    if sigma > 0.0 {
+    if sigma.is_finite() && sigma > 0.0 {
         sigma
     } else {
         // Fallback std dev if MAD is 0 (e.g. noiseless synthetic cube)
         let mean = sample.iter().sum::<f64>() / (sample.len() as f64);
         let var = sample.iter().map(|&v| (v - mean).powi(2)).sum::<f64>() / (sample.len() as f64);
-        var.sqrt()
+        if var.is_finite() && var >= 0.0 {
+            var.sqrt()
+        } else {
+            0.0
+        }
     }
 }
 
@@ -2610,5 +2742,159 @@ mod tests {
             "RESTFRQ should anchor velocity=0 at 157.7409 um, got {}",
             wave_ifu.spectral_axis.velocity_kms[0]
         );
+    }
+
+    #[test]
+    fn test_ifu_guards_overflowing_dims_non_finite_rms_and_velocity_axis() {
+        let base_cube = |nx: usize, ny: usize, nz: usize, data: Vec<f32>| FitsCube3D {
+            data,
+            nx,
+            ny,
+            nz,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "VOPT".into()],
+            cunit: ["deg".into(), "deg".into(), "km/s".into()],
+            crval: [0.0, 0.0, 0.0],
+            cdelt: [-0.001, 0.001, 10.0],
+            crpix: [1.0, 1.0, 1.0],
+            unit: "Jy/beam".into(),
+            object: "Hardening-Test".into(),
+            telescope: "UNIT".into(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+            vmin: 1.0,
+            vmax: 1.0,
+            finite_count: 0,
+        };
+
+        // 1. Overflowing dimensions must never panic or wrap
+        let mut overflow_cube = base_cube(usize::MAX, 2, 2, Vec::new());
+        overflow_cube.ctype = ["FREQ".into(), "RA---TAN".into(), "DEC--TAN".into()];
+        let overflow_norm = normalize_cube_spectral_axis_last(overflow_cube.clone());
+        assert_eq!(overflow_norm.nx, usize::MAX);
+        assert_eq!(estimate_cube_rms(&overflow_cube), 0.0);
+        let overflow_ifu = IfuCube {
+            cube: overflow_cube,
+            name: "overflow".into(),
+            source: "test".into(),
+            spectral_axis: SpectralAxis {
+                velocity_kms: vec![0.0, 10.0],
+                wavelength_a: None,
+                dv_kms: 10.0,
+                ctype3: "FREQ".into(),
+                cunit3: "Hz".into(),
+                rest_freq_hz: None,
+                rest_wav_a: None,
+            },
+            rms_noise: 0.0,
+            default_ch_min: 0,
+            default_ch_max: 1,
+            redshift: None,
+        };
+        let (om0, om1, om2) = overflow_ifu.compute_moments_raw(0, 1, 0.0);
+        assert!(om0.is_empty() && om1.is_empty() && om2.is_empty());
+        let omm = overflow_ifu.compute_moments(0, 1, 2.0, Some(0));
+        assert!(omm.m0.is_empty() && omm.threshold.is_finite());
+        assert!(overflow_ifu.extract_spaxel(0, 0, 0, None, None).is_err());
+
+        // 2. Non-finite/negative rms_noise and non-finite velocity entries stay strictly finite
+        let data = vec![1.0_f32, 2.0, 4.0, 2.0];
+        let mut ifu = IfuCube::from_fits_cube(base_cube(1, 1, 4, data), "rms".into(), "test".into());
+        ifu.spectral_axis.velocity_kms = vec![f64::NAN, 10.0, 20.0, f64::INFINITY];
+        for bad_rms in [f64::NAN, f64::INFINITY, -5.0] {
+            ifu.rms_noise = bad_rms;
+            let (m0, m1, m2) = ifu.compute_moments_raw(0, 3, 2.0);
+            assert!(m0[0].is_finite() && m1[0].is_finite() && m2[0].is_finite());
+            let mm = ifu.compute_moments(0, 3, 2.0, Some(0));
+            assert!(mm.rms_noise.is_finite() && mm.threshold.is_finite() && mm.channel_v_kms.is_finite());
+            assert_eq!(mm.valid_spaxels, 1);
+            let sp = ifu.extract_spaxel(0, 0, 0, None, None).unwrap();
+            assert!(sp.peak_v_kms.is_finite() && sp.v_centroid_kms.is_finite());
+            assert!(sp.sigma_v_kms.is_finite() && sp.fwhm_kms.is_finite() && sp.integrated_flux.is_finite());
+        }
+
+        // 3. Overflowing sigma_clip * rms_noise still keeps JSON threshold finite
+        ifu.rms_noise = 2.0;
+        let big_clip_mm = ifu.compute_moments(0, 3, f64::MAX, Some(1));
+        assert!(big_clip_mm.threshold.is_finite());
+
+        // 4. Mismatched longer dq_data buffer is ignored consistently
+        let mut dq_cube = base_cube(1, 1, 4, vec![3.0_f32; 4]);
+        dq_cube.dq_data = Some(vec![1_u32; 9]); // longer than total_voxels = 4
+        let dq_ifu = IfuCube::from_fits_cube(dq_cube, "dq".into(), "test".into());
+        let dq_mm = dq_ifu.compute_moments(0, 3, 0.0, Some(0));
+        assert_eq!(dq_mm.valid_spaxels, 1);
+        let dq_sp = dq_ifu.extract_spaxel(0, 0, 0, None, None).unwrap();
+        assert!((dq_sp.peak_flux - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_ifu_guards_extreme_log_wcs_tab_nan_and_tiny_rest_wav() {
+        // Extreme WAVE-LOG parameters that would overflow 10^x / exp(x)
+        let log_cube = FitsCube3D {
+            nx: 1,
+            ny: 1,
+            nz: 4,
+            data: vec![1.0_f32; 4],
+            vmin: 1.0,
+            vmax: 1.0,
+            finite_count: 4,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "WAVE-LOG".into()],
+            cunit: ["deg".into(), "deg".into(), "log10(Angstrom)".into()],
+            crval: [0.0, 0.0, 500.0],
+            cdelt: [-0.001, 0.001, 200.0],
+            crpix: [1.0, 1.0, 1.0],
+            unit: "Jy".into(),
+            object: "ExtremeLog".into(),
+            telescope: "UNIT".into(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 200.0]],
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+        let log_ax = derive_spectral_axis(&log_cube);
+        assert!(log_ax.dv_kms.is_finite());
+        assert!(log_ax.velocity_kms.iter().all(|v| v.is_finite()));
+        assert!(log_ax.wavelength_a.unwrap().iter().all(|w| w.is_finite()));
+
+        // wcs_tab_wave containing NaN falls back cleanly to linear WCS
+        let mut tab_cube = log_cube.clone();
+        tab_cube.ctype[2] = "WAVE".into();
+        tab_cube.cunit[2] = "Angstrom".into();
+        tab_cube.crval[2] = 5000.0;
+        tab_cube.cdelt[2] = 1.0;
+        tab_cube.wcs_tab_wave = Some(vec![5000.0, f64::NAN, 5002.0, 5003.0]);
+        let tab_ax = derive_spectral_axis(&tab_cube);
+        assert!(tab_ax.dv_kms.is_finite());
+        assert!(tab_ax.velocity_kms.iter().all(|v| v.is_finite()));
+
+        // Tiny rest_wav_m causing (c*1e10)/lam_a overflow falls back cleanly
+        let mut freq_cube = log_cube.clone();
+        freq_cube.ctype[2] = "FREQ".into();
+        freq_cube.cunit[2] = "Hz".into();
+        freq_cube.crval[2] = 1.42e9;
+        freq_cube.cdelt[2] = 1.0e5;
+        freq_cube.rest_wav_m = Some(1e-320);
+        let freq_ax = derive_spectral_axis(&freq_cube);
+        assert!(freq_ax.rest_freq_hz.unwrap().is_finite());
+        assert!(freq_ax.velocity_kms.iter().all(|v| v.is_finite()));
+
+        // Extreme VOPT-W2V ratio > 1e150 avoids Inf/Inf NaN
+        let mut w2v_cube = log_cube;
+        w2v_cube.ctype[2] = "VOPT-W2V".into();
+        w2v_cube.cunit[2] = "km/s".into();
+        w2v_cube.crval[2] = 0.0;
+        w2v_cube.cdelt[2] = 1e160;
+        let w2v_ax = derive_spectral_axis(&w2v_cube);
+        assert!(w2v_ax.dv_kms.is_finite());
+        assert!(w2v_ax.velocity_kms.iter().all(|v| v.is_finite()));
+
+        // air_to_vacuum_angstrom preserves huge finite input instead of overflowing to Inf
+        assert_eq!(air_to_vacuum_angstrom(f64::MAX), f64::MAX);
     }
 }

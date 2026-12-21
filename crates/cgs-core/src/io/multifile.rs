@@ -257,7 +257,13 @@ fn parse_hdf5_shard_filename(file_name: &str) -> Option<ParsedShardName> {
     let dot_idx = stem.rfind('.')?;
     let prefix = &stem[..dot_idx];
     let digits = &stem[dot_idx + 1..];
-    if prefix.is_empty() || digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    if prefix.is_empty()
+        || prefix.starts_with('.')
+        || prefix == ".."
+        || prefix.contains(['/', '\\'])
+        || digits.is_empty()
+        || !digits.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     Some(ParsedShardName {
@@ -391,7 +397,7 @@ pub fn detect_amr_output(path: &Path) -> Option<PathBuf> {
         if times.iter().all(Option::is_some) {
             enzo_candidates
                 .into_iter()
-                .zip(times.into_iter().map(Option::unwrap))
+                .zip(times.into_iter().flatten())
                 .max_by(|(pa, ta), (pb, tb)| {
                     ta.total_cmp(tb)
                         .then_with(|| enzo_output_sort_key(pa).cmp(&enzo_output_sort_key(pb)))
@@ -434,11 +440,12 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
                     .map(str::to_owned)
             })
             .flatten();
+        let dir_canonical = fs::canonicalize(dir).ok();
         let files: Vec<PathBuf> = fs::read_dir(dir)?
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                if !p.is_file() {
+                if !is_confined_regular_file(dir_canonical.as_deref(), p) {
                     return false;
                 }
                 if let Some(stem) = enzo_stem.as_deref() {
@@ -607,11 +614,12 @@ fn sum_numeric_sibling_bytes(path: &Path) -> Option<u64> {
     let stem = path.file_stem()?.to_str()?;
     let parent = path.parent()?;
     let prefix = format!("{stem}.");
+    let parent_canonical = fs::canonicalize(parent).ok();
     let mut total: u64 = 0;
     let mut count: usize = 0;
     for entry in fs::read_dir(parent).ok()?.flatten() {
         let ep = entry.path();
-        if !ep.is_file() {
+        if !is_confined_regular_file(parent_canonical.as_deref(), &ep) {
             continue;
         }
         let Some(name) = ep.file_name().and_then(|s| s.to_str()) else {
@@ -837,6 +845,7 @@ pub fn collect_shard_fingerprints(
 fn load_validated_sidecar_index(shard_set: &SnapshotShardSet) -> Option<(PathBuf, BrickDirectory)> {
     let index_path = find_sidecar_index(shard_set)?;
     let dir = BrickDirectory::read_from_file(&index_path).ok()?;
+    dir.validate().ok()?;
     if dir.shard_count as usize != shard_set.shards.len() {
         return None;
     }
@@ -933,12 +942,19 @@ pub fn build_brick_directory_from_snapshot(
     shard_set: &SnapshotShardSet,
     brick_cells: usize,
 ) -> Result<BrickDirectory, IoError> {
-    let chunk_size = brick_cells.max(1);
+    let chunk_size = brick_cells.clamp(1, u32::MAX as usize);
     let n = snap.len();
     if n == 0 {
         return Err(IoError::InvalidIndex(
             "cannot build .cgs-idx for an empty snapshot".into(),
         ));
+    }
+    if snap.y_kpc.len() != n || snap.z_kpc.len() != n {
+        return Err(IoError::InvalidIndex(format!(
+            "snapshot coordinate array lengths mismatch (x={n}, y={}, z={})",
+            snap.y_kpc.len(),
+            snap.z_kpc.len()
+        )));
     }
     let mut domain_min = [f32::INFINITY; 3];
     let mut domain_max = [f32::NEG_INFINITY; 3];
@@ -960,7 +976,7 @@ pub fn build_brick_directory_from_snapshot(
     let mut bricks = Vec::new();
     let mut start = 0usize;
     while start < n {
-        let end = (start + chunk_size).min(n);
+        let end = start.saturating_add(chunk_size).min(n);
         let mut bmin = [f32::INFINITY; 3];
         let mut bmax = [f32::NEG_INFINITY; 3];
         for i in start..end {
@@ -975,15 +991,17 @@ pub fn build_brick_directory_from_snapshot(
         }
         if bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()) {
             let center = [
-                0.5 * (bmin[0] + bmax[0]),
-                0.5 * (bmin[1] + bmax[1]),
-                0.5 * (bmin[2] + bmax[2]),
+                (bmin[0] as f64 + 0.5 * (bmax[0] as f64 - bmin[0] as f64)) as f32,
+                (bmin[1] as f64 + 0.5 * (bmax[1] as f64 - bmin[1] as f64)) as f32,
+                (bmin[2] as f64 + 0.5 * (bmax[2] as f64 - bmin[2] as f64)) as f32,
             ];
+            let cell_count = u32::try_from(end - start)
+                .map_err(|_| IoError::InvalidIndex("brick cell_count exceeds u32::MAX".into()))?;
             bricks.push(SpatialBrick {
                 key: morton3_from_pos(center, domain_min, domain_max),
                 shard_idx: 0,
                 cell_offset: start as u64,
-                cell_count: (end - start) as u32,
+                cell_count,
                 bbox_min: bmin,
                 bbox_max: bmax,
             });
@@ -999,19 +1017,33 @@ pub fn build_brick_directory_from_snapshot(
     Ok(dir)
 }
 
+static SIDECAR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Write a `BrickDirectory` atomically to the canonical `.cgs-idx` sidecar path for `shard_set`.
 pub fn write_sidecar_index_for_shard_set(
     shard_set: &SnapshotShardSet,
     dir: &BrickDirectory,
 ) -> Result<PathBuf, IoError> {
     dir.validate()?;
+    if shard_set.root_path.is_dir()
+        && (shard_set.display_name.is_empty()
+            || shard_set.display_name == "."
+            || shard_set.display_name == ".."
+            || shard_set.display_name.contains(['/', '\\']))
+    {
+        return Err(IoError::InvalidIndex(format!(
+            "unsafe sidecar display_name '{}'",
+            shard_set.display_name
+        )));
+    }
     let target = canonical_sidecar_index_path(shard_set);
-    let tmp = target.with_extension(format!(
-        "cgs-idx.tmp.{}",
-        std::process::id()
-    ));
+    let seq = SIDECAR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("cgs-idx.tmp.{}.{}", std::process::id(), seq));
     dir.write_to_file(&tmp)?;
-    fs::rename(&tmp, &target)?;
+    if let Err(e) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(IoError::from(e));
+    }
     Ok(target)
 }
 
@@ -1036,7 +1068,8 @@ pub fn build_sidecar_index(
                 )
             })?;
             let target = canonical_sidecar_index_path(&shard_set);
-            let tmp = target.with_extension(format!("cgs-idx.tmp.{}", std::process::id()));
+            let seq = SIDECAR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp = target.with_extension(format!("cgs-idx.tmp.{}.{}", std::process::id(), seq));
             let python = resolve_python_executable();
             let mut cmd = Command::new(&python);
             cmd.arg(&bridge_script)
@@ -1130,11 +1163,21 @@ fn bbox_center_and_half_extent(
         let s = if lo <= hi {
             hi - lo
         } else {
-            (hi - lo).rem_euclid(box_size_kpc)
+            (hi.rem_euclid(box_size_kpc) - lo.rem_euclid(box_size_kpc)).rem_euclid(box_size_kpc)
         };
+        if !s.is_finite() {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "bbox span overflows f64 on axis {a}: [{lo}, {hi}]"
+            )));
+        }
         span[a] = s;
         half[a] = 0.5 * s;
         let c = lo + 0.5 * s;
+        let c = if c.is_finite() {
+            c
+        } else {
+            0.5 * lo + 0.5 * hi
+        };
         center[a] = if periodic { c.rem_euclid(box_size_kpc) } else { c };
     }
     Ok(BboxGeometry { center, half, span })
@@ -1178,6 +1221,7 @@ fn point_in_bbox(
 #[derive(Debug, Clone)]
 pub struct SubvolumeChunkAccumulator {
     center_kpc: [f64; 3],
+    radius_kpc: Option<f64>,
     radius_sq_kpc: Option<f64>,
     bbox_kpc: Option<[f64; 6]>,
     bbox_center_kpc: [f64; 3],
@@ -1221,6 +1265,7 @@ impl SubvolumeChunkAccumulator {
             .unwrap_or(0);
         Self {
             center_kpc: clean.center_kpc.unwrap_or([0.0, 0.0, 0.0]),
+            radius_kpc: clean.radius_kpc,
             radius_sq_kpc: clean.radius_kpc.map(|r| r * r),
             bbox_kpc: None,
             bbox_center_kpc: [0.0, 0.0, 0.0],
@@ -1468,8 +1513,56 @@ impl SubvolumeChunkAccumulator {
         element_abundances: Option<ElementAbundancesChunk<'_>>,
     ) {
         let n = x.len();
+        if n == 0
+            || y.len() < n
+            || z.len() < n
+            || vx.len() < n
+            || vy.len() < n
+            || vz.len() < n
+            || nh.len() < n
+            || temp.len() < n
+            || z_met.len() < n
+            || hsml.len() < n
+            || mass.len() < n
+            || x_hi.len() < n
+        {
+            return;
+        }
+        let bfield = bfield.filter(|(bx, by, bz)| {
+            bx.len() >= n
+                && by.len() >= n
+                && bz.len() >= n
+                && self.bx_ug.len() == self.x_kpc.len()
+                && self.by_ug.len() == self.x_kpc.len()
+                && self.bz_ug.len() == self.x_kpc.len()
+        });
+        let ne_cm3 = ne_cm3.filter(|ne| ne.len() >= n && self.ne_cm3.len() == self.x_kpc.len());
+        let sfr_msun_yr = sfr_msun_yr
+            .filter(|sfr| sfr.len() >= n && self.sfr_msun_yr.len() == self.x_kpc.len());
+        let dust_msun =
+            dust_msun.filter(|dust| dust.len() >= n && self.dust_msun.len() == self.x_kpc.len());
+        let element_abundances = element_abundances.filter(|el| {
+            el.c_frac.len() >= n
+                && el.n_frac.len() >= n
+                && el.o_frac.len() >= n
+                && el.ne_frac.len() >= n
+                && el.mg_frac.len() >= n
+                && el.si_frac.len() >= n
+                && el.fe_frac.len() >= n
+                && self.elem_abund.c_frac.len() == self.x_kpc.len()
+                && self.elem_abund.n_frac.len() == self.x_kpc.len()
+                && self.elem_abund.o_frac.len() == self.x_kpc.len()
+                && self.elem_abund.ne_frac.len() == self.x_kpc.len()
+                && self.elem_abund.mg_frac.len() == self.x_kpc.len()
+                && self.elem_abund.si_frac.len() == self.x_kpc.len()
+                && self.elem_abund.fe_frac.len() == self.x_kpc.len()
+        });
+        let push_elem_h = element_abundances.is_some_and(|el| {
+            el.h_frac.is_some_and(|h| h.len() >= n)
+                && self.elem_abund.h_frac.len() == self.x_kpc.len()
+        });
         self.raw_cells_scanned = self.raw_cells_scanned.saturating_add(n);
-        let shift_center = if self.radius_sq_kpc.is_some() || self.center_kpc != [0.0, 0.0, 0.0] {
+        let shift_center = if self.radius_kpc.is_some() || self.center_kpc != [0.0, 0.0, 0.0] {
             Some(self.center_kpc)
         } else if self.bbox_kpc.is_some() {
             Some(self.bbox_center_kpc)
@@ -1479,6 +1572,9 @@ impl SubvolumeChunkAccumulator {
 
         for i in 0..n {
             let pos = [x[i] as f64, y[i] as f64, z[i] as f64];
+            if !pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
             if let Some(bbox) = self.bbox_kpc {
                 if !point_in_bbox(
                     pos,
@@ -1492,11 +1588,17 @@ impl SubvolumeChunkAccumulator {
                     continue;
                 }
             }
-            if let Some(r2) = self.radius_sq_kpc {
+            if let (Some(r), Some(r2)) = (self.radius_kpc, self.radius_sq_kpc) {
                 let [dx, dy, dz] =
                     periodic_displacement(pos, self.center_kpc, self.box_size_kpc);
-                let dist2 = dx * dx + dy * dy + dz * dz;
-                if !dist2.is_finite() || dist2 > r2 {
+                let outside = if r2.is_finite() {
+                    let dist2 = dx * dx + dy * dy + dz * dz;
+                    !dist2.is_finite() || dist2 > r2
+                } else {
+                    let dist = dx.hypot(dy).hypot(dz);
+                    !dist.is_finite() || dist > r
+                };
+                if outside {
                     self.cropped_by_radius = true;
                     continue;
                 }
@@ -1507,6 +1609,9 @@ impl SubvolumeChunkAccumulator {
             } else {
                 (x[i], y[i], z[i])
             };
+            if !ox.is_finite() || !oy.is_finite() || !oz.is_finite() {
+                continue;
+            }
 
             let accepted_idx = self.seen_accepted;
             self.seen_accepted = self.seen_accepted.saturating_add(1);
@@ -1549,8 +1654,10 @@ impl SubvolumeChunkAccumulator {
                 self.elem_abund.mg_frac.push(el.mg_frac[i]);
                 self.elem_abund.si_frac.push(el.si_frac[i]);
                 self.elem_abund.fe_frac.push(el.fe_frac[i]);
-                if let Some(h) = el.h_frac {
-                    self.elem_abund.h_frac.push(h[i]);
+                if push_elem_h {
+                    if let Some(h) = el.h_frac {
+                        self.elem_abund.h_frac.push(h[i]);
+                    }
                 }
             }
 
@@ -1640,12 +1747,16 @@ impl SubvolumeChunkAccumulator {
 
         let cells_loaded = self.x_kpc.len();
         meta.num_cells = cells_loaded;
-        if let Some(r2) = self.radius_sq_kpc {
-            let r = r2.sqrt();
+        if let Some(r) = self.radius_kpc {
             meta.crop_radius_kpc = Some(r.max(0.5));
             // Preserve the parent simulation box size when known; only fall back to 2r if unset.
             if !meta.box_size_kpc.is_finite() || meta.box_size_kpc <= 0.0 {
-                meta.box_size_kpc = (2.0 * r).max(1.0);
+                let two_r = 2.0 * r;
+                meta.box_size_kpc = if two_r.is_finite() {
+                    two_r.max(1.0)
+                } else {
+                    f64::MAX
+                };
             }
             meta.rvir_kpc = r.max(1.0);
             // A spherical crop is not a periodic domain; never tile it.
@@ -1669,7 +1780,7 @@ impl SubvolumeChunkAccumulator {
             meta.center_kpc = self.center_kpc;
         }
 
-        let shift_center = if self.radius_sq_kpc.is_some() || self.center_kpc != [0.0, 0.0, 0.0] {
+        let shift_center = if self.radius_kpc.is_some() || self.center_kpc != [0.0, 0.0, 0.0] {
             Some(self.center_kpc)
         } else if self.bbox_kpc.is_some() {
             Some(self.bbox_center_kpc)
@@ -1678,7 +1789,24 @@ impl SubvolumeChunkAccumulator {
         };
 
         let filtered_stars = stars.and_then(|st| {
-            let has_kin = st.has_kinematics();
+            let st_len = st.len();
+            if st_len == 0
+                || st.y_kpc.len() < st_len
+                || st.z_kpc.len() < st_len
+                || st.hsml_kpc.len() < st_len
+                || st.lum_g.len() < st_len
+                || st.lum_r.len() < st_len
+                || st.lum_i.len() < st_len
+            {
+                return None;
+            }
+            let has_kin = st.has_kinematics()
+                && st.vx_kms.len() >= st_len
+                && st.vy_kms.len() >= st_len
+                && st.vz_kms.len() >= st_len
+                && st.mass_msun.len() >= st_len
+                && st.age_gyr.len() >= st_len
+                && st.metallicity_zsun.len() >= st_len;
             let mut sx = Vec::new();
             let mut sy = Vec::new();
             let mut sz = Vec::new();
@@ -1692,7 +1820,7 @@ impl SubvolumeChunkAccumulator {
             let mut smass = Vec::new();
             let mut sage = Vec::new();
             let mut smet = Vec::new();
-            for i in 0..st.len() {
+            for i in 0..st_len {
                 let pos = [st.x_kpc[i] as f64, st.y_kpc[i] as f64, st.z_kpc[i] as f64];
                 if !pos.iter().all(|v| v.is_finite()) {
                     continue;
@@ -1709,11 +1837,17 @@ impl SubvolumeChunkAccumulator {
                         continue;
                     }
                 }
-                if let Some(r2) = self.radius_sq_kpc {
+                if let (Some(r), Some(r2)) = (self.radius_kpc, self.radius_sq_kpc) {
                     let [dx, dy, dz] =
                         periodic_displacement(pos, self.center_kpc, self.box_size_kpc);
-                    let dist2 = dx * dx + dy * dy + dz * dz;
-                    if !dist2.is_finite() || dist2 > r2 {
+                    let outside = if r2.is_finite() {
+                        let dist2 = dx * dx + dy * dy + dz * dz;
+                        !dist2.is_finite() || dist2 > r2
+                    } else {
+                        let dist = dx.hypot(dy).hypot(dz);
+                        !dist.is_finite() || dist > r
+                    };
+                    if outside {
                         continue;
                     }
                 }
@@ -1805,8 +1939,23 @@ impl SubvolumeChunkAccumulator {
         });
 
         let filtered_bhs = black_holes.and_then(|bh| {
+            let bh_len = bh.len();
+            if bh_len == 0
+                || bh.y_kpc.len() < bh_len
+                || bh.z_kpc.len() < bh_len
+                || bh.vx_kms.len() < bh_len
+                || bh.vy_kms.len() < bh_len
+                || bh.vz_kms.len() < bh_len
+                || bh.mass_msun.len() < bh_len
+                || bh.mdot_msun_yr.len() < bh_len
+                || bh.cum_egy_therm.len() < bh_len
+                || bh.cum_egy_kin.len() < bh_len
+                || bh.eddington_ratio.len() < bh_len
+            {
+                return None;
+            }
             let mut out = crate::snapshot::BlackHoleParticles::default();
-            for i in 0..bh.len() {
+            for i in 0..bh_len {
                 let pos = [bh.x_kpc[i] as f64, bh.y_kpc[i] as f64, bh.z_kpc[i] as f64];
                 if !pos.iter().all(|v| v.is_finite()) {
                     continue;
@@ -1823,11 +1972,17 @@ impl SubvolumeChunkAccumulator {
                         continue;
                     }
                 }
-                if let Some(r2) = self.radius_sq_kpc {
+                if let (Some(r), Some(r2)) = (self.radius_kpc, self.radius_sq_kpc) {
                     let [dx, dy, dz] =
                         periodic_displacement(pos, self.center_kpc, self.box_size_kpc);
-                    let dist2 = dx * dx + dy * dy + dz * dz;
-                    if !dist2.is_finite() || dist2 > r2 {
+                    let outside = if r2.is_finite() {
+                        let dist2 = dx * dx + dy * dy + dz * dz;
+                        !dist2.is_finite() || dist2 > r2
+                    } else {
+                        let dist = dx.hypot(dy).hypot(dz);
+                        !dist.is_finite() || dist > r
+                    };
+                    if outside {
                         continue;
                     }
                 }
@@ -1989,7 +2144,23 @@ pub fn filter_snapshot_subvolume_with_bbox(
     if let Some(b) = bbox {
         acc = acc.with_bbox(b)?;
     }
-    let n = snap.len();
+    let n = [
+        snap.len(),
+        snap.y_kpc.len(),
+        snap.z_kpc.len(),
+        snap.vx_kms.len(),
+        snap.vy_kms.len(),
+        snap.vz_kms.len(),
+        snap.nh_cm3.len(),
+        snap.temp_k.len(),
+        snap.metallicity_zsun.len(),
+        snap.hsml_kpc.len(),
+        snap.mass_msun.len(),
+        snap.x_hi.len(),
+    ]
+    .into_iter()
+    .min()
+    .unwrap_or(0);
     let has_b = snap.has_bfield();
     let has_ne = snap.has_ne();
     let has_sfr = snap.has_sfr();
@@ -1998,7 +2169,7 @@ pub fn filter_snapshot_subvolume_with_bbox(
         .element_abundances
         .as_ref()
         .filter(|e| e.is_valid_for(n));
-    let has_elem_h = elem.is_some_and(|e| e.h_frac.len() == n);
+    let has_elem_h = elem.is_some_and(|e| e.h_frac.len() >= n);
     let mut start = 0usize;
     while start < n {
         let end = (start + DEFAULT_STREAM_CHUNK_CELLS).min(n);
@@ -2192,8 +2363,10 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             }
             "elapsed_ms" => {
                 if let Ok(v) = val.parse::<f64>() {
-                    stats.elapsed_ms = v;
-                    parsed_any = true;
+                    if v.is_finite() && v >= 0.0 {
+                        stats.elapsed_ms = v;
+                        parsed_any = true;
+                    }
                 }
             }
             _ => {}
@@ -2307,10 +2480,10 @@ fn bridge_cache_get(cache: &DerivedDiskCache, key: &DerivedCacheKey) -> Option<(
     let mut bytes = cache.get(key)?;
     let n = bytes.len();
     let parsed = (n >= 24 && &bytes[n - 8..] == SNAP_CACHE_MAGIC).then(|| {
-        let out_len = u64::from_le_bytes(bytes[n - 24..n - 16].try_into().unwrap());
-        let err_len = u64::from_le_bytes(bytes[n - 16..n - 8].try_into().unwrap());
-        (out_len, err_len)
-    });
+        let out_bytes: [u8; 8] = bytes[n - 24..n - 16].try_into().ok()?;
+        let err_bytes: [u8; 8] = bytes[n - 16..n - 8].try_into().ok()?;
+        Some((u64::from_le_bytes(out_bytes), u64::from_le_bytes(err_bytes)))
+    }).flatten();
     match parsed {
         Some((out_len, err_len)) if out_len.checked_add(err_len) == Some(n as u64 - 24) => {
             let out_len = out_len as usize;
@@ -2366,7 +2539,10 @@ fn star_hsml_cache_key(key: &DerivedCacheKey) -> DerivedCacheKey {
 /// Little-endian f32 smoothing lengths [kpc], sanitised as `GasSnapshot::read_cgs1` sanitises the
 /// star block (`sanitize_positive(&mut stars.hsml_kpc, 1.0e-3)`); `None` on a length mismatch.
 pub fn decode_star_hsml(bytes: &[u8], num_stars: usize) -> Option<Vec<f32>> {
-    (bytes.len() == num_stars * 4).then(|| {
+    num_stars
+        .checked_mul(4)
+        .is_some_and(|expected| bytes.len() == expected)
+        .then(|| {
         bytes
             .as_chunks::<4>()
             .0
@@ -2430,7 +2606,9 @@ pub fn bridge_snapshot_via_cache_slot(
         .collect();
     let star_coords = deferred_star_coords_arg(&argv);
     if let Some(i) = argv.iter().position(|a| a == DEFER_STAR_HSML_ARG) {
-        argv[i + 1] = "<star-coords>".into();
+        if i + 1 < argv.len() {
+            argv[i + 1] = "<star-coords>".into();
+        }
     }
     let cached = cache.zip(bridge_cache_key(&argv, shard_set, bridge_script));
     if let Some((c, key)) = &cached {
@@ -2446,10 +2624,11 @@ pub fn bridge_snapshot_via_cache_slot(
                         }
                         return Ok((snap, stderr, None));
                     }
-                    let npy = star_coords.as_ref().expect("deferred implies coords path");
-                    let coords = c.get(&star_coords_cache_key(key));
-                    if coords.is_some_and(|bytes| fs::write(npy, bytes).is_ok()) {
-                        return Ok((snap, stderr, Some(slot)));
+                    if let Some(npy) = star_coords.as_ref() {
+                        let coords = c.get(&star_coords_cache_key(key));
+                        if coords.is_some_and(|bytes| fs::write(npy, bytes).is_ok()) {
+                            return Ok((snap, stderr, Some(slot)));
+                        }
                     }
                     c.remove(key);
                 }
@@ -2465,8 +2644,10 @@ pub fn bridge_snapshot_via_cache_slot(
         // An entry over the budget would evict everything else and still stay (LRU keeps the
         // newest), so it is not stored. A source or script that changed while the bridge ran may
         // have produced mixed output.
-        let entry_len = (stdout.len() + stderr.len() + 24) as u64;
-        if entry_len <= c.max_bytes()
+        let entry_len = (stdout.len() as u64)
+            .checked_add(stderr.len() as u64)
+            .and_then(|x| x.checked_add(24));
+        if entry_len.is_some_and(|len| len <= c.max_bytes())
             && bridge_cache_key(&argv, shard_set, bridge_script).as_ref() == Some(key)
         {
             let coords_stored = match (&star_coords, bridge_deferred_star_hsml(&stderr)) {
@@ -3003,20 +3184,33 @@ pub fn attach_brick_cull_args(
         return None;
     }
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "cgs_brick_ranges_{}_{}.txt",
-        std::process::id(),
-        seq
-    ));
-    if fs::write(&path, ranges.as_bytes()).is_ok() {
-        cmd.arg(BRICK_RANGES_FILE_ARG).arg(&path);
-        Some(TempBrickRangesFile { path })
-    } else {
-        // Fallback if temp dir is unwritable
-        cmd.arg("--brick-ranges").arg(ranges);
-        None
+    for _ in 0..8 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cgs_brick_ranges_{}_{}.txt",
+            std::process::id(),
+            seq
+        ));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if std::io::Write::write_all(&mut file, ranges.as_bytes()).is_ok() {
+                    cmd.arg(BRICK_RANGES_FILE_ARG).arg(&path);
+                    return Some(TempBrickRangesFile { path });
+                }
+                let _ = fs::remove_file(&path);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => break,
+        }
     }
+    // Fallback if temp dir is unwritable
+    cmd.arg("--brick-ranges").arg(ranges);
+    None
 }
 
 /// Builds the `hdf5_mmap_bridge.py` subvolume command. The snapshot path goes last, after `--`,
@@ -4564,6 +4758,213 @@ mod tests {
                 .expect("load_multifile_subvolume .cgs1");
         assert_eq!(loaded_subvol.len(), snap.len());
         assert_eq!(stats.cells_loaded, snap.len());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_hdf5_shard_filename_rejects_dot_and_traversal_prefixes() {
+        for bad in [
+            "..0.hdf5",
+            "...0.hdf5",
+            ".hidden.0.hdf5",
+            "../evil.0.hdf5",
+            "a/b.0.hdf5",
+            "a\\b.0.hdf5",
+            "snap.0.hdf5.ewah",
+        ] {
+            assert!(
+                parse_hdf5_shard_filename(bad).is_none(),
+                "expected None for unsafe shard filename {bad:?}"
+            );
+        }
+        let ok = parse_hdf5_shard_filename("snap_099.12.hdf5").unwrap();
+        assert_eq!(ok.prefix, "snap_099");
+        assert_eq!(ok.index, 12);
+    }
+
+    #[test]
+    fn test_build_brick_directory_guards_mismatched_coords_and_extreme_bounds() {
+        let dir = make_temp_dir("brick_guards");
+        let p = dir.join("snap.cgs-snap");
+        let mut snap = GasSnapshot::generate_synthetic_cgm(4, 11);
+        fs::write(&p, snap.to_cgs1_bytes().unwrap()).unwrap();
+        let shard_set = resolve_snapshot_shards(&p).unwrap();
+
+        // Mismatched y_kpc length must return Err instead of panicking
+        snap.y_kpc.truncate(2);
+        let err = build_brick_directory_from_snapshot(&snap, &shard_set, 2).unwrap_err();
+        assert!(matches!(err, IoError::InvalidIndex(_)));
+
+        // brick_cells = usize::MAX and extreme coordinates near f32::MAX must not overflow
+        let mut big = GasSnapshot::generate_synthetic_cgm(2, 12);
+        big.x_kpc = vec![f32::MAX * 0.9, f32::MAX * 0.95];
+        big.y_kpc = vec![0.0, 1.0];
+        big.z_kpc = vec![0.0, 1.0];
+        let bdir = build_brick_directory_from_snapshot(&big, &shard_set, usize::MAX).unwrap();
+        assert_eq!(bdir.bricks.len(), 1);
+        assert_eq!(bdir.bricks[0].cell_count, 2);
+
+        // Unsafe display_name in directory shard set must fail before writing outside root_path
+        for bad_name in ["../escape", "a/b", "a\\b", "..", ".", ""] {
+            let bad_set = SnapshotShardSet {
+                format: FileFormat::Hdf5,
+                display_name: bad_name.to_string(),
+                root_path: dir.clone(),
+                shards: vec![p.clone()],
+                shard_indices: vec![0],
+                total_bytes: 0,
+                is_multifile: false,
+                is_contiguous_from_zero: true,
+            };
+            let w_err = write_sidecar_index_for_shard_set(&bad_set, &bdir).unwrap_err();
+            assert!(matches!(w_err, IoError::InvalidIndex(_)), "name={bad_name:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_subvolume_accumulator_guards_mismatched_slices_and_huge_radius() {
+        let filter = SubvolumeFilter {
+            center_kpc: None,
+            radius_kpc: None,
+            max_cells: None,
+        };
+        let mut acc = SubvolumeChunkAccumulator::new(&filter, 0.0);
+        // Short y slice must return cleanly without panicking
+        acc.push_chunk(
+            &[1.0, 2.0],
+            &[0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[1.0, 1.0],
+            &[1e4, 1e4],
+            &[1.0, 1.0],
+            &[1.0, 1.0],
+            &[1e5, 1e5],
+            &[0.1, 0.1],
+        );
+        assert!(acc.is_empty());
+
+        // Non-finite gas coords are skipped even without radius/bbox filters
+        acc.push_chunk_full(
+            &[1.0, f32::NAN, f32::INFINITY],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &[0.0; 3],
+            &[0.0; 3],
+            &[0.0; 3],
+            &[1e-3; 3],
+            &[1e4; 3],
+            &[0.3; 3],
+            &[1.0; 3],
+            &[1e5; 3],
+            &[0.1; 3],
+            Some((&[1.0], &[0.0, 0.0, 0.0], &[0.0, 0.0, 0.0])), // mismatched bfield ignored
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(acc.len(), 1);
+
+        // Mismatched StarParticles & BlackHoleParticles must be dropped cleanly
+        let bad_stars = StarParticles {
+            x_kpc: vec![0.0, 1.0],
+            y_kpc: vec![0.0], // truncated
+            z_kpc: vec![0.0, 0.0],
+            hsml_kpc: vec![0.1, 0.1],
+            lum_g: vec![1.0, 1.0],
+            lum_r: vec![1.0, 1.0],
+            lum_i: vec![1.0, 1.0],
+            vx_kms: Vec::new(),
+            vy_kms: Vec::new(),
+            vz_kms: Vec::new(),
+            mass_msun: Vec::new(),
+            age_gyr: Vec::new(),
+            metallicity_zsun: Vec::new(),
+        };
+        let bad_bhs = crate::snapshot::BlackHoleParticles {
+            x_kpc: vec![0.0, 1.0],
+            y_kpc: vec![0.0, 0.0],
+            z_kpc: vec![0.0], // truncated
+            ..Default::default()
+        };
+        let meta = GasSnapshot::generate_synthetic_cgm(1, 5).meta;
+        let (out, _) = acc.finish_with_bhs(meta.clone(), Some(bad_stars), Some(bad_bhs), 1, 1, 0, 0.0);
+        assert!(out.stars.is_none());
+        assert!(out.black_holes.is_none());
+
+        // Huge finite radius_kpc (r^2 overflows f64) keeps finite metadata
+        let huge_filter = SubvolumeFilter {
+            center_kpc: Some([0.0, 0.0, 0.0]),
+            radius_kpc: Some(1e200),
+            max_cells: None,
+        };
+        let mut huge_acc = SubvolumeChunkAccumulator::new(&huge_filter, 0.0);
+        huge_acc.push_chunk(
+            &[1.0], &[2.0], &[3.0], &[0.0], &[0.0], &[0.0],
+            &[1e-3], &[1e4], &[0.3], &[1.0], &[1e5], &[0.1],
+        );
+        let mut unset_meta = meta;
+        unset_meta.box_size_kpc = 0.0;
+        let (huge_out, _) = huge_acc.finish(unset_meta, None, 1, 1, 0, 0.0);
+        assert_eq!(huge_out.len(), 1);
+        assert!(huge_out.meta.crop_radius_kpc.unwrap().is_finite());
+        assert!(huge_out.meta.box_size_kpc.is_finite());
+        assert!(huge_out.meta.rvir_kpc.is_finite());
+
+        // Truncated GasSnapshot passed to filter_snapshot_subvolume must not panic
+        let mut trunc_snap = GasSnapshot::generate_synthetic_cgm(8, 17);
+        trunc_snap.z_kpc.truncate(3);
+        let (trunc_out, _) = filter_snapshot_subvolume(&trunc_snap, &SubvolumeFilter::default());
+        assert_eq!(trunc_out.len(), 3);
+
+        // Extreme bbox span overflow returns Err cleanly
+        let err = filter_snapshot_subvolume_with_bbox(
+            &GasSnapshot::generate_synthetic_cgm(2, 19),
+            &SubvolumeFilter::default(),
+            Some([-1e308, 0.0, 0.0, 1e308, 1.0, 1.0]),
+        );
+        assert!(err.is_err());
+
+        // Periodic wrapped bbox with extreme values wraps safely without NaN
+        let mut per_snap = GasSnapshot::generate_synthetic_cgm(2, 20);
+        per_snap.meta.periodic = true;
+        per_snap.meta.box_size_kpc = 100.0;
+        assert!(bbox_center_and_half_extent([1e308, 0.0, 0.0, -1e308, 10.0, 10.0], 100.0).is_ok());
+    }
+
+    #[test]
+    fn test_decode_star_hsml_and_trailing_defer_flag_no_panic() {
+        assert!(decode_star_hsml(&[], usize::MAX).is_none());
+        assert!(decode_star_hsml(&[0u8; 4], usize::MAX / 4 + 1).is_none());
+
+        let dir = make_temp_dir("trailing_defer_arg");
+        let h5 = dir.join("snap.hdf5");
+        let mut f = fs::File::create(&h5).unwrap();
+        f.write_all(super::super::HDF5_SIGNATURE).unwrap();
+        f.write_all(&[0u8; 32]).unwrap();
+        let script = dir.join("bridge.py");
+        fs::write(&script, "# stub").unwrap();
+        let cache = DerivedDiskCache::in_dir(dir.join("cache")).with_max_mb(4);
+        let snap_bytes = GasSnapshot::generate_synthetic_cgm(4, 9).to_cgs1_bytes().unwrap();
+        let shard_set = resolve_snapshot_shards(&h5).unwrap();
+
+        let mut cmd = Command::new("python3");
+        cmd.arg(&script).arg("--defer-star-hsml"); // intentionally trailing without path arg
+        let res = bridge_snapshot_via_cache_slot(Some(&cache), cmd, &shard_set, &script, |_| {
+            Ok((snap_bytes.clone(), String::new()))
+        });
+        assert!(res.is_ok());
+
+        // Non-finite or negative elapsed_ms is ignored
+        assert!(parse_bridge_streaming_stats("CGS_STREAM_STATS:{\"elapsed_ms\": NaN}").is_none());
+        assert!(parse_bridge_streaming_stats("CGS_STREAM_STATS:{\"elapsed_ms\": -1.5}").is_none());
+        assert!(parse_bridge_streaming_stats("CGS_STREAM_STATS:{\"elapsed_ms\": 1e309}").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
