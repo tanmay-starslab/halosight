@@ -341,10 +341,12 @@ export function computeViewMapRect(
 ): FitsCanvasRect {
   const zoom = vp && Number.isFinite(vp.zoom) && vp.zoom > 1 ? vp.zoom : 1;
   if (zoom <= 1.0001) return { ...mapRect };
+  const cx = vp && Number.isFinite(vp.centerX) ? vp.centerX : 0.5;
+  const cy = vp && Number.isFinite(vp.centerY) ? vp.centerY : 0.5;
   const w = mapRect.w * zoom;
   const h = mapRect.h * zoom;
-  const x = mapRect.x + mapRect.w * 0.5 - vp!.centerX * w;
-  const y = mapRect.y + mapRect.h * 0.5 - vp!.centerY * h;
+  const x = mapRect.x + mapRect.w * 0.5 - cx * w;
+  const y = mapRect.y + mapRect.h * 0.5 - cy * h;
   return { x, y, w, h };
 }
 
@@ -1659,6 +1661,11 @@ export class FitsWorkspace {
   private rafId: number | null = null;
   private redrawRafId: number | null = null;
   private destroyed = false;
+  private readonly listenerAc = new AbortController();
+  private exportAbort: AbortController | null = null;
+  private readonly exportRevokeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly pendingExportUrls = new Set<string>();
+  private particleLimitsGen = 0;
   private ds9LoadGen = 0;
   private viewport: Map2DViewport = { ...DEFAULT_MAP_2D_VIEWPORT };
   private hostedLevels: { objId: string; field: Map2DFieldId; levels: HostedGasLevelInfo[] } | null = null;
@@ -2109,18 +2116,19 @@ export class FitsWorkspace {
     this.emptyExampleBtn = this.el.querySelector<HTMLButtonElement>('[data-action="empty-example"]')!;
     this.emptySwitchNhBtn = this.el.querySelector<HTMLButtonElement>('[data-action="empty-switch-nh"]')!;
 
+    const sig = this.listenerAc.signal;
     if (this.emptyExampleBtn) this.emptyExampleBtn.hidden = !this.opts.onTryExample;
     this.emptyHostedCellsBtn.addEventListener('click', () => {
       this.loadHostedCellsFromEmptyState();
-    });
+    }, { signal: sig });
     this.emptyExampleBtn?.addEventListener('click', () => {
       uisfx.play('select');
       this.opts.onTryExample?.();
-    });
+    }, { signal: sig });
     this.emptyStateEl.querySelector<HTMLButtonElement>('[data-action="empty-open-fits"]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.fileInputEl.click();
-    });
+    }, { signal: sig });
     this.emptySwitchNhBtn.addEventListener('click', () => {
       uisfx.play('select');
       const res = this.syncCtrl.setField('nH');
@@ -2130,11 +2138,11 @@ export class FitsWorkspace {
       }
       this.syncToolbarUi();
       this.refreshFromActiveObject();
-    });
+    }, { signal: sig });
     this.emptyStateEl.querySelector<HTMLButtonElement>('[data-action="empty-retry"]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.refreshFromActiveObject();
-    });
+    }, { signal: sig });
 
     const headerEl = this.el.querySelector('.cgs-fits-header')!;
     const bodyEl = this.bodyEl;
@@ -2167,7 +2175,7 @@ export class FitsWorkspace {
     this.syncBtnEl.addEventListener('click', () => {
       uisfx.play('select');
       this.toggleLiveSync();
-    });
+    }, { signal: sig });
 
     const selectAxis = (nextAxis: string | undefined): void => {
       if (!nextAxis || !isMap2DAxisId(nextAxis)) return;
@@ -2178,7 +2186,7 @@ export class FitsWorkspace {
     this.axisGroupEl.addEventListener('click', (e) => {
       const btn = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-axis]');
       selectAxis(btn?.dataset.axis);
-    });
+    }, { signal: sig });
 
     this.axisGroupEl.addEventListener('keydown', (e) => {
       const radios = Array.from(
@@ -2204,7 +2212,7 @@ export class FitsWorkspace {
       const targetBtn = radios[nextIdx];
       targetBtn.focus();
       selectAxis(targetBtn.dataset.axis);
-    });
+    }, { signal: sig });
 
     this.fieldSelectEl.addEventListener('change', () => {
       const nextField = this.fieldSelectEl.value;
@@ -2219,9 +2227,10 @@ export class FitsWorkspace {
       if (res.shouldFetch) {
         this.refreshFromActiveObject();
       }
-    });
+    }, { signal: sig });
 
     this.ytModeSelectEl.addEventListener('change', () => {
+      if (this.destroyed) return;
       const nextMode = this.ytModeSelectEl.value;
       if (nextMode !== 'column' && nextMode !== 'density_weighted' && nextMode !== 'slice' && nextMode !== 'max') return;
       uisfx.play('select');
@@ -2255,9 +2264,10 @@ export class FitsWorkspace {
       } else {
         this.refreshFromActiveObject();
       }
-    });
+    }, { signal: sig });
 
     this.sliceOffsetSliderEl.addEventListener('input', () => {
+      if (this.destroyed) return;
       const pct = Number(this.sliceOffsetSliderEl.value);
       if (!Number.isFinite(pct)) return;
       this.sliceOffsetFrac = Math.max(0, Math.min(1, pct / 100));
@@ -2273,30 +2283,30 @@ export class FitsWorkspace {
           this.activeWeightCube,
           undefined,
           this.activeSigmaCube,
-        );
+        ).catch(() => {});
       }
-    });
+    }, { signal: sig });
 
     this.el.querySelector('[data-action="open-fits-file"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.fileInputEl.click();
-    });
+    }, { signal: sig });
 
     this.el.querySelector('[data-action="open-ifu-cube"]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
       this.opts.onOpenIfuViewer?.();
-    });
+    }, { signal: sig });
 
     const exportFitsBtn = this.el.querySelector<HTMLButtonElement>('[data-action="export-fits"]');
     exportFitsBtn?.addEventListener('click', () => {
       uisfx.play('click');
       void this.inspector.exportActiveMapFits(exportFitsBtn);
-    });
+    }, { signal: sig });
 
     this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.exportCanvasPng();
-    });
+    }, { signal: sig });
 
     this.fileInputEl.addEventListener('change', () => {
       const file = this.fileInputEl.files?.[0];
@@ -2307,7 +2317,7 @@ export class FitsWorkspace {
       } else {
         void this.loadFitsFile(file);
       }
-    });
+    }, { signal: sig });
 
     if (typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
@@ -2651,7 +2661,13 @@ export class FitsWorkspace {
 
   private exportCanvasPng(): void {
     const desc = this.currentMap;
-    if (!desc || this.mapRules().export) {
+    if (
+      !desc ||
+      !isValidImageDataDimensions(desc.width, desc.height) ||
+      !desc.values ||
+      !Number.isFinite(desc.values.length) ||
+      this.mapRules().export
+    ) {
       this.opts.onNotify?.('No 2D map loaded', 'Render a map before exporting PNG');
       return;
     }
@@ -2819,9 +2835,12 @@ export class FitsWorkspace {
       ctx.strokeStyle = axisStroke;
       ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
       const fmtCb = (v: number) =>
-        Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
-          ? formatSciUnicode(v, 1)
-          : v.toFixed(Math.abs(v) >= 100 ? 0 : 1);
+        !Number.isFinite(v)
+          ? '0'
+          : Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
+            ? formatSciUnicode(v, 1)
+            : v.toFixed(Math.abs(v) >= 100 ? 0 : 1);
+      const vMid = Number.isFinite(vLo + vHi) ? (vLo + vHi) * 0.5 : vLo * 0.5 + vHi * 0.5;
 
       ctx.fillStyle = muted;
       ctx.font = '10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -2829,7 +2848,7 @@ export class FitsWorkspace {
       ctx.textBaseline = 'top';
       ctx.fillText(fmtCb(vHi), cbX + cbW + 6, cbY);
       ctx.textBaseline = 'middle';
-      ctx.fillText(fmtCb((vLo + vHi) * 0.5), cbX + cbW + 6, cbY + cbH * 0.5);
+      ctx.fillText(fmtCb(vMid), cbX + cbW + 6, cbY + cbH * 0.5);
       ctx.textBaseline = 'bottom';
       ctx.fillText(fmtCb(vLo), cbX + cbW + 6, cbY + cbH);
 
@@ -2870,6 +2889,9 @@ export class FitsWorkspace {
     const loadGen = (this.fetchGen = (this.fetchGen ?? 0) + 1);
     this.fetchAbort?.abort();
     this.fetchAbort = null;
+    if (!file || typeof file.arrayBuffer !== 'function') {
+      return false;
+    }
     try {
       if (file.size > MAX_DROPPED_FITS_BYTES) {
         const limitMb = Math.round(MAX_DROPPED_FITS_BYTES / (1024 * 1024));
@@ -2895,7 +2917,12 @@ export class FitsWorkspace {
       }
       const parsed = parseSimpleFits2D(buf, file.name);
       if (this.destroyed || loadGen !== this.fetchGen) return false;
-      if (!parsed) {
+      if (
+        !parsed ||
+        !isValidImageDataDimensions(parsed.width, parsed.height) ||
+        !isNumericArray(parsed.values) ||
+        parsed.values.length < parsed.width * parsed.height
+      ) {
         this.opts.onNotify?.(
           'FITS file routed to 2D Maps Workspace',
           `${file.name} (multi-extension or unsupported FITS can be opened in IFU Cube)`,
@@ -2906,33 +2933,55 @@ export class FitsWorkspace {
       this.resetViewport(false);
       this.hostedLevels = null;
       this.needsRefresh = false;
-      this.loadedFits = parsed;
+      const objectName =
+        typeof parsed.objectName === 'string' && parsed.objectName.trim().length > 0
+          ? parsed.objectName.trim()
+          : file.name || 'FITS';
+      const rawBunit = typeof parsed.bunit === 'string' ? parsed.bunit : '';
+      this.loadedFits = { ...parsed, objectName, bunit: rawBunit };
       this.syncCtrl.onFitsLoaded(file.name);
       this.syncToolbarUi();
       this.opts.onFitsChange?.(file.name);
       // Do not attach unrelated active 3D object redshift to standalone dropped FITS files
-      const fitsRedshift = parsed.redshift ?? 0;
+      const fitsRedshift =
+        typeof parsed.redshift === 'number' && Number.isFinite(parsed.redshift) && parsed.redshift >= 0
+          ? parsed.redshift
+          : 0;
       let halfExtentKpc = Math.max(10, Math.max(parsed.width, parsed.height) * 0.25);
-      if (parsed.pixScaleKpc && parsed.pixScaleKpc > 0) {
-        halfExtentKpc = Math.max(0.1, Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleKpc);
-      } else if (parsed.pixScaleArcsec && parsed.pixScaleArcsec > 0) {
+      if (
+        typeof parsed.pixScaleKpc === 'number' &&
+        Number.isFinite(parsed.pixScaleKpc) &&
+        parsed.pixScaleKpc > 0
+      ) {
+        const nextHalf = Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleKpc;
+        if (Number.isFinite(nextHalf) && nextHalf > 0) halfExtentKpc = Math.max(0.1, nextHalf);
+      } else if (
+        typeof parsed.pixScaleArcsec === 'number' &&
+        Number.isFinite(parsed.pixScaleArcsec) &&
+        parsed.pixScaleArcsec > 0
+      ) {
         const kpcPerArcsec = planck18KpcPerArcsec(fitsRedshift, 20);
-        halfExtentKpc = Math.max(
-          0.1,
-          Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleArcsec * kpcPerArcsec,
-        );
+        const nextHalf =
+          Number.isFinite(kpcPerArcsec) && kpcPerArcsec > 0
+            ? Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleArcsec * kpcPerArcsec
+            : NaN;
+        if (Number.isFinite(nextHalf) && nextHalf > 0) halfExtentKpc = Math.max(0.1, nextHalf);
       }
+      const raDeg =
+        typeof parsed.raDeg === 'number' && Number.isFinite(parsed.raDeg) ? parsed.raDeg : undefined;
+      const decDeg =
+        typeof parsed.decDeg === 'number' && Number.isFinite(parsed.decDeg) ? parsed.decDeg : undefined;
       this.setActiveMap({
         width: parsed.width,
         height: parsed.height,
         values: parsed.values,
         yUp: true,
-        unit: formatMapUnitUnicode(parsed.bunit),
-        label: parsed.objectName,
+        unit: formatMapUnitUnicode(rawBunit),
+        label: objectName,
         halfExtentKpc,
         redshift: fitsRedshift,
-        raDeg: parsed.raDeg,
-        decDeg: parsed.decDeg,
+        raDeg,
+        decDeg,
         pvSource: 'none',
         wcs: parsed.wcs,
       });
@@ -2940,7 +2989,7 @@ export class FitsWorkspace {
       this.updateHeaderMeta();
       this.inspector.onMapDataUpdated();
       this.redrawCanvas();
-      this.opts.onNotify?.('Loaded 2D FITS Image', `${parsed.objectName} (${parsed.width} x ${parsed.height})`);
+      this.opts.onNotify?.('Loaded 2D FITS Image', `${objectName} (${parsed.width} x ${parsed.height})`);
       return true;
     } catch (err) {
       if (this.destroyed || loadGen !== this.fetchGen) return false;
@@ -3322,13 +3371,15 @@ export class FitsWorkspace {
       this.resetViewport(true);
     };
 
+    const onPointerLeave = () => {
+      if (this.valuesReadoutEl) this.valuesReadoutEl.textContent = '';
+    };
+
     this.syncCanvasCursor();
     canvas.addEventListener('wheel', onWheel, { passive: false });
     canvas.addEventListener('pointerdown', onPointerDown);
     canvas.addEventListener('pointermove', onPointerMove);
-    canvas.addEventListener('pointerleave', () => {
-      if (this.valuesReadoutEl) this.valuesReadoutEl.textContent = '';
-    });
+    canvas.addEventListener('pointerleave', onPointerLeave);
     canvas.addEventListener('pointerup', endPointer);
     canvas.addEventListener('pointercancel', endPointer);
     canvas.addEventListener('dblclick', onDblClick);
@@ -3338,6 +3389,7 @@ export class FitsWorkspace {
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
+      canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('pointerup', endPointer);
       canvas.removeEventListener('pointercancel', endPointer);
       canvas.removeEventListener('dblclick', onDblClick);
@@ -3420,7 +3472,16 @@ export class FitsWorkspace {
         const ac = new AbortController();
         this.levelsAbort = ac;
         levels = await listHostedGasLevels(obj, volField, ac.signal);
-        if (ac.signal.aborted || this.destroyed) return;
+        if (
+          this.levelsAbort !== ac ||
+          ac.signal.aborted ||
+          this.destroyed ||
+          this.loadedFits ||
+          store.get().activeObject.id !== obj.id ||
+          this.syncCtrl.getSnapshot().field !== field
+        ) {
+          return;
+        }
         this.hostedLevels = { objId: obj.id, field, levels };
       } catch {
         return;
@@ -3558,7 +3619,7 @@ export class FitsWorkspace {
         return;
       } finally {
         this.projInFlight--;
-        this.syncLoading();
+        if (!this.destroyed) this.syncLoading();
       }
     }
 
@@ -3632,8 +3693,19 @@ export class FitsWorkspace {
     try {
       for (;;) {
         await new Promise<void>((resolve, reject) => {
-          const t = setTimeout(resolve, 400);
-          signal.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')); }, { once: true });
+          if (signal.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          const onAbort = (): void => {
+            clearTimeout(t);
+            reject(new DOMException('Aborted', 'AbortError'));
+          };
+          const t = setTimeout(() => {
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }, 400);
+          signal.addEventListener('abort', onAbort, { once: true });
         });
         const st = await fetch(`${url}?result=false`, { signal });
         if (!st.ok) return fail(st);
@@ -3657,6 +3729,7 @@ export class FitsWorkspace {
       if (!payload.result) throw new Error('Invalid backend 2D map payload');
       return payload.result;
     } finally {
+      signal.removeEventListener('abort', drop);
       // The map is in hand, or the request is over: free the server's copy either way.
       drop();
       this.jobProgress = null;
@@ -3900,21 +3973,22 @@ export class FitsWorkspace {
         );
       } finally {
         this.projInFlight--;
-        this.syncLoading();
+        if (!this.destroyed) this.syncLoading();
       }
-      // Drop a result the user has already moved past (another field, axis, mode, object or a FITS file).
-      const snapNow = this.syncCtrl.getSnapshot();
-      if (
-        gen !== this.projGen ||
-        this.destroyed ||
-        this.loadedFits ||
-        this.ytMode !== mode ||
-        snapNow.field !== field ||
-        snapNow.axis !== axis ||
-        store.get().activeObject.id !== obj.id
-      ) {
-        return;
-      }
+    }
+    // Drop a result the user has already moved past (another field, axis, mode, object or a FITS file).
+    const snapNow = this.syncCtrl.getSnapshot();
+    if (
+      signal?.aborted ||
+      gen !== this.projGen ||
+      this.destroyed ||
+      this.loadedFits ||
+      this.ytMode !== mode ||
+      snapNow.field !== field ||
+      snapNow.axis !== axis ||
+      store.get().activeObject.id !== obj.id
+    ) {
+      return;
     }
 
     const meta = MAP_2D_FIELD_BY_ID[field] ?? MAP_2D_FIELD_BY_ID.nH;
@@ -3959,12 +4033,18 @@ export class FitsWorkspace {
       ? {
           pvSource: 'hosted-cube',
           computeHostedPv: async (slit, pvSignal) => {
+            if (this.destroyed || pvSignal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
             const t0 = performance.now();
             const [rhoC, velC, sigC] = await Promise.all([
               this.getOrFetchHostedFieldCube(obj, 'rho', pvSignal),
               this.getOrFetchHostedFieldCube(obj, axisVel.velKey, pvSignal),
               this.getOrFetchHostedFieldCube(obj, axisVel.sigKey, pvSignal),
             ]);
+            if (this.destroyed || pvSignal.aborted) {
+              throw new DOMException('Aborted', 'AbortError');
+            }
             const [pnx, pny, pnz] = rhoC.dims ?? [rhoC.dim, rhoC.dim, rhoC.dim];
             const pv = computeVolumePvSlice({
               rhoCube: rhoC.data,
@@ -4027,7 +4107,16 @@ export class FitsWorkspace {
         this.levelsAbort = ac;
         void listHostedGasLevels(obj, volField, ac.signal)
           .then((levels) => {
-            if (this.destroyed || ac.signal.aborted) return;
+            if (
+              this.levelsAbort !== ac ||
+              this.destroyed ||
+              ac.signal.aborted ||
+              this.loadedFits ||
+              store.get().activeObject.id !== obj.id ||
+              this.syncCtrl.getSnapshot().field !== field
+            ) {
+              return;
+            }
             this.hostedLevels = { objId: obj.id, field, levels };
             if (this.viewport.zoom > 1.001) {
               this.scheduleHostedLevelSync(0);
@@ -4060,7 +4149,7 @@ export class FitsWorkspace {
   }
 
   private refreshFromActiveObject(): void {
-    if (this.loadedFits) return;
+    if (this.destroyed || this.loadedFits) return;
     this.needsRefresh = false;
     const st = store.get();
     const obj = st.activeObject;
@@ -4135,7 +4224,7 @@ export class FitsWorkspace {
       if (hostedBody) {
         this.mapError = '';
         pre = await this.hostedPreflight(obj.id, ctrl.signal);
-        if (ctrl.signal.aborted || gen !== this.fetchGen) return;
+        if (this.destroyed || ctrl.signal.aborted || gen !== this.fetchGen) return;
         if (!pre.cached && pre.bytes > HOSTED_CONFIRM_BYTES && !this.hostedApproved.has(obj.id)) {
           this.hostedAsk = { objId: obj.id, bytes: pre.bytes };
           this.hostedAct = { label: 'Start', run: () => { this.hostedApproved.add(obj.id); this.refreshFromActiveObject(); } };
@@ -4172,7 +4261,7 @@ export class FitsWorkspace {
         }
         resp = jobInstead ? await this.runMapJob(reqBody, ctrl.signal) : await readPayload<BackendFieldMapResponse>(res);
       }
-      if (ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
+      if (this.destroyed || ctrl.signal.aborted || gen !== this.fetchGen || this.loadedFits) return;
       const hostedProv = hostedBody ? parseProvenance(resp.provenance) : null;
       if (hostedBody && (!hostedProv || hostedProv.objectId !== obj.id)) {
         // Never label a map as real cells unless the server says so, for this object.
@@ -4436,8 +4525,15 @@ export class FitsWorkspace {
       .finally(() => {
         if (gen === this.fetchGen) {
           this.fetching = false;
-          this.endProgress();
-          this.syncLoading();
+          if (this.destroyed) {
+            if (this.progressTimer !== null) {
+              clearInterval(this.progressTimer);
+              this.progressTimer = null;
+            }
+          } else {
+            this.endProgress();
+            this.syncLoading();
+          }
         }
       });
   }
@@ -4590,10 +4686,18 @@ export class FitsWorkspace {
     const desc = this.getDisplayMap();
     if (!desc) return;
     // label keeps 'object | field' for FITS OBJECT and filenames; the header shows them as two items.
-    setInlineParts(this.titleEl, desc.label.split('\u2003'));
+    setInlineParts(this.titleEl, String(desc.label || '2D Map').split('\u2003'));
     // Provenance is drawn once, as the canvas badge; the header keeps size and unit.
-    const metaParts = [`${desc.width} × ${desc.height}`, desc.unit];
-    if (desc.raDeg !== undefined && desc.decDeg !== undefined) {
+    const metaParts: string[] = [`${desc.width} × ${desc.height}`];
+    if (typeof desc.unit === 'string' && desc.unit.trim().length > 0) {
+      metaParts.push(desc.unit);
+    }
+    if (
+      typeof desc.raDeg === 'number' &&
+      Number.isFinite(desc.raDeg) &&
+      typeof desc.decDeg === 'number' &&
+      Number.isFinite(desc.decDeg)
+    ) {
       metaParts.push(`RA ${desc.raDeg.toFixed(2)} deg Dec ${desc.decDeg.toFixed(2)} deg`);
     }
     setInlineParts(this.metaEl, metaParts);
@@ -4663,17 +4767,21 @@ export class FitsWorkspace {
     const { x: cbX, y: cbY, w: cbW, h: cbH } = colorbarBarRect;
     if (cbH < 24 || cbW < 6 || typeof ctx.fillText !== 'function') return;
 
+    const [safeLo, safeHi] = clampVminVmax(vLo, vHi, 0, 1);
     ctx.save();
-    paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, vLo, vHi, stretchCtx, cmapInverted);
+    paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, safeLo, safeHi, stretchCtx, cmapInverted);
 
     ctx.strokeStyle = isLight ? 'rgba(23, 23, 23, 0.28)' : 'rgba(255, 255, 255, 0.24)';
     ctx.lineWidth = 1;
     ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
 
     const fmtTick = (v: number): string =>
-      Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
-        ? formatSciUnicode(v, 1)
-        : v.toFixed(Math.abs(v) >= 100 ? 0 : 1);
+      !Number.isFinite(v)
+        ? '0'
+        : Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
+          ? formatSciUnicode(v, 1)
+          : v.toFixed(Math.abs(v) >= 100 ? 0 : 1);
+    const vMid = Number.isFinite(safeLo + safeHi) ? (safeLo + safeHi) * 0.5 : safeLo * 0.5 + safeHi * 0.5;
 
     const labelX = cbX + cbW + (compact ? 5 : 6);
     const maxTickW = Math.max(24, colorbarGroupRect.x + colorbarGroupRect.w - labelX - (compact ? 2 : 16));
@@ -4682,13 +4790,13 @@ export class FitsWorkspace {
     ctx.textAlign = 'left';
 
     ctx.textBaseline = 'top';
-    ctx.fillText(fmtTick(vHi), labelX, cbY, maxTickW);
+    ctx.fillText(fmtTick(safeHi), labelX, cbY, maxTickW);
     if (cbH >= 64) {
       ctx.textBaseline = 'middle';
-      ctx.fillText(fmtTick((vLo + vHi) * 0.5), labelX, cbY + cbH * 0.5, maxTickW);
+      ctx.fillText(fmtTick(vMid), labelX, cbY + cbH * 0.5, maxTickW);
     }
     ctx.textBaseline = 'bottom';
-    ctx.fillText(fmtTick(vLo), labelX, cbY + cbH, maxTickW);
+    ctx.fillText(fmtTick(safeLo), labelX, cbY + cbH, maxTickW);
 
     if (unit && !compact && cbH >= 90) {
       const unitX = colorbarGroupRect.x + colorbarGroupRect.w - 6;
@@ -4766,8 +4874,8 @@ export class FitsWorkspace {
 
   private drawNoMap(text: string): void {
     const rect = this.canvasEl.getBoundingClientRect();
-    const cssW = Math.max(1, Math.floor(rect.width));
-    const cssH = Math.max(1, Math.floor(rect.height));
+    const cssW = Math.max(1, Math.floor(Number.isFinite(rect.width) ? rect.width : 1));
+    const cssH = Math.max(1, Math.floor(Number.isFinite(rect.height) ? rect.height : 1));
     const dpr = getCappedDpr();
     const targetW = Math.round(cssW * dpr);
     const targetH = Math.round(cssH * dpr);
@@ -4794,6 +4902,7 @@ export class FitsWorkspace {
    * With nothing selected yet (2D opened before Spectra cast), select the ray a cast would open with.
    */
   private resolveHostedRayEntry(obj: CosmicObject): HostedSightlineEntry | null {
+    if (this.destroyed) return null;
     const sid = store.getSelectedSightlineId();
     if (!sid && store.isCustomRayActive()) return null;
     const r = store.get().ray;
@@ -4808,7 +4917,7 @@ export class FitsWorkspace {
     this.hostedRayEntry = pending;
     void fetchHostedCatalog(obj)
       .then((cat) => {
-        if (this.hostedRayEntry !== pending || !cat) return;
+        if (this.destroyed || this.hostedRayEntry !== pending || !cat) return;
         if (sid) {
           pending.entry = cat.entries.find((e) => e.id === sid) ?? null;
           if (pending.entry && this.active) this.redrawCanvas();
@@ -5123,12 +5232,17 @@ export class FitsWorkspace {
 
   /** Size, memory and time of the map the settings would ask for; the server answers when it can. */
   private scheduleEstimate(): void {
+    if (this.destroyed) return;
     if (this.estimateTimer !== null) clearTimeout(this.estimateTimer);
-    this.estimateTimer = setTimeout(() => void this.refreshEstimate(), 150);
+    this.estimateTimer = setTimeout(() => {
+      if (this.destroyed) return;
+      void this.refreshEstimate();
+    }, 150);
   }
 
   private async refreshEstimate(): Promise<void> {
     this.estimateTimer = null;
+    if (this.destroyed) return;
     this.estimateAbort?.abort();
     const ac = new AbortController();
     this.estimateAbort = ac;
@@ -5156,7 +5270,7 @@ export class FitsWorkspace {
       } catch {
         /* no JSON body */
       }
-      if (ac.signal.aborted || this.destroyed) return;
+      if (ac !== this.estimateAbort || ac.signal.aborted || this.destroyed) return;
       if (res.ok) {
         const e = parseEstimate(json);
         this.estimate = e ?? localEstimate(w, hh, this.limits);
@@ -5165,7 +5279,7 @@ export class FitsWorkspace {
         this.estimateError = describeMapHttpError(res.status, json);
       }
     } catch {
-      if (ac.signal.aborted || this.destroyed) return;
+      if (ac !== this.estimateAbort || ac.signal.aborted || this.destroyed) return;
       this.estimate = localEstimate(w, hh, this.limits);
     }
     if (sky && this.estimate) this.estimate = { ...this.estimate, timeBasis: `${this.estimate.timeBasis} Sky map height is the projection's own` };
@@ -5187,6 +5301,7 @@ export class FitsWorkspace {
 
   /** Mass-weighted in-plane velocity on a coarse grid from two small server maps; drawn as arrows. */
   private async ensureVectors(): Promise<void> {
+    if (this.destroyed) return;
     this.vectorAbort?.abort();
     const body = this.lastRenderBody;
     if (!this.prefs.showVectors || !body || this.vectorWhy() !== null) {
@@ -5240,7 +5355,7 @@ export class FitsWorkspace {
         return readPayload<BackendFieldMapResponse>(res);
       };
       const [a, b] = await Promise.all([get(comps[0]), get(comps[1])]);
-      if (ac.signal.aborted || this.destroyed || this.lastRenderBody !== body) return;
+      if (ac !== this.vectorAbort || ac.signal.aborted || this.destroyed || this.lastRenderBody !== body) return;
       const w = Number(a.width);
       const h = Number(a.height);
       if (!(w > 0 && h > 0) || Number(b.width) !== w || Number(b.height) !== h || !isNumericArray(a.values) || !isNumericArray(b.values)) {
@@ -5250,7 +5365,7 @@ export class FitsWorkspace {
       this.vectorData = { key, arrows, maxMag, w, h, unit: formatMapUnitUnicode(a.unit || 'km/s') };
       this.vectorNote = arrows.length === 0 ? 'No velocity in this field of view' : '';
     } catch (err) {
-      if (ac.signal.aborted || this.destroyed) return;
+      if (ac !== this.vectorAbort || ac.signal.aborted || this.destroyed) return;
       this.vectorData = null;
       this.vectorNote = err instanceof MapHttpError ? err.message : 'Velocity maps are not available here';
     }
@@ -5386,12 +5501,13 @@ export class FitsWorkspace {
   }
 
   private wireSettingsColumn(): void {
+    const sig = this.listenerAc.signal;
     const q = <T extends HTMLElement>(slot: string): T => this.settingsEl.querySelector<T>(`[data-slot="${slot}"]`)!;
     this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-pix]').forEach((b) =>
       b.addEventListener('click', () => {
         uisfx.play('select');
         this.commitPrefs({ nPix: Number(b.dataset.pix), ...(this.prefs.rect ? { nPixX: Number(b.dataset.pix), nPixY: Math.max(this.limits.minPix, Math.round(Number(b.dataset.pix) / 2)) } : {}) }, true);
-      }),
+      }, { signal: sig }),
     );
     /** Number box that commits on change; text that does not parse puts the old value back. */
     const numberInput = (
@@ -5411,7 +5527,7 @@ export class FitsWorkspace {
         // An unchanged value is not a new request.
         if (v !== this.prefs[key]) this.commitPrefs({ [key]: v } as Partial<Maps2DPrefs>, true);
         el.value = emptyAs !== undefined && v === emptyAs ? '' : String(v);
-      });
+      }, { signal: sig });
     };
     const pix = (t: string): number | null => parseNPix(t, this.effLimits().maxPix);
     q<HTMLInputElement>('pix-input').addEventListener('change', (e) => {
@@ -5423,26 +5539,26 @@ export class FitsWorkspace {
       }
       this.commitPrefs(this.prefs.rect ? { nPixX: n } : { nPix: n }, true);
       el.value = String(n);
-    });
+    }, { signal: sig });
     numberInput('pix-y-input', pix, 'nPixY');
     q<HTMLInputElement>('rect-toggle').addEventListener('change', (e) => {
       this.commitPrefs({ rect: (e.target as HTMLInputElement).checked }, true);
-    });
+    }, { signal: sig });
     q<HTMLSelectElement>('projection-select').addEventListener('change', (e) => {
       const v = (e.target as HTMLSelectElement).value as Maps2DPrefs['projection'];
       this.commitPrefs({ projection: v }, true);
-    });
+    }, { signal: sig });
     q<HTMLSelectElement>('method-select').addEventListener('change', (e) => {
       this.commitPrefs({ method: (e.target as HTMLSelectElement).value as Maps2DPrefs['method'] }, true);
-    });
+    }, { signal: sig });
     q<HTMLSelectElement>('weight-select').addEventListener('change', (e) => {
       this.commitPrefs({ weight: (e.target as HTMLSelectElement).value }, true);
-    });
+    }, { signal: sig });
     numberInput('depth-input', parseDepthKpc, 'depthKpc', 0);
     q<HTMLSelectElement>('kernel-select').addEventListener('change', (e) => {
       const v = (e.target as HTMLSelectElement).value;
       if (v === 'fast' || v === 'exact_cubic' || v === 'exact_wendland') this.commitPrefs({ deposition: v }, true);
-    });
+    }, { signal: sig });
     numberInput('hsml-input', parseHsmlFac, 'hsmlFac');
     numberInput('smooth-input', parseSmoothFwhm, 'smoothFwhmKpc');
     q<HTMLInputElement>('width-input').addEventListener('change', (e) => {
@@ -5454,12 +5570,12 @@ export class FitsWorkspace {
       }
       this.commitPrefs({ fovWidth: w }, true);
       el.value = String(w);
-    });
+    }, { signal: sig });
     q<HTMLSelectElement>('unit-select').addEventListener('change', (e) => {
       const unit = (e.target as HTMLSelectElement).value as MapFovUnit;
       const start: Record<MapFovUnit, number> = { rvir: 2, kpc: 400, pc: 4e5, arcsec: 120, arcmin: 2 };
       this.commitPrefs({ fovUnit: unit, fovWidth: start[unit] }, true);
-    });
+    }, { signal: sig });
     numberInput('shift-x-input', parseShift, 'shiftX', 0);
     numberInput('shift-y-input', parseShift, 'shiftY', 0);
     numberInput('shift-z-input', parseShift, 'shiftZ', 0);
@@ -5468,16 +5584,16 @@ export class FitsWorkspace {
     numberInput('azim-input', ang, 'azimuthDeg', 0);
     q<HTMLInputElement>('demo-toggle').addEventListener('change', (e) => {
       this.commitPrefs({ serverDemo: (e.target as HTMLInputElement).checked }, true);
-    });
+    }, { signal: sig });
     q<HTMLInputElement>('sightline-toggle').addEventListener('change', (e) => {
       this.commitPrefs({ showSightline: (e.target as HTMLInputElement).checked }, false);
-    });
+    }, { signal: sig });
     q<HTMLSelectElement>('export-format').addEventListener('change', (e) => {
       this.commitPrefs({ exportFormat: (e.target as HTMLSelectElement).value as Maps2DPrefs['exportFormat'] }, false);
-    });
+    }, { signal: sig });
     q<HTMLSelectElement>('export-resample').addEventListener('change', (e) => {
       this.commitPrefs({ resample: (e.target as HTMLSelectElement).value === 'bilinear' ? 'bilinear' : 'nearest' }, false);
-    });
+    }, { signal: sig });
     const raster = (t: string): number | null => parseNPix(t, this.effLimits().maxPix);
     const rasterInput = (slot: string, key: 'rasterW' | 'rasterH'): void => {
       const el = q<HTMLInputElement>(slot);
@@ -5489,7 +5605,7 @@ export class FitsWorkspace {
         }
         this.commitPrefs({ [key]: v } as Partial<Maps2DPrefs>, false);
         el.value = v > 0 ? String(v) : '';
-      });
+      }, { signal: sig });
     };
     rasterInput('raster-w-input', 'rasterW');
     rasterInput('raster-h-input', 'rasterH');
@@ -5497,13 +5613,13 @@ export class FitsWorkspace {
       const r = this.canvasEl.getBoundingClientRect();
       const m = computeFitsCanvasHudLayout(r.width, r.height, r.width / Math.max(1, r.height)).mapRect;
       this.commitPrefs(matchCanvasPixels(m.w, m.h, getCappedDpr(), this.effLimits()), true);
-    });
+    }, { signal: sig });
     this.settingsEl.querySelectorAll<HTMLButtonElement>('[data-view-preset]').forEach((b) =>
       b.addEventListener('click', () => {
         uisfx.play('select');
         const v = VIEW_PRESETS[b.dataset.viewPreset as keyof typeof VIEW_PRESETS];
         if (v) this.commitPrefs(v, true);
-      }),
+      }, { signal: sig }),
     );
     // Color scale: typed bounds recolor from the cached map, no request.
     const lo = q<HTMLInputElement>('set-vmin');
@@ -5518,46 +5634,46 @@ export class FitsWorkspace {
       return r !== null;
     };
     for (const el of [lo, hi]) {
-      el.addEventListener('input', () => void commitRange());
-      el.addEventListener('change', () => void commitRange());
+      el.addEventListener('input', () => void commitRange(), { signal: sig });
+      el.addEventListener('change', () => void commitRange(), { signal: sig });
       // A refused entry stays flagged until the box loses focus, then the active range comes back.
       el.addEventListener('blur', () => {
         lo.removeAttribute('aria-invalid');
         hi.removeAttribute('aria-invalid');
         this.syncColorbarStudioUi();
-      });
+      }, { signal: sig });
     }
     q<HTMLSelectElement>('auto-select').addEventListener('change', (e) => {
       this.applyAutoRange((e.target as HTMLSelectElement).value as AutoRangeMode);
-    });
+    }, { signal: sig });
     q<HTMLButtonElement>('auto-reset').addEventListener('click', () => {
       uisfx.play('select');
       this.applyAutoRange(this.prefs.autoRange);
-    });
+    }, { signal: sig });
     q<HTMLInputElement>('contour-toggle').addEventListener('change', (e) => {
       this.commitPrefs({ showContours: (e.target as HTMLInputElement).checked }, false);
-    });
+    }, { signal: sig });
     numberInput('contour-count', (t) => (t.trim() === '' || !Number.isFinite(Number(t)) ? null : Math.min(12, Math.max(1, Math.round(Number(t))))), 'contourCount');
     q<HTMLInputElement>('contour-count').addEventListener('change', () => {
       this.contourCache = null;
       if (this.active) this.redrawCanvas();
-    });
+    }, { signal: sig });
     q<HTMLInputElement>('contour-levels').addEventListener('change', (e) => {
       this.commitPrefs({ contourLevels: (e.target as HTMLInputElement).value.slice(0, 200) }, false);
-    });
+    }, { signal: sig });
     q<HTMLInputElement>('vector-toggle').addEventListener('change', (e) => {
       this.commitPrefs({ showVectors: (e.target as HTMLInputElement).checked }, false);
-    });
+    }, { signal: sig });
     q<HTMLSelectElement>('particle-select').addEventListener('change', (e) => {
       const v = (e.target as HTMLSelectElement).value;
       if (v === 'gas' || v === 'star' || v === 'dm') this.commitPrefs({ particle: v }, true);
-    });
+    }, { signal: sig });
     q<HTMLSelectElement>('particle-field-select').addEventListener('change', (e) => {
       this.commitPrefs({ particleField: (e.target as HTMLSelectElement).value }, true);
-    });
-    q<HTMLButtonElement>('export-save').addEventListener('click', () => void this.exportServerMap());
-    q<HTMLButtonElement>('cancel-btn').addEventListener('click', () => this.cancelRender());
-    q<HTMLButtonElement>('hosted-act').addEventListener('click', () => this.hostedAct?.run());
+    }, { signal: sig });
+    q<HTMLButtonElement>('export-save').addEventListener('click', () => void this.exportServerMap(), { signal: sig });
+    q<HTMLButtonElement>('cancel-btn').addEventListener('click', () => this.cancelRender(), { signal: sig });
+    q<HTMLButtonElement>('hosted-act').addEventListener('click', () => this.hostedAct?.run(), { signal: sig });
   }
 
   private particleObjId = '';
@@ -5565,8 +5681,9 @@ export class FitsWorkspace {
   private refreshParticleTypes(objId: string): void {
     if (objId === this.particleObjId || !this.limitsLoaded || this.limits.legacy) return;
     this.particleObjId = objId;
+    const gen = ++this.particleLimitsGen;
     void fetchMapsLimits(API_BASE).then((lim) => {
-      if (this.destroyed || this.particleObjId !== objId) return;
+      if (this.destroyed || gen !== this.particleLimitsGen || this.particleObjId !== objId) return;
       const before = JSON.stringify(this.limits.particleTypes);
       this.limits = { ...this.limits, particleTypes: lim.particleTypes };
       if (JSON.stringify(lim.particleTypes) !== before) {
@@ -5626,11 +5743,14 @@ export class FitsWorkspace {
   private async exportServerMap(): Promise<void> {
     const body = this.lastRenderBody;
     const note = this.settingsEl.querySelector<HTMLElement>('[data-slot="export-note"]');
-    if (!body || this.exporting) return;
+    if (this.destroyed || !body || this.exporting) return;
+    this.exportAbort?.abort();
+    const ac = new AbortController();
+    this.exportAbort = ac;
     this.exporting = true;
     this.syncSettingsColumn();
     const say = (t: string): void => {
-      if (note) note.textContent = t;
+      if (note && !this.destroyed) note.textContent = t;
     };
     say('Saving');
     try {
@@ -5641,7 +5761,9 @@ export class FitsWorkspace {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ac.signal,
       });
+      if (this.destroyed || ac.signal.aborted) return;
       if (!res.ok) {
         let err: unknown = null;
         try {
@@ -5649,25 +5771,35 @@ export class FitsWorkspace {
         } catch {
           /* no JSON body */
         }
+        if (this.destroyed || ac.signal.aborted) return;
         say(describeMapHttpError(res.status, err, res.headers.get('Retry-After')));
         return;
       }
       const blob = await res.blob();
+      if (this.destroyed || ac.signal.aborted) return;
       const name = /filename="?([^";]+)"?/.exec(res.headers.get('Content-Disposition') ?? '')?.[1] ?? `map.${this.prefs.exportFormat}`;
       if (typeof URL.createObjectURL === 'function') {
         const url = URL.createObjectURL(blob);
+        this.pendingExportUrls.add(url);
         const a = document.createElement('a');
         a.href = url;
         a.download = name;
         a.click();
-        setTimeout(() => URL.revokeObjectURL(url), 2000);
+        const timer = setTimeout(() => {
+          this.exportRevokeTimers.delete(timer);
+          this.pendingExportUrls.delete(url);
+          if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
+        }, 2000);
+        this.exportRevokeTimers.add(timer);
       }
       say(`Saved ${name}`);
     } catch (err) {
+      if (this.destroyed || ac.signal.aborted) return;
       say(err instanceof TypeError ? 'Maps need the local server' : err instanceof Error ? err.message : String(err));
     } finally {
+      if (this.exportAbort === ac) this.exportAbort = null;
       this.exporting = false;
-      this.syncSettingsColumn();
+      if (!this.destroyed) this.syncSettingsColumn();
     }
   }
 
@@ -5819,7 +5951,7 @@ export class FitsWorkspace {
           const choices = starFieldChoices(lim);
           const sig = choices.map((c) => c.id).join(',');
           if (pf.dataset.sig !== sig) {
-            pf.innerHTML = choices.map((c) => `<option value="${c.id}">${c.label}</option>`).join('');
+            pf.innerHTML = choices.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.label)}</option>`).join('');
             pf.dataset.sig = sig;
           }
           pf.value = (choices.find((c) => c.id === p.particleField) ?? choices[0])?.id ?? '';
@@ -6044,10 +6176,11 @@ export class FitsWorkspace {
       this.valuesHiInput.removeAttribute('aria-invalid');
       this.setVminVmax(lo, hi);
     };
-    this.valuesLoInput.addEventListener('change', commitInputs);
-    this.valuesHiInput.addEventListener('change', commitInputs);
-    this.valuesLoInput.addEventListener('blur', () => this.syncColorbarStudioUi());
-    this.valuesHiInput.addEventListener('blur', () => this.syncColorbarStudioUi());
+    const sig = this.listenerAc.signal;
+    this.valuesLoInput.addEventListener('change', commitInputs, { signal: sig });
+    this.valuesHiInput.addEventListener('change', commitInputs, { signal: sig });
+    this.valuesLoInput.addEventListener('blur', () => this.syncColorbarStudioUi(), { signal: sig });
+    this.valuesHiInput.addEventListener('blur', () => this.syncColorbarStudioUi(), { signal: sig });
 
     // Draggable and keyboard-operable range handles on the histogram.
     for (const which of ['lo', 'hi'] as const) {
@@ -6061,22 +6194,31 @@ export class FitsWorkspace {
       };
       h.addEventListener('pointerdown', (ev) => {
         ev.preventDefault();
-        h.setPointerCapture?.(ev.pointerId);
+        try {
+          h.setPointerCapture?.(ev.pointerId);
+        } catch {
+          // ignore in mock/headless DOM
+        }
         h.dataset.dragging = 'true';
-      });
+      }, { signal: sig });
       h.addEventListener('pointermove', (ev) => {
         if (h.dataset.dragging === 'true') place(ev.clientX);
-      });
+      }, { signal: sig });
       const end = (ev: PointerEvent): void => {
         delete h.dataset.dragging;
-        h.releasePointerCapture?.(ev.pointerId);
+        try {
+          h.releasePointerCapture?.(ev.pointerId);
+        } catch {
+          // ignore if capture was already released
+        }
       };
-      h.addEventListener('pointerup', end);
-      h.addEventListener('pointercancel', end);
+      h.addEventListener('pointerup', end, { signal: sig });
+      h.addEventListener('pointercancel', end, { signal: sig });
       h.addEventListener('keydown', (ev) => {
-        const step = (this.histRange[1] - this.histRange[0]) / 64;
+        const span = this.histRange[1] - this.histRange[0];
+        const step = Number.isFinite(span) && span > 0 ? span / 64 : NaN;
         const cur = this.getVminVmax();
-        if (!cur || !(step > 0)) return;
+        if (!cur || !Number.isFinite(step) || !(step > 0)) return;
         const v = which === 'lo' ? cur[0] : cur[1];
         let next: number | null = null;
         if (ev.key === 'ArrowLeft' || ev.key === 'ArrowDown') next = v - step * (ev.shiftKey ? 8 : 1);
@@ -6086,7 +6228,7 @@ export class FitsWorkspace {
         if (next === null) return;
         ev.preventDefault();
         this.moveRangeHandle(which, next);
-      });
+      }, { signal: sig });
     }
   }
 
@@ -6094,7 +6236,12 @@ export class FitsWorkspace {
   private moveRangeHandle(which: 'lo' | 'hi', value: number): void {
     const cur = this.getVminVmax();
     if (!cur || !Number.isFinite(value)) return;
-    const gap = Math.max((this.histRange[1] - this.histRange[0]) / 256, 1e-12);
+    const rawSpan = this.histRange[1] - this.histRange[0];
+    const safeSpan =
+      Number.isFinite(rawSpan) && rawSpan > 0
+        ? rawSpan
+        : Math.abs(this.histRange[1] * 0.5 - this.histRange[0] * 0.5) * 2;
+    const gap = Number.isFinite(safeSpan) && safeSpan > 0 ? Math.max(safeSpan / 256, 1e-12) : 1e-12;
     if (which === 'lo') this.setVminVmax(Math.min(value, cur[1] - gap), cur[1]);
     else this.setVminVmax(cur[0], Math.max(value, cur[0] + gap));
   }
@@ -6107,11 +6254,12 @@ export class FitsWorkspace {
     const W = c.width;
     const H = c.height;
     ctx.clearRect(0, 0, W, H);
-    const hasRange = raw.finiteCount > 0 && raw.max > raw.min;
+    const hasRange = raw.finiteCount > 0 && Number.isFinite(raw.min) && Number.isFinite(raw.max) && raw.max > raw.min;
     this.histRange = hasRange ? [raw.min, raw.max] : [0, 1];
-    const lo2 = Math.max(this.histRange[0], Math.min(lo, this.histRange[1]));
-    const hi2 = Math.max(this.histRange[0], Math.min(hi, this.histRange[1]));
-    this.positionHandles(hasRange, lo2, hi2, lo, hi);
+    const [safeLo, safeHi] = clampVminVmax(lo, hi, this.histRange[0], this.histRange[1]);
+    const lo2 = Math.max(this.histRange[0], Math.min(safeLo, this.histRange[1]));
+    const hi2 = Math.max(this.histRange[0], Math.min(safeHi, this.histRange[1]));
+    this.positionHandles(hasRange, lo2, hi2, safeLo, safeHi);
     if (!hasRange) return;
     const bins = histogramCounts(desc.values, raw.min, raw.max, 64);
     const peak = Math.log1p(Math.max(...bins));
@@ -6149,8 +6297,17 @@ export class FitsWorkspace {
     c.hidden = sky;
     if (sky) return;
     const { width: w, height: h, values } = desc;
+    if (
+      !isValidImageDataDimensions(w, h) ||
+      !values ||
+      !Number.isFinite(values.length) ||
+      values.length < w * h
+    ) {
+      return;
+    }
     const nb = 32;
     const rmax = Math.min(w, h) / 2;
+    if (!(rmax > 0)) return;
     const sum = new Float64Array(nb);
     const cnt = new Uint32Array(nb);
     for (let y = 0; y < h; y++) {
@@ -6196,6 +6353,14 @@ export class FitsWorkspace {
   private updateCursorReadout(x: number, y: number, mapRect: FitsCanvasRect): void {
     const desc = this.getDisplayMap();
     if (!desc || !this.valuesReadoutEl) return;
+    if (
+      !isValidImageDataDimensions(desc.width, desc.height) ||
+      !desc.values ||
+      !Number.isFinite(desc.values.length)
+    ) {
+      this.valuesReadoutEl.textContent = '';
+      return;
+    }
     const v = computeViewMapRect(mapRect, this.viewport);
     const nx = (x - v.x) / Math.max(1e-9, v.w);
     const ny = (y - v.y) / Math.max(1e-9, v.h);
@@ -6205,12 +6370,18 @@ export class FitsWorkspace {
     }
     const ix = Math.min(desc.width - 1, Math.floor(nx * desc.width));
     const iy = Math.min(desc.height - 1, Math.floor((desc.yUp ? 1 - ny : ny) * desc.height));
-    const val = desc.values[iy * desc.width + ix];
+    const idx = iy * desc.width + ix;
+    const val = idx >= 0 && idx < desc.values.length ? desc.values[idx] : NaN;
     const sky = this.shownProjection !== 'ortho' && this.lastRenderBody !== null;
-    const shown = val === null || !Number.isFinite(val) ? 'no data' : `${Number(val).toPrecision(4)} ${desc.unit}`.trim();
-    const kpc = !sky && desc.halfExtentKpc > 0
-      ? `, ${((nx - 0.5) * 2 * desc.halfExtentKpc).toFixed(1)} ${(((desc.yUp ? 0.5 - ny : ny - 0.5) * 2 * desc.halfExtentKpc * desc.height) / desc.width).toFixed(1)} kpc`
-      : '';
+    const unitStr = typeof desc.unit === 'string' ? desc.unit : '';
+    const shown =
+      val === null || typeof val !== 'number' || !Number.isFinite(val)
+        ? 'no data'
+        : `${Number(val).toPrecision(4)} ${unitStr}`.trim();
+    const kpc =
+      !sky && Number.isFinite(desc.halfExtentKpc) && desc.halfExtentKpc > 0
+        ? `, ${((nx - 0.5) * 2 * desc.halfExtentKpc).toFixed(1)} ${(((desc.yUp ? 0.5 - ny : ny - 0.5) * 2 * desc.halfExtentKpc * desc.height) / desc.width).toFixed(1)} kpc`
+        : '';
     this.valuesReadoutEl.textContent = `${shown}${kpc}`;
   }
 
@@ -6249,11 +6420,11 @@ export class FitsWorkspace {
             class="cgs-fits-cmap-opt"
             role="option"
             aria-selected="false"
-            data-cmap-id="${m.id}"
-            data-tip="Apply ${m.label} colormap (${cat.label})"
+            data-cmap-id="${escapeHtml(m.id)}"
+            data-tip="Apply ${escapeHtml(m.label)} colormap (${escapeHtml(cat.label)})"
           >
-            <span class="cgs-fits-cmap-swatch" data-cmap-swatch="${m.id}" style="background:${colormap2DCssGradient(m.id, false)}"></span>
-            <span class="cgs-fits-cmap-name">${m.label}</span>
+            <span class="cgs-fits-cmap-swatch" data-cmap-swatch="${escapeHtml(m.id)}" style="background:${colormap2DCssGradient(m.id, false)}"></span>
+            <span class="cgs-fits-cmap-name">${escapeHtml(m.label)}</span>
           </button>`,
         )
         .join('');
@@ -6381,11 +6552,12 @@ export class FitsWorkspace {
     this.vmaxInputEl = bar.querySelector('[data-slot="vmax-input"]')!;
     this.vmaxSliderEl = bar.querySelector('[data-slot="vmax-slider"]')!;
 
+    const sig = this.listenerAc.signal;
     this.cmapTriggerEl.addEventListener('click', (e) => {
       e.stopPropagation();
       uisfx.play('select');
       this.setCmapPopoverOpen(!this.cmapPopoverOpen);
-    });
+    }, { signal: sig });
 
     this.cmapPopoverEl.addEventListener('click', (e) => {
       const opt = (e.target as HTMLElement).closest<HTMLButtonElement>('[data-cmap-id]');
@@ -6394,16 +6566,17 @@ export class FitsWorkspace {
       uisfx.play('select');
       this.setCmapPopoverOpen(false);
       this.setColormap2D(id);
-    });
+    }, { signal: sig });
 
     this.cmapInvertBtnEl.addEventListener('click', () => {
       uisfx.play('select');
       this.setColormapInverted(!this.cmapInverted);
-    });
+    }, { signal: sig });
 
     const onSliderChange = (which: 'vmin' | 'vmax'): void => {
       const [sLo, sHi] = this.sliderBounds;
-      const span = Math.max(sHi - sLo, 1e-38);
+      const rawSpan = sHi - sLo;
+      const span = Number.isFinite(rawSpan) && rawSpan > 0 ? rawSpan : 1e-38;
       let loVal = sLo + (Number(this.vminSliderEl.value) / 1000) * span;
       let hiVal = sLo + (Number(this.vmaxSliderEl.value) / 1000) * span;
       if (which === 'vmin' && loVal >= hiVal) {
@@ -6420,8 +6593,8 @@ export class FitsWorkspace {
       this.redrawCanvas();
     };
 
-    this.vminSliderEl.addEventListener('input', () => onSliderChange('vmin'));
-    this.vmaxSliderEl.addEventListener('input', () => onSliderChange('vmax'));
+    this.vminSliderEl.addEventListener('input', () => onSliderChange('vmin'), { signal: sig });
+    this.vmaxSliderEl.addEventListener('input', () => onSliderChange('vmax'), { signal: sig });
 
     const onNumericCommit = (): boolean => {
       // An empty box is not zero: Number('') would silently set a bound of 0.
@@ -6437,27 +6610,27 @@ export class FitsWorkspace {
       if (!onNumericCommit()) this.syncColorbarStudioUi();
     };
 
-    this.vminInputEl.addEventListener('change', onNumericChange);
-    this.vmaxInputEl.addEventListener('change', onNumericChange);
-    this.vminInputEl.addEventListener('input', onNumericCommit);
-    this.vmaxInputEl.addEventListener('input', onNumericCommit);
+    this.vminInputEl.addEventListener('change', onNumericChange, { signal: sig });
+    this.vmaxInputEl.addEventListener('change', onNumericChange, { signal: sig });
+    this.vminInputEl.addEventListener('input', onNumericCommit, { signal: sig });
+    this.vmaxInputEl.addEventListener('input', onNumericCommit, { signal: sig });
 
     bar.querySelector('[data-action="scale-auto-p1-99"]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.applyQuickScale('auto_1_99');
-    });
+    }, { signal: sig });
     bar.querySelector('[data-action="scale-minmax"]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.applyQuickScale('minmax');
-    });
+    }, { signal: sig });
     bar.querySelector('[data-action="scale-sym"]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.applyQuickScale('sym_max');
-    });
+    }, { signal: sig });
     bar.querySelector('[data-action="scale-reset"]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.applyQuickScale('reset');
-    });
+    }, { signal: sig });
 
     const onDocClick = (e: MouseEvent): void => {
       if (!this.cmapPopoverOpen) return;
@@ -6531,10 +6704,17 @@ export class FitsWorkspace {
       }
     }
     this.sliderBounds = clampVminVmax(sLo, sHi, safeLo, safeHi);
-    const span = Math.max(this.sliderBounds[1] - this.sliderBounds[0], 1e-38);
+    const rawSpan = this.sliderBounds[1] - this.sliderBounds[0];
+    const useHalfSpan = !Number.isFinite(rawSpan) || rawSpan <= 0;
+    const halfLo = this.sliderBounds[0] * 0.5;
+    const halfSpan = useHalfSpan ? Math.max(this.sliderBounds[1] * 0.5 - halfLo, 1e-38) : rawSpan;
+    const toSliderPos = (v: number): number => {
+      const frac = useHalfSpan ? (v * 0.5 - halfLo) / halfSpan : (v - this.sliderBounds[0]) / Math.max(rawSpan, 1e-38);
+      return Number.isFinite(frac) ? Math.max(0, Math.min(1000, Math.round(frac * 1000))) : 0;
+    };
 
-    const loPos = Math.max(0, Math.min(1000, Math.round(((safeLo - this.sliderBounds[0]) / span) * 1000)));
-    const hiPos = Math.max(0, Math.min(1000, Math.round(((safeHi - this.sliderBounds[0]) / span) * 1000)));
+    const loPos = toSliderPos(safeLo);
+    const hiPos = toSliderPos(safeHi);
     this.vminSliderEl.value = String(loPos);
     this.vmaxSliderEl.value = String(hiPos);
 
@@ -6557,9 +6737,10 @@ export class FitsWorkspace {
     const { values } = desc;
     let lo = Infinity;
     let hi = -Infinity;
-    for (let i = 0; i < values.length; i++) {
+    const len = values && Number.isFinite(values.length) ? values.length : 0;
+    for (let i = 0; i < len; i++) {
       const v = values[i];
-      if (v === null || !Number.isFinite(v)) continue;
+      if (v === null || typeof v !== 'number' || !Number.isFinite(v)) continue;
       if (v < lo) lo = v;
       if (v > hi) hi = v;
     }
@@ -6569,7 +6750,7 @@ export class FitsWorkspace {
     }
     const effectiveLocked = lockedLimits ?? this.customLimits;
     return prepareStretchContext(
-      values,
+      len > 0 ? values : [],
       lo,
       hi,
       this.inspector.getStretch(),
@@ -6623,8 +6804,8 @@ export class FitsWorkspace {
       return;
     }
     const rect = this.canvasEl.getBoundingClientRect();
-    const cssW = Math.max(1, Math.floor(rect.width));
-    const cssH = Math.max(1, Math.floor(rect.height));
+    const cssW = Math.max(1, Math.floor(Number.isFinite(rect.width) ? rect.width : 1));
+    const cssH = Math.max(1, Math.floor(Number.isFinite(rect.height) ? rect.height : 1));
     const dpr = getCappedDpr();
     const targetW = Math.round(cssW * dpr);
     const targetH = Math.round(cssH * dpr);
@@ -6644,7 +6825,14 @@ export class FitsWorkspace {
       ctx.fillRect(0, 0, cssW, cssH);
 
       const { width, height, values } = desc;
-      if (!isValidImageDataDimensions(width, height)) return;
+      if (
+        !isValidImageDataDimensions(width, height) ||
+        !values ||
+        !Number.isFinite(values.length) ||
+        values.length < width * height
+      ) {
+        return;
+      }
       const hudLayout = computeFitsCanvasHudLayout(cssW, cssH, width / Math.max(1, height));
       const mapRect = hudLayout.mapRect;
 
@@ -6732,7 +6920,14 @@ export class FitsWorkspace {
         // Composite finer hosted level Lk strictly within its [-h_k, +h_k]^2 footprint over L0,
         // using L0's exact StretchContext so there is zero color seam at the level boundary.
         const baseStretch = this.rasterCache?.map === desc ? this.rasterCache.stretchCtx : null;
-        if (fine && baseStretch && isValidImageDataDimensions(fine.width, fine.height)) {
+        if (
+          fine &&
+          baseStretch &&
+          isValidImageDataDimensions(fine.width, fine.height) &&
+          fine.values &&
+          Number.isFinite(fine.values.length) &&
+          fine.values.length >= fine.width * fine.height
+        ) {
           let fineCanvas: HTMLCanvasElement | null = null;
           if (
             this.fineRasterCache &&
@@ -6790,8 +6985,10 @@ export class FitsWorkspace {
       this.drawMapExtras(ctx, viewMapRect, desc, mapRect);
       this.inspector.drawMapOverlays(ctx, viewMapRect, desc, mapRect);
 
-      const cbLo = this.rasterCache?.map === desc ? this.rasterCache.stretchLo : 0;
-      const cbHi = this.rasterCache?.map === desc ? this.rasterCache.stretchHi : 1;
+      const [cbLo, cbHi] =
+        this.rasterCache?.map === desc
+          ? clampVminVmax(this.rasterCache.stretchLo, this.rasterCache.stretchHi, 0, 1)
+          : [0, 1];
       const cbStretch = this.rasterCache?.map === desc ? this.rasterCache.stretchCtx : null;
       this.drawCanvasColorbar(ctx, hudLayout, cmapName, cbLo, cbHi, desc.unit, isLight, cbStretch, cmapInverted);
       this.syncColorbarStudioUi();
@@ -6806,9 +7003,27 @@ export class FitsWorkspace {
     this.destroyed = true;
     if (this.progressTimer !== null) clearInterval(this.progressTimer);
     this.progressTimer = null;
+    if (this.estimateTimer !== null) clearTimeout(this.estimateTimer);
+    this.estimateTimer = null;
+    for (const timer of this.exportRevokeTimers) {
+      clearTimeout(timer);
+    }
+    this.exportRevokeTimers.clear();
+    if (typeof URL.revokeObjectURL === 'function') {
+      for (const url of this.pendingExportUrls) {
+        URL.revokeObjectURL(url);
+      }
+    }
+    this.pendingExportUrls.clear();
     this.fetchAbort?.abort();
     this.levelsAbort?.abort();
     this.levelsAbort = null;
+    this.estimateAbort?.abort();
+    this.estimateAbort = null;
+    this.vectorAbort?.abort();
+    this.vectorAbort = null;
+    this.exportAbort?.abort();
+    this.exportAbort = null;
     if (this.inFlightDone) {
       const done = this.inFlightDone;
       this.inFlightDone = null;
@@ -6820,6 +7035,10 @@ export class FitsWorkspace {
     this.fineOverlay = null;
     this.fineRasterCache = null;
     this.hostedLevels = null;
+    this.hostedRayEntry = null;
+    this.frameALimits = null;
+    this.contourCache = null;
+    this.vectorData = null;
     this.activeVolumeCube = null;
     this.activeWeightCube = null;
     this.activeSigmaCube = null;
@@ -6835,16 +7054,22 @@ export class FitsWorkspace {
     }
     this.fetchGen = (this.fetchGen ?? 0) + 1;
     this.ds9LoadGen = (this.ds9LoadGen ?? 0) + 1;
+    this.projGen += 1;
+    this.particleLimitsGen += 1;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
+    this.listenerAc.abort();
     this.detachCmapDocListeners?.();
     this.detachCmapDocListeners = null;
     this.detachViewport?.();
     this.detachViewport = null;
     this.detachCanvas?.();
+    this.detachCanvas = null;
     this.ro?.disconnect();
+    this.ro = null;
     disconnectSwipePillIndicator(this.axisGroupEl);
     this.unsubStore?.();
+    this.unsubStore = null;
     this.inspector.destroy();
   }
 }
