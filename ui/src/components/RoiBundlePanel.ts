@@ -491,13 +491,29 @@ function isLightTheme(): boolean {
 function sortedQuantile(sorted: number[], q: number): number {
   if (sorted.length === 0) return 0;
   if (sorted.length === 1) return sorted[0];
-  const qc = Math.max(0, Math.min(1, q));
+  const qc = Number.isFinite(q) ? Math.max(0, Math.min(1, q)) : 0.5;
   const pos = qc * (sorted.length - 1);
   const lo = Math.floor(pos);
   const hi = Math.ceil(pos);
   if (lo === hi) return sorted[lo];
   const frac = pos - lo;
   return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+function safeStd(active: number[], mean: number): number {
+  if (active.length <= 1) return 0;
+  let maxDev = 0;
+  for (let i = 0; i < active.length; i += 1) {
+    const d = Math.abs(active[i] - mean);
+    if (d > maxDev) maxDev = d;
+  }
+  if (!Number.isFinite(maxDev) || maxDev === 0) return 0;
+  let sumSq = 0;
+  for (let i = 0; i < active.length; i += 1) {
+    const r = (active[i] - mean) / maxDev;
+    sumSq += r * r;
+  }
+  return maxDev * Math.sqrt(sumSq / active.length);
 }
 
 function sigmaClippedStats(sorted: number[], sigmaClip = 3.0, maxIters = 5): { mean: number; std: number } {
@@ -509,7 +525,7 @@ function sigmaClippedStats(sorted: number[], sigmaClip = 3.0, maxIters = 5): { m
   const med = sortedQuantile(active, 0.5);
   const absDevs = active.map((v) => Math.abs(v - med)).sort((a, b) => a - b);
   const madSigma = 1.4826 * sortedQuantile(absDevs, 0.5);
-  if (madSigma > 0) {
+  if (Number.isFinite(madSigma) && madSigma > 0) {
     const bound = sigmaClip * madSigma;
     const filtered = active.filter((v) => Math.abs(v - med) <= bound);
     if (filtered.length * 2 >= active.length && filtered.length > 0) {
@@ -520,13 +536,9 @@ function sigmaClippedStats(sorted: number[], sigmaClip = 3.0, maxIters = 5): { m
   for (let iter = 0; iter < maxIters; iter += 1) {
     if (active.length <= 2) break;
     const mean = active.reduce((acc, v) => acc + v, 0) / active.length;
-    const variance =
-      active.reduce((acc, v) => {
-        const d = v - mean;
-        return acc + d * d;
-      }, 0) / active.length;
-    const std = Math.sqrt(variance);
-    if (std <= 0) return { mean, std: 0 };
+    if (!Number.isFinite(mean)) return { mean: med, std: 0 };
+    const std = safeStd(active, mean);
+    if (!Number.isFinite(std) || std <= 0) return { mean, std: 0 };
     const bound = sigmaClip * std;
     const next = active.filter((v) => Math.abs(v - mean) <= bound);
     if (next.length === 0 || next.length === active.length) {
@@ -536,25 +548,22 @@ function sigmaClippedStats(sorted: number[], sigmaClip = 3.0, maxIters = 5): { m
   }
 
   const mean = active.reduce((acc, v) => acc + v, 0) / active.length;
-  const variance =
-    active.reduce((acc, v) => {
-      const d = v - mean;
-      return acc + d * d;
-    }, 0) / active.length;
-  return { mean, std: Math.sqrt(variance) };
+  if (!Number.isFinite(mean)) return { mean: med, std: 0 };
+  return { mean, std: safeStd(active, mean) };
 }
 
-function computeClientHistogram(
+export function computeClientHistogram(
   field: string,
   unit: string,
-  values: ArrayLike<number>,
+  values: ArrayLike<number> | null | undefined,
   nBins = 28,
 ): RoiHistogramDist {
-  const bins = Math.max(4, Math.floor(nBins));
+  const bins = Number.isFinite(nBins) ? Math.max(4, Math.floor(nBins)) : 28;
   const sorted: number[] = [];
-  for (let i = 0; i < values.length; i += 1) {
-    const v = values[i];
-    if (Number.isFinite(v)) sorted.push(v);
+  const len = values && typeof values.length === 'number' && Number.isFinite(values.length) ? values.length : 0;
+  for (let i = 0; i < len; i += 1) {
+    const v = values![i];
+    if (typeof v === 'number' && Number.isFinite(v)) sorted.push(v);
   }
   sorted.sort((a, b) => a - b);
 
@@ -581,16 +590,27 @@ function computeClientHistogram(
 
   const minVal = sorted[0];
   const maxVal = sorted[sorted.length - 1];
-  const lo = Math.abs(maxVal - minVal) < 1e-9 ? minVal - 0.5 : minVal;
-  const hi = Math.abs(maxVal - minVal) < 1e-9 ? maxVal + 0.5 : maxVal;
-  const width = (hi - lo) / bins;
+  const rawRange = maxVal - minVal;
+  const nearConstant = Number.isFinite(rawRange) && rawRange < 1e-9;
+  const lo = nearConstant ? minVal - 0.5 : minVal;
+  const hi = nearConstant ? maxVal + 0.5 : maxVal;
+  const paddedRange = hi - lo;
+  const width = paddedRange / bins;
+  const useUnitFallback =
+    !Number.isFinite(rawRange) || !Number.isFinite(paddedRange) || !Number.isFinite(width) || width <= 0;
 
-  const bin_edges = Array.from({ length: bins + 1 }, (_, i) => lo + i * width);
-  const bin_centers = Array.from({ length: bins }, (_, i) => lo + (i + 0.5) * width);
+  const bin_edges = useUnitFallback
+    ? Array.from({ length: bins + 1 }, (_, i) => i / bins)
+    : Array.from({ length: bins + 1 }, (_, i) => lo + i * width);
+  const bin_centers = useUnitFallback
+    ? Array.from({ length: bins }, (_, i) => (i + 0.5) / bins)
+    : Array.from({ length: bins }, (_, i) => lo + (i + 0.5) * width);
   const counts = new Array<number>(bins).fill(0);
 
   for (let i = 0; i < sorted.length; i += 1) {
-    const idx = Math.max(0, Math.min(bins - 1, Math.floor((sorted[i] - lo) / width)));
+    const idx = useUnitFallback
+      ? Math.min(bins - 1, Math.floor((i / sorted.length) * bins))
+      : Math.max(0, Math.min(bins - 1, Math.floor((sorted[i] - lo) / width)));
     counts[idx] += 1;
   }
 
@@ -611,7 +631,7 @@ function computeClientHistogram(
     median,
     p16,
     p84,
-    iqr: p84 - p16,
+    iqr: Number.isFinite(p84 - p16) ? p84 - p16 : 0,
     sigma_clipped_mean: clipped.mean,
     sigma_clipped_std: clipped.std,
   };
@@ -636,13 +656,50 @@ function defaultThresholdForIon(ion: IonTransition): number {
   return 13.5;
 }
 
+function finiteOr(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function fmtCsvNum(val: unknown, digits: number): string {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : '';
+}
+
+function cleanCsvComment(val: unknown): string {
+  return String(val ?? '').replace(/[\r\n,]+/g, ' ').trim();
+}
+
+function isValidHistogramDist(d: unknown): d is RoiHistogramDist {
+  if (!d || typeof d !== 'object') return false;
+  const obj = d as Record<string, unknown>;
+  return (
+    Array.isArray(obj.counts) &&
+    Array.isArray(obj.bin_edges) &&
+    Array.isArray(obj.bin_centers) &&
+    obj.counts.length > 0 &&
+    obj.bin_edges.length >= 2 &&
+    obj.bin_centers.length > 0
+  );
+}
+
+function isValidBundleResponse(r: unknown): r is RoiBundleResponse {
+  if (!r || typeof r !== 'object') return false;
+  const obj = r as Record<string, unknown>;
+  if (!obj.summary || typeof obj.summary !== 'object') return false;
+  const s = obj.summary as Record<string, unknown>;
+  return isNumericArray(s.v_kms) && s.v_kms.length > 0;
+}
+
 function normalizeRoi(roi: RoiBoxPayload): RoiBoxPayload {
-  const x0 = Math.min(roi.x0_kpc, roi.x1_kpc);
-  const x1 = Math.max(roi.x0_kpc, roi.x1_kpc);
-  const y0 = Math.min(roi.y0_kpc, roi.y1_kpc);
-  const y1 = Math.max(roi.y0_kpc, roi.y1_kpc);
-  const ds = Math.max(0, Math.min(1, roi.depth_start_frac));
-  const de = Math.max(0, Math.min(1, roi.depth_end_frac));
+  const rx0 = finiteOr(roi.x0_kpc, DEFAULT_ROI_BOX.x0_kpc);
+  const rx1 = finiteOr(roi.x1_kpc, DEFAULT_ROI_BOX.x1_kpc);
+  const ry0 = finiteOr(roi.y0_kpc, DEFAULT_ROI_BOX.y0_kpc);
+  const ry1 = finiteOr(roi.y1_kpc, DEFAULT_ROI_BOX.y1_kpc);
+  const x0 = Math.min(rx0, rx1);
+  const x1 = Math.max(rx0, rx1);
+  const y0 = Math.min(ry0, ry1);
+  const y1 = Math.max(ry0, ry1);
+  const ds = Math.max(0, Math.min(1, finiteOr(roi.depth_start_frac, DEFAULT_ROI_BOX.depth_start_frac)));
+  const de = Math.max(0, Math.min(1, finiteOr(roi.depth_end_frac, DEFAULT_ROI_BOX.depth_end_frac)));
   return {
     ...roi,
     x0_kpc: x0,
@@ -665,6 +722,7 @@ function formatCount(n: number): string {
 }
 
 function sanitizeFilenamePart(raw: string): string {
+  if (typeof raw !== 'string') return 'halo';
   return raw
     .trim()
     .toLowerCase()
@@ -730,6 +788,11 @@ export class RoiBundlePanel {
   private resizeObserver: ResizeObserver | null = null;
   private themeObserver: MutationObserver | null = null;
   private abortController: AbortController | null = null;
+  private listenerAbort = new AbortController();
+  private subControlsAbort: AbortController | null = null;
+  private unbindTablist: (() => void) | null = null;
+  private revokeTimers = new Map<number, string>();
+  private destroyed = false;
 
   constructor(options: RoiBundlePanelOptions = {}) {
     ensureRoiPanelStyles();
@@ -816,22 +879,23 @@ export class RoiBundlePanel {
   }
 
   private bindEvents(): void {
-    bindRovingTablist(this.el.querySelector<HTMLElement>('.roi-tabs[role="tablist"]'));
+    const signal = this.listenerAbort.signal;
+    this.unbindTablist = bindRovingTablist(this.el.querySelector<HTMLElement>('.roi-tabs[role="tablist"]'));
     this.el.querySelector('[data-action="close-roi-panel"]')?.addEventListener('click', () => {
       this.close();
-    });
+    }, { signal });
 
     this.collapseBtnEl.addEventListener('click', () => {
       this.setCollapsed(!this.collapsed);
-    });
+    }, { signal });
 
     this.dockBtnEl.addEventListener('click', () => {
       this.setDocked(!this.docked);
-    });
+    }, { signal });
 
     this.el.querySelector('[data-action="export-roi-csv"]')?.addEventListener('click', () => {
       this.exportCsv();
-    });
+    }, { signal });
 
     this.tabButtons.forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -839,25 +903,27 @@ export class RoiBundlePanel {
         if (nextTab) {
           this.setTab(nextTab);
         }
-      });
+      }, { signal });
     });
 
     this.canvasEl.addEventListener('mousemove', (ev) => {
+      if (this.destroyed) return;
       const rect = this.canvasEl.getBoundingClientRect();
-      if (rect.width <= 0) return;
+      if (!Number.isFinite(rect.width) || rect.width <= 0) return;
       this.hoverNormX = Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width));
       this.drawCanvas();
-    });
+    }, { signal });
 
     this.canvasEl.addEventListener('mouseleave', () => {
+      if (this.destroyed) return;
       this.hoverNormX = null;
       this.hoverReadoutEl.classList.remove('is-visible');
       this.drawCanvas();
-    });
+    }, { signal });
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.visible && !this.collapsed) {
+        if (!this.destroyed && this.visible && !this.collapsed) {
           this.drawCanvas();
         }
       });
@@ -866,7 +932,7 @@ export class RoiBundlePanel {
 
     if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
       this.themeObserver = new MutationObserver(() => {
-        if (this.visible && !this.collapsed) {
+        if (!this.destroyed && this.visible && !this.collapsed) {
           this.drawCanvas();
         }
       });
@@ -896,7 +962,10 @@ export class RoiBundlePanel {
       this.renderAll();
       void this.refresh();
     } else {
+      this.requestSeq += 1;
+      this.loading = false;
       this.abortController?.abort();
+      this.abortController = null;
       this.options.onClose?.();
     }
     this.options.onVisibilityChange?.(this.visible);
@@ -983,8 +1052,9 @@ export class RoiBundlePanel {
     roi: RoiBoxPayload,
     opts: { openPanel?: boolean; activeTab?: RoiTabId } = {},
   ): void {
+    if (!roi || typeof roi !== 'object') return;
     this.roiBox = normalizeRoi(roi);
-    if (roi.pixelValues && roi.pixelValues.length > 0) {
+    if (roi.pixelValues && typeof roi.pixelValues.length === 'number' && roi.pixelValues.length > 0) {
       this.hist2D = computeClientHistogram(
         roi.fieldLabel ?? 'Projected Value',
         roi.fieldUnit ?? 'dex',
@@ -1002,9 +1072,11 @@ export class RoiBundlePanel {
       this.activeTab = opts.activeTab;
       this.syncTabButtons();
     }
+    const wasVisible = this.visible;
     if (opts.openPanel !== false) {
       this.setVisible(true);
     }
+    if (!wasVisible && this.visible) return;
     this.renderAll();
     if (this.visible) {
       void this.refresh();
@@ -1017,7 +1089,7 @@ export class RoiBundlePanel {
       fieldLabel,
       fieldUnit: unit,
     };
-    this.hist2D = computeClientHistogram(fieldLabel, unit, values, 28);
+    this.hist2D = computeClientHistogram(fieldLabel, unit, values ?? [], 28);
     if (this.visible && this.activeTab === '2d-pixels') {
       this.renderStats();
       this.drawCanvas();
@@ -1039,7 +1111,17 @@ export class RoiBundlePanel {
   }
 
   setHistogramData(data: RoiHistogramResponse): void {
-    this.hist3D = data;
+    if (
+      !data ||
+      typeof data !== 'object' ||
+      !isValidHistogramDist(data.log_nh) ||
+      !isValidHistogramDist(data.log_t) ||
+      !isValidHistogramDist(data.log_z)
+    ) {
+      this.hist3D = null;
+    } else {
+      this.hist3D = data;
+    }
     if (this.visible && this.activeTab === '3d-cells') {
       this.renderStats();
       this.drawCanvas();
@@ -1048,7 +1130,24 @@ export class RoiBundlePanel {
   }
 
   setBundleData(data: RoiBundleResponse): void {
-    this.bundleData = data;
+    if (!isValidBundleResponse(data)) {
+      this.bundleData = null;
+    } else {
+      this.bundleData = {
+        ...data,
+        grid_n: Number.isFinite(data.grid_n) && data.grid_n > 0 ? data.grid_n : this.gridSize,
+        summary: {
+          ...data.summary,
+          median_flux: isNumericArray(data.summary.median_flux) ? data.summary.median_flux : [],
+          p16_flux: isNumericArray(data.summary.p16_flux) ? data.summary.p16_flux : [],
+          p84_flux: isNumericArray(data.summary.p84_flux) ? data.summary.p84_flux : [],
+          median_tau: isNumericArray(data.summary.median_tau) ? data.summary.median_tau : [],
+        },
+        ray_fluxes: Array.isArray(data.ray_fluxes) ? data.ray_fluxes : [],
+        ray_taus: Array.isArray(data.ray_taus) ? data.ray_taus : undefined,
+        ray_log_ns: isNumericArray(data.ray_log_ns) ? data.ray_log_ns : [],
+      };
+    }
     if (this.visible && this.activeTab === 'bundle') {
       this.renderStats();
       this.drawCanvas();
@@ -1057,6 +1156,7 @@ export class RoiBundlePanel {
   }
 
   async refresh(): Promise<void> {
+    if (this.destroyed) return;
     const obj = this.options.getActiveObject?.() ?? this.activeObject;
     if (obj) this.activeObject = obj;
     const mode = this.options.getEngineMode?.() ?? this.engineMode;
@@ -1084,8 +1184,14 @@ export class RoiBundlePanel {
 
     if (this.activeTab === '3d-cells') {
       const res = await this.fetchServer<RoiHistogramResponse>('/api/roi/histogram', { n_bins: 28 });
-      if (seq !== this.requestSeq) return;
-      if (typeof res === 'string' || !res.log_nh || !res.log_t || !res.log_z) {
+      if (this.destroyed || seq !== this.requestSeq) return;
+      if (
+        !res ||
+        typeof res === 'string' ||
+        !isValidHistogramDist(res.log_nh) ||
+        !isValidHistogramDist(res.log_t) ||
+        !isValidHistogramDist(res.log_z)
+      ) {
         this.hist3D = null;
         this.statusNote = typeof res === 'string' ? res : SERVER_FAILED_NOTE;
       } else {
@@ -1103,19 +1209,26 @@ export class RoiBundlePanel {
       ion: this.selectedIon.ion,
       log_n_thresh: this.logNThresh,
     });
-    if (seq !== this.requestSeq) return;
-    if (typeof res === 'string' || !res.summary || !isNumericArray(res.summary.v_kms) || !res.summary.v_kms.length) {
+    if (this.destroyed || seq !== this.requestSeq) return;
+    if (!res || typeof res === 'string' || !isValidBundleResponse(res)) {
       this.bundleData = null;
       this.statusNote = typeof res === 'string' ? res : SERVER_FAILED_NOTE;
     } else {
       this.bundleData = {
         ...res,
-        grid_n: res.grid_n ?? this.gridSize,
+        grid_n: Number.isFinite(res.grid_n) && res.grid_n > 0 ? res.grid_n : this.gridSize,
+        summary: {
+          ...res.summary,
+          median_flux: isNumericArray(res.summary.median_flux) ? res.summary.median_flux : [],
+          p16_flux: isNumericArray(res.summary.p16_flux) ? res.summary.p16_flux : [],
+          p84_flux: isNumericArray(res.summary.p84_flux) ? res.summary.p84_flux : [],
+          median_tau: isNumericArray(res.summary.median_tau) ? res.summary.median_tau : [],
+        },
         ray_fluxes: Array.isArray(res.ray_fluxes) ? res.ray_fluxes : [],
         ray_taus: Array.isArray(res.ray_taus) ? res.ray_taus : undefined,
         ray_log_ns: isNumericArray(res.ray_log_ns) ? res.ray_log_ns : [],
       };
-      this.statusNote = `${provenanceLabel(res)} ${this.bundleData.grid_n}×${this.bundleData.grid_n} ${res.summary.ion_label}`;
+      this.statusNote = `${provenanceLabel(res)} ${this.bundleData.grid_n}×${this.bundleData.grid_n} ${res.summary.ion_label ?? this.selectedIon.label}`;
     }
     this.loading = false;
     this.renderAll();
@@ -1131,12 +1244,13 @@ export class RoiBundlePanel {
       const d = this.hist2D;
       if (!d) return;
       const lines = [
-        `# field=${d.field},unit=${d.unit},samples=${d.sample_count},median=${d.median.toFixed(6)},p16=${d.p16.toFixed(6)},p84=${d.p84.toFixed(6)},sigma_clipped_mean=${d.sigma_clipped_mean.toFixed(6)}`,
+        `# field=${cleanCsvComment(d.field)},unit=${cleanCsvComment(d.unit)},samples=${formatCount(d.sample_count).replace(/,/g, '')},median=${fmtCsvNum(d.median, 6)},p16=${fmtCsvNum(d.p16, 6)},p84=${fmtCsvNum(d.p84, 6)},sigma_clipped_mean=${fmtCsvNum(d.sigma_clipped_mean, 6)}`,
         'bin_lo,bin_center,bin_hi,count',
       ];
-      for (let i = 0; i < d.counts.length; i += 1) {
+      const n = Math.min(d.counts.length, d.bin_centers.length, Math.max(0, d.bin_edges.length - 1));
+      for (let i = 0; i < n; i += 1) {
         lines.push(
-          `${d.bin_edges[i].toFixed(6)},${d.bin_centers[i].toFixed(6)},${d.bin_edges[i + 1].toFixed(6)},${d.counts[i]}`,
+          `${fmtCsvNum(d.bin_edges[i], 6)},${fmtCsvNum(d.bin_centers[i], 6)},${fmtCsvNum(d.bin_edges[i + 1], 6)},${Number.isFinite(d.counts[i]) ? d.counts[i] : 0}`,
         );
       }
       csv = lines.join('\n');
@@ -1144,13 +1258,15 @@ export class RoiBundlePanel {
       filename = `halosight_roi_3d_cells_${this.activeCellField}_${objSlug}.csv`;
       if (!this.hist3D) return;
       const d = this.hist3D[this.activeCellField];
+      if (!isValidHistogramDist(d)) return;
       const lines = [
-        `# field=${d.field},unit=${d.unit},samples=${d.sample_count},median=${d.median.toFixed(6)},p16=${d.p16.toFixed(6)},p84=${d.p84.toFixed(6)},sigma_clipped_mean=${d.sigma_clipped_mean.toFixed(6)}`,
+        `# field=${cleanCsvComment(d.field)},unit=${cleanCsvComment(d.unit)},samples=${formatCount(d.sample_count).replace(/,/g, '')},median=${fmtCsvNum(d.median, 6)},p16=${fmtCsvNum(d.p16, 6)},p84=${fmtCsvNum(d.p84, 6)},sigma_clipped_mean=${fmtCsvNum(d.sigma_clipped_mean, 6)}`,
         'bin_lo,bin_center,bin_hi,count',
       ];
-      for (let i = 0; i < d.counts.length; i += 1) {
+      const n = Math.min(d.counts.length, d.bin_centers.length, Math.max(0, d.bin_edges.length - 1));
+      for (let i = 0; i < n; i += 1) {
         lines.push(
-          `${d.bin_edges[i].toFixed(6)},${d.bin_centers[i].toFixed(6)},${d.bin_edges[i + 1].toFixed(6)},${d.counts[i]}`,
+          `${fmtCsvNum(d.bin_edges[i], 6)},${fmtCsvNum(d.bin_centers[i], 6)},${fmtCsvNum(d.bin_edges[i + 1], 6)},${Number.isFinite(d.counts[i]) ? d.counts[i] : 0}`,
         );
       }
       csv = lines.join('\n');
@@ -1158,21 +1274,35 @@ export class RoiBundlePanel {
       const ionSlug = sanitizeFilenamePart(this.selectedIon.ion);
       filename = `halosight_roi_bundle_${ionSlug}_${this.gridSize}x${this.gridSize}_${objSlug}.csv`;
       const b = this.bundleData;
-      if (!b) return;
+      if (!b || !b.summary || !isNumericArray(b.summary.v_kms)) return;
       const s = b.summary;
       const lines = [
-        `# ion=${s.ion_name},label=${s.ion_label},n_rays=${s.n_rays},grid=${b.grid_n}x${b.grid_n},covering_fraction=${s.covering_fraction.toFixed(6)},log_n_thresh=${s.log_n_thresh.toFixed(3)},median_log_n=${s.median_log_n.toFixed(4)}`,
+        `# ion=${cleanCsvComment(s.ion_name)},label=${cleanCsvComment(s.ion_label)},n_rays=${Number.isFinite(s.n_rays) ? s.n_rays : 0},grid=${b.grid_n}x${b.grid_n},covering_fraction=${fmtCsvNum(s.covering_fraction, 6)},log_n_thresh=${fmtCsvNum(s.log_n_thresh, 3)},median_log_n=${fmtCsvNum(s.median_log_n, 4)}`,
         'v_kms,median_flux,p16_flux,p84_flux,median_tau',
       ];
-      for (let i = 0; i < s.v_kms.length; i += 1) {
+      const n = Math.min(
+        s.v_kms.length,
+        isNumericArray(s.median_flux) ? s.median_flux.length : 0,
+        isNumericArray(s.p16_flux) ? s.p16_flux.length : 0,
+        isNumericArray(s.p84_flux) ? s.p84_flux.length : 0,
+        isNumericArray(s.median_tau) ? s.median_tau.length : 0,
+      );
+      for (let i = 0; i < n; i += 1) {
         lines.push(
-          `${s.v_kms[i].toFixed(3)},${s.median_flux[i].toFixed(6)},${s.p16_flux[i].toFixed(6)},${s.p84_flux[i].toFixed(6)},${s.median_tau[i].toFixed(6)}`,
+          `${fmtCsvNum(s.v_kms[i], 3)},${fmtCsvNum(s.median_flux[i], 6)},${fmtCsvNum(s.p16_flux[i], 6)},${fmtCsvNum(s.p84_flux[i], 6)},${fmtCsvNum(s.median_tau[i], 6)}`,
         );
       }
       csv = lines.join('\n');
     }
 
-    if (typeof document === 'undefined' || typeof Blob === 'undefined') return;
+    if (
+      typeof document === 'undefined' ||
+      typeof Blob === 'undefined' ||
+      typeof URL === 'undefined' ||
+      typeof URL.createObjectURL !== 'function'
+    ) {
+      return;
+    }
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -1181,13 +1311,48 @@ export class RoiBundlePanel {
     document.body.appendChild(a);
     a.click();
     a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    const timerFn = typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+      ? window.setTimeout.bind(window)
+      : setTimeout;
+    const timerId = timerFn(() => {
+      this.revokeTimers.delete(timerId as unknown as number);
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore revocation failures in torn-down environments
+      }
+    }, 1000) as unknown as number;
+    this.revokeTimers.set(timerId, url);
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.requestSeq += 1;
     this.abortController?.abort();
+    this.abortController = null;
+    this.listenerAbort.abort();
+    this.subControlsAbort?.abort();
+    this.subControlsAbort = null;
+    this.unbindTablist?.();
+    this.unbindTablist = null;
+    const clearFn = typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+      ? window.clearTimeout.bind(window)
+      : clearTimeout;
+    for (const [timerId, url] of this.revokeTimers) {
+      clearFn(timerId);
+      try {
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+      } catch {
+        // ignore
+      }
+    }
+    this.revokeTimers.clear();
     this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.themeObserver?.disconnect();
+    this.themeObserver = null;
     this.el.remove();
   }
 
@@ -1198,7 +1363,7 @@ export class RoiBundlePanel {
    *  borrows another file's cells. */
   private isLocalObject(): boolean {
     const obj = this.activeObject;
-    return Boolean(obj?.hdf5Path) || Boolean(obj?.id.startsWith('native-'));
+    return Boolean(obj?.hdf5Path) || (typeof obj?.id === 'string' && obj.id.startsWith('native-'));
   }
 
   /** POST an ROI request for the loaded snapshot; returns the payload or the reason it cannot be shown. */
@@ -1218,7 +1383,7 @@ export class RoiBundlePanel {
       if (!res.ok) return SERVER_FAILED_NOTE;
       const json = await readPayload<T>(res);
       // Fail closed: a payload without provenance (older server) is not shown as a ray cast.
-      if (typeof json.snapshot_source !== 'string') return SERVER_FAILED_NOTE;
+      if (!json || typeof json !== 'object' || typeof json.snapshot_source !== 'string') return SERVER_FAILED_NOTE;
       if (json.snapshot_source.startsWith('rust-object:')) return NO_SNAPSHOT_NOTE;
       return json;
     } catch {
@@ -1266,6 +1431,10 @@ export class RoiBundlePanel {
   }
 
   private renderSubControls(): void {
+    this.subControlsAbort?.abort();
+    this.subControlsAbort = new AbortController();
+    const signal = this.subControlsAbort.signal;
+
     if (this.activeTab === '2d-pixels') {
       const label = this.roiBox.fieldLabel ?? 'Projected Field';
       const unit = this.roiBox.fieldUnit ?? 'dex';
@@ -1309,7 +1478,7 @@ export class RoiBundlePanel {
             this.renderStats();
             this.drawCanvas();
           }
-        });
+        }, { signal });
       });
       return;
     }
@@ -1374,13 +1543,13 @@ export class RoiBundlePanel {
         if (val === 3 || val === 5 || val === 8) {
           this.setGridSize(val);
         }
-      });
+      }, { signal });
     });
 
     const ionSelect = this.subControlsEl.querySelector<HTMLSelectElement>('[data-roi-ion-select]');
     ionSelect?.addEventListener('change', () => {
       this.setSelectedIon(ionSelect.value);
-    });
+    }, { signal });
 
     this.subControlsEl
       .querySelectorAll<HTMLButtonElement>('[data-roi-flux-mode-btn]')
@@ -1390,7 +1559,7 @@ export class RoiBundlePanel {
           if (mode === 'flux' || mode === 'tau') {
             this.setFluxMode(mode);
           }
-        });
+        }, { signal });
       });
 
     const threshInput = this.subControlsEl.querySelector<HTMLInputElement>('#roi-thresh-input');
@@ -1399,17 +1568,24 @@ export class RoiBundlePanel {
       if (Number.isFinite(v) && v >= 10 && v <= 22) {
         this.logNThresh = v;
         if (this.bundleData) {
-          const valid = this.bundleData.ray_log_ns.filter((x) => Number.isFinite(x));
-          const covered = valid.filter((x) => x >= v).length;
+          const rayLogNs = isNumericArray(this.bundleData.ray_log_ns) ? this.bundleData.ray_log_ns : [];
+          let validCount = 0;
+          let coveredCount = 0;
+          for (let i = 0; i < rayLogNs.length; i += 1) {
+            const x = rayLogNs[i];
+            if (!Number.isFinite(x)) continue;
+            validCount += 1;
+            if (x >= v) coveredCount += 1;
+          }
           this.bundleData.summary.log_n_thresh = v;
           this.bundleData.summary.covering_fraction =
-            valid.length > 0 ? covered / valid.length : 0;
+            validCount > 0 ? coveredCount / validCount : 0;
           this.renderStats();
         } else {
           void this.refresh();
         }
       }
-    });
+    }, { signal });
   }
 
   private renderStats(): void {
@@ -1449,13 +1625,26 @@ export class RoiBundlePanel {
       return;
     }
     const s = bundle.summary;
-    const fcPct = `${Math.round(s.covering_fraction * 100)}%`;
-    const peakTau = s.median_tau.length > 0 ? Math.max(...s.median_tau) : 0;
+    const fcPct = Number.isFinite(s.covering_fraction)
+      ? `${Math.round(Math.max(0, Math.min(1, s.covering_fraction)) * 100)}%`
+      : '--';
+    let peakTau = 0;
+    let hasTau = false;
+    const medTau = isNumericArray(s.median_tau) ? s.median_tau : [];
+    for (let i = 0; i < medTau.length; i += 1) {
+      const v = medTau[i];
+      if (!Number.isFinite(v)) continue;
+      if (!hasTau || v > peakTau) {
+        peakTau = v;
+        hasTau = true;
+      }
+    }
+    const nRaysLabel = Number.isFinite(s.n_rays) ? String(s.n_rays) : '0';
     this.statsGridEl.innerHTML = this.buildStatCards([
-      { label: 'Rays', value: `${s.n_rays} (${bundle.grid_n}×${bundle.grid_n})` },
-      { label: `f_c (>=${s.log_n_thresh.toFixed(1)})`, value: fcPct, accent: true },
+      { label: 'Rays', value: `${nRaysLabel} (${bundle.grid_n}×${bundle.grid_n})` },
+      { label: `f_c (>=${formatNum(s.log_n_thresh, 1)})`, value: fcPct, accent: true },
       { label: 'Median log N', value: formatNum(s.median_log_n, 2) },
-      { label: 'Peak Median τ', value: formatNum(peakTau, 2) },
+      { label: 'Peak Median τ', value: hasTau ? formatNum(peakTau, 2) : '--' },
     ]);
   }
 
@@ -1466,8 +1655,8 @@ export class RoiBundlePanel {
       .map(
         (item) => `
           <div class="roi-stat-card">
-            <span class="roi-stat-label">${item.label}</span>
-            <span class="roi-stat-value${item.accent ? ' is-accent' : ''}">${item.value}</span>
+            <span class="roi-stat-label">${escapeHtml(item.label)}</span>
+            <span class="roi-stat-value${item.accent ? ' is-accent' : ''}">${escapeHtml(item.value)}</span>
           </div>
         `,
       )
@@ -1478,9 +1667,10 @@ export class RoiBundlePanel {
     const canvas = this.canvasEl;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
-    const cssW = Math.max(240, Math.round(rect.width || 430));
-    const cssH = Math.max(160, Math.round(rect.height || 214));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const cssW = Math.max(240, Math.round(Number.isFinite(rect.width) && rect.width > 0 ? rect.width : 430));
+    const cssH = Math.max(160, Math.round(Number.isFinite(rect.height) && rect.height > 0 ? rect.height : 214));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(2, rawDpr) : 1;
 
     if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
       canvas.width = Math.round(cssW * dpr);
@@ -1590,10 +1780,20 @@ export class RoiBundlePanel {
     const plotW = Math.max(40, w - padL - padR);
     const plotH = Math.max(40, h - padT - padB);
 
-    const maxCount = Math.max(1, ...dist.counts);
-    const lo = dist.bin_edges[0] ?? 0;
-    const hi = dist.bin_edges[dist.bin_edges.length - 1] ?? 1;
-    const span = Math.max(1e-9, hi - lo);
+    const counts = Array.isArray(dist.counts) ? dist.counts : [];
+    const binEdges = Array.isArray(dist.bin_edges) ? dist.bin_edges : [];
+    const binCenters = Array.isArray(dist.bin_centers) ? dist.bin_centers : [];
+    let maxCount = 1;
+    for (let i = 0; i < counts.length; i += 1) {
+      const c = counts[i];
+      if (Number.isFinite(c) && c > maxCount) maxCount = c;
+    }
+    const loRaw = binEdges[0];
+    const hiRaw = binEdges[binEdges.length - 1];
+    const lo = Number.isFinite(loRaw) ? loRaw : 0;
+    const hi = Number.isFinite(hiRaw) ? hiRaw : lo + 1;
+    const rawSpan = hi - lo;
+    const span = Number.isFinite(rawSpan) && rawSpan > 1e-9 ? rawSpan : 1;
     const xOf = (val: number) => padL + ((val - lo) / span) * plotW;
 
     // Horizontal grid lines
@@ -1608,7 +1808,7 @@ export class RoiBundlePanel {
     }
 
     // IQR shaded band (p16 - p84)
-    if (dist.sample_count > 1) {
+    if (dist.sample_count > 1 && Number.isFinite(dist.p16) && Number.isFinite(dist.p84)) {
       const x16 = Math.max(padL, Math.min(padL + plotW, xOf(dist.p16)));
       const x84 = Math.max(padL, Math.min(padL + plotW, xOf(dist.p84)));
       ctx.fillStyle = isLightTheme() ? 'rgba(154, 101, 8, 0.11)' : 'rgba(220, 168, 67, 0.12)';
@@ -1616,10 +1816,12 @@ export class RoiBundlePanel {
     }
 
     // Histogram bars
-    const nBins = dist.counts.length;
+    const nBins = counts.length;
     const barW = plotW / Math.max(1, nBins);
     for (let i = 0; i < nBins; i += 1) {
-      const frac = dist.counts[i] / maxCount;
+      const rawC = counts[i];
+      const safeC = Number.isFinite(rawC) && rawC > 0 ? rawC : 0;
+      const frac = safeC / maxCount;
       const bh = frac * plotH;
       const bx = padL + i * barW;
       const by = padT + plotH - bh;
@@ -1631,23 +1833,27 @@ export class RoiBundlePanel {
 
     // Median vertical line & 3σ-clipped mean marker
     if (dist.sample_count > 0) {
-      const xMed = Math.max(padL, Math.min(padL + plotW, xOf(dist.median)));
-      ctx.strokeStyle = palette.gold;
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.moveTo(xMed, padT);
-      ctx.lineTo(xMed, padT + plotH);
-      ctx.stroke();
+      if (Number.isFinite(dist.median)) {
+        const xMed = Math.max(padL, Math.min(padL + plotW, xOf(dist.median)));
+        ctx.strokeStyle = palette.gold;
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(xMed, padT);
+        ctx.lineTo(xMed, padT + plotH);
+        ctx.stroke();
+      }
 
-      const xMean = Math.max(padL, Math.min(padL + plotW, xOf(dist.sigma_clipped_mean)));
-      ctx.strokeStyle = palette.emerald;
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(xMean, padT);
-      ctx.lineTo(xMean, padT + plotH);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      if (Number.isFinite(dist.sigma_clipped_mean)) {
+        const xMean = Math.max(padL, Math.min(padL + plotW, xOf(dist.sigma_clipped_mean)));
+        ctx.strokeStyle = palette.emerald;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xMean, padT);
+        ctx.lineTo(xMean, padT + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
     }
 
     // Axes frame
@@ -1683,7 +1889,7 @@ export class RoiBundlePanel {
     ctx.fillText('0', padL - 6, padT + plotH);
 
     // Hover crosshair + bin readout
-    if (this.hoverNormX !== null && nBins > 0) {
+    if (this.hoverNormX !== null && Number.isFinite(this.hoverNormX) && nBins > 0) {
       const hoverPx = this.hoverNormX * w;
       if (hoverPx >= padL && hoverPx <= padL + plotW) {
         const binIdx = Math.max(
@@ -1699,7 +1905,7 @@ export class RoiBundlePanel {
         ctx.stroke();
         ctx.globalAlpha = 1;
 
-        this.hoverReadoutEl.textContent = `Bin ${dist.bin_centers[binIdx].toFixed(2)}, Count ${dist.counts[binIdx]}`;
+        this.hoverReadoutEl.textContent = `Bin ${formatNum(binCenters[binIdx], 2)}, Count ${formatCount(counts[binIdx])}`;
         this.hoverReadoutEl.classList.add('is-visible');
       } else {
         this.hoverReadoutEl.classList.remove('is-visible');
@@ -1731,27 +1937,40 @@ export class RoiBundlePanel {
     const plotH = Math.max(40, h - padT - padB);
 
     const vArr = s.v_kms;
-    if (vArr.length < 2) return;
+    if (!isNumericArray(vArr) || vArr.length < 2) return;
     const vMin = vArr[0];
     const vMax = vArr[vArr.length - 1];
-    const vSpan = Math.max(1e-6, vMax - vMin);
+    if (!Number.isFinite(vMin) || !Number.isFinite(vMax)) return;
+    const rawVSpan = vMax - vMin;
+    const vSpan = Number.isFinite(rawVSpan) && rawVSpan > 1e-6 ? rawVSpan : 1;
     const xOfV = (v: number) => padL + ((v - vMin) / vSpan) * plotW;
 
     const isTau = this.fluxMode === 'tau';
+    const medTauArr = isNumericArray(s.median_tau) ? s.median_tau : [];
+    const medFluxArr = isNumericArray(s.median_flux) ? s.median_flux : [];
+    const p16FluxArr = isNumericArray(s.p16_flux) ? s.p16_flux : [];
+    const p84FluxArr = isNumericArray(s.p84_flux) ? s.p84_flux : [];
+    const p16TauArr = isNumericArray(s.p16_tau) ? s.p16_tau : null;
+    const p84TauArr = isNumericArray(s.p84_tau) ? s.p84_tau : null;
+
     let yMin = 0;
     let yMax = 1.12;
     if (isTau) {
-      const peak = Math.max(
-        1.0,
-        ...(s.p84_tau ?? s.median_tau),
-        ...s.median_tau,
-      );
+      let peak = 1.0;
+      const scanA = p84TauArr ?? medTauArr;
+      for (let i = 0; i < scanA.length; i += 1) {
+        if (Number.isFinite(scanA[i]) && scanA[i] > peak) peak = scanA[i];
+      }
+      for (let i = 0; i < medTauArr.length; i += 1) {
+        if (Number.isFinite(medTauArr[i]) && medTauArr[i] > peak) peak = medTauArr[i];
+      }
       yMin = 0;
       yMax = Math.min(12, Math.max(1.2, peak * 1.18));
     }
+    const ySpan = Math.max(1e-6, yMax - yMin);
     const yOf = (val: number) => {
       const clamped = Math.max(yMin, Math.min(yMax, val));
-      return padT + plotH - ((clamped - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
+      return padT + plotH - ((clamped - yMin) / ySpan) * plotH;
     };
 
     // Grid lines
@@ -1789,60 +2008,106 @@ export class RoiBundlePanel {
       ctx.setLineDash([]);
     }
 
+    const toTauSafe = (f: number): number =>
+      Number.isFinite(f) ? -Math.log(Math.max(1e-6, Math.min(1, f))) : NaN;
+
     // Individual n×n bundle rays
+    const rawRayFluxes = Array.isArray(bundle.ray_fluxes) ? bundle.ray_fluxes : [];
+    const rawRayTaus = Array.isArray(bundle.ray_taus) ? bundle.ray_taus : null;
     const individualRays = isTau
-      ? bundle.ray_taus ??
-        bundle.ray_fluxes.map((rf) => rf.map((f) => -Math.log(Math.max(1e-6, Math.min(1, f)))))
-      : bundle.ray_fluxes;
+      ? rawRayTaus ?? rawRayFluxes.map((rf) => (isNumericArray(rf) ? Array.from(rf, toTauSafe) : []))
+      : rawRayFluxes;
 
     ctx.strokeStyle = palette.rayStroke;
     ctx.lineWidth = 1;
     for (const ray of individualRays) {
-      if (ray.length !== vArr.length) continue;
+      if (!isNumericArray(ray) || ray.length !== vArr.length) continue;
       ctx.beginPath();
+      let started = false;
       for (let i = 0; i < vArr.length; i += 1) {
-        const px = xOfV(vArr[i]);
-        const py = yOf(ray[i]);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        const vx = vArr[i];
+        const ry = ray[i];
+        if (!Number.isFinite(vx) || !Number.isFinite(ry)) {
+          started = false;
+          continue;
+        }
+        const px = xOfV(vx);
+        const py = yOf(ry);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       }
       ctx.stroke();
     }
 
     // Translucent IQR band (p16 - p84)
-    const lowerCurve = isTau
-      ? s.p16_tau ?? s.p84_flux.map((f) => -Math.log(Math.max(1e-6, Math.min(1, f))))
-      : s.p16_flux;
-    const upperCurve = isTau
-      ? s.p84_tau ?? s.p16_flux.map((f) => -Math.log(Math.max(1e-6, Math.min(1, f))))
-      : s.p84_flux;
+    const lowerCurve = isTau ? p16TauArr ?? Array.from(p84FluxArr, toTauSafe) : p16FluxArr;
+    const upperCurve = isTau ? p84TauArr ?? Array.from(p16FluxArr, toTauSafe) : p84FluxArr;
 
     if (lowerCurve.length === vArr.length && upperCurve.length === vArr.length) {
       ctx.fillStyle = palette.iqrBand;
-      ctx.beginPath();
-      for (let i = 0; i < vArr.length; i += 1) {
-        const px = xOfV(vArr[i]);
-        const py = yOf(upperCurve[i]);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+      let startIdx = 0;
+      while (startIdx < vArr.length) {
+        while (
+          startIdx < vArr.length &&
+          (!Number.isFinite(vArr[startIdx]) ||
+            !Number.isFinite(lowerCurve[startIdx]) ||
+            !Number.isFinite(upperCurve[startIdx]))
+        ) {
+          startIdx += 1;
+        }
+        if (startIdx >= vArr.length) break;
+        let endIdx = startIdx;
+        while (
+          endIdx < vArr.length &&
+          Number.isFinite(vArr[endIdx]) &&
+          Number.isFinite(lowerCurve[endIdx]) &&
+          Number.isFinite(upperCurve[endIdx])
+        ) {
+          endIdx += 1;
+        }
+        if (endIdx - startIdx >= 2) {
+          ctx.beginPath();
+          for (let i = startIdx; i < endIdx; i += 1) {
+            const px = xOfV(vArr[i]);
+            const py = yOf(upperCurve[i]);
+            if (i === startIdx) ctx.moveTo(px, py);
+            else ctx.lineTo(px, py);
+          }
+          for (let i = endIdx - 1; i >= startIdx; i -= 1) {
+            ctx.lineTo(xOfV(vArr[i]), yOf(lowerCurve[i]));
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+        startIdx = endIdx + 1;
       }
-      for (let i = vArr.length - 1; i >= 0; i -= 1) {
-        ctx.lineTo(xOfV(vArr[i]), yOf(lowerCurve[i]));
-      }
-      ctx.closePath();
-      ctx.fill();
     }
 
     // Bold gold ensemble median curve
-    const medCurve = isTau ? s.median_tau : s.median_flux;
+    const medCurve = isTau ? medTauArr : medFluxArr;
     ctx.strokeStyle = palette.gold;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    for (let i = 0; i < vArr.length; i += 1) {
-      const px = xOfV(vArr[i]);
-      const py = yOf(medCurve[i]);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+    let medStarted = false;
+    for (let i = 0; i < vArr.length && i < medCurve.length; i += 1) {
+      const vx = vArr[i];
+      const my = medCurve[i];
+      if (!Number.isFinite(vx) || !Number.isFinite(my)) {
+        medStarted = false;
+        continue;
+      }
+      const px = xOfV(vx);
+      const py = yOf(my);
+      if (!medStarted) {
+        ctx.moveTo(px, py);
+        medStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     }
     ctx.stroke();
 
@@ -1878,7 +2143,7 @@ export class RoiBundlePanel {
 
     ctx.fillStyle = palette.text;
     ctx.font = `500 11px ${UI_SANS}`;
-    ctx.fillText(`Velocity v - v0 [km/s] (${s.ion_label})`, padL + plotW * 0.5, h - 14);
+    ctx.fillText(`Velocity v - v0 [km/s] (${s.ion_label ?? this.selectedIon.label})`, padL + plotW * 0.5, h - 14);
 
     // Y ticks
     ctx.fillStyle = palette.muted;
@@ -1895,14 +2160,19 @@ export class RoiBundlePanel {
     }
 
     // Hover crosshair + readout
-    if (this.hoverNormX !== null) {
+    if (this.hoverNormX !== null && Number.isFinite(this.hoverNormX)) {
       const hoverPx = this.hoverNormX * w;
       if (hoverPx >= padL && hoverPx <= padL + plotW) {
         const idx = Math.max(
           0,
           Math.min(vArr.length - 1, Math.round(((hoverPx - padL) / plotW) * (vArr.length - 1))),
         );
-        const px = xOfV(vArr[idx]);
+        const vx = vArr[idx];
+        if (!Number.isFinite(vx)) {
+          this.hoverReadoutEl.classList.remove('is-visible');
+          return;
+        }
+        const px = xOfV(vx);
         ctx.strokeStyle = palette.text;
         ctx.globalAlpha = 0.45;
         ctx.lineWidth = 1;
@@ -1912,10 +2182,10 @@ export class RoiBundlePanel {
         ctx.stroke();
         ctx.globalAlpha = 1;
 
-        const vTxt = `${vArr[idx] >= 0 ? '+' : ''}${Math.round(vArr[idx])} km/s`;
+        const vTxt = `${vx >= 0 ? '+' : ''}${Math.round(vx)} km/s`;
         const valTxt = isTau
-          ? `τ med ${s.median_tau[idx].toFixed(2)}`
-          : `F med ${s.median_flux[idx].toFixed(2)} [${s.p16_flux[idx].toFixed(2)}, ${s.p84_flux[idx].toFixed(2)}]`;
+          ? `τ med ${formatNum(medTauArr[idx], 2)}`
+          : `F med ${formatNum(medFluxArr[idx], 2)} [${formatNum(p16FluxArr[idx], 2)}, ${formatNum(p84FluxArr[idx], 2)}]`;
         this.hoverReadoutEl.textContent = `${vTxt}, ${valTxt}`;
         this.hoverReadoutEl.classList.add('is-visible');
       } else {

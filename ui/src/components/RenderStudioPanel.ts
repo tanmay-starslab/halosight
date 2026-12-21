@@ -566,16 +566,33 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
+function parseFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed === '') return null;
+    const num = Number(trimmed);
+    return Number.isFinite(num) ? num : null;
+  }
+  return null;
+}
+
+function clampOrFallback(raw: unknown, fallback: number, lo: number, hi: number): number {
+  const num = parseFiniteNumber(raw);
+  if (num === null) return clamp(fallback, lo, hi);
+  return Math.max(lo, Math.min(hi, num));
+}
+
 export function sanitizeLoadedState(raw: unknown): RenderStudioState {
   const base = createDefaultRenderStudioState();
   if (!raw || typeof raw !== 'object') return base;
   const obj = raw as Record<string, unknown>;
   if (obj.volume && typeof obj.volume === 'object') {
     const v = obj.volume as Record<string, unknown>;
-    base.volume.opacity = clamp(Number(v.opacity ?? base.volume.opacity), 0.05, 1.0);
-    base.volume.gamma = clamp(Number(v.gamma ?? base.volume.gamma), 0.3, 3.0);
-    base.volume.densityFloor = clamp(Number(v.densityFloor ?? base.volume.densityFloor), -6.0, 0.0);
-    base.volume.densityCeiling = clamp(Number(v.densityCeiling ?? base.volume.densityCeiling), -3.0, 3.0);
+    base.volume.opacity = clampOrFallback(v.opacity, base.volume.opacity, 0.05, 1.0);
+    base.volume.gamma = clampOrFallback(v.gamma, base.volume.gamma, 0.3, 3.0);
+    base.volume.densityFloor = clampOrFallback(v.densityFloor, base.volume.densityFloor, -6.0, 0.0);
+    base.volume.densityCeiling = clampOrFallback(v.densityCeiling, base.volume.densityCeiling, -3.0, 3.0);
     if (base.volume.densityFloor >= base.volume.densityCeiling) {
       base.volume.densityCeiling = Math.min(3.0, base.volume.densityFloor + 0.5);
     }
@@ -585,7 +602,7 @@ export function sanitizeLoadedState(raw: unknown): RenderStudioState {
     if (v.scaleMode === 'log' || v.scaleMode === 'linear') base.volume.scaleMode = v.scaleMode;
     if (v.quality === 'draft' || v.quality === 'balanced' || v.quality === 'ultra') base.volume.quality = v.quality;
     if (typeof v.isoEnabled === 'boolean') base.volume.isoEnabled = v.isoEnabled;
-    base.volume.isoThreshold = clamp(Number(v.isoThreshold ?? base.volume.isoThreshold), 0.05, 0.95);
+    base.volume.isoThreshold = clampOrFallback(v.isoThreshold, base.volume.isoThreshold, 0.05, 0.95);
     if (v.transferFunction2dPreset === null) {
       base.volume.transferFunction2dPreset = null;
     } else if (isTransferFunction2DPresetId(v.transferFunction2dPreset)) {
@@ -595,11 +612,11 @@ export function sanitizeLoadedState(raw: unknown): RenderStudioState {
   if (obj.stars && typeof obj.stars === 'object') {
     const s = obj.stars as Record<string, unknown>;
     if (typeof s.starsVisible === 'boolean') base.stars.starsVisible = s.starsVisible;
-    base.stars.pointSize = clamp(Number(s.pointSize ?? base.stars.pointSize), 0.5, 3.0);
-    base.stars.crispness = clamp(Number(s.crispness ?? base.stars.crispness), 0.2, 2.5);
-    base.stars.brightness = clamp(Number(s.brightness ?? base.stars.brightness), 0.2, 3.0);
-    base.stars.gasStarsBlend = clamp(Number(s.gasStarsBlend ?? base.stars.gasStarsBlend), 0.0, 1.0);
-    base.stars.dustStrength = clamp(Number(s.dustStrength ?? base.stars.dustStrength), 0.0, 2.0);
+    base.stars.pointSize = clampOrFallback(s.pointSize, base.stars.pointSize, 0.5, 3.0);
+    base.stars.crispness = clampOrFallback(s.crispness, base.stars.crispness, 0.2, 2.5);
+    base.stars.brightness = clampOrFallback(s.brightness, base.stars.brightness, 0.2, 3.0);
+    base.stars.gasStarsBlend = clampOrFallback(s.gasStarsBlend, base.stars.gasStarsBlend, 0.0, 1.0);
+    base.stars.dustStrength = clampOrFallback(s.dustStrength, base.stars.dustStrength, 0.0, 2.0);
     if (typeof s.dustVisible === 'boolean') base.stars.dustVisible = s.dustVisible;
     if (
       s.dustLaw === 'skirt' ||
@@ -614,9 +631,9 @@ export function sanitizeLoadedState(raw: unknown): RenderStudioState {
   if (obj.camera && typeof obj.camera === 'object') {
     const c = obj.camera as Record<string, unknown>;
     if (typeof c.autoOrbit === 'boolean') base.camera.autoOrbit = c.autoOrbit;
-    base.camera.orbitSpeed = clamp(Number(c.orbitSpeed ?? base.camera.orbitSpeed), 0, 45);
+    base.camera.orbitSpeed = clampOrFallback(c.orbitSpeed, base.camera.orbitSpeed, 0, 45);
     if (typeof c.orbitReverse === 'boolean') base.camera.orbitReverse = c.orbitReverse;
-    base.camera.fov = clamp(Number(c.fov ?? base.camera.fov), 15, 90);
+    base.camera.fov = clampOrFallback(c.fov, base.camera.fov, 15, 90);
     if (c.projection === 'persp' || c.projection === 'ortho') base.camera.projection = c.projection;
     if (typeof c.bookmark === 'string' && CAMERA_BOOKMARKS.some((b) => b.id === c.bookmark)) {
       base.camera.bookmark = c.bookmark as StudioCameraBookmark;
@@ -627,27 +644,27 @@ export function sanitizeLoadedState(raw: unknown): RenderStudioState {
   }
   if (obj.postfx && typeof obj.postfx === 'object') {
     const p = obj.postfx as Record<string, unknown>;
-    base.postfx.exposure = clamp(Number(p.exposure ?? base.postfx.exposure), 0.3, 2.5);
-    base.postfx.contrast = clamp(Number(p.contrast ?? base.postfx.contrast), 0.5, 2.0);
-    base.postfx.saturation = clamp(Number(p.saturation ?? base.postfx.saturation), 0.0, 2.0);
+    base.postfx.exposure = clampOrFallback(p.exposure, base.postfx.exposure, 0.3, 2.5);
+    base.postfx.contrast = clampOrFallback(p.contrast, base.postfx.contrast, 0.5, 2.0);
+    base.postfx.saturation = clampOrFallback(p.saturation, base.postfx.saturation, 0.0, 2.0);
     if (p.toneMapping === 'aces' || p.toneMapping === 'reinhard' || p.toneMapping === 'linear') {
       base.postfx.toneMapping = p.toneMapping;
     }
-    base.postfx.bloomStrength = clamp(Number(p.bloomStrength ?? base.postfx.bloomStrength), 0.0, 1.5);
-    base.postfx.bloomThreshold = clamp(Number(p.bloomThreshold ?? base.postfx.bloomThreshold), 0.2, 1.0);
-    base.postfx.vignette = clamp(Number(p.vignette ?? base.postfx.vignette), 0.0, 1.0);
+    base.postfx.bloomStrength = clampOrFallback(p.bloomStrength, base.postfx.bloomStrength, 0.0, 1.5);
+    base.postfx.bloomThreshold = clampOrFallback(p.bloomThreshold, base.postfx.bloomThreshold, 0.2, 1.0);
+    base.postfx.vignette = clampOrFallback(p.vignette, base.postfx.vignette, 0.0, 1.0);
     if (p.backdrop === 'deep-space' || p.backdrop === 'pure-black' || p.backdrop === 'paper-light') {
       base.postfx.backdrop = p.backdrop;
     }
   }
   if (obj.clip && typeof obj.clip === 'object') {
     const cl = obj.clip as Record<string, unknown>;
-    base.clip.xMin = clamp(Number(cl.xMin ?? -1), -1, 0.96);
-    base.clip.xMax = clamp(Number(cl.xMax ?? 1), Math.max(-0.96, base.clip.xMin + 0.04), 1);
-    base.clip.yMin = clamp(Number(cl.yMin ?? -1), -1, 0.96);
-    base.clip.yMax = clamp(Number(cl.yMax ?? 1), Math.max(-0.96, base.clip.yMin + 0.04), 1);
-    base.clip.zMin = clamp(Number(cl.zMin ?? -1), -1, 0.96);
-    base.clip.zMax = clamp(Number(cl.zMax ?? 1), Math.max(-0.96, base.clip.zMin + 0.04), 1);
+    base.clip.xMin = clampOrFallback(cl.xMin, -1, -1, 0.96);
+    base.clip.xMax = clampOrFallback(cl.xMax, 1, Math.max(-0.96, base.clip.xMin + 0.04), 1);
+    base.clip.yMin = clampOrFallback(cl.yMin, -1, -1, 0.96);
+    base.clip.yMax = clampOrFallback(cl.yMax, 1, Math.max(-0.96, base.clip.yMin + 0.04), 1);
+    base.clip.zMin = clampOrFallback(cl.zMin, -1, -1, 0.96);
+    base.clip.zMax = clampOrFallback(cl.zMax, 1, Math.max(-0.96, base.clip.zMin + 0.04), 1);
   }
   if (obj.overlays && typeof obj.overlays === 'object') {
     const ov = obj.overlays as Record<string, unknown>;
@@ -689,10 +706,11 @@ export function loadStarredPresets(storage?: Pick<Storage, 'getItem'> | null): S
       const id = typeof rec.id === 'string' && rec.id.trim() ? rec.id.trim() : '';
       const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 48) : '';
       if (!id || !name) continue;
+      const createdAt = parseFiniteNumber(rec.createdAt) ?? Date.now();
       out.push({
         id,
         name,
-        createdAt: Number.isFinite(Number(rec.createdAt)) ? Number(rec.createdAt) : Date.now(),
+        createdAt,
         state: sanitizeLoadedState(rec.state),
       });
       if (out.length >= MAX_STARRED_PRESETS) break;
@@ -1870,6 +1888,9 @@ export class RenderStudioPanel {
   }
 
   setHistogramBins(bins: ArrayLike<number>): void {
+    if (!bins || typeof bins.length !== 'number' || !Number.isFinite(bins.length) || bins.length <= 0) {
+      return;
+    }
     const arr: number[] = [];
     let maxVal = 0;
     for (let i = 0; i < bins.length; i++) {
@@ -1962,11 +1983,16 @@ export class RenderStudioPanel {
    * full-state emits re-send what the drawer already shows, then gate controls by the shared rule table.
    */
   applyView3dRules(msg: View3dRulesMessage): void {
-    const { rules, view } = msg;
+    if (!msg || typeof msg !== 'object') return;
+    const view = msg.view && typeof msg.view === 'object' ? msg.view : {};
     const { camera, stars, volume } = this.state;
     if (view.projection === 'persp' || view.projection === 'ortho') camera.projection = view.projection;
-    if (Number.isFinite(view.fov) && (view.fov as number) > 0) camera.fov = view.fov as number;
-    if (Number.isFinite(view.orbitSpeed)) camera.orbitSpeed = view.orbitSpeed as number;
+    if (Number.isFinite(view.fov) && (view.fov as number) > 0) {
+      camera.fov = clamp(view.fov as number, 15, 90);
+    }
+    if (Number.isFinite(view.orbitSpeed)) {
+      camera.orbitSpeed = clamp(view.orbitSpeed as number, 0, 45);
+    }
     if (typeof view.orbitOn === 'boolean') camera.autoOrbit = view.orbitOn;
     if (typeof view.starsOn === 'boolean') stars.starsVisible = view.starsOn;
     if (typeof view.dustOn === 'boolean') stars.dustVisible = view.dustOn;
@@ -1975,9 +2001,13 @@ export class RenderStudioPanel {
     }
     // The drawer's map may not be a Studio swatch (tng_dusk): keep its name so a volume emit re-sends the same map.
     if (view.cmap) volume.colormap = view.cmap as StudioColormapId;
-    if (Number.isFinite(view.opacity) && (view.opacity as number) > 0) volume.opacity = view.opacity as number;
+    if (Number.isFinite(view.opacity) && (view.opacity as number) > 0) {
+      volume.opacity = clamp(view.opacity as number, 0.05, 1.0);
+    }
     this.syncControlsFromState();
-    applyRuleTargets(this.panelEl, STUDIO_RULE_TARGETS, rules);
+    if (msg.rules && typeof msg.rules === 'object') {
+      applyRuleTargets(this.panelEl, STUDIO_RULE_TARGETS, msg.rules);
+    }
   }
 
   syncExternalState(patch: {
@@ -1987,6 +2017,7 @@ export class RenderStudioPanel {
     engineMode?: AstroRenderEngineMode;
     radiativeTransfer?: SplatRadiativeTransferMode;
   }): void {
+    if (!patch || typeof patch !== 'object') return;
     let changed = false;
     if (typeof patch.autoOrbit === 'boolean' && this.state.camera.autoOrbit !== patch.autoOrbit) {
       this.state.camera.autoOrbit = patch.autoOrbit;
@@ -2026,6 +2057,7 @@ export class RenderStudioPanel {
   }
 
   setSplatRenderMode(patch: Partial<SplatRenderModeConfig>): void {
+    if (!patch || typeof patch !== 'object') return;
     let changed = false;
     if (
       patch.engineMode === 'volume-raymarch' ||
@@ -2477,7 +2509,9 @@ export class RenderStudioPanel {
     out.setAttribute('data-rs-output', opts.id);
 
     input.addEventListener('input', () => {
+      if (this.disposed) return;
       const val = Number(input.value);
+      if (!Number.isFinite(val)) return;
       out.textContent = opts.format(val);
       if (this.activePresetId !== null) {
         this.activePresetId = null;
@@ -2616,12 +2650,14 @@ export class RenderStudioPanel {
 
     const snapVal = (v: number): number => Math.round(v * 10) / 10;
     const clientXToDensity = (clientX: number): number => {
+      if (!Number.isFinite(clientX)) return this.state.volume.densityFloor;
       const rect =
         typeof plot.getBoundingClientRect === 'function'
           ? plot.getBoundingClientRect()
           : { left: 0, width: 260 };
-      const width = rect.width > 0 ? rect.width : 260;
-      const frac = clamp((clientX - rect.left) / width, 0, 1);
+      const left = Number.isFinite(rect.left) ? rect.left : 0;
+      const width = Number.isFinite(rect.width) && rect.width > 0 ? rect.width : 260;
+      const frac = clamp((clientX - left) / width, 0, 1);
       return snapVal(
         RenderStudioPanel.TF_DOMAIN_MIN +
           frac * (RenderStudioPanel.TF_DOMAIN_MAX - RenderStudioPanel.TF_DOMAIN_MIN),
@@ -2629,6 +2665,7 @@ export class RenderStudioPanel {
     };
 
     const applyRangeBound = (which: 'min' | 'max', rawVal: number): void => {
+      if (this.disposed || !Number.isFinite(rawVal)) return;
       if (this.activePresetId !== null) {
         this.activePresetId = null;
         this.syncProPresetsDom();
@@ -2676,6 +2713,7 @@ export class RenderStudioPanel {
     };
 
     const beginDrag = (which: 'min' | 'max', ev: PointerEvent, targetEl: HTMLElement): void => {
+      if (this.disposed) return;
       if (typeof ev.button === 'number' && ev.button !== 0) return;
       ev.preventDefault();
       ev.stopPropagation();
@@ -2693,7 +2731,7 @@ export class RenderStudioPanel {
     };
 
     const moveDrag = (ev: PointerEvent): void => {
-      if (!activeDrag || typeof ev.clientX !== 'number') return;
+      if (this.disposed || !activeDrag || typeof ev.clientX !== 'number') return;
       ev.preventDefault();
       applyRangeBound(activeDrag, clientXToDensity(ev.clientX));
     };
@@ -3430,8 +3468,18 @@ export class RenderStudioPanel {
   }
 
   private async addCameraKey(): Promise<void> {
-    const res = this.host.requestViewer ? await this.host.requestViewer('cgs:camera-pose') : null;
-    const rawPose = res?.pose as { projection?: unknown } | undefined;
+    if (this.disposed) return;
+    let res: Record<string, unknown> | null = null;
+    try {
+      res = this.host.requestViewer ? await this.host.requestViewer('cgs:camera-pose') : null;
+    } catch {
+      if (!this.disposed) this.keyStatusEl.textContent = 'The 3D view is not ready';
+      return;
+    }
+    if (this.disposed) return;
+    const rawPose = res && typeof res.pose === 'object' && res.pose !== null
+      ? (res.pose as { projection?: unknown })
+      : undefined;
     if (rawPose && rawPose.projection === 'ortho') {
       this.keyStatusEl.textContent = 'Switch the 3D view to perspective before adding camera path keys';
       return;
@@ -3990,6 +4038,7 @@ export class RenderStudioPanel {
 
   /** c5: frame i of the path is rendered at t = i/fps by the 3D view and streamed to cgs-server (movie_api.rs). */
   private async renderMovie(btn: HTMLButtonElement, status: HTMLElement, w: number, h: number, fps: number): Promise<void> {
+    if (this.disposed) return;
     if (this.movieBusy) {
       this.movieCancel = true;
       this.movieAbort?.abort();
@@ -4005,6 +4054,12 @@ export class RenderStudioPanel {
       this.setExportStatus(status, 'Add two or more keys in Camera', 'error');
       return;
     }
+    const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+    const n = frameCount(keys, safeFps);
+    if (!Number.isFinite(n) || n < 1) {
+      this.setExportStatus(status, 'Invalid camera path duration', 'error');
+      return;
+    }
     this.movieBusy = true;
     this.movieCancel = false;
     const abort = new AbortController();
@@ -4015,10 +4070,9 @@ export class RenderStudioPanel {
     this.setExportActivity('movie', 'Rendering movie…');
     this.setExportSkeletonVisible(true, 'Initializing movie capture…');
     this.setExportStatus(status, 'Initializing movie capture…');
-    const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
-    const n = frameCount(keys, safeFps);
     const dropped = new Set<string>();
     const job = `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const safeJob = encodeURIComponent(job);
     let jobUploaded = false;
     let apiBase = '';
     const errorOf = async (res: Response) => {
@@ -4028,29 +4082,31 @@ export class RenderStudioPanel {
     const cleanupServerJob = async () => {
       if (!jobUploaded) return;
       jobUploaded = false;
-      await fetch(`${apiBase}/api/movie/job?job=${job}`, { method: 'DELETE' }).catch(() => {});
+      await fetch(`${apiBase}/api/movie/job?job=${safeJob}`, { method: 'DELETE' }).catch(() => {});
     };
     try {
       const [{ API_BASE }, { triggerBlobDownload }] = await Promise.all([
         import('../api/coreClient'),
         import('../lib/exportUtils'),
       ]);
+      if (this.movieCancel || this.disposed) throw new Error('cancelled');
       apiBase = API_BASE;
       for (let i = 0; i < n; i++) {
-        if (this.movieCancel) throw new Error('cancelled');
+        if (this.movieCancel || this.disposed) throw new Error('cancelled');
         const r = await viewer('cgs:movie-frame', { pose: poseAtFrame(keys, safeFps, i), width: w, height: h }, 120000);
-        if (this.movieCancel) throw new Error('cancelled');
+        if (this.movieCancel || this.disposed) throw new Error('cancelled');
         if (!r) throw new Error('the 3D view did not answer');
         if (typeof r.error === 'string') throw new Error(r.error);
         if (!(r.png instanceof ArrayBuffer)) throw new Error('no frame data');
         if (Array.isArray(r.dropped)) for (const L of r.dropped) dropped.add(String(L));
         jobUploaded = true;
-        const res = await fetch(`${API_BASE}/api/movie/frame?job=${job}&index=${i}`, {
+        const res = await fetch(`${API_BASE}/api/movie/frame?job=${safeJob}&index=${i}`, {
           method: 'POST',
           headers: { 'Content-Type': 'image/png' },
           signal: abort.signal,
           body: r.png,
         });
+        if (this.movieCancel || this.disposed) throw new Error('cancelled');
         if (!res.ok) throw new Error(await errorOf(res));
         if (i === 0) {
           this.setExportSkeletonVisible(false);
@@ -4059,7 +4115,7 @@ export class RenderStudioPanel {
         this.setExportActivity('movie', frameLabel);
         this.setExportStatus(status, frameLabel);
       }
-      if (this.movieCancel) throw new Error('cancelled');
+      if (this.movieCancel || this.disposed) throw new Error('cancelled');
       this.setExportSkeletonVisible(false);
       this.setExportActivity('movie', 'Encoding movie…');
       this.setExportStatus(status, 'Encoding');
@@ -4069,38 +4125,47 @@ export class RenderStudioPanel {
         signal: abort.signal,
         body: JSON.stringify({ job, fps: safeFps }),
       });
+      if (this.movieCancel || this.disposed) throw new Error('cancelled');
       if (!fin.ok) throw new Error(await errorOf(fin));
       const out = (await fin.json()) as { dir: string; frames: number; ffmpeg: boolean; mp4: boolean; error?: string | null };
+      if (!out || typeof out !== 'object' || !Number.isFinite(out.frames)) {
+        throw new Error('invalid server response');
+      }
       if (out.frames !== n) throw new Error(`the server holds ${out.frames} of ${n} frames`);
       const budget = dropped.size ? `; GPU budget skipped ${[...dropped].join(', ')}` : '';
       if (out.mp4) {
-        const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${job}`, { signal: abort.signal });
+        const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${safeJob}`, { signal: abort.signal });
+        if (this.movieCancel || this.disposed) throw new Error('cancelled');
         if (!mp4.ok) throw new Error(await errorOf(mp4));
         triggerBlobDownload(await mp4.blob(), `halosight-${job}.mp4`, 5000);
         await cleanupServerJob();
-        this.setExportStatus(status, `Saved MP4, ${out.frames} frames${budget}`, 'ok');
+        if (!this.disposed) this.setExportStatus(status, `Saved MP4, ${out.frames} frames${budget}`, 'ok');
       } else if (!out.ffmpeg) {
-        this.setExportStatus(status, `${out.frames} PNG frames in ${out.dir} (no ffmpeg for MP4)${budget}`, 'ok');
+        if (!this.disposed) this.setExportStatus(status, `${out.frames} PNG frames in ${out.dir} (no ffmpeg for MP4)${budget}`, 'ok');
       } else {
-        this.setExportStatus(status, `${out.frames} PNG frames in ${out.dir}; ffmpeg failed: ${out.error ?? 'unknown'}${budget}`, 'error');
+        if (!this.disposed) this.setExportStatus(status, `${out.frames} PNG frames in ${out.dir}; ffmpeg failed: ${out.error ?? 'unknown'}${budget}`, 'error');
       }
     } catch (err) {
       await cleanupServerJob();
-      const msg = this.movieCancel && err instanceof Error && err.name === 'AbortError'
-        ? 'cancelled'
-        : (err instanceof Error ? err.message : String(err));
-      this.setExportStatus(status, `Movie stopped: ${msg}`, 'error');
+      if (!this.disposed) {
+        const msg = this.movieCancel && err instanceof Error && err.name === 'AbortError'
+          ? 'cancelled'
+          : (err instanceof Error ? err.message : String(err));
+        this.setExportStatus(status, `Movie stopped: ${msg}`, 'error');
+      }
     } finally {
       if (this.movieAbort === abort) {
         this.movieAbort = null;
       }
       await viewer('cgs:movie-end', {}, 5000).catch(() => {});
       this.movieBusy = false;
-      btn.textContent = 'Render Movie';
-      if (btn.dataset) btn.dataset.cursor = 'pointer';
-      btn.removeAttribute?.('aria-busy');
-      this.setExportSkeletonVisible(false);
-      this.setExportActivity('movie', null);
+      if (!this.disposed) {
+        btn.textContent = 'Render Movie';
+        if (btn.dataset) btn.dataset.cursor = 'pointer';
+        btn.removeAttribute?.('aria-busy');
+        this.setExportSkeletonVisible(false);
+        this.setExportActivity('movie', null);
+      }
     }
   }
 
@@ -4266,8 +4331,11 @@ export class RenderStudioPanel {
     }
     if (this.tf2dMetaEl) {
       if (this.activeTf2dConfig && this.activeTf2dLut) {
-        const grad = this.activeTf2dConfig.shading.gradientEmphasis.toFixed(2);
-        const dims = `${this.activeTf2dLut.valueBins}x${this.activeTf2dLut.gradientBins}`;
+        const rawGrad = this.activeTf2dConfig.shading?.gradientEmphasis;
+        const grad = Number.isFinite(rawGrad) ? rawGrad.toFixed(2) : '0.00';
+        const vBins = Number.isFinite(this.activeTf2dLut.valueBins) ? this.activeTf2dLut.valueBins : 0;
+        const gBins = Number.isFinite(this.activeTf2dLut.gradientBins) ? this.activeTf2dLut.gradientBins : 0;
+        const dims = `${vBins}x${gBins}`;
         this.tf2dMetaEl.innerHTML = `<span>Grad ${grad}x</span><span>LUT ${dims}</span>`;
       } else {
         this.tf2dMetaEl.innerHTML = '<span>Mode 1D curve</span><span>2D LUT off</span>';
