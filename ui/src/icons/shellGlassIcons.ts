@@ -816,10 +816,14 @@ export function renderShellGlassIcon(
   size = 16,
   extraClass = '',
 ): string {
+  if (!Object.prototype.hasOwnProperty.call(SHELL_GLASS_ICONS, name)) return '';
   const safeSize = Number.isFinite(size) && size > 0 ? Math.round(size) : 16;
-  const trimmedExtra = extraClass.trim();
-  const cls = trimmedExtra
-    ? `hs-glass-icon hs-glass-icon--${name} ${trimmedExtra}`
+  const safeExtra = extraClass
+    .replace(/[^A-Za-z0-9_\-\s]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const cls = safeExtra
+    ? `hs-glass-icon hs-glass-icon--${name} ${safeExtra}`
     : `hs-glass-icon hs-glass-icon--${name}`;
   const suffix = `-i${++renderInstanceSeq}`;
   const body = SHELL_GLASS_ICONS[name]
