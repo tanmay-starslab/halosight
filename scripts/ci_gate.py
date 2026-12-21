@@ -31,10 +31,16 @@ JOB_FLAGS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant {token!r}")
+
+
 def evaluate(needs: dict) -> list[str]:
     """Return gate failures for the `needs` context of ci-gate (empty list = pass)."""
     if not isinstance(needs, dict):
         return ["needs: expected a JSON object"]
+    if any(not isinstance(k, str) for k in needs):
+        return ["needs: all job keys must be strings"]
     changes = needs.get("changes")
     if not isinstance(changes, dict):
         return ["changes: missing or invalid job entry"]
@@ -70,8 +76,8 @@ def main() -> int:
         print("FAIL: CI gate failed:\n  NEEDS_JSON is missing or empty", file=sys.stderr)
         return 1
     try:
-        needs = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        needs = json.loads(raw, parse_constant=_reject_nonfinite_json_constant)
+    except (json.JSONDecodeError, ValueError, RecursionError) as exc:
         print(f"FAIL: CI gate failed:\n  invalid NEEDS_JSON: {exc}", file=sys.stderr)
         return 1
     if not isinstance(needs, dict):
