@@ -1218,7 +1218,10 @@ pub async fn backends_mode_handler(
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
                         "ok": false,
-                        "error": format!("Unknown backend/toolkit id: '{raw_id}'")
+                        "error": format!(
+                            "Unknown backend/toolkit id: '{}'",
+                            crate::api_helpers::truncate_error_value(&raw_id, 64)
+                        )
                     })),
                 )
                     .into_response();
@@ -1228,7 +1231,10 @@ pub async fn backends_mode_handler(
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
                         "ok": false,
-                        "error": format!("Invalid mode '{raw_mode}'; expected 'auto', 'upstream', or 'preview'")
+                        "error": format!(
+                            "Invalid mode '{}'; expected 'auto', 'upstream', or 'preview'",
+                            crate::api_helpers::truncate_error_value(&raw_mode, 64)
+                        )
                     })),
                 )
                     .into_response();
@@ -1244,7 +1250,10 @@ pub async fn backends_mode_handler(
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("Unknown backend/toolkit id: '{raw_id}'")
+                    "error": format!(
+                        "Unknown backend/toolkit id: '{}'",
+                        crate::api_helpers::truncate_error_value(&raw_id, 64)
+                    )
                 })),
             )
                 .into_response();
@@ -1264,7 +1273,10 @@ pub async fn backends_mode_handler(
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("Invalid mode '{raw_mode}'; expected 'auto', 'upstream', or 'preview'")
+                    "error": format!(
+                        "Invalid mode '{}'; expected 'auto', 'upstream', or 'preview'",
+                        crate::api_helpers::truncate_error_value(raw_mode, 64)
+                    )
                 })),
             )
                 .into_response();

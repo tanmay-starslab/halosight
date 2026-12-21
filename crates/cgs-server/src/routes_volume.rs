@@ -400,7 +400,10 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unknown volume field '{}'. Supported: nH, T, Z, vx, vy, vz, Pth, K, EM, tcool, Mach, SB_<line_id> (e.g. SB_Ha_6563, SB_OVII_21.6, SB_FeXXV_1.85)", req.field)
+                "error": format!(
+                    "Unknown volume field '{}'. Supported: nH, T, Z, vx, vy, vz, Pth, K, EM, tcool, Mach, SB_<line_id> (e.g. SB_Ha_6563, SB_OVII_21.6, SB_FeXXV_1.85)",
+                    crate::api_helpers::truncate_error_value(&req.field, 64)
+                )
             })),
         )
             .into_response();
@@ -941,7 +944,12 @@ pub(crate) async fn volume_compare_handler(
     let Some(field_a) = VolumeField::from_name(&req.field_a) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("Unknown field_a '{}'", req.field_a) })),
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unknown field_a '{}'",
+                    crate::api_helpers::truncate_error_value(&req.field_a, 64)
+                )
+            })),
         )
             .into_response();
     };
@@ -949,7 +957,12 @@ pub(crate) async fn volume_compare_handler(
     let Some(field_b) = VolumeField::from_name(field_b_raw) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("Unknown field_b '{field_b_raw}'") })),
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unknown field_b '{}'",
+                    crate::api_helpers::truncate_error_value(field_b_raw, 64)
+                )
+            })),
         )
             .into_response();
     };
@@ -1298,7 +1311,10 @@ async fn execute_multilevel_volume_request(
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": format!("Unknown multilevel volume field '{}'. Supported: nH, T, Z, Pth, K, EM, tcool, Mach, HI..FeXVII, SB_<line_id>, stars_gri", req.field)
+                "error": format!(
+                    "Unknown multilevel volume field '{}'. Supported: nH, T, Z, Pth, K, EM, tcool, Mach, HI..FeXVII, SB_<line_id>, stars_gri",
+                    crate::api_helpers::truncate_error_value(&req.field, 64)
+                )
             })),
         )
             .into_response();
@@ -1779,7 +1795,7 @@ pub(crate) async fn local_viz_superres_handler(
             Json(serde_json::json!({
                 "error": format!(
                     "Unknown Voronoi field '{}'. Supported: nH, T, Z, slice_nH, slice_T, Bmag, PlasmaBeta, ComptonY, Ksz, H2, SFR",
-                    req.field
+                    crate::api_helpers::truncate_error_value(&req.field, 64)
                 )
             })),
         )
@@ -2331,7 +2347,7 @@ pub(crate) async fn local_viz_clipmap_handler(
             Json(serde_json::json!({
                 "error": format!(
                     "Unknown clipmap field '{}'. Supported: nH, T, Z, vx, vy, vz, Pth, K, EM, tcool, Mach, HI..FeXVII, SB_<line_id>",
-                    req.field
+                    crate::api_helpers::truncate_error_value(&req.field, 64)
                 )
             })),
         )

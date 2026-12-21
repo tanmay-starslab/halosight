@@ -1567,7 +1567,12 @@ pub async fn gas_cube_handler(
         _ => {
             return (
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": format!("Unknown gas level '{level}'") })),
+                Json(serde_json::json!({
+                    "error": format!(
+                        "Unknown gas level '{}'",
+                        crate::api_helpers::truncate_error_value(&level, 64)
+                    )
+                })),
             )
                 .into_response();
         }
@@ -1582,7 +1587,12 @@ pub async fn gas_cube_handler(
     let Some(field) = VolumeField::from_name(field_name) else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": format!("Unknown gas field '{field_name}'") })),
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unknown gas field '{}'",
+                    crate::api_helpers::truncate_error_value(field_name, 64)
+                )
+            })),
         )
             .into_response();
     };
@@ -1664,7 +1674,12 @@ pub async fn stars_cube_handler(
         _ => {
             return (
                 StatusCode::NOT_FOUND,
-                Json(serde_json::json!({ "error": format!("Unknown star level '{level}'") })),
+                Json(serde_json::json!({
+                    "error": format!(
+                        "Unknown star level '{}'",
+                        crate::api_helpers::truncate_error_value(&level, 64)
+                    )
+                })),
             )
                 .into_response();
         }
@@ -1673,7 +1688,12 @@ pub async fn stars_cube_handler(
     if !file.starts_with("gri") {
         return (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("Unknown star cube '{file}'") })),
+            Json(serde_json::json!({
+                "error": format!(
+                    "Unknown star cube '{}'",
+                    crate::api_helpers::truncate_error_value(&file, 64)
+                )
+            })),
         )
             .into_response();
     }
