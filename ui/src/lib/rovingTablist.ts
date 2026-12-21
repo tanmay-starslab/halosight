@@ -64,29 +64,69 @@ export function isRovingTabAvailable(tab: TabElementLike | null | undefined): bo
     const hiddenAttr = tab.getAttribute('hidden');
     if (hiddenAttr !== null && hiddenAttr !== undefined) return false;
   }
-  if (typeof tab.hasAttribute === 'function' && tab.hasAttribute('hidden')) {
-    return false;
+  if (typeof tab.hasAttribute === 'function') {
+    if (tab.hasAttribute('hidden') || tab.hasAttribute('disabled') || tab.hasAttribute('inert')) {
+      return false;
+    }
   }
   if (typeof tab.classList?.contains === 'function' && tab.classList.contains('hidden')) {
     return false;
   }
   if (typeof Element !== 'undefined' && tab instanceof Element) {
-    if (tab.closest('[hidden], [aria-hidden="true"]')) return false;
+    if (tab.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    let elVisibility = '';
+    if (
+      tab.isConnected &&
+      typeof window !== 'undefined' &&
+      typeof window.getComputedStyle === 'function'
+    ) {
+      try {
+        const selfCs = window.getComputedStyle(tab);
+        if (
+          selfCs.display === 'none' ||
+          selfCs.visibility === 'hidden' ||
+          selfCs.visibility === 'collapse'
+        ) {
+          return false;
+        }
+        elVisibility = selfCs.visibility;
+      } catch {
+        // ignore getComputedStyle errors in partial DOM shims
+      }
+    }
     let cur: Element | null = tab;
     while (cur) {
-      const htmlEl = cur as HTMLElement;
-      if (htmlEl.hidden) return false;
-      if (htmlEl.style?.display === 'none' || htmlEl.style?.visibility === 'hidden') {
+      const htmlEl = cur as HTMLElement & { inert?: boolean };
+      if (htmlEl.hidden || htmlEl.inert) return false;
+      if (htmlEl.style?.display === 'none') return false;
+      if (
+        cur === tab &&
+        (htmlEl.style?.visibility === 'hidden' || htmlEl.style?.visibility === 'collapse')
+      ) {
         return false;
       }
       if (
+        cur !== tab &&
+        (htmlEl.style?.visibility === 'hidden' || htmlEl.style?.visibility === 'collapse') &&
+        elVisibility !== 'visible'
+      ) {
+        return false;
+      }
+      if (
+        cur !== tab &&
         cur.isConnected &&
         typeof window !== 'undefined' &&
         typeof window.getComputedStyle === 'function'
       ) {
         try {
           const cs = window.getComputedStyle(cur);
-          if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+          if (cs.display === 'none') return false;
+          if (
+            (cs.visibility === 'hidden' || cs.visibility === 'collapse') &&
+            elVisibility !== 'visible'
+          ) {
+            return false;
+          }
         } catch {
           // ignore getComputedStyle errors in partial DOM shims
         }
@@ -162,6 +202,12 @@ export function handleRovingTablistKeydown<T extends TabElementLike>(
   return tabs.indexOf(target);
 }
 
+function getOwnedTabs(tablistEl: HTMLElement, tabSelector: string): HTMLButtonElement[] {
+  return Array.from(tablistEl.querySelectorAll<HTMLButtonElement>(tabSelector)).filter(
+    (tab) => typeof tab.closest !== 'function' || tab.closest('[role="tablist"]') === tablistEl,
+  );
+}
+
 /**
  * Bind WAI-ARIA roving tabindex keyboard navigation to a tablist element.
  */
@@ -175,7 +221,10 @@ export function bindRovingTablist(
   const onKeyDown = (ev: KeyboardEvent) => {
     const target = ev.target instanceof Element ? ev.target.closest<HTMLButtonElement>(tabSelector) : null;
     if (!target || !tablistEl.contains(target)) return;
-    const tabs = Array.from(tablistEl.querySelectorAll<HTMLButtonElement>(tabSelector));
+    if (typeof target.closest === 'function' && target.closest('[role="tablist"]') !== tablistEl) {
+      return;
+    }
+    const tabs = getOwnedTabs(tablistEl, tabSelector);
     handleRovingTablistKeydown(tabs, target, ev, orientation);
   };
   tablistEl.addEventListener?.('keydown', onKeyDown);
@@ -200,7 +249,7 @@ export function installDelegatedRovingTablist(
     if (!target) return;
     const tablist = target.closest<HTMLElement>('[role="tablist"]');
     if (!tablist) return;
-    const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const tabs = getOwnedTabs(tablist, '[role="tab"]');
     const orientation =
       tablist.getAttribute('aria-orientation') === 'vertical' ? 'vertical' : 'horizontal';
     handleRovingTablistKeydown(tabs, target, kev, orientation);
@@ -211,16 +260,18 @@ export function installDelegatedRovingTablist(
     if (!target) return;
     const tablist = target.closest<HTMLElement>('[role="tablist"]');
     if (!tablist) return;
-    const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const tabs = getOwnedTabs(tablist, '[role="tab"]');
     if (tabs.length <= 1) return;
     const availableIndices: number[] = [];
     for (let i = 0; i < tabs.length; i++) {
       if (isRovingTabAvailable(tabs[i])) availableIndices.push(i);
     }
-    const anyNegative = tabs.some((t) => t.getAttribute('tabindex') === '-1');
-    const hasValidZero = availableIndices.some((i) => tabs[i].getAttribute('tabindex') === '0');
+    const isTabStopZero = (t: HTMLButtonElement): boolean =>
+      t.getAttribute('tabindex') === '0' || (!t.hasAttribute('tabindex') && t.tabIndex === 0);
+    const zeroCount = tabs.filter(isTabStopZero).length;
+    const expectedZeroCount = availableIndices.length > 0 ? 1 : 0;
     const hasInvalidZero = tabs.some(
-      (t, i) => t.getAttribute('tabindex') === '0' && !availableIndices.includes(i),
+      (t, i) => isTabStopZero(t) && !availableIndices.includes(i),
     );
     const activeIdx = availableIndices.find(
       (i) =>
@@ -230,7 +281,7 @@ export function installDelegatedRovingTablist(
     );
     const selectedMismatch =
       activeIdx !== undefined && tabs[activeIdx].getAttribute('tabindex') !== '0';
-    if (!anyNegative || !hasValidZero || hasInvalidZero || selectedMismatch) {
+    if (zeroCount !== expectedZeroCount || hasInvalidZero || selectedMismatch) {
       const selectedIdx = activeIdx ?? availableIndices[0] ?? -1;
       for (let i = 0; i < tabs.length; i++) {
         const isFocusTarget = i === selectedIdx;
