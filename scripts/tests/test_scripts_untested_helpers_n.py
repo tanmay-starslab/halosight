@@ -30,12 +30,18 @@ from unittest import mock
 import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
 
-import cgs_live_client as live_client  # noqa: E402
-import verify_api_route_parity as route_parity  # noqa: E402
-import verify_http_transport_contracts as transport  # noqa: E402
+
+def _import_script(name: str) -> Any:
+    scripts_dir = str(SCRIPTS_DIR)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    return importlib.import_module(name)
+
+
+live_client = _import_script("cgs_live_client")
+route_parity = _import_script("verify_api_route_parity")
+transport = _import_script("verify_http_transport_contracts")
 
 
 def _load_raycast_module() -> Any:
@@ -104,7 +110,7 @@ def test_cgs_live_client_standalone_fallback_parity() -> None:
     assert mod._is_retryable_request(123) is False  # type: ignore[arg-type]
     assert mod._is_retryable_request("POST", {"Idempotency-Key": 42}) is False
     with pytest.raises(ValueError):
-        mod._resolve_ssl_context(None, "/tmp/a\x00b.pem")
+        mod._resolve_ssl_context(None, str(Path("missing_ca_dir") / "a\x00b.pem"))
 
     client = mod.CgsClient("http://127.0.0.1:8790")
     assert client.base_url == "http://127.0.0.1:8790"
@@ -485,10 +491,10 @@ def test_raycast_post_against_loopback_server_edge_cases() -> None:
     mode = {"kind": "ok"}
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        def log_message(self, *args: object) -> None:
             return
 
-        def do_POST(self) -> None:  # noqa: N802
+        def do_POST(self) -> None:
             length = int(self.headers.get("Content-Length", "0") or "0")
             _ = self.rfile.read(length)
             k = mode["kind"]
