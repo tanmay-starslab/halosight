@@ -393,9 +393,66 @@ function isAbortError(err: unknown): boolean {
 
 function formatSafeError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  let sanitized = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    sanitized += code <= 0x1f || code === 0x7f ? ' ' : raw[i];
+  }
+  const cleaned = sanitized.replace(/\s+/g, ' ').trim();
   if (!cleaned) return 'Unknown error';
   return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+}
+
+function drawScalingBand(
+  ctx: CanvasRenderingContext2D,
+  track: ScalingTrackPoint[],
+  mapX: (x: number) => number,
+  mapY: (y: number) => number,
+  fill: string,
+): void {
+  const pts = track.filter(
+    (p) => Number.isFinite(p.x) && Number.isFinite(p.y_lo) && Number.isFinite(p.y_hi),
+  );
+  if (pts.length < 2) return;
+  ctx.fillStyle = fill;
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const px = mapX(p.x);
+    const py = mapY(p.y_hi);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  for (let i = pts.length - 1; i >= 0; i--) {
+    ctx.lineTo(mapX(pts[i].x), mapY(pts[i].y_lo));
+  }
+  ctx.closePath();
+  ctx.fill();
+}
+
+function strokeScalingTrack(
+  ctx: CanvasRenderingContext2D,
+  track: ScalingTrackPoint[],
+  mapX: (x: number) => number,
+  mapY: (y: number) => number,
+  color: string,
+  lineWidth = 1.9,
+  dash: number[] = [],
+): void {
+  const pts = track.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (pts.length < 2) return;
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lineWidth;
+  ctx.setLineDash(dash);
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const px = mapX(p.x);
+    const py = mapY(p.y);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+  ctx.restore();
 }
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -691,6 +748,7 @@ export class AgnSmbhModal {
     this.exportAbortCtrl?.abort();
     this.exportAbortCtrl = null;
     this.reqSeq += 1;
+    this.kpiStripEl?.setAttribute('aria-busy', 'false');
   }
 
   private render(): void {
@@ -2621,30 +2679,14 @@ export class AgnSmbhModal {
     ctx.clip();
 
     // KH13 +/- 0.29 dex band
-    ctx.fillStyle = th.isLight ? 'rgba(29, 78, 216, 0.11)' : 'rgba(96, 165, 250, 0.14)';
-    ctx.beginPath();
-    sc.kh13_m_sigma_track.forEach((p, i) => {
-      const px = xOfSig(p.x);
-      const py = yOfM(p.y_hi);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    for (let i = sc.kh13_m_sigma_track.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOfSig(sc.kh13_m_sigma_track[i].x), yOfM(sc.kh13_m_sigma_track[i].y_lo));
-    }
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.strokeStyle = th.blue;
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    sc.kh13_m_sigma_track.forEach((p, i) => {
-      const px = xOfSig(p.x);
-      const py = yOfM(p.y);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.stroke();
+    drawScalingBand(
+      ctx,
+      sc.kh13_m_sigma_track,
+      xOfSig,
+      yOfM,
+      th.isLight ? 'rgba(29, 78, 216, 0.11)' : 'rgba(96, 165, 250, 0.14)',
+    );
+    strokeScalingTrack(ctx, sc.kh13_m_sigma_track, xOfSig, yOfM, th.blue, 2.0);
 
     // Benchmark objects
     const labelWhitelist = new Set([
@@ -2784,54 +2826,27 @@ export class AgnSmbhModal {
     ctx.clip();
 
     // JWST High-z Overmassive band (coral)
-    ctx.fillStyle = th.isLight ? 'rgba(190, 18, 60, 0.10)' : 'rgba(251, 113, 133, 0.14)';
-    ctx.beginPath();
-    sc.jwst_highz_m_mstar_track.forEach((p, i) => {
-      const px = xOfMs(p.x);
-      const py = yOfMb(p.y_hi);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    for (let i = sc.jwst_highz_m_mstar_track.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOfMs(sc.jwst_highz_m_mstar_track[i].x), yOfMb(sc.jwst_highz_m_mstar_track[i].y_lo));
-    }
-    ctx.closePath();
-    ctx.fill();
+    drawScalingBand(
+      ctx,
+      sc.jwst_highz_m_mstar_track,
+      xOfMs,
+      yOfMb,
+      th.isLight ? 'rgba(190, 18, 60, 0.10)' : 'rgba(251, 113, 133, 0.14)',
+    );
 
     // Reines & Volonteri (2015) local AGN band (emerald)
-    ctx.fillStyle = th.isLight ? 'rgba(4, 120, 87, 0.10)' : 'rgba(52, 211, 153, 0.13)';
-    ctx.beginPath();
-    sc.reines15_m_mstar_track.forEach((p, i) => {
-      const px = xOfMs(p.x);
-      const py = yOfMb(p.y_hi);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    for (let i = sc.reines15_m_mstar_track.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOfMs(sc.reines15_m_mstar_track[i].x), yOfMb(sc.reines15_m_mstar_track[i].y_lo));
-    }
-    ctx.closePath();
-    ctx.fill();
+    drawScalingBand(
+      ctx,
+      sc.reines15_m_mstar_track,
+      xOfMs,
+      yOfMb,
+      th.isLight ? 'rgba(4, 120, 87, 0.10)' : 'rgba(52, 211, 153, 0.13)',
+    );
 
     // Lines: JWST Pacucci+23, KH13 Bulges, Reines+15 Local
-    const strokeTrack = (track: ScalingTrackPoint[], col: string, dash: number[] = []) => {
-      ctx.save();
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.9;
-      ctx.setLineDash(dash);
-      ctx.beginPath();
-      track.forEach((p, i) => {
-        const px = xOfMs(p.x);
-        const py = yOfMb(p.y);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      ctx.stroke();
-      ctx.restore();
-    };
-    strokeTrack(sc.jwst_highz_m_mstar_track, th.coral, [5, 3]);
-    strokeTrack(sc.kh13_m_bulge_track, th.blue, []);
-    strokeTrack(sc.reines15_m_mstar_track, th.emerald, [3, 3]);
+    strokeScalingTrack(ctx, sc.jwst_highz_m_mstar_track, xOfMs, yOfMb, th.coral, 1.9, [5, 3]);
+    strokeScalingTrack(ctx, sc.kh13_m_bulge_track, xOfMs, yOfMb, th.blue, 1.9, []);
+    strokeScalingTrack(ctx, sc.reines15_m_mstar_track, xOfMs, yOfMb, th.emerald, 1.9, [3, 3]);
 
     // Objects
     const labeled = new Set([

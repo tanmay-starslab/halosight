@@ -247,18 +247,22 @@ function makeAgnScalingPayload(overrides?: Record<string, unknown>) {
     quenching_status: 'Quenched',
     kh13_m_sigma_track: [
       { x: 60, y: 6.2, y_lo: 5.9, y_hi: 6.5 },
+      { x: Number.NaN, y: 7.5, y_lo: 7.2, y_hi: 7.8 },
       { x: 300, y: 9.2, y_lo: 8.9, y_hi: 9.5 },
     ],
     reines15_m_mstar_track: [
       { x: 9, y: 6.5, y_lo: 6.0, y_hi: 7.0 },
+      { x: 10.2, y: Number.POSITIVE_INFINITY, y_lo: 7.0, y_hi: 8.0 },
       { x: 11.5, y: 8.8, y_lo: 8.3, y_hi: 9.3 },
     ],
     kh13_m_bulge_track: [
       { x: 9, y: 6.8, y_lo: 6.5, y_hi: 7.1 },
+      { x: 10.2, y: Number.NaN, y_lo: 7.8, y_hi: 8.4 },
       { x: 11.5, y: 9.5, y_lo: 9.2, y_hi: 9.8 },
     ],
     jwst_highz_m_mstar_track: [
       { x: 8.5, y: 7.0, y_lo: 6.5, y_hi: 7.5 },
+      { x: 9.5, y: 8.0, y_lo: Number.NaN, y_hi: 8.5 },
       { x: 10.5, y: 9.0, y_lo: 8.5, y_hi: 9.5 },
     ],
     feedback_track: [
@@ -667,12 +671,31 @@ describe('AgnSmbhModal hardening (lifecycle, clamping, races, a11y, XSS-safe ren
 
         mode = 'error';
         globalThis.fetch = (async () => {
-          throw new Error(`boom <img src=x onerror=alert(1)> ${'x'.repeat(250)}`);
+          throw new Error(`boom\u0000\n\t\u007f <img src=x onerror=alert(1)> ${'x'.repeat(250)}`);
         }) as typeof fetch;
         await (modal as unknown as { fetchAll: () => Promise<void> }).fetchAll();
         assert.ok(status?.textContent?.startsWith('Error: boom '));
+        assert.ok(
+          ![...(status?.textContent ?? '')].some((ch) => {
+            const c = ch.charCodeAt(0);
+            return c <= 0x1f || c === 0x7f;
+          }),
+          'control characters must be sanitized',
+        );
         assert.ok(!status?.querySelector('img'), 'error status must render safely as textContent');
         assert.ok((status?.textContent?.length ?? 0) <= 170, 'long errors must be truncated');
+
+        // Closing mid-request clears aria-busy so closed modal never stays busy
+        const pendingSed = deferred<Response>();
+        globalThis.fetch = (async (input: unknown) => {
+          if (String(input).includes('/api/agn/sed')) return pendingSed.promise;
+          return makeJsonResponse(makeAgnBenchmarks());
+        }) as typeof fetch;
+        (modal as unknown as { sedData: unknown }).sedData = null;
+        void (modal as unknown as { fetchAll: () => Promise<void> }).fetchAll();
+        assert.equal(kpi?.getAttribute('aria-busy'), 'true');
+        modal.close({ silent: true });
+        assert.equal(kpi?.getAttribute('aria-busy'), 'false');
       } finally {
         modal.destroy();
         globalThis.fetch = prevFetch;
@@ -871,6 +894,26 @@ describe('ChemEvoModal hardening (lifecycle, benchmark abort, clamping, races, a
         globalThis.fetch = (async () => makeJsonResponse({ oops: true })) as typeof fetch;
         await (modal as unknown as { fetchEvolution: () => Promise<void> }).fetchEvolution();
         assert.equal(modal.el.querySelector('[data-slot="ce-status"]')?.textContent, 'Backend offline');
+        assert.equal(modal.el.querySelector('[data-slot="ce-kpi-strip"]')?.getAttribute('aria-busy'), 'false');
+
+        // Non-finite t_max_gyr renders all tracks safely with finite yield plot bounds
+        const nanTmaxPayload = makeChemEvoPayload();
+        nanTmaxPayload.params.t_max_gyr = Number.NaN;
+        globalThis.fetch = (async () => makeJsonResponse(nanTmaxPayload)) as typeof fetch;
+        await (modal as unknown as { fetchEvolution: () => Promise<void> }).fetchEvolution();
+        for (const tab of ['alpha_fe', 'no_co', 'yield_channels'] as const) {
+          modal.setActiveTab(tab);
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        const yieldBox = (modal as unknown as { yieldPlotBox: { xMax: number } | null }).yieldPlotBox;
+        assert.ok(yieldBox && Number.isFinite(yieldBox.xMax) && yieldBox.xMax > 0);
+
+        // Closing mid-request resets aria-busy on KPI strip
+        const pendingEvolve = deferred<Response>();
+        globalThis.fetch = (async () => pendingEvolve.promise) as typeof fetch;
+        void (modal as unknown as { fetchEvolution: () => Promise<void> }).fetchEvolution();
+        assert.equal(modal.el.querySelector('[data-slot="ce-kpi-strip"]')?.getAttribute('aria-busy'), 'true');
+        modal.close({ silent: true });
         assert.equal(modal.el.querySelector('[data-slot="ce-kpi-strip"]')?.getAttribute('aria-busy'), 'false');
       } finally {
         modal.destroy();

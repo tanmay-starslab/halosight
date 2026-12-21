@@ -270,7 +270,12 @@ function isAbortError(err: unknown): boolean {
 
 function formatSafeError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  let sanitized = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    sanitized += code <= 0x1f || code === 0x7f ? ' ' : raw[i];
+  }
+  const cleaned = sanitized.replace(/\s+/g, ' ').trim();
   if (!cleaned) return 'Unknown error';
   return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
 }
@@ -1039,6 +1044,7 @@ export class ChemEvoModal {
     this.exportAbortCtrl?.abort();
     this.exportAbortCtrl = null;
     this.reqSeq += 1;
+    this.kpiStripEl?.setAttribute('aria-busy', 'false');
   }
 
   private buildRequestBody(): Record<string, unknown> {
@@ -1530,7 +1536,9 @@ export class ChemEvoModal {
     // Evolutionary track colored by cosmic age
     if (this.evo && this.evo.steps.length > 2) {
       const steps = this.evo.steps;
-      const tMax = Math.max(0.1, this.evo.params.t_max_gyr);
+      const tMax = Number.isFinite(this.evo.params.t_max_gyr)
+        ? Math.max(0.1, this.evo.params.t_max_gyr)
+        : 13.8;
       ctx.lineWidth = 2.6;
       ctx.lineCap = 'round';
       for (let i = 2; i < steps.length; i++) {
@@ -1799,7 +1807,9 @@ export class ChemEvoModal {
     // Model track
     if (this.evo && this.evo.steps.length > 2) {
       const steps = this.evo.steps;
-      const tMax = Math.max(0.1, this.evo.params.t_max_gyr);
+      const tMax = Number.isFinite(this.evo.params.t_max_gyr)
+        ? Math.max(0.1, this.evo.params.t_max_gyr)
+        : 13.8;
       ctx.lineWidth = 2.6;
       ctx.lineCap = 'round';
       for (let i = 2; i < steps.length; i++) {
@@ -2017,7 +2027,9 @@ export class ChemEvoModal {
     const ph = Math.max(80, h - padT - padB);
 
     const xMin = 0.0;
-    const xMax = Math.max(0.5, this.evo.params.t_max_gyr);
+    const xMax = Number.isFinite(this.evo.params.t_max_gyr)
+      ? Math.max(0.5, this.evo.params.t_max_gyr)
+      : 13.8;
     this.yieldPlotBox = { x: padL, y: padT, w: pw, h: ph, xMin, xMax };
 
     const isCum = this.yieldView === 'cumulative';
