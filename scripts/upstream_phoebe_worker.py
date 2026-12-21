@@ -14,6 +14,8 @@ import argparse
 import contextlib
 import json
 import math
+import os
+import re
 import sys
 from typing import Any
 
@@ -26,14 +28,100 @@ PASSBAND_MAP = {
     "sloan_g": "SDSS:g",
     "sloan_r": "SDSS:r",
 }
+_VALID_MORPHOLOGIES = ("detached", "semi_detached", "contact")
+_MAX_STDIN_CHARS = 16 * 1024 * 1024
+_MAX_PHASES = 100_000
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
 
 
 def _finite_float(val: Any, default: float = 0.0) -> float:
+    if isinstance(val, bool):
+        return default
     try:
         f = float(val)
         return f if math.isfinite(f) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
+
+
+def _require_finite_float(mapping: dict[str, Any], key: str, section: str) -> float:
+    if key not in mapping:
+        raise ValueError(f"PHOEBE payload '{section}' missing required numeric field '{key}'")
+    raw = mapping[key]
+    if isinstance(raw, bool):
+        raise ValueError(f"PHOEBE field '{section}.{key}' must be a number, not bool")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"PHOEBE field '{section}.{key}' must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"PHOEBE field '{section}.{key}' must be finite")
+    return val
+
+
+def _optional_finite_float(mapping: dict[str, Any], key: str, default: float, section: str) -> float:
+    if key not in mapping or mapping[key] is None:
+        return default
+    return _require_finite_float(mapping, key, section)
+
+
+def _optional_bool(mapping: dict[str, Any], key: str, default: bool, section: str) -> bool:
+    if key not in mapping or mapping[key] is None:
+        return default
+    raw = mapping[key]
+    if not isinstance(raw, bool):
+        raise ValueError(f"PHOEBE field '{section}.{key}' must be a boolean")
+    return raw
+
+
+def _optional_str(mapping: dict[str, Any], key: str, default: str, section: str) -> str:
+    if key not in mapping or mapping[key] is None:
+        return default
+    raw = mapping[key]
+    if not isinstance(raw, str):
+        raise ValueError(f"PHOEBE field '{section}.{key}' must be a string")
+    if "\x00" in raw:
+        raise ValueError(f"PHOEBE field '{section}.{key}' must not contain NUL bytes")
+    return raw
 
 
 def _sanitize_json(obj: Any) -> Any:
@@ -67,8 +155,16 @@ def run_upstream_phoebe(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_upstream_phoebe_inner(payload: dict[str, Any]) -> dict[str, Any]:
-    import numpy as np
-    import phoebe
+    if not isinstance(payload, dict):
+        raise ValueError("PHOEBE payload must be a JSON object")
+    try:
+        import numpy as np
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(f"Optional upstream package 'numpy' is not installed: {exc}") from exc
+    try:
+        import phoebe
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError(f"Optional upstream package 'phoebe' is not installed: {exc}") from exc
 
     for req_key, expected_type in (
         ("config", dict),
@@ -81,37 +177,63 @@ def _run_upstream_phoebe_inner(payload: dict[str, Any]) -> dict[str, Any]:
     cfg = payload["config"]
     roche = payload["roche"]
     derived = payload["derived"]
-    phases = [float(p) for p in payload["phases"]]
-    if len(phases) < 3:
+    raw_phases = payload["phases"]
+    if len(raw_phases) < 3:
         raise ValueError("PHOEBE worker requires at least 3 phase points")
-    if not all(math.isfinite(p) for p in phases):
-        raise ValueError("PHOEBE phases must contain only finite numbers")
+    if len(raw_phases) > _MAX_PHASES:
+        raise ValueError(f"PHOEBE worker accepts at most {_MAX_PHASES} phase points")
+    phases: list[float] = []
+    for p in raw_phases:
+        if isinstance(p, bool):
+            raise ValueError("PHOEBE phases must contain only finite numbers, not bool")
+        try:
+            fp = float(p)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("PHOEBE phases must contain only finite numbers") from exc
+        if not math.isfinite(fp):
+            raise ValueError("PHOEBE phases must contain only finite numbers")
+        phases.append(fp)
 
-    morphology = str(cfg.get("morphology", "detached"))
-    passband_key = str(cfg.get("passband", "kepler"))
+    morphology = _optional_str(cfg, "morphology", "detached", "config")
+    if morphology not in _VALID_MORPHOLOGIES:
+        raise ValueError(f"Unsupported PHOEBE morphology: {morphology!r}")
+    passband_key = _optional_str(cfg, "passband", "kepler", "config")
     passband_name = PASSBAND_MAP.get(passband_key, "Johnson:V")
 
-    period_days = float(cfg["period_days"])
-    q = float(cfg["mass_ratio_q"])
-    sma_rsun = float(derived["semi_major_axis_rsun"])
-    incl_deg = float(cfg["inclination_deg"])
-    ecc = float(cfg["eccentricity"])
-    omega_deg = float(cfg["omega_deg"])
-    gamma_kms = float(cfg["gamma_kms"])
-    teff1_k = float(cfg["teff1_k"])
-    teff2_k = float(cfg["teff2_k"])
-    r1_rsun = float(roche["r1_eff_rsun"])
-    r2_rsun = float(roche["r2_eff_rsun"])
-    fillout_factor = float(roche["fillout_factor"])
-    ld1_u1 = float(cfg["ld1_u1"])
-    ld1_u2 = float(cfg["ld1_u2"])
-    ld2_u1 = float(cfg["ld2_u1"])
-    ld2_u2 = float(cfg["ld2_u2"])
-    albedo1 = float(cfg["albedo1"])
-    albedo2 = float(cfg["albedo2"])
-    third_light = float(cfg["third_light"])
-    include_ellipsoidal = bool(cfg.get("include_ellipsoidal", True))
-    include_reflection = bool(cfg.get("include_reflection", True))
+    period_days = _require_finite_float(cfg, "period_days", "config")
+    q = _require_finite_float(cfg, "mass_ratio_q", "config")
+    sma_rsun = _require_finite_float(derived, "semi_major_axis_rsun", "derived")
+    incl_deg = _require_finite_float(cfg, "inclination_deg", "config")
+    ecc = _require_finite_float(cfg, "eccentricity", "config")
+    omega_deg = _require_finite_float(cfg, "omega_deg", "config")
+    gamma_kms = _require_finite_float(cfg, "gamma_kms", "config")
+    teff1_k = _require_finite_float(cfg, "teff1_k", "config")
+    teff2_k = _require_finite_float(cfg, "teff2_k", "config")
+    r1_rsun = _require_finite_float(roche, "r1_eff_rsun", "roche")
+    r2_rsun = _require_finite_float(roche, "r2_eff_rsun", "roche")
+    fillout_factor = _require_finite_float(roche, "fillout_factor", "roche")
+    ld1_u1 = _require_finite_float(cfg, "ld1_u1", "config")
+    ld1_u2 = _require_finite_float(cfg, "ld1_u2", "config")
+    ld2_u1 = _require_finite_float(cfg, "ld2_u1", "config")
+    ld2_u2 = _require_finite_float(cfg, "ld2_u2", "config")
+    albedo1 = _require_finite_float(cfg, "albedo1", "config")
+    albedo2 = _require_finite_float(cfg, "albedo2", "config")
+    third_light = _require_finite_float(cfg, "third_light", "config")
+    include_ellipsoidal = _optional_bool(cfg, "include_ellipsoidal", True, "config")
+    include_reflection = _optional_bool(cfg, "include_reflection", True, "config")
+
+    if period_days <= 0.0 or q <= 0.0 or sma_rsun <= 0.0:
+        raise ValueError("PHOEBE period_days, mass_ratio_q, and semi_major_axis_rsun must be positive")
+    if teff1_k <= 0.0 or teff2_k <= 0.0:
+        raise ValueError("PHOEBE teff1_k and teff2_k must be positive")
+    if not (0.0 <= ecc < 1.0):
+        raise ValueError("PHOEBE eccentricity must be in [0, 1)")
+    if morphology in ("detached", "semi_detached") and r1_rsun <= 0.0:
+        raise ValueError("PHOEBE r1_eff_rsun must be positive")
+    if morphology == "detached" and r2_rsun <= 0.0:
+        raise ValueError("PHOEBE r2_eff_rsun must be positive")
+    if morphology == "contact" and fillout_factor < 0.0:
+        raise ValueError("PHOEBE fillout_factor must be non-negative")
 
     # Suppress verbose PHOEBE progress output so stdout remains pure JSON
     if hasattr(phoebe, "logger"):
@@ -217,7 +339,7 @@ def _run_upstream_phoebe_inner(payload: dict[str, Any]) -> dict[str, Any]:
     delta_mag_list = [-2.5 * math.log10(f) for f in flux_norm_list]
 
     # Eclipse depth diagnostics using the same non-overlapping windows as cgs-core
-    sec_phase = float(derived.get("secondary_eclipse_phase", 0.5))
+    sec_phase = _optional_finite_float(derived, "secondary_eclipse_phase", 0.5, "derived")
     sec_wrapped = sec_phase - 1.0 if sec_phase > 0.5 else sec_phase
     conj_sep = min(sec_phase, 1.0 - sec_phase)
     depth_window = min(0.15, 0.45 * conj_sep)
@@ -259,10 +381,11 @@ def _reject_non_finite(token: str) -> Any:
 
 class _JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> Any:
-        err = {"ok": False, "error": message, "error_code": "ArgumentError"}
+        safe_msg = _redact_secrets(message)
+        err = {"ok": False, "error": safe_msg, "error_code": "ArgumentError"}
         sys.stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
         sys.stdout.flush()
-        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        sys.stderr.write(f"{self.prog}: error: {safe_msg}\n")
         raise SystemExit(2)
 
 
@@ -273,7 +396,9 @@ def main() -> int:
 
     real_stdout = sys.stdout
     try:
-        raw = sys.stdin.read()
+        raw = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+        if len(raw) > _MAX_STDIN_CHARS:
+            raise ValueError(f"Input payload exceeds {_MAX_STDIN_CHARS} character limit")
         if not raw.strip():
             err = {"ok": False, "error": "Empty stdin payload", "error_code": "ValueError"}
             real_stdout.write(json.dumps(err, allow_nan=False))
@@ -281,6 +406,7 @@ def main() -> int:
             sys.stderr.write("Empty stdin payload\n")
             return 2
         payload = json.loads(raw, parse_constant=_reject_non_finite)
+        _assert_finite_json(payload)
         if not isinstance(payload, dict):
             raise ValueError("Input JSON must be an object")
         with contextlib.redirect_stdout(sys.stderr):
@@ -289,10 +415,11 @@ def main() -> int:
         real_stdout.flush()
         return 0
     except Exception as exc:
-        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        safe_msg = _redact_secrets(str(exc))
+        err = {"ok": False, "error": safe_msg, "error_code": type(exc).__name__}
         real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False))
         real_stdout.flush()
-        sys.stderr.write(f"upstream_phoebe_worker error: {exc}\n")
+        sys.stderr.write(f"upstream_phoebe_worker error: {safe_msg}\n")
         return 1
 
 
