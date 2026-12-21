@@ -38,39 +38,117 @@ export function createLazyBgActivityController(
   let drawerInst: LazyBgActivityDrawerInstance | null = null;
   let unsub: (() => void) | null = null;
 
+  const cleanupDrawer = (
+    inst: LazyBgActivityDrawerInstance | null,
+    el: HTMLElement | undefined,
+  ) => {
+    try {
+      inst?.dispose?.();
+    } catch {
+      // Isolate drawer teardown errors so controller cleanup completes.
+    }
+    try {
+      if (el && el.parentNode && typeof el.remove === 'function') {
+        el.remove();
+      }
+    } catch {
+      // Ignore DOM detach errors during teardown.
+    }
+  };
+
+  const handleLoadError = (err: unknown) => {
+    loading = false;
+    if (disposed) return;
+    try {
+      if (store.get().isOpen) {
+        store.close();
+      }
+    } catch {
+      // Keep error reporting isolated if closing the store throws.
+    }
+    if (disposed) return;
+    try {
+      onError?.(err);
+    } catch {
+      // Prevent throwing onError callbacks from creating unhandled rejections.
+    }
+  };
+
   const ensureLoaded = () => {
     if (disposed || loaded || loading) return;
     loading = true;
-    void loadDrawer()
-      .then(({ BackgroundActivityDrawer }) => {
+
+    let loadPromise: Promise<{
+      BackgroundActivityDrawer: new (store: ActivityStore) => LazyBgActivityDrawerInstance;
+    }>;
+    try {
+      loadPromise = Promise.resolve(loadDrawer());
+    } catch (err: unknown) {
+      handleLoadError(err);
+      return;
+    }
+
+    void loadPromise
+      .then((mod) => {
         loading = false;
         if (disposed) return;
-        const drawer = new BackgroundActivityDrawer(store);
-        drawer.attachTrigger(getTriggerEl?.() ?? null);
-        root.appendChild(drawer.el);
+        const DrawerCtor = mod?.BackgroundActivityDrawer;
+        if (typeof DrawerCtor !== 'function') {
+          handleLoadError(new TypeError('BackgroundActivityDrawer constructor unavailable'));
+          return;
+        }
+        let drawer: LazyBgActivityDrawerInstance | null = null;
+        try {
+          drawer = new DrawerCtor(store);
+          if (disposed) {
+            cleanupDrawer(drawer, drawer.el);
+            return;
+          }
+          drawer.attachTrigger(getTriggerEl?.() ?? null);
+          if (disposed) {
+            cleanupDrawer(drawer, drawer.el);
+            return;
+          }
+          root.appendChild(drawer.el);
+          if (disposed) {
+            cleanupDrawer(drawer, drawer.el);
+            return;
+          }
+        } catch (err: unknown) {
+          cleanupDrawer(drawer, drawer?.el);
+          handleLoadError(err);
+          return;
+        }
         drawerInst = drawer;
         drawerEl = drawer.el;
         loaded = true;
-        unsub?.();
+        const prevUnsub = unsub;
         unsub = null;
-      })
-      .catch((err: unknown) => {
-        loading = false;
-        if (disposed) return;
-        if (store.get().isOpen) {
-          store.close();
+        try {
+          prevUnsub?.();
+        } catch {
+          // Isolate unsubscribe errors once mounted.
         }
-        onError?.(err);
-      });
+      })
+      .catch(handleLoadError);
   };
 
-  unsub = store.subscribe((snap) => {
-    if (snap.isOpen && !loaded) {
+  const initialUnsub = store.subscribe((snap) => {
+    if (!disposed && snap.isOpen && !loaded) {
       ensureLoaded();
     }
   });
+  if (disposed) {
+    try {
+      initialUnsub();
+    } catch {
+      // ignore
+    }
+  } else {
+    unsub = initialUnsub;
+  }
 
-  if (store.get().isOpen) {
+  if (!disposed && store.get().isOpen) {
     ensureLoaded();
   }
 
@@ -78,12 +156,21 @@ export function createLazyBgActivityController(
     getDrawerEl: () => drawerEl,
     ensureLoaded,
     dispose: () => {
+      if (disposed) return;
       disposed = true;
-      unsub?.();
+      loading = false;
+      const prevUnsub = unsub;
       unsub = null;
-      drawerInst?.dispose?.();
+      const prevInst = drawerInst;
       drawerInst = null;
+      const prevEl = drawerEl;
       drawerEl = undefined;
+      try {
+        prevUnsub?.();
+      } catch {
+        // Isolate unsubscribe errors so drawer teardown still runs.
+      }
+      cleanupDrawer(prevInst, prevEl);
     },
   };
 }

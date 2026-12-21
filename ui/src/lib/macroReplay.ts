@@ -12,6 +12,12 @@ import type {
   StudioState,
   TransferState,
 } from '../types';
+import {
+  VALID_COLORMAPS,
+  VALID_FIELD_IDS,
+  VALID_RENDER_MODES,
+  VALID_UV_LSFS,
+} from './mainLifecycleGuards';
 
 export interface MacroReplayStepResult {
   applied: boolean;
@@ -112,22 +118,126 @@ const VALID_CAMERA_PRESETS: ReadonlySet<string> = new Set<CameraPreset>([
   'wide-halo',
 ]);
 
+const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+  '__defineGetter__',
+  '__defineSetter__',
+  '__lookupGetter__',
+  '__lookupSetter__',
+]);
+
+const MAX_MACRO_ARRAY_ITEMS = 256;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function ownProp(obj: Record<string, unknown>, key: string): unknown {
+  return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+}
+
+function ownFiniteNum(obj: Record<string, unknown>, key: string): number | undefined {
+  const val = ownProp(obj, key);
+  return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+}
+
+function ownNonEmptyString(obj: Record<string, unknown>, key: string): string | undefined {
+  const val = ownProp(obj, key);
+  if (typeof val !== 'string') return undefined;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function ownOptionalString(
+  obj: Record<string, unknown>,
+  key: string,
+): { ok: true; value: string | null | undefined } | { ok: false } {
+  const val = ownProp(obj, key);
+  if (val === undefined || val === null) return { ok: true, value: val };
+  if (typeof val === 'string') return { ok: true, value: val };
+  return { ok: false };
+}
+
+function ownBoolean(obj: Record<string, unknown>, key: string): boolean | undefined {
+  const val = ownProp(obj, key);
+  return typeof val === 'boolean' ? val : undefined;
+}
+
+function ownFinitePair(obj: Record<string, unknown>, key: string): [number, number] | undefined {
+  const val = ownProp(obj, key);
+  if (
+    Array.isArray(val) &&
+    val.length === 2 &&
+    typeof val[0] === 'number' &&
+    Number.isFinite(val[0]) &&
+    typeof val[1] === 'number' &&
+    Number.isFinite(val[1])
+  ) {
+    return [val[0], val[1]];
+  }
+  return undefined;
+}
+
+function ownStringArray(
+  obj: Record<string, unknown>,
+  key: string,
+  allowNullish: boolean,
+): { ok: true; value: string[] } | { ok: false } {
+  const val = ownProp(obj, key);
+  if (allowNullish && (val === undefined || val === null)) {
+    return { ok: true, value: [] };
+  }
+  if (!Array.isArray(val) || val.length > MAX_MACRO_ARRAY_ITEMS) {
+    return { ok: false };
+  }
+  const out: string[] = [];
+  for (const item of val) {
+    if (typeof item !== 'string') return { ok: false };
+    out.push(item);
+  }
+  return { ok: true, value: out };
+}
+
+function hasControlChars(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function formatStepTypeLabel(rawType: unknown): string {
+  return typeof rawType === 'string' ? rawType.slice(0, 64) : typeof rawType;
+}
+
 export function applyMacroSetCamera(
   k: Extract<MacroStepKind, { type: 'set_camera' }>,
   deps: MacroReplayDeps,
 ): MacroReplayStepResult {
-  if (typeof k.preset === 'string' && VALID_CAMERA_PRESETS.has(k.preset)) {
-    deps.setCameraPreset(k.preset as CameraPreset);
+  if (!isPlainRecord(k)) {
+    return { applied: false, detail: 'Invalid set_camera step payload' };
+  }
+  const rawPreset = ownProp(k, 'preset');
+  const preset =
+    typeof rawPreset === 'string' && VALID_CAMERA_PRESETS.has(rawPreset)
+      ? (rawPreset as CameraPreset)
+      : undefined;
+  if (preset) {
+    deps.setCameraPreset(preset);
   }
 
-  const projRaw = typeof k.projection === 'string' ? k.projection.trim().toLowerCase() : '';
+  const rawProj = ownProp(k, 'projection');
+  const projRaw = typeof rawProj === 'string' ? rawProj.trim().toLowerCase() : '';
   const projMode: ProjectionMode | undefined =
     projRaw === 'ortho' || projRaw === 'orthographic'
       ? 'ortho'
       : projRaw === 'persp' || projRaw === 'perspective'
         ? 'persp'
         : undefined;
-  const fov = typeof k.fov_deg === 'number' && Number.isFinite(k.fov_deg) ? k.fov_deg : undefined;
+  const rawFov = ownFiniteNum(k, 'fov_deg');
+  const fov = rawFov !== undefined && rawFov > 0 ? rawFov : undefined;
 
   if (projMode) {
     deps.setProjection(projMode, fov);
@@ -135,36 +245,53 @@ export function applyMacroSetCamera(
     deps.setFov(fov);
   }
 
-  if (typeof k.azimuth_deg === 'number' || typeof k.elevation_deg === 'number') {
+  const azimuth = ownFiniteNum(k, 'azimuth_deg');
+  const elevation = ownFiniteNum(k, 'elevation_deg');
+  if (azimuth !== undefined || elevation !== undefined) {
     deps.updateRay({
-      ...(typeof k.azimuth_deg === 'number' && Number.isFinite(k.azimuth_deg)
-        ? { azimuthDeg: k.azimuth_deg }
-        : {}),
-      ...(typeof k.elevation_deg === 'number' && Number.isFinite(k.elevation_deg)
-        ? { inclinationDeg: 90 - k.elevation_deg }
-        : {}),
+      ...(azimuth !== undefined ? { azimuthDeg: azimuth } : {}),
+      ...(elevation !== undefined ? { inclinationDeg: 90 - elevation } : {}),
     });
   }
 
-  if (typeof k.distance_kpc === 'number' && Number.isFinite(k.distance_kpc) && k.distance_kpc > 0) {
+  const rawDistance = ownFiniteNum(k, 'distance_kpc');
+  let appliedDistance: number | undefined;
+  if (rawDistance !== undefined && rawDistance > 0) {
     const st = deps.getState();
-    const toKpc = Math.max(1e-6, deps.unitToKpcFactor(st.activeObject.unit));
-    const currentDistKpc = Math.max(1e-3, st.zoomHalfExtent * 2 * toKpc);
-    const zoomFactor = Math.max(0.14, Math.min(9.0, k.distance_kpc / currentDistKpc));
+    const rawToKpc = st?.activeObject ? deps.unitToKpcFactor(st.activeObject.unit) : Number.NaN;
+    const toKpc = Number.isFinite(rawToKpc) && rawToKpc > 1e-6 ? rawToKpc : 1e-6;
+    const rawHalf = st?.zoomHalfExtent;
+    const currentDistKpc =
+      typeof rawHalf === 'number' && Number.isFinite(rawHalf) && rawHalf > 0
+        ? Math.max(1e-3, rawHalf * 2 * toKpc)
+        : 1e-3;
+    const zoomFactor = Math.max(0.14, Math.min(9.0, rawDistance / currentDistKpc));
     if (Math.abs(zoomFactor - 1.0) > 1e-3) {
       deps.stepCamera({ kind: 'zoom', factor: zoomFactor });
     }
     deps.patchStore({
-      zoomHalfExtent: Math.max(1e-3, (k.distance_kpc * 0.5) / toKpc),
+      zoomHalfExtent: Math.max(1e-3, (rawDistance * 0.5) / toKpc),
     });
+    appliedDistance = rawDistance;
+  }
+
+  if (
+    !preset &&
+    !projMode &&
+    fov === undefined &&
+    azimuth === undefined &&
+    elevation === undefined &&
+    appliedDistance === undefined
+  ) {
+    return { applied: false, detail: 'No valid camera parameters' };
   }
 
   const details: string[] = [];
-  if (k.preset) details.push(k.preset);
+  if (preset) details.push(preset);
   if (projMode) details.push(projMode);
   if (fov !== undefined) details.push(`fov=${fov.toFixed(0)} deg`);
-  if (typeof k.distance_kpc === 'number' && Number.isFinite(k.distance_kpc)) {
-    details.push(`d=${k.distance_kpc.toFixed(0)} kpc`);
+  if (appliedDistance !== undefined) {
+    details.push(`d=${appliedDistance.toFixed(0)} kpc`);
   }
   return { applied: true, ...(details.length > 0 ? { detail: details.join(', ') } : {}) };
 }
@@ -173,38 +300,54 @@ export function applyMacroSetRendering(
   k: Extract<MacroStepKind, { type: 'set_rendering' }>,
   deps: MacroReplayDeps,
 ): MacroReplayStepResult {
+  if (!isPlainRecord(k)) {
+    return { applied: false, detail: 'Invalid set_rendering step payload' };
+  }
+  const field = ownNonEmptyString(k, 'field');
+  if (!field || FORBIDDEN_KEYS.has(field) || !VALID_FIELD_IDS.has(field)) {
+    return { applied: false, detail: 'Invalid field in set_rendering step' };
+  }
   const st = deps.getState();
+  const rawMode = ownProp(k, 'render_mode');
   const renderMode: RenderMode =
-    k.render_mode === 'absorption' ||
-    k.render_mode === 'emission' ||
-    k.render_mode === 'volume' ||
-    k.render_mode === 'slice'
-      ? k.render_mode
+    typeof rawMode === 'string' && VALID_RENDER_MODES.has(rawMode)
+      ? (rawMode as RenderMode)
       : st.renderMode;
+  const rawEmission = ownNonEmptyString(k, 'emission_line');
+  const emissionLine =
+    rawEmission && !FORBIDDEN_KEYS.has(rawEmission) ? (rawEmission as EmissionLineId) : undefined;
 
   deps.patchStore({
     renderMode,
-    activeField: k.field as FieldId,
-    ...(k.emission_line ? { activeEmissionLine: k.emission_line as EmissionLineId } : {}),
+    activeField: field as FieldId,
+    ...(emissionLine ? { activeEmissionLine: emissionLine } : {}),
   });
 
-  if (k.colormap || typeof k.density_gain === 'number' || typeof k.gamma === 'number') {
-    deps.updateTransfer({
-      ...(k.colormap ? { colormap: k.colormap as ColormapId } : {}),
-      ...(typeof k.density_gain === 'number' && Number.isFinite(k.density_gain)
-        ? { densityGain: k.density_gain }
-        : {}),
-      ...(typeof k.gamma === 'number' && Number.isFinite(k.gamma) ? { gamma: k.gamma } : {}),
-    });
+  const transferPatch: Partial<TransferState> = {};
+  const rawColormap = ownProp(k, 'colormap');
+  if (typeof rawColormap === 'string' && VALID_COLORMAPS.has(rawColormap)) {
+    transferPatch.colormap = rawColormap as ColormapId;
+  }
+  const densityGain = ownFiniteNum(k, 'density_gain');
+  if (densityGain !== undefined) {
+    transferPatch.densityGain = densityGain;
+  }
+  const gamma = ownFiniteNum(k, 'gamma');
+  if (gamma !== undefined) {
+    transferPatch.gamma = gamma;
+  }
+  if (Object.keys(transferPatch).length > 0) {
+    deps.updateTransfer(transferPatch);
   }
 
-  if (typeof k.cloudy_model === 'string' && k.cloudy_model.trim()) {
-    deps.setCloudyModel(normalizeCloudyModelId(k.cloudy_model));
+  const cloudyModel = ownNonEmptyString(k, 'cloudy_model');
+  if (cloudyModel) {
+    deps.setCloudyModel(normalizeCloudyModelId(cloudyModel));
   }
 
   return {
     applied: true,
-    detail: k.cloudy_model ? `${k.field} (${k.cloudy_model})` : k.field,
+    detail: cloudyModel ? `${field} (${cloudyModel})` : field,
   };
 }
 
@@ -213,42 +356,91 @@ export async function applyMacroCastSightline(
   deps: MacroReplayDeps,
   signal?: AbortSignal,
 ): Promise<MacroReplayStepResult> {
-  if (k.object_id) {
-    const targetObj = deps.findReplayObject(k.object_id);
+  if (!isPlainRecord(k)) {
+    return { applied: false, detail: 'Invalid cast_sightline step payload' };
+  }
+  if (signal?.aborted) {
+    return { applied: false, detail: 'Cancelled' };
+  }
+
+  const objectId = ownNonEmptyString(k, 'object_id');
+  if (objectId) {
+    const targetObj = deps.findReplayObject(objectId);
     if (!targetObj) {
-      return { applied: false, detail: `Object "${k.object_id}" not found` };
+      return { applied: false, detail: `Object "${objectId}" not found` };
     }
     const ok = await deps.selectAndAwaitObject(targetObj, signal);
-    if (!ok) {
+    if (!ok || signal?.aborted) {
       return {
         applied: false,
-        detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" failed to load`,
+        detail: signal?.aborted ? 'Cancelled' : `Object "${objectId}" failed to load`,
       };
     }
   }
-  const obj = deps.getState().activeObject;
-  const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * deps.unitToKpcFactor(obj.unit));
-  const impactB = Number.isFinite(k.impact_kpc)
-    ? Math.max(0, Math.min(0.95, k.impact_kpc / halfBoxKpc))
-    : deps.getState().ray.impactB;
-  deps.updateRay({
-    impactB,
-    azimuthDeg: k.azimuth_deg,
-    inclinationDeg: k.inclination_deg,
-  });
-  deps.updateSpectraControls({
-    rUV: k.resolving_power,
-    uvLsf: k.lsf ?? undefined,
-    snr: k.snr,
-  });
-  if (typeof k.cloudy_model === 'string' && k.cloudy_model.trim()) {
-    deps.setCloudyModel(normalizeCloudyModelId(k.cloudy_model));
+
+  const st = deps.getState();
+  const obj = st?.activeObject;
+  const rawToKpc = obj ? deps.unitToKpcFactor(obj.unit) : Number.NaN;
+  const rawHalfBox =
+    obj &&
+    typeof obj.boxSize === 'number' &&
+    Number.isFinite(obj.boxSize) &&
+    obj.boxSize > 0 &&
+    Number.isFinite(rawToKpc) &&
+    rawToKpc > 0
+      ? obj.boxSize * 0.5 * rawToKpc
+      : Number.NaN;
+  const halfBoxKpc = Number.isFinite(rawHalfBox) && rawHalfBox > 1e-3 ? rawHalfBox : 1e-3;
+
+  const impactKpc = ownFiniteNum(k, 'impact_kpc');
+  const azimuthDeg = ownFiniteNum(k, 'azimuth_deg');
+  const inclinationDeg = ownFiniteNum(k, 'inclination_deg');
+  const rayPatch: Partial<StudioState['ray']> = {};
+  if (impactKpc !== undefined) {
+    rayPatch.impactB = Math.max(0, Math.min(0.95, impactKpc / halfBoxKpc));
   }
-  if (k.ion) {
-    deps.setSelectedIon?.(k.ion);
+  if (azimuthDeg !== undefined) {
+    rayPatch.azimuthDeg = azimuthDeg;
+  }
+  if (inclinationDeg !== undefined) {
+    rayPatch.inclinationDeg = inclinationDeg;
+  }
+  if (Object.keys(rayPatch).length > 0) {
+    deps.updateRay(rayPatch);
+  }
+
+  const spectraPatch: Partial<SpectraControls> = {};
+  const resolvingPower = ownFiniteNum(k, 'resolving_power');
+  if (resolvingPower !== undefined && resolvingPower > 0) {
+    spectraPatch.rUV = resolvingPower;
+  }
+  const rawLsf = ownProp(k, 'lsf');
+  if (rawLsf === undefined || rawLsf === null) {
+    spectraPatch.uvLsf = undefined;
+  } else if (typeof rawLsf === 'string' && VALID_UV_LSFS.has(rawLsf)) {
+    spectraPatch.uvLsf = rawLsf as NonNullable<SpectraControls['uvLsf']>;
+  }
+  const snr = ownFiniteNum(k, 'snr');
+  if (snr !== undefined && snr > 0) {
+    spectraPatch.snr = snr;
+  }
+  if (Object.keys(spectraPatch).length > 0) {
+    deps.updateSpectraControls(spectraPatch);
+  }
+
+  const cloudyModel = ownNonEmptyString(k, 'cloudy_model');
+  if (cloudyModel) {
+    deps.setCloudyModel(normalizeCloudyModelId(cloudyModel));
+  }
+  const ion = ownNonEmptyString(k, 'ion');
+  if (ion && !FORBIDDEN_KEYS.has(ion)) {
+    deps.setSelectedIon?.(ion);
+  }
+  if (signal?.aborted) {
+    return { applied: false, detail: 'Cancelled' };
   }
   await deps.castRay();
-  return { applied: !signal?.aborted };
+  return signal?.aborted ? { applied: false, detail: 'Cancelled' } : { applied: true };
 }
 
 export async function applyMacroLabOrExportStep(
@@ -256,12 +448,20 @@ export async function applyMacroLabOrExportStep(
   deps: MacroReplayDeps,
   signal?: AbortSignal,
 ): Promise<MacroReplayStepResult> {
+  if (!isPlainRecord(k)) {
+    return { applied: false, detail: 'Invalid macro step payload' };
+  }
   if (signal?.aborted) return { applied: false, detail: 'Cancelled' };
+
+  const stepType = ownProp(k, 'type');
+  if (typeof stepType !== 'string' || FORBIDDEN_KEYS.has(stepType)) {
+    return { applied: false, detail: `Unsupported lab/export step: ${formatStepTypeLabel(stepType)}` };
+  }
 
   const ensureObject = async (objectId?: string | null): Promise<MacroReplayStepResult | null> => {
     if (!objectId) return null;
     const ok = await deps.selectAndAwaitObject(deps.findReplayObject(objectId), signal);
-    if (!ok) {
+    if (!ok || signal?.aborted) {
       return {
         applied: false,
         detail: signal?.aborted ? 'Cancelled' : `Object "${objectId}" unavailable`,
@@ -270,109 +470,247 @@ export async function applyMacroLabOrExportStep(
     return null;
   };
 
-  switch (k.type) {
+  switch (stepType) {
     case 'fit_voigt_multiplet': {
-      const velWin = Math.max(Math.abs(k.v_min_kms), Math.abs(k.v_max_kms));
+      const ion = ownNonEmptyString(k, 'ion');
+      const components = ownFiniteNum(k, 'components');
+      const vMinKms = ownFiniteNum(k, 'v_min_kms');
+      const vMaxKms = ownFiniteNum(k, 'v_max_kms');
+      const resolvingPower = ownFiniteNum(k, 'resolving_power');
+      const snr = ownFiniteNum(k, 'snr');
+      const tiedKinematics = ownBoolean(k, 'tied_kinematics');
+      if (
+        !ion ||
+        FORBIDDEN_KEYS.has(ion) ||
+        components === undefined ||
+        components < 1 ||
+        vMinKms === undefined ||
+        vMaxKms === undefined ||
+        resolvingPower === undefined ||
+        resolvingPower <= 0 ||
+        snr === undefined ||
+        snr <= 0 ||
+        tiedKinematics === undefined
+      ) {
+        return { applied: false, detail: 'Invalid fit_voigt_multiplet parameters' };
+      }
+      const velWin = Math.max(Math.abs(vMinKms), Math.abs(vMaxKms));
       deps.updateSpectraControls({
-        rUV: k.resolving_power,
-        snr: k.snr,
+        rUV: resolvingPower,
+        snr,
         ...(Number.isFinite(velWin) && velWin > 0 ? { velWindow: velWin } : {}),
       });
-      if (k.ion) deps.setSelectedIon?.(k.ion);
+      deps.setSelectedIon?.(ion);
       await deps.openVoigtLabWithParams({
-        ion: k.ion,
-        components: k.components,
-        vMinKms: k.v_min_kms,
-        vMaxKms: k.v_max_kms,
-        resolvingPower: k.resolving_power,
-        tiedKinematics: k.tied_kinematics,
+        ion,
+        components,
+        vMinKms,
+        vMaxKms,
+        resolvingPower,
+        tiedKinematics,
       });
-      return { applied: true, detail: `${k.ion} (${k.components} comp)` };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: `${ion} (${components} comp)` };
     }
     case 'compute_galaxy_props': {
-      const err = await ensureObject(k.object_id);
+      const objectId = ownOptionalString(k, 'object_id');
+      const h2Model = ownOptionalString(k, 'h2_model');
+      const computeKs = ownBoolean(k, 'compute_ks');
+      if (!objectId.ok || !h2Model.ok || computeKs === undefined) {
+        return { applied: false, detail: 'Invalid compute_galaxy_props parameters' };
+      }
+      const err = await ensureObject(objectId.value?.trim() || null);
       if (err) return err;
       await deps.openDiskIsmWithParams({
-        h2Model: k.h2_model,
-        computeKs: k.compute_ks,
+        h2Model: h2Model.value,
+        computeKs,
       });
-      return { applied: true, detail: `H2=${k.h2_model ?? 'BR06'}` };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: `H2=${h2Model.value ?? 'BR06'}` };
     }
     case 'run_bayesian_absorber': {
+      const ion = ownNonEmptyString(k, 'ion');
+      const logNPrior = ownFinitePair(k, 'log_n_prior');
+      const logTPrior = ownFinitePair(k, 'log_t_prior');
+      const nWalkers = ownFiniteNum(k, 'n_walkers');
+      const nSteps = ownFiniteNum(k, 'n_steps');
+      const cloudyModel = ownOptionalString(k, 'cloudy_model');
+      if (
+        !ion ||
+        FORBIDDEN_KEYS.has(ion) ||
+        !logNPrior ||
+        !logTPrior ||
+        nWalkers === undefined ||
+        nWalkers < 1 ||
+        nSteps === undefined ||
+        nSteps < 1 ||
+        !cloudyModel.ok
+      ) {
+        return { applied: false, detail: 'Invalid run_bayesian_absorber parameters' };
+      }
       await deps.openBayesianWithParams({
-        ion: k.ion,
-        logNPrior: k.log_n_prior,
-        logTPrior: k.log_t_prior,
-        nWalkers: k.n_walkers,
-        nSteps: k.n_steps,
-        cloudyModel: k.cloudy_model,
+        ion,
+        logNPrior,
+        logTPrior,
+        nWalkers,
+        nSteps,
+        cloudyModel: cloudyModel.value,
       });
-      return { applied: true, detail: `${k.ion} (${k.n_walkers}x${k.n_steps})` };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: `${ion} (${nWalkers}x${nSteps})` };
     }
     case 'run_outflow_analysis': {
-      const err = await ensureObject(k.object_id);
+      const objectId = ownOptionalString(k, 'object_id');
+      const rShellKpc = ownFiniteNum(k, 'r_shell_kpc');
+      const vCutKms = ownFiniteNum(k, 'v_cut_kms');
+      const phases = ownStringArray(k, 'phases', true);
+      if (
+        !objectId.ok ||
+        rShellKpc === undefined ||
+        rShellKpc <= 0 ||
+        vCutKms === undefined ||
+        !phases.ok
+      ) {
+        return { applied: false, detail: 'Invalid run_outflow_analysis parameters' };
+      }
+      const err = await ensureObject(objectId.value?.trim() || null);
       if (err) return err;
       await deps.openOutflowsWithParams({
-        rShellKpc: k.r_shell_kpc,
-        vCutKms: k.v_cut_kms,
-        phases: k.phases,
+        rShellKpc,
+        vCutKms,
+        phases: phases.value,
       });
-      return { applied: true, detail: `r=${k.r_shell_kpc} kpc, v>${k.v_cut_kms}` };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: `r=${rShellKpc} kpc, v>${vCutKms}` };
     }
     case 'run_dm_halo_fit': {
-      const err = await ensureObject(k.object_id);
+      const objectId = ownOptionalString(k, 'object_id');
+      const profileModel = ownNonEmptyString(k, 'profile_model');
+      const rMaxKpc = ownFiniteNum(k, 'r_max_kpc');
+      if (
+        !objectId.ok ||
+        !profileModel ||
+        FORBIDDEN_KEYS.has(profileModel) ||
+        rMaxKpc === undefined ||
+        rMaxKpc <= 0
+      ) {
+        return { applied: false, detail: 'Invalid run_dm_halo_fit parameters' };
+      }
+      const err = await ensureObject(objectId.value?.trim() || null);
       if (err) return err;
       await deps.openDmHaloWithParams({
-        profileModel: k.profile_model,
-        rMaxKpc: k.r_max_kpc,
+        profileModel,
+        rMaxKpc,
       });
-      return { applied: true, detail: `${k.profile_model} (r<=${k.r_max_kpc} kpc)` };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: `${profileModel} (r<=${rMaxKpc} kpc)` };
     }
     case 'run_igm_p1d': {
+      const redshift = ownFiniteNum(k, 'redshift');
+      const nSkewers = ownFiniteNum(k, 'n_skewers');
+      const kMinSKm = ownFiniteNum(k, 'k_min_s_km');
+      const kMaxSKm = ownFiniteNum(k, 'k_max_s_km');
+      if (
+        redshift === undefined ||
+        nSkewers === undefined ||
+        nSkewers < 1 ||
+        kMinSKm === undefined ||
+        kMaxSKm === undefined
+      ) {
+        return { applied: false, detail: 'Invalid run_igm_p1d parameters' };
+      }
       await deps.openIgmP1dWithParams({
-        redshift: k.redshift,
-        nSkewers: k.n_skewers,
-        kMinSKm: k.k_min_s_km,
-        kMaxSKm: k.k_max_s_km,
+        redshift,
+        nSkewers,
+        kMinSKm,
+        kMaxSKm,
       });
-      return { applied: true, detail: `z=${k.redshift.toFixed(2)}, ${k.n_skewers} skewers` };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: `z=${redshift.toFixed(2)}, ${nSkewers} skewers` };
     }
     case 'run_mhd_topology': {
-      const err = await ensureObject(k.object_id);
+      const objectId = ownOptionalString(k, 'object_id');
+      const field = ownNonEmptyString(k, 'field');
+      const gridSize = ownFiniteNum(k, 'grid_size');
+      const computeRm = ownBoolean(k, 'compute_rm');
+      if (
+        !objectId.ok ||
+        !field ||
+        FORBIDDEN_KEYS.has(field) ||
+        gridSize === undefined ||
+        gridSize < 1 ||
+        computeRm === undefined
+      ) {
+        return { applied: false, detail: 'Invalid run_mhd_topology parameters' };
+      }
+      const err = await ensureObject(objectId.value?.trim() || null);
       if (err) return err;
       await deps.openMhdWithParams({
-        field: k.field,
-        gridSize: k.grid_size,
-        computeRm: k.compute_rm,
+        field,
+        gridSize,
+        computeRm,
       });
-      return { applied: true, detail: `${k.field} (${k.grid_size}^3)` };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: `${field} (${gridSize}^3)` };
     }
     case 'export_fits': {
+      const kind = ownNonEmptyString(k, 'kind');
+      const outputPath = ownNonEmptyString(k, 'output_path');
+      const field = ownOptionalString(k, 'field');
+      if (!kind || !outputPath || hasControlChars(outputPath) || !field.ok) {
+        return { applied: false, detail: 'Invalid export_fits parameters' };
+      }
       await deps.openFitsExportWithParams({
-        kind: k.kind,
-        outputPath: k.output_path,
-        field: k.field,
+        kind,
+        outputPath,
+        field: field.value,
       });
-      return { applied: true, detail: k.output_path };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: outputPath };
     }
     case 'export_votable': {
+      const kind = ownNonEmptyString(k, 'kind');
+      const outputPath = ownNonEmptyString(k, 'output_path');
+      const broadcastSamp = ownBoolean(k, 'broadcast_samp');
+      if (!kind || !outputPath || hasControlChars(outputPath) || broadcastSamp === undefined) {
+        return { applied: false, detail: 'Invalid export_votable parameters' };
+      }
       await deps.openVoInteropWithParams({
-        kind: k.kind,
-        outputPath: k.output_path,
-        broadcastSamp: k.broadcast_samp,
+        kind,
+        outputPath,
+        broadcastSamp,
       });
-      return { applied: true, detail: k.output_path };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: outputPath };
     }
     case 'generate_bibtex': {
+      const suite = ownNonEmptyString(k, 'suite');
+      const scale = ownNonEmptyString(k, 'scale');
+      const cloudyModel = ownNonEmptyString(k, 'cloudy_model');
+      const activeOverlays = ownStringArray(k, 'active_overlays', true);
+      if (!suite || !scale || !cloudyModel || !activeOverlays.ok) {
+        return { applied: false, detail: 'Invalid generate_bibtex parameters' };
+      }
       await deps.openProjectBibtexWithParams({
-        suite: k.suite,
-        scale: k.scale,
-        cloudyModel: k.cloudy_model,
-        activeOverlays: k.active_overlays,
+        suite,
+        scale,
+        cloudyModel,
+        activeOverlays: activeOverlays.value,
       });
-      return { applied: true, detail: `${k.suite}, ${k.cloudy_model}` };
+      return signal?.aborted
+        ? { applied: false, detail: 'Cancelled' }
+        : { applied: true, detail: `${suite}, ${cloudyModel}` };
     }
     default:
-      return { applied: false, detail: `Unsupported lab/export step: ${k.type}` };
+      return { applied: false, detail: `Unsupported lab/export step: ${formatStepTypeLabel(stepType)}` };
   }
 }

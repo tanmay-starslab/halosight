@@ -355,4 +355,192 @@ describe('Macro PARAMS validation and replayMacroStep parameter propagation', ()
       },
     ]);
   });
+
+  it('rejects malformed, unknown, array, and prototype-inherited macro step payloads safely', async () => {
+    const { deps, calls } = makeDepsHarness();
+
+    assert.equal(applyMacroSetCamera(null as never, deps).applied, false);
+    assert.equal(applyMacroSetCamera([] as never, deps).applied, false);
+    assert.equal(
+      applyMacroSetCamera(
+        {
+          type: 'set_camera',
+          preset: 'unknown-preset',
+          projection: 'cylindrical',
+          fov_deg: Number.NaN,
+          azimuth_deg: Number.NaN,
+          distance_kpc: -5,
+        } as never,
+        deps,
+      ).applied,
+      false,
+    );
+    assert.equal(calls.setCameraPreset.length, 0);
+    assert.equal(calls.updateRay.length, 0);
+    assert.equal(calls.patchStore.length, 0);
+
+    // Inherited prototype fields must not be applied
+    const inheritedCamera = Object.create({ preset: 'edge-on', fov_deg: 42 });
+    assert.equal(applyMacroSetCamera(inheritedCamera, deps).applied, false);
+    assert.equal(calls.setCameraPreset.length, 0);
+
+    // Invalid set_rendering fields and NaN transfer patches are rejected/skipped
+    assert.equal(
+      applyMacroSetRendering({ type: 'set_rendering', render_mode: 'volume', field: '__proto__' }, deps)
+        .applied,
+      false,
+    );
+    assert.equal(
+      applyMacroSetRendering({ type: 'set_rendering', render_mode: 'volume', field: 'BOGUS' }, deps)
+        .applied,
+      false,
+    );
+    const validRender = applyMacroSetRendering(
+      {
+        type: 'set_rendering',
+        render_mode: 'invalid' as never,
+        field: 'OVI',
+        colormap: 'not-a-cmap',
+        density_gain: Number.NaN,
+        gamma: Infinity,
+      },
+      deps,
+    );
+    assert.equal(validRender.applied, true);
+    assert.equal(calls.updateTransfer.length, 0, 'empty/invalid transfer patch must not be sent');
+
+    // Unknown and prototype-key lab/export step types
+    assert.equal(
+      (await applyMacroLabOrExportStep({ type: '__proto__' } as never, deps)).applied,
+      false,
+    );
+    assert.equal(
+      (await applyMacroLabOrExportStep({ type: 'constructor' } as never, deps)).applied,
+      false,
+    );
+    assert.equal(
+      (await applyMacroLabOrExportStep({ type: 'unknown_step' } as never, deps)).applied,
+      false,
+    );
+    assert.equal(
+      (await applyMacroLabOrExportStep({ type: { bad: true } } as never, deps)).applied,
+      false,
+    );
+    // Missing required numeric fields must return applied=false instead of throwing
+    assert.equal(
+      (await applyMacroLabOrExportStep({ type: 'run_igm_p1d' } as never, deps)).applied,
+      false,
+    );
+    assert.equal(
+      (
+        await applyMacroLabOrExportStep(
+          { type: 'export_fits', kind: 'column', output_path: 'bad\npath.fits' },
+          deps,
+        )
+      ).applied,
+      false,
+    );
+    // Oversized string arrays are rejected cleanly
+    assert.equal(
+      (
+        await applyMacroLabOrExportStep(
+          {
+            type: 'run_outflow_analysis',
+            r_shell_kpc: 35,
+            v_cut_kms: 100,
+            phases: Array.from({ length: 300 }, (_, i) => `p${i}`),
+          },
+          deps,
+        )
+      ).applied,
+      false,
+    );
+    // Shallow-copy prevents caller mutation of phases array
+    const phases = ['warm', 'hot'];
+    const okOutflow = await applyMacroLabOrExportStep(
+      {
+        type: 'run_outflow_analysis',
+        r_shell_kpc: 35,
+        v_cut_kms: 100,
+        phases,
+      },
+      deps,
+    );
+    assert.equal(okOutflow.applied, true);
+    phases.push('mutated');
+    assert.deepEqual((calls.outflows[0] as { phases: string[] }).phases, ['warm', 'hot']);
+  });
+
+  it('guards NaN unitToKpcFactor and AbortSignal cancellation before/after async replay steps', async () => {
+    const { deps, calls } = makeDepsHarness();
+    deps.unitToKpcFactor = () => Number.NaN;
+    const camRes = applyMacroSetCamera(
+      { type: 'set_camera', distance_kpc: 200 },
+      deps,
+    );
+    assert.equal(camRes.applied, true);
+    const patchedExtent = (calls.patchStore[0] as { zoomHalfExtent: number }).zoomHalfExtent;
+    assert.equal(Number.isFinite(patchedExtent), true);
+
+    // Pre-aborted cast_sightline must not mutate state or cast ray
+    const abortedCtrl = new AbortController();
+    abortedCtrl.abort();
+    const preAborted = await applyMacroCastSightline(
+      {
+        type: 'cast_sightline',
+        impact_kpc: 20,
+        azimuth_deg: 10,
+        inclination_deg: 45,
+        ion: 'OVI',
+        resolving_power: 18000,
+        snr: 25,
+      },
+      deps,
+      abortedCtrl.signal,
+    );
+    assert.deepEqual(preAborted, { applied: false, detail: 'Cancelled' });
+    assert.equal(calls.castRay.length, 0);
+
+    // Abort triggered during object load must prevent ray cast and state mutation
+    const midCtrl = new AbortController();
+    deps.selectAndAwaitObject = async () => {
+      midCtrl.abort();
+      return true;
+    };
+    const midAborted = await applyMacroCastSightline(
+      {
+        type: 'cast_sightline',
+        object_id: 'native-tng50-472',
+        impact_kpc: 20,
+        azimuth_deg: 10,
+        inclination_deg: 45,
+        ion: 'OVI',
+        resolving_power: 18000,
+        snr: 25,
+      },
+      deps,
+      midCtrl.signal,
+    );
+    assert.deepEqual(midAborted, { applied: false, detail: 'Cancelled' });
+    assert.equal(calls.castRay.length, 0);
+
+    // Abort triggered during object load in lab step must not open lab modal
+    const labCtrl = new AbortController();
+    deps.selectAndAwaitObject = async () => {
+      labCtrl.abort();
+      return true;
+    };
+    const labAborted = await applyMacroLabOrExportStep(
+      {
+        type: 'run_dm_halo_fit',
+        object_id: 'native-tng50-472',
+        profile_model: 'NFW',
+        r_max_kpc: 180,
+      },
+      deps,
+      labCtrl.signal,
+    );
+    assert.deepEqual(labAborted, { applied: false, detail: 'Cancelled' });
+    assert.equal(calls.dmHalo.length, 0);
+  });
 });

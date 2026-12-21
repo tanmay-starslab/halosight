@@ -78,6 +78,28 @@ export const VALID_UV_LSFS: ReadonlySet<string> = new Set<NonNullable<SpectraCon
   'cos_g160m_lp4',
 ]);
 
+const FORBIDDEN_DATASET_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return val !== null && typeof val === 'object' && !Array.isArray(val);
+}
+
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function safeInvoke(fn: () => void): void {
+  try {
+    fn();
+  } catch {
+    // Isolate listener and teardown exceptions so remaining handlers still run.
+  }
+}
+
 function clampFinite(val: unknown, min: number, max: number): number | null {
   if (typeof val !== 'number' || !Number.isFinite(val)) return null;
   return Math.max(min, Math.min(max, val));
@@ -95,7 +117,7 @@ export function resolveViewportExpectedOrigin(
   iframeSrc?: string | null,
   apiBase?: string,
 ): string {
-  if (apiBase) {
+  if (typeof apiBase === 'string' && apiBase.trim()) {
     try {
       const parsed = new URL(apiBase);
       if (parsed.origin && parsed.origin !== 'null') {
@@ -105,7 +127,7 @@ export function resolveViewportExpectedOrigin(
       // fall through to iframeSrc / hostOrigin
     }
   }
-  if (iframeSrc) {
+  if (typeof iframeSrc === 'string' && iframeSrc.trim()) {
     try {
       const parsed =
         hostOrigin && hostOrigin !== 'null'
@@ -134,10 +156,13 @@ export function isTrustedViewportKeydownMessage(
   iframeSrc?: string | null,
   apiBase?: string,
 ): boolean {
-  if (!iframeWindow || ev.source !== iframeWindow) {
+  if (!ev || !iframeWindow || ev.source !== iframeWindow) {
     return false;
   }
   const expectedOrigin = resolveViewportExpectedOrigin(hostOrigin, iframeSrc, apiBase);
+  if (!expectedOrigin) {
+    return false;
+  }
   if (expectedOrigin !== 'null' && ev.origin !== expectedOrigin) {
     return false;
   }
@@ -161,6 +186,7 @@ export function isTrustedViewportRayMessage(
     apiBase?: string;
   },
 ): boolean {
+  if (!ev) return false;
   if (opts?.isTrustedViewportMessage) {
     return opts.isTrustedViewportMessage(ev);
   }
@@ -206,37 +232,40 @@ export function bindTauriEventSafe<T = unknown>(
   handler: (ev: { payload?: T }) => void,
   bag: TauriListenerBag,
 ): void {
-  if (bag.disposed) return;
+  if (!bag || bag.disposed || typeof tauriListen !== 'function' || typeof handler !== 'function') {
+    return;
+  }
+  const safeHandler = (ev: { payload?: T }) => {
+    if (bag.disposed) return;
+    try {
+      handler(ev);
+    } catch {
+      // Isolate listener exceptions so other event handlers keep running.
+    }
+  };
   try {
-    const res = tauriListen(eventName, handler);
+    const res = tauriListen(eventName, safeHandler);
     if (typeof res === 'function') {
       const unsub = res as () => void;
       if (bag.disposed) {
-        try {
-          unsub();
-        } catch {
-          // ignore
-        }
+        safeInvoke(unsub);
       } else {
         bag.unlisteners.push(unsub);
       }
     } else if (res && typeof (res as Promise<unknown>).then === 'function') {
-      void (res as Promise<unknown>)
-        .then((unsub) => {
+      void Promise.resolve(res).then(
+        (unsub) => {
           if (typeof unsub !== 'function') return;
           if (bag.disposed) {
-            try {
-              (unsub as () => void)();
-            } catch {
-              // ignore
-            }
+            safeInvoke(unsub as () => void);
           } else {
             bag.unlisteners.push(unsub as () => void);
           }
-        })
-        .catch(() => {
+        },
+        () => {
           // ignore if Tauri event bridge rejects
-        });
+        },
+      );
     }
   } catch {
     // ignore if event bridge unavailable
@@ -244,13 +273,13 @@ export function bindTauriEventSafe<T = unknown>(
 }
 
 export function disposeTauriListenerBag(bag: TauriListenerBag): void {
+  if (!bag) return;
   bag.disposed = true;
+  if (!Array.isArray(bag.unlisteners) || bag.unlisteners.length === 0) return;
   const list = bag.unlisteners.splice(0, bag.unlisteners.length);
   for (const unsub of list) {
-    try {
-      unsub();
-    } catch {
-      // ignore
+    if (typeof unsub === 'function') {
+      safeInvoke(unsub);
     }
   }
 }
@@ -268,25 +297,44 @@ export function createResilientAsyncCache<T>(loader: () => Promise<T>): Resilien
   let pending: Promise<T> | null = null;
   let resolved: T | null = null;
   let hasResolved = false;
+  let generation = 0;
 
   return {
     get: () => {
       if (hasResolved) return Promise.resolve(resolved as T);
       if (!pending) {
-        pending = loader()
-          .then((val) => {
-            resolved = val;
-            hasResolved = true;
+        const gen = generation;
+        let raw: Promise<T>;
+        try {
+          raw = Promise.resolve(loader());
+        } catch (err) {
+          return Promise.reject(err);
+        }
+        const tracked = raw.then(
+          (val) => {
+            if (gen === generation) {
+              resolved = val;
+              hasResolved = true;
+              pending = null;
+            }
             return val;
-          })
-          .catch((err) => {
-            pending = null;
+          },
+          (err) => {
+            if (gen === generation) {
+              pending = null;
+            }
             throw err;
-          });
+          },
+        );
+        if (gen === generation) {
+          pending = tracked;
+        }
+        return tracked;
       }
       return pending;
     },
     reset: () => {
+      generation += 1;
       pending = null;
       resolved = null;
       hasResolved = false;
@@ -310,15 +358,37 @@ export function bindPaletteLoaderToStore<T>(
   storeLike: PaletteOpenStoreLike,
   ensurePaletteLoaded: () => Promise<T>,
 ): () => void {
-  return storeLike.subscribe((st, changed) => {
+  let active = true;
+  const resetPaletteFlag = () => {
+    if (!active) return;
+    try {
+      if (storeLike.get().paletteOpen) {
+        storeLike.patch({ paletteOpen: false });
+      }
+    } catch {
+      // Isolate store error during failure recovery.
+    }
+  };
+  const unsub = storeLike.subscribe((st, changed) => {
+    if (!active) return;
     if (changed.has('paletteOpen') && st.paletteOpen) {
-      void ensurePaletteLoaded().catch(() => {
-        if (storeLike.get().paletteOpen) {
-          storeLike.patch({ paletteOpen: false });
-        }
-      });
+      let loadPromise: Promise<T>;
+      try {
+        loadPromise = Promise.resolve(ensurePaletteLoaded());
+      } catch {
+        resetPaletteFlag();
+        return;
+      }
+      void loadPromise.catch(resetPaletteFlag);
     }
   });
+  return () => {
+    if (!active) return;
+    active = false;
+    if (typeof unsub === 'function') {
+      safeInvoke(unsub);
+    }
+  };
 }
 
 /**
@@ -331,9 +401,19 @@ export function findButtonByDataset(
   datasetKey: string,
   expectedValue: string,
 ): HTMLButtonElement | null {
+  if (
+    !container ||
+    typeof container.querySelectorAll !== 'function' ||
+    typeof datasetKey !== 'string' ||
+    !datasetKey ||
+    FORBIDDEN_DATASET_KEYS.has(datasetKey) ||
+    datasetKey in Object.prototype
+  ) {
+    return null;
+  }
   const buttons = container.querySelectorAll<HTMLButtonElement>(attrSelector);
   for (const btn of Array.from(buttons)) {
-    if (btn.dataset[datasetKey] === expectedValue) {
+    if (btn?.dataset && btn.dataset[datasetKey] === expectedValue) {
       return btn;
     }
   }
@@ -341,31 +421,53 @@ export function findButtonByDataset(
 }
 
 export function sanitizeSpectraControlsImport(raw: unknown): Partial<SpectraControls> {
-  if (!raw || typeof raw !== 'object') return {};
-  const obj = raw as Record<string, unknown>;
+  if (!isPlainRecord(raw)) return {};
+  const obj = raw;
   const out: Partial<SpectraControls> = {};
 
-  const rUV = clampFinite(obj.rUV, 300, 150000);
-  if (rUV !== null) out.rUV = rUV;
-  const rEUV = clampFinite(obj.rEUV, 300, 150000);
-  if (rEUV !== null) out.rEUV = rEUV;
-  const rXray = clampFinite(obj.rXray, 300, 150000);
-  if (rXray !== null) out.rXray = rXray;
-  const snr = clampFinite(obj.snr, 2, 100);
-  if (snr !== null) out.snr = Math.round(snr);
-  const velWindow = clampFinite(obj.velWindow, 50, 5000);
-  if (velWindow !== null) out.velWindow = velWindow;
-
-  if (typeof obj.uvLsf === 'string' && VALID_UV_LSFS.has(obj.uvLsf)) {
-    out.uvLsf = obj.uvLsf as NonNullable<SpectraControls['uvLsf']>;
-  } else if (obj.uvLsf === undefined || obj.uvLsf === null) {
-    if ('uvLsf' in obj) out.uvLsf = undefined;
+  if (hasOwn(obj, 'rUV')) {
+    const rUV = clampFinite(obj.rUV, 300, 150000);
+    if (rUV !== null) out.rUV = rUV;
+  }
+  if (hasOwn(obj, 'rEUV')) {
+    const rEUV = clampFinite(obj.rEUV, 300, 150000);
+    if (rEUV !== null) out.rEUV = rEUV;
+  }
+  if (hasOwn(obj, 'rXray')) {
+    const rXray = clampFinite(obj.rXray, 300, 150000);
+    if (rXray !== null) out.rXray = rXray;
+  }
+  if (hasOwn(obj, 'snr')) {
+    const snr = clampFinite(obj.snr, 2, 100);
+    if (snr !== null) out.snr = Math.round(snr);
+  }
+  if (hasOwn(obj, 'velWindow')) {
+    const velWindow = clampFinite(obj.velWindow, 50, 5000);
+    if (velWindow !== null) out.velWindow = velWindow;
   }
 
-  if (typeof obj.showIntrinsic === 'boolean') out.showIntrinsic = obj.showIntrinsic;
-  if (typeof obj.showNoise === 'boolean') out.showNoise = obj.showNoise;
-  if (typeof obj.showVoigtFit === 'boolean') out.showVoigtFit = obj.showVoigtFit;
-  if (typeof obj.bandFilter === 'string' && VALID_BAND_FILTERS.has(obj.bandFilter)) {
+  if (hasOwn(obj, 'uvLsf')) {
+    if (typeof obj.uvLsf === 'string' && VALID_UV_LSFS.has(obj.uvLsf)) {
+      out.uvLsf = obj.uvLsf as NonNullable<SpectraControls['uvLsf']>;
+    } else if (obj.uvLsf === undefined || obj.uvLsf === null) {
+      out.uvLsf = undefined;
+    }
+  }
+
+  if (hasOwn(obj, 'showIntrinsic') && typeof obj.showIntrinsic === 'boolean') {
+    out.showIntrinsic = obj.showIntrinsic;
+  }
+  if (hasOwn(obj, 'showNoise') && typeof obj.showNoise === 'boolean') {
+    out.showNoise = obj.showNoise;
+  }
+  if (hasOwn(obj, 'showVoigtFit') && typeof obj.showVoigtFit === 'boolean') {
+    out.showVoigtFit = obj.showVoigtFit;
+  }
+  if (
+    hasOwn(obj, 'bandFilter') &&
+    typeof obj.bandFilter === 'string' &&
+    VALID_BAND_FILTERS.has(obj.bandFilter)
+  ) {
     out.bandFilter = obj.bandFilter as SpectraControls['bandFilter'];
   }
 
@@ -373,53 +475,87 @@ export function sanitizeSpectraControlsImport(raw: unknown): Partial<SpectraCont
 }
 
 export function sanitizeLayersImport(raw: unknown): Partial<LayerState> {
-  if (!raw || typeof raw !== 'object') return {};
-  const obj = raw as Record<string, unknown>;
+  if (!isPlainRecord(raw)) return {};
+  const obj = raw;
   const out: Partial<LayerState> = {};
 
-  if (typeof obj.gas === 'boolean') out.gas = obj.gas;
-  if (typeof obj.stars === 'boolean') out.stars = obj.stars;
-  const starMix = clampFinite(obj.starMix, 0, 1);
-  if (starMix !== null) out.starMix = starMix;
-  const starMu0 = clampFinite(obj.starMu0, ...STAR_MU0_RANGE);
-  if (starMu0 !== null) out.starMu0 = starMu0;
-  if (typeof obj.dust === 'boolean') out.dust = obj.dust;
-  if (typeof obj.dustLaw === 'string' && VALID_DUST_LAWS.has(obj.dustLaw)) {
+  if (hasOwn(obj, 'gas') && typeof obj.gas === 'boolean') out.gas = obj.gas;
+  if (hasOwn(obj, 'stars') && typeof obj.stars === 'boolean') out.stars = obj.stars;
+  if (hasOwn(obj, 'starMix')) {
+    const starMix = clampFinite(obj.starMix, 0, 1);
+    if (starMix !== null) out.starMix = starMix;
+  }
+  if (hasOwn(obj, 'starMu0')) {
+    const starMu0 = clampFinite(obj.starMu0, ...STAR_MU0_RANGE);
+    if (starMu0 !== null) out.starMu0 = starMu0;
+  }
+  if (hasOwn(obj, 'dust') && typeof obj.dust === 'boolean') out.dust = obj.dust;
+  if (hasOwn(obj, 'dustLaw') && typeof obj.dustLaw === 'string' && VALID_DUST_LAWS.has(obj.dustLaw)) {
     out.dustLaw = obj.dustLaw as DustLawId;
   }
-  const dustOpacity = clampFinite(obj.dustOpacity, ...DUST_OPACITY_RANGE);
-  if (dustOpacity !== null) out.dustOpacity = dustOpacity;
-  if (typeof obj.virialShell === 'boolean') out.virialShell = obj.virialShell;
-  if (typeof obj.sightline === 'boolean') out.sightline = obj.sightline;
-  if (typeof obj.boundingBox === 'boolean') out.boundingBox = obj.boundingBox;
+  if (hasOwn(obj, 'dustOpacity')) {
+    const dustOpacity = clampFinite(obj.dustOpacity, ...DUST_OPACITY_RANGE);
+    if (dustOpacity !== null) out.dustOpacity = dustOpacity;
+  }
+  if (hasOwn(obj, 'virialShell') && typeof obj.virialShell === 'boolean') {
+    out.virialShell = obj.virialShell;
+  }
+  if (hasOwn(obj, 'sightline') && typeof obj.sightline === 'boolean') {
+    out.sightline = obj.sightline;
+  }
+  if (hasOwn(obj, 'boundingBox') && typeof obj.boundingBox === 'boolean') {
+    out.boundingBox = obj.boundingBox;
+  }
 
   return out;
 }
 
 export function sanitizeTransferImport(raw: unknown): Partial<TransferState> {
-  if (!raw || typeof raw !== 'object') return {};
-  const obj = raw as Record<string, unknown>;
+  if (!isPlainRecord(raw)) return {};
+  const obj = raw;
   const out: Partial<TransferState> = {};
 
-  if (typeof obj.preset === 'string' && VALID_TRANSFER_PRESETS.has(obj.preset)) {
+  if (
+    hasOwn(obj, 'preset') &&
+    typeof obj.preset === 'string' &&
+    VALID_TRANSFER_PRESETS.has(obj.preset)
+  ) {
     out.preset = obj.preset as TransferPresetId;
   }
-  const densityGain = clampFinite(obj.densityGain, 0.2, 4.0);
-  if (densityGain !== null) out.densityGain = densityGain;
-  const floor = clampFinite(obj.floor, 0.0, 0.6);
-  if (floor !== null) out.floor = floor;
-  const gamma = clampFinite(obj.gamma, 0.4, 2.5);
-  if (gamma !== null) out.gamma = gamma;
-  const shade = clampFinite(obj.shade, 0.0, 1.0);
-  if (shade !== null) out.shade = shade;
-  const gmax = clampFinite(obj.gmax, 0.1, 2.0);
-  if (gmax !== null) out.gmax = gmax;
-  if (typeof obj.colormap === 'string' && VALID_COLORMAPS.has(obj.colormap)) {
+  if (hasOwn(obj, 'densityGain')) {
+    const densityGain = clampFinite(obj.densityGain, 0.2, 4.0);
+    if (densityGain !== null) out.densityGain = densityGain;
+  }
+  if (hasOwn(obj, 'floor')) {
+    const floor = clampFinite(obj.floor, 0.0, 0.6);
+    if (floor !== null) out.floor = floor;
+  }
+  if (hasOwn(obj, 'gamma')) {
+    const gamma = clampFinite(obj.gamma, 0.4, 2.5);
+    if (gamma !== null) out.gamma = gamma;
+  }
+  if (hasOwn(obj, 'shade')) {
+    const shade = clampFinite(obj.shade, 0.0, 1.0);
+    if (shade !== null) out.shade = shade;
+  }
+  if (hasOwn(obj, 'gmax')) {
+    const gmax = clampFinite(obj.gmax, 0.1, 2.0);
+    if (gmax !== null) out.gmax = gmax;
+  }
+  if (
+    hasOwn(obj, 'colormap') &&
+    typeof obj.colormap === 'string' &&
+    VALID_COLORMAPS.has(obj.colormap)
+  ) {
     out.colormap = obj.colormap as ColormapId;
   }
-  if (typeof obj.sliceEnabled === 'boolean') out.sliceEnabled = obj.sliceEnabled;
-  const slicePos = clampFinite(obj.slicePos, -0.5, 0.5);
-  if (slicePos !== null) out.slicePos = slicePos;
+  if (hasOwn(obj, 'sliceEnabled') && typeof obj.sliceEnabled === 'boolean') {
+    out.sliceEnabled = obj.sliceEnabled;
+  }
+  if (hasOwn(obj, 'slicePos')) {
+    const slicePos = clampFinite(obj.slicePos, -0.5, 0.5);
+    if (slicePos !== null) out.slicePos = slicePos;
+  }
 
   return out;
 }
@@ -437,16 +573,27 @@ export function sanitizeSessionRenderState(
     renderMode?: RenderMode;
     activeEmissionLine?: EmissionLineId;
   } = {};
+  if (!isPlainRecord(session)) return out;
 
-  if (typeof session.activeField === 'string' && VALID_FIELD_IDS.has(session.activeField)) {
+  if (
+    hasOwn(session, 'activeField') &&
+    typeof session.activeField === 'string' &&
+    VALID_FIELD_IDS.has(session.activeField)
+  ) {
     out.activeField = session.activeField as FieldId;
   }
-  if (typeof session.renderMode === 'string' && VALID_RENDER_MODES.has(session.renderMode)) {
+  if (
+    hasOwn(session, 'renderMode') &&
+    typeof session.renderMode === 'string' &&
+    VALID_RENDER_MODES.has(session.renderMode)
+  ) {
     out.renderMode = session.renderMode as RenderMode;
   }
   if (
+    hasOwn(session, 'activeEmissionLine') &&
     typeof session.activeEmissionLine === 'string' &&
-    Object.prototype.hasOwnProperty.call(validEmissionLines, session.activeEmissionLine)
+    isPlainRecord(validEmissionLines) &&
+    hasOwn(validEmissionLines, session.activeEmissionLine)
   ) {
     out.activeEmissionLine = session.activeEmissionLine as EmissionLineId;
   }
@@ -459,28 +606,48 @@ export function sanitizeProjectBundleRay(
   halfBoxKpc: number,
 ): { sightlineEnabled?: boolean; rayPatch: Partial<RayGeometry> } {
   const rayPatch: Partial<RayGeometry> = {};
-  if (!bundle || typeof bundle !== 'object') {
+  if (!isPlainRecord(bundle)) {
     return { rayPatch };
   }
-  const b = bundle as Record<string, unknown>;
-  const sightline =
-    b.sightline && typeof b.sightline === 'object' ? (b.sightline as Record<string, unknown>) : null;
-  const viewport =
-    b.viewport && typeof b.viewport === 'object' ? (b.viewport as Record<string, unknown>) : null;
+  const b = bundle;
+  const sightline = hasOwn(b, 'sightline') && isPlainRecord(b.sightline) ? b.sightline : null;
+  const viewport = hasOwn(b, 'viewport') && isPlainRecord(b.viewport) ? b.viewport : null;
 
   const safeHalfBox = Number.isFinite(halfBoxKpc) && halfBoxKpc > 1e-6 ? halfBoxKpc : 1e-6;
   const sightlineEnabled =
-    sightline && typeof sightline.enabled === 'boolean' ? sightline.enabled : undefined;
+    sightline && hasOwn(sightline, 'enabled') && typeof sightline.enabled === 'boolean'
+      ? sightline.enabled
+      : undefined;
 
-  if (sightline && typeof sightline.impact_kpc === 'number' && Number.isFinite(sightline.impact_kpc)) {
+  if (
+    sightline &&
+    hasOwn(sightline, 'impact_kpc') &&
+    typeof sightline.impact_kpc === 'number' &&
+    Number.isFinite(sightline.impact_kpc)
+  ) {
     rayPatch.impactB = Math.max(0, Math.min(0.95, sightline.impact_kpc / safeHalfBox));
   }
-  if (sightline && typeof sightline.angle_deg === 'number' && Number.isFinite(sightline.angle_deg)) {
+  if (
+    sightline &&
+    hasOwn(sightline, 'angle_deg') &&
+    typeof sightline.angle_deg === 'number' &&
+    Number.isFinite(sightline.angle_deg)
+  ) {
     rayPatch.azimuthDeg = ((sightline.angle_deg % 360) + 360) % 360;
-  } else if (viewport && typeof viewport.azimuth_deg === 'number' && Number.isFinite(viewport.azimuth_deg)) {
+  } else if (
+    viewport &&
+    hasOwn(viewport, 'azimuth_deg') &&
+    typeof viewport.azimuth_deg === 'number' &&
+    Number.isFinite(viewport.azimuth_deg)
+  ) {
     rayPatch.azimuthDeg = ((viewport.azimuth_deg % 360) + 360) % 360;
   }
-  if (viewport && typeof viewport.elevation_deg === 'number' && Number.isFinite(viewport.elevation_deg)) {
+  if (
+    viewport &&
+    hasOwn(viewport, 'elevation_deg') &&
+    typeof viewport.elevation_deg === 'number' &&
+    Number.isFinite(viewport.elevation_deg)
+  ) {
     rayPatch.inclinationDeg = Math.max(5, Math.min(175, 90 - viewport.elevation_deg));
   }
 
@@ -511,8 +678,13 @@ export function hasModalRelevantMutation(
   modalWatchSelector: string,
   trackedBackdrops: ReadonlyArray<HTMLElement>,
 ): boolean {
-  for (const tracked of trackedBackdrops) {
-    if (!tracked.isConnected) return true;
+  if (Array.isArray(trackedBackdrops)) {
+    for (const tracked of trackedBackdrops) {
+      if (tracked && !tracked.isConnected) return true;
+    }
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    return false;
   }
 
   const isRelevantElement = (node: Node | null): boolean => {
@@ -521,9 +693,11 @@ export function hasModalRelevantMutation(
     if (typeof el.matches === 'function' && el.matches(modalWatchSelector)) {
       return true;
     }
-    for (const tracked of trackedBackdrops) {
-      if (tracked === el || (typeof el.contains === 'function' && el.contains(tracked))) {
-        return true;
+    if (Array.isArray(trackedBackdrops)) {
+      for (const tracked of trackedBackdrops) {
+        if (tracked && (tracked === el || (typeof el.contains === 'function' && el.contains(tracked)))) {
+          return true;
+        }
       }
     }
     return false;
@@ -537,6 +711,7 @@ export function hasModalRelevantMutation(
   };
 
   for (const rec of records) {
+    if (!rec) continue;
     if (rec.type === 'attributes') {
       if (isRelevantElement(rec.target)) return true;
       if (rec.target && rec.target.nodeType === 1) {
@@ -553,10 +728,12 @@ export function hasModalRelevantMutation(
       }
     } else if (rec.type === 'childList') {
       if (isRelevantElement(rec.target)) return true;
-      for (let i = 0; i < rec.addedNodes.length; i++) {
+      const addedLen = rec.addedNodes?.length ?? 0;
+      for (let i = 0; i < addedLen; i++) {
         if (subtreeHasModal(rec.addedNodes[i])) return true;
       }
-      for (let i = 0; i < rec.removedNodes.length; i++) {
+      const removedLen = rec.removedNodes?.length ?? 0;
+      for (let i = 0; i < removedLen; i++) {
         if (subtreeHasModal(rec.removedNodes[i])) return true;
       }
     }

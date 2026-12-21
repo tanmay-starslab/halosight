@@ -6,7 +6,9 @@ import { describe, it } from 'node:test';
 import { EMISSION_LINE_MAP } from '../../data/catalog';
 import { createLazyModal, type ModalHandle } from '../lazyModal';
 import {
+  bindPaletteLoaderToStore,
   bindTauriEventSafe,
+  createResilientAsyncCache,
   disposeTauriListenerBag,
   findButtonByDataset,
   hasModalRelevantMutation,
@@ -473,5 +475,208 @@ describe('main.ts security, shortcuts, deep-link, modal & lifecycle hardening', 
     assert.match(modalFocusTrapSrc, /if\s*\(e\.key !== 'Tab' && e\.key !== 'Escape'\)\s*return;/);
     assert.match(modalFocusTrapSrc, /if\s*\(stack\.length === 0 && !hasAnyPotentialOpenModal\(\)\)\s*return;/);
     assert.match(modalFocusTrapSrc, /hasModalRelevantMutation\s*\(/);
+  });
+
+  it('isolates throwing Tauri listeners, suppresses post-dispose calls, handles double dispose, and accepts bare thenables', async () => {
+    const bag: TauriListenerBag = { disposed: false, unlisteners: [] };
+    let capturedHandler: ((ev: { payload?: string }) => void) | null = null;
+    let firstUnsub = 0;
+    let secondUnsub = 0;
+    let deliveredAfterDispose = 0;
+
+    bindTauriEventSafe<string>(
+      (_ev, handler) => {
+        capturedHandler = handler;
+        return () => {
+          firstUnsub += 1;
+          throw new Error('unsub error');
+        };
+      },
+      'cgs-test',
+      () => {
+        if (bag.disposed) deliveredAfterDispose += 1;
+        throw new Error('handler boom');
+      },
+      bag,
+    );
+
+    // Non-Promise thenable without .catch
+    const bareThenable: Record<string, unknown> = {};
+    // oxlint-disable-next-line unicorn/no-thenable -- intentionally tests custom thenables without .catch
+    Object.defineProperty(bareThenable, 'then', {
+      value: (onFulfilled: (fn: () => void) => void) => {
+        onFulfilled(() => {
+          secondUnsub += 1;
+        });
+      },
+    });
+    bindTauriEventSafe(
+      () => bareThenable,
+      'cgs-thenable',
+      () => {},
+      bag,
+    );
+
+    assert.ok(capturedHandler);
+    assert.doesNotThrow(() => capturedHandler!({ payload: 'ok' }));
+
+    // Double dispose is idempotent and isolates throwing unlisteners
+    assert.doesNotThrow(() => disposeTauriListenerBag(bag));
+    assert.doesNotThrow(() => disposeTauriListenerBag(bag));
+    for (let i = 0; i < 4; i += 1) {
+      await Promise.resolve();
+    }
+    assert.equal(firstUnsub, 1);
+    assert.equal(secondUnsub, 1);
+
+    // Invoking captured handler after dispose is suppressed
+    assert.doesNotThrow(() => capturedHandler!({ payload: 'late' }));
+    assert.equal(deliveredAfterDispose, 0);
+
+    // Binding into an already-disposed bag is a no-op
+    let listenCalled = false;
+    bindTauriEventSafe(
+      () => {
+        listenCalled = true;
+      },
+      'cgs-late',
+      () => {},
+      bag,
+    );
+    assert.equal(listenCalled, false);
+  });
+
+  it('createResilientAsyncCache guards reset() against stale settlements and converts sync throws to rejections', async () => {
+    let call = 0;
+    let resolveFirst!: (val: string) => void;
+    let rejectSecond!: (err: Error) => void;
+    const cache = createResilientAsyncCache<string>(() => {
+      call += 1;
+      if (call === 1) {
+        return new Promise<string>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      if (call === 2) {
+        return new Promise<string>((_resolve, reject) => {
+          rejectSecond = reject;
+        });
+      }
+      if (call === 3) {
+        throw new Error('sync loader failure');
+      }
+      return Promise.resolve('fresh');
+    });
+
+    const p1 = cache.get();
+    cache.reset();
+    const p2 = cache.get();
+
+    // Stale first resolution must not poison cache after reset()
+    resolveFirst('stale');
+    assert.equal(await p1, 'stale');
+
+    rejectSecond(new Error('second failed'));
+    await assert.rejects(p2, /second failed/);
+
+    // Sync throw returns rejected promise cleanly
+    await assert.rejects(cache.get(), /sync loader failure/);
+
+    // Retry succeeds and caches fresh result
+    assert.equal(await cache.get(), 'fresh');
+    assert.equal(await cache.get(), 'fresh');
+    assert.equal(call, 4);
+  });
+
+  it('bindPaletteLoaderToStore handles sync throws, double unsubscribe, and ignores late rejections after unsub', async () => {
+    let paletteOpen = false;
+    let listener: ((st: { paletteOpen: boolean }, changed: ReadonlySet<string>) => void) | null = null;
+    let unsubCount = 0;
+    let patchCount = 0;
+    let rejectLate!: (err: Error) => void;
+    let mode: 'sync-throw' | 'late-reject' = 'sync-throw';
+
+    const fakeStore = {
+      get: () => ({ paletteOpen }),
+      patch: (p: { paletteOpen: boolean }) => {
+        patchCount += 1;
+        paletteOpen = p.paletteOpen;
+      },
+      subscribe: (fn: (st: { paletteOpen: boolean }, changed: ReadonlySet<string>) => void) => {
+        listener = fn;
+        return () => {
+          unsubCount += 1;
+        };
+      },
+    };
+
+    const unsub = bindPaletteLoaderToStore(fakeStore, () => {
+      if (mode === 'sync-throw') {
+        throw new Error('sync palette error');
+      }
+      return new Promise((_, reject) => {
+        rejectLate = reject;
+      });
+    });
+
+    paletteOpen = true;
+    assert.doesNotThrow(() => listener!({ paletteOpen: true }, new Set(['paletteOpen'])));
+    assert.equal(paletteOpen, false, 'sync throw must reset paletteOpen');
+    assert.equal(patchCount, 1);
+
+    mode = 'late-reject';
+    paletteOpen = true;
+    listener!({ paletteOpen: true }, new Set(['paletteOpen']));
+    unsub();
+    unsub();
+    assert.equal(unsubCount, 1, 'double unsubscribe must invoke underlying unsub once');
+
+    rejectLate(new Error('late chunk failure'));
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(paletteOpen, true, 'late rejection after unsubscribe must not patch store');
+    assert.equal(patchCount, 1);
+  });
+
+  it('rejects empty expectedOrigin, prototype dataset keys, arrays, and inherited prototype fields in sanitizers', () => {
+    const iframeWin = { name: 'vp' } as unknown as Window;
+    assert.equal(
+      isTrustedViewportKeydownMessage({ origin: '', source: iframeWin }, iframeWin, ''),
+      false,
+    );
+
+    const fakeContainer = {
+      querySelectorAll: () =>
+        [{ dataset: { analysisMode: 'los' } }] as unknown as NodeListOf<HTMLButtonElement>,
+    };
+    assert.equal(findButtonByDataset(fakeContainer, '[data-analysis-mode]', '__proto__', 'x'), null);
+    assert.equal(findButtonByDataset(fakeContainer, '[data-analysis-mode]', 'toString', 'x'), null);
+    assert.equal(findButtonByDataset(fakeContainer, '[data-analysis-mode]', 'constructor', 'x'), null);
+
+    // Arrays must be rejected
+    assert.deepEqual(sanitizeSpectraControlsImport([]), {});
+    assert.deepEqual(sanitizeLayersImport([]), {});
+    assert.deepEqual(sanitizeTransferImport([]), {});
+    assert.deepEqual(sanitizeProjectBundleRay([], 150), { rayPatch: {} });
+
+    // Inherited prototype properties must not leak into sanitized outputs
+    const inheritedSpectra = Object.create({ rUV: 50000, uvLsf: 'cos_g130m_lp4', showNoise: true });
+    const inheritedLayers = Object.create({ gas: true, dustLaw: 'skirt' });
+    const inheritedTransfer = Object.create({ preset: 'thor', colormap: 'inferno' });
+    const inheritedSession = Object.create({
+      activeField: 'OVI',
+      renderMode: 'volume',
+      activeEmissionLine: 'Ha_6563',
+    });
+    const inheritedBundle = Object.create({
+      sightline: { enabled: true, impact_kpc: 50, angle_deg: 20 },
+    });
+
+    assert.deepEqual(sanitizeSpectraControlsImport(inheritedSpectra), {});
+    assert.deepEqual(sanitizeLayersImport(inheritedLayers), {});
+    assert.deepEqual(sanitizeTransferImport(inheritedTransfer), {});
+    assert.deepEqual(sanitizeSessionRenderState(inheritedSession, EMISSION_LINE_MAP), {});
+    const inheritedRay = sanitizeProjectBundleRay(inheritedBundle, 150);
+    assert.equal(inheritedRay.sightlineEnabled, undefined);
+    assert.deepEqual(inheritedRay.rayPatch, {});
   });
 });
