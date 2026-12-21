@@ -1592,8 +1592,10 @@ fn read_tipsy_header_le(bytes: &[u8]) -> Option<TipsyHeader> {
 /// Upper bound on particle count per species in an in-memory Tipsy binary buffer.
 /// Maximum column count accepted by ECSV and delimited text table parsers.
 const MAX_TEXT_TABLE_COLUMNS: usize = 4_096;
-/// Maximum total parsed cell count (`rows * cols`) accepted by ECSV and delimited text parsers.
+/// Maximum total parsed cell count (`rows * cols`) accepted by ECSV, JSON, and delimited text parsers.
 const MAX_TEXT_TABLE_CELLS: usize = 50_000_000;
+/// Cap on initial column-vector preallocation cells so truncated-row inputs cannot OOM upfront.
+const MAX_INITIAL_TABLE_PREALLOC_CELLS: usize = 1_048_576;
 
 #[inline]
 fn finite_f32_or(v: f64, fallback: f32) -> f32 {
@@ -1924,10 +1926,10 @@ pub fn parse_tipsy_binary(
             sp.y_kpc.push(sy);
             sp.z_kpc.push(sz);
             sp.hsml_kpc.push(eps);
-            let lum = (sm.max(1.0) * 0.45).max(1.0);
+            let lum = finite_f32_or((sm.max(1.0) as f64) * 0.45, 1.0).max(1.0);
             sp.lum_g.push(lum);
-            sp.lum_r.push(lum * 1.15);
-            sp.lum_i.push(lum * 1.25);
+            sp.lum_r.push(finite_f32_or(lum as f64 * 1.15, lum));
+            sp.lum_i.push(finite_f32_or(lum as f64 * 1.25, lum));
             sp.vx_kms.push(svx);
             sp.vy_kms.push(svy);
             sp.vz_kms.push(svz);
@@ -2214,9 +2216,22 @@ pub fn parse_ramses_dataset(
 
     let (hdr, _pres) = parse_ramses_info_inner(header_part, true)?;
     let unit_v = hdr.unit_l / hdr.unit_t;
+    if !unit_v.is_finite() || unit_v <= 0.0 {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "RAMSES derived unit_v = unit_l / unit_t must be finite and positive (unit_l={}, unit_t={})",
+            hdr.unit_l, hdr.unit_t
+        )));
+    }
     let unit_m = hdr.unit_d * hdr.unit_l.powi(3);
+    if !unit_m.is_finite() || unit_m <= 0.0 {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "RAMSES derived unit_m = unit_d * unit_l^3 must be finite and positive (unit_d={}, unit_l={})",
+            hdr.unit_d, hdr.unit_l
+        )));
+    }
     let redshift = if hdr.aexp > 0.0 && hdr.aexp <= 1.0 {
-        (1.0 / hdr.aexp - 1.0).max(0.0)
+        let z = 1.0 / hdr.aexp - 1.0;
+        if z.is_finite() { z.max(0.0) } else { 0.0 }
     } else {
         0.0
     };
@@ -2346,6 +2361,7 @@ pub fn parse_ramses_dataset(
     }
 
     let box_kpc = (hdr.boxlen * hdr.unit_l) / KPC_CM;
+    let box_hint = (box_kpc.is_finite() && box_kpc > 0.0).then_some(box_kpc);
     Ok(ParsedRawDataset {
         dataset_name: name.to_string(),
         detection: FormatDetectionResult {
@@ -2370,9 +2386,9 @@ pub fn parse_ramses_dataset(
         column_units,
         column_dtypes,
         redshift,
-        box_size_kpc_hint: Some(box_kpc),
-        rvir_kpc_hint: Some(box_kpc * 0.35),
-        periodic_hint: box_kpc.is_finite() && box_kpc > 0.0,
+        box_size_kpc_hint: box_hint,
+        rvir_kpc_hint: box_hint.map(|b| b * 0.35),
+        periodic_hint: box_hint.is_some(),
         num_dm_particles: 0,
         num_star_particles: 0,
         stars: None,
@@ -2539,7 +2555,17 @@ pub fn parse_enzo_dataset(
     };
 
     let eff_vel_cms = velocity_units.unwrap_or_else(|| length_units / time_units);
+    if !eff_vel_cms.is_finite() || eff_vel_cms <= 0.0 {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Enzo derived VelocityUnits must be finite and positive (LengthUnits={length_units}, TimeUnits={time_units})"
+        )));
+    }
     let mass_units = density_units * length_units.powi(3);
+    if !mass_units.is_finite() || mass_units <= 0.0 {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Enzo derived MassUnits = DensityUnits * LengthUnits^3 must be finite and positive (DensityUnits={density_units}, LengthUnits={length_units})"
+        )));
+    }
 
     let is_cosmological = comoving_coords.unwrap_or(saw_cosmo_param);
     if comoving_coords == Some(false) {
@@ -2571,14 +2597,6 @@ pub fn parse_enzo_dataset(
     };
     units.comoving_a_scaling = false; // Enzo LengthUnits/DensityUnits are physical CGS at current z
     units.little_h_scaling = false;
-    units.cosmology = if is_cosmological {
-        match (header_h, header_omega_m, header_omega_l) {
-            (Some(h), Some(om), Some(ol)) => crate::cosmology::FlatLcdmCosmology::from_header(h, om, ol),
-            _ => None,
-        }
-    } else {
-        None
-    };
 
     let (mut columns, mut column_units, column_dtypes) = if !grid_part.trim().is_empty() {
         parse_raw_delimited_columns(grid_part, None)?
@@ -2596,7 +2614,15 @@ pub fn parse_enzo_dataset(
         ) {
             let n = rho_col.len().min(dx_col.len());
             let cell_mass: Vec<f64> = (0..n)
-                .map(|i| rho_col[i].max(0.0) * dx_col[i].max(1e-6).powi(3))
+                .map(|i| {
+                    let r = rho_col[i];
+                    let d = dx_col[i];
+                    if r.is_finite() && r > 0.0 && d.is_finite() && d > 0.0 {
+                        r * d.powi(3)
+                    } else {
+                        f64::NAN
+                    }
+                })
                 .collect();
             columns.insert("CellMass".into(), cell_mass);
             column_units.insert("CellMass".into(), "code_mass".into());
@@ -2678,6 +2704,7 @@ pub fn parse_enzo_dataset(
     }
 
     let box_kpc = (box_span * length_units) / KPC_CM;
+    let box_hint = (box_kpc.is_finite() && box_kpc > 0.0).then_some(box_kpc);
     Ok(ParsedRawDataset {
         dataset_name: name.to_string(),
         detection: FormatDetectionResult {
@@ -2698,9 +2725,9 @@ pub fn parse_enzo_dataset(
         column_units,
         column_dtypes,
         redshift,
-        box_size_kpc_hint: Some(box_kpc),
-        rvir_kpc_hint: Some(box_kpc * 0.25),
-        periodic_hint: box_kpc.is_finite() && box_kpc > 0.0,
+        box_size_kpc_hint: box_hint,
+        rvir_kpc_hint: box_hint.map(|b| b * 0.25),
+        periodic_hint: box_hint.is_some(),
         num_dm_particles: 0,
         num_star_particles: 0,
         stars: None,
@@ -2801,11 +2828,15 @@ pub fn parse_astropy_ecsv(
                 }
             } else if let Some(rest) = c.strip_prefix("redshift:") {
                 if let Ok(z) = rest.trim().parse::<f64>() {
-                    redshift = z;
+                    if z.is_finite() {
+                        redshift = z;
+                    }
                 }
             } else if let Some(rest) = c.strip_prefix("box_size_kpc:") {
                 if let Ok(b) = rest.trim().parse::<f64>() {
-                    box_kpc_hint = Some(b);
+                    if b.is_finite() && b > 0.0 {
+                        box_kpc_hint = Some(b);
+                    }
                 }
             }
         } else {
@@ -2843,6 +2874,11 @@ pub fn parse_astropy_ecsv(
         )));
     }
     let active_cols = if !header_cols.is_empty() {
+        if header_cols.iter().any(String::is_empty) {
+            return Err(UniversalImportError::InvalidFormat(
+                "ECSV header row contains an empty column name".into(),
+            ));
+        }
         header_cols
     } else {
         col_names
@@ -2860,7 +2896,7 @@ pub fn parse_astropy_ecsv(
     let row_cap = data_lines
         .len()
         .saturating_sub(1)
-        .min(MAX_TEXT_TABLE_CELLS / ncols);
+        .min((MAX_INITIAL_TABLE_PREALLOC_CELLS / ncols).max(1));
     let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
     let mut total_cells: usize = 0;
     let mut truncated_rows: usize = 0;
@@ -3117,7 +3153,7 @@ pub fn parse_gadget_swift_json(
         .or_else(|| hdr.get("HubbleParam"))
         .or_else(|| params.get("HubbleParam"))
         .and_then(json_scalar_f64);
-    if let Some(h) = header_h {
+    if let Some(h) = header_h.filter(|h| *h > 0.0) {
         units.hubble_h = h;
     }
 
@@ -3230,6 +3266,7 @@ pub fn parse_gadget_swift_json(
     let mut columns = BTreeMap::new();
     let mut column_units = BTreeMap::new();
     let mut column_dtypes = BTreeMap::new();
+    let mut total_cells: usize = 0;
 
     for (key, arr_val) in part0 {
         let Some(arr) = arr_val.as_array() else {
@@ -3240,14 +3277,33 @@ pub fn parse_gadget_swift_json(
         }
         // Check if 2D vector dataset (e.g. Coordinates = [[x,y,z], ...])
         if arr[0].is_array() {
+            let new_cols = columns.len().checked_add(3).ok_or_else(|| {
+                UniversalImportError::InvalidFormat("JSON PartType0 column count overflow".into())
+            })?;
+            if new_cols > MAX_TEXT_TABLE_COLUMNS {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "JSON PartType0 column count {new_cols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
+                )));
+            }
+            let added_cells = arr.len().checked_mul(3).ok_or_else(|| {
+                UniversalImportError::InvalidFormat("JSON PartType0 cell count overflow".into())
+            })?;
+            total_cells = total_cells.checked_add(added_cells).ok_or_else(|| {
+                UniversalImportError::InvalidFormat("JSON PartType0 cell count overflow".into())
+            })?;
+            if total_cells > MAX_TEXT_TABLE_CELLS {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "JSON PartType0 cell count exceeds maximum allowed ({MAX_TEXT_TABLE_CELLS})"
+                )));
+            }
             let mut c0 = Vec::with_capacity(arr.len());
             let mut c1 = Vec::with_capacity(arr.len());
             let mut c2 = Vec::with_capacity(arr.len());
             for row in arr {
                 let elems = row.as_array();
-                c0.push(elems.and_then(|e| e.first()).and_then(|x| x.as_f64()).unwrap_or(0.0));
-                c1.push(elems.and_then(|e| e.get(1)).and_then(|x| x.as_f64()).unwrap_or(0.0));
-                c2.push(elems.and_then(|e| e.get(2)).and_then(|x| x.as_f64()).unwrap_or(0.0));
+                c0.push(elems.and_then(|e| e.first()).and_then(|x| x.as_f64()).unwrap_or(f64::NAN));
+                c1.push(elems.and_then(|e| e.get(1)).and_then(|x| x.as_f64()).unwrap_or(f64::NAN));
+                c2.push(elems.and_then(|e| e.get(2)).and_then(|x| x.as_f64()).unwrap_or(f64::NAN));
             }
             let prefix = format!("PartType0/{key}");
             for (suffix, vec_data) in [("x", c0), ("y", c1), ("z", c2)] {
@@ -3256,6 +3312,22 @@ pub fn parse_gadget_swift_json(
                 columns.insert(cname, vec_data);
             }
         } else {
+            let new_cols = columns.len().checked_add(1).ok_or_else(|| {
+                UniversalImportError::InvalidFormat("JSON PartType0 column count overflow".into())
+            })?;
+            if new_cols > MAX_TEXT_TABLE_COLUMNS {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "JSON PartType0 column count {new_cols} exceeds maximum allowed ({MAX_TEXT_TABLE_COLUMNS})"
+                )));
+            }
+            total_cells = total_cells.checked_add(arr.len()).ok_or_else(|| {
+                UniversalImportError::InvalidFormat("JSON PartType0 cell count overflow".into())
+            })?;
+            if total_cells > MAX_TEXT_TABLE_CELLS {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "JSON PartType0 cell count exceeds maximum allowed ({MAX_TEXT_TABLE_CELLS})"
+                )));
+            }
             let vec_data: Vec<f64> = arr
                 .iter()
                 .map(|x| x.as_f64().unwrap_or(f64::NAN))
@@ -3315,7 +3387,8 @@ pub fn parse_gadget_swift_json(
     let box_hint = hdr
         .get("BoxSize")
         .and_then(json_box_f64)
-        .map(|b| units.length_to_kpc(b));
+        .map(|b| units.length_to_kpc(b))
+        .filter(|b| b.is_finite() && *b > 0.0);
 
     let dataset_name = val
         .get("name")
@@ -3369,11 +3442,13 @@ pub fn parse_gadget_swift_json(
         num_dm_particles: hdr
             .get("NumPart_DM")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize,
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
         num_star_particles: hdr
             .get("NumPart_Stars")
             .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize,
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(0),
         stars: None,
         native_snapshot: None,
         inferred_units: units,
@@ -3466,7 +3541,10 @@ pub fn parse_gadget2_binary(
     };
 
     let read_record = |pos: &mut usize, label: &str| -> Result<&[u8], UniversalImportError> {
-        if *pos + 8 > bytes.len() {
+        let min_end = pos.checked_add(8).ok_or_else(|| {
+            UniversalImportError::InvalidFormat(format!("Gadget-2 {label} cursor overflow"))
+        })?;
+        if min_end > bytes.len() {
             return Err(UniversalImportError::InvalidFormat(format!(
                 "Truncated Gadget-2 binary before {label} block"
             )));
@@ -3495,13 +3573,15 @@ pub fn parse_gadget2_binary(
     };
 
     let read_floats = |buf: &[u8], expected_count: usize, label: &str| -> Result<(Vec<f64>, &'static str), UniversalImportError> {
-        if buf.len() == expected_count.saturating_mul(4) {
+        let bytes_f32 = expected_count.checked_mul(4);
+        let bytes_f64 = expected_count.checked_mul(8);
+        if bytes_f32 == Some(buf.len()) {
             let mut out = Vec::with_capacity(expected_count);
             for i in 0..expected_count {
                 out.push(read_f32(buf, i * 4) as f64);
             }
             Ok((out, "float32"))
-        } else if buf.len() == expected_count.saturating_mul(8) {
+        } else if bytes_f64 == Some(buf.len()) {
             let mut out = Vec::with_capacity(expected_count);
             for i in 0..expected_count {
                 out.push(read_f64(buf, i * 8));
@@ -3516,19 +3596,33 @@ pub fn parse_gadget2_binary(
     };
 
     let parse_z_block = |buf: &[u8], n_gas: usize, n_stars: usize, flag_metals: i32| -> Result<(Vec<f64>, &'static str), UniversalImportError> {
-        let n_z_particles = n_gas.saturating_add(n_stars);
+        let n_z_particles = n_gas.checked_add(n_stars).ok_or_else(|| {
+            UniversalImportError::InvalidFormat("Gadget-2 Z particle count overflow".into())
+        })?;
         let n_cols = flag_metals.max(1) as usize;
-        let matches_count = |count: usize| -> bool {
-            buf.len() == count.saturating_mul(4) || buf.len() == count.saturating_mul(8)
+        let matches_count = |count: Option<usize>| -> bool {
+            let Some(c) = count else { return false };
+            c.checked_mul(4) == Some(buf.len()) || c.checked_mul(8) == Some(buf.len())
         };
-        if n_cols > 1 && matches_count(n_z_particles.saturating_mul(n_cols)) {
-            let (vals, dt) = read_floats(buf, n_z_particles * n_cols, "Z")?;
+        let z_all_cols = n_z_particles.checked_mul(n_cols);
+        let z_gas_cols = n_gas.checked_mul(n_cols);
+        if n_cols > 1 && matches_count(z_all_cols) {
+            let total = z_all_cols.ok_or_else(|| {
+                UniversalImportError::InvalidFormat("Gadget-2 Z block count overflow".into())
+            })?;
+            let (vals, dt) = read_floats(buf, total, "Z")?;
             Ok(((0..n_gas).map(|i| vals[i * n_cols]).collect(), dt))
-        } else if matches_count(n_z_particles) {
+        } else if matches_count(Some(n_z_particles)) {
             let (vals, dt) = read_floats(buf, n_z_particles, "Z")?;
-            Ok((vals[..n_gas].to_vec(), dt))
-        } else if n_cols > 1 && matches_count(n_gas.saturating_mul(n_cols)) {
-            let (vals, dt) = read_floats(buf, n_gas * n_cols, "Z")?;
+            let slice = vals.get(..n_gas).ok_or_else(|| {
+                UniversalImportError::InvalidFormat("Gadget-2 Z block shorter than n_gas".into())
+            })?;
+            Ok((slice.to_vec(), dt))
+        } else if n_cols > 1 && matches_count(z_gas_cols) {
+            let total = z_gas_cols.ok_or_else(|| {
+                UniversalImportError::InvalidFormat("Gadget-2 Z block count overflow".into())
+            })?;
+            let (vals, dt) = read_floats(buf, total, "Z")?;
             Ok(((0..n_gas).map(|i| vals[i * n_cols]).collect(), dt))
         } else {
             read_floats(buf, n_gas, "Z")
@@ -3605,8 +3699,20 @@ pub fn parse_gadget2_binary(
 
     let mut n_var_mass = 0usize;
     for t in 0..6 {
-        if npart[t] > 0 && mass_table[t] == 0.0 {
-            n_var_mass = n_var_mass.saturating_add(npart[t] as usize);
+        if npart[t] > 0 {
+            if !mass_table[t].is_finite() || mass_table[t] < 0.0 {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Gadget-2 header mass_table[{t}] must be finite and non-negative, got {}",
+                    mass_table[t]
+                )));
+            }
+            if mass_table[t] == 0.0 {
+                n_var_mass = n_var_mass.checked_add(npart[t] as usize).ok_or_else(|| {
+                    UniversalImportError::InvalidFormat(
+                        "Gadget-2 variable-mass particle count overflow".into(),
+                    )
+                })?;
+            }
         }
     }
 
@@ -3656,7 +3762,9 @@ pub fn parse_gadget2_binary(
                 "POS" => pos_opt = Some(read_floats(rec, n_tot * 3, "POS")?),
                 "VEL" => vel_opt = Some(read_floats(rec, n_tot * 3, "VEL")?),
                 "ID" => {
-                    if rec.len() != n_tot.saturating_mul(4) && rec.len() != n_tot.saturating_mul(8) {
+                    if n_tot.checked_mul(4) != Some(rec.len())
+                        && n_tot.checked_mul(8) != Some(rec.len())
+                    {
                         return Err(UniversalImportError::InvalidFormat(format!(
                             "Unexpected Gadget-2 ID block size: {} bytes for {n_tot} particles",
                             rec.len()
@@ -3669,7 +3777,14 @@ pub fn parse_gadget2_binary(
                     let gm = if mass_table[0] > 0.0 {
                         vec![mass_table[0]; n_gas]
                     } else {
-                        mass_vals[..n_gas].to_vec()
+                        mass_vals
+                            .get(..n_gas)
+                            .ok_or_else(|| {
+                                UniversalImportError::InvalidFormat(
+                                    "Gadget-2 MASS block shorter than PartType0 gas count".into(),
+                                )
+                            })?
+                            .to_vec()
                     };
                     mass_opt = Some((gm, dt));
                 }
@@ -3681,8 +3796,8 @@ pub fn parse_gadget2_binary(
                 "SFR" => sfr_opt = Some(read_floats(rec, n_gas, "SFR")?),
                 "Z" => z_opt = Some(parse_z_block(rec, n_gas, n_stars, flag_metals)?),
                 "BFLD" | "MGFL"
-                    if rec.len() == n_gas.saturating_mul(12)
-                        || rec.len() == n_gas.saturating_mul(24) =>
+                    if n_gas.checked_mul(12) == Some(rec.len())
+                        || n_gas.checked_mul(24) == Some(rec.len()) =>
                 {
                     b_opt = Some(read_floats(rec, n_gas * 3, "BFLD")?);
                 }
@@ -3721,7 +3836,7 @@ pub fn parse_gadget2_binary(
         let vel_rec = read_record(&mut pos, "VEL")?;
         let (vel_vals, vel_dtype) = read_floats(vel_rec, n_tot * 3, "VEL")?;
         let id_rec = read_record(&mut pos, "ID")?;
-        if id_rec.len() != n_tot.saturating_mul(4) && id_rec.len() != n_tot.saturating_mul(8) {
+        if n_tot.checked_mul(4) != Some(id_rec.len()) && n_tot.checked_mul(8) != Some(id_rec.len()) {
             return Err(UniversalImportError::InvalidFormat(format!(
                 "Unexpected Gadget-2 ID block size: {} bytes for {n_tot} particles",
                 id_rec.len()
@@ -3733,7 +3848,14 @@ pub fn parse_gadget2_binary(
             let gm = if mass_table[0] > 0.0 {
                 vec![mass_table[0]; n_gas]
             } else {
-                mass_vals[..n_gas].to_vec()
+                mass_vals
+                    .get(..n_gas)
+                    .ok_or_else(|| {
+                        UniversalImportError::InvalidFormat(
+                            "Gadget-2 MASS block shorter than PartType0 gas count".into(),
+                        )
+                    })?
+                    .to_vec()
             };
             (gm, dt)
         } else {
@@ -3848,7 +3970,11 @@ pub fn parse_gadget2_binary(
             1.0
         };
         for (u_slot, &rho_val) in gas_u.iter_mut().zip(rho_vals.iter()) {
-            let rho_phys_code = (rho_val / a3).max(0.0);
+            if !rho_val.is_finite() || rho_val < 0.0 || !u_slot.is_finite() {
+                *u_slot = f64::NAN;
+                continue;
+            }
+            let rho_phys_code = rho_val / a3;
             *u_slot = *u_slot * rho_phys_code.powf(DEFAULT_GAMMA - 1.0) / (DEFAULT_GAMMA - 1.0);
         }
         notes.push(format!(
@@ -4097,7 +4223,7 @@ fn parse_raw_delimited_columns(
         let row_cap = lines
             .len()
             .saturating_sub(start_row)
-            .min(MAX_TEXT_TABLE_CELLS / ncols);
+            .min((MAX_INITIAL_TABLE_PREALLOC_CELLS / ncols).max(1));
         let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
         let mut total_cells: usize = 0;
         for row in &lines[start_row..] {
@@ -4157,7 +4283,7 @@ fn parse_raw_delimited_columns(
     let row_cap = lines
         .len()
         .saturating_sub(1)
-        .min(MAX_TEXT_TABLE_CELLS / ncols);
+        .min((MAX_INITIAL_TABLE_PREALLOC_CELLS / ncols).max(1));
     let mut vecs: Vec<Vec<f64>> = (0..ncols).map(|_| Vec::with_capacity(row_cap)).collect();
     let mut total_cells: usize = 0;
     for row in &lines[1..] {
@@ -4997,7 +5123,14 @@ impl HoistedUnitFactors {
             return val * self.thermal_scale;
         }
         let mu = match xe_opt {
-            Some(xe) if xe.is_finite() => 4.0 / (self.mu_c0 + self.mu_c1 * xe.max(0.0)),
+            Some(xe) if xe.is_finite() => {
+                let computed = 4.0 / (self.mu_c0 + self.mu_c1 * xe.max(0.0));
+                if computed.is_finite() && computed > 0.0 {
+                    computed
+                } else {
+                    DEFAULT_MU_IONIZED
+                }
+            }
             _ => self.default_mu,
         };
         val * self.thermal_scale * mu
@@ -5062,6 +5195,7 @@ fn build_histogram_1d_owned(
     mut finite: Vec<f64>,
     n_bins: usize,
 ) -> Histogram1D {
+    finite.retain(|v| v.is_finite());
     if finite.is_empty() {
         return Histogram1D {
             label: label.into(),
@@ -5082,11 +5216,38 @@ fn build_histogram_1d_owned(
     let p84 = finite[((n - 1) as f64 * 0.84).round() as usize];
     let vmin = finite[0];
     let mut vmax = finite[n - 1];
-    if (vmax - vmin).abs() < 1e-6 {
+    let span = vmax - vmin;
+    if !span.is_finite() || span <= 0.0 {
+        return Histogram1D {
+            label: label.into(),
+            unit: unit.into(),
+            min: vmin,
+            max: vmax,
+            edges: vec![vmin, vmax],
+            counts: vec![n as u64],
+            p16,
+            p50,
+            p84,
+        };
+    }
+    if span.abs() < 1e-6 {
         vmax = vmin + 1.0;
     }
     let bins = n_bins.clamp(4, 64);
     let step = (vmax - vmin) / bins as f64;
+    if !step.is_finite() || step <= 0.0 {
+        return Histogram1D {
+            label: label.into(),
+            unit: unit.into(),
+            min: vmin,
+            max: vmax,
+            edges: vec![vmin, vmax],
+            counts: vec![n as u64],
+            p16,
+            p50,
+            p84,
+        };
+    }
     let mut edges = Vec::with_capacity(bins + 1);
     for i in 0..=bins {
         edges.push(vmin + step * i as f64);
@@ -5551,8 +5712,17 @@ pub fn convert_to_gas_snapshot(
     // Fill fallback smoothing lengths & masses cleanly (hoist constant CGS-to-Msun factor)
     let default_hsml = positive_finite_f32((box_size_kpc / (n as f64).cbrt()).max(1e-3) * 0.85)
         .unwrap_or(1.0);
-    let xh = units.hydrogen_mass_fraction.max(0.1);
-    let mass_est_factor = (M_PROTON_G / xh) * (KPC_CM * KPC_CM * KPC_CM) / MSUN_G;
+    let xh = if units.hydrogen_mass_fraction.is_finite() && units.hydrogen_mass_fraction > 0.0 {
+        units.hydrogen_mass_fraction.max(0.1)
+    } else {
+        DEFAULT_XH
+    };
+    let raw_mass_est_factor = (M_PROTON_G / xh) * (KPC_CM * KPC_CM * KPC_CM) / MSUN_G;
+    let mass_est_factor = if raw_mass_est_factor.is_finite() && raw_mass_est_factor > 0.0 {
+        raw_mass_est_factor
+    } else {
+        (M_PROTON_G / DEFAULT_XH) * (KPC_CM * KPC_CM * KPC_CM) / MSUN_G
+    };
     let mut total_gas_mass_msun = 0.0_f64;
     for i in 0..n {
         if !hsml_kpc[i].is_finite() || hsml_kpc[i] <= 0.0 {
@@ -6084,28 +6254,30 @@ pub fn diagnostics_from_gas_snapshot(
     let mut log_m_vals = Vec::with_capacity(n);
 
     for i in 0..n {
-        let px = snap.x_kpc[i] as f64;
-        let py = snap.y_kpc[i] as f64;
-        let pz = snap.z_kpc[i] as f64;
-        if px.is_finite() {
+        if let Some(px) = snap.x_kpc.get(i).map(|&v| v as f64).filter(|v| v.is_finite()) {
             bmin[0] = bmin[0].min(px);
             bmax[0] = bmax[0].max(px);
         }
-        if py.is_finite() {
+        if let Some(py) = snap.y_kpc.get(i).map(|&v| v as f64).filter(|v| v.is_finite()) {
             bmin[1] = bmin[1].min(py);
             bmax[1] = bmax[1].max(py);
         }
-        if pz.is_finite() {
+        if let Some(pz) = snap.z_kpc.get(i).map(|&v| v as f64).filter(|v| v.is_finite()) {
             bmin[2] = bmin[2].min(pz);
             bmax[2] = bmax[2].max(pz);
         }
-        let m = snap.mass_msun[i] as f64;
-        if m.is_finite() && m > 0.0 {
+        if let Some(m) = snap.mass_msun.get(i).map(|&v| v as f64).filter(|v| v.is_finite() && *v > 0.0) {
             total_gas_mass_msun += m;
         }
-        log_nh_vals.push((snap.nh_cm3[i] as f64).max(1e-12).log10());
-        log_t_vals.push((snap.temp_k[i] as f64).max(1.0).log10());
-        log_m_vals.push((snap.mass_msun[i] as f64).max(1e-6).log10());
+        if let Some(nh) = snap.nh_cm3.get(i).map(|&v| v as f64).filter(|v| v.is_finite()) {
+            log_nh_vals.push(nh.max(1e-12).log10());
+        }
+        if let Some(t) = snap.temp_k.get(i).map(|&v| v as f64).filter(|v| v.is_finite()) {
+            log_t_vals.push(t.max(1.0).log10());
+        }
+        if let Some(m) = snap.mass_msun.get(i).map(|&v| v as f64).filter(|v| v.is_finite()) {
+            log_m_vals.push(m.max(1e-6).log10());
+        }
     }
     for ax in 0..3 {
         if !bmin[ax].is_finite() {
@@ -10401,5 +10573,371 @@ x,y,z,rho,P,dx
             crate::raycast::verified_periodic_box(&snap_h1, &idx_h1),
             Some(([-70.0, -70.0, -70.0], 140.0))
         );
+    }
+
+    #[test]
+    fn r8_t10_empty_unknown_and_malformed_format_inputs() {
+        // Empty, whitespace-only, and unknown binary payloads must return clean errors.
+        assert!(matches!(
+            parse_dataset_bytes(&[], None),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            parse_dataset_bytes(b"   \n\t\r\n  ", None),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            parse_dataset_bytes(b"\x01\x02\x03\x04\xff\xfe\x00\x00", Some("mystery.dat")),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            parse_dataset_bytes(&[], Some("empty.csv")),
+            Err(UniversalImportError::EmptyDataset)
+        ));
+        assert!(matches!(
+            parse_dataset_bytes(&[], Some("empty.ecsv")),
+            Err(UniversalImportError::EmptyDataset)
+        ));
+        assert!(matches!(
+            parse_dataset_bytes(&[], Some("empty.tipsy")),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            parse_dataset_bytes(&[], Some("empty.ramses")),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            parse_dataset_bytes(&[], Some("empty.enzo")),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            parse_dataset_bytes(b"\xff\xfe\xfd", Some("bad.csv")),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+        assert!(matches!(
+            generate_demo_fixture_bytes("does_not_exist"),
+            Err(UniversalImportError::UnknownDemo(_))
+        ));
+        assert!(DatasetFormat::from_id("").is_none());
+        assert!(DatasetFormat::from_id("bogus_format").is_none());
+        assert_eq!(DatasetFormat::from_id("unknown"), None);
+    }
+
+    #[test]
+    fn r8_t10_gadget2_negative_or_nan_mass_table_and_entropy_nan_guarded() {
+        let build_gadget2 = |is_type2: bool, mass0: f64, flag_metals: i32, flag_entropy: i32, rho: f32| -> Vec<u8> {
+            let mut hdr = [0u8; 256];
+            // npart = [1, 1, 0, 0, 0, 0]
+            hdr[0..4].copy_from_slice(&1u32.to_le_bytes());
+            hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+            // mass_table[0] = mass0, mass_table[1] = 0.0
+            hdr[24..32].copy_from_slice(&mass0.to_le_bytes());
+            // time = 1.0, redshift = 0.0, omega0 = 0.3, omega_lambda = 0.7, h = 0.7
+            hdr[72..80].copy_from_slice(&1.0f64.to_le_bytes());
+            hdr[136..144].copy_from_slice(&0.3f64.to_le_bytes());
+            hdr[144..152].copy_from_slice(&0.7f64.to_le_bytes());
+            hdr[152..160].copy_from_slice(&0.7f64.to_le_bytes());
+            hdr[164..168].copy_from_slice(&flag_metals.to_le_bytes());
+            hdr[192..196].copy_from_slice(&flag_entropy.to_le_bytes());
+
+            let push_rec = |out: &mut Vec<u8>, payload: &[u8]| {
+                let len = payload.len() as u32;
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(payload);
+                out.extend_from_slice(&len.to_le_bytes());
+            };
+            let push_tag = |out: &mut Vec<u8>, tag: &[u8; 4], next: u32| {
+                let mut rec = [0u8; 8];
+                rec[0..4].copy_from_slice(tag);
+                rec[4..8].copy_from_slice(&next.to_le_bytes());
+                push_rec(out, &rec);
+            };
+            let mut buf = Vec::new();
+            if is_type2 {
+                push_tag(&mut buf, b"HEAD", 264);
+            }
+            push_rec(&mut buf, &hdr);
+            let pos = vec![0u8; 2 * 3 * 4];
+            let vel = vec![0u8; 2 * 3 * 4];
+            let ids = vec![0u8; 2 * 4];
+            let mass = [1.0f32, 1.0f32]
+                .into_iter()
+                .flat_map(f32::to_le_bytes)
+                .collect::<Vec<u8>>();
+            let u = 100.0f32.to_le_bytes().to_vec();
+            let rho_bytes = rho.to_le_bytes().to_vec();
+            if is_type2 {
+                push_tag(&mut buf, b"POS ", 32);
+                push_rec(&mut buf, &pos);
+                push_tag(&mut buf, b"VEL ", 32);
+                push_rec(&mut buf, &vel);
+                push_tag(&mut buf, b"ID  ", 16);
+                push_rec(&mut buf, &ids);
+                push_tag(&mut buf, b"MASS", 16);
+                push_rec(&mut buf, &mass);
+                push_tag(&mut buf, b"U   ", 12);
+                push_rec(&mut buf, &u);
+                push_tag(&mut buf, b"RHO ", 12);
+                push_rec(&mut buf, &rho_bytes);
+            } else {
+                push_rec(&mut buf, &pos);
+                push_rec(&mut buf, &vel);
+                push_rec(&mut buf, &ids);
+                push_rec(&mut buf, &mass);
+                push_rec(&mut buf, &u);
+                push_rec(&mut buf, &rho_bytes);
+            }
+            buf
+        };
+
+        // Regression: negative / NaN / Inf mass_table[0] with npart[0] > 0 used to panic on mass_vals[..n_gas].
+        for is_type2 in [false, true] {
+            for bad_mass in [-1.0, f64::NAN, f64::INFINITY] {
+                let bytes = build_gadget2(is_type2, bad_mass, 0, 0, 1.0);
+                let err = parse_gadget2_binary(&bytes, "bad_mass.snap").unwrap_err();
+                assert!(
+                    matches!(err, UniversalImportError::InvalidFormat(ref msg) if msg.contains("mass_table")),
+                    "expected mass_table error for is_type2={is_type2}, bad_mass={bad_mass}, got {err:?}"
+                );
+            }
+        }
+
+        // flag_entropy_instead_u=1 with NaN density yields NaN internal energy (never fabricates 0.0).
+        let ent_bytes = build_gadget2(false, 0.0, 0, 1, f32::NAN);
+        let raw_ent = parse_gadget2_binary(&ent_bytes, "nan_rho.snap").unwrap();
+        assert!(raw_ent.columns["PartType0/InternalEnergy"][0].is_nan());
+
+        // Extreme flag_metals = i32::MAX with short Z block returns valid single-col Z without overflow panic.
+        let mut z_bytes = build_gadget2(false, 0.0, i32::MAX, 0, 1.0);
+        // Sequential Type-1 layout expects HSML before Z.
+        z_bytes.extend_from_slice(&4u32.to_le_bytes());
+        z_bytes.extend_from_slice(&1.5f32.to_le_bytes());
+        z_bytes.extend_from_slice(&4u32.to_le_bytes());
+        let z_payload = 0.01f32.to_le_bytes();
+        z_bytes.extend_from_slice(&4u32.to_le_bytes());
+        z_bytes.extend_from_slice(&z_payload);
+        z_bytes.extend_from_slice(&4u32.to_le_bytes());
+        let raw_z = parse_gadget2_binary(&z_bytes, "max_metals.snap").unwrap();
+        assert!((raw_z.columns["PartType0/Metallicity"][0] - 0.01).abs() < 1e-6);
+    }
+
+    #[test]
+    fn r8_t10_json_ecsv_ramses_enzo_and_diagnostics_degenerate_guards() {
+        // 1. JSON: malformed 2D rows yield NaN (not origin 0.0), non-positive HubbleParam ignored,
+        //    non-finite/overflowing columns guarded.
+        let bad_json = serde_json::json!({
+            "sim_code": "Gadget-4",
+            "Header": {
+                "HubbleParam": -0.5,
+                "BoxSize": 0.0
+            },
+            "PartType0": {
+                "Coordinates": [[1.0, 2.0, 3.0], ["bad", null], null],
+                "Density": [1.0, 1.0, 1.0],
+                "Temperature": [1e5, 1e5, 1e5]
+            }
+        })
+        .to_string();
+        let raw_json = parse_gadget_swift_json(&bad_json, "bad.gadget.json").unwrap();
+        assert!(raw_json.inferred_units.hubble_h > 0.0);
+        assert_eq!(raw_json.box_size_kpc_hint, None);
+        assert!(raw_json.columns["PartType0/Coordinates[x]"][1].is_nan());
+        assert!(raw_json.columns["PartType0/Coordinates[y]"][1].is_nan());
+        assert!(raw_json.columns["PartType0/Coordinates[z]"][1].is_nan());
+        assert!(raw_json.columns["PartType0/Coordinates[x]"][2].is_nan());
+
+        // Oversized JSON PartType0 column count rejected cleanly.
+        let mut wide_pt0 = serde_json::Map::new();
+        for i in 0..=MAX_TEXT_TABLE_COLUMNS {
+            wide_pt0.insert(format!("col_{i}"), serde_json::json!([1.0]));
+        }
+        let wide_json = serde_json::json!({
+            "sim_code": "Gadget-4",
+            "PartType0": wide_pt0
+        })
+        .to_string();
+        assert!(matches!(
+            parse_gadget_swift_json(&wide_json, "wide.gadget.json"),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+
+        // 2. ECSV: non-finite redshift/box_size_kpc ignored, empty header column name rejected.
+        let ecsv_bad_meta = "\
+# %ECSV 1.0
+# redshift: NaN
+# box_size_kpc: -25.0
+x,y,z,n_H,T_K
+1.0,2.0,3.0,0.01,1e4
+";
+        let raw_ecsv = parse_astropy_ecsv(ecsv_bad_meta, "meta.ecsv").unwrap();
+        assert_eq!(raw_ecsv.redshift, 0.0);
+        assert_eq!(raw_ecsv.box_size_kpc_hint, None);
+
+        let ecsv_empty_col = "\
+# %ECSV 1.0
+x,,z
+1.0,2.0,3.0
+";
+        assert!(matches!(
+            parse_astropy_ecsv(ecsv_empty_col, "emptycol.ecsv"),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+
+        // 3. RAMSES & Enzo derived unit overflow (unit_l / unit_t -> Inf) rejected cleanly.
+        let bad_ramses = "\
+unit_l = 1.0e200
+unit_d = 1.0e-24
+unit_t = 1.0e-200
+# HYDRO_TABLE
+x,y,z,rho,P,dx
+0.5,0.5,0.5,1.0,1.0,0.1
+";
+        assert!(matches!(
+            parse_ramses_dataset(bad_ramses, "overflow.ramses"),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+
+        let bad_ramses_aexp = "\
+aexp = 1.0e-320
+unit_l = 3.085677581491367e23
+unit_d = 1.0e-24
+unit_t = 3.085677581491367e16
+# HYDRO_TABLE
+x,y,z,rho,P,dx
+0.5,0.5,0.5,1.0,1.0,0.1
+";
+        let raw_aexp = parse_ramses_dataset(bad_ramses_aexp, "tiny_aexp.ramses").unwrap();
+        assert!(raw_aexp.redshift.is_finite());
+
+        let bad_enzo_overflow = "\
+LengthUnits = 1.0e200
+DensityUnits = 1.0e-27
+TimeUnits = 1.0e-200
+# ENZO_GRIDS
+x,y,z,dx,Density,Temperature
+0.5,0.5,0.5,0.1,1.0,1e4
+";
+        assert!(matches!(
+            parse_enzo_dataset(bad_enzo_overflow, "overflow.enzo"),
+            Err(UniversalImportError::InvalidFormat(_))
+        ));
+
+        // Enzo CellMass derivation emits NaN for non-positive/NaN Density or dx.
+        let enzo_nan_cell = "\
+LengthUnits = 3.085677581491367e23
+DensityUnits = 1.0e-27
+TimeUnits = 1.0e15
+# ENZO_GRIDS
+x,y,z,dx,Density,Temperature
+0.5,0.5,0.5,0.1,NaN,1e4
+0.5,0.5,0.5,-0.1,1.0,1e4
+";
+        let raw_enzo_nan = parse_enzo_dataset(enzo_nan_cell, "nan_cell.enzo").unwrap();
+        assert!(raw_enzo_nan.columns["CellMass"][0].is_nan());
+        assert!(raw_enzo_nan.columns["CellMass"][1].is_nan());
+
+        // Enzo cosmological H0 > 1.0 (e.g. 70.0) normalized to little-h by removed duplicate block.
+        let enzo_h70 = "\
+ComovingCoordinates = 1
+CosmologyCurrentRedshift = 0.5
+CosmologyHubbleConstantNow = 70.0
+CosmologyOmegaMatterNow = 0.3
+CosmologyOmegaLambdaNow = 0.7
+LengthUnits = 3.085677581491367e23
+DensityUnits = 1.0e-27
+TimeUnits = 1.0e15
+# ENZO_GRIDS
+x,y,z,dx,Density,Temperature
+0.5,0.5,0.5,0.1,1.0,1e4
+";
+        let raw_enzo_h70 = parse_enzo_dataset(enzo_h70, "h70.enzo").unwrap();
+        let cosmo_h70 = raw_enzo_h70
+            .inferred_units
+            .cosmology
+            .expect("Enzo H0=70 should normalize to h=0.7");
+        assert_rel_close(cosmo_h70.h0_kms_mpc, 70.0, 1e-12, "enzo H0=70");
+
+        // 4. Tipsy star mass = f32::MAX must yield finite star luminosities.
+        let hdr = TipsyHeader {
+            time: 1.0,
+            nbodies: 2,
+            ndim: 3,
+            nsph: 1,
+            ndark: 0,
+            nstar: 1,
+            pad: 0,
+        };
+        let gas = [TipsyGasParticle {
+            mass: 1e5,
+            pos: [0.0; 3],
+            vel: [0.0; 3],
+            rho: 1e-26,
+            temp: 1e4,
+            hsmooth: 1.0,
+            metals: 0.01,
+            phi: 0.0,
+        }];
+        let star = [TipsyStarParticle {
+            mass: f32::MAX,
+            pos: [0.0; 3],
+            vel: [0.0; 3],
+            metals: 0.01,
+            tform: 1.0,
+            eps: 0.1,
+            phi: 0.0,
+        }];
+        let tipsy_bytes = write_tipsy_binary(&hdr, &gas, &[], &star, true).unwrap();
+        let raw_tipsy = parse_tipsy_binary(&tipsy_bytes, "max_star.tipsy").unwrap();
+        let sp = raw_tipsy.stars.unwrap();
+        assert!(sp.lum_g[0].is_finite() && sp.lum_r[0].is_finite() && sp.lum_i[0].is_finite());
+
+        // 5. build_histogram_1d_owned & diagnostics_from_gas_snapshot tolerate NaN/Inf/extremes.
+        let extreme_hist =
+            build_histogram_1d_owned("ext", "u", vec![f64::MIN, f64::NAN, f64::INFINITY, f64::MAX], 8);
+        assert!(extreme_hist.edges.iter().all(|v| v.is_finite()));
+
+        let raw_csv = parse_delimited_table("x,y,z,n_H,T_K\n1,2,3,0.01,1e4\n", "t.csv").unwrap();
+        let mapping = suggest_schema_mapping(&raw_csv.columns.keys().cloned().collect::<Vec<_>>());
+        let (mut snap, _) =
+            convert_to_gas_snapshot(&raw_csv, &mapping, &UnitConversionSpec::default(), None)
+                .unwrap();
+        snap.x_kpc = vec![f32::NAN];
+        snap.y_kpc = vec![f32::INFINITY];
+        snap.z_kpc = vec![0.0];
+        snap.nh_cm3 = vec![f32::INFINITY];
+        snap.temp_k = vec![f32::NAN];
+        snap.mass_msun = vec![f32::INFINITY];
+        let diag = diagnostics_from_gas_snapshot(&snap, DatasetFormat::TabularCsvTsv, vec![], 0.0)
+            .unwrap();
+        assert!(diag.log_nh_hist.edges.iter().all(|v| v.is_finite()));
+        assert!(diag.log_temp_hist.edges.iter().all(|v| v.is_finite()));
+        assert!(diag.log_mass_hist.edges.iter().all(|v| v.is_finite()));
+        assert!(diag.total_gas_mass_msun.is_finite());
+
+        // Mismatched shorter column vecs must not panic in diagnostics_from_gas_snapshot.
+        snap.nh_cm3.clear();
+        snap.temp_k.clear();
+        snap.mass_msun.clear();
+        let diag_short =
+            diagnostics_from_gas_snapshot(&snap, DatasetFormat::TabularCsvTsv, vec![], 0.0)
+                .unwrap();
+        assert_eq!(diag_short.num_gas_cells, 1);
+
+        // 6. convert_to_gas_snapshot handles NaN/Inf hydrogen_mass_fraction cleanly.
+        let mut units_nan_xh = UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms);
+        units_nan_xh.hydrogen_mass_fraction = f64::NAN;
+        let (snap_xh, _) = convert_to_gas_snapshot(&raw_csv, &mapping, &units_nan_xh, None).unwrap();
+        assert!(snap_xh.mass_msun[0].is_finite() && snap_xh.mass_msun[0] > 0.0);
+        units_nan_xh.hydrogen_mass_fraction = f64::INFINITY;
+        let (snap_inf_xh, _) =
+            convert_to_gas_snapshot(&raw_csv, &mapping, &units_nan_xh, None).unwrap();
+        assert!(snap_inf_xh.mass_msun[0].is_finite() && snap_inf_xh.mass_msun[0] > 0.0);
+
+        // 7. HoistedUnitFactors::thermal_to_temp_k handles huge finite x_e without returning 0.0.
+        let mut u_spec = UnitConversionSpec::from_preset(UnitPreset::Gadget4);
+        u_spec.thermal_unit = ThermalUnit::SpecificInternalEnergyCgs;
+        let hoisted = HoistedUnitFactors::from_spec(&u_spec);
+        let t_huge_xe = hoisted.thermal_to_temp_k(1.0e12, Some(1.0e308));
+        assert!(t_huge_xe.is_finite() && t_huge_xe > 0.0);
     }
 }
