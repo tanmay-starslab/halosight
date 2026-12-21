@@ -47,7 +47,8 @@ export interface CustomRayResult {
   retry?: boolean;
 }
 
-const isLocalObject = (obj: CosmicObject): boolean => Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
+const isLocalObject = (obj: CosmicObject): boolean =>
+  Boolean(obj.hdf5Path) || (typeof obj.id === 'string' && obj.id.startsWith('native-'));
 
 /**
  * Whether the active object can cast a custom two-point ray, with the status line the 3D card shows.
@@ -55,7 +56,7 @@ const isLocalObject = (obj: CosmicObject): boolean => Boolean(obj.hdf5Path) || o
  * line promises nothing. `ok` stays true after a procedural cast so the picker stays usable.
  */
 export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells | null): CustomRaySupport {
-  if (/synthetic|demo/i.test(obj.suite)) {
+  if (/synthetic|demo/i.test(obj.suite ?? '')) {
     return { ok: false, text: 'This snapshot is a synthetic demo; custom rays need real cell data.' };
   }
   if (obj.scale !== 'CGM' || obj.unit !== 'kpc') {
@@ -85,26 +86,60 @@ export function customRaySupport(obj: CosmicObject, lastCells?: CustomRayCells |
 }
 
 const finite3 = (p: unknown): p is Vec3 =>
-  Array.isArray(p) && p.length === 3 && p.every((x) => typeof x === 'number' && Number.isFinite(x));
+  Array.isArray(p) &&
+  p.length === 3 &&
+  typeof p[0] === 'number' &&
+  Number.isFinite(p[0]) &&
+  typeof p[1] === 'number' &&
+  Number.isFinite(p[1]) &&
+  typeof p[2] === 'number' &&
+  Number.isFinite(p[2]);
+
+const cleanVec3 = (p: Vec3): Vec3 => [p[0] === 0 ? 0 : p[0], p[1] === 0 ? 0 : p[1], p[2] === 0 ? 0 : p[2]];
+
+const normalizeAzimuthDeg = (deg: number): number => {
+  if (!Number.isFinite(deg)) return 0;
+  const norm = ((deg % 360) + 360) % 360;
+  return norm === 360 || norm === 0 ? 0 : norm;
+};
+
+/** Compute unit direction without overflow on extreme finite endpoints; null when zero-length or degenerate. */
+const unitDirection = (p0: Vec3, p1: Vec3): { n: Vec3; L: number; scaled: boolean } | null => {
+  let d: Vec3 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+  let L = Math.hypot(d[0], d[1], d[2]);
+  let scaled = false;
+  if (!Number.isFinite(L)) {
+    d = [p1[0] * 0.5 - p0[0] * 0.5, p1[1] * 0.5 - p0[1] * 0.5, p1[2] * 0.5 - p0[2] * 0.5];
+    L = Math.hypot(d[0], d[1], d[2]);
+    scaled = true;
+  }
+  if (!Number.isFinite(L) || L === 0) return null;
+  const n: Vec3 = [d[0] / L, d[1] / L, d[2] / L];
+  if (!finite3(n)) return null;
+  return { n, L, scaled };
+};
 
 /** Validate a `cgs:custom-ray` message (it crosses the iframe boundary, so nothing in it is trusted). */
 export function validateCustomRay(
   msg: unknown,
 ): { ok: true; ray: CustomRayRequest } | { ok: false; error: string } {
-  const m = (msg ?? {}) as Record<string, unknown>;
+  if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+    return { ok: false, error: 'invalid ray id' };
+  }
+  const m = msg as Record<string, unknown>;
   const id = typeof m.id === 'string' ? m.id.trim() : '';
   if (!/^cust_[0-9a-f]{10}$/.test(id)) return { ok: false, error: 'invalid ray id' };
   if (!finite3(m.p0_kpc) || !finite3(m.p1_kpc)) return { ok: false, error: 'endpoints must be 3 finite numbers each' };
-  const p0 = [...m.p0_kpc] as Vec3;
-  const p1 = [...m.p1_kpc] as Vec3;
+  const p0 = cleanVec3(m.p0_kpc);
+  const p1 = cleanVec3(m.p1_kpc);
   for (const [name, p] of [['p0', p0], ['p1', p1]] as const) {
     const r = Math.hypot(...p);
-    if (r > CUSTOM_RAY_R_MAX_KPC + 0.05) {
+    if (!(r <= CUSTOM_RAY_R_MAX_KPC + 0.05)) {
       return { ok: false, error: `${name}: |p| = ${r.toFixed(1)} kpc exceeds ${CUSTOM_RAY_R_MAX_KPC} kpc` };
     }
   }
   const L = Math.hypot(p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]);
-  if (!(L >= CUSTOM_RAY_L_MIN_KPC && L <= CUSTOM_RAY_L_MAX_KPC)) {
+  if (!(Number.isFinite(L) && L >= CUSTOM_RAY_L_MIN_KPC && L <= CUSTOM_RAY_L_MAX_KPC)) {
     return {
       ok: false,
       error: `length ${L.toFixed(1)} kpc outside [${CUSTOM_RAY_L_MIN_KPC}, ${CUSTOM_RAY_L_MAX_KPC}] kpc`,
@@ -115,39 +150,80 @@ export function validateCustomRay(
 
 /** Catalog entry for a custom ray: exact endpoints plus the closest-approach b and angles derived from them. */
 export function customRayEntry(ray: CustomRayRequest): HostedSightlineEntry {
-  const { p0, p1 } = ray;
-  const d: Vec3 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-  const L = Math.hypot(...d);
-  const n: Vec3 = [d[0] / L, d[1] / L, d[2] / L];
-  const t = -(p0[0] * n[0] + p0[1] * n[1] + p0[2] * n[2]);
-  const c: Vec3 = [p0[0] + t * n[0], p0[1] + t * n[1], p0[2] + t * n[2]];
+  const id = typeof ray?.id === 'string' ? ray.id : '';
+  if (!finite3(ray?.p0) || !finite3(ray?.p1)) {
+    return {
+      id,
+      orientation: 'custom',
+      b_kpc: 0,
+      azimuth_deg: 0,
+      inclination_deg: 90,
+      source: CUSTOM_RAY_SOURCE,
+      p0: [0, 0, 0],
+      p1: [0, 0, 0],
+    };
+  }
+  const p0 = cleanVec3(ray.p0);
+  const p1 = cleanVec3(ray.p1);
+  const dir = unitDirection(p0, p1);
+  let c: Vec3 = p0;
+  let inc = 90;
+  if (dir) {
+    const { n, scaled } = dir;
+    const pBase: Vec3 = scaled ? [p0[0] * 0.5, p0[1] * 0.5, p0[2] * 0.5] : p0;
+    const t = -(pBase[0] * n[0] + pBase[1] * n[1] + pBase[2] * n[2]);
+    const cBase: Vec3 = [pBase[0] + t * n[0], pBase[1] + t * n[1], pBase[2] + t * n[2]];
+    const cRaw: Vec3 = scaled ? [cBase[0] * 2, cBase[1] * 2, cBase[2] * 2] : cBase;
+    if (finite3(cRaw)) c = cleanVec3(cRaw);
+    const incRaw = (Math.acos(Math.min(1, Math.abs(n[2]))) * 180) / Math.PI;
+    if (Number.isFinite(incRaw)) inc = incRaw;
+  }
+  const bRaw = Math.hypot(c[0], c[1], c[2]);
   const az = (Math.atan2(c[1], c[0]) * 180) / Math.PI;
-  const inc = (Math.acos(Math.min(1, Math.abs(n[2]))) * 180) / Math.PI;
   return {
-    id: ray.id,
+    id,
     orientation: 'custom',
-    b_kpc: Math.hypot(...c),
-    azimuth_deg: (az + 360) % 360,
+    b_kpc: Number.isFinite(bRaw) ? bRaw : 0,
+    azimuth_deg: normalizeAzimuthDeg(az),
     inclination_deg: Math.max(5, Math.min(175, inc)),
     source: CUSTOM_RAY_SOURCE,
-    p0: [...p0] as Vec3,
-    p1: [...p1] as Vec3,
+    p0,
+    p1,
   };
 }
 
 /** Whether the selected local sightline (not the ray sliders) supplies the b shown in Spectra: a survey, or a lone custom ray. */
-export const localSurveyOwnsImpact = (entries: HostedSightlineEntry[]): boolean =>
-  entries.length > 1 || entries[0]?.source === CUSTOM_RAY_SOURCE;
+export const localSurveyOwnsImpact = (entries: HostedSightlineEntry[]): boolean => {
+  if (!Array.isArray(entries)) return false;
+  let count = 0;
+  let first: HostedSightlineEntry | undefined;
+  const seenIds = new Set<string>();
+  for (const e of entries) {
+    if (!e || typeof e !== 'object' || Array.isArray(e)) continue;
+    if (typeof e.id === 'string' && e.id.length > 0) {
+      if (seenIds.has(e.id)) continue;
+      seenIds.add(e.id);
+    }
+    if (count === 0) first = e;
+    count += 1;
+  }
+  return count > 1 || first?.source === CUSTOM_RAY_SOURCE;
+};
 
-export const customRayProvenanceLabel = (n: number): string =>
-  n > 1 ? `Custom two-point ray on local cells (${n} rays this session)` : 'Custom two-point ray on local cells';
+const sessionRayCount = (n: number): number => (Number.isFinite(n) && n > 1 ? Math.floor(n) : 1);
+
+export const customRayProvenanceLabel = (n: number): string => {
+  const count = sessionRayCount(n);
+  return count > 1 ? `Custom two-point ray on local cells (${count} rays this session)` : 'Custom two-point ray on local cells';
+};
 
 /** Label and cache status for a hosted object's custom ray, from what its cast was on (`undefined`: not cast yet, `null`: cast but unconfirmed). */
 export function hostedCustomRayMeta(
   cells: CustomRayCells | null | undefined,
   n: number,
 ): { provenanceLabel: string; cacheStatus: string } {
-  const count = n > 1 ? ` (${n} rays this session)` : '';
+  const rayCount = sessionRayCount(n);
+  const count = rayCount > 1 ? ` (${rayCount} rays this session)` : '';
   if (cells === 'simulation') {
     return { provenanceLabel: `Hosted Option B (HF) custom ray${count}`, cacheStatus: 'HOSTED-OPTION-B' };
   }
@@ -177,6 +253,9 @@ export function customRayOutcome(res: {
   fallbackReason?: string | null;
   error?: string | null;
 }): CustomRayResult {
+  if (!res || typeof res !== 'object') {
+    return { ok: false, message: 'the server did not cast the ray' };
+  }
   const procedural = (message: string): CustomRayResult => ({
     ok: false,
     message: res.fallbackReason
@@ -193,12 +272,14 @@ export function customRayOutcome(res: {
   if (res.source !== 'rust-local') {
     return { ok: false, message: `the server did not cast the ray${res.error ? ` (${res.error})` : ''}` };
   }
-  const fmt = res.provenanceCapsule?.snapshot_format ?? '';
-  if (res.dataProvenance === 'procedural_stand_in' || /synthetic/i.test(fmt) || res.serverSynthetic === true) {
+  const rawFmt = res.provenanceCapsule?.snapshot_format;
+  const fmt = typeof rawFmt === 'string' ? rawFmt.trim() : '';
+  const dataProvenance = typeof res.dataProvenance === 'string' ? res.dataProvenance.trim() : '';
+  if (dataProvenance === 'procedural_stand_in' || /synthetic/i.test(fmt) || res.serverSynthetic === true) {
     return procedural('spectra are the procedural stand-in, not simulation data');
   }
-  if (res.dataProvenance && res.dataProvenance !== 'simulation_cells') {
-    return { ok: false, message: `the server reported ${res.dataProvenance}, not a cast on simulation cells` };
+  if (dataProvenance && dataProvenance !== 'simulation_cells') {
+    return { ok: false, message: `the server reported ${dataProvenance}, not a cast on simulation cells` };
   }
   if (!fmt) return { ok: false, message: 'the server returned no snapshot provenance, so the cells cannot be confirmed' };
   if (res.serverSource === 'hosted_option_b') {
@@ -214,40 +295,92 @@ export function projectEndpointsTo2DMap(
   axis: Map2DAxisId,
   mapHalfExtentKpc: number,
 ): ProjectedRay2D {
-  const h = mapHalfExtentKpc > 0 ? mapHalfExtentKpc : 1;
+  if (!finite3(p0) || !finite3(p1)) {
+    return {
+      nx: 0,
+      ny: 0,
+      bNorm: 0,
+      bProjNorm: 0,
+      dirX: 0,
+      dirY: 0,
+      startNx: 0,
+      startNy: 0,
+      endNx: 0,
+      endNy: 0,
+      inBounds: false,
+    };
+  }
+  const h = Number.isFinite(mapHalfExtentKpc) && mapHalfExtentKpc > 0 ? mapHalfExtentKpc : 1;
   const u = (p: Vec3) => (axis === 'yz' ? p[1] : p[0]) / h;
   const v = (p: Vec3) => (axis === 'xy' ? p[1] : p[2]) / h;
-  const d: Vec3 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-  const L2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] || 1;
-  const t = Math.max(0, Math.min(1, -(p0[0] * d[0] + p0[1] * d[1] + p0[2] * d[2]) / L2));
-  const c: Vec3 = [p0[0] + t * d[0], p0[1] + t * d[1], p0[2] + t * d[2]];
-  const nx = u(c);
-  const ny = v(c);
-  const startNx = u(p0);
-  const startNy = v(p0);
-  const endNx = u(p1);
-  const endNy = v(p1);
-  const dl = Math.hypot(endNx - startNx, endNy - startNy) || 1;
+  const dir = unitDirection(p0, p1);
+  let c: Vec3 = p0;
+  if (dir) {
+    const { n, L, scaled } = dir;
+    const pBase: Vec3 = scaled ? [p0[0] * 0.5, p0[1] * 0.5, p0[2] * 0.5] : p0;
+    const s = -(pBase[0] * n[0] + pBase[1] * n[1] + pBase[2] * n[2]);
+    const t = Number.isFinite(s) ? Math.max(0, Math.min(1, s / L)) : 0;
+    const dStep: Vec3 = scaled
+      ? [p1[0] * 0.5 - p0[0] * 0.5, p1[1] * 0.5 - p0[1] * 0.5, p1[2] * 0.5 - p0[2] * 0.5]
+      : [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+    const cRaw: Vec3 = scaled
+      ? [(pBase[0] + t * dStep[0]) * 2, (pBase[1] + t * dStep[1]) * 2, (pBase[2] + t * dStep[2]) * 2]
+      : [p0[0] + t * dStep[0], p0[1] + t * dStep[1], p0[2] + t * dStep[2]];
+    if (finite3(cRaw)) c = cRaw;
+  }
+  const rawNx = u(c);
+  const rawNy = v(c);
+  const rawStartNx = u(p0);
+  const rawStartNy = v(p0);
+  const rawEndNx = u(p1);
+  const rawEndNy = v(p1);
+  const nx = Number.isFinite(rawNx) ? rawNx : 0;
+  const ny = Number.isFinite(rawNy) ? rawNy : 0;
+  const startNx = Number.isFinite(rawStartNx) ? rawStartNx : 0;
+  const startNy = Number.isFinite(rawStartNy) ? rawStartNy : 0;
+  const endNx = Number.isFinite(rawEndNx) ? rawEndNx : 0;
+  const endNy = Number.isFinite(rawEndNy) ? rawEndNy : 0;
+  const dx = endNx - startNx;
+  const dy = endNy - startNy;
+  const dl = Math.hypot(dx, dy);
+  const dirOk = Number.isFinite(dl) && dl > 0;
+  const rawBNorm = Math.hypot(c[0], c[1], c[2]) / h;
+  const rawBProjNorm = Math.hypot(rawNx, rawNy);
   return {
     nx,
     ny,
-    bNorm: Math.hypot(...c) / h,
-    bProjNorm: Math.hypot(nx, ny),
-    dirX: (endNx - startNx) / dl,
-    dirY: (endNy - startNy) / dl,
+    bNorm: Number.isFinite(rawBNorm) ? rawBNorm : 0,
+    bProjNorm: Number.isFinite(rawBProjNorm) ? rawBProjNorm : 0,
+    dirX: dirOk ? dx / dl : 0,
+    dirY: dirOk ? dy / dl : 0,
     startNx,
     startNy,
     endNx,
     endNy,
-    inBounds: Math.abs(nx) <= 1 && Math.abs(ny) <= 1,
+    inBounds: Number.isFinite(rawNx) && Number.isFinite(rawNy) && Math.abs(rawNx) <= 1 && Math.abs(rawNy) <= 1,
   };
 }
 
 /* Custom rays cast this session, by object, so the 2D map can draw the exact segment Spectra and 3D use. */
-const castRays = new Map<string, HostedSightlineEntry>();
+const castRays = new Map<string, Map<string, HostedSightlineEntry>>();
 export function rememberCustomRay(objectId: string, entry: HostedSightlineEntry): void {
-  castRays.set(`${objectId}|${entry.id}`, entry);
+  if (typeof objectId !== 'string' || objectId.length === 0) return;
+  if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string' || entry.id.length === 0) return;
+  if (!Number.isFinite(entry.b_kpc)) return;
+  if (entry.azimuth_deg !== undefined && !Number.isFinite(entry.azimuth_deg)) return;
+  if (entry.inclination_deg !== undefined && !Number.isFinite(entry.inclination_deg)) return;
+  if (entry.p0 !== undefined && !finite3(entry.p0)) return;
+  if (entry.p1 !== undefined && !finite3(entry.p1)) return;
+  let byObject = castRays.get(objectId);
+  if (!byObject) {
+    byObject = new Map<string, HostedSightlineEntry>();
+    castRays.set(objectId, byObject);
+  }
+  byObject.set(entry.id, entry);
 }
 export function customRayFor(objectId: string, sid: string | null): HostedSightlineEntry | null {
-  return sid ? castRays.get(`${objectId}|${sid}`) ?? null : null;
+  if (typeof objectId !== 'string' || objectId.length === 0 || typeof sid !== 'string' || sid.length === 0) {
+    return null;
+  }
+  return castRays.get(objectId)?.get(sid) ?? null;
 }
