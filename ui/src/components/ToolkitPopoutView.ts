@@ -342,6 +342,7 @@ export class ToolkitPopoutView {
   private fitsPath: string | null = null;
   private peerCount = 0;
   private currentDeck = '';
+  private destroyed = false;
   private unsubscribers: Array<() => void> = [];
 
   constructor(private readonly opts: ToolkitPopoutViewOptions = {}) {
@@ -391,12 +392,13 @@ export class ToolkitPopoutView {
   }
 
   setToolkit(toolkitId: string | null): boolean {
+    if (this.destroyed) return false;
     const spec = toolkitId ? getToolkitById(toolkitId) : null;
     this.activeSpec = spec;
     this.el.classList.toggle('active', spec !== null);
     if (spec) {
       this.el.dataset.toolkitId = spec.id;
-      void fetchBackendsStatus();
+      void fetchBackendsStatus().catch(() => {});
       if (this.renderedToolkitId !== spec.id) {
         this.buildDom(spec);
       } else {
@@ -416,6 +418,7 @@ export class ToolkitPopoutView {
   }
 
   setFitsPath(fitsPath: string | null): void {
+    if (this.destroyed) return;
     this.fitsPath = fitsPath;
     if (this.activeSpec) {
       this.updateDynamicSlots();
@@ -614,6 +617,7 @@ export class ToolkitPopoutView {
   }
 
   private updateDynamicSlots(): void {
+    if (this.destroyed) return;
     const spec = this.activeSpec;
     if (!spec) return;
     if (this.renderedToolkitId !== spec.id) {
@@ -693,11 +697,18 @@ export class ToolkitPopoutView {
   }
 
   destroy(): void {
+    this.destroyed = true;
     for (const unsub of this.unsubscribers) {
       unsub();
     }
     this.unsubscribers = [];
     this.activeSpec = null;
+    this.renderedToolkitId = null;
+    this.currentDeck = '';
+    this.fitsPath = null;
+    this.el.classList.remove('active');
+    delete this.el.dataset.toolkitId;
+    this.el.innerHTML = '';
     this.el.remove();
   }
 }
