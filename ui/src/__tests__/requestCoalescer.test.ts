@@ -497,3 +497,212 @@ describe('coreClient + managedEnvs status coalescing & env-mutation invalidation
     assert.match(managedEnvsSectionSrc, /fetchEnvs\(true,\s*\{\s*signal:\s*ctrl\.signal,\s*refresh:\s*force\s*\}\)/);
   });
 });
+
+describe('RequestCoalescer hardening', () => {
+  it('cleans up immediately on synchronous throw, propagates error, and allows immediate retry', async () => {
+    const coalescer = new RequestCoalescer({ defaultTtlMs: 15_000 });
+    let calls = 0;
+    const p1 = coalescer.get('/api/sync-fail', () => {
+      calls += 1;
+      throw new Error('sync boom');
+    });
+    // Must not leave a dead entry in inflight even before microtasks drain
+    assert.equal(coalescer.inflightCount(), 0);
+    assert.equal(coalescer.size(), 0);
+
+    const p2 = coalescer.get('/api/sync-fail', async () => {
+      calls += 1;
+      return { recovered: true };
+    });
+    await assert.rejects(p1, /sync boom/);
+    assert.deepEqual(await p2, { recovered: true });
+    assert.equal(calls, 2);
+    assert.equal(coalescer.inflightCount(), 0);
+  });
+
+  it('propagates non-Error rejection values identically to all coalesced callers', async () => {
+    const coalescer = new RequestCoalescer({ defaultTtlMs: 15_000 });
+    let rejectFetch!: (reason?: unknown) => void;
+    const fetcher = () =>
+      new Promise<unknown>((_res, rej) => {
+        rejectFetch = rej;
+      });
+    const p1 = coalescer.get('/api/non-error', fetcher);
+    const p2 = coalescer.get('/api/non-error', fetcher);
+    rejectFetch('plain-string-error');
+    const results = await Promise.allSettled([p1, p2]);
+    assert.deepEqual(results, [
+      { status: 'rejected', reason: 'plain-string-error' },
+      { status: 'rejected', reason: 'plain-string-error' },
+    ]);
+    assert.equal(coalescer.inflightCount(), 0);
+    assert.equal(coalescer.size(), 0);
+  });
+
+  it('isolates throwing shared controller abort without crashing or hanging callers', async () => {
+    const coalescer = new RequestCoalescer({ defaultTtlMs: 15_000 });
+    const origAbort = AbortController.prototype.abort;
+    const callerCtrl = new AbortController();
+    let threwForShared = false;
+    AbortController.prototype.abort = function (this: AbortController, reason?: unknown) {
+      if (this !== callerCtrl) {
+        threwForShared = true;
+        throw new Error('abort exploded');
+      }
+      return origAbort.call(this, reason);
+    };
+    try {
+      const p = coalescer.get(
+        '/api/throwing-abort',
+        (_url, sharedSignal) =>
+          new Promise<{ ok: boolean }>(() => {
+            assert.equal(sharedSignal.aborted, false);
+          }),
+        { signal: callerCtrl.signal },
+      );
+      callerCtrl.abort();
+      await assert.rejects(p, (err: unknown) => err instanceof Error && err.name === 'AbortError');
+      assert.equal(threwForShared, true);
+      assert.equal(coalescer.inflightCount(), 0);
+    } finally {
+      AbortController.prototype.abort = origAbort;
+    }
+  });
+
+  it('normalizes bare refresh flags, trailing ampersands, and preserves non-refresh params', () => {
+    assert.equal(
+      appendRefreshQueryParam('/api/envs?refresh'),
+      '/api/envs?refresh=true',
+    );
+    assert.equal(
+      appendRefreshQueryParam('/api/envs?foo=1&refresh&bar=2#h'),
+      '/api/envs?foo=1&refresh=true&bar=2#h',
+    );
+    assert.equal(
+      appendRefreshQueryParam('/api/envs?foo=1&'),
+      '/api/envs?foo=1&refresh=true',
+    );
+    assert.equal(
+      appendRefreshQueryParam('/api/envs?norefresh=1&refresh_token=abc'),
+      '/api/envs?norefresh=1&refresh_token=abc&refresh=true',
+    );
+  });
+
+  it('clears warm cache on successful refresh with ttlMs=0 but preserves it if refresh fails', async () => {
+    const coalescer = new RequestCoalescer({ defaultTtlMs: 15_000 });
+    await coalescer.get('/api/item', async () => ({ v: 1 }));
+    assert.deepEqual(coalescer.peek('/api/item'), { v: 1 });
+
+    await assert.rejects(
+      coalescer.get(
+        '/api/item',
+        async () => {
+          throw new Error('temp error');
+        },
+        { refresh: true, ttlMs: 0 },
+      ),
+      /temp error/,
+    );
+    assert.deepEqual(coalescer.peek('/api/item'), { v: 1 });
+
+    const fresh = await coalescer.get('/api/item', async () => ({ v: 2 }), {
+      refresh: true,
+      ttlMs: 0,
+    });
+    assert.deepEqual(fresh, { v: 2 });
+    assert.equal(coalescer.peek('/api/item'), undefined);
+  });
+
+  it('safely defaults non-finite options, ignores empty-string invalidation, and guards prototype keys', async () => {
+    const coalescer = new RequestCoalescer({
+      defaultTtlMs: Number.NaN,
+      maxEntries: Number.NaN,
+    });
+    for (let i = 0; i < 140; i++) {
+      await coalescer.get(`/api/k/${i}`, async () => i);
+    }
+    assert.equal(coalescer.size(), 128);
+
+    // Empty-string prefix must not wipe the entire cache
+    coalescer.invalidate('');
+    assert.equal(coalescer.size(), 128);
+
+    // Prototype keys work cleanly without colliding with Object.prototype
+    const protoKeys = ['__proto__', 'constructor', 'toString'];
+    for (const k of protoKeys) {
+      assert.equal(await coalescer.get(k, async () => `val:${k}`), `val:${k}`);
+      assert.equal(coalescer.peek(k), `val:${k}`);
+    }
+
+    // Invalid opts.ttlMs = NaN skips caching instead of storing NaN expiry
+    assert.equal(
+      await coalescer.get('/api/nan-ttl', async () => 'x', { ttlMs: Number.NaN }),
+      'x',
+    );
+    assert.equal(coalescer.peek('/api/nan-ttl'), undefined);
+
+    // Global invalidate() with no arguments clears all entries
+    coalescer.invalidate();
+    assert.equal(coalescer.size(), 0);
+  });
+
+  it('prevents out-of-order superseded refreshes from overwriting the latest cache entry', async () => {
+    const coalescer = new RequestCoalescer({ defaultTtlMs: 15_000 });
+    const resolvers: Array<(v: { seq: number }) => void> = [];
+    const makeFetcher = () => () =>
+      new Promise<{ seq: number }>((res) => {
+        resolvers.push(res);
+      });
+
+    const p1 = coalescer.get('/api/race', makeFetcher());
+    const p2 = coalescer.get('/api/race', makeFetcher(), { refresh: true });
+    const p3 = coalescer.get('/api/race', makeFetcher(), { refresh: true });
+
+    resolvers[2]({ seq: 3 });
+    assert.deepEqual(await p3, { seq: 3 });
+    resolvers[1]({ seq: 2 });
+    assert.deepEqual(await p2, { seq: 2 });
+    resolvers[0]({ seq: 1 });
+    assert.deepEqual(await p1, { seq: 1 });
+
+    assert.deepEqual(coalescer.peek('/api/race'), { seq: 3 });
+    assert.equal(coalescer.inflightCount(), 0);
+  });
+
+  it('snapshots invalidation listeners so unsubscribe/add/throw during emit are safe', () => {
+    const coalescer = new RequestCoalescer();
+    const events: string[] = [];
+    let unsubSecond = () => {};
+    let addedDuringEmitCalls = 0;
+
+    coalescer.onInvalidate(() => {
+      events.push('first-throws');
+      unsubSecond();
+      coalescer.onInvalidate(() => {
+        addedDuringEmitCalls += 1;
+      });
+      throw new Error('listener boom');
+    });
+    unsubSecond = coalescer.onInvalidate(() => {
+      events.push('second');
+    });
+    coalescer.onInvalidate((p) => {
+      events.push(`third:${p ?? 'all'}`);
+    });
+
+    coalescer.invalidate('/api/foo');
+    assert.deepEqual(events, ['first-throws', 'third:/api/foo']);
+    assert.equal(addedDuringEmitCalls, 0);
+  });
+
+  it('prevents synchronously invalidated or superseded re-entrant fetches from polluting cache', async () => {
+    const coalescer = new RequestCoalescer({ defaultTtlMs: 15_000 });
+    const val = await coalescer.get('/api/sync-inv', async () => {
+      coalescer.invalidate('/api/sync-inv');
+      return { stale: true };
+    });
+    assert.deepEqual(val, { stale: true });
+    assert.equal(coalescer.peek('/api/sync-inv'), undefined);
+    assert.equal(coalescer.inflightCount(), 0);
+  });
+});

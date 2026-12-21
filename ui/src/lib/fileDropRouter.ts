@@ -64,25 +64,71 @@ export interface ParsedSpectrumTable {
   rowCount: number;
 }
 
+function stripControlChars(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+function dirKeyOfPath(pathOrName: string): string {
+  const cleaned = stripControlChars(pathOrName).trim().replace(/[\\/]+$/, '');
+  const lastSep = Math.max(cleaned.lastIndexOf('/'), cleaned.lastIndexOf('\\'));
+  if (lastSep < 0) return '';
+  const dir = cleaned.slice(0, lastSep).replace(/\\/g, '/').replace(/\/+$/, '');
+  return dir || (cleaned.startsWith('/') || cleaned.startsWith('\\') ? '/' : '');
+}
+
 export function basenameOfPath(pathOrName: string): string {
-  const cleaned = pathOrName.replace(/[\\/]+$/, '');
+  if (typeof pathOrName !== 'string') return '';
+  const cleaned = stripControlChars(pathOrName).trim().replace(/[\\/]+$/, '');
+  if (!cleaned) return '';
   const parts = cleaned.split(/[\\/]/);
-  return parts[parts.length - 1] || cleaned || pathOrName;
+  const last = (parts[parts.length - 1] ?? '').trim();
+  if (!last || last === '.' || last === '..') return '';
+  return last;
 }
 
 export function extractFileExtension(filenameOrPath: string): string {
   const base = basenameOfPath(filenameOrPath).trim().toLowerCase();
-  if (base.endsWith('.fits.gz')) return '.fits.gz';
-  if (base.endsWith('.fit.gz')) return '.fit.gz';
-  if (base.endsWith('.fts.gz')) return '.fts.gz';
+  if (base.length > 8 && base.endsWith('.fits.gz')) return '.fits.gz';
+  if (base.length > 7 && base.endsWith('.fit.gz')) return '.fit.gz';
+  if (base.length > 7 && base.endsWith('.fts.gz')) return '.fts.gz';
   const dotIdx = base.lastIndexOf('.');
   if (dotIdx <= 0 || dotIdx === base.length - 1) return '';
   return base.slice(dotIdx);
 }
 
 export function classifyDroppedFile(filenameOrPath: string): DroppedFileRoute {
+  if (typeof filenameOrPath !== 'string' || filenameOrPath.includes('\0')) {
+    return {
+      category: 'unknown',
+      targetWorkspace: 'cgm',
+      loader: 'universal-importer',
+      label: 'Unsupported File',
+      filename: typeof filenameOrPath === 'string' ? basenameOfPath(filenameOrPath) : '',
+      extension: '',
+      supported: false,
+    };
+  }
   const filename = basenameOfPath(filenameOrPath).trim();
+  if (!filename) {
+    return {
+      category: 'unknown',
+      targetWorkspace: 'cgm',
+      loader: 'universal-importer',
+      label: 'Unsupported File',
+      filename: '',
+      extension: '',
+      supported: false,
+    };
+  }
   const ext = extractFileExtension(filename);
+  const sanitizedPath = stripControlChars(filenameOrPath).trim().replace(/[\\/]+$/, '');
 
   if (
     ext === '.fits' ||
@@ -108,7 +154,7 @@ export function classifyDroppedFile(filenameOrPath: string): DroppedFileRoute {
     ext === '.h5' ||
     ext === '.cgs1' ||
     ext === '.cgs-snap' ||
-    /(?:^|[\\/])(?:snapdir[_-][^\\/]*|output_\d+[^\\/]*)$/i.test(filenameOrPath.trim().replace(/[\\/]+$/, ''))
+    /(?:^|[\\/])(?:snapdir[_-][^\\/]*|output_\d+[^\\/]*)$/i.test(sanitizedPath)
   ) {
     return {
       category: 'hdf5',
@@ -226,11 +272,12 @@ export interface BrowserDropFileLike {
 export function parseHdf5ShardName(
   filenameOrPath: string,
 ): { groupKey: string; shardIndex: number } | null {
+  if (typeof filenameOrPath !== 'string' || filenameOrPath.includes('\0')) return null;
   const base = basenameOfPath(filenameOrPath).trim();
   const match = base.match(/^(.+)\.(\d+)\.(hdf5|h5)$/i);
   if (!match) return null;
   const shardIndex = Number.parseInt(match[2], 10);
-  if (!Number.isFinite(shardIndex)) return null;
+  if (!Number.isSafeInteger(shardIndex) || shardIndex < 0) return null;
   return {
     groupKey: `${match[1].toLowerCase()}.${match[3].toLowerCase()}`,
     shardIndex,
@@ -255,12 +302,16 @@ export function planMultiFileDrop<T>(
   items: readonly T[],
   getName: (item: T) => string,
 ): MultiFileDropPlan<T> {
+  if (!Array.isArray(items) || typeof getName !== 'function') {
+    return { routes: [], unsupported: [], collapsedShardGroups: 0 };
+  }
   const supported: DroppedFileEntry<T>[] = [];
   const unsupported: DroppedFileEntry<T>[] = [];
 
   for (const item of items) {
+    if (item === null || item === undefined) continue;
     const name = getName(item);
-    if (typeof name !== 'string' || name.trim().length === 0) continue;
+    if (typeof name !== 'string' || basenameOfPath(name).length === 0) continue;
     const route = classifyDroppedFile(name);
     const entry: DroppedFileEntry<T> = { item, name, route };
     if (route.supported) {
@@ -270,7 +321,8 @@ export function planMultiFileDrop<T>(
     }
   }
 
-  // Collapse multi-shard HDF5 drops (e.g. snap_099.0.hdf5 + snap_099.1.hdf5) to the lowest shard index.
+  // Collapse multi-shard HDF5 drops (e.g. snap_099.0.hdf5 + snap_099.1.hdf5) to the lowest shard index
+  // within the same directory so identically named snapshots in separate folders stay distinct.
   const shardGroups = new Map<string, Array<{ entry: DroppedFileEntry<T>; shardIndex: number; order: number }>>();
   const deduped: Array<{ entry: DroppedFileEntry<T>; order: number }> = [];
 
@@ -278,9 +330,10 @@ export function planMultiFileDrop<T>(
     if (entry.route.category === 'hdf5') {
       const shard = parseHdf5ShardName(entry.name);
       if (shard) {
-        const list = shardGroups.get(shard.groupKey) ?? [];
+        const scopedKey = `${dirKeyOfPath(entry.name)}\0${shard.groupKey}`;
+        const list = shardGroups.get(scopedKey) ?? [];
         list.push({ entry, shardIndex: shard.shardIndex, order });
-        shardGroups.set(shard.groupKey, list);
+        shardGroups.set(scopedKey, list);
         return;
       }
     }
@@ -325,7 +378,8 @@ export function isBrowserDirectoryEntry(
       // fall through to 0-byte heuristic
     }
   }
-  const ext = extractFileExtension(file.name);
+  if (!file || typeof file !== 'object') return false;
+  const ext = extractFileExtension(typeof file.name === 'string' ? file.name : '');
   return file.size === 0 && (file.type ?? '') === '' && ext === '';
 }
 
@@ -339,10 +393,11 @@ export function isSupportedDroppedFile(filenameOrPath: string): boolean {
 }
 
 export function pickPrimaryDroppedFile(names: readonly string[]): DroppedFileRoute | null {
-  const cleaned = names.filter((n) => typeof n === 'string' && n.trim().length > 0);
+  if (!Array.isArray(names)) return null;
+  const cleaned = names.filter((n) => typeof n === 'string' && basenameOfPath(n).length > 0);
   if (cleaned.length === 0) return null;
   const plan = planMultiFileDrop(cleaned, (n) => n);
-  return plan.routes[0]?.route ?? plan.unsupported[0]?.route ?? classifyDroppedFile(cleaned[0]);
+  return plan.routes[0]?.route ?? plan.unsupported[0]?.route ?? null;
 }
 
 export interface DroppedFileSizeCheck {
@@ -367,40 +422,74 @@ export function getMaxDroppedBytesForCategory(category: DroppedFileCategory): nu
 
 export function checkDroppedFileSize(
   fileOrSize: Pick<BrowserDropFileLike, 'name' | 'size'>,
-  route: DroppedFileRoute = classifyDroppedFile(fileOrSize.name),
+  route?: DroppedFileRoute,
 ): DroppedFileSizeCheck {
-  const maxBytes = getMaxDroppedBytesForCategory(route.category);
-  const actualBytes = Number.isFinite(fileOrSize.size) && fileOrSize.size >= 0 ? fileOrSize.size : 0;
-  if (maxBytes === null || actualBytes <= maxBytes) {
-    return { allowed: true, maxBytes: maxBytes ?? Number.POSITIVE_INFINITY, actualBytes };
+  if (!fileOrSize || typeof fileOrSize !== 'object') {
+    return {
+      allowed: false,
+      maxBytes: 0,
+      actualBytes: 0,
+      title: 'Invalid dropped file',
+      message: 'No file metadata was provided',
+    };
+  }
+  const resolvedRoute =
+    route ?? classifyDroppedFile(typeof fileOrSize.name === 'string' ? fileOrSize.name : '');
+  const displayName = resolvedRoute.filename || 'file';
+  const maxBytes = getMaxDroppedBytesForCategory(resolvedRoute.category);
+  const rawSize = fileOrSize.size;
+  if (typeof rawSize !== 'number' || Number.isNaN(rawSize) || rawSize < 0) {
+    return {
+      allowed: false,
+      maxBytes: maxBytes ?? 0,
+      actualBytes: 0,
+      title: 'Invalid file size',
+      message: `${displayName} reported an invalid size`,
+    };
+  }
+  const actualBytes = rawSize;
+  if (maxBytes === null) {
+    if (!Number.isFinite(actualBytes)) {
+      return {
+        allowed: false,
+        maxBytes: 0,
+        actualBytes,
+        title: 'Invalid file size',
+        message: `${displayName} reported an invalid size`,
+      };
+    }
+    return { allowed: true, maxBytes: Number.POSITIVE_INFINITY, actualBytes };
+  }
+  if (actualBytes <= maxBytes) {
+    return { allowed: true, maxBytes, actualBytes };
   }
   const limitMb = Math.round(maxBytes / (1024 * 1024));
-  const actualMb = (actualBytes / (1024 * 1024)).toFixed(1);
-  if (route.category === 'fits') {
+  const actualMb = Number.isFinite(actualBytes) ? (actualBytes / (1024 * 1024)).toFixed(1) : 'infinite';
+  if (resolvedRoute.category === 'fits') {
     return {
       allowed: false,
       maxBytes,
       actualBytes,
       title: 'FITS file too large for quick 2D loader',
-      message: `${route.filename} (${actualMb} MB) exceeds ${limitMb} MB; open in IFU Cube for streaming`,
+      message: `${displayName} (${actualMb} MB) exceeds ${limitMb} MB; open in IFU Cube for streaming`,
     };
   }
-  if (route.category === 'ds9-region') {
+  if (resolvedRoute.category === 'ds9-region') {
     return {
       allowed: false,
       maxBytes,
       actualBytes,
       title: 'DS9 region file too large',
-      message: `${route.filename} (${actualMb} MB) exceeds ${limitMb} MB limit`,
+      message: `${displayName} (${actualMb} MB) exceeds ${limitMb} MB limit`,
     };
   }
-  if (route.category === 'spectrum-table') {
+  if (resolvedRoute.category === 'spectrum-table') {
     return {
       allowed: false,
       maxBytes,
       actualBytes,
       title: 'Spectrum table too large for browser drop',
-      message: `${route.filename} (${actualMb} MB) exceeds ${limitMb} MB limit; enter its local path in Universal Importer instead`,
+      message: `${displayName} (${actualMb} MB) exceeds ${limitMb} MB limit; enter its local path in Universal Importer instead`,
     };
   }
   return {
@@ -408,7 +497,7 @@ export function checkDroppedFileSize(
     maxBytes,
     actualBytes,
     title: 'File too large for browser upload',
-    message: `${route.filename} (${actualMb} MB) exceeds ${limitMb} MB limit; enter its local path instead`,
+    message: `${displayName} (${actualMb} MB) exceeds ${limitMb} MB limit; enter its local path instead`,
   };
 }
 
@@ -418,9 +507,13 @@ export function isGzippedFitsFilename(filenameOrPath: string): boolean {
 }
 
 export function isGzipBuffer(buffer: ArrayBuffer): boolean {
-  if (buffer.byteLength < 2) return false;
-  const view = new Uint8Array(buffer, 0, 2);
-  return view[0] === 0x1f && view[1] === 0x8b;
+  if (!buffer || typeof buffer.byteLength !== 'number' || buffer.byteLength < 2) return false;
+  try {
+    const view = new Uint8Array(buffer, 0, 2);
+    return view[0] === 0x1f && view[1] === 0x8b;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -432,10 +525,13 @@ export async function decompressGzipBuffer(
   maxBytes: number = MAX_DROPPED_FITS_BYTES,
 ): Promise<ArrayBuffer | null> {
   if (typeof DecompressionStream === 'undefined') return null;
+  if (!buffer || typeof buffer.byteLength !== 'number' || buffer.byteLength === 0) return null;
+  if (typeof maxBytes !== 'number' || !Number.isFinite(maxBytes) || maxBytes < 0) return null;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   try {
     const ds = new DecompressionStream('gzip');
     const source = new Blob([buffer]).stream().pipeThrough(ds);
-    const reader = source.getReader();
+    reader = source.getReader();
     const chunks: Uint8Array[] = [];
     let total = 0;
 
@@ -463,7 +559,18 @@ export async function decompressGzipBuffer(
     }
     return out.buffer;
   } catch {
+    try {
+      await reader?.cancel();
+    } catch {
+      // ignore cancel error
+    }
     return null;
+  } finally {
+    try {
+      reader?.releaseLock();
+    } catch {
+      // ignore releaseLock error
+    }
   }
 }
 
@@ -472,7 +579,14 @@ export async function decompressGzipBuffer(
  * Supports BITPIX = 8, 16, 32, -32, -64 and NAXIS >= 2 (takes first 2D slice for cubes).
  */
 export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped FITS'): ParsedSimpleFits2D | null {
-  if (buffer.byteLength < 2880 || buffer.byteLength > MAX_DROPPED_FITS_BYTES) return null;
+  if (
+    !buffer ||
+    typeof buffer.byteLength !== 'number' ||
+    buffer.byteLength < 2880 ||
+    buffer.byteLength > MAX_DROPPED_FITS_BYTES
+  ) {
+    return null;
+  }
   const bytes = new Uint8Array(buffer);
   const decoder = new TextDecoder('ascii');
 
@@ -843,22 +957,29 @@ export function parseSimpleFits2D(buffer: ArrayBuffer, fallbackName = 'Dropped F
     pixScaleArcsec = degPerPix ? degPerPix * 3600 : undefined;
   }
 
+  const safeFallbackName =
+    typeof fallbackName === 'string' ? stripControlChars(fallbackName).trim() || 'Dropped FITS' : 'Dropped FITS';
+  const rawObjectName = stripControlChars(stripQuotes(headers.get('OBJECT'), safeFallbackName)).trim();
+  const safeCtype1 = stripControlChars(ctype1);
+  const safeCtype2 = stripControlChars(ctype2);
+  const safeCunit1 = stripControlChars(cunit1);
+  const safeCunit2 = stripControlChars(cunit2);
   return {
     width: naxis1,
     height: naxis2,
     values,
     bitpix,
-    objectName: stripQuotes(headers.get('OBJECT'), fallbackName),
-    bunit: stripQuotes(headers.get('BUNIT'), 'counts'),
+    objectName: rawObjectName || safeFallbackName,
+    bunit: stripControlChars(stripQuotes(headers.get('BUNIT'), 'counts')),
     raDeg,
     decDeg,
     pixScaleArcsec,
     pixScaleKpc,
     redshift,
-    ctype1: ctype1 || undefined,
-    ctype2: ctype2 || undefined,
-    cunit1: cunit1 || undefined,
-    cunit2: cunit2 || undefined,
+    ctype1: safeCtype1 || undefined,
+    ctype2: safeCtype2 || undefined,
+    cunit1: safeCunit1 || undefined,
+    cunit2: safeCunit2 || undefined,
     wcs,
   };
 }
@@ -902,6 +1023,8 @@ function isSpatialOrGasCatalogHeader(cols: string[]): boolean {
  * so they route to the Universal Importer instead of the 1D Spectra workspace.
  */
 export function parseSpectrumTableText(text: string, filename: string): ParsedSpectrumTable | null {
+  if (typeof text !== 'string' || text.length === 0) return null;
+  const safeFilename = typeof filename === 'string' ? basenameOfPath(filename) : '';
   const cleanText = text.replace(/^\uFEFF/, '');
   const lines = cleanText.split(/\r?\n/);
   for (const rawLine of lines.slice(0, 12)) {
@@ -967,7 +1090,7 @@ export function parseSpectrumTableText(text: string, filename: string): ParsedSp
 
   if (xs.length < 4) return null;
   return {
-    filename,
+    filename: safeFilename || 'spectrum',
     xLabel,
     yLabel,
     x: Float32Array.from(xs),

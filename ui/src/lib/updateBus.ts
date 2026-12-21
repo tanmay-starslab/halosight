@@ -2,16 +2,30 @@
 let handler: (() => void) | null = null;
 let pending = false;
 
-export function setManualUpdateCheck(fn: (() => void) | null): void {
-  handler = fn;
-  if (fn && pending) {
-    pending = false;
+function invokeSafely(fn: () => void): void {
+  try {
     fn();
+  } catch (err) {
+    console.debug('manual update check failed', err);
+  }
+}
+
+export function setManualUpdateCheck(fn: (() => void) | null): void {
+  if (typeof fn !== 'function') {
+    handler = null;
+    pending = false;
+    return;
+  }
+  handler = fn;
+  if (pending) {
+    pending = false;
+    invokeSafely(fn);
   }
 }
 
 /** Runs the check now, or as soon as the update UI has loaded. */
 export function requestUpdateCheck(): void {
-  if (handler) handler();
+  const active = handler;
+  if (active) invokeSafely(active);
   else pending = true;
 }
