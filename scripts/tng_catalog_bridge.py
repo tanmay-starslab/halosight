@@ -17,13 +17,17 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from contextlib import contextmanager
 import json
 import math
+import os
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import h5py
 import numpy as np
@@ -241,12 +245,47 @@ def _detect_family(filename: str, dataset_paths: list[str]) -> str:
     return "GenericTabular"
 
 
+def _safe_group_get(grp: h5py.Group, key: str) -> Any | None:
+    try:
+        return grp[key]
+    except (KeyError, OSError):
+        return None
+
+
+@contextmanager
+def _atomic_hdf5_file(final_path: Path) -> Iterator[h5py.File]:
+    if final_path.is_symlink():
+        raise ValueError(f"Refusing to write through symlink: {final_path}")
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=final_path.parent,
+            prefix=f".{final_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+        with h5py.File(tmp_path, "w") as h5f:
+            yield h5f
+        os.replace(tmp_path, final_path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def _collect_group_datasets(grp: h5py.Group, prefix: str = "", depth: int = 0) -> list[tuple[str, h5py.Dataset]]:
     out: list[tuple[str, h5py.Dataset]] = []
     if depth > 3:
         return out
     for key in grp.keys():
-        obj = grp[key]
+        obj = _safe_group_get(grp, key)
+        if obj is None:
+            continue
         rel = f"{prefix}/{key}" if prefix else key
         if isinstance(obj, h5py.Dataset):
             out.append((rel, obj))
@@ -264,20 +303,21 @@ def _choose_target_group(
 
     if group_name:
         clean = group_name.strip().lstrip("/")
-        if clean not in f or not isinstance(f[clean], h5py.Group):
-            avail = [f"/{k}" for k in top_keys if isinstance(f[k], h5py.Group)]
+        target = _safe_group_get(f, clean) if clean else None
+        if not isinstance(target, h5py.Group):
+            avail = [f"/{k}" for k in top_keys if isinstance(_safe_group_get(f, k), h5py.Group)]
             raise ValueError(
                 f"Requested group '/{clean}' not found in HDF5 file (available groups: {avail})"
             )
         snap_m = re.search(r"(\d+)", clean)
         snap_n = int(snap_m.group(1)) if snap_m and "snap" in clean.lower() else snapshot
-        return f"/{clean}", f[clean], snap_n
+        return f"/{clean}", target, snap_n
 
     # Snapshot_XXX groups (TNG supplementary catalogs)
     snap_groups: list[tuple[int, str]] = []
     for k in top_keys:
         m = re.match(r"^Snapshot_(\d+)$", k, re.IGNORECASE)
-        if m and isinstance(f[k], h5py.Group):
+        if m and isinstance(_safe_group_get(f, k), h5py.Group):
             snap_groups.append((int(m.group(1)), k))
 
     if snap_groups:
@@ -296,8 +336,10 @@ def _choose_target_group(
 
     # Preferred catalog groups in order
     for pref in ("Subhalo", "galaxy_data", "Group", "halo_data"):
-        if pref in f and isinstance(f[pref], h5py.Group):
-            return f"/{pref}", f[pref], snapshot
+        if pref in f:
+            pref_obj = _safe_group_get(f, pref)
+            if isinstance(pref_obj, h5py.Group):
+                return f"/{pref}", pref_obj, snapshot
 
     # Fallback: root datasets directly
     return "/", f, snapshot
@@ -323,7 +365,7 @@ def _inspect_single_hdf5(path: Path) -> dict[str, Any]:
         all_paths: list[str] = []
 
         for k in top_keys:
-            obj = f[k]
+            obj = _safe_group_get(f, k)
             if isinstance(obj, h5py.Group):
                 if k not in ("Header", "Parameters", "Config", "simulation_attributes"):
                     available_groups.append(f"/{k}")
@@ -634,7 +676,14 @@ def _resolve_fallback_row_ids(
                     f"'{prev_path.name}' is missing; cannot compute unique global IDs without colliding with shard 0"
                 )
             with h5py.File(prev_path, "r") as pf:
-                target = pf[grp_key] if (grp_key and grp_key in pf and isinstance(pf[grp_key], h5py.Group)) else pf
+                if grp_key:
+                    target = _safe_group_get(pf, grp_key)
+                    if not isinstance(target, h5py.Group):
+                        raise ValueError(
+                            f"Preceding shard '{prev_path.name}' is missing group '/{grp_key}'"
+                        )
+                else:
+                    target = pf
                 prev_ds = _collect_group_datasets(target)
                 prev_rows = 0
                 for _, ds in prev_ds:
@@ -660,7 +709,7 @@ def extract_hdf5_catalog(
     path = Path(raw_path)
     if not path.is_file():
         raise FileNotFoundError(f"HDF5 catalog file not found: {raw_path}")
-    if isinstance(max_rows, bool) or max_rows <= 0:
+    if isinstance(max_rows, bool) or not isinstance(max_rows, int) or max_rows <= 0:
         raise ValueError(f"max_rows must be >= 1, got {max_rows}")
 
     with h5py.File(path, "r") as f:
@@ -769,7 +818,7 @@ def generate_demo_tng_bundle(out_dir: str) -> dict[str, Any]:
 
     # 1. fof_subhalo_tab_099.0.hdf5
     fof_path = root / "fof_subhalo_tab_099.0.hdf5"
-    with h5py.File(fof_path, "w") as f:
+    with _atomic_hdf5_file(fof_path) as f:
         hdr = f.create_group("Header")
         hdr.attrs["HubbleParam"] = 0.6774
         hdr.attrs["BoxSize"] = 35000.0
@@ -791,7 +840,7 @@ def generate_demo_tng_bundle(out_dir: str) -> dict[str, Any]:
 
     # 2. stellar_circs.hdf5
     circs_path = root / "stellar_circs.hdf5"
-    with h5py.File(circs_path, "w") as f:
+    with _atomic_hdf5_file(circs_path) as f:
         g = f.create_group("Snapshot_99")
         g.create_dataset("SubfindID", data=sub_ids)
         fdisk = rng.uniform(0.08, 0.82, n).astype(np.float32)
@@ -806,7 +855,7 @@ def generate_demo_tng_bundle(out_dir: str) -> dict[str, Any]:
 
     # 3. hih2_galaxy_099.hdf5
     hih2_path = root / "hih2_galaxy_099.hdf5"
-    with h5py.File(hih2_path, "w") as f:
+    with _atomic_hdf5_file(hih2_path) as f:
         f.create_dataset("id_subhalo", data=sub_ids)
         mhi = 10.0 ** rng.uniform(8.2, 10.4, n)
         mh2 = mhi * (10.0 ** rng.uniform(-1.1, 0.4, n))
@@ -817,7 +866,7 @@ def generate_demo_tng_bundle(out_dir: str) -> dict[str, Any]:
 
     # 4. stellar_assembly.hdf5
     asm_path = root / "stellar_assembly.hdf5"
-    with h5py.File(asm_path, "w") as f:
+    with _atomic_hdf5_file(asm_path) as f:
         hdr = f.create_group("Header")
         hdr.attrs["HubbleParam"] = 0.6774
         g = f.create_group("Snapshot_99")
@@ -831,7 +880,7 @@ def generate_demo_tng_bundle(out_dir: str) -> dict[str, Any]:
 
     # 5. disperse_099.hdf5
     disp_path = root / "disperse_099.hdf5"
-    with h5py.File(disp_path, "w") as f:
+    with _atomic_hdf5_file(disp_path) as f:
         f.create_dataset("subhalo_ID", data=sub_ids)
         f.create_dataset("d_skel", data=rng.lognormal(0.0, 0.8, n).astype(np.float32))
         f.create_dataset("d_node", data=rng.lognormal(0.8, 0.6, n).astype(np.float32))
@@ -840,7 +889,7 @@ def generate_demo_tng_bundle(out_dir: str) -> dict[str, Any]:
 
     # 6. caesar_simba_demo.hdf5
     caesar_path = root / "caesar_simba_demo.hdf5"
-    with h5py.File(caesar_path, "w") as f:
+    with _atomic_hdf5_file(caesar_path) as f:
         sa = f.create_group("simulation_attributes")
         sa.attrs["hubble_constant"] = 0.68
         sa.attrs["redshift"] = 0.0
@@ -905,14 +954,20 @@ def _read_optional_bh_details(bh_details_path: str | None) -> dict[int, tuple[fl
     try:
         with h5py.File(p, "r") as bf:
             grp = bf["BlackholeDetails"] if "BlackholeDetails" in bf else bf
-            keys = {k.lower(): k for k in grp.keys()}
+            if not isinstance(grp, h5py.Group):
+                return {}
+            keys = {
+                k.lower(): k
+                for k in grp.keys()
+                if isinstance(_safe_group_get(grp, k), h5py.Dataset)
+            }
             snap_k = keys.get("snapnum") or keys.get("snap_num")
             therm_k = keys.get("bh_cumegyinjection_qm") or keys.get("cum_egy_therm") or keys.get("egy_therm")
             kin_k = keys.get("bh_cumegyinjection_rm") or keys.get("cum_egy_kin") or keys.get("egy_kin")
             if snap_k and (therm_k or kin_k):
-                snaps = np.asarray(grp[snap_k][:], dtype=np.int64)
-                therms = np.asarray(grp[therm_k][:], dtype=np.float64) if therm_k else np.zeros_like(snaps, dtype=np.float64)
-                kins = np.asarray(grp[kin_k][:], dtype=np.float64) if kin_k else np.zeros_like(snaps, dtype=np.float64)
+                snaps = np.asarray(grp[snap_k][:], dtype=np.int64).ravel()
+                therms = np.asarray(grp[therm_k][:], dtype=np.float64).ravel() if therm_k else np.zeros_like(snaps, dtype=np.float64)
+                kins = np.asarray(grp[kin_k][:], dtype=np.float64).ravel() if kin_k else np.zeros_like(snaps, dtype=np.float64)
                 for s, et, ek in zip(snaps.tolist(), therms.tolist(), kins.tolist()):
                     out[int(s)] = (_safe_float(et), _safe_float(ek))
     except Exception:
@@ -930,16 +985,20 @@ def _read_optional_bh_mergers(bh_mergers_path: str | None) -> list[dict[str, Any
     events: list[dict[str, Any]] = []
     try:
         with h5py.File(p, "r") as bf:
-            keys = {k.lower(): k for k in bf.keys()}
+            keys = {
+                k.lower(): k
+                for k in bf.keys()
+                if isinstance(_safe_group_get(bf, k), h5py.Dataset)
+            }
             time_k = keys.get("time") or keys.get("scale_factor")
             m_in_k = keys.get("mass_in")
             m_out_k = keys.get("mass_out")
             if time_k and m_in_k and m_out_k:
-                times = np.asarray(bf[time_k][:], dtype=np.float64)
-                m_in = np.asarray(bf[m_in_k][:], dtype=np.float64)
-                m_out = np.asarray(bf[m_out_k][:], dtype=np.float64)
-                for a, mi, mo in zip(times[:500].tolist(), m_in[:500].tolist(), m_out[:500].tolist()):
-                    if a > 0 and math.isfinite(a):
+                times = np.asarray(bf[time_k][:500], dtype=np.float64).ravel()
+                m_in = np.asarray(bf[m_in_k][:500], dtype=np.float64).ravel()
+                m_out = np.asarray(bf[m_out_k][:500], dtype=np.float64).ravel()
+                for a, mi, mo in zip(times.tolist(), m_in.tolist(), m_out.tolist()):
+                    if math.isfinite(a) and a > 0:
                         events.append(
                             {
                                 "scale_factor": _safe_float(a, 1.0),
@@ -965,7 +1024,7 @@ def extract_merger_tree(
     path = Path(raw_path)
     if not path.is_file():
         raise FileNotFoundError(f"Merger tree HDF5 file not found: {raw_path}")
-    if isinstance(max_nodes, bool) or max_nodes <= 0:
+    if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes <= 0:
         raise ValueError(f"max_nodes must be >= 1, got {max_nodes}")
 
     bh_egy_by_snap = _read_optional_bh_details(bh_details_path)
@@ -985,26 +1044,54 @@ def extract_merger_tree(
         grp: Any = f
 
         # Detect LHaloTree (`Tree0`, `Tree1`, ...) or CAESAR (`tree_data`)
-        tree_groups = [k for k in top_keys if re.match(r"^Tree\d+$", k)]
-        if "tree_data" in f and isinstance(f["tree_data"], h5py.Group):
+        tree_groups = [
+            k
+            for k in top_keys
+            if re.match(r"^Tree\d+$", k) and isinstance(_safe_group_get(f, k), h5py.Group)
+        ]
+        if "tree_data" in f and isinstance(_safe_group_get(f, "tree_data"), h5py.Group):
             grp = f["tree_data"]
             source_kind = "caesar_tree"
         elif tree_groups and "SnapNum" not in f:
             grp = f[sorted(tree_groups, key=lambda s: int(s[4:]))[0]]
             source_kind = "lhalotree"
-        elif "SubLink" in f and isinstance(f["SubLink"], h5py.Group):
+        elif "SubLink" in f and isinstance(_safe_group_get(f, "SubLink"), h5py.Group):
             grp = f["SubLink"]
             source_kind = "sublink"
         elif "mpb" in path.name.lower():
             source_kind = "sublink_mpb"
 
-        ds_map = {k.lower(): k for k in grp.keys() if isinstance(grp[k], h5py.Dataset)}
+        ds_map = {
+            k.lower(): k
+            for k in grp.keys()
+            if isinstance(_safe_group_get(grp, k), h5py.Dataset)
+        }
+
+        def _parse_int_array(ds_name: str, ds: h5py.Dataset) -> np.ndarray:
+            raw = np.asarray(ds[:]).ravel()
+            if (
+                np.issubdtype(raw.dtype, np.bool_)
+                or np.issubdtype(raw.dtype, np.complexfloating)
+                or not np.issubdtype(raw.dtype, np.number)
+            ):
+                raise ValueError(f"Merger tree dataset '{ds_name}' has non-integer dtype '{raw.dtype}'")
+            if np.issubdtype(raw.dtype, np.floating):
+                if not bool(np.all(np.isfinite(raw))):
+                    raise ValueError(f"Merger tree dataset '{ds_name}' contains NaN or Inf values")
+                if not bool(np.all(np.floor(raw) == raw)):
+                    raise ValueError(f"Merger tree dataset '{ds_name}' contains non-integral values")
+                if not bool(np.all((raw >= -9223372036854775808.0) & (raw < 9223372036854775808.0))):
+                    raise ValueError(f"Merger tree dataset '{ds_name}' exceeds signed 64-bit integer range")
+            elif np.issubdtype(raw.dtype, np.unsignedinteger):
+                if not bool(np.all(raw <= np.iinfo(np.int64).max)):
+                    raise ValueError(f"Merger tree dataset '{ds_name}' exceeds signed 64-bit integer range")
+            return raw.astype(np.int64)
 
         def read_1d_i64(candidates: tuple[str, ...], n: int, default: int = -1) -> np.ndarray:
             for c in candidates:
                 k = ds_map.get(c.lower())
                 if k is not None:
-                    arr = np.asarray(grp[k][:], dtype=np.int64).ravel()
+                    arr = _parse_int_array(k, grp[k])
                     if arr.size >= n:
                         return arr[:n]
             return np.full(n, default, dtype=np.int64)
@@ -1013,7 +1100,14 @@ def extract_merger_tree(
             for c in candidates:
                 k = ds_map.get(c.lower())
                 if k is not None:
-                    arr = np.asarray(grp[k][:], dtype=np.float64).ravel()
+                    ds = grp[k]
+                    if (
+                        np.issubdtype(ds.dtype, np.bool_)
+                        or np.issubdtype(ds.dtype, np.complexfloating)
+                        or not np.issubdtype(ds.dtype, np.number)
+                    ):
+                        raise ValueError(f"Merger tree dataset '{k}' has non-numeric dtype '{ds.dtype}'")
+                    arr = np.asarray(ds[:], dtype=np.float64).ravel()
                     if arr.size >= n:
                         return arr[:n]
             return np.full(n, default, dtype=np.float64)
@@ -1024,7 +1118,7 @@ def extract_merger_tree(
             raise ValueError(
                 f"Merger tree file '{path.name}' is missing a 'SnapNum' dataset (keys: {list(grp.keys())[:12]})"
             )
-        snap_all = np.asarray(grp[snap_key][:], dtype=np.int64).ravel()
+        snap_all = _parse_int_array(snap_key, grp[snap_key])
         total_n = int(snap_all.size)
         if total_n == 0:
             raise ValueError(f"Merger tree file '{path.name}' contains zero snapshot entries")
@@ -1080,9 +1174,9 @@ def extract_merger_tree(
             id_to_row = {int(sid): idx for idx, sid in enumerate(subhalo_ids_all.tolist())}
             visited: list[int] = []
             seen_ids: set[int] = set()
-            queue: list[int] = [root_subhalo_id]
+            queue: deque[int] = deque([root_subhalo_id])
             while queue and len(visited) < max_nodes:
-                cid = queue.pop(0)
+                cid = queue.popleft()
                 if cid < 0 or cid in seen_ids:
                     continue
                 row = id_to_row.get(cid)
@@ -1295,7 +1389,8 @@ def _normalize_nh_cm3(arr: np.ndarray, unit_str: str, is_mass_density: bool) -> 
             return np.maximum(vals, 0.0)
     if "g/cm" in u or "g*cm**-3" in u or is_mass_density:
         # Check whether values already look like g/cm^3 (<< 1e-18) vs number density cm^-3
-        med = float(np.nanmedian(vals[vals > 0])) if np.any(vals > 0) else 0.0
+        pos_finite = vals[np.isfinite(vals) & (vals > 0)]
+        med = float(np.nanmedian(pos_finite)) if pos_finite.size > 0 else 0.0
         if "g" in u or med < 1e-14:
             return np.maximum(vals * (_X_H_COSMIC / _MP_G), 0.0)
     return np.maximum(vals, 0.0)
@@ -1350,12 +1445,14 @@ def extract_trident_lightray(path_str: str) -> dict[str, Any]:
         # Map lowercase dataset names inside grp (and one level nested, e.g. /grid/gas/...)
         datasets: dict[str, Any] = {}
         for k in grp.keys():
-            obj = grp[k]
+            obj = _safe_group_get(grp, k)
+            if obj is None:
+                continue
             if isinstance(obj, h5py.Dataset):
                 datasets[k] = obj
             elif isinstance(obj, h5py.Group):
                 for sub_k in obj.keys():
-                    sub_obj = obj[sub_k]
+                    sub_obj = _safe_group_get(obj, sub_k)
                     if isinstance(sub_obj, h5py.Dataset) and sub_k not in datasets:
                         datasets[sub_k] = sub_obj
 
@@ -1381,7 +1478,8 @@ def extract_trident_lightray(path_str: str) -> dict[str, Any]:
             dl_name, dl_ds = dl_hit
             dl_kpc = _normalize_length_kpc(dl_ds[...], _read_units_attr(dl_ds), code_len_cm)
         else:
-            assert l_hit is not None
+            if l_hit is None:
+                raise ValueError(f"No LightRay path-length dataset ('dl' or 'l') found in {path.name}")
             _, l_ds = l_hit
             l_tmp = _normalize_length_kpc(l_ds[...], _read_units_attr(l_ds), code_len_cm)
             if l_tmp.size > 1:
@@ -1482,6 +1580,12 @@ def extract_trident_lightray(path_str: str) -> dict[str, Any]:
         precomputed_ions: dict[str, list[float]] = {}
         for ds_name, ds_obj in datasets.items():
             if _TRIDENT_ION_PATTERN.match(ds_name):
+                if (
+                    np.issubdtype(ds_obj.dtype, np.bool_)
+                    or np.issubdtype(ds_obj.dtype, np.complexfloating)
+                    or not np.issubdtype(ds_obj.dtype, np.number)
+                ):
+                    continue
                 arr = np.asarray(ds_obj[...], dtype=np.float64).ravel()
                 if arr.size == n:
                     precomputed_ions[ds_name] = [

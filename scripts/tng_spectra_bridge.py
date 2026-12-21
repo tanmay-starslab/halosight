@@ -39,34 +39,51 @@ except ImportError:
             def _decode_scalar_str(val: Any, *, errors: str = "ignore") -> str:
                 if isinstance(val, (bytes, bytearray)):
                     return val.decode("utf-8", errors=errors)
-                if hasattr(val, "item") and not isinstance(val, (str, bytes, bytearray)):
+                if not isinstance(val, (str, bytes, bytearray)):
                     try:
-                        item = val.item()
-                        if isinstance(item, (bytes, bytearray)):
-                            return item.decode("utf-8", errors=errors)
-                        return str(item)
+                        item_fn = getattr(val, "item", None)
                     except Exception:
-                        pass
+                        item_fn = None
+                    if callable(item_fn):
+                        try:
+                            item = item_fn()
+                            if isinstance(item, (bytes, bytearray)):
+                                return item.decode("utf-8", errors=errors)
+                            return str(item)
+                        except Exception:
+                            pass
                 return str(val)
 
             def _attr_str(val_or_attrs: Any, key: str | None = None, default: str = "") -> str:
                 if key is None:
                     return _decode_scalar_str(val_or_attrs, errors="ignore")
-                if key not in val_or_attrs:
+                if (
+                    val_or_attrs is None
+                    or isinstance(val_or_attrs, (str, bytes, bytearray))
+                    or not hasattr(val_or_attrs, "__contains__")
+                ):
                     return default
                 try:
+                    if key not in val_or_attrs:
+                        return default
                     return _decode_scalar_str(val_or_attrs[key], errors="replace").strip()
                 except Exception:
                     return default
 
             def _parse_finite_float(val: Any, default: float | None) -> float | None:
                 try:
-                    if hasattr(val, "ravel") and callable(val.ravel):
-                        flat = val.ravel()
+                    if isinstance(val, (dict, set, frozenset)):
+                        return default
+                    ravel_fn = getattr(val, "ravel", None)
+                    if callable(ravel_fn):
+                        flat = ravel_fn()
                         if len(flat) == 0:
                             return default
                         val = flat[0]
-                    elif hasattr(val, "__len__") and not isinstance(val, (str, bytes, bytearray)):
+                    elif hasattr(val, "__len__") and not (
+                        isinstance(val, (str, bytes, bytearray))
+                        or (isinstance(val, memoryview) and val.format in ("B", "b", "c"))
+                    ):
                         if len(val) == 0:
                             return default
                         val = val[0]
@@ -81,25 +98,83 @@ except ImportError:
                 default: float | None = None,
             ) -> float | None:
                 if isinstance(key_or_default, str):
-                    if key_or_default not in val_or_attrs:
+                    key = key_or_default
+                    if (
+                        val_or_attrs is None
+                        or isinstance(val_or_attrs, (str, bytes, bytearray))
+                        or not hasattr(val_or_attrs, "__contains__")
+                    ):
                         return default
-                    return _parse_finite_float(val_or_attrs[key_or_default], default)
+                    try:
+                        if key not in val_or_attrs:
+                            return default
+                        val = val_or_attrs[key]
+                    except Exception:
+                        return default
+                    return _parse_finite_float(val, default)
                 return _parse_finite_float(val_or_attrs, key_or_default)
 
-            def _sanitize_json(obj: Any) -> Any:
+            _MAX_JSON_DEPTH = 64
+
+            def _sanitize_json_inner(obj: Any, seen: set[int], depth: int) -> Any:
+                if depth > _MAX_JSON_DEPTH:
+                    return None
                 if obj is None or isinstance(obj, (bool, int, str)):
                     return obj
+                if isinstance(obj, (bytes, bytearray)):
+                    return obj.decode("utf-8", errors="replace")
                 if isinstance(obj, float):
                     return obj if math.isfinite(obj) else None
                 if isinstance(obj, dict):
-                    return {str(k): _sanitize_json(v) for k, v in obj.items()}
+                    obj_id = id(obj)
+                    if obj_id in seen:
+                        return None
+                    seen.add(obj_id)
+                    try:
+                        return {str(k): _sanitize_json_inner(v, seen, depth + 1) for k, v in obj.items()}
+                    finally:
+                        seen.discard(obj_id)
                 if isinstance(obj, (list, tuple)):
-                    return [_sanitize_json(item) for item in obj]
-                if hasattr(obj, "tolist") and not isinstance(obj, (bytes, bytearray)):
-                    return _sanitize_json(obj.tolist())
-                if hasattr(obj, "item") and callable(obj.item):
-                    return _sanitize_json(obj.item())
+                    obj_id = id(obj)
+                    if obj_id in seen:
+                        return None
+                    seen.add(obj_id)
+                    try:
+                        return [_sanitize_json_inner(item, seen, depth + 1) for item in obj]
+                    finally:
+                        seen.discard(obj_id)
+                try:
+                    tolist_fn = getattr(obj, "tolist", None)
+                except AttributeError:
+                    tolist_fn = None
+                except Exception:
+                    return None
+                if callable(tolist_fn) and not isinstance(obj, (bytes, bytearray)):
+                    try:
+                        converted = tolist_fn()
+                    except Exception:
+                        return None
+                    if converted is obj:
+                        return None
+                    return _sanitize_json_inner(converted, seen, depth + 1)
+                try:
+                    item_fn = getattr(obj, "item", None)
+                except AttributeError:
+                    item_fn = None
+                except Exception:
+                    return None
+                if callable(item_fn):
+                    try:
+                        converted = item_fn()
+                    except Exception:
+                        return None
+                    if converted is obj:
+                        return None
+                    return _sanitize_json_inner(converted, seen, depth + 1)
                 return obj
+
+            def _sanitize_json(obj: Any) -> Any:
+                return _sanitize_json_inner(obj, set(), 0)
 
 TNG_DEFAULT_LITTLE_H = 0.6774
 
@@ -114,7 +189,7 @@ SIM_DEFAULT_BOX_CKPC_H: dict[str, tuple[float, float]] = {
 
 
 def _decode_str(val: Any) -> str:
-    if isinstance(val, (bytes, np.bytes_)):
+    if isinstance(val, (bytes, bytearray, np.bytes_)):
         return val.decode("utf-8", errors="replace").strip()
     if isinstance(val, np.ndarray) and val.ndim == 0:
         return _decode_str(val.item())
@@ -122,9 +197,9 @@ def _decode_str(val: Any) -> str:
 
 
 def _decode_str_list(val: Any) -> list[str]:
-    if val is None:
+    if val is None or isinstance(val, (dict, set, frozenset)):
         return []
-    if isinstance(val, (str, bytes, np.bytes_)):
+    if isinstance(val, (str, bytes, bytearray, np.bytes_)):
         s = _decode_str(val)
         return [s] if s else []
     arr = np.asarray(val).ravel()
@@ -141,7 +216,7 @@ def _attr_int(attrs: Any, key: str, default: int | None = None) -> int | None:
         return default
     try:
         arr = np.asarray(attrs[key]).ravel()
-        if arr.size == 0:
+        if arr.size == 0 or np.issubdtype(arr.dtype, np.bool_) or np.issubdtype(arr.dtype, np.complexfloating):
             return default
         return int(arr[0])
     except Exception:
@@ -160,10 +235,20 @@ def _normalize_dir3(raw_dir: np.ndarray | None) -> np.ndarray:
     return vec / norm
 
 
-def _read_ray_dir_at(f: h5py.File, index: int) -> np.ndarray | None:
-    if "ray_dir" not in f:
+def _get_dataset(f: h5py.File, key: str) -> h5py.Dataset | None:
+    if key not in f:
         return None
-    ds = f["ray_dir"]
+    try:
+        obj = f[key]
+    except (KeyError, OSError):
+        return None
+    return obj if isinstance(obj, h5py.Dataset) else None
+
+
+def _read_ray_dir_at(f: h5py.File, index: int) -> np.ndarray | None:
+    ds = _get_dataset(f, "ray_dir")
+    if ds is None:
+        return None
     if ds.ndim == 1 and ds.shape[0] == 3:
         return _normalize_dir3(ds[...])
     if ds.ndim == 2 and ds.shape[1] == 3:
@@ -180,9 +265,9 @@ def _read_ray_dirs(f: h5py.File, n_rays: int) -> np.ndarray:
     default = np.array([0.0, 0.0, 1.0], dtype=np.float64)
     if n_rays <= 0:
         return np.zeros((0, 3), dtype=np.float64)
-    if "ray_dir" not in f:
+    ds = _get_dataset(f, "ray_dir")
+    if ds is None:
         return np.broadcast_to(default, (n_rays, 3)).copy()
-    ds = f["ray_dir"]
     if ds.ndim == 1 and ds.shape[0] == 3:
         d = _normalize_dir3(ds[...])
         return np.broadcast_to(d, (n_rays, 3)).copy()
@@ -207,9 +292,9 @@ def _read_ray_dirs(f: h5py.File, n_rays: int) -> np.ndarray:
 
 def _inspect_ray_dir_summary(f: h5py.File) -> tuple[np.ndarray | None, bool]:
     """Return `(shared_or_uniform_dir, is_per_ray)` without collapsing non-uniform `(N, 3)` datasets."""
-    if "ray_dir" not in f:
+    ds = _get_dataset(f, "ray_dir")
+    if ds is None:
         return None, False
-    ds = f["ray_dir"]
     if ds.ndim == 1 and ds.shape[0] == 3:
         return _normalize_dir3(ds[...]), False
     if ds.ndim == 2 and ds.shape[1] == 3:
@@ -263,9 +348,9 @@ def _sky_plane_azimuth_deg(offset: np.ndarray, d_hat: np.ndarray) -> float:
 
 
 def _read_ray_total_dl_at(f: h5py.File, index: int) -> float | None:
-    if "ray_total_dl" not in f:
+    ds = _get_dataset(f, "ray_total_dl")
+    if ds is None:
         return None
-    ds = f["ray_total_dl"]
     if ds.ndim == 0:
         val = float(ds[()])
         return val if math.isfinite(val) else None
@@ -292,9 +377,9 @@ def _read_ray_total_dl_at(f: h5py.File, index: int) -> float | None:
 
 
 def _read_ray_total_dls(f: h5py.File, n_rays: int) -> np.ndarray | None:
-    if "ray_total_dl" not in f:
+    ds = _get_dataset(f, "ray_total_dl")
+    if ds is None:
         return None
-    ds = f["ray_total_dl"]
     arr = np.asarray(ds[...], dtype=np.float64).ravel()
     if arr.size == 0:
         return None
@@ -316,9 +401,9 @@ def _read_ray_total_dls(f: h5py.File, n_rays: int) -> np.ndarray | None:
 
 def _inspect_ray_total_dl_summary(f: h5py.File) -> tuple[float | None, bool]:
     """Return `(shared_or_uniform_dl, is_per_ray)` without collapsing non-uniform `(N,)` datasets."""
-    if "ray_total_dl" not in f:
+    ds = _get_dataset(f, "ray_total_dl")
+    if ds is None:
         return None, False
-    ds = f["ray_total_dl"]
     if ds.ndim == 0:
         val = float(ds[()])
         return (val if math.isfinite(val) else None), False
@@ -343,9 +428,9 @@ def _inspect_ray_total_dl_summary(f: h5py.File) -> tuple[float | None, bool]:
 
 def _detect_file_kind(f: h5py.File) -> str:
     keys = set(f.keys())
-    if "wave" in keys and "flux" in keys:
+    if _get_dataset(f, "wave") is not None and _get_dataset(f, "flux") is not None:
         return "abs_spectra"
-    if "result" in keys and ("ray_pos" in keys or "field" in f.attrs):
+    if _get_dataset(f, "result") is not None and (_get_dataset(f, "ray_pos") is not None or "field" in f.attrs):
         return "los_integral"
     raise ValueError(
         f"Unrecognized SALSA HDF5 layout; root datasets={sorted(keys)}"
@@ -358,6 +443,8 @@ def _discover_lines(f: h5py.File) -> tuple[list[str], list[str], list[str], list
     n_lines: list[str] = []
     v90_lines: list[str] = []
     for k in sorted(f.keys()):
+        if _get_dataset(f, k) is None:
+            continue
         if k.startswith("tau_"):
             tau_lines.append(k[4:])
         elif k.startswith("EW_"):
@@ -389,8 +476,8 @@ def _infer_box_and_h(
         sim_key, (0.0, TNG_DEFAULT_LITTLE_H)
     )
 
-    h = little_h if (little_h is not None and little_h > 0.0) else default_h
-    if box_size is not None and box_size > 0.0:
+    h = little_h if (little_h is not None and math.isfinite(little_h) and little_h > 0.0) else default_h
+    if box_size is not None and math.isfinite(box_size) and box_size > 0.0:
         L = box_size
     else:
         attr_box = _attr_float(f.attrs, "BoxSize")
@@ -412,11 +499,12 @@ def inspect_file(path: Path) -> dict[str, Any]:
         snapshot = _attr_int(f.attrs, "snapshot")
         ray_dir, ray_dir_per_ray = _inspect_ray_dir_summary(f)
         ray_total_dl, ray_total_dl_per_ray = _inspect_ray_total_dl_summary(f)
-        has_ray_geom = "ray_pos" in f
+        has_ray_geom = _get_dataset(f, "ray_pos") is not None
 
         if kind == "los_integral":
             res_ds = f["result"]
-            count = _attr_int(f.attrs, "count", int(res_ds.shape[0]))
+            res_len = int(res_ds.shape[0]) if res_ds.ndim >= 1 else 0
+            count = _attr_int(f.attrs, "count", res_len)
             field = _attr_str(f.attrs, "field", "")
             units = _attr_str(
                 f.attrs,
@@ -441,7 +529,7 @@ def inspect_file(path: Path) -> dict[str, Any]:
 
         wave_ds = f["wave"]
         flux_ds = f["flux"]
-        n_wave = int(wave_ds.shape[0])
+        n_wave = int(wave_ds.shape[0]) if wave_ds.ndim >= 1 else 0
         n_spec = int(flux_ds.shape[0]) if flux_ds.ndim >= 2 else 1
         count = _attr_int(f.attrs, "count", n_spec)
         instrument = _attr_str(f.attrs, "instrument", "idealized")
@@ -501,20 +589,38 @@ def match_subhalo(
     little_h: float | None,
     cutout_half_kpc: float,
 ) -> dict[str, Any]:
+    if len(pos_ckpc_h) != 3 or not all(
+        not isinstance(v, bool) and math.isfinite(float(v)) for v in pos_ckpc_h
+    ):
+        raise ValueError(f"Expected 3 finite coordinates x,y,z, got: {pos_ckpc_h!r}")
+    if box_size is not None and (isinstance(box_size, bool) or not math.isfinite(box_size)):
+        raise ValueError(f"box_size must be finite, got {box_size!r}")
+    if little_h is not None and (isinstance(little_h, bool) or not math.isfinite(little_h)):
+        raise ValueError(f"little_h must be finite, got {little_h!r}")
+    if isinstance(max_b_kpc, bool) or not math.isfinite(max_b_kpc) or max_b_kpc < 0.0:
+        raise ValueError(f"max_b_kpc must be a finite non-negative number, got {max_b_kpc!r}")
+    if isinstance(cutout_half_kpc, bool) or not math.isfinite(cutout_half_kpc) or cutout_half_kpc < 0.0:
+        raise ValueError(f"cutout_half_kpc must be a finite non-negative number, got {cutout_half_kpc!r}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+        raise ValueError(f"limit must be a non-negative integer, got {limit!r}")
+
     with h5py.File(path, "r") as f:
         kind = _detect_file_kind(f)
-        if "ray_pos" not in f:
+        ray_pos_ds = _get_dataset(f, "ray_pos")
+        if ray_pos_ds is None:
             raise ValueError("HDF5 file is missing required `ray_pos` dataset for subhalo matching")
 
         sim_name = _attr_str(f.attrs, "simName", "")
         redshift = float(_attr_float(f.attrs, "redshift", 0.0) or 0.0)
+        if 1.0 + redshift <= 0.0:
+            raise ValueError(f"Invalid redshift {redshift}; expected redshift > -1")
         snapshot = _attr_int(f.attrs, "snapshot")
         L, h = _infer_box_and_h(f, box_size, little_h)
         scale_phys = 1.0 / ((1.0 + redshift) * h)
         periodic = L > 0.0 and math.isfinite(L)
 
         # Vectorized 2D/3D periodic impact parameter calculation (never reads 2D flux/tau!)
-        ray_pos = np.asarray(f["ray_pos"][...], dtype=np.float64)
+        ray_pos = np.asarray(ray_pos_ds[...], dtype=np.float64)
         if ray_pos.ndim != 2 or ray_pos.shape[1] != 3:
             raise ValueError(f"Expected `ray_pos` shape (N, 3), got {ray_pos.shape}")
         n_rays = int(ray_pos.shape[0])
@@ -543,7 +649,8 @@ def match_subhalo(
         finite_best_u: np.ndarray | None = None
         finite_pos_map: dict[int, int] = {}
         if finite_idx.size > 0:
-            assert ray_total_dls is not None
+            if ray_total_dls is None:
+                raise ValueError("Missing `ray_total_dl` array for finite ray segment matching")
             d_f = d_hats[finite_idx]
             half_dl = 0.5 * ray_total_dls[finite_idx]
             mid_ckpc_h = ray_pos[finite_idx] + half_dl[:, None] * d_f
@@ -758,14 +865,19 @@ def match_subhalo(
 
 
 def extract_spectrum(path: Path, index: int) -> dict[str, Any]:
+    if isinstance(index, bool) or not isinstance(index, int):
+        raise ValueError(f"ray index must be an integer, got {index!r}")
     with h5py.File(path, "r") as f:
         kind = _detect_file_kind(f)
         sim_name = _attr_str(f.attrs, "simName", "")
         redshift = float(_attr_float(f.attrs, "redshift", 0.0) or 0.0)
         snapshot = _attr_int(f.attrs, "snapshot")
+        ray_pos_ds = _get_dataset(f, "ray_pos")
 
         if kind == "los_integral":
             res_ds = f["result"]
+            if res_ds.ndim < 1:
+                raise ValueError("LOS integral `result` dataset must have at least 1 dimension")
             n_spec = int(res_ds.shape[0])
             if index < 0 or index >= n_spec:
                 raise IndexError(f"ray index {index} out of bounds for count={n_spec}")
@@ -778,8 +890,8 @@ def extract_spectrum(path: Path, index: int) -> dict[str, Any]:
                 "pc cm^-3" if field.lower() == "dm" else "rad m^-2" if field.lower() == "frm" else "",
             )
             ray_pos = (
-                np.asarray(f["ray_pos"][index], dtype=np.float64).tolist()
-                if "ray_pos" in f
+                np.asarray(ray_pos_ds[index], dtype=np.float64).tolist()
+                if ray_pos_ds is not None and ray_pos_ds.ndim >= 1 and 0 <= index < ray_pos_ds.shape[0]
                 else None
             )
             return {
@@ -829,7 +941,11 @@ def extract_spectrum(path: Path, index: int) -> dict[str, Any]:
                     else np.asarray(tds[...], dtype=np.float64).tolist()
                 )
             ew_obs = float(f[f"EW_{ln}"][index]) if ln in ew_set else None
-            ew_rest = (ew_obs / (1.0 + redshift)) if (ew_obs is not None and math.isfinite(ew_obs)) else None
+            ew_rest = (
+                (ew_obs / (1.0 + redshift))
+                if (ew_obs is not None and math.isfinite(ew_obs) and (1.0 + redshift) > 0.0)
+                else None
+            )
             n_val = float(f[f"N_{ln}"][index]) if ln in n_set else None
             if n_val is not None and math.isfinite(n_val) and n_val > 0.0:
                 log10_n = math.log10(n_val) if n_val > 30.0 else n_val
@@ -849,8 +965,8 @@ def extract_spectrum(path: Path, index: int) -> dict[str, Any]:
             }
 
         ray_pos = (
-            np.asarray(f["ray_pos"][index], dtype=np.float64).tolist()
-            if "ray_pos" in f
+            np.asarray(ray_pos_ds[index], dtype=np.float64).tolist()
+            if ray_pos_ds is not None and ray_pos_ds.ndim >= 1 and 0 <= index < ray_pos_ds.shape[0]
             else None
         )
 
