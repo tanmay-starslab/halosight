@@ -738,6 +738,12 @@ impl BrickDirectory {
 
     /// Read `.cgs-idx` sidecar from disk.
     pub fn read_from_file(path: &Path) -> Result<Self, IoError> {
+        if path.is_dir() {
+            return Err(IoError::InvalidIndex(format!(
+                ".cgs-idx path is not a regular file: {}",
+                path.display()
+            )));
+        }
         let file = File::open(path)?;
         if !file.metadata()?.is_file() {
             return Err(IoError::InvalidIndex(format!(
