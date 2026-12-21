@@ -29,8 +29,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     routes_hosted::{
-        confined_upstream_url, ensure_confined_cache_file, fetch_and_cache_to_disk_capped,
-        remove_confined_if_exists, safe_join_relative, MAX_HF_BODY_BYTES,
+        confined_file_len, confined_upstream_url, ensure_confined_cache_file,
+        fetch_and_cache_to_disk_capped, remove_confined_if_exists, safe_join_relative,
+        MAX_HF_BODY_BYTES,
     },
     routes_spectra::{
         absorbers_for, apply_ionization_model_to_raycast, attach_kinematics,
@@ -1002,11 +1003,46 @@ async fn load_or_fetch_hosted_bundle(
         }
 
         // Enforce strict cache-only behavior when `prefer_local: true`: never hit network on miss
+        // or on a 0-byte corrupt bundle (which DiskCache status checks treat as a miss/evict).
         if prefer_local {
-            let exists = tokio::fs::try_exists(&cache_path).await.unwrap_or(false);
-            if !exists {
-                last_err = format!("{url}: not in local SSD cache (prefer_local=true)");
-                continue;
+            let check_root = cache_root.clone();
+            let check_path = cache_path.clone();
+            let local_len =
+                tokio::task::spawn_blocking(move || confined_file_len(&check_root, &check_path))
+                    .await;
+            match local_len {
+                Ok(Ok(Some(0))) => {
+                    let msg = format!(
+                        "{url}: Invalid Option B CGS1 bundle: cached file is empty (0 bytes)"
+                    );
+                    evict_corrupt(&cache_path);
+                    corrupt_err.get_or_insert_with(|| msg.clone());
+                    last_err = msg;
+                    continue;
+                }
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => {
+                    last_err = format!("{url}: not in local SSD cache (prefer_local=true)");
+                    continue;
+                }
+                Ok(Err(e)) => {
+                    let status = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                        StatusCode::FORBIDDEN
+                    } else {
+                        StatusCode::BAD_REQUEST
+                    };
+                    last_err = format!(
+                        "{url}: HTTP {} (Unsafe HF cache path: {e})",
+                        status.as_u16()
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    let msg = format!("{url}: local cache check panicked: {e}");
+                    network_err.get_or_insert_with(|| msg.clone());
+                    last_err = msg;
+                    continue;
+                }
             }
         }
 

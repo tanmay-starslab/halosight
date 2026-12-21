@@ -213,13 +213,14 @@ pub(crate) async fn try_fetch_remote_hf_bytes(
 }
 
 /// Resolve `{scale}/{rel}` like [`cgs_core::atlas::AtlasRegistry::resolve_hf_url`], but only
-/// when the upstream URL stays inside that atlas's dataset after URL normalisation and names a file.
+/// when the upstream URL stays inside that atlas's dataset after URL normalisation, names a file,
+/// and does not target internal cache bookkeeping files.
 fn resolve_confined_hf_url<'a>(
     state: &'a AppState,
     proxy_path: &str,
 ) -> Option<(&'a cgs_core::atlas::AtlasEntry, String, String)> {
     let (entry, rel, url) = state.registry.resolve_hf_url(proxy_path)?;
-    if rel.ends_with('/') {
+    if rel.ends_with('/') || is_reserved_hf_cache_path(&rel) {
         return None;
     }
     let url = confined_upstream_url(&url, &entry.hf_base_url)?;
@@ -324,17 +325,35 @@ pub(crate) fn build_hosted_http_client() -> reqwest::Client {
     build_hosted_http_client_with_read_timeout(HOSTED_HTTP_READ_TIMEOUT)
 }
 
+/// Maximum accepted length for `?url=` on `/api/hf-cache`.
+const MAX_HF_CACHE_URL_LEN: usize = 2048;
+
+/// Maximum bytes read from a `.cgs-meta.json` or `.part.meta` sidecar file.
+const MAX_HF_META_BYTES: u64 = 8 * 1024;
+
+fn is_reserved_hf_cache_path(rel_path: &str) -> bool {
+    rel_path.split('/').any(|seg| {
+        let seg_path = Path::new(seg);
+        cgs_core::atlas::is_temp_cache_file(seg_path)
+            || cgs_core::atlas::is_cache_meta_sidecar(seg_path)
+    })
+}
+
 /// Return `url` only if it lies under `base/` and is already in the URL parser's canonical form,
-/// so no dot segment (`..`, `%2e%2e`, `\\`, inner `a/../b`) survives and the disk-cache key
-/// derived from the raw path always names the fetched object. Any `?`, `#`, `%`, or control
-/// character in the suffix is refused so query/fragment injection, double-encoded traversal,
-/// and query-variant cache poisoning cannot reach upstream or pollute cache keys.
+/// so no dot segment (`..`, `.`, `%2e%2e`, `\\`, inner `a/../b`) or empty segment (`//`) survives
+/// and the disk-cache key derived from the raw path always names the fetched object. Any `?`, `#`,
+/// `%`, or control character in the suffix is refused so query/fragment injection, double-encoded
+/// traversal, and query-variant cache poisoning cannot reach upstream or pollute cache keys.
 pub(crate) fn confined_upstream_url(url: &str, base: &str) -> Option<String> {
     let base = base.trim_end_matches('/');
     let suffix = url.strip_prefix(base)?.strip_prefix('/')?;
-    if suffix.is_empty()
+    let path_to_check = suffix.strip_suffix('/').unwrap_or(suffix);
+    if path_to_check.is_empty()
         || suffix.contains(['?', '#', '%', '\0', '\r', '\n'])
         || suffix.chars().any(char::is_control)
+        || path_to_check
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\'))
     {
         return None;
     }
@@ -481,6 +500,8 @@ fn build_hf_error_response(status: StatusCode, msg: String, upstream_url: &str) 
         ("hf_redirect_blocked", false)
     } else if lower.contains("returned http") {
         ("hf_upstream_http_error", false)
+    } else if lower.contains("unsafe hf cache path") {
+        ("hf_unsafe_cache_path", false)
     } else if lower.contains("exceeds") {
         ("hf_body_too_large", false)
     } else if lower.contains("offline")
@@ -791,6 +812,14 @@ async fn check_cache_file_status(cache: &DiskCache, path: &Path) -> Option<DiskC
         if meta.file_type().is_symlink() || !meta.is_file() {
             return None;
         }
+        // Treat zero-byte files as corrupt/incomplete cache misses rather than serving empty 200 OK.
+        if meta.len() == 0 {
+            let _ = std::fs::remove_file(&confined);
+            if let Some(sidecar) = cgs_core::atlas::cache_meta_sidecar_path(&confined) {
+                remove_confined_if_exists(&root, &sidecar);
+            }
+            return None;
+        }
         let age = meta
             .modified()
             .ok()
@@ -867,13 +896,30 @@ impl HfCacheMeta {
     }
 }
 
+fn is_valid_hf_meta_header_value(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 512 && !s.contains(['\r', '\n', '\0']) && !s.chars().any(char::is_control)
+}
+
+fn has_part_validator_mismatch(expected: &HfCacheMeta, actual: &HfCacheMeta) -> bool {
+    if let (Some(e), Some(a)) = (expected.etag.as_deref(), actual.etag.as_deref()) {
+        return e != a;
+    }
+    if let (Some(e), Some(a)) = (
+        expected.last_modified.as_deref(),
+        actual.last_modified.as_deref(),
+    ) {
+        return e != a;
+    }
+    false
+}
+
 fn extract_hf_cache_meta(headers: &reqwest::header::HeaderMap) -> HfCacheMeta {
     let clean = |name: reqwest::header::HeaderName| {
         headers
             .get(name)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 512 && !s.contains(['\r', '\n', '\0']))
+            .filter(|s| is_valid_hf_meta_header_value(s))
             .map(ToString::to_string)
     };
     HfCacheMeta {
@@ -893,9 +939,38 @@ pub(crate) fn part_paths_for_dest(confined_dest: &Path) -> (PathBuf, PathBuf) {
     )
 }
 
+async fn cleanup_part_files_async(cache: &Arc<DiskCache>, dest: &Path) {
+    let root_cleanup = cache.root().to_path_buf();
+    let dest_cleanup = dest.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        let (p, pm) = part_paths_for_dest(&dest_cleanup);
+        remove_confined_if_exists(&root_cleanup, &p);
+        remove_confined_if_exists(&root_cleanup, &pm);
+    })
+    .await;
+}
+
 fn read_hf_meta_confined(cache_root: &Path, meta_path: &Path) -> Option<HfCacheMeta> {
     let file = open_confined_cache_file_nofollow(cache_root, meta_path).ok()?;
-    serde_json::from_reader(file).ok()
+    let mut bytes = Vec::new();
+    file.take(MAX_HF_META_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_HF_META_BYTES {
+        return None;
+    }
+    let meta: HfCacheMeta = serde_json::from_slice(&bytes).ok()?;
+    let sanitized = HfCacheMeta {
+        etag: meta
+            .etag
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_hf_meta_header_value(s)),
+        last_modified: meta
+            .last_modified
+            .map(|s| s.trim().to_string())
+            .filter(|s| is_valid_hf_meta_header_value(s)),
+    };
+    (!sanitized.is_empty()).then_some(sanitized)
 }
 
 /// The `ETag` stored next to a cached download (quotes and a weak prefix stripped), if any.
@@ -970,17 +1045,39 @@ fn touch_cache_file_mtime_confined(cache_root: &Path, path: &Path) -> std::io::R
     file.set_modified(SystemTime::now())
 }
 
-fn parse_content_range_start_and_total(raw: &str) -> Option<(u64, Option<u64>)> {
+/// Strictly parse an RFC 9110 `Content-Range: bytes <start>-<end>/<total|*>` header.
+/// Returns `(start, end, total)` only when bounds are valid (`start <= end`, and if `total`
+/// is known, `total > 0 && end < total`).
+fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = raw.trim().strip_prefix("bytes ")?;
     let (range_part, total_part) = rest.split_once('/')?;
-    let (start_str, _end_str) = range_part.split_once('-')?;
-    let start = start_str.trim().parse::<u64>().ok()?;
-    let total = if total_part.trim() == "*" {
+    let (start_str, end_str) = range_part.split_once('-')?;
+    if start_str.is_empty()
+        || end_str.is_empty()
+        || total_part.is_empty()
+        || !start_str.bytes().all(|b| b.is_ascii_digit())
+        || !end_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let start = start_str.parse::<u64>().ok()?;
+    let end = end_str.parse::<u64>().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = if total_part == "*" {
         None
     } else {
-        Some(total_part.trim().parse::<u64>().ok()?)
+        if !total_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let t = total_part.parse::<u64>().ok()?;
+        if t == 0 || end >= t {
+            return None;
+        }
+        Some(t)
     };
-    Some((start, total))
+    Some((start, end, total))
 }
 
 async fn compute_cached_hf_etag(
@@ -1169,42 +1266,57 @@ async fn stream_response_to_disk_cache_with_resume(
 ) -> Result<u64, BodyError> {
     let status = resp.status();
     if status == reqwest::StatusCode::NO_CONTENT {
+        if resumable {
+            cleanup_part_files_async(cache, dest).await;
+        }
         return Err(BodyError::Empty);
     }
 
     let is_partial = resumable
         && requested_offset > 0
         && status == reqwest::StatusCode::PARTIAL_CONTENT;
-    let resume_offset: u64 = if is_partial {
+    if !is_partial && status == reqwest::StatusCode::PARTIAL_CONTENT {
+        if resumable {
+            cleanup_part_files_async(cache, dest).await;
+        }
+        return Err(BodyError::Read(
+            "Upstream returned unexpected 206 Partial Content".into(),
+        ));
+    }
+
+    let has_non_identity_encoding = resp
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|enc| !enc.trim().eq_ignore_ascii_case("identity"));
+
+    let (resume_offset, expected_final_len): (u64, Option<u64>) = if is_partial {
         let content_range = resp
             .headers()
             .get(reqwest::header::CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range_start_and_total);
+            .and_then(parse_content_range);
         match content_range {
-            Some((start, total)) if start == requested_offset => {
-                if total.is_some_and(|t| t > cap as u64) {
-                    let root_cleanup = cache.root().to_path_buf();
-                    let dest_cleanup = dest.to_path_buf();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let (p, pm) = part_paths_for_dest(&dest_cleanup);
-                        remove_confined_if_exists(&root_cleanup, &p);
-                        remove_confined_if_exists(&root_cleanup, &pm);
-                    })
-                    .await;
+            Some((start, end, total)) if start == requested_offset => {
+                if total.is_some_and(|t| t > cap as u64)
+                    || end.saturating_add(1) > cap as u64
+                    || resp
+                        .content_length()
+                        .is_some_and(|n| requested_offset.saturating_add(n) > cap as u64)
+                {
+                    cleanup_part_files_async(cache, dest).await;
                     return Err(BodyError::TooLarge);
                 }
-                requested_offset
+                if total.is_some_and(|t| end.saturating_add(1) != t) {
+                    cleanup_part_files_async(cache, dest).await;
+                    return Err(BodyError::Read(
+                        "Upstream 206 Partial Content did not cover remainder of resource".into(),
+                    ));
+                }
+                (requested_offset, Some(end.saturating_add(1)))
             }
             _ => {
-                let root_cleanup = cache.root().to_path_buf();
-                let dest_cleanup = dest.to_path_buf();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let (p, pm) = part_paths_for_dest(&dest_cleanup);
-                    remove_confined_if_exists(&root_cleanup, &p);
-                    remove_confined_if_exists(&root_cleanup, &pm);
-                })
-                .await;
+                cleanup_part_files_async(cache, dest).await;
                 return Err(BodyError::Read(
                     "Upstream 206 Partial Content returned unexpected Content-Range".into(),
                 ));
@@ -1212,22 +1324,18 @@ async fn stream_response_to_disk_cache_with_resume(
         }
     } else {
         if resp.content_length().is_some_and(|n| n == 0) {
+            if resumable {
+                cleanup_part_files_async(cache, dest).await;
+            }
             return Err(BodyError::Empty);
         }
         if resp.content_length().is_some_and(|n| n > cap as u64) {
             if resumable {
-                let root_cleanup = cache.root().to_path_buf();
-                let dest_cleanup = dest.to_path_buf();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let (p, pm) = part_paths_for_dest(&dest_cleanup);
-                    remove_confined_if_exists(&root_cleanup, &p);
-                    remove_confined_if_exists(&root_cleanup, &pm);
-                })
-                .await;
+                cleanup_part_files_async(cache, dest).await;
             }
             return Err(BodyError::TooLarge);
         }
-        0
+        (0, None)
     };
 
     let resp_meta = extract_hf_cache_meta(resp.headers());
@@ -1287,6 +1395,14 @@ async fn stream_response_to_disk_cache_with_resume(
 
     if total_written == 0 {
         return Err(BodyError::Empty);
+    }
+
+    if let Some(expected_len) = expected_final_len {
+        if !has_non_identity_encoding && (total_written as u64) != expected_len {
+            return Err(BodyError::Read(
+                "Upstream 206 Partial Content ended before Content-Range end".into(),
+            ));
+        }
     }
 
     if let Ok(meta) = tokio::fs::symlink_metadata(&confined_dest).await {
@@ -1670,16 +1786,22 @@ async fn fetch_and_cache_to_disk_inner(
                         && resume_state.is_some()
                         && range_attempt == 0
                     {
-                        let root = state.cache.root().to_path_buf();
-                        let dest_for_part = cache_path.to_path_buf();
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let (p, pm) = part_paths_for_dest(&dest_for_part);
-                            remove_confined_if_exists(&root, &p);
-                            remove_confined_if_exists(&root, &pm);
-                        })
-                        .await;
+                        cleanup_part_files_async(&state.cache, cache_path).await;
                         resume_state = None;
                         continue;
+                    }
+
+                    // If a misbehaving upstream returned 206 despite a changed ETag/Last-Modified,
+                    // discard the stale partial file and retry cleanly from byte 0 without Range.
+                    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && range_attempt == 0 {
+                        if let Some((_, Some(ref expected_meta))) = resume_state {
+                            let actual_meta = extract_hf_cache_meta(resp.headers());
+                            if has_part_validator_mismatch(expected_meta, &actual_meta) {
+                                cleanup_part_files_async(&state.cache, cache_path).await;
+                                resume_state = None;
+                                continue;
+                            }
+                        }
                     }
 
                     resp_opt = Some(resp);
@@ -1713,6 +1835,16 @@ async fn fetch_and_cache_to_disk_inner(
                 }
 
                 if !resp.status().is_success() || resp.status() == reqwest::StatusCode::NO_CONTENT {
+                    if resume_state.is_some()
+                        && matches!(
+                            resp.status(),
+                            reqwest::StatusCode::NO_CONTENT
+                                | reqwest::StatusCode::NOT_FOUND
+                                | reqwest::StatusCode::GONE
+                        )
+                    {
+                        cleanup_part_files_async(&state.cache, cache_path).await;
+                    }
                     if is_upstream_circuit_failure(resp.status()) {
                         permit.record_failure();
                     } else {
@@ -1730,7 +1862,9 @@ async fn fetch_and_cache_to_disk_inner(
                             ),
                         )
                     } else {
-                        let st = if resp.status() == reqwest::StatusCode::NO_CONTENT {
+                        let st = if resp.status() == reqwest::StatusCode::NO_CONTENT
+                            || resp.status().is_redirection()
+                        {
                             StatusCode::BAD_GATEWAY
                         } else {
                             StatusCode::from_u16(resp.status().as_u16())
@@ -1965,9 +2099,27 @@ pub(crate) async fn hf_cache_query_handler(
 }
 
 async fn hf_cache_query(state: AppState, req_headers: HeaderMap, q: HfCacheQuery) -> Response {
+    if q.url.contains(['\r', '\n', '\0']) || q.url.chars().any(char::is_control) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Invalid url: control characters are not permitted"
+            })),
+        )
+            .into_response();
+    }
     let raw_url = q.url.trim();
+    if raw_url.len() > MAX_HF_CACHE_URL_LEN {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Invalid url: exceeds maximum allowed length"
+            })),
+        )
+            .into_response();
+    }
     let Some(upstream_url) = confined_upstream_url(raw_url, HF_ALLOWED_PREFIX)
-        .filter(|_| !raw_url.contains(['\r', '\n', '\0']) && !raw_url.ends_with('/'))
+        .filter(|_| !raw_url.ends_with('/'))
     else {
         return (
             StatusCode::BAD_REQUEST,
@@ -1980,6 +2132,15 @@ async fn hf_cache_query(state: AppState, req_headers: HeaderMap, q: HfCacheQuery
 
     let suffix = &raw_url[HF_ALLOWED_PREFIX.len()..];
     let path_part = suffix;
+    if is_reserved_hf_cache_path(path_part) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "Invalid Hugging Face cache path"
+            })),
+        )
+            .into_response();
+    }
     let hf_cache_root = state.cache.root().join("hf");
     let Some(cache_path) = safe_join_relative(&hf_cache_root, path_part) else {
         return (
@@ -6767,5 +6928,477 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied
             );
         }
+    }
+
+    #[tokio::test]
+    async fn r5_hf_cache_rejects_traversal_double_slashes_control_oversize_and_reserved_names() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::unique_test_dir("r5-hf-cache-traversal");
+        let cache_dir = tmp.join("cache");
+        let valid_file = cache_dir.join("hf/valid-repo/resolve/main/cube.bin");
+        std::fs::create_dir_all(valid_file.parent().unwrap()).unwrap();
+        std::fs::write(&valid_file, b"VALID_HF_BYTES").unwrap();
+
+        let state = AppState::new(tmp.join("ui"), &cache_dir);
+        let app = crate::build_router(state);
+
+        let too_long = "a".repeat(MAX_HF_CACHE_URL_LEN);
+        let bad_uris = vec![
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo//cube.bin".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab//cube.bin".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/./cube.bin".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/../other/cube.bin".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo%2f..%2fetc%2fpasswd".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo%2F%2Fcube.bin".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo%5ccube.bin".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/%2e%2e/cube.bin".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/%252e%252e/cube.bin".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/cube.bin%0a".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/cube.bin%0d".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/cube.bin%09".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/cube.bin%00".to_string(),
+            format!("/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/{too_long}.bin"),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/.cube.bin.part".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/.cube.bin.part.meta".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/.cube.bin.cgs-meta.json".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/.cube.bin.123.0.tmp".to_string(),
+            "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/repo/.cube.bin.cgs-tmp".to_string(),
+            "/api/hf/cgm/.catalog.json.cgs-meta.json".to_string(),
+            "/api/hf/cgm/.catalog.json.part".to_string(),
+            "/api/hf/cgm/.catalog.json.1.2.tmp".to_string(),
+        ];
+
+        for uri in bad_uris {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 Bad Request for {uri}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::X_CONTENT_TYPE_OPTIONS)
+                    .and_then(|v| v.to_str().ok()),
+                Some("nosniff")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_SECURITY_POLICY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("sandbox")
+            );
+        }
+
+        // Valid cached file remains completely intact
+        let ok_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/valid-repo/resolve/main/cube.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(ok_resp.headers().get("x-cgs-cache").unwrap(), "HIT");
+        let body = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"VALID_HF_BYTES");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r5_hf_cache_evicts_corrupt_zero_byte_entry_and_handles_oversized_or_corrupt_meta() {
+        use axum::routing::get;
+        use axum::Router;
+        use tokio::io::AsyncReadExt;
+
+        let upstream = Router::new().route("/zero.bin", get(|| async { (StatusCode::OK, "RECOVERED_DATA") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let tmp = crate::test_temp::unique_test_dir("r5-hf-cache-zero-meta");
+        let cache_dir = tmp.join("cache");
+        let mut state = AppState::new(tmp.join("ui"), &cache_dir);
+        state.hosted_http_client = reqwest::Client::new();
+
+        // 1. Corrupt 0-byte cached file + sidecar must not be served as HIT/STALE
+        let zero_path = cache_dir.join("hf/test/zero.bin");
+        std::fs::create_dir_all(zero_path.parent().unwrap()).unwrap();
+        std::fs::write(&zero_path, b"").unwrap();
+        let zero_sidecar = cgs_core::atlas::cache_meta_sidecar_path(&zero_path).unwrap();
+        std::fs::write(&zero_sidecar, br#"{"etag":"\"stale-zero\""}"#).unwrap();
+
+        assert_eq!(check_cache_file_status(&state.cache, &zero_path).await, None);
+        assert!(!zero_path.exists(), "0-byte corrupt cache file must be removed");
+        assert!(!zero_sidecar.exists(), "sidecar of 0-byte file must be removed");
+
+        // Re-seed 0-byte file and confirm prefer_local=true refetches instead of serving empty 200
+        std::fs::write(&zero_path, b"").unwrap();
+        let (mut f, hdr) = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/zero.bin"),
+            &zero_path,
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hdr, "MISS");
+        let mut got = Vec::new();
+        f.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"RECOVERED_DATA");
+
+        // 2. Corrupted JSON, oversized (>8 KiB), and control-char sidecar metadata return None safely
+        let valid_path = cache_dir.join("hf/test/meta.bin");
+        std::fs::write(&valid_path, b"NON_EMPTY").unwrap();
+        let meta_path = cgs_core::atlas::cache_meta_sidecar_path(&valid_path).unwrap();
+
+        std::fs::write(&meta_path, b"{not valid json").unwrap();
+        assert!(read_hf_meta_confined(&cache_dir, &meta_path).is_none());
+
+        let huge_meta = format!(r#"{{"etag":"\"{}\"","last_modified":null}}"#, "x".repeat(MAX_HF_META_BYTES as usize + 64));
+        std::fs::write(&meta_path, huge_meta).unwrap();
+        assert!(read_hf_meta_confined(&cache_dir, &meta_path).is_none());
+
+        std::fs::write(&meta_path, "{\"etag\":\"\\\"bad\\r\\ninjected\\\"\"}").unwrap();
+        assert!(read_hf_meta_confined(&cache_dir, &meta_path).is_none());
+
+        // Fallback ETag computation still works cleanly despite corrupt sidecar
+        let file = tokio::fs::File::open(&valid_path).await.unwrap();
+        let fallback_etag = compute_cached_hf_etag(&state.cache, &valid_path, &file).await;
+        assert!(fallback_etag.is_some());
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r5_hf_cache_partial_download_safety_content_range_validator_mismatch_and_cleanup() {
+        use axum::{body::Body, routing::get, Router};
+        use futures_util::stream;
+        use http_body_util::BodyExt;
+        use std::convert::Infallible;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::AsyncReadExt;
+
+        // 1. Strict Content-Range parsing unit checks
+        assert_eq!(parse_content_range("bytes 10-19/20"), Some((10, 19, Some(20))));
+        assert_eq!(parse_content_range("bytes 10-19/*"), Some((10, 19, None)));
+        assert_eq!(parse_content_range("bytes 10-9/20"), None);
+        assert_eq!(parse_content_range("bytes 10-20/20"), None);
+        assert_eq!(parse_content_range("bytes 0-0/0"), None);
+        assert_eq!(parse_content_range("bytes 10-/20"), None);
+        assert_eq!(parse_content_range("bytes +10-19/20"), None);
+        assert_eq!(parse_content_range("items 0-9/10"), None);
+
+        let mismatch_hits = Arc::new(AtomicUsize::new(0));
+        let mismatch_hits_r = Arc::clone(&mismatch_hits);
+        let upstream = Router::new()
+            .route(
+                "/unexpected-206.bin",
+                get(|| async {
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(header::CONTENT_RANGE, "bytes 0-3/10")],
+                        "PART",
+                    )
+                }),
+            )
+            .route(
+                "/unexpected-304.bin",
+                get(|| async { StatusCode::NOT_MODIFIED }),
+            )
+            .route(
+                "/bad-range-window.bin",
+                get(|| async {
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(header::CONTENT_RANGE, "bytes 5-7/10")],
+                        "567",
+                    )
+                }),
+            )
+            .route(
+                "/truncated-206.bin",
+                get(|| async {
+                    // Chunked stream ends after 2 bytes while Content-Range promises 5 bytes (5..=9)
+                    let body = Body::from_stream(stream::iter([Ok::<_, Infallible>(Bytes::from_static(b"56"))]));
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(header::CONTENT_RANGE, "bytes 5-9/10")],
+                        body,
+                    )
+                }),
+            )
+            .route(
+                "/etag-mismatch.bin",
+                get(move |headers: HeaderMap| {
+                    let hits = Arc::clone(&mismatch_hits_r);
+                    async move {
+                        let n = hits.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 && headers.contains_key(header::RANGE) {
+                            (
+                                StatusCode::PARTIAL_CONTENT,
+                                [
+                                    (header::ETAG, "\"v2\""),
+                                    (header::CONTENT_RANGE, "bytes 5-9/10"),
+                                ],
+                                "56789",
+                            )
+                                .into_response()
+                        } else {
+                            (StatusCode::OK, [(header::ETAG, "\"v2\"")], "NEW_FULL_V2")
+                                .into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/resume-404.bin",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/resume-204.bin",
+                get(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route(
+                "/resume-ok.bin",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(
+                        headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
+                        Some("bytes=5-")
+                    );
+                    assert_eq!(
+                        headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()),
+                        Some("\"v1\"")
+                    );
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (header::ETAG, "\"v1\""),
+                            (header::CONTENT_RANGE, "bytes 5-9/10"),
+                        ],
+                        "56789",
+                    )
+                }),
+            )
+            .route(
+                "/oversized-cl.bin",
+                get(|| async { (StatusCode::OK, "0123456789ABCDEF") }),
+            )
+            .route(
+                "/oversized-stream.bin",
+                get(|| async {
+                    let chunks = vec![
+                        Ok::<_, Infallible>(Bytes::from_static(b"012345")),
+                        Ok::<_, Infallible>(Bytes::from_static(b"6789AB")),
+                    ];
+                    (StatusCode::OK, Body::from_stream(stream::iter(chunks)))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let tmp = crate::test_temp::unique_test_dir("r5-hf-cache-partial");
+        let cache_dir = tmp.join("cache");
+        let mut state = AppState::new(tmp.join("ui"), &cache_dir);
+        state.hosted_http_client = reqwest::Client::new();
+
+        let seed_part = |name: &str, bytes: &[u8], etag: Option<&str>| {
+            let dest = cache_dir.join(format!("hf/test/{name}"));
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            let (part, part_meta) = part_paths_for_dest(&dest);
+            std::fs::write(&part, bytes).unwrap();
+            if let Some(tag) = etag {
+                let meta = HfCacheMeta {
+                    etag: Some(tag.to_string()),
+                    last_modified: None,
+                };
+                write_hf_meta_confined(&cache_dir, &part_meta, &meta).unwrap();
+            }
+            (dest, part, part_meta)
+        };
+
+        // 2a. Unexpected 206 without Range is rejected with 502 and not cached
+        let dest_u206 = cache_dir.join("hf/test/unexpected-206.bin");
+        let err = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/unexpected-206.bin"),
+            &dest_u206,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("unexpected 206 must fail");
+        assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+        assert!(!dest_u206.exists());
+        let (p_u206, pm_u206) = part_paths_for_dest(&dest_u206);
+        assert!(!p_u206.exists() && !pm_u206.exists());
+
+        // 2b. Unexpected 304 without stale cache maps to 502 Bad Gateway
+        let dest_u304 = cache_dir.join("hf/test/unexpected-304.bin");
+        let err304 = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/unexpected-304.bin"),
+            &dest_u304,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("unexpected 304 must fail");
+        assert_eq!(err304.0, StatusCode::BAD_GATEWAY);
+
+        // 2c. Partial sub-window 206 (5-7/10) is rejected and cleans up .part/.part.meta
+        let (dest_win, p_win, pm_win) = seed_part("bad-range-window.bin", b"01234", Some("\"v1\""));
+        let err_win = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/bad-range-window.bin"),
+            &dest_win,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("sub-window 206 must be rejected");
+        assert_eq!(err_win.0, StatusCode::BAD_GATEWAY);
+        assert!(!dest_win.exists() && !p_win.exists() && !pm_win.exists());
+
+        // 2d. Truncated 206 stream is rejected and cleans up .part/.part.meta
+        let (dest_trunc, p_trunc, pm_trunc) = seed_part("truncated-206.bin", b"01234", Some("\"v1\""));
+        let err_trunc = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/truncated-206.bin"),
+            &dest_trunc,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("truncated 206 stream must fail");
+        assert_eq!(err_trunc.0, StatusCode::BAD_GATEWAY);
+        assert!(!dest_trunc.exists() && !p_trunc.exists() && !pm_trunc.exists());
+
+        // 2e. Mismatched ETag on 206 discards stale .part and refetches full v2 cleanly
+        let (dest_mm, p_mm, pm_mm) = seed_part("etag-mismatch.bin", b"01234", Some("\"v1\""));
+        let (mut f_mm, hdr_mm) = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/etag-mismatch.bin"),
+            &dest_mm,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect("validator mismatch must retry cleanly from byte 0");
+        assert_eq!(hdr_mm, "MISS");
+        let mut mm_bytes = Vec::new();
+        f_mm.read_to_end(&mut mm_bytes).await.unwrap();
+        assert_eq!(mm_bytes, b"NEW_FULL_V2");
+        assert!(!p_mm.exists() && !pm_mm.exists());
+        assert_eq!(mismatch_hits.load(Ordering::SeqCst), 2);
+
+        // 2f. Resume hitting 404 or 204 cleans up stale .part/.part.meta
+        let (dest_404, p_404, pm_404) = seed_part("resume-404.bin", b"01234", Some("\"v1\""));
+        let err_404 = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/resume-404.bin"),
+            &dest_404,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("resume 404 must fail");
+        assert_eq!(err_404.0, StatusCode::NOT_FOUND);
+        assert!(!p_404.exists() && !pm_404.exists());
+
+        let (dest_204, p_204, pm_204) = seed_part("resume-204.bin", b"01234", Some("\"v1\""));
+        let err_204 = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/resume-204.bin"),
+            &dest_204,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect_err("resume 204 must fail");
+        assert_eq!(err_204.0, StatusCode::BAD_GATEWAY);
+        assert!(!p_204.exists() && !pm_204.exists());
+
+        // 2g. Valid resume 206 appends, commits atomically, and cleans up .part/.part.meta
+        let (dest_ok, p_ok, pm_ok) = seed_part("resume-ok.bin", b"01234", Some("\"v1\""));
+        let (mut f_ok, hdr_ok) = fetch_and_cache_to_disk_with_opts(
+            &state,
+            &format!("http://{addr}/resume-ok.bin"),
+            &dest_ok,
+            None,
+            false,
+            false,
+        )
+        .await
+        .expect("valid resume 206 must succeed");
+        assert_eq!(hdr_ok, "MISS");
+        let mut ok_bytes = Vec::new();
+        f_ok.read_to_end(&mut ok_bytes).await.unwrap();
+        assert_eq!(ok_bytes, b"0123456789");
+        assert!(!p_ok.exists() && !pm_ok.exists());
+
+        // 2h. Oversized Content-Length and chunked stream return 413 with hf_body_too_large and leave no temp files
+        for path in ["oversized-cl.bin", "oversized-stream.bin"] {
+            let dest = cache_dir.join(format!("hf/test/{path}"));
+            let err_big = fetch_and_cache_to_disk_capped(
+                &state,
+                &format!("http://{addr}/{path}"),
+                &dest,
+                None,
+                false,
+                false,
+                8,
+            )
+            .await
+            .expect_err("oversized body must return 413");
+            assert_eq!(err_big.0, StatusCode::PAYLOAD_TOO_LARGE);
+            let resp = build_hf_error_response(err_big.0, err_big.1, "https://huggingface.co/datasets/tanmay-starslab/t/x.bin");
+            assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+            let json: serde_json::Value =
+                serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+            assert_eq!(json["code"], "hf_body_too_large");
+            assert!(!dest.exists());
+            let (p, pm) = part_paths_for_dest(&dest);
+            assert!(!p.exists() && !pm.exists());
+        }
+
+        // Confirm error code for unsafe cache path is honest
+        let unsafe_resp = build_hf_error_response(
+            StatusCode::FORBIDDEN,
+            "Unsafe HF cache path: Refusing symlink in HF cache path".to_string(),
+            "https://huggingface.co/datasets/tanmay-starslab/t/x.bin",
+        );
+        let unsafe_json: serde_json::Value =
+            serde_json::from_slice(&unsafe_resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(unsafe_json["code"], "hf_unsafe_cache_path");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
