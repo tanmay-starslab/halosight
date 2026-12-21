@@ -189,8 +189,8 @@ describe('R8 Track 6 — RailSections hardening', () => {
         (activityStore as unknown as { get: () => ActivitySnapshot }).get = () => xssSnap;
 
         rs = new RailSections(host);
-        assert.equal(host.querySelectorAll('img').length, 0, 'XSS status must never inject <img>');
-        assert.equal(host.querySelectorAll('script').length, 0, 'XSS filename must never inject <script>');
+        assert.equal(host.querySelectorAll('img').length, 0, 'XSS status must never inject img elements');
+        assert.equal(host.querySelectorAll('script').length, 0, 'XSS filename must never inject script elements');
 
         // Now switch to clamped percentage & corrupt entries
         (activityStore as unknown as { get: () => ActivitySnapshot }).get = () => fakeSnap;
@@ -533,6 +533,88 @@ describe('R8 Track 6 — LabView hardening', () => {
         labApi.getLab = origGetLab;
         labApi.getSession = origGetSession;
         labApi.sessions = origSessions;
+        labApi.job = origJob;
+      }
+    });
+  });
+
+  it('does not invalidate in-flight run() or uploadFile() when a recent-session switch fails', async () => {
+    await withDom(async ({ document }) => {
+      const origGetLab = labApi.getLab;
+      const origGetSession = labApi.getSession;
+      const origSessions = labApi.sessions;
+      const origRun = labApi.run;
+      const origUpload = labApi.upload;
+      const origJob = labApi.job;
+
+      const manifest = makeManifest({});
+      const notifications: Array<{ msg: string; sub?: string }> = [];
+      const pendingRun = deferred<{ job_id: string }>();
+      const pendingUpload = deferred<{ ok: boolean; ref: string; name: string; bytes: number; preview?: string[] }>();
+      const failingSession = deferred<LabSession | null>();
+
+      labApi.getLab = async () => ({
+        manifest,
+        engine: { available: true, package: 'testpkg', version: '1.0.0', python: 'python3' },
+      });
+      labApi.sessions = async () => [{ id: 'sid-other', title: 'Other', updated_ms: 2 }];
+      labApi.getSession = async (sid) => {
+        if (sid === 'sid-other') return failingSession.promise;
+        return null;
+      };
+      labApi.run = async () => pendingRun.promise;
+      labApi.upload = async () => pendingUpload.promise;
+      labApi.job = async (id) => ({
+        job: { job_id: id, toolkit: 'test-lab', action: 'run', status: 'succeeded' },
+        progress: 1,
+        stage: 'done',
+        engines: [],
+        artifacts: [],
+        messages: [],
+        summary: null,
+        log_tail: '',
+      });
+
+      let view: LabView | null = null;
+      try {
+        view = new LabView('test-lab', { onNotify: (msg, sub) => notifications.push({ msg, sub }) });
+        document.body.appendChild(view.el);
+        await view.load();
+
+        // Start a run and an upload on the active session
+        const runBtn = view.el.querySelector<HTMLButtonElement>('[data-lab-run="run"]')!;
+        runBtn.click();
+        assert.equal(view.el.querySelector<HTMLButtonElement>('[data-lab-run="run"]')?.disabled, true);
+
+        const fileInput = view.el.querySelector<HTMLInputElement>('[data-lab-file="dataset"]')!;
+        const fakeFile = new File(['abc'], 'active.dat', { type: 'text/plain' });
+        Object.defineProperty(fileInput, 'files', { value: [fakeFile], configurable: true });
+        fileInput.dispatchEvent(new Event('change'));
+
+        // Trigger a recent-session switch that rejects
+        const sel = view.el.querySelector<HTMLSelectElement>('[data-lab-recent]')!;
+        sel.value = 'sid-other';
+        sel.dispatchEvent(new Event('change'));
+
+        failingSession.reject(new Error('network timeout'));
+        await settle(20);
+        assert.ok(notifications.some((n) => n.msg === 'Session load failed' && n.sub === 'network timeout'));
+
+        // Active-session upload and run must still commit and clear busy
+        pendingUpload.resolve({ ok: true, ref: 'ref:active', name: 'active.dat', bytes: 3 });
+        pendingRun.resolve({ job_id: 'job-active-1' });
+        await settle(30);
+
+        assert.equal(view.el.querySelector('[data-lab-file-name]')?.textContent?.startsWith('active.dat'), true);
+        assert.equal(view.el.querySelector('[data-lab-status]')?.textContent, 'Succeeded');
+        assert.equal(view.el.querySelector<HTMLButtonElement>('[data-lab-run="run"]')?.disabled, false);
+      } finally {
+        view?.destroy();
+        labApi.getLab = origGetLab;
+        labApi.getSession = origGetSession;
+        labApi.sessions = origSessions;
+        labApi.run = origRun;
+        labApi.upload = origUpload;
         labApi.job = origJob;
       }
     });

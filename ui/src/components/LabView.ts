@@ -280,6 +280,7 @@ export class LabView {
   private resultsRenderSeq = 0;
   private loadSeq = 0;
   private pollSeq = 0;
+  private recentLoadSeq = 0;
   private sessionSwitchSeq = 0;
   private objectUrls: string[] = [];
   private destroyed = false;
@@ -327,6 +328,7 @@ export class LabView {
   async load(): Promise<void> {
     if (this.destroyed) return;
     const seq = ++this.loadSeq;
+    this.recentLoadSeq += 1;
     const sidAtLoad = this.sid;
     this.render();
     try {
@@ -431,6 +433,7 @@ export class LabView {
     this.unsubscribeStore = null;
     this.loadSeq += 1;
     this.pollSeq += 1;
+    this.recentLoadSeq += 1;
     this.sessionSwitchSeq += 1;
     this.resultsRenderSeq += 1;
     if (this.pollTimer) {
@@ -778,16 +781,20 @@ export class LabView {
     root.querySelector('[data-lab-new]')?.addEventListener('click', () => this.switchSession(newSessionId(), null));
     root.querySelector<HTMLSelectElement>('[data-lab-recent]')?.addEventListener('change', (e) => {
       if (this.destroyed) return;
-      const sid = (e.target as HTMLSelectElement).value;
+      const select = e.target as HTMLSelectElement;
+      const sid = select.value;
       if (!sid || sid === this.sid) return;
-      const seq = ++this.sessionSwitchSeq;
+      const seq = ++this.recentLoadSeq;
       void labApi.getSession(sid)
         .then((s) => {
-          if (this.destroyed || seq !== this.sessionSwitchSeq) return;
+          if (this.destroyed || seq !== this.recentLoadSeq) return;
           this.switchSession(sid, s);
         })
         .catch((err) => {
-          if (this.destroyed || seq !== this.sessionSwitchSeq) return;
+          if (this.destroyed || seq !== this.recentLoadSeq) return;
+          if (select.isConnected && Array.from(select.options).some((opt) => opt.value === this.sid)) {
+            select.value = this.sid;
+          }
           this.notify('Session load failed', err instanceof Error ? err.message : String(err));
         });
     });
@@ -797,6 +804,7 @@ export class LabView {
     if (this.destroyed) return;
     this.loadSeq += 1;
     this.pollSeq += 1;
+    this.recentLoadSeq += 1;
     this.sessionSwitchSeq += 1;
     this.resultsRenderSeq += 1;
     if (this.pollTimer) {
