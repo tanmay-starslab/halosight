@@ -35,6 +35,9 @@ const PACK_RECORD_BYTES = 64;
 
 const MIN_VIEWPORT_DIM = 1;
 const MAX_DPR = 2.0;
+const MAX_PACK_BYTES = 1024 * 1024 * 1024; // 1 GiB cap matching WebGPU maxBufferSize cap
+const CGSSPLT_MAGIC = "CGSSPLT1";
+const CGSSPLT_VERSION = 1;
 
 /**
  * Normalize an incoming engineMode value.
@@ -98,8 +101,16 @@ export function extractCameraFrame(camera, width, height, out = null) {
     return null;
   }
 
-  const w = Math.max(MIN_VIEWPORT_DIM, Math.round(Number(width) || 0));
-  const h = Math.max(MIN_VIEWPORT_DIM, Math.round(Number(height) || 0));
+  for (let i = 0; i < 16; i += 1) {
+    if (!Number.isFinite(Number(viewRaw[i])) || !Number.isFinite(Number(projRaw[i]))) {
+      return null;
+    }
+  }
+
+  const rawW = Number(width);
+  const rawH = Number(height);
+  const w = Number.isFinite(rawW) ? Math.max(MIN_VIEWPORT_DIM, Math.round(rawW)) : MIN_VIEWPORT_DIM;
+  const h = Number.isFinite(rawH) ? Math.max(MIN_VIEWPORT_DIM, Math.round(rawH)) : MIN_VIEWPORT_DIM;
 
   let viewMatrix;
   let projMatrix;
@@ -107,26 +118,38 @@ export function extractCameraFrame(camera, width, height, out = null) {
     for (let i = 0; i < 16; i += 1) {
       out.viewMatrix[i] = viewRaw[i];
     }
-    viewMatrix = out.viewMatrix;
+    viewMatrix = out.viewMatrix.length === 16 ? out.viewMatrix : out.viewMatrix.subarray(0, 16);
+  } else if (viewRaw instanceof Float32Array) {
+    viewMatrix = viewRaw.length === 16 ? viewRaw : viewRaw.subarray(0, 16);
   } else {
-    viewMatrix = viewRaw instanceof Float32Array ? viewRaw : new Float32Array(viewRaw);
+    viewMatrix = new Float32Array(16);
+    for (let i = 0; i < 16; i += 1) {
+      viewMatrix[i] = viewRaw[i];
+    }
   }
 
   if (out && out.projMatrix instanceof Float32Array && out.projMatrix.length >= 16) {
     for (let i = 0; i < 16; i += 1) {
       out.projMatrix[i] = projRaw[i];
     }
-    projMatrix = out.projMatrix;
+    projMatrix = out.projMatrix.length === 16 ? out.projMatrix : out.projMatrix.subarray(0, 16);
+  } else if (projRaw instanceof Float32Array) {
+    projMatrix = projRaw.length === 16 ? projRaw : projRaw.subarray(0, 16);
   } else {
-    projMatrix = projRaw instanceof Float32Array ? projRaw : new Float32Array(projRaw);
+    projMatrix = new Float32Array(16);
+    for (let i = 0; i < 16; i += 1) {
+      projMatrix[i] = projRaw[i];
+    }
   }
 
   // Derive pixel focal lengths directly from the projection matrix diagonal so
   // both PerspectiveCamera (zoom/fov/aspect) and OrthographicCamera stay exact.
-  const m00 = Math.abs(Number(projMatrix[0]) || 0);
-  const m11 = Math.abs(Number(projMatrix[5]) || 0);
-  const fx = Math.max(1.0, m00 * 0.5 * w);
-  const fy = Math.max(1.0, m11 * 0.5 * h);
+  const m00 = Number.isFinite(projMatrix[0]) ? Math.abs(projMatrix[0]) : 0;
+  const m11 = Number.isFinite(projMatrix[5]) ? Math.abs(projMatrix[5]) : 0;
+  const rawFx = m00 * 0.5 * w;
+  const rawFy = m11 * 0.5 * h;
+  const fx = Number.isFinite(rawFx) ? Math.max(1.0, rawFx) : 1.0;
+  const fy = Number.isFinite(rawFy) ? Math.max(1.0, rawFy) : 1.0;
 
   if (out) {
     out.viewMatrix = viewMatrix;
@@ -185,9 +208,13 @@ function normalizeDatasetId(raw) {
  * @returns {string | null}
  */
 export function selectDatasetPack(files, datasetContext) {
-  const validFiles = (Array.isArray(files) ? files : []).filter(
-    (f) => f && f.valid && Number(f.splat_count) > 0 && typeof f.filename === "string" && f.filename.length > 0,
-  );
+  const validFiles = (Array.isArray(files) ? files : []).filter((f) => {
+    if (!f || !f.valid || typeof f.filename !== "string" || f.filename.length === 0) {
+      return false;
+    }
+    const splatCount = Number(f.splat_count);
+    return Number.isFinite(splatCount) && splatCount > 0;
+  });
   if (validFiles.length === 0) return null;
 
   const ctx = datasetContext && typeof datasetContext === "object" ? datasetContext : null;
@@ -291,52 +318,55 @@ export function selectDatasetPack(files, datasetContext) {
  * @param {(id: number) => void} [options.cancelRaf]
  */
 export function createAstroSplatStageController(options = {}) {
-  let canvasEl = options.canvas || null;
-  const stageEl = options.stageEl || null;
-  let getViewer = typeof options.getViewer === "function" ? options.getViewer : () => null;
-  const getApiBase = typeof options.getApiBase === "function" ? options.getApiBase : () => "";
+  const opts = options && typeof options === "object" ? options : {};
+  let canvasEl = opts.canvas || null;
+  const stageEl = opts.stageEl || null;
+  let getViewer = typeof opts.getViewer === "function" ? opts.getViewer : () => null;
+  const getApiBase = typeof opts.getApiBase === "function" ? opts.getApiBase : () => "";
   const getDatasetContext =
-    typeof options.getDatasetContext === "function" ? options.getDatasetContext : null;
+    typeof opts.getDatasetContext === "function" ? opts.getDatasetContext : null;
   const fetchFn =
-    typeof options.fetchFn === "function"
-      ? options.fetchFn
+    typeof opts.fetchFn === "function"
+      ? opts.fetchFn
       : typeof fetch === "function"
         ? (...args) => fetch(...args)
         : null;
   const loadBackendModule =
-    typeof options.loadBackendModule === "function"
-      ? options.loadBackendModule
+    typeof opts.loadBackendModule === "function"
+      ? opts.loadBackendModule
       : () => import("./gaussianSplatWebGPU.js");
   const getDpr =
-    typeof options.getDpr === "function"
-      ? options.getDpr
+    typeof opts.getDpr === "function"
+      ? opts.getDpr
       : () =>
           typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio)
             ? window.devicePixelRatio
             : 1;
   const rafFn =
-    typeof options.raf === "function"
-      ? options.raf
+    typeof opts.raf === "function"
+      ? opts.raf
       : typeof requestAnimationFrame === "function"
         ? (cb) => requestAnimationFrame(cb)
         : null;
   const cancelRafFn =
-    typeof options.cancelRaf === "function"
-      ? options.cancelRaf
+    typeof opts.cancelRaf === "function"
+      ? opts.cancelRaf
       : typeof cancelAnimationFrame === "function"
         ? (id) => cancelAnimationFrame(id)
         : null;
 
-  const progressiveFractions =
-    Array.isArray(options.progressiveFractions) && options.progressiveFractions.length > 0
-      ? options.progressiveFractions
+  const filteredFractions =
+    Array.isArray(opts.progressiveFractions) && opts.progressiveFractions.length > 0
+      ? opts.progressiveFractions
           .map((v) => Number(v))
           .filter((v) => Number.isFinite(v) && v >= 0.05 && v <= 1.0)
-      : [...DEFAULT_PROGRESSIVE_FRACTIONS];
+      : [];
+  const progressiveFractions =
+    filteredFractions.length > 0 ? filteredFractions : [...DEFAULT_PROGRESSIVE_FRACTIONS];
 
   const maxRangeRecords =
-    Number.isInteger(options.maxRangeRecords) && options.maxRangeRecords > 0
-      ? Math.min(options.maxRangeRecords, MAX_RANGE_RECORDS)
+    Number.isInteger(opts.maxRangeRecords) && opts.maxRangeRecords > 0
+      ? Math.min(opts.maxRangeRecords, MAX_RANGE_RECORDS)
       : MAX_RANGE_RECORDS;
 
   let engineMode = "volume-raymarch";
@@ -344,8 +374,9 @@ export function createAstroSplatStageController(options = {}) {
   let backend = null;
   let backendKind = "none";
   let fallbackReason = null;
-  const explicitDefaultPack = typeof options.pack === "string" && options.pack ? options.pack : null;
-  const badgeEl = options.badgeEl || null;
+  const explicitDefaultPack =
+    typeof opts.pack === "string" && opts.pack.trim().length > 0 ? opts.pack : null;
+  const badgeEl = opts.badgeEl || null;
   let activePack = explicitDefaultPack;
   let activePackDatasetKey = null;
   let loadedPack = null;
@@ -364,12 +395,12 @@ export function createAstroSplatStageController(options = {}) {
   let renderCount = 0;
 
   const setTimerFn =
-    typeof options.setTimer === "function"
-      ? options.setTimer
+    typeof opts.setTimer === "function"
+      ? opts.setTimer
       : (cb, ms) => setTimeout(cb, ms);
   const clearTimerFn =
-    typeof options.clearTimer === "function"
-      ? options.clearTimer
+    typeof opts.clearTimer === "function"
+      ? opts.clearTimer
       : (id) => clearTimeout(id);
   const nowMs = () =>
     typeof performance !== "undefined" && typeof performance.now === "function"
@@ -452,9 +483,9 @@ export function createAstroSplatStageController(options = {}) {
   }
 
   function emitState() {
-    if (typeof options.onStateChange === "function") {
+    if (typeof opts.onStateChange === "function") {
       try {
-        options.onStateChange(getState());
+        opts.onStateChange(getState());
       } catch {
         // isolate listener errors
       }
@@ -463,13 +494,25 @@ export function createAstroSplatStageController(options = {}) {
 
   function cancelPendingRender() {
     if (pendingRafId && cancelRafFn) {
-      cancelRafFn(pendingRafId);
+      const id = pendingRafId;
+      pendingRafId = 0;
+      try {
+        cancelRafFn(id);
+      } catch {
+        // ignore cancelRaf errors during teardown
+      }
     }
     pendingRafId = 0;
     if (paceTimerId) {
-      clearTimerFn(paceTimerId);
+      const id = paceTimerId;
       paceTimerId = 0;
+      try {
+        clearTimerFn(id);
+      } catch {
+        // ignore timer cancellation errors during teardown
+      }
     }
+    paceTimerId = 0;
   }
 
   function abortInFlightFetch() {
@@ -514,22 +557,31 @@ export function createAstroSplatStageController(options = {}) {
       refEl && typeof refEl.getBoundingClientRect === "function"
         ? refEl.getBoundingClientRect()
         : null;
-    const rawDpr = Number(getDpr()) || 1;
+    const rawDpr = Number(getDpr());
+    const safeDpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
     const dpr = adaptiveQuality && Number.isFinite(adaptiveQuality.dprScale) && adaptiveQuality.dprScale > 0
-      ? Math.max(0.5, Math.min(MAX_DPR, rawDpr, adaptiveQuality.dprScale))
-      : Math.max(1, Math.min(MAX_DPR, rawDpr));
+      ? Math.max(0.5, Math.min(MAX_DPR, safeDpr, adaptiveQuality.dprScale))
+      : Math.max(1, Math.min(MAX_DPR, safeDpr));
 
-    let cssW = rect && rect.width > 0 ? rect.width : 0;
-    let cssH = rect && rect.height > 0 ? rect.height : 0;
-    if (cssW <= 0 && viewer?.canvas?.width > 0) {
-      cssW = viewer.canvas.width / dpr;
+    let cssW = rect && Number.isFinite(Number(rect.width)) && Number(rect.width) > 0 ? Number(rect.width) : 0;
+    let cssH = rect && Number.isFinite(Number(rect.height)) && Number(rect.height) > 0 ? Number(rect.height) : 0;
+    const viewerCanvasW = Number(viewer?.canvas?.width);
+    const viewerCanvasH = Number(viewer?.canvas?.height);
+    if (cssW <= 0 && Number.isFinite(viewerCanvasW) && viewerCanvasW > 0) {
+      cssW = viewerCanvasW / dpr;
     }
-    if (cssH <= 0 && viewer?.canvas?.height > 0) {
-      cssH = viewer.canvas.height / dpr;
+    if (cssH <= 0 && Number.isFinite(viewerCanvasH) && viewerCanvasH > 0) {
+      cssH = viewerCanvasH / dpr;
     }
 
-    const targetW = cssW > 0 ? Math.max(MIN_VIEWPORT_DIM, Math.round(cssW * dpr)) : Math.max(MIN_VIEWPORT_DIM, Number(c.width) || 1);
-    const targetH = cssH > 0 ? Math.max(MIN_VIEWPORT_DIM, Math.round(cssH * dpr)) : Math.max(MIN_VIEWPORT_DIM, Number(c.height) || 1);
+    const fallbackW = Number(c.width);
+    const fallbackH = Number(c.height);
+    const targetW = cssW > 0
+      ? Math.max(MIN_VIEWPORT_DIM, Math.round(cssW * dpr))
+      : (Number.isFinite(fallbackW) ? Math.max(MIN_VIEWPORT_DIM, Math.round(fallbackW)) : MIN_VIEWPORT_DIM);
+    const targetH = cssH > 0
+      ? Math.max(MIN_VIEWPORT_DIM, Math.round(cssH * dpr))
+      : (Number.isFinite(fallbackH) ? Math.max(MIN_VIEWPORT_DIM, Math.round(fallbackH)) : MIN_VIEWPORT_DIM);
 
     if (c.width !== targetW) c.width = targetW;
     if (c.height !== targetH) c.height = targetH;
@@ -568,15 +620,23 @@ export function createAstroSplatStageController(options = {}) {
     const hybridAdditive =
       engineMode === "hybrid-volume-3dgs" && radiativeTransfer === "optically-thin";
 
-    const result = backend.render({
-      viewMatrix: frame.viewMatrix,
-      projMatrix: frame.projMatrix,
-      viewport: frame.viewport,
-      focal: frame.focal,
-      mode: radiativeTransfer,
-      clearValue,
-      hybridAdditive,
-    });
+    let result;
+    try {
+      result = backend.render({
+        viewMatrix: frame.viewMatrix,
+        projMatrix: frame.projMatrix,
+        viewport: frame.viewport,
+        focal: frame.focal,
+        mode: radiativeTransfer,
+        clearValue,
+        hybridAdditive,
+      });
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : String(err);
+      status = "error";
+      emitState();
+      return null;
+    }
     renderCount += 1;
     lastRenderTs = nowMs();
 
@@ -584,9 +644,9 @@ export function createAstroSplatStageController(options = {}) {
       ? performance.now()
       : Date.now();
 
-    if (typeof options.onRender === "function") {
+    if (typeof opts.onRender === "function") {
       try {
-        options.onRender(Math.max(0, t1 - t0), result);
+        opts.onRender(Math.max(0, t1 - t0), result);
       } catch {
         // isolate telemetry errors
       }
@@ -595,27 +655,45 @@ export function createAstroSplatStageController(options = {}) {
   }
 
   function scheduleRender() {
-    if (disposed || !isSplatMode() || !backend || splatCount <= 0) return;
+    if (disposed || !isSplatMode() || !backend || backend.isDisposed?.() || splatCount <= 0) return;
     if (pendingRafId || paceTimerId) return;
     const targetFps = adaptiveQuality?.targetFps;
     if (targetFps && targetFps < 60 && lastRenderTs > 0) {
       const minDt = 1000 / targetFps - 2;
       const elapsed = nowMs() - lastRenderTs;
-      if (elapsed >= 0 && elapsed < minDt) {
-        paceTimerId = setTimerFn(() => {
+      if (Number.isFinite(elapsed) && elapsed >= 0 && elapsed < minDt) {
+        let inSetTimer = true;
+        let firedSync = false;
+        const id = setTimerFn(() => {
           paceTimerId = 0;
-          if (!disposed && isSplatMode() && backend && splatCount > 0) {
+          if (inSetTimer) {
+            firedSync = true;
+            return;
+          }
+          if (!disposed && isSplatMode() && backend && !backend.isDisposed?.() && splatCount > 0) {
             scheduleRender();
           }
-        }, Math.ceil(minDt - elapsed));
-        return;
+        }, Math.max(1, Math.ceil(minDt - elapsed)));
+        inSetTimer = false;
+        if (!firedSync) {
+          if (id) paceTimerId = id;
+          return;
+        }
+        if (disposed || !isSplatMode() || !backend || backend.isDisposed?.() || splatCount <= 0) {
+          return;
+        }
       }
     }
     if (rafFn) {
-      pendingRafId = rafFn(() => {
+      let ranSync = false;
+      const id = rafFn(() => {
+        ranSync = true;
         pendingRafId = 0;
         renderNow();
       });
+      if (!ranSync && id) {
+        pendingRafId = id;
+      }
     } else {
       renderNow();
     }
@@ -648,7 +726,19 @@ export function createAstroSplatStageController(options = {}) {
 
   function getDatasetContextKey(datasetContext) {
     if (!datasetContext || typeof datasetContext !== "object") return "";
-    return JSON.stringify(datasetContext);
+    try {
+      return JSON.stringify(datasetContext, (_k, v) => (typeof v === "bigint" ? v.toString() : v));
+    } catch {
+      return [
+        datasetContext.objectId ?? "",
+        datasetContext.subhaloId ?? "",
+        datasetContext.galaxyName ?? "",
+        datasetContext.suite ?? "",
+        datasetContext.loadId ?? "",
+      ]
+        .map((v) => String(v))
+        .join("|");
+    }
   }
 
   function resetPackCache() {
@@ -673,12 +763,22 @@ export function createAstroSplatStageController(options = {}) {
     if (!fetchFn) return null;
     const base = String(getApiBase() || "").replace(/\/+$/, "");
     const resp = await fetchFn(`${base}/api/splats/status`, { signal });
+    if (signal?.aborted || disposed) {
+      return null;
+    }
     if (!resp || !resp.ok) {
       return null;
     }
     const data = await resp.json();
+    if (signal?.aborted || disposed) {
+      return null;
+    }
     const files = Array.isArray(data?.files) ? data.files : [];
     const chosen = selectDatasetPack(files, datasetContext);
+    const currentKey = getDatasetContext ? getDatasetContextKey(getDatasetContext()) : "";
+    if (!explicitDefaultPack && getDatasetContext && currentKey !== datasetKey) {
+      return null;
+    }
     activePackDatasetKey = datasetKey;
     if (!chosen) {
       activePack = null;
@@ -723,10 +823,30 @@ export function createAstroSplatStageController(options = {}) {
       if (head.byteLength !== PACK_HEADER_BYTES) {
         throw new Error(`Splat range header has ${head.byteLength} bytes, expected ${PACK_HEADER_BYTES}`);
       }
-      const total = new DataView(head.buffer, head.byteOffset, PACK_HEADER_BYTES).getUint32(12, true);
+      let headMagic = "";
+      for (let i = 0; i < 8; i += 1) {
+        headMagic += String.fromCharCode(head[i]);
+      }
+      if (headMagic !== CGSSPLT_MAGIC) {
+        throw new Error(`Invalid splat range header magic: expected "${CGSSPLT_MAGIC}", got "${headMagic}"`);
+      }
+      const headView = new DataView(head.buffer, head.byteOffset, PACK_HEADER_BYTES);
+      const version = headView.getUint16(8, true);
+      if (version !== CGSSPLT_VERSION) {
+        throw new Error(`Unsupported splat range header version: ${version}`);
+      }
+      const total = headView.getUint32(12, true);
+      const recordBytes = headView.getUint32(16, true);
+      if (recordBytes !== PACK_RECORD_BYTES) {
+        throw new Error(`Unsupported splat record size: ${recordBytes} bytes, expected ${PACK_RECORD_BYTES}`);
+      }
+      const expectedBytes = PACK_HEADER_BYTES + total * PACK_RECORD_BYTES;
+      if (!Number.isSafeInteger(expectedBytes) || expectedBytes > MAX_PACK_BYTES) {
+        throw new Error(`Splat pack size ${expectedBytes} bytes exceeds safety cap (${MAX_PACK_BYTES})`);
+      }
       // Slices are written behind the original header, so the buffer grows into the exact
       // pack file and the decoder checks the header's payload CRC32 once it is complete.
-      const packBytes = new Uint8Array(PACK_HEADER_BYTES + total * PACK_RECORD_BYTES);
+      const packBytes = new Uint8Array(expectedBytes);
       packBytes.set(head);
       let loaded = 0;
       const publish = () => {
@@ -807,14 +927,15 @@ export function createAstroSplatStageController(options = {}) {
 
       const created = await factory({
         canvas: canvasEl,
-        gl: options.gl || null,
-        gpu: options.gpu,
-        preferWebGPU: options.preferWebGPU !== false,
+        gl: opts.gl || null,
+        gpu: opts.gpu,
+        preferWebGPU: opts.preferWebGPU !== false,
         mode: radiativeTransfer,
-        sigmaRadius: options.sigmaRadius,
-        lowPassVar: options.lowPassVar,
-        powerPreference: options.powerPreference,
+        sigmaRadius: opts.sigmaRadius,
+        lowPassVar: opts.lowPassVar,
+        powerPreference: opts.powerPreference,
         onFallback: (reason) => {
+          if (disposed || gen !== activationGen || !isSplatMode()) return;
           fallbackReason = reason;
           backendKind = "webgl2";
           applyCanvasPresentation();
@@ -848,6 +969,14 @@ export function createAstroSplatStageController(options = {}) {
       return backend;
     } catch (err) {
       if (disposed || gen !== activationGen) return null;
+      if (backend) {
+        try {
+          backend.dispose();
+        } catch {
+          // ignore secondary teardown error
+        }
+        backend = null;
+      }
       lastError = err instanceof Error ? err.message : String(err);
       status = "error";
       backendKind = "none";
@@ -874,7 +1003,7 @@ export function createAstroSplatStageController(options = {}) {
     if (msg && typeof msg === "object") {
       engineMode = normalizeEngineMode(msg.engineMode, engineMode);
       radiativeTransfer = normalizeRadiativeTransfer(msg.radiativeTransfer, radiativeTransfer);
-      if (typeof msg.pack === "string" && msg.pack) {
+      if (typeof msg.pack === "string" && msg.pack.trim().length > 0) {
         activePack = msg.pack;
         activePackDatasetKey = null;
         packRequested = true;
@@ -930,13 +1059,14 @@ export function createAstroSplatStageController(options = {}) {
    * (useful for testing or in-memory splat injection without network round-trip).
    */
   function uploadSplats(splatData, fraction = 1.0) {
-    if (disposed || !backend || backend.isDisposed?.()) return null;
+    if (disposed || !backend || backend.isDisposed?.() || splatData == null) return null;
     const isRaw = splatData instanceof ArrayBuffer || ArrayBuffer.isView(splatData);
     const res = isRaw
       ? backend.uploadProgressivePrefix(splatData, fraction)
       : backend.uploadSplats(splatData);
+    const rawFrac = Number(fraction);
     splatCount = Number(res?.count) || backend.getSplatCount?.() || 0;
-    progressiveFraction = fraction;
+    progressiveFraction = Number.isFinite(rawFrac) ? Math.max(0, Math.min(1, rawFrac)) : 1.0;
     status = splatCount > 0 ? "ready" : "empty";
     applyCanvasPresentation();
     if (splatCount > 0) {
@@ -947,8 +1077,9 @@ export function createAstroSplatStageController(options = {}) {
   }
 
   function attachViewer(viewerRef) {
+    if (disposed) return;
     getViewer = typeof viewerRef === "function" ? viewerRef : () => viewerRef;
-    if (!disposed && isSplatMode() && backend && splatCount > 0) {
+    if (isSplatMode() && backend && !backend.isDisposed?.() && splatCount > 0) {
       syncCanvasDimensions();
       scheduleRender();
     }
@@ -964,6 +1095,7 @@ export function createAstroSplatStageController(options = {}) {
     if (disposed) return;
     disposed = true;
     activationGen += 1;
+    getViewer = () => null;
     releaseBackend();
     applyCanvasPresentation();
     emitState();
