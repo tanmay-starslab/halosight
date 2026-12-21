@@ -183,7 +183,18 @@ impl ProjectedGaussian2D {
     /// Evaluate the normalized 2D Gaussian probability density $G_2(x, y)$ ($\mathrm{kpc}^{-2}$).
     #[inline]
     pub fn evaluate_density(&self, x: f64, y: f64) -> f64 {
-        if !x.is_finite() || !y.is_finite() || !self.norm_2d.is_finite() {
+        if !x.is_finite()
+            || !y.is_finite()
+            || !self.center[0].is_finite()
+            || !self.center[1].is_finite()
+            || !self.det.is_finite()
+            || self.det <= 0.0
+            || !self.norm_2d.is_finite()
+            || self.norm_2d <= 0.0
+            || !self.inv_xx.is_finite()
+            || !self.inv_xy.is_finite()
+            || !self.inv_yy.is_finite()
+        {
             return 0.0;
         }
         let dx = x - self.center[0];
@@ -192,15 +203,31 @@ impl ProjectedGaussian2D {
         if !q.is_finite() || q > 100.0 {
             return 0.0;
         }
-        self.norm_2d * (-0.5 * q).exp()
+        let val = self.norm_2d * (-0.5 * q.max(0.0)).exp();
+        if val.is_finite() { val } else { 0.0 }
     }
 
     /// Exact axis-aligned bounding box half-extents `(half_x, half_y)` (kpc) of the
     /// `n_sigma` Mahalanobis ellipse $(\mathbf{x} - \boldsymbol{\mu})^T \boldsymbol{\Sigma}^{-1} (\mathbf{x} - \boldsymbol{\mu}) \le n_\sigma^2$.
     #[inline]
     pub fn bounding_half_extents(&self, n_sigma: f64) -> (f64, f64) {
-        let s = n_sigma.max(0.0);
-        (s * self.cxx.max(0.0).sqrt(), s * self.cyy.max(0.0).sqrt())
+        if !n_sigma.is_finite() || n_sigma <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let hx = if self.cxx.is_finite() && self.cxx > 0.0 {
+            n_sigma * self.cxx.sqrt()
+        } else {
+            0.0
+        };
+        let hy = if self.cyy.is_finite() && self.cyy > 0.0 {
+            n_sigma * self.cyy.sqrt()
+        } else {
+            0.0
+        };
+        (
+            if hx.is_finite() { hx } else { 0.0 },
+            if hy.is_finite() { hy } else { 0.0 },
+        )
     }
 }
 
@@ -222,19 +249,32 @@ pub fn normalize_quat_f64(q: [f32; 4]) -> [f64; 4] {
 
 /// Construct a unit scalar-last quaternion `[x, y, z, w]` from a 3D rotation axis and angle (radians).
 pub fn quat_from_axis_angle(axis: [f64; 3], angle_rad: f64) -> [f32; 4] {
-    let len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
-    if !len.is_finite() || len <= 1.0e-30 || !angle_rad.is_finite() {
+    if !axis.iter().all(|v| v.is_finite()) || !angle_rad.is_finite() {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let len_raw = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+    let len = if len_raw.is_finite() {
+        len_raw
+    } else {
+        axis[0].hypot(axis[1]).hypot(axis[2])
+    };
+    if !len.is_finite() || len <= 1.0e-30 {
         return [0.0, 0.0, 0.0, 1.0];
     }
     let half = 0.5 * angle_rad;
     let (s, c) = half.sin_cos();
     let inv = s / len;
-    [
+    let out = [
         (axis[0] * inv) as f32,
         (axis[1] * inv) as f32,
         (axis[2] * inv) as f32,
         c as f32,
-    ]
+    ];
+    if out.iter().all(|v| v.is_finite()) {
+        out
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
 }
 
 /// Convert a scalar-last quaternion `[x, y, z, w]` into an exact orthonormal $3\times 3$
@@ -260,9 +300,12 @@ pub fn quat_to_rotation_matrix(q: [f32; 4]) -> [[f64; 3]; 3] {
 
 /// Build an orthonormal $3\times 3$ rotation matrix from intrinsic Z-Y-X Euler angles (yaw, pitch, roll) in radians.
 pub fn rotation_matrix_from_euler_zyx(yaw_z: f64, pitch_y: f64, roll_x: f64) -> [[f64; 3]; 3] {
-    let (sz, cz) = yaw_z.sin_cos();
-    let (sy, cy) = pitch_y.sin_cos();
-    let (sx, cx) = roll_x.sin_cos();
+    let yaw = if yaw_z.is_finite() { yaw_z } else { 0.0 };
+    let pitch = if pitch_y.is_finite() { pitch_y } else { 0.0 };
+    let roll = if roll_x.is_finite() { roll_x } else { 0.0 };
+    let (sz, cz) = yaw.sin_cos();
+    let (sy, cy) = pitch.sin_cos();
+    let (sx, cx) = roll.sin_cos();
     [
         [cz * cy, cz * sy * sx - sz * cx, cz * sy * cx + sz * sx],
         [sz * cy, sz * sy * sx + cz * cx, sz * sy * cx - cz * sx],
@@ -352,20 +395,36 @@ impl AstroGaussianSplat {
     /// used to sort splats for progressive `CGSSPLT1` prefix streaming.
     #[inline]
     pub fn importance_score(&self) -> f64 {
+        if !self.weight.is_finite() || !self.scale_kpc.iter().all(|v| v.is_finite()) {
+            return 0.0;
+        }
         let sx = (self.scale_kpc[0] as f64).max(MIN_SCALE_KPC);
         let sy = (self.scale_kpc[1] as f64).max(MIN_SCALE_KPC);
         let sz = (self.scale_kpc[2] as f64).max(MIN_SCALE_KPC);
         let cbrt_vol = (sx * sy * sz).cbrt();
-        self.weight.abs() * (cbrt_vol * cbrt_vol)
+        let score = self.weight.abs() * (cbrt_vol * cbrt_vol);
+        if score.is_finite() { score } else { f64::MAX }
     }
 
     /// Exact 3D symmetric positive-definite covariance matrix
     /// $\boldsymbol{\Sigma}_{3\mathrm{D}} = R \, \mathrm{diag}(s_x^2, s_y^2, s_z^2) \, R^T$.
     pub fn covariance_3d(&self) -> [[f64; 3]; 3] {
         let r = quat_to_rotation_matrix(self.quat);
-        let sx = (self.scale_kpc[0] as f64).max(MIN_SCALE_KPC);
-        let sy = (self.scale_kpc[1] as f64).max(MIN_SCALE_KPC);
-        let sz = (self.scale_kpc[2] as f64).max(MIN_SCALE_KPC);
+        let sx = if self.scale_kpc[0].is_finite() {
+            (self.scale_kpc[0] as f64).max(MIN_SCALE_KPC)
+        } else {
+            MIN_SCALE_KPC
+        };
+        let sy = if self.scale_kpc[1].is_finite() {
+            (self.scale_kpc[1] as f64).max(MIN_SCALE_KPC)
+        } else {
+            MIN_SCALE_KPC
+        };
+        let sz = if self.scale_kpc[2].is_finite() {
+            (self.scale_kpc[2] as f64).max(MIN_SCALE_KPC)
+        } else {
+            MIN_SCALE_KPC
+        };
         let d = [sx * sx, sy * sy, sz * sz];
 
         let mut c = [[0.0_f64; 3]; 3];
@@ -401,9 +460,21 @@ impl AstroGaussianSplat {
         // (r_a^T Sigma_3D r_b) = (R^T r_a)^T diag(s_x^2, s_y^2, s_z^2) (R^T r_b),
         // skipping full 3x3 covariance materialization and preserving exact SPD symmetry.
         let r = quat_to_rotation_matrix(self.quat);
-        let sx = (self.scale_kpc[0] as f64).max(MIN_SCALE_KPC);
-        let sy = (self.scale_kpc[1] as f64).max(MIN_SCALE_KPC);
-        let sz = (self.scale_kpc[2] as f64).max(MIN_SCALE_KPC);
+        let sx = if self.scale_kpc[0].is_finite() {
+            (self.scale_kpc[0] as f64).max(MIN_SCALE_KPC)
+        } else {
+            MIN_SCALE_KPC
+        };
+        let sy = if self.scale_kpc[1].is_finite() {
+            (self.scale_kpc[1] as f64).max(MIN_SCALE_KPC)
+        } else {
+            MIN_SCALE_KPC
+        };
+        let sz = if self.scale_kpc[2].is_finite() {
+            (self.scale_kpc[2] as f64).max(MIN_SCALE_KPC)
+        } else {
+            MIN_SCALE_KPC
+        };
         let d0 = sx * sx;
         let d1 = sy * sy;
         let d2 = sz * sz;
@@ -420,26 +491,61 @@ impl AstroGaussianSplat {
         let min_var = MIN_SCALE_KPC * MIN_SCALE_KPC;
         let min_det = min_var * min_var;
         let mut cxx = (u0 * u0 * d0 + u1 * u1 * d1 + u2 * u2 * d2).max(min_var);
-        let cxy = u0 * v0 * d0 + u1 * v1 * d1 + u2 * v2 * d2;
+        let mut cxy = u0 * v0 * d0 + u1 * v1 * d1 + u2 * v2 * d2;
         let mut cyy = (v0 * v0 * d0 + v1 * v1 * d1 + v2 * v2 * d2).max(min_var);
+
+        if !cxx.is_finite() || !cxy.is_finite() || !cyy.is_finite() {
+            cxx = min_var;
+            cxy = 0.0;
+            cyy = min_var;
+        }
 
         let mut det = cxx * cyy - cxy * cxy;
         if !(det.is_finite() && det >= min_det) {
             // Regularize the 2D covariance isotropically so (cxx, cxy, cyy), det,
             // precision matrix, and norm_2d remain mutually exact and SPD.
             let trace = cxx + cyy;
-            let deficit = (min_det - det).max(min_det);
-            let quad_eps = 0.5 * (-trace + (trace * trace + 4.0 * deficit).sqrt());
+            let deficit = if det.is_finite() {
+                (min_det - det).max(min_det)
+            } else {
+                min_det
+            };
+            let quad_eps = 0.5 * (-trace + trace.hypot(2.0 * deficit.sqrt()));
             let eps = quad_eps.max(min_var).max(trace * 1.0e-12);
-            cxx += eps;
-            cyy += eps;
-            det = cxx * cyy - cxy * cxy;
+            if eps.is_finite() && (cxx + eps).is_finite() && (cyy + eps).is_finite() {
+                cxx += eps;
+                cyy += eps;
+                det = cxx * cyy - cxy * cxy;
+            }
+            if !(det.is_finite() && det >= min_det) {
+                cxx = min_var;
+                cxy = 0.0;
+                cyy = min_var;
+                det = min_det;
+            }
         }
-        let inv_det = det.recip();
-        let inv_xx = cyy * inv_det;
-        let inv_xy = -cxy * inv_det;
-        let inv_yy = cxx * inv_det;
-        let norm_2d = 1.0 / (2.0 * PI * det.sqrt());
+        let mut inv_det = det.recip();
+        let mut inv_xx = cyy * inv_det;
+        let mut inv_xy = -cxy * inv_det;
+        let mut inv_yy = cxx * inv_det;
+        let mut norm_2d = 1.0 / (2.0 * PI * det.sqrt());
+        if !(inv_det.is_finite()
+            && inv_xx.is_finite()
+            && inv_xy.is_finite()
+            && inv_yy.is_finite()
+            && norm_2d.is_finite()
+            && norm_2d > 0.0)
+        {
+            cxx = min_var;
+            cxy = 0.0;
+            cyy = min_var;
+            det = min_det;
+            inv_det = det.recip();
+            inv_xx = cyy * inv_det;
+            inv_xy = 0.0;
+            inv_yy = cxx * inv_det;
+            norm_2d = 1.0 / (2.0 * PI * det.sqrt());
+        }
 
         let trace = cxx + cyy;
         let disc = (cxx - cyy).hypot(2.0 * cxy);
@@ -639,7 +745,23 @@ pub fn render_optically_thin_map(
 ) -> OpticallyThinMapResult {
     let dx = grid.dx();
     let dy = grid.dy();
-    let n_pix = grid.nx.saturating_mul(grid.ny);
+    let Some(n_pix) = grid.nx.checked_mul(grid.ny) else {
+        let mut input_total_weight = 0.0_f64;
+        for s in splats {
+            if s.weight.is_finite() {
+                input_total_weight += s.weight;
+            }
+        }
+        return OpticallyThinMapResult {
+            nx: grid.nx,
+            ny: grid.ny,
+            dx_kpc: dx,
+            dy_kpc: dy,
+            map: Vec::new(),
+            integrated_weight: 0.0,
+            input_total_weight,
+        };
+    };
     let mut map = vec![0.0_f64; n_pix];
     let mut input_total_weight = 0.0_f64;
 
@@ -652,6 +774,7 @@ pub fn render_optically_thin_map(
         || !grid.x_max_kpc.is_finite()
         || !grid.y_min_kpc.is_finite()
         || !grid.y_max_kpc.is_finite()
+        || !view_rot.iter().flatten().all(|v| v.is_finite())
     {
         for s in splats {
             if s.weight.is_finite() {
@@ -680,7 +803,12 @@ pub fn render_optically_thin_map(
     };
 
     for splat in splats {
-        if !splat.weight.is_finite() || splat.weight == 0.0 {
+        if !splat.weight.is_finite()
+            || splat.weight == 0.0
+            || !splat.position_kpc.iter().all(|v| v.is_finite())
+            || !splat.scale_kpc.iter().all(|v| v.is_finite())
+            || !splat.quat.iter().all(|v| v.is_finite())
+        {
             continue;
         }
         let proj = splat.project_orthographic(view_rot);
@@ -692,6 +820,10 @@ pub fn render_optically_thin_map(
         {
             continue;
         }
+        let w_norm = splat.weight * proj.norm_2d;
+        if !w_norm.is_finite() {
+            continue;
+        }
         input_total_weight += splat.weight;
         let Some((ix_min, ix_max, iy_min, iy_max)) =
             projected_pixel_bounds_inv(&proj, grid, inv_dx, inv_dy, cutoff)
@@ -699,7 +831,6 @@ pub fn render_optically_thin_map(
             continue;
         };
 
-        let w_norm = splat.weight * proj.norm_2d;
         let cx = proj.center[0];
         let cy = proj.center[1];
         let inv_xx = proj.inv_xx;
@@ -716,7 +847,10 @@ pub fn render_optically_thin_map(
             for slot in row.iter_mut() {
                 let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
                 if q.is_finite() && q <= 100.0 {
-                    *slot += w_norm * (-0.5 * q).exp();
+                    let contrib = w_norm * (-0.5 * q.max(0.0)).exp();
+                    if contrib.is_finite() {
+                        *slot += contrib;
+                    }
                 }
                 dx_c += dx;
             }
@@ -759,7 +893,17 @@ pub fn render_beer_lambert_map(
 ) -> BeerLambertMapResult {
     let dx = grid.dx();
     let dy = grid.dy();
-    let n_pix = grid.nx.saturating_mul(grid.ny);
+    let Some(n_pix) = grid.nx.checked_mul(grid.ny) else {
+        return BeerLambertMapResult {
+            nx: grid.nx,
+            ny: grid.ny,
+            dx_kpc: dx,
+            dy_kpc: dy,
+            intensity: Vec::new(),
+            transmittance: Vec::new(),
+            optical_depth: Vec::new(),
+        };
+    };
     let mut intensity = vec![0.0_f64; n_pix];
     let mut transmittance = vec![1.0_f64; n_pix];
     let mut optical_depth = vec![0.0_f64; n_pix];
@@ -773,6 +917,7 @@ pub fn render_beer_lambert_map(
         || !grid.x_max_kpc.is_finite()
         || !grid.y_min_kpc.is_finite()
         || !grid.y_max_kpc.is_finite()
+        || !view_rot.iter().flatten().all(|v| v.is_finite())
         || splats.is_empty()
     {
         return BeerLambertMapResult {
@@ -800,7 +945,13 @@ pub fn render_beer_lambert_map(
     type ProjectedBounded = (usize, ProjectedGaussian2D, (usize, usize, usize, usize));
     let mut projected: Vec<ProjectedBounded> = Vec::with_capacity(splats.len());
     for (idx, s) in splats.iter().enumerate() {
-        if s.weight == 0.0 || !s.weight.is_finite() {
+        if s.weight == 0.0
+            || !s.weight.is_finite()
+            || !s.opacity_kappa.is_finite()
+            || !s.position_kpc.iter().all(|v| v.is_finite())
+            || !s.scale_kpc.iter().all(|v| v.is_finite())
+            || !s.quat.iter().all(|v| v.is_finite())
+        {
             continue;
         }
         let kappa = (s.opacity_kappa as f64).max(0.0);
@@ -808,6 +959,9 @@ pub fn render_beer_lambert_map(
             continue;
         }
         let proj = s.project_orthographic(view_rot);
+        if !proj.depth_z.is_finite() || !(s.weight * proj.norm_2d).is_finite() {
+            continue;
+        }
         if let Some(bounds) = projected_pixel_bounds_inv(&proj, grid, inv_dx, inv_dy, cutoff) {
             projected.push((idx, proj, bounds));
         }
@@ -818,9 +972,6 @@ pub fn render_beer_lambert_map(
 
     for (idx, proj, (ix_min, ix_max, iy_min, iy_max)) in projected {
         let splat = &splats[idx];
-        if !splat.opacity_kappa.is_finite() {
-            continue;
-        }
         let w_norm = splat.weight * proj.norm_2d;
         let kappa = (splat.opacity_kappa as f64).max(0.0);
         let is_dust = splat.phase == SplatPhase::Dust;
@@ -834,6 +985,7 @@ pub fn render_beer_lambert_map(
         if is_dust {
             // Pure absorber (kappa > 0.0 guaranteed)
             let kappa_w_norm = kappa * w_norm;
+            let kappa_w_finite = kappa_w_norm.is_finite();
             for iy in iy_min..=iy_max {
                 let dy_c = (y_origin + (iy as f64) * dy) - cy;
                 let q_yy = inv_yy * dy_c * dy_c;
@@ -844,7 +996,13 @@ pub fn render_beer_lambert_map(
                 for p_idx in row_start..=row_end {
                     let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
                     if q.is_finite() && q <= 100.0 {
-                        let tau = (kappa_w_norm * (-0.5 * q).exp()).max(0.0);
+                        let e = (-0.5 * q.max(0.0)).exp();
+                        let tau_raw = if kappa_w_finite {
+                            kappa_w_norm * e
+                        } else {
+                            kappa * (w_norm * e)
+                        };
+                        let tau = tau_raw.max(0.0);
                         if tau.is_finite() && tau > 0.0 {
                             let alpha = -(-tau).exp_m1();
                             transmittance[p_idx] *= 1.0 - alpha;
@@ -866,9 +1024,12 @@ pub fn render_beer_lambert_map(
                 for p_idx in row_start..=row_end {
                     let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
                     if q.is_finite() && q <= 100.0 {
-                        let sigma = w_norm * (-0.5 * q).exp();
+                        let sigma = w_norm * (-0.5 * q.max(0.0)).exp();
                         if sigma.is_finite() && sigma != 0.0 {
-                            intensity[p_idx] += transmittance[p_idx] * sigma;
+                            let contrib = transmittance[p_idx] * sigma;
+                            if contrib.is_finite() {
+                                intensity[p_idx] += contrib;
+                            }
                         }
                     }
                     dx_c += dx;
@@ -886,22 +1047,28 @@ pub fn render_beer_lambert_map(
                 for p_idx in row_start..=row_end {
                     let q = dx_c * (inv_xx * dx_c + b_x) + q_yy;
                     if q.is_finite() && q <= 100.0 {
-                        let sigma = w_norm * (-0.5 * q).exp();
+                        let sigma = w_norm * (-0.5 * q.max(0.0)).exp();
                         if sigma.is_finite() && sigma != 0.0 {
                             let t_curr = transmittance[p_idx];
                             let tau = (kappa * sigma).max(0.0);
-                            if tau > 0.0 {
+                            if tau.is_finite() && tau > 0.0 {
                                 let alpha = -(-tau).exp_m1();
                                 let self_abs = if tau < 1.0e-7 {
                                     1.0 - 0.5 * tau + (tau * tau) / 6.0
                                 } else {
                                     alpha / tau
                                 };
-                                intensity[p_idx] += t_curr * sigma * self_abs;
+                                let contrib = t_curr * sigma * self_abs;
+                                if contrib.is_finite() {
+                                    intensity[p_idx] += contrib;
+                                }
                                 transmittance[p_idx] = t_curr * (1.0 - alpha);
                                 optical_depth[p_idx] += tau;
                             } else {
-                                intensity[p_idx] += t_curr * sigma;
+                                let contrib = t_curr * sigma;
+                                if contrib.is_finite() {
+                                    intensity[p_idx] += contrib;
+                                }
                             }
                         }
                     }
@@ -956,14 +1123,26 @@ pub struct SplatPackHeader {
     pub header_crc32: u32,
 }
 
+#[inline]
+fn splat_is_finite(s: &AstroGaussianSplat) -> bool {
+    s.weight.is_finite()
+        && s.position_kpc.iter().all(|v| v.is_finite())
+        && s.scale_kpc.iter().all(|v| v.is_finite())
+        && s.quat.iter().all(|v| v.is_finite())
+        && s.temperature_k.is_finite()
+        && s.metallicity_zsun.is_finite()
+        && s.opacity_kappa.is_finite()
+}
+
 /// Deterministic comparator ordering splats by descending physical importance,
 /// with total-order tie-breakers across all serialized fields so equivalent input
 /// permutations always produce byte-for-byte identical `CGSSPLT1` packs.
 fn compare_splat_importance_desc(a: &AstroGaussianSplat, b: &AstroGaussianSplat) -> Ordering {
     let qa = normalize_quat_f64(a.quat);
     let qb = normalize_quat_f64(b.quat);
-    b.importance_score()
-        .total_cmp(&a.importance_score())
+    splat_is_finite(b)
+        .cmp(&splat_is_finite(a))
+        .then_with(|| b.importance_score().total_cmp(&a.importance_score()))
         .then_with(|| b.weight.total_cmp(&a.weight))
         .then_with(|| a.position_kpc[0].total_cmp(&b.position_kpc[0]))
         .then_with(|| a.position_kpc[1].total_cmp(&b.position_kpc[1]))
@@ -1492,7 +1671,7 @@ pub fn splats_from_snapshot(
         0
     };
 
-    let mut out = Vec::with_capacity(n_gas + n_stars);
+    let mut out = Vec::with_capacity(n_gas.saturating_add(n_stars));
     let min_scale = if config.min_scale_kpc.is_finite() {
         config.min_scale_kpc.max(MIN_SCALE_KPC as f32)
     } else {
@@ -1541,7 +1720,10 @@ pub fn splats_from_snapshot(
             .copied()
             .filter(|v| v.is_finite() && *v > 0.0)
             .unwrap_or(1.0);
-        let s0 = (hsml * hsml_factor).max(min_scale) as f64;
+        let s0 = ((hsml as f64) * (hsml_factor as f64)).max(min_scale as f64);
+        if !s0.is_finite() {
+            continue;
+        }
         let vx = snapshot
             .vx_kms
             .get(i)
@@ -1566,8 +1748,10 @@ pub fn splats_from_snapshot(
             let stretch = 1.0 + (max_aniso - 1.0) * (v_mag / (v_mag + v_scale));
             // Preserve ellipsoid volume: (s_major) * (s_perp)^2 = s0^3
             let stretch_cbrt = stretch.cbrt();
-            let s_major = s0 * (stretch_cbrt * stretch_cbrt);
-            let s_perp = (s0 / stretch_cbrt).max(min_scale as f64);
+            let s_major = (s0 * (stretch_cbrt * stretch_cbrt)).min(f32::MAX as f64);
+            let s_perp = (s0 / stretch_cbrt)
+                .max(min_scale as f64)
+                .min(f32::MAX as f64);
             let q = quat_align_x_to_dir([vx, vy, vz]);
             let ph = if stretch >= 1.5 {
                 SplatPhase::Filament
@@ -1576,7 +1760,8 @@ pub fn splats_from_snapshot(
             };
             ([s_major as f32, s_perp as f32, s_perp as f32], q, ph)
         } else {
-            ([s0 as f32; 3], [0.0, 0.0, 0.0, 1.0], SplatPhase::Gas)
+            let s_iso = s0.min(f32::MAX as f64) as f32;
+            ([s_iso; 3], [0.0, 0.0, 0.0, 1.0], SplatPhase::Gas)
         };
 
         let temp_k = snapshot
@@ -1642,7 +1827,11 @@ pub fn splats_from_snapshot(
                     .copied()
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .unwrap_or(0.2);
-                let s0 = (star_hsml * hsml_factor).max(min_scale);
+                let s0_f64 = ((star_hsml as f64) * (hsml_factor as f64)).max(min_scale as f64);
+                if !s0_f64.is_finite() {
+                    continue;
+                }
+                let s0 = s0_f64.min(f32::MAX as f64) as f32;
                 let weight = stars
                     .mass_msun
                     .get(i)
@@ -1731,6 +1920,13 @@ impl GaussianMoments64 {
             if !c.weight.is_finite() || c.weight <= 0.0 {
                 return Err(SplatError::InvalidSplat(
                     "moment-conserving merge requires strictly positive finite weights".into(),
+                ));
+            }
+            if !c.mean_kpc.iter().all(|v| v.is_finite())
+                || !c.cov_kpc2.iter().flatten().all(|v| v.is_finite())
+            {
+                return Err(SplatError::InvalidSplat(
+                    "moment-conserving merge requires finite mean and covariance".into(),
                 ));
             }
             total_w += c.weight;
@@ -1867,6 +2063,12 @@ pub fn compute_splat_moments_f64(
 /// columns of `rot` are orthonormal eigenvectors (`rot^T * rot = I`), `det(rot) = +1` (proper right-handed
 /// rotation), and `rot * diag(eigenvalues_desc) * rot^T = sym` to double-precision accuracy.
 pub fn jacobi_eigen_sym3x3(sym: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
+    if !sym.iter().flatten().all(|v| v.is_finite()) {
+        return (
+            [0.0, 0.0, 0.0],
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        );
+    }
     // Symmetrize input defensively.
     let mut a = [
         [sym[0][0], 0.5 * (sym[0][1] + sym[1][0]), 0.5 * (sym[0][2] + sym[2][0])],
@@ -1896,14 +2098,20 @@ pub fn jacobi_eigen_sym3x3(sym: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         }
 
         let diag_scale = (a[0][0].abs() + a[1][1].abs() + a[2][2].abs()).max(1.0e-30);
-        if max_off <= 1.0e-15 * diag_scale {
+        if !max_off.is_finite() || !diag_scale.is_finite() || max_off <= 1.0e-15 * diag_scale {
             break;
         }
 
         let app = a[p][p];
         let aqq = a[q][q];
         let apq = a[p][q];
+        if !apq.is_finite() || apq == 0.0 {
+            break;
+        }
         let tau = (aqq - app) / (2.0 * apq);
+        if !tau.is_finite() {
+            break;
+        }
         let t = if tau >= 0.0 {
             1.0 / (tau + tau.hypot(1.0))
         } else {
@@ -1911,6 +2119,9 @@ pub fn jacobi_eigen_sym3x3(sym: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
         };
         let c = (1.0 + t * t).sqrt().recip();
         let s = t * c;
+        if !c.is_finite() || !s.is_finite() {
+            break;
+        }
 
         // Update A = J^T A J
         let r = 3 - p - q;
@@ -1955,7 +2166,7 @@ pub fn jacobi_eigen_sym3x3(sym: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
     let det = rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1])
         - rot[0][1] * (rot[1][0] * rot[2][2] - rot[1][2] * rot[2][0])
         + rot[0][2] * (rot[1][0] * rot[2][1] - rot[1][1] * rot[2][0]);
-    if det < 0.0 {
+    if det.is_finite() && det < 0.0 {
         for row in &mut rot {
             row[2] = -row[2];
         }
@@ -1967,9 +2178,19 @@ pub fn jacobi_eigen_sym3x3(sym: &[[f64; 3]; 3]) -> ([f64; 3], [[f64; 3]; 3]) {
 /// Convert a proper right-handed $3 \times 3$ rotation matrix ($\det R = +1$) into a
 /// canonical unit scalar-last quaternion `[x, y, z, w]` (`w >= 0`) via Shepperd's method.
 pub fn rotation_matrix_to_quat_f64(r: &[[f64; 3]; 3]) -> [f64; 4] {
+    if !r.iter().flatten().all(|v| v.is_finite()) {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let frob_sq: f64 = r.iter().flatten().map(|&v| v * v).sum();
+    if !frob_sq.is_finite() || frob_sq <= 1.0e-12 {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
     let trace = r[0][0] + r[1][1] + r[2][2];
     let (x, y, z, w) = if trace > 0.0 {
-        let s = (trace + 1.0).sqrt() * 2.0;
+        let s = (trace + 1.0).max(0.0).sqrt() * 2.0;
+        if s <= 1.0e-30 {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
         (
             (r[2][1] - r[1][2]) / s,
             (r[0][2] - r[2][0]) / s,
@@ -1977,7 +2198,10 @@ pub fn rotation_matrix_to_quat_f64(r: &[[f64; 3]; 3]) -> [f64; 4] {
             0.25 * s,
         )
     } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
-        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).sqrt() * 2.0;
+        let s = (1.0 + r[0][0] - r[1][1] - r[2][2]).max(0.0).sqrt() * 2.0;
+        if s <= 1.0e-30 {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
         (
             0.25 * s,
             (r[0][1] + r[1][0]) / s,
@@ -1985,7 +2209,10 @@ pub fn rotation_matrix_to_quat_f64(r: &[[f64; 3]; 3]) -> [f64; 4] {
             (r[2][1] - r[1][2]) / s,
         )
     } else if r[1][1] > r[2][2] {
-        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).sqrt() * 2.0;
+        let s = (1.0 + r[1][1] - r[0][0] - r[2][2]).max(0.0).sqrt() * 2.0;
+        if s <= 1.0e-30 {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
         (
             (r[0][1] + r[1][0]) / s,
             0.25 * s,
@@ -1993,7 +2220,10 @@ pub fn rotation_matrix_to_quat_f64(r: &[[f64; 3]; 3]) -> [f64; 4] {
             (r[0][2] - r[2][0]) / s,
         )
     } else {
-        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).sqrt() * 2.0;
+        let s = (1.0 + r[2][2] - r[0][0] - r[1][1]).max(0.0).sqrt() * 2.0;
+        if s <= 1.0e-30 {
+            return [0.0, 0.0, 0.0, 1.0];
+        }
         (
             (r[0][2] + r[2][0]) / s,
             (r[1][2] + r[2][1]) / s,
@@ -2190,7 +2420,7 @@ fn build_octree_recursive(
     // low-importance / coarsest octants remain merged.
     nodes[node_idx].split_priority = total_w * box_area_proxy;
 
-    if depth >= MAX_OCTREE_DEPTH || max_extent <= 1.0e-12 {
+    if depth >= MAX_OCTREE_DEPTH || !max_extent.is_finite() || max_extent <= 1.0e-12 {
         return node_idx;
     }
 
@@ -2390,7 +2620,11 @@ pub fn build_hierarchical_splat_lod_with_moments(
     while let Some(item) = heap.pop() {
         let node = &nodes[item.node_idx];
         let k = node.children.len();
-        if k > 1 && active_count - 1 + k <= target_count {
+        if k > 1
+            && (active_count - 1)
+                .checked_add(k)
+                .is_some_and(|next| next <= target_count)
+        {
             active_count = active_count - 1 + k;
             for &child_idx in &node.children {
                 if nodes[child_idx].children.len() > 1 {
@@ -3818,5 +4052,218 @@ mod tests {
         assert_eq!(decoded[2].phase, SplatPhase::Dust);
         assert!((decoded[2].opacity_kappa - 0.2).abs() < 1e-6);
         assert_eq!(decoded[3].weight, -100.0);
+    }
+
+    #[test]
+    fn r8_splat_empty_zero_and_overflow_grid_inputs() {
+        let rot = identity_rot();
+        let grid = ProjectionGridSpec::centered(16, 16, 10.0);
+        let empty_thin = render_optically_thin_map(&[], &rot, &grid);
+        assert_eq!(empty_thin.map.len(), 256);
+        assert!(empty_thin.map.iter().all(|&v| v == 0.0));
+        assert_eq!(empty_thin.integrated_weight, 0.0);
+        assert_eq!(empty_thin.input_total_weight, 0.0);
+
+        let empty_bl = render_beer_lambert_map(&[], &rot, &grid);
+        assert!(empty_bl.intensity.iter().all(|&v| v == 0.0));
+        assert!(empty_bl.transmittance.iter().all(|&v| v == 1.0));
+        assert!(empty_bl.optical_depth.iter().all(|&v| v == 0.0));
+
+        let valid = AstroGaussianSplat::isotropic([0.0; 3], 1.0, 10.0, 1e4, 0.5, 0.2, SplatPhase::Gas);
+        let zero_w = AstroGaussianSplat::isotropic([0.0; 3], 1.0, 0.0, 1e4, 0.5, 0.2, SplatPhase::Gas);
+
+        let bad_grids = [
+            ProjectionGridSpec::centered(0, 16, 10.0),
+            ProjectionGridSpec::centered(16, 0, 10.0),
+            ProjectionGridSpec {
+                nx: usize::MAX,
+                ny: 2,
+                x_min_kpc: -1.0,
+                x_max_kpc: 1.0,
+                y_min_kpc: -1.0,
+                y_max_kpc: 1.0,
+                cutoff_sigma: 6.0,
+            },
+            ProjectionGridSpec {
+                nx: 8,
+                ny: 8,
+                x_min_kpc: 5.0,
+                x_max_kpc: -5.0,
+                y_min_kpc: f64::NAN,
+                y_max_kpc: f64::INFINITY,
+                cutoff_sigma: f64::NAN,
+            },
+        ];
+        for g in bad_grids {
+            let t = render_optically_thin_map(&[valid, zero_w], &rot, &g);
+            assert!(t.integrated_weight.is_finite());
+            let b = render_beer_lambert_map(&[valid, zero_w], &rot, &g);
+            assert!(b.intensity.iter().all(|v| v.is_finite()));
+        }
+
+        let nan_rot = [[f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let thin_nan_rot = render_optically_thin_map(&[valid], &nan_rot, &grid);
+        assert!(thin_nan_rot.map.iter().all(|&v| v == 0.0));
+        let bl_nan_rot = render_beer_lambert_map(&[valid], &nan_rot, &grid);
+        assert!(bl_nan_rot.transmittance.iter().all(|&v| v == 1.0));
+
+        assert!(build_hierarchical_splat_lod(&[], 10).is_empty());
+        assert!(build_hierarchical_splat_lod(&[valid], 0).is_empty());
+        assert!(compute_splat_moments_f64(&[]).is_err());
+        assert!(GaussianMoments64::combine(&[]).is_err());
+    }
+
+    #[test]
+    fn r8_splat_singular_zero_cov_and_nan_inf_guards() {
+        let singular_views = [
+            identity_rot(),
+            [[0.0; 3]; 3],
+            [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+            [[f64::NAN, 0.0, 0.0], [0.0, f64::INFINITY, 0.0], [0.0, 0.0, 1.0]],
+        ];
+        let malformed_splats = [
+            AstroGaussianSplat {
+                position_kpc: [0.0, 0.0, 0.0],
+                scale_kpc: [0.0, 0.0, 0.0],
+                quat: [0.0, 0.0, 0.0, 0.0],
+                weight: 10.0,
+                temperature_k: 1e4,
+                metallicity_zsun: 0.5,
+                opacity_kappa: 0.1,
+                phase: SplatPhase::Gas,
+            },
+            AstroGaussianSplat {
+                position_kpc: [1.0, -1.0, 0.5],
+                scale_kpc: [f32::NAN, f32::INFINITY, -2.0],
+                quat: [f32::NAN, 0.0, f32::INFINITY, 1.0],
+                weight: 5.0,
+                temperature_k: 1e4,
+                metallicity_zsun: 0.5,
+                opacity_kappa: f32::INFINITY,
+                phase: SplatPhase::Dust,
+            },
+        ];
+
+        for s in &malformed_splats {
+            let cov = s.covariance_3d();
+            assert!(cov.iter().flatten().all(|v| v.is_finite()));
+            for (i, row) in cov.iter().enumerate() {
+                assert!(row[i] > 0.0);
+            }
+            for view in &singular_views {
+                let p = s.project_orthographic(view);
+                assert!(p.det.is_finite() && p.det > 0.0);
+                assert!(p.inv_xx.is_finite() && p.inv_xy.is_finite() && p.inv_yy.is_finite());
+                assert!(p.norm_2d.is_finite() && p.norm_2d > 0.0);
+                assert!(p.sigma_major.is_finite() && p.sigma_minor.is_finite());
+                assert!(p.sigma_major >= p.sigma_minor && p.sigma_minor > 0.0);
+            }
+        }
+
+        // Direct ProjectedGaussian2D malformed density and bounding extents checks.
+        let mut bad_proj = malformed_splats[0].project_orthographic(&identity_rot());
+        bad_proj.det = 0.0;
+        assert_eq!(bad_proj.evaluate_density(0.0, 0.0), 0.0);
+        bad_proj.det = 1.0;
+        bad_proj.inv_xx = -1.0e5;
+        assert_eq!(bad_proj.evaluate_density(1.0, 0.0), 1.0 * bad_proj.norm_2d);
+        bad_proj.norm_2d = f64::NAN;
+        assert_eq!(bad_proj.evaluate_density(0.0, 0.0), 0.0);
+        bad_proj.cxx = f64::INFINITY;
+        bad_proj.cyy = f64::NAN;
+        assert_eq!(bad_proj.bounding_half_extents(3.0), (0.0, 0.0));
+        assert_eq!(bad_proj.bounding_half_extents(f64::INFINITY), (0.0, 0.0));
+        assert_eq!(bad_proj.bounding_half_extents(f64::NAN), (0.0, 0.0));
+
+        // Jacobi and quaternion helpers on degenerate / non-finite matrices.
+        let (e_zero, r_zero) = jacobi_eigen_sym3x3(&[[0.0; 3]; 3]);
+        assert_eq!(e_zero, [0.0, 0.0, 0.0]);
+        assert!((det3(&r_zero) - 1.0).abs() < 1e-12);
+        let (e_nan, r_nan) = jacobi_eigen_sym3x3(&[[f64::NAN; 3]; 3]);
+        assert_eq!(e_nan, [0.0, 0.0, 0.0]);
+        assert!((det3(&r_nan) - 1.0).abs() < 1e-12);
+        assert_eq!(rotation_matrix_to_quat_f64(&[[0.0; 3]; 3]), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(rotation_matrix_to_quat_f64(&[[f64::NAN; 3]; 3]), [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(
+            rotation_matrix_from_euler_zyx(f64::NAN, f64::INFINITY, f64::NEG_INFINITY),
+            identity_rot()
+        );
+        assert_eq!(quat_from_axis_angle([f64::NAN, 0.0, 0.0], 1.0), [0.0, 0.0, 0.0, 1.0]);
+        let q_huge = quat_from_axis_angle([1.0e200, 0.0, 0.0], 1.0);
+        assert!(q_huge.iter().all(|v| v.is_finite()));
+        assert!((q_huge.iter().map(|&v| v * v).sum::<f32>() - 1.0).abs() < 1e-5);
+
+        // Beer-Lambert with Inf/NaN/negative opacity and huge finite weight.
+        let grid = ProjectionGridSpec::centered(16, 16, 10.0);
+        let bl = render_beer_lambert_map(
+            &[
+                AstroGaussianSplat::isotropic([0.0; 3], 1.5, 10.0, 1e4, 0.5, f32::INFINITY, SplatPhase::Dust),
+                AstroGaussianSplat::isotropic([0.0; 3], 1.5, 10.0, 1e4, 0.5, f32::NAN, SplatPhase::Gas),
+                AstroGaussianSplat::isotropic([0.0; 3], 1.5, 10.0, 1e4, 0.5, -5.0, SplatPhase::Gas),
+                AstroGaussianSplat::isotropic([0.0; 3], 1.0, 1.0e300, 1e4, 0.5, 1.0e30, SplatPhase::Dust),
+            ],
+            &identity_rot(),
+            &grid,
+        );
+        assert!(bl.intensity.iter().all(|v| v.is_finite()));
+        assert!(bl.transmittance.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+        assert!(bl.optical_depth.iter().all(|v| v.is_finite() && *v >= 0.0));
+
+        // splats_from_snapshot must not emit Inf scale when hsml * hsml_to_sigma overflows f32.
+        let mut snap = GasSnapshot::generate_synthetic_cgm(1, 5);
+        snap.hsml_kpc = vec![f32::MAX];
+        snap.mass_msun = vec![10.0];
+        let snap_splats = splats_from_snapshot(
+            &snap,
+            &SnapshotSplatConfig {
+                hsml_to_sigma: 10.0,
+                include_stars: false,
+                include_dust: false,
+                ..Default::default()
+            },
+        );
+        for s in &snap_splats {
+            s.validate().expect("overflowing hsml splat must remain valid");
+        }
+    }
+
+    #[test]
+    fn r8_splat_sorting_nan_inf_safety() {
+        let valid_hi = AstroGaussianSplat::isotropic([0.0; 3], 2.0, 100.0, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let valid_zero = AstroGaussianSplat::isotropic([0.0; 3], 1.0, 0.0, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let bad_w_nan = AstroGaussianSplat::isotropic([0.0; 3], 1.0, f64::NAN, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let bad_w_inf = AstroGaussianSplat::isotropic([0.0; 3], 1.0, f64::INFINITY, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let bad_s_nan = AstroGaussianSplat::isotropic([0.0; 3], f32::NAN, 1e9, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let bad_s_inf = AstroGaussianSplat::isotropic([0.0; 3], f32::INFINITY, 1e9, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let bad_pos_nan = AstroGaussianSplat::isotropic([f32::NAN, 0.0, 0.0], 1.0, 1e9, 1e4, 0.5, 0.0, SplatPhase::Gas);
+        let bad_kappa_nan = AstroGaussianSplat::isotropic([0.0; 3], 1.0, 1e9, 1e4, 0.5, f32::NAN, SplatPhase::Gas);
+
+        assert_eq!(bad_w_nan.importance_score(), 0.0);
+        assert_eq!(bad_w_inf.importance_score(), 0.0);
+        assert_eq!(bad_s_nan.importance_score(), 0.0);
+        assert_eq!(bad_s_inf.importance_score(), 0.0);
+
+        let mut a = vec![bad_w_nan, bad_s_inf, valid_zero, bad_pos_nan, valid_hi, bad_w_inf, bad_s_nan, bad_kappa_nan];
+        let mut b = a.clone();
+        b.reverse();
+        sort_splats_by_importance(&mut a);
+        sort_splats_by_importance(&mut b);
+
+        assert_eq!(a[0], valid_hi);
+        assert_eq!(a[1], valid_zero);
+        assert_eq!(b[0], valid_hi);
+        assert_eq!(b[1], valid_zero);
+        assert!(a.iter().skip(2).all(|s| !splat_is_finite(s)));
+
+        for bad in [bad_w_nan, bad_w_inf, bad_s_nan, bad_s_inf, bad_pos_nan, bad_kappa_nan] {
+            assert!(write_splat_pack_to_bytes(&[bad]).is_err());
+        }
+
+        let bad_m = GaussianMoments64 {
+            weight: 1.0,
+            mean_kpc: [f64::NAN, 0.0, 0.0],
+            cov_kpc2: identity_rot(),
+        };
+        assert!(GaussianMoments64::combine(&[bad_m]).is_err());
     }
 }

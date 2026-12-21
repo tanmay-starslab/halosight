@@ -158,7 +158,9 @@ impl AdaptiveSvoConfig {
     #[inline]
     pub fn bytes_per_brick(&self) -> usize {
         let p = self.padded_brick_size();
-        p * p * p * BRICK_VRAM_BYTES_PER_VOXEL
+        p.saturating_mul(p)
+            .saturating_mul(p)
+            .saturating_mul(BRICK_VRAM_BYTES_PER_VOXEL)
     }
 
     /// Field-appropriate default `log10` empty-space threshold for non-velocity fields.
@@ -316,7 +318,18 @@ impl GhostApronBrick {
     #[inline]
     pub fn sample_padded(&self, px: usize, py: usize, pz: usize) -> f32 {
         let p = self.padded_dim;
-        self.values[px + p * (py + p * pz)]
+        if p == 0 || px >= p || py >= p || pz >= p {
+            return f32::NAN;
+        }
+        let Some(idx) = pz
+            .checked_mul(p)
+            .and_then(|v| v.checked_add(py))
+            .and_then(|v| v.checked_mul(p))
+            .and_then(|v| v.checked_add(px))
+        else {
+            return f32::NAN;
+        };
+        self.values.get(idx).copied().unwrap_or(f32::NAN)
     }
 }
 
@@ -390,28 +403,59 @@ impl CameraFrustum {
 
     /// Conservative AABB-vs-frustum intersection test in camera space.
     pub fn intersects_aabb(&self, center_kpc: [f64; 3], half_size_kpc: f64) -> bool {
+        if !self.position_kpc.iter().all(|v| v.is_finite())
+            || !center_kpc.iter().all(|v| v.is_finite())
+            || !half_size_kpc.is_finite()
+            || half_size_kpc < 0.0
+        {
+            return false;
+        }
         let (right, up, fwd) = self.basis();
         let rel = [
             center_kpc[0] - self.position_kpc[0],
             center_kpc[1] - self.position_kpc[1],
             center_kpc[2] - self.position_kpc[2],
         ];
+        if !rel.iter().all(|v| v.is_finite()) {
+            return false;
+        }
         let z = dot3(rel, fwd);
         let x = dot3(rel, right);
         let y = dot3(rel, up);
 
         // Bounding sphere radius of the cubic brick (exact conservative bound)
         let r = half_size_kpc * 3.0_f64.sqrt();
-        let near = self.near_kpc.max(1e-4);
-        let far = self.far_kpc.max(near + 1.0);
+        if !r.is_finite() || !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            return false;
+        }
+        let near = if self.near_kpc.is_finite() {
+            self.near_kpc.max(1e-4)
+        } else {
+            default_cam_near()
+        };
+        let far_raw = if self.far_kpc.is_finite() {
+            self.far_kpc
+        } else {
+            default_cam_far()
+        };
+        let far = far_raw.max(near + 1.0);
 
         if z + r < near || z - r > far {
             return false;
         }
 
-        let half_fov_y = (0.5 * self.fov_y_deg.clamp(5.0, 170.0)).to_radians();
+        let fov_y = if self.fov_y_deg.is_finite() {
+            self.fov_y_deg.clamp(5.0, 170.0)
+        } else {
+            default_cam_fov()
+        };
+        let half_fov_y = (0.5 * fov_y).to_radians();
         let tan_y = half_fov_y.tan();
-        let aspect = self.aspect.clamp(0.25, 4.0);
+        let aspect = if self.aspect.is_finite() {
+            self.aspect.clamp(0.25, 4.0)
+        } else {
+            default_cam_aspect()
+        };
         let tan_x = tan_y * aspect;
 
         let z_eff = z.max(near);
@@ -424,23 +468,58 @@ impl CameraFrustum {
 
     /// Approximate solid-angle / projected screen area fraction for priority scoring.
     pub fn projected_screen_area(&self, center_kpc: [f64; 3], half_size_kpc: f64) -> f64 {
+        if !self.position_kpc.iter().all(|v| v.is_finite())
+            || !center_kpc.iter().all(|v| v.is_finite())
+            || !half_size_kpc.is_finite()
+            || half_size_kpc < 0.0
+        {
+            return 0.0;
+        }
         let dx = center_kpc[0] - self.position_kpc[0];
         let dy = center_kpc[1] - self.position_kpc[1];
         let dz = center_kpc[2] - self.position_kpc[2];
-        let dist = (dx * dx + dy * dy + dz * dz).sqrt().max(half_size_kpc * 0.5);
-        let tan_y = (0.5 * self.fov_y_deg.clamp(5.0, 170.0)).to_radians().tan();
+        let raw_dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let dist_euclid = if raw_dist.is_finite() {
+            raw_dist
+        } else {
+            dx.hypot(dy).hypot(dz)
+        };
+        if !dist_euclid.is_finite() {
+            return 0.0;
+        }
+        let dist = dist_euclid.max(half_size_kpc * 0.5);
+        let fov_y = if self.fov_y_deg.is_finite() {
+            self.fov_y_deg.clamp(5.0, 170.0)
+        } else {
+            default_cam_fov()
+        };
+        let tan_y = (0.5 * fov_y).to_radians().tan();
         let view_h = (2.0 * dist * tan_y).max(1e-3);
         let brick_edge = 2.0 * half_size_kpc;
-        let frac = (brick_edge / view_h).clamp(1e-5, 2.0);
+        let frac = if brick_edge.is_finite() && view_h.is_finite() {
+            (brick_edge / view_h).clamp(1e-5, 2.0)
+        } else {
+            1e-5
+        };
         frac * frac
     }
 
     /// Euclidean distance from camera to brick center [kpc].
     pub fn distance_to(&self, center_kpc: [f64; 3]) -> f64 {
+        if !self.position_kpc.iter().all(|v| v.is_finite())
+            || !center_kpc.iter().all(|v| v.is_finite())
+        {
+            return f64::INFINITY;
+        }
         let dx = center_kpc[0] - self.position_kpc[0];
         let dy = center_kpc[1] - self.position_kpc[1];
         let dz = center_kpc[2] - self.position_kpc[2];
-        (dx * dx + dy * dy + dz * dz).sqrt()
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if d.is_finite() {
+            d
+        } else {
+            dx.hypot(dy).hypot(dz)
+        }
     }
 }
 
@@ -663,10 +742,30 @@ pub struct BrickPool {
     evict_heap: BinaryHeap<Reverse<BrickHeapEntry>>,
 }
 
+#[inline]
+fn vram_mb_to_budget_bytes(vram_budget_mb: f64) -> usize {
+    let clamped_mb = if vram_budget_mb.is_finite() {
+        vram_budget_mb.max(0.001)
+    } else if vram_budget_mb.is_sign_positive() && !vram_budget_mb.is_nan() {
+        return usize::MAX;
+    } else {
+        0.001
+    };
+    let bytes = (clamped_mb * 1024.0 * 1024.0).floor();
+    if bytes.is_finite() && bytes >= 0.0 {
+        if bytes >= usize::MAX as f64 {
+            usize::MAX
+        } else {
+            bytes as usize
+        }
+    } else {
+        usize::MAX
+    }
+}
+
 impl BrickPool {
     pub fn new(vram_budget_mb: f64) -> Self {
-        let budget_bytes = ((vram_budget_mb.max(0.001)) * 1024.0 * 1024.0).floor() as usize;
-        Self::with_budget_bytes(budget_bytes)
+        Self::with_budget_bytes(vram_mb_to_budget_bytes(vram_budget_mb))
     }
 
     pub fn with_budget_bytes(budget_bytes: usize) -> Self {
@@ -702,7 +801,8 @@ impl BrickPool {
         if vram_bytes > self.budget_bytes {
             return false;
         }
-        self.tick += 1;
+        let priority = if priority.is_finite() { priority } else { 0.0 };
+        self.tick = self.tick.saturating_add(1);
         let now = self.tick;
         if let Some(entry) = self.entries.get_mut(&node_id) {
             entry.0 = now;
@@ -715,7 +815,11 @@ impl BrickPool {
             return true;
         }
 
-        while self.resident_bytes + vram_bytes > self.budget_bytes {
+        while self
+            .resident_bytes
+            .checked_add(vram_bytes)
+            .is_none_or(|sum| sum > self.budget_bytes)
+        {
             // Evict the resident brick with lowest priority (ties broken by oldest LRU tick) in O(log B),
             // never evicting a resident brick whose priority >= incoming priority.
             let mut evicted = false;
@@ -728,7 +832,7 @@ impl BrickPool {
                         }
                         if let Some((_, _, vbytes)) = self.entries.remove(&top.node_id) {
                             self.resident_bytes = self.resident_bytes.saturating_sub(vbytes);
-                            self.evictions += 1;
+                            self.evictions = self.evictions.saturating_add(1);
                             evicted = true;
                             break;
                         }
@@ -746,7 +850,7 @@ impl BrickPool {
             tick: now,
             node_id,
         }));
-        self.resident_bytes += vram_bytes;
+        self.resident_bytes = self.resident_bytes.saturating_add(vram_bytes);
         true
     }
 }
@@ -871,14 +975,42 @@ impl IgmZoomRequest {
             default_cam_aspect()
         };
         let tan_half = (0.5 * fov).to_radians().tan().max(1e-3);
-        let dist = scale / tan_half;
+        let dist_raw = scale / tan_half;
+        let dist = if dist_raw.is_finite() && dist_raw > 0.0 {
+            dist_raw
+        } else {
+            1.0e12
+        };
         let near = (dist * 1e-3).max(0.05);
-        let far = (dist + scale * 8.0).max(dist * 4.0);
+        let far_raw = (dist + scale * 8.0).max(dist * 4.0);
+        let far = if far_raw.is_finite() {
+            far_raw.max(near + 1.0)
+        } else {
+            (dist * 4.0).min(f64::MAX).max(near + 1.0)
+        };
+        let target = [
+            if self.target_kpc[0].is_finite() {
+                self.target_kpc[0]
+            } else {
+                0.0
+            },
+            if self.target_kpc[1].is_finite() {
+                self.target_kpc[1]
+            } else {
+                0.0
+            },
+            if self.target_kpc[2].is_finite() {
+                self.target_kpc[2]
+            } else {
+                0.0
+            },
+        ];
+        let cam_z = target[2] + dist;
         CameraFrustum {
             position_kpc: [
-                self.target_kpc[0],
-                self.target_kpc[1],
-                self.target_kpc[2] + dist,
+                target[0],
+                target[1],
+                if cam_z.is_finite() { cam_z } else { dist },
             ],
             forward: [0.0, 0.0, -1.0],
             up: [0.0, 1.0, 0.0],
@@ -982,25 +1114,56 @@ impl AdaptiveSvo {
         let t0 = Instant::now();
         let max_depth = config.max_depth.clamp(1, 6);
         let brick_size = config.normalized_brick_size();
-        let z_red = config.redshift.unwrap_or(snapshot.meta.redshift);
+        let z_red_raw = config
+            .redshift
+            .filter(|z| z.is_finite())
+            .unwrap_or(snapshot.meta.redshift);
+        let z_red = if z_red_raw.is_finite() {
+            z_red_raw
+        } else {
+            0.0
+        };
         let is_extensive = config.field.is_extensive_density();
         let is_vel = config.field.is_linear_velocity();
 
         // Determine cubic domain covering the snapshot cleanly
         let (domain_center_kpc, domain_half_size_kpc) = compute_domain_bounds(snapshot);
+        let n_cells = snapshot_cell_count(snapshot);
 
-        // Prepare cells in parallel
-        let cells: Vec<PreparedCell> = (0..snapshot.len())
+        // Prepare finite-coordinate cells in parallel
+        let cells: Vec<PreparedCell> = (0..n_cells)
             .into_par_iter()
-            .map(|cid| {
+            .filter_map(|cid| {
                 let x = snapshot.x_kpc[cid] as f64;
                 let y = snapshot.y_kpc[cid] as f64;
                 let z = snapshot.z_kpc[cid] as f64;
-                let nh = (snapshot.nh_cm3[cid] as f64).max(1e-12);
-                let temp = (snapshot.temp_k[cid] as f64).max(10.0);
-                let mass = (snapshot.mass_msun[cid] as f64).max(1.0);
+                if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                    return None;
+                }
+                let nh_raw = snapshot.nh_cm3[cid] as f64;
+                let nh = if nh_raw.is_finite() {
+                    nh_raw.max(1e-12)
+                } else {
+                    1e-12
+                };
+                let temp_raw = snapshot.temp_k[cid] as f64;
+                let temp = if temp_raw.is_finite() {
+                    temp_raw.max(10.0)
+                } else {
+                    10.0
+                };
+                let mass_raw = snapshot.mass_msun[cid] as f64;
+                let mass = if mass_raw.is_finite() {
+                    mass_raw.max(1.0)
+                } else {
+                    1.0
+                };
                 let hsml_raw = snapshot.hsml_kpc[cid] as f64;
-                let vol_kpc3 = cell_volume_kpc3(snapshot.mass_msun[cid], snapshot.nh_cm3[cid], snapshot.hsml_kpc[cid]);
+                let vol_kpc3 = cell_volume_kpc3(
+                    snapshot.mass_msun[cid],
+                    snapshot.nh_cm3[cid],
+                    snapshot.hsml_kpc[cid],
+                );
                 let h_from_vol = 2.0 * ((3.0 * vol_kpc3) / (4.0 * std::f64::consts::PI)).cbrt();
                 let h_kpc = if hsml_raw.is_finite() && hsml_raw > 0.0 {
                     hsml_raw
@@ -1023,26 +1186,60 @@ impl AdaptiveSvo {
                     -55.0
                 };
 
-                let vx = snapshot.vx_kms[cid] as f64;
-                let vy = snapshot.vy_kms[cid] as f64;
-                let vz = snapshot.vz_kms[cid] as f64;
-                let v_mag = (vx * vx + vy * vy + vz * vz).sqrt();
+                let vx_raw = snapshot.vx_kms[cid] as f64;
+                let vy_raw = snapshot.vy_kms[cid] as f64;
+                let vz_raw = snapshot.vz_kms[cid] as f64;
+                let vx = if vx_raw.is_finite() { vx_raw } else { 0.0 };
+                let vy = if vy_raw.is_finite() { vy_raw } else { 0.0 };
+                let vz = if vz_raw.is_finite() { vz_raw } else { 0.0 };
+                let v_mag_raw = (vx * vx + vy * vy + vz * vz).sqrt();
+                let v_mag = if v_mag_raw.is_finite() {
+                    v_mag_raw
+                } else {
+                    vx.hypot(vy).hypot(vz)
+                };
                 let c_s = (1.380649e-16 * temp / (0.62 * PROTON_MASS_G)).sqrt() * 1e-5;
-                let mach_proxy = (v_mag / c_s.max(5.0)).min(25.0) as f32;
+                let mach_raw = v_mag / c_s.max(5.0);
+                let mach_proxy = if mach_raw.is_finite() {
+                    mach_raw.min(25.0) as f32
+                } else {
+                    0.0
+                };
 
-                let lin = if linear_val.is_finite() { linear_val } else { 0.0 };
+                let lin = if linear_val.is_finite() {
+                    linear_val
+                } else {
+                    0.0
+                };
                 let h_clamped = h_kpc.max(1e-4);
                 let h2 = h_clamped * h_clamped;
                 let inv_h = 1.0 / h_clamped;
-                let kernel_norm = M4_3D_NORM / (h2 * h_clamped);
-                let norm_num_weight = if is_extensive {
+                let kernel_norm_raw = M4_3D_NORM / (h2 * h_clamped);
+                let kernel_norm = if kernel_norm_raw.is_finite() {
+                    kernel_norm_raw
+                } else {
+                    0.0
+                };
+                let num_w_raw = if is_extensive {
                     lin * vol_kpc3 * kernel_norm
                 } else {
                     mass * lin * kernel_norm
                 };
-                let norm_den_weight = mass * kernel_norm;
+                let den_w_raw = mass * kernel_norm;
+                let norm_num_weight = if num_w_raw.is_finite() {
+                    num_w_raw
+                } else {
+                    0.0
+                };
+                let norm_den_weight = if den_w_raw.is_finite() {
+                    den_w_raw
+                } else {
+                    0.0
+                };
 
-                PreparedCell {
+                let log_rho_raw = nh.log10() as f32;
+                let log_temp_raw = temp.log10() as f32;
+                Some(PreparedCell {
                     x,
                     y,
                     z,
@@ -1053,10 +1250,18 @@ impl AdaptiveSvo {
                     norm_den_weight,
                     vol_kpc3,
                     log_val,
-                    log_rho: nh.log10() as f32,
-                    log_temp: temp.log10() as f32,
+                    log_rho: if log_rho_raw.is_finite() {
+                        log_rho_raw
+                    } else {
+                        -12.0
+                    },
+                    log_temp: if log_temp_raw.is_finite() {
+                        log_temp_raw
+                    } else {
+                        1.0
+                    },
                     mach_proxy,
-                }
+                })
             })
             .collect();
 
@@ -1156,7 +1361,7 @@ impl AdaptiveSvo {
         }
 
         // Empty-space skip percentage combines empty leaf volume and skipped fine capacity
-        let empty_space_skip_pct = if leaf_nodes > 0 {
+        let empty_space_skip_pct = if leaf_nodes > 0 && empty_volume_frac.is_finite() {
             (empty_volume_frac * 100.0).clamp(0.0, 99.9)
         } else {
             0.0
@@ -1166,11 +1371,15 @@ impl AdaptiveSvo {
         let total_non_empty_bricks = nodes.iter().filter(|n| !n.empty).count().max(1);
         let total_bricks_vram_mb = (total_non_empty_bricks as f64) * mb_per_brick;
 
-        let effective_uniform_dim = brick_size * (1usize << max_depth);
+        let effective_uniform_dim = brick_size.saturating_mul(1usize << max_depth);
         let uniform_equiv_voxels =
             (effective_uniform_dim as f64).powi(3) * (BRICK_VRAM_BYTES_PER_VOXEL as f64);
         let uniform_equiv_vram_mb = uniform_equiv_voxels / (1024.0 * 1024.0);
-        let memory_savings_factor = (uniform_equiv_vram_mb / total_bricks_vram_mb.max(1e-6)).max(1.0);
+        let memory_savings_factor = finite_or(
+            uniform_equiv_vram_mb / total_bricks_vram_mb.max(1e-6),
+            1.0,
+        )
+        .max(1.0);
 
         // Estimate average ray-march step reduction vs marching uniformly at finest resolution
         let weighted_fine_steps: f64 = nodes
@@ -1182,12 +1391,13 @@ impl AdaptiveSvo {
                     // O(1) empty skip costs ~1/brick_size of a fine traversal
                     vol_w * (1.0 / (effective_uniform_dim as f64).max(16.0))
                 } else {
-                    let step_ratio = 1.0 / (1u64 << (max_depth - n.depth)) as f64;
+                    let step_ratio = 1.0 / (1u64 << max_depth.saturating_sub(n.depth)) as f64;
                     vol_w * step_ratio
                 }
             })
             .sum();
-        let estimated_raymarch_speedup = (1.0 / weighted_fine_steps.max(0.02)).clamp(1.0, 50.0);
+        let estimated_raymarch_speedup =
+            finite_or(1.0 / weighted_fine_steps.max(0.02), 1.0).clamp(1.0, 50.0);
 
         let hotspots = detect_refinement_hotspots(
             &nodes,
@@ -1232,13 +1442,19 @@ impl AdaptiveSvo {
             return None;
         }
         loop {
-            let node = &self.nodes[idx];
+            let node = self.nodes.get(idx)?;
             if node.is_leaf {
                 return Some(node);
             }
             let oct = octant_of(pos_kpc, node.center_kpc);
             match node.children[oct] {
-                Some(child_id) => idx = child_id as usize,
+                Some(child_id) => {
+                    let next = child_id as usize;
+                    if next == idx || next >= self.nodes.len() {
+                        return Some(node);
+                    }
+                    idx = next;
+                }
                 None => return Some(node),
             }
         }
@@ -1248,6 +1464,9 @@ impl AdaptiveSvo {
     /// using precomputed per-cell reciprocal kernel constants (zero divisions in the hot loop).
     #[inline]
     fn eval_sph_accum(&self, pos_kpc: [f64; 3], candidate_cells: &[u32]) -> (f64, f64) {
+        if !pos_kpc.iter().all(|v| v.is_finite()) {
+            return (0.0, 0.0);
+        }
         let px = pos_kpc[0];
         let py = pos_kpc[1];
         let pz = pos_kpc[2];
@@ -1255,33 +1474,44 @@ impl AdaptiveSvo {
         if self.is_extensive {
             let mut num = 0.0_f64;
             for &cid_u32 in candidate_cells {
-                let c = &cells[cid_u32 as usize];
+                let Some(c) = cells.get(cid_u32 as usize) else {
+                    continue;
+                };
                 let dx = px - c.x;
                 let dy = py - c.y;
                 let dz = pz - c.z;
                 let dist2 = dx * dx + dy * dy + dz * dz;
-                if dist2 >= c.h2 {
+                if !dist2.is_finite() || dist2 >= c.h2 {
                     continue;
                 }
                 let w_s = sph_cubic_spline(dist2.sqrt() * c.inv_h);
-                num += c.norm_num_weight * w_s;
+                let contrib = c.norm_num_weight * w_s;
+                if contrib.is_finite() {
+                    num += contrib;
+                }
             }
             (num, 0.0)
         } else {
             let mut num = 0.0_f64;
             let mut den = 0.0_f64;
             for &cid_u32 in candidate_cells {
-                let c = &cells[cid_u32 as usize];
+                let Some(c) = cells.get(cid_u32 as usize) else {
+                    continue;
+                };
                 let dx = px - c.x;
                 let dy = py - c.y;
                 let dz = pz - c.z;
                 let dist2 = dx * dx + dy * dy + dz * dz;
-                if dist2 >= c.h2 {
+                if !dist2.is_finite() || dist2 >= c.h2 {
                     continue;
                 }
                 let w_s = sph_cubic_spline(dist2.sqrt() * c.inv_h);
-                num += c.norm_num_weight * w_s;
-                den += c.norm_den_weight * w_s;
+                let n_contrib = c.norm_num_weight * w_s;
+                let d_contrib = c.norm_den_weight * w_s;
+                if n_contrib.is_finite() && d_contrib.is_finite() {
+                    num += n_contrib;
+                    den += d_contrib;
+                }
             }
             (num, den)
         }
@@ -1345,8 +1575,15 @@ impl AdaptiveSvo {
         // memory duplication; fall back to the nearest ancestor retaining `overlap_cells` (depth <= 1).
         if !node.is_leaf && node.overlap_cells.is_empty() && !node.empty {
             let mut cur = node;
+            let mut steps = 0usize;
             while let Some(pid) = cur.parent_id {
-                let parent = &self.nodes[pid as usize];
+                steps += 1;
+                if steps > self.nodes.len() {
+                    break;
+                }
+                let Some(parent) = self.nodes.get(pid as usize) else {
+                    break;
+                };
                 if !parent.overlap_cells.is_empty() {
                     return Some(self.pack_ghost_apron_brick_from(node, &parent.overlap_cells));
                 }
@@ -1361,10 +1598,16 @@ impl AdaptiveSvo {
     fn pack_ghost_apron_brick_from(&self, node: &SvoNode, pool: &[u32]) -> GhostApronBrick {
         let b = self.config.normalized_brick_size();
         let p = b + 2;
-        let p2 = p * p;
-        let total = p * p2;
+        let p2 = p.saturating_mul(p);
+        let total = p.saturating_mul(p2);
         let dx = (2.0 * node.half_size_kpc) / (b as f64);
         let inv_dx = 1.0 / dx;
+        let geom_ok = node.half_size_kpc.is_finite()
+            && node.half_size_kpc > 0.0
+            && node.center_kpc.iter().all(|v| v.is_finite())
+            && dx.is_finite()
+            && dx > 0.0
+            && inv_dx.is_finite();
         let min_x = node.center_kpc[0] - node.half_size_kpc;
         let min_y = node.center_kpc[1] - node.half_size_kpc;
         let min_z = node.center_kpc[2] - node.half_size_kpc;
@@ -1384,95 +1627,110 @@ impl AdaptiveSvo {
         let x0 = min_x - 0.5 * dx;
         let y0 = min_y - 0.5 * dx;
         let z0 = min_z - 0.5 * dx;
-        for &cid in pool {
-            let c = &cells[cid as usize];
-            let r_vox = c.h_kpc * inv_dx;
-
-            let gz = (c.z - min_z) * inv_dx + 0.5;
-            let z_lo_f = (gz - r_vox).floor();
-            let z_hi_f = (gz + r_vox).ceil();
-            if z_hi_f < 0.0 || z_lo_f > max_idx_f {
-                continue;
-            }
-            let gy = (c.y - min_y) * inv_dx + 0.5;
-            let y_lo_f = (gy - r_vox).floor();
-            let y_hi_f = (gy + r_vox).ceil();
-            if y_hi_f < 0.0 || y_lo_f > max_idx_f {
-                continue;
-            }
-            let gx = (c.x - min_x) * inv_dx + 0.5;
-            let x_lo_f = (gx - r_vox).floor();
-            let x_hi_f = (gx + r_vox).ceil();
-            if x_hi_f < 0.0 || x_lo_f > max_idx_f {
-                continue;
-            }
-
-            let iz0 = z_lo_f.max(0.0) as usize;
-            let iz1 = (z_hi_f as usize).min(p - 1);
-            let iy0 = y_lo_f.max(0.0) as usize;
-            let iy1 = (y_hi_f as usize).min(p - 1);
-            let ix0 = x_lo_f.max(0.0) as usize;
-            let ix1 = (x_hi_f as usize).min(p - 1);
-
-            let cz_rel = z0 - c.z;
-            let cy_rel = y0 - c.y;
-            let cx_rel = x0 - c.x;
-            let h2 = c.h2;
-            let inv_h = c.inv_h;
-            let nw = c.norm_num_weight;
-
-            if is_extensive {
-                for pz in iz0..=iz1 {
-                    let dz = (pz as f64).mul_add(dx, cz_rel);
-                    let dz2 = dz * dz;
-                    if dz2 >= h2 {
-                        continue;
-                    }
-                    let slab_off = pz * p2;
-                    for py in iy0..=iy1 {
-                        let dy = (py as f64).mul_add(dx, cy_rel);
-                        let dyz2 = dy.mul_add(dy, dz2);
-                        if dyz2 >= h2 {
-                            continue;
-                        }
-                        let row_off = slab_off + py * p;
-                        for px in ix0..=ix1 {
-                            let dx_v = (px as f64).mul_add(dx, cx_rel);
-                            let dist2 = dx_v.mul_add(dx_v, dyz2);
-                            if dist2 >= h2 {
-                                continue;
-                            }
-                            let w_s = sph_cubic_spline(dist2.sqrt() * inv_h);
-                            num[row_off + px] += nw * w_s;
-                        }
-                    }
+        if geom_ok {
+            for &cid in pool {
+                let Some(c) = cells.get(cid as usize) else {
+                    continue;
+                };
+                if !c.x.is_finite()
+                    || !c.y.is_finite()
+                    || !c.z.is_finite()
+                    || !c.h_kpc.is_finite()
+                    || c.h_kpc <= 0.0
+                {
+                    continue;
                 }
-            } else {
-                let dw = c.norm_den_weight;
-                for pz in iz0..=iz1 {
-                    let dz = (pz as f64).mul_add(dx, cz_rel);
-                    let dz2 = dz * dz;
-                    if dz2 >= h2 {
-                        continue;
-                    }
-                    let slab_off = pz * p2;
-                    for py in iy0..=iy1 {
-                        let dy = (py as f64).mul_add(dx, cy_rel);
-                        let dyz2 = dy.mul_add(dy, dz2);
-                        if dyz2 >= h2 {
+                let r_vox = c.h_kpc * inv_dx;
+                if !r_vox.is_finite() {
+                    continue;
+                }
+
+                let gz = (c.z - min_z) * inv_dx + 0.5;
+                let z_lo_f = (gz - r_vox).floor();
+                let z_hi_f = (gz + r_vox).ceil();
+                if !z_lo_f.is_finite() || !z_hi_f.is_finite() || z_hi_f < 0.0 || z_lo_f > max_idx_f {
+                    continue;
+                }
+                let gy = (c.y - min_y) * inv_dx + 0.5;
+                let y_lo_f = (gy - r_vox).floor();
+                let y_hi_f = (gy + r_vox).ceil();
+                if !y_lo_f.is_finite() || !y_hi_f.is_finite() || y_hi_f < 0.0 || y_lo_f > max_idx_f {
+                    continue;
+                }
+                let gx = (c.x - min_x) * inv_dx + 0.5;
+                let x_lo_f = (gx - r_vox).floor();
+                let x_hi_f = (gx + r_vox).ceil();
+                if !x_lo_f.is_finite() || !x_hi_f.is_finite() || x_hi_f < 0.0 || x_lo_f > max_idx_f {
+                    continue;
+                }
+
+                let iz0 = z_lo_f.max(0.0) as usize;
+                let iz1 = (z_hi_f as usize).min(p - 1);
+                let iy0 = y_lo_f.max(0.0) as usize;
+                let iy1 = (y_hi_f as usize).min(p - 1);
+                let ix0 = x_lo_f.max(0.0) as usize;
+                let ix1 = (x_hi_f as usize).min(p - 1);
+
+                let cz_rel = z0 - c.z;
+                let cy_rel = y0 - c.y;
+                let cx_rel = x0 - c.x;
+                let h2 = c.h2;
+                let inv_h = c.inv_h;
+                let nw = c.norm_num_weight;
+
+                if is_extensive {
+                    for pz in iz0..=iz1 {
+                        let dz = (pz as f64).mul_add(dx, cz_rel);
+                        let dz2 = dz * dz;
+                        if !dz2.is_finite() || dz2 >= h2 {
                             continue;
                         }
-                        let row_off = slab_off + py * p;
-                        for px in ix0..=ix1 {
-                            let dx_v = (px as f64).mul_add(dx, cx_rel);
-                            let dist2 = dx_v.mul_add(dx_v, dyz2);
-                            if dist2 >= h2 {
+                        let slab_off = pz * p2;
+                        for py in iy0..=iy1 {
+                            let dy = (py as f64).mul_add(dx, cy_rel);
+                            let dyz2 = dy.mul_add(dy, dz2);
+                            if !dyz2.is_finite() || dyz2 >= h2 {
                                 continue;
                             }
-                            let w_s = sph_cubic_spline(dist2.sqrt() * inv_h);
-                            let idx = row_off + px;
-                            num[idx] += nw * w_s;
-                            den[idx] += dw * w_s;
+                            let row_off = slab_off + py * p;
+                            for px in ix0..=ix1 {
+                                let dx_v = (px as f64).mul_add(dx, cx_rel);
+                                let dist2 = dx_v.mul_add(dx_v, dyz2);
+                                if !dist2.is_finite() || dist2 >= h2 {
+                                    continue;
+                                }
+                                let w_s = sph_cubic_spline(dist2.sqrt() * inv_h);
+                                num[row_off + px] += nw * w_s;
+                            }
+                        }
+                    }
+                } else {
+                    let dw = c.norm_den_weight;
+                    for pz in iz0..=iz1 {
+                        let dz = (pz as f64).mul_add(dx, cz_rel);
+                        let dz2 = dz * dz;
+                        if !dz2.is_finite() || dz2 >= h2 {
+                            continue;
+                        }
+                        let slab_off = pz * p2;
+                        for py in iy0..=iy1 {
+                            let dy = (py as f64).mul_add(dx, cy_rel);
+                            let dyz2 = dy.mul_add(dy, dz2);
+                            if !dyz2.is_finite() || dyz2 >= h2 {
+                                continue;
+                            }
+                            let row_off = slab_off + py * p;
+                            for px in ix0..=ix1 {
+                                let dx_v = (px as f64).mul_add(dx, cx_rel);
+                                let dist2 = dx_v.mul_add(dx_v, dyz2);
+                                if !dist2.is_finite() || dist2 >= h2 {
+                                    continue;
+                                }
+                                let w_s = sph_cubic_spline(dist2.sqrt() * inv_h);
+                                let idx = row_off + px;
+                                num[idx] += nw * w_s;
+                                den[idx] += dw * w_s;
+                            }
                         }
                     }
                 }
@@ -1513,8 +1771,16 @@ impl AdaptiveSvo {
             }
         }
         if !min_val.is_finite() {
-            min_val = node.min_val;
-            max_val = node.max_val.max(min_val + 1e-3);
+            min_val = if node.min_val.is_finite() {
+                node.min_val
+            } else {
+                -6.0
+            };
+            max_val = if node.max_val.is_finite() {
+                node.max_val.max(min_val + 1e-3)
+            } else {
+                min_val + 1e-3
+            };
         }
 
         let v_cap = max_val.abs().max(min_val.abs()).max(1.0);
@@ -1556,12 +1822,17 @@ impl AdaptiveSvo {
         vram_budget_mb: f64,
         sightline_boost: f64,
     ) -> BrickStreamPlan {
-        let bytes_per_brick = self.config.bytes_per_brick();
-        let boost = sightline_boost.max(1.0);
+        let bytes_per_brick = self.config.bytes_per_brick().max(1);
+        let boost = if sightline_boost.is_finite() {
+            sightline_boost.max(1.0)
+        } else {
+            1.0
+        };
         let finest_dx = self
             .level_histogram
             .last()
             .map(|l| l.voxel_size_kpc)
+            .filter(|v| v.is_finite())
             .unwrap_or(1.0)
             .max(1e-6);
 
@@ -1578,12 +1849,22 @@ impl AdaptiveSvo {
             }
             let area = camera.projected_screen_area(node.center_kpc, node.half_size_kpc);
             let dist = camera.distance_to(node.center_kpc).max(node.half_size_kpc * 0.25);
-            let grad_w = 1.0 + (node.gradient_score.max(0.0) as f64) * 2.5;
+            let grad_s = if node.gradient_score.is_finite() {
+                node.gradient_score.max(0.0) as f64
+            } else {
+                0.0
+            };
+            let grad_w = 1.0 + grad_s * 2.5;
             let hits_ray = sightline
                 .map(|r| r.intersects_aabb(node.center_kpc, node.half_size_kpc))
                 .unwrap_or(false);
             let ray_mult = if hits_ray { boost } else { 1.0 };
-            let priority = (area * grad_w / dist) * ray_mult;
+            let priority_raw = (area * grad_w / dist) * ray_mult;
+            let priority = if priority_raw.is_finite() {
+                priority_raw
+            } else {
+                0.0
+            };
             visible_nodes.push((node, priority, hits_ray));
         }
 
@@ -1619,12 +1900,17 @@ impl AdaptiveSvo {
 
         // First reserve progressive coarse ancestors (guaranteed zero-stutter fallback)
         for (node, priority, hits_ray) in coarse {
-            if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes() {
+            if pool
+                .resident_bytes()
+                .checked_add(bytes_per_brick)
+                .is_none_or(|sum| sum > pool.budget_bytes())
+            {
                 break;
             }
             // Boost coarse fallback priority slightly above evictable fine leaves unless budget is tiny
             let coarse_prio = priority + if node.depth == 0 { 1e9 } else { 1e6 };
             if pool.touch_or_insert(node.id, coarse_prio, bytes_per_brick) {
+                let step_scale = finite_or(node.voxel_size_kpc / finest_dx, 1.0).max(1.0);
                 selected.push(SelectedBrickEntry {
                     node_id: node.id,
                     depth: node.depth,
@@ -1635,7 +1921,7 @@ impl AdaptiveSvo {
                     voxel_size_kpc: node.voxel_size_kpc,
                     priority_score: priority,
                     intersects_sightline: hits_ray,
-                    beer_lambert_step_scale: (node.voxel_size_kpc / finest_dx).max(1.0),
+                    beer_lambert_step_scale: step_scale,
                     vram_bytes: bytes_per_brick,
                 });
             }
@@ -1645,13 +1931,17 @@ impl AdaptiveSvo {
         // Track `min_resident_fine_prio` in O(1) so saturation terminates immediately without scanning `selected`.
         let mut min_resident_fine_prio = f64::INFINITY;
         for (node, priority, hits_ray) in fine {
-            if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes()
+            if pool
+                .resident_bytes()
+                .checked_add(bytes_per_brick)
+                .is_none_or(|sum| sum > pool.budget_bytes())
                 && priority <= min_resident_fine_prio
             {
                 break;
             }
             if pool.touch_or_insert(node.id, priority, bytes_per_brick) {
                 min_resident_fine_prio = min_resident_fine_prio.min(priority);
+                let step_scale = finite_or(node.voxel_size_kpc / finest_dx, 1.0).max(1.0);
                 selected.push(SelectedBrickEntry {
                     node_id: node.id,
                     depth: node.depth,
@@ -1662,7 +1952,7 @@ impl AdaptiveSvo {
                     voxel_size_kpc: node.voxel_size_kpc,
                     priority_score: priority,
                     intersects_sightline: hits_ray,
-                    beer_lambert_step_scale: (node.voxel_size_kpc / finest_dx).max(1.0),
+                    beer_lambert_step_scale: step_scale,
                     vram_bytes: bytes_per_brick,
                 });
             }
@@ -1701,28 +1991,56 @@ impl AdaptiveSvo {
         } else {
             self.domain_half_size_kpc.max(1.0)
         };
+        let target_kpc = [
+            if req.target_kpc[0].is_finite() {
+                req.target_kpc[0]
+            } else {
+                self.domain_center_kpc[0]
+            },
+            if req.target_kpc[1].is_finite() {
+                req.target_kpc[1]
+            } else {
+                self.domain_center_kpc[1]
+            },
+            if req.target_kpc[2].is_finite() {
+                req.target_kpc[2]
+            } else {
+                self.domain_center_kpc[2]
+            },
+        ];
         let regime = ZoomScaleRegime::from_scale_kpc(zoom_scale_kpc);
         let camera = req.effective_camera();
-        let boost = req.sightline_boost.max(1.0);
+        let boost = if req.sightline_boost.is_finite() {
+            req.sightline_boost.max(1.0)
+        } else {
+            1.0
+        };
         let finest_dx = self
             .level_histogram
             .last()
             .map(|l| l.voxel_size_kpc)
+            .filter(|v| v.is_finite())
             .unwrap_or(1.0)
             .max(1e-6);
 
         // Compute monotonic target LOD depth from zoom ratio (domain_half_size / zoom_scale_kpc):
         // At full IGM scale (ratio ~ 1), target_lod_depth = 1 (coarse overview);
         // Each 2x zoom-in increments target_lod_depth by 1 up to max_depth.
-        let max_depth = self.config.max_depth.max(1);
-        let zoom_ratio = (self.domain_half_size_kpc / zoom_scale_kpc).max(1.0);
+        let max_depth = self.config.max_depth.clamp(1, 6);
+        let domain_hw = if self.domain_half_size_kpc.is_finite() && self.domain_half_size_kpc > 0.0
+        {
+            self.domain_half_size_kpc
+        } else {
+            1.0
+        };
+        let zoom_ratio = finite_or(domain_hw / zoom_scale_kpc, 1.0).max(1.0);
         let desired_from_zoom = if zoom_ratio <= 1.05 {
             1u8
         } else {
             (1.0 + zoom_ratio.log2().floor()).clamp(1.0, max_depth as f64) as u8
         };
         // Also ensure deep zoom near finest brick scale always reaches max_depth.
-        let finest_half = self.domain_half_size_kpc / (1u64 << max_depth.min(62)) as f64;
+        let finest_half = domain_hw / (1u64 << max_depth.min(62)) as f64;
         let target_lod_depth = if zoom_scale_kpc <= finest_half * 2.5 {
             max_depth
         } else {
@@ -1730,8 +2048,11 @@ impl AdaptiveSvo {
         };
 
         // Compute effective strict VRAM byte budget (combining vram_budget_mb and optional max_bricks)
-        let vram_mb = req.vram_budget_mb.unwrap_or(self.config.vram_budget_mb).max(0.001);
-        let mb_bytes = (vram_mb * 1024.0 * 1024.0).floor() as usize;
+        let vram_mb = req
+            .vram_budget_mb
+            .filter(|v| v.is_finite())
+            .unwrap_or(self.config.vram_budget_mb);
+        let mb_bytes = vram_mb_to_budget_bytes(vram_mb);
         let effective_budget_bytes = match req.max_bricks {
             Some(cap) => mb_bytes.min(cap.saturating_mul(bytes_per_brick)),
             None => mb_bytes,
@@ -1767,19 +2088,48 @@ impl AdaptiveSvo {
                 }
 
                 let dist_to_target =
-                    aabb_point_distance(node.center_kpc, node.half_size_kpc, req.target_kpc);
-                let local_desired_depth = if dist_to_target <= zoom_scale_kpc * 1.25 {
+                    aabb_point_distance(node.center_kpc, node.half_size_kpc, target_kpc);
+                let local_desired_depth = if !dist_to_target.is_finite() {
+                    1u8
+                } else if dist_to_target <= zoom_scale_kpc * 1.25 {
                     target_lod_depth
                 } else {
-                    let falloff = (dist_to_target / zoom_scale_kpc).log2().floor().max(0.0) as u8;
+                    let ratio = (dist_to_target / zoom_scale_kpc).max(1.0);
+                    let falloff = if ratio.is_finite() {
+                        ratio.log2().floor().max(0.0) as u8
+                    } else {
+                        target_lod_depth
+                    };
                     target_lod_depth.saturating_sub(falloff).max(1)
                 };
 
-                let target_focus_w = 1.0 / (1.0 + (dist_to_target / zoom_scale_kpc).powi(2));
-                let physics_w = 1.0
-                    + (node.gradient_score.max(0.0) as f64) * 2.0
-                    + (node.density_excess_dex.max(0.0) as f64) * 0.75
-                    + (node.filament_score.max(0.0) as f64) * 1.5;
+                let target_focus_w = if dist_to_target.is_finite() {
+                    let ratio = dist_to_target / zoom_scale_kpc;
+                    let denom = 1.0 + ratio * ratio;
+                    if denom.is_finite() {
+                        1.0 / denom
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let grad_s = if node.gradient_score.is_finite() {
+                    node.gradient_score.max(0.0) as f64
+                } else {
+                    0.0
+                };
+                let dens_s = if node.density_excess_dex.is_finite() {
+                    node.density_excess_dex.max(0.0) as f64
+                } else {
+                    0.0
+                };
+                let fil_s = if node.filament_score.is_finite() {
+                    node.filament_score.max(0.0) as f64
+                } else {
+                    0.0
+                };
+                let physics_w = 1.0 + grad_s * 2.0 + dens_s * 0.75 + fil_s * 1.5;
                 let screen_area = camera.projected_screen_area(node.center_kpc, node.half_size_kpc);
                 let cam_dist = camera
                     .distance_to(node.center_kpc)
@@ -1794,11 +2144,16 @@ impl AdaptiveSvo {
                 } else {
                     1.0
                 };
-                let priority = (screen_area / cam_dist)
+                let priority_raw = (screen_area / cam_dist)
                     * physics_w
                     * (0.25 + 4.0 * target_focus_w)
                     * depth_match_bonus
                     * ray_mult;
+                let priority = if priority_raw.is_finite() {
+                    priority_raw
+                } else {
+                    0.0
+                };
 
                 if node.depth <= 1 {
                     coarse.push((node, priority, hits_ray));
@@ -1809,7 +2164,7 @@ impl AdaptiveSvo {
                     }
                 } else if node.is_leaf || node.depth >= local_desired_depth {
                     let contains_target =
-                        point_in_aabb(req.target_kpc, node.center_kpc, node.half_size_kpc);
+                        point_in_aabb(target_kpc, node.center_kpc, node.half_size_kpc);
                     fine.push((node, priority, hits_ray, contains_target));
                 } else {
                     for cid in node.children.into_iter().flatten() {
@@ -1849,11 +2204,16 @@ impl AdaptiveSvo {
         let mut selected: Vec<SelectedBrickEntry> = Vec::new();
 
         for (node, priority, hits_ray) in coarse.into_iter().take(coarse_cap) {
-            if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes() {
+            if pool
+                .resident_bytes()
+                .checked_add(bytes_per_brick)
+                .is_none_or(|sum| sum > pool.budget_bytes())
+            {
                 break;
             }
             let coarse_prio = priority + if node.depth == 0 { 1e9 } else { 1e6 };
             if pool.touch_or_insert(node.id, coarse_prio, bytes_per_brick) {
+                let step_scale = finite_or(node.voxel_size_kpc / finest_dx, 1.0).max(1.0);
                 selected.push(SelectedBrickEntry {
                     node_id: node.id,
                     depth: node.depth,
@@ -1864,7 +2224,7 @@ impl AdaptiveSvo {
                     voxel_size_kpc: node.voxel_size_kpc,
                     priority_score: priority,
                     intersects_sightline: hits_ray,
-                    beer_lambert_step_scale: (node.voxel_size_kpc / finest_dx).max(1.0),
+                    beer_lambert_step_scale: step_scale,
                     vram_bytes: bytes_per_brick,
                 });
             }
@@ -1877,13 +2237,17 @@ impl AdaptiveSvo {
             } else {
                 priority
             };
-            if pool.resident_bytes() + bytes_per_brick > pool.budget_bytes()
+            if pool
+                .resident_bytes()
+                .checked_add(bytes_per_brick)
+                .is_none_or(|sum| sum > pool.budget_bytes())
                 && pool_prio <= min_resident_fine_prio
             {
                 break;
             }
             if pool.touch_or_insert(node.id, pool_prio, bytes_per_brick) {
                 min_resident_fine_prio = min_resident_fine_prio.min(pool_prio);
+                let step_scale = finite_or(node.voxel_size_kpc / finest_dx, 1.0).max(1.0);
                 selected.push(SelectedBrickEntry {
                     node_id: node.id,
                     depth: node.depth,
@@ -1894,7 +2258,7 @@ impl AdaptiveSvo {
                     voxel_size_kpc: node.voxel_size_kpc,
                     priority_score: priority,
                     intersects_sightline: hits_ray,
-                    beer_lambert_step_scale: (node.voxel_size_kpc / finest_dx).max(1.0),
+                    beer_lambert_step_scale: step_scale,
                     vram_bytes: bytes_per_brick,
                 });
             }
@@ -1917,7 +2281,7 @@ impl AdaptiveSvo {
             .unwrap_or(finest_dx);
         let mut found_target_brick = false;
         for entry in &selected {
-            if point_in_aabb(req.target_kpc, entry.center_kpc, entry.half_size_kpc)
+            if point_in_aabb(target_kpc, entry.center_kpc, entry.half_size_kpc)
                 && (!found_target_brick || entry.depth > target_brick_depth)
             {
                 found_target_brick = true;
@@ -1927,7 +2291,7 @@ impl AdaptiveSvo {
         }
 
         IgmZoomLodPlan {
-            target_kpc: req.target_kpc,
+            target_kpc,
             zoom_scale_kpc,
             regime,
             target_lod_depth,
@@ -1979,14 +2343,18 @@ impl AdaptiveSvo {
         // Sort front-to-back; on shared coplanar boundary edges (identical t0), prefer non-empty leaves first
         leaf_spans.sort_by(|a, b| {
             a.0.total_cmp(&b.0).then_with(|| {
-                let ea = self.nodes[a.2 as usize].empty;
-                let eb = self.nodes[b.2 as usize].empty;
+                let ea = self.nodes.get(a.2 as usize).is_none_or(|n| n.empty);
+                let eb = self.nodes.get(b.2 as usize).is_none_or(|n| n.empty);
                 ea.cmp(&eb)
             })
         });
 
         let sub = step_subdivisions.clamp(1, 8) as f64;
-        let kappa = kappa_cm2.max(0.0);
+        let kappa = if kappa_cm2.is_finite() {
+            kappa_cm2.max(0.0)
+        } else {
+            0.0
+        };
         let mut column_cm2 = 0.0_f64;
         let mut nodes_visited = 0usize;
         let mut nodes_skipped = 0usize;
@@ -1998,7 +2366,9 @@ impl AdaptiveSvo {
             if t1 <= seg_start + 1e-12 {
                 continue;
             }
-            let node = &self.nodes[node_id as usize];
+            let Some(node) = self.nodes.get(node_id as usize) else {
+                continue;
+            };
             nodes_visited += 1;
             t_cursor = t1;
             if node.empty {
@@ -2028,14 +2398,27 @@ impl AdaptiveSvo {
                     ray.origin_kpc[1] + dir[1] * t,
                     ray.origin_kpc[2] + dir[2] * t,
                 ];
-                seg_val_sum += self.evaluate_continuous_linear(pos, &node.overlap_cells);
+                let v = self.evaluate_continuous_linear(pos, &node.overlap_cells);
+                if v.is_finite() {
+                    seg_val_sum += v;
+                }
             }
             voxel_samples += n_steps;
-            column_cm2 += seg_val_sum * ds_cm;
+            let seg_col = seg_val_sum * ds_cm;
+            if seg_col.is_finite() {
+                column_cm2 += seg_col;
+            }
         }
 
         // Exact Beer-Lambert step-size-invariant transmittance: prod exp(-d_tau_i) == exp(-sum d_tau_i)
-        let tau = kappa * column_cm2;
+        if !column_cm2.is_finite() || column_cm2 < 0.0 {
+            column_cm2 = 0.0;
+        }
+        let tau = if kappa > 0.0 && column_cm2 > 0.0 {
+            kappa * column_cm2
+        } else {
+            0.0
+        };
         let transmittance = (-tau).exp();
 
         SvoRaymarchResult {
@@ -2061,30 +2444,26 @@ impl AdaptiveSvo {
             origin_kpc: ray.origin_kpc,
             direction: dir,
         };
+        let empty_res = SvoRaymarchResult {
+            column_density_cm2: 0.0,
+            optical_depth: 0.0,
+            transmittance: 1.0,
+            opacity: 0.0,
+            nodes_visited: 0,
+            nodes_skipped: 0,
+            voxel_samples: 0,
+        };
+        let Some(root) = self.nodes.first() else {
+            return empty_res;
+        };
         let Some((t0, t1)) = norm_ray.intersect_aabb(self.domain_center_kpc, self.domain_half_size_kpc) else {
-            return SvoRaymarchResult {
-                column_density_cm2: 0.0,
-                optical_depth: 0.0,
-                transmittance: 1.0,
-                opacity: 0.0,
-                nodes_visited: 0,
-                nodes_skipped: 0,
-                voxel_samples: 0,
-            };
+            return empty_res;
         };
 
         const MAX_DENSE_RAYMARCH_STEPS: usize = 262_144;
         let seg_len = t1 - t0;
         if !seg_len.is_finite() || seg_len <= 0.0 {
-            return SvoRaymarchResult {
-                column_density_cm2: 0.0,
-                optical_depth: 0.0,
-                transmittance: 1.0,
-                opacity: 0.0,
-                nodes_visited: 0,
-                nodes_skipped: 0,
-                voxel_samples: 0,
-            };
+            return empty_res;
         }
         let ds_target = if step_kpc.is_finite() {
             step_kpc.max(1e-3)
@@ -2099,7 +2478,7 @@ impl AdaptiveSvo {
         };
         let ds = seg_len / (n_steps as f64);
         let ds_cm = ds * KPC_CM;
-        let all_cells = &self.nodes[0].overlap_cells;
+        let all_cells = &root.overlap_cells;
 
         let val_sum: f64 = if n_steps >= 64 && n_steps.saturating_mul(all_cells.len()) >= 16_384 {
             // Deterministic chunked parallel summation in fixed chunk order
@@ -2119,7 +2498,10 @@ impl AdaptiveSvo {
                             norm_ray.origin_kpc[1] + dir[1] * t,
                             norm_ray.origin_kpc[2] + dir[2] * t,
                         ];
-                        acc += self.evaluate_continuous_linear(pos, all_cells);
+                        let v = self.evaluate_continuous_linear(pos, all_cells);
+                        if v.is_finite() {
+                            acc += v;
+                        }
                     }
                     acc
                 })
@@ -2134,13 +2516,28 @@ impl AdaptiveSvo {
                     norm_ray.origin_kpc[1] + dir[1] * t,
                     norm_ray.origin_kpc[2] + dir[2] * t,
                 ];
-                acc += self.evaluate_continuous_linear(pos, all_cells);
+                let v = self.evaluate_continuous_linear(pos, all_cells);
+                if v.is_finite() {
+                    acc += v;
+                }
             }
             acc
         };
 
-        let column_cm2 = val_sum * ds_cm;
-        let tau = kappa_cm2.max(0.0) * column_cm2;
+        let mut column_cm2 = val_sum * ds_cm;
+        if !column_cm2.is_finite() || column_cm2 < 0.0 {
+            column_cm2 = 0.0;
+        }
+        let kappa = if kappa_cm2.is_finite() {
+            kappa_cm2.max(0.0)
+        } else {
+            0.0
+        };
+        let tau = if kappa > 0.0 && column_cm2 > 0.0 {
+            kappa * column_cm2
+        } else {
+            0.0
+        };
         let transmittance = (-tau).exp();
 
         SvoRaymarchResult {
@@ -2160,7 +2557,9 @@ impl AdaptiveSvo {
         ray: PreparedSightlineRay,
         out: &mut Vec<(f64, f64, u32)>,
     ) {
-        let node = &self.nodes[node_idx];
+        let Some(node) = self.nodes.get(node_idx) else {
+            return;
+        };
         let Some((t0, t1)) = ray.intersect_aabb(node.center_kpc, node.half_size_kpc) else {
             return;
         };
@@ -2169,7 +2568,11 @@ impl AdaptiveSvo {
             return;
         }
         for child_opt in node.children.iter().flatten() {
-            self.collect_ray_leaves(*child_opt as usize, ray, out);
+            let next = *child_opt as usize;
+            if next == node_idx {
+                continue;
+            }
+            self.collect_ray_leaves(next, ray, out);
         }
     }
 
@@ -2189,6 +2592,25 @@ impl AdaptiveSvo {
         let total = res * res;
         let dx_pix = span / (res as f64);
         let inv_dx_pix = 1.0 / dx_pix;
+        if !hw.is_finite()
+            || hw <= 0.0
+            || !c.iter().all(|v| v.is_finite())
+            || !span.is_finite()
+            || !inv_span.is_finite()
+            || !dx_pix.is_finite()
+            || dx_pix <= 0.0
+            || !inv_dx_pix.is_finite()
+        {
+            return SvoMidplaneSlice {
+                axis: ax.to_string(),
+                resolution: res,
+                domain_half_size_kpc: 1.0,
+                min_val: -6.0,
+                max_val: 0.0,
+                values: vec![-6.5; total],
+                bricks: Vec::new(),
+            };
+        }
         let max_idx_f = (res - 1) as f64;
         let coords: Vec<f64> = (0..res)
             .map(|i| -hw + ((i as f64 + 0.5) / (res as f64)) * span)
@@ -2200,7 +2622,11 @@ impl AdaptiveSvo {
         let mut bricks = Vec::new();
         let mut has_empty_leaf_with_overlap = false;
         for node in &self.nodes {
-            if !node.is_leaf {
+            if !node.is_leaf
+                || !node.half_size_kpc.is_finite()
+                || node.half_size_kpc < 0.0
+                || !node.center_kpc.iter().all(|v| v.is_finite())
+            {
                 continue;
             }
             let (plane_c, u_c, v_c) = match ax_idx {
@@ -2220,7 +2646,7 @@ impl AdaptiveSvo {
                     node.center_kpc[1] - c[1],
                 ),
             };
-            if plane_c.abs() > node.half_size_kpc + 1e-9 {
+            if !plane_c.is_finite() || plane_c.abs() > node.half_size_kpc + 1e-9 {
                 continue;
             }
             if node.empty && !node.overlap_cells.is_empty() {
@@ -2248,26 +2674,37 @@ impl AdaptiveSvo {
         let is_extensive = self.is_extensive;
         let scatter_chunk = |chunk: &[PreparedCell], num: &mut [f64], den: &mut [f64]| {
             for cell in chunk {
+                if !cell.x.is_finite()
+                    || !cell.y.is_finite()
+                    || !cell.z.is_finite()
+                    || !cell.h2.is_finite()
+                    || cell.h2 <= 0.0
+                {
+                    continue;
+                }
                 let (p_diff, u_rel, v_rel) = match ax_idx {
                     0 => (c[0] - cell.x, cell.y - c[1], cell.z - c[2]),
                     1 => (c[1] - cell.y, cell.x - c[0], cell.z - c[2]),
                     _ => (c[2] - cell.z, cell.x - c[0], cell.y - c[1]),
                 };
                 let dp2 = p_diff * p_diff;
-                if dp2 >= cell.h2 {
+                if !dp2.is_finite() || dp2 >= cell.h2 {
                     continue;
                 }
                 let r_pix = (cell.h2 - dp2).sqrt() * inv_dx_pix;
+                if !r_pix.is_finite() {
+                    continue;
+                }
                 let v_center_pix = (v_rel + hw) * inv_dx_pix - 0.5;
                 let v_lo_f = (v_center_pix - r_pix).floor();
                 let v_hi_f = (v_center_pix + r_pix).ceil();
-                if v_hi_f < 0.0 || v_lo_f > max_idx_f {
+                if !v_lo_f.is_finite() || !v_hi_f.is_finite() || v_hi_f < 0.0 || v_lo_f > max_idx_f {
                     continue;
                 }
                 let u_center_pix = (u_rel + hw) * inv_dx_pix - 0.5;
                 let u_lo_f = (u_center_pix - r_pix).floor();
                 let u_hi_f = (u_center_pix + r_pix).ceil();
-                if u_hi_f < 0.0 || u_lo_f > max_idx_f {
+                if !u_lo_f.is_finite() || !u_hi_f.is_finite() || u_hi_f < 0.0 || u_lo_f > max_idx_f {
                     continue;
                 }
                 let v0 = v_lo_f.max(0.0) as usize;
@@ -2282,14 +2719,14 @@ impl AdaptiveSvo {
                     for row in v0..=v1 {
                         let dv = coords[row] - v_rel;
                         let dpv2 = dv.mul_add(dv, dp2);
-                        if dpv2 >= h2 {
+                        if !dpv2.is_finite() || dpv2 >= h2 {
                             continue;
                         }
                         let row_off = row * res;
                         for (col, &u_coord) in coords.iter().enumerate().take(u1 + 1).skip(u0) {
                             let du = u_coord - u_rel;
                             let dist2 = du.mul_add(du, dpv2);
-                            if dist2 >= h2 {
+                            if !dist2.is_finite() || dist2 >= h2 {
                                 continue;
                             }
                             let w_s = sph_cubic_spline(dist2.sqrt() * inv_h);
@@ -2301,14 +2738,14 @@ impl AdaptiveSvo {
                     for row in v0..=v1 {
                         let dv = coords[row] - v_rel;
                         let dpv2 = dv.mul_add(dv, dp2);
-                        if dpv2 >= h2 {
+                        if !dpv2.is_finite() || dpv2 >= h2 {
                             continue;
                         }
                         let row_off = row * res;
                         for (col, &u_coord) in coords.iter().enumerate().take(u1 + 1).skip(u0) {
                             let du = u_coord - u_rel;
                             let dist2 = du.mul_add(du, dpv2);
-                            if dist2 >= h2 {
+                            if !dist2.is_finite() || dist2 >= h2 {
                                 continue;
                             }
                             let w_s = sph_cubic_spline(dist2.sqrt() * inv_h);
@@ -2412,7 +2849,7 @@ impl AdaptiveSvo {
             min_val = -6.0;
             max_val = 0.0;
         }
-        if (max_val - min_val).abs() < 1e-4 {
+        if !max_val.is_finite() || (max_val - min_val).abs() < 1e-4 {
             max_val = min_val + 1.0;
         }
         let empty_sentinel = min_val - 0.5;
@@ -2574,8 +3011,8 @@ pub fn run_svo_benchmark(snapshot: &GasSnapshot, config: SvoBenchmarkConfig) -> 
         refinement_mode: RefinementMode::SimulationDriven,
         max_depth,
         brick_size,
-        h_alpha: config.h_alpha.clamp(0.1, 4.0),
-        grad_threshold: config.grad_threshold.clamp(0.05, 3.0),
+        h_alpha: finite_or(config.h_alpha, 1.0).clamp(0.1, 4.0),
+        grad_threshold: finite_or(config.grad_threshold, 0.35).clamp(0.05, 3.0),
         ..Default::default()
     };
 
@@ -2613,9 +3050,9 @@ pub fn run_svo_benchmark(snapshot: &GasSnapshot, config: SvoBenchmarkConfig) -> 
     let brick_build_ms = (t_bricks.elapsed().as_secs_f64() * 1000.0).max(1e-3);
 
     let padded_dim = svo.config.padded_brick_size();
-    let voxels_per_brick = padded_dim * padded_dim * padded_dim;
+    let voxels_per_brick = padded_dim.saturating_mul(padded_dim).saturating_mul(padded_dim);
     let sampled_bricks = packed_bricks.len();
-    let total_voxels_built = sampled_bricks * voxels_per_brick;
+    let total_voxels_built = sampled_bricks.saturating_mul(voxels_per_brick);
     let brick_mcells_per_sec = finite_or(
         (total_voxels_built as f64) / ((brick_build_ms / 1000.0).max(1e-6) * 1.0e6),
         0.0,
@@ -2758,9 +3195,17 @@ fn build_node_recursive(
     global_mean_log_rho: f32,
     nodes: &mut Vec<SvoNode>,
 ) -> u32 {
-    let id = nodes.len() as u32;
+    let id = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+    let max_depth = cfg.max_depth.clamp(1, 6);
     let brick_size = cfg.normalized_brick_size();
-    let voxel_size_kpc = (2.0 * half_size_kpc) / (brick_size as f64);
+    let geom_ok = half_size_kpc.is_finite()
+        && half_size_kpc > 0.0
+        && center_kpc.iter().all(|v| v.is_finite());
+    let voxel_size_kpc = if geom_ok {
+        (2.0 * half_size_kpc) / (brick_size as f64)
+    } else {
+        0.0
+    };
 
     let (
         min_val,
@@ -2815,22 +3260,26 @@ fn build_node_recursive(
                     above_threshold = true;
                 }
             }
-            if c.h_kpc < h_min {
+            if c.h_kpc.is_finite() && c.h_kpc > 0.0 && c.h_kpc < h_min {
                 h_min = c.h_kpc;
             }
-            if c.log_rho < min_rho {
-                min_rho = c.log_rho;
+            if c.log_rho.is_finite() {
+                if c.log_rho < min_rho {
+                    min_rho = c.log_rho;
+                }
+                if c.log_rho > max_rho {
+                    max_rho = c.log_rho;
+                }
             }
-            if c.log_rho > max_rho {
-                max_rho = c.log_rho;
+            if c.log_temp.is_finite() {
+                if c.log_temp < min_temp {
+                    min_temp = c.log_temp;
+                }
+                if c.log_temp > max_temp {
+                    max_temp = c.log_temp;
+                }
             }
-            if c.log_temp < min_temp {
-                min_temp = c.log_temp;
-            }
-            if c.log_temp > max_temp {
-                max_temp = c.log_temp;
-            }
-            if c.mach_proxy > max_mach {
+            if c.mach_proxy.is_finite() && c.mach_proxy > max_mach {
                 max_mach = c.mach_proxy;
             }
             above_threshold
@@ -2902,7 +3351,8 @@ fn build_node_recursive(
             max_val = empty_threshold;
         }
         let mean_val = if finite_count > 0 {
-            (sum_val / finite_count as f64) as f32
+            let m = (sum_val / finite_count as f64) as f32;
+            if m.is_finite() { m } else { min_val }
         } else {
             min_val
         };
@@ -2919,15 +3369,21 @@ fn build_node_recursive(
         };
         let shock_term = ((max_mach - 2.0).max(0.0) * 0.12).min(1.5);
         // Gradient contrast score combining density contrast, thermal phase transition, and shocks
-        let gradient_score = if contained.len() >= 2 || (!empty && touching_count >= 2) {
+        let gradient_score_raw = if contained.len() >= 2 || (!empty && touching_count >= 2) {
             delta_rho + 0.65 * delta_temp + shock_term
+        } else {
+            0.0
+        };
+        let gradient_score = if gradient_score_raw.is_finite() {
+            gradient_score_raw
         } else {
             0.0
         };
 
         // Non-center-fixed local density excess above global mean log10(n_H) [dex]
         let density_excess_dex = if !empty && max_rho.is_finite() && !contained.is_empty() {
-            (max_rho - global_mean_log_rho).max(0.0)
+            let ex = (max_rho - global_mean_log_rho).max(0.0);
+            if ex.is_finite() { ex } else { 0.0 }
         } else {
             0.0
         };
@@ -2943,14 +3399,20 @@ fn build_node_recursive(
 
         let h_min_f32 = if h_min.is_finite() {
             h_min as f32
+        } else if geom_ok {
+            let fallback_h = (2.0 * half_size_kpc) as f32;
+            if fallback_h.is_finite() { fallback_h } else { 0.0 }
         } else {
-            (2.0 * half_size_kpc) as f32
+            0.0
         };
 
+        let child_half = half_size_kpc * 0.5;
+        let can_subdivide = geom_ok && child_half.is_finite() && child_half > 0.0;
+
         // Determine whether this node should subdivide
-        let (should_refine, refinement_reason) = if empty {
+        let (should_refine, refinement_reason) = if empty || !can_subdivide {
             (false, "empty".to_string())
-        } else if depth >= cfg.max_depth {
+        } else if depth >= max_depth {
             (false, "max_depth".to_string())
         } else {
             match cfg.refinement_mode {
@@ -2962,12 +3424,14 @@ fn build_node_recursive(
                         (false, "coarse".to_string())
                     } else {
                         // Purely local, non-center-fixed physical significance triggers
-                        let h_trigger = h_min < cfg.h_alpha * voxel_size_kpc;
-                        let grad_trigger = (gradient_score as f64) >= cfg.grad_threshold;
-                        let density_trigger =
-                            (density_excess_dex as f64) >= cfg.density_excess_threshold_dex;
-                        let filament_trigger =
-                            (filament_score as f64) >= cfg.filament_threshold;
+                        let h_trigger =
+                            cfg.h_alpha.is_finite() && h_min < cfg.h_alpha * voxel_size_kpc;
+                        let grad_trigger = cfg.grad_threshold.is_finite()
+                            && (gradient_score as f64) >= cfg.grad_threshold;
+                        let density_trigger = cfg.density_excess_threshold_dex.is_finite()
+                            && (density_excess_dex as f64) >= cfg.density_excess_threshold_dex;
+                        let filament_trigger = cfg.filament_threshold.is_finite()
+                            && (filament_score as f64) >= cfg.filament_threshold;
                         match (h_trigger, grad_trigger, density_trigger, filament_trigger) {
                             (true, true, _, _) => (true, "h+gradient".to_string()),
                             (true, false, _, _) => (true, "h_resolution".to_string()),
@@ -3009,7 +3473,7 @@ fn build_node_recursive(
             max_val,
             mean_val,
             empty,
-            contained.len() as u32,
+            u32::try_from(contained.len()).unwrap_or(u32::MAX),
             h_min_f32,
             gradient_score,
             density_excess_dex,
@@ -3183,22 +3647,33 @@ fn build_node_recursive(
 
         let mut child_ids = [None; 8];
         for (oct, sub_nodes) in subtrees.into_iter().enumerate() {
-            let base_offset = nodes.len() as u32;
+            let Some(base_offset) = u32::try_from(nodes.len()).ok() else {
+                continue;
+            };
+            let fits = u32::try_from(sub_nodes.len())
+                .ok()
+                .and_then(|n| base_offset.checked_add(n))
+                .is_some();
+            if !fits {
+                continue;
+            }
             child_ids[oct] = Some(base_offset);
             nodes.reserve(sub_nodes.len());
             for mut sn in sub_nodes {
-                sn.id += base_offset;
+                sn.id = sn.id.checked_add(base_offset).unwrap_or(sn.id);
                 sn.parent_id = match sn.parent_id {
                     None => Some(id),
-                    Some(p) => Some(p + base_offset),
+                    Some(p) => p.checked_add(base_offset),
                 };
-                for cid in sn.children.iter_mut().flatten() {
-                    *cid += base_offset;
+                for cid in &mut sn.children {
+                    *cid = cid.and_then(|c| c.checked_add(base_offset));
                 }
                 nodes.push(sn);
             }
         }
-        nodes[id as usize].children = child_ids;
+        if let Some(node_mut) = nodes.get_mut(id as usize) {
+            node_mut.children = child_ids;
+        }
         return id;
     }
 
@@ -3263,7 +3738,9 @@ fn build_node_recursive(
         child_ids[oct] = Some(cid);
     }
 
-    nodes[id as usize].children = child_ids;
+    if let Some(node_mut) = nodes.get_mut(id as usize) {
+        node_mut.children = child_ids;
+    }
     id
 }
 
@@ -3346,14 +3823,37 @@ fn detect_refinement_hotspots(
     selected
 }
 
+#[inline]
+fn snapshot_cell_count(snapshot: &GasSnapshot) -> usize {
+    snapshot
+        .x_kpc
+        .len()
+        .min(snapshot.y_kpc.len())
+        .min(snapshot.z_kpc.len())
+        .min(snapshot.vx_kms.len())
+        .min(snapshot.vy_kms.len())
+        .min(snapshot.vz_kms.len())
+        .min(snapshot.nh_cm3.len())
+        .min(snapshot.temp_k.len())
+        .min(snapshot.metallicity_zsun.len())
+        .min(snapshot.hsml_kpc.len())
+        .min(snapshot.mass_msun.len())
+        .min(u32::MAX as usize)
+}
+
 fn compute_domain_bounds(snapshot: &GasSnapshot) -> ([f64; 3], f64) {
     let mut center = snapshot.effective_center_kpc();
     if !center[0].is_finite() || !center[1].is_finite() || !center[2].is_finite() {
         center = [0.0, 0.0, 0.0];
     }
 
+    let n_xyz = snapshot
+        .x_kpc
+        .len()
+        .min(snapshot.y_kpc.len())
+        .min(snapshot.z_kpc.len());
     let mut max_abs = 0.0_f64;
-    for i in 0..snapshot.len() {
+    for i in 0..n_xyz {
         let dx = (snapshot.x_kpc[i] as f64 - center[0]).abs();
         let dy = (snapshot.y_kpc[i] as f64 - center[1]).abs();
         let dz = (snapshot.z_kpc[i] as f64 - center[2]).abs();
@@ -3363,21 +3863,36 @@ fn compute_domain_bounds(snapshot: &GasSnapshot) -> ([f64; 3], f64) {
         }
     }
 
-    let meta_half = if snapshot.meta.view_extent_kpc().is_finite() && snapshot.meta.view_extent_kpc() > 0.0 {
-        0.5 * snapshot.meta.view_extent_kpc()
+    let view_extent = snapshot.meta.view_extent_kpc();
+    let meta_half = if view_extent.is_finite() && view_extent > 0.0 {
+        0.5 * view_extent
     } else if snapshot.meta.rvir_kpc.is_finite() && snapshot.meta.rvir_kpc > 0.0 {
         snapshot.meta.rvir_kpc * 1.25
     } else {
         200.0
     };
 
-    let half_size = meta_half.max(max_abs * 1.05).max(1.0);
-    (center, half_size)
+    let padded_max = max_abs * 1.05;
+    let half_size = if padded_max.is_finite() {
+        meta_half.max(padded_max).max(1.0)
+    } else {
+        meta_half.max(1.0)
+    };
+    (
+        center,
+        if half_size.is_finite() && half_size >= 1.0 {
+            half_size
+        } else {
+            200.0
+        },
+    )
 }
 
 #[inline]
 fn point_in_aabb(p: [f64; 3], center: [f64; 3], half: f64) -> bool {
-    (p[0] - center[0]).abs() <= half + 1e-9
+    half.is_finite()
+        && half >= 0.0
+        && (p[0] - center[0]).abs() <= half + 1e-9
         && (p[1] - center[1]).abs() <= half + 1e-9
         && (p[2] - center[2]).abs() <= half + 1e-9
 }
@@ -3385,10 +3900,22 @@ fn point_in_aabb(p: [f64; 3], center: [f64; 3], half: f64) -> bool {
 /// Shortest Euclidean distance from `point` to the cubic AABB `(center, half_size)` (`0.0` if inside).
 #[inline]
 fn aabb_point_distance(center: [f64; 3], half: f64, point: [f64; 3]) -> f64 {
+    if !point.iter().all(|v| v.is_finite())
+        || !center.iter().all(|v| v.is_finite())
+        || !half.is_finite()
+        || half < 0.0
+    {
+        return f64::INFINITY;
+    }
     let dx = ((point[0] - center[0]).abs() - half).max(0.0);
     let dy = ((point[1] - center[1]).abs() - half).max(0.0);
     let dz = ((point[2] - center[2]).abs() - half).max(0.0);
-    (dx * dx + dy * dy + dz * dz).sqrt()
+    let d = (dx * dx + dy * dy + dz * dz).sqrt();
+    if d.is_finite() {
+        d
+    } else {
+        dx.hypot(dy).hypot(dz)
+    }
 }
 
 /// Translation- and rotation-invariant 1D filamentarity index in `[0, 1]` derived from
@@ -3401,14 +3928,24 @@ fn compute_filament_anisotropy(
     contained: &[u32],
     global_mean_log_rho: f32,
 ) -> f32 {
+    if !global_mean_log_rho.is_finite() {
+        return 0.0;
+    }
     let rho_cut = global_mean_log_rho + 0.1;
     let mut n = 0usize;
     let mut mx = 0.0_f64;
     let mut my = 0.0_f64;
     let mut mz = 0.0_f64;
     for &cid in contained {
-        let c = &cells[cid as usize];
-        if c.log_rho > rho_cut {
+        let Some(c) = cells.get(cid as usize) else {
+            continue;
+        };
+        if c.log_rho.is_finite()
+            && c.log_rho > rho_cut
+            && c.x.is_finite()
+            && c.y.is_finite()
+            && c.z.is_finite()
+        {
             mx += c.x;
             my += c.y;
             mz += c.z;
@@ -3422,6 +3959,9 @@ fn compute_filament_anisotropy(
     mx *= inv_n;
     my *= inv_n;
     mz *= inv_n;
+    if !mx.is_finite() || !my.is_finite() || !mz.is_finite() {
+        return 0.0;
+    }
 
     let mut sxx = 0.0_f64;
     let mut syy = 0.0_f64;
@@ -3430,8 +3970,15 @@ fn compute_filament_anisotropy(
     let mut sxz = 0.0_f64;
     let mut syz = 0.0_f64;
     for &cid in contained {
-        let c = &cells[cid as usize];
-        if c.log_rho <= rho_cut {
+        let Some(c) = cells.get(cid as usize) else {
+            continue;
+        };
+        if !c.log_rho.is_finite()
+            || c.log_rho <= rho_cut
+            || !c.x.is_finite()
+            || !c.y.is_finite()
+            || !c.z.is_finite()
+        {
             continue;
         }
         let dx = c.x - mx;
@@ -3451,7 +3998,14 @@ fn compute_filament_anisotropy(
     // tr(C^2) = sxx^2 + syy^2 + szz^2 + 2*(sxy^2 + sxz^2 + syz^2)
     let tr_c2 =
         sxx * sxx + syy * syy + szz * szz + 2.0 * (sxy * sxy + sxz * sxz + syz * syz);
-    let ratio = tr_c2 / (trace * trace);
+    let trace_sq = trace * trace;
+    if !tr_c2.is_finite() || !trace_sq.is_finite() || trace_sq <= 0.0 {
+        return 0.0;
+    }
+    let ratio = tr_c2 / trace_sq;
+    if !ratio.is_finite() {
+        return 0.0;
+    }
     let filamentarity = ((3.0 * ratio - 1.0) * 0.5).clamp(0.0, 1.0);
     if filamentarity.is_finite() {
         filamentarity as f32
@@ -3487,15 +4041,27 @@ fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
             return vol_kpc3;
         }
     }
-    let r = (hsml_kpc as f64 * 0.5).max(1e-4);
-    (4.0 / 3.0) * std::f64::consts::PI * r * r * r
+    let h = if hsml_kpc.is_finite() {
+        hsml_kpc as f64
+    } else {
+        0.0
+    };
+    let r = (h * 0.5).max(1e-4);
+    let v = (4.0 / 3.0) * std::f64::consts::PI * r * r * r;
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        1.0
+    }
 }
 
 #[inline]
 fn sph_cubic_spline(q: f64) -> f64 {
-    if q >= 1.0 {
-        0.0
-    } else if q <= 0.5 {
+    if !q.is_finite() || q >= 1.0 {
+        return 0.0;
+    }
+    let q = q.max(0.0);
+    if q <= 0.5 {
         1.0 - 6.0 * q * q + 6.0 * q * q * q
     } else {
         let one_m_q = 1.0 - q;
@@ -5207,5 +5773,260 @@ mod tests {
         };
         let res = svo.raymarch_svo(ray, 1e-21, 4);
         assert!(res.optical_depth > 0.0);
+    }
+
+    #[test]
+    fn r8_svo_empty_truncated_and_extreme_depth_configs() {
+        let mut empty_snap = GasSnapshot::generate_synthetic_cgm(0, 1);
+        empty_snap.x_kpc.clear();
+        empty_snap.y_kpc.clear();
+        empty_snap.z_kpc.clear();
+        empty_snap.vx_kms.clear();
+        empty_snap.vy_kms.clear();
+        empty_snap.vz_kms.clear();
+        empty_snap.nh_cm3.clear();
+        empty_snap.temp_k.clear();
+        empty_snap.metallicity_zsun.clear();
+        empty_snap.hsml_kpc.clear();
+        empty_snap.mass_msun.clear();
+        empty_snap.x_hi.clear();
+        empty_snap.meta.num_cells = 0;
+
+        let mut svo = AdaptiveSvo::build(
+            &empty_snap,
+            AdaptiveSvoConfig {
+                field: VolumeField::NH,
+                max_depth: 0,
+                brick_size: 0,
+                vram_budget_mb: f64::NAN,
+                sightline_boost: f64::INFINITY,
+                redshift: Some(f64::NAN),
+                ..Default::default()
+            },
+        );
+        assert_eq!(svo.config.max_depth, 1);
+        assert_eq!(svo.config.normalized_brick_size(), 8);
+        assert_eq!(svo.nodes.len(), 1);
+        assert!(svo.nodes[0].empty);
+        assert!(svo.nodes[0].is_leaf);
+        assert!(svo.hotspots.is_empty());
+        assert!(svo.wireframe_bricks_3d(16).is_empty());
+
+        let brick = svo.pack_ghost_apron_brick(0).expect("empty root brick");
+        assert_eq!(brick.non_empty_voxels, 0);
+        assert!(brick.quantized_u8.iter().all(|&v| v == 0));
+        assert!(svo.pack_ghost_apron_brick(999_999).is_none());
+        assert!(svo.evaluate_continuous_point([0.0; 3], &[999_999]).is_nan());
+        assert_eq!(svo.evaluate_continuous_linear([0.0; 3], &[999_999]), 0.0);
+
+        let cam = CameraFrustum::default();
+        let stream_plan = svo.plan_streaming_bricks(&cam, None, f64::NAN, f64::INFINITY);
+        assert!(stream_plan.selected.is_empty());
+        assert!(stream_plan.resident_vram_bytes <= stream_plan.vram_budget_bytes);
+
+        let zoom_plan = svo.plan_igm_to_galaxy_zoom(&IgmZoomRequest::new([0.0; 3], 100.0));
+        assert!(zoom_plan.selected.is_empty());
+        assert!(zoom_plan.resident_vram_bytes <= zoom_plan.vram_budget_bytes);
+
+        let ray = SightlineRay {
+            origin_kpc: [0.0, 0.0, -500.0],
+            direction: [0.0, 0.0, 1.0],
+        };
+        for kappa in [0.0, 1e-21, f64::INFINITY, f64::NAN] {
+            let r_svo = svo.raymarch_svo(ray, kappa, 2);
+            assert_eq!(r_svo.column_density_cm2, 0.0);
+            assert!(r_svo.optical_depth.is_finite() && r_svo.optical_depth == 0.0);
+            assert_eq!(r_svo.transmittance, 1.0);
+            assert_eq!(r_svo.opacity, 0.0);
+
+            let r_dense = svo.raymarch_dense_baseline(ray, kappa, 10.0);
+            assert_eq!(r_dense.column_density_cm2, 0.0);
+            assert!(r_dense.optical_depth.is_finite() && r_dense.optical_depth == 0.0);
+            assert_eq!(r_dense.transmittance, 1.0);
+        }
+
+        let slice = svo.render_midplane_slice("z", 32);
+        assert!(slice.values.iter().all(|v| v.is_finite()));
+
+        let report = run_svo_benchmark(
+            &empty_snap,
+            SvoBenchmarkConfig {
+                max_depth: 255,
+                brick_size: usize::MAX,
+                brick_count: usize::MAX,
+                ray_count: usize::MAX,
+                h_alpha: f64::NAN,
+                grad_threshold: f64::NAN,
+                ..Default::default()
+            },
+        );
+        assert!(report.octree_build_ms.is_finite());
+        assert!(report.memory_compression_ratio.is_finite());
+        assert!(report.column_density_rel_diff.is_finite());
+
+        // Extreme max_depth / brick_size clamp cleanly without overflow.
+        let clamped_svo = AdaptiveSvo::build(
+            &empty_snap,
+            AdaptiveSvoConfig {
+                max_depth: 255,
+                brick_size: usize::MAX,
+                ..Default::default()
+            },
+        );
+        assert_eq!(clamped_svo.config.max_depth, 6);
+        assert_eq!(clamped_svo.config.normalized_brick_size(), 16);
+        assert_eq!(clamped_svo.config.bytes_per_brick(), 18 * 18 * 18 * 4);
+
+        // Truncated parallel arrays in snapshot must not panic.
+        let mut trunc_snap = GasSnapshot::generate_synthetic_cgm(4, 7);
+        trunc_snap.y_kpc.truncate(2);
+        trunc_snap.z_kpc.truncate(1);
+        trunc_snap.hsml_kpc.clear();
+        let trunc_svo = AdaptiveSvo::build(&trunc_snap, AdaptiveSvoConfig::default());
+        assert!(trunc_svo.total_nodes >= 1);
+
+        // Simulated empty node table must not panic on query/raymarch/pack methods.
+        svo.nodes.clear();
+        assert!(svo.find_leaf_at([0.0; 3]).is_none());
+        assert!(svo.pack_ghost_apron_brick(0).is_none());
+        assert_eq!(svo.raymarch_svo(ray, 1e-21, 1).voxel_samples, 0);
+        assert_eq!(svo.raymarch_dense_baseline(ray, 1e-21, 1.0).voxel_samples, 0);
+    }
+
+    #[test]
+    fn r8_svo_nan_inf_coords_fields_and_camera_guards() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(8, 11);
+        snap.meta.box_size_kpc = f64::NAN;
+        snap.meta.rvir_kpc = f64::INFINITY;
+        snap.meta.center_kpc = [f64::NAN, f64::INFINITY, 0.0];
+        // Cell 0 is valid; cells 1..6 carry NaN/Inf positions and thermodynamic fields.
+        snap.x_kpc[0] = 0.0;
+        snap.y_kpc[0] = 0.0;
+        snap.z_kpc[0] = 0.0;
+        snap.nh_cm3[0] = 1e-2;
+        snap.temp_k[0] = 1e4;
+        snap.mass_msun[0] = 1e5;
+        snap.hsml_kpc[0] = 80.0;
+        snap.x_kpc[1] = f32::NAN;
+        snap.y_kpc[2] = f32::INFINITY;
+        snap.z_kpc[3] = f32::NEG_INFINITY;
+        snap.nh_cm3[4] = f32::INFINITY;
+        snap.temp_k[5] = f32::NAN;
+        snap.mass_msun[6] = f32::INFINITY;
+        snap.hsml_kpc[6] = f32::INFINITY;
+        snap.vx_kms[7] = f32::INFINITY;
+        snap.vy_kms[7] = f32::NAN;
+
+        let svo = AdaptiveSvo::build(
+            &snap,
+            AdaptiveSvoConfig {
+                max_depth: 3,
+                brick_size: 8,
+                ..Default::default()
+            },
+        );
+        assert!(svo.domain_center_kpc.iter().all(|v| v.is_finite()));
+        assert!(svo.domain_half_size_kpc.is_finite() && svo.domain_half_size_kpc >= 1.0);
+        for n in &svo.nodes {
+            assert!(n.min_val.is_finite());
+            assert!(n.max_val.is_finite());
+            assert!(n.mean_val.is_finite());
+            assert!(n.h_min_kpc.is_finite());
+            assert!(n.gradient_score.is_finite());
+            assert!(n.density_excess_dex.is_finite());
+            assert!(n.filament_score.is_finite());
+        }
+
+        let root_brick = svo.pack_ghost_apron_brick(0).expect("root brick");
+        assert!(root_brick.non_empty_voxels > 0);
+        assert!(root_brick.sample_padded(root_brick.padded_dim, 0, 0).is_nan());
+        assert!(root_brick.sample_padded(0, usize::MAX, 0).is_nan());
+        let malformed_brick = GhostApronBrick {
+            padded_dim: usize::MAX,
+            values: vec![1.0],
+            ..root_brick
+        };
+        assert!(malformed_brick.sample_padded(1, 1, 1).is_nan());
+
+        let slice = svo.render_midplane_slice("y", 32);
+        assert!(slice.values.iter().all(|v| v.is_finite()));
+
+        // CameraFrustum malformed inputs
+        let bad_cam = CameraFrustum {
+            position_kpc: [f64::NAN, 0.0, 500.0],
+            forward: [f64::NAN, 0.0, -1.0],
+            up: [0.0, f64::INFINITY, 0.0],
+            fov_y_deg: f64::NAN,
+            aspect: f64::INFINITY,
+            near_kpc: f64::NAN,
+            far_kpc: f64::NEG_INFINITY,
+        };
+        assert!(!bad_cam.intersects_aabb([0.0; 3], 50.0));
+        assert_eq!(bad_cam.projected_screen_area([0.0; 3], 50.0), 0.0);
+        assert_eq!(bad_cam.distance_to([0.0; 3]), f64::INFINITY);
+
+        let odd_fov_cam = CameraFrustum {
+            fov_y_deg: f64::NAN,
+            aspect: f64::NAN,
+            near_kpc: f64::INFINITY,
+            far_kpc: f64::NAN,
+            ..Default::default()
+        };
+        assert!(!odd_fov_cam.intersects_aabb([0.0; 3], f64::NAN));
+        assert!(!odd_fov_cam.intersects_aabb([0.0; 3], -1.0));
+        assert!(!odd_fov_cam.intersects_aabb([0.0; 3], f64::INFINITY));
+        assert!(odd_fov_cam.projected_screen_area([0.0; 3], 50.0).is_finite());
+
+        let stream_plan =
+            svo.plan_streaming_bricks(&CameraFrustum::default(), None, f64::NEG_INFINITY, f64::INFINITY);
+        assert!(stream_plan.resident_vram_bytes <= stream_plan.vram_budget_bytes);
+        assert!(stream_plan.selected.iter().all(|s| s.priority_score.is_finite()));
+
+        let mut bad_zoom = IgmZoomRequest::new([f64::NAN, f64::INFINITY, 0.0], f64::INFINITY);
+        bad_zoom.vram_budget_mb = Some(f64::NAN);
+        bad_zoom.sightline_boost = f64::INFINITY;
+        let zoom_plan = svo.plan_igm_to_galaxy_zoom(&bad_zoom);
+        assert!(zoom_plan.target_kpc.iter().all(|v| v.is_finite()));
+        assert!(zoom_plan.resident_vram_bytes <= zoom_plan.vram_budget_bytes);
+        assert!(zoom_plan.selected.iter().all(|s| s.priority_score.is_finite()));
+    }
+
+    #[test]
+    fn r8_svo_brick_pool_checked_arithmetic_and_nan_priority() {
+        let nan_pool = BrickPool::new(f64::NAN);
+        let neg_pool = BrickPool::new(-10.0);
+        assert_eq!(nan_pool.budget_bytes(), neg_pool.budget_bytes());
+        assert!(nan_pool.budget_bytes() > 0);
+
+        // Overflow guard when resident_bytes + vram_bytes would exceed usize::MAX.
+        let mut inf_pool = BrickPool::new(f64::INFINITY);
+        assert!(inf_pool.touch_or_insert(1, 10.0, usize::MAX - 4));
+        assert!(!inf_pool.touch_or_insert(2, 5.0, 16));
+        assert_eq!(inf_pool.evictions(), 0);
+        assert!(inf_pool.touch_or_insert(3, 20.0, 16));
+        assert_eq!(inf_pool.evictions(), 1);
+        assert!(!inf_pool.contains(1));
+        assert!(inf_pool.contains(3));
+        assert_eq!(inf_pool.resident_bytes(), 16);
+
+        // NaN priority must be sanitized to 0.0 rather than pinned above finite priorities.
+        let mut pool = BrickPool::with_budget_bytes(200);
+        assert!(pool.touch_or_insert(1, f64::NAN, 100));
+        assert!(pool.touch_or_insert(2, 10.0, 100));
+        assert!(pool.touch_or_insert(3, 5.0, 100));
+        assert!(!pool.contains(1));
+        assert!(pool.contains(2));
+        assert!(pool.contains(3));
+
+        // Scalar helper guards.
+        assert_eq!(sph_cubic_spline(f64::NAN), 0.0);
+        assert_eq!(sph_cubic_spline(f64::INFINITY), 0.0);
+        assert_eq!(sph_cubic_spline(-0.2), 1.0);
+        let vol = cell_volume_kpc3(f32::NAN, f32::NAN, f32::INFINITY);
+        assert!(vol.is_finite() && vol > 0.0);
+        assert!(!point_in_aabb([0.0; 3], [0.0; 3], f64::INFINITY));
+        assert!(!point_in_aabb([0.0; 3], [0.0; 3], -1.0));
+        assert_eq!(aabb_point_distance([0.0; 3], 10.0, [f64::NAN, 0.0, 0.0]), f64::INFINITY);
+        assert_eq!(compute_filament_anisotropy(&[], &[999_999], f32::NAN), 0.0);
     }
 }
