@@ -254,3 +254,169 @@ describe('lineListOverlay collision-avoided label placement', () => {
     assert.equal(ePlaced.visible, false);
   });
 });
+
+describe('lineListOverlay R8 hardening (invalid redshifts, wavelengths, windows, prototypes)', () => {
+  it('keeps catalog IDs unique and all rest wavelengths finite and positive', () => {
+    for (const preset of LINE_LIST_PRESETS) {
+      const seen = new Set<string>();
+      assert.ok(preset.lines.length > 0);
+      for (const line of preset.lines) {
+        assert.ok(!seen.has(line.id), `duplicate line id ${line.id} in ${preset.id}`);
+        seen.add(line.id);
+        assert.ok(Number.isFinite(line.lambda0A) && line.lambda0A > 0, `invalid lambda0A for ${line.id}`);
+      }
+    }
+  });
+
+  it('guards getLineListPreset against prototype-pollution and missing keys', () => {
+    for (const key of ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty', '', null, undefined, 42]) {
+      const preset = getLineListPreset(key as unknown as Parameters<typeof getLineListPreset>[0]);
+      assert.equal(preset.id, 'cgm-uv');
+    }
+  });
+
+  it('handles invalid/negative redshifts (1 + z <= 0) and non-finite inputs safely', () => {
+    for (const badZ of [-1, -1.5, -100, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.equal(resolveLineOverlayAnchorRedshift('host', badZ, 0.2), 0);
+      assert.equal(resolveLineOverlayAnchorRedshift('custom', 0.2, badZ), 0);
+      assert.equal(resolveLineOverlayAnchorRedshift('mw', badZ, badZ), 0);
+      assert.equal(effectiveLineRedshift(badZ, 0), 0);
+      assert.equal(observedLineWavelengthA(1215.6701, badZ, 0), 0);
+      assert.ok(Number.isNaN(projectLineVelocityKms(1215.6701, badZ, 1215.6701, 0.2, 0)));
+      assert.ok(Number.isNaN(projectLineVelocityKms(1215.6701, 0.2, 1215.6701, badZ, 0)));
+      assert.ok(Number.isNaN(velocityOffsetFromRedshiftKms(badZ, 0.2)));
+      assert.ok(Number.isNaN(velocityOffsetFromRedshiftKms(0.2, badZ)));
+    }
+
+    // Valid physical blueshifts (-0.99 <= z < 0) remain intact
+    assert.equal(resolveLineOverlayAnchorRedshift('host', -0.001, 0), -0.001);
+    assert.ok(Math.abs(observedLineWavelengthA(1000, -0.5, 0) - 500) < 1e-12);
+    assert.equal(projectLineVelocityKms(1215.6701, -0.5, 1215.6701, -0.5, 0), 0);
+
+    // Extreme finite redshift ratio does not overflow r^2 to NaN
+    const vHigh = velocityOffsetFromRedshiftKms(1e200, 0);
+    assert.ok(Number.isFinite(vHigh) && Math.abs(vHigh - C_KMS) < 1e-6);
+    const vLow = velocityOffsetFromRedshiftKms(0, 1e200);
+    assert.ok(Number.isFinite(vLow) && Math.abs(vLow + C_KMS) < 1e-6);
+    assert.equal(observedLineWavelengthA(1e308, 10, 0), 0);
+    assert.equal(snapBackAccumulateRedshift(1e308, 3000), 15.0);
+    assert.equal(snapBackAccumulateRedshift(0.2, Number.NaN), 0.2);
+  });
+
+  it('rejects NaN/Inf/non-positive rest wavelengths and non-finite velocity windows, while normalizing inverted windows', () => {
+    for (const badLam of [0, -1215.67, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      assert.equal(observedLineWavelengthA(badLam, 0.2, 0), 0);
+      assert.ok(Number.isNaN(projectLineVelocityKms(badLam, 0.2, 1215.6701, 0.2, 0)));
+      assert.ok(Number.isNaN(projectLineVelocityKms(1215.6701, 0.2, badLam, 0.2, 0)));
+      assert.deepEqual(
+        projectPresetLinesInWindow('cgm-uv', {
+          activeIonLambda0A: badLam,
+          zSys: 0.2,
+          zList: 0.2,
+          vMin: -500,
+          vMax: 500,
+        }),
+        [],
+      );
+    }
+
+    // Non-finite velocity windows must return [] rather than leaking all catalog entries
+    for (const [vMin, vMax] of [
+      [Number.NaN, 500],
+      [-500, Number.NaN],
+      [Number.NEGATIVE_INFINITY, 500],
+      [-500, Number.POSITIVE_INFINITY],
+    ]) {
+      assert.deepEqual(
+        projectPresetLinesInWindow('cgm-uv', {
+          activeIonLambda0A: 1031.9261,
+          zSys: 0.2,
+          zList: 0.2,
+          vMin,
+          vMax,
+        }),
+        [],
+      );
+    }
+
+    // Invalid redshifts produce [] in projectPresetLinesInWindow
+    assert.deepEqual(
+      projectPresetLinesInWindow('cgm-uv', {
+        activeIonLambda0A: 1031.9261,
+        zSys: -1.5,
+        zList: 0.2,
+        vMin: -2000,
+        vMax: 2000,
+      }),
+      [],
+    );
+    assert.deepEqual(
+      projectPresetLinesInWindow('cgm-uv', {
+        activeIonLambda0A: 1031.9261,
+        zSys: 0.2,
+        zList: -1,
+        vMin: -2000,
+        vMax: 2000,
+      }),
+      [],
+    );
+
+    // Inverted finite window [2000, -2000] normalizes identically to [-2000, 2000]
+    const normal = projectPresetLinesInWindow('cgm-uv', {
+      activeIonLambda0A: 1031.9261,
+      zSys: 0.2,
+      zList: 0.2,
+      vMin: -2000,
+      vMax: 2000,
+    });
+    const inverted = projectPresetLinesInWindow('cgm-uv', {
+      activeIonLambda0A: 1031.9261,
+      zSys: 0.2,
+      zList: 0.2,
+      vMin: 2000,
+      vMax: -2000,
+    });
+    assert.ok(normal.length >= 3);
+    assert.deepEqual(inverted, normal);
+  });
+
+  it('handles empty lists and non-finite geometry/options in layoutLineTickLabels and formatters', () => {
+    assert.deepEqual(layoutLineTickLabels([], 0, 500), []);
+    assert.deepEqual(
+      layoutLineTickLabels([{ id: 'a', label: 'A', tickX: 100, widthPx: 40, priority: 1 }], Number.NaN, 500),
+      [],
+    );
+    assert.deepEqual(
+      layoutLineTickLabels([{ id: 'a', label: 'A', tickX: 100, widthPx: 40, priority: 1 }], 0, Number.POSITIVE_INFINITY),
+      [],
+    );
+    assert.deepEqual(
+      layoutLineTickLabels([{ id: 'a', label: 'A', tickX: 100, widthPx: 40, priority: 1 }], 0, 4),
+      [],
+    );
+
+    const mixed = layoutLineTickLabels(
+      [
+        { id: 'nan-x', label: 'BadX', tickX: Number.NaN, widthPx: 40, priority: 1 },
+        { id: 'inf-w', label: 'BadW', tickX: 150, widthPx: Number.POSITIVE_INFINITY, priority: 2 },
+        { id: 'ok', label: 'OK', tickX: 300, widthPx: 50, priority: 1 },
+      ],
+      0,
+      500,
+      { maxRows: Number.NaN, minGapPx: -10, edgePadPx: Number.NaN },
+    );
+    assert.equal(mixed.length, 3);
+    assert.equal(mixed[0].visible, false);
+    assert.equal(mixed[1].visible, true);
+    assert.ok(Number.isFinite(mixed[1].labelX));
+    assert.equal(mixed[2].visible, true);
+    assert.ok(Number.isFinite(mixed[2].labelX));
+
+    assert.equal(formatDeltaVelocityKms(Number.NaN), '0 km/s');
+    assert.equal(formatDeltaVelocityKms(Number.POSITIVE_INFINITY), '0 km/s');
+    assert.equal(formatDeltaVelocityKms(-0), '0 km/s');
+    assert.equal(formatRedshiftReadout(Number.NaN), 'z = 0.0000');
+    assert.equal(formatRedshiftReadout(Number.NEGATIVE_INFINITY), 'z = 0.0000');
+    assert.equal(formatRedshiftReadout(-0), 'z = 0.0000');
+  });
+});

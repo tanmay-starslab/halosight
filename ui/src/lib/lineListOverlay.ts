@@ -188,12 +188,25 @@ export const LINE_LIST_PRESETS_BY_ID: Readonly<Record<LineListPresetId, LineList
   'xray-xrism': LINE_LIST_PRESETS[3],
 };
 
+const LINE_LIST_PRESETS_MAP = new Map<string, LineListPreset>(
+  LINE_LIST_PRESETS.map((preset) => [preset.id, preset]),
+);
+
 export function getLineListPreset(id: LineListPresetId): LineListPreset {
-  return LINE_LIST_PRESETS_BY_ID[id] ?? LINE_LIST_PRESETS[0];
+  if (typeof id === 'string') {
+    const preset = LINE_LIST_PRESETS_MAP.get(id);
+    if (preset) return preset;
+  }
+  return LINE_LIST_PRESETS[0];
 }
 
 export function recommendedPresetForBand(band: 'UV' | 'EUV' | 'X-ray'): LineListPresetId {
   return band === 'X-ray' ? 'xray-xrism' : 'cgm-uv';
+}
+
+function normalizeRedshift(z: number): number {
+  if (!Number.isFinite(z) || 1 + z <= 0) return 0;
+  return Math.max(-0.99, z);
 }
 
 /**
@@ -209,9 +222,9 @@ export function resolveLineOverlayAnchorRedshift(
 ): number {
   if (anchor === 'mw') return 0;
   if (anchor === 'custom') {
-    return Number.isFinite(customAnchorZ) ? Math.max(-0.99, customAnchorZ) : 0;
+    return normalizeRedshift(customAnchorZ);
   }
-  return Number.isFinite(hostZ) ? Math.max(-0.99, hostZ) : 0;
+  return normalizeRedshift(hostZ);
 }
 
 /**
@@ -230,9 +243,11 @@ export function relativisticDopplerFactor(dvKms: number): number {
  *   1 + z_eff = (1 + z_list) * sqrt((1 + beta) / (1 - beta))
  */
 export function effectiveLineRedshift(zList: number, dvKms = 0): number {
-  const z = Number.isFinite(zList) ? Math.max(-0.99, zList) : 0;
+  const z = normalizeRedshift(zList);
   const doppler = relativisticDopplerFactor(dvKms);
-  return (1 + z) * doppler - 1;
+  if (doppler === 1.0) return z;
+  const next = (1 + z) * doppler - 1;
+  return Number.isFinite(next) ? next : Number.MAX_VALUE;
 }
 
 /**
@@ -245,8 +260,11 @@ export function observedLineWavelengthA(
   zList: number,
   dvKms = 0,
 ): number {
-  if (!Number.isFinite(lambda0A) || lambda0A <= 0) return 0;
-  return lambda0A * (1 + effectiveLineRedshift(zList, dvKms));
+  if (!Number.isFinite(lambda0A) || lambda0A <= 0 || !Number.isFinite(zList) || 1 + zList <= 0) {
+    return 0;
+  }
+  const lamObs = lambda0A * (1 + effectiveLineRedshift(zList, dvKms));
+  return Number.isFinite(lamObs) && lamObs > 0 ? lamObs : 0;
 }
 
 /**
@@ -265,14 +283,22 @@ export function projectLineVelocityKms(
     !Number.isFinite(lambda0A) ||
     lambda0A <= 0 ||
     !Number.isFinite(activeIonLambda0A) ||
-    activeIonLambda0A <= 0
+    activeIonLambda0A <= 0 ||
+    !Number.isFinite(zList) ||
+    1 + zList <= 0 ||
+    !Number.isFinite(zSys) ||
+    1 + zSys <= 0
   ) {
     return Number.NaN;
   }
-  const zHost = Number.isFinite(zSys) ? Math.max(-0.99, zSys) : 0;
+  const zHost = normalizeRedshift(zSys);
   const lamObs = observedLineWavelengthA(lambda0A, zList, dvKms);
   const lamRef = activeIonLambda0A * (1 + zHost);
-  return C_KMS * ((lamObs - lamRef) / lamRef);
+  if (!Number.isFinite(lamObs) || lamObs <= 0 || !Number.isFinite(lamRef) || lamRef <= 0) {
+    return Number.NaN;
+  }
+  const vRel = C_KMS * ((lamObs - lamRef) / lamRef);
+  return Number.isFinite(vRel) ? vRel : Number.NaN;
 }
 
 /**
@@ -292,9 +318,25 @@ export function snapBackAccumulateRedshift(zList: number, scrubDvKms: number): n
  *   dv = c * beta
  */
 export function velocityOffsetFromRedshiftKms(zList: number, zAnchor: number): number {
-  const z1 = Number.isFinite(zList) ? Math.max(-0.99, zList) : 0;
-  const z0 = Number.isFinite(zAnchor) ? Math.max(-0.99, zAnchor) : 0;
+  if (
+    !Number.isFinite(zList) ||
+    1 + zList <= 0 ||
+    !Number.isFinite(zAnchor) ||
+    1 + zAnchor <= 0
+  ) {
+    return Number.NaN;
+  }
+  const z1 = normalizeRedshift(zList);
+  const z0 = normalizeRedshift(zAnchor);
   const r = (1 + z1) / (1 + z0);
+  if (!Number.isFinite(r) || r <= 0) {
+    return r === Number.POSITIVE_INFINITY ? C_KMS : Number.NaN;
+  }
+  if (r > 1) {
+    const inv = 1 / r;
+    const inv2 = inv * inv;
+    return C_KMS * ((1 - inv2) / (1 + inv2));
+  }
   const r2 = r * r;
   const beta = (r2 - 1) / (r2 + 1);
   return C_KMS * beta;
@@ -326,13 +368,20 @@ export function projectPresetLinesInWindow(
   presetId: LineListPresetId,
   params: LineProjectionParams,
 ): ProjectedLineTick[] {
+  if (!params || !Number.isFinite(params.vMin) || !Number.isFinite(params.vMax)) {
+    return [];
+  }
   const preset = getLineListPreset(presetId);
+  if (!Array.isArray(preset.lines) || preset.lines.length === 0) {
+    return [];
+  }
   const dvKms = params.dvKms ?? 0;
   const vLo = Math.min(params.vMin, params.vMax);
   const vHi = Math.max(params.vMin, params.vMax);
   const out: ProjectedLineTick[] = [];
 
   for (const entry of preset.lines) {
+    if (!entry || !Number.isFinite(entry.lambda0A) || entry.lambda0A <= 0) continue;
     const vRelKms = projectLineVelocityKms(
       entry.lambda0A,
       params.zList,
@@ -342,6 +391,7 @@ export function projectPresetLinesInWindow(
     );
     if (!Number.isFinite(vRelKms) || vRelKms < vLo || vRelKms > vHi) continue;
     const lambdaObsA = observedLineWavelengthA(entry.lambda0A, params.zList, dvKms);
+    if (!Number.isFinite(lambdaObsA) || lambdaObsA <= 0) continue;
     const isActiveIonMatch =
       Math.abs(entry.lambda0A - params.activeIonLambda0A) < 0.08 &&
       Math.abs(vRelKms) < 5.0;
@@ -396,26 +446,48 @@ export function layoutLineTickLabels<T extends LineTickLayoutInput>(
   plotW: number,
   opts: LineTickLayoutOptions = {},
 ): PositionedLineTick<T>[] {
-  const maxRows = Math.max(1, opts.maxRows ?? 2);
-  const minGapPx = Math.max(0, opts.minGapPx ?? 6);
-  const edgePadPx = Math.max(0, opts.edgePadPx ?? 4);
+  const maxRows = Number.isFinite(opts?.maxRows) ? Math.max(1, Math.floor(opts.maxRows!)) : 2;
+  const minGapPx = Number.isFinite(opts?.minGapPx) ? Math.max(0, opts.minGapPx!) : 6;
+  const edgePadPx = Number.isFinite(opts?.edgePadPx) ? Math.max(0, opts.edgePadPx!) : 4;
 
-  if (items.length === 0 || plotW <= 2 * edgePadPx) return [];
+  if (
+    !Array.isArray(items) ||
+    items.length === 0 ||
+    !Number.isFinite(plotX) ||
+    !Number.isFinite(plotW) ||
+    plotW <= 2 * edgePadPx
+  ) {
+    return [];
+  }
 
   const minLeft = plotX + edgePadPx;
   const maxRight = plotX + plotW - edgePadPx;
+  const placed: Array<PositionedLineTick<T>> = new Array(items.length);
 
-  // Order by priority ascending (1 before 2 before 3), then left-to-right by tickX.
-  const ordered = items
-    .map((item, origIdx) => ({ item, origIdx }))
-    .sort((a, b) => a.item.priority - b.item.priority || a.item.tickX - b.item.tickX);
+  // Order finite items by priority ascending (1 before 2 before 3), then left-to-right by tickX.
+  const ordered: Array<{ item: T; origIdx: number; priority: number }> = [];
+  for (let origIdx = 0; origIdx < items.length; origIdx++) {
+    const item = items[origIdx];
+    if (!item || !Number.isFinite(item.tickX)) {
+      placed[origIdx] = {
+        item,
+        labelX: minLeft,
+        row: 0,
+        visible: false,
+      };
+      continue;
+    }
+    const priority = Number.isFinite(item.priority) ? item.priority : 3;
+    ordered.push({ item, origIdx, priority });
+  }
+  ordered.sort((a, b) => a.priority - b.priority || a.item.tickX - b.item.tickX);
 
   // Occupied intervals [left, right] per row.
   const rowSpans: Array<Array<[number, number]>> = Array.from({ length: maxRows }, () => []);
-  const placed: Array<PositionedLineTick<T>> = new Array(items.length);
 
   for (const { item, origIdx } of ordered) {
-    const w = Math.max(12, Math.min(plotW - 2 * edgePadPx, item.widthPx));
+    const rawW = Number.isFinite(item.widthPx) ? item.widthPx : 12;
+    const w = Math.max(12, Math.min(plotW - 2 * edgePadPx, rawW));
     const half = w * 0.5;
     const clampedCenter = Math.max(minLeft + half, Math.min(maxRight - half, item.tickX));
     const left = clampedCenter - half;
