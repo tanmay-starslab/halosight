@@ -384,19 +384,36 @@ export function sanitizeApiErrorText(
 async function readBoundedResponseText(
   res: Response,
   maxBytes = MAX_ERROR_BODY_BYTES,
+  signal?: AbortSignal,
 ): Promise<{ text: string; truncated: boolean; readFailed: boolean }> {
   if (!res || res.bodyUsed) {
     return { text: '', truncated: false, readFailed: false };
   }
   const body = res.body;
+  if (signal?.aborted) {
+    if (body && !body.locked && typeof body.cancel === 'function') {
+      await body.cancel(signal.reason).catch(() => undefined);
+    }
+    return { text: '', truncated: false, readFailed: true };
+  }
   if (body && typeof body.getReader === 'function') {
     const reader = body.getReader();
+    const onAbort = () => {
+      void reader.cancel(signal?.reason).catch(() => undefined);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
     const chunks: Uint8Array[] = [];
     let total = 0;
     let truncated = false;
     try {
       while (true) {
+        if (signal?.aborted) {
+          return { text: '', truncated: false, readFailed: true };
+        }
         const { value, done } = await reader.read();
+        if (signal?.aborted) {
+          return { text: '', truncated: false, readFailed: true };
+        }
         if (done) break;
         if (!value || value.byteLength === 0) continue;
         const remaining = maxBytes - total;
@@ -418,6 +435,7 @@ async function readBoundedResponseText(
     } catch {
       return { text: '', truncated: false, readFailed: true };
     } finally {
+      signal?.removeEventListener('abort', onAbort);
       try {
         reader.releaseLock();
       } catch {
@@ -481,6 +499,8 @@ export interface ReadApiErrorOptions {
   fallback?: string;
   /** When true, only accept JSON error fields and ignore plain-text/HTML bodies. */
   jsonOnly?: boolean;
+  /** Optional abort signal to cancel reading a stalled error body. */
+  signal?: AbortSignal;
 }
 
 /**
@@ -508,7 +528,11 @@ export async function readApiErrorMessage(
     options.includeStatusPrefix && !msg.startsWith(baseStatus) ? `${baseStatus}: ${msg}` : msg;
 
   const contentType = (res.headers?.get?.('content-type') ?? '').split(';')[0].trim().toLowerCase();
-  const { text, truncated, readFailed } = await readBoundedResponseText(res);
+  const { text, truncated, readFailed } = await readBoundedResponseText(
+    res,
+    MAX_ERROR_BODY_BYTES,
+    options.signal,
+  );
   if (readFailed) {
     return fallback;
   }
