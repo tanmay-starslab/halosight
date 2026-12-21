@@ -68,8 +68,8 @@ describe('two-point custom rays', () => {
     assert.equal(validateCustomRay({ id: ID, p0_kpc: [10, 20, 30], p1_kpc: [10, 20, 30] }).ok, false);
     assert.equal(validateCustomRay({ id: ID, p0_kpc: [0, 0, Number.POSITIVE_INFINITY], p1_kpc: [0, 0, 50] }).ok, false);
     assert.equal(validateCustomRay({ id: ID, p0_kpc: [0, 0, -50], p1_kpc: [0, Number.NEGATIVE_INFINITY, 50] }).ok, false);
-    // eslint-disable-next-line no-sparse-arrays
-    const sparse = [0, , 50];
+    const sparse = [0, 0, 50];
+    delete (sparse as unknown[])[1];
     assert.equal(validateCustomRay({ id: ID, p0_kpc: sparse, p1_kpc: [0, 0, -50] }).ok, false);
     assert.equal(validateCustomRay('cust_0123456789').ok, false);
     assert.equal(validateCustomRay(42).ok, false);
@@ -115,6 +115,15 @@ describe('two-point custom rays', () => {
     assert.equal(extreme.b_kpc, 0);
     assert.equal(extreme.inclination_deg, 90);
     assert.equal(Number.isFinite(extreme.azimuth_deg), true);
+    const extremeDiag = customRayEntry({ id: ID, p0: [-1.5e308, -1.5e308, 0], p1: [1.5e308, 1.5e308, 0] });
+    assert.equal(Number.isFinite(extremeDiag.b_kpc), true);
+    assert.ok(extremeDiag.b_kpc < 1e295);
+    assert.equal(extremeDiag.inclination_deg, 90);
+    assert.equal(Number.isFinite(extremeDiag.azimuth_deg), true);
+    const hugeDiag = projectEndpointsTo2DMap([-1.5e308, -1.5e308, 0], [1.5e308, 1.5e308, 0], 'xy', 1e308);
+    assert.equal(hugeDiag.inBounds, true);
+    assert.ok(Math.abs(hugeDiag.nx) < 1e-14 && Math.abs(hugeDiag.ny) < 1e-14);
+    assert.ok(Math.abs(hugeDiag.dirX - Math.SQRT1_2) < 1e-12 && Math.abs(hugeDiag.dirY - Math.SQRT1_2) < 1e-12);
     assert.equal(Object.is(customRayEntry({ id: ID, p0: [-0, 0, -10], p1: [0, -0, 10] }).p0?.[0], 0), true);
 
     const tinyNegY = customRayEntry({ id: ID, p0: [100, -1e-20, -10], p1: [100, -1e-20, 10] });
@@ -236,6 +245,10 @@ describe('two-point custom rays', () => {
     assert.equal(flagged.cells, 'procedural');
     assert.equal(
       customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('ArepoTng'), dataProvenance: 'hosted_precomputed_spectra' }).ok,
+      false,
+    );
+    assert.equal(
+      customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('ArepoTng'), dataProvenance: '   ' }).ok,
       false,
     );
     assert.equal(customRayOutcome({ source: 'rust-local', provenanceCapsule: capsule('Synthetic') }).ok, false);

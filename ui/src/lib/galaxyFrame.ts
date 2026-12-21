@@ -13,6 +13,7 @@ export interface GalaxyFrame {
 const VALID_TRACERS = new Set<string>(['stars', 'cold_gas', 'all']);
 const BASIS_ZERO_NORM_EPS = 1e-12;
 const BASIS_ORTHO_TOL = 1e-3;
+const MAX_RECENTER_RADIUS_KPC = 1e5;
 
 function isFiniteVec3(v: unknown): v is [number, number, number] {
   return (
@@ -138,9 +139,12 @@ export async function recenterLocalGalaxy(
   }
   if (
     body.radius_kpc !== undefined &&
-    (typeof body.radius_kpc !== 'number' || !Number.isFinite(body.radius_kpc) || body.radius_kpc <= 0)
+    (typeof body.radius_kpc !== 'number' ||
+      !Number.isFinite(body.radius_kpc) ||
+      body.radius_kpc <= 0 ||
+      body.radius_kpc > MAX_RECENTER_RADIUS_KPC)
   ) {
-    throw new Error('Invalid recenter radius_kpc: must be a positive finite number');
+    throw new Error('Invalid recenter radius_kpc: must be in (0, 1e5]');
   }
   if (body.use !== undefined && (typeof body.use !== 'string' || !VALID_TRACERS.has(body.use))) {
     throw new Error('Invalid recenter tracer');

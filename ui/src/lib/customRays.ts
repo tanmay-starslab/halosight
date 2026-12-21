@@ -109,7 +109,8 @@ const unitDirection = (p0: Vec3, p1: Vec3): { n: Vec3; L: number; scaled: boolea
   let L = Math.hypot(d[0], d[1], d[2]);
   let scaled = false;
   if (!Number.isFinite(L)) {
-    d = [p1[0] * 0.5 - p0[0] * 0.5, p1[1] * 0.5 - p0[1] * 0.5, p1[2] * 0.5 - p0[2] * 0.5];
+    // 0.25 ensures |d[i]| <= 0.5 * MAX_VALUE so sqrt(3) * 0.5 * MAX_VALUE < MAX_VALUE never overflows hypot.
+    d = [p1[0] * 0.25 - p0[0] * 0.25, p1[1] * 0.25 - p0[1] * 0.25, p1[2] * 0.25 - p0[2] * 0.25];
     L = Math.hypot(d[0], d[1], d[2]);
     scaled = true;
   }
@@ -170,10 +171,10 @@ export function customRayEntry(ray: CustomRayRequest): HostedSightlineEntry {
   let inc = 90;
   if (dir) {
     const { n, scaled } = dir;
-    const pBase: Vec3 = scaled ? [p0[0] * 0.5, p0[1] * 0.5, p0[2] * 0.5] : p0;
+    const pBase: Vec3 = scaled ? [p0[0] * 0.25, p0[1] * 0.25, p0[2] * 0.25] : p0;
     const t = -(pBase[0] * n[0] + pBase[1] * n[1] + pBase[2] * n[2]);
     const cBase: Vec3 = [pBase[0] + t * n[0], pBase[1] + t * n[1], pBase[2] + t * n[2]];
-    const cRaw: Vec3 = scaled ? [cBase[0] * 2, cBase[1] * 2, cBase[2] * 2] : cBase;
+    const cRaw: Vec3 = scaled ? [cBase[0] * 4, cBase[1] * 4, cBase[2] * 4] : cBase;
     if (finite3(cRaw)) c = cleanVec3(cRaw);
     const incRaw = (Math.acos(Math.min(1, Math.abs(n[2]))) * 180) / Math.PI;
     if (Number.isFinite(incRaw)) inc = incRaw;
@@ -274,12 +275,16 @@ export function customRayOutcome(res: {
   }
   const rawFmt = res.provenanceCapsule?.snapshot_format;
   const fmt = typeof rawFmt === 'string' ? rawFmt.trim() : '';
-  const dataProvenance = typeof res.dataProvenance === 'string' ? res.dataProvenance.trim() : '';
+  const hasDataProvenance = typeof res.dataProvenance === 'string';
+  const dataProvenance = hasDataProvenance ? (res.dataProvenance as string).trim() : '';
   if (dataProvenance === 'procedural_stand_in' || /synthetic/i.test(fmt) || res.serverSynthetic === true) {
     return procedural('spectra are the procedural stand-in, not simulation data');
   }
-  if (dataProvenance && dataProvenance !== 'simulation_cells') {
-    return { ok: false, message: `the server reported ${dataProvenance}, not a cast on simulation cells` };
+  if (hasDataProvenance && dataProvenance !== 'simulation_cells') {
+    return {
+      ok: false,
+      message: `the server reported ${dataProvenance || 'empty data_provenance'}, not a cast on simulation cells`,
+    };
   }
   if (!fmt) return { ok: false, message: 'the server returned no snapshot provenance, so the cells cannot be confirmed' };
   if (res.serverSource === 'hosted_option_b') {
@@ -317,14 +322,14 @@ export function projectEndpointsTo2DMap(
   let c: Vec3 = p0;
   if (dir) {
     const { n, L, scaled } = dir;
-    const pBase: Vec3 = scaled ? [p0[0] * 0.5, p0[1] * 0.5, p0[2] * 0.5] : p0;
+    const pBase: Vec3 = scaled ? [p0[0] * 0.25, p0[1] * 0.25, p0[2] * 0.25] : p0;
     const s = -(pBase[0] * n[0] + pBase[1] * n[1] + pBase[2] * n[2]);
     const t = Number.isFinite(s) ? Math.max(0, Math.min(1, s / L)) : 0;
     const dStep: Vec3 = scaled
-      ? [p1[0] * 0.5 - p0[0] * 0.5, p1[1] * 0.5 - p0[1] * 0.5, p1[2] * 0.5 - p0[2] * 0.5]
+      ? [p1[0] * 0.25 - p0[0] * 0.25, p1[1] * 0.25 - p0[1] * 0.25, p1[2] * 0.25 - p0[2] * 0.25]
       : [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
     const cRaw: Vec3 = scaled
-      ? [(pBase[0] + t * dStep[0]) * 2, (pBase[1] + t * dStep[1]) * 2, (pBase[2] + t * dStep[2]) * 2]
+      ? [(pBase[0] + t * dStep[0]) * 4, (pBase[1] + t * dStep[1]) * 4, (pBase[2] + t * dStep[2]) * 4]
       : [p0[0] + t * dStep[0], p0[1] + t * dStep[1], p0[2] + t * dStep[2]];
     if (finite3(cRaw)) c = cRaw;
   }

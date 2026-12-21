@@ -56,13 +56,15 @@ describe('galaxy frame', () => {
       return new Response(JSON.stringify({ frame }), { status: 200 });
     }) as unknown as typeof fetch;
     await assert.rejects(recenterLocalGalaxy('http://x', { center: [NaN, 0, 0] }, spy), /center/);
-    // eslint-disable-next-line no-sparse-arrays
+    const sparseCenter = [0, 0, 0];
+    delete (sparseCenter as unknown[])[1];
     await assert.rejects(
-      recenterLocalGalaxy('http://x', { center: [0, , 0] as unknown as [number, number, number] }, spy),
+      recenterLocalGalaxy('http://x', { center: sparseCenter as unknown as [number, number, number] }, spy),
       /center/,
     );
     await assert.rejects(recenterLocalGalaxy('http://x', { radius_kpc: 0 }, spy), /radius_kpc/);
     await assert.rejects(recenterLocalGalaxy('http://x', { radius_kpc: Infinity }, spy), /radius_kpc/);
+    await assert.rejects(recenterLocalGalaxy('http://x', { radius_kpc: 1.01e5 }, spy), /radius_kpc/);
     await assert.rejects(recenterLocalGalaxy('http://x', { use: 'dust' as GalaxyFrame['tracer'] }, spy), /tracer/);
     await assert.rejects(recenterLocalGalaxy('http://x', null as unknown as Record<string, never>, spy), /request body/);
     assert.equal(called, false);

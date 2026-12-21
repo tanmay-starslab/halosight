@@ -40,8 +40,9 @@ describe('parseSpiceAbsorbers', () => {
     assert.deepEqual(parseSpiceAbsorbers([]), []);
     assert.deepEqual(parseSpiceAbsorbers({ ion: 'HI' }), []);
     const inherited = Object.create(row);
-    // eslint-disable-next-line no-sparse-arrays
-    const sparse = [, { ...row, log_n: NaN }, { ...row, log_n: Infinity }, { ...row, v_los_kms: -Infinity }];
+    const sparse = [undefined, { ...row, log_n: NaN }, { ...row, log_n: Infinity }, { ...row, v_los_kms: -Infinity }];
+    delete sparse[0];
+    assert.deepEqual(parseSpiceAbsorbers(sparse), []);
     const out = parseSpiceAbsorbers([
       null,
       [],
