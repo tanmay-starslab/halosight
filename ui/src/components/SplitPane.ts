@@ -11,7 +11,7 @@ import {
 
 export const SPLIT_RATIO_STORAGE_KEY = 'cgs_split_ratio_v1';
 export const MIN_SPLIT_RATIO = 0.22;
-const MAX_SPLIT_RATIO = 0.72;
+export const MAX_SPLIT_RATIO = 0.72;
 export const DEFAULT_SPLIT_RATIO = 0.42;
 
 export function clampSplitRatio(val: number): number {
@@ -25,7 +25,14 @@ export function computeSplitDragRatio(
   rectWidth: number,
   swapped: boolean,
 ): number {
-  if (!Number.isFinite(rectWidth) || rectWidth <= 0) return DEFAULT_SPLIT_RATIO;
+  if (
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(rectLeft) ||
+    !Number.isFinite(rectWidth) ||
+    rectWidth <= 0
+  ) {
+    return DEFAULT_SPLIT_RATIO;
+  }
   const raw = swapped
     ? (rectLeft + rectWidth - clientX) / rectWidth
     : (clientX - rectLeft) / rectWidth;
@@ -66,8 +73,9 @@ export class SplitPane {
   private resizeTimer: number | null = null;
   private resizeRaf: number | null = null;
   private abortActiveDrag: (() => void) | null = null;
+  private destroyed = false;
   private readonly onWindowStorage = (ev: StorageEvent): void => {
-    if (ev.key !== SPLIT_RATIO_STORAGE_KEY) return;
+    if (this.destroyed || ev.key !== SPLIT_RATIO_STORAGE_KEY) return;
     this.ratio = readPersistedSplitRatio();
     const cur = store.get();
     const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
@@ -75,6 +83,7 @@ export class SplitPane {
     this.scheduleResizeTimeout();
   };
   private readonly onWindowResize = (): void => {
+    if (this.destroyed) return;
     this.syncDividerOrientation();
   };
 
@@ -147,7 +156,11 @@ export class SplitPane {
 
   private clearResizeTimer(): void {
     if (this.resizeTimer !== null) {
-      (window.clearTimeout ?? globalThis.clearTimeout)(this.resizeTimer);
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.resizeTimer);
+      } else {
+        globalThis.clearTimeout(this.resizeTimer);
+      }
       this.resizeTimer = null;
     }
   }
@@ -162,18 +175,20 @@ export class SplitPane {
   }
 
   private scheduleResizeTimeout(): void {
+    if (this.destroyed) return;
     this.clearResizeTimer();
     this.resizeTimer = window.setTimeout(() => {
       this.resizeTimer = null;
-      this.onResizeCb?.();
+      if (!this.destroyed) this.onResizeCb?.();
     }, 180);
   }
 
   private scheduleResizeRaf(): void {
+    if (this.destroyed) return;
     this.clearResizeRaf();
     this.resizeRaf = requestAnimationFrame(() => {
       this.resizeRaf = null;
-      this.onResizeCb?.();
+      if (!this.destroyed) this.onResizeCb?.();
     });
   }
 
@@ -182,6 +197,7 @@ export class SplitPane {
   }
 
   setRatio(nextRatio: number, persist = true): void {
+    if (this.destroyed) return;
     this.ratio = clampSplitRatio(nextRatio);
     if (persist) persistSplitRatio(this.ratio);
     const cur = store.get();
@@ -199,25 +215,44 @@ export class SplitPane {
     let dragging = false;
     let dragRect: DOMRect | null = null;
     let dragVertical = false;
+    let dragStartRatio = this.ratio;
+    let activePointerId: number | null = null;
+    let didMutateRatio = false;
 
     const dragFrameScheduler = createRafScheduler(() => {
-      if (!dragging) return;
+      if (!dragging || this.destroyed) return;
       const cur = store.get();
       const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
       this.applySizes(effectiveMode, cur.swapPanes);
       this.onResizeCb?.();
     });
 
+    const isMatchingPointer = (e: Event): boolean => {
+      if (activePointerId === null) return true;
+      const pid = (e as Partial<PointerEvent>).pointerId;
+      return typeof pid !== 'number' || pid === activePointerId;
+    };
+
     const onMove = (e: PointerEvent) => {
-      if (!dragging) return;
+      if (!dragging || this.destroyed || !isMatchingPointer(e)) return;
       const cur = store.get();
       const rect = dragRect ?? this.el.getBoundingClientRect();
       if (dragVertical) {
-        if (rect.height <= 0) return;
-        this.ratio = computeSplitDragRatio(e.clientY, rect.top, rect.height, cur.swapPanes);
+        if (!Number.isFinite(rect.height) || rect.height <= 0) return;
+        if (!Number.isFinite(e.clientY) || !Number.isFinite(rect.top)) return;
+        const next = computeSplitDragRatio(e.clientY, rect.top, rect.height, cur.swapPanes);
+        if (next !== this.ratio) {
+          this.ratio = next;
+          didMutateRatio = true;
+        }
       } else {
-        if (rect.width <= 0) return;
-        this.ratio = computeSplitDragRatio(e.clientX, rect.left, rect.width, cur.swapPanes);
+        if (!Number.isFinite(rect.width) || rect.width <= 0) return;
+        if (!Number.isFinite(e.clientX) || !Number.isFinite(rect.left)) return;
+        const next = computeSplitDragRatio(e.clientX, rect.left, rect.width, cur.swapPanes);
+        if (next !== this.ratio) {
+          this.ratio = next;
+          didMutateRatio = true;
+        }
       }
       dragFrameScheduler.schedule();
     };
@@ -226,17 +261,20 @@ export class SplitPane {
       dragFrameScheduler.cancel();
       dragging = false;
       dragRect = null;
+      activePointerId = null;
+      didMutateRatio = false;
       this.el.classList.remove('is-dragging');
       this.divider.classList.remove('dragging');
       lockGlobalCursor(null);
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
-      window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('pointercancel', onCancel);
       window.removeEventListener('blur', onUp);
     };
 
-    const onUp = () => {
-      if (!dragging) return;
+    const onUp = (e: Event) => {
+      if (!dragging || this.destroyed) return;
+      if (e.type !== 'blur' && !isMatchingPointer(e)) return;
       const hadPendingFrame = dragFrameScheduler.isPending();
       dragFrameScheduler.flush();
       if (!dragging) return;
@@ -247,15 +285,34 @@ export class SplitPane {
       }
     };
 
+    const onCancel = (e: Event) => {
+      if (!dragging || this.destroyed || !isMatchingPointer(e)) return;
+      const shouldRestore = didMutateRatio || this.ratio !== dragStartRatio;
+      const restoreRatio = dragStartRatio;
+      detachDrag();
+      if (shouldRestore) {
+        this.ratio = clampSplitRatio(restoreRatio);
+        const cur = store.get();
+        const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), cur.layoutMode);
+        this.applySizes(effectiveMode, cur.swapPanes);
+        this.onResizeCb?.();
+      }
+    };
+
     this.abortActiveDrag = () => {
       detachDrag();
     };
 
     this.divider.addEventListener('pointerdown', (e) => {
+      if (this.destroyed) return;
+      if (typeof e.button === 'number' && e.button !== 0) return;
       e.preventDefault();
       if (dragging) detachDrag();
       dragRect = this.el.getBoundingClientRect();
       dragVertical = this.isVerticalStack();
+      dragStartRatio = this.ratio;
+      activePointerId = typeof e.pointerId === 'number' ? e.pointerId : null;
+      didMutateRatio = false;
       dragging = true;
       this.el.classList.add('is-dragging');
       this.divider.classList.add('dragging');
@@ -264,7 +321,7 @@ export class SplitPane {
       lockGlobalCursor(dragCursor);
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
-      window.addEventListener('pointercancel', onUp);
+      window.addEventListener('pointercancel', onCancel);
       window.addEventListener('blur', onUp);
     });
 
@@ -295,6 +352,7 @@ export class SplitPane {
   }
 
   private sync(state: StudioState): void {
+    if (this.destroyed) return;
     const effectiveMode = resolveEffectiveSplitLayout(workspaceRouter.getActive(), state.layoutMode);
     const modeChanged = this.lastLayout !== null && this.lastLayout !== effectiveMode;
     const swapChanged = this.lastSwapped !== null && this.lastSwapped !== state.swapPanes;
@@ -378,6 +436,7 @@ export class SplitPane {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.abortActiveDrag?.();
     this.abortActiveDrag = null;
     this.clearResizeTimer();

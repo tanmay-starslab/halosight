@@ -261,9 +261,11 @@ function getDefaultViewport(): ViewportBounds {
       }
     }
   }
+  const rawW = window.innerWidth;
+  const rawH = window.innerHeight;
   return {
-    width: Math.max(320, window.innerWidth || 1440),
-    height: Math.max(240, window.innerHeight || 900),
+    width: Number.isFinite(rawW) && rawW > 0 ? Math.max(1, Math.round(rawW)) : 1440,
+    height: Number.isFinite(rawH) && rawH > 0 ? Math.max(1, Math.round(rawH)) : 900,
     topInset,
     bottomInset: DOCK_CLEARANCE_BOTTOM,
     sideInset: VIEWPORT_SAFE_INSET,
@@ -271,12 +273,53 @@ function getDefaultViewport(): ViewportBounds {
 }
 
 function normalizeViewport(viewport: ViewportBounds): Required<ViewportBounds> {
-  const width = Math.max(320, Math.round(viewport.width));
-  const height = Math.max(240, Math.round(viewport.height));
-  const topInset = Math.max(0, Math.round(viewport.topInset ?? 48));
-  const bottomInset = Math.max(0, Math.round(viewport.bottomInset ?? DOCK_CLEARANCE_BOTTOM));
-  const sideInset = Math.max(0, Math.round(viewport.sideInset ?? VIEWPORT_SAFE_INSET));
+  const width =
+    Number.isFinite(viewport.width) && viewport.width > 0
+      ? Math.max(1, Math.round(viewport.width))
+      : 1440;
+  const height =
+    Number.isFinite(viewport.height) && viewport.height > 0
+      ? Math.max(1, Math.round(viewport.height))
+      : 900;
+  const rawTopInset =
+    viewport.topInset !== undefined && Number.isFinite(viewport.topInset)
+      ? Math.max(0, Math.round(viewport.topInset))
+      : 48;
+  const rawBottomInset =
+    viewport.bottomInset !== undefined && Number.isFinite(viewport.bottomInset)
+      ? Math.max(0, Math.round(viewport.bottomInset))
+      : DOCK_CLEARANCE_BOTTOM;
+  const rawSideInset =
+    viewport.sideInset !== undefined && Number.isFinite(viewport.sideInset)
+      ? Math.max(0, Math.round(viewport.sideInset))
+      : VIEWPORT_SAFE_INSET;
+
+  const minUsableW = Math.min(width, 40);
+  const sideInset = Math.min(rawSideInset, Math.max(0, Math.floor((width - minUsableW) / 2)));
+
+  const minUsableH = Math.min(height, 40);
+  const topInset = Math.min(rawTopInset, Math.max(0, height - minUsableH));
+  const bottomInset = Math.min(rawBottomInset, Math.max(0, height - topInset - minUsableH));
+
   return { width, height, topInset, bottomInset, sideInset };
+}
+
+function isPopupClosed(popup: Window | null): boolean {
+  if (!popup) return true;
+  try {
+    return popup.closed === true;
+  } catch {
+    return true;
+  }
+}
+
+function isRestorableFocusTarget(el: HTMLElement | null): el is HTMLElement {
+  if (!el || !el.isConnected || typeof el.focus !== 'function') return false;
+  if ((el as HTMLButtonElement).disabled) return false;
+  if (typeof el.closest === 'function' && el.closest('.is-minimized, [hidden], [aria-hidden="true"]')) {
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -290,21 +333,29 @@ export function clampWindowRect(
   minHeight: number = MIN_WINDOW_HEIGHT,
 ): FloatingWindowRect {
   const vp = normalizeViewport(viewport);
-  const availableWidth = Math.max(160, vp.width - vp.sideInset * 2);
-  const availableHeight = Math.max(140, vp.height - vp.topInset - vp.bottomInset);
-  const effectiveMinWidth = Math.min(minWidth, availableWidth);
-  const effectiveMinHeight = Math.min(minHeight, availableHeight);
+  const availableWidth = Math.max(1, vp.width - vp.sideInset * 2);
+  const availableHeight = Math.max(1, vp.height - vp.topInset - vp.bottomInset);
+  const safeMinWidth =
+    Number.isFinite(minWidth) && minWidth > 0 ? minWidth : MIN_WINDOW_WIDTH;
+  const safeMinHeight =
+    Number.isFinite(minHeight) && minHeight > 0 ? minHeight : MIN_WINDOW_HEIGHT;
+  const effectiveMinWidth = Math.min(safeMinWidth, availableWidth);
+  const effectiveMinHeight = Math.min(safeMinHeight, availableHeight);
 
-  const width = Math.round(Math.min(Math.max(rect.width, effectiveMinWidth), availableWidth));
-  const height = Math.round(Math.min(Math.max(rect.height, effectiveMinHeight), availableHeight));
+  const rawWidth = Number.isFinite(rect.width) ? rect.width : DEFAULT_WINDOW_WIDTH;
+  const rawHeight = Number.isFinite(rect.height) ? rect.height : DEFAULT_WINDOW_HEIGHT;
+  const width = Math.round(Math.min(Math.max(rawWidth, effectiveMinWidth), availableWidth));
+  const height = Math.round(Math.min(Math.max(rawHeight, effectiveMinHeight), availableHeight));
 
   const minX = vp.sideInset;
   const maxX = Math.max(vp.sideInset, vp.width - vp.sideInset - width);
   const minY = vp.topInset;
   const maxY = Math.max(vp.topInset, vp.height - vp.bottomInset - Math.min(height, 40));
 
-  const x = Math.round(Math.min(Math.max(rect.x, minX), maxX));
-  const y = Math.round(Math.min(Math.max(rect.y, minY), maxY));
+  const rawX = Number.isFinite(rect.x) ? rect.x : minX;
+  const rawY = Number.isFinite(rect.y) ? rect.y : minY;
+  const x = Math.round(Math.min(Math.max(rawX, minX), maxX));
+  const y = Math.round(Math.min(Math.max(rawY, minY), maxY));
 
   return { x, y, width, height };
 }
@@ -320,12 +371,15 @@ export function computeDragRect(
   minWidth: number = MIN_WINDOW_WIDTH,
   minHeight: number = MIN_WINDOW_HEIGHT,
 ): FloatingWindowRect {
+  const base = clampWindowRect(startRect, viewport, minWidth, minHeight);
+  const safeDx = Number.isFinite(dx) ? dx : 0;
+  const safeDy = Number.isFinite(dy) ? dy : 0;
   return clampWindowRect(
     {
-      x: startRect.x + dx,
-      y: startRect.y + dy,
-      width: startRect.width,
-      height: startRect.height,
+      x: base.x + safeDx,
+      y: base.y + safeDy,
+      width: base.width,
+      height: base.height,
     },
     viewport,
     minWidth,
@@ -347,10 +401,23 @@ export function computeResizeRect(
   minHeight: number = MIN_WINDOW_HEIGHT,
 ): FloatingWindowRect {
   const vp = normalizeViewport(viewport);
-  let left = startRect.x;
-  let top = startRect.y;
-  let right = startRect.x + startRect.width;
-  let bottom = startRect.y + startRect.height;
+  const availableW = Math.max(1, vp.width - vp.sideInset * 2);
+  const availableH = Math.max(1, vp.height - vp.topInset - vp.bottomInset);
+  const safeMinW =
+    Number.isFinite(minWidth) && minWidth > 0 ? minWidth : MIN_WINDOW_WIDTH;
+  const safeMinH =
+    Number.isFinite(minHeight) && minHeight > 0 ? minHeight : MIN_WINDOW_HEIGHT;
+  const effMinW = Math.min(safeMinW, availableW);
+  const effMinH = Math.min(safeMinH, availableH);
+
+  const base = clampWindowRect(startRect, vp, effMinW, effMinH);
+  const safeDx = Number.isFinite(dx) ? dx : 0;
+  const safeDy = Number.isFinite(dy) ? dy : 0;
+
+  let left = base.x;
+  let top = base.y;
+  let right = base.x + base.width;
+  let bottom = base.y + base.height;
 
   const minLeft = vp.sideInset;
   const maxRight = vp.width - vp.sideInset;
@@ -358,16 +425,16 @@ export function computeResizeRect(
   const maxBottom = vp.height - vp.bottomInset;
 
   if (direction.includes('e')) {
-    right = Math.min(maxRight, Math.max(left + minWidth, right + dx));
+    right = Math.min(maxRight, Math.max(left + effMinW, right + safeDx));
   }
   if (direction.includes('w')) {
-    left = Math.max(minLeft, Math.min(right - minWidth, left + dx));
+    left = Math.max(minLeft, Math.min(right - effMinW, left + safeDx));
   }
   if (direction.includes('s')) {
-    bottom = Math.min(maxBottom, Math.max(top + minHeight, bottom + dy));
+    bottom = Math.min(maxBottom, Math.max(top + effMinH, bottom + safeDy));
   }
   if (direction.includes('n')) {
-    top = Math.max(minTop, Math.min(bottom - minHeight, top + dy));
+    top = Math.max(minTop, Math.min(bottom - effMinH, top + safeDy));
   }
 
   return clampWindowRect(
@@ -378,8 +445,8 @@ export function computeResizeRect(
       height: bottom - top,
     },
     vp,
-    minWidth,
-    minHeight,
+    effMinW,
+    effMinH,
   );
 }
 
@@ -398,10 +465,14 @@ export function computeSnapRect(
   const gap = 10;
   const x0 = vp.sideInset;
   const y0 = vp.topInset;
-  const availableW = Math.max(160, vp.width - vp.sideInset * 2);
-  const availableH = Math.max(140, vp.height - vp.topInset - vp.bottomInset);
-  const effMinW = Math.min(minWidth, availableW);
-  const effMinH = Math.min(minHeight, availableH);
+  const availableW = Math.max(1, vp.width - vp.sideInset * 2);
+  const availableH = Math.max(1, vp.height - vp.topInset - vp.bottomInset);
+  const safeMinW =
+    Number.isFinite(minWidth) && minWidth > 0 ? minWidth : MIN_WINDOW_WIDTH;
+  const safeMinH =
+    Number.isFinite(minHeight) && minHeight > 0 ? minHeight : MIN_WINDOW_HEIGHT;
+  const effMinW = Math.min(safeMinW, availableW);
+  const effMinH = Math.min(safeMinH, availableH);
   const totalW = Math.max(effMinW, availableW);
   const totalH = Math.max(effMinH, availableH);
 
@@ -444,7 +515,7 @@ export function computeTileLayoutRects(
   layout: TileLayout = 'auto',
   viewport: ViewportBounds = getDefaultViewport(),
 ): FloatingWindowRect[] {
-  if (count <= 0) return [];
+  if (!Number.isFinite(count) || count <= 0) return [];
   const vp = normalizeViewport(viewport);
 
   const effectiveLayout: Exclude<TileLayout, 'auto'> | 'single' =
@@ -457,13 +528,15 @@ export function computeTileLayoutRects(
       : layout;
 
   if (effectiveLayout === 'single') {
-    const usableW = Math.max(MIN_WINDOW_WIDTH, vp.width - vp.sideInset * 2);
-    const usableH = Math.max(MIN_WINDOW_HEIGHT, vp.height - vp.topInset - vp.bottomInset);
-    const width = Math.round(Math.max(MIN_WINDOW_WIDTH, usableW * 0.72));
-    const height = Math.round(Math.max(MIN_WINDOW_HEIGHT, usableH * 0.78));
-    const x = Math.round(vp.sideInset + (usableW - width) / 2);
-    const y = Math.round(vp.topInset + (usableH - height) / 2);
-    return [{ x, y, width, height }];
+    const availableW = Math.max(1, vp.width - vp.sideInset * 2);
+    const availableH = Math.max(1, vp.height - vp.topInset - vp.bottomInset);
+    const effMinW = Math.min(MIN_WINDOW_WIDTH, availableW);
+    const effMinH = Math.min(MIN_WINDOW_HEIGHT, availableH);
+    const width = Math.round(Math.max(effMinW, availableW * 0.72));
+    const height = Math.round(Math.max(effMinH, availableH * 0.78));
+    const x = Math.round(vp.sideInset + (availableW - width) / 2);
+    const y = Math.round(vp.topInset + (availableH - height) / 2);
+    return [clampWindowRect({ x, y, width, height }, vp)];
   }
 
   if (effectiveLayout === 'left-right') {
@@ -519,7 +592,7 @@ export function computeCascadeRect(
 ): FloatingWindowRect {
   const vp = normalizeViewport(viewport);
   const step = 28;
-  const slot = Math.max(0, index) % 8;
+  const slot = Math.max(0, Number.isFinite(index) ? Math.floor(index) : 0) % 8;
   const x = vp.sideInset + 24 + slot * step;
   const y = vp.topInset + 16 + slot * step;
   return clampWindowRect({ x, y, width, height }, vp);
@@ -1220,8 +1293,14 @@ export class FloatingWindowManager {
     this.startSync();
     const layer = this.ensureDomLayer();
     const vp = this.getViewport();
-    const minWidth = Math.max(240, options.minWidth ?? MIN_WINDOW_WIDTH);
-    const minHeight = Math.max(160, options.minHeight ?? MIN_WINDOW_HEIGHT);
+    const minWidth = Math.max(
+      240,
+      Number.isFinite(options.minWidth) ? options.minWidth! : MIN_WINDOW_WIDTH,
+    );
+    const minHeight = Math.max(
+      160,
+      Number.isFinite(options.minHeight) ? options.minHeight! : MIN_WINDOW_HEIGHT,
+    );
     const defaultRect = computeCascadeRect(
       this.windows.size,
       options.width ?? DEFAULT_WINDOW_WIDTH,
@@ -1598,6 +1677,9 @@ export class FloatingWindowManager {
   snapWindow(id: string, zone: SnapZone): FloatingWindowRect | null {
     const win = this.windows.get(id);
     if (!win) return null;
+    if (this.activeInteraction?.winId === id) {
+      this.detachActiveInteraction();
+    }
     if (win.minimized) {
       win.minimized = false;
       win.el.classList.remove('is-minimized');
@@ -1625,6 +1707,9 @@ export class FloatingWindowManager {
   toggleMaximize(id: string): boolean {
     const win = this.windows.get(id);
     if (!win) return false;
+    if (this.activeInteraction?.winId === id) {
+      this.detachActiveInteraction();
+    }
     if (win.minimized) {
       win.minimized = false;
       win.el.classList.remove('is-minimized');
@@ -1668,6 +1753,9 @@ export class FloatingWindowManager {
   minimizeWindow(id: string): boolean {
     const win = this.windows.get(id);
     if (!win || win.minimized) return false;
+    if (this.activeInteraction?.winId === id) {
+      this.detachActiveInteraction();
+    }
     win.minimized = true;
     win.el.classList.add('is-minimized');
     win.el.classList.remove('is-focused');
@@ -1688,13 +1776,12 @@ export class FloatingWindowManager {
         const dockPill = this.dockEl?.querySelector<HTMLButtonElement>(
           `[data-action="restore-window"][data-window-id="${id}"]`,
         );
-        const fallbackTarget =
-          dockPill && dockPill.isConnected
-            ? dockPill
-            : win.previousFocus && win.previousFocus.isConnected
-              ? win.previousFocus
-              : null;
-        if (fallbackTarget && typeof fallbackTarget.focus === 'function') {
+        const fallbackTarget = isRestorableFocusTarget(dockPill ?? null)
+          ? dockPill!
+          : isRestorableFocusTarget(win.previousFocus)
+            ? win.previousFocus
+            : null;
+        if (fallbackTarget) {
           try {
             fallbackTarget.focus({ preventScroll: true });
           } catch {
@@ -1712,9 +1799,15 @@ export class FloatingWindowManager {
   restoreWindow(id: string): boolean {
     const win = this.windows.get(id);
     if (!win) return false;
+    if (this.activeInteraction?.winId === id) {
+      this.detachActiveInteraction();
+    }
     win.minimized = false;
     win.el.classList.remove('is-minimized');
-    win.rect = clampWindowRect(win.rect, this.getViewport(), win.minWidth, win.minHeight);
+    const vp = this.getViewport();
+    win.rect = win.maximized
+      ? computeSnapRect('maximize', vp, win.minWidth, win.minHeight)
+      : clampWindowRect(win.rect, vp, win.minWidth, win.minHeight);
     this.applyWindowGeometry(win);
     this.focusWindow(id);
     this.renderDock();
@@ -1808,7 +1901,7 @@ export class FloatingWindowManager {
     ) {
       try {
         popup = this.windowOpener(url, target, features);
-        if (popup) {
+        if (popup && !isPopupClosed(popup)) {
           try {
             popup.opener = null;
           } catch {
@@ -1816,6 +1909,7 @@ export class FloatingWindowManager {
           }
           opened = true;
         } else {
+          popup = null;
           opened = false;
         }
       } catch {
@@ -1846,6 +1940,11 @@ export class FloatingWindowManager {
       this.detachActiveInteraction();
     }
 
+    win.poppedOut = false;
+    win.popupRef = null;
+    const prevFocus = win.previousFocus;
+    win.previousFocus = null;
+
     for (const fn of win.cleanupFns) {
       try {
         fn();
@@ -1869,21 +1968,32 @@ export class FloatingWindowManager {
       win.el.parentNode.removeChild(win.el);
     }
 
+    this.renderDock();
+
     if (this.focusedId === id) {
       this.focusedId = null;
       const nextTop = this.findTopVisibleWindow();
       if (nextTop) {
         this.focusWindow(nextTop.id);
-      } else if (win.previousFocus && win.previousFocus.isConnected) {
-        try {
-          win.previousFocus.focus({ preventScroll: true });
-        } catch {
-          // Ignore focus errors in non-interactive environments
+      } else {
+        const dockPill = this.dockEl?.querySelector<HTMLButtonElement>(
+          '[data-action="restore-window"]',
+        );
+        const fallback = isRestorableFocusTarget(prevFocus)
+          ? prevFocus
+          : isRestorableFocusTarget(dockPill ?? null)
+            ? dockPill!
+            : null;
+        if (fallback) {
+          try {
+            fallback.focus({ preventScroll: true });
+          } catch {
+            // Ignore focus errors in non-interactive environments
+          }
         }
       }
     }
 
-    this.renderDock();
     win.onClose?.(id);
     return true;
   }
@@ -1943,8 +2053,11 @@ export class FloatingWindowManager {
    */
   dispose(): void {
     this.disposed = true;
+    ++this.syncObjectSeq;
+    this.detachActiveInteraction();
     this.closeAll();
     this.stopSync();
+    this.syncListeners.clear();
     if (this.keydownBound && typeof document !== 'undefined') {
       document.removeEventListener('keydown', this.onGlobalKeydown, false);
       this.keydownBound = false;
@@ -2012,6 +2125,7 @@ export class FloatingWindowManager {
   }
 
   private beginDrag(win: InternalFloatingWindow, startX: number, startY: number): void {
+    if (!Number.isFinite(startX) || !Number.isFinite(startY)) return;
     this.detachActiveInteraction();
     let pendingUnmaximize = win.maximized;
     let startRect = { ...win.rect };
@@ -2023,6 +2137,7 @@ export class FloatingWindowManager {
     const usePointer = this.usesPointerEvents();
 
     const onMove = (ev: MouseEvent | PointerEvent) => {
+      if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return;
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       if (pendingUnmaximize) {
@@ -2106,6 +2221,7 @@ export class FloatingWindowManager {
     startY: number,
   ): void {
     if (win.maximized) return;
+    if (!Number.isFinite(startX) || !Number.isFinite(startY)) return;
     this.detachActiveInteraction();
     this.focusWindow(win.id);
     const startRect = { ...win.rect };
@@ -2113,6 +2229,7 @@ export class FloatingWindowManager {
     const usePointer = this.usesPointerEvents();
 
     const onMove = (ev: MouseEvent | PointerEvent) => {
+      if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return;
       win.rect = computeResizeRect(
         startRect,
         direction,
@@ -2162,7 +2279,7 @@ export class FloatingWindowManager {
   }
 
   private toSnapshot(w: InternalFloatingWindow): FloatingWindowSnapshot {
-    if (w.poppedOut && w.popupRef && w.popupRef.closed === true) {
+    if (w.poppedOut && isPopupClosed(w.popupRef)) {
       w.poppedOut = false;
       w.popupRef = null;
     }
