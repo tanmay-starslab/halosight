@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -490,6 +490,35 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
     assert.equal(castNull.usedWasm, false);
     assert.equal(castNull.samples.length, 512 * 18);
 
+    // wasm_cast_cube_ray fallback infers cube dimension via cbrt when explicit n is omitted (bare Uint8Array or { data })
+    const castBare = fw.wasm_cast_cube_ray({
+      cubes: { L0: { nH: new Uint8Array(8).fill(128) } },
+      nSteps: 4,
+    }) as { usedWasm: boolean; samples: Float32Array };
+    assert.equal(castBare.usedWasm, false);
+    for (let s = 0; s < 4; s++) {
+      assert.equal(castBare.samples[s * 18], 0);
+    }
+
+    const castObjNoN = fw.wasm_cast_cube_ray({
+      cubes: { L0: { nH: { data: new Uint8Array(8).fill(128) } } },
+      nSteps: 4,
+    }) as { usedWasm: boolean; samples: Float32Array };
+    assert.equal(castObjNoN.usedWasm, false);
+    for (let s = 0; s < 4; s++) {
+      assert.equal(castObjNoN.samples[s * 18], 0);
+    }
+
+    // createStreamingRaySampler treats n: 0 as unknown sentinel (infers cbrt) while rejecting invalid negative n
+    const zeroNSampler = fw.createStreamingRaySampler({ p0d: [0, 0, -50], p1d: [0, 0, 50], nSteps: 4 });
+    zeroNSampler.ingestCube('L0', 'nH', new Uint8Array(8).fill(128), { n: 0, vmin: -10, vmax: 10 });
+    zeroNSampler.ingestCube('L0', 'Z', new Uint8Array(8).fill(128), { n: -1, vmin: -10, vmax: 10 });
+    const zeroNFin = zeroNSampler.finish();
+    for (let s = 0; s < 4; s++) {
+      assert.equal(zeroNFin.samples[s * 18], 0);
+      assert.ok(Number.isNaN(zeroNFin.samples[s * 18 + 2]));
+    }
+
     // wasm_synthesize_voigt_12ions missing buffers & truncated/plain arrays & invalid atomic overrides
     const emptyVoigt = fw.wasm_synthesize_voigt_12ions(null) as { lines: Record<string, unknown>; usedWasm: boolean };
     assert.deepEqual(emptyVoigt.lines, {});
@@ -622,5 +651,47 @@ describe('portals/shared/js/fast_viz_wasm.js hardening & WASM fallback/parity', 
     }
 
     fwWasm.resetWasmCubeCache();
+  });
+
+  it('returns null cleanly without loadPromise TDZ or stale cache when WebAssembly or fetch is unavailable', async () => {
+    const origWasm = globalThis.WebAssembly;
+    const origFetch = globalThis.fetch;
+    const realWasmBytes = new Uint8Array(readFileSync(resolve(REPO_ROOT, 'portals/cgm/js/fast_viz.wasm')));
+    const remoteUrl = 'https://example.invalid/fast_viz.wasm';
+
+    // 1. WebAssembly unavailable -> resolves to null (no TDZ ReferenceError) and recovers once restored
+    const fwNoWasm = await loadFastVizFresh();
+    try {
+      (globalThis as unknown as { WebAssembly: unknown }).WebAssembly = undefined;
+      assert.equal(await fwNoWasm.initFastVizWasm(REAL_WASM_URL), null);
+      assert.equal(fwNoWasm.wasmReady(), false);
+    } finally {
+      globalThis.WebAssembly = origWasm;
+    }
+    assert.ok(await fwNoWasm.initFastVizWasm(REAL_WASM_URL));
+    assert.equal(fwNoWasm.wasmReady(), true);
+
+    // 2. fetch unavailable with https URL -> resolves to null (no TDZ ReferenceError) and retries once fetch returns
+    const fwNoFetch = await loadFastVizFresh();
+    try {
+      (globalThis as unknown as { fetch: unknown }).fetch = undefined;
+      assert.equal(await fwNoFetch.initFastVizWasm(remoteUrl), null);
+      assert.equal(fwNoFetch.wasmReady(), false);
+
+      let fetchCalls = 0;
+      (globalThis as unknown as { fetch: unknown }).fetch = async () => {
+        fetchCalls += 1;
+        return new Response(realWasmBytes, {
+          status: 200,
+          headers: { 'content-type': 'application/wasm' },
+        });
+      };
+      assert.ok(await fwNoFetch.initFastVizWasm(remoteUrl));
+      assert.equal(fetchCalls, 1);
+      assert.equal(fwNoFetch.wasmReady(), true);
+    } finally {
+      globalThis.fetch = origFetch;
+      globalThis.WebAssembly = origWasm;
+    }
   });
 });

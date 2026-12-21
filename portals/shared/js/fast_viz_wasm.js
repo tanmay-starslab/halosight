@@ -133,6 +133,7 @@ export function getWasmExports() {
 
 export async function initFastVizWasm(customUrl = null) {
   if (isValidWasmExports(wasmExports)) return wasmExports;
+  if (typeof WebAssembly === "undefined") return null;
   let targetUrl;
   try {
     targetUrl = customUrl ? new URL(customUrl, import.meta.url).href : new URL("./fast_viz.wasm", import.meta.url).href;
@@ -142,7 +143,9 @@ export async function initFastVizWasm(customUrl = null) {
   if (wasmInitPromise && wasmInitUrl === targetUrl) return wasmInitPromise;
 
   wasmInitUrl = targetUrl;
-  const loadPromise = (async () => {
+  let loadPromise = null;
+  let failed = false;
+  loadPromise = (async () => {
     try {
       if (typeof WebAssembly === "undefined") throw new Error("WebAssembly unavailable");
       const url = new URL(targetUrl);
@@ -182,7 +185,8 @@ export async function initFastVizWasm(customUrl = null) {
       wasmExports = exps;
       return wasmExports;
     } catch {
-      if (wasmInitPromise === loadPromise) {
+      failed = true;
+      if (loadPromise && wasmInitPromise === loadPromise) {
         wasmInitPromise = null;
         wasmInitUrl = null;
       }
@@ -192,7 +196,12 @@ export async function initFastVizWasm(customUrl = null) {
       return null;
     }
   })();
-  wasmInitPromise = loadPromise;
+  if (failed) {
+    wasmInitPromise = null;
+    wasmInitUrl = null;
+  } else {
+    wasmInitPromise = loadPromise;
+  }
   return loadPromise;
 }
 
@@ -374,7 +383,9 @@ export function createStreamingRaySampler(opts = {}) {
     if (!Number.isInteger(l) || l < 0 || l >= numLevels || !Number.isInteger(f) || f < 0 || f >= numFields) return;
     if (!(u8 instanceof Uint8Array) || u8.length === 0) return;
     const m = isObj(meta) ? meta : {};
-    const nRaw = m.n !== undefined ? m.n : (levelN[l] || Math.round(Math.cbrt(u8.length)));
+    const nRaw = m.n !== undefined && m.n !== null && m.n !== 0
+      ? m.n
+      : (levelN[l] || Math.round(Math.cbrt(u8.length)));
     const n = Number.isInteger(nRaw) && nRaw > 0 ? nRaw : 0;
     const hRaw = m.half !== undefined ? m.half : (levelHalf[l] || WASM_LEVEL_HALF_DEFAULT[l]);
     const h = Number.isFinite(hRaw) && hRaw > 0 ? hRaw : 0;
@@ -691,8 +702,9 @@ export function wasm_cast_cube_ray(...args) {
       const c = cLvl[fKey];
       const u8 = c?.data instanceof Uint8Array ? c.data : (c instanceof Uint8Array ? c : null);
       if (u8 && u8.length > 0) {
+        const cubeN = Number.isInteger(c?.n) && c.n > 0 ? c.n : (levelN[l] > 0 ? levelN[l] : undefined);
         sampler.ingestCube(l, f, u8, {
-          n: Number.isInteger(c?.n) && c.n > 0 ? c.n : levelN[l],
+          n: cubeN,
           half: Number.isFinite(c?.half) && c.half > 0 ? c.half : levelHalf[l],
           vmin: Number.isFinite(c?.vmin) ? c.vmin : vminArr[f],
           vmax: Number.isFinite(c?.vmax) ? c.vmax : vmaxArr[f]
