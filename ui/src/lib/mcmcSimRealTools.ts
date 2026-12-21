@@ -1,5 +1,5 @@
 import { API_BASE } from '../api/client';
-import { triggerBlobDownload } from './exportUtils';
+import { escapeCsvCell, triggerBlobDownload } from './exportUtils';
 import {
   cancelEnvOp,
   envsUvAvailable,
@@ -148,18 +148,6 @@ export function formatUploadSummary(info: UploadedDatasetInspection): string {
     parts.push(`HDF5 groups: ${info.hdf5_groups.slice(0, 4).join(', ')}`);
   }
   return parts.join(', ');
-}
-
-function escapeCsvCell(val: string | number | boolean | null | undefined): string {
-  if (val === null || val === undefined) return '';
-  if (typeof val === 'number') {
-    return Number.isFinite(val) ? String(val) : '';
-  }
-  const s = String(val);
-  if (s.includes(',') || s.includes('"') || s.includes('\n') || s.includes('\r')) {
-    return `"${s.replace(/"/g, '""')}"`;
-  }
-  return s;
 }
 
 export function rowsToCsv(

@@ -9,7 +9,7 @@
  *   - Publication-ready LaTeX tabular formatting
  */
 
-import { escapeLatex } from './exportUtils';
+import { escapeCsvCell, escapeLatex } from './exportUtils';
 
 export { escapeLatex };
 
@@ -695,21 +695,14 @@ export function formatRadialEnsembleLatex(stats: RadialEnsembleStats): string {
   return lines.join('\n');
 }
 
-function escapeCsvStr(val: string): string {
-  if (/[",\r\n]/.test(val)) {
-    return `"${val.replace(/"/g, '""')}"`;
-  }
-  return val;
-}
-
 /**
  * Format radial ensemble statistics as RFC-4180 CSV matching `cgs_core::format_radial_ensemble_csv`.
  */
 export function formatRadialEnsembleCsv(stats: RadialEnsembleStats): string {
   const header =
     'halo,ion,log_n_threshold,b_min_kpc,b_max_kpc,n_rays,n_detected,median_log_n,p25_log_n,p75_log_n,iqr_log_n,covering_fraction,fc_ci68_lo,fc_ci68_hi';
-  const haloCsv = escapeCsvStr(stats.haloName);
-  const ionCsv = escapeCsvStr(stats.ion);
+  const haloCsv = escapeCsvCell(stats.haloName);
+  const ionCsv = escapeCsvCell(stats.ion);
   const fmtOpt = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(4) : '');
 
   const rows = stats.bins.map((bin) =>

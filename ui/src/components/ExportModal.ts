@@ -123,7 +123,10 @@ function sanitizeFilenameSlug(raw: string): string {
     .trim()
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 100)
+    .replace(/[._-]+$/g, '');
   return slug || 'halo';
 }
 
@@ -2792,6 +2795,10 @@ export class ExportModal {
       const slug = sanitizeFilenameSlug(ctx.galaxyLabel);
       const filename = `halosight-${slug}-${this.figureTheme}-${this.resolution}x.png`;
 
+      if (outCanvas.width <= 0 || outCanvas.height <= 0) {
+        throw new Error('Export canvas is empty');
+      }
+
       const blob = await new Promise<Blob | null>((resolve) => {
         outCanvas.toBlob((b) => resolve(b), 'image/png');
       });
@@ -2814,11 +2821,14 @@ export class ExportModal {
           triggerBlobDownload(new Blob([dpiCopy], { type: 'image/png' }), filename);
         } else if (dataUrl && dataUrl.startsWith('data:image/')) {
           const a = document.createElement('a');
-          a.href = dataUrl;
-          a.download = filename;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
+          try {
+            a.href = dataUrl;
+            a.download = filename;
+            document.body.appendChild(a);
+            a.click();
+          } finally {
+            a.remove();
+          }
         } else {
           throw new Error('Canvas PNG encoding returned empty output');
         }

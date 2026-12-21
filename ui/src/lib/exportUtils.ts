@@ -1,10 +1,107 @@
 /**
  * Shared UI export & download helpers:
  * - Single-pass LaTeX escaping for all 10 LaTeX special characters
- * - RFC-4180 CSV cell escaping (including CR/LF, comma, and double-quote)
+ * - RFC-4180 CSV cell escaping (including CR/LF, comma, double-quote, and formula-injection hygiene)
  * - Safe Python / POSIX shell escaping for reproducible script exports
- * - Centralized Blob download helper with deferred URL.revokeObjectURL
+ * - Export filename sanitization (path traversal, control chars, Windows-reserved chars/names)
+ * - Centralized Blob download helper with empty-data guards and deferred URL.revokeObjectURL
  */
+
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const PURE_CSV_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+const DEFAULT_EXPORT_FILENAME = 'download';
+const DEFAULT_MAX_FILENAME_LENGTH = 200;
+
+/**
+ * Sanitize a suggested browser download filename:
+ * - Drops directory prefixes across POSIX (`/`) and Windows (`\`) separators
+ * - Removes ASCII control characters (`0x00–0x1f`, `0x7f`)
+ * - Replaces Windows-reserved characters (`< > : " / \ | ? *`) with `_`
+ * - Collapses `..` runs and strips leading dots and trailing dots/spaces
+ * - Prefixes Windows-reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1–9`, `LPT1–9`)
+ * - Truncates to `maxLength` while preserving a short trailing extension
+ * - Falls back to `fallback` when the result is empty or has no alphanumeric characters
+ */
+export function sanitizeExportFilename(
+  filename: string | null | undefined,
+  fallback = DEFAULT_EXPORT_FILENAME,
+  maxLength = DEFAULT_MAX_FILENAME_LENGTH,
+): string {
+  const safeFallback =
+    typeof fallback === 'string' && fallback.trim().length > 0
+      ? fallback.trim()
+      : DEFAULT_EXPORT_FILENAME;
+  if (typeof filename !== 'string') return safeFallback;
+
+  const withoutControls = filename.replace(/[\x00-\x1f\x7f]+/g, '');
+  const trimmed = withoutControls.trim();
+  if (!trimmed) return safeFallback;
+
+  // Reject trailing separator (e.g. "dir/") rather than turning a directory name into a file.
+  if (/[/\\]$/.test(trimmed)) return safeFallback;
+
+  // Keep only the final path segment across POSIX and Windows separators.
+  const basename = (trimmed.split(/[/\\]+/).pop() ?? '').trim();
+  if (!basename) return safeFallback;
+
+  let safe = basename
+    .replace(/[<>:"/\\|?*]+/g, '_')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^\.+/, '')
+    .replace(/[. ]+$/, '');
+
+  if (!safe || !/[a-zA-Z0-9]/.test(safe)) {
+    return safeFallback;
+  }
+
+  if (WINDOWS_RESERVED_NAME_RE.test(safe)) {
+    safe = `_${safe}`;
+  }
+
+  const limit = Number.isInteger(maxLength) && maxLength >= 1 ? maxLength : DEFAULT_MAX_FILENAME_LENGTH;
+  if (safe.length > limit) {
+    const dotIdx = safe.lastIndexOf('.');
+    const hasExt = dotIdx > 0 && safe.length - dotIdx <= 16 && safe.length - dotIdx < limit;
+    if (hasExt) {
+      const ext = safe.slice(dotIdx);
+      const stem = safe.slice(0, limit - ext.length).replace(/[. ]+$/, '');
+      safe = `${stem}${ext}`;
+    } else {
+      safe = safe.slice(0, limit).replace(/[. ]+$/, '');
+    }
+  }
+
+  if (!safe || !/[a-zA-Z0-9]/.test(safe)) {
+    return safeFallback;
+  }
+  return safe;
+}
+
+function neutralizeCsvFormula(value: string): string {
+  if (value.length === 0) return value;
+  const first = value[0];
+  if (first === '\t' || first === '\r') {
+    return `'${value}`;
+  }
+  if ((first === '=' || first === '@') && value.length > 1) {
+    return `'${value}`;
+  }
+  if ((first === '+' || first === '-') && value.length > 1 && !PURE_CSV_NUMBER_RE.test(value)) {
+    return `'${value}`;
+  }
+  if (first === ' ') {
+    const trimmed = value.trimStart();
+    if (
+      trimmed.length > 1 &&
+      (trimmed[0] === '=' ||
+        trimmed[0] === '@' ||
+        ((trimmed[0] === '+' || trimmed[0] === '-') && !PURE_CSV_NUMBER_RE.test(trimmed)))
+    ) {
+      return `'${value}`;
+    }
+  }
+  return value;
+}
 
 const LATEX_ESCAPE_MAP: Readonly<Record<string, string>> = {
   '\\': '\\textbackslash{}',
@@ -28,15 +125,20 @@ export function escapeLatex(text: string): string {
 }
 
 /**
- * RFC-4180 CSV cell escaper. Quotes any value containing `"`, `,`, `\r`, or `\n`
- * and doubles internal double-quotes.
+ * RFC-4180 CSV cell escaper with spreadsheet formula-injection neutralization
+ * (CWE-1236). Quotes any value containing `"`, `,`, `\r`, or `\n` and doubles
+ * internal double-quotes. Numeric values and pure numeric strings are left
+ * unprefixed so scientific tables retain numeric parsing.
  */
 export function escapeCsvCell(value: string | number | boolean | null | undefined): string {
   if (value === null || value === undefined) return '';
   if (typeof value === 'number') {
     return Number.isFinite(value) ? String(value) : '';
   }
-  const s = String(value);
+  if (typeof value === 'boolean') {
+    return value ? 'true' : 'false';
+  }
+  const s = neutralizeCsvFormula(String(value));
   if (/[",\r\n]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -69,9 +171,10 @@ export function escapeShellSingleQuoted(value: string): string {
 }
 
 /**
- * Trigger a browser file download from a Blob, appending the anchor to
- * `document.body` (required by Firefox) and deferring `URL.revokeObjectURL`
- * so asynchronous browser download pipelines do not race with revocation.
+ * Trigger a browser file download from a Blob, sanitizing the filename, skipping
+ * empty blobs, appending the anchor to `document.body` (required by Firefox),
+ * and deferring `URL.revokeObjectURL` inside a `finally` block so exceptions
+ * never leak object URLs or detached anchors.
  */
 export function triggerBlobDownload(
   blob: Blob,
@@ -79,20 +182,39 @@ export function triggerBlobDownload(
   revokeDelayMs = 1000,
 ): void {
   if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+  if (!document.body || typeof URL.createObjectURL !== 'function') return;
+  if (!blob || (typeof blob.size === 'number' && blob.size === 0)) return;
+  const safeName = sanitizeExportFilename(filename);
+  const safeDelay = Number.isFinite(revokeDelayMs) && revokeDelayMs >= 0 ? revokeDelayMs : 1000;
+  const schedule =
+    typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+      ? window.setTimeout
+      : setTimeout;
   const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  a.style.display = 'none';
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  const schedule = typeof window !== 'undefined' ? window.setTimeout : setTimeout;
-  schedule(() => URL.revokeObjectURL(url), revokeDelayMs);
+  let a: HTMLAnchorElement | null = null;
+  try {
+    a = document.createElement('a');
+    a.href = url;
+    a.download = safeName;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+  } finally {
+    a?.remove();
+    schedule(() => {
+      try {
+        if (typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+      } catch {
+        // ignore revocation errors in torn-down environments
+      }
+    }, safeDelay);
+  }
 }
 
 /**
- * Convenience helper to download a UTF-8 text payload as a file.
+ * Convenience helper to download a non-empty UTF-8 text payload as a file.
  */
 export function downloadTextFile(
   content: string,
@@ -100,6 +222,7 @@ export function downloadTextFile(
   mime = 'text/plain;charset=utf-8',
   revokeDelayMs = 1000,
 ): void {
+  if (typeof content !== 'string' || content.length === 0) return;
   triggerBlobDownload(new Blob([content], { type: mime }), filename, revokeDelayMs);
 }
 
@@ -130,6 +253,7 @@ export function downloadJsonFile(
   revokeDelayMs = 1000,
 ): void {
   const json = typeof data === 'string' ? data : JSON.stringify(data, null, indent);
+  if (typeof json !== 'string' || json.length === 0) return;
   downloadTextFile(json, filename, 'application/json;charset=utf-8', revokeDelayMs);
 }
 
@@ -142,6 +266,7 @@ export function downloadCsvFile(
   filename: string,
   revokeDelayMs = 1000,
 ): void {
+  if (headers.length === 0 && rows.length === 0) return;
   downloadTextFile(buildCsvContent(headers, rows), filename, 'text/csv;charset=utf-8', revokeDelayMs);
 }
 
