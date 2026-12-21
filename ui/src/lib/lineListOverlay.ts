@@ -206,7 +206,8 @@ export function recommendedPresetForBand(band: 'UV' | 'EUV' | 'X-ray'): LineList
 
 function normalizeRedshift(z: number): number {
   if (!Number.isFinite(z) || 1 + z <= 0) return 0;
-  return Math.max(-0.99, z);
+  const clamped = Math.max(-0.99, z);
+  return clamped === 0 ? 0 : clamped;
 }
 
 /**
@@ -263,7 +264,9 @@ export function observedLineWavelengthA(
   if (!Number.isFinite(lambda0A) || lambda0A <= 0 || !Number.isFinite(zList) || 1 + zList <= 0) {
     return 0;
   }
-  const lamObs = lambda0A * (1 + effectiveLineRedshift(zList, dvKms));
+  const z = normalizeRedshift(zList);
+  const doppler = relativisticDopplerFactor(dvKms);
+  const lamObs = lambda0A * ((1 + z) * doppler);
   return Number.isFinite(lamObs) && lamObs > 0 ? lamObs : 0;
 }
 
@@ -446,7 +449,7 @@ export function layoutLineTickLabels<T extends LineTickLayoutInput>(
   plotW: number,
   opts: LineTickLayoutOptions = {},
 ): PositionedLineTick<T>[] {
-  const maxRows = Number.isFinite(opts?.maxRows) ? Math.max(1, Math.floor(opts.maxRows!)) : 2;
+  const requestedMaxRows = Number.isFinite(opts?.maxRows) ? Math.max(1, Math.floor(opts.maxRows!)) : 2;
   const minGapPx = Number.isFinite(opts?.minGapPx) ? Math.max(0, opts.minGapPx!) : 6;
   const edgePadPx = Number.isFinite(opts?.edgePadPx) ? Math.max(0, opts.edgePadPx!) : 4;
 
@@ -460,9 +463,10 @@ export function layoutLineTickLabels<T extends LineTickLayoutInput>(
     return [];
   }
 
+  const maxRows = Math.min(requestedMaxRows, items.length);
   const minLeft = plotX + edgePadPx;
   const maxRight = plotX + plotW - edgePadPx;
-  const placed: Array<PositionedLineTick<T>> = new Array(items.length);
+  const placed = Array.from<PositionedLineTick<T>>({ length: items.length });
 
   // Order finite items by priority ascending (1 before 2 before 3), then left-to-right by tickX.
   const ordered: Array<{ item: T; origIdx: number; priority: number }> = [];

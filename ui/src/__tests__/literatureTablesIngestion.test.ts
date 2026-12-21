@@ -468,7 +468,7 @@ describe('Wave 87E: Overlay series conversion and CSV / LaTeX exports', () => {
     assert.equal(sanitizeTableText('abcdef', -5), '');
     assert.equal(sanitizeTableText('abcdef', Number.NaN), 'abcdef');
 
-    // Non-string provenance overrides do not throw TypeError
+    // Non-string provenance overrides and invalid/fractional (< 1) limits fall back safely
     const parsedBadProv = parseLiteratureTable('x,y\n1,2\n', {
       maxBytes: Number.NaN,
       maxRows: -1,
@@ -483,6 +483,13 @@ describe('Wave 87E: Overlay series conversion and CSV / LaTeX exports', () => {
     assert.equal(parsedBadProv.provenance.doi, undefined);
     assert.deepEqual(parsedBadProv.provenance.secondaryBibcodes, ['2014ApJ...792....8W']);
 
+    const parsedFractionalLimits = parseLiteratureTable('x,y\n1,2\n', {
+      maxBytes: 0.5,
+      maxRows: 0.5,
+      maxColumns: 0.5,
+    });
+    assert.equal(parsedFractionalLimits.rows.length, 1);
+
     // Prototype keys in curated table lookup return undefined safely
     for (const key of ['__proto__', 'constructor', 'toString', 'hasOwnProperty']) {
       assert.equal(getCuratedLiteratureTableById(key), undefined);
@@ -493,18 +500,26 @@ describe('Wave 87E: Overlay series conversion and CSV / LaTeX exports', () => {
     assert.equal(parseMeasurementCell('< 1e500'), null);
     assert.equal(parseMeasurementCell('14.2 +/- 1e500'), null);
 
-    // Structured JSON cells with non-finite error fields retain finite value without emitting NaN/Infinity
+    // Structured JSON cells with null/non-finite error fields retain finite value and valid one-sided errors
+    // (Note: JSON.stringify serializes Number.NaN as null.)
     const nonFiniteErrJson = JSON.stringify({
       columns: ['x', 'y'],
       rows: [
         [1, { value: 14.2, err_hi: Number.NaN, err_lo: 0.1 }],
-        [2, { value: 13.8, err: 'bad' }],
+        [2, { value: 14.5, err_hi: 0.15, err_lo: null }],
+        [3, { value: 13.8, err: 'bad' }],
       ],
     });
     const parsedJson = parseLiteratureTable(nonFiniteErrJson);
     assert.equal(parsedJson.rows[0].y.measurement?.value, 14.2);
     assert.equal(parsedJson.rows[0].y.measurement?.errHi, 0);
-    assert.equal(parsedJson.rows[1].y.measurement?.value, 13.8);
+    assert.equal(parsedJson.rows[0].y.measurement?.errLo, 0.1);
+    assert.equal(parsedJson.rows[1].y.measurement?.value, 14.5);
+    assert.equal(parsedJson.rows[1].y.measurement?.errHi, 0.15);
+    assert.equal(parsedJson.rows[1].y.measurement?.errLo, 0);
+    assert.equal(parsedJson.rows[2].y.measurement?.value, 13.8);
+    assert.equal(parsedJson.rows[2].y.measurement?.errHi, 0);
+    assert.equal(parsedJson.rows[2].y.measurement?.errLo, 0);
 
     // Manually constructed table with plain row objects and NaN/Inf cells never leaks prototype props or NaN points
     const manualTable = {

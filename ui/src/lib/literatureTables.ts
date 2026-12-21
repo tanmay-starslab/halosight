@@ -270,7 +270,7 @@ function measureUtf8Bytes(input: string): number {
 }
 
 function resolvePositiveLimit(val: number | undefined, fallback: number): number {
-  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.floor(val) : fallback;
+  return typeof val === 'number' && Number.isFinite(val) && val >= 1 ? Math.floor(val) : fallback;
 }
 
 function assertBoundedInput(input: string, maxBytes: number): void {
@@ -1027,8 +1027,8 @@ function stringifyJsonCell(value: unknown): string | number | null {
     const errHi = readOptionalFiniteNumber(value, ['err_hi', 'errHi']);
     const errLo = readOptionalFiniteNumber(value, ['err_lo', 'errLo']);
     const err = readOptionalFiniteNumber(value, ['err', 'error']);
-    if (errHi !== undefined && errLo !== undefined) {
-      return `${ownVal} +${Math.abs(errHi)} -${Math.abs(errLo)}`;
+    if (errHi !== undefined || errLo !== undefined) {
+      return `${ownVal} +${Math.abs(errHi ?? 0)} -${Math.abs(errLo ?? 0)}`;
     }
     if (err !== undefined) {
       return `${ownVal} +/- ${Math.abs(err)}`;

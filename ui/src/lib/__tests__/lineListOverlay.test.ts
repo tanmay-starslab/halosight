@@ -299,6 +299,8 @@ describe('lineListOverlay R8 hardening (invalid redshifts, wavelengths, windows,
     const vLow = velocityOffsetFromRedshiftKms(0, 1e200);
     assert.ok(Number.isFinite(vLow) && Math.abs(vLow + C_KMS) < 1e-6);
     assert.equal(observedLineWavelengthA(1e308, 10, 0), 0);
+    assert.equal(observedLineWavelengthA(1e-305, 1e308, 2e5), 0);
+    assert.ok(Object.is(resolveLineOverlayAnchorRedshift('host', -0, 0), 0));
     assert.equal(snapBackAccumulateRedshift(1e308, 3000), 15.0);
     assert.equal(snapBackAccumulateRedshift(0.2, Number.NaN), 0.2);
   });
@@ -411,6 +413,21 @@ describe('lineListOverlay R8 hardening (invalid redshifts, wavelengths, windows,
     assert.ok(Number.isFinite(mixed[1].labelX));
     assert.equal(mixed[2].visible, true);
     assert.ok(Number.isFinite(mixed[2].labelX));
+
+    // Extreme maxRows is capped to items.length instead of allocating an unbounded array
+    const hugeMaxRows = layoutLineTickLabels(
+      [
+        { id: 'a', label: 'A', tickX: 100, widthPx: 40, priority: 1 },
+        { id: 'b', label: 'B', tickX: 105, widthPx: 40, priority: 2 },
+      ],
+      0,
+      500,
+      { maxRows: 1e9 },
+    );
+    assert.equal(hugeMaxRows.length, 2);
+    assert.equal(hugeMaxRows[0].visible, true);
+    assert.equal(hugeMaxRows[1].visible, true);
+    assert.notEqual(hugeMaxRows[0].row, hugeMaxRows[1].row);
 
     assert.equal(formatDeltaVelocityKms(Number.NaN), '0 km/s');
     assert.equal(formatDeltaVelocityKms(Number.POSITIVE_INFINITY), '0 km/s');
