@@ -598,7 +598,7 @@ async function readJsonPayloadSafe(
         throw scoped.abortError();
       }
       return { ok: true, value };
-    } catch (err) {
+    } catch {
       if (scoped.signal.aborted) throw scoped.abortError();
       return { ok: false, reason: 'invalid_json' };
     }
