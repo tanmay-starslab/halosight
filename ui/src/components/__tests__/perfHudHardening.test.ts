@@ -110,6 +110,16 @@ describe('PerfHud hardening', () => {
         hud.updateGpuTelemetry({ fps: 60, frameMs: 16.7, renderer: 'G'.repeat(600) });
         const longTip = rendererEl.getAttribute('data-tooltip') ?? '';
         assert.ok(longTip.length <= 280, `tooltip length should be bounded, got ${longTip.length}`);
+
+        // Truncating at 256 chars never leaves a trailing lone UTF-16 high surrogate
+        hud.updateGpuTelemetry({
+          fps: 60,
+          frameMs: 16.7,
+          renderer: `${'G'.repeat(255)}\uD83D\uDE80`,
+        });
+        const surrTip = (rendererEl.getAttribute('data-tooltip') ?? '').replace('WebGL2 Renderer: ', '');
+        assert.equal(surrTip.length, 255);
+        assert.ok(!/[\uD800-\uDBFF]$/.test(surrTip), 'must not end with lone high surrogate');
       } finally {
         hud.destroy();
       }

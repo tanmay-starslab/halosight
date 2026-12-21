@@ -284,15 +284,21 @@ export class MapPanel {
     this.widthVal.replaceChildren(`${safeWidth.toFixed(2)} R`, sub);
   }
 
+  private cancelResizeRaf(): void {
+    if (this.resizeRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.resizeRafId);
+      }
+      this.resizeRafId = null;
+    }
+  }
+
   setVisible(visible: boolean): void {
     if (this.destroyed) return;
     const next = Boolean(visible);
     this.isVisible = next;
     if (!next) {
-      if (this.resizeRafId !== null) {
-        cancelAnimationFrame(this.resizeRafId);
-        this.resizeRafId = null;
-      }
+      this.cancelResizeRaf();
       if (this.abort) {
         this.fetchGen += 1;
         this.abort.abort();
@@ -303,10 +309,7 @@ export class MapPanel {
       return;
     }
     this.refresh();
-    if (this.resizeRafId !== null) {
-      cancelAnimationFrame(this.resizeRafId);
-      this.resizeRafId = null;
-    }
+    this.cancelResizeRaf();
     if (typeof requestAnimationFrame === 'function') {
       this.resizeRafId = requestAnimationFrame(() => {
         this.resizeRafId = null;
@@ -650,10 +653,7 @@ export class MapPanel {
     this.isVisible = false;
     this.fetchGen += 1;
     this.fitsDownloadGen += 1;
-    if (this.resizeRafId !== null) {
-      cancelAnimationFrame(this.resizeRafId);
-      this.resizeRafId = null;
-    }
+    this.cancelResizeRaf();
     if (this.errorFlashTimer !== null) {
       window.clearTimeout(this.errorFlashTimer);
       this.errorFlashTimer = null;
@@ -710,6 +710,14 @@ export class MapPanel {
       document.body.appendChild(a);
       a.click();
       a.remove();
+      if (this.destroyed || typeof window === 'undefined') {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore revoke errors
+        }
+        return;
+      }
       const timerId = window.setTimeout(() => {
         this.revokeTimers.delete(timerId);
         try {

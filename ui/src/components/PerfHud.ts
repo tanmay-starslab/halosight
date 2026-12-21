@@ -12,6 +12,7 @@ type VisibilityListener = (visible: boolean) => void;
 
 const MAX_RENDERER_LEN = 30;
 const MAX_TOOLTIP_RENDERER_LEN = 256;
+const MAX_RENDERER_INPUT_CHARS = 4096;
 const IFRAME_TELEMETRY_TTL_MS = 2500;
 const RAF_SAMPLE_WINDOW = 24;
 const RAF_UPDATE_INTERVAL_MS = 220;
@@ -24,7 +25,8 @@ function sanitizeRendererLabel(raw: unknown): string {
   if (typeof raw !== 'string') return '';
   let cleaned = '';
   let prevSpace = false;
-  for (let i = 0; i < raw.length; i += 1) {
+  const limit = Math.min(raw.length, MAX_RENDERER_INPUT_CHARS);
+  for (let i = 0; i < limit; i += 1) {
     const code = raw.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) {
       if (!prevSpace && cleaned.length > 0) {
@@ -41,11 +43,21 @@ function sanitizeRendererLabel(raw: unknown): string {
       }
       continue;
     }
+    if (cleaned.length + 1 >= MAX_TOOLTIP_RENDERER_LEN && code >= 0xd800 && code <= 0xdbff) {
+      break;
+    }
     cleaned += ch;
     prevSpace = false;
     if (cleaned.length >= MAX_TOOLTIP_RENDERER_LEN) break;
   }
-  return cleaned.trim();
+  cleaned = cleaned.trim();
+  if (cleaned.length > 0) {
+    const lastCode = cleaned.charCodeAt(cleaned.length - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      cleaned = cleaned.slice(0, -1).trim();
+    }
+  }
+  return cleaned;
 }
 
 function probeHostWebglRenderer(): string {

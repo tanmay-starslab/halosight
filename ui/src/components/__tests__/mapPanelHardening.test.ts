@@ -80,8 +80,8 @@ describe('MapPanel hardening', () => {
           assert.equal(p.rasterize(null), null);
           assert.equal(p.rasterize(undefined), null);
           assert.equal(p.rasterize({ width: 0, height: 0, values: [] }), null);
-          assert.equal(p.rasterize({ width: -4, height: 4, values: new Array(16).fill(1) }), null);
-          assert.equal(p.rasterize({ width: 2.5, height: 2, values: new Array(6).fill(1) }), null);
+          assert.equal(p.rasterize({ width: -4, height: 4, values: Array.from({ length: 16 }, () => 1) }), null);
+          assert.equal(p.rasterize({ width: 2.5, height: 2, values: Array.from({ length: 6 }, () => 1) }), null);
           assert.equal(p.rasterize({ width: 5000, height: 5000, values: [] }), null);
           assert.equal(p.rasterize({ width: 4, height: 4, values: null }), null);
           assert.equal(p.rasterize({ width: 4, height: 4, values: [1, 2] }), null);
@@ -304,6 +304,51 @@ describe('MapPanel hardening', () => {
       });
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+
+  it('revokes blob URL immediately without scheduling a timer if destroyed synchronously during downloadFits click', async () => {
+    const origFetch = globalThis.fetch;
+    const origCreateObjectURL = URL.createObjectURL;
+    const origRevokeObjectURL = URL.revokeObjectURL;
+    let revokedCount = 0;
+    globalThis.fetch = (async () =>
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      })) as typeof fetch;
+    URL.createObjectURL = (() => 'blob:mock-fits') as typeof URL.createObjectURL;
+    URL.revokeObjectURL = (() => {
+      revokedCount += 1;
+    }) as typeof URL.revokeObjectURL;
+
+    try {
+      await withDom(async ({ document }) => {
+        const panel = new MapPanel();
+        document.body.appendChild(panel.el);
+        const origCreateElement = document.createElement.bind(document);
+        document.createElement = ((tag: string) => {
+          const el = origCreateElement(tag);
+          if (tag === 'a') {
+            el.click = () => {
+              panel.destroy();
+            };
+          }
+          return el;
+        }) as typeof document.createElement;
+
+        const p = panel as unknown as {
+          downloadFits: () => Promise<void>;
+          revokeTimers: Map<number, string>;
+        };
+        await p.downloadFits();
+        assert.equal(p.revokeTimers.size, 0, 'no revoke timer should be scheduled after synchronous destroy');
+        assert.equal(revokedCount, 1, 'blob URL should be revoked immediately');
+      });
+    } finally {
+      globalThis.fetch = origFetch;
+      URL.createObjectURL = origCreateObjectURL;
+      URL.revokeObjectURL = origRevokeObjectURL;
     }
   });
 });
