@@ -4,14 +4,22 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   FEEDBACK_MAX_URL_LENGTH,
+  FEEDBACK_REPO_URL,
   FEEDBACK_TRUNCATION_NOTE,
   buildIssueUrl,
+  collectDiagnostics,
+  diagnosticsLines,
   diagnosticsText,
   runFeedbackCommand,
   scrubSensitive,
   type Diagnostics,
 } from '../feedbackReport';
-import { getLastErrorToast, noteToastForFeedback } from '../feedbackToastLog';
+import {
+  clearFeedbackToastLog,
+  getLastErrorToast,
+  getRecentErrorToasts,
+  noteToastForFeedback,
+} from '../feedbackToastLog';
 
 const d: Diagnostics = {
   version: '0.9.0',
@@ -91,5 +99,114 @@ describe('feedback report', () => {
       const y = read(`.github/ISSUE_TEMPLATE/${f}`);
       assert.ok(y.includes('id: version') && y.includes('id: diagnostics') && y.includes('needs triage'));
     }
+  });
+
+  it('redacts extended secrets, auth headers, JWTs, cookies, PEM keys, URL credentials, and encoded paths idempotently', () => {
+    const samples = [
+      ['Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U', 'dozjgNry'],
+      ['api_key: "sk-proj-secretValue12345678"', 'secretValue12345678'],
+      ['"access_token": "tok_superSecretValue99"', 'tok_superSecretValue99'],
+      ['https://alice:hunter2password@example.com/api?refresh_token=r12345&foo=1', 'hunter2password'],
+      ['https://example.com/cb?api_key%3DencodedSecret123%26ok=1', 'encodedSecret123'],
+      ['set-cookie: sid=secretA; other=secretB', 'secretB'],
+      ['-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----', 'MIIEowIBAAKCAQEA'],
+      ['ghr_1234567890abcdef and glpat-abcdefghijklmnop and AIzaSyDummyKeyValue123456789 and AKIAIOSFODNN7EXAMPLE', 'AKIAIOSFODNN7EXAMPLE'],
+      ['file%3A%2F%2F%2FUsers%2Fjdoe%2Fsecret.fits and %2Fhome%2Fjdoe%2Fdata.hdf5 and C:/Users/jdoe/x.fits', 'jdoe'],
+      ['Bearer mySecretBearerToken123 and Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'],
+    ];
+    for (const [input, leaked] of samples) {
+      const once = scrubSensitive(input);
+      assert.equal(once.includes(leaked), false, `expected "${leaked}" redacted from: ${once}`);
+      assert.equal(scrubSensitive(once), once, `expected idempotent scrub for: ${once}`);
+    }
+    // Preserve normal HTTPS URLs and ordinary words containing "sk-"
+    assert.equal(
+      scrubSensitive('See https://github.com/tanmay-starslab/halosight and disk-cache-enabled'),
+      'See https://github.com/tanmay-starslab/halosight and disk-cache-enabled',
+    );
+  });
+
+  it('safely serializes circular objects, Error instances, non-finite values, and null-prototype objects', () => {
+    const circ: Record<string, unknown> = { label: 'node', path: '/home/jdoe/a.fits', n: Number.NaN, inf: Number.POSITIVE_INFINITY };
+    circ.self = circ;
+    const scrubbedCirc = scrubSensitive(circ as unknown as string);
+    assert.ok(scrubbedCirc.includes('[circular]'));
+    assert.ok(!scrubbedCirc.includes('jdoe'));
+    assert.ok(!scrubbedCirc.includes('NaN'));
+    assert.ok(!scrubbedCirc.includes('Infinity'));
+
+    const err = new Error('boom token=supersecret /Users/alice/file.fits');
+    err.stack = 'Error: boom\n  at /home/alice/secret.ts:1:1';
+    const scrubbedErr = scrubSensitive(err as unknown as string);
+    assert.ok(scrubbedErr.includes('Error: boom'));
+    assert.ok(!scrubbedErr.includes('supersecret'));
+    assert.ok(!scrubbedErr.includes('alice'));
+
+    const nullProto = Object.create(null) as Record<string, unknown>;
+    nullProto.api_key = 'sk-1234567890abcdef';
+    const scrubbedNullProto = scrubSensitive(nullProto as unknown as string);
+    assert.ok(!scrubbedNullProto.includes('1234567890abcdef'));
+
+    assert.equal(scrubSensitive(null as unknown as string), '');
+    assert.equal(scrubSensitive(Number.NaN as unknown as string), '');
+    assert.equal(scrubSensitive(Number.NEGATIVE_INFINITY as unknown as string), '');
+
+    const throwingGetter = Object.defineProperty({}, 'bad', {
+      enumerable: true,
+      get() {
+        throw new Error('boom getter');
+      },
+    });
+    assert.ok(scrubSensitive(throwingGetter as unknown as string).includes('[unreadable]'));
+
+    const badDiag = {
+      ...d,
+      version: '0.9.0\nHaloSight version: spoofed',
+      view: circ as unknown as string,
+      lastError: err as unknown as string,
+    };
+    const lines = diagnosticsLines(badDiag);
+    assert.equal(lines[0], 'HaloSight version: 0.9.0 HaloSight version: spoofed');
+    assert.ok(lines.every((l) => !l.includes('\n') && !l.includes('\r')));
+    assert.ok(!diagnosticsText(badDiag).includes('supersecret'));
+    assert.ok(!diagnosticsText(badDiag).includes('alice'));
+  });
+
+  it('enforces size caps, validates repo URL & kind, and prevents broken copy callbacks from rejecting', async () => {
+    const hugeVersion = { ...d, version: 'v'.repeat(5000), view: 'y'.repeat(10_000), lastError: 'e'.repeat(2000) };
+    const url = buildIssueUrl('bug', hugeVersion, 'javascript:alert(1)');
+    assert.ok(url.startsWith(`${FEEDBACK_REPO_URL}/issues/new?`));
+    assert.ok(url.length <= FEEDBACK_MAX_URL_LENGTH, `expected <= ${FEEDBACK_MAX_URL_LENGTH}, got ${url.length}`);
+    assert.ok((new URL(url).searchParams.get('version') ?? '').length <= 128);
+
+    const credUrl = buildIssueUrl('__proto__' as 'bug', hugeVersion, 'https://user:pass@evil.example/org/repo');
+    assert.ok(credUrl.startsWith(`${FEEDBACK_REPO_URL}/issues/new?`));
+    assert.ok(credUrl.length <= FEEDBACK_MAX_URL_LENGTH);
+
+    // Oversized scrubSensitive input stays bounded and drops secrets straddling the cut boundary
+    const boundarySecret = `${'a'.repeat(16_380)} ghp_1234567890abcdefghijklmnop`;
+    const scrubbedBoundary = scrubSensitive(boundarySecret);
+    assert.ok(scrubbedBoundary.length <= 16_384);
+    assert.ok(!scrubbedBoundary.includes('ghp_1234'));
+
+    // Throwing copy handler notifies failure cleanly without rejecting
+    let notified = '';
+    await runFeedbackCommand(
+      'copy-diagnostics',
+      (m) => { notified = m; },
+      async () => { throw new Error('clipboard denied'); },
+    );
+    assert.equal(notified, 'Could not copy diagnostics');
+
+    // collectDiagnostics handles non-empty toast log cleanly
+    clearFeedbackToastLog();
+    noteToastForFeedback('Failed to reach server token=xyz987');
+    const collected = collectDiagnostics();
+    assert.ok(collected.lastError?.includes('token=<redacted>'));
+    assert.ok(!collected.lastError?.includes('xyz987'));
+    clearFeedbackToastLog();
+
+    // Recent error ring buffer remains empty after clearing
+    assert.deepEqual(getRecentErrorToasts(), []);
   });
 });
