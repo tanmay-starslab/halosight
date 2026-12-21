@@ -106,11 +106,26 @@ export function offlineVolumeFilename(c: ExportCube): string {
   const slug = `${c.galaxy.sim}-${c.galaxy.id}-${c.field}`
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
-    .replace(/^-+|-+$/g, '');
+    .replace(/\.{2,}/g, '-')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 120)
+    .replace(/[._-]+$/g, '');
   return `halosight-3d-${slug || 'view'}.html`;
 }
 
 export function buildOfflineVolumeHtml(c: ExportCube): string {
+  if (
+    !c ||
+    !Number.isInteger(c.n) ||
+    c.n < 8 ||
+    c.n > 256 ||
+    !(c.data instanceof Uint8Array) ||
+    c.data.length !== c.n * c.n * c.n ||
+    !(c.lut instanceof Uint8Array) ||
+    c.lut.length !== 1024
+  ) {
+    throw new Error('Cannot build offline HTML from an invalid export cube');
+  }
   const meta = {
     n: c.n,
     half: c.half,
@@ -133,7 +148,11 @@ export function buildOfflineVolumeHtml(c: ExportCube): string {
   const provenance =
     `Gas only, ${c.n}<sup>3</sup> voxels over ${(2 * c.half).toFixed(0)} kpc (level ${escHtml(c.level)}, ` +
     `downsampled from the live view), colour map ${escHtml(c.cmap)}. Drag to rotate, scroll to zoom.`;
-  const metaJson = JSON.stringify(meta).replace(/</g, '\\u003c');
+  const metaJson = JSON.stringify(meta)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
   return `<!doctype html>
 <html lang="en">
 <head>

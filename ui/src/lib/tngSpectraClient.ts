@@ -1035,14 +1035,31 @@ export function parseContentDispositionFilename(
 
   // Strip directory prefixes (POSIX and Windows separators).
   const basename = trimmed.split(/[/\\]/).pop() ?? '';
-  // Remove ASCII control characters, unsafe filesystem characters, `..` runs, and leading dots.
-  const sanitized = basename
+  // Remove ASCII control characters, unsafe filesystem characters, `..` runs, leading/trailing dots.
+  let sanitized = basename
     .replace(/[\x00-\x1f\x7f]/g, '')
     .replace(/[^A-Za-z0-9._-]/g, '')
     .replace(/\.{2,}/g, '.')
-    .replace(/^\.+/, '');
+    .replace(/^\.+/, '')
+    .replace(/\.+$/, '');
 
-  if (!sanitized || sanitized === '.' || sanitized === '..') {
+  if (sanitized.length > 200) {
+    const dotIdx = sanitized.lastIndexOf('.');
+    if (dotIdx > 0 && sanitized.length - dotIdx <= 16 && sanitized.length - dotIdx < 200) {
+      const ext = sanitized.slice(dotIdx);
+      sanitized = `${sanitized.slice(0, 200 - ext.length).replace(/\.+$/, '')}${ext}`;
+    } else {
+      sanitized = sanitized.slice(0, 200).replace(/\.+$/, '');
+    }
+  }
+
+  if (
+    !sanitized ||
+    sanitized === '.' ||
+    sanitized === '..' ||
+    !/[A-Za-z0-9]/.test(sanitized) ||
+    /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(sanitized)
+  ) {
     return fallback;
   }
   return sanitized;

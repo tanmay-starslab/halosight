@@ -1804,17 +1804,27 @@ export function sanitizeDownloadBasename(
   fallback = 'toolkit_deck.txt',
 ): string {
   if (typeof filename !== 'string') return fallback;
-  const stripped = (
-    filename
-      .replace(/[\x00-\x1f\x7f]+/g, '')
-      .split(/[\\/]+/)
-      .pop() ?? ''
-  ).trim();
-  const safe = stripped
+  // eslint-disable-next-line no-control-regex
+  const trimmed = filename.replace(/[\x00-\x1f\x7f]+/g, '').trim();
+  if (!trimmed || /[/\\]$/.test(trimmed)) return fallback;
+  const stripped = (trimmed.split(/[\\/]+/).pop() ?? '').trim();
+  let safe = stripped
     .replace(/\.\.+/g, '.')
     .replace(/[^a-zA-Z0-9._-]+/g, '_')
     .replace(/^\.+/, '')
-    .slice(0, 120);
+    .replace(/[. ]+$/, '');
+  if (safe.length > 120) {
+    const dotIdx = safe.lastIndexOf('.');
+    if (dotIdx > 0 && safe.length - dotIdx <= 16 && safe.length - dotIdx < 120) {
+      const ext = safe.slice(dotIdx);
+      safe = `${safe.slice(0, 120 - ext.length).replace(/[. ]+$/, '')}${ext}`;
+    } else {
+      safe = safe.slice(0, 120).replace(/[. ]+$/, '');
+    }
+  }
+  if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i.test(safe)) {
+    return fallback;
+  }
   return safe.length > 0 && /[a-zA-Z0-9]/.test(safe) ? safe : fallback;
 }
 

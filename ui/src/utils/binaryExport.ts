@@ -3,6 +3,8 @@
  * and safe browser Blob file download helper.
  */
 
+import { sanitizeExportFilename } from '../lib/exportUtils';
+
 const CRC32_TABLE: Uint32Array = (() => {
   const table = new Uint32Array(256);
   for (let n = 0; n < 256; n++) {
@@ -30,16 +32,33 @@ export function crc32(buf: Uint8Array, start = 0, end = buf.length): number {
 }
 
 /**
- * Trigger a browser download of `blob` with the suggested `filename`, revoking the
- * object URL after a short delay to avoid leaking memory.
+ * Trigger a browser download of `blob` with a sanitized `filename`, skipping
+ * empty blobs and revoking the object URL after a short delay in a `finally`
+ * block so exceptions never leak memory or detached anchors.
  */
 export function downloadBlob(filename: string, blob: Blob): void {
+  if (typeof document === 'undefined' || typeof URL === 'undefined') return;
+  if (!document.body || typeof URL.createObjectURL !== 'function') return;
+  if (!blob || (typeof blob.size === 'number' && blob.size === 0)) return;
+  const safeName = sanitizeExportFilename(filename);
   const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  let a: HTMLAnchorElement | null = null;
+  try {
+    a = document.createElement('a');
+    a.href = url;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+  } finally {
+    a?.remove();
+    setTimeout(() => {
+      try {
+        if (typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+      } catch {
+        // ignore revocation errors in torn-down environments
+      }
+    }, 1500);
+  }
 }
