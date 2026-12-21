@@ -162,10 +162,11 @@ def load_ray(index: int, key: str) -> dict:
 def check_geometry(ray: dict, cells: dict, box: float) -> None:
     """The looked-up cells must lie on the published ray: path lengths sum to the box, and every
     cell generator is within a few cell radii of the ray (x, y) and of its segment along z."""
-    if ray["dl"].size == 0 or ray["total_dl"] <= 0:
-        raise SystemExit("empty ray or non-positive total_dl")
-    if abs(ray["dl"].sum() - ray["total_dl"]) > 1e-3 * ray["total_dl"]:
-        raise SystemExit(f"path lengths sum to {ray['dl'].sum()}, expected {ray['total_dl']}")
+    if ray["dl"].size == 0 or not np.isfinite(ray["total_dl"]) or ray["total_dl"] <= 0:
+        raise SystemExit("empty ray or non-finite/non-positive total_dl")
+    dl_sum = float(ray["dl"].sum())
+    if not np.isfinite(dl_sum) or abs(dl_sum - ray["total_dl"]) > 1e-3 * ray["total_dl"]:
+        raise SystemExit(f"path lengths sum to {dl_sum}, expected {ray['total_dl']}")
 
     def pdist(a, b):
         d = np.abs(a - b)

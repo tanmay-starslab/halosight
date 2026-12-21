@@ -181,6 +181,8 @@ def test_uvb_sigma_hi_and_phi_gamma_edge_cases(tmp_path):
         ([2.0, 0.5], [1.0, 1.0]),
         ([0.1, 0.9], [1.0, 1.0]),
         ([1.1, 5.0], [1.0, 1.0]),
+        ([0.0, 2.0], [1.0, 1.0]),
+        ([-1.0, 2.0], [1.0, 1.0]),
         ([0.5, 2.0], [0.0, 1.0]),
         ([1.0, 2.0], [0.0, 0.0]),
         ([0.5, float("nan"), 2.0], [1.0, 1.0, 1.0]),
@@ -357,9 +359,15 @@ def test_salsa_fixture_snapshot_geometry_and_window(tmp_path):
     assert bsf.salsa_window(tau, pad=5) == (5, 16)
     assert bsf.salsa_window(tau, pad=50) == (0, 20)
 
-    # check_geometry rejects empty ray, non-positive total_dl, bad sum, and off-ray cell.
+    # check_geometry rejects empty ray, non-finite/non-positive total_dl, bad sum, and off-ray cell.
     with pytest.raises(SystemExit, match="empty ray"):
         bsf.check_geometry({"dl": np.array([]), "total_dl": 0.0, "ray_pos": np.zeros(3)}, {}, 100.0)
+    for bad_total in (0.0, -5.0, float("nan"), float("inf")):
+        with pytest.raises(SystemExit, match="non-positive total_dl"):
+            bsf.check_geometry({"dl": np.array([50.0, 50.0]), "total_dl": bad_total, "ray_pos": np.zeros(3)}, {}, 100.0)
+    for bad_dl in (np.array([10.0, 10.0]), np.array([50.0, float("nan")])):
+        with pytest.raises(SystemExit, match="path lengths sum"):
+            bsf.check_geometry({"dl": bad_dl, "total_dl": 100.0, "ray_pos": np.zeros(3)}, {}, 100.0)
     good_ray = {"dl": np.array([50.0, 50.0]), "total_dl": 100.0, "ray_pos": np.array([10.0, 10.0, 0.0])}
     good_cells = {
         "mass": np.array([1.0, 1.0]),
@@ -406,9 +414,13 @@ def test_salsa_live_index_offline(monkeypatch, capsys):
         if "/data/spectra/" in url:
             return html
         if "TNG50-1/files/abs_spectra" in url:
-            return json.dumps({"files": ["https://example/abs_spectra_TNG50-1_z0.1.hdf5", "https://example/abs_spectra_new.hdf5"]})
+            return json.dumps(
+                {"files": ["https://example/abs_spectra_TNG50-1_z0.1.hdf5", "https://example/abs_spectra_new.hdf5", 123]}
+            )
         if "TNG100-1/files/abs_spectra" in url:
             raise urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+        if "TNG100-1/files/abs_integrals" in url:
+            return "<html>not json</html>"
         if "TNG300-1/files/abs_spectra" in url:
             return json.dumps({"detail": "unexpected shape"})
         return json.dumps({"files": []})
@@ -423,4 +435,5 @@ def test_salsa_live_index_offline(monkeypatch, capsys):
         "integral_TNG50-1_z0.1.hdf5",
     ]
     assert "TNG100-1 abs_spectra: HTTP 403" in cap.err
+    assert "TNG100-1 abs_integrals: invalid JSON" in cap.err
     assert "TNG300-1 abs_spectra: missing 'files' list" in cap.err

@@ -121,7 +121,7 @@ def test_zero_byte_and_truncated_bundles_raise_assertion(tmp_path):
     with pytest.raises(AssertionError, match="bad magic"):
         batch.verify(str(bad_magic), gal)
 
-    # Missing columns while keeping enough bytes at the end for the trailer check.
+    # File truncated below minimum CGS1 size (fails size < min_size guard).
     trunc_cols = tmp_path / "trunc_cols.cgs1"
     raw = Path(gas).read_bytes()
     trunc_cols.write_bytes(raw[:-4])

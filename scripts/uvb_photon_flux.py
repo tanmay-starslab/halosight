@@ -45,8 +45,13 @@ def phi_gamma(nu_ryd: np.ndarray, j21: np.ndarray) -> tuple[float, float]:
     j21 = np.asarray(j21, dtype=np.float64)
     if nu_ryd.ndim != 1 or j21.ndim != 1 or nu_ryd.size != j21.size or nu_ryd.size < 2:
         raise ValueError("nu_ryd and j21 must be 1-D arrays of equal length >= 2")
-    if not (np.all(np.isfinite(nu_ryd)) and np.all(np.isfinite(j21)) and np.all(np.diff(nu_ryd) > 0)):
-        raise ValueError("nu_ryd must be finite and strictly increasing, and j21 must be finite")
+    if not (
+        np.all(np.isfinite(nu_ryd))
+        and np.all(np.isfinite(j21))
+        and nu_ryd[0] > 0.0
+        and np.all(np.diff(nu_ryd) > 0)
+    ):
+        raise ValueError("nu_ryd must be finite, positive, and strictly increasing, and j21 must be finite")
     if nu_ryd[0] > 1.0 or nu_ryd[-1] <= 1.0:
         raise ValueError("nu_ryd must cover 1.0 Ryd and extend above 1.0 Ryd")
     j = j21 * 1e-21
