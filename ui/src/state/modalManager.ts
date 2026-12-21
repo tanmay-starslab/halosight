@@ -110,20 +110,53 @@ export class ModalManager {
   private returnFocusTargets = new Map<string, HTMLElement | null>();
 
   register(modal: ManagedModal): () => void {
+    const prev = this.registry.get(modal.id);
     this.registry.set(modal.id, modal);
     if (modal.isOpen()) {
       ensureSharedModalStyles();
       this.pushToStackTop(modal.id);
+    } else if (prev && prev !== modal) {
+      this.openStack = this.openStack.filter((entry) => entry !== modal.id);
+      this.returnFocusTargets.delete(modal.id);
     }
     return () => {
-      this.unregister(modal.id);
+      if (this.registry.get(modal.id) === modal) {
+        this.unregister(modal.id);
+      }
     };
   }
 
+  private propagateFocusTargetAbove(
+    id: string,
+    closedEl: HTMLElement | undefined,
+    focusTarget: HTMLElement | null,
+    closedIdx: number,
+  ): void {
+    if (!focusTarget || closedIdx < 0) return;
+    for (let i = closedIdx; i < this.openStack.length; i += 1) {
+      const aboveId = this.openStack[i];
+      if (aboveId === id) continue;
+      const aboveModal = this.registry.get(aboveId);
+      if (!aboveModal || !aboveModal.isOpen()) continue;
+      const aboveTarget = this.returnFocusTargets.get(aboveId);
+      if (
+        (!aboveTarget || (closedEl && closedEl.contains(aboveTarget))) &&
+        !(aboveModal.el && aboveModal.el.contains(focusTarget))
+      ) {
+        this.returnFocusTargets.set(aboveId, focusTarget);
+      }
+      break;
+    }
+  }
+
   unregister(id: string): void {
+    const removed = this.registry.get(id);
+    const closedIdx = this.openStack.indexOf(id);
+    const focusTarget = this.returnFocusTargets.get(id) ?? null;
     this.registry.delete(id);
     this.openStack = this.openStack.filter((entry) => entry !== id);
     this.returnFocusTargets.delete(id);
+    this.propagateFocusTargetAbove(id, removed?.el, focusTarget, closedIdx);
   }
 
   getRegisteredIds(): string[] {
@@ -136,21 +169,33 @@ export class ModalManager {
    * participate in deterministic LIFO Escape dismissal.
    */
   syncOpenStack(): void {
-    // 1. Remove any modals that are no longer open
+    // 1. Remove any modals that are no longer open and deduplicate stack entries
+    const seen = new Set<string>();
     this.openStack = this.openStack.filter((id) => {
+      if (seen.has(id)) return false;
       const m = this.registry.get(id);
       const stillOpen = Boolean(m && m.isOpen());
       if (!stillOpen) {
         this.returnFocusTargets.delete(id);
+        return false;
       }
-      return stillOpen;
+      seen.add(id);
+      return true;
     });
 
     // 2. Append any registered modals that became open outside `manager.open()`
     for (const modal of this.registry.values()) {
-      if (modal.isOpen() && !this.openStack.includes(modal.id)) {
+      if (modal.isOpen() && !seen.has(modal.id)) {
         ensureSharedModalStyles();
+        seen.add(modal.id);
         this.openStack.push(modal.id);
+      }
+    }
+
+    // 3. Prune stale return-focus targets for modals that are no longer open
+    for (const id of this.returnFocusTargets.keys()) {
+      if (!seen.has(id)) {
+        this.returnFocusTargets.delete(id);
       }
     }
   }
@@ -229,7 +274,10 @@ export class ModalManager {
       if (modal.el && modal.el.contains(active)) {
         const willBeClosed = shouldCloseOthers && !modal.nonExclusive;
         if (willBeClosed) {
-          return resolveInheritedTarget(modal);
+          const inherited = resolveInheritedTarget(modal);
+          return targetModal?.el && inherited && targetModal.el.contains(inherited)
+            ? null
+            : inherited;
         }
         return resolveModalOpenerElement(active);
       }
@@ -245,18 +293,23 @@ export class ModalManager {
     const modal = this.registry.get(id);
     if (!modal) return;
     ensureSharedModalStyles();
+    const alreadyOnStack = this.openStack.includes(id);
+    const alreadyTop = this.openStack[this.openStack.length - 1] === id;
     const shouldCloseOthers = Boolean(opts?.closeOthers && !modal.nonExclusive);
-    const triggerFocus = !this.returnFocusTargets.has(id)
+    const needsTrigger = !alreadyOnStack || !this.returnFocusTargets.has(id);
+    const triggerFocus = needsTrigger
       ? this.captureFocusTargetForOpen(id, shouldCloseOthers)
       : null;
     if (shouldCloseOthers) {
       this.closeAll({ except: id, silent: true });
     }
-    if (!this.returnFocusTargets.has(id)) {
+    if (needsTrigger) {
       this.returnFocusTargets.set(id, triggerFocus);
     }
     this.pushToStackTop(id);
-    this.notifyModalOpened(id);
+    if (!alreadyOnStack || !alreadyTop) {
+      this.notifyModalOpened(id);
+    }
   }
 
   /**
@@ -266,25 +319,33 @@ export class ModalManager {
   open(id: string, openAction: () => void, opts?: { closeOthers?: boolean }): void {
     ensureSharedModalStyles();
     const modal = this.registry.get(id);
+    const wasOpen = Boolean(modal?.isOpen());
+    const alreadyOnStack = this.openStack.includes(id);
+    const alreadyTop = this.openStack[this.openStack.length - 1] === id;
     const shouldCloseOthers = opts?.closeOthers !== false && !(modal?.nonExclusive ?? false);
-    const triggerFocus = this.captureFocusTargetForOpen(id, shouldCloseOthers);
+    const shouldCaptureFocus = !wasOpen || !alreadyOnStack || !this.returnFocusTargets.has(id);
+    const triggerFocus = shouldCaptureFocus
+      ? this.captureFocusTargetForOpen(id, shouldCloseOthers)
+      : null;
     if (shouldCloseOthers) {
       this.closeAll({ except: id, silent: true });
     }
-    if (triggerFocus || !this.returnFocusTargets.has(id)) {
+    if (shouldCaptureFocus) {
       this.returnFocusTargets.set(id, triggerFocus);
     }
     this.pushToStackTop(id);
     try {
       openAction();
     } catch (err) {
-      if (!modal?.isOpen()) {
+      if (!this.registry.get(id)?.isOpen()) {
         this.openStack = this.openStack.filter((entry) => entry !== id);
         this.returnFocusTargets.delete(id);
       }
       throw err;
     }
-    this.notifyModalOpened(id);
+    if (!wasOpen || !alreadyOnStack || !alreadyTop) {
+      this.notifyModalOpened(id);
+    }
   }
 
   private notifyModalOpened(id: string): void {
@@ -312,12 +373,8 @@ export class ModalManager {
     this.openStack = this.openStack.filter((entry) => entry !== id);
     this.returnFocusTargets.delete(id);
     // Preserve outer trigger if a lower modal closes while a nested modal above it stays open.
-    if (!wasTop && closedIdx >= 0 && closedIdx < this.openStack.length && focusTarget) {
-      const aboveId = this.openStack[closedIdx];
-      const aboveTarget = this.returnFocusTargets.get(aboveId);
-      if (!aboveTarget || (modal.el && modal.el.contains(aboveTarget))) {
-        this.returnFocusTargets.set(aboveId, focusTarget);
-      }
+    if (!wasTop) {
+      this.propagateFocusTargetAbove(id, modal.el, focusTarget, closedIdx);
     }
     modal.close(opts?.silent ? { silent: true } : undefined);
 
@@ -334,6 +391,7 @@ export class ModalManager {
       if (targetInParent || (parentModal.el && parentModal.suppressShortcuts !== false)) {
         if (typeof document !== 'undefined') {
           scheduleFocusWork(() => {
+            if (this.registry.get(parentModal.id) !== parentModal) return;
             if (this.getTopOpenModal()?.id !== parentModal.id) return;
             if (!isFocusLostFromClosedModal(modal.el)) return;
             if (
@@ -378,14 +436,16 @@ export class ModalManager {
       restoreElementFocus(
         focusTarget,
         modal.el,
-        () => !this.hasOpenModal({ shortcutSuppressingOnly: true }),
+        () =>
+          !this.registry.get(id)?.isOpen() &&
+          !this.hasOpenModal({ shortcutSuppressingOnly: true }),
       );
     }
     return true;
   }
 
   /**
-   * Close all open registered modals (respecting `except` and `nonExclusive`).
+   * Close all open registered modals in LIFO order (respecting `except` and `nonExclusive`).
    * Returns the number of modals closed.
    */
   closeAll(opts?: {
@@ -398,15 +458,44 @@ export class ModalManager {
     const includeNonExclusive = opts?.includeNonExclusive ?? false;
     let closedCount = 0;
 
-    for (const modal of this.registry.values()) {
-      if (modal.id === exceptId) continue;
+    // Close top-to-bottom along openStack first, then sweep remaining registered modals.
+    const orderedIds: string[] = [];
+    const queued = new Set<string>();
+    for (let i = this.openStack.length - 1; i >= 0; i -= 1) {
+      const id = this.openStack[i];
+      if (!queued.has(id)) {
+        queued.add(id);
+        orderedIds.push(id);
+      }
+    }
+    for (const id of this.registry.keys()) {
+      if (!queued.has(id)) {
+        queued.add(id);
+        orderedIds.push(id);
+      }
+    }
+
+    for (const id of orderedIds) {
+      if (id === exceptId) continue;
+      const modal = this.registry.get(id);
+      if (!modal) {
+        this.openStack = this.openStack.filter((entry) => entry !== id);
+        this.returnFocusTargets.delete(id);
+        continue;
+      }
       if (modal.nonExclusive && !includeNonExclusive) continue;
-      if (modal.isOpen()) {
+      const wasOpen = modal.isOpen();
+      const closedIdx = this.openStack.indexOf(id);
+      const focusTarget = this.returnFocusTargets.get(id) ?? null;
+      this.openStack = this.openStack.filter((entry) => entry !== id);
+      this.returnFocusTargets.delete(id);
+      if (exceptId !== undefined && wasOpen) {
+        this.propagateFocusTargetAbove(id, modal.el, focusTarget, closedIdx);
+      }
+      if (wasOpen) {
         modal.close(silent ? { silent: true } : undefined);
         closedCount += 1;
       }
-      this.openStack = this.openStack.filter((entry) => entry !== modal.id);
-      this.returnFocusTargets.delete(modal.id);
     }
     return closedCount;
   }

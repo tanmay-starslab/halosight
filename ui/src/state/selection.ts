@@ -224,6 +224,112 @@ function pointOnSegment2D(
   return dist <= eps;
 }
 
+function hasOwn(obj: object, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function dedupeNonEmptyIds(ids: readonly string[]): string[] {
+  if (!Array.isArray(ids)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ids) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (trimmed.length === 0 || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function clonePredicate(pred: SelectionPredicate): SelectionPredicate {
+  if (pred.kind === 'polygon2d') {
+    return {
+      ...pred,
+      vertices: Array.isArray(pred.vertices)
+        ? pred.vertices.map(([x, y]) => [x, y] as [number, number])
+        : [],
+    };
+  }
+  return { ...pred };
+}
+
+function cloneSubset(sub: SelectionSubset): SelectionSubset {
+  return {
+    ...sub,
+    predicates: Array.isArray(sub.predicates) ? sub.predicates.map(clonePredicate) : [],
+  };
+}
+
+function cloneCatalogBrush(brush: CatalogBrushSelection): CatalogBrushSelection {
+  const matchedIds = dedupeNonEmptyIds(brush.matchedIds);
+  const rawTotal = brush.totalCount;
+  const totalCount =
+    typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal >= 0
+      ? Math.max(matchedIds.length, Math.trunc(rawTotal))
+      : matchedIds.length;
+  return {
+    ...brush,
+    matchedIds,
+    totalCount,
+    ...(brush.vertices
+      ? { vertices: brush.vertices.map(([x, y]) => [x, y] as [number, number]) }
+      : {}),
+  };
+}
+
+function cloneSubsetSummary(summary: SubsetSummary): SubsetSummary {
+  return {
+    ...summary,
+    bbox_kpc: summary.bbox_kpc
+      ? ([...summary.bbox_kpc] as [number, number, number, number, number, number])
+      : null,
+  };
+}
+
+function cloneEvaluation(ev: SelectionEvaluateResponse): SelectionEvaluateResponse {
+  return {
+    ...ev,
+    combined: cloneSubsetSummary(ev.combined),
+    per_subset: Array.isArray(ev.per_subset)
+      ? ev.per_subset.map((p) => ({ ...p, summary: cloneSubsetSummary(p.summary) }))
+      : [],
+    ion_contributions: Array.isArray(ev.ion_contributions)
+      ? ev.ion_contributions.map((c) => ({ ...c }))
+      : [],
+    matched_los_indices: Array.isArray(ev.matched_los_indices)
+      ? [...ev.matched_los_indices]
+      : [],
+    matched_sightline_indices: Array.isArray(ev.matched_sightline_indices)
+      ? [...ev.matched_sightline_indices]
+      : [],
+    preview_cloud_xyz: Array.isArray(ev.preview_cloud_xyz)
+      ? ev.preview_cloud_xyz.map(([x, y, z]) => [x, y, z] as [number, number, number])
+      : [],
+    ...(ev.subset_ion_profiles
+      ? {
+          subset_ion_profiles: ev.subset_ion_profiles.map((p) => ({
+            ...p,
+            velocity_kms: Array.isArray(p.velocity_kms) ? [...p.velocity_kms] : [],
+            tau_subset: Array.isArray(p.tau_subset) ? [...p.tau_subset] : [],
+            flux_subset: Array.isArray(p.flux_subset) ? [...p.flux_subset] : [],
+            tau_total: Array.isArray(p.tau_total) ? [...p.tau_total] : [],
+            flux_total: Array.isArray(p.flux_total) ? [...p.flux_total] : [],
+          })),
+        }
+      : {}),
+  };
+}
+
+function cloneSelectionState(state: SelectionState): SelectionState {
+  return {
+    ...state,
+    subsets: state.subsets.map(cloneSubset),
+    evaluation: state.evaluation ? cloneEvaluation(state.evaluation) : null,
+    catalogBrush: state.catalogBrush ? cloneCatalogBrush(state.catalogBrush) : null,
+  };
+}
+
 export function pointInPolygon2D(
   px: number,
   py: number,
@@ -236,6 +342,7 @@ export function pointInPolygon2D(
   let maxY = -Infinity;
   for (let i = 0; i < vertices.length; i++) {
     const [vx, vy] = vertices[i];
+    if (!Number.isFinite(vx) || !Number.isFinite(vy)) return false;
     if (vx < minX) minX = vx;
     if (vx > maxX) maxX = vx;
     if (vy < minY) minY = vy;
@@ -268,6 +375,7 @@ export function evaluatePredicateOnPoint(
   fields: PointFieldRecord,
 ): boolean {
   if (pred.kind === 'box2d') {
+    if (!hasOwn(fields, pred.x_field) || !hasOwn(fields, pred.y_field)) return false;
     const x = fields[pred.x_field];
     const y = fields[pred.y_field];
     if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) {
@@ -280,6 +388,7 @@ export function evaluatePredicateOnPoint(
     return x >= xLo && x <= xHi && y >= yLo && y <= yHi;
   }
   if (pred.kind === 'polygon2d') {
+    if (!hasOwn(fields, pred.x_field) || !hasOwn(fields, pred.y_field)) return false;
     const x = fields[pred.x_field];
     const y = fields[pred.y_field];
     if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) {
@@ -288,6 +397,7 @@ export function evaluatePredicateOnPoint(
     return pointInPolygon2D(x, y, pred.vertices);
   }
   if (pred.kind === 'range1d') {
+    if (!hasOwn(fields, pred.field)) return false;
     const v = fields[pred.field];
     if (typeof v !== 'number' || !Number.isFinite(v)) return false;
     const lo = Math.min(pred.min, pred.max);
@@ -451,7 +561,7 @@ class SelectionStore {
   private lastContext: EvaluateContext = {};
 
   get(): SelectionState {
-    return this.state;
+    return cloneSelectionState(this.state);
   }
 
   subscribe(listener: SelectionListener): () => void {
@@ -464,7 +574,7 @@ class SelectionStore {
   private emit(): void {
     for (const fn of this.listeners) {
       try {
-        fn(this.state);
+        fn(cloneSelectionState(this.state));
       } catch {
         // isolate UI subscribers
       }
@@ -507,11 +617,13 @@ class SelectionStore {
       SUBSET_PALETTE[nextIdx % SUBSET_PALETTE.length];
 
     const op: SubsetOp = isReplace ? 'union' : mode;
+    const clonedPredicate = clonePredicate(predicate);
+    const rawName = typeof opts?.name === 'string' && opts.name.trim().length > 0 ? opts.name : null;
     const subset: SelectionSubset = {
       id: `sub-${++this.seq}`,
-      name: opts?.name ?? inferSubsetName(predicate, nextIdx),
+      name: rawName ?? inferSubsetName(clonedPredicate, nextIdx),
       color,
-      predicates: [predicate],
+      predicates: [clonedPredicate],
       combine_op: op,
       enabled: true,
       origin: opts?.origin ?? 'phase',
@@ -534,10 +646,10 @@ class SelectionStore {
     };
     this.emit();
     if (opts?.context) {
-      this.lastContext = opts.context;
+      this.lastContext = { ...opts.context };
     }
-    void this.evaluateWithBackend(opts?.context ?? this.lastContext);
-    return subset;
+    void this.evaluateWithBackend(opts?.context ? { ...opts.context } : this.lastContext);
+    return cloneSubset(subset);
   }
 
   /**
@@ -612,21 +724,34 @@ class SelectionStore {
   }
 
   toggleSubset(id: string): void {
+    if (typeof id !== 'string' || id.trim().length === 0) return;
+    if (!this.state.subsets.some((s) => s.id === id)) return;
     const next = this.state.subsets.map((s) =>
       s.id === id ? { ...s, enabled: !s.enabled } : s,
     );
-    this.state = { ...this.state, subsets: next };
-    this.emit();
     if (next.some((s) => s.enabled)) {
+      this.state = { ...this.state, subsets: next };
+      this.emit();
       void this.evaluateWithBackend(this.lastContext);
     } else {
-      this.state = { ...this.state, evaluation: null };
+      this.evalAbort?.abort();
+      this.evalAbort = null;
+      this.evalReqSeq += 1;
+      this.state = {
+        ...this.state,
+        subsets: next,
+        evaluation: null,
+        evaluating: false,
+        lastError: null,
+      };
       this.emit();
       this.broadcast3dMask();
     }
   }
 
   cycleSubsetOp(id: string): void {
+    if (typeof id !== 'string' || id.trim().length === 0) return;
+    if (!this.state.subsets.some((s) => s.id === id)) return;
     const order: SubsetOp[] = ['union', 'intersect', 'subtract', 'invert'];
     const next = this.state.subsets.map((s) => {
       if (s.id !== id) return s;
@@ -636,11 +761,15 @@ class SelectionStore {
     });
     this.state = { ...this.state, subsets: next };
     this.emit();
-    void this.evaluateWithBackend(this.lastContext);
+    if (next.some((s) => s.enabled)) {
+      void this.evaluateWithBackend(this.lastContext);
+    }
   }
 
   removeSubset(id: string): void {
+    if (typeof id !== 'string' || id.trim().length === 0) return;
     const next = this.state.subsets.filter((s) => s.id !== id);
+    if (next.length === this.state.subsets.length) return;
     if (next.length === 0) {
       this.clearAll();
       return;
@@ -651,13 +780,14 @@ class SelectionStore {
   }
 
   setCatalogBrush(brush: CatalogBrushSelection | null): void {
-    this.state = { ...this.state, catalogBrush: brush };
+    this.state = { ...this.state, catalogBrush: brush ? cloneCatalogBrush(brush) : null };
     this.emit();
   }
 
   clearAll(): void {
     this.evalAbort?.abort();
     this.evalAbort = null;
+    this.evalReqSeq += 1;
     this.state = {
       ...this.state,
       subsets: [],
@@ -674,6 +804,9 @@ class SelectionStore {
     this.lastContext = { ...this.lastContext, ...context };
     const enabled = this.state.subsets.filter((s) => s.enabled);
     if (enabled.length === 0) {
+      this.evalAbort?.abort();
+      this.evalAbort = null;
+      this.evalReqSeq += 1;
       this.state = { ...this.state, evaluation: null, evaluating: false, lastError: null };
       this.emit();
       this.broadcast3dMask();
@@ -716,8 +849,10 @@ class SelectionStore {
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
-      const data = (await resp.json()) as SelectionEvaluateResponse;
+      const rawData = (await resp.json()) as SelectionEvaluateResponse;
       if (reqId !== this.evalReqSeq || ctrl.signal.aborted) return null;
+      const data = cloneEvaluation(rawData);
+      if (this.evalAbort === ctrl) this.evalAbort = null;
       this.state = {
         ...this.state,
         evaluation: data,
@@ -726,9 +861,10 @@ class SelectionStore {
       };
       this.emit();
       this.broadcast3dMask();
-      return data;
+      return cloneEvaluation(data);
     } catch (err) {
-      if (ctrl.signal.aborted) return null;
+      if (reqId !== this.evalReqSeq || ctrl.signal.aborted) return null;
+      if (this.evalAbort === ctrl) this.evalAbort = null;
       this.state = {
         ...this.state,
         evaluating: false,
