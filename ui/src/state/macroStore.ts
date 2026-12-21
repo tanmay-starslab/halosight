@@ -670,7 +670,7 @@ export function validateMacroStepKind(
 function validateMacroStep(
   raw: unknown,
   idx: number,
-): { ok: true; value: MacroStep } | { ok: false; error: string } {
+): { ok: true; value: MacroStep; hasExplicitId: boolean } | { ok: false; error: string } {
   if (!isPlainObject(raw)) {
     return { ok: false, error: `Malformed step at index ${idx}: expected a plain object` };
   }
@@ -704,16 +704,40 @@ function validateMacroStep(
   if (!kindRes.ok) {
     return { ok: false, error: `Malformed step at index ${idx}: ${kindRes.error}` };
   }
+  const explicitId = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : null;
   return {
     ok: true,
+    hasExplicitId: explicitId !== null,
     value: {
-      id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : `step-${idx + 1}`,
+      id: explicitId ?? `step-${idx + 1}`,
       label: typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : `Step ${idx + 1}`,
       enabled: typeof raw.enabled === 'boolean' ? raw.enabled : true,
       timestamp_iso: typeof raw.timestamp_iso === 'string' ? raw.timestamp_iso : null,
       kind: kindRes.value,
     },
   };
+}
+
+function allocateUniqueStepId(usedIds: Set<string>, preferredNum: number): string {
+  let n = Math.max(1, preferredNum);
+  let candidate = `step-${n}`;
+  while (usedIds.has(candidate)) {
+    n += 1;
+    candidate = `step-${n}`;
+  }
+  usedIds.add(candidate);
+  return candidate;
+}
+
+function finalizeValidatedSteps(
+  drafts: Array<{ step: MacroStep; hasExplicitId: boolean }>,
+  usedIds: Set<string>,
+): MacroStep[] {
+  return drafts.map((draft, idx) =>
+    draft.hasExplicitId
+      ? draft.step
+      : { ...draft.step, id: allocateUniqueStepId(usedIds, idx + 1) },
+  );
 }
 
 function validateMacroParamEntry(
@@ -902,7 +926,7 @@ export function describeMacroStep(step: MacroStep): string {
   }
 }
 
-export function stepKindBadge(kind: MacroStepKind['type']): string {
+export function stepKindBadge(kind?: MacroStepKind['type'] | string | null): string {
   switch (kind) {
     case 'load_snapshot':
       return 'LOAD';
@@ -1081,7 +1105,7 @@ export class MacroStore {
 
   private emit(): void {
     this.persistToSession();
-    for (const listener of [...this.listeners]) {
+    for (const listener of Array.from(this.listeners)) {
       if (this.listeners.has(listener)) {
         listener(this.state);
       }
@@ -1114,7 +1138,13 @@ export class MacroStore {
     try {
       if (typeof sessionStorage === 'undefined') return;
       const raw = sessionStorage.getItem(SESSION_STORAGE_KEY);
-      if (!raw || utf8ByteLength(raw) > MAX_MACRO_BUNDLE_BYTES) return;
+      if (
+        !raw ||
+        raw.length > MAX_MACRO_BUNDLE_BYTES ||
+        utf8ByteLength(raw) > MAX_MACRO_BUNDLE_BYTES
+      ) {
+        return;
+      }
       const parsed = JSON.parse(raw) as Partial<MacroStoreState> | null;
       if (!isPlainObject(parsed)) return;
       if (typeof parsed.title === 'string' && parsed.title.trim()) {
@@ -1127,14 +1157,23 @@ export class MacroStore {
         this.state.activeObjectSummary = parsed.activeObjectSummary;
       }
       if (Array.isArray(parsed.steps)) {
-        const cleanSteps: MacroStep[] = [];
-        for (let idx = 0; idx < Math.min(parsed.steps.length, MAX_STEPS); idx++) {
+        const drafts: Array<{ step: MacroStep; hasExplicitId: boolean }> = [];
+        const usedIds = new Set<string>();
+        const limit = Math.min(parsed.steps.length, MAX_STEPS);
+        for (let idx = 0; idx < limit; idx++) {
           const validated = validateMacroStep(parsed.steps[idx], idx);
-          if (validated.ok) {
-            cleanSteps.push(validated.value);
+          if (!validated.ok) continue;
+          let hasExplicitId = validated.hasExplicitId;
+          if (hasExplicitId) {
+            if (usedIds.has(validated.value.id)) {
+              hasExplicitId = false;
+            } else {
+              usedIds.add(validated.value.id);
+            }
           }
+          drafts.push({ step: validated.value, hasExplicitId });
         }
-        this.state.steps = cleanSteps;
+        this.state.steps = finalizeValidatedSteps(drafts, usedIds);
         this.seq = this.state.steps.length + 1;
       }
       if (parsed.paramOverrides && typeof parsed.paramOverrides === 'object') {
@@ -1225,8 +1264,12 @@ export class MacroStore {
       return null;
     }
 
+    let id = `step-${this.seq++}-${now.toString(36).slice(-4)}`;
+    while (steps.some((s) => s.id === id)) {
+      id = `step-${this.seq++}-${now.toString(36).slice(-4)}`;
+    }
     const step: MacroStep = {
-      id: `step-${this.seq++}-${now.toString(36).slice(-4)}`,
+      id,
       label,
       enabled: true,
       timestamp_iso: ts,
@@ -1333,6 +1376,12 @@ export class MacroStore {
     if (typeof rawJson !== 'string' || !rawJson.trim()) {
       return { ok: false, error: 'Macro bundle is empty or not valid text' };
     }
+    if (rawJson.length > MAX_MACRO_BUNDLE_BYTES) {
+      return {
+        ok: false,
+        error: `Macro bundle size (>= ${rawJson.length} bytes) exceeds maximum allowed (${MAX_MACRO_BUNDLE_BYTES} bytes)`,
+      };
+    }
     const byteLength = utf8ByteLength(rawJson);
     if (byteLength > MAX_MACRO_BUNDLE_BYTES) {
       return {
@@ -1389,14 +1438,25 @@ export class MacroStore {
           error: `Pipeline has ${parsed.steps.length} steps, exceeding maximum allowed (${MAX_STEPS})`,
         };
       }
-      const cleanSteps: MacroStep[] = [];
+      const drafts: Array<{ step: MacroStep; hasExplicitId: boolean }> = [];
+      const usedIds = new Set<string>();
       for (let idx = 0; idx < parsed.steps.length; idx++) {
         const validated = validateMacroStep(parsed.steps[idx], idx);
         if (!validated.ok) {
           return { ok: false, error: validated.error };
         }
-        cleanSteps.push(validated.value);
+        if (validated.hasExplicitId) {
+          if (usedIds.has(validated.value.id)) {
+            return {
+              ok: false,
+              error: `Malformed step at index ${idx}: duplicate step id "${validated.value.id}"`,
+            };
+          }
+          usedIds.add(validated.value.id);
+        }
+        drafts.push({ step: validated.value, hasExplicitId: validated.hasExplicitId });
       }
+      const cleanSteps = finalizeValidatedSteps(drafts, usedIds);
       const paramsCheck = validateParamOverrides(parsed.params);
       if (!paramsCheck.ok) {
         return { ok: false, error: paramsCheck.error };

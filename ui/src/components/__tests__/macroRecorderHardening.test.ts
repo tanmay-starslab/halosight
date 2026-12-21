@@ -605,6 +605,186 @@ describe('MacroRecorderModal & MacroStore behavioral hardening (HappyDOM)', () =
     });
   });
 
+  it('rejects duplicate explicit step IDs and prevents explicit/default step ID collisions during import, session restore, and replay', async () => {
+    const storeInstance = new MacroStore();
+    storeInstance.recordStep(
+      'Baseline Step',
+      { type: 'set_camera', preset: 'iso' },
+      { force: true },
+    );
+
+    // 1. Duplicate explicit IDs rejected atomically without mutating store
+    const dupRes = storeInstance.importBundle(
+      JSON.stringify({
+        schema_version: '1.0',
+        title: 'Duplicate IDs',
+        steps: [
+          { id: 'dup-1', label: 'First', kind: { type: 'set_camera', preset: 'edge-on' } },
+          { id: ' dup-1 ', label: 'Second', kind: { type: 'set_camera', preset: 'face-on' } },
+        ],
+      }),
+    );
+    assert.equal(dupRes.ok, false);
+    assert.match(dupRes.error ?? '', /duplicate step id "dup-1"/);
+    assert.equal(storeInstance.get().steps.length, 1);
+    assert.equal(storeInstance.get().steps[0].label, 'Baseline Step');
+
+    // 2. Explicit `step-2` followed by omitted ID generates non-colliding fallback ID
+    const forwardCollisionRes = storeInstance.importBundle(
+      JSON.stringify({
+        schema_version: '1.0',
+        title: 'Explicit then implicit',
+        steps: [
+          { id: 'step-2', label: 'First', kind: { type: 'set_camera', preset: 'edge-on' } },
+          { label: 'Second (implicit step-2)', kind: { type: 'set_camera', preset: 'face-on' } },
+        ],
+      }),
+    );
+    assert.equal(forwardCollisionRes.ok, true);
+    assert.equal(forwardCollisionRes.stepCount, 2);
+    const forwardIds = storeInstance.get().steps.map((s) => s.id);
+    assert.equal(new Set(forwardIds).size, 2);
+    assert.equal(forwardIds[0], 'step-2');
+
+    // 3. Omitted ID followed by explicit `step-1` generates non-colliding fallback ID
+    const reverseCollisionRes = storeInstance.importBundle(
+      JSON.stringify({
+        schema_version: '1.0',
+        title: 'Implicit then explicit',
+        steps: [
+          { label: 'First (implicit step-1)', kind: { type: 'set_camera', preset: 'edge-on' } },
+          { id: 'step-1', label: 'Second', kind: { type: 'set_camera', preset: 'face-on' } },
+        ],
+      }),
+    );
+    assert.equal(reverseCollisionRes.ok, true);
+    const reverseIds = storeInstance.get().steps.map((s) => s.id);
+    assert.equal(new Set(reverseIds).size, 2);
+    assert.equal(reverseIds[1], 'step-1');
+
+    // 4. restoreFromSession() deduplicates duplicate explicit IDs & avoids explicit/default collisions
+    const prevSession = globalThis.sessionStorage;
+    const mem = new Map<string, string>();
+    Object.defineProperty(globalThis, 'sessionStorage', {
+      configurable: true,
+      value: {
+        getItem: (k: string) => mem.get(k) ?? null,
+        setItem: (k: string, v: string) => void mem.set(k, v),
+        removeItem: (k: string) => void mem.delete(k),
+      },
+    });
+    try {
+      mem.set(
+        'cgs_macro_recorder_v1',
+        JSON.stringify({
+          title: 'Session Collisions',
+          steps: [
+            { id: 'step-2', label: 'S1', kind: { type: 'set_camera', preset: 'edge-on' } },
+            { id: 'step-2', label: 'S2', kind: { type: 'set_camera', preset: 'face-on' } },
+            { label: 'S3', kind: { type: 'set_camera', preset: 'iso' } },
+          ],
+        }),
+      );
+      const restored = new MacroStore();
+      assert.equal(restored.get().steps.length, 3);
+      const restoredIds = restored.get().steps.map((s) => s.id);
+      assert.equal(new Set(restoredIds).size, 3);
+      assert.deepEqual(
+        restored.get().steps.map((s) => s.label),
+        ['S1', 'S2', 'S3'],
+      );
+    } finally {
+      Object.defineProperty(globalThis, 'sessionStorage', { value: prevSession, configurable: true });
+    }
+
+    // 5. HappyDOM replay of imported explicit/default collision bundle executes both distinct steps in order
+    await withDom(async ({ document }) => {
+      const restoreFetch = stubCompileFetch();
+      const replayedLabels: string[] = [];
+      macroStore.clear();
+      const importRes = macroStore.importBundle(
+        JSON.stringify({
+          schema_version: '1.0',
+          title: 'Replay Distinct Steps',
+          steps: [
+            { id: 'step-2', label: 'First', kind: { type: 'set_camera', preset: 'edge-on' } },
+            { label: 'Second (implicit step-2)', kind: { type: 'set_camera', preset: 'face-on' } },
+          ],
+        }),
+      );
+      assert.equal(importRes.ok, true);
+
+      const modal = new MacroRecorderModal({
+        stepDelayMs: 0,
+        stepTimeoutMs: 500,
+        onReplayStep: async (step) => {
+          replayedLabels.push(step.label);
+          return { applied: true };
+        },
+      });
+      try {
+        document.body.appendChild(modal.el);
+        modal.open();
+        modal.el.querySelector<HTMLButtonElement>('[data-action="replay"]')!.click();
+        await new Promise((r) => setTimeout(r, 30));
+
+        assert.deepEqual(replayedLabels, ['First', 'Second (implicit step-2)']);
+        const status = modal.el.querySelector('[data-slot="status"]')?.textContent ?? '';
+        assert.match(status, /Replayed 2 steps cleanly/);
+      } finally {
+        modal.destroy();
+        restoreFetch();
+      }
+    });
+
+    // 6. Disabling a subsequent step mid-replay decrements total in completion summary
+    await withDom(async ({ document }) => {
+      const restoreFetch = stubCompileFetch();
+      macroStore.clear();
+      const s1 = macroStore.recordStep('Step One', { type: 'set_camera', preset: 'edge-on' }, { force: true })!;
+      const s2 = macroStore.recordStep('Step Two', { type: 'load_snapshot', object_id: 'cgm-472' }, { force: true })!;
+      const s3 = macroStore.recordStep(
+        'Step Three',
+        {
+          type: 'cast_sightline',
+          impact_kpc: 45,
+          azimuth_deg: 0,
+          inclination_deg: 60,
+          ion: 'OVI',
+          resolving_power: 18000,
+          snr: 25,
+        },
+        { force: true },
+      )!;
+      const modal = new MacroRecorderModal({
+        stepDelayMs: 0,
+        stepTimeoutMs: 500,
+        onReplayStep: async (step) => {
+          if (step.id === s1.id) {
+            macroStore.toggleStep(s2.id);
+            return { applied: true };
+          }
+          if (step.id === s3.id) {
+            return { applied: false, detail: 'Missing sightline target' };
+          }
+          return { applied: true };
+        },
+      });
+      try {
+        document.body.appendChild(modal.el);
+        modal.open();
+        modal.el.querySelector<HTMLButtonElement>('[data-action="replay"]')!.click();
+        await new Promise((r) => setTimeout(r, 30));
+
+        const status = modal.el.querySelector('[data-slot="status"]')?.textContent ?? '';
+        assert.match(status, /Replayed 1\/2 steps \(1 skipped:/);
+      } finally {
+        modal.destroy();
+        restoreFetch();
+      }
+    });
+  });
+
   it('obeys UI taste rules (no middle dots, bullets, pipes, emoji, or native title= attributes)', async () => {
     await withDom(async ({ document }) => {
       const restoreFetch = stubCompileFetch();
@@ -625,6 +805,7 @@ describe('MacroRecorderModal & MacroStore behavioral hardening (HappyDOM)', () =
         assert.equal(html.includes('\u00b7'), false, 'must not contain middle dot U+00B7');
         assert.equal(html.includes('\u2022'), false, 'must not contain bullet U+2022');
         assert.equal(html.includes(' | '), false, 'must not contain pipe separator');
+        assert.equal(/\p{Extended_Pictographic}/u.test(html), false, 'must not contain emoji');
         assert.equal(/\stitle=/.test(html), false, 'must not use native title= attribute');
       } finally {
         modal.destroy();

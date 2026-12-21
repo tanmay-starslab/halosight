@@ -1015,10 +1015,10 @@ export class MacroRecorderModal {
   }
 
   private clearActiveTimers(): void {
-    for (const id of [...this.activeTimers]) {
+    for (const id of this.activeTimers) {
       clearTimeout(id);
-      this.activeTimers.delete(id);
     }
+    this.activeTimers.clear();
   }
 
   isOpen(): boolean {
@@ -1311,7 +1311,8 @@ export class MacroRecorderModal {
       'click',
       () => {
         const obj = store.get().activeObject;
-        const nowRec = macroStore.toggleRecording(`${obj.name} (${obj.scale})`);
+        const summary = obj ? `${obj.name} (${obj.scale})` : undefined;
+        const nowRec = macroStore.toggleRecording(summary);
         uisfx.play(nowRec ? 'toggle-on' : 'toggle-off');
         this.opts.onNotify?.(
           nowRec ? 'Macro recording started' : 'Macro recording stopped',
@@ -1508,7 +1509,7 @@ export class MacroRecorderModal {
               <div class="mrm-step-main">
                 <div class="mrm-step-top">
                   <span class="mrm-step-idx">#${idx + 1}</span>
-                  <span class="mrm-kind-pill">${escapeHtml(stepKindBadge(step.kind.type))}</span>
+                  <span class="mrm-kind-pill">${escapeHtml(stepKindBadge(step.kind?.type))}</span>
                   <span class="mrm-step-label" data-tooltip="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
                 </div>
                 <div class="mrm-step-meta" data-tooltip="${escapeHtml(describeMacroStep(step))}">${escapeHtml(describeMacroStep(step))}</div>
@@ -2020,9 +2021,10 @@ export class MacroRecorderModal {
   private async executeReplaySteps(
     enabledSteps: MacroStep[],
     signal: AbortSignal,
-  ): Promise<{ applied: number; skipped: number; issues: string[] }> {
+  ): Promise<{ applied: number; skipped: number; total: number; issues: string[] }> {
     let applied = 0;
     let skipped = 0;
+    let total = enabledSteps.length;
     const issues: string[] = [];
     const delayMs =
       typeof this.opts.stepDelayMs === 'number' &&
@@ -2043,6 +2045,7 @@ export class MacroRecorderModal {
         continue;
       }
       if (!liveStep.enabled) {
+        total = Math.max(0, total - 1);
         continue;
       }
 
@@ -2067,7 +2070,7 @@ export class MacroRecorderModal {
       const waited = await this.sleepWithSignal(delayMs, signal);
       if (!waited || signal.aborted || !this.openState || this.destroyed) break;
     }
-    return { applied, skipped, issues };
+    return { applied, skipped, total, issues };
   }
 
   private finishReplayResult(
@@ -2076,6 +2079,11 @@ export class MacroRecorderModal {
     total: number,
     issues: string[],
   ): void {
+    if (total === 0 && applied === 0 && skipped === 0) {
+      if (this.statusEl) this.statusEl.textContent = 'Replay finished: no enabled steps remaining';
+      this.opts.onNotify?.('Pipeline replay complete', 'No enabled steps remaining');
+      return;
+    }
     if (applied === 0 && skipped > 0) {
       const detail = issues.join('; ') || 'No steps could be applied';
       if (this.statusEl) {
@@ -2116,9 +2124,9 @@ export class MacroRecorderModal {
     if (wasRecording) macroStore.stop();
 
     try {
-      const { applied, skipped, issues } = await this.executeReplaySteps(enabledSteps, ctrl.signal);
+      const { applied, skipped, total, issues } = await this.executeReplaySteps(enabledSteps, ctrl.signal);
       if (!ctrl.signal.aborted && this.openState && !this.destroyed) {
-        this.finishReplayResult(applied, skipped, enabledSteps.length, issues);
+        this.finishReplayResult(applied, skipped, total, issues);
       }
     } catch (err) {
       if (!ctrl.signal.aborted && this.openState && !this.destroyed) {
