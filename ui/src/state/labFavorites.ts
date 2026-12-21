@@ -85,7 +85,10 @@ export function normalizeFavoriteKey(id: string): string {
   const clean = id.trim();
   if (!clean) return '';
   if (clean.toLowerCase().startsWith('toolkit:')) {
-    const rawTk = clean.slice('toolkit:'.length).trim();
+    let rawTk = clean.slice('toolkit:'.length).trim();
+    while (rawTk.toLowerCase().startsWith('toolkit:')) {
+      rawTk = rawTk.slice('toolkit:'.length).trim();
+    }
     if (!rawTk) return '';
     const canonical = normalizeToolkitId(rawTk);
     return canonical ? `toolkit:${canonical}` : `toolkit:${rawTk}`;

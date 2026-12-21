@@ -80,7 +80,7 @@ describe('labFavorites corrupt JSON recovery, deduplication, and cross-tab sync'
         'true',
         '"voigt-lab"',
         '{"voigt-lab":true}',
-        JSON.stringify(new Array(40_000).fill('voigt-lab')),
+        JSON.stringify(Array.from({ length: 40_000 }, () => 'voigt-lab')),
       ];
 
       for (const raw of corruptPayloads) {
@@ -192,6 +192,27 @@ describe('labFavorites corrupt JSON recovery, deduplication, and cross-tab sync'
       );
       assert.equal(tracked.getSetCalls(), 1, 'clean canonical payload must not be rewritten');
 
+      // Self-heal legacy doubled toolkit:toolkit: prefix on its own
+      const doubledTracked = createTrackedStorage({
+        initial: {
+          [LAB_FAVORITES_STORAGE_KEY]: JSON.stringify([
+            'toolkit:toolkit:cloudy',
+            'toolkit:TOOLKIT:  ',
+          ]),
+        },
+      });
+      Object.defineProperty(globalThis, 'localStorage', {
+        value: doubledTracked.storage,
+        configurable: true,
+      });
+      resetLabFavoritesCacheForTests();
+      assert.deepEqual(Array.from(getLabFavorites()), ['toolkit:cloudy']);
+      assert.equal(doubledTracked.getSetCalls(), 1, 'doubled prefix should self-heal in storage');
+      assert.deepEqual(
+        JSON.parse(doubledTracked.map.get(LAB_FAVORITES_STORAGE_KEY) ?? '[]'),
+        ['toolkit:cloudy'],
+      );
+
       // Payload with ONLY junk items removes the key
       const junkTracked = createTrackedStorage({
         initial: { [LAB_FAVORITES_STORAGE_KEY]: JSON.stringify(['', 'toolkit:  ', null, 7]) },
@@ -216,14 +237,21 @@ describe('labFavorites corrupt JSON recovery, deduplication, and cross-tab sync'
     assert.equal(normalizeFavoriteKey('   '), '');
     assert.equal(normalizeFavoriteKey('toolkit:'), '');
     assert.equal(normalizeFavoriteKey('toolkit:   '), '');
+    assert.equal(normalizeFavoriteKey('toolkit:TOOLKIT:  '), '');
     assert.equal(normalizeFavoriteKey('TOOLKIT:  cloudy-toolkit '), 'toolkit:cloudy');
+    assert.equal(normalizeFavoriteKey('toolkit:toolkit:cloudy'), 'toolkit:cloudy');
+    assert.equal(normalizeFavoriteKey('toolkit:toolkit:toolkit:cloudy-toolkit'), 'toolkit:cloudy');
     assert.equal(normalizeFavoriteKey('toolkit:custom-ext'), 'toolkit:custom-ext');
+    assert.equal(normalizeFavoriteKey('toolkit:toolkit:custom-ext'), 'toolkit:custom-ext');
 
     assert.equal(favoriteKeyForLab(null as unknown as string), '');
     assert.equal(favoriteKeyForLab('cloudy-toolkit'), 'toolkit:cloudy');
+    assert.equal(favoriteKeyForLab('toolkit:toolkit:cloudy'), 'toolkit:cloudy');
     assert.equal(favoriteKeyForToolkit(null as unknown as string), '');
     assert.equal(favoriteKeyForToolkit('   '), '');
     assert.equal(favoriteKeyForToolkit('toolkit:cloudy'), 'toolkit:cloudy');
+    assert.equal(favoriteKeyForToolkit('toolkit:toolkit:cloudy'), 'toolkit:cloudy');
+    assert.equal(favoriteKeyForToolkit('toolkit:TOOLKIT:  '), '');
     assert.equal(favoriteKeyForToolkit('TOOLKIT:vpfit'), 'toolkit:vpfit');
   });
 
