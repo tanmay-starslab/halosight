@@ -269,7 +269,7 @@ class _JsonArgumentParser(argparse.ArgumentParser):
 def main() -> int:
     parser = _JsonArgumentParser(description="HaloSight upstream PHOEBE worker")
     parser.add_argument("--mode", choices=["run"], default="run")
-    args = parser.parse_args()
+    parser.parse_args()
 
     real_stdout = sys.stdout
     try:

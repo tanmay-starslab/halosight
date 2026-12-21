@@ -157,13 +157,46 @@ def test_rt_and_spec_preserve_stderr_prefixes_for_rust_callers() -> None:
     assert sp_arr.stderr.startswith("ValueError:")
 
 
-def test_ppxf_missing_keys_and_non_finite_params_return_value_error() -> None:
+def test_ppxf_missing_keys_and_non_finite_params_return_value_error(monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("numpy")
     proc_missing = _run_cli("upstream_ppxf_worker.py", [], json.dumps({"wavelength_a": [4000.0] * 32}))
-    # ppxf may or may not be installed; either way stdout must be structured JSON without traceback.
+    # ppxf may or may not be installed in CLI subprocess; stdout must still be structured JSON without traceback.
     data = _assert_clean_json_error(proc_missing, expect_rc=1)
     if data["error_code"] == "ValueError":
         assert "Missing required field" in data["error"]
+
+    mod = _load_module("upstream_ppxf_worker.py", "ppxf_hygiene")
+    fake_ppxf = types.ModuleType("ppxf")
+    fake_util = types.ModuleType("ppxf.ppxf_util")
+    fake_solver_mod = types.ModuleType("ppxf.ppxf")
+    fake_solver_mod.ppxf = lambda *a, **kw: None  # type: ignore[attr-defined]
+    fake_ppxf.ppxf_util = fake_util  # type: ignore[attr-defined]
+    fake_ppxf.ppxf = fake_solver_mod  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "ppxf", fake_ppxf)
+    monkeypatch.setitem(sys.modules, "ppxf.ppxf_util", fake_util)
+    monkeypatch.setitem(sys.modules, "ppxf.ppxf", fake_solver_mod)
+
+    with pytest.raises(ValueError, match="Missing required field"):
+        mod.run_upstream_ppxf({"wavelength_a": [4000.0] * 32})
+
+    with pytest.raises(ValueError, match="velscale_kms must be finite"):
+        mod.run_upstream_ppxf(
+            {
+                "wavelength_a": [4000.0 + i for i in range(32)],
+                "flux": [1.0] * 32,
+                "flux_err": [0.1] * 32,
+                "velscale_kms": float("nan"),
+            }
+        )
+
+    with pytest.raises(ValueError, match="finite values"):
+        mod.run_upstream_ppxf(
+            {
+                "wavelength_a": [4000.0 + i for i in range(32)],
+                "flux": [float("inf")] * 32,
+                "flux_err": [0.1] * 32,
+            }
+        )
 
 
 def test_ppxf_bad_json_maps_to_value_error_code() -> None:
@@ -251,6 +284,10 @@ def test_radex_parse_upload_rejects_bad_base64_and_scalar_json() -> None:
     b64_scalar = base64.b64encode(b"42").decode("ascii")
     with pytest.raises(ValueError, match="JSON upload"):
         mod.parse_upload({"filename": "sled.json", "content_base64": b64_scalar})
+
+    b64_nan = base64.b64encode(b'{"observed_sled": [{"j_upper": 1, "flux_cgs": NaN}]}').decode("ascii")
+    with pytest.raises(ValueError, match="Non-finite JSON constant"):
+        mod.parse_upload({"filename": "sled.json", "content_base64": b64_nan})
 
 
 def test_mcmc_sim_inspect_rejects_non_finite_max_rows(tmp_path: Path) -> None:

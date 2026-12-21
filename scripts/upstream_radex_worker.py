@@ -747,7 +747,7 @@ def parse_upload(payload: dict[str, Any]) -> dict[str, Any]:
         return {"kind": "observed_sled", "filename": filename, "row_count": len(points), "observed_sled": points}
 
     if ext == "json":
-        obj = json.loads(raw.decode("utf-8"))
+        obj = json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite)
         if isinstance(obj, list):
             rows = obj
         elif isinstance(obj, dict):
