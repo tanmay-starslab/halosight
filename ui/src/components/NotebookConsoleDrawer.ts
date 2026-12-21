@@ -69,6 +69,7 @@ interface NotebookExecuteResponse {
   stdout: string;
   stderr: string;
   truncated: boolean;
+  images_dropped?: boolean;
   images: CapturedPlotImage[];
   elapsed_ms: number;
   python_version: string | null;
@@ -154,7 +155,11 @@ const FALLBACK_SNIPPETS: NotebookSnippetItem[] = [
 ];
 
 async function copyToClipboard(text: string): Promise<boolean> {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
@@ -162,6 +167,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
       // fallback below
     }
   }
+  if (typeof document === 'undefined') return false;
   const ta = document.createElement('textarea');
   try {
     ta.value = text;
@@ -180,17 +186,123 @@ async function copyToClipboard(text: string): Promise<boolean> {
 }
 
 const MAX_RENDERED_STREAM_CHARS = 256 * 1024;
+const MAX_IMAGES_PER_RESULT = 16;
+const MAX_IMAGE_BASE64_CHARS = 4 * 1024 * 1024;
+const MAX_TOTAL_IMAGE_BASE64_CHARS = 4 * 1024 * 1024;
+const MAX_HISTORY_ENTRIES = 20;
+const MAX_HISTORY_BUFFER_CHARS = 2 * 1024 * 1024;
 const SAFE_IMAGE_MIME_RE = /^image\/(png|jpeg|jpg|webp|gif)$/i;
 const SAFE_BASE64_RE = /^[A-Za-z0-9+/=]+$/;
+const normalizedResults = new WeakSet<NotebookExecuteResponse>();
 
 function capStreamText(raw: string): { text: string; truncated: boolean } {
-  if (raw.length <= MAX_RENDERED_STREAM_CHARS) {
-    return { text: raw, truncated: false };
+  const str = typeof raw === 'string' ? raw : String(raw ?? '');
+  if (str.length <= MAX_RENDERED_STREAM_CHARS) {
+    return { text: str, truncated: false };
   }
   return {
-    text: `${raw.slice(0, MAX_RENDERED_STREAM_CHARS)}\n... [truncated at 256 KB in console]`,
+    text: `${str.slice(0, MAX_RENDERED_STREAM_CHARS)}\n... [truncated at 256 KB in console]`,
     truncated: true,
   };
+}
+
+function sanitizePlotFilename(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      cleaned += raw[i];
+    }
+  }
+  const base = cleaned.split(/[\\/]/).pop()?.trim() ?? '';
+  const safe = base.replace(/^\.+/, '').slice(0, 128).trim();
+  return safe || fallback;
+}
+
+function sanitizeImages(rawImages: unknown): { images: CapturedPlotImage[]; dropped: boolean } {
+  if (!Array.isArray(rawImages)) return { images: [], dropped: false };
+  const out: CapturedPlotImage[] = [];
+  let dropped = false;
+  let totalB64Chars = 0;
+  for (const img of rawImages) {
+    if (out.length >= MAX_IMAGES_PER_RESULT) {
+      dropped = true;
+      break;
+    }
+    if (!img || typeof img !== 'object') {
+      dropped = true;
+      continue;
+    }
+    const rec = img as Partial<CapturedPlotImage>;
+    const mime = typeof rec.mime === 'string' ? rec.mime.trim().toLowerCase() : '';
+    const b64 = typeof rec.data_base64 === 'string' ? rec.data_base64.replace(/\s+/g, '') : '';
+    if (
+      !SAFE_IMAGE_MIME_RE.test(mime) ||
+      !b64 ||
+      b64.length > MAX_IMAGE_BASE64_CHARS ||
+      totalB64Chars + b64.length > MAX_TOTAL_IMAGE_BASE64_CHARS ||
+      !SAFE_BASE64_RE.test(b64)
+    ) {
+      dropped = true;
+      continue;
+    }
+    totalB64Chars += b64.length;
+    const fallbackName = `plot_${out.length + 1}.png`;
+    out.push({
+      mime,
+      data_base64: b64,
+      filename: sanitizePlotFilename(rec.filename, fallbackName),
+      bytes:
+        typeof rec.bytes === 'number' && Number.isFinite(rec.bytes) && rec.bytes >= 0
+          ? rec.bytes
+          : 0,
+    });
+  }
+  return { images: out, dropped };
+}
+
+function normalizeExecuteResult(raw: NotebookExecuteResponse): NotebookExecuteResponse {
+  if (normalizedResults.has(raw)) return raw;
+  const stdoutCap = capStreamText(typeof raw.stdout === 'string' ? raw.stdout : '');
+  const stderrCap = capStreamText(typeof raw.stderr === 'string' ? raw.stderr : '');
+  const errorCap =
+    typeof raw.error === 'string' && raw.error.length > 0
+      ? capStreamText(raw.error)
+      : { text: '', truncated: false };
+  const { images, dropped } = sanitizeImages(raw.images);
+  const normalized: NotebookExecuteResponse = {
+    ok: Boolean(raw.ok),
+    exit_code:
+      typeof raw.exit_code === 'number' && Number.isFinite(raw.exit_code)
+        ? raw.exit_code
+        : null,
+    timed_out: Boolean(raw.timed_out),
+    stdout: stdoutCap.text,
+    stderr: stderrCap.text,
+    truncated: Boolean(
+      raw.truncated || stdoutCap.truncated || stderrCap.truncated || errorCap.truncated,
+    ),
+    images_dropped: Boolean(raw.images_dropped || dropped),
+    images,
+    elapsed_ms:
+      typeof raw.elapsed_ms === 'number' && Number.isFinite(raw.elapsed_ms) && raw.elapsed_ms >= 0
+        ? raw.elapsed_ms
+        : 0,
+    python_version: typeof raw.python_version === 'string' ? raw.python_version : null,
+    security_mode: typeof raw.security_mode === 'string' ? raw.security_mode : 'loopback-local-redacted',
+    error: errorCap.text.length > 0 ? errorCap.text : undefined,
+  };
+  normalizedResults.add(normalized);
+  return normalized;
+}
+
+function estimateResultChars(res: NotebookExecuteResponse): number {
+  let total = res.stdout.length + res.stderr.length + (res.error?.length ?? 0);
+  for (const img of res.images) {
+    total += img.data_base64.length + img.filename.length + img.mime.length;
+  }
+  return total;
 }
 
 function summarizeCodeLine(code: string): string {
@@ -281,12 +393,17 @@ export class NotebookConsoleDrawer {
     void this.refreshStatusAndSnippets(snippetId);
     if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.openRafId);
-    }
-    this.openRafId = requestAnimationFrame(() => {
       this.openRafId = null;
-      if (this.destroyed || !this.openState) return;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.openRafId = requestAnimationFrame(() => {
+        this.openRafId = null;
+        if (this.destroyed || !this.openState) return;
+        this.editorEl?.focus({ preventScroll: true });
+      });
+    } else {
       this.editorEl?.focus({ preventScroll: true });
-    });
+    }
   }
 
   private abortPendingRequests(): void {
@@ -299,7 +416,7 @@ export class NotebookConsoleDrawer {
     if (this.running) {
       this.running = false;
       this.syncExecutionButtons(false);
-      if (!this.destroyed) {
+      if (!this.destroyed && this.outputStatusEl) {
         this.outputStatusEl.textContent = 'Cancelled, Shift+Enter to run, 15s cap, 256 KB max';
         this.outputStatusEl.className = 'nb-output-status mono';
       }
@@ -320,15 +437,24 @@ export class NotebookConsoleDrawer {
     this.openState = false;
     this.el.classList.remove('open');
     this.el.hidden = true;
-    if (!opts?.silent) {
+    if (!opts?.silent && !this.destroyed) {
       uisfx.play('popover-close');
     }
     const target = this.returnFocusEl;
     this.returnFocusEl = null;
-    if (target && target.isConnected) {
+    if (
+      !this.destroyed &&
+      target &&
+      target.isConnected &&
+      typeof target.focus === 'function' &&
+      target !== document.body &&
+      target !== document.documentElement
+    ) {
       target.focus({ preventScroll: true });
     }
-    this.options.onClose?.();
+    if (!this.destroyed) {
+      this.options.onClose?.();
+    }
   }
 
   destroy(): void {
@@ -528,13 +654,15 @@ export class NotebookConsoleDrawer {
 
     this.el.querySelector('[data-action="copy-connect"]')?.addEventListener('click', () => {
       const origin =
-        this.status?.server_url ||
-        (typeof window !== 'undefined' && window.location.origin.startsWith('http')
-          ? window.location.origin
-          : 'http://127.0.0.1:8790');
+        typeof this.status?.server_url === 'string' && this.status.server_url.trim().length > 0
+          ? this.status.server_url
+          : typeof window !== 'undefined' && window.location.origin.startsWith('http')
+            ? window.location.origin
+            : 'http://127.0.0.1:8790';
       const snippet =
-        this.status?.connect_snippet ||
-        `from cgs_live_client import CgsClient\ncgs = CgsClient("${origin}")\nprint(cgs.health())`;
+        typeof this.status?.connect_snippet === 'string' && this.status.connect_snippet.trim().length > 0
+          ? this.status.connect_snippet
+          : `from cgs_live_client import CgsClient\ncgs = CgsClient("${origin}")\nprint(cgs.health())`;
       void copyToClipboard(snippet).then((ok) => {
         if (this.destroyed) return;
         uisfx.play(ok ? 'select' : 'click');
@@ -547,20 +675,48 @@ export class NotebookConsoleDrawer {
 
     this.el.querySelector('[data-action="insert-ctx"]')?.addEventListener('click', () => {
       uisfx.play('click');
-      const ctx = this.options.getContext();
+      const ctx = this.options.getContext() ?? ({} as Partial<NotebookStudioContext>);
+      const objectId = typeof ctx.object_id === 'string' ? ctx.object_id : '';
+      const scale = typeof ctx.scale === 'string' ? ctx.scale : '';
+      const suite = typeof ctx.suite === 'string' ? ctx.suite : '';
+      const bVal = typeof ctx.b_kpc === 'number' && Number.isFinite(ctx.b_kpc) ? ctx.b_kpc.toFixed(2) : '50.00';
+      const zVal = typeof ctx.redshift === 'number' && Number.isFinite(ctx.redshift) ? ctx.redshift.toFixed(4) : '0.0000';
       const block = [
         `# Active CGS Studio Context`,
-        `object_id = ${JSON.stringify(ctx.object_id)}`,
-        `scale = ${JSON.stringify(ctx.scale)}`,
-        `suite = ${JSON.stringify(ctx.suite)}`,
-        `b_kpc = ${Number.isFinite(ctx.b_kpc) ? ctx.b_kpc.toFixed(2) : '50.00'}`,
-        `z_target = ${Number.isFinite(ctx.redshift) ? ctx.redshift.toFixed(4) : '0.0000'}`,
+        `object_id = ${JSON.stringify(objectId)}`,
+        `scale = ${JSON.stringify(scale)}`,
+        `suite = ${JSON.stringify(suite)}`,
+        `b_kpc = ${bVal}`,
+        `z_target = ${zVal}`,
         `print(f"Active Target: {object_id} ({scale}, {suite}) at b = {b_kpc} kpc, z = {z_target}")`,
         '',
       ].join('\n');
       const existing = this.editorEl.value;
       this.editorEl.value = existing.trim().length > 0 ? `${block}\n${existing}` : block;
       this.editorEl.focus();
+    }, { signal: sig });
+
+    this.snippetStripEl.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-snippet-id]');
+      const id = btn?.dataset.snippetId;
+      if (!id) return;
+      uisfx.play('select');
+      this.selectSnippet(id, true);
+    }, { signal: sig });
+
+    this.historyListEl.addEventListener('click', (e) => {
+      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-history-pos]');
+      if (!btn) return;
+      const pos = Number(btn.dataset.historyPos);
+      if (!Number.isInteger(pos) || pos < 0 || pos >= this.history.length) return;
+      const entry = this.history[pos];
+      if (!entry) return;
+      uisfx.play('click');
+      this.editorEl.value = entry.code;
+      this.activeResult = entry.result;
+      this.activeResultIndex = entry.index;
+      this.renderOutput(entry.index, entry.result);
+      this.renderHistory();
     }, { signal: sig });
 
     this.editorEl.addEventListener('keydown', (e) => {
@@ -583,10 +739,13 @@ export class NotebookConsoleDrawer {
     }, { signal: sig });
   }
 
-  private syncContextBadge(): void {
-    const ctx = this.options.getContext();
-    const bLabel = Number.isFinite(ctx.b_kpc) ? `${ctx.b_kpc.toFixed(1)} kpc` : '0 kpc';
-    this.ctxBadgeEl.textContent = `${ctx.scale}, ${ctx.object_name}, b = ${bLabel}`;
+  private syncContextBadge(providedCtx?: Partial<NotebookStudioContext>): void {
+    const ctx = providedCtx ?? this.options.getContext() ?? ({} as Partial<NotebookStudioContext>);
+    const scale = typeof ctx.scale === 'string' ? ctx.scale : '';
+    const objectName = typeof ctx.object_name === 'string' ? ctx.object_name : '';
+    const bLabel =
+      typeof ctx.b_kpc === 'number' && Number.isFinite(ctx.b_kpc) ? `${ctx.b_kpc.toFixed(1)} kpc` : '0 kpc';
+    this.ctxBadgeEl.textContent = `${scale}, ${objectName}, b = ${bLabel}`;
   }
 
   private async refreshStatusAndSnippets(preferredSnippetId?: string): Promise<void> {
@@ -606,16 +765,36 @@ export class NotebookConsoleDrawer {
         const parsed = (await res.json()) as { snippets?: NotebookSnippetItem[] };
         if (this.destroyed || controller.signal.aborted || seq !== this.statusSeq) return;
         if (Array.isArray(parsed.snippets) && parsed.snippets.length > 0) {
-          this.snippets = parsed.snippets;
-          this.renderSnippets();
-          if (preferredSnippetId) {
-            this.selectSnippet(preferredSnippetId, true);
-          } else if (
-            !this.activeSnippetId ||
-            this.editorEl.value.trim() === '' ||
-            FALLBACK_SNIPPETS.some((f) => f.code === this.editorEl.value.trim())
-          ) {
-            this.selectSnippet(this.activeSnippetId ?? this.snippets[0].id, false);
+          const validSnippets: NotebookSnippetItem[] = parsed.snippets
+            .filter(
+              (s): s is NotebookSnippetItem =>
+                Boolean(s) &&
+                typeof s === 'object' &&
+                typeof s.id === 'string' &&
+                s.id.length > 0 &&
+                typeof s.title === 'string' &&
+                typeof s.code === 'string',
+            )
+            .map((s) => ({
+              id: s.id,
+              title: s.title,
+              category: typeof s.category === 'string' ? s.category : '',
+              description: typeof s.description === 'string' ? s.description : '',
+              produces_plot: Boolean(s.produces_plot),
+              code: s.code,
+            }));
+          if (validSnippets.length > 0) {
+            this.snippets = validSnippets;
+            this.renderSnippets();
+            if (preferredSnippetId) {
+              this.selectSnippet(preferredSnippetId, true);
+            } else if (
+              !this.activeSnippetId ||
+              this.editorEl.value.trim() === '' ||
+              FALLBACK_SNIPPETS.some((f) => f.code === this.editorEl.value.trim())
+            ) {
+              this.selectSnippet(this.activeSnippetId ?? this.snippets[0].id, false);
+            }
           }
         }
       })
@@ -667,7 +846,10 @@ export class NotebookConsoleDrawer {
       this.sdkPillEl.textContent = `cgs_client v${st.sdk_version.trim()}`;
     }
 
-    const badgeText = st.security_badge || 'Loopback Local Python, Env Secrets Redacted';
+    const badgeText =
+      typeof st.security_badge === 'string' && st.security_badge.trim().length > 0
+        ? st.security_badge
+        : 'Loopback Local Python, Env Secrets Redacted';
     this.securityBadgeEl.innerHTML = `${iconSvg('shield-check', 12)} <span>${escapeHtml(badgeText)}</span>`;
     this.securityBadgeEl.classList.toggle('is-blocked', !st.execution_enabled || !st.python_available);
 
@@ -708,14 +890,6 @@ export class NotebookConsoleDrawer {
         <span class="nb-chip-title">${formatMathHtml(snip.title)}</span>
         ${snip.produces_plot ? '<span class="nb-chip-plot mono">PNG</span>' : ''}
       `;
-      btn.addEventListener(
-        'click',
-        () => {
-          uisfx.play('select');
-          this.selectSnippet(snip.id, true);
-        },
-        { signal: this.listenerAc.signal },
-      );
       this.snippetStripEl.appendChild(btn);
     }
   }
@@ -762,16 +936,23 @@ export class NotebookConsoleDrawer {
       return;
     }
 
+    const ctx = this.options.getContext() ?? ({} as NotebookStudioContext);
+    const timeoutSecs =
+      typeof this.status?.timeout_secs === 'number' &&
+      Number.isFinite(this.status.timeout_secs) &&
+      this.status.timeout_secs > 0
+        ? this.status.timeout_secs
+        : 15;
+
     this.running = true;
     const runIdx = this.cellCounter;
     this.promptLabelEl.textContent = `In [${runIdx}]:`;
     this.syncExecutionButtons(true);
     this.outputStatusEl.textContent = `Running In [${runIdx}], Loopback Local Python...`;
     this.outputStatusEl.className = 'nb-output-status mono is-running';
-    this.syncContextBadge();
+    this.syncContextBadge(ctx);
     uisfx.play('click');
 
-    const ctx = this.options.getContext();
     this.execAbortController?.abort();
     const controller = new AbortController();
     this.execAbortController = controller;
@@ -782,7 +963,7 @@ export class NotebookConsoleDrawer {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           code,
-          timeout_secs: this.status?.timeout_secs ?? 15,
+          timeout_secs: timeoutSecs,
           context: ctx,
         }),
         signal: controller.signal,
@@ -851,14 +1032,22 @@ export class NotebookConsoleDrawer {
       } else {
         const normalized: NotebookExecuteResponse = {
           ok: parsed.ok,
-          exit_code: parsed.exit_code ?? null,
+          exit_code:
+            typeof parsed.exit_code === 'number' && Number.isFinite(parsed.exit_code)
+              ? parsed.exit_code
+              : null,
           timed_out: Boolean(parsed.timed_out),
           stdout: typeof parsed.stdout === 'string' ? parsed.stdout : '',
           stderr: typeof parsed.stderr === 'string' ? parsed.stderr : '',
           truncated: Boolean(parsed.truncated),
           images: Array.isArray(parsed.images) ? parsed.images : [],
-          elapsed_ms: typeof parsed.elapsed_ms === 'number' && Number.isFinite(parsed.elapsed_ms) ? parsed.elapsed_ms : 0,
-          python_version: parsed.python_version ?? null,
+          elapsed_ms:
+            typeof parsed.elapsed_ms === 'number' &&
+            Number.isFinite(parsed.elapsed_ms) &&
+            parsed.elapsed_ms >= 0
+              ? parsed.elapsed_ms
+              : 0,
+          python_version: typeof parsed.python_version === 'string' ? parsed.python_version : null,
           security_mode: typeof parsed.security_mode === 'string' ? parsed.security_mode : 'loopback-local-redacted',
           error: typeof parsed.error === 'string' ? parsed.error : undefined,
         };
@@ -907,7 +1096,8 @@ export class NotebookConsoleDrawer {
     code: string,
     result: NotebookExecuteResponse,
   ): void {
-    this.activeResult = result;
+    const bounded = normalizeExecuteResult(result);
+    this.activeResult = bounded;
     this.activeResultIndex = index;
     const now = new Date();
     const ranAt = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
@@ -915,71 +1105,73 @@ export class NotebookConsoleDrawer {
       index,
       code,
       summary: summarizeCodeLine(code),
-      result,
+      result: bounded,
       ranAt,
     });
-    if (this.history.length > 20) {
-      this.history.length = 20;
+    if (this.history.length > MAX_HISTORY_ENTRIES) {
+      this.history.length = MAX_HISTORY_ENTRIES;
     }
-    this.renderOutput(index, result);
+    let totalChars = 0;
+    for (let i = 0; i < this.history.length; i += 1) {
+      totalChars += estimateResultChars(this.history[i].result);
+      if (i > 0 && totalChars > MAX_HISTORY_BUFFER_CHARS) {
+        this.history.length = i;
+        break;
+      }
+    }
+    this.renderOutput(index, bounded);
     this.renderHistory();
-    uisfx.play(result.ok ? 'select' : 'click');
+    uisfx.play(bounded.ok ? 'select' : 'click');
   }
 
-  private renderOutput(index: number, res: NotebookExecuteResponse): void {
-    const msStr = `${Math.round(res.elapsed_ms)} ms`;
+  private renderOutput(index: number, rawRes: NotebookExecuteResponse): void {
+    const res = normalizeExecuteResult(rawRes);
+    const elapsedMs =
+      typeof res.elapsed_ms === 'number' && Number.isFinite(res.elapsed_ms) && res.elapsed_ms >= 0
+        ? Math.round(res.elapsed_ms)
+        : 0;
+    const msStr = `${elapsedMs} ms`;
     const exitStr = res.timed_out
       ? 'Timed Out'
-      : res.exit_code !== null
+      : typeof res.exit_code === 'number' && Number.isFinite(res.exit_code)
         ? `Exit ${res.exit_code}`
         : 'Error';
-    const stdoutCap = res.stdout ? capStreamText(res.stdout) : { text: '', truncated: false };
-    const stderrCap = res.stderr ? capStreamText(res.stderr) : { text: '', truncated: false };
-    const errorCap = res.error ? capStreamText(res.error) : { text: '', truncated: false };
-    const wasTruncated = Boolean(
-      res.truncated || stdoutCap.truncated || stderrCap.truncated || errorCap.truncated,
-    );
-
-    const safeImages = (res.images ?? []).flatMap((img) => {
-      if (!img || typeof img !== 'object') return [];
-      const mime = typeof img.mime === 'string' ? img.mime.trim().toLowerCase() : '';
-      const b64 = typeof img.data_base64 === 'string' ? img.data_base64.replace(/\s+/g, '') : '';
-      if (!SAFE_IMAGE_MIME_RE.test(mime) || !b64 || !SAFE_BASE64_RE.test(b64)) {
-        return [];
-      }
-      return [{ ...img, mime, data_base64: b64 }];
-    });
+    const stdoutText = res.stdout;
+    const stderrText = res.stderr;
+    const errorText = res.error ?? '';
+    const safeImages = res.images;
 
     const imgStr = safeImages.length > 0 ? `, ${safeImages.length} PNG` : '';
-    const truncStr = wasTruncated ? ', Truncated 256 KB' : '';
-    this.outputStatusEl.textContent = `Out [${index}], ${exitStr}, ${msStr}${imgStr}${truncStr}`;
+    const truncStr = res.truncated ? ', Truncated 256 KB' : '';
+    const droppedStr = res.images_dropped ? ', Plots filtered' : '';
+    this.outputStatusEl.textContent = `Out [${index}], ${exitStr}, ${msStr}${imgStr}${truncStr}${droppedStr}`;
     this.outputStatusEl.className = `nb-output-status mono ${res.ok ? 'is-ok' : 'is-err'}`;
 
     const parts: string[] = [];
 
-    if (stdoutCap.text.length > 0) {
+    if (stdoutText.length > 0) {
       parts.push(`
         <div class="nb-stream-block nb-stdout-block">
           <div class="nb-stream-label mono">stdout</div>
-          <pre class="nb-stream-pre mono">${escapeHtml(stdoutCap.text)}</pre>
+          <pre class="nb-stream-pre mono">${escapeHtml(stdoutText)}</pre>
         </div>
       `);
     }
 
-    if (stderrCap.text.length > 0) {
+    if (stderrText.length > 0) {
       parts.push(`
         <div class="nb-stream-block nb-stderr-block">
           <div class="nb-stream-label mono">stderr</div>
-          <pre class="nb-stream-pre mono">${escapeHtml(stderrCap.text)}</pre>
+          <pre class="nb-stream-pre mono">${escapeHtml(stderrText)}</pre>
         </div>
       `);
     }
 
-    if (errorCap.text.trim().length > 0 && errorCap.text.trim() !== stderrCap.text.trim()) {
+    if (errorText.trim().length > 0 && errorText.trim() !== stderrText.trim()) {
       parts.push(`
         <div class="nb-stream-block nb-stderr-block">
           <div class="nb-stream-label mono">error</div>
-          <pre class="nb-stream-pre mono">${escapeHtml(errorCap.text)}</pre>
+          <pre class="nb-stream-pre mono">${escapeHtml(errorText)}</pre>
         </div>
       `);
     }
@@ -987,14 +1179,21 @@ export class NotebookConsoleDrawer {
     if (safeImages.length > 0) {
       const cards = safeImages
         .map(
-          (img, idx) => `
+          (img, idx) => {
+            const safeName = sanitizePlotFilename(img.filename, `plot_${idx + 1}.png`);
+            const safeKb = (
+              (typeof img.bytes === 'number' && Number.isFinite(img.bytes) && img.bytes >= 0
+                ? img.bytes
+                : 0) / 1024
+            ).toFixed(1);
+            return `
           <figure class="nb-plot-card">
             <div class="nb-plot-bar">
-              <span class="mono">Figure ${idx + 1}, ${escapeHtml(img.filename || `plot_${idx + 1}.png`)} (${((Number.isFinite(img.bytes) ? img.bytes : 0) / 1024).toFixed(1)} KB)</span>
+              <span class="mono">Figure ${idx + 1}, ${escapeHtml(safeName)} (${safeKb} KB)</span>
               <a
                 class="nb-btn nb-btn-subtle"
                 href="data:${escapeHtml(img.mime)};base64,${img.data_base64}"
-                download="${escapeHtml(img.filename || `plot_${idx + 1}.png`)}"
+                download="${escapeHtml(safeName)}"
               >Download PNG</a>
             </div>
             <div class="nb-plot-frame">
@@ -1005,7 +1204,8 @@ export class NotebookConsoleDrawer {
               />
             </div>
           </figure>
-        `,
+        `;
+          },
         )
         .join('');
       parts.push(`<div class="nb-plots-grid">${cards}</div>`);
@@ -1034,10 +1234,18 @@ export class NotebookConsoleDrawer {
       return;
     }
     this.historyListEl.innerHTML = '';
-    for (const entry of this.history) {
+    for (let pos = 0; pos < this.history.length; pos += 1) {
+      const entry = this.history[pos];
+      const elapsedMs =
+        typeof entry.result.elapsed_ms === 'number' &&
+        Number.isFinite(entry.result.elapsed_ms) &&
+        entry.result.elapsed_ms >= 0
+          ? Math.round(entry.result.elapsed_ms)
+          : 0;
       const item = document.createElement('button');
       item.type = 'button';
       item.className = 'nb-history-item';
+      item.dataset.historyPos = String(pos);
       item.classList.toggle('active', entry.index === this.activeResultIndex && this.activeResult === entry.result);
       item.innerHTML = `
         <span class="nb-hist-idx mono">In [${entry.index}]</span>
@@ -1045,22 +1253,10 @@ export class NotebookConsoleDrawer {
         <span class="nb-hist-meta mono">
           <span class="nb-hist-badge ${entry.result.ok ? 'is-ok' : 'is-err'}">${entry.result.ok ? 'OK' : 'ERR'}</span>
           ${entry.result.images.length > 0 ? '<span class="nb-hist-png">PNG</span>' : ''}
-          <span>${Math.round(entry.result.elapsed_ms)} ms</span>
+          <span>${elapsedMs} ms</span>
           <span>${escapeHtml(entry.ranAt)}</span>
         </span>
       `;
-      item.addEventListener(
-        'click',
-        () => {
-          uisfx.play('click');
-          this.editorEl.value = entry.code;
-          this.activeResult = entry.result;
-          this.activeResultIndex = entry.index;
-          this.renderOutput(entry.index, entry.result);
-          this.renderHistory();
-        },
-        { signal: this.listenerAc.signal },
-      );
       this.historyListEl.appendChild(item);
     }
   }
