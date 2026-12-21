@@ -65,8 +65,9 @@ export interface ParsedSpectrumTable {
 }
 
 export function basenameOfPath(pathOrName: string): string {
-  const parts = pathOrName.split(/[\\/]/);
-  return parts[parts.length - 1] || pathOrName;
+  const cleaned = pathOrName.replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned || pathOrName;
 }
 
 export function extractFileExtension(filenameOrPath: string): string {
@@ -107,7 +108,7 @@ export function classifyDroppedFile(filenameOrPath: string): DroppedFileRoute {
     ext === '.h5' ||
     ext === '.cgs1' ||
     ext === '.cgs-snap' ||
-    /(?:^|[\\/])(?:snapdir[_-][^\\/]*|output_\d+[^\\/]*)$/i.test(filenameOrPath.trim())
+    /(?:^|[\\/])(?:snapdir[_-][^\\/]*|output_\d+[^\\/]*)$/i.test(filenameOrPath.trim().replace(/[\\/]+$/, ''))
   ) {
     return {
       category: 'hdf5',
@@ -340,8 +341,75 @@ export function isSupportedDroppedFile(filenameOrPath: string): boolean {
 export function pickPrimaryDroppedFile(names: readonly string[]): DroppedFileRoute | null {
   const cleaned = names.filter((n) => typeof n === 'string' && n.trim().length > 0);
   if (cleaned.length === 0) return null;
-  const routes = cleaned.map((name) => classifyDroppedFile(name));
-  return routes.find((r) => r.supported) ?? routes[0] ?? null;
+  const plan = planMultiFileDrop(cleaned, (n) => n);
+  return plan.routes[0]?.route ?? plan.unsupported[0]?.route ?? classifyDroppedFile(cleaned[0]);
+}
+
+export interface DroppedFileSizeCheck {
+  allowed: boolean;
+  maxBytes: number;
+  actualBytes: number;
+  title?: string;
+  message?: string;
+}
+
+export function getMaxDroppedBytesForCategory(category: DroppedFileCategory): number | null {
+  if (category === 'fits') return MAX_DROPPED_FITS_BYTES;
+  if (
+    category === 'ds9-region' ||
+    category === 'spectrum-table' ||
+    category === 'universal-importer'
+  ) {
+    return MAX_DROPPED_TEXT_BYTES;
+  }
+  return null;
+}
+
+export function checkDroppedFileSize(
+  fileOrSize: Pick<BrowserDropFileLike, 'name' | 'size'>,
+  route: DroppedFileRoute = classifyDroppedFile(fileOrSize.name),
+): DroppedFileSizeCheck {
+  const maxBytes = getMaxDroppedBytesForCategory(route.category);
+  const actualBytes = Number.isFinite(fileOrSize.size) && fileOrSize.size >= 0 ? fileOrSize.size : 0;
+  if (maxBytes === null || actualBytes <= maxBytes) {
+    return { allowed: true, maxBytes: maxBytes ?? Number.POSITIVE_INFINITY, actualBytes };
+  }
+  const limitMb = Math.round(maxBytes / (1024 * 1024));
+  const actualMb = (actualBytes / (1024 * 1024)).toFixed(1);
+  if (route.category === 'fits') {
+    return {
+      allowed: false,
+      maxBytes,
+      actualBytes,
+      title: 'FITS file too large for quick 2D loader',
+      message: `${route.filename} (${actualMb} MB) exceeds ${limitMb} MB; open in IFU Cube for streaming`,
+    };
+  }
+  if (route.category === 'ds9-region') {
+    return {
+      allowed: false,
+      maxBytes,
+      actualBytes,
+      title: 'DS9 region file too large',
+      message: `${route.filename} (${actualMb} MB) exceeds ${limitMb} MB limit`,
+    };
+  }
+  if (route.category === 'spectrum-table') {
+    return {
+      allowed: false,
+      maxBytes,
+      actualBytes,
+      title: 'Spectrum table too large for browser drop',
+      message: `${route.filename} (${actualMb} MB) exceeds ${limitMb} MB limit; enter its local path in Universal Importer instead`,
+    };
+  }
+  return {
+    allowed: false,
+    maxBytes,
+    actualBytes,
+    title: 'File too large for browser upload',
+    message: `${route.filename} (${actualMb} MB) exceeds ${limitMb} MB limit; enter its local path instead`,
+  };
 }
 
 export function isGzippedFitsFilename(filenameOrPath: string): boolean {

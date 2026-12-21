@@ -1,249 +1,8 @@
 import assert from 'node:assert/strict';
-import { afterEach, beforeEach, describe, it } from 'node:test';
+import { describe, it } from 'node:test';
 
-import { NotebookConsoleDrawer } from '../NotebookConsoleDrawer';
-
-type Listener = (ev: Record<string, unknown>) => void;
-
-class FakeClassList {
-  private readonly set = new Set<string>();
-  constructor(private readonly owner: FakeElement) {}
-
-  syncFromString(raw: string): void {
-    this.set.clear();
-    for (const part of raw.split(/\s+/)) {
-      if (part) this.set.add(part);
-    }
-  }
-
-  add(...tokens: string[]): void {
-    for (const t of tokens) if (t) this.set.add(t);
-    this.owner._classNameRaw = Array.from(this.set).join(' ');
-  }
-
-  remove(...tokens: string[]): void {
-    for (const t of tokens) this.set.delete(t);
-    this.owner._classNameRaw = Array.from(this.set).join(' ');
-  }
-
-  toggle(token: string, force?: boolean): boolean {
-    const next = force !== undefined ? force : !this.set.has(token);
-    if (next) this.set.add(token);
-    else this.set.delete(token);
-    this.owner._classNameRaw = Array.from(this.set).join(' ');
-    return next;
-  }
-
-  contains(token: string): boolean {
-    return this.set.has(token);
-  }
-}
-
-class FakeElement {
-  tagName: string;
-  _classNameRaw = '';
-  classList: FakeClassList;
-  dataset: Record<string, string> = {};
-  style: Record<string, string> = {};
-  attrs = new Map<string, string>();
-  children: FakeElement[] = [];
-  parentElement: FakeElement | null = null;
-  listeners = new Map<string, Listener[]>();
-  hidden = false;
-  disabled = false;
-  type = '';
-  value = '';
-  selectionStart = 0;
-  selectionEnd = 0;
-  isConnected = true;
-  textContent = '';
-  private _innerHTML = '';
-  focusedCount = 0;
-
-  constructor(tagName: string) {
-    this.tagName = tagName.toUpperCase();
-    this.classList = new FakeClassList(this);
-  }
-
-  get className(): string {
-    return this._classNameRaw;
-  }
-
-  set className(val: string) {
-    this._classNameRaw = val;
-    this.classList.syncFromString(val);
-  }
-
-  get innerHTML(): string {
-    return this._innerHTML;
-  }
-
-  set innerHTML(html: string) {
-    this._innerHTML = html;
-    this.children = [];
-    if (html.includes('data-slot="editor"')) {
-      this.buildDrawerSubtree();
-    }
-  }
-
-  private addChild(tag: string, attrs: Record<string, string> = {}): FakeElement {
-    const el = new FakeElement(tag);
-    el.parentElement = this;
-    for (const [k, v] of Object.entries(attrs)) {
-      if (k === 'class') el.className = v;
-      else if (k === 'hidden') el.hidden = true;
-      else if (k.startsWith('data-')) {
-        const camel = k
-          .slice(5)
-          .replace(/-([a-z])/g, (_, ch: string) => ch.toUpperCase());
-        el.dataset[camel] = v;
-        el.attrs.set(k, v);
-      } else {
-        el.attrs.set(k, v);
-      }
-    }
-    this.children.push(el);
-    return el;
-  }
-
-  private buildDrawerSubtree(): void {
-    this.addChild('span', { class: 'nb-sdk-pill mono', 'data-slot': 'sdk-pill' });
-    this.addChild('button', { class: 'nb-btn nb-btn-subtle', 'data-action': 'toggle-dock' });
-    this.addChild('button', { class: 'nb-icon-close', 'data-action': 'close' });
-    this.addChild('span', { class: 'nb-security-badge mono', 'data-slot': 'security-badge' });
-    this.addChild('div', { class: 'nb-env-pills mono', 'data-slot': 'env-pills' });
-    this.addChild('button', { class: 'nb-btn nb-btn-ghost', 'data-action': 'copy-connect' });
-    this.addChild('div', { class: 'nb-snippet-strip', 'data-slot': 'snippet-strip' });
-    this.addChild('div', { class: 'nb-snippet-desc', 'data-slot': 'snippet-desc' });
-    this.addChild('span', { class: 'nb-prompt-tag mono', 'data-slot': 'prompt-label' });
-    this.addChild('span', { class: 'nb-ctx-pill mono', 'data-slot': 'ctx-badge' });
-    this.addChild('button', { class: 'nb-btn nb-btn-subtle', 'data-action': 'insert-ctx' });
-    this.addChild('button', { class: 'nb-btn nb-btn-subtle', 'data-action': 'clear-output' });
-    this.addChild('button', { class: 'nb-btn nb-btn-primary', 'data-action': 'run-cell' });
-    this.addChild('button', {
-      class: 'nb-btn nb-btn-danger',
-      'data-action': 'cancel-cell',
-      hidden: 'true',
-    });
-    this.addChild('textarea', { class: 'nb-editor mono', 'data-slot': 'editor' });
-    this.addChild('span', {
-      class: 'nb-output-status mono',
-      'data-slot': 'output-status',
-      role: 'status',
-      'aria-live': 'polite',
-    });
-    this.addChild('div', { class: 'nb-output-body', 'data-slot': 'output-body' });
-    this.addChild('div', { class: 'nb-history-list', 'data-slot': 'history-list' });
-  }
-
-  get firstElementChild(): FakeElement | null {
-    return this.children[0] ?? null;
-  }
-
-  insertBefore(node: FakeElement, _ref: FakeElement | null): FakeElement {
-    node.parentElement = this;
-    this.children.unshift(node);
-    return node;
-  }
-
-  setAttribute(name: string, value: string): void {
-    this.attrs.set(name, value);
-    if (name === 'hidden') this.hidden = true;
-  }
-
-  getAttribute(name: string): string | null {
-    return this.attrs.get(name) ?? null;
-  }
-
-  appendChild(child: FakeElement): FakeElement {
-    child.parentElement = this;
-    this.children.push(child);
-    return child;
-  }
-
-  remove(): void {
-    this.isConnected = false;
-    if (this.parentElement) {
-      this.parentElement.children = this.parentElement.children.filter((c) => c !== this);
-      this.parentElement = null;
-    }
-  }
-
-  addEventListener(type: string, fn: Listener): void {
-    const list = this.listeners.get(type) ?? [];
-    list.push(fn);
-    this.listeners.set(type, list);
-  }
-
-  removeEventListener(type: string, fn: Listener): void {
-    const list = this.listeners.get(type);
-    if (!list) return;
-    this.listeners.set(
-      type,
-      list.filter((l) => l !== fn),
-    );
-  }
-
-  dispatchEvent(ev: Record<string, unknown>): void {
-    const list = this.listeners.get(String(ev.type)) ?? [];
-    for (const fn of list) {
-      fn({
-        preventDefault: () => {},
-        stopPropagation: () => {},
-        ...ev,
-      });
-    }
-  }
-
-  click(): void {
-    this.dispatchEvent({ type: 'click' });
-  }
-
-  focus(): void {
-    this.focusedCount += 1;
-  }
-
-  select(): void {}
-
-  contains(other: unknown): boolean {
-    if (other === this) return true;
-    return this.children.some((c) => c.contains(other));
-  }
-
-  closest(selector: string): FakeElement | null {
-    if (selector.includes('[hidden]') && this.hidden) return this;
-    return this.parentElement ? this.parentElement.closest(selector) : null;
-  }
-
-  private matchesSimpleSelector(selector: string): boolean {
-    const attrMatch = /^\[([a-z0-9-]+)="([^"]+)"\]$/i.exec(selector.trim());
-    if (attrMatch) {
-      return this.attrs.get(attrMatch[1]) === attrMatch[2];
-    }
-    if (selector.startsWith('.')) {
-      return this.classList.contains(selector.slice(1));
-    }
-    return this.tagName.toLowerCase() === selector.trim().toLowerCase();
-  }
-
-  querySelector(selector: string): FakeElement | null {
-    for (const child of this.children) {
-      if (child.matchesSimpleSelector(selector)) return child;
-      const deep = child.querySelector(selector);
-      if (deep) return deep;
-    }
-    return null;
-  }
-
-  querySelectorAll(selector: string): FakeElement[] {
-    const out: FakeElement[] = [];
-    for (const child of this.children) {
-      if (child.matchesSimpleSelector(selector)) out.push(child);
-      out.push(...child.querySelectorAll(selector));
-    }
-    return out;
-  }
-}
+import { withDom } from '../../test/domHarness';
+import { NotebookConsoleDrawer, type NotebookStudioContext } from '../NotebookConsoleDrawer';
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -261,7 +20,7 @@ function deferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-function makeTextResponse(
+function makeResponse(
   body: string,
   opts: { ok?: boolean; status?: number; statusText?: string } = {},
 ): Response {
@@ -277,303 +36,577 @@ function makeTextResponse(
   } as unknown as Response;
 }
 
-const origDocument = globalThis.document;
-const origWindow = globalThis.window;
-const origRaf = globalThis.requestAnimationFrame;
-const origFetch = globalThis.fetch;
-const origNavigator = globalThis.navigator;
-const origHtmlElement = globalThis.HTMLElement;
+const DEFAULT_CTX: NotebookStudioContext = {
+  object_id: 'native-tng50-472',
+  object_name: 'TNG50 Subhalo 472',
+  scale: 'CGM',
+  suite: 'TNG50-1',
+  redshift: 0.2,
+  b_kpc: 45,
+};
 
-let docBody: FakeElement;
-let activeEl: FakeElement | null = null;
+const tick = (ms = 10) => new Promise((r) => setTimeout(r, ms));
 
-beforeEach(() => {
-  docBody = new FakeElement('body');
-  activeEl = null;
-  globalThis.HTMLElement = FakeElement as unknown as typeof HTMLElement;
-  globalThis.document = {
-    createElement: (tag: string) => new FakeElement(tag),
-    getElementById: () => ({ id: 'cgs-icon-sprite' }),
-    body: docBody,
-    get activeElement() {
-      return activeEl;
-    },
-    addEventListener: () => {},
-    removeEventListener: () => {},
-    execCommand: () => false,
-  } as unknown as Document;
-  globalThis.window = {
-    location: { origin: 'http://127.0.0.1:8790' },
-  } as unknown as Window & typeof globalThis;
-  globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
-    cb(0);
-    return 1;
-  }) as typeof requestAnimationFrame;
-});
-
-afterEach(() => {
-  globalThis.document = origDocument;
-  globalThis.window = origWindow;
-  globalThis.requestAnimationFrame = origRaf;
-  globalThis.fetch = origFetch;
-  globalThis.HTMLElement = origHtmlElement;
-  Object.defineProperty(globalThis, 'navigator', {
-    value: origNavigator,
-    configurable: true,
-    writable: true,
-  });
-});
-
-function createDrawer(onNotify?: (msg: string, sub?: string) => void): NotebookConsoleDrawer {
+function createMountedDrawer(
+  document: Document,
+  opts: {
+    onNotify?: (msg: string, sub?: string) => void;
+    onClose?: () => void;
+    ctx?: NotebookStudioContext;
+  } = {},
+): NotebookConsoleDrawer {
   const drawer = new NotebookConsoleDrawer({
     apiBase: 'http://127.0.0.1:8790',
-    getContext: () => ({
-      object_id: 'native-tng50-472',
-      object_name: 'TNG50 Subhalo 472',
-      scale: 'CGM',
-      suite: 'TNG50-1',
-      redshift: 0.2,
-      b_kpc: 45,
-    }),
-    onNotify,
+    getContext: () => opts.ctx ?? DEFAULT_CTX,
+    onNotify: opts.onNotify,
+    onClose: opts.onClose,
   });
-  docBody.appendChild(drawer.el as unknown as FakeElement);
+  document.body.appendChild(drawer.el);
   return drawer;
 }
 
-describe('NotebookConsoleDrawer behavioral tests', () => {
-  it('shows offline status pills on failed status fetch and updates sdk pill when status succeeds', async () => {
-    globalThis.fetch = (async (input: unknown) => {
-      const url = String(input);
-      if (url.endsWith('/api/notebook/status')) {
-        throw new Error('ECONNREFUSED');
+describe('NotebookConsoleDrawer HappyDOM behavioral suite', () => {
+  it('handles offline server, stale status reset, and kernel absent / execution disabled states', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let mode: 'online' | 'offline' | 'absent' = 'online';
+
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.endsWith('/api/notebook/snippets')) {
+          return makeResponse(JSON.stringify({ snippets: [] }));
+        }
+        if (url.endsWith('/api/notebook/status')) {
+          if (mode === 'offline') {
+            throw new Error('ECONNREFUSED');
+          }
+          if (mode === 'absent') {
+            return makeResponse(
+              JSON.stringify({
+                execution_enabled: false,
+                execution_policy: 'blocked-non-loopback',
+                loopback_only: false,
+                timeout_secs: 15,
+                max_output_bytes: 262144,
+                redacted_env_vars: [],
+                python_available: false,
+                python_binary: '',
+                python_version: null,
+                jupyter_available: false,
+                jupyter_version: null,
+                numpy_available: false,
+                astropy_available: false,
+                matplotlib_available: false,
+                sdk_available: false,
+                sdk_version: '',
+                sdk_path: '',
+                server_url: 'http://127.0.0.1:8790',
+                connect_snippet: '',
+                security_badge: 'Execution Disabled (Non-Loopback)',
+              }),
+            );
+          }
+          return makeResponse(
+            JSON.stringify({
+              execution_enabled: true,
+              execution_policy: 'loopback',
+              loopback_only: true,
+              timeout_secs: 15,
+              max_output_bytes: 262144,
+              redacted_env_vars: ['CGS_AUTH_TOKEN'],
+              python_available: true,
+              python_binary: '/opt/venv/bin/python',
+              python_version: '3.12.9',
+              jupyter_available: true,
+              jupyter_version: '7.0',
+              numpy_available: true,
+              astropy_available: true,
+              matplotlib_available: true,
+              sdk_available: true,
+              sdk_version: '0.8.2',
+              sdk_path: 'scripts/cgs_live_client.py',
+              server_url: 'http://127.0.0.1:8790',
+              connect_snippet: 'cgs = CgsClient("http://127.0.0.1:8790")',
+              security_badge: 'Loopback Local Python, Env Secrets Redacted',
+            }),
+          );
+        }
+        return makeResponse(JSON.stringify({ error: 'not found' }), { ok: false, status: 404 });
+      }) as typeof fetch;
+
+      const drawer = createMountedDrawer(document);
+      try {
+        const sdkPill = drawer.el.querySelector('[data-slot="sdk-pill"]')!;
+        const pillsEl = drawer.el.querySelector('[data-slot="env-pills"]')!;
+        const secBadge = drawer.el.querySelector('[data-slot="security-badge"]')!;
+
+        // 1. Online
+        drawer.open();
+        await tick(20);
+        assert.equal(sdkPill.textContent, 'cgs_client v0.8.2');
+        assert.match(pillsEl.innerHTML, /Python 3\.12\.9/);
+        assert.equal(secBadge.classList.contains('is-blocked'), false);
+
+        // 2. Kernel absent + execution disabled
+        mode = 'absent';
+        drawer.open();
+        await tick(20);
+        assert.match(pillsEl.innerHTML, /Execution Disabled/);
+        assert.match(pillsEl.innerHTML, /Python Unavailable/);
+        assert.equal(secBadge.classList.contains('is-blocked'), true);
+
+        // 3. Server goes offline: must clear stale sdk pill & mark security badge blocked
+        mode = 'offline';
+        drawer.open();
+        await tick(20);
+        assert.equal(sdkPill.textContent, 'cgs_client');
+        assert.match(pillsEl.innerHTML, /Local Server Offline/);
+        assert.equal(secBadge.classList.contains('is-blocked'), true);
+      } finally {
+        drawer.destroy();
+        globalThis.fetch = origFetch;
       }
-      return makeTextResponse(JSON.stringify({ snippets: [] }));
-    }) as typeof fetch;
+    });
+  });
 
-    const drawer = createDrawer();
-    drawer.open();
-    await new Promise((r) => setTimeout(r, 0));
+  it('surfaces kernel-dead 200 error payloads, HTTP 502 HTML errors, timeouts, and NetworkError cleanly', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let nextResponse: () => Promise<Response> = async () => makeResponse('{}');
 
-    const pillsEl = drawer.el.querySelector('[data-slot="env-pills"]') as unknown as FakeElement;
-    assert.match(pillsEl.innerHTML, /Local Server Offline/);
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.endsWith('/api/notebook/execute')) {
+          return nextResponse();
+        }
+        return makeResponse(JSON.stringify({}), { ok: false, status: 503 });
+      }) as typeof fetch;
 
-    globalThis.fetch = (async (input: unknown) => {
-      const url = String(input);
-      if (url.endsWith('/api/notebook/status')) {
-        return makeTextResponse(
-          JSON.stringify({
-            execution_enabled: true,
-            execution_policy: 'loopback',
-            loopback_only: true,
-            timeout_secs: 15,
-            max_output_bytes: 262144,
-            redacted_env_vars: ['CGS_AUTH_TOKEN'],
-            python_available: true,
-            python_binary: '/opt/venv/bin/python',
-            python_version: '3.12.9',
-            jupyter_available: true,
-            jupyter_version: '7.0',
-            numpy_available: true,
-            astropy_available: true,
-            matplotlib_available: true,
-            sdk_available: true,
-            sdk_version: '0.8.2',
-            sdk_path: 'scripts/cgs_live_client.py',
-            server_url: 'http://127.0.0.1:8790',
-            connect_snippet: 'cgs = CgsClient("http://127.0.0.1:8790")',
-            security_badge: 'Loopback Local Python, Env Secrets Redacted',
-          }),
+      const drawer = createMountedDrawer(document);
+      try {
+        const editor = drawer.el.querySelector<HTMLTextAreaElement>('[data-slot="editor"]')!;
+        const outputBody = drawer.el.querySelector('[data-slot="output-body"]')!;
+        const outputStatus = drawer.el.querySelector('[data-slot="output-status"]')!;
+        const promptLabel = drawer.el.querySelector('[data-slot="prompt-label"]')!;
+
+        // Case 1: HTTP 200 with ok:false and error field only (kernel dead/absent)
+        editor.value = 'print(1)';
+        nextResponse = async () =>
+          makeResponse(
+            JSON.stringify({
+              ok: false,
+              exit_code: null,
+              timed_out: false,
+              stdout: '',
+              stderr: '',
+              truncated: false,
+              images: [],
+              elapsed_ms: 2.1,
+              python_version: null,
+              security_mode: 'kernel-absent',
+              error: 'Python interpreter not found on PATH',
+            }),
+          );
+        await drawer.executeCurrentCell();
+        assert.match(outputBody.textContent ?? '', /Python interpreter not found on PATH/);
+        assert.doesNotMatch(outputBody.textContent ?? '', /Cell completed cleanly/);
+        assert.equal(outputStatus.classList.contains('is-err'), true);
+        assert.equal(promptLabel.textContent, 'In [2]:');
+
+        // Case 2: Non-JSON HTTP 502 Bad Gateway
+        nextResponse = async () =>
+          makeResponse('<html><body>502 Bad Gateway</body></html>', {
+            ok: false,
+            status: 502,
+            statusText: 'Bad Gateway',
+          });
+        await drawer.executeCurrentCell();
+        assert.match(outputBody.textContent ?? '', /HTTP 502 Bad Gateway/);
+        assert.ok(
+          !(outputBody.textContent ?? '').includes('NetworkError: Unable to reach local CGS Python bridge'),
         );
+
+        // Case 3: Timed out with empty stdout/stderr
+        nextResponse = async () =>
+          makeResponse(
+            JSON.stringify({
+              ok: false,
+              exit_code: null,
+              timed_out: true,
+              stdout: '',
+              stderr: '',
+              truncated: false,
+              images: [],
+              elapsed_ms: 15000,
+              python_version: '3.12.9',
+              security_mode: 'loopback-local-redacted',
+            }),
+          );
+        await drawer.executeCurrentCell();
+        assert.match(outputStatus.textContent ?? '', /Timed Out/);
+        assert.match(outputBody.textContent ?? '', /Cell timed out after 15000 ms/);
+
+        // Case 4: NetworkError still increments cellCounter so history indices stay unique
+        nextResponse = async () => {
+          throw new Error('Failed to fetch');
+        };
+        await drawer.executeCurrentCell();
+        assert.match(outputBody.textContent ?? '', /NetworkError: Unable to reach local CGS Python bridge/);
+        assert.equal(promptLabel.textContent, 'In [5]:');
+        const historyItems = drawer.el.querySelectorAll('.nb-history-item');
+        assert.equal(historyItems.length, 4);
+      } finally {
+        drawer.destroy();
+        globalThis.fetch = origFetch;
       }
-      return makeTextResponse(JSON.stringify({ snippets: [] }));
-    }) as typeof fetch;
-
-    drawer.open();
-    await new Promise((r) => setTimeout(r, 0));
-
-    const sdkPill = drawer.el.querySelector('[data-slot="sdk-pill"]') as unknown as FakeElement;
-    assert.equal(sdkPill.textContent, 'cgs_client v0.8.2');
-    assert.match(pillsEl.innerHTML, /Python 3\.12\.9/);
-    drawer.destroy();
+    });
   });
 
-  it('reveals Cancel button during execution, aborts in-flight fetch on click, and restores Run button', async () => {
-    const execReq = deferred<Response>();
-    let capturedSignal: AbortSignal | null | undefined;
+  it('cancels long-running cells cleanly, resets on close mid-run, and isolates stale responses from new runs', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const pendingReqs: Array<{ d: Deferred<Response>; signal?: AbortSignal | null }> = [];
 
-    globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith('/api/notebook/execute')) {
-        capturedSignal = init?.signal;
-        return execReq.promise;
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/notebook/execute')) {
+          const d = deferred<Response>();
+          pendingReqs.push({ d, signal: init?.signal });
+          return d.promise;
+        }
+        return makeResponse(JSON.stringify({}), { ok: false, status: 503 });
+      }) as typeof fetch;
+
+      const drawer = createMountedDrawer(document);
+      try {
+        const editor = drawer.el.querySelector<HTMLTextAreaElement>('[data-slot="editor"]')!;
+        const runBtn = drawer.el.querySelector<HTMLButtonElement>('[data-action="run-cell"]')!;
+        const cancelBtn = drawer.el.querySelector<HTMLButtonElement>('[data-action="cancel-cell"]')!;
+        const statusEl = drawer.el.querySelector('[data-slot="output-status"]')!;
+        const outputBody = drawer.el.querySelector('[data-slot="output-body"]')!;
+
+        // 1. Click Cancel while executing, then start a second cell before first promise settles
+        editor.value = 'import time; time.sleep(10)';
+        assert.equal(cancelBtn.hidden, true);
+        const run1 = drawer.executeCurrentCell();
+        assert.equal(runBtn.disabled, true);
+        assert.equal(cancelBtn.hidden, false);
+        assert.equal(pendingReqs[0].signal?.aborted, false);
+
+        cancelBtn.click();
+        assert.equal(pendingReqs[0].signal?.aborted, true);
+        assert.equal(runBtn.disabled, false);
+        assert.equal(cancelBtn.hidden, true);
+        assert.match(statusEl.textContent ?? '', /Cancelled/);
+
+        // Start run 2 before run 1 settles
+        editor.value = 'print("second")';
+        const run2 = drawer.executeCurrentCell();
+        assert.equal(runBtn.disabled, true);
+        assert.equal(cancelBtn.hidden, false);
+
+        // Stale run 1 rejects with AbortError -> must NOT clear run 2's running state
+        pendingReqs[0].d.reject(new DOMException('Aborted', 'AbortError'));
+        await run1;
+        assert.equal(runBtn.disabled, true, 'stale abort must not re-enable Run button during cell 2');
+        assert.equal(cancelBtn.hidden, false);
+
+        // Complete run 2
+        pendingReqs[1].d.resolve(
+          makeResponse(
+            JSON.stringify({
+              ok: true,
+              exit_code: 0,
+              timed_out: false,
+              stdout: 'second\n',
+              stderr: '',
+              truncated: false,
+              images: [],
+              elapsed_ms: 5,
+              python_version: '3.12.9',
+              security_mode: 'loopback-local-redacted',
+            }),
+          ),
+        );
+        await run2;
+        assert.equal(runBtn.disabled, false);
+        assert.equal(cancelBtn.hidden, true);
+        assert.match(outputBody.textContent ?? '', /second/);
+
+        // 2. Closing drawer mid-run aborts in-flight cell and resets Cancelled status
+        drawer.open();
+        editor.value = 'time.sleep(20)';
+        const run3 = drawer.executeCurrentCell();
+        assert.equal(pendingReqs[2].signal?.aborted, false);
+        drawer.close({ silent: true });
+        assert.equal(pendingReqs[2].signal?.aborted, true);
+        assert.match(statusEl.textContent ?? '', /Cancelled/);
+        pendingReqs[2].d.reject(new DOMException('Aborted', 'AbortError'));
+        await run3;
+      } finally {
+        drawer.destroy();
+        globalThis.fetch = origFetch;
       }
-      return makeTextResponse(JSON.stringify({}), { ok: false, status: 503 });
-    }) as typeof fetch;
-
-    const drawer = createDrawer();
-    const editor = drawer.el.querySelector('[data-slot="editor"]') as unknown as FakeElement;
-    const runBtn = drawer.el.querySelector('[data-action="run-cell"]') as unknown as FakeElement;
-    const cancelBtn = drawer.el.querySelector('[data-action="cancel-cell"]') as unknown as FakeElement;
-    const statusEl = drawer.el.querySelector('[data-slot="output-status"]') as unknown as FakeElement;
-
-    editor.value = 'import time\ntime.sleep(5)\n';
-    assert.equal(cancelBtn.hidden, true);
-
-    const runPromise = drawer.executeCurrentCell();
-    assert.equal(runBtn.disabled, true);
-    assert.equal(cancelBtn.hidden, false);
-    assert.equal(capturedSignal?.aborted, false);
-
-    cancelBtn.click();
-    assert.equal(capturedSignal?.aborted, true);
-    assert.equal(runBtn.disabled, false);
-    assert.equal(runBtn.textContent, 'Run Cell (Shift+Enter)');
-    assert.equal(cancelBtn.hidden, true);
-    assert.match(statusEl.textContent, /Cancelled/);
-
-    execReq.reject(new DOMException('Aborted', 'AbortError'));
-    await runPromise;
-    assert.equal(runBtn.disabled, false);
-    assert.equal(cancelBtn.hidden, true);
-    drawer.destroy();
+    });
   });
 
-  it('surfaces non-JSON 502 HTTP errors cleanly instead of misreporting NetworkError', async () => {
-    globalThis.fetch = (async (input: unknown) => {
-      const url = String(input);
-      if (url.endsWith('/api/notebook/execute')) {
-        return makeTextResponse('<html><body>502 Bad Gateway</body></html>', {
+  it('caps oversized stdout/stderr at 256 KB and escapes HTML / rejects unsafe image URIs', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let payload: Record<string, unknown> = {};
+
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.endsWith('/api/notebook/execute')) {
+          return makeResponse(JSON.stringify(payload));
+        }
+        return makeResponse(JSON.stringify({}), { ok: false, status: 503 });
+      }) as typeof fetch;
+
+      const drawer = createMountedDrawer(document);
+      try {
+        const editor = drawer.el.querySelector<HTMLTextAreaElement>('[data-slot="editor"]')!;
+        const statusEl = drawer.el.querySelector('[data-slot="output-status"]')!;
+        const outputBody = drawer.el.querySelector('[data-slot="output-body"]')!;
+
+        // 1. Oversized stdout (>256 KB) without server truncated flag
+        const huge = 'A'.repeat(300 * 1024);
+        editor.value = 'print("A" * 300000)';
+        payload = {
+          ok: true,
+          exit_code: 0,
+          timed_out: false,
+          stdout: huge,
+          stderr: '',
+          truncated: false,
+          images: [],
+          elapsed_ms: 12,
+          python_version: '3.12.9',
+          security_mode: 'loopback-local-redacted',
+        };
+        await drawer.executeCurrentCell();
+        assert.match(statusEl.textContent ?? '', /Truncated 256 KB/);
+        const renderedPre = outputBody.querySelector('.nb-stdout-block pre');
+        assert.ok(renderedPre);
+        assert.ok((renderedPre.textContent ?? '').length < 270 * 1024);
+        assert.match(renderedPre.textContent ?? '', /truncated at 256 KB/);
+
+        // 2. XSS escaping in stdout/stderr/error/filename + unsafe image MIME/base64 filtering
+        editor.value = 'xss_probe()';
+        payload = {
           ok: false,
-          status: 502,
-          statusText: 'Bad Gateway',
-        });
+          exit_code: 1,
+          timed_out: false,
+          stdout: '<script>window.__xss=1</script><img src=x onerror="alert(1)">',
+          stderr: '<b onmouseover="alert(2)">bad</b>',
+          error: '<svg onload="alert(3)">err</svg>',
+          truncated: false,
+          images: [
+            {
+              mime: 'image/svg+xml',
+              data_base64: 'PHN2ZyBvbmxvYWQ9ImFsZXJ0KDEpIi8+',
+              filename: 'evil.svg',
+              bytes: 100,
+            },
+            {
+              mime: 'image/png',
+              data_base64: 'iVBORw0K" onerror="alert(4)',
+              filename: 'injected.png',
+              bytes: 100,
+            },
+            {
+              mime: 'image/png',
+              data_base64: 'iVBORw0KGgoAAAANSUhEUg==',
+              filename: '"><script>alert(5)</script>.png',
+              bytes: 2048,
+            },
+          ],
+          elapsed_ms: 8,
+          python_version: '3.12.9',
+          security_mode: 'loopback-local-redacted',
+        };
+        await drawer.executeCurrentCell();
+
+        assert.equal(outputBody.querySelector('script'), null, 'must never inject <script> tags');
+        assert.equal(outputBody.querySelector('svg'), null, 'must never inject <svg> tags');
+        const imgs = outputBody.querySelectorAll('img.nb-plot-img');
+        assert.equal(imgs.length, 1, 'only the valid PNG image must be rendered');
+        assert.equal(
+          imgs[0].getAttribute('src'),
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==',
+        );
+        assert.match(outputBody.textContent ?? '', /<script>window\.__xss=1<\/script>/);
+        assert.match(outputBody.textContent ?? '', /<svg onload="alert\(3\)">err<\/svg>/);
+      } finally {
+        drawer.destroy();
+        globalThis.fetch = origFetch;
       }
-      return makeTextResponse(JSON.stringify({}), { ok: false, status: 503 });
-    }) as typeof fetch;
-
-    const drawer = createDrawer();
-    const editor = drawer.el.querySelector('[data-slot="editor"]') as unknown as FakeElement;
-    const outputBody = drawer.el.querySelector('[data-slot="output-body"]') as unknown as FakeElement;
-    editor.value = 'print(1)';
-
-    await drawer.executeCurrentCell();
-
-    assert.match(outputBody.innerHTML, /HTTP 502 Bad Gateway/);
-    assert.ok(
-      !outputBody.innerHTML.includes('NetworkError: Unable to reach local CGS Python bridge'),
-      'Non-JSON HTTP 502 must not be reported as NetworkError',
-    );
-    drawer.destroy();
+    });
   });
 
-  it('suppresses Shift+Enter execution during IME composition and runs when not composing', async () => {
-    let execCount = 0;
-    globalThis.fetch = (async (input: unknown) => {
-      const url = String(input);
-      if (url.endsWith('/api/notebook/execute')) {
-        execCount += 1;
-        return makeTextResponse(
-          JSON.stringify({
-            ok: true,
-            exit_code: 0,
-            timed_out: false,
-            stdout: 'ok\n',
-            stderr: '',
-            truncated: false,
-            images: [],
-            elapsed_ms: 4.2,
-            python_version: '3.12.9',
-            security_mode: 'loopback-local-redacted',
-          }),
-        );
-      }
-      return makeTextResponse(JSON.stringify({}), { ok: false, status: 503 });
-    }) as typeof fetch;
+  it('supports IME composition guard, Tab indent, dock toggle, Insert Context, and clipboard notice', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let execCount = 0;
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.endsWith('/api/notebook/execute')) {
+          execCount += 1;
+          return makeResponse(
+            JSON.stringify({
+              ok: true,
+              exit_code: 0,
+              timed_out: false,
+              stdout: 'ok\n',
+              stderr: '',
+              truncated: false,
+              images: [],
+              elapsed_ms: 3,
+              python_version: '3.12.9',
+              security_mode: 'loopback-local-redacted',
+            }),
+          );
+        }
+        return makeResponse(JSON.stringify({}), { ok: false, status: 503 });
+      }) as typeof fetch;
 
-    const drawer = createDrawer();
-    const editor = drawer.el.querySelector('[data-slot="editor"]') as unknown as FakeElement;
-    editor.value = 'print("ok")';
-
-    editor.dispatchEvent({
-      type: 'keydown',
-      key: 'Enter',
-      shiftKey: true,
-      isComposing: true,
-    });
-    await new Promise((r) => setTimeout(r, 0));
-    assert.equal(execCount, 0, 'Shift+Enter with isComposing=true must not execute cell');
-
-    editor.dispatchEvent({
-      type: 'keydown',
-      key: 'Enter',
-      shiftKey: true,
-      isComposing: false,
-    });
-    await new Promise((r) => setTimeout(r, 0));
-    assert.equal(execCount, 1, 'Shift+Enter with isComposing=false must execute cell');
-    drawer.destroy();
-  });
-
-  it('renders truncated stream indicator, captured PNG plots, and clipboard copy failure notice', async () => {
-    const notifications: Array<[string, string | undefined]> = [];
-    globalThis.fetch = (async (input: unknown) => {
-      const url = String(input);
-      if (url.endsWith('/api/notebook/execute')) {
-        return makeTextResponse(
-          JSON.stringify({
-            ok: true,
-            exit_code: 0,
-            timed_out: false,
-            stdout: 'truncated output...',
-            stderr: '',
-            truncated: true,
-            images: [
-              {
-                mime: 'image/png',
-                data_base64: 'iVBORw0KGgoAAAANSUhEUg==',
-                filename: 'plot_01.png',
-                bytes: 2048,
-              },
-            ],
-            elapsed_ms: 19.4,
-            python_version: '3.12.9',
-            security_mode: 'loopback-local-redacted',
-          }),
-        );
-      }
-      return makeTextResponse(JSON.stringify({}), { ok: false, status: 503 });
-    }) as typeof fetch;
-
-    Object.defineProperty(globalThis, 'navigator', {
-      value: {
-        clipboard: {
+      const notifications: Array<[string, string | undefined]> = [];
+      const origClipboard = navigator.clipboard;
+      Object.defineProperty(navigator, 'clipboard', {
+        value: {
           writeText: async () => {
             throw new Error('NotAllowedError');
           },
         },
-      },
-      configurable: true,
-      writable: true,
+        configurable: true,
+        writable: true,
+      });
+
+      const drawer = createMountedDrawer(document, {
+        onNotify: (m, s) => notifications.push([m, s]),
+      });
+      try {
+        const editor = drawer.el.querySelector<HTMLTextAreaElement>('[data-slot="editor"]')!;
+        const dockBtn = drawer.el.querySelector<HTMLButtonElement>('[data-action="toggle-dock"]')!;
+        const insertCtxBtn = drawer.el.querySelector<HTMLButtonElement>('[data-action="insert-ctx"]')!;
+        const copyBtn = drawer.el.querySelector<HTMLButtonElement>('[data-action="copy-connect"]')!;
+
+        // IME composing Shift+Enter suppressed
+        editor.value = 'print("ok")';
+        editor.dispatchEvent(
+          new window.KeyboardEvent('keydown', {
+            key: 'Enter',
+            shiftKey: true,
+            isComposing: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        await tick(10);
+        assert.equal(execCount, 0);
+
+        // Non-composing Shift+Enter executes
+        editor.dispatchEvent(
+          new window.KeyboardEvent('keydown', {
+            key: 'Enter',
+            shiftKey: true,
+            isComposing: false,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+        await tick(10);
+        assert.equal(execCount, 1);
+
+        // Dock toggle
+        assert.equal(drawer.el.classList.contains('nb-dock-side'), true);
+        dockBtn.click();
+        assert.equal(drawer.el.classList.contains('nb-dock-bottom'), true);
+        assert.equal(dockBtn.textContent, 'Dock: Side');
+
+        // Insert Context
+        editor.value = 'print(object_id)';
+        insertCtxBtn.click();
+        assert.match(editor.value, /object_id = "native-tng50-472"/);
+        assert.match(editor.value, /b_kpc = 45\.00/);
+
+        // Clipboard failure notification
+        copyBtn.click();
+        await tick(10);
+        assert.equal(notifications.at(-1)?.[0], 'Failed to copy Jupyter Connect Snippet');
+      } finally {
+        drawer.destroy();
+        globalThis.fetch = origFetch;
+        Object.defineProperty(navigator, 'clipboard', {
+          value: origClipboard,
+          configurable: true,
+          writable: true,
+        });
+      }
     });
+  });
 
-    const drawer = createDrawer((msg, sub) => notifications.push([msg, sub]));
-    const editor = drawer.el.querySelector('[data-slot="editor"]') as unknown as FakeElement;
-    const statusEl = drawer.el.querySelector('[data-slot="output-status"]') as unknown as FakeElement;
-    const outputBody = drawer.el.querySelector('[data-slot="output-body"]') as unknown as FakeElement;
-    const copyBtn = drawer.el.querySelector('[data-action="copy-connect"]') as unknown as FakeElement;
+  it('disposes listeners, focus trap, pending requests, and DOM cleanly on close/destroy', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const statusDeferred = deferred<Response>();
+      let statusSignal: AbortSignal | null | undefined;
 
-    editor.value = 'plt.plot([1, 2])';
-    await drawer.executeCurrentCell();
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/notebook/status')) {
+          statusSignal = init?.signal;
+          return statusDeferred.promise;
+        }
+        return makeResponse(JSON.stringify({ snippets: [] }));
+      }) as typeof fetch;
 
-    assert.match(statusEl.textContent, /1 PNG/);
-    assert.match(statusEl.textContent, /Truncated 256 KB/);
-    assert.match(outputBody.innerHTML, /class="nb-plot-img"/);
-    assert.match(outputBody.innerHTML, /download="plot_01\.png"/);
+      let closeCalls = 0;
+      const opener = document.createElement('button');
+      document.body.appendChild(opener);
+      opener.focus();
 
-    copyBtn.click();
-    await new Promise((r) => setTimeout(r, 0));
-    assert.equal(notifications.at(-1)?.[0], 'Failed to copy Jupyter Connect Snippet');
-    drawer.destroy();
+      const drawer = createMountedDrawer(document, {
+        onClose: () => {
+          closeCalls += 1;
+        },
+      });
+      try {
+        drawer.open();
+        assert.equal(drawer.isOpen(), true);
+        assert.equal(statusSignal?.aborted, false);
+
+        // Escape triggers close and restores focus to opener (ModalFocusTrap listens on document)
+        document.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        );
+        assert.equal(drawer.isOpen(), false);
+        assert.equal(closeCalls, 1);
+        assert.equal(statusSignal?.aborted, true);
+        assert.equal(document.activeElement, opener);
+
+        // Wait past RAF tick: editor must NOT steal focus while closed
+        await tick(20);
+        assert.equal(document.activeElement, opener);
+
+        // Destroy removes element, detaches listeners, and blocks subsequent open()/toggle()
+        drawer.destroy();
+        assert.equal(drawer.el.isConnected, false);
+        assert.equal(drawer.el.innerHTML, '');
+
+        document.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }),
+        );
+        assert.equal(closeCalls, 1, 'Escape after destroy must not invoke onClose');
+
+        drawer.open();
+        drawer.toggle();
+        assert.equal(drawer.isOpen(), false);
+      } finally {
+        statusDeferred.reject(new DOMException('Aborted', 'AbortError'));
+        drawer.destroy();
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 });

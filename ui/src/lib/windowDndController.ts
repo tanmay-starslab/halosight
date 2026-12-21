@@ -139,6 +139,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
   };
 
   const setVisible = (next: boolean): void => {
+    if (disposed && next) return;
     if (visible === next) return;
     visible = next;
     // Sync pointer-events on any 3D portal <iframe> immediately on dragenter/dragleave
@@ -211,11 +212,22 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     const plan = router.planMultiFileDrop(cleaned, (p) => p);
     if (plan.routes.length === 0) {
       playSound('click');
+      const unsupportedNames = plan.unsupported.slice(0, 3).map((u) => u.route.filename);
+      const extra = plan.unsupported.length > 3 ? ` (+${plan.unsupported.length - 3} more)` : '';
       showToast(
         'Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg, .tipsy, .enzo)',
-        basenameOf(cleaned[0]),
+        unsupportedNames.length > 0 ? `${unsupportedNames.join(', ')}${extra}` : basenameOf(cleaned[0]),
       );
       return;
+    }
+
+    if (plan.unsupported.length > 0) {
+      const skippedNames = plan.unsupported.slice(0, 3).map((u) => u.route.filename).join(', ');
+      const extra = plan.unsupported.length > 3 ? ` (+${plan.unsupported.length - 3} more)` : '';
+      showToast(
+        `Skipped ${plan.unsupported.length} unsupported ${plan.unsupported.length === 1 ? 'file' : 'files'}`,
+        `${skippedNames}${extra}`,
+      );
     }
 
     const importerOpen = deps.isUniversalImporterOpen?.() ?? false;
@@ -289,11 +301,24 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     const plan = router.planMultiFileDrop(regularFiles, (f) => f.name);
     if (plan.routes.length === 0) {
       playSound('click');
+      const unsupportedNames = plan.unsupported.slice(0, 3).map((u) => u.route.filename);
+      const extra = plan.unsupported.length > 3 ? ` (+${plan.unsupported.length - 3} more)` : '';
       showToast(
         'Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg, .tipsy, .enzo)',
-        regularFiles[0]?.name ?? 'Unsupported file',
+        unsupportedNames.length > 0
+          ? `${unsupportedNames.join(', ')}${extra}`
+          : (regularFiles[0]?.name ?? 'Unsupported file'),
       );
       return;
+    }
+
+    if (plan.unsupported.length > 0) {
+      const skippedNames = plan.unsupported.slice(0, 3).map((u) => u.route.filename).join(', ');
+      const extra = plan.unsupported.length > 3 ? ` (+${plan.unsupported.length - 3} more)` : '';
+      showToast(
+        `Skipped ${plan.unsupported.length} unsupported ${plan.unsupported.length === 1 ? 'file' : 'files'}`,
+        `${skippedNames}${extra}`,
+      );
     }
 
     let openedHdf5Modal = false;
@@ -301,31 +326,37 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
       const targetFile = entry.item;
       const route = entry.route;
       await guardRoute(targetFile.name, async () => {
-      if (route.category === 'fits') {
-        playSound('select');
-        handlers.onActivateWorkspace('fits');
-        await handlers.onRouteFitsFile(targetFile);
-      } else if (route.category === 'ds9-region') {
-        playSound('select');
-        handlers.onActivateWorkspace('fits');
-        await handlers.onRouteDs9RegionFile(targetFile);
-      } else if (route.category === 'spectrum-table') {
-        playSound('select');
-        await handlers.onRouteSpectrumTableFile(targetFile);
-      } else if (route.category === 'universal-importer') {
-        playSound('popover-open');
-        handlers.onActivateWorkspace('cgm');
-        handlers.onRouteUniversalImporterFile(targetFile);
-      } else if (!openedHdf5Modal) {
-        openedHdf5Modal = true;
-        playSound('popover-open');
-        handlers.onActivateWorkspace('cgm');
-        openHdf5ModalPrefilled(targetFile.name);
-        showToast(
-          'Local path required in browser',
-          `Select ${targetFile.name} in Browse Local Files or enter its folder path`,
-        );
-      }
+        const sizeCheck = router.checkDroppedFileSize(targetFile, route);
+        if (!sizeCheck.allowed) {
+          playSound('click');
+          showToast(sizeCheck.title ?? 'File too large', sizeCheck.message);
+          return;
+        }
+        if (route.category === 'fits') {
+          playSound('select');
+          handlers.onActivateWorkspace('fits');
+          await handlers.onRouteFitsFile(targetFile);
+        } else if (route.category === 'ds9-region') {
+          playSound('select');
+          handlers.onActivateWorkspace('fits');
+          await handlers.onRouteDs9RegionFile(targetFile);
+        } else if (route.category === 'spectrum-table') {
+          playSound('select');
+          await handlers.onRouteSpectrumTableFile(targetFile);
+        } else if (route.category === 'universal-importer') {
+          playSound('popover-open');
+          handlers.onActivateWorkspace('cgm');
+          handlers.onRouteUniversalImporterFile(targetFile);
+        } else if (!openedHdf5Modal) {
+          openedHdf5Modal = true;
+          playSound('popover-open');
+          handlers.onActivateWorkspace('cgm');
+          openHdf5ModalPrefilled(targetFile.name);
+          showToast(
+            'Local path required in browser',
+            `Select ${targetFile.name} in Browse Local Files or enter its folder path`,
+          );
+        }
       });
     }
   };
@@ -351,7 +382,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
   const resolveNativePaths = deps.resolveBrowserNativePaths ?? defaultResolveBrowserNativePaths;
 
   const onDragEnter = (e: DragEvent): void => {
-    if (!hasDraggedFiles(e)) return;
+    if (disposed || !hasDraggedFiles(e)) return;
     if (isModalDropzoneTarget(e.target) || hasOpenModalDropzone(root)) {
       if (visible) resetOverlay();
       return;
@@ -362,7 +393,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
   };
 
   const onDragOver = (e: DragEvent): void => {
-    if (!hasDraggedFiles(e)) return;
+    if (disposed || !hasDraggedFiles(e)) return;
     if (isModalDropzoneTarget(e.target) || hasOpenModalDropzone(root)) {
       if (visible) resetOverlay();
       return;
@@ -371,11 +402,28 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     if (e.dataTransfer) {
       e.dataTransfer.dropEffect = 'copy';
     }
-    if (!visible) setVisible(true);
+    if (!visible) {
+      dragDepth = Math.max(1, dragDepth);
+      setVisible(true);
+    }
   };
 
   const onDragLeave = (e: DragEvent): void => {
-    if (!visible && dragDepth === 0) return;
+    if (disposed || (!visible && dragDepth === 0)) return;
+    if (overlay !== null && e.target === overlay && e.relatedTarget === null) {
+      resetOverlay();
+      return;
+    }
+    if (
+      e.relatedTarget &&
+      typeof e.relatedTarget === 'object' &&
+      'nodeType' in (e.relatedTarget as object) &&
+      typeof root.contains === 'function' &&
+      !root.contains(e.relatedTarget as Node)
+    ) {
+      resetOverlay();
+      return;
+    }
     const bounds =
       deps.getWindowBounds?.() ??
       (typeof window !== 'undefined'
@@ -391,6 +439,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
   };
 
   const onDrop = (e: DragEvent): Promise<void> | void => {
+    if (disposed) return;
     // Never hijack drops aimed at an active modal dropzone (UniversalImporterModal,
     // ProjectBundleModal, Hdf5Modal, VoInteropModal): let bubble listeners handle them.
     if (isModalDropzoneTarget(e.target)) {
@@ -432,7 +481,8 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
   };
 
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && visible) {
+    if (disposed) return;
+    if (e.key === 'Escape' && (visible || dragDepth > 0)) {
       resetOverlay();
     }
   };
@@ -442,6 +492,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     resetOverlay();
     overlay?.remove();
     overlay = null;
+    overlayLoading = null;
   };
 
   return {
@@ -449,6 +500,7 @@ export function createWindowDndController(deps: WindowDndControllerDeps) {
     onDragOver,
     onDragLeave,
     onDrop,
+    onDragEnd: resetOverlay,
     onKeyDown,
     handleNativePaths: (paths: string[]) => guardRoute(paths[0] ? basenameOf(paths[0]) : 'dropped files', () => handleNativePaths(paths)),
     resetOverlay,
