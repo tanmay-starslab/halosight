@@ -235,7 +235,7 @@ class LocalSimPackValidationReport:
 
 def _is_finite_number(val: object) -> bool:
     """Return True iff val is an int/float (not bool) and finite."""
-    if isinstance(val, bool):
+    if isinstance(val, (bool, np.bool_)):
         return False
     if isinstance(val, (int, float, np.integer, np.floating)):
         try:
@@ -243,6 +243,17 @@ def _is_finite_number(val: object) -> bool:
         except (OverflowError, ValueError):
             return False
     return False
+
+
+def _has_nul(val: str | os.PathLike[str]) -> bool:
+    return "\x00" in os.fspath(val)
+
+
+def _safe_file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size if not path.is_symlink() and path.is_file() else 0
+    except OSError:
+        return 0
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -479,6 +490,34 @@ def validate_catalog_data(
                 )
             else:
                 redshift_val = z_f
+
+        # If both 'redshift' and alias 'z' are present, validate the alias as well.
+        if z_key == "redshift" and "z" in galaxy and galaxy["z"] is not None:
+            raw_alias_z = galaxy["z"]
+            if not _is_finite_number(raw_alias_z):
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="INVALID_REDSHIFT",
+                            location=f"{path_str}:galaxy.z",
+                            message=(
+                                f"galaxy.z must be a finite number in "
+                                f"[{MIN_REDSHIFT}, {MAX_REDSHIFT}], got {raw_alias_z!r}"
+                            ),
+                        )
+                    )
+            elif not (MIN_REDSHIFT <= float(raw_alias_z) <= MAX_REDSHIFT):
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="REDSHIFT_OUT_OF_RANGE",
+                        location=f"{path_str}:galaxy.z",
+                        message=(
+                            f"galaxy.z={float(raw_alias_z)} is outside physical cosmological bounds "
+                            f"[{MIN_REDSHIFT}, {MAX_REDSHIFT}]"
+                        ),
+                    )
+                )
 
         # R200c_kpc
         raw_r200 = galaxy.get("R200c_kpc")
@@ -758,8 +797,18 @@ def validate_catalog_data(
             if "p1" in entry and entry["p1"] is not None:
                 p1_vec = _validate_vec3(entry["p1"], field_name="p1", location=f"{loc}.p1", issues=issues)
             if p0_vec is not None and p1_vec is not None:
-                ray_len = float(np.linalg.norm(p1_vec - p0_vec))
-                if not math.isfinite(ray_len) or ray_len <= 0.0:
+                with np.errstate(over="ignore"):
+                    ray_len = float(np.linalg.norm(p1_vec - p0_vec))
+                if not math.isfinite(ray_len):
+                    issues.append(
+                        ValidationIssue(
+                            severity="error",
+                            code="DEGENERATE_RAY",
+                            location=loc,
+                            message="sightline ray endpoints p0 and p1 yield a non-finite path length",
+                        )
+                    )
+                elif ray_len <= 0.0:
                     issues.append(
                         ValidationIssue(
                             severity="error",
@@ -858,9 +907,33 @@ def validate_catalog_file(
     catalog_path: str | os.PathLike[str],
 ) -> tuple[CatalogValidationSummary | None, list[ValidationIssue]]:
     """Read, parse strictly, and validate a ``catalog.json`` file on disk."""
-    path = Path(catalog_path)
+    raw_cat = os.fspath(catalog_path)
     issues: list[ValidationIssue] = []
-    if not path.exists():
+    if not raw_cat or "\x00" in raw_cat:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_CATALOG_JSON",
+                location=repr(raw_cat),
+                message=f"invalid catalog path: {raw_cat!r}",
+            )
+        )
+        return None, issues
+    path = Path(raw_cat)
+    try:
+        exists = path.exists()
+        is_file = path.is_file() if exists else False
+    except (OSError, ValueError) as exc:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_CATALOG_JSON",
+                location=str(path),
+                message=f"failed to stat catalog.json: {exc}",
+            )
+        )
+        return None, issues
+    if not exists:
         issues.append(
             ValidationIssue(
                 severity="error",
@@ -870,7 +943,7 @@ def validate_catalog_file(
             )
         )
         return None, issues
-    if not path.is_file():
+    if not is_file:
         issues.append(
             ValidationIssue(
                 severity="error",
@@ -884,7 +957,7 @@ def validate_catalog_file(
     try:
         raw_text = path.read_text(encoding="utf-8")
         parsed = json.loads(raw_text, parse_constant=_reject_json_constant)
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError) as exc:
         issues.append(
             ValidationIssue(
                 severity="error",
@@ -952,8 +1025,22 @@ def validate_pack_file(
     lookup_iterations: int = 50,
 ) -> tuple[PackValidationSummary, list[ValidationIssue]]:
     """Validate a single ``CGSPACK1`` ``.cgs-pack`` file using ``build_offline_preview_pack``."""
-    path = Path(pack_path)
+    if isinstance(lookup_iterations, bool) or not isinstance(lookup_iterations, int) or lookup_iterations < 0:
+        raise ValueError(f"lookup_iterations must be a non-negative integer, got {lookup_iterations!r}")
+    raw_pack = os.fspath(pack_path)
     issues: list[ValidationIssue] = []
+    if not raw_pack or "\x00" in raw_pack:
+        msg = f"invalid pack path: {raw_pack!r}"
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="INVALID_PACK_FILENAME",
+                location=repr(raw_pack),
+                message=msg,
+            )
+        )
+        return _invalid_pack_summary(Path("invalid"), msg, size=0), issues
+    path = Path(raw_pack)
 
     def fail(code: str, msg: str, size: int = 0) -> tuple[PackValidationSummary, list[ValidationIssue]]:
         issues.append(
@@ -968,11 +1055,10 @@ def validate_pack_file(
 
     filename_err = validate_pack_filename(path.name)
     if filename_err is not None:
-        size = path.stat().st_size if not path.is_symlink() and path.exists() and path.is_file() else 0
         return fail(
             "INVALID_PACK_FILENAME",
             f"packfile {path.name!r} will be rejected by cgs-server: {filename_err}",
-            size=size,
+            size=_safe_file_size(path),
         )
 
     if path.is_symlink():
@@ -1047,7 +1133,7 @@ def validate_pack_file(
                 message=f"CGSPACK1 verification failed for {path.name!r}: {msg}",
             )
         )
-        size = path.stat().st_size if path.exists() and path.is_file() else 0
+        size = _safe_file_size(path)
         return (
             PackValidationSummary(
                 filename=path.name,
@@ -1094,6 +1180,10 @@ def format_launch_command(
     server_bin: str = "cgs-server",
 ) -> str:
     """Return a shell-safe ``CGS_PACK_DIR=... cgs-server`` launch command."""
+    if _has_nul(pack_dir):
+        raise ValueError(f"pack_dir must not contain null bytes: {pack_dir!r}")
+    if not isinstance(server_bin, str) or not server_bin.strip() or "\x00" in server_bin:
+        raise ValueError(f"server_bin must be a non-empty string without null bytes: {server_bin!r}")
     resolved = Path(pack_dir).resolve()
     return f"CGS_PACK_DIR={shlex.quote(str(resolved))} {shlex.quote(server_bin)}"
 
@@ -1132,10 +1222,37 @@ def validate_local_sim_dir(
     server_bin: str = "cgs-server",
 ) -> LocalSimPackValidationReport:
     """Validate a complete local simulation directory (``catalog.json`` + ``.cgs-pack`` files)."""
-    root = Path(sim_dir)
+    if isinstance(lookup_iterations, bool) or not isinstance(lookup_iterations, int) or lookup_iterations < 0:
+        raise ValueError(f"lookup_iterations must be a non-negative integer, got {lookup_iterations!r}")
+    raw_sim = os.fspath(sim_dir)
     issues: list[ValidationIssue] = []
 
-    if not root.exists() or not root.is_dir():
+    if not raw_sim or "\x00" in raw_sim:
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="MISSING_SIM_DIR",
+                location=repr(raw_sim),
+                message=f"simulation directory path is invalid: {raw_sim!r}",
+            )
+        )
+        return LocalSimPackValidationReport(
+            sim_dir=str(raw_sim),
+            pack_dir=str(pack_dir or raw_sim),
+            catalog_path=str(catalog_path) if catalog_path else None,
+            valid=False,
+            launch_command=None,
+            catalog=None,
+            packs=(),
+            issues=tuple(issues),
+        )
+
+    root = Path(raw_sim)
+    try:
+        root_ok = root.exists() and root.is_dir()
+    except (OSError, ValueError):
+        root_ok = False
+    if not root_ok:
         issues.append(
             ValidationIssue(
                 severity="error",
@@ -1162,7 +1279,16 @@ def validate_local_sim_dir(
     resolved_pack_dir = _resolve_pack_dir(root, pack_dir)
     pack_summaries: list[PackValidationSummary] = []
 
-    if not resolved_pack_dir.exists() or not resolved_pack_dir.is_dir():
+    if _has_nul(resolved_pack_dir):
+        issues.append(
+            ValidationIssue(
+                severity="error",
+                code="MISSING_PACK_DIR",
+                location=repr(os.fspath(resolved_pack_dir)),
+                message=f"pack directory path is invalid: {resolved_pack_dir!r}",
+            )
+        )
+    elif not resolved_pack_dir.exists() or not resolved_pack_dir.is_dir():
         issues.append(
             ValidationIssue(
                 severity="error",
@@ -1172,29 +1298,56 @@ def validate_local_sim_dir(
             )
         )
     else:
-        pack_files = sorted(
-            p for p in resolved_pack_dir.iterdir() if p.name.endswith(PACKFILE_EXTENSIONS)
-        )
-        if not pack_files:
-            issues.append(
-                ValidationIssue(
-                    severity="error" if require_packs else "warning",
-                    code="MISSING_PACKFILES",
-                    location=str(resolved_pack_dir),
-                    message=(
-                        f"no *{PACKFILE_EXTENSION} (CGSPACK1) files found in {resolved_pack_dir}; "
-                        "build one with scripts/build_offline_preview_pack.py"
-                    ),
+        escaped_auto_pack_dir = False
+        if pack_dir is None and resolved_pack_dir != root:
+            try:
+                resolved_pack_dir.resolve(strict=True).relative_to(root.resolve(strict=True))
+            except (OSError, ValueError):
+                escaped_auto_pack_dir = True
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="PACK_SYMLINK_ESCAPE",
+                        location=str(resolved_pack_dir),
+                        message=f"auto-discovered pack directory {resolved_pack_dir} resolves outside sim_dir {root}",
+                    )
                 )
-            )
-        for pf in pack_files:
-            ps, p_issues = validate_pack_file(
-                pf,
-                pack_dir=resolved_pack_dir,
-                lookup_iterations=lookup_iterations,
-            )
-            pack_summaries.append(ps)
-            issues.extend(p_issues)
+        if not escaped_auto_pack_dir:
+            try:
+                pack_files = sorted(
+                    p for p in resolved_pack_dir.iterdir() if p.name.endswith(PACKFILE_EXTENSIONS)
+                )
+            except OSError as exc:
+                pack_files = []
+                issues.append(
+                    ValidationIssue(
+                        severity="error",
+                        code="PACK_DIR_UNREADABLE",
+                        location=str(resolved_pack_dir),
+                        message=f"failed to list pack directory {resolved_pack_dir}: {exc}",
+                    )
+                )
+            else:
+                if not pack_files:
+                    issues.append(
+                        ValidationIssue(
+                            severity="error" if require_packs else "warning",
+                            code="MISSING_PACKFILES",
+                            location=str(resolved_pack_dir),
+                            message=(
+                                f"no *{PACKFILE_EXTENSION} (CGSPACK1) files found in {resolved_pack_dir}; "
+                                "build one with scripts/build_offline_preview_pack.py"
+                            ),
+                        )
+                    )
+            for pf in pack_files:
+                ps, p_issues = validate_pack_file(
+                    pf,
+                    pack_dir=resolved_pack_dir,
+                    lookup_iterations=lookup_iterations,
+                )
+                pack_summaries.append(ps)
+                issues.extend(p_issues)
 
     has_errors = any(i.severity == "error" for i in issues)
     has_warnings = any(i.severity == "warning" for i in issues)
@@ -1205,8 +1358,14 @@ def validate_local_sim_dir(
 
     return LocalSimPackValidationReport(
         sim_dir=str(root.resolve()),
-        pack_dir=str(resolved_pack_dir.resolve()) if resolved_pack_dir.exists() else str(resolved_pack_dir),
-        catalog_path=str(cat_path.resolve()) if cat_path.exists() else str(cat_path),
+        pack_dir=(
+            str(resolved_pack_dir.resolve())
+            if not _has_nul(resolved_pack_dir) and resolved_pack_dir.exists()
+            else str(resolved_pack_dir)
+        ),
+        catalog_path=(
+            str(cat_path.resolve()) if not _has_nul(cat_path) and cat_path.exists() else str(cat_path)
+        ),
         valid=valid,
         launch_command=launch_cmd,
         catalog=cat_summary,
@@ -1276,6 +1435,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+
+    if args.lookup_iterations < 0:
+        parser.error("--lookup-iterations must be >= 0")
+    if not args.server_bin.strip() or "\x00" in args.server_bin:
+        parser.error("--server-bin must be a non-empty string without null bytes")
+    if "\x00" in args.sim_dir:
+        parser.error("sim_dir must not contain null bytes")
+    if args.catalog is not None and "\x00" in args.catalog:
+        parser.error("--catalog must not contain null bytes")
+    if args.pack_dir is not None and "\x00" in args.pack_dir:
+        parser.error("--pack-dir must not contain null bytes")
 
     sim_path = Path(args.sim_dir)
     if not sim_path.exists() or not sim_path.is_dir():
