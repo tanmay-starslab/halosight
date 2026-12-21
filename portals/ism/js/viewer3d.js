@@ -321,6 +321,7 @@ const CSS = `.v3d{position:relative;width:100%;height:100%;min-width:0;
 .v3c-row[hidden]{display:none}
 .v3c-seg.vel,.v3c-seg.thermo{grid-template-columns:repeat(5,minmax(0,1fr))}.v3c-seg.vel span,.v3c-seg.thermo span{padding:0 2px}
 .v3c-seg.vel span,.v3c-seg.thermo span{display:block;text-align:center;line-height:26px}.v3c-seg.vel sub,.v3c-seg.thermo sub{font-size:.8em;line-height:0;vertical-align:-.3em}
+.v3c-seg.mm{grid-template-columns:minmax(0,.65fr) minmax(0,1.3fr) minmax(0,1.4fr) minmax(0,.75fr)}.v3c-seg.mm span{padding:0 3px;font-size:10.5px;display:block;text-align:center;line-height:26px;overflow:hidden;text-overflow:ellipsis}
 .v3c-row{display:grid;grid-template-columns:62px minmax(0,1fr) 44px;align-items:center;gap:8px;min-height:26px}
 .v3c-row>label,.v3c-row>.lab{font:500 11px var(--mono,ui-monospace,monospace);color:var(--muted,#98a0b8);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .v3c-row>.lab:only-child{grid-column:1/-1}
@@ -441,7 +442,7 @@ body.v3d-noscroll{overflow:hidden}
   .v3d .v3c{background:#0c1016;backdrop-filter:none;-webkit-backdrop-filter:none}.v3d-tt span{background:rgba(8,10,18,.9);backdrop-filter:none;-webkit-backdrop-filter:none}}
 @media (prefers-contrast:more){.v3d{--s-edge:rgba(220,230,250,.5)}.v3c{--cg-edge:var(--mat-edge-hc,var(--muted,#98a0b8))}}`;
 
-const pretty = u => String(u || "").replace("cm^-6", "cm⁻⁶").replace("cm^-5", "cm⁻⁵").replace("cm^-3", "cm⁻³").replace("cm^-2", "cm⁻²").replace("cm^2", "cm²").replace("K^1/2", "K¹ᐟ²").replace("Zsun", "Z☉");
+const pretty = u => String(u || "").replace("cm^-6", "cm⁻⁶").replace("cm^-5", "cm⁻⁵").replace("cm^-3", "cm⁻³").replace("cm^-2", "cm⁻²").replace("cm^2", "cm²").replace("kpc^-1", "kpc⁻¹").replace("K^1/2", "K¹ᐟ²").replace("uG", "μG").replace("Zsun", "Z☉");
 /* "mobile" = the constrained GPU profile (192 MB texture budget, pixel ratio 1, no stars, serial loads). Width alone missed
    large tablets (Galaxy Tab S8 Ultra, iPad Pro: desktop-width screens, mobile-browser GPU memory limits), which then lost the
    WebGL context. A touch-only device, a mobile/tablet browser, a reported device memory <= 4 GB, or a context loss earlier
