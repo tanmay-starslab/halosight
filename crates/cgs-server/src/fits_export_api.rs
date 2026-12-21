@@ -136,9 +136,15 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
+/// Maximum characters retained when sanitizing untrusted FITS header strings.
+const MAX_FITS_HEADER_INPUT_CHARS: usize = 256;
+
 fn sanitize_fits_ascii(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len().min(MAX_FITS_HEADER_INPUT_CHARS));
     for ch in raw.chars() {
+        if out.len() >= MAX_FITS_HEADER_INPUT_CHARS {
+            break;
+        }
         match ch {
             '₀' => out.push('0'),
             '₁' => out.push('1'),
@@ -167,12 +173,16 @@ fn sanitize_fits_ascii(raw: &str) -> String {
             '°' => out.push_str("deg"),
             '×' => out.push('x'),
             '−' | '–' | '—' => out.push('-'),
+            '\t' | '\n' | '\r' => out.push(' '),
             c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
             _ => {}
         }
     }
     // Collapse consecutive `^-^2` -> `^-2` when both sign and digit were superscripts
-    out.replace("^-^", "^-").replace("^+^", "^+")
+    out.replace("^-^", "^-")
+        .replace("^+^", "^+")
+        .trim()
+        .to_string()
 }
 
 fn direct_axis_ctypes(axis: Option<&str>) -> [&'static str; 2] {
@@ -349,7 +359,8 @@ pub async fn export_fits_2d_handler(
     if let Some(mut raw_vals) = req.values {
         let nx = req.nx.or(req.size).unwrap_or(0);
         let ny = req.ny.or(req.size).unwrap_or(0);
-        if nx == 0 || ny == 0 || nx > 4096 || ny > 4096 || raw_vals.len() != nx * ny {
+        if nx == 0 || ny == 0 || nx > 4096 || ny > 4096 || nx.checked_mul(ny) != Some(raw_vals.len())
+        {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
@@ -361,22 +372,20 @@ pub async fn export_fits_2d_handler(
             )
                 .into_response();
         }
-        let layer_raw = sanitize_fits_ascii(
-            req.field
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("observatory_2d"),
-        );
-        let object_label = sanitize_fits_ascii(
-            req.object_label
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(&layer_raw),
-        );
+        let layer_raw = req
+            .field
+            .as_deref()
+            .map(sanitize_fits_ascii)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "observatory_2d".to_string());
+        let object_label = req
+            .object_label
+            .as_deref()
+            .map(sanitize_fits_ascii)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| layer_raw.clone());
         // A dimensionless quantity has BUNIT = '' in FITS; astropy rejects 'dimensionless'.
-        let bunit = sanitize_fits_ascii(req.bunit.as_deref().unwrap_or(""))
-            .trim()
-            .to_string();
+        let bunit = sanitize_fits_ascii(req.bunit.as_deref().unwrap_or(""));
         let bunit = if bunit.eq_ignore_ascii_case("dimensionless") {
             String::new()
         } else {
@@ -388,6 +397,33 @@ pub async fn export_fits_2d_handler(
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
                         "error": format!("half_extent_kpc must be a finite positive number, got {h}")
+                    })),
+                )
+                    .into_response();
+            }
+            if !(2.0 * h).is_finite() {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("half_extent_kpc overflows FITS span (2 * h), got {h:e}")
+                    })),
+                )
+                    .into_response();
+            }
+            let max_n = nx.max(ny) as f64;
+            let half_x = h * (nx as f64) / max_n;
+            let half_y = h * (ny as f64) / max_n;
+            if !half_x.is_finite()
+                || half_x <= 0.0
+                || !(2.0 * half_x).is_finite()
+                || !half_y.is_finite()
+                || half_y <= 0.0
+                || !(2.0 * half_y).is_finite()
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("half_extent_kpc underflows or overflows pixel extent for {nx}x{ny}, got {h:e}")
                     })),
                 )
                     .into_response();
@@ -524,11 +560,23 @@ pub async fn export_fits_2d_handler(
                             );
                         }
                     };
+                    if !kpc_per_arcsec.is_finite() || kpc_per_arcsec <= 0.0 {
+                        return bad(
+                            "Celestial angular scale could not be computed cleanly from the supplied redshift/distance"
+                                .to_string(),
+                        );
+                    }
                     let sign_x = if req.ra_increases_with_x { 1.0 } else { -1.0 };
                     // half_extent_kpc spans the longest axis max(nx, ny), so pixels stay square
                     // on non-square maps (matching FitsWorkspace and IfuViewerModal).
                     let max_n = nx.max(ny) as f64;
                     let pix_deg = ((2.0 * h) / max_n) / kpc_per_arcsec / 3600.0;
+                    if !pix_deg.is_finite() || pix_deg <= 0.0 {
+                        return bad(
+                            "Celestial pixel scale overflows or underflows representable finite range"
+                                .to_string(),
+                        );
+                    }
                     Some((
                         DirectSkyTransform::Cdelt([sign_x * pix_deg, pix_deg]),
                         format!("{note}, half_extent = {h} kpc"),
@@ -551,8 +599,9 @@ pub async fn export_fits_2d_handler(
                 p.clone()
             }
             Some(other) => {
+                let safe_other = crate::api_helpers::truncate_error_value(&other, 64);
                 return bad(format!(
-                    "Unsupported wcs_projection '{other}' (expected TAN, SIN, CAR, ARC, ZEA, STG, or AIT)"
+                    "Unsupported wcs_projection '{safe_other}' (expected TAN, SIN, CAR, ARC, ZEA, STG, or AIT)"
                 ));
             }
         };
@@ -663,11 +712,12 @@ pub async fn export_fits_2d_handler(
 
     let field_raw = req.field.as_deref().unwrap_or("nH");
     let Some(field) = Fits2DField::from_name(field_raw) else {
+        let safe_field = crate::api_helpers::truncate_error_value(field_raw, 64);
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!(
-                    "Unsupported 2D FITS field '{field_raw}'. Supported: nH, T, Z, OVI, MgII, HI, CIV, Xray, and TEMET/ion fields."
+                    "Unsupported 2D FITS field '{safe_field}'. Supported: nH, T, Z, OVI, MgII, HI, CIV, Xray, and TEMET/ion fields."
                 )
             })),
         )
@@ -724,6 +774,15 @@ pub async fn export_fits_2d_handler(
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": format!("half_extent_kpc must be a finite positive number, got {h}")
+                })),
+            )
+                .into_response();
+        }
+        if !(2.0 * h).is_finite() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("half_extent_kpc overflows FITS span (2 * h), got {h:e}")
                 })),
             )
                 .into_response();
@@ -876,11 +935,12 @@ pub async fn export_fits_cube_handler(
 ) -> Response {
     let field_raw = req.field.as_deref().unwrap_or("nH");
     let Some((vfield, layer_name)) = resolve_cube_field(field_raw) else {
+        let safe_field = crate::api_helpers::truncate_error_value(field_raw, 64);
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!(
-                    "Unsupported 3D FITS cube field '{field_raw}'. Supported: nH, T, Z, OVI, MgII, HI, CIV, Xray, Pth, K, EM, tcool, Mach, SB_<line>."
+                    "Unsupported 3D FITS cube field '{safe_field}'. Supported: nH, T, Z, OVI, MgII, HI, CIV, Xray, Pth, K, EM, tcool, Mach, SB_<line>."
                 )
             })),
         )
@@ -904,6 +964,15 @@ pub async fn export_fits_cube_handler(
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": format!("half_extent_kpc must be a finite positive number, got {h}")
+                })),
+            )
+                .into_response();
+        }
+        if !(2.0 * h).is_finite() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("half_extent_kpc overflows FITS span (2 * h), got {h:e}")
                 })),
             )
                 .into_response();
@@ -1981,5 +2050,258 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_bad_axis.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn fits_2d_values_deserializer_rejects_over_limit_without_allocating() {
+        use serde::de::{self, Deserializer, SeqAccess, Visitor};
+
+        struct OptF32De(f32);
+        impl<'de> Deserializer<'de> for OptF32De {
+            type Error = de::value::Error;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_f32(self.0)
+            }
+            fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_some(self)
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct map
+                struct enum identifier ignored_any
+            }
+        }
+        struct InfiniteFloatSeq {
+            remaining: usize,
+        }
+        impl<'de> SeqAccess<'de> for InfiniteFloatSeq {
+            type Error = de::value::Error;
+            fn next_element_seed<T>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error>
+            where
+                T: de::DeserializeSeed<'de>,
+            {
+                if self.remaining == 0 {
+                    return Ok(None);
+                }
+                self.remaining -= 1;
+                seed.deserialize(OptF32De(1.0)).map(Some)
+            }
+        }
+        struct InfiniteOptArrayDe(usize);
+        impl<'de> Deserializer<'de> for InfiniteOptArrayDe {
+            type Error = de::value::Error;
+            fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_seq(InfiniteFloatSeq { remaining: self.0 })
+            }
+            fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_some(self)
+            }
+            fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_seq(InfiniteFloatSeq { remaining: self.0 })
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf unit unit_struct newtype_struct tuple tuple_struct map
+                struct enum identifier ignored_any
+            }
+        }
+
+        let err = super::deserialize_bounded_optional_f32_vec(InfiniteOptArrayDe(
+            super::MAX_DIRECT_FITS_2D_VALUES + 1,
+        ))
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum allowed length"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_2d_handles_empty_mismatched_nonfinite_and_header_injection() {
+        let app = test_router();
+
+        // 1. Empty array, mismatched dims, zero dims, oversized dims, and omitted dims -> 400
+        for bad in [
+            serde_json::json!({ "nx": 0, "ny": 0, "values": [] }),
+            serde_json::json!({ "nx": 4, "ny": 4, "values": [] }),
+            serde_json::json!({ "nx": 4, "ny": 4, "values": [1.0, 2.0] }),
+            serde_json::json!({ "nx": 4097, "ny": 1, "values": [1.0] }),
+            serde_json::json!({ "values": [1.0] }),
+        ] {
+            let (st, _) = post_direct_2d(&app, bad.clone()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad}");
+        }
+
+        // 2. Overflowing and underflowing half_extent_kpc / distance_mpc -> 400
+        for bad in [
+            serde_json::json!({ "nx": 2, "ny": 2, "half_extent_kpc": f64::MAX, "values": [1.0, 2.0, 3.0, 4.0] }),
+            serde_json::json!({ "nx": 1, "ny": 4096, "half_extent_kpc": 1e-323_f64, "values": vec![1.0f32; 4096] }),
+            serde_json::json!({
+                "nx": 2, "ny": 2,
+                "half_extent_kpc": 1.0,
+                "distance_mpc": 1e-308_f64,
+                "ra_deg": 10.0, "dec_deg": 20.0,
+                "values": [1.0, 2.0, 3.0, 4.0]
+            }),
+            serde_json::json!({
+                "nx": 2, "ny": 2,
+                "half_extent_kpc": 5e307_f64,
+                "redshift": 0.0002,
+                "ra_deg": 10.0, "dec_deg": 20.0,
+                "values": [1.0, 2.0, 3.0, 4.0]
+            }),
+        ] {
+            let (st, body) = post_direct_2d(&app, bad.clone()).await;
+            assert_eq!(
+                st,
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad}, got {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        // 3. Direct handler invocation with NaN, +Inf, -Inf, and all-null values
+        let tmp = crate::test_temp::unique_test_dir("cgs-r8-fits-nonfinite");
+        let state = AppState::new(&tmp, &tmp);
+        let req = super::FitsExport2DRequest {
+            field: Some("\x07\x1b".into()),
+            axis: Some("z\r\nEND     ".into()),
+            nx: Some(2),
+            ny: Some(2),
+            size: None,
+            half_extent_kpc: None,
+            center_kpc: None,
+            redshift: None,
+            object_id: None,
+            scale: None,
+            suite: None,
+            box_size: None,
+            values: Some(vec![
+                Some(f32::NAN),
+                Some(f32::INFINITY),
+                Some(f32::NEG_INFINITY),
+                None,
+            ]),
+            bunit: Some("erg's\r\nNAXIS   = 0".into()),
+            object_label: Some("Halo'0\r\nEND     \0\x1b".into()),
+            ra_deg: None,
+            dec_deg: None,
+            ra_increases_with_x: true,
+            distance_mpc: None,
+            crpix: None,
+            cd_deg: None,
+            wcs_projection: None,
+            cdelt_deg: None,
+        };
+        let resp = super::export_fits_2d_handler(axum::extract::State(state), axum::Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let disp = resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert_eq!(disp, "attachment; filename=\"cgs_observatory_2d_2d.fits\"");
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let (summary, pixels) = read_fits_f32_pixels(&bytes).expect("valid FITS despite NaN/Inf/injection");
+        // Control-char-only field falls back to observatory_2d; quotes escaped; no injected cards
+        assert_eq!(summary.layer, "observatory_2d");
+        assert_eq!(summary.naxis, 2);
+        assert_eq!(summary.axes, vec![2, 2]);
+        assert!(summary.datamin.is_none() && summary.datamax.is_none());
+        assert!(pixels.iter().all(|p| p.is_nan()), "NaN/±Inf/null must serialize as IEEE NaN");
+        let hdr = header_text(&bytes);
+        assert!(hdr.bytes().all(|b| (0x20..=0x7E).contains(&b)), "header must stay printable ASCII");
+        assert_eq!(
+            bytes.chunks(80).filter(|c| c.starts_with(b"END     ")).count(),
+            1,
+            "only real END card permitted: {hdr}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 4. Path-traversal & oversized field/object_label sanitize safely; error echo is truncated
+        let long_name = format!("../../{}", "X".repeat(500));
+        let resp_slug = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "field": long_name,
+                            "object_label": "O".repeat(5000),
+                            "nx": 2,
+                            "ny": 2,
+                            "values": [1.0, 2.0, 3.0, 4.0]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_slug.status(), StatusCode::OK);
+        let disp_slug = resp_slug
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(
+            !disp_slug.contains("..") && !disp_slug.contains('/') && disp_slug.len() <= 70,
+            "unexpected filename: {disp_slug}"
+        );
+        let bytes_slug = resp_slug.into_body().collect().await.unwrap().to_bytes();
+        assert!(inspect_fits_header(&bytes_slug).is_ok());
+
+        // Oversized invalid wcs_projection, 2D field, and 3D cube field are truncated in 400 JSON
+        let huge_bad = format!("BAD\r\n{}", "Q".repeat(500));
+        for (uri, payload) in [
+            (
+                "/api/export/fits-2d",
+                serde_json::json!({
+                    "nx": 2, "ny": 2,
+                    "ra_deg": 10.0, "dec_deg": 20.0,
+                    "cdelt_deg": [1e-4, 1e-4],
+                    "wcs_projection": huge_bad,
+                    "values": [1.0, 2.0, 3.0, 4.0]
+                }),
+            ),
+            (
+                "/api/export/fits-2d",
+                serde_json::json!({ "field": huge_bad, "nx": 16, "ny": 16 }),
+            ),
+            (
+                "/api/export/fits-cube",
+                serde_json::json!({ "field": huge_bad, "grid_n": 8 }),
+            ),
+            (
+                "/api/export/fits-2d",
+                serde_json::json!({ "field": "nH", "nx": 16, "ny": 16, "half_extent_kpc": f64::MAX }),
+            ),
+            (
+                "/api/export/fits-cube",
+                serde_json::json!({ "field": "nH", "grid_n": 8, "half_extent_kpc": f64::MAX }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{uri}: {payload}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let err_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let msg = err_json["error"].as_str().unwrap_or("");
+            assert!(!msg.contains('\r') && !msg.contains('\n'), "control chars in error: {msg}");
+            assert!(msg.len() < 260, "error message not truncated: {msg}");
+        }
     }
 }

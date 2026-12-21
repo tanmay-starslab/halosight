@@ -30,7 +30,7 @@ use cgs_core::universal_import::{
     UnitConversionSpec, UniversalImportError,
 };
 use serde::{Deserialize, Serialize};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -137,10 +137,19 @@ fn verify_dir_tree_within_roots(
                 sanitized_file_label(&dir)
             ))
         })?;
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                UniversalImportError::InvalidFormat(format!(
+                    "Cannot read entry in snapshot directory '{}': {e}",
+                    sanitized_file_label(&dir)
+                ))
+            })?;
             visited += 1;
             if visited > MAX_ENTRIES {
-                return Ok(());
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Snapshot directory '{}' exceeds maximum entry limit ({MAX_ENTRIES})",
+                    sanitized_file_label(root)
+                )));
             }
             let ep = entry.path();
             let canon = std::fs::canonicalize(&ep).map_err(|e| {
@@ -155,7 +164,16 @@ fn verify_dir_tree_within_roots(
                     sanitized_file_label(&ep)
                 )));
             }
-            if canon.is_dir() {
+            if crate::security::is_sensitive_home_path(&canon) {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Snapshot entry '{}' is in a restricted sensitive location",
+                    sanitized_file_label(&ep)
+                )));
+            }
+            let is_symlink = ep
+                .symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink());
+            if !is_symlink && canon.is_dir() {
                 stack.push(canon);
             }
         }
@@ -174,10 +192,19 @@ fn verify_numeric_siblings_within_roots(
         return Ok(());
     };
     let prefix = format!("{stem}.");
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
+    let entries = std::fs::read_dir(parent).map_err(|e| {
+        UniversalImportError::InvalidFormat(format!(
+            "Cannot inspect snapshot shard directory '{}': {e}",
+            sanitized_file_label(parent)
+        ))
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            UniversalImportError::InvalidFormat(format!(
+                "Cannot read entry in snapshot shard directory '{}': {e}",
+                sanitized_file_label(parent)
+            ))
+        })?;
         let ep = entry.path();
         let Some(name) = ep.file_name().and_then(|s| s.to_str()) else {
             continue;
@@ -206,6 +233,12 @@ fn validate_confined_regular_file(
     if !crate::security::is_within_allowed_roots(&canon, allowed_roots) {
         return Err(UniversalImportError::InvalidFormat(format!(
             "{label} '{}' is outside allowed data roots",
+            sanitized_file_label(path)
+        )));
+    }
+    if crate::security::is_sensitive_home_path(&canon) {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "{label} '{}' is in a restricted sensitive location",
             sanitized_file_label(path)
         )));
     }
@@ -239,18 +272,28 @@ fn validate_confined_amr_output(
             amr_file.parent(),
             amr_file.file_name().and_then(|s| s.to_str()),
         ) {
-            if let Ok(entries) = std::fs::read_dir(parent) {
-                for entry in entries.flatten() {
-                    let ep = entry.path();
-                    let matches_stem = ep.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
-                        n == stem
-                            || (n.len() > stem.len()
-                                && n.starts_with(stem)
-                                && n.as_bytes()[stem.len()] == b'.')
-                    });
-                    if matches_stem {
-                        validate_confined_regular_file(&ep, "Enzo output file", allowed_roots)?;
-                    }
+            let entries = std::fs::read_dir(parent).map_err(|e| {
+                UniversalImportError::InvalidFormat(format!(
+                    "Cannot read Enzo output directory '{}': {e}",
+                    sanitized_file_label(parent)
+                ))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    UniversalImportError::InvalidFormat(format!(
+                        "Cannot inspect Enzo output directory '{}': {e}",
+                        sanitized_file_label(parent)
+                    ))
+                })?;
+                let ep = entry.path();
+                let matches_stem = ep.file_name().and_then(|s| s.to_str()).is_some_and(|n| {
+                    n == stem
+                        || (n.len() > stem.len()
+                            && n.starts_with(stem)
+                            && n.as_bytes()[stem.len()] == b'.')
+                });
+                if matches_stem {
+                    validate_confined_regular_file(&ep, "Enzo output file", allowed_roots)?;
                 }
             }
         }
@@ -262,7 +305,13 @@ fn validate_confined_amr_output(
                 sanitized_file_label(dir)
             ))
         })?;
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = entry.map_err(|e| {
+                UniversalImportError::InvalidFormat(format!(
+                    "Cannot inspect import directory '{}': {e}",
+                    sanitized_file_label(dir)
+                ))
+            })?;
             let ep = entry.path();
             let canon_ep = std::fs::canonicalize(&ep).map_err(|e| {
                 UniversalImportError::InvalidFormat(format!(
@@ -273,6 +322,12 @@ fn validate_confined_amr_output(
             if !crate::security::is_within_allowed_roots(&canon_ep, allowed_roots) {
                 return Err(UniversalImportError::InvalidFormat(format!(
                     "AMR file '{}' is outside allowed data roots",
+                    sanitized_file_label(&ep)
+                )));
+            }
+            if crate::security::is_sensitive_home_path(&canon_ep) {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "AMR file '{}' is in a restricted sensitive location",
                     sanitized_file_label(&ep)
                 )));
             }
@@ -308,44 +363,8 @@ pub(crate) fn validate_import_path_with_roots(
     raw: &str,
     allowed_roots: &[PathBuf],
 ) -> Result<PathBuf, UniversalImportError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(UniversalImportError::InvalidFormat(
-            "Import path cannot be empty".into(),
-        ));
-    }
-    if trimmed.contains('\0') {
-        return Err(UniversalImportError::InvalidFormat(
-            "Invalid import path: contains NUL byte".into(),
-        ));
-    }
-    if trimmed.starts_with('-') {
-        return Err(UniversalImportError::InvalidFormat(
-            "Invalid import path: leading '-' is not permitted".into(),
-        ));
-    }
-
-    let expanded = if trimmed == "~" {
-        let home = std::env::var("HOME").map_err(|_| {
-            UniversalImportError::InvalidFormat("HOME environment variable is not set".into())
-        })?;
-        PathBuf::from(home)
-    } else if let Some(rest) = trimmed.strip_prefix("~/") {
-        let home = std::env::var("HOME").map_err(|_| {
-            UniversalImportError::InvalidFormat("HOME environment variable is not set".into())
-        })?;
-        PathBuf::from(home).join(rest)
-    } else {
-        PathBuf::from(trimmed)
-    };
-
-    for comp in expanded.components() {
-        if matches!(comp, Component::ParentDir) {
-            return Err(UniversalImportError::InvalidFormat(
-                "Path traversal ('..') is not permitted in import paths".into(),
-            ));
-        }
-    }
+    let expanded = crate::security::sanitize_and_expand_local_path(raw, true)
+        .map_err(UniversalImportError::InvalidFormat)?;
 
     let canonical = std::fs::canonicalize(&expanded).map_err(|e| {
         UniversalImportError::InvalidFormat(format!(
@@ -357,6 +376,12 @@ pub(crate) fn validate_import_path_with_roots(
     if !crate::security::is_within_allowed_roots(&canonical, allowed_roots) {
         return Err(UniversalImportError::InvalidFormat(format!(
             "Import path '{}' is outside allowed data roots",
+            sanitized_file_label(&expanded)
+        )));
+    }
+    if crate::security::is_sensitive_home_path(&canonical) {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Import path '{}' is in a restricted sensitive location",
             sanitized_file_label(&expanded)
         )));
     }
@@ -527,13 +552,87 @@ pub struct ImportLoadResponse {
     pub diagnostics: ImportDiagnostics,
 }
 
+/// Maximum accepted byte length for an uploaded filename (basename only).
+const MAX_UPLOAD_FILENAME_BYTES: usize = 255;
+
+/// Maximum accepted byte length for a `demo_id` identifier.
+const MAX_DEMO_ID_BYTES: usize = 64;
+
+/// Maximum accepted character length for a user-supplied `dataset_name`.
+const MAX_DATASET_NAME_CHARS: usize = 255;
+
+/// Sanitize a client-supplied upload filename: rejects NUL bytes, strips any POSIX or Windows
+/// directory prefix, drops control characters, ignores empty/`.`/`..` placeholders, and enforces
+/// [`MAX_UPLOAD_FILENAME_BYTES`].
+fn sanitize_upload_filename(raw: Option<&str>) -> Result<Option<String>, UniversalImportError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.contains('\0') {
+        return Err(UniversalImportError::InvalidFormat(
+            "Invalid upload filename: contains NUL byte".into(),
+        ));
+    }
+    let basename = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let clean: String = basename.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_UPLOAD_FILENAME_BYTES {
+        return Err(UniversalImportError::InvalidFormat(format!(
+            "Upload filename exceeds maximum length ({MAX_UPLOAD_FILENAME_BYTES} bytes)"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Validate a client-supplied `demo_id` before lookup so oversize or control-character strings
+/// are never echoed verbatim into errors or `universal-demo://` source labels.
+fn validate_demo_id(raw: &str) -> Result<&str, UniversalImportError> {
+    if raw.len() > MAX_DEMO_ID_BYTES || raw.chars().any(char::is_control) {
+        return Err(UniversalImportError::UnknownDemo(
+            crate::api_helpers::truncate_error_value(raw, MAX_DEMO_ID_BYTES),
+        ));
+    }
+    Ok(raw)
+}
+
+/// Strip control characters and bound user-supplied `dataset_name` metadata.
+fn sanitize_dataset_name(raw: Option<&str>) -> Option<String> {
+    let raw = raw?;
+    let clean: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DATASET_NAME_CHARS)
+        .collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg(test)]
 fn decode_base64_payload(raw: &str) -> Result<Vec<u8>, UniversalImportError> {
+    decode_base64_payload_bounded(raw, MAX_UPLOAD_BYTES)
+}
+
+/// Strictly decode standard or URL-safe base64 while enforcing `max_decoded_bytes` during
+/// decoding so oversize uploads fail before allocating past the cap.
+fn decode_base64_payload_bounded(
+    raw: &str,
+    max_decoded_bytes: usize,
+) -> Result<Vec<u8>, UniversalImportError> {
     let trimmed = raw.trim();
     let b64 = match trimmed.split_once(";base64,") {
         Some((_, rest)) => rest,
         None => trimmed,
     };
-    let mut out = Vec::with_capacity((b64.len() * 3) / 4);
+    if b64.trim().is_empty() {
+        return Err(UniversalImportError::InvalidFormat(
+            "Invalid base64: empty payload".into(),
+        ));
+    }
+    let estimated = (b64.len() / 4).saturating_mul(3).saturating_add(3);
+    let mut out = Vec::with_capacity(estimated.min(max_decoded_bytes));
     let mut buf = 0u32;
     let mut bits = 0u8;
     let mut padding = 0usize;
@@ -570,14 +669,32 @@ fn decode_base64_payload(raw: &str) -> Result<Vec<u8>, UniversalImportError> {
         buf = (buf << 6) | val;
         bits += 6;
         if bits >= 8 {
+            if out.len() >= max_decoded_bytes {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Uploaded file exceeds maximum allowed size of {max_decoded_bytes} bytes; uploads are limited to {max_decoded_bytes} bytes. Enter the file path instead."
+                )));
+            }
             bits -= 8;
             out.push(((buf >> bits) & 0xff) as u8);
         }
     }
-    // A single leftover sextet (6 bits) cannot encode a byte: the input was truncated.
-    if bits == 6 {
+    // Validate RFC 4648 padding/sextet alignment:
+    // - 0 pad chars: leftover 6 bits means a truncated single sextet.
+    // - 1 pad char ('='): must leave exactly 2 bits (3 sextets = 18 bits -> 2 bytes + 2).
+    // - 2 pad chars ('=='): must leave exactly 4 bits (2 sextets = 12 bits -> 1 byte + 4).
+    if (padding == 0 && bits == 6)
+        || (padding == 1 && bits != 2)
+        || (padding == 2 && bits != 4)
+    {
+        return Err(UniversalImportError::InvalidFormat(if padding == 0 {
+            "Invalid base64: truncated input".into()
+        } else {
+            "Invalid base64: invalid padding".into()
+        }));
+    }
+    if out.is_empty() {
         return Err(UniversalImportError::InvalidFormat(
-            "Invalid base64: truncated input".into(),
+            "Invalid base64: empty payload".into(),
         ));
     }
     Ok(out)
@@ -612,6 +729,24 @@ fn resolve_raw_dataset(
     )
 }
 
+fn parse_validated_path(
+    canonical: &Path,
+    max_cells: Option<usize>,
+    allowed_roots: &[PathBuf],
+) -> Result<(ParsedRawDataset, String), UniversalImportError> {
+    // Sibling files (RAMSES hydro table) get the same confinement, file-type and size checks.
+    let raw = parse_dataset_path_with_options(canonical, max_cells, &|sib: &Path| {
+        let sib_str = sib.to_str().ok_or_else(|| {
+            UniversalImportError::InvalidFormat(format!(
+                "Snapshot sibling '{}' has a non-UTF-8 path",
+                sanitized_file_label(sib)
+            ))
+        })?;
+        validate_import_path_with_roots(sib_str, allowed_roots)
+    })?;
+    Ok((raw, sanitized_file_label(canonical)))
+}
+
 fn resolve_raw_dataset_with_roots(
     demo_id: Option<&str>,
     path: Option<&str>,
@@ -622,39 +757,60 @@ fn resolve_raw_dataset_with_roots(
     allowed_roots: &[PathBuf],
 ) -> Result<(ParsedRawDataset, String), UniversalImportError> {
     if let Some(demo) = demo_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let demo = validate_demo_id(demo)?;
         let raw = load_demo_raw_dataset(demo)?;
         return Ok((raw, format!("universal-demo://{demo}")));
     }
     if let Some(b64) = content_base64.map(str::trim).filter(|s| !s.is_empty()) {
-        let bytes = decode_base64_payload(b64)?;
+        let bytes = decode_base64_payload_bounded(b64, MAX_UPLOAD_BYTES)?;
         check_upload_size(bytes.len())?;
-        let fname = filename.map(str::trim).filter(|s| !s.is_empty());
-        let raw = parse_dataset_bytes(&bytes, fname)?;
+        let fname = sanitize_upload_filename(filename)?;
+        let raw = parse_dataset_bytes(&bytes, fname.as_deref())?;
         return Ok((
             raw,
-            format!("universal-upload://{}", fname.unwrap_or("binary-upload")),
+            format!(
+                "universal-upload://{}",
+                fname.as_deref().unwrap_or("binary-upload")
+            ),
         ));
     }
     if let Some(text) = content_text.filter(|s| !s.trim().is_empty()) {
         check_upload_size(text.len())?;
-        let fname = filename.map(str::trim).filter(|s| !s.is_empty());
-        let raw = parse_dataset_bytes(text.as_bytes(), fname)?;
+        let fname = sanitize_upload_filename(filename)?;
+        let raw = parse_dataset_bytes(text.as_bytes(), fname.as_deref())?;
         return Ok((
             raw,
-            format!("universal-upload://{}", fname.unwrap_or("text-upload")),
+            format!(
+                "universal-upload://{}",
+                fname.as_deref().unwrap_or("text-upload")
+            ),
         ));
     }
     if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
         let canonical = validate_import_path_with_roots(p, allowed_roots)?;
-        // Sibling files (RAMSES hydro table) get the same confinement, file-type and size checks.
-        let raw = parse_dataset_path_with_options(&canonical, max_cells, &|sib: &Path| {
-            validate_import_path_with_roots(&sib.to_string_lossy(), allowed_roots)
-        })?;
-        return Ok((raw, sanitized_file_label(&canonical)));
+        return parse_validated_path(&canonical, max_cells, allowed_roots);
     }
     Err(UniversalImportError::InvalidFormat(
         "Provide one of demo_id, path, content_text, or content_base64".into(),
     ))
+}
+
+fn import_error_status(err: &UniversalImportError) -> StatusCode {
+    match err {
+        UniversalImportError::InvalidFormat(_)
+        | UniversalImportError::MissingMapping(_)
+        | UniversalImportError::UnknownDemo(_)
+        | UniversalImportError::EmptyDataset => StatusCode::BAD_REQUEST,
+        UniversalImportError::Cancelled => StatusCode::REQUEST_TIMEOUT,
+        UniversalImportError::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::NotFound
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::InvalidData
+            | std::io::ErrorKind::InvalidInput
+            | std::io::ErrorKind::UnexpectedEof => StatusCode::BAD_REQUEST,
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        },
+    }
 }
 
 /// `GET /api/import/formats`
@@ -690,7 +846,7 @@ pub async fn import_inspect_handler(Json(req): Json<ImportInspectRequest>) -> Re
     match res {
         Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
+            import_error_status(&err),
             Json(serde_json::json!({ "error": err.to_string() })),
         )
             .into_response(),
@@ -721,7 +877,7 @@ pub async fn import_load_handler(
     match res {
         Ok(Ok(payload)) => Json(payload).into_response(),
         Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
+            import_error_status(&err),
             Json(serde_json::json!({ "error": err.to_string() })),
         )
             .into_response(),
@@ -778,6 +934,7 @@ fn load_blocking(
             Ok((snap, diag, source, apply_eeos))
         };
 
+    let dataset_name = sanitize_dataset_name(req.dataset_name.as_deref());
     let (mut snapshot, diagnostics, source, apply_eeos) = if is_direct_path_only {
         if let Some(p) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let allowed_roots = crate::security::allowed_data_roots(None, true);
@@ -788,7 +945,7 @@ fn load_blocking(
                 let (snap, mut diag) = load_native_snapshot_direct(
                     &canonical,
                     req.max_cells,
-                    req.dataset_name.as_deref(),
+                    dataset_name.as_deref(),
                 )?;
                 if let Some(u) = req.units.as_ref() {
                     let identity = cgs_core::universal_import::UnitConversionSpec::from_preset(
@@ -809,21 +966,13 @@ fn load_blocking(
                 }
                 (snap, diag, sanitized_file_label(&canonical), true)
             } else {
-                let (raw, source) = resolve_raw_dataset_with_roots(
-                    None,
-                    Some(p),
-                    req.filename.as_deref(),
-                    None,
-                    None,
-                    req.max_cells,
-                    &allowed_roots,
-                )?;
+                let (raw, source) = parse_validated_path(&canonical, req.max_cells, &allowed_roots)?;
                 finalize_raw_load(
                     raw,
                     source,
                     req.mapping,
                     req.units.as_ref(),
-                    req.dataset_name.as_deref(),
+                    dataset_name.as_deref(),
                 )?
             }
         } else {
@@ -845,7 +994,7 @@ fn load_blocking(
             source,
             req.mapping,
             req.units.as_ref(),
-            req.dataset_name.as_deref(),
+            dataset_name.as_deref(),
         )?
     };
     if apply_eeos {
@@ -927,7 +1076,16 @@ pub async fn columnar_export_handler(
         }
     };
 
-    let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
+    let loaded_opt = match state.loaded.read() {
+        Ok(g) => g.clone(),
+        Err(_) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "Snapshot state lock poisoned" })),
+            )
+                .into_response();
+        }
+    };
     if loaded_opt.is_none() && !req.demo {
         return (
             StatusCode::CONFLICT,
@@ -952,21 +1110,34 @@ pub async fn columnar_export_handler(
         let include_stars = req.include_stars.unwrap_or(false);
 
         let mut table = columnar_from_gas_snapshot(snap, max_rows, batch_rows, include_stars);
-        if let Some(name) = req.dataset_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            table.schema.metadata.insert("dataset_name".into(), name.to_string());
+        if let Some(name) = sanitize_dataset_name(req.dataset_name.as_deref()) {
+            table.schema.metadata.insert("dataset_name".into(), name);
         }
         let row_count = table.total_rows();
         let col_count = table.num_cols();
         let batch_count = table.batches.len();
-        let safe_name: String = table
+        let safe_raw: String = table
             .schema
             .metadata
             .get("dataset_name")
             .cloned()
             .unwrap_or_else(|| "cgs_catalog".into())
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(128)
             .collect();
+        let safe_trimmed = safe_raw.trim_matches('_');
+        let safe_name = if safe_trimmed.is_empty() {
+            "cgs_catalog".to_string()
+        } else {
+            safe_trimmed.to_string()
+        };
         let encoded = encode_columnar_stream(&table).map_err(|e| e.to_string())?;
         Ok::<_, String>((encoded, row_count, col_count, batch_count, safe_name))
     })
@@ -994,8 +1165,8 @@ pub async fn columnar_export_handler(
             (StatusCode::OK, headers, bytes).into_response()
         }
         Ok(Err(err)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": err })),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Columnar export failed: {err}") })),
         )
             .into_response(),
         Err(err) => (
@@ -1048,7 +1219,7 @@ pub async fn columnar_inspect_handler(headers: HeaderMap, body: Bytes) -> Respon
                         .into_response();
                 }
             };
-            let decoded = match decode_base64_payload(b64) {
+            let decoded = match decode_base64_payload_bounded(b64, MAX_UPLOAD_BYTES) {
                 Ok(v) => v,
                 Err(err) => {
                     return (
@@ -2408,5 +2579,255 @@ x,y,z,n_H,T_K,sfr_msun_yr
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_base64_bounded_cap_padding_and_empty_inputs() {
+        // Exact boundary succeeds; +1 byte fails cleanly before growing past cap.
+        let exact = encode_test_base64(b"abcdef");
+        assert_eq!(
+            super::decode_base64_payload_bounded(&exact, 6).unwrap(),
+            b"abcdef"
+        );
+        let err = super::decode_base64_payload_bounded(&exact, 5).unwrap_err();
+        assert!(err.to_string().contains("limited to 5 bytes"), "{err}");
+
+        // URL-safe alphabet and embedded whitespace decode accurately.
+        assert_eq!(
+            super::decode_base64_payload("data:text/csv;base64, YWJj \n ZGU= ").unwrap(),
+            b"abcde"
+        );
+        assert_eq!(super::decode_base64_payload("QQ==").unwrap(), b"A");
+
+        // Malformed padding and empty payloads are rejected.
+        for bad in ["", "   ", "data:text/csv;base64,", "==", "aGk==", "aGVs=", "aGVsbG8=="] {
+            assert!(
+                super::decode_base64_payload(bad).is_err(),
+                "expected base64 rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_sanitize_upload_filename_demo_id_and_dataset_name() {
+        assert_eq!(
+            super::sanitize_upload_filename(Some("../../etc/passwd.csv")).unwrap(),
+            Some("passwd.csv".into())
+        );
+        assert_eq!(
+            super::sanitize_upload_filename(Some(r"C:\tmp\dir\snap.ecsv")).unwrap(),
+            Some("snap.ecsv".into())
+        );
+        assert_eq!(
+            super::sanitize_upload_filename(Some("bad\r\nX-Inject: 1.csv")).unwrap(),
+            Some("badX-Inject: 1.csv".into())
+        );
+        for ignored in ["", "   ", ".", "..", "/\r\n"] {
+            assert_eq!(
+                super::sanitize_upload_filename(Some(ignored)).unwrap(),
+                None,
+                "expected None for {ignored:?}"
+            );
+        }
+        assert!(super::sanitize_upload_filename(Some("evil\0.csv")).is_err());
+        let too_long = format!("{}.csv", "a".repeat(super::MAX_UPLOAD_FILENAME_BYTES));
+        assert!(super::sanitize_upload_filename(Some(&too_long)).is_err());
+
+        // demo_id rejects oversize / control-char values and truncates reflected error.
+        let long_demo = "x".repeat(200);
+        let err = super::validate_demo_id(&long_demo).unwrap_err().to_string();
+        assert!(err.len() < 120, "oversize demo_id must be truncated: {err}");
+        let ctrl_demo = "swift\r\neagle";
+        assert!(super::validate_demo_id(ctrl_demo).is_err());
+        assert_eq!(super::validate_demo_id("swift_eagle").unwrap(), "swift_eagle");
+
+        // dataset_name strips control chars and bounds length.
+        let clean = super::sanitize_dataset_name(Some(&format!("halo\r\n{}", "z".repeat(400)))).unwrap();
+        assert!(!clean.contains('\r') && !clean.contains('\n'));
+        assert_eq!(clean.chars().count(), super::MAX_DATASET_NAME_CHARS);
+        assert!(super::sanitize_dataset_name(Some("\x00\x07\r\n")).is_none());
+    }
+
+    #[test]
+    fn test_validate_import_path_rejects_windows_prefixes_and_dir_tree_cap_fails_closed() {
+        let base = crate::test_temp::unique_test_dir("cgs-r8-uimp-confine");
+        std::fs::create_dir_all(&base).unwrap();
+        let roots = vec![std::fs::canonicalize(&base).unwrap()];
+
+        for bad in [
+            r"\\server\share\snap.csv",
+            r"\??\C:\snap.csv",
+            "//?/tmp/snap.csv",
+            "//./pipe/foo.csv",
+        ] {
+            let err = super::validate_import_path_with_roots(bad, &roots).unwrap_err();
+            assert!(
+                err.to_string().contains("not permitted"),
+                "expected prefix rejection for {bad}: {err}"
+            );
+        }
+
+        // Directory with > 4096 entries must fail closed instead of silently returning Ok(()).
+        let big_dir = base.join("many_entries");
+        std::fs::create_dir_all(&big_dir).unwrap();
+        for i in 0..4097usize {
+            let _ = std::fs::File::create(big_dir.join(format!("f_{i}.dat"))).unwrap();
+        }
+        let err = super::verify_dir_tree_within_roots(&big_dir, &roots).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum entry limit"),
+            "expected fail-closed entry cap error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_import_error_status_separates_4xx_and_5xx() {
+        use cgs_core::universal_import::UniversalImportError;
+        assert_eq!(
+            super::import_error_status(&UniversalImportError::InvalidFormat("bad".into())),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            super::import_error_status(&UniversalImportError::MissingMapping("density".into())),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            super::import_error_status(&UniversalImportError::UnknownDemo("nope".into())),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            super::import_error_status(&UniversalImportError::EmptyDataset),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            super::import_error_status(&UniversalImportError::Cancelled),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        assert_eq!(
+            super::import_error_status(&UniversalImportError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing"
+            ))),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            super::import_error_status(&UniversalImportError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "corrupt"
+            ))),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            super::import_error_status(&UniversalImportError::Io(std::io::Error::other(
+                "disk failure"
+            ))),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[tokio::test]
+    async fn test_malformed_uploads_unknown_formats_and_columnar_boundaries() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r8-uimp-malformed"),
+        );
+        let app = build_router(state.clone());
+
+        // 1. Empty request body (no source) -> 400
+        let (st, _) = post_json(&app, "/api/import/inspect", "{}".to_string()).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // 2. Unknown demo_id (including oversize) -> 400 without reflecting huge string
+        let huge_demo = "d".repeat(500);
+        let (st, json) = post_json(
+            &app,
+            "/api/import/inspect",
+            serde_json::json!({ "demo_id": huge_demo }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert!(json["error"].as_str().unwrap_or("").len() < 150, "{json}");
+
+        // 3. Unknown binary format & CGSRAM01 magic & invalid base64 -> 400
+        for payload in [
+            serde_json::json!({ "filename": "mystery.xyz", "content_base64": encode_test_base64(b"\x01\x02\x03\x04\x05\x06\x07\x08") }),
+            serde_json::json!({ "filename": "ram.bin", "content_base64": encode_test_base64(b"CGSRAM01payload!!") }),
+            serde_json::json!({ "filename": "bad.csv", "content_base64": "aGk==" }),
+            serde_json::json!({ "filename": "bad\0.csv", "content_text": "x,y,z,n_H,T_K\n1,2,3,1,100\n" }),
+        ] {
+            let (st, _) = post_json(&app, "/api/import/load", payload.to_string()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {payload}");
+        }
+
+        // 4. Filename with traversal & CRLF is sanitized in load response `source`
+        let (st, json) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({
+                "filename": "../../dir/clean\r\nheader.csv",
+                "content_text": "x,y,z,n_H,T_K\n1,2,3,0.01,10000\n"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{json}");
+        assert_eq!(json["source"].as_str(), Some("universal-upload://cleanheader.csv"));
+
+        // 5. Columnar export caps/sanitizes oversized dataset_name for Content-Disposition
+        let req_exp = Request::builder()
+            .method("POST")
+            .uri("/api/import/columnar/export")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "max_rows": 8,
+                    "dataset_name": format!("___///{}", "A".repeat(400))
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_exp = app.clone().oneshot(req_exp).await.unwrap();
+        assert_eq!(resp_exp.status(), StatusCode::OK);
+        let disp = resp_exp
+            .headers()
+            .get("content-disposition")
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(
+            disp.len() <= 160 && disp.ends_with(".arrow\""),
+            "unexpected Content-Disposition: {disp}"
+        );
+
+        // 6. Columnar inspect rejects empty body, missing base64, invalid base64, and bad JSON
+        for (ctype, raw) in [
+            ("application/octet-stream", ""),
+            ("application/json", "{not-json"),
+            ("application/json", r#"{"sample_rows":4}"#),
+            ("application/json", r#"{"content_base64":"aGk=="}"#),
+            (
+                "application/json",
+                r#"{"content_base64":"Tk9UX0FSUk9XX1NUUkVBTV9EQVRB"}"#,
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/import/columnar/inspect")
+                        .header("content-type", ctype)
+                        .body(Body::from(raw))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for ({ctype}, {raw})"
+            );
+        }
     }
 }
