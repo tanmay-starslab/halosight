@@ -57,7 +57,8 @@ fn open_regular_nofollow(canonical_path: &Path) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK prevents blocking indefinitely if a FIFO is swapped in after stat.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(canonical_path)?;
     let meta = file.metadata()?;
@@ -68,6 +69,34 @@ fn open_regular_nofollow(canonical_path: &Path) -> std::io::Result<File> {
         ));
     }
     Ok(file)
+}
+
+fn is_symlink_or_non_regular_io_err(err: &std::io::Error) -> bool {
+    if err.kind() == std::io::ErrorKind::InvalidInput {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return true;
+    }
+    false
+}
+
+#[derive(Debug)]
+enum OpenPackError {
+    SymlinkOrNonRegular(std::io::Error),
+    Packfile(PackfileError),
+}
+
+impl std::fmt::Display for OpenPackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SymlinkOrNonRegular(err) | Self::Packfile(PackfileError::Io(err)) => {
+                write!(f, "I/O error: {err}")
+            }
+            Self::Packfile(err) => write!(f, "{err}"),
+        }
+    }
 }
 
 /// Canonical header names returned on successful `GET /api/packfile/entry` responses.
@@ -215,11 +244,12 @@ impl PackfileCache {
     fn get_or_open(
         &self,
         canonical_path: &Path,
-    ) -> Result<(PackfileHeader, SharedPackfileReader), PackfileError> {
+    ) -> Result<(PackfileHeader, SharedPackfileReader), OpenPackError> {
         // Fast path: inspect without following symlinks so cache hits avoid open().
-        let stat_meta = std::fs::symlink_metadata(canonical_path)?;
+        let stat_meta = std::fs::symlink_metadata(canonical_path)
+            .map_err(|err| OpenPackError::Packfile(PackfileError::Io(err)))?;
         if stat_meta.file_type().is_symlink() || !stat_meta.is_file() {
-            return Err(PackfileError::Io(std::io::Error::new(
+            return Err(OpenPackError::SymlinkOrNonRegular(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "packfile path is not a regular file or is a symlink",
             )));
@@ -228,16 +258,14 @@ impl PackfileCache {
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if guard
-                .entries
-                .get(canonical_path)
-                .is_some_and(|entry| entry.stamp == stat_stamp)
-            {
-                guard.seq = guard.seq.wrapping_add(1);
-                let seq = guard.seq;
-                let entry = guard.entries.get_mut(canonical_path).expect("checked above");
-                entry.last_used_seq = seq;
-                return Ok((entry.header, Arc::clone(&entry.reader)));
+            let next_seq = guard.seq.wrapping_add(1);
+            if let Some(entry) = guard.entries.get_mut(canonical_path) {
+                if entry.stamp == stat_stamp {
+                    entry.last_used_seq = next_seq;
+                    let result = (entry.header, Arc::clone(&entry.reader));
+                    guard.seq = next_seq;
+                    return Ok(result);
+                }
             }
         }
 
@@ -247,14 +275,18 @@ impl PackfileCache {
             Ok(file) => file,
             Err(err) => {
                 self.remove(canonical_path);
-                return Err(PackfileError::Io(err));
+                return Err(if is_symlink_or_non_regular_io_err(&err) {
+                    OpenPackError::SymlinkOrNonRegular(err)
+                } else {
+                    OpenPackError::Packfile(PackfileError::Io(err))
+                });
             }
         };
         let fd_meta = match file.metadata() {
             Ok(meta) => meta,
             Err(err) => {
                 self.remove(canonical_path);
-                return Err(PackfileError::Io(err));
+                return Err(OpenPackError::Packfile(PackfileError::Io(err)));
             }
         };
         let fd_stamp = FileStamp::from_metadata(&fd_meta);
@@ -265,7 +297,7 @@ impl PackfileCache {
             Ok(reader) => reader,
             Err(err) => {
                 self.remove(canonical_path);
-                return Err(err);
+                return Err(OpenPackError::Packfile(err));
             }
         };
         let header = *reader.header();
@@ -274,21 +306,22 @@ impl PackfileCache {
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(existing) = guard.entries.get(canonical_path) {
+            let next_seq = guard.seq.wrapping_add(1);
+            if let Some(existing) = guard.entries.get_mut(canonical_path) {
                 if existing.stamp == fd_stamp {
-                    guard.seq = guard.seq.wrapping_add(1);
-                    let seq = guard.seq;
-                    let entry = guard.entries.get_mut(canonical_path).expect("checked above");
-                    entry.last_used_seq = seq;
-                    return Ok((entry.header, Arc::clone(&entry.reader)));
+                    existing.last_used_seq = next_seq;
+                    let result = (existing.header, Arc::clone(&existing.reader));
+                    guard.seq = next_seq;
+                    return Ok(result);
                 }
+                let existing_stamp = existing.stamp;
                 // Avoid letting a slower/older concurrent open overwrite a newer entry that
                 // already matches the current on-disk file.
                 let current_on_disk = std::fs::symlink_metadata(canonical_path)
                     .ok()
                     .filter(|m| !m.file_type().is_symlink() && m.is_file())
                     .map(|m| FileStamp::from_metadata(&m));
-                if current_on_disk == Some(existing.stamp) {
+                if current_on_disk == Some(existing_stamp) {
                     return Ok((header, reader_arc));
                 }
             } else if guard.entries.len() >= MAX_CACHED_PACKFILES {
@@ -301,8 +334,7 @@ impl PackfileCache {
                     guard.entries.remove(&evict_key);
                 }
             }
-            guard.seq = guard.seq.wrapping_add(1);
-            let seq = guard.seq;
+            guard.seq = next_seq;
             guard.entries.insert(
                 canonical_path.to_path_buf(),
                 CachedPackfile {
@@ -310,7 +342,7 @@ impl PackfileCache {
                     header,
                     entries,
                     reader: Arc::clone(&reader_arc),
-                    last_used_seq: seq,
+                    last_used_seq: next_seq,
                 },
             );
         }
@@ -334,6 +366,17 @@ impl PackfileCache {
     fn remove(&self, canonical_path: &Path) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard.entries.remove(canonical_path);
+    }
+
+    fn remove_if_same(&self, canonical_path: &Path, reader: &SharedPackfileReader) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let matches = guard
+            .entries
+            .get(canonical_path)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.reader, reader));
+        if matches {
+            guard.entries.remove(canonical_path);
+        }
     }
 
     fn retain_in_dir(&self, canonical_dir: &Path, active_files: &HashSet<PathBuf>) {
@@ -459,8 +502,9 @@ pub fn validate_pack_filename(filename: &str) -> Result<(), &'static str> {
         || filename.contains('/')
         || filename.contains('\\')
         || filename.contains("..")
+        || filename.chars().any(char::is_control)
     {
-        return Err("pack filename must not contain path separators or traversal sequences");
+        return Err("pack filename must not contain path separators, control chars, or traversal sequences");
     }
     if !PACKFILE_EXTENSIONS
         .iter()
@@ -476,16 +520,45 @@ pub fn validate_pack_filename(filename: &str) -> Result<(), &'static str> {
     }
 }
 
-/// Validate a non-empty bounded query key component (`sim`, `snap`, `field`).
+/// Validate a non-empty bounded query key component (`object_id`, `sim`, `snap`, `field`).
 fn validate_key_part(name: &'static str, value: &str) -> Result<(), String> {
+    if value.chars().any(char::is_control) {
+        return Err(format!(
+            "query parameter '{name}' contains invalid control character"
+        ));
+    }
+    if value.len() > MAX_KEY_PART_BYTES.saturating_mul(2) {
+        return Err(format!(
+            "query parameter '{name}' must be 1..={MAX_KEY_PART_BYTES} bytes"
+        ));
+    }
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_KEY_PART_BYTES {
         return Err(format!(
             "query parameter '{name}' must be 1..={MAX_KEY_PART_BYTES} bytes"
         ));
     }
-    if trimmed.contains('\0') {
-        return Err(format!("query parameter '{name}' contains invalid null byte"));
+    Ok(())
+}
+
+/// Validate optional `GET /api/packfile/status` query parameters while keeping
+/// empty/whitespace-only `object_id` equivalent to no filter.
+fn validate_status_query(query: &PackfileStatusQuery) -> Result<(), String> {
+    if let Some(raw_obj_id) = query.object_id.as_deref() {
+        if raw_obj_id.chars().any(char::is_control) {
+            return Err("query parameter 'object_id' contains invalid control character".to_string());
+        }
+        if raw_obj_id.len() > MAX_KEY_PART_BYTES.saturating_mul(2) {
+            return Err(format!(
+                "query parameter 'object_id' must be <= {MAX_KEY_PART_BYTES} bytes"
+            ));
+        }
+        let trimmed = raw_obj_id.trim();
+        if trimmed.len() > MAX_KEY_PART_BYTES {
+            return Err(format!(
+                "query parameter 'object_id' must be <= {MAX_KEY_PART_BYTES} bytes"
+            ));
+        }
     }
     Ok(())
 }
@@ -649,51 +722,60 @@ fn scan_pack_dir(
         let size_bytes = meta.len();
         let stamp = FileStamp::from_metadata(&meta);
 
-        let inspect_result = if bypass_cache_insert {
-            if let Some((header, cached_entries, reader_arc)) =
-                cache.get_cached_summary(&canonical_file, stamp)
-            {
-                if use_default_summary {
-                    let truncated = (header.entry_count as usize) > cached_entries.len();
-                    Ok((header, cached_entries, truncated))
+        let inspect_result: Result<(PackfileHeader, Vec<PackfileEntrySummary>, bool), OpenPackError> =
+            if bypass_cache_insert {
+                if let Some((header, cached_entries, reader_arc)) =
+                    cache.get_cached_summary(&canonical_file, stamp)
+                {
+                    if use_default_summary {
+                        let truncated =
+                            u64::from(header.entry_count) > cached_entries.len() as u64;
+                        Ok((header, cached_entries, truncated))
+                    } else {
+                        let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
+                        let (entries, truncated) =
+                            summarize_toc_entries_filtered(guard.entries(), &query);
+                        Ok((header, entries, truncated))
+                    }
                 } else {
-                    let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
-                    let (entries, truncated) = summarize_toc_entries_filtered(guard.entries(), &query);
-                    Ok((header, entries, truncated))
+                    open_regular_nofollow(&canonical_file)
+                        .map_err(|err| {
+                            if is_symlink_or_non_regular_io_err(&err) {
+                                OpenPackError::SymlinkOrNonRegular(err)
+                            } else {
+                                OpenPackError::Packfile(PackfileError::Io(err))
+                            }
+                        })
+                        .and_then(|file| {
+                            PackfileReader::from_reader_with_limits(file, HTTP_PACKFILE_LIMITS)
+                                .map(|reader| {
+                                    let (entries, truncated) =
+                                        summarize_toc_entries_filtered(reader.entries(), &query);
+                                    (*reader.header(), entries, truncated)
+                                })
+                                .map_err(OpenPackError::Packfile)
+                        })
                 }
             } else {
-                open_regular_nofollow(&canonical_file)
-                    .map_err(PackfileError::Io)
-                    .and_then(|file| {
-                        PackfileReader::from_reader_with_limits(file, HTTP_PACKFILE_LIMITS).map(
-                            |reader| {
-                                let (entries, truncated) =
-                                    summarize_toc_entries_filtered(reader.entries(), &query);
-                                (*reader.header(), entries, truncated)
-                            },
-                        )
-                    })
-            }
-        } else {
-            cache.get_or_open(&canonical_file).map(|(header, reader_arc)| {
-                if use_default_summary {
-                    let entries = cache
-                        .get_cached_summary(&canonical_file, stamp)
-                        .map(|(_, e, _)| e)
-                        .unwrap_or_else(|| {
-                            let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
-                            summarize_toc_entries(guard.entries())
-                        });
-                    let truncated = (header.entry_count as usize) > entries.len();
-                    (header, entries, truncated)
-                } else {
-                    let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
-                    let (entries, truncated) =
-                        summarize_toc_entries_filtered(guard.entries(), &query);
-                    (header, entries, truncated)
-                }
-            })
-        };
+                cache.get_or_open(&canonical_file).map(|(header, reader_arc)| {
+                    if use_default_summary {
+                        let entries = cache
+                            .get_cached_summary(&canonical_file, stamp)
+                            .map(|(_, e, _)| e)
+                            .unwrap_or_else(|| {
+                                let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
+                                summarize_toc_entries(guard.entries())
+                            });
+                        let truncated = u64::from(header.entry_count) > entries.len() as u64;
+                        (header, entries, truncated)
+                    } else {
+                        let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
+                        let (entries, truncated) =
+                            summarize_toc_entries_filtered(guard.entries(), &query);
+                        (header, entries, truncated)
+                    }
+                })
+            };
 
         match inspect_result {
             Ok((header, entries, entries_truncated)) => {
@@ -754,6 +836,9 @@ pub async fn packfile_status_handler(
     State(state): State<AppState>,
     Query(query): Query<PackfileStatusQuery>,
 ) -> Response {
+    if let Err(msg) = validate_status_query(&query) {
+        return bad_request(msg);
+    }
     let permit = match Arc::clone(&state.packfile_decode_sem).acquire_owned().await {
         Ok(permit) => permit,
         Err(_) => return internal_error("packfile decode semaphore closed"),
@@ -804,7 +889,10 @@ fn read_packfile_entry_blocking(
 
     let started = Instant::now();
     let (_header, reader_arc) = cache.get_or_open(&path).map_err(|err| match err {
-        PackfileError::Io(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => {
+        OpenPackError::SymlinkOrNonRegular(_) => EntryLookupError::TraversalRejected,
+        OpenPackError::Packfile(PackfileError::Io(io_err))
+            if io_err.kind() == std::io::ErrorKind::NotFound =>
+        {
             EntryLookupError::NotFound(format!("packfile '{}' not found", query.pack))
         }
         other => EntryLookupError::CorruptOrIo(format!("failed to open packfile: {other}")),
@@ -843,7 +931,7 @@ fn read_packfile_entry_blocking(
 
     let bytes = reader.read_entry_bytes(&found_entry).map_err(|err| {
         drop(reader);
-        cache.remove(&path);
+        cache.remove_if_same(&path, &reader_arc);
         EntryLookupError::CorruptOrIo(format!("failed to read packfile entry: {err}"))
     })?;
     let lookup_us = started.elapsed().as_micros();
@@ -885,6 +973,17 @@ pub async fn packfile_entry_handler(
         }
         if let Err(msg) = validate_key_part("snap", snap) {
             return bad_request(msg);
+        }
+        if sim
+            .trim()
+            .len()
+            .saturating_add(1)
+            .saturating_add(snap.trim().len())
+            > MAX_KEY_PART_BYTES
+        {
+            return bad_request(format!(
+                "combined 'sim' and 'snap' object_id must be <= {MAX_KEY_PART_BYTES} bytes"
+            ));
         }
     }
     if let Err(msg) = validate_key_part("field", &query.field) {
@@ -1054,5 +1153,283 @@ mod tests {
         .expect("single-segment object_id lookup must succeed");
         assert_eq!(outcome.bytes, vec![7u8; 8]);
         assert_eq!(outcome.entry.dims, [2, 2, 2]);
+    }
+
+    #[test]
+    fn validate_filename_key_part_and_status_query_reject_malformed_inputs() {
+        let max_valid = format!("{}.cgs-pack", "a".repeat(255 - PACKFILE_EXTENSION.len()));
+        assert_eq!(max_valid.len(), 255);
+        assert!(validate_pack_filename(&max_valid).is_ok());
+
+        let too_long = format!("{}.cgs-pack", "a".repeat(256 - PACKFILE_EXTENSION.len()));
+        assert_eq!(too_long.len(), 256);
+        assert!(validate_pack_filename(&too_long).is_err());
+
+        for bad in [
+            "",
+            ".cgs-pack",
+            ".cgspack",
+            "foo.pack",
+            "a/b.cgs-pack",
+            "a\\b.cgs-pack",
+            "a..b.cgs-pack",
+            "../x.cgs-pack",
+            "bad\0name.cgs-pack",
+            "bad\nname.cgs-pack",
+            "bad\rname.cgs-pack",
+            "bad\x1bname.cgs-pack",
+            "bad\x7fname.cgs-pack",
+        ] {
+            assert!(
+                validate_pack_filename(bad).is_err(),
+                "expected filename rejection for {bad:?}"
+            );
+        }
+
+        // Key parts
+        let max_key = "k".repeat(MAX_KEY_PART_BYTES);
+        let over_key = "k".repeat(MAX_KEY_PART_BYTES + 1);
+        assert!(validate_key_part("field", &max_key).is_ok());
+        assert!(validate_key_part("field", &over_key).is_err());
+        assert!(validate_key_part("field", "").is_err());
+        assert!(validate_key_part("field", "   ").is_err());
+        assert!(validate_key_part("field", "density\r\n").is_err());
+        assert!(validate_key_part("field", "\0density").is_err());
+        assert!(validate_key_part("field", "density\x1b").is_err());
+        assert!(validate_key_part("field", &" ".repeat(MAX_KEY_PART_BYTES * 2 + 1)).is_err());
+
+        // Status query: empty/whitespace allowed, control/oversized rejected
+        assert!(validate_status_query(&PackfileStatusQuery::default()).is_ok());
+        assert!(validate_status_query(&PackfileStatusQuery {
+            object_id: Some("   ".to_string()),
+            offset: None,
+            limit: None,
+        })
+        .is_ok());
+        assert!(validate_status_query(&PackfileStatusQuery {
+            object_id: Some(max_key),
+            offset: None,
+            limit: None,
+        })
+        .is_ok());
+        for bad in [
+            over_key,
+            "bad\0id".to_string(),
+            "bad\nid".to_string(),
+            " ".repeat(MAX_KEY_PART_BYTES * 2 + 1),
+        ] {
+            assert!(
+                validate_status_query(&PackfileStatusQuery {
+                    object_id: Some(bad.clone()),
+                    offset: None,
+                    limit: None,
+                })
+                .is_err(),
+                "expected status query rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn summarize_toc_entries_handles_extreme_offset_and_limit_bounds() {
+        let make_entry = |id: &str| PackTocEntry {
+            key: cgs_core::packfile::PackKey::new(id, 0, "density"),
+            codec: CompressionCodec::None,
+            dtype: PackDtype::U8,
+            dims: [1, 1, 1],
+            offset: 40,
+            compressed_len: 1,
+            raw_len: 1,
+            crc32: 0,
+        };
+        let toc = vec![make_entry("a"), make_entry("b"), make_entry("c")];
+
+        // offset = usize::MAX does not overflow or panic
+        let (items, truncated) = summarize_toc_entries_filtered(
+            &toc,
+            &PackfileStatusQuery {
+                object_id: None,
+                offset: Some(usize::MAX),
+                limit: Some(usize::MAX),
+            },
+        );
+        assert!(items.is_empty());
+        assert!(!truncated);
+
+        // limit = 0 clamps to 1 and marks truncated when more entries exist
+        let (items, truncated) = summarize_toc_entries_filtered(
+            &toc,
+            &PackfileStatusQuery {
+                object_id: None,
+                offset: Some(0),
+                limit: Some(0),
+            },
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].object_id, "a");
+        assert!(truncated);
+
+        // Exact end boundary reports truncated = false
+        let (items, truncated) = summarize_toc_entries_filtered(
+            &toc,
+            &PackfileStatusQuery {
+                object_id: None,
+                offset: Some(1),
+                limit: Some(2),
+            },
+        );
+        assert_eq!(items.len(), 2);
+        assert!(!truncated);
+
+        // Non-matching filter returns empty without truncation
+        let (items, truncated) = summarize_toc_entries_filtered(
+            &toc,
+            &PackfileStatusQuery {
+                object_id: Some("missing".to_string()),
+                offset: None,
+                limit: None,
+            },
+        );
+        assert!(items.is_empty());
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn packfile_cache_bounds_capacity_and_remove_if_same_preserves_newer_reader() {
+        let dir = crate::test_temp::TestTempDir::new("cgs-packfile-lru-bound");
+        let cache = PackfileCache::new();
+        let mut first_reader = None;
+        let mut first_path = None;
+
+        for i in 0..(MAX_CACHED_PACKFILES + 4) {
+            let p = dir.path().join(format!("p_{i:02}.cgs-pack"));
+            let mut w = PackfileWriter::create(&p).unwrap();
+            w.write_u8_volume("h0", 0, "density", [1, 1, 1], &[i as u8], CompressionCodec::None)
+                .unwrap();
+            w.finish().unwrap();
+            let (_, reader) = cache.get_or_open(&p).unwrap();
+            assert!(cache.len() <= MAX_CACHED_PACKFILES);
+            if i == 0 {
+                first_reader = Some(reader);
+                first_path = Some(p);
+            }
+        }
+        assert_eq!(cache.len(), MAX_CACHED_PACKFILES);
+
+        // Re-open p_00 and verify remove_if_same with stale Arc does NOT evict the new entry.
+        let p0 = first_path.unwrap();
+        let stale = first_reader.unwrap();
+        let (_, current) = cache.get_or_open(&p0).unwrap();
+        assert!(!Arc::ptr_eq(&stale, &current));
+        cache.remove_if_same(&p0, &stale);
+        assert_eq!(cache.len(), MAX_CACHED_PACKFILES);
+        let (_, after) = cache.get_or_open(&p0).unwrap();
+        assert!(Arc::ptr_eq(&current, &after));
+        cache.remove_if_same(&p0, &current);
+        assert_eq!(cache.len(), MAX_CACHED_PACKFILES - 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn packfile_cache_classifies_symlink_and_directory_as_traversal_rejected() {
+        use std::os::unix::fs::symlink;
+
+        let dir = crate::test_temp::TestTempDir::new("cgs-packfile-symlink-err");
+        let real = dir.path().join("real.cgs-pack");
+        let mut w = PackfileWriter::create(&real).unwrap();
+        w.write_u8_volume("h0", 0, "density", [1, 1, 1], &[1u8], CompressionCodec::None)
+            .unwrap();
+        w.finish().unwrap();
+        let link = dir.path().join("sym.cgs-pack");
+        symlink(&real, &link).unwrap();
+        let fake_dir = dir.path().join("subdir.cgs-pack");
+        std::fs::create_dir(&fake_dir).unwrap();
+
+        let cache = PackfileCache::new();
+        assert!(matches!(
+            cache.get_or_open(&link),
+            Err(OpenPackError::SymlinkOrNonRegular(_))
+        ));
+        assert!(matches!(
+            cache.get_or_open(&fake_dir),
+            Err(OpenPackError::SymlinkOrNonRegular(_))
+        ));
+
+        // Directory with .cgs-pack extension is ignored cleanly by scan_pack_dir
+        let status = scan_pack_dir(
+            Some(dir.path().to_path_buf()),
+            Arc::new(PackfileCache::new()),
+            PackfileStatusQuery::default(),
+        );
+        assert_eq!(status.file_count, 1);
+        assert_eq!(status.files[0].filename, "real.cgs-pack");
+    }
+
+    #[tokio::test]
+    async fn packfile_handlers_return_clean_4xx_and_recover_from_poisoned_cache_mutex() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+
+        let tmp = crate::test_temp::TestTempDir::new("cgs-packfile-http-bounds");
+        let pack_dir = tmp.path().join("packs");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        let state = AppState::new(tmp.path().join("no-ui"), tmp.path().join("cache"))
+            .with_pack_dir_opt(Some(pack_dir.clone()));
+        // Poison PackfileCache mutex to verify lock-poisoning recovery.
+        let cache_clone = Arc::clone(&state.packfile_cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = cache_clone.inner.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        let app = crate::build_router(state);
+
+        let long_obj = "x".repeat(MAX_KEY_PART_BYTES + 1);
+        let long_sim = "s".repeat(200);
+        let long_snap = "n".repeat(100);
+        let bad_uris = [
+            format!("/api/packfile/status?object_id={long_obj}"),
+            "/api/packfile/status?object_id=bad%00id".to_string(),
+            "/api/packfile/status?offset=-1".to_string(),
+            "/api/packfile/status?limit=abc".to_string(),
+            format!("/api/packfile/entry?pack=a.cgs-pack&sim={long_sim}&snap={long_snap}&field=density"),
+            "/api/packfile/entry?pack=a%0Ac.cgs-pack&object_id=h0&field=density".to_string(),
+            "/api/packfile/entry?pack=a.cgs-pack&object_id=h0&field=density%0D%0A".to_string(),
+            "/api/packfile/entry?pack=a.cgs-pack&object_id=h0&field=density&lod=99999".to_string(),
+        ];
+        for uri in bad_uris {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {uri}");
+        }
+
+        // Huge offset and max u16 lod do not panic or overflow (recovering from poisoned mutex)
+        let st_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/packfile/status?offset=18446744073709551615")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+
+        let en_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/packfile/entry?pack=missing.cgs-pack&object_id=h0&field=density&lod=65535")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(en_resp.status(), StatusCode::NOT_FOUND);
     }
 }
