@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { isBrowserDirectoryEntry, type BrowserDropItemLike } from '../lib/fileDropRouter';
 export type UnitPresetId =
   | 'astro_kpc_msun_kms'
   | 'cgs'
@@ -294,10 +295,52 @@ const FALLBACK_DEMOS: DemoFixtureInfo[] = [
 export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
 const UPLOAD_TOO_LARGE_MSG = `File is larger than ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB. Enter its path instead.`;
 /** Native snapshots are read on the server from a local path, never uploaded. */
-const NATIVE_PATH_EXTS = ['.hdf5', '.h5', '.athdf', '.npz', '.npy', '.cgs-snap'];
+const NATIVE_PATH_EXTS = ['.hdf5', '.h5', '.athdf', '.npz', '.npy', '.cgs-snap', '.cgs1'];
 const BINARY_UPLOAD_EXTS = ['.tipsy', '.std', '.bin', '.snap', '.arrow', '.ipc', '.cgsarrow'];
 const COLUMNAR_EXTS = ['.arrow', '.ipc', '.cgsarrow'];
-const TEXT_UPLOAD_EXTS = ['.txt', '.enzo', '.ecsv', '.csv', '.tsv', '.tab', '.ipac', '.tbl', '.dat', '.json'];
+const TEXT_UPLOAD_EXTS = [
+  '.txt',
+  '.enzo',
+  '.ecsv',
+  '.csv',
+  '.tsv',
+  '.tab',
+  '.ipac',
+  '.tbl',
+  '.dat',
+  '.json',
+  '.hierarchy',
+  '.ramses',
+  '.hydro',
+];
+const ENZO_PARAM_RE = /^(?:dd|rd)\d+$/i;
+const TIPSY_MIN_HEADER_BYTES = 28;
+const SUPPORTED_UPLOAD_HINT =
+  '.tipsy, .std, .bin, .snap, .arrow, .ipc, .cgsarrow, .txt, .enzo, .ecsv, .csv, .tsv, .tab, .ipac, .tbl, .dat, .json';
+
+function basenameOf(name: string): string {
+  const cleaned = name.replace(/[\\/]+$/, '');
+  const parts = cleaned.split(/[\\/]/);
+  return parts[parts.length - 1] || cleaned || name;
+}
+
+type UploadFileKind = 'native' | 'binary' | 'text' | 'unsupported';
+
+function classifyUploadFilename(name: string): UploadFileKind {
+  const trimmed = name.trim();
+  if (!trimmed) return 'unsupported';
+  const lower = trimmed.toLowerCase();
+  if (NATIVE_PATH_EXTS.some((ext) => lower.endsWith(ext))) return 'native';
+  if (BINARY_UPLOAD_EXTS.some((ext) => lower.endsWith(ext))) return 'binary';
+  if (TEXT_UPLOAD_EXTS.some((ext) => lower.endsWith(ext))) return 'text';
+  if (ENZO_PARAM_RE.test(basenameOf(trimmed))) return 'text';
+  return 'unsupported';
+}
+
+function formatFileList(names: readonly string[], limit = 3): string {
+  const shown = names.slice(0, limit).join(', ');
+  return names.length > limit ? `${shown} (+${names.length - limit} more)` : shown;
+}
 
 async function responseError(resp: Response): Promise<string> {
   if (resp.status === 413) return UPLOAD_TOO_LARGE_MSG;
@@ -328,7 +371,7 @@ function normalizeScale(raw: string): ScaleId {
 
 function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
-  const chunk = 0x8000;
+  const chunk = 0x4000;
   for (let i = 0; i < bytes.length; i += chunk) {
     const slice = bytes.subarray(i, i + chunk);
     binary += String.fromCharCode(...slice);
@@ -343,8 +386,10 @@ export interface UniversalImporterModalCallbacks {
 export class UniversalImporterModal {
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
+  private _eventsAc = new AbortController();
   readonly el: HTMLElement;
   private openState = false;
+  private destroyed = false;
   private catalog: ImportFormatsCatalog | null = null;
   private unitPresets = new Map<UnitPresetId, UnitConversionSpec>();
   private activeSource: ActiveSourcePayload = { kind: 'demo', demo_id: 'swift_eagle' };
@@ -358,6 +403,14 @@ export class UniversalImporterModal {
   private inspectAbortCtrl: AbortController | null = null;
   private loadReqSeq = 0;
   private loadAbortCtrl: AbortController | null = null;
+  private catalogReqSeq = 0;
+  private catalogAbortCtrl: AbortController | null = null;
+  private columnarReqSeq = 0;
+  private columnarAbortCtrl: AbortController | null = null;
+  private exportReqSeq = 0;
+  private exportAbortCtrl: AbortController | null = null;
+  private uploadReadSeq = 0;
+  private histRafId: number | null = null;
 
   private demoRowEl!: HTMLElement;
   private pathInputEl!: HTMLInputElement;
@@ -395,8 +448,8 @@ export class UniversalImporterModal {
     this.bindEvents();
 
     this._unsubStore = store.subscribe((_state, changed) => {
-      if (changed.has('theme') && this.openState && this.report) {
-        requestAnimationFrame(() => this.drawHistograms());
+      if (changed.has('theme') && this.openState && !this.destroyed && this.report) {
+        this.scheduleDrawHistograms();
       }
     });
   }
@@ -405,15 +458,72 @@ export class UniversalImporterModal {
     return this.openState;
   }
 
+  private cancelHistRaf(): void {
+    if (this.histRafId !== null && this.histRafId !== undefined) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.histRafId);
+      }
+      this.histRafId = null;
+    }
+  }
+
+  private scheduleDrawHistograms(): void {
+    this.cancelHistRaf();
+    if (this.destroyed || this.openState === false || typeof requestAnimationFrame !== 'function') return;
+    this.histRafId = requestAnimationFrame(() => {
+      this.histRafId = null;
+      if (this.destroyed || this.openState === false) return;
+      this.drawHistograms();
+    });
+  }
+
+  private abortPendingRequests(): void {
+    this.inspectAbortCtrl?.abort();
+    this.inspectAbortCtrl = null;
+    this.inspectReqSeq = (this.inspectReqSeq ?? 0) + 1;
+
+    this.loadAbortCtrl?.abort();
+    this.loadAbortCtrl = null;
+    this.loadReqSeq = (this.loadReqSeq ?? 0) + 1;
+
+    this.catalogAbortCtrl?.abort();
+    this.catalogAbortCtrl = null;
+    this.catalogReqSeq = (this.catalogReqSeq ?? 0) + 1;
+
+    this.columnarAbortCtrl?.abort();
+    this.columnarAbortCtrl = null;
+    this.columnarReqSeq = (this.columnarReqSeq ?? 0) + 1;
+
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
+    this.exportReqSeq = (this.exportReqSeq ?? 0) + 1;
+
+    this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
+    this.cancelHistRaf();
+
+    this.busy = false;
+    this.loadingSnapshot = false;
+    if (this.loadBtnEl) {
+      this.loadBtnEl.disabled = !this.hasValidReportForActiveSource();
+      this.loadBtnEl.textContent = 'Load into 3D';
+    }
+    if (this.exportArrowBtnEl) {
+      this.exportArrowBtnEl.disabled = false;
+      this.exportArrowBtnEl.textContent = 'Export Arrow IPC';
+    }
+  }
+
   private openModalShell(): void {
+    if (this.destroyed) return;
     this.el.setAttribute('aria-hidden', 'false');
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.openState = true;
     this.el.classList.add('open');
     uisfx.play('popover-open');
   }
 
   open(initialDemoId?: string): void {
+    if (this.destroyed) return;
     this.openModalShell();
     if (initialDemoId) {
       this.activeSource = { kind: 'demo', demo_id: initialDemoId };
@@ -422,16 +532,24 @@ export class UniversalImporterModal {
   }
 
   openWithFile(file: File): void {
+    if (this.destroyed) return;
     this.openModalShell();
     void this.ensureCatalog();
     void this.handleUploadedFile(file);
   }
 
   openWithPath(path: string): void {
+    if (this.destroyed) return;
     this.openModalShell();
     const trimmed = path.trim();
     if (this.pathInputEl) {
       this.pathInputEl.value = trimmed;
+    }
+    if (!trimmed) {
+      this.setStatus('Enter a local file path first.', true);
+      this.pathInputEl?.focus();
+      void this.ensureCatalog();
+      return;
     }
     this.activeSource = { kind: 'path', path: trimmed };
     this.syncActiveDemoPills();
@@ -439,18 +557,8 @@ export class UniversalImporterModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.inspectAbortCtrl?.abort();
-    this.inspectAbortCtrl = null;
-    this.inspectReqSeq++;
-    this.loadAbortCtrl?.abort();
-    this.loadAbortCtrl = null;
-    this.loadReqSeq++;
-    this.busy = false;
-    this.loadingSnapshot = false;
-    if (this.loadBtnEl) {
-      this.loadBtnEl.disabled = !this.hasValidReportForActiveSource();
-      this.loadBtnEl.textContent = 'Load into 3D';
-    }
+    this.abortPendingRequests();
+    this.dropZoneEl?.classList.remove('is-dragover');
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -680,74 +788,159 @@ export class UniversalImporterModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    const { signal } = this._eventsAc;
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el.addEventListener(
+      'click',
+      (e) => {
+        if (e.target === this.el) this.close();
+      },
+      { signal },
+    );
 
-    this.el.querySelector('[data-action="inspect-path"]')?.addEventListener('click', () => {
+    this.el
+      .querySelector('[data-action="close"]')
+      ?.addEventListener('click', () => this.close(), { signal });
+
+    const inspectEnteredPath = (): void => {
       const p = this.pathInputEl.value.trim();
       if (!p) {
         this.setStatus('Enter a local file path first.', true);
+        this.pathInputEl.focus();
         return;
       }
       uisfx.play('click');
+      this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
       this.activeSource = { kind: 'path', path: p };
       this.syncActiveDemoPills();
       void this.runInspect(false);
-    });
+    };
 
-    this.pathInputEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        const p = this.pathInputEl.value.trim();
-        if (p) {
-          this.activeSource = { kind: 'path', path: p };
-          this.syncActiveDemoPills();
-          void this.runInspect(false);
+    this.el
+      .querySelector('[data-action="inspect-path"]')
+      ?.addEventListener('click', inspectEnteredPath, { signal });
+
+    this.pathInputEl.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          inspectEnteredPath();
         }
-      }
-    });
+      },
+      { signal },
+    );
 
-    this.dropZoneEl.addEventListener('click', () => this.fileInputEl.click());
-    this.dropZoneEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        e.preventDefault();
-        this.fileInputEl.click();
-      }
-    });
-    this.dropZoneEl.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      this.dropZoneEl.classList.add('is-dragover');
-    });
-    this.dropZoneEl.addEventListener('dragleave', () => {
-      this.dropZoneEl.classList.remove('is-dragover');
-    });
-    this.dropZoneEl.addEventListener('drop', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      this.dropZoneEl.classList.remove('is-dragover');
-      const file = e.dataTransfer?.files?.[0];
-      if (file) void this.handleUploadedFile(file);
-    });
-    this.fileInputEl.addEventListener('change', () => {
-      const file = this.fileInputEl.files?.[0];
-      if (file) void this.handleUploadedFile(file);
-      this.fileInputEl.value = '';
-    });
-
-    this.presetSelectEl.addEventListener('change', () => {
-      const presetId = this.presetSelectEl.value as UnitPresetId;
-      const presetSpec = this.unitPresets.get(presetId);
-      if (presetSpec) {
-        this.currentUnits = { ...presetSpec };
-        this.syncUnitInputsFromSpec(this.currentUnits);
+    this.demoRowEl.addEventListener(
+      'click',
+      (e) => {
+        const btn = (e.target as Element | null)?.closest<HTMLButtonElement>('[data-demo-id]');
+        if (!btn || !btn.dataset.demoId) return;
         uisfx.play('select');
+        this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
+        this.activeSource = { kind: 'demo', demo_id: btn.dataset.demoId };
+        this.syncActiveDemoPills();
+        void this.runInspect(false);
+      },
+      { signal },
+    );
+
+    this.mappingBodyEl.addEventListener(
+      'change',
+      (e) => {
+        const sel = (e.target as Element | null)?.closest<HTMLSelectElement>('[data-map-key]');
+        if (!sel || !sel.dataset.mapKey) return;
+        const key = sel.dataset.mapKey as keyof SchemaMapping;
+        const nextVal = sel.value ? sel.value : null;
+        this.currentMapping = {
+          ...this.currentMapping,
+          [key]: nextVal,
+        };
+        if (
+          key === 'temperature' &&
+          nextVal &&
+          this.currentUnits &&
+          (this.currentUnits.preset === 'gadget4' || this.currentUnits.preset === 'swift')
+        ) {
+          const leaf = (nextVal.split('/').pop() ?? nextVal).toLowerCase();
+          if (leaf.includes('temperature')) {
+            this.currentUnits = { ...this.currentUnits, thermal_unit: 'kelvin' };
+            this.thermalUnitEl.value = 'kelvin';
+          } else if (leaf.includes('internalenerg')) {
+            this.currentUnits = { ...this.currentUnits, thermal_unit: 'code_unit' };
+            this.thermalUnitEl.value = 'code_unit';
+          }
+        }
         void this.runInspect(true);
-      }
-    });
+      },
+      { signal },
+    );
+
+    this.dropZoneEl.addEventListener('click', () => this.fileInputEl.click(), { signal });
+    this.dropZoneEl.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          this.fileInputEl.click();
+        }
+      },
+      { signal },
+    );
+    this.dropZoneEl.addEventListener(
+      'dragover',
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.dropZoneEl.classList.add('is-dragover');
+      },
+      { signal },
+    );
+    this.dropZoneEl.addEventListener(
+      'dragleave',
+      (e) => {
+        if (!e.relatedTarget || !this.dropZoneEl.contains(e.relatedTarget as Node)) {
+          this.dropZoneEl.classList.remove('is-dragover');
+        }
+      },
+      { signal },
+    );
+    this.dropZoneEl.addEventListener(
+      'drop',
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.dropZoneEl.classList.remove('is-dragover');
+        void this.handleDroppedTransfer(e.dataTransfer);
+      },
+      { signal },
+    );
+    this.fileInputEl.addEventListener(
+      'change',
+      () => {
+        const files = Array.from(this.fileInputEl.files ?? []);
+        this.fileInputEl.value = '';
+        if (files.length > 0) {
+          void this.handleFileSelection(files, []);
+        }
+      },
+      { signal },
+    );
+
+    this.presetSelectEl.addEventListener(
+      'change',
+      () => {
+        const presetId = this.presetSelectEl.value as UnitPresetId;
+        const presetSpec = this.unitPresets.get(presetId);
+        if (presetSpec) {
+          this.currentUnits = { ...presetSpec };
+          this.syncUnitInputsFromSpec(this.currentUnits);
+          uisfx.play('select');
+          void this.runInspect(true);
+        }
+      },
+      { signal },
+    );
 
     const onUnitFieldChange = () => {
       if (!this.currentUnits) return;
@@ -781,22 +974,34 @@ export class UniversalImporterModal {
       this.comovingAEl,
       this.littleHEl,
     ]) {
-      el.addEventListener('change', onUnitFieldChange);
+      el.addEventListener('change', onUnitFieldChange, { signal });
     }
 
-    this.exportArrowBtnEl.addEventListener('click', () => {
-      uisfx.play('click');
-      void this.exportColumnarArrow();
-    });
+    this.exportArrowBtnEl.addEventListener(
+      'click',
+      () => {
+        uisfx.play('click');
+        void this.exportColumnarArrow();
+      },
+      { signal },
+    );
 
-    this.resetBtnEl.addEventListener('click', () => {
-      uisfx.play('click');
-      void this.runInspect(false);
-    });
+    this.resetBtnEl.addEventListener(
+      'click',
+      () => {
+        uisfx.play('click');
+        void this.runInspect(false);
+      },
+      { signal },
+    );
 
-    this.loadBtnEl.addEventListener('click', () => {
-      void this.loadIntoStudio();
-    });
+    this.loadBtnEl.addEventListener(
+      'click',
+      () => {
+        void this.loadIntoStudio();
+      },
+      { signal },
+    );
   }
 
   private renderDemoPills(demos: DemoFixtureInfo[]): void {
@@ -816,15 +1021,6 @@ export class UniversalImporterModal {
       )
       .join('');
 
-    this.demoRowEl.querySelectorAll<HTMLButtonElement>('[data-demo-id]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.demoId!;
-        uisfx.play('select');
-        this.activeSource = { kind: 'demo', demo_id: id };
-        this.syncActiveDemoPills();
-        void this.runInspect(false);
-      });
-    });
     this.syncActiveDemoPills();
   }
 
@@ -836,34 +1032,170 @@ export class UniversalImporterModal {
   }
 
   private async ensureCatalog(): Promise<void> {
-    if (!this.catalog) {
-      try {
-        const res = await fetch(`${API_BASE}/api/import/formats`);
-        if (res.ok) {
-          const cat = (await res.json()) as ImportFormatsCatalog;
-          this.catalog = cat;
-          this.unitPresets.clear();
-          for (const up of cat.unit_presets) {
-            this.unitPresets.set(up.preset, up.spec);
-          }
-          if (cat.demo_fixtures.length > 0) {
-            this.renderDemoPills(cat.demo_fixtures);
-          }
+    if (this.catalog || this.destroyed) return;
+    this.catalogAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.catalogAbortCtrl = ctrl;
+    const seq = (this.catalogReqSeq = (this.catalogReqSeq ?? 0) + 1);
+    try {
+      const res = await fetch(`${API_BASE}/api/import/formats`, { signal: ctrl.signal });
+      if (this.destroyed || seq !== this.catalogReqSeq || ctrl.signal.aborted) return;
+      if (res.ok) {
+        const cat = (await res.json()) as ImportFormatsCatalog;
+        if (this.destroyed || seq !== this.catalogReqSeq || ctrl.signal.aborted) return;
+        this.catalog = cat;
+        this.unitPresets.clear();
+        for (const up of cat.unit_presets) {
+          this.unitPresets.set(up.preset, up.spec);
         }
-      } catch {
-        // Fallback demo list already rendered
+        if (cat.demo_fixtures.length > 0) {
+          this.renderDemoPills(cat.demo_fixtures);
+        }
+      }
+    } catch {
+      // Fallback demo list already rendered (or request aborted on close/destroy)
+    } finally {
+      if (seq === this.catalogReqSeq && this.catalogAbortCtrl === ctrl) {
+        this.catalogAbortCtrl = null;
       }
     }
   }
 
   private async ensureCatalogAndInspect(): Promise<void> {
     await this.ensureCatalog();
+    if (this.destroyed || !this.openState) return;
     await this.runInspect(false);
   }
 
-  private async handleUploadedFile(file: File): Promise<void> {
-    const lower = file.name.toLowerCase();
-    if (NATIVE_PATH_EXTS.some((ext) => lower.endsWith(ext))) {
+  private async handleDroppedTransfer(dt: DataTransfer | null | undefined): Promise<void> {
+    if (this.destroyed || this.openState === false) return;
+    const files = Array.from(dt?.files ?? []);
+    const items = Array.from(dt?.items ?? []) as BrowserDropItemLike[];
+    if (files.length === 0) {
+      for (const item of items) {
+        if (typeof item.webkitGetAsEntry === 'function') {
+          try {
+            const entry = item.webkitGetAsEntry();
+            if (entry?.isDirectory) {
+              const folderName = entry.name?.trim() || 'folder';
+              this.setStatus(
+                `Folder "${folderName}" cannot be uploaded directly in the browser. Enter its local path above instead.`,
+                true,
+              );
+              this.pathInputEl?.focus();
+              return;
+            }
+          } catch {
+            // Ignore DataTransfer entry errors
+          }
+        }
+      }
+      this.setStatus('No file detected in drop. Drop a simulation file or enter a local path above.', true);
+      return;
+    }
+    await this.handleFileSelection(files, items);
+  }
+
+  private async handleFileSelection(
+    files: File[],
+    items: Array<BrowserDropItemLike | null>,
+  ): Promise<void> {
+    if (this.destroyed || this.openState === false) return;
+    if (files.length === 0) {
+      this.setStatus('No file selected.', true);
+      return;
+    }
+
+    const folders: string[] = [];
+    const nativeFiles: File[] = [];
+    const unsupportedFiles: File[] = [];
+    const uploadCandidates: File[] = [];
+
+    files.forEach((file, idx) => {
+      const item = items[idx] ?? null;
+      if (isBrowserDirectoryEntry(file, item)) {
+        folders.push(file.name || 'folder');
+        return;
+      }
+      const kind = classifyUploadFilename(file.name);
+      if (kind === 'native') {
+        nativeFiles.push(file);
+      } else if (kind === 'unsupported') {
+        unsupportedFiles.push(file);
+      } else {
+        uploadCandidates.push(file);
+      }
+    });
+
+    if (uploadCandidates.length === 0) {
+      if (nativeFiles.length > 0) {
+        if (nativeFiles.length === 1 && folders.length === 0 && unsupportedFiles.length === 0) {
+          this.setStatus(
+            `${nativeFiles[0].name} is a native binary snapshot (local path required). Enter its path to inspect it.`,
+            true,
+          );
+        } else {
+          const nativeNames = formatFileList(nativeFiles.map((f) => f.name));
+          const extraSkipped = folders.length + unsupportedFiles.length;
+          const suffix = extraSkipped > 0 ? ` (skipped ${extraSkipped} folder or unsupported item(s))` : '';
+          this.setStatus(
+            `${nativeNames} require a local file path. Enter the path above to inspect${suffix}.`,
+            true,
+          );
+        }
+        this.pathInputEl?.focus();
+        return;
+      }
+      if (folders.length > 0) {
+        const msg =
+          folders.length === 1 && unsupportedFiles.length === 0
+            ? `Folder "${folders[0]}" cannot be uploaded directly in the browser. Enter its local path above instead.`
+            : `Folders (${formatFileList(folders)}) cannot be uploaded directly in the browser. Enter a local path above instead.`;
+        this.setStatus(msg, true);
+        this.pathInputEl?.focus();
+        return;
+      }
+      const unsupportedNames = formatFileList(unsupportedFiles.map((f) => f.name || '(unnamed)'));
+      this.setStatus(
+        unsupportedFiles.length === 1
+          ? `Unsupported file "${unsupportedNames}". Supported uploads: ${SUPPORTED_UPLOAD_HINT}, or enter a local path.`
+          : `Unsupported file types (${unsupportedNames}). Universal Importer inspects one supported file (${SUPPORTED_UPLOAD_HINT}) at a time.`,
+        true,
+      );
+      return;
+    }
+
+    const primary = uploadCandidates[0];
+    const skippedLabels: string[] = [];
+    for (const extra of uploadCandidates.slice(1)) skippedLabels.push(extra.name);
+    for (const dir of folders) skippedLabels.push(`${dir}/`);
+    for (const nf of nativeFiles) skippedLabels.push(nf.name);
+    for (const uf of unsupportedFiles) skippedLabels.push(uf.name);
+
+    const skippedNote =
+      skippedLabels.length > 0
+        ? `skipped ${skippedLabels.length} other dropped item(s): ${formatFileList(skippedLabels)}`
+        : undefined;
+
+    await this.handleUploadedFile(primary, skippedNote);
+  }
+
+  private async handleUploadedFile(file: File, skippedNote?: string): Promise<void> {
+    if (this.destroyed || this.openState === false) return;
+    if (!file || typeof file.name !== 'string' || !file.name.trim()) {
+      this.setStatus('Selected file has no filename.', true);
+      return;
+    }
+    if (isBrowserDirectoryEntry(file, null)) {
+      this.setStatus(
+        `Folder "${file.name}" cannot be uploaded directly in the browser. Enter its local path above instead.`,
+        true,
+      );
+      this.pathInputEl?.focus();
+      return;
+    }
+    const kind = classifyUploadFilename(file.name);
+    if (kind === 'native') {
       this.setStatus(
         `${file.name} is a native binary snapshot (local path required). Enter its path to inspect it.`,
         true,
@@ -871,27 +1203,106 @@ export class UniversalImporterModal {
       this.pathInputEl?.focus();
       return;
     }
+    if (kind === 'unsupported') {
+      this.setStatus(
+        `Unsupported file "${file.name}". Supported uploads: ${SUPPORTED_UPLOAD_HINT}, or enter a local path.`,
+        true,
+      );
+      return;
+    }
+    if (typeof file.size !== 'number' || !Number.isFinite(file.size) || file.size < 0) {
+      this.setStatus(`File "${file.name}" reported an invalid size and cannot be uploaded.`, true);
+      return;
+    }
+    if (file.size === 0) {
+      this.setStatus(`File "${file.name}" is empty (0 bytes) and cannot be inspected.`, true);
+      return;
+    }
     if (file.size > MAX_UPLOAD_BYTES) {
       this.setStatus(UPLOAD_TOO_LARGE_MSG, true);
       return;
     }
-    const isBinary = BINARY_UPLOAD_EXTS.some((ext) => lower.endsWith(ext));
+
+    const lower = file.name.toLowerCase();
+    const uploadSeq = (this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1);
+    const isStillCurrent = () =>
+      !this.destroyed && this.openState !== false && uploadSeq === this.uploadReadSeq;
+
     try {
-      if (isBinary) {
+      let nextSource: ActiveSourcePayload;
+      let columnarB64: string | null = null;
+      if (kind === 'binary') {
         const buf = await file.arrayBuffer();
-        const b64 = uint8ToBase64(new Uint8Array(buf));
-        this.activeSource = { kind: 'binary', filename: file.name, content_base64: b64 };
+        if (!isStillCurrent()) return;
+        const bytes = new Uint8Array(buf);
+        if (bytes.byteLength === 0) {
+          this.setStatus(`File "${file.name}" is empty (0 bytes) and cannot be inspected.`, true);
+          return;
+        }
+        if (bytes.byteLength > MAX_UPLOAD_BYTES) {
+          this.setStatus(UPLOAD_TOO_LARGE_MSG, true);
+          return;
+        }
+        if ((lower.endsWith('.tipsy') || lower.endsWith('.std')) && bytes.byteLength < TIPSY_MIN_HEADER_BYTES) {
+          this.setStatus(
+            `File "${file.name}" is truncated (${bytes.byteLength} bytes; Tipsy binary requires at least ${TIPSY_MIN_HEADER_BYTES}-byte header).`,
+            true,
+          );
+          return;
+        }
+        const b64 = uint8ToBase64(bytes);
+        nextSource = { kind: 'binary', filename: file.name, content_base64: b64 };
         if (COLUMNAR_EXTS.some((ext) => lower.endsWith(ext))) {
-          void this.inspectColumnarMetadata(b64, file.name);
+          columnarB64 = b64;
         }
       } else {
         const text = await file.text();
-        this.activeSource = { kind: 'text', filename: file.name, content_text: text };
+        if (!isStillCurrent()) return;
+        if (text.trim().length === 0) {
+          this.setStatus(`File "${file.name}" is empty or contains only whitespace.`, true);
+          return;
+        }
+        if (text.includes('\0')) {
+          this.setStatus(
+            `File "${file.name}" contains binary NUL bytes and cannot be parsed as text.`,
+            true,
+          );
+          return;
+        }
+        const byteLen =
+          typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(text).byteLength : text.length;
+        if (byteLen > MAX_UPLOAD_BYTES) {
+          this.setStatus(UPLOAD_TOO_LARGE_MSG, true);
+          return;
+        }
+        if (lower.endsWith('.json')) {
+          try {
+            JSON.parse(text);
+          } catch (jsonErr) {
+            this.setStatus(
+              `Invalid JSON in "${file.name}": ${jsonErr instanceof Error ? jsonErr.message : String(jsonErr)}`,
+              true,
+            );
+            return;
+          }
+        }
+        nextSource = { kind: 'text', filename: file.name, content_text: text };
       }
+
+      this.activeSource = nextSource;
       this.syncActiveDemoPills();
-      this.setStatus(`Inspecting uploaded file: ${file.name}...`, false);
-      await this.runInspect(false);
+      this.setStatus(
+        skippedNote
+          ? `Inspecting ${file.name} (${skippedNote})...`
+          : `Inspecting uploaded file: ${file.name}...`,
+        false,
+      );
+      if (columnarB64 !== null) {
+        void this.inspectColumnarMetadata(columnarB64, file.name);
+      }
+      await this.runInspect(false, skippedNote);
     } catch (err) {
+      if (!isStillCurrent()) return;
       this.setStatus(`Failed reading file: ${err instanceof Error ? err.message : String(err)}`, true);
     }
   }
@@ -959,14 +1370,19 @@ export class UniversalImporterModal {
     }
   }
 
-  private async runInspect(useOverrides: boolean): Promise<void> {
+  private async runInspect(useOverrides: boolean, extraNote?: string): Promise<void> {
+    if (this.destroyed || this.openState === false) return;
     const targetSource = this.activeSource;
     this.inspectAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.inspectAbortCtrl = ctrl;
     const seq = ++this.inspectReqSeq;
     const isCurrent = () =>
-      seq === this.inspectReqSeq && !ctrl.signal.aborted && this.isSameSource(targetSource, this.activeSource);
+      !this.destroyed &&
+      this.openState !== false &&
+      seq === this.inspectReqSeq &&
+      !ctrl.signal.aborted &&
+      this.isSameSource(targetSource, this.activeSource);
 
     this.busy = true;
     this.loadBtnEl.disabled = true;
@@ -992,18 +1408,40 @@ export class UniversalImporterModal {
         throw new Error(msg);
       }
 
-      const report = (await resp.json()) as ImportInspectionReport;
+      const rawReport = (await resp.json()) as unknown;
       if (!isCurrent()) return;
-      this.report = report;
-      this.reportSource = targetSource;
-      this.currentMapping = { ...report.suggested_mapping };
-      this.currentUnits = { ...report.suggested_units };
+      if (
+        !rawReport ||
+        typeof rawReport !== 'object' ||
+        typeof (rawReport as ImportInspectionReport).dataset_name !== 'string' ||
+        !(rawReport as ImportInspectionReport).diagnostics ||
+        typeof (rawReport as ImportInspectionReport).diagnostics.num_gas_cells !== 'number' ||
+        typeof (rawReport as ImportInspectionReport).diagnostics.elapsed_ms !== 'number'
+      ) {
+        throw new Error('Server returned an invalid or corrupt inspection report.');
+      }
+      const report = rawReport as ImportInspectionReport;
 
-      this.renderReport(report);
-      this.setStatus(
-        `Inspected ${report.dataset_name} (${report.diagnostics.num_gas_cells.toLocaleString()} gas cells) in ${report.diagnostics.elapsed_ms.toFixed(1)} ms`,
-        false,
-      );
+      const prevReport = this.report;
+      const prevReportSource = this.reportSource;
+      const prevMapping = this.currentMapping;
+      const prevUnits = this.currentUnits;
+      try {
+        this.report = report;
+        this.reportSource = targetSource;
+        this.currentMapping = { ...(report.suggested_mapping ?? {}) };
+        this.currentUnits = report.suggested_units ? { ...report.suggested_units } : null;
+        this.renderReport(report);
+      } catch (renderErr) {
+        this.report = prevReport;
+        this.reportSource = prevReportSource;
+        this.currentMapping = prevMapping;
+        this.currentUnits = prevUnits;
+        throw renderErr;
+      }
+
+      const baseStatus = `Inspected ${report.dataset_name} (${report.diagnostics.num_gas_cells.toLocaleString()} gas cells) in ${report.diagnostics.elapsed_ms.toFixed(1)} ms`;
+      this.setStatus(extraNote ? `${baseStatus}; ${extraNote}` : baseStatus, false);
     } catch (err) {
       if (!isCurrent()) return;
       this.setStatus(`Inspect failed: ${err instanceof Error ? err.message : String(err)}`, true);
@@ -1073,33 +1511,6 @@ export class UniversalImporterModal {
       `;
     }).join('');
 
-    this.mappingBodyEl.querySelectorAll<HTMLSelectElement>('[data-map-key]').forEach((sel) => {
-      sel.addEventListener('change', () => {
-        const key = sel.dataset.mapKey as keyof SchemaMapping;
-        const nextVal = sel.value ? sel.value : null;
-        this.currentMapping = {
-          ...this.currentMapping,
-          [key]: nextVal,
-        };
-        if (
-          key === 'temperature' &&
-          nextVal &&
-          this.currentUnits &&
-          (this.currentUnits.preset === 'gadget4' || this.currentUnits.preset === 'swift')
-        ) {
-          const leaf = (nextVal.split('/').pop() ?? nextVal).toLowerCase();
-          if (leaf.includes('temperature')) {
-            this.currentUnits = { ...this.currentUnits, thermal_unit: 'kelvin' };
-            this.thermalUnitEl.value = 'kelvin';
-          } else if (leaf.includes('internalenerg')) {
-            this.currentUnits = { ...this.currentUnits, thermal_unit: 'code_unit' };
-            this.thermalUnitEl.value = 'code_unit';
-          }
-        }
-        void this.runInspect(true);
-      });
-    });
-
     const d = rep.diagnostics;
     const dmStarNote =
       d.num_dm_particles > 0 || d.num_star_particles > 0
@@ -1163,7 +1574,11 @@ export class UniversalImporterModal {
         .join('');
     }
 
-    requestAnimationFrame(() => this.drawHistograms());
+    if (typeof this.scheduleDrawHistograms === 'function') {
+      this.scheduleDrawHistograms();
+    } else {
+      requestAnimationFrame(() => this.drawHistograms());
+    }
   }
 
   private drawHistograms(): void {
@@ -1334,6 +1749,7 @@ export class UniversalImporterModal {
   }
 
   private async loadIntoStudio(): Promise<void> {
+    if (this.destroyed || this.openState === false) return;
     if (this.loadingSnapshot || !this.hasValidReportForActiveSource() || !this.report) return;
     const activeReport = this.report;
     const targetSource = this.activeSource;
@@ -1341,7 +1757,8 @@ export class UniversalImporterModal {
     const ctrl = new AbortController();
     this.loadAbortCtrl = ctrl;
     const seq = ++this.loadReqSeq;
-    const isCurrent = () => seq === this.loadReqSeq && !ctrl.signal.aborted;
+    const isCurrent = () =>
+      !this.destroyed && this.openState !== false && seq === this.loadReqSeq && !ctrl.signal.aborted;
 
     this.loadingSnapshot = true;
     this.loadBtnEl.disabled = true;
@@ -1369,7 +1786,10 @@ export class UniversalImporterModal {
       }
       const loaded = (await resp.json()) as ImportLoadResponse;
       if (!isCurrent()) return;
-      const scale = normalizeScale(loaded.inferred_scale);
+      if (!loaded || typeof loaded !== 'object' || !loaded.meta || !loaded.diagnostics) {
+        throw new Error('Server returned an invalid load response.');
+      }
+      const scale = normalizeScale(loaded.inferred_scale ?? loaded.diagnostics.inferred_scale ?? 'CGM');
       const boxKpc = Math.max(1.0, loaded.meta.box_size_kpc || 200.0);
       const useMpc = scale === 'IGM' && boxKpc >= 1500.0;
       const obj: CosmicObject = {
@@ -1417,20 +1837,39 @@ export class UniversalImporterModal {
   }
 
   private async inspectColumnarMetadata(contentBase64: string, filename: string): Promise<void> {
+    if (this.destroyed || this.openState === false) return;
+    const targetSource = this.activeSource;
+    this.columnarAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.columnarAbortCtrl = ctrl;
+    const seq = (this.columnarReqSeq = (this.columnarReqSeq ?? 0) + 1);
+    const isCurrent = () =>
+      !this.destroyed &&
+      this.openState !== false &&
+      seq === this.columnarReqSeq &&
+      !ctrl.signal.aborted &&
+      this.isSameSource(targetSource, this.activeSource);
+
     try {
       const resp = await fetch(`${API_BASE}/api/import/columnar/inspect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ content_base64: contentBase64, sample_rows: 4 }),
+        signal: ctrl.signal,
       });
-      if (!resp.ok) return;
+      if (!isCurrent() || !resp.ok) return;
       const info = (await resp.json()) as {
         row_count?: number;
         col_count?: number;
         batch_count?: number;
         compression_ratio_vs_csv?: number;
       };
-      if (typeof info.row_count === 'number' && typeof info.col_count === 'number') {
+      if (!isCurrent()) return;
+      if (
+        typeof info.row_count === 'number' &&
+        typeof info.col_count === 'number' &&
+        !this.statusEl?.classList.contains('is-error')
+      ) {
         const ratio =
           typeof info.compression_ratio_vs_csv === 'number'
             ? ` (${info.compression_ratio_vs_csv.toFixed(1)}x smaller than CSV)`
@@ -1442,11 +1881,22 @@ export class UniversalImporterModal {
       }
     } catch {
       // Non-fatal; standard /api/import/inspect still runs.
+    } finally {
+      if (seq === this.columnarReqSeq && this.columnarAbortCtrl === ctrl) {
+        this.columnarAbortCtrl = null;
+      }
     }
   }
 
   private async exportColumnarArrow(): Promise<void> {
-    if (this.exportArrowBtnEl.disabled) return;
+    if (this.destroyed || this.openState === false || this.exportArrowBtnEl.disabled) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
+    const seq = (this.exportReqSeq = (this.exportReqSeq ?? 0) + 1);
+    const isCurrent = () =>
+      !this.destroyed && this.openState !== false && seq === this.exportReqSeq && !ctrl.signal.aborted;
+
     this.exportArrowBtnEl.disabled = true;
     this.exportArrowBtnEl.textContent = 'Exporting Arrow...';
     this.setStatus('Exporting active loaded snapshot to Arrow IPC (.arrow)...', false);
@@ -1456,12 +1906,16 @@ export class UniversalImporterModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ include_stars: true }),
+        signal: ctrl.signal,
       });
+      if (!isCurrent()) return;
       if (!resp.ok) {
         const msg = await responseError(resp);
+        if (!isCurrent()) return;
         throw new Error(msg);
       }
       const blob = await resp.blob();
+      if (!isCurrent()) return;
       const rows = resp.headers.get('x-cgs-columnar-rows') ?? '?';
       const cols = resp.headers.get('x-cgs-columnar-cols') ?? '?';
       const batches = resp.headers.get('x-cgs-columnar-batches') ?? '1';
@@ -1471,21 +1925,28 @@ export class UniversalImporterModal {
 
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      a.href = url;
-      a.download = downloadName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      try {
+        a.href = url;
+        a.download = downloadName;
+        document.body.appendChild(a);
+        a.click();
+      } finally {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }
 
       const summary = `Exported ${downloadName} (${rows} rows × ${cols} cols, ${batches} batch(es))`;
       this.setStatus(summary, false);
       this.callbacks.onNotify?.('Exported Arrow IPC Snapshot', summary);
     } catch (err) {
+      if (!isCurrent()) return;
       this.setStatus(`Arrow export failed: ${err instanceof Error ? err.message : String(err)}`, true);
     } finally {
-      this.exportArrowBtnEl.disabled = false;
-      this.exportArrowBtnEl.textContent = 'Export Arrow IPC';
+      if (seq === this.exportReqSeq) {
+        if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
+        this.exportArrowBtnEl.disabled = false;
+        this.exportArrowBtnEl.textContent = 'Export Arrow IPC';
+      }
     }
   }
 
@@ -1495,7 +1956,10 @@ export class UniversalImporterModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.close({ silent: true });
+    this.destroyed = true;
+    this._eventsAc?.abort();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this._unsubStore?.();
