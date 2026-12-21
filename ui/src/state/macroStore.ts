@@ -229,7 +229,16 @@ const FORBIDDEN_KEYS: ReadonlySet<string> = new Set([
   '__lookupSetter__',
 ]);
 
-const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+function isControlCharCode(code: number): boolean {
+  return (code >= 0 && code <= 0x1f) || code === 0x7f;
+}
+
+function hasControlChars(raw: string): boolean {
+  for (let i = 0; i < raw.length; i += 1) {
+    if (isControlCharCode(raw.charCodeAt(i))) return true;
+  }
+  return false;
+}
 
 const VALID_MACRO_PARAM_KINDS: ReadonlySet<MacroParamKind> = new Set([
   'string',
@@ -714,7 +723,7 @@ function validateMacroStep(
     if (FORBIDDEN_KEYS.has(trimmedId)) {
       return { ok: false, error: `Malformed step at index ${idx}: reserved step id "${trimmedId}"` };
     }
-    if (CONTROL_CHAR_RE.test(raw.id)) {
+    if (hasControlChars(raw.id)) {
       return { ok: false, error: `Malformed step at index ${idx}: "id" contains control characters` };
     }
     explicitId = trimmedId;
@@ -790,7 +799,7 @@ function validateMacroParamEntry(
   if (FORBIDDEN_KEYS.has(name)) {
     return { ok: true, value: null };
   }
-  if (CONTROL_CHAR_RE.test(raw.name)) {
+  if (hasControlChars(raw.name)) {
     return { ok: false, error: `Malformed param at index ${idx}: "name" contains control characters` };
   }
   if (
@@ -902,16 +911,16 @@ function sanitizeParamOverridesWithStatus(
 ): { value: Record<string, MacroParam>; didRepair: boolean } {
   const overrides = emptyParamOverrides();
   let didRepair = false;
-  let entries: unknown[];
+  let entries: Array<{ key: string | null; entry: unknown }>;
   if (Array.isArray(raw)) {
-    entries = raw;
+    entries = raw.map((entry) => ({ key: null, entry }));
   } else if (isPlainObject(raw)) {
     const allEntries = Object.entries(raw);
     const safeEntries = allEntries.filter(([k]) => !FORBIDDEN_KEYS.has(k));
     if (safeEntries.length !== allEntries.length) {
       didRepair = true;
     }
-    entries = safeEntries.map(([, v]) => v);
+    entries = safeEntries.map(([key, entry]) => ({ key, entry }));
   } else {
     return { value: overrides, didRepair: true };
   }
@@ -920,12 +929,33 @@ function sanitizeParamOverridesWithStatus(
   }
   const limit = Math.min(entries.length, MAX_MACRO_PARAMS);
   for (let idx = 0; idx < limit; idx++) {
-    const checked = validateMacroParamEntry(entries[idx], idx);
+    const { key, entry } = entries[idx];
+    const checked = validateMacroParamEntry(entry, idx);
     if (!checked.ok || !checked.value) {
       didRepair = true;
       continue;
     }
-    overrides[checked.value.name] = checked.value;
+    const param = checked.value;
+    if (key !== null && key !== param.name) {
+      didRepair = true;
+    }
+    if (isPlainObject(entry)) {
+      if (
+        entry.name !== param.name ||
+        (typeof entry.label === 'string'
+          ? entry.label !== param.label
+          : entry.label !== undefined) ||
+        (typeof entry.unit === 'string'
+          ? entry.unit !== param.unit
+          : entry.unit !== undefined && entry.unit !== null) ||
+        (typeof entry.description === 'string'
+          ? entry.description !== param.description
+          : entry.description !== undefined)
+      ) {
+        didRepair = true;
+      }
+    }
+    overrides[param.name] = param;
   }
   return { value: overrides, didRepair };
 }
@@ -1322,11 +1352,11 @@ export class MacroStore {
   }
 
   start(activeObjectSummary?: string): void {
-    if (activeObjectSummary && activeObjectSummary.trim()) {
+    if (typeof activeObjectSummary === 'string' && activeObjectSummary.trim()) {
       this.state = {
         ...this.state,
         isRecording: true,
-        activeObjectSummary: activeObjectSummary.trim(),
+        activeObjectSummary: activeObjectSummary.trim().slice(0, MAX_TITLE_CHARS),
       };
     } else {
       this.state = { ...this.state, isRecording: true };
@@ -1412,6 +1442,7 @@ export class MacroStore {
       coalesceable &&
       last &&
       last.kind.type === safeKind.type &&
+      this.lastRecordAt > 0 &&
       now >= this.lastRecordAt &&
       now - this.lastRecordAt <= COALESCE_WINDOW_MS
     ) {

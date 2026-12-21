@@ -352,6 +352,36 @@ describe('MacroStore sessionStorage persistence corruption recovery', () => {
       assert.equal(reloaded.get().steps.length, 1);
       assert.equal(mem.setItemCalls, healedWritesBefore, 'clean restore must not rewrite sessionStorage');
     });
+
+    // Clamping param label/unit/description during restore must also heal sessionStorage
+    const memParamClamp = new MockSessionStorage();
+    memParamClamp.setItem(
+      STORAGE_KEY,
+      JSON.stringify({
+        paramOverrides: {
+          ion: {
+            name: 'ion',
+            label: 'L'.repeat(700),
+            kind: 'string',
+            value: 'OVI',
+            unit: 'U'.repeat(400),
+            description: 'D'.repeat(20_000),
+          },
+        },
+      }),
+    );
+    withSessionStorage(memParamClamp, () => {
+      const writesBefore = memParamClamp.setItemCalls;
+      const store = new MacroStore();
+      assert.equal(store.get().paramOverrides.ion.label.length, 512);
+      assert.equal(store.get().paramOverrides.ion.unit?.length, 256);
+      assert.equal(store.get().paramOverrides.ion.description.length, 16_384);
+      assert.equal(memParamClamp.setItemCalls, writesBefore + 1);
+
+      const writesAfterHeal = memParamClamp.setItemCalls;
+      new MacroStore();
+      assert.equal(memParamClamp.setItemCalls, writesAfterHeal);
+    });
   });
 
   it('repairs non-array steps and non-object paramOverrides and tolerates throwing sessionStorage', () => {
@@ -676,6 +706,27 @@ describe('MacroStore step-count & param-count caps and coalescing', () => {
         assert.equal(store.get().steps.length, 4);
       },
     );
+
+    // Synthetic clock near epoch 0 must not coalesce against initial/reset lastRecordAt = 0
+    let epochNow = 200;
+    withMockedNow(
+      () => epochNow,
+      () => {
+        const store = new MacroStore();
+        store.importBundle(
+          JSON.stringify({
+            schema_version: '1.0',
+            steps: [{ id: 'imp-epoch', label: 'Imported cam', kind: { type: 'set_camera', preset: 'iso' } }],
+          }),
+        );
+        store.recordStep('First recorded at t=200', { type: 'set_camera', preset: 'face-on' }, { force: true });
+        assert.equal(store.get().steps.length, 2);
+        epochNow = 500;
+        store.recordStep('Coalesced at t=500', { type: 'set_camera', preset: 'edge-on' }, { force: true });
+        assert.equal(store.get().steps.length, 2);
+        assert.equal(store.get().steps[1].label, 'Coalesced at t=500');
+      },
+    );
   });
 
   it('rejects invalid kind and clamps/defaults label in recordStep', () => {
@@ -904,6 +955,12 @@ describe('MacroStore duplicate/invalid macro IDs and state mutation guards', () 
     assert.equal(emits, emitsAfterTitle);
     store.setActiveObjectSummary('Y'.repeat(700));
     assert.equal(store.get().activeObjectSummary.length, 512);
+
+    store.start(123 as unknown as string);
+    assert.equal(store.get().activeObjectSummary.length, 512);
+    store.start(`  ${'Z'.repeat(700)}  `);
+    assert.equal(store.get().activeObjectSummary.length, 512);
+    assert.equal(store.get().activeObjectSummary, 'Z'.repeat(512));
 
     store.setLastSha256('a'.repeat(300));
     assert.equal(store.get().lastSha256, null);
