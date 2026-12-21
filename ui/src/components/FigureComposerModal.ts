@@ -1,6 +1,7 @@
 import { lut } from '../engine/colormaps';
 import { copyTextToClipboard } from '../lib/kinematics';
-import { escapeLatex, triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
+import { escapeLatex, sanitizeExportFilename, triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { crc32 } from '../utils/binaryExport';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -165,11 +166,17 @@ const STYLE_ID = 'cgs-figure-composer-styles';
 
 function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
   if (
+    !Number.isFinite(dpi) ||
+    dpi <= 0 ||
     pngBytes.length < 33 ||
     pngBytes[0] !== 0x89 ||
     pngBytes[1] !== 0x50 ||
     pngBytes[2] !== 0x4e ||
-    pngBytes[3] !== 0x47
+    pngBytes[3] !== 0x47 ||
+    pngBytes[12] !== 0x49 ||
+    pngBytes[13] !== 0x48 ||
+    pngBytes[14] !== 0x44 ||
+    pngBytes[15] !== 0x52
   ) {
     return pngBytes;
   }
@@ -194,7 +201,7 @@ function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
 }
 
 function escapeXml(str: string): string {
-  return str
+  return String(str ?? '')
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
@@ -203,17 +210,43 @@ function escapeXml(str: string): string {
 }
 
 function escapeLatexText(str: string): string {
-  return escapeLatex(str);
+  return escapeLatex(String(str ?? ''));
+}
+
+const RESERVED_WIN_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const RASTER_DATA_URL_RE = /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+/**
+ * Accept only base64-encoded raster data URLs (PNG/JPEG/WebP/GIF) so SVGs,
+ * arbitrary protocols, or attribute-breaking characters cannot enter `<img>`/`<image>`.
+ */
+export function sanitizeRasterDataUrl(dataUrl: string | null | undefined): string | null {
+  if (typeof dataUrl !== 'string') return null;
+  const trimmed = dataUrl.trim();
+  if (!trimmed || !RASTER_DATA_URL_RE.test(trimmed)) return null;
+  return trimmed.replace(/\s+/g, '');
 }
 
 function sanitizeSlug(raw: string): string {
-  return (
-    raw
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'figure'
-  );
+  let cleaned = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[._-]+|[._-]+$/g, '')
+    .slice(0, 80)
+    .replace(/[._-]+$/g, '');
+  if (!cleaned || !/[a-z0-9]/.test(cleaned)) {
+    return 'figure';
+  }
+  if (RESERVED_WIN_NAME_RE.test(cleaned)) {
+    cleaned = `fig-${cleaned}`;
+  }
+  return cleaned;
+}
+
+function safeFiniteNum(val: unknown, fallback = 0): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
 }
 
 function formatNum(val: number, digits = 1): string {
@@ -266,17 +299,38 @@ function isImageVisuallyNonEmpty(img: HTMLImageElement | null): boolean {
 }
 
 function loadImage(dataUrl: string | null): Promise<HTMLImageElement | null> {
-  if (!dataUrl || !dataUrl.startsWith('data:image/')) return Promise.resolve(null);
+  const safeUrl = sanitizeRasterDataUrl(dataUrl);
+  if (!safeUrl || typeof Image === 'undefined') return Promise.resolve(null);
   return new Promise((resolve) => {
+    let settled = false;
     const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => resolve(null);
-    img.src = dataUrl;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      img.onload = null;
+      img.onerror = null;
+      resolve(null);
+    }, 5000);
+    const finish = (result: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      img.onload = null;
+      img.onerror = null;
+      resolve(result);
+    };
+    img.onload = () => finish(img);
+    img.onerror = () => finish(null);
+    try {
+      img.src = safeUrl;
+    } catch {
+      finish(null);
+    }
   });
 }
 
 function ensureComposerStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById(STYLE_ID)) return;
+  if (typeof document === 'undefined' || !document.head || document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ID;
   style.textContent = `
@@ -551,6 +605,11 @@ export class FigureComposerModal {
   private cachedAnalysisCanvas: HTMLCanvasElement | null = null;
   private lastCtx: FigureComposerContext | null = null;
   private captureGen = 0;
+  private destroyed = false;
+  private backdropGuardCleanup: (() => void) | null = null;
+  private shellAbort: AbortController | null = null;
+  private retryTimerId: ReturnType<typeof setTimeout> | null = null;
+  private retryResolve: (() => void) | null = null;
 
   constructor(opts: FigureComposerOptions) {
     this.opts = opts;
@@ -675,70 +734,123 @@ export class FigureComposerModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
-    this.el.querySelector('[data-composer-close]')?.addEventListener('click', () => this.close());
+    this.backdropGuardCleanup?.();
+    this.backdropGuardCleanup = bindBackdropClickGuard(this.el, () => this.close());
+
+    this.shellAbort?.abort();
+    this.shellAbort = new AbortController();
+    const signal = this.shellAbort.signal;
+
+    this.el.querySelector('[data-composer-close]')?.addEventListener('click', () => this.close(), { signal });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-composer-layout]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset.composerLayout as ComposerLayoutId;
-        if (next && next !== this.layout) {
-          this.layout = next;
-          uisfx.play('select');
-          this.syncControlsUi();
-          this.renderSlotsUi();
-          this.redrawAll();
-        }
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          const next = btn.dataset.composerLayout as ComposerLayoutId;
+          if (next && Object.prototype.hasOwnProperty.call(LAYOUT_SPECS, next) && next !== this.layout) {
+            this.layout = next;
+            uisfx.play('select');
+            this.syncControlsUi();
+            this.renderSlotsUi();
+            this.redrawAll();
+          }
+        },
+        { signal },
+      );
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-composer-theme]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset.composerTheme as ComposerTheme;
-        if (next && next !== this.figTheme) {
-          this.figTheme = next;
+      btn.addEventListener(
+        'click',
+        () => {
+          const next = btn.dataset.composerTheme as ComposerTheme;
+          if ((next === 'light' || next === 'dark') && next !== this.figTheme) {
+            this.figTheme = next;
+            uisfx.play('select');
+            this.syncControlsUi();
+            this.recaptureThemedPlotCanvases();
+            this.redrawAll();
+          }
+        },
+        { signal },
+      );
+    });
+
+    this.el.querySelector<HTMLSelectElement>('[data-composer-journal]')?.addEventListener(
+      'change',
+      (e) => {
+        const val = (e.target as HTMLSelectElement).value as JournalPresetId;
+        if (Object.prototype.hasOwnProperty.call(JOURNAL_SPECS, val)) {
+          this.journal = val;
           uisfx.play('select');
-          this.syncControlsUi();
-          this.recaptureThemedPlotCanvases();
           this.redrawAll();
         }
-      });
-    });
+      },
+      { signal },
+    );
 
-    this.el.querySelector<HTMLSelectElement>('[data-composer-journal]')?.addEventListener('change', (e) => {
-      const val = (e.target as HTMLSelectElement).value as JournalPresetId;
-      if (val in JOURNAL_SPECS) {
-        this.journal = val;
-        uisfx.play('select');
+    this.el.querySelector('[data-composer-refresh]')?.addEventListener(
+      'click',
+      () => {
+        uisfx.play('click');
+        void this.captureSourcesAndRedraw();
+      },
+      { signal },
+    );
+
+    this.titleInputEl.addEventListener(
+      'input',
+      () => {
+        this.figureTitle = this.titleInputEl.value;
         this.redrawAll();
-      }
-    });
+      },
+      { signal },
+    );
 
-    this.el.querySelector('[data-composer-refresh]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      void this.captureSourcesAndRedraw();
-    });
+    this.captionInputEl.addEventListener(
+      'input',
+      () => {
+        this.figureCaption = this.captionInputEl.value;
+        this.updateLatexPreview();
+      },
+      { signal },
+    );
 
-    this.titleInputEl.addEventListener('input', () => {
-      this.figureTitle = this.titleInputEl.value;
-      this.redrawAll();
-    });
+    this.el.querySelector('[data-composer-copy-latex]')?.addEventListener(
+      'click',
+      () => {
+        void this.copyLatexSnippet();
+      },
+      { signal },
+    );
+    this.el.querySelector('[data-composer-export-svg]')?.addEventListener(
+      'click',
+      () => {
+        this.exportVectorSvg();
+      },
+      { signal },
+    );
+    this.el.querySelector('[data-composer-export-png]')?.addEventListener(
+      'click',
+      () => {
+        void this.export300DpiPng();
+      },
+      { signal },
+    );
+  }
 
-    this.captionInputEl.addEventListener('input', () => {
-      this.figureCaption = this.captionInputEl.value;
-      this.updateLatexPreview();
-    });
-
-    this.el.querySelector('[data-composer-copy-latex]')?.addEventListener('click', () => {
-      void this.copyLatexSnippet();
-    });
-    this.el.querySelector('[data-composer-export-svg]')?.addEventListener('click', () => {
-      this.exportVectorSvg();
-    });
-    this.el.querySelector('[data-composer-export-png]')?.addEventListener('click', () => {
-      void this.export300DpiPng();
-    });
+  private cancelCaptureRetries(): void {
+    this.captureGen += 1;
+    if (this.retryTimerId !== null) {
+      clearTimeout(this.retryTimerId);
+      this.retryTimerId = null;
+    }
+    if (this.retryResolve) {
+      const resolve = this.retryResolve;
+      this.retryResolve = null;
+      resolve();
+    }
   }
 
   isOpen(): boolean {
@@ -746,19 +858,30 @@ export class FigureComposerModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    if (this.destroyed) return;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    const card = this.el.querySelector<HTMLElement>('.composer-card');
+    (this._focusTrap ??= new ModalFocusTrap(card ?? this.el, {
+      onEscape: () => this.close(),
+    })).activate();
     uisfx.play('popover-open');
 
-    const ctx = this.opts.getContext();
+    let ctx: FigureComposerContext;
+    try {
+      ctx = this.opts.getContext();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `Unable to read figure context: ${msg}`;
+      return;
+    }
     this.lastCtx = ctx;
     this.figureTitle = `${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale}, z = ${formatNum(ctx.redshift, 2)})`;
     this.figureCaption =
       `Multi-panel HaloSight synthesis of ${ctx.galaxyLabel} (${ctx.suite}, z = ${formatNum(ctx.redshift, 2)}, ` +
       `R_200c = ${formatNum(ctx.rVirKpc, 0)} kpc) along sightline b = ${formatNum(ctx.bKpc, 1)} kpc ` +
-      `(R = ${Math.round(ctx.resolvingPower)}, S/N = ${Math.round(ctx.snr)}). ` +
+      `(R = ${Math.round(safeFiniteNum(ctx.resolvingPower, 0))}, S/N = ${Math.round(safeFiniteNum(ctx.snr, 0))}). ` +
       `Panels show the 3D ${ctx.fieldLabel} volume projection, 16-ion FP64 Faddeeva Voigt absorption stack, and radial thermodynamic profile.`;
 
     this.titleInputEl.value = this.figureTitle;
@@ -775,6 +898,7 @@ export class FigureComposerModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.cancelCaptureRetries();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -818,19 +942,20 @@ export class FigureComposerModal {
       });
       row.querySelector<HTMLButtonElement>('[data-swap-left]')?.addEventListener('click', () => {
         if (i > 0) {
-          this.swapPanels(i - 1, i);
+          this.swapPanels(i - 1, i, 'left');
         }
       });
       row.querySelector<HTMLButtonElement>('[data-swap-right]')?.addEventListener('click', () => {
         if (i < activeCount - 1) {
-          this.swapPanels(i, i + 1);
+          this.swapPanels(i, i + 1, 'right');
         }
       });
       this.slotListEl.appendChild(row);
     }
   }
 
-  private swapPanels(a: number, b: number): void {
+  private swapPanels(a: number, b: number, focusDir?: 'left' | 'right'): void {
+    if (a < 0 || b < 0 || a >= this.panels.length || b >= this.panels.length || a === b) return;
     const tmp = this.panels[a];
     this.panels[a] = this.panels[b];
     this.panels[b] = tmp;
@@ -843,12 +968,26 @@ export class FigureComposerModal {
     }
     uisfx.play('click');
     this.renderSlotsUi();
+    if (focusDir) {
+      const targetIdx = focusDir === 'left' ? a : b;
+      const primarySel = focusDir === 'left' ? `[data-swap-left="${targetIdx}"]` : `[data-swap-right="${targetIdx}"]`;
+      const fallbackSel = focusDir === 'left' ? `[data-swap-right="${targetIdx}"]` : `[data-swap-left="${targetIdx}"]`;
+      const primary = this.slotListEl.querySelector<HTMLButtonElement>(primarySel);
+      const fallback = this.slotListEl.querySelector<HTMLButtonElement>(fallbackSel);
+      const target = primary && !primary.disabled ? primary : fallback;
+      target?.focus?.({ preventScroll: true });
+    }
     this.redrawAll();
   }
 
   private recaptureThemedPlotCanvases(): void {
-    const ctx = this.opts.getContext();
-    this.lastCtx = ctx;
+    let ctx: FigureComposerContext;
+    try {
+      ctx = this.opts.getContext();
+      this.lastCtx = ctx;
+    } catch {
+      return;
+    }
     try {
       this.cachedSpectraCanvas = ctx.captureSpectraCanvas(this.figTheme);
     } catch {
@@ -862,19 +1001,28 @@ export class FigureComposerModal {
   }
 
   private async captureSourcesAndRedraw(): Promise<void> {
-    const gen = ++this.captureGen;
-    const ctx = this.opts.getContext();
-    this.lastCtx = ctx;
+    if (this.destroyed || !this.openState) return;
+    this.cancelCaptureRetries();
+    const gen = this.captureGen;
+    let ctx: FigureComposerContext;
+    try {
+      ctx = this.opts.getContext();
+      this.lastCtx = ctx;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `Unable to capture figure context: ${msg}`;
+      return;
+    }
     this.recaptureThemedPlotCanvases();
 
     const maxAttempts = 4;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (gen !== this.captureGen || !this.openState) return;
+      if (this.destroyed || gen !== this.captureGen || !this.openState) return;
       try {
-        const dataUrl = await ctx.capture3dDataUrl();
-        if (gen !== this.captureGen || !this.openState) return;
+        const dataUrl = sanitizeRasterDataUrl(await ctx.capture3dDataUrl());
+        if (this.destroyed || gen !== this.captureGen || !this.openState) return;
         const img = await loadImage(dataUrl);
-        if (gen !== this.captureGen || !this.openState) return;
+        if (this.destroyed || gen !== this.captureGen || !this.openState) return;
         if (isImageVisuallyNonEmpty(img) && img && dataUrl) {
           this.cached3dDataUrl = dataUrl;
           this.cached3dImg = img;
@@ -887,11 +1035,18 @@ export class FigureComposerModal {
         // retry on transient iframe/WebGL readback race
       }
       if (attempt < maxAttempts - 1) {
-        await new Promise<void>((resolve) => window.setTimeout(resolve, 650));
+        await new Promise<void>((resolve) => {
+          this.retryResolve = resolve;
+          this.retryTimerId = setTimeout(() => {
+            this.retryTimerId = null;
+            this.retryResolve = null;
+            resolve();
+          }, 650);
+        });
       }
     }
 
-    if (gen === this.captureGen && this.openState) {
+    if (!this.destroyed && gen === this.captureGen && this.openState) {
       this.previewCanvas.dataset.hasLive3d = String(isImageVisuallyNonEmpty(this.cached3dImg));
       this.redrawAll();
     }
@@ -899,8 +1054,9 @@ export class FigureComposerModal {
 
   private getOutputDimensions(dpi: number): { width: number; height: number } {
     const spec = JOURNAL_SPECS[this.journal];
-    const width = Math.round(spec.widthIn * dpi);
-    const height = Math.round(width * spec.aspectHeightRatio[this.layout]);
+    const safeDpi = Number.isFinite(dpi) && dpi > 0 ? dpi : 150;
+    const width = Math.max(1, Math.round(spec.widthIn * safeDpi));
+    const height = Math.max(1, Math.round(width * spec.aspectHeightRatio[this.layout]));
     return { width, height };
   }
 
@@ -1036,16 +1192,18 @@ export class FigureComposerModal {
       if (isImageVisuallyNonEmpty(this.cached3dImg) && this.cached3dImg) {
         const iw = this.cached3dImg.naturalWidth;
         const ih = this.cached3dImg.naturalHeight;
-        // Center-cover crop so the glowing 3D galaxy fills Panel (a) cleanly without pillarbox bars
-        const ratio = Math.max(r.w / iw, r.h / ih);
-        const dw = iw * ratio;
-        const dh = ih * ratio;
-        g.save();
-        g.beginPath();
-        g.rect(r.x, r.y, r.w, r.h);
-        g.clip();
-        g.drawImage(this.cached3dImg, r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
-        g.restore();
+        if (iw > 0 && ih > 0) {
+          // Center-cover crop so the glowing 3D galaxy fills Panel (a) cleanly without pillarbox bars
+          const ratio = Math.max(r.w / iw, r.h / ih);
+          const dw = iw * ratio;
+          const dh = ih * ratio;
+          g.save();
+          g.beginPath();
+          g.rect(r.x, r.y, r.w, r.h);
+          g.clip();
+          g.drawImage(this.cached3dImg, r.x + (r.w - dw) * 0.5, r.y + (r.h - dh) * 0.5, dw, dh);
+          g.restore();
+        }
       } else {
         // High-contrast astrophysical halo + virial ring + sightline fallback if WebGL readback is blank
         const cx = r.x + r.w * 0.5;
@@ -1086,7 +1244,7 @@ export class FigureComposerModal {
       g.fillRect(barX, barY, barW, Math.max(2, Math.round(2.5 * scale)));
       g.font = `600 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
       g.textBaseline = 'bottom';
-      const scaleLenKpc = Math.max(10, Math.round((ctx.rVirKpc * 0.5) / 10) * 10);
+      const scaleLenKpc = Math.max(10, Math.round((safeFiniteNum(ctx.rVirKpc, 200) * 0.5) / 10) * 10);
       g.fillText(`${scaleLenKpc} kpc`, barX, barY - Math.round(4 * scale));
 
       // Colorbar (bottom-right) using active colormap with numeric min/max ticks and physical units
@@ -1163,15 +1321,17 @@ export class FigureComposerModal {
       y += lineH;
     }
 
-    if (ctx.topIons.length > 0 && y + lineH * 2 < r.y + r.h) {
+    const topIons = Array.isArray(ctx.topIons) ? ctx.topIons : [];
+    if (topIons.length > 0 && y + lineH * 2 < r.y + r.h) {
       y += Math.round(6 * scale);
       g.fillStyle = pal.accent;
       g.font = `650 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
       g.fillText('Dominant Absorbers (log₁₀ N / cm⁻²)', x0, y);
       y += Math.round(16 * scale);
-      const maxShow = Math.min(4, ctx.topIons.length);
+      const maxShow = Math.min(4, topIons.length);
       for (let k = 0; k < maxShow && y + lineH < r.y + r.h; k++) {
-        const ion = ctx.topIons[k];
+        const ion = topIons[k];
+        if (!ion) continue;
         g.fillStyle = pal.ink;
         g.font = `500 ${Math.round(10 * scale)}px -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif`;
         g.fillText(`${ion.label}:  log N = ${formatNum(ion.logN, 2)}`, x0, y);
@@ -1188,6 +1348,7 @@ export class FigureComposerModal {
     w: number,
     h: number,
   ): void {
+    if (!src || src.width <= 0 || src.height <= 0 || w <= 0 || h <= 0) return;
     const ratio = Math.min(w / src.width, h / src.height);
     const dw = src.width * ratio;
     const dh = src.height * ratio;
@@ -1204,7 +1365,8 @@ export class FigureComposerModal {
     scale: number,
     pal: { ink: string; muted: string; border: string; accent: string },
   ): void {
-    const ions = ctx.topIons.length >= 3 ? ctx.topIons.slice(0, 3) : [
+    const srcIons = Array.isArray(ctx.topIons) ? ctx.topIons : [];
+    const ions = srcIons.length >= 3 ? srcIons.slice(0, 3) : [
       { label: 'H I 1216', logN: 15.8 },
       { label: 'C IV 1548', logN: 13.9 },
       { label: 'O VI 1032', logN: 14.3 },
@@ -1325,16 +1487,16 @@ export class FigureComposerModal {
 
       let imgDataUrl: string | null = null;
       if (slot.kind === '3d-stage' && this.cached3dDataUrl && isImageVisuallyNonEmpty(this.cached3dImg)) {
-        imgDataUrl = this.cached3dDataUrl;
+        imgDataUrl = sanitizeRasterDataUrl(this.cached3dDataUrl);
       } else if (slot.kind === 'voigt-spectra' && isCanvasVisuallyNonEmpty(this.cachedSpectraCanvas) && this.cachedSpectraCanvas) {
         try {
-          imgDataUrl = this.cachedSpectraCanvas.toDataURL('image/png');
+          imgDataUrl = sanitizeRasterDataUrl(this.cachedSpectraCanvas.toDataURL('image/png'));
         } catch {
           imgDataUrl = null;
         }
       } else if (slot.kind === 'radial-analysis' && isCanvasVisuallyNonEmpty(this.cachedAnalysisCanvas) && this.cachedAnalysisCanvas) {
         try {
-          imgDataUrl = this.cachedAnalysisCanvas.toDataURL('image/png');
+          imgDataUrl = sanitizeRasterDataUrl(this.cachedAnalysisCanvas.toDataURL('image/png'));
         } catch {
           imgDataUrl = null;
         }
@@ -1345,14 +1507,14 @@ export class FigureComposerModal {
       parts.push(`<rect x="${r.x}" y="${r.y}" width="${r.w}" height="${r.h}" fill="${fill}" stroke="${border}" stroke-width="1.2" />`);
       if (imgDataUrl) {
         parts.push(
-          `<image x="${r.x + 6}" y="${r.y + 28}" width="${Math.max(10, r.w - 12)}" height="${Math.max(10, r.h - 34)}" preserveAspectRatio="xMidYMid meet" href="${imgDataUrl}" />`,
+          `<image x="${r.x + 6}" y="${r.y + 28}" width="${Math.max(10, r.w - 12)}" height="${Math.max(10, r.h - 34)}" preserveAspectRatio="xMidYMid meet" href="${escapeXml(imgDataUrl)}" />`,
         );
       } else if (slot.kind === 'metadata-summary') {
         const metaLines = [
           `Target: ${ctx.galaxyLabel} (${ctx.suite})`,
           `Scale: ${ctx.scale}\u2003z = ${formatNum(ctx.redshift, 2)}`,
           `Impact: b = ${formatNum(ctx.bKpc, 1)} kpc (R200c = ${formatNum(ctx.rVirKpc, 0)} kpc)`,
-          `Instrument: R = ${Math.round(ctx.resolvingPower)}\u2003S/N = ${Math.round(ctx.snr)}`,
+          `Instrument: R = ${Math.round(safeFiniteNum(ctx.resolvingPower, 0))}\u2003S/N = ${Math.round(safeFiniteNum(ctx.snr, 0))}`,
           `Field: ${ctx.fieldLabel}`,
         ];
         metaLines.forEach((line, idx) => {
@@ -1366,7 +1528,7 @@ export class FigureComposerModal {
         const barW = Math.round(r.w * 0.22);
         const barX = r.x + 12;
         const barY = r.y + r.h - 18;
-        const scaleLenKpc = Math.max(10, Math.round((ctx.rVirKpc * 0.5) / 10) * 10);
+        const scaleLenKpc = Math.max(10, Math.round((safeFiniteNum(ctx.rVirKpc, 200) * 0.5) / 10) * 10);
         parts.push(`<rect x="${barX}" y="${barY}" width="${barW}" height="3" fill="#ffffff" />`);
         parts.push(
           `<text x="${barX}" y="${barY - 5}" fill="#ffffff" font-size="10.5" font-weight="600" font-family="-apple-system, Helvetica, Arial, sans-serif">${scaleLenKpc} kpc</text>`,
@@ -1402,7 +1564,7 @@ export class FigureComposerModal {
 
     const subtitle = `${ctx.scale}\u2003${ctx.suite}\u2003b = ${formatNum(ctx.bKpc, 1)} kpc\u2003R200c = ${formatNum(ctx.rVirKpc, 0)} kpc\u2003z = ${formatNum(ctx.redshift, 2)}`;
     const svgCmapStops = getColormapGradientStops(ctx.colormap || 'inferno', 7)
-      .map((s) => `<stop offset="${Math.round(s.offset * 100)}%" stop-color="${s.color}"/>`)
+      .map((s) => `<stop offset="${Math.round(s.offset * 100)}%" stop-color="${escapeXml(s.color)}"/>`)
       .join('');
 
     return [
@@ -1432,21 +1594,41 @@ export class FigureComposerModal {
   }
 
   private async copyLatexSnippet(): Promise<void> {
-    const tex = this.buildLatexSnippet();
-    const ok = await copyTextToClipboard(tex);
-    uisfx.play(ok ? 'select' : 'click');
-    this.statusEl.textContent = ok ? 'Copied LaTeX figure snippet' : 'LaTeX ready in preview box';
-    this.opts.onNotify?.('Copied LaTeX figure snippet', JOURNAL_SPECS[this.journal].shortLabel);
+    try {
+      const tex = this.buildLatexSnippet();
+      const ok = await copyTextToClipboard(tex);
+      if (this.destroyed) return;
+      uisfx.play(ok ? 'select' : 'click');
+      if (ok) {
+        this.statusEl.textContent = 'Copied LaTeX figure snippet';
+        this.opts.onNotify?.('Copied LaTeX figure snippet', JOURNAL_SPECS[this.journal].shortLabel);
+      } else {
+        this.statusEl.textContent = 'Clipboard copy unavailable; copy from LaTeX preview box';
+        this.opts.onNotify?.('Clipboard copy unavailable', 'Copy from the LaTeX preview box');
+      }
+    } catch (err) {
+      if (this.destroyed) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `LaTeX copy failed: ${msg}`;
+      this.opts.onNotify?.('LaTeX copy failed', msg);
+    }
   }
 
   private exportVectorSvg(): void {
-    const ctx = this.lastCtx ?? this.opts.getContext();
-    const svg = this.buildVectorSvg();
-    const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}-${this.journal}`);
-    triggerDownload(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `halosight_${slug}.svg`);
-    uisfx.play('select');
-    this.statusEl.textContent = `Exported halosight_${slug}.svg`;
-    this.opts.onNotify?.('Exported Vector SVG figure', `halosight_${slug}.svg`);
+    try {
+      const ctx = this.lastCtx ?? this.opts.getContext();
+      const svg = this.buildVectorSvg();
+      const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}-${this.journal}`);
+      const filename = sanitizeExportFilename(`halosight_${slug}.svg`, 'halosight_figure.svg');
+      triggerDownload(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), filename);
+      uisfx.play('select');
+      this.statusEl.textContent = `Exported ${filename}`;
+      this.opts.onNotify?.('Exported Vector SVG figure', filename);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `SVG export failed: ${msg}`;
+      this.opts.onNotify?.('SVG export failed', msg);
+    }
   }
 
   private async export300DpiPng(): Promise<void> {
@@ -1462,19 +1644,23 @@ export class FigureComposerModal {
           reject(err);
         }
       });
+      if (this.destroyed) return;
       if (!blob) {
         this.statusEl.textContent = 'PNG export failed: canvas encoding returned empty image';
         this.opts.onNotify?.('PNG export failed', 'Canvas encoding returned empty image');
         return;
       }
       const rawBytes = new Uint8Array(await blob.arrayBuffer());
+      if (this.destroyed) return;
       const withDpi = injectPngDpi(rawBytes, 300);
       const slug = sanitizeSlug(`${ctx.galaxyLabel}-${this.layout}-${this.journal}`);
-      triggerDownload(new Blob([withDpi.buffer as ArrayBuffer], { type: 'image/png' }), `halosight_${slug}_300dpi.png`);
+      const filename = sanitizeExportFilename(`halosight_${slug}_300dpi.png`, 'halosight_figure_300dpi.png');
+      triggerDownload(new Blob([withDpi.buffer as ArrayBuffer], { type: 'image/png' }), filename);
       uisfx.play('select');
       this.statusEl.textContent = `Exported ${width}×${height} 300 DPI PNG`;
       this.opts.onNotify?.('Exported 300 DPI PNG figure', `${width}×${height} px`);
     } catch (err) {
+      if (this.destroyed) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `PNG export failed: ${msg}`;
       this.opts.onNotify?.('PNG export failed', msg);
@@ -1482,9 +1668,20 @@ export class FigureComposerModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.close({ silent: true });
+    this.cancelCaptureRetries();
+    this.backdropGuardCleanup?.();
+    this.backdropGuardCleanup = null;
+    this.shellAbort?.abort();
+    this.shellAbort = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this.cached3dDataUrl = null;
+    this.cached3dImg = null;
+    this.cachedSpectraCanvas = null;
+    this.cachedAnalysisCanvas = null;
+    this.lastCtx = null;
     this.el.remove();
   }
 }
