@@ -58,6 +58,10 @@ function createMockWebGL2Context() {
   const clearColorCalls: Array<[number, number, number, number]> = [];
   const clearCalls: number[] = [];
   const uniformInts = new Map<string, number>();
+  const bufferSizes = new Map<number, number>();
+  const bufferDataRecords: Array<{ buffer: number | null; byteLength: number }> = [];
+  const bufferSubDataRecords: Array<{ buffer: number | null; offset: number; byteLength: number; capacity: number }> = [];
+  let boundArrayBuffer: number | null = null;
   let bufferDataCalls = 0;
   let bufferSubDataCalls = 0;
 
@@ -129,12 +133,27 @@ function createMockWebGL2Context() {
       allocated.buffers.add(id);
       return id;
     },
-    bindBuffer: () => {},
-    bufferData: () => {
-      bufferDataCalls += 1;
+    bindBuffer: (target: number, id: number | null) => {
+      if (target === 0x8892) {
+        boundArrayBuffer = id;
+      }
     },
-    bufferSubData: () => {
+    bufferData: (_target: number, data: ArrayBufferView | number | null) => {
+      bufferDataCalls += 1;
+      const byteLength = typeof data === 'number' ? data : (data?.byteLength ?? 0);
+      if (boundArrayBuffer != null) {
+        bufferSizes.set(boundArrayBuffer, byteLength);
+      }
+      bufferDataRecords.push({ buffer: boundArrayBuffer, byteLength });
+    },
+    bufferSubData: (_target: number, offset: number, data: ArrayBufferView) => {
       bufferSubDataCalls += 1;
+      const byteLength = data?.byteLength ?? 0;
+      const capacity = boundArrayBuffer != null ? (bufferSizes.get(boundArrayBuffer) ?? 0) : 0;
+      if (offset < 0 || offset + byteLength > capacity) {
+        throw new Error(`GL_INVALID_VALUE: bufferSubData(${offset}, ${byteLength}B) exceeds capacity ${capacity}B`);
+      }
+      bufferSubDataRecords.push({ buffer: boundArrayBuffer, offset, byteLength, capacity });
     },
     deleteBuffer: (id: number) => {
       deleted.buffers.add(id);
@@ -172,6 +191,8 @@ function createMockWebGL2Context() {
     clearColorCalls,
     clearCalls,
     uniformInts,
+    bufferDataRecords,
+    bufferSubDataRecords,
     getBufferDataCalls: () => bufferDataCalls,
     getBufferSubDataCalls: () => bufferSubDataCalls,
   };
@@ -878,17 +899,48 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
     assert.equal(mock.drawCalls.length, 1);
     assert.equal(mock.drawCalls[0].instances, 1);
 
-    // Short/mismatched buffers clamp to shortest available attribute array
-    const clamped = renderer.uploadSplats({
-      count: 10,
+    // Short/mismatched buffers clamp to shortest available attribute array and slice GPU uploads
+    const clampedExact = renderer.uploadSplats({
+      count: 2,
       positions: new Float32Array(6),
       scales: new Float32Array(6).fill(1),
       quaternions: new Float32Array([0, 0, 0, 1, 0, 0, 0, 1]),
       colors: new Float32Array(8).fill(0.5),
       weights: new Float32Array([1, 2]),
     });
-    assert.equal(clamped.count, 2);
+    assert.equal(clampedExact.count, 2);
     assert.equal(renderer.getSplatCount(), 2);
+
+    // Subsequent upload with larger positions/scales/quats/colors but shorter weights clamps back to 2
+    // (same gpuAllocatedCount) and must slice bufferSubData payloads to allocated byte capacities (24B/32B/8B)
+    const subDataStart = mock.bufferSubDataRecords.length;
+    const clampedMismatch = renderer.uploadSplats({
+      count: 10,
+      positions: new Float32Array(9),
+      scales: new Float32Array(9).fill(1),
+      quaternions: new Float32Array(12),
+      colors: new Float32Array(12).fill(0.5),
+      weights: new Float32Array([3, 4]),
+    });
+    assert.equal(clampedMismatch.count, 2);
+    assert.equal(renderer.getSplatCount(), 2);
+    const mismatchSubRecords = mock.bufferSubDataRecords.slice(subDataStart);
+    assert.equal(mismatchSubRecords.length, 7);
+    for (const rec of mismatchSubRecords) {
+      assert.ok(rec.byteLength <= rec.capacity, `bufferSubData ${rec.byteLength}B exceeded ${rec.capacity}B`);
+      assert.equal(rec.byteLength, rec.capacity);
+    }
+
+    // count: Infinity clamps to shortest available buffer length (matching sortSplatsByDepth)
+    const infClamped = renderer.uploadSplats({
+      count: Infinity,
+      positions: new Float32Array(9),
+      scales: new Float32Array(9).fill(1),
+      quaternions: new Float32Array(12),
+      colors: new Float32Array(12).fill(0.5),
+      weights: new Float32Array([5, 6]),
+    });
+    assert.equal(infClamped.count, 2);
 
     // Invalid/NaN/short viewMatrix or projMatrix skips draw safely
     const drawsBeforeBad = mock.drawCalls.length;
@@ -1059,5 +1111,86 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
     assert.deepEqual(throwMock.deleted.shaders, throwMock.allocated.shaders);
     assert.deepEqual(throwMock.deleted.programs, throwMock.allocated.programs);
     assert.equal(throwMock.deleted.buffers.size, throwMock.allocated.buffers.size - 1);
+
+    // 5. Spurious webglcontextrestored without prior contextLost must be ignored (zero handle leaks)
+    const spuriousListeners = new Map<string, Set<(ev?: { preventDefault?: () => void }) => void>>();
+    const spuriousCanvas = {
+      addEventListener: (type: string, fn: (ev?: { preventDefault?: () => void }) => void) => {
+        if (!spuriousListeners.has(type)) spuriousListeners.set(type, new Set());
+        spuriousListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev?: { preventDefault?: () => void }) => void) => {
+        spuriousListeners.get(type)?.delete(fn);
+      },
+    };
+    const spuriousMock = createMockWebGL2Context();
+    const spuriousGl = {
+      ...spuriousMock.gl,
+      canvas: spuriousCanvas,
+      isContextLost: () => false,
+    };
+    const spuriousRenderer = createAstroSplatWebGL2Renderer(spuriousGl as unknown as WebGL2RenderingContext);
+    spuriousRenderer.uploadProgressivePrefix(packed, 1.0);
+    for (const fn of spuriousListeners.get('webglcontextrestored') ?? []) fn();
+    spuriousRenderer.dispose();
+    assert.deepEqual(spuriousMock.deleted.shaders, spuriousMock.allocated.shaders);
+    assert.deepEqual(spuriousMock.deleted.programs, spuriousMock.allocated.programs);
+    assert.deepEqual(spuriousMock.deleted.vaos, spuriousMock.allocated.vaos);
+    assert.deepEqual(spuriousMock.deleted.buffers, spuriousMock.allocated.buffers);
+    assert.equal(spuriousMock.allocated.shaders.size, 2);
+    assert.equal(spuriousMock.allocated.programs.size, 1);
+    assert.equal(spuriousMock.allocated.vaos.size, 1);
+    assert.equal(spuriousMock.allocated.buffers.size, 8);
+
+    // 6. Silent context loss observed via isContextLost() marks contextLost and still recovers on restore
+    const silentListeners = new Map<string, Set<(ev?: { preventDefault?: () => void }) => void>>();
+    const silentCanvas = {
+      addEventListener: (type: string, fn: (ev?: { preventDefault?: () => void }) => void) => {
+        if (!silentListeners.has(type)) silentListeners.set(type, new Set());
+        silentListeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (ev?: { preventDefault?: () => void }) => void) => {
+        silentListeners.get(type)?.delete(fn);
+      },
+    };
+    let silentLostFlag = false;
+    const silentMock = createMockWebGL2Context();
+    const silentGl = {
+      ...silentMock.gl,
+      canvas: silentCanvas,
+      isContextLost: () => silentLostFlag,
+    };
+    const silentRenderer = createAstroSplatWebGL2Renderer(silentGl as unknown as WebGL2RenderingContext);
+    silentRenderer.uploadProgressivePrefix(packed, 1.0);
+    const buffersBeforeSilentLoss = silentMock.allocated.buffers.size;
+
+    silentLostFlag = true;
+    const silentLostRender = silentRenderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [640, 480],
+      focal: [320, 240],
+    });
+    assert.equal(silentLostRender.contextLost, true);
+    assert.equal(silentRenderer.isContextLost(), true);
+
+    silentLostFlag = false;
+    for (const fn of silentListeners.get('webglcontextrestored') ?? []) fn();
+    assert.equal(silentRenderer.isContextLost(), false);
+    assert.ok(silentMock.allocated.buffers.size > buffersBeforeSilentLoss);
+    const silentRecoveredRender = silentRenderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [640, 480],
+      focal: [320, 240],
+    });
+    assert.equal(silentRecoveredRender.contextLost, undefined);
+    assert.equal(silentRecoveredRender.splatCount, 2);
+
+    // Second spurious restore after recovery must also be ignored
+    const postRecoverBuffers = silentMock.allocated.buffers.size;
+    for (const fn of silentListeners.get('webglcontextrestored') ?? []) fn();
+    assert.equal(silentMock.allocated.buffers.size, postRecoverBuffers);
+    silentRenderer.dispose();
   });
 });

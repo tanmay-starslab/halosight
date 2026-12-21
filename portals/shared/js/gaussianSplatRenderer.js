@@ -1410,6 +1410,17 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   let sortScratch = null;
   let lastSortState = null;
 
+  function syncContextLossState() {
+    if (isGlContextLost()) {
+      if (!contextLost) {
+        contextLost = true;
+        releaseGpuResources({ callGl: false });
+      }
+      return true;
+    }
+    return contextLost;
+  }
+
   function releaseGpuResources({ callGl }) {
     if (callGl) {
       safeGlCall(() => gl.bindVertexArray(null));
@@ -1538,23 +1549,25 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     phases,
     count,
   ) {
-    if (contextLost || isGlContextLost() || !allVbos.length) return false;
+    if (syncContextLossState() || !allVbos.length) return false;
     const useSubData = count === gpuAllocatedCount && typeof gl.bufferSubData === "function";
-    const uploadOne = (vbo, data) => {
+    const uploadOne = (vbo, data, components) => {
+      const expectedLen = count * components;
+      const view = data.length > expectedLen ? data.subarray(0, expectedLen) : data;
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
       if (useSubData) {
-        gl.bufferSubData(gl.ARRAY_BUFFER, 0, data);
+        gl.bufferSubData(gl.ARRAY_BUFFER, 0, view);
       } else {
-        gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
+        gl.bufferData(gl.ARRAY_BUFFER, view, gl.DYNAMIC_DRAW);
       }
     };
-    uploadOne(posVbo, positions);
-    uploadOne(scaleVbo, scales);
-    uploadOne(quatVbo, quaternions);
-    uploadOne(colorVbo, colors);
-    uploadOne(weightVbo, weights);
-    uploadOne(opacityVbo, opacityKappas);
-    uploadOne(phaseVbo, phases);
+    uploadOne(posVbo, positions, 3);
+    uploadOne(scaleVbo, scales, 3);
+    uploadOne(quatVbo, quaternions, 4);
+    uploadOne(colorVbo, colors, 4);
+    uploadOne(weightVbo, weights, 1);
+    uploadOne(opacityVbo, opacityKappas, 1);
+    uploadOne(phaseVbo, phases, 1);
     gl.bindBuffer(gl.ARRAY_BUFFER, null);
     if (!useSubData) {
       gpuAllocatedCount = count;
@@ -1577,7 +1590,7 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
   }
 
   function onContextRestored() {
-    if (disposed || isGlContextLost()) return;
+    if (disposed || !contextLost || isGlContextLost()) return;
     try {
       initGpuResources();
       contextLost = false;
@@ -1611,7 +1624,9 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     ensureNotDisposed();
     const posLen = Math.floor((splatData?.positions?.length || 0) / 3);
     const rawCount = splatData?.count != null ? Number(splatData.count) : posLen;
-    const requestedCount = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
+    const requestedCount = Number.isFinite(rawCount)
+      ? Math.max(0, Math.floor(rawCount))
+      : (rawCount === Infinity ? posLen : 0);
     const availableCount = Math.min(
       requestedCount,
       posLen,
@@ -1630,7 +1645,7 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
       sortedScratch = null;
       sortScratch = null;
       gpuAllocatedCount = 0;
-      const lost = contextLost || isGlContextLost();
+      const lost = syncContextLossState();
       return lost
         ? { count: 0, preserveViewState: true, contextLost: true }
         : { count: 0, preserveViewState: true };
@@ -1797,7 +1812,7 @@ export function createAstroSplatWebGL2Renderer(gl, options = {}) {
     const activeMode = frame?.mode || mode;
     const isBeerLambert = activeMode === ASTRO_SPLAT_MODE_BEER_LAMBERT;
 
-    if (contextLost || isGlContextLost() || !program || !vao) {
+    if (syncContextLossState() || !program || !vao) {
       return { mode: activeMode, splatCount: 0, sorted: false, sortCached: false, contextLost: true };
     }
 
