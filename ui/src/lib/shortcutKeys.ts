@@ -17,19 +17,56 @@ interface PlatformNavigator {
   userAgentData?: { platform?: string };
 }
 
+function readStringProp(obj: object, prop: string): string {
+  try {
+    const value = (obj as Record<string, unknown>)[prop];
+    return typeof value === 'string' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+function readModifierFlag(obj: object, prop: string): boolean | null {
+  try {
+    const value = (obj as Record<string, unknown>)[prop];
+    if (value === undefined) return false;
+    return typeof value === 'boolean' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 /** macOS and iOS use Cmd as the command key; Ctrl stays with Cocoa text editing (Ctrl+K, Ctrl+O). */
 export function isMacPlatform(nav: PlatformNavigator | undefined = globalThis.navigator): boolean {
-  const platform = nav?.userAgentData?.platform || nav?.platform || '';
+  if (!nav || typeof nav !== 'object') return false;
+  let uadPlatform = '';
+  let navPlatform = '';
+  try {
+    const uad = nav.userAgentData;
+    if (uad && typeof uad === 'object' && typeof uad.platform === 'string') {
+      uadPlatform = uad.platform;
+    }
+  } catch {
+    // Ignore throwing userAgentData/platform getters
+  }
+  try {
+    if (typeof nav.platform === 'string') {
+      navPlatform = nav.platform;
+    }
+  } catch {
+    // Ignore throwing platform getter
+  }
+  const platform = uadPlatform.trim() !== '' ? uadPlatform : navPlatform;
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
 
 const NON_LATIN_LETTER = /^(?!\p{Script=Latin})\p{L}$/u;
-const CODE_CHARS: Record<string, string> = {
-  BracketLeft: '[',
-  BracketRight: ']',
-  Backslash: '\\',
-  Comma: ',',
-};
+const CODE_CHARS = new Map<string, string>([
+  ['BracketLeft', '['],
+  ['BracketRight', ']'],
+  ['Backslash', '\\'],
+  ['Comma', ','],
+]);
 
 /**
  * Lower-case key used for matching. Falls back to the physical `e.code` only when the layout
@@ -38,14 +75,15 @@ const CODE_CHARS: Record<string, string> = {
  * on BracketLeft) is not mistaken for `[`.
  */
 export function shortcutKey(e: Pick<ShortcutKeyLike, 'key' | 'code'>): string {
-  const key = typeof e.key === 'string' ? e.key : '';
-  const code = typeof e.code === 'string' ? e.code : '';
+  if (!e || typeof e !== 'object') return '';
+  const key = readStringProp(e, 'key');
+  const code = readStringProp(e, 'code');
   if (!NON_LATIN_LETTER.test(key)) return key.toLowerCase();
   const letter = /^Key([A-Z])$/.exec(code);
   if (letter) return letter[1].toLowerCase();
   const digit = /^Digit([0-9])$/.exec(code);
   if (digit) return digit[1];
-  return CODE_CHARS[code] ?? key.toLowerCase();
+  return CODE_CHARS.get(code) ?? key.toLowerCase();
 }
 
 /**
@@ -54,9 +92,14 @@ export function shortcutKey(e: Pick<ShortcutKeyLike, 'key' | 'code'>): string {
  * without Alt, means a command chord instead.
  */
 export function isTypedCharChord(e: ShortcutKeyLike, mac: boolean): boolean {
-  if (e.metaKey) return false;
-  if (!e.ctrlKey) return true;
-  return !mac && e.altKey;
+  if (!e || typeof e !== 'object') return false;
+  const meta = readModifierFlag(e, 'metaKey');
+  const ctrl = readModifierFlag(e, 'ctrlKey');
+  const alt = readModifierFlag(e, 'altKey');
+  if (meta === null || ctrl === null || alt === null) return false;
+  if (meta) return false;
+  if (!ctrl) return true;
+  return mac !== true && alt;
 }
 
 export type PrimaryShortcutAction =
@@ -89,13 +132,13 @@ const PTY_SHELL_SELECTOR = '.xterm, .tw-pty';
 
 function matchesSelectorTarget(target: EventTarget | null, selector: string): boolean {
   if (!target || typeof target !== 'object') return false;
-  const el = target as { closest?: (sel: string) => unknown };
-  if (typeof el.closest === 'function') {
-    try {
+  try {
+    const el = target as { closest?: (sel: string) => unknown };
+    if (typeof el.closest === 'function') {
       return Boolean(el.closest(selector));
-    } catch {
-      return false;
     }
+  } catch {
+    return false;
   }
   return false;
 }
@@ -121,31 +164,54 @@ export function primaryShortcutAction(
   e: ShortcutKeyLike,
   ctx: PrimaryShortcutContext,
 ): PrimaryShortcutAction | null {
-  if (ctx.terminal) {
+  if (!e || typeof e !== 'object' || !ctx || typeof ctx !== 'object') {
     return null;
   }
-  if (e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey && (e.key === '`' || e.code === 'Backquote')) {
+  const terminal = readModifierFlag(ctx, 'terminal');
+  if (terminal === null || terminal) {
+    return null;
+  }
+  const mac = readModifierFlag(ctx, 'mac');
+  const editable = readModifierFlag(ctx, 'editable');
+  const cgm = readModifierFlag(ctx, 'cgm');
+  const meta = readModifierFlag(e, 'metaKey');
+  const ctrl = readModifierFlag(e, 'ctrlKey');
+  const alt = readModifierFlag(e, 'altKey');
+  const shift = readModifierFlag(e, 'shiftKey');
+  if (
+    mac === null ||
+    editable === null ||
+    cgm === null ||
+    meta === null ||
+    ctrl === null ||
+    alt === null ||
+    shift === null
+  ) {
+    return null;
+  }
+  const rawKey = readStringProp(e, 'key');
+  const rawCode = readStringProp(e, 'code');
+  if (ctrl && !meta && !shift && !alt && (rawKey === '`' || rawCode === 'Backquote')) {
     return 'terminal';
   }
-  const primary = ctx.mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-  if (!primary || e.altKey) return null;
-  const shift = e.shiftKey;
+  const primary = mac ? meta && !ctrl : ctrl && !meta;
+  if (!primary || alt) return null;
   switch (shortcutKey(e)) {
     case ',':
       return shift ? null : 'settings';
     case 'z':
-      return ctx.cgm && !ctx.editable ? (shift ? 'redo' : 'undo') : null;
+      return cgm && !editable ? (shift ? 'redo' : 'undo') : null;
     case 'y':
-      return !shift && ctx.cgm && !ctx.editable ? 'redo' : null;
+      return !shift && cgm && !editable ? 'redo' : null;
     case 'k':
       return shift ? null : 'palette';
     case 'l':
       return shift ? 'labs' : null;
     case 'j':
       if (shift) return 'notebook';
-      return ctx.cgm ? 'sightlineFinder' : null;
+      return cgm ? 'sightlineFinder' : null;
     case 'b':
-      return shift || ctx.editable ? null : 'rail';
+      return shift || editable ? null : 'rail';
     case 'e':
       return shift ? 'exportFigure' : null;
     case 's':
@@ -157,7 +223,7 @@ export function primaryShortcutAction(
   }
 }
 
-const MOD_CHORD = /Mod\+(Shift\+)?(\S)|([⇧⌘]*⌘[⇧⌘]*)(\S)/g;
+const MOD_CHORD = /((?:Mod\+)(?:(?:Mod|Shift)\+)*)(?!Mod\+|Shift\+)(\S)|([⇧]*⌘[⇧⌘]*)(?![⇧⌘])(\S)/g;
 
 /**
  * Render a shortcut label for this platform. `Mod+K` / `Mod+Shift+Z` (and legacy `⌘K`, `⌘⇧Z`,
@@ -165,9 +231,20 @@ const MOD_CHORD = /Mod\+(Shift\+)?(\S)|([⇧⌘]*⌘[⇧⌘]*)(\S)/g;
  * matching the Cmd-only (macOS) and Ctrl-only (other) rule in `primaryShortcutAction`.
  */
 export function formatShortcutLabel(label: string, mac: boolean = isMacPlatform()): string {
-  return label.replace(MOD_CHORD, (_m, modShift: string | undefined, modKey: string | undefined, glyphs: string | undefined, glyphKey: string | undefined) => {
-    const shift = Boolean(modShift) || Boolean(glyphs?.includes('⇧'));
-    const key = modKey ?? glyphKey ?? '';
-    return mac ? `⌘${shift ? '⇧' : ''}${key}` : `Ctrl+${shift ? 'Shift+' : ''}${key}`;
-  });
+  if (typeof label !== 'string') return '';
+  const isMac = mac === true;
+  return label.replace(
+    MOD_CHORD,
+    (
+      _m,
+      modPrefix: string | undefined,
+      modKey: string | undefined,
+      glyphs: string | undefined,
+      glyphKey: string | undefined,
+    ) => {
+      const shift = Boolean(modPrefix?.includes('Shift+')) || Boolean(glyphs?.includes('⇧'));
+      const key = modKey ?? glyphKey ?? '';
+      return isMac ? `⌘${shift ? '⇧' : ''}${key}` : `Ctrl+${shift ? 'Shift+' : ''}${key}`;
+    },
+  );
 }

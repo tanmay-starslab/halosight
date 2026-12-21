@@ -36,7 +36,9 @@ var init_unified_tooltip = __esm({
 
 // src/lib/standaloneTooltipSettings.ts
 var STORAGE_KEY = "cgs_studio_settings_v1";
-var DEFAULTS = {
+var MAX_TOOLTIP_DELAY_MS = 1e4;
+var MAX_STORAGE_BYTES = 1048576;
+var DEFAULTS = Object.freeze({
   tooltipsEnabled: true,
   tooltipDelayMs: 350,
   tooltipShowShortcuts: true,
@@ -44,117 +46,170 @@ var DEFAULTS = {
   tooltipShowDetails: false,
   reducedMotion: false,
   mathTypography: "latex"
-};
+});
+function readOwnProp(obj, key) {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : void 0;
+  } catch {
+    return void 0;
+  }
+}
+function parseSettingsJson(raw) {
+  if (typeof raw !== "string" || raw.length === 0 || raw.length > MAX_STORAGE_BYTES) {
+    return null;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
 function readInitialSettings() {
   const next = { ...DEFAULTS };
-  if (typeof localStorage !== "undefined") {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        applyPatchObject(next, JSON.parse(raw));
+  try {
+    const storage = typeof localStorage !== "undefined" ? localStorage : null;
+    if (storage && typeof storage.getItem === "function") {
+      const parsed = parseSettingsJson(storage.getItem(STORAGE_KEY));
+      if (parsed !== null) {
+        applyPatchObject(next, parsed);
       }
-    } catch {
     }
+  } catch {
   }
-  if (typeof location !== "undefined" && typeof location.search === "string") {
-    try {
-      const param = new URLSearchParams(location.search).get("tooltips");
+  try {
+    const search = typeof location !== "undefined" ? location?.search : void 0;
+    if (typeof search === "string") {
+      const param = new URLSearchParams(search).get("tooltips");
       if (param === "0" || param === "false") {
         next.tooltipsEnabled = false;
       } else if (param === "1" || param === "true") {
         next.tooltipsEnabled = true;
       }
-    } catch {
     }
+  } catch {
   }
   return next;
 }
 function applyPatchObject(target, patch) {
   const changed = /* @__PURE__ */ new Set();
-  if (!patch || typeof patch !== "object") return changed;
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) return changed;
   const p = patch;
-  if (typeof p.tooltipsEnabled === "boolean" && p.tooltipsEnabled !== target.tooltipsEnabled) {
-    target.tooltipsEnabled = p.tooltipsEnabled;
+  const tooltipsEnabled = readOwnProp(p, "tooltipsEnabled");
+  if (typeof tooltipsEnabled === "boolean" && tooltipsEnabled !== target.tooltipsEnabled) {
+    target.tooltipsEnabled = tooltipsEnabled;
     changed.add("tooltipsEnabled");
   }
-  if (typeof p.tooltipDelayMs === "number" && Number.isFinite(p.tooltipDelayMs) && p.tooltipDelayMs >= 0 && p.tooltipDelayMs !== target.tooltipDelayMs) {
-    target.tooltipDelayMs = p.tooltipDelayMs;
+  const tooltipDelayMs = readOwnProp(p, "tooltipDelayMs");
+  if (typeof tooltipDelayMs === "number" && Number.isFinite(tooltipDelayMs) && tooltipDelayMs >= 0 && tooltipDelayMs <= MAX_TOOLTIP_DELAY_MS && tooltipDelayMs !== target.tooltipDelayMs) {
+    target.tooltipDelayMs = tooltipDelayMs;
     changed.add("tooltipDelayMs");
   }
-  if (typeof p.tooltipShowShortcuts === "boolean" && p.tooltipShowShortcuts !== target.tooltipShowShortcuts) {
-    target.tooltipShowShortcuts = p.tooltipShowShortcuts;
+  const tooltipShowShortcuts = readOwnProp(p, "tooltipShowShortcuts");
+  if (typeof tooltipShowShortcuts === "boolean" && tooltipShowShortcuts !== target.tooltipShowShortcuts) {
+    target.tooltipShowShortcuts = tooltipShowShortcuts;
     changed.add("tooltipShowShortcuts");
   }
-  if (typeof p.tooltipShowPhysics === "boolean" && p.tooltipShowPhysics !== target.tooltipShowPhysics) {
-    target.tooltipShowPhysics = p.tooltipShowPhysics;
+  const tooltipShowPhysics = readOwnProp(p, "tooltipShowPhysics");
+  if (typeof tooltipShowPhysics === "boolean" && tooltipShowPhysics !== target.tooltipShowPhysics) {
+    target.tooltipShowPhysics = tooltipShowPhysics;
     changed.add("tooltipShowPhysics");
   }
-  if (typeof p.tooltipShowDetails === "boolean" && p.tooltipShowDetails !== target.tooltipShowDetails) {
-    target.tooltipShowDetails = p.tooltipShowDetails;
+  const tooltipShowDetails = readOwnProp(p, "tooltipShowDetails");
+  if (typeof tooltipShowDetails === "boolean" && tooltipShowDetails !== target.tooltipShowDetails) {
+    target.tooltipShowDetails = tooltipShowDetails;
     changed.add("tooltipShowDetails");
   }
-  if (typeof p.reducedMotion === "boolean" && p.reducedMotion !== target.reducedMotion) {
-    target.reducedMotion = p.reducedMotion;
+  const reducedMotion = readOwnProp(p, "reducedMotion");
+  if (typeof reducedMotion === "boolean" && reducedMotion !== target.reducedMotion) {
+    target.reducedMotion = reducedMotion;
     changed.add("reducedMotion");
   }
-  if ((p.mathTypography === "plain" || p.mathTypography === "latex") && p.mathTypography !== target.mathTypography) {
-    target.mathTypography = p.mathTypography;
+  const mathTypography = readOwnProp(p, "mathTypography");
+  if ((mathTypography === "plain" || mathTypography === "latex") && mathTypography !== target.mathTypography) {
+    target.mathTypography = mathTypography;
     changed.add("mathTypography");
   }
   return changed;
 }
 function syncDomSettingsAttributes(settings) {
-  if (typeof document === "undefined") return;
-  const apply = (el) => {
-    if (!el || !el.dataset) return;
-    el.dataset.tooltipsEnabled = String(settings.tooltipsEnabled);
-    el.dataset.reducedMotion = String(settings.reducedMotion);
-    el.dataset.mathMode = settings.mathTypography;
-  };
-  apply(document.documentElement);
-  apply(document.body);
+  try {
+    if (typeof document === "undefined") return;
+    const apply = (el) => {
+      if (!el || !el.dataset) return;
+      el.dataset.tooltipsEnabled = String(settings.tooltipsEnabled);
+      el.dataset.reducedMotion = String(settings.reducedMotion);
+      el.dataset.mathMode = settings.mathTypography;
+    };
+    apply(document.documentElement);
+    apply(document.body);
+  } catch {
+  }
 }
 function isAllowedSyncOrigin(origin) {
-  if (typeof window === "undefined" || !window.location) return false;
-  const expected = window.location.origin;
-  const host = window.location.hostname;
-  const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-  const isTauriParent = isLoopback && (origin === "tauri://localhost" || origin === "http://tauri.localhost" || origin === "https://tauri.localhost");
-  return expected === "null" ? origin === "null" : origin === expected || isTauriParent;
+  if (typeof origin !== "string") return false;
+  try {
+    if (typeof window === "undefined" || !window.location) return false;
+    const expected = window.location.origin;
+    const host = window.location.hostname;
+    const isLoopback = host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    const isTauriParent = isLoopback && (origin === "tauri://localhost" || origin === "http://tauri.localhost" || origin === "https://tauri.localhost");
+    return expected === "null" ? origin === "null" : origin === expected || isTauriParent;
+  } catch {
+    return false;
+  }
 }
 var StandaloneTooltipSettingsStore = class {
   current = readInitialSettings();
   listeners = /* @__PURE__ */ new Set();
   bridgeAttached = false;
   ensureBridge() {
-    if (this.bridgeAttached || typeof window === "undefined") return;
+    if (this.bridgeAttached) return;
+    let win;
+    try {
+      win = typeof window !== "undefined" ? window : void 0;
+    } catch {
+      return;
+    }
+    if (!win) return;
     this.bridgeAttached = true;
     syncDomSettingsAttributes(this.current);
-    if (typeof document !== "undefined" && !document.body && typeof document.addEventListener === "function") {
-      document.addEventListener(
-        "DOMContentLoaded",
-        () => syncDomSettingsAttributes(this.current),
-        { once: true }
-      );
+    try {
+      if (typeof document !== "undefined" && !document.body && typeof document.addEventListener === "function") {
+        document.addEventListener(
+          "DOMContentLoaded",
+          () => syncDomSettingsAttributes(this.current),
+          { once: true }
+        );
+      }
+    } catch {
     }
-    if (typeof window.addEventListener === "function") {
-      window.addEventListener("message", (ev) => {
-        const msgEv = ev;
-        if (msgEv.source && msgEv.source !== window.parent && msgEv.source !== window) return;
-        if (!isAllowedSyncOrigin(msgEv.origin)) return;
-        const msg = msgEv.data;
-        if (msg && typeof msg === "object" && msg.type === "cgs-settings-sync") {
-          this.update(msg);
-        }
-      });
-      window.addEventListener("storage", (ev) => {
-        const storageEv = ev;
-        if (storageEv.key !== STORAGE_KEY || !storageEv.newValue) return;
-        try {
-          this.update(JSON.parse(storageEv.newValue));
-        } catch {
-        }
-      });
+    try {
+      if (typeof win.addEventListener === "function") {
+        win.addEventListener("message", (ev) => {
+          try {
+            const msgEv = ev;
+            if (msgEv.source && msgEv.source !== win.parent && msgEv.source !== win) return;
+            if (!isAllowedSyncOrigin(msgEv.origin)) return;
+            const msg = msgEv.data;
+            if (msg && typeof msg === "object" && !Array.isArray(msg) && readOwnProp(msg, "type") === "cgs-settings-sync") {
+              this.update(msg);
+            }
+          } catch {
+          }
+        });
+        win.addEventListener("storage", (ev) => {
+          try {
+            const storageEv = ev;
+            if (storageEv.key !== STORAGE_KEY) return;
+            const parsed = parseSettingsJson(storageEv.newValue);
+            if (parsed !== null) {
+              this.update(parsed);
+            }
+          } catch {
+          }
+        });
+      }
+    } catch {
     }
   }
   get() {
@@ -809,16 +864,37 @@ var CANVAS_MATH_PREPROCESS = [
 
 // src/lib/shortcutKeys.ts
 function isMacPlatform(nav = globalThis.navigator) {
-  const platform = nav?.userAgentData?.platform || nav?.platform || "";
+  if (!nav || typeof nav !== "object") return false;
+  let uadPlatform = "";
+  let navPlatform = "";
+  try {
+    const uad = nav.userAgentData;
+    if (uad && typeof uad === "object" && typeof uad.platform === "string") {
+      uadPlatform = uad.platform;
+    }
+  } catch {
+  }
+  try {
+    if (typeof nav.platform === "string") {
+      navPlatform = nav.platform;
+    }
+  } catch {
+  }
+  const platform = uadPlatform.trim() !== "" ? uadPlatform : navPlatform;
   return /mac|iphone|ipad|ipod/i.test(platform);
 }
-var MOD_CHORD = /Mod\+(Shift\+)?(\S)|([⇧⌘]*⌘[⇧⌘]*)(\S)/g;
+var MOD_CHORD = /((?:Mod\+)(?:(?:Mod|Shift)\+)*)(?!Mod\+|Shift\+)(\S)|([⇧]*⌘[⇧⌘]*)(?![⇧⌘])(\S)/g;
 function formatShortcutLabel(label, mac = isMacPlatform()) {
-  return label.replace(MOD_CHORD, (_m, modShift, modKey, glyphs, glyphKey) => {
-    const shift = Boolean(modShift) || Boolean(glyphs?.includes("\u21E7"));
-    const key = modKey ?? glyphKey ?? "";
-    return mac ? `\u2318${shift ? "\u21E7" : ""}${key}` : `Ctrl+${shift ? "Shift+" : ""}${key}`;
-  });
+  if (typeof label !== "string") return "";
+  const isMac = mac === true;
+  return label.replace(
+    MOD_CHORD,
+    (_m, modPrefix, modKey, glyphs, glyphKey) => {
+      const shift = Boolean(modPrefix?.includes("Shift+")) || Boolean(glyphs?.includes("\u21E7"));
+      const key = modKey ?? glyphKey ?? "";
+      return isMac ? `\u2318${shift ? "\u21E7" : ""}${key}` : `Ctrl+${shift ? "Shift+" : ""}${key}`;
+    }
+  );
 }
 
 // src/lib/unifiedTooltip.ts

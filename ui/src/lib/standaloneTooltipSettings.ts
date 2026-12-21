@@ -15,8 +15,10 @@ type Listener = (
 ) => void;
 
 const STORAGE_KEY = 'cgs_studio_settings_v1';
+const MAX_TOOLTIP_DELAY_MS = 10_000;
+const MAX_STORAGE_BYTES = 1_048_576;
 
-const DEFAULTS: StandaloneTooltipSettings = {
+const DEFAULTS: Readonly<StandaloneTooltipSettings> = Object.freeze({
   tooltipsEnabled: true,
   tooltipDelayMs: 350,
   tooltipShowShortcuts: true,
@@ -24,31 +26,52 @@ const DEFAULTS: StandaloneTooltipSettings = {
   tooltipShowDetails: false,
   reducedMotion: false,
   mathTypography: 'latex',
-};
+});
+
+function readOwnProp(obj: Record<string, unknown>, key: string): unknown {
+  try {
+    return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function parseSettingsJson(raw: unknown): unknown {
+  if (typeof raw !== 'string' || raw.length === 0 || raw.length > MAX_STORAGE_BYTES) {
+    return null;
+  }
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
 
 function readInitialSettings(): StandaloneTooltipSettings {
   const next: StandaloneTooltipSettings = { ...DEFAULTS };
-  if (typeof localStorage !== 'undefined') {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        applyPatchObject(next, JSON.parse(raw) as Record<string, unknown>);
+  try {
+    const storage = typeof localStorage !== 'undefined' ? localStorage : null;
+    if (storage && typeof storage.getItem === 'function') {
+      const parsed = parseSettingsJson(storage.getItem(STORAGE_KEY));
+      if (parsed !== null) {
+        applyPatchObject(next, parsed);
       }
-    } catch {
-      // Ignore unavailable or malformed localStorage
     }
+  } catch {
+    // Ignore unavailable, throwing, or malformed localStorage
   }
-  if (typeof location !== 'undefined' && typeof location.search === 'string') {
-    try {
-      const param = new URLSearchParams(location.search).get('tooltips');
+  try {
+    const search = typeof location !== 'undefined' ? location?.search : undefined;
+    if (typeof search === 'string') {
+      const param = new URLSearchParams(search).get('tooltips');
       if (param === '0' || param === 'false') {
         next.tooltipsEnabled = false;
       } else if (param === '1' || param === 'true') {
         next.tooltipsEnabled = true;
       }
-    } catch {
-      // Ignore malformed search string
     }
+  } catch {
+    // Ignore unavailable or malformed location/search string
   }
   return next;
 }
@@ -58,81 +81,98 @@ function applyPatchObject(
   patch: unknown,
 ): Set<TooltipSettingKey> {
   const changed = new Set<TooltipSettingKey>();
-  if (!patch || typeof patch !== 'object') return changed;
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return changed;
   const p = patch as Record<string, unknown>;
 
-  if (typeof p.tooltipsEnabled === 'boolean' && p.tooltipsEnabled !== target.tooltipsEnabled) {
-    target.tooltipsEnabled = p.tooltipsEnabled;
+  const tooltipsEnabled = readOwnProp(p, 'tooltipsEnabled');
+  if (typeof tooltipsEnabled === 'boolean' && tooltipsEnabled !== target.tooltipsEnabled) {
+    target.tooltipsEnabled = tooltipsEnabled;
     changed.add('tooltipsEnabled');
   }
+  const tooltipDelayMs = readOwnProp(p, 'tooltipDelayMs');
   if (
-    typeof p.tooltipDelayMs === 'number' &&
-    Number.isFinite(p.tooltipDelayMs) &&
-    p.tooltipDelayMs >= 0 &&
-    p.tooltipDelayMs !== target.tooltipDelayMs
+    typeof tooltipDelayMs === 'number' &&
+    Number.isFinite(tooltipDelayMs) &&
+    tooltipDelayMs >= 0 &&
+    tooltipDelayMs <= MAX_TOOLTIP_DELAY_MS &&
+    tooltipDelayMs !== target.tooltipDelayMs
   ) {
-    target.tooltipDelayMs = p.tooltipDelayMs;
+    target.tooltipDelayMs = tooltipDelayMs;
     changed.add('tooltipDelayMs');
   }
+  const tooltipShowShortcuts = readOwnProp(p, 'tooltipShowShortcuts');
   if (
-    typeof p.tooltipShowShortcuts === 'boolean' &&
-    p.tooltipShowShortcuts !== target.tooltipShowShortcuts
+    typeof tooltipShowShortcuts === 'boolean' &&
+    tooltipShowShortcuts !== target.tooltipShowShortcuts
   ) {
-    target.tooltipShowShortcuts = p.tooltipShowShortcuts;
+    target.tooltipShowShortcuts = tooltipShowShortcuts;
     changed.add('tooltipShowShortcuts');
   }
+  const tooltipShowPhysics = readOwnProp(p, 'tooltipShowPhysics');
   if (
-    typeof p.tooltipShowPhysics === 'boolean' &&
-    p.tooltipShowPhysics !== target.tooltipShowPhysics
+    typeof tooltipShowPhysics === 'boolean' &&
+    tooltipShowPhysics !== target.tooltipShowPhysics
   ) {
-    target.tooltipShowPhysics = p.tooltipShowPhysics;
+    target.tooltipShowPhysics = tooltipShowPhysics;
     changed.add('tooltipShowPhysics');
   }
+  const tooltipShowDetails = readOwnProp(p, 'tooltipShowDetails');
   if (
-    typeof p.tooltipShowDetails === 'boolean' &&
-    p.tooltipShowDetails !== target.tooltipShowDetails
+    typeof tooltipShowDetails === 'boolean' &&
+    tooltipShowDetails !== target.tooltipShowDetails
   ) {
-    target.tooltipShowDetails = p.tooltipShowDetails;
+    target.tooltipShowDetails = tooltipShowDetails;
     changed.add('tooltipShowDetails');
   }
-  if (typeof p.reducedMotion === 'boolean' && p.reducedMotion !== target.reducedMotion) {
-    target.reducedMotion = p.reducedMotion;
+  const reducedMotion = readOwnProp(p, 'reducedMotion');
+  if (typeof reducedMotion === 'boolean' && reducedMotion !== target.reducedMotion) {
+    target.reducedMotion = reducedMotion;
     changed.add('reducedMotion');
   }
+  const mathTypography = readOwnProp(p, 'mathTypography');
   if (
-    (p.mathTypography === 'plain' || p.mathTypography === 'latex') &&
-    p.mathTypography !== target.mathTypography
+    (mathTypography === 'plain' || mathTypography === 'latex') &&
+    mathTypography !== target.mathTypography
   ) {
-    target.mathTypography = p.mathTypography;
+    target.mathTypography = mathTypography;
     changed.add('mathTypography');
   }
   return changed;
 }
 
 function syncDomSettingsAttributes(settings: StandaloneTooltipSettings): void {
-  if (typeof document === 'undefined') return;
-  const apply = (el: HTMLElement | null) => {
-    if (!el || !el.dataset) return;
-    el.dataset.tooltipsEnabled = String(settings.tooltipsEnabled);
-    el.dataset.reducedMotion = String(settings.reducedMotion);
-    el.dataset.mathMode = settings.mathTypography;
-  };
-  apply(document.documentElement);
-  apply(document.body);
+  try {
+    if (typeof document === 'undefined') return;
+    const apply = (el: HTMLElement | null) => {
+      if (!el || !el.dataset) return;
+      el.dataset.tooltipsEnabled = String(settings.tooltipsEnabled);
+      el.dataset.reducedMotion = String(settings.reducedMotion);
+      el.dataset.mathMode = settings.mathTypography;
+    };
+    apply(document.documentElement);
+    apply(document.body);
+  } catch {
+    // Ignore unavailable or throwing document/dataset access
+  }
 }
 
 function isAllowedSyncOrigin(origin: string): boolean {
-  if (typeof window === 'undefined' || !window.location) return false;
-  const expected = window.location.origin;
-  const host = window.location.hostname;
-  const isLoopback =
-    host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
-  const isTauriParent =
-    isLoopback &&
-    (origin === 'tauri://localhost' ||
-      origin === 'http://tauri.localhost' ||
-      origin === 'https://tauri.localhost');
-  return expected === 'null' ? origin === 'null' : origin === expected || isTauriParent;
+  if (typeof origin !== 'string') return false;
+  try {
+    if (typeof window === 'undefined' || !window.location) return false;
+    const expected = window.location.origin;
+    const host = window.location.hostname;
+    const isLoopback =
+      host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]';
+    const isTauriParent =
+      isLoopback &&
+      (origin === 'tauri://localhost' ||
+        origin === 'http://tauri.localhost' ||
+        origin === 'https://tauri.localhost');
+    return expected === 'null' ? origin === 'null' : origin === expected || isTauriParent;
+  } catch {
+    return false;
+  }
 }
 
 class StandaloneTooltipSettingsStore {
@@ -141,37 +181,68 @@ class StandaloneTooltipSettingsStore {
   private bridgeAttached = false;
 
   private ensureBridge(): void {
-    if (this.bridgeAttached || typeof window === 'undefined') return;
+    if (this.bridgeAttached) return;
+    let win: Window | undefined;
+    try {
+      win = typeof window !== 'undefined' ? window : undefined;
+    } catch {
+      return;
+    }
+    if (!win) return;
     this.bridgeAttached = true;
     syncDomSettingsAttributes(this.current);
-    if (typeof document !== 'undefined' && !document.body && typeof document.addEventListener === 'function') {
-      document.addEventListener(
-        'DOMContentLoaded',
-        () => syncDomSettingsAttributes(this.current),
-        { once: true },
-      );
+    try {
+      if (
+        typeof document !== 'undefined' &&
+        !document.body &&
+        typeof document.addEventListener === 'function'
+      ) {
+        document.addEventListener(
+          'DOMContentLoaded',
+          () => syncDomSettingsAttributes(this.current),
+          { once: true },
+        );
+      }
+    } catch {
+      // Ignore unavailable document listener API
     }
 
-    if (typeof window.addEventListener === 'function') {
-      window.addEventListener('message', (ev: Event) => {
-        const msgEv = ev as MessageEvent;
-        if (msgEv.source && msgEv.source !== window.parent && msgEv.source !== window) return;
-        if (!isAllowedSyncOrigin(msgEv.origin)) return;
-        const msg = msgEv.data;
-        if (msg && typeof msg === 'object' && (msg as { type?: unknown }).type === 'cgs-settings-sync') {
-          this.update(msg);
-        }
-      });
+    try {
+      if (typeof win.addEventListener === 'function') {
+        win.addEventListener('message', (ev: Event) => {
+          try {
+            const msgEv = ev as MessageEvent;
+            if (msgEv.source && msgEv.source !== win.parent && msgEv.source !== win) return;
+            if (!isAllowedSyncOrigin(msgEv.origin)) return;
+            const msg = msgEv.data;
+            if (
+              msg &&
+              typeof msg === 'object' &&
+              !Array.isArray(msg) &&
+              readOwnProp(msg as Record<string, unknown>, 'type') === 'cgs-settings-sync'
+            ) {
+              this.update(msg);
+            }
+          } catch {
+            // Ignore malformed or cross-origin message event
+          }
+        });
 
-      window.addEventListener('storage', (ev: Event) => {
-        const storageEv = ev as StorageEvent;
-        if (storageEv.key !== STORAGE_KEY || !storageEv.newValue) return;
-        try {
-          this.update(JSON.parse(storageEv.newValue));
-        } catch {
-          // Ignore malformed storage payload
-        }
-      });
+        win.addEventListener('storage', (ev: Event) => {
+          try {
+            const storageEv = ev as StorageEvent;
+            if (storageEv.key !== STORAGE_KEY) return;
+            const parsed = parseSettingsJson(storageEv.newValue);
+            if (parsed !== null) {
+              this.update(parsed);
+            }
+          } catch {
+            // Ignore malformed storage payload
+          }
+        });
+      }
+    } catch {
+      // Ignore unavailable window listener API
     }
   }
 
