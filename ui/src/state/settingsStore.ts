@@ -395,7 +395,9 @@ export const INSTRUMENT_PRESET_SPECS: Readonly<Record<InstrumentPreset, Instrume
 };
 
 export function getInstrumentPresetSpec(preset: InstrumentPreset): InstrumentPresetSpec {
-  return INSTRUMENT_PRESET_SPECS[preset] ?? INSTRUMENT_PRESET_SPECS.COS_G130M;
+  return hasOwn(INSTRUMENT_PRESET_SPECS, preset)
+    ? INSTRUMENT_PRESET_SPECS[preset]
+    : INSTRUMENT_PRESET_SPECS.COS_G130M;
 }
 
 export interface CosmologyPresetSpec {
@@ -439,7 +441,9 @@ export const COSMOLOGY_PRESET_SPECS: Readonly<Record<CosmologyPreset, CosmologyP
 };
 
 export function getCosmologyPresetSpec(preset: CosmologyPreset): CosmologyPresetSpec {
-  return COSMOLOGY_PRESET_SPECS[preset] ?? COSMOLOGY_PRESET_SPECS.planck18;
+  return hasOwn(COSMOLOGY_PRESET_SPECS, preset)
+    ? COSMOLOGY_PRESET_SPECS[preset]
+    : COSMOLOGY_PRESET_SPECS.planck18;
 }
 
 const C_LIGHT_KMS = 299792.458;
@@ -836,12 +840,14 @@ export function getAiModelCapabilities(
   provider: string,
   modelId: string,
 ): AiModelCapabilities {
-  const normProvider = provider.trim().toLowerCase();
-  const normModel = modelId.trim().toLowerCase();
+  const normProvider = typeof provider === 'string' ? provider.trim().toLowerCase() : '';
+  const normModel = typeof modelId === 'string' ? modelId.trim().toLowerCase() : '';
   const defaultTokenParam: AiTokenParam =
     normProvider === 'gemini' ? 'maxOutputTokens' : 'max_tokens';
 
-  const exact = AI_MODEL_CAPABILITIES[normModel];
+  const exact = hasOwn(AI_MODEL_CAPABILITIES, normModel)
+    ? AI_MODEL_CAPABILITIES[normModel]
+    : undefined;
   if (exact) {
     return {
       ...exact,
@@ -1047,6 +1053,7 @@ export function clearAiSessionApiKey(): void {
 }
 
 export function getAiKeyStorageMode(provider: AiProviderId): AiKeyStorageMode {
+  if (!isValidAiProvider(provider)) return 'session';
   try {
     const raw = localStorage.getItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`);
     if (raw === 'device') return 'device';
@@ -1064,6 +1071,7 @@ export type EffectiveAiKeyStorageMode = 'device' | 'session' | 'memory' | 'none'
  * or `'none'` when no key is configured.
  */
 export function getEffectiveAiKeyStorageMode(provider: AiProviderId): EffectiveAiKeyStorageMode {
+  if (!isValidAiProvider(provider)) return 'none';
   const activeKey = getAiProviderApiKey(provider);
   if (!activeKey) return 'none';
 
@@ -1128,6 +1136,7 @@ function hydrateProviderKeyOnce(provider: AiProviderId): void {
 }
 
 export function setAiKeyStorageMode(provider: AiProviderId, mode: AiKeyStorageMode): void {
+  if (!isValidAiProvider(provider)) return;
   hydrateProviderKeyOnce(provider);
   const existing = memoryProviderKeys[provider] ?? '';
   if (mode === 'device') {
@@ -1162,6 +1171,7 @@ export function setAiKeyStorageMode(provider: AiProviderId, mode: AiKeyStorageMo
 }
 
 export function getAiProviderApiKey(provider: AiProviderId): string | undefined {
+  if (!isValidAiProvider(provider)) return undefined;
   hydrateProviderKeyOnce(provider);
   const key = memoryProviderKeys[provider];
   if (key && key.length > 0) return key;
@@ -1177,6 +1187,7 @@ export function setAiProviderApiKey(
   raw: string,
   mode?: AiKeyStorageMode,
 ): boolean {
+  if (!isValidAiProvider(provider)) return false;
   hydrateProviderKeyOnce(provider);
   const cleaned = sanitizeAiApiKey(raw);
   const effectiveMode = mode ?? getAiKeyStorageMode(provider);
@@ -1222,6 +1233,7 @@ export function setAiProviderApiKey(
 }
 
 export function clearAiProviderApiKey(provider: AiProviderId): void {
+  if (!isValidAiProvider(provider)) return;
   delete memoryProviderKeys[provider];
   providerKeyHydrated.add(provider);
   try {
@@ -1276,6 +1288,58 @@ export function resolveSystemTheme(): ThemeMode {
     // default dark
   }
   return 'dark';
+}
+
+const UNSAFE_OBJECT_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+function hasOwn(obj: object, key: PropertyKey): boolean {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
+
+function isUnsafeObjectKey(key: string): boolean {
+  return UNSAFE_OBJECT_KEYS.has(key);
+}
+
+function isValidAiToolId(v: unknown): v is AiToolId {
+  return typeof v === 'string' && AI_TOOL_ORDER.includes(v as AiToolId);
+}
+
+function settingsValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!settingsValuesEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const aObj = a as Record<string, unknown>;
+  const bObj = b as Record<string, unknown>;
+  const aKeys = Object.keys(aObj);
+  const bKeys = Object.keys(bObj);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!hasOwn(bObj, key) || !settingsValuesEqual(aObj[key], bObj[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function formatSchemaValue(v: unknown): string {
+  if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean' || v === null) {
+    return String(v);
+  }
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return typeof v;
+  }
 }
 
 function normalizeDelayMs(v: unknown): TooltipDelayMs {
@@ -1392,7 +1456,8 @@ function normalizeBrickBudget(v: unknown): SvoBrickBudgetMb {
 }
 
 function normalizeFpsCap(v: unknown): FpsCapOption {
-  if (v === 30 || v === 60 || v === 120 || v === 0) return v;
+  if (v === 0) return 0;
+  if (v === 30 || v === 60 || v === 120) return v;
   return 60;
 }
 
@@ -1564,19 +1629,24 @@ export function sanitizeAiProviderProfile(
     return { ...def };
   }
   const obj = raw as Record<string, unknown>;
+  const baseUrl = hasOwn(obj, 'baseUrl') ? obj.baseUrl : undefined;
+  const modelId = hasOwn(obj, 'modelId') ? obj.modelId : undefined;
+  const reasoningEffort = hasOwn(obj, 'reasoningEffort') ? obj.reasoningEffort : undefined;
+  const temperature = hasOwn(obj, 'temperature') ? obj.temperature : undefined;
+  const maxOutputTokens = hasOwn(obj, 'maxOutputTokens') ? obj.maxOutputTokens : undefined;
   return {
-    baseUrl: typeof obj.baseUrl === 'string' ? sanitizeBaseUrl(obj.baseUrl, def.baseUrl) : def.baseUrl,
-    modelId: typeof obj.modelId === 'string' ? sanitizeModelId(obj.modelId, def.modelId) : def.modelId,
-    reasoningEffort: isValidAiReasoningEffort(obj.reasoningEffort)
-      ? obj.reasoningEffort
+    baseUrl: typeof baseUrl === 'string' ? sanitizeBaseUrl(baseUrl, def.baseUrl) : def.baseUrl,
+    modelId: typeof modelId === 'string' ? sanitizeModelId(modelId, def.modelId) : def.modelId,
+    reasoningEffort: isValidAiReasoningEffort(reasoningEffort)
+      ? reasoningEffort
       : def.reasoningEffort,
     temperature:
-      typeof obj.temperature === 'number' && Number.isFinite(obj.temperature)
-        ? clampAiTemperature(obj.temperature, def.temperature)
+      typeof temperature === 'number' && Number.isFinite(temperature)
+        ? clampAiTemperature(temperature, def.temperature)
         : def.temperature,
     maxOutputTokens:
-      typeof obj.maxOutputTokens === 'number' && Number.isFinite(obj.maxOutputTokens)
-        ? clampAiMaxOutputTokens(obj.maxOutputTokens, def.maxOutputTokens)
+      typeof maxOutputTokens === 'number' && Number.isFinite(maxOutputTokens)
+        ? clampAiMaxOutputTokens(maxOutputTokens, def.maxOutputTokens)
         : def.maxOutputTokens,
   };
 }
@@ -1589,7 +1659,7 @@ export function sanitizeAiToolAllowlist(
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
   const obj = raw as Record<string, unknown>;
   for (const id of AI_TOOL_ORDER) {
-    if (typeof obj[id] === 'boolean') {
+    if (hasOwn(obj, id) && typeof obj[id] === 'boolean') {
       out[id] = obj[id] as boolean;
     }
   }
@@ -1602,10 +1672,10 @@ export function isAiToolAllowed(
   allowlist?: Record<AiToolId, boolean>,
 ): boolean {
   const normalized = typeof toolId === 'string' ? toolId.trim().toLowerCase() : '';
-  if (!normalized) return false;
+  if (!isValidAiToolId(normalized)) return false;
   const list = allowlist ?? settingsStore.get().aiToolAllowlist;
-  if (Object.prototype.hasOwnProperty.call(list, normalized)) {
-    return Boolean(list[normalized as AiToolId]);
+  if (hasOwn(list, normalized)) {
+    return Boolean(list[normalized]);
   }
   return false;
 }
@@ -1752,7 +1822,7 @@ export function sanitizeBackendModeByToolkit(
   for (let i = 0; i < entries.length && i < 128; i += 1) {
     const [rawKey, rawVal] = entries[i];
     const key = rawKey.trim().toLowerCase();
-    if (!BACKEND_TOOLKIT_ID_RE.test(key)) continue;
+    if (isUnsafeObjectKey(key) || !BACKEND_TOOLKIT_ID_RE.test(key)) continue;
     if (!isValidBackendExecutionMode(rawVal)) continue;
     if (rawVal !== 'auto') {
       out[key] = rawVal;
@@ -1769,158 +1839,210 @@ export function sanitizeSettingsPatch(
   currentAllowlist?: Record<AiToolId, boolean>,
 ): Partial<StudioSettings> {
   const out: Partial<StudioSettings> = {};
-  if (typeof raw.tooltipsEnabled === 'boolean') out.tooltipsEnabled = raw.tooltipsEnabled;
-  if (raw.gpuTier === 'auto' || raw.gpuTier === 'low' || raw.gpuTier === 'mid' || raw.gpuTier === 'high') out.gpuTier = raw.gpuTier;
-  if (typeof raw.tooltipDelayMs === 'number' && Number.isFinite(raw.tooltipDelayMs)) {
-    out.tooltipDelayMs = normalizeDelayMs(raw.tooltipDelayMs);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  const read = (key: string): unknown => (hasOwn(raw, key) ? raw[key] : undefined);
+
+  const tooltipsEnabled = read('tooltipsEnabled');
+  if (typeof tooltipsEnabled === 'boolean') out.tooltipsEnabled = tooltipsEnabled;
+  const gpuTier = read('gpuTier');
+  if (gpuTier === 'auto' || gpuTier === 'low' || gpuTier === 'mid' || gpuTier === 'high') {
+    out.gpuTier = gpuTier;
   }
-  if (typeof raw.tooltipShowShortcuts === 'boolean') {
-    out.tooltipShowShortcuts = raw.tooltipShowShortcuts;
+  const tooltipDelayMs = read('tooltipDelayMs');
+  if (typeof tooltipDelayMs === 'number' && Number.isFinite(tooltipDelayMs)) {
+    out.tooltipDelayMs = normalizeDelayMs(tooltipDelayMs);
   }
-  if (typeof raw.tooltipShowPhysics === 'boolean') out.tooltipShowPhysics = raw.tooltipShowPhysics;
-  if (typeof raw.tooltipShowDetails === 'boolean') out.tooltipShowDetails = raw.tooltipShowDetails;
-  if (isValidExperienceMode(raw.experienceMode)) {
-    out.experienceMode = raw.experienceMode;
-    out.showBeginnerExplanations = raw.experienceMode === 'guided';
-  } else if (typeof raw.showBeginnerExplanations === 'boolean') {
-    out.showBeginnerExplanations = raw.showBeginnerExplanations;
-    out.experienceMode = raw.showBeginnerExplanations ? 'guided' : 'advanced';
+  const tooltipShowShortcuts = read('tooltipShowShortcuts');
+  if (typeof tooltipShowShortcuts === 'boolean') {
+    out.tooltipShowShortcuts = tooltipShowShortcuts;
+  }
+  const tooltipShowPhysics = read('tooltipShowPhysics');
+  if (typeof tooltipShowPhysics === 'boolean') out.tooltipShowPhysics = tooltipShowPhysics;
+  const tooltipShowDetails = read('tooltipShowDetails');
+  if (typeof tooltipShowDetails === 'boolean') out.tooltipShowDetails = tooltipShowDetails;
+  const experienceMode = read('experienceMode');
+  const showBeginnerExplanations = read('showBeginnerExplanations');
+  if (isValidExperienceMode(experienceMode)) {
+    out.experienceMode = experienceMode;
+    out.showBeginnerExplanations = experienceMode === 'guided';
+  } else if (typeof showBeginnerExplanations === 'boolean') {
+    out.showBeginnerExplanations = showBeginnerExplanations;
+    out.experienceMode = showBeginnerExplanations ? 'guided' : 'advanced';
   }
 
-  if (isValidThemePref(raw.themePreference)) {
-    out.themePreference = raw.themePreference;
-    out.theme = raw.themePreference === 'system' ? resolveSystemTheme() : raw.themePreference;
-  } else if (isValidTheme(raw.theme)) {
-    out.theme = raw.theme;
-    out.themePreference = raw.theme;
+  const themePreference = read('themePreference');
+  const theme = read('theme');
+  if (isValidThemePref(themePreference)) {
+    out.themePreference = themePreference;
+    out.theme = themePreference === 'system' ? resolveSystemTheme() : themePreference;
+  } else if (isValidTheme(theme)) {
+    out.theme = theme;
+    out.themePreference = theme;
   }
 
-  if (isValidAccentTheme(raw.accentTheme)) out.accentTheme = raw.accentTheme;
-  if (isValidWorkspaceLayoutPreset(raw.workspaceLayoutPreset)) {
-    out.workspaceLayoutPreset = raw.workspaceLayoutPreset;
+  const accentTheme = read('accentTheme');
+  if (isValidAccentTheme(accentTheme)) out.accentTheme = accentTheme;
+  const workspaceLayoutPreset = read('workspaceLayoutPreset');
+  if (isValidWorkspaceLayoutPreset(workspaceLayoutPreset)) {
+    out.workspaceLayoutPreset = workspaceLayoutPreset;
   }
-  if (isValidBrandLogo(raw.brandLogo)) out.brandLogo = raw.brandLogo;
-  if (isValidIconStyle(raw.iconStyle)) out.iconStyle = raw.iconStyle;
+  const brandLogo = read('brandLogo');
+  if (isValidBrandLogo(brandLogo)) out.brandLogo = brandLogo;
+  const iconStyle = read('iconStyle');
+  if (isValidIconStyle(iconStyle)) out.iconStyle = iconStyle;
 
-  if (typeof raw.colorblindSafe === 'boolean') out.colorblindSafe = raw.colorblindSafe;
-  if (isValidMathMode(raw.mathTypography)) out.mathTypography = raw.mathTypography;
-  if (isValidDensity(raw.uiDensity)) out.uiDensity = raw.uiDensity;
-  if (typeof raw.fontScale === 'number' && Number.isFinite(raw.fontScale)) {
-    out.fontScale = normalizeFontScale(raw.fontScale);
+  const colorblindSafe = read('colorblindSafe');
+  if (typeof colorblindSafe === 'boolean') out.colorblindSafe = colorblindSafe;
+  const mathTypography = read('mathTypography');
+  if (isValidMathMode(mathTypography)) out.mathTypography = mathTypography;
+  const uiDensity = read('uiDensity');
+  if (isValidDensity(uiDensity)) out.uiDensity = uiDensity;
+  const fontScale = read('fontScale');
+  if (typeof fontScale === 'number' && Number.isFinite(fontScale)) {
+    out.fontScale = normalizeFontScale(fontScale);
   }
-  if (typeof raw.uiBrightness === 'number' && Number.isFinite(raw.uiBrightness)) {
-    out.uiBrightness = clampUiBrightness(raw.uiBrightness);
+  const uiBrightness = read('uiBrightness');
+  if (typeof uiBrightness === 'number' && Number.isFinite(uiBrightness)) {
+    out.uiBrightness = clampUiBrightness(uiBrightness);
   }
-  if (
-    typeof raw.defaultSpectraSplitPct === 'number' &&
-    Number.isFinite(raw.defaultSpectraSplitPct)
-  ) {
-    out.defaultSpectraSplitPct = clampSpectraSplitPct(raw.defaultSpectraSplitPct);
+  const defaultSpectraSplitPct = read('defaultSpectraSplitPct');
+  if (typeof defaultSpectraSplitPct === 'number' && Number.isFinite(defaultSpectraSplitPct)) {
+    out.defaultSpectraSplitPct = clampSpectraSplitPct(defaultSpectraSplitPct);
   }
-  if (typeof raw.reducedMotion === 'boolean') out.reducedMotion = raw.reducedMotion;
-  if (typeof raw.soundEnabled === 'boolean') out.soundEnabled = raw.soundEnabled;
-  if (isValidScale(raw.defaultScale)) out.defaultScale = raw.defaultScale;
-  if (typeof raw.showPerfFooter === 'boolean') out.showPerfFooter = raw.showPerfFooter;
+  const reducedMotion = read('reducedMotion');
+  if (typeof reducedMotion === 'boolean') out.reducedMotion = reducedMotion;
+  const soundEnabled = read('soundEnabled');
+  if (typeof soundEnabled === 'boolean') out.soundEnabled = soundEnabled;
+  const defaultScale = read('defaultScale');
+  if (isValidScale(defaultScale)) out.defaultScale = defaultScale;
+  const showPerfFooter = read('showPerfFooter');
+  if (typeof showPerfFooter === 'boolean') out.showPerfFooter = showPerfFooter;
 
-  if (typeof raw.terminalFontSize === 'number' && Number.isFinite(raw.terminalFontSize)) {
-    out.terminalFontSize = clampTerminalFontSize(raw.terminalFontSize);
+  const terminalFontSize = read('terminalFontSize');
+  if (typeof terminalFontSize === 'number' && Number.isFinite(terminalFontSize)) {
+    out.terminalFontSize = clampTerminalFontSize(terminalFontSize);
   }
-  if (typeof raw.terminalHeightPx === 'number' && Number.isFinite(raw.terminalHeightPx)) {
-    out.terminalHeightPx = clampTerminalHeightPx(raw.terminalHeightPx);
+  const terminalHeightPx = read('terminalHeightPx');
+  if (typeof terminalHeightPx === 'number' && Number.isFinite(terminalHeightPx)) {
+    out.terminalHeightPx = clampTerminalHeightPx(terminalHeightPx);
   }
-  if (typeof raw.terminalAutoSaveArtifacts === 'boolean') {
-    out.terminalAutoSaveArtifacts = raw.terminalAutoSaveArtifacts;
-  }
-
-  if (isValidRenderer(raw.rendererPreference)) out.rendererPreference = raw.rendererPreference;
-  if (typeof raw.svoBrickBudgetMb === 'number' && Number.isFinite(raw.svoBrickBudgetMb)) {
-    out.svoBrickBudgetMb = normalizeBrickBudget(raw.svoBrickBudgetMb);
-  }
-  if (raw.fpsCap === 30 || raw.fpsCap === 60 || raw.fpsCap === 120 || raw.fpsCap === 0) {
-    out.fpsCap = normalizeFpsCap(raw.fpsCap);
-  }
-  if (typeof raw.powerSaveMode === 'boolean') out.powerSaveMode = raw.powerSaveMode;
-  if (isValidProjection(raw.defaultCameraProjection)) {
-    out.defaultCameraProjection = raw.defaultCameraProjection;
-  }
-  if (typeof raw.viewportExposure === 'number' && Number.isFinite(raw.viewportExposure)) {
-    out.viewportExposure = clampViewportExposure(raw.viewportExposure);
+  const terminalAutoSaveArtifacts = read('terminalAutoSaveArtifacts');
+  if (typeof terminalAutoSaveArtifacts === 'boolean') {
+    out.terminalAutoSaveArtifacts = terminalAutoSaveArtifacts;
   }
 
-  if (isValidInstrument(raw.defaultInstrument)) out.defaultInstrument = raw.defaultInstrument;
-  if (isValidLsfMode(raw.lsfMode)) out.lsfMode = raw.lsfMode;
-  if (isValidVelocityFrame(raw.velocityFrame)) out.velocityFrame = raw.velocityFrame;
-  const normIonTable = normalizeIonizationTable(raw.ionizationTable);
+  const rendererPreference = read('rendererPreference');
+  if (isValidRenderer(rendererPreference)) out.rendererPreference = rendererPreference;
+  const svoBrickBudgetMb = read('svoBrickBudgetMb');
+  if (typeof svoBrickBudgetMb === 'number' && Number.isFinite(svoBrickBudgetMb)) {
+    out.svoBrickBudgetMb = normalizeBrickBudget(svoBrickBudgetMb);
+  }
+  const fpsCap = read('fpsCap');
+  if (fpsCap === 30 || fpsCap === 60 || fpsCap === 120 || fpsCap === 0) {
+    out.fpsCap = normalizeFpsCap(fpsCap);
+  }
+  const powerSaveMode = read('powerSaveMode');
+  if (typeof powerSaveMode === 'boolean') out.powerSaveMode = powerSaveMode;
+  const defaultCameraProjection = read('defaultCameraProjection');
+  if (isValidProjection(defaultCameraProjection)) {
+    out.defaultCameraProjection = defaultCameraProjection;
+  }
+  const viewportExposure = read('viewportExposure');
+  if (typeof viewportExposure === 'number' && Number.isFinite(viewportExposure)) {
+    out.viewportExposure = clampViewportExposure(viewportExposure);
+  }
+
+  const defaultInstrument = read('defaultInstrument');
+  if (isValidInstrument(defaultInstrument)) out.defaultInstrument = defaultInstrument;
+  const lsfMode = read('lsfMode');
+  if (isValidLsfMode(lsfMode)) out.lsfMode = lsfMode;
+  const velocityFrame = read('velocityFrame');
+  if (isValidVelocityFrame(velocityFrame)) out.velocityFrame = velocityFrame;
+  const normIonTable = normalizeIonizationTable(read('ionizationTable'));
   if (normIonTable) out.ionizationTable = normIonTable;
-  if (typeof raw.continuumOrder === 'number' && Number.isFinite(raw.continuumOrder)) {
-    out.continuumOrder = normalizeContinuumOrder(raw.continuumOrder);
+  const continuumOrder = read('continuumOrder');
+  if (typeof continuumOrder === 'number' && Number.isFinite(continuumOrder)) {
+    out.continuumOrder = normalizeContinuumOrder(continuumOrder);
   }
-  if (isValidCosmology(raw.cosmologyPreset)) out.cosmologyPreset = raw.cosmologyPreset;
+  const cosmologyPreset = read('cosmologyPreset');
+  if (isValidCosmology(cosmologyPreset)) out.cosmologyPreset = cosmologyPreset;
 
+  const cacheQuotaMb = read('cacheQuotaMb');
   if (
-    raw.cacheQuotaMb === 256 ||
-    raw.cacheQuotaMb === 512 ||
-    raw.cacheQuotaMb === 1024 ||
-    raw.cacheQuotaMb === 2048 ||
-    raw.cacheQuotaMb === 4096
+    cacheQuotaMb === 256 ||
+    cacheQuotaMb === 512 ||
+    cacheQuotaMb === 1024 ||
+    cacheQuotaMb === 2048 ||
+    cacheQuotaMb === 4096
   ) {
-    out.cacheQuotaMb = normalizeCacheQuota(raw.cacheQuotaMb);
+    out.cacheQuotaMb = normalizeCacheQuota(cacheQuotaMb);
   }
-  if (typeof raw.slurmPartition === 'string') {
-    out.slurmPartition = sanitizePartition(raw.slurmPartition);
+  const slurmPartition = read('slurmPartition');
+  if (typeof slurmPartition === 'string') {
+    out.slurmPartition = sanitizePartition(slurmPartition);
   }
-  if (typeof raw.slurmCores === 'number' && Number.isFinite(raw.slurmCores)) {
-    out.slurmCores = clampSlurmCores(raw.slurmCores);
+  const slurmCores = read('slurmCores');
+  if (typeof slurmCores === 'number' && Number.isFinite(slurmCores)) {
+    out.slurmCores = clampSlurmCores(slurmCores);
   }
+  const backendModeByToolkit = read('backendModeByToolkit');
   if (
-    raw.backendModeByToolkit &&
-    typeof raw.backendModeByToolkit === 'object' &&
-    !Array.isArray(raw.backendModeByToolkit)
+    backendModeByToolkit &&
+    typeof backendModeByToolkit === 'object' &&
+    !Array.isArray(backendModeByToolkit)
   ) {
-    out.backendModeByToolkit = sanitizeBackendModeByToolkit(raw.backendModeByToolkit);
+    out.backendModeByToolkit = sanitizeBackendModeByToolkit(backendModeByToolkit);
   }
 
-  const effectiveProvider = isValidAiProvider(raw.aiProvider)
-    ? raw.aiProvider
-    : (currentProvider ?? 'anthropic');
-  if (isValidAiProvider(raw.aiProvider)) out.aiProvider = raw.aiProvider;
-  if (typeof raw.aiBaseUrl === 'string') {
-    out.aiBaseUrl = sanitizeBaseUrl(raw.aiBaseUrl, AI_PROVIDER_DEFAULTS[effectiveProvider].baseUrl);
+  const rawAiProvider = read('aiProvider');
+  const effectiveProvider = isValidAiProvider(rawAiProvider)
+    ? rawAiProvider
+    : isValidAiProvider(currentProvider)
+      ? currentProvider
+      : 'anthropic';
+  if (isValidAiProvider(rawAiProvider)) out.aiProvider = rawAiProvider;
+  const aiBaseUrl = read('aiBaseUrl');
+  if (typeof aiBaseUrl === 'string') {
+    out.aiBaseUrl = sanitizeBaseUrl(aiBaseUrl, AI_PROVIDER_DEFAULTS[effectiveProvider].baseUrl);
   }
-  if (typeof raw.aiModelId === 'string') {
-    out.aiModelId = sanitizeModelId(raw.aiModelId, AI_PROVIDER_DEFAULTS[effectiveProvider].modelId);
+  const aiModelId = read('aiModelId');
+  if (typeof aiModelId === 'string') {
+    out.aiModelId = sanitizeModelId(aiModelId, AI_PROVIDER_DEFAULTS[effectiveProvider].modelId);
   }
-  if (typeof raw.aiUseServerEnv === 'boolean') {
-    out.aiUseServerEnv = raw.aiUseServerEnv;
+  const aiUseServerEnv = read('aiUseServerEnv');
+  if (typeof aiUseServerEnv === 'boolean') {
+    out.aiUseServerEnv = aiUseServerEnv;
   }
-  if (raw.aiProfiles && typeof raw.aiProfiles === 'object' && !Array.isArray(raw.aiProfiles)) {
-    const rawProfiles = raw.aiProfiles as Record<string, unknown>;
+  const aiProfiles = read('aiProfiles');
+  if (aiProfiles && typeof aiProfiles === 'object' && !Array.isArray(aiProfiles)) {
+    const rawProfiles = aiProfiles as Record<string, unknown>;
     const defaults = getDefaultAiProfiles();
     const baseProfiles = currentProfiles ?? defaults;
     const profiles = {} as Record<AiProviderId, AiProviderProfile>;
     for (const p of AI_PROVIDER_ORDER) {
-      profiles[p] = sanitizeAiProviderProfile(p, rawProfiles[p], baseProfiles[p] ?? defaults[p]);
+      const candidate = hasOwn(rawProfiles, p) ? rawProfiles[p] : undefined;
+      profiles[p] = sanitizeAiProviderProfile(p, candidate, baseProfiles[p] ?? defaults[p]);
     }
     out.aiProfiles = profiles;
   }
-  const normalizedPolicy = normalizeAiToolPolicy(raw.aiToolPolicy);
+  const normalizedPolicy = normalizeAiToolPolicy(read('aiToolPolicy'));
   if (normalizedPolicy) out.aiToolPolicy = normalizedPolicy;
-  if (
-    raw.aiToolAllowlist &&
-    typeof raw.aiToolAllowlist === 'object' &&
-    !Array.isArray(raw.aiToolAllowlist)
-  ) {
-    out.aiToolAllowlist = sanitizeAiToolAllowlist(raw.aiToolAllowlist, currentAllowlist);
+  const aiToolAllowlist = read('aiToolAllowlist');
+  if (aiToolAllowlist && typeof aiToolAllowlist === 'object' && !Array.isArray(aiToolAllowlist)) {
+    out.aiToolAllowlist = sanitizeAiToolAllowlist(aiToolAllowlist, currentAllowlist);
   }
-  if (isValidAiFallbackProvider(raw.aiFallbackProvider)) {
+  const aiFallbackProvider = read('aiFallbackProvider');
+  if (isValidAiFallbackProvider(aiFallbackProvider)) {
     out.aiFallbackProvider =
-      raw.aiFallbackProvider === effectiveProvider ? 'none' : raw.aiFallbackProvider;
+      aiFallbackProvider === effectiveProvider ? 'none' : aiFallbackProvider;
   }
-  if (typeof raw.aiMaxToolSteps === 'number' && Number.isFinite(raw.aiMaxToolSteps)) {
-    out.aiMaxToolSteps = clampAiMaxToolSteps(raw.aiMaxToolSteps);
+  const aiMaxToolSteps = read('aiMaxToolSteps');
+  if (typeof aiMaxToolSteps === 'number' && Number.isFinite(aiMaxToolSteps)) {
+    out.aiMaxToolSteps = clampAiMaxToolSteps(aiMaxToolSteps);
   }
-  if (typeof raw.aiTokenBudget === 'number' && Number.isFinite(raw.aiTokenBudget)) {
-    out.aiTokenBudget = clampAiTokenBudget(raw.aiTokenBudget);
+  const aiTokenBudget = read('aiTokenBudget');
+  if (typeof aiTokenBudget === 'number' && Number.isFinite(aiTokenBudget)) {
+    out.aiTokenBudget = clampAiTokenBudget(aiTokenBudget);
   }
 
   return out;
@@ -1981,13 +2103,20 @@ const SUPPORTED_SETTINGS_SCHEMAS: ReadonlySet<string> = new Set([
 ]);
 
 export function migratePersistedSettings(raw: Record<string, unknown>): Record<string, unknown> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const migrated: Record<string, unknown> = {};
+  for (const key of Object.keys(raw)) {
+    if (isUnsafeObjectKey(key)) continue;
+    migrated[key] = raw[key];
+  }
   const version =
-    typeof raw.schemaVersion === 'number' && Number.isFinite(raw.schemaVersion)
-      ? raw.schemaVersion
-      : raw.schema === 'cgs.settings.v2'
+    typeof migrated.schemaVersion === 'number' && Number.isFinite(migrated.schemaVersion)
+      ? migrated.schemaVersion
+      : migrated.schema === 'cgs.settings.v2'
         ? 2
         : 1;
-  const migrated: Record<string, unknown> = { ...raw };
   if (version < 2) {
     // v1 -> v2: promote legacy `theme` to `themePreference` when absent
     if (migrated.themePreference === undefined && (migrated.theme === 'dark' || migrated.theme === 'light')) {
@@ -2000,24 +2129,52 @@ export function migratePersistedSettings(raw: Record<string, unknown>): Record<s
   return migrated;
 }
 
+function parsePersistedSettingsPayload(rawJson: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(rawJson) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const root = parsed as Record<string, unknown>;
+    const hasWrappedSettings =
+      hasOwn(root, 'settings') &&
+      root.settings !== null &&
+      typeof root.settings === 'object' &&
+      !Array.isArray(root.settings);
+    const source = hasWrappedSettings ? (root.settings as Record<string, unknown>) : root;
+    const payload: Record<string, unknown> = {};
+    for (const key of Object.keys(source)) {
+      if (isUnsafeObjectKey(key)) continue;
+      payload[key] = source[key];
+    }
+    if (hasWrappedSettings) {
+      if (hasOwn(root, 'schema') && root.schema !== undefined) payload.schema = root.schema;
+      if (hasOwn(root, 'schemaVersion') && root.schemaVersion !== undefined) {
+        payload.schemaVersion = root.schemaVersion;
+      }
+    }
+    return migratePersistedSettings(payload);
+  } catch {
+    return null;
+  }
+}
+
 function readPersistedSettings(): Partial<StudioSettings> {
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    const payload =
-      parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)
-        ? {
-            ...(parsed.settings as Record<string, unknown>),
-            ...(parsed.schema !== undefined ? { schema: parsed.schema } : {}),
-            ...(parsed.schemaVersion !== undefined ? { schemaVersion: parsed.schemaVersion } : {}),
-          }
-        : parsed;
-    return sanitizeSettingsPatch(migratePersistedSettings(payload));
+    const payload = parsePersistedSettingsPayload(raw);
+    if (!payload) return {};
+    return sanitizeSettingsPatch(payload);
   } catch {
     return {};
   }
+}
+
+const MAX_REENTRANT_NOTIFICATIONS = 64;
+
+interface PendingSettingsNotification {
+  state: StudioSettings;
+  changed: Set<keyof StudioSettings>;
+  aiChanged: boolean;
 }
 
 export class SettingsStore {
@@ -2025,16 +2182,22 @@ export class SettingsStore {
   private listeners = new Set<SettingsListener>();
   private syncingStore = false;
   private syncingSound = false;
+  private notifying = false;
+  private notifyQueue: PendingSettingsNotification[] = [];
+  private disposeEpoch = 0;
   private unsubStore: (() => void) | null = null;
   private unsubSound: (() => void) | null = null;
   private storageHandler: ((ev: StorageEvent) => void) | null = null;
   private mediaQueryList: MediaQueryList | null = null;
   private mediaQueryHandler: (() => void) | null = null;
+  private domContentLoadedHandler: (() => void) | null = null;
   private lastPersistError: string | null = null;
 
   constructor() {
     const defaults = getDefaultSettings();
-    const persisted = normalizeAiSettingsPatch(readPersistedSettings(), defaults);
+    const persistedRaw = readPersistedSettings();
+    this.expandWorkspaceLayoutPreset(persistedRaw);
+    const persisted = normalizeAiSettingsPatch(persistedRaw, defaults);
     const liveStudio = store.get();
 
     const urlTheme = readUrlThemeOverride();
@@ -2137,8 +2300,8 @@ export class SettingsStore {
           return;
         }
         if (ev.key !== SETTINGS_STORAGE_KEY || !ev.newValue) return;
-        const fresh = readPersistedSettings();
-        if (Object.keys(fresh).length > 0) {
+        const fresh = parsePersistedSettingsPayload(ev.newValue);
+        if (fresh && Object.keys(fresh).length > 0) {
           this.applyStorageUpdate(fresh);
         }
       };
@@ -2150,9 +2313,9 @@ export class SettingsStore {
     return this.lastPersistError;
   }
 
-  private applyStorageUpdate(partial: Partial<StudioSettings>): void {
+  private applyStorageUpdate(rawPayload: Record<string, unknown>): void {
     const sanitized = sanitizeSettingsPatch(
-      partial as Record<string, unknown>,
+      rawPayload,
       this.state.aiProvider,
       this.state.aiProfiles,
       this.state.aiToolAllowlist,
@@ -2186,6 +2349,7 @@ export class SettingsStore {
   }
 
   update(partial: Partial<StudioSettings>): void {
+    if (!partial || typeof partial !== 'object' || Array.isArray(partial)) return;
     const sanitized = sanitizeSettingsPatch(
       partial as Record<string, unknown>,
       this.state.aiProvider,
@@ -2203,6 +2367,9 @@ export class SettingsStore {
     provider: AiProviderId,
     partial: Partial<AiProviderProfile>,
   ): void {
+    if (!isValidAiProvider(provider) || !partial || typeof partial !== 'object' || Array.isArray(partial)) {
+      return;
+    }
     const curProfile = this.state.aiProfiles[provider];
     const nextProfile = sanitizeAiProviderProfile(provider, partial, curProfile);
     const nextProfiles: Record<AiProviderId, AiProviderProfile> = {
@@ -2218,6 +2385,7 @@ export class SettingsStore {
   }
 
   setAiToolAllowed(toolId: AiToolId, allowed: boolean): void {
+    if (!isValidAiToolId(toolId)) return;
     const nextAllowlist: Record<AiToolId, boolean> = {
       ...this.state.aiToolAllowlist,
       [toolId]: Boolean(allowed),
@@ -2226,16 +2394,28 @@ export class SettingsStore {
   }
 
   getBackendMode(toolkitId: string): BackendExecutionMode {
+    if (typeof toolkitId !== 'string') return 'auto';
     const key = toolkitId.trim().toLowerCase();
-    if (!key || !Object.prototype.hasOwnProperty.call(this.state.backendModeByToolkit, key)) {
+    if (
+      !key ||
+      isUnsafeObjectKey(key) ||
+      !hasOwn(this.state.backendModeByToolkit, key)
+    ) {
       return 'auto';
     }
     return this.state.backendModeByToolkit[key];
   }
 
   setBackendMode(toolkitId: string, mode: BackendExecutionMode): void {
+    if (typeof toolkitId !== 'string') return;
     const key = toolkitId.trim().toLowerCase();
-    if (!BACKEND_TOOLKIT_ID_RE.test(key) || !isValidBackendExecutionMode(mode)) return;
+    if (
+      isUnsafeObjectKey(key) ||
+      !BACKEND_TOOLKIT_ID_RE.test(key) ||
+      !isValidBackendExecutionMode(mode)
+    ) {
+      return;
+    }
     const nextMap: Record<string, BackendExecutionMode> = {
       ...this.state.backendModeByToolkit,
     };
@@ -2248,35 +2428,56 @@ export class SettingsStore {
   }
 
   reset(): void {
-    const defaults = getDefaultSettings();
-    this.applyInternalPatch(defaults);
-    // Reset also drops the per-browser Show/Hide Explanations override.
+    // Drop the per-browser Show/Hide Explanations override before notifying subscribers.
     writeShowExplanationsPreference(null);
+    const defaults = getDefaultSettings();
+    const changed = this.applyInternalPatch(defaults);
+    if (!changed) {
+      // Heal DOM attributes and localStorage even when in-memory state already matches defaults.
+      this.applyDomAttributes();
+      this.persist();
+    }
   }
 
   dispose(): void {
-    this.unsubStore?.();
-    this.unsubStore = null;
-    this.unsubSound?.();
-    this.unsubSound = null;
-    if (
-      this.storageHandler &&
-      typeof window !== 'undefined' &&
-      typeof window.removeEventListener === 'function'
-    ) {
-      window.removeEventListener('storage', this.storageHandler);
-      this.storageHandler = null;
+    this.disposeEpoch += 1;
+    try {
+      this.unsubStore?.();
+    } finally {
+      this.unsubStore = null;
+      try {
+        this.unsubSound?.();
+      } finally {
+        this.unsubSound = null;
+        if (
+          this.storageHandler &&
+          typeof window !== 'undefined' &&
+          typeof window.removeEventListener === 'function'
+        ) {
+          window.removeEventListener('storage', this.storageHandler);
+        }
+        this.storageHandler = null;
+        if (
+          this.mediaQueryList &&
+          this.mediaQueryHandler &&
+          typeof this.mediaQueryList.removeEventListener === 'function'
+        ) {
+          this.mediaQueryList.removeEventListener('change', this.mediaQueryHandler);
+        }
+        this.mediaQueryList = null;
+        this.mediaQueryHandler = null;
+        if (
+          this.domContentLoadedHandler &&
+          typeof window !== 'undefined' &&
+          typeof window.removeEventListener === 'function'
+        ) {
+          window.removeEventListener('DOMContentLoaded', this.domContentLoadedHandler);
+        }
+        this.domContentLoadedHandler = null;
+        this.listeners.clear();
+        this.notifyQueue.length = 0;
+      }
     }
-    if (
-      this.mediaQueryList &&
-      this.mediaQueryHandler &&
-      typeof this.mediaQueryList.removeEventListener === 'function'
-    ) {
-      this.mediaQueryList.removeEventListener('change', this.mediaQueryHandler);
-      this.mediaQueryList = null;
-      this.mediaQueryHandler = null;
-    }
-    this.listeners.clear();
   }
 
   /** Export sanitized non-secret settings as formatted JSON. */
@@ -2295,39 +2496,49 @@ export class SettingsStore {
 
   /** Validate and apply a JSON settings payload (supports wrapped or flat objects). */
   importJson(rawJson: string): SettingsImportResult {
+    if (typeof rawJson !== 'string') {
+      return { ok: false, appliedKeys: [], error: 'JSON input must be a string' };
+    }
     try {
       const parsed = JSON.parse(rawJson) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         return { ok: false, appliedKeys: [], error: 'JSON root must be an object' };
       }
       const root = parsed as Record<string, unknown>;
-      if (root.schema !== undefined) {
-        if (typeof root.schema !== 'string' || !SUPPORTED_SETTINGS_SCHEMAS.has(root.schema)) {
+      const rawSchema = hasOwn(root, 'schema') ? root.schema : undefined;
+      if (rawSchema !== undefined) {
+        if (typeof rawSchema !== 'string' || !SUPPORTED_SETTINGS_SCHEMAS.has(rawSchema)) {
           return {
             ok: false,
             appliedKeys: [],
-            error: `Unsupported settings schema "${String(root.schema)}" (supported: cgs.settings.v1, cgs.settings.v2)`,
+            error: `Unsupported settings schema "${formatSchemaValue(rawSchema)}" (supported: cgs.settings.v1, cgs.settings.v2)`,
           };
         }
       }
-      if (root.schemaVersion !== undefined) {
-        if (root.schemaVersion !== 1 && root.schemaVersion !== 2) {
+      const rawSchemaVersion = hasOwn(root, 'schemaVersion') ? root.schemaVersion : undefined;
+      if (rawSchemaVersion !== undefined) {
+        if (rawSchemaVersion !== 1 && rawSchemaVersion !== 2) {
           return {
             ok: false,
             appliedKeys: [],
-            error: `Unsupported settings schemaVersion "${String(root.schemaVersion)}" (supported: 1, 2)`,
+            error: `Unsupported settings schemaVersion "${formatSchemaValue(rawSchemaVersion)}" (supported: 1, 2)`,
           };
         }
       }
-      const candidate =
-        root.settings && typeof root.settings === 'object' && !Array.isArray(root.settings)
-          ? (root.settings as Record<string, unknown>)
-          : root;
-      const migrated = migratePersistedSettings({
-        ...candidate,
-        ...(root.schema !== undefined ? { schema: root.schema } : {}),
-        ...(root.schemaVersion !== undefined ? { schemaVersion: root.schemaVersion } : {}),
-      });
+      const hasWrappedSettings =
+        hasOwn(root, 'settings') &&
+        root.settings !== null &&
+        typeof root.settings === 'object' &&
+        !Array.isArray(root.settings);
+      const candidate = hasWrappedSettings ? (root.settings as Record<string, unknown>) : root;
+      const safeCandidate: Record<string, unknown> = {};
+      for (const key of Object.keys(candidate)) {
+        if (isUnsafeObjectKey(key)) continue;
+        safeCandidate[key] = candidate[key];
+      }
+      if (rawSchema !== undefined) safeCandidate.schema = rawSchema;
+      if (rawSchemaVersion !== undefined) safeCandidate.schemaVersion = rawSchemaVersion;
+      const migrated = migratePersistedSettings(safeCandidate);
       const sanitized = sanitizeSettingsPatch(
         migrated,
         this.state.aiProvider,
@@ -2351,9 +2562,9 @@ export class SettingsStore {
     }
   }
 
-  getAiProviderConfig(): AiProviderRuntimeConfig {
-    const active = this.state.aiProvider;
-    const profile = this.state.aiProfiles[active] ?? getDefaultAiProfiles()[active];
+  private buildAiProviderConfig(s: StudioSettings): AiProviderRuntimeConfig {
+    const active = s.aiProvider;
+    const profile = s.aiProfiles[active] ?? getDefaultAiProfiles()[active];
     return {
       provider: active,
       baseUrl: profile.baseUrl,
@@ -2361,72 +2572,113 @@ export class SettingsStore {
       reasoningEffort: profile.reasoningEffort,
       temperature: profile.temperature,
       maxOutputTokens: profile.maxOutputTokens,
-      toolPolicy: this.state.aiToolPolicy,
-      toolAllowlist: { ...this.state.aiToolAllowlist },
-      fallbackProvider: this.state.aiFallbackProvider,
-      fallbackChain: resolveAiFallbackChain(active, this.state.aiFallbackProvider),
-      maxToolSteps: this.state.aiMaxToolSteps,
-      tokenBudget: this.state.aiTokenBudget,
+      toolPolicy: s.aiToolPolicy,
+      toolAllowlist: { ...s.aiToolAllowlist },
+      fallbackProvider: s.aiFallbackProvider,
+      fallbackChain: resolveAiFallbackChain(active, s.aiFallbackProvider),
+      maxToolSteps: s.aiMaxToolSteps,
+      tokenBudget: s.aiTokenBudget,
       hasSessionKey: Boolean(getAiProviderApiKey(active) ?? getAiSessionApiKey()),
     };
+  }
+
+  getAiProviderConfig(): AiProviderRuntimeConfig {
+    return this.buildAiProviderConfig(this.state);
   }
 
   private applyInternalPatch(
     partial: Partial<StudioSettings>,
     opts: { skipStoreSync?: boolean; skipSoundSync?: boolean; skipPersist?: boolean } = {},
-  ): void {
+  ): boolean {
     const changed = new Set<keyof StudioSettings>();
+    const nextState: StudioSettings = { ...this.state };
     for (const key of Object.keys(partial) as (keyof StudioSettings)[]) {
+      if (!hasOwn(partial, key) || isUnsafeObjectKey(key)) continue;
       const nextVal = partial[key];
       if (nextVal === undefined) continue;
       const prevVal = this.state[key];
-      const isDiff =
-        typeof nextVal === 'object' && nextVal !== null
-          ? JSON.stringify(prevVal) !== JSON.stringify(nextVal)
-          : prevVal !== nextVal;
-      if (isDiff) {
+      if (!settingsValuesEqual(prevVal, nextVal)) {
         changed.add(key);
+        (nextState as unknown as Record<string, unknown>)[key] = nextVal;
       }
     }
-    if (changed.size === 0) return;
+    if (changed.size === 0) return false;
 
-    this.state = { ...this.state, ...partial };
+    const aiChanged =
+      changed.has('aiProvider') ||
+      changed.has('aiBaseUrl') ||
+      changed.has('aiModelId') ||
+      changed.has('aiUseServerEnv') ||
+      changed.has('aiProfiles') ||
+      changed.has('aiToolPolicy') ||
+      changed.has('aiToolAllowlist') ||
+      changed.has('aiFallbackProvider') ||
+      changed.has('aiMaxToolSteps') ||
+      changed.has('aiTokenBudget');
+
+    this.state = nextState;
     this.applyDomAttributes();
     if (!opts.skipPersist) {
       this.persist();
     }
-    this.syncExternalStores(changed, opts);
 
-    for (const fn of this.listeners) {
-      try {
-        fn(this.state, changed);
-      } catch {
-        // isolate subscriber errors
-      }
-    }
+    const isOuter = !this.notifying;
+    this.notifying = true;
+    this.notifyQueue.push({ state: nextState, changed, aiChanged });
+    try {
+      this.syncExternalStores(changed, opts);
+      if (!isOuter) return true;
 
-    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-      try {
-        if (
-          changed.has('aiProvider') ||
-          changed.has('aiBaseUrl') ||
-          changed.has('aiModelId') ||
-          changed.has('aiUseServerEnv') ||
-          changed.has('aiProfiles') ||
-          changed.has('aiToolPolicy') ||
-          changed.has('aiToolAllowlist') ||
-          changed.has('aiFallbackProvider') ||
-          changed.has('aiMaxToolSteps') ||
-          changed.has('aiTokenBudget')
-        ) {
-          window.dispatchEvent(
-            new CustomEvent('cgs:ai-config-changed', { detail: this.getAiProviderConfig() }),
-          );
+      const epoch = this.disposeEpoch;
+      let steps = 0;
+      while (this.notifyQueue.length > 0) {
+        if (this.disposeEpoch !== epoch) break;
+        steps += 1;
+        if (steps > MAX_REENTRANT_NOTIFICATIONS) {
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn(
+              '[SettingsStore] Aborted re-entrant subscriber notification loop after',
+              MAX_REENTRANT_NOTIFICATIONS,
+              'updates',
+            );
+          }
+          break;
         }
-      } catch {
-        // ignore CustomEvent errors in minimal test shims
+        const item = this.notifyQueue.shift()!;
+        const snapshot = Array.from(this.listeners);
+        for (const fn of snapshot) {
+          if (this.disposeEpoch !== epoch) break;
+          if (!this.listeners.has(fn)) continue;
+          try {
+            fn(item.state, new Set(item.changed));
+          } catch {
+            // isolate subscriber errors
+          }
+        }
+        if (this.disposeEpoch !== epoch) break;
+        if (
+          item.aiChanged &&
+          typeof window !== 'undefined' &&
+          typeof window.dispatchEvent === 'function'
+        ) {
+          try {
+            window.dispatchEvent(
+              new CustomEvent('cgs:ai-config-changed', {
+                detail: this.buildAiProviderConfig(item.state),
+              }),
+            );
+          } catch {
+            // ignore CustomEvent errors in minimal test shims
+          }
+        }
+      }
+    } finally {
+      if (isOuter) {
+        this.notifying = false;
+        this.notifyQueue.length = 0;
       }
     }
+    return true;
   }
 
   private syncExternalStores(
@@ -2565,9 +2817,26 @@ export class SettingsStore {
     };
     apply(document.documentElement);
     if (document.body) {
+      if (
+        this.domContentLoadedHandler &&
+        typeof window !== 'undefined' &&
+        typeof window.removeEventListener === 'function'
+      ) {
+        window.removeEventListener('DOMContentLoaded', this.domContentLoadedHandler);
+        this.domContentLoadedHandler = null;
+      }
       apply(document.body);
-    } else if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-      window.addEventListener('DOMContentLoaded', () => apply(document.body), { once: true });
+    } else if (
+      !this.domContentLoadedHandler &&
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      const onDomReady = () => {
+        this.domContentLoadedHandler = null;
+        apply(document.body);
+      };
+      this.domContentLoadedHandler = onDomReady;
+      window.addEventListener('DOMContentLoaded', onDomReady, { once: true });
     }
 
     if (typeof document.querySelector === 'function') {
