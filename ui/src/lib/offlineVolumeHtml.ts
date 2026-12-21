@@ -43,6 +43,15 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 const ownGet = (obj: Record<string, unknown>, key: string): unknown =>
   Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+const safeStr = (value: unknown, fallback = ''): string => {
+  if (value === null || value === undefined || typeof value === 'symbol') return fallback;
+  if (typeof value === 'string') return value;
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
+};
 
 function validateCamera(raw: unknown): ExportCube['camera'] | null {
   if (!isRecord(raw)) return null;
@@ -139,18 +148,18 @@ export function parseExportCube(raw: unknown): ExportCube | string {
   const g = isRecord(gRaw) ? gRaw : {};
   const gId = ownGet(g, 'id');
   const gZ = ownGet(g, 'z');
-  const field = String(ownGet(raw, 'field') ?? '');
+  const field = safeStr(ownGet(raw, 'field'));
   const labelRaw = ownGet(raw, 'label');
   return {
     n: core.n,
     half: core.half,
-    level: String(ownGet(raw, 'level') ?? ''),
+    level: safeStr(ownGet(raw, 'level')),
     data: core.data,
     stride: core.stride,
     mask: core.mask,
     field,
-    label: String(labelRaw ?? field),
-    units: String(ownGet(raw, 'units') ?? ''),
+    label: safeStr(labelRaw, field),
+    units: safeStr(ownGet(raw, 'units')),
     vmin: core.vmin,
     vmax: core.vmax,
     lo: core.lo,
@@ -158,12 +167,12 @@ export function parseExportCube(raw: unknown): ExportCube | string {
     opacity: core.opacity,
     volK: core.volK,
     volGain: core.volGain,
-    cmap: String(ownGet(raw, 'cmap') ?? ''),
+    cmap: safeStr(ownGet(raw, 'cmap')),
     lut: core.lut,
     camera: core.camera,
     galaxy: {
-      sim: String(ownGet(g, 'sim') ?? ''),
-      id: typeof gId === 'number' ? (Number.isFinite(gId) ? gId : '') : String(gId ?? ''),
+      sim: safeStr(ownGet(g, 'sim')),
+      id: typeof gId === 'number' ? (Number.isFinite(gId) ? gId : '') : safeStr(gId),
       z: finite(gZ) ? gZ : null,
     },
   };
@@ -180,7 +189,7 @@ function toBase64(bytes: Uint8Array): string {
 }
 
 const escHtml = (s: unknown) =>
-  String(s ?? '').replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] as string);
+  safeStr(s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch] as string);
 
 /** Escaped units with exponents as superscripts (cm^-3 -> cm<sup>-3</sup>). */
 const unitsHtml = (u: unknown) => escHtml(u).replace(/\^\{?(-?\d+(?:\.\d+)?)\}?/g, '<sup>$1</sup>');
@@ -189,10 +198,10 @@ export function offlineVolumeFilename(c: ExportCube): string {
   const rec = isRecord(c) ? c : {};
   const gRaw = ownGet(rec, 'galaxy');
   const g = isRecord(gRaw) ? gRaw : {};
-  const sim = String(ownGet(g, 'sim') ?? '');
+  const sim = safeStr(ownGet(g, 'sim'));
   const idRaw = ownGet(g, 'id');
-  const id = typeof idRaw === 'number' && !Number.isFinite(idRaw) ? '' : String(idRaw ?? '');
-  const field = String(ownGet(rec, 'field') ?? '');
+  const id = typeof idRaw === 'number' && !Number.isFinite(idRaw) ? '' : safeStr(idRaw);
+  const field = safeStr(ownGet(rec, 'field'));
   const slug = `${sim}-${id}-${field}`
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
@@ -213,7 +222,7 @@ export function buildOfflineVolumeHtml(c: ExportCube): string {
   }
   const gRaw = ownGet(c, 'galaxy');
   const g = isRecord(gRaw) ? gRaw : {};
-  const sim = String(ownGet(g, 'sim') ?? '');
+  const sim = safeStr(ownGet(g, 'sim'));
   const gIdRaw = ownGet(g, 'id');
   const gId =
     typeof gIdRaw === 'number'
@@ -221,13 +230,13 @@ export function buildOfflineVolumeHtml(c: ExportCube): string {
         ? String(gIdRaw)
         : ''
       : gIdRaw !== null && gIdRaw !== undefined && gIdRaw !== ''
-        ? String(gIdRaw)
+        ? safeStr(gIdRaw)
         : '';
   const gZ = ownGet(g, 'z');
-  const label = String(ownGet(c, 'label') ?? '');
-  const units = String(ownGet(c, 'units') ?? '');
-  const level = String(ownGet(c, 'level') ?? '');
-  const cmap = String(ownGet(c, 'cmap') ?? '');
+  const label = safeStr(ownGet(c, 'label'));
+  const units = safeStr(ownGet(c, 'units'));
+  const level = safeStr(ownGet(c, 'level'));
+  const cmap = safeStr(ownGet(c, 'cmap'));
   const meta = {
     n: core.n,
     half: core.half,

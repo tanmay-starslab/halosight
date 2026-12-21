@@ -136,16 +136,42 @@ function nonNegIntOrNull(value: unknown): number | null {
   return n !== null ? Math.round(n) : null;
 }
 
-const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/;
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const PATH_TRAVERSAL_SEG_RE = /(?:^|[/\\])\.\.(?:$|[/\\])/;
+const ENCODED_PATH_TRAVERSAL_RE =
+  /(?:^|[/\\]|%2f|%5c)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:$|[/\\ ?#]|%2f|%5c)/i;
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:[/\\]/;
+
+function hasTraversalSegment(path: string): boolean {
+  if (PATH_TRAVERSAL_SEG_RE.test(path) || ENCODED_PATH_TRAVERSAL_RE.test(path)) {
+    return true;
+  }
+  try {
+    const decoded = decodeURIComponent(path);
+    if (decoded !== path) {
+      return PATH_TRAVERSAL_SEG_RE.test(decoded) || ENCODED_PATH_TRAVERSAL_RE.test(decoded);
+    }
+  } catch {
+    return true;
+  }
+  return false;
+}
 
 function sanitizePackDir(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed) return null;
-  if (CONTROL_CHARS_RE.test(trimmed)) return null;
+  if (hasControlChars(trimmed)) return null;
   if (PATH_TRAVERSAL_SEG_RE.test(trimmed)) return null;
   if (URI_SCHEME_RE.test(trimmed) && !WINDOWS_DRIVE_RE.test(trimmed)) return null;
   return trimmed;
@@ -155,7 +181,7 @@ function isSafePackFilename(raw: unknown): raw is string {
   if (typeof raw !== 'string') return false;
   const trimmed = raw.trim();
   if (!trimmed) return false;
-  if (CONTROL_CHARS_RE.test(trimmed)) return false;
+  if (hasControlChars(trimmed)) return false;
   if (PATH_TRAVERSAL_SEG_RE.test(trimmed)) return false;
   if (URI_SCHEME_RE.test(trimmed) && !WINDOWS_DRIVE_RE.test(trimmed)) return false;
   return true;
@@ -165,9 +191,9 @@ function normalizePackApiBase(apiBase: string): string | null {
   if (typeof apiBase !== 'string') return null;
   const trimmed = apiBase.trim();
   if (trimmed === '') return '';
-  if (CONTROL_CHARS_RE.test(trimmed)) return null;
+  if (hasControlChars(trimmed)) return null;
   if (trimmed.includes('\\')) return null;
-  if (/(?:^|[/])(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:$|[/ ?#])/i.test(trimmed)) return null;
+  if (hasTraversalSegment(trimmed)) return null;
   if (trimmed.startsWith('/')) {
     if (trimmed.startsWith('//')) return null;
     if (trimmed.includes('?') || trimmed.includes('#')) return null;
@@ -178,7 +204,7 @@ function normalizePackApiBase(apiBase: string): string | null {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     if (parsed.username || parsed.password) return null;
     if (parsed.search || parsed.hash) return null;
-    if (PATH_TRAVERSAL_SEG_RE.test(parsed.pathname)) return null;
+    if (hasTraversalSegment(parsed.pathname)) return null;
     return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
   } catch {
     return null;
@@ -317,8 +343,9 @@ export function buildOfflinePacksStatusSummary(opts: {
     const valid = ownGet(entry, 'valid');
     if (valid === false) return false;
     if (valid !== undefined && valid !== true) return false;
-    if (valid === true) return true;
     const filename = ownGet(entry, 'filename');
+    if (filename !== undefined && !isSafePackFilename(filename)) return false;
+    if (valid === true) return true;
     if (isSafePackFilename(filename)) return true;
     return Array.isArray(ownGet(entry, 'entries'));
   };

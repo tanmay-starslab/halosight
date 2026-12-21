@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import {
   buildCsvContent,
+  copyTextToClipboard,
   copyTextWithFeedback,
   downloadCsvFile,
   downloadJsonFile,
@@ -614,18 +615,116 @@ describe('render.export UI helpers audit — offline HTML export hardening', () 
     }
 
     // XSS in title, units, cmap, galaxy.sim, galaxy.id, and NaN galaxy.z in direct buildOfflineVolumeHtml call
+    const scriptOpen = '<' + 'script>';
+    const scriptClose = '</' + 'script>';
     const xssHtml = buildOfflineVolumeHtml({
       ...valid,
       label: '" onclick="alert(1)',
-      units: 'cm^-3<script>alert(2)</script>',
+      units: `cm^-3${scriptOpen}alert(2)${scriptClose}`,
       cmap: '<img src=x onerror=alert(3)>',
       galaxy: { sim: '<svg/onload=alert(4)>', id: Number.NaN, z: Number.NaN },
     });
-    assert.ok(!xssHtml.includes('<script>alert(2)'));
+    assert.ok(!xssHtml.includes(`${scriptOpen}alert(2)`));
     assert.ok(!xssHtml.includes('<img src=x'));
     assert.ok(!xssHtml.includes('<svg/onload='));
     assert.ok(!xssHtml.includes('aria-label="" onclick='));
     assert.ok(!xssHtml.includes('z = NaN'));
     assert.ok(xssHtml.includes('cm<sup>-3</sup>&lt;script&gt;'));
+
+    // Null-prototype and throwing toString() objects in string fields do not throw TypeError
+    const nullProto = Object.create(null) as string;
+    const throwingObj = {
+      toString() {
+        throw new Error('bad toString');
+      },
+    } as unknown as string;
+    const parsedWeird = parseExportCube({
+      ...makeRawCube(),
+      label: nullProto,
+      units: throwingObj,
+      galaxy: { sim: nullProto, id: throwingObj, z: 0.25 },
+    });
+    assert.ok(typeof parsedWeird !== 'string');
+    assert.equal(parsedWeird.label, 'OVI');
+    assert.equal(parsedWeird.units, '');
+    assert.equal(parsedWeird.galaxy.sim, '');
+    assert.equal(parsedWeird.galaxy.id, '');
+    assert.doesNotThrow(() =>
+      buildOfflineVolumeHtml({
+        ...valid,
+        label: nullProto,
+        units: throwingObj,
+        cmap: nullProto,
+        level: throwingObj,
+        field: nullProto,
+        galaxy: { sim: throwingObj, id: nullProto, z: 0.5 },
+      }),
+    );
+    assert.equal(
+      offlineVolumeFilename({
+        ...valid,
+        field: nullProto,
+        galaxy: { sim: throwingObj, id: nullProto, z: 0.5 },
+      }),
+      'halosight-3d-view.html',
+    );
+  });
+
+  it('copyTextToClipboard cleans up textarea via removeChild fallback even when execCommand throws', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const origDoc = Object.getOwnPropertyDescriptor(g, 'document');
+    const origNav = Object.getOwnPropertyDescriptor(g, 'navigator');
+    let removedByParent = false;
+    const fakeTa = {
+      value: '',
+      style: {} as Record<string, string>,
+      parentNode: null as unknown,
+      setAttribute() {},
+      focus() {},
+      select() {},
+    };
+    const body = {
+      appendChild(el: typeof fakeTa) {
+        el.parentNode = body;
+      },
+      removeChild(el: typeof fakeTa) {
+        if (el === fakeTa) {
+          removedByParent = true;
+          el.parentNode = null;
+        }
+      },
+    };
+    Object.defineProperty(g, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {},
+    });
+    Object.defineProperty(g, 'document', {
+      configurable: true,
+      writable: true,
+      value: {
+        body,
+        createElement: () => fakeTa,
+        execCommand() {
+          throw new Error('execCommand blocked');
+        },
+      },
+    });
+    try {
+      const ok = await copyTextToClipboard('test-payload');
+      assert.equal(ok, false);
+      assert.equal(removedByParent, true);
+    } finally {
+      if (origDoc) {
+        Object.defineProperty(g, 'document', origDoc);
+      } else {
+        delete g.document;
+      }
+      if (origNav) {
+        Object.defineProperty(g, 'navigator', origNav);
+      } else {
+        delete g.navigator;
+      }
+    }
   });
 });

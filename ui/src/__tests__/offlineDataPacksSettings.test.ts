@@ -742,9 +742,15 @@ describe('R8 Track 7: offlineDataPacks hardening (corrupt metadata, URL/path val
       'http://user:pass@127.0.0.1:8790',
       'http://127.0.0.1:8790/../secret',
       'http://127.0.0.1:8790/%2e%2e/secret',
+      'http://127.0.0.1:8790/..%2fsecret',
+      'http://127.0.0.1:8790/%2e%2e%2fsecret',
+      'http://127.0.0.1:8790/..%5csecret',
+      'http://127.0.0.1:8790/%252e%252e%252fsecret',
       'http://127.0.0.1:8790?x=1',
       '/api\r\n/bad',
       '/../escape',
+      '/proxy%2f..%2fsecret',
+      '/proxy%2f%2e%2e',
     ]) {
       const res = await probeOfflinePacksStatus(badBase, countingFetch);
       assert.equal(res.serverReachable, false, `must reject unsafe apiBase: ${badBase}`);
@@ -790,7 +796,7 @@ describe('R8 Track 7: offlineDataPacks hardening (corrupt metadata, URL/path val
     });
     assert.equal(winDir.cacheDir, 'C:\\Users\\astro\\cgs-packs');
 
-    // Traversal preview filename must not trigger previewPackReady
+    // Traversal preview filename must not trigger previewPackReady or localPackCount
     const traversalPreview = buildOfflinePacksStatusSummary({
       telemetry: null,
       packStatus: {
@@ -801,6 +807,7 @@ describe('R8 Track 7: offlineDataPacks hardening (corrupt metadata, URL/path val
       preferLocalPacks: true,
     });
     assert.equal(traversalPreview.previewPackReady, false);
+    assert.equal(traversalPreview.localPackCount, 0);
   });
 
   it('uses prototype-safe lookups and halts pagination when server stalls with zero new entries', async () => {

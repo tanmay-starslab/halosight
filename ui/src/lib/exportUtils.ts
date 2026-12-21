@@ -22,12 +22,38 @@ const DEFAULT_MAX_FILENAME_LENGTH = 200;
  * - Truncates to `maxLength` while preserving a short trailing extension
  * - Falls back to `fallback` when the result is empty or has no alphanumeric characters
  */
-const UNSAFE_FILENAME_CTRL_RE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g;
+function isUnsafeFilenameControlCode(code: number): boolean {
+  return (
+    code <= 0x1f ||
+    (code >= 0x7f && code <= 0x9f) ||
+    (code >= 0x202a && code <= 0x202e) ||
+    (code >= 0x2066 && code <= 0x2069)
+  );
+}
+
+function stripUnsafeFilenameControls(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    if (!isUnsafeFilenameControlCode(value.charCodeAt(i))) {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
+function removeDomElement(el: Element | null): void {
+  if (!el) return;
+  if (typeof el.remove === 'function') {
+    el.remove();
+  } else if (el.parentNode && typeof el.parentNode.removeChild === 'function') {
+    el.parentNode.removeChild(el);
+  }
+}
 
 function sanitizeSingleFilename(raw: unknown, maxLength: number): string | null {
   if (typeof raw !== 'string') return null;
 
-  const withoutControls = raw.replace(UNSAFE_FILENAME_CTRL_RE, '');
+  const withoutControls = stripUnsafeFilenameControls(raw);
   const trimmed = withoutControls.trim();
   if (!trimmed) return null;
 
@@ -234,7 +260,7 @@ export function triggerBlobDownload(
     a.click();
   } finally {
     try {
-      a?.remove();
+      removeDomElement(a);
     } catch {
       // ignore DOM teardown errors so URL revocation still runs
     }
@@ -376,7 +402,7 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     return false;
   } finally {
     try {
-      ta?.remove();
+      removeDomElement(ta);
     } catch {
       // ignore teardown errors
     }
