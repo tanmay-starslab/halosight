@@ -245,9 +245,10 @@ fn parse_scale(raw: Option<&str>, object_id: &str) -> AtlasScale {
 ///   `wibking_hydro1000_solar_circle` unmagnetized control `flags=3074`)
 /// - CosmicGrain II GADGET-4 Milky Way-analog live-dust patch
 ///   (`zenodo:24602201`, `cosmicgrain_cg10_z0`, 2,660 SPH cells, tracked elements, `flags=3654`)
-/// - Dhandha, Faes & Smith (2024) AREPO decaying molecular cloud turbulence hub patch
-///   (`zenodo:8176097`, `bundle_dhandha_m57_s1000`, 278,717 Voronoi cells, `SGChem`, `code_id=11`, `flags=3074`)
-const ISM_THE_WELL_LIVE_RAW_IDS: [&str; 9] = [
+/// - Dhandha, Faes & Smith (2024) AREPO decaying molecular cloud turbulence hub patches
+///   (`zenodo:8176097`, `bundle_dhandha_m57_s1000` mixed 2:1 turbulence, 278,717 Voronoi cells,
+///   and `bundle_dhandha_s57_s1000` purely solenoidal companion, 316,090 Voronoi cells; `SGChem`, `code_id=11`, `flags=3074`)
+const ISM_THE_WELL_LIVE_RAW_IDS: [&str; 10] = [
     "supernova_explosion_64_t29",
     "supernova_explosion_64_t58",
     "turbulence_gravity_cooling_rho4p45_Z1_T100_t49",
@@ -257,6 +258,7 @@ const ISM_THE_WELL_LIVE_RAW_IDS: [&str; 9] = [
     "wibking_hydro1000_solar_circle",
     "cosmicgrain_cg10_z0",
     "bundle_dhandha_m57_s1000",
+    "bundle_dhandha_s57_s1000",
 ];
 
 /// Returns `true` when `raw_id` is one of the live `CC-BY-4.0` 3D ISM `gas.cgs1` bundles in
@@ -2812,7 +2814,7 @@ mod tests {
     /// `turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49`,
     /// `turbulence_gravity_cooling_rho0p445_Z1_T1000_t49`,
     /// `wibking_mhd570_solar_circle`, `wibking_hydro1000_solar_circle`,
-    /// `cosmicgrain_cg10_z0`, and `bundle_dhandha_m57_s1000`) from
+    /// `cosmicgrain_cg10_z0`, `bundle_dhandha_m57_s1000`, and `bundle_dhandha_s57_s1000`) from
     /// `tanmay-starslab/ism-the-well-web-0` must resolve cleanly (prefixed `ism-`, unprefixed,
     /// and with `scale: "ISM"`), while keeping existing `ism-atlas-3d` objects on `ism-atlas-3d`
     /// and respecting explicit custom `base_url` overrides.
@@ -2831,6 +2833,7 @@ mod tests {
             "wibking_hydro1000_solar_circle",
             "cosmicgrain_cg10_z0",
             "bundle_dhandha_m57_s1000",
+            "bundle_dhandha_s57_s1000",
         ] {
             let want = format!("{prefix}ism-the-well-web-0/resolve/main/{raw}/gas.cgs1");
             let prefixed_id = format!("ism-{raw}");

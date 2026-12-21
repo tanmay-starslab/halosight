@@ -32,6 +32,7 @@ EXPECTED_WELL_IDS = [
     "wibking_hydro1000_solar_circle",
     "cosmicgrain_cg10_z0",
     "bundle_dhandha_m57_s1000",
+    "bundle_dhandha_s57_s1000",
 ]
 
 
@@ -61,6 +62,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                 "ism-wibking-krumholz-2023-mw-hydro",
                 "ism-cosmicgrain-ii-cg10",
                 "ism-dhandha-2024-arepo-m57",
+                "ism-dhandha-2024-arepo-s57",
             )
         }
         self.card = (ROOT / "docs" / "dataset_cards" / "ism-the-well-web-0.md").read_text(
@@ -94,6 +96,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                 "ism-wibking-krumholz-2023-mw-hydro",
                 "ism-cosmicgrain-ii-cg10",
                 "ism-dhandha-2024-arepo-m57",
+                "ism-dhandha-2024-arepo-s57",
             ],
         )
         self.assertEqual(rcb_json["hf_repo"], "tanmay-starslab/ism-the-well-web-0")
@@ -157,7 +160,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                     self.assertEqual(b["geometry"], "native_gadget4_sph_cells")
                     self.assertEqual(b["flags"], 3654)
                     self.assertEqual(b["code_id"], 1)
-                elif oid == "bundle_dhandha_m57_s1000":
+                elif oid in ("bundle_dhandha_m57_s1000", "bundle_dhandha_s57_s1000"):
                     self.assertEqual(b["geometry"], "native_arepo_voronoi_cells")
                     self.assertEqual(b["flags"], 3074)
                     self.assertEqual(b["code_id"], 11)
@@ -225,9 +228,11 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "PartType6",
             "43,258",
             "278,717",
+            "316,090",
             "SGChem",
             "code_id=11",
             "516",
+            "952",
             "0.3785",
         ):
             self.assertIn(needle, caveats_text)
@@ -252,6 +257,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "wibking_hydro1000_solar_circle",
             "cosmicgrain_cg10_z0",
             "bundle_dhandha_m57_s1000",
+            "bundle_dhandha_s57_s1000",
             "10.5281/zenodo.4744917",
             "10.1093/mnras/stac2648",
             "arXiv:2105.04136",
@@ -315,6 +321,10 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "bundle_dhandha_m57_s1000",
             "42a7e3d0a8530de12d45d1563246dcab20a8396dea902b2f638269e7abc498fd",
             "30dfcf297588fbeeac1541d5fd3c980e9943e84fc3791c7b9949b99ed109cb73",
+            "bundle_dhandha_s57_s1000",
+            "ab42595bafc6bada77017ef76a8346fc4f0dc1eea67b2313ac30c588a27ac7b5",
+            "7df32ce38be9ef47e45e9bd2e4e4e57c79154f3305c1b5d42a1e753a2789b857",
+            "81a21aa4446325d645a2f7075b594e2fd3c9f21ff400a11bc0f6160ce226ccb9",
             "10.5281/zenodo.4744917",
             "10.1093/mnras/stac2648",
             "arXiv:2105.04136",
