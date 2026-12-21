@@ -1402,7 +1402,12 @@ export class TngApiTab {
 
     this.onDocKeyDownBound = (e: KeyboardEvent) => {
       if (this.destroyed) return;
-      if (e.key === 'Escape' && !e.defaultPrevented && !this.salsaInfoPopoverEl.hidden && !hasOpenModalOverlay()) {
+      if (
+        e.key === 'Escape' &&
+        !e.defaultPrevented &&
+        this.isSalsaPopoverVisibleForInteraction() &&
+        !hasOpenModalOverlay(this.getOwnOverlayScope())
+      ) {
         consumeEscapeEvent(e);
         this.closeSalsaInfoPopover();
         this.salsaInfoBtn.focus();
@@ -2179,6 +2184,7 @@ export class TngApiTab {
     this.keyStatusEl.hidden = false;
     this.keyStatusEl.dataset.statusKind = kind;
     this.keyStatusEl.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    this.keyStatusEl.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
     this.keyStatusEl.classList.toggle('is-success', kind === 'success');
     this.keyStatusEl.classList.toggle('is-error', kind === 'error');
     this.keyStatusEl.classList.toggle('is-loading', kind === 'loading');
@@ -2241,6 +2247,7 @@ export class TngApiTab {
     this.statusBoxEl.hidden = false;
     this.statusBoxEl.dataset.statusKind = kind;
     this.statusBoxEl.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    this.statusBoxEl.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
     this.statusBoxEl.classList.toggle('is-error', kind === 'error');
     this.statusBoxEl.classList.toggle('is-success', kind === 'success');
     this.statusTextEl.textContent = this.sanitizeDetailText(message, kind === 'error' ? 'Request failed' : '');
@@ -2927,11 +2934,39 @@ export class TngApiTab {
     return this.loadMode;
   }
 
-  private closeSalsaInfoPopover(): void {
+  closeSalsaInfoPopover(): void {
     if (!this.salsaInfoPopoverEl.hidden) {
       this.salsaInfoPopoverEl.hidden = true;
       this.salsaInfoBtn.setAttribute('aria-expanded', 'false');
     }
+  }
+
+  dismissSalsaInfoPopover(): boolean {
+    if (!this.isSalsaPopoverVisibleForInteraction()) return false;
+    if (hasOpenModalOverlay(this.getOwnOverlayScope())) return false;
+    this.closeSalsaInfoPopover();
+    this.salsaInfoBtn.focus();
+    return true;
+  }
+
+  private getOwnOverlayScope(): HTMLElement | null {
+    return (
+      this.el.closest<HTMLElement>(
+        '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay',
+      ) ?? this.el.closest<HTMLElement>('[role="dialog"][aria-modal="true"]')
+    );
+  }
+
+  private isSalsaPopoverVisibleForInteraction(): boolean {
+    if (this.destroyed || !this.salsaInfoPopoverEl || this.salsaInfoPopoverEl.hidden) return false;
+    if (!this.el.isConnected) return false;
+    const scope = this.getOwnOverlayScope();
+    if (scope) {
+      if (this.el.hidden) return false;
+      if (scope.hidden || scope.getAttribute('aria-hidden') === 'true') return false;
+      if (scope.classList.contains('modal-backdrop') && !scope.classList.contains('open')) return false;
+    }
+    return true;
   }
 
   private applyLoadMode(): void {
@@ -3163,6 +3198,7 @@ export class TngApiTab {
     this.salsaStatusBoxEl.hidden = false;
     this.salsaStatusBoxEl.dataset.status = kind;
     this.salsaStatusBoxEl.setAttribute('role', kind === 'error' ? 'alert' : 'status');
+    this.salsaStatusBoxEl.setAttribute('aria-live', kind === 'error' ? 'assertive' : 'polite');
     this.salsaStatusTextEl.textContent = this.sanitizeDetailText(message, kind === 'error' ? 'Request failed' : '');
   }
 
@@ -3898,11 +3934,16 @@ export class TngApiTab {
         ?.addEventListener('click', () => {
           if (this.destroyed) return;
           uisfx.play('select');
-          if (hasSelectOption(this.simSelect, item.sim)) {
-            this.simSelect.value = item.sim;
-            this.populateSalsaConfigsForSelectedSim(false);
-            this.populateSalsaIntegralFields();
+          if (!hasSelectOption(this.simSelect, item.sim)) {
+            this.setSalsaStatus(
+              `Cached SALSA entry simulation "${item.sim}" is not available in the current selection.`,
+              'error',
+            );
+            return;
           }
+          this.simSelect.value = item.sim;
+          this.populateSalsaConfigsForSelectedSim(false);
+          this.populateSalsaIntegralFields();
           if (item.snap !== null) {
             this.snapNumInput.value = String(item.snap);
             this.snapPresetSelect.value = hasSelectOption(this.snapPresetSelect, String(item.snap))
@@ -3949,7 +3990,11 @@ export class TngApiTab {
     if (this.apiKeyInput && this.keyVisible) {
       this.keyVisible = false;
       this.apiKeyInput.type = 'password';
-      this.toggleKeyVisBtn?.setAttribute('aria-pressed', 'false');
+      if (this.toggleKeyVisBtn) {
+        this.toggleKeyVisBtn.innerHTML = iconSvg('eye', 14);
+        this.toggleKeyVisBtn.setAttribute('aria-label', 'Show API key');
+        this.toggleKeyVisBtn.setAttribute('aria-pressed', 'false');
+      }
     }
     if (this.onDocClickBound) {
       document.removeEventListener('click', this.onDocClickBound);

@@ -29,7 +29,7 @@ import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
 import { formatSimCodeLabel, resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 interface FsEntry {
   name: string;
@@ -1048,7 +1048,7 @@ export class Hdf5Modal {
         this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         this.restoreFocusOnClose = true;
         (this._focusTrap ??= new ModalFocusTrap(this.el, {
-          onEscape: () => this.close(),
+          onEscape: () => this.handleEscape(),
         })).activate({ focusFirst: false });
         this.renderLoadFeedback();
         this.feedbackEl.classList.remove('is-error');
@@ -1064,6 +1064,8 @@ export class Hdf5Modal {
         this.openAbortCtrl = null;
         this.openReqId++;
         this.tngTab.stopArchivePolling();
+        this.tngTab.closeSalsaInfoPopover();
+        this.dreamsTab.closeInfoPopover();
         const shouldRestore = this.restoreFocusOnClose;
         this.restoreFocusOnClose = true;
         const opener = this.openerEl;
@@ -1110,6 +1112,19 @@ export class Hdf5Modal {
     }
   }
 
+  private handleEscape(): void {
+    if (hasOpenModalOverlay(this.el)) {
+      return;
+    }
+    if (this.activeTab === 'dreams' && this.dreamsTab.dismissInfoPopover()) {
+      return;
+    }
+    if (this.activeTab === 'tng' && this.tngTab.dismissSalsaInfoPopover()) {
+      return;
+    }
+    this.close();
+  }
+
   close(opts?: { silent?: boolean }): void {
     this.restoreFocusOnClose = !opts?.silent;
     this._focusTrap?.deactivate({ restoreFocus: false });
@@ -1128,6 +1143,8 @@ export class Hdf5Modal {
     this.tngTab.el.hidden = tab !== 'tng';
     this.catalogsPaneEl.hidden = tab !== 'catalogs';
     this.dreamsTab.el.hidden = tab !== 'dreams';
+    if (tab !== 'tng') this.tngTab.closeSalsaInfoPopover();
+    if (tab !== 'dreams') this.dreamsTab.closeInfoPopover();
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]')), (btn) => btn.dataset.simTab === tab);
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.simTab === tab);
@@ -2736,6 +2753,7 @@ export class Hdf5Modal {
   destroy(): void {
     this.close({ silent: true });
     this.tngTab?.destroy();
+    this.dreamsTab?.destroy();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this._unsubStore?.();

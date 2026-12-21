@@ -93,9 +93,8 @@ export class DreamsProjectTab {
         this.destroyed ||
         ev.key !== 'Escape' ||
         ev.defaultPrevented ||
-        !this.infoPopoverEl ||
-        this.infoPopoverEl.hidden ||
-        hasOpenModalOverlay()
+        !this.isPopoverVisibleForInteraction() ||
+        hasOpenModalOverlay(this.getOwnOverlayScope())
       ) {
         return;
       }
@@ -130,10 +129,38 @@ export class DreamsProjectTab {
     return this.lastPlan;
   }
 
-  private closeInfoPopover(): void {
+  closeInfoPopover(): void {
     if (!this.infoPopoverEl || this.infoPopoverEl.hidden) return;
     this.infoPopoverEl.hidden = true;
     this.infoBtn?.setAttribute('aria-expanded', 'false');
+  }
+
+  dismissInfoPopover(): boolean {
+    if (!this.isPopoverVisibleForInteraction()) return false;
+    if (hasOpenModalOverlay(this.getOwnOverlayScope())) return false;
+    this.closeInfoPopover();
+    this.infoBtn?.focus();
+    return true;
+  }
+
+  private getOwnOverlayScope(): HTMLElement | null {
+    return (
+      this.el.closest<HTMLElement>(
+        '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay',
+      ) ?? this.el.closest<HTMLElement>('[role="dialog"][aria-modal="true"]')
+    );
+  }
+
+  private isPopoverVisibleForInteraction(): boolean {
+    if (this.destroyed || !this.infoPopoverEl || this.infoPopoverEl.hidden) return false;
+    if (!this.el.isConnected) return false;
+    const scope = this.getOwnOverlayScope();
+    if (scope) {
+      if (this.el.hidden) return false;
+      if (scope.hidden || scope.getAttribute('aria-hidden') === 'true') return false;
+      if (scope.classList.contains('modal-backdrop') && !scope.classList.contains('open')) return false;
+    }
+    return true;
   }
 
   private sanitizeDisplayText(raw: string): string {
@@ -356,11 +383,13 @@ export class DreamsProjectTab {
         this.feedbackEl.textContent = 'Copied.';
         this.feedbackEl.classList.remove('is-error');
         this.feedbackEl.setAttribute('role', 'status');
+        this.feedbackEl.setAttribute('aria-live', 'polite');
       } catch {
         if (this.destroyed) return;
         this.feedbackEl.textContent = 'Copy failed. Select the command and copy it by hand.';
         this.feedbackEl.classList.add('is-error');
         this.feedbackEl.setAttribute('role', 'alert');
+        this.feedbackEl.setAttribute('aria-live', 'assertive');
       }
     });
 

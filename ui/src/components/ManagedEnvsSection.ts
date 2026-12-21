@@ -131,10 +131,11 @@ export class ManagedEnvsSection {
       const ctrl = new AbortController();
       this.refreshAbort = ctrl;
       try {
-        this.status = await fetchEnvs(true, { signal: ctrl.signal, refresh: force });
+        const nextStatus = await fetchEnvs(true, { signal: ctrl.signal, refresh: force });
         if (this.destroyed || ctrl.signal.aborted) return;
+        this.status = nextStatus;
         this.loadError = null;
-        for (const g of this.status.groups) {
+        for (const g of nextStatus.groups) {
           if (g.op && !this.runs.has(g.id)) void this.follow(g.id, g.op.id);
         }
       } catch (err) {
@@ -171,7 +172,7 @@ export class ManagedEnvsSection {
       return;
     }
     if (action === 'clear-cache') {
-      if (this.clearingCache || this.runs.size > 0) return;
+      if (this.clearingCache || this.runs.size > 0 || this.pendingActions.size > 0 || this.loading !== null) return;
       this.clearConfirmRemove();
       this.clearingCache = true;
       this.render();
@@ -351,9 +352,8 @@ export class ManagedEnvsSection {
     const failed = !run ? envFailure(g, this.lastLog.get(g.id)) : undefined;
     const errorLine = failed ? `<div class="settings-env-error" role="alert">${escapeHtml(failed.error)}</div>` : '';
     const log = run?.log ?? failed?.log ?? [];
-    const pkgs = Array.isArray(g.packages) ? g.packages : [];
+    const pkgs = (Array.isArray(g.packages) ? g.packages : []).filter((p) => p && typeof p.name === 'string');
     const pkgRows = pkgs
-      .filter((p) => p && typeof p.name === 'string')
       .map(
         (p) =>
           `<li><span>${escapeHtml(p.name)}</span><span class="mono">${escapeHtml(p.installed_version ?? p.version ?? '')}${p.git ? ' (git)' : ''}</span></li>`,

@@ -2,8 +2,10 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { withDom } from '../test/domHarness';
 import { DreamsProjectTab } from '../components/DreamsProjectTab';
+import { Hdf5Modal } from '../components/Hdf5Modal';
 import { TngApiTab } from '../components/TngApiTab';
 import { ManagedEnvsSection } from '../components/ManagedEnvsSection';
+import { store } from '../state/store';
 import {
   clearTngApiKey,
   resetTngKeyStateForTests,
@@ -245,6 +247,108 @@ describe('DreamsProjectTab hardening', () => {
       }
     });
   });
+
+  it('wires Hdf5Modal.destroy() to dreamsTab.destroy() and dismisses DREAMS/TNG popovers on Escape inside Hdf5Modal', async () => {
+    await withDom(async ({ document, window }) => {
+      const prevFetch = globalThis.fetch;
+      let abortedDreamsReq = false;
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/dreams/globus-plan')) {
+          init?.signal?.addEventListener('abort', () => {
+            abortedDreamsReq = true;
+          });
+          return new Promise<Response>(() => {});
+        }
+        return jsonResponse({ error: 'mocked unavailable' }, 503);
+      }) as typeof fetch;
+
+      const modal = new Hdf5Modal();
+      document.body.appendChild(modal.el);
+      try {
+        modal.open('dreams');
+        assert.equal(store.get().hdf5ModalOpen, true);
+
+        const dreamsInfoBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="dreams-info"]')!;
+        const dreamsPopover = modal.el.querySelector<HTMLElement>('[data-slot="dreams-info-popover"]')!;
+        dreamsInfoBtn.click();
+        assert.equal(dreamsPopover.hidden, false);
+
+        // First Escape inside Hdf5Modal dismisses the DREAMS popover and keeps Hdf5Modal open
+        const esc1 = new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
+        dreamsInfoBtn.dispatchEvent(esc1 as unknown as Event);
+        assert.equal(dreamsPopover.hidden, true, 'first Escape inside Hdf5Modal must close DREAMS popover');
+        assert.equal(dreamsInfoBtn.getAttribute('aria-expanded'), 'false');
+        assert.equal(store.get().hdf5ModalOpen, true, 'Hdf5Modal must stay open when popover is dismissed');
+        assert.ok(document.activeElement === dreamsInfoBtn, 'focus must return to DREAMS info button');
+
+        // Unrelated modal overlay above Hdf5Modal still blocks popover dismissal
+        dreamsInfoBtn.click();
+        assert.equal(dreamsPopover.hidden, false);
+        const unrelatedOverlay = document.createElement('div');
+        unrelatedOverlay.className = 'modal-backdrop open';
+        unrelatedOverlay.setAttribute('role', 'dialog');
+        unrelatedOverlay.setAttribute('aria-modal', 'true');
+        document.body.appendChild(unrelatedOverlay);
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(dreamsPopover.hidden, false, 'unrelated modal overlay must block popover Escape');
+        unrelatedOverlay.remove();
+
+        // Switching away from DREAMS tab closes the popover automatically
+        modal.setActiveTab('tng');
+        assert.equal(dreamsPopover.hidden, true, 'switching tabs must close DREAMS popover');
+
+        // Same Escape dismissal works for TngApiTab SALSA info popover inside Hdf5Modal
+        const salsaInfoBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="tng-salsa-info"]')!;
+        const salsaPopover = modal.el.querySelector<HTMLElement>('[data-slot="tng-salsa-info-popover"]')!;
+        salsaInfoBtn.click();
+        assert.equal(salsaPopover.hidden, false);
+        salsaInfoBtn.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(salsaPopover.hidden, true, 'Escape inside Hdf5Modal must close SALSA popover');
+        assert.equal(store.get().hdf5ModalOpen, true);
+        assert.ok(document.activeElement === salsaInfoBtn);
+
+        // Second Escape (with no popover open) closes Hdf5Modal
+        salsaInfoBtn.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(store.get().hdf5ModalOpen, false, 'second Escape must close Hdf5Modal');
+
+        // Re-open DREAMS tab, open popover, start in-flight globus plan request, then destroy Hdf5Modal
+        modal.open('dreams');
+        dreamsInfoBtn.click();
+        const destInput = modal.el.querySelector<HTMLInputElement>('[data-slot="dreams-dest-input"]')!;
+        destInput.value = '/scratch/user/dreams';
+        destInput.dispatchEvent(new Event('input', { bubbles: true }));
+        const checkBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="dreams-generate-plan"]')!;
+        checkBtn.click();
+        await flush(5);
+
+        modal.destroy();
+        assert.equal(abortedDreamsReq, true, 'Hdf5Modal.destroy() must abort active DREAMS plan request');
+
+        // Stale document Escape / click after Hdf5Modal.destroy() must not focus detached infoBtn
+        const outsideBtn = document.createElement('button');
+        outsideBtn.type = 'button';
+        document.body.appendChild(outsideBtn);
+        outsideBtn.focus();
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        document.body.dispatchEvent(new window.MouseEvent('click', { bubbles: true }) as unknown as Event);
+        assert.ok(document.activeElement === outsideBtn, 'destroyed DreamsProjectTab must not steal focus');
+      } finally {
+        store.patch({ hdf5ModalOpen: false });
+        await flush(10);
+        modal.destroy();
+        globalThis.fetch = prevFetch;
+      }
+    });
+  });
 });
 
 describe('TngApiTab hardening', () => {
@@ -376,6 +480,7 @@ describe('TngApiTab hardening', () => {
         await flush(20);
         const keyStatus = tab.el.querySelector<HTMLElement>('[data-slot="tng-key-status"]')!;
         assert.equal(keyStatus.getAttribute('role'), 'alert');
+        assert.equal(keyStatus.getAttribute('aria-live'), 'assertive');
         assert.ok(!(keyStatus.textContent ?? '').includes(dummyKey));
         assert.ok((keyStatus.textContent ?? '').includes('[redacted]'));
         assert.equal(keyStatus.querySelectorAll('script').length, 0);
@@ -385,6 +490,7 @@ describe('TngApiTab hardening', () => {
         const statusBox = tab.el.querySelector<HTMLElement>('[data-slot="tng-status-box"]')!;
         const statusText = tab.el.querySelector<HTMLElement>('[data-slot="tng-status-text"]')!;
         assert.equal(statusBox.getAttribute('role'), 'alert');
+        assert.equal(statusBox.getAttribute('aria-live'), 'assertive');
         assert.ok(!(statusText.textContent ?? '').includes(dummyKey));
         assert.ok(!(statusText.textContent ?? '').includes('unit-search-demo'));
 
@@ -483,9 +589,11 @@ describe('TngApiTab hardening', () => {
           assert.ok(!cachedText.includes('111'), 'stale metadata response must be dropped');
 
           // Reveal key, schedule paste timer, and trigger a blob download before destroy()
-          tab.el.querySelector<HTMLButtonElement>('[data-action="tng-toggle-key-vis"]')!.click();
+          const toggleKeyBtn = tab.el.querySelector<HTMLButtonElement>('[data-action="tng-toggle-key-vis"]')!;
+          toggleKeyBtn.click();
           const keyInput = tab.el.querySelector<HTMLInputElement>('[data-slot="tng-api-key"]')!;
           assert.equal(keyInput.type, 'text');
+          assert.equal(toggleKeyBtn.getAttribute('aria-label'), 'Hide API key');
           keyInput.value = 'paste-after-destroy-val';
           keyInput.dispatchEvent(new Event('paste', { bubbles: true }));
 
@@ -495,6 +603,8 @@ describe('TngApiTab hardening', () => {
           tab.destroy();
           await flush(15);
           assert.equal(keyInput.type, 'password', 'destroy() must re-mask revealed API key input');
+          assert.equal(toggleKeyBtn.getAttribute('aria-label'), 'Show API key');
+          assert.equal(toggleKeyBtn.getAttribute('aria-pressed'), 'false');
           assert.equal(ls.getItem('cgs_tng_api_key'), null, 'cancelled paste timer must not write storage');
           assert.deepEqual(revokedUrls, ['blob:unit-test-download-1'], 'destroy() must revoke pending blob URL');
 
@@ -531,6 +641,8 @@ describe('TngApiTab hardening', () => {
         };
         const simSelect = tab.el.querySelector<HTMLSelectElement>('[data-slot="tng-sim-select"]')!;
         const initialSim = simSelect.value;
+        const rayIdxInput = tab.el.querySelector<HTMLInputElement>('[data-slot="tng-salsa-ray-index"]')!;
+        const initialRayIdx = rayIdxInput.value;
         internal.salsaCachedEntries = [
           {
             sim: 'NonExistentSim',
@@ -546,6 +658,11 @@ describe('TngApiTab hardening', () => {
         tab.el.querySelector<HTMLButtonElement>('[data-action="tng-open-salsa-cached"]')!.click();
         await flush(10);
         assert.equal(simSelect.value, initialSim, 'missing option must not blank simSelect');
+        assert.equal(rayIdxInput.value, initialRayIdx, 'missing sim option must abort before mutating SALSA fields');
+        assert.equal(
+          tab.el.querySelector<HTMLElement>('[data-slot="tng-salsa-status-box"]')?.dataset.status,
+          'error',
+        );
 
         // Invalid cutout coordinates are rejected
         internal.setActiveCutoutPos('TNG50-1', 99, [NaN, 1, 2]);
@@ -810,7 +927,9 @@ describe('ManagedEnvsSection hardening', () => {
       try {
         await section.refresh(true);
 
-        // Selftest error is redacted and script-escaped
+        // Selftest error is redacted and script-escaped, and package summary excludes null entries
+        const summaryText = host.querySelector('.settings-env-details summary')?.textContent ?? '';
+        assert.equal(summaryText, '1 packages, 1 locked');
         const selftestEl = host.querySelector<HTMLElement>('.settings-env-selftest')!;
         assert.equal(selftestEl.querySelectorAll('script').length, 0);
         assert.ok((selftestEl.textContent ?? '').includes('[redacted]'));
