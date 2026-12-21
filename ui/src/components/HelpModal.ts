@@ -130,6 +130,13 @@ const HELP_TABS: HelpTabDef[] = [
   { id: 'credits', label: 'Data Credits' },
 ];
 
+function normalizeHelpTab(tab: unknown): HelpTabId {
+  if (typeof tab === 'string' && HELP_TABS.some((t) => t.id === tab)) {
+    return tab as HelpTabId;
+  }
+  return 'quickstart';
+}
+
 async function copyTextReliable(text: string): Promise<boolean> {
   if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try {
@@ -139,8 +146,10 @@ async function copyTextReliable(text: string): Promise<boolean> {
       // Fall through to execCommand fallback (e.g. non-secure http://127.0.0.1 context)
     }
   }
+  const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let ta: HTMLTextAreaElement | null = null;
   try {
-    const ta = document.createElement('textarea');
+    ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', 'true');
     ta.style.position = 'fixed';
@@ -149,10 +158,18 @@ async function copyTextReliable(text: string): Promise<boolean> {
     document.body.appendChild(ta);
     ta.select();
     const ok = document.execCommand('copy');
-    ta.remove();
     return ok;
   } catch {
     return false;
+  } finally {
+    ta?.remove();
+    if (prevActive && prevActive.isConnected && document.activeElement !== prevActive) {
+      try {
+        prevActive.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus restoration errors in mock DOMs
+      }
+    }
   }
 }
 
@@ -277,10 +294,15 @@ export class HelpModal {
   private cacheClearBtn!: HTMLButtonElement;
 
   private statsReqId = 0;
+  private statsAbortCtrl: AbortController | null = null;
+  private clearAbortCtrl: AbortController | null = null;
+  private copyTimers = new Map<HTMLButtonElement, number>();
   private lastStats: CacheStatsPayload | null = null;
   private clearState: 'idle' | 'confirm' | 'clearing' = 'idle';
   private clearConfirmTimer: number | null = null;
-  private openingFromMethod = false;
+  private isOpening = false;
+  private isClosing = false;
+  private destroyed = false;
 
   constructor() {
 
@@ -291,23 +313,23 @@ export class HelpModal {
     this.renderHelp();
 
     this._unsubStore = store.subscribe((state, changed) => {
+      if (this.destroyed) return;
       if (changed.has('helpModalOpen') && !state.helpModalOpen) {
         this._focusTrap?.deactivate({ restoreFocus: true });
+        this.cancelStatsRequest();
+        this.resetClearConfirm();
+        this.clearCopyTimers(true);
       }
       if (changed.has('helpModalOpen') || changed.has('helpTab')) {
         this.el.classList.toggle('open', state.helpModalOpen);
         this.el.setAttribute('aria-hidden', String(!state.helpModalOpen));
         if (state.helpModalOpen) {
           this.renderActiveTab(state.helpTab);
-          (this._focusTrap ??= new ModalFocusTrap(this.el, {
-            onEscape: () => this.close(),
-          })).activate();
-          if (changed.has('helpModalOpen') && !this.openingFromMethod) {
+          this.ensureFocusTrap().activate();
+          if (changed.has('helpModalOpen') && !this.isOpening) {
             this.resetClearConfirm();
             void this.refreshCacheStats();
           }
-        } else if (changed.has('helpModalOpen')) {
-          this.resetClearConfirm();
         }
       }
     });
@@ -317,35 +339,96 @@ export class HelpModal {
       this.el.classList.add('open');
       this.el.setAttribute('aria-hidden', 'false');
       this.renderActiveTab(initial.helpTab);
-      (this._focusTrap ??= new ModalFocusTrap(this.el, {
-        onEscape: () => this.close(),
-      })).activate();
+      this.ensureFocusTrap().activate();
       this.resetClearConfirm();
       void this.refreshCacheStats();
     }
   }
 
+  private ensureFocusTrap(): ModalFocusTrap {
+    return (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    }));
+  }
+
+  private cancelStatsRequest(): void {
+    this.statsReqId += 1;
+    if (this.statsAbortCtrl) {
+      const ctrl = this.statsAbortCtrl;
+      this.statsAbortCtrl = null;
+      ctrl.abort();
+    }
+  }
+
+  private setTempButtonLabel(
+    btn: HTMLButtonElement,
+    tempLabel: string,
+    defaultLabel: string,
+    delayMs: number,
+  ): void {
+    const prevTimer = this.copyTimers.get(btn);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
+      this.copyTimers.delete(btn);
+    }
+    if (this.destroyed || !btn.isConnected) return;
+    btn.textContent = tempLabel;
+    btn.dataset.defaultLabel = defaultLabel;
+    const timer = window.setTimeout(() => {
+      this.copyTimers.delete(btn);
+      if (!this.destroyed && btn.isConnected) {
+        btn.textContent = defaultLabel;
+      }
+    }, delayMs);
+    this.copyTimers.set(btn, timer);
+  }
+
+  private clearCopyTimers(resetLabels: boolean): void {
+    for (const [btn, timer] of this.copyTimers.entries()) {
+      window.clearTimeout(timer);
+      if (resetLabels && btn.isConnected && btn.dataset.defaultLabel) {
+        btn.textContent = btn.dataset.defaultLabel;
+      }
+    }
+    this.copyTimers.clear();
+  }
+
   open(tab?: HelpTabId): void {
-    this.openingFromMethod = true;
+    if (this.destroyed || this.isOpening || this.isClosing) return;
+    const wasOpen = this.el.classList.contains('open') && store.get().helpModalOpen;
+    const targetTab = normalizeHelpTab(tab ?? store.get().helpTab);
+    this.isOpening = true;
     try {
-      store.openHelp(tab ?? store.get().helpTab);
+      store.openHelp(targetTab);
     } finally {
-      this.openingFromMethod = false;
+      this.isOpening = false;
     }
-    if (store.get().helpModalOpen) {
-      this.el.setAttribute('aria-hidden', 'false');
-      (this._focusTrap ??= new ModalFocusTrap(this.el, {
-        onEscape: () => this.close(),
-      })).activate();
+    if (this.destroyed || !store.get().helpModalOpen) return;
+    this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    this.ensureFocusTrap().activate();
+    if (!wasOpen) {
+      this.resetClearConfirm();
+      void this.refreshCacheStats();
     }
-    this.resetClearConfirm();
-    void this.refreshCacheStats();
   }
 
   close(opts?: { silent?: boolean }): void {
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    this.resetClearConfirm();
-    store.patch({ helpModalOpen: false });
+    if (this.destroyed || this.isClosing) return;
+    this.isClosing = true;
+    try {
+      this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+      this.cancelStatsRequest();
+      this.resetClearConfirm();
+      this.clearCopyTimers(true);
+      this.el.classList.remove('open');
+      this.el.setAttribute('aria-hidden', 'true');
+      if (store.get().helpModalOpen) {
+        store.patch({ helpModalOpen: false });
+      }
+    } finally {
+      this.isClosing = false;
+    }
   }
 
   private renderHelp(): void {
@@ -414,10 +497,12 @@ export class HelpModal {
       btn.dataset.helpTab = tab.id;
       btn.textContent = tab.label;
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         if (store.get().helpTab !== tab.id) uisfx.play('select');
         store.patch({ helpTab: tab.id });
       });
       btn.addEventListener('keydown', (e) => {
+        if (this.destroyed) return;
         let nextIdx: number | null = null;
         if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
           nextIdx = (idx + 1) % HELP_TABS.length;
@@ -443,22 +528,28 @@ export class HelpModal {
 
     const headerCopyBtn = this.el.querySelector<HTMLButtonElement>('[data-action="copy-share-link"]');
     headerCopyBtn?.addEventListener('click', () => {
+      if (this.destroyed) return;
       void copyTextReliable(store.getShareableUrl()).then((ok) => {
+        if (this.destroyed || !headerCopyBtn.isConnected) return;
         uisfx.play(ok ? 'select' : 'click');
-        headerCopyBtn.textContent = ok ? 'Copied Link ✓' : 'Link Ready';
-        window.setTimeout(() => {
-          headerCopyBtn.textContent = 'Copy Link';
-        }, 2000);
+        this.setTempButtonLabel(
+          headerCopyBtn,
+          ok ? 'Copied Link ✓' : 'Link Ready',
+          'Copy Link',
+          2000,
+        );
       });
     });
 
     this.el.addEventListener('click', (e) => {
+      if (this.destroyed) return;
       if (e.target === this.el) {
         uisfx.play('popover-close');
         this.close();
       }
     });
     this.el.querySelector('[data-action="close-help"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('popover-close');
       this.close();
     });
@@ -489,8 +580,11 @@ export class HelpModal {
   }
 
   async refreshCacheStats(): Promise<CacheStatsPayload | null> {
-    const reqId = ++this.statsReqId;
+    if (this.destroyed) return null;
+    this.cancelStatsRequest();
+    const reqId = this.statsReqId;
     const controller = new AbortController();
+    this.statsAbortCtrl = controller;
     const timer = window.setTimeout(() => controller.abort(), 5000);
 
     try {
@@ -499,7 +593,7 @@ export class HelpModal {
         throw new Error(`HTTP ${res.status}`);
       }
       const raw = (await res.json()) as Partial<CacheStatsPayload>;
-      if (reqId !== this.statsReqId) return null;
+      if (this.destroyed || reqId !== this.statsReqId) return null;
 
       const cacheFiles = Math.max(0, Math.round(Number(raw.cache_files ?? 0)));
       const cacheMb = Math.max(0, Number(raw.cache_mb ?? 0));
@@ -535,7 +629,7 @@ export class HelpModal {
 
       return stats;
     } catch {
-      if (reqId !== this.statsReqId) return null;
+      if (this.destroyed || reqId !== this.statsReqId) return null;
       this.lastStats = null;
       this.cacheScalesEl.innerHTML = '';
       this.cacheScalesEl.hidden = true;
@@ -545,11 +639,14 @@ export class HelpModal {
       return null;
     } finally {
       window.clearTimeout(timer);
+      if (this.statsAbortCtrl === controller) {
+        this.statsAbortCtrl = null;
+      }
     }
   }
 
   private handleCacheClearClick(): void {
-    if (this.clearState === 'clearing') return;
+    if (this.destroyed || this.clearState === 'clearing') return;
 
     if (this.clearState === 'idle') {
       uisfx.play('click');
@@ -563,7 +660,7 @@ export class HelpModal {
       }
       this.clearConfirmTimer = window.setTimeout(() => {
         this.clearConfirmTimer = null;
-        if (this.clearState === 'confirm') {
+        if (!this.destroyed && this.clearState === 'confirm') {
           this.resetClearConfirm();
         }
       }, 4000);
@@ -579,6 +676,7 @@ export class HelpModal {
   }
 
   private async executeCacheClear(): Promise<void> {
+    if (this.destroyed) return;
     this.clearState = 'clearing';
     this.cacheClearBtn.disabled = true;
     this.cacheClearBtn.classList.remove('is-confirm');
@@ -587,6 +685,7 @@ export class HelpModal {
 
     const prevStats = this.lastStats;
     const controller = new AbortController();
+    this.clearAbortCtrl = controller;
     const timer = window.setTimeout(() => controller.abort(), 10000);
 
     try {
@@ -594,6 +693,7 @@ export class HelpModal {
         method: 'POST',
         signal: controller.signal,
       });
+      if (this.destroyed) return;
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -604,9 +704,14 @@ export class HelpModal {
       } catch {
         // Empty or non-JSON 2xx response
       }
+      if (this.destroyed) return;
+
+      const isOpen = store.get().helpModalOpen;
+      if (!isOpen) return;
 
       uisfx.play('select');
       const refreshed = await this.refreshCacheStats();
+      if (this.destroyed || !store.get().helpModalOpen) return;
 
       const explicitFiles = firstFiniteNumber(
         payload.cleared_files,
@@ -650,6 +755,7 @@ export class HelpModal {
 
       this.setCacheFeedback(`Cleared ${clearedFiles} files (${clearedMb.toFixed(1)} MB)`, 'ok');
     } catch (err) {
+      if (this.destroyed || !store.get().helpModalOpen) return;
       const msg =
         err instanceof Error && err.message.startsWith('HTTP ')
           ? `Cache clear failed (${err.message})`
@@ -657,27 +763,39 @@ export class HelpModal {
       this.setCacheFeedback(msg, 'error');
     } finally {
       window.clearTimeout(timer);
+      if (this.clearAbortCtrl === controller) {
+        this.clearAbortCtrl = null;
+      }
       this.clearState = 'idle';
-      this.cacheClearBtn.disabled = false;
-      this.cacheClearBtn.classList.remove('is-confirm');
-      this.cacheClearBtn.textContent = 'Clear SSD Cache';
-      this.cacheClearBtn.setAttribute(
-        'aria-label',
-        'Clear cached simulation and spectrum assets from local SSD',
-      );
+      if (!this.destroyed) {
+        this.cacheClearBtn.disabled = false;
+        this.cacheClearBtn.classList.remove('is-confirm');
+        this.cacheClearBtn.textContent = 'Clear SSD Cache';
+        this.cacheClearBtn.setAttribute(
+          'aria-label',
+          'Clear cached simulation and spectrum assets from local SSD',
+        );
+      }
     }
   }
 
   private renderActiveTab(tab: HelpTabId): void {
+    const safeTab = normalizeHelpTab(tab);
+    for (const [btn, timer] of this.copyTimers.entries()) {
+      if (!btn.isConnected || this.contentEl.contains(btn)) {
+        window.clearTimeout(timer);
+        this.copyTimers.delete(btn);
+      }
+    }
     this.tabListEl.querySelectorAll<HTMLButtonElement>('[data-help-tab]').forEach((btn) => {
-      const isActive = btn.dataset.helpTab === tab;
+      const isActive = btn.dataset.helpTab === safeTab;
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-selected', String(isActive));
       btn.tabIndex = isActive ? 0 : -1;
     });
 
-    this.contentEl.setAttribute('aria-labelledby', `help-tab-${tab}`);
-    this.contentEl.innerHTML = this.getTabHtml(tab);
+    this.contentEl.setAttribute('aria-labelledby', `help-tab-${safeTab}`);
+    this.contentEl.innerHTML = this.getTabHtml(safeTab);
     this.contentEl.scrollTop = 0;
     this.contentEl.classList.remove('help-tab-enter');
     void this.contentEl.offsetWidth;
@@ -686,12 +804,16 @@ export class HelpModal {
     const copyBtn = this.contentEl.querySelector<HTMLButtonElement>('[data-action="copy-bibtex"]');
     if (copyBtn) {
       copyBtn.addEventListener('click', () => {
+        if (this.destroyed) return;
         void copyTextReliable(BIBTEX_ALL).then((ok) => {
+          if (this.destroyed || !copyBtn.isConnected) return;
           uisfx.play(ok ? 'select' : 'click');
-          copyBtn.textContent = ok ? 'Copied BibTeX ✓' : 'Select & Copy Below';
-          window.setTimeout(() => {
-            copyBtn.textContent = 'Copy All BibTeX';
-          }, 2200);
+          this.setTempButtonLabel(
+            copyBtn,
+            ok ? 'Copied BibTeX ✓' : 'Select & Copy Below',
+            'Copy All BibTeX',
+            2200,
+          );
         });
       });
     }
@@ -701,20 +823,25 @@ export class HelpModal {
     );
     if (copyDeepLinkBtn) {
       copyDeepLinkBtn.addEventListener('click', () => {
+        if (this.destroyed) return;
         void copyTextReliable(store.getShareableUrl()).then((ok) => {
+          if (this.destroyed || !copyDeepLinkBtn.isConnected) return;
           uisfx.play(ok ? 'select' : 'click');
-          copyDeepLinkBtn.textContent = ok ? 'Copied Link ✓' : 'Copy Link';
-          window.setTimeout(() => {
-            copyDeepLinkBtn.textContent = 'Copy Shareable Link';
-          }, 2000);
+          this.setTempButtonLabel(
+            copyDeepLinkBtn,
+            ok ? 'Copied Link ✓' : 'Copy Link',
+            'Copy Shareable Link',
+            2000,
+          );
         });
       });
     }
   }
 
   private getTabHtml(tab: HelpTabId): string {
+    const safeTab = normalizeHelpTab(tab);
     const liveShareUrl = escapeHtml(store.getShareableUrl());
-    switch (tab) {
+    switch (safeTab) {
       case 'quickstart':
         return `
           <h3>Quick Start</h3>
@@ -842,13 +969,27 @@ export class HelpModal {
   }
 
   destroy(): void {
-    this.statsReqId += 1;
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.cancelStatsRequest();
+    if (this.clearAbortCtrl) {
+      const ctrl = this.clearAbortCtrl;
+      this.clearAbortCtrl = null;
+      ctrl.abort();
+    }
+    this.clearCopyTimers(false);
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.resetClearConfirm();
+    if (this.clearConfirmTimer !== null) {
+      window.clearTimeout(this.clearConfirmTimer);
+      this.clearConfirmTimer = null;
+    }
+    this.clearState = 'idle';
     this._unsubStore?.();
     this._unsubStore = null;
-    store.patch({ helpModalOpen: false });
+    if (store.get().helpModalOpen) {
+      store.patch({ helpModalOpen: false });
+    }
     this.el.remove();
   }
 }
