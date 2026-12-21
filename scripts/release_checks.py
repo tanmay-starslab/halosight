@@ -19,7 +19,7 @@ import argparse
 import base64
 import binascii
 import json
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
@@ -34,6 +34,18 @@ REQUIRED_UPDATER_TARGETS = (
 )
 
 
+def _reject_json_constant(token: str) -> None:
+    raise ValueError(f"non-finite JSON constant not allowed: {token!r}")
+
+
+def _parse_glibc_limit(raw: str) -> tuple[int, ...] | None:
+    cleaned = raw.strip()
+    parts = cleaned.split(".")
+    if not cleaned or any(not p.isascii() or not p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
 def check_ref(
     event: str,
     ref: str,
@@ -44,6 +56,8 @@ def check_ref(
     head_commit: str | None = None,
 ) -> str | None:
     """Return an error message, or None when the release may proceed."""
+    if not tag or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in tag) or "/" in tag:
+        return f"invalid release tag {tag!r}"
     if event == "push" and ref != f"refs/tags/{tag}":
         return f"pushed ref {ref} does not match the manifest version tag {tag}"
     if event == "workflow_dispatch" and ref != "refs/heads/main":
@@ -54,8 +68,8 @@ def check_ref(
         return f"release {tag} is already published; bump the version instead of replacing its assets"
     if state not in ("none", "draft"):
         return f"unknown release state {state}"
-    if event == "workflow_dispatch" and tag_commit:
-        resolved_tag = tag_commit.strip()
+    resolved_tag = (tag_commit or "").strip()
+    if event == "workflow_dispatch" and resolved_tag:
         resolved_head = (head_commit or "").strip()
         if not resolved_head or resolved_tag != resolved_head:
             return (
@@ -177,6 +191,23 @@ STANDALONE_INSTALLER_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]
         ("Linux .rpm", re.compile(r".*(?:amd64|x86_64|x64).*\.rpm$", re.I)),
     ),
 }
+_STANDALONE_INSTALLER_SPECS: dict[str, tuple[tuple[str, tuple[str, ...], str], ...]] = {
+    "darwin-aarch64": (
+        ("macOS arm64 .dmg", ("aarch64", "arm64"), ".dmg"),
+    ),
+    "darwin-x86_64": (
+        ("macOS x64 .dmg", ("x64", "x86_64"), ".dmg"),
+    ),
+    "windows-x86_64": (
+        ("Windows .msi", ("x64", "x86_64"), ".msi"),
+        ("Windows .exe", ("x64", "x86_64"), ".exe"),
+    ),
+    "linux-x86_64": (
+        ("Linux .AppImage", ("amd64", "x86_64", "x64"), ".appimage"),
+        ("Linux .deb", ("amd64", "x86_64", "x64"), ".deb"),
+        ("Linux .rpm", ("amd64", "x86_64", "x64"), ".rpm"),
+    ),
+}
 INSTALLER_EXTENSIONS = (".dmg", ".msi", ".exe", ".appimage", ".deb", ".rpm")
 
 
@@ -188,9 +219,15 @@ def _check_standalone_installers(
 ) -> str | None:
     file_names = [p.name for p in files]
     for target in required_targets:
-        patterns = STANDALONE_INSTALLER_PATTERNS.get(target, ())
-        for label, regex in patterns:
-            matches = [name for name in file_names if regex.match(name)]
+        specs = _STANDALONE_INSTALLER_SPECS.get(target)
+        if specs is None:
+            return f"unknown required standalone installer target {target!r}"
+        for label, arch_tokens, ext in specs:
+            matches = [
+                name
+                for name in file_names
+                if name.lower().endswith(ext) and any(tok in name.lower() for tok in arch_tokens)
+            ]
             if not matches:
                 return f"missing required standalone installer ({label}) for target {target!r}"
             if clean_version is not None and not any(clean_version in name for name in matches):
@@ -209,6 +246,18 @@ def _check_standalone_installers(
     return None
 
 
+def _safe_asset_name(raw_url: str) -> str | None:
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+        return None
+    parsed = urlparse(raw_url)
+    if parsed.query or parsed.fragment:
+        return None
+    name = unquote(PurePosixPath(parsed.path).name)
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name:
+        return None
+    return name
+
+
 def check_release_assets(
     assets_dir: Path,
     *,
@@ -220,18 +269,31 @@ def check_release_assets(
     """Verify downloaded release assets (installers, sizes, latest.json, and .sig files) before publishing."""
     if not assets_dir.is_dir():
         return f"release assets directory does not exist: {assets_dir}"
-    files = sorted((p for p in assets_dir.iterdir() if p.is_file()), key=lambda p: p.name)
+    resolved_dir = assets_dir.resolve()
+    try:
+        files = sorted((p for p in assets_dir.iterdir() if p.is_file()), key=lambda p: p.name)
+    except OSError as exc:
+        return f"cannot read release assets directory {assets_dir}: {exc}"
     if not files:
         return f"release assets directory is empty: {assets_dir}"
     for path in files:
-        if path.stat().st_size <= 0:
+        try:
+            size = path.stat().st_size
+        except OSError as exc:
+            return f"cannot stat release asset {path.name}: {exc}"
+        if size <= 0:
             return f"release asset is empty (0 bytes): {path.name}"
 
     clean_version: str | None = None
     if expected_version is not None:
         clean_version = expected_version.strip().lstrip("vV")
-        if not clean_version:
-            return "expected_version must not be empty"
+        if (
+            not clean_version
+            or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean_version)
+            or "/" in clean_version
+            or "\\" in clean_version
+        ):
+            return "expected_version must not be empty or contain path separators/whitespace"
 
     installer_err = _check_standalone_installers(
         files,
@@ -253,8 +315,11 @@ def check_release_assets(
     if not latest_path.is_file():
         return "missing latest.json updater manifest in release assets"
     try:
-        manifest = json.loads(latest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        manifest = json.loads(
+            latest_path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
         return f"invalid latest.json: {exc}"
     if not isinstance(manifest, dict):
         return "latest.json must be a JSON object"
@@ -290,15 +355,19 @@ def check_release_assets(
         sig_err = validate_minisign_signature(sig)
         if sig_err is not None:
             return f"latest.json platform {plat_key!r} invalid signature: {sig_err}"
-        asset_name = unquote(Path(urlparse(url).path).name)
-        if not asset_name:
-            return f"latest.json platform {plat_key!r} url has no filename: {url!r}"
-        asset_path = assets_dir / asset_name
+        asset_name = _safe_asset_name(url)
+        if asset_name is None:
+            return f"latest.json platform {plat_key!r} url has an invalid filename: {url!r}"
+        asset_path = (assets_dir / asset_name).resolve()
+        if asset_path.parent != resolved_dir:
+            return f"latest.json platform {plat_key!r} asset escapes release directory: {asset_name!r}"
         if not asset_path.is_file():
             return f"latest.json references missing asset {asset_name!r} for {plat_key!r}"
         if asset_path.stat().st_size <= 0:
             return f"latest.json references empty asset {asset_name!r} for {plat_key!r}"
-        sig_path = assets_dir / f"{asset_name}.sig"
+        sig_path = (assets_dir / f"{asset_name}.sig").resolve()
+        if sig_path.parent != resolved_dir:
+            return f"signature file escapes release directory for {plat_key!r}: {asset_name}.sig"
         if not sig_path.is_file():
             return f"missing signature file {asset_name}.sig for {plat_key!r}"
         if sig_path.stat().st_size <= 0:
@@ -330,20 +399,29 @@ def check_tauri_resources(tauri_conf_path: Path) -> str | None:
         return f"missing Tauri config: {tauri_conf_path}"
     try:
         conf = json.loads(tauri_conf_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return f"invalid Tauri config {tauri_conf_path}: {exc}"
     if not isinstance(conf, dict):
         return f"Tauri config {tauri_conf_path} must be a JSON object"
 
     base_dir = tauri_conf_path.resolve().parent
-    frontend_dist = conf.get("build", {}).get("frontendDist")
-    if not isinstance(frontend_dist, str) or not frontend_dist.strip():
+    build_cfg = conf.get("build")
+    if not isinstance(build_cfg, dict):
         return "tauri.conf.json is missing build.frontendDist"
-    dist_dir = (base_dir / frontend_dist).resolve()
+    frontend_dist = build_cfg.get("frontendDist")
+    if not isinstance(frontend_dist, str) or not frontend_dist.strip() or "\x00" in frontend_dist:
+        return "tauri.conf.json is missing build.frontendDist"
+    try:
+        dist_dir = (base_dir / frontend_dist).resolve()
+    except (OSError, ValueError) as exc:
+        return f"invalid build.frontendDist path {frontend_dist!r}: {exc}"
     if not (dist_dir / "index.html").is_file():
         return f"build.frontendDist is missing index.html: {dist_dir}"
 
-    resources = conf.get("bundle", {}).get("resources")
+    bundle_cfg = conf.get("bundle")
+    if not isinstance(bundle_cfg, dict):
+        return "tauri.conf.json bundle.resources must be an object or array"
+    resources = bundle_cfg.get("resources")
     if isinstance(resources, dict):
         src_paths = list(resources.keys())
     elif isinstance(resources, list):
@@ -354,17 +432,20 @@ def check_tauri_resources(tauri_conf_path: Path) -> str | None:
         return "tauri.conf.json bundle.resources is empty"
 
     for raw in src_paths:
-        if not isinstance(raw, str) or not raw.strip():
+        if not isinstance(raw, str) or not raw.strip() or "\x00" in raw:
             return f"invalid resource entry in tauri.conf.json: {raw!r}"
-        resolved = (base_dir / raw).resolve()
-        if resolved.is_dir():
-            if not any(resolved.iterdir()):
-                return f"bundled resource directory is empty: {raw} ({resolved})"
-        elif resolved.is_file():
-            if resolved.stat().st_size == 0:
-                return f"bundled resource file is empty: {raw} ({resolved})"
-        else:
-            return f"bundled resource path does not exist: {raw} ({resolved})"
+        try:
+            resolved = (base_dir / raw).resolve()
+            if resolved.is_dir():
+                if not any(resolved.iterdir()):
+                    return f"bundled resource directory is empty: {raw} ({resolved})"
+            elif resolved.is_file():
+                if resolved.stat().st_size == 0:
+                    return f"bundled resource file is empty: {raw} ({resolved})"
+            else:
+                return f"bundled resource path does not exist: {raw} ({resolved})"
+        except (OSError, ValueError) as exc:
+            return f"cannot inspect bundled resource {raw!r}: {exc}"
 
     return None
 
@@ -428,7 +509,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         payload = json.dumps(cfg, separators=(",", ":"))
         if args.out is not None:
-            args.out.write_text(payload, encoding="utf-8")
+            try:
+                args.out.write_text(payload, encoding="utf-8")
+            except OSError as exc:
+                print(f"::error::cannot write updater config {args.out}: {exc}", file=sys.stderr)
+                return 1
         print(f"Validated updater signing configuration ({len(args.pubkey.strip())} chars).")
         return 0
 
@@ -452,14 +537,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Verified Tauri frontendDist and bundle.resources in {args.conf}.")
         return 0
 
-    limit = tuple(int(p) for p in args.max.split("."))
+    limit = _parse_glibc_limit(args.max)
+    if limit is None:
+        print(f"::error::invalid --max GLIBC version {args.max!r}; expected dotted integers like 2.35", file=sys.stderr)
+        return 1
     worst: tuple[int, ...] = ()
     for path in args.files:
-        with open(path, "rb") as fh:
-            if fh.read(4) != b"\x7fELF":
-                print(f"{path}: not ELF, skipped")
-                continue
-        out = subprocess.run(["objdump", "-T", path], capture_output=True, text=True, check=True).stdout
+        try:
+            with open(path, "rb") as fh:
+                magic = fh.read(4)
+        except OSError as exc:
+            print(f"::error::cannot read {path}: {exc}", file=sys.stderr)
+            return 1
+        if magic != b"\x7fELF":
+            print(f"{path}: not ELF, skipped")
+            continue
+        try:
+            out = subprocess.run(["objdump", "-T", path], capture_output=True, text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"::error::objdump failed for {path}: {exc}", file=sys.stderr)
+            return 1
         need = max_glibc(out)
         print(f"{path}: needs GLIBC {_fmt(need) if need else 'none'}")
         if need and need > worst:

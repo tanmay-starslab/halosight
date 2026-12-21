@@ -23,30 +23,33 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
 
 
-def decode_binary_payload(raw: bytes) -> Any:
+def decode_binary_payload(raw: bytes | bytearray | memoryview) -> Any:
     """Decode a CGSBIN01 response body into plain JSON-compatible Python objects."""
-    if len(raw) < 12 or raw[:8] != _BINARY_MAGIC:
+    if not isinstance(raw, (bytes, bytearray, memoryview)):
+        raise ValueError("not a CGSBIN01 payload: expected bytes-like input")
+    buf = bytes(raw) if isinstance(raw, memoryview) else raw
+    if len(buf) < 12 or buf[:8] != _BINARY_MAGIC:
         raise ValueError("not a CGSBIN01 payload")
-    (head_len,) = struct.unpack_from("<I", raw, 8)
+    (head_len,) = struct.unpack_from("<I", buf, 8)
     start = 12 + head_len
-    if start > len(raw):
+    if start > len(buf):
         raise ValueError("CGSBIN01 header overruns the payload")
-    head = json.loads(raw[12:start].decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
+    head = json.loads(buf[12:start].decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
 
     def block(ref: Any) -> list[float | None] | None:
-        if not (isinstance(ref, list) and len(ref) == 3 and ref[0] in _BINARY_DTYPES):
+        if not (isinstance(ref, list) and len(ref) == 3 and isinstance(ref[0], str) and ref[0] in _BINARY_DTYPES):
             return None
         _, off, n = ref
         if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (off, n)):
             return None
         code, width = _BINARY_DTYPES[ref[0]]
         lo = start + off
-        if lo + n * width > len(raw):
+        if lo + n * width > len(buf):
             raise ValueError("CGSBIN01 block overruns the payload")
-        vals = array.array(code, raw[lo : lo + n * width])
+        vals = array.array(code, buf[lo : lo + n * width])
         if sys.byteorder != "little":
             vals.byteswap()
-        return [None if v != v else v for v in vals]
+        return [None if not math.isfinite(v) else v for v in vals]
 
     def walk(v: Any) -> Any:
         if isinstance(v, list):
@@ -69,11 +72,16 @@ _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}
 
 def _is_retryable_request(method: str, headers: Optional[Mapping[str, str]] = None) -> bool:
     """Return True if the HTTP method is idempotent or carries a non-empty Idempotency-Key."""
-    if method.upper() in _IDEMPOTENT_HTTP_METHODS:
+    if not isinstance(method, str):
+        return False
+    verb = method.strip().upper()
+    if not verb:
+        return False
+    if verb in _IDEMPOTENT_HTTP_METHODS:
         return True
     if headers:
         for k, v in headers.items():
-            if k.lower() == "idempotency-key" and str(v).strip():
+            if isinstance(k, str) and k.lower() == "idempotency-key" and isinstance(v, str) and v.strip():
                 return True
     return False
 
@@ -98,8 +106,10 @@ def validate_task_id(task_id: Any) -> str:
 
 
 def _validate_no_crlf(value: str, field_name: str = "value") -> str:
-    """Reject CR/LF characters to prevent HTTP/WebSocket header or request-line injection."""
-    if "\r" in value or "\n" in value:
+    """Reject CR/LF/NUL characters to prevent HTTP/WebSocket header or request-line injection."""
+    if not isinstance(value, str):
+        raise ValueError(f"Invalid {field_name}: expected a string")
+    if "\r" in value or "\n" in value or "\x00" in value:
         raise ValueError(f"Invalid {field_name}: CR/LF characters are not allowed")
     return value
 
@@ -108,7 +118,10 @@ def _validate_timeout(value: float, name: str = "timeout") -> float:
     """Validate that a timeout value is a finite positive number (rejecting booleans)."""
     if isinstance(value, bool):
         raise ValueError(f"{name} must be a finite positive number, got {value!r}")
-    val = float(value)
+    try:
+        val = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite positive number, got {value!r}") from exc
     if not math.isfinite(val) or val <= 0.0:
         raise ValueError(f"{name} must be a finite positive number, got {value!r}")
     return val
@@ -121,9 +134,17 @@ def _resolve_ssl_context(
     """Return explicit ssl_context or build one from ca_bundle / CGS_CA_BUNDLE env var."""
     if ssl_context is not None:
         return ssl_context
-    bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
+    raw_bundle = ca_bundle if ca_bundle is not None else os.environ.get("CGS_CA_BUNDLE")
+    if raw_bundle is None:
+        return None
+    bundle = os.fspath(raw_bundle)
+    if isinstance(bundle, str):
+        if "\x00" in bundle:
+            raise ValueError("Invalid CA bundle path: NUL byte is not allowed")
+        if ca_bundle is None:
+            bundle = bundle.strip()
     if bundle:
-        return ssl.create_default_context(cafile=os.fspath(bundle))
+        return ssl.create_default_context(cafile=bundle)
     return None
 
 
@@ -146,6 +167,8 @@ def validate_base_url(raw_url: str, *, allow_query: bool = True) -> str:
         )
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ValueError("Invalid CGS_URL: embedded credentials (userinfo) are not allowed")
+    if "\\" in parsed.netloc:
+        raise ValueError("Invalid CGS_URL: backslash is not allowed in host authority")
     if parsed.fragment or (not allow_query and parsed.query):
         raise ValueError("Invalid CGS_URL: query strings and fragments are not allowed")
     try:
@@ -159,6 +182,8 @@ def validate_base_url(raw_url: str, *, allow_query: bool = True) -> str:
 
 def validate_auth_token(auth_token: Optional[str]) -> Optional[str]:
     """Validate optional Bearer token (rejecting CR/LF injection; empty returns None)."""
+    if auth_token is not None and not isinstance(auth_token, str):
+        raise ValueError("Invalid CGS_AUTH_TOKEN: expected a string")
     if not auth_token:
         return None
     _validate_no_crlf(auth_token, "CGS_AUTH_TOKEN")
@@ -167,13 +192,19 @@ def validate_auth_token(auth_token: Optional[str]) -> Optional[str]:
 
 def _origin_tuple(url: str) -> Optional[tuple[str, str, int]]:
     """Return normalized (scheme, hostname, effective_port) for http(s) URLs, else None."""
-    parsed = urllib.parse.urlparse(url)
+    if not isinstance(url, str):
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return None
+    parsed = urllib.parse.urlparse(url.strip())
     scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
+    if scheme not in ("http", "https") or not parsed.hostname or "\\" in parsed.netloc:
         return None
     try:
         port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
     except ValueError:
+        return None
+    if not (1 <= port <= 65535):
         return None
     return (scheme, parsed.hostname.lower(), port)
 
@@ -188,6 +219,8 @@ def is_same_origin(request_url: str, base_url: str) -> bool:
 def attach_origin_scoped_auth(context: object, base_url: str, auth_token: str) -> Any:
     """Attach Authorization: Bearer <token> only to requests matching base_url's origin."""
     _validate_no_crlf(auth_token, "CGS_AUTH_TOKEN")
+    if not auth_token.strip():
+        raise ValueError("Invalid CGS_AUTH_TOKEN: token must not be empty")
     target_origin = _origin_tuple(validate_base_url(base_url))
     if target_origin is None:
         raise ValueError(f"Invalid server URL {base_url!r}")
