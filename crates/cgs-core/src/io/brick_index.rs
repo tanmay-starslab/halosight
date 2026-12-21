@@ -101,6 +101,34 @@ pub fn morton3_from_pos(pos: [f32; 3], domain_min: [f32; 3], domain_max: [f32; 3
     )
 }
 
+#[inline]
+fn f32_rounding_margin(v: f32) -> f64 {
+    let bits = v.abs().to_bits();
+    if bits == 0x7f7f_ffff {
+        (f32::from_bits(bits) as f64) - (f32::from_bits(bits - 1) as f64)
+    } else {
+        (f32::from_bits(bits + 1) as f64) - (f32::from_bits(bits) as f64)
+    }
+}
+
+#[inline]
+fn widen_f32_lower(v: f32) -> f64 {
+    if v.is_finite() {
+        (v as f64) - f32_rounding_margin(v)
+    } else {
+        v as f64
+    }
+}
+
+#[inline]
+fn widen_f32_upper(v: f32) -> f64 {
+    if v.is_finite() {
+        (v as f64) + f32_rounding_margin(v)
+    } else {
+        v as f64
+    }
+}
+
 /// Contiguous spatial brick inside one snapshot shard file.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SpatialBrick {
@@ -116,12 +144,15 @@ impl SpatialBrick {
     /// Axis-aligned bounding-box intersection test (inclusive of shared boundaries).
     #[inline]
     pub fn intersects_aabb(&self, min: [f32; 3], max: [f32; 3]) -> bool {
-        self.bbox_min[0] <= max[0]
-            && self.bbox_max[0] >= min[0]
-            && self.bbox_min[1] <= max[1]
-            && self.bbox_max[1] >= min[1]
-            && self.bbox_min[2] <= max[2]
-            && self.bbox_max[2] >= min[2]
+        (0..3).all(|a| {
+            self.bbox_min[a].is_finite()
+                && self.bbox_max[a].is_finite()
+                && self.bbox_min[a] <= self.bbox_max[a]
+                && min[a].is_finite()
+                && max[a].is_finite()
+                && self.bbox_min[a] <= max[a]
+                && self.bbox_max[a] >= min[a]
+        })
     }
 
     /// Geometric center of this brick's bounding box.
@@ -135,17 +166,27 @@ impl SpatialBrick {
     }
 
     #[inline]
-    fn min_dist_sq_periodic_f64(&self, center: [f64; 3], box_size: Option<f64>) -> f64 {
+    fn min_axis_dists_periodic_f64(
+        &self,
+        center: [f64; 3],
+        box_size: Option<f64>,
+        widen_f32_bounds: bool,
+    ) -> Option<[f64; 3]> {
         let periodic = box_size.filter(|l| l.is_finite() && *l > 0.0);
-        let mut dist2 = 0.0f64;
+        let mut dists = [0.0f64; 3];
         for axis in 0..3 {
             let c = center[axis];
-            let lo = self.bbox_min[axis] as f64;
-            let hi = self.bbox_max[axis] as f64;
-            if !c.is_finite() || !lo.is_finite() || !hi.is_finite() || lo > hi {
-                return f64::INFINITY;
+            let lo_f32 = self.bbox_min[axis];
+            let hi_f32 = self.bbox_max[axis];
+            if !c.is_finite() || !lo_f32.is_finite() || !hi_f32.is_finite() || lo_f32 > hi_f32 {
+                return None;
             }
-            let d = if let Some(l) = periodic {
+            let (lo, hi) = if widen_f32_bounds {
+                (widen_f32_lower(lo_f32), widen_f32_upper(hi_f32))
+            } else {
+                (lo_f32 as f64, hi_f32 as f64)
+            };
+            dists[axis] = if let Some(l) = periodic {
                 let b_span = hi - lo;
                 if !b_span.is_finite() || b_span >= l {
                     0.0
@@ -176,9 +217,35 @@ impl SpatialBrick {
             } else {
                 0.0
             };
-            dist2 += d * d;
         }
-        dist2
+        Some(dists)
+    }
+
+    #[inline]
+    fn min_dist_sq_periodic_f64(&self, center: [f64; 3], box_size: Option<f64>) -> Option<f64> {
+        let [dx, dy, dz] = self.min_axis_dists_periodic_f64(center, box_size, false)?;
+        Some(dx * dx + dy * dy + dz * dz)
+    }
+
+    #[inline]
+    fn intersects_sphere_f64(
+        &self,
+        center: [f64; 3],
+        radius: f64,
+        box_size: Option<f64>,
+        widen_f32_bounds: bool,
+    ) -> bool {
+        let Some([dx, dy, dz]) =
+            self.min_axis_dists_periodic_f64(center, box_size, widen_f32_bounds)
+        else {
+            return false;
+        };
+        let r2 = radius * radius;
+        if r2.is_finite() {
+            dx * dx + dy * dy + dz * dz <= r2
+        } else {
+            dx.hypot(dy).hypot(dz) <= radius
+        }
     }
 
     /// Squared minimum Euclidean distance from `center` to this brick's AABB,
@@ -188,7 +255,8 @@ impl SpatialBrick {
         self.min_dist_sq_periodic_f64(
             [center[0] as f64, center[1] as f64, center[2] as f64],
             box_size.map(|l| l as f64),
-        ) as f32
+        )
+        .unwrap_or(f64::INFINITY) as f32
     }
 }
 
@@ -335,13 +403,13 @@ impl BrickDirectory {
         let qmax = [min[0].max(max[0]), min[1].max(max[1]), min[2].max(max[2])];
 
         // Fast domain reject
-        if self.domain_min[0] > qmax[0]
-            || self.domain_max[0] < qmin[0]
-            || self.domain_min[1] > qmax[1]
-            || self.domain_max[1] < qmin[1]
-            || self.domain_min[2] > qmax[2]
-            || self.domain_max[2] < qmin[2]
-        {
+        if (0..3).any(|a| {
+            !self.domain_min[a].is_finite()
+                || !self.domain_max[a].is_finite()
+                || self.domain_min[a] > self.domain_max[a]
+                || self.domain_min[a] > qmax[a]
+                || self.domain_max[a] < qmin[a]
+        }) {
             return Vec::new();
         }
 
@@ -358,19 +426,18 @@ impl BrickDirectory {
         }
         let c64 = [center[0] as f64, center[1] as f64, center[2] as f64];
         let r64 = radius as f64;
-        let r2 = r64 * r64;
         let qmin = [center[0] - radius, center[1] - radius, center[2] - radius];
         let qmax = [center[0] + radius, center[1] + radius, center[2] + radius];
 
         if qmin.iter().all(|v| v.is_finite()) && qmax.iter().all(|v| v.is_finite()) {
             self.query_frustum_aabb(qmin, qmax)
                 .into_iter()
-                .filter(|b| b.min_dist_sq_periodic_f64(c64, None) <= r2)
+                .filter(|b| b.intersects_sphere_f64(c64, r64, None, false))
                 .collect()
         } else {
             self.bricks
                 .iter()
-                .filter(|b| b.min_dist_sq_periodic_f64(c64, None) <= r2)
+                .filter(|b| b.intersects_sphere_f64(c64, r64, None, false))
                 .collect()
         }
     }
@@ -392,11 +459,10 @@ impl BrickDirectory {
         }
         let c64 = [center[0] as f64, center[1] as f64, center[2] as f64];
         let r64 = radius as f64;
-        let r2 = r64 * r64;
         let periodic64 = periodic.map(|l| l as f64);
         self.bricks
             .iter()
-            .filter(|b| b.min_dist_sq_periodic_f64(c64, periodic64) <= r2)
+            .filter(|b| b.intersects_sphere_f64(c64, r64, periodic64, false))
             .collect()
     }
 
@@ -415,11 +481,10 @@ impl BrickDirectory {
             return (Vec::new(), Vec::new());
         }
         let periodic64 = box_size_kpc.filter(|l| l.is_finite() && *l > 0.0);
-        let r2 = radius_kpc * radius_kpc;
         let hits: Vec<SpatialBrick> = self
             .bricks
             .iter()
-            .filter(|b| b.min_dist_sq_periodic_f64(center_kpc, periodic64) <= r2)
+            .filter(|b| b.intersects_sphere_f64(center_kpc, radius_kpc, periodic64, true))
             .copied()
             .collect();
         let mut shard_ids: Vec<u32> = hits.iter().map(|b| b.shard_idx).collect();
@@ -445,10 +510,13 @@ impl BrickDirectory {
                 return Vec::new();
             }
             if (0..3).any(|a| {
-                !self.domain_min[a].is_finite()
-                    || !self.domain_max[a].is_finite()
-                    || (self.domain_min[a] as f64) > bbox[a + 3]
-                    || (self.domain_max[a] as f64) < bbox[a]
+                let dmin = self.domain_min[a];
+                let dmax = self.domain_max[a];
+                !dmin.is_finite()
+                    || !dmax.is_finite()
+                    || dmin > dmax
+                    || widen_f32_lower(dmin) > bbox[a + 3]
+                    || widen_f32_upper(dmax) < bbox[a]
             }) {
                 return Vec::new();
             }
@@ -457,22 +525,24 @@ impl BrickDirectory {
                 .iter()
                 .filter(|b| {
                     (0..3).all(|a| {
-                        let lo = b.bbox_min[a] as f64;
-                        let hi = b.bbox_max[a] as f64;
+                        let lo = b.bbox_min[a];
+                        let hi = b.bbox_max[a];
                         lo.is_finite()
                             && hi.is_finite()
                             && lo <= hi
-                            && lo <= bbox[a + 3]
-                            && hi >= bbox[a]
+                            && widen_f32_lower(lo) <= bbox[a + 3]
+                            && widen_f32_upper(hi) >= bbox[a]
                     })
                 })
                 .collect();
         };
 
-        let axis_overlaps = |b_lo: f64, b_hi: f64, q_lo: f64, q_hi: f64| -> bool {
-            if !b_lo.is_finite() || !b_hi.is_finite() || b_hi < b_lo {
+        let axis_overlaps = |b_lo_f32: f32, b_hi_f32: f32, q_lo: f64, q_hi: f64| -> bool {
+            if !b_lo_f32.is_finite() || !b_hi_f32.is_finite() || b_hi_f32 < b_lo_f32 {
                 return false;
             }
+            let b_lo = widen_f32_lower(b_lo_f32);
+            let b_hi = widen_f32_upper(b_hi_f32);
             let span = if q_lo <= q_hi {
                 let diff = q_hi - q_lo;
                 if !diff.is_finite() || diff >= l {
@@ -502,8 +572,8 @@ impl BrickDirectory {
             .filter(|b| {
                 (0..3).all(|axis| {
                     axis_overlaps(
-                        b.bbox_min[axis] as f64,
-                        b.bbox_max[axis] as f64,
+                        b.bbox_min[axis],
+                        b.bbox_max[axis],
                         bbox[axis],
                         bbox[axis + 3],
                     )
@@ -600,6 +670,13 @@ impl BrickDirectory {
 
     /// Write `.cgs-idx` sidecar atomically to disk via a temp file and rename in the same directory.
     pub fn write_to_file(&self, path: &Path) -> Result<(), IoError> {
+        let raw_bytes = path.as_os_str().as_encoded_bytes();
+        if raw_bytes.ends_with(b"/") || (cfg!(windows) && raw_bytes.ends_with(b"\\")) {
+            return Err(IoError::InvalidIndex(format!(
+                "invalid .cgs-idx output path: {}",
+                path.display()
+            )));
+        }
         let Some(file_name) = path.file_name().filter(|n| !n.is_empty()) else {
             return Err(IoError::InvalidIndex(format!(
                 "invalid .cgs-idx output path: {}",
@@ -772,10 +849,17 @@ impl BrickDirectory {
         };
 
         let mut trailing = [0u8; 1];
-        if reader.read(&mut trailing)? != 0 {
-            return Err(IoError::InvalidIndex(
-                "unexpected trailing bytes after .cgs-idx payload".into(),
-            ));
+        loop {
+            match reader.read(&mut trailing) {
+                Ok(0) => break,
+                Ok(_) => {
+                    return Err(IoError::InvalidIndex(
+                        "unexpected trailing bytes after .cgs-idx payload".into(),
+                    ));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err.into()),
+            }
         }
 
         let dir = Self {
@@ -1296,10 +1380,15 @@ mod tests {
         };
         let bdir = BrickDirectory::new([0.0; 3], [10.0; 3], 1, vec![brick]);
 
-        // Rejects directory / empty / parent-only paths cleanly.
+        // Rejects directory / empty / parent-only / trailing-separator paths cleanly.
         assert!(matches!(bdir.write_to_file(&dir), Err(IoError::InvalidIndex(_))));
         assert!(matches!(bdir.write_to_file(Path::new("")), Err(IoError::InvalidIndex(_))));
         assert!(matches!(bdir.write_to_file(Path::new("..")), Err(IoError::InvalidIndex(_))));
+        let trailing_slash = format!("{}/snap.cgs-idx/", dir.display());
+        assert!(matches!(
+            bdir.write_to_file(Path::new(&trailing_slash)),
+            Err(IoError::InvalidIndex(_))
+        ));
         assert!(matches!(BrickDirectory::read_from_file(&dir), Err(IoError::InvalidIndex(_))));
 
         // Atomic write roundtrip leaves no leftover .tmp files.
@@ -1314,5 +1403,179 @@ mod tests {
         assert!(leftovers.is_empty(), "unexpected tmp files: {leftovers:?}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_f64_queries_compensate_f32_rounded_bounds_including_f32_max() {
+        // Cell at (100.000001, 0, 0) rounds to 100.0f32 in upper bound;
+        // cell at (9.9999996, 0, 0) rounds to 10.0f32 in lower bound.
+        assert_eq!(100.000001_f64 as f32, 100.0_f32);
+        assert_eq!(9.9999996_f64 as f32, 10.0_f32);
+        let brick = SpatialBrick {
+            key: 0,
+            shard_idx: 0,
+            cell_offset: 0,
+            cell_count: 10,
+            bbox_min: [10.0f32, 0.0, 0.0],
+            bbox_max: [100.0f32, 1.0, 1.0],
+        };
+        let dir = BrickDirectory::new([10.0f32, 0.0, 0.0], [100.0f32, 1.0, 1.0], 1, vec![brick]);
+
+        // Upper boundary: sphere at (101.000001, 0, 0), radius 1.0 (non-periodic and periodic)
+        assert_eq!(
+            dir.query_shards_for_sphere([101.000001, 0.0, 0.0], 1.0, None).0,
+            vec![0]
+        );
+        assert_eq!(
+            dir.query_shards_for_sphere([101.000001, 0.0, 0.0], 1.0, Some(200.0)).0,
+            vec![0]
+        );
+        // Non-periodic and periodic AABB starting at 100.000001
+        assert_eq!(
+            dir.query_frustum_aabb_periodic([100.000001, 0.0, 0.0, 102.0, 1.0, 1.0], None)
+                .len(),
+            1
+        );
+        assert_eq!(
+            dir.query_frustum_aabb_periodic([100.000001, 0.0, 0.0, 102.0, 1.0, 1.0], Some(200.0))
+                .len(),
+            1
+        );
+
+        // Lower boundary: sphere at (8.9999996, 0, 0), radius 1.0 and AABB ending at 9.9999996
+        assert_eq!(
+            dir.query_shards_for_sphere([8.9999996, 0.0, 0.0], 1.0, None).0,
+            vec![0]
+        );
+        assert_eq!(
+            dir.query_frustum_aabb_periodic([8.0, 0.0, 0.0, 9.9999996, 1.0, 1.0], None)
+                .len(),
+            1
+        );
+        assert_eq!(
+            dir.query_frustum_aabb_periodic([8.0, 0.0, 0.0, 9.9999996, 1.0, 1.0], Some(200.0))
+                .len(),
+            1
+        );
+
+        // Outside the 1-ULP rounding margin still rejects
+        assert!(
+            dir.query_shards_for_sphere([101.001, 0.0, 0.0], 1.0, None)
+                .1
+                .is_empty()
+        );
+        assert!(
+            dir.query_frustum_aabb_periodic([100.001, 0.0, 0.0, 102.0, 1.0, 1.0], None)
+                .is_empty()
+        );
+
+        // Widened ±f32::MAX bounds stay finite in f64 and match queries at ±f32::MAX
+        assert!(widen_f32_lower(-f32::MAX).is_finite());
+        assert!(widen_f32_upper(f32::MAX).is_finite());
+        let extreme_brick = SpatialBrick {
+            key: 0,
+            shard_idx: 0,
+            cell_offset: 0,
+            cell_count: 1,
+            bbox_min: [-f32::MAX, 0.0, 0.0],
+            bbox_max: [f32::MAX, 1.0, 1.0],
+        };
+        let extreme_dir = BrickDirectory::new(
+            [-f32::MAX, 0.0, 0.0],
+            [f32::MAX, 1.0, 1.0],
+            1,
+            vec![extreme_brick],
+        );
+        assert_eq!(
+            extreme_dir
+                .query_shards_for_sphere([f32::MAX as f64, 0.5, 0.5], 1.0, None)
+                .0,
+            vec![0]
+        );
+        assert_eq!(
+            extreme_dir
+                .query_frustum_aabb_periodic(
+                    [f32::MAX as f64, 0.0, 0.0, (f32::MAX as f64) * 2.0, 1.0, 1.0],
+                    None,
+                )
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn test_query_shards_for_sphere_huge_radius_and_inverted_bricks() {
+        let valid_brick = SpatialBrick {
+            key: 0,
+            shard_idx: 0,
+            cell_offset: 0,
+            cell_count: 4,
+            bbox_min: [0.0, 0.0, 0.0],
+            bbox_max: [10.0, 10.0, 10.0],
+        };
+        let dir = BrickDirectory::new([0.0; 3], [10.0; 3], 1, vec![valid_brick]);
+
+        // Huge finite radius where radius^2 overflows f64::MAX must NOT match distant valid bricks
+        assert!(
+            dir.query_shards_for_sphere([1.0e308, 0.0, 0.0], 1.0e200, None)
+                .1
+                .is_empty()
+        );
+        assert!(
+            dir.query_shards_for_sphere([1.5e308, 1.5e308, 0.0], f64::MAX, None)
+                .1
+                .is_empty()
+        );
+        // Valid brick within huge finite radius still matches
+        assert_eq!(
+            dir.query_shards_for_sphere([1.0e200, 0.0, 0.0], 1.0e200, None)
+                .0,
+            vec![0]
+        );
+
+        // Corrupt bricks (NaN or inverted bbox) must NEVER match even with radius = f64::MAX
+        let corrupt_nan = BrickDirectory::new(
+            [0.0; 3],
+            [10.0; 3],
+            1,
+            vec![SpatialBrick {
+                bbox_min: [f32::NAN, 0.0, 0.0],
+                ..valid_brick
+            }],
+        );
+        assert!(
+            corrupt_nan
+                .query_shards_for_sphere([5.0, 5.0, 5.0], 1.0e200, None)
+                .1
+                .is_empty()
+        );
+        assert!(
+            corrupt_nan
+                .query_shards_for_sphere([5.0, 5.0, 5.0], f64::MAX, Some(100.0))
+                .1
+                .is_empty()
+        );
+
+        let corrupt_inverted = BrickDirectory::new(
+            [0.0; 3],
+            [10.0; 3],
+            1,
+            vec![SpatialBrick {
+                bbox_min: [20.0, 0.0, 0.0],
+                bbox_max: [10.0, 10.0, 10.0],
+                ..valid_brick
+            }],
+        );
+        assert!(
+            corrupt_inverted
+                .query_shards_for_sphere([15.0, 5.0, 5.0], f64::MAX, None)
+                .1
+                .is_empty()
+        );
+        assert!(
+            corrupt_inverted
+                .query_frustum_aabb([0.0, 0.0, 0.0], [30.0, 10.0, 10.0])
+                .is_empty()
+        );
     }
 }

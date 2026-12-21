@@ -271,7 +271,7 @@ impl DerivedDiskCache {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         opts.open(path)
     }
@@ -316,13 +316,13 @@ impl DerivedDiskCache {
             return None;
         };
         if !open_meta.is_file() || open_meta.len() > self.max_bytes {
-            if open_meta.len() > self.max_bytes {
+            if open_meta.is_file() && open_meta.len() > self.max_bytes {
                 let _ = fs::remove_file(&path);
             }
             self.drop_lru_entry(digest);
             return None;
         }
-        let cap = (open_meta.len() as usize).min(self.max_bytes.min(usize::MAX as u64) as usize);
+        let cap = open_meta.len().min(self.max_bytes).min(usize::MAX as u64) as usize;
         let mut buf = Vec::with_capacity(cap);
         if file
             .take(self.max_bytes.saturating_add(1))
@@ -348,7 +348,7 @@ impl DerivedDiskCache {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
         if let Ok(file) = opts.open(path) {
             let _ = file.set_modified(SystemTime::now());
