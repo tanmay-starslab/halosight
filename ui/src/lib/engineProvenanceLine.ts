@@ -20,8 +20,8 @@ export interface EngineProvenanceRecord {
 
 export const PROVENANCE_LINE_CLASS = 'hs-prov-line';
 
-const JOB_URL = /\/api\/labs\/jobs\/([A-Za-z0-9_-]+)(?:[?#]|$)/;
-const RUN_URL = /\/api\/toolkits\/([a-z0-9][a-z0-9_-]*)\/run(?:[?#]|$)/;
+const JOB_URL = /\/api\/labs\/jobs\/([A-Za-z0-9_-]+)$/;
+const RUN_URL = /\/api\/toolkits\/([a-z0-9][a-z0-9_-]*)\/run$/;
 const INSTALL_GROUP_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -130,21 +130,28 @@ function seconds(ms: number): string {
   return `${(safeMs / 1000).toFixed(safeMs < 9950 ? 1 : 0)} s`;
 }
 
+function sanitizeField(raw: string): string {
+  return sanitizeInline(raw.replace(/[|\u00b7\u2022]+/g, ' '));
+}
+
 function plainReason(reason: string): string {
   if (typeof reason !== 'string') return '';
-  return sanitizeInline(reason.replace(/[|\u00b7\u2022]+/g, ' '))
+  return sanitizeField(reason)
     .replace(/[.\s]+$/, '')
     .trim();
 }
 
 /** The sentence for a record. Never says upstream for a preview. */
 export function buildProvenanceLine(rec: EngineProvenanceRecord): string {
+  if (!isRecord(rec)) {
+    return 'Preview: built-in approximation, not the upstream package. Reason: no reason given';
+  }
+  const safeToolkit = typeof rec.toolkit === 'string' ? sanitizeField(rec.toolkit) : '';
   if (rec.kind === 'upstream') {
-    const pkg = typeof rec.package === 'string' ? sanitizeInline(rec.package) : '';
-    const fallbackPkg = sanitizeInline(getToolkitById(rec.toolkit)?.upstreamPackage ?? '');
-    const safeToolkit = sanitizeInline(rec.toolkit);
+    const pkg = typeof rec.package === 'string' ? sanitizeField(rec.package) : '';
+    const fallbackPkg = safeToolkit ? sanitizeField(getToolkitById(safeToolkit)?.upstreamPackage ?? '') : '';
     const name = pkg || fallbackPkg || safeToolkit || 'unknown package';
-    const verText = typeof rec.version === 'string' ? sanitizeInline(rec.version) : '';
+    const verText = typeof rec.version === 'string' ? sanitizeField(rec.version) : '';
     const ver = verText ? ` ${verText}` : '';
     return `Ran ${name}${ver}, upstream code, ${seconds(rec.run_ms)}`;
   }
@@ -246,8 +253,9 @@ export function installProvenanceLineHook(win: Window & typeof globalThis = wind
           : input && typeof (input as Request).url === 'string'
             ? (input as Request).url
             : '';
-    const runMatch = RUN_URL.exec(url);
-    const jobMatch = runMatch ? null : JOB_URL.exec(url);
+    const pathname = url.split(/[?#]/, 1)[0];
+    const runMatch = RUN_URL.exec(pathname);
+    const jobMatch = runMatch ? null : JOB_URL.exec(pathname);
     const m = runMatch ?? jobMatch;
     const isJob = jobMatch !== null;
     const host = m && win.document ? findHost(win.document) : null;

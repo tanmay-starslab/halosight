@@ -38,10 +38,18 @@ function sanitizeVersion(raw: string): string {
 }
 
 function isValidPackageItem(v: unknown): v is BackendPackageStatusItem {
-  return isRecord(v) && typeof v.id === 'string' && v.id.trim().length > 0;
+  return (
+    isRecord(v) &&
+    Object.hasOwn(v, 'id') &&
+    typeof v.id === 'string' &&
+    v.id.trim().length > 0
+  );
 }
 
 function isUpstreamExecutable(pkg: BackendPackageStatusItem): boolean {
+  if (!Object.hasOwn(pkg, 'upstream_exec')) {
+    return true;
+  }
   return (
     pkg.upstream_exec === undefined ||
     pkg.upstream_exec === null ||
@@ -131,7 +139,10 @@ export function matchPackagesForToolkit(
   return packages.filter((pkg) => {
     if (!isValidPackageItem(pkg)) return false;
     const pkgId = pkg.id.trim().toLowerCase();
-    const pkgToolkit = typeof pkg.toolkit_id === 'string' ? pkg.toolkit_id.trim().toLowerCase() : '';
+    const pkgToolkit =
+      Object.hasOwn(pkg, 'toolkit_id') && typeof pkg.toolkit_id === 'string'
+        ? pkg.toolkit_id.trim().toLowerCase()
+        : '';
     const pkgCanonical = normalizeBackendToolkitKey(pkgId);
     if (pkgId === rawKey || pkgCanonical === canonicalKey) {
       return true;
@@ -163,16 +174,17 @@ function cloneBackendsStatusPayload(
 ): BackendsStatusPayload | null {
   if (!isRecord(payload)) return null;
   const modes: Record<string, BackendExecutionMode> = {};
-  if (isRecord(payload.modes)) {
+  if (Object.hasOwn(payload, 'modes') && isRecord(payload.modes)) {
     for (const [key, value] of Object.entries(payload.modes)) {
       if (!PROTOTYPE_KEYS.has(key) && isValidMode(value)) {
         modes[key] = value;
       }
     }
   }
-  const packages: BackendPackageStatusItem[] = Array.isArray(payload.packages)
-    ? payload.packages.filter(isValidPackageItem).map((pkg) => ({ ...pkg }))
-    : [];
+  const packages: BackendPackageStatusItem[] =
+    Object.hasOwn(payload, 'packages') && Array.isArray(payload.packages)
+      ? payload.packages.filter(isValidPackageItem).map((pkg) => ({ ...pkg }))
+      : [];
   return {
     ...(payload as unknown as BackendsStatusPayload),
     modes,
@@ -188,8 +200,11 @@ function resolveModeForPackage(
   payload: BackendsStatusPayload | null,
   localModes: Record<string, BackendExecutionMode>,
 ): BackendExecutionMode {
-  const pkgId = typeof pkg.id === 'string' ? pkg.id.trim().toLowerCase() : '';
-  const pkgTk = typeof pkg.toolkit_id === 'string' ? pkg.toolkit_id.trim().toLowerCase() : '';
+  const pkgId = Object.hasOwn(pkg, 'id') && typeof pkg.id === 'string' ? pkg.id.trim().toLowerCase() : '';
+  const pkgTk =
+    Object.hasOwn(pkg, 'toolkit_id') && typeof pkg.toolkit_id === 'string'
+      ? pkg.toolkit_id.trim().toLowerCase()
+      : '';
 
   // Check package-specific override first, then toolkit-level keys that do not
   // belong to a sibling package in the same multi-package toolkit.
@@ -214,7 +229,7 @@ function resolveModeForPackage(
     if (serverMode) return serverMode;
   }
 
-  if (isValidMode(pkg.mode)) {
+  if (Object.hasOwn(pkg, 'mode') && isValidMode(pkg.mode)) {
     return pkg.mode;
   }
 
@@ -251,12 +266,10 @@ export function resolveToolkitBackendProvenance(
   const rawKey = safeToolkitId.trim().toLowerCase();
   const canonicalKey = normalizeBackendToolkitKey(rawKey);
   const validPayload =
-    isRecord(payload) && Array.isArray(payload.packages)
+    isRecord(payload) && Object.hasOwn(payload, 'packages') && Array.isArray(payload.packages)
       ? (payload as unknown as BackendsStatusPayload)
       : null;
   const matchedPkgs = validPayload ? matchPackagesForToolkit(safeToolkitId, validPayload.packages) : [];
-  const probeFailed = validPayload !== null && validPayload.ok === false && matchedPkgs.length === 0;
-  const probed = validPayload !== null && !probeFailed;
   const packageIds = matchedPkgs.map((p) => p.id);
 
   const pkgStates = matchedPkgs.map((pkg) => {
@@ -267,7 +280,7 @@ export function resolveToolkitBackendProvenance(
         .filter(Boolean),
     );
     const mode = resolveModeForPackage(pkg, rawKey, canonicalKey, otherPkgIds, validPayload, localModes);
-    const isInstalled = pkg.installed === true;
+    const isInstalled = Object.hasOwn(pkg, 'installed') && pkg.installed === true;
     return {
       pkg,
       mode,
@@ -279,10 +292,19 @@ export function resolveToolkitBackendProvenance(
   const installedStates = pkgStates.filter((s) => s.isInstalled);
   const nativeStates = pkgStates.filter((s) => s.isNative);
   const installed = installedStates.length > 0;
+  const probeFailed =
+    validPayload !== null &&
+    Object.hasOwn(validPayload, 'ok') &&
+    validPayload.ok === false &&
+    !installed;
+  const probed = validPayload !== null && !probeFailed;
 
   const pickVersion = (states: typeof pkgStates): string | null => {
     for (const s of states) {
-      const clean = typeof s.pkg.version === 'string' ? sanitizeVersion(s.pkg.version) : '';
+      const clean =
+        Object.hasOwn(s.pkg, 'version') && typeof s.pkg.version === 'string'
+          ? sanitizeVersion(s.pkg.version)
+          : '';
       const v = clean && clean.toLowerCase() !== 'installed' ? clean : '';
       if (v.length > 0) return v;
     }
@@ -423,9 +445,12 @@ export async function fetchBackendsStatus(
 
   const base = opts.apiBase ?? API_BASE;
   const url = force ? `${base}/api/backends/status?refresh=1` : `${base}/api/backends/status`;
-  const startGen = cacheGeneration;
+  const startGen = (cacheGeneration += 1);
 
   const markUnreachable = (): BackendsStatusPayload | null => {
+    if (cacheGeneration !== startGen) {
+      return cachedPayload;
+    }
     const changed = lastProbeReachable !== false;
     lastProbeReachable = false;
     if (changed) emitStatusChange();

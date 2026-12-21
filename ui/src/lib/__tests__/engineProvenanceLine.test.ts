@@ -260,6 +260,24 @@ describe('engine provenance line', () => {
       await w.fetch(new URL('http://localhost/api/labs/jobs/job_1'));
       assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-kind'), 'preview');
 
+      // Lab job URL whose query string mentions a toolkit /run URL must still match JOB_URL
+      nextBody = { job: { toolkit: 'pyneb', status: 'succeeded', created_ms: 100, finished_ms: 200 }, engines: [{ package: 'PyNeb', version: '1.1.32' }] };
+      await w.fetch('/api/labs/jobs/job_1?ref=/api/toolkits/pyneb/run');
+      assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-kind'), 'upstream');
+      assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-toolkit'), 'pyneb');
+
+      // Lab job URL whose fragment mentions a toolkit /run URL must still match JOB_URL
+      nextBody = { job: { toolkit: 'cloudy', status: 'succeeded', created_ms: 100, finished_ms: 300 }, engines: [] };
+      await w.fetch('/api/labs/jobs/job_2#/api/toolkits/cloudy/run');
+      assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-kind'), 'preview');
+      assert.equal(dlg.querySelector('.hs-prov-line')?.getAttribute('data-toolkit'), 'cloudy');
+
+      // Unrelated endpoint with /api/toolkits/.../run in query string must NOT mount provenance
+      dlg.querySelector('.hs-prov-line')?.remove();
+      nextBody = { engine_provenance: up('pyneb') };
+      await w.fetch('/api/other?next=/api/toolkits/pyneb/run', { method: 'POST', body: '{}' });
+      assert.equal(dlg.querySelector('.hs-prov-line'), null);
+
       // Calling installProvenanceLineHook with no fetch is a safe no-op
       assert.doesNotThrow(() => installProvenanceLineHook({} as Window & typeof globalThis));
       dlg.remove();

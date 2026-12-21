@@ -9,6 +9,7 @@ import {
   resetBackendsStatusCacheForTests,
   resolveToolkitBackendProvenance,
   setCachedBackendsStatus,
+  subscribeBackendsStatus,
 } from '../backendProvenance';
 import { settingsStore, type BackendExecutionMode } from '../../state/settings';
 import type {
@@ -138,6 +139,30 @@ describe('backendProvenance hardening', () => {
     assert.ok(failedProbe.tooltip.includes('probe failed'));
     assert.ok(!failedProbe.tooltip.includes('not installed'));
 
+    const partialFailedProbe = resolveToolkitBackendProvenance(
+      'pyneb',
+      makePayload({ ok: false, packages: [makePkg({ installed: false })] }),
+      {},
+    );
+    assert.equal(partialFailedProbe.kind, 'preview');
+    assert.equal(partialFailedProbe.probed, false);
+    assert.ok(partialFailedProbe.tooltip.includes('probe failed'));
+    assert.ok(!partialFailedProbe.tooltip.includes('not installed'));
+
+    // Inherited prototype properties on pkg items must not pass as own properties
+    const inheritedPkg = Object.assign(Object.create({ installed: true, upstream_exec: true, version: '9.9.9' }), {
+      id: 'pyneb',
+      toolkit_id: 'pyneb',
+    }) as BackendPackageStatusItem;
+    const inheritedRes = resolveToolkitBackendProvenance(
+      'pyneb',
+      makePayload({ packages: [inheritedPkg] }),
+      {},
+    );
+    assert.equal(inheritedRes.kind, 'preview');
+    assert.equal(inheritedRes.installed, false);
+    assert.equal(inheritedRes.version, null);
+
     // Non-string toolkitId fails closed to empty string
     const badToolkit = resolveToolkitBackendProvenance(null as unknown as string, makePayload(), {});
     assert.equal(badToolkit.toolkitId, '');
@@ -179,15 +204,15 @@ describe('backendProvenance hardening', () => {
   });
 
   it('sanitizes backend version strings and drops placeholder or non-string versions', () => {
-    const xss = resolveToolkitBackendProvenance(
+    const sanitized = resolveToolkitBackendProvenance(
       'pyneb',
       makePayload({ packages: [makePkg({ version: '1.2.3\r\n<script>alert(1)</script>' })] }),
       {},
     );
-    assert.equal(xss.kind, 'native');
-    assert.ok(xss.version !== null && !/[<>\r\n]/.test(xss.version));
-    assert.ok(!xss.tooltip.includes('<script') && !/[\r\n]/.test(xss.tooltip));
-    assert.ok(xss.tooltip.includes('Settings > Scientific Backends'));
+    assert.equal(sanitized.kind, 'native');
+    assert.ok(sanitized.version !== null && !/[<>\r\n]/.test(sanitized.version));
+    assert.ok(!/<script/i.test(sanitized.tooltip) && !/[\r\n]/.test(sanitized.tooltip));
+    assert.ok(sanitized.tooltip.includes('Settings > Scientific Backends'));
 
     const placeholder = resolveToolkitBackendProvenance(
       'pyneb',
@@ -245,5 +270,81 @@ describe('backendProvenance hardening', () => {
     const result = await inflight;
     assert.equal(result?.installed_packages, 9);
     assert.equal(getCachedBackendsStatus()?.installed_packages, 9);
+  });
+
+  it('prevents stale in-flight failures, rejections, and malformed JSON from clobbering lastProbeReachable', async () => {
+    // 1) Stale !resp.ok after resetBackendsStatusCacheForTests() must leave reachable === null
+    let resolveStaleNotOk!: (resp: Response) => void;
+    const staleNotOkFetch = (() =>
+      new Promise<Response>((resolve) => {
+        resolveStaleNotOk = resolve;
+      })) as unknown as typeof fetch;
+    const pendingNotOk = fetchBackendsStatus({
+      force: true,
+      fetcher: staleNotOkFetch,
+      apiBase: 'http://test.local',
+    });
+    resetBackendsStatusCacheForTests();
+    let notifications = 0;
+    const unsub1 = subscribeBackendsStatus(() => {
+      notifications += 1;
+    });
+    resolveStaleNotOk({ ok: false, status: 503 } as Response);
+    await pendingNotOk;
+    assert.equal(isBackendsStatusReachable(), null);
+    assert.equal(notifications, 0);
+    unsub1();
+
+    // 2) Stale rejection after a newer fetch succeeded must leave reachable === true
+    let rejectStale!: (err: Error) => void;
+    const staleRejectFetch = (() =>
+      new Promise<Response>((_resolve, reject) => {
+        rejectStale = reject;
+      })) as unknown as typeof fetch;
+    const pendingReject = fetchBackendsStatus({
+      force: true,
+      fetcher: staleRejectFetch,
+      apiBase: 'http://test.local',
+    });
+    const freshOkFetch = (async () => ({
+      ok: true,
+      json: async () => makePayload({ installed_packages: 11 }),
+    })) as unknown as typeof fetch;
+    await fetchBackendsStatus({ force: true, fetcher: freshOkFetch, apiBase: 'http://test.local' });
+    assert.equal(isBackendsStatusReachable(), true);
+
+    let notificationsAfterOk = 0;
+    const unsub2 = subscribeBackendsStatus(() => {
+      notificationsAfterOk += 1;
+    });
+    rejectStale(new Error('stale network failure'));
+    const staleRes = await pendingReject;
+    assert.equal(isBackendsStatusReachable(), true);
+    assert.equal(staleRes?.installed_packages, 11);
+    assert.equal(notificationsAfterOk, 0);
+    unsub2();
+
+    // 3) Stale malformed JSON after setCachedBackendsStatus() must not mark unreachable
+    let resolveStaleBadJson!: (resp: Response) => void;
+    const staleBadJsonFetch = (() =>
+      new Promise<Response>((resolve) => {
+        resolveStaleBadJson = resolve;
+      })) as unknown as typeof fetch;
+    const pendingBadJson = fetchBackendsStatus({
+      force: true,
+      fetcher: staleBadJsonFetch,
+      apiBase: 'http://test.local',
+    });
+    setCachedBackendsStatus(makePayload({ installed_packages: 12 }));
+    let notificationsAfterSet = 0;
+    const unsub3 = subscribeBackendsStatus(() => {
+      notificationsAfterSet += 1;
+    });
+    resolveStaleBadJson({ ok: true, json: async () => ({ invalid: true }) } as unknown as Response);
+    const badJsonRes = await pendingBadJson;
+    assert.equal(isBackendsStatusReachable(), true);
+    assert.equal(badJsonRes?.installed_packages, 12);
+    assert.equal(notificationsAfterSet, 0);
+    unsub3();
   });
 });
