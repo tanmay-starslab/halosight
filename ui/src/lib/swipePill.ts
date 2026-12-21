@@ -17,13 +17,14 @@ const trackObservers = new WeakMap<HTMLElement, TrackState>();
 function positionIndicator(container: HTMLElement, activeEl: HTMLElement | null): void {
   let indicator = container.querySelector<HTMLElement>(':scope > .cgs-swipe-pill-indicator');
   if (!indicator) {
+    if (typeof document === 'undefined') return;
     indicator = document.createElement('span');
     indicator.className = 'cgs-swipe-pill-indicator';
     indicator.setAttribute('aria-hidden', 'true');
     container.prepend(indicator);
   }
 
-  if (!activeEl || !container.contains(activeEl)) {
+  if (!activeEl || activeEl === indicator || !container.contains(activeEl)) {
     indicator.style.opacity = '0';
     return;
   }
@@ -33,7 +34,14 @@ function positionIndicator(container: HTMLElement, activeEl: HTMLElement | null)
   const width = activeEl.offsetWidth;
   const height = activeEl.offsetHeight;
 
-  if (width <= 0 || height <= 0) {
+  if (
+    !Number.isFinite(left) ||
+    !Number.isFinite(top) ||
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0
+  ) {
     indicator.style.opacity = '0';
     return;
   }
@@ -70,6 +78,11 @@ export function syncSwipePillIndicator(
       const state: TrackState = {
         activeEl: target,
         ro: new ResizeObserver(() => {
+          if (trackObservers.get(container) !== state) {
+            state.ro.disconnect();
+            state.activeEl = null;
+            return;
+          }
           if (!container.isConnected) {
             state.ro.disconnect();
             state.activeEl = null;

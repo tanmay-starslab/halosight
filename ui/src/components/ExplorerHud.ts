@@ -358,15 +358,21 @@ export class ExplorerHud {
   private unsubStore: (() => void) | null = null;
   private unsubActivity: (() => void) | null = null;
   private activityPollTimer: number | null = null;
+  private destroyed = false;
+  private readonly domAbort = new AbortController();
   private readonly onSpectraCast = (ev: Event): void => {
+    if (this.destroyed) return;
     const detail = (ev as CustomEvent<SpectraCastDetail>).detail;
     if (!detail) return;
+    // Ignore stale casts for objects that are no longer active so they never clear beamPending.
+    if (detail.objectId !== store.get().activeObject.id) return;
     this.lastCast = detail;
     this.beamPending = false;
     if (this.beamCardOpen) this.refreshBeamReadout();
   };
   /** Disable layers whose quantity this dataset lacks (view3d_rules "explorer:<layer>"); none is shown as another. */
   private readonly onView3dRules = (ev: Event): void => {
+    if (this.destroyed) return;
     const detail = (ev as CustomEvent<View3dRulesMessage>).detail;
     if (!detail?.rules) return;
     this.view3dView = detail.view ?? null;
@@ -376,7 +382,7 @@ export class ExplorerHud {
   };
 
   private readonly onWindowClick = (ev: MouseEvent): void => {
-    if (!this.pickerOpen) return;
+    if (this.destroyed || !this.pickerOpen || store.get().uiMode !== 'explorer') return;
     const target = ev.target as Node | null;
     if (target && !this.pickerWrapEl?.contains(target)) {
       this.setPickerOpen(false);
@@ -384,6 +390,7 @@ export class ExplorerHud {
   };
 
   private readonly onWindowKeyDown = (ev: KeyboardEvent): void => {
+    if (this.destroyed || store.get().uiMode !== 'explorer') return;
     if (ev.key !== 'Escape' || !this.pickerOpen || ev.defaultPrevented || hasOpenModalOverlay()) return;
     consumeEscapeEvent(ev);
     this.setPickerOpen(false, { restoreFocus: true });
@@ -400,6 +407,7 @@ export class ExplorerHud {
     this.syncActivity(activityStore.get());
 
     this.unsubStore = store.subscribe((state, changed) => {
+      if (this.destroyed) return;
       this.sync(state);
       // The ray or object moved: the shown ions belong to the old sightline until the recast settles.
       if ((changed.has('ray') || changed.has('activeObject')) && this.beamCardOpen) {
@@ -412,6 +420,7 @@ export class ExplorerHud {
           this.applyEntryLayer();
           void activityStore.pollNow();
         } else {
+          this.setPickerOpen(false);
           this.clearActivityPollTimer();
         }
       }
@@ -669,13 +678,17 @@ export class ExplorerHud {
     this.activityFillEl = this.el.querySelector('[data-slot="activity-fill"]')!;
     this.orbitBtn = this.el.querySelector('[data-slot="orbit-btn"]')!;
 
+    const listenerOpts = { signal: this.domAbort.signal };
+
     this.pickerTriggerEl.addEventListener('click', (ev) => {
+      if (this.destroyed) return;
       ev.stopPropagation();
       uisfx.play('click');
       this.setPickerOpen(!this.pickerOpen);
-    });
+    }, listenerOpts);
 
     this.pickerTriggerEl.addEventListener('keydown', (ev) => {
+      if (this.destroyed) return;
       if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -686,13 +699,13 @@ export class ExplorerHud {
           this.focusPickerOption(ev.key === 'ArrowUp' ? this.pickerItems.length - 1 : 0);
         }
       }
-    });
+    }, listenerOpts);
 
     this.pickerWrapEl.addEventListener('keydown', (ev) => {
-      if (!this.pickerOpen) return;
+      if (this.destroyed || !this.pickerOpen) return;
       if (ev.key === 'Escape') {
-        ev.preventDefault();
-        ev.stopPropagation();
+        if (hasOpenModalOverlay()) return;
+        consumeEscapeEvent(ev);
         this.setPickerOpen(false, { restoreFocus: true });
         return;
       }
@@ -708,19 +721,20 @@ export class ExplorerHud {
         ev.stopPropagation();
         this.focusPickerOption(nextPickerOptionIndex(activeIdx, this.pickerItems.length, ev.key));
       }
-    });
+    }, listenerOpts);
 
     this.pickerWrapEl.addEventListener('focusout', (ev) => {
-      if (!this.pickerOpen) return;
+      if (this.destroyed || !this.pickerOpen) return;
       const next = ev.relatedTarget as Node | null;
       if (next && !this.pickerWrapEl.contains(next)) {
         this.setPickerOpen(false);
       }
-    });
+    }, listenerOpts);
 
     this.pickerItems.forEach((btn) => {
       const key = btn.dataset.expStop!;
       btn.addEventListener('click', (ev) => {
+        if (this.destroyed || btn.disabled) return;
         ev.stopPropagation();
         const stop = CURATED_STOPS.find((s) => s.key === key);
         if (!stop) return;
@@ -728,15 +742,17 @@ export class ExplorerHud {
         const targetObj = resolveCuratedObject(stop);
         store.selectObject(targetObj);
         this.setPickerOpen(false, { restoreFocus: true });
-      });
+      }, listenerOpts);
     });
 
     this.activityChipBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       const opened = activityStore.toggle();
       uisfx.play(opened ? 'popover-open' : 'click');
-    });
+    }, listenerOpts);
 
     this.storyCollapseBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       this.storyCollapsed = !this.storyCollapsed;
       this.storyCardEl.classList.toggle('is-collapsed', this.storyCollapsed);
@@ -747,100 +763,134 @@ export class ExplorerHud {
         'aria-label',
         this.storyCollapsed ? 'Expand guide card' : 'Collapse guide card',
       );
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="start-tour"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.startTour();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="skip-tour"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       this.stopTour();
-    });
+    }, listenerOpts);
 
     this.tourBackBtn.addEventListener('click', () => {
-      if (this.tourStepIndex > 0) {
-        uisfx.play('click');
-        this.goToTourStep(this.tourStepIndex - 1);
-      }
-    });
+      if (this.destroyed || this.tourStepIndex <= 0) return;
+      uisfx.play('click');
+      this.goToTourStep(this.tourStepIndex - 1);
+    }, listenerOpts);
 
     this.tourNextBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       if (this.tourStepIndex < TOUR_STEPS.length - 1) {
         this.goToTourStep(this.tourStepIndex + 1);
       } else {
         this.stopTour();
       }
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="open-workflows"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.actions.onOpenWorkflows?.();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="switch-research"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.actions.onSwitchToResearch();
-    });
+    }, listenerOpts);
+
+    const cameraRowEl = this.el.querySelector<HTMLElement>('.exp-camera-row');
+    cameraRowEl?.addEventListener('keydown', (ev) => {
+      if (this.destroyed) return;
+      if (ev.key !== 'ArrowLeft' && ev.key !== 'ArrowRight' && ev.key !== 'Home' && ev.key !== 'End') return;
+      const enabled = Array.from(cameraRowEl.querySelectorAll<HTMLButtonElement>('button')).filter((b) => !b.disabled);
+      if (enabled.length === 0) return;
+      const activeIdx = enabled.findIndex((b) => b === document.activeElement);
+      let nextIdx: number;
+      if (ev.key === 'Home') nextIdx = 0;
+      else if (ev.key === 'End') nextIdx = enabled.length - 1;
+      else if (ev.key === 'ArrowRight') nextIdx = activeIdx < 0 ? 0 : (activeIdx + 1) % enabled.length;
+      else nextIdx = activeIdx <= 0 ? enabled.length - 1 : activeIdx - 1;
+      ev.preventDefault();
+      ev.stopPropagation();
+      enabled[nextIdx]?.focus({ preventScroll: true });
+    }, listenerOpts);
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-exp-cam]').forEach((btn) => {
       const preset = btn.dataset.expCam as CameraPreset;
       this.camButtons.set(preset, btn);
       btn.addEventListener('click', () => {
+        if (this.destroyed || btn.disabled) return;
         uisfx.play('click');
         this.activeCamera = preset;
         this.syncCameraButtons();
         this.actions.onCameraPreset(preset);
-      });
+      }, listenerOpts);
     });
 
     this.orbitBtn.addEventListener('click', () => {
+      if (this.destroyed || this.orbitBtn.disabled) return;
       const next = !store.get().autoOrbit;
       uisfx.play(next ? 'toggle-on' : 'toggle-off');
       store.patch({ autoOrbit: next });
-    });
+    }, listenerOpts);
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-exp-layer]').forEach((btn) => {
       const layerId = btn.dataset.expLayer as ExplorerLayerId;
       this.layerButtons.set(layerId, btn);
       btn.addEventListener('click', () => {
+        if (this.destroyed || btn.disabled) return;
         uisfx.play('select');
         this.selectLayer(layerId);
-      });
+      }, listenerOpts);
     });
 
     this.el.querySelector('[data-action="shoot-beam"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('ray');
       this.shootStarlightBeam();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="open-scale-ladder"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.actions.onOpenScaleLadder?.();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="open-project-bundler"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.actions.onOpenProjectBundler?.();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="fire-another-beam"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('ray');
       this.shootStarlightBeam();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="close-beam"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
+      const hadFocus = this.beamCardEl.contains(document.activeElement);
       this.beamCardOpen = false;
       this.beamCardEl.hidden = true;
-    });
+      if (hadFocus) {
+        this.el.querySelector<HTMLButtonElement>('[data-exp-beam-btn]')?.focus({ preventScroll: true });
+      }
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="inspect-research"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.actions.onInspectInResearch();
-    });
+    }, listenerOpts);
 
     this.syncLayerUi();
   }
@@ -872,6 +922,7 @@ export class ExplorerHud {
   }
 
   selectLayer(layerId: ExplorerLayerId): void {
+    if (this.destroyed) return;
     this.activeLayer = layerId;
     this.syncLayerUi();
     const field = EXPLORER_LAYER_STORE_FIELD[layerId];
@@ -884,6 +935,7 @@ export class ExplorerHud {
 
   /** On entry, match the pill to what research left in activeField, then show that layer. */
   private applyEntryLayer(): void {
+    if (this.destroyed) return;
     const st = store.get();
     const next = explorerEntryLayer(this.activeLayer, st.activeField, this.fieldAtLayerSelect);
     this.activeLayer = next;
@@ -918,6 +970,10 @@ export class ExplorerHud {
   }
 
   private syncActivity(snap: ActivitySnapshot): void {
+    if (this.destroyed) {
+      this.clearActivityPollTimer();
+      return;
+    }
     const readout = buildActivityChipReadout(snap);
     this.activityChipBtn.hidden = !readout.visible;
     this.activityChipBtn.setAttribute('aria-expanded', String(snap.isOpen));
@@ -948,19 +1004,30 @@ export class ExplorerHud {
   }
 
   startTour(): void {
+    if (this.destroyed) return;
+    const hadStartFocus = this.tourStartWrapEl.contains(document.activeElement);
     this.storyCollapsed = false;
     this.storyCardEl.classList.remove('is-collapsed');
     this.storyBodyEl.hidden = false;
     this.storyCollapseBtn.textContent = '−';
     this.storyCollapseBtn.setAttribute('aria-expanded', 'true');
+    this.storyCollapseBtn.setAttribute('aria-label', 'Collapse guide card');
     this.tourStartWrapEl.hidden = true;
     this.tourPanelEl.hidden = false;
     this.goToTourStep(0);
+    if (hadStartFocus) {
+      this.tourNextBtn.focus({ preventScroll: true });
+    }
   }
 
   stopTour(): void {
+    if (this.destroyed) return;
+    const hadFocus = this.tourPanelEl.contains(document.activeElement);
     this.tourPanelEl.hidden = true;
     this.tourStartWrapEl.hidden = false;
+    if (hadFocus) {
+      this.el.querySelector<HTMLButtonElement>('[data-action="start-tour"]')?.focus({ preventScroll: true });
+    }
   }
 
   private goToTourStep(index: number): void {
@@ -998,6 +1065,7 @@ export class ExplorerHud {
   }
 
   shootStarlightBeam(): void {
+    if (this.destroyed) return;
     const preset = BEAM_PRESETS[this.beamStepIndex % BEAM_PRESETS.length];
     this.beamStepIndex += 1;
 
@@ -1096,7 +1164,12 @@ export class ExplorerHud {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.pickerOpen = false;
+    this.beamPending = false;
     this.clearActivityPollTimer();
+    this.domAbort.abort();
     this.unsubActivity?.();
     this.unsubActivity = null;
     window.removeEventListener(SPECTRA_CAST_EVENT, this.onSpectraCast);
@@ -1105,6 +1178,9 @@ export class ExplorerHud {
     window.removeEventListener('click', this.onWindowClick);
     window.removeEventListener('keydown', this.onWindowKeyDown);
     window.removeEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
+    this.camButtons.clear();
+    this.layerButtons.clear();
+    this.pickerItems = [];
     this.el.remove();
   }
 }
