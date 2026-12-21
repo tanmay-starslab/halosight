@@ -1126,24 +1126,13 @@ impl AppState {
         if guard.is_empty() {
             return false;
         }
-        for cookie_hdr in headers.get_all(axum::http::header::COOKIE) {
-            let Ok(raw) = cookie_hdr.to_str() else {
-                continue;
-            };
-            for pair in raw.split(';') {
-                if let Some(val) = pair.trim().strip_prefix("cgs_token=") {
-                    let val = val.trim();
-                    if !val.is_empty()
-                        && guard
-                            .keys()
-                            .any(|tok| live_rpc::constant_time_eq(val.as_bytes(), tok.as_bytes()))
-                    {
-                        return true;
-                    }
-                }
+        let mut matched = false;
+        for val in live_rpc::cgs_token_cookie_values(headers) {
+            for tok in guard.keys() {
+                matched |= live_rpc::constant_time_eq(val.as_bytes(), tok.as_bytes());
             }
         }
-        false
+        matched
     }
 
     /// Returns `true` if the request carries either a valid root `CGS_AUTH_TOKEN` (Bearer/cookie)
@@ -1959,16 +1948,41 @@ impl HttpRateLimiter {
     }
 }
 
+fn normalize_cors_origin_entry(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b.is_ascii_control()) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    let normalized = trimmed
+        .strip_suffix('/')
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    if normalized.is_empty()
+        || matches!(normalized.as_str(), "*" | "null")
+        || normalized.ends_with('/')
+        || !normalized.contains("://")
+    {
+        return None;
+    }
+    Some(normalized)
+}
+
 /// Parse comma-separated extra CORS origins from `CGS_CORS_ORIGINS`.
 pub fn parse_cors_origins_env(raw: &str) -> Vec<String> {
     raw.split(',')
-        .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
+        .map(str::trim)
+        .filter_map(normalize_cors_origin_entry)
         .collect()
 }
 
 fn is_valid_numeric_port(port: &str) -> bool {
-    !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && port.parse::<u16>().is_ok()
+    !port.is_empty()
+        && !port.starts_with('0')
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }
 
 /// Strict CORS origin predicate: permits loopback (`http://localhost[:port]`,
@@ -1983,11 +1997,9 @@ pub fn is_cors_origin_allowed_for_bind(
     extra_origins: &[String],
     allow_loopback_origins: bool,
 ) -> bool {
-    let trimmed = origin.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+    let Some(normalized) = normalize_cors_origin_entry(origin) else {
         return false;
-    }
-    let normalized = trimmed.trim_end_matches('/').to_ascii_lowercase();
+    };
     if matches!(
         normalized.as_str(),
         "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
@@ -2166,8 +2178,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
     let extra_origins_arc: Arc<Vec<String>> = Arc::new(
         extra_origins
             .into_iter()
-            .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
+            .filter_map(|s| normalize_cors_origin_entry(&s))
             .collect(),
     );
 
@@ -4372,14 +4383,11 @@ pub(crate) fn is_request_https(
         .get("x-forwarded-proto")
         .and_then(|v| v.to_str().ok())
     {
-        if xfp
+        return xfp
             .split(',')
             .next()
             .map(str::trim)
-            .is_some_and(|proto| proto.eq_ignore_ascii_case("https"))
-        {
-            return true;
-        }
+            .is_some_and(|proto| proto.eq_ignore_ascii_case("https"));
     }
     if let Some(fwd) = headers
         .get(axum::http::header::FORWARDED)
@@ -4400,6 +4408,17 @@ pub(crate) fn is_request_https(
     false
 }
 
+pub(crate) fn set_sensitive_auth_headers(headers: &mut axum::http::HeaderMap) {
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+}
+
 /// Build the `Set-Cookie` header for `cgs_token`.
 ///
 /// Over HTTPS (direct TLS or behind a trusted HTTPS reverse proxy), sets `; Secure` and uses
@@ -4414,7 +4433,7 @@ fn build_cgs_token_cookie(
 ) -> Option<HeaderValue> {
     let safe_cookie_val = !token
         .bytes()
-        .any(|b| b <= 0x20 || b == b';' || b == b',' || b >= 0x7f);
+        .any(|b| b <= 0x20 || b == b';' || b == b',' || b == b'"' || b == b'\\' || b >= 0x7f);
     if !safe_cookie_val || token.is_empty() {
         return None;
     }
@@ -4520,7 +4539,13 @@ fn strip_token_query_param(raw_query: Option<&str>) -> Option<String> {
     let q = raw_query?;
     let kept: Vec<&str> = q
         .split('&')
-        .filter(|part| !part.is_empty() && !part.starts_with("token=") && *part != "token")
+        .filter(|part| {
+            if part.is_empty() {
+                return false;
+            }
+            let key = part.split_once('=').map_or(*part, |(k, _)| k);
+            !key.eq_ignore_ascii_case("token")
+        })
         .collect();
     if kept.is_empty() {
         None
@@ -4591,10 +4616,7 @@ async fn auth_token_middleware(
                 })),
             )
                 .into_response();
-            resp.headers_mut().insert(
-                axum::http::header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store"),
-            );
+            set_sensitive_auth_headers(resp.headers_mut());
             return resp;
         }
         let Some(cookie_val) =
@@ -4607,10 +4629,7 @@ async fn auth_token_middleware(
                 })),
             )
                 .into_response();
-            resp.headers_mut().insert(
-                axum::http::header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store"),
-            );
+            set_sensitive_auth_headers(resp.headers_mut());
             return resp;
         };
         let next_loc = match strip_token_query_param(req.uri().query()) {
@@ -4622,14 +4641,7 @@ async fn auth_token_middleware(
         let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
         resp.headers_mut()
             .insert(axum::http::header::LOCATION, location_val);
-        resp.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
-        resp.headers_mut().insert(
-            axum::http::header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        );
+        set_sensitive_auth_headers(resp.headers_mut());
         resp.headers_mut()
             .append(axum::http::header::SET_COOKIE, cookie_val);
         return resp;
@@ -4659,13 +4671,15 @@ async fn auth_token_middleware(
             live_rpc::verify_live_token(Some(live_tok), query.as_deref(), req.headers())
         });
     if embed_authed && is_embed_session_forbidden_path(&req_path) {
-        return (
+        let mut resp = (
             axum::http::StatusCode::FORBIDDEN,
             axum::Json(serde_json::json!({
                 "error": "Forbidden: embed session tokens cannot access privileged host, filesystem, or cluster routes"
             })),
         )
             .into_response();
+        set_sensitive_auth_headers(resp.headers_mut());
+        return resp;
     }
     if root_authed || embed_authed || live_ws_authed {
         let mut resp = next.run(req).await;
@@ -4703,13 +4717,15 @@ async fn auth_token_middleware(
         }
         return resp;
     }
-    (
+    let mut resp = (
         axum::http::StatusCode::UNAUTHORIZED,
         axum::Json(
             serde_json::json!({ "error": "Unauthorized: this server requires CGS_AUTH_TOKEN" }),
         ),
     )
-        .into_response()
+        .into_response();
+    set_sensitive_auth_headers(resp.headers_mut());
+    resp
 }
 
 const EMBED_AUTH_TICKET_TTL: Duration = Duration::from_secs(60);
@@ -4754,12 +4770,7 @@ async fn auth_embed_ticket_handler(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
 
-    let auth_enabled = state
-        .auth_token
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|t| !t.is_empty());
-    if !auth_enabled {
+    if !state.is_auth_enabled() {
         let mut resp = axum::Json(serde_json::json!({
             "auth_required": false,
             "ticket": serde_json::Value::Null,
@@ -4767,21 +4778,20 @@ async fn auth_embed_ticket_handler(
             "redeem_path": "/auth/embed",
         }))
         .into_response();
-        resp.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
+        set_sensitive_auth_headers(resp.headers_mut());
         return resp;
     }
 
     let ticket = match generate_embed_auth_ticket() {
         Ok(t) => t,
         Err(err) => {
-            return (
+            let mut resp = (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(serde_json::json!({ "error": err })),
             )
                 .into_response();
+            set_sensitive_auth_headers(resp.headers_mut());
+            return resp;
         }
     };
 
@@ -4812,10 +4822,7 @@ async fn auth_embed_ticket_handler(
         "redeem_path": "/auth/embed",
     }))
     .into_response();
-    resp.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
+    set_sensitive_auth_headers(resp.headers_mut());
     resp
 }
 
@@ -4828,9 +4835,31 @@ async fn auth_embed_redeem_handler(
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
     extensions: axum::http::Extensions,
-    axum::extract::Query(query): axum::extract::Query<EmbedRedeemQuery>,
+    query: Result<axum::extract::Query<EmbedRedeemQuery>, axum::extract::rejection::QueryRejection>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+
+    let Ok(axum::extract::Query(query)) = query else {
+        let mut resp = if state.is_auth_enabled() {
+            (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "Unauthorized: invalid or expired embed authentication ticket"
+                })),
+            )
+                .into_response()
+        } else {
+            (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "Invalid query parameters"
+                })),
+            )
+                .into_response()
+        };
+        set_sensitive_auth_headers(resp.headers_mut());
+        return resp;
+    };
 
     let next_target = sanitize_embed_next(query.next.as_deref());
     let location_val =
@@ -4844,14 +4873,7 @@ async fn auth_embed_redeem_handler(
         let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
         resp.headers_mut()
             .insert(axum::http::header::LOCATION, location_val);
-        resp.headers_mut().insert(
-            axum::http::header::CACHE_CONTROL,
-            HeaderValue::from_static("no-store"),
-        );
-        resp.headers_mut().insert(
-            axum::http::header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
-        );
+        set_sensitive_auth_headers(resp.headers_mut());
         return resp;
     }
 
@@ -4861,13 +4883,15 @@ async fn auth_embed_redeem_handler(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return (
+        let mut resp = (
             axum::http::StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({
                 "error": "Unauthorized: missing embed authentication ticket"
             })),
         )
             .into_response();
+        set_sensitive_auth_headers(resp.headers_mut());
+        return resp;
     };
 
     let now = Instant::now();
@@ -4877,10 +4901,12 @@ async fn auth_embed_redeem_handler(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, exp| *exp > now);
-        let matched_key = guard
-            .keys()
-            .find(|k| live_rpc::constant_time_eq(presented.as_bytes(), k.as_bytes()))
-            .cloned();
+        let mut matched_key: Option<String> = None;
+        for k in guard.keys() {
+            if live_rpc::constant_time_eq(presented.as_bytes(), k.as_bytes()) {
+                matched_key = Some(k.clone());
+            }
+        }
         if let Some(key) = matched_key {
             guard.remove(&key).is_some()
         } else {
@@ -4889,23 +4915,27 @@ async fn auth_embed_redeem_handler(
     };
 
     if !consumed {
-        return (
+        let mut resp = (
             axum::http::StatusCode::UNAUTHORIZED,
             axum::Json(serde_json::json!({
                 "error": "Unauthorized: invalid or expired embed authentication ticket"
             })),
         )
             .into_response();
+        set_sensitive_auth_headers(resp.headers_mut());
+        return resp;
     }
 
     let session_secret = match generate_embed_auth_ticket() {
         Ok(raw) => format!("{EMBED_SESSION_PREFIX}{raw}"),
         Err(err) => {
-            return (
+            let mut resp = (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
                 axum::Json(serde_json::json!({ "error": err })),
             )
                 .into_response();
+            set_sensitive_auth_headers(resp.headers_mut());
+            return resp;
         }
     };
     {
@@ -4932,26 +4962,21 @@ async fn auth_embed_redeem_handler(
         true,
         Some(EMBED_SESSION_TTL.as_secs()),
     ) else {
-        return (
+        let mut resp = (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({
                 "error": "Failed to encode embed session cookie"
             })),
         )
             .into_response();
+        set_sensitive_auth_headers(resp.headers_mut());
+        return resp;
     };
 
     let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
     resp.headers_mut()
         .insert(axum::http::header::LOCATION, location_val);
-    resp.headers_mut().insert(
-        axum::http::header::CACHE_CONTROL,
-        HeaderValue::from_static("no-store"),
-    );
-    resp.headers_mut().insert(
-        axum::http::header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
+    set_sensitive_auth_headers(resp.headers_mut());
     resp.headers_mut()
         .append(axum::http::header::SET_COOKIE, cookie_val);
     resp
