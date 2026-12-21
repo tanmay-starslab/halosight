@@ -452,4 +452,158 @@ describe('volumeDecodeCore', () => {
     assert.equal(leRes.levels[0].data[0], 0);
     assert.equal(leRes.levels[0].data[3], 1);
   });
+
+  it('rejects empty buffers, truncated CGS3 headers, invalid encodings, non-ArrayBuffer inputs, and clamps emission overflow', () => {
+    // 1. Empty (0-byte) buffers rejected for f32, u8, and SVO bricks
+    assert.throws(
+      () => decodeVolumeBufferCore(new ArrayBuffer(0), { encoding: 'f32' }),
+      /Invalid f32 volume buffer length/,
+    );
+    assert.throws(
+      () => decodeVolumeBufferCore(new ArrayBuffer(0), { encoding: 'u8' }),
+      /Invalid u8 volume buffer length/,
+    );
+    assert.throws(
+      () => decodeSvoBrickBufferCore(new ArrayBuffer(0), { paddedDim: 2, minVal: 0, maxVal: 1 }),
+      /Invalid SVO brick buffer length/,
+    );
+
+    // 2. Truncated CGS3 headers (4..31 bytes starting with 'CGS3') must NOT decode as raw u8/f32
+    for (const truncatedLen of [4, 8, 16, 27, 31]) {
+      const buf = new ArrayBuffer(truncatedLen);
+      const b = new Uint8Array(buf);
+      b[0] = 0x43;
+      b[1] = 0x47;
+      b[2] = 0x53;
+      b[3] = 0x33;
+      assert.throws(
+        () => decodeVolumeBufferCore(buf, { encoding: 'u8' }),
+        /Truncated CGS3 volume header/,
+        `expected truncated CGS3 header rejection at length ${truncatedLen}`,
+      );
+      assert.throws(
+        () => decodeVolumeBufferCore(buf, { encoding: 'f32' }),
+        /Truncated CGS3 volume header/,
+        `expected truncated CGS3 header rejection for f32 at length ${truncatedLen}`,
+      );
+    }
+
+    // 3. CGS3 header-only (32 bytes, zero payload) rejected for both u8 and f32
+    assert.throws(
+      () => decodeVolumeBufferCore(buildCgs3Header({ dim: 2, dtype: 'u8', minVal: 0, maxVal: 1 })),
+      /Invalid u8 volume buffer length/,
+    );
+    assert.throws(
+      () => decodeVolumeBufferCore(buildCgs3Header({ dim: 2, dtype: 'f32', minVal: 0, maxVal: 1 })),
+      /Invalid f32 volume buffer length/,
+    );
+
+    // 4. Huge / zero CGS3 dimensions rejected without overflow
+    for (const badDim of [0, 1025, 0xffffffff]) {
+      const hdr = buildCgs3Header({ dim: badDim, dtype: 'u8', minVal: 0, maxVal: 1 });
+      assert.throws(
+        () => decodeVolumeBufferCore(concatBuffers(hdr, new Uint8Array(8).buffer)),
+        /Invalid u8 volume buffer length/,
+      );
+    }
+
+    // 5. Unsupported encoding option rejected instead of falling through to f32
+    assert.throws(
+      () =>
+        decodeVolumeBufferCore(new Float32Array(8).buffer, {
+          encoding: 'i16' as unknown as 'f32',
+        }),
+      /Unsupported volume encoding/,
+    );
+
+    // 6. Non-ArrayBuffer (e.g. TypedArray view) rejected cleanly
+    assert.throws(
+      () => decodeVolumeBufferCore(new Float32Array(8) as unknown as ArrayBuffer),
+      /expected ArrayBuffer/,
+    );
+    assert.throws(
+      () =>
+        decodeSvoBrickBufferCore(new Uint8Array(8) as unknown as ArrayBuffer, {
+          paddedDim: 2,
+          minVal: 0,
+          maxVal: 1,
+        }),
+      /expected ArrayBuffer/,
+    );
+
+    // 7. Corrupted non-finite or inverted CGS3 u8 header bounds fall back coherently (minVal <= maxVal)
+    const u8Payload = new Uint8Array([0, 1, 128, 255, 0, 0, 0, 0]);
+    for (const [hMin, hMax] of [
+      [10.0, Number.NaN],
+      [Number.NEGATIVE_INFINITY, -5.0],
+      [5.0, 2.0],
+    ]) {
+      const hdr = buildCgs3Header({ dim: 2, dtype: 'u8', minVal: hMin, maxVal: hMax });
+      const res = decodeVolumeBufferCore(concatBuffers(hdr, u8Payload.buffer));
+      const lv = res.levels[0];
+      assert.ok(Number.isFinite(lv.minVal) && Number.isFinite(lv.maxVal));
+      assert.ok(lv.minVal <= lv.maxVal, `expected minVal <= maxVal for (${hMin}, ${hMax})`);
+      assert.equal(lv.minVal, 0);
+      assert.equal(lv.maxVal, 1);
+    }
+
+    // 8. SVO brick non-finite or inverted bounds fall back coherently to [0, 1]
+    for (const [sMin, sMax] of [
+      [5.0, Number.NaN],
+      [Number.NaN, -5.0],
+      [5.0, 2.0],
+    ]) {
+      const svo = decodeSvoBrickBufferCore(new Uint8Array(8).fill(64).buffer, {
+        paddedDim: 2,
+        minVal: sMin,
+        maxVal: sMax,
+      });
+      assert.equal(svo.minVal, 0);
+      assert.equal(svo.maxVal, 1);
+    }
+
+    // 9. Emission scaling clamps overflow to F32_MAX instead of leaking +Infinity into Float32Array
+    const hugeEm = new Float32Array([1e-25, 1e20, 0, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 1e13]);
+    const emRes = decodeVolumeBufferCore(hugeEm.buffer, {
+      isEmission: true,
+      alreadyScaled: false,
+      histogramBins: 8,
+    });
+    const elv = emRes.levels[0];
+    assert.ok(Math.abs(elv.data[0] - 1.0) < 1e-5);
+    assert.ok(Number.isFinite(elv.data[1]), 'scaled emission voxel must stay finite');
+    assert.equal(elv.data[2], 0);
+    assert.equal(elv.data[3], 0);
+    assert.equal(elv.data[4], 0);
+    assert.equal(elv.data[5], 0);
+    assert.equal(elv.data[6], 0);
+    assert.ok(Number.isFinite(elv.data[7]));
+    for (let i = 0; i < elv.data.length; i++) {
+      assert.ok(Number.isFinite(elv.data[i]));
+    }
+
+    // 10. All-NaN / ±Inf / zero / negative non-emission f32 cube produces strictly finite output
+    const mixedBad = new Float32Array([
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      0,
+      -0,
+      -12.5,
+      -3.25,
+      0,
+    ]);
+    const mixedRes = decodeVolumeBufferCore(mixedBad.buffer, {
+      isEmission: false,
+      packUint8: true,
+      histogramBins: 8,
+    });
+    const mlv = mixedRes.levels[0];
+    assert.equal(mlv.finiteCount, 5);
+    assert.ok(Number.isFinite(mlv.minVal) && Number.isFinite(mlv.maxVal));
+    for (let i = 0; i < mlv.data.length; i++) {
+      assert.ok(Number.isFinite(mlv.data[i]));
+    }
+    assert.equal(sumUint32(mlv.histogram), 5);
+  });
 });

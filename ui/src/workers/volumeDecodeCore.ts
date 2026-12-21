@@ -67,6 +67,7 @@ const CGS3_HEADER_BYTES = 32;
 const MAX_LEVEL_COUNT = 16;
 const MAX_VOLUME_DIM = 1024;
 const MAX_SVO_PADDED_DIM = 256;
+const F32_MAX = 3.4028234663852886e38;
 
 interface Cgs3Header {
   version: number;
@@ -78,8 +79,14 @@ interface Cgs3Header {
   maxVal: number;
 }
 
+function assertArrayBuffer(buffer: ArrayBuffer, label: string): void {
+  if (!buffer || typeof buffer.byteLength !== 'number' || ArrayBuffer.isView(buffer)) {
+    throw new Error(`Invalid ${label}: expected ArrayBuffer`);
+  }
+}
+
 function tryParseCgs3Header(buffer: ArrayBuffer): Cgs3Header | null {
-  if (buffer.byteLength < CGS3_HEADER_BYTES) return null;
+  if (buffer.byteLength < 4) return null;
   const bytes = new Uint8Array(buffer, 0, 4);
   if (
     bytes[0] !== CGS3_MAGIC_0 ||
@@ -88,6 +95,11 @@ function tryParseCgs3Header(buffer: ArrayBuffer): Cgs3Header | null {
     bytes[3] !== CGS3_MAGIC_3
   ) {
     return null;
+  }
+  if (buffer.byteLength < CGS3_HEADER_BYTES) {
+    throw new Error(
+      `Truncated CGS3 volume header (${buffer.byteLength} bytes; expected at least ${CGS3_HEADER_BYTES})`,
+    );
   }
   const dv = new DataView(buffer, 0, CGS3_HEADER_BYTES);
   const version = dv.getUint32(4, true);
@@ -159,7 +171,7 @@ function decodeSingleLevelF32(
     for (let i = 0; i < n; i++) {
       const v = src[i];
       if (Number.isFinite(v) && v > 0) {
-        out[i] = alreadyScaled ? v : v * 1e25;
+        out[i] = alreadyScaled ? v : Math.min(F32_MAX, v * 1e25);
         const norm = Math.max(0, Math.min(1, (v - minVal) * invSpan));
         const bin = Math.min(lastBin, Math.floor(norm * histBins));
         histogram[bin]++;
@@ -235,10 +247,14 @@ function decodeSingleLevelU8(
 
   const fallbackMin = finiteCount > 0 ? (minByte - 1) / 254 : 0;
   const fallbackMax = finiteCount > 0 ? (maxByte - 1) / 254 : 1;
-  const minVal =
-    headerMin !== undefined && Number.isFinite(headerMin) ? headerMin : fallbackMin;
-  const maxVal =
-    headerMax !== undefined && Number.isFinite(headerMax) ? headerMax : fallbackMax;
+  const hasValidHeaderRange =
+    headerMin !== undefined &&
+    headerMax !== undefined &&
+    Number.isFinite(headerMin) &&
+    Number.isFinite(headerMax) &&
+    headerMin <= headerMax;
+  const minVal = hasValidHeaderRange ? headerMin : fallbackMin;
+  const maxVal = hasValidHeaderRange ? headerMax : fallbackMax;
 
   return {
     dim,
@@ -259,6 +275,7 @@ export function decodeVolumeBufferCore(
   options: DecodeVolumeOptions = {},
 ): DecodedVolumeBufferResult {
   const t0 = performance.now();
+  assertArrayBuffer(buffer, 'volume buffer');
   const rawLevelCount = options.levelCount ?? 1;
   if (
     !Number.isFinite(rawLevelCount) ||
@@ -286,6 +303,9 @@ export function decodeVolumeBufferCore(
     );
   }
   const byteOffset = cgs3 ? CGS3_HEADER_BYTES : 0;
+  if (!cgs3 && options.encoding !== undefined && options.encoding !== 'f32' && options.encoding !== 'u8') {
+    throw new Error(`Unsupported volume encoding (${String(options.encoding)}); expected 'f32' or 'u8'`);
+  }
   const encoding: 'f32' | 'u8' = cgs3 ? cgs3.dtype : (options.encoding ?? 'f32');
   const payloadBytes = buffer.byteLength - byteOffset;
 
@@ -294,9 +314,14 @@ export function decodeVolumeBufferCore(
 
   if (encoding === 'u8') {
     const perLevel = Math.floor(payloadBytes / levelCount);
-    cubeDim = cgs3 ? cgs3.dimX : Math.round(Math.cbrt(perLevel));
+    cubeDim = cgs3 ? cgs3.dimX : perLevel > 0 ? Math.round(Math.cbrt(perLevel)) : 0;
+    if (!Number.isSafeInteger(cubeDim) || cubeDim < 1 || cubeDim > MAX_VOLUME_DIM) {
+      throw new Error(
+        `Invalid u8 volume buffer length (${payloadBytes} bytes for ${levelCount} level(s))`,
+      );
+    }
     const expectedPerLevel = cubeDim * cubeDim * cubeDim;
-    if (cubeDim < 1 || cubeDim > MAX_VOLUME_DIM || expectedPerLevel * levelCount !== payloadBytes) {
+    if (expectedPerLevel * levelCount !== payloadBytes) {
       throw new Error(
         `Invalid u8 volume buffer length (${payloadBytes} bytes for ${levelCount} level(s))`,
       );
@@ -321,9 +346,14 @@ export function decodeVolumeBufferCore(
     }
     const totalFloats = payloadBytes / 4;
     const perLevel = Math.floor(totalFloats / levelCount);
-    cubeDim = cgs3 ? cgs3.dimX : Math.round(Math.cbrt(perLevel));
+    cubeDim = cgs3 ? cgs3.dimX : perLevel > 0 ? Math.round(Math.cbrt(perLevel)) : 0;
+    if (!Number.isSafeInteger(cubeDim) || cubeDim < 1 || cubeDim > MAX_VOLUME_DIM) {
+      throw new Error(
+        `Invalid f32 volume buffer length (${totalFloats} floats for ${levelCount} level(s))`,
+      );
+    }
     const expectedPerLevel = cubeDim * cubeDim * cubeDim;
-    if (cubeDim < 1 || cubeDim > MAX_VOLUME_DIM || expectedPerLevel * levelCount !== totalFloats) {
+    if (expectedPerLevel * levelCount !== totalFloats) {
       throw new Error(
         `Invalid f32 volume buffer length (${totalFloats} floats for ${levelCount} level(s))`,
       );
@@ -358,6 +388,7 @@ export function decodeSvoBrickBufferCore(
   options: DecodeSvoBrickOptions,
 ): DecodedSvoBrickResult {
   const t0 = performance.now();
+  assertArrayBuffer(buffer, 'SVO brick buffer');
   const rawPaddedDim = options.paddedDim;
   if (
     !Number.isFinite(rawPaddedDim) ||
@@ -398,13 +429,17 @@ export function decodeSvoBrickBufferCore(
     histogram[bin]++;
   }
 
+  const hasValidRange =
+    Number.isFinite(options.minVal) &&
+    Number.isFinite(options.maxVal) &&
+    options.minVal <= options.maxVal;
   return {
     paddedDim,
     normalizedF32,
     quantizedU8,
     histogram,
-    minVal: Number.isFinite(options.minVal) ? options.minVal : 0,
-    maxVal: Number.isFinite(options.maxVal) ? options.maxVal : 1,
+    minVal: hasValidRange ? options.minVal : 0,
+    maxVal: hasValidRange ? options.maxVal : 1,
     nonEmptyVoxels,
     totalBytes: buffer.byteLength,
     decodeMs: Math.max(0.01, performance.now() - t0),

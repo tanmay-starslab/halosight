@@ -193,9 +193,103 @@ fn default_format() -> String {
     "f32".into()
 }
 
+/// Maximum allowed cube dimension `N` per axis for `/api/volume`, `/api/volume/multilevel`,
+/// and `/api/local-viz/clipmap`.
+pub const MAX_VOLUME_RESOLUTION: usize = 256;
+
+/// Maximum allowed cube dimension `N` per axis for `/api/volume/compare`.
+pub const MAX_COMPARE_RESOLUTION: usize = 128;
+
+/// Maximum allowed image width or height for `/api/local-viz/superres`.
+pub const MAX_SUPERRES_DIM: usize = 2048;
+
+/// Maximum allowed coarse render stride for `/api/local-viz/superres`.
+pub const MAX_SUPERRES_STRIDE: usize = 16;
+
 /// Maximum number of concurrent 3D volume / multilevel / compare voxelizations allowed
 /// in flight per server instance to cap peak memory (~640 MiB for 256^3 multilevel `stars_gri`).
 pub const MAX_CONCURRENT_VOLUME_VOXELIZATIONS: usize = 2;
+
+#[inline]
+fn finite_f32_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn finite_f64_or(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn finite_pair_f32(lo: f32, hi: f32) -> (f32, f32) {
+    if lo.is_finite() && hi.is_finite() && hi >= lo {
+        (lo, hi)
+    } else {
+        (0.0, 1.0)
+    }
+}
+
+#[inline]
+fn finite_nonneg_f64(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+fn validate_cube_resolution(
+    label: &str,
+    raw_res: usize,
+    max_res: usize,
+    bytes_per_voxel: usize,
+    max_total_bytes: usize,
+) -> Result<usize, Response> {
+    if raw_res == 0 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("{label} must be a positive integer in [1, {max_res}], got 0")
+            })),
+        )
+            .into_response());
+    }
+    if raw_res > max_res {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!("{label} {raw_res} exceeds maximum allowed {max_res}"),
+                "requested": raw_res,
+                "max": max_res,
+            })),
+        )
+            .into_response());
+    }
+    let total_bytes = raw_res
+        .checked_mul(raw_res)
+        .and_then(|n2| n2.checked_mul(raw_res))
+        .and_then(|n3| n3.checked_mul(bytes_per_voxel));
+    match total_bytes {
+        Some(bytes) if bytes <= max_total_bytes => Ok(raw_res.max(16)),
+        _ => Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!("{label} {raw_res} exceeds volume memory budget"),
+                "requested": raw_res,
+                "max": max_res,
+            })),
+        )
+            .into_response()),
+    }
+}
 
 fn validate_volume_spatial_params(
     center_kpc: [f64; 3],
@@ -224,11 +318,23 @@ fn validate_volume_spatial_params(
         }
     }
     if let Some(hw) = half_width_kpc {
-        if !hw.is_finite() || hw <= 0.0 {
+        if !hw.is_finite() || hw <= 0.0 || !(hw * 2000.0).is_finite() {
             return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
-                    "error": format!("half_width_kpc must be a finite positive number, got {hw}")
+                    "error": format!("half_width_kpc must be a finite positive number without overflow, got {hw}")
+                })),
+            )
+                .into_response());
+        }
+        if !center_kpc
+            .iter()
+            .all(|&c| (c - hw).is_finite() && (c + hw).is_finite())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "center_kpc ± half_width_kpc overflows finite coordinates"
                 })),
             )
                 .into_response());
@@ -236,11 +342,11 @@ fn validate_volume_spatial_params(
     }
     for &(label, opt_bs) in box_sizes {
         if let Some(bs) = opt_bs {
-            if !bs.is_finite() || bs <= 0.0 {
+            if !bs.is_finite() || bs <= 0.0 || !(bs * 2.0).is_finite() {
                 return Err((
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
-                        "error": format!("{label} must be a finite positive number, got {bs}")
+                        "error": format!("{label} must be a finite positive number without overflow, got {bs}")
                     })),
                 )
                     .into_response());
@@ -320,7 +426,16 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         .as_deref()
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::Manifest);
-    let requested_res = req.resolution.clamp(16, 256);
+    let requested_res = match validate_cube_resolution(
+        "resolution",
+        req.resolution,
+        MAX_VOLUME_RESOLUTION,
+        4,
+        MAX_VOLUME_RESOLUTION * MAX_VOLUME_RESOLUTION * MAX_VOLUME_RESOLUTION * 4,
+    ) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
 
     // Optional remote HF volume fetch when explicitly requested.
     // Hosted HF cubes are precomputed LE f32 cubes with fast deposition, manifest stretch,
@@ -460,7 +575,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         Err(resp) => return *resp,
     };
 
-    let box_size_kpc = loaded.snapshot.meta.view_extent_kpc();
+    let raw_box_size = loaded.snapshot.meta.view_extent_kpc();
+    let box_size_kpc = if raw_box_size.is_finite() && raw_box_size > 0.0 {
+        raw_box_size
+    } else {
+        1.0
+    };
     let half_width_kpc = req
         .half_width_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
@@ -495,13 +615,18 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             )?;
         }
         let mut cube = voxelize_cube_raw_with(&loaded.snapshot, &loaded.index, &vreq, deposition);
+        cube.elapsed_ms = finite_nonneg_f64(cube.elapsed_ms);
         counters.set_last_voxelize_ms(cube.elapsed_ms);
         counters.add_voxelizations(1);
-        let (z1, z2) = compute_stretch_limits(
+        let (safe_min, safe_max) = finite_pair_f32(cube.min_val, cube.max_val);
+        cube.min_val = safe_min;
+        cube.max_val = safe_max;
+        let (raw_z1, raw_z2) = compute_stretch_limits(
             &cube.data,
             stretch_mode,
             Some((cube.min_val, cube.max_val)),
         );
+        let (z1, z2) = finite_pair_f32(raw_z1, raw_z2);
         let body = match enc.as_str() {
             // JSON is metadata only (`data` is skip_serializing), so it needs no body here.
             "json" => Vec::new(),
@@ -879,11 +1004,26 @@ pub(crate) async fn volume_compare_handler(
         Arc::clone(&loaded_a)
     };
 
-    let resolution = req.resolution.clamp(16, 128);
+    let resolution = match validate_cube_resolution(
+        "resolution",
+        req.resolution,
+        MAX_COMPARE_RESOLUTION,
+        4,
+        MAX_COMPARE_RESOLUTION * MAX_COMPARE_RESOLUTION * MAX_COMPARE_RESOLUTION * 4,
+    ) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let raw_box_a = loaded_a.snapshot.meta.view_extent_kpc();
+    let safe_box_a = if raw_box_a.is_finite() && raw_box_a > 0.0 {
+        raw_box_a
+    } else {
+        1.0
+    };
     let half_width_kpc = req
         .half_width_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
-        .unwrap_or_else(|| (loaded_a.snapshot.meta.view_extent_kpc() * 0.5).max(1e-3));
+        .unwrap_or_else(|| (safe_box_a * 0.5).max(1e-3));
     let center_kpc = req.center_kpc;
     let redshift = req.redshift;
     let include_quantized = req.include_quantized;
@@ -971,7 +1111,19 @@ pub(crate) async fn volume_compare_handler(
         }
     };
 
-    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let elapsed_ms = finite_nonneg_f64(t0.elapsed().as_secs_f64() * 1000.0);
+    let (lo_shared, hi_shared) = finite_pair_f32(cmp.lo_shared, cmp.hi_shared);
+    let (lo_a, hi_a) = finite_pair_f32(cmp.lo_a, cmp.hi_a);
+    let (lo_b, hi_b) = finite_pair_f32(cmp.lo_b, cmp.hi_b);
+    let delta_min = finite_f32_or(cmp.delta_min, 0.0);
+    let delta_max = finite_f32_or(cmp.delta_max, 0.0);
+    let delta_abs_max = finite_f32_or(cmp.delta_abs_max, 0.0);
+    let delta_median = finite_f32_or(cmp.delta_median, 0.0);
+    let delta_mad = finite_f32_or(cmp.delta_mad, 0.0);
+    let sigma_mad = finite_f32_or(cmp.sigma_mad, 0.0);
+    let shift_2d = shift_2d.filter(|s| {
+        s.dx.is_finite() && s.dy.is_finite() && s.peak_correlation.is_finite()
+    });
     let mut headers = HeaderMap::new();
     headers.insert(
         "x-cgs-compare-mode",
@@ -985,15 +1137,15 @@ pub(crate) async fn volume_compare_handler(
         "x-cgs-same-units",
         HeaderValue::from_static(if cmp.same_units { "true" } else { "false" }),
     );
-    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.lo_shared))
+    let _ = HeaderValue::from_str(&format!("{lo_shared:.6}"))
         .map(|v| headers.insert("x-cgs-z1", v));
-    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.hi_shared))
+    let _ = HeaderValue::from_str(&format!("{hi_shared:.6}"))
         .map(|v| headers.insert("x-cgs-z2", v));
-    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.delta_min))
+    let _ = HeaderValue::from_str(&format!("{delta_min:.6}"))
         .map(|v| headers.insert("x-cgs-delta-min", v));
-    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.delta_max))
+    let _ = HeaderValue::from_str(&format!("{delta_max:.6}"))
         .map(|v| headers.insert("x-cgs-delta-max", v));
-    let _ = HeaderValue::from_str(&format!("{:.6}", cmp.sigma_mad))
+    let _ = HeaderValue::from_str(&format!("{sigma_mad:.6}"))
         .map(|v| headers.insert("x-cgs-sigma-mad", v));
 
     if encoding == "u8" {
@@ -1026,18 +1178,18 @@ pub(crate) async fn volume_compare_handler(
         units_b: field_b.units().to_string(),
         same_units: cmp.same_units,
         resolution: cmp.resolution,
-        lo_shared: cmp.lo_shared,
-        hi_shared: cmp.hi_shared,
-        lo_a: cmp.lo_a,
-        hi_a: cmp.hi_a,
-        lo_b: cmp.lo_b,
-        hi_b: cmp.hi_b,
-        delta_min: cmp.delta_min,
-        delta_max: cmp.delta_max,
-        delta_abs_max: cmp.delta_abs_max,
-        delta_median: cmp.delta_median,
-        delta_mad: cmp.delta_mad,
-        sigma_mad: cmp.sigma_mad,
+        lo_shared,
+        hi_shared,
+        lo_a,
+        hi_a,
+        lo_b,
+        hi_b,
+        delta_min,
+        delta_max,
+        delta_abs_max,
+        delta_median,
+        delta_mad,
+        sigma_mad,
         overlap_voxels: cmp.overlap_voxels,
         non_overlap_voxels: cmp.non_overlap_voxels,
         empty_both_voxels: cmp.empty_both_voxels,
@@ -1156,6 +1308,18 @@ async fn execute_multilevel_volume_request(
         Err(resp) => return *resp,
     };
 
+    let ml_bytes_per_voxel = if field == VolumeField::StarsGri { 20 } else { 5 };
+    let resolution = match validate_cube_resolution(
+        "resolution",
+        req.resolution,
+        MAX_VOLUME_RESOLUTION,
+        ml_bytes_per_voxel,
+        MAX_VOLUME_RESOLUTION * MAX_VOLUME_RESOLUTION * MAX_VOLUME_RESOLUTION * 20,
+    ) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+
     let object_id_tag = req.object_id.clone();
     let scale_tag = req.scale.clone();
 
@@ -1181,7 +1345,12 @@ async fn execute_multilevel_volume_request(
         loaded
     };
 
-    let box_size_kpc = loaded.snapshot.meta.view_extent_kpc();
+    let raw_box_size = loaded.snapshot.meta.view_extent_kpc();
+    let box_size_kpc = if raw_box_size.is_finite() && raw_box_size > 0.0 {
+        raw_box_size
+    } else {
+        1.0
+    };
     let half_width_kpc = req
         .half_width_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
@@ -1190,7 +1359,7 @@ async fn execute_multilevel_volume_request(
     let ml_req = MultilevelVolumeRequest {
         center_kpc: req.center_kpc,
         half_width_kpc,
-        resolution: req.resolution.clamp(16, 256),
+        resolution,
         field,
         redshift: req.redshift,
         model,
@@ -1238,6 +1407,17 @@ async fn execute_multilevel_volume_request(
             None,
             effective_stretch,
         );
+        let (safe_lo, safe_hi) = finite_pair_f32(mv.lo, mv.hi);
+        mv.lo = safe_lo;
+        mv.hi = safe_hi;
+        mv.elapsed_ms = finite_nonneg_f64(mv.elapsed_ms);
+        for l in &mut mv.levels {
+            let (llo, lhi) = finite_pair_f32(l.lo, l.hi);
+            l.lo = llo;
+            l.hi = lhi;
+            l.half_width_kpc = finite_f64_or(l.half_width_kpc, 0.0);
+            l.voxel_kpc = finite_f64_or(l.voxel_kpc, 0.0);
+        }
         counters.set_last_voxelize_ms(mv.elapsed_ms);
         counters.add_voxelizations(1);
         let body = if want_binary {
@@ -1643,6 +1823,39 @@ pub(crate) async fn local_viz_superres_handler(
         )
             .into_response();
     }
+    if req.width > MAX_SUPERRES_DIM || req.height > MAX_SUPERRES_DIM {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!("width and height must be <= {MAX_SUPERRES_DIM}, got {}x{}", req.width, req.height),
+                "max": MAX_SUPERRES_DIM,
+            })),
+        )
+            .into_response();
+    }
+    if req.stride > MAX_SUPERRES_STRIDE {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("stride must be in [1, {MAX_SUPERRES_STRIDE}], got {}", req.stride)
+            })),
+        )
+            .into_response();
+    }
+    if req
+        .width
+        .checked_mul(req.height)
+        .and_then(|px| px.checked_mul(4))
+        .is_none_or(|bytes| bytes > MAX_SUPERRES_DIM * MAX_SUPERRES_DIM * 4)
+    {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": "requested superres frame exceeds memory budget"
+            })),
+        )
+            .into_response();
+    }
     if req.fov_deg <= 0.0 || req.fov_deg >= 180.0 {
         return (
             StatusCode::BAD_REQUEST,
@@ -1733,9 +1946,9 @@ pub(crate) async fn local_viz_superres_handler(
             .into_response();
     };
 
-    let width = req.width.clamp(1, 2048);
-    let height = req.height.clamp(1, 2048);
-    let stride = req.stride.clamp(1, 16);
+    let width = req.width;
+    let height = req.height;
+    let stride = req.stride;
     let depth_start = req.depth_start_frac;
     let depth_end = req.depth_end_frac;
     let half_extent = req.half_extent_kpc;
@@ -1912,7 +2125,7 @@ pub(crate) async fn local_viz_superres_handler(
         } else {
             0.0
         };
-        let vmax = if frame.vmax.is_finite() {
+        let vmax = if frame.vmax.is_finite() && frame.vmax >= vmin {
             frame.vmax
         } else {
             vmin + 1.0
@@ -1922,11 +2135,14 @@ pub(crate) async fn local_viz_superres_handler(
         } else {
             vmin
         };
-        let sigma_clip_vmax = if frame.sigma_clip_vmax.is_finite() {
+        let sigma_clip_vmax = if frame.sigma_clip_vmax.is_finite()
+            && frame.sigma_clip_vmax >= sigma_clip_vmin
+        {
             frame.sigma_clip_vmax
         } else {
-            vmax
+            vmax.max(sigma_clip_vmin)
         };
+        let elapsed_ms = finite_nonneg_f64(frame.elapsed_ms);
 
         let payload = LocalVizSuperresResponse {
             width: frame.width,
@@ -1937,7 +2153,7 @@ pub(crate) async fn local_viz_superres_handler(
             sigma_clip_vmin,
             sigma_clip_vmax,
             cells_visited: frame.cells_visited,
-            elapsed_ms: frame.elapsed_ms,
+            elapsed_ms,
             seq,
             field: frame.field.canonical_name().to_string(),
             values_b64,
@@ -2071,17 +2287,43 @@ pub(crate) async fn local_viz_clipmap_handler(
     ) {
         return resp;
     }
-    if !req.half_size_kpc.is_finite() || req.half_size_kpc < MIN_HALF_SIZE_KPC {
+    if !req.half_size_kpc.is_finite()
+        || req.half_size_kpc < MIN_HALF_SIZE_KPC
+        || !(req.half_size_kpc * 2000.0).is_finite()
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!(
-                    "half_size_kpc must be a finite number >= {MIN_HALF_SIZE_KPC:e} kpc"
+                    "half_size_kpc must be a finite number >= {MIN_HALF_SIZE_KPC:e} kpc without overflow"
                 )
             })),
         )
             .into_response();
     }
+    if !req
+        .center_kpc
+        .iter()
+        .all(|&c| (c - req.half_size_kpc).is_finite() && (c + req.half_size_kpc).is_finite())
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "center_kpc ± half_size_kpc overflows finite coordinates"
+            })),
+        )
+            .into_response();
+    }
+    let dim = match validate_cube_resolution(
+        "dim",
+        req.dim,
+        MAX_VOLUME_RESOLUTION,
+        4,
+        MAX_VOLUME_RESOLUTION * MAX_VOLUME_RESOLUTION * MAX_VOLUME_RESOLUTION * 4,
+    ) {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
 
     let Some(field) = VolumeField::from_name(&req.field) else {
         return (
@@ -2146,7 +2388,6 @@ pub(crate) async fn local_viz_clipmap_handler(
 
     let center_kpc = req.center_kpc;
     let half_size_kpc = req.half_size_kpc;
-    let dim = req.dim.clamp(16, 256);
     let redshift = req.redshift;
     let include_data = req.include_data;
     let field_label = field.canonical_name();
@@ -2170,8 +2411,12 @@ pub(crate) async fn local_viz_clipmap_handler(
             field,
             redshift,
         );
-        counters.set_last_voxelize_ms(brick.elapsed_ms);
+        let elapsed_ms = finite_nonneg_f64(brick.elapsed_ms);
+        counters.set_last_voxelize_ms(elapsed_ms);
         counters.add_voxelizations(1);
+        let (min_val, max_val) = finite_pair_f32(brick.min_val, brick.max_val);
+        let voxel_size_kpc = finite_f64_or(brick.voxel_size_kpc, 0.0);
+        let voxel_size_pc = finite_f64_or(voxel_size_kpc * 1000.0, 0.0);
         let vram_bytes = brick.vram_bytes();
         let (quantized_u8_b64, raw_bytes) = if want_binary {
             (None, brick.quantized_u8)
@@ -2185,14 +2430,14 @@ pub(crate) async fn local_viz_clipmap_handler(
             half_size_kpc: brick.half_size_kpc,
             dim: brick.resolution,
             field: field_label,
-            voxel_size_kpc: brick.voxel_size_kpc,
-            voxel_size_pc: brick.voxel_size_kpc * 1000.0,
+            voxel_size_kpc,
+            voxel_size_pc,
             cells_in_frustum: brick.active_cells_used,
             non_empty_voxels: brick.non_empty_voxels,
-            min_val: brick.min_val,
-            max_val: brick.max_val,
+            min_val,
+            max_val,
             vram_bytes,
-            elapsed_ms: brick.elapsed_ms,
+            elapsed_ms,
             source,
             quantized_u8_b64,
         };
