@@ -2,7 +2,7 @@ import '../styles/ion-zoom-export-glass.css';
 import '../styles/export-modal.css';
 import { API_BASE } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindBackdropClickGuard, consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   escapeCsvCell,
@@ -73,6 +73,9 @@ const FOCUSABLE_SELECTOR = [
 
 export function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
   if (
+    !(pngBytes instanceof Uint8Array) ||
+    !Number.isFinite(dpi) ||
+    dpi <= 0 ||
     pngBytes.length < 33 ||
     pngBytes[0] !== 0x89 ||
     pngBytes[1] !== 0x50 ||
@@ -81,7 +84,7 @@ export function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
   ) {
     return pngBytes;
   }
-  const ppm = Math.round(dpi / 0.0254);
+  const ppm = Math.max(1, Math.min(0xffffffff, Math.round(dpi / 0.0254)));
   const phys = new Uint8Array(21);
   const dv = new DataView(phys.buffer);
   dv.setUint32(0, 9, false);
@@ -119,6 +122,7 @@ function dataUrlToPngBytes(dataUrl: string): Uint8Array | null {
 }
 
 function sanitizeFilenameSlug(raw: string): string {
+  if (typeof raw !== 'string') return 'halo';
   const slug = raw
     .trim()
     .toLowerCase()
@@ -143,7 +147,7 @@ function formatRedshift(z: number): string {
 }
 
 function formatActiveTabTitle(activeTab: string): string {
-  const norm = activeTab.trim().toLowerCase();
+  const norm = (typeof activeTab === 'string' ? activeTab : '').trim().toLowerCase();
   if (norm === 'analysis') return 'Thermodynamic Phase & Radial Profile';
   if (norm === 'detectability') return 'Instrument Detectability Matrix';
   return '16-Ion Synthetic Absorption Spectra';
@@ -179,6 +183,9 @@ const CATALOG_PRIORITY_COLUMNS = [
 export function buildCatalogCsv(
   rows: Array<Record<string, string | number>>,
 ): { csv: string; columns: string[] } {
+  if (!Array.isArray(rows)) {
+    return { csv: '\r\n', columns: [] };
+  }
   const priorityPresent = new Set<string>();
   const extraCols: string[] = [];
   const extraSeen = new Set<string>();
@@ -234,24 +241,32 @@ export function buildReproducibleScriptsForContext(
     window.location.hostname !== 'tauri.localhost';
   const baseUrl =
     baseUrlOverride ?? (API_BASE || (isHttpOrigin ? window.location.origin : 'http://127.0.0.1:8790'));
-  const objectId = ctx.objectId || sanitizeFilenameSlug(ctx.galaxyLabel);
+  const galaxyLabel = typeof ctx.galaxyLabel === 'string' ? ctx.galaxyLabel : 'halo';
+  const scale = typeof ctx.scale === 'string' ? ctx.scale : '';
+  const suite = typeof ctx.suite === 'string' ? ctx.suite : '';
+  const objectId = typeof ctx.objectId === 'string' && ctx.objectId.trim()
+    ? ctx.objectId
+    : sanitizeFilenameSlug(galaxyLabel);
   const bKpc = Number.isFinite(ctx.bKpc) ? Number(ctx.bKpc.toFixed(2)) : 50.0;
-  const halfLen = Math.max(100, Math.round((ctx.rVirKpc || 200) * 1.25));
+  const rVirKpc = Number.isFinite(ctx.rVirKpc) && ctx.rVirKpc > 0 ? ctx.rVirKpc : 200;
+  const halfLenRaw = Math.round(rVirKpc * 1.25);
+  const halfLen = Number.isFinite(halfLenRaw) ? Math.max(100, Math.min(1e9, halfLenRaw)) : 250;
   const totalLen = halfLen * 2;
-  const azRad = ((ctx.azimuthDeg ?? 0) * Math.PI) / 180;
+  const azDeg = Number.isFinite(ctx.azimuthDeg) ? ctx.azimuthDeg! : 0;
+  const azRad = (azDeg * Math.PI) / 180;
   const ox = Number((-halfLen).toFixed(2));
   const oy = Number((bKpc * Math.cos(azRad)).toFixed(2));
   const oz = Number((bKpc * Math.sin(azRad)).toFixed(2));
-  const rPower = Math.round(ctx.rUV ?? 20000);
-  const snr = Math.round(ctx.snr ?? 30);
-  const zVal = Number((ctx.redshift ?? 0).toFixed(3));
+  const rPower = Number.isFinite(ctx.rUV) && ctx.rUV! > 0 ? Math.round(ctx.rUV!) : 20000;
+  const snr = Number.isFinite(ctx.snr) && ctx.snr! > 0 ? Math.round(ctx.snr!) : 30;
+  const zVal = Number.isFinite(ctx.redshift) ? Number(ctx.redshift.toFixed(3)) : 0;
   const tabTitle = sanitizePythonDocstring(formatActiveTabTitle(ctx.activeTab));
-  const docSummary = sanitizePythonDocstring(`${ctx.galaxyLabel} (${ctx.suite}, ${ctx.scale})`);
+  const docSummary = sanitizePythonDocstring(`${galaxyLabel} (${suite}, ${scale})`);
 
   const pyBaseUrl = escapePythonString(baseUrl);
   const pyObjectId = escapePythonString(objectId);
-  const pyScale = escapePythonString(ctx.scale);
-  const pySuite = escapePythonString(ctx.suite);
+  const pyScale = escapePythonString(scale);
+  const pySuite = escapePythonString(suite);
 
   const python = [
     '#!/usr/bin/env python3',
@@ -282,8 +297,8 @@ export function buildReproducibleScriptsForContext(
 
   const payloadJson = JSON.stringify({
     object_id: objectId,
-    scale: ctx.scale,
-    suite: ctx.suite,
+    scale,
+    suite,
     ray: {
       origin_kpc: [ox, oy, oz],
       direction: [1.0, 0.0, 0.0],
@@ -344,9 +359,11 @@ export function buildPaperPackageSummarySvg(
   const border = isLight ? '#cbd5e1' : '#2b3447';
   const ink = isLight ? '#0f172a' : '#f1f5f9';
   const muted = isLight ? '#475569' : '#94a3b8';
-  const title = escapeSvgText(ctx.galaxyLabel);
+  const title = escapeSvgText(typeof ctx.galaxyLabel === 'string' ? ctx.galaxyLabel : 'halo');
+  const suiteStr = typeof ctx.suite === 'string' ? ctx.suite : '';
+  const scaleStr = typeof ctx.scale === 'string' ? ctx.scale : '';
   const sub = escapeSvgText(
-    `${ctx.suite}\u2003${ctx.scale}\u2003z = ${formatRedshift(ctx.redshift)}\u2003b = ${formatKpc(ctx.bKpc)} kpc\u2003R200c = ${formatKpc(ctx.rVirKpc)} kpc`,
+    `${suiteStr}\u2003${scaleStr}\u2003z = ${formatRedshift(ctx.redshift)}\u2003b = ${formatKpc(ctx.bKpc)} kpc\u2003R200c = ${formatKpc(ctx.rVirKpc)} kpc`,
   );
   const view = escapeSvgText(formatActiveTabTitle(ctx.activeTab));
   return [
@@ -373,8 +390,19 @@ export function buildPaperPackageRequestPayload(
   } = {},
 ): PaperPackagePayload {
   const theme: ExportTheme = opts.figureTheme ?? (ctx.theme === 'light' ? 'light' : 'dark');
-  const objectId = ctx.objectId || sanitizeFilenameSlug(ctx.galaxyLabel);
-  const rows = typeof ctx.getCatalogRows === 'function' ? ctx.getCatalogRows() ?? [] : [];
+  const galaxyLabel = typeof ctx.galaxyLabel === 'string' ? ctx.galaxyLabel : 'halo';
+  const objectId = typeof ctx.objectId === 'string' && ctx.objectId.trim()
+    ? ctx.objectId
+    : sanitizeFilenameSlug(galaxyLabel);
+  let rows: Array<Record<string, string | number>> = [];
+  if (typeof ctx.getCatalogRows === 'function') {
+    try {
+      const rawRows = ctx.getCatalogRows();
+      rows = Array.isArray(rawRows) ? rawRows : [];
+    } catch {
+      rows = [];
+    }
+  }
   const { columns } = buildCatalogCsv(rows);
   const citationsBibtex = buildContextCitationsBibtex({
     suite: ctx.suite,
@@ -1749,25 +1777,24 @@ export class ExportModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    const signal = this.listenerAbort.signal;
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => {
+      this.close();
     });
 
     this.el.querySelector('[data-export-close]')?.addEventListener('click', () => {
       this.close();
-    });
+    }, { signal });
 
     this.el.querySelector('[data-open-figure-composer]')?.addEventListener('click', () => {
       this.close({ silent: true });
       this.opts.onOpenFigureComposer?.();
-    });
+    }, { signal });
 
     this.el.querySelector('[data-open-vo-interop]')?.addEventListener('click', () => {
       this.close({ silent: true });
       this.opts.onOpenVoInterop?.('votable');
-    });
+    }, { signal });
 
     bindRovingTablist(this.el.querySelector<HTMLElement>('.export-mode-seg[role="tablist"]'));
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]').forEach((btn) => {
@@ -1785,29 +1812,29 @@ export class ExportModal {
           uisfx.play('select');
           this.setMode(mode);
         }
-      });
+      }, { signal });
     });
 
     this.copyPythonBtn.addEventListener('click', () => {
       uisfx.play('select');
       void this.copyPythonScript();
-    });
+    }, { signal });
 
     this.el.querySelector('[data-export-copy-cli]')?.addEventListener('click', () => {
       uisfx.play('select');
       void this.copyCliScript();
-    });
+    }, { signal });
 
     this.el.querySelector('[data-export-download-py]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.downloadPythonScript();
-    });
+    }, { signal });
 
     this.ensembleIonSelectEl.addEventListener('change', () => {
       this.ensembleIon = this.ensembleIonSelectEl.value || 'OVI';
       uisfx.play('select');
       this.renderEnsemblePanel(this.opts.getContext());
-    });
+    }, { signal });
 
     this.ensembleThreshInputEl.addEventListener('input', () => {
       const val = Number(this.ensembleThreshInputEl.value);
@@ -1815,7 +1842,7 @@ export class ExportModal {
         this.ensembleThreshold = val;
         this.renderEnsemblePanel(this.opts.getContext());
       }
-    });
+    }, { signal });
 
     this.ensembleMaxBInputEl.addEventListener('input', () => {
       const raw = this.ensembleMaxBInputEl.value.trim();
@@ -1826,7 +1853,7 @@ export class ExportModal {
         this.ensembleMaxBKpc = Number.isFinite(val) && val > 0 ? val : null;
       }
       this.renderEnsemblePanel(this.opts.getContext());
-    });
+    }, { signal });
 
     this.ensembleBinsSelectEl.addEventListener('change', () => {
       const n = Number(this.ensembleBinsSelectEl.value);
@@ -1835,27 +1862,27 @@ export class ExportModal {
         uisfx.play('select');
         this.renderEnsemblePanel(this.opts.getContext());
       }
-    });
+    }, { signal });
 
     this.ensembleCopyLatexBtn.addEventListener('click', () => {
       uisfx.play('select');
       void this.copyEnsembleLatex();
-    });
+    }, { signal });
 
     this.el.querySelector('[data-ensemble-download-tex]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.downloadEnsembleTex();
-    });
+    }, { signal });
 
     this.el.querySelector('[data-ensemble-download-radial-csv]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.downloadEnsembleRadialCsv();
-    });
+    }, { signal });
 
     this.el.querySelector('[data-ensemble-download-catalog-csv]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.downloadEnsembleCatalogCsv();
-    });
+    }, { signal });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-theme]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -1875,7 +1902,7 @@ export class ExportModal {
           this.cachedRightCanvases = [];
         }
         this.drawPreviewFromCache();
-      });
+      }, { signal });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-export-resolution]').forEach((btn) => {
@@ -1887,43 +1914,43 @@ export class ExportModal {
         this.syncResolutionButtons();
         this.updateFigureMetaLine();
         this.drawPreviewFromCache();
-      });
+      }, { signal });
     });
 
     this.el.querySelector('[data-export-refresh]')?.addEventListener('click', () => {
       uisfx.play('click');
       void this.refreshPreview();
-    });
+    }, { signal });
 
     this.downloadPngBtn.addEventListener('click', () => {
       uisfx.play('select');
       void this.downloadPublicationPng();
-    });
+    }, { signal });
 
     this.paperPackageBtn.addEventListener('click', () => {
       uisfx.play('select');
       void this.downloadPaperPackage();
-    });
+    }, { signal });
 
     this.fits2dBtn.addEventListener('click', () => {
       uisfx.play('select');
       void this.downloadFitsWcs('2d');
-    });
+    }, { signal });
 
     this.fitsCubeBtn.addEventListener('click', () => {
       uisfx.play('select');
       void this.downloadFitsWcs('cube');
-    });
+    }, { signal });
 
     this.el.querySelector('[data-session-save]')?.addEventListener('click', () => {
       uisfx.play('select');
       this.saveSessionJson();
-    });
+    }, { signal });
 
     this.exportCatalogBtn.addEventListener('click', () => {
       uisfx.play('select');
       this.exportCatalogCsv();
-    });
+    }, { signal });
 
     const copyCitationsBtn = this.el.querySelector<HTMLButtonElement>('[data-export-copy-citations]');
     copyCitationsBtn?.addEventListener('click', () => {
@@ -1950,20 +1977,21 @@ export class ExportModal {
           this.setFigureStatus('Clipboard unavailable for BibTeX', 'error');
         }
       });
-    });
+    }, { signal });
 
     this.el.querySelector('[data-session-load-btn]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.fileInputEl.click();
-    });
+    }, { signal });
 
     this.fileInputEl.addEventListener('change', () => {
+      if (this.destroyed) return;
       const file = this.fileInputEl.files?.[0];
       if (!file) return;
       void this.handleSessionFileSelected(file).finally(() => {
-        this.fileInputEl.value = '';
+        if (this.fileInputEl) this.fileInputEl.value = '';
       });
-    });
+    }, { signal });
   }
 
   isOpen(): boolean {
@@ -2040,6 +2068,8 @@ export class ExportModal {
   }
 
   private destroyed = false;
+  private listenerAbort = new AbortController();
+  private unbindBackdropClick: (() => void) | null = null;
   private pngExportGen = 0;
   private fitsAbortController: AbortController | null = null;
   private packageAbortController: AbortController | null = null;
@@ -2172,6 +2202,9 @@ export class ExportModal {
       cancelAnimationFrame(this.focusRafId);
       this.focusRafId = null;
     }
+    this.listenerAbort.abort();
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
     this.focusTrap?.destroy();
     this.focusTrap = null;
     document.removeEventListener('keydown', this.onKeyDownBound, true);
@@ -2191,9 +2224,9 @@ export class ExportModal {
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
-    if (!this.openState) return;
+    if (this.destroyed || !this.openState) return;
 
-    if (e.key === 'Escape' && !e.defaultPrevented) {
+    if (e.key === 'Escape' && !e.defaultPrevented && !e.isComposing && e.keyCode !== 229) {
       consumeEscapeEvent(e);
       this.close();
       return;
@@ -2349,9 +2382,11 @@ export class ExportModal {
   }
 
   private async downloadFitsWcs(kind: '2d' | 'cube'): Promise<void> {
+    if (this.destroyed) return;
     const ctx = this.opts.getContext();
     const field = this.fitsFieldSelectEl.value || ctx.activeField || 'nH';
     const axis = this.fitsAxisSelectEl.value || 'z';
+    const redshift = Number.isFinite(ctx.redshift) ? ctx.redshift : 0;
     const endpoint = kind === '2d' ? `${API_BASE}/api/export/fits-2d` : `${API_BASE}/api/export/fits-cube`;
     const body =
       kind === '2d'
@@ -2363,7 +2398,7 @@ export class ExportModal {
             object_id: ctx.objectId,
             scale: ctx.scale,
             suite: ctx.suite,
-            redshift: ctx.redshift,
+            redshift,
           }
         : {
             field,
@@ -2371,7 +2406,7 @@ export class ExportModal {
             object_id: ctx.objectId,
             scale: ctx.scale,
             suite: ctx.suite,
-            redshift: ctx.redshift,
+            redshift,
           };
 
     this.setButtonBusy(this.fits2dBtn, true);
@@ -2478,7 +2513,15 @@ export class ExportModal {
     latex: string;
     radialCsv: string;
   } {
-    const allRows = typeof ctx.getCatalogRows === 'function' ? ctx.getCatalogRows() ?? [] : [];
+    let allRows: Array<Record<string, string | number>> = [];
+    if (typeof ctx.getCatalogRows === 'function') {
+      try {
+        const rawRows = ctx.getCatalogRows();
+        allRows = Array.isArray(rawRows) ? rawRows : [];
+      } catch {
+        allRows = [];
+      }
+    }
     const availableIons = this.extractEnsembleIons(allRows);
     if (!availableIons.includes(this.ensembleIon)) {
       this.ensembleIon = availableIons.includes('OVI') ? 'OVI' : availableIons[0];
@@ -2562,8 +2605,12 @@ export class ExportModal {
       this.ensembleMaxBKpc !== null ? `b <= ${formatKpc(this.ensembleMaxBKpc)} kpc` : 'All impact radii';
     this.ensembleBadgeEl.textContent = `${data.filteredRows.length} / ${data.totalRows} sightlines\u2003${filterTag}`;
 
-    const fmtBinEdge = (v: number) => (Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : v.toFixed(1));
+    const fmtBinEdge = (v: number) => {
+      if (!Number.isFinite(v)) return '—';
+      return Math.abs(v - Math.round(v)) < 1e-6 ? String(Math.round(v)) : v.toFixed(1);
+    };
     const fmtFcCell = (fc: number, lo: number, hi: number) => {
+      if (!Number.isFinite(fc) || !Number.isFinite(lo) || !Number.isFinite(hi)) return '—';
       const hiErr = Math.max(0, hi - fc);
       const loErr = Math.max(0, fc - lo);
       return `${fc.toFixed(2)} (+${hiErr.toFixed(2)} / -${loErr.toFixed(2)})`;
@@ -2599,17 +2646,19 @@ export class ExportModal {
   }
 
   private async copyEnsembleLatex(): Promise<void> {
+    if (this.destroyed) return;
     const ctx = this.opts.getContext();
     const data = this.computeEnsembleExport(ctx);
     const ok = await copyTextToClipboard(data.latex);
+    if (this.destroyed) return;
     if (ok) {
       this.setEnsembleStatus(`Copied ApJ deluxetable (${data.ion}) ✓`, 'ok');
-      const prev = this.ensembleCopyLatexBtn.textContent;
       this.ensembleCopyLatexBtn.textContent = 'Copied ✓';
       if (this.ensembleCopyTimer !== null) window.clearTimeout(this.ensembleCopyTimer);
       this.ensembleCopyTimer = window.setTimeout(() => {
-        this.ensembleCopyLatexBtn.textContent = prev || 'Copy ApJ LaTeX';
         this.ensembleCopyTimer = null;
+        if (this.destroyed) return;
+        this.ensembleCopyLatexBtn.textContent = 'Copy ApJ LaTeX';
       }, 1800);
     } else {
       this.setEnsembleStatus('Clipboard unavailable — use Download .tex', 'error');
@@ -2863,6 +2912,7 @@ export class ExportModal {
       try {
         if (!this.cached3dDataUrl && !this.cached3dImg) {
           await this.refreshPreview();
+          if (this.destroyed || controller.signal.aborted) return;
         }
         const outCanvas = document.createElement('canvas');
         this.compositeFigure(
@@ -2936,6 +2986,7 @@ export class ExportModal {
     img3d: HTMLImageElement | null,
     rightCanvases: HTMLCanvasElement[],
   ): void {
+    if (!Number.isFinite(scaleFactor) || scaleFactor <= 0) return;
     const W = FIGURE_BASE_W;
     const H = FIGURE_BASE_H;
     const pxW = Math.round(W * scaleFactor);
@@ -3185,7 +3236,8 @@ export class ExportModal {
     h: number,
     r: number,
   ): void {
-    const rr = Math.min(r, w / 2, h / 2);
+    if (w <= 0 || h <= 0) return;
+    const rr = Math.max(0, Math.min(r, w / 2, h / 2));
     g.beginPath();
     g.moveTo(x + rr, y);
     g.arcTo(x + w, y, x + w, y + h, rr);
@@ -3251,7 +3303,7 @@ export class ExportModal {
   ): void {
     const sw = source instanceof HTMLImageElement ? source.naturalWidth : source.width;
     const sh = source instanceof HTMLImageElement ? source.naturalHeight : source.height;
-    if (sw <= 0 || sh <= 0) return;
+    if (!Number.isFinite(sw) || !Number.isFinite(sh) || !Number.isFinite(w) || !Number.isFinite(h) || sw <= 0 || sh <= 0 || w <= 0 || h <= 0) return;
     const ratio = Math.min(w / sw, h / sh);
     const dw = sw * ratio;
     const dh = sh * ratio;
@@ -3305,11 +3357,17 @@ export class ExportModal {
       | undefined;
     let sightlineStr = `b = ${formatKpc(ctx.bKpc)} kpc`;
     if (ray && typeof ray === 'object') {
+      const isFiniteAngle = (val: unknown): val is number | string =>
+        val !== null &&
+        val !== undefined &&
+        val !== '' &&
+        typeof val !== 'boolean' &&
+        Number.isFinite(Number(val));
       const parts: string[] = [`b = ${formatKpc(ctx.bKpc)} kpc`];
-      if (Number.isFinite(Number(ray.azimuthDeg))) {
+      if (isFiniteAngle(ray.azimuthDeg)) {
         parts.push(`φ ${Math.round(Number(ray.azimuthDeg))}°`);
       }
-      if (Number.isFinite(Number(ray.inclinationDeg))) {
+      if (isFiniteAngle(ray.inclinationDeg)) {
         parts.push(`i ${Math.round(Number(ray.inclinationDeg))}°`);
       }
       sightlineStr = parts.join(', ');
@@ -3333,7 +3391,7 @@ export class ExportModal {
     if (Array.isArray(serialized.favorites)) {
       favCount = serialized.favorites.length;
     } else if (typeof serialized.favoritesCount === 'number' && Number.isFinite(serialized.favoritesCount)) {
-      favCount = serialized.favoritesCount;
+      favCount = Math.max(0, Math.floor(serialized.favoritesCount));
     }
     const favoritesStr = `${favCount} ${favCount === 1 ? 'object' : 'objects'}`;
 
@@ -3389,8 +3447,10 @@ export class ExportModal {
   }
 
   private async copyPythonScript(): Promise<void> {
+    if (this.destroyed) return;
     const scripts = this.buildReproducibleScripts(this.opts.getContext());
     const ok = await copyTextToClipboard(scripts.python);
+    if (this.destroyed) return;
     this.scriptStatusEl.classList.remove('ok', 'error', 'is-ok', 'is-error');
     if (ok) {
       this.scriptStatusEl.classList.add('ok', 'is-ok');
@@ -3402,8 +3462,10 @@ export class ExportModal {
   }
 
   private async copyCliScript(): Promise<void> {
+    if (this.destroyed) return;
     const scripts = this.buildReproducibleScripts(this.opts.getContext());
     const ok = await copyTextToClipboard(scripts.cli);
+    if (this.destroyed) return;
     this.scriptStatusEl.classList.remove('ok', 'error', 'is-ok', 'is-error');
     if (ok) {
       this.scriptStatusEl.classList.add('ok', 'is-ok');
@@ -3428,7 +3490,11 @@ export class ExportModal {
   private saveSessionJson(): void {
     const ctx = this.opts.getContext();
     try {
-      const raw = ctx.serializeSession() ?? {};
+      const rawCandidate = ctx.serializeSession();
+      const raw =
+        rawCandidate && typeof rawCandidate === 'object' && !Array.isArray(rawCandidate)
+          ? rawCandidate
+          : {};
       const payload: Record<string, unknown> = {
         schema: 'cgs-session',
         schemaVersion: 1,
@@ -3447,6 +3513,11 @@ export class ExportModal {
   }
 
   private async handleSessionFileSelected(file: File): Promise<void> {
+    if (this.destroyed || !file || typeof file !== 'object') return;
+    if (!Number.isFinite(file.size) || file.size < 0) {
+      this.setSessionStatus(`Invalid size for session file "${file.name}".`, 'error');
+      return;
+    }
     if (file.size > MAX_SESSION_FILE_BYTES) {
       this.setSessionStatus(
         `Session file "${file.name}" exceeds maximum allowed size of ${Math.round(MAX_SESSION_FILE_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`,
@@ -3461,10 +3532,12 @@ export class ExportModal {
       try {
         text = await file.text();
       } catch (err) {
+        if (this.destroyed) return;
         const msg = err instanceof Error ? err.message : String(err);
         this.setSessionStatus(`Could not read file: ${msg}`, 'error');
         return;
       }
+      if (this.destroyed) return;
       const textBytes = new TextEncoder().encode(text).byteLength;
       if (textBytes > MAX_SESSION_FILE_BYTES) {
         this.setSessionStatus(
@@ -3490,12 +3563,14 @@ export class ExportModal {
 
       try {
         await this.opts.onImportSession(validated.data);
+        if (this.destroyed) return;
         uisfx.play('select');
         const nextCtx = this.opts.getContext();
         this.updateHeaderSubtitle(nextCtx);
         this.renderSessionSummary(nextCtx);
         this.setSessionStatus(`Loaded session from ${file.name}`, 'ok');
       } catch (err) {
+        if (this.destroyed) return;
         const msg = err instanceof Error ? err.message : String(err);
         this.setSessionStatus(`Failed to apply session: ${msg}`, 'error');
       }
