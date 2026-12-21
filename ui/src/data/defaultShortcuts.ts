@@ -6,14 +6,14 @@
 
 import type { LabHubEntry, LabsHubCategoryMeta } from './labsHubCatalog';
 
-export const LABS_HUB_CATEGORIES_LITE: readonly LabsHubCategoryMeta[] = [
-  { id: 'all', label: 'All' },
-  { id: 'cgm-spectroscopy', label: 'CGM & Spectroscopy' },
-  { id: 'galaxy-ism', label: 'Galaxy, ISM & Stars' },
-  { id: 'high-energy', label: 'High-Energy & Clusters' },
-  { id: 'cosmology-exoplanets', label: 'Cosmology & Exoplanets' },
-  { id: 'data-compute', label: 'Data & Compute' },
-] as const;
+export const LABS_HUB_CATEGORIES_LITE: readonly LabsHubCategoryMeta[] = Object.freeze([
+  Object.freeze({ id: 'all', label: 'All' }),
+  Object.freeze({ id: 'cgm-spectroscopy', label: 'CGM & Spectroscopy' }),
+  Object.freeze({ id: 'galaxy-ism', label: 'Galaxy, ISM & Stars' }),
+  Object.freeze({ id: 'high-energy', label: 'High-Energy & Clusters' }),
+  Object.freeze({ id: 'cosmology-exoplanets', label: 'Cosmology & Exoplanets' }),
+  Object.freeze({ id: 'data-compute', label: 'Data & Compute' }),
+] as const);
 
 export const LABS_HUB_IDS: readonly string[] = [
   'voigt-lab',
@@ -136,56 +136,57 @@ export const LABS_HUB_IDS: readonly string[] = [
   'agent-dashboard',
   'local-terminal',
   'upstream-dynamics-workbench',
-] as const;
+];
+Object.freeze(LABS_HUB_IDS);
 
 export const LABS_HUB_COUNT: number = LABS_HUB_IDS.length;
 
 export const LABS_HUB_ID_SET: ReadonlySet<string> = new Set(LABS_HUB_IDS);
 
-export const DEFAULT_SHORTCUT_ENTRIES: readonly LabHubEntry[] = [
-  {
+export const DEFAULT_SHORTCUT_ENTRIES: readonly LabHubEntry[] = Object.freeze([
+  Object.freeze({
     id: 'voigt-lab',
     actionKey: 'onOpenVoigtLab',
     title: 'Voigt & AOD',
     description: 'Fit multi-component Voigt profiles and apparent optical depth.',
     category: 'cgm-spectroscopy',
     icon: 'explainer',
-    keywords: ['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber'],
-  },
-  {
+    keywords: Object.freeze(['voigt', 'aod', 'column density', 'line fitting', 'cos', 'absorber']),
+  }),
+  Object.freeze({
     id: 'ion-zoom',
     actionKey: 'onOpenIonZoom',
     title: 'Ion Zoom',
     description: 'Inspect single-ion velocity profiles, LSF, and S/N.',
     category: 'cgm-spectroscopy',
     icon: 'search',
-    keywords: ['ion', 'zoom', 'velocity', 'lsf', 'spectrum', 'absorber'],
-  },
-  {
+    keywords: Object.freeze(['ion', 'zoom', 'velocity', 'lsf', 'spectrum', 'absorber']),
+  }),
+  Object.freeze({
     id: 'blind-finder',
     actionKey: 'onOpenBlindFinder',
     title: 'Blind Line Finder',
     description: 'Detect absorption doublets and redshift systems automatically.',
     category: 'cgm-spectroscopy',
     icon: 'search',
-    keywords: ['blind', 'doublet', 'redshift', 'finder', 'civ', 'mgii', 'ovi'],
-  },
-  {
+    keywords: Object.freeze(['blind', 'doublet', 'redshift', 'finder', 'civ', 'mgii', 'ovi']),
+  }),
+  Object.freeze({
     id: 'multisim-compare',
     actionKey: 'onOpenMultiSimCompare',
     title: 'Multi-Sim Compare',
     description: 'Compare TNG50, FIRE-2, SIMBA, and EAGLE CGM profiles.',
     category: 'cgm-spectroscopy',
     icon: 'compare',
-    keywords: ['compare', 'tng50', 'fire', 'simba', 'eagle', 'benchmark'],
-  },
-  {
+    keywords: Object.freeze(['compare', 'tng50', 'fire', 'simba', 'eagle', 'benchmark']),
+  }),
+  Object.freeze({
     id: 'remote-compute',
     actionKey: 'onOpenRemoteCompute',
     title: 'Remote Compute (HPC)',
     description: 'Connect SSH clusters and submit Slurm, PBS, or LSF jobs.',
     category: 'data-compute',
     icon: 'server-cluster',
-    keywords: ['remote', 'hpc', 'ssh', 'slurm', 'pbs', 'cluster', 'compute'],
-  },
-];
+    keywords: Object.freeze(['remote', 'hpc', 'ssh', 'slurm', 'pbs', 'cluster', 'compute']),
+  }),
+]);
