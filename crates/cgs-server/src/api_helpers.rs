@@ -27,13 +27,19 @@ pub fn internal_error(msg: impl Into<String>) -> Response {
 }
 
 /// Return a sanitized basename label for a filesystem path so API error messages never leak
-/// full host directory trees.
+/// full host directory trees (including Windows paths on Unix hosts) or control characters.
 pub fn sanitized_file_label(path: &Path) -> String {
-    path.file_name()
+    let raw = path
+        .file_name()
         .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("file")
-        .to_string()
+        .unwrap_or("");
+    let base = raw.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("");
+    let cleaned: String = base.chars().filter(|c| !c.is_control()).take(255).collect();
+    if cleaned.is_empty() {
+        "file".to_string()
+    } else {
+        cleaned
+    }
 }
 
 /// Cap user-supplied values echoed inside API error messages so oversize inputs are never
@@ -57,6 +63,14 @@ pub fn script_candidates(name: &str) -> Vec<PathBuf> {
 }
 
 fn script_candidates_in(scripts_dir: Option<std::ffi::OsString>, name: &str) -> Vec<PathBuf> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+        || name.chars().any(char::is_control)
+    {
+        return Vec::new();
+    }
     let dirs = [
         PathBuf::from("scripts"),
         PathBuf::from("../scripts"),
@@ -287,17 +301,43 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         crate::upstream_runner::configure_sanitized_python_env(&mut cmd);
         crate::envs::isolate_managed_python(&mut cmd, managed_group);
 
-        let parsed: Option<RawProbeOutput> = match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await
-        {
-            Ok(Ok(out)) if out.status.success() => serde_json::from_slice(&out.stdout).ok(),
-            _ => None,
+        let parsed: Option<RawProbeOutput> = match cmd.spawn() {
+            Ok(mut child) => {
+                let stdout_pipe = child.stdout.take();
+                let probe_fut = async {
+                    let out = match stdout_pipe {
+                        Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                            s,
+                            crate::pyneb_toolkit_api::TOOLKIT_PROBE_MAX_STDOUT_BYTES,
+                        )
+                        .await
+                        .ok(),
+                        None => None,
+                    };
+                    let status = child.wait().await.ok()?;
+                    let (bytes, truncated) = out?;
+                    if truncated || !status.success() {
+                        return None;
+                    }
+                    serde_json::from_slice::<RawProbeOutput>(&bytes).ok()
+                };
+                tokio::time::timeout(PROBE_TIMEOUT, probe_fut)
+                    .await
+                    .ok()
+                    .flatten()
+            }
+            Err(_) => None,
         };
 
         match parsed {
             Some(raw) => {
-                let safe_ver = raw
-                    .python_version
-                    .filter(|v| !v.contains('/') && !v.contains('\\'));
+                let safe_ver = raw.python_version.filter(|v| {
+                    !v.is_empty()
+                        && v.len() <= 32
+                        && !v.contains('/')
+                        && !v.contains('\\')
+                        && !v.chars().any(char::is_control)
+                });
                 ManagedPackageProbe {
                     env_group,
                     python_available: true,
@@ -388,13 +428,14 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                let clean = sanitize_worker_stderr(&e.to_string());
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({
                         "ok": false,
                         "toolkit": toolkit_id,
                         "engine_mode": "analytical_preview",
-                        "error": format!("Failed to spawn upstream worker for {toolkit_id}: {e}")
+                        "error": format!("Failed to spawn upstream worker for {toolkit_id}: {clean}")
                     }),
                 );
             }
@@ -446,13 +487,14 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                 }
                 Ok((Err(e), _, _, _)) => {
                     pg_guard.disarm();
+                    let clean = sanitize_worker_stderr(&e.to_string());
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({
                             "ok": false,
                             "toolkit": toolkit_id,
                             "engine_mode": "analytical_preview",
-                            "error": format!("Upstream worker I/O error: {e}")
+                            "error": format!("Upstream worker I/O error: {clean}")
                         }),
                     );
                 }
@@ -592,13 +634,14 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
             .into_iter()
             .find(|p| p.is_file());
         let Some(script) = script else {
+            let safe_script = crate::api_helpers::sanitized_file_label(std::path::Path::new(script_name));
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({
                     "ok": false,
                     "toolkit": toolkit_id,
                     "engine_mode": "analytical_preview",
-                    "error": format!("Could not locate scripts/{script_name}")
+                    "error": format!("Could not locate scripts/{safe_script}")
                 }),
             );
         };
@@ -622,13 +665,14 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
+                let clean = sanitize_worker_stderr(&e.to_string());
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({
                         "ok": false,
                         "toolkit": toolkit_id,
                         "engine_mode": "analytical_preview",
-                        "error": format!("Failed to spawn upstream worker for {toolkit_id}: {e}")
+                        "error": format!("Failed to spawn upstream worker for {toolkit_id}: {clean}")
                     }),
                 );
             }
@@ -680,13 +724,14 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                 }
                 Ok((Err(e), _, _, _)) => {
                     pg_guard.disarm();
+                    let clean = sanitize_worker_stderr(&e.to_string());
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
                         json!({
                             "ok": false,
                             "toolkit": toolkit_id,
                             "engine_mode": "analytical_preview",
-                            "error": format!("Upstream worker I/O error: {e}")
+                            "error": format!("Upstream worker I/O error: {clean}")
                         }),
                     );
                 }
@@ -773,15 +818,15 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         )
     }
 
-    /// Sanitize Python worker stderr so raw host filesystem paths from tracebacks
-    /// are never returned in HTTP error payloads.
+    /// Sanitize Python worker stderr so raw host filesystem paths, URL credentials/query
+    /// secrets, bearer/API tokens, and control characters are never returned in HTTP payloads.
     pub(crate) fn sanitize_worker_stderr(raw: &str) -> String {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return String::new();
         }
         // If stderr is a Python traceback, keep only the final exception line (skipping File "..." frames).
-        let candidate = if trimmed.contains("Traceback (most recent call last):") {
+        let candidate_raw = if trimmed.contains("Traceback (most recent call last):") {
             trimmed
                 .lines()
                 .rev()
@@ -791,47 +836,88 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         } else {
             trimmed
         };
+        let redacted = crate::bounded_http::redact_transport_message(candidate_raw, None);
+        let candidate = redacted.as_str();
         let mut out = String::with_capacity(candidate.len().min(400));
+        let mut out_chars = 0usize;
         let mut i = 0;
         let bytes = candidate.as_bytes();
-        while i < bytes.len() && out.chars().count() < 400 {
-            let ch = candidate[i..].chars().next().unwrap();
+        while i < bytes.len() && out_chars < 400 {
+            let Some(ch) = candidate[i..].chars().next() else {
+                break;
+            };
             let prev_is_delim = i == 0
                 || matches!(
                     bytes[i - 1],
-                    b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'=' | b':'
+                    b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b'<' | b'=' | b':' | b',' | b';'
                 );
+            let is_file_scheme = i >= 5
+                && candidate.as_bytes()[i - 5..i].eq_ignore_ascii_case(b"file:");
+            if !is_file_scheme && i > 0 && bytes[i - 1] == b':' && candidate[i..].starts_with("//") {
+                let end = candidate[i..]
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+                    })
+                    .map_or(candidate.len(), |off| i + off);
+                for uc in candidate[i..end].chars() {
+                    if out_chars >= 400 {
+                        break;
+                    }
+                    out.push(uc);
+                    out_chars += 1;
+                }
+                i = end;
+                continue;
+            }
             if prev_is_delim && ch == '/' {
                 let end = candidate[i..]
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
-                    .map(|off| i + off)
-                    .unwrap_or(candidate.len());
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+                    })
+                    .map_or(candidate.len(), |off| i + off);
                 let token = &candidate[i..end];
                 if token.matches('/').count() >= 2 {
                     let base = token.rsplit('/').find(|s| !s.is_empty()).unwrap_or("file");
-                    out.push_str(base);
+                    for bc in base.chars() {
+                        if out_chars >= 400 {
+                            break;
+                        }
+                        out.push(bc);
+                        out_chars += 1;
+                    }
                     i = end;
                     continue;
                 }
             }
             if prev_is_delim
                 && ch.is_ascii_alphabetic()
-                && candidate[i..].get(1..3) == Some(":\\")
+                && matches!(candidate[i..].get(1..3), Some(":\\") | Some(":/"))
             {
                 let end = candidate[i..]
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
-                    .map(|off| i + off)
-                    .unwrap_or(candidate.len());
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ',' | ';')
+                    })
+                    .map_or(candidate.len(), |off| i + off);
                 let token = &candidate[i..end];
-                let base = token.rsplit('\\').find(|s| !s.is_empty()).unwrap_or("file");
-                out.push_str(base);
+                let base = token
+                    .rsplit(['\\', '/'])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("file");
+                for bc in base.chars() {
+                    if out_chars >= 400 {
+                        break;
+                    }
+                    out.push(bc);
+                    out_chars += 1;
+                }
                 i = end;
                 continue;
             }
             out.push(ch);
+            out_chars += 1;
             i += ch.len_utf8();
         }
-        out.chars().take(400).collect()
+        out
     }
 
     /// Execute the real upstream Python worker for one of the Wave 3a toolkits.
@@ -1250,7 +1336,9 @@ pub mod toolkit_guard {
         let mut m = Map::new();
         for pair in query.unwrap_or("").split('&') {
             match pair.split_once('=') {
-                Some(("engine_mode", v)) => {
+                Some(("engine_mode", v))
+                    if !v.is_empty() && v.len() <= 64 && !v.chars().any(char::is_control) =>
+                {
                     m.insert("engine_mode".into(), json!(v));
                 }
                 Some(("prefer_upstream", v)) if v == "true" || v == "false" => {
@@ -1267,14 +1355,23 @@ pub mod toolkit_guard {
         engine_for(choose_engine(default_upstream, mode, &Value::Null), importable)
     }
 
-    /// Worker time limit: `CGS_UPSTREAM_WORKER_TIMEOUT_SECS` when set (tests), else `default_secs`.
-    pub fn worker_timeout(default_secs: u64) -> Duration {
-        let secs = std::env::var("CGS_UPSTREAM_WORKER_TIMEOUT_SECS")
-            .ok()
+    const MAX_WORKER_TIMEOUT_SECS: u64 = 3600;
+
+    fn parse_worker_timeout(raw: Option<&str>, default_secs: u64) -> Duration {
+        let cap = MAX_WORKER_TIMEOUT_SECS.max(default_secs);
+        let secs = raw
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|s| *s > 0)
+            .map(|s| s.min(cap))
             .unwrap_or(default_secs);
         Duration::from_secs(secs)
+    }
+
+    /// Worker time limit: `CGS_UPSTREAM_WORKER_TIMEOUT_SECS` when set (tests), else `default_secs`,
+    /// bounded to avoid misconfiguration creating unbounded waits.
+    pub fn worker_timeout(default_secs: u64) -> Duration {
+        let raw = std::env::var("CGS_UPSTREAM_WORKER_TIMEOUT_SECS").ok();
+        parse_worker_timeout(raw.as_deref(), default_secs)
     }
 
     /// Start of the `fallback_reason` of a Run that fell back because the worker timed out.
@@ -1349,7 +1446,12 @@ pub mod toolkit_guard {
         path.strip_prefix("/api/")?
             .strip_prefix("toolkits/")?
             .strip_suffix(suffix)
-            .filter(|s| !s.is_empty() && !s.contains('/'))
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 64
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
     }
 
     /// Adds `engine` to the JSON of `GET /api/toolkits/<slug>/status`.
@@ -1392,13 +1494,19 @@ pub mod toolkit_guard {
 
     /// A number the handler changed far beyond rounding: another sign, or more than `factor` times off.
     fn grossly_changed(sent: f64, kept: f64, factor: f64) -> bool {
-        if !sent.is_finite() || !kept.is_finite() {
+        if !sent.is_finite() || !kept.is_finite() || !factor.is_finite() || factor <= 0.0 {
             return true;
         }
         if (sent < 0.0 && kept >= 0.0) || (sent > 0.0 && kept <= 0.0) {
             return true;
         }
-        sent != 0.0 && (kept.abs() > factor * sent.abs() || sent.abs() > factor * kept.abs())
+        if sent == 0.0 {
+            return false;
+        }
+        if kept == 0.0 {
+            return true;
+        }
+        (kept.abs() / sent.abs()) > factor || (sent.abs() / kept.abs()) > factor
     }
 
     /// First request number that the response's echoed config shows was silently clamped by far.
@@ -1421,7 +1529,12 @@ pub mod toolkit_guard {
             for e in &echoes {
                 if let Some(kept) = e.get(k).and_then(Value::as_f64) {
                     // An angle within two turns that was normalised into [0, 360) (PHOEBE omega_deg -10 -> 350) is the same value.
-                    if k.ends_with("_deg") && s.abs() <= 720.0 && (s - kept).rem_euclid(360.0).min((kept - s).rem_euclid(360.0)) < 1e-6 {
+                    if k.ends_with("_deg")
+                        && s.is_finite()
+                        && kept.is_finite()
+                        && s.abs() <= 720.0
+                        && (s - kept).rem_euclid(360.0).min((kept - s).rem_euclid(360.0)) < 1e-6
+                    {
                         break;
                     }
                     if grossly_changed(s, kept, factor) {
@@ -1448,7 +1561,15 @@ pub mod toolkit_guard {
     }
 
     fn field_error(status: StatusCode, field: &str, msg: &str) -> Response {
-        (status, Json(json!({ "error": format!("Parameter '{field}': {msg}"), "field": field }))).into_response()
+        let safe_field = crate::api_helpers::truncate_error_value(field, 64);
+        (
+            status,
+            Json(json!({
+                "error": format!("Parameter '{safe_field}': {msg}"),
+                "field": safe_field
+            })),
+        )
+            .into_response()
     }
 
     /// Guards `POST /api/toolkits/<slug>/run`: a number the toolkit clamped by far is a 400 naming the
@@ -1634,6 +1755,114 @@ pub mod toolkit_guard {
             assert_eq!(truncate_error_value("ab\x00c\nd\te\x1bfg", 6), "abcdef...");
             assert_eq!(truncate_error_value("\x00\n\r", 0), "");
             assert_eq!(truncate_error_value("x", 0), "...");
+        }
+
+        #[test]
+        fn sanitized_file_label_and_script_candidates_reject_paths_and_traversal() {
+            use crate::api_helpers::{sanitized_file_label, script_candidates_in};
+            use std::path::Path;
+
+            assert_eq!(
+                sanitized_file_label(Path::new(r"C:\Users\alice\secret\snap.hdf5")),
+                "snap.hdf5"
+            );
+            assert_eq!(
+                sanitized_file_label(Path::new(r"\\server\share\dir\out.fits")),
+                "out.fits"
+            );
+            assert_eq!(sanitized_file_label(Path::new("\n\x00\x1b")), "file");
+            let long_utf8 = "λ".repeat(300);
+            let labeled = sanitized_file_label(Path::new(&long_utf8));
+            assert_eq!(labeled.chars().count(), 255);
+
+            for bad in ["", ".", "..", "../secret.py", "sub/w.py", r"sub\w.py", "w\0.py", "w\n.py"] {
+                assert!(
+                    script_candidates_in(Some("/opt/hs/scripts".into()), bad).is_empty(),
+                    "must reject script name {bad:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn sanitize_worker_stderr_redacts_windows_paths_urls_tokens_and_truncates_utf8() {
+            use crate::api_helpers::cosmo_igm_upstream::sanitize_worker_stderr;
+
+            let raw = concat!(
+                "Error reading [C:\\Users\\alice\\data.hdf5] and ",
+                "C:/Users/bob/config.toml and file:///home/carol/private.dat via ",
+                "https://u:pw@api.example.org/x?api_key=K99&token=T88 ",
+                "Authorization: Bearer SECRETJWT\npassword=hunter2"
+            );
+            let clean = sanitize_worker_stderr(raw);
+            for secret in [
+                "Users\\alice",
+                "Users/bob",
+                "/home/carol",
+                "u:pw",
+                "K99",
+                "T88",
+                "SECRETJWT",
+                "hunter2",
+                "\n",
+            ] {
+                assert!(!clean.contains(secret), "leaked {secret:?} in {clean:?}");
+            }
+            assert!(clean.contains("data.hdf5"));
+            assert!(clean.contains("config.toml"));
+            assert!(clean.contains("private.dat"));
+            assert!(clean.contains("https://api.example.org/x"));
+
+            let long_utf8 = "δ".repeat(500);
+            let truncated = sanitize_worker_stderr(&long_utf8);
+            assert_eq!(truncated.chars().count(), 400);
+        }
+
+        #[tokio::test]
+        async fn toolkit_guard_validates_slugs_queries_timeouts_overflow_and_field_errors() {
+            use http_body_util::BodyExt;
+
+            assert_eq!(toolkit_slug("/api/toolkits/camb-class/run", "/run"), Some("camb-class"));
+            for bad in [
+                "/api/toolkits/../run",
+                "/api/toolkits/%2e%2e/run",
+                "/api/toolkits/foo\\bar/run",
+                "/api/toolkits/foo bar/run",
+                "/api/toolkits/foo\nbar/run",
+            ] {
+                assert_eq!(toolkit_slug(bad, "/run"), None, "must reject {bad:?}");
+            }
+
+            let huge_mode = "a".repeat(128);
+            let q = format!("engine_mode={huge_mode}&prefer_upstream=TRUE");
+            assert_eq!(request_from_query(Some(&q)), json!({}));
+            assert_eq!(
+                request_from_query(Some("engine_mode=bad\nmode&prefer_upstream=false")),
+                json!({"prefer_upstream": false})
+            );
+
+            assert_eq!(
+                parse_worker_timeout(Some("999999999999"), 180),
+                Duration::from_secs(MAX_WORKER_TIMEOUT_SECS)
+            );
+            assert_eq!(parse_worker_timeout(Some("0"), 180), Duration::from_secs(180));
+            assert_eq!(parse_worker_timeout(Some("bad"), 180), Duration::from_secs(180));
+            assert_eq!(parse_worker_timeout(Some("45"), 180), Duration::from_secs(45));
+
+            assert!(grossly_changed(1e306, 1e308, 10.0));
+            assert!(grossly_changed(f64::NAN, 1.0, 10.0));
+            assert!(grossly_changed(1.0, 1.0, f64::NAN));
+            assert!(grossly_changed(1.0, 1.0, 0.0));
+            assert!(!grossly_changed(0.0, 42.0, 10.0));
+
+            let bad_key = format!("field_{}\n\x1b", "x".repeat(100));
+            let resp = field_error(StatusCode::BAD_REQUEST, &bad_key, "bad value");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let val: Value = serde_json::from_slice(&bytes).unwrap();
+            let echoed = val["field"].as_str().unwrap();
+            assert!(!echoed.contains('\n') && !echoed.contains('\x1b'));
+            assert!(echoed.ends_with("..."));
+            assert!(echoed.chars().count() <= 67);
         }
     }
 }
