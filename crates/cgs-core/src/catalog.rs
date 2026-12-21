@@ -1472,22 +1472,54 @@ pub fn enrich_column_metadata(
         ),
         _ => {
             // Heuristic unit & log recommendation from column naming conventions
-            let unit = if lower.contains("msun_per_yr") || lower.contains("msun_yr") || lower.contains("msunperyr") {
+            let is_already_log = lower.starts_with("log10_") || lower.starts_with("log_");
+            let unit = if is_already_log {
+                "dex"
+            } else if lower.contains("msun_per_yr")
+                || lower.contains("msun_yr")
+                || lower.contains("msunperyr")
+                || lower.contains("msun/yr")
+            {
                 "Msun/yr"
             } else if lower.contains("msun") {
-                "Msun"
+                let per_h = unit_has_per_h(&lower, "msun");
+                let scaled_1e10 = has_1e10_before_msun(&lower);
+                match (scaled_1e10, per_h) {
+                    (true, true) => "1e10 Msun/h",
+                    (true, false) => "1e10 Msun",
+                    (false, true) => "Msun/h",
+                    (false, false) => "Msun",
+                }
+            } else if lower.contains("ckpc") {
+                if unit_has_per_h(&lower, "ckpc") {
+                    "ckpc/h"
+                } else {
+                    "ckpc"
+                }
             } else if lower.contains("kpc") {
-                "kpc"
+                if unit_has_per_h(&lower, "kpc") {
+                    "kpc/h"
+                } else {
+                    "kpc"
+                }
+            } else if lower.contains("cmpc") {
+                if unit_has_per_h(&lower, "cmpc") {
+                    "cMpc/h"
+                } else {
+                    "cMpc"
+                }
             } else if lower.contains("mpc") {
-                "Mpc"
+                if unit_has_per_h(&lower, "mpc") {
+                    "Mpc/h"
+                } else {
+                    "Mpc"
+                }
             } else if lower.contains("gyr") {
                 "Gyr"
             } else if lower.contains("myr") {
                 "Myr"
             } else if lower.contains("kms") || lower.contains("km_s") {
                 "km/s"
-            } else if lower.starts_with("log10_") || lower.starts_with("log_") {
-                "dex"
             } else if lower.starts_with("mag_") || lower.starts_with("phot_") {
                 "mag"
             } else if lower.contains("frac") {
@@ -1495,7 +1527,6 @@ pub fn enrich_column_metadata(
             } else {
                 ""
             };
-            let is_already_log = lower.starts_with("log10_") || lower.starts_with("log_");
             let log_rec = !is_already_log
                 && (lower.contains("mass")
                     || lower.starts_with("m_")
@@ -1513,6 +1544,37 @@ pub fn enrich_column_metadata(
             )
         }
     }
+}
+
+fn unit_has_per_h(lower: &str, token: &str) -> bool {
+    let mut search = lower;
+    while let Some(pos) = search.find(token) {
+        let after = &search[pos + token.len()..];
+        for suffix in ["/h", "_h", "_per_h", "perh"] {
+            if let Some(rest) = after.strip_prefix(suffix) {
+                if !rest.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+                    return true;
+                }
+            }
+        }
+        search = after;
+    }
+    false
+}
+
+fn has_1e10_before_msun(lower: &str) -> bool {
+    let Some(msun_pos) = lower.find("msun") else {
+        return false;
+    };
+    let prefix = lower[..msun_pos].trim_end_matches(|c: char| matches!(c, ' ' | '_' | '*' | '(' | '['));
+    for marker in ["1e10", "10^10"] {
+        if let Some(rest) = prefix.strip_suffix(marker) {
+            if rest.is_empty() || !rest.ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Maximum CSV/TSV catalog file size read from disk (128 MiB).
@@ -1831,27 +1893,11 @@ pub fn parse_csv_catalog_str(
         let mut parsed_ids = Vec::with_capacity(n_rows);
         for (r_idx, rec) in data_rows.iter().enumerate() {
             let raw = rec.get(idx).map(|s| s.trim()).unwrap_or("");
-            if let Ok(iv) = raw.parse::<i64>() {
+            if let Some(iv) = parse_exact_row_id(raw) {
                 parsed_ids.push(iv);
-            } else if let Ok(fv) = raw.parse::<f64>() {
-                // Only accept exact finite integral floats strictly within signed 64-bit integer range
-                // (2^63 = 9223372036854775808.0 exceeds i64::MAX and would saturate).
-                if fv.is_finite()
-                    && fv.fract() == 0.0
-                    && fv >= (i64::MIN as f64)
-                    && fv < 9_223_372_036_854_775_808.0_f64
-                {
-                    parsed_ids.push(fv as i64);
-                } else {
-                    return Err(format!(
-                        "Catalog '{name}' ID column '{}' contains non-finite, fractional, or out-of-range ID '{raw}' at data row {}",
-                        headers[idx],
-                        r_idx + 1
-                    ));
-                }
             } else {
                 return Err(format!(
-                    "Catalog '{name}' ID column '{}' contains invalid or missing ID '{raw}' at data row {}",
+                    "Catalog '{name}' ID column '{}' contains invalid, missing, non-finite, fractional, or imprecise ID '{raw}' at data row {}",
                     headers[idx],
                     r_idx + 1
                 ));
@@ -1983,6 +2029,37 @@ pub fn infer_snapshot_from_name(name: &str) -> Option<i32> {
     None
 }
 
+fn parse_exact_row_id(raw: &str) -> Option<i64> {
+    if let Ok(iv) = raw.parse::<i64>() {
+        return Some(iv);
+    }
+    // Parse exact fixed-point integers with trailing `.0+` directly so 64-bit IDs above 2^53
+    // (e.g. "9007199254740993.0") never round silently via f64 into a neighboring ID.
+    if let Some((int_part, frac_part)) = raw.split_once('.') {
+        if !int_part.is_empty()
+            && !frac_part.is_empty()
+            && frac_part.bytes().all(|b| b == b'0')
+        {
+            if let Ok(iv) = int_part.parse::<i64>() {
+                return Some(iv);
+            }
+        }
+    }
+    // Only accept scientific-notation/other integral floats strictly within (-2^53, 2^53),
+    // where IEEE-754 f64 represents every integer uniquely.
+    const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_992.0; // 2^53
+    let fv = raw.parse::<f64>().ok()?;
+    if fv.is_finite()
+        && fv.fract() == 0.0
+        && fv > -MAX_EXACT_F64_INT
+        && fv < MAX_EXACT_F64_INT
+    {
+        Some(fv as i64)
+    } else {
+        None
+    }
+}
+
 fn compute_finite_stats(values: &[f64]) -> (Option<f64>, Option<f64>, usize) {
     let mut min_v = f64::INFINITY;
     let mut max_v = f64::NEG_INFINITY;
@@ -2018,6 +2095,9 @@ fn compute_pearson_and_fit(points: &[ScatterPoint]) -> (Option<f64>, Option<f64>
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for p in points {
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return (None, None, None);
+        }
         sum_x += p.x;
         sum_y += p.y;
         if p.x < min_x {
@@ -2033,16 +2113,38 @@ fn compute_pearson_and_fit(points: &[ScatterPoint]) -> (Option<f64>, Option<f64>
             max_y = p.y;
         }
     }
-    let mean_x = sum_x * inv_n;
-    let mean_y = sum_y * inv_n;
     let span_x = max_x - min_x;
     let span_y = max_y - min_y;
-    let x_varies = span_x.is_finite()
-        && span_x > 0.0
-        && span_x > 16.0 * f64::EPSILON * min_x.abs().max(max_x.abs());
-    let y_varies = span_y.is_finite()
-        && span_y > 0.0
-        && span_y > 16.0 * f64::EPSILON * min_y.abs().max(max_y.abs());
+    if !span_x.is_finite() || !span_y.is_finite() {
+        return (None, None, None);
+    }
+    // Preserve bit-identical sum*inv_n means on normal inputs; fall back to Welford only if
+    // the raw sum overflows (e.g. constant/clustered values near f64::MAX).
+    let mean_x = if sum_x.is_finite() {
+        sum_x * inv_n
+    } else {
+        let mut m = 0.0_f64;
+        for (k, p) in points.iter().enumerate() {
+            m += (p.x - m) / ((k + 1) as f64);
+        }
+        m
+    };
+    let mean_y = if sum_y.is_finite() {
+        sum_y * inv_n
+    } else {
+        let mut m = 0.0_f64;
+        for (k, p) in points.iter().enumerate() {
+            m += (p.y - m) / ((k + 1) as f64);
+        }
+        m
+    };
+    if !mean_x.is_finite() || !mean_y.is_finite() {
+        return (None, None, None);
+    }
+    let x_varies =
+        span_x > 0.0 && span_x > 16.0 * f64::EPSILON * min_x.abs().max(max_x.abs());
+    let y_varies =
+        span_y > 0.0 && span_y > 16.0 * f64::EPSILON * min_y.abs().max(max_y.abs());
 
     if !x_varies {
         return (None, None, None);
@@ -2078,7 +2180,10 @@ fn compute_pearson_and_fit(points: &[ScatterPoint]) -> (Option<f64>, Option<f64>
         }
     }
 
-    if !use_y_scale || sxx_u <= 0.0 {
+    if sxx_u <= 0.0 || !sxx_u.is_finite() {
+        return (None, None, None);
+    }
+    if !use_y_scale {
         return (None, Some(0.0), Some(mean_y));
     }
 
@@ -2124,7 +2229,7 @@ fn fill_ranks_with_ties(pairs: &mut [(f64, usize)], ranks: &mut [f64]) {
 
 fn compute_spearman_rho(points: &[ScatterPoint]) -> Option<f64> {
     let n = points.len();
-    if n < 3 {
+    if n < 3 || points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
         return None;
     }
     let mut pairs: Vec<(f64, usize)> = points
@@ -2177,7 +2282,10 @@ fn quantile_sorted(sorted: &[f64], q: f64) -> f64 {
 }
 
 fn compute_binned_medians(points: &[ScatterPoint], num_bins: usize) -> Vec<BinnedMedianPoint> {
-    if points.len() < 6 || num_bins == 0 {
+    if points.len() < 6
+        || num_bins == 0
+        || points.iter().any(|p| !p.x.is_finite() || !p.y.is_finite())
+    {
         return Vec::new();
     }
     let mut min_x = f64::INFINITY;
@@ -3321,5 +3429,348 @@ mod tests {
         for (idx, col) in store.columns.iter().enumerate() {
             assert_eq!(store.col_index.get(&col.meta.key), Some(&idx));
         }
+    }
+
+    #[test]
+    fn unit_metadata_and_h_scaling_contract_preserve_values_and_distinguish_code_units() {
+        let unit_cases: &[(&str, &str, bool)] = &[
+            ("SubhaloMass", "Msun", true),
+            ("SubhaloMass_1e10_Msun_h", "1e10 Msun/h", true),
+            ("SubhaloMass (1e10 Msun/h)", "1e10 Msun/h", true),
+            ("SubhaloMass_1e10_Msun_per_h", "1e10 Msun/h", true),
+            ("m_10^10_msun_h", "1e10 Msun/h", true),
+            ("m_1e10_msun", "1e10 Msun", true),
+            ("mstar_msun_h", "Msun/h", true),
+            ("mstar_msun_per_h", "Msun/h", true),
+            ("m_h_msun", "Msun", true),
+            ("mstar_msun_half", "Msun", true),
+            ("m_hi_msun_h2", "Msun", true),
+            ("r_ckpc_h", "ckpc/h", false),
+            ("r_ckpc", "ckpc", false),
+            ("r_kpc_h", "kpc/h", false),
+            ("d_cmpc_h", "cMpc/h", false),
+            ("d_cmpc", "cMpc", false),
+            ("d_mpc_h", "Mpc/h", false),
+            ("sfr_msun/yr", "Msun/yr", true),
+            ("log10_mstar_msun", "dex", false),
+            ("log_sfr_msun_yr", "dex", false),
+            ("log10_m_1e10_msun_h", "dex", false),
+        ];
+        for &(key, expected_unit, expected_log) in unit_cases {
+            let (_label, unit, _desc, log_rec) =
+                enrich_column_metadata(key, CatalogFamily::TngGroupCatalog);
+            assert_eq!(unit, expected_unit, "wrong unit for '{key}'");
+            assert_eq!(log_rec, expected_log, "wrong log_recommended for '{key}'");
+        }
+
+        // CatalogColumn::from_f64 must never double-scale pre-scaled Msun or alter raw 1e10 Msun/h values
+        let h = 0.6774_f64;
+        let raw_code = vec![1.5_f64, 3.0_f64];
+        let prescaled_msun: Vec<f64> = raw_code.iter().map(|&m| m * 1e10 / h).collect();
+
+        let col_code = CatalogColumn::from_f64(
+            "SubhaloMass",
+            CatalogFamily::TngGroupCatalog,
+            raw_code.clone(),
+            Some("1e10 Msun/h".into()),
+            None,
+        );
+        assert_eq!(col_code.meta.unit, "1e10 Msun/h");
+        assert_eq!(col_code.values, raw_code);
+
+        let col_phys = CatalogColumn::from_f64(
+            "SubhaloMass",
+            CatalogFamily::TngGroupCatalog,
+            prescaled_msun.clone(),
+            Some("Msun".into()),
+            None,
+        );
+        assert_eq!(col_phys.meta.unit, "Msun");
+        assert_eq!(col_phys.values, prescaled_msun);
+        assert!((col_phys.values[0] - 1.5e10 / h).abs() <= 1e-3);
+    }
+
+    #[test]
+    fn join_keys_reject_imprecise_or_non_finite_ids_and_handle_empty_disjoint_and_duplicates() {
+        // Non-finite, missing, and sentinel ID strings must return Err
+        for bad_id in ["NaN", "inf", "-inf", "Infinity", "", "null", "none", "NA", "--", "1.5", "1e17", "9007199254740993.0e0"] {
+            let csv = format!("SubfindID,val\n10,1.0\n{bad_id},2.0\n");
+            let err = parse_csv_catalog_str("bad_id.csv", "bad_id.csv", &csv, ',');
+            assert!(err.is_err(), "expected ID '{bad_id}' to be rejected");
+        }
+
+        // Exact `.0` fixed-point IDs > 2^53 must stay distinct (no silent f64 rounding collision)
+        let hi_a = "SubfindID,val_a\n9007199254740992.0,1.0\n9007199254740993.0,2.0\n";
+        let hi_b = "SubfindID,val_b\n9007199254740993.0,20.0\n9007199254740992.0,10.0\n";
+        let t_hi_a = parse_csv_catalog_str("hi_a.csv", "/hi_a.csv", hi_a, ',').unwrap();
+        let t_hi_b = parse_csv_catalog_str("hi_b.csv", "/hi_b.csv", hi_b, ',').unwrap();
+        assert_eq!(t_hi_a.row_ids, vec![9_007_199_254_740_992, 9_007_199_254_740_993]);
+        let hi_store = JoinedCatalogStore::join_tables(vec![t_hi_a, t_hi_b], JoinMode::Inner).unwrap();
+        assert_eq!(hi_store.row_ids, vec![9_007_199_254_740_992, 9_007_199_254_740_993]);
+        assert_eq!(hi_store.summaries[0].duplicate_id_count, 0);
+        assert_eq!(hi_store.summaries[1].duplicate_id_count, 0);
+        assert_eq!(hi_store.columns[hi_store.col_index["val_b"]].values, vec![10.0, 20.0]);
+
+        // Empty table list, empty primary, empty secondary, and disjoint tables
+        let empty_store = JoinedCatalogStore::join_tables(vec![], JoinMode::Left).unwrap();
+        assert!(empty_store.is_empty());
+        assert_eq!(empty_store.row_ids.len(), 0);
+
+        let empty_tbl = CatalogTable {
+            id: "empty".into(),
+            name: "empty".into(),
+            path: "/empty".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "SubfindID".into(),
+            row_ids: vec![],
+            row_count: 0,
+            columns: vec![
+                CatalogColumn::from_f64("x", CatalogFamily::GenericTabular, vec![], None, None),
+                CatalogColumn::from_f64("y", CatalogFamily::GenericTabular, vec![], None, None),
+            ],
+        };
+        let non_empty_tbl = CatalogTable {
+            id: "ne".into(),
+            name: "ne".into(),
+            path: "/ne".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "SubfindID".into(),
+            row_ids: vec![1, 2],
+            row_count: 2,
+            columns: vec![
+                CatalogColumn::from_f64("x2", CatalogFamily::GenericTabular, vec![3.0, 4.0], None, None),
+            ],
+        };
+        let left_empty_pri =
+            JoinedCatalogStore::join_tables(vec![empty_tbl.clone(), non_empty_tbl.clone()], JoinMode::Left)
+                .unwrap();
+        assert!(left_empty_pri.row_ids.is_empty());
+        let empty_q = left_empty_pri
+            .query_scatter(&ScatterQueryRequest {
+                x_col: "x".into(),
+                y_col: "y".into(),
+                color_col: None,
+                x_log: false,
+                y_log: false,
+                color_log: false,
+                filters: vec![],
+                max_points: None,
+            })
+            .unwrap();
+        assert_eq!(empty_q.total_matched, 0);
+        assert!(empty_q.points.is_empty());
+        assert_eq!(empty_q.pearson_r, None);
+        assert_eq!(empty_q.spearman_rho, None);
+        assert_eq!(empty_q.slope, None);
+        assert_eq!(empty_q.intercept, None);
+        assert!(empty_q.median_y_binned.is_empty());
+
+        let inner_empty_sec =
+            JoinedCatalogStore::join_tables(vec![non_empty_tbl.clone(), empty_tbl], JoinMode::Inner).unwrap();
+        assert!(inner_empty_sec.row_ids.is_empty());
+        assert_eq!(inner_empty_sec.summaries[0].matched_rows, 0);
+        assert_eq!(inner_empty_sec.summaries[1].matched_rows, 0);
+
+        let disjoint_b = CatalogTable {
+            id: "db".into(),
+            name: "db".into(),
+            path: "/db".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "SubfindID".into(),
+            row_ids: vec![10, 20],
+            row_count: 2,
+            columns: vec![
+                CatalogColumn::from_f64("z", CatalogFamily::GenericTabular, vec![5.0, 6.0], None, None),
+            ],
+        };
+        let left_disjoint =
+            JoinedCatalogStore::join_tables(vec![non_empty_tbl.clone(), disjoint_b.clone()], JoinMode::Left)
+                .unwrap();
+        assert_eq!(left_disjoint.summaries[1].matched_rows, 0);
+        assert_eq!(left_disjoint.columns[left_disjoint.col_index["z"]].meta.finite_count, 0);
+        let inner_disjoint =
+            JoinedCatalogStore::join_tables(vec![non_empty_tbl, disjoint_b], JoinMode::Inner).unwrap();
+        assert!(inner_disjoint.row_ids.is_empty());
+
+        // Inner join with duplicate IDs (including i64::MIN / i64::MAX) keeps first occurrence deterministically
+        let dup_a = CatalogTable {
+            id: "da".into(),
+            name: "da".into(),
+            path: "/da".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "SubfindID".into(),
+            row_ids: vec![i64::MIN, i64::MIN, i64::MAX, 7, 7, 7],
+            row_count: 6,
+            columns: vec![
+                CatalogColumn::from_f64("va", CatalogFamily::GenericTabular, vec![1.0, 99.0, 2.0, 3.0, 88.0, 77.0], None, None),
+                // Deliberately shorter column must fill NaN instead of panicking
+                CatalogColumn::from_f64("short", CatalogFamily::GenericTabular, vec![10.0], None, None),
+            ],
+        };
+        let dup_b = CatalogTable {
+            id: "db2".into(),
+            name: "db2".into(),
+            path: "/db2".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "SubfindID".into(),
+            row_ids: vec![i64::MAX, i64::MAX, i64::MIN, 999],
+            row_count: 4,
+            columns: vec![
+                CatalogColumn::from_f64("vb", CatalogFamily::GenericTabular, vec![20.0, 200.0, 10.0, 30.0], None, None),
+            ],
+        };
+        let inner_dup = JoinedCatalogStore::join_tables(vec![dup_a, dup_b], JoinMode::Inner).unwrap();
+        assert_eq!(inner_dup.row_ids, vec![i64::MIN, i64::MAX]);
+        assert_eq!(inner_dup.summaries[0].duplicate_id_count, 3);
+        assert_eq!(inner_dup.summaries[1].duplicate_id_count, 1);
+        assert_eq!(inner_dup.summaries[0].matched_rows, 2);
+        assert_eq!(inner_dup.summaries[1].matched_rows, 2);
+        assert_eq!(inner_dup.columns[inner_dup.col_index["va"]].values, vec![1.0, 2.0]);
+        assert_eq!(inner_dup.columns[inner_dup.col_index["vb"]].values, vec![10.0, 20.0]);
+        let short_col = &inner_dup.columns[inner_dup.col_index["short"]];
+        assert_eq!(short_col.values[0], 10.0);
+        assert!(short_col.values[1].is_nan());
+    }
+
+    #[test]
+    fn scatter_stats_handle_single_row_two_row_all_nan_constant_and_extreme_values() {
+        let make_store = |xs: Vec<f64>, ys: Vec<f64>, cs: Option<Vec<f64>>| {
+            let n = xs.len();
+            let mut cols = vec![
+                CatalogColumn::from_f64("x", CatalogFamily::GenericTabular, xs, None, None),
+                CatalogColumn::from_f64("y", CatalogFamily::GenericTabular, ys, None, None),
+            ];
+            if let Some(c) = cs {
+                cols.push(CatalogColumn::from_f64("c", CatalogFamily::GenericTabular, c, None, None));
+            }
+            let tbl = CatalogTable {
+                id: "stats".into(),
+                name: "stats".into(),
+                path: "/stats".into(),
+                family: CatalogFamily::GenericTabular,
+                snapshot_num: None,
+                id_column: "SubfindID".into(),
+                row_ids: (0..n as i64).collect(),
+                row_count: n,
+                columns: cols,
+            };
+            JoinedCatalogStore::join_tables(vec![tbl], JoinMode::Left).unwrap()
+        };
+        let query = |store: &JoinedCatalogStore, color: Option<&str>, x_log: bool| {
+            store
+                .query_scatter(&ScatterQueryRequest {
+                    x_col: "x".into(),
+                    y_col: "y".into(),
+                    color_col: color.map(str::to_string),
+                    x_log,
+                    y_log: false,
+                    color_log: color.is_some(),
+                    filters: vec![],
+                    max_points: None,
+                })
+                .unwrap()
+        };
+
+        // 1. Single-row table
+        let r1 = query(&make_store(vec![2.0], vec![5.0], Some(vec![-1.0])), Some("c"), false);
+        assert_eq!(r1.total_matched, 1);
+        assert_eq!(r1.points[0].color, None);
+        assert_eq!((r1.pearson_r, r1.spearman_rho, r1.slope, r1.intercept), (None, None, None, None));
+        assert!(r1.median_y_binned.is_empty());
+
+        // 2. Two-row table
+        let r2 = query(&make_store(vec![1.0, 2.0], vec![3.0, 4.0], None), None, false);
+        assert_eq!(r2.total_matched, 2);
+        assert_eq!((r2.pearson_r, r2.spearman_rho, r2.slope, r2.intercept), (None, None, None, None));
+        assert!(r2.median_y_binned.is_empty());
+
+        // 3. All-NaN X and all-NaN Y
+        let r_nan_x = query(
+            &make_store(vec![f64::NAN; 8], (0..8).map(|i| i as f64).collect(), None),
+            None,
+            false,
+        );
+        assert_eq!(r_nan_x.total_matched, 0);
+        assert_eq!((r_nan_x.pearson_r, r_nan_x.spearman_rho, r_nan_x.slope, r_nan_x.intercept), (None, None, None, None));
+
+        let r_nan_y = query(
+            &make_store((0..8).map(|i| i as f64).collect(), vec![f64::NAN; 8], None),
+            None,
+            false,
+        );
+        assert_eq!(r_nan_y.total_matched, 0);
+
+        // 4. Zero-variance X with varying Y, and varying X with zero-variance Y
+        let r_const_x = query(
+            &make_store(vec![4.0; 10], (0..10).map(|i| i as f64).collect(), Some(vec![f64::NAN; 10])),
+            Some("c"),
+            false,
+        );
+        assert_eq!(r_const_x.total_matched, 10);
+        assert!(r_const_x.points.iter().all(|p| p.color.is_none()));
+        assert_eq!(
+            (r_const_x.pearson_r, r_const_x.spearman_rho, r_const_x.slope, r_const_x.intercept),
+            (None, None, None, None)
+        );
+        assert!(r_const_x.median_y_binned.is_empty());
+
+        let r_const_y = query(
+            &make_store((0..36).map(|i| i as f64).collect(), vec![7.5; 36], None),
+            None,
+            false,
+        );
+        assert_eq!(r_const_y.pearson_r, None);
+        assert_eq!(r_const_y.spearman_rho, None);
+        assert_eq!(r_const_y.slope, Some(0.0));
+        assert_eq!(r_const_y.intercept, Some(7.5));
+        assert!(!r_const_y.median_y_binned.is_empty());
+        assert!(r_const_y.median_y_binned.iter().all(|b| b.y_median == 7.5 && b.y_p16 == 7.5 && b.y_p84 == 7.5));
+
+        // 5. Log-axis drops non-positive values without NaN/Inf
+        let r_log = query(&make_store(vec![-2.0, -0.0, 0.0, 1.0, 10.0, 100.0], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], None), None, true);
+        assert_eq!(r_log.total_matched, 3);
+        assert!((r_log.pearson_r.unwrap() - 1.0).abs() <= 1e-12);
+        assert!((r_log.slope.unwrap() - 1.0).abs() <= 1e-12);
+
+        // 6. Extreme finite values: constant 1e308 Y must not emit Inf intercept;
+        //    [-1e308, 0, 1e308] Y must not falsely report a flat slope = 0.0
+        let huge_const = query(&make_store(vec![1.0, 2.0, 3.0], vec![1e308, 1e308, 1e308], None), None, false);
+        assert_eq!(huge_const.pearson_r, None);
+        assert_eq!(huge_const.slope, Some(0.0));
+        assert_eq!(huge_const.intercept, Some(1e308));
+        assert!(huge_const.intercept.unwrap().is_finite());
+
+        let huge_span = query(&make_store(vec![1.0, 2.0, 3.0], vec![-1e308, 0.0, 1e308], None), None, false);
+        assert_eq!(
+            (huge_span.pearson_r, huge_span.slope, huge_span.intercept),
+            (None, None, None)
+        );
+
+        let huge_cluster = query(
+            &make_store(vec![1e308, 1.01e308, 1.02e308], vec![1.0, 2.0, 3.0], None),
+            None,
+            false,
+        );
+        assert!((huge_cluster.pearson_r.unwrap() - 1.0).abs() <= 1e-12);
+        assert!(huge_cluster.slope.unwrap().is_finite());
+        assert!(huge_cluster.intercept.unwrap().is_finite());
+
+        // 7. Direct helper calls with non-finite points never emit NaN/Inf or panic
+        let nf_pts = vec![
+            ScatterPoint { id: 0, x: f64::NAN, y: 1.0, color: None },
+            ScatterPoint { id: 1, x: 2.0, y: f64::INFINITY, color: None },
+            ScatterPoint { id: 2, x: 3.0, y: 4.0, color: None },
+            ScatterPoint { id: 3, x: 4.0, y: 5.0, color: None },
+            ScatterPoint { id: 4, x: 5.0, y: 6.0, color: None },
+            ScatterPoint { id: 5, x: 6.0, y: 7.0, color: None },
+        ];
+        assert_eq!(compute_pearson_and_fit(&nf_pts), (None, None, None));
+        assert_eq!(compute_spearman_rho(&nf_pts), None);
+        assert!(compute_binned_medians(&nf_pts, 4).is_empty());
     }
 }
