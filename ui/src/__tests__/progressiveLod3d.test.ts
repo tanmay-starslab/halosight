@@ -95,6 +95,22 @@ describe('progressive LOD: placeholder generator', () => {
       assert.ok(!readFileSync(resolve(REPO_ROOT, f), 'utf8').includes('<1 ms'), f);
     }
   });
+
+  test('clamps positive n to [16, 64] and falls back to 32 for invalid inputs', () => {
+    assert.equal(generateInstantHaloPrior({ n: 8, includeStars: false }).n, 16);
+    assert.equal(generateInstantHaloPrior({ n: 128, includeStars: false }).n, 64);
+    assert.equal(generateInstantHaloPrior({ n: 24.6, includeStars: false }).n, 25);
+    for (const bad of [undefined, null, '', '   ', 0, -16, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, true, false]) {
+      const prior = generateInstantHaloPrior({ n: bad as number, field: '  ', scale: '  ', includeStars: false });
+      assert.equal(prior.n, 32, `expected default 32 for n=${String(bad)}`);
+      assert.equal(prior.field, 'nH');
+      assert.equal(prior.scale, 'CGM');
+      assert.ok(Number.isFinite(prior.generatedMs) && prior.generatedMs >= 0);
+    }
+    const nullOpts = generateInstantHaloPrior(null as unknown as object);
+    assert.equal(nullOpts.n, 32);
+    assert.equal(nullOpts.gas.length, 32 ** 3);
+  });
 });
 
 describe('progressive LOD: HUD text comes from the bound level', () => {
@@ -128,6 +144,59 @@ describe('progressive LOD: HUD text comes from the bound level', () => {
       const d = formatLodStatusDescriptor(st, { level: 'L1', resolution: 256, progress: 0.6, pending: ['L2'], failed: ['L2'] });
       for (const s of [d.label, d.detail, d.tooltip]) assert.ok(![0xb7, 0x2022].some((c) => s.includes(String.fromCharCode(c))), `${st}: ${s}`);
     }
+  });
+
+  test('clamps invalid resolution/progress and deduplicates trimmed pending/failed lists', () => {
+    const full = formatLodStatusDescriptor(LOD_STAGE_FULL_256, { level: '   ', resolution: -64, fieldLabel: '  ' });
+    assert.equal(full.label, 'Loaded');
+    assert.equal(full.detail, 'Loaded');
+    assert.equal(full.tooltip, 'All levels for this view loaded');
+    assert.equal(full.resolution, 0);
+
+    const preview = formatLodStatusDescriptor(LOD_STAGE_PREVIEW_64, {
+      level: '',
+      resolution: Number.NaN,
+      progress: Number.POSITIVE_INFINITY,
+      pending: [' L1 ', '', null, 'L1', 'S0'],
+    });
+    assert.equal(preview.label, 'Refining');
+    assert.equal(preview.detail, 'loading L1, S0');
+    assert.equal(preview.tooltip, 'Loading L1, S0');
+    assert.equal(preview.progress, 0.25);
+
+    const partial = formatLodStatusDescriptor(LOD_STAGE_PARTIAL, {
+      level: '',
+      resolution: Number.POSITIVE_INFINITY,
+      failed: ['', '  ', 'L2', 'L2'],
+    });
+    assert.equal(partial.detail, 'L2 failed to load, showing loaded levels');
+    assert.equal(partial.tooltip, 'L2 failed to load; showing the levels already loaded');
+
+    const prior = formatLodStatusDescriptor(LOD_STAGE_INSTANT_PRIOR, null as unknown as object);
+    assert.equal(prior.label, 'Loading');
+    assert.equal(prior.progress, 0.08);
+    assert.equal(prior.resolution, 0);
+  });
+
+  test('rejects boolean resolution and progress instead of coercing to 1', () => {
+    const fullBool = formatLodStatusDescriptor(LOD_STAGE_FULL_256, { resolution: true as unknown as number });
+    assert.equal(fullBool.resolution, 0);
+    assert.equal(fullBool.label, 'Loaded');
+    assert.equal(fullBool.detail, 'Loaded');
+
+    const previewBool = formatLodStatusDescriptor(LOD_STAGE_PREVIEW_64, {
+      resolution: false as unknown as number,
+      progress: true as unknown as number,
+    });
+    assert.equal(previewBool.resolution, 0);
+    assert.equal(previewBool.progress, 0.25);
+    assert.equal(previewBool.label, 'Refining');
+
+    const priorBool = formatLodStatusDescriptor(LOD_STAGE_INSTANT_PRIOR, {
+      progress: true as unknown as number,
+    });
+    assert.equal(priorBool.progress, 0.08);
+    assert.equal(priorBool.label, 'Loading');
   });
 });
 
@@ -166,6 +235,36 @@ describe('progressive LOD: lodProgressState', () => {
 
   test('nothing bound and nothing loading: null, so the caller reports the error', () => {
     assert.equal(lodProgressState([it('L0', false, { failed: true })]), null);
+  });
+
+  test('handles empty/malformed arrays, invalid LOD indices, numeric sorting, and clamped progress/resolution', () => {
+    assert.equal(lodProgressState(null as unknown as []), null);
+    assert.equal(lodProgressState([]), null);
+    assert.equal(lodProgressState([null, undefined] as unknown as []), null);
+
+    const sorted = lodProgressState(
+      [it('bad', true, { n: 32 }), it('L-1', true, { n: 16 }), it('L0', true, { n: 64 }), it('L2', true, { n: 128 }), it('L10', true, { n: 256 }), it('L' + '9'.repeat(400), true, { n: 8 })],
+      Number.NaN,
+    );
+    assert.equal(sorted.stage, LOD_STAGE_FULL_256);
+    assert.deepEqual([sorted.opts.level, sorted.opts.resolution], ['L10', 256]);
+
+    const badOnly = lodProgressState([it('bad', true, { n: -12 }), it('L1', false)], 5);
+    assert.equal(badOnly.stage, LOD_STAGE_PREVIEW_64);
+    assert.equal(badOnly.opts.resolution, 0);
+    assert.equal(badOnly.opts.progress, 1);
+
+    const negProg = lodProgressState([it('L0', false)], -2);
+    assert.equal(negProg.stage, LOD_STAGE_INSTANT_PRIOR);
+    assert.equal(negProg.opts.progress, 0);
+
+    const boolN = lodProgressState([{ level: 'L0', n: true as unknown as number, real: true, own: true }], true as unknown as number);
+    assert.equal(boolN.stage, LOD_STAGE_FULL_256);
+    assert.equal(boolN.opts.resolution, 0);
+
+    const boolProg = lodProgressState([{ level: 'L0', n: 64, real: false, own: true }], true as unknown as number);
+    assert.equal(boolProg.stage, LOD_STAGE_INSTANT_PRIOR);
+    assert.equal(boolProg.opts.progress, 0);
   });
 });
 
@@ -256,6 +355,127 @@ describe('progressive LOD: viewer3d download queue (createLodQueue)', () => {
     await tick();
     assert.equal(timers.length, 0, 'no third retry');
     assert.equal(tx.calls.filter((c) => c.startsWith('gas|nH|L0')).length, 1);
+  });
+
+  test('clamps par and delays, sanitizes empty/duplicate plans, and handles timer cancellation on setPlan', async () => {
+    const tx = fakeTextures();
+    const scheduled: Array<{ id: number; fn: () => void; ms: number }> = [];
+    const cleared: number[] = [];
+    let nextId = 0;
+    const q = createLodQueue({
+      par: 0,
+      retryDelayMs: -100,
+      cooldownMs: '   ',
+      isReady: tx.isReady,
+      isPending: tx.isPending,
+      fetch: tx.fetch,
+      setTimer: (fn: () => void, ms: number) => {
+        const id = nextId++; // includes id 0 to confirm falsy timer ids are still tracked and cleared
+        scheduled.push({ id, fn, ms });
+        return id;
+      },
+      clearTimer: (id: number) => cleared.push(id),
+    });
+
+    q.setPlan(['', '   ', null, 'gas|nH|L1', 'gas|nH|L1', 'gas|nH|L2'], ['missing']);
+    assert.deepEqual(q.plan, ['gas|nH|L1', 'gas|nH|L2']);
+    assert.deepEqual(tx.calls, ['gas|nH|L1@1'], 'invalid par=0 clamps to 1');
+
+    tx.fail('gas|nH|L1', new Error('HTTP 503'));
+    await tick();
+    assert.equal(scheduled.length, 1);
+    assert.equal(scheduled[0].id, 0);
+    assert.equal(scheduled[0].ms, 3000, 'negative retryDelayMs falls back to 3000ms');
+
+    // Switching plan clears pending retry timer and prevents stale timer callback from retrying.
+    q.setPlan(['gas|T|L0'], ['gas|T|L0']);
+    assert.deepEqual(cleared, [0]);
+    scheduled[0].fn();
+    assert.equal(tx.calls.filter((c) => c.startsWith('gas|nH|L1')).length, 1);
+
+    // Non-array plan clears everything safely.
+    q.setPlan(null as unknown as string[]);
+    assert.deepEqual(q.plan, []);
+  });
+
+  test('ignores stale late settlements, catches synchronous fetch throws, and clears timers when stopped', async () => {
+    let stopped = false;
+    const loaded: string[] = [];
+    const failed: string[] = [];
+    const cleared: number[] = [];
+    const scheduled: Array<{ id: number; fn: () => void }> = [];
+    let nextId = 1;
+    const inflight = new Map<string, Deferred>();
+    const q = createLodQueue({
+      par: Number.NaN,
+      retryDelayMs: 0,
+      isReady: () => false,
+      isPending: (k: string) => inflight.has(k),
+      isStopped: () => stopped,
+      fetch: (k: string) => {
+        if (k === 'boom') throw new Error('sync boom');
+        const d = deferred();
+        inflight.set(k, d);
+        return d.promise.finally(() => {
+          if (inflight.get(k) === d) inflight.delete(k);
+        });
+      },
+      onLoaded: (k: string) => loaded.push(k),
+      onFailed: (k: string) => failed.push(k),
+      setTimer: (fn: () => void) => {
+        const id = nextId++;
+        scheduled.push({ id, fn });
+        return id;
+      },
+      clearTimer: (id: number) => cleared.push(id),
+    });
+
+    q.setPlan(['boom'], []);
+    await tick();
+    assert.deepEqual(failed, ['boom']);
+    assert.equal(q.active, 0, 'synchronous throw must not leak active count');
+    assert.equal(scheduled.length, 1);
+
+    q.setPlan(['old'], ['old']);
+    const waitOld = q.wait('old');
+    q.setPlan(['new'], ['new']);
+    await assert.rejects(waitOld, isCancelled);
+    inflight.get('old')!.resolve();
+    await tick();
+    assert.deepEqual(loaded, [], 'removed key must not trigger onLoaded');
+
+    // Stopping cancels pending waiters and clears scheduled timers.
+    const waitNew = q.wait('new');
+    stopped = true;
+    await assert.rejects(q.wait('after-stop'), isCancelled);
+    inflight.get('new')!.resolve();
+    await assert.rejects(waitNew, isCancelled);
+    assert.deepEqual(loaded, []);
+    assert.ok(cleared.length >= 1);
+  });
+
+  test('ignores boolean par and guards stale retry timers via planEpoch even when clearTimer is omitted', async () => {
+    const tx = fakeTextures();
+    const timers: Array<() => void> = [];
+    const q = createLodQueue({
+      par: true as unknown as number,
+      isReady: tx.isReady,
+      isPending: tx.isPending,
+      fetch: tx.fetch,
+      setTimer: (fn: () => void) => timers.push(fn),
+    });
+
+    q.setPlan(['gas|nH|L1', 'gas|nH|L2'], []);
+    assert.deepEqual(tx.calls, ['gas|nH|L1@1'], 'boolean par must fall back to 1 instead of coercing to 1 without validation');
+
+    tx.fail('gas|nH|L1', new Error('HTTP 503'));
+    await tick();
+    assert.equal(timers.length, 1);
+
+    // Re-plan to advance planEpoch; since clearTimer was omitted, firing the stale timer must be a no-op.
+    q.setPlan(['gas|T|L1'], []);
+    timers[0]();
+    assert.equal(tx.calls.filter((c) => c === 'gas|nH|L1@1').length, 1);
   });
 });
 
