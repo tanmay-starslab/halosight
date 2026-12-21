@@ -61,9 +61,12 @@ _DRAIN_CHUNK_CHARS = 65536
 _MAX_ID_BIT_LENGTH = 13000  # Safely below Python's 4300-digit int->str conversion limit
 _MAX_REDACT_DEPTH = 32
 
-_URL_USERINFO_RE = re.compile(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s?#\"'<>]+)@")
+_URL_USERINFO_RE = re.compile(r"(?i)(?<![a-z0-9+.-])([a-z][a-z0-9+.-]*://)([^/\s?#\"'<>]+)@")
+_DIGEST_PARAM = r"""[a-z0-9_-]+\s*=\s*(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s,"';}\]]+)"""
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*(?:bearer|basic|token|digest)\s+)([^\s\"',;}\]]+)"
+    r"(?i)(\b(?:proxy-)?authorization\s*[:=]\s*)"
+    rf"(?:(digest\s+)(?:{_DIGEST_PARAM}(?:\s*,\s*{_DIGEST_PARAM})*|[^\s\"',;}}\]]+)"
+    r"|((?:bearer|basic|token)\s+)[^\s\"',;}\]]+)"
 )
 _BEARER_TOKEN_RE = re.compile(r"(?i)(\bbearer\s+)([A-Za-z0-9._~+/=-]+)")
 _BASIC_TOKEN_RE = re.compile(
@@ -179,8 +182,9 @@ def redact_secrets(
     for secret in _collect_secrets(secrets):
         if secret in redacted:
             redacted = redacted.replace(secret, _REDACTED)
-    redacted = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}@", redacted)
-    redacted = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", redacted)
+    if "://" in redacted:
+        redacted = _URL_USERINFO_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}@", redacted)
+    redacted = _AUTH_HEADER_RE.sub(lambda m: f"{m.group(1)}{m.group(2) or m.group(3)}{_REDACTED}", redacted)
     redacted = _BEARER_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", redacted)
     redacted = _BASIC_TOKEN_RE.sub(lambda m: f"{m.group(1)}{_REDACTED}", redacted)
     def _sub_kv(m: re.Match[str]) -> str:

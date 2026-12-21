@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
@@ -229,6 +230,7 @@ def test_secret_redaction_in_error_strings_and_error_bodies() -> None:
     for raw_text, leaked_vals in (
         ('{"Authorization": "Token MyPlainWordSecret"}', ("MyPlainWordSecret",)),
         ('{"Authorization": "Digest mydigestword"}', ("mydigestword",)),
+        ('Authorization: Digest username="admin", response="deadbeef1234"', ("username", "admin", "deadbeef1234")),
         ("Authorization: rawtok123456", ("rawtok123456",)),
         ('{"token": "first\\"secondPart", "ok": false}', ("first", "secondPart")),
         ("https://alice:p@ssword@host.example/api", ("alice", "p@ssword", "ssword")),
@@ -239,6 +241,12 @@ def test_secret_redaction_in_error_strings_and_error_bodies() -> None:
         for leaked in leaked_vals:
             assert leaked not in cleaned
         assert "<redacted>" in cleaned
+
+    # Ensure Digest header redacts all parameters without leaking trailing response values or eating subsequent text
+    digest_and_more = mcp.redact_secrets(
+        'Authorization: Digest username="admin", realm="example", response="deadbeef1234" and CGS_AUTH_TOKEN=tok1234'
+    )
+    assert digest_and_more == "Authorization: Digest <redacted> and CGS_AUTH_TOKEN=<redacted>"
 
     # Subclass/handler returning isError=True with content[*].text and no structuredContent is redacted
     class _ContentOnlyErrorServer(mcp.CgsMcpServer):
@@ -468,3 +476,32 @@ def test_stdio_unserializable_id_and_main_startup_error_redaction(
     captured = capsys.readouterr()
     assert secret_tok not in captured.err
     assert "halosight-mcp failed to start" in captured.err
+
+
+def test_redact_secrets_url_userinfo_linear_time() -> None:
+    """Regression test: _URL_USERINFO_RE and _AUTH_HEADER_RE stay linear-time on long adversarial inputs."""
+    samples = (
+        "x" * 50000,
+        "https://" + "a" * 50000,
+        "a://" * 10000,
+        '{"token": "' + "a" * 50000,
+        "Authorization: Digest " + "a=b, " * 10000,
+        "Authorization: Digest " + 'a="' + "x" * 50000,
+    )
+    for sample in samples:
+        start = time.monotonic()
+        mcp.redact_secrets(sample, max_chars=None)
+        elapsed = time.monotonic() - start
+        assert elapsed < 0.5, f"redact_secrets took {elapsed:.3f}s on adversarial input of len {len(sample)}"
+
+    # Confirm valid URL userinfo redaction remains intact with the leading scheme boundary anchor
+    for raw_url, leaked_parts in (
+        ("https://alice:hunter2@host.example/api", ("alice", "hunter2")),
+        ("url=https://bob:s3cret@host.example/path", ("bob", "s3cret")),
+        ("wss://carol:pass123@host.example/ws", ("carol", "pass123")),
+        ("ftp://dave:p@ssword@host.example/file", ("dave", "p@ssword", "ssword")),
+    ):
+        redacted = mcp.redact_secrets(raw_url)
+        for leaked in leaked_parts:
+            assert leaked not in redacted
+        assert "<redacted>@" in redacted
