@@ -6,7 +6,7 @@
  * on open, and restores it cleanly on close.
  */
 import { hasModalRelevantMutation } from './mainLifecycleGuards';
-import { consumeEscapeEvent } from './modalOverlayGuard';
+import { consumeEscapeEvent, createOverlayClickGuard } from './modalOverlayGuard';
 import { isPtyShellTarget } from './shortcutKeys';
 
 export interface ModalFocusTrapOptions {
@@ -62,16 +62,79 @@ export const MODAL_FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-export function isElementFocusable(el: HTMLElement, root?: HTMLElement): boolean {
+function getFirstDirectChildByTag(parent: HTMLElement, upperTag: string): HTMLElement | null {
+  const children = parent.children;
+  if (!children) return null;
+  for (let i = 0; i < children.length; i += 1) {
+    const child = children[i];
+    if (
+      typeof child?.tagName === 'string' &&
+      child.tagName.toUpperCase() === upperTag
+    ) {
+      return child as HTMLElement;
+    }
+  }
+  return null;
+}
+
+function isHiddenByClosedDetails(el: HTMLElement): boolean {
+  let child: HTMLElement = el;
+  let ancestor: HTMLElement | null = el.parentElement;
+  while (ancestor) {
+    const ancestorTag = typeof ancestor.tagName === 'string' ? ancestor.tagName.toUpperCase() : '';
+    if (
+      ancestorTag === 'DETAILS' &&
+      typeof ancestor.hasAttribute === 'function' &&
+      !ancestor.hasAttribute('open')
+    ) {
+      const firstSummary = getFirstDirectChildByTag(ancestor, 'SUMMARY');
+      if (!firstSummary || child !== firstSummary) {
+        return true;
+      }
+    }
+    child = ancestor;
+    ancestor = ancestor.parentElement;
+  }
+  return false;
+}
+
+function isDisabledByFieldset(el: HTMLElement): boolean {
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (tag !== 'BUTTON' && tag !== 'INPUT' && tag !== 'SELECT' && tag !== 'TEXTAREA') {
+    return false;
+  }
+  let child: HTMLElement = el;
+  let ancestor: HTMLElement | null = el.parentElement;
+  while (ancestor) {
+    const ancestorTag = typeof ancestor.tagName === 'string' ? ancestor.tagName.toUpperCase() : '';
+    if (ancestorTag === 'FIELDSET') {
+      const isDisabled =
+        Boolean((ancestor as HTMLFieldSetElement).disabled) ||
+        (typeof ancestor.hasAttribute === 'function' && ancestor.hasAttribute('disabled'));
+      if (isDisabled) {
+        const firstLegend = getFirstDirectChildByTag(ancestor, 'LEGEND');
+        if (!firstLegend || child !== firstLegend) {
+          return true;
+        }
+      }
+    }
+    child = ancestor;
+    ancestor = ancestor.parentElement;
+  }
+  return false;
+}
+
+function isElementVisibleForFocus(el: HTMLElement, root?: HTMLElement): boolean {
+  if (el.isConnected === false) return false;
   if (el.hidden || (typeof el.getAttribute === 'function' && el.getAttribute('aria-hidden') === 'true')) {
     return false;
   }
   if ('inert' in el && Boolean((el as HTMLElement & { inert?: boolean }).inert)) return false;
   if (typeof el.hasAttribute === 'function' && el.hasAttribute('inert')) return false;
-  if ('disabled' in el && Boolean((el as HTMLButtonElement).disabled)) return false;
   if (typeof el.closest === 'function' && el.closest('[hidden], [inert], [aria-hidden="true"]')) {
     return false;
   }
+  if (isHiddenByClosedDetails(el)) return false;
   if (typeof getComputedStyle === 'function') {
     let elVisibility = '';
     try {
@@ -108,10 +171,47 @@ export function isElementFocusable(el: HTMLElement, root?: HTMLElement): boolean
   return true;
 }
 
+function isDetailsFirstSummary(el: HTMLElement): boolean {
+  const parent = el.parentElement;
+  if (!parent) return false;
+  const parentTag = typeof parent.tagName === 'string' ? parent.tagName.toUpperCase() : '';
+  if (parentTag !== 'DETAILS') return false;
+  return getFirstDirectChildByTag(parent, 'SUMMARY') === el;
+}
+
+function isElementTabbable(el: HTMLElement): boolean {
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : '';
+  if (typeof el.hasAttribute === 'function' && el.hasAttribute('tabindex')) {
+    const raw = (el.getAttribute('tabindex') ?? '').trim();
+    if (/^[+-]?\d+$/.test(raw)) {
+      return Number.parseInt(raw, 10) >= 0;
+    }
+    if (tag === 'SUMMARY' && isDetailsFirstSummary(el)) return true;
+    return typeof el.tabIndex === 'number' && el.tabIndex >= 0;
+  }
+  // HappyDOM reports tabIndex === -1 on native <summary> even though browsers make the first <summary> of <details> tabbable.
+  if (tag === 'SUMMARY') return isDetailsFirstSummary(el);
+  return typeof el.tabIndex !== 'number' || el.tabIndex >= 0;
+}
+
+export function isElementFocusable(el: HTMLElement, root?: HTMLElement): boolean {
+  if (!isElementVisibleForFocus(el, root)) return false;
+  if ('disabled' in el && Boolean((el as HTMLButtonElement).disabled)) return false;
+  if (
+    typeof el.tagName === 'string' &&
+    el.tagName.toUpperCase() === 'INPUT' &&
+    (el as HTMLInputElement).type === 'hidden'
+  ) {
+    return false;
+  }
+  if (isDisabledByFieldset(el)) return false;
+  return true;
+}
+
 export function getModalFocusableElements(container: HTMLElement): HTMLElement[] {
   if (typeof container.querySelectorAll !== 'function') return [];
   return Array.from(container.querySelectorAll<HTMLElement>(MODAL_FOCUSABLE_SELECTOR)).filter(
-    (el) => isElementFocusable(el, container),
+    (el) => isElementFocusable(el, container) && isElementTabbable(el),
   );
 }
 
@@ -131,14 +231,72 @@ export function resolveModalFocusTrapTarget<T>(
   if (focusables.length === 0) return 'container';
   const first = focusables[0];
   const last = focusables[focusables.length - 1];
-  if (!activeInside) {
+  if (!activeInside || active === null) {
     return shiftKey ? last : first;
+  }
+  if (focusables.length === 1) {
+    return first;
   }
   if (shiftKey && active === first) {
     return last;
   }
   if (!shiftKey && active === last) {
     return first;
+  }
+  if (focusables.indexOf(active) === -1) {
+    return shiftKey ? last : first;
+  }
+  return null;
+}
+
+function resolveDialogTabTarget(
+  container: HTMLElement,
+  focusables: readonly HTMLElement[],
+  activeEl: HTMLElement | null,
+  activeInside: boolean,
+  shiftKey: boolean,
+): HTMLElement | 'container' | null {
+  if (focusables.length === 0) return 'container';
+  if (focusables.length === 1) return focusables[0];
+  if (!activeInside || !activeEl || activeEl === container) {
+    return resolveModalFocusTrapTarget(focusables, activeEl, false, shiftKey);
+  }
+  if (focusables.includes(activeEl)) {
+    return resolveModalFocusTrapTarget(focusables, activeEl, true, shiftKey);
+  }
+  if (
+    activeEl.isConnected !== false &&
+    typeof activeEl.compareDocumentPosition === 'function'
+  ) {
+    const DISCONNECTED = 1;
+    const PRECEDING = 2;
+    const FOLLOWING = 4;
+    if (!shiftKey) {
+      for (const candidate of focusables) {
+        const pos = activeEl.compareDocumentPosition(candidate);
+        if ((pos & DISCONNECTED) === 0 && (pos & FOLLOWING) !== 0) {
+          return candidate;
+        }
+      }
+      return focusables[0];
+    }
+    for (let i = focusables.length - 1; i >= 0; i -= 1) {
+      const candidate = focusables[i];
+      const pos = activeEl.compareDocumentPosition(candidate);
+      if ((pos & DISCONNECTED) === 0 && (pos & PRECEDING) !== 0) {
+        return candidate;
+      }
+    }
+    return focusables[focusables.length - 1];
+  }
+  return resolveModalFocusTrapTarget(focusables, activeEl, true, shiftKey);
+}
+
+function findTopLiveTrap(): ModalFocusTrap | null {
+  for (let i = activeTrapStack.length - 1; i >= 0; i -= 1) {
+    if (activeTrapStack[i].isLiveContainer()) {
+      return activeTrapStack[i];
+    }
   }
   return null;
 }
@@ -151,12 +309,21 @@ export class ModalFocusTrap {
 
   private readonly onKeyDown = (ev: KeyboardEvent): void => {
     if (!this.active || ev.defaultPrevented) return;
-    if (activeTrapStack.length > 0 && activeTrapStack[activeTrapStack.length - 1] !== this) {
+    if (findTopLiveTrap() !== this) {
       return;
     }
-    if (typeof this.container.getAttribute === 'function' && this.container.getAttribute('aria-hidden') === 'true') return;
+    if (
+      this.container.hidden ||
+      (typeof this.container.getAttribute === 'function' &&
+        this.container.getAttribute('aria-hidden') === 'true') ||
+      (this.container.isConnected && !isElementVisibleForFocus(this.container))
+    ) {
+      return;
+    }
     if (ev.key === 'Escape' && this.onEscape) {
-      if (ev.defaultPrevented || isPtyShellTarget(ev.target)) return;
+      if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || isPtyShellTarget(ev.target)) {
+        return;
+      }
       consumeEscapeEvent(ev);
       this.onEscape(ev);
       return;
@@ -169,8 +336,17 @@ export class ModalFocusTrap {
       typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
-    const activeInside = activeEl !== null && typeof this.container.contains === 'function' && this.container.contains(activeEl);
-    const target = resolveModalFocusTrapTarget(focusables, activeEl, activeInside, ev.shiftKey);
+    const activeInside =
+      activeEl !== null &&
+      typeof this.container.contains === 'function' &&
+      this.container.contains(activeEl);
+    const target = resolveDialogTabTarget(
+      this.container,
+      focusables,
+      activeEl,
+      activeInside,
+      ev.shiftKey,
+    );
 
     if (target === 'container') {
       ev.preventDefault();
@@ -188,6 +364,21 @@ export class ModalFocusTrap {
   constructor(container: HTMLElement, options?: ModalFocusTrapOptions) {
     this.container = container;
     this.onEscape = options?.onEscape;
+  }
+
+  isLiveContainer(): boolean {
+    if (this.container.hidden) return false;
+    if (
+      typeof this.container.getAttribute === 'function' &&
+      this.container.getAttribute('aria-hidden') === 'true'
+    ) {
+      return false;
+    }
+    if (this.container.isConnected === false) return false;
+    if (this.container.isConnected && !isElementVisibleForFocus(this.container)) {
+      return false;
+    }
+    return true;
   }
 
   isContainerMatch(el: HTMLElement): boolean {
@@ -245,6 +436,14 @@ export class ModalFocusTrap {
       if (!activeEl || !(typeof this.container.contains === 'function' && this.container.contains(activeEl))) {
         const focusTarget = () => {
           if (!this.active) return;
+          if (
+            this.container.hidden ||
+            (typeof this.container.getAttribute === 'function' &&
+              this.container.getAttribute('aria-hidden') === 'true') ||
+            (this.container.isConnected && !isElementVisibleForFocus(this.container))
+          ) {
+            return;
+          }
           const nowActive =
             typeof HTMLElement !== 'undefined' && document.activeElement instanceof HTMLElement
               ? document.activeElement
@@ -279,6 +478,8 @@ export class ModalFocusTrap {
     } else {
       suppressedRestoreFocusContainers.delete(this.container);
     }
+    const wasTop =
+      activeTrapStack.length > 0 && activeTrapStack[activeTrapStack.length - 1] === this;
     const idx = activeTrapStack.indexOf(this);
     if (idx >= 0) activeTrapStack.splice(idx, 1);
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
@@ -286,21 +487,67 @@ export class ModalFocusTrap {
     }
     const opener = this.openerEl;
     this.openerEl = null;
-    if (opts?.restoreFocus !== false && opener && opener.isConnected && isElementFocusable(opener)) {
-      const apply = () => {
-        if (activeTrapStack.length > 0) return;
-        if (!opener.isConnected || !isElementFocusable(opener)) return;
-        if (typeof document !== 'undefined') {
-          const active = document.activeElement;
-          if (
-            active &&
-            active !== document.body &&
-            active !== document.documentElement &&
-            !(typeof this.container.contains === 'function' && this.container.contains(active))
-          ) {
-            return;
+    if (opts?.restoreFocus === false || !wasTop) return;
+
+    const parentTrap = findTopLiveTrap();
+    const isFocusLost = (): boolean => {
+      if (typeof document === 'undefined') return true;
+      const active = document.activeElement;
+      return (
+        !active ||
+        active === document.body ||
+        active === document.documentElement ||
+        (typeof this.container.contains === 'function' && this.container.contains(active))
+      );
+    };
+
+    if (parentTrap) {
+      const applyNested = () => {
+        if (findTopLiveTrap() !== parentTrap) return;
+        if (!isFocusLost()) return;
+        const openerInParent =
+          opener &&
+          opener.isConnected &&
+          !(typeof this.container.contains === 'function' && this.container.contains(opener)) &&
+          typeof parentTrap.container.contains === 'function' &&
+          parentTrap.container.contains(opener) &&
+          isElementFocusable(opener, parentTrap.container);
+        if (openerInParent) {
+          try {
+            opener.focus({ preventScroll: true });
+          } catch {
+            // Ignore in headless/mock DOM
           }
+          return;
         }
+        const fallback = getModalFocusableElements(parentTrap.container).find(
+          (el) =>
+            el !== this.container &&
+            !(typeof this.container.contains === 'function' && this.container.contains(el)),
+        );
+        if (fallback) {
+          try {
+            fallback.focus({ preventScroll: true });
+          } catch {
+            // Ignore in headless/mock DOM
+          }
+        } else {
+          parentTrap.focusContainer();
+        }
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(applyNested);
+      } else {
+        applyNested();
+      }
+      return;
+    }
+
+    if (opener && opener.isConnected && isElementFocusable(opener)) {
+      const apply = () => {
+        if (findTopLiveTrap() !== null) return;
+        if (!opener.isConnected || !isElementFocusable(opener)) return;
+        if (!isFocusLost()) return;
         try {
           opener.focus({ preventScroll: true });
         } catch {
@@ -345,6 +592,7 @@ export function installDocumentModalFocusTrap(deps: DocumentModalFocusTrapDeps):
   }
 
   const stack: ActiveModalEntry[] = [];
+  const overlayClickGuard = createOverlayClickGuard();
   let lastOutsideTrigger: HTMLElement | null = null;
 
   const getModalDialogContainer = (backdrop: HTMLElement): HTMLElement =>
@@ -352,7 +600,7 @@ export function installDocumentModalFocusTrap(deps: DocumentModalFocusTrapDeps):
 
   const getFocusableElements = (container: HTMLElement): HTMLElement[] =>
     Array.from(container.querySelectorAll<HTMLElement>(MODAL_FOCUSABLE_SELECTOR)).filter(
-      (el) => isElementVisible(el) && el.tabIndex >= 0,
+      (el) => isElementVisible(el) && isElementFocusable(el, container) && isElementTabbable(el),
     );
 
   const isInsideAnyOpenModal = (el: HTMLElement | null): boolean => {
@@ -381,14 +629,36 @@ export function installDocumentModalFocusTrap(deps: DocumentModalFocusTrapDeps):
     const openSet = new Set(openNow);
 
     let restoreTarget: HTMLElement | null = null;
+    const removedBackdrops: HTMLElement[] = [];
+    let removedTop = false;
+    let topSuppressed = false;
+    const topBeforeBackdrop = stack.length > 0 ? stack[stack.length - 1].backdrop : null;
     for (let i = stack.length - 1; i >= 0; i--) {
       if (!openSet.has(stack[i].backdrop)) {
         const [removed] = stack.splice(i, 1);
+        removedBackdrops.push(removed.backdrop);
         const dialog = getModalDialogContainer(removed.backdrop);
         const suppressed =
           wasModalRestoreFocusSuppressed(removed.backdrop) ||
           wasModalRestoreFocusSuppressed(dialog);
-        if (!restoreTarget && !suppressed && removed.returnFocusTo) {
+        if (removed.backdrop === topBeforeBackdrop) {
+          removedTop = true;
+          topSuppressed = suppressed;
+        }
+        // Preserve the outer trigger if a lower modal closes while a nested modal above it stays open.
+        if (i < stack.length && removed.returnFocusTo) {
+          const above = stack[i];
+          if (!above.returnFocusTo || removed.backdrop.contains(above.returnFocusTo)) {
+            above.returnFocusTo = removed.returnFocusTo;
+          }
+        }
+        // If both parent and child close in the same sync cycle, walk restoreTarget through the closed chain.
+        if (
+          restoreTarget &&
+          (removed.backdrop === restoreTarget || removed.backdrop.contains(restoreTarget))
+        ) {
+          restoreTarget = !suppressed ? removed.returnFocusTo : null;
+        } else if (!restoreTarget && !suppressed && removed.returnFocusTo) {
           restoreTarget = removed.returnFocusTo;
         }
       }
@@ -422,23 +692,47 @@ export function installDocumentModalFocusTrap(deps: DocumentModalFocusTrapDeps):
       }
     }
 
+    const isFocusLostFromClosed = (cur: HTMLElement | null): boolean =>
+      !cur ||
+      cur === document.body ||
+      cur === document.documentElement ||
+      removedBackdrops.some((b) => b.contains(cur));
+
     if (restoreTarget && stack.length === 0) {
       const target = restoreTarget;
       requestAnimationFrame(() => {
-        if (getOpenModalBackdrops().length > 0 || activeTrapStack.length > 0) return;
-        if (target.isConnected && isElementVisible(target)) {
+        if (getOpenModalBackdrops().length > 0 || findTopLiveTrap() !== null) return;
+        const cur = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+        if (!isFocusLostFromClosed(cur)) return;
+        if (target.isConnected && isElementVisible(target) && isElementFocusable(target)) {
           target.focus({ preventScroll: true });
         }
       });
-    } else if (restoreTarget && stack.length > 0) {
+    } else if ((restoreTarget || (removedTop && !topSuppressed)) && stack.length > 0) {
       const top = stack[stack.length - 1];
+      const target = restoreTarget;
       requestAnimationFrame(() => {
         if (!isElementVisible(top.backdrop)) return;
         const cur = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        if (cur && top.backdrop.contains(cur)) return;
+        if (cur && top.backdrop.contains(cur) && !removedBackdrops.some((b) => b.contains(cur))) {
+          return;
+        }
+        if (
+          target &&
+          target.isConnected &&
+          top.backdrop.contains(target) &&
+          !removedBackdrops.some((b) => b.contains(target)) &&
+          isElementVisible(target) &&
+          isElementFocusable(target, top.backdrop)
+        ) {
+          target.focus({ preventScroll: true });
+          return;
+        }
         const dialog = getModalDialogContainer(top.backdrop);
         if (isModalAutoFocusSuppressed(top.backdrop) || isModalAutoFocusSuppressed(dialog)) return;
-        const focusables = getFocusableElements(dialog);
+        const focusables = getFocusableElements(dialog).filter(
+          (el) => !removedBackdrops.some((b) => b.contains(el)),
+        );
         (focusables[0] ?? dialog).focus({ preventScroll: true });
       });
     }
@@ -459,6 +753,42 @@ export function installDocumentModalFocusTrap(deps: DocumentModalFocusTrapDeps):
 
   const onPointerDown = (e: PointerEvent) => {
     trackTrigger(e.target);
+    overlayClickGuard.handlePointerDown({ target: e.target, button: e.button });
+  };
+
+  const onMouseDown = (e: MouseEvent) => {
+    overlayClickGuard.handlePointerDown({ target: e.target, button: e.button });
+  };
+
+  const onPointerUp = (e: PointerEvent | MouseEvent) => {
+    overlayClickGuard.handlePointerUp({ target: e.target, button: e.button });
+  };
+
+  const onOverlayReset = () => {
+    overlayClickGuard.reset();
+  };
+
+  const onClick = (e: MouseEvent) => {
+    if (stack.length === 0 && !hasAnyPotentialOpenModal()) {
+      overlayClickGuard.reset();
+      return;
+    }
+    const target = e.target;
+    if (!(target instanceof HTMLElement)) {
+      overlayClickGuard.reset();
+      return;
+    }
+    const matchedBackdrop =
+      stack.find((entry) => entry.backdrop === target)?.backdrop ??
+      (typeof target.matches === 'function' && target.matches(openModalSelector) ? target : null);
+    if (!matchedBackdrop) {
+      overlayClickGuard.reset();
+      return;
+    }
+    if (!overlayClickGuard.shouldCloseOnClick(matchedBackdrop, e)) {
+      e.preventDefault?.();
+      e.stopPropagation?.();
+    }
   };
 
   const onFocusIn = (e: FocusEvent) => {
@@ -494,34 +824,15 @@ export function installDocumentModalFocusTrap(deps: DocumentModalFocusTrapDeps):
         return;
       }
       const focusables = getFocusableElements(dialog);
-      if (focusables.length === 0) {
+      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      const activeInside = active !== null && dialog.contains(active);
+      const target = resolveDialogTabTarget(dialog, focusables, active, activeInside, e.shiftKey);
+      if (target === 'container') {
         e.preventDefault();
         dialog.focus({ preventScroll: true });
-        return;
-      }
-
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-      if (!active || !dialog.contains(active)) {
+      } else if (target !== null) {
         e.preventDefault();
-        (e.shiftKey ? last : first).focus();
-        return;
-      }
-
-      if (focusables.length === 1) {
-        e.preventDefault();
-        first.focus();
-        return;
-      }
-
-      if (e.shiftKey && active === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault();
-        first.focus();
+        target.focus({ preventScroll: true });
       }
     } else if (e.key === 'Escape') {
       scheduleSyncOpenModals();
@@ -547,17 +858,34 @@ export function installDocumentModalFocusTrap(deps: DocumentModalFocusTrapDeps):
   });
 
   document.addEventListener('pointerdown', onPointerDown, true);
+  document.addEventListener('mousedown', onMouseDown, true);
+  document.addEventListener('pointerup', onPointerUp, true);
+  document.addEventListener('mouseup', onPointerUp, true);
+  document.addEventListener('pointercancel', onOverlayReset, true);
+  document.addEventListener('click', onClick, true);
   document.addEventListener('focusin', onFocusIn, true);
   document.addEventListener('keydown', onKeyDown, true);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('blur', onOverlayReset);
+  }
 
   return () => {
     mo.disconnect();
+    overlayClickGuard.reset();
     if (syncRafId !== null) {
       cancelAnimationFrame(syncRafId);
       syncRafId = null;
     }
     document.removeEventListener('pointerdown', onPointerDown, true);
+    document.removeEventListener('mousedown', onMouseDown, true);
+    document.removeEventListener('pointerup', onPointerUp, true);
+    document.removeEventListener('mouseup', onPointerUp, true);
+    document.removeEventListener('pointercancel', onOverlayReset, true);
+    document.removeEventListener('click', onClick, true);
     document.removeEventListener('focusin', onFocusIn, true);
     document.removeEventListener('keydown', onKeyDown, true);
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('blur', onOverlayReset);
+    }
   };
 }

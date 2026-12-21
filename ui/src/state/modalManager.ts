@@ -8,7 +8,11 @@
  * 4. WCAG 2.1 focus restoration to the invoking outside trigger element when the last modal closes.
  */
 
-import { isElementFocusable, resolveModalOpenerElement } from '../lib/modalFocusTrap';
+import {
+  getModalFocusableElements,
+  isElementFocusable,
+  resolveModalOpenerElement,
+} from '../lib/modalFocusTrap';
 
 let labModalScrollabilityCssLoaded = false;
 function ensureLabModalScrollabilityStyles(): void {
@@ -63,34 +67,41 @@ export interface ManagedModal {
   suppressShortcuts?: boolean;
 }
 
-function captureOutsideFocus(openModals: Iterable<ManagedModal>): HTMLElement | null {
-  if (typeof document === 'undefined') return null;
+function isFocusLostFromClosedModal(closedEl?: HTMLElement): boolean {
+  if (typeof document === 'undefined') return true;
   const active = document.activeElement;
-  if (!(active instanceof HTMLElement)) return null;
-  if (active === document.body || active === document.documentElement) return null;
-  for (const modal of openModals) {
-    if (modal.el && modal.el.contains(active)) {
-      return null;
-    }
-  }
-  return resolveModalOpenerElement(active);
+  return (
+    !active ||
+    active === document.body ||
+    active === document.documentElement ||
+    Boolean(closedEl && closedEl.contains(active))
+  );
 }
 
-function restoreElementFocus(target: HTMLElement | null): void {
+function scheduleFocusWork(apply: () => void): void {
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(apply);
+  } else {
+    apply();
+  }
+}
+
+function restoreElementFocus(
+  target: HTMLElement | null,
+  closedEl: HTMLElement | undefined,
+  canRestore: () => boolean,
+): void {
   if (!target || typeof document === 'undefined' || !target.isConnected) return;
-  const apply = () => {
+  scheduleFocusWork(() => {
+    if (!canRestore()) return;
+    if (!isFocusLostFromClosedModal(closedEl)) return;
     if (!target.isConnected || !isElementFocusable(target)) return;
     try {
       target.focus({ preventScroll: true });
     } catch {
       // Ignore non-focusable elements in headless / JSDOM environments
     }
-  };
-  if (typeof requestAnimationFrame === 'function') {
-    requestAnimationFrame(apply);
-  } else {
-    apply();
-  }
+  });
 }
 
 export class ModalManager {
@@ -149,6 +160,83 @@ export class ModalManager {
     this.openStack.push(id);
   }
 
+  private getTopOpenModal(): ManagedModal | null {
+    for (let i = this.openStack.length - 1; i >= 0; i -= 1) {
+      const m = this.registry.get(this.openStack[i]);
+      if (m && m.isOpen()) {
+        return m;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Capture the focus target to restore when modal `id` closes:
+   * - If focus is outside all modals, capture that outside trigger.
+   * - If focus is inside a modal that stays open (nested stacking), capture that inner trigger.
+   * - If focus is inside an exclusive modal that is about to be closed, inherit that modal's saved trigger.
+   */
+  private captureFocusTargetForOpen(id: string, shouldCloseOthers: boolean): HTMLElement | null {
+    if (typeof document === 'undefined') return null;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return null;
+    if (active === document.body || active === document.documentElement) return null;
+
+    const targetModal = this.registry.get(id);
+    if (targetModal?.el && targetModal.el.contains(active)) {
+      return null;
+    }
+
+    const getOrderedOpenModals = (): ManagedModal[] => {
+      const seen = new Set<string>();
+      const ordered: ManagedModal[] = [];
+      for (let i = this.openStack.length - 1; i >= 0; i -= 1) {
+        const modal = this.registry.get(this.openStack[i]);
+        if (modal && modal.id !== id && modal.isOpen() && !seen.has(modal.id)) {
+          seen.add(modal.id);
+          ordered.push(modal);
+        }
+      }
+      for (const modal of this.registry.values()) {
+        if (modal.id !== id && modal.isOpen() && !seen.has(modal.id)) {
+          seen.add(modal.id);
+          ordered.push(modal);
+        }
+      }
+      return ordered;
+    };
+
+    const openModals = getOrderedOpenModals();
+    const resolveInheritedTarget = (initialModal: ManagedModal): HTMLElement | null => {
+      const visited = new Set<string>([initialModal.id]);
+      let candidate = this.returnFocusTargets.get(initialModal.id) ?? null;
+      while (candidate) {
+        const enclosing = openModals.find(
+          (m) =>
+            !visited.has(m.id) &&
+            shouldCloseOthers &&
+            !m.nonExclusive &&
+            Boolean(m.el && m.el.contains(candidate)),
+        );
+        if (!enclosing) break;
+        visited.add(enclosing.id);
+        candidate = this.returnFocusTargets.get(enclosing.id) ?? null;
+      }
+      return candidate;
+    };
+
+    for (const modal of openModals) {
+      if (modal.el && modal.el.contains(active)) {
+        const willBeClosed = shouldCloseOthers && !modal.nonExclusive;
+        if (willBeClosed) {
+          return resolveInheritedTarget(modal);
+        }
+        return resolveModalOpenerElement(active);
+      }
+    }
+    return resolveModalOpenerElement(active);
+  }
+
   /**
    * Record that a registered modal was opened externally (for example via a store patch)
    * and optionally close all other exclusive modals.
@@ -157,11 +245,15 @@ export class ModalManager {
     const modal = this.registry.get(id);
     if (!modal) return;
     ensureSharedModalStyles();
-    if (!this.returnFocusTargets.has(id)) {
-      this.returnFocusTargets.set(id, captureOutsideFocus(this.registry.values()));
-    }
-    if (opts?.closeOthers && !modal.nonExclusive) {
+    const shouldCloseOthers = Boolean(opts?.closeOthers && !modal.nonExclusive);
+    const triggerFocus = !this.returnFocusTargets.has(id)
+      ? this.captureFocusTargetForOpen(id, shouldCloseOthers)
+      : null;
+    if (shouldCloseOthers) {
       this.closeAll({ except: id, silent: true });
+    }
+    if (!this.returnFocusTargets.has(id)) {
+      this.returnFocusTargets.set(id, triggerFocus);
     }
     this.pushToStackTop(id);
     this.notifyModalOpened(id);
@@ -174,8 +266,8 @@ export class ModalManager {
   open(id: string, openAction: () => void, opts?: { closeOthers?: boolean }): void {
     ensureSharedModalStyles();
     const modal = this.registry.get(id);
-    const triggerFocus = captureOutsideFocus(this.registry.values());
     const shouldCloseOthers = opts?.closeOthers !== false && !(modal?.nonExclusive ?? false);
+    const triggerFocus = this.captureFocusTargetForOpen(id, shouldCloseOthers);
     if (shouldCloseOthers) {
       this.closeAll({ except: id, silent: true });
     }
@@ -183,7 +275,15 @@ export class ModalManager {
       this.returnFocusTargets.set(id, triggerFocus);
     }
     this.pushToStackTop(id);
-    openAction();
+    try {
+      openAction();
+    } catch (err) {
+      if (!modal?.isOpen()) {
+        this.openStack = this.openStack.filter((entry) => entry !== id);
+        this.returnFocusTargets.delete(id);
+      }
+      throw err;
+    }
     this.notifyModalOpened(id);
   }
 
@@ -195,7 +295,7 @@ export class ModalManager {
 
   /**
    * Close a specific registered modal if open, cleaning LIFO stack and restoring focus
-   * when no other modals remain open.
+   * to the triggering parent modal (when nested) or outside opener (when last modal closes).
    */
   close(id: string, opts?: { silent?: boolean; restoreFocus?: boolean }): boolean {
     const modal = this.registry.get(id);
@@ -205,13 +305,81 @@ export class ModalManager {
       return false;
     }
 
+    const topBefore = this.getTopOpenModal();
+    const wasTop = topBefore === null || topBefore.id === id;
     const focusTarget = this.returnFocusTargets.get(id) ?? null;
+    const closedIdx = this.openStack.indexOf(id);
     this.openStack = this.openStack.filter((entry) => entry !== id);
     this.returnFocusTargets.delete(id);
+    // Preserve outer trigger if a lower modal closes while a nested modal above it stays open.
+    if (!wasTop && closedIdx >= 0 && closedIdx < this.openStack.length && focusTarget) {
+      const aboveId = this.openStack[closedIdx];
+      const aboveTarget = this.returnFocusTargets.get(aboveId);
+      if (!aboveTarget || (modal.el && modal.el.contains(aboveTarget))) {
+        this.returnFocusTargets.set(aboveId, focusTarget);
+      }
+    }
     modal.close(opts?.silent ? { silent: true } : undefined);
 
-    if (opts?.restoreFocus !== false && !this.hasOpenModal({ shortcutSuppressingOnly: true })) {
-      restoreElementFocus(focusTarget);
+    if (opts?.restoreFocus === false || !wasTop) {
+      return true;
+    }
+
+    const parentModal = this.getTopOpenModal();
+    if (parentModal && parentModal.id !== id) {
+      const targetInParent =
+        focusTarget &&
+        (!parentModal.el || parentModal.el.contains(focusTarget)) &&
+        !(modal.el && modal.el !== parentModal.el && modal.el.contains(focusTarget));
+      if (targetInParent || (parentModal.el && parentModal.suppressShortcuts !== false)) {
+        if (typeof document !== 'undefined') {
+          scheduleFocusWork(() => {
+            if (this.getTopOpenModal()?.id !== parentModal.id) return;
+            if (!isFocusLostFromClosedModal(modal.el)) return;
+            if (
+              targetInParent &&
+              focusTarget &&
+              focusTarget.isConnected &&
+              isElementFocusable(focusTarget, parentModal.el)
+            ) {
+              try {
+                focusTarget.focus({ preventScroll: true });
+              } catch {
+                // Ignore non-focusable elements in headless / JSDOM environments
+              }
+              return;
+            }
+            if (parentModal.el && parentModal.el.isConnected && parentModal.suppressShortcuts !== false) {
+              const fallback = getModalFocusableElements(parentModal.el).find(
+                (el) => !modal.el || (el !== modal.el && !modal.el.contains(el)),
+              );
+              const fallbackTarget = fallback ?? parentModal.el;
+              if (
+                fallbackTarget === parentModal.el &&
+                typeof fallbackTarget.hasAttribute === 'function' &&
+                typeof fallbackTarget.setAttribute === 'function' &&
+                !fallbackTarget.hasAttribute('tabindex')
+              ) {
+                fallbackTarget.setAttribute('tabindex', '-1');
+              }
+              try {
+                fallbackTarget.focus({ preventScroll: true });
+              } catch {
+                // Ignore non-focusable elements in headless / JSDOM environments
+              }
+            }
+          });
+        }
+        return true;
+      }
+    }
+
+    if (!this.hasOpenModal({ shortcutSuppressingOnly: true })) {
+      restoreElementFocus(
+        focusTarget,
+        modal.el,
+        () => !this.hasOpenModal({ shortcutSuppressingOnly: true }),
+      );
     }
     return true;
   }
