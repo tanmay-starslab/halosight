@@ -1722,6 +1722,9 @@ export function getToolkitById(id: string | null | undefined): ExternalToolkitSp
 }
 
 export function registerToolkitSpec(spec: ExternalToolkitSpec): ExternalToolkitSpec {
+  if (!spec || typeof spec !== 'object' || typeof spec.id !== 'string') {
+    throw new Error('Invalid toolkit spec: expected an object with a string id');
+  }
   const cleanedId = spec.id.trim().toLowerCase();
   if (!cleanedId || !/^[a-z0-9][a-z0-9_-]*$/.test(cleanedId)) {
     throw new Error(`Invalid toolkit id "${spec.id}": must match /^[a-z0-9][a-z0-9_-]*$/`);
@@ -1736,7 +1739,9 @@ export function registerToolkitSpec(spec: ExternalToolkitSpec): ExternalToolkitS
 }
 
 export function unregisterToolkitSpec(id: string): boolean {
+  if (typeof id !== 'string') return false;
   const cleaned = id.trim().toLowerCase();
+  if (!cleaned) return false;
   unregisterKnownToolkitId(cleaned);
   return registryMap.delete(cleaned);
 }
@@ -1752,26 +1757,44 @@ export function filterToolkitSpecs(
   domain?: ToolkitDomain | 'all',
   specs: readonly ExternalToolkitSpec[] = getToolkitRegistry(),
 ): ExternalToolkitSpec[] {
-  const normalizedQuery = query.trim().toLowerCase();
+  const pool = Array.isArray(specs) ? specs : [];
+  const normalizedQuery = typeof query === 'string' ? query.trim().toLowerCase() : '';
   const tokens = normalizedQuery.length > 0 ? normalizedQuery.split(/\s+/).filter(Boolean) : [];
-  return specs.filter((spec) => {
-    if (domain && domain !== 'all' && spec.domain !== domain) return false;
-    if (tokens.length === 0) return true;
+  const seenIds = new Set<string>();
+  const out: ExternalToolkitSpec[] = [];
+  for (const spec of pool) {
+    if (!spec || typeof spec !== 'object') continue;
+    const rawId = typeof spec.id === 'string' ? spec.id.trim().toLowerCase() : '';
+    if (rawId) {
+      if (seenIds.has(rawId)) continue;
+      seenIds.add(rawId);
+    }
+    if (domain && domain !== 'all' && spec.domain !== domain) continue;
+    if (tokens.length === 0) {
+      out.push(spec);
+      continue;
+    }
+    const keywords = Array.isArray(spec.keywords)
+      ? spec.keywords.filter((k: unknown): k is string => typeof k === 'string')
+      : [];
     const haystack = [
-      spec.id,
-      spec.name,
-      spec.domain,
-      spec.domainLabel,
-      spec.summary,
-      spec.nativeEngineLabel,
-      spec.externalCodeName,
-      spec.canonicalDeckFilename,
-      ...(spec.keywords ?? []),
+      typeof spec.id === 'string' ? spec.id : '',
+      typeof spec.name === 'string' ? spec.name : '',
+      typeof spec.domain === 'string' ? spec.domain : '',
+      typeof spec.domainLabel === 'string' ? spec.domainLabel : '',
+      typeof spec.summary === 'string' ? spec.summary : '',
+      typeof spec.nativeEngineLabel === 'string' ? spec.nativeEngineLabel : '',
+      typeof spec.externalCodeName === 'string' ? spec.externalCodeName : '',
+      typeof spec.canonicalDeckFilename === 'string' ? spec.canonicalDeckFilename : '',
+      ...keywords,
     ]
       .join(' ')
       .toLowerCase();
-    return tokens.every((tok) => haystack.includes(tok));
-  });
+    if (tokens.every((tok) => haystack.includes(tok))) {
+      out.push(spec);
+    }
+  }
+  return out;
 }
 
 const MAX_DECK_TOKEN_LEN = 128;

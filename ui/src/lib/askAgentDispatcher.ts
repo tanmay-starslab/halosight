@@ -118,6 +118,31 @@ export interface AskAgentDispatcherHost {
   openMlPhaseSpace: () => void;
 }
 
+function compareNullableFinite(a: unknown, b: unknown, asc: boolean): number {
+  const aFin = typeof a === 'number' && Number.isFinite(a);
+  const bFin = typeof b === 'number' && Number.isFinite(b);
+  if (!aFin && !bFin) return 0;
+  if (!aFin) return 1;
+  if (!bFin) return -1;
+  if (a === b) return 0;
+  return asc ? (a < b ? -1 : 1) : a > b ? -1 : 1;
+}
+
+function dedupeCatalogEntries<T extends { id?: unknown }>(items: readonly T[]): T[] {
+  const seenIds = new Set<string>();
+  const out: T[] = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const rawId = typeof item.id === 'string' ? item.id.trim() : '';
+    if (rawId) {
+      if (seenIds.has(rawId)) continue;
+      seenIds.add(rawId);
+    }
+    out.push(item);
+  }
+  return out;
+}
+
 export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
   getAskContext: () => AskStudioContext;
   handleAskNavigate: (action: AskNavigateAction) => void;
@@ -415,12 +440,12 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
     }
 
     if (name === 'list_galaxies') {
-      const all = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+      const all = dedupeCatalogEntries([...store.get().nativeSnapshots, ...CATALOG_OBJECTS]);
       let rows = all.slice();
       if (typeof input.sim === 'string' && input.sim.trim()) {
         const simLower = input.sim.trim().toLowerCase();
         rows = rows.filter((o) => {
-          const suiteLower = o.suite.toLowerCase();
+          const suiteLower = typeof o.suite === 'string' ? o.suite.toLowerCase() : '';
           return (
             suiteLower.includes(simLower) ||
             (simLower === 'fire-2' && suiteLower.includes('fire')) ||
@@ -430,7 +455,7 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       }
       if (typeof input.scale === 'string' && input.scale.trim()) {
         const scaleUpper = input.scale.trim().toUpperCase();
-        rows = rows.filter((o) => o.scale.toUpperCase() === scaleUpper);
+        rows = rows.filter((o) => typeof o.scale === 'string' && o.scale.toUpperCase() === scaleUpper);
       }
       if (typeof input.central === 'boolean') {
         rows = rows.filter((o) => o.central === input.central);
@@ -457,7 +482,15 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       if (typeof input.query === 'string' && input.query.trim()) {
         const tokens = input.query.trim().slice(0, 200).toLowerCase().split(/\s+/).slice(0, 16);
         rows = rows.filter((o) => {
-          const hay = `${o.id} ${o.rawId ?? ''} ${o.name} ${o.suite} ${o.scale}`.toLowerCase();
+          const hay = [
+            typeof o.id === 'string' ? o.id : '',
+            typeof o.rawId === 'string' ? o.rawId : '',
+            typeof o.name === 'string' ? o.name : '',
+            typeof o.suite === 'string' ? o.suite : '',
+            typeof o.scale === 'string' ? o.scale : '',
+          ]
+            .join(' ')
+            .toLowerCase();
           return tokens.every((tok) => hay.includes(tok));
         });
       }
@@ -465,21 +498,13 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       const asc = input.order === 'asc';
       rows.sort((a, b) => {
         if (sortKey === 'id') {
-          return asc ? a.id.localeCompare(b.id) : b.id.localeCompare(a.id);
+          const aid = typeof a.id === 'string' ? a.id : '';
+          const bid = typeof b.id === 'string' ? b.id : '';
+          return asc ? aid.localeCompare(bid) : bid.localeCompare(aid);
         }
-        const av =
-          sortKey === 'M200c'
-            ? (a.m200c ?? -Infinity)
-            : sortKey === 'SFR'
-              ? (a.sfr ?? -Infinity)
-              : (a.mstar ?? -Infinity);
-        const bv =
-          sortKey === 'M200c'
-            ? (b.m200c ?? -Infinity)
-            : sortKey === 'SFR'
-              ? (b.sfr ?? -Infinity)
-              : (b.mstar ?? -Infinity);
-        return asc ? av - bv : bv - av;
+        const av = sortKey === 'M200c' ? a.m200c : sortKey === 'SFR' ? a.sfr : a.mstar;
+        const bv = sortKey === 'M200c' ? b.m200c : sortKey === 'SFR' ? b.sfr : b.mstar;
+        return compareNullableFinite(av, bv, asc);
       });
       const limit =
         typeof input.limit === 'number' && Number.isFinite(input.limit)
@@ -506,18 +531,20 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       const needle = String(input.id ?? '').trim();
       if (!needle) return { ok: false, error: 'Missing galaxy id' };
       const needleLower = needle.toLowerCase();
-      const all = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+      const all = dedupeCatalogEntries([...store.get().nativeSnapshots, ...CATALOG_OBJECTS]);
       let found =
         all.find((o) => o.id === needle || o.rawId === needle) ??
         all.find(
           (o) =>
-            o.id.toLowerCase() === needleLower ||
-            o.rawId?.toLowerCase() === needleLower ||
-            o.name.toLowerCase() === needleLower,
+            (typeof o.id === 'string' && o.id.toLowerCase() === needleLower) ||
+            (typeof o.rawId === 'string' && o.rawId.toLowerCase() === needleLower) ||
+            (typeof o.name === 'string' && o.name.toLowerCase() === needleLower),
         ) ??
         null;
       if (!found) {
-        const partial = all.filter((o) => o.name.toLowerCase().includes(needleLower));
+        const partial = all.filter(
+          (o) => typeof o.name === 'string' && o.name.toLowerCase().includes(needleLower),
+        );
         if (partial.length > 1) {
           return {
             ok: false,
@@ -590,24 +617,26 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       }
       const ownVal = <T>(obj: Record<string, T> | undefined, key: string): T | undefined =>
         obj && typeof obj === 'object' && Object.hasOwn(obj, key) ? obj[key] : undefined;
-      let filtered = entries.map((e) => {
-        const logNVal = ownVal(e.logN, ion);
-        const logNAodVal = ownVal(e.logN_aod, ion);
-        const logN =
-          (typeof logNVal === 'number' && Number.isFinite(logNVal) ? logNVal : undefined) ??
-          (typeof logNAodVal === 'number' && Number.isFinite(logNAodVal) ? logNAodVal : undefined);
-        const ionEntry = ownVal(e.ions, ion);
-        const nRaw =
-          (ionEntry && typeof ionEntry === 'object' ? ionEntry.n_comp : undefined) ??
-          ownVal(e.n_fit, ion);
-        return {
-          id: e.id,
-          b_kpc: e.b_kpc,
-          orientation: e.orientation ?? 'random',
-          logN: logN ?? null,
-          n_comp: typeof nRaw === 'number' && Number.isFinite(nRaw) ? nRaw : null,
-        };
-      });
+      let filtered = entries
+        .filter((e): e is (typeof entries)[number] => Boolean(e) && typeof e === 'object')
+        .map((e) => {
+          const logNVal = ownVal(e.logN, ion);
+          const logNAodVal = ownVal(e.logN_aod, ion);
+          const logN =
+            (typeof logNVal === 'number' && Number.isFinite(logNVal) ? logNVal : undefined) ??
+            (typeof logNAodVal === 'number' && Number.isFinite(logNAodVal) ? logNAodVal : undefined);
+          const ionEntry = ownVal(e.ions, ion);
+          const nRaw =
+            (ionEntry && typeof ionEntry === 'object' ? ionEntry.n_comp : undefined) ??
+            ownVal(e.n_fit, ion);
+          return {
+            id: e.id,
+            b_kpc: e.b_kpc,
+            orientation: typeof e.orientation === 'string' && e.orientation.trim() ? e.orientation : 'random',
+            logN: logN ?? null,
+            n_comp: typeof nRaw === 'number' && Number.isFinite(nRaw) ? nRaw : null,
+          };
+        });
       const notes: string[] = [];
       if (typeof q.logN_min === 'number' || typeof q.logN_max === 'number') {
         notes.push('logN filters apply to the total column of the ion on each sightline, not to single components.');
@@ -640,7 +669,9 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       }
       if (bRange) {
         const [bLo, bHi] = bRange;
-        filtered = filtered.filter((r) => r.b_kpc >= bLo && r.b_kpc <= bHi);
+        filtered = filtered.filter(
+          (r) => typeof r.b_kpc === 'number' && Number.isFinite(r.b_kpc) && r.b_kpc >= bLo && r.b_kpc <= bHi,
+        );
       }
       if (typeof q.orientation === 'string' && q.orientation.trim()) {
         const ori = q.orientation.trim().toLowerCase();
@@ -649,13 +680,17 @@ export function createAskAgentHandlers(host: AskAgentDispatcherHost): {
       const sortMode = typeof q.sort === 'string' ? q.sort : 'score';
       let sortApplied: string;
       if (sortMode === 'b_kpc') {
-        filtered.sort((a, b) => a.b_kpc - b.b_kpc);
+        filtered.sort((a, b) => compareNullableFinite(a.b_kpc, b.b_kpc, true));
         sortApplied = 'b_kpc ascending';
       } else if (sortMode === 'n') {
-        filtered.sort((a, b) => (b.n_comp as number) - (a.n_comp as number) || (b.logN ?? -Infinity) - (a.logN ?? -Infinity));
+        filtered.sort(
+          (a, b) =>
+            compareNullableFinite(a.n_comp, b.n_comp, false) ||
+            compareNullableFinite(a.logN, b.logN, false),
+        );
         sortApplied = 'n_comp descending';
       } else {
-        filtered.sort((a, b) => (b.logN ?? -Infinity) - (a.logN ?? -Infinity));
+        filtered.sort((a, b) => compareNullableFinite(a.logN, b.logN, false));
         sortApplied = 'logN descending';
       }
       const requested = typeof q.limit === 'number' && Number.isFinite(q.limit) ? Math.trunc(q.limit) : 8;

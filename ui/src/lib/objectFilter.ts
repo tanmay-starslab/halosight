@@ -213,8 +213,25 @@ function byMass(dir: 1 | -1): (a: CosmicObject, b: CosmicObject) => number {
     const na = !Number.isFinite(ma);
     const nb = !Number.isFinite(mb);
     if (na || nb) return Number(na) - Number(nb);
-    return dir * (ma - mb);
+    if (ma === mb) return 0;
+    return ma < mb ? -dir : dir;
   };
+}
+
+/** Deduplicate entries that share a non-empty string ID (keeping first); keep entries with missing/blank IDs. */
+function dedupeCatalogObjects(objects: readonly CosmicObject[]): CosmicObject[] {
+  const seenIds = new Set<string>();
+  const out: CosmicObject[] = [];
+  for (const obj of objects) {
+    if (!obj || typeof obj !== 'object') continue;
+    const rawId = typeof obj.id === 'string' ? obj.id.trim() : '';
+    if (rawId) {
+      if (seenIds.has(rawId)) continue;
+      seenIds.add(rawId);
+    }
+    out.push(obj);
+  }
+  return out;
 }
 
 /**
@@ -226,32 +243,37 @@ export function resolvePickerView(
   allObjects: readonly CosmicObject[],
   criteria: ObjectFilterCriteria,
 ): PickerView {
-  const pool = Array.isArray(allObjects) ? allObjects.filter(Boolean) : [];
-  const suiteFilter = typeof criteria.suiteFilter === 'string' ? criteria.suiteFilter : 'ALL';
-  const isSavedMode = Boolean(criteria.favoritesOnly) || isFavoritesFilter(suiteFilter);
-  const favorites = criteria.favorites;
-  const q = typeof criteria.searchQuery === 'string' ? criteria.searchQuery.trim().toLowerCase() : '';
-  const redshiftBand: RedshiftBandId = criteria.redshiftBand ?? 'ALL';
+  const pool = Array.isArray(allObjects) ? dedupeCatalogObjects(allObjects) : [];
+  const crit: Partial<ObjectFilterCriteria> =
+    criteria && typeof criteria === 'object' ? criteria : {};
+  const scale = crit.scale as ScaleId;
+  const suiteFilter = typeof crit.suiteFilter === 'string' ? crit.suiteFilter : 'ALL';
+  const isSavedMode = Boolean(crit.favoritesOnly) || isFavoritesFilter(suiteFilter);
+  const favorites = crit.favorites;
+  const q = typeof crit.searchQuery === 'string' ? crit.searchQuery.trim().toLowerCase() : '';
+  const redshiftBand: RedshiftBandId = crit.redshiftBand ?? 'ALL';
 
-  const savedPool = pool.filter((obj) =>
-    favorites && typeof favorites.has === 'function' && typeof obj.id === 'string'
-      ? favorites.has(obj.id)
-      : false,
-  );
-  const sourcePool = isSavedMode ? savedPool : pool.filter((obj) => obj.scale === criteria.scale);
+  const savedPool = pool.filter((obj) => {
+    if (!favorites || typeof favorites.has !== 'function') return false;
+    if (typeof obj.id !== 'string' || !obj.id.trim()) return false;
+    return favorites.has(obj.id);
+  });
+  const sourcePool = isSavedMode
+    ? savedPool
+    : pool.filter((obj) => typeof obj.scale === 'string' && obj.scale === scale);
 
   const normalizedRedshift = (o: CosmicObject): number =>
     Number.isFinite(o.redshift) ? o.redshift : 0;
 
   const rules = pickerControlRules({
-    scale: criteria.scale,
+    scale,
     isSavedMode,
     savedCount: savedPool.length,
     distinctRedshifts: new Set(sourcePool.map(normalizedRedshift)).size,
   });
-  const requestedMassBand: MassBandId = criteria.massBand ?? 'ALL';
+  const requestedMassBand: MassBandId = crit.massBand ?? 'ALL';
   const massBand: MassBandId = rules.massFilter.enabled ? requestedMassBand : 'ALL';
-  const sortBy = effectiveSort(criteria.sortBy, rules);
+  const sortBy = effectiveSort(crit.sortBy as CatalogSortId, rules);
 
   let filtered = sourcePool.filter((obj) => {
     const suite = typeof obj.suite === 'string' ? obj.suite : '';
@@ -283,9 +305,12 @@ export function resolvePickerView(
   } else if (sortBy === 'mass-asc') {
     filtered = [...filtered].sort(byMass(1));
   } else if (sortBy === 'redshift-desc') {
-    filtered = [...filtered].sort(
-      (a, b) => normalizedRedshift(b) - normalizedRedshift(a) || byMass(-1)(a, b),
-    );
+    filtered = [...filtered].sort((a, b) => {
+      const za = normalizedRedshift(a);
+      const zb = normalizedRedshift(b);
+      if (za !== zb) return zb > za ? 1 : -1;
+      return byMass(-1)(a, b);
+    });
   } else if (sortBy === 'name-asc') {
     filtered = [...filtered].sort((a, b) => {
       const na = typeof a.name === 'string' ? a.name : '';

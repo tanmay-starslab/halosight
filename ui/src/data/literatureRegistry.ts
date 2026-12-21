@@ -860,7 +860,7 @@ for (const entry of LITERATURE_REGISTRY) {
 }
 
 export function isValidAdsBibcode(bibcode: string): boolean {
-  return ADS_BIBCODE_RE.test(bibcode);
+  return typeof bibcode === 'string' && ADS_BIBCODE_RE.test(bibcode);
 }
 
 /**
@@ -880,6 +880,9 @@ export function buildAdsAbstractUrl(bibcode: string): string {
  * path injection.
  */
 export function buildLodestoneUrl(slug: string): string {
+  if (typeof slug !== 'string') {
+    throw new Error(`Invalid Lodestone reference slug: ${String(slug)}`);
+  }
   const trimmed = slug.replace(/^\/+/, '');
   if (!trimmed || trimmed.includes('..') || !SAFE_LODESTONE_SLUG_RE.test(trimmed)) {
     throw new Error(`Invalid Lodestone reference slug: ${slug}`);
@@ -888,6 +891,7 @@ export function buildLodestoneUrl(slug: string): string {
 }
 
 export function getLiteratureById(id: string): LiteratureEntry | undefined {
+  if (typeof id !== 'string') return undefined;
   return ENTRY_BY_ID.get(id);
 }
 
@@ -896,10 +900,11 @@ export function getLiteratureById(id: string): LiteratureEntry | undefined {
  * `"Nelson et al. (2018, 2019)"`) into verified registry entries.
  */
 export function resolveCitation(rawLabel: string): LiteratureEntry[] {
+  if (typeof rawLabel !== 'string') return [];
   const norm = normalizeCiteKey(rawLabel);
   if (!norm) return [];
 
-  const compositeIds = COMPOSITE_CITATIONS[norm];
+  const compositeIds = Object.hasOwn(COMPOSITE_CITATIONS, norm) ? COMPOSITE_CITATIONS[norm] : undefined;
   if (compositeIds) {
     return compositeIds
       .map((id) => ENTRY_BY_ID.get(id))
@@ -930,7 +935,13 @@ export function resolveCitation(rawLabel: string): LiteratureEntry[] {
  * Returns deduplicated registry entries matching any of the supplied topic tags.
  */
 export function getCitationsForTopics(topics: readonly string[]): LiteratureEntry[] {
-  const wanted = new Set(topics.map((t) => normalizeCiteKey(t)).filter(Boolean));
+  if (!Array.isArray(topics)) return [];
+  const wanted = new Set(
+    topics
+      .filter((t): t is string => typeof t === 'string')
+      .map((t) => normalizeCiteKey(t))
+      .filter(Boolean),
+  );
   if (wanted.size === 0) return [];
   const seen = new Set<string>();
   const out: LiteratureEntry[] = [];
@@ -948,9 +959,13 @@ export function getCitationsForTopics(topics: readonly string[]): LiteratureEntr
  * Builds a clean, deduplicated `.bib` text bundle for the provided entries.
  */
 export function formatBibtexBundle(entries: readonly LiteratureEntry[]): string {
+  if (!Array.isArray(entries)) return '';
   const seen = new Set<string>();
   const blocks: string[] = [];
   for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (typeof entry.bibtexKey !== 'string' || !entry.bibtexKey.trim()) continue;
+    if (typeof entry.bibtex !== 'string' || !entry.bibtex.trim()) continue;
     if (seen.has(entry.bibtexKey)) continue;
     seen.add(entry.bibtexKey);
     blocks.push(entry.bibtex.trim());
@@ -988,7 +1003,7 @@ export function buildContextCitationsBibtex(opts?: {
   }
 
   const topics: string[] = [];
-  if (opts?.suite) {
+  if (typeof opts?.suite === 'string') {
     const s = opts.suite.toLowerCase();
     if (s.includes('tng-cluster')) topics.push('tng-cluster', 'icm');
     else if (s.includes('tng')) topics.push('tng');
@@ -997,11 +1012,13 @@ export function buildContextCitationsBibtex(opts?: {
     if (s.includes('tigress')) topics.push('tigress');
     if (s.includes('starforge')) topics.push('starforge');
   }
-  if (opts?.scale) {
+  if (typeof opts?.scale === 'string') {
     topics.push(opts.scale.toLowerCase());
   }
-  if (opts?.ions) {
-    for (const ion of opts.ions) topics.push(ion);
+  if (Array.isArray(opts?.ions)) {
+    for (const ion of opts.ions) {
+      if (typeof ion === 'string') topics.push(ion);
+    }
   }
 
   for (const entry of getCitationsForTopics(topics)) {
