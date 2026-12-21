@@ -9,16 +9,22 @@ const WELCOME_DISMISSED = 'dismissed';
 /** Hosted benchmark objects, tried in this order by "Try an example". */
 export const EXAMPLE_IDS = ['cgm-488530', 'icm-tngc_h14258311', 'ism-RTML_50pc'] as const;
 
+function getStorage(): Storage | null {
+  try {
+    const storage = localStorage;
+    return storage === null ? null : storage;
+  } catch {
+    return null;
+  }
+}
+
 function stored(): string | null {
   try {
-    if (
-      typeof localStorage === 'undefined' ||
-      localStorage === null ||
-      typeof localStorage.getItem !== 'function'
-    ) {
+    const storage = getStorage();
+    if (!storage || typeof storage.getItem !== 'function') {
       return null;
     }
-    const raw = localStorage.getItem(WELCOME_KEY);
+    const raw = storage.getItem(WELCOME_KEY);
     return typeof raw === 'string' && raw === WELCOME_DISMISSED ? raw : null;
   } catch {
     return null;
@@ -27,14 +33,11 @@ function stored(): string | null {
 
 export function dismissWelcome(): void {
   try {
-    if (
-      typeof localStorage === 'undefined' ||
-      localStorage === null ||
-      typeof localStorage.setItem !== 'function'
-    ) {
+    const storage = getStorage();
+    if (!storage || typeof storage.setItem !== 'function') {
       return;
     }
-    localStorage.setItem(WELCOME_KEY, WELCOME_DISMISSED);
+    storage.setItem(WELCOME_KEY, WELCOME_DISMISSED);
   } catch {
     // blocked storage: the card stays hidden for this session only
   }

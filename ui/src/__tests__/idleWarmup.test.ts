@@ -446,13 +446,17 @@ describe('scheduleIdleWarmup', () => {
     assert.equal(cancelledId, 0);
 
     // 2. Sync rIC invocation does not call cancelIdleCallback on later cancel; duplicate call is ignored
+    // and keeps the external AbortSignal attached while tasks are in flight
+    const externalSync = new AbortController();
     let savedCb: (() => void) | null = null;
     let cancelCalls = 0;
     let taskCalls = 0;
+    let syncTaskSignalAborted = false;
     let resolveTask!: () => void;
     const hSync = scheduleIdleWarmup({
       navigator: null,
       document: { hidden: false },
+      signal: externalSync.signal,
       requestIdleCallback: (cb) => {
         savedCb = cb;
         cb();
@@ -462,19 +466,58 @@ describe('scheduleIdleWarmup', () => {
         cancelCalls += 1;
       },
       tasks: [
-        () =>
+        (signal) =>
           new Promise<void>((resolve) => {
             taskCalls += 1;
+            signal.addEventListener(
+              'abort',
+              () => {
+                syncTaskSignalAborted = true;
+                resolve();
+              },
+              { once: true },
+            );
             resolveTask = resolve;
           }),
       ],
     });
     invokeCallback(savedCb);
     assert.equal(taskCalls, 1, 'duplicate idle callback invocation must not re-run tasks');
-    hSync.cancel();
+    externalSync.abort(new Error('pagehide'));
+    assert.equal(hSync.cancelled, true, 'external AbortSignal must still cancel after duplicate callback');
+    assert.equal(hSync.controller.signal.aborted, true);
+    assert.equal(syncTaskSignalAborted, true, 'task signal must abort after duplicate callback');
     assert.equal(cancelCalls, 0, 'already-started sync callback must not be cancelled by stale id');
     resolveTask();
     await Promise.resolve();
+
+    // 2b. Direct handle.controller.abort() settles as cancelled rather than completed
+    let directAbortStatus: IdleWarmupStatus | null = null;
+    let directAbortCb: (() => void) | null = null;
+    let directAbortHandle: ReturnType<typeof scheduleIdleWarmup> | null = null;
+    directAbortHandle = scheduleIdleWarmup({
+      navigator: null,
+      document: { hidden: false },
+      requestIdleCallback: (cb) => {
+        directAbortCb = cb;
+        return 78;
+      },
+      tasks: [
+        (signal) =>
+          new Promise<void>((resolve) => {
+            signal.addEventListener('abort', () => resolve(), { once: true });
+            directAbortHandle?.controller.abort(new Error('direct-abort'));
+          }),
+      ],
+      onSettled: (s) => {
+        directAbortStatus = s;
+      },
+    });
+    invokeCallback(directAbortCb);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(directAbortHandle.cancelled, true);
+    assert.equal(directAbortHandle.completed, false);
+    assert.equal(directAbortStatus, 'cancelled');
 
     // 3. Task calling handle.cancel() synchronously stops subsequent tasks and suppresses completed settlement
     let secondTaskRan = false;

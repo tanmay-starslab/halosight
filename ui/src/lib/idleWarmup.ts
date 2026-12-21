@@ -300,8 +300,15 @@ export function scheduleIdleWarmup(opts: ScheduleIdleWarmupOptions = {}): IdleWa
   const runWarmup = (): void => {
     idleId = null;
     timerId = null;
-    if (started || cancelled || completed || skipped || controller.signal.aborted) {
+    if (started) return;
+    if (cancelled || completed || skipped) {
       detachExternalSignal();
+      return;
+    }
+    if (controller.signal.aborted) {
+      cancelled = true;
+      detachExternalSignal();
+      notifySettled('cancelled');
       return;
     }
     started = true;
@@ -325,10 +332,14 @@ export function scheduleIdleWarmup(opts: ScheduleIdleWarmupOptions = {}): IdleWa
 
     void Promise.allSettled(runs).then(() => {
       detachExternalSignal();
-      if (!cancelled && !settled) {
-        completed = true;
-        notifySettled('completed');
+      if (settled) return;
+      if (cancelled || controller.signal.aborted) {
+        cancelled = true;
+        notifySettled('cancelled');
+        return;
       }
+      completed = true;
+      notifySettled('completed');
     });
   };
 
