@@ -17,10 +17,14 @@ const ROWS = [
 /** Unobtrusive first-run card over the 3D View. Goes away on any action, on Dismiss, or when the user opens an object. */
 export class WelcomeCard {
   readonly el: HTMLElement;
-  private readonly offStore: () => void;
-  private readonly startId = store.get().activeObject.id;
+  private offStore: (() => void) | null = null;
+  private readonly startId: string;
+  private destroyed = false;
+  private readonly onClick: (e: Event) => void;
+  private readonly onKeyDown: (e: KeyboardEvent) => void;
 
   constructor(private readonly actions: WelcomeActions) {
+    this.startId = store.get().activeObject?.id ?? '';
     this.el = document.createElement('section');
     this.el.className = 'welcome-card';
     this.el.setAttribute('aria-label', 'Getting started');
@@ -32,31 +36,47 @@ export class WelcomeCard {
       <div class="welcome-actions">${ROWS.map(
         ([id, label]) => `<button type="button" class="welcome-action" data-action="${id}">${label}</button>`,
       ).join('')}</div>`;
-    this.el.addEventListener('click', (e) => {
-      const id = (e.target as HTMLElement).closest<HTMLElement>('[data-action]')?.dataset.action;
-      if (!id) return;
+    this.onClick = (e: Event) => {
+      if (this.destroyed) return;
+      const target = e.target as { closest?: (selector: string) => Element | null } | null;
+      if (!target || typeof target.closest !== 'function') return;
+      const actionEl = target.closest('[data-action]') as HTMLElement | null;
+      const id = actionEl?.dataset?.action;
+      if (id !== 'dismiss' && id !== 'open-galaxy' && id !== 'load-file' && id !== 'try-example') return;
       this.dismiss();
-      if (id === 'open-galaxy') this.actions.onOpenGalaxy();
-      else if (id === 'load-file') this.actions.onLoadFile();
-      else if (id === 'try-example') this.actions.onTryExample();
-    });
-    this.el.addEventListener('keydown', (e) => {
-      if (e.key !== 'Escape') return;
+      if (id === 'open-galaxy') this.actions?.onOpenGalaxy?.();
+      else if (id === 'load-file') this.actions?.onLoadFile?.();
+      else if (id === 'try-example') this.actions?.onTryExample?.();
+    };
+    this.onKeyDown = (e: KeyboardEvent) => {
+      if (this.destroyed || e.key !== 'Escape' || e.defaultPrevented || e.isComposing) return;
+      e.preventDefault();
       e.stopPropagation();
       this.dismiss();
-    });
+    };
+    this.el.addEventListener('click', this.onClick);
+    this.el.addEventListener('keydown', this.onKeyDown);
     this.offStore = store.subscribe(() => {
-      if (store.get().activeObject.id !== this.startId) this.dismiss();
+      if (this.destroyed) return;
+      const currentId = store.get().activeObject?.id ?? '';
+      if (currentId !== this.startId) this.dismiss();
     });
   }
 
   dismiss(): void {
+    if (this.destroyed) return;
     dismissWelcome();
     this.destroy();
   }
 
   destroy(): void {
-    this.offStore();
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.el.removeEventListener('click', this.onClick);
+    this.el.removeEventListener('keydown', this.onKeyDown);
+    const unsub = this.offStore;
+    this.offStore = null;
+    unsub?.();
     this.el.remove();
   }
 }

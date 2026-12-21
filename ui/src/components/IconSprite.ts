@@ -51,6 +51,75 @@ export type IconName =
 
 const SPRITE_ID = 'cgs-icon-sprite';
 
+const VALID_ICON_NAMES: ReadonlySet<IconName> = new Set<IconName>([
+  'sidebar',
+  'chevron-left',
+  'search',
+  'sun',
+  'moon',
+  'sound-on',
+  'sound-off',
+  'refresh',
+  'ask',
+  'github',
+  'help',
+  'close',
+  'star',
+  'star-filled',
+  'hex',
+  'pin',
+  'download',
+  'sliders',
+  'folder',
+  'folder-layers',
+  'file',
+  'cvd',
+  'alert',
+  'shield-check',
+  'compare',
+  'explainer',
+  'scatter',
+  'history-tree',
+  'ifu-cube',
+  'morph-web',
+  'shockwave',
+  'timeseries',
+  'radio-dish',
+  'mhd-field',
+  'jwst-prism',
+  'server-cluster',
+  'fullscreen',
+  'exit-fullscreen',
+  'settings',
+  'eye',
+  'eye-off',
+  'terminal',
+]);
+
+const DEFAULT_ICON_SIZE = 14;
+const MIN_ICON_SIZE = 1;
+const MAX_ICON_SIZE = 512;
+
+function normalizeIconSize(size: unknown): number {
+  if (typeof size !== 'number' || !Number.isFinite(size) || size <= 0) {
+    return DEFAULT_ICON_SIZE;
+  }
+  return Math.max(MIN_ICON_SIZE, Math.min(MAX_ICON_SIZE, size));
+}
+
+function sanitizeIconClasses(extraClass: unknown): string {
+  if (typeof extraClass !== 'string' || !extraClass.trim()) return 'cgs-icon';
+  const safeTokens = extraClass
+    .trim()
+    .split(/\s+/)
+    .filter((tok) => tok.length > 0 && /^[A-Za-z0-9_.:-]+$/.test(tok));
+  return safeTokens.length > 0 ? `cgs-icon ${safeTokens.join(' ')}` : 'cgs-icon';
+}
+
+function isValidIconName(name: unknown): name is IconName {
+  return typeof name === 'string' && VALID_ICON_NAMES.has(name as IconName);
+}
+
 const SPRITE_MARKUP = `
 <svg id="${SPRITE_ID}" xmlns="http://www.w3.org/2000/svg" aria-hidden="true" focusable="false" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none">
   <defs>
@@ -252,19 +321,22 @@ const SPRITE_MARKUP = `
 
 /** Mount the single-copy SVG <symbol> sprite into document.body (idempotent). */
 export function mountIconSprite(): void {
-  if (typeof document === 'undefined') return;
-  if (document.getElementById(SPRITE_ID)) return;
+  if (typeof document === 'undefined' || !document.body) return;
+  if (typeof document.getElementById === 'function' && document.getElementById(SPRITE_ID)) return;
+  if (typeof document.createElement !== 'function' || typeof document.body.insertBefore !== 'function') return;
   const host = document.createElement('div');
   host.innerHTML = SPRITE_MARKUP.trim();
   const svg = host.firstElementChild;
-  if (svg && document.body) {
-    document.body.insertBefore(svg, document.body.firstChild);
+  if (svg) {
+    document.body.insertBefore(svg, document.body.firstChild ?? null);
   }
 }
 
 /** Render a crisp 16x16 sprite reference `<svg><use href="#cgs-..."/></svg>`. */
 export function iconSvg(name: IconName, size = 14, extraClass = ''): string {
+  if (!isValidIconName(name)) return '';
   mountIconSprite();
-  const cls = extraClass ? `cgs-icon ${extraClass}` : 'cgs-icon';
-  return `<svg class="${cls}" width="${size}" height="${size}" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#cgs-${name}"></use></svg>`;
+  const safeSize = normalizeIconSize(size);
+  const cls = sanitizeIconClasses(extraClass);
+  return `<svg class="${cls}" width="${safeSize}" height="${safeSize}" viewBox="0 0 16 16" aria-hidden="true" focusable="false"><use href="#cgs-${name}"></use></svg>`;
 }

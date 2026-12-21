@@ -57,22 +57,32 @@ function formatLegendBound(value: number, isLog: boolean, signed?: boolean): str
   return text.startsWith('-') ? `−${text.slice(1)}` : text;
 }
 
+function clampPct(value: unknown): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
 /** Pick the live iframe legend when it matches `layer`, else the iframe's per-layer legend for `layer`. */
 export function resolveLayerLegend(
   layer: ExplorerLayerId,
   view: Pick<View3dView, 'mode' | 'legend' | 'explorerLegends'> | null | undefined,
 ): ExplorerLayerLegend | null {
-  if (!view) return null;
+  if (!view || typeof layer !== 'string' || !Object.hasOwn(EXPLORER_LAYER_FIELDS, layer)) return null;
   const candidates = EXPLORER_LAYER_FIELDS[layer];
   const live = view.legend ?? null;
   if (
     live &&
+    typeof live.species === 'string' &&
     candidates.includes(live.species) &&
     (!live.mode || !view.mode || live.mode === view.mode)
   ) {
     return live;
   }
-  return view.explorerLegends?.[layer] ?? null;
+  const perLayer = view.explorerLegends;
+  if (perLayer && typeof perLayer === 'object' && Object.hasOwn(perLayer, layer)) {
+    return perLayer[layer] ?? null;
+  }
+  return null;
 }
 
 /** Format the active Explorer layer's colorbar gradient, range, and units strictly from the 3D iframe state. */
@@ -80,37 +90,53 @@ export function buildLayerLegendReadout(
   layer: ExplorerLayerId,
   view: Pick<View3dView, 'mode' | 'legend' | 'explorerLegends'> | null | undefined,
 ): LayerLegendReadout {
+  const empty: LayerLegendReadout = {
+    hasData: false,
+    gradient: '',
+    lowLabel: '—',
+    highLabel: '—',
+    unitLabel: '',
+    tooltip: 'Waiting for 3D viewer colour scale',
+  };
   const legend = resolveLayerLegend(layer, view);
   if (
     !legend ||
-    !legend.cmap ||
+    typeof legend.cmap !== 'string' ||
+    !legend.cmap.trim() ||
     !Number.isFinite(legend.lo) ||
     !Number.isFinite(legend.hi)
   ) {
-    return {
-      hasData: false,
-      gradient: '',
-      lowLabel: '—',
-      highLabel: '—',
-      unitLabel: '',
-      tooltip: 'Waiting for 3D viewer colour scale',
-    };
+    return empty;
   }
-  const prettyUnits = formatPrettyUnits(legend.units);
+  const cmap = legend.cmap.trim();
+  let gradient = '';
+  try {
+    gradient = cssGradient(cmap);
+  } catch {
+    return empty;
+  }
+  const prettyUnits = formatPrettyUnits(typeof legend.units === 'string' ? legend.units : '');
   const unitLabel = legend.isLog
     ? (prettyUnits ? `log₁₀ ${prettyUnits}` : 'log₁₀')
     : prettyUnits;
   const lowLabel = formatLegendBound(legend.lo, legend.isLog, legend.signed);
   const highLabel = formatLegendBound(legend.hi, legend.isLog, legend.signed);
-  const words = legend.words && legend.words.length === 2 ? ` (${legend.words[0]} to ${legend.words[1]})` : '';
+  const words =
+    Array.isArray(legend.words) &&
+    legend.words.length === 2 &&
+    typeof legend.words[0] === 'string' &&
+    typeof legend.words[1] === 'string'
+      ? ` (${legend.words[0]} to ${legend.words[1]})`
+      : '';
   const unitPart = unitLabel ? ` ${unitLabel}` : '';
+  const species = typeof legend.species === 'string' ? legend.species : layer;
   return {
     hasData: true,
-    gradient: cssGradient(legend.cmap),
+    gradient,
     lowLabel,
     highLabel,
     unitLabel,
-    tooltip: `${legend.species}: ${lowLabel} to ${highLabel}${unitPart}${words}; ${legend.cmap}`,
+    tooltip: `${species}: ${lowLabel} to ${highLabel}${unitPart}${words}; ${cmap}`,
   };
 }
 
@@ -126,7 +152,19 @@ export interface ActivityChipReadout {
 export function buildActivityChipReadout(
   snap: Pick<ActivitySnapshot, 'isOpen' | 'totalActiveCount' | 'archiveDownloads' | 'agentTasks'>,
 ): ActivityChipReadout {
-  const activeCount = snap.totalActiveCount;
+  if (!snap || typeof snap !== 'object') {
+    return {
+      visible: false,
+      busy: false,
+      label: '',
+      progressPct: null,
+      tooltip: 'Background activity',
+    };
+  }
+  const activeCount =
+    typeof snap.totalActiveCount === 'number' && Number.isFinite(snap.totalActiveCount) && snap.totalActiveCount > 0
+      ? Math.floor(snap.totalActiveCount)
+      : 0;
   if (activeCount <= 0 && !snap.isOpen) {
     return {
       visible: false,
@@ -146,11 +184,13 @@ export function buildActivityChipReadout(
     };
   }
 
-  const activeArchive = snap.archiveDownloads.find(
-    (j) => j.status === 'downloading' || j.status === 'pending',
+  const archives = Array.isArray(snap.archiveDownloads) ? snap.archiveDownloads : [];
+  const tasks = Array.isArray(snap.agentTasks) ? snap.agentTasks : [];
+  const activeArchive = archives.find(
+    (j) => j && (j.status === 'downloading' || j.status === 'pending'),
   );
-  const activeTask = snap.agentTasks.find(
-    (t) => t.status === 'running' || t.status === 'queued' || t.status === 'pending',
+  const activeTask = tasks.find(
+    (t) => t && (t.status === 'running' || t.status === 'queued' || t.status === 'pending'),
   );
 
   let label = `${activeCount} active job${activeCount === 1 ? '' : 's'}`;
@@ -158,23 +198,28 @@ export function buildActivityChipReadout(
   let detail = '';
 
   if (activeCount === 1 && activeTask) {
-    progressPct = Number.isFinite(activeTask.progress)
-      ? Math.max(0, Math.min(100, Math.round(activeTask.progress)))
-      : null;
-    const shortTitle =
-      activeTask.title.length > 22 ? `${activeTask.title.slice(0, 21)}…` : activeTask.title;
+    progressPct = clampPct(activeTask.progress);
+    const title =
+      typeof activeTask.title === 'string' && activeTask.title.trim().length > 0
+        ? activeTask.title.trim()
+        : 'Task';
+    const shortTitle = title.length > 22 ? `${title.slice(0, 21)}…` : title;
     label = progressPct !== null ? `${shortTitle} (${progressPct}%)` : shortTitle;
-    detail = activeTask.summary ? `${activeTask.title}: ${activeTask.summary}` : activeTask.title;
+    const summary = typeof activeTask.summary === 'string' ? activeTask.summary.trim() : '';
+    detail = summary ? `${title}: ${summary}` : title;
   } else if (activeCount === 1 && activeArchive) {
-    progressPct = activeArchive.progressPct;
-    const base = activeArchive.sim || 'Archive';
+    progressPct = clampPct(activeArchive.progressPct);
+    const base =
+      typeof activeArchive.sim === 'string' && activeArchive.sim.trim().length > 0
+        ? activeArchive.sim.trim()
+        : 'Archive';
     label = progressPct !== null ? `${base} (${progressPct}%)` : `${base} download`;
-    detail = activeArchive.filename;
-  } else if (activeTask && Number.isFinite(activeTask.progress)) {
-    progressPct = Math.max(0, Math.min(100, Math.round(activeTask.progress)));
+    detail = typeof activeArchive.filename === 'string' ? activeArchive.filename : '';
+  } else if (activeTask && clampPct(activeTask.progress) !== null) {
+    progressPct = clampPct(activeTask.progress);
     detail = `${activeCount} background jobs running`;
-  } else if (activeArchive && activeArchive.progressPct !== null) {
-    progressPct = activeArchive.progressPct;
+  } else if (activeArchive && clampPct(activeArchive.progressPct) !== null) {
+    progressPct = clampPct(activeArchive.progressPct);
     detail = `${activeCount} background jobs running`;
   }
 
@@ -193,11 +238,14 @@ export function nextPickerOptionIndex(
   count: number,
   key: 'ArrowDown' | 'ArrowUp' | 'Home' | 'End',
 ): number {
-  if (count <= 0) return -1;
+  if (!Number.isFinite(count) || count <= 0) return -1;
+  const total = Math.floor(count);
+  if (total <= 0) return -1;
   if (key === 'Home') return 0;
-  if (key === 'End') return count - 1;
-  if (key === 'ArrowDown') return currentIdx < 0 ? 0 : (currentIdx + 1) % count;
-  return currentIdx <= 0 ? count - 1 : currentIdx - 1;
+  if (key === 'End') return total - 1;
+  const idx = Number.isFinite(currentIdx) ? Math.trunc(currentIdx) : -1;
+  if (key === 'ArrowDown') return idx < 0 || idx >= total ? 0 : (idx + 1) % total;
+  return idx <= 0 || idx >= total ? total - 1 : idx - 1;
 }
 
 /** The layer that shows `field` (the first match; starlight shares nH with density), or null. */
@@ -218,6 +266,9 @@ export function explorerEntryLayer(
   activeField: FieldId,
   fieldAtSelect: FieldId | null,
 ): ExplorerLayerId {
+  if (typeof current !== 'string' || !Object.hasOwn(EXPLORER_LAYER_STORE_FIELD, current)) {
+    return explorerLayerForField(activeField) ?? 'density';
+  }
   if (EXPLORER_LAYER_STORE_FIELD[current] === activeField || activeField === fieldAtSelect) return current;
   return explorerLayerForField(activeField) ?? current;
 }
@@ -279,9 +330,11 @@ export interface BeamReadout {
 }
 
 /** Two significant figures, so cold ISM cells (tens of K) do not round to 0 K. */
-function formatKelvin(logT: number): string {
+function formatKelvin(logT: number): string | null {
+  if (!Number.isFinite(logT)) return null;
   const sig2 = (x: number): string => Number(x.toPrecision(2)).toLocaleString('en-US');
   const t = 10 ** logT;
+  if (!Number.isFinite(t) || t <= 0) return null;
   return t >= 1e6 ? `${sig2(t / 1e6)} million K` : `${sig2(t)} K`;
 }
 
@@ -290,31 +343,51 @@ function formatKelvin(logT: number): string {
  * returned; there is no detection threshold, so nothing is called detected, and an empty cast lists nothing.
  */
 export function buildBeamReadout(detail: SpectraCastDetail, maxChips = 5): BeamReadout {
+  if (!detail || typeof detail !== 'object') {
+    return { chips: [], sourceLabel: '', temperature: null };
+  }
+  const spectra = Array.isArray(detail.spectra) ? detail.spectra : [];
   const best = new Map<string, IonSpectrum>();
-  for (const sp of detail.spectra) {
-    if (!Number.isFinite(sp.logNTotal)) continue;
-    const name = ELEMENT_PLAIN_NAME[sp.ionId.split('_')[0]];
-    if (!name) continue;
+  for (const sp of spectra) {
+    if (!sp || !Number.isFinite(sp.logNTotal) || typeof sp.ionId !== 'string') continue;
+    const prefix = sp.ionId.split('_')[0];
+    if (!prefix || !Object.hasOwn(ELEMENT_PLAIN_NAME, prefix)) continue;
+    const name = ELEMENT_PLAIN_NAME[prefix];
     const prev = best.get(name);
     if (!prev || sp.logNTotal > prev.logNTotal) best.set(name, sp);
   }
-  const chips = [...best.entries()]
+  const limit = Number.isFinite(maxChips) ? Math.max(0, Math.floor(maxChips)) : 5;
+  const chips = Array.from(best.entries())
     .sort((a, b) => b[1].logNTotal - a[1].logNTotal)
-    .slice(0, maxChips)
-    .map(([name, sp]) => ({ name, tooltip: `${sp.label}: log N = ${sp.logNTotal.toFixed(2)}` }));
+    .slice(0, limit)
+    .map(([name, sp]) => ({
+      name,
+      tooltip: `${typeof sp.label === 'string' && sp.label.trim() ? sp.label : sp.ionId}: log N = ${sp.logNTotal.toFixed(2)}`,
+    }));
 
   let temperature: string | null = null;
   // raycast.rs writes log_t = 0 for non-finite T and clamps T below 1 K to it: not a measured temperature.
-  const logTs = (detail.losProfile ?? []).map((s) => s.log_t).filter((v) => Number.isFinite(v) && v > 0);
-  if (logTs.length > 0) {
-    const lo = Math.min(...logTs);
-    const hi = Math.max(...logTs);
-    temperature = lo === hi ? formatKelvin(lo) : `${formatKelvin(lo)} to ${formatKelvin(hi)}`;
+  let lo = Infinity;
+  let hi = -Infinity;
+  const profile = Array.isArray(detail.losProfile) ? detail.losProfile : [];
+  for (const s of profile) {
+    if (!s || typeof s.log_t !== 'number' || !Number.isFinite(s.log_t) || s.log_t <= 0) continue;
+    const t = 10 ** s.log_t;
+    if (!Number.isFinite(t) || t <= 0) continue;
+    if (s.log_t < lo) lo = s.log_t;
+    if (s.log_t > hi) hi = s.log_t;
+  }
+  if (Number.isFinite(lo) && Number.isFinite(hi)) {
+    const loStr = formatKelvin(lo);
+    const hiStr = formatKelvin(hi);
+    if (loStr && hiStr) {
+      temperature = lo === hi ? loStr : `${loStr} to ${hiStr}`;
+    }
   }
   const sourceLabel =
     detail.source === 'rust-local' && detail.procedural
       ? 'Procedural model, not simulation data'
-      : detail.source
+      : typeof detail.source === 'string' && Object.hasOwn(SPECTRA_SOURCE_LABEL, detail.source)
         ? SPECTRA_SOURCE_LABEL[detail.source]
         : '';
   return {
@@ -335,16 +408,28 @@ export function wireExplorerEntry(deps: {
   mount: () => Promise<unknown>;
   fallback: () => void;
 }): void {
+  if (!deps || typeof deps.subscribe !== 'function') return;
   deps.subscribe((state, changed) => {
+    if (!state || !changed || typeof changed.has !== 'function') return;
     if (!changed.has('uiMode') || state.uiMode !== 'explorer') return;
     deps.onEnter();
-    deps.mount().catch(() => deps.fallback());
+    try {
+      Promise.resolve(deps.mount()).catch(() => deps.fallback());
+    } catch {
+      deps.fallback();
+    }
   });
 }
 
 /** SpectraPane calls this when a cast settles (success or failure); aborted casts dispatch nothing. */
 export function dispatchSpectraCast(detail: SpectraCastDetail): void {
-  if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent<SpectraCastDetail>(SPECTRA_CAST_EVENT, { detail }));
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.dispatchEvent === 'function' &&
+    typeof CustomEvent === 'function'
+  ) {
+    window.dispatchEvent(new CustomEvent<SpectraCastDetail>(SPECTRA_CAST_EVENT, { detail }));
+  }
 }
 
 /** What the beam card may show: only a settled cast of the active object counts. */
@@ -353,6 +438,7 @@ export function beamCardState(
   cast: SpectraCastDetail | null,
   activeObjectId: string,
 ): 'pending' | 'error' | 'ready' {
-  if (pending || !cast || cast.objectId !== activeObjectId) return 'pending';
-  return cast.error && cast.spectra.length === 0 ? 'error' : 'ready';
+  if (pending || !cast || !activeObjectId || cast.objectId !== activeObjectId) return 'pending';
+  const hasSpectra = Array.isArray(cast.spectra) && cast.spectra.length > 0;
+  return cast.error && !hasSpectra ? 'error' : 'ready';
 }
