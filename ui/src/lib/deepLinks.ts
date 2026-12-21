@@ -300,6 +300,46 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   'upstream-rt-workbench': 'upstream-rt',
 };
 
+const FORBIDDEN_DEEP_LINK_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+
+const MAX_DEEP_LINK_SEARCH_LEN = 16 * 1024;
+const MAX_DEEP_LINK_DATASET_LEN = 256;
+const MAX_DEEP_LINK_PRESET_LEN = 128;
+const MAX_DEEP_LINK_CAM_LEN = 512;
+const MAX_DEEP_LINK_PIVOT_LEN = 256;
+
+const LAB_ALIAS_LOOKUP: ReadonlyMap<string, string> = new Map(Object.entries(LAB_ALIAS_MAP));
+
+function isSafeDatasetToken(raw: string): boolean {
+  return (
+    raw.length > 0 &&
+    raw.length <= MAX_DEEP_LINK_DATASET_LEN &&
+    !FORBIDDEN_DEEP_LINK_KEYS.has(raw.toLowerCase()) &&
+    /^[A-Za-z0-9._:/-]+$/.test(raw)
+  );
+}
+
+function isSafePresetToken(raw: string): boolean {
+  return (
+    raw.length > 0 &&
+    raw.length <= MAX_DEEP_LINK_PRESET_LEN &&
+    !FORBIDDEN_DEEP_LINK_KEYS.has(raw.toLowerCase()) &&
+    /^[A-Za-z0-9._-]+$/.test(raw)
+  );
+}
+
+function parseStrictQueryNumber(raw: string | null): number | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 64 || /^0[xXbBoO]/.test(trimmed)) return null;
+  const num = Number(trimmed);
+  return Number.isFinite(num) ? num : null;
+}
+
 export interface ParsedDeepLinkParams {
   mode?: UiMode;
   theme?: ThemeMode;
@@ -317,24 +357,28 @@ export interface ParsedDeepLinkParams {
 }
 
 export function normalizeDeepLinkCam(rawCam: string | null | undefined): string | null {
-  const parts = String(rawCam ?? '').split(',').map((x) => x.trim());
+  if (typeof rawCam !== 'string' || rawCam.length > MAX_DEEP_LINK_CAM_LEN) return null;
+  const parts = rawCam.split(',').map((x) => x.trim());
   if (parts.length !== 6 || parts.some((x) => x === '')) return null;
   const nums = parts.map(Number);
   if (!nums.every(Number.isFinite)) return null;
   const uLen = Math.hypot(nums[3], nums[4], nums[5]);
-  if (uLen < 1e-6) return null;
+  if (!Number.isFinite(uLen) || uLen < 1e-6) return null;
   const r2 = (x: number) => {
     const v = Math.round(x * 100) / 100;
     return Object.is(v, -0) ? 0 : v;
   };
-  return [
+  const normalized = [
     ...nums.slice(0, 3).map(r2),
     ...nums.slice(3, 6).map((x) => r2(x / uLen)),
-  ].join(',');
+  ];
+  if (!normalized.every(Number.isFinite)) return null;
+  return normalized.join(',');
 }
 
 export function normalizeDeepLinkPivot(rawPv: string | null | undefined): string | null {
-  const parts = String(rawPv ?? '').split(',').map((x) => x.trim());
+  if (typeof rawPv !== 'string' || rawPv.length > MAX_DEEP_LINK_PIVOT_LEN) return null;
+  const parts = rawPv.split(',').map((x) => x.trim());
   if (parts.length !== 3 || parts.some((x) => x === '')) return null;
   const nums = parts.map(Number);
   if (!nums.every(Number.isFinite)) return null;
@@ -342,21 +386,25 @@ export function normalizeDeepLinkPivot(rawPv: string | null | undefined): string
     const v = Math.round(x * 10) / 10;
     return Object.is(v, -0) ? 0 : v;
   };
-  return nums.map(r1).join(',');
+  const normalized = nums.map(r1);
+  if (!normalized.every(Number.isFinite)) return null;
+  return normalized.join(',');
 }
 
 /** Normalize a lab deep-link identifier (or alias) to its canonical slug, or null if unsupported. */
 export function normalizeDeepLinkLabId(rawLab: string | null | undefined): string | null {
-  const key = (rawLab ?? '').trim().toLowerCase();
-  if (!key) return null;
-  return LAB_ALIAS_MAP[key] ?? null;
+  if (typeof rawLab !== 'string') return null;
+  const key = rawLab.trim().toLowerCase();
+  if (!key || FORBIDDEN_DEEP_LINK_KEYS.has(key)) return null;
+  return LAB_ALIAS_LOOKUP.get(key) ?? null;
 }
 
 /** Validate a `?layer=` / `?field=` parameter against Explorer layers and Research physical fields. */
 export function normalizeDeepLinkLayer(
   rawLayer: string | null | undefined,
 ): DeepLinkExplorerLayerId | FieldId | null {
-  const clean = (rawLayer ?? '').trim();
+  if (typeof rawLayer !== 'string') return null;
+  const clean = rawLayer.trim();
   if (!clean) return null;
   const lower = clean.toLowerCase();
   if (VALID_DEEP_LINK_EXPLORER_LAYERS.has(lower as DeepLinkExplorerLayerId)) {
@@ -370,10 +418,16 @@ export function normalizeDeepLinkLayer(
  * Unknown or malformed enum values are omitted cleanly rather than throwing.
  */
 export function parseDeepLinkParams(search: string): ParsedDeepLinkParams {
-  const cleaned = search.trim().replace(/^\?/, '');
-  if (!cleaned) return {};
+  if (typeof search !== 'string') return {};
+  const cleaned = search.trim().replace(/^\?+/, '').split('#', 1)[0];
+  if (!cleaned || cleaned.length > MAX_DEEP_LINK_SEARCH_LEN) return {};
 
-  const params = new URLSearchParams(cleaned);
+  let params: URLSearchParams;
+  try {
+    params = new URLSearchParams(cleaned);
+  } catch {
+    return {};
+  }
   const out: ParsedDeepLinkParams = {};
 
   const rawMode = (params.get('mode') ?? params.get('uiMode') ?? '').trim().toLowerCase();
@@ -393,7 +447,7 @@ export function parseDeepLinkParams(search: string): ParsedDeepLinkParams {
     params.get('objectId') ??
     ''
   ).trim();
-  if (rawDataset && /^[A-Za-z0-9._:/-]+$/.test(rawDataset)) {
+  if (isSafeDatasetToken(rawDataset)) {
     out.dataset = rawDataset;
   }
 
@@ -411,7 +465,7 @@ export function parseDeepLinkParams(search: string): ParsedDeepLinkParams {
   if (lab) {
     out.lab = lab;
     const rawPreset = (params.get('preset') ?? '').trim();
-    if (rawPreset && /^[A-Za-z0-9._-]+$/.test(rawPreset)) {
+    if (isSafePresetToken(rawPreset)) {
       out.preset = rawPreset;
     }
   }
@@ -430,25 +484,19 @@ export function parseDeepLinkParams(search: string): ParsedDeepLinkParams {
   } else if (rawProj === 'persp' || rawProj === 'perspective') {
     out.proj = 'persp';
   }
-  const rawFov = params.get('fov');
-  if (rawFov !== null && rawFov.trim() !== '') {
-    const fov = Number(rawFov);
-    if (Number.isFinite(fov) && fov >= 15 && fov <= 90) {
-      out.fov = Math.round(fov);
-    }
+  const fov = parseStrictQueryNumber(params.get('fov'));
+  if (fov !== null && fov >= 15 && fov <= 90) {
+    out.fov = Math.round(fov);
   }
-  const rawOz = params.get('oz');
-  if (rawOz !== null && rawOz.trim() !== '') {
-    const oz = Number(rawOz);
-    if (Number.isFinite(oz) && oz >= 0.05 && oz <= 200) {
-      out.oz = Number(oz.toFixed(4));
-    }
+  const oz = parseStrictQueryNumber(params.get('oz'));
+  if (oz !== null && oz >= 0.05 && oz <= 200) {
+    out.oz = Number(oz.toFixed(4));
   }
-  const rawOt = params.get('ot');
-  if (rawOt !== null && rawOt.trim() !== '') {
-    const ot = Number(rawOt);
-    if (Number.isFinite(ot) && ot > 0 && ot <= 1e7) {
-      out.ot = Number(ot.toFixed(4));
+  const ot = parseStrictQueryNumber(params.get('ot'));
+  if (ot !== null && ot > 0 && ot <= 1e7) {
+    const roundedOt = Number(ot.toFixed(4));
+    if (roundedOt > 0) {
+      out.ot = roundedOt;
     }
   }
 
@@ -459,28 +507,35 @@ export function parseDeepLinkParams(search: string): ParsedDeepLinkParams {
  * Format validated deep-link parameters into a canonical `?mode=...` query string.
  */
 export function formatDeepLinkQuery(input: ParsedDeepLinkParams): string {
+  if (!input || typeof input !== 'object') return '';
   const sp = new URLSearchParams();
-  if (input.mode && VALID_DEEP_LINK_MODES.has(input.mode)) {
+  if (typeof input.mode === 'string' && VALID_DEEP_LINK_MODES.has(input.mode)) {
     sp.set('mode', input.mode);
   }
-  if (input.theme && VALID_DEEP_LINK_THEMES.has(input.theme)) {
+  if (typeof input.theme === 'string' && VALID_DEEP_LINK_THEMES.has(input.theme)) {
     sp.set('theme', input.theme);
   }
   const layer = normalizeDeepLinkLayer(input.layer);
   if (layer) {
     sp.set('layer', layer);
   }
-  if (input.palette && VALID_DEEP_LINK_PALETTES.has(input.palette)) {
+  if (typeof input.palette === 'string' && VALID_DEEP_LINK_PALETTES.has(input.palette)) {
     sp.set('palette', input.palette);
   }
-  if (input.dataset && /^[A-Za-z0-9._:/-]+$/.test(input.dataset.trim())) {
-    sp.set('dataset', input.dataset.trim());
+  if (typeof input.dataset === 'string') {
+    const cleanDataset = input.dataset.trim();
+    if (isSafeDatasetToken(cleanDataset)) {
+      sp.set('dataset', cleanDataset);
+    }
   }
   const lab = normalizeDeepLinkLabId(input.lab);
   if (lab) {
     sp.set('lab', lab);
-    if (input.preset && /^[A-Za-z0-9._-]+$/.test(input.preset.trim())) {
-      sp.set('preset', input.preset.trim());
+    if (typeof input.preset === 'string') {
+      const cleanPreset = input.preset.trim();
+      if (isSafePresetToken(cleanPreset)) {
+        sp.set('preset', cleanPreset);
+      }
     }
   }
   const cam = normalizeDeepLinkCam(input.cam);
@@ -501,7 +556,10 @@ export function formatDeepLinkQuery(input: ParsedDeepLinkParams): string {
     sp.set('oz', String(Number(input.oz.toFixed(4))));
   }
   if (typeof input.ot === 'number' && Number.isFinite(input.ot) && input.ot > 0 && input.ot <= 1e7) {
-    sp.set('ot', String(Number(input.ot.toFixed(4))));
+    const roundedOt = Number(input.ot.toFixed(4));
+    if (roundedOt > 0) {
+      sp.set('ot', String(roundedOt));
+    }
   }
   const serialized = sp.toString();
   return serialized ? `?${serialized}` : '';
