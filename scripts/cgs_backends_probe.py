@@ -843,6 +843,14 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
 _VERSION_TOKEN_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+)?(?:[a-zA-Z0-9._-]*)?)\b")
 
 
+def _env_dir_name(raw: str) -> str:
+    stripped = raw.strip()
+    if not stripped:
+        return ""
+    base = os.path.basename(os.path.normpath(stripped))
+    return "" if base in ("", ".", "..") else base
+
+
 def detect_env_info() -> tuple[str, str | None]:
     """Detect active Python environment type (mamba/conda/venv/system) and name."""
     conda_prefix = os.environ.get("CONDA_PREFIX", "").strip()
@@ -854,15 +862,15 @@ def detect_env_info() -> tuple[str, str | None]:
     exe_lower = (sys.executable or "").lower()
 
     if mamba_root or "mamba" in conda_prefix.lower() or "mamba" in prefix_lower or "mamba" in exe_lower:
-        name = conda_env or os.path.basename(os.path.normpath(conda_prefix or prefix)) or "mamba"
+        name = conda_env or _env_dir_name(conda_prefix or prefix) or "mamba"
         return "mamba", name
 
     if conda_prefix or (prefix and os.path.isdir(os.path.join(prefix, "conda-meta"))):
-        name = conda_env or os.path.basename(os.path.normpath(conda_prefix or prefix)) or "conda"
+        name = conda_env or _env_dir_name(conda_prefix or prefix) or "conda"
         return "conda", name
 
     if virtual_env or (getattr(sys, "base_prefix", prefix) != prefix):
-        name = os.path.basename(os.path.normpath(virtual_env or prefix)) or "venv"
+        name = _env_dir_name(virtual_env or prefix) or "venv"
         return "venv", name
 
     return "system", None
@@ -975,6 +983,17 @@ def _validate_binary_identity(spec: BackendSpec, binary_path: str, *, from_env: 
     return True
 
 
+def _is_safe_binary_name(bin_name: str) -> bool:
+    return bool(
+        isinstance(bin_name, str)
+        and bin_name
+        and "\x00" not in bin_name
+        and os.path.sep not in bin_name
+        and (os.altsep is None or os.altsep not in bin_name)
+        and bin_name not in (".", "..")
+    )
+
+
 def _resolve_binary_executable(spec: BackendSpec) -> tuple[str | None, str | None]:
     """Locate a compiled external binary via env-var overrides, env bin dirs (e.g. HEADAS), or PATH."""
     env_candidates = tuple(v for v in ((spec.env_var,) if spec.env_var else ()) + spec.env_vars if v)
@@ -991,20 +1010,13 @@ def _resolve_binary_executable(spec: BackendSpec) -> tuple[str | None, str | Non
             if resolved and _validate_binary_identity(spec, resolved, from_env=True):
                 return resolved, _probe_binary_version(resolved) or "installed"
 
-    bin_names = spec.binary_names or ((spec.id,) if spec.kind == "binary" else ())
+    raw_bin_names = spec.binary_names or ((spec.id,) if spec.kind == "binary" else ())
+    bin_names = tuple(name for name in raw_bin_names if _is_safe_binary_name(name))
     for dir_var in spec.env_bin_dirs:
         root = os.environ.get(dir_var, "").strip()
         if not root or "\x00" in root:
             continue
         for bin_name in bin_names:
-            if (
-                not bin_name
-                or "\x00" in bin_name
-                or os.path.sep in bin_name
-                or (os.altsep is not None and os.altsep in bin_name)
-                or bin_name in (".", "..")
-            ):
-                continue
             candidate = os.path.join(root, "bin", bin_name)
             if _is_executable_file(candidate) and _validate_binary_identity(spec, candidate, from_env=True):
                 return candidate, _probe_binary_version(candidate) or "installed"

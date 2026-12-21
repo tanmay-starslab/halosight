@@ -180,7 +180,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?i)\b(api[_-]?key|access[_-]?token|auth[_-]?token|token|secret|password|passwd)"
-            r"(\s*[=:]\s*)(?:'[^']*'|\"[^\"]*\"|[^\s'\",&;]+)"
+            r"(\s*[=:]\s*)(?:'[^'\r\n]*'?|\"[^\"\r\n]*\"?|[^\s'\",&;]+)"
         ),
         r"\1\2[REDACTED]",
     ),
@@ -708,14 +708,23 @@ def _parse_allowed_roots(allowed_roots: list[Path] | None = None) -> list[Path]:
     raw = os.environ.get("CGS_ALLOWED_ROOTS", "").strip()
     if not raw:
         return []
+    entries = [entry.strip() for entry in raw.split(os.pathsep) if entry.strip()]
+    if not entries:
+        raise ValidationError(
+            "CGS_ALLOWED_ROOTS is set but contains no valid root paths",
+            code="path_not_confined",
+        )
     roots: list[Path] = []
-    for entry in raw.split(os.pathsep):
-        entry = entry.strip()
-        if entry:
-            try:
-                roots.append(Path(entry).resolve())
-            except (OSError, RuntimeError):
-                continue
+    for entry in entries:
+        try:
+            roots.append(Path(entry).resolve())
+        except (OSError, RuntimeError):
+            continue
+    if not roots:
+        raise ValidationError(
+            "CGS_ALLOWED_ROOTS is set but no allowed root paths could be resolved",
+            code="path_not_confined",
+        )
     return roots
 
 
@@ -807,7 +816,7 @@ def _confine_kwarg_value(
                     )
                 return str(resolved)
             return trimmed
-        if trimmed in ("..",) or "../" in trimmed or "..\\" in trimmed or trimmed.endswith("/.."):
+        if ".." in norm_parts:
             raise ValidationError(
                 "Path traversal ('..') is not permitted in kwargs",
                 code="path_not_confined",
@@ -860,10 +869,12 @@ def run_upstream(
     if output_dir is not None:
         if not isinstance(output_dir, str) or "\x00" in output_dir:
             raise ValidationError("Invalid output_dir", code="path_not_confined")
-        try:
-            out_path_obj = Path(output_dir).resolve()
-        except (OSError, RuntimeError) as exc:
-            raise ValidationError(f"Invalid output_dir: {exc}", code="path_not_confined") from exc
+        out_trimmed = output_dir.strip()
+        if out_trimmed:
+            try:
+                out_path_obj = Path(out_trimmed).resolve()
+            except (OSError, RuntimeError) as exc:
+                raise ValidationError(f"Invalid output_dir: {exc}", code="path_not_confined") from exc
     kwargs = _confine_kwarg_value(None, kwargs, allowed_roots, out_path_obj)
     if dataset_path is not None:
         if not isinstance(dataset_path, str):

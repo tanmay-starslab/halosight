@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import importlib.util
 import json
 import os
@@ -135,6 +136,8 @@ def test_hdf5_common_float_parsing_edges() -> None:
     assert common._attr_float(frozenset({2.0}), 9.0) == 9.0
     assert common._attr_float(memoryview(b"1.5"), 9.0) == 1.5
     assert common._attr_float(memoryview(b"xyz"), 9.0) == 9.0
+    assert common._attr_float(memoryview(array.array("d", [1.5])), 9.0) == 1.5
+    assert common._attr_float(memoryview(array.array("d", [])), 9.0) == 9.0
     assert common._attr_float(_FakeArray([]), 1.25) == 1.25
     assert common._attr_float(_FakeArray([b" 2.5 "]), 0.0) == 2.5
     assert common._attr_float(_FakeArray([float("nan")]), 0.7) == 0.7
@@ -201,7 +204,7 @@ def test_hdf5_common_sanitize_json_cycles_depth_and_broken_adapters() -> None:
 
 
 def test_backends_probe_env_info_trailing_slashes_and_empty_executable(
-    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     probe = _load("cgs_backends_probe")
 
@@ -218,11 +221,23 @@ def test_backends_probe_env_info_trailing_slashes_and_empty_executable(
     monkeypatch.setenv("MAMBA_ROOT_PREFIX", "/opt/mamba/")
     assert probe.detect_env_info() == ("mamba", "astro")
 
+    # Empty CONDA_PREFIX/CONDA_DEFAULT_ENV/sys.prefix must fall back to "mamba" rather than "."
+    monkeypatch.setenv("CONDA_PREFIX", "")
+    monkeypatch.setattr(sys, "prefix", "")
+    assert probe.detect_env_info() == ("mamba", "mamba")
+
     monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
     monkeypatch.delenv("CONDA_PREFIX", raising=False)
-    monkeypatch.setenv("VIRTUAL_ENV", "/tmp/my-venv/")
-    monkeypatch.setattr(sys, "prefix", "/tmp/my-venv/")
+    venv_dir = tmp_path / "my-venv"
+    monkeypatch.setenv("VIRTUAL_ENV", f"{venv_dir}/")
+    monkeypatch.setattr(sys, "prefix", f"{venv_dir}/")
     assert probe.detect_env_info() == ("venv", "my-venv")
+
+    # Empty VIRTUAL_ENV/sys.prefix with differing sys.base_prefix falls back to "venv"
+    monkeypatch.setenv("VIRTUAL_ENV", "")
+    monkeypatch.setattr(sys, "prefix", "")
+    monkeypatch.setattr(sys, "base_prefix", "/usr")
+    assert probe.detect_env_info() == ("venv", "venv")
 
     monkeypatch.delenv("VIRTUAL_ENV", raising=False)
     monkeypatch.setattr(sys, "prefix", "/usr")
@@ -297,7 +312,13 @@ def test_backends_probe_resolve_binary_rejects_nul_and_traversal_names(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     probe = _load("cgs_backends_probe")
-    monkeypatch.setattr(probe.shutil, "which", lambda _name: None)
+    which_calls: list[str] = []
+
+    def tracking_which(name: str) -> str | None:
+        which_calls.append(name)
+        return None
+
+    monkeypatch.setattr(probe.shutil, "which", tracking_which)
 
     spec = probe.BackendSpec(
         id="testbin",
@@ -310,7 +331,7 @@ def test_backends_probe_resolve_binary_rejects_nul_and_traversal_names(
         upgrade_cmd="none",
         mamba_cmd="none",
         kind="binary",
-        binary_names=("", "../evil", "bad\x00name", "valid_bin"),
+        binary_names=("", ".", "..", "../evil", "a/b", "bad\x00name", "valid_bin"),
         env_var="TESTBIN_EXE",
         env_bin_dirs=("TESTBIN_HOME",),
     )
@@ -321,6 +342,7 @@ def test_backends_probe_resolve_binary_rejects_nul_and_traversal_names(
         {"TESTBIN_EXE": "bad\x00path", "TESTBIN_HOME": str(tmp_path)},
     )
     assert probe._resolve_binary_executable(spec) == (None, None)
+    assert which_calls == ["valid_bin"]
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -370,7 +392,9 @@ def test_upstream_inspect_redact_secrets_and_error_output(
         "ghp_1234567890abcdefghijklmnopqrstuv "
         "sk-1234567890abcdefghijklmnop "
         "https://alice:hunter2@example.com/api "
-        'api_key="my secret key" token=tok123 password=pw99'
+        'api_key="my secret key" token=tok123 password=pw99 '
+        "secret='unclosed_single_secret\n"
+        'passwd="unclosed_double_secret'
     )
     redacted = cui._redact_secrets(sample)
     for leaked in (
@@ -381,6 +405,8 @@ def test_upstream_inspect_redact_secrets_and_error_output(
         "my secret key",
         "tok123",
         "pw99",
+        "unclosed_single_secret",
+        "unclosed_double_secret",
     ):
         assert leaked not in redacted
     assert "[REDACTED]" in redacted
@@ -481,6 +507,10 @@ def test_upstream_inspect_path_confinement_backslash_tilde_and_symlink_loop(
         cui._confine_kwarg_value("input_file", r"sub\..\..\secret.h5", [allowed.resolve()], out_dir)
     assert exc_in.value.code == "path_not_confined"
 
+    with pytest.raises(cui.ValidationError) as exc_trailing_bs:
+        cui._confine_kwarg_value("note", r"a\..", [allowed.resolve()], out_dir)
+    assert exc_trailing_bs.value.code == "path_not_confined"
+
     # Tuple values are traversed recursively just like lists
     with pytest.raises(cui.ValidationError) as exc_tup:
         cui._confine_kwarg_value("output_file", ("ok.fits", "/etc/passwd"), [allowed.resolve()], out_dir)
@@ -510,9 +540,20 @@ def test_upstream_inspect_path_confinement_backslash_tilde_and_symlink_loop(
         cui._confine_kwarg_value("output_file", "escape.fits", [allowed.resolve()], out_dir)
     assert exc_sym.value.code == "path_not_confined"
 
-    # Symlink loop in CGS_ALLOWED_ROOTS is skipped safely
+    # Symlink loop in CGS_ALLOWED_ROOTS is skipped when another valid root exists
     monkeypatch.setenv("CGS_ALLOWED_ROOTS", f"{loop_a}{os.pathsep}{allowed}")
     assert cui._parse_allowed_roots() == [allowed.resolve()]
+
+    # Sole symlink loop (or separator-only value) in CGS_ALLOWED_ROOTS fails closed
+    monkeypatch.setenv("CGS_ALLOWED_ROOTS", str(loop_a))
+    with pytest.raises(cui.ValidationError) as exc_roots:
+        cui._parse_allowed_roots()
+    assert exc_roots.value.code == "path_not_confined"
+
+    monkeypatch.setenv("CGS_ALLOWED_ROOTS", os.pathsep)
+    with pytest.raises(cui.ValidationError) as exc_sep:
+        cui._parse_allowed_roots()
+    assert exc_sep.value.code == "path_not_confined"
 
 
 def test_upstream_inspect_run_invalid_json_output_dir_and_env_restore(
@@ -525,7 +566,7 @@ def test_upstream_inspect_run_invalid_json_output_dir_and_env_restore(
             cui.run_upstream("yt", "load", bad_json)  # type: ignore[arg-type]
 
     with pytest.raises(cui.ValidationError) as exc_out:
-        cui.run_upstream("yt", "load", "{}", output_dir="/tmp/bad\x00dir")
+        cui.run_upstream("yt", "load", "{}", output_dir=str(tmp_path / "bad\x00dir"))
     assert exc_out.value.code == "path_not_confined"
 
     fake_mod = types.ModuleType("yt")
@@ -555,6 +596,21 @@ def test_upstream_inspect_run_invalid_json_output_dir_and_env_restore(
     assert os.environ.get("CGS_DATASET_PATH") == "prev_ds"
     assert "CGS_OUTPUT_DIR" not in os.environ
     assert Path.cwd() == cwd_before
+
+    # Empty or whitespace-only output_dir must be treated as None (no cwd artifact/mkdir)
+    caller_cwd = tmp_path / "caller_cwd"
+    caller_cwd.mkdir()
+    monkeypatch.chdir(caller_cwd)
+    for empty_out in ("", "   "):
+        seen_env.clear()
+        res_empty = cui.run_upstream(
+            "yt", "run_fn", "{}", dataset_path=str(ds_file), output_dir=empty_out
+        )
+        assert res_empty["ok"] is True
+        assert res_empty.get("result_artifact") is None
+        assert seen_env["out"] is None
+        assert list(caller_cwd.iterdir()) == []
+    monkeypatch.chdir(cwd_before)
 
 
 def test_upstream_inspect_run_large_result_with_broken_repr_truncates_safely(

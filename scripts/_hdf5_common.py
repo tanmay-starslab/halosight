@@ -59,7 +59,10 @@ def _parse_finite_float(val: Any, default: float | None) -> float | None:
             if len(flat) == 0:
                 return default
             val = flat[0]
-        elif hasattr(val, "__len__") and not isinstance(val, (str, bytes, bytearray, memoryview)):
+        elif hasattr(val, "__len__") and not (
+            isinstance(val, (str, bytes, bytearray))
+            or (isinstance(val, memoryview) and val.format in ("B", "b", "c"))
+        ):
             if len(val) == 0:
                 return default
             val = val[0]
