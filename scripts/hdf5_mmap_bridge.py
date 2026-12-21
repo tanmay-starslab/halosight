@@ -137,7 +137,11 @@ except ImportError:
             def _attr_str(val_or_attrs: Any, key: str | None = None, default: str = "") -> str:
                 if key is None:
                     return _decode_scalar_str(val_or_attrs, errors="ignore")
-                if key not in val_or_attrs:
+                if (
+                    val_or_attrs is None
+                    or not hasattr(val_or_attrs, "__contains__")
+                    or key not in val_or_attrs
+                ):
                     return default
                 try:
                     return _decode_scalar_str(val_or_attrs[key], errors="replace").strip()
@@ -166,7 +170,11 @@ except ImportError:
                 default: float | None = None,
             ) -> float | None:
                 if isinstance(key_or_default, str):
-                    if key_or_default not in val_or_attrs:
+                    if (
+                        val_or_attrs is None
+                        or not hasattr(val_or_attrs, "__contains__")
+                        or key_or_default not in val_or_attrs
+                    ):
                         return default
                     return _parse_finite_float(val_or_attrs[key_or_default], default)
                 return _parse_finite_float(val_or_attrs, key_or_default)
@@ -174,6 +182,8 @@ except ImportError:
             def _sanitize_json(obj: Any) -> Any:
                 if obj is None or isinstance(obj, (bool, int, str)):
                     return obj
+                if isinstance(obj, (bytes, bytearray)):
+                    return obj.decode("utf-8", errors="replace")
                 if isinstance(obj, float):
                     return obj if math.isfinite(obj) else None
                 if isinstance(obj, dict):
@@ -405,9 +415,12 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
       0 = ArepoTng, 1 = Gadget4/Generic, 2 = GizmoFire, 3 = Simba,
       4 = Eagle, 5 = AthenaPP, 6 = Ramses, 10 = Enzo, 13 = Swift
     """
-    header = f["Header"].attrs if "Header" in f else {}
+    header_obj = f["Header"] if "Header" in f else None
+    raw_header = getattr(header_obj, "attrs", None) if header_obj is not None else None
+    header = raw_header if (raw_header is not None and hasattr(raw_header, "keys")) else {}
     h_keys = set(header.keys())
-    pt0_keys = set(f["PartType0"].keys()) if "PartType0" in f else set()
+    pt0_obj = f["PartType0"] if "PartType0" in f else None
+    pt0_keys = set(pt0_obj.keys()) if pt0_obj is not None and hasattr(pt0_obj, "keys") else set()
 
     # SWIFT check
     if "Code" in f:
@@ -551,11 +564,12 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
         return "AREPO/TNG", 0
 
     # Grid / AMR codes. Athena++ .athdf files carry these root attributes (outputs/athena_hdf5.cpp).
-    if ATHENA_ROOT_ATTRS <= set(getattr(f, "attrs", {}).keys()):
+    f_attrs = getattr(f, "attrs", None)
+    if f_attrs is not None and hasattr(f_attrs, "keys") and ATHENA_ROOT_ATTRS <= set(f_attrs.keys()):
         return "Athena++", 5
     if "hydro" in f:
         return "RAMSES", 6
-    if any(ENZO_GRID_RE.match(k) for k in f.keys()):
+    if any(ENZO_GRID_RE.match(str(k)) for k in f.keys()):
         return "Enzo", 10
 
     # Gadget-4 check
@@ -722,48 +736,100 @@ def _dataset_cgs_factor(dset, a: float, h: float) -> Optional[float]:
     if dset is None or not hasattr(dset, "attrs"):
         return None
     attrs = dset.attrs
+    if attrs is None or not hasattr(attrs, "__contains__"):
+        return None
+
+    def _first_finite_attr(keys: tuple[str, ...], default: float = 0.0) -> float:
+        for k in keys:
+            if k in attrs:
+                try:
+                    val = _attr_float(attrs[k], None)
+                except Exception:
+                    continue
+                if val is not None:
+                    return val
+        return default
+
     if "CGSConversionFactor" in attrs:
-        cgs = _attr_float(attrs.get("CGSConversionFactor", 0.0), 0.0)
+        try:
+            cgs = _attr_float(attrs["CGSConversionFactor"], 0.0)
+        except Exception:
+            return None
     elif "Conversion factor to CGS (not including cosmological corrections)" in attrs:
-        cgs = _attr_float(
-            attrs.get("Conversion factor to CGS (not including cosmological corrections)", 0.0),
-            0.0,
-        )
+        try:
+            cgs = _attr_float(
+                attrs["Conversion factor to CGS (not including cosmological corrections)"],
+                0.0,
+            )
+        except Exception:
+            return None
     else:
         return None
     if cgs is None or cgs <= 0.0:
         return None
-    aexp = _attr_float(
-        attrs.get(
-            "aexp-scale-exponent",
-            attrs.get("a_scale_exponent", attrs.get("a-scale exponent", 0.0)),
-        ),
-        0.0,
-    )
-    hexp = _attr_float(
-        attrs.get(
-            "h-scale-exponent",
-            attrs.get("h_scale_exponent", attrs.get("h-scale exponent", 0.0)),
-        ),
-        0.0,
-    )
-    return cgs * (a ** aexp) * (h ** hexp)
+    aexp = _first_finite_attr(("aexp-scale-exponent", "a_scale_exponent", "a-scale exponent"), 0.0)
+    hexp = _first_finite_attr(("h-scale-exponent", "h_scale_exponent", "h-scale exponent"), 0.0)
+    if isinstance(a, bool) or isinstance(h, bool):
+        return None
+    try:
+        a_f = float(a)
+        h_f = float(h)
+    except (TypeError, ValueError):
+        return None
+    if aexp != 0.0 and (not math.isfinite(a_f) or a_f <= 0.0):
+        return None
+    if hexp != 0.0 and (not math.isfinite(h_f) or h_f <= 0.0):
+        return None
+    try:
+        a_term = (a_f ** aexp) if aexp != 0.0 else 1.0
+        h_term = (h_f ** hexp) if hexp != 0.0 else 1.0
+        factor = cgs * a_term * h_term
+    except (OverflowError, ZeroDivisionError, ValueError):
+        return None
+    if not isinstance(factor, float) or not math.isfinite(factor) or factor <= 0.0:
+        return None
+    return factor
 
 
 def _local_scale(dset, a: float, h: float, denom: float, fallback: float) -> float:
     """Resolve per-dataset CGS conversion divided by `denom`, falling back to `fallback`."""
     cgs_f = _dataset_cgs_factor(dset, a, h) if dset is not None else None
-    return (cgs_f / denom) if cgs_f is not None else fallback
+    if cgs_f is None or isinstance(denom, bool):
+        return fallback
+    try:
+        denom_f = float(denom)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(denom_f) or denom_f <= 0.0:
+        return fallback
+    scaled = cgs_f / denom_f
+    return scaled if (math.isfinite(scaled) and scaled > 0.0) else fallback
 
 
 def _find_eagle_element_group(pt0):
-    """Return EAGLE's nested `SmoothedElementAbundance` or `ElementAbundance` HDF5 group if present."""
+    """Return EAGLE's nested `SmoothedElementAbundance` or `ElementAbundance` HDF5 group if present.
+
+    Prefers a non-empty group when `SmoothedElementAbundance` exists but is empty while
+    `ElementAbundance` holds element datasets.
+    """
+    if pt0 is None or not hasattr(pt0, "__contains__"):
+        return None
+    fallback = None
     for grp_name in ("SmoothedElementAbundance", "ElementAbundance"):
         if grp_name in pt0:
-            obj = pt0[grp_name]
-            if hasattr(obj, "keys"):
-                return obj
-    return None
+            try:
+                obj = pt0[grp_name]
+            except (KeyError, TypeError, OSError):
+                continue
+            if obj is not None and hasattr(obj, "keys"):
+                if fallback is None:
+                    fallback = obj
+                try:
+                    if len(obj.keys()) > 0:
+                        return obj
+                except Exception:
+                    return obj
+    return fallback
 
 
 def _is_cutout_file(f, header, path: str) -> bool:
@@ -795,10 +861,27 @@ def _detection_shard(shards: list[str]) -> str:
 
 def _eagle_element_dset(pt0, element: str):
     """Return `(dataset, group_name)` for one EAGLE element, smoothed group first, else `(None, None)`."""
+    if pt0 is None or not element or not hasattr(pt0, "__contains__"):
+        return None, None
     for grp_name in ("SmoothedElementAbundance", "ElementAbundance"):
-        grp = pt0.get(grp_name) if hasattr(pt0, "get") else None
-        if grp is not None and hasattr(grp, "keys") and element in grp:
-            return grp[element], grp_name
+        if grp_name not in pt0:
+            continue
+        try:
+            grp = pt0[grp_name]
+        except (KeyError, TypeError, OSError):
+            continue
+        if (
+            grp is not None
+            and hasattr(grp, "keys")
+            and hasattr(grp, "__contains__")
+            and element in grp
+        ):
+            try:
+                obj = grp[element]
+            except (KeyError, TypeError, OSError):
+                continue
+            if obj is not None and (hasattr(obj, "shape") or not hasattr(obj, "keys")):
+                return obj, grp_name
     return None, None
 
 
@@ -1100,17 +1183,97 @@ def _extract_cosmology_and_box(
     return z, a, h, box_size_kpc, omega_m, omega_lambda
 
 
+def _as_athena_seq(attrs: dict, key: str, basename: str, *, allow_empty: bool = False) -> list[Any]:
+    if key not in attrs:
+        raise ValueError(f"Athena++ dump {basename} is missing required attribute {key!r}")
+    raw = attrs[key]
+    if isinstance(raw, (str, bytes, bytearray)) or not hasattr(raw, "__iter__"):
+        raise ValueError(f"Athena++ dump {basename} attribute {key!r} must be a sequence, got {raw!r}")
+    seq = list(raw)
+    if not allow_empty and not seq:
+        raise ValueError(f"Athena++ dump {basename} attribute {key!r} must not be empty")
+    return seq
+
+
+def _as_athena_int(val: Any, name: str, basename: str, *, min_value: int = 0) -> int:
+    scalar = val.item() if (hasattr(val, "item") and callable(val.item)) else val
+    if isinstance(scalar, (bool, float, str, bytes, bytearray)):
+        raise ValueError(
+            f"Athena++ dump {basename} {name} must be an integer >= {min_value}, got {val!r}"
+        )
+    try:
+        ival = int(scalar)
+        if ival != scalar:
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"Athena++ dump {basename} {name} must be an integer >= {min_value}, got {val!r}"
+        ) from None
+    if ival < min_value:
+        raise ValueError(f"Athena++ dump {basename} {name} must be >= {min_value}, got {ival}")
+    return ival
+
+
 def inspect_athena_pp(path: str, attrs: dict, t0: float) -> dict[str, Any]:
     """Header-only manifest of an Athena++ dump: code-unit domain, mesh and variables.
 
     No cosmology: Athena++ runs carry none, so redshift, hubble and the Omegas are null. The box
     size in kpc is reported only when units are known (`_athena_options`).
     """
-    lo = [float(attrs[f"RootGridX{d}"][0]) for d in (1, 2, 3)]
-    hi = [float(attrs[f"RootGridX{d}"][1]) for d in (1, 2, 3)]
-    mb = [int(v) for v in attrs["MeshBlockSize"]]
-    nblocks = int(attrs.get("NumMeshBlocks", 0))
-    variables = [_attr_str(v) for v in attrs["VariableNames"]]
+    basename = os.path.basename(path)
+    if attrs is None or not hasattr(attrs, "__contains__"):
+        raise ValueError(f"Athena++ dump {basename} has no readable root attributes")
+    required = ATHENA_ROOT_ATTRS | {"RootGridX2", "RootGridX3"}
+    missing = sorted(k for k in required if k not in attrs)
+    if missing:
+        raise ValueError(
+            f"Athena++ dump {basename} is missing required root attribute(s): {', '.join(missing)}"
+        )
+
+    lo: list[float] = []
+    hi: list[float] = []
+    ratio: list[float] = []
+    for d in (1, 2, 3):
+        key = f"RootGridX{d}"
+        rg = _as_athena_seq(attrs, key, basename)
+        if len(rg) < 3:
+            raise ValueError(f"Athena++ dump {basename} attribute {key!r} needs 3 entries, got {len(rg)}")
+        parsed: list[float] = []
+        for entry in rg[:3]:
+            fval = _attr_float(entry, None)
+            if fval is None:
+                raise ValueError(
+                    f"Athena++ dump {basename} attribute {key!r} must contain finite numbers, got {rg!r}"
+                )
+            parsed.append(fval)
+        lo.append(parsed[0])
+        hi.append(parsed[1])
+        ratio.append(parsed[2])
+
+    raw_mb = _as_athena_seq(attrs, "MeshBlockSize", basename)
+    if len(raw_mb) != 3:
+        raise ValueError(
+            f"Athena++ dump {basename} attribute 'MeshBlockSize' needs 3 entries, got {len(raw_mb)}"
+        )
+    mb = [_as_athena_int(v, "MeshBlockSize", basename, min_value=1) for v in raw_mb]
+
+    raw_rgs = _as_athena_seq(attrs, "RootGridSize", basename)
+    if len(raw_rgs) != 3:
+        raise ValueError(
+            f"Athena++ dump {basename} attribute 'RootGridSize' needs 3 entries, got {len(raw_rgs)}"
+        )
+    root_grid_size = [_as_athena_int(v, "RootGridSize", basename, min_value=1) for v in raw_rgs]
+
+    nblocks = _as_athena_int(attrs.get("NumMeshBlocks", 0), "NumMeshBlocks", basename, min_value=0)
+    variables = [_attr_str(v).strip() for v in _as_athena_seq(attrs, "VariableNames", basename)]
+    variables = [v for v in variables if v]
+    if not variables:
+        raise ValueError(f"Athena++ dump {basename} attribute 'VariableNames' contains no field names")
+    datasets = [_attr_str(v).strip() for v in _as_athena_seq(attrs, "DatasetNames", basename)]
+    datasets = [v for v in datasets if v]
+    if not datasets:
+        raise ValueError(f"Athena++ dump {basename} attribute 'DatasetNames' contains no dataset names")
+
     box_size_kpc = units = None
     units_error = None
     try:
@@ -1125,6 +1288,9 @@ def inspect_athena_pp(path: str, attrs: dict, t0: float) -> dict[str, Any]:
             pass
     except ValueError as exc:
         units_error = str(exc)
+    time_code = _attr_float(attrs, "Time", 0.0)
+    cycle = int(_attr_float(attrs, "NumCycles", 0.0) or 0)
+    max_level = int(_attr_float(attrs, "MaxLevel", 0.0) or 0)
     return {
         "path": path,
         "resolved_path": os.path.abspath(path),
@@ -1141,17 +1307,17 @@ def inspect_athena_pp(path: str, attrs: dict, t0: float) -> dict[str, Any]:
         "omega_m": None,
         "omega_lambda": None,
         "is_cutout": False,
-        "coordinates": _attr_str(attrs.get("Coordinates", b"")),
-        "time_code": float(attrs.get("Time", 0.0)),
-        "cycle": int(attrs.get("NumCycles", 0)),
+        "coordinates": _attr_str(attrs, "Coordinates", ""),
+        "time_code": 0.0 if time_code is None else float(time_code),
+        "cycle": cycle,
         "domain_left_code": lo,
         "domain_right_code": hi,
-        "root_grid_size": [int(v) for v in attrs["RootGridSize"]],
-        "root_grid_ratio": [float(attrs[f"RootGridX{d}"][2]) for d in (1, 2, 3)],
+        "root_grid_size": root_grid_size,
+        "root_grid_ratio": ratio,
         "meshblock_size": mb,
         "num_meshblocks": nblocks,
-        "max_level": int(attrs.get("MaxLevel", 0)),
-        "datasets": [_attr_str(v) for v in attrs["DatasetNames"]],
+        "max_level": max_level,
+        "datasets": datasets,
         "gas_fields": variables,
         "code_units": units,
         "units_error": units_error,
@@ -2236,6 +2402,27 @@ def _validate_radius_kpc(radius_kpc: Optional[float]) -> Optional[float]:
     return r
 
 
+def _validate_max_cells(max_cells: Optional[int], name: str = "max_cells") -> Optional[int]:
+    """Validate optional cell/star cap; reject bool, non-integer, zero, or negative values."""
+    if max_cells is None:
+        return None
+    scalar = max_cells.item() if (hasattr(max_cells, "item") and callable(max_cells.item)) else max_cells
+    if isinstance(scalar, (bool, float, str, bytes, bytearray)):
+        raise ValueError(f"{name} must be a positive integer, got {max_cells!r}")
+    if isinstance(scalar, int):
+        val = scalar
+    else:
+        try:
+            val = int(scalar)
+            if val != scalar:
+                raise TypeError
+        except Exception:
+            raise ValueError(f"{name} must be a positive integer, got {max_cells!r}") from None
+    if val <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {max_cells!r}")
+    return val
+
+
 def _validate_bbox_extent_kpc(bbox_span) -> float:
     """Return max axis span [kpc] for a bbox; reject negative, non-finite, or all-zero extents."""
     if len(bbox_span) != 3:
@@ -2347,6 +2534,12 @@ def _bbox_center_and_extent(bbox, periodic_box: float):
     """
     import numpy as np
 
+    if len(bbox) != 6:
+        raise ValueError(
+            f"Invalid bbox: expected 6 coordinates (xmin,ymin,zmin,xmax,ymax,zmax), got {len(bbox)}"
+        )
+    if not math.isfinite(periodic_box):
+        raise ValueError(f"Invalid periodic_box: must be finite, got {periodic_box!r}")
     lo = np.asarray(bbox[:3], dtype=np.float64)
     hi = np.asarray(bbox[3:], dtype=np.float64)
     if not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
@@ -2728,12 +2921,16 @@ def _plan_shard_slices(
     """
     if n_sh <= 0:
         return []
+    if target_for_shard is not None and target_for_shard <= 0:
+        return []
     chunk_rows = max(1024, int(chunk_rows))
+    step = max(1, int(step))
+    phase = int(phase)
     if ranges:
         out_r: list[tuple[int, int, int]] = []
         for r0, r1 in ranges:
-            c0 = max(0, min(n_sh, r0))
-            c1 = max(c0, min(n_sh, r1))
+            c0 = max(0, min(n_sh, int(r0)))
+            c1 = max(c0, min(n_sh, int(r1)))
             for s0 in range(c0, c1, chunk_rows):
                 out_r.append((s0, min(c1, s0 + chunk_rows), step))
         return out_r
@@ -2751,9 +2948,8 @@ def _plan_shard_slices(
             if s1 > s0:
                 out.append((s0, s1, 1))
         return out
-    step = max(1, step)
     window = -(-chunk_rows // step) * step
-    return [(s0, min(n_sh, s0 + window), step) for s0 in range(phase % max(1, step), n_sh, window)]
+    return [(s0, min(n_sh, s0 + window), step) for s0 in range(phase % step, n_sh, window)]
 
 
 def _flat_lcdm_age_gyr(a_form, a_now: float, h: float, omega_m: float, omega_l: float):
@@ -2866,6 +3062,7 @@ def _load_stars_multifile(
     """
     import numpy as np
 
+    max_stars = _validate_max_cells(max_stars, "max_stars")
     indices = active_shard_indices if active_shard_indices is not None else list(range(len(shards)))
     shard_counts: list[int] = []
     for idx in indices:
@@ -3305,6 +3502,7 @@ def load_parttype0_multifile(
     """
     import numpy as np
 
+    max_cells = _validate_max_cells(max_cells)
     radius_kpc = _validate_radius_kpc(radius_kpc)
     center_kpc = _validate_center_kpc(center_kpc)
     t_start = time.perf_counter()
@@ -3651,7 +3849,11 @@ def load_parttype0_multifile(
                         _warn_once(f"EAGLE {el_name} abundance not found in SmoothedElementAbundance or ElementAbundance")
                         continue
                     if grp_el != "SmoothedElementAbundance" and "SmoothedElementAbundance" in pt0:
-                        _warn_once(f"EAGLE {el_name} read from ElementAbundance (missing in SmoothedElementAbundance)")
+                        sm_grp = pt0["SmoothedElementAbundance"]
+                        if sm_grp is not None and hasattr(sm_grp, "keys"):
+                            _warn_once(
+                                f"EAGLE {el_name} read from ElementAbundance (missing in SmoothedElementAbundance)"
+                            )
                     eagle_elem[el_name] = dset_el
 
             # Honor per-dataset EAGLE/SWIFT CGS conversion + a-scale/h-scale exponents when present
@@ -3670,14 +3872,18 @@ def load_parttype0_multifile(
             hsml_cgs_f = _dataset_cgs_factor(pt0[hsml_key], a, h) if hsml_key is not None else None
             local_hsml_scale = (hsml_cgs_f / UNIT_LENGTH_CM) if hsml_cgs_f is not None else local_coord_scale
             b_cgs_f = _dataset_cgs_factor(pt0[bfield_key], a, h) if bfield_key is not None else None
-            local_b_scale_ug = (b_cgs_f * 1.0e6) if b_cgs_f is not None else b_scale_ug
+            b_scaled = (b_cgs_f * 1.0e6) if b_cgs_f is not None else None
+            local_b_scale_ug = (
+                b_scaled if (b_scaled is not None and math.isfinite(b_scaled) and b_scaled > 0.0) else b_scale_ug
+            )
             dust_cgs_f = _dataset_cgs_factor(pt0[dust_key], a, h) if dust_key is not None else None
             local_dust_scale_msun = (dust_cgs_f / MSUN_G) if dust_cgs_f is not None else local_mass_scale_msun
             ne_dens_cgs_f = _dataset_cgs_factor(pt0[ne_dens_key], a, h) if ne_dens_key is not None else None
             local_ne_scale = ne_dens_cgs_f if ne_dens_cgs_f is not None else ne_to_cgs
             sfr_cgs_f = _dataset_cgs_factor(pt0[sfr_key], a, h) if sfr_key is not None else None
-            if sfr_cgs_f is not None:
-                local_sfr_scale = sfr_cgs_f * (YR_TO_S / MSUN_G)
+            sfr_scaled = (sfr_cgs_f * (YR_TO_S / MSUN_G)) if sfr_cgs_f is not None else None
+            if sfr_scaled is not None and math.isfinite(sfr_scaled) and sfr_scaled > 0.0:
+                local_sfr_scale = sfr_scaled
             elif sim_code == "SWIFT":
                 local_sfr_scale = mdot_scale_msun_yr
             else:
@@ -3792,7 +3998,7 @@ def load_parttype0_multifile(
                                 gfm_metals_sel = xh_raw
                 elif "Hydrogen" in eagle_elem:
                     xh_sel = read_dset(eagle_elem["Hydrogen"])
-                elif z_key is not None and pt0[z_key].ndim == 2 and pt0[z_key].shape[1] >= 11:
+                elif z_key is not None and getattr(pt0[z_key], "ndim", 0) == 2 and pt0[z_key].shape[1] >= 11:
                     # FIRE: Metallicity[:,0] = Z, [:,1] = He, so X_H = 1 - Z - Y
                     fire_metals_sel = read_field(z_key)
                     zy = fire_metals_sel[:, :2]
@@ -4680,7 +4886,9 @@ def _latest_athena_dump(folder: str) -> Optional[str]:
         _ensure_entry_inside_dir(real_folder, p)
         attrs = _athena_root_attrs(p)
         if attrs is not None:
-            key = (float(attrs.get("Time", 0.0)), int(attrs.get("NumCycles", 0)), name)
+            t_val = _attr_float(attrs, "Time", 0.0)
+            cyc_val = _attr_float(attrs, "NumCycles", 0.0)
+            key = (0.0 if t_val is None else t_val, 0 if cyc_val is None else int(cyc_val), name)
             best = max(best, (key, p)) if best else (key, p)
     return best[1] if best else None
 
@@ -4792,13 +5000,16 @@ def load_amr_via_yt(
     if isinstance(ds.index, ParticleIndex):
         sph = tuple(getattr(ds, "_sph_ptypes", ()) or ())
         if not sph:
+            ptypes_raw = tuple(getattr(ds, "particle_types_raw", ()) or ())
+            ptypes_str = ", ".join(map(str, ptypes_raw)) if ptypes_raw else "none"
             raise ValueError(
                 f"{reader} found no SPH gas particles in {path} (particle types: "
-                f"{', '.join(map(str, ds.particle_types_raw))}); gas needs density and smoothing length"
+                f"{ptypes_str}); gas needs density and smoothing length"
             )
         ptype = sph[0]
-    elif ("gas", "density") not in ds.derived_field_list:
-        on_disk = ", ".join(f"{t}/{n}" for t, n in ds.field_list[:12])
+    elif ("gas", "density") not in (getattr(ds, "derived_field_list", ()) or ()):
+        disk_fields = list(getattr(ds, "field_list", ()) or ())[:12]
+        on_disk = ", ".join(f"{t}/{n}" for t, n in disk_fields) if disk_fields else "none"
         raise ValueError(f"{reader} found no gas density in {path} (fields on disk: {on_disk})")
     if athena_x_h is not None and "x_h" not in kwargs:
         kwargs["x_h"] = athena_x_h
@@ -4819,6 +5030,10 @@ def _yt_periodic_bbox_boxes(bbox, left_kpc, right_kpc, domain_kpc, per):
     import itertools
     import numpy as np
 
+    if len(bbox) != 6:
+        raise ValueError(
+            f"Invalid bbox: expected 6 coordinates (xmin,ymin,zmin,xmax,ymax,zmax), got {len(bbox)}"
+        )
     lo = np.asarray(bbox[:3], dtype=np.float64)
     hi = np.asarray(bbox[3:], dtype=np.float64)
     if lo.shape != (3,) or hi.shape != (3,) or not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
@@ -4842,7 +5057,7 @@ def _yt_periodic_bbox_boxes(bbox, left_kpc, right_kpc, domain_kpc, per):
         L = float(domain_kpc[ax])
         dom_lo = float(left_kpc[ax])
         dom_hi = float(right_kpc[ax])
-        if L <= 0.0:
+        if not math.isfinite(L) or L <= 0.0:
             if a > b:
                 raise ValueError(f"Invalid bbox on axis {ax}: min ({a}) > max ({b})")
             span[ax] = b - a
@@ -4891,6 +5106,7 @@ def amr_cells_from_yt(
     in the same units and conventions as the HDF5 path."""
     import numpy as np
 
+    max_cells = _validate_max_cells(max_cells)
     radius_kpc = _validate_radius_kpc(radius_kpc)
     center_kpc = _validate_center_kpc(center_kpc)
     t0 = time.perf_counter()
@@ -4979,7 +5195,7 @@ def amr_cells_from_yt(
         names.update({f"velocity_{ax}": (ptype, f"particle_velocity_{ax}") for ax in "xyz"})
         names["mass"] = (ptype, "particle_mass")
         names["cell_volume"] = (ptype, "smoothing_length")
-    fields = set(ds.derived_field_list)
+    fields = set(getattr(ds, "derived_field_list", ()) or ())
     missing = [names[k] for k, (_, d) in specs.items() if d is None and names[k] not in fields]
     if missing:
         raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field")
@@ -5033,6 +5249,8 @@ def amr_cells_from_yt(
             else:
                 parts[name].append(np.full(k_sel, default, dtype=np.float64))
     cols = {k: np.concatenate(v) if v else np.zeros(0) for k, v in parts.items()}
+    if cols["density"].size == 0:
+        raise ValueError("yt dataset has no gas cells in the requested region")
 
     rho = cols["density"]
     coords = np.stack([cols[ax] for ax in "xyz"], axis=1)
@@ -5553,9 +5771,7 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
 
                 meta = arrays = stars = stats = None
                 try:
-                    max_cells = req.get("max_cells")
-                    if max_cells is not None:
-                        max_cells = int(max_cells)
+                    max_cells = _validate_max_cells(req.get("max_cells"))
                     bbox = _parse_bbox(req.get("bbox"))
                     center_kpc = _parse_center(req.get("center"))
                     radius = req.get("radius")
@@ -5997,6 +6213,7 @@ def main() -> int:
         return 0
 
     try:
+        max_cells = _validate_max_cells(args.max_cells, "--max-cells")
         bbox = _parse_bbox(args.bbox)
         center_kpc = _parse_center(args.center)
         selected_shards = _parse_shards(args.shards)
@@ -6007,7 +6224,7 @@ def main() -> int:
                 amr_target,
                 athena_units=args.athena_units,
                 athena_preset=args.athena_preset,
-                max_cells=args.max_cells,
+                max_cells=max_cells,
                 bbox=bbox,
                 center_kpc=center_kpc,
                 radius_kpc=args.radius,
@@ -6015,7 +6232,7 @@ def main() -> int:
         else:
             meta, arrays, stars, stats = load_parttype0_multifile(
                 target,
-                max_cells=args.max_cells,
+                max_cells=max_cells,
                 bbox=bbox,
                 center_kpc=center_kpc,
                 radius_kpc=args.radius,
