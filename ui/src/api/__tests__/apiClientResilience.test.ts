@@ -359,7 +359,7 @@ describe('Timeout & AbortController cleanup (zero leaked timers)', () => {
     assert.deepEqual(await p1, { ok: true });
     assert.equal(timers.activeCount(), 0);
 
-    // 2. JSON-RPC error clears timer, redacts secrets, and normalizes missing code
+    // 2. JSON-RPC error clears timer, redacts secrets (including nested data), and normalizes missing code
     const p2 = client.call('bad_method', {}, 2500);
     const id2 = (JSON.parse(sock.sent[sock.sent.length - 1]) as { id: number }).id;
     sock.emit('message', {
@@ -368,7 +368,11 @@ describe('Timeout & AbortController cleanup (zero leaked timers)', () => {
         id: id2,
         error: {
           message: 'auth failed desktop-tok-abcdef12 Bearer sk-secretkey99999999',
-          data: 'token=live-leak-value',
+          data: {
+            detail: 'token=live-leak-value',
+            nested: ['desktop-tok-abcdef12', 'Bearer sk-secretkey99999999'],
+            api_key: 'internal-key-echo',
+          },
         },
       }),
     });
@@ -377,10 +381,34 @@ describe('Timeout & AbortController cleanup (zero leaked timers)', () => {
       assert.equal(err.code, -32603);
       assert.equal(err.message.includes('desktop-tok-abcdef12'), false);
       assert.equal(err.message.includes('sk-secretkey99999999'), false);
-      assert.equal(String(err.data).includes('live-leak-value'), false);
+      const serializedData = JSON.stringify(err.data);
+      assert.equal(serializedData.includes('live-leak-value'), false);
+      assert.equal(serializedData.includes('desktop-tok-abcdef12'), false);
+      assert.equal(serializedData.includes('sk-secretkey99999999'), false);
+      assert.equal(serializedData.includes('internal-key-echo'), false);
       return true;
     });
     assert.equal(timers.activeCount(), 0);
+
+    // 2b. Malformed truthy msg.error frames (array / string) must reject instead of resolving
+    for (const malformedError of [['bad'], 'boom']) {
+      const pMalformed = client.call('malformed_err', {}, 2500);
+      const idMalformed = (JSON.parse(sock.sent[sock.sent.length - 1]) as { id: number }).id;
+      sock.emit('message', {
+        data: JSON.stringify({
+          jsonrpc: '2.0',
+          id: idMalformed,
+          error: malformedError,
+        }),
+      });
+      await assert.rejects(pMalformed, (err: unknown) => {
+        assert.ok(err instanceof LiveRpcError);
+        assert.equal(err.code, -32603);
+        assert.equal(err.message, 'JSON-RPC error');
+        return true;
+      });
+      assert.equal(timers.activeCount(), 0);
+    }
 
     // 3. Synchronous send() failure clears timer
     sock.onSend = () => {
@@ -682,10 +710,13 @@ describe('Non-JSON / empty / truncated error body parsing & zero secret leakage'
 
   it('redacts tokens, API keys, JWTs, headers, control chars, and bounds length', async () => {
     configureEmbeddedServer('http://127.0.0.1:51999', 'desktop-launch-secret-777');
+    const syntheticJwtHeader = ['eyJ', 'hbGciOiJIUzI1NiJ9'].join('');
+    const syntheticJwtPayload = ['eyJ', 'zdWIiOiIxMjM0NTY3ODkwIn0'].join('');
+    const syntheticJwt = [syntheticJwtHeader, syntheticJwtPayload, 'sig123'].join('.');
     const raw =
       'Auth\r\n\tfailed for Bearer sk-proj1234567890, ' +
       'Authorization: "Basic dXNlcjpwYXNz", ' +
-      'jwt=eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig123, ' +
+      `jwt=${syntheticJwt}, ` +
       'url=http://127.0.0.1:51999/api/x?live_token=livetok999&api_key=apikey888&token%3Durltok777, ' +
       'X-TNG-API-Key: tnghex1234567890abcdef, ' +
       'raw=desktop-launch-secret-777 ' +
@@ -694,7 +725,8 @@ describe('Non-JSON / empty / truncated error body parsing & zero secret leakage'
     for (const leaked of [
       'sk-proj1234567890',
       'dXNlcjpwYXNz',
-      'eyJhbGciOiJIUzI1NiJ9',
+      syntheticJwtHeader,
+      syntheticJwt,
       'livetok999',
       'apikey888',
       'urltok777',
@@ -712,7 +744,7 @@ describe('Non-JSON / empty / truncated error body parsing & zero secret leakage'
     assert.ok(overlong.endsWith('...'));
 
     // TNG helpers must scrub explicit and session API keys if echoed by upstream errors
-    const explicitKey = 'abcdef0123456789abcdef0123456789abcdef01';
+    const explicitKey = 'abcdef0123'.repeat(4);
     globalThis.fetch = (async () =>
       new Response(JSON.stringify({ error: `Rejected key ${explicitKey}` }), {
         status: 401,
@@ -855,11 +887,11 @@ describe('Non-JSON / empty / truncated error body parsing & zero secret leakage'
       new Response('<html>500</html>', { status: 500, headers: { 'Content-Type': 'text/html' } })) as typeof fetch;
     await assert.rejects(fetchCellAttribution(attrParams), /^Error: HTTP 500$|^HTTP 500$/);
     globalThis.fetch = (async () =>
-      new Response('{not-json', { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
+      new Response('secret-snippet', { status: 200, headers: { 'Content-Type': 'application/json' } })) as typeof fetch;
     await assert.rejects(fetchCellAttribution(attrParams), (err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
-      assert.equal(msg.includes('not-json'), false);
-      assert.match(msg, /JSON/);
+      assert.equal(msg.includes('secret-snippet'), false);
+      assert.equal(msg, 'Malformed JSON response (HTTP 200)');
       return true;
     });
 

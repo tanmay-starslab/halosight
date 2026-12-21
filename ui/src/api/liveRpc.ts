@@ -84,6 +84,45 @@ type StateUpdateListener = (change: string, state: LiveSessionState) => void;
 const VALID_SCALES = new Set<ScaleId>(['ISM', 'CGM', 'ICM', 'IGM']);
 const scrubbedLiveTokens = new WeakMap<object, string>();
 const MAX_CONSECUTIVE_HANDSHAKE_FAILURES = 5;
+const RPC_SENSITIVE_DATA_KEY_RE =
+  /^(?:token|secret|password|api[-_]?key|auth(?:orization)?|credential|session|cookie)$/i;
+
+/** Recursively sanitize JSON-RPC `error.data` values so nested objects/arrays cannot echo secrets. */
+function sanitizeRpcErrorData(
+  value: unknown,
+  secrets: readonly string[],
+  depth = 0,
+): unknown {
+  if (
+    value === undefined ||
+    value === null ||
+    typeof value === 'boolean' ||
+    typeof value === 'number'
+  ) {
+    return value;
+  }
+  if (typeof value === 'string') {
+    return sanitizeApiErrorText(value, secrets);
+  }
+  if (depth >= 4) {
+    return '[truncated]';
+  }
+  if (Array.isArray(value)) {
+    return value.slice(0, 32).map((item) => sanitizeRpcErrorData(item, secrets, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 32)) {
+      if (RPC_SENSITIVE_DATA_KEY_RE.test(k)) {
+        out[k] = '[redacted]';
+      } else {
+        out[k] = sanitizeRpcErrorData(v, secrets, depth + 1);
+      }
+    }
+    return out;
+  }
+  return undefined;
+}
 
 function clearStaleStoredLiveTokens(): void {
   if (typeof window === 'undefined') return;
@@ -475,16 +514,19 @@ export class LiveRpcClient {
       const entry = this.pending.get(msg.id)!;
       this.pending.delete(msg.id);
       entry.clearTimer();
-      if (msg.error && typeof msg.error === 'object' && !Array.isArray(msg.error)) {
-        const rawErr = msg.error as Record<string, unknown>;
-        const secrets = this.token ? [this.token] : [];
-        const code =
-          typeof rawErr.code === 'number' && Number.isFinite(rawErr.code) ? rawErr.code : -32603;
-        const rawMessage = typeof rawErr.message === 'string' ? rawErr.message : 'JSON-RPC error';
-        const message = sanitizeApiErrorText(rawMessage, secrets) || 'JSON-RPC error';
-        const data =
-          typeof rawErr.data === 'string' ? sanitizeApiErrorText(rawErr.data, secrets) : rawErr.data;
-        entry.reject(new LiveRpcError({ code, message, data }));
+      if (msg.error !== undefined && msg.error !== null) {
+        if (typeof msg.error === 'object' && !Array.isArray(msg.error)) {
+          const rawErr = msg.error as Record<string, unknown>;
+          const secrets = this.token ? [this.token] : [];
+          const code =
+            typeof rawErr.code === 'number' && Number.isFinite(rawErr.code) ? rawErr.code : -32603;
+          const rawMessage = typeof rawErr.message === 'string' ? rawErr.message : 'JSON-RPC error';
+          const message = sanitizeApiErrorText(rawMessage, secrets) || 'JSON-RPC error';
+          const data = sanitizeRpcErrorData(rawErr.data, secrets);
+          entry.reject(new LiveRpcError({ code, message, data }));
+        } else {
+          entry.reject(new LiveRpcError({ code: -32603, message: 'JSON-RPC error' }));
+        }
       } else {
         entry.resolve(msg.result);
       }

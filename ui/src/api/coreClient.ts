@@ -4004,6 +4004,9 @@ export async function fetchCellAttribution(params: CellAttributionParams): Promi
   try {
     json = await readPayload<any>(res);
   } catch (err) {
+    if (err instanceof SyntaxError) {
+      throw new Error(`Malformed JSON response (HTTP ${res.status})`);
+    }
     throw new Error(
       sanitizeApiErrorText(err instanceof Error ? err.message : String(err)) ||
         `Malformed response (HTTP ${res.status})`,
