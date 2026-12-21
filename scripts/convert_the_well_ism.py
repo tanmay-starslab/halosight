@@ -59,6 +59,7 @@ import hashlib
 import json
 import math
 import os
+import posixpath
 import stat
 import sys
 import tempfile
@@ -127,30 +128,57 @@ def _atomic_write(path: Path, write_fn) -> None:
         raise
 
 
-def _reject_external_link(f: h5py.File, path: str) -> None:
-    """Reject HDF5 external links on ``path`` or any of its parent groups."""
+def _reject_external_link(
+    f: h5py.File,
+    path: str,
+    _visited: frozenset[tuple[str, tuple[str, ...]]] = frozenset(),
+) -> None:
+    """Reject HDF5 external/unsupported links and external-targeting or cyclic soft links along ``path``."""
     parts = [p for p in path.strip("/").split("/") if p]
     if not parts:
         raise ValueError(f"Invalid HDF5 path {path!r}")
     prefix = ""
-    for part in parts:
-        prefix = f"{prefix}/{part}" if prefix else part
+    for idx, part in enumerate(parts):
+        prefix = f"{prefix}/{part}"
         try:
             link = f.get(prefix, getlink=True)
         except KeyError:
             return
+        if link is None:
+            return
         if isinstance(link, h5py.ExternalLink):
             raise ValueError(f"Refusing HDF5 external link at {prefix!r}")
+        if isinstance(link, h5py.SoftLink):
+            remaining = tuple(parts[idx + 1:])
+            state = (prefix, remaining)
+            if state in _visited or len(_visited) >= 32:
+                raise ValueError(f"Refusing cyclic or overly deep HDF5 soft link at {prefix!r}")
+            parent = prefix.rsplit("/", 1)[0] or "/"
+            base = link.path if link.path.startswith("/") else posixpath.join(parent, link.path)
+            target = posixpath.normpath(posixpath.join(base, *remaining) if remaining else base)
+            if target == "/":
+                raise ValueError(f"Invalid HDF5 soft link target at {prefix!r}: {link.path!r}")
+            _reject_external_link(f, target, _visited | {state})
+            return
+        if not isinstance(link, h5py.HardLink):
+            raise ValueError(f"Refusing unsupported HDF5 link at {prefix!r}: {type(link).__name__}")
+
+
+def _validate_hdf5_dataset(obj: object, path: str, label: str = "HDF5 path") -> h5py.Dataset:
+    if not isinstance(obj, h5py.Dataset):
+        raise ValueError(f"{label} {path!r} is not a dataset")
+    if obj.is_virtual:
+        raise ValueError(f"Refusing HDF5 virtual dataset at {path!r}")
+    if getattr(obj, "external", None):
+        raise ValueError(f"Refusing HDF5 external-storage dataset at {path!r}")
+    return obj
 
 
 def _require_dataset(f: h5py.File, path: str) -> h5py.Dataset:
     _reject_external_link(f, path)
     if path not in f:
         raise ValueError(f"Missing required HDF5 dataset {path!r}")
-    obj = f[path]
-    if not isinstance(obj, h5py.Dataset):
-        raise ValueError(f"HDF5 path {path!r} is not a dataset")
-    return obj
+    return _validate_hdf5_dataset(f[path], path)
 
 
 def sha256_file(path: Path) -> str:
@@ -172,9 +200,7 @@ def _read_scalar_float(f: h5py.File, path: str, attr_name: str, default: float) 
     """Read a scalar simulation parameter from `scalars/<name>` or root attrs."""
     _reject_external_link(f, path)
     if path in f:
-        obj = f[path]
-        if not isinstance(obj, h5py.Dataset):
-            raise ValueError(f"HDF5 scalar path {path!r} is not a dataset")
+        obj = _validate_hdf5_dataset(f[path], path, label="HDF5 scalar path")
         if obj.size == 0:
             raise ValueError(f"Empty scalar dataset {path!r}")
         raw = obj[()] if obj.ndim == 0 else obj[(0,) * obj.ndim]

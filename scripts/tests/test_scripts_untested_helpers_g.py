@@ -194,6 +194,8 @@ def test_bopp_compress_decompress_and_synthetic_guards(monkeypatch: pytest.Monke
         {"dim": 0},
         {"dim": 2.0},
         {"channels": True},
+        {"channels": 1.0},
+        {"channels": 4.0},
         {"channels": 2},
         {"seed": True},
         {"seed": 1.5},
@@ -491,6 +493,82 @@ def test_well_convert_snapshot_hardening_external_link_and_atomic(
     with pytest.raises(ValueError, match="external link"):
         conv.convert_snapshot(ext_grp, bad_out, traj=0, timestep=0)
 
+    # HDF5 SoftLink -> ExternalLink (direct, group-level, and relative)
+    soft_ext = tmp_path / "soft_ext.hdf5"
+    _write_well_hdf5(soft_ext, n=4, n_traj=1, n_steps=1)
+    with h5py.File(soft_ext, "r+") as f:
+        del f["t0_fields/density"]
+        f.create_group("hidden")
+        f["hidden/ext"] = h5py.ExternalLink(str(target_h5), "/t0_fields/density")
+        f["t0_fields/density"] = h5py.SoftLink("/hidden/ext")
+    with pytest.raises(ValueError, match="external link"):
+        conv.convert_snapshot(soft_ext, bad_out, traj=0, timestep=0)
+
+    soft_rel_grp = tmp_path / "soft_rel_grp.hdf5"
+    _write_well_hdf5(soft_rel_grp, n=4, n_traj=1, n_steps=1)
+    with h5py.File(soft_rel_grp, "r+") as f:
+        del f["t0_fields"]
+        f.create_group("hidden")
+        f["hidden/ext_grp"] = h5py.ExternalLink(str(target_h5), "/t0_fields")
+        f["t0_fields"] = h5py.SoftLink("hidden/ext_grp")
+    with pytest.raises(ValueError, match="external link"):
+        conv.convert_snapshot(soft_rel_grp, bad_out, traj=0, timestep=0)
+
+    # Cyclic SoftLink rejection
+    soft_cyc = tmp_path / "soft_cyc.hdf5"
+    _write_well_hdf5(soft_cyc, n=4, n_traj=1, n_steps=1)
+    with h5py.File(soft_cyc, "r+") as f:
+        del f["t0_fields/density"]
+        f["t0_fields/density"] = h5py.SoftLink("/t0_fields/loop")
+        f["t0_fields/loop"] = h5py.SoftLink("/t0_fields/density")
+    with pytest.raises(ValueError, match="cyclic"):
+        conv.convert_snapshot(soft_cyc, bad_out, traj=0, timestep=0)
+
+    # Safe internal SoftLink remains allowed
+    soft_ok = tmp_path / "soft_ok.hdf5"
+    _write_well_hdf5(soft_ok, n=2, n_traj=1, n_steps=1)
+    with h5py.File(soft_ok, "r+") as f:
+        data = f["t0_fields/density"][...]
+        del f["t0_fields/density"]
+        f.create_group("internal")
+        f["internal/density"] = data
+        f["t0_fields/density"] = h5py.SoftLink("/internal/density")
+    soft_ok_out = tmp_path / "soft_ok_out"
+    assert conv.convert_snapshot(soft_ok, soft_ok_out, traj=0, timestep=0)["cgs1"]["num_cells"] == 8
+
+    # HDF5 VirtualDataset backed by external VirtualSource (in field and scalar datasets)
+    vds_field = tmp_path / "vds_field.hdf5"
+    _write_well_hdf5(vds_field, n=2, n_traj=1, n_steps=1)
+    with h5py.File(vds_field, "r+") as f:
+        del f["t0_fields/density"]
+        layout = h5py.VirtualLayout(shape=(1, 1, 2, 2, 2), dtype=np.float32)
+        layout[...] = h5py.VirtualSource(str(target_h5), "/t0_fields/density", shape=(1, 1, 4, 4, 4))[0:1, 0:1, 0:2, 0:2, 0:2]
+        f.create_virtual_dataset("t0_fields/density", layout)
+    with pytest.raises(ValueError, match="virtual dataset"):
+        conv.convert_snapshot(vds_field, bad_out, traj=0, timestep=0)
+
+    vds_scalar = tmp_path / "vds_scalar.hdf5"
+    _write_well_hdf5(vds_scalar, n=2, n_traj=1, n_steps=1)
+    with h5py.File(vds_scalar, "r+") as f:
+        del f["scalars/Z"]
+        layout_s = h5py.VirtualLayout(shape=(1,), dtype=np.float32)
+        layout_s[...] = h5py.VirtualSource(str(target_h5), "/scalars/Z", shape=())[()]
+        f.create_virtual_dataset("scalars/Z", layout_s)
+    with pytest.raises(ValueError, match="virtual dataset"):
+        conv.convert_snapshot(vds_scalar, bad_out, traj=0, timestep=0)
+
+    # HDF5 external-storage dataset rejection
+    raw_ext = tmp_path / "raw_ext.bin"
+    raw_ext.write_bytes(np.ones((1, 1, 2, 2, 2), dtype=np.float32).tobytes())
+    ext_storage = tmp_path / "ext_storage.hdf5"
+    _write_well_hdf5(ext_storage, n=2, n_traj=1, n_steps=1)
+    with h5py.File(ext_storage, "r+") as f:
+        del f["t0_fields/density"]
+        f.create_dataset("t0_fields/density", shape=(1, 1, 2, 2, 2), dtype=np.float32, external=[(str(raw_ext), 0, 32)])
+    with pytest.raises(ValueError, match="external-storage dataset"):
+        conv.convert_snapshot(ext_storage, bad_out, traj=0, timestep=0)
+    assert not bad_out.exists()
+
     # Missing dataset, group instead of dataset, mismatched shape, bad n_trajectories, negative Z, f32 overflow
     def _mutate(name: str, fn: Any) -> Path:
         p = tmp_path / f"{name}.hdf5"
@@ -645,7 +723,17 @@ def test_phz_math_morton_bricks_and_quant_guards() -> None:
     assert phz.quant_vel(np.array([])).size == 0
     assert phz.dequant_vel(np.array([], dtype=np.uint16)).size == 0
     assert phz.quant_log(np.array([-5.0, 0.0, 1.0]), 0.0, 2.0).tolist() == [0, 0, 1]
-    for bad_lo, bad_hi in ((True, 2.0), (0.0, True), (2.0, 2.0), (3.0, 2.0), (np.nan, 1.0), (0.0, np.inf)):
+    for bad_lo, bad_hi in (
+        (True, 2.0),
+        (0.0, True),
+        (np.bool_(False), np.bool_(True)),
+        (np.bool_(False), 1.0),
+        (0.0, np.bool_(True)),
+        (2.0, 2.0),
+        (3.0, 2.0),
+        (np.nan, 1.0),
+        (0.0, np.inf),
+    ):
         with pytest.raises(ValueError):
             phz.quant_log(np.array([1.0]), bad_lo, bad_hi)
         with pytest.raises(ValueError):
@@ -678,7 +766,9 @@ def test_phz_write_idx_sha_load_cells_and_atomic_pack(
         ([good_brick], 1, [0, 0], [1, 1, 1]),
         ([good_brick], 1, [2, 0, 0], [1, 1, 1]),
         ([good_brick], 1, [np.nan, 0, 0], [1, 1, 1]),
+        ([good_brick], 1, [0, 0, 0], [1e300, 1, 1]),
         ([{**good_brick, "bmin": [2.0, 0.0, 0.0]}], 1, [0, 0, 0], [1, 1, 1]),
+        ([{**good_brick, "bmax": [1e300, 1.0, 1.0]}], 1, [0, 0, 0], [1, 1, 1]),
         ([{**good_brick, "count": -1}], 1, [0, 0, 0], [1, 1, 1]),
         ([{**good_brick, "key": True}], 1, [0, 0, 0], [1, 1, 1]),
     ):
@@ -718,6 +808,25 @@ def test_phz_write_idx_sha_load_cells_and_atomic_pack(
     np.save(bool_dir / "cells_T.npy", np.ones(4, dtype=bool))
     with pytest.raises(ValueError, match="real numeric"):
         phz.load_cells(str(bool_dir), str(bool_vel))
+
+    # Passing an .npz file as --vel is rejected and its NpzFile handle is closed
+    npz_vel = tmp_path / "vel.npz"
+    np.savez(npz_vel, vel=np.zeros((12, 3)))
+    opened_npz: list[Any] = []
+    real_np_load = phz.np.load
+
+    def _tracking_load(p: Any, **kw: Any) -> Any:
+        res = real_np_load(p, **kw)
+        if str(p).endswith(".npz"):
+            opened_npz.append(res)
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(phz.np, "load", _tracking_load)
+        with pytest.raises(ValueError, match="must be a .npy array"):
+            phz.load_cells(str(cells_dir), str(npz_vel))
+    assert len(opened_npz) == 1
+    assert opened_npz[0].zip is None
 
     # synthetic_cells validation
     assert phz.synthetic_cells(0)[0].shape == (0, 3)

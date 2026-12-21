@@ -147,24 +147,35 @@ def octree_bricks(keys: np.ndarray, max_cells: int = MAX_BRICK) -> list[tuple[in
     return [(int(k[a]), a, b - a) for _, a, b in out]
 
 
+def _validate_log_bounds(lo: object, hi: object, fn_name: str) -> tuple[float, float]:
+    if isinstance(lo, (bool, np.bool_)) or isinstance(hi, (bool, np.bool_)):
+        raise ValueError(f"{fn_name} requires finite lo < hi, got lo={lo!r}, hi={hi!r}")
+    try:
+        lo_f = float(lo)  # type: ignore[arg-type]
+        hi_f = float(hi)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{fn_name} requires finite lo < hi, got lo={lo!r}, hi={hi!r}") from exc
+    if not (np.isfinite(lo_f) and np.isfinite(hi_f) and hi_f > lo_f):
+        raise ValueError(f"{fn_name} requires finite lo < hi, got lo={lo!r}, hi={hi!r}")
+    return lo_f, hi_f
+
+
 def quant_log(v: np.ndarray, lo: float, hi: float) -> np.ndarray:
-    if isinstance(lo, bool) or isinstance(hi, bool) or not (np.isfinite(lo) and np.isfinite(hi) and hi > lo):
-        raise ValueError(f"quant_log requires finite lo < hi, got lo={lo!r}, hi={hi!r}")
+    lo_f, hi_f = _validate_log_bounds(lo, hi, "quant_log")
     arr = _as_real_f64(v, "quant_log input")
     if not np.isfinite(arr).all():
         raise ValueError("quant_log input contains non-finite values")
     with np.errstate(divide="ignore", invalid="ignore"):
         lv = np.log10(arr)
-    q = 1 + np.round((np.clip(lv, lo, hi) - lo) / (hi - lo) * (QMAX - 1))
+    q = 1 + np.round((np.clip(lv, lo_f, hi_f) - lo_f) / (hi_f - lo_f) * (QMAX - 1))
     return np.where(arr > 0, q, 0).astype(np.uint16)
 
 
 def dequant_log(q: np.ndarray, lo: float, hi: float) -> np.ndarray:
-    if isinstance(lo, bool) or isinstance(hi, bool) or not (np.isfinite(lo) and np.isfinite(hi) and hi > lo):
-        raise ValueError(f"dequant_log requires finite lo < hi, got lo={lo!r}, hi={hi!r}")
+    lo_f, hi_f = _validate_log_bounds(lo, hi, "dequant_log")
     qf = _check_u16_quant(q, "dequant_log input")
     with np.errstate(over="ignore"):
-        return np.where(qf > 0, 10.0 ** (lo + (qf - 1) * (hi - lo) / (QMAX - 1)), 0.0)
+        return np.where(qf > 0, 10.0 ** (lo_f + (qf - 1) * (hi_f - lo_f) / (QMAX - 1)), 0.0)
 
 
 def quant_vel(v: np.ndarray) -> np.ndarray:
@@ -179,6 +190,25 @@ def dequant_vel(q: np.ndarray) -> np.ndarray:
     return qf / QMAX * (2 * VEL_LIM) - VEL_LIM
 
 
+def _validate_bbox_f32(lo: object, hi: object, lo_name: str, hi_name: str) -> tuple[np.ndarray, np.ndarray]:
+    lo_arr = _as_real_f64(lo, lo_name)
+    hi_arr = _as_real_f64(hi, hi_name)
+    if (
+        lo_arr.shape != (3,)
+        or hi_arr.shape != (3,)
+        or not (np.isfinite(lo_arr).all() and np.isfinite(hi_arr).all())
+    ):
+        raise ValueError(f"{lo_name} and {hi_name} must be finite length-3 vectors")
+    if np.any(lo_arr > hi_arr):
+        raise ValueError(f"{lo_name} must not exceed {hi_name}")
+    with np.errstate(over="ignore"):
+        lo_f32 = lo_arr.astype(np.float32)
+        hi_f32 = hi_arr.astype(np.float32)
+    if not (np.isfinite(lo_f32).all() and np.isfinite(hi_f32).all()):
+        raise ValueError(f"{lo_name} and {hi_name} overflowed float32")
+    return lo_f32, hi_f32
+
+
 def write_idx(path: str, bricks, total: int, dmin, dmax) -> None:
     """CGSI v1: 48-byte header, then 48 bytes per brick (key, shard, count, offset, bbox)."""
     idx_path = _check_path(path, "index")
@@ -186,19 +216,10 @@ def write_idx(path: str, bricks, total: int, dmin, dmax) -> None:
         raise ValueError(f"total must be an integer fitting u64, got {total!r}")
     if len(bricks) > 0xFFFFFFFF:
         raise ValueError(f"brick count {len(bricks)} exceeds u32 max")
-    dmin_arr = _as_real_f64(dmin, "dmin")
-    dmax_arr = _as_real_f64(dmax, "dmax")
-    if (
-        dmin_arr.shape != (3,)
-        or dmax_arr.shape != (3,)
-        or not (np.isfinite(dmin_arr).all() and np.isfinite(dmax_arr).all())
-    ):
-        raise ValueError("dmin and dmax must be finite length-3 vectors")
-    if np.any(dmin_arr > dmax_arr):
-        raise ValueError("dmin must not exceed dmax")
+    dmin_f32, dmax_f32 = _validate_bbox_f32(dmin, dmax, "dmin", "dmax")
     buf = bytearray()
     buf.extend(b"CGSI" + struct.pack("<III", 1, 1, len(bricks)) + struct.pack("<Q", total))
-    buf.extend(struct.pack("<3f", *dmin_arr.tolist()) + struct.pack("<3f", *dmax_arr.tolist()))
+    buf.extend(struct.pack("<3f", *dmin_f32.tolist()) + struct.pack("<3f", *dmax_f32.tolist()))
     for b in bricks:
         key, count, offset = b["key"], b["count"], b["offset"]
         if (
@@ -207,18 +228,9 @@ def write_idx(path: str, bricks, total: int, dmin, dmax) -> None:
             or isinstance(offset, bool) or not isinstance(offset, int) or not (0 <= offset <= 0xFFFFFFFFFFFFFFFF)
         ):
             raise ValueError(f"invalid brick integer metadata: {b!r}")
-        bmin_arr = _as_real_f64(b["bmin"], "bmin")
-        bmax_arr = _as_real_f64(b["bmax"], "bmax")
-        if (
-            bmin_arr.shape != (3,)
-            or bmax_arr.shape != (3,)
-            or not (np.isfinite(bmin_arr).all() and np.isfinite(bmax_arr).all())
-        ):
-            raise ValueError("brick bmin and bmax must be finite length-3 vectors")
-        if np.any(bmin_arr > bmax_arr):
-            raise ValueError("brick bmin must not exceed bmax")
+        bmin_f32, bmax_f32 = _validate_bbox_f32(b["bmin"], b["bmax"], "brick bmin", "brick bmax")
         buf.extend(struct.pack("<QIIQ", key, 0, count, offset))
-        buf.extend(struct.pack("<3f", *bmin_arr.tolist()) + struct.pack("<3f", *bmax_arr.tolist()))
+        buf.extend(struct.pack("<3f", *bmin_f32.tolist()) + struct.pack("<3f", *bmax_f32.tolist()))
     _atomic_write(idx_path, lambda f: f.write(buf))
 
 
@@ -248,8 +260,13 @@ def _load_npy_f64(path: Path, name: str, root: Path | None = None) -> np.ndarray
         raise ValueError(f"cache path is not a regular file: {path}")
     mm = np.load(resolved, mmap_mode="r", allow_pickle=False)
     try:
+        if hasattr(mm, "files"):
+            raise ValueError(f"cache path {path} must be a .npy array, got .npz archive")
         return _as_real_f64(mm, name).copy()
     finally:
+        close_fn = getattr(mm, "close", None)
+        if callable(close_fn):
+            close_fn()
         mm_handle = getattr(mm, "_mmap", None)
         if mm_handle is not None:
             mm_handle.close()

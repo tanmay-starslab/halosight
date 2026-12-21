@@ -1249,7 +1249,7 @@ def generate_synthetic_halo_cube(
     """Generate a deterministic, realistic sparse radial halo u8/RGBA volume cube."""
     if isinstance(dim, bool) or not isinstance(dim, int) or dim <= 0:
         raise ValueError(f"synthetic cube dim must be positive, got {dim}")
-    if isinstance(channels, bool) or channels not in (1, 4):
+    if isinstance(channels, bool) or not isinstance(channels, int) or channels not in (1, 4):
         raise ValueError(f"synthetic generator supports channels=1 or 4, got {channels}")
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"synthetic seed must be an integer, got {seed!r}")
