@@ -196,11 +196,12 @@ void main() {
   if (uOrtho == 1) { o = vPos - d * (4.0 * uBoxHalf); }
   d = mix(d, mix(vec3(-1e-7), vec3(1e-7), step(vec3(0.0), d)), vec3(lessThan(abs(d), vec3(1e-7))));
   vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;
-  if (t1 <= t0) { fragColor = vec4(uBg, uAccW); return; }
-  float db0 = clamp(uDepthBounds.x, 0.0, 1.0), db1 = clamp(uDepthBounds.y, db0, 1.0);
+  if (!(uHalf.x > 0.0) || !(t1 > t0)) { fragColor = vec4(uBg, uAccW); return; }
+  float db0 = uDepthBounds.x >= 0.0 ? min(uDepthBounds.x, 1.0) : 0.0;
+  float db1 = uDepthBounds.y >= db0 ? min(uDepthBounds.y, 1.0) : (uDepthBounds.y < db0 ? db0 : 1.0);
   float ct0 = mix(t0, t1, db0), ct1 = mix(t0, t1, db1);
   t0 = ct0; t1 = ct1;
-  if (t1 <= t0 + 1e-6 * uHalf.x) { fragColor = vec4(uBg, uAccW); return; }
+  if (!(t1 > t0 + 1e-6 * uHalf.x)) { fragColor = vec4(uBg, uAccW); return; }
   /* vel3d: in a velocity view (uVq > 0) the gas layer is the velocity cube with its weight (uW*: n_H or an ion); a level
      is usable where both are resident */
   bool velMode = uVq > 0;
@@ -363,12 +364,38 @@ void main() {
    or 255 where any star texel has colour or real dust (c = 4: rgb > 0 or 0 < a < 255; a = 255 is the no-dust sentinel,
    handled in the shader), then dilated by one block, since a sample's trilinear corners reach one texel past its block */
 export function macroMax(d, n, c = 1, B = 8) {
-  if (B & (B - 1)) throw new Error("macroMax: B must be a power of two");
-  const sh = 31 - Math.clz32(B), M = Math.ceil(n / B), raw = new Uint8Array(M * M * M), out = new Uint8Array(M * M * M);
-  for (let z = 0, i = 0; z < n; z++) for (let y = 0; y < n; y++) {
+  if (!Number.isInteger(B) || B < 1 || B > 0x40000000 || (B & (B - 1)) !== 0) {
+    throw new Error("macroMax: B must be a power of two");
+  }
+  const nNum = typeof n === "boolean" ? NaN : Number(n);
+  if (!Number.isFinite(nNum) || nNum <= 0) return new Uint8Array(0);
+  const ni = Math.floor(nNum);
+  if (ni <= 0) return new Uint8Array(0);
+  const sh = 31 - Math.clz32(B), M = Math.ceil(ni / B), totalM = M * M * M;
+  if (!Number.isSafeInteger(totalM) || totalM > 0x7fffffff) {
+    throw new RangeError("macroMax: n is too large");
+  }
+  const raw = new Uint8Array(totalM), out = new Uint8Array(totalM);
+  if (!d || typeof d.length !== "number") { out.fill(255); return out; }
+  const len = d.length;
+  for (let z = 0, i = 0; z < ni; z++) for (let y = 0; y < ni; y++) {
     const row = ((z >> sh) * M + (y >> sh)) * M;
-    if (c === 1) for (let x = 0; x < n; x++, i++) { const v = d[i], k = row + (x >> sh); if (v > raw[k]) raw[k] = v; }
-    else for (let x = 0; x < n; x++, i += 4) if (d[i] | d[i + 1] | d[i + 2] || (d[i + 3] > 0 && d[i + 3] < 255)) raw[row + (x >> sh)] = 255;
+    if (c === 1) for (let x = 0; x < ni; x++, i++) {
+      const k = row + (x >> sh);
+      if (i >= len) { raw[k] = 255; continue; }
+      const rv = d[i];
+      if (!Number.isFinite(rv)) { raw[k] = 255; continue; }
+      const v = rv > 0 ? (rv >= 255 ? 255 : Math.ceil(rv)) : 0;
+      if (v > raw[k]) raw[k] = v;
+    } else for (let x = 0; x < ni; x++, i += 4) {
+      const k = row + (x >> sh);
+      if (i + 3 >= len) { raw[k] = 255; continue; }
+      const r0 = d[i], r1 = d[i + 1], r2 = d[i + 2], r3 = d[i + 3];
+      if (!Number.isFinite(r0) || !Number.isFinite(r1) || !Number.isFinite(r2) || !Number.isFinite(r3)
+        || r0 > 0 || r1 > 0 || r2 > 0 || (r3 > 0 && r3 < 255)) {
+        raw[k] = 255;
+      }
+    }
   }
   for (let z = 0; z < M; z++) for (let y = 0; y < M; y++) for (let x = 0; x < M; x++) {
     let m = 0;
@@ -381,9 +408,29 @@ export function macroMax(d, n, c = 1, B = 8) {
 /* RG bytes of the uMacro texture (M × M × 3M, slot l at z offset l M) from the macroMax arrays of the 3 gas and star slots;
    a missing array means "unknown" and is filled with 255, so nothing is skipped there */
 export function packMacro(gas, stars, M) {
-  const S = M * M * M, out = new Uint8Array(2 * 3 * S);
-  for (let l = 0; l < 3; l++) for (let i = 0; i < S; i++) {
-    out[2 * (l * S + i)] = gas[l] ? gas[l][i] : 255; out[2 * (l * S + i) + 1] = stars[l] ? stars[l][i] : 255; }
+  const mNum = typeof M === "boolean" ? NaN : Number(M);
+  if (!Number.isFinite(mNum) || mNum <= 0) return new Uint8Array(0);
+  const mInt = Math.floor(mNum);
+  if (mInt <= 0) return new Uint8Array(0);
+  const S = mInt * mInt * mInt;
+  if (!Number.isSafeInteger(S) || 6 * S > 0x7fffffff) {
+    throw new RangeError("packMacro: M is too large");
+  }
+  const out = new Uint8Array(2 * 3 * S);
+  const readByte = (arr, i) => {
+    if (!arr || typeof arr.length !== "number" || i >= arr.length) return 255;
+    const v = Number(arr[i]);
+    if (!Number.isFinite(v)) return 255;
+    return v <= 0 ? 0 : (v >= 255 ? 255 : v);
+  };
+  for (let l = 0; l < 3; l++) {
+    const gArr = gas ? gas[l] : null;
+    const sArr = stars ? stars[l] : null;
+    for (let i = 0; i < S; i++) {
+      out[2 * (l * S + i)] = readByte(gArr, i);
+      out[2 * (l * S + i) + 1] = readByte(sArr, i);
+    }
+  }
   return out;
 }
 
@@ -392,20 +439,29 @@ export function packMacro(gas, stars, M) {
    along the whole ray, so slot 0 stays L0/S0 (with the r_mask sphere) and only the two inner slots slide: the column
    of a pixel then does not change with zoom, and the finest levels still sharpen the view. */
 export function lodWindow(winIdx, column, prefix = "L") {
-  const all = [0, 1, 2, 3, 4].map(i => prefix + i);
-  return column && winIdx > 0 ? [all[0], ...all.slice(winIdx + 1, winIdx + 3)] : all.slice(winIdx, winIdx + 3);
+  const p = prefix == null ? "L" : String(prefix);
+  const raw = typeof winIdx === "boolean" ? NaN : Number(winIdx);
+  const idx = Number.isFinite(raw) ? Math.max(0, Math.min(2, Math.floor(raw))) : 0;
+  const all = [0, 1, 2, 3, 4].map(i => p + i);
+  return column && idx > 0 ? [all[0], ...all.slice(idx + 1, idx + 3)] : all.slice(idx, idx + 3);
 }
 
 /* Shader patch chain in which every target must exist: a replace that silently matches nothing would drop a
    declaration and blank the 3D view. strictPatch(src).replace(a, b)...src */
 export function strictPatch(src) {
+  if (typeof src !== "string") throw new TypeError("strictPatch: src must be a string");
   return {src, replace(a, b) {
-    if (!src.includes(a)) throw new Error(`raymarch.js patch target missing: ${String(a).slice(0, 80)}`);
+    if (typeof a !== "string" || a.length === 0 || !src.includes(a)) {
+      throw new Error(`raymarch.js patch target missing: ${String(a).slice(0, 80)}`);
+    }
     return strictPatch(src.replace(a, b)); }};
 }
 
 /* opts: {n} (cube size, default 256). Every sampler starts bound to an empty 1³ texture; the viewer binds levels. */
 export function makeMaterial(T, opts = {}) {
+  if (!T || typeof T !== "object") throw new TypeError("makeMaterial: THREE namespace is required");
+  const safeOpts = opts && typeof opts === "object" ? opts : {};
+  const rawN = typeof safeOpts.n === "boolean" ? NaN : Number(safeOpts.n);
   const e1 = new T.Data3DTexture(new Uint8Array(1), 1, 1, 1); e1.format = T.RedFormat; e1.needsUpdate = true;
   const e4 = new T.Data3DTexture(new Uint8Array(4), 1, 1, 1); e4.format = T.RGBAFormat; e4.needsUpdate = true;
   const lutTex = new T.DataTexture(new Uint8Array(256 * 4), 256, 1, T.RGBAFormat, T.UnsignedByteType);
@@ -416,7 +472,7 @@ export function makeMaterial(T, opts = {}) {
   const u = v => ({value: v}), V2 = (a, b) => new T.Vector2(a, b), V3 = (a, b, c) => new T.Vector3(a, b, c);
   const uniforms = {
     uGas0: u(e1), uGas1: u(e1), uGas2: u(e1), uW0: u(e1), uW1: u(e1), uW2: u(e1), uStar0: u(e4), uStar1: u(e4), uStar2: u(e4),
-    uHalf: u(V3(400, 100, 25)), uBoxHalf: u(400), uL1Half: u(100), uN: u(Number.isFinite(opts.n) && opts.n >= 1 ? opts.n : 256),
+    uHalf: u(V3(400, 100, 25)), uBoxHalf: u(400), uL1Half: u(100), uN: u(Number.isFinite(rawN) && rawN >= 1 ? rawN : 256),
     uGasHave: u(V3(0, 0, 0)), uWHave: u(V3(0, 0, 0)), uStarHave: u(V3(0, 0, 0)),
     uGasRange: u(V2(0, 1)), uWRange: u(V2(0, 1)), uStarRange0: u(V2(0, 1)), uStarRange1: u(V2(0, 1)), uStarRange2: u(V2(0, 1)),
     uMask0: u(400), uRedshift: u(0.0), uCamDisk: u(V3(0, 0, 1000)), uDepthBounds: u(V2(0, 1)), uOrtho: u(0), uCamDir: u(V3(0, 0, -1)), uMode: u(0), uKind: u(0), uWin: u(V2(0, 1)), uLut: u(lutTex),
@@ -492,7 +548,7 @@ void main() {
   d = mix(d, mix(vec3(-1e-7), vec3(1e-7), step(vec3(0.0), d)), vec3(lessThan(abs(d), vec3(1e-7))));
   vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;
   fragColor = vec4(0.0);
-  if (t1 <= t0) return;
+  if (!(uHalf.x > 0.0) || !(t1 > t0)) return;
   vec2 cp = capT(o, d); float ts = (cp.y > cp.x && cp.y > t0) ? clamp(cp.x, t0, t1) : t0;
   float ga = uSeg == 1 ? t0 : ts, gb = uSeg == 1 ? ts : t1;
   if (gb - ga <= 1e-4) return;
@@ -566,7 +622,7 @@ export function makeStoryMaterial(T, opts = {}) {
   Object.assign(base.uniforms, {uSeg: {value: 0}, uRayO: {value: V3(0, 0, 0)}, uRayN: {value: V3(0, 0, 1)},
     uCap: {value: new T.Vector4(0, 0, 0, 0.3)}, uFog: {value: new T.Vector2(0, 0)}, uFocus: {value: new T.Vector4(0, 0, 0, 0)}, uFocusDim: {value: 1},
     uVelRest: {value: new T.Vector2(1, 60)}, uKnee: {value: new T.Vector2(0.6, 1.0)}});
-  base.material.dispose();
+  base.material?.dispose?.();
   const mat = new T.ShaderMaterial({glslVersion: T.GLSL3, vertexShader: VERT, fragmentShader: FRAG_STORY, uniforms: base.uniforms,
     defines: {STORY: 1}, side: T.BackSide, transparent: true, depthWrite: false, depthTest: false,
     blending: T.CustomBlending, blendEquation: T.AddEquation, blendSrc: T.ConstantAlphaFactor, blendDst: T.OneMinusConstantAlphaFactor,

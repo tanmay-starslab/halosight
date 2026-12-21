@@ -17,15 +17,42 @@ function clampByte(v) {
   return v | 0;
 }
 
+function safeString(v) {
+  if (v == null || typeof v === "symbol") return "";
+  try {
+    return String(v);
+  } catch {
+    return "";
+  }
+}
+
 function parseFiniteNumber(v) {
-  if (v == null || typeof v === "boolean") return NaN;
-  if (typeof v === "string" && v.trim() === "") return NaN;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : NaN;
+  if (v == null || typeof v === "boolean" || typeof v === "symbol") return NaN;
+  try {
+    if (typeof v === "string" && v.trim() === "") return NaN;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : NaN;
+  } catch {
+    return NaN;
+  }
+}
+
+function uniqueTrimmedList(xs) {
+  if (!Array.isArray(xs)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const x of xs) {
+    const s = safeString(x).trim();
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+  }
+  return out;
 }
 
 function hashSeed(str) {
-  const s = String(str || "halosight");
+  const s = safeString(str) || "halosight";
   let h = 2166136261 >>> 0;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
@@ -46,14 +73,15 @@ function hashSeed(str) {
  * @param {boolean} [opts.includeStars=true] Whether to also generate the RGBA stellar placeholder cube
  */
 export function generateInstantHaloPrior(opts = {}) {
-  const t0 = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+  const now = () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+  const t0 = now();
   const safeOpts = opts && typeof opts === "object" ? opts : {};
   const rawN = parseFiniteNumber(safeOpts.n);
   const n = Number.isFinite(rawN) && rawN > 0 ? Math.max(16, Math.min(64, Math.round(rawN))) : 32;
-  const field = String(safeOpts.field || "nH").trim() || "nH";
-  const scale = (String(safeOpts.scale || "CGM").trim() || "CGM").toUpperCase();
+  const field = safeString(safeOpts.field).trim() || "nH";
+  const scale = (safeString(safeOpts.scale).trim() || "CGM").toUpperCase();
   const includeStars = safeOpts.includeStars !== false;
-  const seed = hashSeed(`${safeOpts.datasetId || "default"}:${scale}`);
+  const seed = hashSeed(`${safeString(safeOpts.datasetId) || "default"}:${scale}`);
   const phaseA = ((seed & 0xff) / 255) * Math.PI * 2;
   const phaseB = (((seed >>> 8) & 0xff) / 255) * Math.PI * 2;
 
@@ -140,7 +168,7 @@ export function generateInstantHaloPrior(opts = {}) {
     }
   }
 
-  const t1 = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+  const t1 = now();
   const elapsedMs = t1 - t0;
   return {
     stage: LOD_STAGE_INSTANT_PRIOR,
@@ -162,14 +190,14 @@ export function formatLodStatusDescriptor(stage, opts = {}) {
   const rawN = parseFiniteNumber(safeOpts.resolution);
   const n = Number.isFinite(rawN) && rawN > 0 ? Math.round(rawN) : 0;
   const size = n ? `${n}³` : "";
-  const level = safeOpts.level ? String(safeOpts.level).trim() : "";
+  const level = safeOpts.level ? safeString(safeOpts.level).trim() : "";
   const shown = [level, size].filter(Boolean).join(" ");
   const rawProgress = parseFiniteNumber(safeOpts.progress);
   const safeProgress = Number.isFinite(rawProgress) ? Math.max(0, Math.min(1, rawProgress)) : 0;
   const pct = Math.round(safeProgress * 100);
-  const rawField = safeOpts.fieldLabel ? String(safeOpts.fieldLabel).trim() : "";
+  const rawField = safeOpts.fieldLabel ? safeString(safeOpts.fieldLabel).trim() : "";
   const fieldLabel = rawField ? `${rawField} ` : "";
-  const list = xs => (Array.isArray(xs) ? [...new Set(xs.map(x => String(x ?? "").trim()).filter(Boolean))].join(", ") : "");
+  const list = xs => uniqueTrimmedList(xs).join(", ");
   const base = {stage, level, resolution: n, offline: false};
 
   if (stage === LOD_STAGE_FULL_256) {
@@ -197,7 +225,7 @@ export function formatLodStatusDescriptor(stage, opts = {}) {
 
 const levelIndex = L => {
   if (typeof L === "number") return Number.isFinite(L) && L >= 0 ? L : -1;
-  const m = /^[A-Za-z]?(\d+)$/.exec(String(L ?? "").trim());
+  const m = /^[A-Za-z]?(\d+)$/.exec(safeString(L).trim());
   if (!m) return -1;
   const idx = Number(m[1]);
   return Number.isFinite(idx) && idx >= 0 ? idx : -1;
@@ -215,14 +243,14 @@ export function lodProgressState(items, progress = 0) {
   if (!valid.length) return null;
   const rawProgress = parseFiniteNumber(progress);
   const safeProgress = Number.isFinite(rawProgress) ? Math.max(0, Math.min(1, rawProgress)) : 0;
-  const names = xs => [...new Set(xs.map(x => String(x.level ?? "").trim()).filter(Boolean))];
+  const names = xs => uniqueTrimmedList(xs.map(x => x.level));
   const bound = valid.filter(x => x.own && x.real).sort((a, b) => levelIndex(a.level) - levelIndex(b.level));
   const top = bound[bound.length - 1];
   const pending = valid.filter(x => !x.real && !x.failed), bad = valid.filter(x => x.failed);
   if (!top) return pending.length ? {stage: LOD_STAGE_INSTANT_PRIOR, opts: {progress: safeProgress}} : null;
   const rawN = parseFiniteNumber(top.n);
   const resolution = Number.isFinite(rawN) && rawN > 0 ? Math.round(rawN) : 0;
-  const at = {level: String(top.level ?? "").trim(), resolution};
+  const at = {level: safeString(top.level).trim(), resolution};
   if (pending.length) return {stage: LOD_STAGE_PREVIEW_64, opts: {...at, progress: safeProgress, pending: names(pending)}};
   if (bad.length) return {stage: LOD_STAGE_PARTIAL, opts: {...at, failed: names(bad)}};
   return {stage: LOD_STAGE_FULL_256, opts: at};
@@ -240,44 +268,70 @@ export function lodProgressState(items, progress = 0) {
  */
 export function createLodQueue(cfg) {
   const safeCfg = cfg && typeof cfg === "object" ? cfg : {};
-  const {isReady, isPending, fetch, isStopped = () => false} = safeCfg;
+  const isReadyFn = typeof safeCfg.isReady === "function" ? safeCfg.isReady : () => false;
+  const isPendingFn = typeof safeCfg.isPending === "function" ? safeCfg.isPending : () => false;
+  const fetchFn = typeof safeCfg.fetch === "function" ? safeCfg.fetch : null;
+  const isStoppedFn = typeof safeCfg.isStopped === "function" ? safeCfg.isStopped : () => false;
+  const onLoadedFn = typeof safeCfg.onLoaded === "function" ? safeCfg.onLoaded : null;
+  const onFailedFn = typeof safeCfg.onFailed === "function" ? safeCfg.onFailed : null;
+  const onSettledFn = typeof safeCfg.onSettled === "function" ? safeCfg.onSettled : null;
   const rawPar = parseFiniteNumber(safeCfg.par);
   const par = Number.isFinite(rawPar) && rawPar >= 1 ? Math.floor(rawPar) : 1;
   const toDelay = (v, fallback) => {
     const n = parseFiniteNumber(v);
     return n >= 0 ? n : fallback;
   };
+  const MAX_TIMER_MS = 2147483647;
   const retryDelayMs = toDelay(safeCfg.retryDelayMs, 3000);
   const cooldownMs = toDelay(safeCfg.cooldownMs, 250);
-  const setTimer = safeCfg.setTimer || setTimeout;
-  const clearTimer = safeCfg.clearTimer || (safeCfg.setTimer ? null : clearTimeout);
+  const hasCustomTimer = typeof safeCfg.setTimer === "function";
+  const setTimer = hasCustomTimer ? safeCfg.setTimer : setTimeout;
+  const clearTimer = typeof safeCfg.clearTimer === "function" ? safeCfg.clearTimer : (hasCustomTimer ? null : clearTimeout);
   let plan = [], planSet = new Set(), first = new Set(), active = 0, planEpoch = 0;
   const failed = new Map(), waiters = new Map(), tries = new Map(), cool = new Map(), spins = new Map();
   const timers = new Set();
 
   function schedule(fn, ms) {
     let done = false;
+    const delay = Number.isFinite(ms) && ms > 0 ? Math.min(ms, MAX_TIMER_MS) : 0;
     let id;
     id = setTimer(() => {
       done = true;
       if (id !== undefined && id !== null) timers.delete(id);
       fn();
-    }, ms);
+    }, delay);
     if (!done && id !== undefined && id !== null) timers.add(id);
     return id;
   }
   function clearScheduledTimers() {
     if (clearTimer) {
-      for (const id of timers) clearTimer(id);
+      try {
+        for (const id of timers) clearTimer(id);
+      } finally {
+        timers.clear();
+      }
+      return;
     }
     timers.clear();
+  }
+  function cancelAllWaiters(reason) {
+    const err = Object.assign(new Error(reason), {cancelled: true});
+    const pending = Array.from(waiters.values());
+    waiters.clear();
+    for (const ws of pending) {
+      for (const [, rej] of ws) rej(err);
+    }
+  }
+  function stopCleanup() {
+    clearScheduledTimers();
+    cancelAllWaiters("queue stopped");
   }
   // A fetch that resolves or is cancelled while its key is still not ready must not be re-requested in the same
   // microtask chain: that spun the main thread forever. Two quick re-requests are allowed (a view change can cancel
   // and re-ask), then the key is held out of pump() for a beat.
   function hold(key) {
-    if (isStopped() || !planSet.has(key)) return;
-    if (isReady(key)) { spins.delete(key); return; }
+    if (isStoppedFn() || !planSet.has(key)) return;
+    if (isReadyFn(key)) { spins.delete(key); return; }
     const n = (spins.get(key) || 0) + 1; spins.set(key, n);
     if (n <= 2 || cool.has(key)) return;
     const token = {};
@@ -285,62 +339,111 @@ export function createLodQueue(cfg) {
     cool.set(key, token);
     schedule(() => {
       if (cool.get(key) === token) cool.delete(key);
-      if (!isStopped() && planEpoch === epoch) pump();
+      if (!isStoppedFn() && planEpoch === epoch) pump();
     }, cooldownMs);
   }
   function settle(key, err) {
     const ws = waiters.get(key); if (!ws) return; waiters.delete(key);
-    for (const [res, rej] of ws) (err ? rej(err) : res());
+    for (const [res, rej] of ws) {
+      if (err) rej(err);
+      else res();
+    }
   }
   function wait(key) {
-    if (isReady(key)) return Promise.resolve();
+    if (key == null || (typeof key === "string" && key.trim() === "")) {
+      return Promise.reject(Object.assign(new Error("invalid queue key"), {cancelled: true}));
+    }
+    if (isReadyFn(key)) return Promise.resolve();
     if (failed.has(key)) return Promise.reject(failed.get(key));
-    if (isStopped()) {
-      clearScheduledTimers();
+    if (isStoppedFn()) {
+      stopCleanup();
       return Promise.reject(Object.assign(new Error("queue stopped"), {cancelled: true}));
     }
     return new Promise((res, rej) => { if (!waiters.has(key)) waiters.set(key, []); waiters.get(key).push([res, rej]); });
   }
   function pump() {
-    if (isStopped()) { clearScheduledTimers(); return; }
+    if (isStoppedFn()) { stopCleanup(); return; }
+    if (!fetchFn) return;
+    const epoch = planEpoch;
     for (const key of plan) {
-      if (isReady(key) || isPending(key) || failed.has(key) || cool.has(key)) continue;
+      if (isStoppedFn()) { stopCleanup(); return; }
+      if (epoch !== planEpoch) return;
+      if (isReadyFn(key) || isPendingFn(key) || failed.has(key) || cool.has(key)) continue;
       const isFirst = first.has(key); if (!isFirst && active >= par) break;
       active++;
       let req;
       try {
-        req = Promise.resolve(fetch(key, isFirst ? 0 : 1));
+        req = Promise.resolve(fetchFn(key, isFirst ? 0 : 1));
       } catch (err) {
         req = Promise.reject(err);
       }
       req.then(() => {
-        if (isStopped()) { clearScheduledTimers(); settle(key, Object.assign(new Error("queue stopped"), {cancelled: true})); return; }
+        if (isStoppedFn()) { stopCleanup(); return; }
         if (!planSet.has(key)) return;
-        safeCfg.onLoaded?.(key); settle(key, null); hold(key);
+        let loadErr = null;
+        if (onLoadedFn) {
+          try {
+            onLoadedFn(key);
+          } catch (err) {
+            loadErr = err;
+          }
+        }
+        settle(key, loadErr);
+        hold(key);
       }, x => {
-        if (isStopped()) { clearScheduledTimers(); settle(key, Object.assign(new Error("queue stopped"), {cancelled: true})); return; }
+        if (isStoppedFn()) { stopCleanup(); return; }
         if (!planSet.has(key)) return;
         if (x?.cancelled) { settle(key, x); hold(key); return; }
-        failed.set(key, x); safeCfg.onFailed?.(key, x); settle(key, x);
+        failed.set(key, x);
+        if (onFailedFn) {
+          try {
+            onFailedFn(key, x);
+          } catch {
+            // Preserve the fetch error for waiters and retry scheduling even if onFailed throws.
+          }
+        }
+        settle(key, x);
         const n = (tries.get(key) || 0) + 1; tries.set(key, n);
-        const epoch = planEpoch;
+        const retryEpoch = planEpoch;
         if (!isFirst && n <= 2) {
           schedule(() => {
-            if (!isStopped() && planEpoch === epoch && failed.get(key) === x) {
+            if (!isStoppedFn() && planEpoch === retryEpoch && failed.get(key) === x) {
               failed.delete(key);
               pump();
             }
           }, retryDelayMs * n);
         }
-      }).finally(() => { active = Math.max(0, active - 1); if (isStopped()) { clearScheduledTimers(); return; } safeCfg.onSettled?.(); pump(); });
+      }).finally(() => {
+        active = Math.max(0, active - 1);
+        if (isStoppedFn()) { stopCleanup(); return; }
+        if (onSettledFn) {
+          try {
+            onSettledFn();
+          } catch {
+            // Keep queue pumping if the observer callback throws.
+          }
+        }
+        pump();
+      });
     }
   }
   function setPlan(keys, firstKeys = []) {
-    const nextPlan = Array.isArray(keys)
-      ? [...new Set(keys.filter(k => k != null && (typeof k !== "string" || k.trim() !== "")))]
-      : [];
-    const nextPlanSet = new Set(nextPlan);
-    const nextFirst = Array.isArray(firstKeys) ? firstKeys.filter(k => nextPlanSet.has(k)) : [];
+    const nextPlanSet = new Set();
+    const nextPlan = [];
+    if (Array.isArray(keys)) {
+      for (const k of keys) {
+        if (k != null && (typeof k !== "string" || k.trim() !== "") && !nextPlanSet.has(k)) {
+          nextPlanSet.add(k);
+          nextPlan.push(k);
+        }
+      }
+    }
+    const nextFirst = new Set();
+    if (Array.isArray(firstKeys)) {
+      for (const k of firstKeys) {
+        if (nextPlanSet.has(k)) nextFirst.add(k);
+      }
+    }
     for (const [key, ws] of waiters) if (!nextPlanSet.has(key)) {
       waiters.delete(key);
       for (const w of ws) w[1](Object.assign(new Error("superseded by a newer view"), {cancelled: true}));
@@ -348,7 +451,7 @@ export function createLodQueue(cfg) {
     for (const key of tries.keys()) if (!nextPlanSet.has(key)) tries.delete(key);
     clearScheduledTimers();
     planEpoch++;
-    plan = nextPlan; planSet = nextPlanSet; first = new Set(nextFirst); failed.clear(); cool.clear(); spins.clear(); pump();
+    plan = nextPlan; planSet = nextPlanSet; first = nextFirst; failed.clear(); cool.clear(); spins.clear(); pump();
   }
   return {setPlan, pump, wait, failed, get plan() { return plan.slice(); }, get active() { return active; }};
 }
