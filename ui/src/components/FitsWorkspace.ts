@@ -453,12 +453,16 @@ export function sampleColorbarStretchFraction(
   vHi: number,
   frac: number,
 ): number {
-  const clampedFrac = Math.max(0, Math.min(1, frac));
+  const clampedFrac = Number.isNaN(frac) ? 0 : frac <= 0 ? 0 : frac >= 1 ? 1 : frac;
   if (!stretchCtx || !Number.isFinite(vLo) || !Number.isFinite(vHi) || vHi <= vLo) {
     return clampedFrac;
   }
-  const val = vLo + clampedFrac * (vHi - vLo);
-  return Math.max(0, Math.min(1, evalStretchValue(stretchCtx, val)));
+  const span = vHi - vLo;
+  const val = Number.isFinite(span)
+    ? vLo + clampedFrac * span
+    : vLo * (1 - clampedFrac) + vHi * clampedFrac;
+  const out = evalStretchValue(stretchCtx, val);
+  return Number.isFinite(out) ? Math.max(0, Math.min(1, out)) : 0;
 }
 
 /** Paint a vertical colorbar ramp consistent with `evalStretchValue` and `sampleColorbarStretchFraction`. */

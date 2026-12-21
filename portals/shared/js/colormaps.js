@@ -38,16 +38,17 @@ export const VEL_STOPS = {
 };
 export const VEL_NAMES = {signed: ["tng_vel", "tng_vel_po", "tng_vel_teal"], unsigned: ["tng_speed", "magma", "inferno", "viridis", "plasma", "cividis", "turbo", "grey"]};
 export function lut(name, n = 256) {      // -> Uint8Array(n*4) RGBA
-  if (n <= 0) return new Uint8Array(0);
+  const count = Number.isFinite(n) ? Math.floor(n) : 0;
+  if (count <= 0) return new Uint8Array(0);
   const key = Object.prototype.hasOwnProperty.call(ALIASES, name) ? ALIASES[name] : name;
   const hex =
     (Object.prototype.hasOwnProperty.call(STOPS, key) ? STOPS[key] : null) ||
     (Object.prototype.hasOwnProperty.call(VEL_STOPS, key) ? VEL_STOPS[key] : null) ||
     STOPS.tng_dusk;
-  const m = hex.length / 8, out = new Uint8Array(n * 4);
+  const m = hex.length / 8, out = new Uint8Array(count * 4);
   const c = (i, j) => parseInt(hex.substr(8 * i + 2 * j, 2), 16);     // j = 0: entry index, 1..3: R, G, B
-  const denom = Math.max(1, n - 1);
-  for (let k = 0, i = 0; k < n; k++) {
+  const denom = Math.max(1, count - 1);
+  for (let k = 0, i = 0; k < count; k++) {
     const x = (k / denom) * 255;
     while (i < m - 2 && c(i + 1, 0) < x) i++;
     const a = c(i, 0), b = c(i + 1, 0), f = b > a ? (x - a) / (b - a) : 0;
@@ -57,7 +58,7 @@ export function lut(name, n = 256) {      // -> Uint8Array(n*4) RGBA
   return out;
 }
 export function cssGradient(name, n = 9) {   // CSS linear-gradient stops for legends
-  const count = Math.max(2, n);
+  const count = Number.isFinite(n) ? Math.max(2, Math.floor(n)) : 9;
   const L = lut(name), s = [];
   for (let i = 0; i < count; i++) {
     const k = Math.round((i / (count - 1)) * 255) * 4;

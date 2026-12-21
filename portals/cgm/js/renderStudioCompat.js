@@ -404,10 +404,12 @@ export function attachRenderStudioParity(ctx) {
     const out = new Uint8Array(256 * 4);
     const base = typeof lut === "function" ? lut(cmapId, 256) : null;
     if (!base || base.length < 256 * 4) return out;
-    const g = Math.max(0.25, Math.min(3.5, Number(gammaVal) || 1.0));
+    const rawGamma = gammaVal === null || gammaVal === undefined || gammaVal === "" ? NaN : Number(gammaVal);
+    const g = Number.isFinite(rawGamma) && rawGamma !== 0 ? Math.max(0.25, Math.min(3.5, rawGamma)) : 1.0;
     const isLin = scaleMode === "linear";
     const isoOn = Boolean(isoEnabled);
-    const isoT = Math.max(0.02, Math.min(0.98, Number(isoThreshold) || 0.45));
+    const rawIso = isoThreshold === null || isoThreshold === undefined || isoThreshold === "" ? NaN : Number(isoThreshold);
+    const isoT = Number.isFinite(rawIso) ? Math.max(0.02, Math.min(0.98, rawIso)) : 0.45;
     for (let i = 0; i < 256; i++) {
       let t = i / 255;
       if (isLin) t = Math.pow(t, 0.72);
