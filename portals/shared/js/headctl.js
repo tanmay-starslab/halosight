@@ -20,11 +20,30 @@ import {handController, arbiter, pickJob, decideQuick, governor} from "./handmat
 import {gpuLite} from "./liquidbg.js?v=20261124c";
 import {tier} from "./tier.js?v=20261124c";
 
-export const isTilt = () => matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches;
-const reduced = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
+const mq = q => (typeof matchMedia === "function" ? Boolean(matchMedia(q)?.matches) : false);
+export const isTilt = () => mq("(pointer: coarse)") && !mq("(any-pointer: fine)");
+const reduced = () => mq("(prefers-reduced-motion: reduce)");
 const VENDOR = new URL("../vendor/mediapipe/", import.meta.url).href;
 const portalToken = () => (typeof window !== "undefined" && typeof window.__CGS_PORTAL_TOKEN__ === "string" ? window.__CGS_PORTAL_TOKEN__.trim() : "");
 const NO_FACE_MS = 60000, CAL_MS = 600, FACE_W = 256, HAND_W = 192;
+const POSE_MAX_DEG = 180, POSE_MAX_CM = 200, POSE_MIN_Z = 1, POSE_MAX_Z = 500;
+const ORBIT_MAX_DEG = 180, ORBIT_MIN_ZOOM = 0.05, ORBIT_MAX_ZOOM = 20;
+const WINDOW_MAX_H = 1.5, WINDOW_MIN_Z = 0.4, WINDOW_MAX_Z = 2.5;
+const HAND_MAX_STEP_DEG = 180, HAND_MAX_REM_DEG = 360, HAND_MAX_STEP_LOGZ = 4, HAND_MAX_REM_LOGZ = 8;
+const clampFinite = (v, lo, hi, fallback) => (Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : fallback);
+const validMatrix16 = m => Array.isArray(m) && m.length === 16 && m.every(Number.isFinite);
+function sanitizePose(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if (!Number.isFinite(raw.yaw) || !Number.isFinite(raw.pitch) || !Number.isFinite(raw.x) || !Number.isFinite(raw.y) || !Number.isFinite(raw.z)) return null;
+  return {
+    yaw: Math.min(POSE_MAX_DEG, Math.max(-POSE_MAX_DEG, raw.yaw)),
+    pitch: Math.min(POSE_MAX_DEG, Math.max(-POSE_MAX_DEG, raw.pitch)),
+    roll: Number.isFinite(raw.roll) ? Math.min(POSE_MAX_DEG, Math.max(-POSE_MAX_DEG, raw.roll)) : 0,
+    x: Math.min(POSE_MAX_CM, Math.max(-POSE_MAX_CM, raw.x)),
+    y: Math.min(POSE_MAX_CM, Math.max(-POSE_MAX_CM, raw.y)),
+    z: Math.min(POSE_MAX_Z, Math.max(POSE_MIN_Z, raw.z)),
+  };
+}
 export const PRIVACY = "Your camera video stays on your device.";
 const GUIDE_MS = 6000;
 const GUIDE = [["HEAD", "Turn head", "look around"], ["HAND", "Move hand", "rotate"], ["PINCH", "Pinch, pull", "zoom"], ["SWIPE", "Swipe", "next sightline"],
@@ -101,10 +120,15 @@ let preferTilt = false, pending = false, pendingBtn = null, pendingGen = 0;   //
 
 /** The View card's Hands-free button was pressed: start at once, or stop. */
 export function toggle(viewer, btn) {
-  if (!document.getElementById("hc-css")) { const st = document.createElement("style"); st.id = "hc-css"; st.textContent = CSS; document.head.appendChild(st); }
+  if (!document.getElementById("hc-css") && document.head) { const st = document.createElement("style"); st.id = "hc-css"; st.textContent = CSS; document.head.appendChild(st); }
   if (S || pending) { stop(); return; }
   clearFlash();
-  go(viewer, btn);
+  void go(viewer, btn).catch(x => {
+    pending = false; pendingBtn = null;
+    if (!x?.hc) console.warn("head control:", x);
+    btn?.setAttribute?.("aria-pressed", "false");
+    flash(viewer, x?.hc || MSG.unsupported);
+  });
 }
 
 function el(html) { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstChild; }
@@ -138,53 +162,95 @@ function makePill(viewer, tilt) {
     <button type="button" class="hc-x" aria-label="Stop hands-free tracking" data-tooltip="Stop hands-free (Esc)">${ICON_CLOSE}</button></div>`);
   viewer.el.append(ind); return {ind, off: () => {}};
 }
-let flashBox = null;
-function clearFlash() { if (flashBox) { flashBox.off(); flashBox.ind.remove(); flashBox = null; } }
+let flashBox = null, flashTimer = 0;
+function clearFlash() {
+  if (flashTimer) { clearTimeout(flashTimer); flashTimer = 0; }
+  if (flashBox) { try { flashBox.off(); } catch {} try { flashBox.ind.remove(); } catch {} flashBox = null; }
+}
 function flash(viewer, msg) {   // a short message in the stage pill that clears itself (no session: no buttons)
-  clearFlash(); if (!viewer?.el?.isConnected) return;
+  clearFlash();
+  if (!viewer?.el?.isConnected) { emitState({ active: false, starting: false, error: msg, status: msg }); return; }
   const f = flashBox = makePill(viewer, true); f.ind.classList.add("idle", "off"); f.ind.querySelector(".hc-m span").textContent = "Hands-free";
-  say(f.ind, msg, true); emitState({ active: false, error: msg, status: msg });
-  setTimeout(() => { if (flashBox === f) clearFlash(); }, 6000); }
+  say(f.ind, msg, true); emitState({ active: false, starting: false, error: msg, status: msg });
+  flashTimer = setTimeout(() => { if (flashBox === f) clearFlash(); }, 6000); }
 /** Step 1 of the capability check: no permission prompt (enumerateDevices lists kinds even without labels). */
-const quick = viewer => (navigator.mediaDevices?.enumerateDevices ? navigator.mediaDevices.enumerateDevices().then(L => L.some(d => d.kind === "videoinput")).catch(() => null) : Promise.resolve(false))
-  .then(hasCam => decideQuick({touch: isTilt(), tier: tier() || "mid", cores: navigator.hardwareConcurrency || 4, mem: navigator.deviceMemory, w: innerWidth, h: innerHeight, hasCam,
-    movingMs: viewer?.stats?.calibration?.moving_exact_ms || 0}));
+async function quick(viewer) {
+  let hasCam = false;
+  const md = typeof navigator !== "undefined" ? navigator.mediaDevices : null;
+  if (md && typeof md.enumerateDevices === "function") {
+    try {
+      const L = await md.enumerateDevices();
+      hasCam = Array.isArray(L) ? L.some(d => d && d.kind === "videoinput") : null;
+    } catch {
+      hasCam = null;
+    }
+  }
+  const nav = typeof navigator !== "undefined" ? navigator : {};
+  return decideQuick({
+    touch: isTilt(),
+    tier: tier() || "mid",
+    cores: nav.hardwareConcurrency || 4,
+    mem: nav.deviceMemory,
+    w: typeof innerWidth === "number" ? innerWidth : 1024,
+    h: typeof innerHeight === "number" ? innerHeight : 768,
+    hasCam,
+    movingMs: viewer?.stats?.calibration?.moving_exact_ms || 0,
+  });
+}
 
 /* touch: Tilt straight from the click when it is the known choice (iOS asks for motion permission only from a tap);
    otherwise the quick signals pick camera or Tilt */
 async function go(viewer, btn) {
+  if (!viewer?.el) { btn?.setAttribute?.("aria-pressed", "false"); emitState({ active: false, starting: false, error: MSG.unsupported, status: MSG.unsupported }); return; }
   const touch = isTilt();
-  if (touch && preferTilt) { start(viewer, btn, true); return; }
+  if (touch && preferTilt) { await start(viewer, btn, true); return; }
+  if (!touch && (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia)) {
+    btn?.setAttribute?.("aria-pressed", "false");
+    flash(viewer, MSG.unsupported);
+    return;
+  }
   const gen = ++pendingGen;
   pending = true; pendingBtn = btn;
-  btn.setAttribute("aria-pressed", "true");
+  btn?.setAttribute?.("aria-pressed", "true");
   emitState({ active: false, starting: true, status: "Starting camera..." });
-  const q = await quick(viewer).finally(() => { if (pendingGen === gen) { pending = false; pendingBtn = null; } });
+  let q;
+  try { q = await quick(viewer); }
+  catch (x) {
+    if (pendingGen === gen) { pending = false; pendingBtn = null; }
+    if (S || pendingGen !== gen) return;
+    btn?.setAttribute?.("aria-pressed", "false");
+    flash(viewer, x?.hc || MSG.unsupported);
+    return;
+  } finally { if (pendingGen === gen) { pending = false; pendingBtn = null; } }
   if (S || pendingGen !== gen) return;
-  if (!touch && q.camera === "none") { btn.setAttribute("aria-pressed", "false"); flash(viewer, MSG.nocam); return; }
+  if (!touch && q.camera === "none") { btn?.setAttribute?.("aria-pressed", "false"); flash(viewer, MSG.nocam); return; }
   const tilt = touch && q.def === "tilt";
-  start(viewer, btn, tilt, q.camera === "slow" && !tilt, !tilt && q.hands !== false);
+  await start(viewer, btn, tilt, q.camera === "slow" && !tilt, !tilt && q.hands !== false);
 }
 
 function say(box, t, bad = false) {
-  if (S?.box === box && S.toasting) { S.keep = [t, bad]; return; }   // shown once the toast ends
-  const s = box?.querySelector(".hc-st"); if (s) { s.textContent = t; s.classList.toggle("bad", bad); } }
+  if (!box) return;
+  if (S && S.box === box && S.toasting) { S.keep = [t, bad]; return; }   // shown once the toast ends
+  const s = box.querySelector(".hc-st"); if (s) { s.textContent = t; s.classList.toggle("bad", bad); } }
 
 async function start(viewer, btn, tilt, slow = false, handsOn = !tilt) {
-  btn.setAttribute("aria-pressed", "true"); clearFlash();
+  btn?.setAttribute?.("aria-pressed", "true"); clearFlash();
   const pl = makePill(viewer, tilt), box = pl.ind;
   const T = tilt ? {face: true, hands: false} : {face: true, hands: !!handsOn};
   const s = {viewer, btn, box, tilt, track: tilt ? "tilt" : T.hands ? "both" : "head", T, slow, mode: "orbit", sens: 1, invert: false, preview: true, ref: null, cal: [], calT: 0, base: null, set: null,
-    last: null, lastSeen: performance.now(), filt: ["yaw", "pitch", "x", "y", "z"].map(() => oneEuro(reduced() ? {minCutoff: 0.4, beta: 0.004} : {minCutoff: 0.9, beta: 0.012})),
+    last: null, lastPoseT: null, lastSeen: performance.now(), filt: ["yaw", "pitch", "x", "y", "z"].map(() => oneEuro(reduced() ? {minCutoff: 0.4, beta: 0.004} : {minCutoff: 0.9, beta: 0.012})),
     hc: handController(), arb: arbiter(), ctrl: T.face ? "head" : "hand", hand: "none", fps: 24, bench: null,
-    stream: null, video: null, worker: null, busy: false, offs: [pl.off]};
-  const bg = window.__liquidBg?.explorer?.handle; if (bg) { bg.pause("handsfree"); s.offs.push(() => bg.resume("handsfree")); }
+    stream: null, video: null, worker: null, vfcId: 0, camRafId: 0, initTimer: 0, abortInit: null, busy: false, offs: [pl.off]};
+  const bg = typeof window !== "undefined" ? window.__liquidBg?.explorer?.handle : null;
+  if (bg) { bg.pause("handsfree"); s.offs.push(() => bg.resume("handsfree")); }
   S = s; s.starting = true; ui(s); watch(s); emitState();   // watched while it loads too: leaving the tab mid-start still turns the camera off
-  try { tilt ? await startTilt(s) : await startCam(s); }
-  catch (x) { if (S !== s) return; S = null; if (!x?.hc) console.warn("head control:", x); release(s); btn.setAttribute("aria-pressed", "false"); flash(viewer, x?.hc || MSG.unsupported); return; }
-  if (S !== s) { release(s); return; }
-  s.starting = false;
-  if (s.video) { s.video.hidden = !s.preview; box.querySelector(".hc-cam").appendChild(s.video); }
+  try {
+    tilt ? await startTilt(s) : await startCam(s);
+    if (S !== s) { release(s); return; }
+    s.starting = false;
+    if (s.video) { s.video.hidden = !s.preview; box.querySelector(".hc-cam")?.appendChild(s.video); }
+  }
+  catch (x) { if (S !== s) { release(s); return; } S = null; if (!x?.hc) console.warn("head control:", x); release(s); btn?.setAttribute?.("aria-pressed", "false"); flash(viewer, x?.hc || MSG.unsupported); return; }
   if (!s.ref && !s.slow) say(box, tilt ? MSG.tiltCentre : MSG.centre);
   emitState();
 }
@@ -212,45 +278,124 @@ async function mainTracker() {
   if (!window.Vision) await add(VENDOR + "vision_bundle.js", true);
   if (!window.HeadTrack) await add(new URL("./headworker.js", import.meta.url).href, false);
   const w = {onmessage: null, onerror: null, dead: false, main: true,
-    postMessage(d) { window.HeadTrack(d).then(r => { if (r && !w.dead) w.onmessage?.({data: r}); }); }, terminate() { w.dead = true; }};
+    postMessage(d) {
+      Promise.resolve()
+        .then(() => window.HeadTrack(d))
+        .then(
+          r => { if (r && !w.dead) w.onmessage?.({data: r}); },
+          e => { if (!w.dead) w.onmessage?.({data: {type: "error", message: String(e?.message || e || "Tracking failed")}}); }
+        );
+    },
+    terminate() { w.dead = true; }};
   return w;
 }
 async function startCam(s) {
   const main = typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined";
-  if (!navigator.mediaDevices?.getUserMedia || (!main && typeof createImageBitmap === "undefined")) throw {hc: MSG.unsupported};
+  const md = typeof navigator !== "undefined" ? navigator.mediaDevices : null;
+  if (!md || typeof md.getUserMedia !== "function" || (!main && typeof createImageBitmap === "undefined")) throw {hc: MSG.unsupported};
   say(s.box, s.slow ? MSG.slow : "Loading");
   s.fps = main ? 10 : gpuLite() ? 18 : 24; s.main = main;
   s.gov = governor({touch: isTilt(), both: s.T.face && s.T.hands, tier: tier() || "mid"});
-  try { s.stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: "user", width: {ideal: 320}, height: {ideal: 240}, frameRate: {ideal: s.fps, max: 30}}}); }
-  catch (x) { const n = x?.name; throw {hc: n === "NotAllowedError" || n === "SecurityError" ? MSG.denied : n === "NotFoundError" || n === "OverconstrainedError" ? MSG.nocam : MSG.busy}; }
+  let stream;
+  try { stream = await md.getUserMedia({audio: false, video: {facingMode: "user", width: {ideal: 320}, height: {ideal: 240}, frameRate: {ideal: s.fps, max: 30}}}); }
+  catch (x) {
+    const n = x?.name;
+    throw {hc: n === "NotAllowedError" || n === "PermissionDeniedError" || n === "SecurityError" ? MSG.denied : n === "NotFoundError" || n === "DevicesNotFoundError" || n === "OverconstrainedError" ? MSG.nocam : MSG.busy};
+  }
+  if (!stream || typeof stream.getTracks !== "function") throw {hc: MSG.busy};
+  if (typeof stream.getVideoTracks === "function" && stream.getVideoTracks().length === 0) {
+    for (const t of stream.getTracks()) { try { t.stop(); } catch {} }
+    throw {hc: MSG.nocam};
+  }
+  if (S !== s) {
+    for (const t of stream.getTracks()) { try { t.stop(); } catch {} }
+    return;
+  }
+  s.stream = stream;
   const v = s.video = document.createElement("video"); v.muted = true; v.playsInline = true; v.autoplay = true; v.srcObject = s.stream; v.setAttribute("aria-hidden", "true");
-  await v.play().catch(() => {});
-  const w = s.worker = main ? await mainTracker() : new Worker(new URL("./headworker.js", import.meta.url));
+  if (typeof v.play === "function") await v.play().catch(() => {});
+  if (S !== s) return;
+  let w;
+  try { w = s.worker = main ? await mainTracker() : new Worker(new URL("./headworker.js", import.meta.url)); }
+  catch (x) { throw x?.hc ? x : {hc: MSG.load}; }
+  if (S !== s) return;
   await new Promise((res, rej) => {
-    const to = setTimeout(() => rej({hc: MSG.load}), 120000);
-    w.onmessage = ({data: d}) => { if (d.type === "ready") { clearTimeout(to); s.delegate = d.delegate; s.handsReady = !!s.T.hands; res(); } else if (d.type === "error") { clearTimeout(to); console.warn("head control:", d.message); rej({hc: MSG.load}); } };
-    w.onerror = e => { clearTimeout(to); console.warn("head control worker:", e.message); rej({hc: MSG.load}); };
-    w.postMessage({type: "init", base: VENDOR, face: s.T.face, hands: s.T.hands, token: portalToken()});
+    let settled = false;
+    const finish = (ok, val) => {
+      if (settled) return;
+      settled = true;
+      if (s.initTimer) { clearTimeout(s.initTimer); s.initTimer = 0; }
+      s.abortInit = null;
+      ok ? res(val) : rej(val);
+    };
+    s.initTimer = setTimeout(() => finish(false, {hc: MSG.load}), 120000);
+    s.abortInit = () => finish(false, {hc: ""});
+    w.onmessage = ({data: d}) => {
+      if (!d || typeof d !== "object") return;
+      if (d.type === "ready") { s.delegate = d.delegate; s.handsReady = !!s.T.hands; finish(true); }
+      else if (d.type === "error") { console.warn("head control:", d.message); finish(false, {hc: MSG.load}); }
+    };
+    w.onerror = e => { console.warn("head control worker:", e?.message || e); finish(false, {hc: MSG.load}); };
+    try { w.postMessage({type: "init", base: VENDOR, face: s.T.face, hands: s.T.hands, token: portalToken()}); }
+    catch (e) { console.warn("head control worker:", e?.message || e); finish(false, {hc: MSG.load}); }
   });
-  w.onmessage = ({data: d}) => { s.busy = false; if (S !== s) return;
+  if (S !== s) return;
+  w.onmessage = ({data: d}) => {
+    s.busy = false;
+    if (S !== s || !d || typeof d !== "object") return;
     if (d.type === "hands-ready") { s.handsLoading = false; s.handsReady = true; return; }
     if (d.type === "hands-error" || (d.type === "error" && s.handsLoading)) { console.warn("hand control:", d.message); s.handsLoading = false; setHands(s, false); say(s.box, "Head only (hands unavailable)", true); return; }
     if (d.type === "error") { fail(s, MSG.load); return; }
     if (d.type !== "res") return;
     rate(s, d.ms);
-    if ("m" in d) { const p = d.m ? poseFromMatrix(d.m) : null; p ? onPose(s, p, d.t) : idle(s); }
-    if ("hand" in d && !s.fed && s.T.hands) onHand(s, d.hand, d.t); };
+    const tMs = Number.isFinite(d.t) ? d.t : performance.now();
+    if ("m" in d) {
+      const p = d.m ? sanitizePose(poseFromMatrix(d.m)) : null;
+      p ? onPose(s, p, tMs) : idle(s);
+    }
+    if ("hand" in d && !s.fed && s.T.hands) onHand(s, d.hand, tMs);
+  };
   w.onerror = () => fail(s, MSG.load);
   let last = 0, k = 0;
-  const grab = now => { if (S !== s && s.worker !== w) return;
-    if (s.busy || now - last < 1000 / s.fps - 2 || !v.videoWidth) return;
-    last = now; s.busy = true;
+  const grab = now => {
+    if (S !== s || s.worker !== w || !s.stream) return;
+    const tNow = Number.isFinite(now) ? now : performance.now();
+    if (s.busy || tNow - last < 1000 / s.fps - 2 || !v.videoWidth || !v.videoHeight) return;
+    last = tNow; s.busy = true;
     const job = pickJob(s.handsLoading ? {face: s.T.face, hands: false} : s.T, k++, {ctrl: s.ctrl, mode: s.mode}), cw = job.hands ? HAND_W : FACE_W;
-    if (main) { w.postMessage({type: "frame", bmp: v, t: now, ...job}); return; }
-    createImageBitmap(v, {resizeWidth: cw, resizeHeight: Math.round(cw * v.videoHeight / v.videoWidth), resizeQuality: "low"})
-      .then(bmp => { if (s.worker) s.worker.postMessage({type: "frame", bmp, t: now, ...job}, [bmp]); else bmp.close(); }).catch(() => { s.busy = false; }); };
-  if (v.requestVideoFrameCallback) { const f = now => { if (!s.stream) return; grab(now); v.requestVideoFrameCallback(f); }; v.requestVideoFrameCallback(f); }
-  else { const f = now => { if (!s.stream) return; grab(now); requestAnimationFrame(f); }; requestAnimationFrame(f); }
+    if (main) {
+      try { w.postMessage({type: "frame", bmp: v, t: tNow, ...job}); }
+      catch { s.busy = false; }
+      return;
+    }
+    createImageBitmap(v, {resizeWidth: cw, resizeHeight: Math.max(1, Math.round(cw * v.videoHeight / v.videoWidth)), resizeQuality: "low"})
+      .then(bmp => {
+        if (S === s && s.worker) {
+          try { s.worker.postMessage({type: "frame", bmp, t: tNow, ...job}, [bmp]); }
+          catch { bmp?.close?.(); s.busy = false; }
+        } else {
+          bmp?.close?.();
+          s.busy = false;
+        }
+      }).catch(() => { s.busy = false; });
+  };
+  if (typeof v.requestVideoFrameCallback === "function") {
+    const f = now => {
+      s.vfcId = 0;
+      if (S !== s || !s.stream) return;
+      grab(now);
+      if (S === s && s.stream) s.vfcId = v.requestVideoFrameCallback(f);
+    };
+    s.vfcId = v.requestVideoFrameCallback(f);
+  } else if (typeof requestAnimationFrame === "function") {
+    const f = now => {
+      s.camRafId = 0;
+      if (S !== s || !s.stream) return;
+      grab(now);
+      if (S === s && s.stream) s.camRafId = requestAnimationFrame(f);
+    };
+    s.camRafId = requestAnimationFrame(f);
+  }
   if (!s.slow) say(s.box, MSG.centre);
 }
 
@@ -258,7 +403,11 @@ function setHands(s, on) {
   on = !!on && !s.tilt; if (s.T.hands === on) return;
   s.T.hands = on; s.track = s.tilt ? "tilt" : on ? "both" : "head"; s.gov?.setBoth(on);
   const cb = s.opts?.querySelector('[data-c="hands"]'); if (cb && cb.checked !== on) cb.checked = on;
-  if (on && s.worker && !s.handsReady && !s.handsLoading) { s.handsLoading = true; s.worker.postMessage({type: "hands", base: VENDOR, token: portalToken()}); }
+  if (on && s.worker && !s.handsReady && !s.handsLoading) {
+    s.handsLoading = true;
+    try { s.worker.postMessage({type: "hands", base: VENDOR, token: portalToken()}); }
+    catch { s.handsLoading = false; setHands(s, false); say(s.box, "Head only (hands unavailable)", true); return; }
+  }
   if (!on) { s.hc.reset(); s.arb.reset(); if (s.ctrl === "hand") { s.ctrl = "head"; if (s.mode === "orbit" && s.base && s.ref) rebase(s); } s.hand = "none"; s.sign = null; pill(s); }
 }
 
@@ -273,27 +422,54 @@ function rate(s, ms) {
 }
 
 async function startTilt(s) {
-  const DOE = window.DeviceOrientationEvent;
+  const DOE = typeof window !== "undefined" ? window.DeviceOrientationEvent : null;
   if (!DOE) throw {hc: MSG.noTilt};
   if (typeof DOE.requestPermission === "function") { let r = "denied"; try { r = await DOE.requestPermission(); } catch { /* not from a tap */ } if (r !== "granted") throw {hc: MSG.tiltDenied}; }
+  if (S !== s) return;
   await new Promise((res, rej) => {
-    const to = setTimeout(() => { removeEventListener("deviceorientation", h); rej({hc: MSG.noTilt}); }, 2000);
-    const h = ev => { if (ev.beta == null || ev.gamma == null) return;
-      if (to) { clearTimeout(to); res(); }
-      if (S === s) onPose(s, tiltPose(ev.beta, ev.gamma, screen.orientation?.angle ?? window.orientation ?? 0), ev.timeStamp || performance.now()); };
-    addEventListener("deviceorientation", h); s.offs.push(() => removeEventListener("deviceorientation", h));
+    let settled = false;
+    const h = ev => {
+      if (!Number.isFinite(ev?.beta) || !Number.isFinite(ev?.gamma)) return;
+      if (!settled) { settled = true; clearTimeout(to); res(); }
+      const angle = (typeof screen !== "undefined" ? screen.orientation?.angle : undefined) ?? (typeof window !== "undefined" ? window.orientation : undefined) ?? 0;
+      const tMs = Number.isFinite(ev.timeStamp) && ev.timeStamp > 0 ? ev.timeStamp : performance.now();
+      if (S === s) onPose(s, tiltPose(ev.beta, ev.gamma, angle), tMs);
+    };
+    const off = () => {
+      clearTimeout(to);
+      if (typeof removeEventListener === "function") removeEventListener("deviceorientation", h);
+      if (!settled) { settled = true; rej({hc: ""}); }
+    };
+    const to = setTimeout(() => {
+      if (typeof removeEventListener === "function") removeEventListener("deviceorientation", h);
+      if (!settled) { settled = true; rej({hc: MSG.noTilt}); }
+    }, 2000);
+    if (typeof addEventListener === "function") addEventListener("deviceorientation", h);
+    s.offs.push(off);
   });
-  say(s.box, MSG.tiltCentre);
+  if (S === s) say(s.box, MSG.tiltCentre);
 }
 
 /* ---- pose -> camera ---- */
 function seen(s) { s.lastSeen = performance.now(); s.dot?.classList.remove("off"); if (s.lost) { s.lost = false; say(s.box, ""); } }
 function onPose(s, raw, tMs) {
-  const t = tMs / 1000, keys = ["yaw", "pitch", "x", "y", "z"], p = {...raw};
-  keys.forEach((k, i) => { p[k] = s.filt[i].filter(raw[k], t); });
+  const clean = sanitizePose(raw);
+  if (!clean) return;
+  const rawT = Number.isFinite(tMs) ? tMs / 1000 : performance.now() / 1000;
+  const t = s.lastPoseT != null && rawT > s.lastPoseT && rawT - s.lastPoseT < 1e-4 ? s.lastPoseT : rawT;
+  if (s.lastPoseT == null || rawT > s.lastPoseT) s.lastPoseT = t;
+  const keys = ["yaw", "pitch", "x", "y", "z"], p = {...clean};
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const fv = s.filt[i].filter(clean[k], t);
+    if (!Number.isFinite(fv)) return;
+    p[k] = fv;
+  }
+  const safeP = sanitizePose(p);
+  if (!safeP) return;
   seen(s);
-  if (!s.ref) { s.cal.push(p); s.calT ||= performance.now(); calibrate(s); return; }
-  s.pose = p;
+  if (!s.ref) { s.cal.push(safeP); s.calT ||= performance.now(); calibrate(s); return; }
+  s.pose = safeP;
   if (s.ctrl === "hand" && s.mode === "orbit") return;   // hands win: the head only keeps its pose current for the handback
   apply(s);
 }
@@ -301,7 +477,13 @@ function onPose(s, raw, tMs) {
    no further orientation events */
 function calibrate(s) {
   if (s.ref || !s.cal.length || performance.now() - s.calT < CAL_MS) return;
-  s.ref = Object.fromEntries(["yaw", "pitch", "x", "y", "z"].map(k => [k, s.cal.reduce((a, q) => a + q[k], 0) / s.cal.length])); s.cal = [];
+  const nextRef = {};
+  for (const k of ["yaw", "pitch", "x", "y", "z"]) {
+    const avg = s.cal.reduce((a, q) => a + q[k], 0) / s.cal.length;
+    if (!Number.isFinite(avg)) { s.cal = []; s.calT = 0; return; }
+    nextRef[k] = avg;
+  }
+  s.ref = nextRef; s.cal = [];
   rebase(s); say(s.box, "");
 }
 /* nothing (face or hand) seen lately: the dot dims after 1.5 s, the camera stops after a minute */
@@ -326,27 +508,49 @@ function onHand(s, hand, tMs) {
 /* turn the base view about the orbit centre like a drag (right: the scene follows the hand right; up: it tips up) and
    scale its distance across 60 fps interpolation frames; the head's window perspective, when on, is applied on top */
 function handMove(s, o) {
-  const V = s.viewer, c = V.camera;
-  if (!c.parent && !V.canvas.isConnected) { stop(); return; }
-  if (!s.base || (s.set && camState(c).some((v, i) => Math.abs(v - s.set[i]) > 1e-6))) rebase(s);
-  const k = s.sens * (reduced() ? 0.5 : 1), R = s.handRem ||= {yaw: 0, pitch: 0, logZ: 0};
-  R.yaw += o.yaw * k; R.pitch += o.pitch * k; R.logZ += Math.log(o.zoom || 1);
+  if (!o || typeof o !== "object") return;
+  const V = s.viewer, c = V?.camera;
+  if (!c || (!c.parent && !V.canvas?.isConnected)) { stop(); return; }
+  const dy = Number.isFinite(o.yaw) ? Math.min(HAND_MAX_STEP_DEG, Math.max(-HAND_MAX_STEP_DEG, o.yaw)) : 0;
+  const dp = Number.isFinite(o.pitch) ? Math.min(HAND_MAX_STEP_DEG, Math.max(-HAND_MAX_STEP_DEG, o.pitch)) : 0;
+  const logZ = Number.isFinite(o.zoom) && o.zoom > 0 ? Math.min(HAND_MAX_STEP_LOGZ, Math.max(-HAND_MAX_STEP_LOGZ, Math.log(o.zoom))) : 0;
+  if (!dy && !dp && !logZ) return;
+  if (!s.base || (s.set && camState(c).some((v, i) => !Number.isFinite(v) || Math.abs(v - s.set[i]) > 1e-6))) rebase(s);
+  const k = clampFinite(s.sens, 0.25, 3, 1) * (reduced() ? 0.5 : 1), R = s.handRem ||= {yaw: 0, pitch: 0, logZ: 0};
+  R.yaw = Math.min(HAND_MAX_REM_DEG, Math.max(-HAND_MAX_REM_DEG, R.yaw + dy * k));
+  R.pitch = Math.min(HAND_MAX_REM_DEG, Math.max(-HAND_MAX_REM_DEG, R.pitch + dp * k));
+  R.logZ = Math.min(HAND_MAX_REM_LOGZ, Math.max(-HAND_MAX_REM_LOGZ, R.logZ + logZ));
   apply(s);
 }
 function stepHandBase(s, dt) {
-  const R = s.handRem; if (!R) return false;
-  const st = stepToward({yaw: 0, pitch: 0, logZ: 0}, R, dt > 0 ? dt : 1 / 60, {tau: reduced() ? 0.015 : 0.036, snap: 0.008});
+  const R = s.handRem; if (!R || !s.base) return false;
+  if (!Number.isFinite(R.yaw) || !Number.isFinite(R.pitch) || !Number.isFinite(R.logZ)) { s.handRem = null; return false; }
+  const safeDt = Number.isFinite(dt) && dt > 0 ? Math.min(0.05, dt) : 1 / 60;
+  const st = stepToward({yaw: 0, pitch: 0, logZ: 0}, R, safeDt, {tau: reduced() ? 0.015 : 0.036, snap: 0.008});
+  if (!st.val || !Number.isFinite(st.val.yaw) || !Number.isFinite(st.val.pitch) || !Number.isFinite(st.val.logZ)) { s.handRem = null; return false; }
   const dy = R.yaw - st.val.yaw, dp = R.pitch - st.val.pitch, dz = R.logZ - st.val.logZ;
   R.yaw = st.val.yaw; R.pitch = st.val.pitch; R.logZ = st.val.logZ;
   if (!st.moved) s.handRem = null;
   if (!dy && !dp && !dz) return false;
   const V = s.viewer, T = V.THREE, controls = V.controls, B = s.base, off = B.pos.clone().sub(B.target);
+  const offLen = off.length();
+  if (!Number.isFinite(offLen) || offLen <= 0) return false;
   if (dy) off.applyAxisAngle(B.up, -dy * D2R);
   if (dp) {
-    const tip = off.clone().applyAxisAngle(new T.Vector3().crossVectors(off.clone().negate(), B.up).normalize(), dp * D2R), a = tip.angleTo(B.up);
-    if (a > 0.08 && a < Math.PI - 0.08) off.copy(tip);   // never over the pole
+    const axis = new T.Vector3().crossVectors(off.clone().negate(), B.up);
+    if (axis.length() > 1e-6) {
+      axis.normalize();
+      const tip = off.clone().applyAxisAngle(axis, dp * D2R), a = tip.angleTo(B.up);
+      if (Number.isFinite(a) && a > 0.08 && a < Math.PI - 0.08) off.copy(tip);   // never over the pole
+    }
   }
-  if (dz) off.setLength(Math.min(controls.maxDistance, Math.max(controls.minDistance, off.length() * Math.exp(dz))));
+  if (dz) {
+    const minD = Number.isFinite(controls?.minDistance) && controls.minDistance > 0 ? controls.minDistance : 1e-4;
+    const maxD = Number.isFinite(controls?.maxDistance) && controls.maxDistance >= minD ? controls.maxDistance : Math.max(minD, offLen * 100);
+    const nextLen = off.length() * Math.exp(Math.min(HAND_MAX_REM_LOGZ, Math.max(-HAND_MAX_REM_LOGZ, dz)));
+    if (Number.isFinite(nextLen)) off.setLength(Math.min(maxD, Math.max(minD, nextLen)));
+  }
+  if (!Number.isFinite(off.x) || !Number.isFinite(off.y) || !Number.isFinite(off.z)) return false;
   B.pos.copy(B.target).add(off); B.q.setFromRotationMatrix(new T.Matrix4().lookAt(B.pos, B.target, B.up));
   s.last = null; return st.moved;
 }
@@ -364,7 +568,7 @@ function act(s, a) {
     }
   }
 }
-function recentre(s) { restoreProj(s); s.ref = null; s.cal = []; s.calT = 0; s.base = null; s.set = null; s.pose = null; s.smooth = null; s.handRem = null; }
+function recentre(s) { restoreProj(s); s.ref = null; s.cal = []; s.calT = 0; s.base = null; s.set = null; s.pose = null; s.lastPoseT = null; s.smooth = null; s.handRem = null; }
 const pillText = s => (s.tilt ? "Tilt" : s.ctrl !== "hand" ? "Head" : s.hand === "hold" && HOLD[s.sign] ? `${HOLD[s.sign]} hold` : PILL[s.hand] || "Hand");
 function pill(s) { const t = s.pillT; if (t && t.textContent !== pillText(s)) { t.textContent = pillText(s); emitState(); } }
 function toast(s, text) {   // an action's confirmation in the pill's status line for 1.6 s, then the status comes back
@@ -383,50 +587,83 @@ function rebase(s) {
 }
 const pick = p => ({yaw: p.yaw, pitch: p.pitch, x: p.x, y: p.y, z: p.z});
 function drawPose(s, v) {
-  const V = s.viewer, c = V.camera, T = V.THREE, controls = V.controls, B = s.base;
+  if (!v || typeof v !== "object") return;
+  const V = s.viewer, c = V?.camera, T = V?.THREE, controls = V?.controls, B = s.base;
+  if (!c || !T || !controls || !B) return;
   if (s.mode === "orbit") {
-    if (s.last && Math.abs(v.yaw - s.last.yaw) < 0.03 && Math.abs(v.pitch - s.last.pitch) < 0.03 && Math.abs(v.zoom / s.last.zoom - 1) < 0.0008) return;
-    s.last = v;
-    const off = B.pos.clone().sub(B.target), right = new T.Vector3().crossVectors(off.clone().negate(), B.up).normalize();
-    const qy = new T.Quaternion().setFromAxisAngle(B.up, v.yaw * D2R), qp = new T.Quaternion().setFromAxisAngle(right, -v.pitch * D2R), q = qy.multiply(qp);
-    const d = Math.min(controls.maxDistance, Math.max(controls.minDistance, off.length() * v.zoom));
+    if (!Number.isFinite(v.yaw) || !Number.isFinite(v.pitch) || !Number.isFinite(v.zoom) || v.zoom <= 0) return;
+    const sv = {
+      yaw: Math.min(ORBIT_MAX_DEG, Math.max(-ORBIT_MAX_DEG, v.yaw)),
+      pitch: Math.min(ORBIT_MAX_DEG, Math.max(-ORBIT_MAX_DEG, v.pitch)),
+      zoom: Math.min(ORBIT_MAX_ZOOM, Math.max(ORBIT_MIN_ZOOM, v.zoom)),
+    };
+    if (s.last && Math.abs(sv.yaw - s.last.yaw) < 0.03 && Math.abs(sv.pitch - s.last.pitch) < 0.03 && Math.abs(sv.zoom / s.last.zoom - 1) < 0.0008) return;
+    const off = B.pos.clone().sub(B.target), offLen = off.length();
+    if (!Number.isFinite(offLen) || offLen <= 0) return;
+    const right = new T.Vector3().crossVectors(off.clone().negate(), B.up).normalize();
+    const qy = new T.Quaternion().setFromAxisAngle(B.up, sv.yaw * D2R), qp = new T.Quaternion().setFromAxisAngle(right, -sv.pitch * D2R), q = qy.multiply(qp);
+    const minD = Number.isFinite(controls.minDistance) && controls.minDistance > 0 ? controls.minDistance : 1e-4;
+    const maxD = Number.isFinite(controls.maxDistance) && controls.maxDistance >= minD ? controls.maxDistance : Math.max(minD, offLen * 100);
+    const d = Math.min(maxD, Math.max(minD, offLen * sv.zoom));
+    if (!Number.isFinite(d)) return;
     off.applyQuaternion(q).setLength(d);
+    if (!Number.isFinite(off.x) || !Number.isFinite(off.y) || !Number.isFinite(off.z)) return;
+    s.last = sv;
     c.position.copy(B.target).add(off); c.up.copy(B.up).applyQuaternion(q); c.lookAt(B.target);
   } else {
-    if (s.last && Math.abs(v.ex - s.last.ex) < 0.0015 && Math.abs(v.ey - s.last.ey) < 0.0015 && Math.abs(v.ez - s.last.ez) < 0.0015) return;
-    s.last = v;
-    const isPersp = Number.isFinite(c.fov) && Number.isFinite(c.aspect) && c.aspect > 0;
+    if (!Number.isFinite(v.ex) || !Number.isFinite(v.ey) || !Number.isFinite(v.ez) || v.ez <= 0) return;
+    const sv = {
+      ex: Math.min(WINDOW_MAX_H, Math.max(-WINDOW_MAX_H, v.ex)),
+      ey: Math.min(WINDOW_MAX_H, Math.max(-WINDOW_MAX_H, v.ey)),
+      ez: Math.min(WINDOW_MAX_Z, Math.max(WINDOW_MIN_Z, v.ez)),
+    };
+    if (s.last && Math.abs(sv.ex - s.last.ex) < 0.0015 && Math.abs(sv.ey - s.last.ey) < 0.0015 && Math.abs(sv.ez - s.last.ez) < 0.0015) return;
+    const isPersp = Number.isFinite(c.fov) && c.fov > 0 && c.fov < 180 && Number.isFinite(c.aspect) && c.aspect > 0 && Number.isFinite(c.near) && c.near > 0 && Number.isFinite(c.far) && c.far > c.near;
     if (!isPersp) {
       restoreProj(s, false);
-      const d = Math.max(1e-3, B.pos.distanceTo(B.target));
+      const rawDist = B.pos.distanceTo(B.target);
+      const d = Math.max(1e-3, Number.isFinite(rawDist) ? rawDist : 1);
       const zoom = Number.isFinite(c.zoom) && c.zoom > 0 ? c.zoom : 1;
       const h = Number.isFinite(c.top) && Number.isFinite(c.bottom) && Math.abs(c.top - c.bottom) > 0
         ? Math.abs(c.top - c.bottom) / (2 * zoom) : d * 0.5;
-      c.quaternion.copy(B.q); c.up.copy(B.up); c.position.copy(B.pos).add(new T.Vector3(v.ex * h, v.ey * h, 0).applyQuaternion(B.q));
+      const delta = new T.Vector3(sv.ex * h, sv.ey * h, 0).applyQuaternion(B.q);
+      if (!Number.isFinite(delta.x) || !Number.isFinite(delta.y) || !Number.isFinite(delta.z)) return;
+      s.last = sv;
+      c.quaternion.copy(B.q); c.up.copy(B.up); c.position.copy(B.pos).add(delta);
       c.updateProjectionMatrix();
     } else {
-      const d = Math.max(1e-4, B.pos.distanceTo(B.target)), h = d * Math.tan(c.fov * D2R / 2);
-      const r = offAxis({...v, h, d, aspect: c.aspect, near: c.near, far: c.far});
-      c.quaternion.copy(B.q); c.up.copy(B.up); c.position.copy(B.pos).add(new T.Vector3(...r.eye).applyQuaternion(B.q));
+      const rawDist = B.pos.distanceTo(B.target);
+      const d = Math.max(1e-4, Number.isFinite(rawDist) ? rawDist : 1), h = d * Math.tan(c.fov * D2R / 2);
+      if (!Number.isFinite(h) || h <= 0) return;
+      const r = offAxis({...sv, h, d, aspect: c.aspect, near: c.near, far: c.far});
+      if (!validMatrix16(r?.m) || !Array.isArray(r?.eye) || r.eye.length < 3 || !r.eye.every(Number.isFinite)) return;
+      const delta = new T.Vector3(r.eye[0], r.eye[1], r.eye[2]).applyQuaternion(B.q);
+      if (!Number.isFinite(delta.x) || !Number.isFinite(delta.y) || !Number.isFinite(delta.z)) return;
+      s.last = sv;
+      c.quaternion.copy(B.q); c.up.copy(B.up); c.position.copy(B.pos).add(delta);
       setProj(s, r.m);
     }
   }
   c.updateMatrixWorld(); s.set = camState(c);
-  controls.dispatchEvent({type: "change"});   // the viewer's on-demand render: fast frames while it moves, then refine
+  controls.dispatchEvent?.({type: "change"});   // the viewer's on-demand render: fast frames while it moves, then refine
 }
 function apply(s) {
-  const V = s.viewer, c = V.camera;
-  if (!c.parent && !V.canvas.isConnected) { stop(); return; }
+  const V = s.viewer, c = V?.camera;
+  if (!c || !V.controls) return;
+  if (!c.parent && !V.canvas?.isConnected) { stop(); return; }
   if (s.projCam && s.projCam !== c) { rebase(s); return; }
-  if (s.set && camState(c).some((v, i) => Math.abs(v - s.set[i]) > 1e-6)) { rebase(s); return; }   // something else moved the camera
+  if (s.set && camState(c).some((v, i) => !Number.isFinite(v) || Math.abs(v - s.set[i]) > 1e-6)) { rebase(s); return; }   // something else moved the camera
   if (!s.base) rebase(s);
-  const now = performance.now(), rawDt = s.smoothT ? (now - s.smoothT) / 1000 : 0; s.smoothT = now;
+  const now = performance.now();
+  let rawDt = s.smoothT ? (now - s.smoothT) / 1000 : 0; s.smoothT = now;
+  if (!Number.isFinite(rawDt)) rawDt = 0;
   const dt = s.smooth ? Math.min(0.05, Math.max(0, rawDt)) : rawDt;
   const hMoved = stepHandBase(s, dt);
-  const k = reduced() ? 0.5 : 1, opts = {sens: s.sens * k, invert: s.invert}, head = !!(s.pose && s.ref);
+  const k = reduced() ? 0.5 : 1, opts = {sens: clampFinite(s.sens, 0.25, 3, 1) * k, invert: s.invert}, head = !!(s.pose && s.ref);
   const goal = s.mode === "orbit" ? (head && s.ctrl !== "hand" ? orbitMap(s.pose, s.ref, opts) : {yaw: 0, pitch: 0, zoom: 1})
     : (head ? windowMap(s.pose, s.ref, opts) : {ex: 0, ey: 0, ez: 1});
   const st = stepToward(s.smooth, goal, dt, {tau: reduced() ? 0.025 : 0.05, snap: s.mode === "orbit" ? 0.04 : 0.0015});
+  if (!st.val || !Object.values(st.val).every(Number.isFinite)) return;
   s.smooth = st.val; drawPose(s, st.val);
   if ((st.moved || hMoved) && !s.raf && typeof requestAnimationFrame === "function") {
     const tick = () => { s.raf = 0; if (S === s && !s.starting && (s.ctrl !== "hand" || s.mode === "window" || s.handRem)) apply(s); };
@@ -435,9 +672,11 @@ function apply(s) {
 }
 /* window mode: the off-axis matrix replaces the symmetric one, and survives the viewer's resize (updateProjectionMatrix) */
 function setProj(s, m) {
-  const c = s.viewer.camera;
+  if (!validMatrix16(m)) return;
+  const c = s.viewer?.camera;
+  if (!c) return;
   if (s.projCam && s.projCam !== c) restoreProj(s, false);
-  if (!s.origUPM) { s.projCam = c; s.origUPM = c.updateProjectionMatrix; c.updateProjectionMatrix = function () { s.origUPM.call(this); if (s.proj) { this.projectionMatrix.fromArray(s.proj); this.projectionMatrixInverse.copy(this.projectionMatrix).invert(); } }; }
+  if (!s.origUPM) { s.projCam = c; s.origUPM = c.updateProjectionMatrix; c.updateProjectionMatrix = function () { s.origUPM.call(this); if (validMatrix16(s.proj)) { this.projectionMatrix.fromArray(s.proj); this.projectionMatrixInverse.copy(this.projectionMatrix).invert(); } }; }
   s.proj = m; c.updateProjectionMatrix();
 }
 function restoreProj(s, back = true) {   // back: return the camera to the window's centre (not after a drag)
@@ -476,24 +715,50 @@ function ui(s) {
 }
 
 function watch(s) {
-  const off = () => { if (document.hidden || document.body.dataset.tab !== "3d" || !s.viewer.canvas.isConnected || s.viewer.docked === "thumb") stop(); };
+  const off = () => { if (document.hidden || document.body?.dataset?.tab !== "3d" || s.viewer?.canvas?.isConnected === false || s.viewer?.docked === "thumb") stop(); };
   document.addEventListener("visibilitychange", off); s.offs.push(() => document.removeEventListener("visibilitychange", off));
-  const mo = new MutationObserver(off); mo.observe(document.body, {attributes: true, attributeFilter: ["data-tab"]}); s.offs.push(() => mo.disconnect());
+  if (typeof MutationObserver === "function" && document.body) {
+    const mo = new MutationObserver(off); mo.observe(document.body, {attributes: true, attributeFilter: ["data-tab"]}); s.offs.push(() => mo.disconnect());
+  }
   const key = ev => { if (ev.key === "Escape") stop(); };
   document.addEventListener("keydown", key, true); s.offs.push(() => document.removeEventListener("keydown", key, true));   // capture: the canvas keeps its own Esc
   const iv = setInterval(() => { off(); if (S !== s || s.starting) return; calibrate(s); if (!s.tilt) idle(s);
     if (s.T.hands && s.T.face && s.ctrl === "hand" && s.arb.update(false, performance.now()) === "head") onHand(s, null, performance.now()); }, 1000);   // hand back even if hand frames stop
   s.offs.push(() => clearInterval(iv));
-  const orb = s.viewer.el.querySelector("#v3-orbit"); if (orb?.getAttribute("aria-pressed") === "true") orb.click();   // no automatic motion underneath
+  const orb = s.viewer?.el?.querySelector?.("#v3-orbit"); if (orb?.getAttribute("aria-pressed") === "true") orb.click();   // no automatic motion underneath
 }
 
 function release(s) {
-  for (const f of s.offs) f(); s.offs = [];
-  if (s.raf) { cancelAnimationFrame(s.raf); s.raf = 0; }
-  if (s.stream) { for (const t of s.stream.getTracks()) t.stop(); s.stream = null; }
-  if (s.video) { s.video.srcObject = null; s.video.remove(); s.video = null; }
-  if (s.worker) { s.worker.terminate(); s.worker = null; }
-  clearTimeout(s.toastT); clearTimeout(s.guideT); s.box?.remove(); s.guide?.remove(); s.opts?.remove(); s.viewer.el.classList.remove("hc-panel");
+  const offs = s.offs || []; s.offs = [];
+  for (const f of offs) { try { f(); } catch {} }
+  if (s.initTimer) { clearTimeout(s.initTimer); s.initTimer = 0; }
+  if (s.abortInit) { const ab = s.abortInit; s.abortInit = null; try { ab(); } catch {} }
+  if (s.raf && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(s.raf); s.raf = 0; }
+  if (s.camRafId && typeof cancelAnimationFrame === "function") { cancelAnimationFrame(s.camRafId); s.camRafId = 0; }
+  if (s.vfcId && s.video && typeof s.video.cancelVideoFrameCallback === "function") {
+    try { s.video.cancelVideoFrameCallback(s.vfcId); } catch {}
+  }
+  s.vfcId = 0;
+  if (s.stream) {
+    try { for (const t of s.stream.getTracks()) { try { t.stop(); } catch {} } } catch {}
+    s.stream = null;
+  }
+  if (s.video) {
+    try { s.video.pause?.(); } catch {}
+    try { s.video.srcObject = null; s.video.remove(); } catch {}
+    s.video = null;
+  }
+  if (s.worker) {
+    s.worker.onmessage = null; s.worker.onerror = null;
+    try { s.worker.terminate(); } catch {}
+    s.worker = null;
+  }
+  clearTimeout(s.toastT); clearTimeout(s.guideT);
+  try { s.box?.remove(); } catch {}
+  try { s.guide?.remove(); } catch {}
+  try { s.opts?.remove(); } catch {}
+  s.box = s.guide = s.opts = s.dot = s.pillT = s.syncSens = null;
+  s.viewer?.el?.classList?.remove("hc-panel");
 }
 function fail(s, msg) { if (S === s) stop(msg); }
 
@@ -506,25 +771,27 @@ export function stop(msg = "") {
   pendingBtn = null;
   const s = S;
   if (!s) {
+    clearFlash();
     if (wasPending) {
-      pBtn?.setAttribute("aria-pressed", "false");
+      pBtn?.setAttribute?.("aria-pressed", "false");
       emitState({ active: false, starting: false, error: msg || null, status: msg || "" });
     }
     return;
   }
   S = null;   // a start still loading sees S !== s and releases what it opened after this
-  restoreProj(s); release(s);
-  s.btn.setAttribute("aria-pressed", "false");
-  if (msg && s.btn.isConnected) flash(s.viewer, msg);
+  try { restoreProj(s); } catch {}
+  release(s);
+  s.btn?.setAttribute?.("aria-pressed", "false");
+  if (msg && s.btn?.isConnected) flash(s.viewer, msg);
   else emitState({ active: false, starting: false, error: msg || null, status: msg || "" });
-  s.viewer.controls.dispatchEvent({type: "change"});
+  s.viewer?.controls?.dispatchEvent?.({type: "change"});
 }
 
 /** Update live hands-free parameters from external host UI (e.g. desktop Studio control card). */
 export function configure(opts = {}) {
   const s = S; if (!s || !opts || typeof opts !== "object") return false;
-  if (Number.isFinite(Number(opts.sensitivity))) {
-    const clamped = Math.min(3, Math.max(0.25, Number(opts.sensitivity)));
+  if (typeof opts.sensitivity === "number" && Number.isFinite(opts.sensitivity)) {
+    const clamped = Math.min(3, Math.max(0.25, opts.sensitivity));
     const sensEl = s.opts?.querySelector("#hc-sens");
     if (sensEl) { sensEl.value = String(clamped); s.syncSens?.(); }
     else s.sens = clamped;
@@ -564,7 +831,7 @@ export function recenter() {
 
 /** Test and debug view of the live session. */
 export const state = () => (S ? {on: !S.starting, starting: !!S.starting, tilt: S.tilt, track: S.track, mode: S.mode, calibrated: !!S.ref || !S.T.face,
-  tracks: S.stream ? S.stream.getTracks().filter(t => t.readyState === "live").length : 0, delegate: S.delegate || null, main: !!S.main,
+  tracks: S.stream?.getTracks ? S.stream.getTracks().filter(t => t.readyState === "live").length : 0, delegate: S.delegate || null, main: !!S.main,
   lastSeenAgoMs: Math.round(performance.now() - S.lastSeen), pose: S.pose ? pick(S.pose) : null, proj: !!S.proj,
   ctrl: S.ctrl, hand: S.hand, pill: S.pillT?.textContent || null, guide: S.guide ? !S.guide.hidden : null, toast: S.lastToast || null, fps: S.fps, bench: S.bench} : {on: false, starting: pending});
 
@@ -576,4 +843,4 @@ if (typeof window !== "undefined") {
 export function _hand(h, t = performance.now()) { if (S && !S.starting && !S.tilt) { S.fed = true; onHand(S, h, t); } }
 /** Test hook: feed one tracker frame time (ms) to the governor, as the worker's timing does. */
 export function _rate(ms) { if (S && !S.starting && !S.tilt) rate(S, ms); }
-export const _test = {drawPose, setProj, restoreProj, act};
+export const _test = {drawPose, setProj, restoreProj, act, sanitizePose, handMove, stepHandBase, onPose, calibrate, release};
