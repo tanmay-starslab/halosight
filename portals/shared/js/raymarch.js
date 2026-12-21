@@ -170,7 +170,7 @@ float macroExit(vec3 o, vec3 d, vec3 p, int l, bool gasOff, bool starsOn, float 
   return min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)); }
 float hash(vec2 p, float f) { p = fract(p * vec2(0.1031, 0.1030) + f * 0.61803399); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }
 vec3 lutc(float x) { return texture(uLut, vec2((clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5)).rgb; }
-float asinhf(float x) { float ax = abs(x); if (ax > 1e10) return (x < 0.0 ? -1.0 : 1.0) * (log(ax) + 0.69314718); return log(x + sqrt(x * x + 1.0)); }
+float asinhf(float x) { float ax = abs(x), s = x < 0.0 ? -1.0 : 1.0; if (ax > 1e10) return s * (log(ax) + 0.69314718); return s * log(ax + sqrt(ax * ax + 1.0)); }
 vec3 lupton(vec3 S) {        /* S = (Σ_i, Σ_r, Σ_g) [L_AB0 kpc^-2] -> sRGB (design §4.5) */
   if (!(uStarS0 > 0.0)) return vec3(0.0);
   vec3 c = uStarBal * S / uStarS0; float I = (c.r + c.g + c.b) / 3.0;

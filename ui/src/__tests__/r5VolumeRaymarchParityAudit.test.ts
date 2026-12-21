@@ -25,12 +25,16 @@ function normalizeWs(src: string): string {
   return stripGlslComments(src).replace(/\s+/g, ' ').trim();
 }
 
+const GLSL_FN_HEADER_RE =
+  /^\s*(?:highp|mediump|lowp)?\s*(?:void|bool|int|uint|float|vec[234]|ivec[234]|uvec[234]|bvec[234])\s+([A-Za-z_]\w*)\s*\([^)]*\)\s*\{/gm;
+
 function extractGlslFunction(rawSrc: string, name: string): string {
   const src = stripGlslComments(rawSrc);
-  const re = new RegExp(
-    `(?:^|\\n)\\s*(?:highp|mediump|lowp)?\\s*(?:void|bool|int|uint|float|vec[234]|ivec[234]|uvec[234]|bvec[234])\\s+${name}\\s*\\([^)]*\\)\\s*\\{`,
-  );
-  const m = re.exec(src);
+  GLSL_FN_HEADER_RE.lastIndex = 0;
+  let m: RegExpExecArray | null = null;
+  while ((m = GLSL_FN_HEADER_RE.exec(src)) !== null) {
+    if (m[1] === name) break;
+  }
   assert.ok(m, `GLSL function ${name}() not found`);
   const openIdx = src.indexOf('{', m.index + m[0].length - 1);
   assert.ok(openIdx >= 0, `opening brace missing for ${name}()`);
@@ -308,6 +312,7 @@ test('R5 raymarch shader invariants: zero-direction rays, step clamping, early t
     assert.match(src, /if \(!\(uStarS0 > 0\.0\)\) return vec3\(0\.0\);/, `${label}: missing uStarS0 > 0 guard`);
     assert.match(src, /abs\(qI\) > 1e-6 \? asinhf\(qI\) \/ qI : 1\.0/, `${label}: missing uStarQ zero guard`);
     assert.match(src, /if \(ax > 1e10\) return/, `${label}: missing asinhf large-x overflow guard`);
+    assert.match(src, /return s \* log\(ax \+ sqrt\(ax \* ax \+ 1\.0\)\);/, `${label}: missing asinhf sign-folded float32 cancellation guard`);
     assert.match(src, /1e-6 \* max\(uHalf\.x, 0\.0\)/, `${label}: missing scale-invariant velQ radius guard`);
   }
 
@@ -404,13 +409,16 @@ test('R5 raymarch numerical math verification: step clamp, maskT clamp, jitter b
   assert.equal(safeKappa(1.6, -0.5), 0);
   assert.equal(safeKappa(1.6, 0.5), 0.4);
 
-  // Overflow-safe asinhf and zero-S0 / zero-Q Lupton
+  // Overflow- and cancellation-safe asinhf and zero-S0 / zero-Q Lupton
   const asinhf = (x: number) => {
-    const ax = Math.abs(x);
-    if (ax > 1e10) return (x < 0 ? -1 : 1) * (Math.log(ax) + 0.69314718);
-    return Math.log(x + Math.sqrt(x * x + 1));
+    const ax = Math.fround(Math.abs(x));
+    const s = x < 0 ? -1 : 1;
+    if (ax > 1e10) return s * (Math.log(ax) + 0.69314718);
+    return s * Math.log(ax + Math.sqrt(Math.fround(ax * ax) + 1));
   };
   assert.ok(Number.isFinite(asinhf(1e25)));
+  assert.ok(Number.isFinite(asinhf(-1e25)));
+  assert.ok(Number.isFinite(asinhf(-1e6)) && Math.abs(asinhf(-1e6) - Math.asinh(-1e6)) < 1e-5);
   assert.ok(Math.abs(asinhf(1e11) - Math.asinh(1e11)) < 1e-6);
   const luptonScale = (uStarS0: number, uStarQ: number, I: number) => {
     if (!(uStarS0 > 0) || !(I > 0)) return 0;
