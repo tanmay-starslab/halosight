@@ -2804,7 +2804,7 @@ export class ExportModal {
       });
       if (isStale()) return;
 
-      if (blob) {
+      if (blob && blob.size > 0) {
         const rawBytes = new Uint8Array(await blob.arrayBuffer());
         if (isStale()) return;
         const withDpi = injectPngDpi(rawBytes, dpi);

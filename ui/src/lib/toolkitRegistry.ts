@@ -1804,6 +1804,7 @@ export function sanitizeDownloadBasename(
   fallback = 'toolkit_deck.txt',
 ): string {
   if (typeof filename !== 'string') return fallback;
+  // eslint-disable-next-line no-control-regex
   const trimmed = filename.replace(/[\x00-\x1f\x7f]+/g, '').trim();
   if (!trimmed || /[/\\]$/.test(trimmed)) return fallback;
   const stripped = (trimmed.split(/[\\/]+/).pop() ?? '').trim();

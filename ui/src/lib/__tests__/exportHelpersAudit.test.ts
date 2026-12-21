@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import {
   buildCsvContent,
+  copyTextWithFeedback,
   downloadCsvFile,
   downloadJsonFile,
   downloadTextFile,
@@ -107,14 +108,24 @@ function withDownloadMocks(
         },
   };
 
-  const scheduleStub = (cb: () => void, ms: number) => {
+  const windowObj: Record<string, unknown> = {};
+  const globalScheduleStub = (cb: () => void, ms: number) => {
     state.events.push(`schedule:${ms}`);
     state.scheduled.push({ fn: cb, ms });
     return 1;
   };
+  function windowScheduleStub(this: unknown, cb: () => void, ms: number) {
+    if (this !== windowObj) {
+      throw new TypeError('Illegal invocation');
+    }
+    return globalScheduleStub(cb, ms);
+  }
 
-  g.window = opts.noWindowSetTimeout ? {} : { setTimeout: scheduleStub };
-  g.setTimeout = scheduleStub;
+  if (!opts.noWindowSetTimeout) {
+    windowObj.setTimeout = windowScheduleStub;
+  }
+  g.window = windowObj;
+  g.setTimeout = globalScheduleStub;
 
   if (opts.noCreateObjectURL) {
     (URL as unknown as { createObjectURL?: unknown }).createObjectURL = undefined;
@@ -212,6 +223,7 @@ describe('render.export UI helpers audit — filename sanitization', () => {
       assert.equal(sanitizeExportFilename(`${reserved}.csv`), `_${reserved}.csv`);
     }
     assert.equal(sanitizeExportFilename('CON.tar.gz'), '_CON.tar.gz');
+    assert.equal(sanitizeExportFilename('CON .csv'), '_CON .csv');
     // Non-reserved lookalikes stay untouched
     assert.equal(sanitizeExportFilename('CONSOL.csv'), 'CONSOL.csv');
     assert.equal(sanitizeExportFilename('AUXILIARY.png'), 'AUXILIARY.png');
@@ -266,6 +278,7 @@ describe('render.export UI helpers audit — CSV formula-injection & quoting hyg
     assert.equal(escapeCsvCell('-2+3'), "'-2+3");
     assert.equal(escapeCsvCell('\t=1+1'), "'\t=1+1");
     assert.equal(escapeCsvCell('\r=1+1'), `"'` + `\r=1+1"`);
+    assert.equal(escapeCsvCell('\n=1+1'), `"'` + `\n=1+1"`);
     assert.equal(escapeCsvCell('  =HYPERLINK("https://x")'), `"'  =HYPERLINK(""https://x"")"`);
 
     // Pure numeric strings, bare limit/dash tokens, booleans, and JS numbers stay untouched
@@ -401,6 +414,55 @@ describe('render.export UI helpers audit — empty guards & URL.revokeObjectURL 
       },
       { noWindowSetTimeout: true, noRevokeObjectURL: true },
     );
+
+    withDownloadMocks((state) => {
+      triggerBlobDownload(new Blob(['ok']), 'bound.txt', 250);
+      assert.equal(state.downloads[0], 'bound.txt');
+      assert.equal(state.anchors[0].removed, true);
+      assert.equal(state.scheduled.length, 1);
+      assert.equal(state.scheduled[0].ms, 250);
+      state.scheduled[0].fn();
+      assert.deepEqual(state.revokedUrls, ['blob:audit-1']);
+    });
+  });
+
+  it('copyTextWithFeedback binds window.setTimeout to window when restoring button label', async () => {
+    const g = globalThis as Record<string, unknown>;
+    const origNavigator = Object.getOwnPropertyDescriptor(g, 'navigator');
+    Object.defineProperty(g, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: {
+        clipboard: {
+          writeText: async () => undefined,
+        },
+      },
+    });
+    try {
+      await withDownloadMocks(async (state) => {
+        const button = {
+          textContent: 'Copy',
+          dataset: {} as Record<string, string>,
+        } as unknown as HTMLButtonElement;
+        const ok = await copyTextWithFeedback('hello', {
+          button,
+          copiedLabel: 'Copied!',
+          durationMs: 400,
+        });
+        assert.equal(ok, true);
+        assert.equal(button.textContent, 'Copied!');
+        assert.equal(state.scheduled.length, 1);
+        assert.equal(state.scheduled[0].ms, 400);
+        state.scheduled[0].fn();
+        assert.equal(button.textContent, 'Copy');
+      });
+    } finally {
+      if (origNavigator) {
+        Object.defineProperty(g, 'navigator', origNavigator);
+      } else {
+        delete g.navigator;
+      }
+    }
   });
 });
 
@@ -418,6 +480,7 @@ describe('render.export UI helpers audit — offline HTML export hardening', () 
     assert.ok(typeof traversal !== 'string');
     const safeName = offlineVolumeFilename(traversal);
     assert.ok(!safeName.includes('..'));
+    // eslint-disable-next-line no-control-regex
     assert.ok(!/[\x00-\x1f<>]/.test(safeName));
     assert.ok(safeName.startsWith('halosight-3d-') && safeName.endsWith('.html'));
 

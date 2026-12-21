@@ -7,7 +7,7 @@
  * - Centralized Blob download helper with empty-data guards and deferred URL.revokeObjectURL
  */
 
-const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
+const WINDOWS_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\s*(?:\.|$))/i;
 const PURE_CSV_NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
 const DEFAULT_EXPORT_FILENAME = 'download';
 const DEFAULT_MAX_FILENAME_LENGTH = 200;
@@ -33,6 +33,7 @@ export function sanitizeExportFilename(
       : DEFAULT_EXPORT_FILENAME;
   if (typeof filename !== 'string') return safeFallback;
 
+  // eslint-disable-next-line no-control-regex
   const withoutControls = filename.replace(/[\x00-\x1f\x7f]+/g, '');
   const trimmed = withoutControls.trim();
   if (!trimmed) return safeFallback;
@@ -80,7 +81,7 @@ export function sanitizeExportFilename(
 function neutralizeCsvFormula(value: string): string {
   if (value.length === 0) return value;
   const first = value[0];
-  if (first === '\t' || first === '\r') {
+  if (first === '\t' || first === '\r' || first === '\n') {
     return `'${value}`;
   }
   if ((first === '=' || first === '@') && value.length > 1) {
@@ -188,7 +189,7 @@ export function triggerBlobDownload(
   const safeDelay = Number.isFinite(revokeDelayMs) && revokeDelayMs >= 0 ? revokeDelayMs : 1000;
   const schedule =
     typeof window !== 'undefined' && typeof window.setTimeout === 'function'
-      ? window.setTimeout
+      ? window.setTimeout.bind(window)
       : setTimeout;
   const url = URL.createObjectURL(blob);
   let a: HTMLAnchorElement | null = null;
@@ -359,7 +360,10 @@ export async function copyTextWithFeedback(
     const prev = btn.dataset.origLabel ?? btn.textContent ?? '';
     btn.dataset.origLabel = prev;
     btn.textContent = opts.copiedLabel ?? 'Copied';
-    const schedule = typeof window !== 'undefined' ? window.setTimeout : setTimeout;
+    const schedule =
+      typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout.bind(window)
+        : setTimeout;
     schedule(() => {
       if (btn.textContent === (opts.copiedLabel ?? 'Copied')) {
         btn.textContent = prev;
