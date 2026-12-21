@@ -204,5 +204,39 @@ describe('replaceChildrenKeepingFocus hardening', () => {
       replaceChildren: () => {},
     } as unknown as HTMLElement;
     assert.doesNotThrow(() => replaceChildrenKeepingFocus(throwingDoc, {} as Node, 'data-id'));
+
+    let setSelCalls = 0;
+    const throwingScrollAndNonFiniteSelection = {
+      ownerDocument: {
+        activeElement: {
+          isConnected: true,
+          getAttribute: () => 'x',
+          selectionStart: Number.NaN,
+          selectionEnd: Number.POSITIVE_INFINITY,
+        },
+      },
+      contains: () => true,
+      get scrollTop() {
+        throw new Error('scrollTop blocked');
+      },
+      get scrollLeft() {
+        throw new Error('scrollLeft blocked');
+      },
+      replaceChildren: () => {},
+      querySelectorAll: () => [
+        {
+          isConnected: true,
+          getAttribute: () => 'x',
+          focus: () => {},
+          setSelectionRange: () => {
+            setSelCalls += 1;
+          },
+        },
+      ],
+    } as unknown as HTMLElement;
+    assert.doesNotThrow(() =>
+      replaceChildrenKeepingFocus(throwingScrollAndNonFiniteSelection, {} as Node, 'data-id'),
+    );
+    assert.equal(setSelCalls, 0);
   });
 });

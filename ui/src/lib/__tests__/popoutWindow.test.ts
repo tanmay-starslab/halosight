@@ -85,6 +85,12 @@ describe('popout size policy', () => {
     });
     assert.ok(leftMonitor.left >= -1920 && leftMonitor.left + leftMonitor.width <= 0);
     assert.ok(leftMonitor.top >= -100 && leftMonitor.top + leftMonitor.height <= 980);
+
+    const fractionalArea = computePopoutRect('cloudy', area(100.6, 80.8));
+    assert.ok(fractionalArea.width <= 100.6);
+    assert.ok(fractionalArea.height <= 80.8);
+    assert.equal(fractionalArea.width, 100);
+    assert.equal(fractionalArea.height, 80);
   });
 });
 
@@ -192,6 +198,49 @@ describe('openPopoutWindow security & popup-blocked handling', () => {
       openPopoutWindow('http://localhost:5173/?toolkit=cloudy');
       openPopoutWindow('javascript:alert(1)');
       assert.deepEqual(calls, ['http://localhost:5173/?toolkit=cloudy&pw=1']);
+    } finally {
+      g.window = prevWin;
+    }
+  });
+
+  it('fails closed without calling window.open when window.location throws or is empty/unparseable/unsafe', () => {
+    const g = globalThis as Record<string, unknown>;
+    const prevWin = g.window;
+    let opened = 0;
+    const fakeOpen = () => {
+      opened += 1;
+      return {} as Window;
+    };
+    try {
+      const badWindows: Array<Record<string, unknown>> = [
+        {
+          get location() {
+            throw new Error('location blocked');
+          },
+          open: fakeOpen,
+        },
+        {
+          location: {
+            get href() {
+              throw new Error('href blocked');
+            },
+          },
+          open: fakeOpen,
+        },
+        { location: undefined, open: fakeOpen },
+        { location: { href: '' }, open: fakeOpen },
+        { location: { href: '   ' }, open: fakeOpen },
+        { location: { href: '://not-a-url' }, open: fakeOpen },
+        { location: { href: 'data:text/html,hi' }, open: fakeOpen },
+        { location: { href: 'file:///tmp/index.html' }, open: fakeOpen },
+      ];
+      for (const win of badWindows) {
+        g.window = win;
+        assert.equal(openPopoutWindow('https://evil.example/?toolkit=cloudy'), null);
+        assert.equal(openPopoutWindow('/?toolkit=cloudy'), null);
+        assert.equal(openPopoutWindow('https://evil.example/?toolkit=cloudy', true), null);
+      }
+      assert.equal(opened, 0);
     } finally {
       g.window = prevWin;
     }

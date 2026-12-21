@@ -74,8 +74,8 @@ export function computePopoutRect(
     w = fit(saved.w, POPOUT_FLOOR.w, safeArea.width);
     h = fit(saved.h, POPOUT_FLOOR.h, safeArea.height);
   }
-  const width = Math.round(w);
-  const height = Math.round(h);
+  const width = Math.min(Math.round(w), Math.floor(safeArea.width));
+  const height = Math.min(Math.round(h), Math.floor(safeArea.height));
   const o: Area =
     opener &&
     typeof opener === 'object' &&
@@ -179,26 +179,30 @@ export function openPopoutWindow(url: string, keepHandle = false): Window | null
   if (typeof window === 'undefined' || typeof window.open !== 'function') return null;
   if (typeof url !== 'string' || !url.trim()) return null;
 
-  let baseUrl: URL | undefined;
+  let baseUrl: URL;
   try {
     const baseHref = window.location?.href;
-    if (baseHref) {
-      baseUrl = new URL(baseHref);
+    if (typeof baseHref !== 'string' || !baseHref.trim()) {
+      return null;
     }
+    baseUrl = new URL(baseHref);
   } catch {
-    baseUrl = undefined;
+    return null;
   }
 
   let parsed: URL;
   try {
-    parsed = baseUrl ? new URL(url, baseUrl.toString()) : new URL(url);
+    parsed = new URL(url, baseUrl.toString());
   } catch {
     return null;
   }
   if (!SAFE_POPOUT_PROTOCOLS.has(parsed.protocol) || parsed.username || parsed.password) {
     return null;
   }
-  if (baseUrl && SAFE_POPOUT_PROTOCOLS.has(baseUrl.protocol) && !isSameOriginPopout(parsed, baseUrl)) {
+  if (
+    baseUrl.href !== 'about:blank' &&
+    (!SAFE_POPOUT_PROTOCOLS.has(baseUrl.protocol) || !isSameOriginPopout(parsed, baseUrl))
+  ) {
     return null;
   }
 

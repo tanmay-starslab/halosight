@@ -7,7 +7,12 @@ interface SavedSelection {
 function captureSelection(el: HTMLElement): SavedSelection | null {
   try {
     const input = el as HTMLInputElement;
-    if (typeof input.selectionStart === 'number' && typeof input.selectionEnd === 'number') {
+    if (
+      typeof input.selectionStart === 'number' &&
+      Number.isFinite(input.selectionStart) &&
+      typeof input.selectionEnd === 'number' &&
+      Number.isFinite(input.selectionEnd)
+    ) {
       const direction =
         input.selectionDirection === 'forward' ||
         input.selectionDirection === 'backward' ||
@@ -26,6 +31,7 @@ function restoreSelection(el: HTMLElement, selection: SavedSelection): void {
   try {
     const input = el as HTMLInputElement;
     if (typeof input.setSelectionRange !== 'function') return;
+    if (!Number.isFinite(selection.start) || !Number.isFinite(selection.end)) return;
     const maxLen = typeof input.value === 'string' ? input.value.length : Math.max(selection.start, selection.end);
     const start = Math.min(Math.max(0, selection.start), maxLen);
     const end = Math.min(Math.max(start, selection.end), maxLen);
@@ -37,6 +43,29 @@ function restoreSelection(el: HTMLElement, selection: SavedSelection): void {
 
 function readFiniteScroll(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function readScrollOffset(container: HTMLElement, prop: 'scrollTop' | 'scrollLeft'): number | null {
+  try {
+    return readFiniteScroll(container[prop]);
+  } catch {
+    return null;
+  }
+}
+
+function writeScrollOffset(
+  container: HTMLElement,
+  prop: 'scrollTop' | 'scrollLeft',
+  value: number | null,
+): void {
+  if (value === null) return;
+  try {
+    if (container[prop] !== value) {
+      container[prop] = value;
+    }
+  } catch {
+    // ignore read-only or throwing scroll offset
+  }
 }
 
 /**
@@ -72,8 +101,8 @@ export function replaceChildrenKeepingFocus(container: HTMLElement, next: Node, 
     }
   }
 
-  const savedScrollTop = readFiniteScroll(container.scrollTop);
-  const savedScrollLeft = readFiniteScroll(container.scrollLeft);
+  const savedScrollTop = readScrollOffset(container, 'scrollTop');
+  const savedScrollLeft = readScrollOffset(container, 'scrollLeft');
 
   const hasNext = next !== null && next !== undefined;
   if (typeof container.replaceChildren === 'function') {
@@ -109,18 +138,6 @@ export function replaceChildrenKeepingFocus(container: HTMLElement, next: Node, 
     }
   }
 
-  if (savedScrollTop !== null && container.scrollTop !== savedScrollTop) {
-    try {
-      container.scrollTop = savedScrollTop;
-    } catch {
-      // ignore read-only scrollTop
-    }
-  }
-  if (savedScrollLeft !== null && container.scrollLeft !== savedScrollLeft) {
-    try {
-      container.scrollLeft = savedScrollLeft;
-    } catch {
-      // ignore read-only scrollLeft
-    }
-  }
+  writeScrollOffset(container, 'scrollTop', savedScrollTop);
+  writeScrollOffset(container, 'scrollLeft', savedScrollLeft);
 }
