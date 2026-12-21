@@ -496,15 +496,21 @@ describe('BlindFinderModal hardening', () => {
         return jsonResponse(makeBlindFindPayload());
       }) as typeof fetch;
 
+      type FakeReaderHandle = { triggerLoad: (text: string) => void };
       let abortedReaders = 0;
-      let lastReader: { onload: (() => void) | null; onerror: (() => void) | null; result: string | null } | null = null;
+      const readerState: { last: FakeReaderHandle | null } = { last: null };
       class FakeFileReader {
         onload: (() => void) | null = null;
         onerror: (() => void) | null = null;
         onabort: (() => void) | null = null;
         result: string | null = null;
         readAsText() {
-          lastReader = this;
+          readerState.last = {
+            triggerLoad: (text: string) => {
+              this.result = text;
+              this.onload?.();
+            },
+          };
         }
         abort() {
           abortedReaders += 1;
@@ -562,13 +568,10 @@ describe('BlindFinderModal hardening', () => {
         // Pending FileReader is aborted on close and late onload is ignored
         const countBefore = fetchCount;
         setFiles([{ name: 'valid.csv', size: 100 }]);
-        assert.ok(lastReader);
+        assert.ok(readerState.last);
         modal.close();
         assert.equal(abortedReaders, 1);
-        if (lastReader) {
-          (lastReader as { result: string }).result = '1200 1.0\n1201 0.5\n';
-          (lastReader as { onload: (() => void) | null }).onload?.();
-        }
+        readerState.last.triggerLoad('1200 1.0\n1201 0.5\n');
         assert.equal(fetchCount, countBefore);
       } finally {
         modal.destroy();
@@ -647,13 +650,43 @@ describe('BlindFinderModal hardening', () => {
         await (modal as unknown as { deblendSystem: (i: number) => Promise<void> }).deblendSystem(0.5);
         assert.equal(deblendFetches, 0);
 
-        // Close aborts in-flight export fetch
+        // Close aborts in-flight export fetch, and reopening on Export tab restarts it cleanly
         assert.ok(exportSignals.length >= 1);
+        modal.el.querySelector<HTMLButtonElement>('[data-tab="export"]')?.click();
+        assert.ok(
+          modal.el.querySelector('[data-slot="main"]')!.innerHTML.includes('Generating publication line list'),
+        );
         modal.close();
         assert.equal(exportSignals[0].aborted, true);
         exportDeferred.resolve(jsonResponse({ csv: 'a,b', latex: 'tex', filename_csv: 'a.csv', filename_tex: 'a.tex' }));
         await Promise.resolve();
         assert.equal((modal as unknown as { exportBundle: unknown }).exportBundle, null);
+
+        // Reopen with existing result on Export tab -> restarts refreshExportBundle() instead of staying stuck on skeleton
+        const signalsBeforeReopen = exportSignals.length;
+        const reopenExportDeferred = deferred<Response>();
+        globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = String(input);
+          if (url.endsWith('/api/spectra/finder-export')) {
+            if (init?.signal) exportSignals.push(init.signal);
+            return reopenExportDeferred.promise;
+          }
+          return jsonResponse(makeBlindFindPayload());
+        }) as typeof fetch;
+
+        modal.open();
+        assert.equal(exportSignals.length, signalsBeforeReopen + 1);
+        reopenExportDeferred.resolve(
+          jsonResponse({
+            csv: 'reopened_col,val',
+            latex: '\\begin{deluxetable*}',
+            filename_csv: 'reopened.csv',
+            filename_tex: 'reopened.tex',
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 0));
+        assert.ok((modal as unknown as { exportBundle: { latex: string } | null }).exportBundle);
+        assert.ok(modal.el.querySelector('[data-slot="main"]')!.innerHTML.includes('deluxetable*'));
 
         // Terminal error panel uses role="alert" and escapes HTML
         const errModal = new BlindFinderModal({});

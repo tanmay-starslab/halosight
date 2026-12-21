@@ -2804,7 +2804,11 @@ export class BayesianAbsorberModal {
     ctx.fillStyle = C.textMuted;
     ctx.font = `500 10.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText(`Production Step (Post Burn-in: ${res.diagnostics.n_steps} steps)`, padL + plotW * 0.5, h - 12);
+    const nSteps =
+      typeof res.diagnostics?.n_steps === 'number' && Number.isFinite(res.diagnostics.n_steps)
+        ? res.diagnostics.n_steps
+        : '--';
+    ctx.fillText(`Production Step (Post Burn-in: ${nSteps} steps)`, padL + plotW * 0.5, h - 12);
   }
 
   private async copyLatex(): Promise<void> {
@@ -2825,7 +2829,8 @@ export class BayesianAbsorberModal {
     if (!this.result?.csv) return;
     uisfx.play('select');
     this.downloadText(this.result.csv, 'halosight_bayesian_posterior.csv', 'text/csv');
-    this.opts.onNotify?.('Exported MCMC Posterior CSV', `${this.result.scatter_samples.length} thinned draws`);
+    const nSamples = Array.isArray(this.result.scatter_samples) ? this.result.scatter_samples.length : 0;
+    this.opts.onNotify?.('Exported MCMC Posterior CSV', `${nSamples} thinned draws`);
   }
 
   private downloadPng(): void {

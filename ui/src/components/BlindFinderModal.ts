@@ -934,6 +934,9 @@ export class BlindFinderModal {
       void this.runBlindFind();
     } else {
       this.renderMain();
+      if (!this.exportBundle && !this.exportAbortCtrl) {
+        void this.refreshExportBundle();
+      }
     }
     this._bindRovingTablists();
   }
@@ -1803,16 +1806,17 @@ export class BlindFinderModal {
   }
 
   private buildDeblendTabHtml(res: BlindFindResult, deb: AutoDeblendResult | null): string {
-    const activeSys = res.systems[this.selectedSystemIdx] ?? res.systems[0] ?? null;
-    const doubletChips = activeSys
-      ? activeSys.doublet_checks
-          .map((chk) => {
-            const ids = `${chk.strong_line_id},${chk.weak_line_id}`;
-            const isCur = deb && deb.ion === chk.ion;
-            return `<button type="button" class="bf-chip ${isCur ? 'active' : ''}" data-deblend-pair="${escapeHtml(ids)}" data-cursor="pointer">${escapeHtml(chk.doublet_name)}</button>`;
-          })
-          .join('')
-      : '';
+    const systems = Array.isArray(res.systems) ? res.systems : [];
+    const activeSys = systems[this.selectedSystemIdx] ?? systems[0] ?? null;
+    const doubletChecks =
+      activeSys && Array.isArray(activeSys.doublet_checks) ? activeSys.doublet_checks : [];
+    const doubletChips = doubletChecks
+      .map((chk) => {
+        const ids = `${chk.strong_line_id},${chk.weak_line_id}`;
+        const isCur = deb && deb.ion === chk.ion;
+        return `<button type="button" class="bf-chip ${isCur ? 'active' : ''}" data-deblend-pair="${escapeHtml(ids)}" data-cursor="pointer">${escapeHtml(chk.doublet_name)}</button>`;
+      })
+      .join('');
 
     if (!deb) {
       if (this.loading) {
