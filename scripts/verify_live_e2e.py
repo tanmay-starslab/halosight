@@ -35,6 +35,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import datetime
+import http.client
 import json
 import math
 import os
@@ -55,6 +56,38 @@ MAX_RESPONSE_BYTES = 16 * 1024 * 1024  # 16 MiB safety cap
 UNIFIED_TOOLTIP_ATTR = "data-cgs-unified-tooltip"
 UNIFIED_TOOLTIP_MODULE_MARKER = "installUnifiedTooltip"
 _HTML_MARKER_RE = re.compile(r"<!doctype\s+html|<html\b", re.IGNORECASE)
+_HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
+_BEARER_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+
+
+def _has_ctrl_or_space(text: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _redact_secrets(text: str, auth_token: Optional[str] = None) -> str:
+    out = str(text)
+    if isinstance(auth_token, str) and auth_token:
+        for candidate in (auth_token, auth_token.strip()):
+            if len(candidate) >= 4:
+                out = out.replace(candidate, "***REDACTED***")
+    out = _HF_TOKEN_RE.sub("hf_***REDACTED***", out)
+    out = _BEARER_RE.sub(r"\1***REDACTED***", out)
+    return out
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _validate_check_path(path: str) -> str:
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        raise ValueError(f"Invalid check path {path!r}: must start with a single '/'")
+    if "\\" in path or _has_ctrl_or_space(path):
+        raise ValueError(f"Invalid check path {path!r}: contains disallowed characters")
+    path_only = urllib.parse.urlsplit(path).path
+    if any(seg == ".." for seg in path_only.split("/")):
+        raise ValueError(f"Invalid check path {path!r}: path traversal is not allowed")
+    return path
 
 
 @dataclasses.dataclass(frozen=True)
@@ -112,23 +145,35 @@ def validate_base_url(raw_url: str) -> str:
     if not isinstance(raw_url, str):
         raise ValueError(f"Invalid server URL {raw_url!r}: expected string")
     cleaned = raw_url.strip()
+    if "\\" in cleaned or _has_ctrl_or_space(cleaned):
+        raise ValueError("Invalid server URL: whitespace, control characters, and backslashes are not allowed")
     parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid server URL: embedded credentials are not allowed")
     if (
         parsed.scheme.lower() not in ("http", "https")
         or not parsed.netloc
         or not parsed.hostname
     ):
         raise ValueError(
-            f"Invalid server URL {raw_url!r}: only http:// and https:// URLs with a host are allowed"
+            _redact_secrets(
+                f"Invalid server URL {raw_url!r}: only http:// and https:// URLs with a host are allowed"
+            )
         )
     if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
         raise ValueError(
-            f"Invalid server URL {raw_url!r}: query and fragment components are not allowed"
+            _redact_secrets(
+                f"Invalid server URL {raw_url!r}: query and fragment components are not allowed"
+            )
+        )
+    if any(seg == ".." for seg in parsed.path.split("/")):
+        raise ValueError(
+            _redact_secrets(f"Invalid server URL {raw_url!r}: path traversal is not allowed")
         )
     try:
         _ = parsed.port
     except ValueError as exc:
-        raise ValueError(f"Invalid server URL {raw_url!r}: {exc}") from exc
+        raise ValueError(_redact_secrets(f"Invalid server URL {raw_url!r}: {exc}")) from exc
     return cleaned.rstrip("/")
 
 
@@ -136,7 +181,10 @@ def validate_timeout(value: float) -> float:
     """Validate that timeout is a finite positive number (rejecting booleans)."""
     if isinstance(value, bool):
         raise ValueError(f"timeout must be a finite positive number, got {value!r}")
-    parsed = float(value)
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"timeout must be a finite positive number, got {value!r}") from exc
     if not math.isfinite(parsed) or parsed <= 0.0:
         raise ValueError(f"timeout must be a finite positive number, got {value!r}")
     return parsed
@@ -145,8 +193,12 @@ def validate_timeout(value: float) -> float:
 def _validate_auth_token(token: Optional[str]) -> Optional[str]:
     if token is None:
         return None
+    if not isinstance(token, str):
+        raise ValueError("Invalid auth token: expected string")
     if "\r" in token or "\n" in token:
         raise ValueError("Invalid auth token: CR/LF characters are not allowed")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+        raise ValueError("Invalid auth token: control characters are not allowed")
     stripped = token.strip()
     return stripped or None
 
@@ -173,8 +225,11 @@ def _parse_json_body(res: HttpFetchResult) -> Tuple[Optional[Any], Optional[str]
     if not res.body:
         return None, "empty response body"
     try:
-        return json.loads(res.body.decode("utf-8")), None
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return json.loads(
+            res.body.decode("utf-8"),
+            parse_constant=_reject_non_finite_json,
+        ), None
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         return None, f"invalid JSON payload: {exc}"
 
 
@@ -366,15 +421,41 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
         if new_req is None:
             return None
-        parsed_new = urllib.parse.urlsplit(new_req.full_url)
-        if parsed_new.scheme.lower() not in ("http", "https"):
+        if "\\" in new_req.full_url or _has_ctrl_or_space(new_req.full_url):
             raise urllib.error.HTTPError(
-                new_req.full_url,
+                req.full_url,
+                code,
+                "disallowed redirect URL characters",
+                headers,
+                fp,
+            )
+        parsed_new = urllib.parse.urlsplit(new_req.full_url)
+        if parsed_new.username is not None or parsed_new.password is not None:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                "disallowed redirect URL credentials",
+                headers,
+                fp,
+            )
+        if parsed_new.scheme.lower() not in ("http", "https") or not parsed_new.hostname:
+            raise urllib.error.HTTPError(
+                req.full_url,
                 code,
                 f"disallowed redirect scheme {parsed_new.scheme!r}",
                 headers,
                 fp,
             )
+        try:
+            _ = parsed_new.port
+        except ValueError as exc:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"invalid redirect port: {exc}",
+                headers,
+                fp,
+            ) from exc
         if _origin_tuple(req.full_url) != _origin_tuple(new_req.full_url):
             sensitive = {"authorization", "proxy-authorization", "cookie"}
             for key in list(new_req.headers.keys()):
@@ -396,12 +477,52 @@ def fetch_url(
     max_bytes: int = MAX_RESPONSE_BYTES,
 ) -> HttpFetchResult:
     """Perform a single bounded HTTP GET request using urllib."""
+    valid_timeout = validate_timeout(timeout)
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+        raise ValueError(f"max_bytes must be a positive integer, got {max_bytes!r}")
+    clean_token = _validate_auth_token(auth_token)
+    if not isinstance(url, str) or "\\" in url or _has_ctrl_or_space(url):
+        return HttpFetchResult(
+            status_code=None,
+            content_type="",
+            body=b"",
+            duration_ms=0.0,
+            error="invalid URL: only http:// and https:// URLs with a host are allowed",
+        )
+    parsed_url = urllib.parse.urlsplit(url)
+    try:
+        _ = parsed_url.port
+    except ValueError as exc:
+        return HttpFetchResult(
+            status_code=None,
+            content_type="",
+            body=b"",
+            duration_ms=0.0,
+            error=f"invalid URL port: {exc}",
+        )
+    if parsed_url.username is not None or parsed_url.password is not None:
+        return HttpFetchResult(
+            status_code=None,
+            content_type="",
+            body=b"",
+            duration_ms=0.0,
+            error="invalid URL: embedded credentials are not allowed",
+        )
+    if parsed_url.scheme.lower() not in ("http", "https") or not parsed_url.hostname:
+        return HttpFetchResult(
+            status_code=None,
+            content_type="",
+            body=b"",
+            duration_ms=0.0,
+            error=f"disallowed URL scheme {parsed_url.scheme!r}: only http:// and https:// URLs with a host are allowed",
+        )
+
     headers = {
         "Accept": accept,
         "User-Agent": "halosight-verify-live-e2e/1.0",
     }
-    if auth_token:
-        headers["Authorization"] = f"Bearer {auth_token}"
+    if clean_token:
+        headers["Authorization"] = f"Bearer {clean_token}"
 
     request = urllib.request.Request(url, headers=headers, method="GET")
     handlers: List[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
@@ -410,11 +531,11 @@ def fetch_url(
     opener = urllib.request.build_opener(*handlers)
     started = time.perf_counter()
     try:
-        with opener.open(request, timeout=timeout) as resp:
+        with opener.open(request, timeout=valid_timeout) as resp:
             status_code = getattr(resp, "status", None)
             if status_code is None:
                 status_code = resp.getcode()
-            content_type = resp.headers.get("Content-Type", "")
+            content_type = resp.headers.get("Content-Type", "") if resp.headers else ""
             raw = resp.read(max_bytes + 1)
             elapsed_ms = (time.perf_counter() - started) * 1000.0
             if len(raw) > max_bytes:
@@ -437,16 +558,16 @@ def fetch_url(
         content_type = exc.headers.get("Content-Type", "") if exc.headers else ""
         try:
             body = exc.read(min(max_bytes, 65536))
-        except Exception:
+        except (OSError, http.client.HTTPException):
             body = b""
         return HttpFetchResult(
             status_code=exc.code,
             content_type=content_type,
             body=body,
             duration_ms=elapsed_ms,
-            error=f"HTTP {exc.code} {exc.reason}".strip(),
+            error=_redact_secrets(f"HTTP {exc.code} {exc.reason}".strip(), clean_token),
         )
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         reason = getattr(exc, "reason", exc)
         return HttpFetchResult(
@@ -454,7 +575,7 @@ def fetch_url(
             content_type="",
             body=b"",
             duration_ms=elapsed_ms,
-            error=f"request failed: {reason}",
+            error=_redact_secrets(f"request failed: {reason}", clean_token),
         )
 
 
@@ -467,7 +588,20 @@ def run_check(
     ssl_context: Optional[ssl.SSLContext] = None,
 ) -> CheckResult:
     """Execute one CheckSpec against base_url and return its CheckResult."""
-    target_url = f"{base_url}{spec.path}"
+    try:
+        safe_path = _validate_check_path(spec.path)
+    except ValueError as exc:
+        return CheckResult(
+            name=spec.name,
+            path=spec.path,
+            ok=False,
+            status_code=None,
+            duration_ms=0.0,
+            content_type="",
+            bytes=0,
+            detail=_redact_secrets(str(exc), auth_token),
+        )
+    target_url = f"{base_url}{safe_path}"
     fetched = fetch_url(
         target_url,
         timeout=timeout,
@@ -478,18 +612,18 @@ def run_check(
     if fetched.error is not None:
         return CheckResult(
             name=spec.name,
-            path=spec.path,
+            path=safe_path,
             ok=False,
             status_code=fetched.status_code,
             duration_ms=fetched.duration_ms,
             content_type=fetched.content_type,
             bytes=len(fetched.body),
-            detail=fetched.error,
+            detail=_redact_secrets(fetched.error, auth_token),
         )
     if fetched.status_code != 200:
         return CheckResult(
             name=spec.name,
-            path=spec.path,
+            path=safe_path,
             ok=False,
             status_code=fetched.status_code,
             duration_ms=fetched.duration_ms,
@@ -500,13 +634,13 @@ def run_check(
     ok, detail = spec.validator(fetched)
     return CheckResult(
         name=spec.name,
-        path=spec.path,
+        path=safe_path,
         ok=ok,
         status_code=fetched.status_code,
         duration_ms=fetched.duration_ms,
         content_type=fetched.content_type,
         bytes=len(fetched.body),
-        detail=detail,
+        detail=_redact_secrets(detail, auth_token),
     )
 
 
@@ -616,7 +750,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         indent=None if args.compact else 2,
     )
     if args.output:
-        Path(args.output).write_text(rendered + "\n", encoding="utf-8")
+        out_path = Path(args.output)
+        try:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"ERROR: failed to write report to {args.output!r}: {exc}", file=sys.stderr)
+            return 1
     print(rendered)
     return 0 if report["ok"] else 1
 

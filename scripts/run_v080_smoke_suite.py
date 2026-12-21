@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import http.client
 import importlib.util
 import io
 import json
@@ -77,6 +78,130 @@ RELEASE_TAG, SCHEMA_VERSION = resolve_release_metadata(Path(__file__).resolve().
 DEFAULT_TIMEOUT_SECONDS = 5.0
 MAX_RESPONSE_BYTES = 4 * 1024 * 1024  # 4 MiB safety cap
 MOMENT_CONSERVATION_F64_TOL = 1.0e-12
+_HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")
+_BEARER_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+
+
+def _has_ctrl_or_space(text: str) -> bool:
+    return any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+
+
+def _redact_secrets(text: str, auth_token: Optional[str] = None) -> str:
+    out = str(text)
+    if isinstance(auth_token, str) and auth_token:
+        for candidate in (auth_token, auth_token.strip()):
+            if len(candidate) >= 4:
+                out = out.replace(candidate, "***REDACTED***")
+    out = _HF_TOKEN_RE.sub("hf_***REDACTED***", out)
+    out = _BEARER_RE.sub(r"\1***REDACTED***", out)
+    return out
+
+
+def _reject_non_finite_json(token: str) -> Any:
+    raise ValueError(f"non-finite JSON constant: {token!r}")
+
+
+def _finite_or_none(value: float) -> Optional[float]:
+    return value if math.isfinite(value) else None
+
+
+def validate_timeout(value: float) -> float:
+    """Validate that timeout is a finite positive number (rejecting booleans)."""
+    if isinstance(value, bool):
+        raise ValueError(f"--timeout must be a positive finite number, got {value!r}")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"--timeout must be a positive finite number, got {value!r}") from exc
+    if not math.isfinite(parsed) or parsed <= 0.0:
+        raise ValueError(f"--timeout must be a positive finite number, got {value!r}")
+    return parsed
+
+
+def _validate_auth_token(token: Optional[str]) -> Optional[str]:
+    if token is None:
+        return None
+    if not isinstance(token, str):
+        raise ValueError("Invalid auth token: expected string")
+    if "\r" in token or "\n" in token:
+        raise ValueError("Invalid auth token: CR/LF characters are not allowed")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in token):
+        raise ValueError("Invalid auth token: control characters are not allowed")
+    stripped = token.strip()
+    return stripped or None
+
+
+def _validate_probe_path(path: str) -> str:
+    if not isinstance(path, str) or not path.startswith("/") or path.startswith("//"):
+        raise ValueError(f"Invalid probe path {path!r}: must start with a single '/'")
+    if "\\" in path or _has_ctrl_or_space(path):
+        raise ValueError(f"Invalid probe path {path!r}: contains disallowed characters")
+    path_only = urllib.parse.urlsplit(path).path
+    if any(seg == ".." for seg in path_only.split("/")):
+        raise ValueError(f"Invalid probe path {path!r}: path traversal is not allowed")
+    return path
+
+
+def _origin_tuple(url: str) -> Tuple[str, str, int]:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return (scheme, host, port)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler allowing only http/https targets and stripping auth cross-origin."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Optional[urllib.request.Request]:
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if "\\" in new_req.full_url or _has_ctrl_or_space(new_req.full_url):
+            raise urllib.error.HTTPError(
+                req.full_url, code, "disallowed redirect URL characters", headers, fp
+            )
+        parsed_new = urllib.parse.urlsplit(new_req.full_url)
+        if parsed_new.username is not None or parsed_new.password is not None:
+            raise urllib.error.HTTPError(
+                req.full_url, code, "disallowed redirect URL credentials", headers, fp
+            )
+        if parsed_new.scheme.lower() not in ("http", "https") or not parsed_new.hostname:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"disallowed redirect scheme {parsed_new.scheme!r}",
+                headers,
+                fp,
+            )
+        try:
+            _ = parsed_new.port
+        except ValueError as exc:
+            raise urllib.error.HTTPError(
+                req.full_url, code, f"invalid redirect port: {exc}", headers, fp
+            ) from exc
+        if _origin_tuple(req.full_url) != _origin_tuple(new_req.full_url):
+            sensitive = {"authorization", "proxy-authorization", "cookie"}
+            for key in list(new_req.headers.keys()):
+                if key.lower() in sensitive:
+                    del new_req.headers[key]
+            for key in list(new_req.unredirected_hdrs.keys()):
+                if key.lower() in sensitive:
+                    del new_req.unredirected_hdrs[key]
+        return new_req
 
 QUICK_BENCH_COUNTS: Tuple[int, ...] = (512,)
 QUICK_BENCH_RATIOS: Tuple[float, ...] = (1.0, 4.0, 16.0)
@@ -199,16 +324,35 @@ def validate_base_url(raw_url: str) -> str:
     cleaned = raw_url.strip()
     if not cleaned:
         raise ValueError("Invalid --base-url: URL must not be empty")
+    if "\\" in cleaned or _has_ctrl_or_space(cleaned):
+        raise ValueError(
+            "Invalid --base-url: whitespace, control characters, and backslashes are not allowed"
+        )
     parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid --base-url: embedded credentials are not allowed")
     if (
         parsed.scheme.lower() not in ("http", "https")
         or not parsed.netloc
         or not parsed.hostname
-        or any(ch.isspace() for ch in cleaned)
     ):
         raise ValueError(
-            f"Invalid --base-url {raw_url!r}: expected http(s)://host[:port]"
+            _redact_secrets(f"Invalid --base-url {raw_url!r}: expected http(s)://host[:port]")
         )
+    if parsed.query or parsed.fragment or "?" in cleaned or "#" in cleaned:
+        raise ValueError(
+            _redact_secrets(
+                f"Invalid --base-url {raw_url!r}: query and fragment components are not allowed"
+            )
+        )
+    if any(seg == ".." for seg in parsed.path.split("/")):
+        raise ValueError(
+            _redact_secrets(f"Invalid --base-url {raw_url!r}: path traversal is not allowed")
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(_redact_secrets(f"Invalid --base-url {raw_url!r}: {exc}")) from exc
     return cleaned.rstrip("/")
 
 
@@ -320,6 +464,17 @@ def _strip_python_comments_keep_strings(text: str) -> str:
 def check_ui_invariants(root: Path, timeout_s: float = 60.0) -> SmokeCheckResult:
     """Run `scripts/audit_ui_invariants.py --root <root>` and verify exit 0."""
     t0 = time.perf_counter()
+    try:
+        valid_timeout = validate_timeout(timeout_s)
+    except ValueError as exc:
+        return SmokeCheckResult(
+            name="ui_invariants",
+            category="offline",
+            ok=False,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            detail=f"Invalid timeout for audit_ui_invariants.py: {exc}",
+            data={"script": "scripts/audit_ui_invariants.py", "returncode": None},
+        )
     script_path = root / "scripts" / "audit_ui_invariants.py"
     if not script_path.is_file():
         return SmokeCheckResult(
@@ -336,7 +491,7 @@ def check_ui_invariants(root: Path, timeout_s: float = 60.0) -> SmokeCheckResult
             cwd=str(root),
             capture_output=True,
             text=True,
-            timeout=timeout_s,
+            timeout=valid_timeout,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -431,6 +586,8 @@ def _verify_cgssplt1_wire_roundtrip(
         metals,
     )
     input_total_mass = sum(masses)
+    if not math.isfinite(input_total_mass) or input_total_mass <= 0.0:
+        raise ValueError(f"Expected finite positive input_total_mass, got {input_total_mass!r}")
     header, raw = pack_mod.write_splat_pack_bytes(splats)
     expected_bytes = pack_mod.SPLAT_PACK_HEADER_SIZE + n_splats * pack_mod.SPLAT_RECORD_BYTES
     if len(raw) != expected_bytes or raw[:8] != pack_mod.SPLAT_PACK_MAGIC:
@@ -461,8 +618,8 @@ def _verify_cgssplt1_wire_roundtrip(
         "wire_roundtrip_passed": wire_ok,
         "wire_splat_count": n_splats,
         "wire_bytes": len(raw),
-        "wire_header_f64_mass_rel_err": header_mass_rel_err,
-        "wire_records_f32_mass_rel_err": record_f32_mass_rel_err,
+        "wire_header_f64_mass_rel_err": _finite_or_none(header_mass_rel_err),
+        "wire_records_f32_mass_rel_err": _finite_or_none(record_f32_mass_rel_err),
     }
 
 
@@ -476,6 +633,21 @@ def check_cgssplt1_moment_conservation(
 ) -> SmokeCheckResult:
     """Validate synthetic quick CGSSPLT1 moment conservation (<= 1e-12 f64) & binary wire round-trip."""
     t0 = time.perf_counter()
+    parsed_tol: Optional[float] = None
+    if isinstance(f64_tol, (int, float)) and not isinstance(f64_tol, bool):
+        try:
+            parsed_tol = float(f64_tol)
+        except OverflowError:
+            parsed_tol = None
+    if parsed_tol is None or not math.isfinite(parsed_tol) or parsed_tol <= 0.0:
+        return SmokeCheckResult(
+            name="cgssplt1_moment_conservation",
+            category="offline",
+            ok=False,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            detail=f"Invalid f64_tol: {f64_tol!r}",
+            data={"tolerance_f64": _finite_or_none(parsed_tol) if parsed_tol is not None else None},
+        )
     try:
         bench = _load_benchmark_module(root)
         report = bench.run_benchmark(
@@ -485,7 +657,7 @@ def check_cgssplt1_moment_conservation(
             seed=seed,
         )
         wire = _verify_cgssplt1_wire_roundtrip(root, f64_tol=f64_tol)
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         return SmokeCheckResult(
             name="cgssplt1_moment_conservation",
             category="offline",
@@ -495,12 +667,30 @@ def check_cgssplt1_moment_conservation(
             data={"tolerance_f64": f64_tol},
         )
 
-    summary = report.get("summary", {})
-    max_moment_rel_err = float(summary.get("max_moment_rel_err", math.inf))
-    cgssplt1_max_mass_rel_err = float(
+    summary = report.get("summary") if isinstance(report, dict) else None
+    if not isinstance(summary, dict):
+        return SmokeCheckResult(
+            name="cgssplt1_moment_conservation",
+            category="offline",
+            ok=False,
+            duration_ms=(time.perf_counter() - t0) * 1000.0,
+            detail="Benchmark report missing 'summary' object",
+            data={"tolerance_f64": f64_tol},
+        )
+
+    def _safe_float(raw: Any) -> float:
+        if isinstance(raw, bool):
+            return math.inf
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return math.inf
+
+    max_moment_rel_err = _safe_float(summary.get("max_moment_rel_err", math.inf))
+    cgssplt1_max_mass_rel_err = _safe_float(
         summary.get("cgssplt1_max_mass_rel_err", math.inf)
     )
-    cgssplt1_max_f32_err = float(
+    cgssplt1_max_f32_err = _safe_float(
         summary.get("cgssplt1_max_f32_moment_rel_err", math.inf)
     )
     moment_passed = bool(summary.get("moment_conservation_passed", False))
@@ -536,9 +726,9 @@ def check_cgssplt1_moment_conservation(
             "grid_size": grid_size,
             "seed": seed,
             "tolerance_f64": f64_tol,
-            "max_moment_rel_err": max_moment_rel_err,
-            "cgssplt1_max_mass_rel_err": cgssplt1_max_mass_rel_err,
-            "cgssplt1_max_f32_moment_rel_err": cgssplt1_max_f32_err,
+            "max_moment_rel_err": _finite_or_none(max_moment_rel_err),
+            "cgssplt1_max_mass_rel_err": _finite_or_none(cgssplt1_max_mass_rel_err),
+            "cgssplt1_max_f32_moment_rel_err": _finite_or_none(cgssplt1_max_f32_err),
             "moment_conservation_passed": moment_passed,
             "cgssplt1_roundtrip_passed": roundtrip_passed,
             **wire,
@@ -729,21 +919,54 @@ def probe_live_endpoint(
     auth_token: Optional[str] = None,
 ) -> SmokeCheckResult:
     """Probe a single live HTTP endpoint with a short timeout and clean status reporting."""
-    url = f"{base_url}{path}"
+    try:
+        clean_base = validate_base_url(base_url)
+        safe_path = _validate_probe_path(path)
+        valid_timeout = validate_timeout(timeout_s)
+        cleaned_token = _validate_auth_token(auth_token)
+    except ValueError as exc:
+        return SmokeCheckResult(
+            name=check_name,
+            category="live",
+            ok=False,
+            duration_ms=0.0,
+            detail=_redact_secrets(str(exc), auth_token if isinstance(auth_token, str) else None),
+            data={
+                "url": "",
+                "path": path,
+                "status_code": None,
+                "content_type": "",
+                "bytes": 0,
+            },
+        )
+    url = f"{clean_base}{safe_path}"
     parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        return SmokeCheckResult(
+            name=check_name,
+            category="live",
+            ok=False,
+            duration_ms=0.0,
+            detail=f"Disallowed URL scheme {parsed.scheme!r}: only http:// and https:// are allowed",
+            data={
+                "url": "",
+                "path": safe_path,
+                "status_code": None,
+                "content_type": "",
+                "bytes": 0,
+            },
+        )
     headers = {
         "Accept": "application/json" if expect_json_object else "text/html, */*",
         "User-Agent": "HaloSight-v080-SmokeSuite/1.0",
     }
-    cleaned_token = auth_token.strip() if isinstance(auth_token, str) else ""
-    if cleaned_token and path.startswith("/api/"):
+    if cleaned_token and safe_path.startswith("/api/"):
         headers["Authorization"] = f"Bearer {cleaned_token}"
     req = urllib.request.Request(url, headers=headers, method="GET")
-    opener = (
-        urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        if _is_loopback_host(parsed.hostname)
-        else urllib.request.build_opener()
-    )
+    handlers: List[urllib.request.BaseHandler] = [_SafeRedirectHandler()]
+    if _is_loopback_host(parsed.hostname):
+        handlers.append(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
 
     t0 = time.perf_counter()
     status_code: Optional[int] = None
@@ -752,20 +975,21 @@ def probe_live_endpoint(
     error_msg: Optional[str] = None
 
     try:
-        with opener.open(req, timeout=timeout_s) as resp:
-            status_code = int(resp.getcode())
-            content_type = str(resp.headers.get("Content-Type", ""))
+        with opener.open(req, timeout=valid_timeout) as resp:
+            raw_code = resp.getcode()
+            status_code = int(raw_code) if raw_code is not None else None
+            content_type = str(resp.headers.get("Content-Type", "")) if resp.headers else ""
             body = resp.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         status_code = int(exc.code)
         content_type = str(exc.headers.get("Content-Type", "")) if exc.headers else ""
         try:
             body = exc.read(4096)
-        except OSError:
+        except (OSError, http.client.HTTPException):
             body = b""
-        error_msg = f"HTTP {status_code}: {exc.reason}"
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        error_msg = str(exc)
+        error_msg = _redact_secrets(f"HTTP {status_code}: {exc.reason}", cleaned_token)
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
+        error_msg = _redact_secrets(str(exc), cleaned_token)
 
     duration_ms = (time.perf_counter() - t0) * 1000.0
     if len(body) > MAX_RESPONSE_BYTES:
@@ -777,7 +1001,7 @@ def probe_live_endpoint(
             detail=f"Response exceeded {MAX_RESPONSE_BYTES} byte limit",
             data={
                 "url": url,
-                "path": path,
+                "path": safe_path,
                 "status_code": status_code,
                 "content_type": content_type,
                 "bytes": len(body),
@@ -793,7 +1017,7 @@ def probe_live_endpoint(
             detail=error_msg,
             data={
                 "url": url,
-                "path": path,
+                "path": safe_path,
                 "status_code": status_code,
                 "content_type": content_type,
                 "bytes": len(body),
@@ -809,7 +1033,7 @@ def probe_live_endpoint(
             detail=f"Expected HTTP 200, got HTTP {status_code}",
             data={
                 "url": url,
-                "path": path,
+                "path": safe_path,
                 "status_code": status_code,
                 "content_type": content_type,
                 "bytes": len(body),
@@ -818,8 +1042,11 @@ def probe_live_endpoint(
 
     if expect_json_object:
         try:
-            payload = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            payload = json.loads(
+                body.decode("utf-8"),
+                parse_constant=_reject_non_finite_json,
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             return SmokeCheckResult(
                 name=check_name,
                 category="live",
@@ -828,7 +1055,7 @@ def probe_live_endpoint(
                 detail=f"HTTP 200 but invalid JSON body: {exc}",
                 data={
                     "url": url,
-                    "path": path,
+                    "path": safe_path,
                     "status_code": status_code,
                     "content_type": content_type,
                     "bytes": len(body),
@@ -843,7 +1070,7 @@ def probe_live_endpoint(
                 detail=f"HTTP 200 but expected JSON object, got {type(payload).__name__}",
                 data={
                     "url": url,
-                    "path": path,
+                    "path": safe_path,
                     "status_code": status_code,
                     "content_type": content_type,
                     "bytes": len(body),
@@ -858,7 +1085,7 @@ def probe_live_endpoint(
             detail="HTTP 200 but empty response body",
             data={
                 "url": url,
-                "path": path,
+                "path": safe_path,
                 "status_code": status_code,
                 "content_type": content_type,
                 "bytes": len(body),
@@ -873,7 +1100,7 @@ def probe_live_endpoint(
         detail=f"HTTP {status_code} ({len(body)} B)",
         data={
             "url": url,
-            "path": path,
+            "path": safe_path,
             "status_code": status_code,
             "content_type": content_type,
             "bytes": len(body),
@@ -890,6 +1117,8 @@ def run_smoke_suite(
     """Execute offline checks and optional live server probes, returning a JSON-ready report."""
     resolved_root = root.resolve()
     normalized_url = validate_base_url(base_url) if base_url is not None else None
+    valid_timeout = validate_timeout(timeout_s)
+    clean_token = _validate_auth_token(auth_token)
 
     checks: List[SmokeCheckResult] = [
         check_ui_invariants(resolved_root),
@@ -906,8 +1135,8 @@ def run_smoke_suite(
                     check_name=name,
                     path=path,
                     expect_json_object=expect_json,
-                    timeout_s=timeout_s,
-                    auth_token=auth_token,
+                    timeout_s=valid_timeout,
+                    auth_token=clean_token,
                 )
             )
 
@@ -988,31 +1217,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 2
 
-    if not math.isfinite(args.timeout) or args.timeout <= 0.0:
-        print(
-            f"Error: --timeout must be a positive finite number, got {args.timeout!r}",
-            file=sys.stderr,
+    try:
+        valid_timeout = validate_timeout(args.timeout)
+        clean_token = _validate_auth_token(args.auth_token)
+        if args.base_url is not None:
+            validate_base_url(args.base_url)
+        report = run_smoke_suite(
+            root=args.root,
+            base_url=None if args.offline else args.base_url,
+            timeout_s=valid_timeout,
+            auth_token=clean_token,
         )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    if args.base_url is not None:
-        try:
-            validate_base_url(args.base_url)
-        except ValueError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 2
-
-    report = run_smoke_suite(
-        root=args.root,
-        base_url=None if args.offline else args.base_url,
-        timeout_s=args.timeout,
-        auth_token=args.auth_token,
-    )
     rendered = json.dumps(report, indent=2, allow_nan=False) + "\n"
 
     if args.json_out is not None:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(rendered, encoding="utf-8")
+        try:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(rendered, encoding="utf-8")
+        except OSError as exc:
+            print(f"Error: failed to write report to {args.json_out}: {exc}", file=sys.stderr)
+            return 1
 
     if not args.quiet:
         sys.stdout.write(rendered)
