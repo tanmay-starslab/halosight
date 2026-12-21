@@ -31,14 +31,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 
 
-def _import_script(name: str) -> types.ModuleType:
-    if str(SCRIPTS_DIR) not in sys.path:
-        sys.path.insert(0, str(SCRIPTS_DIR))
-    return importlib.import_module(name)
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
 
-
-astro = _import_script("benchmark_astro_3dgs")
-salsa = _import_script("benchmark_salsa_accuracy")
+astro = importlib.import_module("benchmark_astro_3dgs")
+salsa = importlib.import_module("benchmark_salsa_accuracy")
 
 
 def _load_qa_module_offline(module_name: str = "qa_visual_suite_r8_l"):
