@@ -2410,20 +2410,27 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 def main(argv: List[str]) -> int:
+    real_stdout = sys.stdout
     if len(argv) < 2 or argv[1] not in ("status", "generate-deck", "upload-input", "run"):
-        sys.stderr.write("Usage: upstream_rt_worker.py <status|generate-deck|upload-input|run>\n")
+        msg = "Usage: upstream_rt_worker.py <status|generate-deck|upload-input|run>"
+        real_stdout.write(json.dumps({"ok": False, "error": msg, "error_code": "ArgumentError"}, allow_nan=False))
+        real_stdout.flush()
+        sys.stderr.write(f"{msg}\n")
         return 2
 
     cmd = argv[1]
-    real_stdout = sys.stdout
     try:
         with contextlib.redirect_stdout(sys.stderr):
             if cmd == "status":
                 result = probe_status()
             else:
                 raw_stdin = sys.stdin.read()
-                payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+                payload = json.loads(raw_stdin, parse_constant=_reject_non_finite) if raw_stdin.strip() else {}
                 if not isinstance(payload, dict):
                     raise ValueError("Request payload must be a JSON object")
                 if cmd == "generate-deck":
@@ -2436,9 +2443,15 @@ def main(argv: List[str]) -> int:
         real_stdout.flush()
         return 0
     except ValueError as exc:
+        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        real_stdout.write(json.dumps(err, allow_nan=False))
+        real_stdout.flush()
         sys.stderr.write(f"Validation error: {exc}\n")
         return 1
     except Exception as exc:
+        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        real_stdout.write(json.dumps(err, allow_nan=False))
+        real_stdout.flush()
         sys.stderr.write(f"Worker error: {exc}\n")
         return 1
 

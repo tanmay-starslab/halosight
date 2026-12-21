@@ -151,6 +151,13 @@ def run_upstream_pianistpy(payload: dict[str, Any]) -> dict[str, Any]:
             "engine_mode": "analytical_preview",
             "error": "r_t_kpc must be finite and greater than r_s_kpc",
         }
+    if not (math.isfinite(dehnen_gamma) and math.isfinite(r_a_kpc) and math.isfinite(beta_0)):
+        return {
+            "ok": False,
+            "toolkit": "pianistpy",
+            "engine_mode": "analytical_preview",
+            "error": "dehnen_gamma, r_a_kpc, and beta_0 must be finite",
+        }
 
     n_particles = max(MIN_PARTICLES, min(n_particles, MAX_PARTICLES))
 
@@ -228,26 +235,67 @@ def run_upstream_pianistpy(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
 def main() -> int:
-    raw = sys.stdin.read().strip()
     try:
-        payload = json.loads(raw) if raw else {}
-    except json.JSONDecodeError as exc:
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
         print(
             json.dumps(
-                {
-                    "ok": False,
-                    "toolkit": "pianistpy",
-                    "engine_mode": "analytical_preview",
-                    "error": f"Invalid JSON payload: {exc}",
-                }
+                _sanitize_json(
+                    {
+                        "ok": False,
+                        "toolkit": "pianistpy",
+                        "engine_mode": "analytical_preview",
+                        "error": f"Invalid JSON payload: {exc}",
+                    }
+                ),
+                allow_nan=False,
             )
         )
         return 0
     if not isinstance(payload, dict):
-        payload = {}
-    out = run_upstream_pianistpy(payload)
-    print(json.dumps(out))
+        print(
+            json.dumps(
+                _sanitize_json(
+                    {
+                        "ok": False,
+                        "toolkit": "pianistpy",
+                        "engine_mode": "analytical_preview",
+                        "error": "Upstream request body must be a JSON object",
+                    }
+                ),
+                allow_nan=False,
+            )
+        )
+        return 0
+    try:
+        out = run_upstream_pianistpy(payload)
+    except Exception as exc:
+        out = {
+            "ok": False,
+            "toolkit": "pianistpy",
+            "engine_mode": "analytical_preview",
+            "error": f"Upstream pianistpy worker failed: {exc}",
+        }
+    print(json.dumps(_sanitize_json(out), allow_nan=False))
     return 0
 
 

@@ -120,10 +120,15 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     ppxf_version = str(getattr(ppxf_pkg, "__version__", "unknown"))
 
+    for key in ("wavelength_a", "flux", "flux_err"):
+        if key not in payload:
+            raise ValueError(f"Missing required field '{key}'")
     wave_in = np.asarray(payload["wavelength_a"], dtype=float)
     flux_in = np.asarray(payload["flux"], dtype=float)
     err_in = np.asarray(payload["flux_err"], dtype=float)
     velscale_kms = float(payload.get("velscale_kms", 65.0))
+    if not math.isfinite(velscale_kms) or velscale_kms <= 0.0:
+        raise ValueError("velscale_kms must be finite and positive")
     degree = int(payload.get("degree", 2))
     mdegree = int(payload.get("mdegree", 2))
     fit_gas = bool(payload.get("fit_gas", True))
@@ -153,6 +158,8 @@ def _run_upstream_ppxf_inner(payload: Dict[str, Any]) -> Dict[str, Any]:
     sig_init = float(payload.get("start_sigma_kms", 150.0))
     gv_init = float(payload.get("start_gas_v_kms", v_init))
     gs_init = float(payload.get("start_gas_sigma_kms", min(sig_init, 120.0)))
+    if not all(math.isfinite(x) for x in (v_init, sig_init, gv_init, gs_init)):
+        raise ValueError("Initial kinematic guesses must be finite")
 
     # Build padded template log-wavelength grid covering ppxf's default velocity
     # search bounds (start +/- 2900 km/s per Cappellari 2023 eq. 5c).
@@ -447,18 +454,29 @@ def _build_optical_ssp_templates(wave: np.ndarray) -> np.ndarray:
     return np.column_stack([t_young, t_inter, t_old])
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 def main() -> int:
     real_stdout = sys.stdout
     try:
         raw = sys.stdin.read()
-        payload = json.loads(raw)
+        if not raw.strip():
+            raise ValueError("Empty stdin payload")
+        try:
+            payload = json.loads(raw, parse_constant=_reject_non_finite)
+        except (json.JSONDecodeError, RecursionError, UnicodeDecodeError) as exc:
+            raise ValueError(f"Invalid JSON payload: {exc}") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Input JSON must be an object")
         with contextlib.redirect_stdout(sys.stderr):
             result = run_upstream_ppxf(payload)
         real_stdout.write(json.dumps(_sanitize_json(result), allow_nan=False))
         real_stdout.flush()
         return 0
     except Exception as exc:
-        err_payload = {"error": str(exc), "error_code": type(exc).__name__}
+        err_payload = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
         real_stdout.write(json.dumps(_sanitize_json(err_payload), allow_nan=False))
         real_stdout.flush()
         return 1

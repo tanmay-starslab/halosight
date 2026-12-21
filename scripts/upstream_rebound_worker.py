@@ -301,11 +301,17 @@ def _sanitize_json(obj: Any) -> Any:
     return obj
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
 def main() -> int:
     real_stdout = sys.stdout
     try:
         raw = sys.stdin.read()
-        payload = json.loads(raw)
+        if not raw.strip():
+            raise ValueError("Empty stdin payload")
+        payload = json.loads(raw, parse_constant=_reject_non_finite)
         if not isinstance(payload, dict):
             raise ValueError("Input JSON must be an object")
         with contextlib.redirect_stdout(sys.stderr):
@@ -315,6 +321,9 @@ def main() -> int:
         real_stdout.flush()
         return 0
     except Exception as exc:
+        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        real_stdout.flush()
         sys.stderr.write(f"upstream_rebound_worker error: {exc}\n")
         return 1
 

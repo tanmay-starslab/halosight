@@ -58,46 +58,81 @@ def _eval_model(model: str, x: Any, theta: Any) -> Any:
     return np.log10(np.maximum(pl + 10.0 ** theta[2] * 0.85 * bb, 1e-12))
 
 
+_VALID_MODELS = ("exoplanet_rv", "galaxy_rotation", "schechter_lf", "powerlaw_sed")
+_VALID_SAMPLERS = ("emcee", "dynesty")
+
+
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _err(message: str) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "toolkit": "emcee-dynesty",
+        "engine_mode": "analytical_preview",
+        "error": message,
+    }
+
+
 def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
     """Run real upstream `emcee` and/or `dynesty` on the supplied dataset."""
-    import numpy as np  # type: ignore
-
     sampler_choice = str(payload.get("sampler", "emcee")).strip().lower()
+    if sampler_choice not in _VALID_SAMPLERS:
+        return _err(f"Unsupported sampler '{sampler_choice}'; expected one of: {', '.join(_VALID_SAMPLERS)}")
     model = str(payload.get("model", "powerlaw_sed")).strip().lower()
-    data = payload.get("data") or []
-    params = payload.get("parameters") or []
+    if model not in _VALID_MODELS:
+        return _err(f"Unsupported model '{model}'; expected one of: {', '.join(_VALID_MODELS)}")
+    data = payload.get("data")
+    params = payload.get("parameters")
+    if not isinstance(data, list) or not isinstance(params, list) or len(data) < 3 or not params:
+        return _err("Insufficient data points or parameter definitions for upstream sampling.")
 
-    if len(data) < 3 or not params:
-        return {
-            "ok": False,
-            "toolkit": "emcee-dynesty",
-            "engine_mode": "analytical_preview",
-            "error": "Insufficient data points or parameter definitions for upstream sampling.",
-        }
-
-    x = np.asarray([float(pt["x"]) for pt in data], dtype=np.float64)
-    y = np.asarray([float(pt["y"] if "y" in pt else pt["y_obs"]) for pt in data], dtype=np.float64)  # the server sends y_obs
-    y_err = np.maximum(
-        np.asarray([float(pt.get("y_err", 0.1)) for pt in data], dtype=np.float64),
-        1e-6,
-    )
+    import numpy as np  # type: ignore
 
     expected_dim = _N_PARAMS
     used_params = params[:expected_dim]
     if len(used_params) < expected_dim:
-        return {
-            "ok": False,
-            "toolkit": "emcee-dynesty",
-            "engine_mode": "analytical_preview",
-            "error": f"Model '{model}' requires {expected_dim} parameters, got {len(used_params)}.",
-        }
+        return _err(f"Model '{model}' requires {expected_dim} parameters, got {len(used_params)}.")
 
-    centers = np.asarray(
-        [float(p.get("mcmc_median", p.get("median", 1.0))) for p in used_params],
-        dtype=np.float64,
-    )
-    scales = np.maximum(
-        np.asarray(
+    try:
+        x_vals, y_vals, ye_vals = [], [], []
+        for idx, pt in enumerate(data):
+            if not isinstance(pt, dict):
+                raise ValueError(f"data[{idx}] must be a JSON object")
+            if "x" not in pt or ("y" not in pt and "y_obs" not in pt):
+                raise ValueError(f"data[{idx}] must contain 'x' and 'y' (or 'y_obs')")
+            x_vals.append(float(pt["x"]))
+            y_vals.append(float(pt["y"] if "y" in pt else pt["y_obs"]))  # the server sends y_obs
+            ye_vals.append(float(pt.get("y_err", 0.1)))
+        x = np.asarray(x_vals, dtype=np.float64)
+        y = np.asarray(y_vals, dtype=np.float64)
+        y_err_raw = np.asarray(ye_vals, dtype=np.float64)
+        if not (np.all(np.isfinite(x)) and np.all(np.isfinite(y)) and np.all(np.isfinite(y_err_raw))):
+            raise ValueError("Data arrays 'x', 'y', and 'y_err' must contain only finite numbers")
+        y_err = np.maximum(y_err_raw, 1e-6)
+
+        for idx, p in enumerate(used_params):
+            if not isinstance(p, dict):
+                raise ValueError(f"parameters[{idx}] must be a JSON object")
+        centers = np.asarray(
+            [float(p.get("mcmc_median", p.get("median", 1.0))) for p in used_params],
+            dtype=np.float64,
+        )
+        scales_raw = np.asarray(
             [
                 max(
                     abs(float(p.get("mcmc_err_plus", p.get("err_plus", 0.1)))),
@@ -107,12 +142,30 @@ def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
                 for p in used_params
             ],
             dtype=np.float64,
-        ),
-        1e-3,
-    )
-    # Uniform prior box exactly as in the preview (prior_min/prior_max); +-5 sigma around the guess if absent.
-    lo = np.asarray([float(p["prior_min"]) if "prior_min" in p else c - 5.0 * sc for p, c, sc in zip(used_params, centers, scales)])
-    hi = np.asarray([float(p["prior_max"]) if "prior_max" in p else c + 5.0 * sc for p, c, sc in zip(used_params, centers, scales)])
+        )
+        if not (np.all(np.isfinite(centers)) and np.all(np.isfinite(scales_raw))):
+            raise ValueError("Parameter initial centers and scales must be finite")
+        scales = np.maximum(scales_raw, 1e-3)
+        # Uniform prior box exactly as in the preview (prior_min/prior_max); +-5 sigma around the guess if absent.
+        lo = np.asarray(
+            [
+                float(p["prior_min"]) if "prior_min" in p else c - 5.0 * sc
+                for p, c, sc in zip(used_params, centers, scales)
+            ],
+            dtype=np.float64,
+        )
+        hi = np.asarray(
+            [
+                float(p["prior_max"]) if "prior_max" in p else c + 5.0 * sc
+                for p, c, sc in zip(used_params, centers, scales)
+            ],
+            dtype=np.float64,
+        )
+        if not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))) or np.any(hi <= lo):
+            raise ValueError("Parameter priors must be finite with prior_max > prior_min")
+        seed = int(payload.get("seed", 42))
+    except (TypeError, ValueError, KeyError) as exc:
+        return _err(f"Invalid sampler payload: {exc}")
 
     def log_prob(theta: Any) -> float:
         if np.any(theta < lo) or np.any(theta > hi):
@@ -123,7 +176,6 @@ def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
             return -np.inf
         return -0.5 * chi2
 
-    seed = int(payload.get("seed", 42))
     rng = np.random.default_rng(seed)
 
     # Try dynesty if explicitly requested; otherwise run emcee (with dynesty fallback)
@@ -237,24 +289,20 @@ def run_upstream_sampler(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    raw = sys.stdin.read().strip()
     try:
-        payload = json.loads(raw) if raw else {}
-    except json.JSONDecodeError as exc:
-        print(
-            json.dumps(
-                {
-                    "ok": False,
-                    "toolkit": "emcee-dynesty",
-                    "engine_mode": "analytical_preview",
-                    "error": f"Invalid JSON payload: {exc}",
-                }
-            )
-        )
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+        print(json.dumps(_sanitize_json(_err(f"Invalid JSON payload: {exc}")), allow_nan=False))
         return 0
     if not isinstance(payload, dict):
-        payload = {}
-    print(json.dumps(run_upstream_sampler(payload)))
+        print(json.dumps(_sanitize_json(_err("Upstream request body must be a JSON object")), allow_nan=False))
+        return 0
+    try:
+        out = run_upstream_sampler(payload)
+    except Exception as exc:
+        out = _err(f"Upstream emcee-dynesty worker failed: {exc}")
+    print(json.dumps(_sanitize_json(out), allow_nan=False))
     return 0
 
 

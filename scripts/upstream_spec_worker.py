@@ -2758,8 +2758,21 @@ def handle_run_step(payload: Dict[str, Any]) -> Dict[str, Any]:
     return handlers[step](payload)
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        err = {"ok": False, "error": message, "error_code": "ArgumentError"}
+        sys.stdout.write(json.dumps(err, allow_nan=False))
+        sys.stdout.flush()
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise SystemExit(2)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = argparse.ArgumentParser(description="HaloSight Phase B2 Upstream Spectroscopy Worker")
+    parser = _JsonArgumentParser(description="HaloSight Phase B2 Upstream Spectroscopy Worker")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--status", action="store_true", help="Probe installed upstream spectroscopy packages")
     group.add_argument("--load-spectrum", action="store_true", help="Load a local FITS/HDF5/ASCII spectrum")
@@ -2773,7 +2786,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 out = handle_status()
             else:
                 raw_stdin = sys.stdin.read()
-                payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+                payload = json.loads(raw_stdin, parse_constant=_reject_non_finite) if raw_stdin.strip() else {}
                 if not isinstance(payload, dict):
                     raise ValueError("Worker stdin payload must be a JSON object")
                 if args.load_spectrum:
@@ -2784,6 +2797,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         real_stdout.flush()
         return 0
     except Exception as exc:
+        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        real_stdout.write(json.dumps(err, allow_nan=False))
+        real_stdout.flush()
         sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
         sys.stderr.flush()
         return 1

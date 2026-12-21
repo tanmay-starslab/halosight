@@ -70,12 +70,22 @@ def _run_upstream_phoebe_inner(payload: dict[str, Any]) -> dict[str, Any]:
     import numpy as np
     import phoebe
 
+    for req_key, expected_type in (
+        ("config", dict),
+        ("roche", dict),
+        ("derived", dict),
+        ("phases", list),
+    ):
+        if req_key not in payload or not isinstance(payload[req_key], expected_type):
+            raise ValueError(f"PHOEBE payload missing required {expected_type.__name__} field '{req_key}'")
     cfg = payload["config"]
     roche = payload["roche"]
     derived = payload["derived"]
     phases = [float(p) for p in payload["phases"]]
     if len(phases) < 3:
         raise ValueError("PHOEBE worker requires at least 3 phase points")
+    if not all(math.isfinite(p) for p in phases):
+        raise ValueError("PHOEBE phases must contain only finite numbers")
 
     morphology = str(cfg.get("morphology", "detached"))
     passband_key = str(cfg.get("passband", "kepler"))
@@ -243,27 +253,47 @@ def _run_upstream_phoebe_inner(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        err = {"ok": False, "error": message, "error_code": "ArgumentError"}
+        sys.stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        sys.stdout.flush()
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise SystemExit(2)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="HaloSight upstream PHOEBE worker")
+    parser = _JsonArgumentParser(description="HaloSight upstream PHOEBE worker")
     parser.add_argument("--mode", choices=["run"], default="run")
     args = parser.parse_args()
 
     real_stdout = sys.stdout
-    raw = sys.stdin.read()
-    if not raw.strip():
-        sys.stderr.write("Empty stdin payload\n")
-        return 2
-    payload = json.loads(raw)
-
-    if args.mode == "run":
+    try:
+        raw = sys.stdin.read()
+        if not raw.strip():
+            err = {"ok": False, "error": "Empty stdin payload", "error_code": "ValueError"}
+            real_stdout.write(json.dumps(err, allow_nan=False))
+            real_stdout.flush()
+            sys.stderr.write("Empty stdin payload\n")
+            return 2
+        payload = json.loads(raw, parse_constant=_reject_non_finite)
+        if not isinstance(payload, dict):
+            raise ValueError("Input JSON must be an object")
         with contextlib.redirect_stdout(sys.stderr):
             result = run_upstream_phoebe(payload)
         real_stdout.write(json.dumps(_sanitize_json(result), allow_nan=False))
         real_stdout.flush()
         return 0
-
-    sys.stderr.write(f"Unsupported mode: {args.mode}\n")
-    return 2
+    except Exception as exc:
+        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False))
+        real_stdout.flush()
+        sys.stderr.write(f"upstream_phoebe_worker error: {exc}\n")
+        return 1
 
 
 if __name__ == "__main__":

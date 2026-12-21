@@ -89,8 +89,51 @@ def _run_sps(payload: dict[str, Any], t_obs_gyr: float, a_v: float, k_fn: Any) -
     }
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _finite_param(payload: dict[str, Any], key: str, default: float) -> float:
+    raw = payload.get(key, default)
+    if isinstance(raw, bool):
+        raise ValueError(f"Parameter '{key}' must be a finite number")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Parameter '{key}' must be finite")
+    return val
+
+
 def run_upstream_dsps(payload: dict[str, Any]) -> dict[str, Any]:
     """Execute real upstream `dsps` + `jax` calculations."""
+    try:
+        redshift = _finite_param(payload, "redshift", 0.5)
+        a_v_raw = _finite_param(payload, "a_v", 0.3)
+        om0 = _finite_param(payload, "omega_m", 0.3111)
+        w0 = _finite_param(payload, "w0", -1.0)
+        wa = _finite_param(payload, "wa", 0.0)
+        h = _finite_param(payload, "h", 0.6766)
+        _finite_param(payload, "lg_z_solar", 0.0)
+    except (TypeError, ValueError) as exc:
+        return {
+            "ok": False,
+            "toolkit": "dsps",
+            "engine_mode": "analytical_preview",
+            "error": f"Invalid numeric parameter for dsps: {exc}",
+        }
+
     try:
         import dsps  # type: ignore
         import dsps.cosmology.flat_wcdm as flat_wcdm  # type: ignore
@@ -105,16 +148,9 @@ def run_upstream_dsps(payload: dict[str, Any]) -> dict[str, Any]:
             "error": f"Upstream dsps/jax not available: {exc}",
         }
 
-    redshift = float(payload.get("redshift", 0.5))
     redshift = max(0.0, min(redshift, 20.0))
-    a_v = max(0.0, min(float(payload.get("a_v", 0.3)), 10.0))
+    a_v = max(0.0, min(a_v_raw, 10.0))
     dust_law = str(payload.get("dust_law", "calzetti")).strip().lower()
-
-    # Planck18-like flat LCDM defaults matching dsps.cosmology.defaults
-    om0 = float(payload.get("omega_m", 0.3111))
-    w0 = float(payload.get("w0", -1.0))
-    wa = float(payload.get("wa", 0.0))
-    h = float(payload.get("h", 0.6766))
 
     t_obs_gyr = _scalar(flat_wcdm.age_at_z(redshift, om0, w0, wa, h))
 
@@ -169,25 +205,49 @@ def run_upstream_dsps(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def main() -> int:
-    raw = sys.stdin.read().strip()
     try:
-        payload = json.loads(raw) if raw else {}
-    except json.JSONDecodeError as exc:
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
         print(
             json.dumps(
-                {
-                    "ok": False,
-                    "toolkit": "dsps",
-                    "engine_mode": "analytical_preview",
-                    "error": f"Invalid JSON payload: {exc}",
-                }
+                _sanitize_json(
+                    {
+                        "ok": False,
+                        "toolkit": "dsps",
+                        "engine_mode": "analytical_preview",
+                        "error": f"Invalid JSON payload: {exc}",
+                    }
+                ),
+                allow_nan=False,
             )
         )
         return 0
     if not isinstance(payload, dict):
-        payload = {}
-    out = run_upstream_dsps(payload)
-    print(json.dumps(out))
+        print(
+            json.dumps(
+                _sanitize_json(
+                    {
+                        "ok": False,
+                        "toolkit": "dsps",
+                        "engine_mode": "analytical_preview",
+                        "error": "Upstream request body must be a JSON object",
+                    }
+                ),
+                allow_nan=False,
+            )
+        )
+        return 0
+    try:
+        out = run_upstream_dsps(payload)
+    except Exception as exc:
+        out = {
+            "ok": False,
+            "toolkit": "dsps",
+            "engine_mode": "analytical_preview",
+            "error": f"Upstream dsps worker failed: {exc}",
+        }
+    print(json.dumps(_sanitize_json(out), allow_nan=False))
     return 0
 
 

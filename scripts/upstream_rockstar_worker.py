@@ -424,124 +424,159 @@ def _try_run_rockstar_binary(
     return None
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _rockstar_error(message: str, packages: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    return {
+        "ok": False,
+        "toolkit": "rockstar",
+        "engine_mode": "analytical_preview",
+        "upstream_available": False,
+        "env_group": "cgm",
+        "package": None,
+        "version": None,
+        "packages": packages if packages is not None else [],
+        "error": message,
+    }
+
+
 def main() -> int:
     try:
         raw = sys.stdin.read()
-        payload = json.loads(raw) if raw.strip() else {}
-        if not isinstance(payload, dict):
-            payload = {}
-    except Exception:
-        payload = {}
+        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw.strip() else {}
+    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+        print(json.dumps(_sanitize_json(_rockstar_error(f"Invalid JSON payload: {exc}")), allow_nan=False))
+        return 0
+    if not isinstance(payload, dict):
+        err = _rockstar_error("Upstream request body must be a JSON object")
+        print(json.dumps(_sanitize_json(err), allow_nan=False))
+        return 0
 
-    params = payload.get("params") if isinstance(payload.get("params"), dict) else payload
-    uploaded_rows = payload.get("uploaded_rows") if isinstance(payload.get("uploaded_rows"), list) else []
-    file_path = payload.get("file_path") if isinstance(payload.get("file_path"), str) else None
+    try:
+        params = payload.get("params") if isinstance(payload.get("params"), dict) else payload
+        uploaded_rows = payload.get("uploaded_rows") if isinstance(payload.get("uploaded_rows"), list) else []
+        file_path = payload.get("file_path") if isinstance(payload.get("file_path"), str) else None
 
-    ytree_probe = _probe_pkg("ytree")
-    pynbody_probe = _probe_pkg("pynbody")
-    yt_probe = _probe_pkg("yt")
-    h5py_probe = _probe_pkg("h5py")
-    rockstar_bin = _find_rockstar_binary()
+        ytree_probe = _probe_pkg("ytree")
+        pynbody_probe = _probe_pkg("pynbody")
+        yt_probe = _probe_pkg("yt")
+        h5py_probe = _probe_pkg("h5py")
+        rockstar_bin = _find_rockstar_binary()
 
-    packages = [
-        ytree_probe,
-        pynbody_probe,
-        yt_probe,
-        h5py_probe,
-        {
-            "name": "rockstar",
-            "installed": rockstar_bin is not None,
-            "version": "detected" if rockstar_bin else None,
-        },
-    ]
-    # yt alone runs no analysis below, so it must not turn the answer into "upstream".
-    if not (rockstar_bin or ytree_probe["installed"] or pynbody_probe["installed"]):
+        packages = [
+            ytree_probe,
+            pynbody_probe,
+            yt_probe,
+            h5py_probe,
+            {
+                "name": "rockstar",
+                "installed": rockstar_bin is not None,
+                "version": "detected" if rockstar_bin else None,
+            },
+        ]
+        # yt alone runs no analysis below, so it must not turn the answer into "upstream".
+        if not (rockstar_bin or ytree_probe["installed"] or pynbody_probe["installed"]):
+            print(
+                json.dumps(
+                    _sanitize_json(
+                        _rockstar_error(
+                            "Neither rockstar binary nor managed cgm packages (ytree, pynbody) are installed. "
+                            "Install the managed cgm environment to run real upstream halo/merger-tree analysis.",
+                            packages=packages,
+                        )
+                    ),
+                    allow_nan=False,
+                )
+            )
+            return 0
+
+        warnings: list[str] = []
+        summary: dict[str, Any] = {}
+        primary_pkg = "ytree"
+        primary_ver: str | None = ytree_probe["version"]
+
+        if rockstar_bin:
+            bin_res = _try_run_rockstar_binary(rockstar_bin, params)
+            if bin_res:
+                summary.update(bin_res)
+                primary_pkg = "rockstar"
+                primary_ver = "local"
+
+        if pynbody_probe["installed"]:
+            try:
+                pb_summary = _run_pynbody_halo_analysis(params, file_path, uploaded_rows)
+                summary.update(pb_summary)
+                if not summary.get("rockstar_binary_executed"):
+                    primary_pkg = "pynbody"
+                    primary_ver = pynbody_probe["version"]
+            except Exception as exc:
+                warnings.append(f"pynbody analysis fallback ({exc})")
+
+        if ytree_probe["installed"]:
+            try:
+                yt_summary = _run_ytree_analysis(params, file_path, uploaded_rows)
+                for k, v in yt_summary.items():
+                    summary.setdefault(k, v)
+                if not summary.get("rockstar_binary_executed"):
+                    if pynbody_probe["installed"]:
+                        primary_pkg = "ytree + pynbody"
+                        primary_ver = ytree_probe["version"] or pynbody_probe["version"]
+                    else:
+                        primary_pkg = "ytree"
+                        primary_ver = ytree_probe["version"]
+            except Exception as exc:
+                warnings.append(f"ytree analysis warning ({exc})")
+
+        if file_path and Path(file_path).suffix.lower() in (".hdf5", ".h5"):
+            h5_info = _inspect_hdf5_file(file_path)
+            if h5_info:
+                summary.update(h5_info)
+
+        if not summary and uploaded_rows:
+            u_sum = _analyze_uploaded_rows(
+                uploaded_rows, 10.0 ** _safe_float(params.get("log_host_mass"), 12.08)
+            )
+            if u_sum:
+                summary.update(u_sum)
+
         print(
             json.dumps(
-                {
-                    "ok": False,
-                    "toolkit": "rockstar",
-                    "engine_mode": "analytical_preview",
-                    "upstream_available": False,
-                    "env_group": "cgm",
-                    "package": None,
-                    "version": None,
-                    "packages": packages,
-                    "error": (
-                        "Neither rockstar binary nor managed cgm packages (ytree, pynbody) are installed. "
-                        "Install the managed cgm environment to run real upstream halo/merger-tree analysis."
-                    ),
-                }
+                _sanitize_json(
+                    {
+                        "ok": True,
+                        "toolkit": "rockstar",
+                        "engine_mode": "upstream",
+                        "upstream_available": True,
+                        "env_group": "cgm",
+                        "package": primary_pkg,
+                        "version": primary_ver,
+                        "packages": packages,
+                        "summary": summary,
+                        "warnings": warnings,
+                    }
+                ),
+                allow_nan=False,
             )
         )
         return 0
-
-    warnings: list[str] = []
-    summary: dict[str, Any] = {}
-    primary_pkg = "ytree"
-    primary_ver: str | None = ytree_probe["version"]
-
-    if rockstar_bin:
-        bin_res = _try_run_rockstar_binary(rockstar_bin, params)
-        if bin_res:
-            summary.update(bin_res)
-            primary_pkg = "rockstar"
-            primary_ver = "local"
-
-    if pynbody_probe["installed"]:
-        try:
-            pb_summary = _run_pynbody_halo_analysis(params, file_path, uploaded_rows)
-            summary.update(pb_summary)
-            if not summary.get("rockstar_binary_executed"):
-                primary_pkg = "pynbody"
-                primary_ver = pynbody_probe["version"]
-        except Exception as exc:
-            warnings.append(f"pynbody analysis fallback ({exc})")
-
-    if ytree_probe["installed"]:
-        try:
-            yt_summary = _run_ytree_analysis(params, file_path, uploaded_rows)
-            for k, v in yt_summary.items():
-                summary.setdefault(k, v)
-            if not summary.get("rockstar_binary_executed"):
-                if pynbody_probe["installed"]:
-                    primary_pkg = "ytree + pynbody"
-                    primary_ver = ytree_probe["version"] or pynbody_probe["version"]
-                else:
-                    primary_pkg = "ytree"
-                    primary_ver = ytree_probe["version"]
-        except Exception as exc:
-            warnings.append(f"ytree analysis warning ({exc})")
-
-    if file_path and Path(file_path).suffix.lower() in (".hdf5", ".h5"):
-        h5_info = _inspect_hdf5_file(file_path)
-        if h5_info:
-            summary.update(h5_info)
-
-    if not summary and uploaded_rows:
-        u_sum = _analyze_uploaded_rows(
-            uploaded_rows, 10.0 ** _safe_float(params.get("log_host_mass"), 12.08)
-        )
-        if u_sum:
-            summary.update(u_sum)
-
-    print(
-        json.dumps(
-            {
-                "ok": True,
-                "toolkit": "rockstar",
-                "engine_mode": "upstream",
-                "upstream_available": True,
-                "env_group": "cgm",
-                "package": primary_pkg,
-                "version": primary_ver,
-                "packages": packages,
-                "summary": summary,
-                "warnings": warnings,
-            }
-        )
-    )
-    return 0
+    except Exception as exc:
+        print(json.dumps(_sanitize_json(_rockstar_error(f"Upstream rockstar worker failed: {exc}")), allow_nan=False))
+        return 0
 
 
 if __name__ == "__main__":

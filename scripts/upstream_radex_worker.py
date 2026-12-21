@@ -378,6 +378,10 @@ def _run_upstream_pythonradex_inner(req: dict[str, Any]) -> dict[str, Any]:
     log_col_density = float(req.get("log_col_density", 17.5))
     line_width_kms = float(req.get("line_width_kms", 2.5))
     t_bg_k = float(req.get("t_bg_k", 2.7255))
+    if not all(math.isfinite(x) for x in (t_kin_k, log_n_h2, log_col_density, line_width_kms, t_bg_k)):
+        raise ValueError("RADEX numeric parameters must be finite")
+    if t_kin_k <= 0.0 or line_width_kms <= 0.0 or t_bg_k <= 0.0:
+        raise ValueError("t_kin_k, line_width_kms, and t_bg_k must be positive")
     custom_lamda = req.get("lamda_dat_content")
     custom_lamda_name = req.get("lamda_filename")
 
@@ -710,8 +714,10 @@ def _extract_observed_points_from_rows(rows: list[dict[str, Any]]) -> list[dict[
 def parse_upload(payload: dict[str, Any]) -> dict[str, Any]:
     """Parse an uploaded LAMDA .dat file or observed SLED file (.csv/.json/.fits/.hdf5)."""
     filename = os.path.basename(str(payload.get("filename", "upload.dat")))
-    content_b64 = str(payload.get("content_base64", ""))
-    raw = base64.b64decode(content_b64)
+    content_b64 = payload.get("content_base64", "")
+    if not isinstance(content_b64, str):
+        raise ValueError("content_base64 must be a string")
+    raw = base64.b64decode(content_b64, validate=True)
     ext = Path(filename).suffix.lower().lstrip(".")
 
     if ext == "dat":
@@ -742,7 +748,14 @@ def parse_upload(payload: dict[str, Any]) -> dict[str, Any]:
 
     if ext == "json":
         obj = json.loads(raw.decode("utf-8"))
-        rows = obj if isinstance(obj, list) else obj.get("transitions") or obj.get("observed_sled") or []
+        if isinstance(obj, list):
+            rows = obj
+        elif isinstance(obj, dict):
+            rows = obj.get("transitions") or obj.get("observed_sled") or []
+        else:
+            raise ValueError("JSON upload must be an array or object containing transitions/observed_sled.")
+        if not isinstance(rows, list):
+            raise ValueError("JSON upload rows must be an array.")
         points = _extract_observed_points_from_rows(rows)
         if not points:
             raise ValueError("JSON upload contains no valid observed SLED points.")
@@ -783,22 +796,44 @@ def parse_upload(payload: dict[str, Any]) -> dict[str, Any]:
     raise ValueError(f"Unsupported upload extension: .{ext}")
 
 
+def _reject_non_finite(token: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant not allowed: {token}")
+
+
+class _JsonArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        err = {"ok": False, "error": message, "error_code": "ArgumentError"}
+        sys.stdout.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
+        sys.stdout.flush()
+        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        raise SystemExit(2)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="HaloSight upstream RADEX worker")
+    parser = _JsonArgumentParser(description="HaloSight upstream RADEX worker")
     parser.add_argument("--mode", choices=("run", "parse-upload"), required=True)
     args = parser.parse_args()
 
     real_stdout = sys.stdout
-    payload = json.loads(sys.stdin.read() or "{}")
-    with contextlib.redirect_stdout(sys.stderr):
-        if args.mode == "run":
-            result = run_upstream_pythonradex(payload)
-        else:
-            result = parse_upload(payload)
-
-    real_stdout.write(json.dumps(_sanitize_json(result), allow_nan=False))
-    real_stdout.flush()
-    return 0
+    try:
+        raw = sys.stdin.read().strip()
+        payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
+        if not isinstance(payload, dict):
+            raise ValueError("Input JSON must be an object")
+        with contextlib.redirect_stdout(sys.stderr):
+            if args.mode == "run":
+                result = run_upstream_pythonradex(payload)
+            else:
+                result = parse_upload(payload)
+        real_stdout.write(json.dumps(_sanitize_json(result), allow_nan=False))
+        real_stdout.flush()
+        return 0
+    except Exception as exc:
+        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
+        real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False))
+        real_stdout.flush()
+        sys.stderr.write(f"{type(exc).__name__}: {exc}\n")
+        return 1
 
 
 if __name__ == "__main__":
