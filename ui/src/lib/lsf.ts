@@ -20,6 +20,7 @@ const SERVER_ION_ORDER = [
 
 /** Rust `IonId::index()` for a server ion name or catalog id (e.g. 'OVI' or 'OVI_1032'), or -1 if unknown. */
 export function serverIonIndex(ionId: string): number {
+  if (typeof ionId !== 'string' || !ionId) return -1;
   const direct = SERVER_ION_ORDER.indexOf(ionId);
   if (direct >= 0) return direct;
   return SERVER_ION_ORDER.indexOf(ionId.split('_')[0]);
@@ -27,7 +28,8 @@ export function serverIonIndex(ionId: string): number {
 
 /** Seed `synthesize_ion_spectrum` uses for ion `ionIndex` (position in `ALL_IONS`). */
 export function serverIonNoiseSeed(baseSeed: bigint, ionIndex: number): bigint {
-  return (baseSeed + ((BigInt(ionIndex + 1) * ION_SEED_MUL) & M64)) & M64;
+  const safeIdx = Number.isFinite(ionIndex) ? Math.trunc(ionIndex) : 0;
+  return (baseSeed + ((BigInt(safeIdx + 1) * ION_SEED_MUL) & M64)) & M64;
 }
 
 /** Resolving power applied to a spectrum in `band` ('UV', 'EUV', or 'X-ray'). */
@@ -45,8 +47,17 @@ const MAX_LSF_PIXELS_PER_SIGMA = 32;
  * than MAX_LSF_PIXELS_PER_SIGMA px/sigma run on a box-averaged coarse grid, interpolated back.
  */
 export function convolveLsf(flux: ArrayLike<number>, dvKms: number, resolvingPower: number): Float64Array {
+  if (!flux || flux.length === 0) return new Float64Array(0);
   const n = flux.length;
-  if (n < 3 || !(dvKms > 0) || !(resolvingPower > 0)) return Float64Array.from(flux);
+  if (
+    n < 3 ||
+    !Number.isFinite(dvKms) ||
+    !(dvKms > 0) ||
+    !Number.isFinite(resolvingPower) ||
+    !(resolvingPower > 0)
+  ) {
+    return Float64Array.from(flux);
+  }
   const sigmaPix = C_KMS / resolvingPower / 2.354820045 / dvKms;
   if (sigmaPix < 0.15) return Float64Array.from(flux);
   if (sigmaPix > MAX_LSF_PIXELS_PER_SIGMA) {
@@ -60,10 +71,18 @@ export function convolveLsf(flux: ArrayLike<number>, dvKms: number, resolvingPow
         const hi = Math.min(Math.floor((j + 0.5) * step), n - 1);
         if (lo <= hi) {
           let acc = 0;
-          for (let i = lo; i <= hi; i++) acc += flux[i];
-          coarse[j] = acc / (hi - lo + 1);
+          let count = 0;
+          for (let i = lo; i <= hi; i++) {
+            const v = flux[i];
+            if (Number.isFinite(v)) {
+              acc += v;
+              count++;
+            }
+          }
+          coarse[j] = count > 0 ? acc / count : 0;
         } else {
-          coarse[j] = flux[Math.min(Math.max(Math.round(j * step), 0), n - 1)];
+          const v = flux[Math.min(Math.max(Math.round(j * step), 0), n - 1)];
+          coarse[j] = Number.isFinite(v) ? v : 0;
         }
       }
       const coarseLsf = convolveLsfDirect(coarse, sigmaPix / step);
@@ -94,23 +113,38 @@ function convolveLsfDirect(flux: ArrayLike<number>, sigmaPix: number): Float64Ar
   for (let j = 0; j < kernel.length; j++) kernel[j] /= ksum;
   for (let i = 0; i < n; i++) {
     let acc = 0;
+    let wSum = 0;
+    let sawNonFinite = false;
     for (let j = 0; j < kernel.length; j++) {
       const idx = Math.min(Math.max(i + j - radius, 0), n - 1);
-      acc += flux[idx] * kernel[j];
+      const v = flux[idx];
+      if (!Number.isFinite(v)) {
+        sawNonFinite = true;
+        continue;
+      }
+      const w = kernel[j];
+      acc += v * w;
+      wSum += w;
     }
-    out[i] = acc;
+    out[i] = sawNonFinite ? (wSum > 0 ? acc / wSum : 0) : acc;
   }
   return out;
 }
 
 /** Per-pixel sigma of `apply_photon_noise`: 1/snr on the continuum, a 0.15 floor inside absorption. */
 export function photonSigma(f: number, snr: number): number {
-  const s = Math.min(Math.max(snr, 1e-3), 1e4);
-  return Math.sqrt((Math.max(f, 0) + 0.15 * 0.15) / (1 + 0.15 * 0.15)) / s;
+  const s = Number.isFinite(snr)
+    ? Math.min(Math.max(snr, 1e-3), 1e4)
+    : snr === Infinity
+      ? 1e4
+      : 1e-3;
+  const fSafe = Number.isFinite(f) ? f : 0;
+  return Math.sqrt((Math.max(fSafe, 0) + 0.15 * 0.15) / (1 + 0.15 * 0.15)) / s;
 }
 
 /** Exact port of `apply_photon_noise` (SplitMix64 + Box-Muller, sigma_bg = 0.15). */
 export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: bigint): Float64Array {
+  if (!flux || flux.length === 0) return new Float64Array(0);
   let state = (seed + GOLDEN) & M64;
   const nextF64 = (): number => {
     let z = state;
@@ -121,7 +155,7 @@ export function applyPhotonNoise(flux: ArrayLike<number>, snr: number, seed: big
   };
   const out = new Float64Array(flux.length);
   for (let i = 0; i < flux.length; i++) {
-    const f = flux[i];
+    const f = Number.isFinite(flux[i]) ? flux[i] : 0;
     const sigma = photonSigma(f, snr);
     const u1 = Math.max(nextF64(), 1e-12);
     const u2 = nextF64();
@@ -142,6 +176,7 @@ export function continuumPixelSnr(
   snrRes: number,
   resolvingPower: number,
 ): number {
+  if (!spec || !spec.velocity) return snrPerPixel(snrRes, 0, resolvingPower);
   const n = spec.velocity.length;
   if (spec.fluxErr && spec.fluxErr.length === n && n > 0) {
     const fluxRef =
@@ -179,7 +214,14 @@ export function continuumPixelSnr(
       if (Number.isFinite(snr) && snr > 0) return snr;
     }
   }
-  const dv = n > 1 ? Math.abs(spec.velocity[1] - spec.velocity[0]) : 0;
+  let dv = 0;
+  for (let i = 1; i < n; i++) {
+    const step = Math.abs(spec.velocity[i] - spec.velocity[i - 1]);
+    if (Number.isFinite(step) && step > 0) {
+      dv = step;
+      break;
+    }
+  }
   return snrPerPixel(snrRes, dv, resolvingPower);
 }
 
@@ -194,11 +236,13 @@ export function reconvolveServerSpectrum(
   snr: number,
   baseSeed: bigint,
 ): IonSpectrum {
+  if (!sp || !sp.velocity || !sp.intrinsic) return sp;
   const n = Math.min(sp.velocity.length, sp.intrinsic.length);
   if (n < 2) return sp;
   const flux = sp.intrinsic.subarray(0, n);
-  const dv = (sp.velocity[n - 1] - sp.velocity[0]) / (n - 1);
-  const r = resolvingPower > 10 ? resolvingPower : 0;
+  const dvRaw = Math.abs((sp.velocity[n - 1] - sp.velocity[0]) / (n - 1));
+  const dv = Number.isFinite(dvRaw) ? dvRaw : 0;
+  const r = Number.isFinite(resolvingPower) && resolvingPower > 10 ? resolvingPower : 0;
   const lsf = r > 0 ? convolveLsf(flux, dv, r) : Float64Array.from(flux);
   const snrPix = snr > 0 ? snrPerPixel(Math.min(Math.max(snr, 1), 1e4), dv, r) : 0;
   const noisy = snrPix > 0 ? applyPhotonNoise(lsf, snrPix, serverIonNoiseSeed(baseSeed, ionIndex)) : lsf;

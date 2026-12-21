@@ -2,8 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeSembachSavageKinematics,
+  drawContinuumOverlay,
   fitLegendreContinuum,
+  resolveContinuumFluxErr,
   suggestContinuumWindows,
+  type ContinuumWindow,
 } from '../continuumFit';
 import { AOD_CONST, C_KMS } from '../kinematics';
 
@@ -124,4 +127,291 @@ test('suggestContinuumWindows proposes clean sideband windows outside absorption
   assert.equal(wins.length, 2);
   assert.ok(wins[0][1] < -20, 'left window must stay blueward of trough');
   assert.ok(wins[1][0] > 20, 'right window must stay redward of trough');
+});
+
+test('resolveContinuumFluxErr guards invalid lengths, mismatched arrays, and bad sigma/SNR values', () => {
+  assert.equal(resolveContinuumFluxErr(0, undefined, 25).length, 0);
+  assert.equal(resolveContinuumFluxErr(-5, [0.1], 25).length, 0);
+  assert.equal(resolveContinuumFluxErr(Number.NaN, [0.1], 25).length, 0);
+  assert.equal(resolveContinuumFluxErr(Number.POSITIVE_INFINITY, [0.1], 25).length, 0);
+
+  const frac = resolveContinuumFluxErr(3.8, [0.1, 0.2, 0.3], 50);
+  assert.deepEqual(Array.from(frac), [0.1, 0.2, 0.3]);
+
+  // Mismatched length falls back uniformly to 1 / pixelSnr
+  const mismatch = resolveContinuumFluxErr(4, [0.5, 0.6], 20);
+  assert.deepEqual(Array.from(mismatch), [0.05, 0.05, 0.05, 0.05]);
+
+  // Non-finite, zero, and negative entries use fallback; invalid/subnormal SNR falls back to 1/25
+  const mixed = resolveContinuumFluxErr(5, [0.2, 0, -0.3, Number.NaN, Number.POSITIVE_INFINITY], 1e-320);
+  assert.deepEqual(Array.from(mixed), [0.2, 0.04, 0.04, 0.04, 0.04]);
+
+  for (const badSnr of [0, -10, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const out = resolveContinuumFluxErr(2, undefined, badSnr);
+    assert.deepEqual(Array.from(out), [0.04, 0.04]);
+  }
+});
+
+test('fitLegendreContinuum hardens empty, mismatched, degenerate, non-monotonic, and extreme inputs', () => {
+  // Empty and null/undefined inputs
+  const empty = fitLegendreContinuum([], []);
+  assert.equal(empty.nAnchorPixels, 0);
+  assert.equal(empty.continuumCurve.length, 0);
+  assert.equal(empty.degree, 1);
+
+  const nullFit = fitLegendreContinuum(
+    null as unknown as number[],
+    undefined as unknown as number[],
+    null as unknown as number[],
+    null as unknown as ContinuumWindow[],
+    Number.NaN,
+  );
+  assert.equal(nullFit.nAnchorPixels, 0);
+  assert.equal(nullFit.degree, 1);
+  assert.equal(nullFit.coeffs.length, 2);
+
+  // Out-of-range and non-finite degree clamping
+  const v = uniformGrid(-100, 100, 20);
+  const f = Float64Array.from(v, (vi) => 1.5 + 0.002 * vi);
+  assert.equal(fitLegendreContinuum(v, f, [], [], -3).degree, 0);
+  assert.equal(fitLegendreContinuum(v, f, [], [], 99).degree, 4);
+  assert.equal(fitLegendreContinuum(v, f, [], [], Number.NaN).degree, 1);
+  assert.equal(fitLegendreContinuum(v, f, [], [], Number.POSITIVE_INFINITY).degree, 1);
+
+  // Mismatched lengths, malformed windows, NaN/Inf sigmaClip & maxIter
+  const fitMismatch = fitLegendreContinuum(
+    v,
+    f.subarray(0, 5),
+    [0.05, Number.NaN, -1],
+    [
+      null as unknown as ContinuumWindow,
+      [Number.NaN, 0],
+      [100, -100],
+    ],
+    2,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+  );
+  assert.equal(fitMismatch.continuumCurve.length, 5);
+  assert.ok(fitMismatch.continuumCurve.every(Number.isFinite));
+  assert.ok(fitMismatch.normalizedFlux.every(Number.isFinite));
+
+  // Non-monotonic permutation invariance vs sorted grid
+  const vSorted = [-100, -60, -20, 20, 60, 100];
+  const fSorted = vSorted.map((vi) => 1.2 + 0.003 * vi - 1e-5 * vi * vi);
+  const eSorted = [0.02, 0.03, 0.02, 0.04, 0.02, 0.03];
+  const perm = [4, 1, 5, 0, 3, 2];
+  const fitSorted = fitLegendreContinuum(vSorted, fSorted, eSorted, [], 2, 0, 0);
+  const fitPerm = fitLegendreContinuum(
+    perm.map((i) => vSorted[i]),
+    perm.map((i) => fSorted[i]),
+    perm.map((i) => eSorted[i]),
+    [],
+    2,
+    0,
+    0,
+  );
+  for (let i = 0; i < perm.length; i++) {
+    assert.ok(Math.abs(fitPerm.continuumCurve[i] - fitSorted.continuumCurve[perm[i]]) < 1e-10);
+  }
+
+  // Degenerate all-identical velocities and rank-deficient 2-point velocities
+  const fitSameV = fitLegendreContinuum([50, 50, 50, 50], [2, 2, 4, 4], [1, 1, 1, 1], [], 3, 3, 5);
+  assert.equal(fitSameV.nAnchorPixels, 4);
+  for (let i = 0; i < 4; i++) {
+    assert.ok(Math.abs(fitSameV.continuumCurve[i] - 3) < 1e-12);
+    assert.ok(Math.abs(fitSameV.continuumErr[i] - 0.5) < 1e-12);
+  }
+
+  const fitRank2 = fitLegendreContinuum([-10, -10, 10, 10], [1, 1, 3, 3], [0.1, 0.1, 0.1, 0.1], [], 3, 0, 0);
+  assert.ok(fitRank2.continuumCurve.every(Number.isFinite));
+  assert.ok(fitRank2.normalizedFlux.every(Number.isFinite));
+  assert.ok(fitRank2.continuumErr.every(Number.isFinite));
+
+  // All non-finite velocities/fluxes -> safe fallback with nAnchorPixels = 0
+  const fitAllBad = fitLegendreContinuum(
+    [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY],
+    [1, Number.NaN, Number.POSITIVE_INFINITY],
+    [0, -1, Number.NaN],
+    [],
+    2,
+  );
+  assert.equal(fitAllBad.nAnchorPixels, 0);
+  assert.ok(fitAllBad.continuumCurve.every((c) => c === 1));
+  assert.ok(fitAllBad.normalizedFlux.every((x) => x === 1));
+  assert.ok(fitAllBad.normalizedErr.every((e) => e === 1));
+
+  // Zero-continuum fit never divides by zero
+  const fitZero = fitLegendreContinuum([-10, 0, 10], [0, 0, 0], [0.1, 0.1, 0.1], [], 1, 3, 5);
+  assert.ok(fitZero.normalizedFlux.every((x) => x === 1));
+  assert.ok(fitZero.continuumRelErr.every((x) => x === 0));
+  assert.ok(fitZero.normalizedErr.every(Number.isFinite));
+
+  // Subnormal fluxErr (1e-200 where 1/sigma^2 overflows) falls back cleanly to finite unweighted mean
+  const fitSubnormal = fitLegendreContinuum([-10, 0, 10], [2, 2, 2], [1e-200, 1e-200, 1e-200], [], 1, 0, 0);
+  assert.ok(fitSubnormal.continuumCurve.every((c) => Math.abs(c - 2) < 1e-12));
+  assert.ok(fitSubnormal.continuumErr.every(Number.isFinite));
+  assert.ok(fitSubnormal.normalizedFlux.every((x) => Math.abs(x - 1) < 1e-12));
+
+  // Extreme velocity span [-1e308, 1e308] avoids vMax - vMin overflow
+  const fitExtremeV = fitLegendreContinuum([-1e308, 0, 1e308], [1, 2, 3], [0.1, 0.1, 0.1], [], 1, 0, 0);
+  assert.ok(fitExtremeV.continuumCurve.every(Number.isFinite));
+  assert.ok(Math.abs(fitExtremeV.continuumCurve[0] - 1) < 1e-9);
+  assert.ok(Math.abs(fitExtremeV.continuumCurve[1] - 2) < 1e-9);
+  assert.ok(Math.abs(fitExtremeV.continuumCurve[2] - 3) < 1e-9);
+
+  // Extreme finite flux divided by small continuum stays finite
+  const fitExtremeF = fitLegendreContinuum([-10, 0, 10], [1e300, -1e300, 1e-10], [1, 1, 1], [], 1, 0, 0);
+  assert.ok(fitExtremeF.normalizedFlux.every(Number.isFinite));
+  assert.ok(fitExtremeF.normalizedErr.every(Number.isFinite));
+  assert.ok(fitExtremeF.continuumRelErr.every(Number.isFinite));
+});
+
+test('computeSembachSavageKinematics handles empty, mismatched, duplicate, non-finite, and invalid parameters', () => {
+  const zeroCheck = (r: ReturnType<typeof computeSembachSavageKinematics>) => {
+    assert.equal(r.ewMa, 0);
+    assert.equal(r.ewErrMa, 0);
+    assert.equal(r.dv90Kms, 0);
+    assert.equal(r.logNAod, 0);
+    assert.equal(r.logNAodErr, 0);
+  };
+
+  zeroCheck(computeSembachSavageKinematics([], [], 1215.67, 0.4164));
+  zeroCheck(computeSembachSavageKinematics([0], [0.5], 1215.67, 0.4164));
+  zeroCheck(computeSembachSavageKinematics(null as unknown as number[], null as unknown as number[], 1215.67, 0.4164));
+  zeroCheck(computeSembachSavageKinematics([-10, 10], [0.5], 1215.67, 0.4164));
+  zeroCheck(computeSembachSavageKinematics([-10, 10], [0.5, 0.5], 0, 0.4164));
+  zeroCheck(computeSembachSavageKinematics([-10, 10], [0.5, 0.5], -1215, 0.4164));
+  zeroCheck(computeSembachSavageKinematics([-10, 10], [0.5, 0.5], Number.NaN, 0.4164));
+  zeroCheck(computeSembachSavageKinematics([-10, 10], [0.5, 0.5], Number.POSITIVE_INFINITY, 0.4164));
+
+  // Duplicate identical velocities produce zero EW/dv90/logNAod with saturation preserved
+  const dup = computeSembachSavageKinematics([10, 10, 10], [0.01, 0.01, 0.01], 1215.67, 0.4164, 25, [0.05]);
+  zeroCheck(dup);
+  assert.equal(dup.saturated, true);
+
+  // Zero/negative/NaN/subnormal snr & fOsc; bad continuumRelErr entries
+  const kBadParams = computeSembachSavageKinematics(
+    [-20, 0, 20],
+    [1, 0.4, 1],
+    1215.6701,
+    0,
+    1e-320,
+    [Number.NaN, -0.5, Number.POSITIVE_INFINITY],
+    [20, -20],
+  );
+  assert.ok(kBadParams.ewMa > 0);
+  assert.equal(kBadParams.ewErrStatMa, 0);
+  assert.equal(kBadParams.ewErrContMa, 0);
+  assert.equal(kBadParams.logNAod, 0);
+  assert.ok(Number.isFinite(kBadParams.dv90Kms));
+
+  // Zero-width, non-finite, and out-of-range windows return zero
+  zeroCheck(computeSembachSavageKinematics([-20, 0, 20], [1, 0.4, 1], 1215.67, 0.4164, 25, null, [0, 0]));
+  zeroCheck(computeSembachSavageKinematics([-20, 0, 20], [1, 0.4, 1], 1215.67, 0.4164, 25, null, [Number.NaN, 10]));
+  zeroCheck(computeSembachSavageKinematics([-20, 0, 20], [1, 0.4, 1], 1215.67, 0.4164, 25, null, [50, 100]));
+
+  // Duplicate interior velocity with non-monotonic ordering matches clean grid
+  const kDup = computeSembachSavageKinematics(
+    [20, 0, Number.NaN, 0, -20],
+    [1, 0.5, 0.0, 0.5, 1],
+    1215.6701,
+    0.4164,
+    25,
+    [0.02, 0.02, Number.NaN, 0.02, 0.02],
+    [-15, 15],
+  );
+  const kClean = computeSembachSavageKinematics(
+    [-20, 0, 20],
+    [1, 0.5, 1],
+    1215.6701,
+    0.4164,
+    25,
+    [0.02, 0.02, 0.02],
+    [-15, 15],
+  );
+  assert.ok(Math.abs(kDup.ewMa - kClean.ewMa) < 1e-12);
+  assert.ok(Math.abs(kDup.ewErrContMa - kClean.ewErrContMa) < 1e-12);
+  assert.ok(Math.abs(kDup.logNAod - kClean.logNAod) < 1e-12);
+});
+
+test('suggestContinuumWindows guards empty, short, duplicate, non-finite, and overflow grids', () => {
+  assert.deepEqual(suggestContinuumWindows([], []), []);
+  assert.deepEqual(suggestContinuumWindows([0, 1, 2], [1, 1, 1]), []);
+  assert.deepEqual(suggestContinuumWindows(null as unknown as number[], [1, 2, 3, 4]), []);
+  assert.deepEqual(suggestContinuumWindows([0, 1, 2, 3, 4], [1, 2]), []);
+  assert.deepEqual(suggestContinuumWindows([5, 5, 5, 5], [1, 0.5, 0.5, 1]), []);
+  assert.deepEqual(
+    suggestContinuumWindows([-100, -50, 50, 100], [Number.NaN, Number.POSITIVE_INFINITY, Number.NaN, Number.NEGATIVE_INFINITY]),
+    [],
+  );
+  assert.deepEqual(suggestContinuumWindows([-1e308, -1e307, 1e307, 1e308], [1, 1, 1, 1]), []);
+});
+
+test('drawContinuumOverlay skips non-finite coordinates, malformed windows, and short error arrays', () => {
+  const coords: number[] = [];
+  const ctx = {
+    save() {},
+    restore() {},
+    beginPath() {},
+    closePath() {},
+    fill() {},
+    stroke() {},
+    clip() {},
+    setLineDash() {},
+    rect(x: number, y: number, w: number, h: number) {
+      coords.push(x, y, w, h);
+    },
+    fillRect(x: number, y: number, w: number, h: number) {
+      coords.push(x, y, w, h);
+    },
+    moveTo(x: number, y: number) {
+      coords.push(x, y);
+    },
+    lineTo(x: number, y: number) {
+      coords.push(x, y);
+    },
+  } as unknown as CanvasRenderingContext2D;
+
+  const fit = fitLegendreContinuum([-100, -50, 0, 50, 100], [1, 1, 0.5, 1, 1]);
+  fit.continuumCurve[2] = Number.NaN;
+  fit.continuumErr = new Float64Array([0.05, Number.POSITIVE_INFINITY]);
+  fit.continuumRelErr = new Float64Array([Number.NaN]);
+
+  drawContinuumOverlay(ctx, {
+    vGrid: [-100, Number.NaN, 0, 50, 100],
+    fit,
+    windows: [
+      [-100, -60],
+      [Number.NaN, 0],
+      null as unknown as ContinuumWindow,
+    ],
+    showNormalized: false,
+    isLight: false,
+    plotX: 10,
+    plotW: 200,
+    topY: 10,
+    topH: 100,
+    vToX: (v) => 110 + v,
+    fToY: (f) => 100 - f * 50,
+  });
+  assert.ok(coords.length > 0);
+  assert.ok(coords.every(Number.isFinite), `found non-finite canvas coord in ${coords}`);
+
+  // Zero plotW / < 2 points early return emits nothing
+  const before = coords.length;
+  drawContinuumOverlay(ctx, {
+    vGrid: [0],
+    fit,
+    windows: [],
+    showNormalized: true,
+    isLight: true,
+    plotX: 0,
+    plotW: 0,
+    topY: 0,
+    topH: 100,
+    vToX: (v) => v,
+    fToY: (f) => f,
+  });
+  assert.equal(coords.length, before);
 });
