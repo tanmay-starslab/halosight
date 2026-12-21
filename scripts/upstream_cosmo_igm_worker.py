@@ -14,11 +14,63 @@ import contextlib
 import importlib.metadata as md
 import json
 import math
+import numbers
 import os
+import re
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from typing import Any
+
+_MAX_STDIN_CHARS = 16 * 1024 * 1024
+_MAX_CIGALE_INI_BYTES = 256 * 1024
+_SAFE_CIGALE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _safe_subprocess_env() -> dict[str, str]:
+    """Return a copy of the process environment with secret-named variables removed."""
+    return {k: v for k, v in os.environ.items() if not _SECRET_ENV_KEY_RE.search(k)}
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
 
 
 def pkg_version(dist_name: str, fallback_module: Any = None) -> str:
@@ -33,21 +85,29 @@ _REAL_STDOUT = sys.stdout
 
 
 def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, bool):
+        return obj
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
+    if isinstance(obj, numbers.Real) and not isinstance(obj, int):
+        try:
+            fval = float(obj)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return fval if math.isfinite(fval) else None
     if isinstance(obj, dict):
-        return {k: _sanitize_json(v) for k, v in obj.items()}
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_sanitize_json(v) for v in obj]
     return obj
 
 
 def _finite_or_none(val: Any) -> float | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         f = float(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return f if math.isfinite(f) else None
 
@@ -57,11 +117,29 @@ def fail(toolkit: str, error: str, code: int = 2) -> None:
         "ok": False,
         "toolkit": toolkit,
         "engine_mode": "analytical_preview",
-        "error": error,
+        "error": _redact_secrets(error),
     }
     _REAL_STDOUT.write(json.dumps(_sanitize_json(payload), allow_nan=False) + "\n")
     _REAL_STDOUT.flush()
     sys.exit(code)
+
+
+def _parse_bool(toolkit: str, req: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in req or req[key] is None:
+        return default
+    raw = req[key]
+    if not isinstance(raw, bool):
+        fail(toolkit, f"Parameter '{key}' must be a boolean")
+    return raw
+
+
+def _parse_str(toolkit: str, req: dict[str, Any], key: str, default: str) -> str:
+    if key not in req or req[key] is None:
+        return default
+    raw = req[key]
+    if not isinstance(raw, str):
+        fail(toolkit, f"Parameter '{key}' must be a string")
+    return raw
 
 
 def _parse_bounded_float(
@@ -79,7 +157,7 @@ def _parse_bounded_float(
         fail(toolkit, f"Parameter '{key}' must be a finite number")
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         fail(toolkit, f"Parameter '{key}' must be a finite number")
     if not math.isfinite(val):
         fail(toolkit, f"Parameter '{key}' must be a finite number")
@@ -103,11 +181,11 @@ def _parse_bounded_int(
         fail(toolkit, f"Parameter '{key}' must be an integer")
     try:
         fval = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         fail(toolkit, f"Parameter '{key}' must be an integer")
-    if not math.isfinite(fval):
+    if not math.isfinite(fval) or not fval.is_integer():
         fail(toolkit, f"Parameter '{key}' must be an integer")
-    ival = int(round(fval))
+    ival = int(fval)
     if ival < lo or ival > hi:
         fail(toolkit, f"Parameter '{key}'={ival} is out of valid range [{lo}, {hi}]")
     return ival
@@ -148,16 +226,16 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
     gamma = _parse_bounded_float("colossus", req, "gamma_accretion", 2.0, 0.1, 6.0)
     n_pts = _parse_bounded_int("colossus", req, "grid_points", 72, 24, 160)
 
-    mdef = str(req.get("mdef", "200m")).strip()
+    mdef = _parse_str("colossus", req, "mdef", "200m").strip()
     if mdef not in ("200m", "200c", "vir"):
         fail("colossus", f"Unsupported mass definition '{mdef}'; expected one of 200m, 200c, vir")
-    hmf_model = str(req.get("hmf_model", "tinker08")).strip()
+    hmf_model = _parse_str("colossus", req, "hmf_model", "tinker08").strip()
     if hmf_model not in ("tinker08", "despali16"):
         fail("colossus", f"Unsupported HMF model '{hmf_model}'; expected one of tinker08, despali16")
-    conc_model = str(req.get("conc_model", "diemer19")).strip()
+    conc_model = _parse_str("colossus", req, "conc_model", "diemer19").strip()
     if conc_model not in ("diemer19", "dutton14", "ishiyama21"):
         fail("colossus", f"Unsupported concentration model '{conc_model}'; expected one of diemer19, dutton14, ishiyama21")
-    include_bao = bool(req.get("include_bao", True))
+    include_bao = _parse_bool("colossus", req, "include_bao", True)
 
     cosmo_params = {
         "flat": True,
@@ -183,7 +261,7 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
 
     c_val = float(concentration.concentration(m_target, mdef, z, model=conc_model))
     # colossus >= 1.3 needs an Rsp/Msp definition and the peak height of M200m (not of mdef).
-    rsp_def = str(req.get("rsp_definition", "sp-apr-mn")).strip()
+    rsp_def = _parse_str("colossus", req, "rsp_definition", "sp-apr-mn").strip()
     if rsp_def not in RSP_DEFINITIONS:
         fail("colossus", f"Unsupported splashback definition '{rsp_def}'; expected one of {', '.join(RSP_DEFINITIONS)}")
     if mdef == "200m":
@@ -360,7 +438,7 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
     min_dk14_slope = 0.0
     r_steep_over_r200m = r_sp_over_r200m
     profile_curve = []
-    for rr, rk, rn, re, rd, sn, se, sd in zip(
+    for rr, rk, rn, re_val, rd, sn, se, sd in zip(
         r_ratios, r_kpc, rho_nfw, rho_ein, rho_dk14, slope_nfw, slope_ein, slope_dk14
     ):
         rr_f = float(rr)
@@ -373,10 +451,10 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
                 "r_over_r200m": rr_f,
                 "r_kpc_h": float(rk),
                 "rho_nfw": float(rn),
-                "rho_einasto": float(re),
+                "rho_einasto": float(re_val),
                 "rho_dk14": float(rd),
                 "log10_rho_nfw": float(math.log10(rn)),
-                "log10_rho_einasto": float(math.log10(re)),
+                "log10_rho_einasto": float(math.log10(re_val)),
                 "log10_rho_dk14": float(math.log10(rd)),
                 "slope_nfw": float(sn),
                 "slope_einasto": float(se),
@@ -384,15 +462,23 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
             }
         )
 
-    uploaded_rows = req.get("uploaded_rows") or []
+    raw_uploaded = req.get("uploaded_rows")
+    if raw_uploaded is not None and not isinstance(raw_uploaded, list):
+        fail("colossus", "Parameter 'uploaded_rows' must be a list")
+    uploaded_rows = raw_uploaded or []
     uploaded_results: list[dict[str, Any]] = []
-    if isinstance(uploaded_rows, list) and uploaded_rows:
+    if uploaded_rows:
         for row in uploaded_rows[:250]:
             if not isinstance(row, dict):
                 continue
             raw_m = None
             for key in ("log10_mass", "log_m", "logM", "log10_m200m", "log10_m200c", "M_halo", "mass"):
-                if key in row and isinstance(row[key], (int, float)) and math.isfinite(row[key]):
+                if (
+                    key in row
+                    and not isinstance(row[key], bool)
+                    and isinstance(row[key], (int, float))
+                    and math.isfinite(row[key])
+                ):
                     cand = float(row[key])
                     if cand > 30.0:
                         cand = math.log10(cand)
@@ -404,7 +490,16 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
             if raw_m is None:
                 continue
             raw_z = row.get("z", row.get("redshift", z))
-            row_z = float(raw_z) if isinstance(raw_z, (int, float)) and math.isfinite(raw_z) and 0.0 <= float(raw_z) <= 15.0 else z
+            row_z = (
+                float(raw_z)
+                if (
+                    not isinstance(raw_z, bool)
+                    and isinstance(raw_z, (int, float))
+                    and math.isfinite(raw_z)
+                    and 0.0 <= float(raw_z) <= 15.0
+                )
+                else z
+            )
             m_val = 10.0**raw_m
             c_row = float(concentration.concentration(m_val, mdef, row_z, model=conc_model))
             hmf_row = float(
@@ -763,40 +858,27 @@ def run_halotools(req: dict[str, Any]) -> dict[str, Any]:
 
     import numpy as np
 
-    z = float(req.get("redshift", 0.1))
-    log_m_min = float(req.get("log_m_min", 12.78))
-    sigma_log_m = float(req.get("sigma_log_m", 0.68))
-    log_m0 = float(req.get("log_m0", 12.71))
-    log_m1 = float(req.get("log_m1", 13.76))
-    alpha = float(req.get("alpha", 1.15))
-    modulate = bool(req.get("modulate_with_cen", True))
-    pi_max = float(req.get("pi_max_mpc_h", 60.0))
-    sat_conc_ratio = float(req.get("sat_conc_ratio", 1.0))
-    halo_model = str(req.get("halo_model", "tinker10")).strip().lower()
-    omega_m = float(req.get("omega_m", 0.3111))
-    omega_b = float(req.get("omega_b", 0.0493))
-    h = float(req.get("h", 0.6766))
-    sigma_8 = float(req.get("sigma_8", 0.8102))
-    n_s = float(req.get("n_s", 0.9665))
-    uploaded_rows = req.get("uploaded_rows") or []
+    z = _parse_bounded_float("halotools", req, "redshift", 0.1, 0.0, 5.0)
+    log_m_min = _parse_bounded_float("halotools", req, "log_m_min", 12.78, 10.0, 15.0)
+    sigma_log_m = _parse_bounded_float("halotools", req, "sigma_log_m", 0.68, 0.02, 2.0)
+    log_m0 = _parse_bounded_float("halotools", req, "log_m0", 12.71, 9.0, 15.5)
+    log_m1 = _parse_bounded_float("halotools", req, "log_m1", 13.76, 10.5, 16.0)
+    alpha = _parse_bounded_float("halotools", req, "alpha", 1.15, 0.1, 2.5)
+    modulate = _parse_bool("halotools", req, "modulate_with_cen", True)
+    pi_max = _parse_bounded_float("halotools", req, "pi_max_mpc_h", 60.0, 5.0, 200.0)
+    sat_conc_ratio = _parse_bounded_float("halotools", req, "sat_conc_ratio", 1.0, 0.2, 4.0)
+    halo_model = _parse_str("halotools", req, "halo_model", "tinker10").strip().lower()
+    omega_m = _parse_bounded_float("halotools", req, "omega_m", 0.3111, 0.1, 0.6)
+    omega_b = _parse_bounded_float("halotools", req, "omega_b", 0.0493, 0.01, 0.12)
+    h = _parse_bounded_float("halotools", req, "h", 0.6766, 0.5, 0.9)
+    sigma_8 = _parse_bounded_float("halotools", req, "sigma_8", 0.8102, 0.5, 1.2)
+    n_s = _parse_bounded_float("halotools", req, "n_s", 0.9665, 0.8, 1.1)
+    raw_uploaded = req.get("uploaded_rows")
+    if raw_uploaded is not None and not isinstance(raw_uploaded, list):
+        fail("halotools", "Parameter 'uploaded_rows' must be a list")
+    uploaded_rows = raw_uploaded or []
 
-    for name, val, lo, hi in (
-        ("redshift", z, 0.0, 5.0),
-        ("log_m_min", log_m_min, 10.0, 15.0),
-        ("sigma_log_m", sigma_log_m, 0.02, 2.0),
-        ("log_m0", log_m0, 9.0, 15.5),
-        ("log_m1", log_m1, 10.5, 16.0),
-        ("alpha", alpha, 0.1, 2.5),
-        ("pi_max_mpc_h", pi_max, 5.0, 200.0),
-        ("sat_conc_ratio", sat_conc_ratio, 0.2, 4.0),
-        ("omega_m", omega_m, 0.1, 0.6),
-        ("h", h, 0.5, 0.9),
-        ("sigma_8", sigma_8, 0.5, 1.2),
-        ("n_s", n_s, 0.8, 1.1),
-    ):
-        if not math.isfinite(val) or val < lo or val > hi:
-            fail("halotools", f"Parameter `{name}` must be within [{lo}, {hi}] (got {val})")
-    if not math.isfinite(omega_b) or omega_b < 0.01 or omega_b > 0.12 or omega_b >= 0.5 * omega_m:
+    if omega_b >= 0.5 * omega_m:
         fail("halotools", f"Parameter `omega_b` must be within [0.01, 0.12] and < 0.5 * omega_m (got {omega_b})")
 
     hmf_name = "SMT" if halo_model == "sheth_tormen" else "Tinker10"
@@ -1397,7 +1479,7 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         fail("pyigm", f"Upstream pyigm is not available in this environment: {exc}")
 
-    cddf_model = str(req.get("cddf_model", "prochaska2014")).strip().lower()
+    cddf_model = _parse_str("pyigm", req, "cddf_model", "prochaska2014").strip().lower()
     if cddf_model not in ("prochaska2014", "inoue2014", "double_power_law"):
         cddf_model = "prochaska2014"
     z = _parse_bounded_float("pyigm", req, "redshift", 2.4, 0.0, 12.0)
@@ -1420,7 +1502,7 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
     r_vir_kpc = _parse_bounded_float("pyigm", req, "r_vir_kpc", 160.0, 10.0, 1500.0)
     log_mstar = _parse_bounded_float("pyigm", req, "log_mstar", 10.4, 6.0, 13.0)
     log_nhi_threshold = _parse_bounded_float("pyigm", req, "log_nhi_threshold", 14.5, 11.0, 22.0)
-    galaxy_population = str(req.get("galaxy_population", "star_forming"))
+    galaxy_population = _parse_str("pyigm", req, "galaxy_population", "star_forming")
     n_cgm_bins = _parse_bounded_int("pyigm", req, "n_cgm_bins", 40, 12, 100)
 
     # Instantiate real upstream pyigm FNModel
@@ -1563,9 +1645,13 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
     log_f_dla = float(np.asarray(eval_log_fnx(np.array([20.3]), z), dtype=float).ravel()[0])
 
     # 5. Evaluate uploaded absorber / sightline catalog rows if provided
-    uploaded_rows = req.get("uploaded_rows") or []
+    raw_uploaded = req.get("uploaded_rows")
+    if raw_uploaded is not None and not isinstance(raw_uploaded, list):
+        fail("pyigm", "Parameter 'uploaded_rows' must be a list")
+    uploaded_rows = raw_uploaded or []
     uploaded_results: list[dict[str, Any]] = []
     above_thresh_count = 0
+
     def _row_num(row_obj: dict[str, Any], keys: tuple[str, ...]) -> float | None:
         for key in keys:
             raw_v = row_obj.get(key)
@@ -1573,7 +1659,7 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
                 continue
             try:
                 v = float(raw_v)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if math.isfinite(v):
                 return v
@@ -1823,7 +1909,7 @@ def _opt_camb_float(req: dict[str, Any], key: str) -> float | None:
         fail("camb-class", f"Parameter '{key}' must be a finite number")
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         fail("camb-class", f"Parameter '{key}' must be a finite number")
     if not math.isfinite(val):
         fail("camb-class", f"Parameter '{key}' must be a finite number")
@@ -1838,14 +1924,19 @@ def _opt_camb_pos_int(req: dict[str, Any], key: str, default: int) -> int:
         fail("camb-class", f"Parameter '{key}' must be a positive integer")
     if isinstance(raw, float) and (not math.isfinite(raw) or not raw.is_integer()):
         fail("camb-class", f"Parameter '{key}' must be a positive integer")
-    val = int(raw)
+    try:
+        val = int(raw)
+    except (TypeError, ValueError, OverflowError):
+        fail("camb-class", f"Parameter '{key}' must be a positive integer")
     if val <= 0:
         fail("camb-class", f"Parameter '{key}' must be positive (> 0)")
     return val
 
 
 def run_camb_class(req: dict[str, Any]) -> dict[str, Any]:
-    target = str(req.get("code_target", "camb")).strip().lower()
+    target = _parse_str("camb-class", req, "code_target", "camb").strip().lower()
+    if target not in ("camb", "class"):
+        fail("camb-class", f"Unsupported code_target '{target}'; expected 'camb' or 'class'")
     h0_l = _opt_camb_float(req, "h0")
     h0_u = _opt_camb_float(req, "H0")
     h_dim = _opt_camb_float(req, "h")
@@ -1920,10 +2011,13 @@ def run_camb_class(req: dict[str, Any]) -> dict[str, Any]:
 
     lmax = min(max(_opt_camb_pos_int(req, "l_max", 2500), 500), 4000)
     num_k = min(max(_opt_camb_pos_int(req, "num_k", 160), 24), 400)
-    nonlinear_model = str(req.get("nonlinear_model", "halofit_takahashi")).strip().lower()
+    nonlinear_model = _parse_str("camb-class", req, "nonlinear_model", "halofit_takahashi").strip().lower()
     if nonlinear_model not in ("linear", "halofit_takahashi", "hmcode2020"):
         nonlinear_model = "halofit_takahashi"
-    uploaded_rows = req.get("uploaded_rows")
+    raw_uploaded = req.get("uploaded_rows")
+    if raw_uploaded is not None and not isinstance(raw_uploaded, list):
+        fail("camb-class", "Parameter 'uploaded_rows' must be a list")
+    uploaded_rows = raw_uploaded
 
     h = h0 / 100.0
     t_cmb_uk = 2.7255e6
@@ -2295,23 +2389,29 @@ def _write_cigale_observations(
     if band_key and flux_key:
         band_vals: list[tuple[str, float, float]] = []
         seen: set[str] = set()
-        for row in valid_rows:
-            b = str(row.get(band_key, "")).strip().replace(" ", "_")
-            if not b or b in seen:
+        for row in valid_rows[:250]:
+            raw_b = row.get(band_key, "")
+            if not isinstance(raw_b, str):
+                continue
+            b = raw_b.strip().replace(" ", "_")
+            if not b or not _SAFE_CIGALE_TOKEN_RE.match(b) or ".." in b or b in seen:
+                continue
+            raw_f = row.get(flux_key)
+            if isinstance(raw_f, bool) or raw_f is None:
                 continue
             try:
-                f = float(row[flux_key])
-            except (TypeError, ValueError, KeyError):
+                f = float(raw_f)
+            except (TypeError, ValueError, OverflowError):
                 continue
             if not math.isfinite(f) or f <= 0:
                 continue
             err_val = abs(f) * 0.1
-            if err_key and row.get(err_key) is not None:
+            if err_key and row.get(err_key) is not None and not isinstance(row.get(err_key), bool):
                 try:
                     ev = float(row[err_key])
                     if math.isfinite(ev) and ev > 0:
                         err_val = ev
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     pass
             seen.add(b)
             band_vals.append((b, f, err_val))
@@ -2327,37 +2427,50 @@ def _write_cigale_observations(
             fh.write(" ".join(row_cols) + "\n")
         return True, [b for b, _, _ in band_vals]
 
-    # Wide table fallback: preserve id/redshift and numeric columns.
+    # Wide table fallback: preserve id/redshift and safe numeric columns.
     all_cols = [str(k).strip() for k in valid_rows[0].keys() if str(k).strip()]
     numeric_cols: list[str] = []
     for col in all_cols:
         if col.lower() in ("id", "redshift", "z"):
             continue
+        if not _SAFE_CIGALE_TOKEN_RE.match(col) or ".." in col:
+            continue
+        raw_v = valid_rows[0][col]
+        if isinstance(raw_v, bool):
+            continue
         try:
-            v = float(valid_rows[0][col])
+            v = float(raw_v)
             if math.isfinite(v):
                 numeric_cols.append(col)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
     if not numeric_cols:
         return False, []
     header_cols = ["id", "redshift"] + numeric_cols
     lines = ["# " + " ".join(header_cols)]
     for idx, row in enumerate(valid_rows[:250]):
-        obj_id = str(row.get("id", f"obj{idx}")).strip().replace(" ", "_") or f"obj{idx}"
+        raw_id = str(row.get("id", f"obj{idx}")).strip()
+        obj_id = re.sub(r"[^A-Za-z0-9._-]", "_", raw_id)[:64].strip("._") or f"obj{idx}"
         z_raw = row.get("redshift", row.get("z", redshift))
-        try:
-            z_val = float(z_raw)
-            if not math.isfinite(z_val) or z_val < 0:
-                z_val = redshift
-        except (TypeError, ValueError):
+        if isinstance(z_raw, bool):
             z_val = redshift
+        else:
+            try:
+                z_val = float(z_raw)
+                if not math.isfinite(z_val) or z_val < 0:
+                    z_val = redshift
+            except (TypeError, ValueError, OverflowError):
+                z_val = redshift
         vals = [obj_id, f"{z_val:.6f}"]
         for col in numeric_cols:
+            raw_v = row.get(col, -99.0)
+            if isinstance(raw_v, bool):
+                vals.append("-99")
+                continue
             try:
-                v = float(row.get(col, -99.0))
+                v = float(raw_v)
                 vals.append(f"{v:.6g}" if math.isfinite(v) else "-99")
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 vals.append("-99")
         lines.append(" ".join(vals))
     with open(obs_path, "w", encoding="utf-8") as fh:
@@ -2398,7 +2511,8 @@ def _patch_cigale_ini(
         elif key == "cores":
             out_lines.append("cores = 1")
         elif key == "bands" and has_observations and obs_bands:
-            out_lines.append("bands = " + ", ".join(obs_bands))
+            safe_bands = [b for b in obs_bands if _SAFE_CIGALE_TOKEN_RE.match(b) and ".." not in b]
+            out_lines.append("bands = " + ", ".join(safe_bands))
         elif key == "redshift":
             out_lines.append(f"    redshift = {redshift:.6f}")
         else:
@@ -2445,9 +2559,19 @@ def _extract_cigale_outputs(out_dir: str) -> tuple[dict[str, Any], list[dict[str
     photometry: list[dict[str, Any]] = []
     if not os.path.isdir(out_dir):
         return metrics, sed_points, photometry
+    out_root = Path(out_dir).resolve(strict=True)
 
-    results_fits = os.path.join(out_dir, "results.fits")
-    if os.path.isfile(results_fits):
+    def _safe_out_file(name: str) -> str | None:
+        cand = out_root / name
+        try:
+            resolved = cand.resolve(strict=True)
+            resolved.relative_to(out_root)
+        except (OSError, ValueError):
+            return None
+        return str(resolved) if resolved.is_file() else None
+
+    results_fits = _safe_out_file("results.fits")
+    if results_fits is not None:
         try:
             from astropy.table import Table
 
@@ -2458,12 +2582,16 @@ def _extract_cigale_outputs(out_dir: str) -> tuple[dict[str, Any], list[dict[str
                     val = row[col]
                     if hasattr(val, "item"):
                         val = val.item()
-                    if isinstance(val, (int, float)) and math.isfinite(float(val)):
-                        fval = float(val)
-                        if col.startswith(_CIGALE_METRIC_PREFIXES):
-                            metrics[col] = fval
-                        elif "." in col and not col.endswith("_err"):
-                            photometry.append({"band": col, "f_nu_mjy": fval})
+                    if not isinstance(val, bool) and isinstance(val, (int, float)):
+                        try:
+                            fval = float(val)
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        if math.isfinite(fval):
+                            if col.startswith(_CIGALE_METRIC_PREFIXES):
+                                metrics[col] = fval
+                            elif "." in col and not col.endswith("_err"):
+                                photometry.append({"band": col, "f_nu_mjy": fval})
         except Exception:
             pass
 
@@ -2474,8 +2602,9 @@ def _extract_cigale_outputs(out_dir: str) -> tuple[dict[str, Any], list[dict[str
         sed_candidates = sorted(
             f for f in os.listdir(out_dir) if f.endswith("_best_model.fits")
         )
-        if sed_candidates:
-            sed_tbl = Table.read(os.path.join(out_dir, sed_candidates[0]))
+        sed_path = _safe_out_file(sed_candidates[0]) if sed_candidates else None
+        if sed_path is not None:
+            sed_tbl = Table.read(sed_path)
             if "wavelength" in sed_tbl.colnames and "Fnu" in sed_tbl.colnames:
                 step = max(1, len(sed_tbl) // 360)
                 for idx in range(0, len(sed_tbl), step):
@@ -2505,19 +2634,24 @@ def run_cigale(req: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         fail("cigale", f"Upstream pcigale is not available in this environment: {exc}")
 
-    ini_text = str(req.get("pcigale_ini", "")).strip()
+    raw_ini = req.get("pcigale_ini")
+    if not isinstance(raw_ini, str):
+        fail("cigale", "pcigale_ini configuration must be a string")
+    if "\x00" in raw_ini:
+        fail("cigale", "pcigale_ini configuration contains forbidden NUL byte")
+    if len(raw_ini.encode("utf-8")) > _MAX_CIGALE_INI_BYTES:
+        fail("cigale", f"pcigale_ini exceeds {_MAX_CIGALE_INI_BYTES} byte limit")
+    ini_text = raw_ini.strip()
     if not ini_text:
         fail("cigale", "pcigale_ini configuration is required to run upstream pcigale")
 
-    try:
-        redshift = float(req.get("redshift", 0.05))
-    except (TypeError, ValueError):
-        redshift = 0.05
-    if not math.isfinite(redshift) or redshift < 0.0:
-        fail("cigale", "redshift must be a finite non-negative number")
+    redshift = _parse_bounded_float("cigale", req, "redshift", 0.05, 0.0, 20.0)
 
-    raw_uploaded = req.get("uploaded_rows", [])
-    uploaded_rows = raw_uploaded if isinstance(raw_uploaded, list) else []
+    raw_uploaded = req.get("uploaded_rows")
+    if raw_uploaded is not None and not isinstance(raw_uploaded, list):
+        fail("cigale", "Parameter 'uploaded_rows' must be a list")
+    uploaded_rows = raw_uploaded or []
+    safe_env = _safe_subprocess_env()
 
     with tempfile.TemporaryDirectory(prefix="hs-cigale-") as tmpdir:
         obs_path = os.path.join(tmpdir, "observations.txt")
@@ -2532,37 +2666,45 @@ def run_cigale(req: dict[str, Any]) -> dict[str, Any]:
         with open(ini_path, "w", encoding="utf-8") as fh:
             fh.write(patched_ini)
 
-        check_proc = subprocess.run(
-            [sys.executable, "-m", "pcigale", "check"],
-            cwd=tmpdir,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
+        try:
+            check_proc = subprocess.run(
+                [sys.executable, "-m", "pcigale", "check"],
+                cwd=tmpdir,
+                env=safe_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            fail("cigale", "Upstream pcigale check timed out after 30s")
         if check_proc.returncode != 0:
             detail = (
                 check_proc.stderr.strip()
                 or check_proc.stdout.strip()
                 or f"pcigale check exited with status {check_proc.returncode}"
             )
-            fail("cigale", f"Upstream pcigale check failed: {detail[:400]}")
+            fail("cigale", f"Upstream pcigale check failed: {_redact_secrets(detail)[:400]}")
 
-        run_proc = subprocess.run(
-            [sys.executable, "-m", "pcigale", "run"],
-            cwd=tmpdir,
-            capture_output=True,
-            text=True,
-            timeout=45,
-            check=False,
-        )
+        try:
+            run_proc = subprocess.run(
+                [sys.executable, "-m", "pcigale", "run"],
+                cwd=tmpdir,
+                env=safe_env,
+                capture_output=True,
+                text=True,
+                timeout=45,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            fail("cigale", "Upstream pcigale run timed out after 45s")
         if run_proc.returncode != 0:
             detail = (
                 run_proc.stderr.strip()
                 or run_proc.stdout.strip()
                 or f"pcigale run exited with status {run_proc.returncode}"
             )
-            fail("cigale", f"Upstream pcigale run failed: {detail[:400]}")
+            fail("cigale", f"Upstream pcigale run failed: {_redact_secrets(detail)[:400]}")
 
         out_dir = os.path.join(tmpdir, "out")
         metrics, sed_points, photometry = _extract_cigale_outputs(out_dir)
@@ -2597,16 +2739,17 @@ def _reject_non_finite(token: str) -> Any:
 
 class _JsonArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> Any:
+        clean = _redact_secrets(message)
         err = {
             "ok": False,
             "toolkit": "unknown",
             "engine_mode": "analytical_preview",
-            "error": message,
+            "error": clean,
             "error_code": "ArgumentError",
         }
         _REAL_STDOUT.write(json.dumps(_sanitize_json(err), allow_nan=False) + "\n")
         _REAL_STDOUT.flush()
-        sys.stderr.write(f"{self.prog}: error: {message}\n")
+        sys.stderr.write(f"{self.prog}: error: {clean}\n")
         raise SystemExit(2)
 
 
@@ -2620,9 +2763,13 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        raw = sys.stdin.read().strip()
+        raw_full = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+        if len(raw_full) > _MAX_STDIN_CHARS:
+            raise ValueError(f"JSON payload exceeds {_MAX_STDIN_CHARS} character limit")
+        raw = raw_full.strip()
         req = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
-    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+        _assert_finite_json(req)
+    except (json.JSONDecodeError, ValueError, OverflowError, RecursionError, UnicodeDecodeError) as exc:
         fail(args.toolkit, f"Invalid JSON payload: {exc}")
     if not isinstance(req, dict):
         fail(args.toolkit, "Request payload must be a JSON object")

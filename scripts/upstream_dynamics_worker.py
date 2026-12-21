@@ -33,12 +33,138 @@ import importlib
 import importlib.metadata
 import json
 import math
+import numbers
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+_MAX_STDIN_CHARS = 16 * 1024 * 1024
+_MAX_IC_TEXT_BYTES = 16 * 1024 * 1024
+_MAX_IC_FITS_BYTES = 64 * 1024 * 1024
+_VALID_COMPONENT_KINDS = ("hernquist", "plummer", "miyamoto_nagai", "isothermal", "jaffe", "nfw")
+_VALID_HMF_MODELS = ("tinker08", "tinker10", "sheth99", "watson13", "press74")
+_VALID_MDEFS = ("200m", "200c", "500c", "vir")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, numbers.Real) and not isinstance(obj, int):
+        try:
+            fval = float(obj)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return fval if math.isfinite(fval) else None
+    if isinstance(obj, dict):
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _require_finite_float(
+    obj: Dict[str, Any],
+    key: str,
+    default: Optional[float] = None,
+    *,
+    lo: Optional[float] = None,
+    hi: Optional[float] = None,
+    gt: Optional[float] = None,
+) -> float:
+    if key not in obj or obj[key] is None:
+        if default is None:
+            raise ValueError(f"Missing required numeric parameter '{key}'")
+        val = default
+    else:
+        raw = obj[key]
+        if isinstance(raw, bool):
+            raise ValueError(f"Parameter '{key}' must be a finite number")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be a finite number") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"Parameter '{key}' must be finite")
+    if gt is not None and val <= gt:
+        raise ValueError(f"Parameter '{key}' must be > {gt} (got {val})")
+    if lo is not None and val < lo:
+        raise ValueError(f"Parameter '{key}' must be >= {lo} (got {val})")
+    if hi is not None and val > hi:
+        raise ValueError(f"Parameter '{key}' must be <= {hi} (got {val})")
+    return val
+
+
+def _require_int(
+    obj: Dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    lo: int,
+    hi: int,
+) -> int:
+    if key not in obj or obj[key] is None:
+        val = default
+    else:
+        raw = obj[key]
+        if isinstance(raw, bool):
+            raise ValueError(f"Parameter '{key}' must be an integer")
+        try:
+            fval = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}' must be an integer") from exc
+        if not math.isfinite(fval) or not fval.is_integer():
+            raise ValueError(f"Parameter '{key}' must be an integer")
+        val = int(fval)
+    if val < lo or val > hi:
+        raise ValueError(f"Parameter '{key}' must be within [{lo}, {hi}] (got {val})")
+    return val
 
 # Gravitational constant in kpc * (km/s)^2 / M_sun
 G_KPC_KMS2_MSUN = 4.300917270038e-6
@@ -397,7 +523,10 @@ def _parse_rows_from_text(text: str, ext: str = "csv") -> Tuple[List[str], List[
 
 def _parse_rows_from_file(file_path: Path) -> Tuple[List[str], List[Dict[str, Any]], str]:
     ext = file_path.suffix.lower().lstrip(".")
+    file_size = file_path.stat().st_size
     if ext in ("fits", "fit"):
+        if file_size > _MAX_IC_FITS_BYTES:
+            raise ValueError(f"Initial condition FITS file exceeds {_MAX_IC_FITS_BYTES} byte limit")
         try:
             from astropy.io import fits  # type: ignore
         except Exception as exc:
@@ -415,6 +544,8 @@ def _parse_rows_from_file(file_path: Path) -> Tuple[List[str], List[Dict[str, An
             rows = [{c: row[c] for c in cols} for row in data]
             return cols, rows, "fits"
 
+    if file_size > _MAX_IC_TEXT_BYTES:
+        raise ValueError(f"Initial condition text file exceeds {_MAX_IC_TEXT_BYTES} byte limit")
     text = file_path.read_text(encoding="utf-8", errors="replace")
     return _parse_rows_from_text(text, ext=ext or "csv")
 
@@ -444,8 +575,10 @@ def _validate_confined_path(
     if allowed_roots is not None:
         confinement_requested = True
         for r in allowed_roots:
+            if not isinstance(r, str) or not r.strip() or "\x00" in r:
+                continue
             try:
-                rc = Path(os.path.expanduser(str(r))).resolve(strict=True)
+                rc = Path(os.path.expanduser(r.strip())).resolve(strict=True)
                 if rc.is_dir():
                     roots.append(rc)
             except OSError:
@@ -691,16 +824,20 @@ def _parse_ic_table(
 
 
 def handle_load_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
-    raw_path = str(payload.get("path", "")).strip()
-    if not raw_path:
+    raw_path_val = payload.get("path")
+    if not isinstance(raw_path_val, str) or not raw_path_val.strip():
         raise ValueError("Missing 'path' for load-ic")
+    raw_path = raw_path_val.strip()
     allowed_roots = payload.get("allowed_roots")
     if allowed_roots is not None and not isinstance(allowed_roots, list):
         raise ValueError("'allowed_roots' must be a list of directory paths")
     file_path = _validate_confined_path(raw_path, allowed_roots=allowed_roots)
 
     cols, rows, fmt = _parse_rows_from_file(file_path)
-    frame_hint = str(payload.get("frame", "auto"))
+    raw_frame = payload.get("frame", "auto")
+    if raw_frame is not None and not isinstance(raw_frame, str):
+        raise ValueError("'frame' must be a string")
+    frame_hint = raw_frame if raw_frame is not None else "auto"
     return _parse_ic_table(cols, rows, file_path.name, fmt, frame_hint)
 
 
@@ -711,13 +848,21 @@ def handle_upload_ic(payload: Dict[str, Any]) -> Dict[str, Any]:
         raise ValueError("Missing non-empty 'content' for upload-ic")
     if "\x00" in content:
         raise ValueError("Uploaded table contains forbidden NUL byte")
-    if len(content.encode("utf-8")) > 4 * 1024 * 1024:
+    if len(content) > 4 * 1024 * 1024 or len(content.encode("utf-8")) > 4 * 1024 * 1024:
         raise ValueError("Uploaded table exceeds 4 MiB limit")
-    raw_name = str(payload.get("file_name", "uploaded_table.csv")).strip()
+    raw_name_val = payload.get("file_name", "uploaded_table.csv")
+    if raw_name_val is not None and not isinstance(raw_name_val, str):
+        raise ValueError("'file_name' must be a string")
+    raw_name = (raw_name_val or "uploaded_table.csv").strip()
+    if "\x00" in raw_name:
+        raise ValueError("Invalid 'file_name': contains NUL byte")
     safe_name = Path(raw_name).name or "uploaded_table.csv"
     ext = Path(safe_name).suffix.lower().lstrip(".") or "csv"
     cols, rows, fmt = _parse_rows_from_text(content, ext=ext)
-    frame_hint = str(payload.get("frame", "auto"))
+    raw_frame = payload.get("frame", "auto")
+    if raw_frame is not None and not isinstance(raw_frame, str):
+        raise ValueError("'frame' must be a string")
+    frame_hint = raw_frame if raw_frame is not None else "auto"
     return _parse_ic_table(cols, rows, safe_name, fmt, frame_hint)
 
 
@@ -1219,22 +1364,33 @@ def _generate_tidal_stream_spray(
 
 def _compute_hmf_preview(cosmo_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Cosmology-aware Tinker08/10, Sheth99, Watson13, Press74 HMF + c(M) honoring mdef."""
-    z = float(cosmo_cfg.get("z", 0.0))
-    log10_m_min = float(cosmo_cfg.get("log10_m_min", 10.0))
-    log10_m_max = float(cosmo_cfg.get("log10_m_max", 15.2))
-    n_bins = int(cosmo_cfg.get("n_mass_bins", 40))
-    model = str(cosmo_cfg.get("hmf_model", "tinker08")).lower().strip()
-    mdef = str(cosmo_cfg.get("mdef", "200m")).lower().strip()
-    if model not in ("tinker08", "tinker10", "sheth99", "watson13", "press74"):
+    z = _require_finite_float(cosmo_cfg, "z", 0.0, lo=0.0, hi=20.0)
+    log10_m_min = _require_finite_float(cosmo_cfg, "log10_m_min", 10.0, lo=5.0, hi=17.0)
+    log10_m_max = _require_finite_float(cosmo_cfg, "log10_m_max", 15.2, lo=6.0, hi=18.0)
+    if log10_m_max <= log10_m_min:
+        raise ValueError("cosmology.log10_m_max must be strictly greater than log10_m_min")
+    n_bins = _require_int(cosmo_cfg, "n_mass_bins", 40, lo=2, hi=1000)
+    raw_model = cosmo_cfg.get("hmf_model", "tinker08")
+    raw_mdef = cosmo_cfg.get("mdef", "200m")
+    if not isinstance(raw_model, str):
+        raise ValueError("cosmology.hmf_model must be a string")
+    if not isinstance(raw_mdef, str):
+        raise ValueError("cosmology.mdef must be a string")
+    model = raw_model.lower().strip()
+    mdef = raw_mdef.lower().strip()
+    if model not in _VALID_HMF_MODELS:
         raise ValueError(f"Unsupported hmf_model '{model}'")
-    if mdef not in ("200m", "200c", "500c", "vir"):
+    if mdef not in _VALID_MDEFS:
         raise ValueError(f"Unsupported mdef '{mdef}'")
 
-    omega_m0 = float(cosmo_cfg.get("omega_m", 0.3153))
+    omega_m0 = _require_finite_float(cosmo_cfg, "omega_m", 0.3153, gt=0.0, hi=0.999)
     omega_l0 = 1.0 - omega_m0
-    h = float(cosmo_cfg.get("h", 0.6736))
-    sigma8 = float(cosmo_cfg.get("sigma8", 0.8111))
-    mass_unit = str(cosmo_cfg.get("mass_unit", "msun")).lower().strip()
+    h = _require_finite_float(cosmo_cfg, "h", 0.6736, gt=0.0, hi=2.0)
+    sigma8 = _require_finite_float(cosmo_cfg, "sigma8", 0.8111, gt=0.0, hi=3.0)
+    raw_unit = cosmo_cfg.get("mass_unit", "msun")
+    if not isinstance(raw_unit, str):
+        raise ValueError("cosmology.mass_unit must be a string")
+    mass_unit = raw_unit.lower().strip()
     rho_crit0_h2 = 2.77536627e11  # h^2 M_sun / Mpc^3
     rho_m0_h2 = omega_m0 * rho_crit0_h2
     rho_m0 = rho_m0_h2 * h * h  # M_sun / Mpc^3
@@ -2726,8 +2882,8 @@ def build_reproducible_script(
                 "cosmo = cosmology.setCosmology('planck18')\n"
                 f"log10_m = np.linspace({m_min}, {m_max}, {n_bins})\n"
                 "m_h = (10.0 ** log10_m) * cosmo.h\n"
-                f"dn_dlnm = mass_function.massFunction(m_h, {z}, mdef='{mdef}', model='{model}', q_out='dndlnM')\n"
-                f"c200 = concentration.concentration(m_h, '200c', {z}, model='diemer19')\n"
+                f"dn_dlnm = mass_function.massFunction(m_h, {z!r}, mdef={mdef!r}, model={model!r}, q_out='dndlnM')\n"
+                f"c200 = concentration.concentration(m_h, '200c', {z!r}, model='diemer19')\n"
                 "print('Computed HMF bins:', len(log10_m), 'median c200:', float(np.median(c200)))\n"
             )
         if engine == "halox":
@@ -2750,10 +2906,10 @@ def build_reproducible_script(
                 f"cosmo = jc.Cosmology(Omega_c={omega_m - omega_b:.6f}, Omega_b={omega_b:.6f}, Omega_k=0.0, h={h_val:.5f}, n_s={n_s:.5f}, sigma8={sigma8:.5f}, w0=-1.0, wa=0.0)\n"
                 f"log10_m = jnp.linspace({m_min}, {m_max}, {n_bins})\n"
                 f"masses_h = {m_expr}  # [h^-1 Msun]\n"
-                f"mdef = '{mdef}'\n"
-                f"delta_c = 200.0 if mdef == '200c' else (500.0 if mdef == '500c' else float(halox_lss.overdensity_m_to_c(200.0, {z}, cosmo)))\n"
-                f"dn_dlnm = halox_hmf.tinker08_mass_function(masses_h, {z}, cosmo, delta_c=delta_c)\n"
-                f"bias = halox_bias.tinker10_bias(masses_h, {z}, cosmo, delta_c=delta_c)\n"
+                f"mdef = {mdef!r}\n"
+                f"delta_c = 200.0 if mdef == '200c' else (500.0 if mdef == '500c' else float(halox_lss.overdensity_m_to_c(200.0, {z!r}, cosmo)))\n"
+                f"dn_dlnm = halox_hmf.tinker08_mass_function(masses_h, {z!r}, cosmo, delta_c=delta_c)\n"
+                f"bias = halox_bias.tinker10_bias(masses_h, {z!r}, cosmo, delta_c=delta_c)\n"
                 "print('halox version:', getattr(halox, '__version__', 'installed'), 'bins:', len(dn_dlnm), 'median bias:', float(jnp.median(bias)))\n"
             )
         return (
@@ -2778,7 +2934,7 @@ def build_reproducible_script(
                 "from colossus.cosmology import cosmology\n"
                 "from colossus.halo import profile_nfw\n\n"
                 "cosmology.setCosmology('planck18')\n"
-                f"prof = profile_nfw.NFWProfile(M={c0.get('mass_msun', 1.1e12)}, c={c0.get('concentration', 12.0)}, z=0.0, mdef='200c')\n"
+                f"prof = profile_nfw.NFWProfile(M={float(c0.get('mass_msun', 1.1e12))!r}, c={float(c0.get('concentration', 12.0))!r}, z=0.0, mdef='200c')\n"
                 "r_kpc = np.geomspace(0.5, 100.0, 64)\n"
                 "vc_kms = prof.circularVelocity(r_kpc)\n"
                 "print('V_circ(8.122 kpc) [km/s]:', float(np.interp(8.122, r_kpc, vc_kms)))\n"
@@ -2976,9 +3132,82 @@ def build_reproducible_script(
     )
 
 
+def _validate_components(raw: Any) -> List[Dict[str, Any]]:
+    if raw is None or (isinstance(raw, list) and not raw):
+        return default_potential_components()
+    if not isinstance(raw, list):
+        raise ValueError("Parameter 'potential_components' must be a list of objects")
+    if len(raw) > 32:
+        raise ValueError("Parameter 'potential_components' exceeds maximum count of 32")
+    validated: List[Dict[str, Any]] = []
+    for idx, comp in enumerate(raw):
+        if not isinstance(comp, dict):
+            raise ValueError(f"potential_components[{idx}] must be a JSON object")
+        raw_kind = comp.get("kind", "nfw")
+        if not isinstance(raw_kind, str):
+            raise ValueError(f"potential_components[{idx}].kind must be a string")
+        kind = raw_kind.lower().strip()
+        if kind not in _VALID_COMPONENT_KINDS:
+            raise ValueError(f"Unsupported potential component kind '{kind}'")
+        item = dict(comp)
+        item["kind"] = kind
+        item["mass_msun"] = _require_finite_float(comp, "mass_msun", 1.0e11, gt=0.0, hi=1e16)
+        item["scale_a_kpc"] = _require_finite_float(comp, "scale_a_kpc", 1.0, gt=0.0, hi=1e4)
+        item["scale_b_kpc"] = _require_finite_float(comp, "scale_b_kpc", 0.25, lo=0.0, hi=1e4)
+        if "concentration" in comp and comp["concentration"] is not None:
+            item["concentration"] = _require_finite_float(comp, "concentration", 12.0, gt=0.0, hi=200.0)
+        validated.append(item)
+    return validated
+
+
+def _validate_ics(raw: Any) -> List[Dict[str, Any]]:
+    if raw is None or (isinstance(raw, list) and not raw):
+        return default_initial_conditions()
+    if not isinstance(raw, list):
+        raise ValueError("Parameter 'initial_conditions' must be a list of objects")
+    if len(raw) > MAX_IC_ROWS:
+        raise ValueError(f"Parameter 'initial_conditions' exceeds maximum count of {MAX_IC_ROWS}")
+    validated: List[Dict[str, Any]] = []
+    for idx, ic in enumerate(raw):
+        if not isinstance(ic, dict):
+            raise ValueError(f"initial_conditions[{idx}] must be a JSON object")
+        item = dict(ic)
+        for coord in ("x_kpc", "y_kpc", "z_kpc", "vx_kms", "vy_kms", "vz_kms"):
+            item[coord] = _require_finite_float(ic, coord, None)
+        validated.append(item)
+    return validated
+
+
+def _validate_obs_rc(raw: Any) -> List[Dict[str, float]]:
+    if raw is None or (isinstance(raw, list) and not raw):
+        return _default_rotation_curve()
+    if not isinstance(raw, list):
+        raise ValueError("Parameter 'observed_rotation_curve' must be a list of objects")
+    if len(raw) > MAX_IC_ROWS:
+        raise ValueError(f"Parameter 'observed_rotation_curve' exceeds maximum count of {MAX_IC_ROWS}")
+    validated: List[Dict[str, float]] = []
+    for idx, pt in enumerate(raw):
+        if not isinstance(pt, dict):
+            raise ValueError(f"observed_rotation_curve[{idx}] must be a JSON object")
+        validated.append(
+            {
+                "r_kpc": _require_finite_float(pt, "r_kpc", None, gt=0.0),
+                "v_circ_kms": _require_finite_float(pt, "v_circ_kms", None, lo=0.0),
+                "v_err_kms": _require_finite_float(pt, "v_err_kms", 6.0, gt=0.0),
+            }
+        )
+    return validated
+
+
 def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
-    engine = str(payload.get("engine", "agama")).lower().strip()
-    workflow = str(payload.get("workflow", "orbit")).lower().strip()
+    raw_engine = payload.get("engine", "agama")
+    raw_workflow = payload.get("workflow", "orbit")
+    if not isinstance(raw_engine, str):
+        raise ValueError("Parameter 'engine' must be a string")
+    if not isinstance(raw_workflow, str):
+        raise ValueError("Parameter 'workflow' must be a string")
+    engine = raw_engine.lower().strip()
+    workflow = raw_workflow.lower().strip()
     valid_engines = ("agama", "galax", "gala", "galpy", "halox", "colossus", "emcee", "dynesty", "auto")
     valid_workflows = ("orbit", "actions", "stream", "potential", "hmf", "fit")
     if engine not in valid_engines:
@@ -2994,17 +3223,23 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         else:
             engine = "agama"
 
-    components = payload.get("potential_components") or default_potential_components()
-    ics = payload.get("initial_conditions") or default_initial_conditions()
-    t_max_gyr = float(payload.get("t_max_gyr", 1.5))
-    n_steps = int(payload.get("n_steps", 360))
-    n_stream_particles = int(payload.get("n_stream_particles", 220))
-    progenitor_mass_msun = float(payload.get("progenitor_mass_msun", 2.0e4))
-    seed = int(payload.get("seed", 42))
-    cosmo_cfg = payload.get("cosmology") or {}
-    obs_rc = payload.get("observed_rotation_curve") or _default_rotation_curve()
-    n_walkers = int(payload.get("n_walkers", 16))
-    n_live = int(payload.get("n_live", 80))
+    components = _validate_components(payload.get("potential_components"))
+    ics = _validate_ics(payload.get("initial_conditions"))
+    t_max_gyr = _require_finite_float(payload, "t_max_gyr", 1.5, lo=0.001, hi=100.0)
+    n_steps = _require_int(payload, "n_steps", 360, lo=1, hi=20000)
+    n_stream_particles = _require_int(payload, "n_stream_particles", 220, lo=2, hi=5000)
+    progenitor_mass_msun = _require_finite_float(payload, "progenitor_mass_msun", 2.0e4, gt=0.0, hi=1e14)
+    seed = _require_int(payload, "seed", 42, lo=0, hi=2**32 - 1)
+    raw_cosmo = payload.get("cosmology")
+    if raw_cosmo is not None and not isinstance(raw_cosmo, dict):
+        raise ValueError("Parameter 'cosmology' must be a JSON object")
+    cosmo_cfg = raw_cosmo or {}
+    # Validate cosmology fields early (including hmf_model/mdef) so reproducible script never gets hostile strings.
+    if workflow == "hmf" or cosmo_cfg:
+        _compute_hmf_preview(cosmo_cfg)
+    obs_rc = _validate_obs_rc(payload.get("observed_rotation_curve"))
+    n_walkers = _require_int(payload, "n_walkers", 16, lo=1, hi=512)
+    n_live = _require_int(payload, "n_live", 80, lo=1, hi=2000)
 
     potential_profile = _compute_potential_profile(components)
     potential_step = {
@@ -3045,7 +3280,9 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 em_res = _try_run_upstream_emcee_fit(obs_rc, components, n_walkers=n_walkers, n_steps=n_steps, seed=seed)
             except Exception as exc:
                 em_res = None
-                fallback_reason = f"emcee native MCMC execution failed ({exc}); using Analytical Preview"
+                fallback_reason = _redact_secrets(
+                    f"emcee native MCMC execution failed ({exc}); using Analytical Preview"
+                )
             if em_res is not None:
                 fit_result, upstream_version = em_res
                 engine_mode = "upstream"
@@ -3057,7 +3294,9 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 dy_res = _try_run_upstream_dynesty_fit(obs_rc, components, n_live=n_live, seed=seed)
             except Exception as exc:
                 dy_res = None
-                fallback_reason = f"dynesty native nested sampling failed ({exc}); using Analytical Preview"
+                fallback_reason = _redact_secrets(
+                    f"dynesty native nested sampling failed ({exc}); using Analytical Preview"
+                )
             if dy_res is not None:
                 fit_result, upstream_version = dy_res
                 engine_mode = "upstream"
@@ -3075,7 +3314,9 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 col_res = _try_run_upstream_colossus_hmf(cosmo_cfg)
             except Exception as exc:
                 col_res = None
-                fallback_reason = f"colossus native HMF execution failed ({exc}); using Planck18 analytical preview"
+                fallback_reason = _redact_secrets(
+                    f"colossus native HMF execution failed ({exc}); using Planck18 analytical preview"
+                )
             if col_res is not None:
                 hmf, upstream_version = col_res
                 engine_mode = "upstream"
@@ -3087,7 +3328,9 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 hx_res = _try_run_upstream_halox_hmf(cosmo_cfg)
             except Exception as exc:
                 hx_res = None
-                fallback_reason = f"halox native HMF execution failed ({exc}); using Planck18 analytical preview"
+                fallback_reason = _redact_secrets(
+                    f"halox native HMF execution failed ({exc}); using Planck18 analytical preview"
+                )
             if hx_res is not None:
                 hmf, upstream_version, hx_steps = hx_res
                 engine_mode = "upstream"
@@ -3132,7 +3375,9 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 )
             except Exception as exc:
                 st_res = None
-                fallback_reason = f"{engine} native stream execution failed ({exc}); using Analytical Preview"
+                fallback_reason = _redact_secrets(
+                    f"{engine} native stream execution failed ({exc}); using Analytical Preview"
+                )
             if st_res is not None:
                 orbits, actions, stream, upstream_version = st_res
                 engine_mode = "upstream"
@@ -3170,7 +3415,7 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                 native_res = native_runners[engine](components, ics, t_max_gyr, n_steps)
             except Exception as exc:
                 native_res = None
-                fallback_reason = (
+                fallback_reason = _redact_secrets(
                     f"{engine} native execution failed ({exc}); using symplectic built-in preview"
                 )
             if native_res is not None:
@@ -3279,8 +3524,11 @@ def main(argv: List[str]) -> int:
             if cmd == "status":
                 result = handle_status()
             elif cmd in ("load-ic", "upload-ic", "run"):
-                raw = sys.stdin.read()
-                payload = json.loads(raw, parse_constant=_reject_non_finite) if raw.strip() else {}
+                raw_full = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+                if len(raw_full) > _MAX_STDIN_CHARS:
+                    raise ValueError(f"JSON payload exceeds {_MAX_STDIN_CHARS} character limit")
+                payload = json.loads(raw_full, parse_constant=_reject_non_finite) if raw_full.strip() else {}
+                _assert_finite_json(payload)
                 if not isinstance(payload, dict):
                     raise ValueError("JSON payload must be an object")
                 if cmd == "load-ic":
@@ -3291,14 +3539,15 @@ def main(argv: List[str]) -> int:
                     result = handle_run(payload)
             else:
                 raise ValueError(f"Unknown command '{cmd}'")
-        real_stdout.write(json.dumps(result, allow_nan=False))
+        real_stdout.write(json.dumps(_sanitize_json(result), allow_nan=False))
         real_stdout.flush()
         return 0
     except Exception as exc:
-        err = {"ok": False, "error": str(exc), "error_code": type(exc).__name__}
-        real_stdout.write(json.dumps(err, allow_nan=False))
+        clean_err = _redact_secrets(str(exc))
+        err = {"ok": False, "error": clean_err, "error_code": type(exc).__name__}
+        real_stdout.write(json.dumps(_sanitize_json(err), allow_nan=False))
         real_stdout.flush()
-        sys.stderr.write(f"{exc}\n")
+        sys.stderr.write(f"{clean_err}\n")
         return 1
 
 

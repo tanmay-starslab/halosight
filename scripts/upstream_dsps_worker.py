@@ -9,11 +9,59 @@ object to stdout with honest provenance (`engine_mode: "upstream"` or
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
+import numbers
 import os
+import re
 import sys
+from pathlib import Path
 from typing import Any
+
+_MAX_STDIN_CHARS = 16 * 1024 * 1024
+_ALLOWED_SSP_SUFFIXES = (".h5", ".hdf5")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL|AUTH|COOKIE|SESSION_KEY)",
+    re.IGNORECASE,
+)
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(?:bearer|basic)\s+[^\s,;]+"
+    r"|\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{12,}\b"
+    r"|\bgithub_pat_[A-Za-z0-9_]{16,}\b"
+    r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+    r"|\bAKIA[0-9A-Z]{16}\b"
+)
+_SECRET_KV_RE = re.compile(
+    r"(?i)\b(token|secret|password|passwd|api_key|access_key)(\s*[=:]\s*)[^\s&;\"']+"
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Strip secret-like tokens and sensitive environment variable values from diagnostics."""
+    out = _SECRET_VALUE_RE.sub("[REDACTED]", str(text))
+    out = _SECRET_KV_RE.sub(r"\1\2[REDACTED]", out)
+    for key, val in os.environ.items():
+        if val and len(val) >= 8 and _SECRET_ENV_KEY_RE.search(key):
+            out = out.replace(val, "[REDACTED]")
+    return out
+
+
+def _assert_finite_json(obj: Any) -> None:
+    """Reject non-finite floats (including overflowed literals like 1e500) in parsed JSON."""
+    if isinstance(obj, bool):
+        return
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            raise ValueError("Non-finite JSON number not allowed")
+        return
+    if isinstance(obj, dict):
+        for v in obj.values():
+            _assert_finite_json(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            _assert_finite_json(item)
 
 
 def _scalar(val: Any) -> float:
@@ -31,15 +79,73 @@ SSP_BASENAME = "ssp_data_fsps_v3.2_lgmet_age.h5"
 Z_SUN_FSPS = 0.019
 
 
+def _validate_request_ssp_path(raw_path: Any) -> str | None:
+    """Validate request-supplied `ssp_file` against traversal, bad extensions, and CGS_DATA_ROOTS."""
+    if raw_path is None:
+        return None
+    if not isinstance(raw_path, str):
+        raise ValueError("Parameter 'ssp_file' must be a string path")
+    trimmed = raw_path.strip()
+    if not trimmed:
+        return None
+    if "\x00" in trimmed:
+        raise ValueError("Invalid 'ssp_file': contains NUL byte")
+    if trimmed.startswith("-"):
+        raise ValueError("Invalid 'ssp_file': leading '-' is not permitted")
+    expanded = os.path.expanduser(trimmed)
+    p = Path(expanded)
+    if ".." in p.parts:
+        raise ValueError("Invalid 'ssp_file': path traversal ('..') is not permitted")
+    if p.suffix.lower() not in _ALLOWED_SSP_SUFFIXES:
+        raise ValueError("Invalid 'ssp_file': expected an HDF5 (.h5/.hdf5) SSP template file")
+    if not p.is_file():
+        return None
+    canonical = p.resolve(strict=True)
+    env_roots = os.environ.get("CGS_DATA_ROOTS", "").strip()
+    if env_roots:
+        roots: list[Path] = []
+        for entry in env_roots.split(os.pathsep):
+            entry = entry.strip()
+            if not entry or "\x00" in entry:
+                continue
+            try:
+                rc = Path(os.path.expanduser(entry)).resolve(strict=True)
+                if rc.is_dir():
+                    roots.append(rc)
+            except OSError:
+                continue
+        if not roots:
+            raise ValueError("Invalid 'ssp_file': no valid CGS_DATA_ROOTS directories configured")
+        if not any(_is_within(canonical, root) for root in roots):
+            raise ValueError(f"Invalid 'ssp_file': '{p.name}' is outside allowed data roots")
+    return str(canonical)
+
+
+def _is_within(candidate: Path, root: Path) -> bool:
+    try:
+        candidate.relative_to(root)
+        return True
+    except ValueError:
+        return False
+
+
 def _find_ssp_file(payload: dict[str, Any]) -> str | None:
     """SSP template file: request `ssp_file`, then CGS_DSPS_SSP_FILE, then DSPS_DRN."""
-    cands = [payload.get("ssp_file"), os.environ.get("CGS_DSPS_SSP_FILE")]
+    req_ssp = _validate_request_ssp_path(payload.get("ssp_file"))
+    if req_ssp is not None:
+        return req_ssp
+    env_cands: list[str | None] = [os.environ.get("CGS_DSPS_SSP_FILE")]
     drn = os.environ.get("DSPS_DRN")
-    if drn:
-        cands.append(os.path.join(drn, SSP_BASENAME))
-    for c in cands:
-        if c and os.path.isfile(str(c)):
-            return str(c)
+    if drn and "\x00" not in drn:
+        env_cands.append(os.path.join(drn, SSP_BASENAME))
+    for c in env_cands:
+        if not c or "\x00" in c:
+            continue
+        try:
+            if os.path.isfile(c):
+                return c
+        except (OSError, ValueError):
+            continue
     return None
 
 
@@ -74,7 +180,7 @@ def _run_sps(payload: dict[str, Any], t_obs_gyr: float, a_v: float, k_fn: Any) -
     # Calzetti et al. (2000) is defined for 0.12-2.2 micron; outside it k can turn negative, so no brightening.
     atten_mag = np.maximum(a_v * k / 4.05, 0.0)
     keep = np.unique(np.linspace(0, wave_a.size - 1, 200).astype(int))
-    ok = lnu[keep] > 0.0
+    ok = (lnu[keep] > 0.0) & np.isfinite(lnu[keep]) & np.isfinite(atten_mag[keep]) & np.isfinite(wave_a[keep])
     return {
         "sed_samples": [
             {
@@ -99,8 +205,14 @@ def _sanitize_json(obj: Any) -> Any:
         return obj
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
+    if isinstance(obj, numbers.Real) and not isinstance(obj, int):
+        try:
+            fval = float(obj)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return fval if math.isfinite(fval) else None
     if isinstance(obj, dict):
-        return {k: _sanitize_json(v) for k, v in obj.items()}
+        return {str(k): _sanitize_json(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
         return [_sanitize_json(v) for v in obj]
     return obj
@@ -110,10 +222,30 @@ def _finite_param(payload: dict[str, Any], key: str, default: float) -> float:
     raw = payload.get(key, default)
     if isinstance(raw, bool):
         raise ValueError(f"Parameter '{key}' must be a finite number")
-    val = float(raw)
+    try:
+        val = float(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Parameter '{key}' must be a finite number") from exc
     if not math.isfinite(val):
         raise ValueError(f"Parameter '{key}' must be finite")
     return val
+
+
+def _validate_float_seq(payload: dict[str, Any], key: str) -> None:
+    if key not in payload or payload[key] is None:
+        return
+    raw = payload[key]
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError(f"Parameter '{key}' must be a list of finite numbers")
+    for idx, item in enumerate(raw):
+        if isinstance(item, bool):
+            raise ValueError(f"Parameter '{key}[{idx}]' must be a finite number")
+        try:
+            fval = float(item)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Parameter '{key}[{idx}]' must be a finite number") from exc
+        if not math.isfinite(fval):
+            raise ValueError(f"Parameter '{key}[{idx}]' must be finite")
 
 
 def run_upstream_dsps(payload: dict[str, Any]) -> dict[str, Any]:
@@ -126,12 +258,18 @@ def run_upstream_dsps(payload: dict[str, Any]) -> dict[str, Any]:
         wa = _finite_param(payload, "wa", 0.0)
         h = _finite_param(payload, "h", 0.6766)
         _finite_param(payload, "lg_z_solar", 0.0)
+        raw_dust_law = payload.get("dust_law", "calzetti")
+        if raw_dust_law is not None and not isinstance(raw_dust_law, str):
+            raise ValueError("Parameter 'dust_law' must be a string")
+        _validate_float_seq(payload, "sfh_t_gyr")
+        _validate_float_seq(payload, "sfh_sfr_msun_yr")
+        _validate_request_ssp_path(payload.get("ssp_file"))
     except (TypeError, ValueError) as exc:
         return {
             "ok": False,
             "toolkit": "dsps",
             "engine_mode": "analytical_preview",
-            "error": f"Invalid numeric parameter for dsps: {exc}",
+            "error": _redact_secrets(f"Invalid numeric parameter for dsps: {exc}"),
         }
 
     try:
@@ -145,12 +283,12 @@ def run_upstream_dsps(payload: dict[str, Any]) -> dict[str, Any]:
             "ok": False,
             "toolkit": "dsps",
             "engine_mode": "analytical_preview",
-            "error": f"Upstream dsps/jax not available: {exc}",
+            "error": _redact_secrets(f"Upstream dsps/jax not available: {exc}"),
         }
 
     redshift = max(0.0, min(redshift, 20.0))
     a_v = max(0.0, min(a_v_raw, 10.0))
-    dust_law = str(payload.get("dust_law", "calzetti")).strip().lower()
+    dust_law = (raw_dust_law or "calzetti").strip().lower()
 
     t_obs_gyr = _scalar(flat_wcdm.age_at_z(redshift, om0, w0, wa, h))
 
@@ -180,7 +318,7 @@ def run_upstream_dsps(payload: dict[str, Any]) -> dict[str, Any]:
             att_curves.calzetti00_k_lambda if dust_law in ("calzetti", "calzetti00") else (lambda w: att_curves.sbl18_k_lambda(w, -0.2, 2.0)),
         )
     except Exception as exc:  # report, never hide: the caller labels the scope from this
-        sps = {"sps_note": f"dsps SPS failed: {exc}"}
+        sps = {"sps_note": _redact_secrets(f"dsps SPS failed: {exc}")}
 
     dsps_ver = str(getattr(dsps, "__version__", "installed"))
     jax_ver = str(getattr(jax, "__version__", "installed"))
@@ -206,9 +344,13 @@ def run_upstream_dsps(payload: dict[str, Any]) -> dict[str, Any]:
 
 def main() -> int:
     try:
-        raw = sys.stdin.read().strip()
+        raw_full = sys.stdin.read(_MAX_STDIN_CHARS + 1)
+        if len(raw_full) > _MAX_STDIN_CHARS:
+            raise ValueError(f"JSON payload exceeds {_MAX_STDIN_CHARS} character limit")
+        raw = raw_full.strip()
         payload = json.loads(raw, parse_constant=_reject_non_finite) if raw else {}
-    except (json.JSONDecodeError, ValueError, RecursionError, UnicodeDecodeError) as exc:
+        _assert_finite_json(payload)
+    except (json.JSONDecodeError, ValueError, OverflowError, RecursionError, UnicodeDecodeError) as exc:
         print(
             json.dumps(
                 _sanitize_json(
@@ -216,7 +358,7 @@ def main() -> int:
                         "ok": False,
                         "toolkit": "dsps",
                         "engine_mode": "analytical_preview",
-                        "error": f"Invalid JSON payload: {exc}",
+                        "error": _redact_secrets(f"Invalid JSON payload: {exc}"),
                     }
                 ),
                 allow_nan=False,
@@ -239,13 +381,14 @@ def main() -> int:
         )
         return 0
     try:
-        out = run_upstream_dsps(payload)
+        with contextlib.redirect_stdout(io.StringIO()):
+            out = run_upstream_dsps(payload)
     except Exception as exc:
         out = {
             "ok": False,
             "toolkit": "dsps",
             "engine_mode": "analytical_preview",
-            "error": f"Upstream dsps worker failed: {exc}",
+            "error": _redact_secrets(f"Upstream dsps worker failed: {exc}"),
         }
     print(json.dumps(_sanitize_json(out), allow_nan=False))
     return 0
