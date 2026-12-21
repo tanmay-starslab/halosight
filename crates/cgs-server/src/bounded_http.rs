@@ -202,14 +202,14 @@ fn find_non_bearer_auth_end(input: &str, val_start: usize, opened_quote: Option<
     let rest = &input[val_start..];
     if let Some(q) = opened_quote.map(char::from) {
         return rest
-            .find(|c: char| c == q || c == '\r' || c == '\n')
+            .find([q, '\r', '\n'])
             .map_or(input.len(), |off| val_start + off);
     }
     let bytes = rest.as_bytes();
     if bytes.first().is_some_and(|b| matches!(b, b'"' | b'\'')) {
         let q = char::from(bytes[0]);
         return rest[1..]
-            .find(|c: char| c == q || c == '\r' || c == '\n')
+            .find([q, '\r', '\n'])
             .map_or(input.len(), |off| val_start + 1 + off + 1);
     }
     let first_end = rest.find(is_secret_value_end).unwrap_or(rest.len());
