@@ -92,11 +92,14 @@ def test_qa_visual_suite_server_manager_isolation_and_token_stripping(tmp_path: 
     fake_resp.__enter__.return_value = fake_resp
     fake_resp.__exit__.return_value = False
 
+    fake_opener = mock.MagicMock()
+    fake_opener.open.return_value = fake_resp
+
     with mock.patch.dict(
         os.environ,
         {"CGS_AUTH_TOKEN": "secret-auth", "CGS_LIVE_TOKEN": "secret-live", "CGS_SNAPSHOT": "/tmp/x"},
     ), mock.patch.object(mod.subprocess, "Popen", side_effect=fake_popen), mock.patch.object(
-        mod.urllib.request, "urlopen", return_value=fake_resp
+        mod.urllib.request, "build_opener", return_value=fake_opener
     ), mock.patch.object(mod.atexit, "register"):
         mgr.start()
 

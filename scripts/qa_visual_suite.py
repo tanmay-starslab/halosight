@@ -133,23 +133,52 @@ def _validate_port(port: int) -> int:
 def _validate_http_url(url: str, *, allowed_schemes: tuple[str, ...] = ("http", "https")) -> str:
     if not isinstance(url, str) or not url:
         raise ValueError("URL must be a non-empty string")
+    if "\\" in url:
+        raise ValueError(f"URL must not contain backslashes: {url!r}")
     if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
         raise ValueError(f"URL contains invalid control or whitespace characters: {url!r}")
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in allowed_schemes:
+    if parsed.scheme.lower() not in allowed_schemes:
         raise ValueError(
             f"Unsupported URL scheme {parsed.scheme!r}; allowed: {', '.join(allowed_schemes)}"
         )
     if not parsed.hostname:
         raise ValueError(f"URL must include a hostname: {url!r}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in URL: {url!r}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Port out of range [1, 65535] in URL: {url!r}")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("URL must not contain embedded credentials")
     return url
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler that re-validates every redirect target with _validate_http_url."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        try:
+            _validate_http_url(newurl)
+        except ValueError:
+            fp.close()
+            raise
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _urlopen_http(url: str, *, timeout: float) -> Any:
     safe_url = _validate_http_url(url)
-    return urllib.request.urlopen(safe_url, timeout=timeout)  # nosec B310
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(safe_url, timeout=timeout)
 
 
 def _read_bounded(resp: Any, max_bytes: int = MAX_API_RESPONSE_BYTES) -> bytes:
@@ -160,20 +189,22 @@ def _read_bounded(resp: Any, max_bytes: int = MAX_API_RESPONSE_BYTES) -> bytes:
 
 
 def _safe_gallery_href(name: str) -> str | None:
-    if not isinstance(name, str) or not name:
+    if not isinstance(name, str) or not name or not name.strip():
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
         return None
     if name.startswith(("/", "\\")) or "\\" in name or ":" in name:
         return None
     parts = Path(name).parts
-    if any(part in ("", "..", ".") for part in parts):
+    if not parts or any(part in ("", "..", ".") for part in parts):
         return None
     return urllib.parse.quote(name, safe="/-_.")
 
 
 def _atomic_write_text(path: Path, content: str) -> None:
     """Atomically write UTF-8 text to `path`, preserving existing file mode when present."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing to write through symlink: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     existing_mode: int | None = None
     try:
@@ -1552,7 +1583,13 @@ def write_gallery_html(out_dir: Path, report: dict[str, Any]) -> None:
 
 def parse_viewport(spec: str) -> dict[str, int]:
     parts = spec.lower().split("x")
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+    if (
+        len(parts) != 2
+        or not parts[0].isascii()
+        or not parts[1].isascii()
+        or not parts[0].isdigit()
+        or not parts[1].isdigit()
+    ):
         raise argparse.ArgumentTypeError("Viewport must be WxH, e.g. 1440x900")
     width = int(parts[0])
     height = int(parts[1])

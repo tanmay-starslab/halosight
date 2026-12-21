@@ -399,11 +399,13 @@ def run_cgs_raycast(
     dir_norm = float(np.linalg.norm(direction_arr))
     if not math.isfinite(dir_norm) or dir_norm == 0.0:
         raise ValueError("direction must be finite and non-zero")
-    if not math.isfinite(length) or length <= 0.0:
+    if isinstance(length, (bool, np.bool_)) or not math.isfinite(length) or length <= 0.0:
         raise ValueError(f"ray length must be finite and positive, got {length!r}")
-    if step_kpc is not None and (not math.isfinite(step_kpc) or step_kpc <= 0.0):
+    if step_kpc is not None and (
+        isinstance(step_kpc, (bool, np.bool_)) or not math.isfinite(step_kpc) or step_kpc <= 0.0
+    ):
         raise ValueError(f"step_kpc must be finite and positive, got {step_kpc!r}")
-    if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0.0:
+    if isinstance(timeout, (bool, np.bool_)) or not math.isfinite(timeout) or timeout <= 0.0:
         raise ValueError(f"timeout must be finite and positive, got {timeout!r}")
     cmd = [
         str(binary_path),
@@ -476,7 +478,7 @@ def benchmark_salsa_vs_fixed_and_thor(
             raise ValueError("THOR sightline n_los must be finite and non-zero")
         n_los = n_los / n_los_norm
         thor_log_n: dict[str, float] = {
-            k: float(thor[k]) for k in thor.files if k.startswith("logN_")
+            k: float(np.asarray(thor[k]).item()) for k in thor.files if k.startswith("logN_")
         }
 
     # Match hdf5_mmap_bridge.py's median coordinate centering

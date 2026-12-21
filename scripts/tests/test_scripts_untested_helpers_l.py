@@ -9,12 +9,15 @@ All tests run strictly offline with NO network access and NO browser launch.
 from __future__ import annotations
 
 import argparse
+import http.server
+import importlib
 import importlib.util
 import json
 import math
 import os
 import stat
 import sys
+import threading
 import types
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,11 +29,16 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
 
-import benchmark_astro_3dgs as astro  # noqa: E402
-import benchmark_salsa_accuracy as salsa  # noqa: E402
+
+def _import_script(name: str) -> types.ModuleType:
+    if str(SCRIPTS_DIR) not in sys.path:
+        sys.path.insert(0, str(SCRIPTS_DIR))
+    return importlib.import_module(name)
+
+
+astro = _import_script("benchmark_astro_3dgs")
+salsa = _import_script("benchmark_salsa_accuracy")
 
 
 def _load_qa_module_offline(module_name: str = "qa_visual_suite_r8_l"):
@@ -196,13 +204,31 @@ def test_astro_atomic_write_text_modes_and_cleanup(tmp_path: Path, monkeypatch: 
     assert set(target.parent.iterdir()) == before_entries
     assert target.read_text(encoding="utf-8") == "second\n"
 
+    sym = tmp_path / "sym.txt"
+    sym.symlink_to(target)
+    with pytest.raises(ValueError, match="symlink"):
+        astro._atomic_write_text(sym, "nope\n")
+
 
 def test_astro_read_scalar_attr_handles_empty_nonfinite_and_strings() -> None:
     attrs = [
-        {"empty": np.array([], dtype=np.float64), "nan": float("nan"), "inf": float("inf"), "txt": "nope"},
+        {
+            "empty": np.array([], dtype=np.float64),
+            "nan": float("nan"),
+            "inf": float("inf"),
+            "txt": "nope",
+            "flag": True,
+            "np_flag": np.bool_(True),
+            "cplx": 1 + 2j,
+        },
         {"arr": np.array([2.5, 9.0]), "scalar": 0.7},
     ]
-    assert astro._read_scalar_attr(attrs, ("empty", "nan", "inf", "txt"), default=1.25) == 1.25
+    assert (
+        astro._read_scalar_attr(
+            attrs, ("empty", "nan", "inf", "txt", "flag", "np_flag", "cplx"), default=1.25
+        )
+        == 1.25
+    )
     assert astro._read_scalar_attr(attrs, ("empty", "arr"), default=0.0) == 2.5
     assert astro._read_scalar_attr(attrs, ("missing", "scalar"), default=0.0) == 0.7
     assert astro._read_scalar_attr(attrs, ("missing",), default=None) is None
@@ -263,8 +289,9 @@ def test_astro_moments_morton_and_lod_guards() -> None:
         astro.compute_global_moments(pos, np.array([0.0, 0.0]), cov)
 
     # _compute_morton_codes
-    with pytest.raises(ValueError, match="max_depth"):
-        astro._compute_morton_codes(pos, max_depth=0)
+    for bad_depth in (0, True, np.bool_(True), 1.5):
+        with pytest.raises(ValueError, match="max_depth"):
+            astro._compute_morton_codes(pos, max_depth=bad_depth)
     with pytest.raises(ValueError, match="shape"):
         astro._compute_morton_codes(np.empty((0, 3)))
     with pytest.raises(ValueError, match="finite"):
@@ -381,13 +408,18 @@ def test_astro_projection_image_memory_and_runner_guards() -> None:
     nan_cand = astro.compute_image_metrics(np.ones((2, 2)), np.full((2, 2), math.nan))
     assert nan_cand["psnr_db"] is None
 
+    # Extreme finite magnitudes avoid underflow math domain errors and inf/inf NaN.
+    tiny = astro.compute_image_metrics(np.full((2, 2), 1.0e-200), np.ones((2, 2)))
+    assert math.isfinite(tiny["rel_l2"]) and tiny["psnr_db"] is not None and math.isfinite(tiny["psnr_db"])
+    huge = astro.compute_image_metrics(np.full((2, 2), 1.0e200), np.full((2, 2), 1.0e200 + 1.0e185))
+    assert math.isfinite(huge["rel_l2"]) and huge["psnr_db"] is not None and math.isfinite(huge["psnr_db"])
+
     assert astro.compute_memory_metrics(0, 0)["splat_bytes"] == astro.SPLAT_PACK_HEADER_BYTES
-    with pytest.raises(ValueError, match="n_particles"):
-        astro.compute_memory_metrics(-1, 1)
-    with pytest.raises(ValueError, match="n_splats"):
-        astro.compute_memory_metrics(1, -1)
-    with pytest.raises(ValueError, match="n_splats"):
-        astro.compute_memory_metrics(1, True)
+    for bad_n in (-1, True, np.bool_(True), 1.5):
+        with pytest.raises(ValueError, match="n_particles"):
+            astro.compute_memory_metrics(bad_n, 1)
+        with pytest.raises(ValueError, match="n_splats"):
+            astro.compute_memory_metrics(1, bad_n)
 
     with pytest.raises(ValueError, match="results must be non-empty"):
         astro._summarize_results([])
@@ -476,6 +508,10 @@ def test_salsa_raycast_and_thor_validation_guards(tmp_path: Path, monkeypatch: p
         salsa.run_cgs_raycast([0, 0, 0], [0, 0, 0], 10.0, None, tng50_cutout=cutout)
     with pytest.raises(ValueError, match="timeout"):
         salsa.run_cgs_raycast([0, 0, 0], [0, 0, 1], 10.0, None, tng50_cutout=cutout, timeout=0.0)
+    with pytest.raises(ValueError, match="ray length"):
+        salsa.run_cgs_raycast([0, 0, 0], [0, 0, 1], True, None, tng50_cutout=cutout)
+    with pytest.raises(ValueError, match="step_kpc"):
+        salsa.run_cgs_raycast([0, 0, 0], [0, 0, 1], 10.0, True, tng50_cutout=cutout)
 
     captured: dict[str, object] = {}
 
@@ -493,7 +529,7 @@ def test_salsa_raycast_and_thor_validation_guards(tmp_path: Path, monkeypatch: p
         with pytest.raises(ValueError, match="Non-finite"):
             salsa.run_cgs_raycast([0, 0, 0], [0, 0, 1], 10.0, None, tng50_cutout=cutout)
 
-    # Bytes geom payload + valid mocked raycast succeeds end-to-end offline.
+    # Bytes geom payload + 1-element 1D THOR array succeeds offline without DeprecationWarning.
     def _good_raycast(_orig, _dir, length, step_kpc=None, **_kw):
         return {
             "raycast_ms": 1.0,
@@ -506,6 +542,17 @@ def test_salsa_raycast_and_thor_validation_guards(tmp_path: Path, monkeypatch: p
     with mock.patch.object(salsa, "run_cgs_raycast", side_effect=_good_raycast):
         out = salsa.benchmark_salsa_vs_fixed_and_thor(tng50_cutout=cutout, thor_sightline=sl_npz)
     assert out["med_dlogN_thor"] == pytest.approx(0.0, abs=1e-9)
+
+    onedim_dir = tmp_path / "onedim"
+    onedim_dir.mkdir()
+    c_1d, _, lb_1d, lm_1d, sl_1d = _write_salsa_fixtures(
+        onedim_dir, thor_extra={"logN_HI": np.array([14.5])}
+    )
+    monkeypatch.setattr(salsa, "LUT_BIN", lb_1d)
+    monkeypatch.setattr(salsa, "LUT_META", lm_1d)
+    with mock.patch.object(salsa, "run_cgs_raycast", side_effect=_good_raycast):
+        out_1d = salsa.benchmark_salsa_vs_fixed_and_thor(tng50_cutout=c_1d, thor_sightline=sl_1d)
+    assert out_1d["med_dlogN_thor"] == pytest.approx(0.0, abs=1e-9)
 
     bad_thor_dir = tmp_path / "bad_thor"
     bad_thor_dir.mkdir()
@@ -569,14 +616,71 @@ def test_qa_url_port_bounded_read_and_gallery_href_guards() -> None:
         "http://",
         "http://user:pass@127.0.0.1:8799/",
         "http://127.0.0.1:8799/\r\nX-Injected: 1",
+        r"http://127.0.0.1:8799/a\b",
+        r"http://evil.com\foo",
+        "http://127.0.0.1:badport/",
+        "http://127.0.0.1:99999/",
+        "http://127.0.0.1:0/",
     ):
         with pytest.raises(ValueError):
             qa._validate_http_url(bad_url)
 
-    with mock.patch.object(qa.urllib.request, "urlopen") as mock_open:
+    with mock.patch.object(qa.urllib.request, "build_opener") as mock_opener:
         with pytest.raises(ValueError):
             qa._urlopen_http("file:///etc/passwd", timeout=1.0)
-        mock_open.assert_not_called()
+        mock_opener.assert_not_called()
+
+    # Loopback HTTP server verifies _SafeRedirectHandler blocks ftp://, backslash, and bad-port redirects.
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/redir-ftp":
+                self.send_response(302)
+                self.send_header("Location", "ftp://127.0.0.1:1/secret")
+                self.end_headers()
+            elif self.path == "/redir-backslash":
+                self.send_response(302)
+                self.send_header("Location", r"http://127.0.0.1:8799/a\b")
+                self.end_headers()
+            elif self.path == "/redir-badport":
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:99999/bad")
+                self.end_headers()
+            elif self.path == "/redir-ok":
+                self.send_response(302)
+                self.send_header("Location", "/ok")
+                self.end_headers()
+            elif self.path == "/ok":
+                body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, *_args: object) -> None:
+            return None
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+        with pytest.raises(ValueError, match="Unsupported URL scheme"):
+            qa._urlopen_http(f"{base}/redir-ftp", timeout=5.0)
+        with pytest.raises(ValueError, match="backslash"):
+            qa._urlopen_http(f"{base}/redir-backslash", timeout=5.0)
+        with pytest.raises(ValueError, match="Invalid port"):
+            qa._urlopen_http(f"{base}/redir-badport", timeout=5.0)
+        with qa._urlopen_http(f"{base}/redir-ok", timeout=5.0) as resp:
+            assert resp.status == 200
+            assert qa._read_bounded(resp, max_bytes=128) == b'{"status":"ok"}'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
 
     class _Resp:
         def __init__(self, data: bytes) -> None:
@@ -591,7 +695,17 @@ def test_qa_url_port_bounded_read_and_gallery_href_guards() -> None:
 
     assert qa._safe_gallery_href("step_1.png") == "step_1.png"
     assert qa._safe_gallery_href("shots/step-1.png") == "shots/step-1.png"
-    for bad_href in ("", "javascript:alert(1)", "//evil/a.png", "/etc/passwd", "../a.png", "a\\b.png", "a\x00b.png"):
+    for bad_href in (
+        "",
+        ".",
+        "   ",
+        "javascript:alert(1)",
+        "//evil/a.png",
+        "/etc/passwd",
+        "../a.png",
+        "a\\b.png",
+        "a\x00b.png",
+    ):
         assert qa._safe_gallery_href(bad_href) is None
 
 
@@ -731,7 +845,7 @@ def test_qa_benchmark_ssd_cache_gallery_and_cli_helpers(tmp_path: Path) -> None:
                 "duration_ms": 12.3,
                 "screenshot": "javascript:alert(1)",
                 "error": "<script>err</script>",
-                "details": {"path": Path("/tmp/demo")},
+                "details": {"path": tmp_path / "demo"},
             },
             {
                 "name": "safe-step",
@@ -752,7 +866,7 @@ def test_qa_benchmark_ssd_cache_gallery_and_cli_helpers(tmp_path: Path) -> None:
     assert "&lt;script&gt;err&lt;/script&gt;" in html_text
     assert 'href="ok_shot.png"' in html_text
 
-    # Atomic write preserves existing mode.
+    # Atomic write preserves existing mode and refuses symlinks.
     old_umask = os.umask(0o022)
     try:
         idx_path = gallery_dir / "index.html"
@@ -761,10 +875,14 @@ def test_qa_benchmark_ssd_cache_gallery_and_cli_helpers(tmp_path: Path) -> None:
         assert stat.S_IMODE(idx_path.stat().st_mode) == 0o640
     finally:
         os.umask(old_umask)
+    sym_idx = tmp_path / "sym_index.html"
+    sym_idx.symlink_to(idx_path)
+    with pytest.raises(ValueError, match="symlink"):
+        qa._atomic_write_text(sym_idx, "nope\n")
 
     # parse_viewport and build_arg_parser defaults + run_suite validation.
     assert qa.parse_viewport("1280X720") == {"width": 1280, "height": 720}
-    for bad_vp in ("abcxdef", "0x900", "1440x0", "-10x20", "1440", "10x20x30"):
+    for bad_vp in ("abcxdef", "0x900", "1440x0", "-10x20", "1440", "10x20x30", "²x900", "١٤٤٠x٩٠٠"):
         with pytest.raises(argparse.ArgumentTypeError):
             qa.parse_viewport(bad_vp)
 
