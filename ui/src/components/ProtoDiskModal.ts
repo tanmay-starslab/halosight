@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
@@ -182,9 +183,104 @@ export interface ProtoDiskModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
+const MAX_ERROR_TEXT_LEN = 160;
+const MAX_GRID_SIZE = 512;
+const PROTO_DISK_TABS: ReadonlySet<ProtoDiskTabId> = new Set([
+  'continuum',
+  'kinematics',
+  'snowlines',
+  'drift',
+]);
+const ALMA_BANDS: ReadonlySet<AlmaBandId> = new Set(['band6', 'band7']);
+
+type ProtoDiskSliderKey =
+  | 'mstar'
+  | 'lstar'
+  | 'mdisk'
+  | 'alpha'
+  | 'mp'
+  | 'rp'
+  | 'inc'
+  | 'beam'
+  | 'vch';
+
+const SLIDER_BOUNDS: Record<ProtoDiskSliderKey, readonly [number, number]> = {
+  mstar: [0.20, 3.00],
+  lstar: [0.10, 30.0],
+  mdisk: [0.005, 0.250],
+  alpha: [-4.00, -2.00],
+  mp: [0.05, 5.00],
+  rp: [8, 260],
+  inc: [0, 74],
+  beam: [0.015, 0.140],
+  vch: [-5.50, 5.50],
+};
+
+function clampRange(val: number, min: number, max: number): number {
+  if (!Number.isFinite(val)) return min;
+  return Math.min(max, Math.max(min, val));
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function truncateErrorText(raw: string, maxLen = MAX_ERROR_TEXT_LEN): string {
+  let clean = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      clean += raw[i];
+    } else if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      clean += ' ';
+    }
+  }
+  const compact = clean.replace(/\s+/g, ' ').trim();
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1)}\u2026`;
+}
+
+function finiteMax(values: readonly number[], floor: number): number {
+  let best = floor;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (Number.isFinite(v) && v > best) best = v;
+  }
+  return best;
+}
+
+function isValidSynthPayload(value: unknown): value is ProtoDiskResult {
+  if (!isPlainRecord(value)) return false;
+  return (
+    typeof value.preset_name === 'string' ||
+    Array.isArray(value.radial_profile) ||
+    Array.isArray(value.continuum_map_mjy_beam) ||
+    typeof value.elapsed_ms === 'number'
+  );
+}
+
+function isValidExportPayload(value: unknown): value is { filename: string; content: string } {
+  return (
+    isPlainRecord(value) &&
+    typeof value.filename === 'string' &&
+    value.filename.trim().length > 0 &&
+    typeof value.content === 'string' &&
+    value.content.length > 0
+  );
+}
+
+function formatCoLineLabel(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.length === 0) return '\u2014';
+  return escapeHtml(raw).replace('12CO', '<sup>12</sup>CO');
+}
+
+function hasOwnPreset(id: string): id is ProtoDiskPresetId {
+  return Object.prototype.hasOwnProperty.call(PRESET_LOCAL_DEFAULTS, id);
+}
+
 /** ALMA DSHARP warm gold-amber-inferno colormap (t in [0, 1]). */
 function almaInfernoRgb(tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, tRaw));
+  const t = Number.isFinite(tRaw) ? Math.max(0, Math.min(1, tRaw)) : 0;
   const stops: Array<[number, number, number, number]> = [
     [0.0, 5, 5, 11],
     [0.18, 42, 12, 54],
@@ -211,7 +307,7 @@ function almaInfernoRgb(tRaw: number): [number, number, number] {
 
 /** Diverging blue-slate-red colormap for CO Moment-1 velocity & residual kink (u in [-1, 1]). */
 function velocityDivergingRgb(uRaw: number): [number, number, number] {
-  const u = Math.max(-1, Math.min(1, uRaw));
+  const u = Number.isFinite(uRaw) ? Math.max(-1, Math.min(1, uRaw)) : 0;
   const t = (u + 1) * 0.5;
   const stops: Array<[number, number, number, number]> = [
     [0.0, 14, 72, 178],
@@ -237,7 +333,7 @@ function velocityDivergingRgb(uRaw: number): [number, number, number] {
 
 /** Cyan-gold iso-velocity channel map colormap (t in [0, 1]). */
 function channelGlowRgb(tRaw: number): [number, number, number] {
-  const t = Math.max(0, Math.min(1, tRaw));
+  const t = Number.isFinite(tRaw) ? Math.max(0, Math.min(1, tRaw)) : 0;
   const stops: Array<[number, number, number, number]> = [
     [0.0, 7, 10, 18],
     [0.25, 12, 46, 86],
@@ -342,7 +438,13 @@ export class ProtoDiskModal {
 
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private listenerAbort: AbortController | null = null;
+  private unbindBackdrop: (() => void) | null = null;
+  private renderRafId: number | null = null;
+  private destroyed = false;
   private needsRefresh = false;
+  private benchmarksUnavailable = false;
   private unsubStore: (() => void) | null = null;
 
   constructor(private opts: ProtoDiskModalOptions = {}) {
@@ -353,8 +455,8 @@ export class ProtoDiskModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
-        this.redrawActiveTab();
+      if (!this.destroyed && this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this.scheduleRedraw();
       }
     });
   }
@@ -364,26 +466,34 @@ export class ProtoDiskModal {
   }
 
   open(tab?: ProtoDiskTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && PROTO_DISK_TABS.has(tab)) this.activeTab = tab;
+    if (this.openFlag) {
+      this.syncTabButtons();
+      this.scheduleRedraw();
+      return;
+    }
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     this.syncTabButtons();
+    this._bindRovingTablists();
     if (this.needsRefresh || !this.data || !this.benchmarks) {
       this.needsRefresh = false;
       void this.refreshAll(!this.benchmarks);
     } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.cancelRenderRaf();
+    this.cancelExport();
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -395,18 +505,53 @@ export class ProtoDiskModal {
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.openFlag = false;
+    this._unbindRovingTablists();
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this.cancelRenderRaf();
+    this.cancelExport();
     this.cancelPendingRequests(true);
     this.detachResizeObserver();
+    this.listenerAbort?.abort();
+    this.listenerAbort = null;
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = null;
     this.unsubStore?.();
     this.unsubStore = null;
   }
 
   dispose(): void {
     this.destroy();
+  }
+
+  private cancelRenderRaf(): void {
+    if (this.renderRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.renderRafId);
+    }
+    this.renderRafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    if (this.destroyed || !this.openFlag) return;
+    this.cancelRenderRaf();
+    if (typeof requestAnimationFrame !== 'function') {
+      if (this.data) this.redrawActiveTab();
+      return;
+    }
+    this.renderRafId = requestAnimationFrame(() => {
+      this.renderRafId = null;
+      if (!this.destroyed && this.openFlag && this.data) {
+        this.redrawActiveTab();
+      }
+    });
+  }
+
+  private cancelExport(): void {
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
   }
 
   private cancelPendingRequests(markDirty = false): void {
@@ -424,11 +569,11 @@ export class ProtoDiskModal {
   }
 
   private attachResizeObserver(): void {
-    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    if (this.destroyed || this.resizeObserver || typeof ResizeObserver === 'undefined') return;
     const mainEl = this.el.querySelector('.pdisk-main');
     if (!mainEl) return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag) this.redrawActiveTab();
+      if (!this.destroyed && this.openFlag && this.data) this.scheduleRedraw();
     });
     this.resizeObserver.observe(mainEl);
   }
@@ -440,11 +585,11 @@ export class ProtoDiskModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="pdisk-card" role="dialog" aria-modal="true" aria-label="Protoplanetary Disks, Snowlines and ALMA DSHARP MAPS Planet-Gap Kinematics" tabindex="-1">
+      <div class="pdisk-card" role="dialog" aria-modal="true" aria-labelledby="pdisk-modal-title" tabindex="-1">
         <header class="pdisk-header">
           <div class="pdisk-header-left">
             <span class="pdisk-header-icon" aria-hidden="true">${iconSvg('radio-dish', 14)}</span>
-            <h2 class="pdisk-title">Protoplanetary Disks &amp; ALMA DSHARP/MAPS</h2>
+            <h2 id="pdisk-modal-title" class="pdisk-title">Protoplanetary Disks &amp; ALMA DSHARP/MAPS</h2>
             <span class="pdisk-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="pdisk-header-controls">
@@ -475,16 +620,16 @@ export class ProtoDiskModal {
         </header>
 
         <nav class="pdisk-tabs" role="tablist" aria-label="Protoplanetary Disk Studio Views">
-          <button type="button" class="pdisk-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="continuum" data-cursor="pointer">
+          <button id="pdisk-tab-continuum" type="button" class="pdisk-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="pdisk-panel-continuum" data-tab="continuum" data-cursor="pointer">
             ${formatMathHtml('1. ALMA 1.3 mm Continuum Rings & Planet Gaps')}
           </button>
-          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="kinematics" data-cursor="pointer">
+          <button id="pdisk-tab-kinematics" type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="pdisk-panel-kinematics" data-tab="kinematics" data-cursor="pointer">
             ${formatMathHtml('2. CO Keplerian Kinematics & Pinte+18 Velocity Kink')}
           </button>
-          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="snowlines" data-cursor="pointer">
+          <button id="pdisk-tab-snowlines" type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="pdisk-panel-snowlines" data-tab="snowlines" data-cursor="pointer">
             ${formatMathHtml('3. Snowlines, C/O Ratio & Toomre $Q(r)$')}
           </button>
-          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="drift" data-cursor="pointer">
+          <button id="pdisk-tab-drift" type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="pdisk-panel-drift" data-tab="drift" data-cursor="pointer">
             ${formatMathHtml('4. Dust Radial Drift, Stokes $\\mathrm{St}$ & DSHARP Benchmarks')}
           </button>
         </nav>
@@ -597,7 +742,7 @@ export class ProtoDiskModal {
             <div class="pdisk-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: ALMA 1.3 mm Continuum Rings & Planet Gaps -->
-            <section class="pdisk-panel active" data-panel="continuum">
+            <section id="pdisk-panel-continuum" class="pdisk-panel active" role="tabpanel" aria-labelledby="pdisk-tab-continuum" aria-hidden="false" data-panel="continuum">
               <div class="pdisk-dual-grid">
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
                   <div class="pdisk-card-head">
@@ -646,7 +791,7 @@ export class ProtoDiskModal {
             </section>
 
             <!-- Tab 2: CO Keplerian Kinematics & Pinte+18 Velocity Kink -->
-            <section class="pdisk-panel" data-panel="kinematics">
+            <section id="pdisk-panel-kinematics" class="pdisk-panel" role="tabpanel" aria-labelledby="pdisk-tab-kinematics" aria-hidden="true" data-panel="kinematics">
               <div class="pdisk-dual-grid">
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
                   <div class="pdisk-card-head">
@@ -680,7 +825,7 @@ export class ProtoDiskModal {
             </section>
 
             <!-- Tab 3: Snowlines, C/O Ratio & Toomre Q(r) -->
-            <section class="pdisk-panel" data-panel="snowlines">
+            <section id="pdisk-panel-snowlines" class="pdisk-panel" role="tabpanel" aria-labelledby="pdisk-tab-snowlines" aria-hidden="true" data-panel="snowlines">
               <div class="pdisk-dual-grid">
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
                   <div class="pdisk-card-head">
@@ -727,7 +872,7 @@ export class ProtoDiskModal {
             </section>
 
             <!-- Tab 4: Dust Radial Drift, Stokes St & DSHARP Benchmarks -->
-            <section class="pdisk-panel" data-panel="drift">
+            <section id="pdisk-panel-drift" class="pdisk-panel" role="tabpanel" aria-labelledby="pdisk-tab-drift" aria-hidden="true" data-panel="drift">
               <div class="pdisk-dual-grid">
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
                   <div class="pdisk-card-head">
@@ -801,94 +946,141 @@ export class ProtoDiskModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.listenerAbort?.abort();
+    this.listenerAbort = new AbortController();
+    const { signal } = this.listenerAbort;
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = bindBackdropClickGuard(this.el, () => this.close());
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close(), { signal });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.tab as ProtoDiskTabId;
-        if (!next || next === this.activeTab) return;
+        const next = btn.dataset.tab as ProtoDiskTabId | undefined;
+        if (!next || !PROTO_DISK_TABS.has(next) || next === this.activeTab) return;
         this.activeTab = next;
         uisfx.play('select');
         this.syncTabButtons();
-        requestAnimationFrame(() => this.redrawActiveTab());
-      });
+        this.scheduleRedraw();
+      }, { signal });
     });
 
-    this.presetSelect.addEventListener('change', () => {
-      this.applyPreset(this.presetSelect.value as ProtoDiskPresetId);
-    });
+    this.presetSelect?.addEventListener('change', () => {
+      const next = this.presetSelect.value;
+      if (hasOwnPreset(next)) {
+        this.applyPreset(next);
+      } else {
+        this.presetSelect.value = this.preset;
+      }
+    }, { signal });
 
-    this.bandSelect.addEventListener('change', () => {
-      this.band = this.bandSelect.value as AlmaBandId;
+    this.bandSelect?.addEventListener('change', () => {
+      const next = this.bandSelect.value as AlmaBandId;
+      if (!ALMA_BANDS.has(next)) {
+        this.bandSelect.value = this.band;
+        return;
+      }
+      this.band = next;
       uisfx.play('select');
       this.scheduleFetch();
-    });
+    }, { signal });
 
-    const bindSlider = (name: string, onChange: (val: number) => void) => {
+    const bindSlider = (
+      name: ProtoDiskSliderKey,
+      getVal: () => number,
+      onChange: (val: number) => void,
+    ) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${name}"]`);
       if (!input) return;
       input.addEventListener('input', () => {
-        onChange(Number(input.value));
+        const rawStr = input.value.trim();
+        const parsed = rawStr === '' ? NaN : Number(rawStr);
+        if (!Number.isFinite(parsed)) {
+          input.value = String(getVal());
+          return;
+        }
+        const [min, max] = SLIDER_BOUNDS[name];
+        const clamped = clampRange(parsed, min, max);
+        if (clamped !== parsed) input.value = String(clamped);
+        onChange(clamped);
         this.syncSliderLabels();
         this.scheduleFetch();
-      });
+      }, { signal });
     };
 
-    bindSlider('mstar', (v) => { this.mStar = v; });
-    bindSlider('lstar', (v) => { this.lStar = v; });
-    bindSlider('mdisk', (v) => { this.mDisk = v; });
-    bindSlider('alpha', (v) => { this.logAlpha = v; });
-    bindSlider('mp', (v) => { this.primaryMp = v; });
-    bindSlider('rp', (v) => { this.primaryRp = v; });
-    bindSlider('inc', (v) => { this.inclination = v; });
-    bindSlider('beam', (v) => { this.beamFwhm = v; });
-    bindSlider('vch', (v) => { this.channelVel = v; });
+    bindSlider('mstar', () => this.mStar, (v) => { this.mStar = v; });
+    bindSlider('lstar', () => this.lStar, (v) => { this.lStar = v; });
+    bindSlider('mdisk', () => this.mDisk, (v) => { this.mDisk = v; });
+    bindSlider('alpha', () => this.logAlpha, (v) => { this.logAlpha = v; });
+    bindSlider('mp', () => this.primaryMp, (v) => { this.primaryMp = v; });
+    bindSlider('rp', () => this.primaryRp, (v) => { this.primaryRp = v; });
+    bindSlider('inc', () => this.inclination, (v) => { this.inclination = v; });
+    bindSlider('beam', () => this.beamFwhm, (v) => { this.beamFwhm = v; });
+    bindSlider('vch', () => this.channelVel, (v) => { this.channelVel = v; });
 
     this.el.querySelector<HTMLInputElement>('[data-toggle="snowlines"]')?.addEventListener('change', (e) => {
       this.showSnowlines = (e.target as HTMLInputElement).checked;
       this.redrawActiveTab();
-    });
+    }, { signal });
     this.el.querySelector<HTMLInputElement>('[data-toggle="planets"]')?.addEventListener('change', (e) => {
       this.showPlanetMarkers = (e.target as HTMLInputElement).checked;
       this.redrawActiveTab();
-    });
+    }, { signal });
     this.el.querySelector<HTMLInputElement>('[data-toggle="residual-mode"]')?.addEventListener('change', (e) => {
       this.kinRightMode = (e.target as HTMLInputElement).checked ? 'residual' : 'channel';
       this.redrawActiveTab();
-    });
+    }, { signal });
 
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
       void this.triggerExport('csv');
-    });
+    }, { signal });
     this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => {
       void this.triggerExport('latex');
-    });
+    }, { signal });
     this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener('click', () => {
       void this.triggerExport('bibtex');
-    });
+    }, { signal });
+
+    const activateBenchRow = (target: EventTarget | null) => {
+      const row = (target as HTMLElement | null)?.closest('tr[data-load-preset]') as HTMLElement | null;
+      if (!row) return;
+      const pid = row.dataset.loadPreset ?? '';
+      if (hasOwnPreset(pid)) {
+        this.applyPreset(pid);
+        this.opts.onNotify?.('Loaded ALMA Disk Benchmark', pid.toUpperCase().replace('_', ' '));
+      }
+    };
+    this.benchTableBodyEl?.addEventListener('click', (e) => {
+      activateBenchRow(e.target);
+    }, { signal });
+    this.benchTableBodyEl?.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const row = (e.target as HTMLElement | null)?.closest('tr[data-load-preset]');
+        if (!row) return;
+        e.preventDefault();
+        activateBenchRow(row);
+      }
+    }, { signal });
 
     this.syncSliderInputs();
     this.syncSliderLabels();
   }
 
   private applyPreset(id: ProtoDiskPresetId): void {
+    if (!hasOwnPreset(id)) return;
     const def = PRESET_LOCAL_DEFAULTS[id];
-    if (!def) return;
     this.preset = id;
-    this.presetSelect.value = id;
-    this.mStar = def.mStar;
-    this.lStar = def.lStar;
-    this.mDisk = def.mDisk;
-    this.primaryMp = def.mp;
-    this.primaryRp = def.rp;
-    this.logAlpha = def.logAlpha;
-    this.inclination = def.inc;
-    this.beamFwhm = def.beam;
-    this.channelVel = def.vCh;
+    if (this.presetSelect) this.presetSelect.value = id;
+    this.mStar = clampRange(def.mStar, ...SLIDER_BOUNDS.mstar);
+    this.lStar = clampRange(def.lStar, ...SLIDER_BOUNDS.lstar);
+    this.mDisk = clampRange(def.mDisk, ...SLIDER_BOUNDS.mdisk);
+    this.primaryMp = clampRange(def.mp, ...SLIDER_BOUNDS.mp);
+    this.primaryRp = clampRange(def.rp, ...SLIDER_BOUNDS.rp);
+    this.logAlpha = clampRange(def.logAlpha, ...SLIDER_BOUNDS.alpha);
+    this.inclination = clampRange(def.inc, ...SLIDER_BOUNDS.inc);
+    this.beamFwhm = clampRange(def.beam, ...SLIDER_BOUNDS.beam);
+    this.channelVel = clampRange(def.vCh, ...SLIDER_BOUNDS.vch);
     this.syncSliderInputs();
     this.syncSliderLabels();
     uisfx.play('select');
@@ -897,8 +1089,8 @@ export class ProtoDiskModal {
 
   private syncSliderInputs(): void {
     const set = (name: string, val: number) => {
-      const el = this.el.querySelector<HTMLInputElement>(`[data-slider="${name}"]`);
-      if (el) el.value = String(val);
+      const el = this.el?.querySelector<HTMLInputElement>(`[data-slider="${name}"]`);
+      if (el && Number.isFinite(val)) el.value = String(val);
     };
     set('mstar', this.mStar);
     set('lstar', this.lStar);
@@ -913,54 +1105,60 @@ export class ProtoDiskModal {
 
   private syncSliderLabels(): void {
     const set = (key: string, txt: string) => {
-      const el = this.el.querySelector(`[data-val="${key}"]`);
+      const el = this.el?.querySelector(`[data-val="${key}"]`);
       if (el) el.textContent = txt;
     };
     const setHtml = (key: string, html: string) => {
-      const el = this.el.querySelector(`[data-val="${key}"]`);
+      const el = this.el?.querySelector(`[data-val="${key}"]`);
       if (el) el.innerHTML = html;
     };
-    setHtml('mstar', `${this.mStar.toFixed(2)} M<sub>⊙</sub>`);
-    setHtml('lstar', `${this.lStar.toFixed(1)} L<sub>⊙</sub>`);
-    setHtml('mdisk', `${this.mDisk.toFixed(3)} M<sub>⊙</sub>`);
-    set('alpha', `${this.logAlpha.toFixed(2)}`);
-    setHtml('mp', `${this.primaryMp.toFixed(2)} <i>M</i><sub>Jup</sub>`);
-    set('rp', `${Math.round(this.primaryRp)} AU`);
-    set('inc', `${this.inclination.toFixed(1)}°`);
-    set('beam', `${this.beamFwhm.toFixed(3)}"`);
-    set('vch', `${this.channelVel >= 0 ? '+' : ''}${this.channelVel.toFixed(2)} km/s`);
+    setHtml('mstar', `${safeFixed(this.mStar, 2)} M<sub>⊙</sub>`);
+    setHtml('lstar', `${safeFixed(this.lStar, 1)} L<sub>⊙</sub>`);
+    setHtml('mdisk', `${safeFixed(this.mDisk, 3)} M<sub>⊙</sub>`);
+    set('alpha', `${safeFixed(this.logAlpha, 2)}`);
+    setHtml('mp', `${safeFixed(this.primaryMp, 2)} <i>M</i><sub>Jup</sub>`);
+    set('rp', Number.isFinite(this.primaryRp) ? `${Math.round(this.primaryRp)} AU` : '\u2014');
+    set('inc', `${safeFixed(this.inclination, 1)}°`);
+    set('beam', `${safeFixed(this.beamFwhm, 3)}"`);
+    set('vch', Number.isFinite(this.channelVel) ? `${this.channelVel >= 0 ? '+' : ''}${this.channelVel.toFixed(2)} km/s` : '\u2014');
   }
 
   private syncTabButtons(): void {
+    if (!this.el) return;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const isAct = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', isAct);
+      panel.setAttribute('aria-hidden', String(!isAct));
     });
   }
 
   private buildRequestPayload(): Record<string, unknown> {
+    const safeAlphaExp = clampRange(this.logAlpha, ...SLIDER_BOUNDS.alpha);
+    const alphaVisc = Math.pow(10, safeAlphaExp);
     return {
-      preset: this.preset,
-      band: this.band,
-      m_star_msun: this.mStar,
-      l_star_lsun: this.lStar,
-      m_disk_msun: this.mDisk,
-      alpha_visc: Math.pow(10, this.logAlpha),
-      primary_planet_mjup: this.primaryMp,
-      primary_planet_au: this.primaryRp,
-      inclination_deg: this.inclination,
-      beam_fwhm_arcsec: this.beamFwhm,
-      channel_vel_kms: this.channelVel,
+      preset: hasOwnPreset(this.preset) ? this.preset : 'hd_163296',
+      band: ALMA_BANDS.has(this.band) ? this.band : 'band6',
+      m_star_msun: clampRange(this.mStar, ...SLIDER_BOUNDS.mstar),
+      l_star_lsun: clampRange(this.lStar, ...SLIDER_BOUNDS.lstar),
+      m_disk_msun: clampRange(this.mDisk, ...SLIDER_BOUNDS.mdisk),
+      alpha_visc: Number.isFinite(alphaVisc) ? alphaVisc : 1e-3,
+      primary_planet_mjup: clampRange(this.primaryMp, ...SLIDER_BOUNDS.mp),
+      primary_planet_au: clampRange(this.primaryRp, ...SLIDER_BOUNDS.rp),
+      inclination_deg: clampRange(this.inclination, ...SLIDER_BOUNDS.inc),
+      beam_fwhm_arcsec: clampRange(this.beamFwhm, ...SLIDER_BOUNDS.beam),
+      channel_vel_kms: clampRange(this.channelVel, ...SLIDER_BOUNDS.vch),
       grid_size: 96,
       n_radial: 140,
     };
   }
 
   private scheduleFetch(): void {
+    if (this.destroyed) return;
     if (this.fetchTimer !== null) window.clearTimeout(this.fetchTimer);
     this.fetchTimer = window.setTimeout(() => {
       this.fetchTimer = null;
-      void this.refreshAll(false);
+      if (!this.destroyed) void this.refreshAll(false);
     }, 65);
   }
 
@@ -1002,6 +1200,7 @@ export class ProtoDiskModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
@@ -1009,7 +1208,7 @@ export class ProtoDiskModal {
     if (!this.data) {
       this.renderColdSkeletons();
     }
-    this.statusEl.textContent = 'Synthesizing ALMA disk…';
+    if (this.statusEl) this.statusEl.textContent = 'Synthesizing ALMA disk…';
 
     try {
       const tasks: Promise<void>[] = [];
@@ -1022,27 +1221,49 @@ export class ProtoDiskModal {
         })
           .then(async (r) => {
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            const json = (await r.json()) as ProtoDiskResult;
-            if (!ctrl.signal.aborted && seq === this.reqSeq) this.data = json;
+            const json: unknown = await r.json();
+            if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+            if (!isValidSynthPayload(json)) {
+              throw new Error('Malformed protoplanetary disk response');
+            }
+            this.data = json;
           }),
       );
 
       if (loadBenchmarks || !this.benchmarks) {
+        this.benchmarksUnavailable = false;
         tasks.push(
           fetch(`${API_BASE}/api/proto-disk/benchmarks`, { signal: ctrl.signal })
             .then(async (r) => {
               if (!r.ok) throw new Error(`HTTP ${r.status}`);
-              const bench = (await r.json()) as ProtoDiskBenchmarksBundle;
-              if (!ctrl.signal.aborted && seq === this.reqSeq) this.benchmarks = bench;
+              const bench: unknown = await r.json();
+              if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+              if (isPlainRecord(bench)) {
+                this.benchmarks = bench as unknown as ProtoDiskBenchmarksBundle;
+                this.benchmarksUnavailable = false;
+              } else {
+                this.benchmarksUnavailable = true;
+              }
+            })
+            .catch(() => {
+              if (!this.destroyed && !ctrl.signal.aborted && seq === this.reqSeq) {
+                this.benchmarksUnavailable = true;
+              }
             }),
         );
       }
 
       await Promise.all(tasks);
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
 
       if (this.data) {
-        this.statusEl.textContent = `${this.data.preset_name.split('(')[0].trim()}, ${this.data.elapsed_ms.toFixed(1)} ms`;
+        const namePart =
+          typeof this.data.preset_name === 'string'
+            ? truncateErrorText(this.data.preset_name.split('(')[0].trim(), 48)
+            : this.preset;
+        if (this.statusEl) {
+          this.statusEl.textContent = `${namePart}, ${safeFixed(this.data.elapsed_ms, 1, '0.0')} ms`;
+        }
         this.renderKpis(this.data);
         this.renderGapTable(this.data);
         this.renderSnowlineTable(this.data);
@@ -1050,47 +1271,76 @@ export class ProtoDiskModal {
         this.redrawActiveTab();
       }
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        this.destroyed ||
+        ctrl.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError' ||
+        seq !== this.reqSeq
+      ) {
+        return;
+      }
+      const msg = truncateErrorText(err instanceof Error ? err.message : String(err));
       if (!this.data) {
         this.clearColdSkeletonsOnError();
       }
-      this.statusEl.textContent = `Error: ${msg}`;
+      if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async triggerExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/proto-disk/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildRequestPayload(),
         }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const payload = (await resp.json()) as { filename: string; content: string };
+      const payload: unknown = await resp.json();
+      if (this.destroyed || ctrl.signal.aborted) return;
+      if (!isValidExportPayload(payload)) {
+        throw new Error('Malformed export response');
+      }
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
           : 'text/plain;charset=utf-8';
       downloadTextFile(payload.content, payload.filename, mime);
       uisfx.play('select');
-      this.opts.onNotify?.(`Exported ${format.toUpperCase()}`, payload.filename);
+      this.opts.onNotify?.(`Exported ${format.toUpperCase()}`, truncateErrorText(payload.filename, 80));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed || ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError') return;
+      const msg = truncateErrorText(err instanceof Error ? err.message : String(err));
       this.opts.onNotify?.('Export failed', msg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderKpis(d: ProtoDiskResult): void {
-    const h2o = d.snowlines.find((s) => s.formula === 'H2O');
-    const co = d.snowlines.find((s) => s.formula === 'CO');
-    const g0 = d.planet_gaps[0];
-    const qStatus = d.q_toomre_min < 1.5 ? 'GI Unstable' : d.q_toomre_min < 2.2 ? 'Marginal GI' : 'Stable';
+    if (!this.kpiStripEl) return;
+    const snowlines = Array.isArray(d.snowlines) ? d.snowlines : [];
+    const gaps = Array.isArray(d.planet_gaps) ? d.planet_gaps : [];
+    const h2o = snowlines.find((s) => s?.formula === 'H2O');
+    const co = snowlines.find((s) => s?.formula === 'CO');
+    const g0 = gaps[0];
+    const qStatus = !Number.isFinite(d.q_toomre_min)
+      ? '\u2014'
+      : d.q_toomre_min < 1.5
+        ? 'GI Unstable'
+        : d.q_toomre_min < 2.2
+          ? 'Marginal GI'
+          : 'Stable';
+    const coLabelHtml = formatCoLineLabel(d.co_line_label);
 
     this.kpiStripEl.innerHTML = `
       <div class="pdisk-kpi">
@@ -1106,7 +1356,7 @@ export class ProtoDiskModal {
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Pinte+18 CO Kink $\\delta v_{\\rm kink}$')}</span>
         <span class="pdisk-kpi-val mono">${safeFixed(d.max_kink_dv_kms, 3)} km/s</span>
-        <span class="pdisk-kpi-sub">${escapeHtml(d.co_line_label).replace('12CO', '<sup>12</sup>CO')}</span>
+        <span class="pdisk-kpi-sub">${coLabelHtml}</span>
       </div>
       <div class="pdisk-kpi">
         <span class="pdisk-kpi-label">${formatMathHtml('Toomre Stability $Q_{\\rm min}$')}</span>
@@ -1125,103 +1375,106 @@ export class ProtoDiskModal {
       </div>
     `;
 
-    const contBadge = this.el.querySelector('[data-slot="cont-badge"]');
+    const contBadge = this.el?.querySelector('[data-slot="cont-badge"]');
     if (contBadge) {
       contBadge.textContent = `${safeFixed(d.wavelength_mm, 2)} mm, FWHM ${safeFixed(d.beam_fwhm_arcsec, 3)}" (${safeFixed(d.beam_fwhm_au, 1)} AU)`;
     }
-    const mom1Badge = this.el.querySelector('[data-slot="mom1-badge"]');
+    const mom1Badge = this.el?.querySelector('[data-slot="mom1-badge"]');
     if (mom1Badge) {
-      mom1Badge.innerHTML = `${escapeHtml(d.co_line_label).replace('12CO', '<sup>12</sup>CO')}, ±${d.v_los_max_kms.toFixed(1)} km/s`;
+      mom1Badge.innerHTML = `${coLabelHtml}, ±${safeFixed(d.v_los_max_kms, 1)} km/s`;
     }
-    const toomreBadge = this.el.querySelector('[data-slot="toomre-badge"]');
+    const toomreBadge = this.el?.querySelector('[data-slot="toomre-badge"]');
     if (toomreBadge) {
-      toomreBadge.innerHTML = `<i>Q</i><sub>min</sub> = ${d.q_toomre_min.toFixed(2)} at ${d.q_toomre_min_r_au.toFixed(0)} AU`;
+      toomreBadge.innerHTML = `<i>Q</i><sub>min</sub> = ${safeFixed(d.q_toomre_min, 2)} at ${safeFixed(d.q_toomre_min_r_au, 0)} AU`;
     }
-    const kinkCutBadge = this.el.querySelector('[data-slot="kink-cut-badge"]');
+    const kinkCutBadge = this.el?.querySelector('[data-slot="kink-cut-badge"]');
     if (kinkCutBadge && g0) {
-      kinkCutBadge.innerHTML = `<i>r</i><sub>p</sub> = ${g0.radius_au.toFixed(0)} AU, δ<i>v</i> = ${g0.pinte_kink_dv_kms.toFixed(3)} km/s`;
+      kinkCutBadge.innerHTML = `<i>r</i><sub>p</sub> = ${safeFixed(g0.radius_au, 0)} AU, δ<i>v</i> = ${safeFixed(g0.pinte_kink_dv_kms, 3)} km/s`;
     }
   }
 
   private renderGapTable(d: ProtoDiskResult): void {
-    this.gapTableBodyEl.innerHTML = d.planet_gaps
+    if (!this.gapTableBodyEl) return;
+    const gaps = Array.isArray(d.planet_gaps) ? d.planet_gaps : [];
+    if (gaps.length === 0) {
+      this.gapTableBodyEl.innerHTML = '<tr><td colspan="9">No planet gaps available.</td></tr>';
+      return;
+    }
+    this.gapTableBodyEl.innerHTML = gaps
       .map(
         (g, idx) => `
       <tr class="${idx === 0 ? 'pdisk-row-highlight' : ''}">
-        <td><strong>${escapeHtml(g.label)}</strong></td>
-        <td class="mono">${g.radius_au.toFixed(1)} AU (${g.radius_arcsec.toFixed(2)}")</td>
-        <td class="mono">${g.mass_mjup.toFixed(2)}</td>
-        <td class="mono">${g.h_over_r.toFixed(4)}</td>
-        <td class="mono">${g.kanagawa_k.toFixed(1)}</td>
-        <td class="mono">${g.gap_depth_ratio.toFixed(3)}</td>
-        <td class="mono">${g.outer_ring_au.toFixed(1)} AU</td>
-        <td class="mono">${g.st_1mm_at_ring.toExponential(2)}</td>
-        <td class="mono">${g.pinte_kink_dv_kms.toFixed(3)} km/s</td>
+        <td><strong>${escapeHtml(g.label ?? '')}</strong></td>
+        <td class="mono">${safeFixed(g.radius_au, 1)} AU (${safeFixed(g.radius_arcsec, 2)}")</td>
+        <td class="mono">${safeFixed(g.mass_mjup, 2)}</td>
+        <td class="mono">${safeFixed(g.h_over_r, 4)}</td>
+        <td class="mono">${safeFixed(g.kanagawa_k, 1)}</td>
+        <td class="mono">${safeFixed(g.gap_depth_ratio, 3)}</td>
+        <td class="mono">${safeFixed(g.outer_ring_au, 1)} AU</td>
+        <td class="mono">${safeExp(g.st_1mm_at_ring, 2)}</td>
+        <td class="mono">${safeFixed(g.pinte_kink_dv_kms, 3)} km/s</td>
       </tr>`,
       )
       .join('');
   }
 
   private renderSnowlineTable(d: ProtoDiskResult): void {
+    if (!this.snowTableBodyEl) return;
+    const snowlines = Array.isArray(d.snowlines) ? d.snowlines : [];
+    if (snowlines.length === 0) {
+      this.snowTableBodyEl.innerHTML = '<tr><td colspan="7">No snowline data available.</td></tr>';
+      return;
+    }
     const fmtFormula = (f: string) =>
-      escapeHtml(f).replace(/(\d+)/g, '<sub>$1</sub>');
-    this.snowTableBodyEl.innerHTML = d.snowlines
+      escapeHtml(f ?? '').replace(/(\d+)/g, '<sub>$1</sub>');
+    this.snowTableBodyEl.innerHTML = snowlines
       .map(
         (s) => `
       <tr>
-        <td><strong>${escapeHtml(s.species)} (${fmtFormula(s.formula)})</strong></td>
-        <td class="mono">${s.t_cond_k.toFixed(0)} K</td>
-        <td class="mono">${s.radius_au.toFixed(2)} AU</td>
-        <td class="mono">${s.radius_arcsec.toFixed(3)}"</td>
-        <td class="mono">${s.co_gas_inside.toFixed(2)} → ${s.co_gas_outside.toFixed(2)}</td>
-        <td class="mono">${s.co_solid_outside.toFixed(2)}</td>
-        <td>${escapeHtml(s.role)}</td>
+        <td><strong>${escapeHtml(s.species ?? '')} (${fmtFormula(s.formula)})</strong></td>
+        <td class="mono">${safeFixed(s.t_cond_k, 0)} K</td>
+        <td class="mono">${safeFixed(s.radius_au, 2)} AU</td>
+        <td class="mono">${safeFixed(s.radius_arcsec, 3)}"</td>
+        <td class="mono">${safeFixed(s.co_gas_inside, 2)} → ${safeFixed(s.co_gas_outside, 2)}</td>
+        <td class="mono">${safeFixed(s.co_solid_outside, 2)}</td>
+        <td>${escapeHtml(s.role ?? '')}</td>
       </tr>`,
       )
       .join('');
   }
 
   private renderBenchmarksTable(): void {
-    if (!this.benchmarks) return;
-    this.benchTableBodyEl.innerHTML = this.benchmarks.benchmarks
+    if (!this.benchTableBodyEl) return;
+    const rows = Array.isArray(this.benchmarks?.benchmarks) ? this.benchmarks.benchmarks : [];
+    if (rows.length === 0) {
+      if (this.benchmarks || this.benchmarksUnavailable) {
+        this.benchTableBodyEl.innerHTML = '<tr><td colspan="11">Benchmarks unavailable.</td></tr>';
+      }
+      return;
+    }
+    this.benchTableBodyEl.innerHTML = rows
       .map((b) => {
-        const isCurrent = b.preset_id === this.preset;
-        const clickable = Boolean(b.preset_id);
+        const pid = typeof b.preset_id === 'string' && hasOwnPreset(b.preset_id) ? b.preset_id : null;
+        const isCurrent = pid === this.preset;
+        const clickable = pid !== null;
         return `
         <tr class="${isCurrent ? 'pdisk-row-highlight' : ''} ${clickable ? 'pdisk-bench-click' : ''}" ${
-          b.preset_id ? `data-load-preset="${escapeHtml(b.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isCurrent}"` : ''
+          pid ? `data-load-preset="${escapeHtml(pid)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isCurrent}"` : ''
         }>
-          <td><strong>${escapeHtml(b.disk_name)}</strong></td>
-          <td>${escapeHtml(b.survey)}</td>
-          <td class="mono">${b.m_star_msun.toFixed(2)}</td>
-          <td class="mono">${b.l_star_lsun.toFixed(2)}</td>
-          <td class="mono">${b.distance_pc.toFixed(1)}</td>
-          <td class="mono">${b.inclination_deg.toFixed(1)}°</td>
-          <td class="mono">${b.primary_gap_au.toFixed(1)}</td>
-          <td class="mono">${b.inferred_mp_mjup.toFixed(2)}</td>
-          <td class="mono">${b.r_co_snowline_au.toFixed(0)}</td>
-          <td class="mono">${b.f_1p3mm_mjy.toFixed(0)}</td>
-          <td>${escapeHtml(b.citation)}</td>
+          <td><strong>${escapeHtml(b.disk_name ?? '')}</strong></td>
+          <td>${escapeHtml(b.survey ?? '')}</td>
+          <td class="mono">${safeFixed(b.m_star_msun, 2)}</td>
+          <td class="mono">${safeFixed(b.l_star_lsun, 2)}</td>
+          <td class="mono">${safeFixed(b.distance_pc, 1)}</td>
+          <td class="mono">${safeFixed(b.inclination_deg, 1)}°</td>
+          <td class="mono">${safeFixed(b.primary_gap_au, 1)}</td>
+          <td class="mono">${safeFixed(b.inferred_mp_mjup, 2)}</td>
+          <td class="mono">${safeFixed(b.r_co_snowline_au, 0)}</td>
+          <td class="mono">${safeFixed(b.f_1p3mm_mjy, 0)}</td>
+          <td>${escapeHtml(b.citation ?? '')}</td>
         </tr>`;
       })
       .join('');
-
-    this.benchTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-load-preset]').forEach((row) => {
-      const activate = () => {
-        const pid = row.dataset.loadPreset as ProtoDiskPresetId;
-        if (pid) {
-          this.applyPreset(pid);
-          this.opts.onNotify?.('Loaded ALMA Disk Benchmark', pid.toUpperCase().replace('_', ' '));
-        }
-      };
-      row.addEventListener('click', activate);
-      row.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          activate();
-        }
-      });
-    });
   }
 
   private redrawActiveTab(): void {
@@ -1244,18 +1497,30 @@ export class ProtoDiskModal {
 
   /** Helper to render a 2D astronomical square map with axes, colorbar, beam ellipse, and planet markers. */
   private drawSkyMap(
-    canvas: HTMLCanvasElement,
+    canvas: HTMLCanvasElement | null | undefined,
     d: ProtoDiskResult,
     grid: number[],
     mode: 'continuum' | 'moment1' | 'channel' | 'residual',
     cbarLabel: string,
   ): void {
+    if (!canvas) return;
     const s = setupHiDpiCanvas(canvas);
     if (!s) return;
     const { ctx, w, h } = s;
     const th = getPlotTheme();
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
+
+    if (
+      !Array.isArray(grid) ||
+      !Number.isInteger(d.grid_size) ||
+      d.grid_size < 1 ||
+      d.grid_size > MAX_GRID_SIZE ||
+      !Number.isFinite(d.fov_radius_au) ||
+      d.fov_radius_au <= 0
+    ) {
+      return;
+    }
 
     const padL = 52;
     const padR = 64;
@@ -1271,23 +1536,29 @@ export class ProtoDiskModal {
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
-    const octx = off.getContext('2d')!;
+    const octx = off.getContext('2d');
+    if (!octx) return;
     const img = octx.createImageData(n, n);
 
     let vmax = 1e-6;
     if (mode === 'continuum') {
-      for (const v of grid) if (v > vmax) vmax = v;
+      vmax = finiteMax(grid, 1e-6);
     } else if (mode === 'moment1') {
-      vmax = Math.max(0.5, d.v_los_max_kms);
+      vmax = Number.isFinite(d.v_los_max_kms) ? Math.max(0.5, d.v_los_max_kms) : 1.0;
     } else if (mode === 'residual') {
-      for (const v of grid) if (Math.abs(v) > vmax) vmax = Math.abs(v);
-      vmax = Math.max(0.05, vmax);
+      let bestAbs = 0.05;
+      for (let i = 0; i < grid.length; i++) {
+        const v = grid[i];
+        if (Number.isFinite(v) && Math.abs(v) > bestAbs) bestAbs = Math.abs(v);
+      }
+      vmax = bestAbs;
     } else {
       vmax = 1.0;
     }
 
     for (let i = 0; i < n * n; i++) {
-      const val = grid[i] ?? 0;
+      const raw = grid[i];
+      const val = Number.isFinite(raw) ? raw : 0;
       let rgb: [number, number, number];
       if (mode === 'continuum') {
         // High-dynamic-range DSHARP asinh stretch so both inner core & outer dust rings pop vividly
@@ -1319,10 +1590,12 @@ export class ProtoDiskModal {
     ctx.clip();
 
     const fovAu = d.fov_radius_au;
-    const paRad = (d.pa_deg * Math.PI) / 180;
+    const paDeg = Number.isFinite(d.pa_deg) ? d.pa_deg : 0;
+    const incDeg = Number.isFinite(d.inclination_deg) ? d.inclination_deg : 0;
+    const paRad = (paDeg * Math.PI) / 180;
     const cosPa = Math.cos(paRad);
     const sinPa = Math.sin(paRad);
-    const cosI = Math.max(0.2, Math.cos((d.inclination_deg * Math.PI) / 180));
+    const cosI = Math.max(0.2, Math.cos((incDeg * Math.PI) / 180));
 
     const diskToPixel = (rAu: number, phiRad: number): [number, number] => {
       const u = rAu * Math.cos(phiRad);
@@ -1334,6 +1607,9 @@ export class ProtoDiskModal {
       return [px, py];
     };
 
+    const snowlines = Array.isArray(d.snowlines) ? d.snowlines : [];
+    const gaps = Array.isArray(d.planet_gaps) ? d.planet_gaps : [];
+
     // Optional snowline ellipses on continuum map
     if (mode === 'continuum' && this.showSnowlines) {
       const snowStyles: Record<string, string> = {
@@ -1341,7 +1617,8 @@ export class ProtoDiskModal {
         CO2: 'rgba(167, 139, 250, 0.75)',
         CO: 'rgba(74, 222, 128, 0.80)',
       };
-      for (const sn of d.snowlines) {
+      for (const sn of snowlines) {
+        if (!sn || !Number.isFinite(sn.radius_au)) continue;
         const col = snowStyles[sn.formula];
         if (!col || sn.radius_au > fovAu * 0.96 || sn.radius_au < fovAu * 0.03) continue;
         ctx.strokeStyle = col;
@@ -1368,7 +1645,8 @@ export class ProtoDiskModal {
 
     // Planet markers (especially highlighting the Pinte+18 kink location!)
     if (this.showPlanetMarkers) {
-      d.planet_gaps.forEach((g, idx) => {
+      gaps.forEach((g, idx) => {
+        if (!g || !Number.isFinite(g.radius_au) || !Number.isFinite(g.azimuth_deg)) return;
         const [px, py] = diskToPixel(g.radius_au, (g.azimuth_deg * Math.PI) / 180);
         const col = idx === 0 ? '#fde047' : '#38bdf8';
         ctx.strokeStyle = col;
@@ -1386,8 +1664,8 @@ export class ProtoDiskModal {
         if (idx === 0) {
           const tag =
             mode === 'continuum'
-              ? `M_{p}=${g.mass_mjup.toFixed(1)} M_{Jup}`
-              : `Kink δv=${g.pinte_kink_dv_kms.toFixed(2)} km s^{-1}`;
+              ? `M_{p}=${safeFixed(g.mass_mjup, 1)} M_{Jup}`
+              : `Kink δv=${safeFixed(g.pinte_kink_dv_kms, 2)} km s^{-1}`;
           const flipLeft = px > x0 + boxSize * 0.54;
           const tx = flipLeft ? px - 9 : px + 9;
           const ty = py - 6;
@@ -1408,7 +1686,8 @@ export class ProtoDiskModal {
       });
 
       // Synthesized ALMA Beam ellipse (lower-left)
-      const beamPx = Math.max(4, (d.beam_fwhm_au / (2 * fovAu)) * boxSize);
+      const safeBeamAu = Number.isFinite(d.beam_fwhm_au) && d.beam_fwhm_au > 0 ? d.beam_fwhm_au : 0;
+      const beamPx = Math.max(4, (safeBeamAu / (2 * fovAu)) * boxSize);
       const bx = x0 + 18 + beamPx * 0.5;
       const by = y0 + boxSize - 18 - beamPx * 0.5;
       ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
@@ -1418,7 +1697,7 @@ export class ProtoDiskModal {
       ctx.strokeStyle = '#090b10';
       ctx.lineWidth = 1;
       ctx.stroke();
-      drawMathText(ctx, `Beam ${d.beam_fwhm_arcsec.toFixed(3)}"`, bx + beamPx * 0.65 + 4, by + 3, {
+      drawMathText(ctx, `Beam ${safeFixed(d.beam_fwhm_arcsec, 3)}"`, bx + beamPx * 0.65 + 4, by + 3, {
         color: '#f8fafc',
         size: 9.5,
         weight: '500',
@@ -1453,7 +1732,7 @@ export class ProtoDiskModal {
     ctx.lineWidth = 1;
     ctx.strokeRect(x0, y0, boxSize, boxSize);
 
-    const fovArc = d.fov_radius_arcsec;
+    const fovArc = Number.isFinite(d.fov_radius_arcsec) ? d.fov_radius_arcsec : 0;
     const ticks = [-0.66, 0, 0.66];
     for (const frac of ticks) {
       const tx = x0 + (0.5 + frac * 0.5) * boxSize;
@@ -1556,13 +1835,13 @@ export class ProtoDiskModal {
   }
 
   private drawCoRightMap(d: ProtoDiskResult): void {
-    const titleEl = this.el.querySelector('[data-slot="co-right-title"]');
-    const badgeEl = this.el.querySelector('[data-slot="co-right-badge"]');
+    const titleEl = this.el?.querySelector('[data-slot="co-right-title"]');
+    const badgeEl = this.el?.querySelector('[data-slot="co-right-badge"]');
     if (this.kinRightMode === 'residual') {
       if (titleEl) {
         titleEl.innerHTML = formatMathHtml('Pinte+18 Residual Velocity Kink Map $\\Delta v = v_{\\rm los} - v_{\\rm Kep}$');
       }
-      if (badgeEl) badgeEl.innerHTML = `δ<i>v</i><sub>max</sub> = ${d.max_kink_dv_kms.toFixed(3)} km/s`;
+      if (badgeEl) badgeEl.innerHTML = `δ<i>v</i><sub>max</sub> = ${safeFixed(d.max_kink_dv_kms, 3)} km/s`;
       this.drawSkyMap(
         this.coRightCanvas,
         d,
@@ -1575,7 +1854,10 @@ export class ProtoDiskModal {
         titleEl.innerHTML = formatMathHtml('$^{12}\\mathrm{CO}$ Iso-Velocity Channel & Pinte+18 Velocity Kink');
       }
       if (badgeEl) {
-        badgeEl.innerHTML = `<i>v</i><sub>ch</sub> = ${d.channel_vel_kms >= 0 ? '+' : ''}${d.channel_vel_kms.toFixed(2)} km/s`;
+        const vchText = Number.isFinite(d.channel_vel_kms)
+          ? `${d.channel_vel_kms >= 0 ? '+' : ''}${d.channel_vel_kms.toFixed(2)}`
+          : '\u2014';
+        badgeEl.innerHTML = `<i>v</i><sub>ch</sub> = ${vchText} km/s`;
       }
       this.drawSkyMap(this.coRightCanvas, d, d.co_channel_map, 'channel', 'Normalized I_{CO}');
     }
@@ -1583,6 +1865,7 @@ export class ProtoDiskModal {
 
   /** Tab 1 Right: Radial Surface Density Sigma_g, Trapped Dust Sigma_d*100, and ALMA Intensity. */
   private drawRadialSigmaPlot(d: ProtoDiskResult): void {
+    if (!this.radialSigmaCanvas) return;
     const s = setupHiDpiCanvas(this.radialSigmaCanvas);
     if (!s) return;
     const { ctx, w, h } = s;
@@ -1636,14 +1919,17 @@ export class ProtoDiskModal {
     }
 
     // Shaded planet gap bands
-    for (const g of d.planet_gaps) {
+    const gaps = Array.isArray(d.planet_gaps) ? d.planet_gaps : [];
+    for (const g of gaps) {
+      if (!g || !Number.isFinite(g.radius_au) || !Number.isFinite(g.gap_width_au)) continue;
       const gx1 = toX(Math.max(0.5, g.radius_au - 0.5 * g.gap_width_au));
       const gx2 = toX(Math.min(300, g.radius_au + 0.5 * g.gap_width_au));
       ctx.fillStyle = th.isLight ? 'rgba(190, 18, 60, 0.08)' : 'rgba(251, 113, 133, 0.11)';
       ctx.fillRect(gx1, padT, Math.max(2, gx2 - gx1), ph);
     }
 
-    const pts = d.radial_profile.filter((p) => p.r_au >= 0.5);
+    const profile = Array.isArray(d.radial_profile) ? d.radial_profile : [];
+    const pts = profile.filter((p) => p && Number.isFinite(p.r_au) && p.r_au >= 0.5);
     const drawCurve = (
       fn: (p: DiskRadialPoint) => number,
       color: string,
@@ -1656,7 +1942,12 @@ export class ProtoDiskModal {
       ctx.beginPath();
       let started = false;
       for (const p of pts) {
-        const yv = Math.log10(Math.max(1e-6, fn(p)));
+        const raw = fn(p);
+        if (!Number.isFinite(raw)) {
+          started = false;
+          continue;
+        }
+        const yv = Math.log10(Math.max(1e-6, raw));
         const px = toX(p.r_au);
         const py = Math.max(padT, Math.min(padT + ph, toY(yv)));
         if (!started) {
@@ -1676,15 +1967,29 @@ export class ProtoDiskModal {
     drawCurve((p) => p.sigma_dust_cgs * 100, th.accent, 2.2);
 
     // Secondary axis: ALMA Intensity I_nu(r) normalized to panel height
-    const maxI = Math.max(1e-3, ...pts.map((p) => p.intensity_mjy_beam));
+    let maxI = 1e-3;
+    for (const p of pts) {
+      if (Number.isFinite(p.intensity_mjy_beam) && p.intensity_mjy_beam > maxI) {
+        maxI = p.intensity_mjy_beam;
+      }
+    }
     ctx.strokeStyle = th.rose;
     ctx.lineWidth = 1.7;
     ctx.beginPath();
-    pts.forEach((p, idx) => {
+    let iStarted = false;
+    pts.forEach((p) => {
+      if (!Number.isFinite(p.intensity_mjy_beam)) {
+        iStarted = false;
+        return;
+      }
       const px = toX(p.r_au);
       const py = padT + ph - (p.intensity_mjy_beam / maxI) * (ph * 0.78);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!iStarted) {
+        ctx.moveTo(px, py);
+        iStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
@@ -1754,6 +2059,7 @@ export class ProtoDiskModal {
 
   /** Tab 2 Bottom: 1D Azimuthal Velocity Cut showing Pinte+18 localized velocity kink. */
   private drawKinkAzimuthCut(d: ProtoDiskResult): void {
+    if (!this.kinkCutCanvas) return;
     const s = setupHiDpiCanvas(this.kinkCutCanvas);
     if (!s) return;
     const { ctx, w, h } = s;
@@ -1761,7 +2067,14 @@ export class ProtoDiskModal {
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
 
-    const pts = d.kink_azimuth_profile;
+    const rawPts = Array.isArray(d.kink_azimuth_profile) ? d.kink_azimuth_profile : [];
+    const pts = rawPts.filter(
+      (p) =>
+        p &&
+        Number.isFinite(p.azimuth_deg) &&
+        Number.isFinite(p.v_kep_los_kms) &&
+        Number.isFinite(p.v_total_los_kms),
+    );
     if (pts.length < 2) return;
 
     const padL = 58;
@@ -1771,10 +2084,11 @@ export class ProtoDiskModal {
     const pw = w - padL - padR;
     const ph = h - padT - padB;
 
-    const vMax = Math.max(
-      0.5,
-      ...pts.map((p) => Math.max(Math.abs(p.v_kep_los_kms), Math.abs(p.v_total_los_kms))),
-    ) * 1.15;
+    let bestV = 0.5;
+    for (const p of pts) {
+      bestV = Math.max(bestV, Math.abs(p.v_kep_los_kms), Math.abs(p.v_total_los_kms));
+    }
+    const vMax = bestV * 1.15;
 
     const toX = (az: number) => padL + ((az + 180) / 360) * pw;
     const toY = (v: number) => padT + (0.5 - v / (2 * vMax)) * ph;
@@ -1851,8 +2165,8 @@ export class ProtoDiskModal {
     ctx.stroke();
 
     // Planet azimuth vertical indicator
-    const g0 = d.planet_gaps[0];
-    if (g0) {
+    const g0 = Array.isArray(d.planet_gaps) ? d.planet_gaps[0] : undefined;
+    if (g0 && Number.isFinite(g0.azimuth_deg)) {
       const px = toX(g0.azimuth_deg);
       ctx.strokeStyle = th.accent;
       ctx.lineWidth = 1.4;
@@ -1864,7 +2178,7 @@ export class ProtoDiskModal {
       ctx.setLineDash([]);
       drawMathText(
         ctx,
-        `Planet φ_{p}=${g0.azimuth_deg.toFixed(0)}° (δv=${g0.pinte_kink_dv_kms.toFixed(3)} km s^{-1})`,
+        `Planet φ_{p}=${safeFixed(g0.azimuth_deg, 0)}° (δv=${safeFixed(g0.pinte_kink_dv_kms, 3)} km s^{-1})`,
         Math.min(padL + pw - 190, Math.max(padL + 6, px + 6)),
         padT + 14,
         { color: th.accent, size: 10, weight: '600', family: UI_SANS },
@@ -1896,6 +2210,7 @@ export class ProtoDiskModal {
 
   /** Tab 3 Left: Midplane Temperature T_mid(r) + 4 Snowlines + Oberg+11 Gas/Ice C/O Ratio. */
   private drawSnowlinesAndCoPlot(d: ProtoDiskResult): void {
+    if (!this.snowCanvas) return;
     const s = setupHiDpiCanvas(this.snowCanvas);
     if (!s) return;
     const { ctx, w, h } = s;
@@ -1954,8 +2269,10 @@ export class ProtoDiskModal {
 
     // Vertical snowline markers
     const snowCols = [th.cyan, th.violet, th.emerald, th.orange];
-    d.snowlines.forEach((sn, idx) => {
-      if (sn.radius_au < 0.1 || sn.radius_au > 300) return;
+    const snowlines = Array.isArray(d.snowlines) ? d.snowlines : [];
+    const profile = Array.isArray(d.radial_profile) ? d.radial_profile : [];
+    snowlines.forEach((sn, idx) => {
+      if (!sn || !Number.isFinite(sn.radius_au) || sn.radius_au < 0.1 || sn.radius_au > 300) return;
       const sx = toX(sn.radius_au);
       const col = snowCols[idx % snowCols.length];
       ctx.strokeStyle = col;
@@ -1970,7 +2287,7 @@ export class ProtoDiskModal {
       const flipLeft = sx > padL + pw - 74;
       drawMathText(
         ctx,
-        `${sn.formula.replace('2', '_{2}')} ${sn.radius_au.toFixed(1)} AU`,
+        `${(sn.formula ?? '').replace('2', '_{2}')} ${safeFixed(sn.radius_au, 1)} AU`,
         flipLeft ? sx - 4 : sx + 3,
         yLabel,
         {
@@ -1987,11 +2304,20 @@ export class ProtoDiskModal {
     ctx.strokeStyle = th.rose;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    d.radial_profile.forEach((p, idx) => {
+    let tStarted = false;
+    profile.forEach((p) => {
+      if (!p || !Number.isFinite(p.r_au) || !Number.isFinite(p.t_mid_k)) {
+        tStarted = false;
+        return;
+      }
       const px = toX(p.r_au);
       const py = Math.max(padT, Math.min(padT + ph, toYt(p.t_mid_k)));
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!tStarted) {
+        ctx.moveTo(px, py);
+        tStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
@@ -1999,11 +2325,20 @@ export class ProtoDiskModal {
     ctx.strokeStyle = th.accent;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    d.radial_profile.forEach((p, idx) => {
+    let gasStarted = false;
+    profile.forEach((p) => {
+      if (!p || !Number.isFinite(p.r_au) || !Number.isFinite(p.co_gas)) {
+        gasStarted = false;
+        return;
+      }
       const px = toX(p.r_au);
       const py = Math.max(padT, Math.min(padT + ph, toYco(p.co_gas)));
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!gasStarted) {
+        ctx.moveTo(px, py);
+        gasStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
@@ -2011,11 +2346,20 @@ export class ProtoDiskModal {
     ctx.lineWidth = 1.9;
     ctx.setLineDash([5, 3]);
     ctx.beginPath();
-    d.radial_profile.forEach((p, idx) => {
+    let solidStarted = false;
+    profile.forEach((p) => {
+      if (!p || !Number.isFinite(p.r_au) || !Number.isFinite(p.co_solid)) {
+        solidStarted = false;
+        return;
+      }
       const px = toX(p.r_au);
       const py = Math.max(padT, Math.min(padT + ph, toYco(p.co_solid)));
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!solidStarted) {
+        ctx.moveTo(px, py);
+        solidStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
     ctx.setLineDash([]);
@@ -2080,6 +2424,7 @@ export class ProtoDiskModal {
 
   /** Tab 3 Right: Toomre Stability Q(r) & Flared Scale-Height Aspect Ratio H(r)/r. */
   private drawToomreAndFlaringPlot(d: ProtoDiskResult): void {
+    if (!this.toomreCanvas) return;
     const s = setupHiDpiCanvas(this.toomreCanvas);
     if (!s) return;
     const { ctx, w, h } = s;
@@ -2156,14 +2501,24 @@ export class ProtoDiskModal {
     }
 
     // Toomre Q(r) curve
+    const profile = Array.isArray(d.radial_profile) ? d.radial_profile : [];
     ctx.strokeStyle = th.emerald;
     ctx.lineWidth = 2.3;
     ctx.beginPath();
-    d.radial_profile.forEach((p, idx) => {
+    let qStarted = false;
+    profile.forEach((p) => {
+      if (!p || !Number.isFinite(p.r_au) || !Number.isFinite(p.toomre_q)) {
+        qStarted = false;
+        return;
+      }
       const px = toX(p.r_au);
       const py = Math.max(padT, Math.min(padT + ph, toYq(p.toomre_q)));
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!qStarted) {
+        ctx.moveTo(px, py);
+        qStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
@@ -2171,11 +2526,20 @@ export class ProtoDiskModal {
     ctx.strokeStyle = th.accent;
     ctx.lineWidth = 2.0;
     ctx.beginPath();
-    d.radial_profile.forEach((p, idx) => {
+    let hrStarted = false;
+    profile.forEach((p) => {
+      if (!p || !Number.isFinite(p.r_au) || !Number.isFinite(p.h_over_r)) {
+        hrStarted = false;
+        return;
+      }
       const px = toX(p.r_au);
       const py = Math.max(padT, Math.min(padT + ph, toYhr(p.h_over_r)));
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!hrStarted) {
+        ctx.moveTo(px, py);
+        hrStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
@@ -2236,6 +2600,7 @@ export class ProtoDiskModal {
 
   /** Tab 4 Left: Multi-Grain Epstein Stokes Number St(a, r) across 0.1 mm, 1 mm, 1 cm. */
   private drawStokesPlot(d: ProtoDiskResult): void {
+    if (!this.stokesCanvas) return;
     const s = setupHiDpiCanvas(this.stokesCanvas);
     if (!s) return;
     const { ctx, w, h } = s;
@@ -2306,16 +2671,27 @@ export class ProtoDiskModal {
       family: UI_SANS,
     });
 
-    const pts = d.radial_profile.filter((p) => p.r_au >= 0.5);
+    const profile = Array.isArray(d.radial_profile) ? d.radial_profile : [];
+    const pts = profile.filter((p) => p && Number.isFinite(p.r_au) && p.r_au >= 0.5);
     const drawSt = (fn: (p: DiskRadialPoint) => number, col: string) => {
       ctx.strokeStyle = col;
       ctx.lineWidth = 2.2;
       ctx.beginPath();
-      pts.forEach((p, idx) => {
+      let started = false;
+      pts.forEach((p) => {
+        const val = fn(p);
+        if (!Number.isFinite(val)) {
+          started = false;
+          return;
+        }
         const px = toX(p.r_au);
-        const py = Math.max(padT, Math.min(padT + ph, toY(fn(p))));
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        const py = Math.max(padT, Math.min(padT + ph, toY(val)));
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       });
       ctx.stroke();
     };
@@ -2362,6 +2738,7 @@ export class ProtoDiskModal {
 
   /** Tab 4 Right: Weidenschilling Radial Drift Velocity v_r(a, r) highlighting pressure-bump traps. */
   private drawRadialDriftPlot(d: ProtoDiskResult): void {
+    if (!this.driftCanvas) return;
     const s = setupHiDpiCanvas(this.driftCanvas);
     if (!s) return;
     const { ctx, w, h } = s;
@@ -2376,13 +2753,15 @@ export class ProtoDiskModal {
     const pw = w - padL - padR;
     const ph = h - padT - padB;
 
-    const pts = d.radial_profile.filter((p) => p.r_au >= 2.0 && p.r_au <= 290.0);
+    const profile = Array.isArray(d.radial_profile) ? d.radial_profile : [];
+    const pts = profile.filter((p) => p && Number.isFinite(p.r_au) && p.r_au >= 2.0 && p.r_au <= 290.0);
     const xMin = Math.log10(2.0);
     const xMax = Math.log10(290.0);
 
     let vAbsMax = 10.0;
     for (const p of pts) {
-      vAbsMax = Math.max(vAbsMax, Math.abs(p.vr_1mm_ms), Math.abs(p.vr_0p1mm_ms));
+      if (Number.isFinite(p.vr_1mm_ms)) vAbsMax = Math.max(vAbsMax, Math.abs(p.vr_1mm_ms));
+      if (Number.isFinite(p.vr_0p1mm_ms)) vAbsMax = Math.max(vAbsMax, Math.abs(p.vr_0p1mm_ms));
     }
     vAbsMax = Math.min(120, vAbsMax * 1.2);
 
@@ -2448,11 +2827,21 @@ export class ProtoDiskModal {
       ctx.strokeStyle = col;
       ctx.lineWidth = 2.0;
       ctx.beginPath();
-      pts.forEach((p, idx) => {
+      let started = false;
+      pts.forEach((p) => {
+        const v = fn(p);
+        if (!Number.isFinite(v)) {
+          started = false;
+          return;
+        }
         const px = toX(p.r_au);
-        const py = toY(fn(p));
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        const py = toY(v);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       });
       ctx.stroke();
     };
@@ -2462,8 +2851,9 @@ export class ProtoDiskModal {
     drawVr((p) => p.vr_1cm_ms, th.rose);
 
     // Mark outer trap ring positions
-    for (const g of d.planet_gaps) {
-      if (g.outer_ring_au < 2 || g.outer_ring_au > 290) continue;
+    const gaps = Array.isArray(d.planet_gaps) ? d.planet_gaps : [];
+    for (const g of gaps) {
+      if (!g || !Number.isFinite(g.outer_ring_au) || g.outer_ring_au < 2 || g.outer_ring_au > 290) continue;
       const rx = toX(g.outer_ring_au);
       ctx.fillStyle = th.emerald;
       ctx.beginPath();
