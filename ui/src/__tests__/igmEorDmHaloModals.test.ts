@@ -1010,19 +1010,30 @@ describe('DmHaloLabModal hardening (offline)', () => {
       );
       window.HTMLCanvasElement.prototype.getContext = (() => noopCtx) as unknown as typeof origGetContext;
 
-      class StubFileReader {
-        result: string | null = '1.0 30 3 10 12 0\n';
-        onload: (() => void) | null = null;
-        onerror: (() => void) | null = null;
-        aborted = false;
-        readAsText(): void {
-          latestReader = this;
-        }
-        abort(): void {
-          this.aborted = true;
-        }
+      interface StubReader {
+        result: string | null;
+        onload: (() => void) | null;
+        onerror: (() => void) | null;
+        aborted: boolean;
+        readAsText: () => void;
+        abort: () => void;
       }
-      let latestReader: StubFileReader | null = null;
+      let latestReader: StubReader | null = null;
+      function StubFileReader(): StubReader {
+        const reader: StubReader = {
+          result: '1.0 30 3 10 12 0\n',
+          onload: null,
+          onerror: null,
+          aborted: false,
+          readAsText(): void {
+            latestReader = reader;
+          },
+          abort(): void {
+            reader.aborted = true;
+          },
+        };
+        return reader;
+      }
       (window as unknown as { FileReader: unknown }).FileReader = StubFileReader;
       (globalThis as unknown as { FileReader: unknown }).FileReader = StubFileReader;
 
@@ -1085,7 +1096,7 @@ describe('DmHaloLabModal hardening (offline)', () => {
           value: [{ name: 'sparc.dat', size: 128 }],
         });
         fileInput.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
-        const activeReader = latestReader as StubFileReader | null;
+        const activeReader = latestReader as StubReader | null;
         assert.ok(activeReader);
         const countBeforeClose = fetchCount;
         modal.close({ silent: true });
