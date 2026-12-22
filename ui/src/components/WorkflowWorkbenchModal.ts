@@ -15,8 +15,10 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
+import { safeFixed } from '../utils/safeFormat';
 export interface WorkflowWorkbenchModalOptions {
   getContext: () => WorkflowContextSnapshot;
   onLaunchWorkflowStep: (workflow: ScienceWorkflowDef, stepIndex: number) => void;
@@ -45,11 +47,32 @@ const CHECK_ICON_SVG = `
 </svg>
 `;
 
+const VALID_WORKFLOW_CATEGORIES = new Set<WorkflowCategoryId>(
+  WORKFLOW_CATEGORIES.map((c) => c.id),
+);
+
+function clampStepIndex(raw: unknown, length: number): number {
+  if (!Number.isFinite(length) || length <= 0) return 0;
+  const maxIdx = Math.max(0, Math.trunc(length) - 1);
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0;
+  return Math.min(maxIdx, Math.max(0, Math.trunc(raw)));
+}
+
+function safeErrorText(err: unknown, fallback = 'Action failed'): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+}
+
 export class WorkflowWorkbenchModal {
   private _rovingTablistCleanups: Array<() => void> = [];
+  private listenerCleanups: Array<() => void> = [];
+  private flashTimers = new Map<HTMLElement, number>();
+  private destroyed = false;
   private _bindRovingTablists(): void {
     this._unbindRovingTablists();
-    if (typeof this.el?.querySelectorAll !== 'function') return;
+    if (this.destroyed || typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
     ).map((tl) => bindRovingTablist(tl));
@@ -64,11 +87,11 @@ export class WorkflowWorkbenchModal {
   readonly el: HTMLElement;
   private openState = false;
   private activeCategory: WorkflowCategoryId = 'all';
-  private contextBarEl!: HTMLElement;
-  private filterBarEl!: HTMLElement;
-  private gridEl!: HTMLElement;
-  private activeResumeWrapEl!: HTMLElement;
-  private footerMetaEl!: HTMLElement;
+  private contextBarEl: HTMLElement | null = null;
+  private filterBarEl: HTMLElement | null = null;
+  private gridEl: HTMLElement | null = null;
+  private activeResumeWrapEl: HTMLElement | null = null;
+  private footerMetaEl: HTMLElement | null = null;
   private unsubWorkflow: (() => void) | null = null;
 
   constructor(private options: WorkflowWorkbenchModalOptions) {
@@ -79,10 +102,63 @@ export class WorkflowWorkbenchModal {
     this.renderShell();
 
     this.unsubWorkflow = workflowEngine.subscribe(() => {
-      if (this.openState) {
+      if (!this.destroyed && this.openState) {
         this.renderDynamic();
       }
     });
+  }
+
+  private listen(
+    target: EventTarget | null,
+    type: string,
+    handler: EventListenerOrEventListenerObject,
+  ): void {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, handler);
+    this.listenerCleanups.push(() => {
+      if (typeof target.removeEventListener === 'function') {
+        target.removeEventListener(type, handler);
+      }
+    });
+  }
+
+  private clearFlashTimers(): void {
+    const clear =
+      typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+        ? window.clearTimeout.bind(window)
+        : clearTimeout;
+    for (const timerId of this.flashTimers.values()) {
+      clear(timerId);
+    }
+    this.flashTimers.clear();
+  }
+
+  private async runCopyAction(
+    btn: HTMLButtonElement,
+    text: string,
+    okLabel: string,
+    fallbackLabel: string,
+    okMsg: string,
+    fallbackMsg: string,
+    sub: string,
+  ): Promise<void> {
+    if (this.destroyed || !this.openState) return;
+    try {
+      const ok = await this.options.onCopyText(text);
+      if (this.destroyed || !this.openState) return;
+      uisfx.play(ok ? 'select' : 'click');
+      if (btn.isConnected) {
+        this.flashButtonLabel(btn, ok ? okLabel : fallbackLabel);
+      }
+      this.options.onNotify?.(ok ? okMsg : fallbackMsg, sub);
+    } catch (err) {
+      if (this.destroyed || !this.openState) return;
+      uisfx.play('click');
+      if (btn.isConnected) {
+        this.flashButtonLabel(btn, 'Copy Failed');
+      }
+      this.options.onNotify?.('Copy failed', safeErrorText(err, 'Clipboard unavailable'));
+    }
   }
 
   private renderShell(): void {
@@ -119,7 +195,7 @@ export class WorkflowWorkbenchModal {
         </div>
 
         <div class="wf-body">
-          <div class="wf-grid" data-slot="grid">${renderSkeletonCardStack({
+          <div class="wf-grid" id="wf-panel-grid" data-slot="grid" role="tabpanel" aria-labelledby="wf-tab-all">${renderSkeletonCardStack({
             label: 'Loading guided science workflows',
             cards: [
               { titleWidth: 48, lineWidths: [84, 62] },
@@ -139,27 +215,30 @@ export class WorkflowWorkbenchModal {
       </div>
     `;
 
-    this.contextBarEl = this.el.querySelector('[data-slot="context-bar"]')!;
-    this.filterBarEl = this.el.querySelector('[data-slot="filter-bar"]')!;
-    this.gridEl = this.el.querySelector('[data-slot="grid"]')!;
-    this.activeResumeWrapEl = this.el.querySelector('[data-slot="active-resume"]')!;
-    this.footerMetaEl = this.el.querySelector('[data-slot="footer-meta"]')!;
+    this.contextBarEl = this.el.querySelector('[data-slot="context-bar"]');
+    this.filterBarEl = this.el.querySelector('[data-slot="filter-bar"]');
+    this.gridEl = this.el.querySelector('[data-slot="grid"]');
+    this.activeResumeWrapEl = this.el.querySelector('[data-slot="active-resume"]');
+    this.footerMetaEl = this.el.querySelector('[data-slot="footer-meta"]');
 
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this.listenerCleanups.push(
+      bindBackdropClickGuard(this.el, () => {
+        if (!this.destroyed) this.close();
+      }),
+    );
+
+    this.listen(this.el.querySelector('[data-action="close"]'), 'click', () => {
+      if (!this.destroyed) this.close();
     });
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-      this.close();
-    });
-
-    this.filterBarEl.addEventListener('click', (e) => {
+    this.listen(this.filterBarEl, 'click', (e) => {
+      if (this.destroyed) return;
       const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-wf-cat]');
       if (!btn) return;
-      const cat = btn.dataset.wfCat as WorkflowCategoryId;
-      if (cat && cat !== this.activeCategory) {
+      const rawCat = btn.dataset.wfCat ?? '';
+      if (!VALID_WORKFLOW_CATEGORIES.has(rawCat as WorkflowCategoryId)) return;
+      const cat = rawCat as WorkflowCategoryId;
+      if (cat !== this.activeCategory) {
         uisfx.play('click');
         this.activeCategory = cat;
         this.renderFilters();
@@ -167,31 +246,37 @@ export class WorkflowWorkbenchModal {
       }
     });
 
-    this.activeResumeWrapEl.addEventListener('click', (e) => {
+    this.listen(this.activeResumeWrapEl, 'click', (e) => {
+      if (this.destroyed) return;
       const resumeBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-action="resume-active"]');
       if (resumeBtn) {
         const activeWf = workflowEngine.getActiveWorkflow();
-        if (!activeWf) return;
-        const stepIdx = workflowEngine.getState().currentStepIndex;
+        if (!activeWf || activeWf.steps.length === 0) return;
+        const stepIdx = clampStepIndex(
+          workflowEngine.getState().currentStepIndex,
+          activeWf.steps.length,
+        );
         uisfx.play('select');
         this.close({ silent: true });
         this.options.onLaunchWorkflowStep(activeWf, stepIdx);
       }
     });
 
-    this.gridEl.addEventListener('click', (e) => {
+    this.listen(this.gridEl, 'click', (e) => {
+      if (this.destroyed) return;
       const target = e.target as HTMLElement | null;
       if (!target) return;
 
       const stepNode = target.closest<HTMLButtonElement>('[data-wf-step-launch]');
       if (stepNode) {
         const wfId = stepNode.dataset.wfId ?? '';
-        const stepIdx = Number.parseInt(stepNode.dataset.wfStepLaunch ?? '0', 10);
+        const parsedIdx = Number.parseInt(stepNode.dataset.wfStepLaunch ?? '0', 10);
         const wf = getWorkflowById(wfId);
-        if (!wf) return;
+        if (!wf || wf.steps.length === 0) return;
+        const stepIdx = clampStepIndex(parsedIdx, wf.steps.length);
         uisfx.play('select');
         this.close({ silent: true });
-        this.options.onLaunchWorkflowStep(wf, Number.isFinite(stepIdx) ? stepIdx : 0);
+        this.options.onLaunchWorkflowStep(wf, stepIdx);
         return;
       }
 
@@ -203,36 +288,49 @@ export class WorkflowWorkbenchModal {
       if (!wf) return;
 
       if (action === 'launch') {
+        if (wf.steps.length === 0) return;
         uisfx.play('select');
         const st = workflowEngine.getState();
         const isCurrentActive = st.activeWorkflowId === wf.id;
-        const startIdx = isCurrentActive
+        const rawStart = isCurrentActive
           ? st.currentStepIndex
           : workflowEngine.getNextIncompleteStepIndex(wf.id);
+        const startIdx = clampStepIndex(rawStart, wf.steps.length);
         this.close({ silent: true });
         this.options.onLaunchWorkflowStep(wf, startIdx);
       } else if (action === 'copy-link') {
         const st = workflowEngine.getState();
-        const stepIdx = st.activeWorkflowId === wf.id ? st.currentStepIndex : 0;
+        const stepIdx =
+          st.activeWorkflowId === wf.id
+            ? clampStepIndex(st.currentStepIndex, wf.steps.length)
+            : 0;
         const url = buildWorkflowShareUrl(wf.id, stepIdx);
-        void this.options.onCopyText(url).then((ok) => {
-          uisfx.play(ok ? 'select' : 'click');
-          this.flashButtonLabel(actionBtn, ok ? 'Copied ✓' : 'Link Ready');
-          this.options.onNotify?.(
-            ok ? 'Copied shareable workflow link' : 'Workflow link ready',
-            `?workflow=${wf.id}&step=${stepIdx + 1}`,
-          );
-        });
+        void this.runCopyAction(
+          actionBtn,
+          url,
+          'Copied ✓',
+          'Link Ready',
+          'Copied shareable workflow link',
+          'Workflow link ready',
+          `?workflow=${wf.id}&step=${stepIdx + 1}`,
+        );
       } else if (action === 'copy-python') {
-        const script = exportWorkflowPython(wf.id, this.options.getContext());
-        void this.options.onCopyText(script).then((ok) => {
-          uisfx.play(ok ? 'select' : 'click');
-          this.flashButtonLabel(actionBtn, ok ? 'Copied .py ✓' : 'Script Ready');
-          this.options.onNotify?.(
-            ok ? 'Copied Python pipeline script' : 'Python pipeline ready',
-            `${wf.title} (${wf.steps.length} steps, cgs_client)`,
-          );
-        });
+        let script: string;
+        try {
+          script = exportWorkflowPython(wf.id, this.options.getContext());
+        } catch (err) {
+          this.options.onNotify?.('Script export failed', safeErrorText(err, 'Unable to build script'));
+          return;
+        }
+        void this.runCopyAction(
+          actionBtn,
+          script,
+          'Copied .py ✓',
+          'Script Ready',
+          'Copied Python pipeline script',
+          'Python pipeline ready',
+          `${wf.title} (${wf.steps.length} steps, cgs_client)`,
+        );
       } else if (action === 'reset') {
         uisfx.play('click');
         workflowEngine.resetWorkflowProgress(wf.id);
@@ -242,53 +340,76 @@ export class WorkflowWorkbenchModal {
   }
 
   private flashButtonLabel(btn: HTMLButtonElement, tempText: string): void {
+    if (this.destroyed || !this.openState) return;
     const labelEl = btn.querySelector<HTMLElement>('[data-btn-label]');
     if (!labelEl) return;
+    const clear =
+      typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+        ? window.clearTimeout.bind(window)
+        : clearTimeout;
+    const prevTimer = this.flashTimers.get(btn);
+    if (prevTimer !== undefined) {
+      clear(prevTimer);
+      this.flashTimers.delete(btn);
+    }
     const orig = labelEl.dataset.origLabel ?? labelEl.textContent ?? '';
     labelEl.dataset.origLabel = orig;
     labelEl.textContent = tempText;
     btn.classList.add('is-copied');
-    window.setTimeout(() => {
-      if (labelEl.isConnected) {
+    const schedule =
+      typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout.bind(window)
+        : setTimeout;
+    const timerId = schedule(() => {
+      this.flashTimers.delete(btn);
+      if (!this.destroyed && this.openState && labelEl.isConnected) {
         labelEl.textContent = orig;
         btn.classList.remove('is-copied');
       }
-    }, 1700);
+    }, 1700) as unknown as number;
+    this.flashTimers.set(btn, timerId);
   }
 
   private renderContextBar(): void {
-    const ctx = this.options.getContext();
+    if (!this.contextBarEl) return;
+    const ctx = this.options.getContext?.() ?? null;
+    const objectName = ctx?.objectName ? String(ctx.objectName) : '—';
+    const scale = ctx?.scale ? String(ctx.scale) : '—';
+    const redshift = safeFixed(ctx?.redshift, 2);
+    const bKpc = safeFixed(ctx?.bKpc, 1);
+    const activeField = ctx?.activeField ? String(ctx.activeField) : '—';
     this.contextBarEl.innerHTML = `
       <span class="wf-ctx-kicker">Shared Context</span>
       <span class="wf-ctx-sep" aria-hidden="true"></span>
       <span class="wf-ctx-item">
         <span class="wf-ctx-lbl">Target</span>
-        <strong class="wf-ctx-val">${escapeHtml(ctx.objectName)}</strong>
+        <strong class="wf-ctx-val">${escapeHtml(objectName)}</strong>
       </span>
       <span class="wf-ctx-sep" aria-hidden="true"></span>
       <span class="wf-ctx-item">
         <span class="wf-ctx-lbl">Scale</span>
-        <strong class="wf-ctx-val mono">${escapeHtml(ctx.scale)}</strong>
+        <strong class="wf-ctx-val mono">${escapeHtml(scale)}</strong>
       </span>
       <span class="wf-ctx-sep" aria-hidden="true"></span>
       <span class="wf-ctx-item">
         <span class="wf-ctx-lbl">Redshift</span>
-        <strong class="wf-ctx-val mono">z = ${ctx.redshift.toFixed(2)}</strong>
+        <strong class="wf-ctx-val mono">z = ${escapeHtml(redshift)}</strong>
       </span>
       <span class="wf-ctx-sep" aria-hidden="true"></span>
       <span class="wf-ctx-item">
         <span class="wf-ctx-lbl">Impact</span>
-        <strong class="wf-ctx-val mono">b = ${ctx.bKpc.toFixed(1)} kpc</strong>
+        <strong class="wf-ctx-val mono">b = ${escapeHtml(bKpc)} kpc</strong>
       </span>
       <span class="wf-ctx-sep" aria-hidden="true"></span>
       <span class="wf-ctx-item">
         <span class="wf-ctx-lbl">Field</span>
-        <strong class="wf-ctx-val mono">${escapeHtml(ctx.activeField)}</strong>
+        <strong class="wf-ctx-val mono">${escapeHtml(activeField)}</strong>
       </span>
     `;
   }
 
   private renderFilters(): void {
+    if (!this.filterBarEl) return;
     const counts: Record<WorkflowCategoryId, number> = {
       all: SCIENCE_WORKFLOWS.length,
       'cgm-galaxies': SCIENCE_WORKFLOWS.filter((w) => w.category === 'cgm-galaxies').length,
@@ -313,6 +434,7 @@ export class WorkflowWorkbenchModal {
           countEl.textContent = String(counts[catId]);
         }
       }
+      this.gridEl?.setAttribute('aria-labelledby', `wf-tab-${this.activeCategory}`);
       return;
     }
 
@@ -321,10 +443,12 @@ export class WorkflowWorkbenchModal {
       return `
         <button
           type="button"
+          id="wf-tab-${escapeHtml(cat.id)}"
           class="wf-filter-pill${active ? ' active' : ''}"
           role="tab"
           tabindex="${active ? '0' : '-1'}"
           aria-selected="${active ? 'true' : 'false'}"
+          aria-controls="wf-panel-grid"
           data-wf-cat="${cat.id}"
           data-cursor="pointer"
         >
@@ -333,16 +457,19 @@ export class WorkflowWorkbenchModal {
         </button>
       `;
     }).join('');
+    this.gridEl?.setAttribute('aria-labelledby', `wf-tab-${this.activeCategory}`);
   }
 
   private renderActiveResume(): void {
+    if (!this.activeResumeWrapEl) return;
     const activeWf = workflowEngine.getActiveWorkflow();
-    if (!activeWf) {
+    if (!activeWf || activeWf.steps.length === 0) {
       this.activeResumeWrapEl.innerHTML = '';
       return;
     }
     const st = workflowEngine.getState();
-    const stepNum = Math.min(activeWf.steps.length, st.currentStepIndex + 1);
+    const safeIdx = clampStepIndex(st.currentStepIndex, activeWf.steps.length);
+    const stepNum = safeIdx + 1;
     this.activeResumeWrapEl.innerHTML = `
       <button type="button" class="wf-resume-pill" data-action="resume-active" data-cursor="pointer">
         <span class="wf-resume-dot" aria-hidden="true"></span>
@@ -354,6 +481,8 @@ export class WorkflowWorkbenchModal {
   }
 
   private renderGrid(): void {
+    if (!this.gridEl) return;
+    this.clearFlashTimers();
     const st = workflowEngine.getState();
     const visible =
       this.activeCategory === 'all'
@@ -362,12 +491,12 @@ export class WorkflowWorkbenchModal {
 
     this.gridEl.innerHTML = visible
       .map((wf) => {
-        const doneCount = workflowEngine.getCompletedCount(wf.id);
+        const doneCount = Math.max(0, workflowEngine.getCompletedCount(wf.id));
         const total = wf.steps.length;
-        const isComplete = doneCount >= total;
+        const isComplete = total > 0 && doneCount >= total;
         const isActive = st.activeWorkflowId === wf.id;
         const hasProgress = doneCount > 0 && !isComplete;
-        const activeStepIdx = isActive ? st.currentStepIndex : -1;
+        const activeStepIdx = isActive && total > 0 ? clampStepIndex(st.currentStepIndex, total) : -1;
 
         const progressLabel = isComplete
           ? `Complete (${total}/${total})`
@@ -382,7 +511,7 @@ export class WorkflowWorkbenchModal {
             : 'wf-progress-pill';
 
         const primaryLabel = isActive
-          ? `Resume Step ${st.currentStepIndex + 1} →`
+          ? `Resume Step ${Math.max(1, activeStepIdx + 1)} →`
           : hasProgress
             ? `Resume (${doneCount}/${total}) →`
             : isComplete
@@ -500,10 +629,13 @@ export class WorkflowWorkbenchModal {
       0,
     );
     const totalAllSteps = SCIENCE_WORKFLOWS.reduce((acc, w) => acc + w.steps.length, 0);
-    this.footerMetaEl.textContent = `Deep-linkable via ?workflow=<id>&step=<n>; ${totalCompletedSteps}/${totalAllSteps} total steps completed across ${SCIENCE_WORKFLOWS.length} pipelines`;
+    if (this.footerMetaEl) {
+      this.footerMetaEl.textContent = `Deep-linkable via ?workflow=<id>&step=<n>; ${totalCompletedSteps}/${totalAllSteps} total steps completed across ${SCIENCE_WORKFLOWS.length} pipelines`;
+    }
   }
 
   private renderDynamic(): void {
+    if (this.destroyed) return;
     this.renderContextBar();
     this.renderFilters();
     this.renderActiveResume();
@@ -511,17 +643,22 @@ export class WorkflowWorkbenchModal {
   }
 
   open(): void {
+    if (this.destroyed) return;
+    const wasOpen = this.openState;
     this.openState = true;
     this.renderDynamic();
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
-    uisfx.play('popover-open');
+    if (!wasOpen) {
+      uisfx.play('popover-open');
+    }
     this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.clearFlashTimers();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -537,9 +674,14 @@ export class WorkflowWorkbenchModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.unsubWorkflow?.();
     this.unsubWorkflow = null;
+    this.clearFlashTimers();
     this._unbindRovingTablists();
+    for (const cleanup of this.listenerCleanups) cleanup();
+    this.listenerCleanups = [];
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;
