@@ -6,11 +6,14 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { getCappedDpr } from '../utils/canvasHiDpi';
+import { safeExp, safeFixed, safeScaledFixed } from '../utils/safeFormat';
 export type PdrTabId = 'depth' | 'sled' | 'diagnostics' | 'benchmarks';
 export type PdrPresetId =
   | 'orion_bar_pdr'
@@ -177,14 +180,103 @@ export interface PdrAstrochemModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
+const MAX_ERROR_TEXT_LEN = 160;
+const PDR_TABS: ReadonlySet<PdrTabId> = new Set(['depth', 'sled', 'diagnostics', 'benchmarks']);
+
+type PdrParamKey =
+  | 'logNh'
+  | 'logG0'
+  | 'metallicity'
+  | 'logZeta'
+  | 'xrayFlux'
+  | 'deltaV'
+  | 'redshift';
+
+const PDR_PARAM_BOUNDS: Record<PdrParamKey, readonly [number, number]> = {
+  logNh: [1.0, 7.0],
+  logG0: [0.0, 6.0],
+  metallicity: [0.05, 3.0],
+  logZeta: [-17.5, -13.0],
+  xrayFlux: [0.0, 100.0],
+  deltaV: [0.5, 40.0],
+  redshift: [0.0, 6.0],
+};
+
+function clampRange(val: number, min: number, max: number): number {
+  if (!Number.isFinite(val)) return min;
+  return Math.min(max, Math.max(min, val));
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function truncateErrorText(raw: string, maxLen = MAX_ERROR_TEXT_LEN): string {
+  let clean = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      clean += raw[i];
+    } else if (code === 0x09 || code === 0x0a || code === 0x0d) {
+      clean += ' ';
+    }
+  }
+  const compact = clean.replace(/\s+/g, ' ').trim();
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1)}\u2026`;
+}
+
+function isValidPdrPayload(value: unknown): value is PdrAstrochemResult {
+  if (!isPlainRecord(value)) return false;
+  return (
+    Array.isArray(value.slabs) ||
+    Array.isArray(value.co_sled) ||
+    typeof value.co_j_peak === 'number' ||
+    typeof value.alpha_co === 'number'
+  );
+}
+
+function isValidExportPayload(
+  value: unknown,
+): value is { format?: string; filename: string; content: string } {
+  return (
+    isPlainRecord(value) &&
+    typeof value.filename === 'string' &&
+    value.filename.trim().length > 0 &&
+    typeof value.content === 'string' &&
+    value.content.length > 0
+  );
+}
+
+function hasOwnPreset(id: string): id is PdrPresetId {
+  return Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, id);
+}
+
+function fmtCoPeak(jPeak: unknown): string {
+  if (typeof jPeak !== 'number' || !Number.isInteger(jPeak) || jPeak < 1 || jPeak > 50) {
+    return '\u2014';
+  }
+  return `J = ${jPeak}-${jPeak - 1}`;
+}
+
+function fmtCoPeakCompact(jPeak: unknown): string {
+  if (typeof jPeak !== 'number' || !Number.isInteger(jPeak) || jPeak < 1 || jPeak > 50) {
+    return '\u2014';
+  }
+  return `J=${jPeak}-${jPeak - 1}`;
+}
+
 function prepCanvas(
-  canvas: HTMLCanvasElement,
+  canvas: HTMLCanvasElement | null | undefined,
 ): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+  if (!canvas) return null;
   const rect = canvas.getBoundingClientRect();
+  if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return null;
   if (rect.width < 12 || rect.height < 12) return null;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const dpr = getCappedDpr();
   const pw = Math.round(rect.width * dpr);
   const ph = Math.round(rect.height * dpr);
+  if (pw < 1 || ph < 1) return null;
   if (canvas.width !== pw || canvas.height !== ph) {
     canvas.width = pw;
     canvas.height = ph;
@@ -223,6 +315,7 @@ function drawLegendBox(
   y: number,
   items: { label: string; color: string; dashed?: boolean; marker?: 'circle' | 'star' | 'box' }[],
 ): void {
+  if (items.length === 0 || !Number.isFinite(x) || !Number.isFinite(y)) return;
   ctx.save();
   ctx.font = `500 10.5px ${UI_SANS}`;
   const lineH = 16;
@@ -298,6 +391,7 @@ function drawStar(
 }
 
 function fmtSuperExp(exp: number): string {
+  if (!Number.isFinite(exp)) return '\u2014';
   const map: Record<string, string> = {
     '-': '\u207b',
     '0': '\u2070',
@@ -434,6 +528,11 @@ export class PdrAstrochemModal {
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private listenerAbort: AbortController | null = null;
+  private unbindBackdrop: (() => void) | null = null;
+  private renderRafId: number | null = null;
+  private destroyed = false;
   private unsubStore: (() => void) | null = null;
 
   constructor(private opts: PdrAstrochemModalOptions = {}) {
@@ -444,8 +543,8 @@ export class PdrAstrochemModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && changed.has('theme')) {
-        this.renderActiveTabVisuals();
+      if (!this.destroyed && this.openFlag && changed.has('theme')) {
+        this.scheduleRender();
       }
     });
   }
@@ -455,23 +554,25 @@ export class PdrAstrochemModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (this.openFlag) return;
+    if (this.destroyed || this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
+    this._bindRovingTablists();
     if (!this.benchmarks) {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
-      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.cancelRenderRaf();
+    this.cancelExport();
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests();
@@ -483,18 +584,53 @@ export class PdrAstrochemModal {
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.openFlag = false;
+    this._unbindRovingTablists();
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this.cancelRenderRaf();
+    this.cancelExport();
     this.cancelPendingRequests();
     this.detachResizeObserver();
+    this.listenerAbort?.abort();
+    this.listenerAbort = null;
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = null;
     this.unsubStore?.();
     this.unsubStore = null;
   }
 
   dispose(): void {
     this.destroy();
+  }
+
+  private cancelRenderRaf(): void {
+    if (this.renderRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.renderRafId);
+    }
+    this.renderRafId = null;
+  }
+
+  private scheduleRender(): void {
+    if (this.destroyed || !this.openFlag) return;
+    this.cancelRenderRaf();
+    if (typeof requestAnimationFrame !== 'function') {
+      if (this.data) this.renderActiveTabVisuals();
+      return;
+    }
+    this.renderRafId = requestAnimationFrame(() => {
+      this.renderRafId = null;
+      if (!this.destroyed && this.openFlag && this.data) {
+        this.renderActiveTabVisuals();
+      }
+    });
+  }
+
+  private cancelExport(): void {
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
   }
 
   private cancelPendingRequests(): void {
@@ -511,11 +647,11 @@ export class PdrAstrochemModal {
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="pdr-card" role="dialog" aria-modal="true" aria-label="PDR and XDR Astrochemistry and Non-LTE CO SLED Lab">
+      <div class="pdr-card" role="dialog" aria-modal="true" aria-labelledby="pdr-modal-title" tabindex="-1">
         <div class="pdr-header">
           <div class="pdr-header-left">
-            <span class="pdr-header-icon">${iconSvg('jwst-prism', 14)}</span>
-            <h2 class="pdr-title">PDR / XDR Astrochemistry &amp; Non-LTE CO SLED Lab</h2>
+            <span class="pdr-header-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
+            <h2 id="pdr-modal-title" class="pdr-title">PDR / XDR Astrochemistry &amp; Non-LTE CO SLED Lab</h2>
             <span class="pdr-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="pdr-header-controls">
@@ -540,16 +676,16 @@ export class PdrAstrochemModal {
         </div>
 
         <div class="pdr-tabs" role="tablist" aria-label="PDR and XDR Astrochemistry Views">
-          <button class="pdr-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="depth" data-cursor="pointer">
+          <button id="pdr-tab-depth" class="pdr-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="pdr-panel-depth" data-tab="depth" data-cursor="pointer">
             1. PDR / XDR Chemical &amp; Thermal Depth
           </button>
-          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sled" data-cursor="pointer">
+          <button id="pdr-tab-sled" class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="pdr-panel-sled" data-tab="sled" data-cursor="pointer">
             2. Non-LTE LVG CO SLED (J=1-0 to 10-9)
           </button>
-          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="diagnostics" data-cursor="pointer">
+          <button id="pdr-tab-diagnostics" class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="pdr-panel-diagnostics" data-tab="diagnostics" data-cursor="pointer">
             3. ALMA / Herschel Diagnostic Planes
           </button>
-          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer">
+          <button id="pdr-tab-benchmarks" class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="pdr-panel-benchmarks" data-tab="benchmarks" data-cursor="pointer">
             <span>4. Astrochemical Benchmarks &amp; &#945;<sub>CO</sub> Budget</span>
           </button>
         </div>
@@ -653,7 +789,7 @@ export class PdrAstrochemModal {
             <div class="pdr-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: PDR / XDR Chemical & Thermal Depth -->
-            <section class="pdr-panel active" data-panel="depth">
+            <section id="pdr-panel-depth" class="pdr-panel active" role="tabpanel" aria-labelledby="pdr-tab-depth" aria-hidden="false" data-panel="depth">
               <div class="pdr-grid-2">
                 <div class="pdr-canvas-card">
                   <div class="pdr-card-head">
@@ -677,7 +813,7 @@ export class PdrAstrochemModal {
             </section>
 
             <!-- Tab 2: Non-LTE LVG CO SLED -->
-            <section class="pdr-panel" data-panel="sled">
+            <section id="pdr-panel-sled" class="pdr-panel" role="tabpanel" aria-labelledby="pdr-tab-sled" aria-hidden="true" data-panel="sled">
               <div class="pdr-grid-2">
                 <div class="pdr-canvas-card">
                   <div class="pdr-card-head">
@@ -701,7 +837,7 @@ export class PdrAstrochemModal {
             </section>
 
             <!-- Tab 3: ALMA / Herschel Diagnostic Planes -->
-            <section class="pdr-panel" data-panel="diagnostics">
+            <section id="pdr-panel-diagnostics" class="pdr-panel" role="tabpanel" aria-labelledby="pdr-tab-diagnostics" aria-hidden="true" data-panel="diagnostics">
               <div class="pdr-grid-2">
                 <div class="pdr-canvas-card">
                   <div class="pdr-card-head">
@@ -725,7 +861,7 @@ export class PdrAstrochemModal {
             </section>
 
             <!-- Tab 4: Astrochemical Benchmarks & alpha_CO Budget -->
-            <section class="pdr-panel" data-panel="benchmarks">
+            <section id="pdr-panel-benchmarks" class="pdr-panel" role="tabpanel" aria-labelledby="pdr-tab-benchmarks" aria-hidden="true" data-panel="benchmarks">
               <div class="pdr-table-card">
                 <div class="pdr-card-head">
                   <span class="pdr-card-title">5 Curated ALMA / Herschel / JWST Astrochemical Environments (Click Row to Load)</span>
@@ -784,53 +920,76 @@ export class PdrAstrochemModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
+    this.listenerAbort?.abort();
+    this.listenerAbort = new AbortController();
+    const { signal } = this.listenerAbort;
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = bindBackdropClickGuard(this.el, () => this.close());
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close(), { signal });
     this.el.querySelector('[data-action="reset"]')?.addEventListener('click', () => {
       this.applyPresetDefaults(this.preset);
       this.scheduleFetch(0);
-    });
+    }, { signal });
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
       void this.handleExport('csv');
-    });
+    }, { signal });
     this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => {
       void this.handleExport('latex');
-    });
+    }, { signal });
     this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener('click', () => {
       void this.handleExport('bibtex');
-    });
+    }, { signal });
 
-    this.presetSelect.addEventListener('change', () => {
-      const next = this.presetSelect.value as PdrPresetId;
-      if (next in PRESET_DEFAULTS) {
+    this.presetSelect?.addEventListener('change', () => {
+      const next = this.presetSelect.value;
+      if (hasOwnPreset(next)) {
         this.preset = next;
         this.applyPresetDefaults(next);
         this.scheduleFetch(0);
+      } else {
+        this.presetSelect.value = this.preset;
       }
-    });
+    }, { signal });
 
-    this.sledNormSelect.addEventListener('change', () => {
+    this.sledNormSelect?.addEventListener('change', () => {
       this.sledNormMode = this.sledNormSelect.value === 'co10' ? 'co10' : 'peak';
       this.renderActiveTabVisuals();
-    });
+    }, { signal });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.tab as PdrTabId;
         this.setActiveTab(tab);
-      });
+      }, { signal });
     });
+
+    const getParamValue = (key: PdrParamKey): number => {
+      switch (key) {
+        case 'logNh': return this.log10Nh;
+        case 'logG0': return this.log10G0;
+        case 'metallicity': return this.metallicity;
+        case 'logZeta': return this.log10ZetaCr;
+        case 'xrayFlux': return this.xrayFlux;
+        case 'deltaV': return this.deltaV;
+        case 'redshift': return this.redshift;
+      }
+    };
 
     this.el.querySelectorAll<HTMLInputElement>('input[data-param]').forEach((inp) => {
       inp.addEventListener('input', () => {
-        const key = inp.dataset.param;
-        const val = parseFloat(inp.value);
-        if (!Number.isFinite(val)) return;
+        const key = inp.dataset.param as PdrParamKey | undefined;
+        if (!key || !Object.prototype.hasOwnProperty.call(PDR_PARAM_BOUNDS, key)) return;
+        const rawStr = inp.value.trim();
+        const parsed = rawStr === '' ? NaN : Number(rawStr);
+        if (!Number.isFinite(parsed)) {
+          inp.value = String(getParamValue(key));
+          return;
+        }
+        const [min, max] = PDR_PARAM_BOUNDS[key];
+        const val = clampRange(parsed, min, max);
+        if (val !== parsed) inp.value = String(val);
         switch (key) {
           case 'logNh':
             this.log10Nh = val;
@@ -856,7 +1015,7 @@ export class PdrAstrochemModal {
         }
         this.syncSliderReadouts();
         this.scheduleFetch(90);
-      });
+      }, { signal });
     });
 
     this.el.querySelectorAll<HTMLInputElement>('input[data-toggle]').forEach((chk) => {
@@ -866,63 +1025,66 @@ export class PdrAstrochemModal {
         if (key === 'oxygenTrace') this.showOxygenTrace = chk.checked;
         if (key === 'obsOverlay') this.showObsOverlay = chk.checked;
         this.renderActiveTabVisuals();
-      });
+      }, { signal });
     });
 
     const activateBenchRow = (target: EventTarget | null) => {
       const tr = (target as HTMLElement | null)?.closest('tr[data-preset-id]') as HTMLElement | null;
       if (!tr) return;
-      const pid = tr.dataset.presetId as PdrPresetId;
-      if (pid in PRESET_DEFAULTS) {
+      const pid = tr.dataset.presetId ?? '';
+      if (hasOwnPreset(pid)) {
         this.preset = pid;
-        this.presetSelect.value = pid;
+        if (this.presetSelect) this.presetSelect.value = pid;
         this.applyPresetDefaults(pid);
         this.scheduleFetch(0);
       }
     };
-    this.benchBodyEl.addEventListener('click', (e) => {
+    this.benchBodyEl?.addEventListener('click', (e) => {
       activateBenchRow(e.target);
-    });
-    this.benchBodyEl.addEventListener('keydown', (e: KeyboardEvent) => {
+    }, { signal });
+    this.benchBodyEl?.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.key === 'Enter' || e.key === ' ') {
         const tr = (e.target as HTMLElement | null)?.closest('tr[data-preset-id]');
         if (!tr) return;
         e.preventDefault();
         activateBenchRow(tr);
       }
-    });
+    }, { signal });
 
     this.syncSliderReadouts();
   }
 
   private setActiveTab(tab: PdrTabId): void {
-    if (this.activeTab === tab) return;
+    if (!PDR_TABS.has(tab) || this.activeTab === tab) return;
     this.activeTab = tab;
     uisfx.play('click');
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((p) => {
-      p.classList.toggle('active', p.dataset.panel === tab);
+      const isAct = p.dataset.panel === tab;
+      p.classList.toggle('active', isAct);
+      p.setAttribute('aria-hidden', String(!isAct));
     });
-    requestAnimationFrame(() => this.renderActiveTabVisuals());
+    this.scheduleRender();
   }
 
   private applyPresetDefaults(preset: PdrPresetId): void {
+    if (!hasOwnPreset(preset)) return;
     const d = PRESET_DEFAULTS[preset];
-    this.log10Nh = d.log10_nh_cm3;
-    this.log10G0 = d.log10_g0;
-    this.metallicity = d.metallicity_zsun;
-    this.log10ZetaCr = d.log10_zeta_cr_s_inv;
-    this.xrayFlux = d.xray_flux_cgs;
-    this.deltaV = d.delta_v_kms;
-    this.redshift = d.redshift;
+    this.log10Nh = clampRange(d.log10_nh_cm3, ...PDR_PARAM_BOUNDS.logNh);
+    this.log10G0 = clampRange(d.log10_g0, ...PDR_PARAM_BOUNDS.logG0);
+    this.metallicity = clampRange(d.metallicity_zsun, ...PDR_PARAM_BOUNDS.metallicity);
+    this.log10ZetaCr = clampRange(d.log10_zeta_cr_s_inv, ...PDR_PARAM_BOUNDS.logZeta);
+    this.xrayFlux = clampRange(d.xray_flux_cgs, ...PDR_PARAM_BOUNDS.xrayFlux);
+    this.deltaV = clampRange(d.delta_v_kms, ...PDR_PARAM_BOUNDS.deltaV);
+    this.redshift = clampRange(d.redshift, ...PDR_PARAM_BOUNDS.redshift);
     this.syncSliderInputs();
     this.syncSliderReadouts();
   }
 
   private syncSliderInputs(): void {
     const set = (param: string, value: number) => {
-      const el = this.el.querySelector<HTMLInputElement>(`input[data-param="${param}"]`);
-      if (el) el.value = String(value);
+      const el = this.el?.querySelector<HTMLInputElement>(`input[data-param="${param}"]`);
+      if (el && Number.isFinite(value)) el.value = String(value);
     };
     set('logNh', this.log10Nh);
     set('logG0', this.log10G0);
@@ -935,27 +1097,27 @@ export class PdrAstrochemModal {
 
   private syncSliderReadouts(): void {
     const setHtml = (valKey: string, html: string) => {
-      const el = this.el.querySelector<HTMLElement>(`[data-val="${valKey}"]`);
+      const el = this.el?.querySelector<HTMLElement>(`[data-val="${valKey}"]`);
       if (el) el.innerHTML = html;
     };
-    setHtml('logNh', `10<sup>${this.log10Nh.toFixed(2)}</sup> cm<sup>-3</sup>`);
-    setHtml('logG0', `${this.log10G0.toFixed(2)}`);
-    setHtml('metallicity', `${this.metallicity.toFixed(2)} Z<sub>&#9737;</sub>`);
-    setHtml('logZeta', `10<sup>${this.log10ZetaCr.toFixed(2)}</sup> s<sup>-1</sup>`);
-    setHtml('xrayFlux', `${this.xrayFlux.toFixed(1)} erg s<sup>-1</sup> cm<sup>-2</sup>`);
-    setHtml('deltaV', `${this.deltaV.toFixed(1)} km s<sup>-1</sup>`);
-    setHtml('redshift', `${this.redshift.toFixed(2)}`);
+    setHtml('logNh', `10<sup>${safeFixed(this.log10Nh, 2)}</sup> cm<sup>-3</sup>`);
+    setHtml('logG0', `${safeFixed(this.log10G0, 2)}`);
+    setHtml('metallicity', `${safeFixed(this.metallicity, 2)} Z<sub>&#9737;</sub>`);
+    setHtml('logZeta', `10<sup>${safeFixed(this.log10ZetaCr, 2)}</sup> s<sup>-1</sup>`);
+    setHtml('xrayFlux', `${safeFixed(this.xrayFlux, 1)} erg s<sup>-1</sup> cm<sup>-2</sup>`);
+    setHtml('deltaV', `${safeFixed(this.deltaV, 1)} km s<sup>-1</sup>`);
+    setHtml('redshift', `${safeFixed(this.redshift, 2)}`);
   }
 
   private attachResizeObserver(): void {
-    if (typeof ResizeObserver === 'undefined') return;
+    if (this.destroyed || typeof ResizeObserver === 'undefined') return;
     if (this.resizeObserver) this.resizeObserver.disconnect();
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag && this.data) {
-        requestAnimationFrame(() => this.renderActiveTabVisuals());
+      if (!this.destroyed && this.openFlag && this.data) {
+        this.scheduleRender();
       }
     });
-    const main = this.el.querySelector('.pdr-main');
+    const main = this.el?.querySelector('.pdr-main');
     if (main) this.resizeObserver.observe(main);
   }
 
@@ -967,6 +1129,7 @@ export class PdrAstrochemModal {
   }
 
   private scheduleFetch(delayMs: number): void {
+    if (this.destroyed) return;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -976,35 +1139,37 @@ export class PdrAstrochemModal {
     } else {
       this.fetchTimer = window.setTimeout(() => {
         this.fetchTimer = null;
-        void this.fetchAnalysis();
+        if (!this.destroyed) void this.fetchAnalysis();
       }, delayMs);
     }
   }
 
   private buildRequestPayload(): Record<string, unknown> {
     return {
-      preset: this.preset,
-      log10_nh_cm3: this.log10Nh,
-      log10_g0: this.log10G0,
-      metallicity_zsun: this.metallicity,
-      log10_zeta_cr_s_inv: this.log10ZetaCr,
-      xray_flux_cgs: this.xrayFlux,
-      delta_v_kms: this.deltaV,
-      redshift: this.redshift,
+      preset: hasOwnPreset(this.preset) ? this.preset : 'orion_bar_pdr',
+      log10_nh_cm3: clampRange(this.log10Nh, ...PDR_PARAM_BOUNDS.logNh),
+      log10_g0: clampRange(this.log10G0, ...PDR_PARAM_BOUNDS.logG0),
+      metallicity_zsun: clampRange(this.metallicity, ...PDR_PARAM_BOUNDS.metallicity),
+      log10_zeta_cr_s_inv: clampRange(this.log10ZetaCr, ...PDR_PARAM_BOUNDS.logZeta),
+      xray_flux_cgs: clampRange(this.xrayFlux, ...PDR_PARAM_BOUNDS.xrayFlux),
+      delta_v_kms: clampRange(this.deltaV, ...PDR_PARAM_BOUNDS.deltaV),
+      redshift: clampRange(this.redshift, ...PDR_PARAM_BOUNDS.redshift),
     };
   }
 
   private async loadBenchmarks(): Promise<void> {
+    if (this.destroyed) return;
     this.benchAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/pdr/benchmarks`, { signal: ctrl.signal });
       if (!resp.ok) return;
-      const bench = (await resp.json()) as PdrBenchmarksBundle;
-      if (ctrl.signal.aborted) return;
-      this.benchmarks = bench;
-      if (this.data) {
+      const bench: unknown = await resp.json();
+      if (this.destroyed || ctrl.signal.aborted) return;
+      if (!isPlainRecord(bench)) return;
+      this.benchmarks = bench as unknown as PdrBenchmarksBundle;
+      if (this.openFlag && this.data) {
         this.renderBenchmarksTab();
       }
     } catch {
@@ -1012,7 +1177,7 @@ export class PdrAstrochemModal {
     } finally {
       if (this.benchAbortCtrl === ctrl) {
         this.benchAbortCtrl = null;
-        if (!this.benchmarks && this.data && !ctrl.signal.aborted) {
+        if (!this.destroyed && this.openFlag && !this.benchmarks && this.data && !ctrl.signal.aborted) {
           this.renderBenchmarksTab();
         }
       }
@@ -1055,6 +1220,7 @@ export class PdrAstrochemModal {
   }
 
   private async fetchAnalysis(): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
@@ -1062,7 +1228,7 @@ export class PdrAstrochemModal {
     if (!this.data) {
       this.renderColdSkeletons();
     }
-    this.statusEl.textContent = 'Solving LVG + PDR...';
+    if (this.statusEl) this.statusEl.textContent = 'Solving LVG + PDR...';
     try {
       const resp = await fetch(`${API_BASE}/api/pdr/analyze`, {
         method: 'POST',
@@ -1073,42 +1239,60 @@ export class PdrAstrochemModal {
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
-      const result = (await resp.json()) as PdrAstrochemResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      this.data = result;
-      this.statusEl.textContent = `${result.co_j_peak ? `J=${result.co_j_peak}-${result.co_j_peak - 1}` : 'Ready'}, ${result.elapsed_ms.toFixed(1)} ms`;
+      const raw: unknown = await resp.json();
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (!isValidPdrPayload(raw)) {
+        throw new Error('Malformed PDR analysis response');
+      }
+      this.data = raw;
+      const peakLbl = fmtCoPeakCompact(raw.co_j_peak);
+      if (this.statusEl) {
+        this.statusEl.textContent = `${peakLbl === '\u2014' ? 'Ready' : peakLbl}, ${safeFixed(raw.elapsed_ms, 1, '0.0')} ms`;
+      }
       this.renderKpis();
       this.renderBadges();
       this.renderBenchmarksTab();
       this.renderActiveTabVisuals();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
-      const msg = err instanceof Error ? err.message : 'Request failed';
+      if (
+        this.destroyed ||
+        ctrl.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError' ||
+        seq !== this.reqSeq
+      ) {
+        return;
+      }
+      const msg = truncateErrorText(err instanceof Error ? err.message : 'Request failed');
       if (!this.data) {
         this.clearColdSkeletonsOnError();
       }
-      this.statusEl.textContent = `Error: ${msg}`;
+      if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/pdr/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildRequestPayload(),
         }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const payload = (await resp.json()) as {
-        format: string;
-        filename: string;
-        content: string;
-      };
+      const payload: unknown = await resp.json();
+      if (this.destroyed || ctrl.signal.aborted) return;
+      if (!isValidExportPayload(payload)) {
+        throw new Error('Malformed export response');
+      }
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
@@ -1116,74 +1300,83 @@ export class PdrAstrochemModal {
             ? 'application/x-tex;charset=utf-8'
             : 'application/x-bibtex;charset=utf-8';
       triggerDownload(payload.content, payload.filename, mime);
-      this.opts.onNotify?.(`Exported ${payload.filename}`, `PDR / XDR ${format.toUpperCase()}`);
+      this.opts.onNotify?.(`Exported ${truncateErrorText(payload.filename, 80)}`, `PDR / XDR ${format.toUpperCase()}`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Export failed';
+      if (this.destroyed || ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError') return;
+      const msg = truncateErrorText(err instanceof Error ? err.message : 'Export failed');
       this.opts.onNotify?.('Export failed', msg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d) return;
-    const darkPct = (d.co_dark_h2_fraction * 100).toFixed(1);
-    const alphaClass = d.alpha_co > 10 ? 'pdr-kpi-warn' : d.alpha_co < 1.5 ? 'pdr-kpi-accent' : '';
-    const xdrClass = d.xray_flux_cgs >= 5 ? 'pdr-kpi-warn' : 'pdr-kpi-good';
+    if (!d || !this.kpiStripEl) return;
+    const darkPct = safeScaledFixed(d.co_dark_h2_fraction, 100, 1);
+    const alphaClass =
+      Number.isFinite(d.alpha_co) && d.alpha_co > 10
+        ? 'pdr-kpi-warn'
+        : Number.isFinite(d.alpha_co) && d.alpha_co < 1.5
+          ? 'pdr-kpi-accent'
+          : '';
+    const xdrClass = Number.isFinite(d.xray_flux_cgs) && d.xray_flux_cgs >= 5 ? 'pdr-kpi-warn' : 'pdr-kpi-good';
     this.kpiStripEl.innerHTML = `
       <div class="pdr-kpi pdr-kpi-accent">
         <span class="pdr-kpi-label">CO SLED Peak</span>
-        <span class="pdr-kpi-val mono">J = ${d.co_j_peak}-${d.co_j_peak - 1}</span>
-        <span class="pdr-kpi-sub mono">T<sub>mol</sub> = ${d.t_mol_lvg_k.toFixed(0)} K, CO(7-6)/1-0 = ${d.co76_over_co10.toFixed(1)}</span>
+        <span class="pdr-kpi-val mono">${fmtCoPeak(d.co_j_peak)}</span>
+        <span class="pdr-kpi-sub mono">T<sub>mol</sub> = ${safeFixed(d.t_mol_lvg_k, 0)} K, CO(7-6)/1-0 = ${safeFixed(d.co76_over_co10, 1)}</span>
       </div>
       <div class="pdr-kpi ${alphaClass}">
         <span class="pdr-kpi-label">CO-to-H<sub>2</sub> Factor &#945;<sub>CO</sub></span>
-        <span class="pdr-kpi-val mono">${d.alpha_co.toFixed(2)}</span>
-        <span class="pdr-kpi-sub mono">X<sub>CO</sub> = ${d.x_co_1e20.toFixed(2)} x 10<sup>20</sup></span>
+        <span class="pdr-kpi-val mono">${safeFixed(d.alpha_co, 2)}</span>
+        <span class="pdr-kpi-sub mono">X<sub>CO</sub> = ${safeFixed(d.x_co_1e20, 2)} x 10<sup>20</sup></span>
       </div>
       <div class="pdr-kpi">
         <span class="pdr-kpi-label">CO-Dark H<sub>2</sub> Fraction</span>
-        <span class="pdr-kpi-val mono">${darkPct}%</span>
-        <span class="pdr-kpi-sub mono">A<sub>V</sub>(H<sub>2</sub>)=${d.av_h2_transition_mag.toFixed(2)} to CO=${d.av_co_transition_mag.toFixed(2)}</span>
+        <span class="pdr-kpi-val mono">${darkPct === '\u2014' ? '\u2014' : `${darkPct}%`}</span>
+        <span class="pdr-kpi-sub mono">A<sub>V</sub>(H<sub>2</sub>)=${safeFixed(d.av_h2_transition_mag, 2)} to CO=${safeFixed(d.av_co_transition_mag, 2)}</span>
       </div>
       <div class="pdr-kpi ${xdrClass}">
         <span class="pdr-kpi-label">Thermal State T<sub>gas</sub></span>
-        <span class="pdr-kpi-val mono">${d.t_gas_surface_k.toFixed(0)} K to ${d.t_gas_av10_k.toFixed(0)} K</span>
+        <span class="pdr-kpi-val mono">${safeFixed(d.t_gas_surface_k, 0)} K to ${safeFixed(d.t_gas_av10_k, 0)} K</span>
         <span class="pdr-kpi-sub mono">Surface to A<sub>V</sub> = 10 mag</span>
       </div>
       <div class="pdr-kpi">
         <span class="pdr-kpi-label">[C II] 158 &#956;m / FIR</span>
-        <span class="pdr-kpi-val mono">${d.log10_cii_over_fir.toFixed(2)} dex</span>
-        <span class="pdr-kpi-sub mono">[O I] 63 / [C II] = ${d.oi63_over_cii158.toFixed(2)}</span>
+        <span class="pdr-kpi-val mono">${safeFixed(d.log10_cii_over_fir, 2)} dex</span>
+        <span class="pdr-kpi-sub mono">[O I] 63 / [C II] = ${safeFixed(d.oi63_over_cii158, 2)}</span>
       </div>
       <div class="pdr-kpi">
         <span class="pdr-kpi-label">Dense Gas &amp; XDR Ratios</span>
-        <span class="pdr-kpi-val mono">HCN/CO = ${d.hcn_over_co.toFixed(3)}</span>
-        <span class="pdr-kpi-sub mono">HCO<sup>+</sup>/HCN = ${d.hcop_over_hcn.toFixed(2)}</span>
+        <span class="pdr-kpi-val mono">HCN/CO = ${safeFixed(d.hcn_over_co, 3)}</span>
+        <span class="pdr-kpi-sub mono">HCO<sup>+</sup>/HCN = ${safeFixed(d.hcop_over_hcn, 2)}</span>
       </div>
     `;
   }
 
   private renderBadges(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.el) return;
     const setBadge = (key: string, text: string) => {
       const el = this.el.querySelector<HTMLElement>(`[data-badge="${key}"]`);
       if (el) el.textContent = text;
     };
+    const darkPct = safeScaledFixed(d.co_dark_h2_fraction, 100, 1);
     setBadge(
       'co-dark-badge',
-      `CO-Dark: ${(d.co_dark_h2_fraction * 100).toFixed(1)}% (dAv = ${d.av_co_dark_width_mag.toFixed(2)} mag)`,
+      `CO-Dark: ${darkPct === '\u2014' ? '\u2014' : `${darkPct}%`} (dAv = ${safeFixed(d.av_co_dark_width_mag, 2)} mag)`,
     );
     setBadge(
       'thermal-badge',
-      d.xray_flux_cgs >= 5
-        ? `XDR Core: T(Av=10) = ${d.t_gas_av10_k.toFixed(0)} K`
-        : `PDR: T0 = ${d.t_gas_surface_k.toFixed(0)} K, T10 = ${d.t_gas_av10_k.toFixed(0)} K`,
+      Number.isFinite(d.xray_flux_cgs) && d.xray_flux_cgs >= 5
+        ? `XDR Core: T(Av=10) = ${safeFixed(d.t_gas_av10_k, 0)} K`
+        : `PDR: T0 = ${safeFixed(d.t_gas_surface_k, 0)} K, T10 = ${safeFixed(d.t_gas_av10_k, 0)} K`,
     );
-    setBadge('sled-badge', `Peak CO(${d.co_j_peak}-${d.co_j_peak - 1})`);
-    setBadge('tex-badge', `Tmol = ${d.t_mol_lvg_k.toFixed(0)} K, TCMB = ${d.t_cmb_k.toFixed(2)} K`);
-    setBadge('cii-badge', `log([C II]/FIR) = ${d.log10_cii_over_fir.toFixed(2)}`);
-    setBadge('xdr-badge', `HCO+/HCN = ${d.hcop_over_hcn.toFixed(2)}`);
+    setBadge('sled-badge', `Peak CO(${fmtCoPeakCompact(d.co_j_peak).replace(/^J=/, '')})`);
+    setBadge('tex-badge', `Tmol = ${safeFixed(d.t_mol_lvg_k, 0)} K, TCMB = ${safeFixed(d.t_cmb_k, 2)} K`);
+    setBadge('cii-badge', `log([C II]/FIR) = ${safeFixed(d.log10_cii_over_fir, 2)}`);
+    setBadge('xdr-badge', `HCO+/HCN = ${safeFixed(d.hcop_over_hcn, 2)}`);
   }
 
   private renderActiveTabVisuals(): void {
@@ -1229,7 +1422,12 @@ export class PdrAstrochemModal {
     };
 
     // Shaded CO-dark H2 layer between A_V(H2) and A_V(CO)
-    if (this.showCoDarkShade && d.av_co_transition_mag > d.av_h2_transition_mag) {
+    if (
+      this.showCoDarkShade &&
+      Number.isFinite(d.av_co_transition_mag) &&
+      Number.isFinite(d.av_h2_transition_mag) &&
+      d.av_co_transition_mag > d.av_h2_transition_mag
+    ) {
       const x1 = xOf(d.av_h2_transition_mag);
       const x2 = xOf(d.av_co_transition_mag);
       ctx.fillStyle = th.isLight ? 'rgba(180, 83, 9, 0.12)' : 'rgba(245, 158, 11, 0.16)';
@@ -1272,6 +1470,7 @@ export class PdrAstrochemModal {
       ctx.stroke();
     }
 
+    const slabs = Array.isArray(d.slabs) ? d.slabs : [];
     const plotSeries = (
       getter: (s: PdrDepthSlab) => number,
       color: string,
@@ -1283,11 +1482,23 @@ export class PdrAstrochemModal {
       ctx.lineWidth = width;
       ctx.setLineDash(dashed ? [5, 3] : []);
       ctx.beginPath();
-      d.slabs.forEach((s, idx) => {
-        const px = xOf(s.av_mag);
-        const py = yOf(getter(s));
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+      let started = false;
+      slabs.forEach((s) => {
+        if (!s) return;
+        const av = s.av_mag;
+        const v = getter(s);
+        if (!Number.isFinite(av) || !Number.isFinite(v)) {
+          started = false;
+          return;
+        }
+        const px = xOf(av);
+        const py = yOf(v);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       });
       ctx.stroke();
       ctx.restore();
@@ -1356,7 +1567,7 @@ export class PdrAstrochemModal {
     if (this.showCoDarkShade) {
       legendItems.push({ label: 'CO-Dark H\u2082 Zone', color: th.amber, marker: 'box' });
     }
-    drawLegendBox(ctx, th, m.l + 8, m.t + ph - legendItems.length * 16 - 18, legendItems);
+    drawLegendBox(ctx, th, m.l + 8, Math.max(m.t + 6, m.t + ph - legendItems.length * 16 - 18), legendItems);
   }
 
   private drawThermalDepthCanvas(): void {
@@ -1387,9 +1598,10 @@ export class PdrAstrochemModal {
       mL + ((Math.log10(Math.max(av, 0.01)) - logAvMin) / (logAvMax - logAvMin)) * pw;
 
     // --- TOP SUBPANEL: T_gas(A_V) vs T_dust(A_V) ---
+    const slabs = Array.isArray(d.slabs) ? d.slabs : [];
     let maxT = 1000;
-    for (const s of d.slabs) {
-      if (s.t_gas_k > maxT) maxT = s.t_gas_k;
+    for (const s of slabs) {
+      if (s && Number.isFinite(s.t_gas_k) && s.t_gas_k > maxT) maxT = s.t_gas_k;
     }
     const logTMin = Math.log10(5.0);
     const logTMax = Math.max(3.6, Math.ceil(Math.log10(maxT * 1.35) * 2) / 2);
@@ -1431,11 +1643,20 @@ export class PdrAstrochemModal {
     ctx.strokeStyle = th.orange;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    d.slabs.forEach((s, i) => {
+    let gasStarted = false;
+    slabs.forEach((s) => {
+      if (!s || !Number.isFinite(s.av_mag) || !Number.isFinite(s.t_gas_k)) {
+        gasStarted = false;
+        return;
+      }
       const px = xOf(s.av_mag);
       const py = yTOf(s.t_gas_k);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!gasStarted) {
+        ctx.moveTo(px, py);
+        gasStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
@@ -1444,11 +1665,20 @@ export class PdrAstrochemModal {
     ctx.lineWidth = 2.2;
     ctx.setLineDash([5, 3]);
     ctx.beginPath();
-    d.slabs.forEach((s, i) => {
+    let dustStarted = false;
+    slabs.forEach((s) => {
+      if (!s || !Number.isFinite(s.av_mag) || !Number.isFinite(s.t_dust_k)) {
+        dustStarted = false;
+        return;
+      }
       const px = xOf(s.av_mag);
       const py = yTOf(s.t_dust_k);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!dustStarted) {
+        ctx.moveTo(px, py);
+        dustStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
     ctx.setLineDash([]);
@@ -1475,19 +1705,22 @@ export class PdrAstrochemModal {
     ctx.fillText('Temperature (K)', 0, 0);
     ctx.restore();
 
-    drawLegendBox(ctx, th, mL + pw - 178, topT + 8, [
-      { label: `Tgas (Av=10: ${d.t_gas_av10_k.toFixed(0)} K)`, color: th.orange },
-      { label: `Tdust (surf: ${d.t_dust_surface_k.toFixed(0)} K)`, color: th.cyan, dashed: true },
+    drawLegendBox(ctx, th, Math.max(mL + 6, mL + pw - 178), topT + 8, [
+      { label: `Tgas (Av=10: ${safeFixed(d.t_gas_av10_k, 0)} K)`, color: th.orange },
+      { label: `Tdust (surf: ${safeFixed(d.t_dust_surface_k, 0)} K)`, color: th.cyan, dashed: true },
     ]);
 
     // --- BOTTOM SUBPANEL: Heating Channels (PE, CR, X-ray) ---
     let logGMin = -26;
     let logGMax = -16;
     let maxG = 1e-24;
-    for (const s of d.slabs) {
-      maxG = Math.max(maxG, s.gamma_pe_cgs, s.gamma_cr_cgs, s.gamma_xray_cgs, s.lambda_tot_cgs);
+    for (const s of slabs) {
+      if (!s) continue;
+      for (const gv of [s.gamma_pe_cgs, s.gamma_cr_cgs, s.gamma_xray_cgs, s.lambda_tot_cgs]) {
+        if (Number.isFinite(gv) && gv > maxG) maxG = gv;
+      }
     }
-    logGMax = Math.ceil(Math.log10(maxG) + 0.5);
+    logGMax = Math.ceil(Math.log10(Math.max(maxG, 1e-30)) + 0.5);
     logGMin = logGMax - 7;
     const yGOf = (gVal: number) => {
       const lg = Math.log10(Math.max(gVal, Math.pow(10, logGMin)));
@@ -1517,11 +1750,23 @@ export class PdrAstrochemModal {
       ctx.lineWidth = 2;
       ctx.setLineDash(dashed ? [4, 3] : []);
       ctx.beginPath();
-      d.slabs.forEach((s, i) => {
-        const px = xOf(s.av_mag);
-        const py = yGOf(getter(s));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+      let started = false;
+      slabs.forEach((s) => {
+        if (!s) return;
+        const av = s.av_mag;
+        const gv = getter(s);
+        if (!Number.isFinite(av) || !Number.isFinite(gv)) {
+          started = false;
+          return;
+        }
+        const px = xOf(av);
+        const py = yGOf(gv);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       });
       ctx.stroke();
       ctx.restore();
@@ -1529,7 +1774,7 @@ export class PdrAstrochemModal {
 
     plotHeat((s) => s.gamma_pe_cgs, th.amber);
     plotHeat((s) => s.gamma_cr_cgs, th.emerald, true);
-    if (d.xray_flux_cgs > 0.01) {
+    if (Number.isFinite(d.xray_flux_cgs) && d.xray_flux_cgs > 0.01) {
       plotHeat((s) => s.gamma_xray_cgs, th.rose);
     }
 
@@ -1565,10 +1810,10 @@ export class PdrAstrochemModal {
       { label: 'Photoelectric (PE)', color: th.amber },
       { label: 'Cosmic Rays (CR)', color: th.emerald, dashed: true },
     ];
-    if (d.xray_flux_cgs > 0.01) {
+    if (Number.isFinite(d.xray_flux_cgs) && d.xray_flux_cgs > 0.01) {
       heatLeg.push({ label: 'X-Ray Coulomb (XDR)', color: th.rose });
     }
-    drawLegendBox(ctx, th, mL + pw - 160, botT + 6, heatLeg);
+    drawLegendBox(ctx, th, Math.max(mL + 6, mL + pw - 160), botT + 6, heatLeg);
   }
 
   private drawCoSledCanvas(): void {
@@ -1586,16 +1831,23 @@ export class PdrAstrochemModal {
     const ph = h - m.t - m.b;
 
     const isPeakNorm = this.sledNormMode === 'peak';
-    const activeVals = d.co_sled.map((tr) =>
-      isPeakNorm ? tr.flux_norm_to_peak : tr.flux_norm_to_10,
+    const sled = Array.isArray(d.co_sled) ? d.co_sled : [];
+    const templates = Array.isArray(d.sled_templates) ? d.sled_templates : [];
+    const activeVals = sled.map((tr) =>
+      tr ? (isPeakNorm ? tr.flux_norm_to_peak : tr.flux_norm_to_10) : NaN,
     );
     const tplColors = [th.slate, th.cyan, th.rose];
 
     let maxY = isPeakNorm ? 1.32 : 2.0;
     if (!isPeakNorm) {
-      for (const v of activeVals) maxY = Math.max(maxY, v);
-      for (const tpl of d.sled_templates) {
-        for (const v of tpl.norm_flux_to_10) maxY = Math.max(maxY, v);
+      for (const v of activeVals) {
+        if (Number.isFinite(v) && v > maxY) maxY = v;
+      }
+      for (const tpl of templates) {
+        const vals = Array.isArray(tpl?.norm_flux_to_10) ? tpl.norm_flux_to_10 : [];
+        for (const v of vals) {
+          if (Number.isFinite(v) && v > maxY) maxY = v;
+        }
       }
       maxY = Math.min(maxY * 1.15, 1e5);
     }
@@ -1642,24 +1894,36 @@ export class PdrAstrochemModal {
     }
 
     // Reference templates (Milky Way, M82, Arp 220)
-    d.sled_templates.forEach((tpl, tIdx) => {
-      const vals = isPeakNorm ? tpl.norm_flux_to_peak : tpl.norm_flux_to_10;
+    templates.forEach((tpl, tIdx) => {
+      if (!tpl) return;
+      const rawVals = isPeakNorm ? tpl.norm_flux_to_peak : tpl.norm_flux_to_10;
+      const vals = Array.isArray(rawVals) ? rawVals : [];
       const col = tplColors[tIdx % tplColors.length];
       ctx.save();
       ctx.strokeStyle = col;
       ctx.lineWidth = 1.9;
       ctx.setLineDash([5, 4]);
       ctx.beginPath();
+      let started = false;
       vals.forEach((v, i) => {
+        if (!Number.isFinite(v)) {
+          started = false;
+          return;
+        }
         const px = xOf(i + 1);
         const py = yOf(v);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       });
       ctx.stroke();
       ctx.setLineDash([]);
       ctx.fillStyle = col;
       vals.forEach((v, i) => {
+        if (!Number.isFinite(v)) return;
         ctx.beginPath();
         ctx.arc(xOf(i + 1), yOf(v), 2.8, 0, Math.PI * 2);
         ctx.fill();
@@ -1672,21 +1936,35 @@ export class PdrAstrochemModal {
     ctx.strokeStyle = th.accent;
     ctx.lineWidth = 3.0;
     ctx.beginPath();
+    let modelStarted = false;
     activeVals.forEach((v, i) => {
+      if (!Number.isFinite(v)) {
+        modelStarted = false;
+        return;
+      }
       const px = xOf(i + 1);
       const py = yOf(v);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!modelStarted) {
+        ctx.moveTo(px, py);
+        modelStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
+    const validPeak =
+      typeof d.co_j_peak === 'number' && Number.isInteger(d.co_j_peak) && d.co_j_peak >= 1 && d.co_j_peak <= 10;
+
     activeVals.forEach((v, i) => {
+      if (!Number.isFinite(v)) return;
       const j = i + 1;
       const px = xOf(j);
       const py = yOf(v);
-      ctx.fillStyle = j === d.co_j_peak ? th.emerald : th.accent;
+      const isPeak = validPeak && j === d.co_j_peak;
+      ctx.fillStyle = isPeak ? th.emerald : th.accent;
       ctx.beginPath();
-      ctx.arc(px, py, j === d.co_j_peak ? 5.6 : 4.0, 0, Math.PI * 2);
+      ctx.arc(px, py, isPeak ? 5.6 : 4.0, 0, Math.PI * 2);
       ctx.fill();
       ctx.strokeStyle = th.panelBg;
       ctx.lineWidth = 1.4;
@@ -1694,14 +1972,19 @@ export class PdrAstrochemModal {
     });
 
     // J_peak callout
-    const peakIdx = Math.max(0, Math.min(9, d.co_j_peak - 1));
-    const peakX = xOf(d.co_j_peak);
-    const peakY = yOf(activeVals[peakIdx]);
-    ctx.fillStyle = th.emerald;
-    ctx.font = `700 10.5px ${UI_MONO}`;
-    ctx.textAlign = d.co_j_peak >= 8 ? 'right' : 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(`Jpeak = ${d.co_j_peak}-${d.co_j_peak - 1}`, peakX, Math.max(m.t + 16, peakY - 9));
+    if (validPeak && activeVals.length > 0) {
+      const peakIdx = Math.max(0, Math.min(activeVals.length - 1, d.co_j_peak - 1));
+      const peakVal = activeVals[peakIdx];
+      if (Number.isFinite(peakVal)) {
+        const peakX = xOf(d.co_j_peak);
+        const peakY = yOf(peakVal);
+        ctx.fillStyle = th.emerald;
+        ctx.font = `700 10.5px ${UI_MONO}`;
+        ctx.textAlign = d.co_j_peak >= 8 ? 'right' : 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(`Jpeak = ${d.co_j_peak}-${d.co_j_peak - 1}`, peakX, Math.max(m.t + 16, peakY - 9));
+      }
+    }
     ctx.restore();
 
     // Axes frame
@@ -1752,9 +2035,9 @@ export class PdrAstrochemModal {
     ctx.restore();
 
     const legItems = [
-      { label: `Active Model (Jpeak=${d.co_j_peak})`, color: th.accent },
-      ...d.sled_templates.map((tpl, idx) => ({
-        label: tpl.label,
+      { label: `Active Model (Jpeak=${validPeak ? d.co_j_peak : '\u2014'})`, color: th.accent },
+      ...templates.map((tpl, idx) => ({
+        label: tpl?.label ?? 'Template',
         color: tplColors[idx % tplColors.length],
         dashed: true,
       })),
@@ -1778,11 +2061,15 @@ export class PdrAstrochemModal {
 
     const xOf = (j: number) => m.l + ((j - 1) / 9) * pw;
 
-    let maxT = Math.max(d.t_mol_lvg_k * 1.15, 30);
+    const sled = Array.isArray(d.co_sled) ? d.co_sled : [];
+    const safeTMol = Number.isFinite(d.t_mol_lvg_k) ? d.t_mol_lvg_k : 30;
+    let maxT = Math.max(safeTMol * 1.15, 30);
     let maxTau = 2.0;
-    for (const tr of d.co_sled) {
-      maxT = Math.max(maxT, tr.t_ex_k * 1.15, tr.t_r_k * 1.15);
-      maxTau = Math.max(maxTau, tr.tau);
+    for (const tr of sled) {
+      if (!tr) continue;
+      if (Number.isFinite(tr.t_ex_k)) maxT = Math.max(maxT, tr.t_ex_k * 1.15);
+      if (Number.isFinite(tr.t_r_k)) maxT = Math.max(maxT, tr.t_r_k * 1.15);
+      if (Number.isFinite(tr.tau)) maxTau = Math.max(maxTau, tr.tau);
     }
     const logTMin = Math.log10(2.0);
     const logTMax = Math.max(2.0, Math.log10(maxT * 1.25));
@@ -1815,31 +2102,42 @@ export class PdrAstrochemModal {
     }
 
     // Horizontal reference lines: T_mol (LTE ceiling) and T_CMB (background floor)
-    const yTkin = yTOf(d.t_mol_lvg_k);
-    ctx.save();
-    ctx.strokeStyle = th.amber;
-    ctx.lineWidth = 1.2;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(m.l, yTkin);
-    ctx.lineTo(m.l + pw, yTkin);
-    ctx.stroke();
-    ctx.fillStyle = th.amber;
-    ctx.font = `600 9.8px ${UI_MONO}`;
-    ctx.textAlign = 'right';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText(`LTE Tkin = ${d.t_mol_lvg_k.toFixed(0)} K`, m.l + pw - 6, yTkin - 3);
-    ctx.restore();
+    if (Number.isFinite(d.t_mol_lvg_k)) {
+      const yTkin = yTOf(d.t_mol_lvg_k);
+      ctx.save();
+      ctx.strokeStyle = th.amber;
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(m.l, yTkin);
+      ctx.lineTo(m.l + pw, yTkin);
+      ctx.stroke();
+      ctx.fillStyle = th.amber;
+      ctx.font = `600 9.8px ${UI_MONO}`;
+      ctx.textAlign = 'right';
+      ctx.textBaseline = 'bottom';
+      ctx.fillText(`LTE Tkin = ${safeFixed(d.t_mol_lvg_k, 0)} K`, m.l + pw - 6, yTkin - 3);
+      ctx.restore();
+    }
 
     // T_ex(J) curve (left axis)
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    d.co_sled.forEach((tr, i) => {
+    let texStarted = false;
+    sled.forEach((tr) => {
+      if (!tr || !Number.isFinite(tr.j_upper) || !Number.isFinite(tr.t_ex_k)) {
+        texStarted = false;
+        return;
+      }
       const px = xOf(tr.j_upper);
       const py = yTOf(tr.t_ex_k);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!texStarted) {
+        ctx.moveTo(px, py);
+        texStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
@@ -1848,11 +2146,20 @@ export class PdrAstrochemModal {
     ctx.lineWidth = 2.1;
     ctx.setLineDash([5, 3]);
     ctx.beginPath();
-    d.co_sled.forEach((tr, i) => {
+    let trStarted = false;
+    sled.forEach((tr) => {
+      if (!tr || !Number.isFinite(tr.j_upper) || !Number.isFinite(tr.t_r_k)) {
+        trStarted = false;
+        return;
+      }
       const px = xOf(tr.j_upper);
       const py = yTOf(Math.max(tr.t_r_k, 2.0));
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!trStarted) {
+        ctx.moveTo(px, py);
+        trStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
     ctx.setLineDash([]);
@@ -1861,24 +2168,37 @@ export class PdrAstrochemModal {
     ctx.strokeStyle = th.rose;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    d.co_sled.forEach((tr, i) => {
+    let tauStarted = false;
+    sled.forEach((tr) => {
+      if (!tr || !Number.isFinite(tr.j_upper) || !Number.isFinite(tr.tau)) {
+        tauStarted = false;
+        return;
+      }
       const px = xOf(tr.j_upper);
       const py = yTauOf(tr.tau);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!tauStarted) {
+        ctx.moveTo(px, py);
+        tauStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
-    d.co_sled.forEach((tr) => {
-      ctx.fillStyle = th.cyan;
-      ctx.beginPath();
-      ctx.arc(xOf(tr.j_upper), yTOf(tr.t_ex_k), 3.4, 0, Math.PI * 2);
-      ctx.fill();
-
-      ctx.fillStyle = th.rose;
-      ctx.beginPath();
-      ctx.arc(xOf(tr.j_upper), yTauOf(tr.tau), 3.1, 0, Math.PI * 2);
-      ctx.fill();
+    sled.forEach((tr) => {
+      if (!tr || !Number.isFinite(tr.j_upper)) return;
+      if (Number.isFinite(tr.t_ex_k)) {
+        ctx.fillStyle = th.cyan;
+        ctx.beginPath();
+        ctx.arc(xOf(tr.j_upper), yTOf(tr.t_ex_k), 3.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (Number.isFinite(tr.tau)) {
+        ctx.fillStyle = th.rose;
+        ctx.beginPath();
+        ctx.arc(xOf(tr.j_upper), yTauOf(tr.tau), 3.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
     });
 
     // Axes frame
@@ -2000,15 +2320,21 @@ export class PdrAstrochemModal {
     }
 
     // Empirical ALMA / Herschel benchmark galaxies
+    const obsList = Array.isArray(d.obs_benchmarks) ? d.obs_benchmarks : [];
+    const scorecard = Array.isArray(d.benchmark_scorecard) ? d.benchmark_scorecard : [];
     if (this.showObsOverlay) {
-      for (const obs of d.obs_benchmarks) {
+      for (const obs of obsList) {
+        if (!obs || !Number.isFinite(obs.log10_g0_over_n) || !Number.isFinite(obs.log10_cii_over_fir)) {
+          continue;
+        }
         const px = xOf(obs.log10_g0_over_n);
         const py = yOf(obs.log10_cii_over_fir);
-        const col = obs.category.includes('ULIRG')
+        const cat = typeof obs.category === 'string' ? obs.category : '';
+        const col = cat.includes('ULIRG')
           ? th.rose
-          : obs.category.includes('Low-Z')
+          : cat.includes('Low-Z')
             ? th.emerald
-            : obs.category.includes('Starburst')
+            : cat.includes('Starburst')
               ? th.orange
               : th.cyan;
         ctx.fillStyle = col;
@@ -2023,12 +2349,20 @@ export class PdrAstrochemModal {
         ctx.font = `500 9.5px ${UI_SANS}`;
         ctx.textAlign = px > m.l + pw * 0.72 ? 'right' : 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(obs.name, px + (px > m.l + pw * 0.72 ? -7 : 7), py);
+        ctx.fillText(typeof obs.name === 'string' ? obs.name : '', px + (px > m.l + pw * 0.72 ? -7 : 7), py);
       }
     }
 
     // 5 live model presets as hollow diamonds
-    for (const row of d.benchmark_scorecard) {
+    for (const row of scorecard) {
+      if (
+        !row ||
+        !Number.isFinite(row.log10_g0) ||
+        !Number.isFinite(row.log10_nh_cm3) ||
+        !Number.isFinite(row.log10_cii_over_fir)
+      ) {
+        continue;
+      }
       const px = xOf(row.log10_g0 - row.log10_nh_cm3);
       const py = yOf(row.log10_cii_over_fir);
       ctx.save();
@@ -2045,16 +2379,18 @@ export class PdrAstrochemModal {
     }
 
     // Active model star
-    const actX = xOf(d.log10_g0_over_n);
-    const actY = yOf(d.log10_cii_over_fir);
-    ctx.save();
-    ctx.fillStyle = th.accent;
-    ctx.strokeStyle = th.panelBg;
-    ctx.lineWidth = 1.6;
-    drawStar(ctx, actX, actY, 5, 8.5, 4.0);
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
+    if (Number.isFinite(d.log10_g0_over_n) && Number.isFinite(d.log10_cii_over_fir)) {
+      const actX = xOf(d.log10_g0_over_n);
+      const actY = yOf(d.log10_cii_over_fir);
+      ctx.save();
+      ctx.fillStyle = th.accent;
+      ctx.strokeStyle = th.panelBg;
+      ctx.lineWidth = 1.6;
+      drawStar(ctx, actX, actY, 5, 8.5, 4.0);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Axes frame
     ctx.strokeStyle = th.border;
@@ -2170,15 +2506,20 @@ export class PdrAstrochemModal {
     }
 
     // Empirical observations
+    const obsList = Array.isArray(d.obs_benchmarks) ? d.obs_benchmarks : [];
     if (this.showObsOverlay) {
-      for (const obs of d.obs_benchmarks) {
+      for (const obs of obsList) {
+        if (!obs || !Number.isFinite(obs.hcn_over_co) || !Number.isFinite(obs.oi63_over_cii158)) {
+          continue;
+        }
         const px = xOf(obs.hcn_over_co);
         const py = yOf(obs.oi63_over_cii158);
-        const col = obs.category.includes('ULIRG')
+        const cat = typeof obs.category === 'string' ? obs.category : '';
+        const col = cat.includes('ULIRG')
           ? th.rose
-          : obs.category.includes('Low-Z')
+          : cat.includes('Low-Z')
             ? th.emerald
-            : obs.category.includes('Starburst')
+            : cat.includes('Starburst')
               ? th.orange
               : th.cyan;
         ctx.fillStyle = col;
@@ -2193,32 +2534,34 @@ export class PdrAstrochemModal {
         ctx.font = `500 9.5px ${UI_SANS}`;
         ctx.textAlign = px > m.l + pw * 0.68 ? 'right' : 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(obs.name, px + (px > m.l + pw * 0.68 ? -7 : 7), py);
+        ctx.fillText(typeof obs.name === 'string' ? obs.name : '', px + (px > m.l + pw * 0.68 ? -7 : 7), py);
       }
     }
 
     // Active model star + HCO+/HCN readout
-    const actX = xOf(d.hcn_over_co);
-    const actY = yOf(d.oi63_over_cii158);
-    ctx.save();
-    ctx.fillStyle = th.accent;
-    ctx.strokeStyle = th.panelBg;
-    ctx.lineWidth = 1.6;
-    drawStar(ctx, actX, actY, 5, 8.8, 4.1);
-    ctx.fill();
-    ctx.stroke();
+    if (Number.isFinite(d.hcn_over_co) && Number.isFinite(d.oi63_over_cii158)) {
+      const actX = xOf(d.hcn_over_co);
+      const actY = yOf(d.oi63_over_cii158);
+      ctx.save();
+      ctx.fillStyle = th.accent;
+      ctx.strokeStyle = th.panelBg;
+      ctx.lineWidth = 1.6;
+      drawStar(ctx, actX, actY, 5, 8.8, 4.1);
+      ctx.fill();
+      ctx.stroke();
 
-    ctx.fillStyle = th.accent;
-    ctx.font = `700 10px ${UI_MONO}`;
-    ctx.textAlign = actX > m.l + pw * 0.55 ? 'right' : 'left';
-    const placeBelow = actY < m.t + 36;
-    ctx.textBaseline = placeBelow ? 'top' : 'bottom';
-    ctx.fillText(
-      `Active (HCO+/HCN=${d.hcop_over_hcn.toFixed(2)})`,
-      actX + (actX > m.l + pw * 0.55 ? -10 : 10),
-      placeBelow ? actY + 10 : actY - 8,
-    );
-    ctx.restore();
+      ctx.fillStyle = th.accent;
+      ctx.font = `700 10px ${UI_MONO}`;
+      ctx.textAlign = actX > m.l + pw * 0.55 ? 'right' : 'left';
+      const placeBelow = actY < m.t + 36;
+      ctx.textBaseline = placeBelow ? 'top' : 'bottom';
+      ctx.fillText(
+        `Active (HCO+/HCN=${safeFixed(d.hcop_over_hcn, 2)})`,
+        actX + (actX > m.l + pw * 0.55 ? -10 : 10),
+        placeBelow ? actY + 10 : actY - 8,
+      );
+      ctx.restore();
+    }
 
     // Axes frame
     ctx.strokeStyle = th.border;
@@ -2257,66 +2600,77 @@ export class PdrAstrochemModal {
     const d = this.data;
     if (!d) return;
 
-    this.benchBodyEl.innerHTML = d.benchmark_scorecard
-      .map((row) => {
-        const isAct = row.preset_id === this.preset;
-        const pillCls = row.xray_flux_cgs >= 5 ? 'pdr-pill-xdr' : 'pdr-pill-pdr';
-        return `
-          <tr class="pdr-row-click ${isAct ? 'pdr-row-highlight' : ''}" data-preset-id="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isAct}">
-            <td><strong>${escapeHtml(row.name)}</strong></td>
-            <td><span class="pdr-regime-pill ${pillCls}">${escapeHtml(row.regime)}</span></td>
-            <td class="mono">${row.log10_nh_cm3.toFixed(2)}</td>
-            <td class="mono">${row.log10_g0.toFixed(2)}</td>
-            <td class="mono">${row.metallicity_zsun.toFixed(2)}</td>
-            <td class="mono">${row.xray_flux_cgs.toFixed(1)}</td>
-            <td class="mono">${row.av_h2_mag.toFixed(2)}</td>
-            <td class="mono">${row.av_co_mag.toFixed(2)}</td>
-            <td class="mono">${(row.co_dark_h2_fraction * 100).toFixed(1)}%</td>
-            <td class="mono"><strong>${row.alpha_co.toFixed(2)}</strong></td>
-            <td class="mono">J=${row.co_j_peak}-${row.co_j_peak - 1}</td>
-            <td class="mono">${row.t_gas_av10_k.toFixed(0)} K</td>
-            <td class="mono">${row.log10_cii_over_fir.toFixed(2)}</td>
-            <td class="mono">${row.hcn_over_co.toFixed(3)}</td>
+    const scorecard = Array.isArray(d.benchmark_scorecard) ? d.benchmark_scorecard : [];
+    if (this.benchBodyEl) {
+      this.benchBodyEl.innerHTML = scorecard.length > 0
+        ? scorecard
+            .map((row) => {
+              const pid = typeof row.preset_id === 'string' && hasOwnPreset(row.preset_id) ? row.preset_id : null;
+              const isAct = pid === this.preset;
+              const pillCls = Number.isFinite(row.xray_flux_cgs) && row.xray_flux_cgs >= 5 ? 'pdr-pill-xdr' : 'pdr-pill-pdr';
+              const darkPct = safeScaledFixed(row.co_dark_h2_fraction, 100, 1);
+              return `
+          <tr class="pdr-row-click ${isAct ? 'pdr-row-highlight' : ''}" ${pid ? `data-preset-id="${escapeHtml(pid)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isAct}"` : ''}>
+            <td><strong>${escapeHtml(row.name ?? '')}</strong></td>
+            <td><span class="pdr-regime-pill ${pillCls}">${escapeHtml(row.regime ?? '')}</span></td>
+            <td class="mono">${safeFixed(row.log10_nh_cm3, 2)}</td>
+            <td class="mono">${safeFixed(row.log10_g0, 2)}</td>
+            <td class="mono">${safeFixed(row.metallicity_zsun, 2)}</td>
+            <td class="mono">${safeFixed(row.xray_flux_cgs, 1)}</td>
+            <td class="mono">${safeFixed(row.av_h2_mag, 2)}</td>
+            <td class="mono">${safeFixed(row.av_co_mag, 2)}</td>
+            <td class="mono">${darkPct === '\u2014' ? '\u2014' : `${darkPct}%`}</td>
+            <td class="mono"><strong>${safeFixed(row.alpha_co, 2)}</strong></td>
+            <td class="mono">${fmtCoPeakCompact(row.co_j_peak)}</td>
+            <td class="mono">${safeFixed(row.t_gas_av10_k, 0)} K</td>
+            <td class="mono">${safeFixed(row.log10_cii_over_fir, 2)}</td>
+            <td class="mono">${safeFixed(row.hcn_over_co, 3)}</td>
           </tr>
         `;
-      })
-      .join('');
+            })
+            .join('')
+        : '<tr><td colspan="14">No benchmark environments available.</td></tr>';
+    }
 
-    this.budgetCardEl.innerHTML = `
+    if (this.budgetCardEl) {
+      const activeDarkPct = safeScaledFixed(d.co_dark_h2_fraction, 100, 1);
+      this.budgetCardEl.innerHTML = `
       <div class="pdr-diag-head">
         <span class="pdr-diag-title">Active &#945;<sub>CO</sub> &amp; Molecular Gas Scorecard</span>
-        <span class="pdr-badge mono">${escapeHtml(d.regime_classification)}</span>
+        <span class="pdr-badge mono">${escapeHtml(d.regime_classification ?? '')}</span>
       </div>
       <div class="pdr-diag-grid">
         <div class="pdr-diag-stat">
           <span class="pdr-diag-k">&#945;<sub>CO</sub> Conversion Factor</span>
-          <span class="pdr-diag-v mono">${d.alpha_co.toFixed(2)} M<sub>&#9737;</sub> (K km s<sup>-1</sup> pc<sup>2</sup>)<sup>-1</sup></span>
+          <span class="pdr-diag-v mono">${safeFixed(d.alpha_co, 2)} M<sub>&#9737;</sub> (K km s<sup>-1</sup> pc<sup>2</sup>)<sup>-1</sup></span>
         </div>
         <div class="pdr-diag-stat">
           <span class="pdr-diag-k">X<sub>CO</sub> Column Factor</span>
-          <span class="pdr-diag-v mono">${d.x_co_1e20.toFixed(2)} x 10<sup>20</sup> cm<sup>-2</sup> (K km s<sup>-1</sup>)<sup>-1</sup></span>
+          <span class="pdr-diag-v mono">${safeFixed(d.x_co_1e20, 2)} x 10<sup>20</sup> cm<sup>-2</sup> (K km s<sup>-1</sup>)<sup>-1</sup></span>
         </div>
         <div class="pdr-diag-stat">
           <span class="pdr-diag-k">CO-Dark H<sub>2</sub> Mass Fraction</span>
-          <span class="pdr-diag-v mono">${(d.co_dark_h2_fraction * 100).toFixed(1)}% (&#916;A<sub>V</sub> = ${d.av_co_dark_width_mag.toFixed(2)} mag)</span>
+          <span class="pdr-diag-v mono">${activeDarkPct === '\u2014' ? '\u2014' : `${activeDarkPct}%`} (&#916;A<sub>V</sub> = ${safeFixed(d.av_co_dark_width_mag, 2)} mag)</span>
         </div>
         <div class="pdr-diag-stat">
           <span class="pdr-diag-k">LVG Molecular Core (T<sub>mol</sub> / n<sub>H2</sub>)</span>
-          <span class="pdr-diag-v mono">${d.t_mol_lvg_k.toFixed(1)} K / ${d.n_h2_lvg_cm3.toExponential(2)} cm<sup>-3</sup></span>
+          <span class="pdr-diag-v mono">${safeFixed(d.t_mol_lvg_k, 1)} K / ${safeExp(d.n_h2_lvg_cm3, 2)} cm<sup>-3</sup></span>
         </div>
         <div class="pdr-diag-stat">
           <span class="pdr-diag-k">HCN(1-0) / CO(1-0), HCO<sup>+</sup> / HCN</span>
-          <span class="pdr-diag-v mono">${d.hcn_over_co.toFixed(3)}, ${d.hcop_over_hcn.toFixed(2)}</span>
+          <span class="pdr-diag-v mono">${safeFixed(d.hcn_over_co, 3)}, ${safeFixed(d.hcop_over_hcn, 2)}</span>
         </div>
         <div class="pdr-diag-stat">
           <span class="pdr-diag-k">[O I] 145 / 63, [C I] 609 / CO(1-0)</span>
-          <span class="pdr-diag-v mono">${d.oi145_over_oi63.toFixed(3)}, ${d.ci609_over_co10.toFixed(1)}</span>
+          <span class="pdr-diag-v mono">${safeFixed(d.oi145_over_oi63, 3)}, ${safeFixed(d.ci609_over_co10, 1)}</span>
         </div>
       </div>
     `;
+    }
 
-    const refs = this.benchmarks?.bibtex_refs ?? [];
-    this.refsCardEl.innerHTML = `
+    if (this.refsCardEl) {
+      const refs = Array.isArray(this.benchmarks?.bibtex_refs) ? this.benchmarks.bibtex_refs : [];
+      this.refsCardEl.innerHTML = `
       <div class="pdr-diag-head">
         <span class="pdr-diag-title">Astrochemistry &amp; LVG Literature References</span>
       </div>
@@ -2326,7 +2680,7 @@ export class PdrAstrochemModal {
             ? refs
                 .map(
                   (r) =>
-                    `<div class="pdr-ref-item"><strong>[${escapeHtml(r.key)}]</strong>${escapeHtml(r.citation)}</div>`,
+                    `<div class="pdr-ref-item"><strong>[${escapeHtml(r.key ?? '')}]</strong> ${escapeHtml(r.citation ?? '')}</div>`,
                 )
                 .join('')
             : this.benchAbortCtrl
@@ -2339,6 +2693,7 @@ export class PdrAstrochemModal {
         }
       </div>
     `;
+    }
   }
 
 }
