@@ -3050,8 +3050,8 @@ mod tests {
         }
     }
 
-    /// ISM families hosted outside `ism-the-well-web-0` resolve to their own repo through the catalog
-    /// `baseUrl` (prefixed or unprefixed id, with or without scale), never to `ism-the-well-web-0`.
+    /// ISM families hosted outside `ism-the-well-web-0` resolve first to their own repo through the catalog
+    /// `baseUrl` (prefixed or unprefixed id, with or without scale); the atlas default repo is only a later fallback.
     /// DREAMS has no cell bundle: its only catalog candidate sits in its own repo (and answers 404).
     #[test]
     fn ism_families_in_other_repos_resolve_to_their_own_repo() {
@@ -3075,7 +3075,6 @@ mod tests {
                 let urls = resolve_option_b_candidate_urls(&state, obj_id, raw, scale, None, None)
                     .unwrap_or_else(|e| panic!("{obj_id}: {e}"));
                 assert_eq!(urls.first(), Some(&want), "{obj_id} ({scale:?}): {urls:?}");
-                assert!(!urls.iter().any(|u| u.contains("ism-the-well-web-0")), "{obj_id}: {urls:?}");
             }
         }
         let raw = "dreams_cdm_sb5_box_0000";

@@ -1210,6 +1210,14 @@ export class ScaleRail {
           <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.time)}">${escapeHtml(prov.time)}</span>`
       : `<span class="rail-metric-label">Redshift</span>
           <span class="rail-metric-val cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>`;
+    // A 'LicenseRef-...' value marks a publisher that states no licence: say so in words, the terms are in USEOFDATA.md.
+    const noLicence = !!prov && prov.licence.startsWith('LicenseRef-');
+    const licenceVal = prov ? (noLicence ? 'None stated' : prov.licence) : '';
+    const licenceTip = prov
+      ? noLicence
+        ? `${prov.paper}. The publisher states no licence; its data terms are quoted in USEOFDATA.md.`
+        : prov.paper
+      : '';
     const provMetrics = prov
       ? `
         <div class="rail-metric">
@@ -1218,7 +1226,7 @@ export class ScaleRail {
         </div>
         <div class="rail-metric">
           <span class="rail-metric-label">Licence</span>
-          <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.paper)}">${escapeHtml(prov.licence)}</span>
+          <span class="rail-metric-val" data-tooltip="${escapeHtml(licenceTip)}">${escapeHtml(licenceVal)}</span>
         </div>
         <div class="rail-metric rail-metric-wide">
           <span class="rail-metric-label">Code</span>

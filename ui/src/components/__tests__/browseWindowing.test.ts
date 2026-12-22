@@ -82,7 +82,7 @@ describe('Browse list windowing', () => {
       assert.equal(store.get().activeObject.id, focused.dataset.objectId);
       assert.equal(rows(list).filter((o) => o.tabIndex === 0).length, 1);
       key('ArrowUp');
-      assert.equal((document.activeElement as HTMLElement).getAttribute('aria-posinset'), '506');
+      assert.equal((document.activeElement as HTMLElement).getAttribute('aria-posinset'), '518');
       key('Home');
       assert.equal((document.activeElement as HTMLElement).getAttribute('aria-posinset'), '1');
       assert.equal(list.scrollTop, 0, 'Home scrolls back to the top');

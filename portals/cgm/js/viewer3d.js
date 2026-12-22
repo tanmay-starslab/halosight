@@ -1182,7 +1182,9 @@ void main() {
 
   /* ---- state ---- */
   let species = null, wanted = null, mode = "integral", emisLine = CLOUDY_DEFAULT_LINE, loadTok = 0;
-  const layer = {stars: !mobile && !!manifest?.stars, dust: true, dustLaw: "skirt", dustStrength: 1.0, gasMix: 0.85, starMix: 0.9, Q: manifest?.stars?.display?.Q ?? 8, mu0: STAR_DEFAULT.mu0, sat: STAR_DEFAULT.sat,
+  /* a pack can list a stars block with no cube level (DREAMS: gas only): then there is no star layer, legend line or control */
+  const hasStars = !!(manifest?.stars && (!Array.isArray(manifest.stars.levels) || manifest.stars.levels.length > 0));
+  const layer = {stars: !mobile && hasStars, dust: true, dustLaw: "skirt", dustStrength: 1.0, gasMix: 0.85, starMix: 0.9, Q: manifest?.stars?.display?.Q ?? 8, mu0: STAR_DEFAULT.mu0, sat: STAR_DEFAULT.sat,
     starCrispness: 1.0, starPointSize: 1.0, starBloom: 0.0,
     balance: manifest?.stars?.display?.balance ?? [1, 1, 1]};
   const effectiveStarLodC = () => LOD_C.stars / Math.max(0.5, Math.min(2.0, layer.starCrispness / Math.max(0.5, layer.starPointSize)));
@@ -1359,7 +1361,7 @@ void main() {
   /* final (cold first load): the keys the current view uses, in load priority (vizdata.viewPlan): field L0 (+ nH weights for
      T / Z), L1, the star level, then L2 / S2 / S0 only when the view resolves them; other fields only once selected */
   function needed(k = wanted || species) {
-    const plan = viewPlan({ratio: ratios(k), hVisKpc: hVis(), mobile, stars: layer.stars && !!manifest.stars,
+    const plan = viewPlan({ratio: ratios(k), hVisKpc: hVis(), mobile, stars: layer.stars && hasStars,
       hasL3: !!manifest?.levels?.L3, hasL4: !!manifest?.levels?.L4,
       halfL0: half("L0"), halfL2: half("L2"), halfL3: half("L3")}), keys = [];
     for (const [kind, L] of plan.order) {
@@ -1901,7 +1903,7 @@ void main() {
     return true;
   }
   function setStars(o = {}) {
-    if (o.on !== undefined) layer.stars = !!o.on && !!manifest?.stars;
+    if (o.on !== undefined) layer.stars = !!o.on && hasStars;
     if (o.dust !== undefined) layer.dust = !!o.dust;
     if (o.dustLaw && DUST_LAWS[o.dustLaw]) layer.dustLaw = o.dustLaw;
     const dustStr = o.dustStrength ?? o.dustOpacity;
@@ -2222,7 +2224,7 @@ void main() {
       sp.style.left = Math.min(96, Math.max(4, 100 * (v - lo) / span)) + "%"; sp.textContent = (v < -1e-9 ? "−" : "") + Math.abs(+v.toFixed(1)); tk.appendChild(sp); }
     legendTail(L); }
   function legendTail(L) {
-    const stl = L.querySelector(".st"); stl.hidden = !layer.stars; L.querySelector(".off").hidden = layer.stars || !manifest.stars; lastMuTxt = ""; starLegend();
+    const stl = L.querySelector(".st"); stl.hidden = !layer.stars; L.querySelector(".off").hidden = layer.stars || !hasStars; lastMuTxt = ""; starLegend();
     /* final: with the gas layer at 0 the gas colour bar describes nothing on screen: hide it (and the legend, if stars are off too) */
     const gasOn = layer.gasMix > 0; for (const s2 of [".ttl", ".bar", ".ticks"]) L.querySelector(s2).hidden = !gasOn;
     if (!gasOn) { L.querySelector(".ends").hidden = true; L.querySelector(".off").hidden = true; if (!layer.stars) L.hidden = true; } }
@@ -2855,7 +2857,7 @@ void main() {
   for (const c of CMAPS) { const o = document.createElement("option"); o.value = c; o.textContent = c; q("#v3-cmap").appendChild(o); }
   for (const i of ctlBox.querySelectorAll('input[name="v3-mode"]')) i.disabled = !manifest;
   for (const id of ["#v3-lo", "#v3-hi", "#v3-op", "#v3-cmap", "#v3-gasmix", "#v3-starmix", "#v3-mu0", "#v3-stars", "#v3-dust", "#v3-dust-law", "#v3-vw", "#v3-weight", "#v3-emis-line"]) q(id).disabled = !manifest;
-  if (!manifest?.stars) for (const id of ["#v3-stars", "#v3-starmix", "#v3-mu0", "#v3-dust", "#v3-dust-law"]) q(id).disabled = true;
+  if (!hasStars) for (const id of ["#v3-stars", "#v3-starmix", "#v3-mu0", "#v3-dust", "#v3-dust-law"]) q(id).disabled = true;
   q("#v3-species").addEventListener("change", ev => { if (ev.target.name === "v3-species" && ev.target.checked) { sfx("select"); if (mode === "emission") setMode("integral"); setSpecies(ev.target.value); } });
   q("#v3-mode").addEventListener("change", ev => { if (ev.target.name === "v3-mode" && ev.target.checked) { sfx("select"); setMode(ev.target.value); } });
   q("#v3-emis-line").addEventListener("change", ev => { sfx("select"); setEmissionLine(ev.target.value); });
