@@ -110,20 +110,20 @@ describe('Settings search', () => {
   it('has focus on open, and / or Ctrl+F returns to it', async () => {
     await withModal((el, modal) => {
       const input = el.querySelector<HTMLInputElement>('[data-slot="settings-search"]')!;
-      assert.equal(document.activeElement, input);
+      assert.ok(document.activeElement === input);
       const tab = el.querySelector<HTMLElement>('#cgs-settings-tab-terminal')!;
       for (const init of [{ key: '/' }, { key: 'f', ctrlKey: true }, { key: 'f', metaKey: true }]) {
         tab.focus();
         const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
         tab.dispatchEvent(ev);
-        assert.equal(document.activeElement, input, JSON.stringify(init));
+        assert.ok(document.activeElement === input, JSON.stringify(init));
         assert.equal(ev.defaultPrevented, true);
       }
       modal.setTab('data_hpc');
       const text = el.querySelector<HTMLInputElement>('[data-setting-input="slurmPartition"]')!;
       text.focus();
       text.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
-      assert.equal(document.activeElement, text, 'a slash typed into a field stays there');
+      assert.ok(document.activeElement === text, 'a slash typed into a field stays there');
     });
   });
 
@@ -206,7 +206,7 @@ describe('Settings reset per row', () => {
       assert.equal(settingsStore.get().cacheQuotaMb, 1024);
       assert.equal(settingsStore.get().slurmCores, 16);
       assert.ok(btn.closest('[data-search-row]')!.contains(document.activeElement));
-      assert.notEqual(document.activeElement, btn);
+      assert.ok(document.activeElement !== btn);
       await new Promise((r) => setTimeout(r, 20));
       assert.ok(calls.some((c) => /1024/.test(c)), calls.join());
     });
