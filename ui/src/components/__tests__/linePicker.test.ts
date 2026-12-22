@@ -67,7 +67,7 @@ describe('LinePicker popover', () => {
         ['Hydrogen', 'Carbon', 'Nitrogen', 'Oxygen', 'Neon', 'Magnesium', 'Silicon', 'Iron'],
       );
       const row = picker.el.querySelector('[data-lp-row="OVI_1032"]')!;
-      assert.match(row.textContent ?? '', /O VI 1032\s+1031\.93 Å\s+f 0\.133/);
+      assert.match(row.textContent ?? '', /O VI 1032\s+1031\.93 Å\s+f0\.133/);
       assert.equal(row.querySelector('[data-lp-star]')?.getAttribute('data-tooltip'), 'Favorite');
       assert.equal(picker.el.querySelectorAll('[title]').length, 0);
       assert.equal(picker.el.querySelector('[data-lp="status"]')?.textContent, 'All 16 shown');
@@ -216,10 +216,12 @@ describe('LinePicker popover', () => {
       const picker = new LinePicker({ onChange: () => {} });
       document.body.appendChild(picker.el);
       picker.setLines(
-        [{ id: 'XI_1', ion: 'XI', element: 'X', label: '<img src=x onerror=1>', wavelengthA: 1, band: 'UV', availability: 'on-the-fly', tag: '<b>on the fly</b>' }],
+        [{ id: 'XI_1', ion: 'XI', element: 'X', label: '<b>X I</b> 1', wavelengthA: 1, band: 'UV', availability: 'on-the-fly', tag: '<b>on the fly</b>' }],
         0,
       );
-      assert.equal(picker.el.querySelector('img'), null);
+      assert.equal(picker.el.querySelector('.line-picker-name b'), null);
+      assert.equal(picker.el.querySelector('.line-picker-name')?.textContent, '<b>X I</b> 1');
+      assert.equal(picker.el.querySelector('[data-lp-star]')?.getAttribute('aria-label'), 'Favorite <b>X I</b> 1');
       assert.equal(picker.el.querySelector('.line-picker-tag b'), null);
       assert.equal(picker.el.querySelector('.line-picker-tag')?.textContent, '<b>on the fly</b>');
       // An on-the-fly line is selectable: the tag is the only difference in the row.

@@ -239,7 +239,7 @@ export class LinePicker {
           <input type="checkbox" data-lp-line="${id}" />
           <span class="line-picker-name">${label}</span>
           <span class="line-picker-num mono">${formatWavelength(l.wavelengthA)}</span>
-          ${l.fOsc !== undefined ? `<span class="line-picker-num mono"><i>f</i> ${l.fOsc.toPrecision(3)}</span>` : ''}
+          ${l.fOsc !== undefined ? `<span class="line-picker-num mono"><i>f</i>${l.fOsc.toPrecision(3)}</span>` : ''}
           ${l.tag ? `<span class="line-picker-tag">${escapeHtml(l.tag)}</span>` : ''}
         </label>
         <button type="button" class="line-picker-star" data-lp-star="${id}" aria-pressed="false" aria-label="Favorite ${label}" data-tooltip="Favorite" tabindex="-1">★</button>

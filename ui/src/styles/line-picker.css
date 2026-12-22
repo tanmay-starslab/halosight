@@ -4,16 +4,31 @@
   display: inline-flex;
 }
 
+/* Fixed widths: the labels change with the selection ("Lines", "3 lines", "All 16") and must not move the row. */
+.spectra-row-context .line-picker-btn {
+  min-width: 66px;
+  justify-content: center;
+}
+
+.spectra-row-context [data-slot='all-band-btn'] {
+  min-width: 50px;
+  justify-content: center;
+}
+
+.line-picker-btn.is-filtered {
+  color: var(--accent-text);
+}
+
+/* Positioned against the spectra toolbar, like the controls popover, so it never leaves a narrow pane. */
 .line-picker {
   position: absolute;
   top: calc(100% + 7px);
-  left: 0;
-  width: min(348px, calc(100vw - 32px));
+  left: 8px;
+  width: min(348px, calc(100% - 16px), calc(100vw - 32px));
   padding: 10px;
   border-radius: 12px;
-  background: var(--bg-glass-strong);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
+  /* Opaque: a dense list stays readable over the spectra without relying on backdrop blur. */
+  background: var(--bg-surface-2);
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-modal);
   display: flex;
@@ -138,9 +153,8 @@
   cursor: pointer;
 }
 
+/* The 26px label is the pointer target; the box keeps its native size. */
 .line-picker-pick input {
-  width: 14px;
-  height: 14px;
   margin: 0;
   flex: none;
   accent-color: var(--accent-text);
@@ -158,6 +172,10 @@
   flex: none;
   font-size: 11px;
   color: var(--text-muted);
+}
+
+.line-picker-num i {
+  margin-right: 3px;
 }
 
 .line-picker-tag {

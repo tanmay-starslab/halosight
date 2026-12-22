@@ -2266,7 +2266,7 @@ export class SpectraPane {
   private handleWindowKeyDown(e: KeyboardEvent): void {
     if (this.zoomModal?.isOpen()) return;
     if (e.key === 'Escape' && e.defaultPrevented) return;
-    if (this.linePicker.isOpen()) {
+    if (this.linePicker?.isOpen()) {
       if (e.key === 'Escape' && !hasOpenModalOverlay(this.linePicker.el)) {
         consumeEscapeEvent(e);
         this.linePicker.close();
@@ -4059,7 +4059,7 @@ export class SpectraPane {
               >X-ray</button>
             </div>
 
-            <div class="spectra-popover-anchor line-picker-anchor" data-slot="line-picker-anchor">
+            <div class="line-picker-anchor" data-slot="line-picker-anchor">
               <button
                 type="button"
                 class="segmented-btn line-picker-btn"
@@ -5162,7 +5162,7 @@ export class SpectraPane {
     if (open && this.sightlineFinderOpen) {
       this.closeSightlineFinder({ silent: true });
     }
-    if (open) this.linePicker.close();
+    if (open) this.linePicker?.close();
     this.controlsOpen = open;
     this.controlsPopover.classList.toggle('open', open);
     this.controlsPopover.setAttribute('aria-hidden', String(!open));
@@ -5220,7 +5220,7 @@ export class SpectraPane {
   openSightlineFinder(): void {
     if (this.sightlineFinderOpen) return;
     if (this.controlsOpen) this.setControlsOpen(false);
-    this.linePicker.close();
+    this.linePicker?.close();
     this.sightlineFinderOpen = true;
     void this.ensureSightlineFinderTools().catch(() => {});
     this.sightlineFinderPopover.classList.add('open');
@@ -8958,6 +8958,7 @@ export class SpectraPane {
   }
 
   private syncLinePicker(state: StudioState): void {
+    if (!this.linePicker) return;
     const ids = state.spectraControls.selectedLineIds ?? null;
     this.linePicker.setLines(buildPickerLines(this.spectra, SPECTRA_LINE_CATALOG), getObservatoryState().zObs);
     this.linePicker.setSelection(ids);
@@ -10037,6 +10038,6 @@ export class SpectraPane {
     this.analysisView?.destroy();
     this.analysisView = null;
     this.analysisViewPromise = null;
-    this.linePicker.destroy();
+    this.linePicker?.destroy();
   }
 }
