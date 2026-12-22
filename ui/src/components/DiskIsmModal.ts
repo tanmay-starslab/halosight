@@ -488,6 +488,7 @@ export class DiskIsmModal {
   private errorMsg: string | null = null;
   private reqSeq = 0;
   private drawRafId: number | null = null;
+  private pendingFullDraw = false;
   private disposed = false;
 
   private snapBadgeEl!: HTMLElement;
@@ -595,18 +596,32 @@ export class DiskIsmModal {
     this.el?.setAttribute?.('aria-hidden', 'true');
   }
 
-  private scheduleDraw(fn: () => void): void {
+  private scheduleDraw(full: boolean): void {
+    if (full) {
+      this.pendingFullDraw = true;
+    }
     if (this.drawRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.drawRafId);
       this.drawRafId = null;
     }
+    const run = () => {
+      const drawAll = this.pendingFullDraw;
+      this.pendingFullDraw = false;
+      if (!this.isOpen || this.disposed) return;
+      if (drawAll) {
+        this.drawAllPanels();
+      } else {
+        this.drawRadialPanel();
+        this.drawKsPanel();
+      }
+    };
     if (typeof requestAnimationFrame === 'function') {
       this.drawRafId = requestAnimationFrame(() => {
         this.drawRafId = null;
-        if (this.isOpen && !this.disposed) fn();
+        run();
       });
-    } else if (this.isOpen && !this.disposed) {
-      fn();
+    } else {
+      run();
     }
   }
 
@@ -615,6 +630,7 @@ export class DiskIsmModal {
       cancelAnimationFrame(this.drawRafId);
       this.drawRafId = null;
     }
+    this.pendingFullDraw = false;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.reqSeq = (this.reqSeq ?? 0) + 1;
@@ -837,7 +853,7 @@ export class DiskIsmModal {
       this.loading = false;
       this.syncHeaderAndPills();
       this.updateStatusBar();
-      this.scheduleDraw(() => this.drawAllPanels());
+      this.scheduleDraw(true);
     } catch (err) {
       if (ctrl.signal.aborted || this.disposed || !this.isOpen || isAbortError(err) || seq !== this.reqSeq) return;
       this.loading = false;
@@ -876,10 +892,7 @@ export class DiskIsmModal {
       this.loading = false;
       this.syncHeaderAndPills();
       this.updateStatusBar();
-      this.scheduleDraw(() => {
-        this.drawRadialPanel();
-        this.drawKsPanel();
-      });
+      this.scheduleDraw(false);
     } catch (err) {
       if (ctrl.signal.aborted || this.disposed || !this.isOpen || isAbortError(err) || seq !== this.reqSeq) return;
       this.loading = false;

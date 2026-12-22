@@ -1072,7 +1072,29 @@ describe('DiskIsmModal hardening', () => {
         await new Promise((resolve) => setTimeout(resolve, 15));
         for (const cb of rafCallbacks.splice(0)) cb(Date.now());
 
-        // 3. Re-entrant onClose during destroy() must not reopen modal.
+        // 3. Coalescing a partial HI/H2 update before the initial full-draw rAF fires must still draw all 4 panels.
+        h2Mode = 'null_elements';
+        const modalCoal = new DiskIsmModal();
+        document.body.appendChild(modalCoal.el);
+        try {
+          rafCallbacks.splice(0);
+          modalCoal.open();
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          const circCanvas = modalCoal.el.querySelector('[data-canvas="circ"]') as HTMLCanvasElement;
+          const rotCanvas = modalCoal.el.querySelector('[data-canvas="rot"]') as HTMLCanvasElement;
+          assert.equal(circCanvas.width, 300); // default HTMLCanvasElement width before prepareCanvas()
+          const br06Btn = modalCoal.el.querySelector('[data-h2-model="k13"]') as HTMLButtonElement;
+          br06Btn.click();
+          await new Promise((resolve) => setTimeout(resolve, 15));
+          for (const cb of rafCallbacks.splice(0)) cb(Date.now());
+          // prepareCanvas() sets width = Math.round(w * dpr) where w >= 120, h >= 90; check height > 150 or != default 150
+          assert.notEqual(circCanvas.width, 300, 'circCanvas must still be drawn when refreshHiH2Only coalesces with pending full draw');
+          assert.notEqual(rotCanvas.width, 300, 'rotCanvas must still be drawn when refreshHiH2Only coalesces with pending full draw');
+        } finally {
+          modalCoal.destroy();
+        }
+
+        // 4. Re-entrant onClose during destroy() must not reopen modal.
         modal.destroy();
         assert.equal(reopenAttempts, 1);
         assert.equal(modal.isModalOpen(), false);
