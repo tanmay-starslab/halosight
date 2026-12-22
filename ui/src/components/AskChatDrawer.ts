@@ -2985,7 +2985,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
   }
 
   // 11. Cosmic scales (ISM, CGM, ICM, IGM)
-  if (/\b(ism|cgm|icm|igm|interstellar|circumgalactic|intracluster|intergalactic|scales?|catalog|901|simulations?|suites?|tng50|tng-?cluster|fire-?2|simba|eagle|auriga|tigress|starforge|camels|agora)\b/i.test(q)) {
+  if (/\b(ism|cgm|icm|igm|interstellar|circumgalactic|intracluster|intergalactic|scales?|catalog|905|simulations?|suites?|tng50|tng-?cluster|fire-?2|simba|eagle|auriga|tigress|starforge|camels|agora)\b/i.test(q)) {
     const scaleTarget = /\b(ism|interstellar|tigress|starforge)\b/i.test(ql)
       ? 'ISM'
       : /\b(icm|intracluster|tng-?cluster|cluster)\b/i.test(ql)
@@ -3007,15 +3007,15 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
       : [];
 
     return {
-      heading: 'Four Cosmic Gas Scales (901 Objects Across 12+ Simulation Suites)',
+      heading: 'Four Cosmic Gas Scales (905 Objects Across 12+ Simulation Suites)',
       paragraphs: [
-        `HaloSight unifies four astrophysical portals spanning 12 orders of magnitude in physical length (31 AU to 303 Mpc). You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
+        `HaloSight unifies four astrophysical portals spanning 11 orders of magnitude in physical length (1760 AU to 303 Mpc). You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
       ],
       points: [
         {
-          label: 'ISM (31 AU to 1 kpc, 6 regimes, 720 rays)',
+          label: 'ISM (0.009 pc to 40 kpc, 10 real simulation volumes)',
           detail:
-            'TIGRESS three-phase MHD galactic patches and STARFORGE giant molecular clouds resolving supernova superbubbles, H II regions, and cold neutral/molecular filaments.',
+            'Real CC-BY-4.0 simulation outputs: The Well supernova and self-gravitating turbulence boxes (Hirashima et al. 2023), Wibking & Krumholz (2023) Milky Way solar-circle patches, a CosmicGrain II Milky Way analogue, and Dhandha, Faes & Smith (2024) molecular clouds.',
         },
         {
           label: 'CGM (12 pc to 400 kpc, 507 galaxies, 15 suites)',
@@ -3036,8 +3036,6 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
       citations: [
         'Nelson et al. (2019, 2024)',
         'Wetzel et al. (2023) FIRE-2',
-        'Kim & Ostriker (2017) TIGRESS',
-        'Grudić et al. (2021) STARFORGE',
       ],
       actions: scaleActions.length > 0 ? scaleActions : undefined,
     };

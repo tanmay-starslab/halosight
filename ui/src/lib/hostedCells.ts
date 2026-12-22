@@ -223,7 +223,7 @@ export function provenanceLine(p: HostedProvenance): string {
   const line = hasPixel
     ? `Real gas cells, ${cells}. Pixel ${sig2(p.pixelKpc)} kpc.`
     : `Real gas cells, ${cells}.`;
-  return p?.outsideBundle === true ? `${line} Beyond the 400 kpc of hosted cells, no data.` : line;
+  return p?.outsideBundle === true ? `${line} Beyond the hosted cells, no data.` : line;
 }
 
 /** Status text for a running job: the stage and, for the download, how far. */
@@ -272,7 +272,7 @@ export function hostedErrorInfo(code: string, detail: unknown): HostedError | nu
     case 'exact_budget_exceeded':
       return { text: 'Exact deposition is too heavy at this size, use Fast or fewer pixels or a smaller field of view', action: 'fast' };
     case 'out_of_region':
-      return { text: 'This view is beyond the 400 kpc of hosted cells', action: null };
+      return { text: 'This view is beyond the hosted cells', action: null };
     case 'particle_type_unavailable':
       return { text: HOSTED_GAS_ONLY_LIMIT, action: null };
     case 'invalid_fov': {

@@ -8,8 +8,9 @@ registry in the repository:
   1. Rust embedded observational survey benchmark suites
      (`crates/cgs-core/src/obs_benchmarks.rs`: COS-Halos, COS-Dwarfs, CUBS,
      ACCEPT, Planck+13 SZ, TNG-Cluster Lehle+24).
-  2. Portal CGM/ICM/IGM/ISM sightline benchmark catalogs
-     (`portals/{cgm,icm,igm,ism}/data/catalog.json`) and cosmic-web halo
+  2. Portal CGM/ICM/IGM sightline benchmark catalogs
+     (`portals/{cgm,icm,igm}/data/catalog.json`; the ISM objects are real cell
+     bundles with no precomputed sightline library, so none is bundled) and cosmic-web halo
      catalog (`portals/igm/data/cosmic_web_halos.json`).
   3. Bundled UI multi-scale halo catalog (`ui/src/data/catalog_901.json`) and
      NASA ADS primary-literature registry (`ui/src/data/literatureRegistry.ts`).
@@ -56,7 +57,6 @@ PORTAL_CATALOG_PATHS: Tuple[str, ...] = (
     "portals/cgm/data/catalog.json",
     "portals/icm/data/catalog.json",
     "portals/igm/data/catalog.json",
-    "portals/ism/data/catalog.json",
 )
 COSMIC_WEB_HALOS_PATH = "portals/igm/data/cosmic_web_halos.json"
 UI_HALO_CATALOG_PATH = "ui/src/data/catalog_901.json"

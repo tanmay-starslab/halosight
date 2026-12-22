@@ -183,7 +183,7 @@ describe('Wave 112C: All embedded portals cookie-free desktop auth parity & secu
       const xhrHf = new MockXHR();
       xhrHf.open(
         'GET',
-        'https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/RTML_50pc/catalog.json',
+        'https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/manifest.json',
       );
       xhrHf.send();
 

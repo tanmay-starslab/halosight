@@ -53,7 +53,7 @@ def test_router_serves_fixtures_and_refuses_the_rest(router):
 
 
 def test_scale_of():
-    assert smoke.Router.scale_of("https://huggingface.co/datasets/a/ism-atlas-3d/resolve/main/x/viz/manifest_v2.json") == "ISM"
+    assert smoke.Router.scale_of("https://huggingface.co/datasets/a/ism-the-well-web-0/resolve/main/x/viz/manifest_v2.json") == "ISM"
     assert smoke.Router.scale_of("http://h/portals/icm/data/viz/manifest_v2.json") == "ICM"
     assert smoke.Router.scale_of("https://huggingface.co/datasets/a/tng50-mwm31-web-3/resolve/main/1/viz/m.json") == "CGM"
 
@@ -75,3 +75,24 @@ def test_hud_verdict():
     assert smoke.hud_verdict([{"stage": "preview_64", "settled": False}, {"stage": "full_256", "settled": True}]) is None
     assert smoke.hud_verdict([{"stage": "preview_64", "settled": False}]).startswith("HUD never reached Loaded")
     assert smoke.hud_verdict([]) == "the LOD HUD never appeared"
+
+
+def test_ism_fixture_pack_matches_the_real_bundle_shape():
+    """ISM picker objects are real gas-only bundles with gzip-only cubes: the fixture must take that path, offline."""
+    assert ("ISM", "ism-supernova_explosion_64_t58", "supernova_explosion_64_t58") in smoke.OBJECTS
+    m = fx.load_template("ISM")
+    assert m["galaxy"]["subhalo_id"] == "supernova_explosion_64_t29" and m["stars"]["levels"] == []
+    pack = fx.Pack("ISM", "supernova_explosion_64_t58", m)
+    man = pack.manifest
+    assert pack.gas_only and man["stars"]["levels"] == [] and man["stars"]["cubes"] == {}
+    assert {"nH", "T", "vx", "vy", "vz"} <= set(man["gas"]["fields"])
+    assert "HI" not in man["gas"]["fields"] and "OVI" not in man["gas"]["fields"]
+    for key in ("nH", "T", "vx"):
+        for cube in man["gas"]["fields"][key]["cubes"].values():
+            assert "webp" not in cube
+            raw = gzip.decompress(pack.files[cube["gz"]["path"]])
+            assert len(raw) == fx.N**3 and hashlib.sha256(raw).hexdigest() == cube["raw_sha256"]
+    assert not pack.never_served and all(p.endswith(".u8.gz") for p in pack.files)
+    # the other scales keep WebP parts and star cubes
+    cgm = fx.Pack("CGM", "342447", fx.load_template("CGM"))
+    assert not cgm.gas_only and cgm.manifest["stars"]["levels"] and "webp" in cgm.manifest["gas"]["fields"]["nH"]["cubes"]["L0"]

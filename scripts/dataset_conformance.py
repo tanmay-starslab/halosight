@@ -185,6 +185,10 @@ def registry_problems(reg: dict, catalog: dict | None = None, licence_text: str 
                 seen_catalog.add(key)
                 if key in catalog and r.get("object_count") != len(catalog[key]):
                     errs.append(f"{rid}: object_count {r.get('object_count')} but the catalog has {len(catalog[key])}")
+                if key in catalog and "bundles" in r:   # a catalog record that lists bundles lists exactly its catalog objects
+                    want, have = sorted(c.get("rawId", "") for c in catalog[key]), sorted(b.get("object_id", "") for b in r["bundles"])
+                    if want != have:
+                        errs.append(f"{rid}: bundles {have} do not match the catalog objects {want}")
                 if key not in catalog:
                     errs.append(f"{rid}: no catalog objects for {key} (stale record?)")
             else:
@@ -199,6 +203,16 @@ def registry_problems(reg: dict, catalog: dict | None = None, licence_text: str 
                         for b in bundles:
                             if not b.get("object_id") or not b.get("gas_cgs1_path"):
                                 errs.append(f"{rid}: standalone bundle lacks object_id or gas_cgs1_path")
+    # Retired records (removed from the app, data kept on the host): no catalog objects, no id shared with a live record.
+    for r in reg.get("retired_datasets", []):
+        rid = r.get("id", "?")
+        for k in ("id", "scale", "suite", "hf_repos", "retired", "reason", "decisions"):
+            if not r.get(k):
+                errs.append(f"{rid}: retired record lacks '{k}'")
+        if rid in seen_ids:
+            errs.append(f"{rid}: retired record shares its id with a live record")
+        if (r.get("scale"), r.get("suite")) in catalog:
+            errs.append(f"{rid}: retired record still has catalog objects (remove them or un-retire the record)")
     for key, objs in catalog.items():
         if key not in seen_catalog:
             errs.append(f"catalog suite {key} ({len(objs)} objects) has no registry record")
@@ -425,8 +439,9 @@ def run_object(o: Obj, caps: dict, ctx: dict) -> dict[str, tuple[str, str]]:
             except Exception as e:  # noqa: BLE001 a check that cannot run is a failure, not a pass
                 out[cap] = ("FAIL", f"{type(e).__name__}: {e}")
         elif cap == "star_gzip_fallback" and ok:   # the one declared-absent gap that must be re-checked: a present fallback means the registry is stale
-            miss = _present(o.viz, [c["gz"]["path"] for c in o.man["stars"]["cubes"].values() if c.get("gz")])
-            out[cap] = ("DECL", f"declared absent: {reason}") if miss else ("WARN", "gzip copies are present but declared 'no': update the registry")
+            listed = [c["gz"]["path"] for c in o.man["stars"]["cubes"].values() if c.get("gz")]
+            miss = _present(o.viz, listed)   # a gas-only object lists no star cube at all: nothing to be stale about
+            out[cap] = ("DECL", f"declared absent: {reason}") if miss or not listed else ("WARN", "gzip copies are present but declared 'no': update the registry")
         else:
             out[cap] = ("DECL", f"{kind}: {reason}")
     return out
@@ -441,7 +456,10 @@ def catalog_object(rec: dict, o: dict) -> Obj:
     if viz is None:
         raise SystemExit(f"{o['id']}: no hosted viz URL; add object_overrides.{o['id']}.viz_base to the registry record")
     cells = ov.get("cells_base") or (o["baseUrl"] if o["baseUrl"].startswith("http") else None)
-    return Obj(o["id"], Src(viz), Src(cells) if cells else None, cells_base_url=cells)
+    # A record that lists its bundles (the ISM real-cell families) pins the size and sha256 of each object's gas.cgs1.
+    b = next((b for b in rec.get("bundles", []) if b.get("object_id") == o.get("rawId")), {})
+    return Obj(o["id"], Src(viz), Src(cells) if cells else None, cells_base_url=cells,
+               bundle_bytes=b.get("gas_cgs1_bytes"), bundle_sha256=b.get("gas_cgs1_sha256"))
 
 
 def standalone_object(rec: dict, b: dict) -> Obj:

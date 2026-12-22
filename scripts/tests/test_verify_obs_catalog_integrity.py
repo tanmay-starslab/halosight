@@ -33,7 +33,7 @@ import verify_obs_catalog_integrity as auditor  # noqa: E402
 def test_real_repository_catalogs_pass_with_zero_violations() -> None:
     report = auditor.audit_repository(REPO_ROOT)
     assert report.ok, f"Unexpected catalog violations: {[v.to_dict() for s in report.summaries for v in s.violations]}"
-    assert report.total_sources == 8
+    assert report.total_sources == 7
     assert report.total_violations == 0
 
     by_source = {s.source: s for s in report.summaries}
@@ -42,9 +42,10 @@ def test_real_repository_catalogs_pass_with_zero_violations() -> None:
     assert by_source["portals/cgm/data/catalog.json"].records_checked == 672
     assert by_source["portals/icm/data/catalog.json"].records_checked == 120
     assert by_source["portals/igm/data/catalog.json"].records_checked == 160
-    assert by_source["portals/ism/data/catalog.json"].records_checked == 120
+    assert "portals/ism/data/catalog.json" not in by_source  # no precomputed ISM sightline library exists
+    assert not (REPO_ROOT / "portals" / "ism" / "data" / "catalog.json").exists()
     assert by_source[auditor.COSMIC_WEB_HALOS_PATH].records_checked == 357
-    assert by_source[auditor.UI_HALO_CATALOG_PATH].records_checked == 901
+    assert by_source[auditor.UI_HALO_CATALOG_PATH].records_checked == 905
     assert by_source[auditor.LITERATURE_REGISTRY_PATH].records_checked >= 30
 
 
@@ -54,7 +55,7 @@ def test_cli_json_and_text_exit_zero_on_real_repo(capsys: pytest.CaptureFixture[
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
     assert payload["total_violations"] == 0
-    assert payload["total_sources"] == 8
+    assert payload["total_sources"] == 7
 
     rc_text = auditor.main(["--repo-root", str(REPO_ROOT)])
     assert rc_text == 0

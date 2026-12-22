@@ -26,7 +26,7 @@ import {
   fetchColumnStats,
   formatPhysicalLength,
   getPhysicalRayBounds,
-  resolveHostedBaseUrl,
+  resolveHostedLibraryBaseUrl,
   runObsCrossmatch,
   toServerAssetUrl,
   unitToKpcFactor,
@@ -1609,7 +1609,7 @@ export class AnalysisView {
   getCatalogExportRows(): Array<Record<string, string | number>> {
     const u = this.lastUpdate;
     const obj = u?.state.activeObject ?? null;
-    const baseUrl = obj ? resolveHostedBaseUrl(obj) : null;
+    const baseUrl = obj ? resolveHostedLibraryBaseUrl(obj) : null;
     const catalog = this.activeCatalog ?? (baseUrl ? catalogCache.get(baseUrl) ?? null : null);
     const activeSid = this.optimisticSid ?? u?.activeHosted?.sid ?? null;
     return buildCatalogExportRows({
@@ -1626,7 +1626,7 @@ export class AnalysisView {
 
   hydrateCatalogForRef(ref: PinnedComparisonRef, object: CosmicObject): void {
     if (this.destroyed || ref.catalog.length > 0) return;
-    const baseUrl = resolveHostedBaseUrl(object);
+    const baseUrl = resolveHostedLibraryBaseUrl(object);
     if (!baseUrl) return;
     const expectedTs = ref.pinnedAt;
     void fetchCatalogCached(baseUrl)
@@ -3338,7 +3338,7 @@ export class AnalysisView {
     if (!u) return;
 
     const obj = u.state.activeObject;
-    const baseUrl = resolveHostedBaseUrl(obj);
+    const baseUrl = resolveHostedLibraryBaseUrl(obj);
     if (baseUrl && baseUrl !== this.activeCatalogBaseUrl) {
       this.activeCatalogBaseUrl = baseUrl;
       this.catalogAbort?.abort();
