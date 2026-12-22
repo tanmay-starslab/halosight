@@ -10,7 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { fmtSci } from '../utils/safeFormat';
+import { fmtSci, safeFixed } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type GwSmbhTabId = 'strain' | 'hardening' | 'sgwb' | 'recoil';
 export type GwPresetId = 'lisa_golden' | 'nanograv_pta' | 'jwst_seed' | 'tng50_merger' | 'gw150914';
@@ -256,10 +256,59 @@ function fmtSnr(snr: number): string {
 }
 
 function fmtGyr(gyr: number): string {
-  if (!Number.isFinite(gyr) || gyr <= 0) return '< 0.1 Myr';
+  if (!Number.isFinite(gyr)) return '--';
+  if (gyr <= 0) return '< 0.1 Myr';
   if (gyr < 1e-3) return `${(gyr * 1e6).toFixed(1)} kyr`;
   if (gyr < 1.0) return `${(gyr * 1e3).toFixed(1)} Myr`;
   return `${gyr.toFixed(2)} Gyr`;
+}
+
+function safeRound(value: unknown, fallback = '--'): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return String(Math.round(value));
+}
+
+function clampFinite(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+function formatErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) cleaned += raw[i];
+  }
+  const trimmed = cleaned.trim();
+  if (!trimmed) return 'Request failed';
+  return trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { name?: unknown }).name === 'AbortError'
+  );
+}
+
+const SLIDER_BOUNDS: Readonly<Record<string, readonly [number, number]>> = {
+  logm1: [1.0, 10.0],
+  q: [0.02, 1.0],
+  z: [0.02, 12.0],
+  e0: [0.0, 0.9],
+  spin: [0.0, 0.98],
+  tilt: [0, 90],
+  fgas: [0.005, 0.5],
+};
+
+function isGwTabId(value: string | undefined): value is GwSmbhTabId {
+  return value === 'strain' || value === 'hardening' || value === 'sgwb' || value === 'recoil';
+}
+
+function isGwPresetId(value: string): value is GwPresetId {
+  return Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, value);
 }
 
 export class GwSmbhModal {
@@ -318,6 +367,9 @@ export class GwSmbhModal {
 
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private drawRafId: number | null = null;
+  private resizeRafId: number | null = null;
   private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
@@ -341,21 +393,22 @@ export class GwSmbhModal {
   }
 
   open(tab?: GwSmbhTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    const wasOpen = this.openFlag;
+    if (tab && isGwTabId(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    uisfx.play('popover-open');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
+    if (!wasOpen) uisfx.play('popover-open');
     this.attachResizeObserver();
     this.syncTabButtons();
-    if (this.needsRefresh || !this.data || !this.benchmarks) {
+    if (!wasOpen && (this.needsRefresh || !this.data || !this.benchmarks)) {
       this.needsRefresh = false;
       void this.refreshAll(!this.benchmarks);
     } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleDraw();
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -372,10 +425,12 @@ export class GwSmbhModal {
   }
 
   dispose(): void {
+    this._unbindRovingTablists();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.openFlag = false;
     this.cancelPendingRequests(true);
+    this.detachResizeObserver();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
@@ -383,8 +438,22 @@ export class GwSmbhModal {
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
     this.dispose();
+  }
+
+  private scheduleDraw(): void {
+    if (this.drawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawRafId);
+      this.drawRafId = null;
+    }
+    if (typeof requestAnimationFrame !== 'function') {
+      this.redrawActiveTab();
+      return;
+    }
+    this.drawRafId = requestAnimationFrame(() => {
+      this.drawRafId = null;
+      this.redrawActiveTab();
+    });
   }
 
   private attachResizeObserver(): void {
@@ -392,14 +461,15 @@ export class GwSmbhModal {
     const mainEl = this.el.querySelector('.gw-main');
     if (!mainEl) return;
     let lastW = 0;
-    let rafId = 0;
     this.resizeObserver = new ResizeObserver((entries) => {
       const wNow = Math.round(entries[0]?.contentRect.width ?? 0);
       if (!this.openFlag || wNow === lastW) return;
       lastW = wNow;
-      if (rafId) cancelAnimationFrame(rafId);
-      rafId = requestAnimationFrame(() => {
-        rafId = 0;
+      if (this.resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.resizeRafId);
+      }
+      this.resizeRafId = requestAnimationFrame(() => {
+        this.resizeRafId = null;
         this.redrawActiveTab();
       });
     });
@@ -407,6 +477,10 @@ export class GwSmbhModal {
   }
 
   private detachResizeObserver(): void {
+    if (this.resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
   }
@@ -417,10 +491,16 @@ export class GwSmbhModal {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
+    if (this.drawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawRafId);
+      this.drawRafId = null;
+    }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.benchAbortCtrl?.abort();
     this.benchAbortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
     if (hadPending) {
       this.loading = false;
@@ -458,22 +538,22 @@ export class GwSmbhModal {
         </header>
 
         <nav class="gw-tabs" role="tablist" aria-label="Gravitational-Wave Analysis Views">
-          <button type="button" class="gw-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="strain"
+          <button type="button" id="gw-tab-strain" class="gw-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="gw-panel-strain" data-tab="strain"
             data-tip-title="Characteristic Strain Spectrum"
             data-tip="Multi-decade log-log hc(f) from 10⁻⁹ to 10³ Hz across NANOGrav PTA, LISA Robson+19, and LVK O4.">
             ${formatMathHtml('1. Strain $h_c(f)$ vs LISA / PTA / LVK')}
           </button>
-          <button type="button" class="gw-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="hardening"
+          <button type="button" id="gw-tab-hardening" class="gw-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="gw-panel-hardening" data-tab="hardening"
             data-tip-title="Final-Parsec Hardening Pipeline"
             data-tip="Track binary separation a(t) from Dynamical Friction through Stellar Loss-Cone, Gas Disk migration, and Peters (1964) GW Inspiral.">
             ${formatMathHtml('2. Inspiral & Final-Parsec Hardening')}
           </button>
-          <button type="button" class="gw-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="sgwb"
+          <button type="button" id="gw-tab-sgwb" class="gw-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="gw-panel-sgwb" data-tab="sgwb"
             data-tip-title="PTA Stochastic Background & LISA Horizon"
             data-tip="Compare SGWB hc(f) = Ayr (f / yr⁻¹)⁻²/³ against NANOGrav 15-yr, EPTA, PPTA, and inspect the LISA mass-redshift SNR horizon.">
             ${formatMathHtml('3. NANOGrav 15-yr SGWB & Merger Population')}
           </button>
-          <button type="button" class="gw-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="recoil"
+          <button type="button" id="gw-tab-recoil" class="gw-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="gw-panel-recoil" data-tab="recoil"
             data-tip-title="GW Recoil Kick & EM/CGM Counterpart"
             data-tip="Compare Campanelli+07 / Lousto+12 numerical-relativity recoil velocity against host v(esc) and predict X-ray/UV/Radio flare cadence.">
             ${formatMathHtml('4. GW Recoil Kick & EM/CGM Counterpart')}
@@ -570,7 +650,7 @@ export class GwSmbhModal {
             <div class="gw-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: Characteristic Strain h_c(f) -->
-            <div class="gw-panel active" data-panel="strain">
+            <div id="gw-panel-strain" class="gw-panel active" role="tabpanel" aria-labelledby="gw-tab-strain" data-panel="strain">
               <div class="gw-canvas-card gw-strain-card">
                 <div class="gw-card-head">
                   <span class="gw-card-title">${formatMathHtml('Multi-Decade Characteristic Strain $h_c(f)$ vs. PTA, LISA (Robson+19) & LVK O4')}</span>
@@ -596,7 +676,7 @@ export class GwSmbhModal {
             </div>
 
             <!-- Tab 2: Inspiral & Final-Parsec Hardening -->
-            <div class="gw-panel" data-panel="hardening">
+            <div id="gw-panel-hardening" class="gw-panel" role="tabpanel" aria-labelledby="gw-tab-hardening" data-panel="hardening">
               <div class="gw-grid-2 gw-grid-tall">
                 <div class="gw-canvas-card">
                   <div class="gw-card-head">
@@ -620,7 +700,7 @@ export class GwSmbhModal {
             </div>
 
             <!-- Tab 3: NANOGrav 15-yr SGWB & LISA Horizon Map -->
-            <div class="gw-panel" data-panel="sgwb">
+            <div id="gw-panel-sgwb" class="gw-panel" role="tabpanel" aria-labelledby="gw-tab-sgwb" data-panel="sgwb">
               <div class="gw-grid-2">
                 <div class="gw-canvas-card">
                   <div class="gw-card-head">
@@ -658,7 +738,7 @@ export class GwSmbhModal {
             </div>
 
             <!-- Tab 4: GW Recoil Kick & EM/CGM Counterpart -->
-            <div class="gw-panel" data-panel="recoil">
+            <div id="gw-panel-recoil" class="gw-panel" role="tabpanel" aria-labelledby="gw-tab-recoil" data-panel="recoil">
               <div class="gw-grid-2">
                 <div class="gw-canvas-card">
                   <div class="gw-card-head">
@@ -720,19 +800,19 @@ export class GwSmbhModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab as GwSmbhTabId;
-        if (tab && tab !== this.activeTab) {
+        const tab = btn.dataset.tab;
+        if (isGwTabId(tab) && tab !== this.activeTab) {
           this.activeTab = tab;
           uisfx.play('select');
           this.syncTabButtons();
-          requestAnimationFrame(() => this.redrawActiveTab());
+          this.scheduleDraw();
         }
       });
     });
 
-    this.presetSelect.addEventListener('change', () => {
-      const pid = this.presetSelect.value as GwPresetId;
-      if (PRESET_DEFAULTS[pid]) {
+    this.presetSelect?.addEventListener('change', () => {
+      const pid = this.presetSelect.value;
+      if (isGwPresetId(pid)) {
         this.preset = pid;
         const p = PRESET_DEFAULTS[pid];
         this.logM1 = p.logM1;
@@ -752,8 +832,12 @@ export class GwSmbhModal {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       const valEl = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
       if (!input) return;
+      const bounds = SLIDER_BOUNDS[key];
       input.addEventListener('input', () => {
-        const val = parseFloat(input.value);
+        const raw = Number(input.value);
+        if (!Number.isFinite(raw)) return;
+        const val = bounds ? clampFinite(raw, bounds[0], bounds[1], bounds[0]) : raw;
+        if (val !== raw) input.value = String(val);
         setter(val);
         if (valEl) valEl.textContent = fmt(val);
         this.scheduleAnalyze();
@@ -815,16 +899,17 @@ export class GwSmbhModal {
   }
 
   private buildRequestPayload(): Record<string, unknown> {
+    const spinA1 = clampFinite(this.spinA, 0.0, 0.98, 0.7);
     return {
-      preset: this.preset,
-      log10_m1_msun: this.logM1,
-      mass_ratio_q: this.massRatioQ,
-      redshift: this.redshift,
-      eccentricity: this.eccentricity,
-      spin_a1: this.spinA,
-      spin_a2: Math.max(0, Math.min(0.98, this.spinA * 0.85)),
-      spin_tilt_deg: this.spinTiltDeg,
-      host_f_gas: this.hostFGas,
+      preset: isGwPresetId(this.preset) ? this.preset : 'lisa_golden',
+      log10_m1_msun: clampFinite(this.logM1, 1.0, 10.0, 6.0),
+      mass_ratio_q: clampFinite(this.massRatioQ, 0.02, 1.0, 1.0),
+      redshift: clampFinite(this.redshift, 0.02, 12.0, 1.0),
+      eccentricity: clampFinite(this.eccentricity, 0.0, 0.9, 0.05),
+      spin_a1: spinA1,
+      spin_a2: Math.max(0, Math.min(0.98, spinA1 * 0.85)),
+      spin_tilt_deg: clampFinite(this.spinTiltDeg, 0, 90, 22),
+      host_f_gas: clampFinite(this.hostFGas, 0.005, 0.5, 0.22),
       n_freq: 240,
     };
   }
@@ -836,10 +921,16 @@ export class GwSmbhModal {
       if (fetchBench || !this.benchmarks) {
         jobs.push(this.fetchBenchmarks());
       }
-      await Promise.all(jobs);
+      const results = await Promise.allSettled(jobs);
+      const benchResult = results[1];
+      if (benchResult && benchResult.status === 'rejected' && !isAbortError(benchResult.reason)) {
+        if (!this.data && !this.loading) this.setStatus('Error');
+        this.opts.onNotify?.('GW Benchmarks Unavailable', formatErrorMessage(benchResult.reason));
+      }
     } catch (err) {
+      if (isAbortError(err)) return;
       this.setStatus('Error');
-      this.opts.onNotify?.('GW SMBH Analysis Error', String(err));
+      this.opts.onNotify?.('GW SMBH Analysis Error', formatErrorMessage(err));
     }
   }
 
@@ -853,13 +944,16 @@ export class GwSmbhModal {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bench = (await resp.json()) as GwBenchmarksBundle;
       if (ctrl.signal.aborted) return;
+      if (!bench || typeof bench !== 'object') {
+        throw new Error('Invalid benchmarks payload');
+      }
       this.benchmarks = bench;
       this.renderPtaBenchmarksTable();
       if (this.openFlag && this.activeTab === 'sgwb') {
-        requestAnimationFrame(() => this.redrawActiveTab());
+        this.scheduleDraw();
       }
     } catch (err) {
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || isAbortError(err)) return;
       throw err;
     } finally {
       if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
@@ -885,41 +979,61 @@ export class GwSmbhModal {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as GwSmbhAnalysisResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (!json || typeof json !== 'object') {
+        throw new Error('Invalid analysis payload');
+      }
       this.data = json;
       this.loading = false;
-      this.setStatus(`${json.elapsed_ms.toFixed(1)} ms`);
+      this.setStatus(`${safeFixed(json.elapsed_ms, 1, '--')} ms`);
       this.renderKpis();
       this.renderStrainTable();
       this.renderRecoilSummary();
       this.syncBadges();
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleDraw();
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || isAbortError(err) || seq !== this.reqSeq) return;
       this.loading = false;
       this.setStatus('Offline');
-      this.opts.onNotify?.('GW SMBH API Unavailable', String(err));
+      this.opts.onNotify?.('GW SMBH API Unavailable', formatErrorMessage(err));
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async triggerExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/gw/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildRequestPayload(),
         }),
       });
+      if (ctrl.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = (await resp.json()) as { filename: string; content: string };
+      const json = (await resp.json()) as { filename?: unknown; content?: unknown };
+      if (ctrl.signal.aborted) return;
+      if (
+        !json ||
+        typeof json.content !== 'string' ||
+        typeof json.filename !== 'string' ||
+        !json.filename.trim()
+      ) {
+        throw new Error('Invalid export payload');
+      }
       downloadTextFile(json.content, json.filename);
       uisfx.play('select');
       this.opts.onNotify?.(`Exported ${format.toUpperCase()}`, json.filename);
     } catch (err) {
-      this.opts.onNotify?.('Export Failed', String(err));
+      if (ctrl.signal.aborted || isAbortError(err)) return;
+      this.opts.onNotify?.('Export Failed', formatErrorMessage(err));
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
@@ -930,37 +1044,43 @@ export class GwSmbhModal {
   private syncBadges(): void {
     const d = this.data;
     if (!d) return;
+    const h = d.hardening;
+    const r = d.recoil;
     const snrBadge = this.el.querySelector('[data-slot="snr-badge"]');
     if (snrBadge) {
-      snrBadge.textContent = `LISA SNR ${fmtSnr(d.snr_lisa)}\u2003LVK SNR ${fmtSnr(d.snr_lvk)}\u2003PTA CW ${d.pta_cw_strain_ratio.toFixed(2)}x`;
+      snrBadge.textContent = `LISA SNR ${fmtSnr(d.snr_lisa)}\u2003LVK SNR ${fmtSnr(d.snr_lvk)}\u2003PTA CW ${safeFixed(d.pta_cw_strain_ratio, 2, '--')}x`;
     }
     const fpsBadge = this.el.querySelector('[data-slot="fps-badge"]');
     if (fpsBadge) {
-      fpsBadge.textContent = d.hardening.final_parsec_status;
-      fpsBadge.classList.toggle('is-warn', !d.hardening.merges_within_hubble);
-      fpsBadge.classList.toggle('is-ok', d.hardening.merges_within_hubble);
+      fpsBadge.textContent = typeof h?.final_parsec_status === 'string' ? h.final_parsec_status : '--';
+      const merges = Boolean(h?.merges_within_hubble);
+      fpsBadge.classList.toggle('is-warn', Boolean(h) && !merges);
+      fpsBadge.classList.toggle('is-ok', Boolean(h) && merges);
     }
     const eccBadge = this.el.querySelector('[data-slot="ecc-badge"]');
     if (eccBadge) {
-      eccBadge.innerHTML = formatMathHtml(`$e_0 = ${d.eccentricity.toFixed(2)}$\u2003${d.hardening.eccentric_speedup_factor.toFixed(1)}× Peters speedup`);
+      eccBadge.innerHTML = formatMathHtml(`$e_0 = ${safeFixed(d.eccentricity, 2, '--')}$\u2003${safeFixed(h?.eccentric_speedup_factor, 1, '--')}× Peters speedup`);
     }
     const recoilBadge = this.el.querySelector('[data-slot="recoil-badge"]');
     if (recoilBadge) {
-      recoilBadge.innerHTML = formatMathHtml(`$v_{\\rm kick} / v_{\\rm esc} = ${d.recoil.kick_to_esc_ratio.toFixed(2)}$`);
-      recoilBadge.classList.toggle('is-warn', d.recoil.kick_to_esc_ratio >= 1.0);
-      recoilBadge.classList.toggle('is-ok', d.recoil.kick_to_esc_ratio < 0.4);
+      const ratio = r?.kick_to_esc_ratio;
+      recoilBadge.innerHTML = formatMathHtml(`$v_{\\rm kick} / v_{\\rm esc} = ${safeFixed(ratio, 2, '--')}$`);
+      recoilBadge.classList.toggle('is-warn', typeof ratio === 'number' && Number.isFinite(ratio) && ratio >= 1.0);
+      recoilBadge.classList.toggle('is-ok', typeof ratio === 'number' && Number.isFinite(ratio) && ratio < 0.4);
     }
     const flareBadge = this.el.querySelector('[data-slot="flare-badge"]');
     if (flareBadge) {
-      flareBadge.innerHTML = formatMathHtml(`Peak Delay ${d.recoil.flare_delay_days.toFixed(1)} d\u2003$M_{\\rm shock} = ${d.recoil.cgm_shock_mach.toFixed(1)}$`);
+      flareBadge.innerHTML = formatMathHtml(`Peak Delay ${safeFixed(r?.flare_delay_days, 1, '--')} d\u2003$M_{\\rm shock} = ${safeFixed(r?.cgm_shock_mach, 1, '--')}$`);
     }
   }
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.kpiStripEl) return;
+    const h = d.hardening;
+    const r = d.recoil;
     const snrHighlight =
-      d.snr_lvk > d.snr_lisa && d.snr_lvk >= 5
+      Number.isFinite(d.snr_lvk) && Number.isFinite(d.snr_lisa) && d.snr_lvk > d.snr_lisa && d.snr_lvk >= 5
         ? { label: 'LVK O4 SNR', val: fmtSnr(d.snr_lvk), sub: `LISA ${fmtSnr(d.snr_lisa)}` }
         : { label: 'LISA 4-yr SNR', val: fmtSnr(d.snr_lisa), sub: `LVK ${fmtSnr(d.snr_lvk)}` };
 
@@ -973,7 +1093,7 @@ export class GwSmbhModal {
       <div class="gw-kpi">
         <span class="gw-kpi-label">${escapeHtml(snrHighlight.label)}</span>
         <span class="gw-kpi-val mono gw-kpi-accent">${escapeHtml(snrHighlight.val)}</span>
-        <span class="gw-kpi-sub">${escapeHtml(d.primary_detector)}</span>
+        <span class="gw-kpi-sub">${escapeHtml(typeof d.primary_detector === 'string' ? d.primary_detector : '--')}</span>
       </div>
       <div class="gw-kpi">
         <span class="gw-kpi-label">${formatMathHtml('ISCO / Ringdown $f$')}</span>
@@ -982,65 +1102,79 @@ export class GwSmbhModal {
       </div>
       <div class="gw-kpi">
         <span class="gw-kpi-label">${formatMathHtml('Total Hardening $t_{\\rm tot}$')}</span>
-        <span class="gw-kpi-val mono">${escapeHtml(fmtGyr(d.hardening.t_total_gyr))}</span>
-        <span class="gw-kpi-sub">${formatMathHtml(d.hardening.merges_within_hubble ? 'Merges $< t_H$' : 'Stalled $> t_H$')}</span>
+        <span class="gw-kpi-val mono">${escapeHtml(fmtGyr(h?.t_total_gyr ?? NaN))}</span>
+        <span class="gw-kpi-sub">${formatMathHtml(h?.merges_within_hubble ? 'Merges $< t_H$' : 'Stalled $> t_H$')}</span>
       </div>
       <div class="gw-kpi">
         <span class="gw-kpi-label">${formatMathHtml('GW Recoil $v_{\\rm kick}$')}</span>
-        <span class="gw-kpi-val mono">${escapeHtml(Math.round(d.recoil.v_kick_kms).toString())} km/s</span>
-        <span class="gw-kpi-sub mono">${formatMathHtml('$v_{\\rm esc}$')} ${escapeHtml(Math.round(d.recoil.v_esc_kms).toString())} km s<sup>−1</sup></span>
+        <span class="gw-kpi-val mono">${escapeHtml(safeRound(r?.v_kick_kms))} km/s</span>
+        <span class="gw-kpi-sub mono">${formatMathHtml('$v_{\\rm esc}$')} ${escapeHtml(safeRound(r?.v_esc_kms))} km s<sup>−1</sup></span>
       </div>
       <div class="gw-kpi">
         <span class="gw-kpi-label">${formatMathHtml('Distance $D_L(z)$')}</span>
         <span class="gw-kpi-val mono">${escapeHtml(fmtSci(d.luminosity_distance_mpc, 1))} Mpc</span>
-        <span class="gw-kpi-sub mono">${formatMathHtml('$t_{\\rm LB}$')} ${escapeHtml(d.lookback_time_gyr.toFixed(2))} Gyr</span>
+        <span class="gw-kpi-sub mono">${formatMathHtml('$t_{\\rm LB}$')} ${escapeHtml(safeFixed(d.lookback_time_gyr, 2, '--'))} Gyr</span>
       </div>
     `;
   }
 
   private renderStrainTable(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.strainTableBodyEl) return;
+    const h = d.hardening;
+    const r = d.recoil;
+    const radPct =
+      typeof r?.radiated_energy_frac === 'number' && Number.isFinite(r.radiated_energy_frac)
+        ? (r.radiated_energy_frac * 100).toFixed(2)
+        : '--';
+    const fIscoSrc =
+      Number.isFinite(d.f_isco_hz) && Number.isFinite(d.redshift)
+        ? d.f_isco_hz * (1 + d.redshift)
+        : NaN;
     this.strainTableBodyEl.innerHTML = `
       <tr>
         <td><strong>${formatMathHtml('Component Masses $M_1, M_2$')}</strong></td>
         <td class="mono">${escapeHtml(fmtSci(d.m1_msun, 2))} + ${escapeHtml(fmtSci(d.m2_msun, 2))} M<sub>&#9737;</sub></td>
-        <td class="mono">${formatMathHtml('$q$')} = ${d.mass_ratio_q.toFixed(3)}\u2003${formatMathHtml('$\\eta$')} = ${d.eta.toFixed(4)}</td>
-        <td>${formatMathHtml('$E_{\\rm rad}/M c^2$')} = ${(d.recoil.radiated_energy_frac * 100).toFixed(2)}%</td>
+        <td class="mono">${formatMathHtml('$q$')} = ${escapeHtml(safeFixed(d.mass_ratio_q, 3, '--'))}\u2003${formatMathHtml('$\\eta$')} = ${escapeHtml(safeFixed(d.eta, 4, '--'))}</td>
+        <td>${formatMathHtml('$E_{\\rm rad}/M c^2$')} = ${escapeHtml(radPct)}%</td>
       </tr>
       <tr>
         <td><strong>${formatMathHtml('Transition Frequencies')}</strong></td>
-        <td class="mono">${formatMathHtml('$f_{\\rm ISCO,src}$')} = ${escapeHtml(fmtFreq(d.f_isco_hz * (1 + d.redshift)))}</td>
+        <td class="mono">${formatMathHtml('$f_{\\rm ISCO,src}$')} = ${escapeHtml(fmtFreq(fIscoSrc))}</td>
         <td class="mono">${formatMathHtml('$f_{\\rm merg}$')} = ${escapeHtml(fmtFreq(d.f_merg_hz))}\u2003${formatMathHtml('$f_{\\rm ring}$')} = ${escapeHtml(fmtFreq(d.f_ring_hz))}</td>
-        <td>${formatMathHtml('$f_{\\rm cut}$')} = ${escapeHtml(fmtFreq(d.f_cut_hz))} (final spin ${d.recoil.final_spin_af.toFixed(3)})</td>
+        <td>${formatMathHtml('$f_{\\rm cut}$')} = ${escapeHtml(fmtFreq(d.f_cut_hz))} (final spin ${escapeHtml(safeFixed(r?.final_spin_af, 3, '--'))})</td>
       </tr>
       <tr>
         <td><strong>${formatMathHtml('Matched-Filter Detections')}</strong></td>
         <td class="mono">LISA 4-yr ${formatMathHtml('$\\rho$')} = ${escapeHtml(fmtSnr(d.snr_lisa))}</td>
         <td class="mono">LVK O4 ${formatMathHtml('$\\rho$')} = ${escapeHtml(fmtSnr(d.snr_lvk))}</td>
-        <td>PTA CW ${formatMathHtml('$h_c/h_n$')} = ${d.pta_cw_strain_ratio.toFixed(3)} at ${escapeHtml(fmtFreq(d.pta_cw_freq_hz))}</td>
+        <td>PTA CW ${formatMathHtml('$h_c/h_n$')} = ${escapeHtml(safeFixed(d.pta_cw_strain_ratio, 3, '--'))} at ${escapeHtml(fmtFreq(d.pta_cw_freq_hz))}</td>
       </tr>
       <tr>
         <td><strong>${formatMathHtml('Peters (1964) Coalescence')}</strong></td>
-        <td class="mono">${formatMathHtml('$a_{\\rm GW}$')} = ${escapeHtml(fmtSci(d.hardening.a_gw_pc, 2))} pc</td>
-        <td class="mono">${formatMathHtml('$t_{\\rm GW}(e_0)$')} = ${escapeHtml(fmtSci(d.hardening.t_gw_eccentric_ref_yr, 2))} yr</td>
-        <td>Eccentric speedup ${d.hardening.eccentric_speedup_factor.toFixed(2)}x vs circular</td>
+        <td class="mono">${formatMathHtml('$a_{\\rm GW}$')} = ${escapeHtml(fmtSci(h?.a_gw_pc ?? NaN, 2))} pc</td>
+        <td class="mono">${formatMathHtml('$t_{\\rm GW}(e_0)$')} = ${escapeHtml(fmtSci(h?.t_gw_eccentric_ref_yr ?? NaN, 2))} yr</td>
+        <td>Eccentric speedup ${escapeHtml(safeFixed(h?.eccentric_speedup_factor, 2, '--'))}x vs circular</td>
       </tr>
     `;
   }
 
   private renderPtaBenchmarksTable(): void {
     const bm = this.benchmarks;
-    if (!bm) return;
+    if (!this.ptaTableBodyEl) return;
+    if (!bm || !Array.isArray(bm.pta_sgwb_benchmarks)) {
+      this.ptaTableBodyEl.innerHTML = '';
+      return;
+    }
     this.ptaTableBodyEl.innerHTML = bm.pta_sgwb_benchmarks
       .map(
         (b) => `
         <tr>
-          <td><strong>${escapeHtml(b.label)}</strong></td>
-          <td class="mono">${b.a_yr_1e15.toFixed(2)} (+${b.a_yr_err_hi_1e15.toFixed(2)} / -${b.a_yr_err_lo_1e15.toFixed(2)})</td>
-          <td class="mono">${b.gamma_spectral.toFixed(2)} (13/3)</td>
-          <td class="mono">${b.bayes_evidence_sigma.toFixed(1)} sigma</td>
-          <td>${escapeHtml(b.reference)}</td>
+          <td><strong>${escapeHtml(typeof b?.label === 'string' ? b.label : '--')}</strong></td>
+          <td class="mono">${escapeHtml(safeFixed(b?.a_yr_1e15, 2, '--'))} (+${escapeHtml(safeFixed(b?.a_yr_err_hi_1e15, 2, '--'))} / -${escapeHtml(safeFixed(b?.a_yr_err_lo_1e15, 2, '--'))})</td>
+          <td class="mono">${escapeHtml(safeFixed(b?.gamma_spectral, 2, '--'))} (13/3)</td>
+          <td class="mono">${escapeHtml(safeFixed(b?.bayes_evidence_sigma, 1, '--'))} sigma</td>
+          <td>${escapeHtml(typeof b?.reference === 'string' ? b.reference : '--')}</td>
         </tr>
       `,
       )
@@ -1049,20 +1183,24 @@ export class GwSmbhModal {
 
   private renderRecoilSummary(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.recoilSummaryEl) return;
     const r = d.recoil;
+    if (!r) {
+      this.recoilSummaryEl.innerHTML = '';
+      return;
+    }
     this.recoilSummaryEl.innerHTML = `
       <div class="gw-recoil-card">
         <div class="gw-recoil-card-title">Dynamical Outcome &amp; CGM Shock</div>
-        <div class="gw-recoil-card-val">${escapeHtml(r.recoil_outcome)}</div>
+        <div class="gw-recoil-card-val">${escapeHtml(typeof r.recoil_outcome === 'string' ? r.recoil_outcome : '--')}</div>
         <div class="gw-recoil-card-meta mono">
-          Max Offset: ${escapeHtml(r.max_offset_kpc.toFixed(2))} kpc\u2003CGM Bow-Shock Mach: ${escapeHtml(r.cgm_shock_mach.toFixed(2))}\u2003Remnant Spin a_f: ${escapeHtml(r.final_spin_af.toFixed(3))}
+          Max Offset: ${escapeHtml(safeFixed(r.max_offset_kpc, 2, '--'))} kpc\u2003CGM Bow-Shock Mach: ${escapeHtml(safeFixed(r.cgm_shock_mach, 2, '--'))}\u2003Remnant Spin a_f: ${escapeHtml(safeFixed(r.final_spin_af, 3, '--'))}
         </div>
       </div>
       <div class="gw-recoil-card">
         <div class="gw-recoil-card-title">EM Counterpart Cadence (X-Ray / UV / Radio)</div>
         <div class="gw-recoil-card-val mono">
-          ${formatMathHtml('$L_{\\rm X,peak}$')} = ${escapeHtml(fmtSci(r.flare_peak_xray_erg_s, 2))} erg/s (Delay ${escapeHtml(r.flare_delay_days.toFixed(1))} days)
+          ${formatMathHtml('$L_{\\rm X,peak}$')} = ${escapeHtml(fmtSci(r.flare_peak_xray_erg_s, 2))} erg/s (Delay ${escapeHtml(safeFixed(r.flare_delay_days, 1, '--'))} days)
         </div>
         <div class="gw-recoil-card-meta mono">
           ${formatMathHtml('$L_{\\rm Edd}$')} = ${escapeHtml(fmtSci(r.eddington_lum_erg_s, 2))} erg/s\u2003Radio Afterglow: ${escapeHtml(fmtSci(r.radio_afterglow_erg_s, 2))} erg/s
@@ -1076,8 +1214,10 @@ export class GwSmbhModal {
     `;
     this.recoilSummaryEl.querySelectorAll<HTMLButtonElement>('[data-sub-export]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const fmt = btn.dataset.subExport as 'csv' | 'latex' | 'bibtex';
-        void this.triggerExport(fmt);
+        const fmt = btn.dataset.subExport;
+        if (fmt === 'csv' || fmt === 'latex' || fmt === 'bibtex') {
+          void this.triggerExport(fmt);
+        }
       });
     });
   }
@@ -1111,7 +1251,7 @@ export class GwSmbhModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.strain_curve.length === 0) {
+    if (!d || !Array.isArray(d.strain_curve) || d.strain_curve.length === 0) {
       drawMathText(ctx, this.loading ? 'Computing PhenomA strain spectrum...' : 'No strain data', w / 2, h / 2, {
         size: 12,
         color: th.textMuted,
@@ -1192,6 +1332,10 @@ export class GwSmbhModal {
       ctx.beginPath();
       let started = false;
       for (const pt of d.strain_curve) {
+        if (!pt || !Number.isFinite(pt.freq_hz) || pt.freq_hz <= 0) {
+          started = false;
+          continue;
+        }
         const v = getter(pt);
         if (v === null || !Number.isFinite(v) || v <= 0) {
           started = false;
@@ -1224,7 +1368,7 @@ export class GwSmbhModal {
     drawSeries((p) => (p.h_c_binary > 1e-28 ? p.h_c_binary : null), th.accent, 2.6);
 
     // Highlight 4-yr LISA observation segment if active
-    if (this.showLisa4Yr) {
+    if (this.showLisa4Yr && Number.isFinite(d.f_lisa_4yr_start_hz) && Number.isFinite(d.f_cut_hz)) {
       drawSeries(
         (p) =>
           p.h_c_binary > 1e-28 && p.freq_hz >= d.f_lisa_4yr_start_hz && p.freq_hz <= d.f_cut_hz
@@ -1238,6 +1382,7 @@ export class GwSmbhModal {
     // Frequency transition markers
     if (this.showFreqMarkers) {
       const drawMarker = (f: number, label: string, color: string, yOff: number) => {
+        if (!Number.isFinite(f) || f <= 0) return;
         const x = toX(f);
         if (x < padL + 4 || x > padL + plotW - 4) return;
         ctx.strokeStyle = color;
@@ -1337,7 +1482,7 @@ export class GwSmbhModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.hardening_track.length < 2) return;
+    if (!d || !Array.isArray(d.hardening_track) || d.hardening_track.length < 2) return;
 
     const padL = 62;
     const padR = 18;
@@ -1349,12 +1494,26 @@ export class GwSmbhModal {
     ctx.fillStyle = th.panelBg;
     ctx.fillRect(padL, padT, plotW, plotH);
 
-    const track = d.hardening_track;
-    const maxT = Math.max(16.0, Math.min(120.0, d.hardening.t_total_gyr * 1.15));
+    const track = d.hardening_track.filter(
+      (p) =>
+        p &&
+        Number.isFinite(p.time_gyr) &&
+        Number.isFinite(p.separation_pc) &&
+        p.separation_pc > 0,
+    );
+    if (track.length < 2) return;
+    const totalGyr = Number.isFinite(d.hardening?.t_total_gyr) ? d.hardening.t_total_gyr : 13.8;
+    const maxT = Math.max(16.0, Math.min(120.0, totalGyr * 1.15));
     const logTMin = -4.0;
-    const logTMax = Math.log10(maxT);
-    const aMax = Math.max(...track.map((p) => p.separation_pc));
-    const aMin = Math.max(1e-9, Math.min(...track.map((p) => p.separation_pc)));
+    const logTMax = Math.max(logTMin + 1, Math.log10(maxT));
+    let aMax = -Infinity;
+    let aMin = Infinity;
+    for (const p of track) {
+      if (p.separation_pc > aMax) aMax = p.separation_pc;
+      if (p.separation_pc < aMin) aMin = p.separation_pc;
+    }
+    if (!Number.isFinite(aMax) || !Number.isFinite(aMin) || aMax <= 0) return;
+    aMin = Math.max(1e-9, aMin);
     const logAMin = Math.floor(Math.log10(aMin));
     const logAMax = Math.ceil(Math.log10(aMax));
 
@@ -1490,7 +1649,7 @@ export class GwSmbhModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.hardening_track.length < 2) return;
+    if (!d || !Array.isArray(d.hardening_track) || d.hardening_track.length < 2) return;
 
     const padL = 62;
     const padR = 18;
@@ -1502,9 +1661,18 @@ export class GwSmbhModal {
     ctx.fillStyle = th.panelBg;
     ctx.fillRect(padL, padT, plotW, plotH);
 
-    const track = d.hardening_track;
-    const aMax = Math.max(...track.map((p) => p.separation_pc));
-    const aMin = Math.max(1e-9, Math.min(...track.map((p) => p.separation_pc)));
+    const track = d.hardening_track.filter(
+      (p) => p && Number.isFinite(p.separation_pc) && p.separation_pc > 0,
+    );
+    if (track.length < 2) return;
+    let aMax = -Infinity;
+    let aMin = Infinity;
+    for (const p of track) {
+      if (p.separation_pc > aMax) aMax = p.separation_pc;
+      if (p.separation_pc < aMin) aMin = p.separation_pc;
+    }
+    if (!Number.isFinite(aMax) || !Number.isFinite(aMin) || aMax <= 0) return;
+    aMin = Math.max(1e-9, aMin);
     const logAMin = Math.floor(Math.log10(aMin));
     const logAMax = Math.ceil(Math.log10(aMax));
     const logTMin = -6.0;
@@ -1553,12 +1721,22 @@ export class GwSmbhModal {
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
       ctx.beginPath();
-      track.forEach((pt, idx) => {
+      let started = false;
+      for (const pt of track) {
+        const val = getter(pt);
+        if (!Number.isFinite(val) || val <= 0) {
+          started = false;
+          continue;
+        }
         const x = toX(pt.separation_pc);
-        const y = toY(getter(pt));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        const y = toY(val);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
     };
 
@@ -1568,17 +1746,20 @@ export class GwSmbhModal {
     drawCurve((p) => p.t_gw_gyr, th.emerald, 2.3);
 
     // Mark a_GW transition
-    const xAgw = toX(d.hardening.a_gw_pc);
-    if (xAgw > padL + 4 && xAgw < padL + plotW - 4) {
-      ctx.strokeStyle = th.accent;
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(xAgw, padT);
-      ctx.lineTo(xAgw, padT + plotH);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      drawMathText(ctx, 'a_GW', xAgw + 4, padT + 16, { size: 9.8, weight: 600, color: th.accent });
+    const aGw = d.hardening?.a_gw_pc;
+    if (typeof aGw === 'number' && Number.isFinite(aGw) && aGw > 0) {
+      const xAgw = toX(aGw);
+      if (xAgw > padL + 4 && xAgw < padL + plotW - 4) {
+        ctx.strokeStyle = th.accent;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xAgw, padT);
+        ctx.lineTo(xAgw, padT + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        drawMathText(ctx, 'a_GW', xAgw + 4, padT + 16, { size: 9.8, weight: 600, color: th.accent });
+      }
     }
     ctx.restore();
 
@@ -1711,12 +1892,21 @@ export class GwSmbhModal {
     drawPl(2.04e-15, th.cyan, [4, 4]);
 
     // Active binary overlay if it reaches PTA band
-    if (d) {
+    if (d && Array.isArray(d.strain_curve)) {
       ctx.strokeStyle = th.accent;
       ctx.lineWidth = 2.2;
       ctx.beginPath();
       let started = false;
       for (const pt of d.strain_curve) {
+        if (
+          !pt ||
+          !Number.isFinite(pt.freq_hz) ||
+          pt.freq_hz <= 0 ||
+          !Number.isFinite(pt.h_c_binary)
+        ) {
+          started = false;
+          continue;
+        }
         const fNhz = pt.freq_hz * 1e9;
         if (fNhz < 1.2 || fNhz > 80 || pt.h_c_binary <= 1e-18) continue;
         const x = toX(fNhz);
@@ -1732,21 +1922,36 @@ export class GwSmbhModal {
     }
 
     // Free-spectrum errorbar points
-    for (const bin of bm.nanograv15_free_spectrum) {
-      const x = toX(bin.freq_nhz);
-      const ym = toY(bin.h_c_median);
-      const ylo = toY(bin.h_c_lo);
-      const yhi = toY(bin.h_c_hi);
-      ctx.strokeStyle = th.rose;
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.moveTo(x, ylo);
-      ctx.lineTo(x, yhi);
-      ctx.stroke();
-      ctx.fillStyle = th.rose;
-      ctx.beginPath();
-      ctx.arc(x, ym, 3.6, 0, Math.PI * 2);
-      ctx.fill();
+    if (Array.isArray(bm.nanograv15_free_spectrum)) {
+      for (const bin of bm.nanograv15_free_spectrum) {
+        if (
+          !bin ||
+          !Number.isFinite(bin.freq_nhz) ||
+          bin.freq_nhz <= 0 ||
+          !Number.isFinite(bin.h_c_median) ||
+          bin.h_c_median <= 0 ||
+          !Number.isFinite(bin.h_c_lo) ||
+          bin.h_c_lo <= 0 ||
+          !Number.isFinite(bin.h_c_hi) ||
+          bin.h_c_hi <= 0
+        ) {
+          continue;
+        }
+        const x = toX(bin.freq_nhz);
+        const ym = toY(bin.h_c_median);
+        const ylo = toY(bin.h_c_lo);
+        const yhi = toY(bin.h_c_hi);
+        ctx.strokeStyle = th.rose;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(x, ylo);
+        ctx.lineTo(x, yhi);
+        ctx.stroke();
+        ctx.fillStyle = th.rose;
+        ctx.beginPath();
+        ctx.arc(x, ym, 3.6, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     ctx.restore();
@@ -1809,14 +2014,35 @@ export class GwSmbhModal {
     const plotH = Math.max(110, h - padT - padB);
 
     const grid = bm.lisa_horizon_map;
+    if (
+      !grid ||
+      !Array.isArray(grid.log10_mtot_grid) ||
+      !Array.isArray(grid.redshift_grid) ||
+      !Array.isArray(grid.snr_grid)
+    ) {
+      return;
+    }
     const nM = grid.log10_mtot_grid.length;
     const nZ = grid.redshift_grid.length;
     if (nM < 2 || nZ < 2) return;
 
     const mMin = grid.log10_mtot_grid[0];
     const mMax = grid.log10_mtot_grid[nM - 1];
-    const lzMin = Math.log10(grid.redshift_grid[0]);
-    const lzMax = Math.log10(grid.redshift_grid[nZ - 1]);
+    const zMinRaw = grid.redshift_grid[0];
+    const zMaxRaw = grid.redshift_grid[nZ - 1];
+    if (
+      !Number.isFinite(mMin) ||
+      !Number.isFinite(mMax) ||
+      mMax <= mMin ||
+      !Number.isFinite(zMinRaw) ||
+      !Number.isFinite(zMaxRaw) ||
+      zMinRaw <= 0 ||
+      zMaxRaw <= zMinRaw
+    ) {
+      return;
+    }
+    const lzMin = Math.log10(zMinRaw);
+    const lzMax = Math.log10(zMaxRaw);
 
     const toX = (lm: number) => padL + ((lm - mMin) / (mMax - mMin)) * plotW;
     const toY = (z: number) =>
@@ -1828,6 +2054,7 @@ export class GwSmbhModal {
     for (let j = 0; j < nZ - 1; j++) {
       for (let i = 0; i < nM - 1; i++) {
         const snr = grid.snr_grid[j * nM + i];
+        if (!Number.isFinite(snr)) continue;
         const lsnr = Math.log10(Math.max(1.0, snr));
         const t = Math.max(0, Math.min(1, lsnr / 3.5)); // SNR 1 to ~3000
         let r: number;
@@ -1851,7 +2078,7 @@ export class GwSmbhModal {
     }
 
     // Active binary star marker if within horizon bounds
-    if (d) {
+    if (d && Number.isFinite(d.m_tot_msun) && d.m_tot_msun > 0 && Number.isFinite(d.redshift)) {
       const lmTot = Math.log10(Math.max(1, d.m_tot_msun));
       if (lmTot >= mMin && lmTot <= mMax && d.redshift >= 0.05 && d.redshift <= 16) {
         const sx = toX(lmTot);
@@ -1909,8 +2136,9 @@ export class GwSmbhModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d) return;
+    if (!d || !d.recoil) return;
     const r = d.recoil;
+    const finPos = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : 0);
 
     const padL = 128;
     const padR = 26;
@@ -1923,15 +2151,17 @@ export class GwSmbhModal {
     ctx.fillRect(padL, padT, plotW, plotH);
 
     const bars: Array<{ label: string; val: number; color: string }> = [
-      { label: 'Mass Asymmetry v_m', val: r.v_mass_kms, color: th.slate },
-      { label: 'In-Plane Spin v_perp', val: r.v_spin_plane_kms, color: th.cyan },
-      { label: 'Out-of-Plane v_par', val: r.v_superkick_kms, color: th.violet },
-      { label: 'Wet-Disk Aligned', val: r.v_kick_wet_aligned_kms, color: th.emerald },
-      { label: 'Active Binary v_kick', val: r.v_kick_kms, color: r.kick_to_esc_ratio >= 1 ? th.rose : th.accent },
-      { label: 'Max Superkick', val: r.v_kick_max_superkick_kms, color: th.orange },
+      { label: 'Mass Asymmetry v_m', val: finPos(r.v_mass_kms), color: th.slate },
+      { label: 'In-Plane Spin v_perp', val: finPos(r.v_spin_plane_kms), color: th.cyan },
+      { label: 'Out-of-Plane v_par', val: finPos(r.v_superkick_kms), color: th.violet },
+      { label: 'Wet-Disk Aligned', val: finPos(r.v_kick_wet_aligned_kms), color: th.emerald },
+      { label: 'Active Binary v_kick', val: finPos(r.v_kick_kms), color: r.kick_to_esc_ratio >= 1 ? th.rose : th.accent },
+      { label: 'Max Superkick', val: finPos(r.v_kick_max_superkick_kms), color: th.orange },
     ];
 
-    const vMax = Math.max(r.v_esc_kms * 1.25, r.v_kick_max_superkick_kms * 1.28, 600);
+    const vEsc = finPos(r.v_esc_kms);
+    const vMaxKick = finPos(r.v_kick_max_superkick_kms);
+    const vMax = Math.max(vEsc * 1.25, vMaxKick * 1.28, 600);
     const toX = (v: number) => padL + (Math.min(v, vMax) / vMax) * plotW;
 
     // Grid
@@ -1967,21 +2197,23 @@ export class GwSmbhModal {
     });
 
     // Host escape velocity threshold line
-    const xEsc = toX(r.v_esc_kms);
-    ctx.strokeStyle = th.rose;
-    ctx.lineWidth = 1.8;
-    ctx.setLineDash([5, 4]);
-    ctx.beginPath();
-    ctx.moveTo(xEsc, padT);
-    ctx.lineTo(xEsc, padT + plotH);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    drawMathText(ctx, `Host v_esc = ${Math.round(r.v_esc_kms)} km/s`, Math.min(padL + plotW - 6, xEsc + 5), padT + 13, {
-      size: 9.8,
-      weight: 700,
-      color: th.rose,
-      align: xEsc > padL + plotW * 0.62 ? 'right' : 'left',
-    });
+    if (Number.isFinite(r.v_esc_kms) && r.v_esc_kms > 0) {
+      const xEsc = toX(vEsc);
+      ctx.strokeStyle = th.rose;
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(xEsc, padT);
+      ctx.lineTo(xEsc, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      drawMathText(ctx, `Host v_esc = ${Math.round(vEsc)} km/s`, Math.min(padL + plotW - 6, xEsc + 5), padT + 13, {
+        size: 9.8,
+        weight: 700,
+        color: th.rose,
+        align: xEsc > padL + plotW * 0.62 ? 'right' : 'left',
+      });
+    }
 
     ctx.strokeStyle = th.border;
     ctx.strokeRect(padL, padT, plotW, plotH);
@@ -2010,8 +2242,9 @@ export class GwSmbhModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.em_lightcurve.length < 2) return;
-    const lc = d.em_lightcurve;
+    if (!d || !Array.isArray(d.em_lightcurve) || d.em_lightcurve.length < 2) return;
+    const lc = d.em_lightcurve.filter((p) => p && Number.isFinite(p.time_yr) && p.time_yr > 0);
+    if (lc.length < 2) return;
 
     const padL = 58;
     const padR = 16;
@@ -2025,9 +2258,19 @@ export class GwSmbhModal {
 
     const logTMin = Math.log10(lc[0].time_yr);
     const logTMax = Math.log10(lc[lc.length - 1].time_yr);
-    const allL = lc.flatMap((p) => [p.log10_l_xray_erg_s, p.log10_l_uv_erg_s, p.log10_l_radio_erg_s]);
-    const yMin = Math.floor(Math.min(...allL) - 0.3);
-    const yMax = Math.ceil(Math.max(...allL) + 0.5);
+    let minL = Infinity;
+    let maxL = -Infinity;
+    for (const p of lc) {
+      for (const lv of [p.log10_l_xray_erg_s, p.log10_l_uv_erg_s, p.log10_l_radio_erg_s]) {
+        if (Number.isFinite(lv)) {
+          if (lv < minL) minL = lv;
+          if (lv > maxL) maxL = lv;
+        }
+      }
+    }
+    if (!Number.isFinite(minL) || !Number.isFinite(maxL)) return;
+    const yMin = Math.floor(minL - 0.3);
+    const yMax = Math.ceil(maxL + 0.5);
 
     const toX = (tYr: number) => padL + ((Math.log10(Math.max(1e-7, tYr)) - logTMin) / Math.max(0.5, logTMax - logTMin)) * plotW;
     const toY = (logL: number) => padT + plotH - ((logL - yMin) / Math.max(1, yMax - yMin)) * plotH;
@@ -2046,12 +2289,22 @@ export class GwSmbhModal {
       ctx.strokeStyle = color;
       ctx.lineWidth = 2.2;
       ctx.beginPath();
-      lc.forEach((pt, idx) => {
+      let started = false;
+      for (const pt of lc) {
+        const val = getter(pt);
+        if (!Number.isFinite(val)) {
+          started = false;
+          continue;
+        }
         const x = toX(pt.time_yr);
-        const y = toY(getter(pt));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        const y = toY(val);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
     };
 
