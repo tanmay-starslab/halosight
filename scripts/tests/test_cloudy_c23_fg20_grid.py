@@ -235,3 +235,182 @@ def test_gather_resume_and_pack_track_shielding_mode(tmp_path, monkeypatch):
     meta = json.loads((tmp_path / "cloudy_ions_c23_fg20_meta.json").read_text())
     assert meta["provenance"]["self_shielding"] == "fg20-derived"
     assert "FG20-derived" in meta["source"]
+
+
+# A complete c23.01 'save last ionization means' file from `spot` (z=0, log nH=-3, [Z]=-0.6, log T=7):
+# 30 rows, "Phosphorus" glued to its first value, rows wrapped after 17 columns.
+ION_MEANS_30 = (ROOT / "scripts" / "tests" / "fixtures" / "cloudy_c2301_ion_means_30el.txt").read_text()
+
+
+def test_the_30_element_set_extends_the_shipped_ten():
+    assert list(g.ELEMENTS_30) == list(g.SYMBOLS) and len(g.ELEMENTS_30) == 30
+    assert {el: g.ELEMENTS_30[el] for el in g.ELEMENTS} == g.ELEMENTS  # same rows for the ten
+    assert (g.ELEMENTS_30["Hydrogen"], g.ELEMENTS_30["Helium"], g.ELEMENTS_30["Zinc"]) == (3, 3, 31)
+    assert sum(g.ELEMENTS_30.values()) == 495 + 1  # every stage of H to Zn, and H2
+    assert g.ELEMENT_SETS == {"10": g.ELEMENTS, "30": g.ELEMENTS_30}
+    assert "element" not in g.make_deck(0.0, -3.0, 0.0, 5.5).lower()  # no 'element off': CLOUDY solves all 30
+
+
+def test_parse_ion_means_reads_all_30_rows_of_a_real_file():
+    import pytest
+
+    assert "\n Phosphorus-" in ION_MEANS_30  # the label CLOUDY prints with no space after it
+    ions = g.parse_ion_means(ION_MEANS_30, g.ELEMENTS_30, strict=True)
+    assert ions.shape == (30, 31)
+    names = list(g.ELEMENTS_30)
+    cols = g.read_ion_columns(ION_MEANS_30)  # the fixed-column reader, independent of the regex one
+    assert list(cols) == names
+    for k, el in enumerate(names):
+        n = len(cols[el])
+        assert 1 <= n <= g.ELEMENTS_30[el], el
+        np.testing.assert_array_equal(ions[k, :n], np.array(cols[el], np.float32), err_msg=el)
+        assert (ions[k, n:] == -30.0).all(), el  # trimmed stages are not printed
+        assert abs((10.0 ** ions[k].astype(float)).sum() - 1.0) < 2e-3, el
+    assert len(cols["Zinc"]) == 31 and len(cols["Hydrogen"]) == 3
+    # The ten shipped elements parse to the same numbers with either set.
+    ten = g.parse_ion_means(ION_MEANS_30)
+    for k, el in enumerate(g.ELEMENTS):
+        np.testing.assert_array_equal(ten[k, :g.ELEMENTS[el]], ions[names.index(el), :g.ELEMENTS[el]])
+    # A missing row is an error for a grid run, not a silent -30.
+    without_p = "\n".join(ln for ln in ION_MEANS_30.splitlines() if not ln.startswith(" Phosphorus"))
+    with pytest.raises(ValueError, match="Phosphorus"):
+        g.parse_ion_means(without_p, g.ELEMENTS_30, strict=True)
+    assert g.parse_ion_means(without_p, g.ELEMENTS_30)[names.index("Phosphorus")].max() == -30.0
+    # CLOUDY does not print the upper stages it trimmed (row copied from the z=0, log nH=-1, log T=4 model):
+    # a short row is valid and its missing stages stay at -30.
+    short = ION_MEANS_30.replace(
+        next(ln for ln in ION_MEANS_30.splitlines() if ln.startswith(" Carbon")),
+        " Carbon     -2.336 -0.003 -2.819 -6.778 -9.490-16.936",
+    )
+    carbon = g.parse_ion_means(short, g.ELEMENTS_30, strict=True)[names.index("Carbon")]
+    np.testing.assert_array_equal(carbon[:7], np.array([-2.336, -0.003, -2.819, -6.778, -9.490, -16.936, -30.0], np.float32))
+    assert g.read_ion_columns(short)["Carbon"] == [-2.336, -0.003, -2.819, -6.778, -9.490, -16.936]
+
+
+def test_run_and_gather_keep_30_elements(tmp_path, monkeypatch):
+    import argparse
+
+    import h5py
+    import pytest
+
+    seen = []
+    ions = g.parse_ion_means(ION_MEANS_30, g.ELEMENTS_30, strict=True)
+
+    def fake(mid, wd, shielding=g.DEFAULT_SHIELDING, elements=g.ELEMENTS):
+        seen.append(elements)
+        return ions, np.ones(len(g.EMISSION_LABELS)), 1.0
+
+    monkeypatch.setattr(g, "run_model", fake)
+    ns = argparse.Namespace(out=str(tmp_path), shard=0, nshards=1, ids=[0, 7], elements="30")
+    g.cmd_run(ns)
+    assert seen == [g.ELEMENTS_30, g.ELEMENTS_30]
+    assert np.load(tmp_path / "shard_0000.npz")["ions"].shape == (2, 30, 31)
+    g.cmd_run(ns)
+    assert len(seen) == 2  # resumed
+    with pytest.raises(SystemExit, match="30 elements|10 elements"):  # a 30-element shard is not a 10-element one
+        g.cmd_gather(argparse.Namespace(out=str(tmp_path), h5=str(tmp_path / "x.h5"), allow_missing=True))
+    h5 = tmp_path / "grid30.hdf5"
+    monkeypatch.setattr(g, "sha256", lambda path: "0" * 64)
+    g.cmd_gather(argparse.Namespace(out=str(tmp_path), h5=str(h5), allow_missing=True, elements="30"))
+    with h5py.File(h5, "r") as f:
+        assert [el for el in g.ELEMENTS_30 if el in f] == list(g.ELEMENTS_30)
+        assert f["Zinc"].shape == (31, 5, 56, 6, 61) and f["Phosphorus"].attrs["NumIons"] == 16
+        np.testing.assert_array_equal(f["Zinc"][:, 0, 0, 0, 7], ions[29])  # model id 7 is (z0, nH0, Z0, T7)
+
+
+def _stage_h5(path, elements):
+    import h5py
+
+    with h5py.File(path, "w") as f:
+        for el in sorted(elements):  # h5py lists datasets alphabetically whatever the write order
+            st = np.arange(elements[el], dtype=np.float32)
+            base = -0.1 * (list(g.SYMBOLS).index(el) + 1) - 0.01 * st  # one distinct value per stage
+            f.create_dataset(el, data=np.broadcast_to(base[:, None, None, None, None], (elements[el], 1, 1, 1, 2)).copy())
+        f.attrs["cloudy_trim"] = g.TRIM
+
+
+def test_pack_stages_writes_every_stage_in_atomic_number_order(tmp_path):
+    import argparse
+    import gzip
+    import hashlib
+    import json
+
+    import h5py
+    import pytest
+
+    for elements, n_rows in ((g.ELEMENTS, 113), (g.ELEMENTS_30, 496)):
+        h5 = tmp_path / f"grid{len(elements)}.hdf5"
+        _stage_h5(h5, elements)
+        g.cmd_pack_stages(argparse.Namespace(h5=str(h5), dest=str(tmp_path)))
+        meta = json.loads((tmp_path / g.STAGES_META).read_text())
+        raw = gzip.decompress((tmp_path / g.STAGES_BIN).read_bytes())
+        assert meta["shape"] == [n_rows, 1, 1, 1, 2] and len(raw) == n_rows * 2
+        assert hashlib.sha256(raw).hexdigest() == meta["raw_sha256"]
+        assert meta["elements"][:3] == [{"symbol": "H", "stages": 2}, {"symbol": "H2", "stages": 1}, {"symbol": "He", "stages": 3}]
+        assert [e["symbol"] for e in meta["elements"][3:]] == [g.SYMBOLS[el] for el in g.SYMBOLS if el in elements][2:]
+        assert sum(e["stages"] for e in meta["elements"]) == n_rows
+        lut = np.frombuffer(raw, np.uint8).reshape(n_rows, 2)
+        row = 0
+        for el in (el for el in g.SYMBOLS if el in elements):  # atomic number, not the HDF5's alphabetical order
+            with h5py.File(h5, "r") as f:
+                np.testing.assert_array_equal(lut[row:row + elements[el]], g.q8(f[el][:].astype(np.float64)).reshape(-1, 2), err_msg=el)
+            row += elements[el]
+    # The same file twice gives the same bytes, and the rows `pack` ships are the same bytes here.
+    first = (tmp_path / g.STAGES_BIN).read_bytes()
+    g.cmd_pack_stages(argparse.Namespace(h5=str(h5), dest=str(tmp_path)))
+    assert (tmp_path / g.STAGES_BIN).read_bytes() == first
+    assert first[4:8] == bytes(4)  # no timestamp in the gzip header
+    g.cmd_pack(argparse.Namespace(h5=str(h5), dest=str(tmp_path)))
+    ions16 = np.frombuffer((tmp_path / "cloudy_ions_16_c23_fg20.bin").read_bytes(), np.uint8).reshape(16, 2)
+    offsets = dict(zip(g.ELEMENTS_30, np.cumsum([0] + list(g.ELEMENTS_30.values()))))
+    for k, (name, el, st) in enumerate(g.IONS_16):
+        np.testing.assert_array_equal(lut[offsets[el] + st], ions16[k], err_msg=name)
+
+    with h5py.File(h5, "a") as f:
+        f["Zinc"][30, 0, 0, 0, 1] = np.nan
+    with pytest.raises(SystemExit, match="Zinc"):
+        g.cmd_pack_stages(argparse.Namespace(h5=str(h5), dest=str(tmp_path)))
+
+
+def test_shipped_stage_table_matches_meta_and_the_16_ion_table():
+    import gzip
+    import hashlib
+    import json
+
+    data = ROOT / "crates" / "cgs-core" / "data"
+    meta = json.loads((data / g.STAGES_META).read_text())
+    raw = gzip.decompress((data / meta["file"]).read_bytes())
+    assert hashlib.sha256(raw).hexdigest() == meta["raw_sha256"]
+    assert meta["shape"] == [113, g.REDSHIFTS.size, g.DENS.size, g.METALS.size, g.TEMPS.size]
+    assert [(e["symbol"], e["stages"]) for e in meta["elements"]] == [
+        ("H", 2), ("H2", 1), ("He", 3), ("C", 7), ("N", 8), ("O", 9), ("Ne", 11), ("Mg", 13), ("Si", 15), ("S", 17), ("Fe", 27),
+    ]
+    meta16 = json.loads((data / "cloudy_ions_c23_fg20_meta.json").read_text())
+    assert meta["provenance"] == meta16["provenance"] and meta["source"] == meta16["source"]  # same runs
+    lut = np.frombuffer(raw, np.uint8).reshape(113, -1)
+    ions16 = np.frombuffer((data / "cloudy_ions_16_c23_fg20.bin").read_bytes(), np.uint8).reshape(16, -1)
+    extra = np.frombuffer((data / "cloudy_ions_extra_c23_fg20.bin").read_bytes(), np.uint8).reshape(5, -1)
+    offsets = dict(zip(g.ELEMENTS, np.cumsum([0] + list(g.ELEMENTS.values()))))
+    for k, (name, el, st) in enumerate(g.IONS_16 + g.IONS_EXTRA):
+        np.testing.assert_array_equal(lut[offsets[el] + st], (ions16[k] if k < 16 else extra[k - 16]), err_msg=name)
+
+
+def test_spot_writes_one_row_per_stage_from_the_fixed_columns(tmp_path, monkeypatch):
+    import argparse
+
+    def fake(mid, wd, shielding=g.DEFAULT_SHIELDING, elements=g.ELEMENTS, keep=None):
+        assert elements is g.ELEMENTS_30  # spot always checks the 30-row parse
+        keep.mkdir(parents=True, exist_ok=True)
+        (keep / f"m{mid}_ion.txt").write_text(ION_MEANS_30)
+
+    monkeypatch.setattr(g, "run_model", fake)
+    monkeypatch.setattr(g, "sha256", lambda path: "0" * 64)
+    tsv = tmp_path / "direct.tsv"
+    g.cmd_spot(argparse.Namespace(ids=[7543], keep=str(tmp_path / "keep"), tsv=str(tsv), elements="10"))
+    rows = [ln.split("\t") for ln in tsv.read_text().splitlines() if not ln.startswith("#")]
+    assert rows[0] == ["z", "log_nh", "log_z", "log_t", "element", "stage", "log10_f"]
+    assert len(rows) == 1 + 113 and all(r[:4] == ["0.0", "-3.0", "-0.6", "7.0"] for r in rows[1:])
+    assert [r[4:6] for r in rows[1:5]] == [["H", "1"], ["H", "2"], ["H2", "1"], ["He", "1"]]
+    cols = g.read_ion_columns(ION_MEANS_30)
+    fe = [float(r[6]) for r in rows[1:] if r[4] == "Fe"]
+    assert fe == cols["Iron"] + [-30.0] * (27 - len(cols["Iron"]))
