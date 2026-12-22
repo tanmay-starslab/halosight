@@ -1203,8 +1203,8 @@ export class ScaleRail {
     const formattedMass = formatCatalogMassHtml(obj.massLabel);
     // Real simulation objects say what they are: family, code, physics, time, cells, paper, licence.
     const prov = obj.provenance;
-    const suiteVal = prov ? escapeHtml(prov.family) : safeSuite;
-    const suiteTip = prov ? escapeHtml(`${obj.suite}: ${prov.code}, ${prov.physics}`) : fullSuite;
+    const suiteVal = safeSuite;
+    const suiteTip = prov ? escapeHtml(`${prov.family} (${obj.suite}): ${prov.physics}`) : fullSuite;
     const timeMetric = prov
       ? `<span class="rail-metric-label">Time</span>
           <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.time)}">${escapeHtml(prov.time)}</span>`
@@ -1220,7 +1220,7 @@ export class ScaleRail {
           <span class="rail-metric-label">Licence</span>
           <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.paper)}">${escapeHtml(prov.licence)}</span>
         </div>
-        <div class="rail-metric">
+        <div class="rail-metric rail-metric-wide">
           <span class="rail-metric-label">Code</span>
           <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.physics)}">${escapeHtml(prov.code)}</span>
         </div>`
@@ -1243,7 +1243,7 @@ export class ScaleRail {
     `;
 
     const metrics = document.createElement('div');
-    metrics.className = 'rail-active-metrics';
+    metrics.className = prov ? 'rail-active-metrics is-sim' : 'rail-active-metrics';
     metrics.innerHTML = `
         <div class="rail-metric">
           <span class="rail-metric-label">${suiteMetricLabel}</span>
@@ -1750,6 +1750,7 @@ export class ScaleRail {
     const suiteTip = prov
       ? escapeHtml(`${prov.family}: ${prov.code}, ${prov.physics}. ${prov.paper}. ${prov.licence}`)
       : safeSuite;
+    const rowSuite = prov ? escapeHtml(shortSuiteLabel(obj.suite)) : safeSuite;
     const timeHtml = prov
       ? `<span class="obj-z">${escapeHtml(prov.time)}</span>`
       : `<span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>`;
@@ -1769,7 +1770,7 @@ export class ScaleRail {
       </div>
       <div class="object-meta obj-meta">
         ${scaleTag}
-        <span class="obj-suite" data-tooltip="${suiteTip}">${safeSuite}</span>
+        <span class="obj-suite" data-tooltip="${suiteTip}">${rowSuite}</span>
         ${timeHtml}
         <span class="obj-mass">${formattedMass}</span>
       </div>

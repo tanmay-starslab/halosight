@@ -132,7 +132,6 @@ const simBadgeName = e => {
 };
 export const fmtBox = pc => { const v = +pc; return !Number.isFinite(v) || v <= 0 ? "–" : v >= 1000 ? `${+(v / 1000).toPrecision(3)} kpc` : `${+v.toPrecision(3)} pc`; };
 export const fmtCells = n => (Number.isFinite(+n) && +n > 0 ? (+n).toLocaleString("en-US") : "–");
-const fmtMyr = t => (Number.isFinite(+t) && t !== null ? String(+(+t).toPrecision(3)) : "–");
 /* what the volume is, in the release's own terms: family, code, physics, time, box, cells, paper, licence */
 export const galaxyFacts = e => [e.family, e.code, e.physics, e.time_label, e.box_size_pc ? `box ${fmtBox(e.box_size_pc)}` : "",
   e.num_cells ? `${fmtCells(e.num_cells)} cells` : "", e.paper, e.license].filter(Boolean);
@@ -206,7 +205,7 @@ export function filterGalaxies(list, q = "", filter = "all", sim = "all") {
 /* ---------------- popover ---------------- */
 const MAX_ROWS = 400;
 const COLS = [["id", "id", "Volume id; click to sort"], ["box_size_pc", "box", "Box size; click to sort, again to reverse"],
-  ["num_cells", "cells", "Gas cells in the hosted bundle; click to sort, again to reverse"], ["time_myr", "t / Myr", "Simulation time in Myr where the release gives one; click to sort, again to reverse"]];
+  ["num_cells", "cells", "Gas cells in the hosted bundle; click to sort, again to reverse"], ["time_myr", "time", "Simulation time, snapshot or redshift as released; click to sort by time in Myr, again to reverse"]];
 function simTagHtml(e) {
   const sk = inferSimKey(e);
   const m = SIM_META[sk];
@@ -303,7 +302,7 @@ export function createGalaxyPicker(els, opts) {
   function row(e, i, cur) {
     const idHtml = multiSim ? `<i class="gxn">${esc(galNoun(e))} </i>${esc(e.id)}` : esc(e.id);
     return `<li role="option" id="gxy-opt-${i}" data-id="${esc(e.id)}" aria-selected="${e.id === cur}" aria-label="${esc(galaxyAria(e))}" data-tip="${esc(galaxyTip(e))}"${i === hl ? ' class="hl"' : ""}>` +
-      `<span class="gxid">${idHtml}</span><span class="num">${fmtBox(e.box_size_pc)}</span><span class="num">${fmtCells(e.num_cells)}</span><span class="num">${fmtMyr(e.time_myr)}</span><span class="gxt">${tags(e)}</span></li>`;
+      `<span class="gxid">${idHtml}</span><span class="num">${fmtBox(e.box_size_pc)}</span><span class="num">${fmtCells(e.num_cells)}</span><span class="num">${esc(e.time_label || "–")}</span><span class="gxt">${tags(e)}</span></li>`;
   }
   function render() {
     const f = els.filter.value, all = opts.index.list, cur = opts.current();

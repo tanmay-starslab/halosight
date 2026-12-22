@@ -1394,9 +1394,11 @@ mod tests {
 
             // 3. Portal index.html canonical URL, default object, and bundled catalog.json
             let portal_dir = repo_root.join("portals").join(entry.slug.as_str());
-            assert!(
+            // (no sightline catalogue is bundled for ISM: its objects are real cell bundles with no precomputed library)
+            assert_eq!(
                 portal_dir.join("data/catalog.json").is_file(),
-                "missing bundled portals/{}/data/catalog.json",
+                entry.scale != AtlasScale::Ism,
+                "bundled portals/{}/data/catalog.json: expected for every scale but ISM",
                 entry.slug
             );
             let html = fs::read_to_string(portal_dir.join("index.html")).unwrap();
@@ -2563,6 +2565,17 @@ mod tests {
             assert_eq!(portal_default, entry.default_object_id);
 
             // 2. Validate bundled portals/{slug}/data/catalog.json strictly.
+            //    ISM is the exception: its picker objects are real cell bundles with no precomputed
+            //    sightline library (sightlines are cast live from the hosted cells), so no sightline
+            //    catalogue is bundled there, and an empty stand-in would claim a library that does not exist.
+            let cat_label = format!("portals/{slug}/data/catalog.json");
+            let has_library = entry.scale != AtlasScale::Ism;
+            assert_eq!(
+                portal_dir.join("data/catalog.json").is_file(),
+                has_library,
+                "{cat_label}: a bundled sightline catalogue is expected for every scale but ISM"
+            );
+            let (n_entries, default_sim): (usize, String) = if has_library {
             let cat_label = format!("portals/{slug}/data/catalog.json");
             let cat = parse_json_no_duplicate_keys(
                 &fs::read_to_string(portal_dir.join("data/catalog.json")).unwrap(),
@@ -2661,13 +2674,7 @@ mod tests {
             }
 
             let entries = cat["entries"].as_array().expect("catalog.json entries array");
-            // ISM: the real cell bundles ship no precomputed sightline library (sightlines are cast
-            // live from the hosted cells), so the bundled catalogue is empty there and only there.
-            assert_eq!(
-                entries.is_empty(),
-                entry.scale == AtlasScale::Ism,
-                "{cat_label}: entries must be empty for ISM only"
-            );
+            assert!(!entries.is_empty(), "{cat_label}: entries must not be empty");
             let data_n_static = portal_data["n_static"]
                 .as_u64()
                 .expect("DATA.n_static integer") as usize;
@@ -2741,6 +2748,36 @@ mod tests {
                     }
                 }
             }
+                (entries.len(), cat_sim.to_string())
+            } else {
+                let data_galaxy = portal_data["galaxy"]
+                    .as_object()
+                    .expect("DATA.galaxy must be an object");
+                assert_eq!(
+                    json_id_string(&data_galaxy["subhalo_id"]).as_deref(),
+                    Some(entry.default_object_id.as_str()),
+                    "portals/{slug}/index.html: DATA.galaxy.subhalo_id != default_object_id"
+                );
+                let sim = data_galaxy["sim"].as_str().expect("DATA.galaxy.sim string");
+                assert!(
+                    allowed_sims.contains(sim),
+                    "portals/{slug}/index.html: DATA.galaxy.sim {sim:?} missing from AtlasRegistry::simulations"
+                );
+                assert_eq!(portal_data["n_static"].as_u64(), Some(0));
+                assert!(portal_data["catalog_url"].is_null());
+                let gal_label = format!("portals/{slug}/data/galaxy.json");
+                let gal_val = parse_json_no_duplicate_keys(
+                    &fs::read_to_string(portal_dir.join("data/galaxy.json")).unwrap(),
+                    &gal_label,
+                );
+                for (k, v) in data_galaxy {
+                    assert!(
+                        json_field_eq(v, &gal_val[k.as_str()]),
+                        "{gal_label}: key {k:?} drifted from DATA.galaxy"
+                    );
+                }
+                (0, sim.to_string())
+            };
 
             // 3. Full object-level parity: DATA.galaxies.list <-> catalog_901.json.
             let mut portal_by_id: HashMap<String, &serde_json::Value> = HashMap::new();
@@ -2871,12 +2908,12 @@ mod tests {
             let def_901 = c901_by_id[&portal_default];
             assert_eq!(
                 def_item["n"].as_u64(),
-                Some(entries.len() as u64),
+                Some(n_entries as u64),
                 "{cat_label}: entries.len() != DATA.galaxies.list[default].n"
             );
             assert_eq!(
                 def_901["suite"].as_str(),
-                Some(cat_sim),
+                Some(default_sim.as_str()),
                 "{cat_label}: galaxy.sim != catalog_901[default].suite"
             );
 

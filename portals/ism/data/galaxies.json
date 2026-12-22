@@ -293,7 +293,7 @@
       "upstream_doi": "10.5281/zenodo.4744917",
       "sim": "WibkingKrumholz2023-GIZMO-MHD",
       "simKey": "wibking_mhd",
-      "label": "4.0 kpc MW Solar-Circle MHD Patch (GIZMO MFM + Grackle) t=570 Myr",
+      "label": "4.0 kpc MW Solar-Circle MHD Patch (GIZMO MFM + Grackle) snapshot 570",
       "snapshot_index": 570,
       "time_myr": 570.0,
       "m_gas_msun": 192961926.36,
@@ -336,7 +336,7 @@
       "family": "Wibking & Krumholz (2023)",
       "code": "GIZMO MFM",
       "physics": "MHD with 6-species non-equilibrium Grackle chemistry",
-      "time_label": "snapshot 570 (about 557 Myr)",
+      "time_label": "t ≈ 557 Myr",
       "paper": "Wibking, B. D., & Krumholz, M. R. (2023), MNRAS 521(4), 5972-5990, doi:10.1093/mnras/stac2648 (arXiv:2105.04136)"
     },
     {
@@ -346,7 +346,7 @@
       "upstream_doi": "10.5281/zenodo.4744917",
       "sim": "WibkingKrumholz2023-GIZMO-HYDRO",
       "simKey": "wibking_hydro",
-      "label": "4.0 kpc MW Solar-Circle HYDRO Control Patch (GIZMO MFM + Grackle) t=1000 Myr",
+      "label": "4.0 kpc MW Solar-Circle HYDRO Control Patch (GIZMO MFM + Grackle) snapshot 1000",
       "snapshot_index": 1000,
       "time_myr": 1000.0,
       "m_gas_msun": 134809217.87,
@@ -388,7 +388,7 @@
       "family": "Wibking & Krumholz (2023)",
       "code": "GIZMO MFM",
       "physics": "hydrodynamics (no magnetic field) with 6-species non-equilibrium Grackle chemistry",
-      "time_label": "snapshot 1000 (about 978 Myr)",
+      "time_label": "t ≈ 978 Myr",
       "paper": "Wibking, B. D., & Krumholz, M. R. (2023), MNRAS 521(4), 5972-5990, doi:10.1093/mnras/stac2648 (arXiv:2105.04136)"
     },
     {

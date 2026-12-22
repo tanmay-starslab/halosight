@@ -47,6 +47,17 @@ class TestMutations(Staged):
         for c in ("manifest", "viz_cubes_gas", "viz_cubes_stars", "star_gzip_fallback", "dust_alpha", "cell_bundles", "bricked"):
             self.assertEqual(res[c][0], "PASS", (c, res[c]))
 
+    def test_gas_only_object_declares_no_star_fallback_without_a_warning(self):
+        # Real ISM bundles: gas cubes only, stars.levels [] and no star cube. "n/a" must stay DECL, not a stale-registry WARN.
+        self.man["stars"]["levels"], self.man["stars"]["cubes"] = [], {}
+        self.man["levels"] = {k: v for k, v in self.man["levels"].items() if not k.startswith("S")}
+        self.save()
+        caps = dict(CAPS, viz_cubes_stars="no: gas-only", star_gzip_fallback="n/a: no star cubes", dust_alpha="n/a: no star cubes")
+        res = self.run_obj(caps)
+        self.assertEqual(res["manifest"][0], "PASS", res["manifest"])
+        self.assertEqual(res["viz_cubes_gas"][0], "PASS", res["viz_cubes_gas"])
+        self.assertEqual(res["star_gzip_fallback"][0], "DECL", res["star_gzip_fallback"])
+
     def test_broken_manifest_fails(self):
         del self.man["galaxy"]
         self.save()

@@ -1141,11 +1141,9 @@ use std::io::Read;
                 let bytes = std::fs::read(&p).unwrap();
                 let cat: HostedCatalog = serde_json::from_slice(&bytes)
                     .unwrap_or_else(|e| panic!("failed parsing {portal}/data/catalog.json: {e}"));
-                // ISM: real cell bundles ship no precomputed sightline library (empty catalogue).
-                assert_eq!(
-                    cat.entries.is_empty(),
-                    portal == "ism",
-                    "{portal}/data/catalog.json: sightlines expected everywhere but ISM"
+                assert!(
+                    !cat.entries.is_empty(),
+                    "{portal}/data/catalog.json should contain sightlines"
                 );
             }
         }

@@ -435,8 +435,9 @@ def run_object(o: Obj, caps: dict, ctx: dict) -> dict[str, tuple[str, str]]:
             except Exception as e:  # noqa: BLE001 a check that cannot run is a failure, not a pass
                 out[cap] = ("FAIL", f"{type(e).__name__}: {e}")
         elif cap == "star_gzip_fallback" and ok:   # the one declared-absent gap that must be re-checked: a present fallback means the registry is stale
-            miss = _present(o.viz, [c["gz"]["path"] for c in o.man["stars"]["cubes"].values() if c.get("gz")])
-            out[cap] = ("DECL", f"declared absent: {reason}") if miss else ("WARN", "gzip copies are present but declared 'no': update the registry")
+            listed = [c["gz"]["path"] for c in o.man["stars"]["cubes"].values() if c.get("gz")]
+            miss = _present(o.viz, listed)   # a gas-only object lists no star cube at all: nothing to be stale about
+            out[cap] = ("DECL", f"declared absent: {reason}") if miss or not listed else ("WARN", "gzip copies are present but declared 'no': update the registry")
         else:
             out[cap] = ("DECL", f"{kind}: {reason}")
     return out

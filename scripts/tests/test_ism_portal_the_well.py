@@ -105,10 +105,15 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                 )
                 for k in ("family", "code", "physics", "time_label", "paper", "license"):
                     self.assertTrue(str(entry[k]).strip(), (entry["id"], k))
-        # the bundled default pack is the real default object, with no sightline library
-        cat = json.loads((ROOT / "portals" / "ism" / "data" / "catalog.json").read_text(encoding="utf-8"))
-        self.assertEqual(cat["entries"], [])
-        self.assertEqual(cat["galaxy"]["subhalo_id"], EXPECTED_WELL_IDS[0])
+        # the bundled default pack is the real default object; no sightline library exists, so no catalogue is bundled
+        self.assertFalse((ROOT / "portals" / "ism" / "data" / "catalog.json").exists(), "no sightline catalogue is bundled")
+        self.assertIsNone(self.portal_data["catalog_url"])
+        self.assertIsNone(self.portal_data["components_url"])
+        self.assertEqual(self.portal_data["galaxy"]["subhalo_id"], EXPECTED_WELL_IDS[0])
+        galaxy_json = json.loads((ROOT / "portals" / "ism" / "data" / "galaxy.json").read_text(encoding="utf-8"))
+        for k, v in self.portal_data["galaxy"].items():
+            self.assertEqual(galaxy_json[k], v, k)
+        self.assertEqual(self.portal_data["spectra_source"]["source"], "hosted_cells")
         self.assertEqual(self.portal_data["n_static"], 0)
         self.assertEqual(self.portal_data["viz"]["dataset"], "tanmay-starslab/ism-the-well-web-0")
         import hashlib
