@@ -52,7 +52,7 @@ The engine computes 16 ions, from H I to Fe XVII. A tabulated HST/COS line sprea
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/spectra-dark.jpg">
-  <img src="docs/readme/spectra-light.jpg" alt="Spectra tab: twelve absorption line panels on one sightline, each with its Voigt fit and column density. Six panels are dimmed and marked as outside HST/COS" width="100%">
+  <img src="docs/readme/spectra-light.jpg" alt="Spectra tab: twelve absorption line panels on one sightline, each with its Voigt fit and column density. Five panels are dimmed and marked as outside HST/COS" width="100%">
 </picture>
 
 <p align="center"><sub>Sightline 294 of 672 through TNG50 subhalo 488530, at an impact parameter of 108 kpc.</sub></p>
@@ -72,7 +72,7 @@ Ion Zoom shows the Voigt components, the residuals, W<sub>r</sub>, &Delta;v<sub>
 
 The desktop app and the server can draw a map straight from the hosted gas cells of an object, up to 4096 px on a side. The map states the cell size and the pixel size, and warns when the pixels are finer than the cells.
 
-Choose a column, a weighted mean, a slice, a maximum or a minimum, with fast or exact deposition. Save the map as PNG, FITS or NPY. The settings are stored in the file. See [docs/MAPS_API.md](docs/MAPS_API.md).
+Choose a column, a weighted mean, a slice, a maximum or a minimum, with fast or exact deposition. Save the map as PNG, FITS or NPY. PNG and FITS files carry the map settings. See [docs/MAPS_API.md](docs/MAPS_API.md).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/map-real-cells-dark.jpg">
@@ -96,7 +96,7 @@ Draw a circle, an annulus, a box or a polygon on a map and read its aperture sta
 
 HDF5 snapshots from GIZMO, AREPO, Gadget-4 and SWIFT runs are read directly, from one file or many. FITS cubes and NPZ files open too. Enzo, RAMSES and Tipsy outputs open through [yt](https://yt-project.org) and arrive without stars.
 
-HDF5 files need Python 3 with `numpy` and `h5py`. Large files are thinned to a cell budget by default. Set the budget to Unlimited before you measure.
+HDF5 files need Python 3 with `numpy` and `h5py`. In the open dialog, a file with more than 5 million gas cells is thinned to 1 million by default. Set the cell budget to Unlimited before you measure.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/local-open-dark.jpg">
@@ -149,7 +149,7 @@ The catalog has 901 hosted objects in 30 datasets. They stream from Hugging Face
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/scales-dark.jpg">
-  <img src="docs/readme/scales-light.jpg" alt="Four 3D views of hydrogen column density: an ISM patch 500 pc across, the TNG50 halo 488530, a TNG-Cluster cluster, and a SIMBA-100 cosmic web box" width="100%">
+  <img src="docs/readme/scales-light.jpg" alt="Four 3D views of hydrogen column density: an ISM patch with a 500 pc scale bar, the TNG50 halo 488530, a TNG-Cluster cluster, and a SIMBA-100 cosmic web box" width="100%">
 </picture>
 
 <p align="center"><sub>Four scales in the same 3D view. The ISM tile is a GIZMO patch from Wibking &amp; Krumholz (2023), CC BY 4.0. It is hosted but not in the picker yet.</sub></p>
