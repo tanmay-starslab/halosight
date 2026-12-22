@@ -179,14 +179,14 @@ function makeMhdPayload(overrides?: Record<string, unknown>) {
       axis_label: 'XY',
       half_extent_kpc: 25,
       kernel_length: 8,
-      lic_texture: new Array(16).fill(0.5),
-      b_mag_ug: new Array(16).fill(4.2),
-      plasma_beta: new Array(16).fill(2.5),
-      alfven_mach: new Array(16).fill(0.9),
-      current_density: new Array(16).fill(1.1),
-      rm_map_rad_m2: new Array(16).fill(12.3),
-      bu_ug: new Array(16).fill(1.0),
-      bv_ug: new Array(16).fill(0.5),
+      lic_texture: Array.from({ length: 16 }, () => 0.5),
+      b_mag_ug: Array.from({ length: 16 }, () => 4.2),
+      plasma_beta: Array.from({ length: 16 }, () => 2.5),
+      alfven_mach: Array.from({ length: 16 }, () => 0.9),
+      current_density: Array.from({ length: 16 }, () => 1.1),
+      rm_map_rad_m2: Array.from({ length: 16 }, () => 12.3),
+      bu_ug: Array.from({ length: 16 }, () => 1.0),
+      bv_ug: Array.from({ length: 16 }, () => 0.5),
       b_max_ug: 9.8,
       b_rms_ug: 4.2,
       beta_median: 2.5,
@@ -780,13 +780,31 @@ describe('MlPhaseSpaceModal hardening (offline happy-dom)', () => {
     // XSS payloads in source_label / phase_label / reason_tag must never create script elements
     assert.equal(modal.el.querySelectorAll('script').length, 0);
 
-    // Keyboard row navigation (Enter toggles cluster row selection and aria-selected)
+    // Grid semantics & keyboard row navigation (Enter/Space toggles row selection and preserves focus)
+    const grids = modal.el.querySelectorAll('table[role="grid"]');
+    assert.equal(grids.length, 2, 'Cluster and anomaly tables must expose role="grid" for selectable rows');
     const firstClusterRow = modal.el.querySelector<HTMLTableRowElement>('[data-cluster-row="0"]')!;
     assert.equal(firstClusterRow.getAttribute('tabindex'), '0');
     assert.equal(firstClusterRow.getAttribute('aria-selected'), 'false');
+    firstClusterRow.focus();
+    assert.equal(env.win.document.activeElement, firstClusterRow);
     dispatchEv(firstClusterRow, new env.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     const updatedRow = modal.el.querySelector<HTMLTableRowElement>('[data-cluster-row="0"]')!;
     assert.equal(updatedRow.getAttribute('aria-selected'), 'true');
+    assert.equal(env.win.document.activeElement, updatedRow, 'Enter re-render must preserve focus on cluster row');
+    dispatchEv(updatedRow, new env.win.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }));
+    const toggledBackRow = modal.el.querySelector<HTMLTableRowElement>('[data-cluster-row="0"]')!;
+    assert.equal(toggledBackRow.getAttribute('aria-selected'), 'false');
+    assert.equal(env.win.document.activeElement, toggledBackRow, 'Space re-render must preserve focus on cluster row');
+
+    const firstAnomRow = modal.el.querySelector<HTMLTableRowElement>('[data-anom-row="1"]')!;
+    assert.equal(firstAnomRow.getAttribute('tabindex'), '0');
+    assert.equal(firstAnomRow.getAttribute('aria-selected'), 'false');
+    firstAnomRow.focus();
+    dispatchEv(firstAnomRow, new env.win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    const updatedAnomRow = modal.el.querySelector<HTMLTableRowElement>('[data-anom-row="1"]')!;
+    assert.equal(updatedAnomRow.getAttribute('aria-selected'), 'true');
+    assert.equal(env.win.document.activeElement, updatedAnomRow, 'Enter re-render must preserve focus on anomaly row');
 
     // Drag-inside-to-backdrop must NOT close modal
     dispatchEv(dialog, new env.win.MouseEvent('mousedown', { bubbles: true, button: 0 }));

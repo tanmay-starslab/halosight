@@ -739,7 +739,7 @@ export class MhdTopologyModal {
         if (this.openState) this.redrawAll();
       });
     } else {
-      this.redrawAll();
+      if (this.openState) this.redrawAll();
     }
   }
 
@@ -904,8 +904,8 @@ export class MhdTopologyModal {
           grid_n: this.gridSize,
           num_streamlines: 28,
           rm_band: this.rmBand,
-          sightline_nx: this.sightlineNx,
-          sightline_ny: this.sightlineNy,
+          sightline_nx: clampFinite(this.sightlineNx, 0.02, 0.98, 0.56),
+          sightline_ny: clampFinite(this.sightlineNy, 0.02, 0.98, 0.54),
         }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -927,13 +927,7 @@ export class MhdTopologyModal {
       }
       this.renderKpis();
       this.updateLicReadout();
-      if (typeof requestAnimationFrame === 'function') {
-        this.cancelScheduledRedraw();
-        this.rafId = requestAnimationFrame(() => {
-          this.rafId = null;
-          this.redrawAll();
-        });
-      }
+      this.scheduleRedraw();
     } catch (err) {
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (err instanceof Error && err.name === 'AbortError') return;

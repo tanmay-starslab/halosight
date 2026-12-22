@@ -242,6 +242,85 @@ function hexToRgba(hex: string, alpha: number): string {
   return `rgba(${r},${g},${b},${safeAlpha})`;
 }
 
+function formatClusterTag(clusterId: number, isNoise = false): string {
+  if (isNoise) return 'Noise';
+  if (!Number.isFinite(clusterId)) return 'C?';
+  if (clusterId < 0) return 'Noise';
+  return `C${Math.trunc(clusterId) + 1}`;
+}
+
+interface CapturedTbodyFocus {
+  kind: 'btn' | 'row';
+  val: string;
+}
+
+function captureTbodyFocus(
+  tbody: HTMLElement,
+  btnAttr: string,
+  rowAttr: string,
+): CapturedTbodyFocus | null {
+  if (typeof document === 'undefined') return null;
+  const activeEl = document.activeElement as HTMLElement | null;
+  if (!activeEl || !tbody.contains(activeEl)) return null;
+  const btn = activeEl.closest?.<HTMLElement>(`[${btnAttr}]`);
+  if (btn && tbody.contains(btn)) {
+    const val = btn.getAttribute(btnAttr);
+    if (val !== null) return { kind: 'btn', val };
+  }
+  const row = activeEl.closest?.<HTMLElement>(`[${rowAttr}]`);
+  if (row && tbody.contains(row)) {
+    const val = row.getAttribute(rowAttr);
+    if (val !== null) return { kind: 'row', val };
+  }
+  return null;
+}
+
+function restoreTbodyFocus(
+  tbody: HTMLElement,
+  captured: CapturedTbodyFocus | null,
+  btnAttr: string,
+  rowAttr: string,
+): void {
+  if (!captured) return;
+  const attr = captured.kind === 'btn' ? btnAttr : rowAttr;
+  const target = Array.from(tbody.querySelectorAll<HTMLElement>(`[${attr}]`)).find(
+    (el) => el.getAttribute(attr) === captured.val,
+  );
+  target?.focus({ preventScroll: true });
+}
+
+function bindSelectableGridRows(
+  tbody: HTMLElement,
+  rowAttr: string,
+  onToggle: (id: number) => void,
+): void {
+  const rows = Array.from(tbody.querySelectorAll<HTMLTableRowElement>(`[${rowAttr}]`));
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    const trigger = () => {
+      const id = Number(row.getAttribute(rowAttr));
+      if (!Number.isFinite(id)) return;
+      uisfx.play('click');
+      onToggle(id);
+    };
+    row.addEventListener('click', (e) => {
+      if ((e.target as HTMLElement | null)?.closest?.('button')) return;
+      trigger();
+    });
+    row.addEventListener('keydown', (e) => {
+      if ((e.target as HTMLElement | null)?.closest?.('button')) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        trigger();
+      } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        const next = rows[e.key === 'ArrowDown' ? i + 1 : i - 1];
+        next?.focus({ preventScroll: true });
+      }
+    });
+  }
+}
+
 function clampFinite(val: number, min: number, max: number, fallback: number): number {
   if (!Number.isFinite(val)) return fallback;
   return Math.max(min, Math.min(max, val));
@@ -628,7 +707,7 @@ export class MlPhaseSpaceModal {
               </button>
             </div>
             <div class="mlps-table-scroll">
-              <table class="mlps-table">
+              <table class="mlps-table" role="grid" aria-label="Phase clusters">
                 <thead>
                   <tr>
                     <th>Phase Cluster</th>
@@ -655,7 +734,7 @@ export class MlPhaseSpaceModal {
               <span class="mlps-panel-note mono" data-slot="anomaly-meta">Hogg+10 + 64-Tree iForest</span>
             </div>
             <div class="mlps-table-scroll">
-              <table class="mlps-table">
+              <table class="mlps-table" role="grid" aria-label="Ranked Bayesian anomalies">
                 <thead>
                   <tr>
                     <th>#</th>
@@ -1132,7 +1211,7 @@ export class MlPhaseSpaceModal {
       triggerBlobDownload(blob, filename);
       this.opts.onNotify?.(
         format === 'csv' ? 'Exported ML Phase-Space CSV' : 'Exported ApJ LaTeX deluxetable*',
-        `${this.result.chosen_k} clusters, ${this.result.n_samples} cells`,
+        `${this.result.chosen_k ?? 0} clusters, ${this.result.n_samples ?? 0} cells`,
       );
     } catch (err) {
       if (ctrl.signal.aborted) return;
@@ -1169,7 +1248,7 @@ export class MlPhaseSpaceModal {
     selectionStore.setCombineMode('new');
     const label = cluster.is_noise
       ? 'ML Outliers'
-      : `ML C${cluster.cluster_id + 1}: ${cluster.phase_label}`;
+      : `ML ${formatClusterTag(cluster.cluster_id)}: ${cluster.phase_label}`;
 
     if (validHull.length >= 3) {
       selectionStore.addPredicateBrush(
@@ -1314,6 +1393,7 @@ export class MlPhaseSpaceModal {
   private renderClusterTable(): void {
     const r = this.result;
     if (!this.clusterTbodyEl) return;
+    const prevFocus = captureTbodyFocus(this.clusterTbodyEl, 'data-hi3d', 'data-cluster-row');
     if (!r) {
       this.clusterTbodyEl.innerHTML = '<tr><td colspan="8" class="mlps-empty">Running clustering...</td></tr>';
       return;
@@ -1327,7 +1407,7 @@ export class MlPhaseSpaceModal {
     this.clusterTbodyEl.innerHTML = clusters
       .map((c) => {
         const col = clusterColor(c.cluster_id, light);
-        const idTag = c.is_noise ? 'Noise' : `C${c.cluster_id + 1}`;
+        const idTag = formatClusterTag(c.cluster_id, c.is_noise);
         const isSel = this.selectedClusterId === c.cluster_id;
         const isHi3d = this.highlighted3dClusterId === c.cluster_id;
         return `
@@ -1355,26 +1435,10 @@ export class MlPhaseSpaceModal {
       })
       .join('');
 
-    this.clusterTbodyEl.querySelectorAll<HTMLTableRowElement>('[data-cluster-row]').forEach((row) => {
-      const toggleRow = () => {
-        const cid = Number(row.dataset.clusterRow);
-        if (!Number.isFinite(cid)) return;
-        uisfx.play('click');
-        this.selectedClusterId = this.selectedClusterId === cid ? null : cid;
-        this.renderClusterTable();
-        this.drawScatter();
-      };
-      row.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement | null)?.closest?.('button')) return;
-        toggleRow();
-      });
-      row.addEventListener('keydown', (e) => {
-        if ((e.target as HTMLElement | null)?.closest?.('button')) return;
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          toggleRow();
-        }
-      });
+    bindSelectableGridRows(this.clusterTbodyEl, 'data-cluster-row', (cid) => {
+      this.selectedClusterId = this.selectedClusterId === cid ? null : cid;
+      this.renderClusterTable();
+      this.drawScatter();
     });
 
     this.clusterTbodyEl.querySelectorAll<HTMLButtonElement>('[data-hi3d]').forEach((btn) => {
@@ -1389,10 +1453,13 @@ export class MlPhaseSpaceModal {
         }
       });
     });
+
+    restoreTbodyFocus(this.clusterTbodyEl, prevFocus, 'data-hi3d', 'data-cluster-row');
   }
 
   private renderAnomalyTable(): void {
     if (!this.anomalyTbodyEl) return;
+    const prevFocus = captureTbodyFocus(this.anomalyTbodyEl, 'data-focus-anom', 'data-anom-row');
     const rawAnoms = this.anomalyResult?.top_anomalies ?? this.result?.top_anomalies ?? [];
     const anomalies = Array.isArray(rawAnoms) ? rawAnoms : [];
     if (anomalies.length === 0) {
@@ -1428,26 +1495,10 @@ export class MlPhaseSpaceModal {
       })
       .join('');
 
-    this.anomalyTbodyEl.querySelectorAll<HTMLTableRowElement>('[data-anom-row]').forEach((row) => {
-      const toggleRow = () => {
-        const idx = Number(row.dataset.anomRow);
-        if (!Number.isFinite(idx)) return;
-        uisfx.play('click');
-        this.selectedAnomalyIdx = this.selectedAnomalyIdx === idx ? null : idx;
-        this.renderAnomalyTable();
-        this.drawScatter();
-      };
-      row.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement | null)?.closest?.('button')) return;
-        toggleRow();
-      });
-      row.addEventListener('keydown', (e) => {
-        if ((e.target as HTMLElement | null)?.closest?.('button')) return;
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          toggleRow();
-        }
-      });
+    bindSelectableGridRows(this.anomalyTbodyEl, 'data-anom-row', (idx) => {
+      this.selectedAnomalyIdx = this.selectedAnomalyIdx === idx ? null : idx;
+      this.renderAnomalyTable();
+      this.drawScatter();
     });
 
     this.anomalyTbodyEl.querySelectorAll<HTMLButtonElement>('[data-focus-anom]').forEach((btn) => {
@@ -1462,6 +1513,8 @@ export class MlPhaseSpaceModal {
         }
       });
     });
+
+    restoreTbodyFocus(this.anomalyTbodyEl, prevFocus, 'data-focus-anom', 'data-anom-row');
   }
 
   private pointCoords(pt: MlEmbeddedPoint): [number, number] {
@@ -1524,7 +1577,7 @@ export class MlPhaseSpaceModal {
     if (!pt) return;
     const clusters = Array.isArray(this.result.clusters) ? this.result.clusters : [];
     const cl = clusters.find((c) => c.cluster_id === pt.cluster_id);
-    const cidLabel = pt.cluster_id < 0 ? 'Noise' : `C${pt.cluster_id + 1}`;
+    const cidLabel = formatClusterTag(pt.cluster_id);
     const phase = cl ? cl.phase_label : 'Phase Parcel';
     this.hoverBarEl.innerHTML = formatMathHtml(
       `${cidLabel} (${phase}), $\\log n_{\\rm H} = ${fmtNum(pt.log10_nh, 2)}$, $\\log T = ${fmtNum(pt.log10_t, 2)}$, $Z = ${fmtNum(pt.z_zsun, 2)}\\,Z_\\odot$, $v_r = ${fmtSigned(pt.vr_kms, 0)}\\,\\mathrm{km\\,s^{-1}}$, $p_{\\rm out} = ${fmtNum(pt.bayesian_outlier_prob, 3)}$, $s_{\\rm iso} = ${fmtNum(pt.isolation_score, 3)}$`,
@@ -1774,7 +1827,7 @@ export class MlPhaseSpaceModal {
       const px = toX(cx);
       const py = toY(cy);
       const col = clusterColor(c.cluster_id, light);
-      const tag = `C${c.cluster_id + 1}`;
+      const tag = formatClusterTag(c.cluster_id, c.is_noise);
       ctx.fillStyle = light ? 'rgba(252,252,249,0.92)' : 'rgba(11,13,18,0.90)';
       ctx.strokeStyle = col;
       ctx.lineWidth = 1.6;
