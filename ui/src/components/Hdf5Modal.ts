@@ -29,7 +29,7 @@ import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
 import { formatSimCodeLabel, resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
-import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import { bindBackdropClickGuard, consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 interface FsEntry {
   name: string;
@@ -92,6 +92,71 @@ interface NormalizedInspection {
 }
 
 const SUPPORTED_EXT_RE = /\.(hdf5|h5|fits|fit|fts|npz|npy|cgs-snap|cgs1)$/i;
+const MAX_LOCAL_PATH_LENGTH = 4096;
+const MIN_CATALOG_SNAPSHOT = 0;
+const MAX_CATALOG_SNAPSHOT = 1000;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function validateLocalPath(rawPath: string): { ok: true; path: string } | { ok: false; error: string } {
+  const path = rawPath.trim();
+  if (path.length === 0) {
+    return { ok: false, error: 'Enter a valid local file or directory path.' };
+  }
+  if (path.length > MAX_LOCAL_PATH_LENGTH) {
+    return { ok: false, error: `Path exceeds maximum supported length (${MAX_LOCAL_PATH_LENGTH} characters).` };
+  }
+  if (hasControlChars(path)) {
+    return { ok: false, error: 'Path contains invalid control characters.' };
+  }
+  return { ok: true, path };
+}
+
+function parseOptionalSnapshot(
+  rawValue: string,
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  const trimmed = rawValue.trim();
+  if (trimmed.length === 0) {
+    return { ok: true, value: null };
+  }
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < MIN_CATALOG_SNAPSHOT || n > MAX_CATALOG_SNAPSHOT) {
+    return {
+      ok: false,
+      error: `Snapshot must be an integer between ${MIN_CATALOG_SNAPSHOT} and ${MAX_CATALOG_SNAPSHOT}.`,
+    };
+  }
+  return { ok: true, value: n };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function normalizeTabId(raw: unknown): Hdf5ModalTabId {
+  if (raw === 'tng' || raw === 'catalogs' || raw === 'dreams') return raw;
+  return 'local';
+}
+
+function formatFiniteCount(value: unknown): string {
+  const n = asNumber(value);
+  return (n !== null && n > 0 ? Math.round(n) : 0).toLocaleString('en-US');
+}
+
+function formatFiniteFixed(value: unknown, digits = 1): string {
+  const n = asNumber(value);
+  return (n !== null && n >= 0 ? n : 0).toFixed(digits);
+}
 
 function formatFileSize(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
@@ -136,10 +201,13 @@ function classifyFsEntry(entry: FsEntry): {
   shardCount: number;
   displayBytes: number;
 } {
-  const lower = entry.name.toLowerCase();
-  const rawKind = (entry.kind ?? entry.format ?? '').toLowerCase();
-  const shardCount = Number(entry.shard_count ?? entry.num_shards ?? entry.file_count ?? 0);
-  const displayBytes = Number(entry.total_bytes ?? entry.total_size_bytes ?? entry.size_bytes ?? 0);
+  const safeName = typeof entry.name === 'string' ? entry.name : '';
+  const lower = safeName.toLowerCase();
+  const rawKind = String(entry.kind ?? entry.format ?? '').toLowerCase();
+  const rawShard = asNumber(entry.shard_count ?? entry.num_shards ?? entry.file_count) ?? 0;
+  const shardCount = rawShard > 0 ? Math.min(1_000_000, Math.round(rawShard)) : 0;
+  const rawBytes = asNumber(entry.total_bytes ?? entry.total_size_bytes ?? entry.size_bytes) ?? 0;
+  const displayBytes = rawBytes > 0 ? rawBytes : 0;
 
   if (entry.is_dir) {
     const isRamsesDir = rawKind === 'ramses' || rawKind === 'amr-yt';
@@ -152,8 +220,8 @@ function classifyFsEntry(entry: FsEntry): {
       rawKind === 'multifile' ||
       rawKind === 'multifile_hdf5' ||
       shardCount > 0 ||
-      /^snapdir[_-]/i.test(entry.name) ||
-      /^snapshot[_-]\d+$/i.test(entry.name);
+      /^snapdir[_-]/i.test(safeName) ||
+      /^snapshot[_-]\d+$/i.test(safeName);
     if (isRamsesDir) {
       return {
         kind: 'snapdir',
@@ -305,7 +373,7 @@ function extractPartTypeCounts(raw: Record<string, unknown>): {
         if (!item || typeof item !== 'object') continue;
         const rec = item as Record<string, unknown>;
         const label = String(rec.type ?? rec.part_type ?? rec.name ?? rec.label ?? rec.id ?? '').toLowerCase();
-        const count = asNumber(rec.count ?? rec.num_particles ?? rec.total ?? rec.n) ?? 0;
+        const count = Math.max(0, asNumber(rec.count ?? rec.num_particles ?? rec.total ?? rec.n) ?? 0);
         const flds = rec.fields ?? rec.datasets;
         if (Array.isArray(flds)) {
           for (const f of flds) {
@@ -383,11 +451,13 @@ function normalizeInspectionResponse(
     ),
   );
 
-  const totalSizeBytes =
+  const totalSizeBytes = Math.max(
+    0,
     asNumber(raw.total_bytes ?? raw.total_size_bytes ?? raw.size_bytes ?? raw.disk_bytes) ??
-    ((asNumber(raw.total_size_gb) ?? 0) * 1024 * 1024 * 1024 ||
-      (asNumber(raw.total_size_mb) ?? 0) * 1024 * 1024 ||
-      0);
+      ((asNumber(raw.total_size_gb) ?? 0) * 1024 * 1024 * 1024 ||
+        (asNumber(raw.total_size_mb) ?? 0) * 1024 * 1024 ||
+        0),
+  );
 
   const redshift = asNumber(raw.redshift ?? raw.z ?? header.redshift ?? header.Redshift);
 
@@ -406,7 +476,8 @@ function normalizeInspectionResponse(
     const dims = rawShape.map((d) => asNumber(d)).filter((d): d is number => d !== null && d > 0);
     if (dims.length > 0) {
       dimensionsLabel = dims.map((d) => Math.round(d)).join(' × ');
-      shapeVoxelCount = dims.reduce((acc, d) => acc * Math.round(d), 1);
+      const prod = dims.reduce((acc, d) => acc * Math.round(d), 1);
+      shapeVoxelCount = Number.isFinite(prod) && prod > 0 ? prod : 0;
     }
   } else if (typeof rawShape === 'string' && rawShape.trim().length > 0) {
     dimensionsLabel = rawShape.trim();
@@ -470,7 +541,8 @@ function normalizeInspectionResponse(
     fieldSet.add(`BUNIT: ${header.BUNIT.trim()}`);
   }
 
-  const inspectMs = asNumber(raw.inspect_ms ?? raw.elapsed_ms ?? raw.latency_ms) ?? elapsedMs;
+  const rawInspectMs = asNumber(raw.inspect_ms ?? raw.elapsed_ms ?? raw.latency_ms);
+  const inspectMs = rawInspectMs !== null && rawInspectMs >= 0 ? rawInspectMs : Math.max(0, elapsedMs);
 
   return {
     name,
@@ -976,6 +1048,9 @@ export interface Hdf5ModalOptions {
 export class Hdf5Modal {
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
+  private _unsubCatalog: (() => void) | null = null;
+  private _unbindBackdrop: (() => void) | null = null;
+  private destroyed = false;
   readonly el: HTMLElement;
   private readonly opts: Hdf5ModalOptions;
   private pathInput!: HTMLInputElement;
@@ -1022,7 +1097,14 @@ export class Hdf5Modal {
   private browseReqId = 0;
   private inspectReqId = 0;
   private openReqId = 0;
+  private catInspectReqId = 0;
+  private catRefreshReqId = 0;
+  private catOpSeq = 0;
+  private browseAbortCtrl: AbortController | null = null;
+  private inspectAbortCtrl: AbortController | null = null;
   private openAbortCtrl: AbortController | null = null;
+  private focusRafId: number | null = null;
+  private dndOverlayRafId: number | null = null;
   private openerEl: HTMLElement | null = null;
   private restoreFocusOnClose = true;
 
@@ -1035,12 +1117,14 @@ export class Hdf5Modal {
     this.render();
     this.syncWindowDropOverlayCopy();
 
-    subscribeCatalogOverview((overview) => {
-      this.catOverview = overview;
+    this._unsubCatalog = subscribeCatalogOverview((overview) => {
+      if (this.destroyed) return;
+      this.catOverview = isPlainRecord(overview) ? overview : null;
       this.renderAttachedCatalogs();
     });
 
     const syncOpenState = (open: boolean) => {
+      if (this.destroyed) return;
       this.el.classList.toggle('open', open);
       this.el.setAttribute('aria-hidden', open ? 'false' : 'true');
       if (open) {
@@ -1055,14 +1139,10 @@ export class Hdf5Modal {
         void this.browseDir(this.currentDir ?? undefined);
         void this.refreshAttachedCatalogs();
         void this.tngTab.refreshMetadata();
-        requestAnimationFrame(() => {
-          this.focusActiveTabInput();
-        });
+        this.scheduleFocusActiveTabInput();
       } else {
         this._focusTrap?.deactivate({ restoreFocus: false });
-        this.openAbortCtrl?.abort();
-        this.openAbortCtrl = null;
-        this.openReqId++;
+        this.cancelPendingWork();
         this.tngTab.stopArchivePolling();
         this.tngTab.closeSalsaInfoPopover();
         this.dreamsTab.closeInfoPopover();
@@ -1077,12 +1157,14 @@ export class Hdf5Modal {
     };
 
     this._unsubStore = store.subscribe((state, changed) => {
-      if (changed.has('hdf5ModalTab') && state.hdf5ModalTab !== this.activeTab) {
-        this.activeTab = state.hdf5ModalTab;
+      if (this.destroyed) return;
+      const nextTab = normalizeTabId(state.hdf5ModalTab);
+      if (changed.has('hdf5ModalTab') && nextTab !== this.activeTab) {
+        this.activeTab = nextTab;
         if (state.hdf5ModalOpen && !changed.has('hdf5ModalOpen')) {
-          this.setActiveTab(state.hdf5ModalTab);
+          this.setActiveTab(nextTab);
         } else {
-          this.applyActiveTabDom(state.hdf5ModalTab);
+          this.applyActiveTabDom(nextTab);
         }
       }
       if (changed.has('hdf5ModalOpen')) {
@@ -1091,28 +1173,64 @@ export class Hdf5Modal {
     });
 
     if (store.get().hdf5ModalOpen) {
-      this.activeTab = store.get().hdf5ModalTab;
+      this.activeTab = normalizeTabId(store.get().hdf5ModalTab);
       syncOpenState(true);
     }
   }
 
+  private cancelFocusRaf(): void {
+    if (this.focusRafId !== null) {
+      cancelAnimationFrame(this.focusRafId);
+      this.focusRafId = null;
+    }
+  }
+
+  private scheduleFocusActiveTabInput(): void {
+    this.cancelFocusRaf();
+    if (typeof requestAnimationFrame !== 'function') return;
+    this.focusRafId = requestAnimationFrame(() => {
+      this.focusRafId = null;
+      if (this.destroyed || !this.isOpen()) return;
+      this.focusActiveTabInput();
+    });
+  }
+
+  private cancelPendingWork(): void {
+    this.cancelFocusRaf();
+    this.browseAbortCtrl?.abort();
+    this.browseAbortCtrl = null;
+    this.inspectAbortCtrl?.abort();
+    this.inspectAbortCtrl = null;
+    this.openAbortCtrl?.abort();
+    this.openAbortCtrl = null;
+    this.browseReqId += 1;
+    this.inspectReqId += 1;
+    this.openReqId += 1;
+    this.catInspectReqId += 1;
+    this.catRefreshReqId += 1;
+    this.catOpSeq += 1;
+  }
+
   open(tab?: Hdf5ModalTabId): void {
+    if (this.destroyed) return;
+    const normalizedTab = tab ? normalizeTabId(tab) : undefined;
     const wasOpen = store.get().hdf5ModalOpen;
-    if (tab) {
-      this.activeTab = tab;
-      this.applyActiveTabDom(tab);
+    if (normalizedTab) {
+      this.activeTab = normalizedTab;
+      this.applyActiveTabDom(normalizedTab);
     }
     if (!wasOpen) {
       store.patch({
         hdf5ModalOpen: true,
-        ...(tab ? { hdf5ModalTab: tab } : {}),
+        ...(normalizedTab ? { hdf5ModalTab: normalizedTab } : {}),
       });
     } else {
-      this.setActiveTab(tab ?? this.activeTab);
+      this.setActiveTab(normalizedTab ?? this.activeTab);
     }
   }
 
   private handleEscape(): void {
+    if (this.destroyed) return;
     if (hasOpenModalOverlay(this.el)) {
       return;
     }
@@ -1127,6 +1245,7 @@ export class Hdf5Modal {
 
   close(opts?: { silent?: boolean }): void {
     this.restoreFocusOnClose = !opts?.silent;
+    this.cancelPendingWork();
     this._focusTrap?.deactivate({ restoreFocus: false });
     if (!store.get().hdf5ModalOpen) return;
     if (!opts?.silent) uisfx.play('popover-close');
@@ -1134,7 +1253,7 @@ export class Hdf5Modal {
   }
 
   isOpen(): boolean {
-    return store.get().hdf5ModalOpen;
+    return !this.destroyed && store.get().hdf5ModalOpen;
   }
 
   private applyActiveTabDom(tab: Hdf5ModalTabId): void {
@@ -1164,21 +1283,25 @@ export class Hdf5Modal {
   }
 
   setActiveTab(tab: Hdf5ModalTabId): void {
-    this.applyActiveTabDom(tab);
-    if (store.get().hdf5ModalTab !== tab) {
-      store.patch({ hdf5ModalTab: tab });
+    if (this.destroyed) return;
+    const normalized = normalizeTabId(tab);
+    this.applyActiveTabDom(normalized);
+    if (store.get().hdf5ModalTab !== normalized) {
+      store.patch({ hdf5ModalTab: normalized });
     }
-    if (tab === 'catalogs') {
+    if (normalized === 'catalogs') {
       void this.refreshAttachedCatalogs();
-    } else if (tab === 'tng') {
+    } else if (normalized === 'tng') {
       void this.tngTab.refreshMetadata();
     }
-    requestAnimationFrame(() => this.focusActiveTabInput());
+    this.scheduleFocusActiveTabInput();
   }
 
   private syncWindowDropOverlayCopy(): void {
-    if (typeof document === 'undefined') return;
+    if (typeof document === 'undefined' || typeof requestAnimationFrame !== 'function') return;
     const apply = () => {
+      this.dndOverlayRafId = null;
+      if (this.destroyed) return;
       const overlay = document.querySelector<HTMLElement>('[data-slot="window-dnd-overlay"]');
       if (!overlay) return;
       overlay.setAttribute(
@@ -1195,15 +1318,15 @@ export class Hdf5Modal {
           'Streams snapshots, multi-file snapdirs, cutouts, FITS 3D cubes, and NPZ volumes into the Rust KD-tree & CLOUDY engine';
       }
     };
-    requestAnimationFrame(apply);
+    this.dndOverlayRafId = requestAnimationFrame(apply);
   }
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="palette-card sim-modal-card" role="dialog" aria-modal="true" aria-label="Open Simulation" data-sim-modal="true">
+      <div class="palette-card sim-modal-card" role="dialog" aria-modal="true" aria-labelledby="sim-modal-title" tabindex="-1" data-sim-modal="true">
         <div class="sim-modal-head">
           <div>
-            <div class="sim-modal-title">Open Simulation &amp; Catalogs</div>
+            <div id="sim-modal-title" class="sim-modal-title">Open Simulation &amp; Catalogs</div>
             <div class="sim-modal-sub">
               Snapshots, multi-file snapdirs, FITS 3D cubes, direct TNG Web API &amp; supplementary catalogs
             </div>
@@ -1433,7 +1556,7 @@ export class Hdf5Modal {
             </button>
           </div>
 
-          <div class="sim-inspect-card" data-slot="cat-inspect-card" hidden></div>
+          <div class="sim-inspect-card" data-slot="cat-inspect-card" data-inspect-state="idle" hidden></div>
 
           <div class="cat-attached-panel" data-slot="cat-attached-panel">
             <div class="cat-attached-head">
@@ -1547,28 +1670,39 @@ export class Hdf5Modal {
     });
 
     this.el.querySelector('[data-action="cat-inspect"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       const p = this.catPathInput.value.trim();
-      if (p) {
-        uisfx.play('click');
-        void this.inspectCatalogInput(p);
+      if (!p) {
+        this.catFeedbackEl.classList.add('is-error');
+        this.catFeedbackEl.textContent = 'Enter a catalog HDF5, CSV, or folder path to inspect.';
+        return;
       }
+      uisfx.play('click');
+      void this.inspectCatalogInput(p);
     });
 
     this.el.querySelector('[data-action="cat-attach"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       const p = this.catPathInput.value.trim();
-      if (p) {
-        uisfx.play('select');
-        void this.attachCatalogPath(p);
+      if (!p) {
+        this.catFeedbackEl.classList.add('is-error');
+        this.catFeedbackEl.textContent = 'Enter a catalog HDF5, CSV, or folder path to attach.';
+        return;
       }
+      uisfx.play('select');
+      void this.attachCatalogPath(p);
     });
 
     this.catPathInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && this.catPathInput.value.trim()) {
+      if (this.destroyed) return;
+      if (e.key === 'Enter') {
+        const p = this.catPathInput.value.trim();
+        if (!p) return;
         uisfx.play('select');
-        void this.attachCatalogPath(this.catPathInput.value.trim());
+        void this.attachCatalogPath(p);
       } else if (e.key === 'Escape') {
         consumeEscapeEvent(e);
-        this.close();
+        this.handleEscape();
       }
     });
 
@@ -1626,50 +1760,62 @@ export class Hdf5Modal {
       });
     });
 
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this._unbindBackdrop = bindBackdropClickGuard(this.el, () => {
+      if (this.destroyed) return;
+      this.close();
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       this.close();
     });
 
     this.el.querySelector('[data-action="inspect-path"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       const p = this.pathInput.value.trim();
-      if (p) {
-        uisfx.play('click');
-        void this.inspectPath(p);
+      if (!p) {
+        this.feedbackEl.classList.add('is-error');
+        this.feedbackEl.textContent = 'Enter a simulation file or snapshot directory path to inspect.';
+        return;
       }
+      uisfx.play('click');
+      void this.inspectPath(p);
     });
 
     this.el.querySelector('[data-action="submit-path"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       const p = this.pathInput.value.trim();
-      if (p) {
-        uisfx.play('select');
-        void this.openPath(p);
+      if (!p) {
+        this.feedbackEl.classList.add('is-error');
+        this.feedbackEl.textContent = 'Enter a simulation file or snapshot directory path to open.';
+        return;
       }
+      uisfx.play('select');
+      void this.openPath(p);
     });
 
     this.fsUpBtn.addEventListener('click', () => {
-      if (!this.parentDir) return;
+      if (this.destroyed || !this.parentDir) return;
       uisfx.play('click');
       void this.browseDir(this.parentDir);
     });
 
     this.el.querySelector('[data-action="fs-refresh"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       void this.browseDir(this.currentDir ?? undefined);
     });
 
     this.pathInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && this.pathInput.value.trim()) {
+      if (this.destroyed) return;
+      if (e.key === 'Enter') {
+        const p = this.pathInput.value.trim();
+        if (!p) return;
         uisfx.play('select');
-        void this.openPath(this.pathInput.value.trim());
+        void this.openPath(p);
       } else if (e.key === 'Escape') {
         consumeEscapeEvent(e);
-        this.close();
+        this.handleEscape();
       }
     });
 
@@ -1701,18 +1847,26 @@ export class Hdf5Modal {
       const target =
         typeof maybeNativePath === 'string' && maybeNativePath.trim().length > 0
           ? maybeNativePath.trim()
-          : file.name;
+          : typeof file.name === 'string'
+            ? file.name.trim()
+            : '';
+      const valid = validateLocalPath(target);
+      if (!valid.ok) {
+        this.feedbackEl.classList.add('is-error');
+        this.feedbackEl.textContent = valid.error;
+        return;
+      }
       uisfx.play('select');
-      this.pathInput.value = target;
+      this.pathInput.value = valid.path;
       const isSupportedTarget =
-        SUPPORTED_EXT_RE.test(target) || /^info_\d+\.txt$/i.test(basenameOf(target));
-      if (!isSupportedTarget && !target.includes('/') && !target.includes('\\')) {
+        SUPPORTED_EXT_RE.test(valid.path) || /^info_\d+\.txt$/i.test(basenameOf(valid.path));
+      if (!isSupportedTarget && !valid.path.includes('/') && !valid.path.includes('\\')) {
         this.feedbackEl.classList.add('is-error');
         this.feedbackEl.textContent = 'Unsupported format. Drop .hdf5, .h5, .fits, .fit, or .npz.';
         return;
       }
-      if (target.startsWith('/') || /^[A-Za-z]:[\\/]/.test(target)) {
-        void this.inspectPath(target);
+      if (valid.path.startsWith('/') || /^[A-Za-z]:[\\/]/.test(valid.path)) {
+        void this.inspectPath(valid.path);
       } else {
         this.feedbackEl.classList.remove('is-error');
         this.feedbackEl.textContent = `Dropped "${file.name}" — select it in Browse Local Simulations below or prepend its folder path above.`;
@@ -1721,7 +1875,28 @@ export class Hdf5Modal {
   }
 
   private async browseDir(dir?: string): Promise<void> {
+    if (this.destroyed) return;
+    if (dir !== undefined) {
+      const checked = validateLocalPath(dir);
+      if (!checked.ok) {
+        this.fsCountEl.textContent = 'Unavailable';
+        this.fsEntriesEl.innerHTML = '';
+        const empty = document.createElement('div');
+        empty.className = 'hdf5-fs-empty';
+        empty.setAttribute('role', 'status');
+        empty.textContent = checked.error;
+        this.fsEntriesEl.appendChild(empty);
+        return;
+      }
+      dir = checked.path;
+    }
+
+    this.browseAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.browseAbortCtrl = ctrl;
     const reqId = ++this.browseReqId;
+    const isCurrent = () => !this.destroyed && reqId === this.browseReqId && !ctrl.signal.aborted;
+
     this.fsCountEl.textContent = 'Scanning…';
     if (!this.fsEntriesEl.querySelector('.hdf5-fs-row') || (dir && dir !== this.currentDir)) {
       this.fsEntriesEl.innerHTML = renderSkeletonCardStack({
@@ -1736,13 +1911,15 @@ export class Hdf5Modal {
     const query = dir ? `?dir=${encodeURIComponent(dir)}` : '';
 
     try {
-      const res = await fetch(`${API_BASE}/api/fs/list${query}`);
-      if (reqId !== this.browseReqId) return;
+      const res = await fetch(`${API_BASE}/api/fs/list${query}`, { signal: ctrl.signal });
+      if (!isCurrent()) return;
       if (!res.ok) {
         let detail = `HTTP ${res.status}`;
         try {
-          const errJson = (await res.json()) as { error?: string };
-          if (errJson.error) detail = errJson.error;
+          const errJson: unknown = await res.json();
+          if (isPlainRecord(errJson) && typeof errJson.error === 'string' && errJson.error.trim()) {
+            detail = errJson.error;
+          }
         } catch {
           // ignore parse failure
         }
@@ -1750,36 +1927,69 @@ export class Hdf5Modal {
         this.fsEntriesEl.innerHTML = '';
         const empty = document.createElement('div');
         empty.className = 'hdf5-fs-empty';
+        empty.setAttribute('role', 'status');
         empty.textContent = `Could not browse directory (${detail}). Enter a path manually above.`;
         this.fsEntriesEl.appendChild(empty);
         return;
       }
 
-      const data = (await res.json()) as FsListResponse;
-      if (reqId !== this.browseReqId) return;
+      const data: unknown = await res.json();
+      if (!isCurrent()) return;
+      if (!isPlainRecord(data)) {
+        this.fsCountEl.textContent = 'Unavailable';
+        this.fsEntriesEl.innerHTML = '';
+        const empty = document.createElement('div');
+        empty.className = 'hdf5-fs-empty';
+        empty.setAttribute('role', 'status');
+        empty.textContent = 'Received malformed directory listing from server.';
+        this.fsEntriesEl.appendChild(empty);
+        return;
+      }
 
-      this.currentDir = data.current_dir;
-      this.parentDir = data.parent_dir ?? null;
-      this.fsCurrentDirEl.textContent = data.current_dir;
-      this.fsCurrentDirEl.dataset.tooltip = data.current_dir;
+      const parsed = data as unknown as FsListResponse;
+      const currentDir = typeof parsed.current_dir === 'string' ? parsed.current_dir : (dir ?? '');
+      const parentDir = typeof parsed.parent_dir === 'string' && parsed.parent_dir.length > 0
+        ? parsed.parent_dir
+        : null;
+      const entries = Array.isArray(parsed.entries)
+        ? parsed.entries.filter(
+            (e): e is FsEntry =>
+              isPlainRecord(e) && typeof e.name === 'string' && typeof e.path === 'string',
+          )
+        : [];
+
+      this.currentDir = currentDir;
+      this.parentDir = parentDir;
+      this.fsCurrentDirEl.textContent = currentDir;
+      this.fsCurrentDirEl.dataset.tooltip = currentDir;
       this.fsUpBtn.disabled = !this.parentDir;
 
-      this.renderShortcuts(data);
-      this.renderEntries(data.entries ?? []);
-    } catch {
-      if (reqId !== this.browseReqId) return;
+      this.renderShortcuts(parsed);
+      this.renderEntries(entries);
+    } catch (err) {
+      if (isAbortError(err) || !isCurrent()) return;
       this.fsCountEl.textContent = 'Offline';
       this.fsEntriesEl.innerHTML = '';
       const empty = document.createElement('div');
       empty.className = 'hdf5-fs-empty';
+      empty.setAttribute('role', 'status');
       empty.textContent = 'Local filesystem browser requires cgs-server. Enter a path, or use a benchmark button below to load the hosted copy.';
       this.fsEntriesEl.appendChild(empty);
+    } finally {
+      if (this.browseAbortCtrl === ctrl) {
+        this.browseAbortCtrl = null;
+      }
     }
   }
 
   private renderShortcuts(data: FsListResponse): void {
-    const shortcuts: FsShortcut[] = Array.isArray(data.shortcuts) ? [...data.shortcuts] : [];
-    if (shortcuts.length === 0 && data.home_dir) {
+    const shortcuts: FsShortcut[] = Array.isArray(data.shortcuts)
+      ? data.shortcuts.filter(
+          (sc): sc is FsShortcut =>
+            isPlainRecord(sc) && typeof sc.label === 'string' && typeof sc.path === 'string' && sc.path.trim().length > 0,
+        )
+      : [];
+    if (shortcuts.length === 0 && typeof data.home_dir === 'string' && data.home_dir.trim().length > 0) {
       shortcuts.push({ label: 'Home', path: data.home_dir });
     }
 
@@ -1985,7 +2195,20 @@ export class Hdf5Modal {
   }
 
   private async inspectPath(path: string): Promise<void> {
+    if (this.destroyed) return;
+    const valid = validateLocalPath(path);
+    if (!valid.ok) {
+      this.lastInspection = null;
+      this.renderInspectError(path, valid.error);
+      return;
+    }
+    const cleanPath = valid.path;
+
+    this.inspectAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.inspectAbortCtrl = ctrl;
     const reqId = ++this.inspectReqId;
+    const isCurrent = () => !this.destroyed && reqId === this.inspectReqId && !ctrl.signal.aborted;
     const t0 = performance.now();
 
     this.inspectCardEl.hidden = false;
@@ -1994,11 +2217,11 @@ export class Hdf5Modal {
     this.inspectCardEl.classList.add('is-loading');
     this.inspectCardEl.innerHTML = `
       <div class="sim-inspect-top">
-        <span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span>
+        <span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(cleanPath))}…</span>
         <span class="sim-meta-pill mono">POST /api/simulation/inspect</span>
       </div>
       ${renderSkeletonLines({
-        label: `Inspecting ${basenameOf(path)}`,
+        label: `Inspecting ${basenameOf(cleanPath)}`,
         widths: [56, 82, 68],
         compact: true,
       })}
@@ -2008,35 +2231,47 @@ export class Hdf5Modal {
       const res = await fetch(`${API_BASE}/api/simulation/inspect`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path }),
+        body: JSON.stringify({ path: cleanPath }),
+        signal: ctrl.signal,
       });
-      if (reqId !== this.inspectReqId) return;
+      if (!isCurrent()) return;
 
       const elapsedMs = performance.now() - t0;
       if (!res.ok) {
         let detail = `HTTP ${res.status}`;
         try {
-          const errJson = (await res.json()) as { error?: string };
-          if (errJson.error) detail = errJson.error;
+          const errJson: unknown = await res.json();
+          if (isPlainRecord(errJson) && typeof errJson.error === 'string' && errJson.error.trim()) {
+            detail = errJson.error;
+          }
         } catch {
           // ignore parse failure
         }
         this.lastInspection = null;
-        this.renderInspectError(path, detail);
+        this.renderInspectError(cleanPath, detail);
         return;
       }
 
-      const raw = (await res.json()) as Record<string, unknown>;
-      if (reqId !== this.inspectReqId) return;
+      const raw: unknown = await res.json();
+      if (!isCurrent()) return;
+      if (!isPlainRecord(raw)) {
+        this.lastInspection = null;
+        this.renderInspectError(cleanPath, 'Malformed inspection response from server.');
+        return;
+      }
 
-      const info = normalizeInspectionResponse(path, raw, elapsedMs);
+      const info = normalizeInspectionResponse(cleanPath, raw, elapsedMs);
       this.lastInspection = info;
       this.renderInspectCard(info);
       this.syncLargeSimulationRamHint(info);
     } catch (err) {
-      if (reqId !== this.inspectReqId) return;
+      if (isAbortError(err) || !isCurrent()) return;
       this.lastInspection = null;
-      this.renderInspectError(path, err instanceof Error ? err.message : String(err));
+      this.renderInspectError(cleanPath, err instanceof Error ? err.message : String(err));
+    } finally {
+      if (this.inspectAbortCtrl === ctrl) {
+        this.inspectAbortCtrl = null;
+      }
     }
   }
 
@@ -2049,7 +2284,7 @@ export class Hdf5Modal {
       <div class="sim-inspect-top">
         <span class="sim-inspect-name">Inspection unavailable for ${escapeHtml(basenameOf(path))}</span>
       </div>
-      <div class="sim-inspect-path mono">${escapeHtml(detail)}</div>
+      <div class="sim-inspect-path mono" role="alert">${escapeHtml(detail)}</div>
     `;
   }
 
@@ -2064,7 +2299,8 @@ export class Hdf5Modal {
       info.totalSizeBytes > 0 ? formatFileSize(info.totalSizeBytes) : 'Unknown size';
     const redshiftText =
       info.redshift !== null ? `z = ${info.redshift.toFixed(3)}` : 'N/A';
-    const latencyText = `${Math.max(0.1, info.inspectMs).toFixed(info.inspectMs < 10 ? 1 : 0)} ms`;
+    const safeMs = Number.isFinite(info.inspectMs) && info.inspectMs > 0 ? info.inspectMs : 0.1;
+    const latencyText = `${Math.max(0.1, safeMs).toFixed(safeMs < 10 ? 1 : 0)} ms`;
 
     const hasPartCounts =
       info.gasCount > 0 || info.dmCount > 0 || info.starsCount > 0 || info.bhCount > 0;
@@ -2374,15 +2610,22 @@ export class Hdf5Modal {
     fallbackCells: number,
     elapsedMs: number,
   ): string {
-    if (!stats) {
-      return `Loaded ${Math.round(fallbackCells).toLocaleString('en-US')} cells in ${Math.round(elapsedMs)} ms`;
+    const safeFallback = Number.isFinite(fallbackCells) && fallbackCells > 0 ? Math.round(fallbackCells) : 0;
+    const safeElapsed = Number.isFinite(elapsedMs) && elapsedMs > 0 ? Math.round(elapsedMs) : 0;
+    if (!stats || !isPlainRecord(stats)) {
+      return `Loaded ${safeFallback.toLocaleString('en-US')} cells in ${safeElapsed} ms`;
     }
-    const loadedStr = Math.round(stats.cells_loaded).toLocaleString('en-US');
-    const scannedStr = Math.round(stats.raw_cells_scanned).toLocaleString('en-US');
+    const loadedVal = asNumber(stats.cells_loaded) ?? safeFallback;
+    const scannedVal = asNumber(stats.raw_cells_scanned) ?? loadedVal;
+    const shardsRead = Math.max(0, Math.round(asNumber(stats.shards_read) ?? 0));
+    const shardsTotal = Math.max(0, Math.round(asNumber(stats.shards_total) ?? 0));
+    const shardsSkipped = Math.max(0, Math.round(asNumber(stats.shards_skipped) ?? 0));
+    const loadedStr = Math.max(0, Math.round(loadedVal)).toLocaleString('en-US');
+    const scannedStr = Math.max(0, Math.round(scannedVal)).toLocaleString('en-US');
     const details: string[] = [];
-    if (stats.shards_total > 1 || stats.shards_skipped > 0) {
-      const skipTxt = stats.shards_skipped > 0 ? `, ${stats.shards_skipped} skipped` : '';
-      details.push(`${stats.shards_read}/${stats.shards_total} shards${skipTxt}`);
+    if (shardsTotal > 1 || shardsSkipped > 0) {
+      const skipTxt = shardsSkipped > 0 ? `, ${shardsSkipped} skipped` : '';
+      details.push(`${shardsRead}/${shardsTotal} shards${skipTxt}`);
     }
     if (stats.cropped_by_radius && filter.radius_kpc) {
       details.push(`r <= ${filter.radius_kpc} kpc`);
@@ -2390,11 +2633,12 @@ export class Hdf5Modal {
     if (stats.strided_by_budget) {
       details.push('strided');
     }
-    if (stats.reader && stats.reader.trim()) {
+    if (typeof stats.reader === 'string' && stats.reader.trim()) {
       details.push(stats.reader.trim());
     }
     const detailSuffix = details.length > 0 ? ` (${details.join(', ')})` : '';
-    const ms = Math.max(1, Math.round(stats.elapsed_ms || elapsedMs));
+    const statsMs = asNumber(stats.elapsed_ms);
+    const ms = Math.max(1, Math.round(statsMs !== null && statsMs > 0 ? statsMs : safeElapsed));
     return `Loaded ${loadedStr} / ${scannedStr} cells${detailSuffix} in ${ms} ms`;
   }
 
@@ -2419,13 +2663,22 @@ export class Hdf5Modal {
       signal,
     });
     if (res.ok) {
-      const data = (await res.json()) as Record<string, unknown>;
-      return { ok: true, data };
+      try {
+        const data: unknown = await res.json();
+        if (!isPlainRecord(data)) {
+          return { ok: false, status: res.status, error: 'Malformed server response' };
+        }
+        return { ok: true, data };
+      } catch {
+        return { ok: false, status: res.status, error: 'Malformed server response' };
+      }
     }
     let detail = `HTTP ${res.status}`;
     try {
-      const errJson = (await res.json()) as { error?: string };
-      if (errJson.error) detail = errJson.error;
+      const errJson: unknown = await res.json();
+      if (isPlainRecord(errJson) && typeof errJson.error === 'string' && errJson.error.trim()) {
+        detail = errJson.error;
+      }
     } catch {
       // ignore parse failure
     }
@@ -2433,18 +2686,21 @@ export class Hdf5Modal {
   }
 
   private async openTngCutout(payload: TngOpenCutoutPayload): Promise<void> {
+    if (this.destroyed) return;
     this.pathInput.value = payload.path;
     const isCluster = payload.sim.startsWith('TNG-Cluster') || payload.sim.startsWith('TNG300');
     const scale: ScaleId = isCluster ? 'ICM' : 'CGM';
     const mstarText =
-      payload.meta && typeof payload.meta.log_mstar === 'number'
+      payload.meta && typeof payload.meta.log_mstar === 'number' && Number.isFinite(payload.meta.log_mstar)
         ? `log M* = ${payload.meta.log_mstar.toFixed(2)}`
         : `Snap ${payload.snap}`;
+    const rawZ = payload.meta?.redshift;
+    const redshift = typeof rawZ === 'number' && Number.isFinite(rawZ) && rawZ >= 0 ? rawZ : 0.0;
     const tngOverride: Partial<CosmicObject> = {
       name: `${payload.sim} Subhalo ${payload.subhaloId}`,
       suite: `${payload.sim} (TNG API)`,
       scale,
-      redshift: payload.meta?.redshift ?? 0.0,
+      redshift,
       massLabel: mstarText,
     };
     await this.openPath(payload.path, tngOverride);
@@ -2457,55 +2713,71 @@ export class Hdf5Modal {
   }
 
   private async openPath(path: string, objectOverride?: Partial<CosmicObject>): Promise<void> {
+    if (this.destroyed) return;
+    const valid = validateLocalPath(path);
+    if (!valid.ok) {
+      this.feedbackEl.classList.add('is-error');
+      this.feedbackEl.textContent = valid.error;
+      if (objectOverride) {
+        throw new Error(valid.error);
+      }
+      return;
+    }
+    const cleanPath = valid.path;
+
     this.openAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.openAbortCtrl = ctrl;
     const reqId = ++this.openReqId;
-    const isCurrent = () => reqId === this.openReqId && !ctrl.signal.aborted;
+    const isCurrent = () => !this.destroyed && reqId === this.openReqId && !ctrl.signal.aborted;
 
     const filter = this.getSubvolumeFilter();
     const cropNote = filter.radius_kpc ? ` (r <= ${filter.radius_kpc} kpc)` : '';
     this.feedbackEl.classList.remove('is-error');
-    this.feedbackEl.textContent = `Streaming ${basenameOf(path)}${cropNote} into Rust engine…`;
+    this.feedbackEl.textContent = `Streaming ${basenameOf(cleanPath)}${cropNote} into Rust engine…`;
     const t0 = performance.now();
 
     try {
       // Primary: generalized POST /api/simulation/open
-      const primary = await this.postOpenEndpoint('/api/simulation/open', path, filter, ctrl.signal);
+      const primary = await this.postOpenEndpoint('/api/simulation/open', cleanPath, filter, ctrl.signal);
       if (!isCurrent()) return;
       if (primary.ok) {
         const elapsed = performance.now() - t0;
         const { object, latencyMs } = this.buildCosmicObjectFromOpenResponse(
-          path,
+          cleanPath,
           primary.data,
           elapsed,
           objectOverride?.scale,
         );
         const merged = objectOverride ? { ...object, ...objectOverride } : object;
-        const stats = primary.data.streaming_stats as StreamingLoadStats | undefined;
+        const stats = isPlainRecord(primary.data.streaming_stats)
+          ? (primary.data.streaming_stats as unknown as StreamingLoadStats)
+          : undefined;
         this.commitLoadedSnapshot(merged, latencyMs, stats, filter, elapsed);
         return;
       }
 
       // Graceful fallback when running against servers exposing /api/hdf5/open or /api/snapshot/open
       if (primary.status === 404 || primary.status === 405) {
-        const hdf5Fallback = await this.postOpenEndpoint('/api/hdf5/open', path, filter, ctrl.signal);
+        const hdf5Fallback = await this.postOpenEndpoint('/api/hdf5/open', cleanPath, filter, ctrl.signal);
         if (!isCurrent()) return;
         if (hdf5Fallback.ok) {
           const elapsed = performance.now() - t0;
           const { object, latencyMs } = this.buildCosmicObjectFromOpenResponse(
-            path,
+            cleanPath,
             hdf5Fallback.data,
             elapsed,
             objectOverride?.scale,
           );
           const merged = objectOverride ? { ...object, ...objectOverride } : object;
-          const stats = hdf5Fallback.data.streaming_stats as StreamingLoadStats | undefined;
+          const stats = isPlainRecord(hdf5Fallback.data.streaming_stats)
+            ? (hdf5Fallback.data.streaming_stats as unknown as StreamingLoadStats)
+            : undefined;
           this.commitLoadedSnapshot(merged, latencyMs, stats, filter, elapsed);
           return;
         }
         if (hdf5Fallback.status === 404 || hdf5Fallback.status === 405) {
-          const res = await openNativeSnapshot(path, undefined, filter);
+          const res = await openNativeSnapshot(cleanPath, undefined, filter);
           if (!isCurrent()) return;
           const merged = objectOverride ? { ...res.object, ...objectOverride } : res.object;
           this.commitLoadedSnapshot(merged, res.latencyMs, res.streamingStats, filter);
@@ -2516,7 +2788,7 @@ export class Hdf5Modal {
 
       throw new Error(primary.error);
     } catch (err) {
-      if (!isCurrent()) return;
+      if (isAbortError(err) || !isCurrent()) return;
       this.feedbackEl.classList.add('is-error');
       this.feedbackEl.textContent = `Failed to open simulation: ${err instanceof Error ? err.message : String(err)}`;
       if (objectOverride) {
@@ -2541,10 +2813,12 @@ export class Hdf5Modal {
       wallMs ?? latencyMs,
     );
     this.lastStreamingSummary = summary;
-    this.lastLoadWarnings = streamingStats?.unit_warnings ?? [];
+    this.lastLoadWarnings = Array.isArray(streamingStats?.unit_warnings)
+      ? streamingStats.unit_warnings.filter((w): w is string => typeof w === 'string')
+      : [];
     this.feedbackEl.classList.remove('is-error');
     this.renderLoadFeedback();
-    if (streamingStats) {
+    if (streamingStats && isPlainRecord(streamingStats)) {
       this.feedbackEl.dataset.streamingStats = JSON.stringify(streamingStats);
     }
 
@@ -2562,9 +2836,13 @@ export class Hdf5Modal {
   }
 
   private async refreshAttachedCatalogs(): Promise<void> {
+    if (this.destroyed) return;
+    const reqId = ++this.catRefreshReqId;
+    const opSeq = this.catOpSeq;
     try {
       const overview = await fetchCatalogColumns();
-      this.catOverview = overview;
+      if (this.destroyed || reqId !== this.catRefreshReqId || opSeq !== this.catOpSeq) return;
+      this.catOverview = isPlainRecord(overview) ? overview : null;
       this.renderAttachedCatalogs();
     } catch {
       // Server offline or not yet available
@@ -2573,7 +2851,10 @@ export class Hdf5Modal {
 
   private renderAttachedCatalogs(): void {
     const ov = this.catOverview;
-    const count = ov?.loaded_count ?? 0;
+    const catalogs = ov && Array.isArray(ov.catalogs) ? ov.catalogs.filter((c) => isPlainRecord(c)) : [];
+    const columns = ov && Array.isArray(ov.columns) ? ov.columns : [];
+    const rawCount = ov ? asNumber(ov.loaded_count) : null;
+    const count = rawCount !== null && rawCount >= 0 ? Math.round(rawCount) : catalogs.length;
     this.catClearBtn.disabled = count === 0;
     this.catOpenExplorerBtn.disabled = count === 0;
 
@@ -2585,23 +2866,26 @@ export class Hdf5Modal {
     }
 
     const joinLabel = ov.join_mode === 'inner' ? 'Inner' : 'Left';
-    this.catAttachedMetaEl.textContent = `${count} ${count === 1 ? 'table' : 'tables'}, ${ov.row_count.toLocaleString('en-US')} rows, ${ov.columns.length} cols, ${joinLabel} (${ov.join_elapsed_ms.toFixed(1)} ms)`;
+    this.catAttachedMetaEl.textContent = `${count} ${count === 1 ? 'table' : 'tables'}, ${formatFiniteCount(ov.row_count)} rows, ${columns.length} cols, ${joinLabel} (${formatFiniteFixed(ov.join_elapsed_ms, 1)} ms)`;
 
-    this.catAttachedListEl.innerHTML = ov.catalogs
+    this.catAttachedListEl.innerHTML = catalogs
       .map((cat) => {
-        const snapTag = cat.snapshot_num !== null ? `Snap ${cat.snapshot_num}` : cat.id_column;
+        const snapTag =
+          cat.snapshot_num !== null && cat.snapshot_num !== undefined && Number.isFinite(cat.snapshot_num)
+            ? `Snap ${Math.round(cat.snapshot_num)}`
+            : String(cat.id_column ?? '');
         return `
-          <div class="cat-attached-chip" data-cat-family="${escapeHtml(cat.family)}">
+          <div class="cat-attached-chip" data-cat-family="${escapeHtml(String(cat.family ?? ''))}">
             <div class="cat-chip-left">
-              <span class="cat-chip-family">${escapeHtml(cat.family_label)}</span>
-              <span class="cat-chip-name mono" data-tooltip="${escapeHtml(cat.path)}">${escapeHtml(cat.name)}</span>
+              <span class="cat-chip-family">${escapeHtml(String(cat.family_label ?? cat.family ?? 'Catalog'))}</span>
+              <span class="cat-chip-name mono" data-tooltip="${escapeHtml(String(cat.path ?? ''))}">${escapeHtml(String(cat.name ?? ''))}</span>
             </div>
             <div class="cat-chip-right mono">
               <span>${escapeHtml(snapTag)}</span>
               <span>|</span>
-              <span>${cat.matched_rows.toLocaleString('en-US')}/${cat.row_count.toLocaleString('en-US')} rows</span>
+              <span>${formatFiniteCount(cat.matched_rows)}/${formatFiniteCount(cat.row_count)} rows</span>
               <span>|</span>
-              <span>${cat.column_count} cols</span>
+              <span>${formatFiniteCount(cat.column_count)} cols</span>
             </div>
           </div>
         `;
@@ -2610,48 +2894,73 @@ export class Hdf5Modal {
   }
 
   private async inspectCatalogInput(path: string): Promise<void> {
+    if (this.destroyed) return;
+    const valid = validateLocalPath(path);
+    if (!valid.ok) {
+      this.catInspectCardEl.hidden = false;
+      this.catInspectCardEl.dataset.inspectState = 'error';
+      this.catInspectCardEl.classList.remove('is-loading');
+      this.catInspectCardEl.classList.add('is-error');
+      this.catInspectCardEl.innerHTML = `<div class="sim-inspect-path mono" role="alert">${escapeHtml(valid.error)}</div>`;
+      return;
+    }
+    const cleanPath = valid.path;
+    const reqId = ++this.catInspectReqId;
     this.catInspectCardEl.hidden = false;
+    this.catInspectCardEl.dataset.inspectState = 'loading';
     this.catInspectCardEl.classList.remove('is-error');
     this.catInspectCardEl.classList.add('is-loading');
     this.catInspectCardEl.innerHTML = `
-      <div class="sim-inspect-top"><span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(path))}…</span></div>
+      <div class="sim-inspect-top"><span class="sim-inspect-name">Inspecting ${escapeHtml(basenameOf(cleanPath))}…</span></div>
       ${renderSkeletonLines({
-        label: `Inspecting catalog ${basenameOf(path)}`,
+        label: `Inspecting catalog ${basenameOf(cleanPath)}`,
         widths: [52, 78],
         compact: true,
       })}
     `;
     try {
-      const info = await inspectCatalogPath(path);
+      const info = await inspectCatalogPath(cleanPath);
+      if (this.destroyed || reqId !== this.catInspectReqId) return;
+      if (!isPlainRecord(info)) {
+        throw new Error('Malformed catalog inspection response.');
+      }
       this.renderCatalogInspectCard(info);
     } catch (err) {
+      if (this.destroyed || reqId !== this.catInspectReqId) return;
+      this.catInspectCardEl.dataset.inspectState = 'error';
       this.catInspectCardEl.classList.remove('is-loading');
       this.catInspectCardEl.classList.add('is-error');
-      this.catInspectCardEl.innerHTML = `<div class="sim-inspect-path mono">${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
+      this.catInspectCardEl.innerHTML = `<div class="sim-inspect-path mono" role="alert">${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
     }
   }
 
   private renderCatalogInspectCard(info: CatalogInspectResponse): void {
     this.catInspectCardEl.hidden = false;
+    this.catInspectCardEl.dataset.inspectState = 'ready';
     this.catInspectCardEl.classList.remove('is-loading', 'is-error');
 
+    const infoPath = typeof info.path === 'string' ? info.path : '';
+    const infoName = typeof info.name === 'string' ? info.name : basenameOf(infoPath);
+
     if (info.is_dir && Array.isArray(info.files)) {
-      const chips = info.files
+      const files = info.files.filter((f) => isPlainRecord(f));
+      const chips = files
         .slice(0, 8)
         .map(
           (f) =>
-            `<span class="sim-field-chip mono">${escapeHtml(f.name)} (${escapeHtml(f.family_label ?? f.family ?? 'Catalog')}, ${(f.row_count ?? 0).toLocaleString('en-US')} rows)</span>`,
+            `<span class="sim-field-chip mono">${escapeHtml(String(f.name ?? ''))} (${escapeHtml(String(f.family_label ?? f.family ?? 'Catalog'))}, ${formatFiniteCount(f.row_count)} rows)</span>`,
         )
         .join('');
+      const fileCount = asNumber(info.file_count);
       this.catInspectCardEl.innerHTML = `
         <div class="sim-inspect-top">
           <div class="sim-inspect-id">
             <span class="sim-code-badge">Catalog Folder</span>
-            <span class="sim-inspect-name mono">${escapeHtml(basenameOf(info.path))}</span>
+            <span class="sim-inspect-name mono">${escapeHtml(basenameOf(infoPath))}</span>
           </div>
           <div class="sim-inspect-pills">
-            <span class="sim-meta-pill mono">${info.file_count ?? info.files.length} files</span>
-            <span class="sim-meta-pill is-latency mono">${(info.inspect_ms ?? 0).toFixed(1)} ms</span>
+            <span class="sim-meta-pill mono">${fileCount !== null && fileCount >= 0 ? Math.round(fileCount) : files.length} files</span>
+            <span class="sim-meta-pill is-latency mono">${formatFiniteFixed(info.inspect_ms, 1)} ms</span>
           </div>
         </div>
         <div class="sim-fields-wrap">${chips || '<span class="sim-inspect-path">No supported catalog files found</span>'}</div>
@@ -2659,64 +2968,90 @@ export class Hdf5Modal {
       return;
     }
 
-    const dsChips = (info.datasets ?? [])
+    const datasets = Array.isArray(info.datasets) ? info.datasets.filter((d) => isPlainRecord(d)) : [];
+    const dsChips = datasets
       .slice(0, 10)
-      .map((d) => `<span class="sim-field-chip mono">${escapeHtml(d.name)}</span>`)
+      .map((d) => `<span class="sim-field-chip mono">${escapeHtml(String(d.name ?? ''))}</span>`)
       .join('');
-    const extraDs = Math.max(0, (info.datasets?.length ?? 0) - 10);
+    const extraDs = Math.max(0, datasets.length - 10);
+    const availSnaps = Array.isArray(info.available_snapshots)
+      ? info.available_snapshots.filter((s) => typeof s === 'number' && Number.isFinite(s))
+      : [];
     const snapText =
-      info.snapshot_num !== undefined && info.snapshot_num !== null
-        ? `Snap ${info.snapshot_num}`
-        : info.available_snapshots && info.available_snapshots.length > 0
-          ? `Snaps: ${info.available_snapshots.slice(-4).join(', ')}`
+      info.snapshot_num !== undefined && info.snapshot_num !== null && Number.isFinite(info.snapshot_num)
+        ? `Snap ${Math.round(info.snapshot_num)}`
+        : availSnaps.length > 0
+          ? `Snaps: ${availSnaps.slice(-4).join(', ')}`
           : 'Single table';
 
     this.catInspectCardEl.innerHTML = `
       <div class="sim-inspect-top">
         <div class="sim-inspect-id">
-          <span class="sim-code-badge">${escapeHtml(info.family_label ?? info.family ?? 'Tabular Catalog')}</span>
-          <span class="sim-inspect-name mono" data-tooltip="${escapeHtml(info.path)}">${escapeHtml(info.name)}</span>
+          <span class="sim-code-badge">${escapeHtml(String(info.family_label ?? info.family ?? 'Tabular Catalog'))}</span>
+          <span class="sim-inspect-name mono" data-tooltip="${escapeHtml(infoPath)}">${escapeHtml(infoName)}</span>
         </div>
         <div class="sim-inspect-pills">
-          <span class="sim-meta-pill mono">${(info.row_count ?? 0).toLocaleString('en-US')} rows</span>
+          <span class="sim-meta-pill mono">${formatFiniteCount(info.row_count)} rows</span>
           <span class="sim-meta-pill mono">${escapeHtml(snapText)}</span>
-          <span class="sim-meta-pill is-latency mono">${(info.inspect_ms ?? 0).toFixed(1)} ms</span>
+          <span class="sim-meta-pill is-latency mono">${formatFiniteFixed(info.inspect_ms, 1)} ms</span>
         </div>
       </div>
       <div class="sim-meta-strip">
-        <span class="sim-meta-kv"><span class="sim-meta-k">ID Key</span><span class="sim-meta-v mono">${escapeHtml(info.id_dataset ?? 'row_index')}</span></span>
-        <span class="sim-meta-kv"><span class="sim-meta-k">Group</span><span class="sim-meta-v mono">${escapeHtml(info.default_group ?? '/')}</span></span>
+        <span class="sim-meta-kv"><span class="sim-meta-k">ID Key</span><span class="sim-meta-v mono">${escapeHtml(String(info.id_dataset ?? 'row_index'))}</span></span>
+        <span class="sim-meta-kv"><span class="sim-meta-k">Group</span><span class="sim-meta-v mono">${escapeHtml(String(info.default_group ?? '/'))}</span></span>
       </div>
       ${dsChips ? `<div class="sim-fields-wrap"><span class="sim-fields-label">Columns</span>${dsChips}${extraDs > 0 ? `<span class="sim-field-chip mono">+${extraDs} more</span>` : ''}</div>` : ''}
     `;
   }
 
   private async attachCatalogPath(path: string): Promise<void> {
+    if (this.destroyed) return;
+    const valid = validateLocalPath(path);
+    if (!valid.ok) {
+      this.catFeedbackEl.classList.add('is-error');
+      this.catFeedbackEl.textContent = valid.error;
+      return;
+    }
+    const snapParsed = parseOptionalSnapshot(this.catSnapInput.value);
+    if (!snapParsed.ok) {
+      this.catFeedbackEl.classList.add('is-error');
+      this.catFeedbackEl.textContent = snapParsed.error;
+      return;
+    }
+    const cleanPath = valid.path;
+    const opSeq = ++this.catOpSeq;
     this.catFeedbackEl.classList.remove('is-error');
-    this.catFeedbackEl.textContent = `Loading & auto-joining ${basenameOf(path)}…`;
-    const snapRaw = this.catSnapInput.value.trim();
-    const snapshot = snapRaw.length > 0 && Number.isFinite(Number(snapRaw)) ? Math.round(Number(snapRaw)) : null;
+    this.catFeedbackEl.textContent = `Loading & auto-joining ${basenameOf(cleanPath)}…`;
     try {
       const ov = await loadSupplementaryCatalogs({
-        paths: [path],
-        snapshot,
+        paths: [cleanPath],
+        snapshot: snapParsed.value,
         join_mode: this.catJoinMode,
         append: (this.catOverview?.loaded_count ?? 0) > 0,
       });
+      if (this.destroyed || opSeq !== this.catOpSeq) return;
+      if (!isPlainRecord(ov)) {
+        throw new Error('Malformed catalog overview response.');
+      }
       this.catOverview = ov;
       this.renderAttachedCatalogs();
-      this.catFeedbackEl.textContent = `Joined ${ov.loaded_count} tables (${ov.row_count.toLocaleString('en-US')} rows, ${ov.columns.length} columns) in ${ov.join_elapsed_ms.toFixed(1)} ms`;
+      const loadedCount = formatFiniteCount(ov.loaded_count);
+      const colCount = Array.isArray(ov.columns) ? ov.columns.length : 0;
+      this.catFeedbackEl.textContent = `Joined ${loadedCount} tables (${formatFiniteCount(ov.row_count)} rows, ${colCount} columns) in ${formatFiniteFixed(ov.join_elapsed_ms, 1)} ms`;
       this.opts.onNotify?.(
         'Attached supplementary catalog',
-        `${ov.loaded_count} tables, ${ov.columns.length} joined columns`,
+        `${loadedCount} tables, ${colCount} joined columns`,
       );
     } catch (err) {
+      if (this.destroyed || opSeq !== this.catOpSeq) return;
       this.catFeedbackEl.classList.add('is-error');
       this.catFeedbackEl.textContent = `Catalog load failed: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
   private async loadDemoTngBundle(): Promise<void> {
+    if (this.destroyed) return;
+    const opSeq = ++this.catOpSeq;
     this.catFeedbackEl.classList.remove('is-error');
     this.catFeedbackEl.textContent = 'Loading Demo TNG50-1 Snap 99 Supplementary Bundle…';
     try {
@@ -2725,33 +3060,57 @@ export class Hdf5Modal {
         join_mode: this.catJoinMode,
         append: false,
       });
+      if (this.destroyed || opSeq !== this.catOpSeq) return;
+      if (!isPlainRecord(ov)) {
+        throw new Error('Malformed catalog overview response.');
+      }
       this.catOverview = ov;
       this.renderAttachedCatalogs();
-      this.catFeedbackEl.textContent = `Loaded TNG50-1 Demo Bundle: ${ov.loaded_count} joined tables, ${ov.row_count} subhalos, ${ov.columns.length} columns (${ov.join_elapsed_ms.toFixed(1)} ms)`;
+      const loadedCount = formatFiniteCount(ov.loaded_count);
+      const colCount = Array.isArray(ov.columns) ? ov.columns.length : 0;
+      this.catFeedbackEl.textContent = `Loaded TNG50-1 Demo Bundle: ${loadedCount} joined tables, ${formatFiniteCount(ov.row_count)} subhalos, ${colCount} columns (${formatFiniteFixed(ov.join_elapsed_ms, 1)} ms)`;
       this.opts.onNotify?.(
         'Loaded TNG50-1 Supplementary Bundle',
-        `${ov.loaded_count} catalogs, ${ov.row_count} subhalos`,
+        `${loadedCount} catalogs, ${formatFiniteCount(ov.row_count)} subhalos`,
       );
     } catch (err) {
+      if (this.destroyed || opSeq !== this.catOpSeq) return;
       this.catFeedbackEl.classList.add('is-error');
       this.catFeedbackEl.textContent = `Failed to load demo bundle: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
   private async clearAllCatalogs(): Promise<void> {
+    if (this.destroyed) return;
+    const opSeq = ++this.catOpSeq;
     try {
       await clearSupplementaryCatalogs();
+      if (this.destroyed || opSeq !== this.catOpSeq) return;
+      this.catOverview = null;
       this.catInspectCardEl.hidden = true;
+      this.catInspectCardEl.dataset.inspectState = 'idle';
       this.catFeedbackEl.classList.remove('is-error');
       this.catFeedbackEl.textContent = 'Cleared attached session catalogs.';
     } catch (err) {
+      if (this.destroyed || opSeq !== this.catOpSeq) return;
       this.catFeedbackEl.classList.add('is-error');
       this.catFeedbackEl.textContent = `Clear failed: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.close({ silent: true });
+    this.destroyed = true;
+    this.cancelPendingWork();
+    if (this.dndOverlayRafId !== null) {
+      cancelAnimationFrame(this.dndOverlayRafId);
+      this.dndOverlayRafId = null;
+    }
+    this._unbindBackdrop?.();
+    this._unbindBackdrop = null;
+    this._unsubCatalog?.();
+    this._unsubCatalog = null;
     this.tngTab?.destroy();
     this.dreamsTab?.destroy();
     this._focusTrap?.destroy();

@@ -9,6 +9,7 @@ import {
 } from '../api/client';
 import type { WcsParams, WcsProjection } from '../lib/fitsObservatoryMath';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { decimateMinMaxPairs } from '../lib/spectralDecimation';
 import { store } from '../state/store';
 import {
@@ -95,7 +96,110 @@ export function resolveIfuCubeRedshift(
 /**
  * Convert a rest-frame emission-line wavelength [Angstrom] to observed frame at redshift `z`.
  */
+const MAX_IFU_PATH_LENGTH = 4096;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function validateIfuPath(rawPath: string): { ok: true; path: string } | { ok: false; error: string } {
+  const path = rawPath.trim();
+  if (path.length === 0) {
+    return { ok: false, error: 'Enter a local .fits cube path or click Demo MUSE Hα Disk' };
+  }
+  if (path.length > MAX_IFU_PATH_LENGTH) {
+    return { ok: false, error: `Path exceeds maximum supported length (${MAX_IFU_PATH_LENGTH} characters).` };
+  }
+  if (hasControlChars(path)) {
+    return { ok: false, error: 'Path contains invalid control characters.' };
+  }
+  return { ok: true, path };
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === 'AbortError';
+}
+
+function finiteOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof value === 'number' ? value : Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function finiteMinMax(values: readonly number[]): [number, number] | null {
+  let min = Number.POSITIVE_INFINITY;
+  let max = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return null;
+  return [min, max];
+}
+
+async function readJsonObject(resp: Response): Promise<Record<string, unknown> | null> {
+  try {
+    const parsed: unknown = await resp.json();
+    return isPlainRecord(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function isValidMomentMaps(value: unknown): value is MomentMaps {
+  if (!isPlainRecord(value)) return false;
+  const nx = value.nx;
+  const ny = value.ny;
+  return (
+    typeof nx === 'number' &&
+    Number.isFinite(nx) &&
+    nx >= 1 &&
+    typeof ny === 'number' &&
+    Number.isFinite(ny) &&
+    ny >= 1 &&
+    Array.isArray(value.m0) &&
+    Array.isArray(value.m1) &&
+    Array.isArray(value.m2) &&
+    Array.isArray(value.channel_slice)
+  );
+}
+
+function isValidSpaxelSpectrum(value: unknown): value is SpaxelSpectrum {
+  if (!isPlainRecord(value)) return false;
+  return Array.isArray(value.velocity_kms) && Array.isArray(value.flux);
+}
+
+function isValidIfuMetadata(value: unknown): value is IfuMetadata {
+  if (!isPlainRecord(value)) return false;
+  return (
+    typeof value.nx === 'number' &&
+    Number.isFinite(value.nx) &&
+    value.nx >= 1 &&
+    typeof value.ny === 'number' &&
+    Number.isFinite(value.ny) &&
+    value.ny >= 1 &&
+    typeof value.nspec === 'number' &&
+    Number.isFinite(value.nspec) &&
+    value.nspec >= 1
+  );
+}
+
 export function observedLineWavelengthA(restWavelengthA: number, redshift: number): number {
+  if (!Number.isFinite(restWavelengthA) || restWavelengthA <= 0) return 0;
   const z = Number.isFinite(redshift) && redshift > 0 ? redshift : 0;
   return restWavelengthA * (1 + z);
 }
@@ -108,12 +212,12 @@ export function buildIfuSpatialWcs(
   meta: Pick<IfuMetadata, 'nx' | 'ny' | 'ctype' | 'cunit' | 'crval' | 'cdelt' | 'crpix'>,
   redshift: number,
 ): IfuSpatialWcsInfo {
-  const nx = Math.max(1, meta.nx);
-  const ny = Math.max(1, meta.ny);
-  const ctype1 = (meta.ctype?.[0] ?? '').trim().toUpperCase();
-  const ctype2 = (meta.ctype?.[1] ?? '').trim().toUpperCase();
-  const cunit1 = (meta.cunit?.[0] ?? '').trim().toLowerCase();
-  const cunit2 = (meta.cunit?.[1] ?? '').trim().toLowerCase();
+  const nx = clampInt(meta.nx, 1, 1_000_000, 1);
+  const ny = clampInt(meta.ny, 1, 1_000_000, 1);
+  const ctype1 = (typeof meta.ctype?.[0] === 'string' ? meta.ctype[0] : '').trim().toUpperCase();
+  const ctype2 = (typeof meta.ctype?.[1] === 'string' ? meta.ctype[1] : '').trim().toUpperCase();
+  const cunit1 = (typeof meta.cunit?.[0] === 'string' ? meta.cunit[0] : '').trim().toLowerCase();
+  const cunit2 = (typeof meta.cunit?.[1] === 'string' ? meta.cunit[1] : '').trim().toLowerCase();
   const crval1 = meta.crval?.[0];
   const crval2 = meta.crval?.[1];
   const cdelt1 = meta.cdelt?.[0];
@@ -339,6 +443,14 @@ export const PPV_LINES: ReadonlyArray<readonly [string, string]> = [
 
 /** Native field of view in spaxels per side, clamped to the synthesizer's 4..64 grid. */
 export function syntheticIfuFovSpaxels(fovArcsec: number, spaxelArcsec: number): number {
+  if (
+    !Number.isFinite(fovArcsec) ||
+    fovArcsec <= 0 ||
+    !Number.isFinite(spaxelArcsec) ||
+    spaxelArcsec <= 0
+  ) {
+    return 16;
+  }
   const n = Math.round(fovArcsec / spaxelArcsec);
   return Number.isFinite(n) ? Math.min(64, Math.max(4, n)) : 16;
 }
@@ -772,6 +884,7 @@ export class IfuViewerModal {
   private specStatsEl!: HTMLElement;
 
   private openState = false;
+  private disposed = false;
   private meta: IfuMetadata | null = null;
   private moments: MomentMaps | null = null;
   private spaxel: SpaxelSpectrum | null = null;
@@ -786,15 +899,22 @@ export class IfuViewerModal {
   private activeMarkers = new Set<string>(['ha', 'nii']);
   private activeMapKey: 'm0' | 'm1' | 'm2' = 'm0';
   private momentTimer: number | null = null;
+  private pvRafId: number | null = null;
+  private redrawRafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
+  private unbindBackdrop: (() => void) | null = null;
   private focusTrap!: ModalFocusTrap;
   private loadAbort: AbortController | null = null;
   private momentsAbort: AbortController | null = null;
   private spaxelAbort: AbortController | null = null;
+  private instrumentsAbort: AbortController | null = null;
+  private fitsExportAbort: AbortController | null = null;
   private loadSeq = 0;
   private momentsSeq = 0;
   private spaxelSeq = 0;
+  private instrumentsSeq = 0;
+  private fitsExportSeq = 0;
   private inspector!: Observatory2DInspector;
   private detachCanvases: Array<() => void> = [];
   private bottomRowEl!: HTMLElement;
@@ -829,22 +949,33 @@ export class IfuViewerModal {
         }
       },
       onPvChange: (pv) => {
+        if (this.disposed) return;
         this.bottomRowEl?.classList.toggle('has-pv', Boolean(pv));
-        requestAnimationFrame(() => {
-          this.drawSpectrum();
-          if (pv) this.inspector.drawPvDiagram();
-        });
+        if (this.pvRafId !== null) {
+          cancelAnimationFrame(this.pvRafId);
+          this.pvRafId = null;
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          this.pvRafId = requestAnimationFrame(() => {
+            this.pvRafId = null;
+            if (this.disposed || !this.openState) return;
+            this.drawSpectrum();
+            if (pv) this.inspector.drawPvDiagram();
+          });
+        }
       },
       onNotify: this.opts.onNotify,
     });
 
     this.renderShell();
-    this.focusTrap = new ModalFocusTrap(this.cardEl);
+    this.focusTrap = new ModalFocusTrap(this.cardEl, {
+      onEscape: () => this.handleEscape(),
+    });
     this.mountInspector();
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_st, changed) => {
-      if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (!this.disposed && this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawAll();
         this.inspector.redrawInspectorCanvases();
       }
@@ -1040,9 +1171,9 @@ export class IfuViewerModal {
 
                 <div class="ifu-control-split">
                   <div class="segmented" role="group" aria-label="Spaxel aperture size">
-                    <button type="button" class="segmented-btn active" data-ifu-aperture="0">1×1</button>
-                    <button type="button" class="segmented-btn" data-ifu-aperture="1">3×3</button>
-                    <button type="button" class="segmented-btn" data-ifu-aperture="2">5×5</button>
+                    <button type="button" class="segmented-btn active" data-ifu-aperture="0" aria-pressed="true">1×1</button>
+                    <button type="button" class="segmented-btn" data-ifu-aperture="1" aria-pressed="false">3×3</button>
+                    <button type="button" class="segmented-btn" data-ifu-aperture="2" aria-pressed="false">5×5</button>
                   </div>
                   <label style="display:inline-flex;align-items:center;gap:6px;font-size:11px;color:var(--text-secondary);">
                     <span>Clip</span>
@@ -1120,48 +1251,65 @@ export class IfuViewerModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
+    this.unbindBackdrop = bindBackdropClickGuard(this.el, () => {
+      if (this.disposed) return;
+      this.close();
     });
-    this.el.querySelector('[data-ifu-close]')?.addEventListener('click', () => this.close());
+    this.el.querySelector('[data-ifu-close]')?.addEventListener('click', () => {
+      if (this.disposed) return;
+      this.close();
+    });
 
-    this.instSelect.addEventListener('change', () => this.syncInstrumentControls());
+    this.instSelect.addEventListener('change', () => {
+      if (this.disposed) return;
+      this.syncInstrumentControls();
+    });
     this.sourceSelect.addEventListener('change', () => {
+      if (this.disposed) return;
       // The simulation cube applies the instrument LSF only: field and exposure do not apply.
       const sim = this.sourceSelect.value !== 'disk';
       this.fovSelect.style.display = sim ? 'none' : '';
       this.expSelect.style.display = sim ? 'none' : '';
     });
     this.el.querySelector('[data-ifu-observe]')?.addEventListener('click', () => {
+      if (this.disposed) return;
       const inst = this.instruments.find((i) => i.id === this.instSelect.value);
       if (!inst) return;
-      const n = Number(this.fovSelect.value);
+      const n = clampInt(this.fovSelect.value, 4, 64, 16);
+      const rawExp = Number(this.expSelect.value);
+      const exposureS = Number.isFinite(rawExp) && rawExp > 0 ? rawExp : 3600;
       uisfx.play('select');
       if (this.sourceSelect.value !== 'disk') {
         void this.loadCube({ ppv: { line: this.sourceSelect.value, instrument: inst.id } });
         return;
       }
       void this.loadCube({
-        synthetic: { instrument: inst.id, nx: n, ny: n, exposure_time_s: Number(this.expSelect.value) },
+        synthetic: { instrument: inst.id, nx: n, ny: n, exposure_time_s: exposureS },
       });
     });
-    this.fitsBtn.addEventListener('click', () => void this.exportSyntheticFits());
+    this.fitsBtn.addEventListener('click', () => {
+      if (this.disposed) return;
+      void this.exportSyntheticFits();
+    });
     this.el.querySelector('[data-ifu-load-demo]')?.addEventListener('click', () => {
+      if (this.disposed) return;
       uisfx.play('select');
       void this.loadCube({ demo: 'muse_halpha' });
     });
 
     const loadFromPath = () => {
-      const p = this.pathInput.value.trim();
-      if (!p) {
-        this.setStatus('Enter a local .fits cube path or click Demo MUSE Hα Disk', true);
+      if (this.disposed) return;
+      const valid = validateIfuPath(this.pathInput.value);
+      if (!valid.ok) {
+        this.setStatus(valid.error, true);
         return;
       }
       uisfx.play('select');
-      void this.loadCube({ path: p });
+      void this.loadCube({ path: valid.path });
     };
     this.el.querySelector('[data-ifu-load-path]')?.addEventListener('click', loadFromPath);
     this.pathInput.addEventListener('keydown', (e) => {
+      if (this.disposed) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         loadFromPath();
@@ -1170,6 +1318,7 @@ export class IfuViewerModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ifu-marker]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.disposed) return;
         const id = btn.dataset.ifuMarker ?? '';
         if (!id) return;
         if (this.activeMarkers.has(id)) {
@@ -1186,11 +1335,14 @@ export class IfuViewerModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ifu-aperture]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.disposed) return;
         const r = Number(btn.dataset.ifuAperture);
         if (!Number.isFinite(r)) return;
         this.boxRadius = Math.max(0, Math.min(2, Math.round(r)));
         this.el.querySelectorAll<HTMLButtonElement>('[data-ifu-aperture]').forEach((b) => {
-          b.classList.toggle('active', Number(b.dataset.ifuAperture) === this.boxRadius);
+          const active = Number(b.dataset.ifuAperture) === this.boxRadius;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
         });
         uisfx.play('select');
         this.updateHoverReadout();
@@ -1199,22 +1351,28 @@ export class IfuViewerModal {
     });
 
     this.sigmaSelect.addEventListener('change', () => {
+      if (this.disposed) return;
       const v = Number(this.sigmaSelect.value);
-      this.sigmaClip = Number.isFinite(v) ? v : 2.5;
+      this.sigmaClip = Number.isFinite(v) ? Math.max(0, Math.min(20, v)) : 2.5;
       uisfx.play('select');
       this.scheduleMomentsRefresh(0);
     });
 
     const onSlabInput = () => {
-      let c0 = Number(this.chMinSlider.value);
-      let c1 = Number(this.chMaxSlider.value);
+      if (this.disposed) return;
+      const maxCh = Math.max(0, (this.meta?.nspec ?? 64) - 1);
+      let c0 = clampInt(this.chMinSlider.value, 0, maxCh, this.chMin);
+      let c1 = clampInt(this.chMaxSlider.value, 0, maxCh, this.chMax);
       if (c0 > c1) {
         c1 = c0;
-        this.chMaxSlider.value = String(c1);
       }
+      const cur = clampInt(this.chCurSlider.value, 0, maxCh, this.channel);
       this.chMin = c0;
       this.chMax = c1;
-      this.channel = Number(this.chCurSlider.value);
+      this.channel = cur;
+      this.chMinSlider.value = String(c0);
+      this.chMaxSlider.value = String(c1);
+      this.chCurSlider.value = String(cur);
       this.syncSliderReadouts();
       this.drawSpectrum();
       this.scheduleMomentsRefresh(55);
@@ -1285,10 +1443,18 @@ export class IfuViewerModal {
   }
 
   isOpen(): boolean {
-    return this.openState;
+    return !this.disposed && this.openState;
+  }
+
+  private handleEscape(): void {
+    if (this.disposed || !this.openState) return;
+    if (this.inspector?.ds9OverlayEl?.classList.contains('open')) return;
+    if (hasOpenModalOverlay(this.el)) return;
+    this.close();
   }
 
   open(initialPath?: string): void {
+    if (this.disposed) return;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -1304,14 +1470,20 @@ export class IfuViewerModal {
       void this.loadCube({ path: initialPath.trim() });
     } else if (!this.meta) {
       void this.loadCube({ demo: 'muse_halpha' });
-    } else {
-      requestAnimationFrame(() => this.redrawAll());
+    } else if (typeof requestAnimationFrame === 'function') {
+      if (this.redrawRafId !== null) cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = requestAnimationFrame(() => {
+        this.redrawRafId = null;
+        if (this.disposed || !this.openState) return;
+        this.redrawAll();
+      });
     }
   }
 
   close(opts: { silent?: boolean } = {}): void {
     if (!this.openState) return;
     this.openState = false;
+    this.hoverXY = null;
     this.abortPendingRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
@@ -1322,7 +1494,16 @@ export class IfuViewerModal {
   }
 
   dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.openState = false;
+    this.hoverXY = null;
     this.abortPendingRequests();
+    this.instrumentsAbort?.abort();
+    this.instrumentsAbort = null;
+    this.instrumentsSeq += 1;
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = null;
     this.focusTrap.destroy();
     this.detachCanvases.forEach((fn) => fn());
     this.detachCanvases = [];
@@ -1343,15 +1524,26 @@ export class IfuViewerModal {
       window.clearTimeout(this.momentTimer);
       this.momentTimer = null;
     }
+    if (this.pvRafId !== null) {
+      cancelAnimationFrame(this.pvRafId);
+      this.pvRafId = null;
+    }
+    if (this.redrawRafId !== null) {
+      cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
+    }
     this.loadAbort?.abort();
     this.loadAbort = null;
     this.momentsAbort?.abort();
     this.momentsAbort = null;
     this.spaxelAbort?.abort();
     this.spaxelAbort = null;
+    this.fitsExportAbort?.abort();
+    this.fitsExportAbort = null;
     this.loadSeq += 1;
     this.momentsSeq += 1;
     this.spaxelSeq += 1;
+    this.fitsExportSeq += 1;
   }
 
   private setStatus(text: string, isError = false): void {
@@ -1360,14 +1552,17 @@ export class IfuViewerModal {
   }
 
   private scheduleMomentsRefresh(delayMs: number): void {
+    if (this.disposed) return;
     if (this.momentTimer !== null) {
       window.clearTimeout(this.momentTimer);
       this.momentTimer = null;
     }
+    const safeDelay = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 0;
     this.momentTimer = window.setTimeout(() => {
       this.momentTimer = null;
+      if (this.disposed || !this.openState) return;
       void this.refreshMoments();
-    }, delayMs);
+    }, safeDelay);
   }
 
   async loadCube(req: {
@@ -1376,17 +1571,40 @@ export class IfuViewerModal {
     synthetic?: SyntheticIfuCubeRequest;
     ppv?: PpvCubeRequest;
   }): Promise<void> {
+    if (this.disposed) return;
+    let normalizedReq = req;
+    if (req.path !== undefined) {
+      const valid = validateIfuPath(req.path);
+      if (!valid.ok) {
+        this.setStatus(valid.error, true);
+        return;
+      }
+      normalizedReq = { ...req, path: valid.path };
+    }
+    if (req.synthetic) {
+      const nx = clampInt(req.synthetic.nx, 4, 64, 16);
+      const ny = clampInt(req.synthetic.ny, 4, 64, 16);
+      const rawExp = req.synthetic.exposure_time_s;
+      const exp = typeof rawExp === 'number' && Number.isFinite(rawExp) && rawExp > 0 ? rawExp : 3600;
+      normalizedReq = {
+        ...normalizedReq,
+        synthetic: { ...req.synthetic, nx, ny, exposure_time_s: exp },
+      };
+    }
+
     this.abortPendingRequests();
     const controller = new AbortController();
     this.loadAbort = controller;
     const seq = ++this.loadSeq;
+    const selectedLabel = this.sourceSelect.selectedOptions?.[0]?.textContent;
+    const instLabel = this.instSelect.selectedOptions?.[0]?.textContent;
     this.setStatus(
-      req.ppv
-        ? `Building ${this.sourceSelect.selectedOptions[0]?.textContent ?? req.ppv.line} cube from the simulation…`
-        : req.synthetic
-        ? `Observing with ${this.instSelect.selectedOptions[0]?.textContent ?? req.synthetic.instrument}…`
-        : req.path
-          ? `Loading FITS cube ${req.path}…`
+      normalizedReq.ppv
+        ? `Building ${selectedLabel ?? normalizedReq.ppv.line} cube from the simulation…`
+        : normalizedReq.synthetic
+        ? `Observing with ${instLabel ?? normalizedReq.synthetic.instrument}…`
+        : normalizedReq.path
+          ? `Loading FITS cube ${normalizedReq.path}…`
           : 'Synthesizing MUSE Hα rotating disk…',
     );
 
@@ -1396,32 +1614,52 @@ export class IfuViewerModal {
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          path: req.path,
-          demo: req.demo,
-          synthetic: req.synthetic,
-          ppv: req.ppv,
+          path: normalizedReq.path,
+          demo: normalizedReq.demo,
+          synthetic: normalizedReq.synthetic,
+          ppv: normalizedReq.ppv,
           sigma_clip: this.sigmaClip,
         }),
       });
-      const data = (await resp.json()) as IfuLoadResponse & { error?: string };
-      if (seq !== this.loadSeq || controller.signal.aborted) return;
+      if (this.disposed || seq !== this.loadSeq || controller.signal.aborted) return;
+      const data = await readJsonObject(resp);
+      if (this.disposed || seq !== this.loadSeq || controller.signal.aborted) return;
       if (!resp.ok) {
-        throw new Error(data.error ?? `HTTP ${resp.status}`);
+        const errMsg = data && typeof data.error === 'string' && data.error.trim()
+          ? data.error
+          : `HTTP ${resp.status}`;
+        throw new Error(errMsg);
+      }
+      if (
+        !data ||
+        !isValidIfuMetadata(data.metadata) ||
+        !isValidMomentMaps(data.moments) ||
+        !isValidSpaxelSpectrum(data.center_spaxel)
+      ) {
+        throw new Error('Malformed IFU cube payload from server');
       }
 
-      this.synthReq = req.synthetic ?? null;
-      this.ppvReq = req.ppv ?? null;
-      this.fitsBtn.disabled = !this.synthReq && !this.ppvReq;
-      this.meta = data.metadata;
-      this.moments = data.moments;
-      this.spaxel = data.center_spaxel;
-      this.selectedX = data.center_spaxel.x;
-      this.selectedY = data.center_spaxel.y;
-      this.chMin = data.moments.ch_min;
-      this.chMax = data.moments.ch_max;
-      this.channel = data.moments.channel;
+      const loaded = data as unknown as IfuLoadResponse;
+      const meta = loaded.metadata;
+      const moments = loaded.moments;
+      const centerSpaxel = loaded.center_spaxel;
 
-      const maxCh = Math.max(0, this.meta.nspec - 1);
+      this.synthReq = normalizedReq.synthetic ?? null;
+      this.ppvReq = normalizedReq.ppv ?? null;
+      this.fitsBtn.disabled = !this.synthReq && !this.ppvReq;
+      this.meta = meta;
+      this.moments = moments;
+      this.spaxel = centerSpaxel;
+      const maxX = Math.max(0, Math.round(moments.nx) - 1);
+      const maxY = Math.max(0, Math.round(moments.ny) - 1);
+      this.selectedX = clampInt(centerSpaxel.x, 0, maxX, 0);
+      this.selectedY = clampInt(centerSpaxel.y, 0, maxY, 0);
+
+      const maxCh = Math.max(0, Math.round(meta.nspec) - 1);
+      this.chMin = clampInt(moments.ch_min, 0, maxCh, 0);
+      this.chMax = clampInt(moments.ch_max, this.chMin, maxCh, maxCh);
+      this.channel = clampInt(moments.channel, 0, maxCh, Math.round((this.chMin + this.chMax) * 0.5));
+
       for (const slider of [this.chMinSlider, this.chMaxSlider, this.chCurSlider]) {
         slider.min = '0';
         slider.max = String(maxCh);
@@ -1430,19 +1668,22 @@ export class IfuViewerModal {
       this.chMaxSlider.value = String(this.chMax);
       this.chCurSlider.value = String(this.channel);
 
-      this.subtitleEl.textContent = `${this.meta.name}, ${this.meta.telescope}, ${this.meta.nx}×${this.meta.ny}×${this.meta.nspec}, Δv = ${fmtNum(this.meta.spectral_axis.dv_kms, 1)} km/s`;
-      this.m0UnitEl.textContent = `${this.meta.flux_unit} km/s`;
+      const dvKms = finiteOr(meta.spectral_axis?.dv_kms, Number.NaN);
+      const elapsedMs = finiteOr(moments.elapsed_ms, 0);
+      const validSpaxels = clampInt(moments.valid_spaxels, 0, 100_000_000, 0);
+      this.subtitleEl.textContent = `${String(meta.name ?? '')}, ${String(meta.telescope ?? '')}, ${Math.round(meta.nx)}×${Math.round(meta.ny)}×${Math.round(meta.nspec)}, Δv = ${fmtNum(dvKms, 1)} km/s`;
+      this.m0UnitEl.textContent = `${String(meta.flux_unit ?? 'flux')} km/s`;
       this.syncSliderReadouts();
       this.setStatus(
-        `Loaded ${this.meta.nx}×${this.meta.ny}×${this.meta.nspec} cube, ${this.moments.valid_spaxels} valid spaxels, ${this.moments.elapsed_ms.toFixed(1)} ms`,
+        `Loaded ${Math.round(meta.nx)}×${Math.round(meta.ny)}×${Math.round(meta.nspec)} cube, ${validSpaxels} valid spaxels, ${elapsedMs.toFixed(1)} ms`,
       );
       this.redrawAll();
       this.inspector.onMapDataUpdated();
     } catch (err) {
-      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      if (controller.signal.aborted || isAbortError(err)) {
         return;
       }
-      if (seq !== this.loadSeq) return;
+      if (this.disposed || seq !== this.loadSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Load failed: ${msg}`, true);
     } finally {
@@ -1453,36 +1694,43 @@ export class IfuViewerModal {
   }
 
   private async refreshMoments(): Promise<void> {
-    if (!this.meta) return;
+    if (this.disposed || !this.meta) return;
     this.momentsAbort?.abort();
     const controller = new AbortController();
     this.momentsAbort = controller;
     const seq = ++this.momentsSeq;
+    const maxCh = Math.max(0, Math.round(this.meta.nspec) - 1);
+    const chMin = clampInt(this.chMin, 0, maxCh, 0);
+    const chMax = clampInt(this.chMax, chMin, maxCh, maxCh);
+    const channel = clampInt(this.channel, 0, maxCh, chMin);
+    const sigmaClip = Number.isFinite(this.sigmaClip) ? Math.max(0, Math.min(20, this.sigmaClip)) : 2.5;
     try {
       const resp = await fetch(`${API_BASE}/api/ifu/moments`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          ch_min: this.chMin,
-          ch_max: this.chMax,
-          channel: this.channel,
-          sigma_clip: this.sigmaClip,
+          ch_min: chMin,
+          ch_max: chMax,
+          channel,
+          sigma_clip: sigmaClip,
         }),
       });
-      if (seq !== this.momentsSeq || controller.signal.aborted || !resp.ok) return;
-      const moments = (await resp.json()) as MomentMaps;
-      if (seq !== this.momentsSeq || controller.signal.aborted) return;
-      this.moments = moments;
+      if (this.disposed || seq !== this.momentsSeq || controller.signal.aborted || !resp.ok) return;
+      const parsed = await readJsonObject(resp);
+      if (this.disposed || seq !== this.momentsSeq || controller.signal.aborted || !isValidMomentMaps(parsed)) return;
+      this.moments = parsed;
+      const elapsedMs = finiteOr(parsed.elapsed_ms, 0);
+      const validSpaxels = clampInt(parsed.valid_spaxels, 0, 100_000_000, 0);
       this.setStatus(
-        `Slab [${this.moments.ch_min}..${this.moments.ch_max}], ch ${this.moments.channel} (${fmtNum(this.moments.channel_v_kms, 1)} km/s), ${this.moments.valid_spaxels} valid spaxels, ${this.moments.elapsed_ms.toFixed(1)} ms`,
+        `Slab [${clampInt(parsed.ch_min, 0, maxCh, chMin)}..${clampInt(parsed.ch_max, 0, maxCh, chMax)}], ch ${clampInt(parsed.channel, 0, maxCh, channel)} (${fmtNum(parsed.channel_v_kms, 1)} km/s), ${validSpaxels} valid spaxels, ${elapsedMs.toFixed(1)} ms`,
       );
       this.redrawMaps();
       this.updateHoverReadout();
       this.inspector.onMapDataUpdated();
       void this.fetchSpaxel(this.selectedX, this.selectedY);
     } catch (err) {
-      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      if (controller.signal.aborted || isAbortError(err)) {
         return;
       }
       // ignore transient network error during rapid scrubbing
@@ -1494,32 +1742,39 @@ export class IfuViewerModal {
   }
 
   private async fetchSpaxel(x: number, y: number): Promise<void> {
-    if (!this.meta) return;
+    if (this.disposed || !this.meta) return;
     this.spaxelAbort?.abort();
     const controller = new AbortController();
     this.spaxelAbort = controller;
     const seq = ++this.spaxelSeq;
+    const maxX = Math.max(0, Math.round(this.moments?.nx ?? this.meta.nx) - 1);
+    const maxY = Math.max(0, Math.round(this.moments?.ny ?? this.meta.ny) - 1);
+    const safeX = clampInt(x, 0, maxX, 0);
+    const safeY = clampInt(y, 0, maxY, 0);
+    const maxCh = Math.max(0, Math.round(this.meta.nspec) - 1);
+    const chMin = clampInt(this.chMin, 0, maxCh, 0);
+    const chMax = clampInt(this.chMax, chMin, maxCh, maxCh);
     try {
       const resp = await fetch(`${API_BASE}/api/ifu/spaxel`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
-          x,
-          y,
-          box_radius: this.boxRadius,
-          ch_min: this.chMin,
-          ch_max: this.chMax,
+          x: safeX,
+          y: safeY,
+          box_radius: Math.max(0, Math.min(2, Math.round(this.boxRadius))),
+          ch_min: chMin,
+          ch_max: chMax,
         }),
       });
-      if (seq !== this.spaxelSeq || controller.signal.aborted || !resp.ok) return;
-      const spaxel = (await resp.json()) as SpaxelSpectrum;
-      if (seq !== this.spaxelSeq || controller.signal.aborted) return;
-      this.spaxel = spaxel;
+      if (this.disposed || seq !== this.spaxelSeq || controller.signal.aborted || !resp.ok) return;
+      const parsed = await readJsonObject(resp);
+      if (this.disposed || seq !== this.spaxelSeq || controller.signal.aborted || !isValidSpaxelSpectrum(parsed)) return;
+      this.spaxel = parsed;
       this.redrawMaps();
       this.drawSpectrum();
     } catch (err) {
-      if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      if (controller.signal.aborted || isAbortError(err)) {
         return;
       }
       // ignore transient network error
@@ -1531,7 +1786,9 @@ export class IfuViewerModal {
   }
 
   private syncSliderReadouts(): void {
-    const vAxis = this.meta?.spectral_axis.velocity_kms ?? [];
+    const vAxis = Array.isArray(this.meta?.spectral_axis?.velocity_kms)
+      ? this.meta!.spectral_axis.velocity_kms
+      : [];
     const v0 = vAxis[this.chMin] ?? 0;
     const v1 = vAxis[this.chMax] ?? 0;
     const vc = vAxis[this.channel] ?? 0;
@@ -1544,31 +1801,40 @@ export class IfuViewerModal {
     canvas: HTMLCanvasElement,
     ev: MouseEvent,
   ): { x: number; y: number } | null {
-    if (!this.moments) return null;
+    if (!this.moments || this.moments.nx <= 0 || this.moments.ny <= 0) return null;
+    if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return null;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
+    if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+      return null;
+    }
+    const nx = Math.round(this.moments.nx);
+    const ny = Math.round(this.moments.ny);
     const fx = Math.max(0, Math.min(0.9999, (ev.clientX - rect.left) / rect.width));
     const fy = Math.max(0, Math.min(0.9999, (ev.clientY - rect.top) / rect.height));
-    const x = Math.floor(fx * this.moments.nx);
+    const x = Math.floor(fx * nx);
     // Flip Y so astronomical North (increasing y) is up
-    const y = Math.floor((1 - fy) * this.moments.ny);
+    const y = Math.floor((1 - fy) * ny);
     return {
-      x: Math.max(0, Math.min(this.moments.nx - 1, x)),
-      y: Math.max(0, Math.min(this.moments.ny - 1, y)),
+      x: Math.max(0, Math.min(nx - 1, x)),
+      y: Math.max(0, Math.min(ny - 1, y)),
     };
   }
 
   private updateHoverReadout(): void {
-    if (!this.moments || !this.meta) return;
-    const target = this.hoverXY ?? { x: this.selectedX, y: this.selectedY };
-    const idx = target.x + this.moments.nx * target.y;
-    const m0 = this.moments.m0[idx];
-    const m1 = this.moments.m1[idx];
-    const m2 = this.moments.m2[idx];
+    if (!this.moments || !this.meta || this.moments.nx <= 0 || this.moments.ny <= 0) return;
+    const nx = Math.round(this.moments.nx);
+    const ny = Math.round(this.moments.ny);
+    const rawTarget = this.hoverXY ?? { x: this.selectedX, y: this.selectedY };
+    const tx = clampInt(rawTarget.x, 0, nx - 1, 0);
+    const ty = clampInt(rawTarget.y, 0, ny - 1, 0);
+    const idx = tx + nx * ty;
+    const m0 = this.moments.m0[idx] ?? null;
+    const m1 = this.moments.m1[idx] ?? null;
+    const m2 = this.moments.m2[idx] ?? null;
     const ap = 2 * this.boxRadius + 1;
     const prefix = this.hoverXY ? 'Hover' : 'Locked';
     this.sliceMetaEl.innerHTML = [
-      `<div><strong>${prefix} (${target.x}, ${target.y})</strong>, ${ap}×${ap} box</div>`,
+      `<div><strong>${prefix} (${tx}, ${ty})</strong>, ${ap}×${ap} box</div>`,
       `<div>M0: ${m0 !== null && Number.isFinite(m0) ? fmtNum(m0, 2) : 'masked'}</div>`,
       `<div>M1: ${m1 !== null && Number.isFinite(m1) ? `${fmtNum(m1, 1)} km/s` : 'masked'}</div>`,
       `<div>M2: ${m2 !== null && Number.isFinite(m2) ? `${fmtNum(m2, 1)} km/s` : 'masked'}</div>`,
@@ -1582,7 +1848,7 @@ export class IfuViewerModal {
   }
 
   private redrawMaps(): void {
-    if (!this.moments) return;
+    if (!this.moments || this.moments.nx <= 0 || this.moments.ny <= 0) return;
     const st = store.get();
     const isLight = st.theme === 'light';
     const isCvd = st.colorblindSafe;
@@ -1591,12 +1857,21 @@ export class IfuViewerModal {
     const m1Stops = CMAP_BLUE_IVORY_VERMILION;
     const m2Stops = isCvd ? CMAP_CIVIDIS : CMAP_INFERNO;
 
+    const m0RawMin = finiteOr(this.moments.m0_min, 0);
+    const m0RawMax = finiteOr(this.moments.m0_max, 1);
+    const m1RawMin = finiteOr(this.moments.m1_min, -180);
+    const m1RawMax = finiteOr(this.moments.m1_max, 180);
+    const m2RawMin = finiteOr(this.moments.m2_min, 0);
+    const m2RawMax = finiteOr(this.moments.m2_max, 80);
+    const sliceRawMin = finiteOr(this.moments.slice_min, 0);
+    const sliceRawMax = finiteOr(this.moments.slice_max, 1);
+
     const [m1P02, m1P98] = robustPercentileRange(
       this.moments.m1,
       0.02,
       0.98,
-      this.moments.m1_min,
-      this.moments.m1_max,
+      m1RawMin,
+      m1RawMax,
     );
     const m1AbsMax = Math.max(10, Math.abs(m1P02), Math.abs(m1P98));
     const m1Min = m1P02 < 0 && m1P98 > 0 ? -m1AbsMax : m1P02;
@@ -1606,19 +1881,22 @@ export class IfuViewerModal {
       this.moments.m2,
       0.02,
       0.97,
-      Math.max(0, this.moments.m2_min),
-      this.moments.m2_max,
+      Math.max(0, m2RawMin),
+      m2RawMax,
     );
     const m2Min = Math.max(0, m2P02);
     const m2Max = Math.max(m2P98, m2Min + 1.0);
+
+    const m0Min = Math.max(0, m0RawMin);
+    const m0Max = Math.max(m0RawMax, m0Min + 1e-6);
 
     this.renderMapCanvas(
       this.m0Canvas,
       this.moments.m0,
       this.moments.nx,
       this.moments.ny,
-      Math.max(0, this.moments.m0_min),
-      Math.max(this.moments.m0_max, this.moments.m0_min + 1e-6),
+      m0Min,
+      m0Max,
       m0Stops,
       true,
       isLight,
@@ -1656,8 +1934,8 @@ export class IfuViewerModal {
       this.moments.channel_slice,
       this.moments.nx,
       this.moments.ny,
-      this.moments.slice_min,
-      Math.max(this.moments.slice_max, this.moments.slice_min + 1e-6),
+      sliceRawMin,
+      Math.max(sliceRawMax, sliceRawMin + 1e-6),
       m0Stops,
       false,
       isLight,
@@ -1671,8 +1949,8 @@ export class IfuViewerModal {
     this.m1Cbar.style.background = makeGrad(m1Stops);
     this.m2Cbar.style.background = makeGrad(m2Stops);
 
-    this.m0MinEl.textContent = fmtNum(Math.max(0, this.moments.m0_min), 1);
-    this.m0MaxEl.textContent = fmtNum(this.moments.m0_max, 1);
+    this.m0MinEl.textContent = fmtNum(m0Min, 1);
+    this.m0MaxEl.textContent = fmtNum(m0RawMax, 1);
     this.m1MinEl.textContent = fmtNum(m1Min, 0);
     this.m1MaxEl.textContent = fmtNum(m1Max, 0);
     this.m2MinEl.textContent = fmtNum(m2Min, 0);
@@ -1692,6 +1970,11 @@ export class IfuViewerModal {
     diverging: boolean,
     overlayKey: 'm0' | 'm1' | 'm2' | null,
   ): void {
+    const safeNx = Math.round(nx);
+    const safeNy = Math.round(ny);
+    if (!Number.isFinite(safeNx) || !Number.isFinite(safeNy) || safeNx <= 0 || safeNy <= 0) return;
+    const safeVmin = finiteOr(vmin, 0);
+    const safeVmax = finiteOr(vmax, safeVmin + 1);
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     const w = canvas.width;
@@ -1700,7 +1983,7 @@ export class IfuViewerModal {
     const stretch = this.inspector.getStretch();
     const contrast = this.inspector.getContrast();
     const bias = this.inspector.getBias();
-    const cacheKey = `${nx}x${ny}|${vmin}|${vmax}|${stretch}|${contrast}|${bias}|${isLight ? 1 : 0}|${diverging ? 1 : 0}`;
+    const cacheKey = `${safeNx}x${safeNy}|${safeVmin}|${safeVmax}|${stretch}|${contrast}|${bias}|${isLight ? 1 : 0}|${diverging ? 1 : 0}`;
     const existing = this.mapRasterCache.get(canvas);
     let buf: ReusableRasterBuffer | null = existing?.buffer ?? null;
 
@@ -1711,7 +1994,7 @@ export class IfuViewerModal {
       existing.buffer.cacheKey === cacheKey;
 
     if (!cacheHit) {
-      buf = ensureRasterBuffer(buf, nx, ny);
+      buf = ensureRasterBuffer(buf, safeNx, safeNy);
       if (!buf) return;
       const img = buf.imageData;
       const data = img.data;
@@ -1720,8 +2003,8 @@ export class IfuViewerModal {
       const bgB = isLight ? 224 : 32;
       const sctx = prepareStretchContext(
         grid,
-        vmin,
-        vmax,
+        safeVmin,
+        safeVmax,
         stretch,
         diverging,
         false,
@@ -1730,11 +2013,11 @@ export class IfuViewerModal {
       );
       const lut = getCachedRgbLut256(this.paletteLutCache, stops, (t) => samplePalette(stops, t), 1);
 
-      for (let y = 0; y < ny; y++) {
-        const drawY = ny - 1 - y; // North up
-        const rowGridOff = nx * y;
-        const rowDrawOff = drawY * nx;
-        for (let x = 0; x < nx; x++) {
+      for (let y = 0; y < safeNy; y++) {
+        const drawY = safeNy - 1 - y; // North up
+        const rowGridOff = safeNx * y;
+        const rowDrawOff = drawY * safeNx;
+        for (let x = 0; x < safeNx; x++) {
           const val = grid[x + rowGridOff];
           const p = (rowDrawOff + x) * 4;
           if (val === null || !Number.isFinite(val)) {
@@ -1764,10 +2047,10 @@ export class IfuViewerModal {
     ctx.drawImage(buf.canvas, 0, 0, w, h);
 
     if (drawCrosshair) {
-      const px = ((this.selectedX + 0.5) / nx) * w;
-      const py = ((ny - 1 - this.selectedY + 0.5) / ny) * h;
-      const cellW = w / nx;
-      const cellH = h / ny;
+      const px = ((this.selectedX + 0.5) / safeNx) * w;
+      const py = ((safeNy - 1 - this.selectedY + 0.5) / safeNy) * h;
+      const cellW = w / safeNx;
+      const cellH = h / safeNy;
 
       ctx.save();
       ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.85)' : 'rgba(255, 255, 255, 0.92)';
@@ -1807,9 +2090,12 @@ export class IfuViewerModal {
     const meta = this.meta;
     if (!sp || !meta) return;
 
-    const ap = 2 * sp.box_radius + 1;
+    const safeRadius = clampInt(sp.box_radius, 0, 10, this.boxRadius);
+    const ap = 2 * safeRadius + 1;
+    const spX = clampInt(sp.x, 0, 1_000_000, this.selectedX);
+    const spY = clampInt(sp.y, 0, 1_000_000, this.selectedY);
     this.specStatsEl.innerHTML = [
-      `<span class="ifu-spec-stat-pill">Spaxel (${sp.x}, ${sp.y}) ${ap}×${ap}</span>`,
+      `<span class="ifu-spec-stat-pill">Spaxel (${spX}, ${spY}) ${ap}×${ap}</span>`,
       `<span class="ifu-spec-stat-pill">v<sub>peak</sub> ${fmtNum(sp.peak_v_kms, 1)} km/s</span>`,
       `<span class="ifu-spec-stat-pill">σ<sub>v</sub> ${fmtNum(sp.sigma_v_kms, 1)} km/s</span>`,
       `<span class="ifu-spec-stat-pill">FWHM ${fmtNum(sp.fwhm_kms, 1)} km/s</span>`,
@@ -1850,17 +2136,38 @@ export class IfuViewerModal {
 
     const vArr = sp.velocity_kms;
     const fArr = sp.flux;
-    if (vArr.length < 2) {
+    const sampleCount = Math.min(vArr.length, fArr.length);
+    if (sampleCount < 2) {
       ctx.restore();
       return;
     }
 
-    const vMin = Math.min(...vArr);
-    const vMax = Math.max(...vArr);
+    const finitePairs: Array<{ v: number; f: number }> = [];
+    for (let i = 0; i < sampleCount; i += 1) {
+      const v = vArr[i];
+      const f = fArr[i];
+      if (Number.isFinite(v) && Number.isFinite(f)) {
+        finitePairs.push({ v, f });
+      }
+    }
+    if (finitePairs.length < 2) {
+      ctx.restore();
+      return;
+    }
+
+    let vMin = Number.POSITIVE_INFINITY;
+    let vMax = Number.NEGATIVE_INFINITY;
+    let fMin = 0;
+    let fMax = 1e-6;
+    for (let i = 0; i < finitePairs.length; i += 1) {
+      const { v, f } = finitePairs[i];
+      if (v < vMin) vMin = v;
+      if (v > vMax) vMax = v;
+      if (f < fMin) fMin = f;
+      if (f > fMax) fMax = f;
+    }
     const vSpan = Math.max(vMax - vMin, 1e-6);
 
-    let fMin = Math.min(...fArr, 0);
-    let fMax = Math.max(...fArr, 1e-6);
     const fPad = (fMax - fMin) * 0.12;
     fMin -= fPad * 0.4;
     fMax += fPad;
@@ -1870,12 +2177,14 @@ export class IfuViewerModal {
     const yOfF = (f: number) => padT + (1 - (f - fMin) / fSpan) * plotH;
 
     // Shaded [ch_min, ch_max] integration slab
-    const vSlab0 = vArr[Math.min(this.chMin, vArr.length - 1)];
-    const vSlab1 = vArr[Math.min(this.chMax, vArr.length - 1)];
-    const sx0 = Math.min(xOfV(vSlab0), xOfV(vSlab1));
-    const sx1 = Math.max(xOfV(vSlab0), xOfV(vSlab1));
-    ctx.fillStyle = isLight ? 'rgba(245, 158, 11, 0.11)' : 'rgba(245, 184, 65, 0.11)';
-    ctx.fillRect(sx0, padT, Math.max(2, sx1 - sx0), plotH);
+    const vSlab0 = vArr[clampInt(this.chMin, 0, sampleCount - 1, 0)];
+    const vSlab1 = vArr[clampInt(this.chMax, 0, sampleCount - 1, sampleCount - 1)];
+    if (Number.isFinite(vSlab0) && Number.isFinite(vSlab1)) {
+      const sx0 = Math.min(xOfV(vSlab0), xOfV(vSlab1));
+      const sx1 = Math.max(xOfV(vSlab0), xOfV(vSlab1));
+      ctx.fillStyle = isLight ? 'rgba(245, 158, 11, 0.11)' : 'rgba(245, 184, 65, 0.11)';
+      ctx.fillRect(sx0, padT, Math.max(2, sx1 - sx0), plotH);
+    }
 
     // Subtle horizontal & vertical grid
     ctx.strokeStyle = gridCol;
@@ -1908,49 +2217,53 @@ export class IfuViewerModal {
     }
 
     // Rest emission-line markers redshifted to observed wavelength lambda_obs = lambda_rest * (1 + z)
-    if (sp.wavelength_a && sp.wavelength_a.length === vArr.length) {
-      const lamMin = Math.min(...sp.wavelength_a);
-      const lamMax = Math.max(...sp.wavelength_a);
-      const lamSpan = Math.max(lamMax - lamMin, 1e-6);
-      const z = this.meta
-        ? resolveIfuCubeRedshift(this.meta, store.get().activeObject.redshift)
-        : Math.max(0, store.get().activeObject.redshift || 0);
-      for (const m of REST_LINE_MARKERS) {
-        if (!this.activeMarkers.has(m.id)) continue;
-        const obsLamA = observedLineWavelengthA(m.wavelengthA, z);
-        if (obsLamA < lamMin || obsLamA > lamMax) continue;
-        // Interpolate x position from observed-frame wavelength
-        const frac = (obsLamA - lamMin) / lamSpan;
-        const mx = padL + frac * plotW;
-        ctx.save();
-        ctx.strokeStyle = m.color;
-        ctx.lineWidth = 1.25;
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath();
-        ctx.moveTo(mx, padT);
-        ctx.lineTo(mx, padT + plotH);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = m.color;
-        ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-        ctx.fillText(m.label, Math.min(mx + 4, padL + plotW - 64), padT + 12);
-        ctx.restore();
+    if (Array.isArray(sp.wavelength_a) && sp.wavelength_a.length >= sampleCount) {
+      const lamBounds = finiteMinMax(sp.wavelength_a);
+      if (lamBounds) {
+        const [lamMin, lamMax] = lamBounds;
+        const lamSpan = Math.max(lamMax - lamMin, 1e-6);
+        const z = this.meta
+          ? resolveIfuCubeRedshift(this.meta, store.get().activeObject.redshift)
+          : Math.max(0, finiteOr(store.get().activeObject.redshift, 0));
+        for (const m of REST_LINE_MARKERS) {
+          if (!this.activeMarkers.has(m.id)) continue;
+          const obsLamA = observedLineWavelengthA(m.wavelengthA, z);
+          if (obsLamA < lamMin || obsLamA > lamMax) continue;
+          // Interpolate x position from observed-frame wavelength
+          const frac = (obsLamA - lamMin) / lamSpan;
+          const mx = padL + frac * plotW;
+          ctx.save();
+          ctx.strokeStyle = m.color;
+          ctx.lineWidth = 1.25;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(mx, padT);
+          ctx.lineTo(mx, padT + plotH);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = m.color;
+          ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillText(m.label, Math.min(mx + 4, padL + plotW - 64), padT + 12);
+          ctx.restore();
+        }
       }
     }
 
     // Active channel vertical cursor
-    const vCur = vArr[Math.min(this.channel, vArr.length - 1)];
-    const xCur = xOfV(vCur);
-    ctx.strokeStyle = '#f5b841';
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(xCur, padT);
-    ctx.lineTo(xCur, padT + plotH);
-    ctx.stroke();
+    const vCur = vArr[clampInt(this.channel, 0, sampleCount - 1, 0)];
+    if (Number.isFinite(vCur)) {
+      const xCur = xOfV(vCur);
+      ctx.strokeStyle = '#f5b841';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(xCur, padT);
+      ctx.lineTo(xCur, padT + plotH);
+      ctx.stroke();
+    }
 
     // Sort pairs by velocity for clean step/polyline rendering (handles descending VOPT like M61!)
     // Apply CARTA peak-preserving min/max envelope decimation when channels exceed canvas width.
-    const sortedPairs = vArr.map((v, idx) => ({ v, f: fArr[idx] })).sort((a, b) => a.v - b.v);
+    const sortedPairs = finitePairs.sort((a, b) => a.v - b.v);
     const maxBuckets = Math.max(64, Math.floor(plotW));
     const pairs =
       sortedPairs.length > maxBuckets * 2
@@ -2005,11 +2318,33 @@ export class IfuViewerModal {
   }
 
   private async loadInstruments(): Promise<void> {
+    if (this.disposed) return;
+    this.instrumentsAbort?.abort();
+    const controller = new AbortController();
+    this.instrumentsAbort = controller;
+    const seq = ++this.instrumentsSeq;
     try {
-      this.instruments = await fetchSyntheticIfuInstruments();
+      const list = await fetchSyntheticIfuInstruments(controller.signal);
+      if (this.disposed || seq !== this.instrumentsSeq || controller.signal.aborted) return;
+      if (!Array.isArray(list)) {
+        throw new Error('Malformed instrument list');
+      }
+      this.instruments = list.filter(
+        (inst) =>
+          isPlainRecord(inst) &&
+          typeof inst.id === 'string' &&
+          typeof inst.display_name === 'string',
+      );
     } catch (err) {
+      if (controller.signal.aborted || isAbortError(err) || this.disposed || seq !== this.instrumentsSeq) {
+        return;
+      }
       this.setStatus(`Instrument list unavailable: ${err instanceof Error ? err.message : String(err)}`, true);
       return;
+    } finally {
+      if (this.instrumentsAbort === controller) {
+        this.instrumentsAbort = null;
+      }
     }
     this.instSelect.innerHTML = this.instruments
       .map((i) => `<option value="${escapeHtml(i.id)}">${escapeHtml(i.display_name)}</option>`)
@@ -2022,65 +2357,88 @@ export class IfuViewerModal {
   private syncInstrumentControls(): void {
     const inst = this.instruments.find((i) => i.id === this.instSelect.value);
     if (!inst) return;
+    const spaxelArcsec = Number.isFinite(inst.spaxel_arcsec) && inst.spaxel_arcsec > 0 ? inst.spaxel_arcsec : 0.2;
     this.instSelect.dataset.tooltip =
-      `R ${inst.resolving_power}, ${inst.spaxel_arcsec}″ spaxels, PSF ${inst.psf_fwhm_arcsec}″ FWHM, ` +
+      `R ${inst.resolving_power}, ${spaxelArcsec}″ spaxels, PSF ${inst.psf_fwhm_arcsec}″ FWHM, ` +
       `${inst.default_line_name}. ${inst.reference}`;
-    const nativeN = syntheticIfuFovSpaxels(inst.fov_arcsec, inst.spaxel_arcsec);
-    const choices = [...new Set([nativeN, Math.max(4, Math.round(nativeN / 2))])];
+    const nativeN = syntheticIfuFovSpaxels(inst.fov_arcsec, spaxelArcsec);
+    const halfN = Math.max(4, Math.round(nativeN / 2));
+    const choices = halfN === nativeN ? [nativeN] : [nativeN, halfN];
     this.fovSelect.innerHTML = choices
-      .map((n) => `<option value="${n}">${fmtNum(n * inst.spaxel_arcsec, 1)}″</option>`)
+      .map((n) => `<option value="${n}">${fmtNum(n * spaxelArcsec, 1)}″</option>`)
       .join('');
   }
 
   private async exportSyntheticFits(): Promise<void> {
+    if (this.disposed) return;
     const ppv = this.ppvReq;
-    if (ppv) {
-      this.setStatus('Writing FITS cube…');
-      try {
-        const filename = `halosight-ppv-${ppv.line.replace('.', 'p')}${ppv.instrument ? `-${ppv.instrument}` : ''}.fits`;
-        triggerDownload(await fetchPpvFits(ppv), filename);
-        this.setStatus(`Saved ${filename}`);
-        this.opts.onNotify?.('Exported PPV cube FITS', filename);
-      } catch (err) {
-        this.setStatus(`FITS export failed: ${err instanceof Error ? err.message : String(err)}`, true);
-      }
-      return;
-    }
     const req = this.synthReq;
-    if (!req) return;
+    if (!ppv && !req) return;
+    this.fitsExportAbort?.abort();
+    const controller = new AbortController();
+    this.fitsExportAbort = controller;
+    const seq = ++this.fitsExportSeq;
     this.setStatus('Writing FITS cube…');
     try {
-      const blob = await fetchSyntheticIfuFits(req);
-      const filename = `halosight-ifu-${req.instrument}-${req.nx}x${req.ny}.fits`;
+      if (ppv) {
+        const filename = `halosight-ppv-${ppv.line.replace('.', 'p')}${ppv.instrument ? `-${ppv.instrument}` : ''}.fits`;
+        const blob = await fetchPpvFits(ppv, controller.signal);
+        if (this.disposed || seq !== this.fitsExportSeq || controller.signal.aborted) return;
+        triggerDownload(blob, filename);
+        this.setStatus(`Saved ${filename}`);
+        this.opts.onNotify?.('Exported PPV cube FITS', filename);
+        return;
+      }
+      const blob = await fetchSyntheticIfuFits(req!, controller.signal);
+      if (this.disposed || seq !== this.fitsExportSeq || controller.signal.aborted) return;
+      const filename = `halosight-ifu-${req!.instrument}-${req!.nx}x${req!.ny}.fits`;
       triggerDownload(blob, filename);
       this.setStatus(`Saved ${filename}`);
       this.opts.onNotify?.('Exported IFU cube FITS', filename);
     } catch (err) {
+      if (controller.signal.aborted || isAbortError(err) || this.disposed || seq !== this.fitsExportSeq) {
+        return;
+      }
       this.setStatus(`FITS export failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      if (this.fitsExportAbort === controller) {
+        this.fitsExportAbort = null;
+      }
     }
   }
 
   private exportSpaxelCsv(): void {
+    if (this.disposed) return;
     const sp = this.spaxel;
     const meta = this.meta;
     if (!sp || !meta) return;
-    const hasWave = Boolean(sp.wavelength_a && sp.wavelength_a.length === sp.flux.length);
+    const count = Math.min(sp.flux.length, sp.velocity_kms.length);
+    const hasWave = Boolean(Array.isArray(sp.wavelength_a) && sp.wavelength_a.length >= count);
     const header = hasWave ? 'channel,velocity_kms,wavelength_angstrom,flux' : 'channel,velocity_kms,flux';
     const lines = [header];
-    for (let i = 0; i < sp.flux.length; i++) {
-      const row = hasWave
-        ? `${i},${sp.velocity_kms[i].toFixed(4)},${sp.wavelength_a![i].toFixed(4)},${sp.flux[i].toExponential(6)}`
-        : `${i},${sp.velocity_kms[i].toFixed(4)},${sp.flux[i].toExponential(6)}`;
-      lines.push(row);
+    for (let i = 0; i < count; i++) {
+      const vVal = sp.velocity_kms[i];
+      const fVal = sp.flux[i];
+      const vStr = Number.isFinite(vVal) ? vVal.toFixed(4) : '';
+      const fStr = Number.isFinite(fVal) ? fVal.toExponential(6) : '';
+      if (hasWave) {
+        const wVal = sp.wavelength_a![i];
+        const wStr = Number.isFinite(wVal) ? wVal.toFixed(4) : '';
+        lines.push(`${i},${vStr},${wStr},${fStr}`);
+      } else {
+        lines.push(`${i},${vStr},${fStr}`);
+      }
     }
-    const slug = meta.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 32) || 'ifu';
-    const filename = `halosight-ifu-spaxel-${slug}-x${sp.x}-y${sp.y}.csv`;
+    const slug = String(meta.name ?? '').toLowerCase().replace(/[^a-z0-9_-]+/g, '-').slice(0, 32) || 'ifu';
+    const spX = clampInt(sp.x, 0, 1_000_000, this.selectedX);
+    const spY = clampInt(sp.y, 0, 1_000_000, this.selectedY);
+    const filename = `halosight-ifu-spaxel-${slug}-x${spX}-y${spY}.csv`;
     triggerDownload(new Blob([`${lines.join('\r\n')}\r\n`], { type: 'text/csv;charset=utf-8' }), filename);
     this.opts.onNotify?.('Exported IFU spaxel CSV', filename);
   }
 
   private exportCompositePng(): void {
-    if (!this.meta) return;
+    if (this.disposed || !this.meta) return;
     const scale = 2;
     const baseW = 960;
     const baseH = 560;
@@ -2096,7 +2454,7 @@ export class IfuViewerModal {
 
     ctx.fillStyle = isLight ? '#111318' : '#f1f5f9';
     ctx.font = '600 15px system-ui, sans-serif';
-    ctx.fillText(`HaloSight, 3D FITS IFU: ${this.meta.name}`, 20, 28);
+    ctx.fillText(`HaloSight, 3D FITS IFU: ${String(this.meta.name ?? '')}`, 20, 28);
 
     const drawContain = (src: HTMLCanvasElement, x: number, y: number, tw: number, th: number) => {
       if (src.width <= 0 || src.height <= 0) return;
@@ -2118,7 +2476,7 @@ export class IfuViewerModal {
     }
     drawContain(this.specCanvas, 20, 344, 920, 200);
     out.toBlob((blob) => {
-      if (!blob) return;
+      if (this.disposed || !blob) return;
       const filename = `halosight-ifu-moments-${Date.now()}.png`;
       triggerDownload(blob, filename);
       this.opts.onNotify?.('Saved IFU Moment Maps PNG', filename);
