@@ -205,16 +205,18 @@ def _encode(key: str, level: str, cube: np.ndarray, vmin: float, vmax: float, vi
 
 
 def build_viz(viz_dir: Path, object_id: str, snapshot: int, half_kpc: float, cols: dict, x_h: np.ndarray,
-              cgs1_sha: str, luts_src: Path, n: int = N_GRID) -> dict:
-    """L0 (the whole cutout) and L1 (its inner quarter) cubes of n_H, T, v and |B| from the bundle's cells."""
+              cgs1_sha: str, luts_src: Path, n: int = N_GRID, suite: str = SUITE) -> dict:
+    """L0 (the whole cutout) and L1 (its inner quarter) cubes of n_H, T, v and, when the bundle has it, |B|."""
     (viz_dir / "luts").mkdir(parents=True, exist_ok=True)
     luts_bytes = luts_src.read_bytes()
     (viz_dir / "luts" / "luts.json").write_bytes(luts_bytes)
     pos = np.stack([cols[k].astype(np.float64) for k in ("x_kpc", "y_kpc", "z_kpc")], axis=1)
     h = cols["hsml_kpc"].astype(np.float64)
     m = cols["mass_msun"].astype(np.float64)
-    bmag = np.sqrt(sum(cols[k].astype(np.float64) ** 2 for k in ("bx_ug", "by_ug", "bz_ug")))
-    weighted = {"T": cols["temp_k"], "vx": cols["vx_kms"], "vy": cols["vy_kms"], "vz": cols["vz_kms"], "Bmag": bmag}
+    weighted = {"T": cols["temp_k"], "vx": cols["vx_kms"], "vy": cols["vy_kms"], "vz": cols["vz_kms"]}
+    has_b = "bx_ug" in cols
+    if has_b:
+        weighted["Bmag"] = np.sqrt(sum(cols[k].astype(np.float64) ** 2 for k in ("bx_ug", "by_ug", "bz_ug")))
     vals = np.stack([m, m * x_h] + [m * v.astype(np.float64) for v in weighted.values()])
     levels = {"L0": half_kpc, "L1": half_kpc / L1_ZOOM}
     cubes: dict = {}
@@ -241,7 +243,7 @@ def build_viz(viz_dir: Path, object_id: str, snapshot: int, half_kpc: float, col
     specs = [("nH", "n_H", "cm^-3", "density", "gas.cgs1 nh_cm3", "tng_dusk"),
              ("T", "T", "K", "mass_weighted", "gas.cgs1 temp_k (mass-weighted)", "inferno"),
              ("Bmag", "|B|", "uG", "mass_weighted", "gas.cgs1 sqrt(bx^2+by^2+bz^2) uG (mass-weighted)", "inferno")]
-    for key, label, units, kind, source, cmap in specs:
+    for key, label, units, kind, source, cmap in specs if has_b else specs[:2]:
         entries = {}
         for lv in levels:
             lin, mcube, vox_kpc = cubes[lv][0][key], cubes[lv][1], cubes[lv][2]
@@ -303,13 +305,13 @@ def build_viz(viz_dir: Path, object_id: str, snapshot: int, half_kpc: float, col
                        "component": comp, "vmin": -v_cap, "vmax": v_cap, "cmap": "tng_ice",
                        "source": f"gas.cgs1 {key}_kms (mass-weighted, box rest frame)", "frame": "box rest frame",
                        "cubes": entries}
-    order = ["nH", "T", "vx", "vy", "vz", "Bmag"]
+    order = ["nH", "T", "vx", "vy", "vz"] + (["Bmag"] if has_b else [])
     manifest = {
         "schema": "tng50-viz/2",
         "created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "generator": {"deposit": "convert_starforge_ism.m4-scatter/1", "vizpack": "halosight.ism-real-cubes/1",
                       "gas": "convert_starforge_ism.m4-scatter/1", "source_cgs1_sha256": cgs1_sha},
-        "galaxy": {"sim": SUITE, "snapshot": snapshot, "redshift": 0.0, "subhalo_id": object_id, "TNG_H": 1.0,
+        "galaxy": {"sim": suite, "snapshot": snapshot, "redshift": 0.0, "subhalo_id": object_id, "TNG_H": 1.0,
                    "center_kpc": [0.0, 0.0, 0.0], "R200c_kpc": half_kpc, "Lhat": [0.0, 0.0, 1.0],
                    "xhat": [1.0, 0.0, 0.0], "yhat": [0.0, 1.0, 0.0], "SubhaloVel_kms": [0.0, 0.0, 0.0]},
         "frame": {"name": "box", "origin": "galaxy.center_kpc", "units": "physical kpc",
