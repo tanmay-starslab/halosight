@@ -683,7 +683,7 @@ describe('FrbTomographyModal hardening (ARIA, lifecycle, bounds, XSS, malformed 
         await flushMicrotasks(8);
         const statusLeft = modal.el.querySelector('[data-slot="status-left"]')!;
         assert.equal(statusLeft.querySelector('img'), null);
-        assert.doesNotMatch(statusLeft.textContent ?? '', /\u0007/);
+        assert.equal((statusLeft.textContent ?? '').includes('\u0007'), false);
         assert.match(statusLeft.textContent ?? '', /boom/);
 
         modal.destroy();
@@ -992,8 +992,10 @@ describe('GalacticDynamicsModal hardening (ARIA, lifecycle, bounds, XSS, malform
           await new Promise((r) => setTimeout(r, 15));
         }
 
-        // Non-Element click target on benchTableBodyEl does not throw
-        benchBody.dispatchEvent(new Event('click', { bubbles: true }));
+        // Non-Element (Text node) click target inside benchTableBodyEl does not throw
+        const textNode = document.createTextNode('label');
+        benchBody.appendChild(textNode);
+        textNode.dispatchEvent(new Event('click', { bubbles: true }));
 
         // Malformed payload (missing diagnostics) triggers safe error notification
         const qzSlider = modal.el.querySelector<HTMLInputElement>('[data-slider="qz"]')!;
@@ -1006,6 +1008,114 @@ describe('GalacticDynamicsModal hardening (ARIA, lifecycle, bounds, XSS, malform
         assert.equal(modal.el.querySelector('[data-slot="status"]')?.textContent, 'Error');
 
         modal.destroy();
+      } finally {
+        globalThis.fetch = realFetch;
+      }
+    });
+  });
+
+  it('rejects top-level array payloads, skips null array elements, avoids -0, and handles extreme coordinates', async () => {
+    await withDom(async ({ document }) => {
+      const realFetch = globalThis.fetch;
+      let frbReq = 0;
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/frb/macquart')) {
+          frbReq += 1;
+          if (frbReq === 2) {
+            return new Response(JSON.stringify(['not', 'an', 'object']), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          const base = makeMacquartPayload();
+          return new Response(
+            JSON.stringify({
+              ...base,
+              curve: [null, ...base.curve],
+              pdf_curve: [null, ...base.pdf_curve],
+              catalog: [null, ...base.catalog],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/frb/halo-profile')) {
+          const halo = makeHaloPayload();
+          return new Response(
+            JSON.stringify({
+              ...halo,
+              snapshot_curve: {
+                ...halo.snapshot_curve,
+                bins: [null, ...halo.snapshot_curve.bins],
+              },
+              regime_curves: [null, ...halo.regime_curves],
+              observed_foreground_points: [null, ...halo.observed_foreground_points],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        const gd = makeGalDynPayload({
+          diagnostics: {
+            ...makeGalDynPayload().diagnostics,
+            lz_kpc_kms: -0.01,
+          },
+          orbit_points: [
+            null,
+            {
+              ...makeGalDynPayload().orbit_points[0],
+              x_kpc: 1e308,
+              y_kpc: -1e308,
+              z_kpc: 1e308,
+              r_cyl_kpc: 1e308,
+            },
+          ],
+          stream_particles: [null, ...makeGalDynPayload().stream_particles],
+          gaia_benchmarks: [
+            null,
+            {
+              ...makeGalDynPayload().gaia_benchmarks[0],
+              lz_kpc_kms: -0.01,
+              v_phi_kms: -0.01,
+            },
+          ],
+        });
+        return new Response(JSON.stringify(gd), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      try {
+        const frbModal = new FrbTomographyModal();
+        document.body.appendChild(frbModal.el);
+        frbModal.open();
+        await flushMicrotasks(8);
+        frbModal.el.querySelector<HTMLButtonElement>('[data-tab="halo"]')?.click();
+        await flushMicrotasks(8);
+
+        const fdSlider = frbModal.el.querySelector<HTMLInputElement>('[data-slider="f_d"]')!;
+        fdSlider.value = '0.80';
+        fdSlider.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 140));
+        await flushMicrotasks(8);
+        assert.match(
+          frbModal.el.querySelector('[data-slot="status-left"]')?.textContent ?? '',
+          /Invalid Macquart response payload/,
+        );
+        frbModal.destroy();
+
+        const gdModal = new GalacticDynamicsModal();
+        document.body.appendChild(gdModal.el);
+        gdModal.open();
+        await flushMicrotasks(8);
+        const kpiText = gdModal.el.querySelector('[data-slot="kpi-strip"]')?.textContent ?? '';
+        const benchText = gdModal.el.querySelector('[data-slot="bench-table-body"]')?.textContent ?? '';
+        assert.equal(kpiText.includes('\u22120'), false);
+        assert.equal(kpiText.includes('-0'), false);
+        assert.equal(benchText.includes('\u22120'), false);
+        assert.equal(benchText.includes('-0'), false);
+        gdModal.destroy();
       } finally {
         globalThis.fetch = realFetch;
       }

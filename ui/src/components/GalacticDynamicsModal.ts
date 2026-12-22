@@ -193,6 +193,21 @@ export interface GalacticDynamicsModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function filterObjectArray<T>(val: unknown): T[] {
+  return Array.isArray(val) ? val.filter((item): item is T => isPlainObject(item)) : [];
+}
+
+function safeCeilAxisBound(val: number, scale: number, step: number, minVal: number): number {
+  const maxSafe = Number.MAX_VALUE / (scale * 4);
+  const clamped = Number.isFinite(val) ? Math.min(Math.max(0, val), maxSafe) : minVal;
+  const stepped = Math.ceil((clamped * scale) / step) * step;
+  return Number.isFinite(stepped) ? Math.max(minVal, stepped) : minVal;
+}
+
 function formatSciCompact(v: number): string {
   if (!Number.isFinite(v) || v === 0) return '0';
   const exp = Math.floor(Math.log10(Math.abs(v)));
@@ -205,8 +220,10 @@ function formatSciCompact(v: number): string {
 function formatSigned(v: number, digits = 0): string {
   if (!Number.isFinite(v)) return '0';
   const abs = Math.abs(v);
-  const sign = v < 0 && !Object.is(abs, 0) ? '\u2212' : '+';
-  return `${sign}${abs.toFixed(digits)}`;
+  const rounded = abs.toFixed(digits);
+  const isZero = /^0(?:\.0+)?$/.test(rounded);
+  const sign = v < 0 && !isZero ? '\u2212' : '+';
+  return `${sign}${rounded}`;
 }
 
 interface PresetDefaults {
@@ -817,7 +834,7 @@ export class GalacticDynamicsModal {
       const tr = target?.closest<HTMLTableRowElement>('tr[data-bench-id]');
       if (!tr) return;
       const bid = tr.dataset.benchId;
-      const bm = this.data.gaia_benchmarks.find((b) => b.id === bid);
+      const bm = this.data.gaia_benchmarks.find((b) => isPlainObject(b) && b.id === bid);
       if (!bm) return;
       this.applyBenchmark(bm);
     });
@@ -996,17 +1013,17 @@ export class GalacticDynamicsModal {
       if (!resp.ok) throw new Error(`Integrate HTTP ${resp.status}`);
       const raw = (await resp.json()) as Partial<GalacticDynamicsResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
-      if (!raw || typeof raw !== 'object' || !raw.diagnostics || typeof raw.diagnostics !== 'object') {
+      if (!isPlainObject(raw) || !isPlainObject(raw.diagnostics)) {
         throw new Error('Invalid galactic dynamics response payload');
       }
       const res = {
         ...raw,
-        stream_particles: Array.isArray(raw.stream_particles) ? raw.stream_particles : [],
-        orbit_points: Array.isArray(raw.orbit_points) ? raw.orbit_points : [],
-        rotation_curve: Array.isArray(raw.rotation_curve) ? raw.rotation_curve : [],
-        eilers19_obs: Array.isArray(raw.eilers19_obs) ? raw.eilers19_obs : [],
-        lindblad_boundary: Array.isArray(raw.lindblad_boundary) ? raw.lindblad_boundary : [],
-        gaia_benchmarks: Array.isArray(raw.gaia_benchmarks) ? raw.gaia_benchmarks : [],
+        stream_particles: filterObjectArray<TidalStreamParticle>(raw.stream_particles),
+        orbit_points: filterObjectArray<OrbitPoint>(raw.orbit_points),
+        rotation_curve: filterObjectArray<RotationCurveSample>(raw.rotation_curve),
+        eilers19_obs: filterObjectArray<EilersObsPoint>(raw.eilers19_obs),
+        lindblad_boundary: filterObjectArray<LindbladBoundaryPoint>(raw.lindblad_boundary),
+        gaia_benchmarks: filterObjectArray<GaiaHaloBenchmark>(raw.gaia_benchmarks),
       } as GalacticDynamicsResult;
       this.data = res;
 
@@ -1055,8 +1072,7 @@ export class GalacticDynamicsModal {
       const json = (await resp.json()) as { filename?: unknown; content?: unknown; format?: unknown } | null;
       if (this.destroyed || controller.signal.aborted) return;
       if (
-        !json ||
-        typeof json !== 'object' ||
+        !isPlainObject(json) ||
         typeof json.content !== 'string' ||
         json.content.length === 0 ||
         typeof json.filename !== 'string'
@@ -1160,7 +1176,7 @@ export class GalacticDynamicsModal {
   private renderBenchmarkTable(): void {
     const d = this.data;
     if (!d || !this.benchTableBodyEl) return;
-    const benchmarks = Array.isArray(d.gaia_benchmarks) ? d.gaia_benchmarks : [];
+    const benchmarks = filterObjectArray<GaiaHaloBenchmark>(d.gaia_benchmarks);
     this.benchTableBodyEl.innerHTML = benchmarks
       .map((b) => {
         const isSelected = b.id === this.activeBenchmarkId;
@@ -1218,8 +1234,8 @@ export class GalacticDynamicsModal {
     const ph = h - pad.t - pad.b;
     if (pw <= 0 || ph <= 0) return;
 
-    const orbitPts = Array.isArray(d.orbit_points) ? d.orbit_points : [];
-    const streamPts = Array.isArray(d.stream_particles) ? d.stream_particles : [];
+    const orbitPts = filterObjectArray<OrbitPoint>(d.orbit_points);
+    const streamPts = filterObjectArray<TidalStreamParticle>(d.stream_particles);
 
     // Equal-aspect square coordinate bounds centered on (0, 0)
     let maxCoord = 12.0;
@@ -1235,13 +1251,13 @@ export class GalacticDynamicsModal {
         }
       }
     }
-    const lim = Math.max(5, Math.ceil((maxCoord * 1.14) / 5) * 5);
+    const lim = safeCeilAxisBound(maxCoord, 1.14, 5, 5);
     const side = Math.min(pw, ph);
     if (side <= 0) return;
     const ox = pad.l + (pw - side) * 0.5;
     const oy = pad.t + (ph - side) * 0.5;
-    const mapX = (x: number) => ox + ((x + lim) / (2 * lim)) * side;
-    const mapY = (y: number) => oy + ((lim - y) / (2 * lim)) * side;
+    const mapX = (x: number) => ox + (0.5 + (x / lim) * 0.5) * side;
+    const mapY = (y: number) => oy + (0.5 - (y / lim) * 0.5) * side;
 
     // Grid and axes
     ctx.strokeStyle = t.grid;
@@ -1434,8 +1450,8 @@ export class GalacticDynamicsModal {
     const ph = h - pad.t - pad.b;
     if (pw <= 0 || ph <= 0) return;
 
-    const orbitPts = Array.isArray(d.orbit_points) ? d.orbit_points : [];
-    const streamPts = Array.isArray(d.stream_particles) ? d.stream_particles : [];
+    const orbitPts = filterObjectArray<OrbitPoint>(d.orbit_points);
+    const streamPts = filterObjectArray<TidalStreamParticle>(d.stream_particles);
 
     let maxR = 12.0;
     let maxZ = 4.0;
@@ -1449,11 +1465,11 @@ export class GalacticDynamicsModal {
         if (Number.isFinite(sp.z_kpc)) maxZ = Math.max(maxZ, Math.abs(sp.z_kpc));
       }
     }
-    const rMax = Math.max(5, Math.ceil((maxR * 1.14) / 5) * 5);
-    const zLim = Math.max(2.0, Math.ceil((maxZ * 1.25) / 2) * 2);
+    const rMax = safeCeilAxisBound(maxR, 1.14, 5, 5);
+    const zLim = safeCeilAxisBound(maxZ, 1.25, 2, 2.0);
 
     const mapR = (r: number) => pad.l + (r / rMax) * pw;
-    const mapZ = (z: number) => pad.t + ((zLim - z) / (2 * zLim)) * ph;
+    const mapZ = (z: number) => pad.t + (0.5 - (z / zLim) * 0.5) * ph;
 
     // Grid
     ctx.strokeStyle = t.grid;
@@ -1685,7 +1701,7 @@ export class GalacticDynamicsModal {
     ctx.clip();
 
     // Forbidden region below E_circ(L_z)
-    const bnd = (Array.isArray(d.lindblad_boundary) ? d.lindblad_boundary : []).filter(
+    const bnd = filterObjectArray<LindbladBoundaryPoint>(d.lindblad_boundary).filter(
       (pt) => Number.isFinite(pt.lz_kpc_kms) && Number.isFinite(pt.energy_kms2),
     );
     if (bnd.length > 2) {
@@ -1731,9 +1747,9 @@ export class GalacticDynamicsModal {
     ctx.fillText('PROGRADE (Lz > 0)', pad.l + pw - 8, pad.t + 7);
 
     // 12 Gaia DR3 benchmarks
-    if (this.showBenchmarks && Array.isArray(d.gaia_benchmarks)) {
+    if (this.showBenchmarks) {
       const placedLabels: Array<{ x: number; y: number }> = [];
-      for (const b of d.gaia_benchmarks) {
+      for (const b of filterObjectArray<GaiaHaloBenchmark>(d.gaia_benchmarks)) {
         if (!Number.isFinite(b.lz_kpc_kms) || !Number.isFinite(b.energy_kms2)) continue;
         const px = mapX(b.lz_kpc_kms);
         const py = mapY(b.energy_kms2 * 1e-5);
@@ -1922,9 +1938,9 @@ export class GalacticDynamicsModal {
     ctx.fillText('HALO (PROGRADE)', pad.l + pw - 8, pad.t + 7);
 
     // 12 Gaia DR3 benchmarks
-    if (this.showBenchmarks && Array.isArray(d.gaia_benchmarks)) {
+    if (this.showBenchmarks) {
       const placed: Array<{ x: number; y: number }> = [];
-      for (const b of d.gaia_benchmarks) {
+      for (const b of filterObjectArray<GaiaHaloBenchmark>(d.gaia_benchmarks)) {
         if (!Number.isFinite(b.v_phi_kms) || !Number.isFinite(b.v_perp_kms)) continue;
         const px = mapX(b.v_phi_kms);
         const py = mapY(b.v_perp_kms);
@@ -2075,7 +2091,7 @@ export class GalacticDynamicsModal {
       });
     }
 
-    const rotCurve = Array.isArray(d.rotation_curve) ? d.rotation_curve : [];
+    const rotCurve = filterObjectArray<RotationCurveSample>(d.rotation_curve);
     const drawCurve = (
       selector: (s: RotationCurveSample) => number,
       color: string,
@@ -2110,11 +2126,11 @@ export class GalacticDynamicsModal {
     drawCurve((s) => s.v_total_kms, t.accent, 2.6, []);
 
     // Eilers+19 Milky Way rotation curve data points with error bars
-    if (this.showBenchmarks && Array.isArray(d.eilers19_obs)) {
+    if (this.showBenchmarks) {
       ctx.strokeStyle = t.rose;
       ctx.fillStyle = t.rose;
       ctx.lineWidth = 1.3;
-      for (const obs of d.eilers19_obs) {
+      for (const obs of filterObjectArray<EilersObsPoint>(d.eilers19_obs)) {
         if (
           !Number.isFinite(obs.r_kpc) ||
           !Number.isFinite(obs.v_circ_kms) ||
@@ -2200,13 +2216,16 @@ export class GalacticDynamicsModal {
     const pw = w - padL - padR;
     if (pw <= 0 || hTop <= 0 || hBot <= 0) return;
 
-    const orbitPts = Array.isArray(d.orbit_points) ? d.orbit_points : [];
+    const orbitPts = filterObjectArray<OrbitPoint>(d.orbit_points);
     const tMax = Math.max(0.5, finiteOr(d.t_gyr, 3.0));
     const mapT = (tg: number) => padL + (tg / tMax) * pw;
 
     // Upper panel: R(t)
-    const rMinVal = Math.max(0, finiteOr(d.diagnostics?.r_peri_kpc, 0) * 0.85);
-    const rMaxVal = Math.max(rMinVal + 2.0, finiteOr(d.diagnostics?.r_apo_kpc, 12) * 1.12);
+    const rMinVal = Math.max(0, Math.min(finiteOr(d.diagnostics?.r_peri_kpc, 0), Number.MAX_VALUE / 4) * 0.85);
+    const rMaxVal = Math.max(
+      rMinVal + 2.0,
+      Math.min(finiteOr(d.diagnostics?.r_apo_kpc, 12), Number.MAX_VALUE / 4) * 1.12,
+    );
     const mapR = (r: number) => padT + ((rMaxVal - r) / (rMaxVal - rMinVal)) * hTop;
 
     ctx.strokeStyle = t.grid;
@@ -2265,8 +2284,11 @@ export class GalacticDynamicsModal {
 
     // Lower panel: Z(t)
     const top2 = padT + hTop + gap;
-    const zLim = Math.max(0.5, finiteOr(d.diagnostics?.z_max_kpc, 5) * 1.25);
-    const mapZ = (z: number) => top2 + ((zLim - z) / (2 * zLim)) * hBot;
+    const zLim = Math.max(
+      0.5,
+      Math.min(finiteOr(d.diagnostics?.z_max_kpc, 5), Number.MAX_VALUE / 4) * 1.25,
+    );
+    const mapZ = (z: number) => top2 + (0.5 - (z / zLim) * 0.5) * hBot;
 
     ctx.strokeStyle = t.grid;
     ctx.lineWidth = 1;
@@ -2411,7 +2433,7 @@ export class GalacticDynamicsModal {
     ctx.fillText('Symplectic Bound (1e-6)', pad.l + pw - 6, yTol - 3);
 
     // Energy drift curve
-    const orbitPts = Array.isArray(d.orbit_points) ? d.orbit_points : [];
+    const orbitPts = filterObjectArray<OrbitPoint>(d.orbit_points);
     ctx.strokeStyle = t.emerald;
     ctx.lineWidth = 1.6;
     ctx.beginPath();

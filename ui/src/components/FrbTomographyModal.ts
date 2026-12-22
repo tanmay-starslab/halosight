@@ -15,6 +15,14 @@ export type FrbTabId = 'macquart' | 'halo' | 'partition' | 'catalog';
 
 const FRB_TAB_IDS = new Set<FrbTabId>(['macquart', 'halo', 'partition', 'catalog']);
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function filterObjectArray<T>(val: unknown): T[] {
+  return Array.isArray(val) ? val.filter((item): item is T => isPlainObject(item)) : [];
+}
+
 function finiteOr(v: unknown, fallback: number): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
@@ -1521,14 +1529,14 @@ export class FrbTomographyModal {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const raw = (await resp.json()) as Partial<MacquartAnalysisResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
-      if (!raw || typeof raw !== 'object') throw new Error('Invalid Macquart response payload');
+      if (!isPlainObject(raw)) throw new Error('Invalid Macquart response payload');
       const data = {
         ...raw,
-        curve: Array.isArray(raw.curve) ? raw.curve : [],
-        pdf_curve: Array.isArray(raw.pdf_curve) ? raw.pdf_curve : [],
-        catalog: Array.isArray(raw.catalog) ? raw.catalog : [],
-        pdf_params: raw.pdf_params && typeof raw.pdf_params === 'object' ? raw.pdf_params : { c0: 0, norm_a: 0, sigma_dm: 0 },
-        posterior: raw.posterior && typeof raw.posterior === 'object' ? raw.posterior : null,
+        curve: filterObjectArray<MacquartCurvePoint>(raw.curve),
+        pdf_curve: filterObjectArray<PdfSamplePoint>(raw.pdf_curve),
+        catalog: filterObjectArray<LocalizedFrbEntry>(raw.catalog),
+        pdf_params: isPlainObject(raw.pdf_params) ? raw.pdf_params : { c0: 0, norm_a: 0, sigma_dm: 0 },
+        posterior: isPlainObject(raw.posterior) ? raw.posterior : null,
       } as MacquartAnalysisResult;
       this.macquartData = data;
       this.setOverlayHidden('macquart-loading', true);
@@ -1580,19 +1588,22 @@ export class FrbTomographyModal {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const raw = (await resp.json()) as Partial<HaloProfileResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
-      if (!raw || typeof raw !== 'object' || !raw.snapshot_curve || typeof raw.snapshot_curve !== 'object') {
+      if (!isPlainObject(raw) || !isPlainObject(raw.snapshot_curve)) {
         throw new Error('Invalid halo profile response payload');
       }
       const data = {
         ...raw,
         snapshot_curve: {
           ...raw.snapshot_curve,
-          bins: Array.isArray(raw.snapshot_curve.bins) ? raw.snapshot_curve.bins : [],
+          bins: filterObjectArray<HaloImpactBin>(raw.snapshot_curve.bins),
         },
-        regime_curves: Array.isArray(raw.regime_curves) ? raw.regime_curves : [],
-        observed_foreground_points: Array.isArray(raw.observed_foreground_points)
-          ? raw.observed_foreground_points
-          : [],
+        regime_curves: filterObjectArray<HaloProfileCurve>(raw.regime_curves).map((c) => ({
+          ...c,
+          bins: filterObjectArray<HaloImpactBin>(c.bins),
+        })),
+        observed_foreground_points: filterObjectArray<ForegroundHaloExcessPoint>(
+          raw.observed_foreground_points,
+        ),
       } as HaloProfileResult;
       this.haloData = data;
       this.setOverlayHidden('halo-loading', true);
@@ -1636,7 +1647,7 @@ export class FrbTomographyModal {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json()) as Partial<FrbExportResponse> | null;
       if (this.destroyed || controller.signal.aborted) return;
-      if (!data || typeof data !== 'object') throw new Error('Invalid export response payload');
+      if (!isPlainObject(data)) throw new Error('Invalid export response payload');
       const countLabel = safeFixed(data.count, 0, '0');
       this.bibtexCache = typeof data.bibtex === 'string' ? data.bibtex : '';
       if (kind === 'csv') {
@@ -1669,7 +1680,7 @@ export class FrbTomographyModal {
   }
 
   private filteredCatalog(): LocalizedFrbEntry[] {
-    const all = this.macquartData?.catalog ?? [];
+    const all = filterObjectArray<LocalizedFrbEntry>(this.macquartData?.catalog);
     return all.filter((e) => {
       if (this.surveyFilter !== 'ALL' && e.survey !== this.surveyFilter) return false;
       if (this.fgOnly && (e.log_mhalo_fg === null || e.impact_kpc === null)) return false;
@@ -1731,8 +1742,8 @@ export class FrbTomographyModal {
   private renderHaloKpisAndTable(): void {
     const d = this.haloData;
     if (!d) return;
-    const regimeCurves = Array.isArray(d.regime_curves) ? d.regime_curves : [];
-    const obsPoints = Array.isArray(d.observed_foreground_points) ? d.observed_foreground_points : [];
+    const regimeCurves = filterObjectArray<HaloProfileCurve>(d.regime_curves);
+    const obsPoints = filterObjectArray<ForegroundHaloExcessPoint>(d.observed_foreground_points);
     const kpiHost = this.el.querySelector('[data-slot="halo-kpis"]');
     const noFb = regimeCurves.find((c) => c.id === 'no_feedback_nfw');
     const simba = regimeCurves.find((c) => c.id === 'simba_jet');
@@ -1776,7 +1787,9 @@ export class FrbTomographyModal {
     const tbody = this.el.querySelector('[data-slot="halo-table-body"]');
     if (tbody) {
       const light = isLightTheme();
-      const rows = [d.snapshot_curve, ...regimeCurves];
+      const rows = [d.snapshot_curve, ...regimeCurves].filter((c): c is HaloProfileCurve =>
+        isPlainObject(c),
+      );
       tbody.innerHTML = rows
         .map(
           (c) => `
@@ -2005,7 +2018,7 @@ export class FrbTomographyModal {
     const d = this.macquartData;
     if (!d || !Array.isArray(d.curve) || d.curve.length === 0) return;
 
-    const validCurve = d.curve.filter(
+    const validCurve = filterObjectArray<MacquartCurvePoint>(d.curve).filter(
       (pt) =>
         Number.isFinite(pt.z) &&
         Number.isFinite(pt.dm_p975_ext) &&
@@ -2171,7 +2184,9 @@ export class FrbTomographyModal {
     const d = this.macquartData;
     if (!d || !Array.isArray(d.pdf_curve) || d.pdf_curve.length === 0) return;
 
-    const validPdf = d.pdf_curve.filter((pt) => Number.isFinite(pt.delta) && Number.isFinite(pt.pdf) && pt.pdf >= 0);
+    const validPdf = filterObjectArray<PdfSamplePoint>(d.pdf_curve).filter(
+      (pt) => Number.isFinite(pt.delta) && Number.isFinite(pt.pdf) && pt.pdf >= 0,
+    );
     if (validPdf.length === 0) return;
 
     const pad = { l: 42, r: 14, t: 14, b: 34 };
@@ -2182,7 +2197,8 @@ export class FrbTomographyModal {
     for (const pt of validPdf) {
       if (pt.pdf > maxVal) maxVal = pt.pdf;
     }
-    const pMax = maxVal * 1.15;
+    const safeMaxVal = Math.min(maxVal, Number.MAX_VALUE / 2);
+    const pMax = safeMaxVal * 1.15;
     const xOf = (dl: number) => pad.l + (Math.max(0, Math.min(dMax, finiteOr(dl, 0))) / dMax) * pw;
     const yOf = (pv: number) => pad.t + (1 - Math.max(0, Math.min(pMax, finiteOr(pv, 0))) / pMax) * ph;
 
@@ -2275,12 +2291,13 @@ export class FrbTomographyModal {
     const xMin = Math.log10(0.05);
     const xMax = Math.log10(3.0);
     // Auto-scale Y log range from curves
-    const regimeCurves = Array.isArray(d.regime_curves) ? d.regime_curves : [];
+    const regimeCurves = filterObjectArray<HaloProfileCurve>(d.regime_curves);
     let yLogMin = 0.0;
     let yLogMax = 3.0;
     let maxDm = 120;
     for (const c of [d.snapshot_curve, ...regimeCurves]) {
-      const bins = Array.isArray(c?.bins) ? c.bins : [];
+      if (!isPlainObject(c)) continue;
+      const bins = filterObjectArray<HaloImpactBin>(c.bins);
       for (const b of bins) {
         if (Number.isFinite(b.dm_pc_cm3) && b.dm_pc_cm3 > maxDm) maxDm = b.dm_pc_cm3;
       }
@@ -2336,7 +2353,7 @@ export class FrbTomographyModal {
     ctx.restore();
 
     // Active snapshot 16-84% azimuthal ribbon
-    const snapBins = (Array.isArray(d.snapshot_curve?.bins) ? d.snapshot_curve.bins : []).filter(
+    const snapBins = filterObjectArray<HaloImpactBin>(d.snapshot_curve?.bins).filter(
       (b) =>
         Number.isFinite(b.rho_over_r200) &&
         Number.isFinite(b.dm_pc_cm3) &&
@@ -2361,7 +2378,7 @@ export class FrbTomographyModal {
 
     // Draw 5 analytical feedback regime curves
     for (const c of regimeCurves) {
-      const validBins = (Array.isArray(c?.bins) ? c.bins : []).filter(
+      const validBins = filterObjectArray<HaloImpactBin>(c.bins).filter(
         (b) => Number.isFinite(b.rho_over_r200) && Number.isFinite(b.dm_pc_cm3),
       );
       if (validBins.length === 0) continue;
@@ -2392,7 +2409,7 @@ export class FrbTomographyModal {
     }
 
     // Observed foreground-halo DM excess points with error bars
-    const obsPoints = Array.isArray(d.observed_foreground_points) ? d.observed_foreground_points : [];
+    const obsPoints = filterObjectArray<ForegroundHaloExcessPoint>(d.observed_foreground_points);
     for (const pt of obsPoints) {
       if (
         !Number.isFinite(pt.rho_over_r200) ||
@@ -2527,9 +2544,12 @@ export class FrbTomographyModal {
       ctx.beginPath();
       for (let j = 0; j < p.n_cgm - 1; j++) {
         for (let i = 0; i < p.n_igm - 1; i++) {
-          const v00 = p.grid[j * p.n_igm + i] >= thresh;
-          const v10 = p.grid[j * p.n_igm + (i + 1)] >= thresh;
-          const v01 = p.grid[(j + 1) * p.n_igm + i] >= thresh;
+          const g00 = p.grid[j * p.n_igm + i];
+          const g10 = p.grid[j * p.n_igm + (i + 1)];
+          const g01 = p.grid[(j + 1) * p.n_igm + i];
+          const v00 = typeof g00 === 'number' && Number.isFinite(g00) && g00 >= thresh;
+          const v10 = typeof g10 === 'number' && Number.isFinite(g10) && g10 >= thresh;
+          const v01 = typeof g01 === 'number' && Number.isFinite(g01) && g01 >= thresh;
           const cx = pad.l + (i + 1) * cellW;
           const cy = pad.t + (p.n_cgm - 1 - j) * cellH;
           if (v00 !== v10) {
@@ -2900,9 +2920,9 @@ export class FrbTomographyModal {
     ];
     for (const r of refs) {
       let tau1 = r.fallbackTau;
-      const snapBins = Array.isArray(snap?.bins)
-        ? snap.bins.filter((b) => Number.isFinite(b.rho_over_r200) && Number.isFinite(b.tau_sc_ms))
-        : [];
+      const snapBins = filterObjectArray<HaloImpactBin>(snap?.bins).filter(
+        (b) => Number.isFinite(b.rho_over_r200) && Number.isFinite(b.tau_sc_ms),
+      );
       if (snapBins.length > 0) {
         const nearest = snapBins.reduce((best, b) =>
           Math.abs(b.rho_over_r200 - r.target) < Math.abs(best.rho_over_r200 - r.target) ? b : best,
