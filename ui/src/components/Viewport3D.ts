@@ -1603,7 +1603,7 @@ export class Viewport3D {
       {
         preset: 'iso',
         label: 'Iso',
-        tip: 'Three-quarter view, 35° up and 45° around',
+        tip: 'Three-quarter view',
         tipShortcut: '3',
       },
       {
