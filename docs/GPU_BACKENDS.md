@@ -50,6 +50,10 @@ Help, Copy Diagnostics prints one line once a 3D view has loaded:
 WebGPU: api yes; adapter apple metal-3; fallback adapter no; overlay off; governor webgpu-high/webgpu
 ```
 
+That example is what a Mac with a hardware GPU should print; it is not measured. The line we measured, in headless
+Chrome with a software adapter, is
+`WebGPU: api yes; adapter google swiftshader; fallback adapter yes; overlay off; governor low-power/webgl2`.
+
 - `api`: whether the 3D frame has `navigator.gpu`. `api no (not a secure context)` means the page is not a secure
   context, which WebGPU needs [3].
 - `adapter`: vendor and architecture as the browser names them, or `none`.
@@ -81,7 +85,8 @@ machine. No hardware GPU and no Mac has been measured yet.
 | Firefox, Windows | yes, since 141 [1] | can turn on | inferred |
 | Firefox, macOS on Apple silicon | since 145 on macOS 26, since 147 on all versions [1] | can turn on | inferred |
 | Firefox, Intel Mac and Linux | Nightly only [1] | off in release builds | inferred |
-| Headless Chrome 156, Linux, no GPU | yes, software adapter `google swiftshader` | refused when the view loads, button disabled | measured |
+| Headless Chrome 156, Linux, no GPU | yes, but no adapter | off, button disabled: "WebGPU is not available here" | measured |
+| The same, started with `--enable-unsafe-webgpu` | yes, software adapter `google swiftshader` | refused when the view loads, button disabled: "WebGPU needs a hardware GPU" | measured |
 
 Sources, read 2026-12-21:
 
