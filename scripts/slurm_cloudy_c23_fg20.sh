@@ -12,6 +12,10 @@
 #   python3 scripts/cloudy_c23_fg20_grid.py pack \
 #       --h5 "$OUT_DIR/grid_c23_fg20.hdf5" --dest crates/cgs-core/data
 #
+# ELEMENTS=30 keeps every element CLOUDY solves (H to Zn) instead of the ten of the shipped
+# tables; pass --elements 30 to gather as well, then pack-stages for the all-stage table.
+# Resubmit only the unfinished tasks with sbatch --array=<indices>; a task resumes its shard.
+#
 #SBATCH --job-name=c23-fg20-grid
 #SBATCH --array=0-255
 #SBATCH --cpus-per-task=1
@@ -24,6 +28,7 @@ set -euo pipefail
 
 SHIELDING="${SHIELDING:-temet-fg09}"
 NSHARDS="${NSHARDS:-256}"
+ELEMENTS="${ELEMENTS:-10}"
 OUT_DIR="${OUT_DIR:-${SCRATCH:-/tmp}/c23_fg20_shards_${SHIELDING}}"
 REPO_ROOT="${REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 
@@ -39,4 +44,5 @@ python3 "$REPO_ROOT/scripts/cloudy_c23_fg20_grid.py" run \
   --shard "${SLURM_ARRAY_TASK_ID:?SLURM_ARRAY_TASK_ID must be set}" \
   --nshards "$NSHARDS" \
   --out "$OUT_DIR" \
-  --shielding "$SHIELDING"
+  --shielding "$SHIELDING" \
+  --elements "$ELEMENTS"
