@@ -473,7 +473,7 @@ describe('SedFitterModal hardening', () => {
         assert.equal(zInput.value, '18.00');
         zInput.value = '-5';
         zInput.dispatchEvent(new Event('change'));
-        assert.equal(zInput.value, '0.00'); // 0.001 rounded to 2 decimals
+        assert.equal(zInput.value, '0.001'); // preserves min="0.001" validity
 
         walkersInput.value = '5';
         walkersInput.dispatchEvent(new Event('change'));
@@ -555,7 +555,7 @@ describe('SedFitterModal hardening', () => {
         igm_transmission: 1.0,
       }));
 
-      let mode: 'large' | 'empty' | 'null' | 'err500' = 'large';
+      let mode: 'large' | 'empty' | 'nullItems' | 'extremeSamples' | 'null' | 'arrayBody' | 'err500' = 'large';
       globalThis.fetch = (async (url: string) => {
         if (String(url).includes('/api/sed-fitter/presets')) {
           return makeJsonResponse({ presets: [null, { bad: true }, xssPreset] });
@@ -589,8 +589,31 @@ describe('SedFitterModal hardening', () => {
             latex_export: '',
           });
         }
+        if (mode === 'nullItems') {
+          return makeJsonResponse(
+            makeSedResult({
+              posteriors: [null, 'bad'],
+              band_residuals: [null, 42],
+              sed_curve: [null],
+              samples: [null],
+            }),
+          );
+        }
+        if (mode === 'extremeSamples') {
+          return makeJsonResponse(
+            makeSedResult({
+              samples: [
+                { log_mstar: -1e308, log_sfr: -1e308, a_v: 0, age_gyr: 1, log_z_zsun: 0, tau_gyr: 1, f_agn: 0 },
+                { log_mstar: 1e308, log_sfr: 1e308, a_v: 1, age_gyr: 2, log_z_zsun: 0, tau_gyr: 1, f_agn: 0 },
+              ],
+            }),
+          );
+        }
         if (mode === 'null') {
           return makeJsonResponse(null, true, 200);
+        }
+        if (mode === 'arrayBody') {
+          return makeJsonResponse([], true, 200);
         }
         return makeJsonResponse(
           { error: `Boom ${OPEN_SCRIPT}x${CLOSE_SCRIPT}\n${'A'.repeat(400)}` },
@@ -624,8 +647,23 @@ describe('SedFitterModal hardening', () => {
         modal.el.querySelector<HTMLButtonElement>('[data-action="run"]')!.click();
         await flushMicrotasks(6);
 
-        // JSON null body on 200 OK renders clean error.
+        // [null]/non-object array entries in posteriors, band_residuals, sed_curve, samples must not throw.
+        mode = 'nullItems';
+        modal.el.querySelector<HTMLButtonElement>('[data-action="run"]')!.click();
+        await flushMicrotasks(6);
+
+        // Extreme floats (+/-1e308) in corner plot samples must not throw or write counts[NaN].
+        mode = 'extremeSamples';
+        modal.el.querySelector<HTMLButtonElement>('[data-action="run"]')!.click();
+        await flushMicrotasks(6);
+
+        // JSON null body or [] array body on 200 OK renders clean error.
         mode = 'null';
+        modal.el.querySelector<HTMLButtonElement>('[data-action="run"]')!.click();
+        await flushMicrotasks(6);
+        assert.match(modal.el.querySelector('[data-el="status"]')!.textContent ?? '', /Malformed SED fitter response/);
+
+        mode = 'arrayBody';
         modal.el.querySelector<HTMLButtonElement>('[data-action="run"]')!.click();
         await flushMicrotasks(6);
         assert.match(modal.el.querySelector('[data-el="status"]')!.textContent ?? '', /Malformed SED fitter response/);
@@ -673,6 +711,7 @@ describe('TimeSeriesStudioModal hardening', () => {
         document.body.appendChild(opener);
         opener.focus();
 
+        const baselineSubs = (store as unknown as { listeners: Set<unknown> }).listeners.size;
         const modal = new TimeSeriesStudioModal();
         document.body.appendChild(modal.el);
         try {
@@ -727,12 +766,13 @@ describe('TimeSeriesStudioModal hardening', () => {
           assert.equal(modal.isOpen(), false);
           assert.equal(document.activeElement, opener);
 
-          // Re-open and verify clean destroy idempotency.
+          // Re-open and verify clean destroy idempotency and store listener cleanup.
           modal.open();
           await flushMicrotasks(4);
           modal.destroy();
           modal.destroy();
           assert.equal(modal.el.isConnected, false);
+          assert.equal((store as unknown as { listeners: Set<unknown> }).listeners.size, baselineSubs);
           modal.open();
           assert.equal(modal.isOpen(), false);
         } finally {
@@ -838,6 +878,39 @@ describe('TimeSeriesStudioModal hardening', () => {
         fpsSel.value = 'bad';
         fpsSel.dispatchEvent(new Event('change'));
         assert.equal(fpsSel.value, '12');
+
+        // [null]/non-object array entries in epochs and metric_track.epochs must not throw.
+        openPayload = makeTsManifest(1, {
+          sequence: {
+            sequence_id: 'null-items-seq',
+            title: 'Null Elements Sequence',
+            source_kind: 'demo',
+            grid_size: 4,
+            half_extent_kpc: 100,
+            scale_bar_kpc: 50,
+            recenter_mpb: true,
+            epochs: [null, 'bad', makeTsEpoch(0)],
+            metric_track: { epochs: [null, 123, makeTsMetrics(0)] },
+          },
+        });
+        framePayload = makeTsFrame(0);
+        presetSel.value = 'evolving_cgm_outflow';
+        presetSel.dispatchEvent(new Event('change'));
+        await flushMicrotasks(8);
+
+        // JSON array body ([]) for manifest or frame is rejected cleanly as malformed.
+        openPayload = [];
+        presetSel.value = 'cluster_merger_shock';
+        presetSel.dispatchEvent(new Event('change'));
+        await flushMicrotasks(8);
+        assert.match(modal.el.querySelector('[data-slot="status-pill"]')!.textContent ?? '', /Malformed time-series manifest/);
+
+        openPayload = makeTsManifest(1);
+        framePayload = [];
+        presetSel.value = 'evolving_cgm_outflow';
+        presetSel.dispatchEvent(new Event('change'));
+        await flushMicrotasks(8);
+        assert.match(modal.el.querySelector('[data-slot="status-pill"]')!.textContent ?? '', /Malformed epoch frame response/);
 
         // Malformed manifest (null) renders safe error copy without throwing.
         openPayload = null;

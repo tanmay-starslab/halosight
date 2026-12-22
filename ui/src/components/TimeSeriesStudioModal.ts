@@ -793,6 +793,10 @@ function fmtFiniteFixed(val: unknown, digits: number, fallback = 'N/A'): string 
   return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : fallback;
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
 export class TimeSeriesStudioModal {
   readonly el: HTMLElement;
   private openState = false;
@@ -867,25 +871,25 @@ export class TimeSeriesStudioModal {
   private mainCanvasCssH = 0;
 
   // DOM refs
-  private presetSelect!: HTMLSelectElement;
-  private localDrawer!: HTMLElement;
-  private localInput!: HTMLInputElement;
-  private statusPill!: HTMLElement;
-  private lockedBadge!: HTMLElement;
-  private exportStatusEl!: HTMLElement;
-  private mainCanvas!: HTMLCanvasElement;
-  private viewportSkeleton!: HTMLElement;
-  private readoutStrip!: HTMLElement;
-  private sparkCanvases: HTMLCanvasElement[] = [];
-  private sparkValSlots: HTMLElement[] = [];
-  private playBtn!: HTMLButtonElement;
-  private modeBtn!: HTMLButtonElement;
-  private smoothBtn!: HTMLButtonElement;
-  private orbitBtn!: HTMLButtonElement;
-  private fpsSelect!: HTMLSelectElement;
-  private timeReadout!: HTMLElement;
-  private scrubber!: HTMLInputElement;
-  private ticksWrap!: HTMLElement;
+  private presetSelect: HTMLSelectElement | null = null;
+  private localDrawer: HTMLElement | null = null;
+  private localInput: HTMLInputElement | null = null;
+  private statusPill: HTMLElement | null = null;
+  private lockedBadge: HTMLElement | null = null;
+  private exportStatusEl: HTMLElement | null = null;
+  private mainCanvas: HTMLCanvasElement | null = null;
+  private viewportSkeleton: HTMLElement | null = null;
+  private readoutStrip: HTMLElement | null = null;
+  private sparkCanvases: Array<HTMLCanvasElement | null> = [];
+  private sparkValSlots: Array<HTMLElement | null> = [];
+  private playBtn: HTMLButtonElement | null = null;
+  private modeBtn: HTMLButtonElement | null = null;
+  private smoothBtn: HTMLButtonElement | null = null;
+  private orbitBtn: HTMLButtonElement | null = null;
+  private fpsSelect: HTMLSelectElement | null = null;
+  private timeReadout: HTMLElement | null = null;
+  private scrubber: HTMLInputElement | null = null;
+  private ticksWrap: HTMLElement | null = null;
 
   constructor(private options: TimeSeriesStudioModalOptions = {}) {
     ensureStyles();
@@ -1061,8 +1065,10 @@ export class TimeSeriesStudioModal {
       this.mainCanvas.height = 0;
     }
     for (const sc of this.sparkCanvases) {
-      sc.width = 0;
-      sc.height = 0;
+      if (sc) {
+        sc.width = 0;
+        sc.height = 0;
+      }
     }
     this.sparkCanvases = [];
     this.sparkValSlots = [];
@@ -1242,29 +1248,29 @@ export class TimeSeriesStudioModal {
       </div>
     `;
 
-    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
-    this.localDrawer = this.el.querySelector('[data-slot="local-drawer"]')!;
-    this.localInput = this.el.querySelector('[data-slot="local-input"]')!;
-    this.statusPill = this.el.querySelector('[data-slot="status-pill"]')!;
-    this.lockedBadge = this.el.querySelector('[data-slot="locked-badge"]')!;
-    this.exportStatusEl = this.el.querySelector('[data-slot="export-status"]')!;
-    this.mainCanvas = this.el.querySelector('[data-slot="main-canvas"]')!;
-    this.viewportSkeleton = this.el.querySelector('[data-slot="viewport-skeleton"]')!;
-    this.readoutStrip = this.el.querySelector('[data-slot="readout-strip"]')!;
+    this.presetSelect = this.el.querySelector<HTMLSelectElement>('[data-slot="preset-select"]');
+    this.localDrawer = this.el.querySelector<HTMLElement>('[data-slot="local-drawer"]');
+    this.localInput = this.el.querySelector<HTMLInputElement>('[data-slot="local-input"]');
+    this.statusPill = this.el.querySelector<HTMLElement>('[data-slot="status-pill"]');
+    this.lockedBadge = this.el.querySelector<HTMLElement>('[data-slot="locked-badge"]');
+    this.exportStatusEl = this.el.querySelector<HTMLElement>('[data-slot="export-status"]');
+    this.mainCanvas = this.el.querySelector<HTMLCanvasElement>('[data-slot="main-canvas"]');
+    this.viewportSkeleton = this.el.querySelector<HTMLElement>('[data-slot="viewport-skeleton"]');
+    this.readoutStrip = this.el.querySelector<HTMLElement>('[data-slot="readout-strip"]');
     this.sparkCanvases = [0, 1, 2].map(
-      (i) => this.el.querySelector(`[data-spark-canvas="${i}"]`)!,
+      (i) => this.el.querySelector<HTMLCanvasElement>(`[data-spark-canvas="${i}"]`),
     );
     this.sparkValSlots = [0, 1, 2].map(
-      (i) => this.el.querySelector(`[data-spark-vals="${i}"]`)!,
+      (i) => this.el.querySelector<HTMLElement>(`[data-spark-vals="${i}"]`),
     );
-    this.playBtn = this.el.querySelector('[data-action="play-pause"]')!;
-    this.modeBtn = this.el.querySelector('[data-action="toggle-mode"]')!;
-    this.smoothBtn = this.el.querySelector('[data-action="toggle-smooth"]')!;
-    this.orbitBtn = this.el.querySelector('[data-action="toggle-orbit"]')!;
-    this.fpsSelect = this.el.querySelector('[data-slot="fps-select"]')!;
-    this.timeReadout = this.el.querySelector('[data-slot="time-readout"]')!;
-    this.scrubber = this.el.querySelector('[data-slot="scrubber"]')!;
-    this.ticksWrap = this.el.querySelector('[data-slot="epoch-ticks"]')!;
+    this.playBtn = this.el.querySelector<HTMLButtonElement>('[data-action="play-pause"]');
+    this.modeBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-mode"]');
+    this.smoothBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-smooth"]');
+    this.orbitBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-orbit"]');
+    this.fpsSelect = this.el.querySelector<HTMLSelectElement>('[data-slot="fps-select"]');
+    this.timeReadout = this.el.querySelector<HTMLElement>('[data-slot="time-readout"]');
+    this.scrubber = this.el.querySelector<HTMLInputElement>('[data-slot="scrubber"]');
+    this.ticksWrap = this.el.querySelector<HTMLElement>('[data-slot="epoch-ticks"]');
   }
 
   private bindEvents(): void {
@@ -1279,7 +1285,7 @@ export class TimeSeriesStudioModal {
     this.presetSelect?.addEventListener(
       'change',
       () => {
-        if (this.destroyed) return;
+        if (this.destroyed || !this.presetSelect) return;
         const rawVal = this.presetSelect.value;
         if (!VALID_TS_PRESETS.has(rawVal)) {
           this.presetSelect.value = this.preset;
@@ -1288,8 +1294,8 @@ export class TimeSeriesStudioModal {
         const val = rawVal as TimeSeriesPresetId;
         this.preset = val;
         const isLocal = val === 'local';
-        this.localDrawer.classList.toggle('open', isLocal);
-        this.localDrawer.setAttribute('aria-hidden', isLocal ? 'false' : 'true');
+        this.localDrawer?.classList.toggle('open', isLocal);
+        this.localDrawer?.setAttribute('aria-hidden', isLocal ? 'false' : 'true');
         if (!isLocal) {
           if (this.focusRafId !== null && typeof cancelAnimationFrame === 'function') {
             cancelAnimationFrame(this.focusRafId);
@@ -1324,7 +1330,7 @@ export class TimeSeriesStudioModal {
     this.el.querySelector('[data-action="load-local"]')?.addEventListener(
       'click',
       () => {
-        if (this.destroyed) return;
+        if (this.destroyed || !this.localInput) return;
         const raw = this.localInput.value.trim();
         if (!raw) {
           this.options.onNotify?.('Enter a snapshot directory or glob pattern');
@@ -1422,7 +1428,7 @@ export class TimeSeriesStudioModal {
     this.modeBtn?.addEventListener(
       'click',
       () => {
-        if (this.destroyed) return;
+        if (this.destroyed || !this.modeBtn) return;
         uisfx.play('click');
         this.playbackMode = this.playbackMode === 'loop' ? 'boomerang' : 'loop';
         this.modeBtn.textContent =
@@ -1434,12 +1440,12 @@ export class TimeSeriesStudioModal {
     this.smoothBtn?.addEventListener(
       'click',
       () => {
-        if (this.destroyed) return;
+        if (this.destroyed || !this.smoothBtn) return;
         uisfx.play('click');
         this.smoothSubframes = !this.smoothSubframes;
         this.smoothBtn.setAttribute('aria-pressed', String(this.smoothSubframes));
         this.smoothBtn.textContent = this.smoothSubframes ? '4x Subframes: On' : '4x Subframes: Off';
-        this.scrubber.step = this.smoothSubframes ? '0.05' : '1';
+        if (this.scrubber) this.scrubber.step = this.smoothSubframes ? '0.05' : '1';
       },
       { signal },
     );
@@ -1447,7 +1453,7 @@ export class TimeSeriesStudioModal {
     this.orbitBtn?.addEventListener(
       'click',
       () => {
-        if (this.destroyed) return;
+        if (this.destroyed || !this.orbitBtn) return;
         uisfx.play('click');
         this.showOrbitHud = !this.showOrbitHud;
         this.orbitBtn.setAttribute('aria-pressed', String(this.showOrbitHud));
@@ -1460,7 +1466,7 @@ export class TimeSeriesStudioModal {
     this.fpsSelect?.addEventListener(
       'change',
       () => {
-        if (this.destroyed) return;
+        if (this.destroyed || !this.fpsSelect) return;
         const parsed = Number(this.fpsSelect.value);
         if (Number.isFinite(parsed) && parsed > 0) {
           this.fps = Math.max(1, Math.min(60, Math.round(parsed)));
@@ -1478,7 +1484,7 @@ export class TimeSeriesStudioModal {
     this.scrubber?.addEventListener(
       'input',
       () => {
-        if (this.destroyed) return;
+        if (this.destroyed || !this.scrubber) return;
         this.stopPlayback();
         const val = Number(this.scrubber.value);
         if (Number.isFinite(val)) {
@@ -1713,11 +1719,13 @@ export class TimeSeriesStudioModal {
         | null;
       if (this.destroyed || seq !== this.openRequestSeq || controller.signal.aborted) return;
       const errField =
-        json && typeof json.error === 'string' && json.error.trim() ? json.error.trim() : null;
+        isPlainObject(json) && typeof json.error === 'string' && json.error.trim()
+          ? json.error.trim()
+          : null;
       if (!resp.ok || errField) {
         throw new Error(errField ?? `HTTP ${resp.status}`);
       }
-      if (!json || !json.sequence || !Array.isArray(json.sequence.epochs)) {
+      if (!isPlainObject(json) || !isPlainObject(json.sequence) || !Array.isArray(json.sequence.epochs)) {
         throw new Error('Malformed time-series manifest');
       }
       this.manifest = json;
@@ -1786,11 +1794,13 @@ export class TimeSeriesStudioModal {
         | null;
       if (this.destroyed || seq !== this.frameRequestSeq || controller.signal.aborted) return null;
       const errField =
-        json && typeof json.error === 'string' && json.error.trim() ? json.error.trim() : null;
+        isPlainObject(json) && typeof json.error === 'string' && json.error.trim()
+          ? json.error.trim()
+          : null;
       if (!resp.ok || errField) {
         throw new Error(errField ?? `HTTP ${resp.status}`);
       }
-      if (!json || typeof json !== 'object') {
+      if (!isPlainObject(json)) {
         throw new Error('Malformed epoch frame response');
       }
       this.activeFrame = json;
@@ -1856,7 +1866,7 @@ export class TimeSeriesStudioModal {
       this.timeReadout.textContent = `z = ${fmtFiniteFixed(frame.redshift, 2)}, t_lb = ${fmtFiniteFixed(frame.lookback_gyr, 2)} Gyr, t = ${fmtFiniteFixed(frame.t_float, 2)} / ${maxT.toFixed(2)}`;
     }
 
-    const m = frame.metrics;
+    const m = isPlainObject(frame.metrics) ? frame.metrics : null;
     if (!this.readoutStrip) return;
     if (!m) {
       this.readoutStrip.innerHTML =
@@ -1881,7 +1891,9 @@ export class TimeSeriesStudioModal {
   private renderEpochTicks(): void {
     if (!this.ticksWrap) return;
     const rawEpochs = this.manifest?.sequence?.epochs;
-    const epochs = Array.isArray(rawEpochs) ? rawEpochs : [];
+    const epochs = (Array.isArray(rawEpochs) ? rawEpochs : []).filter(
+      (ep): ep is EpochDescriptor => isPlainObject(ep),
+    );
     this.ticksWrap.innerHTML = epochs
       .map((ep) => {
         const idx = Number.isFinite(ep.epoch_idx) ? String(ep.epoch_idx) : '0';
@@ -2130,13 +2142,16 @@ export class TimeSeriesStudioModal {
   }
 
   private redrawMainViewport(): void {
-    if (!this.activeFrame) return;
+    if (!this.activeFrame || !this.mainCanvas) return;
     this.renderFrameToCanvas(this.mainCanvas, this.activeFrame);
   }
 
   private redrawSparklines(): void {
-    const epochs = this.manifest?.sequence?.metric_track?.epochs;
-    if (!Array.isArray(epochs) || epochs.length === 0) return;
+    const rawEpochs = this.manifest?.sequence?.metric_track?.epochs;
+    const epochs = (Array.isArray(rawEpochs) ? rawEpochs : []).filter(
+      (e): e is EpochMetrics => isPlainObject(e),
+    );
+    if (epochs.length === 0) return;
 
     const isLight = store.get().theme === 'light';
     const cvd = store.get().colorblindSafe;
@@ -2425,9 +2440,11 @@ export class TimeSeriesStudioModal {
           | null;
         throwIfModalExportAborted(this, controller.signal);
         const errField =
-          json && typeof json.error === 'string' && json.error.trim() ? json.error.trim() : null;
+          isPlainObject(json) && typeof json.error === 'string' && json.error.trim()
+            ? json.error.trim()
+            : null;
         if (errField) throw new Error(errField);
-        if (!json || typeof json !== 'object') {
+        if (!isPlainObject(json)) {
           throw new Error(`Malformed frame response at t=${timestamps[i]}`);
         }
         frames.push(json);

@@ -134,6 +134,15 @@ function formatPowerOfTen(exp: number): string {
   return `10${sup}`;
 }
 
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function formatRedshiftInput(z: number): string {
+  const clamped = Number.isFinite(z) ? Math.max(0.001, Math.min(18, z)) : 0.25;
+  return clamped < 0.01 ? clamped.toFixed(3) : clamped.toFixed(2);
+}
+
 function formatParamHtml(name: string): string {
   switch (name) {
     case 'log_mstar':
@@ -771,11 +780,11 @@ export class SedFitterModal {
         const raw = this.redshiftInput.value.trim();
         const val = raw === '' ? Number.NaN : Number(raw);
         if (!Number.isFinite(val)) {
-          this.redshiftInput.value = this.redshift.toFixed(2);
+          this.redshiftInput.value = formatRedshiftInput(this.redshift);
           return;
         }
         this.redshift = Math.max(0.001, Math.min(18, val));
-        this.redshiftInput.value = this.redshift.toFixed(2);
+        this.redshiftInput.value = formatRedshiftInput(this.redshift);
       },
       { signal },
     );
@@ -886,10 +895,10 @@ export class SedFitterModal {
     this.includeAgn = Boolean(spec.include_agn);
     this.photometry = Array.isArray(spec.photometry)
       ? spec.photometry
-          .filter((b): b is SedPhotometryBand => Boolean(b && typeof b.band === 'string'))
+          .filter((b): b is SedPhotometryBand => isPlainObject(b) && typeof b.band === 'string')
           .map((b) => ({ ...b }))
       : [];
-    if (this.redshiftInput) this.redshiftInput.value = this.redshift.toFixed(2);
+    if (this.redshiftInput) this.redshiftInput.value = formatRedshiftInput(this.redshift);
     if (this.dustSelect) this.dustSelect.value = this.dustLaw;
     if (this.agnCheckbox) this.agnCheckbox.checked = this.includeAgn;
   }
@@ -912,7 +921,7 @@ export class SedFitterModal {
         const rawPresets = Array.isArray(data?.presets) ? data.presets : [];
         const validPresets = rawPresets.filter(
           (p): p is SedPresetSpec =>
-            Boolean(p && typeof p === 'object' && typeof (p as SedPresetSpec).id === 'string' && typeof (p as SedPresetSpec).name === 'string'),
+            isPlainObject(p) && typeof p.id === 'string' && typeof p.name === 'string',
         );
         this.presets = validPresets;
         if (this.presets.length > 0) {
@@ -991,29 +1000,37 @@ export class SedFitterModal {
         const errBody = (await resp.json().catch(() => null)) as { error?: unknown } | null;
         if (this.destroyed || gen !== this.runGeneration || controller.signal.aborted) return;
         const serverMsg =
-          errBody && typeof errBody.error === 'string' && errBody.error.trim()
+          isPlainObject(errBody) && typeof errBody.error === 'string' && errBody.error.trim()
             ? errBody.error.trim()
             : `HTTP ${resp.status}`;
         throw new Error(serverMsg);
       }
       const rawRes = (await resp.json().catch(() => null)) as SedFitterResult | null;
       if (this.destroyed || gen !== this.runGeneration || controller.signal.aborted) return;
-      if (!rawRes || typeof rawRes !== 'object') {
+      if (!isPlainObject(rawRes)) {
         throw new Error('Malformed SED fitter response');
       }
-      const residuals = Array.isArray(rawRes.band_residuals) ? rawRes.band_residuals : [];
+      const residuals = Array.isArray(rawRes.band_residuals)
+        ? rawRes.band_residuals.filter((b): b is SedBandResidual => isPlainObject(b))
+        : [];
       const res: SedFitterResult = {
         ...rawRes,
-        posteriors: Array.isArray(rawRes.posteriors) ? rawRes.posteriors : [],
+        posteriors: Array.isArray(rawRes.posteriors)
+          ? rawRes.posteriors.filter((p): p is SedPosteriorSummary => isPlainObject(p))
+          : [],
         band_residuals: residuals,
-        sed_curve: Array.isArray(rawRes.sed_curve) ? rawRes.sed_curve : [],
-        samples: Array.isArray(rawRes.samples) ? rawRes.samples : [],
+        sed_curve: Array.isArray(rawRes.sed_curve)
+          ? rawRes.sed_curve.filter((pt): pt is SedCurvePoint => isPlainObject(pt))
+          : [],
+        samples: Array.isArray(rawRes.samples)
+          ? rawRes.samples.filter((s): s is SedPosteriorSample => isPlainObject(s))
+          : [],
       };
       const elapsed = Math.round(performance.now() - t0);
       this.result = res;
       if (Number.isFinite(res.redshift)) {
         this.redshift = Math.max(0.001, Math.min(18, res.redshift));
-        if (this.redshiftInput) this.redshiftInput.value = this.redshift.toFixed(2);
+        if (this.redshiftInput) this.redshiftInput.value = formatRedshiftInput(this.redshift);
       }
       this.photometry = residuals.map((b) => ({
         band: b.band,
@@ -1054,8 +1071,10 @@ export class SedFitterModal {
 
   private renderKpis(res: SedFitterResult): void {
     if (!this.kpiStripEl) return;
-    const posteriors = Array.isArray(res.posteriors) ? res.posteriors : [];
-    const pick = (name: string) => posteriors.find((p) => p && p.name === name);
+    const posteriors = (Array.isArray(res.posteriors) ? res.posteriors : []).filter(
+      (p): p is SedPosteriorSummary => isPlainObject(p),
+    );
+    const pick = (name: string) => posteriors.find((p) => p.name === name);
     const kpiItems: Array<{ label: string; val: string; sub: string }> = [];
     for (const name of ['log_mstar', 'log_sfr', 'a_v', 'age_gyr', 'log_z_zsun']) {
       const p = pick(name);
@@ -1091,7 +1110,9 @@ export class SedFitterModal {
 
   private renderPosteriorTable(res: SedFitterResult): void {
     if (!this.postTableBody) return;
-    const posteriors = Array.isArray(res.posteriors) ? res.posteriors : [];
+    const posteriors = (Array.isArray(res.posteriors) ? res.posteriors : []).filter(
+      (p): p is SedPosteriorSummary => isPlainObject(p),
+    );
     this.postTableBody.innerHTML = posteriors
       .map((p) => {
         const hi = Number.isFinite(p.p84) && Number.isFinite(p.p50) ? safeFixed(p.p84 - p.p50, 3) : '\u2014';
@@ -1111,7 +1132,9 @@ export class SedFitterModal {
 
   private renderPhotometryTable(res: SedFitterResult): void {
     if (!this.photTableBody) return;
-    const residuals = Array.isArray(res.band_residuals) ? res.band_residuals : [];
+    const residuals = (Array.isArray(res.band_residuals) ? res.band_residuals : []).filter(
+      (b): b is SedBandResidual => isPlainObject(b),
+    );
     this.photTableBody.innerHTML = residuals
       .map(
         (b, idx) => `
@@ -1473,15 +1496,17 @@ export class SedFitterModal {
         if (row === col) {
           // 1D marginal histogram
           const bx = bounds[col];
-          if (bx.valid && bx.hi > bx.lo) {
+          const span = bx.hi - bx.lo;
+          if (bx.valid && Number.isFinite(span) && span > 0) {
             const bins = 18;
-            const counts = new Array<number>(bins).fill(0);
-            const span = bx.hi - bx.lo;
+            const counts = Array.from({ length: bins }, (): number => 0);
             for (const s of samples) {
               if (!s) continue;
               const v = s[dims[col].key];
               if (!Number.isFinite(v)) continue;
-              const bi = Math.min(bins - 1, Math.max(0, Math.floor(((v - bx.lo) / span) * bins)));
+              const rawIdx = Math.floor(((v - bx.lo) / span) * bins);
+              if (!Number.isFinite(rawIdx)) continue;
+              const bi = Math.min(bins - 1, Math.max(0, rawIdx));
               counts[bi] += 1;
             }
             let maxC = 1;
@@ -1499,9 +1524,16 @@ export class SedFitterModal {
           // 2D posterior scatter
           const bx = bounds[col];
           const by = bounds[row];
-          if (bx.valid && by.valid && bx.hi > bx.lo && by.hi > by.lo) {
-            const xSpan = bx.hi - bx.lo;
-            const ySpan = by.hi - by.lo;
+          const xSpan = bx.hi - bx.lo;
+          const ySpan = by.hi - by.lo;
+          if (
+            bx.valid &&
+            by.valid &&
+            Number.isFinite(xSpan) &&
+            xSpan > 0 &&
+            Number.isFinite(ySpan) &&
+            ySpan > 0
+          ) {
             ctx.fillStyle = theme.isLight ? 'rgba(3, 105, 161, 0.42)' : 'rgba(56, 189, 248, 0.45)';
             for (const s of samples) {
               if (!s) continue;
