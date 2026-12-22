@@ -6,6 +6,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
@@ -164,6 +165,52 @@ export interface CosmoEvolutionModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
+const VALID_COSMO_EVO_TABS = new Set<CosmoEvoTabId>(['assembly', 'sfh', 'accretion', 'scanner']);
+
+const COSMO_EVO_BOUNDS = {
+  mvir: [10.0, 14.5],
+  mshock: [11.3, 12.3],
+  eta: [0.4, 8.0],
+  agn: [0.0, 3.0],
+  eject: [0.0, 2.5],
+  burst: [0.0, 1.0],
+} as const;
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function toFinite(val: unknown, fallback = NaN): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function toFiniteOrNull(val: unknown): number | null {
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+}
+
+function clampFinite(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function isCosmoEvoTabId(val: unknown): val is CosmoEvoTabId {
+  return typeof val === 'string' && VALID_COSMO_EVO_TABS.has(val as CosmoEvoTabId);
+}
+
+function isCosmoEvoPresetId(val: unknown): val is CosmoEvoPresetId {
+  return typeof val === 'string' && Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, val);
+}
+
+function fmtFixed(val: unknown, digits = 2, fallback = 'N/A'): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return val.toFixed(digits);
+}
+
+function fmtPct(val: unknown, digits = 0, fallback = 'N/A'): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return `${(val * 100).toFixed(digits)}%`;
+}
+
 function formatMassCompact(mMsun: number): string {
   if (!Number.isFinite(mMsun) || mMsun <= 0) return '0';
   const exp = Math.floor(Math.log10(mMsun));
@@ -172,12 +219,179 @@ function formatMassCompact(mMsun: number): string {
 }
 
 function formatSfr(sfr: number): string {
-  if (!Number.isFinite(sfr)) return '0.00';
+  if (!Number.isFinite(sfr) || sfr <= 0) return '0.00';
   if (sfr >= 100) return sfr.toFixed(0);
   if (sfr >= 10) return sfr.toFixed(1);
   if (sfr >= 0.1) return sfr.toFixed(2);
   if (sfr >= 0.005) return sfr.toFixed(3);
   return sfr.toExponential(1);
+}
+
+function normalizeCosmoEvoResult(raw: unknown, fallbackPreset: CosmoEvoPresetId): CosmoEvoResult | null {
+  if (!isRecord(raw) || !Array.isArray(raw.steps)) return null;
+  const steps: CosmoEvoStep[] = [];
+  for (const item of raw.steps) {
+    if (!isRecord(item)) continue;
+    const z = toFinite(item.z);
+    const t_univ_gyr = toFinite(item.t_univ_gyr);
+    if (!Number.isFinite(z) || !Number.isFinite(t_univ_gyr)) continue;
+    steps.push({
+      step_idx: toFinite(item.step_idx, steps.length),
+      z,
+      t_univ_gyr,
+      lookback_gyr: toFinite(item.lookback_gyr),
+      t_hubble_gyr: toFinite(item.t_hubble_gyr),
+      m_vir_msun: toFinite(item.m_vir_msun),
+      log10_m_vir: toFinite(item.log10_m_vir),
+      r_vir_kpc: toFinite(item.r_vir_kpc),
+      v_vir_kms: toFinite(item.v_vir_kms),
+      t_vir_k: toFinite(item.t_vir_k),
+      log10_t_vir_k: toFinite(item.log10_t_vir_k),
+      mdot_vir_msun_yr: toFinite(item.mdot_vir_msun_yr),
+      gamma_acc: toFinite(item.gamma_acc),
+      f_cold: toFinite(item.f_cold),
+      mdot_cold_msun_yr: toFinite(item.mdot_cold_msun_yr),
+      mdot_hot_msun_yr: toFinite(item.mdot_hot_msun_yr),
+      m_ism_msun: toFinite(item.m_ism_msun),
+      m_cgm_cool_msun: toFinite(item.m_cgm_cool_msun),
+      m_cgm_hot_msun: toFinite(item.m_cgm_hot_msun),
+      m_star_msun: toFinite(item.m_star_msun),
+      m_bh_msun: toFinite(item.m_bh_msun),
+      m_eject_msun: toFinite(item.m_eject_msun),
+      log10_m_ism: toFinite(item.log10_m_ism),
+      log10_m_cgm_cool: toFinite(item.log10_m_cgm_cool),
+      log10_m_cgm_hot: toFinite(item.log10_m_cgm_hot),
+      log10_m_star: toFinite(item.log10_m_star),
+      log10_m_bh: toFinite(item.log10_m_bh),
+      log10_m_eject: toFinite(item.log10_m_eject),
+      f_ism: toFinite(item.f_ism),
+      f_cgm_cool: toFinite(item.f_cgm_cool),
+      f_cgm_hot: toFinite(item.f_cgm_hot),
+      f_star: toFinite(item.f_star),
+      f_eject: toFinite(item.f_eject),
+      f_baryon_halo_over_fb: toFinite(item.f_baryon_halo_over_fb),
+      baryon_closure_ratio: toFinite(item.baryon_closure_ratio),
+      sfr_msun_yr: toFinite(item.sfr_msun_yr),
+      ssfr_gyr_inv: toFinite(item.ssfr_gyr_inv),
+      sfms_speagle14_sfr: toFinite(item.sfms_speagle14_sfr),
+      sfms_popesso23_sfr: toFinite(item.sfms_popesso23_sfr),
+      delta_log_ssfr_s14: toFinite(item.delta_log_ssfr_s14),
+      is_quenched: Boolean(item.is_quenched),
+      shmr_fstar: toFinite(item.shmr_fstar),
+      shmr_behroozi19: toFinite(item.shmr_behroozi19),
+      shmr_moster18: toFinite(item.shmr_moster18),
+      eta_m_eff: toFinite(item.eta_m_eff),
+      agn_suppression: toFinite(item.agn_suppression),
+      f_z_retained: toFinite(item.f_z_retained),
+      f_z_stars: toFinite(item.f_z_stars),
+      f_z_ism: toFinite(item.f_z_ism),
+      f_z_cgm: toFinite(item.f_z_cgm),
+      f_z_lost: toFinite(item.f_z_lost),
+      z_cgm_solar: toFinite(item.z_cgm_solar),
+    });
+  }
+  const shmr_curve: ShmrBenchmarkCurvePoint[] = [];
+  if (Array.isArray(raw.shmr_curve)) {
+    for (const item of raw.shmr_curve) {
+      if (!isRecord(item)) continue;
+      const lm = toFinite(item.log10_m_vir);
+      if (!Number.isFinite(lm)) continue;
+      shmr_curve.push({
+        log10_m_vir: lm,
+        behroozi19_z0: toFinite(item.behroozi19_z0),
+        behroozi19_z2: toFinite(item.behroozi19_z2),
+        moster18_z0: toFinite(item.moster18_z0),
+      });
+    }
+  }
+  const preset_comparison: PresetComparisonRow[] = [];
+  if (Array.isArray(raw.preset_comparison)) {
+    for (const item of raw.preset_comparison) {
+      if (!isRecord(item)) continue;
+      preset_comparison.push({
+        preset_id: typeof item.preset_id === 'string' ? item.preset_id : '',
+        name: typeof item.name === 'string' ? item.name : 'Unknown',
+        suite: typeof item.suite === 'string' ? item.suite : '',
+        log10_m_vir_z0: toFinite(item.log10_m_vir_z0),
+        log10_m_star_z0: toFinite(item.log10_m_star_z0),
+        sfr_z0: toFinite(item.sfr_z0),
+        ssfr_z0_gyr_inv: toFinite(item.ssfr_z0_gyr_inv),
+        z_quench: toFiniteOrNull(item.z_quench),
+        f_cold_z0: toFinite(item.f_cold_z0),
+        f_baryon_halo_over_fb: toFinite(item.f_baryon_halo_over_fb),
+        f_cgm_hot_z0: toFinite(item.f_cgm_hot_z0),
+        f_z_retained_z0: toFinite(item.f_z_retained_z0),
+        shmr_z0: toFinite(item.shmr_z0),
+        log10_m_bh_z0: toFinite(item.log10_m_bh_z0),
+      });
+    }
+  }
+  const rp = isRecord(raw.peeples14_budget) ? raw.peeples14_budget : {};
+  const peeples14_budget: Peeples14ReferenceBudget = {
+    label: typeof rp.label === 'string' ? rp.label : 'Peeples+14',
+    f_z_stars: Math.max(0, toFinite(rp.f_z_stars, 0)),
+    f_z_ism_dust: Math.max(0, toFinite(rp.f_z_ism_dust, 0)),
+    f_z_cgm: Math.max(0, toFinite(rp.f_z_cgm, 0)),
+    f_z_lost: Math.max(0, toFinite(rp.f_z_lost, 0)),
+    f_z_retained_total: toFinite(rp.f_z_retained_total, NaN),
+    reference: typeof rp.reference === 'string' ? rp.reference : '',
+  };
+  return {
+    preset_id: typeof raw.preset_id === 'string' ? raw.preset_id : fallbackPreset,
+    preset_name: typeof raw.preset_name === 'string' ? raw.preset_name : '',
+    suite: typeof raw.suite === 'string' ? raw.suite : '',
+    target_log10_m_vir_z0: toFinite(raw.target_log10_m_vir_z0),
+    actual_log10_m_vir_z0: toFinite(raw.actual_log10_m_vir_z0),
+    eta_m_norm: toFinite(raw.eta_m_norm),
+    agn_feedback_strength: toFinite(raw.agn_feedback_strength),
+    agn_eject_strength: toFinite(raw.agn_eject_strength),
+    log10_m_shock: toFinite(raw.log10_m_shock),
+    burstiness: toFinite(raw.burstiness),
+    cosmic_f_baryon: toFinite(raw.cosmic_f_baryon),
+    recycling_fraction_r: toFinite(raw.recycling_fraction_r),
+    z_shock_crossing: toFiniteOrNull(raw.z_shock_crossing),
+    z_quench: toFiniteOrNull(raw.z_quench),
+    peak_sfr_msun_yr: toFinite(raw.peak_sfr_msun_yr),
+    z_peak_sfr: toFinite(raw.z_peak_sfr),
+    final_m_vir_msun: toFinite(raw.final_m_vir_msun),
+    final_m_star_msun: toFinite(raw.final_m_star_msun),
+    final_sfr_msun_yr: toFinite(raw.final_sfr_msun_yr),
+    final_f_cold: toFinite(raw.final_f_cold),
+    final_f_baryon_halo_over_fb: toFinite(raw.final_f_baryon_halo_over_fb),
+    final_f_z_retained: toFinite(raw.final_f_z_retained),
+    max_baryon_conservation_err: toFinite(raw.max_baryon_conservation_err),
+    steps,
+    shmr_curve,
+    peeples14_budget,
+    preset_comparison,
+    elapsed_ms: toFinite(raw.elapsed_ms),
+  };
+}
+
+function normalizeSnapshotScanResult(raw: unknown): SnapshotScanResult | null {
+  if (!isRecord(raw) || !Array.isArray(raw.entries)) return null;
+  const entries: SnapshotSequenceEntry[] = [];
+  for (const item of raw.entries) {
+    if (!isRecord(item)) continue;
+    entries.push({
+      epoch_order: toFinite(item.epoch_order, entries.length + 1),
+      snap_num: toFinite(item.snap_num, NaN),
+      filename: typeof item.filename === 'string' ? item.filename : '',
+      is_dir: Boolean(item.is_dir),
+      size_mb: toFinite(item.size_mb, NaN),
+      format_guess: typeof item.format_guess === 'string' ? item.format_guess : 'Unknown',
+      approx_z: toFinite(item.approx_z, NaN),
+    });
+  }
+  return {
+    directory: typeof raw.directory === 'string' ? raw.directory : '',
+    total_scanned: toFinite(raw.total_scanned, entries.length),
+    matched_count: toFinite(raw.matched_count, entries.length),
+    truncated: Boolean(raw.truncated),
+    detected_suite: typeof raw.detected_suite === 'string' ? raw.detected_suite : 'Unknown',
+    total_size_mb: toFinite(raw.total_size_mb, NaN),
+    entries,
+  };
 }
 
 interface PresetDefaults {
@@ -249,6 +463,11 @@ export class CosmoEvolutionModal {
   }
   private _focusTrap: ModalFocusTrap | null = null;
   private _roTargetEl: Element | null = null;
+  private _unbindBackdropClick: (() => void) | null = null;
+  private listenerAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private rafId: number | null = null;
+  private disposed = false;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: CosmoEvoTabId = 'assembly';
@@ -308,7 +527,7 @@ export class CosmoEvolutionModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (this.openFlag && !this.disposed && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
     });
@@ -319,61 +538,107 @@ export class CosmoEvolutionModal {
   }
 
   open(tab?: CosmoEvoTabId): void {
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.disposed) return;
+    const prevTab = this.activeTab;
+    if (tab && isCosmoEvoTabId(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    uisfx.play('popover-open');
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
+    this._bindRovingTablists();
     this.syncTabButtons();
+    uisfx.play('popover-open');
     if (this.needsRefresh || !this.data) {
       this.needsRefresh = false;
       void this.refreshAll();
-    } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+    } else if (this.activeTab !== prevTab || this.data) {
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
-    this._unbindRovingTablists();
-    this.resizeObserver?.disconnect();
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
-    this.stopPlayback();
     this.openFlag = false;
+    this.stopPlayback();
+    this._unbindRovingTablists();
+    this.cancelRedraw();
+    this.resizeObserver?.disconnect();
     this.cancelPendingRequests(true);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.openFlag = false;
+    this.stopPlayback();
+    this._unbindRovingTablists();
+    this.cancelRedraw();
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.stopPlayback();
-    this.openFlag = false;
     this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.listenerAbortCtrl?.abort();
+    this.listenerAbortCtrl = null;
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el?.classList?.remove?.('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
+  }
+
+  private scheduleRedraw(): void {
+    this.cancelRedraw();
+    if (!this.openFlag || this.disposed || typeof requestAnimationFrame !== 'function') return;
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = null;
+      if (!this.openFlag || this.disposed) return;
+      this.redrawActiveTab();
+    });
+  }
+
+  private cancelRedraw(): void {
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.rafId);
+    }
+    this.rafId = null;
   }
 
   private cancelPendingRequests(markDirty = false): void {
     const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.reqSeq += 1;
+    const hadScanPending = this.scanAbortCtrl !== null;
     this.scanAbortCtrl?.abort();
     this.scanAbortCtrl = null;
     this.scanReqSeq += 1;
+    if (hadScanPending && this.scanTableBodyEl?.querySelector?.('.cgs-skeleton-stack')) {
+      if (this.scanStatusEl) this.scanStatusEl.textContent = 'Scan cancelled';
+      this.scanTableBodyEl.innerHTML = `
+        <tr>
+          <td colspan="7" class="cosmo-evo-empty-cell">
+            Scan cancelled. Click Scan Directory to try again.
+          </td>
+        </tr>
+      `;
+    }
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     if (hadPending && markDirty) {
       this.needsRefresh = true;
     }
@@ -409,23 +674,23 @@ export class CosmoEvolutionModal {
         </header>
 
         <nav class="cosmo-evo-tabs" role="tablist" aria-label="Cosmological Assembly Views">
-          <button type="button" class="cosmo-evo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="assembly" data-cursor="pointer">
+          <button type="button" id="cosmo-evo-tab-assembly" class="cosmo-evo-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="cosmo-evo-panel-assembly" data-tab="assembly" data-cursor="pointer">
             1. Halo Assembly &amp; Baryon Reservoirs
           </button>
-          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="sfh" data-cursor="pointer">
+          <button type="button" id="cosmo-evo-tab-sfh" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="cosmo-evo-panel-sfh" data-tab="sfh" data-cursor="pointer">
             2. SFH, Main Sequence &amp; Quenching
           </button>
-          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="accretion" data-cursor="pointer">
+          <button type="button" id="cosmo-evo-tab-accretion" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="cosmo-evo-panel-accretion" data-tab="accretion" data-cursor="pointer">
             3. Cold vs. Hot Accretion &amp; Metal Retention
           </button>
-          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="scanner" data-cursor="pointer">
+          <button type="button" id="cosmo-evo-tab-scanner" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="cosmo-evo-panel-scanner" data-tab="scanner" data-cursor="pointer">
             4. Multi-Snapshot Directory Scanner &amp; Benchmarks
           </button>
         </nav>
 
         <div class="cosmo-evo-scrubber" aria-label="Redshift Time-Slider Epoch Scrubber">
           <div class="cosmo-evo-scrubber-left">
-            <button type="button" class="cosmo-evo-play-btn" data-action="toggle-play" data-cursor="pointer" aria-label="Play or pause redshift evolution">
+            <button type="button" class="cosmo-evo-play-btn" data-action="toggle-play" data-cursor="pointer" aria-pressed="false" aria-label="Play or pause redshift evolution">
               Play
             </button>
             <button type="button" class="cosmo-evo-step-btn" data-action="step-prev" data-cursor="pointer" aria-label="Previous cosmic epoch">◀</button>
@@ -533,7 +798,7 @@ export class CosmoEvolutionModal {
             <section class="cosmo-evo-kpi-strip" data-slot="kpi-strip" aria-label="Live Cosmic Epoch Metrics"></section>
 
             <!-- Tab 1: Halo Assembly & Baryon Reservoirs -->
-            <section class="cosmo-evo-panel active" data-panel="assembly">
+            <section id="cosmo-evo-panel-assembly" class="cosmo-evo-panel active" role="tabpanel" aria-labelledby="cosmo-evo-tab-assembly" data-panel="assembly">
               <div class="cosmo-evo-grid-2">
                 <div class="cosmo-evo-canvas-card">
                   <div class="cosmo-evo-card-head">
@@ -558,7 +823,7 @@ export class CosmoEvolutionModal {
             </section>
 
             <!-- Tab 2: SFH, Main Sequence & Quenching -->
-            <section class="cosmo-evo-panel" data-panel="sfh">
+            <section id="cosmo-evo-panel-sfh" class="cosmo-evo-panel" role="tabpanel" aria-labelledby="cosmo-evo-tab-sfh" data-panel="sfh">
               <div class="cosmo-evo-grid-2">
                 <div class="cosmo-evo-canvas-card">
                   <div class="cosmo-evo-card-head">
@@ -583,7 +848,7 @@ export class CosmoEvolutionModal {
             </section>
 
             <!-- Tab 3: Cold vs. Hot Accretion & Metal Retention -->
-            <section class="cosmo-evo-panel" data-panel="accretion">
+            <section id="cosmo-evo-panel-accretion" class="cosmo-evo-panel" role="tabpanel" aria-labelledby="cosmo-evo-tab-accretion" data-panel="accretion">
               <div class="cosmo-evo-grid-2">
                 <div class="cosmo-evo-canvas-card">
                   <div class="cosmo-evo-card-head">
@@ -608,7 +873,7 @@ export class CosmoEvolutionModal {
             </section>
 
             <!-- Tab 4: Multi-Snapshot Directory Scanner & Benchmarks -->
-            <section class="cosmo-evo-panel" data-panel="scanner">
+            <section id="cosmo-evo-panel-scanner" class="cosmo-evo-panel" role="tabpanel" aria-labelledby="cosmo-evo-tab-scanner" data-panel="scanner">
               <div class="cosmo-evo-table-card">
                 <div class="cosmo-evo-card-head">
                   <span class="cosmo-evo-card-title">Safe Multi-Snapshot HDF5 Directory Auto-Scanner (FIRE-2 / TNG50 / SIMBA / SWIFT)</span>
@@ -702,114 +967,162 @@ export class CosmoEvolutionModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
+    this.listenerAbortCtrl?.abort();
+    const signal = (this.listenerAbortCtrl = new AbortController()).signal;
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close(), { signal });
     this.el
       .querySelector('[data-action="export-csv"]')
-      ?.addEventListener('click', () => void this.handleExport('csv'));
+      ?.addEventListener('click', () => void this.handleExport('csv'), { signal });
     this.el
       .querySelector('[data-action="export-latex"]')
-      ?.addEventListener('click', () => void this.handleExport('latex'));
+      ?.addEventListener('click', () => void this.handleExport('latex'), { signal });
     this.el
       .querySelector('[data-action="export-bibtex"]')
-      ?.addEventListener('click', () => void this.handleExport('bibtex'));
+      ?.addEventListener('click', () => void this.handleExport('bibtex'), { signal });
     this.el
       .querySelector('[data-action="scan-dir"]')
-      ?.addEventListener('click', () => void this.handleScanDir());
-    this.scanInputEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        void this.handleScanDir();
-      }
-    });
+      ?.addEventListener('click', () => void this.handleScanDir(), { signal });
+    this.scanInputEl?.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          void this.handleScanDir();
+        }
+      },
+      { signal },
+    );
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset.tab as CosmoEvoTabId | undefined;
-        if (!next || next === this.activeTab) return;
-        this.activeTab = next;
-        uisfx.play('select');
-        this.syncTabButtons();
-        requestAnimationFrame(() => this.redrawActiveTab());
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          const next = btn.dataset.tab;
+          if (!isCosmoEvoTabId(next) || next === this.activeTab) return;
+          this.activeTab = next;
+          uisfx.play('select');
+          this.syncTabButtons();
+          this.scheduleRedraw();
+        },
+        { signal },
+      );
     });
 
     // Redshift time-slider & Play/Pause controls
-    this.epochSlider.addEventListener('input', () => {
-      this.setEpochIndex(Number(this.epochSlider.value));
-    });
-    this.playBtn.addEventListener('click', () => {
-      if (this.isPlaying) {
+    this.epochSlider?.addEventListener(
+      'input',
+      () => {
+        this.setEpochIndex(Number(this.epochSlider.value));
+      },
+      { signal },
+    );
+    this.playBtn?.addEventListener(
+      'click',
+      () => {
+        if (this.isPlaying) {
+          this.stopPlayback();
+        } else {
+          this.startPlayback();
+        }
+      },
+      { signal },
+    );
+    this.el.querySelector('[data-action="step-prev"]')?.addEventListener(
+      'click',
+      () => {
         this.stopPlayback();
-      } else {
-        this.startPlayback();
-      }
-    });
-    this.el.querySelector('[data-action="step-prev"]')?.addEventListener('click', () => {
-      this.stopPlayback();
-      this.setEpochIndex(Math.max(0, this.epochIdx - 1));
-    });
-    this.el.querySelector('[data-action="step-next"]')?.addEventListener('click', () => {
-      this.stopPlayback();
-      const maxIdx = this.data ? this.data.steps.length - 1 : 89;
-      this.setEpochIndex(Math.min(maxIdx, this.epochIdx + 1));
-    });
+        this.setEpochIndex(Math.max(0, this.epochIdx - 1));
+      },
+      { signal },
+    );
+    this.el.querySelector('[data-action="step-next"]')?.addEventListener(
+      'click',
+      () => {
+        this.stopPlayback();
+        const maxIdx = this.data && this.data.steps.length > 0 ? this.data.steps.length - 1 : 89;
+        this.setEpochIndex(Math.min(maxIdx, this.epochIdx + 1));
+      },
+      { signal },
+    );
     this.el.querySelectorAll<HTMLButtonElement>('[data-jump-z]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.stopPlayback();
-        const targetZ = Number(btn.dataset.jumpZ ?? 0);
-        this.jumpToRedshift(targetZ);
-        uisfx.play('select');
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          this.stopPlayback();
+          const targetZ = Number(btn.dataset.jumpZ ?? 0);
+          this.jumpToRedshift(targetZ);
+          uisfx.play('select');
+        },
+        { signal },
+      );
     });
 
-    this.presetSelect.addEventListener('change', () => {
-      const id = this.presetSelect.value as CosmoEvoPresetId;
-      this.applyPreset(id);
-    });
+    this.presetSelect?.addEventListener(
+      'change',
+      () => {
+        const id = this.presetSelect.value;
+        if (isCosmoEvoPresetId(id)) {
+          this.applyPreset(id);
+        }
+      },
+      { signal },
+    );
 
-    const bindSlider = (key: string, onChange: (v: number) => void) => {
+    const bindSlider = (
+      key: keyof typeof COSMO_EVO_BOUNDS,
+      fallback: number,
+      onChange: (v: number) => void,
+    ) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       if (!input) return;
-      input.addEventListener('input', () => {
-        onChange(Number(input.value));
-        this.syncSliderReadouts();
-        this.scheduleFetch();
-      });
+      const [min, max] = COSMO_EVO_BOUNDS[key];
+      input.addEventListener(
+        'input',
+        () => {
+          const val = Number(input.value);
+          if (!Number.isFinite(val)) return;
+          onChange(clampFinite(val, min, max, fallback));
+          this.syncSliderReadouts();
+          this.scheduleFetch();
+        },
+        { signal },
+      );
     };
 
-    bindSlider('mvir', (v) => {
+    bindSlider('mvir', PRESET_DEFAULTS.fire2_m12i_mw.log10Mvir, (v) => {
       this.log10Mvir = v;
     });
-    bindSlider('mshock', (v) => {
+    bindSlider('mshock', PRESET_DEFAULTS.fire2_m12i_mw.log10Mshock, (v) => {
       this.log10Mshock = v;
     });
-    bindSlider('eta', (v) => {
+    bindSlider('eta', PRESET_DEFAULTS.fire2_m12i_mw.etaM, (v) => {
       this.etaM = v;
     });
-    bindSlider('agn', (v) => {
+    bindSlider('agn', PRESET_DEFAULTS.fire2_m12i_mw.agnFeedback, (v) => {
       this.agnFeedback = v;
     });
-    bindSlider('eject', (v) => {
+    bindSlider('eject', PRESET_DEFAULTS.fire2_m12i_mw.agnEject, (v) => {
       this.agnEject = v;
     });
-    bindSlider('burst', (v) => {
+    bindSlider('burst', PRESET_DEFAULTS.fire2_m12i_mw.burstiness, (v) => {
       this.burstiness = v;
     });
 
     const bindToggle = (key: string, onChange: (c: boolean) => void) => {
       const cb = this.el.querySelector<HTMLInputElement>(`[data-toggle="${key}"]`);
       if (!cb) return;
-      cb.addEventListener('change', () => {
-        onChange(cb.checked);
-        uisfx.play(cb.checked ? 'toggle-on' : 'toggle-off');
-        this.redrawActiveTab();
-      });
+      cb.addEventListener(
+        'change',
+        () => {
+          onChange(cb.checked);
+          uisfx.play(cb.checked ? 'toggle-on' : 'toggle-off');
+          this.redrawActiveTab();
+        },
+        { signal },
+      );
     };
 
     bindToggle('cursor', (c) => {
@@ -828,28 +1141,32 @@ export class CosmoEvolutionModal {
     const activateBenchRow = (target: EventTarget | null) => {
       const tr = (target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset]');
       if (!tr) return;
-      const pid = tr.dataset.preset as CosmoEvoPresetId | undefined;
-      if (pid && PRESET_DEFAULTS[pid]) {
+      const pid = tr.dataset.preset;
+      if (isCosmoEvoPresetId(pid)) {
         this.applyPreset(pid);
       }
     };
-    this.benchTableBodyEl.addEventListener('click', (e) => {
-      activateBenchRow(e.target);
-    });
-    this.benchTableBodyEl.addEventListener('keydown', (e: KeyboardEvent) => {
+    this.benchTableBodyEl?.addEventListener(
+      'click',
+      (e) => {
+        activateBenchRow(e.target);
+      },
+      { signal },
+    );
+    this.benchTableBodyEl?.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.key === 'Enter' || e.key === ' ') {
         const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset]');
         if (!tr) return;
         e.preventDefault();
         activateBenchRow(tr);
       }
-    });
+    }, { signal });
 
     if (typeof ResizeObserver !== 'undefined') {
       const card = this.el.querySelector('.cosmo-evo-card');
       if (card) {
         this.resizeObserver = new ResizeObserver(() => {
-          if (this.openFlag && this.data) {
+          if (this.openFlag && !this.disposed && this.data) {
             this.redrawActiveTab();
           }
         });
@@ -861,19 +1178,31 @@ export class CosmoEvolutionModal {
   }
 
   private startPlayback(): void {
-    const maxIdx = this.data ? this.data.steps.length - 1 : 89;
+    if (this.disposed || !this.openFlag || !this.data || this.data.steps.length === 0) return;
+    const maxIdx = this.data.steps.length - 1;
     if (this.epochIdx >= maxIdx) {
       this.epochIdx = 0;
     }
     this.isPlaying = true;
-    this.playBtn.textContent = 'Pause';
-    this.playBtn.classList.add('playing');
+    if (this.playBtn) {
+      this.playBtn.textContent = 'Pause';
+      this.playBtn.classList.add('playing');
+      this.playBtn.setAttribute('aria-pressed', 'true');
+    }
     uisfx.play('toggle-on');
     if (this.playTimer !== null) {
-      window.clearInterval(this.playTimer);
+      if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') {
+        window.clearInterval(this.playTimer);
+      } else {
+        clearInterval(this.playTimer);
+      }
     }
-    this.playTimer = window.setInterval(() => {
-      if (!this.openFlag || !this.data) {
+    const setInt =
+      typeof window !== 'undefined' && typeof window.setInterval === 'function'
+        ? window.setInterval.bind(window)
+        : setInterval;
+    this.playTimer = setInt(() => {
+      if (this.disposed || !this.openFlag || !this.data || this.data.steps.length === 0) {
         this.stopPlayback();
         return;
       }
@@ -884,24 +1213,32 @@ export class CosmoEvolutionModal {
         return;
       }
       this.setEpochIndex(next);
-    }, 65);
+    }, 65) as unknown as number;
   }
 
   private stopPlayback(): void {
     if (this.playTimer !== null) {
-      window.clearInterval(this.playTimer);
+      if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') {
+        window.clearInterval(this.playTimer);
+      } else {
+        clearInterval(this.playTimer);
+      }
       this.playTimer = null;
     }
     this.isPlaying = false;
-    this.playBtn.textContent = 'Play';
-    this.playBtn.classList.remove('playing');
+    if (this.playBtn) {
+      this.playBtn.textContent = 'Play';
+      this.playBtn.classList.remove('playing');
+      this.playBtn.setAttribute('aria-pressed', 'false');
+    }
   }
 
   private jumpToRedshift(targetZ: number): void {
-    if (!this.data || this.data.steps.length === 0) return;
+    if (this.disposed || !this.data || this.data.steps.length === 0 || !Number.isFinite(targetZ)) return;
     let bestIdx = 0;
     let bestDiff = Infinity;
     this.data.steps.forEach((st, idx) => {
+      if (!Number.isFinite(st.z)) return;
       const diff = Math.abs(st.z - targetZ);
       if (diff < bestDiff) {
         bestDiff = diff;
@@ -912,9 +1249,11 @@ export class CosmoEvolutionModal {
   }
 
   private setEpochIndex(idx: number): void {
-    const maxIdx = this.data ? this.data.steps.length - 1 : 89;
-    this.epochIdx = Math.max(0, Math.min(maxIdx, Math.round(idx)));
-    this.epochSlider.value = String(this.epochIdx);
+    if (this.disposed) return;
+    const maxIdx = this.data ? Math.max(0, this.data.steps.length - 1) : 89;
+    const safeIdx = Number.isFinite(idx) ? Math.round(idx) : 0;
+    this.epochIdx = Math.max(0, Math.min(maxIdx, safeIdx));
+    if (this.epochSlider) this.epochSlider.value = String(this.epochIdx);
     this.syncEpochReadout();
     this.renderKpis();
     this.redrawActiveTab();
@@ -923,18 +1262,18 @@ export class CosmoEvolutionModal {
   private activeStep(): CosmoEvoStep | null {
     if (!this.data || this.data.steps.length === 0) return null;
     const idx = Math.max(0, Math.min(this.data.steps.length - 1, this.epochIdx));
-    return this.data.steps[idx];
+    return this.data.steps[idx] ?? null;
   }
 
   private syncEpochReadout(): void {
     const st = this.activeStep();
-    if (!st) return;
-    this.epochReadoutEl.textContent = `z = ${st.z.toFixed(2)}\u2003t = ${st.t_univ_gyr.toFixed(2)} Gyr`;
+    if (!st || !this.epochReadoutEl) return;
+    this.epochReadoutEl.textContent = `z = ${fmtFixed(st.z, 2)}\u2003t = ${fmtFixed(st.t_univ_gyr, 2)} Gyr`;
   }
 
   private applyPreset(id: CosmoEvoPresetId): void {
+    if (this.disposed || !isCosmoEvoPresetId(id)) return;
     const def = PRESET_DEFAULTS[id];
-    if (!def) return;
     this.preset = id;
     this.log10Mvir = def.log10Mvir;
     this.etaM = def.etaM;
@@ -942,13 +1281,20 @@ export class CosmoEvolutionModal {
     this.agnEject = def.agnEject;
     this.log10Mshock = def.log10Mshock;
     this.burstiness = def.burstiness;
-    this.presetSelect.value = id;
+    if (this.presetSelect) this.presetSelect.value = id;
     this.syncSliderInputs();
     uisfx.play('select');
     this.scheduleFetch();
   }
 
   private syncSliderInputs(): void {
+    const def = PRESET_DEFAULTS.fire2_m12i_mw;
+    this.log10Mvir = clampFinite(this.log10Mvir, COSMO_EVO_BOUNDS.mvir[0], COSMO_EVO_BOUNDS.mvir[1], def.log10Mvir);
+    this.log10Mshock = clampFinite(this.log10Mshock, COSMO_EVO_BOUNDS.mshock[0], COSMO_EVO_BOUNDS.mshock[1], def.log10Mshock);
+    this.etaM = clampFinite(this.etaM, COSMO_EVO_BOUNDS.eta[0], COSMO_EVO_BOUNDS.eta[1], def.etaM);
+    this.agnFeedback = clampFinite(this.agnFeedback, COSMO_EVO_BOUNDS.agn[0], COSMO_EVO_BOUNDS.agn[1], def.agnFeedback);
+    this.agnEject = clampFinite(this.agnEject, COSMO_EVO_BOUNDS.eject[0], COSMO_EVO_BOUNDS.eject[1], def.agnEject);
+    this.burstiness = clampFinite(this.burstiness, COSMO_EVO_BOUNDS.burst[0], COSMO_EVO_BOUNDS.burst[1], def.burstiness);
     const setVal = (key: string, val: number) => {
       const el = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       if (el) el.value = String(val);
@@ -967,12 +1313,12 @@ export class CosmoEvolutionModal {
       const el = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
       if (el) el.textContent = text;
     };
-    setText('mvir', this.log10Mvir.toFixed(2));
-    setText('mshock', this.log10Mshock.toFixed(2));
-    setText('eta', this.etaM.toFixed(2));
-    setText('agn', this.agnFeedback.toFixed(2));
-    setText('eject', this.agnEject.toFixed(2));
-    setText('burst', this.burstiness.toFixed(2));
+    setText('mvir', fmtFixed(this.log10Mvir, 2));
+    setText('mshock', fmtFixed(this.log10Mshock, 2));
+    setText('eta', fmtFixed(this.etaM, 2));
+    setText('agn', fmtFixed(this.agnFeedback, 2));
+    setText('eject', fmtFixed(this.agnEject, 2));
+    setText('burst', fmtFixed(this.burstiness, 2));
   }
 
   private syncTabButtons(): void {
@@ -983,24 +1329,36 @@ export class CosmoEvolutionModal {
   }
 
   private scheduleFetch(): void {
+    if (this.disposed) return;
     if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
-    }
-    this.fetchTimer = window.setTimeout(() => {
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
+    }
+    const setTimer =
+      typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout.bind(window)
+        : setTimeout;
+    this.fetchTimer = setTimer(() => {
+      this.fetchTimer = null;
+      if (this.disposed) return;
       void this.refreshAll();
-    }, 80);
+    }, 80) as unknown as number;
   }
 
   private buildPayload(): Record<string, unknown> {
+    const def = PRESET_DEFAULTS.fire2_m12i_mw;
     return {
       preset: this.preset,
-      log10_m_vir_z0: this.log10Mvir,
-      eta_m_norm: this.etaM,
-      agn_feedback_strength: this.agnFeedback,
-      agn_eject_strength: this.agnEject,
-      log10_m_shock: this.log10Mshock,
-      burstiness: this.burstiness,
+      log10_m_vir_z0: clampFinite(this.log10Mvir, COSMO_EVO_BOUNDS.mvir[0], COSMO_EVO_BOUNDS.mvir[1], def.log10Mvir),
+      eta_m_norm: clampFinite(this.etaM, COSMO_EVO_BOUNDS.eta[0], COSMO_EVO_BOUNDS.eta[1], def.etaM),
+      agn_feedback_strength: clampFinite(this.agnFeedback, COSMO_EVO_BOUNDS.agn[0], COSMO_EVO_BOUNDS.agn[1], def.agnFeedback),
+      agn_eject_strength: clampFinite(this.agnEject, COSMO_EVO_BOUNDS.eject[0], COSMO_EVO_BOUNDS.eject[1], def.agnEject),
+      log10_m_shock: clampFinite(this.log10Mshock, COSMO_EVO_BOUNDS.mshock[0], COSMO_EVO_BOUNDS.mshock[1], def.log10Mshock),
+      burstiness: clampFinite(this.burstiness, COSMO_EVO_BOUNDS.burst[0], COSMO_EVO_BOUNDS.burst[1], def.burstiness),
     };
   }
 
@@ -1021,12 +1379,13 @@ export class CosmoEvolutionModal {
   }
 
   private async refreshAll(): Promise<void> {
+    if (this.disposed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.needsRefresh = false;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Integrating…';
+    if (this.statusEl) this.statusEl.textContent = 'Integrating…';
     if (!this.data) {
       this.renderColdSkeletons();
     }
@@ -1037,55 +1396,70 @@ export class CosmoEvolutionModal {
         signal: ctrl.signal,
         body: JSON.stringify(this.buildPayload()),
       });
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (this.disposed || ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) {
         throw new Error(`Analyze HTTP ${resp.status}`);
       }
-      const nextData = (await resp.json()) as CosmoEvoResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const nextData = normalizeCosmoEvoResult(await resp.json(), this.preset);
+      if (this.disposed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (!nextData) {
+        throw new Error('Invalid cosmological evolution response');
+      }
       this.data = nextData;
-      this.epochSlider.max = String(Math.max(1, this.data.steps.length - 1));
-      this.epochIdx = Math.min(this.epochIdx, this.data.steps.length - 1);
-      this.epochSlider.value = String(this.epochIdx);
+      const maxIdx = Math.max(0, this.data.steps.length - 1);
+      if (this.epochSlider) this.epochSlider.max = String(Math.max(1, maxIdx));
+      this.epochIdx = Math.max(0, Math.min(maxIdx, this.epochIdx));
+      if (this.epochSlider) this.epochSlider.value = String(this.epochIdx);
 
-      const errPct = (this.data.max_baryon_conservation_err * 100).toFixed(3);
-      this.statusEl.textContent = `${this.data.steps.length} epochs\u2003Δb ${errPct}%\u2003${this.data.elapsed_ms.toFixed(1)} ms`;
+      const errPct = Number.isFinite(this.data.max_baryon_conservation_err)
+        ? `\u2003\u0394b ${(this.data.max_baryon_conservation_err * 100).toFixed(3)}%`
+        : '';
+      const ms = Number.isFinite(this.data.elapsed_ms) ? `\u2003${this.data.elapsed_ms.toFixed(1)} ms` : '';
+      if (this.statusEl) this.statusEl.textContent = `${this.data.steps.length} epochs${errPct}${ms}`;
       this.syncEpochReadout();
       this.renderKpis();
       this.renderBadges();
       this.renderBenchmarkTable();
       this.redrawActiveTab();
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      this.statusEl.textContent = 'Error';
+      if (this.disposed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (this.statusEl) this.statusEl.textContent = 'Error';
       if (!this.data) {
-        this.kpiStripEl.innerHTML = `<div class="cosmo-evo-kpi" style="grid-column:1/-1"><span class="cosmo-evo-kpi-label">Status</span><span class="cosmo-evo-kpi-sub">${escapeHtml(String(err))}</span></div>`;
-        this.benchTableBodyEl.innerHTML = `<tr><td colspan="11" class="cosmo-evo-empty-cell cosmo-evo-err-cell">${escapeHtml(String(err))}</td></tr>`;
+        if (this.kpiStripEl) {
+          this.kpiStripEl.innerHTML = `<div class="cosmo-evo-kpi" role="alert" style="grid-column:1/-1"><span class="cosmo-evo-kpi-label">Status</span><span class="cosmo-evo-kpi-sub">${escapeHtml(errMsg)}</span></div>`;
+        }
+        if (this.benchTableBodyEl) {
+          this.benchTableBodyEl.innerHTML = `<tr><td colspan="11" class="cosmo-evo-empty-cell cosmo-evo-err-cell">${escapeHtml(errMsg)}</td></tr>`;
+        }
       }
-      this.opts.onNotify?.('Cosmological Assembly API Error', String(err));
+      this.opts.onNotify?.('Cosmological Assembly API Error', errMsg);
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async handleScanDir(): Promise<void> {
+    if (this.disposed || !this.scanInputEl) return;
     const dir = this.scanInputEl.value.trim();
     if (!dir) {
-      this.scanStatusEl.textContent = 'Enter a directory path';
+      if (this.scanStatusEl) this.scanStatusEl.textContent = 'Enter a directory path';
       return;
     }
     this.scanAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.scanAbortCtrl = ctrl;
     const seq = ++this.scanReqSeq;
-    this.scanStatusEl.textContent = 'Scanning…';
-    this.scanTableBodyEl.innerHTML = `<tr><td colspan="7">${renderSkeletonCardStack({
-      label: 'Scanning local simulation snapshots',
-      cards: [
-        { titleWidth: 48, lineWidths: [82, 60], compact: true },
-        { titleWidth: 36, lineWidths: [70], compact: true },
-      ],
-    })}</td></tr>`;
+    if (this.scanStatusEl) this.scanStatusEl.textContent = 'Scanning…';
+    if (this.scanTableBodyEl) {
+      this.scanTableBodyEl.innerHTML = `<tr><td colspan="7">${renderSkeletonCardStack({
+        label: 'Scanning local simulation snapshots',
+        cards: [
+          { titleWidth: 48, lineWidths: [82, 60], compact: true },
+          { titleWidth: 36, lineWidths: [70], compact: true },
+        ],
+      })}</td></tr>`;
+    }
     try {
       const resp = await fetch(`${API_BASE}/api/cosmo-evo/scan-dir`, {
         method: 'POST',
@@ -1093,23 +1467,36 @@ export class CosmoEvolutionModal {
         signal: ctrl.signal,
         body: JSON.stringify({ directory: dir }),
       });
-      if (ctrl.signal.aborted || seq !== this.scanReqSeq) return;
-      const json = (await resp.json()) as SnapshotScanResult & { error?: string };
-      if (ctrl.signal.aborted || seq !== this.scanReqSeq) return;
-      if (!resp.ok) {
-        throw new Error(json.error ?? `HTTP ${resp.status}`);
+      if (this.disposed || ctrl.signal.aborted || seq !== this.scanReqSeq) return;
+      let rawJson: unknown = null;
+      try {
+        rawJson = await resp.json();
+      } catch {
+        rawJson = null;
       }
-      this.scanResult = json;
+      if (this.disposed || ctrl.signal.aborted || seq !== this.scanReqSeq) return;
+      if (!resp.ok) {
+        const serverErr = isRecord(rawJson) && typeof rawJson.error === 'string' ? rawJson.error : '';
+        throw new Error(serverErr || `HTTP ${resp.status}`);
+      }
+      const parsed = normalizeSnapshotScanResult(rawJson);
+      if (!parsed) {
+        throw new Error('Invalid snapshot scan response');
+      }
+      this.scanResult = parsed;
       this.renderScanTable();
       uisfx.play('select');
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.scanReqSeq) return;
-      this.scanStatusEl.textContent = 'Scan rejected / failed';
-      this.scanTableBodyEl.innerHTML = `
+      if (this.disposed || ctrl.signal.aborted || seq !== this.scanReqSeq) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (this.scanStatusEl) this.scanStatusEl.textContent = 'Scan rejected / failed';
+      if (this.scanTableBodyEl) {
+        this.scanTableBodyEl.innerHTML = `
         <tr>
-          <td colspan="7" class="cosmo-evo-empty-cell cosmo-evo-err-cell">${escapeHtml(String(err))}</td>
+          <td colspan="7" class="cosmo-evo-empty-cell cosmo-evo-err-cell">${escapeHtml(errMsg)}</td>
         </tr>
       `;
+      }
     } finally {
       if (this.scanAbortCtrl === ctrl) this.scanAbortCtrl = null;
     }
@@ -1117,13 +1504,15 @@ export class CosmoEvolutionModal {
 
   private renderScanTable(): void {
     const r = this.scanResult;
-    if (!r) return;
-    this.scanStatusEl.textContent = `${r.matched_count} snapshots\u2003${r.detected_suite}\u2003${r.total_size_mb.toFixed(2)} MB`;
+    if (!r || !this.scanTableBodyEl) return;
+    if (this.scanStatusEl) {
+      this.scanStatusEl.textContent = `${fmtFixed(r.matched_count, 0)} snapshots\u2003${r.detected_suite}\u2003${fmtFixed(r.total_size_mb, 2)} MB`;
+    }
     if (r.entries.length === 0) {
       this.scanTableBodyEl.innerHTML = `
         <tr>
           <td colspan="7" class="cosmo-evo-empty-cell">
-            Scanned ${r.total_scanned} entries in directory; no matching HDF5 snapshot sequence found.
+            Scanned ${fmtFixed(r.total_scanned, 0)} entries in directory; no matching HDF5 snapshot sequence found.
           </td>
         </tr>
       `;
@@ -1133,13 +1522,13 @@ export class CosmoEvolutionModal {
       .map(
         (e) => `
           <tr>
-            <td class="mono">#${e.epoch_order}</td>
-            <td class="mono"><strong>${e.snap_num}</strong></td>
+            <td class="mono">#${fmtFixed(e.epoch_order, 0)}</td>
+            <td class="mono"><strong>${fmtFixed(e.snap_num, 0)}</strong></td>
             <td class="mono">${escapeHtml(e.filename)}</td>
             <td>${e.is_dir ? 'Multi-file Dir' : 'HDF5 File'}</td>
-            <td class="mono">${e.size_mb.toFixed(2)}</td>
+            <td class="mono">${fmtFixed(e.size_mb, 2)}</td>
             <td><strong>${escapeHtml(e.format_guess)}</strong></td>
-            <td class="mono">${e.approx_z.toFixed(2)}</td>
+            <td class="mono">${fmtFixed(e.approx_z, 2)}</td>
           </tr>
         `,
       )
@@ -1147,26 +1536,46 @@ export class CosmoEvolutionModal {
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.disposed) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/cosmo-evo/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildPayload(),
         }),
       });
+      if (this.disposed || ctrl.signal.aborted) return;
       if (!resp.ok) throw new Error(`Export HTTP ${resp.status}`);
-      const json = (await resp.json()) as { filename: string; content: string; format: string };
+      const json = (await resp.json()) as unknown;
+      if (this.disposed || ctrl.signal.aborted) return;
+      if (!isRecord(json) || typeof json.content !== 'string' || json.content.length === 0) {
+        throw new Error('Empty or invalid export payload');
+      }
+      const ext = format === 'latex' ? 'tex' : format === 'bibtex' ? 'bib' : 'csv';
+      const filename =
+        typeof json.filename === 'string' && json.filename.trim()
+          ? json.filename
+          : `cosmo_evolution.${ext}`;
+      const fmtLabel = typeof json.format === 'string' && json.format.trim() ? json.format : format;
       const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
-      downloadTextFile(json.content, json.filename, mime);
+      downloadTextFile(json.content, filename, mime);
       uisfx.play('click');
       this.opts.onNotify?.(
-        `Exported ${json.filename}`,
-        `Cosmological Assembly (${json.format.toUpperCase()})`,
+        `Exported ${filename}`,
+        `Cosmological Assembly (${fmtLabel.toUpperCase()})`,
       );
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if (this.disposed || ctrl.signal.aborted) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.opts.onNotify?.('Export failed', errMsg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
@@ -1178,81 +1587,89 @@ export class CosmoEvolutionModal {
       if (el) el.innerHTML = html;
     };
     const shockStr =
-      d.z_shock_crossing !== null ? `<i>z</i><sub>shock</sub> = ${d.z_shock_crossing.toFixed(2)}` : 'Pure Cold Mode';
+      d.z_shock_crossing !== null && Number.isFinite(d.z_shock_crossing)
+        ? `<i>z</i><sub>shock</sub> = ${d.z_shock_crossing.toFixed(2)}`
+        : 'Pure Cold Mode';
     const quenchStr =
-      d.z_quench !== null ? `Quenched at <i>z</i> = ${d.z_quench.toFixed(2)}` : 'Star-Forming to <i>z</i> = 0';
+      d.z_quench !== null && Number.isFinite(d.z_quench)
+        ? `Quenched at <i>z</i> = ${d.z_quench.toFixed(2)}`
+        : 'Star-Forming to <i>z</i> = 0';
+    const lastStep = d.steps.length > 0 ? d.steps[d.steps.length - 1] : null;
     setBadge('badge-mass', `${escapeHtml(d.suite)}\u2003${shockStr}`);
-    setBadge('badge-budget', `Retained ${(d.final_f_baryon_halo_over_fb * 100).toFixed(0)}% of <i>f</i><sub>b</sub>`);
+    setBadge('badge-budget', `Retained ${fmtPct(d.final_f_baryon_halo_over_fb, 0)} of <i>f</i><sub>b</sub>`);
     setBadge('badge-sfh', `${quenchStr}\u2003Peak ${formatSfr(d.peak_sfr_msun_yr)} M<sub>⊙</sub>/yr`);
-    setBadge('badge-shmr', `SHMR(0) = ${(d.steps[d.steps.length - 1].shmr_fstar * 100).toFixed(1)}%`);
-    setBadge('badge-accretion', `<i>f</i><sub>cold</sub>(0) = ${(d.final_f_cold * 100).toFixed(0)}%\u2003log <i>M</i><sub>shock</sub> = ${d.log10_m_shock.toFixed(2)}`);
-    setBadge('badge-metals', `<i>f</i><sub>Z</sub>(0) = ${(d.final_f_z_retained * 100).toFixed(0)}% vs. Peeples+14 (72%)`);
+    setBadge('badge-shmr', `SHMR(0) = ${fmtPct(lastStep?.shmr_fstar, 1)}`);
+    setBadge('badge-accretion', `<i>f</i><sub>cold</sub>(0) = ${fmtPct(d.final_f_cold, 0)}\u2003log <i>M</i><sub>shock</sub> = ${fmtFixed(d.log10_m_shock, 2)}`);
+    setBadge('badge-metals', `<i>f</i><sub>Z</sub>(0) = ${fmtPct(d.final_f_z_retained, 0)} vs. Peeples+14 (72%)`);
   }
 
   private renderKpis(): void {
     const d = this.data;
     const st = this.activeStep();
-    if (!d || !st) return;
+    if (!d || !st || !this.kpiStripEl) return;
 
-    const coldClass = st.f_cold > 0.5 ? 'cosmo-evo-kpi-cool' : 'cosmo-evo-kpi-warm';
+    const coldClass = Number.isFinite(st.f_cold) && st.f_cold > 0.5 ? 'cosmo-evo-kpi-cool' : 'cosmo-evo-kpi-warm';
     const sfState = st.is_quenched ? 'Quenched' : 'Star-Forming';
     const sfClass = st.is_quenched ? 'cosmo-evo-kpi-warm' : 'cosmo-evo-kpi-good';
+    const deltaSsfr = Number.isFinite(st.delta_log_ssfr_s14)
+      ? `${st.delta_log_ssfr_s14 >= 0 ? '+' : '\u2212'}${Math.abs(st.delta_log_ssfr_s14).toFixed(2)} dex`
+      : 'N/A';
 
     this.kpiStripEl.innerHTML = `
       <div class="cosmo-evo-kpi cosmo-evo-kpi-accent">
         <span class="cosmo-evo-kpi-label">Active Epoch (<i>z</i>\u2003<i>t</i><sub>univ</sub>)</span>
-        <span class="cosmo-evo-kpi-val mono"><i>z</i> = ${st.z.toFixed(2)}</span>
-        <span class="cosmo-evo-kpi-sub mono">${st.t_univ_gyr.toFixed(2)} Gyr\u2003LB ${st.lookback_gyr.toFixed(2)} Gyr</span>
+        <span class="cosmo-evo-kpi-val mono"><i>z</i> = ${fmtFixed(st.z, 2)}</span>
+        <span class="cosmo-evo-kpi-sub mono">${fmtFixed(st.t_univ_gyr, 2)} Gyr\u2003LB ${fmtFixed(st.lookback_gyr, 2)} Gyr</span>
       </div>
       <div class="cosmo-evo-kpi">
         <span class="cosmo-evo-kpi-label">Virial Halo Mass <i>M</i><sub>vir</sub></span>
         <span class="cosmo-evo-kpi-val mono">${formatMassCompact(st.m_vir_msun)} M<sub>⊙</sub></span>
-        <span class="cosmo-evo-kpi-sub mono"><i>R</i><sub>vir</sub> ${st.r_vir_kpc.toFixed(0)} kpc\u2003<i>V</i><sub>vir</sub> ${st.v_vir_kms.toFixed(0)} km/s</span>
+        <span class="cosmo-evo-kpi-sub mono"><i>R</i><sub>vir</sub> ${fmtFixed(st.r_vir_kpc, 0)} kpc\u2003<i>V</i><sub>vir</sub> ${fmtFixed(st.v_vir_kms, 0)} km/s</span>
       </div>
       <div class="cosmo-evo-kpi">
         <span class="cosmo-evo-kpi-label">Stellar Mass <i>M</i><sub>★</sub> &amp; SHMR</span>
         <span class="cosmo-evo-kpi-val mono">${formatMassCompact(st.m_star_msun)} M<sub>⊙</sub></span>
-        <span class="cosmo-evo-kpi-sub mono">SHMR ${(st.shmr_fstar * 100).toFixed(1)}%\u2003<i>M</i><sub>BH</sub> 10<sup>${st.log10_m_bh.toFixed(1)}</sup></span>
+        <span class="cosmo-evo-kpi-sub mono">SHMR ${fmtPct(st.shmr_fstar, 1)}\u2003<i>M</i><sub>BH</sub> 10<sup>${fmtFixed(st.log10_m_bh, 1)}</sup></span>
       </div>
       <div class="cosmo-evo-kpi ${sfClass}">
         <span class="cosmo-evo-kpi-label">SFR &amp; SFMS Offset</span>
         <span class="cosmo-evo-kpi-val mono">${formatSfr(st.sfr_msun_yr)} M<sub>⊙</sub>/yr</span>
-        <span class="cosmo-evo-kpi-sub mono">${sfState}\u2003ΔsSFR ${st.delta_log_ssfr_s14 >= 0 ? '+' : '\u2212'}${Math.abs(st.delta_log_ssfr_s14).toFixed(2)} dex</span>
+        <span class="cosmo-evo-kpi-sub mono">${sfState}\u2003ΔsSFR ${deltaSsfr}</span>
       </div>
       <div class="cosmo-evo-kpi ${coldClass}">
         <span class="cosmo-evo-kpi-label">Cold-Stream Fraction <i>f</i><sub>cold</sub></span>
-        <span class="cosmo-evo-kpi-val mono">${(st.f_cold * 100).toFixed(1)}%</span>
-        <span class="cosmo-evo-kpi-sub mono"><i>T</i><sub>vir</sub> 10<sup>${st.log10_t_vir_k.toFixed(2)}</sup> K\u2003Γ = ${st.gamma_acc.toFixed(2)}</span>
+        <span class="cosmo-evo-kpi-val mono">${fmtPct(st.f_cold, 1)}</span>
+        <span class="cosmo-evo-kpi-sub mono"><i>T</i><sub>vir</sub> 10<sup>${fmtFixed(st.log10_t_vir_k, 2)}</sup> K\u2003Γ = ${fmtFixed(st.gamma_acc, 2)}</span>
       </div>
       <div class="cosmo-evo-kpi">
         <span class="cosmo-evo-kpi-label">Halo Baryons &amp; Metals</span>
-        <span class="cosmo-evo-kpi-val mono">${(st.f_baryon_halo_over_fb * 100).toFixed(1)}% <i>f</i><sub>b</sub></span>
-        <span class="cosmo-evo-kpi-sub mono"><i>f</i><sub>Z</sub> ${(st.f_z_retained * 100).toFixed(0)}%\u2003<i>Z</i><sub>CGM</sub> ${st.z_cgm_solar.toFixed(2)} Z<sub>⊙</sub></span>
+        <span class="cosmo-evo-kpi-val mono">${fmtPct(st.f_baryon_halo_over_fb, 1)} <i>f</i><sub>b</sub></span>
+        <span class="cosmo-evo-kpi-sub mono"><i>f</i><sub>Z</sub> ${fmtPct(st.f_z_retained, 0)}\u2003<i>Z</i><sub>CGM</sub> ${fmtFixed(st.z_cgm_solar, 2)} Z<sub>⊙</sub></span>
       </div>
     `;
   }
 
   private renderBenchmarkTable(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.benchTableBodyEl) return;
     this.benchTableBodyEl.innerHTML = d.preset_comparison
       .map((row) => {
         const active = row.preset_id === d.preset_id ? 'cosmo-evo-row-highlight' : '';
-        const zqStr = row.z_quench !== null ? row.z_quench.toFixed(2) : 'SF';
-        const zqCls = row.z_quench !== null ? 'cosmo-evo-sig-warn' : 'cosmo-evo-sig-good';
+        const zqStr = row.z_quench !== null && Number.isFinite(row.z_quench) ? row.z_quench.toFixed(2) : 'SF';
+        const zqCls = row.z_quench !== null && Number.isFinite(row.z_quench) ? 'cosmo-evo-sig-warn' : 'cosmo-evo-sig-good';
         return `
           <tr class="cosmo-evo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
             <td>${escapeHtml(row.suite)}</td>
-            <td class="mono">${row.log10_m_vir_z0.toFixed(2)}</td>
-            <td class="mono"><strong>${row.log10_m_star_z0.toFixed(2)}</strong></td>
+            <td class="mono">${fmtFixed(row.log10_m_vir_z0, 2)}</td>
+            <td class="mono"><strong>${fmtFixed(row.log10_m_star_z0, 2)}</strong></td>
             <td class="mono">${formatSfr(row.sfr_z0)}</td>
             <td class="mono ${zqCls}"><strong>${zqStr}</strong></td>
-            <td class="mono">${(row.f_cold_z0 * 100).toFixed(0)}%</td>
-            <td class="mono">${(row.f_baryon_halo_over_fb * 100).toFixed(0)}%</td>
-            <td class="mono">${(row.f_cgm_hot_z0 * 100).toFixed(0)}%</td>
-            <td class="mono">${(row.f_z_retained_z0 * 100).toFixed(0)}%</td>
-            <td class="mono">${(row.shmr_z0 * 100).toFixed(1)}%</td>
+            <td class="mono">${fmtPct(row.f_cold_z0, 0)}</td>
+            <td class="mono">${fmtPct(row.f_baryon_halo_over_fb, 0)}</td>
+            <td class="mono">${fmtPct(row.f_cgm_hot_z0, 0)}</td>
+            <td class="mono">${fmtPct(row.f_z_retained_z0, 0)}</td>
+            <td class="mono">${fmtPct(row.shmr_z0, 1)}</td>
           </tr>
         `;
       })
@@ -1260,7 +1677,7 @@ export class CosmoEvolutionModal {
   }
 
   private redrawActiveTab(): void {
-    if (!this.data) return;
+    if (!this.data || this.disposed) return;
     if (this.activeTab === 'assembly') {
       this.drawMassAssemblyCanvas();
       this.drawBaryonBudgetCanvas();
@@ -1281,6 +1698,7 @@ export class CosmoEvolutionModal {
     padT: number,
     t: PlotTheme,
   ): void {
+    if (steps.length === 0) return;
     const zTicks = [6, 3, 2, 1, 0.5, 0];
     ctx.strokeStyle = t.border;
     ctx.fillStyle = t.textMuted;
@@ -1288,15 +1706,17 @@ export class CosmoEvolutionModal {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
     for (const zt of zTicks) {
-      let best = steps[0];
+      let best: CosmoEvoStep | null = null;
       let bestD = Infinity;
       for (const s of steps) {
+        if (!Number.isFinite(s.z) || !Number.isFinite(s.t_univ_gyr)) continue;
         const diff = Math.abs(s.z - zt);
         if (diff < bestD) {
           bestD = diff;
           best = s;
         }
       }
+      if (!best) continue;
       const gx = toX(best.t_univ_gyr);
       ctx.beginPath();
       ctx.moveTo(gx, padT);
@@ -1347,7 +1767,8 @@ export class CosmoEvolutionModal {
 
     const tMin = 0.0;
     const tMax = 14.0;
-    const yMax = Math.ceil(Math.max(12.8, d.actual_log10_m_vir_z0 + 0.4));
+    const safeActualLogMvir = Number.isFinite(d.actual_log10_m_vir_z0) ? d.actual_log10_m_vir_z0 : 12.4;
+    const yMax = Math.max(13, Math.min(18, Math.ceil(Math.max(12.8, safeActualLogMvir + 0.4))));
     const yMin = Math.max(6.5, yMax - 5.8);
 
     const toX = (tg: number) => pad.l + ((tg - tMin) / (tMax - tMin)) * pw;
@@ -1377,7 +1798,7 @@ export class CosmoEvolutionModal {
     ctx.clip();
 
     // Dekel & Birnboim M_shock horizontal line
-    if (this.showShockMarker) {
+    if (this.showShockMarker && Number.isFinite(d.log10_m_shock)) {
       const sy = toY(d.log10_m_shock);
       ctx.save();
       ctx.strokeStyle = t.rose;
@@ -1418,12 +1839,22 @@ export class CosmoEvolutionModal {
       ctx.lineWidth = ser.width;
       if (ser.dash) ctx.setLineDash(ser.dash);
       ctx.beginPath();
-      d.steps.forEach((s, i) => {
+      let started = false;
+      for (const s of d.steps) {
+        const val = ser.get(s);
+        if (!Number.isFinite(s.t_univ_gyr) || !Number.isFinite(val)) {
+          started = false;
+          continue;
+        }
         const x = toX(s.t_univ_gyr);
-        const y = toY(ser.get(s));
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        const y = toY(val);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     }
@@ -1433,7 +1864,9 @@ export class CosmoEvolutionModal {
     this.drawEpochCursorLine(ctx, cx, pad.t, ph, t);
     if (this.showEpochCursor) {
       for (const ser of series) {
-        const cy = toY(ser.get(active));
+        const val = ser.get(active);
+        if (!Number.isFinite(val)) continue;
+        const cy = toY(val);
         if (cy >= pad.t && cy <= pad.t + ph) {
           ctx.fillStyle = ser.color;
           ctx.strokeStyle = t.panelBg;
@@ -1589,7 +2022,10 @@ export class CosmoEvolutionModal {
 
     const cumPrev = new Array<number>(d.steps.length).fill(0);
     for (const layer of layers) {
-      const cumNext = d.steps.map((s, i) => Math.min(1.04, cumPrev[i] + layer.get(s)));
+      const cumNext = d.steps.map((s, i) => {
+        const v = layer.get(s);
+        return Math.min(1.04, cumPrev[i] + (Number.isFinite(v) ? Math.max(0, v) : 0));
+      });
       ctx.fillStyle = layer.fill;
       ctx.beginPath();
       d.steps.forEach((s, i) => {
@@ -1724,9 +2160,10 @@ export class CosmoEvolutionModal {
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
+    const safePeakSfr = Number.isFinite(d.peak_sfr_msun_yr) ? d.peak_sfr_msun_yr : 1.0;
     const maxLogSfr = Math.max(
       1.6,
-      Math.ceil(Math.log10(Math.max(1.0, d.peak_sfr_msun_yr)) + 0.6),
+      Math.min(6.0, Math.ceil(Math.log10(Math.max(1.0, safePeakSfr)) + 0.6)),
     );
     const minLogSfr = maxLogSfr - 4.8;
 
@@ -1756,48 +2193,62 @@ export class CosmoEvolutionModal {
 
     // Speagle+14 SFMS +-0.3 dex band & curve
     if (this.showSfmsBands) {
-      ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.14)';
-      ctx.beginPath();
-      d.steps.forEach((s, i) => {
-        const x = toX(s.t_univ_gyr);
-        const y = toY(Math.log10(Math.max(1e-5, s.sfms_speagle14_sfr)) + 0.3);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      for (let i = d.steps.length - 1; i >= 0; i--) {
-        const s = d.steps[i];
-        ctx.lineTo(
-          toX(s.t_univ_gyr),
-          toY(Math.log10(Math.max(1e-5, s.sfms_speagle14_sfr)) - 0.3),
-        );
-      }
-      ctx.closePath();
-      ctx.fill();
+      const s14Steps = d.steps.filter(
+        (s) => Number.isFinite(s.t_univ_gyr) && Number.isFinite(s.sfms_speagle14_sfr),
+      );
+      if (s14Steps.length > 0) {
+        ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.14)';
+        ctx.beginPath();
+        s14Steps.forEach((s, i) => {
+          const x = toX(s.t_univ_gyr);
+          const y = toY(Math.log10(Math.max(1e-5, s.sfms_speagle14_sfr)) + 0.3);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        for (let i = s14Steps.length - 1; i >= 0; i--) {
+          const s = s14Steps[i];
+          ctx.lineTo(
+            toX(s.t_univ_gyr),
+            toY(Math.log10(Math.max(1e-5, s.sfms_speagle14_sfr)) - 0.3),
+          );
+        }
+        ctx.closePath();
+        ctx.fill();
 
-      // Speagle+14 median
-      ctx.strokeStyle = t.cyan;
-      ctx.lineWidth = 1.6;
-      ctx.setLineDash([5, 3]);
-      ctx.beginPath();
-      d.steps.forEach((s, i) => {
-        const x = toX(s.t_univ_gyr);
-        const y = toY(Math.log10(Math.max(1e-5, s.sfms_speagle14_sfr)));
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
+        // Speagle+14 median
+        ctx.strokeStyle = t.cyan;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([5, 3]);
+        ctx.beginPath();
+        s14Steps.forEach((s, i) => {
+          const x = toX(s.t_univ_gyr);
+          const y = toY(Math.log10(Math.max(1e-5, s.sfms_speagle14_sfr)));
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      }
 
       // Popesso+23 bent SFMS
       ctx.strokeStyle = t.violet;
       ctx.lineWidth = 1.5;
       ctx.setLineDash([2, 3]);
       ctx.beginPath();
-      d.steps.forEach((s, i) => {
+      let p23Started = false;
+      for (const s of d.steps) {
+        if (!Number.isFinite(s.t_univ_gyr) || !Number.isFinite(s.sfms_popesso23_sfr)) {
+          p23Started = false;
+          continue;
+        }
         const x = toX(s.t_univ_gyr);
         const y = toY(Math.log10(Math.max(1e-5, s.sfms_popesso23_sfr)));
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!p23Started) {
+          ctx.moveTo(x, y);
+          p23Started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -1807,13 +2258,27 @@ export class CosmoEvolutionModal {
     ctx.lineWidth = 1.35;
     ctx.setLineDash([6, 4]);
     ctx.beginPath();
-    d.steps.forEach((s, i) => {
+    let qStarted = false;
+    for (const s of d.steps) {
+      if (
+        !Number.isFinite(s.t_univ_gyr) ||
+        !Number.isFinite(s.t_hubble_gyr) ||
+        s.t_hubble_gyr <= 0 ||
+        !Number.isFinite(s.m_star_msun)
+      ) {
+        qStarted = false;
+        continue;
+      }
       const sfrQ = Math.max(1e-5, (0.2 / s.t_hubble_gyr) * s.m_star_msun * 1e-9);
       const x = toX(s.t_univ_gyr);
       const y = toY(Math.log10(sfrQ));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!qStarted) {
+        ctx.moveTo(x, y);
+        qStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.setLineDash([]);
 
@@ -1821,47 +2286,59 @@ export class CosmoEvolutionModal {
     ctx.strokeStyle = t.emerald;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    d.steps.forEach((s, i) => {
+    let sfrStarted = false;
+    for (const s of d.steps) {
+      if (!Number.isFinite(s.t_univ_gyr) || !Number.isFinite(s.sfr_msun_yr)) {
+        sfrStarted = false;
+        continue;
+      }
       const x = toX(s.t_univ_gyr);
       const y = toY(Math.log10(Math.max(1e-5, s.sfr_msun_yr)));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!sfrStarted) {
+        ctx.moveTo(x, y);
+        sfrStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Quenching vertical marker if galaxy quenches
-    if (d.z_quench !== null) {
-      let qStep = d.steps[d.steps.length - 1];
+    if (d.z_quench !== null && Number.isFinite(d.z_quench) && d.steps.length > 0) {
+      let qStep: CosmoEvoStep | null = null;
       let bestD = Infinity;
       for (const s of d.steps) {
+        if (!Number.isFinite(s.z) || !Number.isFinite(s.t_univ_gyr)) continue;
         const diff = Math.abs(s.z - d.z_quench);
         if (diff < bestD) {
           bestD = diff;
           qStep = s;
         }
       }
-      const qx = toX(qStep.t_univ_gyr);
-      ctx.strokeStyle = t.rose;
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.moveTo(qx, pad.t);
-      ctx.lineTo(qx, pad.t + ph);
-      ctx.stroke();
-      drawMathText(ctx, `z_{quench} = ${d.z_quench.toFixed(2)}`, Math.min(pad.l + pw - 96, qx + 6), pad.t + 16, {
-        align: 'left',
-        baseline: 'middle',
-        size: 10.5,
-        weight: 700,
-        color: t.rose,
-        family: UI_SANS,
-      });
+      if (qStep) {
+        const qx = toX(qStep.t_univ_gyr);
+        ctx.strokeStyle = t.rose;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(qx, pad.t);
+        ctx.lineTo(qx, pad.t + ph);
+        ctx.stroke();
+        drawMathText(ctx, `z_{quench} = ${d.z_quench.toFixed(2)}`, Math.min(pad.l + pw - 96, qx + 6), pad.t + 16, {
+          align: 'left',
+          baseline: 'middle',
+          size: 10.5,
+          weight: 700,
+          color: t.rose,
+          family: UI_SANS,
+        });
+      }
     }
 
     // Live epoch cursor & dot
     const cx = toX(active.t_univ_gyr);
-    const cy = toY(Math.log10(Math.max(1e-5, active.sfr_msun_yr)));
     this.drawEpochCursorLine(ctx, cx, pad.t, ph, t);
-    if (this.showEpochCursor) {
+    if (this.showEpochCursor && Number.isFinite(active.sfr_msun_yr)) {
+      const cy = toY(Math.log10(Math.max(1e-5, active.sfr_msun_yr)));
       ctx.fillStyle = t.emerald;
       ctx.strokeStyle = t.panelBg;
       ctx.lineWidth = 1.8;
@@ -2001,45 +2478,59 @@ export class CosmoEvolutionModal {
     ctx.clip();
 
     if (this.showShmrBenchmarks) {
-      // Behroozi+19 z=0 shaded +-0.18 dex band
-      ctx.fillStyle = t.isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(96, 165, 250, 0.15)';
-      ctx.beginPath();
-      d.shmr_curve.forEach((p, i) => {
-        const x = toX(p.log10_m_vir);
-        const y = toY(Math.log10(Math.max(1e-4, p.behroozi19_z0)) + 0.18);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      for (let i = d.shmr_curve.length - 1; i >= 0; i--) {
-        const p = d.shmr_curve[i];
-        ctx.lineTo(toX(p.log10_m_vir), toY(Math.log10(Math.max(1e-4, p.behroozi19_z0)) - 0.18));
-      }
-      ctx.closePath();
-      ctx.fill();
+      const b19z0 = d.shmr_curve.filter(
+        (p) => Number.isFinite(p.log10_m_vir) && Number.isFinite(p.behroozi19_z0),
+      );
+      if (b19z0.length > 0) {
+        // Behroozi+19 z=0 shaded +-0.18 dex band
+        ctx.fillStyle = t.isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(96, 165, 250, 0.15)';
+        ctx.beginPath();
+        b19z0.forEach((p, i) => {
+          const x = toX(p.log10_m_vir);
+          const y = toY(Math.log10(Math.max(1e-4, p.behroozi19_z0)) + 0.18);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        for (let i = b19z0.length - 1; i >= 0; i--) {
+          const p = b19z0[i];
+          ctx.lineTo(toX(p.log10_m_vir), toY(Math.log10(Math.max(1e-4, p.behroozi19_z0)) - 0.18));
+        }
+        ctx.closePath();
+        ctx.fill();
 
-      // Behroozi+19 z=0
-      ctx.strokeStyle = t.blue;
-      ctx.lineWidth = 2.0;
-      ctx.beginPath();
-      d.shmr_curve.forEach((p, i) => {
-        const x = toX(p.log10_m_vir);
-        const y = toY(Math.log10(Math.max(1e-4, p.behroozi19_z0)));
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.stroke();
+        // Behroozi+19 z=0
+        ctx.strokeStyle = t.blue;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        b19z0.forEach((p, i) => {
+          const x = toX(p.log10_m_vir);
+          const y = toY(Math.log10(Math.max(1e-4, p.behroozi19_z0)));
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+      }
 
       // Behroozi+19 z=2
       ctx.strokeStyle = t.cyan;
       ctx.lineWidth = 1.5;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
-      d.shmr_curve.forEach((p, i) => {
+      let b2Started = false;
+      for (const p of d.shmr_curve) {
+        if (!Number.isFinite(p.log10_m_vir) || !Number.isFinite(p.behroozi19_z2)) {
+          b2Started = false;
+          continue;
+        }
         const x = toX(p.log10_m_vir);
         const y = toY(Math.log10(Math.max(1e-4, p.behroozi19_z2)));
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!b2Started) {
+          ctx.moveTo(x, y);
+          b2Started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
 
       // Moster+18 z=0
@@ -2047,12 +2538,21 @@ export class CosmoEvolutionModal {
       ctx.lineWidth = 1.5;
       ctx.setLineDash([2, 3]);
       ctx.beginPath();
-      d.shmr_curve.forEach((p, i) => {
+      let m18Started = false;
+      for (const p of d.shmr_curve) {
+        if (!Number.isFinite(p.log10_m_vir) || !Number.isFinite(p.moster18_z0)) {
+          m18Started = false;
+          continue;
+        }
         const x = toX(p.log10_m_vir);
         const y = toY(Math.log10(Math.max(1e-4, p.moster18_z0)));
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!m18Started) {
+          ctx.moveTo(x, y);
+          m18Started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -2061,26 +2561,37 @@ export class CosmoEvolutionModal {
     ctx.strokeStyle = t.accent;
     ctx.lineWidth = 2.8;
     ctx.beginPath();
-    d.steps.forEach((s, i) => {
+    let trackStarted = false;
+    for (const s of d.steps) {
+      if (!Number.isFinite(s.log10_m_vir) || !Number.isFinite(s.shmr_fstar)) {
+        trackStarted = false;
+        continue;
+      }
       const x = toX(s.log10_m_vir);
       const y = toY(Math.log10(Math.max(1e-4, s.shmr_fstar)));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!trackStarted) {
+        ctx.moveTo(x, y);
+        trackStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Mark z=0 endpoint star
-    const last = d.steps[d.steps.length - 1];
-    ctx.fillStyle = t.rose;
-    ctx.strokeStyle = t.panelBg;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(toX(last.log10_m_vir), toY(Math.log10(Math.max(1e-4, last.shmr_fstar))), 5.0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+    const last = d.steps.length > 0 ? d.steps[d.steps.length - 1] : null;
+    if (last && Number.isFinite(last.log10_m_vir) && Number.isFinite(last.shmr_fstar)) {
+      ctx.fillStyle = t.rose;
+      ctx.strokeStyle = t.panelBg;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(toX(last.log10_m_vir), toY(Math.log10(Math.max(1e-4, last.shmr_fstar))), 5.0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     // Active scrubber epoch marker
-    if (this.showEpochCursor) {
+    if (this.showEpochCursor && Number.isFinite(active.log10_m_vir) && Number.isFinite(active.shmr_fstar)) {
       const ax = toX(active.log10_m_vir);
       const ay = toY(Math.log10(Math.max(1e-4, active.shmr_fstar)));
       ctx.fillStyle = t.accent;
@@ -2195,9 +2706,10 @@ export class CosmoEvolutionModal {
 
     let maxRate = 1.0;
     for (const s of d.steps) {
-      maxRate = Math.max(maxRate, s.mdot_cold_msun_yr, s.mdot_hot_msun_yr);
+      if (Number.isFinite(s.mdot_cold_msun_yr)) maxRate = Math.max(maxRate, s.mdot_cold_msun_yr);
+      if (Number.isFinite(s.mdot_hot_msun_yr)) maxRate = Math.max(maxRate, s.mdot_hot_msun_yr);
     }
-    const yMax = Math.ceil(Math.log10(maxRate) + 0.5);
+    const yMax = Math.max(0.5, Math.min(6.0, Math.ceil(Math.log10(Math.max(1.0, maxRate)) + 0.5)));
     const yMin = yMax - 4.5;
 
     const toX = (tg: number) => pad.l + (tg / 14.0) * pw;
@@ -2229,24 +2741,42 @@ export class CosmoEvolutionModal {
     ctx.strokeStyle = t.cyan;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
-    d.steps.forEach((s, i) => {
+    let coldStarted = false;
+    for (const s of d.steps) {
+      if (!Number.isFinite(s.t_univ_gyr) || !Number.isFinite(s.mdot_cold_msun_yr)) {
+        coldStarted = false;
+        continue;
+      }
       const x = toX(s.t_univ_gyr);
       const y = toYRate(Math.log10(Math.max(1e-4, s.mdot_cold_msun_yr)));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!coldStarted) {
+        ctx.moveTo(x, y);
+        coldStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Hot virial-shock accretion rate
     ctx.strokeStyle = t.orange;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
-    d.steps.forEach((s, i) => {
+    let hotStarted = false;
+    for (const s of d.steps) {
+      if (!Number.isFinite(s.t_univ_gyr) || !Number.isFinite(s.mdot_hot_msun_yr)) {
+        hotStarted = false;
+        continue;
+      }
       const x = toX(s.t_univ_gyr);
       const y = toYRate(Math.log10(Math.max(1e-4, s.mdot_hot_msun_yr)));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!hotStarted) {
+        ctx.moveTo(x, y);
+        hotStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Secondary-axis cold fraction f_cold(t) dashed curve
@@ -2254,53 +2784,70 @@ export class CosmoEvolutionModal {
     ctx.lineWidth = 1.8;
     ctx.setLineDash([5, 3]);
     ctx.beginPath();
-    d.steps.forEach((s, i) => {
+    let fcStarted = false;
+    for (const s of d.steps) {
+      if (!Number.isFinite(s.t_univ_gyr) || !Number.isFinite(s.f_cold)) {
+        fcStarted = false;
+        continue;
+      }
       const x = toX(s.t_univ_gyr);
       const y = toYFrac(s.f_cold);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!fcStarted) {
+        ctx.moveTo(x, y);
+        fcStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.setLineDash([]);
 
     // Shock crossing marker
-    if (this.showShockMarker && d.z_shock_crossing !== null) {
-      let sStep = d.steps[0];
+    if (this.showShockMarker && d.z_shock_crossing !== null && Number.isFinite(d.z_shock_crossing) && d.steps.length > 0) {
+      let sStep: CosmoEvoStep | null = null;
       let bestD = Infinity;
       for (const s of d.steps) {
+        if (!Number.isFinite(s.z) || !Number.isFinite(s.t_univ_gyr)) continue;
         const diff = Math.abs(s.z - d.z_shock_crossing);
         if (diff < bestD) {
           bestD = diff;
           sStep = s;
         }
       }
-      const sx = toX(sStep.t_univ_gyr);
-      ctx.strokeStyle = t.rose;
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([4, 3]);
-      ctx.beginPath();
-      ctx.moveTo(sx, pad.t);
-      ctx.lineTo(sx, pad.t + ph);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      drawMathText(
-        ctx,
-        `Shock z = ${d.z_shock_crossing.toFixed(2)}`,
-        Math.min(pad.l + pw - 86, sx + 6),
-        pad.t + 16,
-        { align: 'left', baseline: 'middle', size: 10, weight: 700, color: t.rose, family: UI_SANS },
-      );
+      if (sStep) {
+        const sx = toX(sStep.t_univ_gyr);
+        ctx.strokeStyle = t.rose;
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        ctx.moveTo(sx, pad.t);
+        ctx.lineTo(sx, pad.t + ph);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        drawMathText(
+          ctx,
+          `Shock z = ${d.z_shock_crossing.toFixed(2)}`,
+          Math.min(pad.l + pw - 86, sx + 6),
+          pad.t + 16,
+          { align: 'left', baseline: 'middle', size: 10, weight: 700, color: t.rose, family: UI_SANS },
+        );
+      }
     }
 
     // Live epoch cursor
     const cx = toX(active.t_univ_gyr);
     this.drawEpochCursorLine(ctx, cx, pad.t, ph, t);
     if (this.showEpochCursor) {
-      const dots: Array<[number, string]> = [
-        [toYRate(Math.log10(Math.max(1e-4, active.mdot_cold_msun_yr))), t.cyan],
-        [toYRate(Math.log10(Math.max(1e-4, active.mdot_hot_msun_yr))), t.orange],
-        [toYFrac(active.f_cold), t.teal],
-      ];
+      const dots: Array<[number, string]> = [];
+      if (Number.isFinite(active.mdot_cold_msun_yr)) {
+        dots.push([toYRate(Math.log10(Math.max(1e-4, active.mdot_cold_msun_yr))), t.cyan]);
+      }
+      if (Number.isFinite(active.mdot_hot_msun_yr)) {
+        dots.push([toYRate(Math.log10(Math.max(1e-4, active.mdot_hot_msun_yr))), t.orange]);
+      }
+      if (Number.isFinite(active.f_cold)) {
+        dots.push([toYFrac(active.f_cold), t.teal]);
+      }
       for (const [cy, col] of dots) {
         if (cy >= pad.t && cy <= pad.t + ph) {
           ctx.fillStyle = col;
@@ -2487,7 +3034,10 @@ export class CosmoEvolutionModal {
 
     const cumPrev = new Array<number>(d.steps.length).fill(0);
     for (const layer of mLayers) {
-      const cumNext = d.steps.map((s, i) => Math.min(1.0, cumPrev[i] + layer.get(s)));
+      const cumNext = d.steps.map((s, i) => {
+        const v = layer.get(s);
+        return Math.min(1.0, cumPrev[i] + (Number.isFinite(v) ? Math.max(0, v) : 0));
+      });
       ctx.fillStyle = layer.fill;
       ctx.beginPath();
       d.steps.forEach((s, i) => {
@@ -2519,37 +3069,48 @@ export class CosmoEvolutionModal {
     ctx.strokeStyle = t.text;
     ctx.lineWidth = 2.3;
     ctx.beginPath();
-    d.steps.forEach((s, i) => {
+    let fzStarted = false;
+    for (const s of d.steps) {
+      if (!Number.isFinite(s.t_univ_gyr) || !Number.isFinite(s.f_z_retained)) {
+        fzStarted = false;
+        continue;
+      }
       const x = toX(s.t_univ_gyr);
       const y = toY(s.f_z_retained);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!fzStarted) {
+        ctx.moveTo(x, y);
+        fzStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Peeples+14 total retention reference line (0.72)
-    const py = toY(d.peeples14_budget.f_z_retained_total);
-    ctx.save();
-    ctx.strokeStyle = t.amber;
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([6, 4]);
-    ctx.beginPath();
-    ctx.moveTo(pad.l, py);
-    ctx.lineTo(pad.l + pw, py);
-    ctx.stroke();
-    ctx.restore();
-    drawMathText(
-      ctx,
-      `Peeples+14 L* Retained (${Math.round(d.peeples14_budget.f_z_retained_total * 100)}%)`,
-      pad.l + 8,
-      py - 4,
-      { align: 'left', baseline: 'bottom', size: 10, weight: 700, color: t.amber, family: UI_SANS },
-    );
+    if (Number.isFinite(d.peeples14_budget.f_z_retained_total)) {
+      const py = toY(d.peeples14_budget.f_z_retained_total);
+      ctx.save();
+      ctx.strokeStyle = t.amber;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(pad.l, py);
+      ctx.lineTo(pad.l + pw, py);
+      ctx.stroke();
+      ctx.restore();
+      drawMathText(
+        ctx,
+        `Peeples+14 L* Retained (${Math.round(d.peeples14_budget.f_z_retained_total * 100)}%)`,
+        pad.l + 8,
+        py - 4,
+        { align: 'left', baseline: 'bottom', size: 10, weight: 700, color: t.amber, family: UI_SANS },
+      );
+    }
 
     // Live epoch cursor
     const cx = toX(active.t_univ_gyr);
     this.drawEpochCursorLine(ctx, cx, pad.t, ph, t);
-    if (this.showEpochCursor) {
+    if (this.showEpochCursor && Number.isFinite(active.f_z_retained)) {
       ctx.fillStyle = t.accent;
       ctx.strokeStyle = t.panelBg;
       ctx.lineWidth = 1.8;
@@ -2676,14 +3237,9 @@ export class CosmoEvolutionModal {
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
+    this.disposed = true;
     this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this.unsubStore?.();
-    this.unsubStore = null;
-    this.el.remove();
+    this.dispose();
+    this.el?.remove?.();
   }
 }
