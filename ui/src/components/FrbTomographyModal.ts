@@ -5,12 +5,48 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
-import { downloadTextFile } from '../lib/exportUtils';
+import { copyTextToClipboard, downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type FrbTabId = 'macquart' | 'halo' | 'partition' | 'catalog';
+
+const FRB_TAB_IDS = new Set<FrbTabId>(['macquart', 'halo', 'partition', 'catalog']);
+
+function finiteOr(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function clampFinite(v: unknown, min: number, max: number, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.max(min, Math.min(max, v));
+}
+
+function safeFixed(v: unknown, digits: number, fallback = '--'): string {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : fallback;
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'name' in err &&
+      (err as { name?: unknown }).name === 'AbortError',
+  );
+}
+
+function formatErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  let clean = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    clean += code <= 0x1f || code === 0x7f ? ' ' : raw[i];
+  }
+  const trimmed = clean.trim() || 'Unknown error';
+  return trimmed.length > 240 ? `${trimmed.slice(0, 237)}...` : trimmed;
+}
 
 interface MacquartCurvePoint {
   z: number;
@@ -217,10 +253,8 @@ function regimeColor(id: string, light: boolean): string {
   }
 }
 
-let stylesInjected = false;
 function ensureStyles(): void {
-  if (stylesInjected || typeof document === 'undefined') return;
-  stylesInjected = true;
+  if (typeof document === 'undefined') return;
   if (document.getElementById('cgs-frb-tomography-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-frb-tomography-styles';
@@ -763,7 +797,9 @@ export class FrbTomographyModal {
   }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
+  private _unsubBackdropGuard: (() => void) | null = null;
   private _roTargetEl: Element | null = null;
+  private _pendingRafIds = new Set<number>();
   readonly el: HTMLElement;
   private openState = false;
   private activeTab: FrbTabId = 'macquart';
@@ -805,10 +841,34 @@ export class FrbTomographyModal {
     this.bindEvents();
 
     this._unsubStore = store.subscribe((_st, changed) => {
-      if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
-        requestAnimationFrame(() => this.redrawActiveTab());
+      if (!this.destroyed && this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this._scheduleRaf(() => this.redrawActiveTab());
       }
     });
+  }
+
+  private _scheduleRaf(fn: () => void): void {
+    if (this.destroyed) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      fn();
+      return;
+    }
+    let id = 0;
+    id = requestAnimationFrame(() => {
+      this._pendingRafIds.delete(id);
+      if (this.destroyed) return;
+      fn();
+    });
+    this._pendingRafIds.add(id);
+  }
+
+  private _cancelPendingRafs(): void {
+    if (typeof cancelAnimationFrame === 'function') {
+      for (const id of this._pendingRafIds) {
+        cancelAnimationFrame(id);
+      }
+    }
+    this._pendingRafIds.clear();
   }
 
   isOpen(): boolean {
@@ -816,12 +876,13 @@ export class FrbTomographyModal {
   }
 
   open(tab?: FrbTabId): void {
-    this.el.setAttribute('aria-hidden', 'false');
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && FRB_TAB_IDS.has(tab)) this.activeTab = tab;
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.syncTabVisibility();
     if (!this.macquartData || this.dirtyMacquart) {
@@ -830,11 +891,15 @@ export class FrbTomographyModal {
     if (!this.haloData || this.dirtyHalo) {
       void this.fetchHaloProfile();
     }
-    requestAnimationFrame(() => {
-      this.el.querySelector<HTMLElement>('.frb-card')?.focus({ preventScroll: true });
+    this._scheduleRaf(() => {
+      if (!this.openState) return;
+      const active = typeof document !== 'undefined' ? document.activeElement : null;
+      if (!active || !this.el.contains(active)) {
+        this.el.querySelector<HTMLElement>('.frb-card')?.focus({ preventScroll: true });
+      }
       this.redrawActiveTab();
     });
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   private destroyed = false;
@@ -855,11 +920,15 @@ export class FrbTomographyModal {
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this._cancelPendingRafs();
+    if (this.macquartAbortController !== null) this.dirtyMacquart = true;
+    if (this.haloAbortController !== null) this.dirtyHalo = true;
     this.abortPendingRequests();
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.hoverFrb = null;
     this.el.setAttribute('aria-hidden', 'true');
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
@@ -873,26 +942,32 @@ export class FrbTomographyModal {
   }
 
   private renderShell(): void {
+    const fDStr = safeFixed(this.fD, 2, '0.83');
+    const fFbStr = safeFixed(this.fFeedback, 2, '0.32');
+    const dmHostStr = safeFixed(this.dmHostRest, 0, '100');
+    const logMStr = safeFixed(this.logM200c, 1, '12.0');
+    const zHaloStr = safeFixed(this.zHalo, 2, '0.00');
+    const freqStr = safeFixed(this.freqGhz, 1, '1.0');
     this.el.innerHTML = `
       <div class="frb-card" tabindex="-1" role="dialog" aria-modal="true" aria-label="FRB Dispersion Measure, Macquart Relation and Missing Baryons Tomography Lab">
         <div class="frb-header">
           <div class="frb-title-group">
-            <span class="frb-icon-badge">${iconSvg('radio-dish', 14)}</span>
+            <span class="frb-icon-badge" aria-hidden="true">${iconSvg('radio-dish', 14)}</span>
             <h2 class="frb-title">FRB Tomography &amp; Missing-Baryons Lab</h2>
             <span class="frb-badge-pill" data-slot="header-pill">Planck18\u2003Macquart+20\u2003FLIMFLAM DR1</span>
           </div>
           <div class="frb-header-right">
             <div class="frb-tabs" role="tablist" aria-label="FRB Tomography Lab Views">
-              <button type="button" class="frb-tab-btn active" role="tab" tabindex="0" data-tab="macquart" data-cursor="pointer"
+              <button type="button" class="frb-tab-btn active" role="tab" id="frb-tab-macquart" aria-selected="true" aria-controls="frb-panel-macquart" tabindex="0" data-tab="macquart" data-cursor="pointer"
                 data-tip-title="Macquart Relation"
                 data-tip="Extragalactic DM vs redshift with exact Planck18 cosmic dispersion PDF scatter bands.">1. Macquart</button>
-              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="halo" data-cursor="pointer"
+              <button type="button" class="frb-tab-btn" role="tab" id="frb-tab-halo" aria-selected="false" aria-controls="frb-panel-halo" tabindex="-1" data-tab="halo" data-cursor="pointer"
                 data-tip-title="CGM Halo Excess and Feedback"
                 data-tip="Ray-traced active snapshot DM(halo)(ρ/R₂₀₀) vs No-Feedback, mNFW, TNG, FIRE-2, and SIMBA-Jet.">2. CGM Halo</button>
-              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="partition" data-cursor="pointer"
+              <button type="button" class="frb-tab-btn" role="tab" id="frb-tab-partition" aria-selected="false" aria-controls="frb-panel-partition" tabindex="-1" data-tab="partition" data-cursor="pointer"
                 data-tip-title="Cosmic Baryon Partition"
                 data-tip="2D Bayesian posterior over (f_IGM, f_CGM) with FLIMFLAM DR1 and Connor+25 constraints.">3. Baryon Partition</button>
-              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="catalog" data-cursor="pointer"
+              <button type="button" class="frb-tab-btn" role="tab" id="frb-tab-catalog" aria-selected="false" aria-controls="frb-panel-catalog" tabindex="-1" data-tab="catalog" data-cursor="pointer"
                 data-tip-title="Localized FRBs and RM / Scattering"
                 data-tip="Filterable benchmark catalog with Faraday RM vs DM, turbulent scattering vs frequency, and CSV/LaTeX/BibTeX export.">4. Catalog &amp; RM</button>
             </div>
@@ -908,26 +983,26 @@ export class FrbTomographyModal {
           <div class="frb-controls">
             <label class="frb-slider" data-tip-title="Diffuse Baryon Fraction" data-tip="Total diffuse ionized baryon fraction f_d = f_IGM + f_CGM (Planck18 fiducial 0.83).">
               <span>${formatMathHtml('$f_d$')}</span>
-              <input type="range" min="0.45" max="0.96" step="0.01" value="${this.fD}" data-slider="f_d" data-cursor="pointer" />
-              <span class="frb-mono" data-val="f_d">${this.fD.toFixed(2)}</span>
+              <input type="range" min="0.45" max="0.96" step="0.01" value="${fDStr}" data-slider="f_d" data-cursor="pointer" aria-label="Diffuse baryon fraction" />
+              <span class="frb-mono" data-val="f_d">${fDStr}</span>
             </label>
             <label class="frb-slider" data-tip-title="Feedback Fluctuation Parameter F" data-tip="Macquart scatter sigma_DM = F / sqrt(z); larger F implies stronger halo clumping / weaker AGN expulsion.">
               <span>${formatMathHtml('$F$')}</span>
-              <input type="range" min="0.06" max="0.60" step="0.01" value="${this.fFeedback}" data-slider="f_feedback" data-cursor="pointer" />
-              <span class="frb-mono" data-val="f_feedback" role="status" aria-live="polite">${this.fFeedback.toFixed(2)}</span>
+              <input type="range" min="0.06" max="0.60" step="0.01" value="${fFbStr}" data-slider="f_feedback" data-cursor="pointer" aria-label="Feedback fluctuation parameter" />
+              <span class="frb-mono" data-val="f_feedback">${fFbStr}</span>
             </label>
             <label class="frb-slider" data-tip-title="Rest-Frame Host DM" data-tip="Median host-galaxy rest-frame dispersion measure divided by (1 + z) in observer frame.">
               <span>${formatMathHtml('$\\mathrm{DM}_{\\rm host}$')}</span>
-              <input type="range" min="0" max="280" step="5" value="${this.dmHostRest}" data-slider="dm_host" data-cursor="pointer" />
-              <span class="frb-mono" data-val="dm_host">${this.dmHostRest.toFixed(0)}</span>
+              <input type="range" min="0" max="280" step="5" value="${dmHostStr}" data-slider="dm_host" data-cursor="pointer" aria-label="Rest-frame host dispersion measure" />
+              <span class="frb-mono" data-val="dm_host">${dmHostStr}</span>
             </label>
           </div>
           <div class="frb-chip-row" data-slot="macquart-surveys">
-            <button type="button" class="frb-chip active" data-survey="ALL" data-cursor="pointer">All Surveys</button>
-            <button type="button" class="frb-chip" data-survey="Macquart+20" data-cursor="pointer">Macquart+20</button>
-            <button type="button" class="frb-chip" data-survey="FLIMFLAM DR1" data-cursor="pointer">FLIMFLAM DR1</button>
-            <button type="button" class="frb-chip" data-survey="DSA-110" data-cursor="pointer">DSA-110</button>
-            <button type="button" class="frb-chip" data-survey="ASKAP/CRAFT" data-cursor="pointer">CRAFT</button>
+            <button type="button" class="frb-chip active" aria-pressed="true" data-survey="ALL" data-cursor="pointer">All Surveys</button>
+            <button type="button" class="frb-chip" aria-pressed="false" data-survey="Macquart+20" data-cursor="pointer">Macquart+20</button>
+            <button type="button" class="frb-chip" aria-pressed="false" data-survey="FLIMFLAM DR1" data-cursor="pointer">FLIMFLAM DR1</button>
+            <button type="button" class="frb-chip" aria-pressed="false" data-survey="DSA-110" data-cursor="pointer">DSA-110</button>
+            <button type="button" class="frb-chip" aria-pressed="false" data-survey="ASKAP/CRAFT" data-cursor="pointer">CRAFT</button>
           </div>
         </div>
 
@@ -936,18 +1011,18 @@ export class FrbTomographyModal {
           <div class="frb-controls">
             <label class="frb-slider" data-tip-title="Halo Virial Mass" data-tip="log₁₀(M₂₀₀c / M☉) for analytical feedback models (dwarf CGM to massive clusters).">
               <span>${formatMathHtml('$\\log M_{200c}$')}</span>
-              <input type="range" min="11.2" max="14.8" step="0.1" value="${this.logM200c}" data-slider="log_m200c" data-cursor="pointer" />
-              <span class="frb-mono" data-val="log_m200c">${this.logM200c.toFixed(1)}</span>
+              <input type="range" min="11.2" max="14.8" step="0.1" value="${logMStr}" data-slider="log_m200c" data-cursor="pointer" aria-label="Halo virial mass log10 M200c" />
+              <span class="frb-mono" data-val="log_m200c">${logMStr}</span>
             </label>
             <label class="frb-slider" data-tip-title="Foreground Halo Redshift" data-tip="Redshift z_h of intervening foreground halo (scales DM by 1/(1+z) and RM by 1/(1+z)^2).">
               <span>${formatMathHtml('$z_{\\rm halo}$')}</span>
-              <input type="range" min="0.0" max="1.2" step="0.05" value="${this.zHalo}" data-slider="z_halo" data-cursor="pointer" />
-              <span class="frb-mono" data-val="z_halo">${this.zHalo.toFixed(2)}</span>
+              <input type="range" min="0.0" max="1.2" step="0.05" value="${zHaloStr}" data-slider="z_halo" data-cursor="pointer" aria-label="Foreground halo redshift" />
+              <span class="frb-mono" data-val="z_halo">${zHaloStr}</span>
             </label>
             <label class="frb-slider" data-tip-title="Observing Frequency" data-tip="Radio frequency for turbulent scattering tau_sc(nu) proportional to SM^(6/5) nu^(-4.4).">
               <span>${formatMathHtml('$\\nu$')} [GHz]</span>
-              <input type="range" min="0.4" max="2.0" step="0.1" value="${this.freqGhz}" data-slider="freq_ghz" data-cursor="pointer" />
-              <span class="frb-mono" data-val="freq_ghz">${this.freqGhz.toFixed(1)}</span>
+              <input type="range" min="0.4" max="2.0" step="0.1" value="${freqStr}" data-slider="freq_ghz" data-cursor="pointer" aria-label="Observing frequency in GHz" />
+              <span class="frb-mono" data-val="freq_ghz">${freqStr}</span>
             </label>
           </div>
           <div class="frb-controls">
@@ -1003,7 +1078,7 @@ export class FrbTomographyModal {
         <!-- Body Container -->
         <div class="frb-body">
           <!-- Pane 1: Macquart Relation -->
-          <div class="frb-col" data-pane="macquart" style="flex:1 1 auto;">
+          <div class="frb-col" role="tabpanel" id="frb-panel-macquart" aria-labelledby="frb-tab-macquart" data-pane="macquart" style="flex:1 1 auto;">
             <div class="frb-kpi-grid" data-slot="macquart-kpis">
               <div style="grid-column: 1 / -1;">
                 ${renderSkeletonCardStack({
@@ -1051,7 +1126,7 @@ export class FrbTomographyModal {
           </div>
 
           <!-- Pane 2: CGM Halo Profile & Feedback -->
-          <div class="frb-col frb-hidden" data-pane="halo" style="flex:1 1 auto;">
+          <div class="frb-col frb-hidden" role="tabpanel" id="frb-panel-halo" aria-labelledby="frb-tab-halo" data-pane="halo" style="flex:1 1 auto;">
             <div class="frb-kpi-grid" data-slot="halo-kpis">
               <div style="grid-column: 1 / -1;">
                 ${renderSkeletonCardStack({
@@ -1119,7 +1194,7 @@ export class FrbTomographyModal {
           </div>
 
           <!-- Pane 3: Cosmic Baryon Partition -->
-          <div class="frb-col frb-hidden" data-pane="partition" style="flex:1 1 auto;">
+          <div class="frb-col frb-hidden" role="tabpanel" id="frb-panel-partition" aria-labelledby="frb-tab-partition" data-pane="partition" style="flex:1 1 auto;">
             <div class="frb-kpi-grid" data-slot="partition-kpis">
               <div style="grid-column: 1 / -1;">
                 ${renderSkeletonCardStack({
@@ -1164,7 +1239,7 @@ export class FrbTomographyModal {
           </div>
 
           <!-- Pane 4: Localized FRBs & RM / Scattering -->
-          <div class="frb-col frb-hidden" data-pane="catalog" style="flex:1 1 auto;">
+          <div class="frb-col frb-hidden" role="tabpanel" id="frb-panel-catalog" aria-labelledby="frb-tab-catalog" data-pane="catalog" style="flex:1 1 auto;">
             <div class="frb-split-even" style="flex:0 0 47%; min-height:220px;">
               <div class="frb-panel">
                 <div class="frb-panel-head">
@@ -1222,36 +1297,38 @@ export class FrbTomographyModal {
           </div>
         </div>
 
-        <div class="frb-status-bar" role="status" aria-live="polite">
+        <div class="frb-status-bar">
           <span data-slot="status-left" role="status" aria-live="polite">Pure-Rust Planck18 FRB Tomography Engine ready</span>
-          <span class="frb-mono" data-slot="status-right" role="status" aria-live="polite">Esc to close</span>
+          <span class="frb-mono" data-slot="status-right">Esc to close</span>
         </div>
       </div>
     `;
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) this.close();
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
 
     this.el.querySelectorAll<HTMLButtonElement>('.frb-tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const next = btn.dataset.tab as FrbTabId | undefined;
-        if (!next || next === this.activeTab) return;
+        if (!next || !FRB_TAB_IDS.has(next) || next === this.activeTab) return;
         uisfx.play('select');
         this.activeTab = next;
         this.syncTabVisibility();
-        requestAnimationFrame(() => this.redrawActiveTab());
+        this._scheduleRaf(() => this.redrawActiveTab());
       });
     });
 
     const bindSlider = (
       key: string,
+      min: number,
+      max: number,
       onChange: (val: number) => void,
       fmt: (val: number) => string,
       target: 'macquart' | 'halo',
@@ -1260,27 +1337,33 @@ export class FrbTomographyModal {
       const readout = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
       if (!input) return;
       input.addEventListener('input', () => {
-        const v = Number.parseFloat(input.value);
-        if (!Number.isFinite(v)) return;
+        if (this.destroyed) return;
+        const raw = Number.parseFloat(input.value);
+        if (!Number.isFinite(raw)) return;
+        const v = clampFinite(raw, min, max, min);
+        if (v !== raw) input.value = String(v);
         onChange(v);
         if (readout) readout.textContent = fmt(v);
         this.scheduleFetch(target);
       });
     };
 
-    bindSlider('f_d', (v) => (this.fD = v), (v) => v.toFixed(2), 'macquart');
-    bindSlider('f_feedback', (v) => (this.fFeedback = v), (v) => v.toFixed(2), 'macquart');
-    bindSlider('dm_host', (v) => (this.dmHostRest = v), (v) => v.toFixed(0), 'macquart');
-    bindSlider('log_m200c', (v) => (this.logM200c = v), (v) => v.toFixed(1), 'halo');
-    bindSlider('z_halo', (v) => (this.zHalo = v), (v) => v.toFixed(2), 'halo');
-    bindSlider('freq_ghz', (v) => (this.freqGhz = v), (v) => v.toFixed(1), 'halo');
+    bindSlider('f_d', 0.45, 0.96, (v) => (this.fD = v), (v) => v.toFixed(2), 'macquart');
+    bindSlider('f_feedback', 0.06, 0.6, (v) => (this.fFeedback = v), (v) => v.toFixed(2), 'macquart');
+    bindSlider('dm_host', 0, 280, (v) => (this.dmHostRest = v), (v) => v.toFixed(0), 'macquart');
+    bindSlider('log_m200c', 11.2, 14.8, (v) => (this.logM200c = v), (v) => v.toFixed(1), 'halo');
+    bindSlider('z_halo', 0.0, 1.2, (v) => (this.zHalo = v), (v) => v.toFixed(2), 'halo');
+    bindSlider('freq_ghz', 0.4, 2.0, (v) => (this.freqGhz = v), (v) => v.toFixed(1), 'halo');
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-survey]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         uisfx.play('click');
         this.surveyFilter = btn.dataset.survey ?? 'ALL';
         this.el.querySelectorAll<HTMLButtonElement>('[data-survey]').forEach((b) => {
-          b.classList.toggle('active', b.dataset.survey === this.surveyFilter);
+          const active = b.dataset.survey === this.surveyFilter;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
         });
         this.renderCatalogTable();
         this.redrawActiveTab();
@@ -1288,12 +1371,14 @@ export class FrbTomographyModal {
     });
 
     this.el.querySelector('[data-action="refresh-halo"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       void this.fetchHaloProfile();
     });
 
     const searchInput = this.el.querySelector<HTMLInputElement>('[data-input="catalog-search"]');
     searchInput?.addEventListener('input', () => {
+      if (this.destroyed) return;
       this.catalogSearch = searchInput.value.trim().toLowerCase();
       this.renderCatalogTable();
       this.drawRmDmCanvas();
@@ -1301,26 +1386,36 @@ export class FrbTomographyModal {
 
     const fgCheck = this.el.querySelector<HTMLInputElement>('[data-check="fg-only"]');
     fgCheck?.addEventListener('change', () => {
+      if (this.destroyed) return;
       this.fgOnly = fgCheck.checked;
       this.renderCatalogTable();
       this.drawRmDmCanvas();
     });
 
     this.el.querySelectorAll('[data-action="export-csv"]').forEach((el) => {
-      el.addEventListener('click', () => void this.handleExport('csv'));
+      el.addEventListener('click', () => {
+        if (!this.destroyed) void this.handleExport('csv');
+      });
     });
     this.el.querySelectorAll('[data-action="export-latex"]').forEach((el) => {
-      el.addEventListener('click', () => void this.handleExport('latex'));
+      el.addEventListener('click', () => {
+        if (!this.destroyed) void this.handleExport('latex');
+      });
     });
     this.el.querySelectorAll('[data-action="copy-bibtex"]').forEach((el) => {
-      el.addEventListener('click', () => void this.handleExport('bibtex'));
+      el.addEventListener('click', () => {
+        if (!this.destroyed) void this.handleExport('bibtex');
+      });
     });
 
     // Interactive hover on Macquart canvas
     const mqCanvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="macquart"]');
     if (mqCanvas) {
-      mqCanvas.addEventListener('mousemove', (ev) => this.handleMacquartHover(ev, mqCanvas));
+      mqCanvas.addEventListener('mousemove', (ev) => {
+        if (!this.destroyed) this.handleMacquartHover(ev, mqCanvas);
+      });
       mqCanvas.addEventListener('mouseleave', () => {
+        if (this.destroyed) return;
         if (this.hoverFrb) {
           this.hoverFrb = null;
           this.drawMacquartCanvas();
@@ -1330,7 +1425,7 @@ export class FrbTomographyModal {
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openState) this.redrawActiveTab();
+        if (!this.destroyed && this.openState) this.redrawActiveTab();
       });
       const card = this.el.querySelector('.frb-card');
       if (card) this._roTargetEl = card;
@@ -1338,6 +1433,7 @@ export class FrbTomographyModal {
   }
 
   private scheduleFetch(target: 'macquart' | 'halo'): void {
+    if (this.destroyed) return;
     if (target === 'macquart') {
       this.dirtyMacquart = true;
     } else {
@@ -1348,9 +1444,11 @@ export class FrbTomographyModal {
     }
     this.debounceTimer = window.setTimeout(() => {
       this.debounceTimer = null;
-      if (target === 'macquart') {
+      if (this.destroyed) return;
+      if (this.dirtyMacquart) {
         void this.fetchMacquart();
-      } else {
+      }
+      if (this.dirtyHalo) {
         void this.fetchHaloProfile();
       }
     }, 90);
@@ -1410,9 +1508,9 @@ export class FrbTomographyModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          f_d: this.fD,
-          f_feedback: this.fFeedback,
-          dm_host_rest: this.dmHostRest,
+          f_d: clampFinite(this.fD, 0.45, 0.96, 0.83),
+          f_feedback: clampFinite(this.fFeedback, 0.06, 0.6, 0.32),
+          dm_host_rest: clampFinite(this.dmHostRest, 0, 280, 100),
           z_max: 1.55,
           n_z: 64,
           pdf_z: 0.5,
@@ -1421,8 +1519,17 @@ export class FrbTomographyModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as MacquartAnalysisResult;
+      const raw = (await resp.json()) as Partial<MacquartAnalysisResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
+      if (!raw || typeof raw !== 'object') throw new Error('Invalid Macquart response payload');
+      const data = {
+        ...raw,
+        curve: Array.isArray(raw.curve) ? raw.curve : [],
+        pdf_curve: Array.isArray(raw.pdf_curve) ? raw.pdf_curve : [],
+        catalog: Array.isArray(raw.catalog) ? raw.catalog : [],
+        pdf_params: raw.pdf_params && typeof raw.pdf_params === 'object' ? raw.pdf_params : { c0: 0, norm_a: 0, sigma_dm: 0 },
+        posterior: raw.posterior && typeof raw.posterior === 'object' ? raw.posterior : null,
+      } as MacquartAnalysisResult;
       this.macquartData = data;
       this.setOverlayHidden('macquart-loading', true);
       this.renderMacquartKpis();
@@ -1430,14 +1537,14 @@ export class FrbTomographyModal {
       this.renderCatalogTable();
       this.redrawActiveTab();
       this.setStatus(
-        `Macquart + 2D baryon posterior solved in ${data.elapsed_ms.toFixed(1)} ms (${data.catalog.length} localized FRBs)`,
-        `DM(z=1) = ${data.dm_cosmic_z1.toFixed(0)} pc cm⁻³`,
+        `Macquart + 2D baryon posterior solved in ${safeFixed(data.elapsed_ms, 1, '0.0')} ms (${data.catalog.length} localized FRBs)`,
+        `DM(z=1) = ${safeFixed(data.dm_cosmic_z1, 0, '--')} pc cm⁻³`,
       );
     } catch (err) {
-      if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqMacquart) return;
+      if (this.destroyed || controller.signal.aborted || isAbortError(err) || seq !== this.fetchSeqMacquart) return;
       this.setOverlayHidden('macquart-loading', true);
       this.clearColdSkeletons('macquart');
-      this.setStatus(`FRB Macquart request error: ${String(err)}`);
+      this.setStatus(`FRB Macquart request error: ${formatErrorMessage(err)}`);
     } finally {
       if (this.macquartAbortController === controller) {
         this.macquartAbortController = null;
@@ -1461,9 +1568,9 @@ export class FrbTomographyModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          log_m200c: this.logM200c,
-          z_halo: this.zHalo,
-          freq_ghz: this.freqGhz,
+          log_m200c: clampFinite(this.logM200c, 11.2, 14.8, 12.0),
+          z_halo: clampFinite(this.zHalo, 0.0, 1.2, 0.0),
+          freq_ghz: clampFinite(this.freqGhz, 0.4, 2.0, 1.0),
           n_bins: 22,
           n_azimuth: 12,
         }),
@@ -1471,21 +1578,35 @@ export class FrbTomographyModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as HaloProfileResult;
+      const raw = (await resp.json()) as Partial<HaloProfileResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
+      if (!raw || typeof raw !== 'object' || !raw.snapshot_curve || typeof raw.snapshot_curve !== 'object') {
+        throw new Error('Invalid halo profile response payload');
+      }
+      const data = {
+        ...raw,
+        snapshot_curve: {
+          ...raw.snapshot_curve,
+          bins: Array.isArray(raw.snapshot_curve.bins) ? raw.snapshot_curve.bins : [],
+        },
+        regime_curves: Array.isArray(raw.regime_curves) ? raw.regime_curves : [],
+        observed_foreground_points: Array.isArray(raw.observed_foreground_points)
+          ? raw.observed_foreground_points
+          : [],
+      } as HaloProfileResult;
       this.haloData = data;
       this.setOverlayHidden('halo-loading', true);
       this.renderHaloKpisAndTable();
       this.redrawActiveTab();
       this.setStatus(
-        `Halo DM/RM/scattering profiles ray-traced in ${data.elapsed_ms.toFixed(1)} ms (${data.snapshot_source})`,
-        `R₂₀₀c = ${data.r200c_kpc.toFixed(0)} kpc`,
+        `Halo DM/RM/scattering profiles ray-traced in ${safeFixed(data.elapsed_ms, 1, '0.0')} ms (${data.snapshot_source ?? 'snapshot'})`,
+        `R₂₀₀c = ${safeFixed(data.r200c_kpc, 0, '--')} kpc`,
       );
     } catch (err) {
-      if (this.destroyed || controller.signal.aborted || seq !== this.fetchSeqHalo) return;
+      if (this.destroyed || controller.signal.aborted || isAbortError(err) || seq !== this.fetchSeqHalo) return;
       this.setOverlayHidden('halo-loading', true);
       this.clearColdSkeletons('halo');
-      this.setStatus(`FRB halo profile request error: ${String(err)}`);
+      this.setStatus(`FRB halo profile request error: ${formatErrorMessage(err)}`);
     } finally {
       if (this.haloAbortController === controller) {
         this.haloAbortController = null;
@@ -1504,27 +1625,33 @@ export class FrbTomographyModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          f_d: this.fD,
-          f_feedback: this.fFeedback,
-          dm_host_rest: this.dmHostRest,
+          f_d: clampFinite(this.fD, 0.45, 0.96, 0.83),
+          f_feedback: clampFinite(this.fFeedback, 0.06, 0.6, 0.32),
+          dm_host_rest: clampFinite(this.dmHostRest, 0, 280, 100),
           surveys: this.surveyFilter === 'ALL' ? [] : [this.surveyFilter],
         }),
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as FrbExportResponse;
+      const data = (await resp.json()) as Partial<FrbExportResponse> | null;
       if (this.destroyed || controller.signal.aborted) return;
-      this.bibtexCache = data.bibtex;
+      if (!data || typeof data !== 'object') throw new Error('Invalid export response payload');
+      const countLabel = safeFixed(data.count, 0, '0');
+      this.bibtexCache = typeof data.bibtex === 'string' ? data.bibtex : '';
       if (kind === 'csv') {
+        if (typeof data.csv !== 'string' || data.csv.length === 0) throw new Error('Empty CSV export payload');
         downloadTextFile(data.csv, 'halosight_frb_tomography_catalog.csv', 'text/csv;charset=utf-8');
-        this.opts.onNotify?.('Exported FRB catalog CSV', `${data.count} localized FRB sightlines`);
+        this.opts.onNotify?.('Exported FRB catalog CSV', `${countLabel} localized FRB sightlines`);
       } else if (kind === 'latex') {
+        if (typeof data.latex !== 'string' || data.latex.length === 0) throw new Error('Empty LaTeX export payload');
         downloadTextFile(data.latex, 'halosight_frb_tomography_apj.tex', 'application/x-tex;charset=utf-8');
-        this.opts.onNotify?.('Exported ApJ LaTeX table', `${data.count} rows (deluxetable*)`);
+        this.opts.onNotify?.('Exported ApJ LaTeX table', `${countLabel} rows (deluxetable*)`);
       } else {
-        if (navigator.clipboard?.writeText) {
-          await navigator.clipboard.writeText(this.bibtexCache);
+        if (this.bibtexCache.length === 0) throw new Error('Empty BibTeX export payload');
+        const copied = await copyTextToClipboard(this.bibtexCache);
+        if (this.destroyed || controller.signal.aborted) return;
+        if (copied) {
           this.opts.onNotify?.('Copied FRB BibTeX citations', 'Macquart+20, FLIMFLAM DR1, Connor+25');
         } else {
           downloadTextFile(this.bibtexCache, 'halosight_frb_tomography.bib');
@@ -1532,8 +1659,8 @@ export class FrbTomographyModal {
         }
       }
     } catch (err) {
-      if (this.destroyed || controller.signal.aborted) return;
-      this.opts.onNotify?.('FRB export failed', String(err));
+      if (this.destroyed || controller.signal.aborted || isAbortError(err)) return;
+      this.opts.onNotify?.('FRB export failed', formatErrorMessage(err));
     } finally {
       if (this.exportAbortController === controller) {
         this.exportAbortController = null;
@@ -1558,31 +1685,35 @@ export class FrbTomographyModal {
     const d = this.macquartData;
     const host = this.el.querySelector('[data-slot="macquart-kpis"]');
     if (!d || !host) return;
+    const catalogLen = Array.isArray(d.catalog) ? d.catalog.length : 0;
+    const sigmaStr = safeFixed(d.pdf_params?.sigma_dm, 3);
+    const c0Str = safeFixed(d.pdf_params?.c0, 2);
+    const normStr = safeFixed(d.pdf_integral, 4);
     host.innerHTML = `
       <div class="frb-kpi-card">
         <span class="frb-kpi-k">⟨${formatMathHtml('$\\mathrm{DM}_{\\rm cosmic}(z=1)$')}⟩</span>
-        <span class="frb-kpi-v">${d.dm_cosmic_z1.toFixed(1)} pc cm<sup>−3</sup></span>
-        <span class="frb-kpi-sub">Planck18\u2003${formatMathHtml(`$f_d = ${d.f_d.toFixed(2)}$`)}</span>
+        <span class="frb-kpi-v">${safeFixed(d.dm_cosmic_z1, 1)} pc cm<sup>−3</sup></span>
+        <span class="frb-kpi-sub">Planck18\u2003${formatMathHtml(`$f_d = ${safeFixed(d.f_d, 2)}$`)}</span>
       </div>
       <div class="frb-kpi-card">
         <span class="frb-kpi-k">Cosmic Scatter ${formatMathHtml('$\\sigma_{\\rm DM}(z=0.5)$')}</span>
-        <span class="frb-kpi-v">${d.pdf_params.sigma_dm.toFixed(3)}</span>
-        <span class="frb-kpi-sub">${formatMathHtml(`$F = ${d.f_feedback.toFixed(2)}$`)}, ${formatMathHtml(`$C_0 = ${d.pdf_params.c0.toFixed(2)}$`)}</span>
+        <span class="frb-kpi-v">${sigmaStr}</span>
+        <span class="frb-kpi-sub">${formatMathHtml(`$F = ${safeFixed(d.f_feedback, 2)}$`)}, ${formatMathHtml(`$C_0 = ${c0Str}$`)}</span>
       </div>
       <div class="frb-kpi-card">
         <span class="frb-kpi-k">PDF Norm ∫ ${formatMathHtml('$P(\\Delta)\\,d\\Delta$')}</span>
-        <span class="frb-kpi-v">${d.pdf_integral.toFixed(4)}</span>
+        <span class="frb-kpi-v">${normStr}</span>
         <span class="frb-kpi-sub">${formatMathHtml('$\\alpha = \\beta = 3$')} exact quadrature</span>
       </div>
       <div class="frb-kpi-card">
         <span class="frb-kpi-k">Localized FRB Sample</span>
-        <span class="frb-kpi-v">${d.catalog.length} bursts</span>
+        <span class="frb-kpi-v">${catalogLen} bursts</span>
         <span class="frb-kpi-sub">z = 0.011 to 1.354\u20035 surveys</span>
       </div>
     `;
     const normPill = this.el.querySelector('[data-slot="pdf-norm-pill"]');
     if (normPill) {
-      normPill.textContent = `∫ P(Δ) dΔ = ${d.pdf_integral.toFixed(4)}`;
+      normPill.textContent = `∫ P(Δ) dΔ = ${normStr}`;
     }
     const leg = this.el.querySelector('[data-slot="macquart-legend"]');
     if (leg) {
@@ -1600,32 +1731,40 @@ export class FrbTomographyModal {
   private renderHaloKpisAndTable(): void {
     const d = this.haloData;
     if (!d) return;
+    const regimeCurves = Array.isArray(d.regime_curves) ? d.regime_curves : [];
+    const obsPoints = Array.isArray(d.observed_foreground_points) ? d.observed_foreground_points : [];
     const kpiHost = this.el.querySelector('[data-slot="halo-kpis"]');
-    const noFb = d.regime_curves.find((c) => c.id === 'no_feedback_nfw');
-    const simba = d.regime_curves.find((c) => c.id === 'simba_jet');
+    const noFb = regimeCurves.find((c) => c.id === 'no_feedback_nfw');
+    const simba = regimeCurves.find((c) => c.id === 'simba_jet');
     const ratio =
-      noFb && simba && simba.dm_at_02_r200 > 0 ? noFb.dm_at_02_r200 / simba.dm_at_02_r200 : 1.0;
+      noFb &&
+      simba &&
+      Number.isFinite(noFb.dm_at_02_r200) &&
+      Number.isFinite(simba.dm_at_02_r200) &&
+      simba.dm_at_02_r200 > 0
+        ? noFb.dm_at_02_r200 / simba.dm_at_02_r200
+        : 1.0;
 
     if (kpiHost) {
       kpiHost.innerHTML = `
         <div class="frb-kpi-card">
           <span class="frb-kpi-k">Target Halo ${formatMathHtml('$M_{200c}$')} / ${formatMathHtml('$R_{200c}$')}</span>
-          <span class="frb-kpi-v">10<sup>${d.log_m200c.toFixed(1)}</sup>\u2003${d.r200c_kpc.toFixed(0)} kpc</span>
-          <span class="frb-kpi-sub">${formatMathHtml(`$c_{200} = ${d.c200.toFixed(2)}$`)}, ${formatMathHtml(`$z_h = ${d.z_halo.toFixed(2)}$`)}</span>
+          <span class="frb-kpi-v">10<sup>${safeFixed(d.log_m200c, 1)}</sup>\u2003${safeFixed(d.r200c_kpc, 0)} kpc</span>
+          <span class="frb-kpi-sub">${formatMathHtml(`$c_{200} = ${safeFixed(d.c200, 2)}$`)}, ${formatMathHtml(`$z_h = ${safeFixed(d.z_halo, 2)}$`)}</span>
         </div>
         <div class="frb-kpi-card">
           <span class="frb-kpi-k">Active Sim ${formatMathHtml('$\\mathrm{DM}_{\\rm halo}(0.2\\,R_{200})$')}</span>
-          <span class="frb-kpi-v">${d.snapshot_curve.dm_at_02_r200.toFixed(1)} pc cm<sup>−3</sup></span>
-          <span class="frb-kpi-sub">${escapeHtml(d.snapshot_source)}</span>
+          <span class="frb-kpi-v">${safeFixed(d.snapshot_curve?.dm_at_02_r200, 1)} pc cm<sup>−3</sup></span>
+          <span class="frb-kpi-sub">${escapeHtml(d.snapshot_source ?? 'Active Snapshot')}</span>
         </div>
         <div class="frb-kpi-card">
           <span class="frb-kpi-k">No-Feedback vs SIMBA-Jet (${formatMathHtml('$0.2\\,R_{200}$')})</span>
-          <span class="frb-kpi-v">${ratio.toFixed(2)}× depletion</span>
-          <span class="frb-kpi-sub">${(noFb?.dm_at_02_r200 ?? 0).toFixed(1)} vs ${(simba?.dm_at_02_r200 ?? 0).toFixed(1)} pc cm<sup>−3</sup></span>
+          <span class="frb-kpi-v">${safeFixed(ratio, 2)}× depletion</span>
+          <span class="frb-kpi-sub">${safeFixed(noFb?.dm_at_02_r200, 1, '0.0')} vs ${safeFixed(simba?.dm_at_02_r200, 1, '0.0')} pc cm<sup>−3</sup></span>
         </div>
         <div class="frb-kpi-card">
           <span class="frb-kpi-k">Foreground-Mapped FRBs</span>
-          <span class="frb-kpi-v">${d.observed_foreground_points.length} sightlines</span>
+          <span class="frb-kpi-v">${obsPoints.length} sightlines</span>
           <span class="frb-kpi-sub">FLIMFLAM DR1 + Prochaska+19 + DSA-110</span>
         </div>
       `;
@@ -1637,19 +1776,19 @@ export class FrbTomographyModal {
     const tbody = this.el.querySelector('[data-slot="halo-table-body"]');
     if (tbody) {
       const light = isLightTheme();
-      const rows = [d.snapshot_curve, ...d.regime_curves];
+      const rows = [d.snapshot_curve, ...regimeCurves];
       tbody.innerHTML = rows
         .map(
           (c) => `
           <tr>
             <td>
               <span class="frb-swatch" style="background:${c.is_snapshot ? (light ? '#111318' : '#ffffff') : regimeColor(c.id, light)};margin-right:5px;vertical-align:middle;"></span>
-              <strong>${escapeHtml(c.short_label)}</strong>
+              <strong>${escapeHtml(c.short_label ?? '')}</strong>
             </td>
-            <td class="frb-mono">${(c.f_cgm_retained * 100).toFixed(0)}%</td>
-            <td class="frb-mono">${c.dm_at_02_r200.toFixed(1)}</td>
-            <td class="frb-mono">${c.dm_at_05_r200.toFixed(1)}</td>
-            <td class="frb-mono">${c.dm_at_10_r200.toFixed(1)}</td>
+            <td class="frb-mono">${Number.isFinite(c.f_cgm_retained) ? `${(c.f_cgm_retained * 100).toFixed(0)}%` : '--'}</td>
+            <td class="frb-mono">${safeFixed(c.dm_at_02_r200, 1)}</td>
+            <td class="frb-mono">${safeFixed(c.dm_at_05_r200, 1)}</td>
+            <td class="frb-mono">${safeFixed(c.dm_at_10_r200, 1)}</td>
           </tr>`,
         )
         .join('');
@@ -1660,9 +1799,9 @@ export class FrbTomographyModal {
       const light = isLightTheme();
       leg.innerHTML = [
         `<span class="frb-legend-item"><span class="frb-swatch" style="background:${light ? '#111318' : '#ffffff'};"></span>Active Sim</span>`,
-        ...d.regime_curves.map(
+        ...regimeCurves.map(
           (c) =>
-            `<span class="frb-legend-item"><span class="frb-swatch" style="background:${regimeColor(c.id, light)};"></span>${escapeHtml(c.short_label)}</span>`,
+            `<span class="frb-legend-item"><span class="frb-swatch" style="background:${regimeColor(c.id, light)};"></span>${escapeHtml(c.short_label ?? '')}</span>`,
         ),
       ].join('');
     }
@@ -1670,34 +1809,45 @@ export class FrbTomographyModal {
     const diag = this.el.querySelector('[data-slot="halo-diagnostic"]');
     if (diag && noFb && simba) {
       diag.innerHTML =
-        `At ${formatMathHtml('$\\rho = 0.2\\,R_{200}$')}, strong AGN jet expulsion (SIMBA-Jet) lowers inner ${formatMathHtml('$\\mathrm{DM}_{\\rm halo}$')} from ${noFb.dm_at_02_r200.toFixed(1)} to ${simba.dm_at_02_r200.toFixed(1)} pc cm<sup>−3</sup> (${ratio.toFixed(1)}× reduction), redistributing ionized baryons beyond ${formatMathHtml('$R_{200}$')}.`;
+        `At ${formatMathHtml('$\\rho = 0.2\\,R_{200}$')}, strong AGN jet expulsion (SIMBA-Jet) lowers inner ${formatMathHtml('$\\mathrm{DM}_{\\rm halo}$')} from ${safeFixed(noFb.dm_at_02_r200, 1)} to ${safeFixed(simba.dm_at_02_r200, 1)} pc cm<sup>−3</sup> (${safeFixed(ratio, 1)}× reduction), redistributing ionized baryons beyond ${formatMathHtml('$R_{200}$')}.`;
     }
   }
 
   private renderPartitionKpis(): void {
     const p = this.macquartData?.posterior;
     if (!p) return;
+    const fIgmMed = finiteOr(p.f_igm_med, 0);
+    const fIgmP16 = finiteOr(p.f_igm_p16, fIgmMed);
+    const fIgmP84 = finiteOr(p.f_igm_p84, fIgmMed);
+    const fCgmMed = finiteOr(p.f_cgm_med, 0);
+    const fCgmP16 = finiteOr(p.f_cgm_p16, fCgmMed);
+    const fCgmP84 = finiteOr(p.f_cgm_p84, fCgmMed);
+    const fDMed = finiteOr(p.f_d_med, fIgmMed + fCgmMed);
+    const fDP16 = finiteOr(p.f_d_p16, fDMed);
+    const fDP84 = finiteOr(p.f_d_p84, fDMed);
+    const fStars = finiteOr(p.f_stars_ism_med, 0);
+    const nFrbs = Number.isFinite(p.n_frbs_used) ? Math.max(0, Math.round(p.n_frbs_used)) : 0;
     const host = this.el.querySelector('[data-slot="partition-kpis"]');
     if (host) {
       host.innerHTML = `
         <div class="frb-kpi-card">
           <span class="frb-kpi-k">Diffuse IGM Fraction ${formatMathHtml('$f_{\\rm IGM}$')}</span>
-          <span class="frb-kpi-v">${(p.f_igm_med * 100).toFixed(1)}% (+${((p.f_igm_p84 - p.f_igm_med) * 100).toFixed(1)} / −${((p.f_igm_med - p.f_igm_p16) * 100).toFixed(1)})</span>
+          <span class="frb-kpi-v">${(fIgmMed * 100).toFixed(1)}% (+${((fIgmP84 - fIgmMed) * 100).toFixed(1)} / −${((fIgmMed - fIgmP16) * 100).toFixed(1)})</span>
           <span class="frb-kpi-sub">Marginalized 68% CI</span>
         </div>
         <div class="frb-kpi-card">
           <span class="frb-kpi-k">Halo CGM Fraction ${formatMathHtml('$f_{\\rm CGM}$')}</span>
-          <span class="frb-kpi-v">${(p.f_cgm_med * 100).toFixed(1)}% (+${((p.f_cgm_p84 - p.f_cgm_med) * 100).toFixed(1)} / −${((p.f_cgm_med - p.f_cgm_p16) * 100).toFixed(1)})</span>
+          <span class="frb-kpi-v">${(fCgmMed * 100).toFixed(1)}% (+${((fCgmP84 - fCgmMed) * 100).toFixed(1)} / −${((fCgmMed - fCgmP16) * 100).toFixed(1)})</span>
           <span class="frb-kpi-sub">Broken via foreground halos</span>
         </div>
         <div class="frb-kpi-card">
           <span class="frb-kpi-k">Total Diffuse ${formatMathHtml('$f_d = f_{\\rm IGM} + f_{\\rm CGM}$')}</span>
-          <span class="frb-kpi-v">${(p.f_d_med * 100).toFixed(1)}%</span>
-          <span class="frb-kpi-sub">68% range: ${(p.f_d_p16 * 100).toFixed(0)}% to ${(p.f_d_p84 * 100).toFixed(0)}%</span>
+          <span class="frb-kpi-v">${(fDMed * 100).toFixed(1)}%</span>
+          <span class="frb-kpi-sub">68% range: ${(fDP16 * 100).toFixed(0)}% to ${(fDP84 * 100).toFixed(0)}%</span>
         </div>
         <div class="frb-kpi-card">
           <span class="frb-kpi-k">Stars + Cold ISM ${formatMathHtml('$f_{\\star + \\rm ISM}$')}</span>
-          <span class="frb-kpi-v">${(p.f_stars_ism_med * 100).toFixed(1)}%</span>
+          <span class="frb-kpi-v">${(fStars * 100).toFixed(1)}%</span>
           <span class="frb-kpi-sub">Closure to Planck18 ${formatMathHtml('$\\Omega_b = 0.0493$')}</span>
         </div>
       `;
@@ -1705,7 +1855,7 @@ export class FrbTomographyModal {
     const notes = this.el.querySelector('[data-slot="partition-notes"]');
     if (notes) {
       notes.innerHTML =
-        `<strong>Joint Fit (${p.n_frbs_used} localized FRBs):</strong> ${formatMathHtml(`$f_{\\rm IGM} = ${p.f_igm_med.toFixed(2)}^{+${(p.f_igm_p84 - p.f_igm_med).toFixed(2)}}_{-${(p.f_igm_med - p.f_igm_p16).toFixed(2)}}$`)} and ${formatMathHtml(`$f_{\\rm CGM} = ${p.f_cgm_med.toFixed(2)}^{+${(p.f_cgm_p84 - p.f_cgm_med).toFixed(2)}}_{-${(p.f_cgm_med - p.f_cgm_p16).toFixed(2)}}$`)}. Compare with <strong>FLIMFLAM DR1 (Khrykin+24)</strong> (${formatMathHtml('$f_{\\rm IGM} = 0.59$')}, ${formatMathHtml('$f_{\\rm CGM} = 0.25$')}) and <strong>DSA-110/CRAFT (Connor+25)</strong> (${formatMathHtml('$f_{\\rm IGM} = 0.76$')}, ${formatMathHtml('$f_{\\rm CGM} = 0.15$')}).`;
+        `<strong>Joint Fit (${nFrbs} localized FRBs):</strong> ${formatMathHtml(`$f_{\\rm IGM} = ${fIgmMed.toFixed(2)}^{+${(fIgmP84 - fIgmMed).toFixed(2)}}_{-${(fIgmMed - fIgmP16).toFixed(2)}}$`)} and ${formatMathHtml(`$f_{\\rm CGM} = ${fCgmMed.toFixed(2)}^{+${(fCgmP84 - fCgmMed).toFixed(2)}}_{-${(fCgmMed - fCgmP16).toFixed(2)}}$`)}. Compare with <strong>FLIMFLAM DR1 (Khrykin+24)</strong> (${formatMathHtml('$f_{\\rm IGM} = 0.59$')}, ${formatMathHtml('$f_{\\rm CGM} = 0.25$')}) and <strong>DSA-110/CRAFT (Connor+25)</strong> (${formatMathHtml('$f_{\\rm IGM} = 0.76$')}, ${formatMathHtml('$f_{\\rm CGM} = 0.15$')}).`;
     }
   }
 
@@ -1718,24 +1868,27 @@ export class FrbTomographyModal {
     const light = isLightTheme();
     tbody.innerHTML = rows
       .map((e) => {
-        const rmStr = e.rm_rad_m2 !== null ? e.rm_rad_m2.toFixed(1) : '--';
-        const tauStr = e.tau_sc_ms !== null ? e.tau_sc_ms.toFixed(3) : '--';
+        const rmStr = safeFixed(e.rm_rad_m2, 1);
+        const tauStr = safeFixed(e.tau_sc_ms, 3);
         const fgStr =
-          e.log_mhalo_fg !== null && e.impact_kpc !== null
+          typeof e.log_mhalo_fg === 'number' &&
+          Number.isFinite(e.log_mhalo_fg) &&
+          typeof e.impact_kpc === 'number' &&
+          Number.isFinite(e.impact_kpc)
             ? `${e.log_mhalo_fg.toFixed(2)}, ${e.impact_kpc.toFixed(0)} kpc`
             : '--';
         return `
           <tr>
-            <td class="frb-mono"><strong>${escapeHtml(e.name)}</strong></td>
-            <td><span class="frb-swatch" style="background:${surveyColor(e.survey, light)};border-radius:50%;margin-right:5px;vertical-align:middle;"></span>${escapeHtml(e.survey)}</td>
-            <td class="frb-mono">${e.z.toFixed(4)}</td>
-            <td class="frb-mono">${e.dm_obs.toFixed(1)}</td>
-            <td class="frb-mono">${e.dm_mw_ism.toFixed(1)}</td>
-            <td class="frb-mono"><strong>${e.dm_ext.toFixed(1)}</strong></td>
+            <td class="frb-mono"><strong>${escapeHtml(e.name ?? '')}</strong></td>
+            <td><span class="frb-swatch" style="background:${surveyColor(e.survey, light)};border-radius:50%;margin-right:5px;vertical-align:middle;"></span>${escapeHtml(e.survey ?? '')}</td>
+            <td class="frb-mono">${safeFixed(e.z, 4)}</td>
+            <td class="frb-mono">${safeFixed(e.dm_obs, 1)}</td>
+            <td class="frb-mono">${safeFixed(e.dm_mw_ism, 1)}</td>
+            <td class="frb-mono"><strong>${safeFixed(e.dm_ext, 1)}</strong></td>
             <td class="frb-mono">${rmStr}</td>
             <td class="frb-mono">${tauStr}</td>
             <td class="frb-mono">${fgStr}</td>
-            <td>${escapeHtml(e.reference)}</td>
+            <td>${escapeHtml(e.reference ?? '')}</td>
           </tr>
         `;
       })
@@ -1746,9 +1899,12 @@ export class FrbTomographyModal {
     const canvas = this.el.querySelector<HTMLCanvasElement>(selector);
     if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(120, Math.floor(rect.width));
-    const h = Math.max(100, Math.floor(rect.height));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rawW = Number.isFinite(rect.width) ? rect.width : 0;
+    const rawH = Number.isFinite(rect.height) ? rect.height : 0;
+    const w = Math.max(120, Math.floor(rawW));
+    const h = Math.max(100, Math.floor(rawH));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(2, rawDpr) : 1;
     const pw = Math.floor(w * dpr);
     const ph = Math.floor(h * dpr);
     if (canvas.width !== pw || canvas.height !== ph) {
@@ -1762,7 +1918,7 @@ export class FrbTomographyModal {
   }
 
   private redrawActiveTab(): void {
-    if (!this.openState) return;
+    if (this.destroyed || !this.openState) return;
     if (this.activeTab === 'macquart') {
       this.renderMacquartKpis();
       this.drawMacquartCanvas();
@@ -1780,20 +1936,27 @@ export class FrbTomographyModal {
   }
 
   private handleMacquartHover(ev: MouseEvent, canvas: HTMLCanvasElement): void {
+    if (this.destroyed) return;
     const d = this.macquartData;
     if (!d) return;
     const rect = canvas.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+      return;
+    }
     const mx = ev.clientX - rect.left;
     const my = ev.clientY - rect.top;
+    if (!Number.isFinite(mx) || !Number.isFinite(my)) return;
     const pad = { l: 58, r: 18, t: 18, b: 42 };
     const pw = rect.width - pad.l - pad.r;
     const ph = rect.height - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
     const zMax = 1.55;
     const dmMax = 1650;
 
     let best: LocalizedFrbEntry | null = null;
     let bestDist = 18;
     for (const e of this.filteredCatalog()) {
+      if (!Number.isFinite(e.z) || !Number.isFinite(e.dm_ext)) continue;
       const px = pad.l + (e.z / zMax) * pw;
       const py = pad.t + (1 - Math.min(dmMax, e.dm_ext) / dmMax) * ph;
       const dist = Math.hypot(mx - px, my - py);
@@ -1808,11 +1971,15 @@ export class FrbTomographyModal {
       if (box) {
         if (best) {
           const fgLine =
-            best.log_mhalo_fg !== null && best.impact_kpc !== null
+            typeof best.log_mhalo_fg === 'number' &&
+            Number.isFinite(best.log_mhalo_fg) &&
+            typeof best.impact_kpc === 'number' &&
+            Number.isFinite(best.impact_kpc)
               ? `\u2003Foreground halo: log M = ${best.log_mhalo_fg.toFixed(2)}, b = ${best.impact_kpc.toFixed(0)} kpc`
               : '';
+          const rmDisplay = safeFixed(best.rm_rad_m2, 1);
           box.innerHTML =
-            `<strong>${escapeHtml(best.name)}</strong> (${escapeHtml(best.survey)})\u2003${formatMathHtml(`$z = ${best.z.toFixed(4)}$`)}\u2003${formatMathHtml(`$\\mathrm{DM}_{\\rm obs} = ${best.dm_obs.toFixed(1)}$`)}, ${formatMathHtml(`$\\mathrm{DM}_{\\rm ext} = ${best.dm_ext.toFixed(1)}$`)} pc cm<sup>−3</sup>\u2003${formatMathHtml(`$\\mathrm{RM} = ${best.rm_rad_m2 !== null ? best.rm_rad_m2.toFixed(1) : '--'}$`)} rad m<sup>−2</sup>${escapeHtml(fgLine)}`;
+            `<strong>${escapeHtml(best.name ?? '')}</strong> (${escapeHtml(best.survey ?? '')})\u2003${formatMathHtml(`$z = ${safeFixed(best.z, 4)}$`)}\u2003${formatMathHtml(`$\\mathrm{DM}_{\\rm obs} = ${safeFixed(best.dm_obs, 1)}$`)}, ${formatMathHtml(`$\\mathrm{DM}_{\\rm ext} = ${safeFixed(best.dm_ext, 1)}$`)} pc cm<sup>−3</sup>\u2003${formatMathHtml(`$\\mathrm{RM} = ${rmDisplay}$`)} rad m<sup>−2</sup>${escapeHtml(fgLine)}`;
         } else {
           box.textContent =
             'Move cursor across the Macquart plot to inspect individual localized FRB sightlines, host residuals, and foreground halo impact parameters.';
@@ -1836,7 +2003,20 @@ export class FrbTomographyModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.macquartData;
-    if (!d || d.curve.length === 0) return;
+    if (!d || !Array.isArray(d.curve) || d.curve.length === 0) return;
+
+    const validCurve = d.curve.filter(
+      (pt) =>
+        Number.isFinite(pt.z) &&
+        Number.isFinite(pt.dm_p975_ext) &&
+        Number.isFinite(pt.dm_p025_ext) &&
+        Number.isFinite(pt.dm_p84_ext) &&
+        Number.isFinite(pt.dm_p16_ext) &&
+        Number.isFinite(pt.dm_mean_cosmic) &&
+        Number.isFinite(pt.dm_host_obs) &&
+        Number.isFinite(pt.dm_median_ext),
+    );
+    if (validCurve.length === 0) return;
 
     const pad = { l: 58, r: 18, t: 18, b: 42 };
     const pw = Math.max(40, w - pad.l - pad.r);
@@ -1872,14 +2052,14 @@ export class FrbTomographyModal {
 
     // 95% scatter envelope
     ctx.beginPath();
-    d.curve.forEach((pt, idx) => {
+    validCurve.forEach((pt, idx) => {
       const x = xOf(pt.z);
       const y = yOf(pt.dm_p975_ext);
       if (idx === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
-    for (let i = d.curve.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOf(d.curve[i].z), yOf(d.curve[i].dm_p025_ext));
+    for (let i = validCurve.length - 1; i >= 0; i--) {
+      ctx.lineTo(xOf(validCurve[i].z), yOf(validCurve[i].dm_p025_ext));
     }
     ctx.closePath();
     ctx.fillStyle = light ? 'rgba(3, 105, 161, 0.10)' : 'rgba(56, 189, 248, 0.12)';
@@ -1887,14 +2067,14 @@ export class FrbTomographyModal {
 
     // 68% scatter envelope
     ctx.beginPath();
-    d.curve.forEach((pt, idx) => {
+    validCurve.forEach((pt, idx) => {
       const x = xOf(pt.z);
       const y = yOf(pt.dm_p84_ext);
       if (idx === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     });
-    for (let i = d.curve.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOf(d.curve[i].z), yOf(d.curve[i].dm_p16_ext));
+    for (let i = validCurve.length - 1; i >= 0; i--) {
+      ctx.lineTo(xOf(validCurve[i].z), yOf(validCurve[i].dm_p16_ext));
     }
     ctx.closePath();
     ctx.fillStyle = light ? 'rgba(3, 105, 161, 0.20)' : 'rgba(56, 189, 248, 0.24)';
@@ -1906,7 +2086,7 @@ export class FrbTomographyModal {
     ctx.strokeStyle = light ? '#0f766e' : '#facc15';
     ctx.lineWidth = 1.6;
     ctx.beginPath();
-    d.curve.forEach((pt, idx) => {
+    validCurve.forEach((pt, idx) => {
       const x = xOf(pt.z);
       const y = yOf(pt.dm_mean_cosmic + pt.dm_host_obs);
       if (idx === 0) ctx.moveTo(x, y);
@@ -1919,7 +2099,7 @@ export class FrbTomographyModal {
     ctx.strokeStyle = light ? '#0369a1' : '#38bdf8';
     ctx.lineWidth = 2.3;
     ctx.beginPath();
-    d.curve.forEach((pt, idx) => {
+    validCurve.forEach((pt, idx) => {
       const x = xOf(pt.z);
       const y = yOf(pt.dm_median_ext);
       if (idx === 0) ctx.moveTo(x, y);
@@ -1930,6 +2110,7 @@ export class FrbTomographyModal {
     // Plot localized FRBs
     const frbs = this.filteredCatalog();
     for (const e of frbs) {
+      if (!Number.isFinite(e.z) || !Number.isFinite(e.dm_ext)) continue;
       const x = xOf(e.z);
       const y = yOf(e.dm_ext);
       const col = surveyColor(e.survey, light);
@@ -1988,15 +2169,22 @@ export class FrbTomographyModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.macquartData;
-    if (!d || d.pdf_curve.length === 0) return;
+    if (!d || !Array.isArray(d.pdf_curve) || d.pdf_curve.length === 0) return;
+
+    const validPdf = d.pdf_curve.filter((pt) => Number.isFinite(pt.delta) && Number.isFinite(pt.pdf) && pt.pdf >= 0);
+    if (validPdf.length === 0) return;
 
     const pad = { l: 42, r: 14, t: 14, b: 34 };
     const pw = Math.max(40, w - pad.l - pad.r);
     const ph = Math.max(40, h - pad.t - pad.b);
     const dMax = 2.8;
-    const pMax = Math.max(0.5, ...d.pdf_curve.map((p) => p.pdf)) * 1.15;
-    const xOf = (dl: number) => pad.l + (Math.min(dMax, dl) / dMax) * pw;
-    const yOf = (pv: number) => pad.t + (1 - Math.min(pMax, pv) / pMax) * ph;
+    let maxVal = 0.5;
+    for (const pt of validPdf) {
+      if (pt.pdf > maxVal) maxVal = pt.pdf;
+    }
+    const pMax = maxVal * 1.15;
+    const xOf = (dl: number) => pad.l + (Math.max(0, Math.min(dMax, finiteOr(dl, 0))) / dMax) * pw;
+    const yOf = (pv: number) => pad.t + (1 - Math.max(0, Math.min(pMax, finiteOr(pv, 0))) / pMax) * ph;
 
     ctx.strokeStyle = grid;
     ctx.lineWidth = 1;
@@ -2014,8 +2202,8 @@ export class FrbTomographyModal {
 
     // Fill area under PDF
     ctx.beginPath();
-    ctx.moveTo(xOf(d.pdf_curve[0].delta), yOf(0));
-    for (const pt of d.pdf_curve) {
+    ctx.moveTo(xOf(validPdf[0].delta), yOf(0));
+    for (const pt of validPdf) {
       if (pt.delta <= dMax) ctx.lineTo(xOf(pt.delta), yOf(pt.pdf));
     }
     ctx.lineTo(xOf(dMax), yOf(0));
@@ -2027,13 +2215,18 @@ export class FrbTomographyModal {
     ctx.strokeStyle = light ? '#b45309' : '#f59e0b';
     ctx.lineWidth = 2.0;
     ctx.beginPath();
-    d.pdf_curve.forEach((pt, idx) => {
-      if (pt.delta > dMax) return;
+    let startedPdf = false;
+    for (const pt of validPdf) {
+      if (pt.delta > dMax) continue;
       const x = xOf(pt.delta);
       const y = yOf(pt.pdf);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!startedPdf) {
+        ctx.moveTo(x, y);
+        startedPdf = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Mean Delta = 1 marker
@@ -2082,20 +2275,27 @@ export class FrbTomographyModal {
     const xMin = Math.log10(0.05);
     const xMax = Math.log10(3.0);
     // Auto-scale Y log range from curves
+    const regimeCurves = Array.isArray(d.regime_curves) ? d.regime_curves : [];
     let yLogMin = 0.0;
     let yLogMax = 3.0;
     let maxDm = 120;
-    for (const c of [d.snapshot_curve, ...d.regime_curves]) {
-      for (const b of c.bins) {
-        if (b.dm_pc_cm3 > maxDm) maxDm = b.dm_pc_cm3;
+    for (const c of [d.snapshot_curve, ...regimeCurves]) {
+      const bins = Array.isArray(c?.bins) ? c.bins : [];
+      for (const b of bins) {
+        if (Number.isFinite(b.dm_pc_cm3) && b.dm_pc_cm3 > maxDm) maxDm = b.dm_pc_cm3;
       }
     }
     yLogMax = Math.max(2.6, Math.ceil(Math.log10(maxDm * 1.45) * 2) / 2);
     yLogMin = Math.max(0.0, yLogMax - 3.2);
 
-    const xOf = (rr: number) => pad.l + ((Math.log10(Math.max(0.05, rr)) - xMin) / (xMax - xMin)) * pw;
+    const xOf = (rr: number) => {
+      const safeR = Number.isFinite(rr) ? Math.max(0.05, rr) : 0.05;
+      return pad.l + ((Math.log10(safeR) - xMin) / (xMax - xMin)) * pw;
+    };
     const yOf = (dm: number) => {
-      const ly = Math.log10(Math.max(Math.pow(10, yLogMin), dm));
+      const floorVal = Math.pow(10, yLogMin);
+      const safeDm = Number.isFinite(dm) ? Math.max(floorVal, dm) : floorVal;
+      const ly = Math.log10(safeDm);
       return pad.t + (1 - Math.max(0, Math.min(1, (ly - yLogMin) / (yLogMax - yLogMin)))) * ph;
     };
 
@@ -2136,7 +2336,13 @@ export class FrbTomographyModal {
     ctx.restore();
 
     // Active snapshot 16-84% azimuthal ribbon
-    const snapBins = d.snapshot_curve.bins;
+    const snapBins = (Array.isArray(d.snapshot_curve?.bins) ? d.snapshot_curve.bins : []).filter(
+      (b) =>
+        Number.isFinite(b.rho_over_r200) &&
+        Number.isFinite(b.dm_pc_cm3) &&
+        Number.isFinite(b.dm_p16) &&
+        Number.isFinite(b.dm_p84),
+    );
     if (snapBins.length > 1) {
       ctx.beginPath();
       snapBins.forEach((b, idx) => {
@@ -2154,11 +2360,15 @@ export class FrbTomographyModal {
     }
 
     // Draw 5 analytical feedback regime curves
-    for (const c of d.regime_curves) {
+    for (const c of regimeCurves) {
+      const validBins = (Array.isArray(c?.bins) ? c.bins : []).filter(
+        (b) => Number.isFinite(b.rho_over_r200) && Number.isFinite(b.dm_pc_cm3),
+      );
+      if (validBins.length === 0) continue;
       ctx.strokeStyle = regimeColor(c.id, light);
       ctx.lineWidth = c.id === 'simba_jet' || c.id === 'no_feedback_nfw' ? 2.2 : 1.7;
       ctx.beginPath();
-      c.bins.forEach((b, idx) => {
+      validBins.forEach((b, idx) => {
         const x = xOf(b.rho_over_r200);
         const y = yOf(b.dm_pc_cm3);
         if (idx === 0) ctx.moveTo(x, y);
@@ -2168,19 +2378,29 @@ export class FrbTomographyModal {
     }
 
     // Draw Active Snapshot bold solid curve on top
-    ctx.strokeStyle = light ? '#111318' : '#ffffff';
-    ctx.lineWidth = 2.6;
-    ctx.beginPath();
-    snapBins.forEach((b, idx) => {
-      const x = xOf(b.rho_over_r200);
-      const y = yOf(b.dm_pc_cm3);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    if (snapBins.length > 0) {
+      ctx.strokeStyle = light ? '#111318' : '#ffffff';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      snapBins.forEach((b, idx) => {
+        const x = xOf(b.rho_over_r200);
+        const y = yOf(b.dm_pc_cm3);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
 
     // Observed foreground-halo DM excess points with error bars
-    for (const pt of d.observed_foreground_points) {
+    const obsPoints = Array.isArray(d.observed_foreground_points) ? d.observed_foreground_points : [];
+    for (const pt of obsPoints) {
+      if (
+        !Number.isFinite(pt.rho_over_r200) ||
+        !Number.isFinite(pt.dm_excess_pc_cm3) ||
+        !Number.isFinite(pt.dm_excess_err)
+      ) {
+        continue;
+      }
       const x = xOf(pt.rho_over_r200);
       const y = yOf(pt.dm_excess_pc_cm3);
       const yHi = yOf(pt.dm_excess_pc_cm3 + pt.dm_excess_err);
@@ -2235,7 +2455,22 @@ export class FrbTomographyModal {
     ctx.fillRect(0, 0, w, h);
 
     const p = this.macquartData?.posterior;
-    if (!p || p.grid.length === 0) return;
+    if (
+      !p ||
+      !Array.isArray(p.grid) ||
+      p.grid.length === 0 ||
+      !Array.isArray(p.f_igm_axis) ||
+      !Array.isArray(p.f_cgm_axis) ||
+      !Number.isInteger(p.n_igm) ||
+      !Number.isInteger(p.n_cgm) ||
+      p.n_igm < 2 ||
+      p.n_cgm < 2 ||
+      p.f_igm_axis.length < p.n_igm ||
+      p.f_cgm_axis.length < p.n_cgm ||
+      p.grid.length < p.n_igm * p.n_cgm
+    ) {
+      return;
+    }
 
     const pad = { l: 56, r: 22, t: 18, b: 42 };
     const pw = Math.max(40, w - pad.l - pad.r);
@@ -2245,19 +2480,35 @@ export class FrbTomographyModal {
     const xMax = p.f_igm_axis[p.n_igm - 1];
     const yMin = p.f_cgm_axis[0];
     const yMax = p.f_cgm_axis[p.n_cgm - 1];
+    if (
+      !Number.isFinite(xMin) ||
+      !Number.isFinite(xMax) ||
+      !Number.isFinite(yMin) ||
+      !Number.isFinite(yMax) ||
+      xMax <= xMin ||
+      yMax <= yMin
+    ) {
+      return;
+    }
     const xOf = (v: number) => pad.l + ((v - xMin) / (xMax - xMin)) * pw;
     const yOf = (v: number) => pad.t + (1 - (v - yMin) / (yMax - yMin)) * ph;
 
     // Render 2D heatmap
-    const maxP = Math.max(1e-12, ...p.grid);
+    let maxP = 1e-12;
+    const totalCells = p.n_igm * p.n_cgm;
+    for (let idx = 0; idx < totalCells; idx += 1) {
+      const val = p.grid[idx];
+      if (Number.isFinite(val) && val > maxP) maxP = val;
+    }
     const stops = light ? CMAP_POSTERIOR_LIGHT : CMAP_POSTERIOR_DARK;
     const cellW = pw / p.n_igm;
     const cellH = ph / p.n_cgm;
 
     for (let j = 0; j < p.n_cgm; j++) {
       for (let i = 0; i < p.n_igm; i++) {
-        const val = p.grid[j * p.n_igm + i];
-        const t = Math.pow(val / maxP, 0.6);
+        const rawVal = p.grid[j * p.n_igm + i];
+        const safeVal = Number.isFinite(rawVal) && rawVal > 0 ? rawVal : 0;
+        const t = Math.pow(Math.min(1, safeVal / maxP), 0.6);
         const [r, g, b] = sampleRgb(stops, t);
         ctx.fillStyle = `rgb(${r},${g},${b})`;
         const px = pad.l + i * cellW;
@@ -2268,6 +2519,7 @@ export class FrbTomographyModal {
 
     // Draw 68% and 95% HPD contour cell edges
     const drawContour = (thresh: number, color: string, lw: number, dashed: boolean) => {
+      if (!Number.isFinite(thresh)) return;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = lw;
@@ -2312,7 +2564,18 @@ export class FrbTomographyModal {
     ctx.restore();
 
     // Draw FLIMFLAM DR1 and Connor+25 constraint boxes
-    const drawRefBox = (ref: ReferenceConstraintBox, color: string) => {
+    const drawRefBox = (ref: ReferenceConstraintBox | null | undefined, color: string) => {
+      if (
+        !ref ||
+        !Number.isFinite(ref.f_igm_med) ||
+        !Number.isFinite(ref.f_cgm_med) ||
+        !Number.isFinite(ref.f_igm_err_lo) ||
+        !Number.isFinite(ref.f_igm_err_hi) ||
+        !Number.isFinite(ref.f_cgm_err_lo) ||
+        !Number.isFinite(ref.f_cgm_err_hi)
+      ) {
+        return;
+      }
       const bx0 = xOf(ref.f_igm_med - ref.f_igm_err_lo);
       const bx1 = xOf(ref.f_igm_med + ref.f_igm_err_hi);
       const by0 = yOf(ref.f_cgm_med + ref.f_cgm_err_hi);
@@ -2327,23 +2590,25 @@ export class FrbTomographyModal {
       ctx.fill();
       ctx.font = `600 9.5px ${UI_MONO}`;
       ctx.textAlign = 'left';
-      ctx.fillText(ref.label.split(' ')[0], bx0 + 3, by0 - 4);
+      ctx.fillText(String(ref.label ?? '').split(' ')[0], bx0 + 3, by0 - 4);
       ctx.restore();
     };
     drawRefBox(p.flimflam_dr1, light ? '#b45309' : '#f59e0b');
     drawRefBox(p.connor25, light ? '#be123c' : '#fb7185');
 
     // Posterior median star
-    const mx = xOf(p.f_igm_med);
-    const my = yOf(p.f_cgm_med);
-    ctx.strokeStyle = light ? '#111318' : '#ffffff';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(mx - 6, my);
-    ctx.lineTo(mx + 6, my);
-    ctx.moveTo(mx, my - 6);
-    ctx.lineTo(mx, my + 6);
-    ctx.stroke();
+    if (Number.isFinite(p.f_igm_med) && Number.isFinite(p.f_cgm_med)) {
+      const mx = xOf(p.f_igm_med);
+      const my = yOf(p.f_cgm_med);
+      ctx.strokeStyle = light ? '#111318' : '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(mx - 6, my);
+      ctx.lineTo(mx + 6, my);
+      ctx.moveTo(mx, my - 6);
+      ctx.lineTo(mx, my + 6);
+      ctx.stroke();
+    }
 
     // Ticks & border
     ctx.strokeStyle = axis;
@@ -2391,12 +2656,14 @@ export class FrbTomographyModal {
     const p = this.macquartData?.posterior;
     if (!p) return;
 
+    const fitIgm = clampFinite(p.f_igm_med, 0, 1, 0);
+    const fitCgm = clampFinite(p.f_cgm_med, 0, 1, 0);
     const rows = [
       {
         title: 'This FRB Fit',
-        igm: p.f_igm_med,
-        cgm: p.f_cgm_med,
-        stars: Math.max(0.03, 1 - p.f_igm_med - p.f_cgm_med),
+        igm: fitIgm,
+        cgm: fitCgm,
+        stars: Math.max(0.03, 1 - fitIgm - fitCgm),
       },
       {
         title: 'FLIMFLAM DR1',
@@ -2441,6 +2708,7 @@ export class FrbTomographyModal {
     rows.forEach((row, idx) => {
       const y = pad.t + idx * (ph / rows.length) + 6;
       const sum = row.igm + row.cgm + row.stars;
+      if (!Number.isFinite(sum) || sum <= 0) return;
       const wIgm = (row.igm / sum) * pw;
       const wCgm = (row.cgm / sum) * pw;
       const wStars = pw - wIgm - wCgm;
@@ -2537,7 +2805,9 @@ export class FrbTomographyModal {
 
     // Scatter localized FRBs
     for (const e of this.filteredCatalog()) {
-      if (e.rm_rad_m2 === null) continue;
+      if (e.rm_rad_m2 === null || !Number.isFinite(e.rm_rad_m2) || !Number.isFinite(e.dm_ext)) {
+        continue;
+      }
       const x = xOf(e.dm_ext);
       const y = yOf(Math.abs(e.rm_rad_m2));
       ctx.beginPath();
@@ -2621,7 +2891,8 @@ export class FrbTomographyModal {
 
     // Plot Kolmogorov nu^-4.4 curves scaled from halo profiles at 0.2, 0.5, 1.0 R_200
     const snap = this.haloData?.snapshot_curve;
-    const baseNu = this.haloData?.freq_ghz ?? 1.0;
+    const rawBaseNu = this.haloData?.freq_ghz;
+    const baseNu = typeof rawBaseNu === 'number' && Number.isFinite(rawBaseNu) && rawBaseNu > 0 ? rawBaseNu : 1.0;
     const refs = [
       { label: '0.2 R200', target: 0.2, fallbackTau: 0.45, color: light ? '#b91c1c' : '#f87171' },
       { label: '0.5 R200', target: 0.5, fallbackTau: 0.08, color: light ? '#0369a1' : '#38bdf8' },
@@ -2629,8 +2900,11 @@ export class FrbTomographyModal {
     ];
     for (const r of refs) {
       let tau1 = r.fallbackTau;
-      if (snap && snap.bins.length > 0) {
-        const nearest = snap.bins.reduce((best, b) =>
+      const snapBins = Array.isArray(snap?.bins)
+        ? snap.bins.filter((b) => Number.isFinite(b.rho_over_r200) && Number.isFinite(b.tau_sc_ms))
+        : [];
+      if (snapBins.length > 0) {
+        const nearest = snapBins.reduce((best, b) =>
           Math.abs(b.rho_over_r200 - r.target) < Math.abs(best.rho_over_r200 - r.target) ? b : best,
         );
         if (nearest.tau_sc_ms > 1e-6) {
@@ -2655,7 +2929,9 @@ export class FrbTomographyModal {
     }
 
     // Plot localized FRB 1 GHz scattering measurements (jittered slightly around 1 GHz for legibility)
-    const frbs = this.filteredCatalog().filter((e) => e.tau_sc_ms !== null);
+    const frbs = this.filteredCatalog().filter(
+      (e) => typeof e.tau_sc_ms === 'number' && Number.isFinite(e.tau_sc_ms) && e.tau_sc_ms > 0,
+    );
     frbs.forEach((e, idx) => {
       const jitterNu = 0.94 + ((idx % 9) / 8) * 0.13;
       const x = xOf(jitterNu);
@@ -2691,15 +2967,23 @@ export class FrbTomographyModal {
 
   destroy(): void {
     this.destroyed = true;
+    this._cancelPendingRafs();
     this._unbindRovingTablists();
     this.close({ silent: true });
     this.abortPendingRequests();
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this._roTargetEl = null;
     this._unsubStore?.();
     this._unsubStore = null;
+    this.hoverFrb = null;
+    this.macquartData = null;
+    this.haloData = null;
+    this.bibtexCache = '';
     this.el.remove();
   }
 }
