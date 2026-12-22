@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 import xml.etree.ElementTree as ET
+from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -119,6 +121,11 @@ def test_architecture_counts_match_code() -> None:
         assert "c23" in text, f"{label} omits CLOUDY c23.01"
     for svg_path in sorted((ROOT / "assets" / "diagrams").glob("*.svg")):
         ET.fromstring(svg_path.read_text(encoding="utf-8"))
+    # The diagram's per-scale object counts come from the app catalog.
+    per_scale = Counter(o["scale"] for o in json.loads(_read("ui/src/data/catalog_901.json")))
+    assert f"HF {sum(per_scale.values())}-Object Atlases" in arch_svg
+    for scale, n in per_scale.items():
+        assert f"{scale} ({n})" in arch_svg, f"architecture.svg has a stale {scale} count (catalog: {n})"
 
 
 def test_lazy_modal_count_ignores_block_and_trailing_comments() -> None:
