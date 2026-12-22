@@ -125,6 +125,8 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             self.assertNotIn("ism-atlas-3d", text, path)
             for rid in RETIRED_PRESET_IDS:
                 self.assertNotIn(rid, text, path)
+        # the slow-device 3D note shows no still: img/og/explorer.jpg pictures the retired RTML preset
+        self.assertNotIn("explorer.jpg", (ROOT / "portals" / "ism" / "js" / "app.js").read_text(encoding="utf-8"))
 
     def test_real_cell_bundles_metadata_and_urls_match_registry(self) -> None:
         rcb_json = self.galaxies_json["real_cell_bundles"]

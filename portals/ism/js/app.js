@@ -1033,14 +1033,14 @@ function hintCubes() { if (hfHint || !CFG.viz) return; hfHint = true;
   for (const [rel, href] of [["preconnect", o], ["dns-prefetch", "https://us.aws.cdn.hf.co"]]) { if (href === location.origin) continue;
     const l = document.createElement("link"); l.rel = rel; l.href = href; if (rel === "preconnect") l.crossOrigin = "anonymous"; document.head.appendChild(l); } }
 for (const el of [$("#tab-3d"), $("#v3d-mini")]) el.addEventListener("pointerenter", hintCubes, {passive: true});
-/* perf R5: on the low device tier (software or weak GL, little memory, slow network) the 3D tab shows a still and a button
+/* perf R5: on the low device tier (software or weak GL, little memory, slow network) the 3D tab shows a note and a button
    instead of starting the engine (which could hold the main thread for minutes on software GL); FORCE3D is the button,
    or a programmatic request (tngApp.show3d) */
 let FORCE3D = false;
 function poster3d() {
   const root = $("#v3d-root"); $("#v3d-wait").hidden = true; if (root.querySelector(".v3d-poster")) return;
-  root.innerHTML = `<div class="v3d-poster" data-testid="v3d-poster"><img src="img/og/explorer.jpg" alt="ISM explorer: a 3D interstellar-medium simulation volume" width="1200" height="630" decoding="async">
-    <p class="msg">This device looks slow for the live 3D view, so it shows a still.</p><button type="button" class="pbtn" data-testid="v3d-anyway">Render 3D anyway</button></div>`;
+  root.innerHTML = `<div class="v3d-poster" data-testid="v3d-poster">
+    <p class="msg">This device looks slow for the live 3D view.</p><button type="button" class="pbtn" data-testid="v3d-anyway">Render 3D anyway</button></div>`;
   root.querySelector("button").addEventListener("click", () => { FORCE3D = true; root.replaceChildren(); $("#v3d-wait").hidden = false; open3d().then(autoSheet, () => {}); });
 }
 function open3d() {
