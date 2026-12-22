@@ -22,7 +22,7 @@ import {
 import { resolveFocusTrapTarget } from '../data/labsHubCatalog';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { isPtyShellTarget } from '../lib/shortcutKeys';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindBackdropClickGuard, consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { createSkeletonCardStackElement } from '../lib/skeletonMarkup';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
 import { isSlurmTargetedNode, type DagNodeHandoffTarget } from './AstroOrcaPanel';
@@ -249,7 +249,9 @@ export interface AgentPlanAndRunPayload {
 export function buildAgentPlanAndRunPayload(
   input: AgentPlanAndRunInput,
 ): AgentPlanAndRunPayload {
-  const maxSteps = Math.max(1, Math.min(5, Math.round(input.maxSteps ?? 5)));
+  const rawMaxSteps =
+    typeof input.maxSteps === 'number' && Number.isFinite(input.maxSteps) ? input.maxSteps : 5;
+  const maxSteps = Math.max(1, Math.min(5, Math.round(rawMaxSteps)));
   const payload: AgentPlanAndRunPayload = {
     goal: input.goal.trim(),
     tool_policy: input.policy ?? 'auto_readonly',
@@ -304,10 +306,14 @@ export function buildAgentPlanAndRunPayload(
         typeof input.temperature === 'number' &&
         Number.isFinite(input.temperature)
       ) {
-        payload.temperature = input.temperature;
+        payload.temperature = Math.max(0, Math.min(2, input.temperature));
       }
-      if (typeof input.maxOutputTokens === 'number' && Number.isFinite(input.maxOutputTokens)) {
-        payload.max_tokens = Math.round(input.maxOutputTokens);
+      if (
+        typeof input.maxOutputTokens === 'number' &&
+        Number.isFinite(input.maxOutputTokens) &&
+        input.maxOutputTokens > 0
+      ) {
+        payload.max_tokens = Math.max(1, Math.round(input.maxOutputTokens));
       }
       if (typeof input.tokenBudget === 'number' && Number.isFinite(input.tokenBudget)) {
         payload.token_budget = Math.max(2048, Math.min(200000, Math.round(input.tokenBudget)));
@@ -322,7 +328,45 @@ const PROXY_TIMEOUT_MS = 60_000;
 const TOOL_EXEC_TIMEOUT_MS = 60_000;
 const AUTOMATION_RUN_TIMEOUT_MS = 90_000;
 const TASK_EXEC_TIMEOUT_MS = 90_000;
+const MUTATION_TIMEOUT_MS = 60_000;
 const MAX_TASKS = 200;
+
+function safeClassToken(value: unknown, fallback = 'unknown'): string {
+  const raw = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  const cleaned = raw.replace(/[^a-z0-9_-]/g, '');
+  return cleaned || fallback;
+}
+
+function normalizePolicy(
+  value: unknown,
+  fallback: 'ask' | 'auto_readonly' | 'full_auto',
+): 'ask' | 'auto_readonly' | 'full_auto' {
+  return value === 'ask' || value === 'auto_readonly' || value === 'full_auto' ? value : fallback;
+}
+
+function normalizeTrigger(
+  value: unknown,
+  fallback: AiAutomation['trigger'] = 'manual_pipeline',
+): AiAutomation['trigger'] {
+  return value === 'on_snapshot_load' || value === 'on_cutout_fetch' || value === 'manual_pipeline'
+    ? value
+    : fallback;
+}
+
+function setSafeTimeout(cb: () => void, ms: number): ReturnType<typeof setTimeout> | number {
+  if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+    return window.setTimeout(cb, ms);
+  }
+  return setTimeout(cb, ms);
+}
+
+function clearSafeTimeout(timer: ReturnType<typeof setTimeout> | number): void {
+  if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+    window.clearTimeout(timer as number);
+    return;
+  }
+  clearTimeout(timer);
+}
 const MAX_TASK_TRACE_ENTRIES = 50;
 const MAX_ARTIFACTS = 200;
 const MAX_SKILLS = 200;
@@ -410,7 +454,8 @@ export function formatAgentStepChain(
   steps: ReadonlyArray<Pick<AgentStepOutcome, 'step' | 'tool'>>,
   includeSynthesis: boolean,
 ): string {
-  const parts = steps.map((s) => `Step ${s.step}: ${s.tool}`);
+  const safeSteps = Array.isArray(steps) ? steps.filter(isRecord) : [];
+  const parts = safeSteps.map((s) => `Step ${s.step}: ${s.tool}`);
   if (includeSynthesis) {
     parts.push('Synthesis');
   }
@@ -500,6 +545,7 @@ const ALL_EXECUTE_TOOL_NAMES: ReadonlyArray<string> = [
 ];
 
 export function normalizeToolForAllowlist(toolName: string): string {
+  if (typeof toolName !== 'string') return '';
   const trimmed = toolName.trim().toLowerCase();
   return EXECUTABLE_TOOL_ALLOWLIST_MAP[trimmed] ?? trimmed;
 }
@@ -814,10 +860,14 @@ export function buildAiProxyRequestPayload(input: AiProxyRequestInput): AiProxyR
     typeof input.temperature === 'number' &&
     Number.isFinite(input.temperature)
   ) {
-    payload.temperature = input.temperature;
+    payload.temperature = Math.max(0, Math.min(2, input.temperature));
   }
-  if (typeof input.maxOutputTokens === 'number' && Number.isFinite(input.maxOutputTokens)) {
-    payload.max_tokens = Math.round(input.maxOutputTokens);
+  if (
+    typeof input.maxOutputTokens === 'number' &&
+    Number.isFinite(input.maxOutputTokens) &&
+    input.maxOutputTokens > 0
+  ) {
+    payload.max_tokens = Math.max(1, Math.round(input.maxOutputTokens));
   }
   return payload;
 }
@@ -914,7 +964,8 @@ export function buildMcpBridgeConfig(cgsUrl = 'http://127.0.0.1:8790'): string {
 }
 
 export function formatByteSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes))} B`;
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
@@ -1022,6 +1073,7 @@ export class AgentDashboardModal {
   private mutationAborts = new Set<AbortController>();
   private refreshSeq = 0;
   private destroyed = false;
+  private unbindBackdrop: (() => void) | null = null;
   private clusterPanel: ClusterWorkbenchPanel;
   private clusterJobCount = 0;
   private readonly orcaPanel: AstroOrcaPanel;
@@ -1300,8 +1352,9 @@ export class AgentDashboardModal {
     dialog.append(rail, main);
     this.el.append(dialog);
 
-    this.el.addEventListener('click', (ev) => {
-      if (ev.target === this.el) this.close();
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) this.close();
     });
 
     this.renderNav();
@@ -1309,11 +1362,19 @@ export class AgentDashboardModal {
   }
 
   private getFocusableElements(): HTMLElement[] {
+    const canGetStyle =
+      typeof window !== 'undefined' && typeof window.getComputedStyle === 'function';
     return Array.from(this.dialogEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
       (el) => {
         if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
-        const style = window.getComputedStyle(el);
-        return style.display !== 'none' && style.visibility !== 'hidden' && el.tabIndex >= 0;
+        if (el.tabIndex < 0) return false;
+        if (!canGetStyle) return true;
+        try {
+          const style = window.getComputedStyle(el);
+          return style.display !== 'none' && style.visibility !== 'hidden';
+        } catch {
+          return true;
+        }
       },
     );
   }
@@ -1335,9 +1396,11 @@ export class AgentDashboardModal {
     }
 
     this.el.addEventListener('keydown', (ev) => {
-      if (!this.openState) return;
+      if (!this.openState || this.destroyed) return;
       if (ev.key === 'Escape') {
-        if (isPtyShellTarget(ev.target)) return;
+        if (ev.defaultPrevented || ev.isComposing || ev.keyCode === 229 || isPtyShellTarget(ev.target)) {
+          return;
+        }
         consumeEscapeEvent(ev);
         this.close();
         return;
@@ -1370,6 +1433,7 @@ export class AgentDashboardModal {
   }
 
   open(tab?: AgentDashboardTab): void {
+    if (this.destroyed) return;
     this.el.setAttribute('aria-hidden', 'false');
     if (tab && AGENT_DASHBOARD_TABS.some((t) => t.id === tab)) {
       this.activeTab = tab;
@@ -1389,7 +1453,7 @@ export class AgentDashboardModal {
 
     const activeBtn = this.navListEl.querySelector<HTMLButtonElement>('[aria-selected="true"]');
     activeBtn?.focus();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   private cancelServerTask(taskId: string | null): void {
@@ -1506,16 +1570,27 @@ export class AgentDashboardModal {
     if (!opts?.silent) {
       this.onClose?.();
     }
-    if (opts?.restoreFocus !== false && this.openerEl && document.contains(this.openerEl)) {
+    if (
+      opts?.restoreFocus !== false &&
+      this.openerEl &&
+      typeof document !== 'undefined' &&
+      typeof document.contains === 'function' &&
+      this.openerEl.isConnected !== false &&
+      document.contains(this.openerEl)
+    ) {
       this.openerEl.focus();
     }
     this.openerEl = null;
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
-    this.focusTrap?.destroy();
+    if (this.destroyed) return;
     this.destroyed = true;
+    this._unbindRovingTablists();
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = null;
+    this.focusTrap?.destroy();
+    this.focusTrap = null;
     this.openState = false;
     this.orcaPanel?.destroy();
     this.workerPanel?.destroy();
@@ -1535,7 +1610,8 @@ export class AgentDashboardModal {
   }
 
   setTab(tab: AgentDashboardTab): void {
-    if (this.activeTab === tab) return;
+    if (this.destroyed || this.activeTab === tab) return;
+    if (!AGENT_DASHBOARD_TABS.some((t) => t.id === tab)) return;
     this.activeTab = tab;
     this.errorBanner = '';
     this.renderNav();
@@ -1888,6 +1964,16 @@ export class AgentDashboardModal {
   }
 
   private renderNav(): void {
+    if (this.destroyed || !this.navListEl) return;
+    const prevActive =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    const focusedTabId =
+      prevActive && this.navListEl.contains(prevActive)
+        ? prevActive.getAttribute('data-agent-tab')
+        : null;
+
     this.navListEl.innerHTML = '';
     AGENT_DASHBOARD_TABS.forEach((tab, idx) => {
       const btn = document.createElement('button');
@@ -1932,11 +2018,20 @@ export class AgentDashboardModal {
       this.navListEl.append(btn);
     });
 
+    if (focusedTabId) {
+      this.navListEl
+        .querySelector<HTMLButtonElement>(`[data-agent-tab="${focusedTabId}"]`)
+        ?.focus();
+    }
+
     const activeSpec = AGENT_DASHBOARD_TABS.find((t) => t.id === this.activeTab);
-    this.headerTitleEl.textContent = activeSpec ? activeSpec.label : 'Tasks';
+    if (this.headerTitleEl) {
+      this.headerTitleEl.textContent = activeSpec ? activeSpec.label : 'Tasks';
+    }
   }
 
   private renderBody(): void {
+    if (this.destroyed || !this.bodyEl) return;
     if (this.activeTab !== 'cluster') {
       this.clusterPanel?.unmount();
     }
@@ -2017,6 +2112,7 @@ export class AgentDashboardModal {
   }
 
   toggleFloatingTerminal(): void {
+    if (this.destroyed) return;
     if (this.onToggleFloatingTerminal) {
       this.onToggleFloatingTerminal();
       return;
@@ -2107,6 +2203,10 @@ export class AgentDashboardModal {
     const chainText = res
       ? formatAgentStepChain(res.steps, res.status === 'completed' && Boolean(res.synthesis))
       : '';
+    const resLatencyMs =
+      res && typeof res.latency_ms === 'number' && Number.isFinite(res.latency_ms) && res.latency_ms >= 0
+        ? res.latency_ms
+        : 0;
 
     const stepsHtml = res
       ? (Array.isArray(res.steps) ? res.steps : [])
@@ -2117,8 +2217,8 @@ export class AgentDashboardModal {
               <div class="agent-ws-trace-row" data-agent-step="${escapeText(st.step)}">
                 <span class="agent-ws-badge">Step ${escapeText(st.step)}</span>
                 <code class="agent-ws-code">${escapeText(st.tool)}</code>
-                <span class="agent-ws-pill is-${escapeText(st.status)}">${escapeText(st.status)}</span>
-                <span class="agent-ws-muted">${escapeText(st.summary)} (${typeof st.latency_ms === 'number' && Number.isFinite(st.latency_ms) ? st.latency_ms : 0} ms)</span>
+                <span class="agent-ws-pill is-${safeClassToken(st.status)}">${escapeText(st.status)}</span>
+                <span class="agent-ws-muted">${escapeText(st.summary)} (${typeof st.latency_ms === 'number' && Number.isFinite(st.latency_ms) && st.latency_ms >= 0 ? st.latency_ms : 0} ms)</span>
                 ${
                   typeof st.artifact_id === 'string' && st.artifact_id
                     ? `<button type="button" class="agent-ws-btn agent-ws-link-btn" data-open-artifact="${escapeText(st.artifact_id)}">${escapeText(st.artifact_name ?? st.artifact_id)}</button>`
@@ -2165,8 +2265,8 @@ export class AgentDashboardModal {
           ${
             res
               ? `<span class="agent-ws-badge">${escapeHtml(modeLabel)}</span>
-                 <span class="agent-ws-pill is-${escapeHtml(res.status === 'completed' ? 'completed' : res.status === 'awaiting_confirmation' ? 'queued' : 'failed')}">${escapeHtml(res.status)}</span>
-                 <span class="agent-ws-muted">${res.latency_ms} ms</span>`
+                 <span class="agent-ws-pill is-${safeClassToken(res.status === 'completed' ? 'completed' : res.status === 'awaiting_confirmation' ? 'queued' : 'failed')}">${escapeHtml(res.status)}</span>
+                 <span class="agent-ws-muted">${resLatencyMs} ms</span>`
               : ''
           }
         </div>
@@ -2226,7 +2326,8 @@ export class AgentDashboardModal {
       if (policyVal === 'ask' || policyVal === 'auto_readonly' || policyVal === 'full_auto') {
         this.agentPolicy = policyVal;
       }
-      const maxStepsVal = Number(fd.get('max_steps') ?? 5);
+      const rawMaxSteps = String(fd.get('max_steps') ?? '').trim();
+      const maxStepsVal = rawMaxSteps ? Number(rawMaxSteps) : 5;
       if (Number.isFinite(maxStepsVal)) {
         this.agentMaxSteps = Math.max(1, Math.min(5, Math.round(maxStepsVal)));
       }
@@ -2434,7 +2535,7 @@ export class AgentDashboardModal {
           mode: data.mode === 'llm' ? 'llm' : 'offline_planner',
           status: data.status,
           goal: typeof data.goal === 'string' ? data.goal : this.agentGoal,
-          policy: data.policy ?? this.agentPolicy,
+          policy: normalizePolicy(data.policy, this.agentPolicy),
           max_steps:
             typeof data.max_steps === 'number' && Number.isFinite(data.max_steps)
               ? data.max_steps
@@ -2638,7 +2739,7 @@ export class AgentDashboardModal {
           <div class="agent-ws-card-top">
             <div class="agent-ws-card-title-row">
               <strong class="agent-ws-card-title">${escapeText(task.title)}</strong>
-              <span class="agent-ws-pill is-${escapeText(task.status)}">${escapeText(task.status)}</span>
+              <span class="agent-ws-pill is-${safeClassToken(task.status)}">${escapeText(task.status)}</span>
               <code class="agent-ws-code">${escapeText(task.id)}</code>
             </div>
             <div class="agent-ws-card-actions">
@@ -2954,7 +3055,7 @@ export class AgentDashboardModal {
             <div class="agent-ws-meta-row" data-auto-last-run="${escapeText(auto.id)}">
               ${
                 lastRunStatus
-                  ? `<span class="agent-ws-pill is-${escapeText(lastRunStatus)}">${escapeText(lastRunStatus)}</span>`
+                  ? `<span class="agent-ws-pill is-${safeClassToken(lastRunStatus)}">${escapeText(lastRunStatus)}</span>`
                   : ''
               }
               ${
@@ -3076,7 +3177,7 @@ export class AgentDashboardModal {
       ev.preventDefault();
       const fd = new FormData(form);
       const name = String(fd.get('name') ?? '').trim();
-      const trigger = String(fd.get('trigger') ?? 'manual_pipeline') as AiAutomation['trigger'];
+      const trigger = normalizeTrigger(fd.get('trigger'), 'manual_pipeline');
       const target = String(fd.get('target') ?? 'cgm-absorber-census');
       const require_confirmation = fd.get('require_confirmation') === 'on';
       if (!name) return;
@@ -3272,7 +3373,7 @@ export class AgentDashboardModal {
                         <code class="agent-ws-code">${escapeHtml(entry.tool)}</code>
                         <span class="agent-ws-badge">${escapeHtml(entry.status)}</span>
                         <span class="agent-ws-badge">${escapeHtml(entry.policy)}</span>
-                        ${entry.latencyMs !== null ? `<span class="agent-ws-muted">${entry.latencyMs} ms</span>` : ''}
+                        ${typeof entry.latencyMs === 'number' && Number.isFinite(entry.latencyMs) && entry.latencyMs >= 0 ? `<span class="agent-ws-muted">${entry.latencyMs} ms</span>` : ''}
                         ${entry.artifactName ? `<span class="agent-ws-badge">${escapeHtml(entry.artifactName)}</span>` : ''}
                       </div>
                     </div>
@@ -3339,15 +3440,14 @@ export class AgentDashboardModal {
     });
 
     runnerCard.querySelector<HTMLSelectElement>('select[name="policy"]')?.addEventListener('change', (ev) => {
-      const nextPolicy = (ev.target as HTMLSelectElement).value as 'ask' | 'auto_readonly' | 'full_auto';
-      this.execPolicy = nextPolicy;
+      this.execPolicy = normalizePolicy((ev.target as HTMLSelectElement).value, this.execPolicy);
     });
 
     runnerCard.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const fd = new FormData(runnerCard);
       this.execTool = String(fd.get('tool') ?? this.execTool).trim();
-      this.execPolicy = String(fd.get('policy') ?? 'auto_readonly') as 'ask' | 'auto_readonly' | 'full_auto';
+      this.execPolicy = normalizePolicy(fd.get('policy'), this.execPolicy);
       this.execConfirmed = fd.get('confirmed') === 'on';
       this.execArgsText = String(fd.get('arguments') ?? '{}');
       await this.runQuickTool();
@@ -3515,7 +3615,7 @@ export class AgentDashboardModal {
             mode: data.mode === 'llm' ? 'llm' : 'offline_planner',
             status: 'awaiting_confirmation',
             goal: typeof data.goal === 'string' ? data.goal : goal,
-            policy: data.policy ?? this.execPolicy,
+            policy: normalizePolicy(data.policy, this.execPolicy),
             max_steps:
               typeof data.max_steps === 'number' && Number.isFinite(data.max_steps)
                 ? data.max_steps
@@ -3657,6 +3757,11 @@ export class AgentDashboardModal {
     if (this.destroyed) return;
     const ctrl = new AbortController();
     this.mutationAborts?.add(ctrl);
+    let timedOut = false;
+    const timer = setSafeTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, MUTATION_TIMEOUT_MS);
     try {
       const res = await this.fetchImpl(this.apiUrl(`/api/ai/tasks/${encodeURIComponent(id)}/cancel`), {
         method: 'POST',
@@ -3670,10 +3775,11 @@ export class AgentDashboardModal {
       }
       await this.refreshAll();
     } catch {
-      if (this.destroyed || ctrl.signal.aborted) return;
-      this.errorBanner = 'Failed to cancel task';
+      if (this.destroyed || (ctrl.signal.aborted && !timedOut)) return;
+      this.errorBanner = timedOut ? 'Cancel task request timed out' : 'Failed to cancel task';
       this.updateStatusBanner();
     } finally {
+      clearSafeTimeout(timer);
       this.mutationAborts?.delete(ctrl);
     }
   }
@@ -3687,6 +3793,11 @@ export class AgentDashboardModal {
     if (this.destroyed) return;
     const ctrl = new AbortController();
     this.mutationAborts?.add(ctrl);
+    let timedOut = false;
+    const timer = setSafeTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, MUTATION_TIMEOUT_MS);
     try {
       const res = await this.fetchImpl(this.apiUrl('/api/ai/artifacts'), {
         method: 'POST',
@@ -3704,25 +3815,39 @@ export class AgentDashboardModal {
       }
       await this.refreshAll();
     } catch {
-      if (this.destroyed || ctrl.signal.aborted) return;
-      this.errorBanner = 'Failed to save artifact';
+      if (this.destroyed || (ctrl.signal.aborted && !timedOut)) return;
+      this.errorBanner = timedOut ? 'Save artifact request timed out' : 'Failed to save artifact';
       this.updateStatusBanner();
     } finally {
+      clearSafeTimeout(timer);
       this.mutationAborts?.delete(ctrl);
     }
   }
 
   private downloadArtifact(art: AiArtifact): void {
+    const safeMime =
+      typeof art.mime_type === 'string' && art.mime_type.trim()
+        ? art.mime_type.trim()
+        : 'text/plain';
+    const safeName =
+      typeof art.name === 'string' && art.name.trim()
+        ? art.name.replace(/[\u0000-\u001f\u007f/\\]+/g, '_').trim() || 'artifact.txt'
+        : 'artifact.txt';
     const blob = new Blob([typeof art.content === 'string' ? art.content : ''], {
-      type: art.mime_type || 'text/plain',
+      type: safeMime,
     });
-    triggerBlobDownload(blob, art.name);
+    triggerBlobDownload(blob, safeName);
   }
 
   private async saveSkill(payload: { id: string; title: string; body: string }): Promise<void> {
     if (this.destroyed) return;
     const ctrl = new AbortController();
     this.mutationAborts?.add(ctrl);
+    let timedOut = false;
+    const timer = setSafeTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, MUTATION_TIMEOUT_MS);
     try {
       const res = await this.fetchImpl(this.apiUrl('/api/ai/skills'), {
         method: 'POST',
@@ -3740,10 +3865,11 @@ export class AgentDashboardModal {
       }
       await this.refreshAll();
     } catch {
-      if (this.destroyed || ctrl.signal.aborted) return;
-      this.errorBanner = 'Failed to save skill';
+      if (this.destroyed || (ctrl.signal.aborted && !timedOut)) return;
+      this.errorBanner = timedOut ? 'Save skill request timed out' : 'Failed to save skill';
       this.updateStatusBanner();
     } finally {
+      clearSafeTimeout(timer);
       this.mutationAborts?.delete(ctrl);
     }
   }
@@ -3764,6 +3890,11 @@ export class AgentDashboardModal {
     if (this.destroyed) return false;
     const ctrl = new AbortController();
     this.mutationAborts?.add(ctrl);
+    let timedOut = false;
+    const timer = setSafeTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, MUTATION_TIMEOUT_MS);
 
     try {
       const res = await this.fetchImpl(this.apiUrl('/api/ai/automations'), {
@@ -3783,11 +3914,14 @@ export class AgentDashboardModal {
       await this.refreshAll();
       return true;
     } catch {
-      if (this.destroyed || ctrl.signal.aborted) return false;
-      this.errorBanner = 'Failed to save automation';
+      if (this.destroyed || (ctrl.signal.aborted && !timedOut)) return false;
+      this.errorBanner = timedOut
+        ? 'Save automation request timed out'
+        : 'Failed to save automation';
       this.updateStatusBanner();
       return false;
     } finally {
+      clearSafeTimeout(timer);
       this.mutationAborts?.delete(ctrl);
     }
   }
