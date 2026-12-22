@@ -7,8 +7,9 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
-import { downloadTextFile } from '../lib/exportUtils';
+import { downloadTextFile, sanitizeExportFilename } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
@@ -21,6 +22,69 @@ export type ReionizationPresetId =
   | 'early_high_fesc'
   | 'cold_igm_low_fx';
 export type UvlfModelId = 'schechter' | 'double_power_law';
+
+const VALID_REION_TABS: ReadonlySet<ReionizationTabId> = new Set([
+  'history',
+  'uvlf',
+  'signal21',
+  'benchmarks',
+]);
+const VALID_UVLF_MODELS: ReadonlySet<UvlfModelId> = new Set([
+  'schechter',
+  'double_power_law',
+]);
+const VALID_EXPORT_FORMATS: ReadonlySet<'csv' | 'latex' | 'bibtex'> = new Set([
+  'csv',
+  'latex',
+  'bibtex',
+]);
+const SLIDER_BOUNDS: Record<string, readonly [number, number, number]> = {
+  fesc: [0.03, 0.5, 0.165],
+  xi: [24.8, 26.0, 25.4],
+  mlim: [-18.0, -11.0, -13.0],
+  chii: [1.0, 8.0, 3.0],
+  sigmauv: [0.0, 1.8, 0.45],
+  dust: [0.0, 1.8, 1.0],
+  fx: [-1.5, 1.0, 0.0],
+  falpha: [0.2, 3.0, 1.0],
+};
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function truncateErrorText(err: unknown, maxLen = 200): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  let clean = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    clean += code < 0x20 || code === 0x7f ? ' ' : raw[i];
+  }
+  const collapsed = clean.replace(/\s+/g, ' ').trim() || 'Unknown error';
+  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 3)}...` : collapsed;
+}
+
+function isValidReionizationResult(val: unknown): val is ReionizationResult {
+  if (!val || typeof val !== 'object') return false;
+  const d = val as Record<string, unknown>;
+  return (
+    Array.isArray(d.history) &&
+    Array.isArray(d.uvlf_slices) &&
+    Array.isArray(d.global_21cm) &&
+    Array.isArray(d.preset_comparison)
+  );
+}
+
+function isValidBenchmarksBundle(val: unknown): val is ReionizationBenchmarksBundle {
+  if (!val || typeof val !== 'object') return false;
+  const d = val as Record<string, unknown>;
+  return (
+    Array.isArray(d.xhi_constraints) &&
+    Array.isArray(d.radio_experiments) &&
+    Array.isArray(d.uvlf_points)
+  );
+}
 
 interface ReionizationHistoryPoint {
   z: number;
@@ -281,6 +345,9 @@ export class ReionizationModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
+  private destroyed = false;
+  private redrawRafId: number | null = null;
+  private unbindBackdropClick: (() => void) | null = null;
   private activeTab: ReionizationTabId = 'history';
 
   private preset: ReionizationPresetId = 'fiducial_jwst_planck';
@@ -320,6 +387,8 @@ export class ReionizationModal {
   private thermalCanvas!: HTMLCanvasElement;
 
   private abortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private exportSeq = 0;
   private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
@@ -332,7 +401,7 @@ export class ReionizationModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (!this.destroyed && this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
     });
@@ -342,12 +411,37 @@ export class ReionizationModal {
     return this.openFlag;
   }
 
+  private cancelScheduledRedraw(): void {
+    if (this.redrawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+    }
+    this.redrawRafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    this.cancelScheduledRedraw();
+    if (typeof requestAnimationFrame === 'function') {
+      this.redrawRafId = requestAnimationFrame(() => {
+        this.redrawRafId = null;
+        if (this.destroyed || !this.openFlag) return;
+        this.redrawActiveTab();
+      });
+    } else if (!this.destroyed && this.openFlag) {
+      this.redrawActiveTab();
+    }
+  }
+
   open(tab?: ReionizationTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && VALID_REION_TABS.has(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (!this.destroyed) this.close();
+      },
+    })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     this.syncTabButtons();
@@ -355,18 +449,19 @@ export class ReionizationModal {
       this.needsRefresh = false;
       void this.refreshAll(!this.benchmarks);
     } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.cancelPendingRequests(true);
+    this.cancelScheduledRedraw();
+    this.detachResizeObserver();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.cancelPendingRequests(true);
-    this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -374,10 +469,18 @@ export class ReionizationModal {
   }
 
   dispose(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.openFlag = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    this._unbindRovingTablists();
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.openFlag = false;
     this.cancelPendingRequests(true);
+    this.cancelScheduledRedraw();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
@@ -385,7 +488,6 @@ export class ReionizationModal {
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
     this.dispose();
   }
 
@@ -394,7 +496,7 @@ export class ReionizationModal {
     const card = this.el.querySelector('.reion-card');
     if (!card) return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag) this.redrawActiveTab();
+      if (!this.destroyed && this.openFlag) this.redrawActiveTab();
     });
     this.resizeObserver.observe(card);
   }
@@ -407,11 +509,18 @@ export class ReionizationModal {
   private cancelPendingRequests(markDirty = false): void {
     const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.exportSeq += 1;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
     if (hadPending && markDirty) {
       this.needsRefresh = true;
@@ -455,16 +564,16 @@ export class ReionizationModal {
         </header>
 
         <nav class="reion-tabs" role="tablist" aria-label="Cosmic Dawn and Reionization Views">
-          <button type="button" class="reion-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="history" data-cursor="pointer">
+          <button type="button" class="reion-tab-btn active" role="tab" id="reion-tab-history" aria-controls="reion-panel-history" tabindex="0" aria-selected="true" data-tab="history" data-cursor="pointer">
             1. Reionization&nbsp;<i>x</i><sub>HI</sub>(<i>z</i>)&nbsp;&amp; Planck&nbsp;<i>τ</i><sub>e</sub>
           </button>
-          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="uvlf" data-cursor="pointer">
+          <button type="button" class="reion-tab-btn" role="tab" id="reion-tab-uvlf" aria-controls="reion-panel-uvlf" tabindex="-1" aria-selected="false" data-tab="uvlf" data-cursor="pointer">
             2. JWST High-<i>z</i>&nbsp;UV Luminosity Function
           </button>
-          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="signal21" data-cursor="pointer">
+          <button type="button" class="reion-tab-btn" role="tab" id="reion-tab-signal21" aria-controls="reion-panel-signal21" tabindex="-1" aria-selected="false" data-tab="signal21" data-cursor="pointer">
             3. 21 cm Global Signal&nbsp;<i>δT</i><sub>b</sub>(<i>ν</i>)
           </button>
-          <button type="button" class="reion-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer">
+          <button type="button" class="reion-tab-btn" role="tab" id="reion-tab-benchmarks" aria-controls="reion-panel-benchmarks" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer">
             4. Survey Benchmarks &amp; Model Budget
           </button>
         </nav>
@@ -478,7 +587,7 @@ export class ReionizationModal {
                 <span>Escape Fraction <i>f</i><sub>esc</sub></span>
                 <span class="mono" data-val="fesc">0.165</span>
               </div>
-              <input type="range" data-slider="fesc" min="0.03" max="0.50" step="0.005" value="0.165" aria-label="Ionizing escape fraction f_esc" />
+              <input type="range" data-slider="fesc" min="0.03" max="0.50" step="0.005" value="0.165" aria-valuetext="0.165" aria-label="Ionizing escape fraction f_esc" />
             </div>
 
             <div class="reion-slider-row">
@@ -486,7 +595,7 @@ export class ReionizationModal {
                 <span>Ionizing Efficiency log<sub>10</sub> <i>ξ</i><sub>ion</sub></span>
                 <span class="mono" data-val="xi">25.40</span>
               </div>
-              <input type="range" data-slider="xi" min="24.80" max="26.00" step="0.02" value="25.40" aria-label="Log10 ionizing photon production efficiency xi_ion" />
+              <input type="range" data-slider="xi" min="24.80" max="26.00" step="0.02" value="25.40" aria-valuetext="25.40" aria-label="Log10 ionizing photon production efficiency xi_ion" />
             </div>
 
             <div class="reion-slider-row">
@@ -494,7 +603,7 @@ export class ReionizationModal {
                 <span>Faint Limit <i>M</i><sub>UV,lim</sub></span>
                 <span class="mono" data-val="mlim">−13.0</span>
               </div>
-              <input type="range" data-slider="mlim" min="-18.0" max="-11.0" step="0.5" value="-13.0" aria-label="Limiting faint UV magnitude" />
+              <input type="range" data-slider="mlim" min="-18.0" max="-11.0" step="0.5" value="-13.0" aria-valuetext="−13.0" aria-label="Limiting faint UV magnitude" />
             </div>
 
             <div class="reion-slider-row">
@@ -502,7 +611,7 @@ export class ReionizationModal {
                 <span>IGM Clumping <i>C</i><sub>HII</sub>(<i>z</i>=6)</span>
                 <span class="mono" data-val="chii">3.0</span>
               </div>
-              <input type="range" data-slider="chii" min="1.0" max="8.0" step="0.2" value="3.0" aria-label="IGM clumping factor C_HII at z=6" />
+              <input type="range" data-slider="chii" min="1.0" max="8.0" step="0.2" value="3.0" aria-valuetext="3.0" aria-label="IGM clumping factor C_HII at z=6" />
             </div>
 
             <div class="reion-section-head">JWST UVLF &amp; Burstiness</div>
@@ -512,7 +621,7 @@ export class ReionizationModal {
                 <span>UV Stochasticity <i>σ</i><sub>UV</sub></span>
                 <span class="mono" data-val="sigmauv">0.45 mag</span>
               </div>
-              <input type="range" data-slider="sigmauv" min="0.00" max="1.80" step="0.05" value="0.45" aria-label="Bursty star formation UV magnitude scatter sigma_UV" />
+              <input type="range" data-slider="sigmauv" min="0.00" max="1.80" step="0.05" value="0.45" aria-valuetext="0.45 mag" aria-label="Bursty star formation UV magnitude scatter sigma_UV" />
             </div>
 
             <div class="reion-slider-row">
@@ -520,7 +629,7 @@ export class ReionizationModal {
                 <span>UV Dust <i>A</i><sub>UV</sub> Scale</span>
                 <span class="mono" data-val="dust">1.00×</span>
               </div>
-              <input type="range" data-slider="dust" min="0.00" max="1.80" step="0.05" value="1.00" aria-label="Meurer IRX-beta dust attenuation scale" />
+              <input type="range" data-slider="dust" min="0.00" max="1.80" step="0.05" value="1.00" aria-valuetext="1.00×" aria-label="Meurer IRX-beta dust attenuation scale" />
             </div>
 
             <div class="reion-section-head">Cosmic Dawn 21 cm Heating</div>
@@ -530,7 +639,7 @@ export class ReionizationModal {
                 <span>X-Ray Heating <i>f</i><sub>X</sub></span>
                 <span class="mono" data-val="fx">1.00</span>
               </div>
-              <input type="range" data-slider="fx" min="-1.50" max="1.00" step="0.05" value="0.00" aria-label="Log10 X-ray heating efficiency f_X" />
+              <input type="range" data-slider="fx" min="-1.50" max="1.00" step="0.05" value="0.00" aria-valuetext="1.00" aria-label="Log10 X-ray heating efficiency f_X" />
             </div>
 
             <div class="reion-slider-row">
@@ -538,7 +647,7 @@ export class ReionizationModal {
                 <span>Lyα Coupling <i>f</i><sub>α</sub></span>
                 <span class="mono" data-val="falpha">1.00</span>
               </div>
-              <input type="range" data-slider="falpha" min="0.20" max="3.00" step="0.05" value="1.00" aria-label="Wouthuysen-Field Ly-alpha coupling efficiency f_alpha" />
+              <input type="range" data-slider="falpha" min="0.20" max="3.00" step="0.05" value="1.00" aria-valuetext="1.00" aria-label="Wouthuysen-Field Ly-alpha coupling efficiency f_alpha" />
             </div>
 
             <div class="reion-section-head">Plot Overlays</div>
@@ -569,7 +678,7 @@ export class ReionizationModal {
             <section class="reion-kpi-strip" data-slot="kpi-strip" aria-label="Reionization and Cosmic Dawn Metrics"></section>
 
             <!-- Tab 1: Reionization History & Planck tau_e -->
-            <section class="reion-panel active" data-panel="history">
+            <section class="reion-panel active" role="tabpanel" id="reion-panel-history" aria-labelledby="reion-tab-history" data-panel="history">
               <div class="reion-grid-2">
                 <div class="reion-canvas-card">
                   <div class="reion-card-head">
@@ -606,7 +715,7 @@ export class ReionizationModal {
             </section>
 
             <!-- Tab 2: JWST High-z UVLF & Cosmic SFRD -->
-            <section class="reion-panel" data-panel="uvlf">
+            <section class="reion-panel" role="tabpanel" id="reion-panel-uvlf" aria-labelledby="reion-tab-uvlf" data-panel="uvlf" hidden>
               <div class="reion-grid-2">
                 <div class="reion-canvas-card">
                   <div class="reion-card-head">
@@ -631,7 +740,7 @@ export class ReionizationModal {
             </section>
 
             <!-- Tab 3: 21 cm Global Signal & Thermal History -->
-            <section class="reion-panel" data-panel="signal21">
+            <section class="reion-panel" role="tabpanel" id="reion-panel-signal21" aria-labelledby="reion-tab-signal21" data-panel="signal21" hidden>
               <div class="reion-grid-2">
                 <div class="reion-canvas-card">
                   <div class="reion-card-head">
@@ -656,7 +765,7 @@ export class ReionizationModal {
             </section>
 
             <!-- Tab 4: Survey Benchmarks & Model Budget -->
-            <section class="reion-panel" data-panel="benchmarks">
+            <section class="reion-panel" role="tabpanel" id="reion-panel-benchmarks" aria-labelledby="reion-tab-benchmarks" data-panel="benchmarks" hidden>
               <div class="reion-table-card">
                 <div class="reion-card-head">
                   <span class="reion-card-title">5-Preset Cosmic Dawn &amp; Reionization Scorecard (Click Row to Load)</span>
@@ -752,51 +861,82 @@ export class ReionizationModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) this.close();
     });
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      if (!this.destroyed) this.close();
+    });
     this.el
       .querySelector('[data-action="export-csv"]')
-      ?.addEventListener('click', () => void this.handleExport('csv'));
+      ?.addEventListener('click', () => {
+        if (!this.destroyed) void this.handleExport('csv');
+      });
     this.el
       .querySelector('[data-action="export-latex"]')
-      ?.addEventListener('click', () => void this.handleExport('latex'));
+      ?.addEventListener('click', () => {
+        if (!this.destroyed) void this.handleExport('latex');
+      });
     this.el
       .querySelector('[data-action="export-bibtex"]')
-      ?.addEventListener('click', () => void this.handleExport('bibtex'));
+      ?.addEventListener('click', () => {
+        if (!this.destroyed) void this.handleExport('bibtex');
+      });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const tab = btn.dataset.tab as ReionizationTabId | undefined;
-        if (!tab || tab === this.activeTab) return;
+        if (!tab || !VALID_REION_TABS.has(tab) || tab === this.activeTab) return;
         this.activeTab = tab;
         uisfx.play('select');
         this.syncTabButtons();
-        requestAnimationFrame(() => this.redrawActiveTab());
+        this.scheduleRedraw();
       });
     });
 
-    this.presetSelect.addEventListener('change', () => {
+    this.presetSelect?.addEventListener('change', () => {
+      if (this.destroyed) return;
       const val = this.presetSelect.value as ReionizationPresetId;
+      if (!Object.hasOwn(PRESET_DEFAULTS, val)) {
+        this.presetSelect.value = this.preset;
+        return;
+      }
       this.applyPresetDefaults(val);
       this.scheduleFetch(true);
     });
 
-    this.uvlfModelSelect.addEventListener('change', () => {
-      this.uvlfModel = this.uvlfModelSelect.value as UvlfModelId;
+    this.uvlfModelSelect?.addEventListener('change', () => {
+      if (this.destroyed) return;
+      const val = this.uvlfModelSelect.value as UvlfModelId;
+      if (!VALID_UVLF_MODELS.has(val)) {
+        this.uvlfModelSelect.value = this.uvlfModel;
+        return;
+      }
+      this.uvlfModel = val;
       this.scheduleFetch(true);
     });
 
     const bindSlider = (key: string, setter: (v: number) => void, fmt: (v: number) => string) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       const valEl = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
-      if (!input || !valEl) return;
+      const bounds = SLIDER_BOUNDS[key];
+      if (!input || !valEl || !bounds) return;
+      const [min, max, fallback] = bounds;
       input.addEventListener('input', () => {
-        const v = Number(input.value);
+        if (this.destroyed) return;
+        const raw = Number(input.value);
+        if (!Number.isFinite(raw)) {
+          input.value = String(fallback);
+          return;
+        }
+        const v = clampFinite(raw, min, max, fallback);
+        if (v !== raw) input.value = String(v);
         setter(v);
-        valEl.textContent = fmt(v);
+        const text = fmt(v);
+        valEl.textContent = text;
+        input.setAttribute('aria-valuetext', text);
         this.scheduleFetch(false);
       });
     };
@@ -814,6 +954,7 @@ export class ReionizationModal {
       const el = this.el.querySelector<HTMLInputElement>(`[data-toggle="${key}"]`);
       if (!el) return;
       el.addEventListener('change', () => {
+        if (this.destroyed) return;
         setter(el.checked);
         this.redrawActiveTab();
       });
@@ -824,12 +965,13 @@ export class ReionizationModal {
   }
 
   private applyPresetDefaults(presetId: ReionizationPresetId): void {
-    this.preset = presetId;
-    this.presetSelect.value = presetId;
+    if (!Object.hasOwn(PRESET_DEFAULTS, presetId)) return;
     const d = PRESET_DEFAULTS[presetId];
     if (!d) return;
+    this.preset = presetId;
+    if (this.presetSelect) this.presetSelect.value = presetId;
     this.uvlfModel = d.uvlfModel;
-    this.uvlfModelSelect.value = d.uvlfModel;
+    if (this.uvlfModelSelect) this.uvlfModelSelect.value = d.uvlfModel;
     this.fEsc = d.fEsc;
     this.logXiIon = d.logXiIon;
     this.mLim = d.mLim;
@@ -842,7 +984,10 @@ export class ReionizationModal {
     const setS = (key: string, val: number, text: string) => {
       const inp = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       const lbl = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
-      if (inp) inp.value = String(val);
+      if (inp) {
+        inp.value = String(val);
+        inp.setAttribute('aria-valuetext', text);
+      }
       if (lbl) lbl.textContent = text;
     };
     setS('fesc', this.fEsc, this.fEsc.toFixed(3));
@@ -856,77 +1001,111 @@ export class ReionizationModal {
   }
 
   private syncTabButtons(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (btn) => btn.dataset.tab === this.activeTab,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const active = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', active);
+      panel.hidden = !active;
     });
   }
 
   private buildRequestPayload(): Record<string, unknown> {
+    const fEsc = clampFinite(this.fEsc, ...SLIDER_BOUNDS.fesc);
+    const logXiIon = clampFinite(this.logXiIon, ...SLIDER_BOUNDS.xi);
+    const mLim = clampFinite(this.mLim, ...SLIDER_BOUNDS.mlim);
+    const cHii = clampFinite(this.cHii, ...SLIDER_BOUNDS.chii);
+    const sigmaUv = clampFinite(this.sigmaUv, ...SLIDER_BOUNDS.sigmauv);
+    const dustScale = clampFinite(this.dustScale, ...SLIDER_BOUNDS.dust);
+    const logFx = clampFinite(this.logFx, ...SLIDER_BOUNDS.fx);
+    const fAlpha = clampFinite(this.fAlpha, ...SLIDER_BOUNDS.falpha);
+    const fxVal = Math.pow(10, logFx);
     return {
       preset: this.preset,
       uvlf_model: this.uvlfModel,
-      f_esc: this.fEsc,
-      log10_xi_ion: this.logXiIon,
-      m_uv_lim: this.mLim,
-      c_hii_z6: this.cHii,
-      sigma_uv: this.sigmaUv,
-      dust_scale: this.dustScale,
-      f_x: Math.pow(10, this.logFx),
-      f_alpha: this.fAlpha,
+      f_esc: fEsc,
+      log10_xi_ion: logXiIon,
+      m_uv_lim: mLim,
+      c_hii_z6: cHii,
+      sigma_uv: sigmaUv,
+      dust_scale: dustScale,
+      f_x: Number.isFinite(fxVal) && fxVal > 0 ? fxVal : 1.0,
+      f_alpha: fAlpha,
     };
   }
 
   private scheduleFetch(immediate: boolean): void {
+    if (this.destroyed) return;
     if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
     }
     if (immediate) {
       void this.refreshAll(false);
     } else {
-      this.fetchTimer = window.setTimeout(() => {
+      const run = () => {
         this.fetchTimer = null;
+        if (this.destroyed || !this.openFlag) return;
         void this.refreshAll(false);
-      }, 95);
+      };
+      this.fetchTimer = (
+        typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+          ? window.setTimeout(run, 95)
+          : setTimeout(run, 95)
+      ) as unknown as number;
     }
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.needsRefresh = false;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Solving ODE...';
+    if (this.statusEl) this.statusEl.textContent = 'Solving ODE...';
     if (!this.data) {
-      this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1">${renderSkeletonLines({
-        label: 'Loading cosmic dawn and reionization metrics',
-        widths: [58, 86],
-        includeTitle: true,
-        compact: true,
-      })}</div>`;
-      this.presetTableBodyEl.innerHTML = `<tr><td colspan="12">${renderSkeletonCardStack({
-        label: 'Loading reionization preset scorecard',
-        cards: [
-          { titleWidth: 46, lineWidths: [82, 60], compact: true },
-          { titleWidth: 38, lineWidths: [72], compact: true },
-        ],
-      })}</td></tr>`;
-      this.xhiTableBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonCardStack({
-        label: 'Loading neutral fraction constraints',
-        cards: [
-          { titleWidth: 44, lineWidths: [78], compact: true },
-          { titleWidth: 36, lineWidths: [68], compact: true },
-        ],
-      })}</td></tr>`;
-      this.radioTableBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonCardStack({
-        label: 'Loading 21 cm radio experiments',
-        cards: [
-          { titleWidth: 42, lineWidths: [76], compact: true },
-          { titleWidth: 34, lineWidths: [66], compact: true },
-        ],
-      })}</td></tr>`;
+      if (this.kpiStripEl) {
+        this.kpiStripEl.innerHTML = `<div style="grid-column:1/-1">${renderSkeletonLines({
+          label: 'Loading cosmic dawn and reionization metrics',
+          widths: [58, 86],
+          includeTitle: true,
+          compact: true,
+        })}</div>`;
+      }
+      if (this.presetTableBodyEl) {
+        this.presetTableBodyEl.innerHTML = `<tr><td colspan="12">${renderSkeletonCardStack({
+          label: 'Loading reionization preset scorecard',
+          cards: [
+            { titleWidth: 46, lineWidths: [82, 60], compact: true },
+            { titleWidth: 38, lineWidths: [72], compact: true },
+          ],
+        })}</td></tr>`;
+      }
+      if (this.xhiTableBodyEl) {
+        this.xhiTableBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonCardStack({
+          label: 'Loading neutral fraction constraints',
+          cards: [
+            { titleWidth: 44, lineWidths: [78], compact: true },
+            { titleWidth: 36, lineWidths: [68], compact: true },
+          ],
+        })}</td></tr>`;
+      }
+      if (this.radioTableBodyEl) {
+        this.radioTableBodyEl.innerHTML = `<tr><td colspan="5">${renderSkeletonCardStack({
+          label: 'Loading 21 cm radio experiments',
+          cards: [
+            { titleWidth: 42, lineWidths: [76], compact: true },
+            { titleWidth: 34, lineWidths: [66], compact: true },
+          ],
+        })}</td></tr>`;
+      }
     }
     try {
       const tasks: Array<Promise<unknown>> = [
@@ -941,7 +1120,8 @@ export class ReionizationModal {
         }),
       ];
 
-      if (loadBenchmarks || !this.benchmarks) {
+      const shouldLoadBenchmarks = loadBenchmarks || !this.benchmarks;
+      if (shouldLoadBenchmarks) {
         tasks.push(
           fetch(`${API_BASE}/api/reionization/benchmarks`, { signal: ctrl.signal }).then((r) => {
             if (!r.ok) throw new Error(`Benchmarks HTTP ${r.status}`);
@@ -951,50 +1131,90 @@ export class ReionizationModal {
       }
 
       const [analysisRes, bmRes] = await Promise.all(tasks);
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      this.data = analysisRes as ReionizationResult;
-      if (bmRes) this.benchmarks = bmRes as ReionizationBenchmarksBundle;
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (!isValidReionizationResult(analysisRes)) {
+        throw new Error('Invalid reionization analysis response');
+      }
+      this.data = analysisRes;
+      if (shouldLoadBenchmarks) {
+        if (isValidBenchmarksBundle(bmRes)) {
+          this.benchmarks = bmRes;
+        } else {
+          this.benchmarks = null;
+          this.opts.onNotify?.('Reionization benchmarks error', 'Invalid benchmarks response');
+        }
+      }
 
-      this.statusEl.textContent = `${this.data.elapsed_ms.toFixed(1)} ms`;
+      if (this.statusEl) this.statusEl.textContent = `${safeFixed(this.data.elapsed_ms, 1, '0.0')} ms`;
       this.renderKpis();
       this.renderTables();
       this.redrawActiveTab();
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      this.statusEl.textContent = 'Error';
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (this.statusEl) this.statusEl.textContent = 'Error';
+      const safeErr = truncateErrorText(err);
       if (!this.data) {
-        const msg = escapeHtml(String(err));
-        this.kpiStripEl.innerHTML = `<div class="reion-kpi" style="grid-column:1/-1"><span class="reion-kpi-label">Status</span><span class="reion-kpi-sub">${msg}</span></div>`;
-        this.presetTableBodyEl.innerHTML = `<tr><td colspan="12">${msg}</td></tr>`;
-        this.xhiTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
-        this.radioTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
+        const msg = escapeHtml(safeErr);
+        if (this.kpiStripEl) {
+          this.kpiStripEl.innerHTML = `<div class="reion-kpi" role="alert" style="grid-column:1/-1"><span class="reion-kpi-label">Status</span><span class="reion-kpi-sub">${msg}</span></div>`;
+        }
+        if (this.presetTableBodyEl) this.presetTableBodyEl.innerHTML = `<tr><td colspan="12">${msg}</td></tr>`;
+        if (this.xhiTableBodyEl) this.xhiTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
+        if (this.radioTableBodyEl) this.radioTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
       }
-      this.opts.onNotify?.('Reionization solver error', String(err));
+      this.opts.onNotify?.('Reionization solver error', safeErr);
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed || !VALID_EXPORT_FORMATS.has(format)) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
+    const seq = ++this.exportSeq;
     try {
       const resp = await fetch(`${API_BASE}/api/reionization/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ format, params: this.buildRequestPayload() }),
       });
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.exportSeq) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const payload = (await resp.json()) as { filename: string; content: string };
-      downloadTextFile(payload.content, payload.filename);
-      this.opts.onNotify?.(`Exported ${payload.filename}`, `Cosmic Dawn & Reionization ${format.toUpperCase()}`);
+      const payload = (await resp.json()) as { filename?: unknown; content?: unknown } | null;
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.exportSeq) return;
+      if (!payload || typeof payload.content !== 'string' || typeof payload.filename !== 'string') {
+        throw new Error('Invalid export response');
+      }
+      const fallbackName =
+        format === 'csv'
+          ? 'halosight_reionization.csv'
+          : format === 'latex'
+            ? 'halosight_reionization.tex'
+            : 'halosight_reionization.bib';
+      const cleanName = sanitizeExportFilename(payload.filename, fallbackName);
+      downloadTextFile(payload.content, cleanName);
+      this.opts.onNotify?.(`Exported ${cleanName}`, `Cosmic Dawn & Reionization ${format.toUpperCase()}`);
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.exportSeq) return;
+      this.opts.onNotify?.('Export failed', truncateErrorText(err));
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d) return;
-    const planckTone = Math.abs(d.tau_e_planck_sigma) <= 1.2 ? 'reion-kpi-good' : 'reion-kpi-warn';
+    if (!d || !this.kpiStripEl) return;
+    const planckTone =
+      Number.isFinite(d.tau_e_planck_sigma) && Math.abs(d.tau_e_planck_sigma) <= 1.2
+        ? 'reion-kpi-good'
+        : 'reion-kpi-warn';
+    const boostLabel = Number.isFinite(d.bright_z12_boost_dex)
+      ? `+${Math.max(0, d.bright_z12_boost_dex).toFixed(2)} dex`
+      : '—';
 
     this.kpiStripEl.innerHTML = `
       <div class="reion-kpi reion-kpi-accent">
@@ -1015,7 +1235,7 @@ export class ReionizationModal {
       <div class="reion-kpi">
         <span class="reion-kpi-label">UV Density (<i>z</i> = 12)</span>
         <span class="reion-kpi-val mono">${safeFixed(d.log10_rho_uv_z12, 2)}</span>
-        <span class="reion-kpi-sub">log<sub>10</sub> <i>ρ</i><sub>UV</sub>, +${safeFixed(Math.max(0, d.bright_z12_boost_dex), 2)} dex bursty</span>
+        <span class="reion-kpi-sub">log<sub>10</sub> <i>ρ</i><sub>UV</sub>, ${boostLabel} bursty</span>
       </div>
       <div class="reion-kpi">
         <span class="reion-kpi-label">21 cm Trough <i>δT</i><sub>b,min</sub></span>
@@ -1034,7 +1254,7 @@ export class ReionizationModal {
     const badgeTau = this.el.querySelector('[data-slot="badge-tau"]');
     if (badgeTau) badgeTau.innerHTML = `<i>τ</i><sub>e</sub> = ${safeFixed(d.tau_e, 4)} (${safeSignedFixed(d.tau_e_planck_sigma, 2)}σ)`;
     const badgeUvlf = this.el.querySelector('[data-slot="badge-uvlf"]');
-    if (badgeUvlf) badgeUvlf.innerHTML = `<i>σ</i><sub>UV</sub> = ${safeFixed(d.sigma_uv, 2)} mag, +${safeFixed(Math.max(0, d.bright_z12_boost_dex), 2)} dex`;
+    if (badgeUvlf) badgeUvlf.innerHTML = `<i>σ</i><sub>UV</sub> = ${safeFixed(d.sigma_uv, 2)} mag, ${boostLabel}`;
     const badge21 = this.el.querySelector('[data-slot="badge-21cm"]');
     if (badge21) badge21.innerHTML = `${safeSignedFixed(d.t21_min_mk, 1)} mK @ ${safeFixed(d.nu_min_mhz, 0)} MHz`;
   }
@@ -1044,98 +1264,124 @@ export class ReionizationModal {
     const bm = this.benchmarks;
     if (!d) return;
 
-    this.presetTableBodyEl.innerHTML = d.preset_comparison
-      .map((row) => {
-        const isCurrent = row.preset_id === d.preset_id;
-        const pSign = row.tau_planck_sigma >= 0 ? '+' : '−';
-        const sigClass = Math.abs(row.tau_planck_sigma) <= 1.2 ? 'reion-sig-good' : 'reion-sig-warn';
-        const uvlfTag = row.uvlf_model_id === 'double_power_law' ? 'DPL' : 'Schechter';
-        return `
-          <tr class="reion-bench-click ${isCurrent ? 'reion-row-highlight' : ''}" data-pick-preset="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isCurrent}">
-            <td><strong>${formatPresetNameHtml(row.preset_name)}</strong></td>
-            <td class="mono">${uvlfTag}</td>
-            <td class="mono">${row.f_esc.toFixed(3)}</td>
-            <td class="mono">${row.log10_xi_ion.toFixed(2)}</td>
-            <td class="mono">${row.sigma_uv.toFixed(2)}</td>
-            <td class="mono">${row.f_x.toFixed(2)}</td>
-            <td class="mono"><strong>${row.z_50.toFixed(2)}</strong></td>
-            <td class="mono">${row.delta_z.toFixed(2)}</td>
-            <td class="mono">${row.tau_e.toFixed(4)}</td>
-            <td class="mono ${sigClass}"><strong>${pSign}${Math.abs(row.tau_planck_sigma).toFixed(2)}σ</strong></td>
-            <td class="mono">−${Math.abs(row.t21_min_mk).toFixed(0)} mK</td>
-            <td class="mono">${row.chi2_total.toFixed(1)}</td>
-          </tr>
-        `;
-      })
-      .join('');
-
-    this.presetTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-pick-preset]').forEach((tr) => {
-      const activate = () => {
-        const pid = tr.dataset.pickPreset as ReionizationPresetId | undefined;
-        if (!pid) return;
-        this.applyPresetDefaults(pid);
-        this.scheduleFetch(true);
-      };
-      tr.addEventListener('click', activate);
-      tr.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          activate();
-        }
-      });
-    });
-
-    if (bm) {
-      const interpXhi = (zq: number): number => {
-        const h = d.history;
-        if (!h.length) return 0;
-        if (zq <= h[0].z) return h[0].x_hi;
-        if (zq >= h[h.length - 1].z) return h[h.length - 1].x_hi;
-        for (let i = 0; i < h.length - 1; i++) {
-          if (zq >= h[i].z && zq <= h[i + 1].z) {
-            const f = (zq - h[i].z) / Math.max(1e-9, h[i + 1].z - h[i].z);
-            return h[i].x_hi + f * (h[i + 1].x_hi - h[i].x_hi);
-          }
-        }
-        return h[0].x_hi;
-      };
-
-      this.xhiTableBodyEl.innerHTML = bm.xhi_constraints
-        .map((c) => {
-          const obsStr = c.is_upper_limit
-            ? `&lt; ${c.x_hi.toFixed(2)}`
-            : c.is_lower_limit
-              ? `&gt; ${c.x_hi.toFixed(2)}`
-              : `${c.x_hi.toFixed(2)} (+${c.err_hi.toFixed(2)}/−${c.err_lo.toFixed(2)})`;
-          const pred = interpXhi(c.z);
+    const comparisonRows = Array.isArray(d.preset_comparison) ? d.preset_comparison : [];
+    if (this.presetTableBodyEl) {
+      this.presetTableBodyEl.innerHTML = comparisonRows
+        .map((row) => {
+          if (!row || typeof row !== 'object') return '';
+          const isCurrent = row.preset_id === d.preset_id;
+          const sigClass =
+            Number.isFinite(row.tau_planck_sigma) && Math.abs(row.tau_planck_sigma) <= 1.2
+              ? 'reion-sig-good'
+              : 'reion-sig-warn';
+          const uvlfTag = row.uvlf_model_id === 'double_power_law' ? 'DPL' : 'Schechter';
+          const t21Label = Number.isFinite(row.t21_min_mk)
+            ? `−${Math.abs(row.t21_min_mk).toFixed(0)} mK`
+            : '—';
           return `
-            <tr>
-              <td class="mono"><strong>${c.z.toFixed(2)}</strong></td>
-              <td>${formatProbeHtml(c.probe)}</td>
-              <td class="mono">${obsStr}</td>
-              <td class="mono"><strong>${pred.toFixed(3)}</strong></td>
-              <td>${escapeHtml(c.reference)}</td>
+            <tr class="reion-bench-click ${isCurrent ? 'reion-row-highlight' : ''}" data-pick-preset="${escapeHtml(String(row.preset_id ?? ''))}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isCurrent}">
+              <td><strong>${formatPresetNameHtml(String(row.preset_name ?? ''))}</strong></td>
+              <td class="mono">${uvlfTag}</td>
+              <td class="mono">${safeFixed(row.f_esc, 3)}</td>
+              <td class="mono">${safeFixed(row.log10_xi_ion, 2)}</td>
+              <td class="mono">${safeFixed(row.sigma_uv, 2)}</td>
+              <td class="mono">${safeFixed(row.f_x, 2)}</td>
+              <td class="mono"><strong>${safeFixed(row.z_50, 2)}</strong></td>
+              <td class="mono">${safeFixed(row.delta_z, 2)}</td>
+              <td class="mono">${safeFixed(row.tau_e, 4)}</td>
+              <td class="mono ${sigClass}"><strong>${safeSignedFixed(row.tau_planck_sigma, 2)}σ</strong></td>
+              <td class="mono">${t21Label}</td>
+              <td class="mono">${safeFixed(row.chi2_total, 1)}</td>
             </tr>
           `;
         })
         .join('');
 
-      this.radioTableBodyEl.innerHTML = bm.radio_experiments
-        .map((exp) => `
-          <tr>
-            <td><strong>${escapeHtml(exp.name)}</strong></td>
-            <td class="mono">${exp.nu_min_mhz.toFixed(0)}–${exp.nu_max_mhz.toFixed(0)}</td>
-            <td class="mono"><strong>${exp.noise_rms_mk.toFixed(0)} mK</strong></td>
-            <td>${escapeHtml(exp.status)}</td>
-            <td>${escapeHtml(exp.reference)}</td>
-          </tr>
-        `)
-        .join('');
+      this.presetTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-pick-preset]').forEach((tr) => {
+        const activate = () => {
+          if (this.destroyed) return;
+          const pid = tr.dataset.pickPreset as ReionizationPresetId | undefined;
+          if (!pid || !Object.hasOwn(PRESET_DEFAULTS, pid)) return;
+          this.applyPresetDefaults(pid);
+          this.scheduleFetch(true);
+        };
+        tr.addEventListener('click', activate);
+        tr.addEventListener('keydown', (e: KeyboardEvent) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            activate();
+          }
+        });
+      });
+    }
+
+    if (bm) {
+      const historyPts = (Array.isArray(d.history) ? d.history : []).filter(
+        (p) => p && Number.isFinite(p.z) && Number.isFinite(p.x_hi),
+      );
+      const interpXhi = (zq: number): number => {
+        if (!Number.isFinite(zq) || !historyPts.length) return Number.NaN;
+        if (zq <= historyPts[0].z) return historyPts[0].x_hi;
+        if (zq >= historyPts[historyPts.length - 1].z) return historyPts[historyPts.length - 1].x_hi;
+        for (let i = 0; i < historyPts.length - 1; i++) {
+          if (zq >= historyPts[i].z && zq <= historyPts[i + 1].z) {
+            const f = (zq - historyPts[i].z) / Math.max(1e-9, historyPts[i + 1].z - historyPts[i].z);
+            return historyPts[i].x_hi + f * (historyPts[i + 1].x_hi - historyPts[i].x_hi);
+          }
+        }
+        return historyPts[0].x_hi;
+      };
+
+      const xhiRows = Array.isArray(bm.xhi_constraints) ? bm.xhi_constraints : [];
+      if (this.xhiTableBodyEl) {
+        this.xhiTableBodyEl.innerHTML = xhiRows
+          .map((c) => {
+            if (!c || typeof c !== 'object') return '';
+            const obsStr = c.is_upper_limit
+              ? `&lt; ${safeFixed(c.x_hi, 2)}`
+              : c.is_lower_limit
+                ? `&gt; ${safeFixed(c.x_hi, 2)}`
+                : `${safeFixed(c.x_hi, 2)} (+${safeFixed(c.err_hi, 2)}/−${safeFixed(c.err_lo, 2)})`;
+            const pred = interpXhi(c.z);
+            return `
+              <tr>
+                <td class="mono"><strong>${safeFixed(c.z, 2)}</strong></td>
+                <td>${formatProbeHtml(String(c.probe ?? ''))}</td>
+                <td class="mono">${obsStr}</td>
+                <td class="mono"><strong>${safeFixed(pred, 3)}</strong></td>
+                <td>${escapeHtml(String(c.reference ?? ''))}</td>
+              </tr>
+            `;
+          })
+          .join('');
+      }
+
+      const radioRows = Array.isArray(bm.radio_experiments) ? bm.radio_experiments : [];
+      if (this.radioTableBodyEl) {
+        this.radioTableBodyEl.innerHTML = radioRows
+          .map((exp) => {
+            if (!exp || typeof exp !== 'object') return '';
+            return `
+              <tr>
+                <td><strong>${escapeHtml(String(exp.name ?? ''))}</strong></td>
+                <td class="mono">${safeFixed(exp.nu_min_mhz, 0)}–${safeFixed(exp.nu_max_mhz, 0)}</td>
+                <td class="mono"><strong>${safeFixed(exp.noise_rms_mk, 0)} mK</strong></td>
+                <td>${escapeHtml(String(exp.status ?? ''))}</td>
+                <td>${escapeHtml(String(exp.reference ?? ''))}</td>
+              </tr>
+            `;
+          })
+          .join('');
+      }
+    } else {
+      const msg = 'Observational benchmarks unavailable';
+      if (this.xhiTableBodyEl) this.xhiTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
+      if (this.radioTableBodyEl) this.radioTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
     }
   }
 
   private redrawActiveTab(): void {
-    if (!this.data) return;
+    if (this.destroyed || !this.data) return;
     if (this.activeTab === 'history') {
       this.drawXhiPlot();
       this.drawBudgetPlot();
@@ -1194,36 +1440,42 @@ export class ReionizationModal {
     }
 
     // Shaded z_75..z_25 transition band (50% central reionization phase)
-    const xLate = xOf(Math.max(zMin, Math.min(zMax, d.z_75)));
-    const xEarly = xOf(Math.max(zMin, Math.min(zMax, d.z_25)));
-    ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.11)' : 'rgba(56, 189, 248, 0.12)';
-    ctx.fillRect(Math.min(xLate, xEarly), padT, Math.abs(xEarly - xLate), ph);
+    if (Number.isFinite(d.z_75) && Number.isFinite(d.z_25)) {
+      const xLate = xOf(Math.max(zMin, Math.min(zMax, d.z_75)));
+      const xEarly = xOf(Math.max(zMin, Math.min(zMax, d.z_25)));
+      ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.11)' : 'rgba(56, 189, 248, 0.12)';
+      ctx.fillRect(Math.min(xLate, xEarly), padT, Math.abs(xEarly - xLate), ph);
+    }
 
     // Midpoint z_50 vertical dashed line
-    const x50 = xOf(Math.max(zMin, Math.min(zMax, d.z_50)));
-    ctx.save();
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = t.accent;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(x50, padT);
-    ctx.lineTo(x50, padT + ph);
-    ctx.stroke();
-    ctx.restore();
+    if (Number.isFinite(d.z_50)) {
+      const x50 = xOf(Math.max(zMin, Math.min(zMax, d.z_50)));
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = t.accent;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(x50, padT);
+      ctx.lineTo(x50, padT + ph);
+      ctx.stroke();
+      ctx.restore();
 
-    drawMathText(ctx, `z_50 = ${d.z_50.toFixed(2)}`, Math.min(x50 + 6, padL + pw - 74), padT + 14, {
-      font: `600 11px ${UI_SANS}`,
-      color: t.accent,
-      align: 'left',
-    });
+      drawMathText(ctx, `z_50 = ${d.z_50.toFixed(2)}`, Math.min(x50 + 6, padL + pw - 74), padT + 14, {
+        font: `600 11px ${UI_SANS}`,
+        color: t.accent,
+        align: 'left',
+      });
+    }
 
     // Model curve x_HI(z)
+    const historyPts = Array.isArray(d.history) ? d.history : [];
     ctx.beginPath();
     let started = false;
-    for (const pt of d.history) {
+    for (const pt of historyPts) {
+      if (!pt || !Number.isFinite(pt.z) || !Number.isFinite(pt.x_hi)) continue;
       if (pt.z < zMin - 0.1 || pt.z > zMax + 0.1) continue;
       const px = xOf(Math.max(zMin, Math.min(zMax, pt.z)));
-      const py = yOf(pt.x_hi);
+      const py = yOf(Math.max(0, Math.min(1, pt.x_hi)));
       if (!started) {
         ctx.moveTo(px, py);
         started = true;
@@ -1236,14 +1488,18 @@ export class ReionizationModal {
     ctx.stroke();
 
     // Observational constraints
-    if (this.showObsData && this.benchmarks) {
-      for (const c of this.benchmarks.xhi_constraints) {
+    const xhiConstraints = Array.isArray(this.benchmarks?.xhi_constraints) ? this.benchmarks.xhi_constraints : [];
+    if (this.showObsData && xhiConstraints.length > 0) {
+      for (const c of xhiConstraints) {
+        if (!c || !Number.isFinite(c.z) || !Number.isFinite(c.x_hi)) continue;
         if (c.z < zMin || c.z > zMax) continue;
         const px = xOf(c.z);
-        const py = yOf(c.x_hi);
-        const isJwst = c.reference.includes('Umeda');
-        const isQso = c.probe.includes('QSO');
-        const isDark = c.probe.includes('Dark') || c.probe.includes('Forest');
+        const py = yOf(Math.max(0, Math.min(1, c.x_hi)));
+        const ref = typeof c.reference === 'string' ? c.reference : '';
+        const probe = typeof c.probe === 'string' ? c.probe : '';
+        const isJwst = ref.includes('Umeda');
+        const isQso = probe.includes('QSO');
+        const isDark = probe.includes('Dark') || probe.includes('Forest');
         const color = isJwst ? t.rose : isQso ? t.amber : isDark ? t.emerald : t.violet;
 
         ctx.strokeStyle = color;
@@ -1278,8 +1534,10 @@ export class ReionizationModal {
           ctx.closePath();
           ctx.fill();
         } else {
-          const yHi = yOf(Math.min(1.0, c.x_hi + c.err_hi));
-          const yLo = yOf(Math.max(0.0, c.x_hi - c.err_lo));
+          const errHi = Number.isFinite(c.err_hi) ? Math.max(0, c.err_hi) : 0;
+          const errLo = Number.isFinite(c.err_lo) ? Math.max(0, c.err_lo) : 0;
+          const yHi = yOf(Math.min(1.0, Math.max(0, c.x_hi + errHi)));
+          const yLo = yOf(Math.min(1.0, Math.max(0, c.x_hi - errLo)));
           ctx.beginPath();
           ctx.moveTo(px, yHi);
           ctx.lineTo(px, yLo);
@@ -1411,14 +1669,17 @@ export class ReionizationModal {
       ctx.stroke();
     }
 
+    const historyPts = Array.isArray(d.history) ? d.history : [];
     const drawSeries = (getter: (p: ReionizationHistoryPoint) => number, color: string, dash: number[]) => {
       ctx.save();
       ctx.setLineDash(dash);
       ctx.beginPath();
       let started = false;
-      for (const pt of d.history) {
-        if (pt.z < zMin || pt.z > zMax) continue;
-        const val = Math.max(yMin, Math.min(yMax, getter(pt)));
+      for (const pt of historyPts) {
+        if (!pt || !Number.isFinite(pt.z) || pt.z < zMin || pt.z > zMax) continue;
+        const raw = getter(pt);
+        if (!Number.isFinite(raw)) continue;
+        const val = Math.max(yMin, Math.min(yMax, raw));
         const px = xOf(pt.z);
         const py = yOf(val);
         if (!started) {
@@ -1530,32 +1791,40 @@ export class ReionizationModal {
     const zMin = 4.0;
     const zMax = 16.0;
     const yMin = 0.015;
-    const yMax = Math.max(0.085, d.tau_e + 0.014);
+    const tauE = Number.isFinite(d.tau_e) ? d.tau_e : Number.NaN;
+    const yMax = Math.min(1.0, Math.max(0.085, Number.isFinite(tauE) ? tauE + 0.014 : 0.085));
     const xOf = (z: number) => padL + ((z - zMin) / (zMax - zMin)) * pw;
     const yOf = (v: number) => padT + ((yMax - v) / (yMax - yMin)) * ph;
 
     // Planck 2018 1-sigma and 2-sigma shaded bands
-    const pMean = d.planck18_tau_e;
-    const pErr = d.planck18_tau_e_err;
+    const pMean = Number.isFinite(d.planck18_tau_e) ? d.planck18_tau_e : 0.054;
+    const pErr = Number.isFinite(d.planck18_tau_e_err) && d.planck18_tau_e_err >= 0 ? d.planck18_tau_e_err : 0.007;
+    const clampY = (v: number) => Math.max(yMin, Math.min(yMax, v));
     ctx.fillStyle = t.isLight ? 'rgba(180, 83, 9, 0.08)' : 'rgba(234, 179, 8, 0.09)';
-    const y2Hi = yOf(Math.min(yMax, pMean + 2 * pErr));
-    const y2Lo = yOf(Math.max(yMin, pMean - 2 * pErr));
-    ctx.fillRect(padL, y2Hi, pw, y2Lo - y2Hi);
+    const y2Hi = yOf(clampY(pMean + 2 * pErr));
+    const y2Lo = yOf(clampY(pMean - 2 * pErr));
+    if (y2Lo > y2Hi) {
+      ctx.fillRect(padL, y2Hi, pw, y2Lo - y2Hi);
+    }
 
     ctx.fillStyle = t.isLight ? 'rgba(180, 83, 9, 0.16)' : 'rgba(234, 179, 8, 0.18)';
-    const y1Hi = yOf(Math.min(yMax, pMean + pErr));
-    const y1Lo = yOf(Math.max(yMin, pMean - pErr));
-    ctx.fillRect(padL, y1Hi, pw, y1Lo - y1Hi);
+    const y1Hi = yOf(clampY(pMean + pErr));
+    const y1Lo = yOf(clampY(pMean - pErr));
+    if (y1Lo > y1Hi) {
+      ctx.fillRect(padL, y1Hi, pw, y1Lo - y1Hi);
+    }
 
-    ctx.save();
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = t.accent;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(padL, yOf(pMean));
-    ctx.lineTo(padL + pw, yOf(pMean));
-    ctx.stroke();
-    ctx.restore();
+    if (pMean >= yMin && pMean <= yMax) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = t.accent;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(padL, yOf(pMean));
+      ctx.lineTo(padL + pw, yOf(pMean));
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Grid
     ctx.strokeStyle = t.grid;
@@ -1568,9 +1837,11 @@ export class ReionizationModal {
     }
 
     // Cumulative tau_e curve
+    const historyPts = Array.isArray(d.history) ? d.history : [];
     ctx.beginPath();
     let started = false;
-    for (const pt of d.history) {
+    for (const pt of historyPts) {
+      if (!pt || !Number.isFinite(pt.z) || !Number.isFinite(pt.tau_e_cumulative)) continue;
       if (pt.z < zMin || pt.z > zMax) continue;
       const px = xOf(pt.z);
       const py = yOf(Math.max(yMin, Math.min(yMax, pt.tau_e_cumulative)));
@@ -1586,16 +1857,18 @@ export class ReionizationModal {
     ctx.stroke();
 
     // Labels
-    drawMathText(ctx, 'Planck 2018 (1σ / 2σ)', padL + 8, y1Hi + 10, {
+    drawMathText(ctx, 'Planck 2018 (1σ / 2σ)', padL + 8, Math.min(padT + ph - 10, y1Hi + 10), {
       font: `600 10px ${UI_SANS}`,
       color: t.accent,
       align: 'left',
     });
-    drawMathText(ctx, `Model τ_e = ${d.tau_e.toFixed(4)}`, padL + pw - 8, yOf(d.tau_e) - 8, {
-      font: `600 10.5px ${UI_SANS}`,
-      color: t.cyan,
-      align: 'right',
-    });
+    if (Number.isFinite(tauE)) {
+      drawMathText(ctx, `Model τ_e = ${tauE.toFixed(4)}`, padL + pw - 8, yOf(Math.max(yMin, Math.min(yMax, tauE))) - 8, {
+        font: `600 10.5px ${UI_SANS}`,
+        color: t.cyan,
+        align: 'right',
+      });
+    }
 
     ctx.strokeStyle = t.border;
     ctx.lineWidth = 1.2;
@@ -1610,7 +1883,11 @@ export class ReionizationModal {
     }
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    for (let y = 0.02; y <= yMax + 0.001; y += 0.02) {
+    const ySpan = yMax - yMin;
+    const yStep = ySpan > 0.6 ? 0.2 : ySpan > 0.3 ? 0.1 : ySpan > 0.12 ? 0.05 : 0.02;
+    const firstTick = Math.ceil((yMin - 1e-9) / yStep) * yStep;
+    for (let y = firstTick; y <= yMax + 1e-9; y += yStep) {
+      if (y < yMin - 1e-9) continue;
       ctx.fillText(y.toFixed(2), padL - 6, yOf(y));
     }
 
@@ -1682,18 +1959,22 @@ export class ReionizationModal {
     };
 
     // Draw z = 6, 8, 10, 12 curves
-    for (const sl of d.uvlf_slices) {
+    const uvlfSlices = Array.isArray(d.uvlf_slices) ? d.uvlf_slices : [];
+    const hasBurst = Number.isFinite(d.sigma_uv) && d.sigma_uv > 0.05;
+    for (const sl of uvlfSlices) {
+      if (!sl || !Number.isFinite(sl.z) || !Array.isArray(sl.points)) continue;
       const zKey = Math.round(sl.z);
       const col = zColors[zKey];
       if (!col) continue;
 
       // Dashed smooth baseline (sigma_UV = 0)
-      if (this.showSmoothBaseline && d.sigma_uv > 0.05) {
+      if (this.showSmoothBaseline && hasBurst) {
         ctx.save();
         ctx.setLineDash([4, 4]);
         ctx.beginPath();
         let started = false;
         for (const pt of sl.points) {
+          if (!pt || !Number.isFinite(pt.m_uv) || !Number.isFinite(pt.log10_phi_no_burst)) continue;
           if (pt.m_uv < mMin || pt.m_uv > mMax) continue;
           if (pt.log10_phi_no_burst < yMin - 0.5) continue;
           const px = xOf(pt.m_uv);
@@ -1716,6 +1997,7 @@ export class ReionizationModal {
       ctx.beginPath();
       let started = false;
       for (const pt of sl.points) {
+        if (!pt || !Number.isFinite(pt.m_uv) || !Number.isFinite(pt.log10_phi_observed)) continue;
         if (pt.m_uv < mMin || pt.m_uv > mMax) continue;
         if (pt.log10_phi_observed < yMin - 0.5) continue;
         const px = xOf(pt.m_uv);
@@ -1733,14 +2015,18 @@ export class ReionizationModal {
     }
 
     // Observational HST/JWST data points
-    if (this.showObsData && this.benchmarks) {
-      for (const pt of this.benchmarks.uvlf_points) {
+    const uvlfObs = Array.isArray(this.benchmarks?.uvlf_points) ? this.benchmarks.uvlf_points : [];
+    if (this.showObsData && uvlfObs.length > 0) {
+      for (const pt of uvlfObs) {
+        if (!pt || !Number.isFinite(pt.z) || !Number.isFinite(pt.m_uv) || !Number.isFinite(pt.log10_phi)) continue;
         const col = zColors[Math.round(pt.z)];
         if (!col || pt.m_uv < mMin || pt.m_uv > mMax) continue;
         const px = xOf(pt.m_uv);
-        const py = yOf(pt.log10_phi);
-        const yHi = yOf(Math.min(yMax, pt.log10_phi + pt.err_hi));
-        const yLo = yOf(Math.max(yMin, pt.log10_phi - pt.err_lo));
+        const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_phi)));
+        const errHi = Number.isFinite(pt.err_hi) ? Math.max(0, pt.err_hi) : 0;
+        const errLo = Number.isFinite(pt.err_lo) ? Math.max(0, pt.err_lo) : 0;
+        const yHi = yOf(Math.max(yMin, Math.min(yMax, pt.log10_phi + errHi)));
+        const yLo = yOf(Math.max(yMin, Math.min(yMax, pt.log10_phi - errLo)));
 
         ctx.strokeStyle = col;
         ctx.fillStyle = col;
@@ -1878,27 +2164,31 @@ export class ReionizationModal {
     }
 
     // Vertical z_50 marker
-    const x50 = xOf(Math.max(zMin, Math.min(zMax, d.z_50)));
-    ctx.save();
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = t.accent;
-    ctx.lineWidth = 1.3;
-    ctx.beginPath();
-    ctx.moveTo(x50, padT);
-    ctx.lineTo(x50, padT + ph);
-    ctx.stroke();
-    ctx.restore();
-    drawMathText(ctx, `z_50 = ${d.z_50.toFixed(2)}`, Math.min(x50 + 6, padL + pw - 74), padT + 14, {
-      font: `600 10.5px ${UI_SANS}`,
-      color: t.accent,
-      align: 'left',
-    });
+    if (Number.isFinite(d.z_50)) {
+      const x50 = xOf(Math.max(zMin, Math.min(zMax, d.z_50)));
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = t.accent;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(x50, padT);
+      ctx.lineTo(x50, padT + ph);
+      ctx.stroke();
+      ctx.restore();
+      drawMathText(ctx, `z_50 = ${d.z_50.toFixed(2)}`, Math.min(x50 + 6, padL + pw - 74), padT + 14, {
+        font: `600 10.5px ${UI_SANS}`,
+        color: t.accent,
+        align: 'left',
+      });
+    }
 
     // Shaded area under rho_UV(z)
+    const historyPts = Array.isArray(d.history) ? d.history : [];
     ctx.beginPath();
     let started = false;
     let lastX = padL;
-    for (const pt of d.history) {
+    for (const pt of historyPts) {
+      if (!pt || !Number.isFinite(pt.z) || !Number.isFinite(pt.log10_rho_uv)) continue;
       if (pt.z < zMin || pt.z > zMax) continue;
       const px = xOf(pt.z);
       const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_rho_uv)));
@@ -1911,15 +2201,18 @@ export class ReionizationModal {
       }
       lastX = px;
     }
-    ctx.lineTo(lastX, padT + ph);
-    ctx.closePath();
-    ctx.fillStyle = t.isLight ? 'rgba(109, 40, 217, 0.09)' : 'rgba(167, 139, 250, 0.12)';
-    ctx.fill();
+    if (started) {
+      ctx.lineTo(lastX, padT + ph);
+      ctx.closePath();
+      ctx.fillStyle = t.isLight ? 'rgba(109, 40, 217, 0.09)' : 'rgba(167, 139, 250, 0.12)';
+      ctx.fill();
+    }
 
     // Curve
     ctx.beginPath();
     started = false;
-    for (const pt of d.history) {
+    for (const pt of historyPts) {
+      if (!pt || !Number.isFinite(pt.z) || !Number.isFinite(pt.log10_rho_uv)) continue;
       if (pt.z < zMin || pt.z > zMax) continue;
       const px = xOf(pt.z);
       const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_rho_uv)));
@@ -1935,7 +2228,9 @@ export class ReionizationModal {
     ctx.stroke();
 
     // Highlight UVLF slices (z=6,8,10,12,14) as markers
-    for (const sl of d.uvlf_slices) {
+    const uvlfSlices = Array.isArray(d.uvlf_slices) ? d.uvlf_slices : [];
+    for (const sl of uvlfSlices) {
+      if (!sl || !Number.isFinite(sl.z) || !Number.isFinite(sl.log10_rho_uv)) continue;
       if (sl.z < zMin || sl.z > zMax) continue;
       const px = xOf(sl.z);
       const py = yOf(Math.max(yMin, Math.min(yMax, sl.log10_rho_uv)));
@@ -2020,8 +2315,10 @@ export class ReionizationModal {
 
     const nuMin = 40.0;
     const nuMax = 220.0;
-    const yMin = Math.min(-210, Math.floor((d.t21_min_mk - 25) / 25) * 25);
-    const yMax = Math.max(40, Math.ceil((d.t21_peak_emission_mk + 20) / 20) * 20);
+    const t21Min = Number.isFinite(d.t21_min_mk) ? d.t21_min_mk : -180;
+    const t21Peak = Number.isFinite(d.t21_peak_emission_mk) ? d.t21_peak_emission_mk : 20;
+    const yMin = Math.max(-2000, Math.min(-210, Math.floor((t21Min - 25) / 25) * 25));
+    const yMax = Math.min(2000, Math.max(40, Math.ceil((t21Peak + 20) / 20) * 20));
     const xOf = (nu: number) => padL + ((nu - nuMin) / (nuMax - nuMin)) * pw;
     const yOf = (tb: number) => padT + ((yMax - tb) / (yMax - yMin)) * ph;
 
@@ -2034,7 +2331,8 @@ export class ReionizationModal {
       ctx.lineTo(xOf(nu), padT + ph);
       ctx.stroke();
     }
-    const yStep = yMin < -240 ? 50 : 40;
+    const ySpan = yMax - yMin;
+    const yStep = Math.max(25, ySpan > 600 ? 100 : yMin < -240 ? 50 : 40);
     for (let y = Math.ceil(yMin / yStep) * yStep; y <= yMax; y += yStep) {
       ctx.beginPath();
       ctx.moveTo(padL, yOf(y));
@@ -2052,18 +2350,27 @@ export class ReionizationModal {
     ctx.stroke();
 
     // Radio experiment sensitivity floor bars (SARAS-3, REACH, PRIZM, SKA-Low)
-    if (this.showRadioFloors && this.benchmarks) {
+    const radioExps = Array.isArray(this.benchmarks?.radio_experiments) ? this.benchmarks.radio_experiments : [];
+    if (this.showRadioFloors && radioExps.length > 0) {
       const expColors: Record<string, string> = {
         saras3: t.rose,
         reach: t.amber,
         prizm: t.violet,
         ska_low: t.emerald,
       };
-      this.benchmarks.radio_experiments.forEach((exp, idx) => {
-        const col = expColors[exp.id] ?? t.slate;
+      radioExps.forEach((exp, idx) => {
+        if (
+          !exp ||
+          !Number.isFinite(exp.nu_min_mhz) ||
+          !Number.isFinite(exp.nu_max_mhz) ||
+          !Number.isFinite(exp.noise_rms_mk)
+        ) {
+          return;
+        }
+        const col = Object.hasOwn(expColors, exp.id) ? expColors[exp.id] : t.slate;
         const x1 = xOf(Math.max(nuMin, exp.nu_min_mhz));
         const x2 = xOf(Math.min(nuMax, exp.nu_max_mhz));
-        const yBar = yOf(-exp.noise_rms_mk);
+        const yBar = yOf(Math.max(yMin, Math.min(yMax, -exp.noise_rms_mk)));
         ctx.save();
         ctx.setLineDash([3, 3]);
         ctx.strokeStyle = col;
@@ -2083,53 +2390,60 @@ export class ReionizationModal {
       });
     }
 
-    // Shaded absorption fill between 0 and delta T_b
-    ctx.beginPath();
-    ctx.moveTo(xOf(d.global_21cm[0].nu_mhz), yZero);
-    for (const pt of d.global_21cm) {
-      ctx.lineTo(xOf(pt.nu_mhz), yOf(Math.max(yMin, Math.min(yMax, pt.delta_tb_mk))));
-    }
-    ctx.lineTo(xOf(d.global_21cm[d.global_21cm.length - 1].nu_mhz), yZero);
-    ctx.closePath();
-    ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.15)';
-    ctx.fill();
+    const sigPts = (Array.isArray(d.global_21cm) ? d.global_21cm : []).filter(
+      (pt) => pt && Number.isFinite(pt.nu_mhz) && Number.isFinite(pt.delta_tb_mk),
+    );
+    if (sigPts.length > 0) {
+      // Shaded absorption fill between 0 and delta T_b
+      ctx.beginPath();
+      ctx.moveTo(xOf(sigPts[0].nu_mhz), yZero);
+      for (const pt of sigPts) {
+        ctx.lineTo(xOf(pt.nu_mhz), yOf(Math.max(yMin, Math.min(yMax, pt.delta_tb_mk))));
+      }
+      ctx.lineTo(xOf(sigPts[sigPts.length - 1].nu_mhz), yZero);
+      ctx.closePath();
+      ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.12)' : 'rgba(56, 189, 248, 0.15)';
+      ctx.fill();
 
-    // Main 21 cm curve
-    ctx.beginPath();
-    d.global_21cm.forEach((pt, idx) => {
-      const px = xOf(pt.nu_mhz);
-      const py = yOf(Math.max(yMin, Math.min(yMax, pt.delta_tb_mk)));
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.strokeStyle = t.cyan;
-    ctx.lineWidth = 2.6;
-    ctx.stroke();
+      // Main 21 cm curve
+      ctx.beginPath();
+      sigPts.forEach((pt, idx) => {
+        const px = xOf(pt.nu_mhz);
+        const py = yOf(Math.max(yMin, Math.min(yMax, pt.delta_tb_mk)));
+        if (idx === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.strokeStyle = t.cyan;
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+    }
 
     // Mark Cosmic Dawn absorption trough minimum
-    const xm = xOf(d.nu_min_mhz);
-    const ym = yOf(Math.max(yMin, Math.min(yMax, d.t21_min_mk)));
-    ctx.fillStyle = t.rose;
-    ctx.beginPath();
-    ctx.arc(xm, ym, 4.6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = t.panelBg;
-    ctx.lineWidth = 1.3;
-    ctx.stroke();
+    if (Number.isFinite(d.nu_min_mhz) && Number.isFinite(d.t21_min_mk)) {
+      const xm = xOf(Math.max(nuMin, Math.min(nuMax, d.nu_min_mhz)));
+      const ym = yOf(Math.max(yMin, Math.min(yMax, d.t21_min_mk)));
+      ctx.fillStyle = t.rose;
+      ctx.beginPath();
+      ctx.arc(xm, ym, 4.6, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = t.panelBg;
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
 
-    const callX = Math.min(xm + 8, padL + pw - 148);
-    const callY = Math.min(ym + 14, padT + ph - 12);
-    drawMathText(
-      ctx,
-      `Trough: −${Math.abs(d.t21_min_mk).toFixed(0)} mK @ ${d.nu_min_mhz.toFixed(0)} MHz`,
-      callX,
-      callY,
-      {
-        font: `600 10.5px ${UI_SANS}`,
-        color: t.rose,
-        align: 'left',
-      },
-    );
+      const callX = Math.min(xm + 8, padL + pw - 148);
+      const callY = Math.min(ym + 14, padT + ph - 12);
+      drawMathText(
+        ctx,
+        `Trough: −${Math.abs(d.t21_min_mk).toFixed(0)} mK @ ${d.nu_min_mhz.toFixed(0)} MHz`,
+        callX,
+        callY,
+        {
+          font: `600 10.5px ${UI_SANS}`,
+          color: t.rose,
+          align: 'left',
+        },
+      );
+    }
 
     ctx.strokeStyle = t.border;
     ctx.lineWidth = 1.2;
@@ -2260,21 +2574,28 @@ export class ReionizationModal {
       ctx.stroke();
     }
 
-    const pts = [...d.global_21cm]
-      .filter((p) => p.z >= zMin && p.z <= zMax)
+    const pts = (Array.isArray(d.global_21cm) ? d.global_21cm : [])
+      .filter((p) => p && Number.isFinite(p.z) && p.z >= zMin && p.z <= zMax)
       .sort((a, b) => a.z - b.z);
 
     const drawT = (getter: (p: Global21cmPoint) => number, color: string, width: number, dash: number[]) => {
       ctx.save();
       ctx.setLineDash(dash);
       ctx.beginPath();
-      pts.forEach((p, idx) => {
-        const lt = Math.max(yMin, Math.min(yMax, Math.log10(Math.max(1.0, getter(p)))));
+      let started = false;
+      for (const p of pts) {
+        const raw = getter(p);
+        if (!Number.isFinite(raw)) continue;
+        const lt = Math.max(yMin, Math.min(yMax, Math.log10(Math.max(1.0, raw))));
         const px = xOf(p.z);
         const py = yOf(lt);
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
       ctx.stroke();
@@ -2286,7 +2607,11 @@ export class ReionizationModal {
     drawT((p) => p.t_s_k, t.rose, 2.6, []);
 
     // Vertical marker for heating transition (if within plot range)
-    if (d.z_heating_transition >= zMin && d.z_heating_transition <= zMax) {
+    if (
+      Number.isFinite(d.z_heating_transition) &&
+      d.z_heating_transition >= zMin &&
+      d.z_heating_transition <= zMax
+    ) {
       const xh = xOf(d.z_heating_transition);
       ctx.save();
       ctx.setLineDash([3, 3]);
