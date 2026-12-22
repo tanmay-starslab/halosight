@@ -27,6 +27,10 @@ pub const ARCSEC_PER_RAD: f64 = 206_264.806_247_096_36;
 pub const DEFAULT_TAP_MAX_ROWS: usize = 250;
 /// Hard upper bound on rows returned by a single TAP query.
 pub const MAX_TAP_ROWS: usize = 2_000;
+/// Maximum accepted TAP HTTP response body size (8 MiB).
+pub const MAX_TAP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum number of columns accepted when parsing a TAP CSV response.
+pub const MAX_TAP_COLUMNS: usize = 512;
 /// Maximum ADQL query length in bytes.
 pub const MAX_ADQL_LEN: usize = 8_192;
 
@@ -241,11 +245,20 @@ pub struct GalaxyQsoCrossmatchResult {
 /// accepted. Rejects `http://`, `file://`, embedded `user:pass@`, path traversal `..`,
 /// query/fragment smuggling, private IPs, and lookalike subdomains.
 pub fn validate_tap_endpoint_url(raw: &str) -> Result<String, String> {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && !matches!(c, ' ' | '\t')))
+    {
+        return Err("TAP endpoint URL contains invalid whitespace or control characters".to_string());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("TAP endpoint URL cannot be empty".to_string());
     }
-    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control())
+    {
         return Err("TAP endpoint URL contains invalid whitespace or control characters".to_string());
     }
     if trimmed.contains('\\') || trimmed.contains('?') || trimmed.contains('#') {
@@ -267,7 +280,14 @@ pub fn validate_tap_endpoint_url(raw: &str) -> Result<String, String> {
     if authority.contains('@') {
         return Err("Embedded credentials (user:pass@) are forbidden in TAP URLs".to_string());
     }
-    if path.contains("..") || path.contains("//") || path.to_ascii_lowercase().contains("%2e") {
+    let path_lower = path.to_ascii_lowercase();
+    if path.contains("..")
+        || path.contains("//")
+        || path_lower.contains("%2e")
+        || path_lower.contains("%2f")
+        || path_lower.contains("%5c")
+        || path_lower.contains("%00")
+    {
         return Err("Path traversal sequences are forbidden in TAP endpoint URLs".to_string());
     }
 
@@ -311,11 +331,18 @@ pub fn sanitize_adql_query(raw: &str) -> Result<String, String> {
             trimmed.len()
         ));
     }
-    if trimmed.bytes().any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t') {
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+    {
         return Err("ADQL query contains disallowed control characters".to_string());
     }
 
-    // Disallow comments and statement terminators anywhere to prevent smuggling
+    // Disallow comments, statement terminators, and backslashes to prevent smuggling or
+    // backslash-quote parser differentials against non-standard SQL backends.
+    if trimmed.contains('\\') {
+        return Err("Backslashes (\\) are forbidden in read-only ADQL queries".to_string());
+    }
     if trimmed.contains(';') {
         return Err("Multi-statement semicolons (;) are forbidden in read-only ADQL queries".to_string());
     }
@@ -323,26 +350,53 @@ pub fn sanitize_adql_query(raw: &str) -> Result<String, String> {
         return Err("SQL comment tokens (--, /*, */) are forbidden in read-only ADQL queries".to_string());
     }
 
-    // Strip single-quoted string literals while checking balanced quotes
+    // Strip single-quoted string literals while checking balanced single & double quotes
     let mut unquoted = String::with_capacity(trimmed.len());
     let mut in_single_quote = false;
+    let mut in_double_quote = false;
     let mut chars = trimmed.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\'' {
-            if in_single_quote && chars.peek() == Some(&'\'') {
-                chars.next(); // escaped '' inside literal
+        if in_single_quote {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next(); // escaped '' inside literal
+                    continue;
+                }
+                in_single_quote = false;
+                unquoted.push(' ');
+            }
+            continue;
+        }
+        if in_double_quote {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next(); // escaped "" inside delimited identifier
+                    continue;
+                }
+                in_double_quote = false;
+                unquoted.push(' ');
                 continue;
             }
-            in_single_quote = !in_single_quote;
+            unquoted.push(ch);
+            continue;
+        }
+        if ch == '\'' {
+            in_single_quote = true;
             unquoted.push(' ');
             continue;
         }
-        if !in_single_quote {
-            unquoted.push(ch);
+        if ch == '"' {
+            in_double_quote = true;
+            unquoted.push(' ');
+            continue;
         }
+        unquoted.push(ch);
     }
     if in_single_quote {
         return Err("Unterminated single-quoted string literal in ADQL query".to_string());
+    }
+    if in_double_quote {
+        return Err("Unterminated double-quoted identifier in ADQL query".to_string());
     }
 
     // Tokenize ASCII identifier words outside string literals
@@ -383,11 +437,25 @@ fn validate_adql_ident(ident: &str, label: &str) -> Result<String, String> {
     if trimmed.is_empty() || trimmed.len() > 128 {
         return Err(format!("Invalid {label} identifier length"));
     }
-    let ok = trimmed.bytes().all(|b| {
-        b.is_ascii_alphanumeric()
-            || matches!(b, b'_' | b'.' | b'"' | b'/' | b'-' | b'+' | b'*')
-    });
-    if !ok || trimmed.contains("..") {
+    if label == "column" && trimmed == "*" {
+        return Ok("*".to_string());
+    }
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if inner.trim().is_empty() || inner.contains('"') || inner.contains("..") {
+            return Err(format!("Disallowed characters in {label} identifier '{trimmed}'"));
+        }
+        let ok = inner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b'+' | b'*'));
+        if !ok {
+            return Err(format!("Disallowed characters in {label} identifier '{trimmed}'"));
+        }
+        return Ok(trimmed.to_string());
+    }
+    let ok = trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'));
+    if !ok || trimmed.contains("..") || trimmed.starts_with('.') || trimmed.ends_with('.') {
         return Err(format!("Disallowed characters in {label} identifier '{trimmed}'"));
     }
     Ok(trimmed.to_string())
@@ -423,7 +491,11 @@ pub fn build_cone_search_adql(
     let cols = if provider.default_columns.is_empty() {
         "*".to_string()
     } else {
-        provider.default_columns.join(", ")
+        let mut validated = Vec::with_capacity(provider.default_columns.len());
+        for col in &provider.default_columns {
+            validated.push(validate_adql_ident(col, "column")?);
+        }
+        validated.join(", ")
     };
 
     let r_deg = radius_arcmin / 60.0;
@@ -676,7 +748,16 @@ pub fn find_tap_preset(id: &str) -> Option<TapPresetSpec> {
 
 fn parse_cell_value(raw: &str) -> Value {
     let s = raw.trim();
-    if s.is_empty() || s.eq_ignore_ascii_case("null") || s.eq_ignore_ascii_case("nan") {
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("nan")
+        || s.eq_ignore_ascii_case("inf")
+        || s.eq_ignore_ascii_case("+inf")
+        || s.eq_ignore_ascii_case("-inf")
+        || s.eq_ignore_ascii_case("infinity")
+        || s.eq_ignore_ascii_case("+infinity")
+        || s.eq_ignore_ascii_case("-infinity")
+    {
         return Value::Null;
     }
     if let Ok(i) = s.parse::<i64>() {
@@ -687,13 +768,15 @@ fn parse_cell_value(raw: &str) -> Value {
             if let Some(n) = serde_json::Number::from_f64(f) {
                 return Value::Number(n);
             }
+        } else {
+            return Value::Null;
         }
     }
     Value::String(s.to_string())
 }
 
 /// Parse a single RFC-4180 CSV line supporting quoted values and doubled `""` quotes.
-fn split_csv_line(line: &str) -> Vec<String> {
+fn split_csv_line(line: &str) -> Result<Vec<String>, String> {
     let mut fields = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
@@ -719,8 +802,11 @@ fn split_csv_line(line: &str) -> Vec<String> {
             current.push(ch);
         }
     }
+    if in_quotes {
+        return Err("Unterminated quoted field in CSV response".to_string());
+    }
     fields.push(current);
-    fields
+    Ok(fields)
 }
 
 /// Parsed column metadata and JSON rows returned by CSV or VOTable TAP parsers.
@@ -728,6 +814,12 @@ pub type ParsedTapTable = (Vec<TapColumnMeta>, Vec<Map<String, Value>>);
 
 /// Parse an IVOA TAP CSV payload into column metadata and typed JSON rows.
 pub fn parse_tap_csv(csv: &str, max_rows: usize) -> Result<ParsedTapTable, String> {
+    if csv.len() > MAX_TAP_RESPONSE_BYTES {
+        return Err(format!(
+            "TAP CSV response ({} bytes) exceeds maximum allowed {MAX_TAP_RESPONSE_BYTES} bytes",
+            csv.len()
+        ));
+    }
     if is_html_payload(csv) {
         return Err(
             "Upstream TAP service returned an HTML error or maintenance page instead of CSV"
@@ -742,7 +834,14 @@ pub fn parse_tap_csv(csv: &str, max_rows: usize) -> Result<ParsedTapTable, Strin
     let header_line = lines
         .next()
         .ok_or_else(|| "Empty CSV response from TAP archive".to_string())?;
-    let headers: Vec<String> = split_csv_line(header_line)
+    let raw_headers = split_csv_line(header_line)?;
+    if raw_headers.len() > MAX_TAP_COLUMNS {
+        return Err(format!(
+            "TAP CSV column count ({}) exceeds maximum allowed {MAX_TAP_COLUMNS}",
+            raw_headers.len()
+        ));
+    }
+    let headers: Vec<String> = raw_headers
         .into_iter()
         .enumerate()
         .map(|(i, h)| {
@@ -781,7 +880,7 @@ pub fn parse_tap_csv(csv: &str, max_rows: usize) -> Result<ParsedTapTable, Strin
                 obj.insert(col.clone(), val);
             }
         } else {
-            let cells = split_csv_line(line);
+            let cells = split_csv_line(line)?;
             for (i, col) in headers.iter().enumerate() {
                 let val = cells.get(i).map(|s| parse_cell_value(s)).unwrap_or(Value::Null);
                 if !val.is_null() {
@@ -834,42 +933,129 @@ fn is_html_payload(body: &str) -> bool {
         || lower.starts_with("<body")
 }
 
+fn extract_tag_attr_ci(tag: &str, attr_name: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let needle = attr_name.as_bytes();
+    let mut i = 0usize;
+    if bytes.first() == Some(&b'<') {
+        i = 1;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name_slice = &bytes[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let quote = bytes[i];
+        let val_start = i + 1;
+        let end_rel = tag[val_start..].find(quote as char)?;
+        let val_end = val_start + end_rel;
+        if name_slice.eq_ignore_ascii_case(needle) {
+            return Some(crate::vo_interop::unescape_xml(&tag[val_start..val_end]));
+        }
+        i = val_end + 1;
+    }
+    None
+}
+
 /// Inspect VOTable XML for an IVOA `<INFO name="QUERY_STATUS" value="ERROR">` element and
 /// return its upstream error message if present.
 fn extract_votable_query_status_error(xml: &str) -> Option<String> {
-    let lower = xml.to_ascii_lowercase();
+    let bytes = xml.as_bytes();
     let mut search_start = 0usize;
-    while let Some(rel) = lower[search_start..].find("<info") {
+    while let Some(rel) = xml[search_start..].find('<') {
         let tag_start = search_start + rel;
-        let after_name = tag_start + 5;
-        let next_ch = lower[after_name..].chars().next();
-        if !matches!(next_ch, Some(c) if c.is_ascii_whitespace() || c == '>' || c == '/') {
-            search_start = after_name;
+        let name_start = tag_start + 1;
+        let name_end = name_start + 4;
+        if name_end > bytes.len() || !bytes[name_start..name_end].eq_ignore_ascii_case(b"info") {
+            search_start = name_start;
             continue;
         }
-        let Some(tag_end_rel) = lower[tag_start..].find('>') else {
-            break;
-        };
-        let tag_end = tag_start + tag_end_rel;
-        let tag_lower = &lower[tag_start..=tag_end];
-        let has_query_status = tag_lower.contains("name=\"query_status\"")
-            || tag_lower.contains("name='query_status'");
-        let has_error =
-            tag_lower.contains("value=\"error\"") || tag_lower.contains("value='error'");
-        if has_query_status && has_error {
-            if tag_lower.ends_with("/>") {
+        let next_ch = bytes.get(name_end).copied();
+        if !matches!(next_ch, Some(b) if b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+            search_start = name_end;
+            continue;
+        }
+        // Quote-aware scan for '>'
+        let mut quote: Option<u8> = None;
+        let mut tag_end_opt = None;
+        for (off, &b) in bytes[tag_start..].iter().enumerate() {
+            match quote {
+                Some(q) => {
+                    if b == q {
+                        quote = None;
+                    }
+                }
+                None => match b {
+                    b'"' | b'\'' => quote = Some(b),
+                    b'>' => {
+                        tag_end_opt = Some(tag_start + off);
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+        }
+        let tag_end = tag_end_opt?;
+        let tag = &xml[tag_start..=tag_end];
+        let is_query_status = extract_tag_attr_ci(tag, "name")
+            .is_some_and(|v| v.eq_ignore_ascii_case("QUERY_STATUS"));
+        let is_error =
+            extract_tag_attr_ci(tag, "value").is_some_and(|v| v.eq_ignore_ascii_case("ERROR"));
+        if is_query_status && is_error {
+            if tag.ends_with("/>") {
                 return Some("TAP service reported QUERY_STATUS=ERROR".to_string());
             }
             let content_start = tag_end + 1;
-            let msg = if let Some(close_rel) = lower[content_start..].find("</info>") {
-                xml[content_start..content_start + close_rel].trim()
+            let tail = &xml[content_start..];
+            let msg = if let Some(close_rel) = tail
+                .as_bytes()
+                .windows(7)
+                .position(|w| w.eq_ignore_ascii_case(b"</info>"))
+            {
+                crate::vo_interop::unescape_xml(tail[..close_rel].trim())
             } else {
-                ""
+                String::new()
             };
             return Some(if msg.is_empty() {
                 "TAP service reported QUERY_STATUS=ERROR".to_string()
             } else {
-                msg.to_string()
+                msg
             });
         }
         search_start = tag_end + 1;
@@ -882,6 +1068,12 @@ pub fn parse_tap_response_body(
     body: &str,
     max_rows: usize,
 ) -> Result<ParsedTapTable, String> {
+    if body.len() > MAX_TAP_RESPONSE_BYTES {
+        return Err(format!(
+            "TAP response body ({} bytes) exceeds maximum allowed {MAX_TAP_RESPONSE_BYTES} bytes",
+            body.len()
+        ));
+    }
     if is_html_payload(body) {
         return Err(
             "Upstream TAP service returned an HTML error or maintenance page instead of VOTable/CSV"
@@ -1509,29 +1701,31 @@ pub fn offline_mirror_rows(
     // If caller requested a custom sky cone far from the mirror's default center, shift the
     // mirror coordinates smoothly onto the requested cone so sky-plot visuals remain coherent.
     if let (Some(req_ra), Some(req_dec)) = (center_ra_deg, center_dec_deg) {
-        if let Some(first) = rows.first() {
-            if let (Some(f_ra), Some(f_dec)) = (
-                first.get("ra_deg").and_then(Value::as_f64),
-                first.get("dec_deg").and_then(Value::as_f64),
-            ) {
-                let sep = angular_separation_arcsec(f_ra, f_dec, req_ra, req_dec);
-                if sep > 3600.0 {
-                    let dra = req_ra - f_ra;
-                    let ddec = req_dec - f_dec;
-                    for row in &mut rows {
-                        if let Some(r) = row.get("ra_deg").and_then(Value::as_f64) {
-                            let shifted_ra = (r + dra).rem_euclid(360.0);
-                            row.insert(
-                                "ra_deg".to_string(),
-                                Value::from((shifted_ra * 1e6).round() / 1e6),
-                            );
-                        }
-                        if let Some(d) = row.get("dec_deg").and_then(Value::as_f64) {
-                            let shifted_dec = (d + ddec).clamp(-89.99, 89.99);
-                            row.insert(
-                                "dec_deg".to_string(),
-                                Value::from((shifted_dec * 1e6).round() / 1e6),
-                            );
+        if req_ra.is_finite() && req_dec.is_finite() {
+            if let Some(first) = rows.first() {
+                if let (Some(f_ra), Some(f_dec)) = (
+                    first.get("ra_deg").and_then(Value::as_f64),
+                    first.get("dec_deg").and_then(Value::as_f64),
+                ) {
+                    let sep = angular_separation_arcsec(f_ra, f_dec, req_ra, req_dec);
+                    if sep.is_finite() && sep > 3600.0 {
+                        let dra = req_ra - f_ra;
+                        let ddec = req_dec - f_dec;
+                        for row in &mut rows {
+                            if let Some(r) = row.get("ra_deg").and_then(Value::as_f64) {
+                                let shifted_ra = (r + dra).rem_euclid(360.0);
+                                row.insert(
+                                    "ra_deg".to_string(),
+                                    Value::from((shifted_ra * 1e6).round() / 1e6),
+                                );
+                            }
+                            if let Some(d) = row.get("dec_deg").and_then(Value::as_f64) {
+                                let shifted_dec = (d + ddec).clamp(-89.99, 89.99);
+                                row.insert(
+                                    "dec_deg".to_string(),
+                                    Value::from((shifted_dec * 1e6).round() / 1e6),
+                                );
+                            }
                         }
                     }
                 }
@@ -1569,6 +1763,9 @@ pub fn proper_impact_parameter_kpc(theta_arcsec: f64, redshift: f64) -> (f64, f6
 
 /// Spectroscopic line-of-sight velocity offset $\Delta v = c (z_{\rm abs} - z_{\rm gal}) / (1 + z_{\rm gal})$ in km/s.
 pub fn velocity_offset_kms(z_abs: f64, z_gal: f64) -> f64 {
+    if !z_abs.is_finite() || !z_gal.is_finite() || 1.0 + z_gal <= 0.0 {
+        return f64::NAN;
+    }
     C_LIGHT_KMS * (z_abs - z_gal) / (1.0 + z_gal)
 }
 
@@ -1686,7 +1883,12 @@ pub fn crossmatch_galaxy_qso_pairs(
     }
     let prepared_qsos: Vec<PreparedQso<'_>> = bounded_qsos
         .iter()
-        .filter(|q| q.ra_deg.is_finite() && q.dec_deg.is_finite() && q.z_qso.is_finite())
+        .filter(|q| {
+            q.ra_deg.is_finite()
+                && q.dec_deg.is_finite()
+                && (-90.0..=90.0).contains(&q.dec_deg)
+                && q.z_qso.is_finite()
+        })
         .map(|q| {
             let dec_rad = q.dec_deg.to_radians();
             PreparedQso {
@@ -1706,6 +1908,7 @@ pub fn crossmatch_galaxy_qso_pairs(
     for gal in bounded_galaxies {
         if !gal.ra_deg.is_finite()
             || !gal.dec_deg.is_finite()
+            || !(-90.0..=90.0).contains(&gal.dec_deg)
             || !gal.redshift.is_finite()
             || gal.redshift <= 1e-5
         {
@@ -1719,11 +1922,10 @@ pub fn crossmatch_galaxy_qso_pairs(
         // Hoist Planck18 angular diameter distance D_A(z) out of the inner QSO loop
         let da_mpc = planck18_angular_diameter_distance_mpc(gal.redshift);
         let da_kpc = da_mpc * 1000.0;
-        let max_ddec_rad = if da_kpc > 0.0 && da_kpc.is_finite() {
-            (rho_cap / da_kpc) + 1e-12
-        } else {
-            f64::INFINITY
-        };
+        if !da_kpc.is_finite() || da_kpc <= 0.0 {
+            continue;
+        }
+        let max_ddec_rad = (rho_cap / da_kpc) + 1e-12;
         let gal_ra_rad = gal.ra_deg.to_radians();
         let gal_dec_rad = gal.dec_deg.to_radians();
         let cos_gal_dec = gal_dec_rad.cos();
@@ -1950,24 +2152,27 @@ pub fn split_table_into_galaxies_and_qsos(
     (galaxies, qsos)
 }
 
+fn quote_csv_field(s: &str) -> String {
+    if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
 /// Export a [`TapTableResult`] to RFC-4180 CSV text.
 pub fn format_tap_table_csv(table: &TapTableResult) -> String {
     let mut out = String::new();
     let cols: Vec<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
-    out.push_str(&cols.join(","));
+    let quoted_hdrs: Vec<String> = cols.iter().map(|c| quote_csv_field(c)).collect();
+    out.push_str(&quoted_hdrs.join(","));
     out.push('\n');
     for row in &table.rows {
         let cells: Vec<String> = cols
             .iter()
             .map(|c| match row.get(*c) {
                 None | Some(Value::Null) => String::new(),
-                Some(Value::String(s)) => {
-                    if s.contains(',') || s.contains('"') || s.contains('\n') {
-                        format!("\"{}\"", s.replace('"', "\"\""))
-                    } else {
-                        s.clone()
-                    }
-                }
+                Some(Value::String(s)) => quote_csv_field(s),
                 Some(v) => v.to_string(),
             })
             .collect();
@@ -2314,5 +2519,139 @@ mod tests {
         // Median parity on even & odd lengths
         assert_eq!(median_f64(&[9.0, 1.0, 5.0, 3.0]), Some(4.0));
         assert_eq!(median_f64(&[9.0, 1.0, 5.0, 3.0, 7.0]), Some(5.0));
+    }
+
+    #[test]
+    fn r8_tap_url_adql_and_ident_hardening() {
+        for bad_url in [
+            "https://simbad.cds.unistra.fr/simbad/sim-tap/%2fetc",
+            "https://simbad.cds.unistra.fr/simbad/%5cbad",
+            "https://simbad.cds.unistra.fr/simbad/%00sync",
+            "https://simbad.cds.unistra.fr/simbad/sync\u{00a0}",
+            "https://simbad.cds.unistra.fr/simbad/sync\u{0085}",
+        ] {
+            assert!(
+                validate_tap_endpoint_url(bad_url).is_err(),
+                "Expected URL '{bad_url:?}' to be rejected"
+            );
+        }
+
+        // Backslash-quote parser differential, unterminated double quote, and DEL control char
+        for bad_adql in [
+            "SELECT * FROM basic WHERE a = 'x\\' AND b = ' INSERT INTO t VALUES (1) '",
+            "SELECT \"unterminated FROM basic",
+            "SELECT * FROM basic\x7f",
+        ] {
+            assert!(
+                sanitize_adql_query(bad_adql).is_err(),
+                "Expected ADQL '{bad_adql:?}' to be rejected"
+            );
+        }
+        assert!(sanitize_adql_query("SELECT \"logM*\" FROM \"J/ApJ/777/59/table1\"").is_ok());
+
+        // Malicious default_columns and unquoted operators in table_override must fail
+        let mut custom = find_tap_provider("simbad").unwrap();
+        custom.default_columns = vec!["ra + 1".into()];
+        assert!(build_cone_search_adql(&custom, None, 10.0, 10.0, 5.0, 10).is_err());
+        let simbad = find_tap_provider("simbad").unwrap();
+        assert!(build_cone_search_adql(&simbad, Some("basic/other"), 10.0, 10.0, 5.0, 10).is_err());
+        assert!(build_cone_search_adql(&simbad, Some("\"\""), 10.0, 10.0, 5.0, 10).is_err());
+    }
+
+    #[test]
+    fn r8_tap_parser_bounds_non_finite_csv_and_info_attr_boundaries() {
+        // Non-finite float sentinels become Null and preserve numeric dtype
+        let csv = "id,ra,dec,z\nG1,10.0,20.0,inf\nG2,11.0,21.0,-Infinity\nG3,12.0,22.0,0.2\n";
+        let (cols, rows) = parse_tap_csv(csv, 100).expect("csv with inf sentinels");
+        assert_eq!(cols[3].dtype, "double");
+        assert!(rows[0]["z"].is_null());
+        assert!(rows[1]["z"].is_null());
+        assert_eq!(rows[2]["z"].as_f64(), Some(0.2));
+
+        // Unterminated quote, excessive columns, and oversized payload return honest errors
+        assert!(parse_tap_csv("id,ra\n\"unterminated,10.0\n", 10).is_err());
+        let wide_hdr = (0..=MAX_TAP_COLUMNS)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_tap_csv(&format!("{wide_hdr}\n"), 10).is_err());
+        let huge = "a".repeat(MAX_TAP_RESPONSE_BYTES + 1);
+        assert!(parse_tap_response_body(&huge, 10).is_err());
+
+        // <INFO> with spaces around '=' and XML entities reported; spoofed attribute ignored
+        let vot_err = r#"<VOTABLE version="1.4"><RESOURCE><INFO name = "QUERY_STATUS" value = "ERROR">bad &lt;col&gt;</INFO></RESOURCE></VOTABLE>"#;
+        let err = parse_tap_response_body(vot_err, 10).unwrap_err();
+        assert!(err.contains("bad <col>"), "unexpected err: {err}");
+
+        let vot_ok = r#"<VOTABLE version="1.4"><RESOURCE><INFO othername="QUERY_STATUS" desc="value='ERROR'" name="OK" value="OK"/><TABLE><FIELD name="x" datatype="double"/><DATA><TABLEDATA><TR><TD>1.5</TD></TR></TABLEDATA></DATA></TABLE></RESOURCE></VOTABLE>"#;
+        let (_, ok_rows) = parse_tap_response_body(vot_ok, 10).expect("spoofed INFO must not fail");
+        assert_eq!(ok_rows.len(), 1);
+
+        // RFC-4180 CSV exporter quotes CR and special headers
+        let mut row = Map::new();
+        row.insert("a,b".into(), Value::from("line1\rline2"));
+        let tbl = TapTableResult {
+            query_id: "q".into(),
+            provider_id: "simbad".into(),
+            provider_name: "SIMBAD".into(),
+            preset_id: None,
+            title: "T".into(),
+            adql: "SELECT a FROM b".into(),
+            source_mode: "offline_mirror".into(),
+            cache_hit: false,
+            cache_key: "k".into(),
+            columns: vec![TapColumnMeta {
+                name: "a,b".into(),
+                dtype: "char".into(),
+                unit: None,
+                ucd: None,
+            }],
+            rows: vec![row],
+            row_count: 1,
+            citation: "c".into(),
+            bibcode: "b".into(),
+            bibtex: "bx".into(),
+            notice: None,
+            elapsed_ms: 0.0,
+        };
+        let exported = format_tap_table_csv(&tbl);
+        assert_eq!(exported, "\"a,b\"\n\"line1\rline2\"\n");
+    }
+
+    #[test]
+    fn r8_tap_geometry_guards_degenerate_redshift_and_declination() {
+        assert!(velocity_offset_kms(0.2, -1.0).is_nan());
+        assert!(velocity_offset_kms(f64::NAN, 0.2).is_nan());
+        assert!(velocity_offset_kms(0.2, -1.5).is_nan());
+
+        // NaN/Inf center coords leave mirror rows finite and unshifted
+        let (_, base_rows) = offline_mirror_rows("vizier", Some("cos_halos_pairs"), None, None);
+        let (_, nan_rows) = offline_mirror_rows("vizier", Some("cos_halos_pairs"), Some(f64::NAN), Some(f64::INFINITY));
+        assert_eq!(base_rows[0]["ra_deg"], nan_rows[0]["ra_deg"]);
+
+        // Invalid declinations outside [-90, 90] are skipped cleanly
+        let gals = vec![GalaxyTargetInput {
+            id: "BAD_DEC".into(),
+            ra_deg: 10.0,
+            dec_deg: 95.0,
+            redshift: 0.2,
+            log_mstar: Some(10.5),
+            r200_kpc: Some(200.0),
+            sfr_msun_yr: None,
+            galaxy_type: None,
+        }];
+        let qsos = vec![QsoSightlineInput {
+            id: "Q1".into(),
+            ra_deg: 10.0,
+            dec_deg: 89.0,
+            z_qso: 0.8,
+            z_abs: None,
+            log_n_hi: None,
+            log_n_ovi: None,
+            log_n_mgii: None,
+            log_n_civ: None,
+            instrument: None,
+        }];
+        assert_eq!(crossmatch_galaxy_qso_pairs(&gals, &qsos, 500.0, 500.0, false).pair_count, 0);
     }
 }

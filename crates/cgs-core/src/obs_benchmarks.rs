@@ -194,7 +194,12 @@ impl CrossmatchResult {
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
             .map(|s| format!(" ({s})"))
             .unwrap_or_default();
-        let sign = if self.median_offset >= 0.0 { "+" } else { "" };
+        let med = if self.median_offset == 0.0 {
+            0.0
+        } else {
+            self.median_offset
+        };
+        let sign = if med >= 0.0 { "+" } else { "" };
         format!(
             "{}{} & {} & {} & {} & {:.3} & {:.3} & {:.2} & {}{:.2} \\pm {:.2} \\\\",
             escape_latex(&self.survey_name),
@@ -206,7 +211,7 @@ impl CrossmatchResult {
             self.ks_p,
             self.chi2_red,
             sign,
-            self.median_offset,
+            med,
             self.mad_scatter,
         )
     }
@@ -1014,8 +1019,19 @@ fn build_tng_cluster_lehle24() -> ObsSurvey {
     }
 }
 
+/// Maximum accepted custom observational CSV/TSV size (4 MiB).
+pub const MAX_OBS_TABLE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum accepted data row count in a custom observational table.
+pub const MAX_OBS_TABLE_ROWS: usize = 25_000;
+/// Maximum accepted column count in a custom observational table.
+pub const MAX_OBS_TABLE_COLS: usize = 128;
+
+fn escape_bibtex_value(input: &str) -> String {
+    escape_latex(input).replace('"', "''")
+}
+
 /// Split a CSV or TSV line respecting optional double quotes and escaped `""`.
-fn split_delimited_line(line: &str, delim: char) -> Vec<String> {
+fn split_delimited_line(line: &str, delim: char) -> Result<Vec<String>, String> {
     let mut fields = Vec::with_capacity(8);
     let mut cur = String::with_capacity(32);
     let mut in_quotes = false;
@@ -1042,8 +1058,11 @@ fn split_delimited_line(line: &str, delim: char) -> Vec<String> {
             cur.push(c);
         }
     }
+    if in_quotes {
+        return Err("Unterminated quoted field in CSV/TSV row".to_string());
+    }
     fields.push(cur.trim().to_string());
-    fields
+    Ok(fields)
 }
 
 fn parse_limit_flag(raw: &str) -> Result<ObsLimitFlag, String> {
@@ -1126,6 +1145,15 @@ pub fn parse_obs_table_with_meta(
     if clean_name.is_empty() {
         return Err("Survey name cannot be empty".to_string());
     }
+    if csv_text.len() > MAX_OBS_TABLE_BYTES {
+        return Err(format!(
+            "Observational CSV/TSV size ({} bytes) exceeds maximum allowed {MAX_OBS_TABLE_BYTES} bytes",
+            csv_text.len()
+        ));
+    }
+    if csv_text.as_bytes().contains(&0) {
+        return Err("Observational CSV/TSV contains disallowed NUL bytes".to_string());
+    }
     let trimmed_all = csv_text.trim();
     if trimmed_all.is_empty() {
         return Err("Observational CSV/TSV text is empty".to_string());
@@ -1151,6 +1179,11 @@ pub fn parse_obs_table_with_meta(
             }
             continue;
         }
+        if data_lines.len() > MAX_OBS_TABLE_ROWS {
+            return Err(format!(
+                "Observational table data row count exceeds maximum allowed {MAX_OBS_TABLE_ROWS}"
+            ));
+        }
         data_lines.push((idx + 1, line));
     }
 
@@ -1162,7 +1195,14 @@ pub fn parse_obs_table_with_meta(
 
     let header_line = data_lines[0].1;
     let delim = if header_line.contains('\t') { '\t' } else { ',' };
-    let headers_raw = split_delimited_line(header_line, delim);
+    let headers_raw =
+        split_delimited_line(header_line, delim).map_err(|e| format!("Header row: {e}"))?;
+    if headers_raw.len() > MAX_OBS_TABLE_COLS {
+        return Err(format!(
+            "Header row has {} columns, exceeding maximum allowed {MAX_OBS_TABLE_COLS}",
+            headers_raw.len()
+        ));
+    }
     if headers_raw.len() < 2 {
         return Err(
             "Header row must have at least two columns (comma- or tab-separated)".to_string(),
@@ -1314,7 +1354,7 @@ pub fn parse_obs_table_with_meta(
     let mut table_survey_tag: Option<String> = None;
 
     for &(line_no, line) in &data_lines[1..] {
-        let cols = split_delimited_line(line, delim);
+        let cols = split_delimited_line(line, delim).map_err(|e| format!("Row {line_no}: {e}"))?;
         if cols.len() <= x_col || cols.len() <= y_col {
             return Err(format!(
                 "Row {line_no} has only {} column(s), fewer than required X/Y columns",
@@ -1446,7 +1486,9 @@ pub fn parse_obs_table_with_meta(
         .unwrap_or_else(|| format!("Custom Table: {clean_name}"));
     let id = slugify_id(clean_name);
     let bibtex = format!(
-        "@MISC{{{id},\n  title = \"{{{clean_name}}}\",\n  note = \"{{{citation}}}\"\n}}"
+        "@MISC{{{id},\n  title = \"{{{}}}\",\n  note = \"{{{}}}\"\n}}",
+        escape_bibtex_value(clean_name),
+        escape_bibtex_value(&citation)
     );
 
     Ok(ObsSurvey {
@@ -1557,7 +1599,7 @@ pub fn two_sample_ks(sample_a: &[f64], sample_b: &[f64]) -> (f64, f64) {
 
 /// Asymptotic Kolmogorov survival probability $Q_{\rm KS}(\lambda) = 2 \sum_{k=1}^{\infty} (-1)^{k-1} e^{-2 k^2 \lambda^2}$.
 fn kolmogorov_survival(lambda: f64) -> f64 {
-    if !lambda.is_finite() || lambda <= 0.0 {
+    if !lambda.is_finite() || lambda < 0.02 {
         return 1.0;
     }
     let a2 = -2.0 * lambda * lambda;
@@ -1786,15 +1828,28 @@ pub fn crossmatch_observations_with_meta(
                 continue;
             }
             let ly = pt.y.log10();
-            let lo_raw = if pt.y_err_lo > 0.0 && pt.y_err_lo < pt.y {
-                ly - (pt.y - pt.y_err_lo).log10()
-            } else if pt.y_err_lo > 0.0 {
-                pt.y_err_lo / (pt.y * ln10)
+            let err_lo = if pt.y_err_lo.is_finite() && pt.y_err_lo > 0.0 {
+                pt.y_err_lo
             } else {
                 0.0
             };
-            let hi_raw = if pt.y_err_hi > 0.0 {
-                (pt.y + pt.y_err_hi).log10() - ly
+            let err_hi = if pt.y_err_hi.is_finite() && pt.y_err_hi > 0.0 {
+                pt.y_err_hi
+            } else {
+                0.0
+            };
+            let lo_raw = if err_lo > 0.0 && err_lo < pt.y {
+                let v = ly - (pt.y - err_lo).log10();
+                if v.is_finite() { v } else { 0.0 }
+            } else if err_lo > 0.0 {
+                let v = err_lo / (pt.y * ln10);
+                if v.is_finite() { v } else { 0.0 }
+            } else {
+                0.0
+            };
+            let hi_raw = if err_hi > 0.0 {
+                let v = (pt.y + err_hi).log10() - ly;
+                if v.is_finite() { v } else { 0.0 }
             } else {
                 0.0
             };
@@ -1814,17 +1869,27 @@ pub fn crossmatch_observations_with_meta(
             };
             (ly, s_lo, s_hi)
         } else {
-            let s_lo = if pt.y_err_lo > 1e-6 {
+            let err_lo = if pt.y_err_lo.is_finite() {
                 pt.y_err_lo
-            } else if pt.y_err_hi > 1e-6 {
+            } else {
+                0.0
+            };
+            let err_hi = if pt.y_err_hi.is_finite() {
                 pt.y_err_hi
+            } else {
+                0.0
+            };
+            let s_lo = if err_lo > 1e-6 {
+                err_lo
+            } else if err_hi > 1e-6 {
+                err_hi
             } else {
                 0.15
             };
-            let s_hi = if pt.y_err_hi > 1e-6 {
-                pt.y_err_hi
-            } else if pt.y_err_lo > 1e-6 {
-                pt.y_err_lo
+            let s_hi = if err_hi > 1e-6 {
+                err_hi
+            } else if err_lo > 1e-6 {
+                err_lo
             } else {
                 0.15
             };
@@ -2507,5 +2572,81 @@ b_kpc,log_n,y_err_lo,y_err_hi,limit,ion,label
         assert!(res.chi2_red.is_finite() && res.chi2_red >= 0.0);
         assert!(res.ks_p.is_finite() && (0.0..=1.0).contains(&res.ks_p));
         assert!(res.n_det > 0);
+    }
+
+    #[test]
+    fn r8_obs_table_bounds_quotes_nul_and_bibtex_escaping() {
+        // NUL byte, unterminated quote, oversized bytes, too many columns, too many rows
+        assert!(parse_obs_table("x,y\n1.0,2.0\0\n", "Nul").is_err());
+        assert!(parse_obs_table("x,y,label\n1.0,2.0,\"open\n", "BadQuote").is_err());
+        let huge = "a".repeat(MAX_OBS_TABLE_BYTES + 1);
+        assert!(parse_obs_table(&huge, "Huge").is_err());
+        let wide_hdr = (0..=MAX_OBS_TABLE_COLS)
+            .map(|i| format!("c{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(parse_obs_table(&format!("{wide_hdr}\n1,2\n"), "Wide").is_err());
+        let mut many_rows = String::from("x,y\n");
+        for i in 0..=MAX_OBS_TABLE_ROWS {
+            many_rows.push_str(&format!("{i},1.0\n"));
+        }
+        assert!(parse_obs_table(&many_rows, "ManyRows").is_err());
+        assert!(parse_obs_table("x,y\nNaN,1.0\n", "NanRow").is_err());
+        assert!(parse_obs_table("x,y\n1.0,inf\n", "InfRow").is_err());
+        assert!(parse_obs_table("x,y,y_err\n1.0,2.0,-0.1\n", "NegErr").is_err());
+
+        // BibTeX injection characters escaped in generated @MISC while raw citation stays intact
+        let csv = "# citation: Smith & Jones 100% \\input{x} \"quote\"\nx,y\n0.2,14.5\n";
+        let survey = parse_obs_table(csv, "Test} \"Evil\" _1").expect("valid csv");
+        assert_eq!(survey.citation, "Smith & Jones 100% \\input{x} \"quote\"");
+        assert!(survey.bibtex.contains(r"Test\} ''Evil'' \_1"));
+        assert!(survey.bibtex.contains(r"Smith \& Jones 100\% \textbackslash{}input\{x\} ''quote''"));
+    }
+
+    #[test]
+    fn r8_obs_crossmatch_guards_non_finite_errors_tiny_lambda_and_neg_zero_latex() {
+        let sim_x = vec![0.1, 0.5, 1.0];
+        let sim_y = vec![14.0, 14.0, 14.0];
+        let obs = vec![ObsPoint {
+            x: 0.5,
+            x_alt: None,
+            y: 13.7,
+            y_err_lo: f64::NAN,
+            y_err_hi: f64::INFINITY,
+            limit_flag: ObsLimitFlag::Detection,
+            ion: Some("OVI".into()),
+            sub_sample: None,
+            label: None,
+        }];
+        let res = crossmatch_observations(&sim_x, &sim_y, &obs, false);
+        assert!(res.chi2_total.is_finite() && res.chi2_total > 0.0);
+
+        // Log-mode subnormal y with huge error must fall back cleanly instead of producing inf/0
+        let sim_lin_y = vec![10.0, 10.0, 10.0];
+        let obs_log = vec![ObsPoint {
+            x: 0.5,
+            x_alt: None,
+            y: 1e-320,
+            y_err_lo: f64::INFINITY,
+            y_err_hi: f64::NAN,
+            limit_flag: ObsLimitFlag::Detection,
+            ion: None,
+            sub_sample: None,
+            label: None,
+        }];
+        let res_log = crossmatch_observations(&sim_x, &sim_lin_y, &obs_log, true);
+        assert!(res_log.chi2_total.is_finite() && res_log.chi2_total > 0.0);
+
+        // Tiny lambda never oscillates to 0
+        for &lam in &[1e-6, 1e-4, 1e-3, 0.01, 0.019] {
+            assert_eq!(kolmogorov_survival(lam), 1.0);
+        }
+
+        // -0.0 median offset formats as +0.00, not +-0.00
+        let mut neg_zero = res;
+        neg_zero.median_offset = -0.0;
+        let row = neg_zero.to_apj_latex();
+        assert!(!row.contains("+-0.00"), "unexpected +-0.00 in {row}");
+        assert!(row.contains("+0.00"));
     }
 }
