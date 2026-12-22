@@ -1105,7 +1105,7 @@ export class ShocksCavitiesModal {
           </div>
           <label class="sc-slider-group">
             <span><i>n</i><sub>env</sub></span>
-            <input type="range" min="-5.0" max="-1.5" step="0.05" value="${logN.toFixed(2)}" aria-label="Ambient gas density log10 n_env in cm^-3" data-rps-nenv />
+            <input type="range" min="-5.0" max="-1.5" step="0.05" value="${logN.toFixed(2)}" aria-label="Ambient gas density log10 n_env in per cubic cm" data-rps-nenv />
             <span class="sc-mono-val" data-slot="rps-nenv-val">${fmtSci(nVal, 2)} cm<sup>−3</sup></span>
           </label>
           <label class="sc-slider-group">
