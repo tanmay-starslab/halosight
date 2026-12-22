@@ -509,7 +509,7 @@ export class RemoteComputeModal {
     void this.refreshAll();
   }
 
-  private clearTimersAndAbort(includeStatus = false): void {
+  private clearTimersAndAbort(abortGlobal = false): void {
     if (this.previewTimer !== null) {
       window.clearTimeout(this.previewTimer);
       this.previewTimer = null;
@@ -531,20 +531,22 @@ export class RemoteComputeModal {
     this.saveAbort = null;
     this.deleteAbort?.abort();
     this.deleteAbort = null;
-    this.disconnectAbort?.abort();
-    this.disconnectAbort = null;
     if (this.connectAbort) {
       this.connectAbort.abort();
       this.connectAbort = null;
     }
-    if (includeStatus) {
+    if (abortGlobal) {
+      this.disconnectAbort?.abort();
+      this.disconnectAbort = null;
+      this.disconnecting = false;
       this.statusSeq += 1;
       this.statusAbort?.abort();
       this.statusAbort = null;
+    } else if (!this.disconnectAbort) {
+      this.disconnecting = false;
     }
     this.probing = false;
     this.connecting = false;
-    this.disconnecting = false;
     this.saving = false;
     this.syncHeaderAndFooter();
   }
@@ -583,7 +585,7 @@ export class RemoteComputeModal {
         this.clearTimersAndAbort(false);
         return;
       }
-      void this.syncStatusSilently();
+      void this.syncStatusSilently({ skipIfInFlight: true });
     }, 3000);
   }
 
@@ -595,8 +597,9 @@ export class RemoteComputeModal {
   }
 
   /** Background status sync for TopHeader pill on startup. */
-  async syncStatusSilently(): Promise<RemoteStatusResponse | null> {
+  async syncStatusSilently(options: { skipIfInFlight?: boolean } = {}): Promise<RemoteStatusResponse | null> {
     if (this.destroyed) return null;
+    if (options.skipIfInFlight && this.statusAbort) return null;
     this.statusAbort?.abort();
     const controller = new AbortController();
     this.statusAbort = controller;
@@ -1562,10 +1565,15 @@ export class RemoteComputeModal {
                   const gresStr = typeof part.gres === 'string' ? part.gres : '';
                   const hasGpu = gresStr && gresStr !== '(null)' && gresStr.toLowerCase().includes('gpu');
                   const selected = this.draft.partition === part.name;
+                  const safePartName = redactRemoteSecrets(typeof part.name === 'string' ? part.name : '');
+                  const safeMaxTime = redactRemoteSecrets(
+                    typeof part.max_time === 'string' && part.max_time ? part.max_time : 'unknown',
+                  );
+                  const safeGres = redactRemoteSecrets(gresStr || 'none');
                   const specLabel = [
                     partCpus > 0 ? `${partCpus}c` : '',
                     memGb > 0 ? `${memGb} GB` : '',
-                    hasGpu ? redactRemoteSecrets(gresStr) : '',
+                    hasGpu ? safeGres : '',
                   ]
                     .filter(Boolean)
                     .join(' / ');
@@ -1577,9 +1585,9 @@ export class RemoteComputeModal {
                       data-part-cpus="${partCpus}"
                       data-part-mem-gb="${memGb}"
                       data-part-gres="${escHtml(gresStr)}"
-                      data-tooltip="Max time: ${escHtml(part.max_time || 'unknown')}, GRES: ${escHtml(gresStr || 'none')}"
+                      data-tooltip="Max time: ${escHtml(safeMaxTime)}, GRES: ${escHtml(safeGres)}"
                     >
-                      <span class="rcm-part-name">${escHtml(part.name)}${part.is_default ? ' (default)' : ''}</span>
+                      <span class="rcm-part-name">${escHtml(safePartName)}${part.is_default ? ' (default)' : ''}</span>
                       <span class="rcm-part-meta">${escHtml(specLabel || 'default limits')}</span>
                     </button>
                   `;
@@ -1844,9 +1852,11 @@ export class RemoteComputeModal {
           }
           this.syncFormToDom();
           this.schedulePreview();
+          const cpus = Number.isFinite(Number(json.cpus)) ? Number(json.cpus) : 0;
+          const ramGb = Number.isFinite(Number(json.ram_gb)) ? Number(json.ram_gb) : 0;
           this.opts.onNotify?.(
             `Probed ${redactRemoteSecrets(json.hostname || host)}`,
-            `${json.cpus} CPUs, ${json.ram_gb} GB RAM, ${schedulerLabel(json.scheduler)}`,
+            `${cpus} CPUs, ${ramGb} GB RAM, ${schedulerLabel(json.scheduler)}`,
           );
         }
       }
@@ -2040,21 +2050,12 @@ export class RemoteComputeModal {
     this.syncHeaderAndFooter();
     uisfx.play('click');
     // Batch jobs can queue for minutes; poll status so queued is distinguishable from hung.
-    if (this.connectPollTimer !== null) {
-      window.clearInterval(this.connectPollTimer);
-      this.connectPollTimer = null;
-    }
+    this.stopConnectPolling();
     this.connectAbort?.abort();
     const controller = new AbortController();
     this.connectAbort = controller;
-    const poll = window.setInterval(() => {
-      if (this.destroyed || !this.openState) {
-        this.clearTimersAndAbort(false);
-        return;
-      }
-      void this.syncStatusSilently();
-    }, 3000);
-    this.connectPollTimer = poll;
+    this.ensureConnectPolling();
+    const poll = this.connectPollTimer;
 
     try {
       const res = await fetch(`${API_BASE}/api/remote/connect`, {
@@ -2095,11 +2096,8 @@ export class RemoteComputeModal {
           !controller.signal.aborted &&
           this.openState &&
           (this.status?.state === 'connecting' || Boolean(this.formError));
-        if (!shouldContinuePolling) {
-          window.clearInterval(poll);
-          if (this.connectPollTimer === poll) {
-            this.connectPollTimer = null;
-          }
+        if (!shouldContinuePolling && poll !== null && this.connectPollTimer === poll) {
+          this.stopConnectPolling();
         }
         if (!controller.signal.aborted && this.formError) {
           void this.syncStatusSilently();
@@ -2107,10 +2105,7 @@ export class RemoteComputeModal {
         this.renderErrorBanner();
         this.syncHeaderAndFooter();
       } else {
-        window.clearInterval(poll);
-        if (this.connectPollTimer === poll) {
-          this.connectPollTimer = null;
-        }
+        this.stopConnectPolling();
       }
     }
   }

@@ -632,4 +632,192 @@ describe('RemoteComputeModal offline DOM hardening', () => {
       }
     });
   });
+
+  it('does not abort slow in-flight status polls on 3s polling ticks and reconciles status when closed during disconnect', async () => {
+    await withDom(async ({ window, document }) => {
+      const origFetch = globalThis.fetch;
+      const origSetInterval = window.setInterval;
+      const origClearInterval = window.clearInterval;
+
+      const intervalCallbacks = new Map<number, () => void>();
+      let nextIntervalId = 100;
+      window.setInterval = ((cb: TimerHandler) => {
+        const id = nextIntervalId++;
+        if (typeof cb === 'function') {
+          intervalCallbacks.set(id, cb as () => void);
+        }
+        return id;
+      }) as unknown as typeof window.setInterval;
+      window.clearInterval = ((id?: number) => {
+        if (typeof id === 'number') intervalCallbacks.delete(id);
+      }) as unknown as typeof window.clearInterval;
+
+      const slowStatus1 = deferred<Response>();
+      const slowStatus2 = deferred<Response>();
+      const connectDeferred = deferred<Response>();
+      const disconnectDeferred = deferred<Response>();
+      const postDisconnectStatus = deferred<Response>();
+
+      const statusSignals: AbortSignal[] = [];
+      let disconnectSignal: AbortSignal | undefined;
+      let statusCallCount = 0;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/api/remote/profiles')) {
+          return jsonResponse({
+            profiles: [],
+            discovered_hosts: [],
+            local_hardware: LOCAL_HW,
+          });
+        }
+        if (url.endsWith('/api/remote/preview-script')) {
+          return jsonResponse({
+            resolved_scheduler: 'slurm',
+            submit_command: 'sbatch job.sh',
+            script: '#!/usr/bin/env bash\n',
+            tunnel_command: 'ssh -N -L 8790:127.0.0.1:8790 sol',
+            rayon_num_threads: 16,
+            cache_max_mb: 16384,
+            enforcement_summary: 'ok',
+          });
+        }
+        if (url.endsWith('/api/remote/connect')) {
+          return connectDeferred.promise;
+        }
+        if (url.endsWith('/api/remote/disconnect')) {
+          disconnectSignal = init?.signal ?? undefined;
+          return disconnectDeferred.promise;
+        }
+        if (url.endsWith('/api/remote/status')) {
+          statusCallCount += 1;
+          if (init?.signal) statusSignals.push(init.signal);
+          if (statusCallCount === 1) {
+            // Initial refreshAll status: queued job waiting
+            return jsonResponse({
+              mode: 'remote',
+              state: 'connecting',
+              job_id: '12345',
+              job_state: 'PENDING',
+              local_hardware: LOCAL_HW,
+            });
+          }
+          if (statusCallCount === 2) return slowStatus1.promise;
+          if (statusCallCount === 3) return slowStatus2.promise;
+          return postDisconnectStatus.promise;
+        }
+        return jsonResponse({});
+      }) as typeof fetch;
+
+      const observedStatuses: Array<{ mode: string; state: string; job_id?: string | null }> = [];
+      const modal = new RemoteComputeModal({
+        onStatusChange: (st) => observedStatuses.push({ mode: st.mode, state: st.state, job_id: st.job_id }),
+      });
+      document.body.appendChild(modal.el);
+      try {
+        // 1. Open with connecting state -> starts 3000ms polling via ensureConnectPolling()
+        modal.open();
+        await flushAsync();
+        assert.equal(statusCallCount, 1);
+        assert.equal(intervalCallbacks.size, 1);
+
+        // First polling tick starts slowStatus1 (call #2)
+        const triggerAllTicks = () => {
+          for (const fn of Array.from(intervalCallbacks.values())) fn();
+        };
+        triggerAllTicks();
+        assert.equal(statusCallCount, 2);
+        assert.equal(statusSignals[1]?.aborted, false);
+
+        // Subsequent 3s ticks while slowStatus1 is still pending must NOT abort or start a new request
+        triggerAllTicks();
+        triggerAllTicks();
+        assert.equal(statusCallCount, 2);
+        assert.equal(statusSignals[1]?.aborted, false, 'slow in-flight poll must not be aborted by next tick');
+
+        // Resolve slowStatus1 -> status updates and next tick issues slowStatus2 (call #3)
+        slowStatus1.resolve(
+          jsonResponse({
+            mode: 'remote',
+            state: 'connecting',
+            job_id: '12345',
+            job_state: 'CONFIGURING',
+            local_hardware: LOCAL_HW,
+          }),
+        );
+        await flushAsync();
+        assert.equal(observedStatuses.length, 2);
+
+        triggerAllTicks();
+        assert.equal(statusCallCount, 3);
+        assert.equal(statusSignals[2]?.aborted, false);
+
+        // Also verify runConnect() interval skips while slowStatus2 is still in flight
+        const hostInput = modal.el.querySelector<HTMLInputElement>('[data-field="ssh_host"]')!;
+        hostInput.value = 'sol';
+        hostInput.dispatchEvent(new Event('input', { bubbles: true }));
+        modal.el.querySelector<HTMLButtonElement>('[data-action="connect"]')!.click();
+        triggerAllTicks();
+        triggerAllTicks();
+        assert.equal(statusCallCount, 3, 'runConnect polling ticks must skip while status poll is in flight');
+        assert.equal(statusSignals[2]?.aborted, false);
+
+        // Finish connect & slowStatus2
+        slowStatus2.resolve(
+          jsonResponse({
+            mode: 'remote',
+            state: 'connected',
+            remote_node: 'c002',
+            job_id: '12345',
+            local_hardware: LOCAL_HW,
+          }),
+        );
+        connectDeferred.resolve(
+          jsonResponse({
+            mode: 'remote',
+            state: 'connected',
+            remote_node: 'c002',
+            job_id: '12345',
+            local_hardware: LOCAL_HW,
+          }),
+        );
+        await flushAsync();
+
+        // 2. Click Disconnect and close modal BEFORE /api/remote/disconnect resolves
+        const discBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="disconnect"]')!;
+        assert.equal(discBtn.hidden, false);
+        discBtn.click();
+        assert.ok(disconnectSignal);
+        assert.equal(disconnectSignal.aborted, false);
+
+        modal.close({ silent: true });
+        assert.equal(modal.isOpen(), false);
+        assert.equal(disconnectSignal.aborted, false, 'close() must not abort in-flight disconnect');
+
+        // Re-opening mid-disconnect keeps Disconnect disabled; closing again preserves disconnect
+        modal.open();
+        assert.equal(discBtn.disabled, true);
+        modal.close({ silent: true });
+
+        // Server completes disconnect while modal is closed -> reconciles status & fires onStatusChange
+        disconnectDeferred.resolve(jsonResponse({ message: 'Disconnected' }));
+        postDisconnectStatus.resolve(
+          jsonResponse({
+            mode: 'local',
+            state: 'disconnected',
+            local_hardware: LOCAL_HW,
+          }),
+        );
+        await flushAsync(6);
+
+        const lastStatus = observedStatuses[observedStatuses.length - 1];
+        assert.deepEqual(lastStatus, { mode: 'local', state: 'disconnected', job_id: undefined });
+      } finally {
+        modal.destroy();
+        window.setInterval = origSetInterval;
+        window.clearInterval = origClearInterval;
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
 });
