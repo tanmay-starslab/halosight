@@ -405,8 +405,10 @@ fn one_cloud_follows_the_flat_part_of_the_curve_of_growth() {
             / (C_KMS * 1e5)
             * l.lambda_a;
         assert!((w / expected - 1.0).abs() < 1e-3, "{id} thin: {w} against {expected}");
-        let (_, w_sat) = at(300.0);
-        let ln_tau = 300.0_f64.ln();
+        // tau_0 = 30: saturated, and still below the damping part for every line here
+        // (at tau_0 = 300 the wings of S IV 748 already add 4%).
+        let (_, w_sat) = at(30.0);
+        let ln_tau = 30.0_f64.ln();
         let flat = l.lambda_a * (2.0 * b / C_KMS) * ln_tau.sqrt() * (1.0 + 0.2886 / ln_tau);
         assert!((w_sat / flat - 1.0).abs() < 0.02, "{id} saturated: {w_sat} against {flat}");
     }
