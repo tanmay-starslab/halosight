@@ -16,9 +16,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tanmay-starslab/halosight/releases/latest"><b>Download</b></a>&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="docs/GUIDE.md"><b>Guide</b></a>&nbsp;&nbsp;&nbsp;&nbsp;
-  <a href="https://galaxies.tanmaysingh.uk"><b>Web atlas</b></a>
+  <a href="https://github.com/tanmay-starslab/halosight/releases/latest"><b>Download</b></a>&nbsp;&nbsp;
+  <a href="docs/GUIDE.md"><b>Guide</b></a>&nbsp;&nbsp;
+  <a href="https://galaxies.tanmaysingh.uk"><b>Web&nbsp;atlas</b></a>
 </p>
 
 <picture>
@@ -240,13 +240,11 @@ Physics verification benchmarks and timings: [paper/benchmark_summary.md](paper/
 
 ## Documentation
 
-| Document | What it covers |
-| :--- | :--- |
-| [Guide](docs/GUIDE.md) | Workflows and shortcuts |
-| [API](docs/API.md) | HTTP, WebSocket, CLI, SDK and MCP reference |
-| [Use of data](USEOFDATA.md) | Simulation DOIs, CLOUDY provenance and limits |
-| [Troubleshooting](docs/TROUBLESHOOTING.md) | macOS Gatekeeper, HDF5, WebGL2 and ports |
-| [Contributing](CONTRIBUTING.md) | Developer workflow and repository rules |
+- [Guide](docs/GUIDE.md): workflows and shortcuts
+- [API](docs/API.md): HTTP, WebSocket, CLI, SDK and MCP reference
+- [Use of data](USEOFDATA.md): simulation DOIs, CLOUDY provenance and limits
+- [Troubleshooting](docs/TROUBLESHOOTING.md): macOS Gatekeeper, HDF5, WebGL2 and ports
+- [Contributing](CONTRIBUTING.md): developer workflow and repository rules
 
 ## Support
 
