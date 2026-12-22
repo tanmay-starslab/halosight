@@ -25,29 +25,99 @@ pub struct SupportView<'a> {
     pub all_cells: bool,
 }
 
+/// Minimum squared norm accepted for camera basis vectors when projection geometry uses them.
+const MIN_AXIS_NORM_SQ: f64 = 1e-24;
+
 /// Number of cells in view and the p10, p50, p90 of their support radius [kpc] (`None` when no
-/// cell is in view). Percentile `p` is the sorted value at index `round(p/100 * (n-1))`.
+/// cell is in view or view parameters are invalid). Percentile `p` is the sorted value at index
+/// `round(p/100 * (n-1))`.
 pub fn cell_support_stats(snap: &GasSnapshot, v: &SupportView) -> (usize, Option<[f64; 3]>) {
     let (right, up, los) = (v.camera.right, v.camera.up, v.camera.los);
+    let axes = [right, up, los];
+    if !axes.iter().all(|ax| ax.iter().all(|c| c.is_finite())) {
+        return (0, None);
+    }
+    let need_axes_nonzero = !v.all_cells || v.shift_kpc.iter().any(|&c| c != 0.0);
+    if need_axes_nonzero
+        && !axes.iter().all(|ax| {
+            let n2 = ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2];
+            n2.is_finite() && n2 > MIN_AXIS_NORM_SQ
+        })
+    {
+        return (0, None);
+    }
+    if !v.center_kpc.iter().all(|c| c.is_finite())
+        || !v.shift_kpc.iter().all(|c| c.is_finite())
+        || !v.hsml_fac.is_finite()
+        || v.hsml_fac < 0.0
+        || v.half_depth_kpc.is_nan()
+        || v.half_depth_kpc < 0.0
+    {
+        return (0, None);
+    }
+    if !v.all_cells
+        && (!v.half_x_kpc.is_finite()
+            || v.half_x_kpc < 0.0
+            || !v.half_y_kpc.is_finite()
+            || v.half_y_kpc < 0.0)
+    {
+        return (0, None);
+    }
     let shift = [0, 1, 2].map(|k| v.shift_kpc[0] * right[k] + v.shift_kpc[1] * up[k] + v.shift_kpc[2] * los[k]);
-    let mut h: Vec<f64> = (0..snap.len())
+    if !shift.iter().all(|c| c.is_finite()) {
+        return (0, None);
+    }
+    let n_cells = [
+        snap.x_kpc.len(),
+        snap.y_kpc.len(),
+        snap.z_kpc.len(),
+        snap.mass_msun.len(),
+        snap.nh_cm3.len(),
+        snap.hsml_kpc.len(),
+    ]
+    .into_iter()
+    .min()
+    .unwrap_or(0);
+    let mut h: Vec<f64> = (0..n_cells)
         .into_par_iter()
         .filter_map(|i| {
+            let pos = [snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64];
+            if !pos.iter().all(|c| c.is_finite()) {
+                return None;
+            }
             let (_, h) = crate::volume::cell_volume_and_h_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
             let h = h * v.hsml_fac;
-            let d = snap.delta_kpc([snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64], v.center_kpc);
+            if !h.is_finite() || h < 0.0 {
+                return None;
+            }
+            let d = snap.delta_kpc(pos, v.center_kpc);
             let d = [d[0] - shift[0], d[1] - shift[1], d[2] - shift[2]];
+            if !d.iter().all(|c| c.is_finite()) {
+                return None;
+            }
             if v.all_cells {
                 // sky maps: the renderer drops cells whose near edge is beyond the largest distance
-                let r = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-                return (r - h <= v.half_depth_kpc).then_some(h);
+                let r_raw = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+                let r = if r_raw.is_finite() {
+                    r_raw
+                } else {
+                    d[0].hypot(d[1]).hypot(d[2])
+                };
+                return (r.is_finite() && r - h <= v.half_depth_kpc).then_some(h);
             }
             let dot = |a: [f64; 3]| d[0] * a[0] + d[1] * a[1] + d[2] * a[2];
-            if dot(los).abs() - h > v.half_depth_kpc {
+            let los_d = dot(los);
+            if !los_d.is_finite() || los_d.abs() - h > v.half_depth_kpc {
                 return None;
             }
             let (u, w) = (dot(right), dot(up));
-            if u + h < -v.half_x_kpc || u - h > v.half_x_kpc || w + h < -v.half_y_kpc || w - h > v.half_y_kpc {
+            if !u.is_finite()
+                || !w.is_finite()
+                || u + h < -v.half_x_kpc
+                || u - h > v.half_x_kpc
+                || w + h < -v.half_y_kpc
+                || w - h > v.half_y_kpc
+            {
                 return None;
             }
             Some(h)
@@ -58,7 +128,15 @@ pub fn cell_support_stats(snap: &GasSnapshot, v: &SupportView) -> (usize, Option
         return (0, None);
     }
     h.par_sort_unstable_by(f64::total_cmp);
-    let at = |p: f64| h[((p / 100.0) * (n - 1) as f64).round() as usize];
+    let at = |p: f64| {
+        let idx = ((p / 100.0) * (n - 1) as f64).round();
+        let idx = if idx.is_finite() {
+            (idx.clamp(0.0, (n - 1) as f64) as usize).min(n - 1)
+        } else {
+            0
+        };
+        h[idx]
+    };
     (n, Some([at(10.0), at(50.0), at(90.0)]))
 }
 
@@ -159,5 +237,115 @@ mod tests {
             let q = |p: f64| hs[(p / 100.0 * (hs.len() as f64 - 1.0)).round() as usize];
             assert_eq!(got.1, Some([q(10.0), q(50.0), q(90.0)]));
         }
+    }
+
+    #[test]
+    fn support_stats_rejects_malformed_view_parameters() {
+        let snap = GasSnapshot::generate_synthetic_cgm(64, 7);
+        let cam = ProjectionCamera::from_view_name(&snap, "face");
+        let base = SupportView {
+            camera: &cam,
+            center_kpc: [0.0; 3],
+            shift_kpc: [0.0; 3],
+            half_x_kpc: 50.0,
+            half_y_kpc: 50.0,
+            half_depth_kpc: f64::INFINITY,
+            hsml_fac: 1.0,
+            all_cells: false,
+        };
+        assert_eq!(cell_support_stats(&snap, &SupportView { center_kpc: [f64::NAN, 0.0, 0.0], ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { shift_kpc: [f64::INFINITY, 0.0, 0.0], ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { half_x_kpc: f64::NAN, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { half_y_kpc: -1.0, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { half_depth_kpc: f64::NAN, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { half_depth_kpc: -0.1, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { half_depth_kpc: f64::NEG_INFINITY, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { hsml_fac: f64::NAN, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { hsml_fac: -1.0, ..base }), (0, None));
+        assert_eq!(cell_support_stats(&snap, &SupportView { hsml_fac: f64::INFINITY, ..base }), (0, None));
+
+        let zero_cam = ProjectionCamera { right: [0.0; 3], up: [0.0; 3], los: [0.0; 3], view_label: "zero" };
+        assert_eq!(cell_support_stats(&snap, &SupportView { camera: &zero_cam, ..base }), (0, None));
+        assert_eq!(
+            cell_support_stats(&snap, &SupportView { camera: &zero_cam, all_cells: true, shift_kpc: [1.0, 0.0, 0.0], ..base }),
+            (0, None)
+        );
+        // Sky views ignore ortho box extents when shift is zero and camera is finite.
+        let sky_nan_box = SupportView { half_x_kpc: f64::NAN, half_y_kpc: -5.0, all_cells: true, ..base };
+        assert_eq!(cell_support_stats(&snap, &sky_nan_box).0, snap.len());
+
+        let nan_cam = ProjectionCamera { right: [f64::NAN, 0.0, 0.0], up: [0.0, 1.0, 0.0], los: [0.0, 0.0, 1.0], view_label: "nan" };
+        assert_eq!(cell_support_stats(&snap, &SupportView { camera: &nan_cam, all_cells: true, ..base }), (0, None));
+    }
+
+    #[test]
+    fn support_stats_skips_non_finite_cells_and_handles_large_radii() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(4, 1);
+        snap.meta.periodic = false;
+        snap.x_kpc = vec![0.0, f32::NAN, f32::INFINITY, 1.0];
+        snap.y_kpc = vec![0.0, 0.0, 0.0, 0.0];
+        snap.z_kpc = vec![0.0, 0.0, 0.0, 0.0];
+        snap.mass_msun = vec![1.0e5; 4];
+        snap.nh_cm3 = vec![1.0e-3; 4];
+        snap.hsml_kpc = vec![2.0, 2.0, 2.0, 2.0];
+        let cam = ProjectionCamera { right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], los: [0.0, 0.0, 1.0], view_label: "face" };
+        let v = SupportView {
+            camera: &cam,
+            center_kpc: [0.0; 3],
+            shift_kpc: [0.0; 3],
+            half_x_kpc: 10.0,
+            half_y_kpc: 10.0,
+            half_depth_kpc: f64::INFINITY,
+            hsml_fac: 1.0,
+            all_cells: false,
+        };
+        let (n, pcts) = cell_support_stats(&snap, &v);
+        assert_eq!(n, 2);
+        assert!(pcts.unwrap().iter().all(|p| p.is_finite() && *p > 0.0));
+
+        // Huge finite center overflows d^2; hypot fallback stays finite and applies the cutoff honestly.
+        let far_sky = SupportView {
+            center_kpc: [1.0e200, 0.0, 0.0],
+            half_depth_kpc: 10.0,
+            all_cells: true,
+            ..v
+        };
+        assert_eq!(cell_support_stats(&snap, &far_sky), (0, None));
+        let far_sky_inf = SupportView {
+            center_kpc: [1.0e200, 0.0, 0.0],
+            half_depth_kpc: f64::INFINITY,
+            all_cells: true,
+            ..v
+        };
+        assert_eq!(cell_support_stats(&snap, &far_sky_inf).0, 2);
+
+        // Overflowing h * hsml_fac skips the cell rather than poisoning percentiles with Inf.
+        let huge_fac = SupportView { hsml_fac: 1.0e308, ..v };
+        assert_eq!(cell_support_stats(&snap, &huge_fac), (0, None));
+    }
+
+    #[test]
+    fn support_stats_handles_mismatched_snapshot_vectors_and_single_cell() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(8, 2);
+        snap.meta.periodic = false;
+        let cam = ProjectionCamera { right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], los: [0.0, 0.0, 1.0], view_label: "face" };
+        let v = SupportView {
+            camera: &cam,
+            center_kpc: [0.0; 3],
+            shift_kpc: [0.0; 3],
+            half_x_kpc: 1.0e6,
+            half_y_kpc: 1.0e6,
+            half_depth_kpc: f64::INFINITY,
+            hsml_fac: 1.0,
+            all_cells: false,
+        };
+        snap.mass_msun.truncate(1);
+        let (n, pcts) = cell_support_stats(&snap, &v);
+        assert_eq!(n, 1);
+        let [p10, p50, p90] = pcts.unwrap();
+        assert!(p10.is_finite() && p10 == p50 && p50 == p90);
+
+        snap.nh_cm3.clear();
+        assert_eq!(cell_support_stats(&snap, &v), (0, None));
     }
 }
