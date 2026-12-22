@@ -507,7 +507,7 @@ export class DmHaloLabModal {
               <span class="dmh-panel-readout mono" data-slot="dmh-rot-readout">Hover radius to inspect</span>
             </div>
             <div class="dmh-canvas-wrap">
-              <canvas role="img" class="dmh-canvas" data-slot="dmh-rot-canvas" aria-label="Dm Halo Lab dmh rot plot"></canvas>
+              <canvas role="img" class="dmh-canvas" data-slot="dmh-rot-canvas" aria-label="SPARC rotation curve decomposition plot"></canvas>
             </div>
             <div class="dmh-panel-foot" data-slot="dmh-rot-legend"></div>
           </section>
@@ -526,7 +526,7 @@ export class DmHaloLabModal {
               <span class="dmh-panel-readout mono" data-slot="dmh-rho-readout">NFW vs Einasto vs Core-NFW vs Burkert</span>
             </div>
             <div class="dmh-canvas-wrap">
-              <canvas role="img" class="dmh-canvas" data-slot="dmh-rho-canvas" aria-label="Dm Halo Lab dmh rho plot"></canvas>
+              <canvas role="img" class="dmh-canvas" data-slot="dmh-rho-canvas" aria-label="Dark matter halo density profile and cusp-core diagnostics plot"></canvas>
             </div>
           </section>
 
@@ -539,7 +539,7 @@ export class DmHaloLabModal {
               <span class="dmh-panel-readout mono" data-slot="dmh-rar-readout">McGaugh+16 empirical locus</span>
             </div>
             <div class="dmh-canvas-wrap">
-              <canvas role="img" class="dmh-canvas" data-slot="dmh-rar-canvas" aria-label="Dm Halo Lab dmh rar plot"></canvas>
+              <canvas role="img" class="dmh-canvas" data-slot="dmh-rar-canvas" aria-label="SPARC radial acceleration relation plot"></canvas>
             </div>
           </section>
 
@@ -697,7 +697,7 @@ export class DmHaloLabModal {
       const reader = new FileReader();
       this.activeReader = reader;
       reader.onload = () => {
-        if (this.destroyed || this.activeReader !== reader) return;
+        if (this.destroyed || !this.openState || this.activeReader !== reader) return;
         this.activeReader = null;
         const text = typeof reader.result === 'string' ? reader.result : '';
         if (!text.trim()) {
@@ -711,7 +711,7 @@ export class DmHaloLabModal {
         void this.fetchAnalysis();
       };
       reader.onerror = () => {
-        if (this.destroyed || this.activeReader !== reader) return;
+        if (this.destroyed || !this.openState || this.activeReader !== reader) return;
         this.activeReader = null;
         this.opts.onNotify?.('Failed to read SPARC file', file.name);
       };
@@ -855,6 +855,8 @@ export class DmHaloLabModal {
       window.clearTimeout(this.mlDebounceTimer);
       this.mlDebounceTimer = null;
     }
+    this.activeReader?.abort();
+    this.activeReader = null;
     this.reqSeq += 1;
     if (this.abortCtrl) {
       this.abortCtrl.abort();
@@ -1001,7 +1003,12 @@ export class DmHaloLabModal {
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d || d.models.length === 0) return;
+    if (!d || d.models.length === 0) {
+      this.kpiStripEl.innerHTML = '';
+      this.rhoBadgeEl.className = 'dmh-cusp-badge';
+      this.rhoBadgeEl.textContent = '';
+      return;
+    }
     const best = d.models.find((m) => m.is_bic_winner) ?? d.models[0];
     const cuspTone =
       d.best_cusp_core_class === 'Core'
@@ -1068,7 +1075,12 @@ export class DmHaloLabModal {
 
   private renderScorecard(): void {
     const d = this.data;
-    if (!d || d.models.length === 0) return;
+    if (!d || d.models.length === 0) {
+      this.scoreReadoutEl.textContent = 'No fitted models';
+      this.scoreTbodyEl.innerHTML = '';
+      this.scoreFootEl.innerHTML = '<div class="dmh-score-meta">No halo model fits returned.</div>';
+      return;
+    }
     const isLight = document.documentElement.getAttribute('data-theme') === 'light';
     const sel = this.selectedModel();
     const best = d.models.find((m) => m.is_bic_winner) ?? d.models[0];
@@ -1095,7 +1107,7 @@ export class DmHaloLabModal {
           ? '<span class="dmh-win-pill">BIC BEST</span>'
           : '';
         return `
-          <tr class="dmh-score-row ${isSel ? 'selected' : ''} ${m.is_bic_winner ? 'winner' : ''}" data-dmh-row="${escapeHtml(String(m.id ?? ''))}" tabindex="0" aria-selected="${isSel ? 'true' : 'false'}">
+          <tr class="dmh-score-row ${isSel ? 'selected' : ''} ${m.is_bic_winner ? 'winner' : ''}" data-dmh-row="${escapeHtml(String(m.id ?? ''))}" tabindex="0"${isSel ? ' aria-current="true"' : ''}>
             <td>
               <span class="dmh-model-cell">
                 <span class="dmh-swatch" style="background:${col}"></span>
@@ -1212,7 +1224,11 @@ export class DmHaloLabModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.decomposed.length === 0 || d.models.length === 0) return;
+    if (!d || d.decomposed.length === 0 || d.models.length === 0) {
+      this.hoverRotIdx = null;
+      this.rotReadoutEl.textContent = 'No rotation curve data';
+      return;
+    }
     const sel = this.selectedModel() ?? d.models[0];
 
     const padL = 50;
@@ -1316,7 +1332,7 @@ export class DmHaloLabModal {
     // Baryonic components
     drawCurve(rData, d.decomposed.map((p) => Math.abs(p.v_gas_kms)), isLight ? '#0284c7' : '#38bdf8', 1.6, [5, 3]);
     drawCurve(rData, d.decomposed.map((p) => p.v_disk_scaled_kms), isLight ? '#b45309' : '#fbbf24', 1.7, [3, 2]);
-    if (d.decomposed.some((p) => p.v_bulge_scaled_kms > 1.0)) {
+    if (d.decomposed.some((p) => finiteOr(p.v_bulge_scaled_kms, 0) > 1.0)) {
       drawCurve(rData, d.decomposed.map((p) => p.v_bulge_scaled_kms), isLight ? '#be123c' : '#fb7185', 1.5, [2, 2]);
     }
 
@@ -1327,10 +1343,12 @@ export class DmHaloLabModal {
     // Observed data points + error bars
     const ptCol = isLight ? '#0f172a' : '#f8fafc';
     d.decomposed.forEach((p, idx) => {
+      if (!Number.isFinite(p.r_kpc) || !Number.isFinite(p.v_obs_kms)) return;
+      const vErr = finiteOr(p.v_err_kms, 0);
       const x = xOf(p.r_kpc);
       const y = yOf(p.v_obs_kms);
-      const yLo = yOf(Math.max(0, p.v_obs_kms - p.v_err_kms));
-      const yHi = yOf(Math.min(vMax, p.v_obs_kms + p.v_err_kms));
+      const yLo = yOf(Math.max(0, p.v_obs_kms - vErr));
+      const yHi = yOf(Math.min(vMax, p.v_obs_kms + vErr));
       const isHover = this.hoverRotIdx === idx;
 
       ctx.strokeStyle = isHover ? modelColor(sel.id, isLight) : isLight ? 'rgba(15,23,42,0.5)' : 'rgba(226,232,240,0.55)';
@@ -1366,7 +1384,8 @@ export class DmHaloLabModal {
     ctx.setLineDash([]);
 
     d.decomposed.forEach((p, idx) => {
-      const rv = sel.v_res_at_data_kms[idx] ?? 0;
+      if (!Number.isFinite(p.r_kpc)) return;
+      const rv = finiteOr(resArr[idx], 0);
       const x = xOf(p.r_kpc);
       const y = yResOf(rv);
       ctx.fillStyle = modelColor(sel.id, isLight);
@@ -1434,7 +1453,10 @@ export class DmHaloLabModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.models.length === 0) return;
+    if (!d || d.models.length === 0) {
+      this.rhoReadoutEl.textContent = 'No density profile data';
+      return;
+    }
 
     const padL = 56;
     const padR = 14;
@@ -1582,7 +1604,7 @@ export class DmHaloLabModal {
       ctx.font = `${sel?.id === m.id ? '600 ' : ''}9.5px ${UI_SANS}`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'middle';
-      ctx.fillText(`${m.short_label} (${m.alpha_in.toFixed(2)})`, padL + plotW - 72, ly);
+      ctx.fillText(`${String(m.short_label ?? '')} (${safeFixed(m.alpha_in, 2)})`, padL + plotW - 72, ly);
       ly += 13;
     }
 
@@ -1620,7 +1642,10 @@ export class DmHaloLabModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.models.length === 0) return;
+    if (!d || d.models.length === 0) {
+      this.rhoReadoutEl.textContent = 'No diagnostics data';
+      return;
+    }
     const best = this.selectedModel() ?? d.models[0];
 
     const padT = 22;
@@ -1659,44 +1684,51 @@ export class DmHaloLabModal {
       }
 
       // Di Cintio+14 band
-      ctx.fillStyle = isLight ? 'rgba(2, 132, 199, 0.14)' : 'rgba(56, 189, 248, 0.16)';
-      ctx.beginPath();
-      d.di_cintio14_curve.forEach((pt, i) => {
-        const px = xOf(pt.x);
-        const py = yOf(pt.y_hi);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      for (let i = d.di_cintio14_curve.length - 1; i >= 0; i--) {
-        const pt = d.di_cintio14_curve[i];
-        ctx.lineTo(xOf(pt.x), yOf(pt.y_lo));
-      }
-      ctx.closePath();
-      ctx.fill();
+      const dcPts = d.di_cintio14_curve.filter(
+        (pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y) && Number.isFinite(pt.y_lo) && Number.isFinite(pt.y_hi),
+      );
+      if (dcPts.length >= 2) {
+        ctx.fillStyle = isLight ? 'rgba(2, 132, 199, 0.14)' : 'rgba(56, 189, 248, 0.16)';
+        ctx.beginPath();
+        dcPts.forEach((pt, i) => {
+          const px = xOf(pt.x);
+          const py = yOf(pt.y_hi);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        for (let i = dcPts.length - 1; i >= 0; i--) {
+          const pt = dcPts[i];
+          ctx.lineTo(xOf(pt.x), yOf(pt.y_lo));
+        }
+        ctx.closePath();
+        ctx.fill();
 
-      ctx.strokeStyle = isLight ? '#0284c7' : '#38bdf8';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      d.di_cintio14_curve.forEach((pt, i) => {
-        const px = xOf(pt.x);
-        const py = yOf(pt.y);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      ctx.stroke();
+        ctx.strokeStyle = isLight ? '#0284c7' : '#38bdf8';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        dcPts.forEach((pt, i) => {
+          const px = xOf(pt.x);
+          const py = yOf(pt.y);
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+      }
 
       // Active galaxy point
       const denomM200 = best.m200c_msun > 0 && Number.isFinite(best.m200c_msun) ? best.m200c_msun : 1;
       const logRatio = Math.max(xMin, Math.min(xMax, Math.log10(Math.max(1e-6, finiteOr(d.m_star_msun, 0) / denomM200))));
       const px = xOf(logRatio);
-      const py = yOf(Math.max(yMin, Math.min(yMax, best.alpha_in)));
-      ctx.fillStyle = modelColor(best.id, isLight);
-      ctx.strokeStyle = isLight ? '#0f172a' : '#ffffff';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(px, py, 5.2, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
+      if (Number.isFinite(best.alpha_in)) {
+        const py = yOf(Math.max(yMin, Math.min(yMax, best.alpha_in)));
+        ctx.fillStyle = modelColor(best.id, isLight);
+        ctx.strokeStyle = isLight ? '#0f172a' : '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(px, py, 5.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
 
       ctx.strokeStyle = axisCol;
       ctx.lineWidth = 1;
@@ -1784,6 +1816,7 @@ export class DmHaloLabModal {
 
       // Plot all 4 fitted models (highlight best)
       for (const m of d.models) {
+        if (!Number.isFinite(m.log10_m200c) || !Number.isFinite(m.c200c)) continue;
         const lm = Math.max(xMin, Math.min(xMax, m.log10_m200c));
         const lc = Math.max(yMin, Math.min(yMax, Math.log10(Math.max(1.5, m.c200c))));
         ctx.fillStyle = modelColor(m.id, isLight);
@@ -1836,7 +1869,11 @@ export class DmHaloLabModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d) return;
+    if (!d || (d.models.length === 0 && d.rar.points.length === 0)) {
+      this.hoverRarIdx = null;
+      this.rarReadoutEl.textContent = 'No RAR data';
+      return;
+    }
     const rar = d.rar;
 
     const padL = 54;
@@ -1896,37 +1933,47 @@ export class DmHaloLabModal {
     ctx.restore();
 
     // SPARC +-0.13 dex empirical scatter band
-    ctx.fillStyle = isLight ? 'rgba(16, 185, 129, 0.14)' : 'rgba(52, 211, 153, 0.15)';
-    ctx.beginPath();
-    rar.mcgaugh16_curve.forEach((pt, i) => {
-      const px = xOf(pt.log10_g_bar);
-      const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_g_rar_hi)));
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    for (let i = rar.mcgaugh16_curve.length - 1; i >= 0; i--) {
-      const pt = rar.mcgaugh16_curve[i];
-      ctx.lineTo(xOf(pt.log10_g_bar), yOf(Math.max(yMin, Math.min(yMax, pt.log10_g_rar_lo))));
-    }
-    ctx.closePath();
-    ctx.fill();
+    const mcgPts = rar.mcgaugh16_curve.filter(
+      (pt) =>
+        Number.isFinite(pt.log10_g_bar) &&
+        Number.isFinite(pt.log10_g_rar) &&
+        Number.isFinite(pt.log10_g_rar_lo) &&
+        Number.isFinite(pt.log10_g_rar_hi),
+    );
+    if (mcgPts.length >= 2) {
+      ctx.fillStyle = isLight ? 'rgba(16, 185, 129, 0.14)' : 'rgba(52, 211, 153, 0.15)';
+      ctx.beginPath();
+      mcgPts.forEach((pt, i) => {
+        const px = xOf(pt.log10_g_bar);
+        const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_g_rar_hi)));
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      for (let i = mcgPts.length - 1; i >= 0; i--) {
+        const pt = mcgPts[i];
+        ctx.lineTo(xOf(pt.log10_g_bar), yOf(Math.max(yMin, Math.min(yMax, pt.log10_g_rar_lo))));
+      }
+      ctx.closePath();
+      ctx.fill();
 
-    // McGaugh+16 solid curve
-    ctx.strokeStyle = isLight ? '#047857' : '#34d399';
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    rar.mcgaugh16_curve.forEach((pt, i) => {
-      const px = xOf(pt.log10_g_bar);
-      const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_g_rar)));
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.stroke();
+      // McGaugh+16 solid curve
+      ctx.strokeStyle = isLight ? '#047857' : '#34d399';
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      mcgPts.forEach((pt, i) => {
+        const px = xOf(pt.log10_g_bar);
+        const py = yOf(Math.max(yMin, Math.min(yMax, pt.log10_g_rar)));
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
 
     // SPARC 175-galaxy binned medians (subtle open squares)
     ctx.strokeStyle = isLight ? 'rgba(4, 120, 87, 0.5)' : 'rgba(110, 231, 183, 0.55)';
     ctx.lineWidth = 1.1;
     for (const b of rar.sparc_binned) {
+      if (!Number.isFinite(b.log10_g_bar) || !Number.isFinite(b.log10_g_obs_med)) continue;
       const bx = xOf(b.log10_g_bar);
       const by = yOf(b.log10_g_obs_med);
       ctx.strokeRect(bx - 2.4, by - 2.4, 4.8, 4.8);
@@ -1952,9 +1999,10 @@ export class DmHaloLabModal {
     const rMin = finiteMin(rar.points.map((p) => p.r_kpc), 0.1);
     const rMax = Math.max(rMin + 0.01, finiteMax(rar.points.map((p) => p.r_kpc), 1.0));
     rar.points.forEach((p, idx) => {
+      if (!Number.isFinite(p.log10_g_bar) || !Number.isFinite(p.log10_g_obs)) return;
       const t = (finiteOr(p.r_kpc, rMin) - rMin) / Math.max(0.01, rMax - rMin);
-      const px = xOf(Math.max(xMin, Math.min(xMax, finiteOr(p.log10_g_bar, xMin))));
-      const py = yOf(Math.max(yMin, Math.min(yMax, finiteOr(p.log10_g_obs, yMin))));
+      const px = xOf(Math.max(xMin, Math.min(xMax, p.log10_g_bar)));
+      const py = yOf(Math.max(yMin, Math.min(yMax, p.log10_g_obs)));
       const isHover = this.hoverRarIdx === idx;
       ctx.fillStyle = lerpColorHex(t, isLight);
       ctx.strokeStyle = isLight ? '#0f172a' : '#0b0d14';
@@ -2001,7 +2049,8 @@ export class DmHaloLabModal {
     ctx.setLineDash([]);
 
     rar.points.forEach((p, idx) => {
-      const t = (p.r_kpc - rMin) / Math.max(0.01, rMax - rMin);
+      if (!Number.isFinite(p.log10_g_bar) || !Number.isFinite(p.residual_dex)) return;
+      const t = (finiteOr(p.r_kpc, rMin) - rMin) / Math.max(0.01, rMax - rMin);
       const px = xOf(Math.max(xMin, Math.min(xMax, p.log10_g_bar)));
       const py = yResOf(p.residual_dex);
       ctx.fillStyle = lerpColorHex(t, isLight);

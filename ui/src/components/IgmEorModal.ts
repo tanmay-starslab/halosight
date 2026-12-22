@@ -1399,7 +1399,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-p1d-canvas" data-cursor="crosshair" aria-label="Igm Eor igm p1d plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-p1d-canvas" data-cursor="crosshair" aria-label="Lyman-alpha forest 1D flux power spectrum plot"></canvas>
                 </div>
               </section>
 
@@ -1422,7 +1422,7 @@ export class IgmEorModal {
                     <span class="igm-panel-readout">${formatMathHtml('H I 1216 Å vs He II 304 Å')}</span>
                   </div>
                   <div class="igm-canvas-wrap">
-                    <canvas role="img" class="igm-canvas" data-slot="igm-skewer-canvas" data-cursor="crosshair" aria-label="Igm Eor igm skewer plot"></canvas>
+                    <canvas role="img" class="igm-canvas" data-slot="igm-skewer-canvas" data-cursor="crosshair" aria-label="Sample sightline Lyman-alpha and He II flux skewer plot"></canvas>
                   </div>
                 </section>
               </div>
@@ -1440,7 +1440,7 @@ export class IgmEorModal {
                   <span class="igm-panel-readout">Becker+13 (SDSS), Bosman+22 (XQR-30)</span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-tau-canvas" data-cursor="crosshair" aria-label="Igm Eor igm tau plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-tau-canvas" data-cursor="crosshair" aria-label="Effective Lyman-alpha optical depth evolution plot"></canvas>
                 </div>
               </section>
 
@@ -1454,7 +1454,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-tdelta-canvas" data-cursor="crosshair" aria-label="Igm Eor igm tdelta plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-tdelta-canvas" data-cursor="crosshair" aria-label="IGM temperature-density relation plot"></canvas>
                 </div>
               </section>
             </div>
@@ -1466,7 +1466,7 @@ export class IgmEorModal {
                   <span class="igm-panel-readout">${formatMathHtml('∫$_0^1 P(F)\\,dF = 1$')}</span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-pdf-canvas" data-cursor="crosshair" aria-label="Igm Eor igm pdf plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-pdf-canvas" data-cursor="crosshair" aria-label="Lyman-alpha transmitted flux PDF plot"></canvas>
                 </div>
               </section>
 
@@ -1476,7 +1476,7 @@ export class IgmEorModal {
                   <span class="igm-panel-readout" data-slot="igm-gap-readout">Neutral-island probe</span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-gap-canvas" data-cursor="crosshair" aria-label="Igm Eor igm gap plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-gap-canvas" data-cursor="crosshair" aria-label="Lyman-alpha dark-gap length distribution plot"></canvas>
                 </div>
               </section>
 
@@ -1502,7 +1502,7 @@ export class IgmEorModal {
                     <span class="igm-panel-readout">HERA, LOFAR, MWA Limits + SKA1-Low</span>
                   </div>
                   <div class="igm-canvas-wrap">
-                    <canvas role="img" class="igm-canvas" data-slot="igm-eor-sph-canvas" data-cursor="crosshair" aria-label="Igm Eor igm eor sph plot"></canvas>
+                    <canvas role="img" class="igm-canvas" data-slot="igm-eor-sph-canvas" data-cursor="crosshair" aria-label="Spherical 21 cm EoR power spectrum plot"></canvas>
                   </div>
                 </section>
 
@@ -1525,7 +1525,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-cyl-canvas" data-cursor="crosshair" aria-label="Igm Eor igm eor cyl plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-cyl-canvas" data-cursor="crosshair" aria-label="Cylindrical 21 cm EoR power spectrum and foreground wedge plot"></canvas>
                 </div>
               </section>
             </div>
@@ -1544,7 +1544,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-slice-canvas" data-cursor="crosshair" aria-label="Igm Eor igm eor midplane slice plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-slice-canvas" data-cursor="crosshair" aria-label="21 cm brightness temperature midplane slice plot"></canvas>
                 </div>
               </section>
 
@@ -1558,7 +1558,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-bubble-canvas" data-cursor="crosshair" aria-label="Igm Eor igm eor bubble plot"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-bubble-canvas" data-cursor="crosshair" aria-label="Ionized bubble size distribution plot"></canvas>
                 </div>
               </section>
             </div>
@@ -1766,10 +1766,16 @@ export class IgmEorModal {
   private abortInFlight(): void {
     this.lyaSeq += 1;
     this.eorSeq += 1;
-    this.lyaAbort?.abort();
-    this.lyaAbort = null;
-    this.eorAbort?.abort();
-    this.eorAbort = null;
+    if (this.lyaAbort) {
+      this.dirtyLya = true;
+      this.lyaAbort.abort();
+      this.lyaAbort = null;
+    }
+    if (this.eorAbort) {
+      this.dirtyEor = true;
+      this.eorAbort.abort();
+      this.eorAbort = null;
+    }
     this.benchmarksAbort?.abort();
     this.benchmarksAbort = null;
     this.exportAbort?.abort();
@@ -1844,6 +1850,7 @@ export class IgmEorModal {
       this.kMinSKm = nextKMin;
       this.kMaxSKm = nextKMax;
     }
+    this.dirtyLya = true;
     this.syncTabChrome();
     if (this.openState && !this.destroyed) {
       void this.fetchLya();
@@ -1870,7 +1877,7 @@ export class IgmEorModal {
   }
 
   setActiveTab(tab: IgmEorTabId): void {
-    if (!VALID_IGM_TABS.has(tab)) return;
+    if (this.destroyed || !VALID_IGM_TABS.has(tab)) return;
     this.activeTab = tab;
     this.syncTabChrome();
     this.updateKpiStrip();
@@ -2117,7 +2124,7 @@ export class IgmEorModal {
       }
       uisfx.play('select');
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError' || this.destroyed) return;
+      if ((err as Error)?.name === 'AbortError' || this.destroyed || this.exportAbort !== ctrl) return;
       this.opts.onNotify?.('Export failed', errMessage(err));
     } finally {
       if (this.exportAbort === ctrl) this.exportAbort = null;
@@ -3047,14 +3054,14 @@ export class IgmEorModal {
     const pad = { l: 38, r: 10, t: 12, b: 28 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
-    const maxFrac = Math.max(0.1, finiteMax(dg.bins.map((b) => b.fraction), 0.1)) * 1.15;
+    const maxFrac = Math.max(0.1, finiteMax(dg.bins.map((b) => finiteOr(b.fraction, 0)), 0.1)) * 1.15;
     const bw = pw / dg.bins.length;
 
     ctx.fillStyle = pal.isLight ? 'rgba(190,18,60,0.20)' : 'rgba(251,113,133,0.24)';
     ctx.strokeStyle = pal.accent1;
     ctx.lineWidth = 1.2;
     dg.bins.forEach((b, i) => {
-      const bh = (b.fraction / maxFrac) * ph;
+      const bh = (finiteOr(b.fraction, 0) / maxFrac) * ph;
       const x = pad.l + i * bw;
       const y = pad.t + ph - bh;
       ctx.fillRect(x + 1, y, Math.max(2, bw - 2), bh);
@@ -3064,13 +3071,13 @@ export class IgmEorModal {
     ctx.strokeStyle = pal.axis;
     ctx.strokeRect(pad.l, pad.t, pw, ph);
 
-    const maxL = dg.bins[dg.bins.length - 1].length_max_hmpc;
+    const maxL = dg.bins[dg.bins.length - 1]?.length_max_hmpc;
     ctx.fillStyle = pal.muted;
     ctx.font = `9.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.fillText('0', pad.l, pad.t + ph + 12);
     ctx.textAlign = 'right';
-    ctx.fillText(`${maxL.toFixed(0)}`, pad.l + pw, pad.t + ph + 12);
+    ctx.fillText(safeFixed(maxL, 0), pad.l + pw, pad.t + ph + 12);
     ctx.fillText(`${(maxFrac * 100).toFixed(0)}%`, pad.l - 4, pad.t + 8);
     drawMathText(ctx, 'Gap Length [h^{-1} Mpc]', pad.l + pw / 2, h - 4, {
       color: pal.muted,

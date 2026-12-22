@@ -603,6 +603,185 @@ describe('IgmEorModal hardening (offline)', () => {
       }
     });
   });
+
+  it('re-marks aborted lya/eor analyses dirty on close() so reopening refetches updated params', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let lyaStage = 0;
+      let eorStage = 0;
+      const lyaRedshifts: number[] = [];
+      const eorRedshifts: number[] = [];
+
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+        if (url.includes('/api/igm/lya-p1d')) {
+          lyaStage += 1;
+          const z = Number(body.redshift ?? 3.0);
+          lyaRedshifts.push(z);
+          if (lyaStage === 2) {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                const err = new Error('Aborted');
+                err.name = 'AbortError';
+                reject(err);
+              });
+            });
+          }
+          return Promise.resolve(new Response(JSON.stringify(makeSampleLyaPayload({ redshift: z })), { status: 200 }));
+        }
+        if (url.includes('/api/igm/eor-21cm')) {
+          eorStage += 1;
+          const z = Number(body.redshift ?? 8.0);
+          eorRedshifts.push(z);
+          if (eorStage === 2) {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener('abort', () => {
+                const err = new Error('Aborted');
+                err.name = 'AbortError';
+                reject(err);
+              });
+            });
+          }
+          return Promise.resolve(new Response(JSON.stringify(makeSampleEorPayload({ redshift: z })), { status: 200 }));
+        }
+        return Promise.resolve(new Response(JSON.stringify({ references: [] }), { status: 200 }));
+      }) as typeof fetch;
+
+      try {
+        const modal = new IgmEorModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        await flushMicrotasks(25);
+        assert.equal(lyaStage, 1);
+        assert.equal(eorStage, 1);
+
+        // Trigger replacement fetches for both Ly-alpha and EoR, then close before they complete.
+        const lyaZ = modal.el.querySelector<HTMLInputElement>('[data-igm-lya-z]')!;
+        const eorZ = modal.el.querySelector<HTMLInputElement>('[data-igm-eor-z]')!;
+        lyaZ.value = '4.6';
+        lyaZ.dispatchEvent(new Event('input', { bubbles: true }));
+        eorZ.value = '9.5';
+        eorZ.dispatchEvent(new Event('input', { bubbles: true }));
+        await flushMicrotasks(120);
+        assert.equal(lyaStage, 2);
+        assert.equal(eorStage, 2);
+
+        modal.close({ silent: true });
+        await flushMicrotasks(15);
+
+        // Reopening must refetch both canceled analyses with the updated parameter values.
+        modal.open();
+        await flushMicrotasks(25);
+        assert.equal(lyaStage, 3, 'reopening after aborted lya replacement must refetch');
+        assert.equal(eorStage, 3, 'reopening after aborted eor replacement must refetch');
+        assert.equal(lyaRedshifts[lyaRedshifts.length - 1], 4.6);
+        assert.equal(eorRedshifts[eorRedshifts.length - 1], 9.5);
+
+        // setActiveTab after destroy must be a no-op and ignore stale export rejections.
+        modal.destroy();
+        modal.setActiveTab('eor_power');
+        assert.equal(modal.isOpen(), false);
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('guards dark-gap plot against missing bin fields and ignores stale export errors', async () => {
+    await withDom(async ({ window, document }) => {
+      const origFetch = globalThis.fetch;
+      const origGetContext = window.HTMLCanvasElement.prototype.getContext;
+      const notifications: Array<[string, string | undefined]> = [];
+      let rejectFirstExport!: (reason?: unknown) => void;
+      let exportCall = 0;
+
+      const noopCtx = new Proxy(
+        {},
+        {
+          get(_target, prop) {
+            if (prop === 'measureText') return () => ({ width: 20 });
+            if (prop === 'createImageData') return (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4), width: w, height: h });
+            return () => {};
+          },
+          set() {
+            return true;
+          },
+        },
+      );
+      window.HTMLCanvasElement.prototype.getContext = (() => noopCtx) as unknown as typeof origGetContext;
+
+      globalThis.fetch = ((input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/igm/lya-p1d')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify(
+                makeSampleLyaPayload({
+                  dark_gaps: {
+                    flux_threshold: 0.05,
+                    total_gaps: 1,
+                    max_gap_hmpc: 5.0,
+                    mean_gap_hmpc: 2.5,
+                    dark_pixel_fraction: 0.1,
+                    bins: [{ length_center_hmpc: 2.5 }],
+                  },
+                }),
+              ),
+              { status: 200 },
+            ),
+          );
+        }
+        if (url.includes('/api/igm/eor-21cm')) {
+          return Promise.resolve(new Response(JSON.stringify(makeSampleEorPayload()), { status: 200 }));
+        }
+        if (url.includes('/api/igm/export')) {
+          exportCall += 1;
+          if (exportCall === 1) {
+            return new Promise<Response>((_resolve, reject) => {
+              rejectFirstExport = reject;
+            });
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify({ content: 'a,b\n1,2\n', filename: 'igm.csv' }), { status: 200 }),
+          );
+        }
+        return Promise.resolve(new Response(JSON.stringify({ references: [] }), { status: 200 }));
+      }) as typeof fetch;
+
+      const origCreateObjectUrl = URL.createObjectURL;
+      const origRevokeObjectUrl = URL.revokeObjectURL;
+      URL.createObjectURL = () => 'blob:offline-test';
+      URL.revokeObjectURL = () => {};
+
+      try {
+        const modal = new IgmEorModal({
+          onNotify: (msg, sub) => notifications.push([msg, sub]),
+        });
+        document.body.appendChild(modal.el);
+        modal.open('thermal_tau');
+        await flushMicrotasks(40);
+
+        // Stale export failure must not notify after a newer export starts.
+        const csvBtn = modal.el.querySelector<HTMLButtonElement>('[data-igm-export="csv"]')!;
+        csvBtn.click();
+        csvBtn.click();
+        await flushMicrotasks(20);
+        const countAfterSecond = notifications.length;
+        rejectFirstExport(new Error('stale export fail'));
+        await flushMicrotasks(20);
+        assert.equal(notifications.length, countAfterSecond);
+        assert.equal(notifications.some(([m]) => m === 'Export failed'), false);
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        window.HTMLCanvasElement.prototype.getContext = origGetContext;
+        URL.createObjectURL = origCreateObjectUrl;
+        URL.revokeObjectURL = origRevokeObjectUrl;
+      }
+    });
+  });
 });
 
 describe('DmHaloLabModal hardening (offline)', () => {
@@ -621,10 +800,13 @@ describe('DmHaloLabModal hardening (offline)', () => {
         assert.equal(modal.isOpen(), true);
         assert.equal(modal.el.getAttribute('aria-hidden'), 'false');
 
-        // Keyboard Enter selects NFW row.
+        // Keyboard Enter selects NFW row and uses valid aria-current (not aria-selected on table tr).
         const nfwRow = modal.el.querySelector<HTMLTableRowElement>('[data-dmh-row="nfw"]')!;
         assert.equal(nfwRow.getAttribute('tabindex'), '0');
+        assert.equal(nfwRow.hasAttribute('aria-selected'), false);
         nfwRow.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }) as unknown as Event);
+        const nfwRowAfter = modal.el.querySelector<HTMLTableRowElement>('[data-dmh-row="nfw"]')!;
+        assert.equal(nfwRowAfter.getAttribute('aria-current'), 'true');
         const nfwBtn = modal.el.querySelector<HTMLButtonElement>('[data-dmh-model="nfw"]')!;
         assert.equal(nfwBtn.getAttribute('aria-pressed'), 'true');
 
@@ -803,6 +985,122 @@ describe('DmHaloLabModal hardening (offline)', () => {
         globalThis.fetch = origFetch;
         URL.createObjectURL = origCreateObjectUrl;
         URL.revokeObjectURL = origRevokeObjectUrl;
+      }
+    });
+  });
+
+  it('clears stale KPIs/scorecard on empty models, aborts FileReader on close(), and guards canvas draws', async () => {
+    await withDom(async ({ window, document }) => {
+      const origFetch = globalThis.fetch;
+      const origGetContext = window.HTMLCanvasElement.prototype.getContext;
+      const origFileReader = window.FileReader;
+      const notifications: Array<[string, string | undefined]> = [];
+
+      const noopCtx = new Proxy(
+        {},
+        {
+          get(_target, prop) {
+            if (prop === 'measureText') return () => ({ width: 20 });
+            return () => {};
+          },
+          set() {
+            return true;
+          },
+        },
+      );
+      window.HTMLCanvasElement.prototype.getContext = (() => noopCtx) as unknown as typeof origGetContext;
+
+      class StubFileReader {
+        result: string | null = '1.0 30 3 10 12 0\n';
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        aborted = false;
+        readAsText(): void {
+          latestReader = this;
+        }
+        abort(): void {
+          this.aborted = true;
+        }
+      }
+      let latestReader: StubFileReader | null = null;
+      (window as unknown as { FileReader: unknown }).FileReader = StubFileReader;
+      (globalThis as unknown as { FileReader: unknown }).FileReader = StubFileReader;
+
+      let stage = 0;
+      let fetchCount = 0;
+      globalThis.fetch = (async () => {
+        fetchCount += 1;
+        stage += 1;
+        if (stage === 1) {
+          const base = makeSampleDmHaloPayload();
+          const models = (base.models as Array<Record<string, unknown>>).map((m) => ({
+            ...m,
+            alpha_in: undefined,
+            v_res_at_data_kms: undefined,
+          }));
+          return new Response(
+            JSON.stringify({
+              ...base,
+              models,
+              di_cintio14_curve: [{ x: Number.NaN }],
+              rar: {
+                ...(base.rar as Record<string, unknown>),
+                mcgaugh16_curve: [{ log10_g_bar: Number.NaN }],
+                points: [{ r_kpc: 1.0, log10_g_bar: Number.NaN, log10_g_obs: -10.5, residual_dex: Number.NaN }],
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(
+          JSON.stringify(makeSampleDmHaloPayload({ decomposed: [], models: [] })),
+          { status: 200 },
+        );
+      }) as typeof fetch;
+
+      try {
+        const modal = new DmHaloLabModal({
+          onNotify: (msg, sub) => notifications.push([msg, sub]),
+        });
+        document.body.appendChild(modal.el);
+        modal.open();
+        await flushMicrotasks(25);
+
+        // Should render initial KPIs and scorecard without throwing despite missing alpha_in / NaN curve points.
+        assert.ok((modal.el.querySelector('[data-slot="dmh-kpi-strip"]')?.children.length ?? 0) > 0);
+        assert.ok((modal.el.querySelector('[data-slot="dmh-score-tbody"]')?.children.length ?? 0) > 0);
+
+        // Subsequent empty models response must clear stale KPIs and scorecard rows.
+        const sel = modal.el.querySelector<HTMLSelectElement>('[data-slot="dmh-source"]')!;
+        sel.value = 'tng50_mw_nfw';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        await flushMicrotasks(25);
+        assert.equal(modal.el.querySelector('[data-slot="dmh-kpi-strip"]')?.innerHTML, '');
+        assert.equal(modal.el.querySelector('[data-slot="dmh-score-tbody"]')?.innerHTML, '');
+
+        // Start a SPARC file upload, close() before onload fires, then trigger late onload.
+        const fileInput = modal.el.querySelector<HTMLInputElement>('[data-slot="dmh-file-input"]')!;
+        Object.defineProperty(fileInput, 'files', {
+          configurable: true,
+          value: [{ name: 'sparc.dat', size: 128 }],
+        });
+        fileInput.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
+        const activeReader = latestReader as StubFileReader | null;
+        assert.ok(activeReader);
+        const countBeforeClose = fetchCount;
+        modal.close({ silent: true });
+        assert.equal(activeReader.aborted, true);
+        activeReader.onload?.();
+        await flushMicrotasks(15);
+        assert.equal(fetchCount, countBeforeClose, 'late FileReader.onload after close() must not fetch');
+        assert.equal(notifications.some(([m]) => m === 'Loaded SPARC rotation curve'), false);
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        window.HTMLCanvasElement.prototype.getContext = origGetContext;
+        (window as unknown as { FileReader: unknown }).FileReader = origFileReader;
+        (globalThis as unknown as { FileReader: unknown }).FileReader = origFileReader;
       }
     });
   });
