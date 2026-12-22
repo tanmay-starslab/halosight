@@ -165,6 +165,12 @@ def test_workflow_wiring():
     assert jobs["prepare-release"]["outputs"]["notes"] == "${{ steps.notes.outputs.notes }}"
     tauri = step("publish-tauri", "Build & publish Tauri")["with"]
     assert tauri["releaseBody"] == "${{ needs.prepare-release.outputs.notes }}"
+    assert tauri["releaseName"] == "HaloSight __VERSION__"
+    # Publishing leans on the build condition for the CI gate: a failed CI must leave the builds skipped.
+    assert jobs["publish-tauri"]["if"] == (
+        "${{ !cancelled() && needs.prepare-release.result == 'success' && needs.ci.result == 'success'"
+        " && (needs.clean-draft.result == 'success' || needs.clean-draft.result == 'skipped') }}"
+    )
     # clean-draft is skipped on a normal release; without an explicit condition the skip spreads to publishing.
     cond = jobs["publish-release"]["if"]
     assert cond == (
