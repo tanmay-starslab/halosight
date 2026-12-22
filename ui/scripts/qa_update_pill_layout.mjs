@@ -88,6 +88,18 @@ for (const theme of ['dark', 'light']) {
     if (/[*#`]/.test(facts.text) || facts.li !== 6 || facts.rich !== 4) fail(`${tag}: notes not rendered ${JSON.stringify(facts)}`);
     if (facts.wide) fail(`${tag}: popover scrolls sideways`);
     if (facts.actions.at(-1) !== 'Skip this version' || facts.focus === 'Skip this version') fail(`${tag}: actions or focus ${JSON.stringify(facts)}`);
+    // The palette returns focus to the search button, under the resting pointer; its tooltip must not lie over the popover.
+    const stray = await page.evaluate(() => {
+      const tip = document.querySelector('[data-cgs-tooltip].visible');
+      const box = document.querySelector('.cgs-update-pop');
+      if (!tip || !box) return null;
+      const a = tip.getBoundingClientRect();
+      const b = box.getBoundingClientRect();
+      const anchor = tip.id ? document.querySelector(`[aria-describedby~="${tip.id}"]`) : null;
+      const over = a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+      return over && !box.contains(anchor) ? tip.textContent : null;
+    });
+    if (stray) fail(`${tag}: a tooltip from outside covers the popover: ${stray}`);
     await page.screenshot({ path: `${outDir}/${tag}-popover.png` });
     await page.keyboard.press('Escape');
     await page.waitForTimeout(150);

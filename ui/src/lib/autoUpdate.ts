@@ -508,6 +508,8 @@ export function createUpdateController(
     pop.className = 'cgs-update-pop';
     pop.setAttribute('role', 'dialog');
     pop.setAttribute('aria-label', 'Software update');
+    // unifiedTooltip shows no tooltip from another control over this popover.
+    pop.setAttribute('data-tip-clear', '');
     host.append(pop);
     // Same rule as the app's other transient surfaces: window-level, registered after the app's own Escape handler.
     window.addEventListener('keydown', onKey);

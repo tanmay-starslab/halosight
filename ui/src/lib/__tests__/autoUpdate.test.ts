@@ -312,6 +312,7 @@ describe('update pill, mounted', () => {
 
       pill.click();
       const pop = document.querySelector('.cgs-update-pop')!;
+      assert.ok(pop.hasAttribute('data-tip-clear'), 'tooltips of other controls stay off the popover');
       assert.match(pop.querySelector('.cgs-update-title')!.textContent!, /9\.9\.9/);
       assert.equal(pop.querySelectorAll('.cgs-update-notes li').length, 7);
       const a = pop.querySelector<HTMLAnchorElement>('a.primary-btn')!;
