@@ -79,15 +79,15 @@ describe('Wave 98C Audit 62A UI/UX Overlap, Contrast, State & Tooltip Regression
     );
 
     // A64-09 supersedes the clamp(296px, ...) rule (which collided with #v3d-left-rail at y=52..366px):
-    // .cgs-cam-preset-pill stays at top: 374px and hides cleanly via JS when viewport height < 564px.
+    // .cgs-cam-preset-pill stays at top: 240px and hides cleanly via JS when viewport height < 530px.
     assert.ok(
       !viewport3dSrc.includes('clamp(296px, calc(100% - 172px), 374px)') &&
         !studioCss.includes('clamp(296px, calc(100% - 172px), 374px)'),
       'Viewport3D.ts and studio.css must not clamp .cgs-cam-preset-pill into #v3d-left-rail (296px < 366px)',
     );
     assert.ok(
-      viewport3dSrc.includes('height < 564'),
-      'Viewport3D.ts must hide .cgs-cam-preset-pill when height < 564px to clear .v3d-scale',
+      viewport3dSrc.includes('height < 530'),
+      'Viewport3D.ts must hide .cgs-cam-preset-pill when height < 530px to clear .v3d-scale',
     );
   });
 

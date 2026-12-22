@@ -8,7 +8,6 @@ import {
   IONIZATION_TABLE_OPTIONS,
   NO_WEBGPU_REASON,
   POWER_SAVE_REASON,
-  RENDERER_OPTIONS,
   REQUIRES_TOOLTIPS_REASON,
   TOOLTIP_DEPENDENT_SETTINGS,
   activeLayoutPresetId,
@@ -95,7 +94,6 @@ describe('controlRules: Settings rule table', () => {
   it('every offered FPS cap maps to a distinct governor tier and no CPU option is offered', () => {
     const tiers = FPS_CAP_OPTIONS.map((o) => clampFpsCapToTier(60, o.value));
     assert.equal(new Set(tiers).size, FPS_CAP_OPTIONS.length);
-    assert.ok(!RENDERER_OPTIONS.some((o) => (o.value as string) === 'cpu'));
     const modal = readUi('components/SettingsModal.ts');
     assert.ok(!modal.includes('>Uncapped<') && !modal.includes('>120 FPS<') && !modal.includes('data-value="cpu"'));
   });
