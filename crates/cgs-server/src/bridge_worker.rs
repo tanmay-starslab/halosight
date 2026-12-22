@@ -36,6 +36,11 @@ use std::time::{Duration, Instant};
 const BRIDGE_WORKER_HEADER_MAX_BYTES: usize = 4 * 1024 * 1024;
 const BRIDGE_WORKER_TRAILER_MAX_BYTES: usize = 64 * 1024;
 const BRIDGE_WORKER_STDERR_CAP_BYTES: usize = 64 * 1024;
+const BRIDGE_WORKER_MAX_CHUNK_READ_BYTES: usize = 1024 * 1024;
+const BRIDGE_WORKER_ERROR_MSG_MAX_BYTES: usize = 4 * 1024;
+const BRIDGE_WORKER_MAX_CMD_ARGS: usize = 256;
+const BRIDGE_WORKER_MAX_ARG_BYTES: usize = 1024 * 1024;
+const BRIDGE_WORKER_MAX_IDLE_RSS_MB_CAP: f64 = 1_048_576.0;
 pub(crate) const BRIDGE_WORKER_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const BRIDGE_WORKER_STAR_HSML_TIMEOUT: Duration = Duration::from_secs(180);
 /// 2 GiB ceiling (5.62M-star / 3.58M-gas TNG50 cutout is ~536 MB of CGS1).
@@ -103,6 +108,36 @@ fn kill_child(child: &Arc<Mutex<Child>>) {
     }
 }
 
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn sanitize_worker_error(raw: Option<&str>) -> String {
+    let trimmed = raw.map(str::trim).unwrap_or("");
+    if trimmed.is_empty() {
+        return "Bridge worker reported an error".to_string();
+    }
+    truncate_utf8(trimmed, BRIDGE_WORKER_ERROR_MSG_MAX_BYTES).to_string()
+}
+
+fn validate_max_idle_rss_mb(max_idle_rss_mb: Option<f64>) -> Result<(), String> {
+    if let Some(mb) = max_idle_rss_mb {
+        if !mb.is_finite() || mb <= 0.0 || mb > BRIDGE_WORKER_MAX_IDLE_RSS_MB_CAP {
+            return Err(format!(
+                "Invalid max_idle_rss_mb ({mb}): must be finite and in (0, {BRIDGE_WORKER_MAX_IDLE_RSS_MB_CAP}]"
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<String, String> {
     let mut buf = Vec::new();
     loop {
@@ -114,21 +149,25 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Str
         }
         if let Some(pos) = available.iter().position(|&b| b == b'\n') {
             let take = pos + 1;
-            if buf.len().saturating_add(take) > max_bytes {
+            if buf.len().checked_add(take).is_none_or(|n| n > max_bytes) {
                 return Err(format!(
                     "Bridge worker frame line exceeded {max_bytes} byte limit"
                 ));
             }
+            buf.try_reserve(take)
+                .map_err(|e| format!("Failed allocating bridge worker frame line: {e}"))?;
             buf.extend_from_slice(&available[..take]);
             reader.consume(take);
             break;
         }
         let len = available.len();
-        if buf.len().saturating_add(len) > max_bytes {
+        if buf.len().checked_add(len).is_none_or(|n| n > max_bytes) {
             return Err(format!(
                 "Bridge worker frame line exceeded {max_bytes} byte limit"
             ));
         }
+        buf.try_reserve(len)
+            .map_err(|e| format!("Failed allocating bridge worker frame line: {e}"))?;
         buf.extend_from_slice(available);
         reader.consume(len);
     }
@@ -137,6 +176,10 @@ fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> Result<Str
 
 impl BridgeWorker {
     pub fn spawn(bridge_script: &Path, max_idle_rss_mb: Option<f64>) -> Result<Self, String> {
+        if bridge_script.as_os_str().is_empty() {
+            return Err("Bridge worker script path must not be empty".to_string());
+        }
+        validate_max_idle_rss_mb(max_idle_rss_mb)?;
         let python = resolve_python_executable();
         let mut cmd = Command::new(&python);
         crate::security::prepare_isolated_std_subprocess(&mut cmd);
@@ -151,18 +194,14 @@ impl BridgeWorker {
             .spawn()
             .map_err(|e| format!("Failed to spawn {python} bridge worker: {e}"))?;
         let pid = child.id();
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| "Bridge worker stdin unavailable".to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "Bridge worker stdout unavailable".to_string())?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| "Bridge worker stderr unavailable".to_string())?;
+        let (Some(stdin), Some(stdout), Some(stderr)) =
+            (child.stdin.take(), child.stdout.take(), child.stderr.take())
+        else {
+            crate::security::kill_process_group(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Bridge worker stdio pipes unavailable".to_string());
+        };
 
         let stderr_buf = Arc::new(Mutex::new(Vec::new()));
         let stderr_buf_bg = Arc::clone(&stderr_buf);
@@ -218,6 +257,7 @@ impl BridgeWorker {
     }
 
     fn kill_and_collect_stderr(&mut self) -> String {
+        crate::security::kill_process_group(self.pid);
         kill_child(&self.child);
         if let Ok(mut guard) = self.child.lock() {
             let _ = guard.wait();
@@ -244,6 +284,12 @@ impl BridgeWorker {
         timeout: Duration,
         max_payload_bytes: usize,
     ) -> Result<BridgeWorkerReply, BridgeWorkerError> {
+        if !req.is_object() {
+            return Err(BridgeWorkerError::Application {
+                message: "Bridge worker request must be a JSON object".to_string(),
+                recycle: false,
+            });
+        }
         if let Err(e) = writeln!(self.stdin, "{req}") {
             return Err(self.transport_error(format!("Failed writing to bridge worker: {e}")));
         }
@@ -256,17 +302,26 @@ impl BridgeWorker {
         let done_wd = Arc::clone(&done);
         let timed_out_wd = Arc::clone(&timed_out);
         let child_wd = Arc::clone(&self.child);
-        let watchdog_handle = std::thread::spawn(move || {
-            let (lock, cvar) = &*done_wd;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, wait_res) = cvar
-                .wait_timeout_while(guard, timeout, |finished| !*finished)
-                .unwrap_or_else(|e| e.into_inner());
-            if !*guard && wait_res.timed_out() {
-                timed_out_wd.store(true, Ordering::Release);
-                kill_child(&child_wd);
+        let watchdog_handle = match std::thread::Builder::new()
+            .name("cgs-bridge-watchdog".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*done_wd;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, wait_res) = cvar
+                    .wait_timeout_while(guard, timeout, |finished| !*finished)
+                    .unwrap_or_else(|e| e.into_inner());
+                if !*guard && wait_res.timed_out() {
+                    timed_out_wd.store(true, Ordering::Release);
+                    kill_child(&child_wd);
+                }
+            }) {
+            Ok(h) => h,
+            Err(e) => {
+                return Err(
+                    self.transport_error(format!("Failed spawning bridge worker watchdog: {e}"))
+                );
             }
-        });
+        };
         let _wd = WatchdogGuard {
             done,
             handle: Some(watchdog_handle),
@@ -310,11 +365,7 @@ impl BridgeWorker {
 
         let ok = header.get("ok").and_then(|v| v.as_bool());
         if ok == Some(false) {
-            let message = header
-                .get("error")
-                .and_then(|v| v.as_str())
-                .unwrap_or("Bridge worker reported an error")
-                .to_string();
+            let message = sanitize_worker_error(header.get("error").and_then(|v| v.as_str()));
             let recycle = header
                 .get("recycle")
                 .and_then(|v| v.as_bool())
@@ -350,24 +401,40 @@ impl BridgeWorker {
             if chunk_len == 0 {
                 break;
             }
-            let new_len = payload.len().saturating_add(chunk_len);
+            let Some(new_len) = payload.len().checked_add(chunk_len) else {
+                return Err(self.transport_error(format!(
+                    "Bridge worker payload exceeded {max_payload_bytes} byte limit"
+                )));
+            };
             if new_len > max_payload_bytes {
                 return Err(self.transport_error(format!(
                     "Bridge worker payload exceeded {max_payload_bytes} byte limit"
                 )));
             }
-            let start = payload.len();
-            payload.resize(new_len, 0);
-            if let Err(e) = self.stdout.read_exact(&mut payload[start..]) {
-                if timed_out.load(Ordering::Acquire) {
-                    return Err(BridgeWorkerError::Timeout(format!(
-                        "Bridge worker timed out after {}s",
-                        timeout.as_secs()
+            // Read large declared chunks incrementally so a corrupt/truncated header
+            // claiming hundreds of MiB cannot trigger a giant upfront allocation.
+            let mut remaining = chunk_len;
+            while remaining > 0 {
+                let step = remaining.min(BRIDGE_WORKER_MAX_CHUNK_READ_BYTES);
+                if let Err(e) = payload.try_reserve(step) {
+                    return Err(self.transport_error(format!(
+                        "Failed reserving {step} bytes for bridge worker payload: {e}"
                     )));
                 }
-                return Err(self.transport_error(format!(
-                    "Bridge worker stream interrupted mid-payload: {e}"
-                )));
+                let start = payload.len();
+                payload.resize(start + step, 0);
+                if let Err(e) = self.stdout.read_exact(&mut payload[start..]) {
+                    if timed_out.load(Ordering::Acquire) {
+                        return Err(BridgeWorkerError::Timeout(format!(
+                            "Bridge worker timed out after {}s",
+                            timeout.as_secs()
+                        )));
+                    }
+                    return Err(self.transport_error(format!(
+                        "Bridge worker stream interrupted mid-payload: {e}"
+                    )));
+                }
+                remaining -= step;
             }
         }
 
@@ -411,7 +478,10 @@ impl BridgeWorker {
             return Err(self.transport_error("Bridge worker trailer did not confirm ok=true"));
         }
 
-        let rss_mb = trailer.get("rss_mb").and_then(|v| v.as_f64());
+        let rss_mb = trailer
+            .get("rss_mb")
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0);
         let recycle = trailer
             .get("recycle")
             .and_then(|v| v.as_bool())
@@ -436,15 +506,45 @@ impl BridgeWorker {
 
 impl Drop for BridgeWorker {
     fn drop(&mut self) {
-        crate::security::kill_process_group(self.pid);
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+            if matches!(child.try_wait(), Ok(None)) {
+                crate::security::kill_process_group(self.pid);
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         if let Some(handle) = self.stderr_drain.take() {
             let _ = handle.join();
         }
     }
+}
+
+fn require_non_empty_arg<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
+    let val = args
+        .get(idx)
+        .ok_or_else(|| format!("Missing value for {flag}"))?;
+    if val.trim().is_empty() {
+        return Err(format!("Empty value for {flag}"));
+    }
+    Ok(val.as_str())
+}
+
+fn validate_finite_csv_tuple(raw: &str, expected: usize, flag: &str) -> Result<(), String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != expected || parts.iter().any(|p| p.is_empty()) {
+        return Err(format!(
+            "Invalid {flag} '{raw}': expected {expected} comma-separated finite floats"
+        ));
+    }
+    for p in parts {
+        let v = p
+            .parse::<f64>()
+            .map_err(|e| format!("Invalid {flag} component '{p}': {e}"))?;
+        if !v.is_finite() {
+            return Err(format!("Invalid {flag} '{raw}': values must be finite"));
+        }
+    }
+    Ok(())
 }
 
 /// Translates a `hdf5_mmap_bridge.py` CLI `Command` (built by `subvolume_bridge_command` or the
@@ -456,6 +556,22 @@ pub fn load_request_from_command(cmd: &Command) -> Result<serde_json::Value, Str
         .collect();
     if args.is_empty() {
         return Err("Bridge command has no arguments".to_string());
+    }
+    if args.len() > BRIDGE_WORKER_MAX_CMD_ARGS {
+        return Err(format!(
+            "Bridge command has too many arguments ({} > {BRIDGE_WORKER_MAX_CMD_ARGS})",
+            args.len()
+        ));
+    }
+    for arg in &args {
+        if arg.len() > BRIDGE_WORKER_MAX_ARG_BYTES {
+            return Err(format!(
+                "Bridge command argument exceeded {BRIDGE_WORKER_MAX_ARG_BYTES} byte limit"
+            ));
+        }
+        if arg.contains('\0') {
+            return Err("Bridge command argument must not contain NUL bytes".to_string());
+        }
     }
     let mut snapshot: Option<String> = None;
     let mut max_cells: Option<u64> = None;
@@ -476,6 +592,12 @@ pub fn load_request_from_command(cmd: &Command) -> Result<serde_json::Value, Str
     while i < args.len() {
         let arg = &args[i];
         if after_double_dash {
+            if arg.trim().is_empty() {
+                return Err("Bridge command snapshot path must not be empty".to_string());
+            }
+            if snapshot.is_some() {
+                return Err("Bridge command provided multiple snapshot paths".to_string());
+            }
             snapshot = Some(arg.clone());
             i += 1;
             continue;
@@ -490,92 +612,84 @@ pub fn load_request_from_command(cmd: &Command) -> Result<serde_json::Value, Str
                 i += 1;
             }
             "--max-cells" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Missing value for --max-cells".to_string())?;
-                max_cells = Some(
-                    val.parse::<u64>()
-                        .map_err(|e| format!("Invalid --max-cells '{val}': {e}"))?,
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--max-cells")?;
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("Invalid --max-cells '{val}': {e}"))?;
+                if parsed == 0 {
+                    return Err("Invalid --max-cells '0': must be a positive integer".to_string());
+                }
+                max_cells = Some(parsed);
                 i += 2;
             }
             "--bbox" => {
-                bbox = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "Missing value for --bbox".to_string())?
-                        .clone(),
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--bbox")?;
+                validate_finite_csv_tuple(val, 6, "--bbox")?;
+                bbox = Some(val.to_string());
                 i += 2;
             }
             "--center" => {
-                center = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "Missing value for --center".to_string())?
-                        .clone(),
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--center")?;
+                validate_finite_csv_tuple(val, 3, "--center")?;
+                center = Some(val.to_string());
                 i += 2;
             }
             "--radius" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Missing value for --radius".to_string())?;
-                radius = Some(
-                    val.parse::<f64>()
-                        .map_err(|e| format!("Invalid --radius '{val}': {e}"))?,
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--radius")?;
+                let parsed = val
+                    .parse::<f64>()
+                    .map_err(|e| format!("Invalid --radius '{val}': {e}"))?;
+                if !parsed.is_finite() || parsed <= 0.0 {
+                    return Err(format!(
+                        "Invalid --radius '{val}': must be a finite positive number"
+                    ));
+                }
+                radius = Some(parsed);
                 i += 2;
             }
             "--shards" => {
-                shards = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "Missing value for --shards".to_string())?
-                        .clone(),
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--shards")?;
+                shards = Some(val.to_string());
                 i += 2;
             }
             "--brick-ranges" => {
-                brick_ranges = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "Missing value for --brick-ranges".to_string())?
-                        .clone(),
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--brick-ranges")?;
+                brick_ranges = Some(val.to_string());
                 i += 2;
             }
             "--brick-ranges-file" => {
-                brick_ranges_file = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "Missing value for --brick-ranges-file".to_string())?
-                        .clone(),
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--brick-ranges-file")?;
+                brick_ranges_file = Some(val.to_string());
                 i += 2;
             }
             "--chunk-rows" => {
-                let val = args
-                    .get(i + 1)
-                    .ok_or_else(|| "Missing value for --chunk-rows".to_string())?;
-                chunk_rows = Some(
-                    val.parse::<u64>()
-                        .map_err(|e| format!("Invalid --chunk-rows '{val}': {e}"))?,
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--chunk-rows")?;
+                let parsed = val
+                    .parse::<u64>()
+                    .map_err(|e| format!("Invalid --chunk-rows '{val}': {e}"))?;
+                if parsed == 0 {
+                    return Err("Invalid --chunk-rows '0': must be a positive integer".to_string());
+                }
+                chunk_rows = Some(parsed);
                 i += 2;
             }
             "--defer-star-hsml" => {
-                defer_star_hsml = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "Missing value for --defer-star-hsml".to_string())?
-                        .clone(),
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--defer-star-hsml")?;
+                defer_star_hsml = Some(val.to_string());
                 i += 2;
             }
             "--athena-units" => {
-                athena_units = Some(
-                    args.get(i + 1)
-                        .ok_or_else(|| "Missing value for --athena-units".to_string())?
-                        .clone(),
-                );
+                let val = require_non_empty_arg(&args, i + 1, "--athena-units")?;
+                athena_units = Some(val.to_string());
                 i += 2;
             }
             other if !other.starts_with('-') => {
+                if other.trim().is_empty() {
+                    return Err("Bridge command snapshot path must not be empty".to_string());
+                }
+                if snapshot.is_some() {
+                    return Err("Bridge command provided multiple snapshot paths".to_string());
+                }
                 snapshot = Some(other.to_string());
                 i += 1;
             }
@@ -617,7 +731,9 @@ fn bridge_worker_limiter() -> &'static (Mutex<usize>, Condvar) {
 
 fn acquire_bridge_worker_permit(timeout: Duration) -> Result<BridgeWorkerPermit, String> {
     let (lock, cvar) = bridge_worker_limiter();
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| "Bridge worker timeout duration overflow".to_string())?;
     let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
     while *active >= MAX_CONCURRENT_BRIDGE_WORKERS {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -667,7 +783,13 @@ pub fn run_via_slot(
     max_payload_bytes: usize,
     max_idle_rss_mb: Option<f64>,
 ) -> Result<BridgeWorkerReply, String> {
-    let deadline = Instant::now() + timeout;
+    if bridge_script.as_os_str().is_empty() {
+        return Err("Bridge worker script path must not be empty".to_string());
+    }
+    validate_max_idle_rss_mb(max_idle_rss_mb)?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| "Bridge worker timeout duration overflow".to_string())?;
     let _permit = acquire_bridge_worker_permit(timeout)?;
 
     let mut worker_opt = slot.lock().ok().and_then(|mut guard| guard.take());
@@ -744,9 +866,24 @@ pub(crate) fn compute_deferred_star_hsml_via_worker(
     star_coords_npy: &Path,
     num_stars: usize,
 ) -> Result<Vec<f32>, String> {
+    if star_coords_npy.as_os_str().is_empty() {
+        return Err("Deferred star hsml coordinate path must not be empty".to_string());
+    }
+    let path_str = star_coords_npy.to_string_lossy();
+    if path_str.contains('\0') {
+        return Err("Deferred star hsml coordinate path must not contain NUL bytes".to_string());
+    }
+    if num_stars
+        .checked_mul(4)
+        .is_none_or(|n| n > BRIDGE_WORKER_MAX_PAYLOAD_BYTES)
+    {
+        return Err(format!(
+            "Deferred star hsml size for {num_stars} stars exceeds {BRIDGE_WORKER_MAX_PAYLOAD_BYTES} byte limit"
+        ));
+    }
     let req = serde_json::json!({
         "op": "star_hsml",
-        "path": star_coords_npy.to_string_lossy(),
+        "path": path_str,
     });
     let reply = run_via_slot(
         bridge_worker_slot(),
@@ -1269,6 +1406,176 @@ for raw in sys.stdin:
             mid_err.contains("MIDSTREAM_STDERR_DETAIL"),
             "mid-stream transport error must include stderr snippet: {mid_err}"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_request_from_command_rejects_invalid_and_non_finite_args() {
+        let mut empty_cmd = Command::new("python3");
+        assert!(load_request_from_command(&empty_cmd).is_err());
+        empty_cmd.arg("scripts/hdf5_mmap_bridge.py");
+        assert!(load_request_from_command(&empty_cmd).is_err());
+
+        let invalid_cases: &[&[&str]] = &[
+            &["--", ""],
+            &["--", "   "],
+            &["snap_a.hdf5", "snap_b.hdf5"],
+            &["--radius", "NaN", "snap.hdf5"],
+            &["--radius", "inf", "snap.hdf5"],
+            &["--radius", "-5.0", "snap.hdf5"],
+            &["--radius", "0", "snap.hdf5"],
+            &["--max-cells", "0", "snap.hdf5"],
+            &["--chunk-rows", "0", "snap.hdf5"],
+            &["--bbox", "0,0,0,1,1", "snap.hdf5"],
+            &["--bbox", "0,0,0,1,NaN,1", "snap.hdf5"],
+            &["--bbox", "0,,0,1,1,1", "snap.hdf5"],
+            &["--center", "0,inf,0", "snap.hdf5"],
+            &["--center", "0,0", "snap.hdf5"],
+            &["--defer-star-hsml", "  ", "snap.hdf5"],
+            &["--shards", "", "snap.hdf5"],
+            &["--unknown-flag", "snap.hdf5"],
+        ];
+        for args in invalid_cases {
+            let mut cmd = Command::new("python3");
+            cmd.arg("scripts/hdf5_mmap_bridge.py").args(*args);
+            assert!(
+                load_request_from_command(&cmd).is_err(),
+                "expected error for args {args:?}"
+            );
+        }
+
+        let mut too_many = Command::new("python3");
+        too_many.arg("scripts/hdf5_mmap_bridge.py");
+        for _ in 0..=BRIDGE_WORKER_MAX_CMD_ARGS {
+            too_many.arg("--emit-stats");
+        }
+        too_many.arg("snap.hdf5");
+        assert!(load_request_from_command(&too_many).is_err());
+    }
+
+    #[test]
+    fn spawn_run_via_slot_and_permit_reject_invalid_bounds_and_overflow() {
+        let slot: Mutex<Option<BridgeWorker>> = Mutex::new(None);
+        let req = serde_json::json!({"op": "ping"});
+        assert!(BridgeWorker::spawn(Path::new(""), None).is_err());
+        assert!(run_via_slot(&slot, Path::new(""), &req, Duration::from_secs(1), 1024, None).is_err());
+        for bad_rss in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -10.0, 1.0e9] {
+            assert!(
+                BridgeWorker::spawn(Path::new("nonexistent.py"), Some(bad_rss)).is_err(),
+                "expected error for max_idle_rss_mb={bad_rss}"
+            );
+            assert!(
+                run_via_slot(
+                    &slot,
+                    Path::new("nonexistent.py"),
+                    &req,
+                    Duration::from_secs(1),
+                    1024,
+                    Some(bad_rss),
+                )
+                .is_err()
+            );
+        }
+        assert!(acquire_bridge_worker_permit(Duration::MAX).is_err());
+        assert!(run_via_slot(&slot, Path::new("nonexistent.py"), &req, Duration::MAX, 1024, None).is_err());
+        assert!(compute_deferred_star_hsml_via_worker(Path::new("x.py"), Path::new(""), 1).is_err());
+        assert!(
+            compute_deferred_star_hsml_via_worker(
+                Path::new("x.py"),
+                Path::new("stars.npy"),
+                (BRIDGE_WORKER_MAX_PAYLOAD_BYTES / 4) + 1,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn read_bounded_line_enforces_limit_and_handles_utf8_and_max_bound() {
+        let mut ok_reader = std::io::Cursor::new(b"hello\n".to_vec());
+        assert_eq!(read_bounded_line(&mut ok_reader, 6).unwrap(), "hello\n");
+
+        let mut over_reader = std::io::Cursor::new(b"hello\n".to_vec());
+        assert!(read_bounded_line(&mut over_reader, 5).is_err());
+
+        let mut bad_utf8 = std::io::Cursor::new(vec![0xff, 0xfe, b'\n']);
+        assert!(read_bounded_line(&mut bad_utf8, 16).is_err());
+
+        let mut max_reader = std::io::Cursor::new(b"ok\n".to_vec());
+        assert_eq!(read_bounded_line(&mut max_reader, usize::MAX).unwrap(), "ok\n");
+    }
+
+    #[test]
+    fn execute_request_guards_non_object_truncated_huge_chunk_error_cap_and_rss() {
+        let dir = unique_tmp_dir("cgs-bridge-worker-guards");
+        let mock = dir.join("mock_guards.py");
+        std::fs::write(
+            &mock,
+            r#"import json, struct, sys
+out = sys.stdout.buffer
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    mode = req.get('mode', '')
+    if mode == 'long_err':
+        out.write((json.dumps({"ok": False, "error": "a" + "é" * 5000, "recycle": False}) + "\n").encode())
+        out.flush()
+    elif mode == 'neg_rss':
+        out.write((json.dumps({"ok": True, "stream": "chunked"}) + "\n").encode())
+        out.write(struct.pack("<I", 2) + b"OK")
+        out.write(struct.pack("<I", 0))
+        out.write((json.dumps({"ok": True, "rss_mb": -5.0, "recycle": False}) + "\n").encode())
+        out.flush()
+    elif mode == 'bogus_chunk':
+        out.write((json.dumps({"ok": True, "stream": "chunked"}) + "\n").encode())
+        # Claim 500 MiB chunk and immediately terminate; server must fail without allocating 500 MiB.
+        out.write(struct.pack("<I", 500 * 1024 * 1024))
+        out.flush()
+        sys.exit(0)
+"#,
+        )
+        .unwrap();
+
+        let mut worker = BridgeWorker::spawn(&mock, None).unwrap();
+        let pid = worker.pid();
+
+        // Non-object request fails as Application error without killing worker.
+        let non_obj = worker
+            .execute_request(&serde_json::json!(["not", "an", "object"]), Duration::from_secs(5), 1024)
+            .unwrap_err();
+        assert!(matches!(non_obj, BridgeWorkerError::Application { recycle: false, .. }));
+        assert_eq!(worker.pid(), pid);
+
+        // Oversized UTF-8 error message is truncated on a valid char boundary.
+        let long_err = worker
+            .execute_request(&serde_json::json!({"mode": "long_err"}), Duration::from_secs(5), 1024)
+            .unwrap_err();
+        match long_err {
+            BridgeWorkerError::Application { message, .. } => {
+                assert!(message.len() <= BRIDGE_WORKER_ERROR_MSG_MAX_BYTES);
+                assert!(!message.is_empty());
+            }
+            other => panic!("expected Application error, got {other:?}"),
+        }
+
+        // Negative rss_mb in trailer is sanitized to None.
+        let ok_reply = worker
+            .execute_request(&serde_json::json!({"mode": "neg_rss"}), Duration::from_secs(5), 1024)
+            .unwrap();
+        assert_eq!(ok_reply.payload, b"OK");
+        assert_eq!(ok_reply.rss_mb, None);
+
+        // Huge declared chunk followed by EOF fails cleanly as Transport error.
+        let bogus = worker
+            .execute_request(
+                &serde_json::json!({"mode": "bogus_chunk"}),
+                Duration::from_secs(5),
+                BRIDGE_WORKER_MAX_PAYLOAD_BYTES,
+            )
+            .unwrap_err();
+        assert!(matches!(bogus, BridgeWorkerError::Transport(_)));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
