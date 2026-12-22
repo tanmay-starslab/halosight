@@ -39,6 +39,7 @@ def _write_snapshot(path: Path, n: int, box: float, rng) -> dict:
     met = np.zeros((n, 14), "f4")
     met[:, 0], met[:, 1] = 0.0142 * rng.uniform(0.5, 2.0, n), 0.27
     d["Metallicity"] = met
+    d["MolecularMassFraction"][::7] = 1.0  # fully molecular cells: x_hi must not be stored as 0
     with h5py.File(path, "w") as f:
         h = f.create_group("Header").attrs
         for k, v in (("UnitLength_In_CGS", UL), ("UnitMass_In_CGS", UM), ("UnitVelocity_In_CGS", UV), ("Time", 2.0e-3),
@@ -87,8 +88,9 @@ def test_convert_cutout(tmp_path: Path) -> None:
     np.testing.assert_allclose(c[8], f4(d["Metallicity"][sel, 0].astype(np.float64) / 0.0142), rtol=3e-7)
     np.testing.assert_allclose(c[9], f4(d["SmoothingLength"][sel].astype(np.float64) * code_kpc), rtol=3e-7)
     np.testing.assert_allclose(c[10], f4(d["Masses"][sel].astype(np.float64) * UM / conv.MSUN_G), rtol=3e-7)
-    np.testing.assert_allclose(c[11], f4(d["NeutralHydrogenAbundance"][sel].astype(np.float64)
-                                           * (1.0 - d["MolecularMassFraction"][sel].astype(np.float64))), rtol=3e-7)
+    np.testing.assert_allclose(c[11], f4(np.maximum(d["NeutralHydrogenAbundance"][sel].astype(np.float64)
+                                                      * (1.0 - d["MolecularMassFraction"][sel].astype(np.float64)), 1e-20)), rtol=3e-7)
+    assert c[11].min() > 0.0 and man["summary_stats"]["x_hi_floored_cells"] >= int(sel[::7].sum())
     np.testing.assert_allclose(c[12], f4(d["MagneticField"][sel, 0].astype(np.float64) * 1e10), rtol=3e-7)  # tesla -> uG
     np.testing.assert_allclose(c[15], f4(d["ElectronAbundance"][sel].astype(np.float64) * rho * xh / conv.M_P_G), rtol=3e-7)
 

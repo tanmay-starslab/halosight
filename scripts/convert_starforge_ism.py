@@ -29,7 +29,8 @@ STARFORGE documentation page "Snapshot data fields" (starforge-tools `data.rst`)
   hsml_kpc   = SmoothingLength ("Radius of the kernel function in code length")
   x_hi       = NeutralHydrogenAbundance * (1 - MolecularMassFraction): atomic hydrogen per H nucleus
                ("Fraction of H nuclei that are in neutral species"; "Fraction of *neutral* H that is
-               molecular")
+               molecular"), floored at 1e-20: cgs-core reads a stored 0 as "no value" and falls back
+               to its CLOUDY table, which would turn fully molecular cells into atomic gas
   ne_cm3     = ElectronAbundance * nh_cm3 ("Number of free electrons per H nucleon")
   b*_ug      = MagneticField * UnitMagneticField_in_gauss * 1e6
 Sink (star) particles, radiation fields, dust temperature and the molecular fraction itself are not
@@ -83,6 +84,7 @@ SIMFORMAT_GIZMO = 2  # GizmoFire reader tag: particle data, hsml is the kernel r
 N_GRID = 128
 L1_ZOOM = 4  # L1 covers the inner quarter of L0, like the other real ISM objects
 H_MIN_VOXELS = 2.0
+X_HI_FLOOR = 1.0e-20  # a stored 0 means "missing" to cgs-core (snapshot.rs neutral_hydrogen_fraction)
 K_MAX = 16  # widest kernel radius in voxels on one grid; wider cells go to a 4x coarser grid
 CHUNK_ELEMENTS = 2.0e7
 LUTS_DEFAULT = _SCRIPTS.parent / "portals" / "ism" / "data" / "viz" / "luts" / "luts.json"
@@ -396,7 +398,8 @@ def convert(snapshot_path: Path, out_dir: Path, object_id: str, params_path: Pat
         vel = rd("Velocities") * (uv / 1.0e5)
         bug = rd("MagneticField") * (b_unit_gauss * 1.0e6)
         f_neutral, f_mol = rd("NeutralHydrogenAbundance"), rd("MolecularMassFraction")
-        x_hi = np.clip(f_neutral * (1.0 - f_mol), 0.0, 1.0)
+        x_hi = np.clip(f_neutral * (1.0 - f_mol), X_HI_FLOOR, 1.0)
+        n_floored = int((f_neutral * (1.0 - f_mol) < X_HI_FLOOR).sum())
         n_sinks = int(f["PartType5/Masses"].shape[0]) if "PartType5" in f else 0
         sink_mass = float(f["PartType5/Masses"][:].astype(np.float64).sum() * (um / MSUN_G)) if n_sinks else 0.0
         dropped = sorted(k for k in g if k not in GAS_FIELDS)
@@ -494,7 +497,8 @@ def convert(snapshot_path: Path, out_dir: Path, object_id: str, params_path: Pat
             "temp_k": "Temperature as stored ('Temperature in K'); not recomputed from InternalEnergy",
             "z_zsun": "Metallicity[:,0] / Solar_Abundances_Adopted[0]",
             "hsml_kpc": "SmoothingLength ('Radius of the kernel function in code length')",
-            "x_hi": "NeutralHydrogenAbundance * (1 - MolecularMassFraction): atomic H per H nucleus",
+            "x_hi": f"NeutralHydrogenAbundance * (1 - MolecularMassFraction): atomic H per H nucleus, floored at "
+                    f"{X_HI_FLOOR:g} ({n_floored} cells) so that a fully molecular or fully ionised cell keeps its value",
             "ne_cm3": "ElectronAbundance * nh_cm3 ('Number of free electrons per H nucleon')",
             "bx_ug, by_ug, bz_ug": "MagneticField * UnitMagneticField_in_gauss (params.txt) * 1e6",
             "dropped": ", ".join(dropped) + "; PartType5 sink (star) particles",
@@ -503,6 +507,7 @@ def convert(snapshot_path: Path, out_dir: Path, object_id: str, params_path: Pat
             "total_mass_msun": float(m64.sum()), "nh_cm3": q5(cols["nh_cm3"]), "temp_k": q5(cols["temp_k"]),
             "b_mag_ug": q5(bmag), "speed_kms": q5(speed), "hsml_kpc": q5(cols["hsml_kpc"]),
             "x_hi_mass_weighted": float(np.average(cols["x_hi"].astype(np.float64), weights=m64)),
+            "x_hi_floored_cells": n_floored,
             "molecular_fraction_of_neutral_h_mass_weighted": float(np.average(f_mol, weights=m64)),
         },
         "caveats": [
