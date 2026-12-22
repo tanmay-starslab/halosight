@@ -120,7 +120,7 @@ function makeOverviewPayload(overrides: Record<string, unknown> = {}) {
     ],
     columns: [
       {
-        key: 'CircAbove07Frac',
+        key: 'circ_frac',
         label: 'Disk Frac',
         family: 'stellar_circs',
         family_label: 'Stellar Circs',
@@ -170,7 +170,7 @@ function makeScatterResponse(overrides: Record<string, unknown> = {}) {
       { id: 202, x: 0.75, y: 0.2, color: 0.1 },
     ],
     x_meta: {
-      key: 'CircAbove07Frac',
+      key: 'circ_frac',
       label: 'Disk Frac',
       family: 'stellar_circs',
       family_label: 'Stellar Circs',
@@ -901,7 +901,7 @@ describe('ScalingExplorerModal hardening', () => {
         // Re-open and test x_meta/y_meta validation & color_meta stripping
         modal.open('supplementary');
         await flushMicrotasks(6);
-        internal.suppXCol = 'CircAbove07Frac';
+        internal.suppXCol = 'circ_frac';
         internal.suppYCol = 'log_mh2_mhi';
         await internal.runSuppQuery();
         assert.equal(internal.suppQuery, null);
