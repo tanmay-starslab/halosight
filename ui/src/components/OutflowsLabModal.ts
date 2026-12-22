@@ -458,13 +458,24 @@ export class OutflowsLabModal {
     });
   }
 
-  private abortPendingRequests(): void {
+  private abortPendingRequests(markPending = false): void {
+    const hadFull = this.abortCtrl !== null;
+    const hadDtb = this.dtbAbortCtrl !== null;
+    if (markPending) {
+      if (hadFull) this.pendingFullRefresh = true;
+      if (hadDtb) this.pendingDtbRefresh = true;
+    }
     this.reqSeq += 1;
     this.dtbReqSeq += 1;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.dtbAbortCtrl?.abort();
     this.dtbAbortCtrl = null;
+    if ((hadFull || hadDtb) && this.statusEl) {
+      this.statusEl.textContent = this.data
+        ? `${safeFixed(this.data.elapsed_ms, 0, '0')} ms`
+        : 'Ready';
+    }
   }
 
   private clearDebounceTimers(markPending: boolean): void {
@@ -1137,7 +1148,7 @@ export class OutflowsLabModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.abortPendingRequests();
+    this.abortPendingRequests(true);
     this.clearDebounceTimers(true);
     this.cancelScheduledRedraw();
     this.setBusy(false);
@@ -1204,11 +1215,11 @@ export class OutflowsLabModal {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if ((err as Error)?.name === 'AbortError') return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
+      this.data = null;
+      this.cachedMapKey = '';
       if (this.statusEl) this.statusEl.textContent = 'Error';
-      if (!this.data && this.kpiStripEl) {
-        this.kpiStripEl.innerHTML = `<div class="of-kpi-card" role="alert" aria-live="polite" style="grid-column: 1 / -1;"><span class="of-kpi-val">Analysis error: ${escapeHtml(this.errorMsg)}</span></div>`;
-      }
-      this.drawLoadingPanel();
+      this.renderKpiStrip();
+      this.redrawAll();
     } finally {
       if (this.abortCtrl === controller) {
         this.abortCtrl = null;
@@ -1465,6 +1476,7 @@ export class OutflowsLabModal {
           : 'Loading multiphase outflow profiles...',
         w / 2,
         h / 2,
+        Math.max(40, w - 24),
       );
       return;
     }
@@ -1547,7 +1559,13 @@ export class OutflowsLabModal {
         }
       }
     }
-    yMax = Number.isFinite(yMax) && yMax > 0 ? yMax * 1.18 : 1;
+    const scaledYMax = yMax * 1.18;
+    yMax =
+      Number.isFinite(scaledYMax) && scaledYMax > 0
+        ? scaledYMax
+        : Number.isFinite(yMax) && yMax > 0
+          ? yMax
+          : 1;
 
     const toX = (r: number) => padL + ((r - rMin) / Math.max(1e-6, rMax - rMin)) * pw;
     const toY = (v: number) => padT + ph - (Math.max(0, Math.min(yMax, v)) / yMax) * ph;
@@ -1776,6 +1794,24 @@ export class OutflowsLabModal {
     const isPhase = this.mapLayer === 'phase_tvb';
     const dim = isPhase ? bernoulli.phase_bins : bernoulli.map_size;
     if (!isSafeMapDim(dim)) return null;
+    const vals = isPhase
+      ? Array.isArray(bernoulli.phase_logt_vb_flux)
+        ? bernoulli.phase_logt_vb_flux
+        : []
+      : [];
+    const arr = isPhase
+      ? []
+      : (() => {
+          const arrRaw =
+            this.mapLayer === 'vr'
+              ? bernoulli.map_vr_kms
+              : this.mapLayer === 'vb_ratio'
+                ? bernoulli.map_vb_over_vesc
+                : bernoulli.map_log_temp;
+          return Array.isArray(arrRaw) ? arrRaw : [];
+        })();
+    if ((isPhase ? vals.length : arr.length) < dim * dim) return null;
+
     const off = document.createElement('canvas');
     off.width = dim;
     off.height = dim;
@@ -1787,9 +1823,6 @@ export class OutflowsLabModal {
     const bgRgb: [number, number, number] = light ? [246, 246, 241] : [11, 14, 21];
 
     if (isPhase) {
-      const vals = Array.isArray(bernoulli.phase_logt_vb_flux)
-        ? bernoulli.phase_logt_vb_flux
-        : [];
       for (let iy = 0; iy < dim; iy++) {
         // flip y so high v_B is at top
         const srcY = dim - 1 - iy;
@@ -1812,14 +1845,6 @@ export class OutflowsLabModal {
         }
       }
     } else {
-      const arrRaw =
-        this.mapLayer === 'vr'
-          ? bernoulli.map_vr_kms
-          : this.mapLayer === 'vb_ratio'
-            ? bernoulli.map_vb_over_vesc
-            : bernoulli.map_log_temp;
-      const arr = Array.isArray(arrRaw) ? arrRaw : [];
-
       for (let iy = 0; iy < dim; iy++) {
         for (let ix = 0; ix < dim; ix++) {
           const v = arr[iy * dim + ix];
@@ -2489,9 +2514,22 @@ export class OutflowsLabModal {
       if (Number.isFinite(b.mdot_out_total)) maxPos = Math.max(maxPos, b.mdot_out_total);
       if (Number.isFinite(b.mdot_in_total)) maxNeg = Math.max(maxNeg, b.mdot_in_total);
     }
-    const yHi = Number.isFinite(maxPos) && maxPos > 0 ? maxPos * 1.18 : 1;
-    const yLo = -Math.max(Number.isFinite(maxNeg) ? maxNeg * 1.25 : 0.25, yHi * 0.28);
-    const ySpan = Math.max(1e-6, yHi - yLo);
+    const scaledPos = maxPos * 1.18;
+    const yHi =
+      Number.isFinite(scaledPos) && scaledPos > 0
+        ? scaledPos
+        : Number.isFinite(maxPos) && maxPos > 0
+          ? maxPos
+          : 1;
+    const scaledNeg = maxNeg * 1.25;
+    const safeNeg = Number.isFinite(scaledNeg)
+      ? scaledNeg
+      : Number.isFinite(maxNeg)
+        ? maxNeg
+        : 0.25;
+    const yLo = -Math.max(safeNeg, yHi * 0.28);
+    const rawSpan = yHi - yLo;
+    const ySpan = Number.isFinite(rawSpan) && rawSpan > 0 ? rawSpan : Math.max(1e-6, yHi);
 
     const toX = (r: number) => padL + ((r - rMin) / Math.max(1e-6, rMax - rMin)) * pw;
     const toY = (v: number) => padT + ph - ((finiteOrZero(v) - yLo) / ySpan) * ph;

@@ -810,6 +810,7 @@ export class ShocksCavitiesModal {
   private cavityResMode: 'sigma' | 'unsharp' = 'sigma';
   private cavitiesData: XrayCavityResult | null = null;
   private cavDebounceTimer: number | null = null;
+  private pendingShocksRefresh = false;
   private pendingCavRefresh = false;
   private pendingRpsRefresh = false;
 
@@ -903,16 +904,25 @@ export class ShocksCavitiesModal {
 
   private destroyed = false;
   private fetchAbortController: AbortController | null = null;
+  private inflightTab: ShocksModalTab | null = null;
 
-  private abortPendingRequests(): void {
+  private abortPendingRequests(markPending = false): void {
+    const activeTab = this.fetchAbortController ? this.inflightTab : null;
+    if (markPending && activeTab) {
+      if (activeTab === 'shocks') this.pendingShocksRefresh = true;
+      else if (activeTab === 'rps') this.pendingRpsRefresh = true;
+      else this.pendingCavRefresh = true;
+    }
     this.reqSeq += 1;
     this.fetchAbortController?.abort();
     this.fetchAbortController = null;
+    this.inflightTab = null;
+    this.setBusy(false);
   }
 
   close(options: { silent?: boolean } = {}): void {
     this._unbindRovingTablists();
-    this.abortPendingRequests();
+    this.abortPendingRequests(true);
     this.clearDebounceTimers(true);
     this.cancelScheduledDraw();
     this.setBusy(false);
@@ -1003,7 +1013,7 @@ export class ShocksCavitiesModal {
         if (this.destroyed) return;
         const next = btn.dataset.scTab as ShocksModalTab | undefined;
         if (!next || !VALID_SC_TABS.has(next) || next === this.activeTab) return;
-        this.abortPendingRequests();
+        this.abortPendingRequests(true);
         this.clearDebounceTimers(true);
         this.errorMsg = null;
         this.activeTab = next;
@@ -1034,9 +1044,9 @@ export class ShocksCavitiesModal {
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="Shock preset">
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'active' ? 'active' : ''}" data-shocks-preset="active" data-cursor="pointer">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_icm_merger' ? 'active' : ''}" data-shocks-preset="demo_icm_merger" data-cursor="pointer">ICM Merger</button>
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_cgm_outflow' ? 'active' : ''}" data-shocks-preset="demo_cgm_outflow" data-cursor="pointer">CGM Outflow</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'active' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'active' ? 'true' : 'false'}" data-shocks-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_icm_merger' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'demo_icm_merger' ? 'true' : 'false'}" data-shocks-preset="demo_icm_merger" data-cursor="pointer">ICM Merger</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_cgm_outflow' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'demo_cgm_outflow' ? 'true' : 'false'}" data-shocks-preset="demo_cgm_outflow" data-cursor="pointer">CGM Outflow</button>
           </div>
           <label class="sc-check-lbl">
             <input type="checkbox" data-shocks-cold ${this.excludeColdIsm ? 'checked' : ''} />
@@ -1045,8 +1055,8 @@ export class ShocksCavitiesModal {
         </div>
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="2D Shock map mode">
-            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'mach' ? 'active' : ''}" data-shock-map="mach" data-cursor="pointer">Mach Map</button>
-            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'ediss' ? 'active' : ''}" data-shock-map="ediss" data-cursor="pointer">log10 E_diss</button>
+            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'mach' ? 'active' : ''}" aria-pressed="${this.shockMapMode === 'mach' ? 'true' : 'false'}" data-shock-map="mach" data-cursor="pointer">Mach Map</button>
+            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'ediss' ? 'active' : ''}" aria-pressed="${this.shockMapMode === 'ediss' ? 'true' : 'false'}" data-shock-map="ediss" data-cursor="pointer">log10 E_diss</button>
           </div>
         </div>
       `;
@@ -1090,8 +1100,8 @@ export class ShocksCavitiesModal {
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="RPS preset">
-            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'active' ? 'active' : ''}" data-rps-preset="active" data-cursor="pointer">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'demo_jellyfish' ? 'active' : ''}" data-rps-preset="demo_jellyfish" data-cursor="pointer">Demo Jellyfish</button>
+            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'active' ? 'active' : ''}" aria-pressed="${this.rpsPreset === 'active' ? 'true' : 'false'}" data-rps-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'demo_jellyfish' ? 'active' : ''}" aria-pressed="${this.rpsPreset === 'demo_jellyfish' ? 'true' : 'false'}" data-rps-preset="demo_jellyfish" data-cursor="pointer">Demo Jellyfish</button>
           </div>
           <label class="sc-slider-group">
             <span><i>n</i><sub>env</sub></span>
@@ -1129,7 +1139,7 @@ export class ShocksCavitiesModal {
         if (lv === null) return;
         this.rpsLogNEnv = lv;
         nSlider.value = lv.toFixed(2);
-        if (nValEl) nValEl.textContent = `${fmtSci(Math.pow(10, lv), 2)} cm⁻³`;
+        if (nValEl) nValEl.innerHTML = `${escapeHtml(fmtSci(Math.pow(10, lv), 2))} cm<sup>−3</sup>`;
         this.scheduleRpsFetch();
       });
       const vSlider = this.subbarEl.querySelector<HTMLInputElement>('[data-rps-vrel]');
@@ -1160,8 +1170,8 @@ export class ShocksCavitiesModal {
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="Cavity preset">
-            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'active' ? 'active' : ''}" data-cav-preset="active" data-cursor="pointer">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'demo_cluster_cavities' ? 'active' : ''}" data-cav-preset="demo_cluster_cavities" data-cursor="pointer">Cluster Cavities</button>
+            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'active' ? 'active' : ''}" aria-pressed="${this.cavityPreset === 'active' ? 'true' : 'false'}" data-cav-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'demo_cluster_cavities' ? 'active' : ''}" aria-pressed="${this.cavityPreset === 'demo_cluster_cavities' ? 'true' : 'false'}" data-cav-preset="demo_cluster_cavities" data-cursor="pointer">Cluster Cavities</button>
           </div>
           <label class="sc-slider-group">
             <span>Threshold</span>
@@ -1169,8 +1179,8 @@ export class ShocksCavitiesModal {
             <span class="sc-mono-val" data-slot="cav-sigma-val">${safeSigma.toFixed(1)} sigma</span>
           </label>
           <div class="sc-seg" role="group" aria-label="Residual mode">
-            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'sigma' ? 'active' : ''}" data-cav-res="sigma" data-cursor="pointer">Beta Sigma Map</button>
-            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'unsharp' ? 'active' : ''}" data-cav-res="unsharp" data-cursor="pointer">Unsharp Mask</button>
+            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'sigma' ? 'active' : ''}" aria-pressed="${this.cavityResMode === 'sigma' ? 'true' : 'false'}" data-cav-res="sigma" data-cursor="pointer">Beta Sigma Map</button>
+            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'unsharp' ? 'active' : ''}" aria-pressed="${this.cavityResMode === 'unsharp' ? 'true' : 'false'}" data-cav-res="unsharp" data-cursor="pointer">Unsharp Mask</button>
           </div>
         </div>
         <div class="sc-controls-row">
@@ -1233,9 +1243,10 @@ export class ShocksCavitiesModal {
     if (this.destroyed) return;
     this.errorMsg = null;
     if (this.activeTab === 'shocks') {
-      if (this.shocksData) {
+      if (this.shocksData && !this.pendingShocksRefresh) {
         this.renderBody();
       } else {
+        this.pendingShocksRefresh = false;
         await this.fetchShocks();
       }
     } else if (this.activeTab === 'rps') {
@@ -1257,9 +1268,11 @@ export class ShocksCavitiesModal {
 
   private async fetchShocks(): Promise<void> {
     if (this.destroyed) return;
+    this.pendingShocksRefresh = false;
     this.abortPendingRequests();
     const controller = new AbortController();
     this.fetchAbortController = controller;
+    this.inflightTab = 'shocks';
     const seq = this.reqSeq;
     this.errorMsg = null;
     this.setBusy(true);
@@ -1287,11 +1300,13 @@ export class ShocksCavitiesModal {
       this.renderBody();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      this.pendingShocksRefresh = true;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.renderBody();
     } finally {
       if (this.fetchAbortController === controller) {
         this.fetchAbortController = null;
+        this.inflightTab = null;
         this.setBusy(false);
       }
     }
@@ -1307,6 +1322,7 @@ export class ShocksCavitiesModal {
     this.abortPendingRequests();
     const controller = new AbortController();
     this.fetchAbortController = controller;
+    this.inflightTab = 'rps';
     const seq = this.reqSeq;
     this.errorMsg = null;
     this.setBusy(true);
@@ -1343,11 +1359,13 @@ export class ShocksCavitiesModal {
       this.renderBody();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      this.pendingRpsRefresh = true;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.renderBody();
     } finally {
       if (this.fetchAbortController === controller) {
         this.fetchAbortController = null;
+        this.inflightTab = null;
         this.setBusy(false);
       }
     }
@@ -1363,6 +1381,7 @@ export class ShocksCavitiesModal {
     this.abortPendingRequests();
     const controller = new AbortController();
     this.fetchAbortController = controller;
+    this.inflightTab = 'cavities';
     const seq = this.reqSeq;
     this.errorMsg = null;
     this.setBusy(true);
@@ -1394,11 +1413,13 @@ export class ShocksCavitiesModal {
       this.renderBody();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      this.pendingCavRefresh = true;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.renderBody();
     } finally {
       if (this.fetchAbortController === controller) {
         this.fetchAbortController = null;
+        this.inflightTab = null;
         this.setBusy(false);
       }
     }

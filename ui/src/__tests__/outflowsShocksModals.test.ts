@@ -299,12 +299,12 @@ function makeOutflowsPayload(overrides: Record<string, unknown> = {}) {
       log_t_max: 7.0,
       vb_min_kms: -400,
       vb_max_kms: 800,
-      phase_logt_vb_flux: new Array(16).fill(0.5),
+      phase_logt_vb_flux: Array.from({ length: 16 }, () => 0.5),
       r_hist_min_kpc: 0,
       r_hist_max_kpc: 30,
       vr_min_kms: -300,
       vr_max_kms: 800,
-      phase_r_vr_flux: new Array(16).fill(0.2),
+      phase_r_vr_flux: Array.from({ length: 16 }, () => 0.2),
       global_f_escape_mass: 0.62,
       global_f_fountain_mass: 0.38,
       global_f_escape_energy: 0.85,
@@ -423,8 +423,8 @@ function makeShocksPayload(overrides: Record<string, unknown> = {}) {
     ],
     map_size: 4,
     half_extent_kpc: 500,
-    mach_map: new Array(16).fill(3.0),
-    ediss_map: new Array(16).fill(42.0),
+    mach_map: Array.from({ length: 16 }, () => 3.0),
+    ediss_map: Array.from({ length: 16 }, () => 42.0),
     csv: 'mach,de\n2.2,1.2e44\n',
     latex: '\\begin{deluxetable}{cc}\\end{deluxetable}',
     elapsed_ms: 11.4,
@@ -523,10 +523,10 @@ function makeCavitiesPayload(overrides: Record<string, unknown> = {}) {
         pixel_count: 14,
       },
     ],
-    sb_map: new Array(16).fill(1e-6),
-    beta_model_map: new Array(16).fill(1e-6),
-    residual_sigma_map: new Array(16).fill(-3.0),
-    unsharp_map: new Array(16).fill(-0.2),
+    sb_map: Array.from({ length: 16 }, () => 1e-6),
+    beta_model_map: Array.from({ length: 16 }, () => 1e-6),
+    residual_sigma_map: Array.from({ length: 16 }, () => -3.0),
+    unsharp_map: Array.from({ length: 16 }, () => -0.2),
     csv: 'id,r_cav\nC1,40.3\n',
     latex: '\\begin{deluxetable}{cc}\\end{deluxetable}',
     elapsed_ms: 15.0,
@@ -933,12 +933,22 @@ describe('ShocksCavitiesModal hardening', () => {
         // Switch to cavities (slow fetch) then immediately back to shocks -> cavities aborted
         modal.el.querySelector<HTMLButtonElement>('[data-sc-tab="cavities"]')?.click();
         assert.equal(pending.length, 3);
+        assert.equal(
+          modal.el.querySelector('[data-slot="body"]')?.getAttribute('aria-busy'),
+          'true',
+        );
         const cavReq = pending[2];
         modal.el.querySelector<HTMLButtonElement>('[data-sc-tab="shocks"]')?.click();
         assert.equal(cavReq.signal.aborted, true);
+        assert.equal(
+          modal.el.querySelector('[data-slot="body"]')?.getAttribute('aria-busy'),
+          'false',
+          'aria-busy must clear when switching from an in-flight tab back to a cached tab',
+        );
         cavReq.d.resolve(makeJsonResponse(makeCavitiesPayload()));
         await flushAsync();
         assert.ok(modal.el.querySelector('[data-canvas="shock-spectrum"]'), 'stale cavity response must not overwrite shocks view');
+        assert.equal(modal.el.querySelector('[data-slot="body"]')?.getAttribute('aria-busy'), 'false');
 
         modal.destroy();
       } finally {
@@ -1090,6 +1100,14 @@ describe('ShocksCavitiesModal hardening', () => {
         nSlider.value = '99';
         nSlider.dispatchEvent(new Event('input', { bubbles: true }));
         assert.equal(nSlider.value, '-1.50');
+        assert.ok(
+          modal.el.querySelector('[data-slot="rps-nenv-val"] sup'),
+          'n_env readout should preserve <sup> formatting on slider input',
+        );
+        assert.equal(
+          modal.el.querySelector('[data-rps-preset="demo_jellyfish"]')?.getAttribute('aria-pressed'),
+          'true',
+        );
         vSlider.value = '99999';
         vSlider.dispatchEvent(new Event('input', { bubbles: true }));
         assert.equal(vSlider.value, '2500');
@@ -1145,6 +1163,150 @@ describe('ShocksCavitiesModal hardening', () => {
         if (origNavDesc) {
           Object.defineProperty(globalThis, 'navigator', origNavDesc);
         }
+        globalThis.fetch = origFetch;
+        restoreCanvas();
+      }
+    });
+  });
+
+  it('re-fetches on reopen when closed during an in-flight ShocksCavitiesModal request', async () => {
+    await withDom(async ({ window, document }) => {
+      const restoreCanvas = patchCanvasInDom(window);
+      const origFetch = globalThis.fetch;
+      const pending: Array<{ body: string; signal: AbortSignal; d: Deferred<Response> }> = [];
+      globalThis.fetch = ((_url: string, init?: RequestInit) => {
+        const d = deferred<Response>();
+        pending.push({ body: String(init?.body ?? ''), signal: init!.signal as AbortSignal, d });
+        return d.promise;
+      }) as typeof fetch;
+
+      try {
+        const modal = new ShocksCavitiesModal();
+        document.body.appendChild(modal.el);
+        modal.open('shocks');
+        assert.equal(pending.length, 1);
+        pending[0].d.resolve(makeJsonResponse(makeShocksPayload({ source_label: 'ICM' })));
+        await flushAsync();
+        assert.equal(modal.el.querySelector('[data-slot="source-pill"]')?.textContent, 'ICM');
+
+        // Trigger preset change and close before the in-flight request settles
+        modal.el.querySelector<HTMLButtonElement>('[data-shocks-preset="demo_cgm_outflow"]')?.click();
+        assert.equal(pending.length, 2);
+        modal.close({ silent: true });
+        assert.equal(pending[1].signal.aborted, true);
+        assert.equal(modal.el.querySelector('[data-slot="body"]')?.getAttribute('aria-busy'), 'false');
+
+        // Reopen must re-fetch the aborted preset instead of rendering stale ICM data
+        modal.open();
+        assert.equal(pending.length, 3);
+        assert.match(pending[2].body, /demo_cgm_outflow/);
+        pending[2].d.resolve(makeJsonResponse(makeShocksPayload({ source_label: 'CGM Outflow' })));
+        await flushAsync();
+        assert.equal(modal.el.querySelector('[data-slot="source-pill"]')?.textContent, 'CGM Outflow');
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        restoreCanvas();
+      }
+    });
+  });
+
+  it('re-fetches on reopen after in-flight close and emits role="alert" on error with existing OutflowsLabModal data', async () => {
+    await withDom(async ({ window, document }) => {
+      const restoreCanvas = patchCanvasInDom(window);
+      const origFetch = globalThis.fetch;
+      const pending: Array<{ url: string; body: string; signal: AbortSignal; d: Deferred<Response> }> = [];
+      globalThis.fetch = ((url: string, init?: RequestInit) => {
+        const d = deferred<Response>();
+        pending.push({
+          url: String(url),
+          body: String(init?.body ?? ''),
+          signal: init!.signal as AbortSignal,
+          d,
+        });
+        return d.promise;
+      }) as typeof fetch;
+
+      try {
+        const modal = new OutflowsLabModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        assert.equal(pending.length, 1);
+        pending[0].d.resolve(
+          makeJsonResponse(
+            makeOutflowsPayload({
+              source_label: 'Starburst Wind',
+              loading: {
+                ...makeOutflowsPayload().loading,
+                bins: [
+                  {
+                    ...makeOutflowsPayload().loading.bins[0],
+                    eta_m_total: 1e308,
+                    mdot_out_total: 1e308,
+                    mdot_in_total: 1e308,
+                  },
+                ],
+              },
+              bernoulli: {
+                ...makeOutflowsPayload().bernoulli,
+                map_vr_kms: [1, 2], // shorter than map_size * map_size (16), safely skipped
+              },
+            }),
+          ),
+        );
+        await flushAsync();
+
+        // Start in-flight source switch, then close before completion
+        const srcSel = modal.el.querySelector<HTMLSelectElement>('[data-slot="of-source"]')!;
+        srcSel.value = 'demo_dwarf_blowout';
+        srcSel.dispatchEvent(new Event('change', { bubbles: true }));
+        assert.equal(pending.length, 2);
+        assert.equal(modal.el.querySelector('[data-slot="of-status"]')?.textContent, 'Computing...');
+
+        modal.close({ silent: true });
+        assert.equal(pending[1].signal.aborted, true);
+        assert.notEqual(
+          modal.el.querySelector('[data-slot="of-status"]')?.textContent,
+          'Computing...',
+          'status must reset on close during an in-flight request',
+        );
+
+        // Reopen must re-fetch demo_dwarf_blowout
+        modal.open();
+        assert.equal(pending.length, 3);
+        assert.match(pending[2].body, /demo_dwarf_blowout/);
+        pending[2].d.resolve(makeJsonResponse(makeOutflowsPayload({ source: 'demo_dwarf_blowout', source_label: 'Dwarf Blowout' })));
+        await flushAsync();
+
+        // Start in-flight DTB-only fetch, close, reopen -> must re-fetch DTB
+        modal.el.querySelector<HTMLButtonElement>('[data-of-ion="OVI"]')?.click();
+        assert.equal(pending.length, 4);
+        assert.match(pending[3].url, /down-the-barrel/);
+        assert.equal(modal.el.querySelector('[data-slot="of-status"]')?.textContent, 'Synthesizing DTB...');
+        modal.close({ silent: true });
+        assert.equal(pending[3].signal.aborted, true);
+        assert.notEqual(modal.el.querySelector('[data-slot="of-status"]')?.textContent, 'Synthesizing DTB...');
+
+        modal.open();
+        assert.equal(pending.length, 5);
+        assert.match(pending[4].url, /down-the-barrel/);
+        pending[4].d.resolve(makeJsonResponse(makeOutflowsPayload().dtb));
+        await flushAsync();
+
+        // Subsequent full-analysis failure when data already exists must emit role="alert"
+        srcSel.value = 'active';
+        srcSel.dispatchEvent(new Event('change', { bubbles: true }));
+        assert.equal(pending.length, 6);
+        pending[5].d.resolve(new Response('no snapshot', { status: 400 }));
+        await flushAsync();
+        const alertEl = modal.el.querySelector('[data-slot="of-kpi-strip"] [role="alert"]');
+        assert.ok(alertEl, 'expected role="alert" when subsequent fetch fails after data loaded');
+        assert.equal(alertEl!.getAttribute('aria-live'), 'polite');
+        assert.match(alertEl!.textContent ?? '', /HTTP 400/);
+
+        modal.destroy();
+      } finally {
         globalThis.fetch = origFetch;
         restoreCanvas();
       }
