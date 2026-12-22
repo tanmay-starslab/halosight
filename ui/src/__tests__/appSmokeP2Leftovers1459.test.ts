@@ -149,7 +149,8 @@ describe('Issue #1459: App smoke P2 leftovers regression suite', () => {
     assert.ok(metricsMatch, 'Expected .rail-active-metrics rule in studio.css');
     assert.match(
       metricsMatch[1],
-      /grid-template-columns:\s*minmax\(0,\s*auto\)\s+auto\s+minmax\(0,\s*1fr\)/,
+      // the mass track keeps its content width, so a long suite name (DREAMS CDM SB5) gives way with an ellipsis instead
+      /grid-template-columns:\s*minmax\(0,\s*auto\)\s+auto\s+minmax\(max-content,\s*1fr\)/,
       '.rail-active-metrics must use content-aware tracks instead of fixed fractions',
     );
     assert.match(
