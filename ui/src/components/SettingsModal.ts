@@ -87,7 +87,7 @@ import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { SHORTCUT_GROUPS, shortcutScope } from './ShortcutsModal';
-import { formatShortcutLabel } from '../lib/shortcutKeys';
+import { formatShortcutLabel, isPtyShellTarget } from '../lib/shortcutKeys';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { getCachedBackendsStatus, setCachedBackendsStatus } from '../lib/backendProvenance';
@@ -105,7 +105,11 @@ import {
   effectiveRendererPreference,
   settingsControlRules,
 } from '../lib/controlRules';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import {
+  bindBackdropClickGuard,
+  consumeEscapeEvent,
+  hasOpenModalOverlay,
+} from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import {
   OFFLINE_PACK_CLI_COMMAND,
@@ -226,13 +230,15 @@ function resolveBackendPackageCommand(
   pkg: BackendPackageStatusItem,
   flavor: BackendCmdFlavor,
 ): string {
-  const installCmd = (pkg.install_cmd ?? '').trim();
-  const pipPkg = (pkg.pip_package ?? '').trim();
+  const installCmd = typeof pkg.install_cmd === 'string' ? pkg.install_cmd.trim() : '';
+  const pipPkg = typeof pkg.pip_package === 'string' ? pkg.pip_package.trim() : '';
   if (flavor === 'upgrade') {
-    return ((pkg.upgrade_cmd ?? '').trim() || (pipPkg ? `pip install --upgrade ${pipPkg}` : '')).trim();
+    const upgradeCmd = typeof pkg.upgrade_cmd === 'string' ? pkg.upgrade_cmd.trim() : '';
+    return (upgradeCmd || (pipPkg ? `pip install --upgrade ${pipPkg}` : '')).trim();
   }
   if (flavor === 'mamba') {
-    return ((pkg.mamba_cmd ?? '').trim() || installCmd).trim();
+    const mambaCmd = typeof pkg.mamba_cmd === 'string' ? pkg.mamba_cmd.trim() : '';
+    return (mambaCmd || installCmd).trim();
   }
   return installCmd;
 }
@@ -246,7 +252,8 @@ export function buildBulkMissingBackendsCommand(
   packages: readonly BackendPackageStatusItem[],
   flavor: BackendCmdFlavor,
 ): string | null {
-  const missingPy = packages.filter((p) => !p.installed && p.kind !== 'binary');
+  if (!Array.isArray(packages)) return null;
+  const missingPy = packages.filter((p) => Boolean(p) && !p.installed && p.kind !== 'binary');
   if (missingPy.length === 0) return null;
 
   const mambaForgePkgs: string[] = [];
@@ -460,6 +467,8 @@ export class SettingsModal {
     this._rovingTablistCleanups = [];
   }
   private _focusTrap: ModalFocusTrap | null = null;
+  private backdropClickCleanup: (() => void) | null = null;
+  private docEscapeCleanup: (() => void) | null = null;
   private readonly listenerCleanups: Array<() => void> = [];
   private destroyed = false;
   readonly el: HTMLDivElement;
@@ -469,6 +478,7 @@ export class SettingsModal {
   private readonly opts: SettingsModalOptions;
   private diagAbort: AbortController | null = null;
   private backendsAbort: AbortController | null = null;
+  private syncModesAbort: AbortController | null = null;
   private backendsPayload: BackendsStatusPayload | null = null;
   private backendsSearch = '';
   private backendsFilterStatus: BackendFilterStatus = 'all';
@@ -498,9 +508,7 @@ export class SettingsModal {
     this.el.className = 'modal-backdrop settings-modal-backdrop';
     this.el.setAttribute('data-settings-modal', '');
     this.el.setAttribute('aria-hidden', 'true');
-    this._focusTrap = new ModalFocusTrap(this.el, {
-      onEscape: () => this.handleEscape(),
-    });
+    this._focusTrap = this.createFocusTrap();
     this.render();
     this.bindEvents();
     this.syncUI(settingsStore.get());
@@ -558,6 +566,69 @@ export class SettingsModal {
     this.close();
   }
 
+  private createFocusTrap(): ModalFocusTrap {
+    return new ModalFocusTrap(this.el);
+  }
+
+  private clearBackdropClickGuard(): void {
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = null;
+  }
+
+  private clearDocEscapeListener(): void {
+    this.docEscapeCleanup?.();
+    this.docEscapeCleanup = null;
+  }
+
+  private handleScopedEscapeEvent(e: KeyboardEvent): void {
+    if (
+      e.key === 'Escape' &&
+      this.openState &&
+      !this.destroyed &&
+      !e.defaultPrevented &&
+      !e.isComposing &&
+      e.keyCode !== 229 &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !isPtyShellTarget(e.target) &&
+      !hasOpenModalOverlay(this.el)
+    ) {
+      consumeEscapeEvent(e);
+      this.handleEscape();
+    }
+  }
+
+  private blurFocusedDescendant(): void {
+    if (
+      typeof document !== 'undefined' &&
+      typeof HTMLElement !== 'undefined' &&
+      document.activeElement instanceof HTMLElement &&
+      this.el.contains(document.activeElement)
+    ) {
+      try {
+        document.activeElement.blur();
+      } catch {
+        // Ignore in headless/mock DOM
+      }
+    }
+  }
+
+  private clearTimeoutSafe(timer: number): void {
+    if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+      window.clearTimeout(timer);
+    } else {
+      clearTimeout(timer);
+    }
+  }
+
+  private setTimeoutSafe(fn: () => void, ms: number): number {
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+      return window.setTimeout(fn, ms);
+    }
+    return setTimeout(fn, ms) as unknown as number;
+  }
+
   open(tab?: SettingsTabId): void {
     if (this.destroyed) return;
     const wasOpen = this.openState;
@@ -566,12 +637,30 @@ export class SettingsModal {
       this.openState = true;
       this.el.classList.add('open');
       this.el.setAttribute('aria-hidden', 'false');
-      (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+      this.clearBackdropClickGuard();
+      this.backdropClickCleanup = bindBackdropClickGuard(this.el, () => {
+        if (this.openState && !this.destroyed) {
+          this.close();
+        }
+      });
+      this.clearDocEscapeListener();
+      if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+        const onDocKeyDown = (e: KeyboardEvent) => this.handleScopedEscapeEvent(e);
+        document.addEventListener('keydown', onDocKeyDown, true);
+        this.docEscapeCleanup = () => {
+          document.removeEventListener('keydown', onDocKeyDown, true);
+        };
+      }
+      (this._focusTrap ??= this.createFocusTrap()).activate();
       uisfx.play('popover-open');
       const card = this.el.querySelector<HTMLElement>('.settings-card');
-      card?.focus();
+      try {
+        card?.focus?.({ preventScroll: true });
+      } catch {
+        // Ignore in headless/mock DOM
+      }
     } else {
-      (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+      (this._focusTrap ??= this.createFocusTrap()).activate();
     }
     this.syncUI(settingsStore.get());
     if (!wasOpen || !tab) {
@@ -586,29 +675,25 @@ export class SettingsModal {
         void this.managedEnvs?.refresh();
       }
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts: { silent?: boolean } = {}): void {
     this._unbindRovingTablists();
+    this.clearBackdropClickGuard();
+    this.clearDocEscapeListener();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
+    this.blurFocusedDescendant();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    if (
-      typeof document !== 'undefined' &&
-      typeof HTMLElement !== 'undefined' &&
-      document.activeElement instanceof HTMLElement &&
-      this.el.contains(document.activeElement)
-    ) {
-      document.activeElement.blur();
-    }
     this.diagAbort?.abort();
     this.diagAbort = null;
     this.abortBackendsProbe();
     this.abortAiTestProbe();
     this.resetAiKeyInputState();
+    this.resetTngKeyInputState();
     this.abortDetectProbe();
     this.abortDesktopOAuth();
     this.clearAllCopyButtonTimers();
@@ -749,7 +834,7 @@ export class SettingsModal {
           <div class="settings-header-left">
             <span class="settings-header-icon" aria-hidden="true">${renderShellGlassIcon('settings-gear', 22)}</span>
             <h2 id="cgs-settings-title" class="settings-title">Settings</h2>
-            <kbd class="kbd settings-shortcut-badge">${formatShortcutLabel('Mod+,')}</kbd>
+            <kbd class="kbd settings-shortcut-badge">${escapeHtml(formatShortcutLabel('Mod+,'))}</kbd>
           </div>
           <div class="settings-header-actions">
             <button type="button" class="mini-pill-btn" data-action="export-settings" aria-label="Export settings JSON">Export JSON</button>
@@ -2137,17 +2222,8 @@ export class SettingsModal {
       },
       true,
     );
-    this.listen(this.el, 'click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
-
     this.listen(this.el, 'keydown', (e) => {
-      if (e.key === 'Escape' && this.openState && !e.defaultPrevented) {
-        consumeEscapeEvent(e);
-        this.handleEscape();
-      }
+      this.handleScopedEscapeEvent(e);
     });
 
     this.listen(this.el.querySelector('[data-action="close-settings"]'), 'click', () => {
@@ -2183,7 +2259,8 @@ export class SettingsModal {
     // Boolean switches
     this.el.querySelectorAll<HTMLButtonElement>('[data-setting]').forEach((btn) => {
       this.listen(btn, 'click', () => {
-        const key = btn.dataset.setting as keyof StudioSettings;
+        const key = btn.dataset.setting as keyof StudioSettings | undefined;
+        if (!key) return;
         const cur = settingsStore.get();
         const next = !Boolean(cur[key]);
         if (key !== 'soundEnabled') {
@@ -2283,7 +2360,7 @@ export class SettingsModal {
             const nextQuota = Number(val) as CacheQuotaMb;
             settingsStore.update({ cacheQuotaMb: nextQuota });
             void syncServerCacheQuota(nextQuota).then(() => {
-              if (this.openState) void this.refreshDiagnostics();
+              if (!this.destroyed && this.openState) void this.refreshDiagnostics();
             });
             break;
           }
@@ -2561,6 +2638,7 @@ export class SettingsModal {
     });
     this.listen(this.el.querySelector('[data-action="clear-tng-key"]'), 'click', () => {
       setTngSessionApiKey('');
+      this.resetTngKeyInputState();
       uisfx.play('select');
       this.opts.onNotify?.('IllustrisTNG API key forgotten', 'Removed from browser storage');
       this.syncKeyBadges();
@@ -2662,7 +2740,7 @@ export class SettingsModal {
     this.listen(this.el.querySelector('[data-action="clear-ai-key"]'), 'click', () => {
       const provider = settingsStore.get().aiProvider;
       clearAiProviderApiKey(provider);
-      if (aiKeyInput) aiKeyInput.value = '';
+      this.resetAiKeyInputState();
       uisfx.play('select');
       this.opts.onNotify?.(
         `${AI_PROVIDER_DEFAULTS[provider].shortLabel} API key cleared`,
@@ -2732,15 +2810,20 @@ export class SettingsModal {
       const file = importInput.files?.[0];
       importInput.value = '';
       if (!file) return;
+      if (typeof file.size === 'number' && file.size > 5 * 1024 * 1024) {
+        this.opts.onNotify?.('Import failed', 'Settings file exceeds 5 MB limit');
+        return;
+      }
       try {
         const text = await file.text();
+        if (this.destroyed) return;
         const res = settingsStore.importJson(text);
         if (res.ok) {
           uisfx.play('select');
           const imported = settingsStore.get();
           if (res.appliedKeys.includes('cacheQuotaMb')) {
             void syncServerCacheQuota(imported.cacheQuotaMb).then(() => {
-              if (this.openState) void this.refreshDiagnostics();
+              if (!this.destroyed && this.openState) void this.refreshDiagnostics();
             });
           }
           if (res.appliedKeys.includes('backendModeByToolkit')) {
@@ -2751,7 +2834,9 @@ export class SettingsModal {
           this.opts.onNotify?.('Import failed', res.error ?? 'Invalid settings JSON');
         }
       } catch {
-        this.opts.onNotify?.('Import failed', 'Could not read selected file');
+        if (!this.destroyed) {
+          this.opts.onNotify?.('Import failed', 'Could not read selected file');
+        }
       }
     });
 
@@ -2775,7 +2860,9 @@ export class SettingsModal {
 
     this.listen(this.el.querySelector('[data-action="reset-display"]'), 'click', () => {
       uisfx.play('select');
-      window.dispatchEvent(new CustomEvent(RESET_DISPLAY_EVENT));
+      if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+        window.dispatchEvent(new CustomEvent(RESET_DISPLAY_EVENT));
+      }
       this.opts.onNotify?.('Display settings restored to defaults');
     });
 
@@ -2790,9 +2877,9 @@ export class SettingsModal {
           btn.classList.add('is-armed');
           const prevTimer = this.resetConfirmTimers.get(btn);
           if (prevTimer !== undefined) {
-            window.clearTimeout(prevTimer);
+            this.clearTimeoutSafe(prevTimer);
           }
-          const timer = window.setTimeout(() => {
+          const timer = this.setTimeoutSafe(() => {
             this.disarmResetButton(btn);
           }, 4000);
           this.resetConfirmTimers.set(btn, timer);
@@ -2803,13 +2890,15 @@ export class SettingsModal {
         this.disarmResetButtons();
         uisfx.play('select');
         settingsStore.reset();
-        window.dispatchEvent(new CustomEvent(RESET_DISPLAY_EVENT));
+        if (typeof window !== 'undefined' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent(RESET_DISPLAY_EVENT));
+        }
         store.patch({ swapPanes: false });
         setPreferLocalOfflinePacks(true);
         this.syncOfflineDataPacksUI();
         this.resetBackendModes();
         void syncServerCacheQuota(settingsStore.get().cacheQuotaMb).then(() => {
-          if (this.openState) void this.refreshDiagnostics();
+          if (!this.destroyed && this.openState) void this.refreshDiagnostics();
         });
         this.opts.onNotify?.('Settings restored to defaults', 'All categories reset');
       });
@@ -2819,7 +2908,7 @@ export class SettingsModal {
   private disarmResetButton(btn: HTMLButtonElement): void {
     const timer = this.resetConfirmTimers?.get(btn);
     if (timer !== undefined) {
-      window.clearTimeout(timer);
+      this.clearTimeoutSafe(timer);
       this.resetConfirmTimers.delete(btn);
     }
     delete btn.dataset.resetArmed;
@@ -2830,15 +2919,30 @@ export class SettingsModal {
   }
 
   private disarmResetButtons(): void {
+    if (this.resetConfirmTimers) {
+      for (const [btn, timer] of this.resetConfirmTimers) {
+        this.clearTimeoutSafe(timer);
+        delete btn.dataset.resetArmed;
+        btn.classList.remove('is-armed');
+        if (btn.dataset.origLabel) {
+          btn.textContent = btn.dataset.origLabel;
+        }
+      }
+      this.resetConfirmTimers.clear();
+    }
     this.el?.querySelectorAll?.<HTMLButtonElement>('[data-action="reset-settings"]')?.forEach((btn) => {
-      this.disarmResetButton(btn);
+      delete btn.dataset.resetArmed;
+      btn.classList.remove('is-armed');
+      if (btn.dataset.origLabel) {
+        btn.textContent = btn.dataset.origLabel;
+      }
     });
   }
 
   private clearAllCopyButtonTimers(): void {
     if (!this.copyBtnTimers) return;
     for (const [btn, timer] of this.copyBtnTimers.entries()) {
-      window.clearTimeout(timer);
+      this.clearTimeoutSafe(timer);
       if (btn.dataset.origLabel) {
         btn.textContent = btn.dataset.origLabel;
       }
@@ -2857,8 +2961,9 @@ export class SettingsModal {
       }
     }
     if (typeof document !== 'undefined' && typeof document.execCommand === 'function') {
+      let ta: HTMLTextAreaElement | null = null;
       try {
-        const ta = document.createElement('textarea');
+        ta = document.createElement('textarea');
         ta.value = text;
         ta.setAttribute('readonly', '');
         ta.style.position = 'fixed';
@@ -2867,10 +2972,11 @@ export class SettingsModal {
         document.body?.appendChild(ta);
         ta.select();
         const ok = document.execCommand('copy');
-        ta.remove();
         return Boolean(ok);
       } catch {
         return false;
+      } finally {
+        ta?.remove();
       }
     }
     return false;
@@ -2888,11 +2994,11 @@ export class SettingsModal {
     }
     const prevTimer = this.copyBtnTimers.get(btn);
     if (prevTimer !== undefined) {
-      window.clearTimeout(prevTimer);
+      this.clearTimeoutSafe(prevTimer);
     }
     btn.textContent = copiedLabel;
     btn.classList.add('is-copied');
-    const timer = window.setTimeout(() => {
+    const timer = this.setTimeoutSafe(() => {
       this.copyBtnTimers.delete(btn);
       if (this.destroyed) return;
       btn.textContent = btn.dataset.origLabel || fallbackOrig;
@@ -2931,9 +3037,16 @@ export class SettingsModal {
     void cancelDesktopOpenRouterOAuthListener(listenerId);
   }
 
+  private resetTngKeyInputState(): void {
+    const tngInput = this.el?.querySelector?.<HTMLInputElement>('[data-slot="tng-key-input"]');
+    if (tngInput) {
+      tngInput.value = '';
+    }
+  }
+
   private resetAiKeyInputState(): void {
-    const aiKeyInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-key-input"]');
-    const toggleKeyVisBtn = this.el.querySelector<HTMLButtonElement>(
+    const aiKeyInput = this.el?.querySelector?.<HTMLInputElement>('[data-slot="ai-key-input"]');
+    const toggleKeyVisBtn = this.el?.querySelector?.<HTMLButtonElement>(
       '[data-action="toggle-ai-key-vis"]',
     );
     this.aiKeyVisible = false;
@@ -2950,7 +3063,7 @@ export class SettingsModal {
   private abortAiTestProbe(): void {
     this.aiTestAbort?.abort();
     this.aiTestAbort = null;
-    const btn = this.el.querySelector<HTMLButtonElement>('[data-action="test-ai-connection"]');
+    const btn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="test-ai-connection"]');
     if (btn) btn.disabled = false;
   }
 
@@ -2971,6 +3084,7 @@ export class SettingsModal {
   }
 
   private async testAiProviderConnection(): Promise<void> {
+    if (this.destroyed) return;
     this.aiTestAbort?.abort();
     const controller = new AbortController();
     this.aiTestAbort = controller;
@@ -3003,15 +3117,16 @@ export class SettingsModal {
           ...(useServerEnv ? { use_server_env: true } : {}),
         }),
       });
-      const data = (await res.json().catch(() => ({}))) as AiProxyTestPayload;
-      if (controller.signal.aborted) return;
+      const raw = await res.json().catch(() => ({}));
+      if (controller.signal.aborted || this.destroyed) return;
+      const data = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as AiProxyTestPayload;
 
       if (!res.ok) {
         this.setAiTestFeedback(data.error || `HTTP ${res.status}`, 'err');
         return;
       }
 
-      const lat = typeof data.latency_ms === 'number' ? `${data.latency_ms} ms` : '';
+      const lat = typeof data.latency_ms === 'number' && Number.isFinite(data.latency_ms) ? `${data.latency_ms} ms` : '';
       if (data.ok) {
         this.setAiTestFeedback(lat ? `${data.message || 'Connected'}, ${lat}` : (data.message || 'Connected'), 'ok');
       } else {
@@ -3019,12 +3134,12 @@ export class SettingsModal {
         this.setAiTestFeedback(lat && data.status !== 'missing_key' ? `${msg}, ${lat}` : msg, 'err');
       }
     } catch (err) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || this.destroyed) return;
       this.setAiTestFeedback(err instanceof Error ? err.message : 'Probe failed', 'err');
     } finally {
       if (this.aiTestAbort === controller) {
         this.aiTestAbort = null;
-        if (btn) btn.disabled = false;
+        if (btn && !this.destroyed) btn.disabled = false;
       }
     }
   }
@@ -3106,6 +3221,7 @@ export class SettingsModal {
     const active = settings.aiProvider;
     const def = AI_PROVIDER_DEFAULTS[active];
     const profile = settings.aiProfiles[active];
+    if (!def || !profile) return;
 
     // Profile cards
     for (const p of AI_PROVIDER_ORDER) {
@@ -3338,13 +3454,14 @@ export class SettingsModal {
   }
 
   private async runBackendInstall(pkgId: string): Promise<void> {
+    if (this.destroyed) return;
     const pkg = this.backendsPayload?.packages.find((p) => p.id === pkgId);
     const name = pkg?.name ?? pkgId;
     this.backendInstall = { id: pkgId, line: 'Starting pip', running: true };
     this.renderBackendsList();
     let lastLog: string | null = null;
     const showLine = (line: string) => {
-      if (this.backendInstall?.id !== pkgId) return;
+      if (this.destroyed || this.backendInstall?.id !== pkgId) return;
       this.backendInstall.line = line;
       this.el.querySelectorAll<HTMLElement>('[data-backend-progress]').forEach((el) => {
         if (el.dataset.backendProgress === pkgId) el.textContent = line;
@@ -3356,13 +3473,16 @@ export class SettingsModal {
         lastLog = line;
         showLine(line);
       });
+      if (this.destroyed) return;
       ok = result.ok;
       if (!ok) showLine(installFailureLine(result, lastLog));
       this.opts.onNotify?.(ok ? `Installed ${name}` : `Install failed: ${name}`, ok ? undefined : this.backendInstall?.line);
     } catch (err) {
+      if (this.destroyed) return;
       showLine(err instanceof Error ? err.message : String(err));
       this.opts.onNotify?.(`Install failed: ${name}`, this.backendInstall?.line);
     }
+    if (this.destroyed) return;
     if (this.backendInstall?.id === pkgId) this.backendInstall.running = false;
     if (ok) {
       this.backendInstall = null;
@@ -3379,6 +3499,10 @@ export class SettingsModal {
   private async syncImportedBackendModes(
     modes: Record<string, BackendExecutionMode>,
   ): Promise<void> {
+    if (this.destroyed || !modes || typeof modes !== 'object' || Array.isArray(modes)) return;
+    this.syncModesAbort?.abort();
+    const syncCtrl = new AbortController();
+    this.syncModesAbort = syncCtrl;
     for (const ctrl of this.backendModeAborts.values()) {
       ctrl.abort();
     }
@@ -3394,7 +3518,7 @@ export class SettingsModal {
     if (this.backendsPayload) {
       this.backendsPayload.modes = { ...cleanModes };
       for (const pkg of this.backendsPayload.packages) {
-        const nk = pkg.id.trim().toLowerCase();
+        const nk = (pkg.id ?? '').trim().toLowerCase();
         const mode: BackendExecutionMode = Object.prototype.hasOwnProperty.call(cleanModes, nk)
           ? cleanModes[nk]
           : 'auto';
@@ -3410,7 +3534,9 @@ export class SettingsModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ reset: true }),
+        signal: syncCtrl.signal,
       });
+      if (this.destroyed || syncCtrl.signal.aborted) return;
       if (!resetResp.ok) {
         this.opts.onNotify?.('Imported locally', 'Server backend mode sync returned an error');
         return;
@@ -3420,18 +3546,27 @@ export class SettingsModal {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ toolkit, mode }),
+          signal: syncCtrl.signal,
         });
+        if (this.destroyed || syncCtrl.signal.aborted) return;
         if (!resp.ok) {
           this.opts.onNotify?.('Imported locally', 'Server backend mode sync returned an error');
           return;
         }
       }
     } catch {
+      if (this.destroyed || syncCtrl.signal.aborted) return;
       this.opts.onNotify?.('Imported locally', 'Server unreachable while syncing backend modes');
+    } finally {
+      if (this.syncModesAbort === syncCtrl) {
+        this.syncModesAbort = null;
+      }
     }
   }
 
   private resetBackendModes(): void {
+    this.syncModesAbort?.abort();
+    this.syncModesAbort = null;
     for (const ctrl of this.backendModeAborts.values()) {
       ctrl.abort();
     }
@@ -3465,11 +3600,13 @@ export class SettingsModal {
       body: JSON.stringify({ reset: true }),
     })
       .then((resp) => {
+        if (this.destroyed) return;
         if (!resp.ok) {
           this.opts.onNotify?.('Reset locally', 'Server backend mode reset returned an error');
         }
       })
       .catch(() => {
+        if (this.destroyed) return;
         this.opts.onNotify?.('Reset locally', 'Server unreachable while resetting backend modes');
       });
   }
@@ -3478,7 +3615,9 @@ export class SettingsModal {
     pkgId: string,
     mode: BackendExecutionMode,
   ): Promise<void> {
+    if (this.destroyed) return;
     const normId = pkgId.trim().toLowerCase();
+    if (!normId || (mode !== 'auto' && mode !== 'upstream' && mode !== 'preview')) return;
     const prevMode = settingsStore.getBackendMode(normId);
     if (this.backendsPayload) {
       this.backendsPayload.modes = {
@@ -3486,7 +3625,7 @@ export class SettingsModal {
         [normId]: mode,
       };
       const target = this.backendsPayload.packages.find(
-        (p) => p.id.trim().toLowerCase() === normId,
+        (p) => (p.id ?? '').trim().toLowerCase() === normId,
       );
       if (target) {
         target.mode = mode;
@@ -3513,12 +3652,12 @@ export class SettingsModal {
         body: JSON.stringify({ toolkit: normId, mode }),
         signal: ctrl.signal,
       });
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.destroyed) return;
       if (!resp.ok) {
         this.opts.onNotify?.('Saved locally', 'Server backend mode sync returned an error');
       }
     } catch {
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.destroyed) return;
       this.opts.onNotify?.('Saved locally', 'Server unreachable while saving backend mode');
     } finally {
       if (this.backendModeAborts.get(normId) === ctrl) {
@@ -3529,6 +3668,7 @@ export class SettingsModal {
   }
 
   async refreshBackendsStatus(forceRefresh = false): Promise<void> {
+    if (this.destroyed) return;
     this.backendsAbort?.abort();
     const controller = new AbortController();
     this.backendsAbort = controller;
@@ -3548,23 +3688,34 @@ export class SettingsModal {
         refresh: forceRefresh,
         signal: controller.signal,
       });
-      if (controller.signal.aborted) return;
-      this.backendsPayload = {
+      if (controller.signal.aborted || this.destroyed) return;
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('Invalid backend status payload');
+      }
+      const packages = Array.isArray(data.packages)
+        ? data.packages.filter(
+            (p): p is BackendPackageStatusItem =>
+              Boolean(p && typeof p === 'object' && typeof p.id === 'string'),
+          )
+        : [];
+      const sanitizedPayload: BackendsStatusPayload = {
         ...data,
-        packages: Array.isArray(data.packages) ? data.packages : [],
+        packages,
       };
-      const hasManagedEnv = this.backendsPayload.packages.some((p) => Boolean(p.env_group));
+      this.backendsPayload = sanitizedPayload;
+      const hasManagedEnv = packages.some((p) => Boolean(p.env_group));
       this.backendsError = data.probe_error ?? (!hasManagedEnv ? (data.probe_warning ?? null) : null);
-      setCachedBackendsStatus(data);
+      setCachedBackendsStatus(sanitizedPayload);
 
       // Merge server-persisted modes into local settings store without clobbering local overrides
-      if (data.modes && typeof data.modes === 'object') {
+      if (data.modes && typeof data.modes === 'object' && !Array.isArray(data.modes)) {
         const localModes = settingsStore.get().backendModeByToolkit;
         const merged: Record<string, BackendExecutionMode> = { ...localModes };
         let changed = false;
         for (const [k, v] of Object.entries(data.modes)) {
           const nk = k.trim().toLowerCase();
           if (!nk || this.pendingBackendModeKeys.has(nk)) continue;
+          if (v !== 'auto' && v !== 'upstream' && v !== 'preview') continue;
           if (!(nk in localModes) && merged[nk] !== v) {
             merged[nk] = v;
             changed = true;
@@ -3578,7 +3729,7 @@ export class SettingsModal {
       this.renderBackendsEnvSummary();
       this.renderBackendsList();
     } catch (err) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || this.destroyed) return;
       this.backendsError =
         err instanceof Error
           ? `Backend status probe unavailable (${err.message}).`
@@ -3589,7 +3740,7 @@ export class SettingsModal {
       if (this.backendsAbort === controller) {
         this.backendsAbort = null;
         this.backendsLoading = false;
-        if (refreshBtn) refreshBtn.disabled = false;
+        if (refreshBtn && !this.destroyed) refreshBtn.disabled = false;
       }
     }
   }
@@ -3692,10 +3843,11 @@ export class SettingsModal {
       ? this.backendsPayload.packages
       : [];
     const filtered = packages.filter((pkg) => {
+      if (!pkg || typeof pkg !== 'object') return false;
       if (this.backendsFilterStatus === 'installed' && !pkg.installed) return false;
       if (this.backendsFilterStatus === 'preview' && pkg.installed) return false;
       if (!q) return true;
-      const hay = `${pkg.id} ${pkg.toolkit_id} ${pkg.name} ${pkg.category} ${pkg.import_name} ${pkg.pip_package}`.toLowerCase();
+      const hay = `${pkg.id ?? ''} ${pkg.toolkit_id ?? ''} ${pkg.name ?? ''} ${pkg.category ?? ''} ${pkg.import_name ?? ''} ${pkg.pip_package ?? ''}`.toLowerCase();
       return hay.includes(q);
     });
 
@@ -3707,7 +3859,12 @@ export class SettingsModal {
 
     listEl.innerHTML = filtered
       .map((pkg) => {
-        const normKey = pkg.id.trim().toLowerCase();
+        const pkgId = typeof pkg.id === 'string' ? pkg.id : '';
+        const pkgName = typeof pkg.name === 'string' ? pkg.name : pkgId;
+        const pkgCat = typeof pkg.category === 'string' ? pkg.category : '';
+        const pkgImport = typeof pkg.import_name === 'string' ? pkg.import_name : '';
+        const pkgPip = typeof pkg.pip_package === 'string' ? pkg.pip_package : '';
+        const normKey = pkgId.trim().toLowerCase();
         const upstreamState = backendUpstreamState(pkg);
         const modeOverride = Object.prototype.hasOwnProperty.call(localModes, normKey)
           ? localModes[normKey]
@@ -3728,19 +3885,19 @@ export class SettingsModal {
           ? ' data-tooltip="Installed; the toolkit still runs the built-in engine"'
           : '';
         const cmd = this.resolveCommandForPackage(pkg);
-        const install = this.backendInstall?.id === pkg.id ? this.backendInstall : null;
+        const install = this.backendInstall?.id === pkgId ? this.backendInstall : null;
         const installBtn = canInstallBackend(pkg)
           ? `<button
                 type="button"
                 class="mini-pill-btn settings-backend-install-btn"
                 data-action="install-backend"
-                data-backend-id="${escapeHtml(pkg.id)}"
+                data-backend-id="${escapeHtml(pkgId)}"
                 data-tooltip="Run ${escapeHtml(pkg.install_cmd)} in the server environment"
                 ${this.backendInstall?.running ? 'disabled' : ''}
               >${install?.running ? 'Installing' : 'Install'}</button>`
           : '';
         const progress = install
-          ? `<div class="settings-backend-progress mono" role="status" data-backend-progress="${escapeHtml(pkg.id)}">${escapeHtml(install.line)}</div>`
+          ? `<div class="settings-backend-progress mono" role="status" data-backend-progress="${escapeHtml(pkgId)}">${escapeHtml(install.line)}</div>`
           : '';
         const cmdBtnLabel =
           this.backendsCmdFlavor === 'upgrade'
@@ -3750,26 +3907,26 @@ export class SettingsModal {
               : 'Copy pip';
 
         return `
-          <div class="settings-backend-item" role="listitem" data-backend-row="${escapeHtml(pkg.id)}">
+          <div class="settings-backend-item" role="listitem" data-backend-row="${escapeHtml(pkgId)}">
             <div class="settings-backend-main">
               <div class="settings-backend-head">
-                <span class="settings-backend-name">${escapeHtml(pkg.name)}</span>
-                <span class="settings-backend-cat">${escapeHtml(pkg.category)}</span>
-                <span class="settings-backend-badge ${statusClass}" data-backend-status="${escapeHtml(pkg.id)}"${statusTip}>${escapeHtml(statusText)}</span>
+                <span class="settings-backend-name">${escapeHtml(pkgName)}</span>
+                <span class="settings-backend-cat">${escapeHtml(pkgCat)}</span>
+                <span class="settings-backend-badge ${statusClass}" data-backend-status="${escapeHtml(pkgId)}"${statusTip}>${escapeHtml(statusText)}</span>
               </div>
               <div class="settings-backend-meta mono">
-                <span>${pkg.kind === 'binary' ? 'CLI' : 'import'} ${escapeHtml(pkg.import_name)}</span>
+                <span>${pkg.kind === 'binary' ? 'CLI' : 'import'} ${escapeHtml(pkgImport)}</span>
                 <span class="settings-backend-sep" aria-hidden="true">/</span>
-                <span>${escapeHtml(pkg.pip_package)}</span>
+                <span>${escapeHtml(pkgPip)}</span>
               </div>
             </div>
             <div class="settings-backend-actions">
-              <div class="segmented settings-seg settings-backend-mode-seg" role="group" aria-label="Execution mode for ${escapeHtml(pkg.name)}">
+              <div class="segmented settings-seg settings-backend-mode-seg" role="group" aria-label="Execution mode for ${escapeHtml(pkgName)}">
                 <button
                   type="button"
                   class="segmented-btn${activeMode === 'auto' ? ' active' : ''}"
                   data-backend-mode-btn
-                  data-backend-id="${escapeHtml(pkg.id)}"
+                  data-backend-id="${escapeHtml(pkgId)}"
                   data-backend-mode="auto"
                   aria-pressed="${activeMode === 'auto' ? 'true' : 'false'}"
                   data-tooltip="Use native upstream when installed, otherwise built-in preview"
@@ -3778,7 +3935,7 @@ export class SettingsModal {
                   type="button"
                   class="segmented-btn${activeMode === 'upstream' ? ' active' : ''}"
                   data-backend-mode-btn
-                  data-backend-id="${escapeHtml(pkg.id)}"
+                  data-backend-id="${escapeHtml(pkgId)}"
                   data-backend-mode="upstream"
                   aria-pressed="${activeMode === 'upstream' ? 'true' : 'false'}"
                   ${upstreamState.disabled ? 'aria-disabled="true"' : ''}
@@ -3788,7 +3945,7 @@ export class SettingsModal {
                   type="button"
                   class="segmented-btn${activeMode === 'preview' ? ' active' : ''}"
                   data-backend-mode-btn
-                  data-backend-id="${escapeHtml(pkg.id)}"
+                  data-backend-id="${escapeHtml(pkgId)}"
                   data-backend-mode="preview"
                   aria-pressed="${activeMode === 'preview' ? 'true' : 'false'}"
                   data-tooltip="Force fast built-in Rust preview solver"
@@ -3941,9 +4098,14 @@ export class SettingsModal {
     );
     if (expRange) expRange.value = String(settings.viewportExposure);
     const expVal = this.el.querySelector<HTMLElement>('[data-slot="viewport-exposure-val"]');
-    if (expVal) expVal.textContent = `${settings.viewportExposure.toFixed(2)}x`;
+    if (expVal) {
+      const expNum = Number.isFinite(settings.viewportExposure) ? settings.viewportExposure : 1;
+      expVal.textContent = `${expNum.toFixed(2)}x`;
+    }
 
-    const uiBrightPct = Math.round(settings.uiBrightness * 100);
+    const uiBrightPct = Number.isFinite(settings.uiBrightness)
+      ? Math.round(settings.uiBrightness * 100)
+      : 100;
     const uiBrightRange = this.el.querySelector<HTMLInputElement>(
       '[data-setting-range="uiBrightness"]',
     );
@@ -4037,6 +4199,7 @@ export class SettingsModal {
   }
 
   private async refreshDiagnostics(): Promise<void> {
+    if (this.destroyed) return;
     this.diagAbort?.abort();
     const controller = new AbortController();
     this.diagAbort = controller;
@@ -4059,7 +4222,8 @@ export class SettingsModal {
       try {
         const res = await fetch(`${API_BASE}${path}`, { signal });
         if (!res.ok) return null;
-        return (await res.json()) as T;
+        const json = await res.json();
+        return json && typeof json === 'object' && !Array.isArray(json) ? (json as T) : null;
       } catch {
         return null;
       }
@@ -4070,7 +4234,7 @@ export class SettingsModal {
       fetchJson<TngSimulationsPayload>('/api/tng/simulations'),
       fetchJson<TelemetryPayload>('/api/telemetry'),
     ]);
-    if (signal.aborted) return;
+    if (signal.aborted || this.destroyed) return;
 
     // 1. Ask Endpoint Status
     if (chat) {
@@ -4080,8 +4244,10 @@ export class SettingsModal {
         'chat-model',
         `Model: ${chat.model || 'local-physics'}, Burst: ${chat.burst_remaining ?? 0}/${chat.burst_limit ?? 0}`,
       );
-      const used = Number(chat.client_daily_used ?? 0);
-      const limit = Math.max(1, Number(chat.client_daily_limit ?? 50));
+      const usedRaw = Number(chat.client_daily_used ?? 0);
+      const used = Number.isFinite(usedRaw) && usedRaw >= 0 ? usedRaw : 0;
+      const limitRaw = Number(chat.client_daily_limit ?? 50);
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 50;
       const pct = Math.max(0, Math.min(100, Math.round((used / limit) * 100)));
       setText('chat-quota-text', `${used} / ${limit} today`);
       const fill = this.el.querySelector<HTMLElement>('[data-diag="chat-quota-fill"]');
@@ -4144,12 +4310,19 @@ export class SettingsModal {
       const total = hits + misses;
       const hitRate =
         total > 0 ? `${Math.round((hits / total) * 100)}% (${hits}/${total})` : 'Warm standby';
-      const diskMb = typeof tel.cache_mb === 'number' ? tel.cache_mb.toFixed(1) : '0.0';
+      const diskMb =
+        typeof tel.cache_mb === 'number' && Number.isFinite(tel.cache_mb)
+          ? tel.cache_mb.toFixed(1)
+          : '0.0';
       const files = tel.cache_files ?? 0;
-      const rss = typeof tel.rss_mb === 'number' ? `${Math.round(tel.rss_mb)} MB` : '—';
-      const cores = tel.cpu_cores ?? navigator.hardwareConcurrency ?? 8;
+      const rss =
+        typeof tel.rss_mb === 'number' && Number.isFinite(tel.rss_mb)
+          ? `${Math.round(tel.rss_mb)} MB`
+          : '—';
+      const cores =
+        tel.cpu_cores ?? (typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : undefined) ?? 8;
       const uptime = formatDuration(tel.uptime_sec);
-      const modeLabel = escapeHtml(tel.engine_mode || 'rust-engine');
+      const modeLabel = typeof tel.engine_mode === 'string' && tel.engine_mode ? tel.engine_mode : 'rust-engine';
 
       setPill('engine-mode-badge', modeLabel, 'on');
       setText('cache-hit-rate', hitRate);
@@ -4165,12 +4338,17 @@ export class SettingsModal {
     }
 
     // 4. Offline Data Packs & Local Cache Summary
-    const offlineStatus = await probeOfflinePacksStatus(API_BASE, fetch, signal, tel);
-    if (signal.aborted) return;
-    this.syncOfflineDataPacksUI(offlineStatus);
+    try {
+      const offlineStatus = await probeOfflinePacksStatus(API_BASE, fetch, signal, tel);
+      if (signal.aborted || this.destroyed) return;
+      this.syncOfflineDataPacksUI(offlineStatus);
+    } catch {
+      // Offline probe failures stay non-fatal
+    }
   }
 
   private async runLocalProviderDetection(): Promise<void> {
+    if (this.destroyed) return;
     this.detectAbort?.abort();
     const controller = new AbortController();
     this.detectAbort = controller;
@@ -4184,7 +4362,7 @@ export class SettingsModal {
 
     try {
       const detected = await detectLocalAiProviders(API_BASE, fetch, controller.signal);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || this.destroyed) return;
       if (this.detectAbort === controller) {
         this.detectAbort = null;
         if (detectBtn) detectBtn.disabled = false;
@@ -4194,7 +4372,7 @@ export class SettingsModal {
       this.renderDetectedBadges(detected);
       this.syncKeyBadges();
     } catch {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || this.destroyed) return;
       if (this.detectAbort === controller) {
         this.detectAbort = null;
         if (detectBtn) detectBtn.disabled = false;
@@ -4207,7 +4385,7 @@ export class SettingsModal {
     } finally {
       if (this.detectAbort === controller) {
         this.detectAbort = null;
-        if (detectBtn) detectBtn.disabled = false;
+        if (detectBtn && !this.destroyed) detectBtn.disabled = false;
       }
     }
   }
@@ -4263,12 +4441,19 @@ export class SettingsModal {
     };
 
     const serverEnvAllowed = detected.server_env_allowed !== false;
+    const envKeys = detected.env_keys ?? {
+      anthropic: false,
+      openai: false,
+      gemini: false,
+      openrouter: false,
+      tng: false,
+    };
     const envActiveNames: string[] = [];
-    if (detected.env_keys.anthropic) envActiveNames.push('Anthropic');
-    if (detected.env_keys.openai) envActiveNames.push('OpenAI');
-    if (detected.env_keys.gemini) envActiveNames.push('Gemini');
-    if (detected.env_keys.openrouter) envActiveNames.push('OpenRouter');
-    if (detected.env_keys.tng) envActiveNames.push('TNG');
+    if (envKeys.anthropic) envActiveNames.push('Anthropic');
+    if (envKeys.openai) envActiveNames.push('OpenAI');
+    if (envKeys.gemini) envActiveNames.push('Gemini');
+    if (envKeys.openrouter) envActiveNames.push('OpenRouter');
+    if (envKeys.tng) envActiveNames.push('TNG');
 
     updateBadge(
       'env',
@@ -4280,20 +4465,23 @@ export class SettingsModal {
       envActiveNames.length > 0 && serverEnvAllowed,
     );
 
-    const ollamaCount = detected.ollama.models.length;
+    const ollamaModels = Array.isArray(detected.ollama?.models) ? detected.ollama.models : [];
+    const ollamaReachable = Boolean(detected.ollama?.reachable);
+    const ollamaCount = ollamaModels.length;
     updateBadge(
       'ollama',
-      detected.ollama.reachable
+      ollamaReachable
         ? `Ollama (${ollamaCount} ${ollamaCount === 1 ? 'model' : 'models'})`
         : 'Ollama (Offline)',
-      detected.ollama.reachable,
+      ollamaReachable,
     );
 
     const useOllamaBtn = this.el.querySelector<HTMLButtonElement>('[data-action="use-detected-ollama"]');
     if (useOllamaBtn) {
-      useOllamaBtn.hidden = !detected.ollama.reachable;
+      useOllamaBtn.hidden = !ollamaReachable;
     }
 
+    const localClis = Array.isArray(detected.local_clis) ? detected.local_clis : [];
     const cliLabelMap: Array<[string, string]> = [
       ['claude', 'Claude CLI'],
       ['codex', 'Codex CLI'],
@@ -4301,7 +4489,7 @@ export class SettingsModal {
       ['vllm', 'vLLM CLI'],
     ];
     for (const [id, label] of cliLabelMap) {
-      const avail = detected.local_clis.some((c) => c.id === id && c.available);
+      const avail = localClis.some((c) => c && c.id === id && c.available);
       updateBadge(id, avail ? `${label} Ready` : label, avail);
     }
 
@@ -4315,15 +4503,15 @@ export class SettingsModal {
             : `Env keys locked (${envActiveNames.join(', ')}; set CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)`,
         );
       }
-      if (detected.ollama.reachable) {
+      if (ollamaReachable) {
         summaryParts.push(
           ollamaCount > 0
-            ? `Ollama models: ${detected.ollama.models.slice(0, 3).join(', ')}`
+            ? `Ollama models: ${ollamaModels.slice(0, 3).join(', ')}`
             : 'Ollama reachable (no models pulled)',
         );
       }
       const cliReady = cliLabelMap
-        .filter(([id]) => detected.local_clis.some((c) => c.id === id && c.available))
+        .filter(([id]) => localClis.some((c) => c && c.id === id && c.available))
         .map(([, lbl]) => lbl);
       if (cliReady.length > 0) summaryParts.push(`CLIs: ${cliReady.join(', ')}`);
       statusEl.textContent =
@@ -4336,6 +4524,7 @@ export class SettingsModal {
   }
 
   private async startOpenRouterOAuth(): Promise<void> {
+    if (this.destroyed) return;
     const statusEl = this.el.querySelector<HTMLElement>('[data-slot="ai-detect-status"]');
     try {
       if (isTauriRuntime()) {
@@ -4343,13 +4532,18 @@ export class SettingsModal {
           apiBase: API_BASE,
           onNotify: this.opts.onNotify,
           onStatus: (msg) => {
-            if (statusEl) statusEl.textContent = msg;
+            if (!this.destroyed && statusEl) statusEl.textContent = msg;
           },
           onListenerStarted: (id) => {
+            if (this.destroyed) {
+              void cancelDesktopOpenRouterOAuthListener(id);
+              return;
+            }
             this.desktopOAuthListenerId = id;
           },
         });
         this.desktopOAuthListenerId = null;
+        if (this.destroyed) return;
         if (result.status === 'completed') {
           if (statusEl) statusEl.textContent = 'Signed in with OpenRouter.';
           this.syncKeyBadges();
@@ -4359,7 +4553,11 @@ export class SettingsModal {
         return;
       }
 
+      if (typeof window === 'undefined' || !window.location) {
+        throw new Error('Browser location unavailable for OpenRouter OAuth redirect.');
+      }
       const { verifier, challenge } = await createPkcePair(64);
+      if (this.destroyed) return;
       const state = generateOAuthState();
       const callbackUrl = `${window.location.origin}${window.location.pathname}`;
       const authUrl = buildOpenRouterAuthUrl(callbackUrl, challenge, state);
@@ -4369,6 +4567,7 @@ export class SettingsModal {
       window.location.assign(authUrl);
     } catch (err) {
       this.desktopOAuthListenerId = null;
+      if (this.destroyed) return;
       const detail =
         err instanceof Error && err.message
           ? err.message
@@ -4386,7 +4585,21 @@ export class SettingsModal {
     if (this.destroyed) return;
     this.destroyed = true;
     this._unbindRovingTablists();
+    this.clearBackdropClickGuard();
+    this.clearDocEscapeListener();
     this.close({ silent: true });
+    this.blurFocusedDescendant();
+    this.el?.setAttribute?.('aria-hidden', 'true');
+    this.diagAbort?.abort();
+    this.diagAbort = null;
+    this.abortBackendsProbe();
+    this.abortAiTestProbe();
+    this.abortDetectProbe();
+    this.abortDesktopOAuth();
+    this.syncModesAbort?.abort();
+    this.syncModesAbort = null;
+    this.resetAiKeyInputState();
+    this.resetTngKeyInputState();
     if (Array.isArray(this.listenerCleanups)) {
       for (const cleanup of this.listenerCleanups) {
         cleanup();
