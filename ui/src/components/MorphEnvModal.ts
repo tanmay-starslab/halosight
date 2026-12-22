@@ -1,4 +1,4 @@
-import { escapeCsvCell, triggerBlobDownload } from '../lib/exportUtils';
+import { escapeCsvCell, sanitizeExportFilename, triggerBlobDownload } from '../lib/exportUtils';
 import {
   fetchEnvironmentAnalysis,
   fetchMorphologyAnalysis,
@@ -11,9 +11,65 @@ import {
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
+
+const VALID_PRESETS: ReadonlySet<MorphEnvPreset> = new Set([
+  'active',
+  'spiral_disk',
+  'elliptical_bulge',
+  'major_merger',
+]);
+const VALID_VIEWS: ReadonlySet<OpticalViewMode> = new Set(['face_on', 'edge_on']);
+const VALID_PHOT_MODES: ReadonlySet<PhotDiagramMode> = new Set(['uvj', 'cmd']);
+const VALID_TWEB_CLASSES: ReadonlySet<string> = new Set(['node', 'filament', 'sheet', 'void']);
+const MAX_CUTOUT_SIZE = 4096;
+const MAX_TWEB_GRID = 1024;
+const MAX_ERROR_LEN = 200;
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isSafeDim(n: unknown, max: number): n is number {
+  return typeof n === 'number' && Number.isInteger(n) && n >= 1 && n <= max;
+}
+
+function clampFrac(v: unknown): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return 0;
+  return Math.max(0, Math.min(1, v));
+}
+
+function fmtPct(v: unknown): string {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '\u2014';
+  return `${(clampFrac(v) * 100).toFixed(0)}%`;
+}
+
+function fmtSignedFixed(v: unknown, digits = 2): string {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '\u2014';
+  const normalized = Math.abs(v) < 1e-12 ? 0 : v;
+  return `${normalized >= 0 ? '+' : ''}${normalized.toFixed(digits)}`;
+}
+
+function fmtErrorMessage(err: unknown): string {
+  let raw = '';
+  if (err instanceof Error) {
+    raw = err.message;
+  } else if (typeof err === 'string') {
+    raw = err;
+  } else if (err && typeof err === 'object' && typeof (err as { message?: unknown }).message === 'string') {
+    raw = (err as { message: string }).message;
+  } else {
+    raw = String(err ?? 'Unknown error');
+  }
+  const clean = raw.replace(/[\r\n\t]+/g, ' ').trim();
+  if (!clean) return 'Unknown error';
+  return clean.length > MAX_ERROR_LEN ? `${clean.slice(0, MAX_ERROR_LEN)}...` : clean;
+}
+
 function csvFiniteFixed(value: unknown, digits: number): string {
   return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '';
 }
@@ -22,36 +78,38 @@ export function buildMorphEnvCsv(
   m: MorphologyAnalysisResponse,
   e: EnvironmentAnalysisResponse | null,
 ): string {
-  const mt = m.metrics;
-  const ph = m.photometry;
+  const mt = m?.metrics;
+  const ph = m?.photometry;
   const rows: Array<[string, string | number | boolean, string]> = [
-    ['source_label', m.source_label, 'label'],
-    ['sersic_n', csvFiniteFixed(mt.sersic.sersic_n, 4), 'dimensionless'],
-    ['r_half_kpc', csvFiniteFixed(mt.r_half_kpc, 4), 'kpc'],
-    ['r_petrosian_kpc', csvFiniteFixed(mt.r_petrosian_kpc, 4), 'kpc'],
-    ['concentration_C', csvFiniteFixed(mt.concentration_c, 4), 'dimensionless'],
-    ['asymmetry_A', csvFiniteFixed(mt.asymmetry_a, 4), 'dimensionless'],
-    ['smoothness_S', csvFiniteFixed(mt.smoothness_s, 4), 'dimensionless'],
-    ['gini', csvFiniteFixed(mt.gini, 4), 'dimensionless'],
-    ['m20', csvFiniteFixed(mt.m20, 4), 'dex'],
-    ['lotz08_is_merger', mt.is_merger, 'bool'],
-    ['m_r_abs', csvFiniteFixed(ph.m_r_abs, 3), 'mag'],
-    ['g_minus_r', csvFiniteFixed(ph.g_minus_r, 3), 'mag'],
-    ['u_minus_v', csvFiniteFixed(ph.u_minus_v, 3), 'mag'],
-    ['v_minus_j', csvFiniteFixed(ph.v_minus_j, 3), 'mag'],
-    ['williams09_quiescent', ph.is_quiescent_uvj, 'bool'],
+    ['source_label', m?.source_label ?? '', 'label'],
+    ['sersic_n', csvFiniteFixed(mt?.sersic?.sersic_n, 4), 'dimensionless'],
+    ['r_half_kpc', csvFiniteFixed(mt?.r_half_kpc, 4), 'kpc'],
+    ['r_petrosian_kpc', csvFiniteFixed(mt?.r_petrosian_kpc, 4), 'kpc'],
+    ['concentration_C', csvFiniteFixed(mt?.concentration_c, 4), 'dimensionless'],
+    ['asymmetry_A', csvFiniteFixed(mt?.asymmetry_a, 4), 'dimensionless'],
+    ['smoothness_S', csvFiniteFixed(mt?.smoothness_s, 4), 'dimensionless'],
+    ['gini', csvFiniteFixed(mt?.gini, 4), 'dimensionless'],
+    ['m20', csvFiniteFixed(mt?.m20, 4), 'dex'],
+    ['lotz08_is_merger', Boolean(mt?.is_merger), 'bool'],
+    ['m_r_abs', csvFiniteFixed(ph?.m_r_abs, 3), 'mag'],
+    ['g_minus_r', csvFiniteFixed(ph?.g_minus_r, 3), 'mag'],
+    ['u_minus_v', csvFiniteFixed(ph?.u_minus_v, 3), 'mag'],
+    ['v_minus_j', csvFiniteFixed(ph?.v_minus_j, 3), 'mag'],
+    ['williams09_quiescent', Boolean(ph?.is_quiescent_uvj), 'bool'],
   ];
   if (e) {
+    const eigs = Array.isArray(e.halo_eigenvalues) ? e.halo_eigenvalues : [];
+    const d = e.disperse;
     rows.push(
-      ['tweb_class', e.halo_class, 'class'],
-      ['lambda_1', csvFiniteFixed(e.halo_eigenvalues?.[0], 4), 'dimensionless'],
-      ['lambda_2', csvFiniteFixed(e.halo_eigenvalues?.[1], 4), 'dimensionless'],
-      ['lambda_3', csvFiniteFixed(e.halo_eigenvalues?.[2], 4), 'dimensionless'],
+      ['tweb_class', e.halo_class ?? '', 'class'],
+      ['lambda_1', csvFiniteFixed(eigs[0], 4), 'dimensionless'],
+      ['lambda_2', csvFiniteFixed(eigs[1], 4), 'dimensionless'],
+      ['lambda_3', csvFiniteFixed(eigs[2], 4), 'dimensionless'],
       ['tidal_shear_qR', csvFiniteFixed(e.halo_shear_qr, 4), 'dimensionless'],
-      ['disperse_d_skel', csvFiniteFixed(e.disperse.d_skel_mpc_h, 4), 'cMpc/h'],
-      ['disperse_d_node', csvFiniteFixed(e.disperse.d_node_mpc_h, 4), 'cMpc/h'],
-      ['disperse_d_minima', csvFiniteFixed(e.disperse.d_minima_mpc_h, 4), 'cMpc/h'],
-      ['delta_5', csvFiniteFixed(e.disperse.delta_5, 4), 'overdensity'],
+      ['disperse_d_skel', csvFiniteFixed(d?.d_skel_mpc_h, 4), 'cMpc/h'],
+      ['disperse_d_node', csvFiniteFixed(d?.d_node_mpc_h, 4), 'cMpc/h'],
+      ['disperse_d_minima', csvFiniteFixed(d?.d_minima_mpc_h, 4), 'cMpc/h'],
+      ['delta_5', csvFiniteFixed(d?.delta_5, 4), 'overdensity'],
     );
   }
   const lines = [
@@ -70,13 +128,18 @@ export interface MorphEnvModalOptions {
 
 type PhotDiagramMode = 'uvj' | 'cmd';
 
-function decodeBase64Bytes(b64: string): Uint8Array {
-  const bin = atob(b64);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
+function decodeBase64Bytes(b64: unknown): Uint8Array | null {
+  if (typeof b64 !== 'string' || b64.length === 0) return null;
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      out[i] = bin.charCodeAt(i);
+    }
+    return out;
+  } catch {
+    return null;
   }
-  return out;
 }
 
 function drawFivePointStar(
@@ -108,7 +171,7 @@ function drawFivePointStar(
 }
 
 export function ensureMorphEnvStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById('cgs-morph-env-styles')) return;
+  if (typeof document === 'undefined' || !document.head || document.getElementById('cgs-morph-env-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-morph-env-styles';
   style.textContent = `
@@ -613,13 +676,19 @@ export class MorphEnvModal {
   private morphData: MorphologyAnalysisResponse | null = null;
   private envData: EnvironmentAnalysisResponse | null = null;
   private decodedCutoutRgb: Uint8Array | null = null;
-  private loading = false;
 
   private hoveredGiniPt: PopulationGalaxyPoint | null = null;
   private hoveredUvjPt: PopulationGalaxyPoint | null = null;
 
   private ro: ResizeObserver | null = null;
+  private _roTargetEl: Element | null = null;
   private unsubStore: (() => void) | null = null;
+  private _unbindBackdropClick: (() => void) | null = null;
+  private _eventCleanups: Array<() => void> = [];
+  private destroyed = false;
+  private dataReqSeq = 0;
+  private morphReqSeq = 0;
+  private drawRafId: number | null = null;
 
   constructor(opts: MorphEnvModalOptions = {}) {
     ensureMorphEnvStyles();
@@ -653,7 +722,7 @@ export class MorphEnvModal {
       >
         <div class="me-header">
           <div class="me-title-group">
-            <span class="me-header-icon">${iconSvg('morph-web', 15)}</span>
+            <span class="me-header-icon" aria-hidden="true">${iconSvg('morph-web', 15)}</span>
             <h2 id="cgs-morph-env-title" class="me-title">Optical Morphology, UVJ &amp; Cosmic Web</h2>
             <span class="me-subtitle mono" data-slot="me-subtitle" role="status" aria-live="polite">CAS / Gini-M20 / Williams+09 UVJ / T-Web</span>
           </div>
@@ -774,17 +843,41 @@ export class MorphEnvModal {
     this.disperseBoxEl = this.el.querySelector('[data-slot="me-disperse-box"]')!;
   }
 
-  private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+  private cancelDrawRaf(): void {
+    if (this.drawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawRafId);
+    }
+    this.drawRafId = null;
+  }
 
-    this.el.querySelector('[data-me-close]')?.addEventListener('click', () => this.close());
+  private scheduleDrawAll(): void {
+    if (this.destroyed || !this.openState) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.drawAll();
+      return;
+    }
+    this.cancelDrawRaf();
+    this.drawRafId = requestAnimationFrame(() => {
+      this.drawRafId = null;
+      if (this.destroyed || !this.openState) return;
+      this.drawAll();
+    });
+  }
+
+  private bindEvents(): void {
+    const listen = (target: EventTarget | null, type: string, handler: EventListener) => {
+      if (!target) return;
+      target.addEventListener(type, handler);
+      this._eventCleanups.push(() => target.removeEventListener(type, handler));
+    };
+
+    this._unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
+    listen(this.el.querySelector('[data-me-close]'), 'click', () => this.close());
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-me-preset]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         const next = btn.dataset.mePreset as MorphEnvPreset;
-        if (!next) return;
+        if (!next || !VALID_PRESETS.has(next)) return;
         this.preset = next;
         this.syncHeaderButtons();
         uisfx.play('select');
@@ -793,9 +886,9 @@ export class MorphEnvModal {
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-me-view]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         const next = btn.dataset.meView as OpticalViewMode;
-        if (!next || next === this.view) return;
+        if (!next || !VALID_VIEWS.has(next) || next === this.view) return;
         this.view = next;
         this.syncHeaderButtons();
         uisfx.play('select');
@@ -804,9 +897,9 @@ export class MorphEnvModal {
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-me-phot]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      listen(btn, 'click', () => {
         const next = btn.dataset.mePhot as PhotDiagramMode;
-        if (!next || next === this.photMode) return;
+        if (!next || !VALID_PHOT_MODES.has(next) || next === this.photMode) return;
         this.photMode = next;
         this.hoveredUvjPt = null;
         this.syncHeaderButtons();
@@ -815,28 +908,30 @@ export class MorphEnvModal {
       });
     });
 
-    this.el.querySelector('[data-me-export-csv]')?.addEventListener('click', () => this.exportCsv());
-    this.el.querySelector('[data-me-export-png]')?.addEventListener('click', () => this.exportPng());
+    listen(this.el.querySelector('[data-me-export-csv]'), 'click', () => this.exportCsv());
+    listen(this.el.querySelector('[data-me-export-png]'), 'click', () => this.exportPng());
 
-    this.giniCanvasEl.addEventListener('mousemove', (e) => this.handleGiniHover(e));
-    this.giniCanvasEl.addEventListener('mouseleave', () => {
+    listen(this.giniCanvasEl, 'mousemove', (e) => this.handleGiniHover(e as MouseEvent));
+    listen(this.giniCanvasEl, 'mouseleave', () => {
       this.hoveredGiniPt = null;
       this.syncGiniReadout();
       this.drawGiniM20();
     });
 
-    this.uvjCanvasEl.addEventListener('mousemove', (e) => this.handleUvjHover(e));
-    this.uvjCanvasEl.addEventListener('mouseleave', () => {
+    listen(this.uvjCanvasEl, 'mousemove', (e) => this.handleUvjHover(e as MouseEvent));
+    listen(this.uvjCanvasEl, 'mouseleave', () => {
       this.hoveredUvjPt = null;
       this.syncUvjReadout();
       this.drawUvjOrCmd();
     });
 
-    this.ro = new ResizeObserver(() => {
-      if (this.openState) this.drawAll();
-    });
-    const gridEl = this.el.querySelector('.me-grid');
-    if (gridEl) this.ro.observe(gridEl);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver(() => {
+        if (!this.destroyed && this.openState) this.drawAll();
+      });
+      const gridEl = this.el.querySelector('.me-grid');
+      if (gridEl) this._roTargetEl = gridEl;
+    }
   }
 
   private syncHeaderButtons(): void {
@@ -855,12 +950,12 @@ export class MorphEnvModal {
       b.classList.toggle('active', act);
       b.setAttribute('aria-pressed', String(act));
     });
-    if (this.morphData) {
+    if (this.morphData?.photometry && this.uvjReadoutEl) {
       const p = this.morphData.photometry;
       this.uvjReadoutEl.textContent =
         this.photMode === 'uvj'
-          ? `U-V=${p.u_minus_v.toFixed(2)}, V-J=${p.v_minus_j.toFixed(2)}, A_V=${p.av_dust_mag.toFixed(2)}`
-          : `M_r=${p.m_r_abs.toFixed(2)}, g-r=${p.g_minus_r.toFixed(2)}, A_V=${p.av_dust_mag.toFixed(2)}`;
+          ? `U-V=${safeFixed(p.u_minus_v, 2)}, V-J=${safeFixed(p.v_minus_j, 2)}, A_V=${safeFixed(p.av_dust_mag, 2)}`
+          : `M_r=${safeFixed(p.m_r_abs, 2)}, g-r=${safeFixed(p.g_minus_r, 2)}, A_V=${safeFixed(p.av_dust_mag, 2)}`;
     }
   }
 
@@ -869,11 +964,13 @@ export class MorphEnvModal {
   }
 
   open(initialPreset?: MorphEnvPreset): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    if (this.destroyed) return;
+    if (this.ro && this._roTargetEl) this.ro.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    if (initialPreset) {
+    if (initialPreset && VALID_PRESETS.has(initialPreset)) {
       this.preset = initialPreset;
       this.syncHeaderButtons();
     }
@@ -882,6 +979,10 @@ export class MorphEnvModal {
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this.dataReqSeq++;
+    this.morphReqSeq++;
+    this.cancelDrawRaf();
+    this.ro?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -892,38 +993,49 @@ export class MorphEnvModal {
   }
 
   private inferActiveSubhaloId(): number | undefined {
-    const obj = store.get().activeObject;
-    const m = obj.id.match(/(\d{4,7})/);
+    const id = store.get()?.activeObject?.id;
+    if (typeof id !== 'string') return undefined;
+    const m = id.match(/(\d{4,7})/);
     if (m) {
       const n = Number(m[1]);
-      if (Number.isFinite(n)) return n;
+      if (Number.isInteger(n) && n >= 0) return n;
     }
     return undefined;
   }
 
   private async refreshMorphologyOnly(): Promise<void> {
-    if (this.loading) return;
-    this.loading = true;
+    if (this.destroyed) return;
+    const mSeq = ++this.morphReqSeq;
     try {
       const subId = this.preset === 'active' ? this.inferActiveSubhaloId() : undefined;
-      this.morphData = await fetchMorphologyAnalysis({
+      const morph = await fetchMorphologyAnalysis({
         preset: this.preset,
         view: this.view,
         subhalo_id: subId,
       });
-      this.decodedCutoutRgb = decodeBase64Bytes(this.morphData.cutout_rgb_base64);
+      if (this.destroyed || !this.openState || mSeq !== this.morphReqSeq) return;
+      if (!isPlainObject(morph)) {
+        throw new Error('Invalid morphology payload');
+      }
+      this.morphData = morph as unknown as MorphologyAnalysisResponse;
+      this.decodedCutoutRgb = decodeBase64Bytes(morph.cutout_rgb_base64);
       this.syncDomSummaries();
-      requestAnimationFrame(() => this.drawAll());
+      this.scheduleDrawAll();
     } catch (err) {
-      this.subtitleEl.textContent = `Error: ${(err as Error).message}`;
-    } finally {
-      this.loading = false;
+      if (this.destroyed || !this.openState || mSeq !== this.morphReqSeq) return;
+      if (this.subtitleEl) {
+        this.subtitleEl.textContent = `Error: ${fmtErrorMessage(err)}`;
+      }
     }
   }
 
   private async refreshData(): Promise<void> {
-    this.loading = true;
-    this.subtitleEl.textContent = 'Computing optical morphology and 3D T-Web tidal tensor...';
+    if (this.destroyed) return;
+    const dSeq = ++this.dataReqSeq;
+    const mSeq = ++this.morphReqSeq;
+    if (this.subtitleEl) {
+      this.subtitleEl.textContent = 'Computing optical morphology and 3D T-Web tidal tensor...';
+    }
     try {
       const subId = this.preset === 'active' ? this.inferActiveSubhaloId() : undefined;
       const [morph, env] = await Promise.all([
@@ -938,144 +1050,183 @@ export class MorphEnvModal {
           subhalo_id: subId,
         }),
       ]);
-      this.morphData = morph;
-      this.envData = env;
-      this.decodedCutoutRgb = decodeBase64Bytes(morph.cutout_rgb_base64);
+      if (this.destroyed || !this.openState || dSeq !== this.dataReqSeq) return;
+      if (!isPlainObject(morph) || !isPlainObject(env)) {
+        throw new Error('Invalid morphology or environment payload');
+      }
+      if (mSeq === this.morphReqSeq) {
+        this.morphData = morph as unknown as MorphologyAnalysisResponse;
+        this.decodedCutoutRgb = decodeBase64Bytes(morph.cutout_rgb_base64);
+      }
+      this.envData = env as unknown as EnvironmentAnalysisResponse;
       this.syncDomSummaries();
-      requestAnimationFrame(() => this.drawAll());
+      this.scheduleDrawAll();
     } catch (err) {
-      this.subtitleEl.textContent = `Error: ${(err as Error).message}`;
-    } finally {
-      this.loading = false;
+      if (this.destroyed || !this.openState || dSeq !== this.dataReqSeq) return;
+      if (this.subtitleEl && mSeq === this.morphReqSeq) {
+        this.subtitleEl.textContent = `Error: ${fmtErrorMessage(err)}`;
+      }
     }
   }
 
   private syncDomSummaries(): void {
+    if (this.destroyed) return;
     const m = this.morphData;
     const e = this.envData;
 
     if (m) {
-      this.subtitleEl.textContent = `${m.source_label}, ${m.population_source}`;
-      this.morphSourceEl.textContent = `${m.image_source} (${m.fov_kpc.toFixed(0)} kpc)`;
+      if (this.subtitleEl) {
+        this.subtitleEl.textContent = `${String(m.source_label ?? '\u2014')}, ${String(m.population_source ?? '\u2014')}`;
+      }
+      if (this.morphSourceEl) {
+        this.morphSourceEl.textContent = `${String(m.image_source ?? '\u2014')} (${safeFixed(m.fov_kpc, 0)} kpc)`;
+      }
 
       const mt = m.metrics;
-      this.morphKpiEl.innerHTML = `
-        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('Sérsic n')}</span><span class="me-kpi-v">${mt.sersic.sersic_n.toFixed(2)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('R_e / R_P')}</span><span class="me-kpi-v">${mt.r_half_kpc.toFixed(1)} / ${mt.r_petrosian_kpc.toFixed(1)} kpc</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">Conc. C</span><span class="me-kpi-v">${mt.concentration_c.toFixed(2)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">Asym. A</span><span class="me-kpi-v">${mt.asymmetry_a.toFixed(3)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">Clump S</span><span class="me-kpi-v">${mt.smoothness_s.toFixed(3)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('G / M20')}</span><span class="me-kpi-v">${mt.gini.toFixed(2)} / ${mt.m20.toFixed(2)}</span></div>
-      `;
+      if (this.morphKpiEl) {
+        this.morphKpiEl.innerHTML = `
+          <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('Sérsic n')}</span><span class="me-kpi-v">${safeFixed(mt?.sersic?.sersic_n, 2)}</span></div>
+          <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('R_e / R_P')}</span><span class="me-kpi-v">${safeFixed(mt?.r_half_kpc, 1)} / ${safeFixed(mt?.r_petrosian_kpc, 1)} kpc</span></div>
+          <div class="me-kpi"><span class="me-kpi-k">Conc. C</span><span class="me-kpi-v">${safeFixed(mt?.concentration_c, 2)}</span></div>
+          <div class="me-kpi"><span class="me-kpi-k">Asym. A</span><span class="me-kpi-v">${safeFixed(mt?.asymmetry_a, 3)}</span></div>
+          <div class="me-kpi"><span class="me-kpi-k">Clump S</span><span class="me-kpi-v">${safeFixed(mt?.smoothness_s, 3)}</span></div>
+          <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('G / M20')}</span><span class="me-kpi-v">${safeFixed(mt?.gini, 2)} / ${safeFixed(mt?.m20, 2)}</span></div>
+        `;
+      }
 
-      this.giniBadgeEl.textContent = mt.morph_locus;
-      this.giniBadgeEl.className = `me-pill ${
-        mt.is_merger ? 'is-merger' : mt.morph_locus.startsWith('E') ? 'is-quiescent' : 'is-sf'
-      }`;
+      const locus = typeof mt?.morph_locus === 'string' ? mt.morph_locus : '\u2014';
+      if (this.giniBadgeEl) {
+        this.giniBadgeEl.textContent = locus;
+        this.giniBadgeEl.className = `me-pill ${
+          mt?.is_merger ? 'is-merger' : locus.startsWith('E') ? 'is-quiescent' : 'is-sf'
+        }`;
+      }
       this.syncGiniReadout();
 
       const ph = m.photometry;
-      this.uvjBadgeEl.textContent = ph.uvj_class;
-      this.uvjBadgeEl.className = `me-pill ${ph.is_quiescent_uvj ? 'is-quiescent' : 'is-sf'}`;
+      const uvjClass = typeof ph?.uvj_class === 'string' && ph.uvj_class ? ph.uvj_class : '\u2014';
+      if (this.uvjBadgeEl) {
+        this.uvjBadgeEl.textContent = uvjClass;
+        this.uvjBadgeEl.className = `me-pill ${ph?.is_quiescent_uvj ? 'is-quiescent' : 'is-sf'}`;
+      }
       this.syncUvjReadout();
     }
 
     if (e) {
-      this.twebBadgeEl.innerHTML = formatMathHtml(`${e.halo_class_label} (qR=${e.halo_shear_qr.toFixed(2)})`);
-      this.twebBadgeEl.className = `me-pill is-${e.halo_class}`;
+      const safeClass = VALID_TWEB_CLASSES.has(e.halo_class) ? e.halo_class : 'void';
+      if (this.twebBadgeEl) {
+        this.twebBadgeEl.innerHTML = formatMathHtml(
+          `${String(e.halo_class_label ?? '\u2014')} (qR=${safeFixed(e.halo_shear_qr, 2)})`,
+        );
+        this.twebBadgeEl.className = `me-pill is-${safeClass}`;
+      }
 
-      const [l1, l2, l3] = e.halo_eigenvalues;
-      this.twebKpiEl.innerHTML = `
-        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('lambda_1')}</span><span class="me-kpi-v">${l1.toFixed(2)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('lambda_2')}</span><span class="me-kpi-v">${l2.toFixed(2)}</span></div>
-        <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('lambda_3')}</span><span class="me-kpi-v">${l3.toFixed(2)}</span></div>
-      `;
+      const eigs = Array.isArray(e.halo_eigenvalues) ? e.halo_eigenvalues : [];
+      if (this.twebKpiEl) {
+        this.twebKpiEl.innerHTML = `
+          <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('lambda_1')}</span><span class="me-kpi-v">${safeFixed(eigs[0], 2)}</span></div>
+          <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('lambda_2')}</span><span class="me-kpi-v">${safeFixed(eigs[1], 2)}</span></div>
+          <div class="me-kpi"><span class="me-kpi-k">${formatMathHtml('lambda_3')}</span><span class="me-kpi-v">${safeFixed(eigs[2], 2)}</span></div>
+        `;
+      }
 
       const f = e.fractions;
-      const pct = (v: number) => `${(v * 100).toFixed(0)}%`;
       const cNode = '#f59e0b';
       const cFil = '#8b5cf6';
       const cSheet = '#14b8a6';
       const cVoid = '#475569';
-      this.twebBarsEl.innerHTML = `
-        <div class="me-bar-row">
-          <span class="me-bar-lbl">Vol</span>
-          <div class="me-bar-track" data-tooltip="Volume filling fractions">
-            <span style="width:${f.f_vol_node * 100}%;background:${cNode}"></span>
-            <span style="width:${f.f_vol_filament * 100}%;background:${cFil}"></span>
-            <span style="width:${f.f_vol_sheet * 100}%;background:${cSheet}"></span>
-            <span style="width:${f.f_vol_void * 100}%;background:${cVoid}"></span>
+      if (this.twebBarsEl) {
+        this.twebBarsEl.innerHTML = `
+          <div class="me-bar-row">
+            <span class="me-bar-lbl">Vol</span>
+            <div class="me-bar-track" data-tooltip="Volume filling fractions">
+              <span style="width:${clampFrac(f?.f_vol_node) * 100}%;background:${cNode}"></span>
+              <span style="width:${clampFrac(f?.f_vol_filament) * 100}%;background:${cFil}"></span>
+              <span style="width:${clampFrac(f?.f_vol_sheet) * 100}%;background:${cSheet}"></span>
+              <span style="width:${clampFrac(f?.f_vol_void) * 100}%;background:${cVoid}"></span>
+            </div>
           </div>
-        </div>
-        <div class="me-bar-row">
-          <span class="me-bar-lbl">Mass</span>
-          <div class="me-bar-track" data-tooltip="Mass filling fractions">
-            <span style="width:${f.f_mass_node * 100}%;background:${cNode}"></span>
-            <span style="width:${f.f_mass_filament * 100}%;background:${cFil}"></span>
-            <span style="width:${f.f_mass_sheet * 100}%;background:${cSheet}"></span>
-            <span style="width:${f.f_mass_void * 100}%;background:${cVoid}"></span>
+          <div class="me-bar-row">
+            <span class="me-bar-lbl">Mass</span>
+            <div class="me-bar-track" data-tooltip="Mass filling fractions">
+              <span style="width:${clampFrac(f?.f_mass_node) * 100}%;background:${cNode}"></span>
+              <span style="width:${clampFrac(f?.f_mass_filament) * 100}%;background:${cFil}"></span>
+              <span style="width:${clampFrac(f?.f_mass_sheet) * 100}%;background:${cSheet}"></span>
+              <span style="width:${clampFrac(f?.f_mass_void) * 100}%;background:${cVoid}"></span>
+            </div>
           </div>
-        </div>
-        <div class="me-legend-row mono">
-          <span><i class="me-swatch" style="background:${cNode}"></i>Node ${pct(f.f_vol_node)}</span>
-          <span><i class="me-swatch" style="background:${cFil}"></i>Fil ${pct(f.f_vol_filament)}</span>
-          <span><i class="me-swatch" style="background:${cSheet}"></i>Sheet ${pct(f.f_vol_sheet)}</span>
-          <span><i class="me-swatch" style="background:${cVoid}"></i>Void ${pct(f.f_vol_void)}</span>
-        </div>
-      `;
+          <div class="me-legend-row mono">
+            <span><i class="me-swatch" style="background:${cNode}"></i>Node ${fmtPct(f?.f_vol_node)}</span>
+            <span><i class="me-swatch" style="background:${cFil}"></i>Fil ${fmtPct(f?.f_vol_filament)}</span>
+            <span><i class="me-swatch" style="background:${cSheet}"></i>Sheet ${fmtPct(f?.f_vol_sheet)}</span>
+            <span><i class="me-swatch" style="background:${cVoid}"></i>Void ${fmtPct(f?.f_vol_void)}</span>
+          </div>
+        `;
+      }
 
       const d = e.disperse;
-      this.disperseBoxEl.innerHTML = `
-        <div class="me-disperse-title">
-          <span>DisPerSE Compass</span>
-          <span class="mono">${d.from_catalog ? 'Catalog Match' : 'T-Web Ref'}</span>
-        </div>
-        <div class="me-disperse-grid">
-          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_skel')}</span><span class="me-kpi-v">${d.d_skel_mpc_h.toFixed(2)} Mpc/h</span></div>
-          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_node')}</span><span class="me-kpi-v">${d.d_node_mpc_h.toFixed(2)} Mpc/h</span></div>
-          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_minima')}</span><span class="me-kpi-v">${d.d_minima_mpc_h.toFixed(2)} Mpc/h</span></div>
-          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_saddle_1')}</span><span class="me-kpi-v">${d.d_saddle_1_mpc_h.toFixed(2)} Mpc/h</span></div>
-          <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('delta_5')}</span><span class="me-kpi-v">${d.delta_5 >= 0 ? '+' : ''}${d.delta_5.toFixed(2)}</span></div>
-          <div class="me-disperse-cell"><span class="me-kpi-k">Box / Rs</span><span class="me-kpi-v">${e.box_size_mpc.toFixed(1)} / ${e.smoothing_mpc.toFixed(2)}</span></div>
-        </div>
-        <div class="me-disperse-src mono" data-tooltip="${escapeHtml(d.source_label)}">${escapeHtml(d.source_label)}</div>
-      `;
+      const srcLabel = String(d?.source_label ?? '\u2014');
+      if (this.disperseBoxEl) {
+        this.disperseBoxEl.innerHTML = `
+          <div class="me-disperse-title">
+            <span>DisPerSE Compass</span>
+            <span class="mono">${d?.from_catalog ? 'Catalog Match' : 'T-Web Ref'}</span>
+          </div>
+          <div class="me-disperse-grid">
+            <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_skel')}</span><span class="me-kpi-v">${safeFixed(d?.d_skel_mpc_h, 2)} Mpc/h</span></div>
+            <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_node')}</span><span class="me-kpi-v">${safeFixed(d?.d_node_mpc_h, 2)} Mpc/h</span></div>
+            <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_minima')}</span><span class="me-kpi-v">${safeFixed(d?.d_minima_mpc_h, 2)} Mpc/h</span></div>
+            <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('d_saddle_1')}</span><span class="me-kpi-v">${safeFixed(d?.d_saddle_1_mpc_h, 2)} Mpc/h</span></div>
+            <div class="me-disperse-cell"><span class="me-kpi-k">${formatMathHtml('delta_5')}</span><span class="me-kpi-v">${fmtSignedFixed(d?.delta_5, 2)}</span></div>
+            <div class="me-disperse-cell"><span class="me-kpi-k">Box / Rs</span><span class="me-kpi-v">${safeFixed(e.box_size_mpc, 1)} / ${safeFixed(e.smoothing_mpc, 2)}</span></div>
+          </div>
+          <div class="me-disperse-src mono" data-tooltip="${escapeHtml(srcLabel)}">${escapeHtml(srcLabel)}</div>
+        `;
+      }
     }
   }
 
   private syncGiniReadout(): void {
+    if (!this.giniReadoutEl) return;
     if (this.hoveredGiniPt) {
       const p = this.hoveredGiniPt;
-      this.giniReadoutEl.innerHTML = formatMathHtml(`ID ${p.id}, G=${p.gini.toFixed(3)}, M20=${p.m20.toFixed(2)}, n=${p.sersic_n.toFixed(1)}`);
-    } else if (this.morphData) {
+      this.giniReadoutEl.innerHTML = formatMathHtml(
+        `ID ${safeFixed(p.id, 0)}, G=${safeFixed(p.gini, 3)}, M20=${safeFixed(p.m20, 2)}, n=${safeFixed(p.sersic_n, 1)}`,
+      );
+    } else if (this.morphData?.metrics) {
       const mt = this.morphData.metrics;
-      this.giniReadoutEl.innerHTML = formatMathHtml(`Active: G=${mt.gini.toFixed(3)}, M20=${mt.m20.toFixed(2)}, S=${mt.s_g_m20 >= 0 ? '+' : ''}${mt.s_g_m20.toFixed(3)}`);
+      this.giniReadoutEl.innerHTML = formatMathHtml(
+        `Active: G=${safeFixed(mt.gini, 3)}, M20=${safeFixed(mt.m20, 2)}, S=${fmtSignedFixed(mt.s_g_m20, 3)}`,
+      );
     }
   }
 
   private syncUvjReadout(): void {
+    if (!this.uvjReadoutEl) return;
     if (this.hoveredUvjPt) {
       const p = this.hoveredUvjPt;
       this.uvjReadoutEl.innerHTML = formatMathHtml(
         this.photMode === 'uvj'
-          ? `ID ${p.id}, U-V=${p.u_minus_v.toFixed(2)}, V-J=${p.v_minus_j.toFixed(2)}`
-          : `ID ${p.id}, M_r=${p.m_r_abs.toFixed(2)}, g-r=${p.g_minus_r.toFixed(2)}`,
+          ? `ID ${safeFixed(p.id, 0)}, U-V=${safeFixed(p.u_minus_v, 2)}, V-J=${safeFixed(p.v_minus_j, 2)}`
+          : `ID ${safeFixed(p.id, 0)}, M_r=${safeFixed(p.m_r_abs, 2)}, g-r=${safeFixed(p.g_minus_r, 2)}`,
       );
-    } else if (this.morphData) {
+    } else if (this.morphData?.photometry) {
       const ph = this.morphData.photometry;
       this.uvjReadoutEl.innerHTML = formatMathHtml(
         this.photMode === 'uvj'
-          ? `U-V=${ph.u_minus_v.toFixed(2)}, V-J=${ph.v_minus_j.toFixed(2)}, A_V=${ph.av_dust_mag.toFixed(2)}`
-          : `M_r=${ph.m_r_abs.toFixed(2)}, g-r=${ph.g_minus_r.toFixed(2)}, A_V=${ph.av_dust_mag.toFixed(2)}`,
+          ? `U-V=${safeFixed(ph.u_minus_v, 2)}, V-J=${safeFixed(ph.v_minus_j, 2)}, A_V=${safeFixed(ph.av_dust_mag, 2)}`
+          : `M_r=${safeFixed(ph.m_r_abs, 2)}, g-r=${safeFixed(ph.g_minus_r, 2)}, A_V=${safeFixed(ph.av_dust_mag, 2)}`,
       );
     }
   }
 
   private prepCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+    if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(10, Math.floor(rect.width));
-    const h = Math.max(10, Math.floor(rect.height));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const w = Math.max(10, Math.floor(Number.isFinite(rect.width) ? rect.width : 10));
+    const h = Math.max(10, Math.floor(Number.isFinite(rect.height) ? rect.height : 10));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = Math.min(2, Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1);
     const pw = Math.floor(w * dpr);
     const ph = Math.floor(h * dpr);
     if (canvas.width !== pw || canvas.height !== ph) {
@@ -1113,6 +1264,7 @@ export class MorphEnvModal {
   }
 
   private drawAll(): void {
+    if (this.destroyed) return;
     this.drawCutout();
     this.drawSersicProfile();
     this.drawGiniM20();
@@ -1137,6 +1289,7 @@ export class MorphEnvModal {
     const oy = Math.floor((h - side) / 2);
 
     const sz = m.cutout_size;
+    if (!isSafeDim(sz, MAX_CUTOUT_SIZE) || rgb.length < sz * sz * 3) return;
     const off = document.createElement('canvas');
     off.width = sz;
     off.height = sz;
@@ -1157,54 +1310,66 @@ export class MorphEnvModal {
     // Overlay elliptical isophotes for R_e (gold) and R_P (cyan)
     const mt = m.metrics;
     const scale = side / sz;
-    const cx = ox + (mt.centroid_x_px + 0.5) * scale;
-    const cy = oy + (mt.centroid_y_px + 0.5) * scale;
-    const q = Math.max(0.25, 1.0 - mt.ellipticity);
-    const pa = (mt.position_angle_deg * Math.PI) / 180;
+    const cxValid =
+      mt &&
+      Number.isFinite(mt.centroid_x_px) &&
+      Number.isFinite(mt.centroid_y_px);
+    if (cxValid) {
+      const cx = ox + (mt.centroid_x_px + 0.5) * scale;
+      const cy = oy + (mt.centroid_y_px + 0.5) * scale;
+      const ellip = Number.isFinite(mt.ellipticity) ? Math.max(0, Math.min(0.99, mt.ellipticity)) : 0;
+      const q = Math.max(0.25, 1.0 - ellip);
+      const pa = Number.isFinite(mt.position_angle_deg)
+        ? (mt.position_angle_deg * Math.PI) / 180
+        : 0;
 
-    const drawIso = (rPx: number, color: string, dash: number[]) => {
-      const a = (rPx / Math.sqrt(q)) * scale;
-      const b = rPx * Math.sqrt(q) * scale;
-      ctx.save();
-      ctx.translate(cx, cy);
-      ctx.rotate(pa);
+      const drawIso = (rPx: number, color: string, dash: number[]) => {
+        if (!Number.isFinite(rPx) || rPx <= 0) return;
+        const a = (rPx / Math.sqrt(q)) * scale;
+        const b = rPx * Math.sqrt(q) * scale;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(pa);
+        ctx.beginPath();
+        ctx.ellipse(0, 0, Math.max(2, a), Math.max(2, b), 0, 0, Math.PI * 2);
+        ctx.setLineDash(dash);
+        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = color;
+        ctx.stroke();
+        ctx.restore();
+      };
+
+      drawIso(mt.r_petrosian_px, '#38bdf8', [5, 3]);
+      drawIso(mt.r_half_px, '#fbbf24', []);
+
+      // Centroid crosshair
+      ctx.strokeStyle = 'rgba(255,255,255,0.7)';
+      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.ellipse(0, 0, Math.max(2, a), Math.max(2, b), 0, 0, Math.PI * 2);
-      ctx.setLineDash(dash);
-      ctx.lineWidth = 1.4;
-      ctx.strokeStyle = color;
+      ctx.moveTo(cx - 4, cy);
+      ctx.lineTo(cx + 4, cy);
+      ctx.moveTo(cx, cy - 4);
+      ctx.lineTo(cx, cy + 4);
       ctx.stroke();
-      ctx.restore();
-    };
-
-    drawIso(mt.r_petrosian_px, '#38bdf8', [5, 3]);
-    drawIso(mt.r_half_px, '#fbbf24', []);
-
-    // Centroid crosshair
-    ctx.strokeStyle = 'rgba(255,255,255,0.7)';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(cx - 4, cy);
-    ctx.lineTo(cx + 4, cy);
-    ctx.moveTo(cx, cy - 4);
-    ctx.lineTo(cx, cy + 4);
-    ctx.stroke();
+    }
 
     // Scalebar (10 kpc)
-    const barKpc = m.fov_kpc >= 30 ? 10 : 5;
-    const barPx = (barKpc / m.fov_kpc) * side;
-    const bx = ox + 10;
-    const by = oy + side - 12;
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(bx, by);
-    ctx.lineTo(bx + barPx, by);
-    ctx.stroke();
+    if (typeof m.fov_kpc === 'number' && Number.isFinite(m.fov_kpc) && m.fov_kpc > 0) {
+      const barKpc = m.fov_kpc >= 30 ? 10 : 5;
+      const barPx = (barKpc / m.fov_kpc) * side;
+      const bx = ox + 10;
+      const by = oy + side - 12;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(bx + barPx, by);
+      ctx.stroke();
 
-    ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillStyle = '#ffffff';
-    ctx.fillText(`${barKpc} kpc`, bx, by - 5);
+      ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(`${barKpc} kpc`, bx, by - 5);
+    }
 
     // Compact legend top-left
     ctx.fillStyle = 'rgba(6, 8, 14, 0.72)';
@@ -1226,17 +1391,45 @@ export class MorphEnvModal {
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, w, h);
 
-    const s = this.morphData?.metrics.sersic;
-    if (!s || s.r_kpc.length < 2) return;
+    const s = this.morphData?.metrics?.sersic;
+    if (
+      !s ||
+      !Array.isArray(s.r_kpc) ||
+      !Array.isArray(s.mu_r) ||
+      !Array.isArray(s.sersic_model_mu) ||
+      s.r_kpc.length < 2
+    ) {
+      return;
+    }
 
     const pad = { l: 42, r: 10, t: 16, b: 24 };
     const pw = Math.max(10, w - pad.l - pad.r);
     const ph = Math.max(10, h - pad.t - pad.b);
 
-    const rMax = Math.max(...s.r_kpc) * 1.05;
-    const allMu = [...s.mu_r, ...s.sersic_model_mu].filter(Number.isFinite);
-    const muMin = Math.floor(Math.min(...allMu) - 0.5);
-    const muMax = Math.ceil(Math.max(...allMu) + 0.5);
+    let rMaxRaw = -Infinity;
+    for (const r of s.r_kpc) {
+      if (typeof r === 'number' && Number.isFinite(r) && r > rMaxRaw) rMaxRaw = r;
+    }
+    if (!Number.isFinite(rMaxRaw) || rMaxRaw <= 0) return;
+    const rMax = rMaxRaw * 1.05;
+
+    let muMinRaw = Infinity;
+    let muMaxRaw = -Infinity;
+    for (const v of s.mu_r) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (v < muMinRaw) muMinRaw = v;
+        if (v > muMaxRaw) muMaxRaw = v;
+      }
+    }
+    for (const v of s.sersic_model_mu) {
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        if (v < muMinRaw) muMinRaw = v;
+        if (v > muMaxRaw) muMaxRaw = v;
+      }
+    }
+    if (!Number.isFinite(muMinRaw) || !Number.isFinite(muMaxRaw)) return;
+    const muMin = Math.floor(muMinRaw - 0.5);
+    const muMax = Math.ceil(muMaxRaw + 0.5);
 
     const xOf = (r: number) => pad.l + (r / rMax) * pw;
     // Brighter magnitudes (lower numerical mu) are at the TOP
@@ -1257,19 +1450,33 @@ export class MorphEnvModal {
     ctx.strokeStyle = pal.isLight ? '#b45309' : '#fbbf24';
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    s.r_kpc.forEach((r, i) => {
+    let started = false;
+    for (let i = 0; i < s.r_kpc.length; i++) {
+      const r = s.r_kpc[i];
+      const mu = s.sersic_model_mu[i];
+      if (!Number.isFinite(r) || !Number.isFinite(mu)) {
+        started = false;
+        continue;
+      }
       const x = xOf(r);
-      const y = yOf(s.sersic_model_mu[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      const y = yOf(mu);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Measured isophote dots
     ctx.fillStyle = pal.isLight ? '#0284c7' : '#38bdf8';
     for (let i = 0; i < s.r_kpc.length; i++) {
+      const r = s.r_kpc[i];
+      const mu = s.mu_r[i];
+      if (!Number.isFinite(r) || !Number.isFinite(mu)) continue;
       ctx.beginPath();
-      ctx.arc(xOf(s.r_kpc[i]), yOf(s.mu_r[i]), 2.6, 0, Math.PI * 2);
+      ctx.arc(xOf(r), yOf(mu), 2.6, 0, Math.PI * 2);
       ctx.fill();
     }
 
@@ -1293,7 +1500,7 @@ export class MorphEnvModal {
     ctx.textAlign = 'left';
     ctx.fillStyle = pal.text;
     ctx.fillText(
-      `1D Isophotes vs Sersic n=${s.sersic_n.toFixed(2)} (RMS=${s.rms_residual_mag.toFixed(2)} mag)`,
+      `1D Isophotes vs Sersic n=${safeFixed(s.sersic_n, 2)} (RMS=${safeFixed(s.rms_residual_mag, 2)} mag)`,
       pad.l + 4,
       pad.t - 4,
     );
@@ -1406,7 +1613,9 @@ export class MorphEnvModal {
     ctx.fillText('Sb - Irr Disks', b.l + b.pw - 8, yOf(0.39));
 
     // Population scatter cloud
-    for (const pt of m.population) {
+    const pop = Array.isArray(m.population) ? m.population : [];
+    for (const pt of pop) {
+      if (!pt || !Number.isFinite(pt.m20) || !Number.isFinite(pt.gini)) continue;
       const px = xOf(pt.m20);
       const py = yOf(pt.gini);
       ctx.beginPath();
@@ -1416,7 +1625,11 @@ export class MorphEnvModal {
     }
 
     // Hovered population highlight
-    if (this.hoveredGiniPt) {
+    if (
+      this.hoveredGiniPt &&
+      Number.isFinite(this.hoveredGiniPt.m20) &&
+      Number.isFinite(this.hoveredGiniPt.gini)
+    ) {
       const hx = xOf(this.hoveredGiniPt.m20);
       const hy = yOf(this.hoveredGiniPt.gini);
       ctx.beginPath();
@@ -1427,17 +1640,19 @@ export class MorphEnvModal {
     }
 
     // Active galaxy 5-point star pin
-    const ax = xOf(m.metrics.m20);
-    const ay = yOf(m.metrics.gini);
-    drawFivePointStar(
-      ctx,
-      ax,
-      ay,
-      9.5,
-      4.4,
-      m.metrics.is_merger ? '#ef4444' : pal.starFill,
-      pal.starStroke,
-    );
+    if (Number.isFinite(m.metrics?.m20) && Number.isFinite(m.metrics?.gini)) {
+      const ax = xOf(m.metrics.m20);
+      const ay = yOf(m.metrics.gini);
+      drawFivePointStar(
+        ctx,
+        ax,
+        ay,
+        9.5,
+        4.4,
+        m.metrics.is_merger ? '#ef4444' : pal.starFill,
+        pal.starStroke,
+      );
+    }
     ctx.restore();
 
     // Axes frame & ticks
@@ -1582,14 +1797,20 @@ export class MorphEnvModal {
       drawMathText(ctx, 'Av=1', dvx0 + 4, dvy0 + 11, { align: 'left' });
 
       // Population cloud
-      for (const pt of m.population) {
+      const pop = Array.isArray(m.population) ? m.population : [];
+      for (const pt of pop) {
+        if (!pt || !Number.isFinite(pt.v_minus_j) || !Number.isFinite(pt.u_minus_v)) continue;
         ctx.beginPath();
         ctx.arc(xOf(pt.v_minus_j), yOf(pt.u_minus_v), 2.5, 0, Math.PI * 2);
         ctx.fillStyle = pt.is_quiescent ? pal.qDot : pal.sfDot;
         ctx.fill();
       }
 
-      if (this.hoveredUvjPt) {
+      if (
+        this.hoveredUvjPt &&
+        Number.isFinite(this.hoveredUvjPt.v_minus_j) &&
+        Number.isFinite(this.hoveredUvjPt.u_minus_v)
+      ) {
         ctx.beginPath();
         ctx.arc(
           xOf(this.hoveredUvjPt.v_minus_j),
@@ -1604,15 +1825,17 @@ export class MorphEnvModal {
       }
 
       // Active galaxy star
-      drawFivePointStar(
-        ctx,
-        xOf(m.photometry.v_minus_j),
-        yOf(m.photometry.u_minus_v),
-        9.5,
-        4.4,
-        m.photometry.is_quiescent_uvj ? '#f59e0b' : '#38bdf8',
-        pal.starStroke,
-      );
+      if (Number.isFinite(m.photometry?.v_minus_j) && Number.isFinite(m.photometry?.u_minus_v)) {
+        drawFivePointStar(
+          ctx,
+          xOf(m.photometry.v_minus_j),
+          yOf(m.photometry.u_minus_v),
+          9.5,
+          4.4,
+          m.photometry.is_quiescent_uvj ? '#f59e0b' : '#38bdf8',
+          pal.starStroke,
+        );
+      }
       ctx.restore();
 
       ctx.strokeStyle = pal.axis;
@@ -1694,14 +1917,20 @@ export class MorphEnvModal {
       ctx.fillStyle = pal.sfDot;
       ctx.fillText('BLUE CLOUD', b.l + 8, yOf(0.24));
 
-      for (const pt of m.population) {
+      const pop = Array.isArray(m.population) ? m.population : [];
+      for (const pt of pop) {
+        if (!pt || !Number.isFinite(pt.m_r_abs) || !Number.isFinite(pt.g_minus_r)) continue;
         ctx.beginPath();
         ctx.arc(xOf(pt.m_r_abs), yOf(pt.g_minus_r), 2.5, 0, Math.PI * 2);
         ctx.fillStyle = pt.is_quiescent ? pal.qDot : pal.sfDot;
         ctx.fill();
       }
 
-      if (this.hoveredUvjPt) {
+      if (
+        this.hoveredUvjPt &&
+        Number.isFinite(this.hoveredUvjPt.m_r_abs) &&
+        Number.isFinite(this.hoveredUvjPt.g_minus_r)
+      ) {
         ctx.beginPath();
         ctx.arc(
           xOf(this.hoveredUvjPt.m_r_abs),
@@ -1715,15 +1944,17 @@ export class MorphEnvModal {
         ctx.stroke();
       }
 
-      drawFivePointStar(
-        ctx,
-        xOf(m.photometry.m_r_abs),
-        yOf(m.photometry.g_minus_r),
-        9.5,
-        4.4,
-        m.photometry.is_quiescent_uvj ? '#f59e0b' : '#38bdf8',
-        pal.starStroke,
-      );
+      if (Number.isFinite(m.photometry?.m_r_abs) && Number.isFinite(m.photometry?.g_minus_r)) {
+        drawFivePointStar(
+          ctx,
+          xOf(m.photometry.m_r_abs),
+          yOf(m.photometry.g_minus_r),
+          9.5,
+          4.4,
+          m.photometry.is_quiescent_uvj ? '#f59e0b' : '#38bdf8',
+          pal.starStroke,
+        );
+      }
       ctx.restore();
 
       ctx.strokeStyle = pal.axis;
@@ -1765,7 +1996,14 @@ export class MorphEnvModal {
     ctx.fillRect(0, 0, w, h);
 
     const e = this.envData;
-    if (!e || e.slice_classes.length !== e.grid_n * e.grid_n) return;
+    if (
+      !e ||
+      !isSafeDim(e.grid_n, MAX_TWEB_GRID) ||
+      !Array.isArray(e.slice_classes) ||
+      e.slice_classes.length !== e.grid_n * e.grid_n
+    ) {
+      return;
+    }
 
     const side = Math.min(w, h);
     const ox = Math.floor((w - side) / 2);
@@ -1787,6 +2025,7 @@ export class MorphEnvModal {
           [245, 158, 11], // Node
         ];
 
+    const logArr = Array.isArray(e.slice_log_one_plus_delta) ? e.slice_log_one_plus_delta : [];
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
@@ -1796,15 +2035,17 @@ export class MorphEnvModal {
       for (let iy = 0; iy < n; iy++) {
         for (let ix = 0; ix < n; ix++) {
           const srcIdx = (n - 1 - iy) * n + ix;
-          const code = Math.min(3, Math.max(0, e.slice_classes[srcIdx] ?? 0));
+          const rawCode = e.slice_classes[srcIdx];
+          const code = Number.isFinite(rawCode) ? Math.min(3, Math.max(0, Math.floor(rawCode))) : 0;
           const base = paletteRgb[code];
-          const logd = e.slice_log_one_plus_delta[srcIdx] ?? 0;
+          const rawLogd = logArr[srcIdx];
+          const logd = typeof rawLogd === 'number' && Number.isFinite(rawLogd) ? rawLogd : 0;
           // Subtle brightness shading by log10(1 + delta) for crisp cosmic-web relief
           const boost = Math.max(0.74, Math.min(1.24, 0.92 + logd * 0.28));
           const p = (iy * n + ix) * 4;
-          imgData.data[p] = Math.min(255, Math.round(base[0] * boost));
-          imgData.data[p + 1] = Math.min(255, Math.round(base[1] * boost));
-          imgData.data[p + 2] = Math.min(255, Math.round(base[2] * boost));
+          imgData.data[p] = Math.min(255, Math.max(0, Math.round(base[0] * boost)));
+          imgData.data[p + 1] = Math.min(255, Math.max(0, Math.round(base[1] * boost)));
+          imgData.data[p + 2] = Math.min(255, Math.max(0, Math.round(base[2] * boost)));
           imgData.data[p + 3] = 255;
         }
       }
@@ -1814,36 +2055,44 @@ export class MorphEnvModal {
     }
 
     // Active halo crosshair & ring
-    const hx = ox + ((e.halo_slice_xy[0] + 0.5) / n) * side;
-    const hy = oy + ((n - 1 - e.halo_slice_xy[1] + 0.5) / n) * side;
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(hx, hy, 7, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(hx - 11, hy);
-    ctx.lineTo(hx - 4, hy);
-    ctx.moveTo(hx + 4, hy);
-    ctx.lineTo(hx + 11, hy);
-    ctx.moveTo(hx, hy - 11);
-    ctx.lineTo(hx, hy - 4);
-    ctx.moveTo(hx, hy + 4);
-    ctx.lineTo(hx, hy + 11);
-    ctx.stroke();
+    if (
+      Array.isArray(e.halo_slice_xy) &&
+      Number.isFinite(e.halo_slice_xy[0]) &&
+      Number.isFinite(e.halo_slice_xy[1])
+    ) {
+      const hx = ox + ((e.halo_slice_xy[0] + 0.5) / n) * side;
+      const hy = oy + ((n - 1 - e.halo_slice_xy[1] + 0.5) / n) * side;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(hx, hy, 7, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(hx - 11, hy);
+      ctx.lineTo(hx - 4, hy);
+      ctx.moveTo(hx + 4, hy);
+      ctx.lineTo(hx + 11, hy);
+      ctx.moveTo(hx, hy - 11);
+      ctx.lineTo(hx, hy - 4);
+      ctx.moveTo(hx, hy + 4);
+      ctx.lineTo(hx, hy + 11);
+      ctx.stroke();
+    }
 
     // Box scale label
     ctx.fillStyle = 'rgba(11, 14, 20, 0.72)';
     ctx.fillRect(ox + 6, oy + 6, 128, 17);
     ctx.fillStyle = '#f8fafc';
     ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-    ctx.fillText(`T-Web z=0, ${e.box_size_mpc.toFixed(1)} Mpc`, ox + 11, oy + 18);
+    ctx.fillText(`T-Web z=0, ${safeFixed(e.box_size_mpc, 1)} Mpc`, ox + 11, oy + 18);
   }
 
   private handleGiniHover(ev: MouseEvent): void {
     const m = this.morphData;
-    if (!m) return;
+    if (!m || !Array.isArray(m.population) || !this.giniCanvasEl) return;
+    if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return;
     const rect = this.giniCanvasEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     const mx = ev.clientX - rect.left;
     const my = ev.clientY - rect.top;
     const b = this.giniPlotBox(rect.width, rect.height);
@@ -1853,10 +2102,11 @@ export class MorphEnvModal {
     let best: PopulationGalaxyPoint | null = null;
     let bestD2 = 144;
     for (const pt of m.population) {
+      if (!pt || !Number.isFinite(pt.m20) || !Number.isFinite(pt.gini)) continue;
       const dx = xOf(pt.m20) - mx;
       const dy = yOf(pt.gini) - my;
       const d2 = dx * dx + dy * dy;
-      if (d2 < bestD2) {
+      if (Number.isFinite(d2) && d2 < bestD2) {
         bestD2 = d2;
         best = pt;
       }
@@ -1870,8 +2120,10 @@ export class MorphEnvModal {
 
   private handleUvjHover(ev: MouseEvent): void {
     const m = this.morphData;
-    if (!m) return;
+    if (!m || !Array.isArray(m.population) || !this.uvjCanvasEl) return;
+    if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return;
     const rect = this.uvjCanvasEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
     const mx = ev.clientX - rect.left;
     const my = ev.clientY - rect.top;
     const b = this.uvjPlotBox(rect.width, rect.height);
@@ -1890,10 +2142,16 @@ export class MorphEnvModal {
     let best: PopulationGalaxyPoint | null = null;
     let bestD2 = 144;
     for (const pt of m.population) {
+      if (!pt) continue;
+      if (this.photMode === 'uvj') {
+        if (!Number.isFinite(pt.v_minus_j) || !Number.isFinite(pt.u_minus_v)) continue;
+      } else if (!Number.isFinite(pt.m_r_abs) || !Number.isFinite(pt.g_minus_r)) {
+        continue;
+      }
       const dx = xOf(pt) - mx;
       const dy = yOf(pt) - my;
       const d2 = dx * dx + dy * dy;
-      if (d2 < bestD2) {
+      if (Number.isFinite(d2) && d2 < bestD2) {
         bestD2 = d2;
         best = pt;
       }
@@ -1908,14 +2166,14 @@ export class MorphEnvModal {
   private exportCsv(): void {
     const m = this.morphData;
     const e = this.envData;
-    if (!m) return;
+    if (!m || this.destroyed) return;
     const csv = buildMorphEnvCsv(m, e);
     const presetSlug =
       String(this.preset)
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_+|_+$/g, '') || 'preset';
-    const filename = `halosight_morph_env_${presetSlug}.csv`;
+    const filename = sanitizeExportFilename(`halosight_morph_env_${presetSlug}.csv`);
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     triggerBlobDownload(blob, filename);
     uisfx.play('select');
@@ -1923,6 +2181,7 @@ export class MorphEnvModal {
   }
 
   private exportPng(): void {
+    if (this.destroyed || typeof document === 'undefined') return;
     const out = document.createElement('canvas');
     const scale = 2;
     const W = 1280;
@@ -1939,13 +2198,13 @@ export class MorphEnvModal {
     ctx.fillStyle = pal.text;
     ctx.font = '600 15px -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillText(
-      `HaloSight — Optical Morphology, UVJ & Cosmic Web (${this.morphData?.source_label ?? this.preset})`,
+      `HaloSight — Optical Morphology, UVJ & Cosmic Web (${String(this.morphData?.source_label ?? this.preset)})`,
       18,
       26,
     );
 
     const drawTile = (src: HTMLCanvasElement, x: number, y: number, tw: number, th: number) => {
-      if (src.width > 0 && src.height > 0) {
+      if (src && src.width > 0 && src.height > 0) {
         const ratio = Math.min(tw / src.width, th / src.height);
         const dw = src.width * ratio;
         const dh = src.height * ratio;
@@ -1958,18 +2217,45 @@ export class MorphEnvModal {
     drawTile(this.uvjCanvasEl, 18, 404, 610, 376);
     drawTile(this.twebCanvasEl, 646, 404, 616, 376);
 
+    const presetSlug =
+      String(this.preset)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'preset';
+    const filename = sanitizeExportFilename(`halosight_morph_env_${presetSlug}.png`);
+    const dataUrl = typeof out.toDataURL === 'function' ? out.toDataURL('image/png') : '';
+    if (!dataUrl) return;
     const a = document.createElement('a');
-    a.href = out.toDataURL('image/png');
-    a.download = `halosight_morph_env_${this.preset}.png`;
-    a.click();
+    a.href = dataUrl;
+    a.download = filename;
+    try {
+      if (document.body) {
+        document.body.appendChild(a);
+        a.click();
+      } else {
+        a.click();
+      }
+    } finally {
+      a.remove();
+    }
     uisfx.play('select');
-    this.opts.onNotify?.('Saved 2x2 Morphology & Cosmic Web PNG', `halosight_morph_env_${this.preset}.png`);
+    this.opts.onNotify?.('Saved 2x2 Morphology & Cosmic Web PNG', filename);
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.close({ silent: true });
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = null;
+    for (const fn of this._eventCleanups) fn();
+    this._eventCleanups = [];
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.ro?.disconnect();
+    this.ro = null;
+    this._roTargetEl = null;
     this.unsubStore?.();
+    this.unsubStore = null;
+    this.el.remove();
   }
 }
