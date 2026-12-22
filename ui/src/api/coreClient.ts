@@ -2531,6 +2531,15 @@ export function resolveHostedBaseUrl(object: CosmicObject): string | null {
   return object.baseUrl ? ensureSlash(object.baseUrl) : null;
 }
 
+/**
+ * Base URL of the object's precomputed sightline library (`catalog.json`, `s/<sid>.bin`, `components.json`),
+ * or null when it has none: local snapshots, and hosted objects with `nRays === 0` (the real ISM cell bundles,
+ * whose sightlines are cast from the hosted cells). Nothing is fetched for a library that does not exist.
+ */
+export function resolveHostedLibraryBaseUrl(object: CosmicObject): string | null {
+  return object.nRays === 0 ? null : resolveHostedBaseUrl(object);
+}
+
 const OFFLINE_PREFER_LOCAL_STORAGE_KEY = 'cgs.offline.preferLocalPacks';
 
 /**
@@ -3160,7 +3169,7 @@ export async function fetchHostedCatalog(
   object: CosmicObject,
   signal?: AbortSignal,
 ): Promise<HostedCatalog | null> {
-  const baseUrl = resolveHostedBaseUrl(object);
+  const baseUrl = resolveHostedLibraryBaseUrl(object);
   if (!baseUrl) return null;
   const res = await fetchHostedCatalogCached(baseUrl, signal);
   return res?.catalog ?? null;
@@ -3751,7 +3760,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
   signal?: AbortSignal;
 }): Promise<CastSightlineResult | null> {
   const { object, ray, controls, sightlineId, matchRayGeometry, bypassLsf = false, signal } = params;
-  const baseUrl = resolveHostedBaseUrl(object);
+  const baseUrl = resolveHostedLibraryBaseUrl(object);
   if (!baseUrl) return null;
 
   const t0 = performance.now();
@@ -4165,8 +4174,8 @@ async function castSightlineRayInternal(params: {
   let lastError: string | undefined;
 
   // 1. Real hosted catalog + TNGS binary + components.json through cgs-server SSD cache
-  //    (skipped when the object ships no precomputed sightline library, nRays === 0: the real ISM bundles)
-  if (!isLocalSnapshot && !customRay && !rayEndpoints && object.nRays !== 0) {
+  //    (returns null at once when the object has no precomputed sightline library: the real ISM bundles)
+  if (!isLocalSnapshot && !customRay && !rayEndpoints) {
     try {
       const hostedRes = await fetchRealHostedSightlineSpectrum({
         object,

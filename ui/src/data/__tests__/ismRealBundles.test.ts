@@ -88,3 +88,16 @@ test('a retired preset id opens the default real object and queues one plain not
   }
   assert.equal(takeRetiredPresetNote(), null);
 });
+
+test('no sightline library is fetched for an object that has none', async () => {
+  const { resolveHostedBaseUrl, resolveHostedLibraryBaseUrl } = await import('../../api/coreClient');
+  await ensureFullCatalogLoaded();
+  const ism = CATALOG_OBJECTS.find((o) => o.id === ISM_DEFAULT_ID);
+  const cgm = CATALOG_OBJECTS.find((o) => o.id === 'cgm-488530');
+  assert.ok(ism && cgm);
+  // still a hosted object (cells, cubes), but with no catalog.json, s/*.bin or components.json to ask for
+  assert.equal(resolveHostedBaseUrl(ism), `${HF}supernova_explosion_64_t29/`);
+  assert.equal(resolveHostedLibraryBaseUrl(ism), null);
+  assert.equal(resolveHostedLibraryBaseUrl(cgm), resolveHostedBaseUrl(cgm));
+  assert.equal(resolveHostedLibraryBaseUrl(cgm), '/portals/cgm/data/');
+});

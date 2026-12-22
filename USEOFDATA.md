@@ -79,7 +79,7 @@ To keep desktop downloads compact and real-time GPU raymarching smooth without s
 
 ## 4. Synthetic Demo Presets vs. Cosmological Simulations
 
-HaloSight ships 4 deterministic analytical presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`, default `100,000` cells) generated in `cgs-core::snapshot` for offline unit tests, CI benchmarks, and zero-download quick-start runs. These presets are **never mixed with or labeled as cosmological simulations**; they appear strictly under explicit `demo-*` identifiers and are intended for software verification and interactive pedagogy only.
+HaloSight ships 4 deterministic analytical presets (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`, default `100,000` cells) generated in `cgs-core::snapshot` for offline unit tests, CI benchmarks, and zero-download quick-start runs. These presets are **never mixed with or labeled as cosmological simulations**; they appear strictly under explicit `demo-*` identifiers and are intended for software verification and interactive pedagogy only. The six synthetic ISM volumes of `tanmay-starslab/ism-atlas-3d`, which the app listed as ISM objects until 2026-12-21, broke this rule and were retired from the app for that reason (Section 7); the ISM picker now lists real simulation outputs only.
 
 The PyNeb lab ships one synthetic line file, `toolkits/pyneb/examples/demo-synthetic-nebula.dat`, offered as Demo file in the lab. PyNeb itself generated it (`make_demo_lines.py` next to it) for two made-up objects with known T_e, n_e, ionic abundances and, for one of them, E(B-V) = 0.20. It is not an observation and exists so tests can check that a lab run recovers the input values.
 
