@@ -43,18 +43,18 @@ function makeSampleAlmaPayload(overrides?: Record<string, unknown>) {
       redshift: 0,
       agn_eddington_ratio: 0.01,
       map_ha: [1e-16, 2e-16, 0, NaN, 1e-16, 1e-16, 1e-16, 1e-16, 1e-16, 1e-16, 1e-16, 1e-16, 1e-16, 1e-16, 1e-16, 1e-16],
-      map_hb: new Array(16).fill(3e-17),
-      map_oiii: new Array(16).fill(1e-16),
-      map_nii: new Array(16).fill(2e-17),
-      map_sii: new Array(16).fill(1e-17),
-      map_oii: new Array(16).fill(1e-17),
-      map_oi: new Array(16).fill(1e-18),
-      map_ebv: new Array(16).fill(0.2),
-      map_log_oiii_hb: new Array(16).fill(0.1),
-      map_log_nii_ha: new Array(16).fill(-0.5),
-      map_oh_true: new Array(16).fill(8.6),
-      map_oh_o3n2: new Array(16).fill(8.55),
-      map_bpt_class: new Array(16).fill(1),
+      map_hb: Array.from({ length: 16 }, () => 3e-17),
+      map_oiii: Array.from({ length: 16 }, () => 1e-16),
+      map_nii: Array.from({ length: 16 }, () => 2e-17),
+      map_sii: Array.from({ length: 16 }, () => 1e-17),
+      map_oii: Array.from({ length: 16 }, () => 1e-17),
+      map_oi: Array.from({ length: 16 }, () => 1e-18),
+      map_ebv: Array.from({ length: 16 }, () => 0.2),
+      map_log_oiii_hb: Array.from({ length: 16 }, () => 0.1),
+      map_log_nii_ha: Array.from({ length: 16 }, () => -0.5),
+      map_oh_true: Array.from({ length: 16 }, () => 8.6),
+      map_oh_o3n2: Array.from({ length: 16 }, () => 8.55),
+      map_bpt_class: Array.from({ length: 16 }, () => 1),
       spaxels: [
         {
           x_pix: 1,
@@ -332,6 +332,40 @@ function trackGlobalListeners(win: Window & typeof globalThis) {
 }
 
 describe('JwstAlmaModal hardening', () => {
+  it('aborts in-flight initial analysis fetch on close and ignores late settlements', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let analyzeSignal: AbortSignal | null | undefined;
+      let rejectAnalyze!: (e: unknown) => void;
+      globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+        analyzeSignal = init?.signal;
+        return new Promise<Response>((_resolve, reject) => {
+          rejectAnalyze = reject;
+        });
+      }) as typeof fetch;
+
+      try {
+        const modal = new JwstAlmaModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        await new Promise((r) => setTimeout(r, 10));
+
+        assert.equal(analyzeSignal?.aborted, false);
+        const statusBefore = modal.el.querySelector('[data-slot="ja-status"]')?.textContent;
+        modal.close({ silent: true });
+        assert.equal(analyzeSignal?.aborted, true, 'initial analysis fetch must abort on close');
+
+        rejectAnalyze(new Error('late analyze failure'));
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(modal.el.querySelector('[data-slot="ja-status"]')?.textContent, statusBefore);
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
   it('aborts in-flight analysis, SED, and FITS fetches on close and ignores late settlements', async () => {
     await withDom(async ({ window, document }) => {
       const origFetch = globalThis.fetch;
@@ -577,6 +611,99 @@ describe('JwstAlmaModal hardening', () => {
       }
     });
   });
+
+  it('ignores stale fetchSedOnly HTTP error body after close/reopen and refreshes aborted SED on reopen', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let resolveErrJson!: (v: unknown) => void;
+      const sedUrls: string[] = [];
+      let callIdx = 0;
+
+      globalThis.fetch = ((input: RequestInfo | URL) => {
+        const url = String(input);
+        callIdx += 1;
+        if (callIdx === 1) {
+          return Promise.resolve(makeJsonResponse(makeSampleAlmaPayload()));
+        }
+        sedUrls.push(url);
+        if (sedUrls.length === 1) {
+          return Promise.resolve({
+            ok: false,
+            status: 500,
+            statusText: 'Internal Server Error',
+            json: () =>
+              new Promise((resolve) => {
+                resolveErrJson = resolve;
+              }),
+          } as Response);
+        }
+        return Promise.resolve(makeJsonResponse(makeSampleAlmaPayload().sed));
+      }) as typeof fetch;
+
+      try {
+        const modal = new JwstAlmaModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        await new Promise((r) => setTimeout(r, 20));
+        const statusAfterInitial = modal.el.querySelector('[data-slot="ja-status"]')?.textContent;
+
+        const zSlider = modal.el.querySelector<HTMLInputElement>('[data-slot="ja-z-slider"]')!;
+        zSlider.value = '2.5';
+        zSlider.dispatchEvent(new Event('input', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 120));
+        assert.equal(sedUrls.length, 1);
+
+        // Close while error json() body is still pending, then resolve error body after close & reopen
+        modal.close({ silent: true });
+        modal.open();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(sedUrls.length, 2, 'reopen after aborting in-flight SED fetch triggers pendingSedRefresh');
+
+        resolveErrJson({ error: 'stale SED failure' });
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(modal.el.querySelector('[data-slot="ja-status"]')?.textContent, statusAfterInitial);
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('rejects missing map_bpt_class and guards missing filter instrument cleanly', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let mode: 'missing_bpt_map' | 'missing_instrument' = 'missing_bpt_map';
+      globalThis.fetch = (() => {
+        const payload = makeSampleAlmaPayload();
+        if (mode === 'missing_bpt_map') {
+          delete (payload.bpt as Record<string, unknown>).map_bpt_class;
+          return Promise.resolve(makeJsonResponse(payload));
+        }
+        (payload.sed.filters[0] as unknown as Record<string, unknown>).instrument = undefined;
+        return Promise.resolve(makeJsonResponse(payload));
+      }) as typeof fetch;
+
+      try {
+        const modal = new JwstAlmaModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.match(modal.el.querySelector('[data-slot="ja-status"]')?.textContent ?? '', /Invalid nebular SED analysis payload/);
+
+        mode = 'missing_instrument';
+        const srcSel = modal.el.querySelector<HTMLSelectElement>('[data-slot="ja-source"]')!;
+        srcSel.value = 'demo_starburst';
+        srcSel.dispatchEvent(new Event('change', { bubbles: true }));
+        await new Promise((r) => setTimeout(r, 20));
+        assert.doesNotMatch(modal.el.querySelector('[data-slot="ja-status"]')?.textContent ?? '', /Error:/);
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
 });
 
 describe('JwstNebularModal hardening', () => {
@@ -745,6 +872,85 @@ describe('JwstNebularModal hardening', () => {
         // Plain overlay click closes
         modal.el.dispatchEvent(new MouseEvent('click', { bubbles: true, button: 0 }));
         assert.equal(modal.isOpen(), false);
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('aborts in-flight analyze fetch on close and ignores stale open() presets/reopen races', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let resolvePresets1!: (r: Response) => void;
+      let presetsCount = 0;
+      let analyzeCalls = 0;
+      let analyzeSignal: AbortSignal | null | undefined;
+      let rejectAnalyze!: (e: unknown) => void;
+
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.endsWith('/presets')) {
+          presetsCount += 1;
+          if (presetsCount === 1) {
+            return new Promise<Response>((resolve) => {
+              resolvePresets1 = resolve;
+            });
+          }
+          return Promise.resolve(
+            makeJsonResponse({
+              presets: [
+                null,
+                { id: 'bad_no_fluxes', label: 'Bad' },
+                {
+                  id: 'jades_gs_z7',
+                  label: 'JADES-GS-z7',
+                  survey: 'JADES',
+                  instrument: 'NIRSpec',
+                  redshift: NaN,
+                  citation: 'Test',
+                  summary: 'Test',
+                  fluxes: { hbeta_4861: 100, oiii_5007: 670, halpha_6563: 286, nii_6584: 12.5 },
+                },
+              ],
+            }),
+          );
+        }
+        analyzeCalls += 1;
+        analyzeSignal = init?.signal;
+        return new Promise<Response>((_resolve, reject) => {
+          rejectAnalyze = reject;
+        });
+      }) as typeof fetch;
+
+      try {
+        const modal = new JwstNebularModal();
+        document.body.appendChild(modal.el);
+
+        // Start p1, close before p1 presets resolves, then start p2 immediately
+        const p1 = modal.open();
+        await new Promise((r) => setTimeout(r, 10));
+        modal.close({ silent: true });
+        const p2 = modal.open();
+        await new Promise((r) => setTimeout(r, 10));
+
+        // Resolve p1's stale presets response while p2 is running; p1 must NOT call runAnalysis()
+        resolvePresets1(makeJsonResponse({ presets: [] }));
+        await p1;
+        assert.equal(analyzeCalls, 1, 'only p2 may start analyze after p1 was superseded');
+        assert.equal(analyzeSignal?.aborted, false);
+
+        // Malformed presets were filtered and NaN redshift did not throw
+        assert.equal(modal.el.querySelectorAll('#jwst-neb-preset option').length, 1);
+
+        // Closing while analyze is in-flight aborts analyze signal and suppresses error DOM updates
+        modal.close({ silent: true });
+        assert.equal(analyzeSignal?.aborted, true, 'in-flight analyze fetch must abort on close');
+        rejectAnalyze(new Error('late analyze error'));
+        await p2;
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(modal.el.querySelector('#jwst-neb-error')?.textContent, '');
 
         modal.destroy();
       } finally {

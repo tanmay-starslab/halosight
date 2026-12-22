@@ -314,17 +314,17 @@ function isValidFullResponse(raw: unknown): raw is NebularSedApiResponse {
     r.bpt &&
       typeof r.bpt === 'object' &&
       Array.isArray(r.bpt.spaxels) &&
+      Array.isArray(r.bpt.map_bpt_class) &&
       r.bpt.fractions &&
+      typeof r.bpt.fractions === 'object' &&
       r.bpt.whan_fractions &&
+      typeof r.bpt.whan_fractions === 'object' &&
       r.bpt.metallicity &&
+      typeof r.bpt.metallicity === 'object' &&
       Array.isArray(r.bpt.metallicity.bins) &&
       r.bpt.curves &&
-      r.sed &&
-      typeof r.sed === 'object' &&
-      Array.isArray(r.sed.lambda_obs_um) &&
-      Array.isArray(r.sed.fnu_total_mjy) &&
-      Array.isArray(r.sed.nu_fnu_total_cgs) &&
-      Array.isArray(r.sed.filters),
+      typeof r.bpt.curves === 'object' &&
+      isValidSedResult(r.sed),
   );
 }
 
@@ -861,6 +861,9 @@ export class JwstAlmaModal {
       this.zDebounceTimer = null;
       this.pendingSedRefresh = true;
     }
+    if (this.sedAbortCtrl) {
+      this.pendingSedRefresh = true;
+    }
     this.reqSeq += 1;
     this.sedReqSeq += 1;
     this.fitsReqSeq += 1;
@@ -1083,6 +1086,7 @@ export class JwstAlmaModal {
       if (seq !== this.sedReqSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
         const err = await resp.json().catch(() => null);
+        if (seq !== this.sedReqSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
         this.statusEl.textContent = `Error: ${extractHttpError(err, resp.status, resp.statusText)}`;
         return;
       }
@@ -1115,8 +1119,8 @@ export class JwstAlmaModal {
     const frac = bpt.fractions;
     const met = bpt.metallicity;
     const filters = Array.isArray(sed.filters) ? sed.filters : [];
-    const jwstF444 = filters.find((f) => f.id === 'jwst_f444w');
-    const almaB6 = filters.find((f) => f.id === 'alma_b6');
+    const jwstF444 = filters.find((f) => f?.id === 'jwst_f444w');
+    const almaB6 = filters.find((f) => f?.id === 'alma_b6');
 
     const pct = (v: number | null | undefined) =>
       v !== null && v !== undefined && Number.isFinite(v) ? `${(v * 100).toFixed(0)}%` : '--';
@@ -1193,7 +1197,10 @@ export class JwstAlmaModal {
     if (!this.data) return;
     const rows = Array.isArray(this.data.sed.filters) ? this.data.sed.filters : [];
     this.photTableBodyEl.innerHTML = rows
+      .filter((f): f is SedFilterPhotometry => Boolean(f && typeof f === 'object'))
       .map((f) => {
+        const inst = typeof f.instrument === 'string' ? f.instrument : '';
+        const band = typeof f.band_name === 'string' ? f.band_name : '';
         const snr = Number.isFinite(f.snr_5sigma) ? f.snr_5sigma : NaN;
         const snrStr = !Number.isFinite(snr)
           ? '--'
@@ -1211,8 +1218,8 @@ export class JwstAlmaModal {
         const abStr = !Number.isFinite(f.ab_mag) ? '--' : f.ab_mag < 90 ? f.ab_mag.toFixed(2) : '> 45';
         return `
           <tr>
-            <td>${escapeHtml(f.instrument)}</td>
-            <td class="mono">${escapeHtml(f.band_name)}</td>
+            <td>${escapeHtml(inst)}</td>
+            <td class="mono">${escapeHtml(band)}</td>
             <td class="mono">${lamStr}</td>
             <td class="mono">${escapeHtml(formatFluxMjy(f.flux_mjy))}</td>
             <td class="mono">${abStr}</td>
@@ -1325,6 +1332,7 @@ export class JwstAlmaModal {
 
     // Spaxel points
     for (const sp of bpt.spaxels) {
+      if (!sp || typeof sp !== 'object') continue;
       const xv =
         this.bptMode === 'sii'
           ? sp.log_sii_ha
@@ -1359,7 +1367,7 @@ export class JwstAlmaModal {
       ctx.beginPath();
       let started = false;
       for (const p of pts) {
-        if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
           started = false;
           continue;
         }
@@ -1576,7 +1584,7 @@ export class JwstAlmaModal {
       for (let x = 0; x < sz; x++) {
         const idx = srcY * sz + x;
         const p = (y * sz + x) * 4;
-        const cls = bpt.map_bpt_class[idx];
+        const cls = bpt.map_bpt_class?.[idx] ?? 0;
         let rgb: [number, number, number] = bgRgb;
 
         if (cls > 0) {
@@ -1765,11 +1773,13 @@ export class JwstAlmaModal {
     const pw = Math.max(40, w - padL - padR);
     const ph = Math.max(40, h - padT - padB);
 
-    const lastR = bins[bins.length - 1].r_kpc;
+    const lastBin = bins[bins.length - 1];
+    const lastR = lastBin ? lastBin.r_kpc : NaN;
     const rMax = Math.max(2.0, Number.isFinite(lastR) ? lastR * 1.06 : 16.0);
     let yMin = 8.05;
     let yMax = 9.08;
     for (const b of bins) {
+      if (!b || typeof b !== 'object') continue;
       const candidates = [
         b.oh_true - b.oh_true_std,
         b.oh_true + b.oh_true_std,
@@ -1828,7 +1838,7 @@ export class JwstAlmaModal {
 
     // ±1σ shaded band around True O/H
     const bandBins = bins.filter(
-      (b) => Number.isFinite(b.r_kpc) && Number.isFinite(b.oh_true) && Number.isFinite(b.oh_true_std),
+      (b) => b && typeof b === 'object' && Number.isFinite(b.r_kpc) && Number.isFinite(b.oh_true) && Number.isFinite(b.oh_true_std),
     );
     if (bandBins.length >= 2) {
       ctx.save();
@@ -1857,6 +1867,7 @@ export class JwstAlmaModal {
       ctx.beginPath();
       let started = false;
       for (const b of bins) {
+        if (!b || typeof b !== 'object') continue;
         const yVal = getter(b);
         if (!Number.isFinite(b.r_kpc) || !Number.isFinite(yVal)) {
           started = false;
@@ -1888,7 +1899,7 @@ export class JwstAlmaModal {
     // Points on True series
     ctx.fillStyle = colTrue;
     for (const b of bins) {
-      if (!Number.isFinite(b.r_kpc) || !Number.isFinite(b.oh_true)) continue;
+      if (!b || typeof b !== 'object' || !Number.isFinite(b.r_kpc) || !Number.isFinite(b.oh_true)) continue;
       ctx.beginPath();
       ctx.arc(toX(b.r_kpc), toY(b.oh_true), 2.8, 0, Math.PI * 2);
       ctx.fill();
@@ -2100,20 +2111,22 @@ export class JwstAlmaModal {
 
     // Plot synthetic filter photometry markers (JWST NIRCam, MIRI, ALMA)
     for (const f of Array.isArray(sed.filters) ? sed.filters : []) {
+      if (!f || typeof f !== 'object') continue;
       const yVal = isFnu ? f.flux_mjy : f.nu_fnu_cgs;
       if (!Number.isFinite(yVal) || !Number.isFinite(f.lambda_eff_um) || f.lambda_eff_um <= 0 || yVal <= Math.pow(10, logYMin)) continue;
       const fx = toX(f.lambda_eff_um);
       const fy = toY(yVal);
       const isHighlight = this.hoverFilter?.id === f.id;
-      const col = f.instrument.includes('NIRCam')
+      const inst = typeof f.instrument === 'string' ? f.instrument : '';
+      const col = inst.includes('NIRCam')
         ? isLight
           ? '#0284c7'
           : '#38bdf8'
-        : f.instrument.includes('MIRI')
+        : inst.includes('MIRI')
           ? isLight
             ? '#b45309'
             : '#fbbf24'
-          : f.instrument === 'ALMA'
+          : inst === 'ALMA'
             ? isLight
               ? '#be123c'
               : '#fb7185'
@@ -2351,6 +2364,7 @@ export class JwstAlmaModal {
     let best: SedFilterPhotometry | null = null;
     let bestD2 = 24 * 24;
     for (const f of Array.isArray(this.data.sed.filters) ? this.data.sed.filters : []) {
+      if (!f || typeof f !== 'object') continue;
       const yVal = isFnu ? f.flux_mjy : f.nu_fnu_cgs;
       if (!Number.isFinite(yVal) || !Number.isFinite(f.lambda_eff_um) || f.lambda_eff_um <= 0 || yVal <= Math.pow(10, b.logYMin)) continue;
       const fx = b.x + ((Math.log10(f.lambda_eff_um) - b.logLMin) / (b.logLMax - b.logLMin)) * b.w;
@@ -2374,7 +2388,9 @@ export class JwstAlmaModal {
       return;
     }
     const f = this.hoverFilter;
-    this.sedReadoutEl.textContent = `${f.instrument} ${f.band_name}: ${formatFluxMjy(f.flux_mjy)} (${fmtFixed(f.ab_mag, 1)} AB)`;
+    const inst = typeof f.instrument === 'string' ? f.instrument : '';
+    const band = typeof f.band_name === 'string' ? f.band_name : '';
+    this.sedReadoutEl.textContent = `${inst} ${band}: ${formatFluxMjy(f.flux_mjy)} (${fmtFixed(f.ab_mag, 1)} AB)`;
   }
 
   private async downloadFits(): Promise<void> {

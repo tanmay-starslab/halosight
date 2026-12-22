@@ -638,6 +638,7 @@ export class JwstNebularModal {
   private presetsAbort: AbortController | null = null;
   private runGeneration = 0;
   private presetsGeneration = 0;
+  private openGeneration = 0;
   private previousFocus: HTMLElement | null = null;
 
   constructor(opts: JwstNebularModalOptions = {}) {
@@ -815,8 +816,11 @@ export class JwstNebularModal {
 
   private applyPresetToInputs(preset: JwstNebularPresetSpec): void {
     this.clearValidationMarks();
-    this.redshiftInput.value = preset.redshift.toFixed(2);
+    if (Number.isFinite(preset.redshift)) {
+      this.redshiftInput.value = preset.redshift.toFixed(2);
+    }
     const f = preset.fluxes;
+    if (!f || typeof f !== 'object') return;
     const setVal = (key: string, val: number | null | undefined) => {
       const inp = this.fluxInputs[key];
       if (!inp) return;
@@ -852,6 +856,7 @@ export class JwstNebularModal {
 
   async open(): Promise<void> {
     if (this.destroyed) return;
+    const openGen = ++this.openGeneration;
     (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     if (!this.openState) {
       this.previousFocus =
@@ -866,7 +871,7 @@ export class JwstNebularModal {
     if (this.presets.length === 0) {
       await this.loadPresets();
     }
-    if (this.destroyed || !this.openState) return;
+    if (openGen !== this.openGeneration || this.destroyed || !this.openState) return;
     if (!this.result) {
       await this.runAnalysis((this.presetSelect.value as JwstPresetId) || 'jades_gs_z7');
     } else {
@@ -877,6 +882,7 @@ export class JwstNebularModal {
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.openGeneration += 1;
     this.presetsGeneration += 1;
     this.presetsAbort?.abort();
     this.presetsAbort = null;
@@ -920,11 +926,22 @@ export class JwstNebularModal {
       }
       const data = (await resp.json()) as { presets?: unknown };
       if (gen !== this.presetsGeneration || this.destroyed || !this.openState || controller.signal.aborted) return;
-      this.presets = Array.isArray(data?.presets) ? (data.presets as JwstNebularPresetSpec[]) : [];
+      const rawPresets = Array.isArray(data?.presets) ? data.presets : [];
+      this.presets = rawPresets.filter(
+        (p): p is JwstNebularPresetSpec =>
+          Boolean(
+            p &&
+              typeof p === 'object' &&
+              typeof (p as Partial<JwstNebularPresetSpec>).id === 'string' &&
+              typeof (p as Partial<JwstNebularPresetSpec>).label === 'string' &&
+              (p as Partial<JwstNebularPresetSpec>).fluxes &&
+              typeof (p as Partial<JwstNebularPresetSpec>).fluxes === 'object',
+          ),
+      );
       this.presetSelect.innerHTML = this.presets
         .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`)
         .join('');
-      if (this.presets.length > 0 && Number.isFinite(this.presets[0].redshift)) {
+      if (this.presets.length > 0) {
         this.applyPresetToInputs(this.presets[0]);
       }
     } catch (err) {
@@ -1222,7 +1239,7 @@ export class JwstNebularModal {
       ctx.beginPath();
       let started = false;
       for (const p of pts) {
-        if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
           started = false;
           continue;
         }
@@ -1272,6 +1289,7 @@ export class JwstNebularModal {
 
     // Plot curated benchmarks
     for (const b of Array.isArray(r.benchmarks) ? r.benchmarks : []) {
+      if (!b || typeof b !== 'object') continue;
       let bx: number | null = b.log_nii_ha;
       let by: number | null = b.log_oiii_hb;
       if (this.activeTab === 'vo87_sii') bx = b.log_sii_ha;
