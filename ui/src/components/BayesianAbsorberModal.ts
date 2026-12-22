@@ -195,6 +195,59 @@ const ALL_16_IONS = [
   'FeXVII',
 ] as const;
 
+const VALID_ION_SET: ReadonlySet<string> = new Set(ALL_16_IONS);
+const VALID_TABS: ReadonlySet<BayesianTabId> = new Set([
+  'corner',
+  'predictive',
+  'evidence',
+  'chains',
+]);
+const VALID_MODEL_KINDS: ReadonlySet<AbsorberModelKind> = new Set([
+  'single_phase_pie',
+  'two_phase_pie_cie',
+  'pure_cie',
+]);
+const PRIOR_LIMITS = {
+  nh: [-10, 4] as const,
+  z: [-6, 3] as const,
+  t: [2, 9] as const,
+  nhi: [8, 24] as const,
+};
+
+function clampNumber(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
+function safeFixed(value: unknown, digits: number, fallback = '--'): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : fallback;
+}
+
+function normalizePriorPair(
+  rawLo: number,
+  rawHi: number,
+  min: number,
+  max: number,
+): [number, number] {
+  const cLo = Number.isFinite(rawLo) ? clampNumber(rawLo, min, max) : min;
+  const cHi = Number.isFinite(rawHi) ? clampNumber(rawHi, min, max) : max;
+  let lo = Math.min(cLo, cHi);
+  let hi = Math.max(cLo, cHi);
+  if (hi - lo < 0.05) {
+    if (hi + 0.1 <= max) {
+      hi = Number((lo + 0.1).toFixed(2));
+    } else {
+      lo = Number((hi - 0.1).toFixed(2));
+    }
+  }
+  return [lo, hi];
+}
+
+function formatErrorMessage(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  const text = String(err ?? '').trim();
+  return text || 'Unexpected error';
+}
+
 const FALLBACK_PRESETS: AbsorberPreset[] = [
   {
     id: 'cos_halos_lls',
@@ -237,7 +290,7 @@ function drawSmoothContour(
   lineWidth: number,
   dashed: boolean,
 ): void {
-  if (nx < 2 || ny < 2 || !Number.isFinite(level)) return;
+  if (nx < 2 || ny < 2 || !Number.isFinite(level) || grid.length < nx * ny) return;
   const dx = w / (nx - 1);
   const dy = h / (ny - 1);
   const interp = (a: number, b: number): number => {
@@ -261,6 +314,14 @@ function drawSmoothContour(
       const v10 = grid[iy * nx + (ix + 1)];
       const v11 = grid[(iy + 1) * nx + (ix + 1)];
       const v01 = grid[(iy + 1) * nx + ix];
+      if (
+        !Number.isFinite(v00) ||
+        !Number.isFinite(v10) ||
+        !Number.isFinite(v11) ||
+        !Number.isFinite(v01)
+      ) {
+        continue;
+      }
 
       let mask = 0;
       if (v00 >= level) mask |= 1;
@@ -306,6 +367,7 @@ function drawSmoothContour(
 }
 
 function kdeHeatColor(t: number, isLight: boolean, cvd: boolean): [number, number, number, number] {
+  if (!Number.isFinite(t)) return [0, 0, 0, 0];
   const c = Math.max(0, Math.min(1, t));
   if (c < 0.025) return [0, 0, 0, 0];
   if (cvd) {
@@ -381,6 +443,9 @@ export class BayesianAbsorberModal {
   private presetsSeq = 0;
   private inferSeq = 0;
   private compareSeq = 0;
+  private openSeq = 0;
+  private redrawRafId: number | null = null;
+  private revokeTimers: Map<ReturnType<typeof setTimeout>, string> = new Map();
   private result: BayesianInferResult | null = null;
   private comparison: ModelComparisonResult | null = null;
   private hoverCell: { row: number; col: number; xVal: number; yVal: number; info: string } | null =
@@ -437,14 +502,38 @@ export class BayesianAbsorberModal {
     this.el.setAttribute('aria-hidden', 'true');
     this.el.setAttribute('aria-label', 'Bayesian Photoionization and MCMC Absorber Inference Lab');
     this.renderShell();
-    this.focusTrap = new ModalFocusTrap(this.el);
+    this.focusTrap = new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    });
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_st, changed) => {
-      if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
-        this.redrawActiveCanvas();
+      if (!this.destroyed && this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this.scheduleRedraw();
       }
     });
+  }
+
+  private cancelRedraw(): void {
+    if (this.redrawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+    }
+    this.redrawRafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    this.cancelRedraw();
+    if (this.destroyed || !this.openState) return;
+    if (typeof requestAnimationFrame === 'function') {
+      this.redrawRafId = requestAnimationFrame(() => {
+        this.redrawRafId = null;
+        if (!this.destroyed && this.openState) {
+          this.redrawActiveCanvas();
+        }
+      });
+    } else {
+      this.redrawActiveCanvas();
+    }
   }
 
   isOpen(): boolean {
@@ -452,6 +541,8 @@ export class BayesianAbsorberModal {
   }
 
   async open(presetId?: string): Promise<void> {
+    if (this.destroyed) return;
+    const seq = ++this.openSeq;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -459,10 +550,12 @@ export class BayesianAbsorberModal {
       this.resizeObserver.observe(this.resizeStageEl);
     }
     this.focusTrap.activate();
+    this._bindRovingTablists();
     uisfx.play('popover-open');
 
     if (this.presets.length <= 1) {
       await this.fetchPresets();
+      if (this.destroyed || !this.openState || seq !== this.openSeq) return;
     }
     if (presetId === 'active_sightline') {
       this.importFromActiveSightline();
@@ -478,9 +571,8 @@ export class BayesianAbsorberModal {
     if (!this.result && !this.running) {
       void this.runInference();
     } else {
-      requestAnimationFrame(() => this.redrawActiveCanvas());
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
   }
 
   /** Apply recorded macro parameters (ion, priors, walkers, steps, CLOUDY model) and run inference. */
@@ -492,6 +584,7 @@ export class BayesianAbsorberModal {
     nSteps: number;
     cloudyModel?: string | null;
   }): void {
+    if (this.destroyed || !params || typeof params !== 'object') return;
     if (Number.isFinite(params.nWalkers)) {
       this.nWalkers = Math.max(16, Math.min(128, Math.round(params.nWalkers / 2) * 2));
     }
@@ -504,10 +597,12 @@ export class BayesianAbsorberModal {
       Number.isFinite(params.logNPrior[0]) &&
       Number.isFinite(params.logNPrior[1])
     ) {
-      this.priorNhi = [
-        Math.min(params.logNPrior[0], params.logNPrior[1]),
-        Math.max(params.logNPrior[0], params.logNPrior[1]),
-      ];
+      this.priorNhi = normalizePriorPair(
+        params.logNPrior[0],
+        params.logNPrior[1],
+        PRIOR_LIMITS.nhi[0],
+        PRIOR_LIMITS.nhi[1],
+      );
     }
     if (
       Array.isArray(params.logTPrior) &&
@@ -515,12 +610,14 @@ export class BayesianAbsorberModal {
       Number.isFinite(params.logTPrior[0]) &&
       Number.isFinite(params.logTPrior[1])
     ) {
-      this.priorT = [
-        Math.min(params.logTPrior[0], params.logTPrior[1]),
-        Math.max(params.logTPrior[0], params.logTPrior[1]),
-      ];
+      this.priorT = normalizePriorPair(
+        params.logTPrior[0],
+        params.logTPrior[1],
+        PRIOR_LIMITS.t[0],
+        PRIOR_LIMITS.t[1],
+      );
     }
-    if (params.cloudyModel && params.cloudyModel.trim()) {
+    if (typeof params.cloudyModel === 'string' && params.cloudyModel.trim()) {
       const candidate = params.cloudyModel.trim();
       if (
         !this.cloudySelect ||
@@ -529,15 +626,15 @@ export class BayesianAbsorberModal {
         this.cloudyModel = candidate;
       }
     }
-    const cleanIon = params.ion.trim();
+    const cleanIon = typeof params.ion === 'string' ? params.ion.trim() : '';
     if (
       cleanIon &&
-      ALL_16_IONS.includes(cleanIon as (typeof ALL_16_IONS)[number]) &&
+      VALID_ION_SET.has(cleanIon) &&
       !this.observations.some((row) => row.ion === cleanIon)
     ) {
       const midN = Number(((this.priorNhi[0] + this.priorNhi[1]) * 0.5).toFixed(2));
       this.observations = [
-        { ion: cleanIon, log_n: Math.max(11, Math.min(22, midN)), sigma: 0.12, flag: 'detection' },
+        { ion: cleanIon, log_n: clampNumber(midN, 8, 23), sigma: 0.12, flag: 'detection' },
         ...this.observations.slice(0, 7),
       ];
     }
@@ -558,11 +655,21 @@ export class BayesianAbsorberModal {
     this.inferAbortController = null;
     this.compareAbortController?.abort();
     this.compareAbortController = null;
+    this.running = false;
+    this.comparing = false;
+    if (this.runBtn) this.runBtn.disabled = false;
+    if (this.compareBtn) this.compareBtn.disabled = false;
   }
 
   close(options?: { silent?: boolean }): void {
+    this.openSeq += 1;
     this._unbindRovingTablists();
+    this.cancelRedraw();
     this.abortPendingRequests();
+    this.hoverCell = null;
+    if (this.hoverReadoutEl) {
+      this.hoverReadoutEl.textContent = 'Hover corner plot to inspect joint posterior density';
+    }
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -718,11 +825,11 @@ export class BayesianAbsorberModal {
             <div class="ba-metrics-strip" data-slot="metrics-strip"></div>
 
             <div class="ba-tabs">
-              <div class="ba-tab-group" role="tablist">
-                <button type="button" class="ba-tab-btn active" role="tab" tabindex="0" data-tab="corner" data-cursor="pointer">Corner Plot</button>
-                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" data-tab="predictive" data-cursor="pointer">Posterior Predictive</button>
-                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" data-tab="evidence" data-cursor="pointer">Model Evidence (${formatMathHtml('ln Z')})</button>
-                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" data-tab="chains" data-cursor="pointer">Chains &amp; Diagnostics</button>
+              <div class="ba-tab-group" role="tablist" aria-label="Bayesian Absorber tabs">
+                <button type="button" class="ba-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="corner" data-cursor="pointer">Corner Plot</button>
+                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="predictive" data-cursor="pointer">Posterior Predictive</button>
+                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="evidence" data-cursor="pointer">Model Evidence (${formatMathHtml('ln Z')})</button>
+                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="chains" data-cursor="pointer">Chains &amp; Diagnostics</button>
               </div>
               <div class="ba-hover-readout" data-slot="hover-readout">Hover corner plot to inspect joint posterior density</div>
             </div>
@@ -824,7 +931,7 @@ export class BayesianAbsorberModal {
 
   private bindEvents(): void {
     this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
+      if (e.target === this.el && !e.defaultPrevented) {
         this.close();
       }
     });
@@ -863,52 +970,85 @@ export class BayesianAbsorberModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.tab as BayesianTabId;
-        this.switchTab(tab);
+        if (VALID_TABS.has(tab)) this.switchTab(tab);
       });
     });
 
     this.cloudySelect.addEventListener('change', () => {
-      this.cloudyModel = this.cloudySelect.value;
+      const candidate = this.cloudySelect.value;
+      if (Array.from(this.cloudySelect.options).some((opt) => opt.value === candidate)) {
+        this.cloudyModel = candidate;
+      }
     });
     this.modelSelect.addEventListener('change', () => {
-      this.modelKind = this.modelSelect.value as AbsorberModelKind;
+      const candidate = this.modelSelect.value as AbsorberModelKind;
+      if (VALID_MODEL_KINDS.has(candidate)) {
+        this.modelKind = candidate;
+      }
     });
     this.cAlphaCheck.addEventListener('change', () => {
       this.fitCAlpha = this.cAlphaCheck.checked;
     });
     this.redshiftInput.addEventListener('change', () => {
       const v = Number(this.redshiftInput.value);
-      if (Number.isFinite(v)) this.redshift = Math.max(0, Math.min(3, v));
+      if (Number.isFinite(v)) this.redshift = clampNumber(v, 0, 3);
+      this.redshiftInput.value = this.redshift.toFixed(2);
     });
     this.walkersInput.addEventListener('change', () => {
       const v = Number(this.walkersInput.value);
-      if (Number.isFinite(v)) this.nWalkers = Math.max(16, Math.min(128, Math.round(v / 2) * 2));
+      if (Number.isFinite(v)) this.nWalkers = clampNumber(Math.round(v / 2) * 2, 16, 128);
+      this.walkersInput.value = String(this.nWalkers);
     });
     this.stepsInput.addEventListener('change', () => {
       const v = Number(this.stepsInput.value);
-      if (Number.isFinite(v)) this.nSteps = Math.max(80, Math.min(2000, Math.round(v)));
+      if (Number.isFinite(v)) this.nSteps = clampNumber(Math.round(v), 80, 2000);
+      this.stepsInput.value = String(this.nSteps);
     });
     this.seedInput.addEventListener('change', () => {
       const v = Number(this.seedInput.value);
-      if (Number.isFinite(v)) this.seed = Math.max(1, Math.round(v));
+      if (Number.isFinite(v)) this.seed = clampNumber(Math.round(v), 1, 2147483647);
+      this.seedInput.value = String(this.seed);
     });
 
     // Prior inputs
-    const bindPrior = (attr: string, setter: (v: number) => void) => {
-      const inp = this.el.querySelector<HTMLInputElement>(`[data-prior="${attr}"]`);
-      inp?.addEventListener('change', () => {
-        const v = Number(inp.value);
-        if (Number.isFinite(v)) setter(v);
-      });
+    const bindPriorPair = (
+      loAttr: string,
+      hiAttr: string,
+      limits: readonly [number, number],
+      getPair: () => [number, number],
+      setPair: (pair: [number, number]) => void,
+    ) => {
+      const loInp = this.el.querySelector<HTMLInputElement>(`[data-prior="${loAttr}"]`);
+      const hiInp = this.el.querySelector<HTMLInputElement>(`[data-prior="${hiAttr}"]`);
+      const update = (isLo: boolean) => {
+        const cur = getPair();
+        const rawLo = isLo ? Number(loInp?.value) : cur[0];
+        const rawHi = isLo ? cur[1] : Number(hiInp?.value);
+        const next = normalizePriorPair(
+          Number.isFinite(rawLo) ? rawLo : cur[0],
+          Number.isFinite(rawHi) ? rawHi : cur[1],
+          limits[0],
+          limits[1],
+        );
+        setPair(next);
+        if (loInp) loInp.value = String(next[0]);
+        if (hiInp) hiInp.value = String(next[1]);
+      };
+      loInp?.addEventListener('change', () => update(true));
+      hiInp?.addEventListener('change', () => update(false));
     };
-    bindPrior('nh-lo', (v) => (this.priorNh[0] = v));
-    bindPrior('nh-hi', (v) => (this.priorNh[1] = v));
-    bindPrior('z-lo', (v) => (this.priorZ[0] = v));
-    bindPrior('z-hi', (v) => (this.priorZ[1] = v));
-    bindPrior('t-lo', (v) => (this.priorT[0] = v));
-    bindPrior('t-hi', (v) => (this.priorT[1] = v));
-    bindPrior('nhi-lo', (v) => (this.priorNhi[0] = v));
-    bindPrior('nhi-hi', (v) => (this.priorNhi[1] = v));
+    bindPriorPair('nh-lo', 'nh-hi', PRIOR_LIMITS.nh, () => this.priorNh, (p) => {
+      this.priorNh = p;
+    });
+    bindPriorPair('z-lo', 'z-hi', PRIOR_LIMITS.z, () => this.priorZ, (p) => {
+      this.priorZ = p;
+    });
+    bindPriorPair('t-lo', 't-hi', PRIOR_LIMITS.t, () => this.priorT, (p) => {
+      this.priorT = p;
+    });
+    bindPriorPair('nhi-lo', 'nhi-hi', PRIOR_LIMITS.nhi, () => this.priorNhi, (p) => {
+      this.priorNhi = p;
+    });
 
     // Corner canvas hover crosshair
     this.cornerCanvas.addEventListener('mousemove', (ev) => this.handleCornerHover(ev));
@@ -924,7 +1064,7 @@ export class BayesianAbsorberModal {
     this.resizeStageEl = stage;
     if (stage && typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openState) {
+        if (!this.destroyed && this.openState) {
           this.redrawActiveCanvas();
         }
       });
@@ -932,7 +1072,7 @@ export class BayesianAbsorberModal {
   }
 
   private switchTab(tab: BayesianTabId): void {
-    if (this.activeTab === tab) return;
+    if (!VALID_TABS.has(tab) || this.activeTab === tab) return;
     uisfx.play('select');
     this.activeTab = tab;
     syncRovingTablistState(
@@ -945,7 +1085,7 @@ export class BayesianAbsorberModal {
     if (tab === 'evidence' && !this.comparison && !this.comparing) {
       void this.runModelComparison(false);
     }
-    requestAnimationFrame(() => this.redrawActiveCanvas());
+    this.scheduleRedraw();
   }
 
   private async fetchPresets(): Promise<void> {
@@ -1012,39 +1152,52 @@ export class BayesianAbsorberModal {
     this.redshift = found.redshift;
     this.cloudyModel = found.cloudy_model || 'c23-fg20';
     this.modelKind = found.recommended_model || 'single_phase_pie';
-    this.observations = found.observations.map((o) => ({ ...o }));
+    this.observations = Array.isArray(found.observations)
+      ? found.observations.map((o) => ({ ...o }))
+      : [];
     this.comparison = null;
+    this.hoverCell = null;
+    if (this.hoverReadoutEl) {
+      this.hoverReadoutEl.textContent = 'Hover corner plot to inspect joint posterior density';
+    }
     this.renderPresetBar();
   }
 
   private importFromActiveSightline(): void {
     const specs = this.opts.getActiveSpectra?.() ?? [];
     const obj = this.opts.getActiveObject?.() ?? store.get().activeObject;
+    const objName = typeof obj?.name === 'string' && obj.name.trim() ? obj.name : 'Target';
+    const objZ = obj?.redshift;
     this.activePresetId = 'active_sightline';
-    this.systemName = `${obj.name} Active Sightline`;
-    this.redshift = Number.isFinite(obj.redshift) ? Math.max(0, Math.min(3, obj.redshift)) : 0.2;
+    this.systemName = `${objName} Active Sightline`;
+    this.redshift = typeof objZ === 'number' && Number.isFinite(objZ) ? clampNumber(objZ, 0, 3) : 0.2;
     this.modelKind = 'single_phase_pie';
     this.comparison = null;
+    this.hoverCell = null;
+    if (this.hoverReadoutEl) {
+      this.hoverReadoutEl.textContent = 'Hover corner plot to inspect joint posterior density';
+    }
 
     const imported: IonConstraintRow[] = [];
     for (const s of specs) {
+      if (!s || typeof s.ionId !== 'string') continue;
       const ionName = s.ionId.replace(/\s+.*/, '');
-      if (!ALL_16_IONS.includes(ionName as (typeof ALL_16_IONS)[number])) continue;
+      if (!VALID_ION_SET.has(ionName)) continue;
       if (!Number.isFinite(s.logNTotal) || s.logNTotal <= 0) continue;
-      const logN = Number(s.logNTotal.toFixed(2));
+      const logN = clampNumber(Number(s.logNTotal.toFixed(2)), 8, 23);
       // Classify very weak ions as upper limits and heavily optically thick transitions as lower limits
       let flag: ObsCensorFlag = 'detection';
       let sigma = 0.1;
       if (ionName !== 'HI' && logN < 12.6) {
         flag = 'upper_limit';
         sigma = 0.15;
-      } else if (ionName !== 'HI' && logN > 15.2 && s.ewMilliA > 450) {
+      } else if (ionName !== 'HI' && logN > 15.2 && Number.isFinite(s.ewMilliA) && s.ewMilliA > 450) {
         flag = 'lower_limit';
         sigma = 0.12;
       }
       imported.push({
         ion: ionName,
-        log_n: flag === 'upper_limit' ? Number(Math.max(12.6, logN + 0.3).toFixed(2)) : logN,
+        log_n: flag === 'upper_limit' ? clampNumber(Number(Math.max(12.6, logN + 0.3).toFixed(2)), 8, 23) : logN,
         sigma,
         flag,
       });
@@ -1054,7 +1207,7 @@ export class BayesianAbsorberModal {
       this.observations = imported.slice(0, 10);
       this.opts.onNotify?.(
         'Imported Active Sightline',
-        `${this.observations.length} ion constraints from ${obj.name}`,
+        `${this.observations.length} ion constraints from ${objName}`,
       );
     } else {
       this.opts.onNotify?.(
@@ -1068,13 +1221,29 @@ export class BayesianAbsorberModal {
   }
 
   private syncControls(): void {
-    this.redshiftInput.value = this.redshift.toFixed(2);
+    this.redshiftInput.value = clampNumber(
+      Number.isFinite(this.redshift) ? this.redshift : 0.22,
+      0,
+      3,
+    ).toFixed(2);
     this.cloudySelect.value = this.cloudyModel;
     this.modelSelect.value = this.modelKind;
     this.cAlphaCheck.checked = this.fitCAlpha;
     this.walkersInput.value = String(this.nWalkers);
     this.stepsInput.value = String(this.nSteps);
     this.seedInput.value = String(this.seed);
+    const setPriorVal = (attr: string, val: number) => {
+      const inp = this.el.querySelector<HTMLInputElement>(`[data-prior="${attr}"]`);
+      if (inp) inp.value = String(val);
+    };
+    setPriorVal('nh-lo', this.priorNh[0]);
+    setPriorVal('nh-hi', this.priorNh[1]);
+    setPriorVal('z-lo', this.priorZ[0]);
+    setPriorVal('z-hi', this.priorZ[1]);
+    setPriorVal('t-lo', this.priorT[0]);
+    setPriorVal('t-hi', this.priorT[1]);
+    setPriorVal('nhi-lo', this.priorNhi[0]);
+    setPriorVal('nhi-hi', this.priorNhi[1]);
   }
 
   private renderObsRows(): void {
@@ -1082,9 +1251,14 @@ export class BayesianAbsorberModal {
       f === 'detection' ? 'Det' : f === 'upper_limit' ? '< Upper' : '> Lower';
     const flagClass = (f: ObsCensorFlag) =>
       f === 'detection' ? 'is-det' : f === 'upper_limit' ? 'is-ul' : 'is-ll';
+    const flagLabel = (f: ObsCensorFlag) =>
+      f === 'detection' ? 'Detection' : f === 'upper_limit' ? 'Upper limit' : 'Lower limit';
 
     this.obsTbodyEl.innerHTML = this.observations
       .map((row, idx) => {
+        const safeIon = escapeHtml(row.ion);
+        const safeLogN = safeFixed(row.log_n, 2, '13.50');
+        const safeSigma = safeFixed(row.sigma, 2, '0.12');
         const ionOpts = ALL_16_IONS.map(
           (ion) => `<option value="${ion}" ${ion === row.ion ? 'selected' : ''}>${ion}</option>`,
         ).join('');
@@ -1094,13 +1268,13 @@ export class BayesianAbsorberModal {
               <select class="ba-select" data-col="ion" aria-label="Ion species for constraint row ${idx + 1}">${ionOpts}</select>
             </td>
             <td>
-              <input type="number" step="0.05" min="8" max="23" class="ba-input" data-col="log_n" aria-label="Log10 column density for ${row.ion} row ${idx + 1}" value="${row.log_n.toFixed(2)}" />
+              <input type="number" step="0.05" min="8" max="23" class="ba-input" data-col="log_n" aria-label="Log10 column density for ${safeIon} row ${idx + 1}" value="${safeLogN}" />
             </td>
             <td>
-              <input type="number" step="0.02" min="0.02" max="1.0" class="ba-input" data-col="sigma" aria-label="Column density uncertainty sigma for ${row.ion} row ${idx + 1}" value="${row.sigma.toFixed(2)}" />
+              <input type="number" step="0.02" min="0.02" max="1.0" class="ba-input" data-col="sigma" aria-label="Column density uncertainty sigma for ${safeIon} row ${idx + 1}" value="${safeSigma}" />
             </td>
             <td>
-              <button type="button" class="ba-flag-btn ${flagClass(row.flag)}" data-col="flag" data-cursor="pointer" data-tooltip="Click to toggle Detection / Upper Limit (<) / Lower Limit (> sat)">${flagText(row.flag)}</button>
+              <button type="button" class="ba-flag-btn ${flagClass(row.flag)}" data-col="flag" data-cursor="pointer" aria-label="Constraint flag for ${safeIon}: ${flagLabel(row.flag)}" data-tooltip="Click to toggle Detection / Upper Limit (<) / Lower Limit (> sat)">${flagText(row.flag)}</button>
             </td>
             <td>
               <button type="button" class="ba-del-btn" data-col="del" data-cursor="pointer" aria-label="Remove ion constraint" data-tooltip="Remove ion constraint">&times;</button>
@@ -1112,8 +1286,11 @@ export class BayesianAbsorberModal {
 
     this.obsTbodyEl.querySelectorAll<HTMLTableRowElement>('tr').forEach((tr) => {
       const idx = Number(tr.dataset.row);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= this.observations.length) return;
       tr.querySelector<HTMLSelectElement>('[data-col="ion"]')?.addEventListener('change', (e) => {
+        if (!this.observations[idx]) return;
         const nextIon = (e.target as HTMLSelectElement).value;
+        if (!VALID_ION_SET.has(nextIon)) return;
         this.observations[idx].ion = nextIon;
         tr.querySelector<HTMLInputElement>('[data-col="log_n"]')?.setAttribute(
           'aria-label',
@@ -1123,16 +1300,31 @@ export class BayesianAbsorberModal {
           'aria-label',
           `Column density uncertainty sigma for ${nextIon} row ${idx + 1}`,
         );
+        tr.querySelector<HTMLButtonElement>('[data-col="flag"]')?.setAttribute(
+          'aria-label',
+          `Constraint flag for ${nextIon}: ${flagLabel(this.observations[idx].flag)}`,
+        );
       });
       tr.querySelector<HTMLInputElement>('[data-col="log_n"]')?.addEventListener('change', (e) => {
-        const v = Number((e.target as HTMLInputElement).value);
-        if (Number.isFinite(v)) this.observations[idx].log_n = v;
+        const input = e.target as HTMLInputElement;
+        if (!this.observations[idx]) return;
+        const v = Number(input.value);
+        if (Number.isFinite(v)) {
+          this.observations[idx].log_n = clampNumber(v, 8, 23);
+        }
+        input.value = this.observations[idx].log_n.toFixed(2);
       });
       tr.querySelector<HTMLInputElement>('[data-col="sigma"]')?.addEventListener('change', (e) => {
-        const v = Number((e.target as HTMLInputElement).value);
-        if (Number.isFinite(v) && v > 0) this.observations[idx].sigma = v;
+        const input = e.target as HTMLInputElement;
+        if (!this.observations[idx]) return;
+        const v = Number(input.value);
+        if (Number.isFinite(v)) {
+          this.observations[idx].sigma = clampNumber(v, 0.02, 1.0);
+        }
+        input.value = this.observations[idx].sigma.toFixed(2);
       });
       tr.querySelector<HTMLButtonElement>('[data-col="flag"]')?.addEventListener('click', () => {
+        if (!this.observations[idx]) return;
         uisfx.play('click');
         const cur = this.observations[idx].flag;
         this.observations[idx].flag =
@@ -1144,7 +1336,7 @@ export class BayesianAbsorberModal {
         this.renderObsRows();
       });
       tr.querySelector<HTMLButtonElement>('[data-col="del"]')?.addEventListener('click', () => {
-        if (this.observations.length <= 1) return;
+        if (this.observations.length <= 1 || !this.observations[idx]) return;
         uisfx.play('click');
         this.observations.splice(idx, 1);
         this.renderObsRows();
@@ -1153,11 +1345,36 @@ export class BayesianAbsorberModal {
   }
 
   private setStatus(text: string, kind: 'idle' | 'busy' | 'ok' | 'err'): void {
+    if (!this.statusPillEl || this.destroyed) return;
     this.statusPillEl.textContent = text;
     this.statusPillEl.className = `ba-status-pill ${kind === 'ok' ? 'is-ok' : kind === 'busy' ? 'is-busy' : kind === 'err' ? 'is-err' : ''}`;
   }
 
   private buildPriorPayload() {
+    this.priorNh = normalizePriorPair(
+      this.priorNh[0],
+      this.priorNh[1],
+      PRIOR_LIMITS.nh[0],
+      PRIOR_LIMITS.nh[1],
+    );
+    this.priorZ = normalizePriorPair(
+      this.priorZ[0],
+      this.priorZ[1],
+      PRIOR_LIMITS.z[0],
+      PRIOR_LIMITS.z[1],
+    );
+    this.priorT = normalizePriorPair(
+      this.priorT[0],
+      this.priorT[1],
+      PRIOR_LIMITS.t[0],
+      PRIOR_LIMITS.t[1],
+    );
+    this.priorNhi = normalizePriorPair(
+      this.priorNhi[0],
+      this.priorNhi[1],
+      PRIOR_LIMITS.nhi[0],
+      PRIOR_LIMITS.nhi[1],
+    );
     return {
       log_nh: this.priorNh,
       log_z: this.priorZ,
@@ -1167,7 +1384,7 @@ export class BayesianAbsorberModal {
   }
 
   async runInference(): Promise<void> {
-    if (this.running) return;
+    if (this.running || this.destroyed) return;
     this.running = true;
     this.runBtn.disabled = true;
     this.setStatus('Sampling CLOUDY posterior (Goodman-Weare MCMC)...', 'busy');
@@ -1183,15 +1400,15 @@ export class BayesianAbsorberModal {
     try {
       const payload = {
         observations: this.observations,
-        redshift: this.redshift,
+        redshift: clampNumber(Number.isFinite(this.redshift) ? this.redshift : 0.22, 0, 3),
         cloudy_model: this.cloudyModel,
         model_kind: this.modelKind,
         fit_c_alpha: this.fitCAlpha,
         priors: this.buildPriorPayload(),
-        n_walkers: this.nWalkers,
-        n_burn: Math.round(this.nSteps * 0.65),
-        n_steps: this.nSteps,
-        seed: this.seed,
+        n_walkers: clampNumber(Math.round((Number.isFinite(this.nWalkers) ? this.nWalkers : 40) / 2) * 2, 16, 128),
+        n_burn: Math.round(clampNumber(Number.isFinite(this.nSteps) ? this.nSteps : 320, 80, 2000) * 0.65),
+        n_steps: clampNumber(Math.round(Number.isFinite(this.nSteps) ? this.nSteps : 320), 80, 2000),
+        seed: clampNumber(Math.round(Number.isFinite(this.seed) ? this.seed : 42043), 1, 2147483647),
         compute_evidence: true,
         n_live: 100,
         system_name: this.systemName,
@@ -1204,40 +1421,47 @@ export class BayesianAbsorberModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.inferSeq) return;
       if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: resp.statusText }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
+        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(err?.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as BayesianInferResult;
       if (this.destroyed || controller.signal.aborted || seq !== this.inferSeq) return;
+      if (!data || typeof data !== 'object') {
+        throw new Error('Malformed inference response');
+      }
       this.result = data;
+      this.hoverCell = null;
+      if (this.hoverReadoutEl) {
+        this.hoverReadoutEl.textContent = 'Hover corner plot to inspect joint posterior density';
+      }
       if (data.evidence_summary && !this.comparison) {
         this.updateBayesFactorCard(data.evidence_summary);
       }
       this.renderMetricsStrip();
       this.renderPredictiveTable();
-      this.latexPreEl.textContent = data.apj_latex;
+      this.latexPreEl.textContent = typeof data.apj_latex === 'string' ? data.apj_latex : '';
       this.setStatus(
-        `${data.model_label}\u2003R̂max ${data.diagnostics.max_r_hat.toFixed(3)}\u2003${data.elapsed_ms.toFixed(0)} ms`,
+        `${data.model_label ?? ''}\u2003R̂max ${safeFixed(data.diagnostics?.max_r_hat, 3)}\u2003${safeFixed(data.elapsed_ms, 0)} ms`,
         'ok',
       );
-      requestAnimationFrame(() => {
-        if (!this.destroyed && this.openState) this.redrawActiveCanvas();
-      });
+      this.scheduleRedraw();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.inferSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = formatErrorMessage(err);
       this.setStatus(`Error: ${msg}`, 'err');
       this.opts.onNotify?.('Bayesian inference failed', msg);
     } finally {
       if (this.inferAbortController === controller) {
         this.inferAbortController = null;
       }
-      this.running = false;
-      if (!this.destroyed) {
-        this.runBtn.disabled = false;
-        if (!this.result) {
-          this.renderMetricsStrip();
-          this.renderPredictiveTable();
+      if (seq === this.inferSeq) {
+        this.running = false;
+        if (!this.destroyed) {
+          this.runBtn.disabled = false;
+          if (!this.result) {
+            this.renderMetricsStrip();
+            this.renderPredictiveTable();
+          }
         }
       }
     }
@@ -1264,42 +1488,45 @@ export class BayesianAbsorberModal {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           observations: this.observations,
-          redshift: this.redshift,
+          redshift: clampNumber(Number.isFinite(this.redshift) ? this.redshift : 0.22, 0, 3),
           priors: this.buildPriorPayload(),
           fit_c_alpha: this.fitCAlpha,
           n_live: 120,
-          seed: this.seed,
+          seed: clampNumber(Math.round(Number.isFinite(this.seed) ? this.seed : 42043), 1, 2147483647),
           system_name: this.systemName,
         }),
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.compareSeq) return;
       if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: resp.statusText }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
+        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(err?.error || `HTTP ${resp.status}`);
       }
       const cmp = (await resp.json()) as ModelComparisonResult;
       if (this.destroyed || controller.signal.aborted || seq !== this.compareSeq) return;
+      if (!cmp || typeof cmp !== 'object') {
+        throw new Error('Malformed model comparison response');
+      }
       this.comparison = cmp;
       this.updateBayesFactorCard(cmp);
       this.renderEvidenceTable();
-      this.setStatus(`Nested Sampling complete (${cmp.elapsed_ms.toFixed(0)} ms)`, 'ok');
-      requestAnimationFrame(() => {
-        if (!this.destroyed && this.openState) this.redrawActiveCanvas();
-      });
+      this.setStatus(`Nested Sampling complete (${safeFixed(cmp.elapsed_ms, 0)} ms)`, 'ok');
+      this.scheduleRedraw();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.compareSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = formatErrorMessage(err);
       this.setStatus(`Comparison error: ${msg}`, 'err');
     } finally {
       if (this.compareAbortController === controller) {
         this.compareAbortController = null;
       }
-      this.comparing = false;
-      if (!this.destroyed) {
-        this.compareBtn.disabled = false;
-        if (!this.comparison && !this.result?.evidence_summary) {
-          this.renderEvidenceTable();
+      if (seq === this.compareSeq) {
+        this.comparing = false;
+        if (!this.destroyed) {
+          this.compareBtn.disabled = false;
+          if (!this.comparison && !this.result?.evidence_summary) {
+            this.renderEvidenceTable();
+          }
         }
       }
     }
@@ -1308,15 +1535,16 @@ export class BayesianAbsorberModal {
   private updateBayesFactorCard(ev: ModelComparisonResult): void {
     const dz = ev.delta_ln_z_two_vs_one;
     const err = ev.delta_ln_z_two_vs_one_err;
-    if (dz !== null && Number.isFinite(dz)) {
+    if (typeof dz === 'number' && Number.isFinite(dz)) {
       const sign = dz >= 0 ? '+' : '';
+      const safeErr = typeof err === 'number' && Number.isFinite(err) ? err : 0;
       this.bfBadgeEl.innerHTML = formatMathHtml(
-        `Δln Z = ${sign}${dz.toFixed(2)} ± ${(err ?? 0).toFixed(2)}`,
+        `Δln Z = ${sign}${dz.toFixed(2)} ± ${safeErr.toFixed(2)}`,
       );
     } else {
       this.bfBadgeEl.innerHTML = formatMathHtml('Δln Z = --');
     }
-    this.bfVerdictEl.innerHTML = formatMathHtml(ev.verdict_summary);
+    this.bfVerdictEl.innerHTML = formatMathHtml(ev.verdict_summary ?? '');
   }
 
   private renderMetricsStrip(): void {
@@ -1344,10 +1572,15 @@ export class BayesianAbsorberModal {
       return;
     }
 
-    const allParams = [...r.parameters, ...r.extra_derived];
+    const allParams = [
+      ...(Array.isArray(r.parameters) ? r.parameters : []),
+      ...(Array.isArray(r.extra_derived) ? r.extra_derived : []),
+    ];
     const find = (k: string) => allParams.find((p) => p.key === k);
     const fmtMed = (p?: ParameterPosterior) => {
-      if (!p) return '--';
+      if (!p || !Number.isFinite(p.median) || !Number.isFinite(p.p16) || !Number.isFinite(p.p84)) {
+        return '--';
+      }
       const hi = (p.p84 - p.median).toFixed(2);
       const lo = (p.median - p.p16).toFixed(2);
       return `${p.median.toFixed(2)} (+${hi}/-${lo})`;
@@ -1403,12 +1636,12 @@ export class BayesianAbsorberModal {
       <div class="ba-metric-card">
         <div class="ba-metric-k">${fmtHtmlParam(pT?.label ?? 'log T')}</div>
         <div class="ba-metric-v">${fmtMed(pT)}</div>
-        <div class="ba-metric-sub">${pP ? formatMathHtml(`$\\log(P/k_{\\rm B}) = ${pP.median.toFixed(2)}$`) : 'Temperature [K]'}</div>
+        <div class="ba-metric-sub">${pP && Number.isFinite(pP.median) ? formatMathHtml(`$\\log(P/k_{\\rm B}) = ${pP.median.toFixed(2)}$`) : 'Temperature [K]'}</div>
       </div>
       <div class="ba-metric-card">
         <div class="ba-metric-k">${fmtHtmlParam(pU?.label ?? 'log U')}</div>
         <div class="ba-metric-v">${fmtMed(pU)}</div>
-        <div class="ba-metric-sub">${r.cloudy_model_label}</div>
+        <div class="ba-metric-sub">${escapeHtml(r.cloudy_model_label ?? '')}</div>
       </div>
       <div class="ba-metric-card">
         <div class="ba-metric-k">${fmtHtmlParam(pL?.label ?? 'log L_cloud')}</div>
@@ -1417,8 +1650,8 @@ export class BayesianAbsorberModal {
       </div>
       <div class="ba-metric-card">
         <div class="ba-metric-k">${formatMathHtml('$\\hat{R}_{\\rm max}$ / Acc / ESS')}</div>
-        <div class="ba-metric-v">${r.diagnostics.max_r_hat.toFixed(3)} / ${(r.diagnostics.acceptance_fraction * 100).toFixed(0)}%</div>
-        <div class="ba-metric-sub">ESS ${Math.round(r.diagnostics.min_ess)} (${r.diagnostics.converged ? 'Converged' : 'Check steps'})</div>
+        <div class="ba-metric-v">${safeFixed(r.diagnostics?.max_r_hat, 3)} / ${typeof r.diagnostics?.acceptance_fraction === 'number' && Number.isFinite(r.diagnostics.acceptance_fraction) ? `${(r.diagnostics.acceptance_fraction * 100).toFixed(0)}%` : '--'}</div>
+        <div class="ba-metric-sub">ESS ${typeof r.diagnostics?.min_ess === 'number' && Number.isFinite(r.diagnostics.min_ess) ? Math.round(r.diagnostics.min_ess) : '--'} (${r.diagnostics?.converged ? 'Converged' : 'Check steps'})</div>
       </div>
     `;
   }
@@ -1436,14 +1669,15 @@ export class BayesianAbsorberModal {
         : '';
       return;
     }
-    this.predTableBodyEl.innerHTML = r.predictive_checks
+    const checks = Array.isArray(r.predictive_checks) ? r.predictive_checks : [];
+    this.predTableBodyEl.innerHTML = checks
       .map((c) => {
         const flagSym =
           c.flag === 'detection'
-            ? `${c.obs_log_n.toFixed(2)} ± ${c.obs_sigma.toFixed(2)}`
+            ? `${safeFixed(c.obs_log_n, 2)} ± ${safeFixed(c.obs_sigma, 2)}`
             : c.flag === 'upper_limit'
-              ? `< ${c.obs_log_n.toFixed(2)}`
-              : `> ${c.obs_log_n.toFixed(2)}`;
+              ? `< ${safeFixed(c.obs_log_n, 2)}`
+              : `> ${safeFixed(c.obs_log_n, 2)}`;
         const flagLbl =
           c.flag === 'detection'
             ? 'Detected'
@@ -1451,13 +1685,14 @@ export class BayesianAbsorberModal {
               ? 'Upper Limit'
               : 'Lower Limit';
         const statusColor = c.satisfied ? 'var(--emerald, #34d399)' : '#f59e0b';
+        const resSign = typeof c.residual_sigma === 'number' && Number.isFinite(c.residual_sigma) && c.residual_sigma >= 0 ? '+' : '';
         return `
           <tr>
             <td class="is-text">${escapeHtml(c.label)}</td>
             <td>${flagSym}</td>
             <td class="is-text">${flagLbl}</td>
-            <td>${c.pred_median.toFixed(2)} [${c.pred_p16.toFixed(2)}, ${c.pred_p84.toFixed(2)}]</td>
-            <td>${c.residual_sigma >= 0 ? '+' : ''}${c.residual_sigma.toFixed(2)}</td>
+            <td>${safeFixed(c.pred_median, 2)} [${safeFixed(c.pred_p16, 2)}, ${safeFixed(c.pred_p84, 2)}]</td>
+            <td>${resSign}${safeFixed(c.residual_sigma, 2)}</td>
             <td class="is-text" style="color:${statusColor};font-weight:600;">${c.satisfied ? 'Consistent' : 'Tension'}</td>
           </tr>
         `;
@@ -1478,16 +1713,22 @@ export class BayesianAbsorberModal {
         : '';
       return;
     }
-    this.evTableBodyEl.innerHTML = ev.models
+    const models = Array.isArray(ev.models) ? ev.models : [];
+    this.evTableBodyEl.innerHTML = models
       .map((m) => {
         const isBest = m.model_id === ev.best_model_id;
+        const probText =
+          typeof m.posterior_prob === 'number' && Number.isFinite(m.posterior_prob)
+            ? `${(m.posterior_prob * 100).toFixed(1)}%`
+            : '--';
+        const dSign = typeof m.delta_ln_z === 'number' && Number.isFinite(m.delta_ln_z) && m.delta_ln_z >= 0 ? '+' : '';
         return `
           <tr style="${isBest ? 'font-weight:600;' : ''}">
             <td class="is-text">${escapeHtml(m.model_label)}${isBest ? ' (Best)' : ''}</td>
             <td>${m.n_params}</td>
-            <td>${m.ln_z.toFixed(2)} ± ${m.ln_z_err.toFixed(2)}</td>
-            <td>${m.delta_ln_z >= 0 ? '+' : ''}${m.delta_ln_z.toFixed(2)}</td>
-            <td>${(m.posterior_prob * 100).toFixed(1)}%</td>
+            <td>${safeFixed(m.ln_z, 2)} ± ${safeFixed(m.ln_z_err, 2)}</td>
+            <td>${dSign}${safeFixed(m.delta_ln_z, 2)}</td>
+            <td>${probText}</td>
             <td class="is-text">${escapeHtml(m.jeffreys_verdict)}</td>
           </tr>
         `;
@@ -1500,10 +1741,13 @@ export class BayesianAbsorberModal {
     w: number;
     h: number;
   } | null {
+    if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(300, Math.floor(rect.width));
-    const h = Math.max(240, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rawW = Number.isFinite(rect.width) ? rect.width : 0;
+    const rawH = Number.isFinite(rect.height) ? rect.height : 0;
+    const w = Math.max(300, Math.floor(rawW));
+    const h = Math.max(240, Math.floor(rawH));
+    const dpr = Math.min(Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1, 2);
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -1603,10 +1847,14 @@ export class BayesianAbsorberModal {
         const cy = padT + row * (cellH + gap);
         const xp = params[col];
         const yp = params[row];
-        const xMin = xp.hist_edges[0] ?? xp.p025;
-        const xMax = xp.hist_edges[xp.hist_edges.length - 1] ?? xp.p975;
-        const yMin = yp.hist_edges[0] ?? yp.p025;
-        const yMax = yp.hist_edges[yp.hist_edges.length - 1] ?? yp.p975;
+        const rawXMin = xp.hist_edges[0] ?? xp.p025;
+        const rawXMax = xp.hist_edges[xp.hist_edges.length - 1] ?? xp.p975;
+        const rawYMin = yp.hist_edges[0] ?? yp.p025;
+        const rawYMax = yp.hist_edges[yp.hist_edges.length - 1] ?? yp.p975;
+        const xMin = Number.isFinite(rawXMin) ? rawXMin : 0;
+        const xMax = Number.isFinite(rawXMax) && rawXMax > xMin ? rawXMax : xMin + 1;
+        const yMin = Number.isFinite(rawYMin) ? rawYMin : 0;
+        const yMax = Number.isFinite(rawYMax) && rawYMax > yMin ? rawYMax : yMin + 1;
 
         const pair = row > col ? pairMap.get(`${row}_${col}`) : undefined;
         this.cornerCellRects.push({
@@ -1633,21 +1881,33 @@ export class BayesianAbsorberModal {
           if (nBins > 0) {
             ctx.fillStyle = C.accentFill;
             for (let b = 0; b < nBins; b++) {
+              const count = xp.hist_counts[b];
+              if (!Number.isFinite(count)) continue;
               const bx0 = cx + (b / nBins) * cellW;
               const bw = cellW / nBins;
-              const bh = xp.hist_counts[b] * (cellH * 0.84);
+              const bh = Math.max(0, count) * (cellH * 0.84);
               ctx.fillRect(bx0, cy + cellH - bh, Math.max(1, bw - 0.5), bh);
             }
           }
           // Smooth KDE line
-          if (xp.kde_x.length > 1) {
+          if (xp.kde_x.length > 1 && xp.kde_y.length > 1) {
             ctx.beginPath();
-            for (let i = 0; i < xp.kde_x.length; i++) {
+            let kdeStarted = false;
+            const kdeLen = Math.min(xp.kde_x.length, xp.kde_y.length);
+            for (let i = 0; i < kdeLen; i++) {
+              if (!Number.isFinite(xp.kde_x[i]) || !Number.isFinite(xp.kde_y[i])) {
+                kdeStarted = false;
+                continue;
+              }
               const tx = (xp.kde_x[i] - xMin) / Math.max(1e-9, xMax - xMin);
               const px = cx + tx * cellW;
               const py = cy + cellH - xp.kde_y[i] * (cellH * 0.88);
-              if (i === 0) ctx.moveTo(px, py);
-              else ctx.lineTo(px, py);
+              if (!kdeStarted) {
+                ctx.moveTo(px, py);
+                kdeStarted = true;
+              } else {
+                ctx.lineTo(px, py);
+              }
             }
             ctx.strokeStyle = C.accent;
             ctx.lineWidth = 1.65;
@@ -1656,6 +1916,7 @@ export class BayesianAbsorberModal {
 
           // Vertical dashed 16th, 50th, 84th credible lines
           const drawVLine = (val: number, color: string, dashed: boolean, lw: number) => {
+            if (!Number.isFinite(val)) return;
             const tx = (val - xMin) / Math.max(1e-9, xMax - xMin);
             if (tx < 0 || tx > 1) return;
             const px = cx + tx * cellW;
@@ -1674,12 +1935,16 @@ export class BayesianAbsorberModal {
           drawVLine(xp.median, C.contour68, false, 1.35);
 
           // Title above diagonal cell: param = median +hi/-lo
-          const hi = (xp.p84 - xp.median).toFixed(2);
-          const lo = (xp.median - xp.p16).toFixed(2);
+          const hasMed =
+            Number.isFinite(xp.median) && Number.isFinite(xp.p16) && Number.isFinite(xp.p84);
+          const hi = hasMed ? (xp.p84 - xp.median).toFixed(2) : '--';
+          const lo = hasMed ? (xp.median - xp.p16).toFixed(2) : '--';
           const fmtLbl = xp.label
             .replace(/L_cloud/g, 'L_{cloud}')
             .replace(/N_HI/g, 'N_{HI}');
-          const titleStr = `${fmtLbl} = ${xp.median.toFixed(2)} +${hi}/-${lo}`;
+          const titleStr = hasMed
+            ? `${fmtLbl} = ${xp.median.toFixed(2)} +${hi}/-${lo}`
+            : `${fmtLbl} = --`;
           const titleAlign = col === n - 1 ? 'right' : 'center';
           const titleX = col === n - 1 ? cx + cellW : cx + cellW * 0.5;
           drawMathText(ctx, titleStr, titleX, cy - 4, {
@@ -1690,7 +1955,7 @@ export class BayesianAbsorberModal {
             color: C.text,
             maxWidth: cellW + 10,
           });
-        } else if (pair) {
+        } else if (pair && pair.nx > 0 && pair.ny > 0 && pair.density.length >= pair.nx * pair.ny) {
           // 2D KDE Heatmap + 68% / 95% HPD Contours
           heatCanvas.width = pair.nx;
           heatCanvas.height = pair.ny;
@@ -1719,9 +1984,13 @@ export class BayesianAbsorberModal {
 
           // Subtle scatter dots outside 95% contour for authentic corner.py texture
           ctx.fillStyle = C.isLight ? 'rgba(15,23,42,0.16)' : 'rgba(226,232,240,0.18)';
-          for (let s = 0; s < res.scatter_samples.length; s += 2) {
-            const sx = res.scatter_samples[s][col];
-            const sy = res.scatter_samples[s][row];
+          const samples = Array.isArray(res.scatter_samples) ? res.scatter_samples : [];
+          for (let s = 0; s < samples.length; s += 2) {
+            const sample = samples[s];
+            if (!Array.isArray(sample)) continue;
+            const sx = sample[col];
+            const sy = sample[row];
+            if (!Number.isFinite(sx) || !Number.isFinite(sy)) continue;
             const tx = (sx - xMin) / Math.max(1e-9, xMax - xMin);
             const ty = (sy - yMin) / Math.max(1e-9, yMax - yMin);
             if (tx >= 0 && tx <= 1 && ty >= 0 && ty <= 1) {
@@ -1760,19 +2029,21 @@ export class BayesianAbsorberModal {
           );
 
           // MAP marker cross
-          const mx = (xp.map_value - xMin) / Math.max(1e-9, xMax - xMin);
-          const my = (yp.map_value - yMin) / Math.max(1e-9, yMax - yMin);
-          if (mx >= 0 && mx <= 1 && my >= 0 && my <= 1) {
-            const px = cx + mx * cellW;
-            const py = cy + (1 - my) * cellH;
-            ctx.strokeStyle = C.mapColor;
-            ctx.lineWidth = 1.4;
-            ctx.beginPath();
-            ctx.moveTo(px - 4, py);
-            ctx.lineTo(px + 4, py);
-            ctx.moveTo(px, py - 4);
-            ctx.lineTo(px, py + 4);
-            ctx.stroke();
+          if (Number.isFinite(xp.map_value) && Number.isFinite(yp.map_value)) {
+            const mx = (xp.map_value - xMin) / Math.max(1e-9, xMax - xMin);
+            const my = (yp.map_value - yMin) / Math.max(1e-9, yMax - yMin);
+            if (mx >= 0 && mx <= 1 && my >= 0 && my <= 1) {
+              const px = cx + mx * cellW;
+              const py = cy + (1 - my) * cellH;
+              ctx.strokeStyle = C.mapColor;
+              ctx.lineWidth = 1.4;
+              ctx.beginPath();
+              ctx.moveTo(px - 4, py);
+              ctx.lineTo(px + 4, py);
+              ctx.moveTo(px, py - 4);
+              ctx.lineTo(px, py + 4);
+              ctx.stroke();
+            }
           }
         }
 
@@ -1891,7 +2162,7 @@ export class BayesianAbsorberModal {
 
       drawMathText(
         ctx,
-        `z = ${res.redshift.toFixed(2)}  \u2003  ${res.cloudy_model_label}`,
+        `z = ${safeFixed(res.redshift, 2)}  \u2003  ${res.cloudy_model_label ?? ''}`,
         bx + 12,
         ty,
         { size: 10.5, color: C.textMuted, maxWidth: boxW - 24 },
@@ -1938,10 +2209,19 @@ export class BayesianAbsorberModal {
       ctx.lineTo(bx + boxW - 10, ty - 7);
       ctx.stroke();
 
+      const accPct =
+        typeof res.diagnostics?.acceptance_fraction === 'number' &&
+        Number.isFinite(res.diagnostics.acceptance_fraction)
+          ? `${(res.diagnostics.acceptance_fraction * 100).toFixed(1)}%`
+          : '--';
+      const essText =
+        typeof res.diagnostics?.min_ess === 'number' && Number.isFinite(res.diagnostics.min_ess)
+          ? `${Math.round(res.diagnostics.min_ess)}`
+          : '--';
       const diagLines: string[] = [
-        `MCMC: ${res.diagnostics.n_walkers} walkers, ${res.diagnostics.n_steps} steps`,
-        `Acc = ${(res.diagnostics.acceptance_fraction * 100).toFixed(1)}%   R̂_{max} = ${res.diagnostics.max_r_hat.toFixed(3)}   ESS = ${Math.round(res.diagnostics.min_ess)}`,
-        `Constraints: ${res.diagnostics.n_detections} det, ${res.diagnostics.n_upper_limits} <UL, ${res.diagnostics.n_lower_limits} >LL`,
+        `MCMC: ${res.diagnostics?.n_walkers ?? '--'} walkers, ${res.diagnostics?.n_steps ?? '--'} steps`,
+        `Acc = ${accPct}   R̂_{max} = ${safeFixed(res.diagnostics?.max_r_hat, 3)}   ESS = ${essText}`,
+        `Constraints: ${res.diagnostics?.n_detections ?? 0} det, ${res.diagnostics?.n_upper_limits ?? 0} <UL, ${res.diagnostics?.n_lower_limits ?? 0} >LL`,
       ];
       for (const line of diagLines) {
         drawMathText(ctx, line, bx + 12, ty, {
@@ -1954,9 +2234,12 @@ export class BayesianAbsorberModal {
 
       // Bayes factor highlight pill inside box
       const ev = this.comparison ?? res.evidence_summary;
-      if (ev && ev.delta_ln_z_two_vs_one !== null) {
+      if (ev && typeof ev.delta_ln_z_two_vs_one === 'number' && Number.isFinite(ev.delta_ln_z_two_vs_one)) {
         const dz = ev.delta_ln_z_two_vs_one;
-        const err = ev.delta_ln_z_two_vs_one_err ?? 0;
+        const err =
+          typeof ev.delta_ln_z_two_vs_one_err === 'number' && Number.isFinite(ev.delta_ln_z_two_vs_one_err)
+            ? ev.delta_ln_z_two_vs_one_err
+            : 0;
         const pillY = by + boxH - 36;
         ctx.fillStyle = C.accentFill;
         ctx.strokeStyle = C.accent;
@@ -1985,6 +2268,7 @@ export class BayesianAbsorberModal {
     const my = ev.clientY - rect.top;
 
     for (const c of this.cornerCellRects) {
+      if (c.w <= 0 || c.h <= 0) continue;
       if (mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + c.h) {
         const tx = (mx - c.x) / c.w;
         const ty = 1 - (my - c.y) / c.h;
@@ -1992,10 +2276,12 @@ export class BayesianAbsorberModal {
         const yVal = c.yMin + ty * (c.yMax - c.yMin);
         const xp = this.result.parameters[c.col];
         const yp = this.result.parameters[c.row];
+        if (!xp || !yp || !Number.isFinite(xVal) || !Number.isFinite(yVal)) return;
+        const corrText = typeof c.corrR === 'number' && Number.isFinite(c.corrR) ? c.corrR.toFixed(2) : '0.00';
         const info =
           c.row === c.col
-            ? `${xp.label} = ${xVal.toFixed(2)} (median ${xp.median.toFixed(2)})`
-            : `${xp.label} = ${xVal.toFixed(2)}  \u2003  ${yp.label} = ${yVal.toFixed(2)}  \u2003  r = ${(c.corrR ?? 0).toFixed(2)}`;
+            ? `${xp.label} = ${xVal.toFixed(2)} (median ${safeFixed(xp.median, 2)})`
+            : `${xp.label} = ${xVal.toFixed(2)}  \u2003  ${yp.label} = ${yVal.toFixed(2)}  \u2003  r = ${corrText}`;
         this.hoverCell = { row: c.row, col: c.col, xVal, yVal, info };
         this.hoverReadoutEl.textContent = info;
         this.drawCornerPlot();
@@ -2036,11 +2322,16 @@ export class BayesianAbsorberModal {
     let yMin = 11.5;
     let yMax = 18.5;
     for (const c of checks) {
-      yMin = Math.min(yMin, c.obs_log_n - 0.8, c.pred_p025 - 0.5);
-      yMax = Math.max(yMax, c.obs_log_n + 0.8, c.pred_p975 + 0.5);
+      if (Number.isFinite(c.obs_log_n)) {
+        yMin = Math.min(yMin, c.obs_log_n - 0.8);
+        yMax = Math.max(yMax, c.obs_log_n + 0.8);
+      }
+      if (Number.isFinite(c.pred_p025)) yMin = Math.min(yMin, c.pred_p025 - 0.5);
+      if (Number.isFinite(c.pred_p975)) yMax = Math.max(yMax, c.pred_p975 + 0.5);
     }
     yMin = Math.max(9.0, Math.floor(yMin * 2) / 2);
     yMax = Math.min(22.0, Math.ceil(yMax * 2) / 2);
+    if (yMax <= yMin) yMax = yMin + 1;
 
     const xOf = (i: number) => padL + ((i + 0.5) / n) * plotW;
     const yOf = (val: number) => padT + (1 - (val - yMin) / Math.max(1e-6, yMax - yMin)) * topH;
@@ -2094,31 +2385,37 @@ export class BayesianAbsorberModal {
       const c = checks[i];
       const cx = xOf(i);
 
-      // 95% posterior predictive band
-      const y95Top = yOf(Math.min(yMax, c.pred_p975));
-      const y95Bot = yOf(Math.max(yMin, c.pred_p025));
-      ctx.fillStyle = C.accentFill;
-      ctx.fillRect(cx - barW * 0.5, y95Top, barW, Math.max(2, y95Bot - y95Top));
+      if (Number.isFinite(c.pred_p975) && Number.isFinite(c.pred_p025)) {
+        // 95% posterior predictive band
+        const y95Top = yOf(Math.min(yMax, c.pred_p975));
+        const y95Bot = yOf(Math.max(yMin, c.pred_p025));
+        ctx.fillStyle = C.accentFill;
+        ctx.fillRect(cx - barW * 0.5, y95Top, barW, Math.max(2, y95Bot - y95Top));
+      }
 
-      // 68% posterior predictive inner box
-      const y68Top = yOf(Math.min(yMax, c.pred_p84));
-      const y68Bot = yOf(Math.max(yMin, c.pred_p16));
-      ctx.fillStyle = C.accent;
-      ctx.globalAlpha = 0.42;
-      ctx.fillRect(cx - barW * 0.35, y68Top, barW * 0.7, Math.max(2, y68Bot - y68Top));
-      ctx.globalAlpha = 1.0;
+      if (Number.isFinite(c.pred_p84) && Number.isFinite(c.pred_p16)) {
+        // 68% posterior predictive inner box
+        const y68Top = yOf(Math.min(yMax, c.pred_p84));
+        const y68Bot = yOf(Math.max(yMin, c.pred_p16));
+        ctx.fillStyle = C.accent;
+        ctx.globalAlpha = 0.42;
+        ctx.fillRect(cx - barW * 0.35, y68Top, barW * 0.7, Math.max(2, y68Bot - y68Top));
+        ctx.globalAlpha = 1.0;
+      }
 
-      // Median bar
-      const yMed = yOf(Math.max(yMin, Math.min(yMax, c.pred_median)));
-      ctx.strokeStyle = C.accent;
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(cx - barW * 0.5, yMed);
-      ctx.lineTo(cx + barW * 0.5, yMed);
-      ctx.stroke();
+      if (Number.isFinite(c.pred_median)) {
+        // Median bar
+        const yMed = yOf(Math.max(yMin, Math.min(yMax, c.pred_median)));
+        ctx.strokeStyle = C.accent;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(cx - barW * 0.5, yMed);
+        ctx.lineTo(cx + barW * 0.5, yMed);
+        ctx.stroke();
+      }
 
       // Phase 2 warm marker if two-phase
-      if (typeof c.phase2_median === 'number' && c.phase2_median > yMin) {
+      if (typeof c.phase2_median === 'number' && Number.isFinite(c.phase2_median) && c.phase2_median > yMin) {
         const yP2 = yOf(Math.min(yMax, c.phase2_median));
         ctx.fillStyle = C.phase2Color;
         ctx.beginPath();
@@ -2126,11 +2423,13 @@ export class BayesianAbsorberModal {
         ctx.fill();
       }
 
+      if (!Number.isFinite(c.obs_log_n)) continue;
       // Observed point or censored arrow
       const yObs = yOf(Math.max(yMin, Math.min(yMax, c.obs_log_n)));
       if (c.flag === 'detection') {
-        const yHi = yOf(Math.min(yMax, c.obs_log_n + c.obs_sigma));
-        const yLo = yOf(Math.max(yMin, c.obs_log_n - c.obs_sigma));
+        const safeSigma = Number.isFinite(c.obs_sigma) ? Math.max(0, c.obs_sigma) : 0;
+        const yHi = yOf(Math.min(yMax, c.obs_log_n + safeSigma));
+        const yLo = yOf(Math.max(yMin, c.obs_log_n - safeSigma));
         ctx.strokeStyle = C.text;
         ctx.lineWidth = 1.5;
         ctx.beginPath();
@@ -2212,11 +2511,13 @@ export class BayesianAbsorberModal {
     for (let i = 0; i < n; i++) {
       const c = checks[i];
       const cx = xOf(i);
-      const ry = yrOf(c.residual_sigma);
-      ctx.fillStyle = c.satisfied ? C.okColor : C.warnColor;
-      ctx.beginPath();
-      ctx.arc(cx, ry, 4, 0, Math.PI * 2);
-      ctx.fill();
+      if (Number.isFinite(c.residual_sigma)) {
+        const ry = yrOf(c.residual_sigma);
+        ctx.fillStyle = c.satisfied ? C.okColor : C.warnColor;
+        ctx.beginPath();
+        ctx.arc(cx, ry, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
 
       ctx.fillStyle = C.text;
       ctx.font = `600 10.5px ${UI_SANS}`;
@@ -2258,7 +2559,6 @@ export class BayesianAbsorberModal {
       return;
     }
 
-    const models = ev.models;
     const padL = 235;
     const padR = 64;
     const padT = 56;
@@ -2274,9 +2574,12 @@ export class BayesianAbsorberModal {
       maxWidth: w - 32,
     });
 
+    const models = Array.isArray(ev.models) ? ev.models : [];
+    if (models.length === 0) return;
     let minDz = -6;
     let maxDz = 6;
     for (const m of models) {
+      if (!Number.isFinite(m.delta_ln_z) || !Number.isFinite(m.ln_z_err)) continue;
       minDz = Math.min(minDz, m.delta_ln_z - m.ln_z_err - 1.5);
       maxDz = Math.max(maxDz, m.delta_ln_z + m.ln_z_err + 1.5);
     }
@@ -2311,7 +2614,9 @@ export class BayesianAbsorberModal {
       const m = models[i];
       const cy = padT + (i + 0.5) * rowH;
       const bh = Math.min(28, rowH * 0.54);
-      const xEnd = xOf(m.delta_ln_z);
+      const safeDz = Number.isFinite(m.delta_ln_z) ? m.delta_ln_z : 0;
+      const safeErr = Number.isFinite(m.ln_z_err) ? Math.max(0, m.ln_z_err) : 0;
+      const xEnd = xOf(safeDz);
       const isBest = m.model_id === ev.best_model_id;
 
       ctx.fillStyle = isBest ? C.okColor : C.accent;
@@ -2324,8 +2629,8 @@ export class BayesianAbsorberModal {
       ctx.globalAlpha = 1.0;
 
       // Error bar
-      const xLo = xOf(m.delta_ln_z - m.ln_z_err);
-      const xHi = xOf(m.delta_ln_z + m.ln_z_err);
+      const xLo = xOf(safeDz - safeErr);
+      const xHi = xOf(safeDz + safeErr);
       ctx.strokeStyle = C.text;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
@@ -2342,14 +2647,18 @@ export class BayesianAbsorberModal {
       ctx.font = `${isBest ? 600 : 500} 11.5px ${UI_SANS}`;
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      ctx.fillText(m.model_label, padL - 12, cy, padL - 22);
+      ctx.fillText(m.model_label ?? '', padL - 12, cy, padL - 22);
 
       // Value right
+      const probPct =
+        typeof m.posterior_prob === 'number' && Number.isFinite(m.posterior_prob)
+          ? `${(m.posterior_prob * 100).toFixed(0)}%`
+          : '--';
       ctx.fillStyle = isBest ? C.okColor : C.textMuted;
       ctx.font = `600 10.5px ${UI_MONO}`;
       ctx.textAlign = 'left';
       ctx.fillText(
-        `${m.delta_ln_z >= 0 ? '+' : ''}${m.delta_ln_z.toFixed(1)} (${(m.posterior_prob * 100).toFixed(0)}%)`,
+        `${safeDz >= 0 ? '+' : ''}${safeFixed(m.delta_ln_z, 1)} (${probPct})`,
         Math.min(padL + plotW - 4, xHi + 6),
         cy,
       );
@@ -2388,9 +2697,18 @@ export class BayesianAbsorberModal {
     const plotW = Math.max(180, w - padL - padR);
     const panelH = Math.max(34, (h - padT - padB - gap * (n - 1)) / n);
 
+    const accPct =
+      typeof res.diagnostics?.acceptance_fraction === 'number' &&
+      Number.isFinite(res.diagnostics.acceptance_fraction)
+        ? `${(res.diagnostics.acceptance_fraction * 100).toFixed(1)}%`
+        : '--';
+    const essMin =
+      typeof res.diagnostics?.min_ess === 'number' && Number.isFinite(res.diagnostics.min_ess)
+        ? `${Math.round(res.diagnostics.min_ess)}`
+        : '--';
     drawMathText(
       ctx,
-      `Goodman-Weare Walker Trace Diagnostics (Acc = ${(res.diagnostics.acceptance_fraction * 100).toFixed(1)}%, R̂_max = ${res.diagnostics.max_r_hat.toFixed(3)}, ESS_min = ${Math.round(res.diagnostics.min_ess)})`,
+      `Goodman-Weare Walker Trace Diagnostics (Acc = ${accPct}, R̂_max = ${safeFixed(res.diagnostics?.max_r_hat, 3)}, ESS_min = ${essMin})`,
       padL,
       15,
       { size: 11.5, weight: 600, color: C.text, maxWidth: w - padL - 16 },
@@ -2410,12 +2728,14 @@ export class BayesianAbsorberModal {
       let yMin = Infinity;
       let yMax = -Infinity;
       for (const ch of tr.chains) {
+        if (!Array.isArray(ch)) continue;
         for (const v of ch) {
+          if (!Number.isFinite(v)) continue;
           if (v < yMin) yMin = v;
           if (v > yMax) yMax = v;
         }
       }
-      if (!Number.isFinite(yMin) || yMax <= yMin) {
+      if (!Number.isFinite(yMin) || !Number.isFinite(yMax) || yMax <= yMin) {
         yMin = 0;
         yMax = 1;
       }
@@ -2426,18 +2746,28 @@ export class BayesianAbsorberModal {
       ctx.fillStyle = C.panelBg;
       ctx.fillRect(padL, py0, plotW, panelH);
 
-      const nPts = tr.step_indices.length;
+      const nPts = Array.isArray(tr.step_indices) ? tr.step_indices.length : 0;
       for (let wi = 0; wi < tr.chains.length; wi++) {
         const ch = tr.chains[wi];
+        if (!Array.isArray(ch)) continue;
         ctx.strokeStyle = palette[wi % palette.length];
         ctx.globalAlpha = 0.48;
         ctx.lineWidth = 1.0;
         ctx.beginPath();
+        let chStarted = false;
         for (let k = 0; k < ch.length; k++) {
+          if (!Number.isFinite(ch[k])) {
+            chStarted = false;
+            continue;
+          }
           const x = padL + (k / Math.max(1, nPts - 1)) * plotW;
           const y = py0 + (1 - (ch[k] - yMin) / Math.max(1e-9, yMax - yMin)) * panelH;
-          if (k === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+          if (!chStarted) {
+            ctx.moveTo(x, y);
+            chStarted = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
         }
         ctx.stroke();
       }
@@ -2459,26 +2789,34 @@ export class BayesianAbsorberModal {
 
       // Right R-hat & ESS readout
       if (param) {
-        const okR = param.r_hat < 1.1;
+        const okR = Number.isFinite(param.r_hat) && param.r_hat < 1.1;
         ctx.fillStyle = okR ? C.okColor : C.warnColor;
         ctx.font = `600 10px ${UI_MONO}`;
         ctx.textAlign = 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(`R̂=${param.r_hat.toFixed(3)}`, padL + plotW + 8, py0 + panelH * 0.35);
+        ctx.fillText(`R̂=${safeFixed(param.r_hat, 3)}`, padL + plotW + 8, py0 + panelH * 0.35);
         ctx.fillStyle = C.textMuted;
-        ctx.fillText(`ESS=${Math.round(param.ess)}`, padL + plotW + 8, py0 + panelH * 0.72);
+        const essText = Number.isFinite(param.ess) ? `${Math.round(param.ess)}` : '--';
+        ctx.fillText(`ESS=${essText}`, padL + plotW + 8, py0 + panelH * 0.72);
       }
     }
 
     ctx.fillStyle = C.textMuted;
     ctx.font = `500 10.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText(`Production Step (Post Burn-in: ${res.diagnostics.n_steps} steps)`, padL + plotW * 0.5, h - 12);
+    const nSteps =
+      typeof res.diagnostics?.n_steps === 'number' && Number.isFinite(res.diagnostics.n_steps)
+        ? res.diagnostics.n_steps
+        : '--';
+    ctx.fillText(`Production Step (Post Burn-in: ${nSteps} steps)`, padL + plotW * 0.5, h - 12);
   }
 
   private async copyLatex(): Promise<void> {
     if (!this.result?.apj_latex) return;
     try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('Clipboard API unavailable');
+      }
       await navigator.clipboard.writeText(this.result.apj_latex);
       uisfx.play('select');
       this.opts.onNotify?.('Copied ApJ LaTeX table', `${this.result.system_name}`);
@@ -2491,7 +2829,8 @@ export class BayesianAbsorberModal {
     if (!this.result?.csv) return;
     uisfx.play('select');
     this.downloadText(this.result.csv, 'halosight_bayesian_posterior.csv', 'text/csv');
-    this.opts.onNotify?.('Exported MCMC Posterior CSV', `${this.result.scatter_samples.length} thinned draws`);
+    const nSamples = Array.isArray(this.result.scatter_samples) ? this.result.scatter_samples.length : 0;
+    this.opts.onNotify?.('Exported MCMC Posterior CSV', `${nSamples} thinned draws`);
   }
 
   private downloadPng(): void {
@@ -2507,6 +2846,10 @@ export class BayesianAbsorberModal {
           : this.activeTab === 'evidence'
             ? this.evCanvas
             : this.chainsCanvas;
+    if (!canvas) {
+      this.opts.onNotify?.('Export failed', 'Active plot canvas unavailable');
+      return;
+    }
     const scale = 2;
     const baseW = Math.max(720, canvas.clientWidth || Math.round(canvas.width) || 720);
     const baseH = Math.max(480, canvas.clientHeight || Math.round(canvas.height) || 480);
@@ -2525,32 +2868,59 @@ export class BayesianAbsorberModal {
       octx.imageSmoothingEnabled = true;
       octx.drawImage(canvas, (baseW - dw) * 0.5, (baseH - dh) * 0.5, dw, dh);
     }
-    const url = off.toDataURL('image/png');
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `halosight_bayesian_${this.activeTab}_2x.png`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    uisfx.play('select');
-    this.opts.onNotify?.('Saved publication PNG', a.download);
+    try {
+      const url = off.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `halosight_bayesian_${this.activeTab}_2x.png`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      uisfx.play('select');
+      this.opts.onNotify?.('Saved publication PNG', a.download);
+    } catch (err) {
+      this.opts.onNotify?.('PNG export failed', formatErrorMessage(err));
+    }
   }
 
   private downloadText(content: string, filename: string, mime: string): void {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+      this.opts.onNotify?.('Download unavailable', 'Browser object URL API unavailable');
+      return;
+    }
     const blob = new Blob([content], { type: `${mime};charset=utf-8` });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = filename;
+    document.body.appendChild(a);
     a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    a.remove();
+    const timer = setTimeout(() => {
+      this.revokeTimers?.delete(timer);
+      URL.revokeObjectURL(url);
+    }, 1000);
+    if (this.revokeTimers) {
+      this.revokeTimers.set(timer, url);
+    }
   }
 
   destroy(): void {
     this.destroyed = true;
+    this.openSeq += 1;
     this._unbindRovingTablists();
+    this.cancelRedraw();
     this.close({ silent: true });
     this.abortPendingRequests();
+    if (this.revokeTimers) {
+      for (const [timer, url] of this.revokeTimers) {
+        clearTimeout(timer);
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+      }
+      this.revokeTimers.clear();
+    }
     this.focusTrap.destroy();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
