@@ -24,11 +24,16 @@ n_H in cm^-3 (hydrogen mass fraction 1/1.4271 = 0.7007, not HaloSight's default 
   b*_ug     = cell_centered_B * sqrt(4 pi * muH * mH * (km/s)^2) / 1e-6
   v*_kms    = velocity (shearing-box frame: the background shear v_y = -q Omega x is included)
   hsml_kpc  = dx (uniform Cartesian voxels; cgs-core detects hsml == dx for code_id 5)
-  z_zsun    = 1.0 everywhere: ASSUMED. The simulation cools at solar metallicity; the release does
-              not document the three passive scalars of the `MHD` files, so they are not ingested.
+  z_zsun    = 1.0 everywhere: ASSUMED. The simulation cools at solar metallicity. The release
+              documentation (its README, astro-tigress README, docs/read_data_1-MHD.ipynb,
+              docs/read_data_3-MHD_PI.ipynb) lists density, velocity, pressure and cell_centered_B
+              for `MHD` files; the files also hold gravitational_potential and three
+              specific_scalar fields that it does not describe, so they are not ingested.
   x_hi      = 0.0 for `MHD` (cgs-core then uses its CLOUDY table); `specific_scalar[0]` for
-              `MHD_PI` (the neutral hydrogen fraction per ytathena `_radiation_xHI`), with
-              ne_cm3 = nh_cm3 * (1 - x_hi) (hydrogen electrons only, ytathena `_radiation_ne`).
+              `MHD_PI`: "the equilibrium HI fraction x_HI = n_HI/n_H obtained by balancing
+              radiative recombination with collisional ionization + photoionization", cosmic-ray
+              ionization not considered (docs/read_data_3-MHD_PI.ipynb), with
+              ne_cm3 = nh_cm3 * (1 - x_hi) (electrons from hydrogen only, same notebook).
 The cutout is ncell^3 native cells, never resampled. Coordinates are relative to its centre.
 """
 
@@ -446,12 +451,15 @@ def convert(input_vtk: Path, out_dir: Path, object_id: str, coolftn: Path, ncell
             "hsml_kpc": "uniform voxel width dx",
             "bx_ug, by_ug, bz_ug": "native cell_centered_B * sqrt(4 pi * muH * mH * (km/s)^2) / 1e-6",
             "z_zsun": "assumed 1.0 everywhere (solar-metallicity cooling; no documented per-cell metallicity)",
-            "x_hi": ("native specific_scalar[0], the neutral hydrogen fraction from UV post-processing"
+            "x_hi": ("native specific_scalar[0]: equilibrium HI fraction n_HI/n_H of the UV post-processing "
+                     "(recombination against collisional ionization and photoionization; cosmic-ray ionization "
+                     "not considered; astro-tigress docs/read_data_3-MHD_PI.ipynb)"
                      if kind == "MHD_PI" else
                      "not in the file: 0.0, so cgs-core uses its CLOUDY table (hi_source='cloudy_table')"),
             "ne_cm3": ("derived: nh_cm3 * (1 - x_hi), hydrogen electrons only" if kind == "MHD_PI"
                        else "not in the file: block omitted"),
-            "dropped": ("gravitational_potential, specific_scalar[0..2] (passive scalars, undocumented in the release)"
+            "dropped": ("gravitational_potential and specific_scalar[0..2]: present in the file, not described in the "
+                        "release documentation (which lists density, velocity, pressure, cell_centered_B)"
                         if kind == "MHD" else "none"),
         },
         "summary_stats": {
