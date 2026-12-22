@@ -74,7 +74,10 @@ fn is_bare_abs_path(s: &str) -> bool {
     if s.starts_with('/') || s.starts_with("\\\\") {
         return true;
     }
-    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://") {
+    if s.as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+    {
         return true;
     }
     let bytes = s.as_bytes();
@@ -413,6 +416,9 @@ mod tests {
         let bounded = short(&boundary);
         assert_eq!(bounded.chars().count(), 159);
         assert!(!bounded.ends_with(' '));
+        assert_eq!(short("résumé"), "résumé");
+        assert_eq!(short("failed—timeout"), "failed—timeout");
+        assert_eq!(short("αβγδ"), "αβγδ");
     }
 
     #[test]
