@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/check-runs/tanmay-starslab/halosight/main?label=checks&style=flat" alt="Checks on the main branch"></a>
+  <a href="https://github.com/tanmay-starslab/halosight/actions/workflows/ci.yml?query=branch%3Amain"><img src="https://img.shields.io/github/actions/workflow/status/tanmay-starslab/halosight/ci.yml?branch=main&label=CI&style=flat" alt="CI status on the main branch"></a>
   <a href="https://github.com/tanmay-starslab/halosight/releases/latest"><img src="https://img.shields.io/github/v/release/tanmay-starslab/halosight?style=flat" alt="Latest release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/github/license/tanmay-starslab/halosight?style=flat" alt="License"></a>
 </p>
@@ -154,14 +154,16 @@ The catalog has 901 hosted objects in 30 datasets. They stream from Hugging Face
 
 <p align="center"><sub>Four scales in the same 3D view. The ISM tile is a GIZMO patch from Wibking &amp; Krumholz (2023), CC BY 4.0. It is hosted but not in the picker yet.</sub></p>
 
-| Scale | In the catalog | New sightlines |
-| :--- | :--- | :--- |
-| ISM | 6 example volumes. How they were made is not documented, so do not use them as simulation data. | Through 3D grids |
-| CGM | 507 halos from TNG50, TNG100, TNG300, Illustris, SIMBA, Auriga, FIRE-2, CAMELS and AGORA | On the simulation's gas cells |
-| ICM | 382 clusters from TNG-Cluster, TNG300 and SIMBA | On the simulation's gas cells |
-| IGM | 6 boxes from TNG50, TNG100, TNG300, Illustris, SIMBA and CAMELS | Through 3D grids |
+| Scale | In the catalog |
+| :--- | :--- |
+| ISM | 6 example volumes. How they were made is not documented, so do not use them as simulation data. |
+| CGM | 507 halos from TNG50, TNG100, TNG300, Illustris, SIMBA, Auriga, FIRE-2, CAMELS and AGORA |
+| ICM | 382 clusters from TNG-Cluster, TNG300 and SIMBA |
+| IGM | 6 boxes from TNG50, TNG100, TNG300, Illustris, SIMBA and CAMELS |
 
-- Each object comes with 120 to 700 precomputed sightlines. A new sightline on gas cells needs the desktop app or the server.
+- Each object comes with 120 to 700 precomputed sightlines.
+- A new sightline through a CGM halo or an ICM cluster runs on the simulation's gas cells. It needs the desktop app or the server.
+- A new sightline through an ISM volume or an IGM box runs on a 3D grid, not on the original cells.
 - Ten ISM bundles from published simulations (CC BY 4.0) are hosted and work through the API. They are not in the picker yet.
 - [data/dataset_registry.json](data/dataset_registry.json) records what each hosted dataset has and what it lacks. [docs/ADDING_A_DATASET.md](docs/ADDING_A_DATASET.md) explains the checks.
 - Simulation data keep their own terms. See [USEOFDATA.md](USEOFDATA.md).
@@ -170,19 +172,25 @@ The catalog has 901 hosted objects in 30 datasets. They stream from Hugging Face
 
 **Desktop.** Download the file for your system from the [latest release](https://github.com/tanmay-starslab/halosight/releases/latest).
 
-| System | File | First start |
-| :--- | :--- | :--- |
-| macOS, Apple silicon or Intel | `.dmg` | Not notarized. Run the command below once. |
-| Windows, x86-64 | `-setup.exe` or `.msi` | Not signed. Windows may warn before it runs. |
-| Linux, x86-64 | `.AppImage`, `.deb` or `.rpm` | Not signed. |
+| System | File |
+| :--- | :--- |
+| macOS, Apple silicon or Intel | `.dmg` |
+| Windows, x86-64 | `.msi` or `-setup.exe` |
+| Linux, x86-64 | `.AppImage`, `.deb` or `.rpm` |
 
-The installers are not signed. On macOS the app is reported as damaged until you move it to Applications and run:
+The installers are not signed. What that means:
 
-```bash
-xattr -cr /Applications/HaloSight.app
-```
+- **macOS.** The app is not notarized. macOS reports it as damaged until you move it to Applications and run this once:
 
-The app tells you when a new version is out. It does not install it. Download the new installer yourself.
+  ```bash
+  xattr -cr /Applications/HaloSight.app
+  ```
+
+- **Windows.** The installer has no publisher signature, so Windows may warn before it runs.
+
+- **Linux.** The packages are not signed.
+
+- **Updates.** The app tells you when a new version is out. It does not install it. Download the new installer yourself.
 
 **From source.** Needs Rust 1.100.1, pinned in `rust-toolchain.toml`, and Node.js 22. Python 3 with `numpy` and `h5py` is needed for HDF5 snapshots, and `yt` for Enzo, RAMSES and Tipsy.
 
@@ -210,7 +218,6 @@ make dev     # serve on http://127.0.0.1:8790
 - Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied.
 - At each step a sightline takes the nearest gas cell or particle. For particle codes this is not the smoothing kernel.
 - Hosted data hold gas cells only. There are no hosted star or dark matter particles. Stars in the 3D view come from 3D grids.
-- New sightlines through the ISM example volumes and the IGM boxes go through 3D grids, not the original cells.
 - Gaussian splats are used for rendering only.
 - The four `demo-*` presets are analytic models, not simulations.
 - On matched TNG50-1 cells, column densities agree with the published SALSA spectra to within 0.063 dex. See [docs/VALIDATION_SALSA_SPECTRA.md](docs/VALIDATION_SALSA_SPECTRA.md).
