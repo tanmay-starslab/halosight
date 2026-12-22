@@ -125,6 +125,12 @@ function parseOptionalSnapshot(
   if (trimmed.length === 0) {
     return { ok: true, value: null };
   }
+  if (!/^\d+$/.test(trimmed)) {
+    return {
+      ok: false,
+      error: `Snapshot must be an integer between ${MIN_CATALOG_SNAPSHOT} and ${MAX_CATALOG_SNAPSHOT}.`,
+    };
+  }
   const n = Number(trimmed);
   if (!Number.isInteger(n) || n < MIN_CATALOG_SNAPSHOT || n > MAX_CATALOG_SNAPSHOT) {
     return {
@@ -1100,6 +1106,7 @@ export class Hdf5Modal {
   private catInspectReqId = 0;
   private catRefreshReqId = 0;
   private catOpSeq = 0;
+  private catOpInFlight = false;
   private browseAbortCtrl: AbortController | null = null;
   private inspectAbortCtrl: AbortController | null = null;
   private openAbortCtrl: AbortController | null = null;
@@ -1118,7 +1125,7 @@ export class Hdf5Modal {
     this.syncWindowDropOverlayCopy();
 
     this._unsubCatalog = subscribeCatalogOverview((overview) => {
-      if (this.destroyed) return;
+      if (this.destroyed || !this.isOpen() || this.catOpInFlight) return;
       this.catOverview = isPlainRecord(overview) ? overview : null;
       this.renderAttachedCatalogs();
     });
@@ -1195,6 +1202,26 @@ export class Hdf5Modal {
     });
   }
 
+  private resetLoadingCardsOnCancel(): void {
+    if (this.inspectCardEl.dataset.inspectState === 'loading') {
+      this.inspectCardEl.hidden = true;
+      this.inspectCardEl.dataset.inspectState = 'idle';
+      this.inspectCardEl.classList.remove('is-loading', 'is-error');
+      this.inspectCardEl.innerHTML = '';
+    }
+    if (this.catInspectCardEl.dataset.inspectState === 'loading') {
+      this.catInspectCardEl.hidden = true;
+      this.catInspectCardEl.dataset.inspectState = 'idle';
+      this.catInspectCardEl.classList.remove('is-loading', 'is-error');
+      this.catInspectCardEl.innerHTML = '';
+    }
+    if (this.catOpInFlight) {
+      this.catOpInFlight = false;
+      this.catFeedbackEl.classList.remove('is-error');
+      this.catFeedbackEl.textContent = '';
+    }
+  }
+
   private cancelPendingWork(): void {
     this.cancelFocusRaf();
     this.browseAbortCtrl?.abort();
@@ -1209,6 +1236,7 @@ export class Hdf5Modal {
     this.catInspectReqId += 1;
     this.catRefreshReqId += 1;
     this.catOpSeq += 1;
+    this.resetLoadingCardsOnCancel();
   }
 
   open(tab?: Hdf5ModalTabId): void {
@@ -1244,6 +1272,7 @@ export class Hdf5Modal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    if (this.destroyed) return;
     this.restoreFocusOnClose = !opts?.silent;
     this.cancelPendingWork();
     this._focusTrap?.deactivate({ restoreFocus: false });
@@ -1642,6 +1671,7 @@ export class Hdf5Modal {
     bindRovingTablist(this.el.querySelector<HTMLElement>('.sim-modal-tabs[role="tablist"]'));
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const raw = btn.dataset.simTab;
         const next: 'local' | 'tng' | 'catalogs' | 'dreams' =
           raw === 'catalogs'
@@ -1658,6 +1688,7 @@ export class Hdf5Modal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-cat-join-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const mode = btn.dataset.catJoinMode === 'inner' ? 'inner' : 'left';
         this.catJoinMode = mode;
         uisfx.play('click');
@@ -1707,16 +1738,19 @@ export class Hdf5Modal {
     });
 
     this.el.querySelector('[data-action="cat-load-demo"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       void this.loadDemoTngBundle();
     });
 
     this.catClearBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       void this.clearAllCatalogs();
     });
 
     this.catOpenExplorerBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.close({ silent: true });
       this.opts.onOpenScalingExplorer?.('supplementary');
@@ -1724,6 +1758,7 @@ export class Hdf5Modal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-region-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         uisfx.play('click');
         const radiusStr = btn.dataset.radius ?? '';
         this.regionRadiusInput.value = radiusStr;
@@ -1733,16 +1768,21 @@ export class Hdf5Modal {
     });
 
     this.regionRadiusInput.addEventListener('input', () => {
+      if (this.destroyed) return;
       this.syncRegionPresetPills();
       this.updateRegionSummaryBadge();
     });
 
     for (const inp of [this.regionCxInput, this.regionCyInput, this.regionCzInput]) {
-      inp.addEventListener('input', () => this.updateRegionSummaryBadge());
+      inp.addEventListener('input', () => {
+        if (this.destroyed) return;
+        this.updateRegionSummaryBadge();
+      });
     }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-budget-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         uisfx.play('click');
         const mode = (btn.dataset.budgetPreset ?? 'auto') as
           | 'auto'
@@ -1820,24 +1860,29 @@ export class Hdf5Modal {
     });
 
     this.el.querySelector('[data-action="preset-galaxy"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.selectBenchmark(NATIVE_BENCHMARK_GALAXY);
     });
 
     this.el.querySelector('[data-action="preset-cluster"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.selectBenchmark(NATIVE_BENCHMARK_CLUSTER);
     });
 
     this.dropzone.addEventListener('dragover', (e) => {
+      if (this.destroyed) return;
       e.preventDefault();
       e.stopPropagation();
       this.dropzone.classList.add('dragover');
     });
     this.dropzone.addEventListener('dragleave', () => {
+      if (this.destroyed) return;
       this.dropzone.classList.remove('dragover');
     });
     this.dropzone.addEventListener('drop', (e) => {
+      if (this.destroyed) return;
       e.preventDefault();
       e.stopPropagation();
       this.dropzone.classList.remove('dragover');
@@ -3020,6 +3065,7 @@ export class Hdf5Modal {
     }
     const cleanPath = valid.path;
     const opSeq = ++this.catOpSeq;
+    this.catOpInFlight = true;
     this.catFeedbackEl.classList.remove('is-error');
     this.catFeedbackEl.textContent = `Loading & auto-joining ${basenameOf(cleanPath)}…`;
     try {
@@ -3046,12 +3092,17 @@ export class Hdf5Modal {
       if (this.destroyed || opSeq !== this.catOpSeq) return;
       this.catFeedbackEl.classList.add('is-error');
       this.catFeedbackEl.textContent = `Catalog load failed: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (opSeq === this.catOpSeq) {
+        this.catOpInFlight = false;
+      }
     }
   }
 
   private async loadDemoTngBundle(): Promise<void> {
     if (this.destroyed) return;
     const opSeq = ++this.catOpSeq;
+    this.catOpInFlight = true;
     this.catFeedbackEl.classList.remove('is-error');
     this.catFeedbackEl.textContent = 'Loading Demo TNG50-1 Snap 99 Supplementary Bundle…';
     try {
@@ -3077,6 +3128,10 @@ export class Hdf5Modal {
       if (this.destroyed || opSeq !== this.catOpSeq) return;
       this.catFeedbackEl.classList.add('is-error');
       this.catFeedbackEl.textContent = `Failed to load demo bundle: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      if (opSeq === this.catOpSeq) {
+        this.catOpInFlight = false;
+      }
     }
   }
 

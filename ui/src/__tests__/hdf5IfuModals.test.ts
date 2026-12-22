@@ -127,6 +127,17 @@ function makeJsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function makeDirectJsonResponse(body: unknown, status = 200): Response {
+  const res = new Response('', {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+  Object.defineProperty(res, 'json', {
+    value: async () => body,
+  });
+  return res;
+}
+
 describe('Hdf5Modal hardening (offline)', () => {
   it('sets dialog aria-labelledby and tabindex, toggles aria-hidden, guards drag-out clicks, and closes on Escape', async () => {
     await withDom(async ({ window, document }) => {
@@ -389,14 +400,14 @@ describe('Hdf5Modal hardening (offline)', () => {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
         if (url.includes('/api/fs/list')) {
-          return makeJsonResponse(fsPayload);
+          return makeDirectJsonResponse(fsPayload);
         }
         if (url.includes('/api/simulation/inspect')) {
           return makeJsonResponse(inspectPayload);
         }
         if (url.includes('/api/simulation/open')) {
           openBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
-          return makeJsonResponse({
+          return makeDirectJsonResponse({
             meta: { name: 'CleanHalo', num_cells: Number.NaN, redshift: Number.POSITIVE_INFINITY },
             streaming_stats: {
               cells_loaded: Number.NaN,
@@ -411,7 +422,7 @@ describe('Hdf5Modal hardening (offline)', () => {
         }
         if (url.includes('/api/catalog/load')) {
           catBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>);
-          return makeJsonResponse({
+          return makeDirectJsonResponse({
             loaded_count: 1,
             row_count: Number.NaN,
             join_mode: 'left',
@@ -491,7 +502,7 @@ describe('Hdf5Modal hardening (offline)', () => {
         const catFeedback = modal.el.querySelector<HTMLElement>('[data-slot="cat-feedback"]')!;
         catPath.value = '/tmp/cat.hdf5';
 
-        for (const badSnap of ['-1', '1001', '99.5']) {
+        for (const badSnap of ['-1', '1001', '99.5', '0x10', '1e2', '99.0']) {
           catSnap.value = badSnap;
           catAttach.click();
           await flushAsync();
@@ -659,7 +670,7 @@ describe('IfuViewerModal hardening (offline)', () => {
           momentsCalls += 1;
           return Promise.resolve(makeJsonResponse(makeIfuLoadPayload().moments));
         }
-        return Promise.resolve(makeJsonResponse({}));
+        return Promise.resolve(makeJsonResponse({ error: 'Not found' }, 404));
       }) as typeof fetch;
 
       try {
@@ -733,19 +744,19 @@ describe('IfuViewerModal hardening (offline)', () => {
           }
           if (nextLoadMode === 'nan_large') {
             const count = 12000;
-            const velocity = new Array<number>(count);
-            const flux = new Array<number>(count);
-            const wave = new Array<number>(count);
+            const velocity: number[] = [];
+            const flux: number[] = [];
+            const wave: number[] = [];
             for (let i = 0; i < count; i += 1) {
-              velocity[i] = i === 10 ? Number.NaN : i - 6000;
-              flux[i] = i === 11 ? Number.POSITIVE_INFINITY : Math.sin(i / 200);
-              wave[i] = i === 12 ? Number.NaN : 6560 + i * 0.01;
+              velocity.push(i === 10 ? Number.NaN : i - 6000);
+              flux.push(i === 11 ? Number.POSITIVE_INFINITY : Math.sin(i / 200));
+              wave.push(i === 12 ? Number.NaN : 6560 + i * 0.01);
             }
             const payload = makeIfuLoadPayload();
             payload.center_spaxel.velocity_kms = velocity;
             payload.center_spaxel.flux = flux;
             payload.center_spaxel.wavelength_a = wave;
-            return makeJsonResponse(payload);
+            return makeDirectJsonResponse(payload);
           }
           return makeJsonResponse(makeIfuLoadPayload());
         }
@@ -811,6 +822,119 @@ describe('IfuViewerModal hardening (offline)', () => {
         URL.createObjectURL = origCreateObjectUrl;
         URL.revokeObjectURL = origRevokeObjectUrl;
         window.HTMLAnchorElement.prototype.click = origAnchorClick;
+      }
+    });
+  });
+
+  it('resets pending Hdf5Modal inspect/catalog loading states and IfuViewerModal loading status on close/reopen', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const prevOpen = store.get().hdf5ModalOpen;
+      const prevTab = store.get().hdf5ModalTab;
+      let holdIfuSecondLoad = false;
+
+      globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const signal = init?.signal;
+        if (url.includes('/api/fs/list')) {
+          return Promise.resolve(makeJsonResponse({ current_dir: '/tmp', parent_dir: null, entries: [] }));
+        }
+        if (url.includes('/api/catalog/columns')) {
+          return Promise.resolve(makeJsonResponse({ loaded_count: 0, row_count: 0, join_mode: 'left', join_elapsed_ms: 0, catalogs: [], columns: [] }));
+        }
+        if (url.includes('/api/simulation/inspect') || url.includes('/api/catalog/inspect') || url.includes('/api/catalog/load')) {
+          return new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        if (url.includes('/api/science/synthetic-ifu/instruments')) {
+          return Promise.resolve(makeJsonResponse({ instruments: [] }));
+        }
+        if (url.includes('/api/ifu/load')) {
+          if (!holdIfuSecondLoad) {
+            return Promise.resolve(makeJsonResponse(makeIfuLoadPayload()));
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+        if (url.includes('/api/ifu/moments')) {
+          return Promise.resolve(makeJsonResponse(makeIfuLoadPayload().moments));
+        }
+        return Promise.resolve(makeJsonResponse({ error: 'Not found' }, 404));
+      }) as typeof fetch;
+
+      try {
+        // 1. Hdf5Modal: cancelling while simulation inspect, catalog inspect, and catalog load are in flight
+        store.patch({ hdf5ModalOpen: false, hdf5ModalTab: 'local' });
+        const hdf5Modal = new Hdf5Modal();
+        document.body.appendChild(hdf5Modal.el);
+        hdf5Modal.open('local');
+        await flushAsync();
+
+        hdf5Modal.el.querySelector<HTMLInputElement>('[data-slot="path-input"]')!.value = '/tmp/pending.hdf5';
+        hdf5Modal.el.querySelector<HTMLButtonElement>('[data-action="inspect-path"]')!.click();
+        const simInspectCard = hdf5Modal.el.querySelector<HTMLElement>('[data-sim-inspect-card]')!;
+        assert.equal(simInspectCard.dataset.inspectState, 'loading');
+        assert.equal(simInspectCard.classList.contains('is-loading'), true);
+
+        hdf5Modal.open('catalogs');
+        hdf5Modal.el.querySelector<HTMLInputElement>('[data-slot="cat-path-input"]')!.value = '/tmp/pending_cat.hdf5';
+        hdf5Modal.el.querySelector<HTMLButtonElement>('[data-action="cat-inspect"]')!.click();
+        const catInspectCard = hdf5Modal.el.querySelector<HTMLElement>('[data-slot="cat-inspect-card"]')!;
+        assert.equal(catInspectCard.dataset.inspectState, 'loading');
+
+        hdf5Modal.el.querySelector<HTMLButtonElement>('[data-action="cat-attach"]')!.click();
+        const catFeedback = hdf5Modal.el.querySelector<HTMLElement>('[data-slot="cat-feedback"]')!;
+        assert.match(catFeedback.textContent ?? '', /Loading & auto-joining/);
+
+        // Close cancels pending work and clears stuck skeletons and loading text
+        hdf5Modal.close({ silent: true });
+        hdf5Modal.open('local');
+        await flushAsync();
+
+        assert.equal(simInspectCard.hidden, true);
+        assert.equal(simInspectCard.dataset.inspectState, 'idle');
+        assert.equal(simInspectCard.classList.contains('is-loading'), false);
+        assert.equal(catInspectCard.hidden, true);
+        assert.equal(catInspectCard.dataset.inspectState, 'idle');
+        assert.equal(catInspectCard.classList.contains('is-loading'), false);
+        assert.equal(catFeedback.textContent ?? '', '');
+        hdf5Modal.destroy();
+
+        // 2. IfuViewerModal: closing while a reload is in flight restores prior loaded status on reopen
+        const ifuModal = new IfuViewerModal();
+        document.body.appendChild(ifuModal.el);
+        const specCanvas = ifuModal.el.querySelector<HTMLCanvasElement>('[data-ifu-canvas="spectrum"]')!;
+        specCanvas.getContext = (() => makeStubCanvasContext()) as unknown as typeof specCanvas.getContext;
+        const statusEl = ifuModal.el.querySelector<HTMLElement>('[data-ifu-status]')!;
+
+        ifuModal.open();
+        await flushAsync();
+        const firstLoadedText = statusEl.textContent ?? '';
+        assert.match(firstLoadedText, /^Loaded /);
+
+        holdIfuSecondLoad = true;
+        void ifuModal.loadCube({ path: '/tmp/in_flight_cube.fits' });
+        assert.match(statusEl.textContent ?? '', /Loading FITS cube/);
+
+        ifuModal.close({ silent: true });
+        ifuModal.open();
+        await flushAsync();
+        assert.equal(statusEl.textContent, firstLoadedText);
+        assert.equal(statusEl.classList.contains('error'), false);
+        ifuModal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        store.patch({ hdf5ModalOpen: prevOpen, hdf5ModalTab: prevTab });
       }
     });
   });
