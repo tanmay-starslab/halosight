@@ -66,7 +66,7 @@ function makeValidReport(name = 'test_halo.csv', extra: Record<string, unknown> 
       display_name: 'CSV Table',
       confidence: 0.96,
       evidence: ['Detected comma delimiter'],
-      ...((extra.detection as Record<string, unknown> | undefined) ?? {}),
+      ...(extra.detection as Record<string, unknown> | undefined),
     },
     dataset_name: name,
     row_count: 10,
@@ -204,7 +204,7 @@ describe('UniversalImporterModal offline DOM hardening', () => {
         downloadedNames.push(this.download);
       };
 
-      const bigCounts = new Array<number>(140_000).fill(1);
+      const bigCounts = Array.from({ length: 140_000 }, () => 1);
       bigCounts[10] = 42;
 
       globalThis.fetch = (async (input: RequestInfo | URL) => {
