@@ -165,6 +165,7 @@ function formatIonLabel(raw: string): string {
   return map[clean] ?? clean.replace(/[_-]+/g, ' ');
 }
 
+// eslint-disable-next-line no-control-regex
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
 const UNSAFE_URL_SCHEME_RE = /^\s*(?:javascript|data|vbscript|file):/i;
 const FORBIDDEN_JSON_KEYS: ReadonlySet<string> = new Set([
@@ -177,6 +178,49 @@ const VALID_TAB_IDS: ReadonlySet<string> = new Set<ProjectBundleTabId>([
   'templates',
   'reproducibility',
 ]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+export function sanitizeTemplateEntry(raw: unknown): ProjectTemplateEntry | null {
+  if (!isPlainObject(raw)) return null;
+  if (
+    typeof raw.template_id !== 'string' ||
+    typeof raw.name !== 'string' ||
+    typeof raw.category !== 'string' ||
+    typeof raw.scale_badge !== 'string' ||
+    typeof raw.summary !== 'string' ||
+    typeof raw.deep_link_query !== 'string'
+  ) {
+    return null;
+  }
+  const templateId = raw.template_id.trim();
+  if (!templateId) return null;
+  const b = raw.bundle;
+  if (!isPlainObject(b) || !isPlainObject(b.dataset) || !isPlainObject(b.viewport)) {
+    return null;
+  }
+  if (
+    typeof b.dataset.simulation_code !== 'string' ||
+    typeof b.viewport.layer !== 'string' ||
+    typeof b.viewport.palette !== 'string'
+  ) {
+    return null;
+  }
+  const sanitizedBundle = sanitizeProjectBundle(b).bundle;
+  return {
+    template_id: templateId,
+    name: sanitizeTextLine(raw.name, templateId, 160),
+    category: sanitizeTextLine(raw.category, 'General', 80),
+    scale_badge: sanitizeTextLine(raw.scale_badge, 'Project', 40),
+    summary: sanitizeTextLine(raw.summary, '', 600),
+    deep_link_query: raw.deep_link_query,
+    bundle: sanitizedBundle,
+  };
+}
 
 function sanitizeTextLine(raw: unknown, fallback: string, maxLen: number): string {
   if (typeof raw !== 'string') return fallback;
@@ -422,14 +466,7 @@ export class ProjectBundleModal {
   }
 
   dispose(): void {
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.openFlag = false;
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
-    this.invalidateDraftRequests();
-    this.abortAuxRequests();
-    this.clearRevokeTimers();
+    this.destroy();
   }
 
   private invalidateDraftRequests(): number {
@@ -818,6 +855,7 @@ export class ProjectBundleModal {
       const fp = this.latestReport?.computed_fingerprint ?? this.draftBundle.fingerprint;
       if (!fp) return;
       void this.copyTextSafely(fp).then((ok) => {
+        if (this.destroyed) return;
         uisfx.play(ok ? 'select' : 'click');
         this.opts.onNotify?.(ok ? 'Copied SHA-256 digest' : 'Digest ready', fp.slice(0, 16));
       });
@@ -827,6 +865,7 @@ export class ProjectBundleModal {
       const text = this.latestReport?.reproducibility?.methods_text ?? '';
       if (!text) return;
       void this.copyTextSafely(text).then((ok) => {
+        if (this.destroyed) return;
         uisfx.play(ok ? 'select' : 'click');
         this.opts.onNotify?.(ok ? 'Copied JOSS / ApJ Methods paragraph' : 'Methods text ready');
       });
@@ -836,6 +875,7 @@ export class ProjectBundleModal {
       const bib = this.latestReport?.reproducibility?.bibtex ?? '';
       if (!bib) return;
       void this.copyTextSafely(bib).then((ok) => {
+        if (this.destroyed) return;
         uisfx.play(ok ? 'select' : 'click');
         this.opts.onNotify?.(ok ? 'Copied BibTeX citations' : 'BibTeX ready');
       });
@@ -1093,9 +1133,11 @@ export class ProjectBundleModal {
   }
 
   private async copyCurrentDeepLink(): Promise<void> {
+    if (this.destroyed) return;
     const query = this.latestReport?.deep_link_query ?? buildLocalFallbackQuery(this.draftBundle);
     const fullUrl = buildSafeDeepLinkUrl(query);
     const ok = await this.copyTextSafely(fullUrl);
+    if (this.destroyed) return;
     uisfx.play(ok ? 'select' : 'click');
     this.setStatus('ok', ok ? `Copied shareable deep-link URL: ${query}` : `Shareable deep-link URL ready: ${query}`);
     this.opts.onNotify?.(ok ? 'Copied shareable deep-link URL' : 'Deep-link URL ready', query);
@@ -1152,7 +1194,7 @@ export class ProjectBundleModal {
   }
 
   private async handleImportWorkspaceSessionFile(file: File): Promise<void> {
-    if (this.destroyed || !this.openFlag) return;
+    if (this.destroyed) return;
     if (file.size > MAX_WORKSPACE_SESSION_BYTES) {
       const msg = `Workspace session exceeds maximum allowed size of ${Math.round(MAX_WORKSPACE_SESSION_BYTES / 1024)} KiB (${file.size} bytes).`;
       this.setStatus('error', `Rejected "${file.name}": ${msg}`);
@@ -1163,7 +1205,7 @@ export class ProjectBundleModal {
     const gen = this.invalidateDraftRequests();
     try {
       const text = await file.text();
-      if (this.destroyed || !this.openFlag || gen !== this.draftGeneration) return;
+      if (this.destroyed || gen !== this.draftGeneration) return;
       const textBytes = new TextEncoder().encode(text).byteLength;
       if (textBytes > MAX_WORKSPACE_SESSION_BYTES) {
         const msg = `Workspace session exceeds maximum allowed size of ${Math.round(MAX_WORKSPACE_SESSION_BYTES / 1024)} KiB (${textBytes} bytes).`;
@@ -1222,7 +1264,7 @@ export class ProjectBundleModal {
   }
 
   private async handleImportFile(file: File): Promise<void> {
-    if (this.destroyed || !this.openFlag) return;
+    if (this.destroyed) return;
     if (file.name.trim().toLowerCase().endsWith('.halosight.json')) {
       await this.handleImportWorkspaceSessionFile(file);
       return;
@@ -1356,15 +1398,9 @@ export class ProjectBundleModal {
         return;
       }
       this.templates = Array.isArray(payload?.templates)
-        ? payload.templates.filter((t): t is ProjectTemplateEntry => {
-            if (!t || typeof t !== 'object' || Array.isArray(t)) return false;
-            const rec = t as Record<string, unknown>;
-            const b = rec.bundle as Record<string, unknown> | undefined;
-            return (
-              typeof rec.template_id === 'string' &&
-              Boolean(b && typeof b === 'object' && !Array.isArray(b) && b.dataset && b.viewport)
-            );
-          })
+        ? payload.templates
+            .map((t) => sanitizeTemplateEntry(t))
+            .filter((t): t is ProjectTemplateEntry => t !== null)
         : [];
       this.templatesLoaded = true;
       this.renderTemplates();
@@ -1465,6 +1501,7 @@ export class ProjectBundleModal {
         if (!tpl) return;
         const fullUrl = buildSafeDeepLinkUrl(tpl.deep_link_query);
         void this.copyTextSafely(fullUrl).then((ok) => {
+          if (this.destroyed) return;
           uisfx.play(ok ? 'select' : 'click');
           this.opts.onNotify?.(ok ? 'Copied template deep link' : 'Deep link ready', tpl.name);
         });

@@ -113,9 +113,14 @@ export const WORKBENCH_LAUNCH_TARGETS: ReadonlyArray<{
   },
 ];
 
-const UNSAFE_PATH_CHARS_RE = /[\u0000-\u001f\u007f]/;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
 const MAX_BROWSE_PATH_LEN = 4096;
 const MAX_ERROR_TEXT_LEN = 500;
+
+function hasControlChars(raw: string): boolean {
+  return raw.search(CONTROL_CHARS_RE) !== -1;
+}
 
 function hasParentTraversal(raw: string): boolean {
   return raw.replace(/\\/g, '/').split('/').some((seg) => seg === '..');
@@ -131,7 +136,7 @@ export function sanitizeBrowsePath(
   if (trimmed.length > MAX_BROWSE_PATH_LEN) {
     return { ok: false, error: 'Directory path exceeds maximum length.' };
   }
-  if (UNSAFE_PATH_CHARS_RE.test(trimmed)) {
+  if (hasControlChars(trimmed)) {
     return { ok: false, error: 'Directory path contains invalid control characters.' };
   }
   if (hasParentTraversal(trimmed)) {
@@ -142,7 +147,7 @@ export function sanitizeBrowsePath(
 
 function sanitizeErrorText(raw: unknown, fallback: string): string {
   if (typeof raw !== 'string') return fallback;
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  const cleaned = raw.replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
   if (!cleaned) return fallback;
   return cleaned.length > MAX_ERROR_TEXT_LEN ? cleaned.slice(0, MAX_ERROR_TEXT_LEN) : cleaned;
 }
@@ -175,7 +180,7 @@ function sanitizeBrowseResponse(raw: unknown): UpstreamBrowseResponse | null {
         ? e.size_bytes
         : null;
     entries.push({
-      name: e.name.replace(/[\u0000-\u001f\u007f]/g, ''),
+      name: e.name.replace(CONTROL_CHARS_RE, ''),
       path: pathCheck.path,
       is_dir: Boolean(e.is_dir),
       is_yt_loadable: Boolean(e.is_yt_loadable),
@@ -306,7 +311,7 @@ export function formatByteSize(bytes: number | null): string {
 }
 
 function normalizePosixPath(p: string): string {
-  if (typeof p !== 'string' || UNSAFE_PATH_CHARS_RE.test(p)) return '';
+  if (typeof p !== 'string' || hasControlChars(p)) return '';
   const replaced = p.replace(/\\/g, '/').trim();
   if (!replaced) return '';
   const isAbs = replaced.startsWith('/');
@@ -333,11 +338,11 @@ export function isWithinAllowedRoots(path: string, allowedRoots: readonly string
   if (typeof path !== 'string' || !Array.isArray(allowedRoots) || allowedRoots.length === 0) {
     return false;
   }
-  if (UNSAFE_PATH_CHARS_RE.test(path)) return false;
+  if (hasControlChars(path)) return false;
   const normPath = normalizePosixPath(path);
   if (!normPath || !normPath.startsWith('/')) return false;
   return allowedRoots.some((rawRoot) => {
-    if (typeof rawRoot !== 'string' || UNSAFE_PATH_CHARS_RE.test(rawRoot)) return false;
+    if (typeof rawRoot !== 'string' || hasControlChars(rawRoot)) return false;
     const root = normalizePosixPath(rawRoot);
     if (!root || !root.startsWith('/')) return false;
     if (root === '/') return true;
@@ -1198,10 +1203,12 @@ export class LocalDataBrowserModal {
     } else if (visible.length === 0) {
       bodySlot.innerHTML = `${banners.join('')}<div class="ldb-empty">No matching files or directories in this folder.</div>`;
     } else {
+      const hasSelectedVisible = visible.some((entry) => entry.path === this.selectedPath);
       const rowsHtml = visible
-        .map((entry) => {
+        .map((entry, idx) => {
           const badge = formatEntryBadge(entry);
           const isSelected = entry.path === this.selectedPath;
+          const isFocusable = isSelected || (!hasSelectedVisible && idx === 0);
           const sizeText = entry.is_dir ? '' : formatByteSize(entry.size_bytes);
           return `
             <button type="button"
@@ -1209,6 +1216,7 @@ export class LocalDataBrowserModal {
               class="ldb-entry-row${isSelected ? ' selected' : ''}"
               data-entry-path="${escapeHtml(entry.path)}"
               aria-selected="${isSelected}"
+              tabindex="${isFocusable ? '0' : '-1'}"
               data-tooltip="${escapeHtml(entry.path)}">
               <span class="ldb-entry-icon">${entrySvgIcon(entry)}</span>
               <span class="ldb-entry-name ldb-mono">${escapeHtml(entry.name)}</span>
@@ -1415,6 +1423,16 @@ export class LocalDataBrowserModal {
     }
 
     if (e.key === 'Enter') {
+      const targetEl = e.target instanceof Element ? e.target : null;
+      const activeEl =
+        typeof document !== 'undefined' && document.activeElement instanceof Element
+          ? document.activeElement
+          : null;
+      const isNonOptionControl = (el: Element | null): boolean =>
+        Boolean(el?.closest('button:not([role="option"]), a[href], [role="button"]'));
+      if (isNonOptionControl(targetEl) || isNonOptionControl(activeEl)) {
+        return;
+      }
       const selected = this.getSelectedEntry();
       if (!selected) return;
       e.preventDefault();

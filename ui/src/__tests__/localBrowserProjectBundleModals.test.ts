@@ -361,6 +361,17 @@ describe('LocalDataBrowserModal hardening', () => {
         (document.activeElement as HTMLElement | null)?.getAttribute('data-entry-path'),
         '/scratch/researcher/sim/DD0010',
       );
+      const optionRows = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="option"]'));
+      assert.equal(optionRows[0]?.getAttribute('tabindex'), '0');
+      assert.ok(optionRows.slice(1).every((r) => r.getAttribute('tabindex') === '-1'));
+
+      // Capture-phase Enter must not launch selected entry when focus is on another dialog button
+      const closeBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="close"]')!;
+      closeBtn.focus();
+      const enterOnClose = makeKeyEvent(window, 'Enter');
+      closeBtn.dispatchEvent(enterOnClose);
+      assert.equal(enterOnClose.defaultPrevented, false);
+      assert.equal(modal.isOpen(), true);
       modal.destroy();
     });
   });
@@ -611,6 +622,16 @@ describe('ProjectBundleModal hardening', () => {
             templates: [
               null,
               { template_id: 'broken' },
+              { template_id: 'bad-shape', bundle: { dataset: true, viewport: { layer: 123 } } },
+              {
+                template_id: 'bad-name',
+                name: 123,
+                category: 'CGM',
+                scale_badge: 'CGM',
+                summary: 'sum',
+                deep_link_query: '?x=1',
+                bundle: sanitizeProjectBundle({ title: 'Bad Name' }).bundle,
+              },
               {
                 template_id: 'good',
                 name: `Safe ${xss}`,
@@ -669,6 +690,35 @@ describe('ProjectBundleModal hardening', () => {
         modal.destroy();
         globalThis.fetch = prevFetch;
       }
+    });
+  });
+
+  it('dispose() sets destroyed and unbinds backdrop, and copyCurrentDeepLink skips notify after destroy', async () => {
+    await withDom(async ({ document }) => {
+      const copyDeferred = deferred<boolean>();
+      let notifyCount = 0;
+      const modal = new ProjectBundleModal({
+        captureCurrentBundle: () => sanitizeProjectBundle({ title: 'Dispose Audit' }).bundle,
+        applyProjectBundle: () => {},
+        onCopyText: () => copyDeferred.promise,
+        onNotify: () => {
+          notifyCount += 1;
+        },
+      });
+      document.body.appendChild(modal.el);
+
+      modal.open('save-restore');
+      modal.el.querySelector<HTMLButtonElement>('[data-action="copy-deeplink"]')?.click();
+      modal.dispose();
+      assert.equal(modal.isOpen(), false);
+      assert.equal(modal.el.isConnected, false);
+
+      copyDeferred.resolve(true);
+      await flushAsync();
+      assert.equal(notifyCount, 0, 'destroyed modal must not notify after late copy resolution');
+
+      modal.open('save-restore');
+      assert.equal(modal.isOpen(), false, 'disposed modal must remain destroyed');
     });
   });
 });
