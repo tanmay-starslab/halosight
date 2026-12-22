@@ -5,6 +5,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { downloadTextFile } from '../lib/exportUtils';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
@@ -268,8 +269,44 @@ function fmtNum(v: number | null | undefined, digits = 2, signed = false): strin
 
 const STYLE_ID = 'cgs-jwst-nebular-modal-styles';
 
+const VALID_DIAGRAM_TABS = new Set<JwstDiagramTab>(['bpt_nii', 'vo87_sii', 'vo87_oi', 'whan']);
+const VALID_DUST_LAWS = new Set<DustLawId>(['cardelli89', 'calzetti00']);
+const REDSHIFT_MIN = 0;
+const REDSHIFT_MAX = 20;
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof Error && err.name === 'AbortError') ||
+    (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError')
+  );
+}
+
+function extractHttpError(body: unknown, status: number, statusText: string): string {
+  if (body && typeof body === 'object' && 'error' in body) {
+    const msg = (body as { error?: unknown }).error;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+  }
+  return statusText || `HTTP ${status}`;
+}
+
+function isValidAnalysisResult(raw: unknown): raw is JwstNebularAnalysisResult {
+  if (!raw || typeof raw !== 'object') return false;
+  const r = raw as Partial<JwstNebularAnalysisResult>;
+  return Boolean(
+    r.dust &&
+      typeof r.dust === 'object' &&
+      r.diagnostics &&
+      typeof r.diagnostics === 'object' &&
+      r.strong_line &&
+      typeof r.strong_line === 'object' &&
+      r.curves &&
+      typeof r.curves === 'object' &&
+      Array.isArray(r.benchmarks),
+  );
+}
+
 function ensureStyles(): void {
-  if (document.getElementById(STYLE_ID)) return;
+  if (typeof document === 'undefined' || !document.head || document.getElementById(STYLE_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ID;
   style.textContent = `
@@ -582,6 +619,7 @@ export class JwstNebularModal {
   readonly el: HTMLElement;
   private readonly onNotify?: (msg: string, sub?: string) => void;
   private openState = false;
+  private destroyed = false;
   private activeTab: JwstDiagramTab = 'bpt_nii';
   private presets: JwstNebularPresetSpec[] = [];
   private result: JwstNebularAnalysisResult | null = null;
@@ -595,8 +633,11 @@ export class JwstNebularModal {
   private redshiftInput: HTMLInputElement;
   private fluxInputs: Record<string, HTMLInputElement> = {};
   private unsubscribeTheme: (() => void) | null = null;
+  private unbindBackdropClick: (() => void) | null = null;
   private analyzeAbort: AbortController | null = null;
+  private presetsAbort: AbortController | null = null;
   private runGeneration = 0;
+  private presetsGeneration = 0;
   private previousFocus: HTMLElement | null = null;
 
   constructor(opts: JwstNebularModalOptions = {}) {
@@ -726,9 +767,7 @@ export class JwstNebularModal {
   private bindEvents(): void {
     const closeBtn = this.el.querySelector('.jwst-neb-close');
     closeBtn?.addEventListener('click', () => this.close());
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
 
     this.presetSelect.addEventListener('change', () => {
       const preset = this.presets.find((p) => p.id === this.presetSelect.value);
@@ -746,12 +785,12 @@ export class JwstNebularModal {
       void this.runAnalysis();
     });
     this.el.querySelector('[data-action="csv"]')?.addEventListener('click', () => {
-      if (!this.result) return;
+      if (!this.result || typeof this.result.csv !== 'string' || !this.result.csv) return;
       downloadTextFile(this.result.csv, 'jwst_nebular_diagnostics.csv', 'text/csv;charset=utf-8');
       this.onNotify?.('Exported CSV', 'jwst_nebular_diagnostics.csv');
     });
     this.el.querySelector('[data-action="latex"]')?.addEventListener('click', () => {
-      if (!this.result) return;
+      if (!this.result || typeof this.result.apj_latex !== 'string' || !this.result.apj_latex) return;
       downloadTextFile(this.result.apj_latex, 'jwst_nebular_table.tex', 'application/x-tex;charset=utf-8');
       this.onNotify?.('Exported ApJ LaTeX', 'jwst_nebular_table.tex');
     });
@@ -759,15 +798,18 @@ export class JwstNebularModal {
     this.el.querySelectorAll<HTMLButtonElement>('.jwst-neb-tab').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.tab as JwstDiagramTab | undefined;
-        if (!tab) return;
+        if (!tab || !VALID_DIAGRAM_TABS.has(tab)) return;
         this.activeTab = tab;
         syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.jwst-neb-tab')), (b) => b === btn);
         this.renderCanvas();
       });
     });
 
-    this.unsubscribeTheme = store.subscribe(() => {
-      if (this.openState) this.renderCanvas();
+    this.unsubscribeTheme = store.subscribe((_state, changed) => {
+      if (this.destroyed || !this.openState) return;
+      if (changed.has('theme') || changed.has('colorblindSafe')) {
+        this.renderCanvas();
+      }
     });
   }
 
@@ -794,7 +836,7 @@ export class JwstNebularModal {
   }
 
   private clearValidationMarks(): void {
-    this.redshiftInput.removeAttribute('aria-invalid');
+    this.redshiftInput?.removeAttribute('aria-invalid');
     for (const inp of Object.values(this.fluxInputs)) {
       inp.removeAttribute('aria-invalid');
     }
@@ -809,7 +851,8 @@ export class JwstNebularModal {
   }
 
   async open(): Promise<void> {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    if (this.destroyed) return;
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     if (!this.openState) {
       this.previousFocus =
         document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -817,35 +860,39 @@ export class JwstNebularModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    this._bindRovingTablists();
     const dialog = this.el.querySelector<HTMLElement>('.jwst-neb-dialog');
-    dialog?.focus();
+    dialog?.focus({ preventScroll: true });
     if (this.presets.length === 0) {
       await this.loadPresets();
     }
-    if (!this.openState) return;
+    if (this.destroyed || !this.openState) return;
     if (!this.result) {
       await this.runAnalysis((this.presetSelect.value as JwstPresetId) || 'jades_gs_z7');
     } else {
       this.renderCanvas();
     }
-      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.presetsGeneration += 1;
+    this.presetsAbort?.abort();
+    this.presetsAbort = null;
     this.runGeneration += 1;
     this.analyzeAbort?.abort();
     this.analyzeAbort = null;
+    const wasOpen = this.openState;
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     const prev = this.previousFocus;
     this.previousFocus = null;
-    if (prev && prev.isConnected) {
+    if (!opts?.silent && prev && prev.isConnected) {
       prev.focus();
     }
-    if (!opts?.silent) uisfx.play('popover-close');
+    if (!opts?.silent && wasOpen) uisfx.play('popover-close');
   }
 
   isOpen(): boolean {
@@ -853,31 +900,44 @@ export class JwstNebularModal {
   }
 
   dispose(): void {
-    this.runGeneration += 1;
-    this.analyzeAbort?.abort();
-    this.analyzeAbort = null;
-    this.previousFocus = null;
-    this.openState = false;
-    this.unsubscribeTheme?.();
-    this.unsubscribeTheme = null;
-    this.el.remove();
+    this.destroy();
   }
 
   private async loadPresets(): Promise<void> {
+    if (this.destroyed || !this.openState) return;
+    const gen = ++this.presetsGeneration;
+    this.presetsAbort?.abort();
+    const controller = new AbortController();
+    this.presetsAbort = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/jwst-nebular/presets`);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as { presets: JwstNebularPresetSpec[] };
-      this.presets = data.presets ?? [];
+      const resp = await fetch(`${API_BASE}/api/jwst-nebular/presets`, {
+        signal: controller.signal,
+      });
+      if (gen !== this.presetsGeneration || this.destroyed || !this.openState || controller.signal.aborted) return;
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => null);
+        throw new Error(extractHttpError(err, resp.status, resp.statusText));
+      }
+      const data = (await resp.json()) as { presets?: unknown };
+      if (gen !== this.presetsGeneration || this.destroyed || !this.openState || controller.signal.aborted) return;
+      this.presets = Array.isArray(data?.presets) ? (data.presets as JwstNebularPresetSpec[]) : [];
       this.presetSelect.innerHTML = this.presets
         .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.label)}</option>`)
         .join('');
-      if (this.presets.length > 0) {
+      if (this.presets.length > 0 && Number.isFinite(this.presets[0].redshift)) {
         this.applyPresetToInputs(this.presets[0]);
       }
     } catch (err) {
+      if (gen !== this.presetsGeneration || this.destroyed || !this.openState || controller.signal.aborted || isAbortError(err)) {
+        return;
+      }
       this.setColdLoadingSkeletons(false);
-      this.showError(`Failed to load presets: ${String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      this.showError(`Failed to load presets: ${msg}`);
+    } finally {
+      if (this.presetsAbort === controller) {
+        this.presetsAbort = null;
+      }
     }
   }
 
@@ -899,6 +959,7 @@ export class JwstNebularModal {
   }
 
   private async runAnalysis(presetOverride?: JwstPresetId): Promise<void> {
+    if (this.destroyed || !this.openState) return;
     const gen = ++this.runGeneration;
     this.analyzeAbort?.abort();
     this.analyzeAbort = null;
@@ -907,21 +968,25 @@ export class JwstNebularModal {
     this.clearValidationMarks();
     const rawZ = this.redshiftInput.value.trim();
     const redshift = Number(rawZ);
-    const dustLaw = (this.dustLawSelect.value as DustLawId) || 'cardelli89';
+    const rawDust = this.dustLawSelect.value as DustLawId;
+    const dustLaw: DustLawId = VALID_DUST_LAWS.has(rawDust) ? rawDust : 'cardelli89';
     const applyDust = this.dustToggle.checked;
 
     let body: Record<string, unknown>;
     if (presetOverride) {
       body = {
         preset_id: presetOverride,
-        redshift: rawZ && Number.isFinite(redshift) && redshift >= 0 ? redshift : undefined,
+        redshift:
+          rawZ && Number.isFinite(redshift) && redshift >= REDSHIFT_MIN && redshift <= REDSHIFT_MAX
+            ? redshift
+            : undefined,
         dust_law: dustLaw,
         apply_dust_correction: applyDust,
       };
     } else {
-      if (!rawZ || !Number.isFinite(redshift) || redshift < 0) {
+      if (!rawZ || !Number.isFinite(redshift) || redshift < REDSHIFT_MIN || redshift > REDSHIFT_MAX) {
         this.redshiftInput.setAttribute('aria-invalid', 'true');
-        this.showError('Redshift z must be a non-negative number (≥ 0).');
+        this.showError(`Redshift z must be a finite number between ${REDSHIFT_MIN} and ${REDSHIFT_MAX}.`);
         return;
       }
       const parsed = this.readFluxesFromInputs();
@@ -954,26 +1019,32 @@ export class JwstNebularModal {
         body: JSON.stringify(body),
         signal: controller.signal,
       });
-      if (gen !== this.runGeneration || !this.openState) return;
-      const json = await resp.json();
-      if (gen !== this.runGeneration || !this.openState) return;
+      if (gen !== this.runGeneration || this.destroyed || !this.openState || controller.signal.aborted) return;
       if (!resp.ok) {
-        throw new Error(json.error ?? `HTTP ${resp.status}`);
+        const errBody = await resp.json().catch(() => null);
+        throw new Error(extractHttpError(errBody, resp.status, resp.statusText));
       }
-      this.result = json as JwstNebularAnalysisResult;
+      const json: unknown = await resp.json();
+      if (gen !== this.runGeneration || this.destroyed || !this.openState || controller.signal.aborted) return;
+      if (!isValidAnalysisResult(json)) {
+        throw new Error('Invalid nebular diagnostic payload');
+      }
+      this.result = json;
       this.setColdLoadingSkeletons(false);
       this.renderCards();
       this.renderCanvas();
     } catch (err) {
       if (
         gen !== this.runGeneration ||
+        this.destroyed ||
+        !this.openState ||
         controller.signal.aborted ||
-        (err instanceof DOMException && err.name === 'AbortError')
+        isAbortError(err)
       ) {
         return;
       }
       this.setColdLoadingSkeletons(false);
-      this.showError(String(err));
+      this.showError(err instanceof Error ? err.message : String(err));
     } finally {
       if (this.analyzeAbort === controller) {
         this.analyzeAbort = null;
@@ -1015,32 +1086,35 @@ export class JwstNebularModal {
         <div class="jwst-neb-card-title">Balmer Dust Extinction</div>
         <div class="jwst-neb-kv"><span class="k">Hα / Hβ (obs)</span><span class="v">${fmtNum(r.dust.observed_ha_hb, 3)}</span></div>
         <div class="jwst-neb-kv"><span class="k">E(B−V)</span><span class="v">${fmtNum(r.dust.e_b_minus_v, 3)} mag</span></div>
-        <div class="jwst-neb-kv"><span class="k">A<sub>V</sub> (R<sub>V</sub> = ${r.dust.r_v.toFixed(2)})</span><span class="v">${fmtNum(r.dust.a_v_mag, 3)} mag</span></div>
+        <div class="jwst-neb-kv"><span class="k">A<sub>V</sub> (R<sub>V</sub> = ${fmtNum(r.dust.r_v, 2)})</span><span class="v">${fmtNum(r.dust.a_v_mag, 3)} mag</span></div>
         <div class="jwst-neb-kv"><span class="k">Dereddening</span><span class="v">${r.dust.applied ? 'Applied' : 'Off'}</span></div>
       </div>
       <div class="jwst-neb-card">
         <div class="jwst-neb-card-title">Direct T<sub>e</sub> &amp; Electron Density n<sub>e</sub></div>
-        <div class="jwst-neb-kv"><span class="k">T<sub>e</sub>([O III])</span><span class="v">${te ? `${Math.round(te.te_oiii_k).toLocaleString()} K` : 'No λ4363'}</span></div>
-        <div class="jwst-neb-kv"><span class="k">12 + log<sub>10</sub>(O/H)<sub>direct</sub></span><span class="v">${te ? `${te.direct_12_plus_log_oh.toFixed(3)} (${te.z_over_zsun.toFixed(2)} Z<sub>⊙</sub>)` : 'N/A'}</span></div>
-        <div class="jwst-neb-kv"><span class="k">n<sub>e</sub>([S II])</span><span class="v">${r.ne_sii ? `${Math.round(r.ne_sii.ne_cm3)} cm<sup>−3</sup>` : 'N/A'}</span></div>
-        <div class="jwst-neb-kv"><span class="k">n<sub>e</sub>([O II])</span><span class="v">${r.ne_oii ? `${Math.round(r.ne_oii.ne_cm3)} cm<sup>−3</sup>` : 'N/A'}</span></div>
+        <div class="jwst-neb-kv"><span class="k">T<sub>e</sub>([O III])</span><span class="v">${te && Number.isFinite(te.te_oiii_k) ? `${Math.round(te.te_oiii_k).toLocaleString()} K` : 'No λ4363'}</span></div>
+        <div class="jwst-neb-kv"><span class="k">12 + log<sub>10</sub>(O/H)<sub>direct</sub></span><span class="v">${te ? `${fmtNum(te.direct_12_plus_log_oh, 3)} (${fmtNum(te.z_over_zsun, 2)} Z<sub>⊙</sub>)` : 'N/A'}</span></div>
+        <div class="jwst-neb-kv"><span class="k">n<sub>e</sub>([S II])</span><span class="v">${r.ne_sii && Number.isFinite(r.ne_sii.ne_cm3) ? `${Math.round(r.ne_sii.ne_cm3)} cm<sup>−3</sup>` : 'N/A'}</span></div>
+        <div class="jwst-neb-kv"><span class="k">n<sub>e</sub>([O II])</span><span class="v">${r.ne_oii && Number.isFinite(r.ne_oii.ne_cm3) ? `${Math.round(r.ne_oii.ne_cm3)} cm<sup>−3</sup>` : 'N/A'}</span></div>
       </div>
       <div class="jwst-neb-card">
         <div class="jwst-neb-card-title">Strong-Line Metallicity &amp; Ionization</div>
-        <div class="jwst-neb-kv"><span class="k">O3N2 (PP04 / Marino+13)</span><span class="v">${sl.oh_o3n2_pp04.toFixed(2)} / ${sl.oh_o3n2_marino13.toFixed(2)}</span></div>
-        <div class="jwst-neb-kv"><span class="k">N2 (PP04 linear)</span><span class="v">${sl.oh_n2_pp04_linear.toFixed(2)}</span></div>
-        <div class="jwst-neb-kv"><span class="k">R<sub>23</sub> (Sanders+24)</span><span class="v">${sl.oh_r23_sanders24 !== null ? sl.oh_r23_sanders24.toFixed(2) : 'N/A'}</span></div>
+        <div class="jwst-neb-kv"><span class="k">O3N2 (PP04 / Marino+13)</span><span class="v">${fmtNum(sl.oh_o3n2_pp04, 2)} / ${fmtNum(sl.oh_o3n2_marino13, 2)}</span></div>
+        <div class="jwst-neb-kv"><span class="k">N2 (PP04 linear)</span><span class="v">${fmtNum(sl.oh_n2_pp04_linear, 2)}</span></div>
+        <div class="jwst-neb-kv"><span class="k">R<sub>23</sub> (Sanders+24)</span><span class="v">${fmtNum(sl.oh_r23_sanders24, 2)}</span></div>
         <div class="jwst-neb-kv"><span class="k">log<sub>10</sub> U (from O<sub>32</sub>)</span><span class="v">${fmtNum(sl.log_u_o32, 2, true)}</span></div>
       </div>
     `;
   }
 
   private renderCanvas(): void {
+    if (!this.canvas) return;
     const r = this.result;
     const rect = this.canvas.parentElement?.getBoundingClientRect();
-    const width = Math.max(320, Math.floor(rect?.width ?? 640));
-    const height = Math.max(240, Math.floor(rect?.height ?? 360));
-    const dpr = window.devicePixelRatio || 1;
+    const rawW = rect && Number.isFinite(rect.width) ? rect.width : 640;
+    const rawH = rect && Number.isFinite(rect.height) ? rect.height : 360;
+    const width = Math.max(320, Math.floor(rawW));
+    const height = Math.max(240, Math.floor(rawH));
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
     this.canvas.width = Math.floor(width * dpr);
     this.canvas.height = Math.floor(height * dpr);
     const ctx = this.canvas.getContext('2d');
@@ -1139,19 +1213,28 @@ export class JwstNebularModal {
     ctx.rect(pad.l, pad.t, pw, ph);
     ctx.clip();
 
-    const drawCurve = (pts: CurvePoint[], color: string, dash: number[] = []) => {
-      if (pts.length < 2) return;
+    const drawCurve = (pts: CurvePoint[] | undefined, color: string, dash: number[] = []) => {
+      if (!Array.isArray(pts) || pts.length < 2) return;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = 2;
       ctx.setLineDash(dash);
       ctx.beginPath();
-      pts.forEach((p, idx) => {
+      let started = false;
+      for (const p of pts) {
+        if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+          started = false;
+          continue;
+        }
         const px = sx(p.x);
         const py = sy(p.y);
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     };
@@ -1188,19 +1271,20 @@ export class JwstNebularModal {
     }
 
     // Plot curated benchmarks
-    for (const b of r.benchmarks) {
+    for (const b of Array.isArray(r.benchmarks) ? r.benchmarks : []) {
       let bx: number | null = b.log_nii_ha;
       let by: number | null = b.log_oiii_hb;
       if (this.activeTab === 'vo87_sii') bx = b.log_sii_ha;
       else if (this.activeTab === 'vo87_oi') bx = b.log_oi_ha;
       else if (this.activeTab === 'whan') by = b.log_ew_halpha;
-      if (bx === null || by === null) continue;
+      if (bx === null || by === null || !Number.isFinite(bx) || !Number.isFinite(by)) continue;
 
       const px = sx(bx);
       const py = sy(by);
+      const zVal = Number.isFinite(b.redshift) ? b.redshift : 0;
       ctx.beginPath();
-      ctx.arc(px, py, b.redshift > 4 ? 4.5 : 3.5, 0, Math.PI * 2);
-      ctx.fillStyle = b.redshift > 4 ? jwstColor : benchColor;
+      ctx.arc(px, py, zVal > 4 ? 4.5 : 3.5, 0, Math.PI * 2);
+      ctx.fillStyle = zVal > 4 ? jwstColor : benchColor;
       ctx.fill();
     }
 
@@ -1211,7 +1295,7 @@ export class JwstNebularModal {
     else if (this.activeTab === 'vo87_oi') tx = r.diagnostics.log_oi_ha;
     else if (this.activeTab === 'whan') ty = r.diagnostics.log_ew_halpha;
 
-    if (tx !== null && ty !== null) {
+    if (tx !== null && ty !== null && Number.isFinite(tx) && Number.isFinite(ty)) {
       const px = sx(tx);
       const py = sy(ty);
       ctx.strokeStyle = targetColor;
@@ -1263,12 +1347,18 @@ export class JwstNebularModal {
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.close({ silent: true });
+    this._unbindRovingTablists();
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
     this.unsubscribeTheme?.();
     this.unsubscribeTheme = null;
+    this.result = null;
+    this.presets = [];
     this.el.remove();
   }
 }
