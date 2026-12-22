@@ -386,7 +386,7 @@ export function createGalaxyPicker(els, opts) {
     }
     msgEl.textContent = simFilter !== "all" && SIM_META[simFilter]
       ? SIM_META[simFilter].msg
-      : "TNG50, TNG100, TNG300, Illustris, FIRE-2, SIMBA, Auriga, AGORA and CAMELS z = 0 galaxies";
+      : "TNG50, TNG100, TNG300, Illustris, FIRE-2, SIMBA, Auriga, AGORA, CAMELS and DREAMS z = 0 galaxies";
   }
   els.head.innerHTML = COLS.map(([k, lab, tip]) => `<button type="button" class="gxs" data-sort="${k}" data-tip="${esc(tip)}" aria-sort="none">${lab}<b aria-hidden="true"></b></button>`).join("") + "<span></span>";
   function row(e, i, cur) {
