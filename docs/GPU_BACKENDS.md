@@ -19,7 +19,7 @@ The rules below are for the overlay. The splat engines pick their own backend an
 
 ## When the overlay turns on
 
-All of these must hold. The text in quotes is the tooltip of the disabled button.
+All of these must hold. The text in quotes is the tooltip of the disabled switch.
 
 1. The page has `navigator.gpu` and the browser gives an adapter. "WebGPU is not available here"
 2. The adapter is a hardware one. The page asks for it when the 3D view loads and refuses the browser's software
@@ -81,7 +81,7 @@ machine. No hardware GPU and no Mac has been measured yet.
 | Firefox, Windows | yes, since 141 [1] | can turn on | inferred |
 | Firefox, macOS on Apple silicon | since 145 on macOS 26, since 147 on all versions [1] | can turn on | inferred |
 | Firefox, Intel Mac and Linux | Nightly only [1] | off in release builds | inferred |
-| Headless Chrome 156, Linux, no GPU | yes, software adapter `google swiftshader` | refused when the view loads, button disabled | measured |
+| Headless Chrome 156, Linux, no GPU | yes, software adapter `google swiftshader` | refused when the view loads, switch disabled | measured |
 
 Sources, read 2026-12-21:
 

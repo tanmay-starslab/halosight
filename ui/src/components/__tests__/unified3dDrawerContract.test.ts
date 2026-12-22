@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
 import { settingsStore } from '../../state/settings';
+import { store } from '../../state/store';
 import { Viewport3D } from '../Viewport3D';
 
 const page = readFileSync(resolve(process.cwd(), '../portals/unified3d/index.html'), 'utf8');
@@ -137,6 +138,12 @@ describe('Viewport3D to the 3D page', () => {
         const theme = sent.find((m) => m.type === 'cgs-set-theme') as { accent?: { base?: string } } | undefined;
         assert.equal(theme?.accent?.base, document.documentElement.style.getPropertyValue('--accent'));
         assert.ok(theme?.accent?.base);
+        settingsStore.update({ accentTheme: 'sapphire', theme: 'dark' });
+        for (const flip of [() => store.patch({ theme: 'light' }), () => settingsStore.update({ theme: 'dark' }), () => settingsStore.update({ theme: 'light' })]) {
+          flip();
+          const last = sent.filter((m) => m.type === 'cgs-set-theme').at(-1) as { theme: string; accent: { base: string } };
+          assert.equal(last.accent.base, last.theme === 'light' ? '#1d4ed8' : '#60a5fa', `accent of the ${last.theme} theme`);
+        }
         settingsStore.update({ gpuTier: 'low' });
         settingsStore.update({ gpuTier: 'high' });
         assert.deepEqual(sent.filter((m) => m.type === 'cgs:set-local-resolution').map((m) => m.n), [128, 256]);

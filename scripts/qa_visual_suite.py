@@ -9189,7 +9189,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 "iframe_middle_dots": iframe_dots,
                             }
 
-                        frame.locator("#v3d-advanced > summary").click(timeout=10000)
+                        frame.evaluate("() => { const d = document.getElementById('v3d-advanced'); if (d) d.open = true; }")
                         for mode_val in ("clipmap", "voronoi", "slice"):
                             btn_loc = frame.locator(f"[data-v3d-render-mode='{mode_val}']").first
                             btn_loc.wait_for(state="visible", timeout=10000)
