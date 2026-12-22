@@ -14,7 +14,8 @@ Help, Copy Diagnostics prints a `3D tier:` line: the tier, why, the GPU name and
 
 ## Override it
 
-- Desktop app: Settings, 3D Quality Tier (Auto, Low, Mid, High). It applies when the next galaxy loads.
+- App: Settings > 3D and GPU > 3D Quality Tier (Auto, Low, Mid, High). It applies to the next load.
+- Low also loads local snapshots on a 128³ grid. Auto, Mid and High ask for 256³.
 - Web: add `?tier=low`, `?tier=mid` or `?tier=high` to the portal or unified 3D URL.
 - `?gpu=lite` and `?gpu=full` still force the constrained or the desktop profile.
 

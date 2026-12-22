@@ -1388,6 +1388,8 @@ export class Viewport3D {
     });
 
     this.unsubSettings = settingsStore.subscribe((_settings, changed) => {
+      // A new quality tier replaces an earlier 128/256 pick in the 3D panel.
+      if (changed.has('gpuTier')) this.localVizN = null;
       if (
         changed.has('rendererPreference') ||
         changed.has('fpsCap') ||
@@ -1467,7 +1469,7 @@ export class Viewport3D {
     if (isLocal) {
       return {
         mode: 'local',
-        n: this.localVizN,
+        n: this.localVizN ?? (settingsStore.get().gpuTier === 'low' ? 128 : 256),
         model: state.cloudyModel,
         viz_base: null,
         manifest_url: null,

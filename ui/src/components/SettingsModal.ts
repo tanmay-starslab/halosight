@@ -68,7 +68,6 @@ import {
   type IonizationTableId,
   type LsfMode,
   type MathTypographyMode,
-  type RendererPreference,
   type GpuTierChoice,
   type StudioSettings,
   type SvoBrickBudgetMb,
@@ -98,7 +97,6 @@ import { RESET_DISPLAY_EVENT } from '../state/displayPrefs';
 import {
   FPS_CAP_OPTIONS,
   IONIZATION_TABLE_OPTIONS,
-  RENDERER_OPTIONS,
   activeLayoutPresetId,
   backendUpstreamState,
   controlState,
@@ -212,9 +210,16 @@ function rowSettingKeys(row: HTMLElement): string[] {
   return [...keys];
 }
 
+/** Older versions stored a renderer choice here: auto and webgpu allow the overlay, webgl2 and cpu do not. */
+function webGpuOverlayAllowed(s: StudioSettings, powerSave = false): boolean {
+  return effectiveRendererPreference(s.rendererPreference, powerSave) !== 'webgl2';
+}
+
 /** Compares what is stored, not what Power-Save or a missing WebGPU leaves in effect. */
 function isSettingModified(key: string, cur: StudioSettings, def: StudioSettings): boolean {
   const field = AI_PROFILE_KEYS[key];
+  // An on/off switch over the four values older versions stored.
+  if (key === 'rendererPreference') return !webGpuOverlayAllowed(cur);
   if (field) return cur.aiProfiles[cur.aiProvider]?.[field] !== def.aiProfiles[cur.aiProvider]?.[field];
   return JSON.stringify(cur[key as keyof StudioSettings]) !== JSON.stringify(def[key as keyof StudioSettings]);
 }
@@ -1536,10 +1541,10 @@ export class SettingsModal {
 
               <div class="settings-group">
                 <div class="settings-group-heading">Quality</div>
-                <div class="settings-row" data-search-row data-search-keywords="gpu tier quality stars dust resolution mac apple low mid high">
+                <div class="settings-row" data-search-row data-search-keywords="gpu tier quality stars dust resolution local snapshot grid 128 256 mac apple low mid high">
                   <div class="settings-row-text">
                     <div class="settings-row-title">3D Quality Tier</div>
-                    <div class="settings-row-sub">Auto lets the viewer decide from your device. Applies when the next galaxy loads. Copy Diagnostics shows the tier in use.</div>
+                    <div class="settings-row-sub">Auto follows your device. Low loads local snapshots on a 128³ grid, the other tiers on 256³. Applies to the next load. Copy Diagnostics shows the tier in use.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="3D quality tier">
                     <button type="button" class="segmented-btn active" data-setting-seg="gpuTier" data-value="auto">Auto</button>
@@ -1549,17 +1554,20 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row" data-search-row data-search-keywords="renderer webgpu webgl2 cpu backend gpu">
+                <div class="settings-row" data-search-row data-search-keywords="webgpu overlay renderer webgl2 backend gpu refined bricks">
                   <div class="settings-row-text">
-                    <div class="settings-row-title">Renderer Preference</div>
-                    <div class="settings-row-sub">Preferred 3D volume raymarcher backend.</div>
+                    <div class="settings-row-title">Allow WebGPU Overlay</div>
+                    <div class="settings-row-sub">WebGL2 draws the 3D view. When on, the 3D panel can add refined bricks with WebGPU.</div>
                   </div>
-                  <div class="segmented settings-seg" role="group" aria-label="Renderer preference">
-                    ${RENDERER_OPTIONS.map(
-                      (o) =>
-                        `<button type="button" class="segmented-btn${o.value === 'auto' ? ' active' : ''}" data-setting-seg="rendererPreference" data-value="${o.value}">${o.label}</button>`,
-                    ).join('')}
-                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked="true"
+                    class="settings-switch"
+                    data-setting="rendererPreference"
+                    data-value="webgpu"
+                    aria-label="Allow WebGPU Overlay"
+                  ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
 
                 <div class="settings-row" data-search-row data-search-keywords="svo brick budget memory vram octree lod">
@@ -2502,11 +2510,13 @@ export class SettingsModal {
         const key = btn.dataset.setting as keyof StudioSettings | undefined;
         if (!key) return;
         const cur = settingsStore.get();
-        const next = !Boolean(cur[key]);
+        const next = key === 'rendererPreference' ? !webGpuOverlayAllowed(cur) : !cur[key];
         if (key !== 'soundEnabled') {
           uisfx.play(next ? 'toggle-on' : 'toggle-off');
         }
-        settingsStore.update({ [key]: next } as Partial<StudioSettings>);
+        settingsStore.update(
+          key === 'rendererPreference' ? { rendererPreference: next ? 'auto' : 'webgl2' } : ({ [key]: next } as Partial<StudioSettings>),
+        );
       });
     });
 
@@ -2568,9 +2578,6 @@ export class SettingsModal {
             break;
           case 'defaultScale':
             settingsStore.update({ defaultScale: val as ScaleId });
-            break;
-          case 'rendererPreference':
-            settingsStore.update({ rendererPreference: val as RendererPreference });
             break;
           case 'svoBrickBudgetMb':
             settingsStore.update({ svoBrickBudgetMb: Number(val) as SvoBrickBudgetMb });
@@ -4227,7 +4234,7 @@ export class SettingsModal {
       .querySelectorAll<HTMLButtonElement>('[data-setting], [data-setting-seg]')
       .forEach((btn) => {
         const key = btn.dataset.setting ?? btn.dataset.settingSeg ?? '';
-        const st = controlState(rules, key, btn.dataset.settingSeg ? btn.dataset.value : undefined);
+        const st = controlState(rules, key, btn.dataset.value);
         if (st.disabled) {
           btn.setAttribute('aria-disabled', 'true');
           btn.dataset.tooltip = st.reason;
@@ -4270,12 +4277,13 @@ export class SettingsModal {
       'showPerfFooter',
       'soundEnabled',
       'powerSaveMode',
+      'rendererPreference',
       'terminalAutoSaveArtifacts',
     ];
     for (const key of boolKeys) {
       const btn = this.el.querySelector<HTMLButtonElement>(`[data-setting="${key}"]`);
       if (!btn) continue;
-      const val = Boolean(settings[key]);
+      const val = key === 'rendererPreference' ? webGpuOverlayAllowed(settings, settings.powerSaveMode) : Boolean(settings[key]);
       btn.setAttribute('aria-checked', String(val));
       btn.classList.toggle('is-checked', val);
     }
@@ -4309,7 +4317,6 @@ export class SettingsModal {
     syncSeg('uiDensity', settings.uiDensity);
     syncSeg('fontScale', String(settings.fontScale));
     syncSeg('defaultScale', settings.defaultScale);
-    syncSeg('rendererPreference', effectiveRendererPreference(settings.rendererPreference, settings.powerSaveMode));
     syncSeg('svoBrickBudgetMb', String(settings.svoBrickBudgetMb));
     syncSeg('fpsCap', String(effectiveFpsCap(settings.fpsCap, settings.powerSaveMode)));
     syncSeg('defaultCameraProjection', settings.defaultCameraProjection);

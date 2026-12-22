@@ -37,7 +37,7 @@
  "defaultInstrument": "HIRES",
  "lsfMode": "gaussian",
  "velocityFrame": "observed",
- "ionizationTable": "fg20",
+ "ionizationTable": "cie",
  "continuumOrder": 3,
  "cosmologyPreset": "tng",
  "cacheQuotaMb": 2048,

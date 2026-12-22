@@ -3,8 +3,10 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
+import { Viewport3D } from '../Viewport3D';
 import { SettingsModal, type SettingsTabId } from '../SettingsModal';
 import { SETTINGS_STORAGE_KEY, SettingsStore, getDefaultSettings, settingsStore } from '../../state/settings';
+import { store } from '../../state/store';
 
 async function withModal(fn: (el: HTMLElement, modal: SettingsModal) => void | Promise<void>): Promise<void> {
   await withDom(async ({ document }) => {
@@ -177,7 +179,7 @@ describe('Settings reset per row', () => {
   it('every row loaded from a 0.9.4 blob can be reset on its own, back to the defaults', async () => {
     await withModal((el) => {
       const { schema, schemaVersion, backendModeByToolkit, aiUseServerEnv, ...saved } = JSON.parse(BLOB_094);
-      settingsStore.update(saved);
+      settingsStore.update({ ...saved, rendererPreference: 'cpu' });
       const buttons = Array.from(el.querySelectorAll<HTMLElement>('[data-search-row].is-modified .settings-row-reset'));
       assert.equal(buttons.length, el.querySelectorAll('[data-search-row].is-modified').length - 1, 'all but Base URL, which has its own');
       assert.ok(buttons.length >= 45, String(buttons.length));
@@ -218,6 +220,63 @@ describe('Settings reset per row', () => {
       btn.click();
       const s = settingsStore.get();
       assert.deepEqual([s.workspaceLayoutPreset, s.uiDensity, s.defaultSpectraSplitPct], ['balanced', 'standard', 58]);
+    });
+  });
+});
+
+describe('3D and GPU settings', () => {
+  it('Allow WebGPU Overlay reads the four values older versions stored and only writes on a click', async () => {
+    await withModal(async (el) => {
+      Object.defineProperty(navigator, 'gpu', { configurable: true, value: {} });
+      try {
+        const sw = el.querySelector<HTMLElement>('[data-setting="rendererPreference"]')!;
+        for (const [stored, on] of [['auto', true], ['webgpu', true], ['webgl2', false], ['cpu', false]] as const) {
+          settingsStore.update({ rendererPreference: stored });
+          assert.equal(sw.getAttribute('aria-checked'), String(on), stored);
+          assert.equal(sw.closest('[data-search-row]')!.classList.contains('is-modified'), !on, stored);
+          assert.equal(settingsStore.get().rendererPreference, stored, 'showing the row must not rewrite the value');
+        }
+        sw.click();
+        assert.equal(settingsStore.get().rendererPreference, 'auto');
+        sw.click();
+        assert.equal(settingsStore.get().rendererPreference, 'webgl2');
+        settingsStore.update({ rendererPreference: 'auto', powerSaveMode: true });
+        assert.equal(sw.getAttribute('aria-checked'), 'false');
+        assert.equal(sw.getAttribute('aria-disabled'), 'true');
+      } finally {
+        delete (navigator as unknown as Record<string, unknown>).gpu;
+      }
+    });
+  });
+
+  it('the 3D page refuses the overlay while the switch is off', () => {
+    const page = readFileSync(resolve(process.cwd(), '../portals/unified3d/index.html'), 'utf8');
+    assert.match(page, /webgpuAllowed = msg\.rendererPreference !== "webgl2" && msg\.rendererPreference !== "cpu";\s+scheduleView3dRules\(\);/);
+    assert.match(page, /if \(!webgpuAllowed\) rules\.webgpu = "Turn on Allow WebGPU Overlay in Settings first";/);
+  });
+
+  it('Low asks for a 128 grid for local snapshots, every other tier for 256', async () => {
+    await withDom(({ document }) => {
+      settingsStore.reset();
+      const vp = new Viewport3D();
+      document.body.appendChild(vp.el);
+      const inner = vp as unknown as { buildParams(s: unknown): Record<string, unknown>; localVizN: number | null };
+      const state = store.get();
+      const local = { ...state, activeObject: { ...state.activeObject, vizBaseUrl: undefined, vizManifestUrl: undefined } };
+      try {
+        for (const [tier, n] of [['auto', 256], ['low', 128], ['mid', 256], ['high', 256]] as const) {
+          settingsStore.update({ gpuTier: tier });
+          const p = inner.buildParams(local);
+          assert.equal(p.mode, 'local');
+          assert.equal(p.n, n, tier);
+        }
+        inner.localVizN = 128;
+        settingsStore.update({ gpuTier: 'mid' });
+        assert.equal(inner.buildParams(local).n, 256, 'a new tier replaces an earlier pick in the 3D panel');
+      } finally {
+        vp.dispose();
+        settingsStore.reset();
+      }
     });
   });
 });
