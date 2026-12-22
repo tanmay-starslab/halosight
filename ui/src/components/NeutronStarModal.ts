@@ -6,15 +6,47 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
-import { downloadTextFile } from '../lib/exportUtils';
+import { downloadTextFile, sanitizeExportFilename } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { fmtSci } from '../utils/safeFormat';
+import { fmtSci, safeFixed } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type NeutronStarTabId = 'tov' | 'interior' | 'pulsar' | 'radio';
 export type EosPresetId = 'sly4' | 'ap4' | 'mpa1' | 'h4' | 'dd2';
+
+const NEUTRON_STAR_TAB_IDS = new Set<NeutronStarTabId>(['tov', 'interior', 'pulsar', 'radio']);
+const EOS_PRESET_IDS = new Set<EosPresetId>(['sly4', 'ap4', 'mpa1', 'h4', 'dd2']);
+const EXPORT_FORMATS = new Set<'csv' | 'latex' | 'bibtex'>(['csv', 'latex', 'bibtex']);
+const MAX_WATERFALL_DIM = 2048;
+const MAX_ERROR_TEXT_LEN = 240;
+
+function clampFinite(raw: unknown, min: number, max: number, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.max(min, Math.min(max, raw));
+}
+
+function truncateErrorText(raw: string): string {
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  if (compact.length <= MAX_ERROR_TEXT_LEN) return compact;
+  return `${compact.slice(0, MAX_ERROR_TEXT_LEN - 1)}…`;
+}
+
+function extractHttpErrorMessage(status: number, text: string): string {
+  const code = Number.isFinite(status) ? Math.trunc(status) : 0;
+  try {
+    const parsed = JSON.parse(text) as { error?: unknown };
+    if (typeof parsed?.error === 'string' && parsed.error.trim().length > 0) {
+      return `HTTP ${code}: ${truncateErrorText(parsed.error)}`;
+    }
+  } catch {
+    // Plain text error body
+  }
+  const clean = truncateErrorText(typeof text === 'string' ? text : '');
+  return clean ? `HTTP ${code}: ${clean}` : `HTTP ${code}`;
+}
 
 interface EosPresetSpec {
   id: EosPresetId;
@@ -224,7 +256,7 @@ function fmtDurationMs(ms: number): string {
 }
 
 function plasmaRgb(tRaw: number, isLight: boolean): [number, number, number] {
-  const t = Math.max(0, Math.min(1, tRaw));
+  const t = Number.isFinite(tRaw) ? Math.max(0, Math.min(1, tRaw)) : 0;
   const stops: Array<[number, number, number]> = isLight
     ? [
         [248, 248, 245],
@@ -294,7 +326,10 @@ export class NeutronStarModal {
   private data: NeutronStarResult | null = null;
   private benchmarks: NeutronStarBenchmarksBundle | null = null;
   private fetchTimer: number | null = null;
+  private renderRafId: number | null = null;
   private reqSeq = 0;
+  private benchReqSeq = 0;
+  private destroyed = false;
 
   private pulsarHitTargets: PulsarHitTarget[] = [];
 
@@ -320,7 +355,9 @@ export class NeutronStarModal {
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
   private unsubStore: (() => void) | null = null;
+  private _unbindBackdropGuard: (() => void) | null = null;
 
   constructor(private opts: NeutronStarModalOptions = {}) {
     this.el = document.createElement('div');
@@ -330,8 +367,8 @@ export class NeutronStarModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && changed.has('theme')) {
-        this.renderActiveTabVisuals();
+      if (!this.destroyed && this.openFlag && changed?.has('theme')) {
+        this.scheduleRenderActiveTabVisuals();
       }
     });
   }
@@ -341,36 +378,46 @@ export class NeutronStarModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (this.openFlag) return;
+    if (this.destroyed || this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (!this.openFlag) return;
+        this.close();
+      },
+    })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     if (!this.benchmarks) {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.cancelPendingRequests();
+    this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.cancelPendingRequests();
     this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.detachResizeObserver();
     this.opts.onClose?.();
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
+    this.destroyed = true;
     this.openFlag = false;
+    this._unbindRovingTablists();
+    this._unbindBackdropGuard?.();
+    this._unbindBackdropGuard = null;
+    this.el.setAttribute('aria-hidden', 'true');
+    this.el.classList.remove('open');
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.cancelPendingRequests();
@@ -388,20 +435,44 @@ export class NeutronStarModal {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
+    if (this.renderRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.renderRafId);
+    }
+    this.renderRafId = null;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.benchAbortCtrl?.abort();
     this.benchAbortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
+    this.benchReqSeq += 1;
+  }
+
+  private scheduleRenderActiveTabVisuals(): void {
+    if (this.destroyed || !this.openFlag) return;
+    if (this.renderRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.renderRafId);
+      this.renderRafId = null;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.renderRafId = requestAnimationFrame(() => {
+        this.renderRafId = null;
+        if (this.destroyed || !this.openFlag) return;
+        this.renderActiveTabVisuals();
+      });
+    } else {
+      this.renderActiveTabVisuals();
+    }
   }
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="ns-card" role="dialog" aria-modal="true" aria-label="Neutron Star EoS, NICER M-R and Pulsar Observatory">
+      <div class="ns-card" role="dialog" aria-modal="true" aria-labelledby="ns-studio-title">
         <div class="ns-header">
           <div class="ns-header-left">
             <span class="ns-header-icon">${iconSvg('star', 14)}</span>
-            <h2 class="ns-title">Neutron Star EoS, NICER M-R &amp; Pulsar Observatory</h2>
+            <h2 id="ns-studio-title" class="ns-title">Neutron Star EoS, NICER M-R &amp; Pulsar Observatory</h2>
             <span class="ns-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="ns-header-controls">
@@ -426,16 +497,16 @@ export class NeutronStarModal {
         </div>
 
         <div class="ns-tabs" role="tablist" aria-label="Neutron Star Observatory Views">
-          <button class="ns-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="tov" data-cursor="pointer">
+          <button id="ns-tab-tov" class="ns-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="ns-panel-tov" data-tab="tov" data-cursor="pointer">
             1. TOV Mass-Radius &amp; NICER Constraints
           </button>
-          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="interior" data-cursor="pointer">
+          <button id="ns-tab-interior" class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="ns-panel-interior" data-tab="interior" data-cursor="pointer">
             2. Interior Structure &amp; Nuclear EoS
           </button>
-          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="pulsar" data-cursor="pointer">
+          <button id="ns-tab-pulsar" class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="ns-panel-pulsar" data-tab="pulsar" data-cursor="pointer">
             3. Pulsar P-Pdot &amp; Magnetar Plane
           </button>
-          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="radio" data-cursor="pointer">
+          <button id="ns-tab-radio" class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="ns-panel-radio" data-tab="radio" data-cursor="pointer">
             4. Dispersed Radio Pulse &amp; EoS Scorecard
           </button>
         </div>
@@ -527,7 +598,7 @@ export class NeutronStarModal {
             <div class="ns-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: TOV Mass-Radius & NICER Constraints -->
-            <section class="ns-panel active" data-panel="tov">
+            <section id="ns-panel-tov" class="ns-panel active" role="tabpanel" aria-labelledby="ns-tab-tov" data-panel="tov">
               <div class="ns-grid-2">
                 <div class="ns-canvas-card">
                   <div class="ns-card-head">
@@ -551,7 +622,7 @@ export class NeutronStarModal {
             </section>
 
             <!-- Tab 2: Interior Structure & Nuclear EoS -->
-            <section class="ns-panel" data-panel="interior">
+            <section id="ns-panel-interior" class="ns-panel" role="tabpanel" aria-labelledby="ns-tab-interior" data-panel="interior">
               <div class="ns-grid-2">
                 <div class="ns-canvas-card">
                   <div class="ns-card-head">
@@ -575,7 +646,7 @@ export class NeutronStarModal {
             </section>
 
             <!-- Tab 3: Pulsar P-Pdot & Magnetar Plane -->
-            <section class="ns-panel" data-panel="pulsar">
+            <section id="ns-panel-pulsar" class="ns-panel" role="tabpanel" aria-labelledby="ns-tab-pulsar" data-panel="pulsar">
               <div class="ns-grid-2">
                 <div class="ns-canvas-card">
                   <div class="ns-card-head">
@@ -623,7 +694,7 @@ export class NeutronStarModal {
             </section>
 
             <!-- Tab 4: Dispersed Radio Pulse & EoS Scorecard -->
-            <section class="ns-panel" data-panel="radio">
+            <section id="ns-panel-radio" class="ns-panel" role="tabpanel" aria-labelledby="ns-tab-radio" data-panel="radio">
               <div class="ns-grid-2">
                 <div class="ns-stack-col">
                   <div class="ns-canvas-card">
@@ -734,15 +805,14 @@ export class NeutronStarModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this._unbindBackdropGuard = bindBackdropClickGuard(this.el, () => {
+      this.close();
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
 
     this.el.querySelector('[data-action="reset"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       this.eosPreset = 'sly4';
       this.stiffnessScale = 1.0;
@@ -766,20 +836,25 @@ export class NeutronStarModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const tab = btn.dataset.tab as NeutronStarTabId;
-        if (!tab || tab === this.activeTab) return;
+        if (!tab || !NEUTRON_STAR_TAB_IDS.has(tab) || tab === this.activeTab) return;
         uisfx.play('click');
         this.setActiveTab(tab);
       });
     });
 
     this.eosSelect.addEventListener('change', () => {
-      this.eosPreset = this.eosSelect.value as EosPresetId;
+      if (this.destroyed) return;
+      const next = this.eosSelect.value as EosPresetId;
+      if (!EOS_PRESET_IDS.has(next)) return;
+      this.eosPreset = next;
       uisfx.play('click');
       void this.fetchAnalysis();
     });
 
     this.pulsarSelect.addEventListener('change', () => {
+      if (this.destroyed || !this.pulsarSelect.value) return;
       this.selectPulsarById(this.pulsarSelect.value, true);
     });
 
@@ -787,29 +862,33 @@ export class NeutronStarModal {
       const input = this.el.querySelector<HTMLInputElement>(`input[data-param="${param}"]`);
       if (!input) return;
       input.addEventListener('input', () => {
-        onValue(parseFloat(input.value));
+        if (this.destroyed) return;
+        const parsed = parseFloat(input.value);
+        if (!Number.isFinite(parsed)) return;
+        onValue(parsed);
         this.syncSliderReadouts();
         this.scheduleFetch();
       });
     };
 
     bindSlider('stiffness', (v) => {
-      this.stiffnessScale = v;
+      this.stiffnessScale = clampFinite(v, 0.75, 1.35, this.stiffnessScale);
     });
     bindSlider('targetMass', (v) => {
-      this.targetMass = v;
+      this.targetMass = clampFinite(v, 1.0, 2.3, this.targetMass);
     });
     bindSlider('dm', (v) => {
-      this.dmPcCm3 = v;
+      this.dmPcCm3 = clampFinite(v, 2, 1500, this.dmPcCm3);
     });
     bindSlider('pulseWidth', (v) => {
-      this.pulseWidthMs = v;
+      this.pulseWidthMs = clampFinite(v, 0.5, 15.0, this.pulseWidthMs);
     });
 
     const bindToggle = (name: string, setter: (v: boolean) => void) => {
       const input = this.el.querySelector<HTMLInputElement>(`input[data-toggle="${name}"]`);
       if (!input) return;
       input.addEventListener('change', () => {
+        if (this.destroyed) return;
         setter(input.checked);
         this.renderActiveTabVisuals();
       });
@@ -827,13 +906,24 @@ export class NeutronStarModal {
 
     // Clickable P-Pdot canvas to pick pulsars directly
     this.ppdotCanvas.addEventListener('click', (e) => {
-      if (this.pulsarHitTargets.length === 0) return;
+      if (this.destroyed || this.pulsarHitTargets.length === 0) return;
       const rect = this.ppdotCanvas.getBoundingClientRect();
+      if (
+        !Number.isFinite(rect.width) ||
+        !Number.isFinite(rect.height) ||
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        !Number.isFinite(e.clientX) ||
+        !Number.isFinite(e.clientY)
+      ) {
+        return;
+      }
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
       let bestId: string | null = null;
       let bestDist2 = 18 * 18;
       for (const hit of this.pulsarHitTargets) {
+        if (!Number.isFinite(hit.x) || !Number.isFinite(hit.y)) continue;
         const dx = hit.x - cx;
         const dy = hit.y - cy;
         const d2 = dx * dx + dy * dy;
@@ -849,11 +939,12 @@ export class NeutronStarModal {
   }
 
   private selectPulsarById(id: string, syncDm: boolean): void {
+    if (this.destroyed || !id) return;
     this.pulsarId = id;
-    if (syncDm && this.benchmarks) {
-      const found = this.benchmarks.pulsars.find((p) => p.id === id);
-      if (found) {
-        this.dmPcCm3 = Math.max(2, Math.min(1500, found.dm_pc_cm3));
+    if (syncDm && Array.isArray(this.benchmarks?.pulsars)) {
+      const found = this.benchmarks.pulsars.find((p) => p && p.id === id);
+      if (found && Number.isFinite(found.dm_pc_cm3)) {
+        this.dmPcCm3 = clampFinite(found.dm_pc_cm3, 2, 1500, this.dmPcCm3);
       }
     }
     this.syncControlsToState();
@@ -862,11 +953,11 @@ export class NeutronStarModal {
   }
 
   private syncControlsToState(): void {
-    this.eosSelect.value = this.eosPreset;
-    this.pulsarSelect.value = this.pulsarId;
+    if (this.eosSelect) this.eosSelect.value = this.eosPreset;
+    if (this.pulsarSelect) this.pulsarSelect.value = this.pulsarId;
     const setVal = (param: string, val: number) => {
       const el = this.el.querySelector<HTMLInputElement>(`input[data-param="${param}"]`);
-      if (el) el.value = String(val);
+      if (el && Number.isFinite(val)) el.value = String(val);
     };
     setVal('stiffness', this.stiffnessScale);
     setVal('targetMass', this.targetMass);
@@ -880,25 +971,26 @@ export class NeutronStarModal {
       const el = this.el.querySelector(`[data-val="${slot}"]`);
       if (el) el.innerHTML = html;
     };
-    setHtml('stiffness', `${this.stiffnessScale.toFixed(2)}x`);
-    setHtml('targetMass', `${this.targetMass.toFixed(2)} M<sub>&#9737;</sub>`);
-    setHtml('dm', `${this.dmPcCm3.toFixed(1)} pc cm<sup>-3</sup>`);
-    setHtml('pulseWidth', `${this.pulseWidthMs.toFixed(1)} ms`);
+    setHtml('stiffness', `${safeFixed(this.stiffnessScale, 2, '1.00')}x`);
+    setHtml('targetMass', `${safeFixed(this.targetMass, 2, '1.40')} M<sub>&#9737;</sub>`);
+    setHtml('dm', `${safeFixed(this.dmPcCm3, 1, '56.8')} pc cm<sup>-3</sup>`);
+    setHtml('pulseWidth', `${safeFixed(this.pulseWidthMs, 1, '2.5')} ms`);
   }
 
   private setActiveTab(tab: NeutronStarTabId): void {
+    if (!NEUTRON_STAR_TAB_IDS.has(tab)) return;
     this.activeTab = tab;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === tab);
     });
-    requestAnimationFrame(() => this.renderActiveTabVisuals());
+    this.scheduleRenderActiveTabVisuals();
   }
 
   private attachResizeObserver(): void {
     if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag) {
+      if (!this.destroyed && this.openFlag) {
         this.renderActiveTabVisuals();
       }
     });
@@ -914,35 +1006,44 @@ export class NeutronStarModal {
   }
 
   private scheduleFetch(): void {
+    if (this.destroyed) return;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
     }
     this.fetchTimer = window.setTimeout(() => {
       this.fetchTimer = null;
+      if (this.destroyed || !this.openFlag) return;
       void this.fetchAnalysis();
     }, 85);
   }
 
   private async loadBenchmarks(): Promise<void> {
+    if (this.destroyed) return;
     this.benchAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
+    const seq = ++this.benchReqSeq;
     this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/neutron-star/benchmarks`, { signal: ctrl.signal });
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.benchReqSeq) return;
       if (!res.ok) {
-        if (!this.benchmarks) this.pulsarTableBodyEl.innerHTML = '';
+        if (!this.benchmarks && this.pulsarTableBodyEl) this.pulsarTableBodyEl.innerHTML = '';
         return;
       }
       const bench = (await res.json()) as NeutronStarBenchmarksBundle;
-      if (ctrl.signal.aborted) return;
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.benchReqSeq) return;
+      if (!bench || typeof bench !== 'object' || !Array.isArray(bench.pulsars)) {
+        if (!this.benchmarks && this.pulsarTableBodyEl) this.pulsarTableBodyEl.innerHTML = '';
+        return;
+      }
       this.benchmarks = bench;
       if (this.openFlag) {
         this.renderPulsarCatalogTable();
         this.renderActiveTabVisuals();
       }
     } catch {
-      if (!ctrl.signal.aborted && !this.benchmarks) {
+      if (!this.destroyed && !ctrl.signal.aborted && seq === this.benchReqSeq && !this.benchmarks && this.pulsarTableBodyEl) {
         this.pulsarTableBodyEl.innerHTML = '';
       }
     } finally {
@@ -953,20 +1054,21 @@ export class NeutronStarModal {
   private buildRequestPayload(): Record<string, unknown> {
     return {
       eos_preset: this.eosPreset,
-      stiffness_scale: this.stiffnessScale,
-      target_mass_msun: this.targetMass,
+      stiffness_scale: clampFinite(this.stiffnessScale, 0.75, 1.35, 1.0),
+      target_mass_msun: clampFinite(this.targetMass, 1.0, 2.3, 1.4),
       pulsar_id: this.pulsarId,
-      dm_pc_cm3: this.dmPcCm3,
-      pulse_width_ms: this.pulseWidthMs,
+      dm_pc_cm3: clampFinite(this.dmPcCm3, 2, 1500, 56.77),
+      pulse_width_ms: clampFinite(this.pulseWidthMs, 0.5, 15.0, 2.5),
     };
   }
 
   private async fetchAnalysis(): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Solving TOV...';
+    if (this.statusEl) this.statusEl.textContent = 'Solving TOV...';
     this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/neutron-star/analyze`, {
@@ -976,97 +1078,153 @@ export class NeutronStarModal {
         body: JSON.stringify(this.buildRequestPayload()),
       });
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        const text = await res.text();
+        if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+        throw new Error(extractHttpErrorMessage(res.status, text));
       }
       const parsed = (await res.json()) as NeutronStarResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      this.data = parsed;
-      this.statusEl.textContent = `${parsed.eos_preset_name}, ${parsed.elapsed_ms.toFixed(1)} ms`;
-      this.updateAllReadouts();
-      requestAnimationFrame(() => this.renderActiveTabVisuals());
-    } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
-      if (!this.data) {
-        this.kpiStripEl.innerHTML = '';
-        this.pulsarDiagEl.innerHTML = '';
-        this.scorecardBodyEl.innerHTML = '';
-        this.radioReadoutEl.innerHTML = '';
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        !parsed.target_star ||
+        !parsed.active_scorecard ||
+        !parsed.selected_pulsar ||
+        !parsed.waterfall
+      ) {
+        throw new Error('Malformed TOV analysis response');
       }
-      const msg = err instanceof Error ? err.message : 'Request failed';
-      this.statusEl.textContent = `Error: ${msg}`;
+      this.data = parsed;
+      const presetName =
+        typeof parsed.eos_preset_name === 'string' && parsed.eos_preset_name.trim().length > 0
+          ? parsed.eos_preset_name
+          : this.eosPreset.toUpperCase();
+      if (this.statusEl) {
+        this.statusEl.textContent = `${presetName}, ${safeFixed(parsed.elapsed_ms, 1, '0.0')} ms`;
+      }
+      this.updateAllReadouts();
+      this.scheduleRenderActiveTabVisuals();
+    } catch (err) {
+      if (
+        this.destroyed ||
+        ctrl.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError' ||
+        seq !== this.reqSeq
+      ) {
+        return;
+      }
+      if (!this.data) {
+        if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+        if (this.pulsarDiagEl) this.pulsarDiagEl.innerHTML = '';
+        if (this.scorecardBodyEl) this.scorecardBodyEl.innerHTML = '';
+        if (this.radioReadoutEl) this.radioReadoutEl.innerHTML = '';
+      }
+      const msg = truncateErrorText(err instanceof Error ? err.message : 'Request failed');
+      if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async runExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed || !EXPORT_FORMATS.has(format)) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const res = await fetch(`${API_BASE}/api/neutron-star/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildRequestPayload(),
         }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        const text = await res.text();
+        if (this.destroyed || ctrl.signal.aborted) return;
+        throw new Error(extractHttpErrorMessage(res.status, text));
+      }
       const payload = (await res.json()) as {
         format: string;
         filename: string;
         content: string;
       };
+      if (this.destroyed || ctrl.signal.aborted) return;
+      if (!payload || typeof payload.content !== 'string') {
+        throw new Error('Malformed export response');
+      }
+      const ext = format === 'csv' ? 'csv' : format === 'latex' ? 'tex' : 'bib';
+      const filename = sanitizeExportFilename(payload.filename, `neutron_star_${this.eosPreset}.${ext}`);
       const mime =
         format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
-      downloadTextFile(payload.content, payload.filename, mime);
+      downloadTextFile(payload.content, filename, mime);
       uisfx.play('select');
       this.opts.onNotify?.(
-        `Exported ${payload.filename}`,
+        `Exported ${filename}`,
         `Neutron Star EoS (${this.eosPreset.toUpperCase()})`,
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Export failed';
+      if (
+        this.destroyed ||
+        ctrl.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError'
+      ) {
+        return;
+      }
+      const msg = truncateErrorText(err instanceof Error ? err.message : 'Export failed');
       this.opts.onNotify?.('Neutron Star Export Failed', msg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private updateAllReadouts(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.kpiStripEl) return;
 
-    const pass2m = d.active_scorecard.pass_2msun;
-    const passGw = d.active_scorecard.pass_gw170817_lambda;
-    const bRatio = d.selected_pulsar.b_surface_g / 4.414e13;
+    const pass2m = Boolean(d.active_scorecard?.pass_2msun);
+    const passGw = Boolean(d.active_scorecard?.pass_gw170817_lambda);
+    const bRatio = Number.isFinite(d.selected_pulsar?.b_surface_g)
+      ? d.selected_pulsar.b_surface_g / 4.414e13
+      : Number.NaN;
+    const bRatioText = Number.isFinite(bRatio)
+      ? bRatio >= 1
+        ? `${bRatio.toFixed(1)} B<sub>QED</sub>`
+        : `${(bRatio * 100).toFixed(1)}% B<sub>QED</sub>`
+      : '--';
 
     this.kpiStripEl.innerHTML = `
       <div class="ns-kpi ${pass2m ? 'ns-kpi-good' : 'ns-kpi-warn'}">
         <div class="ns-kpi-label">Max TOV Mass M<sub>TOV</sub></div>
-        <div class="ns-kpi-val mono">${d.m_tov_msun.toFixed(2)} M<sub>&#9737;</sub></div>
-        <div class="ns-kpi-sub">R = ${d.r_at_m_tov_km.toFixed(2)} km, ${pass2m ? 'Passes 2.01 M<sub>&#9737;</sub>' : 'Below 2.01 M<sub>&#9737;</sub>'}</div>
+        <div class="ns-kpi-val mono">${safeFixed(d.m_tov_msun, 2, '--')} M<sub>&#9737;</sub></div>
+        <div class="ns-kpi-sub">R = ${safeFixed(d.r_at_m_tov_km, 2, '--')} km, ${pass2m ? 'Passes 2.01 M<sub>&#9737;</sub>' : 'Below 2.01 M<sub>&#9737;</sub>'}</div>
       </div>
       <div class="ns-kpi ns-kpi-accent">
         <div class="ns-kpi-label">Canonical Radius R<sub>1.4</sub></div>
-        <div class="ns-kpi-val mono">${d.r_14_km.toFixed(2)} km</div>
+        <div class="ns-kpi-val mono">${safeFixed(d.r_14_km, 2, '--')} km</div>
         <div class="ns-kpi-sub">NICER: 11.36 / 12.71 km</div>
       </div>
       <div class="ns-kpi ${passGw ? 'ns-kpi-good' : 'ns-kpi-warn'}">
         <div class="ns-kpi-label">Tidal Deformability &#923;<sub>1.4</sub></div>
-        <div class="ns-kpi-val mono">${d.lambda_14.toFixed(0)}</div>
-        <div class="ns-kpi-sub">k<sub>2</sub> = ${d.k2_14.toFixed(3)}, GW170817 &#923;&#771; = ${d.lambda_tilde_gw170817.toFixed(0)}</div>
+        <div class="ns-kpi-val mono">${safeFixed(d.lambda_14, 0, '--')}</div>
+        <div class="ns-kpi-sub">k<sub>2</sub> = ${safeFixed(d.k2_14, 3, '--')}, GW170817 &#923;&#771; = ${safeFixed(d.lambda_tilde_gw170817, 0, '--')}</div>
       </div>
       <div class="ns-kpi">
-        <div class="ns-kpi-label">Target Star (${d.target_star.mass_msun.toFixed(2)} M<sub>&#9737;</sub>)</div>
-        <div class="ns-kpi-val mono">R = ${d.target_star.radius_km.toFixed(2)} km</div>
-        <div class="ns-kpi-sub">C = ${d.target_star.compactness.toFixed(3)}, z<sub>surf</sub> = ${d.target_star.surface_redshift_z.toFixed(3)}</div>
+        <div class="ns-kpi-label">Target Star (${safeFixed(d.target_star.mass_msun, 2, '--')} M<sub>&#9737;</sub>)</div>
+        <div class="ns-kpi-val mono">R = ${safeFixed(d.target_star.radius_km, 2, '--')} km</div>
+        <div class="ns-kpi-sub">C = ${safeFixed(d.target_star.compactness, 3, '--')}, z<sub>surf</sub> = ${safeFixed(d.target_star.surface_redshift_z, 3, '--')}</div>
       </div>
       <div class="ns-kpi">
         <div class="ns-kpi-label">${escapeHtml(d.selected_pulsar.common_name)}</div>
         <div class="ns-kpi-val mono">B<sub>s</sub> = ${fmtSci(d.selected_pulsar.b_surface_g, 2)} G</div>
-        <div class="ns-kpi-sub">&#964;<sub>c</sub> = ${fmtAgeYr(d.selected_pulsar.tau_c_yr)}, ${bRatio >= 1 ? `${bRatio.toFixed(1)} B<sub>QED</sub>` : `${(bRatio * 100).toFixed(1)}% B<sub>QED</sub>`}</div>
+        <div class="ns-kpi-sub">&#964;<sub>c</sub> = ${fmtAgeYr(d.selected_pulsar.tau_c_yr)}, ${bRatioText}</div>
       </div>
       <div class="ns-kpi">
         <div class="ns-kpi-label">400-1400 MHz Sweep</div>
         <div class="ns-kpi-val mono">${fmtDurationMs(d.waterfall.sweep_400_to_1400_ms)}</div>
-        <div class="ns-kpi-sub">DM ${d.dm_pc_cm3.toFixed(1)}, &#964;<sub>400</sub> = ${fmtDurationMs(d.waterfall.tau_400mhz_ms)}</div>
+        <div class="ns-kpi-sub">DM ${safeFixed(d.dm_pc_cm3, 1, '--')}, &#964;<sub>400</sub> = ${fmtDurationMs(d.waterfall.tau_400mhz_ms)}</div>
       </div>
     `;
 
@@ -1074,11 +1232,11 @@ export class NeutronStarModal {
       const el = this.el.querySelector(`[data-badge="${key}"]`);
       if (el) el.innerHTML = html;
     };
-    setBadge('mr-badge', `${escapeHtml(d.eos_preset_name)}, M<sub>TOV</sub> ${d.m_tov_msun.toFixed(2)} M<sub>&#9737;</sub>`);
-    setBadge('lambda-badge', `&#923;<sub>1.4</sub> = ${d.lambda_14.toFixed(0)} (GW170817 &le; 580)`);
-    setBadge('interior-badge', `M = ${d.target_star.mass_msun.toFixed(2)} M<sub>&#9737;</sub>, R = ${d.target_star.radius_km.toFixed(2)} km`);
-    setBadge('eos-badge', `max c<sub>s</sub><sup>2</sup>/c<sup>2</sup> = ${d.max_cs2_at_tov.toFixed(2)}`);
-    setBadge('sweep-badge', `DM ${d.dm_pc_cm3.toFixed(1)}, &#916;t = ${fmtDurationMs(d.waterfall.sweep_400_to_1400_ms)}`);
+    setBadge('mr-badge', `${escapeHtml(d.eos_preset_name)}, M<sub>TOV</sub> ${safeFixed(d.m_tov_msun, 2, '--')} M<sub>&#9737;</sub>`);
+    setBadge('lambda-badge', `&#923;<sub>1.4</sub> = ${safeFixed(d.lambda_14, 0, '--')} (GW170817 &le; 580)`);
+    setBadge('interior-badge', `M = ${safeFixed(d.target_star.mass_msun, 2, '--')} M<sub>&#9737;</sub>, R = ${safeFixed(d.target_star.radius_km, 2, '--')} km`);
+    setBadge('eos-badge', `max c<sub>s</sub><sup>2</sup>/c<sup>2</sup> = ${safeFixed(d.max_cs2_at_tov, 2, '--')}`);
+    setBadge('sweep-badge', `DM ${safeFixed(d.dm_pc_cm3, 1, '--')}, &#916;t = ${fmtDurationMs(d.waterfall.sweep_400_to_1400_ms)}`);
     setBadge('scatter-badge', `&#964;<sub>400</sub> = ${fmtDurationMs(d.waterfall.tau_400mhz_ms)}, &#964;<sub>1400</sub> = ${fmtDurationMs(d.waterfall.tau_1400mhz_ms)}`);
 
     this.renderPulsarDiagnosticsCard();
@@ -1089,11 +1247,23 @@ export class NeutronStarModal {
 
   private renderPulsarDiagnosticsCard(): void {
     const p = this.data?.selected_pulsar;
-    if (!p) return;
-    const isMagnetar = p.b_surface_g >= 4.414e13;
-    const bQeds = p.b_surface_g / 4.414e13;
+    if (!p || !this.pulsarDiagEl) return;
+    const isMagnetar = Number.isFinite(p.b_surface_g) && p.b_surface_g >= 4.414e13;
+    const bQeds = Number.isFinite(p.b_surface_g) ? p.b_surface_g / 4.414e13 : Number.NaN;
     const massNote =
-      p.mass_msun !== null ? `${p.mass_msun.toFixed(2)} M<sub>&#9737;</sub>` : 'Canonical 1.4 M<sub>&#9737;</sub>';
+      typeof p.mass_msun === 'number' && Number.isFinite(p.mass_msun)
+        ? `${p.mass_msun.toFixed(2)} M<sub>&#9737;</sub>`
+        : 'Canonical 1.4 M<sub>&#9737;</sub>';
+    const periodText = !Number.isFinite(p.period_s)
+      ? '--'
+      : p.period_s < 0.05
+        ? `${(p.period_s * 1000).toFixed(3)} ms`
+        : `${p.period_s.toFixed(4)} s`;
+    const bQedsText = !Number.isFinite(bQeds)
+      ? '--'
+      : bQeds >= 0.1
+        ? `${bQeds.toFixed(2)} B<sub>QED</sub>`
+        : `${fmtSci(bQeds, 1)} B<sub>QED</sub>`;
     this.pulsarDiagEl.innerHTML = `
       <div class="ns-diag-head">
         <div>
@@ -1105,7 +1275,7 @@ export class NeutronStarModal {
       <div class="ns-diag-grid">
         <div class="ns-diag-stat">
           <span class="ns-diag-k">Spin Period P</span>
-          <span class="ns-diag-v mono">${p.period_s < 0.05 ? `${(p.period_s * 1000).toFixed(3)} ms` : `${p.period_s.toFixed(4)} s`}</span>
+          <span class="ns-diag-v mono">${periodText}</span>
         </div>
         <div class="ns-diag-stat">
           <span class="ns-diag-k">Spin-Down P&#775;</span>
@@ -1113,7 +1283,7 @@ export class NeutronStarModal {
         </div>
         <div class="ns-diag-stat">
           <span class="ns-diag-k">Dipole Field B<sub>s</sub></span>
-          <span class="ns-diag-v mono">${fmtSci(p.b_surface_g, 2)} G (${bQeds >= 0.1 ? `${bQeds.toFixed(2)} B<sub>QED</sub>` : `${fmtSci(bQeds, 1)} B<sub>QED</sub>`})</span>
+          <span class="ns-diag-v mono">${fmtSci(p.b_surface_g, 2)} G (${bQedsText})</span>
         </div>
         <div class="ns-diag-stat">
           <span class="ns-diag-k">Characteristic Age &#964;<sub>c</sub></span>
@@ -1125,23 +1295,28 @@ export class NeutronStarModal {
         </div>
         <div class="ns-diag-stat">
           <span class="ns-diag-k">DM / Distance / Mass</span>
-          <span class="ns-diag-v mono">${p.dm_pc_cm3.toFixed(1)} pc cm<sup>-3</sup>, ${p.distance_kpc.toFixed(2)} kpc, ${massNote}</span>
+          <span class="ns-diag-v mono">${safeFixed(p.dm_pc_cm3, 1, '--')} pc cm<sup>-3</sup>, ${safeFixed(p.distance_kpc, 2, '--')} kpc, ${massNote}</span>
         </div>
       </div>
     `;
   }
 
   private renderPulsarCatalogTable(): void {
-    const pulsars = this.benchmarks?.pulsars ?? [];
-    if (pulsars.length === 0) return;
+    const pulsars = Array.isArray(this.benchmarks?.pulsars) ? this.benchmarks.pulsars : [];
+    if (pulsars.length === 0 || !this.pulsarTableBodyEl) return;
     this.pulsarTableBodyEl.innerHTML = pulsars
       .map((p) => {
         const active = p.id === this.pulsarId;
+        const pText = !Number.isFinite(p.period_s)
+          ? '--'
+          : p.period_s < 0.05
+            ? `${(p.period_s * 1000).toFixed(2)} ms`
+            : `${p.period_s.toFixed(3)} s`;
         return `
-          <tr class="ns-row-click ${active ? 'ns-row-highlight' : ''}" data-pulsar-id="${escapeHtml(p.id)}" data-cursor="pointer">
+          <tr class="ns-row-click ${active ? 'ns-row-highlight' : ''}" tabindex="0" data-pulsar-id="${escapeHtml(p.id)}" data-cursor="pointer">
             <td><strong>${escapeHtml(p.common_name)}</strong></td>
             <td>${escapeHtml(p.class_name)}</td>
-            <td class="mono">${p.period_s < 0.05 ? `${(p.period_s * 1000).toFixed(2)} ms` : `${p.period_s.toFixed(3)} s`}</td>
+            <td class="mono">${pText}</td>
             <td class="mono">${fmtSci(p.pdot, 1)}</td>
             <td class="mono">${fmtSci(p.b_surface_g, 1)}</td>
             <td class="mono">${fmtAgeYr(p.tau_c_yr)}</td>
@@ -1151,19 +1326,26 @@ export class NeutronStarModal {
       .join('');
 
     this.pulsarTableBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-pulsar-id]').forEach((row) => {
-      row.addEventListener('click', () => {
+      const activate = () => {
         const id = row.dataset.pulsarId;
         if (id) this.selectPulsarById(id, true);
+      };
+      row.addEventListener('click', activate);
+      row.addEventListener('keydown', (ev: KeyboardEvent) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          activate();
+        }
       });
     });
   }
 
   private renderScorecardTable(): void {
     const d = this.data;
-    if (!d) return;
-    const rows = [...d.scorecard];
-    const scaled = Math.abs(d.stiffness_scale - 1.0) > 0.005;
-    if (scaled) {
+    if (!d || !this.scorecardBodyEl) return;
+    const rows = Array.isArray(d.scorecard) ? d.scorecard.slice() : [];
+    const scaled = Number.isFinite(d.stiffness_scale) && Math.abs(d.stiffness_scale - 1.0) > 0.005;
+    if (scaled && d.active_scorecard) {
       rows.push(d.active_scorecard);
     }
 
@@ -1181,14 +1363,14 @@ export class NeutronStarModal {
           (row.pass_nicer_j0437 ? 1 : 0);
         const nicerOk = nicerPassCount === 3;
         return `
-          <tr class="ns-row-click ${isActiveRow ? 'ns-row-highlight' : ''}" data-eos-id="${escapeHtml(row.preset_id)}" data-cursor="pointer">
+          <tr class="ns-row-click ${isActiveRow ? 'ns-row-highlight' : ''}" tabindex="0" data-eos-id="${escapeHtml(row.preset_id)}" data-cursor="pointer">
             <td><strong>${escapeHtml(row.preset_name)}</strong></td>
-            <td class="mono">${row.m_tov_msun.toFixed(2)} M<sub>&#9737;</sub></td>
-            <td class="mono">${row.r_14_km.toFixed(2)} km</td>
-            <td class="mono">${row.lambda_14.toFixed(0)}</td>
-            <td>${badge(row.pass_2msun)}</td>
+            <td class="mono">${safeFixed(row.m_tov_msun, 2, '--')} M<sub>&#9737;</sub></td>
+            <td class="mono">${safeFixed(row.r_14_km, 2, '--')} km</td>
+            <td class="mono">${safeFixed(row.lambda_14, 0, '--')}</td>
+            <td>${badge(Boolean(row.pass_2msun))}</td>
             <td>${badge(nicerOk, `${nicerPassCount}/3`)}</td>
-            <td>${badge(row.pass_gw170817_lambda)}</td>
+            <td>${badge(Boolean(row.pass_gw170817_lambda))}</td>
             <td class="mono">${escapeHtml(row.verdict)}</td>
           </tr>
         `;
@@ -1196,14 +1378,22 @@ export class NeutronStarModal {
       .join('');
 
     this.scorecardBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-eos-id]').forEach((row) => {
-      row.addEventListener('click', () => {
+      const activate = () => {
+        if (this.destroyed) return;
         const id = row.dataset.eosId as EosPresetId | undefined;
-        if (id) {
+        if (id && EOS_PRESET_IDS.has(id)) {
           this.eosPreset = id;
           this.stiffnessScale = 1.0;
           this.syncControlsToState();
           uisfx.play('click');
           void this.fetchAnalysis();
+        }
+      };
+      row.addEventListener('click', activate);
+      row.addEventListener('keydown', (ev: KeyboardEvent) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          activate();
         }
       });
     });
@@ -1211,13 +1401,13 @@ export class NeutronStarModal {
 
   private renderRadioReadoutCard(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.radioReadoutEl) return;
     const wf = d.waterfall;
     this.radioReadoutEl.innerHTML = `
       <div class="ns-diag-head">
         <div>
           <div class="ns-diag-title">Cold-Plasma Dispersion &amp; ISM Multipath Scattering Diagnostics</div>
-          <div class="ns-diag-notes">Active target: ${escapeHtml(d.selected_pulsar.common_name)} (${escapeHtml(d.selected_pulsar.name)}) at DM = ${d.dm_pc_cm3.toFixed(1)} pc cm<sup>-3</sup></div>
+          <div class="ns-diag-notes">Active target: ${escapeHtml(d.selected_pulsar.common_name)} (${escapeHtml(d.selected_pulsar.name)}) at DM = ${safeFixed(d.dm_pc_cm3, 1, '--')} pc cm<sup>-3</sup></div>
         </div>
         <span class="ns-pill ns-pill-accent">Bhat+04 &#957;<sup>-4.4</sup></span>
       </div>
@@ -1240,18 +1430,18 @@ export class NeutronStarModal {
         </div>
         <div class="ns-diag-stat">
           <span class="ns-diag-k">Intrinsic Width &#963;<sub>w</sub></span>
-          <span class="ns-diag-v mono">${d.pulse_width_ms.toFixed(1)} ms</span>
+          <span class="ns-diag-v mono">${safeFixed(d.pulse_width_ms, 1, '--')} ms</span>
         </div>
         <div class="ns-diag-stat">
           <span class="ns-diag-k">GW170817 Binary &#923;&#771; (1.46+1.27 M<sub>&#9737;</sub>)</span>
-          <span class="ns-diag-v mono">${d.lambda_tilde_gw170817.toFixed(0)} (${d.active_scorecard.pass_gw170817_lambda ? 'Allowed' : 'Disfavored'})</span>
+          <span class="ns-diag-v mono">${safeFixed(d.lambda_tilde_gw170817, 0, '--')} (${d.active_scorecard.pass_gw170817_lambda ? 'Allowed' : 'Disfavored'})</span>
         </div>
       </div>
     `;
   }
 
   private renderActiveTabVisuals(): void {
-    if (!this.data) return;
+    if (this.destroyed || !this.data) return;
     if (this.activeTab === 'tov') {
       this.drawMrCanvas();
       this.drawLambdaCanvas();
@@ -1374,7 +1564,7 @@ export class NeutronStarModal {
     ctx.fillText('PSR J0740+6620 (2.08 ± 0.07 M☉)', xOf(12.85), yOf(2.18));
 
     // 3. NICER & GW170817 1-sigma / 2-sigma contours
-    if (this.showNicerContours && this.benchmarks) {
+    if (this.showNicerContours && Array.isArray(this.benchmarks?.nicer_gw_constraints)) {
       const contourColors: Record<string, string> = {
         nicer_j0030: theme.cyan,
         nicer_j0740: theme.violet,
@@ -1382,46 +1572,71 @@ export class NeutronStarModal {
         gw170817: theme.orange,
       };
       for (const c of this.benchmarks.nicer_gw_constraints) {
+        if (!c) continue;
         const col = contourColors[c.id] ?? theme.cyan;
         // 95% outer contour
-        if (c.contour_95_r.length > 2) {
+        if (Array.isArray(c.contour_95_r) && Array.isArray(c.contour_95_m) && c.contour_95_r.length > 2) {
           ctx.beginPath();
-          c.contour_95_r.forEach((rv, idx) => {
+          let started = false;
+          const n95 = Math.min(c.contour_95_r.length, c.contour_95_m.length);
+          for (let idx = 0; idx < n95; idx += 1) {
+            const rv = c.contour_95_r[idx];
+            const mv = c.contour_95_m[idx];
+            if (!Number.isFinite(rv) || !Number.isFinite(mv)) continue;
             const x = xOf(rv);
-            const y = yOf(c.contour_95_m[idx]);
-            if (idx === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          });
-          ctx.closePath();
-          ctx.fillStyle = `${col}1c`;
-          ctx.fill();
-          ctx.strokeStyle = `${col}66`;
-          ctx.lineWidth = 1;
-          ctx.stroke();
+            const y = yOf(mv);
+            if (!started) {
+              ctx.moveTo(x, y);
+              started = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+          }
+          if (started) {
+            ctx.closePath();
+            ctx.fillStyle = `${col}1c`;
+            ctx.fill();
+            ctx.strokeStyle = `${col}66`;
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          }
         }
         // 68% inner contour
-        if (c.contour_68_r.length > 2) {
+        if (Array.isArray(c.contour_68_r) && Array.isArray(c.contour_68_m) && c.contour_68_r.length > 2) {
           ctx.beginPath();
-          c.contour_68_r.forEach((rv, idx) => {
+          let started = false;
+          const n68 = Math.min(c.contour_68_r.length, c.contour_68_m.length);
+          for (let idx = 0; idx < n68; idx += 1) {
+            const rv = c.contour_68_r[idx];
+            const mv = c.contour_68_m[idx];
+            if (!Number.isFinite(rv) || !Number.isFinite(mv)) continue;
             const x = xOf(rv);
-            const y = yOf(c.contour_68_m[idx]);
-            if (idx === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
-          });
-          ctx.closePath();
-          ctx.fillStyle = `${col}36`;
-          ctx.fill();
-          ctx.strokeStyle = col;
-          ctx.lineWidth = 1.4;
-          ctx.stroke();
+            const y = yOf(mv);
+            if (!started) {
+              ctx.moveTo(x, y);
+              started = true;
+            } else {
+              ctx.lineTo(x, y);
+            }
+          }
+          if (started) {
+            ctx.closePath();
+            ctx.fillStyle = `${col}36`;
+            ctx.fill();
+            ctx.strokeStyle = col;
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+          }
         }
         // Center crosshair & short label
-        const cx = xOf(c.radius_km);
-        const cy = yOf(c.mass_msun);
-        ctx.fillStyle = col;
-        ctx.beginPath();
-        ctx.arc(cx, cy, 2.8, 0, Math.PI * 2);
-        ctx.fill();
+        if (Number.isFinite(c.radius_km) && Number.isFinite(c.mass_msun)) {
+          const cx = xOf(c.radius_km);
+          const cy = yOf(c.mass_msun);
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(cx, cy, 2.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
 
@@ -1434,8 +1649,9 @@ export class NeutronStarModal {
       dd2: theme.orange,
     };
 
-    if (this.showComparisonEos) {
+    if (this.showComparisonEos && Array.isArray(d.comparison_eos)) {
       for (const curve of d.comparison_eos) {
+        if (!curve || !Array.isArray(curve.points)) continue;
         const isSamePreset =
           curve.preset_id === d.eos_preset_id && Math.abs(d.stiffness_scale - 1.0) < 0.005;
         if (isSamePreset) continue;
@@ -1443,36 +1659,57 @@ export class NeutronStarModal {
         ctx.strokeStyle = `${col}aa`;
         ctx.lineWidth = 1.5;
         ctx.beginPath();
-        curve.points.forEach((pt, idx) => {
+        let started = false;
+        let lastFinite: TovStarSolution | null = null;
+        for (const pt of curve.points) {
+          if (!pt || !Number.isFinite(pt.radius_km) || !Number.isFinite(pt.mass_msun)) {
+            started = false;
+            continue;
+          }
           const x = xOf(pt.radius_km);
           const y = yOf(pt.mass_msun);
-          if (idx === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+          lastFinite = pt;
+        }
         ctx.stroke();
-        const peak = curve.points[curve.points.length - 1];
-        if (peak) {
+        if (lastFinite) {
           ctx.font = `600 9.5px ${UI_MONO}`;
           ctx.fillStyle = col;
-          ctx.fillText(curve.preset_name, xOf(peak.radius_km) + 4, yOf(peak.mass_msun) - 3);
+          ctx.fillText(curve.preset_name, xOf(lastFinite.radius_km) + 4, yOf(lastFinite.mass_msun) - 3);
         }
       }
     }
 
     // 5. Active EoS M(R) curve (bold gold accent)
+    const mrSeq = Array.isArray(d.mr_sequence) ? d.mr_sequence : [];
     ctx.strokeStyle = theme.accent;
     ctx.lineWidth = 3.0;
     ctx.beginPath();
-    d.mr_sequence.forEach((pt, idx) => {
+    let mrStarted = false;
+    let peak: TovStarSolution | null = null;
+    for (const pt of mrSeq) {
+      if (!pt || !Number.isFinite(pt.radius_km) || !Number.isFinite(pt.mass_msun)) {
+        mrStarted = false;
+        continue;
+      }
       const x = xOf(pt.radius_km);
       const y = yOf(pt.mass_msun);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!mrStarted) {
+        ctx.moveTo(x, y);
+        mrStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+      peak = pt;
+    }
     ctx.stroke();
 
     // Mark M_TOV peak
-    const peak = d.mr_sequence[d.mr_sequence.length - 1];
     if (peak) {
       const px = xOf(peak.radius_km);
       const py = yOf(peak.mass_msun);
@@ -1493,15 +1730,17 @@ export class NeutronStarModal {
     }
 
     // Mark Target Star M_target on active curve
-    const tx = xOf(d.target_star.radius_km);
-    const ty = yOf(d.target_star.mass_msun);
-    ctx.fillStyle = theme.text;
-    ctx.beginPath();
-    ctx.arc(tx, ty, 5.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = theme.accent;
-    ctx.lineWidth = 2.2;
-    ctx.stroke();
+    if (Number.isFinite(d.target_star.radius_km) && Number.isFinite(d.target_star.mass_msun)) {
+      const tx = xOf(d.target_star.radius_km);
+      const ty = yOf(d.target_star.mass_msun);
+      ctx.fillStyle = theme.text;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 5.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = theme.accent;
+      ctx.lineWidth = 2.2;
+      ctx.stroke();
+    }
 
     ctx.restore();
 
@@ -1664,8 +1903,9 @@ export class NeutronStarModal {
       dd2: theme.orange,
     };
 
-    if (this.showComparisonEos) {
+    if (this.showComparisonEos && Array.isArray(d.comparison_eos)) {
       for (const curve of d.comparison_eos) {
+        if (!curve || !Array.isArray(curve.points)) continue;
         if (curve.preset_id === d.eos_preset_id && Math.abs(d.stiffness_scale - 1.0) < 0.005) {
           continue;
         }
@@ -1675,7 +1915,16 @@ export class NeutronStarModal {
         ctx.beginPath();
         let started = false;
         for (const pt of curve.points) {
-          if (pt.mass_msun < mMin || pt.lambda_tidal <= 0) continue;
+          if (
+            !pt ||
+            !Number.isFinite(pt.mass_msun) ||
+            !Number.isFinite(pt.lambda_tidal) ||
+            pt.mass_msun < mMin ||
+            pt.lambda_tidal <= 0
+          ) {
+            started = false;
+            continue;
+          }
           const x = xOf(pt.mass_msun);
           const y = yOf(pt.lambda_tidal);
           if (!started) {
@@ -1690,12 +1939,22 @@ export class NeutronStarModal {
     }
 
     // Active EoS Lambda(M) curve
+    const mrSeq = Array.isArray(d.mr_sequence) ? d.mr_sequence : [];
     ctx.strokeStyle = theme.accent;
     ctx.lineWidth = 3.0;
     ctx.beginPath();
     let started = false;
-    for (const pt of d.mr_sequence) {
-      if (pt.mass_msun < mMin || pt.lambda_tidal <= 0) continue;
+    for (const pt of mrSeq) {
+      if (
+        !pt ||
+        !Number.isFinite(pt.mass_msun) ||
+        !Number.isFinite(pt.lambda_tidal) ||
+        pt.mass_msun < mMin ||
+        pt.lambda_tidal <= 0
+      ) {
+        started = false;
+        continue;
+      }
       const x = xOf(pt.mass_msun);
       const y = yOf(pt.lambda_tidal);
       if (!started) {
@@ -1708,7 +1967,7 @@ export class NeutronStarModal {
     ctx.stroke();
 
     // Highlight active Lambda_1.4
-    if (d.lambda_14 > 0) {
+    if (Number.isFinite(d.lambda_14) && d.lambda_14 > 0) {
       const lx = xOf(1.40);
       const ly = yOf(d.lambda_14);
       ctx.fillStyle = theme.accent;
@@ -1724,7 +1983,12 @@ export class NeutronStarModal {
     }
 
     // Highlight target mass star
-    if (d.target_star.lambda_tidal > 0 && d.target_star.mass_msun >= mMin) {
+    if (
+      Number.isFinite(d.target_star.lambda_tidal) &&
+      Number.isFinite(d.target_star.mass_msun) &&
+      d.target_star.lambda_tidal > 0 &&
+      d.target_star.mass_msun >= mMin
+    ) {
       const tx = xOf(d.target_star.mass_msun);
       const ty = yOf(d.target_star.lambda_tidal);
       ctx.fillStyle = theme.text;
@@ -1801,7 +2065,7 @@ export class NeutronStarModal {
   // -------------------------------------------------------------------------
   private drawInteriorCanvas(): void {
     const d = this.data;
-    if (!d || d.interior_profile.length < 2) return;
+    if (!d || !Array.isArray(d.interior_profile) || d.interior_profile.length < 2) return;
     const setup = setupHiDpiCanvas(this.interiorCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1814,8 +2078,10 @@ export class NeutronStarModal {
     const pw = Math.max(80, w - pad.l - pad.r);
     const ph = Math.max(80, h - pad.t - pad.b);
 
-    const rMax = Math.max(10.0, d.target_star.radius_km * 1.04);
-    const mMax = Math.max(1.5, d.target_star.mass_msun * 1.15);
+    const rStar = Number.isFinite(d.target_star.radius_km) && d.target_star.radius_km > 0 ? d.target_star.radius_km : 12.0;
+    const mStar = Number.isFinite(d.target_star.mass_msun) && d.target_star.mass_msun > 0 ? d.target_star.mass_msun : 1.4;
+    const rMax = Math.max(10.0, rStar * 1.04);
+    const mMax = Math.max(1.5, mStar * 1.15);
 
     const xOf = (r: number) => pad.l + (r / rMax) * pw;
     // Left axis: normalized density rho/rho_c and pressure P/P_c on [0, 1.05]
@@ -1841,14 +2107,18 @@ export class NeutronStarModal {
       ctx.stroke();
     }
 
-    const rhoC = Math.max(1e14, d.interior_profile[0].rho_g_cm3);
-    const pC = Math.max(1e30, d.interior_profile[0].p_dyne_cm2);
+    const rho0 = d.interior_profile[0]?.rho_g_cm3;
+    const p0 = d.interior_profile[0]?.p_dyne_cm2;
+    const rhoC = Math.max(1e14, Number.isFinite(rho0) ? rho0 : 1e14);
+    const pC = Math.max(1e30, Number.isFinite(p0) ? p0 : 1e30);
 
     // Crust-core boundary (rho ~ 0.5 * rho_nuc = 1.4e14 g cm^-3)
-    const crustPt = d.interior_profile.find((pt) => pt.rho_g_cm3 <= 1.4e14);
+    const crustPt = d.interior_profile.find(
+      (pt) => pt && Number.isFinite(pt.rho_g_cm3) && Number.isFinite(pt.r_km) && pt.rho_g_cm3 <= 1.4e14,
+    );
     if (crustPt) {
       const cx = xOf(crustPt.r_km);
-      const sx = xOf(d.target_star.radius_km);
+      const sx = xOf(rStar);
       ctx.fillStyle = theme.isLight ? 'rgba(3, 105, 161, 0.08)' : 'rgba(56, 189, 248, 0.10)';
       ctx.fillRect(cx, pad.t, Math.max(2, sx - cx), ph);
       ctx.strokeStyle = theme.cyan;
@@ -1865,55 +2135,45 @@ export class NeutronStarModal {
       ctx.fillText('Crust', cx - 4, pad.t + 14);
     }
 
+    const traceProfile = (yGetter: (pt: InteriorProfilePoint) => number, color: string, width: number, dash: number[] = []) => {
+      ctx.strokeStyle = color;
+      ctx.setLineDash(dash);
+      ctx.lineWidth = width;
+      ctx.beginPath();
+      let started = false;
+      for (const pt of d.interior_profile) {
+        if (!pt || !Number.isFinite(pt.r_km)) {
+          started = false;
+          continue;
+        }
+        const yVal = yGetter(pt);
+        if (!Number.isFinite(yVal)) {
+          started = false;
+          continue;
+        }
+        const x = xOf(pt.r_km);
+        if (!started) {
+          ctx.moveTo(x, yVal);
+          started = true;
+        } else {
+          ctx.lineTo(x, yVal);
+        }
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
+    };
+
     // Density profile rho(r)/rho_c
-    ctx.strokeStyle = theme.cyan;
-    ctx.lineWidth = 2.6;
-    ctx.beginPath();
-    d.interior_profile.forEach((pt, idx) => {
-      const x = xOf(pt.r_km);
-      const y = yNorm(pt.rho_g_cm3 / rhoC);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    traceProfile((pt) => (Number.isFinite(pt.rho_g_cm3) ? yNorm(pt.rho_g_cm3 / rhoC) : Number.NaN), theme.cyan, 2.6);
 
     // Pressure profile P(r)/P_c
-    ctx.strokeStyle = theme.rose;
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    d.interior_profile.forEach((pt, idx) => {
-      const x = xOf(pt.r_km);
-      const y = yNorm(pt.p_dyne_cm2 / pC);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    traceProfile((pt) => (Number.isFinite(pt.p_dyne_cm2) ? yNorm(pt.p_dyne_cm2 / pC) : Number.NaN), theme.rose, 2.4);
 
     // Sound speed c_s^2(r)/c^2
-    ctx.strokeStyle = theme.emerald;
-    ctx.setLineDash([5, 3]);
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    d.interior_profile.forEach((pt, idx) => {
-      const x = xOf(pt.r_km);
-      const y = yNorm(pt.cs2);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-    ctx.setLineDash([]);
+    traceProfile((pt) => (Number.isFinite(pt.cs2) ? yNorm(pt.cs2) : Number.NaN), theme.emerald, 2.0, [5, 3]);
 
     // Enclosed mass m(r) on right axis
-    ctx.strokeStyle = theme.accent;
-    ctx.lineWidth = 2.8;
-    ctx.beginPath();
-    d.interior_profile.forEach((pt, idx) => {
-      const x = xOf(pt.r_km);
-      const y = yMass(pt.enclosed_mass_msun);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    traceProfile((pt) => (Number.isFinite(pt.enclosed_mass_msun) ? yMass(pt.enclosed_mass_msun) : Number.NaN), theme.accent, 2.8);
 
     // Frame & ticks
     ctx.strokeStyle = theme.border;
@@ -1961,8 +2221,8 @@ export class NeutronStarModal {
     const legItems = [
       { label: `ρ(r)/ρ₀ (ρ₀ = ${(rhoC / 2.8e14).toFixed(1)} ρnuc)`, color: theme.cyan },
       { label: `P(r)/P₀ (P₀ = ${fmtSci(pC, 1)})`, color: theme.rose },
-      { label: `Enclosed m(r) (M = ${d.target_star.mass_msun.toFixed(2)} M☉)`, color: theme.accent },
-      { label: `Sound speed cₛ²/c² (center ${d.target_star.central_cs2.toFixed(2)})`, color: theme.emerald },
+      { label: `Enclosed m(r) (M = ${safeFixed(d.target_star.mass_msun, 2, '--')} M☉)`, color: theme.accent },
+      { label: `Sound speed cₛ²/c² (center ${safeFixed(d.target_star.central_cs2, 2, '--')})`, color: theme.emerald },
     ];
     const legW = 210;
     const legH = legItems.length * 16 + 10;
@@ -1988,7 +2248,7 @@ export class NeutronStarModal {
   // -------------------------------------------------------------------------
   private drawEosCanvas(): void {
     const d = this.data;
-    if (!d || d.eos_curve.length < 2) return;
+    if (!d || !Array.isArray(d.eos_curve) || d.eos_curve.length < 2) return;
     const setup = setupHiDpiCanvas(this.eosCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2067,24 +2327,36 @@ export class NeutronStarModal {
     ctx.strokeStyle = theme.accent;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    d.eos_curve.forEach((pt, idx) => {
+    let pStarted = false;
+    for (const pt of d.eos_curve) {
+      if (!pt || !Number.isFinite(pt.log10_rho) || !Number.isFinite(pt.log10_p)) {
+        pStarted = false;
+        continue;
+      }
       const x = xOf(pt.log10_rho);
       const y = yTop(pt.log10_p);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!pStarted) {
+        ctx.moveTo(x, y);
+        pStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Mark central density of target star
     const targetLr = d.target_star.log10_rho_c;
-    const targetLp = Math.log10(Math.max(1e30, d.target_star.p_c_dyne_cm2));
-    ctx.fillStyle = theme.text;
-    ctx.beginPath();
-    ctx.arc(xOf(targetLr), yTop(targetLp), 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = theme.accent;
-    ctx.lineWidth = 2;
-    ctx.stroke();
+    const rawTargetPc = d.target_star.p_c_dyne_cm2;
+    const targetLp = Number.isFinite(rawTargetPc) ? Math.log10(Math.max(1e30, rawTargetPc)) : Number.NaN;
+    if (Number.isFinite(targetLr) && Number.isFinite(targetLp)) {
+      ctx.fillStyle = theme.text;
+      ctx.beginPath();
+      ctx.arc(xOf(targetLr), yTop(targetLp), 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = theme.accent;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
     ctx.restore();
 
     // Bottom panel: causal limit (1.0), conformal limit (1/3), and c_s^2(rho)
@@ -2126,22 +2398,33 @@ export class NeutronStarModal {
     ctx.strokeStyle = theme.emerald;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    d.eos_curve.forEach((pt, idx) => {
+    let csStarted = false;
+    for (const pt of d.eos_curve) {
+      if (!pt || !Number.isFinite(pt.log10_rho) || !Number.isFinite(pt.cs2)) {
+        csStarted = false;
+        continue;
+      }
       const x = xOf(pt.log10_rho);
       const y = yBot(pt.cs2);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!csStarted) {
+        ctx.moveTo(x, y);
+        csStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Mark central c_s^2 of target star
-    ctx.fillStyle = theme.text;
-    ctx.beginPath();
-    ctx.arc(xOf(targetLr), yBot(d.target_star.central_cs2), 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = theme.emerald;
-    ctx.lineWidth = 2;
-    ctx.stroke();
+    if (Number.isFinite(targetLr) && Number.isFinite(d.target_star.central_cs2)) {
+      ctx.fillStyle = theme.text;
+      ctx.beginPath();
+      ctx.arc(xOf(targetLr), yBot(d.target_star.central_cs2), 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = theme.emerald;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
     ctx.restore();
 
     // Borders & tick labels
@@ -2318,9 +2601,19 @@ export class NeutronStarModal {
     };
 
     this.pulsarHitTargets = [];
-    for (const p of pulsars) {
+    for (const p of Array.isArray(pulsars) ? pulsars : []) {
+      if (
+        !p ||
+        !Number.isFinite(p.period_s) ||
+        p.period_s <= 0 ||
+        !Number.isFinite(p.pdot) ||
+        p.pdot <= 0
+      ) {
+        continue;
+      }
       const x = xOf(Math.log10(p.period_s));
       const y = yOf(Math.log10(p.pdot));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
       this.pulsarHitTargets.push({ id: p.id, x, y });
       const col = classColors[p.class_name] ?? theme.accent;
       const isSelected = p.id === this.pulsarId;
@@ -2414,7 +2707,7 @@ export class NeutronStarModal {
   // Canvas 3B: Spin-down luminosity E_dot horizontal log bar chart
   // -------------------------------------------------------------------------
   private drawEdotCanvas(): void {
-    const pulsars = this.benchmarks?.pulsars ?? [];
+    const pulsars = Array.isArray(this.benchmarks?.pulsars) ? this.benchmarks.pulsars : [];
     const setup = setupHiDpiCanvas(this.edotCanvas);
     if (!setup || pulsars.length === 0) return;
     const { ctx, w, h } = setup;
@@ -2423,7 +2716,11 @@ export class NeutronStarModal {
     ctx.fillStyle = theme.panelBg;
     ctx.fillRect(0, 0, w, h);
 
-    const sorted = [...pulsars].sort((a, b) => b.edot_erg_s - a.edot_erg_s).slice(0, 10);
+    const sorted = pulsars
+      .filter((p) => p && Number.isFinite(p.edot_erg_s) && p.edot_erg_s > 0)
+      .sort((a, b) => b.edot_erg_s - a.edot_erg_s)
+      .slice(0, 10);
+    if (sorted.length === 0) return;
     const pad = { l: 112, r: 58, t: 12, b: 28 };
     const pw = Math.max(60, w - pad.l - pad.r);
     const ph = Math.max(60, h - pad.t - pad.b);
@@ -2494,8 +2791,19 @@ export class NeutronStarModal {
   // -------------------------------------------------------------------------
   private drawWaterfallCanvas(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !d.waterfall) return;
     const wf = d.waterfall;
+    if (
+      !Number.isInteger(wf.n_time) ||
+      !Number.isInteger(wf.n_freq) ||
+      wf.n_time <= 0 ||
+      wf.n_freq <= 0 ||
+      wf.n_time > MAX_WATERFALL_DIM ||
+      wf.n_freq > MAX_WATERFALL_DIM ||
+      !Array.isArray(wf.intensity)
+    ) {
+      return;
+    }
     const setup = setupHiDpiCanvas(this.waterfallCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2515,7 +2823,8 @@ export class NeutronStarModal {
     for (let f = 0; f < wf.n_freq; f += 1) {
       const y = pad.t + ph - (f + 1) * cellH;
       for (let t = 0; t < wf.n_time; t += 1) {
-        const val = wf.intensity[f * wf.n_time + t] ?? 0;
+        const rawVal = wf.intensity[f * wf.n_time + t];
+        const val = typeof rawVal === 'number' && Number.isFinite(rawVal) && rawVal > 0 ? rawVal : 0;
         const [r, g, b] = plasmaRgb(Math.pow(val, 0.72), theme.isLight);
         ctx.fillStyle = `rgb(${r},${g},${b})`;
         ctx.fillRect(pad.l + t * cellW, y, Math.ceil(cellW + 0.5), Math.ceil(cellH + 0.5));
@@ -2523,10 +2832,15 @@ export class NeutronStarModal {
     }
 
     // Overlay exact cold-plasma nu^-2 dispersion track
+    const tMinMs = Number.isFinite(wf.t_min_ms) ? wf.t_min_ms : 0;
+    const tMaxMs = Number.isFinite(wf.t_max_ms) ? wf.t_max_ms : tMinMs + 1;
+    const nuMin = Number.isFinite(wf.nu_min_mhz) && wf.nu_min_mhz > 0 ? wf.nu_min_mhz : 400;
+    const nuMax = Number.isFinite(wf.nu_max_mhz) && wf.nu_max_mhz > nuMin ? wf.nu_max_mhz : 1400;
+    const dmVal = Number.isFinite(d.dm_pc_cm3) && d.dm_pc_cm3 >= 0 ? d.dm_pc_cm3 : 0;
     const xOfT = (tMs: number) =>
-      pad.l + ((tMs - wf.t_min_ms) / Math.max(1e-6, wf.t_max_ms - wf.t_min_ms)) * pw;
+      pad.l + ((tMs - tMinMs) / Math.max(1e-6, tMaxMs - tMinMs)) * pw;
     const yOfNu = (nu: number) =>
-      pad.t + ph - ((nu - wf.nu_min_mhz) / Math.max(1, wf.nu_max_mhz - wf.nu_min_mhz)) * ph;
+      pad.t + ph - ((nu - nuMin) / Math.max(1, nuMax - nuMin)) * ph;
 
     ctx.strokeStyle = theme.isLight ? '#111318' : '#38bdf8';
     ctx.setLineDash([4, 3]);
@@ -2534,13 +2848,15 @@ export class NeutronStarModal {
     ctx.beginPath();
     let started = false;
     for (let i = 0; i <= 40; i += 1) {
-      const nu = wf.nu_min_mhz + ((wf.nu_max_mhz - wf.nu_min_mhz) * i) / 40;
+      const nu = nuMin + ((nuMax - nuMin) * i) / 40;
+      if (nu <= 0 || nuMax <= 0) continue;
       const dt =
         4.148808e6 *
-        d.dm_pc_cm3 *
-        (1.0 / (nu * nu) - 1.0 / (wf.nu_max_mhz * wf.nu_max_mhz));
+        dmVal *
+        (1.0 / (nu * nu) - 1.0 / (nuMax * nuMax));
       const x = xOfT(dt);
       const y = yOfNu(nu);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
       if (!started) {
         ctx.moveTo(x, y);
         started = true;
@@ -2564,7 +2880,7 @@ export class NeutronStarModal {
     }
     ctx.textAlign = 'center';
     for (let i = 0; i <= 4; i += 1) {
-      const tVal = wf.t_min_ms + ((wf.t_max_ms - wf.t_min_ms) * i) / 4;
+      const tVal = tMinMs + ((tMaxMs - tMinMs) * i) / 4;
       ctx.fillText(fmtDurationMs(Math.max(0, tVal)), xOfT(tVal), pad.t + ph + 15);
     }
 
@@ -2584,7 +2900,7 @@ export class NeutronStarModal {
   // -------------------------------------------------------------------------
   private drawPulseCanvas(): void {
     const d = this.data;
-    if (!d || d.scattered_pulse.length < 2) return;
+    if (!d || !Array.isArray(d.scattered_pulse) || d.scattered_pulse.length < 2) return;
     const setup = setupHiDpiCanvas(this.pulseCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2597,8 +2913,9 @@ export class NeutronStarModal {
     const pw = Math.max(80, w - pad.l - pad.r);
     const ph = Math.max(80, h - pad.t - pad.b);
 
-    const tMin = d.scattered_pulse[0].t_ms;
-    const tMax = d.scattered_pulse[d.scattered_pulse.length - 1].t_ms;
+    const tMin = d.scattered_pulse[0]?.t_ms;
+    const tMax = d.scattered_pulse[d.scattered_pulse.length - 1]?.t_ms;
+    if (!Number.isFinite(tMin) || !Number.isFinite(tMax)) return;
     const xOf = (t: number) => pad.l + ((t - tMin) / Math.max(1e-6, tMax - tMin)) * pw;
     const yOf = (f: number) => pad.t + ph - (Math.max(0, Math.min(1.08, f)) / 1.08) * ph;
 
@@ -2623,12 +2940,26 @@ export class NeutronStarModal {
       ctx.lineWidth = width;
       ctx.setLineDash(dashed ? [4, 3] : []);
       ctx.beginPath();
-      d.scattered_pulse.forEach((pt, idx) => {
+      let started = false;
+      for (const pt of d.scattered_pulse) {
+        if (!pt || !Number.isFinite(pt.t_ms)) {
+          started = false;
+          continue;
+        }
+        const yVal = getter(pt);
+        if (!Number.isFinite(yVal)) {
+          started = false;
+          continue;
+        }
         const x = xOf(pt.t_ms);
-        const y = yOf(getter(pt));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        const y = yOf(yVal);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.setLineDash([]);
     };
