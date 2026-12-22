@@ -150,7 +150,11 @@ fn push_escaped_xml(out: &mut String, input: &str) {
             '>' => Some("&gt;"),
             '"' => Some("&quot;"),
             '\'' => Some("&apos;"),
-            c if c.is_control() && c != '\n' && c != '\r' && c != '\t' => Some(""),
+            c if (c.is_control() && c != '\n' && c != '\r' && c != '\t')
+                || matches!(c, '\u{FFFE}' | '\u{FFFF}') =>
+            {
+                Some("")
+            }
             _ => None,
         };
         if let Some(esc) = repl {
@@ -205,10 +209,13 @@ pub fn unescape_xml(input: &str) -> String {
                         u32::from_str_radix(&entity[2..], 16)
                             .ok()
                             .and_then(char::from_u32)
+                            .filter(is_valid_xml10_char)
                     }
-                    _ if entity.starts_with('#') => {
-                        entity[1..].parse::<u32>().ok().and_then(char::from_u32)
-                    }
+                    _ if entity.starts_with('#') => entity[1..]
+                        .parse::<u32>()
+                        .ok()
+                        .and_then(char::from_u32)
+                        .filter(is_valid_xml10_char),
                     _ => None,
                 };
                 if let Some(ch) = decoded {
@@ -258,9 +265,24 @@ fn sanitize_xml_id(raw: &str) -> String {
     out
 }
 
+#[inline]
+fn is_valid_xml10_char(ch: &char) -> bool {
+    let c = *ch;
+    (!c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        && !matches!(c, '\u{FFFE}' | '\u{FFFF}')
+}
+
 fn format_float_cell(v: f64, decimals: usize) -> String {
     if v.is_finite() {
         format!("{v:.decimals$}")
+    } else {
+        String::new()
+    }
+}
+
+fn format_sci_cell(v: f64, decimals: usize) -> String {
+    if v.is_finite() {
+        format!("{v:.decimals$e}")
     } else {
         String::new()
     }
@@ -387,42 +409,152 @@ pub fn write_votable_xml(doc: &VotableDocument) -> String {
     xml
 }
 
-/// Extract an attribute value (double or single quoted) from an XML opening tag slice.
-fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
-    let bytes = tag.as_bytes();
-    let needle = attr_name.as_bytes();
-    let mut i = 0;
-    while i + needle.len() < bytes.len() {
-        let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
-        if boundary && bytes[i..].starts_with(needle) {
-            let mut j = i + needle.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < bytes.len() && bytes[j] == b'=' {
-                j += 1;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
-                    let quote = bytes[j];
-                    let start = j + 1;
-                    if let Some(end_rel) = tag[start..].find(quote as char) {
-                        return Some(unescape_xml(&tag[start..start + end_rel]));
-                    }
-                }
+/// Find the byte offset of an opening XML tag `<tag` enforcing a tag-name boundary
+/// (whitespace, `>`, or `/`) so prefixes like `<TABLE>` never collide with `<TABLEDATA>`.
+fn find_open_tag(xml: &str, tag: &str) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let needle = tag.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel = xml[pos..].find('<')?;
+        let start = pos + rel;
+        let name_start = start + 1;
+        let name_end = name_start + needle.len();
+        if name_end <= bytes.len() && &bytes[name_start..name_end] == needle {
+            let next = bytes.get(name_end).copied();
+            if matches!(next, Some(b) if b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+                return Some(start);
             }
         }
-        i += 1;
+        pos = name_start;
     }
     None
 }
 
+/// Case-insensitive ASCII variant of [`find_open_tag`].
+fn find_open_tag_ascii_ci(xml: &str, tag: &str) -> Option<usize> {
+    let bytes = xml.as_bytes();
+    let needle = tag.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let rel = xml[pos..].find('<')?;
+        let start = pos + rel;
+        let name_start = start + 1;
+        let name_end = name_start + needle.len();
+        if name_end <= bytes.len() && bytes[name_start..name_end].eq_ignore_ascii_case(needle) {
+            let next = bytes.get(name_end).copied();
+            if matches!(next, Some(b) if b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+                return Some(start);
+            }
+        }
+        pos = name_start;
+    }
+    None
+}
+
+/// Find the byte offset of the `>` closing an opening XML tag while skipping quoted attributes.
+fn find_tag_end(slice: &str) -> Option<usize> {
+    let bytes = slice.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'>' => return Some(i),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+/// Extract an attribute value (double or single quoted) from an XML opening tag slice
+/// using quote-aware scanning so values inside other attributes cannot spoof a match.
+pub(crate) fn extract_xml_attr_with_case(
+    tag: &str,
+    attr_name: &str,
+    ignore_ascii_case: bool,
+) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let needle = attr_name.as_bytes();
+    let mut i = 0usize;
+    if bytes.first() == Some(&b'<') {
+        i = 1;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+    }
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'>'
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if i == name_start {
+            i += 1;
+            continue;
+        }
+        let name_slice = &bytes[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'=' {
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
+            continue;
+        }
+        let quote = bytes[i];
+        let val_start = i + 1;
+        let end_rel = tag[val_start..].find(quote as char)?;
+        let val_end = val_start + end_rel;
+        let matched = if ignore_ascii_case {
+            name_slice.eq_ignore_ascii_case(needle)
+        } else {
+            name_slice == needle
+        };
+        if matched {
+            return Some(unescape_xml(&tag[val_start..val_end]));
+        }
+        i = val_end + 1;
+    }
+    None
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    extract_xml_attr_with_case(tag, attr_name, false)
+}
+
 fn find_tag_block<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open_pat = format!("<{tag}");
     let close_pat = format!("</{tag}>");
-    let start = xml.find(&open_pat)?;
-    let open_end = xml[start..].find('>')? + start + 1;
+    let start = find_open_tag(xml, tag)?;
+    let open_end = find_tag_end(&xml[start..])? + start + 1;
+    if xml[start..open_end].trim_end().ends_with("/>") {
+        return None;
+    }
     let close_start = xml[open_end..].find(&close_pat)? + open_end;
     Some(&xml[open_end..close_start])
 }
@@ -454,19 +586,24 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
             MAX_VOTABLE_XML_BYTES
         ));
     }
-    if !xml.contains("<VOTABLE") {
+    if xml
+        .as_bytes()
+        .windows(8)
+        .any(|w| w.eq_ignore_ascii_case(b"<!ENTITY"))
+    {
+        return Err("Custom XML DTD <!ENTITY declarations are not allowed in VOTable input".to_string());
+    }
+    if find_open_tag(xml, "VOTABLE").is_none() {
         return Err("Missing <VOTABLE> root element".to_string());
     }
 
-    let resource_name = xml
-        .find("<RESOURCE")
-        .and_then(|s| xml[s..].find('>').map(|e| &xml[s..=s + e]))
+    let resource_name = find_open_tag(xml, "RESOURCE")
+        .and_then(|s| find_tag_end(&xml[s..]).map(|e| &xml[s..=s + e]))
         .and_then(|tag| extract_xml_attr(tag, "name"))
         .unwrap_or_else(|| "HaloSight".to_string());
 
-    let table_tag = xml
-        .find("<TABLE")
-        .and_then(|s| xml[s..].find('>').map(|e| &xml[s..=s + e]))
+    let table_tag = find_open_tag(xml, "TABLE")
+        .and_then(|s| find_tag_end(&xml[s..]).map(|e| &xml[s..=s + e]))
         .ok_or_else(|| "Missing <TABLE> element in VOTable".to_string())?;
     let table_id = extract_xml_attr(table_tag, "ID").unwrap_or_else(|| "table_1".to_string());
     let table_name =
@@ -476,9 +613,8 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
         .map(|s| unescape_xml(s.trim()))
         .unwrap_or_default();
 
-    let coosys = xml
-        .find("<COOSYS")
-        .and_then(|s| xml[s..].find('>').map(|e| &xml[s..=s + e]))
+    let coosys = find_open_tag(xml, "COOSYS")
+        .and_then(|s| find_tag_end(&xml[s..]).map(|e| &xml[s..=s + e]))
         .map(|tag| VotableCoosys {
             id: extract_xml_attr(tag, "ID").unwrap_or_else(|| "J2000".to_string()),
             system: extract_xml_attr(tag, "system").unwrap_or_else(|| "ICRS".to_string()),
@@ -491,9 +627,9 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
     let mut params = Vec::new();
     let mut cursor = 0usize;
     let mut no_more_param_close = false;
-    while let Some(rel) = xml[cursor..].find("<PARAM") {
+    while let Some(rel) = find_open_tag(&xml[cursor..], "PARAM") {
         let start = cursor + rel;
-        let Some(end_rel) = xml[start..].find('>') else {
+        let Some(end_rel) = find_tag_end(&xml[start..]) else {
             break;
         };
         let tag_end = start + end_rel + 1;
@@ -544,9 +680,9 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
     let mut fields = Vec::new();
     cursor = 0;
     let mut no_more_field_close = false;
-    while let Some(rel) = xml[cursor..].find("<FIELD") {
+    while let Some(rel) = find_open_tag(&xml[cursor..], "FIELD") {
         let start = cursor + rel;
-        let Some(end_rel) = xml[start..].find('>') else {
+        let Some(end_rel) = find_tag_end(&xml[start..]) else {
             break;
         };
         let tag_end = start + end_rel + 1;
@@ -599,11 +735,10 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
     }
 
     if let Some(data_block) = find_tag_block(xml, "DATA") {
-        let data_upper = data_block.to_ascii_uppercase();
-        if !data_upper.contains("<TABLEDATA")
-            && (data_upper.contains("<BINARY2")
-                || data_upper.contains("<BINARY")
-                || data_upper.contains("<FITS"))
+        if find_open_tag_ascii_ci(data_block, "TABLEDATA").is_none()
+            && (find_open_tag_ascii_ci(data_block, "BINARY2").is_some()
+                || find_open_tag_ascii_ci(data_block, "BINARY").is_some()
+                || find_open_tag_ascii_ci(data_block, "FITS").is_some())
         {
             return Err(
                 "Unsupported VOTable <DATA> encoding: only TABLEDATA serialization is supported (BINARY, BINARY2, and FITS encodings are not supported)"
@@ -617,13 +752,9 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
     let mut total_cells = 0usize;
     if let Some(td_block) = find_tag_block(xml, "TABLEDATA") {
         let mut tr_pos = 0usize;
-        while let Some(tr_rel) = td_block[tr_pos..].find("<TR") {
+        while let Some(tr_rel) = find_open_tag(&td_block[tr_pos..], "TR") {
             let tr_start = tr_pos + tr_rel;
-            let Some(tr_open_end) = td_block[tr_start..].find('>') else {
-                break;
-            };
-            let tr_body_start = tr_start + tr_open_end + 1;
-            let Some(tr_close_rel) = td_block[tr_body_start..].find("</TR>") else {
+            let Some(tr_open_end) = find_tag_end(&td_block[tr_start..]) else {
                 break;
             };
             if rows.len() >= MAX_VOTABLE_ROWS {
@@ -631,6 +762,16 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
                     "VOTable <TR> row count exceeds maximum allowed {MAX_VOTABLE_ROWS}"
                 ));
             }
+            let tr_tag = &td_block[tr_start..=tr_start + tr_open_end];
+            if tr_tag.ends_with("/>") {
+                rows.push(Vec::new());
+                tr_pos = tr_start + tr_open_end + 1;
+                continue;
+            }
+            let tr_body_start = tr_start + tr_open_end + 1;
+            let Some(tr_close_rel) = td_block[tr_body_start..].find("</TR>") else {
+                break;
+            };
             let tr_body = &td_block[tr_body_start..tr_body_start + tr_close_rel];
             tr_pos = tr_body_start + tr_close_rel + "</TR>".len();
 
@@ -638,9 +779,9 @@ pub fn parse_votable_xml(xml: &str) -> Result<VotableDocument, String> {
             // <FIELD> tags with thousands of empty <TR></TR> rows to amplify memory.
             let mut row = Vec::new();
             let mut cell_pos = 0usize;
-            while let Some(td_rel) = tr_body[cell_pos..].find("<TD") {
+            while let Some(td_rel) = find_open_tag(&tr_body[cell_pos..], "TD") {
                 let td_start = cell_pos + td_rel;
-                let Some(td_open_end) = tr_body[td_start..].find('>') else {
+                let Some(td_open_end) = find_tag_end(&tr_body[td_start..]) else {
                     break;
                 };
                 if total_cells >= MAX_VOTABLE_CELLS {
@@ -1248,15 +1389,11 @@ pub fn build_radial_profiles_votable(
             vec![
                 format_float_cell(s.r_mid_kpc, 4),
                 format_float_cell(s.r_over_r200, 5),
-                format!("{:.5e}", s.ne_cm3),
-                format!("{:.5e}", s.t_mw_k),
-                if t_sl_k.is_finite() {
-                    format!("{t_sl_k:.5e}")
-                } else {
-                    String::new()
-                },
+                format_sci_cell(s.ne_cm3, 5),
+                format_sci_cell(s.t_mw_k, 5),
+                format_sci_cell(t_sl_k, 5),
                 format_float_cell(s.entropy_kev_cm2, 4),
-                format!("{p_th_kev_cm3:.5e}"),
+                format_sci_cell(p_th_kev_cm3, 5),
                 format_float_cell(s.tcool_gyr, 5),
                 format_float_cell(s.tcool_over_tff, 4),
                 format_float_cell(s.z_mw_zsun, 5),
@@ -1421,7 +1558,9 @@ pub fn build_catalog_table_votable(table: &CatalogTable, max_rows: usize) -> Vot
                             .get(r)
                             .copied()
                             .filter(|v| v.is_finite())
-                            .map(|v| format!("{}", v.round() as i64))
+                            .map(f64::round)
+                            .filter(|&v| v >= i64::MIN as f64 && v < 9_223_372_036_854_775_808.0)
+                            .map(|v| format!("{}", v as i64))
                     })
                     .unwrap_or_default(),
                 CatalogColumnDtype::String => col
@@ -1644,8 +1783,17 @@ fn unescape_java_properties_value(raw: &str) -> String {
     out
 }
 
+/// Maximum accepted `~/.samp` lockfile size (64 KiB).
+const MAX_SAMP_LOCKFILE_BYTES: usize = 64 * 1024;
+
 /// Parse standard `~/.samp` key=value properties written by TOPCAT, Aladin, SAOImageDS9, or Astropy SAMP.
 pub fn parse_samp_lockfile(content: &str) -> Result<SampLockfile, String> {
+    if content.len() > MAX_SAMP_LOCKFILE_BYTES {
+        return Err(format!(
+            "SAMP lockfile size ({} bytes) exceeds maximum allowed {MAX_SAMP_LOCKFILE_BYTES} bytes",
+            content.len()
+        ));
+    }
     let mut secret: Option<String> = None;
     let mut hub_url: Option<String> = None;
     let mut profile_version = "1.3".to_string();
@@ -1670,6 +1818,12 @@ pub fn parse_samp_lockfile(content: &str) -> Result<SampLockfile, String> {
     let secret = secret
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "SAMP lockfile missing samp.secret".to_string())?;
+    if secret.chars().any(char::is_control) {
+        return Err("SAMP lockfile samp.secret contains control characters".to_string());
+    }
+    if profile_version.chars().any(char::is_control) {
+        return Err("SAMP lockfile samp.profile.version contains control characters".to_string());
+    }
     let hub_xmlrpc_url = hub_url
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "SAMP lockfile missing samp.hub.xmlrpc.url".to_string())?;
@@ -1687,9 +1841,22 @@ pub fn parse_samp_lockfile(content: &str) -> Result<SampLockfile, String> {
 /// `http://localhost[:port]/...`, `http://[::1][:port]/...`). Rejects external hosts,
 /// non-HTTP schemes, and credentialed URLs to prevent SSRF via tampered `~/.samp`.
 pub fn validate_loopback_samp_url(url: &str) -> Result<(), String> {
+    if url
+        .chars()
+        .any(|c| c.is_control() || (c.is_whitespace() && !matches!(c, ' ' | '\t')))
+    {
+        return Err("SAMP hub URL contains whitespace or control characters".to_string());
+    }
     let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err("SAMP hub URL is empty or contains whitespace".to_string());
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("SAMP hub URL is empty or contains whitespace/control characters".to_string());
+    }
+    if trimmed.contains('\\') {
+        return Err("SAMP hub URL must not contain backslashes".to_string());
     }
     let rest = trimmed
         .strip_prefix("http://")
@@ -1725,7 +1892,12 @@ pub fn validate_loopback_samp_url(url: &str) -> Result<(), String> {
         ));
     }
     if let Some(p) = port_opt {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err() {
+        let port = if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) {
+            p.parse::<u16>().ok().filter(|&n| n > 0)
+        } else {
+            None
+        };
+        if port.is_none() {
             return Err(format!("Invalid TCP port '{p}' in SAMP hub URL"));
         }
     }
@@ -1833,15 +2005,21 @@ pub fn build_xmlrpc_response(value: &XmlRpcValue) -> String {
 const MAX_XMLRPC_BYTES: usize = 16 * 1024 * 1024;
 const MAX_XMLRPC_DEPTH: usize = 64;
 const MAX_XMLRPC_COLLECTION_LEN: usize = 100_000;
+const MAX_XMLRPC_NODES: usize = 200_000;
 
 struct XmlCursor<'a> {
     src: &'a str,
     pos: usize,
+    remaining_nodes: usize,
 }
 
 impl<'a> XmlCursor<'a> {
     fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            remaining_nodes: MAX_XMLRPC_NODES,
+        }
     }
 
     fn rest(&self) -> &'a str {
@@ -1881,6 +2059,12 @@ impl<'a> XmlCursor<'a> {
                 "XML-RPC nesting depth exceeds maximum allowed ({MAX_XMLRPC_DEPTH})"
             ));
         }
+        if self.remaining_nodes == 0 {
+            return Err(format!(
+                "XML-RPC value node count exceeds maximum allowed ({MAX_XMLRPC_NODES})"
+            ));
+        }
+        self.remaining_nodes -= 1;
         if !self.consume_literal("<value>") {
             return Err("Expected <value> in XML-RPC payload".to_string());
         }
@@ -1896,17 +2080,30 @@ impl<'a> XmlCursor<'a> {
             let s = self
                 .read_until("</int>")
                 .ok_or_else(|| "Unterminated <int>".to_string())?;
-            XmlRpcValue::Int(s.trim().parse::<i64>().unwrap_or(0))
+            let n = s
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("Invalid <int> value '{}'", s.trim()))?;
+            XmlRpcValue::Int(n)
         } else if self.consume_literal("<i4>") {
             let s = self
                 .read_until("</i4>")
                 .ok_or_else(|| "Unterminated <i4>".to_string())?;
-            XmlRpcValue::Int(s.trim().parse::<i64>().unwrap_or(0))
+            let n = s
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| format!("Invalid <i4> value '{}'", s.trim()))?;
+            XmlRpcValue::Int(n)
         } else if self.consume_literal("<boolean>") {
             let s = self
                 .read_until("</boolean>")
                 .ok_or_else(|| "Unterminated <boolean>".to_string())?;
-            XmlRpcValue::Bool(matches!(s.trim(), "1" | "true"))
+            let b = match s.trim() {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                other => return Err(format!("Invalid <boolean> value '{other}'")),
+            };
+            XmlRpcValue::Bool(b)
         } else if self.consume_literal("<struct>") {
             let mut map = BTreeMap::new();
             loop {
@@ -1981,16 +2178,23 @@ pub fn parse_xmlrpc_response(xml: &str) -> Result<XmlRpcValue, String> {
             xml.len()
         ));
     }
-    if let Some(fault_pos) = xml.find("<fault>") {
-        let mut cur = XmlCursor::new(&xml[fault_pos + "<fault>".len()..]);
-        if let Ok(XmlRpcValue::Struct(map)) = cur.parse_value(0) {
-            let msg = map
-                .get("faultString")
-                .and_then(XmlRpcValue::as_str)
-                .unwrap_or("SAMP hub returned XML-RPC fault");
-            return Err(format!("SAMP XML-RPC fault: {msg}"));
+    let is_fault = match (xml.find("<fault>"), xml.find("<params>")) {
+        (Some(f), Some(p)) => f < p,
+        (Some(_), None) => true,
+        _ => false,
+    };
+    if is_fault {
+        if let Some(fault_pos) = xml.find("<fault>") {
+            let mut cur = XmlCursor::new(&xml[fault_pos + "<fault>".len()..]);
+            if let Ok(XmlRpcValue::Struct(map)) = cur.parse_value(0) {
+                let msg = map
+                    .get("faultString")
+                    .and_then(XmlRpcValue::as_str)
+                    .unwrap_or("SAMP hub returned XML-RPC fault");
+                return Err(format!("SAMP XML-RPC fault: {msg}"));
+            }
+            return Err("SAMP hub returned XML-RPC fault".to_string());
         }
-        return Err("SAMP hub returned XML-RPC fault".to_string());
     }
     let param_pos = xml
         .find("<value>")
@@ -3711,5 +3915,161 @@ mod tests {
         assert!(bundle.bibtex.contains("10.1051/0004-6361/202556517"));
         assert!(bundle.methods_latex.contains("SALSA-style unstructured Voronoi ray-stepping \\citep{Nelson2026salsa}"));
         assert!(bundle.methods_latex.contains("\\citep{Byrohl2026}"));
+    }
+
+    #[test]
+    fn r8_votable_xml_guards_prefix_collisions_attr_spoofing_dtd_and_self_closing_tr() {
+        // 1. Tag prefix collision: <TABLEDATA> alone must not satisfy <TABLE>, <VOTABLE_FAKE> rejected
+        let fake_root = r#"<VOTABLE_FAKE><TABLE><FIELD name="a" datatype="char"/></TABLE></VOTABLE_FAKE>"#;
+        assert!(parse_votable_xml(fake_root).is_err());
+
+        let missing_table = r#"<VOTABLE version="1.4"><TABLEDATA><FIELD name="a" datatype="char"/></TABLEDATA></VOTABLE>"#;
+        assert!(parse_votable_xml(missing_table).is_err());
+
+        // 2. DTD <!ENTITY declaration rejected
+        let dtd = r#"<!DOCTYPE VOTABLE [<!ENTITY xxe "boom">]><VOTABLE version="1.4"><RESOURCE><TABLE><FIELD name="a" datatype="char"/></TABLE></RESOURCE></VOTABLE>"#;
+        assert!(parse_votable_xml(dtd).unwrap_err().contains("ENTITY"));
+
+        // 3. Attribute spoofing inside another attribute value, quoted '>', <PARAMETER>/<FIELDS> ignored, self-closing <TR/>
+        let xml = r#"<?xml version="1.0"?>
+<VOTABLE version="1.4">
+  <RESOURCE name="R">
+    <PARAM description="note name='spoof' value='bad'" name="real_p" datatype="char" value="a > b"/>
+    <PARAMETER name="not_a_param" value="ignored"/>
+    <TABLE ID="t1" name="T">
+      <FIELD ID="f1" description="hint unit='spoof'" name="col_a" datatype="char"/>
+      <FIELDS name="not_a_field"/>
+      <DATA>
+        <TABLEDATA>
+          <TR/>
+          <TR><TD>ok</TD></TR>
+        </TABLEDATA>
+      </DATA>
+    </TABLE>
+  </RESOURCE>
+</VOTABLE>"#;
+        let parsed = parse_votable_xml(xml).expect("hardened VOTable should parse");
+        assert_eq!(parsed.params.len(), 1);
+        assert_eq!(parsed.params[0].name, "real_p");
+        assert_eq!(parsed.params[0].value, "a > b");
+        assert_eq!(parsed.fields.len(), 1);
+        assert_eq!(parsed.fields[0].name, "col_a");
+        assert_eq!(parsed.fields[0].unit, None);
+        assert_eq!(parsed.rows.len(), 2);
+        assert!(parsed.rows[0].is_empty());
+        assert_eq!(parsed.rows[1], vec!["ok"]);
+
+        // 4. Illegal XML 1.0 noncharacters stripped on escape and NUL entity not decoded
+        assert_eq!(escape_xml("a\u{FFFE}b\u{FFFF}c"), "abc");
+        assert!(!unescape_xml("a&#0;b&#x0;c&#x1f;d&#xFFFE;e").contains('\0'));
+        assert!(!unescape_xml("&#x1f;").contains('\x1f'));
+        assert_eq!(unescape_xml("&#x41;"), "A");
+    }
+
+    #[test]
+    fn r8_radial_profile_and_catalog_votables_guard_non_finite_and_i64_overflow() {
+        let mut prof = crate::profiles::compute_radial_profiles(
+            &crate::snapshot::GasSnapshot::generate_for_object(
+                "native-tng50-472",
+                Some("CGM"),
+                Some("TNG50-1"),
+                Some(320.0),
+                500,
+            ),
+            &crate::profiles::RadialProfileRequest::default(),
+        );
+        if let Some(first) = prof.bins.first_mut() {
+            first.ne_cm3 = f64::NAN;
+            first.t_mw_k = f64::INFINITY;
+            first.pth_erg_cm3 = f64::NEG_INFINITY;
+        }
+        let doc = build_radial_profiles_votable("Halo", "TNG50-1", &prof);
+        let xml = write_votable_xml(&doc);
+        assert!(!xml.contains("NaN"), "VOTable XML must not emit NaN: {xml}");
+        assert!(!xml.contains("inf"), "VOTable XML must not emit inf: {xml}");
+
+        let table = CatalogTable {
+            id: "overflow_test".into(),
+            name: "overflow_test".into(),
+            path: "mem://test".into(),
+            family: crate::catalog::CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "big_id".into(),
+            row_ids: vec![0, 1],
+            row_count: 2,
+            columns: vec![crate::catalog::CatalogColumn {
+                meta: crate::catalog::CatalogColumnMeta {
+                    key: "big_id".into(),
+                    label: "big_id".into(),
+                    unit: String::new(),
+                    description: String::new(),
+                    family: crate::catalog::CatalogFamily::GenericTabular,
+                    family_label: "Tabular Catalog".into(),
+                    log_recommended: false,
+                    dtype: CatalogColumnDtype::Int64,
+                    min: Some(42.0),
+                    max: Some(1e30),
+                    finite_count: 2,
+                },
+                values: vec![42.0, 1e30],
+                int_values: None,
+                str_values: None,
+            }],
+        };
+        let cat_doc = build_catalog_table_votable(&table, 10);
+        assert_eq!(cat_doc.rows[0][0], "42");
+        assert_eq!(cat_doc.rows[1][0], "");
+    }
+
+    #[test]
+    fn r8_samp_lockfile_and_xmlrpc_reject_malformed_inputs() {
+        // URL smuggling, port 0, backslashes, and control characters must fail
+        for bad_url in [
+            "http://127.0.0.1:0/xmlrpc",
+            "http://[::1]:0/xmlrpc",
+            "http://127.0.0.1\\@evil.com/xmlrpc",
+            "http://127.0.0.1:8080/xmlrpc\r\nX-Injected: 1",
+            "http://127.0.0.1:8080/xmlrpc\0",
+            "http://127.0.0.1:8080/xmlrpc\u{00a0}",
+        ] {
+            assert!(
+                validate_loopback_samp_url(bad_url).is_err(),
+                "Expected URL '{bad_url:?}' to be rejected"
+            );
+        }
+
+        // Control char in samp.secret and oversized lockfile must fail
+        let ctrl_secret = "samp.secret=abc\\ndef\nsamp.hub.xmlrpc.url=http\\://127.0.0.1\\:1234/xmlrpc\n";
+        assert!(parse_samp_lockfile(ctrl_secret).is_err());
+
+        let huge_lockfile = format!(
+            "samp.secret={}\nsamp.hub.xmlrpc.url=http\\://127.0.0.1\\:1234/xmlrpc\n",
+            "a".repeat(MAX_SAMP_LOCKFILE_BYTES + 16)
+        );
+        assert!(parse_samp_lockfile(&huge_lockfile).is_err());
+
+        // Malformed XML-RPC <int>, <i4>, <boolean> must return honest errors instead of silent defaults
+        let bad_int = "<methodResponse><params><param><value><int>abc</int></value></param></params></methodResponse>";
+        assert!(parse_xmlrpc_response(bad_int).unwrap_err().contains("<int>"));
+        let bad_i4 = "<methodResponse><params><param><value><i4>999999999999999999999</i4></value></param></params></methodResponse>";
+        assert!(parse_xmlrpc_response(bad_i4).unwrap_err().contains("<i4>"));
+        let bad_bool = "<methodResponse><params><param><value><boolean>maybe</boolean></value></param></params></methodResponse>";
+        assert!(parse_xmlrpc_response(bad_bool).unwrap_err().contains("<boolean>"));
+
+        // Normal <params> response containing literal <fault> text (escaped and raw f > p) stays Ok,
+        // while a <fault> whose faultString mentions <params> (f < p) still returns Err.
+        let ok_resp = build_xmlrpc_response(&XmlRpcValue::String("not a <fault>".into()));
+        assert_eq!(
+            parse_xmlrpc_response(&ok_resp).unwrap(),
+            XmlRpcValue::String("not a <fault>".into())
+        );
+        let raw_params_with_fault = "<methodResponse><params><param><value><string>ok</string></value></param><!-- <fault> --></params></methodResponse>";
+        assert_eq!(
+            parse_xmlrpc_response(raw_params_with_fault).unwrap(),
+            XmlRpcValue::String("ok".into())
+        );
+        let fault_with_params = "<methodResponse><fault><value><struct><member><name>faultCode</name><value><int>1</int></value></member><member><name>faultString</name><value><string>bad <params> payload</string></value></member></struct></value></fault></methodResponse>";
+        let fault_err = parse_xmlrpc_response(fault_with_params).unwrap_err();
+        assert!(fault_err.contains("bad <params> payload"), "unexpected err: {fault_err}");
     }
 }
