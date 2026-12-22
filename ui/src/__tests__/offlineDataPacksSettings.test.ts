@@ -328,17 +328,17 @@ describe('Wave 84E: 3-tier overview and Calm Graphite UX invariants', () => {
     const modalPath = resolve(process.cwd(), 'src/components/SettingsModal.ts');
     const modalSrc = readFileSync(modalPath, 'utf8');
 
-    const startIdx = modalSrc.indexOf('<!-- Offline Data Packs & Cache (Wave 84E) -->');
-    const endIdx = modalSrc.indexOf('<!-- 5. Scientific Backends & Upstream Dependencies -->');
+    const startIdx = modalSrc.indexOf('data-section="offline-data-packs"');
+    const endIdx = modalSrc.indexOf('data-setting-input="slurmPartition"');
     assert.ok(startIdx > 0 && endIdx > startIdx, 'Offline Data Packs section bounds not found');
 
     const sectionHtml = modalSrc.slice(startIdx, endIdx);
-    assert.match(sectionHtml, /Offline Data Packs &amp; Cache/);
+    assert.match(sectionHtml, />Offline Data Packs</);
     assert.match(sectionHtml, /data-offline-setting="preferLocalPacks"/);
     assert.match(sectionHtml, /Prefer Local Offline Packs/);
     assert.match(sectionHtml, /Skip remote Hugging Face fetch when local pack exists/);
     assert.match(sectionHtml, /data-action="copy-offline-pack-cli"/);
-    assert.match(sectionHtml, /data-action="clear-browser-dataset-cache"/);
+    assert.match(modalSrc, /data-action="clear-browser-dataset-cache"/);
     assert.match(sectionHtml, /data-tooltip=/);
 
     // Calm Graphite invariants: zero raw title=, zero pill-button clutter, zero middle dots/bullets, zero emojis

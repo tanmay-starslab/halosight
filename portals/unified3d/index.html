@@ -10136,6 +10136,8 @@ window.addEventListener("message", (ev) => {
     }
   } else if (msg.type === "cgs-settings-sync") {
     applyStandaloneTooltipSettings(msg);
+    webgpuAllowed = msg.rendererPreference !== "webgl2" && msg.rendererPreference !== "cpu";
+    scheduleView3dRules();
     const budgetMb = Number(msg.svoBrickBudgetMb);
     if (Number.isFinite(budgetMb) && budgetMb >= 64 && adaptiveLodState.vramBudgetMb !== budgetMb) {
       adaptiveLodState.vramBudgetMb = budgetMb;
@@ -10885,6 +10887,7 @@ var webgpuFallback = false;
 
 /* ===== 3D View control rules: one table (view3d_rules.js) for which controls apply, shared with the host ===== */
 var view3dRulesNow = null;
+var webgpuAllowed = true; // Settings > 3D and GPU > Allow WebGPU Overlay
 var view3dRulesPosted = "";
 var view3dRulesRaf = 0;
 var studioBackdrop = DEFAULT_BACKDROP;
@@ -10987,6 +10990,7 @@ function applyView3dRules() {
   if (cancelled || !viewer) return;
   const facts = view3dFacts();
   const rules = view3dControlRules(facts);
+  if (!webgpuAllowed) rules.webgpu = "Turn on Allow WebGPU Overlay in Settings first";
   const prev = view3dRulesNow;
   view3dRulesNow = rules;
   for (const [key, sels] of Object.entries(VIEW3D_RULE_TARGETS)) {

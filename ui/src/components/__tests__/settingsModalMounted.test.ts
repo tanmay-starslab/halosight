@@ -29,7 +29,7 @@ async function withModal(fn: (el: HTMLElement, modal: SettingsModal) => void | P
   });
 }
 
-const CATEGORIES = ['appearance', 'rendering', 'spectra', 'data_hpc', 'ai_providers', 'shortcuts'];
+const CATEGORIES = ['general', 'appearance', 'rendering', 'spectra', 'data_hpc', 'terminal', 'scientific_backends', 'ai_providers', 'shortcuts'];
 
 describe('SettingsModal mounted', () => {
   it('source has no middle-dot or bullet separators', () => {
