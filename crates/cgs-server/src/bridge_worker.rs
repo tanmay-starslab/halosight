@@ -506,10 +506,12 @@ impl BridgeWorker {
 
 impl Drop for BridgeWorker {
     fn drop(&mut self) {
-        crate::security::kill_process_group(self.pid);
         if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+            if matches!(child.try_wait(), Ok(None)) {
+                crate::security::kill_process_group(self.pid);
+                let _ = child.kill();
+                let _ = child.wait();
+            }
         }
         if let Some(handle) = self.stderr_drain.take() {
             let _ = handle.join();
@@ -1518,7 +1520,7 @@ for raw in sys.stdin:
     req = json.loads(line)
     mode = req.get('mode', '')
     if mode == 'long_err':
-        out.write((json.dumps({"ok": False, "error": "é" * 5000, "recycle": False}) + "\n").encode())
+        out.write((json.dumps({"ok": False, "error": "a" + "é" * 5000, "recycle": False}) + "\n").encode())
         out.flush()
     elif mode == 'neg_rss':
         out.write((json.dumps({"ok": True, "stream": "chunked"}) + "\n").encode())

@@ -348,7 +348,8 @@ mod tests {
 
         assert!(validate_compare_request(&MultiSimCompareRequest::default()).is_ok());
 
-        let cases: Vec<Box<dyn FnOnce(&mut MultiSimCompareRequest)>> = vec![
+        type CompareMutator = Box<dyn FnOnce(&mut MultiSimCompareRequest)>;
+        let cases: Vec<CompareMutator> = vec![
             Box::new(|r| r.sim_a.id = "   ".to_string()),
             Box::new(|r| r.sim_b.id = "x".repeat(MAX_COMPARE_ID_BYTES + 1)),
             Box::new(|r| r.sim_a.id = "bad\nid".to_string()),

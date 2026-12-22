@@ -293,7 +293,8 @@ fn validate_finder_export_request(req: &FinderExportApiRequest) -> Result<String
         "" | "json" | "both" | "bundle" | "csv" | "latex" | "tex" => {}
         _ => {
             return Err(
-                "Unsupported export format (expected 'json', 'csv', or 'latex'/'tex')".to_string(),
+                "Unsupported export format (expected 'json', 'both', 'bundle', 'csv', or 'latex'/'tex')"
+                    .to_string(),
             );
         }
     }
@@ -742,7 +743,8 @@ mod tests {
 
         assert!(validate_blind_find_request(&BlindFindRequest::default()).is_ok());
 
-        let cases: Vec<Box<dyn FnOnce(&mut BlindFindRequest)>> = vec![
+        type BlindFindMutator = Box<dyn FnOnce(&mut BlindFindRequest)>;
+        let cases: Vec<BlindFindMutator> = vec![
             Box::new(|r| r.preset = Some("p".repeat(MAX_BLIND_PRESET_BYTES + 1))),
             Box::new(|r| r.object_name = Some("o".repeat(MAX_BLIND_OBJECT_NAME_BYTES + 1))),
             Box::new(|r| r.text = Some("t".repeat(MAX_BLIND_TEXT_BYTES + 1))),
@@ -803,7 +805,6 @@ mod tests {
     #[test]
     fn validate_auto_deblend_request_rejects_bad_inputs() {
         use super::*;
-        use cgs_core::voigt_fit::TransitionSpectrumInput;
 
         let base_req = || AutoDeblendRequest {
             wave_a: Vec::new(),
@@ -823,21 +824,24 @@ mod tests {
         };
         assert!(validate_auto_deblend_request(&base_req()).is_ok());
 
-        let base_tr = || TransitionSpectrumInput {
-            line_id: Some("OVI_1032".to_string()),
-            label: Some("O VI".to_string()),
-            lambda_rest_a: Some(1031.9261),
-            f_osc: Some(0.1325),
-            gamma_s: Some(4.1e8),
-            vel_kms: vec![-50.0, -25.0, 0.0, 25.0, 50.0],
-            flux: vec![1.0, 0.8, 0.4, 0.8, 1.0],
-            flux_err: vec![0.05; 5],
-            resolving_power: Some(18_000.0),
-            lsf: None,
-            redshift: Some(0.2),
-        };
+        fn base_tr() -> cgs_core::voigt_fit::TransitionSpectrumInput {
+            cgs_core::voigt_fit::TransitionSpectrumInput {
+                line_id: Some("OVI_1032".to_string()),
+                label: Some("O VI".to_string()),
+                lambda_rest_a: Some(1031.9261),
+                f_osc: Some(0.1325),
+                gamma_s: Some(4.1e8),
+                vel_kms: vec![-50.0, -25.0, 0.0, 25.0, 50.0],
+                flux: vec![1.0, 0.8, 0.4, 0.8, 1.0],
+                flux_err: vec![0.05; 5],
+                resolving_power: Some(18_000.0),
+                lsf: None,
+                redshift: Some(0.2),
+            }
+        }
 
-        let cases: Vec<Box<dyn FnOnce(&mut AutoDeblendRequest)>> = vec![
+        type AutoDeblendMutator = Box<dyn FnOnce(&mut AutoDeblendRequest)>;
+        let cases: Vec<AutoDeblendMutator> = vec![
             Box::new(|r| r.line_ids.clear()),
             Box::new(|r| r.line_ids = vec!["  ".to_string()]),
             Box::new(|r| r.line_ids = vec!["L".repeat(MAX_BLIND_LINE_ID_BYTES + 1)]),
@@ -958,19 +962,47 @@ mod tests {
         }
 
         // Invalid finder-export format & oversized systems -> 400 Bad Request
-        let bad_fmt = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/spectra/finder-export")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(serde_json::json!({"format": "xml"}).to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
+        let dummy_system = serde_json::json!({
+            "rank": 1,
+            "z_abs": 0.25,
+            "z_err": 0.001,
+            "score": 10.0,
+            "confidence": "high",
+            "primary_ion": "O VI",
+            "primary_doublet_label": "O VI 1032,1038",
+            "primary_line_ids": ["OVI_1032"],
+            "matched_line_count": 1,
+            "distinct_ion_count": 1,
+            "rms_delta_v_kms": 2.0,
+            "combined_significance": 6.0,
+            "doublet_checks": [],
+            "matched_lines": []
+        });
+        for body in [
+            serde_json::json!({"format": "xml"}),
+            serde_json::json!({
+                "format": "json",
+                "payload": {
+                    "systems": vec![dummy_system; super::MAX_EXPORT_SYSTEMS + 1],
+                    "object_name": "QSO",
+                    "preset": "cos_ovi_civ",
+                }
+            }),
+        ] {
+            let bad_fmt = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/spectra/finder-export")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_fmt.status(), StatusCode::BAD_REQUEST);
+        }
 
         // Valid CSV and LaTeX export responses set expected headers + nosniff
         let resp_csv = app
