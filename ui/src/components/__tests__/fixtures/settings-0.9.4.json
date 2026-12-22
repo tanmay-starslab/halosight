@@ -1,0 +1,103 @@
+{
+ "schemaVersion": 2,
+ "schema": "cgs.settings.v2",
+ "tooltipsEnabled": false,
+ "tooltipDelayMs": 650,
+ "gpuTier": "low",
+ "tooltipShowShortcuts": false,
+ "tooltipShowPhysics": true,
+ "tooltipShowDetails": true,
+ "experienceMode": "guided",
+ "showBeginnerExplanations": true,
+ "theme": "light",
+ "themePreference": "light",
+ "accentTheme": "emerald",
+ "workspaceLayoutPreset": "compact",
+ "brandLogo": "obsidian_gloss",
+ "iconStyle": "liquid-crystal",
+ "colorblindSafe": true,
+ "mathTypography": "plain",
+ "uiDensity": "compact",
+ "fontScale": 110,
+ "uiBrightness": 1.1,
+ "defaultSpectraSplitPct": 44,
+ "reducedMotion": true,
+ "soundEnabled": true,
+ "defaultScale": "IGM",
+ "showPerfFooter": false,
+ "terminalFontSize": 15,
+ "terminalHeightPx": 300,
+ "terminalAutoSaveArtifacts": true,
+ "rendererPreference": "webgpu",
+ "svoBrickBudgetMb": 1024,
+ "fpsCap": 30,
+ "powerSaveMode": true,
+ "defaultCameraProjection": "orthographic",
+ "viewportExposure": 1.5,
+ "defaultInstrument": "HIRES",
+ "lsfMode": "gaussian",
+ "velocityFrame": "observed",
+ "ionizationTable": "fg20",
+ "continuumOrder": 3,
+ "cosmologyPreset": "tng",
+ "cacheQuotaMb": 2048,
+ "slurmPartition": "htc",
+ "slurmCores": 16,
+ "backendModeByToolkit": {
+  "pyneb": "preview"
+ },
+ "aiProvider": "openai",
+ "aiBaseUrl": "https://example.org/v1",
+ "aiModelId": "gpt-5",
+ "aiUseServerEnv": true,
+ "aiProfiles": {
+  "anthropic": {
+   "baseUrl": "https://api.anthropic.com",
+   "modelId": "claude-sonnet-4-20250514",
+   "reasoningEffort": "medium",
+   "temperature": 0.2,
+   "maxOutputTokens": 4096
+  },
+  "openai": {
+   "baseUrl": "https://example.org/v1",
+   "modelId": "gpt-5",
+   "reasoningEffort": "high",
+   "temperature": 0.7,
+   "maxOutputTokens": 8192
+  },
+  "gemini": {
+   "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+   "modelId": "gemini-2.5-pro",
+   "reasoningEffort": "medium",
+   "temperature": 0.2,
+   "maxOutputTokens": 4096
+  },
+  "openrouter": {
+   "baseUrl": "https://openrouter.ai/api/v1",
+   "modelId": "anthropic/claude-sonnet-4",
+   "reasoningEffort": "medium",
+   "temperature": 0.2,
+   "maxOutputTokens": 4096
+  },
+  "ollama": {
+   "baseUrl": "http://localhost:11434/v1",
+   "modelId": "llama3.1:8b",
+   "reasoningEffort": "medium",
+   "temperature": 0.2,
+   "maxOutputTokens": 4096
+  }
+ },
+ "aiToolPolicy": "full_auto",
+ "aiToolAllowlist": {
+  "raycast": false,
+  "voigt_fit": true,
+  "tng_spectra": true,
+  "field_map": true,
+  "survey": true,
+  "export": true,
+  "slurm": false
+ },
+ "aiFallbackProvider": "ollama",
+ "aiMaxToolSteps": 3,
+ "aiTokenBudget": 64000
+}

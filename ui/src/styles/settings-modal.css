@@ -152,6 +152,44 @@
   flex: 1 1 auto;
 }
 
+/* Tabs and section links share one flex column, so the links can sit under the active tab. */
+.settings-nav-tabs {
+  display: contents;
+}
+
+.settings-nav-btn {
+  flex-shrink: 0;
+}
+
+.settings-subnav {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  margin: 0 0 4px 17px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.settings-subnav-btn {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: var(--fs-md);
+  color: var(--text-secondary);
+  text-align: left;
+}
+
+.settings-subnav-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.settings-row-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
+}
+
 .settings-sidebar-footer {
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
@@ -1376,21 +1414,6 @@
   text-overflow: ellipsis;
 }
 
-.settings-reset-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 12px 14px;
-  border-radius: 11px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-2);
-}
-
-[data-theme='light'] .settings-reset-bar {
-  background: var(--bg-surface-1);
-}
-
 .settings-danger-btn {
   height: 30px;
   padding: 0 12px;
@@ -2075,6 +2098,9 @@
     border-bottom: 1px solid var(--border-hairline);
     overflow-x: auto;
     padding: 8px;
+  }
+  .settings-subnav {
+    display: none;
   }
   .settings-nav-list {
     flex-direction: row;

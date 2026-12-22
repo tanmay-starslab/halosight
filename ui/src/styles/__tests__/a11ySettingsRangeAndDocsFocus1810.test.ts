@@ -102,9 +102,9 @@ describe('Issues #1810 & #1811: Settings .settings-range >=24px target & /docs #
         assert.equal(sliders.length, 5, `Expected 5 .settings-range sliders, got ${sliders.length}`);
 
         const expectedKeys = [
-          'viewportExposure',
           'uiBrightness',
           'defaultSpectraSplitPct',
+          'viewportExposure',
           'terminalFontSize',
           'terminalHeightPx',
         ];
