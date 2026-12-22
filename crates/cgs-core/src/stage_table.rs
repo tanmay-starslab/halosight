@@ -89,7 +89,10 @@ impl StageTable {
     /// `("H2", 1)` is molecular hydrogen. `None` when the table does not hold that stage.
     pub fn row(&self, element: &str, stage: u8) -> Option<StageRow> {
         let (_, stages, first) = self.elements.iter().find(|(s, _, _)| s == element)?;
-        (1..=*stages).contains(&stage).then(|| StageRow(first + stage as usize - 1))
+        if stage == 0 || stage > *stages {
+            return None;
+        }
+        Some(StageRow(first + stage as usize - 1))
     }
 
     /// `(symbol, number of stages)` in table order (atomic number, with `H2` after `H`).
