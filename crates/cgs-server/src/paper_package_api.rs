@@ -306,6 +306,70 @@ fn is_valid_png_header(decoded: &[u8]) -> bool {
         && &decoded[12..16] == b"IHDR"
 }
 
+fn skip_doctype(rest: &str) -> Option<&str> {
+    // Caller verified `rest` starts with `<!doctype` (ASCII case-insensitive, 9 bytes).
+    let bytes = rest.as_bytes();
+    let mut i = 9usize;
+    let mut bracket_depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 && bytes[i..].starts_with(b"<!--") {
+            let after_comment = &rest[i + 4..];
+            let end = after_comment.find("-->")?;
+            i += 4 + end + 3;
+            continue;
+        }
+        if bracket_depth > 0 && bytes[i..].starts_with(b"<?") {
+            let after_pi = &rest[i + 2..];
+            let end = after_pi.find("?>")?;
+            i += 2 + end + 2;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return None;
+                }
+                bracket_depth -= 1;
+            }
+            b'>' if bracket_depth == 0 => return Some(&rest[i + 1..]),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_svg_open_tag_end(after_tag: &str) -> Option<usize> {
+    let bytes = after_tag.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'>' => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn has_svg_root(raw: &str) -> bool {
     if raw.contains('\0') {
         return false;
@@ -327,10 +391,10 @@ fn has_svg_root(raw: &str) -> bool {
             && rest.is_char_boundary(9)
             && rest[..9].eq_ignore_ascii_case("<!doctype")
         {
-            let Some(end) = rest.find('>') else {
+            let Some(after) = skip_doctype(rest) else {
                 return false;
             };
-            rest = &rest[end + 1..];
+            rest = after;
         } else {
             break;
         }
@@ -341,13 +405,13 @@ fn has_svg_root(raw: &str) -> bool {
     let Some(next) = after_tag.chars().next() else {
         return false;
     };
-    if !(next.is_ascii_whitespace() || next == '>' || next == '/') {
+    if !(next.is_ascii_whitespace() || next == '>' || after_tag.starts_with("/>")) {
         return false;
     }
-    let Some(open_end) = after_tag.find('>') else {
+    let Some(open_end) = find_svg_open_tag_end(after_tag) else {
         return false;
     };
-    if after_tag[..open_end].trim_end().ends_with('/') {
+    if open_end > 0 && after_tag.as_bytes()[open_end - 1] == b'/' {
         return true;
     }
     after_tag[open_end + 1..].contains("</svg>")
@@ -1339,6 +1403,12 @@ mod tests {
     const TINY_PNG_B64: &str =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
 
+    async fn oneshot_paper_package(req: Request<Body>) -> axum::response::Response {
+        static ROUTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ROUTER_LOCK.lock().await;
+        test_router().oneshot(req).await.unwrap()
+    }
+
     fn test_router() -> axum::Router {
         let state = AppState::new(
             "nonexistent-ui-dir",
@@ -1364,7 +1434,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_export_paper_package_full_zip_integrity() {
-        let app = test_router();
         let body = serde_json::json!({
             "object_id": "tng50_halo_99",
             "galaxy_label": "TNG50-1 Halo 99 (MW-like)",
@@ -1390,17 +1459,15 @@ mod tests {
             "session_metadata": { "splitRatio": 0.42, "theme": "light" }
         });
 
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -1505,19 +1572,15 @@ mod tests {
             .body(Body::from(payload))
             .unwrap();
 
-        let b1 = test_router()
-            .oneshot(req1)
+        let b1 = oneshot_paper_package(req1)
             .await
-            .unwrap()
             .into_body()
             .collect()
             .await
             .unwrap()
             .to_bytes();
-        let b2 = test_router()
-            .oneshot(req2)
+        let b2 = oneshot_paper_package(req2)
             .await
-            .unwrap()
             .into_body()
             .collect()
             .await
@@ -1529,18 +1592,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_export_paper_package_minimal_defaults() {
-        let app = test_router();
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
 
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -1566,48 +1626,42 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_export_paper_package_rejects_invalid_png_and_svg() {
-        let bad_png = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"figure_png_b64":"bm90LWEtcG5n"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bad_png = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"figure_png_b64":"bm90LWEtcG5n"}"#))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(bad_png.status(), StatusCode::BAD_REQUEST);
 
-        let bad_svg = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"figure_svg":"<html>not svg</html>"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bad_svg = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"figure_svg":"<html>not svg</html>"}"#))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(bad_svg.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn test_api_export_paper_package_sanitizes_path_traversal_filename() {
-        let resp = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"figure_filename":"../../etc/passwd","object_id":"../evil/id"}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"figure_filename":"../../etc/passwd","object_id":"../evil/id"}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let (names, _) = read_zip_entries(&bytes);
@@ -1828,7 +1882,20 @@ assert consts['LABEL'] == sys.argv[2], consts\n";
         assert!(super::has_svg_root(
             "\u{feff}<?xml version=\"1.0\"?><!-- chart --><!DOCTYPE svg PUBLIC \"x\" \"y\"><svg width=\"1\" height=\"1\"/>"
         ));
+        assert!(super::has_svg_root(
+            "<!DOCTYPE svg [<!ENTITY label \"Halo\">]><svg xmlns=\"http://www.w3.org/2000/svg\"><text>&label;</text></svg>"
+        ));
+        assert!(super::has_svg_root(
+            "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://example.org/a>b.dtd\"><svg/>"
+        ));
+        assert!(super::has_svg_root(
+            "<!DOCTYPE svg [<!ELEMENT svg ANY><!ENTITY x \"a]>b\"><!-- ]> --><svg/>]><svg><g/></svg>"
+        ));
         assert!(super::has_svg_root("<svg><g/></svg>"));
+        assert!(super::has_svg_root("<svg data-note=\">\"/>"));
+        assert!(!super::has_svg_root("<svg data-note=\"/>\">"));
+        assert!(!super::has_svg_root("<svg / >"));
+        assert!(!super::has_svg_root("<svg/foo></svg/foo>"));
         assert!(!super::has_svg_root("<html><svg></svg></html>"));
         assert!(!super::has_svg_root("<!-- <svg></svg> -->"));
         assert!(!super::has_svg_root("<svgfoo></svgfoo>"));
@@ -1836,7 +1903,22 @@ assert consts['LABEL'] == sys.argv[2], consts\n";
         assert!(!super::has_svg_root("<!-- unclosed <svg></svg>"));
         assert!(!super::has_svg_root("<?xml unclosed <svg/>"));
         assert!(!super::has_svg_root("<!DOCTYPE unclosed <svg/>"));
+        assert!(!super::has_svg_root("<!DOCTYPE svg [<!ENTITY unclosed \"x\"><svg/>"));
         assert!(!super::has_svg_root("<svg\0></svg>"));
+    }
+
+    #[test]
+    fn png_data_url_prefix_and_min_header_validation() {
+        assert_eq!(
+            super::strip_png_data_url_prefix("DATA:IMAGE/PNG;BASE64,YWJj"),
+            "YWJj"
+        );
+        let mut min_png = vec![0u8; 33];
+        min_png[..8].copy_from_slice(&super::PNG_MAGIC);
+        min_png[8..12].copy_from_slice(&[0, 0, 0, 13]);
+        min_png[12..16].copy_from_slice(b"IHDR");
+        assert!(super::is_valid_png_header(&min_png));
+        assert!(!super::is_valid_png_header(&min_png[..32]));
     }
 
     #[test]

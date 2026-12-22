@@ -69,46 +69,84 @@ fn split_engine_used(e: &str) -> (String, Option<String>) {
     (pkg, ver)
 }
 
-fn is_abs_path_token(word: &str) -> bool {
-    let stripped = word.trim_start_matches(['\'', '"', '(', '[', '{']);
-    if stripped.starts_with('/') {
+fn is_bare_abs_path(s: &str) -> bool {
+    let s = s.trim_start_matches(['\'', '"', '(', '[', '{']);
+    if s.starts_with('/') || s.starts_with("\\\\") {
         return true;
     }
-    if let Some((_, val)) = stripped.split_once('=') {
-        let val = val.trim_start_matches(['\'', '"', '(', '[', '{']);
-        if val.starts_with('/') {
-            return true;
-        }
-        let bytes = val.as_bytes();
-        if bytes.len() >= 3
-            && bytes[0].is_ascii_alphabetic()
-            && bytes[1] == b':'
-            && (bytes[2] == b'\\' || (bytes[2] == b'/' && bytes.get(3) != Some(&b'/')))
-        {
-            return true;
-        }
+    if s.len() >= 7 && s[..7].eq_ignore_ascii_case("file://") {
+        return true;
     }
-    let bytes = stripped.as_bytes();
+    let bytes = s.as_bytes();
     bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || (bytes[2] == b'/' && bytes.get(3) != Some(&b'/')))
 }
 
+fn is_abs_path_or_colon_value(s: &str) -> bool {
+    let s = s.trim_start_matches(['\'', '"', '(', '[', '{']);
+    if is_bare_abs_path(s) {
+        return true;
+    }
+    if let Some((key, val)) = s.split_once(':') {
+        if !key.is_empty() {
+            let val = val.trim_start_matches(['\'', '"', '(', '[', '{']);
+            if !val.starts_with("//") && is_bare_abs_path(val) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_abs_path_token(word: &str) -> bool {
+    if is_abs_path_or_colon_value(word) {
+        return true;
+    }
+    let stripped = word.trim_start_matches(['\'', '"', '(', '[', '{']);
+    if let Some((_, val)) = stripped.split_once('=') {
+        return is_abs_path_or_colon_value(val);
+    }
+    false
+}
+
+fn strip_control_and_ansi(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn sanitize_reason_line(line: &str) -> String {
     let mut out = String::new();
     let mut out_chars = 0usize;
     for raw_word in line.split_whitespace() {
-        let cleaned: String = raw_word.chars().filter(|c| !c.is_control()).collect();
+        let cleaned = strip_control_and_ansi(raw_word);
         if cleaned.is_empty() || is_abs_path_token(&cleaned) {
             continue;
         }
         if !out.is_empty() {
-            out.push(' ');
-            out_chars += 1;
-            if out_chars >= 160 {
+            if out_chars >= 159 {
                 break;
             }
+            out.push(' ');
+            out_chars += 1;
         }
         let remaining = 160 - out_chars;
         for ch in cleaned.chars().take(remaining) {
@@ -349,12 +387,32 @@ mod tests {
             "import failed at"
         );
         assert_eq!(
-            short("rate=10 km/s url=https://example.com/api"),
-            "rate=10 km/s url=https://example.com/api"
+            short("rate=10 km/s url=https://example.com/api url:https://example.org/v1"),
+            "rate=10 km/s url=https://example.com/api url:https://example.org/v1"
+        );
+        assert_eq!(
+            short("cannot read file:///home/alice/data.h5 URI='file:///Users/alice/x.h5'"),
+            "cannot read"
+        );
+        assert_eq!(
+            short("path:/home/alice/venv/bin/python error:/tmp/mod.py failed"),
+            "failed"
+        );
+        assert_eq!(
+            short("err:C:\\Users\\alice\\x.py unc=\\\\server\\share\\data.h5 denied"),
+            "denied"
+        );
+        assert_eq!(
+            short("\x1b[31m/home/alice/x.py\x1b[0m failed"),
+            "failed"
         );
         assert_eq!(short("real failure\n/tmp/only/path\n   \n"), "real failure");
         assert_eq!(short("/tmp/only/path\n('/opt/venv')"), "");
         assert_eq!(short(&"a".repeat(300)).chars().count(), 160);
+        let boundary = format!("{} tail", "a".repeat(159));
+        let bounded = short(&boundary);
+        assert_eq!(bounded.chars().count(), 159);
+        assert!(!bounded.ends_with(' '));
     }
 
     #[test]
