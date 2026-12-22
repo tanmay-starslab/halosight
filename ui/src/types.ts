@@ -253,6 +253,8 @@ export interface SpectraControls {
   /** Automatic Rust Voigt fit of the noisy spectrum ("Fitted components"). */
   showFitComponents?: boolean;
   bandFilter: 'ALL' | SpectralBand;
+  /** Line ids to show (`lib/lineSelection.ts`). Absent or null shows every available line. */
+  selectedLineIds?: string[] | null;
 }
 
 export type EmissionLineId =

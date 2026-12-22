@@ -1,0 +1,209 @@
+/* Line picker popover of the Spectra pane (components/LinePicker.ts). */
+
+.line-picker-anchor {
+  display: inline-flex;
+}
+
+.line-picker {
+  position: absolute;
+  top: calc(100% + 7px);
+  left: 0;
+  width: min(348px, calc(100vw - 32px));
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--bg-glass-strong);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-modal);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 65;
+  text-align: left;
+}
+
+.line-picker[hidden] {
+  display: none;
+}
+
+.line-picker-search {
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface-2);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.line-picker-search:focus-visible,
+.line-picker-chip:focus-visible,
+.line-picker-clear:focus-visible,
+.line-picker-star:focus-visible,
+.line-picker-pick input:focus-visible {
+  outline: 2px solid var(--accent-border);
+  outline-offset: 1px;
+}
+
+.line-picker-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.line-picker-chip,
+.line-picker-clear {
+  min-height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-hairline);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.line-picker-chip:hover:not(:disabled),
+.line-picker-clear:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.line-picker-chip[aria-pressed='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.line-picker-chip:disabled,
+.line-picker-clear:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.line-picker-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.line-picker-status {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.line-picker-list {
+  max-height: min(320px, 42vh);
+  overflow-y: auto;
+  border-top: 1px solid var(--border-hairline);
+  padding-top: 4px;
+}
+
+.line-picker-group-head {
+  padding: 6px 4px 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.line-picker-row {
+  display: flex;
+  align-items: center;
+  min-height: 26px;
+  border-radius: 6px;
+}
+
+.line-picker-row:hover {
+  background: var(--bg-hover);
+}
+
+.line-picker-pick {
+  flex: 1;
+  min-width: 0;
+  min-height: 26px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 4px;
+  font-size: 12px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.line-picker-pick input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex: none;
+  accent-color: var(--accent-text);
+}
+
+.line-picker-name {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.line-picker-num {
+  flex: none;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.line-picker-tag {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.line-picker-row.is-off .line-picker-name,
+.line-picker-row.is-off .line-picker-num {
+  opacity: 0.5;
+}
+
+.line-picker-row.is-off .line-picker-pick {
+  cursor: default;
+}
+
+.line-picker-star {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--text-muted);
+  opacity: 0.45;
+}
+
+.line-picker-star:hover,
+.line-picker-star:focus-visible {
+  opacity: 1;
+}
+
+.line-picker-star[aria-pressed='true'] {
+  color: var(--accent-text);
+  opacity: 1;
+}
+
+.line-picker-empty {
+  margin: 0;
+  padding: 10px 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+/* Above 16 grid panels the canvas is taller than the pane and the pane scrolls. */
+.spectra-canvas-wrap.is-grid-scroll {
+  overflow-y: auto;
+}
