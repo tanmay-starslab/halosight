@@ -265,6 +265,12 @@ describe('ScaleLadderModal hardening', () => {
           assert.ok(tab.id.startsWith('sl-tab-'));
         }
 
+        // Initial range scrubber must expose aria-valuetext before open()
+        const initialScrubber = modal.el.querySelector<HTMLInputElement>('[data-slot="scrubber"]')!;
+        const initialValText = initialScrubber.getAttribute('aria-valuetext') ?? '';
+        assert.ok(initialValText.length > 0);
+        assert.doesNotMatch(initialValText, /NaN|Infinity/);
+
         const modeExplorer = modal.el.querySelector<HTMLButtonElement>('[data-sl-mode="explorer"]')!;
         const modeResearch = modal.el.querySelector<HTMLButtonElement>('[data-sl-mode="research"]')!;
         assert.equal(modeExplorer.getAttribute('aria-pressed'), 'false');
@@ -367,12 +373,14 @@ describe('ScaleLadderModal hardening', () => {
       const origCancel = globalThis.cancelAnimationFrame;
       const origGetContext = window.HTMLCanvasElement.prototype.getContext;
       const cancelled: number[] = [];
+      const rafCallbacks: FrameRequestCallback[] = [];
       let nextRafId = 1;
       const mockCtx = makeMockCanvasContext();
 
       window.HTMLCanvasElement.prototype.getContext = (() => mockCtx.ctx) as unknown as typeof window.HTMLCanvasElement.prototype.getContext;
-      globalThis.requestAnimationFrame = (() => {
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
         nextRafId += 1;
+        rafCallbacks.push(cb);
         return nextRafId;
       }) as typeof requestAnimationFrame;
       globalThis.cancelAnimationFrame = ((id: number) => {
@@ -400,6 +408,13 @@ describe('ScaleLadderModal hardening', () => {
         assert.ok(internal.rafId !== null);
         // Very small radius used to produce negative globalAlpha in ISM supernova pulse
         internal.animPhase = Number.NaN;
+        // Animation tick recovers non-finite animPhase back to a finite phase
+        const tickCb = rafCallbacks[rafCallbacks.length - 1];
+        if (tickCb) {
+          tickCb(16);
+          assert.ok(Number.isFinite(internal.animPhase));
+          internal.animPhase = Number.NaN;
+        }
         internal.drawRegimeIllustration(mockCtx.ctx, 'ism', 50, 50, 10, '#fb7185', false);
         for (const a of mockCtx.alphas) {
           assert.ok(Number.isFinite(a) && a >= 0 && a <= 1, `globalAlpha out of [0,1]: ${a}`);
@@ -520,7 +535,10 @@ describe('ScalingExplorerModal hardening', () => {
       globalThis.fetch = (async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes('/api/catalog/columns')) {
-          return jsonResponse(makeOverviewPayload());
+          const ov = makeOverviewPayload();
+          ov.catalogs = [null as unknown as (typeof ov.catalogs)[number]].concat(ov.catalogs);
+          ov.columns = [null as unknown as (typeof ov.columns)[number]].concat(ov.columns);
+          return jsonResponse(ov);
         }
         if (url.includes('/api/catalog/query')) {
           return jsonResponse(
@@ -530,6 +548,12 @@ describe('ScalingExplorerModal hardening', () => {
                 { id: 2, x: Number.NaN, y: 0.5, color: 0.2 },
                 { id: 3, x: 0.8, y: Number.POSITIVE_INFINITY, color: 0.4 },
                 { id: 4, x: 0.7, y: 0.6, color: Number.NaN },
+              ],
+              median_y_binned: [
+                null,
+                { x_center: Number.NaN, y_median: 0.1, y_p16: 0.0, y_p84: 0.2, count: 3 },
+                { x_center: 0.25, y_median: -0.8, y_p16: -1.0, y_p84: -0.6, count: 10 },
+                { x_center: 0.75, y_median: 0.2, y_p16: 0.0, y_p84: 0.4, count: 12 },
               ],
               pearson_r: Number.POSITIVE_INFINITY,
               spearman_rho: Number.NaN,
@@ -542,12 +566,14 @@ describe('ScalingExplorerModal hardening', () => {
           return jsonResponse({
             subhalo_id: 1,
             groups: [
+              null,
               {
                 family: 'stellar_circs',
                 family_label: xssPayload,
                 table_name: 'stellar_circs',
                 snapshot_num: 99,
                 fields: [
+                  null,
                   {
                     key: 'bad',
                     label: xssPayload,
@@ -572,10 +598,14 @@ describe('ScalingExplorerModal hardening', () => {
         await flushMicrotasks(12);
 
         const internal = modal as unknown as {
-          suppPlottedPoints: Array<{ raw: { id: number; x: number; y: number } }>;
+          suppPlottedPoints: Array<{ raw: { id: number; x: number; y: number }; px: number; py: number }>;
+          suppHoveredPoint: unknown;
+          lastPlotBounds: unknown;
+          lastSuppGeom: unknown;
           openSubhaloDossier: (id: number) => Promise<void>;
           applySuppOverview: (ov: unknown) => void;
           syncLinkedSubsetUi: (s: unknown) => void;
+          renderSuppScene: (ctx: CanvasRenderingContext2D, w: number, h: number, isExport: boolean) => void;
           commitCatalogBrush: (
             kind: 'box' | 'lasso',
             geom: { xMin?: number; xMax?: number; yMin?: number; yMax?: number; vertices?: Array<[number, number]> },
@@ -592,9 +622,57 @@ describe('ScalingExplorerModal hardening', () => {
           [1, 4],
         );
 
+        // Supplementary copyApjLatex handles null/non-finite median_y_binned and non-finite total_matched
+        const copiedTexts: string[] = [];
+        const origClip = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard');
+        Object.defineProperty(globalThis.navigator, 'clipboard', {
+          value: {
+            writeText: async (txt: string) => {
+              copiedTexts.push(txt);
+            },
+          },
+          configurable: true,
+        });
+        try {
+          await internal.copyApjLatex();
+        } finally {
+          if (origClip) {
+            Object.defineProperty(globalThis.navigator, 'clipboard', origClip);
+          } else {
+            delete (globalThis.navigator as unknown as { clipboard?: unknown }).clipboard;
+          }
+        }
+        assert.equal(copiedTexts.length, 1);
+        assert.match(copiedTexts[0], /\\begin\{deluxetable\*\}/);
+        assert.match(copiedTexts[0], /0\.250 & -0\.800/);
+        assert.match(copiedTexts[0], /N = 2/);
+        assert.doesNotMatch(copiedTexts[0], /NaN|Infinity/);
+
         // Malformed overview payload is safely ignored
         internal.applySuppOverview({ loaded_count: Number.NaN, row_count: -5, catalogs: null, columns: null });
         assert.equal(internal.suppPlottedPoints.length, 2);
+
+        // renderSuppScene clears stale lastPlotBounds & lastSuppGeom on all-non-finite and extreme finite overflow
+        const savedPoints = internal.suppPlottedPoints.slice();
+        internal.suppPlottedPoints = [
+          { raw: { id: 9, x: Number.NaN, y: 1 }, px: 0, py: 0 },
+        ];
+        internal.renderSuppScene(mockCtx.ctx, 640, 420, false);
+        assert.equal(internal.lastPlotBounds, null);
+        assert.equal(internal.lastSuppGeom, null);
+
+        internal.suppPlottedPoints = [
+          { raw: { id: 10, x: -1e308, y: 0 }, px: 0, py: 0 },
+          { raw: { id: 11, x: 1e308, y: 1 }, px: 0, py: 0 },
+        ];
+        internal.renderSuppScene(mockCtx.ctx, 640, 420, false);
+        assert.equal(internal.lastPlotBounds, null);
+        assert.equal(internal.lastSuppGeom, null);
+
+        internal.suppPlottedPoints = savedPoints;
+        internal.renderSuppScene(mockCtx.ctx, 640, 420, false);
+        assert.ok(internal.lastPlotBounds !== null);
+        assert.ok(internal.lastSuppGeom !== null);
 
         // XSS payload inside dossier is escaped cleanly (never parsed as a script element)
         await internal.openSubhaloDossier(1);
@@ -742,6 +820,109 @@ describe('ScalingExplorerModal hardening', () => {
           }
         }
         assert.ok(notes.some((n) => n.msg.includes('ApJ LaTeX')));
+      } finally {
+        globalThis.fetch = origFetch;
+        modal.destroy();
+      }
+    });
+  });
+
+  it('validates x_meta/y_meta/color_meta, clears hover on count=0, and cancels loading flags on close()', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const coldOverviewDeferred = deferred<Response>();
+      const demoDeferred = deferred<Response>();
+      const notes: Array<{ msg: string; sub?: string }> = [];
+      let phase: 'cold' | 'ready' = 'cold';
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/catalog/columns')) {
+          if (phase === 'cold') return coldOverviewDeferred.promise;
+          return jsonResponse(makeOverviewPayload());
+        }
+        if (url.includes('/api/catalog/load')) {
+          return demoDeferred.promise;
+        }
+        if (url.includes('/api/catalog/query')) {
+          return jsonResponse(
+            makeScatterResponse({
+              x_meta: { unit: '' },
+              y_meta: { key: 'y', label: 'Y' },
+            }),
+          );
+        }
+        return jsonResponse({});
+      }) as typeof fetch;
+
+      const modal = new ScalingExplorerModal({
+        onNotify: (msg, sub) => notes.push({ msg, sub }),
+      });
+      const internal = modal as unknown as {
+        suppOverview: unknown;
+        suppOverviewLoading: boolean;
+        suppQuery: { color_meta?: unknown } | null;
+        suppHoveredPoint: unknown;
+        hoverCardEl: HTMLElement;
+        applySuppOverview: (ov: unknown) => void;
+        runSuppQuery: () => Promise<void>;
+        suppXCol: string;
+        suppYCol: string;
+      };
+      internal.suppOverview = null;
+      document.body.appendChild(modal.el);
+
+      try {
+        // Closing while cold overview fetch is in-flight resets suppOverviewLoading
+        modal.open('supplementary');
+        assert.equal(internal.suppOverviewLoading, true);
+        modal.close();
+        assert.equal(internal.suppOverviewLoading, false);
+        coldOverviewDeferred.resolve(jsonResponse(makeOverviewPayload()));
+        await flushMicrotasks(6);
+
+        // Re-open with ready overview and trigger demo load, then close before resolve
+        phase = 'ready';
+        modal.open('supplementary');
+        await flushMicrotasks(6);
+        const loadBtn = modal.el.querySelector<HTMLButtonElement>('[data-se-supp-load-demo]')!;
+        loadBtn.click();
+        assert.equal(loadBtn.disabled, true);
+        modal.close();
+        assert.equal(loadBtn.disabled, false);
+        demoDeferred.resolve(jsonResponse(makeOverviewPayload()));
+        await flushMicrotasks(6);
+        assert.equal(notes.length, 0);
+
+        // Re-open and test x_meta/y_meta validation & color_meta stripping
+        modal.open('supplementary');
+        await flushMicrotasks(6);
+        internal.suppXCol = 'CircAbove07Frac';
+        internal.suppYCol = 'log_mh2_mhi';
+        await internal.runSuppQuery();
+        assert.equal(internal.suppQuery, null);
+        const summary = modal.el.querySelector('[data-slot="se-action-summary"]')?.textContent ?? '';
+        assert.match(summary, /malformed scatter response/);
+
+        // Valid x_meta/y_meta with malformed color_meta strips color_meta cleanly
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/api/catalog/query')) {
+            return jsonResponse(makeScatterResponse({ color_meta: { unit: 'dex' } }));
+          }
+          return jsonResponse(makeOverviewPayload());
+        }) as typeof fetch;
+        await internal.runSuppQuery();
+        const afterValid = (modal as unknown as { suppQuery: { color_meta?: unknown } | null }).suppQuery;
+        assert.ok(afterValid !== null);
+        assert.equal(afterValid.color_meta, null);
+
+        // applySuppOverview(count === 0) clears suppHoveredPoint and hides hoverCardEl
+        internal.suppHoveredPoint = { raw: { id: 1, x: 0, y: 0 }, px: 10, py: 10 };
+        internal.hoverCardEl.hidden = false;
+        internal.applySuppOverview(makeOverviewPayload({ loaded_count: 0, row_count: 0 }));
+        assert.equal(internal.suppHoveredPoint, null);
+        assert.equal(internal.hoverCardEl.hidden, true);
       } finally {
         globalThis.fetch = origFetch;
         modal.destroy();

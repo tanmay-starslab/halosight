@@ -7,13 +7,17 @@ import {
   queryCatalogScatter,
   runObsCrossmatch,
   subscribeCatalogOverview,
+  type CatalogBinnedMedian,
   type CatalogColumnMeta,
   type CatalogColumnsOverview,
   type CatalogScatterPoint,
   type CatalogScatterQueryResponse,
+  type JoinedCatalogSummary,
   type ObsCrossmatchResult,
   type ObsSurvey,
   type SubhaloDossier,
+  type SubhaloDossierField,
+  type SubhaloDossierGroup,
 } from '../api/client';
 import { CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import {
@@ -221,8 +225,66 @@ function formatTickCompact(v: number): string {
 }
 
 function formatSuppAxisTitle(meta: CatalogColumnMeta, isLog: boolean): string {
-  const unitSuffix = meta.unit ? ` [${meta.unit}]` : '';
-  return isLog ? `log10(${meta.label})${unitSuffix}` : `${meta.label}${unitSuffix}`;
+  const label = typeof meta.label === 'string' ? meta.label : '';
+  const unitSuffix = typeof meta.unit === 'string' && meta.unit ? ` [${meta.unit}]` : '';
+  return isLog ? `log10(${label})${unitSuffix}` : `${label}${unitSuffix}`;
+}
+
+function hasValidAxisMeta(m: unknown): m is CatalogColumnMeta {
+  if (m === null || typeof m !== 'object') return false;
+  const rec = m as Record<string, unknown>;
+  return typeof rec.key === 'string' && rec.key.length > 0 && typeof rec.label === 'string';
+}
+
+function isValidOverviewColumn(c: unknown): c is CatalogColumnMeta {
+  if (!hasValidAxisMeta(c)) return false;
+  const rec = c as unknown as Record<string, unknown>;
+  return typeof rec.family_label === 'string';
+}
+
+function isValidJoinedCatalog(c: unknown): c is JoinedCatalogSummary {
+  if (c === null || typeof c !== 'object') return false;
+  const rec = c as Record<string, unknown>;
+  return typeof rec.family_label === 'string';
+}
+
+function sanitizeSuppOverview(overview: unknown): CatalogColumnsOverview | null {
+  if (overview === null || typeof overview !== 'object') return null;
+  const rec = overview as Record<string, unknown>;
+  if (!Array.isArray(rec.columns) || !Array.isArray(rec.catalogs)) return null;
+  const raw = overview as CatalogColumnsOverview;
+  return {
+    ...raw,
+    columns: raw.columns.filter(isValidOverviewColumn),
+    catalogs: raw.catalogs.filter(isValidJoinedCatalog),
+  };
+}
+
+function isValidBinnedMedian(b: unknown): b is CatalogBinnedMedian {
+  if (b === null || typeof b !== 'object') return false;
+  const rec = b as Record<string, unknown>;
+  return (
+    typeof rec.x_center === 'number' &&
+    Number.isFinite(rec.x_center) &&
+    typeof rec.y_median === 'number' &&
+    Number.isFinite(rec.y_median) &&
+    typeof rec.y_p16 === 'number' &&
+    Number.isFinite(rec.y_p16) &&
+    typeof rec.y_p84 === 'number' &&
+    Number.isFinite(rec.y_p84)
+  );
+}
+
+function isValidDossierGroup(g: unknown): g is SubhaloDossierGroup {
+  if (g === null || typeof g !== 'object') return false;
+  const rec = g as Record<string, unknown>;
+  return typeof rec.family_label === 'string';
+}
+
+function isValidDossierField(f: unknown): f is SubhaloDossierField {
+  if (f === null || typeof f !== 'object') return false;
+  const rec = f as Record<string, unknown>;
+  return typeof rec.key === 'string' && typeof rec.label === 'string';
 }
 
 interface PlotBounds {
@@ -664,7 +726,7 @@ export class ScalingExplorerModal {
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
 
   // Supplementary Catalog Explorer state
-  private suppOverview: CatalogColumnsOverview | null = getCachedCatalogOverview();
+  private suppOverview: CatalogColumnsOverview | null = sanitizeSuppOverview(getCachedCatalogOverview());
   private suppOverviewLoading = false;
   private suppQuery: CatalogScatterQueryResponse | null = null;
   private suppPlottedPoints: SuppPlottedPoint[] = [];
@@ -680,6 +742,7 @@ export class ScalingExplorerModal {
   private suppShowMedian = true;
   private suppOverviewReqId = 0;
   private suppDemoLoading = false;
+  private suppDemoReqId = 0;
   private suppQueryReqId = 0;
   private suppDossierReqId = 0;
   private suppDossierAbortCtrl: AbortController | null = null;
@@ -1551,6 +1614,11 @@ export class ScalingExplorerModal {
     this.suppDossierReqId++;
     this.suppQueryReqId++;
     this.suppOverviewReqId++;
+    this.suppDemoReqId++;
+    this.suppOverviewLoading = false;
+    this.suppDemoLoading = false;
+    const demoBtn = this.el.querySelector<HTMLButtonElement>('[data-se-supp-load-demo]');
+    if (demoBtn) demoBtn.disabled = false;
     if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
       cancelAnimationFrame(this.openRafId);
       this.openRafId = null;
@@ -1654,12 +1722,13 @@ export class ScalingExplorerModal {
   }
 
   private applySuppOverview(overview: CatalogColumnsOverview): void {
-    if (this.destroyed || !overview || !Array.isArray(overview.columns) || !Array.isArray(overview.catalogs)) {
+    const safeOverview = sanitizeSuppOverview(overview);
+    if (this.destroyed || !safeOverview) {
       return;
     }
-    this.suppOverview = overview;
-    const count = Number.isFinite(overview.loaded_count) ? Math.max(0, Math.trunc(overview.loaded_count)) : 0;
-    const rowCount = Number.isFinite(overview.row_count) ? Math.max(0, Math.trunc(overview.row_count)) : 0;
+    this.suppOverview = safeOverview;
+    const count = Number.isFinite(safeOverview.loaded_count) ? Math.max(0, Math.trunc(safeOverview.loaded_count)) : 0;
+    const rowCount = Number.isFinite(safeOverview.row_count) ? Math.max(0, Math.trunc(safeOverview.row_count)) : 0;
     this.suppModeCountEl.hidden = count === 0;
     this.suppModeCountEl.textContent = `${count}`;
 
@@ -1667,13 +1736,17 @@ export class ScalingExplorerModal {
     if (this.mode === 'supplementary' && subtitleEl) {
       subtitleEl.textContent =
         count > 0
-          ? `${count} joined ${count === 1 ? 'catalog' : 'catalogs'}, ${rowCount.toLocaleString('en-US')} rows, ${overview.columns.length} columns`
+          ? `${count} joined ${count === 1 ? 'catalog' : 'catalogs'}, ${rowCount.toLocaleString('en-US')} rows, ${safeOverview.columns.length} columns`
           : 'No supplementary catalogs loaded';
     }
 
     if (count === 0) {
       this.suppQuery = null;
       this.suppPlottedPoints = [];
+      this.suppHoveredPoint = null;
+      this.hideHoverCard();
+      this.lastPlotBounds = null;
+      this.lastSuppGeom = null;
       this.suppDossier = null;
       this.suppSelectedId = null;
       this.suppXCol = '';
@@ -1687,8 +1760,8 @@ export class ScalingExplorerModal {
       return;
     }
 
-    this.populateSuppColumnSelects(overview);
-    this.renderSuppQuickPresets(overview);
+    this.populateSuppColumnSelects(safeOverview);
+    this.renderSuppQuickPresets(safeOverview);
     this.syncModeUi();
     if (this.mode === 'supplementary' && this.openState) {
       void this.runSuppQuery();
@@ -1696,11 +1769,14 @@ export class ScalingExplorerModal {
   }
 
   private findSuppColumnMeta(key: string): CatalogColumnMeta | undefined {
-    return this.suppOverview?.columns.find((c) => c.key === key);
+    return this.suppOverview?.columns.find((c) => isValidOverviewColumn(c) && c.key === key);
   }
 
   private populateSuppColumnSelects(overview: CatalogColumnsOverview): void {
-    const numericCols = overview.columns.filter((c) => c.dtype !== 'string' && c.finite_count > 0);
+    const validCols = Array.isArray(overview.columns) ? overview.columns.filter(isValidOverviewColumn) : [];
+    const numericCols = validCols.filter(
+      (c) => c.dtype !== 'string' && typeof c.finite_count === 'number' && Number.isFinite(c.finite_count) && c.finite_count > 0,
+    );
     const byFamily = new Map<string, CatalogColumnMeta[]>();
     for (const c of numericCols) {
       const list = byFamily.get(c.family_label) ?? [];
@@ -1762,12 +1838,14 @@ export class ScalingExplorerModal {
   }
 
   private renderSuppQuickPresets(overview: CatalogColumnsOverview): void {
-    const keySet = new Set(overview.columns.map((c) => c.key));
+    const validCols = Array.isArray(overview.columns) ? overview.columns.filter(isValidOverviewColumn) : [];
+    const validCatalogs = Array.isArray(overview.catalogs) ? overview.catalogs.filter(isValidJoinedCatalog) : [];
+    const keySet = new Set(validCols.map((c) => c.key));
     const available = SUPP_QUICK_PRESETS.filter(
       (p) => keySet.has(p.xCol) && keySet.has(p.yCol),
     );
     if (available.length === 0) {
-      this.suppPresetsEl.innerHTML = overview.catalogs
+      this.suppPresetsEl.innerHTML = validCatalogs
         .slice(0, 4)
         .map((c) => `<span class="sim-field-chip">${escapeHtml(c.family_label)}</span>`)
         .join('');
@@ -1798,6 +1876,7 @@ export class ScalingExplorerModal {
   private async loadDemoBundleInPlace(): Promise<void> {
     if (this.destroyed || this.suppDemoLoading) return;
     this.suppDemoLoading = true;
+    const demoReqId = ++this.suppDemoReqId;
     const btn = this.el.querySelector<HTMLButtonElement>('[data-se-supp-load-demo]');
     if (btn) btn.disabled = true;
     try {
@@ -1806,7 +1885,7 @@ export class ScalingExplorerModal {
         join_mode: 'left',
         append: false,
       });
-      if (this.destroyed) return;
+      if (this.destroyed || !this.openState || demoReqId !== this.suppDemoReqId) return;
       this.applySuppOverview(ov);
       const count = Number.isFinite(ov.loaded_count) ? ov.loaded_count : 0;
       const rows = Number.isFinite(ov.row_count) ? ov.row_count : 0;
@@ -1815,13 +1894,15 @@ export class ScalingExplorerModal {
         `${count} tables, ${rows} subhalos`,
       );
     } catch (err) {
-      if (this.destroyed) return;
+      if (this.destroyed || !this.openState || demoReqId !== this.suppDemoReqId) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (this.actionSummaryEl) this.actionSummaryEl.textContent = `Demo load failed: ${msg}`;
       this.opts?.onNotify?.('Failed to load Demo Bundle', msg);
     } finally {
-      this.suppDemoLoading = false;
-      if (btn && !this.destroyed) btn.disabled = false;
+      if (demoReqId === this.suppDemoReqId) {
+        this.suppDemoLoading = false;
+        if (btn && !this.destroyed) btn.disabled = false;
+      }
     }
   }
 
@@ -1839,7 +1920,12 @@ export class ScalingExplorerModal {
         max_points: 10_000,
       });
       if (this.destroyed || reqId !== this.suppQueryReqId) return;
-      if (!resp || !Array.isArray(resp.points) || !resp.x_meta || !resp.y_meta) {
+      if (
+        !resp ||
+        !Array.isArray(resp.points) ||
+        !hasValidAxisMeta(resp.x_meta) ||
+        !hasValidAxisMeta(resp.y_meta)
+      ) {
         this.suppQuery = null;
         this.suppPlottedPoints = [];
         this.suppHoveredPoint = null;
@@ -1858,10 +1944,14 @@ export class ScalingExplorerModal {
           typeof p.y === 'number' &&
           Number.isFinite(p.y),
       );
+      const safeColorMeta = hasValidAxisMeta(resp.color_meta) ? resp.color_meta : null;
       const safeResp: CatalogScatterQueryResponse = {
         ...resp,
         points: finitePoints,
-        median_y_binned: Array.isArray(resp.median_y_binned) ? resp.median_y_binned : [],
+        color_meta: safeColorMeta,
+        median_y_binned: Array.isArray(resp.median_y_binned)
+          ? resp.median_y_binned.filter(isValidBinnedMedian)
+          : [],
       };
       this.suppQuery = safeResp;
       this.suppPlottedPoints = finitePoints.map((raw) => ({ raw, px: 0, py: 0 }));
@@ -1910,7 +2000,11 @@ export class ScalingExplorerModal {
     } else if (this.suppSelectedId !== null) {
       this.actionSummaryEl.textContent = `Selected SubfindID ${this.suppSelectedId}, Inspecting Supplementary Dossier`;
     } else {
-      const families = (this.suppOverview?.catalogs ?? []).map((c) => c.family_label).slice(0, 3).join(' + ');
+      const families = (this.suppOverview?.catalogs ?? [])
+        .filter(isValidJoinedCatalog)
+        .map((c) => c.family_label)
+        .slice(0, 3)
+        .join(' + ');
       this.actionSummaryEl.textContent = `Joined: ${families}${(this.suppOverview?.loaded_count ?? 0) > 3 ? ` +${(this.suppOverview?.loaded_count ?? 0) - 3} more` : ''}`;
     }
 
@@ -1996,8 +2090,9 @@ export class ScalingExplorerModal {
   }
 
   private renderSubhaloDossier(dossier: SubhaloDossier): void {
+    const groups = Array.isArray(dossier.groups) ? dossier.groups.filter(isValidDossierGroup) : [];
     this.dossierHeadTitleEl.textContent = `SubfindID ${dossier.subhalo_id}`;
-    this.dossierHeadSubEl.textContent = `${dossier.groups.length} joined ${dossier.groups.length === 1 ? 'catalog' : 'catalogs'}`;
+    this.dossierHeadSubEl.textContent = `${groups.length} joined ${groups.length === 1 ? 'catalog' : 'catalogs'}`;
 
     const atlasMatch = this.findAtlasObjectForSubhalo(dossier.subhalo_id);
     const load3dHtml = atlasMatch
@@ -2015,22 +2110,25 @@ export class ScalingExplorerModal {
       `
       : '';
 
-    const groups = Array.isArray(dossier.groups) ? dossier.groups : [];
     const groupsHtml = groups
       .map((g) => {
         const snapStr =
-          g.snapshot_num !== null && Number.isFinite(g.snapshot_num) ? `Snap ${g.snapshot_num}` : '';
-        const fields = Array.isArray(g.fields) ? g.fields : [];
+          typeof g.snapshot_num === 'number' && Number.isFinite(g.snapshot_num) ? `Snap ${g.snapshot_num}` : '';
+        const fields = Array.isArray(g.fields) ? g.fields.filter(isValidDossierField) : [];
         const rowsHtml = fields
           .map((f) => {
             const valText =
-              f.str_value ??
-              (typeof f.value === 'number' && Number.isFinite(f.value)
-                ? formatAxisNumber(f.value)
-                : 'N/A');
-            const unitHtml = f.unit ? `<span class="se-dossier-unit">${escapeHtml(f.unit)}</span>` : '';
+              typeof f.str_value === 'string'
+                ? f.str_value
+                : typeof f.value === 'number' && Number.isFinite(f.value)
+                  ? formatAxisNumber(f.value)
+                  : 'N/A';
+            const unitHtml =
+              typeof f.unit === 'string' && f.unit ? `<span class="se-dossier-unit">${escapeHtml(f.unit)}</span>` : '';
+            const tooltipText =
+              typeof f.description === 'string' && f.description ? f.description : f.key;
             return `
-              <div class="se-dossier-row" data-tooltip="${escapeHtml(f.description || f.key)}">
+              <div class="se-dossier-row" data-tooltip="${escapeHtml(tooltipText)}">
                 <span class="se-dossier-k">${escapeHtml(f.label)}</span>
                 <span class="se-dossier-v mono">${escapeHtml(valText)}${unitHtml}</span>
               </div>
@@ -2859,16 +2957,23 @@ export class ScalingExplorerModal {
     ctx.fillStyle = bgColor;
     ctx.fillRect(0, 0, cssW, cssH);
 
-    if (!q || this.suppPlottedPoints.length === 0) {
-      if (!isExport) this.lastPlotBounds = null;
+    const drawEmptySuppMessage = (msg: string): void => {
+      if (!isExport) {
+        this.lastPlotBounds = null;
+        this.lastSuppGeom = null;
+      }
       ctx.fillStyle = tickColor;
       ctx.font = '500 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(
-        q ? 'No finite rows matched the selected X / Y axes (try toggling log scale).' : 'Select supplementary catalog columns to plot.',
-        cssW * 0.5,
-        cssH * 0.5,
+      ctx.fillText(msg, cssW * 0.5, cssH * 0.5);
+    };
+
+    if (!q || this.suppPlottedPoints.length === 0) {
+      drawEmptySuppMessage(
+        q
+          ? 'No finite rows matched the selected X / Y axes (try toggling log scale).'
+          : 'Select supplementary catalog columns to plot.',
       );
       return;
     }
@@ -2894,23 +2999,32 @@ export class ScalingExplorerModal {
       if (pt.raw.y > yMax) yMax = pt.raw.y;
     }
     if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || !Number.isFinite(yMin) || !Number.isFinite(yMax)) {
-      ctx.fillStyle = tickColor;
-      ctx.font = '500 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(
-        'No finite rows matched the selected X / Y axes (try toggling log scale).',
-        cssW * 0.5,
-        cssH * 0.5,
-      );
+      drawEmptySuppMessage('No finite rows matched the selected X / Y axes (try toggling log scale).');
       return;
     }
-    const xPad = xMax > xMin + 1e-9 ? (xMax - xMin) * 0.065 : 0.5;
-    const yPad = yMax > yMin + 1e-9 ? (yMax - yMin) * 0.08 : 0.5;
-    xMin -= xPad;
-    xMax += xPad;
-    yMin -= yPad;
-    yMax += yPad;
+    const rawXSpan = xMax - xMin;
+    const rawYSpan = yMax - yMin;
+    const xPad = rawXSpan > 1e-9 ? rawXSpan * 0.065 : 0.5;
+    const yPad = rawYSpan > 1e-9 ? rawYSpan * 0.08 : 0.5;
+    const paddedXMin = xMin - xPad;
+    const paddedXMax = xMax + xPad;
+    const paddedYMin = yMin - yPad;
+    const paddedYMax = yMax + yPad;
+    if (
+      !Number.isFinite(paddedXMin) ||
+      !Number.isFinite(paddedXMax) ||
+      !Number.isFinite(paddedYMin) ||
+      !Number.isFinite(paddedYMax) ||
+      !Number.isFinite(paddedXMax - paddedXMin) ||
+      !Number.isFinite(paddedYMax - paddedYMin)
+    ) {
+      drawEmptySuppMessage('No finite rows matched the selected X / Y axes (try toggling log scale).');
+      return;
+    }
+    xMin = paddedXMin;
+    xMax = paddedXMax;
+    yMin = paddedYMin;
+    yMax = paddedYMax;
     if (!isExport) {
       this.lastPlotBounds = {
         left,
@@ -3048,13 +3162,7 @@ export class ScalingExplorerModal {
 
     // Binned median + 16th-84th percentile scatter band
     const validBins = Array.isArray(q.median_y_binned)
-      ? q.median_y_binned.filter(
-          (b) =>
-            Number.isFinite(b.x_center) &&
-            Number.isFinite(b.y_median) &&
-            Number.isFinite(b.y_p16) &&
-            Number.isFinite(b.y_p84),
-        )
+      ? q.median_y_binned.filter(isValidBinnedMedian)
       : [];
     if (this.suppShowMedian && validBins.length >= 2) {
       const bins = validBins;
@@ -3132,7 +3240,9 @@ export class ScalingExplorerModal {
       ctx.stroke();
     }
 
-    this.lastSuppGeom = { left, right, top, bottom, radius };
+    if (!isExport) {
+      this.lastSuppGeom = { left, right, top, bottom, radius };
+    }
     // Hover crosshair/ring is drawn in the dynamic overlay pass (drawHoverOverlay).
 
     // Top-left correlation summary pill inside plot
@@ -3562,13 +3672,7 @@ export class ScalingExplorerModal {
     if (this.mode === 'supplementary' && this.suppQuery) {
       const q = this.suppQuery;
       const bins = Array.isArray(q.median_y_binned)
-        ? q.median_y_binned.filter(
-            (b) =>
-              Number.isFinite(b.x_center) &&
-              Number.isFinite(b.y_median) &&
-              Number.isFinite(b.y_p16) &&
-              Number.isFinite(b.y_p84),
-          )
+        ? q.median_y_binned.filter(isValidBinnedMedian)
         : [];
       const lines: string[] = [
         '\\begin{deluxetable*}{rrrrr}',
@@ -3826,6 +3930,9 @@ export class ScalingExplorerModal {
     this.suppDossierReqId++;
     this.suppQueryReqId++;
     this.suppOverviewReqId++;
+    this.suppDemoReqId++;
+    this.suppOverviewLoading = false;
+    this.suppDemoLoading = false;
     for (const timer of this.revokeTimers) {
       clearTimeout(timer);
       const url = this.pendingBlobUrls.get(timer);

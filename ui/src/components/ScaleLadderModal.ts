@@ -1319,7 +1319,7 @@ export class ScaleLadderModal {
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent && !this.destroyed });
+    this._focusTrap?.deactivate({ restoreFocus: false });
     if (!this.openFlag) {
       this.stopAnimationLoop();
       this.openerEl = null;
@@ -1377,6 +1377,10 @@ export class ScaleLadderModal {
       `;
     }).join('');
 
+    const initialUnits = logPcToUnits(this.currentLogPc);
+    const initialRung = findNearestRung(this.targetLogPc);
+    const initialValueText = `${initialUnits.dominantSpanLabel}, ${initialRung.shortLabel}, light travel ${initialUnits.lightTravelLabel}`;
+
     this.el.innerHTML = `
       <div class="sl-card" role="dialog" aria-modal="true" aria-labelledby="cgs-scale-ladder-title" tabindex="-1">
         <header class="sl-header">
@@ -1428,6 +1432,7 @@ export class ScaleLadderModal {
               aria-valuemin="${LOG_MIN}"
               aria-valuemax="${LOG_MAX}"
               aria-valuenow="${this.currentLogPc.toFixed(2)}"
+              aria-valuetext="${escapeHtml(initialValueText)}"
               aria-label="Logarithmic cosmic scale scrubber from 10⁻⁹ parsec to 10⁹ parsec"
             />
             <div class="sl-decade-ticks mono" aria-hidden="true">
@@ -1853,7 +1858,8 @@ export class ScaleLadderModal {
         this.drawViewport();
         return;
       }
-      this.animPhase = (this.animPhase + 0.018) % (Math.PI * 200);
+      const phase = Number.isFinite(this.animPhase) ? this.animPhase : 0;
+      this.animPhase = (phase + 0.018) % (Math.PI * 200);
       const target = clampLogPc(this.targetLogPc);
       const current = clampLogPc(this.currentLogPc, target);
       const diff = target - current;
