@@ -161,6 +161,11 @@
   flex-shrink: 0;
 }
 
+.settings-nav-modified[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
 .settings-subnav {
   display: flex;
   flex-direction: column;

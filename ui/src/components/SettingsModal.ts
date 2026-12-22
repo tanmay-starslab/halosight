@@ -37,6 +37,7 @@ import {
   WORKSPACE_LAYOUT_PRESETS,
   clearAiProviderApiKey,
   getAiKeyStorageMode,
+  getDefaultSettings,
   getAiModelCapabilities,
   getAiProviderApiKey,
   getEffectiveAiKeyStorageMode,
@@ -49,6 +50,7 @@ import {
   type AiFallbackProviderId,
   type AiKeyStorageMode,
   type AiProviderId,
+  type AiProviderProfile,
   type AiReasoningEffort,
   type AiToolId,
   type AiToolPolicy,
@@ -187,6 +189,35 @@ const CATEGORY_ORDER: readonly SettingsCategoryId[] = [
   'ai_providers',
   'shortcuts',
 ];
+
+/** Rows that edit the active AI provider's profile: their default depends on that provider. */
+const AI_PROFILE_KEYS: Readonly<Record<string, keyof AiProviderProfile>> = {
+  aiModelId: 'modelId',
+  aiBaseUrl: 'baseUrl',
+  aiReasoningEffort: 'reasoningEffort',
+  aiTemperature: 'temperature',
+  aiMaxOutputTokens: 'maxOutputTokens',
+};
+
+/** Store keys a row edits: from its bound controls, or data-setting-keys where controls have their own handlers. */
+function rowSettingKeys(row: HTMLElement): string[] {
+  const keys = new Set((row.dataset.settingKeys ?? '').split(' ').filter(Boolean));
+  row
+    .querySelectorAll<HTMLElement>(
+      '[data-setting], [data-setting-seg], [data-setting-range], [data-setting-select], [data-setting-input], [data-setting-number]',
+    )
+    .forEach(({ dataset: d }) => {
+      keys.add((d.setting ?? d.settingSeg ?? d.settingRange ?? d.settingSelect ?? d.settingInput ?? d.settingNumber)!);
+    });
+  return [...keys];
+}
+
+/** Compares what is stored, not what Power-Save or a missing WebGPU leaves in effect. */
+function isSettingModified(key: string, cur: StudioSettings, def: StudioSettings): boolean {
+  const field = AI_PROFILE_KEYS[key];
+  if (field) return cur.aiProfiles[cur.aiProvider]?.[field] !== def.aiProfiles[cur.aiProvider]?.[field];
+  return JSON.stringify(cur[key as keyof StudioSettings]) !== JSON.stringify(def[key as keyof StudioSettings]);
+}
 
 export interface BackendPackageStatusItem {
   id: string;
@@ -663,12 +694,7 @@ export class SettingsModal {
       }
       (this._focusTrap ??= this.createFocusTrap()).activate();
       uisfx.play('popover-open');
-      const card = this.el.querySelector<HTMLElement>('.settings-card');
-      try {
-        card?.focus?.({ preventScroll: true });
-      } catch {
-        // Ignore in headless/mock DOM
-      }
+      this.focusSearch();
     } else {
       (this._focusTrap ??= this.createFocusTrap()).activate();
     }
@@ -779,9 +805,37 @@ export class SettingsModal {
     nav.hidden = links.length === 0 || this.searchQuery.trim().length > 0;
   }
 
+  private focusSearch(): void {
+    const input = this.el.querySelector<HTMLInputElement>('[data-slot="settings-search"]');
+    try {
+      input?.focus?.({ preventScroll: true });
+      input?.select?.();
+    } catch {
+      // Ignore in headless/mock DOM
+    }
+  }
+
+  /** Flag each row whose stored value differs from its default; @modified filters on that flag. */
+  private syncModified(settings: StudioSettings): void {
+    const defaults = getDefaultSettings();
+    let count = 0;
+    this.el.querySelectorAll<HTMLElement>('[data-search-row]').forEach((row) => {
+      const modified = rowSettingKeys(row).some((key) => isSettingModified(key, settings, defaults));
+      row.classList.toggle('is-modified', modified);
+      if (modified) count += 1;
+    });
+    const label = this.el.querySelector<HTMLElement>('[data-slot="settings-modified-count"]');
+    if (label) label.textContent = `Modified (${count})`;
+    if (this.searchQuery.toLowerCase().includes('@modified')) this.applyVisibility();
+  }
+
   private applyVisibility(): void {
-    const q = this.searchQuery.trim().toLowerCase();
-    const isSearching = q.length > 0;
+    const terms = this.searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const isSearching = terms.length > 0;
+    const onlyModified = terms.includes('@modified');
+    const words = terms.filter((t) => t !== '@modified');
+    const matches = (hay: string, modified = false) => (modified || !onlyModified) && words.every((w) => hay.includes(w));
+    this.el.querySelector('[data-action="show-modified"]')?.setAttribute('aria-pressed', String(onlyModified));
     const subnav = this.el.querySelector<HTMLElement>('[data-slot="settings-subnav"]');
     if (subnav) subnav.hidden = isSearching || !subnav.firstElementChild;
 
@@ -821,15 +875,15 @@ export class SettingsModal {
 
       let paneMatches = 0;
       for (const row of rows) {
-        const hay = `${row.dataset.searchKeywords ?? ''} ${row.textContent ?? ''}`.toLowerCase();
-        const match = hay.includes(q);
+        const hay = `${rowSettingKeys(row).join(' ')} ${row.dataset.searchKeywords ?? ''} ${row.textContent ?? ''}`.toLowerCase();
+        const match = matches(hay, row.classList.contains('is-modified'));
         row.hidden = !match;
         if (match) paneMatches += 1;
       }
 
       for (const srow of shortcutRows) {
         const hay = (srow.dataset.searchText ?? srow.textContent ?? '').toLowerCase();
-        const match = hay.includes(q);
+        const match = matches(hay);
         srow.hidden = !match;
         if (match) paneMatches += 1;
       }
@@ -843,7 +897,7 @@ export class SettingsModal {
           grp.hidden = !childRows.some((c) => !c.hidden);
         } else {
           const hay = (grp.textContent ?? '').toLowerCase();
-          const match = hay.includes(q);
+          const match = matches(hay);
           grp.hidden = !match;
           if (match) paneMatches += 1;
         }
@@ -892,7 +946,7 @@ export class SettingsModal {
                 type="search"
                 class="settings-search-input"
                 data-slot="settings-search"
-                placeholder="Search settings..."
+                placeholder="Search, or type @modified"
                 aria-label="Search settings"
                 autocomplete="off"
                 spellcheck="false"
@@ -907,6 +961,10 @@ export class SettingsModal {
             </div>
 
             <nav class="settings-nav-list" aria-label="Settings categories">
+              <button type="button" class="settings-nav-btn settings-nav-modified" data-action="show-modified" aria-pressed="false">
+                <span class="settings-nav-icon" aria-hidden="true">${iconSvg('sliders', 16)}</span>
+                <span class="settings-nav-label" data-slot="settings-modified-count">Modified (0)</span>
+              </button>
               <div class="settings-nav-tabs" role="tablist" aria-orientation="vertical" aria-label="Settings categories">
                 <button type="button" id="cgs-settings-tab-general" class="settings-nav-btn active" role="tab" aria-selected="true" aria-controls="cgs-settings-panel-general" tabindex="0" data-settings-nav="general">
                   <span class="settings-nav-icon" aria-hidden="true">${renderShellGlassIcon('settings-gear', 16)}</span>
@@ -1326,7 +1384,7 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row" data-search-row data-search-keywords="swap sides 3d spectra panes left right">
+                <div class="settings-row" data-search-row data-search-keywords="cgs_workspace_v1 swappanes swap sides 3d spectra panes left right">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Swap 3D / Spectra Sides</div>
                     <div class="settings-row-sub">Place spectra on the left and 3D on the right (Alt+S).</div>
@@ -1624,7 +1682,7 @@ export class SettingsModal {
 
               <div class="settings-group">
                 <div class="settings-group-heading">TNG Access</div>
-                <div class="settings-row settings-row-stack" data-search-row data-search-keywords="tng api key illustris session secret token">
+                <div class="settings-row settings-row-stack" data-search-row data-search-keywords="cgs_tng_api_key cgs_tng_session_api_key cgs_tng_session_only cgs_tng_remember_session tng api key illustris session secret token">
                   <div class="settings-row-top">
                     <div class="settings-row-text">
                       <div class="settings-row-title">
@@ -1753,7 +1811,7 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row" data-search-row data-search-keywords="prefer local offline packs hugging face remote fetch skip">
+                <div class="settings-row" data-search-row data-search-keywords="cgs.offline.preferlocalpacks prefer local offline packs hugging face remote fetch skip">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Prefer Local Offline Packs</div>
                     <div class="settings-row-sub">Skip remote Hugging Face fetch when local pack exists.</div>
@@ -1934,7 +1992,7 @@ export class SettingsModal {
                 </div>
               </div>
 
-              <div class="settings-group settings-backends-toolbar" data-settings-section="Packages" data-search-row data-search-keywords="filter search pip mamba upgrade install command upstream preview">
+              <div class="settings-group settings-backends-toolbar" data-settings-section="Packages" data-search-row data-search-keywords="backendmodebytoolkit filter search pip mamba upgrade install command upstream preview">
                 <div class="settings-backends-controls-row">
                   <input
                     type="search"
@@ -2040,7 +2098,7 @@ export class SettingsModal {
               <!-- 5a. Multi-Provider Profile Cards -->
               <div class="settings-group">
                 <div class="settings-group-heading">Provider</div>
-                <div class="settings-row settings-row-stacked" data-search-row data-search-keywords="ai provider anthropic openai gemini openrouter ollama local custom llm profile">
+                <div class="settings-row settings-row-stacked" data-search-row data-setting-keys="aiProvider" data-search-keywords="ai provider anthropic openai gemini openrouter ollama local custom llm profile">
                   <div class="settings-row-text">
                     <div class="settings-row-title">AI Provider</div>
                     <div class="settings-row-sub">Used by Ask and agent tools. Each provider keeps its own model, URL, and key.</div>
@@ -2107,8 +2165,8 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-ai-tuning-row" data-search-row data-search-keywords="reasoning effort low medium high temperature max output tokens">
-                  <div class="settings-ai-tuning-item">
+                <div class="settings-ai-tuning-row">
+                  <div class="settings-ai-tuning-item" data-search-row data-setting-keys="aiReasoningEffort" data-search-keywords="ai reasoning effort low medium high">
                     <span class="settings-ai-label">Reasoning Effort</span>
                     <div class="segmented settings-seg" role="group" aria-label="Reasoning effort">
                       <button type="button" class="segmented-btn" data-ai-effort="low">Low</button>
@@ -2117,7 +2175,7 @@ export class SettingsModal {
                     </div>
                   </div>
 
-                  <div class="settings-ai-tuning-item">
+                  <div class="settings-ai-tuning-item" data-search-row data-setting-keys="aiTemperature" data-search-keywords="ai sampling temperature">
                     <label class="settings-ai-label" for="cgs-ai-temp">Temperature</label>
                     <input
                       id="cgs-ai-temp"
@@ -2132,7 +2190,7 @@ export class SettingsModal {
                     />
                   </div>
 
-                  <div class="settings-ai-tuning-item">
+                  <div class="settings-ai-tuning-item" data-search-row data-setting-keys="aiMaxOutputTokens" data-search-keywords="ai max output tokens">
                     <label class="settings-ai-label" for="cgs-ai-max-tokens">Max Output Tokens</label>
                     <input
                       id="cgs-ai-max-tokens"
@@ -2148,7 +2206,7 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-ai-key-box" data-search-row data-search-keywords="ai api key secret token session remember device storage">
+                <div class="settings-ai-key-box" data-search-row data-search-keywords="cgs_ai_device_api_key cgs_ai_session_api_key cgs_ai_key_storage_mode cgs_ai_session_opt_in ai api key secret token session remember device storage">
                   <div class="settings-ai-key-head">
                     <div>
                       <div class="settings-row-title">Provider API Key</div>
@@ -2191,7 +2249,7 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row settings-row-stack" data-search-row data-search-keywords="tool allowlist raycast voigt_fit tng_spectra field_map survey export slurm permissions">
+                <div class="settings-row settings-row-stack" data-search-row data-setting-keys="aiToolAllowlist" data-search-keywords="tool allowlist raycast voigt_fit tng_spectra field_map survey export slurm permissions">
                   <div class="settings-row-top">
                     <div class="settings-row-text">
                       <div class="settings-row-title">Per-Tool Allowlist</div>
@@ -2203,8 +2261,8 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-ai-gov-grid" data-search-row data-search-keywords="fallback provider chain max tool steps token budget cap">
-                  <div class="settings-ai-field">
+                <div class="settings-ai-gov-grid">
+                  <div class="settings-ai-field" data-search-row data-setting-keys="aiFallbackProvider" data-search-keywords="ai fallback provider chain">
                     <label class="settings-ai-label" for="cgs-ai-fallback">Fallback Provider</label>
                     <select id="cgs-ai-fallback" class="settings-select settings-ai-select" data-slot="ai-fallback-provider" aria-label="Fallback AI provider">
                       <option value="none">None (fail fast)</option>
@@ -2216,7 +2274,7 @@ export class SettingsModal {
                     </select>
                   </div>
 
-                  <div class="settings-ai-field">
+                  <div class="settings-ai-field" data-search-row data-setting-keys="aiMaxToolSteps" data-search-keywords="ai agent max tool steps">
                     <label class="settings-ai-label" for="cgs-ai-max-steps">Max Tool Steps</label>
                     <input
                       id="cgs-ai-max-steps"
@@ -2231,7 +2289,7 @@ export class SettingsModal {
                     />
                   </div>
 
-                  <div class="settings-ai-field">
+                  <div class="settings-ai-field" data-search-row data-setting-keys="aiTokenBudget" data-search-keywords="ai agent token budget cap">
                     <label class="settings-ai-label" for="cgs-ai-token-budget">Token Budget Cap</label>
                     <input
                       id="cgs-ai-token-budget"
@@ -2329,6 +2387,14 @@ export class SettingsModal {
     );
     this.listen(this.el, 'keydown', (e) => {
       this.handleScopedEscapeEvent(e);
+      if (e.altKey || e.shiftKey || e.isComposing) return;
+      const mod = e.ctrlKey || e.metaKey;
+      const typing = (e.target as Element | null)?.closest?.('input, select, textarea');
+      if (mod ? e.key.toLowerCase() === 'f' : e.key === '/' && !typing) {
+        e.preventDefault();
+        e.stopPropagation();
+        this.focusSearch();
+      }
     });
 
     this.listen(this.el.querySelector('[data-action="close-settings"]'), 'click', () => {
@@ -2347,6 +2413,12 @@ export class SettingsModal {
     this.listen(this.el.querySelector('[data-action="clear-search-banner"]'), 'click', () => {
       this.setSearchQuery('');
       searchInput?.focus();
+    });
+
+    this.listen(this.el.querySelector('[data-action="show-modified"]'), 'click', (e) => {
+      const on = (e.currentTarget as HTMLElement).getAttribute('aria-pressed') === 'true';
+      uisfx.play('select');
+      this.setSearchQuery(on ? '' : '@modified');
     });
 
     // Left-rail navigation (keyboard roving handled by bindRovingTablist on open)
@@ -4202,6 +4274,7 @@ export class SettingsModal {
     syncSeg('aiProvider', settings.aiProvider);
     syncSeg('aiToolPolicy', settings.aiToolPolicy);
     this.applyControlRules(settings);
+    this.syncModified(settings);
 
     // Range sliders
     const splitRange = this.el.querySelector<HTMLInputElement>(

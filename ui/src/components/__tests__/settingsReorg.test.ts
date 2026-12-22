@@ -94,6 +94,82 @@ describe('Settings categories', () => {
   });
 });
 
+const search = (el: HTMLElement, q: string) => {
+  const input = el.querySelector<HTMLInputElement>('[data-slot="settings-search"]')!;
+  input.value = q;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+};
+const shownRows = (el: HTMLElement) =>
+  Array.from(el.querySelectorAll<HTMLElement>('[data-search-row]')).filter((r) => !r.hidden && !r.closest('[data-settings-pane][hidden]'));
+const shownTitles = (el: HTMLElement) =>
+  shownRows(el).map((r) => r.querySelector('.settings-row-title, .settings-ai-label')!.textContent!.trim().split('\n')[0]);
+
+describe('Settings search', () => {
+  it('has focus on open, and / or Ctrl+F returns to it', async () => {
+    await withModal((el, modal) => {
+      const input = el.querySelector<HTMLInputElement>('[data-slot="settings-search"]')!;
+      assert.equal(document.activeElement, input);
+      const tab = el.querySelector<HTMLElement>('#cgs-settings-tab-terminal')!;
+      for (const init of [{ key: '/' }, { key: 'f', ctrlKey: true }, { key: 'f', metaKey: true }]) {
+        tab.focus();
+        const ev = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+        tab.dispatchEvent(ev);
+        assert.equal(document.activeElement, input, JSON.stringify(init));
+        assert.equal(ev.defaultPrevented, true);
+      }
+      modal.setTab('data_hpc');
+      const text = el.querySelector<HTMLInputElement>('[data-setting-input="slurmPartition"]')!;
+      text.focus();
+      text.dispatchEvent(new KeyboardEvent('keydown', { key: '/', bubbles: true, cancelable: true }));
+      assert.equal(document.activeElement, text, 'a slash typed into a field stays there');
+    });
+  });
+
+  it('finds every setting by its stored key', async () => {
+    await withModal((el) => {
+      // theme follows themePreference, showBeginnerExplanations follows experienceMode, the others are set by their row
+      const elsewhere = new Set(['theme', 'showBeginnerExplanations', 'aiUseServerEnv', 'aiProfiles']);
+      for (const key of Object.keys(getDefaultSettings())) {
+        if (elsewhere.has(key)) continue;
+        search(el, key);
+        assert.ok(shownRows(el).length >= 1, key);
+      }
+      search(el, 'fpsCap');
+      assert.deepEqual(shownTitles(el), ['Frame Rate Cap']);
+      search(el, 'cgs_tng_api_key');
+      assert.deepEqual(shownTitles(el), ['IllustrisTNG API Key']);
+    });
+  });
+
+  it('matches labels and descriptions, all words in any order', async () => {
+    await withModal((el) => {
+      search(el, 'height terminal');
+      assert.deepEqual(shownTitles(el), ['Terminal Drawer Height']);
+      search(el, 'okabe-ito');
+      assert.deepEqual(shownTitles(el), ['Colorblind-Safe Palette']);
+    });
+  });
+
+  it('@modified lists exactly the rows that differ from the default', async () => {
+    await withModal((el) => {
+      const entry = el.querySelector<HTMLElement>('[data-action="show-modified"]')!;
+      assert.match(entry.textContent!, /Modified \(0\)/);
+      entry.click();
+      assert.deepEqual(shownTitles(el), []);
+      settingsStore.update({ fpsCap: 30, slurmCores: 16, aiMaxToolSteps: 3 });
+      settingsStore.updateAiProviderProfile('anthropic', { temperature: 0.9 });
+      assert.match(entry.textContent!, /Modified \(4\)/);
+      assert.deepEqual(shownTitles(el), ['Frame Rate Cap', 'Default SLURM Cores', 'Temperature', 'Max Tool Steps']);
+      search(el, '@modified slurm');
+      assert.deepEqual(shownTitles(el), ['Default SLURM Cores']);
+      assert.equal(entry.getAttribute('aria-pressed'), 'true');
+      entry.click();
+      assert.equal(entry.getAttribute('aria-pressed'), 'false');
+      assert.equal(activePane(el), 'general');
+    });
+  });
+});
+
 describe('settings saved by 0.9.4', () => {
   it('load with every value intact', async () => {
     await withDom(() => {
