@@ -41,10 +41,10 @@ The third-party software packages, fonts, and bundled tools redistributed or inc
 
 All portal and desktop/web UI webfont subsets are self-hosted locally with zero external CDN requests under the **SIL Open Font License, Version 1.1** (`OFL.txt` bundled beside each font set):
 
-1. **Plus Jakarta Sans** & **JetBrains Mono** (desktop/web UI: `ui/src/assets/fonts/{plus-jakarta-sans-*,jetbrains-mono-*}.woff2`, imported by [`ui/src/styles/fonts.css`](ui/src/styles/fonts.css) into `ui/dist/`):
+1. **Plus Jakarta Sans** & **JetBrains Mono** (desktop/web UI: `ui/src/assets/fonts/{plus-jakarta-sans-*,jetbrains-mono-*}.woff2`, imported by [`ui/src/styles/fonts.css`](ui/src/styles/fonts.css) into `ui/dist/`; the Latin subset of Plus Jakarta Sans is also copied unmodified to `portals/unified3d/fonts/` for the 3D page):
    - `Copyright 2020 The Plus Jakarta Sans Project Authors` (<https://github.com/tokotype/PlusJakartaSans>)
    - `Copyright 2020 The JetBrains Mono Project Authors` (<https://github.com/JetBrains/JetBrainsMono>)
-   - License file (SIL OFL 1.1): [ui/src/assets/fonts/OFL.txt](ui/src/assets/fonts/OFL.txt)
+   - License file (SIL OFL 1.1): [ui/src/assets/fonts/OFL.txt](ui/src/assets/fonts/OFL.txt), [portals/unified3d/fonts/OFL.txt](portals/unified3d/fonts/OFL.txt)
 2. **Space Grotesk** & **JetBrains Mono** (portals: `portals/{cgm,icm,igm,ism}/fonts/{space-grotesk-*,jetbrains-mono-*}.woff2`; fetched 2026-11-11 from `fonts.gstatic.com` as unmodified Google Fonts variable-weight `.woff2` subsets — see [`portals/cgm/fonts/README.md`](portals/cgm/fonts/README.md)):
    - `Copyright 2020 The Space Grotesk Project Authors` (<https://github.com/floriankarsten/space-grotesk>)
    - `Copyright 2020 The JetBrains Mono Project Authors` (<https://github.com/JetBrains/JetBrainsMono>)

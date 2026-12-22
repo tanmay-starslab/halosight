@@ -29,7 +29,7 @@ All of these must hold. The text in quotes is the tooltip of the disabled button
 5. The camera is perspective. "Switch to the perspective camera first"
 6. Bricks are on: 3D Brick Wireframe in the Adaptive Spatial LOD window (command palette), or bricks already
    delivered. "Turn on 3D Brick Wireframe in Adaptive Spatial LOD first"
-7. The user clicks the WebGPU control in the 3D view.
+7. The user turns on "Refined-brick overlay (WebGPU)" in the 3D view, under Render, Advanced.
 8. The device, the canvas context and every shader and pipeline are created without an error.
 
 Rules 1 to 6 are in `portals/shared/js/view3d_rules.js` and `probeWebGpu()`; rule 8 is `WebGpuRaymarchEngine.create()`.
