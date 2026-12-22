@@ -117,7 +117,7 @@ except ImportError as exc:  # pragma: no cover
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_HF_URL = (
     "https://huggingface.co/datasets/tanmay-starslab/"
-    "ism-atlas-3d/resolve/main/RTML_50pc/viz/manifest_v2.json"
+    "ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/viz/manifest_v2.json"
 )
 HDF5_FILENAME = "cutout_slim_R400_sub488530.hdf5"
 MAX_CACHE_BENCH_BYTES = 64 * 1024 * 1024
@@ -444,7 +444,7 @@ def resolve_hf_benchmark_url(explicit: str | None, cache_dir: Path | None) -> st
     if explicit:
         return _validate_http_url(explicit)
     # Prefer an already-cached manifest in the SSD cache so offline CI works seamlessly,
-    # falling back to the canonical ISM RTML_50pc manifest URL.
+    # falling back to the manifest URL of the default ISM object.
     hf_root = (cache_dir or (Path.home() / ".cache" / "cosmic-gas-studio")) / "hf"
     if hf_root.exists():
         for manifest in sorted(hf_root.glob("*/resolve/main/*/viz/manifest_v2.json")):

@@ -630,7 +630,7 @@ async function create(app, opts = {}) {
       <div class="v3c-row" id="v3-weight-row" hidden><label for="v3-weight">Weight</label><select id="v3-weight" data-tooltip="Density that weights the velocities: all gas or one ion"></select></div>
       <div class="v3c-row" id="v3-cmap-row"><label for="v3-cmap">Colors</label><select id="v3-cmap" data-tooltip="Color map of the field"></select></div></section>
     <section class="v3c-card" data-group="view" data-tab="view"><h2>Camera</h2>
-      <div class="v3c-btns presets"><button type="button" class="v3c-btn" data-p="face-on" data-tooltip="Look across the mixing interface / stratified midplane (+z, F)">Normal (+z)</button><button type="button" class="v3c-btn" data-p="edge-on" data-tooltip="Look along the shear layer / ISM midplane (xy, E)">In-plane (xy)</button>
+      <div class="v3c-btns presets"><button type="button" class="v3c-btn" data-p="face-on" data-tooltip="Look along the box z axis (+z, F)">Normal (+z)</button><button type="button" class="v3c-btn" data-p="edge-on" data-tooltip="Look in the box xy plane (E)">In-plane (xy)</button>
         <button type="button" class="v3c-btn" data-p="sightline" data-tooltip="Look along the selected sightline, as its spectrum sees it (A)">Along ray</button><button type="button" class="v3c-btn" data-p="reset" data-tooltip="Default camera view (R)">Reset</button></div>
       <div class="v3c-row v3c-speed"><label for="v3-orbit-axis">Orbit axis</label><select id="v3-orbit-axis" data-testid="v3-orbit-axis" data-tooltip="Axis the orbit turns around"><option value="auto">Auto</option><option value="spin">Rotation axis</option><option value="major">Major axis</option><option value="minor">Minor axis</option></select></div>
       <div class="v3c-row v3c-speed"><label for="v3-orbit-speed">Orbit speed</label><input id="v3-orbit-speed" data-testid="v3-orbit-speed" type="range" min="0" max="45" step="1" value="20" data-tooltip="How fast the orbit turns (degrees per second)"><output id="v3-orbit-speed-o">20°/s</output></div>
@@ -2527,7 +2527,7 @@ vec3 starAt(vec3 p, int l) {`)
   const idEl = q("#v3-id");
   function idBadge() { if (!idEl) return; const g = app.config?.galaxy || G, id = (typeof app.galaxy === "function" ? app.galaxy() : null) ?? g.subhalo_id;
     idEl.hidden = id == null || typeof app.openCredits !== "function"; if (id == null) return;
-    const sim = g.sim || "RTML-Athena++", z = g.redshift ?? 0;
+    const sim = g.sim || "ISM simulation", z = g.redshift ?? 0;
     idEl.querySelector(".s").textContent = sim; idEl.querySelector(".g").textContent = `Volume ${id}`; idEl.querySelector(".z").textContent = `z = ${z}`;
     idEl.setAttribute("aria-label", `${sim} Volume ${id} at redshift ${z}, data credits`); }
   idEl?.addEventListener("click", ev => { ev.stopPropagation(); app.openCredits?.(idEl); });

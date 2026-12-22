@@ -17,7 +17,7 @@ import {initLiquidTabs, initLiquidSeg, initLiquidButtons} from "./liquidtabs.js?
 import {initLiquidBg} from "./liquidbg.js?v=20261124c";   /* liquid metal shader background (3D tab; Spectra only with SPECTRA_BG) */
 import {uiSound, sfx} from "./uisound.js?v=20261124c";   /* optional UI sound effects (off by default; top-bar switch #sfx) */
 import {galaxyIndex, resolveGalaxy, parseGalaxy, galaxyHashPart, packFor, createGalaxyPicker, galaxyTip, unlistedGalaxy,
-  nearestSightline, defaultSightline, srcOf, galaxySummary, normId, isFire, inferSim, inferSimKey, SIM_META, SIM_ORDER, galNoun, galShortLabel} from "./galaxies.js?v=20261124c";
+  nearestSightline, defaultSightline, srcOf, galaxySummary, normId, galaxyFacts, inferSim, inferSimKey, SIM_META, SIM_ORDER, galNoun, galShortLabel} from "./galaxies.js?v=20261124c";
 import {tier, tierReady} from "./tier.js?v=20261124c";   /* perf R5: device tier (html[data-tier]) and its one-off WebGL probe */
 const {degradeV, decodeTNGS, seedFor, cacheKey, fitPanel, FIT_VERSION, FIT_PARAMS} = FITM;
 
@@ -42,7 +42,7 @@ function applyPack(pack, gj) {
     components_dir: pack.legacy ? LEGACY.components_dir : null});   /* per-sightline slices: the default galaxy's built site only */
   if (pack.legacy) Object.assign(CFG, {frame: LEGACY.frame, galaxy: LEGACY.galaxy, n_static: LEGACY.n_static});
   else { const e = GIX.byId.get(pack.id) || {}, g = gj || {};
-    CFG.galaxy = {sim: g.sim || e.sim || "TNG50-1", snapshot: g.snapshot ?? 99, redshift: g.redshift ?? 0, subhalo_id: pack.id, central: g.central ?? e.central,
+    CFG.galaxy = {sim: g.sim || e.sim || "", snapshot: g.snapshot ?? e.snapshot_index ?? e.timestep_index ?? null, redshift: g.redshift ?? 0, subhalo_id: pack.id, central: g.central ?? e.central,
       R200c_kpc: g.R200c_kpc ?? e.R200c, M200c_Msun: g.M200c_Msun ?? e.M200c, Mstar_Msun: g.Mstar_Msun ?? e.Mstar, SFR_Msun_yr: g.SFR_Msun_yr ?? e.SFR};
     CFG.frame = g.Lhat ? {Lhat: g.Lhat, xhat: g.xhat, yhat: g.yhat, R200c_kpc: g.R200c_kpc ?? e.R200c} : {R200c_kpc: e.R200c};   /* the manifest's frame wins in viewer3d */
     CFG.n_static = e.n || 0; }
@@ -56,10 +56,12 @@ let GAL_READY = Promise.resolve();
 if (GIX && !isDefGal()) { const pk = packFor(GIX, GAL, LEGACY); applyPack(pk, null); GAL_READY = galaxyJson(pk).then(gj => { if (gj && GAL === pk.id) applyPack(pk, gj); }); }
 /* the shown galaxy's spectra provenance (galaxy-sample spec revision: "shown on the page, never hidden"): the pack
    catalogue's spectra_source block, else the default galaxy's Trident library (review2 P2, ux P1-P3) */
+const NO_LIB_SRC = {source: "hosted_cells", label: "hosted cells", short: "hosted cells", path: "",
+  text: "No precomputed sightline library is published for this volume. In the HaloSight app, sightlines, spectra and 2D maps are computed from the hosted simulation cells by the local server."};
 const TRIDENT_SRC = {source: "trident", label: "Trident (HM2012)", short: "Trident HM2012", path: "+-R200c",
   text: "Spectra from Trident on yt (HM2012 metal-ion table; H I from the TNG neutral fraction), sightlines +-R200c long on a fixed 683-ray design grid (a designed, not random, sample). The 3D cubes use the same ion model."};
-let SRC = CFG.spectra_source || TRIDENT_SRC, GFLAGS = {};
-function setSource(cat) { SRC = (cat && cat.spectra_source) || CFG.spectra_source || TRIDENT_SRC; GFLAGS = (cat && cat.galaxy) || {}; sourceUI(); }
+let SRC = CFG.spectra_source || NO_LIB_SRC, GFLAGS = {};
+function setSource(cat) { SRC = (cat && cat.spectra_source) || CFG.spectra_source || (cat && (cat.entries || []).length ? TRIDENT_SRC : NO_LIB_SRC); GFLAGS = (cat && cat.galaxy) || {}; sourceUI(); }
 const galSrv = () => isDefGal() || !!(HEALTH && HEALTH.galaxies);
 const SRV = () => (API && galSrv() ? API : null);
 const gq = u => (isDefGal() ? u : u + (u.includes("?") ? "&" : "?") + "g=" + GAL);
@@ -240,7 +242,7 @@ const takeComps = (j, isStatic) => { const keys = j.comp_keys || DEF_KEYS;
 function componentsIndex() {
   if (CIX) return CIX;
   CIX = (async () => { let ok = false;
-    try { const r = await fetch(CFG.components_url); if (r.ok) { takeComps(await r.json(), true); ok = true; } } catch { /* offline file */ }
+    try { const r = CFG.components_url ? await fetch(CFG.components_url) : {ok: false}; if (r.ok) { takeComps(await r.json(), true); ok = true; } } catch { /* offline file */ }
     if (SRV() && (!ok || [...CAT.values()].some(e => !e._static))) try { const r = await fetch(gq(API + "/api/components")); if (r.ok) { takeComps(await r.json(), false); ok = true; } } catch { /* server optional */ }
     if (!ok) { CIX = null; throw new Error("no components catalogue is available"); }
     return {get params() { return compMeta.params; }, get fitter() { return compMeta.fitter; }, get params_tag() { return compMeta.params_tag; }, comp_keys: compMeta.comp_keys,
@@ -1031,14 +1033,14 @@ function hintCubes() { if (hfHint || !CFG.viz) return; hfHint = true;
   for (const [rel, href] of [["preconnect", o], ["dns-prefetch", "https://us.aws.cdn.hf.co"]]) { if (href === location.origin) continue;
     const l = document.createElement("link"); l.rel = rel; l.href = href; if (rel === "preconnect") l.crossOrigin = "anonymous"; document.head.appendChild(l); } }
 for (const el of [$("#tab-3d"), $("#v3d-mini")]) el.addEventListener("pointerenter", hintCubes, {passive: true});
-/* perf R5: on the low device tier (software or weak GL, little memory, slow network) the 3D tab shows a still and a button
+/* perf R5: on the low device tier (software or weak GL, little memory, slow network) the 3D tab shows a note and a button
    instead of starting the engine (which could hold the main thread for minutes on software GL); FORCE3D is the button,
    or a programmatic request (tngApp.show3d) */
 let FORCE3D = false;
 function poster3d() {
   const root = $("#v3d-root"); $("#v3d-wait").hidden = true; if (root.querySelector(".v3d-poster")) return;
-  root.innerHTML = `<div class="v3d-poster" data-testid="v3d-poster"><img src="img/og/explorer.jpg" alt="Multiphase ISM & Mixing Layer Explorer: 3D radiative turbulent mixing layer and stratified ISM volume crossed by an absorption sightline" width="1200" height="630" decoding="async">
-    <p class="msg">This device looks slow for the live 3D view, so it shows a still.</p><button type="button" class="pbtn" data-testid="v3d-anyway">Render 3D anyway</button></div>`;
+  root.innerHTML = `<div class="v3d-poster" data-testid="v3d-poster">
+    <p class="msg">This device looks slow for the live 3D view.</p><button type="button" class="pbtn" data-testid="v3d-anyway">Render 3D anyway</button></div>`;
   root.querySelector("button").addEventListener("click", () => { FORCE3D = true; root.replaceChildren(); $("#v3d-wait").hidden = false; open3d().then(autoSheet, () => {}); });
 }
 function open3d() {
@@ -1080,16 +1082,7 @@ $("#v3d-mini").addEventListener("pointerenter", () => { if (thumbOk() && tier() 
 /* ---------------- galaxy sample: picker and switching (js/galaxies.js) ---------------- */
 const GPICK = GIX ? createGalaxyPicker({pop: $("#gxy-pop"), cur: $("#gxy-cur"), search: $("#gxy-search"), filter: $("#gxy-filter"), head: $("#gxy-head"),
   list: $("#gxy-list"), count: $("#gxy-count")}, {index: GIX, current: () => GAL, onPick: id => { closePops(); sfx("select"); switchGalaxy(id, {source: "picker"}); }}) : null;
-const LAST_BY_SIM = {
-  rtml: "RTML_50pc",
-  cloudcrush: "CloudCrush_200pc",
-  starforge: "GMC_STARFORGE_20pc",
-  superbubble: "Superbubble_500pc",
-  shattering: "ShatteringMist_10pc",
-  ism: "ISM_1kpc",
-  tng50: GIX?.default ?? "RTML_50pc",
-  fire2: "m12i"
-};
+const LAST_BY_SIM = {};
 const activeSim = () => String((GIX && GIX.byId.get(GAL)?.sim) || CFG.galaxy?.sim || inferSim({id: GAL}));
 const activeSimKey = () => (GIX && GIX.byId.get(GAL)?.simKey) || inferSimKey({id: GAL, sim: CFG.galaxy?.sim});
 const activeIsFire = () => activeSimKey() === "fire2";
@@ -1099,18 +1092,8 @@ if (GIX && new Set(GIX.list.map(e => e.simKey)).size > 1 && $("#grp-gal") && !$(
   const simCounts = {};
   for (const e of GIX.list) simCounts[e.simKey] = (simCounts[e.simKey] || 0) + 1;
   const presentSims = SIM_ORDER.filter(sk => simCounts[sk] > 0);
-  const SIM_SUB = {
-    rtml: "50 pc → 157 AU KHI + cooling mixing layer (Athena++)",
-    cloudcrush: "200 pc → 630 AU radiative cloud crushing & cometary wake (Cholla)",
-    starforge: "20 pc → 62 AU magnetized GMC & blister H II bubble (STARFORGE)",
-    superbubble: "500 pc → 1570 AU clustered-SN X-ray superbubble breakout (TIGRESS)",
-    shattering: "10 pc → 31 AU isobaric thermal instability cloudlet mist (McCourt-Gronke)",
-    ism: "1 kpc → 3148 AU stratified multiphase ISM fountain (TIGRESS)",
-    tng50: "AREPO moving mesh, z = 0",
-    fire2: "GIZMO MFM zoom-in halos"
-  };
   const defSk = activeSimKey();
-  const defMeta = SIM_META[defSk] || SIM_META.rtml;
+  const defMeta = SIM_META[defSk] || SIM_META.ism;
   topSimEl = document.createElement("button");
   topSimEl.type = "button";
   topSimEl.id = "top-sim";
@@ -1119,7 +1102,7 @@ if (GIX && new Set(GIX.list.map(e => e.simKey)).size > 1 && $("#grp-gal") && !$(
   topSimEl.setAttribute("aria-controls", "sim-pop");
   topSimEl.setAttribute("aria-expanded", "false");
   topSimEl.setAttribute("aria-label", "Simulation");
-  topSimEl.dataset.tip = "Switch ISM & sub-ISM simulation regime (31 AU to 1 kpc)";
+  topSimEl.dataset.tip = "Switch simulation";
   topSimEl.innerHTML = `<span class="slab">${esc(defMeta.label)}</span><small class="scnt">${simCounts[defSk] || ""}</small><svg class="chev" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="m4.5 6.5 3.5 3.5 3.5-3.5"/></svg>`;
   const grpGal = $("#grp-gal"), gxyOpen = $("#gxy-open");
   if (gxyOpen) grpGal.insertBefore(topSimEl, gxyOpen); else grpGal.prepend(topSimEl);
@@ -1128,11 +1111,11 @@ if (GIX && new Set(GIX.list.map(e => e.simKey)).size > 1 && $("#grp-gal") && !$(
   simPopEl.className = "pop";
   simPopEl.id = "sim-pop";
   simPopEl.setAttribute("role", "dialog");
-  simPopEl.setAttribute("aria-label", "Simulation regime");
+  simPopEl.setAttribute("aria-label", "Simulation");
   simPopEl.hidden = true;
-  simPopEl.innerHTML = `<div class="sim-hd"><span>Simulation regime</span><b>${GIX.list.length} volumes</b></div><div class="sim-grid" role="listbox" aria-label="Simulations">${presentSims.map(sk => {
-    const m = SIM_META[sk] || {label: sk.toUpperCase(), topTip: `Switch to ${sk} volume`};
-    const sub = SIM_SUB[sk] || "Hydrodynamic simulation volume";
+  simPopEl.innerHTML = `<div class="sim-hd"><span>Simulation</span><b>${GIX.list.length} volumes</b></div><div class="sim-grid" role="listbox" aria-label="Simulations">${presentSims.map(sk => {
+    const m = SIM_META[sk] || SIM_META.ism;
+    const sub = m.sub;
     return `<button type="button" class="sim-opt" role="option" data-sim="${sk}" data-tip="${esc(m.topTip)}" aria-selected="false"><span class="so-top"><span class="so-name">${esc(m.label)}</span><b class="so-cnt">${simCounts[sk]}</b></span><span class="so-sub">${esc(sub)}</span></button>`;
   }).join("")}</div>`;
   document.body.appendChild(simPopEl);
@@ -1157,7 +1140,7 @@ if (GIX && new Set(GIX.list.map(e => e.simKey)).size > 1 && $("#grp-gal") && !$(
   });
 }
 function galaxyUI() {
-  const sk = activeSimKey(), meta = SIM_META[sk] || SIM_META.rtml, ttl = $("#title");
+  const sk = activeSimKey(), meta = SIM_META[sk] || SIM_META.ism, ttl = $("#title");
   if (GAL != null) LAST_BY_SIM[sk] = GAL;
   if (ttl) ttl.textContent = meta.title;
   const cf = $("#credits-foot span");
@@ -1196,46 +1179,31 @@ function sourceUI() {
     chip.addEventListener("click", ev => { ev.stopPropagation(); const pop = $("#pop-methods"); if (pop) { if (pop.hidden) openPop(chip, pop); else closePops(); } });
     bar.insertBefore(chip, bar.firstChild); }
   const sbi = srcOf(SRC) === "sbi", gid = GAL ?? CFG.galaxy?.subhalo_id, noun = `Volume ${gid}`;
-  chip.textContent = `${GIX && gid != null ? gid + "  " : ""}${sbi ? "THOR" : "Trident"}${GFLAGS.gas_poor ? "  gas-poor" : ""}`;
-  chip.dataset.tip = `${noun}: Trident HM2012 + self-shielded H I spectra across the 5-level octree; click for details`;
-  chip.setAttribute("aria-label", `${noun}, spectra source ${sbi ? "THOR" : (SRC.label || "Trident")}. Open data and methods`);
+  const srcWord = sbi ? "THOR" : srcOf(SRC) === "trident" ? "Trident" : (SRC.short || "hosted cells");
+  chip.textContent = `${GIX && gid != null ? gid + "  " : ""}${srcWord}${GFLAGS.gas_poor ? "  gas-poor" : ""}`;
+  chip.dataset.tip = `${noun}: ${SRC.label || srcWord}; click for details`;
+  chip.setAttribute("aria-label", `${noun}, spectra source ${SRC.label || srcWord}. Open data and methods`);
   methodsText(sbi);
 }
 const MEL = {}, MTX = {};
 function methodsText(sbi) {
   const ag = $("#about-gal"); if (!ag) return;
-  if (!("tau" in MEL)) { const n = ag.nextElementSibling; MEL.tau = n && !n.id && /Trident|Optical/.test(n.textContent) ? n : null;
+  if (!("tau" in MEL)) { const n = ag.nextElementSibling; MEL.tau = n && !n.id ? n : null;
     MEL.ions = $("#methods-ions"); MEL.atomic = $("#methods-atomic");
     MEL.lic = $("#lic-spectra"); MEL.lic2 = MEL.lic && MEL.lic.nextElementSibling;
-    MEL.simRtml = $("#lic-sim-rtml"); MEL.simCrush = $("#lic-sim-cloudcrush"); MEL.simStarforge = $("#lic-sim-starforge");
-    MEL.simSbub = $("#lic-sim-superbubble"); MEL.simMist = $("#lic-sim-shattering"); MEL.simIsm = $("#lic-sim-ism");
     const pv = document.createElement("p"); pv.id = "methods-source"; pv.hidden = true; ag.after(pv); MEL.src = pv; }
-  const sk = activeSimKey();
-  const SIM_IONS = {
-    rtml: "RTML_50pc (50 pc → 157 AU Radiative Turbulent Mixing Layer, Athena++): Kelvin-Helmholtz shear + radiative cooling fractal interface between cold dense gas (T ~ 10⁴ K) and hot coronal wind (T ~ 10⁶ K). H I from self-shielded neutral fraction; 11 metal ions (Mg II through O VII) from Trident/CLOUDY photo+collisional ionization tables.",
-    cloudcrush: "CloudCrush_200pc (200 pc → 630 AU Radiative Cloud Crushing & Cometary Wake, Gronke-Oh / Cholla): radiative cold cloud (R_cl = 10 pc, T = 10⁴ K, n_H = 1.5 cm⁻³) entrained and shattering in a supersonic hot galactic wind (T = 3×10⁶ K, v_wind = 350 km/s) with a 200 pc cometary cooling tail and Kelvin-Helmholtz mixing sheath.",
-    starforge: "GMC_STARFORGE_20pc (20 pc → 62 AU Magnetized GMC & Blister H II Bubble, STARFORGE / SILCC): supersonic turbulent molecular filament network (n_H ~ 10²–10⁴ cm⁻³) sculpted by an expanding blister H II photoionization front and OB stellar-wind feedback cavity, with 3D starlight and dust lanes (S0–S4).",
-    superbubble: "Superbubble_500pc (500 pc → 1570 AU Clustered-SN Superbubble Breakout, TIGRESS / PRFM): clustered-supernova superbubble carving a hot X-ray (T ~ 3×10⁶–10⁷ K, O VII / Ne VIII) chimney breakout through a stratified cold/warm H I disk with swept-up radiative shells and fragmented pillars.",
-    shattering: "ShatteringMist_10pc (10 pc → 31 AU Isobaric Thermal Instability Shattering Mist, McCourt-Gronke): cooling mist of thousands of coagulating r ~ c_s t_cool ~ 100–500 AU cold cloudlets (T = 10⁴ K, n_H = 3 cm⁻³) suspended in a transonic warm-hot 4×10⁵ K medium, resolving the fundamental cooling length at 31 AU.",
-    ism: "ISM_1kpc (1 kpc → 3148 AU Stratified Multiphase ISM & Superbubble Fountain, TIGRESS): supernova-driven multiphase interstellar medium with cold molecular/CNM cores, warm neutral/ionized layers (WNM/WIM), and hot superbubble chimneys. H I from self-shielded neutral fraction; 11 metal ions from Trident/CLOUDY tables."
-  };
-  for (const [el, on] of [[MEL.lic, !sbi], [MEL.simRtml, sk === "rtml"], [MEL.simCrush, sk === "cloudcrush"], [MEL.simStarforge, sk === "starforge"], [MEL.simSbub, sk === "superbubble"], [MEL.simMist, sk === "shattering"], [MEL.simIsm, sk === "ism"]]) { if (!el) continue; let t = el.querySelector(".cur-l");
+  /* mark the credits paragraph of the shown volume's family: #lic-real-cells-<simKey words joined by "-">, longest prefix that exists */
+  const skw = String((GIX && GIX.byId.get(GAL)?.simKey) || "").split("_"); let famEl = null;
+  for (let n = skw.length; n > 0 && !famEl; n--) famEl = document.getElementById("lic-real-cells-" + skw.slice(0, n).join("-"));
+  for (const el of document.querySelectorAll('[id^="lic-real-cells-"]')) { const on = el === famEl; let t = el.querySelector(".cur-l");
     if (on && !t) { t = document.createElement("strong"); t.className = "cur-l"; t.textContent = "This volume: "; el.prepend(t); } else if (!on && t) t.remove(); }
   for (const k of ["tau", "ions", "atomic"]) { const el = MEL[k]; if (!el) continue; if (!(k in MTX)) MTX[k] = el.innerHTML;
-    if (k === "ions" && SIM_IONS[sk]) el.textContent = SIM_IONS[sk]; else el.innerHTML = MTX[k]; }
-  MEL.src.hidden = !sbi; MEL.src.textContent = sbi ? (SRC.text || "") : "";
+    el.innerHTML = MTX[k]; }
+  MEL.src.hidden = !SRC.text; MEL.src.textContent = SRC.text || "";
 }
 function aboutText() {
-  const sk = activeSimKey();
-  const ABOUT_BY_SIM = {
-    rtml: "Sightlines through the 50 pc → 157 AU Radiative Turbulent Mixing Layer volume (Volume RTML_50pc, RTML-Athena++, 5-level L0–L4 & S0–S4 octree from 0.195 pc down to 0.00076 pc = 157 AU voxels), labelled by geometry (Normal (+z) across the KHI cooling interface, In-plane (xy) along the shear layer, or Oblique 3D), impact parameter b and azimuth Φ.",
-    cloudcrush: "Sightlines through the 200 pc → 630 AU Radiative Cloud Crushing & Cometary Tail volume (Volume CloudCrush_200pc, Gronke-Oh / Cholla Cloud Crushing, 5-level L0–L4 & S0–S4 octree from 0.78 pc down to 630 AU voxels), probing shattered cold core droplets, cometary wake intermediate ions, and turbulent shear-layer hot ions.",
-    starforge: "Sightlines through the 20 pc → 62 AU Magnetized GMC & Blister H II Bubble volume (Volume GMC_STARFORGE_20pc, STARFORGE / SILCC GMC & H II Bubble, 5-level L0–L4 & S0–S4 octree from 0.078 pc down to 62 AU voxels), probing dense cold molecular filaments, photoionized blister H II walls, and wind-blown shock interfaces.",
-    superbubble: "Sightlines through the 500 pc → 1570 AU Clustered-SN Superbubble Breakout volume (Volume Superbubble_500pc, TIGRESS / PRFM Clustered-SN Superbubble, 5-level L0–L4 & S0–S4 octree from 1.95 pc down to 1570 AU voxels), probing hot X-ray chimney interiors (O VII, Ne VIII), conductive shell walls (O VI, N V, C IV), and swept-up cold shell fragments.",
-    shattering: "Sightlines through the 10 pc → 31 AU Isobaric Thermal Instability Shattering Mist volume (Volume ShatteringMist_10pc, McCourt-Gronke Thermal Instability Mist, 5-level L0–L4 & S0–S4 octree from 0.039 pc down to 31 AU voxels resolving c_s t_cool), probing multi-component mist absorption honeycombs intersecting 5–15 distinct cold cloudlets.",
-    ism: "Sightlines through the 1 kpc → 3148 AU Stratified Multiphase Interstellar Medium & Superbubble Fountain volume (Volume ISM_1kpc, TIGRESS-ISM, 5-level L0–L4 & S0–S4 octree from 3.91 pc down to 0.0153 pc = 3148 AU voxels), labelled by geometry (Normal (+z) across the stratified midplane, In-plane (xy) along the ISM midplane, or Oblique 3D), impact parameter b and azimuth Φ."
-  };
-  $("#about-gal").textContent = ABOUT_BY_SIM[sk] || ABOUT_BY_SIM.rtml;
+  const e = GIX && GIX.byId.get(GAL), ag = $("#about-gal"); if (!ag || !e) return;
+  ag.textContent = `${e.label} (volume ${e.id}). ${galaxyFacts(e).join(", ")}.`;
 }
 /* the 3D engine is per galaxy (its cubes, frame and lines): dispose it and remount on demand (the tab, or the thumbnail
    where it was live). viewer.dispose() also removes its control column with the #picker-root it adopted: put one back */
@@ -1260,7 +1228,7 @@ async function switchGalaxy(id, {want = null, source = "picker"} = {}) {
   const tok = ++GTOK, pack = packFor(GIX, id, LEGACY), b = $("#gxy-open"), targetNoun = galNoun(GIX.byId.get(id)).toLowerCase();
   b.dataset.state = "loading"; note(`loading ${targetNoun} ${id}`);
   let cat, gj = null;
-  try { const [r, g] = await Promise.all([fetch(pack.catalog_url), galaxyJson(pack)]); if (!r.ok) throw new Error("HTTP " + r.status); cat = await r.json(); gj = g; }
+  try { const [r, g] = await Promise.all([pack.catalog_url ? fetch(pack.catalog_url) : null, galaxyJson(pack)]); if (r && !r.ok) throw new Error("HTTP " + r.status); cat = r ? await r.json() : {entries: []}; gj = g; }
   catch (x) { if (tok === GTOK) { delete b.dataset.state; note(`could not load ${targetNoun} ${id}: ${x.message}`, "bad"); } return false; }
   if (tok !== GTOK) return false;
   const keep = want || S.id, prevE = CAT.get(S.id) || null, prevR = +(CFG.galaxy && CFG.galaxy.R200c_kpc) || +(GIX.byId.get(GAL)?.R200c) || 0;
@@ -1590,9 +1558,10 @@ installUnifiedTooltip();
   if (H.tab === "3d") showTab("3d");
   const disc = discover();
   const asked = unlistedGalaxy(GIX, location.hash, location.search);
-  if (asked != null) note(`subhalo ${asked} is not in this sample; showing subhalo ${GAL}`, "bad");   /* S2: never silently */
+  if (asked != null) { const gone = (CFG.galaxies?.retired_presets?.ids || []).includes(String(asked));   /* a retired preset is a plain note, not an error */
+    note(gone ? `This preset was retired; showing ${galShortLabel(GIX.byId.get(GAL) || {id: GAL})}` : `volume ${asked} is not in this sample; showing volume ${GAL}`, gone ? undefined : "bad"); }   /* S2: never silently */
   sourceUI();
-  const loadCat = async () => { const r = await fetch(CFG.catalog_url); if (!r.ok) throw new Error("HTTP " + r.status); const c = await r.json(); for (const e of c.entries || []) upsert(e, true); setSource(c); };
+  const loadCat = async () => { const r = CFG.catalog_url ? await fetch(CFG.catalog_url) : null; if (r && !r.ok) throw new Error("HTTP " + r.status); const c = r ? await r.json() : {entries: []}; for (const e of c.entries || []) upsert(e, true); setSource(c); };
   try { await loadCat(); staticOk = true; }
   catch (x) {
     if (!isDefGal()) { const g = GAL; GAL = GIX.default; applyPack(packFor(GIX, GAL, LEGACY), null); GAL_READY = Promise.resolve(); galaxyUI(); aboutText();   /* a listed pack that is not there: back to the default galaxy */

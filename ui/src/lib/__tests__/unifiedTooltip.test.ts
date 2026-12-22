@@ -1327,7 +1327,7 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
       'Download FITS-compatible spectral product bundle (JSON)',
       'Scale Radius (kpc)',
       'Download table (CSV)',
-      'Catalog summary (901 objects)',
+      'Catalog summary (905 objects)',
     ];
 
     for (const text of nonShortcuts) {

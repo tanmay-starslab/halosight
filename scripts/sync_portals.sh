@@ -76,6 +76,13 @@ HALOSIGHT_KEEP=(
   # Single unified tooltip system (#1506): standalone bundle built from ui/src/lib/unifiedTooltip.ts
   "shared/js/unifiedTooltip.js"
   "shared/js/ionTips.js"
+  # ISM picker = the real CC-BY-4.0 cell bundles (2026-12-21); the upstream multiphase-ism site still lists its presets.
+  # ism/js/app.js is HaloSight-modified too but not listed: a sync refuses to drop it, and with --force the export
+  # check fails (upstream app.js imports names the kept galaxies.js no longer exports), so the pair cannot go out of step.
+  "ism/js/galaxies.js"
+  "ism/data/galaxies.json"
+  "ism/data/galaxy.json"
+  "ism/data/viz/manifest_v2.json"
 )
 
 DEDUP_ONLY=0

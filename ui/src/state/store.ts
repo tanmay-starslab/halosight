@@ -6,6 +6,7 @@ import {
   TRANSFER_PRESETS,
   ensureFullCatalogLoaded,
   isFullCatalogLoaded,
+  resolveRetiredPreset,
 } from '../data/catalog';
 import type {
   CosmicObject,
@@ -355,6 +356,8 @@ function findCatalogObject(
 ): CosmicObject | null {
   const needle = (objectId ?? '').trim();
   if (!needle) return null;
+  const retired = resolveRetiredPreset(needle);
+  if (retired) return retired;
   const all = extraObjects.length > 0 ? [...extraObjects, ...CATALOG_OBJECTS] : CATALOG_OBJECTS;
 
   const exact = all.find((o) => o.id === needle);

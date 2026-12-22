@@ -84,18 +84,24 @@ class Pack:
         m["galaxy"]["subhalo_id"] = raw_id
         m["generator"] = {"fixture": "e2e_hosted_fixtures"}
         m.pop("luts", None)
-        m["gas"].pop("vectors", None)
-        m["levels"] = {L: dict(m["levels"][L], n=N, voxel_kpc=2 * m["levels"][L]["half_kpc"] / N) for L in GAS_LEVELS + STAR_LEVELS}
-        m["gas"]["levels"], m["stars"]["levels"] = list(GAS_LEVELS), list(STAR_LEVELS)
+        # ISM picker objects are real cell bundles: gas only, gzip-only cubes, their own field list (nH, T, velocity).
+        # The fixture keeps that shape, so the smoke test takes the same path as the real objects.
+        self.gas_only = not m["stars"].get("levels")
+        gas_levels = tuple(m["gas"]["levels"]) if self.gas_only else GAS_LEVELS
+        star_levels = () if self.gas_only else STAR_LEVELS
+        if not self.gas_only:
+            m["gas"].pop("vectors", None)
+        m["levels"] = {L: dict(m["levels"][L], n=N, voxel_kpc=2 * m["levels"][L]["half_kpc"] / N) for L in gas_levels + star_levels}
+        m["gas"]["levels"], m["stars"]["levels"] = list(gas_levels), list(star_levels)
         self.files: Dict[str, bytes] = {}
         self.never_served = set()
-        fields = {k: m["gas"]["fields"][k] for k in GAS_FIELDS}
+        fields = {k: m["gas"]["fields"][k] for k in (tuple(m["gas"]["fields"]) if self.gas_only else GAS_FIELDS)}
         for i, (k, f) in enumerate(fields.items()):
-            f["cubes"] = {L: self._cube(f"gas/{L}/{k}", "gas", gas_cube(i), f["vmin"], f["vmax"], f["cubes"][L]) for L in GAS_LEVELS}
+            f["cubes"] = {L: self._cube(f"gas/{L}/{k}", "gas", gas_cube(i), f["vmin"], f["vmax"], f["cubes"][L]) for L in gas_levels}
         for k in UNKNOWN_FIELDS:
             fields[k] = dict(copy.deepcopy(fields["nH"]), label=k, cubes={})
         m["gas"]["fields"] = fields
-        m["stars"]["cubes"] = {L: self._cube(f"stars/{L}/gri", "stars", star_cube(), 0.0, 10.0, m["stars"]["cubes"][L]) for L in STAR_LEVELS}
+        m["stars"]["cubes"] = {L: self._cube(f"stars/{L}/gri", "stars", star_cube(), 0.0, 10.0, m["stars"]["cubes"][L]) for L in star_levels}
         self.manifest = m
 
     def _cube(self, stem: str, kind: str, raw: np.ndarray, vmin: float, vmax: float, tmpl: dict) -> dict:
@@ -104,7 +110,7 @@ class Pack:
         sha = _sha(rawb)
         id12, ext = sha[:12], "rgba" if kind == "stars" else "u8"
         paths, sizes, shas = [], [], []
-        for i, img in enumerate(pack_atlas(raw, kind)):
+        for i, img in enumerate([] if self.gas_only else pack_atlas(raw, kind)):
             b, p = _webp(img), f"{stem}.{id12}.p{i}.webp"
             self.files[p] = b
             paths.append(p), sizes.append(len(b)), shas.append(_sha(b))
@@ -116,9 +122,11 @@ class Pack:
             self.files[gz_path] = gz
         # stats and deposit are descriptive; the ISM, ICM and IGM viewers insist on them, so they are kept from the template
         keep = {k: tmpl[k] for k in ("stats", "deposit") if k in tmpl}
-        return {**keep, "vmin": vmin, "vmax": vmax, "raw_bytes": len(rawb), "raw_sha256": sha,
-                "webp": {"paths": paths, "bytes": sizes, "sha256": shas},
+        cube = {**keep, "vmin": vmin, "vmax": vmax, "raw_bytes": len(rawb), "raw_sha256": sha,
                 "gz": {"path": gz_path, "bytes": len(gz), "sha256": _sha(gz)}}
+        if not self.gas_only:
+            cube["webp"] = {"paths": paths, "bytes": sizes, "sha256": shas}
+        return cube
 
     def manifest_json(self) -> bytes:
         return json.dumps(self.manifest).encode()

@@ -13,7 +13,7 @@ test('scaleObjectLabel uses the singular for exactly one object', () => {
   assert.equal(scaleObjectLabel('CGM', 1), '1 galaxy');
   assert.equal(scaleObjectLabel('CGM', 3), '3 galaxies');
   assert.equal(scaleObjectLabel('IGM', 1), '1 volume');
-  assert.equal(scaleObjectLabel('ISM', 0), '0 regimes');
+  assert.equal(scaleObjectLabel('ISM', 0), '0 volumes');
 });
 
 test('scale metadata carries no hard-coded object counts', () => {
