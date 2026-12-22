@@ -10,6 +10,8 @@
 //! - [`raycast`]: Multi-core KD-tree Voronoi/SPH native 3D ray caster.
 //! - [`voigt`]: Exact FP64 Faddeeva/Voigt profile synthesizer, Gaussian LSF convolver,
 //!   deterministic photon noise, and multi-component Voigt fitter.
+//! - [`stage_table`]: Every ionisation stage the CLOUDY c23.01 / FG20 grid stored (H, He, C, N, O,
+//!   Ne, Mg, Si, S, Fe and H2), keyed by element and stage, read like the 16-ion table.
 //! - [`kinematics`]: Observational absorption-line kinematics ($W_r$, $\sigma(W_r)$, $\Delta v_{90}$,
 //!   $v_{05}$, $v_{95}$, $v_{\mathrm{cen}}$, $\log_{10} N_{\mathrm{AOD}}$, saturation flag; full &
 //!   windowed via `compute_windowed_kinematics`) and exact Voigt Curve-of-Growth solver
@@ -156,6 +158,7 @@ pub mod snapshot;
 #[path = "../tests/common/sol.rs"]
 pub(crate) mod sol_test;
 pub mod sph_deposit;
+pub mod stage_table;
 pub mod starforge_gmc;
 pub mod stellar_evo;
 pub mod stellar_wind;
