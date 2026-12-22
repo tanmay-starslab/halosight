@@ -145,26 +145,25 @@ The Labs menu holds 46 toolkits built around community codes. With the six manag
 
 ## Scales and data
 
-The catalog has 901 hosted objects in 30 datasets. They stream from Hugging Face when you open them.
+The catalog has 905 hosted objects in 31 datasets. They stream from Hugging Face when you open them.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/readme/scales-dark.jpg">
   <img src="docs/readme/scales-light.jpg" alt="Four 3D views of hydrogen column density: an ISM patch with a 500 pc scale bar, the TNG50 halo 488530, a TNG-Cluster cluster, and a SIMBA-100 cosmic web box" width="100%">
 </picture>
 
-<p align="center"><sub>Four scales in the same 3D view. The ISM tile is a GIZMO patch from Wibking &amp; Krumholz (2023), CC BY 4.0. It is hosted but not in the picker yet.</sub></p>
+<p align="center"><sub>Four scales in the same 3D view. The ISM tile is a GIZMO patch from Wibking &amp; Krumholz (2023), CC BY 4.0.</sub></p>
 
 | Scale | In the catalog |
 | :--- | :--- |
-| ISM | 6 example volumes. How they were made is not documented, so do not use them as simulation data. |
+| ISM | 10 volumes from published simulations, all CC BY 4.0: The Well, Wibking &amp; Krumholz (2023), CosmicGrain II and Dhandha et al. (2024) |
 | CGM | 507 halos from TNG50, TNG100, TNG300, Illustris, SIMBA, Auriga, FIRE-2, CAMELS and AGORA |
 | ICM | 382 clusters from TNG-Cluster, TNG300 and SIMBA |
 | IGM | 6 boxes from TNG50, TNG100, TNG300, Illustris, SIMBA and CAMELS |
 
-- Each object comes with 120 to 700 precomputed sightlines.
-- A new sightline through a CGM halo or an ICM cluster runs on the simulation's gas cells. It needs the desktop app or the server.
-- A new sightline through an ISM volume or an IGM box runs on a 3D grid, not on the original cells.
-- Ten ISM bundles from published simulations (CC BY 4.0) are hosted and work through the API. They are not in the picker yet.
+- Each CGM, ICM and IGM object comes with 120 to 700 precomputed sightlines. ISM volumes have none.
+- A new sightline through an ISM volume, a CGM halo or an ICM cluster runs on the simulation's gas cells. It needs the desktop app or the server.
+- A new sightline through an IGM box runs on a 3D grid, not on the original cells.
 - [data/dataset_registry.json](data/dataset_registry.json) records what each hosted dataset has and what it lacks. [docs/ADDING_A_DATASET.md](docs/ADDING_A_DATASET.md) explains the checks.
 - Simulation data keep their own terms. See [USEOFDATA.md](USEOFDATA.md).
 
