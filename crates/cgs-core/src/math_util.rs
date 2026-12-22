@@ -45,13 +45,31 @@ impl SplitMix64 {
     }
 }
 
-/// Clamp `val` to `[min, max]`, substituting `fallback.clamp(min, max)` if `val` is non-finite.
+/// Clamp `val` to `[min, max]`, substituting `fallback` clamped into the same range if `val`
+/// is non-finite. Swaps inverted bounds and degrades gracefully on `NaN` bounds or `NaN` fallback
+/// instead of panicking or propagating `NaN`.
 #[inline]
 pub fn finite_clamp(val: f64, min: f64, max: f64, fallback: f64) -> f64 {
+    if min.is_nan() || max.is_nan() {
+        return if val.is_finite() {
+            val
+        } else if fallback.is_finite() {
+            fallback
+        } else {
+            0.0
+        };
+    }
+    let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
     if val.is_finite() {
-        val.clamp(min, max)
+        val.clamp(lo, hi)
+    } else if !fallback.is_nan() {
+        fallback.clamp(lo, hi)
+    } else if lo.is_finite() {
+        lo
+    } else if hi.is_finite() {
+        hi
     } else {
-        fallback.clamp(min, max)
+        0.0
     }
 }
 
@@ -71,10 +89,25 @@ pub fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     ]
 }
 
-/// 3D Euclidean norm.
+/// 3D Euclidean norm, rescaling by the largest component when `dot3(v, v)` overflows or
+/// underflows so large/tiny finite vectors stay accurate.
 #[inline]
 pub fn norm3(v: [f64; 3]) -> f64 {
-    dot3(v, v).sqrt()
+    let sq = dot3(v, v);
+    if sq.is_finite() && sq > 1.0e-290 {
+        return sq.sqrt();
+    }
+    if v[0].is_nan() || v[1].is_nan() || v[2].is_nan() {
+        return f64::NAN;
+    }
+    let m = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if m == 0.0 || !m.is_finite() {
+        return m;
+    }
+    let s0 = v[0] / m;
+    let s1 = v[1] / m;
+    let s2 = v[2] / m;
+    m * (s0 * s0 + s1 * s1 + s2 * s2).sqrt()
 }
 
 /// Normalize a finite 3D vector, returning `None` if non-finite or norm `<= 1e-12`.
@@ -124,6 +157,10 @@ pub fn solve_linear_system_with_tol(
     if a.len() != n || a.iter().any(|row| row.len() != n) {
         return None;
     }
+    if !pivot_tol.is_finite() || !b.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let tol = pivot_tol.max(0.0);
     for col in 0..n {
         let mut pivot_row = col;
         let mut max_val = a[col][col].abs();
@@ -140,7 +177,7 @@ pub fn solve_linear_system_with_tol(
                 pivot_row = r;
             }
         }
-        if !max_val.is_finite() || max_val < pivot_tol {
+        if !max_val.is_finite() || max_val == 0.0 || max_val < tol {
             return None;
         }
         if pivot_row != col {
@@ -191,6 +228,11 @@ pub fn solve_linear_system_fixed<const N: usize>(
     mut a: [[f64; N]; N],
     mut b: [f64; N],
 ) -> [f64; N] {
+    if !b.iter().all(|v| v.is_finite())
+        || a.iter().any(|row| row.iter().any(|v| !v.is_finite()))
+    {
+        return [0.0_f64; N];
+    }
     for col in 0..N {
         let mut pivot_row = col;
         let mut max_abs = a[col][col].abs();
@@ -201,7 +243,7 @@ pub fn solve_linear_system_fixed<const N: usize>(
                 pivot_row = r;
             }
         }
-        if max_abs < 1.0e-30 {
+        if !max_abs.is_finite() || max_abs < 1.0e-30 {
             continue;
         }
         if pivot_row != col {
@@ -211,6 +253,9 @@ pub fn solve_linear_system_fixed<const N: usize>(
         let pivot = a[col][col];
         for r in (col + 1)..N {
             let factor = a[r][col] / pivot;
+            if !factor.is_finite() {
+                continue;
+            }
             a[r][col] = 0.0;
             for c in (col + 1)..N {
                 a[r][c] -= factor * a[col][c];
@@ -226,8 +271,13 @@ pub fn solve_linear_system_fixed<const N: usize>(
             sum -= a[r][c] * x[c];
         }
         let diag = a[r][r];
-        x[r] = if diag.abs() > 1.0e-30 {
-            sum / diag
+        x[r] = if diag.is_finite() && diag.abs() > 1.0e-30 {
+            let val = sum / diag;
+            if val.is_finite() {
+                val
+            } else {
+                0.0
+            }
         } else {
             0.0
         };
@@ -246,14 +296,20 @@ pub fn solve_linear_system_small<const MAX: usize>(
     if n == 0 {
         return Some(x);
     }
-    if n > MAX {
+    if n > MAX || !b[..n].iter().all(|v| v.is_finite()) {
         return None;
     }
     for col in 0..n {
         let mut pivot_row = col;
         let mut pivot_abs = a[col][col].abs();
+        if !pivot_abs.is_finite() {
+            return None;
+        }
         for (r, row) in a.iter().enumerate().take(n).skip(col + 1) {
             let v = row[col].abs();
+            if !v.is_finite() {
+                return None;
+            }
             if v > pivot_abs {
                 pivot_abs = v;
                 pivot_row = r;
@@ -269,6 +325,9 @@ pub fn solve_linear_system_small<const MAX: usize>(
         let diag = a[col][col];
         for r in (col + 1)..n {
             let factor = a[r][col] / diag;
+            if !factor.is_finite() {
+                return None;
+            }
             a[r][col] = 0.0;
             for c in (col + 1)..n {
                 a[r][c] -= factor * a[col][c];
@@ -281,7 +340,11 @@ pub fn solve_linear_system_small<const MAX: usize>(
         for j in (i + 1)..n {
             sum -= a[i][j] * x[j];
         }
-        let val = sum / a[i][i];
+        let diag = a[i][i];
+        if !diag.is_finite() || diag.abs() < 1.0e-14 {
+            return None;
+        }
+        let val = sum / diag;
         if !val.is_finite() {
             return None;
         }
@@ -296,14 +359,26 @@ pub fn solve_linear_system_flat(n: usize, a: &mut [f64], b: &mut [f64], x: &mut 
     if n == 0 {
         return true;
     }
-    if a.len() < n * n || b.len() < n || x.len() < n {
+    let Some(nn) = n.checked_mul(n) else {
+        return false;
+    };
+    if a.len() < nn || b.len() < n || x.len() < n {
+        return false;
+    }
+    if !b[..n].iter().all(|v| v.is_finite()) {
         return false;
     }
     for col in 0..n {
         let mut pivot_row = col;
         let mut pivot_abs = a[col * n + col].abs();
+        if !pivot_abs.is_finite() {
+            return false;
+        }
         for row in (col + 1)..n {
             let v = a[row * n + col].abs();
+            if !v.is_finite() {
+                return false;
+            }
             if v > pivot_abs {
                 pivot_abs = v;
                 pivot_row = row;
@@ -321,6 +396,9 @@ pub fn solve_linear_system_flat(n: usize, a: &mut [f64], b: &mut [f64], x: &mut 
         let diag = a[col * n + col];
         for row in (col + 1)..n {
             let factor = a[row * n + col] / diag;
+            if !factor.is_finite() {
+                return false;
+            }
             if factor == 0.0 {
                 continue;
             }
@@ -343,7 +421,11 @@ pub fn solve_linear_system_flat(n: usize, a: &mut [f64], b: &mut [f64], x: &mut 
         if !d.is_finite() || d.abs() < 1.0e-18 {
             return false;
         }
-        x[row] = s / d;
+        let val = s / d;
+        if !val.is_finite() {
+            return false;
+        }
+        x[row] = val;
     }
     true
 }
@@ -356,11 +438,20 @@ pub fn sorted_percentile(sorted: &[f64], p: f64) -> f64 {
     if sorted.len() == 1 {
         return sorted[0];
     }
-    let idx = p.clamp(0.0, 1.0) * ((sorted.len() - 1) as f64);
-    let lo = idx.floor() as usize;
+    let p_clamped = if p.is_nan() { 0.0 } else { p.clamp(0.0, 1.0) };
+    let idx = p_clamped * ((sorted.len() - 1) as f64);
+    let lo = (idx.floor() as usize).min(sorted.len() - 1);
     let hi = (lo + 1).min(sorted.len() - 1);
     let frac = idx - (lo as f64);
-    sorted[lo] + (sorted[hi] - sorted[lo]) * frac
+    if frac == 0.0 || hi == lo || sorted[lo] == sorted[hi] {
+        return sorted[lo];
+    }
+    let diff = sorted[hi] - sorted[lo];
+    if diff.is_finite() {
+        sorted[lo] + diff * frac
+    } else {
+        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+    }
 }
 
 /// Linearly interpolated percentile `p` in `[0, 1]` on an unsorted slice.
@@ -470,5 +561,129 @@ mod tests {
         assert!((sorted_percentile(&s, 0.5) - 25.0).abs() < 1e-12);
         assert!((sorted_percentile(&s, 1.0) - 40.0).abs() < 1e-12);
         assert!((percentile_unsorted(&[40.0, 10.0, 30.0, 20.0], 0.5) - 25.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn r8_t1w11_finite_clamp_edge_cases() {
+        // Inverted bounds must swap cleanly instead of panicking.
+        assert_eq!(finite_clamp(5.0, 10.0, 0.0, 2.0), 5.0);
+        assert_eq!(finite_clamp(-1.0, 10.0, 0.0, 2.0), 0.0);
+        assert_eq!(finite_clamp(20.0, 10.0, 0.0, 2.0), 10.0);
+        assert_eq!(finite_clamp(f64::NAN, 10.0, 0.0, 2.0), 2.0);
+        // Non-finite fallback with non-finite val must stay finite.
+        assert_eq!(finite_clamp(f64::NAN, 2.0, 10.0, f64::NAN), 2.0);
+        assert_eq!(finite_clamp(f64::NAN, 2.0, 10.0, f64::INFINITY), 10.0);
+        assert_eq!(finite_clamp(f64::NAN, 2.0, 10.0, f64::NEG_INFINITY), 2.0);
+        assert_eq!(
+            finite_clamp(f64::NAN, f64::NEG_INFINITY, f64::INFINITY, f64::NAN),
+            0.0
+        );
+        // NaN bounds must not panic and must produce finite outputs.
+        assert_eq!(finite_clamp(5.0, f64::NAN, 10.0, 2.0), 5.0);
+        assert_eq!(finite_clamp(f64::NAN, 0.0, f64::NAN, 3.0), 3.0);
+        assert_eq!(finite_clamp(f64::INFINITY, f64::NAN, f64::NAN, f64::NAN), 0.0);
+    }
+
+    #[test]
+    fn r8_t1w11_norm3_overflow_underflow_and_non_finite() {
+        assert_eq!(norm3([0.0, 0.0, 0.0]), 0.0);
+        assert_eq!(norm3([-0.0, 0.0, -0.0]), 0.0);
+        assert!((norm3([1.0e200, 0.0, 0.0]) - 1.0e200).abs() / 1.0e200 < 1e-15);
+        assert!((norm3([3.0e200, 4.0e200, 0.0]) - 5.0e200).abs() / 5.0e200 < 1e-15);
+        assert!((norm3([1.0e-200, 0.0, 0.0]) - 1.0e-200).abs() / 1.0e-200 < 1e-15);
+        assert!((norm3([3.0e-200, 4.0e-200, 0.0]) - 5.0e-200).abs() / 5.0e-200 < 1e-15);
+        assert_eq!(norm3([f64::INFINITY, 0.0, 0.0]), f64::INFINITY);
+        assert_eq!(norm3([f64::MAX, f64::MAX, f64::MAX]), f64::INFINITY);
+        assert!(norm3([f64::NAN, f64::INFINITY, 0.0]).is_nan());
+        assert!(norm3([f64::NAN, 1.0, 0.0]).is_nan());
+    }
+
+    #[test]
+    fn r8_t1w11_linear_solvers_reject_non_finite_and_overflow() {
+        // solve_linear_system_with_tol: NaN/Inf/negative tol, zero tol on singular, NaN/Inf rhs
+        assert!(
+            solve_linear_system_with_tol(vec![vec![1.0]], vec![2.0], f64::NAN, false).is_none()
+        );
+        assert!(
+            solve_linear_system_with_tol(vec![vec![1.0]], vec![2.0], f64::INFINITY, false)
+                .is_none()
+        );
+        assert!(
+            solve_linear_system_with_tol(vec![vec![0.0]], vec![0.0], -1.0, false).is_none()
+        );
+        assert!(
+            solve_linear_system_with_tol(vec![vec![1.0]], vec![f64::NAN], 1e-12, false).is_none()
+        );
+        let neg_tol =
+            solve_linear_system_with_tol(vec![vec![2.0]], vec![6.0], -1.0, false).unwrap();
+        assert!((neg_tol[0] - 3.0).abs() < 1e-12);
+
+        // solve_linear_system_fixed: non-finite inputs and overflow return finite zeros
+        let z_nan = solve_linear_system_fixed(
+            [[f64::NAN, 0.0], [0.0, 1.0]],
+            [1.0, 2.0],
+        );
+        assert_eq!(z_nan, [0.0, 0.0]);
+        let z_inf_b = solve_linear_system_fixed([[1.0, 0.0], [0.0, 1.0]], [1.0, f64::INFINITY]);
+        assert_eq!(z_inf_b, [0.0, 0.0]);
+        let z_ovf = solve_linear_system_fixed([[1.0e-20, 0.0], [0.0, 1.0]], [1.0e300, 2.0]);
+        assert!(z_ovf.iter().all(|v| v.is_finite()));
+        assert_eq!(z_ovf, [0.0, 2.0]);
+
+        // solve_linear_system_small: non-finite entries in active block rejected; padding ignored
+        assert!(solve_linear_system_small::<3>(
+            [
+                [1.0, 0.0, f64::NAN],
+                [f64::NAN, 1.0, f64::NAN],
+                [f64::NAN, f64::NAN, f64::NAN],
+            ],
+            [1.0, 2.0, f64::NAN],
+            2,
+        )
+        .is_none());
+        let padded = solve_linear_system_small::<3>(
+            [
+                [2.0, 0.0, f64::NAN],
+                [0.0, 4.0, f64::INFINITY],
+                [f64::NAN, f64::NAN, f64::NAN],
+            ],
+            [6.0, 8.0, f64::NAN],
+            2,
+        )
+        .unwrap();
+        assert!((padded[0] - 3.0).abs() < 1e-12 && (padded[1] - 2.0).abs() < 1e-12);
+        assert!(solve_linear_system_small::<2>([[1.0, 0.0], [0.0, 1.0]], [1.0, f64::NAN], 2)
+            .is_none());
+
+        // solve_linear_system_flat: checked_mul overflow, NaN matrix/rhs, overflowed solution
+        let mut a = [1.0_f64; 4];
+        let mut b = [1.0_f64; 2];
+        let mut x = [0.0_f64; 2];
+        assert!(!solve_linear_system_flat(usize::MAX, &mut a, &mut b, &mut x));
+
+        let mut a_nan = [1.0, 0.0, f64::NAN, 1.0];
+        let mut b_ok = [1.0, 2.0];
+        let mut x_out = [0.0; 2];
+        assert!(!solve_linear_system_flat(2, &mut a_nan, &mut b_ok, &mut x_out));
+
+        let mut a_ok = [1.0, 0.0, 0.0, 1.0];
+        let mut b_inf = [1.0, f64::INFINITY];
+        assert!(!solve_linear_system_flat(2, &mut a_ok, &mut b_inf, &mut x_out));
+
+        let mut a_ovf = [1.0e-15, 0.0, 0.0, 1.0];
+        let mut b_ovf = [1.0e300, 1.0];
+        assert!(!solve_linear_system_flat(2, &mut a_ovf, &mut b_ovf, &mut x_out));
+    }
+
+    #[test]
+    fn r8_t1w11_sorted_percentile_non_finite_and_extreme_bounds() {
+        assert_eq!(sorted_percentile(&[10.0, 20.0, 30.0], f64::NAN), 10.0);
+        assert_eq!(sorted_percentile(&[10.0, 20.0, 30.0], f64::NEG_INFINITY), 10.0);
+        assert_eq!(sorted_percentile(&[10.0, 20.0, 30.0], f64::INFINITY), 30.0);
+        // Exact endpoint with Inf avoids Inf - Inf = NaN
+        assert_eq!(sorted_percentile(&[10.0, f64::INFINITY], 1.0), f64::INFINITY);
+        // Opposite-sign huge finite bounds interpolate without overflowing (hi - lo)
+        assert_eq!(sorted_percentile(&[-1.0e308, 1.0e308], 0.5), 0.0);
+        assert!((sorted_percentile(&[-1.0e308, 1.0e308], 0.75) - 5.0e307).abs() / 5.0e307 < 1e-15);
     }
 }

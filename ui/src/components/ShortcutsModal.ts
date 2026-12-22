@@ -1,6 +1,10 @@
 import '../styles/shortcuts-modal.css';
 import { ModalFocusTrap, isElementFocusable, resolveModalOpenerElement } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import {
+  bindBackdropClickGuard,
+  consumeEscapeEvent,
+  hasOpenModalOverlay,
+} from '../lib/modalOverlayGuard';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { formatShortcutLabel, isPtyShellTarget } from '../lib/shortcutKeys';
@@ -384,7 +388,7 @@ function renderKeyCaps(keys: readonly string[]): string {
 }
 
 function ensureShortcutsModalStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById(STYLE_ELEMENT_ID)) return;
+  if (typeof document === 'undefined' || !document.head || document.getElementById(STYLE_ELEMENT_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ELEMENT_ID;
   style.textContent = `
@@ -569,16 +573,16 @@ function ensureShortcutsModalStyles(): void {
 export class ShortcutsModal {
   readonly el: HTMLElement;
   private readonly opts: ShortcutsModalOptions;
-  private cardEl!: HTMLElement;
-  private closeBtnEl!: HTMLButtonElement;
+  private cardEl: HTMLElement | null = null;
+  private closeBtnEl: HTMLButtonElement | null = null;
   private openState = false;
   private disposed = false;
   private previousFocus: HTMLElement | null = null;
   private previousActiveRaw: HTMLElement | null = null;
   private openRafId: number | null = null;
   private restoreRafId: number | null = null;
+  private backdropClickCleanup: (() => void) | null = null;
   private readonly onKeyDownBound: (e: KeyboardEvent) => void;
-  private readonly onBackdropClickBound: (e: MouseEvent) => void;
   private readonly onCloseClickBound: () => void;
 
   constructor(opts: ShortcutsModalOptions = {}) {
@@ -592,11 +596,6 @@ export class ShortcutsModal {
     this.el.setAttribute('aria-hidden', 'true');
 
     this.onKeyDownBound = (e) => this.handleKeyDown(e);
-    this.onBackdropClickBound = (e) => {
-      if (!e.defaultPrevented && e.target === this.el) {
-        this.close();
-      }
-    };
     this.onCloseClickBound = () => {
       this.close();
     };
@@ -654,7 +653,7 @@ export class ShortcutsModal {
           >${iconSvg('close', 14)}</button>
         </div>
 
-        <div class="shortcuts-body" tabindex="0" aria-label="Shortcut list">
+        <div class="shortcuts-body" role="region" tabindex="0" aria-label="Shortcut list">
           <div class="shortcuts-grid" data-shortcuts-grid>
             ${groupsHtml}
           </div>
@@ -671,13 +670,32 @@ export class ShortcutsModal {
       </div>
     `;
 
-    this.cardEl = this.el.querySelector<HTMLElement>('[data-shortcuts-dialog]')!;
-    this.closeBtnEl = this.el.querySelector<HTMLButtonElement>('[data-shortcuts-close]')!;
+    this.cardEl = this.el.querySelector<HTMLElement>('[data-shortcuts-dialog]');
+    this.closeBtnEl = this.el.querySelector<HTMLButtonElement>('[data-shortcuts-close]');
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', this.onBackdropClickBound);
-    this.closeBtnEl.addEventListener('click', this.onCloseClickBound);
+    this.closeBtnEl?.addEventListener('click', this.onCloseClickBound);
+  }
+
+  private blurFocusedDescendant(): void {
+    if (
+      typeof document !== 'undefined' &&
+      typeof HTMLElement !== 'undefined' &&
+      document.activeElement instanceof HTMLElement &&
+      this.el.contains(document.activeElement)
+    ) {
+      try {
+        document.activeElement.blur();
+      } catch {
+        // Ignore in headless/mock DOM
+      }
+    }
+  }
+
+  private clearBackdropClickGuard(): void {
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = null;
   }
 
   private cancelPendingFocusRafs(): void {
@@ -718,13 +736,26 @@ export class ShortcutsModal {
     this.el.setAttribute('aria-hidden', 'false');
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
 
+    this.clearBackdropClickGuard();
+    this.backdropClickCleanup = bindBackdropClickGuard(this.el, () => {
+      if (this.openState && !this.disposed) {
+        this.close();
+      }
+    });
+
     uisfx.play('popover-open');
-    document.addEventListener('keydown', this.onKeyDownBound, true);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('keydown', this.onKeyDownBound, true);
+    }
 
     const focusInitial = (): void => {
       if (this.disposed || !this.openState) return;
+      const target =
+        this.closeBtnEl && isElementFocusable(this.closeBtnEl, this.el)
+          ? this.closeBtnEl
+          : this.cardEl;
       try {
-        (this.closeBtnEl ?? this.cardEl).focus({ preventScroll: true });
+        target?.focus?.({ preventScroll: true });
       } catch {
         // Ignore in headless/mock DOM
       }
@@ -747,11 +778,15 @@ export class ShortcutsModal {
   close(opts: { silent?: boolean } = {}): void {
     if (!this.openState) return;
     this.cancelPendingFocusRafs();
+    this.clearBackdropClickGuard();
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
+    this.blurFocusedDescendant();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    document.removeEventListener('keydown', this.onKeyDownBound, true);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.onKeyDownBound, true);
+    }
 
     if (!opts.silent) {
       uisfx.play('popover-close');
@@ -799,7 +834,9 @@ export class ShortcutsModal {
       }
     }
 
-    this.opts.onClose?.();
+    if (!this.disposed) {
+      this.opts.onClose?.();
+    }
   }
 
   toggle(): void {
@@ -815,17 +852,20 @@ export class ShortcutsModal {
     if (this.disposed) return;
     this.disposed = true;
     this.cancelPendingFocusRafs();
+    this.clearBackdropClickGuard();
     this.openState = false;
     this.previousFocus = null;
     this.previousActiveRaw = null;
+    this.blurFocusedDescendant();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     this.focusTrap?.destroy();
     this.focusTrap = null;
-    document.removeEventListener('keydown', this.onKeyDownBound, true);
-    this.el.removeEventListener('click', this.onBackdropClickBound);
-    this.closeBtnEl.removeEventListener('click', this.onCloseClickBound);
-    this.el.remove();
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.onKeyDownBound, true);
+    }
+    this.closeBtnEl?.removeEventListener('click', this.onCloseClickBound);
+    this.el.remove?.();
   }
 
   private handleKeyDown(e: KeyboardEvent): void {

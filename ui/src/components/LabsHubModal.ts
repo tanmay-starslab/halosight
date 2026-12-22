@@ -141,14 +141,15 @@ export function labsHubStatusText(
   prov: BackendProvenanceSummary,
   ctx?: LabsHubStatusContext,
 ): LabsHubStatusLabel {
-  if (prov.mode === 'preview') return 'Preview';
-  if (prov.kind === 'native' || ctx?.labEngine?.available) return 'Real upstream';
-  if (prov.installed) return 'Installed';
+  if (prov?.mode === 'preview') return 'Preview';
+  if (prov?.kind === 'native' || ctx?.labEngine?.available) return 'Real upstream';
+  if (prov?.installed) return 'Installed';
   if (ctx?.labEngine && !ctx.labEngine.available) return 'Needs setup';
-  if (prov.probed && !prov.installed && (prov.packageIds.length > 0 || ctx?.hasUpstreamPackage)) {
+  const pkgCount = Array.isArray(prov?.packageIds) ? prov.packageIds.length : 0;
+  if (prov?.probed && !prov.installed && (pkgCount > 0 || ctx?.hasUpstreamPackage)) {
     return 'Needs setup';
   }
-  if (!prov.probed && (ctx?.hasUpstreamPackage ?? true)) {
+  if (!prov?.probed && (ctx?.hasUpstreamPackage ?? true)) {
     return 'Checking…';
   }
   return 'Preview';
@@ -178,8 +179,9 @@ function sortByRankPreservingOrder<T>(items: readonly T[], getRank: (item: T) =>
 
 function buildLabsByIdMap(payload: LabsListPayload | null): Map<string, LabListEntry> {
   const map = new Map<string, LabListEntry>();
-  if (!payload?.labs) return map;
+  if (!Array.isArray(payload?.labs)) return map;
   for (const lab of payload.labs) {
+    if (!lab || typeof lab.id !== 'string') continue;
     const key = normalizeBackendToolkitKey(lab.id);
     if (key) map.set(key, lab);
   }
@@ -233,11 +235,11 @@ function renderEngineLabel(
     class="labs-hub-status"
     data-action="open-backend-settings"
     data-toolkit-id="${escapeHtml(spec.id)}"
-    data-provenance="${prov.kind}"
+    data-provenance="${escapeHtml(prov?.kind ?? 'preview')}"
     data-status="${dataStatus}"
-    aria-label="${escapeHtml(spec.name)} engine: ${label}. Open Settings Scientific Backends"
+    aria-label="${escapeHtml(spec.name)} engine: ${escapeHtml(label)}. Open Settings Scientific Backends"
     data-tooltip="${escapeHtml(tip)}"
-  >${label}</button>`;
+  >${escapeHtml(label)}</button>`;
 }
 
 const FLOAT_WINDOW_ICON_SVG =
@@ -282,11 +284,13 @@ export class LabsHubModal {
   private activeCategory: LabsHubCategoryId = 'all';
   private toolkitsOnly = false;
   private starredOnly = false;
-  private activeIntuitionId: string = SCIENCE_EXPLAINER_CARDS[0].id;
+  private activeIntuitionId: string = SCIENCE_EXPLAINER_CARDS[0]?.id ?? '';
   private intuitionCollapsed = false;
   private searchQuery = '';
   private openState = false;
   private previouslyFocused: HTMLElement | null = null;
+  private _backendsProbeSeq = 0;
+  private _labsProbeSeq = 0;
   private keydownHandler: (e: KeyboardEvent) => void;
   private resizeHandler: () => void;
 
@@ -297,7 +301,8 @@ export class LabsHubModal {
     this.el.setAttribute('aria-hidden', 'true');
     this.keydownHandler = (e: KeyboardEvent) => this.handleKeydown(e);
     this.resizeHandler = () => {
-      if (this.openState && !this.windowMenuEl.hidden && this.activeWindowMenuTrigger?.isConnected) {
+      if (this.destroyed || !this.openState || !this.windowMenuEl || this.windowMenuEl.hidden) return;
+      if (this.activeWindowMenuTrigger?.isConnected) {
         this.positionWindowMenu(this.activeWindowMenuTrigger);
       }
     };
@@ -308,22 +313,26 @@ export class LabsHubModal {
     this.intuitionCollapsed = readExplainerCollapsed('labs-hub');
     this.renderShell();
     this._unsubStore = store.subscribe((state, changed) => {
+      if (this.destroyed) return;
       if (changed.has('uiMode') && this.openState) {
         this.syncPhysicalIntuition(state.uiMode);
       }
     });
     this._unsubExplainer = subscribeShowExplanations(() => {
+      if (this.destroyed) return;
       if (this.openState) {
         this.syncPhysicalIntuition(store.get().uiMode);
       }
     });
     this._unsubFavorites = subscribeLabFavorites(() => {
+      if (this.destroyed) return;
       this.syncStarredFilterBtn();
       if (this.openState) {
         this.renderGrid();
       }
     });
     this._unsubBackends = subscribeBackendsStatus(() => {
+      if (this.destroyed) return;
       if (this.backendBannerEl) {
         const reachable = isBackendsStatusReachable();
         if (reachable !== null) {
@@ -335,11 +344,13 @@ export class LabsHubModal {
       }
     });
     this._unsubLabsList = subscribeLabsList(() => {
+      if (this.destroyed) return;
       if (this.openState) {
         this.renderGrid();
       }
     });
     this._unsubSettings = settingsStore.subscribe((_next, changed) => {
+      if (this.destroyed) return;
       if (changed.has('backendModeByToolkit') && this.openState) {
         this.renderGrid();
       }
@@ -615,8 +626,10 @@ export class LabsHubModal {
       const target = e.target as HTMLElement | null;
       if (
         !this.windowMenuEl.hidden &&
-        !target?.closest('[data-slot="window-menu"]') &&
-        !target?.closest('[data-action="open-window-mode-menu"]')
+        (!target ||
+          typeof target.closest !== 'function' ||
+          (!target.closest('[data-slot="window-menu"]') &&
+            !target.closest('[data-action="open-window-mode-menu"]')))
       ) {
         this.closeWindowMenu({ restoreFocus: false });
       }
@@ -628,21 +641,25 @@ export class LabsHubModal {
     });
 
     this.bodyEl.addEventListener('scroll', () => {
+      if (this.destroyed) return;
       if (!this.windowMenuEl.hidden) {
         this.closeWindowMenu({ restoreFocus: false });
       }
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       this.close();
     });
 
     this.el.querySelector('[data-action="clear-filter"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       this.resetFilters({ focusSearch: true });
     });
 
     this.starredFilterBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.starredOnly = !this.starredOnly;
       if (this.starredOnly) {
@@ -655,6 +672,7 @@ export class LabsHubModal {
     });
 
     this.toolkitsFilterBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       this.toolkitsOnly = !this.toolkitsOnly;
       if (this.toolkitsOnly) {
@@ -667,7 +685,9 @@ export class LabsHubModal {
     });
 
     this.toolkitsEl.addEventListener('click', (e) => {
-      const target = e.target as HTMLElement;
+      if (this.destroyed) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
       const retryBtn = target.closest<HTMLButtonElement>('[data-action="retry-backends"]');
       if (retryBtn) {
         e.stopPropagation();
@@ -684,7 +704,9 @@ export class LabsHubModal {
     });
 
     this.toolkitsGridEl.addEventListener('click', (e) => {
-      const target = e.target as HTMLElement;
+      if (this.destroyed) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
       const backendBtn = target.closest<HTMLButtonElement>('[data-action="open-backend-settings"]');
       if (backendBtn) {
         e.stopPropagation();
@@ -699,11 +721,15 @@ export class LabsHubModal {
         const wasFocused = document.activeElement === starBtn;
         toggleLabFavorite(favId);
         uisfx.play('select');
-        if (wasFocused) {
+        if (wasFocused && !this.destroyed) {
           const nextBtn = Array.from(
             this.toolkitsGridEl.querySelectorAll<HTMLButtonElement>('[data-action="toggle-star"]'),
           ).find((b) => b.dataset.favoriteId === favId);
-          (nextBtn ?? this.starredFilterBtn).focus();
+          if (nextBtn) {
+            nextBtn.focus();
+          } else if (this.starredFilterBtn?.isConnected) {
+            this.starredFilterBtn.focus();
+          }
         }
         return;
       }
@@ -739,6 +765,7 @@ export class LabsHubModal {
 
     this.searchInput.addEventListener('keydown', (e) => {
       if (
+        this.destroyed ||
         e.defaultPrevented ||
         e.isComposing ||
         e.keyCode === 229 ||
@@ -772,6 +799,7 @@ export class LabsHubModal {
     // ArrowDown / ArrowUp on a window-mode menu trigger opens its menu directly.
     this.bodyEl.addEventListener('keydown', (e) => {
       if (
+        this.destroyed ||
         e.defaultPrevented ||
         e.isComposing ||
         e.keyCode === 229 ||
@@ -783,7 +811,8 @@ export class LabsHubModal {
         return;
       }
       const targetEl = e.target as HTMLElement | null;
-      const menuTrigger = targetEl?.closest<HTMLButtonElement>('[data-action="open-window-mode-menu"]');
+      if (!targetEl || typeof targetEl.closest !== 'function') return;
+      const menuTrigger = targetEl.closest<HTMLButtonElement>('[data-action="open-window-mode-menu"]');
       if (menuTrigger && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
         e.preventDefault();
         e.stopPropagation();
@@ -791,7 +820,7 @@ export class LabsHubModal {
         return;
       }
       if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
-      const cur = targetEl?.closest<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card');
+      const cur = targetEl.closest<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card');
       if (!cur) return;
       const rows = Array.from(this.bodyEl.querySelectorAll<HTMLElement>('.labs-hub-toolkit-open, .labs-hub-card')).filter(
         (el) => !el.closest('[hidden]'),
@@ -805,7 +834,9 @@ export class LabsHubModal {
     });
 
     this.windowMenuEl.addEventListener('click', (e) => {
-      const target = e.target as HTMLElement;
+      if (this.destroyed) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
       const floatBtn = target.closest<HTMLButtonElement>('[data-action="float-toolkit"]');
       if (floatBtn) {
         e.stopPropagation();
@@ -839,13 +870,14 @@ export class LabsHubModal {
     });
 
     this.windowMenuEl.addEventListener('keydown', (e) => {
-      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (this.destroyed || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       switch (e.key) {
         case 'Escape':
           consumeEscapeEvent(e);
           this.closeWindowMenu({ restoreFocus: true });
           return;
         case 'Tab':
+          if (e.altKey || e.ctrlKey || e.metaKey) return;
           e.preventDefault();
           e.stopPropagation();
           this.closeWindowMenu({ restoreFocus: true });
@@ -872,7 +904,11 @@ export class LabsHubModal {
 
     for (const btn of tabButtons) {
       btn.addEventListener('click', () => {
-        const cat = (btn.dataset.category ?? 'all') as LabsHubCategoryId;
+        if (this.destroyed) return;
+        const rawCat = btn.dataset.category ?? 'all';
+        const cat: LabsHubCategoryId = LABS_HUB_CATEGORIES.some((c) => c.id === rawCat)
+          ? (rawCat as LabsHubCategoryId)
+          : 'all';
         if (cat === this.activeCategory && !this.toolkitsOnly && !this.starredOnly) return;
         uisfx.play('select');
         this.activeCategory = cat;
@@ -886,7 +922,9 @@ export class LabsHubModal {
     }
 
     this.gridEl.addEventListener('click', (e) => {
-      const target = e.target as HTMLElement;
+      if (this.destroyed) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
       const backendBtn = target.closest<HTMLButtonElement>('[data-action="open-backend-settings"]');
       if (backendBtn) {
         e.stopPropagation();
@@ -908,37 +946,52 @@ export class LabsHubModal {
         const wasFocused = document.activeElement === starBtn;
         toggleLabFavorite(favId);
         uisfx.play('select');
-        if (wasFocused) {
+        if (wasFocused && !this.destroyed) {
           const nextBtn = Array.from(
             this.gridEl.querySelectorAll<HTMLButtonElement>('[data-action="toggle-star"]'),
           ).find((b) => b.dataset.favoriteId === favId);
-          (nextBtn ?? this.starredFilterBtn).focus();
+          if (nextBtn) {
+            nextBtn.focus();
+          } else if (this.starredFilterBtn?.isConnected) {
+            this.starredFilterBtn.focus();
+          }
         }
         return;
       }
       const card = target.closest<HTMLButtonElement>('.labs-hub-card');
       if (!card) return;
       const actionKey = card.dataset.actionKey as LabHubActionKey | undefined;
-      if (!actionKey) return;
+      if (!actionKey || !Object.prototype.hasOwnProperty.call(this.actions, actionKey)) return;
       const handler = this.actions[actionKey];
       uisfx.play('popover-open');
       this.close({ silent: true, restoreFocus: false });
-      handler?.();
+      if (typeof handler === 'function') handler();
     });
 
     this.missionsEl.addEventListener('click', (e) => {
-      const card = (e.target as HTMLElement).closest<HTMLButtonElement>('.labs-hub-mission-card');
+      if (this.destroyed) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
+      const card = target.closest<HTMLButtonElement>('.labs-hub-mission-card');
       if (!card) return;
       const actionKey = card.dataset.actionKey as LabHubActionKey | undefined;
       const fallbackKey = card.dataset.fallbackActionKey as LabHubActionKey | undefined;
-      const handler = (actionKey ? this.actions[actionKey] : undefined) ??
-        (fallbackKey ? this.actions[fallbackKey] : undefined);
+      const primary =
+        actionKey && Object.prototype.hasOwnProperty.call(this.actions, actionKey)
+          ? this.actions[actionKey]
+          : undefined;
+      const fallback =
+        fallbackKey && Object.prototype.hasOwnProperty.call(this.actions, fallbackKey)
+          ? this.actions[fallbackKey]
+          : undefined;
+      const handler = typeof primary === 'function' ? primary : typeof fallback === 'function' ? fallback : undefined;
       uisfx.play('popover-open');
       this.close({ silent: true, restoreFocus: false });
       handler?.();
     });
 
     this.showExplanationsBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('select');
       const uiMode = store.get().uiMode;
       toggleShowExplanationsPreference(uiMode, store.get().experienceMode);
@@ -946,6 +999,7 @@ export class LabsHubModal {
     });
 
     this.intuitionToggleBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       this.intuitionCollapsed = !this.intuitionCollapsed;
       writeExplainerCollapsed('labs-hub', this.intuitionCollapsed);
@@ -953,7 +1007,10 @@ export class LabsHubModal {
     });
 
     this.intuitionPillsEl.addEventListener('click', (e) => {
-      const pill = (e.target as HTMLElement).closest<HTMLButtonElement>('.physical-intuition-pill');
+      if (this.destroyed) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
+      const pill = target.closest<HTMLButtonElement>('.physical-intuition-pill');
       if (!pill) return;
       const nextId = pill.dataset.intuitionId;
       if (!nextId || nextId === this.activeIntuitionId) return;
@@ -996,6 +1053,7 @@ export class LabsHubModal {
     this.showExplanationsBtn.textContent = visible ? 'Hide Explanations' : 'Show Explanations';
 
     const card = getScienceExplainer(this.activeIntuitionId) ?? SCIENCE_EXPLAINER_CARDS[0];
+    if (!card) return;
     this.intuitionObservableEl.textContent = card.observable;
     this.intuitionRegimeEl.textContent = card.regime;
     this.intuitionTextEl.textContent = card.intuition;
@@ -1164,15 +1222,30 @@ export class LabsHubModal {
   }
 
   private positionWindowMenu(trigger: HTMLButtonElement): void {
-    if (this.destroyed) return;
+    if (this.destroyed || !this.windowMenuEl) return;
     const rect = trigger.getBoundingClientRect();
+    if (!Number.isFinite(rect.right) || !Number.isFinite(rect.bottom) || !Number.isFinite(rect.top)) {
+      return;
+    }
     const winEl = this.el.querySelector<HTMLElement>('.labs-hub-window');
     const winRect = winEl?.getBoundingClientRect();
-    const hasWinRect = Boolean(winRect && winRect.width > 0 && winRect.height > 0);
-    const menuW = Math.max(this.windowMenuEl.offsetWidth || 0, 156);
-    const menuH = Math.max(this.windowMenuEl.offsetHeight || 0, 72);
-    const vw = typeof window !== 'undefined' ? window.innerWidth || 1280 : 1280;
-    const vh = typeof window !== 'undefined' ? window.innerHeight || 800 : 800;
+    const hasWinRect = Boolean(
+      winRect &&
+        Number.isFinite(winRect.left) &&
+        Number.isFinite(winRect.top) &&
+        Number.isFinite(winRect.right) &&
+        Number.isFinite(winRect.bottom) &&
+        winRect.width > 0 &&
+        winRect.height > 0,
+    );
+    const rawMenuW = this.windowMenuEl.offsetWidth;
+    const rawMenuH = this.windowMenuEl.offsetHeight;
+    const menuW = Math.max(Number.isFinite(rawMenuW) && rawMenuW > 0 ? rawMenuW : 0, 156);
+    const menuH = Math.max(Number.isFinite(rawMenuH) && rawMenuH > 0 ? rawMenuH : 0, 72);
+    const rawVw = typeof window !== 'undefined' ? window.innerWidth : 1280;
+    const rawVh = typeof window !== 'undefined' ? window.innerHeight : 800;
+    const vw = Number.isFinite(rawVw) && rawVw > 0 ? rawVw : 1280;
+    const vh = Number.isFinite(rawVh) && rawVh > 0 ? rawVh : 800;
 
     // Clamp inside both the viewport and .labs-hub-window (which sets overflow: hidden).
     const boundsLeft = hasWinRect ? Math.max(8, winRect!.left + 8) : 8;
@@ -1190,8 +1263,14 @@ export class LabsHubModal {
     // CSS fixed-position offsets inside a containing block are measured from its padding box.
     const originLeft = hasWinRect ? winRect!.left + (winEl?.clientLeft ?? 0) : 0;
     const originTop = hasWinRect ? winRect!.top + (winEl?.clientTop ?? 0) : 0;
-    this.windowMenuEl.style.left = `${Math.round(viewportLeft - originLeft)}px`;
-    this.windowMenuEl.style.top = `${Math.round(viewportTop - originTop)}px`;
+    const finalLeft = Math.round(viewportLeft - originLeft);
+    const finalTop = Math.round(viewportTop - originTop);
+    if (Number.isFinite(finalLeft)) {
+      this.windowMenuEl.style.left = `${finalLeft}px`;
+    }
+    if (Number.isFinite(finalTop)) {
+      this.windowMenuEl.style.top = `${finalTop}px`;
+    }
   }
 
   private openWindowMenu(trigger: HTMLButtonElement, focusTarget: 'first' | 'last' = 'first'): void {
@@ -1202,7 +1281,7 @@ export class LabsHubModal {
     }
     this.closeWindowMenu({ restoreFocus: false });
 
-    const tkId = trigger.dataset.toolkitId ?? '';
+    const tkId = (trigger.dataset.toolkitId ?? '').trim();
     if (!tkId) return;
     const tkName = trigger.dataset.toolkitName ?? tkId;
     const supportsPopout = trigger.dataset.supportsPopout !== 'false';
@@ -1262,7 +1341,7 @@ export class LabsHubModal {
     if (opts?.restoreFocus) {
       if (prevTrigger && prevTrigger.isConnected && isElementFocusable(prevTrigger)) {
         prevTrigger.focus();
-      } else if (this.openState && !this.destroyed) {
+      } else if (this.openState && !this.destroyed && this.searchInput?.isConnected) {
         this.searchInput.focus();
       }
     }
@@ -1493,7 +1572,7 @@ export class LabsHubModal {
       this.close();
       return;
     }
-    if (e.key === 'Tab' && !this.windowMenuEl.hidden) {
+    if (e.key === 'Tab' && !this.windowMenuEl.hidden && !e.altKey && !e.ctrlKey && !e.metaKey) {
       e.preventDefault();
       e.stopPropagation();
       this.closeWindowMenu({ restoreFocus: true });
@@ -1504,34 +1583,50 @@ export class LabsHubModal {
   private destroyed = false;
 
   private async probeBackendsStatus(force: boolean): Promise<void> {
-    const payload = await fetchBackendsStatus({ force });
-    if (this.destroyed || !this.backendBannerEl) return;
-    const reachable = isBackendsStatusReachable();
-    this.backendBannerEl.hidden = reachable !== false;
-    if (payload && this.openState) {
-      this.renderGrid();
+    if (this.destroyed) return;
+    const seq = ++this._backendsProbeSeq;
+    try {
+      const payload = await fetchBackendsStatus({ force });
+      if (this.destroyed || seq !== this._backendsProbeSeq || !this.backendBannerEl) return;
+      const reachable = isBackendsStatusReachable();
+      this.backendBannerEl.hidden = reachable !== false;
+      if (payload && this.openState) {
+        this.renderGrid();
+      }
+    } catch {
+      if (this.destroyed || seq !== this._backendsProbeSeq || !this.backendBannerEl) return;
+      this.backendBannerEl.hidden = false;
     }
   }
 
   private async probeLabsList(force: boolean): Promise<void> {
-    const payload = await fetchLabsList({ force });
     if (this.destroyed) return;
-    if (payload && this.openState) {
-      this.renderGrid();
+    const seq = ++this._labsProbeSeq;
+    try {
+      const payload = await fetchLabsList({ force });
+      if (this.destroyed || seq !== this._labsProbeSeq) return;
+      if (payload && this.openState) {
+        this.renderGrid();
+      }
+    } catch {
+      // Ignore transient offline/probe errors so unhandled rejections never leak.
     }
   }
 
   open(): void {
     if (this.destroyed) return;
     if (this.openState) {
-      this.searchInput.focus();
+      if (this.searchInput?.isConnected) {
+        this.searchInput.focus();
+      }
       return;
     }
     const activeEl =
       typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
-    this.previouslyFocused = resolveModalOpenerElement(activeEl);
+    this.previouslyFocused =
+      activeEl && !this.el.contains(activeEl) ? resolveModalOpenerElement(activeEl) : null;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.resetFilters();
@@ -1541,6 +1636,10 @@ export class LabsHubModal {
 
     this.openState = true;
     // Register before ModalFocusTrap so Escape/Tab on an open window menu run before focus-trap wrapping.
+    if (this._boundDocument) {
+      this._boundDocument.removeEventListener?.('keydown', this.keydownHandler, true);
+      this._boundDocument = null;
+    }
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       this._boundDocument = document;
       document.addEventListener('keydown', this.keydownHandler, true);
@@ -1548,21 +1647,30 @@ export class LabsHubModal {
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     uisfx.play('popover-open');
     if (this.openRafId !== null) {
-      cancelAnimationFrame(this.openRafId);
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.openRafId);
+      }
       this.openRafId = null;
     }
-    this.openRafId = requestAnimationFrame(() => {
-      this.openRafId = null;
-      if (this.destroyed || !this.openState) return;
+    if (typeof requestAnimationFrame === 'function') {
+      this.openRafId = requestAnimationFrame(() => {
+        this.openRafId = null;
+        if (this.destroyed || !this.openState) return;
+        this.syncTabs();
+        this.searchInput.focus();
+      });
+    } else {
       this.syncTabs();
       this.searchInput.focus();
-    });
+    }
   }
 
   close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     this.closeWindowMenu({ restoreFocus: false });
     if (this.openRafId !== null) {
-      cancelAnimationFrame(this.openRafId);
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.openRafId);
+      }
       this.openRafId = null;
     }
     disconnectSwipePillIndicator(this.tabsWrap);
@@ -1590,7 +1698,9 @@ export class LabsHubModal {
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
-    target?.focus();
+    if (target && typeof target.focus === 'function') {
+      target.focus();
+    }
     this.previouslyFocused = null;
   }
 
@@ -1600,11 +1710,15 @@ export class LabsHubModal {
 
   destroy(): void {
     this.destroyed = true;
+    this._backendsProbeSeq += 1;
+    this._labsProbeSeq += 1;
     const win = this._boundWindow ?? (typeof window !== 'undefined' ? window : null);
     win?.removeEventListener?.('resize', this.resizeHandler);
     this._boundWindow = null;
     if (this.openRafId !== null) {
-      cancelAnimationFrame(this.openRafId);
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.openRafId);
+      }
       this.openRafId = null;
     }
     this.focusTrap?.destroy();

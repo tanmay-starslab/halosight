@@ -5,8 +5,10 @@ import { drawMathText, formatMathHtml, formatSciUnicode, measureMathText, escape
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
+import { safeFixed, safeRoundLocale } from '../utils/safeFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
@@ -180,8 +182,73 @@ const CMAP_DIVERGING: readonly RgbStop[] = [
   [142, 24, 18],
 ];
 
+const VALID_SC_TABS: ReadonlySet<ShocksModalTab> = new Set(['shocks', 'rps', 'cavities']);
+const VALID_SHOCKS_PRESETS: ReadonlySet<ShocksPresetId> = new Set([
+  'active',
+  'demo_icm_merger',
+  'demo_cgm_outflow',
+]);
+const VALID_RPS_PRESETS: ReadonlySet<RpsPresetId> = new Set(['active', 'demo_jellyfish']);
+const VALID_CAVITY_PRESETS: ReadonlySet<CavityPresetId> = new Set([
+  'active',
+  'demo_cluster_cavities',
+]);
+const MAX_MAP_DIM = 1024;
+const MAX_AXIS_TICKS = 40;
+
+function clampFinite(raw: unknown, min: number, max: number): number | null {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(min, Math.min(max, n));
+}
+
+function isSafeMapDim(dim: unknown): dim is number {
+  return typeof dim === 'number' && Number.isInteger(dim) && dim >= 1 && dim <= MAX_MAP_DIM;
+}
+
+function isValidShockResult(val: unknown): val is ShockAnalysisResult {
+  if (!val || typeof val !== 'object') return false;
+  const obj = val as Record<string, unknown>;
+  return Array.isArray(obj.spectrum);
+}
+
+function isValidRpsResult(val: unknown): val is RpsAnalysisResult {
+  if (!val || typeof val !== 'object') return false;
+  const obj = val as Record<string, unknown>;
+  return Array.isArray(obj.radial_profile);
+}
+
+function isValidCavityResult(val: unknown): val is XrayCavityResult {
+  if (!val || typeof val !== 'object') return false;
+  const obj = val as Record<string, unknown>;
+  const betaFit = obj.beta_fit as Record<string, unknown> | undefined;
+  return Boolean(
+    Array.isArray(obj.cavities) && betaFit && typeof betaFit === 'object',
+  );
+}
+
+function safePct(v: unknown, digits = 1): string {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+  return `${(v * 100).toFixed(digits)}%`;
+}
+
+function safeScheduleTimeout(fn: () => void, ms: number): number {
+  if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+    return window.setTimeout(fn, ms);
+  }
+  return setTimeout(fn, ms) as unknown as number;
+}
+
+function safeClearTimeout(id: number): void {
+  if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+    window.clearTimeout(id);
+    return;
+  }
+  clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+}
+
 function fmtSci(val: number, digits = 2): string {
-  if (!Number.isFinite(val)) return 'N/A';
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 'N/A';
   if (val === 0) return '0';
   const abs = Math.abs(val);
   if (abs >= 1e4 || abs < 1e-2) return val.toExponential(digits);
@@ -191,7 +258,13 @@ function fmtSci(val: number, digits = 2): string {
 }
 
 export function ensureShocksCavitiesStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById('cgs-shocks-cavities-styles')) return;
+  if (
+    typeof document === 'undefined' ||
+    !document.head ||
+    document.getElementById('cgs-shocks-cavities-styles')
+  ) {
+    return;
+  }
   const style = document.createElement('style');
   style.id = 'cgs-shocks-cavities-styles';
   style.textContent = `
@@ -709,9 +782,11 @@ export class ShocksCavitiesModal {
   private readonly opts: ShocksCavitiesModalOptions;
   private openState = false;
   private unsubStore: (() => void) | null = null;
+  private backdropClickCleanup: (() => void) | null = null;
+  private drawRafId: number | null = null;
   private readonly onWindowResize = (): void => {
-    if (this.openState) {
-      requestAnimationFrame(() => this.drawActiveCanvases());
+    if (!this.destroyed && this.openState) {
+      this.scheduleDraw();
     }
   };
   private activeTab: ShocksModalTab = 'shocks';
@@ -735,6 +810,7 @@ export class ShocksCavitiesModal {
   private cavityResMode: 'sigma' | 'unsharp' = 'sigma';
   private cavitiesData: XrayCavityResult | null = null;
   private cavDebounceTimer: number | null = null;
+  private pendingShocksRefresh = false;
   private pendingCavRefresh = false;
   private pendingRpsRefresh = false;
 
@@ -756,11 +832,52 @@ export class ShocksCavitiesModal {
 
     // Redraw canvases cleanly when theme changes
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openState && changed.has('theme')) {
-        requestAnimationFrame(() => this.drawActiveCanvases());
+      if (!this.destroyed && this.openState && changed.has('theme')) {
+        this.scheduleDraw();
       }
     });
-    window.addEventListener('resize', this.onWindowResize);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', this.onWindowResize);
+    }
+  }
+
+  private cancelScheduledDraw(): void {
+    if (this.drawRafId === null) return;
+    if (typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawRafId);
+    }
+    this.drawRafId = null;
+  }
+
+  private scheduleDraw(): void {
+    if (this.destroyed || !this.openState) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.drawActiveCanvases();
+      return;
+    }
+    this.cancelScheduledDraw();
+    this.drawRafId = requestAnimationFrame(() => {
+      this.drawRafId = null;
+      if (this.destroyed || !this.openState) return;
+      this.drawActiveCanvases();
+    });
+  }
+
+  private clearDebounceTimers(markPending: boolean): void {
+    if (this.cavDebounceTimer !== null) {
+      safeClearTimeout(this.cavDebounceTimer);
+      this.cavDebounceTimer = null;
+      if (markPending) this.pendingCavRefresh = true;
+    }
+    if (this.rpsDebounceTimer !== null) {
+      safeClearTimeout(this.rpsDebounceTimer);
+      this.rpsDebounceTimer = null;
+      if (markPending) this.pendingRpsRefresh = true;
+    }
+  }
+
+  private setBusy(busy: boolean): void {
+    this.bodyEl?.setAttribute('aria-busy', busy ? 'true' : 'false');
   }
 
   isOpen(): boolean {
@@ -768,9 +885,12 @@ export class ShocksCavitiesModal {
   }
 
   open(initialTab?: ShocksModalTab): void {
+    if (this.destroyed) return;
     this.el.setAttribute('aria-hidden', 'false');
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (initialTab) {
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate();
+    if (initialTab && VALID_SC_TABS.has(initialTab)) {
       this.activeTab = initialTab;
     }
     this.openState = true;
@@ -779,31 +899,33 @@ export class ShocksCavitiesModal {
     this.syncTabButtons();
     this.renderSubbar();
     void this.ensureActiveTabData();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   private destroyed = false;
   private fetchAbortController: AbortController | null = null;
+  private inflightTab: ShocksModalTab | null = null;
 
-  private abortPendingRequests(): void {
+  private abortPendingRequests(markPending = false): void {
+    const activeTab = this.fetchAbortController ? this.inflightTab : null;
+    if (markPending && activeTab) {
+      if (activeTab === 'shocks') this.pendingShocksRefresh = true;
+      else if (activeTab === 'rps') this.pendingRpsRefresh = true;
+      else this.pendingCavRefresh = true;
+    }
     this.reqSeq += 1;
     this.fetchAbortController?.abort();
     this.fetchAbortController = null;
+    this.inflightTab = null;
+    this.setBusy(false);
   }
 
   close(options: { silent?: boolean } = {}): void {
     this._unbindRovingTablists();
-    this.abortPendingRequests();
-    if (this.cavDebounceTimer !== null) {
-      window.clearTimeout(this.cavDebounceTimer);
-      this.cavDebounceTimer = null;
-      this.pendingCavRefresh = true;
-    }
-    if (this.rpsDebounceTimer !== null) {
-      window.clearTimeout(this.rpsDebounceTimer);
-      this.rpsDebounceTimer = null;
-      this.pendingRpsRefresh = true;
-    }
+    this.abortPendingRequests(true);
+    this.clearDebounceTimers(true);
+    this.cancelScheduledDraw();
+    this.setBusy(false);
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
@@ -816,32 +938,35 @@ export class ShocksCavitiesModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     this._unbindRovingTablists();
     this.abortPendingRequests();
-    if (this.cavDebounceTimer !== null) {
-      window.clearTimeout(this.cavDebounceTimer);
-      this.cavDebounceTimer = null;
-    }
-    if (this.rpsDebounceTimer !== null) {
-      window.clearTimeout(this.rpsDebounceTimer);
-      this.rpsDebounceTimer = null;
-    }
+    this.clearDebounceTimers(false);
+    this.cancelScheduledDraw();
+    this.setBusy(false);
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    window.removeEventListener('resize', this.onWindowResize);
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', this.onWindowResize);
+    }
     this.unsubStore?.();
     this.unsubStore = null;
+    this.openState = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     this.el.remove();
   }
 
   private isLightTheme(): boolean {
-    return document.documentElement.dataset.theme === 'light';
+    return typeof document !== 'undefined' && document.documentElement?.dataset?.theme === 'light';
   }
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="sc-card" role="dialog" aria-modal="true" aria-label="Shocks, Jellyfish and X-Ray Cavities Lab">
+      <div class="sc-card" role="dialog" aria-modal="true" aria-label="Shocks, Jellyfish and X-Ray Cavities Lab" tabindex="-1">
         <div class="sc-header">
           <div class="sc-title-group">
             <span class="sc-icon-badge">${iconSvg('shockwave', 14)}</span>
@@ -874,10 +999,9 @@ export class ShocksCavitiesModal {
     this.subbarEl = this.el.querySelector('[data-slot="subbar"]')!;
     this.bodyEl = this.el.querySelector('[data-slot="body"]')!;
 
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = bindBackdropClickGuard(this.el, () => {
+      this.close();
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
@@ -886,8 +1010,12 @@ export class ShocksCavitiesModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-sc-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.scTab as ShocksModalTab;
-        if (next === this.activeTab) return;
+        if (this.destroyed) return;
+        const next = btn.dataset.scTab as ShocksModalTab | undefined;
+        if (!next || !VALID_SC_TABS.has(next) || next === this.activeTab) return;
+        this.abortPendingRequests(true);
+        this.clearDebounceTimers(true);
+        this.errorMsg = null;
         this.activeTab = next;
         uisfx.play('select');
         this.syncTabButtons();
@@ -897,10 +1025,12 @@ export class ShocksCavitiesModal {
     });
 
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       this.exportActiveCsv();
     });
 
     this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       void this.exportActiveLatex();
     });
   }
@@ -914,9 +1044,9 @@ export class ShocksCavitiesModal {
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="Shock preset">
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'active' ? 'active' : ''}" data-shocks-preset="active" data-cursor="pointer">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_icm_merger' ? 'active' : ''}" data-shocks-preset="demo_icm_merger" data-cursor="pointer">ICM Merger</button>
-            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_cgm_outflow' ? 'active' : ''}" data-shocks-preset="demo_cgm_outflow" data-cursor="pointer">CGM Outflow</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'active' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'active' ? 'true' : 'false'}" data-shocks-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_icm_merger' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'demo_icm_merger' ? 'true' : 'false'}" data-shocks-preset="demo_icm_merger" data-cursor="pointer">ICM Merger</button>
+            <button type="button" class="sc-seg-btn ${this.shocksPreset === 'demo_cgm_outflow' ? 'active' : ''}" aria-pressed="${this.shocksPreset === 'demo_cgm_outflow' ? 'true' : 'false'}" data-shocks-preset="demo_cgm_outflow" data-cursor="pointer">CGM Outflow</button>
           </div>
           <label class="sc-check-lbl">
             <input type="checkbox" data-shocks-cold ${this.excludeColdIsm ? 'checked' : ''} />
@@ -925,49 +1055,62 @@ export class ShocksCavitiesModal {
         </div>
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="2D Shock map mode">
-            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'mach' ? 'active' : ''}" data-shock-map="mach" data-cursor="pointer">Mach Map</button>
-            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'ediss' ? 'active' : ''}" data-shock-map="ediss" data-cursor="pointer">log10 E_diss</button>
+            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'mach' ? 'active' : ''}" aria-pressed="${this.shockMapMode === 'mach' ? 'true' : 'false'}" data-shock-map="mach" data-cursor="pointer">Mach Map</button>
+            <button type="button" class="sc-seg-btn ${this.shockMapMode === 'ediss' ? 'active' : ''}" aria-pressed="${this.shockMapMode === 'ediss' ? 'true' : 'false'}" data-shock-map="ediss" data-cursor="pointer">log10 E_diss</button>
           </div>
         </div>
       `;
       this.subbarEl.querySelectorAll<HTMLButtonElement>('[data-shocks-preset]').forEach((b) => {
         b.addEventListener('click', () => {
-          this.shocksPreset = b.dataset.shocksPreset as ShocksPresetId;
+          if (this.destroyed) return;
+          const next = b.dataset.shocksPreset as ShocksPresetId | undefined;
+          if (!next || !VALID_SHOCKS_PRESETS.has(next)) return;
+          this.shocksPreset = next;
           uisfx.play('select');
           this.renderSubbar();
           void this.fetchShocks();
         });
       });
       this.subbarEl.querySelector<HTMLInputElement>('[data-shocks-cold]')?.addEventListener('change', (e) => {
+        if (this.destroyed) return;
         this.excludeColdIsm = (e.currentTarget as HTMLInputElement).checked;
         void this.fetchShocks();
       });
       this.subbarEl.querySelectorAll<HTMLButtonElement>('[data-shock-map]').forEach((b) => {
         b.addEventListener('click', () => {
-          this.shockMapMode = b.dataset.shockMap as 'mach' | 'ediss';
+          if (this.destroyed) return;
+          const next = b.dataset.shockMap;
+          if (next !== 'mach' && next !== 'ediss') return;
+          this.shockMapMode = next;
           uisfx.play('select');
           this.renderSubbar();
           this.drawActiveCanvases();
         });
       });
     } else if (this.activeTab === 'rps') {
-      const logN = this.rpsLogNEnv ?? Math.log10(Math.max(1e-6, this.rpsData?.n_env_cm3 ?? 2.4e-3));
-      const vRel = this.rpsVRelKms ?? (this.rpsData?.v_rel_kms ?? 1150);
+      const rawNEnv = this.rpsData?.n_env_cm3;
+      const derivedLogN =
+        typeof rawNEnv === 'number' && Number.isFinite(rawNEnv) && rawNEnv > 0
+          ? Math.log10(Math.max(1e-6, rawNEnv))
+          : Math.log10(2.4e-3);
+      const logN = clampFinite(this.rpsLogNEnv ?? derivedLogN, -5.0, -1.5) ?? Math.log10(2.4e-3);
+      const rawVRel = this.rpsVRelKms ?? this.rpsData?.v_rel_kms ?? 1150;
+      const vRel = clampFinite(rawVRel, 100, 2500) ?? 1150;
       const nVal = Math.pow(10, logN);
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="RPS preset">
-            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'active' ? 'active' : ''}" data-rps-preset="active" data-cursor="pointer">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'demo_jellyfish' ? 'active' : ''}" data-rps-preset="demo_jellyfish" data-cursor="pointer">Demo Jellyfish</button>
+            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'active' ? 'active' : ''}" aria-pressed="${this.rpsPreset === 'active' ? 'true' : 'false'}" data-rps-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="sc-seg-btn ${this.rpsPreset === 'demo_jellyfish' ? 'active' : ''}" aria-pressed="${this.rpsPreset === 'demo_jellyfish' ? 'true' : 'false'}" data-rps-preset="demo_jellyfish" data-cursor="pointer">Demo Jellyfish</button>
           </div>
           <label class="sc-slider-group">
             <span><i>n</i><sub>env</sub></span>
-            <input type="range" min="-5.0" max="-1.5" step="0.05" value="${logN.toFixed(2)}" data-rps-nenv />
+            <input type="range" min="-5.0" max="-1.5" step="0.05" value="${logN.toFixed(2)}" aria-label="Ambient gas density log10 n_env in per cubic cm" data-rps-nenv />
             <span class="sc-mono-val" data-slot="rps-nenv-val">${fmtSci(nVal, 2)} cm<sup>−3</sup></span>
           </label>
           <label class="sc-slider-group">
             <span><i>v</i><sub>rel</sub></span>
-            <input type="range" min="100" max="2500" step="25" value="${Math.round(vRel)}" data-rps-vrel />
+            <input type="range" min="100" max="2500" step="25" value="${Math.round(vRel)}" aria-label="Relative galaxy velocity in km/s" data-rps-vrel />
             <span class="sc-mono-val" data-slot="rps-vrel-val">${Math.round(vRel)} km/s</span>
           </label>
         </div>
@@ -977,7 +1120,10 @@ export class ShocksCavitiesModal {
       `;
       this.subbarEl.querySelectorAll<HTMLButtonElement>('[data-rps-preset]').forEach((b) => {
         b.addEventListener('click', () => {
-          this.rpsPreset = b.dataset.rpsPreset as RpsPresetId;
+          if (this.destroyed) return;
+          const next = b.dataset.rpsPreset as RpsPresetId | undefined;
+          if (!next || !VALID_RPS_PRESETS.has(next)) return;
+          this.rpsPreset = next;
           this.rpsLogNEnv = null;
           this.rpsVRelKms = null;
           uisfx.play('select');
@@ -988,20 +1134,27 @@ export class ShocksCavitiesModal {
       const nSlider = this.subbarEl.querySelector<HTMLInputElement>('[data-rps-nenv]');
       const nValEl = this.subbarEl.querySelector<HTMLElement>('[data-slot="rps-nenv-val"]');
       nSlider?.addEventListener('input', () => {
-        const lv = parseFloat(nSlider.value);
+        if (this.destroyed) return;
+        const lv = clampFinite(nSlider.value, -5.0, -1.5);
+        if (lv === null) return;
         this.rpsLogNEnv = lv;
-        if (nValEl) nValEl.textContent = `${fmtSci(Math.pow(10, lv), 2)} cm⁻³`;
+        nSlider.value = lv.toFixed(2);
+        if (nValEl) nValEl.innerHTML = `${escapeHtml(fmtSci(Math.pow(10, lv), 2))} cm<sup>−3</sup>`;
         this.scheduleRpsFetch();
       });
       const vSlider = this.subbarEl.querySelector<HTMLInputElement>('[data-rps-vrel]');
       const vValEl = this.subbarEl.querySelector<HTMLElement>('[data-slot="rps-vrel-val"]');
       vSlider?.addEventListener('input', () => {
-        const vv = parseFloat(vSlider.value);
+        if (this.destroyed) return;
+        const vv = clampFinite(vSlider.value, 100, 2500);
+        if (vv === null) return;
         this.rpsVRelKms = vv;
+        vSlider.value = String(Math.round(vv));
         if (vValEl) vValEl.textContent = `${Math.round(vv)} km/s`;
         this.scheduleRpsFetch();
       });
       this.subbarEl.querySelector('[data-rps-reset]')?.addEventListener('click', () => {
+        if (this.destroyed) return;
         this.rpsLogNEnv = null;
         this.rpsVRelKms = null;
         uisfx.play('click');
@@ -1010,22 +1163,24 @@ export class ShocksCavitiesModal {
     } else {
       const bf = this.cavitiesData?.beta_fit;
       const betaSummary = bf
-        ? `r_c = ${bf.rc_kpc.toFixed(1)} kpc, beta = ${bf.beta.toFixed(2)}, R^2 = ${bf.r2_log.toFixed(3)}`
+        ? `r_c = ${safeFixed(bf.rc_kpc, 1)} kpc, beta = ${safeFixed(bf.beta, 2)}, R^2 = ${safeFixed(bf.r2_log, 3)}`
         : 'Isothermal beta-model fit';
+      const safeSigma = clampFinite(this.sigmaThresh, 2.0, 5.0) ?? 2.5;
+      this.sigmaThresh = safeSigma;
       this.subbarEl.innerHTML = `
         <div class="sc-controls-row">
           <div class="sc-seg" role="group" aria-label="Cavity preset">
-            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'active' ? 'active' : ''}" data-cav-preset="active" data-cursor="pointer">Active Snapshot</button>
-            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'demo_cluster_cavities' ? 'active' : ''}" data-cav-preset="demo_cluster_cavities" data-cursor="pointer">Cluster Cavities</button>
+            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'active' ? 'active' : ''}" aria-pressed="${this.cavityPreset === 'active' ? 'true' : 'false'}" data-cav-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="sc-seg-btn ${this.cavityPreset === 'demo_cluster_cavities' ? 'active' : ''}" aria-pressed="${this.cavityPreset === 'demo_cluster_cavities' ? 'true' : 'false'}" data-cav-preset="demo_cluster_cavities" data-cursor="pointer">Cluster Cavities</button>
           </div>
           <label class="sc-slider-group">
             <span>Threshold</span>
-            <input type="range" min="2.0" max="5.0" step="0.1" value="${this.sigmaThresh.toFixed(1)}" data-cav-sigma />
-            <span class="sc-mono-val" data-slot="cav-sigma-val">${this.sigmaThresh.toFixed(1)} sigma</span>
+            <input type="range" min="2.0" max="5.0" step="0.1" value="${safeSigma.toFixed(1)}" aria-label="Cavity detection significance threshold in sigma" data-cav-sigma />
+            <span class="sc-mono-val" data-slot="cav-sigma-val">${safeSigma.toFixed(1)} sigma</span>
           </label>
           <div class="sc-seg" role="group" aria-label="Residual mode">
-            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'sigma' ? 'active' : ''}" data-cav-res="sigma" data-cursor="pointer">Beta Sigma Map</button>
-            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'unsharp' ? 'active' : ''}" data-cav-res="unsharp" data-cursor="pointer">Unsharp Mask</button>
+            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'sigma' ? 'active' : ''}" aria-pressed="${this.cavityResMode === 'sigma' ? 'true' : 'false'}" data-cav-res="sigma" data-cursor="pointer">Beta Sigma Map</button>
+            <button type="button" class="sc-seg-btn ${this.cavityResMode === 'unsharp' ? 'active' : ''}" aria-pressed="${this.cavityResMode === 'unsharp' ? 'true' : 'false'}" data-cav-res="unsharp" data-cursor="pointer">Unsharp Mask</button>
           </div>
         </div>
         <div class="sc-controls-row">
@@ -1034,7 +1189,10 @@ export class ShocksCavitiesModal {
       `;
       this.subbarEl.querySelectorAll<HTMLButtonElement>('[data-cav-preset]').forEach((b) => {
         b.addEventListener('click', () => {
-          this.cavityPreset = b.dataset.cavPreset as CavityPresetId;
+          if (this.destroyed) return;
+          const next = b.dataset.cavPreset as CavityPresetId | undefined;
+          if (!next || !VALID_CAVITY_PRESETS.has(next)) return;
+          this.cavityPreset = next;
           uisfx.play('select');
           this.renderSubbar();
           void this.fetchCavities();
@@ -1043,17 +1201,25 @@ export class ShocksCavitiesModal {
       const sigSlider = this.subbarEl.querySelector<HTMLInputElement>('[data-cav-sigma]');
       const sigValEl = this.subbarEl.querySelector<HTMLElement>('[data-slot="cav-sigma-val"]');
       sigSlider?.addEventListener('input', () => {
-        this.sigmaThresh = parseFloat(sigSlider.value);
+        if (this.destroyed) return;
+        const sv = clampFinite(sigSlider.value, 2.0, 5.0);
+        if (sv === null) return;
+        this.sigmaThresh = sv;
+        sigSlider.value = sv.toFixed(1);
         if (sigValEl) sigValEl.textContent = `${this.sigmaThresh.toFixed(1)} sigma`;
-        if (this.cavDebounceTimer !== null) window.clearTimeout(this.cavDebounceTimer);
-        this.cavDebounceTimer = window.setTimeout(() => {
+        if (this.cavDebounceTimer !== null) safeClearTimeout(this.cavDebounceTimer);
+        this.cavDebounceTimer = safeScheduleTimeout(() => {
           this.cavDebounceTimer = null;
+          if (this.destroyed || !this.openState) return;
           void this.fetchCavities();
         }, 70);
       });
       this.subbarEl.querySelectorAll<HTMLButtonElement>('[data-cav-res]').forEach((b) => {
         b.addEventListener('click', () => {
-          this.cavityResMode = b.dataset.cavRes as 'sigma' | 'unsharp';
+          if (this.destroyed) return;
+          const next = b.dataset.cavRes;
+          if (next !== 'sigma' && next !== 'unsharp') return;
+          this.cavityResMode = next;
           uisfx.play('select');
           this.renderSubbar();
           this.drawActiveCanvases();
@@ -1064,19 +1230,23 @@ export class ShocksCavitiesModal {
 
   private scheduleRpsFetch(): void {
     if (this.rpsDebounceTimer !== null) {
-      window.clearTimeout(this.rpsDebounceTimer);
+      safeClearTimeout(this.rpsDebounceTimer);
     }
-    this.rpsDebounceTimer = window.setTimeout(() => {
+    this.rpsDebounceTimer = safeScheduleTimeout(() => {
       this.rpsDebounceTimer = null;
+      if (this.destroyed || !this.openState) return;
       void this.fetchRps();
     }, 75);
   }
 
   private async ensureActiveTabData(): Promise<void> {
+    if (this.destroyed) return;
+    this.errorMsg = null;
     if (this.activeTab === 'shocks') {
-      if (this.shocksData) {
+      if (this.shocksData && !this.pendingShocksRefresh) {
         this.renderBody();
       } else {
+        this.pendingShocksRefresh = false;
         await this.fetchShocks();
       }
     } else if (this.activeTab === 'rps') {
@@ -1098,11 +1268,14 @@ export class ShocksCavitiesModal {
 
   private async fetchShocks(): Promise<void> {
     if (this.destroyed) return;
-    this.fetchAbortController?.abort();
+    this.pendingShocksRefresh = false;
+    this.abortPendingRequests();
     const controller = new AbortController();
     this.fetchAbortController = controller;
-    const seq = ++this.reqSeq;
+    this.inflightTab = 'shocks';
+    const seq = this.reqSeq;
     this.errorMsg = null;
+    this.setBusy(true);
     if (!this.shocksData) this.renderBody();
     try {
       const res = await fetch(`${API_BASE}/api/shocks/analyze`, {
@@ -1117,41 +1290,53 @@ export class ShocksCavitiesModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as ShockAnalysisResult;
+      const data: unknown = await res.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      if (!isValidShockResult(data)) {
+        throw new Error('Invalid shock analysis response');
+      }
       this.shocksData = data;
-      this.sourcePillEl.textContent = data.source_label;
+      if (this.sourcePillEl) this.sourcePillEl.textContent = String(data.source_label ?? '');
       this.renderBody();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      this.pendingShocksRefresh = true;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.renderBody();
     } finally {
       if (this.fetchAbortController === controller) {
         this.fetchAbortController = null;
+        this.inflightTab = null;
+        this.setBusy(false);
       }
     }
   }
 
   private async fetchRps(): Promise<void> {
     if (this.destroyed) return;
+    if (this.rpsDebounceTimer !== null) {
+      safeClearTimeout(this.rpsDebounceTimer);
+      this.rpsDebounceTimer = null;
+    }
     this.pendingRpsRefresh = false;
-    this.fetchAbortController?.abort();
+    this.abortPendingRequests();
     const controller = new AbortController();
     this.fetchAbortController = controller;
-    const seq = ++this.reqSeq;
+    this.inflightTab = 'rps';
+    const seq = this.reqSeq;
     this.errorMsg = null;
+    this.setBusy(true);
     if (!this.rpsData) this.renderBody();
     try {
       const payload: Record<string, unknown> = {
         preset: this.rpsPreset,
         radial_bins: 24,
       };
-      if (this.rpsLogNEnv !== null) {
-        payload.n_env_cm3 = Math.pow(10, this.rpsLogNEnv);
+      if (this.rpsLogNEnv !== null && Number.isFinite(this.rpsLogNEnv)) {
+        payload.n_env_cm3 = Math.pow(10, clampFinite(this.rpsLogNEnv, -5.0, -1.5) ?? -2.6);
       }
-      if (this.rpsVRelKms !== null) {
-        payload.v_rel_kms = this.rpsVRelKms;
+      if (this.rpsVRelKms !== null && Number.isFinite(this.rpsVRelKms)) {
+        payload.v_rel_kms = clampFinite(this.rpsVRelKms, 100, 2500) ?? 1150;
       }
       const res = await fetch(`${API_BASE}/api/rps/analyze`, {
         method: 'POST',
@@ -1161,33 +1346,45 @@ export class ShocksCavitiesModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as RpsAnalysisResult;
+      const data: unknown = await res.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      if (!isValidRpsResult(data)) {
+        throw new Error('Invalid RPS analysis response');
+      }
       this.rpsData = data;
-      this.sourcePillEl.textContent = data.source_label;
+      if (this.sourcePillEl) this.sourcePillEl.textContent = String(data.source_label ?? '');
       if (this.rpsLogNEnv === null || this.rpsVRelKms === null) {
         this.renderSubbar();
       }
       this.renderBody();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      this.pendingRpsRefresh = true;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.renderBody();
     } finally {
       if (this.fetchAbortController === controller) {
         this.fetchAbortController = null;
+        this.inflightTab = null;
+        this.setBusy(false);
       }
     }
   }
 
   private async fetchCavities(): Promise<void> {
     if (this.destroyed) return;
+    if (this.cavDebounceTimer !== null) {
+      safeClearTimeout(this.cavDebounceTimer);
+      this.cavDebounceTimer = null;
+    }
     this.pendingCavRefresh = false;
-    this.fetchAbortController?.abort();
+    this.abortPendingRequests();
     const controller = new AbortController();
     this.fetchAbortController = controller;
-    const seq = ++this.reqSeq;
+    this.inflightTab = 'cavities';
+    const seq = this.reqSeq;
     this.errorMsg = null;
+    this.setBusy(true);
     if (!this.cavitiesData) this.renderBody();
     try {
       const res = await fetch(`${API_BASE}/api/xray/cavities`, {
@@ -1195,29 +1392,35 @@ export class ShocksCavitiesModal {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           preset: this.cavityPreset,
-          sigma_thresh: this.sigmaThresh,
+          sigma_thresh: clampFinite(this.sigmaThresh, 2.0, 5.0) ?? 2.5,
           map_size: 128,
         }),
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as XrayCavityResult;
+      const data: unknown = await res.json();
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      if (!isValidCavityResult(data)) {
+        throw new Error('Invalid X-ray cavity response');
+      }
       this.cavitiesData = data;
-      this.sourcePillEl.textContent = data.source_label;
-      const metaEl = this.subbarEl.querySelector('[data-slot="beta-fit-meta"]');
+      if (this.sourcePillEl) this.sourcePillEl.textContent = String(data.source_label ?? '');
+      const metaEl = this.subbarEl?.querySelector('[data-slot="beta-fit-meta"]');
       if (metaEl) {
-        metaEl.textContent = `r_c = ${data.beta_fit.rc_kpc.toFixed(1)} kpc, beta = ${data.beta_fit.beta.toFixed(2)}, R^2 = ${data.beta_fit.r2_log.toFixed(3)}`;
+        metaEl.textContent = `r_c = ${safeFixed(data.beta_fit.rc_kpc, 1)} kpc, beta = ${safeFixed(data.beta_fit.beta, 2)}, R^2 = ${safeFixed(data.beta_fit.r2_log, 3)}`;
       }
       this.renderBody();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      this.pendingCavRefresh = true;
       this.errorMsg = err instanceof Error ? err.message : String(err);
       this.renderBody();
     } finally {
       if (this.fetchAbortController === controller) {
         this.fetchAbortController = null;
+        this.inflightTab = null;
+        this.setBusy(false);
       }
     }
   }
@@ -1241,35 +1444,35 @@ export class ShocksCavitiesModal {
         });
         return;
       }
-      this.sourcePillEl.textContent = d.source_label;
+      if (this.sourcePillEl) this.sourcePillEl.textContent = String(d.source_label ?? '');
       this.bodyEl.innerHTML = `
         <div class="sc-kpi-row">
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">${formatMathHtml('Total Dissipation E_diss')}</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`${fmtSci(d.e_diss_total_erg_s)} erg/s`)}</span></div>
-            <span class="sc-kpi-sub">${d.num_shock_cells.toLocaleString()} shock cells (${(d.shock_volume_fraction * 100).toFixed(2)}% vol)</span>
+            <span class="sc-kpi-sub">${safeRoundLocale(d.num_shock_cells, '0')} shock cells (${safePct(d.shock_volume_fraction, 2)} vol)</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">${formatMathHtml('Internal Shocks (1.3 ≤ M < 5)')}</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${(d.f_internal * 100).toFixed(1)}%</span></div>
-            <span class="sc-kpi-sub">${formatMathHtml(`${fmtSci(d.e_diss_internal_erg_s)} erg/s`)} (${d.num_internal_cells} cells)</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${safePct(d.f_internal, 1)}</span></div>
+            <span class="sc-kpi-sub">${formatMathHtml(`${fmtSci(d.e_diss_internal_erg_s)} erg/s`)} (${safeRoundLocale(d.num_internal_cells, '0')} cells)</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">${formatMathHtml('Virial Accretion (M ≥ 5)')}</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${(d.f_accretion * 100).toFixed(1)}%</span></div>
-            <span class="sc-kpi-sub">${formatMathHtml(`${fmtSci(d.e_diss_accretion_erg_s)} erg/s`)} (${d.num_accretion_cells} cells)</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${safePct(d.f_accretion, 1)}</span></div>
+            <span class="sc-kpi-sub">${formatMathHtml(`${fmtSci(d.e_diss_accretion_erg_s)} erg/s`)} (${safeRoundLocale(d.num_accretion_cells, '0')} cells)</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">${formatMathHtml('Peak Mach / Mean v_s')}</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`M = ${d.mach_peak.toFixed(2)}`)}</span></div>
-            <span class="sc-kpi-sub">${formatMathHtml(`Mean v_s ${Math.round(d.v_shock_mean_kms)} km/s`)}, CR eff ${(d.mean_cr_efficiency * 100).toFixed(1)}%</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`M = ${safeFixed(d.mach_peak, 2)}`)}</span></div>
+            <span class="sc-kpi-sub">${formatMathHtml(`Mean v_s ${safeRoundLocale(d.v_shock_mean_kms, '—')} km/s`)}, CR eff ${safePct(d.mean_cr_efficiency, 1)}</span>
           </div>
         </div>
         <div class="sc-split-main">
           <div class="sc-panel">
             <div class="sc-panel-head">
               <span class="sc-panel-title">${formatMathHtml('Kang+07 Shock Dissipation Spectrum dE_diss / d log10 M_s')}</span>
-              <span class="sc-panel-meta">${d.elapsed_ms.toFixed(1)} ms</span>
+              <span class="sc-panel-meta">${safeFixed(d.elapsed_ms, 1, '0.0')} ms</span>
             </div>
             <div class="sc-canvas-wrap">
               <canvas role="img" class="sc-canvas" data-canvas="shock-spectrum" data-cursor="crosshair" aria-label="Shocks Cavities shock spectrum plot"></canvas>
@@ -1278,7 +1481,7 @@ export class ShocksCavitiesModal {
           <div class="sc-panel">
             <div class="sc-panel-head">
               <span class="sc-panel-title">2D Projected Shock-Surface ${this.shockMapMode === 'mach' ? 'Mach Number' : 'Dissipation Flux'}</span>
-              <span class="sc-panel-meta">&plusmn;${d.half_extent_kpc.toFixed(0)} kpc</span>
+              <span class="sc-panel-meta">&plusmn;${safeFixed(d.half_extent_kpc, 0)} kpc</span>
             </div>
             <div class="sc-canvas-wrap">
               <canvas role="img" class="sc-canvas" data-canvas="shock-map" data-cursor="crosshair" aria-label="Shocks Cavities shock 2D spatial map plot"></canvas>
@@ -1299,54 +1502,65 @@ export class ShocksCavitiesModal {
         });
         return;
       }
-      this.sourcePillEl.textContent = d.source_label;
+      if (this.sourcePillEl) this.sourcePillEl.textContent = String(d.source_label ?? '');
       const pillClass =
-        d.jellyfish_score >= 55 ? 'is-jellyfish' : d.jellyfish_score >= 25 ? 'is-mild' : 'is-unstripped';
-      const rowsHtml = d.radial_profile
+        Number.isFinite(d.jellyfish_score) && d.jellyfish_score >= 55
+          ? 'is-jellyfish'
+          : Number.isFinite(d.jellyfish_score) && d.jellyfish_score >= 25
+            ? 'is-mild'
+            : 'is-unstripped';
+      const safeProfile = Array.isArray(d.radial_profile) ? d.radial_profile : [];
+      const rowsHtml = safeProfile
         .filter((_, idx) => idx % 2 === 0)
-        .map(
-          (b) => `
+        .map((b) => {
+          const ratioStr =
+            typeof b.p_ram_over_p_rest === 'number' && Number.isFinite(b.p_ram_over_p_rest)
+              ? b.p_ram_over_p_rest >= 100
+                ? '>100'
+                : b.p_ram_over_p_rest.toFixed(2)
+              : '—';
+          return `
           <tr>
-            <td>${b.r_mid_kpc.toFixed(1)}</td>
+            <td>${safeFixed(b.r_mid_kpc, 1)}</td>
             <td>${fmtSci(b.sigma_star_msun_kpc2, 1)}</td>
             <td>${fmtSci(b.sigma_gas_msun_kpc2, 1)}</td>
             <td>${fmtSci(b.p_rest_dyn_cm2, 1)}</td>
-            <td>${b.p_ram_over_p_rest >= 100 ? '>100' : b.p_ram_over_p_rest.toFixed(2)}</td>
+            <td>${ratioStr}</td>
           </tr>
-        `,
-        )
+        `;
+        })
         .join('');
       this.bodyEl.innerHTML = `
         <div class="sc-kpi-row">
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">${formatMathHtml('Stripping Radius R_strip')}</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${d.r_strip_kpc.toFixed(2)} kpc</span></div>
-            <span class="sc-kpi-sub">${formatMathHtml(`Disk gas R_90 = ${d.r90_gas_kpc.toFixed(1)} kpc`)}</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${safeFixed(d.r_strip_kpc, 2)} kpc</span></div>
+            <span class="sc-kpi-sub">${formatMathHtml(`Disk gas R_90 = ${safeFixed(d.r90_gas_kpc, 1)} kpc`)}</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">${formatMathHtml('Stripped Gas Fraction f_strip')}</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${(d.f_strip * 100).toFixed(1)}%</span></div>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${safePct(d.f_strip, 1)}</span></div>
             <span class="sc-kpi-sub">${formatMathHtml(`M_disk,gas ${fmtSci(d.total_disk_gas_mass_msun, 2)} Msun`)}</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">${formatMathHtml('Ambient Ram Pressure P_ram')}</span>
             <div class="sc-kpi-v-row"><span class="sc-kpi-v">${fmtSci(d.p_ram_dyn_cm2, 2)}</span></div>
-            <span class="sc-kpi-sub">${formatMathHtml(`dyn cm^-2 (n=${fmtSci(d.n_env_cm3, 1)}, v=${Math.round(d.v_rel_kms)} km/s)`)}</span>
+            <span class="sc-kpi-sub">${formatMathHtml(`dyn cm^-2 (n=${fmtSci(d.n_env_cm3, 1)}, v=${safeRoundLocale(d.v_rel_kms, '—')} km/s)`)}</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">Jellyfish RPS Score</span>
             <div class="sc-kpi-v-row">
-              <span class="sc-kpi-v">${d.jellyfish_score.toFixed(0)} / 100</span>
-              <span class="sc-pill ${pillClass}">${escapeHtml(d.jellyfish_class)}</span>
+              <span class="sc-kpi-v">${safeFixed(d.jellyfish_score, 0)} / 100</span>
+              <span class="sc-pill ${pillClass}">${escapeHtml(String(d.jellyfish_class ?? ''))}</span>
             </div>
-            <span class="sc-kpi-sub">Tail align cos = ${d.tail_alignment_cos.toFixed(2)} (${d.tail_alignment_deg.toFixed(0)}°)</span>
+            <span class="sc-kpi-sub">Tail align cos = ${safeFixed(d.tail_alignment_cos, 2)} (${safeFixed(d.tail_alignment_deg, 0)}°)</span>
           </div>
         </div>
         <div class="sc-split-main">
           <div class="sc-panel">
             <div class="sc-panel-head">
               <span class="sc-panel-title">Gunn &amp; Gott (1972) Restoring Pressure vs Ram Pressure</span>
-              <span class="sc-panel-meta">${formatMathHtml(`R_strip = ${d.r_strip_kpc.toFixed(2)} kpc`)}</span>
+              <span class="sc-panel-meta">${formatMathHtml(`R_strip = ${safeFixed(d.r_strip_kpc, 2)} kpc`)}</span>
             </div>
             <div class="sc-canvas-wrap">
               <canvas role="img" class="sc-canvas" data-canvas="rps-profile" data-cursor="crosshair" aria-label="Shocks Cavities rps profile plot"></canvas>
@@ -1356,7 +1570,7 @@ export class ShocksCavitiesModal {
             <div class="sc-panel" style="flex: 1.15 1 0;">
               <div class="sc-panel-head">
                 <span class="sc-panel-title">${formatMathHtml('Gas-Tail Dipole vs Downwind (−v_rel) Compass')}</span>
-                <span class="sc-panel-meta">offset ${d.tail_offset_kpc.toFixed(1)} kpc</span>
+                <span class="sc-panel-meta">offset ${safeFixed(d.tail_offset_kpc, 1)} kpc</span>
               </div>
               <div class="sc-canvas-wrap">
                 <canvas role="img" class="sc-canvas" data-canvas="rps-compass" data-cursor="crosshair" aria-label="Shocks Cavities rps compass plot"></canvas>
@@ -1392,35 +1606,36 @@ export class ShocksCavitiesModal {
         });
         return;
       }
-      this.sourcePillEl.textContent = d.source_label;
+      if (this.sourcePillEl) this.sourcePillEl.textContent = String(d.source_label ?? '');
+      const safeCavities = Array.isArray(d.cavities) ? d.cavities : [];
       const cavRows =
-        d.cavities.length > 0
-          ? d.cavities
+        safeCavities.length > 0
+          ? safeCavities
               .map(
                 (c) => `
                 <tr>
-                  <td><span class="sc-cav-id">${escapeHtml(c.id)}</span></td>
-                  <td>(${c.x_c_kpc >= 0 ? '+' : ''}${c.x_c_kpc.toFixed(1)}, ${c.y_c_kpc >= 0 ? '+' : ''}${c.y_c_kpc.toFixed(1)})</td>
-                  <td>${c.r_cav_kpc.toFixed(1)}</td>
-                  <td>(${c.a_kpc.toFixed(1)}, ${c.b_kpc.toFixed(1)})</td>
+                  <td><span class="sc-cav-id">${escapeHtml(String(c.id ?? ''))}</span></td>
+                  <td>(${typeof c.x_c_kpc === 'number' && Number.isFinite(c.x_c_kpc) && c.x_c_kpc >= 0 ? '+' : ''}${safeFixed(c.x_c_kpc, 1)}, ${typeof c.y_c_kpc === 'number' && Number.isFinite(c.y_c_kpc) && c.y_c_kpc >= 0 ? '+' : ''}${safeFixed(c.y_c_kpc, 1)})</td>
+                  <td>${safeFixed(c.r_cav_kpc, 1)}</td>
+                  <td>(${safeFixed(c.a_kpc, 1)}, ${safeFixed(c.b_kpc, 1)})</td>
                   <td>${fmtSci(c.volume_kpc3, 2)}</td>
                   <td>${fmtSci(c.p_th_erg_cm3, 2)}</td>
                   <td>${fmtSci(c.enthalpy_4pv_erg, 2)}</td>
-                  <td>${c.t_age_myr.toFixed(1)}</td>
+                  <td>${safeFixed(c.t_age_myr, 1)}</td>
                   <td>${fmtSci(c.jet_power_erg_s, 2)}</td>
-                  <td>-${c.sigma_peak.toFixed(1)}&sigma;</td>
+                  <td>-${safeFixed(c.sigma_peak, 1)}&sigma;</td>
                 </tr>
               `,
               )
               .join('')
-          : `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:12px;">No cavities detected below -${d.sigma_thresh.toFixed(1)} sigma threshold. Try lowering threshold.</td></tr>`;
+          : `<tr><td colspan="10" style="text-align:center;color:var(--text-muted);padding:12px;">No cavities detected below -${safeFixed(d.sigma_thresh, 1)} sigma threshold. Try lowering threshold.</td></tr>`;
 
       this.bodyEl.innerHTML = `
         <div class="sc-kpi-row">
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">Detected AGN Cavities</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${d.cavities.length} bubbles</span></div>
-            <span class="sc-kpi-sub">${formatMathHtml(`Threshold < −${d.sigma_thresh.toFixed(1)} sigma (${d.map_size}×${d.map_size} map)`)}</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${safeCavities.length} bubbles</span></div>
+            <span class="sc-kpi-sub">${formatMathHtml(`Threshold < −${safeFixed(d.sigma_thresh, 1)} sigma (${safeFixed(d.map_size, 0)}×${safeFixed(d.map_size, 0)} map)`)}</span>
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">${formatMathHtml('Total Enthalpy E_cav = 4PV')}</span>
@@ -1434,8 +1649,8 @@ export class ShocksCavitiesModal {
           </div>
           <div class="sc-kpi-card">
             <span class="sc-kpi-k">Azimuthal Beta-Model Fit</span>
-            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`r_c=${d.beta_fit.rc_kpc.toFixed(1)} kpc`)}</span></div>
-            <span class="sc-kpi-sub">${formatMathHtml(`beta = ${d.beta_fit.beta.toFixed(2)}, R^2 = ${d.beta_fit.r2_log.toFixed(3)}`)}</span>
+            <div class="sc-kpi-v-row"><span class="sc-kpi-v">${formatMathHtml(`r_c=${safeFixed(d.beta_fit?.rc_kpc, 1)} kpc`)}</span></div>
+            <span class="sc-kpi-sub">${formatMathHtml(`beta = ${safeFixed(d.beta_fit?.beta, 2)}, R^2 = ${safeFixed(d.beta_fit?.r2_log, 3)}`)}</span>
           </div>
         </div>
         <div class="sc-cav-layout">
@@ -1443,7 +1658,7 @@ export class ShocksCavitiesModal {
             <div class="sc-panel">
               <div class="sc-panel-head">
                 <span class="sc-panel-title">${formatMathHtml('Soft X-Ray Surface Brightness S_X (0.5-2 keV)')}</span>
-                <span class="sc-panel-meta">&plusmn;${d.half_extent_kpc.toFixed(0)} kpc</span>
+                <span class="sc-panel-meta">&plusmn;${safeFixed(d.half_extent_kpc, 0)} kpc</span>
               </div>
               <div class="sc-canvas-wrap">
                 <canvas role="img" class="sc-canvas" data-canvas="cav-raw" data-cursor="crosshair" aria-label="Shocks Cavities cav raw plot"></canvas>
@@ -1452,7 +1667,7 @@ export class ShocksCavitiesModal {
             <div class="sc-panel">
               <div class="sc-panel-head">
                 <span class="sc-panel-title">${this.cavityResMode === 'sigma' ? formatMathHtml('Beta-Model Residual Significance (S_X − S_beta) / sigma') : 'Unsharp-Masked Residual Map'}</span>
-                <span class="sc-panel-meta">Cavity contours &lt; &minus;${d.sigma_thresh.toFixed(1)}&sigma;</span>
+                <span class="sc-panel-meta">Cavity contours &lt; &minus;${safeFixed(d.sigma_thresh, 1)}&sigma;</span>
               </div>
               <div class="sc-canvas-wrap">
                 <canvas role="img" class="sc-canvas" data-canvas="cav-residual" data-cursor="crosshair" aria-label="Shocks Cavities cav residual plot"></canvas>
@@ -1482,7 +1697,7 @@ export class ShocksCavitiesModal {
       `;
     }
 
-    requestAnimationFrame(() => this.drawActiveCanvases());
+    this.scheduleDraw();
   }
 
   private drawActiveCanvases(): void {
@@ -1506,10 +1721,14 @@ export class ShocksCavitiesModal {
   }
 
   private setupCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+    if (!canvas || typeof canvas.getBoundingClientRect !== 'function') return null;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(120, Math.floor(rect.width));
-    const h = Math.max(100, Math.floor(rect.height));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rawW = Number.isFinite(rect.width) ? rect.width : 0;
+    const rawH = Number.isFinite(rect.height) ? rect.height : 0;
+    const w = Math.max(120, Math.floor(rawW));
+    const h = Math.max(100, Math.floor(rawH));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(2, rawDpr) : 1;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -1541,17 +1760,29 @@ export class ShocksCavitiesModal {
     const pw = Math.max(40, w - padL - padR);
     const ph = Math.max(40, h - padT - padB);
 
-    const bins = data.spectrum;
+    const bins = Array.isArray(data.spectrum) ? data.spectrum : [];
     if (bins.length === 0) return;
 
     const xMin = 0.1;
     const xMax = 1.9;
     const xOf = (lm: number) => padL + ((lm - xMin) / (xMax - xMin)) * pw;
 
-    const positiveDe = bins.filter((b) => b.de_dlogm_erg_s > 0).map((b) => Math.log10(b.de_dlogm_erg_s));
-    const yMax = positiveDe.length > 0 ? Math.ceil(Math.max(...positiveDe) + 0.5) : 45;
-    const yMin = positiveDe.length > 0 ? Math.max(yMax - 5.5, Math.floor(Math.min(...positiveDe) - 0.5)) : 38;
-    const yOf = (ly: number) => padT + (1 - (ly - yMin) / Math.max(0.5, yMax - yMin)) * ph;
+    let minLogDe = Infinity;
+    let maxLogDe = -Infinity;
+    for (const b of bins) {
+      if (b && typeof b.de_dlogm_erg_s === 'number' && Number.isFinite(b.de_dlogm_erg_s) && b.de_dlogm_erg_s > 0) {
+        const ly = Math.log10(b.de_dlogm_erg_s);
+        if (Number.isFinite(ly)) {
+          if (ly < minLogDe) minLogDe = ly;
+          if (ly > maxLogDe) maxLogDe = ly;
+        }
+      }
+    }
+    const hasPositiveDe = Number.isFinite(minLogDe) && Number.isFinite(maxLogDe);
+    const yMax = hasPositiveDe ? Math.ceil(maxLogDe + 0.5) : 45;
+    const yMin = hasPositiveDe ? Math.max(yMax - 5.5, Math.floor(minLogDe - 0.5)) : 38;
+    const ySpan = Math.max(0.5, yMax - yMin);
+    const yOf = (ly: number) => padT + (1 - (ly - yMin) / ySpan) * ph;
 
     // Shaded regimes: Internal (M < 5) vs External Accretion (M >= 5)
     const xSplit = xOf(Math.log10(5.0));
@@ -1563,7 +1794,10 @@ export class ShocksCavitiesModal {
     // Grid lines
     ctx.strokeStyle = gridCol;
     ctx.lineWidth = 1;
-    for (let yt = Math.ceil(yMin); yt <= Math.floor(yMax); yt++) {
+    const yStep = Math.max(1, Math.ceil(ySpan / MAX_AXIS_TICKS));
+    let yTicks = 0;
+    for (let yt = Math.ceil(yMin); yt <= Math.floor(yMax) && yTicks < MAX_AXIS_TICKS; yt += yStep) {
+      yTicks += 1;
       const py = yOf(yt);
       ctx.beginPath();
       ctx.moveTo(padL, py);
@@ -1602,9 +1836,15 @@ export class ShocksCavitiesModal {
     ctx.restore();
 
     // Background Mach cell-count histogram bars (subtle)
-    const maxCnt = Math.max(1, ...bins.map((b) => b.cell_count));
+    let maxCnt = 1;
     for (const b of bins) {
-      if (b.cell_count <= 0) continue;
+      if (b && Number.isFinite(b.cell_count) && b.cell_count > maxCnt) {
+        maxCnt = b.cell_count;
+      }
+    }
+    for (const b of bins) {
+      if (!b || !Number.isFinite(b.cell_count) || b.cell_count <= 0) continue;
+      if (!Number.isFinite(b.log_mach_min) || !Number.isFinite(b.log_mach_max)) continue;
       const bx0 = xOf(b.log_mach_min) + 1;
       const bx1 = xOf(b.log_mach_max) - 1;
       const bh = (b.cell_count / maxCnt) * (ph * 0.42);
@@ -1623,7 +1863,7 @@ export class ShocksCavitiesModal {
     ctx.beginPath();
     let started = false;
     for (const b of bins) {
-      if (b.de_dlogm_erg_s <= 0) continue;
+      if (!b || !Number.isFinite(b.de_dlogm_erg_s) || b.de_dlogm_erg_s <= 0 || !Number.isFinite(b.log_mach_center)) continue;
       const px = xOf(b.log_mach_center);
       const py = yOf(Math.log10(b.de_dlogm_erg_s));
       if (!started) {
@@ -1639,7 +1879,7 @@ export class ShocksCavitiesModal {
 
     // Points colored by regime
     for (const b of bins) {
-      if (b.de_dlogm_erg_s <= 0) continue;
+      if (!b || !Number.isFinite(b.de_dlogm_erg_s) || b.de_dlogm_erg_s <= 0 || !Number.isFinite(b.log_mach_center)) continue;
       const px = xOf(b.log_mach_center);
       const py = yOf(Math.log10(b.de_dlogm_erg_s));
       ctx.beginPath();
@@ -1691,7 +1931,7 @@ export class ShocksCavitiesModal {
 
     const n = data.map_size;
     const vals = this.shockMapMode === 'mach' ? data.mach_map : data.ediss_map;
-    if (!vals || vals.length < n * n) return;
+    if (!isSafeMapDim(n) || !Array.isArray(vals) || vals.length < n * n) return;
 
     const pad = 12;
     const cbarW = 14;
@@ -1723,7 +1963,8 @@ export class ShocksCavitiesModal {
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
-    const octx = off.getContext('2d')!;
+    const octx = off.getContext('2d');
+    if (!octx) return;
     const img = octx.createImageData(n, n);
     const cmap = this.shockMapMode === 'mach' ? CMAP_PLASMA : CMAP_MAGMA;
 
@@ -1777,8 +2018,9 @@ export class ShocksCavitiesModal {
     ctx.fillText(this.shockMapMode === 'mach' ? 'M=1' : vmin.toFixed(1), cx + cbarW + 4, oy + side);
 
     // Scale bar
-    const barKpc = data.half_extent_kpc >= 400 ? 300 : 100;
-    const barPx = (barKpc / (2 * data.half_extent_kpc)) * side;
+    const ext = Number.isFinite(data.half_extent_kpc) && data.half_extent_kpc > 0 ? data.half_extent_kpc : 100;
+    const barKpc = ext >= 400 ? 300 : 100;
+    const barPx = (barKpc / (2 * ext)) * side;
     ctx.fillStyle = 'rgba(0,0,0,0.58)';
     ctx.fillRect(ox + 8, oy + side - 22, barPx + 14, 16);
     ctx.strokeStyle = '#ffffff';
@@ -1815,27 +2057,56 @@ export class ShocksCavitiesModal {
     const pw = Math.max(40, w - padL - padR);
     const ph = Math.max(40, h - padT - padB);
 
-    const bins = data.radial_profile.filter((b) => b.p_rest_dyn_cm2 > 0);
+    const rawProfile = Array.isArray(data.radial_profile) ? data.radial_profile : [];
+    const bins = rawProfile.filter(
+      (b) =>
+        b &&
+        Number.isFinite(b.r_mid_kpc) &&
+        Number.isFinite(b.p_rest_dyn_cm2) &&
+        b.p_rest_dyn_cm2 > 0,
+    );
     if (bins.length === 0) return;
 
-    const rMax = Math.max(10, data.radial_profile[data.radial_profile.length - 1]?.r_out_kpc ?? 25);
+    const lastOut = rawProfile[rawProfile.length - 1]?.r_out_kpc;
+    const rMax = Number.isFinite(lastOut) && lastOut > 10 ? lastOut : 25;
     const xOf = (r: number) => padL + (r / rMax) * pw;
 
-    const logPvals = bins.map((b) => Math.log10(b.p_rest_dyn_cm2));
-    if (data.p_ram_dyn_cm2 > 0) logPvals.push(Math.log10(data.p_ram_dyn_cm2));
-    const yMax = Math.ceil(Math.max(...logPvals) + 0.6);
-    const yMin = Math.floor(Math.min(...logPvals) - 0.6);
-    const yOf = (lp: number) => padT + (1 - (lp - yMin) / Math.max(1, yMax - yMin)) * ph;
+    let minLogP = Infinity;
+    let maxLogP = -Infinity;
+    for (const b of bins) {
+      const lp = Math.log10(b.p_rest_dyn_cm2);
+      if (Number.isFinite(lp)) {
+        if (lp < minLogP) minLogP = lp;
+        if (lp > maxLogP) maxLogP = lp;
+      }
+    }
+    const hasRam = Number.isFinite(data.p_ram_dyn_cm2) && data.p_ram_dyn_cm2 > 0;
+    if (hasRam) {
+      const lpRam = Math.log10(data.p_ram_dyn_cm2);
+      if (Number.isFinite(lpRam)) {
+        if (lpRam < minLogP) minLogP = lpRam;
+        if (lpRam > maxLogP) maxLogP = lpRam;
+      }
+    }
+    if (!Number.isFinite(minLogP) || !Number.isFinite(maxLogP)) return;
+    const yMax = Math.ceil(maxLogP + 0.6);
+    const yMin = Math.floor(minLogP - 0.6);
+    const ySpan = Math.max(1, yMax - yMin);
+    const yOf = (lp: number) => padT + (1 - (lp - yMin) / ySpan) * ph;
 
     // Shaded stripped zone R > R_strip
-    const xStrip = xOf(Math.min(rMax, data.r_strip_kpc));
+    const safeRStrip = Number.isFinite(data.r_strip_kpc) ? Math.max(0, Math.min(rMax, data.r_strip_kpc)) : 0;
+    const xStrip = xOf(safeRStrip);
     ctx.fillStyle = light ? 'rgba(239, 68, 68, 0.09)' : 'rgba(239, 68, 68, 0.13)';
     ctx.fillRect(xStrip, padT, Math.max(0, padL + pw - xStrip), ph);
 
-    // Grid
+    // Grid (bounded tick count)
     ctx.strokeStyle = gridCol;
     ctx.lineWidth = 1;
-    for (let yt = yMin; yt <= yMax; yt++) {
+    const yStep = Math.max(1, Math.ceil(ySpan / MAX_AXIS_TICKS));
+    let yTicks = 0;
+    for (let yt = yMin; yt <= yMax && yTicks < MAX_AXIS_TICKS; yt += yStep) {
+      yTicks += 1;
       const py = yOf(yt);
       ctx.beginPath();
       ctx.moveTo(padL, py);
@@ -1846,8 +2117,10 @@ export class ShocksCavitiesModal {
       drawMathText(ctx, `10^{${yt}}`, padL - 6, py, { align: 'right', baseline: 'middle' });
     }
 
-    const rStep = rMax > 25 ? 5 : 4;
-    for (let rt = 0; rt <= rMax; rt += rStep) {
+    const rStep = Math.max(rMax > 25 ? 5 : 4, Math.ceil(rMax / 10));
+    let rTicks = 0;
+    for (let rt = 0; rt <= rMax && rTicks < MAX_AXIS_TICKS; rt += rStep) {
+      rTicks += 1;
       const px = xOf(rt);
       ctx.beginPath();
       ctx.moveTo(px, padT);
@@ -1882,7 +2155,7 @@ export class ShocksCavitiesModal {
     }
 
     // Horizontal P_ram line
-    if (data.p_ram_dyn_cm2 > 0) {
+    if (hasRam) {
       const yRam = yOf(Math.log10(data.p_ram_dyn_cm2));
       ctx.save();
       ctx.setLineDash([6, 4]);
@@ -1914,7 +2187,7 @@ export class ShocksCavitiesModal {
     ctx.lineTo(xStrip, padT + ph);
     ctx.stroke();
 
-    if (data.p_ram_dyn_cm2 > 0) {
+    if (hasRam) {
       const yRam = yOf(Math.log10(data.p_ram_dyn_cm2));
       ctx.beginPath();
       ctx.arc(xStrip, yRam, 5.5, 0, Math.PI * 2);
@@ -1926,7 +2199,7 @@ export class ShocksCavitiesModal {
     }
 
     // R_strip badge placed cleanly beside the vertical line (zero overlap)
-    const badgeTxt = `R_strip = ${data.r_strip_kpc.toFixed(2)} kpc`;
+    const badgeTxt = `R_strip = ${safeFixed(data.r_strip_kpc, 2)} kpc`;
     ctx.font = `700 10.5px ${UI_SANS}`;
     const bw = measureMathText(ctx, badgeTxt).width + 14;
     const placeRight = xStrip + 7 + bw <= padL + pw - 4;
@@ -2010,8 +2283,9 @@ export class ShocksCavitiesModal {
     ctx.stroke();
 
     const drawArrow = (dx: number, dy: number, color: string, dashed: boolean) => {
+      if (!Number.isFinite(dx) || !Number.isFinite(dy)) return;
       const mag = Math.hypot(dx, dy);
-      if (mag < 1e-4) return;
+      if (!Number.isFinite(mag) || mag < 1e-4) return;
       const ux = dx / mag;
       const uy = -dy / mag; // canvas y points down
       const len = rad * 0.88;
@@ -2037,8 +2311,12 @@ export class ShocksCavitiesModal {
       ctx.restore();
     };
 
-    drawArrow(data.downwind_hat[0], data.downwind_hat[1], light ? '#d97706' : '#fbbf24', true);
-    drawArrow(data.tail_dipole_hat[0], data.tail_dipole_hat[1], light ? '#0284c7' : '#38bdf8', false);
+    if (Array.isArray(data.downwind_hat) && data.downwind_hat.length >= 2) {
+      drawArrow(data.downwind_hat[0], data.downwind_hat[1], light ? '#d97706' : '#fbbf24', true);
+    }
+    if (Array.isArray(data.tail_dipole_hat) && data.tail_dipole_hat.length >= 2) {
+      drawArrow(data.tail_dipole_hat[0], data.tail_dipole_hat[1], light ? '#0284c7' : '#38bdf8', false);
+    }
 
     // Legend on right side of compass
     const lx = cx + rad + 14;
@@ -2050,7 +2328,7 @@ export class ShocksCavitiesModal {
 
     ctx.font = `600 11px ${UI_SANS}`;
     ctx.fillStyle = textCol;
-    drawMathText(ctx, `cos(theta) = ${data.tail_alignment_cos.toFixed(2)}`, lx, cy + 6, {
+    drawMathText(ctx, `cos(theta) = ${safeFixed(data.tail_alignment_cos, 2)}`, lx, cy + 6, {
       align: 'left',
       baseline: 'top',
     });
@@ -2058,7 +2336,7 @@ export class ShocksCavitiesModal {
     ctx.font = `10px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    ctx.fillText(`angle = ${data.tail_alignment_deg.toFixed(1)}°`, lx, cy + 24);
+    ctx.fillText(`angle = ${safeFixed(data.tail_alignment_deg, 1)}°`, lx, cy + 24);
   }
 
   private drawCavityRawMap(canvas: HTMLCanvasElement, data: XrayCavityResult): void {
@@ -2073,7 +2351,7 @@ export class ShocksCavitiesModal {
 
     const n = data.map_size;
     const sb = data.sb_map;
-    if (!sb || sb.length < n * n) return;
+    if (!isSafeMapDim(n) || !Array.isArray(sb) || sb.length < n * n) return;
 
     const pad = 10;
     const cbarW = 12;
@@ -2094,12 +2372,14 @@ export class ShocksCavitiesModal {
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
-    const octx = off.getContext('2d')!;
+    const octx = off.getContext('2d');
+    if (!octx) return;
     const img = octx.createImageData(n, n);
     for (let y = 0; y < n; y++) {
       const sy = n - 1 - y;
       for (let x = 0; x < n; x++) {
-        const v = Math.max(vmin, sb[sy * n + x]);
+        const raw = sb[sy * n + x];
+        const v = Number.isFinite(raw) ? Math.max(vmin, raw) : vmin;
         const t = (Math.log10(v) - lmin) / Math.max(1e-6, lmax - lmin);
         const [r, g, b] = sampleRgb(CMAP_MAGMA, t);
         const idx = (y * n + x) * 4;
@@ -2149,7 +2429,7 @@ export class ShocksCavitiesModal {
 
     const n = data.map_size;
     const vals = this.cavityResMode === 'sigma' ? data.residual_sigma_map : data.unsharp_map;
-    if (!vals || vals.length < n * n) return;
+    if (!isSafeMapDim(n) || !Array.isArray(vals) || vals.length < n * n) return;
 
     const pad = 10;
     const cbarW = 12;
@@ -2162,12 +2442,14 @@ export class ShocksCavitiesModal {
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
-    const octx = off.getContext('2d')!;
+    const octx = off.getContext('2d');
+    if (!octx) return;
     const img = octx.createImageData(n, n);
     for (let y = 0; y < n; y++) {
       const sy = n - 1 - y;
       for (let x = 0; x < n; x++) {
-        const v = vals[sy * n + x];
+        const raw = vals[sy * n + x];
+        const v = Number.isFinite(raw) ? raw : 0;
         const t = 0.5 + 0.5 * Math.max(-1, Math.min(1, v / vabs));
         const [r, g, b] = sampleRgb(CMAP_DIVERGING, t);
         const idx = (y * n + x) * 4;
@@ -2216,7 +2498,7 @@ export class ShocksCavitiesModal {
     strokeColor: string,
     dashed: boolean,
   ): void {
-    const ext = data.half_extent_kpc;
+    const ext = Number.isFinite(data.half_extent_kpc) && data.half_extent_kpc > 0 ? data.half_extent_kpc : 100;
     const toX = (xkpc: number) => ox + ((xkpc + ext) / (2 * ext)) * side;
     const toY = (ykpc: number) => oy + ((ext - ykpc) / (2 * ext)) * side;
     const scale = side / (2 * ext);
@@ -2234,11 +2516,22 @@ export class ShocksCavitiesModal {
     ctx.lineTo(cx0, cy0 + 5);
     ctx.stroke();
 
-    for (const c of data.cavities) {
+    const cavities = Array.isArray(data.cavities) ? data.cavities : [];
+    for (const c of cavities) {
+      if (
+        !c ||
+        !Number.isFinite(c.x_c_kpc) ||
+        !Number.isFinite(c.y_c_kpc) ||
+        !Number.isFinite(c.a_kpc) ||
+        !Number.isFinite(c.b_kpc) ||
+        !Number.isFinite(c.angle_deg)
+      ) {
+        continue;
+      }
       const px = toX(c.x_c_kpc);
       const py = toY(c.y_c_kpc);
-      const rx = Math.max(4, c.a_kpc * scale);
-      const ry = Math.max(4, c.b_kpc * scale);
+      const rx = Math.max(4, Math.abs(c.a_kpc) * scale);
+      const ry = Math.max(4, Math.abs(c.b_kpc) * scale);
 
       ctx.save();
       ctx.translate(px, py);
@@ -2254,7 +2547,7 @@ export class ShocksCavitiesModal {
       ctx.restore();
 
       // Label pill (e.g. C1 -8.4s)
-      const label = dashed ? c.id : `${c.id} -${c.sigma_peak.toFixed(1)}s`;
+      const label = dashed ? String(c.id ?? '') : `${String(c.id ?? '')} -${safeFixed(c.sigma_peak, 1)}s`;
       ctx.font = `700 10px ${UI_MONO}`;
       const lw = ctx.measureText(label).width + 8;
       const lx = px - lw * 0.5;
@@ -2302,7 +2595,7 @@ export class ShocksCavitiesModal {
       csv = this.cavitiesData.csv;
       filename = 'halosight_xray_cavities.csv';
     }
-    if (!csv) return;
+    if (typeof csv !== 'string' || csv.length === 0) return;
     downloadTextFile(csv, filename, 'text/csv;charset=utf-8');
     uisfx.play('select');
     this.opts.onNotify?.('Exported CSV', filename);
@@ -2321,12 +2614,21 @@ export class ShocksCavitiesModal {
       latex = this.cavitiesData.latex;
       label = 'X-Ray Cavities ApJ LaTeX table';
     }
-    if (!latex) return;
+    if (typeof latex !== 'string' || latex.length === 0) return;
     try {
+      if (
+        typeof navigator === 'undefined' ||
+        !navigator.clipboard ||
+        typeof navigator.clipboard.writeText !== 'function'
+      ) {
+        throw new Error('Clipboard unavailable');
+      }
       await navigator.clipboard.writeText(latex);
+      if (this.destroyed) return;
       uisfx.play('select');
       this.opts.onNotify?.('Copied LaTeX table', label);
     } catch {
+      if (this.destroyed) return;
       downloadTextFile(latex, 'halosight_apj_table.tex', 'application/x-tex;charset=utf-8');
       uisfx.play('select');
       this.opts.onNotify?.('Downloaded LaTeX table', label);

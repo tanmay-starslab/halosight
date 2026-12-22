@@ -15,12 +15,13 @@ import { copyTextToClipboard } from '../lib/kinematics';
 import { store } from '../state/store';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
-import { safeFixed, safeScaledFixed } from '../utils/safeFormat';
+import { safeExp, safeFixed, safeRoundLocale, safeScaledFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
+import { downloadTextFile as triggerDownload, sanitizeExportFilename } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type LyaMcrtTabId = 'profile' | 'lyc' | 'halo' | 'diagnostics';
@@ -30,6 +31,24 @@ export type LyaPresetId =
   | 'static_neufeld'
   | 'lyc_leaker'
   | 'active_snapshot';
+
+const LYA_TAB_IDS = new Set<LyaMcrtTabId>(['profile', 'lyc', 'halo', 'diagnostics']);
+const LYA_PRESET_IDS = new Set<LyaPresetId>([
+  'outflow_starburst',
+  'infall_cold_stream',
+  'static_neufeld',
+  'lyc_leaker',
+  'active_snapshot',
+]);
+
+function finiteOr(raw: unknown, fallback = 0): number {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+}
+
+function clampFinite(raw: unknown, min: number, max: number, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.max(min, Math.min(max, raw));
+}
 
 export interface LyaMcrtModalOptions {
   onNotify?: (message: string, sub?: string) => void;
@@ -200,7 +219,9 @@ function getCanvasPalette(): {
   cyan: string;
   leakerZone: string;
 } {
-  const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+  const isLight =
+    typeof document !== 'undefined' &&
+    document.documentElement.getAttribute('data-theme') === 'light';
   if (isLight) {
     return {
       bg: '#f8fafc',
@@ -597,6 +618,9 @@ export class LyaMcrtModal {
   }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
+  private _unbindBackdropGuard: (() => void) | null = null;
+  private destroyed = false;
+  private themeRafId: number | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private activeTab: LyaMcrtTabId = 'profile';
@@ -610,6 +634,7 @@ export class LyaMcrtModal {
   private debounceTimer: number | null = null;
   private runAbort: AbortController | null = null;
   private benchmarksAbort: AbortController | null = null;
+  private exportAbort: AbortController | null = null;
 
   private presetSelect!: HTMLSelectElement;
   private kpiGridEl!: HTMLElement;
@@ -626,8 +651,17 @@ export class LyaMcrtModal {
     this.renderShell();
 
     this._unsubStore = store.subscribe((_st, changed) => {
-      if (this.openState && changed.has('theme')) {
-        requestAnimationFrame(() => this.renderActiveTab());
+      if (this.destroyed || !this.openState || !changed?.has('theme')) return;
+      if (this.themeRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.themeRafId);
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        this.themeRafId = requestAnimationFrame(() => {
+          this.themeRafId = null;
+          if (!this.destroyed && this.openState) this.renderActiveTab();
+        });
+      } else {
+        this.renderActiveTab();
       }
     });
   }
@@ -637,15 +671,16 @@ export class LyaMcrtModal {
   }
 
   open(tab?: LyaMcrtTabId): void {
+    if (this.destroyed) return;
     this.el.setAttribute('aria-hidden', 'false');
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
+    if (tab && LYA_TAB_IDS.has(tab)) this.activeTab = tab;
     this.openState = true;
     this.el.classList.add('open');
     this.syncTabs();
     uisfx.play('popover-open');
     void this.ensureBenchmarksAndRun();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -654,11 +689,17 @@ export class LyaMcrtModal {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.themeRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.themeRafId);
+      this.themeRafId = null;
+    }
     this.runSeq += 1;
     this.runAbort?.abort();
     this.runAbort = null;
     this.benchmarksAbort?.abort();
     this.benchmarksAbort = null;
+    this.exportAbort?.abort();
+    this.exportAbort = null;
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -670,11 +711,11 @@ export class LyaMcrtModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="lya-card" role="dialog" aria-modal="true" aria-label="Lyman-alpha Resonant MCRT and CGM Halo">
+      <div class="lya-card" role="dialog" aria-modal="true" aria-labelledby="cgs-lya-mcrt-title" tabindex="-1">
         <div class="lya-header">
           <div class="lya-title-wrap">
             <div class="lya-title-row">
-              <h2 class="lya-title">${formatMathHtml('Lyα Resonant-Line MCRT & Fluorescent CGM Halo')}</h2>
+              <h2 id="cgs-lya-mcrt-title" class="lya-title">${formatMathHtml('Lyα Resonant-Line MCRT & Fluorescent CGM Halo')}</h2>
               <span class="lya-badge">RASCAS / COLT / TLAC</span>
               <span class="lya-badge" data-slot="runtime-badge">Ready</span>
             </div>
@@ -682,10 +723,10 @@ export class LyaMcrtModal {
           </div>
           <div class="lya-header-right">
             <div class="lya-tabs" role="tablist" aria-label="Ly-alpha MCRT views">
-              <button type="button" class="lya-tab-btn active" role="tab" tabindex="0" data-tab="profile" aria-selected="true">${formatMathHtml('1. Emergent Lyα Profile')}</button>
-              <button type="button" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="lyc" aria-selected="false">2. LyC Leakage Plane</button>
-              <button type="button" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="halo" aria-selected="false">${formatMathHtml('3. Extended Lyα SB Halo')}</button>
-              <button type="button" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="diagnostics" aria-selected="false">4. Scattering Diagnostics</button>
+              <button type="button" id="lya-tab-profile" class="lya-tab-btn active" role="tab" tabindex="0" data-tab="profile" aria-selected="true" aria-controls="lya-panel-stage">${formatMathHtml('1. Emergent Lyα Profile')}</button>
+              <button type="button" id="lya-tab-lyc" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="lyc" aria-selected="false" aria-controls="lya-panel-stage">2. LyC Leakage Plane</button>
+              <button type="button" id="lya-tab-halo" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="halo" aria-selected="false" aria-controls="lya-panel-stage">${formatMathHtml('3. Extended Lyα SB Halo')}</button>
+              <button type="button" id="lya-tab-diagnostics" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="diagnostics" aria-selected="false" aria-controls="lya-panel-stage">4. Scattering Diagnostics</button>
             </div>
             <button type="button" class="icon-btn" data-action="close" aria-label="Close Ly-alpha MCRT" data-tip-title="Close" data-tip="Close Ly-alpha MCRT (Esc).">
               ${iconSvg('close', 14)}
@@ -769,7 +810,7 @@ export class LyaMcrtModal {
 
           <section class="lya-main" aria-label="Ly-alpha MCRT Results and Visualizations">
             <div class="lya-kpi-grid" data-slot="kpi-grid"></div>
-            <div data-slot="tab-stage" style="display:flex;flex-direction:column;gap:12px;flex:1 1 auto;"></div>
+            <div id="lya-panel-stage" role="tabpanel" aria-labelledby="lya-tab-profile" data-slot="tab-stage" style="display:flex;flex-direction:column;gap:12px;flex:1 1 auto;"></div>
           </section>
         </div>
 
@@ -790,15 +831,14 @@ export class LyaMcrtModal {
     this.statusEl = this.el.querySelector('[data-slot="status"]')!;
     this.runtimeBadgeEl = this.el.querySelector('[data-slot="runtime-badge"]')!;
 
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this._unbindBackdropGuard = bindBackdropClickGuard(this.el, () => this.close());
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const nextTab = btn.dataset.tab as LyaMcrtTabId;
-        if (nextTab === this.activeTab) return;
+        if (!LYA_TAB_IDS.has(nextTab) || nextTab === this.activeTab) return;
         this.activeTab = nextTab;
         uisfx.play('select');
         this.syncTabs();
@@ -807,7 +847,12 @@ export class LyaMcrtModal {
     });
 
     this.presetSelect.addEventListener('change', () => {
+      if (this.destroyed) return;
       const preset = this.presetSelect.value as LyaPresetId;
+      if (!LYA_PRESET_IDS.has(preset)) {
+        this.presetSelect.value = this.params.preset;
+        return;
+      }
       this.params.preset = preset;
       if (preset !== 'active_snapshot') {
         Object.assign(this.params, PRESET_CONFIGS[preset]);
@@ -819,14 +864,33 @@ export class LyaMcrtModal {
 
     this.el.querySelectorAll<HTMLInputElement>('[data-param]').forEach((inp) => {
       inp.addEventListener('input', () => {
+        if (this.destroyed) return;
         const key = inp.dataset.param!;
-        const v = Number(inp.value);
-        if (key === 'log_nhi') this.params.log_nhi = v;
-        else if (key === 'v_exp_kms') this.params.v_exp_kms = v;
-        else if (key === 'log_temp') this.params.temp_k = Math.round(Math.pow(10, v));
-        else if (key === 'tau_dust') this.params.tau_dust = v;
-        else if (key === 'clump_covering_factor') this.params.clump_covering_factor = v;
-        else if (key === 'n_photons') this.params.n_photons = Math.round(v);
+        const rawStr = inp.value.trim();
+        const v = Number(rawStr);
+        if (!rawStr || !Number.isFinite(v)) return;
+        if (key === 'log_nhi') {
+          this.params.log_nhi = clampFinite(v, 17.0, 21.5, this.params.log_nhi);
+          if (v !== this.params.log_nhi) inp.value = String(this.params.log_nhi);
+        } else if (key === 'v_exp_kms') {
+          this.params.v_exp_kms = clampFinite(v, -300, 400, this.params.v_exp_kms);
+          if (v !== this.params.v_exp_kms) inp.value = String(this.params.v_exp_kms);
+        } else if (key === 'log_temp') {
+          const lt = clampFinite(v, 3.0, 5.0, Math.log10(Math.max(1000, this.params.temp_k)));
+          this.params.temp_k = Math.round(Math.pow(10, lt));
+          if (v !== lt) inp.value = String(lt);
+        } else if (key === 'tau_dust') {
+          this.params.tau_dust = clampFinite(v, 0.0, 2.0, this.params.tau_dust);
+          if (v !== this.params.tau_dust) inp.value = String(this.params.tau_dust);
+        } else if (key === 'clump_covering_factor') {
+          this.params.clump_covering_factor = clampFinite(v, 0.25, 1.0, this.params.clump_covering_factor);
+          if (v !== this.params.clump_covering_factor) inp.value = String(this.params.clump_covering_factor);
+        } else if (key === 'n_photons') {
+          this.params.n_photons = Math.round(clampFinite(v, 1000, 12000, this.params.n_photons));
+          if (v !== this.params.n_photons) inp.value = String(this.params.n_photons);
+        } else {
+          return;
+        }
         if (this.params.preset === 'active_snapshot' && key !== 'n_photons') {
           this.params.preset = 'outflow_starburst';
           this.presetSelect.value = 'outflow_starburst';
@@ -856,6 +920,7 @@ export class LyaMcrtModal {
 
   private syncTabs(): void {
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    this.tabStageEl.setAttribute('aria-labelledby', `lya-tab-${this.activeTab}`);
   }
 
   private syncControlInputs(): void {
@@ -889,11 +954,13 @@ export class LyaMcrtModal {
     if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
     this.debounceTimer = window.setTimeout(() => {
       this.debounceTimer = null;
+      if (this.destroyed || !this.openState) return;
       void this.runSimulation();
     }, 110);
   }
 
   private async ensureBenchmarksAndRun(): Promise<void> {
+    if (this.destroyed) return;
     let benchPromise: Promise<void> = Promise.resolve();
     if (!this.benchmarks) {
       this.benchmarksAbort?.abort();
@@ -901,34 +968,47 @@ export class LyaMcrtModal {
       this.benchmarksAbort = ctrl;
       benchPromise = fetch(`${API_BASE}/api/lya-mcrt/benchmarks`, { signal: ctrl.signal })
         .then(async (res) => {
-          if (ctrl.signal.aborted || !this.openState) return;
+          if (this.destroyed || ctrl.signal.aborted || !this.openState) return;
           if (res.ok) {
             const bundle = (await res.json()) as LyaBenchmarksBundle;
-            if (ctrl.signal.aborted || !this.openState) return;
-            this.benchmarks = bundle;
+            if (this.destroyed || ctrl.signal.aborted || !this.openState) return;
+            if (bundle && typeof bundle === 'object') {
+              this.benchmarks = bundle;
+            }
           }
         })
         .catch(() => {
           // tolerate offline start / close abort
+        })
+        .finally(() => {
+          if (this.benchmarksAbort === ctrl) this.benchmarksAbort = null;
         });
     }
     await Promise.all([benchPromise, this.runSimulation()]);
-    if (this.openState && this.result) {
+    if (!this.destroyed && this.openState && this.result) {
       this.renderActiveTab();
     }
   }
 
   private async runSimulation(): Promise<void> {
+    if (this.destroyed) return;
     this.runAbort?.abort();
     const ctrl = new AbortController();
     this.runAbort = ctrl;
     const seq = ++this.runSeq;
+    this.statusEl.removeAttribute?.('data-state');
     this.statusEl.textContent = 'Running rayon-parallelized Ly-alpha MCRT...';
 
     try {
       let resp: Response;
       if (this.params.preset === 'active_snapshot') {
-        const active = store.get().activeObject;
+        const active = store.get()?.activeObject;
+        if (!active || !active.id) {
+          if (seq === this.runSeq && !this.destroyed && this.openState) {
+            this.statusEl.textContent = 'No active snapshot selected for CGM radial profile';
+          }
+          return;
+        }
         resp = await fetch(`${API_BASE}/api/lya-mcrt/run-snapshot`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -938,7 +1018,7 @@ export class LyaMcrtModal {
             scale: active.scale,
             suite: active.suite,
             n_shells: 14,
-            n_photons: this.params.n_photons,
+            n_photons: Math.round(clampFinite(this.params.n_photons, 1000, 12000, 4000)),
             seed: 48001,
           }),
         });
@@ -949,46 +1029,54 @@ export class LyaMcrtModal {
           signal: ctrl.signal,
           body: JSON.stringify({
             preset: this.params.preset,
-            log_nhi: this.params.log_nhi,
-            temp_k: this.params.temp_k,
-            v_exp_kms: this.params.v_exp_kms,
-            tau_dust: this.params.tau_dust,
-            clump_covering_factor: this.params.clump_covering_factor,
-            sigma_i_kms: this.params.sigma_i_kms,
-            n_photons: this.params.n_photons,
+            log_nhi: clampFinite(this.params.log_nhi, 17.0, 21.5, 19.5),
+            temp_k: clampFinite(this.params.temp_k, 1000, 100000, 10000),
+            v_exp_kms: clampFinite(this.params.v_exp_kms, -300, 400, 150),
+            tau_dust: clampFinite(this.params.tau_dust, 0.0, 2.0, 0.25),
+            clump_covering_factor: clampFinite(this.params.clump_covering_factor, 0.25, 1.0, 1.0),
+            sigma_i_kms: finiteOr(this.params.sigma_i_kms, 45),
+            n_photons: Math.round(clampFinite(this.params.n_photons, 1000, 12000, 4000)),
             seed: 48001,
           }),
         });
       }
 
-      if (seq !== this.runSeq || !this.openState || ctrl.signal.aborted) return;
+      if (seq !== this.runSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as LyaMcrtResult;
-      if (seq !== this.runSeq || !this.openState || ctrl.signal.aborted) return;
+      if (seq !== this.runSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
+      if (!data || typeof data !== 'object') {
+        throw new Error('Invalid MCRT response');
+      }
       this.result = data;
-      this.runtimeBadgeEl.textContent = `${data.n_photons.toLocaleString()} ph, ${data.elapsed_ms.toFixed(1)} ms`;
-      this.statusEl.textContent = `${data.source_label}, tau_0 = ${data.tau0_line_center.toExponential(2)}, x_crit = ${data.x_crit.toFixed(2)}`;
+      this.runtimeBadgeEl.textContent = `${safeRoundLocale(data.n_photons)} ph, ${safeFixed(data.elapsed_ms, 1)} ms`;
+      this.statusEl.textContent = `${typeof data.source_label === 'string' ? data.source_label : 'Model'}, tau_0 = ${safeExp(data.tau0_line_center, 2)}, x_crit = ${safeFixed(data.x_crit, 2)}`;
       this.renderKpis();
       this.renderActiveTab();
     } catch (err) {
       if (ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
-      if (seq !== this.runSeq || !this.openState) return;
+      if (seq !== this.runSeq || this.destroyed || !this.openState) return;
       const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.setAttribute?.('data-state', 'error');
       this.statusEl.textContent = `MCRT error: ${msg}`;
+    } finally {
+      if (this.runAbort === ctrl) this.runAbort = null;
     }
   }
 
   private renderKpis(): void {
     const r = this.result;
     if (!r) return;
-    const brClass =
-      r.blue_to_red_ratio < 0.75
+    const brClass = !Number.isFinite(r.blue_to_red_ratio)
+      ? '—'
+      : r.blue_to_red_ratio < 0.75
         ? 'Outflow (Red Peak)'
         : r.blue_to_red_ratio > 1.25
           ? 'Inflow (Blue Peak)'
           : 'Symmetric Static';
+    const lycSub = typeof r.lyc_regime === 'string' ? r.lyc_regime.split('(')[0].trim() : '—';
     this.kpiGridEl.innerHTML = `
       <div class="lya-kpi-card" data-tip-title="Peak Separation" data-tip="Velocity separation between blue and red Ly-alpha peaks; Delta v_peak < 300 km/s signals LyC escape.">
         <span class="lya-kpi-label">&Delta;<i>v</i><sub>peak</sub> [km s<sup>&minus;1</sup>]</span>
@@ -1003,37 +1091,38 @@ export class LyaMcrtModal {
       <div class="lya-kpi-card" data-tip-title="Ly-alpha Escape Fraction" data-tip="Fraction of emitted Ly-alpha photon packets escaping without dust absorption.">
         <span class="lya-kpi-label"><i>f</i><sub>esc</sub>(Ly&alpha;)</span>
         <span class="lya-kpi-val">${safeScaledFixed(r.f_esc_lya, 100, 1)}%</span>
-        <span class="lya-kpi-sub">${Number.isFinite(r.n_escaped) ? r.n_escaped.toLocaleString() : '—'} / ${Number.isFinite(r.n_photons) ? r.n_photons.toLocaleString() : '—'} escaped</span>
+        <span class="lya-kpi-sub">${safeRoundLocale(r.n_escaped)} / ${safeRoundLocale(r.n_photons)} escaped</span>
       </div>
       <div class="lya-kpi-card" data-tip-title="LyC Escape Proxy" data-tip="Empirical Izotov+18 / Verhamme+15 Lyman-continuum escape fraction from peak separation and porous channels.">
         <span class="lya-kpi-label"><i>f</i><sub>esc</sub>(LyC) Proxy</span>
         <span class="lya-kpi-val">${safeScaledFixed(r.f_esc_lyc_proxy, 100, 1)}%</span>
-        <span class="lya-kpi-sub">${escapeHtml(r.lyc_regime.split('(')[0].trim())}</span>
+        <span class="lya-kpi-sub">${escapeHtml(lycSub)}</span>
       </div>
       <div class="lya-kpi-card" data-tip-title="Extended Halo Scale Length" data-tip="Exponential surface brightness scale length r_h compared to VLT/MUSE Leclercq+17 median (5.4 kpc).">
         <span class="lya-kpi-label">Halo Scale <i>r</i><sub>h</sub></span>
         <span class="lya-kpi-val">${safeFixed(r.halo_scale_length_kpc, 1)} kpc</span>
-        <span class="lya-kpi-sub">mean <i>N</i><sub>scat</sub> = ${Number.isFinite(r.mean_n_scat) ? Math.round(r.mean_n_scat).toLocaleString() : '—'}</span>
+        <span class="lya-kpi-sub">mean <i>N</i><sub>scat</sub> = ${safeRoundLocale(r.mean_n_scat)}</span>
       </div>
     `;
   }
 
   private renderActiveTab(): void {
     const r = this.result;
-    if (!r) return;
+    if (!r || this.destroyed) return;
 
     if (this.activeTab === 'profile') {
+      const redSign = Number.isFinite(r.v_red_kms) && r.v_red_kms >= 0 ? '+' : '';
       this.tabStageEl.innerHTML = `
         <div class="lya-canvas-card">
           <div class="lya-canvas-head">
             <span>${formatMathHtml('Emergent Double-Peaked Lyα Line Profile F(v)')}</span>
-            <span class="lya-canvas-meta">v_blue = ${r.v_blue_kms.toFixed(0)} km/s, v_red = ${r.v_red_kms >= 0 ? '+' : ''}${r.v_red_kms.toFixed(0)} km/s, FWHM = ${r.fwhm_kms.toFixed(0)} km/s</span>
+            <span class="lya-canvas-meta">v_blue = ${safeFixed(r.v_blue_kms, 0)} km/s, v_red = ${redSign}${safeFixed(r.v_red_kms, 0)} km/s, FWHM = ${safeFixed(r.fwhm_kms, 0)} km/s</span>
           </div>
           <canvas role="img" class="lya-canvas" data-canvas="profile" aria-label="Lya Mcrt profile plot"></canvas>
         </div>
       `;
-      const canvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="profile"]')!;
-      this.drawProfileCanvas(canvas, r);
+      const canvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="profile"]');
+      if (canvas) this.drawProfileCanvas(canvas, r);
       return;
     }
 
@@ -1042,13 +1131,13 @@ export class LyaMcrtModal {
         <div class="lya-canvas-card">
           <div class="lya-canvas-head">
             <span>${formatMathHtml('LyC Leakage Diagnostic Plane: f_esc(LyC) vs. Δv_peak (Verhamme+15 / Izotov+18 / LzLCS)')}</span>
-            <span class="lya-canvas-meta">${escapeHtml(r.lyc_regime)}</span>
+            <span class="lya-canvas-meta">${escapeHtml(typeof r.lyc_regime === 'string' ? r.lyc_regime : '—')}</span>
           </div>
           <canvas role="img" class="lya-canvas" data-canvas="lyc" aria-label="Lya Mcrt lyc plot"></canvas>
         </div>
       `;
-      const canvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="lyc"]')!;
-      this.drawLycPlaneCanvas(canvas, r);
+      const canvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="lyc"]');
+      if (canvas) this.drawLycPlaneCanvas(canvas, r);
       return;
     }
 
@@ -1057,24 +1146,25 @@ export class LyaMcrtModal {
         <div class="lya-canvas-card">
           <div class="lya-canvas-head">
             <span>${formatMathHtml('Extended Fluorescent Lyα Surface Brightness Halo SB_Lyα(r) vs. VLT/MUSE & Keck/KCWI')}</span>
-            <span class="lya-canvas-meta">Fitted r_h = ${r.halo_scale_length_kpc.toFixed(2)} kpc, MUSE Leclercq+17 median = 5.4 kpc, KCWI = 11.2 kpc</span>
+            <span class="lya-canvas-meta">Fitted r_h = ${safeFixed(r.halo_scale_length_kpc, 2)} kpc, MUSE Leclercq+17 median = 5.4 kpc, KCWI = 11.2 kpc</span>
           </div>
           <canvas role="img" class="lya-canvas" data-canvas="halo" aria-label="Lya Mcrt halo plot"></canvas>
         </div>
       `;
-      const canvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="halo"]')!;
-      this.drawHaloSbCanvas(canvas, r);
+      const canvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="halo"]');
+      if (canvas) this.drawHaloSbCanvas(canvas, r);
       return;
     }
 
     // Tab 4: Photon Scattering Diagnostics
-    const escPct = Math.max(0, Math.min(100, r.f_esc_lya * 100));
-    const dustPct = Math.max(0, 100 - escPct);
+    const hasEsc = Number.isFinite(r.f_esc_lya);
+    const escPct = hasEsc ? Math.max(0, Math.min(100, r.f_esc_lya * 100)) : 0;
+    const dustPct = hasEsc ? Math.max(0, 100 - escPct) : 0;
     this.tabStageEl.innerHTML = `
       <div class="lya-canvas-card" style="min-height:auto;flex:0 0 auto;">
         <div class="lya-canvas-head">
           <span>Dust Destruction &amp; Photon Survival Budget</span>
-          <span class="lya-canvas-meta">Escaped: ${escPct.toFixed(1)}% (${r.n_escaped.toLocaleString()}), Dust-Absorbed: ${dustPct.toFixed(1)}% (${r.n_absorbed_dust.toLocaleString()}), Albedo A = ${r.dust_albedo.toFixed(2)}</span>
+          <span class="lya-canvas-meta">Escaped: ${hasEsc ? escPct.toFixed(1) : '—'}% (${safeRoundLocale(r.n_escaped)}), Dust-Absorbed: ${hasEsc ? dustPct.toFixed(1) : '—'}% (${safeRoundLocale(r.n_absorbed_dust)}), Albedo A = ${safeFixed(r.dust_albedo, 2)}</span>
         </div>
         <div class="lya-budget-bar" role="img" aria-label="Photon escape vs dust absorption budget">
           <div class="lya-budget-esc" style="width:${escPct.toFixed(2)}%"></div>
@@ -1085,23 +1175,23 @@ export class LyaMcrtModal {
         <div class="lya-canvas-card" style="min-height:290px;">
           <div class="lya-canvas-head">
             <span>${formatMathHtml('Resonant Scattering Histogram log_10(1 + N_scat)')}</span>
-            <span class="lya-canvas-meta">median = ${Math.round(r.median_n_scat).toLocaleString()}</span>
+            <span class="lya-canvas-meta">median = ${safeRoundLocale(r.median_n_scat)}</span>
           </div>
           <canvas role="img" class="lya-diag-canvas" data-canvas="hist" aria-label="Lya Mcrt histogram plot"></canvas>
         </div>
         <div class="lya-canvas-card" style="min-height:290px;">
           <div class="lya-canvas-head">
             <span>Frequency-Redistribution Photon Random Walks</span>
-            <span class="lya-canvas-meta">x_crit = ${r.x_crit.toFixed(2)}, a_V = ${r.voigt_a.toExponential(2)}</span>
+            <span class="lya-canvas-meta">x_crit = ${safeFixed(r.x_crit, 2)}, a_V = ${safeExp(r.voigt_a, 2)}</span>
           </div>
           <canvas role="img" class="lya-diag-canvas" data-canvas="traj" aria-label="Lya Mcrt traj plot"></canvas>
         </div>
       </div>
     `;
-    const histCanvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="hist"]')!;
-    const trajCanvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="traj"]')!;
-    this.drawScatHistCanvas(histCanvas, r);
-    this.drawTrajectoriesCanvas(trajCanvas, r);
+    const histCanvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="hist"]');
+    const trajCanvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="traj"]');
+    if (histCanvas) this.drawScatHistCanvas(histCanvas, r);
+    if (trajCanvas) this.drawTrajectoriesCanvas(trajCanvas, r);
   }
 
   private drawProfileCanvas(canvas: HTMLCanvasElement, r: LyaMcrtResult): void {
@@ -1150,18 +1240,33 @@ export class LyaMcrtModal {
     ctx.stroke();
     ctx.setLineDash([]);
 
+    const vel = Array.isArray(r.velocity_kms) ? r.velocity_kms : [];
+    const flux = Array.isArray(r.flux_norm) ? r.flux_norm : [];
+    const intr = Array.isArray(r.intrinsic_flux_norm) ? r.intrinsic_flux_norm : [];
+    const nIntr = Math.min(vel.length, intr.length);
+    const nFlux = Math.min(vel.length, flux.length);
+
     // Intrinsic Gaussian dashed curve
     ctx.strokeStyle = pal.muted;
     ctx.lineWidth = 1.4;
     ctx.setLineDash([5, 4]);
     ctx.beginPath();
-    for (let i = 0; i < r.velocity_kms.length; i += 1) {
-      const v = r.velocity_kms[i];
-      if (v < vMin || v > vMax) continue;
+    let intrStarted = false;
+    for (let i = 0; i < nIntr; i += 1) {
+      const v = vel[i];
+      const f = intr[i];
+      if (!Number.isFinite(v) || !Number.isFinite(f) || v < vMin || v > vMax) {
+        intrStarted = false;
+        continue;
+      }
       const x = toX(v);
-      const y = toY(r.intrinsic_flux_norm[i]);
-      if (i === 0 || r.velocity_kms[i - 1] < vMin) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      const y = toY(f);
+      if (!intrStarted) {
+        ctx.moveTo(x, y);
+        intrStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
     ctx.stroke();
     ctx.setLineDash([]);
@@ -1172,12 +1277,13 @@ export class LyaMcrtModal {
       ctx.beginPath();
       let started = false;
       let lastX = toX(0);
-      for (let i = 0; i < r.velocity_kms.length; i += 1) {
-        const v = r.velocity_kms[i];
-        if (v < vMin || v > vMax) continue;
+      for (let i = 0; i < nFlux; i += 1) {
+        const v = vel[i];
+        const f = flux[i];
+        if (!Number.isFinite(v) || !Number.isFinite(f) || v < vMin || v > vMax) continue;
         if (isRed ? v < 0 : v > 0) continue;
         const x = toX(v);
-        const y = toY(r.flux_norm[i]);
+        const y = toY(f);
         if (!started) {
           ctx.moveTo(x, toY(0));
           ctx.lineTo(x, y);
@@ -1200,19 +1306,28 @@ export class LyaMcrtModal {
     ctx.strokeStyle = pal.gold;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    for (let i = 0; i < r.velocity_kms.length; i += 1) {
-      const v = r.velocity_kms[i];
-      if (v < vMin || v > vMax) continue;
+    let mainStarted = false;
+    for (let i = 0; i < nFlux; i += 1) {
+      const v = vel[i];
+      const f = flux[i];
+      if (!Number.isFinite(v) || !Number.isFinite(f) || v < vMin || v > vMax) {
+        mainStarted = false;
+        continue;
+      }
       const x = toX(v);
-      const y = toY(r.flux_norm[i]);
-      if (i === 0 || r.velocity_kms[i - 1] < vMin) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      const y = toY(f);
+      if (!mainStarted) {
+        ctx.moveTo(x, y);
+        mainStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
     ctx.stroke();
 
     // Blue & Red peak vertical markers
     const drawPeakMarker = (vPeak: number, color: string, label: string) => {
-      if (vPeak < vMin || vPeak > vMax) return;
+      if (!Number.isFinite(vPeak) || vPeak < vMin || vPeak > vMax) return;
       const x = toX(vPeak);
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
@@ -1227,8 +1342,8 @@ export class LyaMcrtModal {
       ctx.textAlign = vPeak < 0 ? 'right' : 'left';
       ctx.fillText(label, x + (vPeak < 0 ? -6 : 6), pad.t + 16);
     };
-    drawPeakMarker(r.v_blue_kms, pal.blue, `Blue ${r.v_blue_kms.toFixed(0)} km/s`);
-    drawPeakMarker(r.v_red_kms, pal.red, `Red +${r.v_red_kms.toFixed(0)} km/s`);
+    drawPeakMarker(r.v_blue_kms, pal.blue, `Blue ${safeFixed(r.v_blue_kms, 0)} km/s`);
+    drawPeakMarker(r.v_red_kms, pal.red, `Red +${safeFixed(r.v_red_kms, 0)} km/s`);
 
     // Frame & ticks
     ctx.strokeStyle = pal.axis;
@@ -1339,22 +1454,37 @@ export class LyaMcrtModal {
 
     // Izotov+18 empirical relation curve
     if (this.benchmarks) {
+      const dvs = Array.isArray(this.benchmarks.izotov18_curve_dv_kms)
+        ? this.benchmarks.izotov18_curve_dv_kms
+        : [];
+      const fescs = Array.isArray(this.benchmarks.izotov18_curve_fesc_lyc)
+        ? this.benchmarks.izotov18_curve_fesc_lyc
+        : [];
+      const nCurve = Math.min(dvs.length, fescs.length);
       ctx.strokeStyle = pal.cyan;
       ctx.lineWidth = 2;
       ctx.beginPath();
-      for (let i = 0; i < this.benchmarks.izotov18_curve_dv_kms.length; i += 1) {
-        const x = toX(this.benchmarks.izotov18_curve_dv_kms[i]);
-        const y = toY(this.benchmarks.izotov18_curve_fesc_lyc[i]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      let curveStarted = false;
+      for (let i = 0; i < nCurve; i += 1) {
+        if (!Number.isFinite(dvs[i]) || !Number.isFinite(fescs[i])) continue;
+        const x = toX(dvs[i]);
+        const y = toY(fescs[i]);
+        if (!curveStarted) {
+          ctx.moveTo(x, y);
+          curveStarted = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       }
       ctx.stroke();
 
       // Observed Izotov+16/18 & Flury+22 LzLCS points
-      for (const pt of this.benchmarks.lyc_leakers) {
+      const leakers = Array.isArray(this.benchmarks.lyc_leakers) ? this.benchmarks.lyc_leakers : [];
+      for (const pt of leakers) {
+        if (!pt || !Number.isFinite(pt.delta_v_peak_kms) || !Number.isFinite(pt.f_esc_lyc)) continue;
         const x = toX(pt.delta_v_peak_kms);
         const y = toY(pt.f_esc_lyc);
-        const isLz = pt.survey.includes('LzLCS');
+        const isLz = String(pt.survey ?? '').includes('LzLCS');
         ctx.fillStyle = isLz ? pal.violet : pal.blue;
         ctx.beginPath();
         ctx.arc(x, y, 4.5, 0, Math.PI * 2);
@@ -1366,35 +1496,37 @@ export class LyaMcrtModal {
     }
 
     // Active MCRT model crosshair
-    const mx = toX(r.delta_v_peak_kms);
-    const my = toY(r.f_esc_lyc_proxy);
-    ctx.strokeStyle = pal.gold;
-    ctx.lineWidth = 1.4;
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(mx, pad.t);
-    ctx.lineTo(mx, pad.t + ph);
-    ctx.moveTo(pad.l, my);
-    ctx.lineTo(pad.l + pw, my);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    if (Number.isFinite(r.delta_v_peak_kms) && Number.isFinite(r.f_esc_lyc_proxy)) {
+      const mx = toX(r.delta_v_peak_kms);
+      const my = toY(r.f_esc_lyc_proxy);
+      ctx.strokeStyle = pal.gold;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(mx, pad.t);
+      ctx.lineTo(mx, pad.t + ph);
+      ctx.moveTo(pad.l, my);
+      ctx.lineTo(pad.l + pw, my);
+      ctx.stroke();
+      ctx.setLineDash([]);
 
-    ctx.fillStyle = pal.gold;
-    ctx.beginPath();
-    ctx.arc(mx, my, 7.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = pal.text;
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
+      ctx.fillStyle = pal.gold;
+      ctx.beginPath();
+      ctx.arc(mx, my, 7.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = pal.text;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
 
-    ctx.fillStyle = pal.text;
-    ctx.font = `600 11px ${UI_MONO}`;
-    ctx.textAlign = mx > pad.l + pw * 0.68 ? 'right' : 'left';
-    ctx.fillText(
-      `Model (${r.delta_v_peak_kms.toFixed(0)} km/s, ${(r.f_esc_lyc_proxy * 100).toFixed(1)}%)`,
-      mx + (mx > pad.l + pw * 0.68 ? -12 : 12),
-      Math.max(pad.t + 26, my - 8),
-    );
+      ctx.fillStyle = pal.text;
+      ctx.font = `600 11px ${UI_MONO}`;
+      ctx.textAlign = mx > pad.l + pw * 0.68 ? 'right' : 'left';
+      ctx.fillText(
+        `Model (${safeFixed(r.delta_v_peak_kms, 0)} km/s, ${safeScaledFixed(r.f_esc_lyc_proxy, 100, 1)}%)`,
+        mx + (mx > pad.l + pw * 0.68 ? -12 : 12),
+        Math.max(pad.t + 26, my - 8),
+      );
+    }
 
     // Frame & labels
     ctx.strokeStyle = pal.axis;
@@ -1442,7 +1574,7 @@ export class LyaMcrtModal {
     ctx.fillRect(pad.l, pad.t, pw, ph);
 
     const rMin = 0;
-    const rMax = Math.max(42, r.r_halo_kpc);
+    const rMax = Math.max(42, finiteOr(r.r_halo_kpc, 42));
     const sbMin = -20.6;
     const sbMax = -16.0;
     const toX = (rk: number) => pad.l + ((rk - rMin) / (rMax - rMin)) * pw;
@@ -1465,7 +1597,17 @@ export class LyaMcrtModal {
     }
 
     // MUSE Leclercq+17 & Wisotzki+18 envelopes + KCWI median
-    const drawBand = (pts: MuseHaloBenchmarkPoint[], fill: string, stroke: string) => {
+    const drawBand = (rawPts: MuseHaloBenchmarkPoint[] | undefined, fill: string, stroke: string) => {
+      const pts = Array.isArray(rawPts)
+        ? rawPts.filter(
+            (p) =>
+              p &&
+              Number.isFinite(p.r_kpc) &&
+              Number.isFinite(p.log10_sb_hi) &&
+              Number.isFinite(p.log10_sb_lo) &&
+              Number.isFinite(p.log10_sb_median),
+          )
+        : [];
       if (pts.length < 2) return;
       ctx.fillStyle = fill;
       ctx.beginPath();
@@ -1499,17 +1641,25 @@ export class LyaMcrtModal {
       drawBand(this.benchmarks.kcwi_nebula_median, 'rgba(34, 211, 238, 0.12)', pal.cyan);
     }
 
+    const sbProfile = Array.isArray(r.sb_profile) ? r.sb_profile : [];
+
     // Exponential halo fit dashed line
     ctx.strokeStyle = pal.emerald;
     ctx.lineWidth = 1.6;
     ctx.setLineDash([5, 4]);
     ctx.beginPath();
-    r.sb_profile.forEach((b, idx) => {
+    let fitStarted = false;
+    for (const b of sbProfile) {
+      if (!b || !Number.isFinite(b.r_mid_kpc) || !Number.isFinite(b.log10_sb_fit)) continue;
       const x = toX(b.r_mid_kpc);
       const y = toY(b.log10_sb_fit);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!fitStarted) {
+        ctx.moveTo(x, y);
+        fitStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.setLineDash([]);
 
@@ -1517,15 +1667,22 @@ export class LyaMcrtModal {
     ctx.strokeStyle = pal.gold;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    r.sb_profile.forEach((b, idx) => {
+    let sbStarted = false;
+    for (const b of sbProfile) {
+      if (!b || !Number.isFinite(b.r_mid_kpc) || !Number.isFinite(b.log10_sb_cgs)) continue;
       const x = toX(b.r_mid_kpc);
       const y = toY(b.log10_sb_cgs);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!sbStarted) {
+        ctx.moveTo(x, y);
+        sbStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
-    for (const b of r.sb_profile) {
+    for (const b of sbProfile) {
+      if (!b || !Number.isFinite(b.r_mid_kpc) || !Number.isFinite(b.log10_sb_cgs)) continue;
       ctx.fillStyle = pal.gold;
       ctx.beginPath();
       ctx.arc(toX(b.r_mid_kpc), toY(b.log10_sb_cgs), 3.2, 0, Math.PI * 2);
@@ -1558,7 +1715,7 @@ export class LyaMcrtModal {
     let ly = pad.t + 16;
     const legendItems: Array<[string, string]> = [
       [pal.gold, 'MCRT Extended Halo SB(r)'],
-      [pal.emerald, `Exp Fit (r_h = ${r.halo_scale_length_kpc.toFixed(1)} kpc)`],
+      [pal.emerald, `Exp Fit (r_h = ${safeFixed(r.halo_scale_length_kpc, 1)} kpc)`],
       [pal.blue, 'VLT/MUSE (Leclercq+17)'],
       [pal.violet, 'VLT/MUSE Stack (Wisotzki+18)'],
       [pal.cyan, 'Keck/KCWI Nebulae'],
@@ -1603,13 +1760,20 @@ export class LyaMcrtModal {
     ctx.fillStyle = pal.plotBg;
     ctx.fillRect(pad.l, pad.t, pw, ph);
 
-    const bins = r.scattering_histogram;
+    const bins = Array.isArray(r.scattering_histogram) ? r.scattering_histogram : [];
     if (bins.length === 0) return;
-    const maxFrac = Math.max(0.05, ...bins.map((b) => b.fraction)) * 1.15;
+    let rawMaxFrac = 0.05;
+    for (const b of bins) {
+      if (b && Number.isFinite(b.fraction) && b.fraction > rawMaxFrac) {
+        rawMaxFrac = b.fraction;
+      }
+    }
+    const maxFrac = rawMaxFrac * 1.15;
     const barW = pw / bins.length;
 
     bins.forEach((b, i) => {
-      const bh = (b.fraction / maxFrac) * ph;
+      const frac = b && Number.isFinite(b.fraction) ? Math.max(0, b.fraction) : 0;
+      const bh = (frac / maxFrac) * ph;
       const x = pad.l + i * barW + 1.5;
       const y = pad.t + ph - bh;
       ctx.fillStyle = pal.blue;
@@ -1620,7 +1784,8 @@ export class LyaMcrtModal {
     ctx.lineWidth = 1;
     ctx.strokeRect(pad.l, pad.t, pw, ph);
 
-    const logMax = bins[bins.length - 1].log_n_max;
+    const lastBin = bins[bins.length - 1];
+    const logMax = lastBin && Number.isFinite(lastBin.log_n_max) && lastBin.log_n_max > 0 ? lastBin.log_n_max : 1;
     ctx.fillStyle = pal.muted;
     ctx.font = `500 10.5px ${UI_MONO}`;
     ctx.textAlign = 'center';
@@ -1654,12 +1819,20 @@ export class LyaMcrtModal {
     ctx.fillStyle = pal.plotBg;
     ctx.fillRect(pad.l, pad.t, pw, ph);
 
-    const trajs = r.sample_trajectories;
-    const maxLen = Math.max(4, ...trajs.map((t) => t.v_history_kms.length));
-    const vAbs = Math.max(
-      350,
-      ...trajs.flatMap((t) => t.v_history_kms.map((v) => Math.abs(v))),
-    );
+    const trajs = Array.isArray(r.sample_trajectories)
+      ? r.sample_trajectories.filter((t) => t && Array.isArray(t.v_history_kms))
+      : [];
+    let maxLen = 4;
+    let vAbs = 350;
+    for (const t of trajs) {
+      if (t.v_history_kms.length > maxLen) maxLen = t.v_history_kms.length;
+      for (const v of t.v_history_kms) {
+        if (Number.isFinite(v)) {
+          const av = Math.abs(v);
+          if (av > vAbs) vAbs = av;
+        }
+      }
+    }
     const vLim = Math.min(1100, Math.ceil(vAbs / 100) * 100);
     const toX = (step: number) => pad.l + (step / Math.max(1, maxLen - 1)) * pw;
     const toY = (v: number) => pad.t + ph * (1 - (Math.max(-vLim, Math.min(vLim, v)) + vLim) / (2 * vLim));
@@ -1675,11 +1848,20 @@ export class LyaMcrtModal {
       ctx.strokeStyle = colors[ti % colors.length];
       ctx.lineWidth = 1.5;
       ctx.beginPath();
+      let started = false;
       t.v_history_kms.forEach((v, si) => {
+        if (!Number.isFinite(v)) {
+          started = false;
+          return;
+        }
         const x = toX(si);
         const y = toY(v);
-        if (si === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       });
       ctx.stroke();
     });
@@ -1702,40 +1884,75 @@ export class LyaMcrtModal {
   }
 
   private async exportArtifact(kind: 'csv' | 'latex' | 'bibtex'): Promise<void> {
-    if (!this.result) return;
+    if (!this.result || this.destroyed || !this.openState) return;
+    if (kind !== 'csv' && kind !== 'latex' && kind !== 'bibtex') return;
+    this.exportAbort?.abort();
+    const ctrl = new AbortController();
+    this.exportAbort = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/lya-mcrt/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ format: 'json', result: this.result }),
       });
+      if (this.destroyed || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const bundle = (await resp.json()) as {
-        csv: string;
-        latex: string;
-        bibtex: string;
-        filename_csv: string;
+        csv?: string;
+        latex?: string;
+        bibtex?: string;
+        filename_csv?: string;
       };
+      if (this.destroyed || !this.openState || ctrl.signal.aborted) return;
+      if (!bundle || typeof bundle !== 'object') throw new Error('Invalid export payload');
       if (kind === 'csv') {
-        triggerDownload(bundle.csv, bundle.filename_csv, 'text/csv');
+        if (typeof bundle.csv !== 'string' || bundle.csv.length === 0) {
+          throw new Error('Empty CSV payload');
+        }
+        const safeName = sanitizeExportFilename(bundle.filename_csv, 'lya_mcrt_spectrum.csv');
+        triggerDownload(bundle.csv, safeName, 'text/csv');
         uisfx.play('select');
-        this.opts.onNotify?.('Downloaded Ly-alpha MCRT CSV', bundle.filename_csv);
+        this.opts.onNotify?.('Downloaded Ly-alpha MCRT CSV', safeName);
       } else if (kind === 'latex') {
-        await copyTextToClipboard(bundle.latex);
-        uisfx.play('select');
-        this.opts.onNotify?.('Copied ApJ LaTeX table', 'deluxetable ready for manuscript');
+        if (typeof bundle.latex !== 'string' || bundle.latex.length === 0) {
+          throw new Error('Empty LaTeX payload');
+        }
+        const ok = await copyTextToClipboard(bundle.latex);
+        if (this.destroyed || !this.openState || ctrl.signal.aborted) return;
+        if (ok) {
+          uisfx.play('select');
+          this.opts.onNotify?.('Copied ApJ LaTeX table', 'deluxetable ready for manuscript');
+        } else {
+          this.opts.onNotify?.('Copy failed', 'Clipboard unavailable');
+        }
       } else {
-        await copyTextToClipboard(bundle.bibtex);
-        uisfx.play('select');
-        this.opts.onNotify?.('Copied Ly-alpha MCRT BibTeX', '8 verified ADS citations');
+        if (typeof bundle.bibtex !== 'string' || bundle.bibtex.length === 0) {
+          throw new Error('Empty BibTeX payload');
+        }
+        const ok = await copyTextToClipboard(bundle.bibtex);
+        if (this.destroyed || !this.openState || ctrl.signal.aborted) return;
+        if (ok) {
+          uisfx.play('select');
+          this.opts.onNotify?.('Copied Ly-alpha MCRT BibTeX', '8 verified ADS citations');
+        } else {
+          this.opts.onNotify?.('Copy failed', 'Clipboard unavailable');
+        }
       }
     } catch (err) {
+      if (this.destroyed || !this.openState || ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
       this.opts.onNotify?.('Export failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (this.exportAbort === ctrl) this.exportAbort = null;
     }
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this._unbindRovingTablists();
+    this._unbindBackdropGuard?.();
+    this._unbindBackdropGuard = null;
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;

@@ -87,6 +87,60 @@ pub fn collect_finite_voxels(data: &[f32]) -> Vec<f32> {
     out
 }
 
+/// Expand a degenerate finite `f32` anchor into a strictly ordered finite pair `(lo, hi)` with
+/// `hi > lo`, preserving `(v, v + 1.0)` when `f32` precision allows and shifting relatively for
+/// large magnitudes where `v + 1.0 == v` or overflows.
+#[inline]
+fn non_degenerate_pair_f32(v: f32) -> (f32, f32) {
+    let hi = v + 1.0;
+    if hi.is_finite() && hi > v {
+        return (v, hi);
+    }
+    let step = v.abs() * 1.0e-6;
+    let hi_rel = v + step;
+    if hi_rel.is_finite() && hi_rel > v {
+        return (v, hi_rel);
+    }
+    if v > 0.0 {
+        let lo_rel = v * (1.0 - 1.0e-6);
+        if lo_rel.is_finite() && lo_rel < v {
+            (lo_rel, v)
+        } else {
+            (0.0, v)
+        }
+    } else {
+        let hi_shrunk = v * (1.0 - 1.0e-6);
+        if hi_shrunk.is_finite() && hi_shrunk > v {
+            (v, hi_shrunk)
+        } else {
+            (v, 0.0)
+        }
+    }
+}
+
+/// Normalize finite `x` onto `[0.0, 1.0]` relative to finite `[z1, z2]`, rescaling by `0.5`
+/// when `z2 - z1` overflows `f64`.
+#[inline]
+fn normalized_u(x: f64, z1: f64, z2: f64) -> f64 {
+    if x <= z1 {
+        return 0.0;
+    }
+    if z2 <= z1 || x >= z2 {
+        return 1.0;
+    }
+    let span = z2 - z1;
+    if span.is_finite() {
+        ((x - z1) / span.max(MIN_SPAN_F64)).clamp(0.0, 1.0)
+    } else {
+        let half_span = (z2 * 0.5) - (z1 * 0.5);
+        if half_span.is_finite() && half_span > 0.0 {
+            (((x * 0.5) - (z1 * 0.5)) / half_span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+}
+
 /// Compute strict finite `[min, max]` over `data`, excluding all `NaN` / `±Inf` voxels.
 pub fn minmax_limits(data: &[f32]) -> (f32, f32) {
     let mut lo = f32::INFINITY;
@@ -104,7 +158,7 @@ pub fn minmax_limits(data: &[f32]) -> (f32, f32) {
     if !lo.is_finite() || !hi.is_finite() {
         (0.0, 1.0)
     } else if (hi - lo).abs() < MIN_SPAN_F32 {
-        (lo, lo + 1.0)
+        non_degenerate_pair_f32(lo)
     } else {
         (lo, hi)
     }
@@ -132,8 +186,7 @@ pub fn zscale_limits(
         return (0.0, 1.0);
     }
     if finite.len() == 1 {
-        let v = finite[0];
-        return (v, v + 1.0);
+        return non_degenerate_pair_f32(finite[0]);
     }
 
     let max_n = n_samples.max(16);
@@ -154,7 +207,7 @@ pub fn zscale_limits(
     let zmin_data = samples[0] as f64;
     let zmax_data = samples[npix - 1] as f64;
     if (zmax_data - zmin_data).abs() < MIN_SPAN_F32 as f64 {
-        return (zmin_data as f32, (zmin_data + 1.0) as f32);
+        return non_degenerate_pair_f32(zmin_data as f32);
     }
 
     let midpoint = npix / 2;
@@ -164,9 +217,18 @@ pub fn zscale_limits(
         0.5 * (samples[midpoint - 1] as f64 + samples[midpoint] as f64)
     };
 
-    let min_pix = 5usize.max(((npix as f64) * (1.0 - max_reject.clamp(0.0, 0.95))).round() as usize);
+    let max_rej = if max_reject.is_finite() {
+        max_reject.clamp(0.0, 0.95)
+    } else {
+        DEFAULT_ZSCALE_MAX_REJECT
+    };
+    let min_pix = 5usize.max(((npix as f64) * (1.0 - max_rej)).round() as usize);
     let x_mid = midpoint as f64;
-    let k_thresh = k_rej.max(0.5);
+    let k_thresh = if k_rej.is_finite() {
+        k_rej.max(0.5)
+    } else {
+        DEFAULT_ZSCALE_K_REJ
+    };
     // Compact active (x, y) buffer eliminates repeated index->f64 conversion and bool mask branching.
     let mut active_pts: Vec<(f64, f64)> = samples
         .iter()
@@ -202,13 +264,17 @@ pub fn zscale_limits(
             sxx += dx * dx;
             sxy += dx * dy;
         }
-        if sxx <= 1e-12 {
+        if !sxx.is_finite() || sxx <= 1e-12 {
             fit_ok = false;
             break;
         }
 
         let b = sxy / sxx;
         let a = mean_y - b * mean_x;
+        if !b.is_finite() || !a.is_finite() {
+            fit_ok = false;
+            break;
+        }
         slope = b;
         fit_ok = true;
 
@@ -234,15 +300,34 @@ pub fn zscale_limits(
         return (zmin_data as f32, zmax_data as f32);
     }
 
-    let c = contrast.clamp(1e-3, 10.0);
+    let c = if contrast.is_finite() {
+        contrast.clamp(1e-3, 10.0)
+    } else {
+        DEFAULT_ZSCALE_CONTRAST
+    };
     let adj_slope = slope / c;
     let z1 = (median - adj_slope * (midpoint as f64)).max(zmin_data);
     let z2 = (median + adj_slope * ((npix - 1 - midpoint) as f64)).min(zmax_data);
 
+    let fallback = {
+        let zmin_f32 = zmin_data as f32;
+        let zmax_f32 = zmax_data as f32;
+        if zmin_f32.is_finite() && zmax_f32.is_finite() && (zmax_f32 - zmin_f32) >= MIN_SPAN_F32 {
+            (zmin_f32, zmax_f32)
+        } else {
+            non_degenerate_pair_f32(zmin_f32)
+        }
+    };
     if !z1.is_finite() || !z2.is_finite() || (z2 - z1) < MIN_SPAN_F32 as f64 {
-        (zmin_data as f32, zmax_data as f32)
+        fallback
     } else {
-        (z1 as f32, z2 as f32)
+        let z1_f32 = z1 as f32;
+        let z2_f32 = z2 as f32;
+        if !z1_f32.is_finite() || !z2_f32.is_finite() || (z2_f32 - z1_f32) < MIN_SPAN_F32 {
+            fallback
+        } else {
+            (z1_f32, z2_f32)
+        }
     }
 }
 
@@ -253,8 +338,7 @@ pub fn percentile_limits(data: &[f32], lo_pct: f64, hi_pct: f64) -> (f32, f32) {
         return (0.0, 1.0);
     }
     if finite.len() == 1 {
-        let v = finite[0];
-        return (v, v + 1.0);
+        return non_degenerate_pair_f32(finite[0]);
     }
 
     let p_lo = if lo_pct.is_finite() {
@@ -298,14 +382,22 @@ pub fn asinh_stretch(x: f64, z1: f64, z2: f64, soften: f64) -> f64 {
     if !x.is_finite() || !z1.is_finite() || !z2.is_finite() {
         return 0.0;
     }
-    let span = (z2 - z1).max(MIN_SPAN_F64);
-    let u = ((x - z1) / span).clamp(0.0, 1.0);
-    let s = soften.clamp(1e-6, 1e3);
+    let u = normalized_u(x, z1, z2);
+    let s = if soften.is_finite() {
+        soften.clamp(1e-6, 1e3)
+    } else {
+        DEFAULT_ASINH_SOFTEN
+    };
     let denom = (1.0 / s).asinh();
-    if denom <= 1e-12 {
+    if !denom.is_finite() || denom <= 1e-12 {
         return u;
     }
-    ((u / s).asinh() / denom).clamp(0.0, 1.0)
+    let scaled = (u / s).asinh() / denom;
+    if scaled.is_finite() {
+        scaled.clamp(0.0, 1.0)
+    } else {
+        u
+    }
 }
 
 /// Logarithmic stretch mapping `[z1, z2] -> [0.0, 1.0]` via `ln(1 + a*u) / ln(1 + a)`.
@@ -314,10 +406,22 @@ pub fn log_stretch(x: f64, z1: f64, z2: f64, alpha: f64) -> f64 {
     if !x.is_finite() || !z1.is_finite() || !z2.is_finite() {
         return 0.0;
     }
-    let span = (z2 - z1).max(MIN_SPAN_F64);
-    let u = ((x - z1) / span).clamp(0.0, 1.0);
-    let a = alpha.clamp(1.0, 1e6);
-    ((1.0 + a * u).ln() / (1.0 + a).ln()).clamp(0.0, 1.0)
+    let u = normalized_u(x, z1, z2);
+    let a = if alpha.is_finite() {
+        alpha.clamp(1.0, 1e6)
+    } else {
+        DEFAULT_LOG_ALPHA
+    };
+    let num_arg = 1.0 + a * u;
+    let den_arg = 1.0 + a;
+    if !num_arg.is_finite() || num_arg <= 0.0 || !den_arg.is_finite() || den_arg <= 1.0 {
+        return u;
+    }
+    let denom = den_arg.ln();
+    if !denom.is_finite() || denom <= 0.0 {
+        return u;
+    }
+    (num_arg.ln() / denom).clamp(0.0, 1.0)
 }
 
 /// Square-root stretch mapping `[z1, z2] -> [0.0, 1.0]`.
@@ -326,8 +430,7 @@ pub fn sqrt_stretch(x: f64, z1: f64, z2: f64) -> f64 {
     if !x.is_finite() || !z1.is_finite() || !z2.is_finite() {
         return 0.0;
     }
-    let span = (z2 - z1).max(MIN_SPAN_F64);
-    let u = ((x - z1) / span).clamp(0.0, 1.0);
+    let u = normalized_u(x, z1, z2);
     u.sqrt().clamp(0.0, 1.0)
 }
 
@@ -415,7 +518,9 @@ pub fn compute_stretch_limits(
             Some((lo, hi)) if lo.is_finite() && hi.is_finite() && (hi - lo) >= MIN_SPAN_F32 => {
                 (lo, hi)
             }
-            Some((lo, hi)) if lo.is_finite() && hi.is_finite() && hi >= lo => (lo, lo + 1.0),
+            Some((lo, hi)) if lo.is_finite() && hi.is_finite() && hi >= lo => {
+                non_degenerate_pair_f32(lo)
+            }
             _ => minmax_limits(data),
         },
         StretchMode::MinMax | StretchMode::Log | StretchMode::Sqrt | StretchMode::HistogramEqualization => {
@@ -558,14 +663,21 @@ pub fn quantize_with_stretch_and_transfer(
         | StretchMode::MinMax
         | StretchMode::ZScale
         | StretchMode::Percentile => {
-            let span = (z2_f64 - z1_f64).max(MIN_SPAN_F64);
-            let inv_lin_span = 1.0 / span;
-            for &v in data {
-                if !v.is_finite() {
-                    out.push(0u8);
-                } else {
-                    let base = (((v as f64) - z1_f64) * inv_lin_span).clamp(0.0, 1.0);
-                    out.push(to_u8(base));
+            if !bounds_finite {
+                let q0 = to_u8(0.0);
+                for &v in data {
+                    out.push(if v.is_finite() { q0 } else { 0u8 });
+                }
+            } else {
+                let span = (z2_f64 - z1_f64).max(MIN_SPAN_F64);
+                let inv_lin_span = 1.0 / span;
+                for &v in data {
+                    if !v.is_finite() {
+                        out.push(0u8);
+                    } else {
+                        let base = (((v as f64) - z1_f64) * inv_lin_span).clamp(0.0, 1.0);
+                        out.push(to_u8(base));
+                    }
                 }
             }
         }
@@ -1183,5 +1295,146 @@ mod tests {
             let q = quantize_with_stretch(&constant, mode, z1, z2, true);
             assert!(q.iter().all(|&b| b >= 1));
         }
+    }
+
+    #[test]
+    fn r8_t1w11_limits_handle_large_constant_empty_and_non_finite_data() {
+        for empty_or_bad in [
+            vec![],
+            vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+        ] {
+            assert_eq!(minmax_limits(&empty_or_bad), (0.0, 1.0));
+            assert_eq!(
+                zscale_limits(&empty_or_bad, 0.25, 1000, 0.5, 2.5),
+                (0.0, 1.0)
+            );
+            assert_eq!(percentile_limits(&empty_or_bad, 1.0, 99.0), (0.0, 1.0));
+        }
+
+        // Large constant f32 values where `v + 1.0 == v` or overflows must remain strictly ordered and finite.
+        for &val in &[1.0e10_f32, f32::MAX, -f32::MAX] {
+            let single = [val];
+            let repeated = vec![val; 32];
+            for data in [&single[..], &repeated[..]] {
+                let (lo_mm, hi_mm) = minmax_limits(data);
+                assert!(lo_mm.is_finite() && hi_mm.is_finite() && hi_mm > lo_mm, "minmax {val:e}: ({lo_mm:e}, {hi_mm:e})");
+
+                let (lo_zs, hi_zs) = zscale_limits(data, 0.25, 1000, 0.5, 2.5);
+                assert!(lo_zs.is_finite() && hi_zs.is_finite() && hi_zs > lo_zs, "zscale {val:e}: ({lo_zs:e}, {hi_zs:e})");
+
+                let (lo_p, hi_p) = percentile_limits(data, 1.0, 99.0);
+                assert!(lo_p.is_finite() && hi_p.is_finite() && hi_p > lo_p, "pct {val:e}: ({lo_p:e}, {hi_p:e})");
+            }
+            let (lo_mf, hi_mf) =
+                compute_stretch_limits(&repeated, StretchMode::Manifest, Some((val, val)));
+            assert!(lo_mf.is_finite() && hi_mf.is_finite() && hi_mf > lo_mf, "manifest {val:e}: ({lo_mf:e}, {hi_mf:e})");
+        }
+
+        // Full-range finite f32 bounds remain finite.
+        let extreme = [-f32::MAX, 0.0, f32::MAX];
+        assert_eq!(minmax_limits(&extreme), (-f32::MAX, f32::MAX));
+    }
+
+    #[test]
+    fn r8_t1w11_zscale_non_finite_parameters_and_extreme_n_samples() {
+        let data: Vec<f32> = (0..500).map(|i| -2.0 + 0.01 * (i as f32)).collect();
+        let (ref_z1, ref_z2) = zscale_limits(
+            &data,
+            DEFAULT_ZSCALE_CONTRAST,
+            DEFAULT_ZSCALE_SAMPLES,
+            DEFAULT_ZSCALE_MAX_REJECT,
+            DEFAULT_ZSCALE_K_REJ,
+        );
+        for (contrast, n_samples, max_reject, k_rej) in [
+            (f64::NAN, 0, f64::NAN, f64::NAN),
+            (f64::INFINITY, usize::MAX, f64::INFINITY, f64::INFINITY),
+            (f64::NEG_INFINITY, 1, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            (-1.0, 16, -2.0, -5.0),
+            (0.0, 16, 2.0, 0.0),
+        ] {
+            let (z1, z2) = zscale_limits(&data, contrast, n_samples, max_reject, k_rej);
+            assert!(
+                z1.is_finite() && z2.is_finite() && z2 > z1,
+                "bad zscale ({contrast}, {n_samples}, {max_reject}, {k_rej}) -> ({z1}, {z2})"
+            );
+        }
+        // NaN parameters fall back to defaults instead of collapsing ZScale.
+        let (nan_z1, nan_z2) = zscale_limits(&data, f64::NAN, 1000, f64::NAN, f64::NAN);
+        assert_eq!((nan_z1, nan_z2), (ref_z1, ref_z2));
+    }
+
+    #[test]
+    fn r8_t1w11_transfer_functions_non_finite_and_extreme_bounds() {
+        // NaN/Inf/zero/negative soften & alpha must return finite outputs in [0, 1].
+        for s in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let v = asinh_stretch(25.0, 0.0, 100.0, s);
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v), "asinh soften={s}: {v}");
+        }
+        for a in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -5.0] {
+            let v = log_stretch(25.0, 0.0, 100.0, a);
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v), "log alpha={a}: {v}");
+        }
+        assert_eq!(asinh_stretch(25.0, 0.0, 100.0, f64::NAN), asinh_stretch(25.0, 0.0, 100.0, DEFAULT_ASINH_SOFTEN));
+        assert_eq!(log_stretch(25.0, 0.0, 100.0, f64::NAN), log_stretch(25.0, 0.0, 100.0, DEFAULT_LOG_ALPHA));
+
+        // Overflowing f64 span [-1e308, 1e308] must not produce NaN or collapse midpoint to 0.0.
+        assert_eq!(sqrt_stretch(1.0e308, -1.0e308, 1.0e308), 1.0);
+        assert!((sqrt_stretch(0.0, -1.0e308, 1.0e308) - 0.5_f64.sqrt()).abs() < 1e-12);
+        assert_eq!(asinh_stretch(1.0e308, -1.0e308, 1.0e308, 0.1), 1.0);
+        assert!(asinh_stretch(0.0, -1.0e308, 1.0e308, 0.1) > 0.5);
+        assert_eq!(log_stretch(1.0e308, -1.0e308, 1.0e308, 1000.0), 1.0);
+        assert!(log_stretch(0.0, -1.0e308, 1.0e308, 1000.0) > 0.5);
+
+        // Non-finite inputs, equal bounds, and inverted bounds never panic or emit NaN.
+        for (x, z1, z2) in [
+            (f64::NAN, 0.0, 1.0),
+            (0.5, f64::NAN, 1.0),
+            (0.5, 0.0, f64::INFINITY),
+            (5.0, 5.0, 5.0),
+            (6.0, 5.0, 5.0),
+            (4.0, 5.0, 5.0),
+            (5.0, 10.0, 0.0),
+        ] {
+            for v in [
+                asinh_stretch(x, z1, z2, 0.1),
+                log_stretch(x, z1, z2, 1000.0),
+                sqrt_stretch(x, z1, z2),
+            ] {
+                assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+            }
+        }
+
+        // apply_contrast_bias guards non-finite parameters.
+        assert_eq!(apply_contrast_bias(f64::NAN, 1.0, 0.5), 0.0);
+        assert_eq!(apply_contrast_bias(f64::INFINITY, 1.0, 0.5), 0.0);
+        assert!((apply_contrast_bias(0.3, f64::NAN, f64::NAN) - 0.3).abs() < 1e-12);
+    }
+
+    #[test]
+    fn r8_t1w11_quantize_non_finite_bounds_consistent_across_modes() {
+        let data = [f32::NAN, f32::INFINITY, -5.0, 0.0, 5.0];
+        // With bias = 0.0 and contrast = 1.0, to_u8(0.0) yields t = 0.5 -> 128 (or 128 with reserve_zero).
+        let modes = [
+            StretchMode::Manifest,
+            StretchMode::MinMax,
+            StretchMode::ZScale,
+            StretchMode::Percentile,
+            StretchMode::Asinh,
+            StretchMode::Log,
+            StretchMode::Sqrt,
+        ];
+        for (z1, z2) in [(f32::NAN, 1.0), (0.0, f32::INFINITY), (f32::NEG_INFINITY, f32::INFINITY)] {
+            for mode in modes {
+                let q = quantize_with_stretch_and_transfer(&data, mode, z1, z2, 1.0, 0.0, true);
+                assert_eq!(q[0], 0, "{mode:?} NaN voxel must stay 0");
+                assert_eq!(q[1], 0, "{mode:?} Inf voxel must stay 0");
+                assert!(q[2..].iter().all(|&b| b == 128), "{mode:?} bounds=({z1}, {z2}) got {q:?}");
+            }
+        }
+        // Histogram equalization on degenerate/all-non-finite inputs stays finite in [0, 1].
+        assert!(histogram_equalize(&[], 0.0, 1.0).is_empty());
+        assert_eq!(histogram_equalize(&[f32::NAN, f32::INFINITY], 0.0, 1.0), vec![0.0, 0.0]);
+        assert_eq!(histogram_equalize(&[f32::NAN, 7.0], 7.0, 7.0), vec![0.0, 1.0]);
+        assert_eq!(histogram_equalize(&[5.0, 5.0, 5.0], f32::NAN, 1.0), vec![0.5, 0.5, 0.5]);
     }
 }

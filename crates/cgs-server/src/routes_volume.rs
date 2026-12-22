@@ -238,12 +238,31 @@ fn finite_pair_f32(lo: f32, hi: f32) -> (f32, f32) {
 }
 
 #[inline]
+fn finite_nonneg_f32(v: f32) -> f32 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+#[inline]
 fn finite_nonneg_f64(v: f64) -> f64 {
     if v.is_finite() && v >= 0.0 {
         v
     } else {
         0.0
     }
+}
+
+/// Safe single path segment for optional remote Hugging Face precomputed volume assets.
+fn is_safe_remote_volume_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
 fn validate_cube_resolution(
@@ -463,13 +482,14 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         && stretch_mode == StretchMode::Manifest
         && is_default_geometry
     {
+        let field_key = req.field.trim();
         if let Some(oid) = req
             .object_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains(".."))
+            .filter(|s| is_safe_remote_volume_segment(s) && is_safe_remote_volume_segment(field_key))
         {
-            let rel = format!("volumes/{oid}_{}.bin", req.field);
+            let rel = format!("volumes/{oid}_{field_key}.bin");
             if let Some(bytes) = try_fetch_remote_hf_bytes(
                 &state,
                 req.scale.as_deref(),
@@ -897,11 +917,11 @@ fn project_z_mean_2d(cube: &[f32], n: usize) -> Vec<f32> {
     let Some(n2) = n.checked_mul(n) else {
         return Vec::new();
     };
-    let mut out = vec![f32::NAN; n2];
     let Some(n3) = n2.checked_mul(n) else {
-        return out;
+        return Vec::new();
     };
-    if cube.len() < n3 {
+    let mut out = vec![f32::NAN; n2];
+    if n == 0 || cube.len() < n3 {
         return out;
     }
     for iy in 0..n {
@@ -917,7 +937,10 @@ fn project_z_mean_2d(cube: &[f32], n: usize) -> Vec<f32> {
                 }
             }
             if cnt > 0 {
-                out[iy * n + ix] = (sum / (cnt as f64)) as f32;
+                let mean = (sum / (cnt as f64)) as f32;
+                if mean.is_finite() {
+                    out[iy * n + ix] = mean;
+                }
             }
         }
     }
@@ -1139,10 +1162,10 @@ pub(crate) async fn volume_compare_handler(
     let (lo_b, hi_b) = finite_pair_f32(cmp.lo_b, cmp.hi_b);
     let delta_min = finite_f32_or(cmp.delta_min, 0.0);
     let delta_max = finite_f32_or(cmp.delta_max, 0.0);
-    let delta_abs_max = finite_f32_or(cmp.delta_abs_max, 0.0);
+    let delta_abs_max = finite_nonneg_f32(cmp.delta_abs_max);
     let delta_median = finite_f32_or(cmp.delta_median, 0.0);
-    let delta_mad = finite_f32_or(cmp.delta_mad, 0.0);
-    let sigma_mad = finite_f32_or(cmp.sigma_mad, 0.0);
+    let delta_mad = finite_nonneg_f32(cmp.delta_mad);
+    let sigma_mad = finite_nonneg_f32(cmp.sigma_mad);
     let shift_2d = shift_2d.filter(|s| {
         s.dx.is_finite() && s.dy.is_finite() && s.peak_correlation.is_finite()
     });
@@ -1393,7 +1416,12 @@ async fn execute_multilevel_volume_request(
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
-    let effective_z = req.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+    let raw_effective_z = req.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+    let effective_z = if raw_effective_z.is_finite() && raw_effective_z >= 0.0 {
+        raw_effective_z
+    } else {
+        0.0
+    };
     let effective_ml_model = if matches!(field, VolumeField::SbLine(_)) {
         IonizationModel::Cloudy17Fg11
     } else {
@@ -1443,8 +1471,8 @@ async fn execute_multilevel_volume_request(
             let (llo, lhi) = finite_pair_f32(l.lo, l.hi);
             l.lo = llo;
             l.hi = lhi;
-            l.half_width_kpc = finite_f64_or(l.half_width_kpc, 0.0);
-            l.voxel_kpc = finite_f64_or(l.voxel_kpc, 0.0);
+            l.half_width_kpc = finite_nonneg_f64(l.half_width_kpc);
+            l.voxel_kpc = finite_nonneg_f64(l.voxel_kpc);
         }
         counters.set_last_voxelize_ms(mv.elapsed_ms);
         counters.add_voxelizations(1);
@@ -1916,12 +1944,60 @@ pub(crate) async fn local_viz_superres_handler(
         )
             .into_response();
     }
+    if let Some(bs) = req.box_size {
+        if !bs.is_finite() || bs <= 0.0 || !(bs * 2.0).is_finite() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("box_size must be a finite positive number without overflow, got {bs}")
+                })),
+            )
+                .into_response();
+        }
+    }
     if let Some(h) = req.half_extent_kpc {
         if !h.is_finite() || h <= 0.0 {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": "half_extent_kpc must be a finite positive number when provided"
+                })),
+            )
+                .into_response();
+        }
+        if !req
+            .target_kpc
+            .iter()
+            .all(|&c| (c - h).is_finite() && (c + h).is_finite())
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "target_kpc ± half_extent_kpc overflows finite coordinates"
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let raw_client_scope = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req_headers
+                .get("x-cgs-client-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(cid) = raw_client_scope {
+        if cid.len() > 128 || cid.chars().any(char::is_control) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "client_id must be <= 128 bytes with no control characters"
                 })),
             )
                 .into_response();
@@ -1997,19 +2073,7 @@ pub(crate) async fn local_viz_superres_handler(
 
     // Allocate sequence & per-stream cancellation token ONLY after request validation and
     // snapshot resolution succeed so 400/412/bad-object_id errors never cancel active renders.
-    let client_scope = req
-        .client_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            req_headers
-                .get("x-cgs-client-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("default");
+    let client_scope = raw_client_scope.unwrap_or("default");
     let target_scope = if req.demo_voronoi {
         "demo".to_string()
     } else if let Some(ref oid) = trimmed_object_id {
@@ -2017,7 +2081,7 @@ pub(crate) async fn local_viz_superres_handler(
     } else {
         "local".to_string()
     };
-    let stream_key = format!("{client_scope}:{target_scope}");
+    let stream_key = format!("{}:{client_scope}:{target_scope}", client_scope.len());
     let seq = state.next_superres_seq();
     let cancel_token = state.superres_stream_token(&stream_key);
     cancel_token.fetch_max(seq, Ordering::SeqCst);
@@ -2230,7 +2294,7 @@ pub(crate) async fn local_viz_superres_handler(
                 "cancelled": true,
                 "seq": seq,
                 "latest_seq": cancel_token.load(Ordering::Relaxed),
-                "elapsed_ms": t_req.elapsed().as_secs_f64() * 1000.0,
+                "elapsed_ms": finite_nonneg_f64(t_req.elapsed().as_secs_f64() * 1000.0),
                 "error": "Superseded by newer camera frame"
             })),
         )
@@ -2443,8 +2507,8 @@ pub(crate) async fn local_viz_clipmap_handler(
         counters.set_last_voxelize_ms(elapsed_ms);
         counters.add_voxelizations(1);
         let (min_val, max_val) = finite_pair_f32(brick.min_val, brick.max_val);
-        let voxel_size_kpc = finite_f64_or(brick.voxel_size_kpc, 0.0);
-        let voxel_size_pc = finite_f64_or(voxel_size_kpc * 1000.0, 0.0);
+        let voxel_size_kpc = finite_nonneg_f64(brick.voxel_size_kpc);
+        let voxel_size_pc = finite_nonneg_f64(voxel_size_kpc * 1000.0);
         let vram_bytes = brick.vram_bytes();
         let (quantized_u8_b64, raw_bytes) = if want_binary {
             (None, brick.quantized_u8)
@@ -2454,8 +2518,12 @@ pub(crate) async fn local_viz_clipmap_handler(
             (None, Vec::new())
         };
         let payload = LocalVizClipmapResponse {
-            center_kpc: brick.center_kpc,
-            half_size_kpc: brick.half_size_kpc,
+            center_kpc: [
+                finite_f64_or(brick.center_kpc[0], 0.0),
+                finite_f64_or(brick.center_kpc[1], 0.0),
+                finite_f64_or(brick.center_kpc[2], 0.0),
+            ],
+            half_size_kpc: finite_nonneg_f64(brick.half_size_kpc),
             dim: brick.resolution,
             field: field_label,
             voxel_size_kpc,
@@ -3048,6 +3116,286 @@ mod tests {
                 resp.headers().get("x-cgs-source").and_then(|v| v.to_str().ok()),
                 Some("hf-remote"),
                 "remote_hf shortcut must not trigger for {payload}"
+            );
+        }
+    }
+
+    #[test]
+    fn volume_helpers_handle_non_finite_overflow_and_segment_hygiene() {
+        assert_eq!(finite_nonneg_f32(f32::NAN), 0.0);
+        assert_eq!(finite_nonneg_f32(f32::INFINITY), 0.0);
+        assert_eq!(finite_nonneg_f32(-0.5), 0.0);
+        assert_eq!(finite_nonneg_f32(2.5), 2.5);
+        assert_eq!(finite_nonneg_f64(f64::NEG_INFINITY), 0.0);
+        assert_eq!(finite_nonneg_f64(-1.0), 0.0);
+        assert_eq!(finite_pair_f32(3.0, 1.0), (0.0, 1.0));
+        assert_eq!(finite_pair_f32(f32::NAN, 1.0), (0.0, 1.0));
+        assert_eq!(finite_pair_f32(-2.0, 4.0), (-2.0, 4.0));
+
+        assert!(is_safe_remote_volume_segment("cgm-488530"));
+        assert!(is_safe_remote_volume_segment("SB_OVII_21.6"));
+        assert!(is_safe_remote_volume_segment("nH"));
+        for bad in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "a..b",
+            "a/b",
+            "a\\b",
+            "cgm-488530?x=1",
+            "cgm-488530#f",
+            "cgm-488530%2f",
+            "cgm 488530",
+            "cgm-488530\0",
+            "cgm-488530\n",
+        ] {
+            assert!(
+                !is_safe_remote_volume_segment(bad),
+                "expected segment rejected: {bad:?}"
+            );
+        }
+        assert!(!is_safe_remote_volume_segment(&"a".repeat(129)));
+
+        // project_z_mean_2d handles zero, overflowing dim, and skips non-finite voxels
+        assert!(project_z_mean_2d(&[], 0).is_empty());
+        assert!(project_z_mean_2d(&[], usize::MAX).is_empty());
+        let cube = vec![
+            1.0_f32, f32::NAN,
+            f32::INFINITY, 2.0_f32,
+            3.0_f32, 4.0_f32,
+            f32::NEG_INFINITY, 6.0_f32,
+        ];
+        let proj = project_z_mean_2d(&cube, 2);
+        assert_eq!(proj.len(), 4);
+        assert_eq!(proj[0], 2.0);
+        assert_eq!(proj[1], 4.0);
+        assert!(proj[2].is_nan());
+        assert_eq!(proj[3], 4.0);
+    }
+
+    #[test]
+    fn validate_cube_resolution_and_spatial_params_enforce_bounds() {
+        assert_eq!(
+            validate_cube_resolution("res", 0, 256, 4, 256 * 256 * 256 * 4)
+                .unwrap_err()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            validate_cube_resolution("res", 257, 256, 4, 256 * 256 * 256 * 4)
+                .unwrap_err()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            validate_cube_resolution("res", usize::MAX, usize::MAX, 4, 1024)
+                .unwrap_err()
+                .status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        assert_eq!(
+            validate_cube_resolution("res", 4, 256, 4, 256 * 256 * 256 * 4).unwrap(),
+            16
+        );
+        assert_eq!(
+            validate_cube_resolution("res", 32, 256, 4, 256 * 256 * 256 * 4).unwrap(),
+            32
+        );
+
+        assert!(validate_volume_spatial_params([f64::INFINITY, 0.0, 0.0], None, None, &[]).is_err());
+        assert!(validate_volume_spatial_params([0.0; 3], Some(f64::NAN), None, &[]).is_err());
+        assert!(validate_volume_spatial_params([0.0; 3], Some(-0.1), None, &[]).is_err());
+        assert!(validate_volume_spatial_params([0.0; 3], None, Some(0.0), &[]).is_err());
+        assert!(validate_volume_spatial_params([0.0; 3], None, Some(1e308), &[]).is_err());
+        assert!(validate_volume_spatial_params([1.5e308, 0.0, 0.0], None, Some(5e307), &[]).is_err());
+        assert!(
+            validate_volume_spatial_params([0.0; 3], None, None, &[("box_size", Some(1e308))])
+                .is_err()
+        );
+        assert!(
+            validate_volume_spatial_params([0.0; 3], Some(0.0), Some(100.0), &[("box_size", Some(200.0))])
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn superres_clipmap_and_remote_hf_reject_edge_cases_with_explicit_statuses() {
+        let dir = crate::test_temp::TestTempDir::new("cgs-r8-vol-edge");
+        let state = AppState::new("ui/dist", dir.path());
+        // Seed a cached remote HF cube to ensure unsafe object_id never hits it.
+        let cache_path = state
+            .cache
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "volumes/cgm-488530_nH.bin")
+            .unwrap();
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        std::fs::write(&cache_path, vec![0u8; 16 * 16 * 16 * 4]).unwrap();
+        let app = build_router(state);
+
+        // superres: 400 on invalid box_size, overflowing half_extent_kpc, zero/huge stride, bad fov/depth, control client_id
+        for payload in [
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"box_size":0.0}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"box_size":-5.0}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"box_size":1e308}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"target_kpc":[1.5e308,0.0,0.0],"half_extent_kpc":5e307}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":0,"height":16}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"stride":0}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"stride":17}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"fov_deg":0.0}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"fov_deg":180.0}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"depth_start_frac":0.8,"depth_end_frac":0.2}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"client_id":"bad\nid"}),
+            serde_json::json!({"demo_voronoi":true,"field":"nH","width":16,"height":16,"client_id":"a".repeat(129)}),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/local-viz/superres")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for superres payload={payload}"
+            );
+        }
+
+        // superres: 413 on width > MAX_SUPERRES_DIM
+        let too_wide = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"demo_voronoi":true,"field":"nH","width":2049,"height":16})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(too_wide.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // clipmap: 400/413 on invalid bounds; honest demo provenance on valid fallback
+        for (payload, expected_status) in [
+            (serde_json::json!({"demo_voronoi":true,"field":"nH","dim":0,"half_size_kpc":10.0}), StatusCode::BAD_REQUEST),
+            (serde_json::json!({"demo_voronoi":true,"field":"nH","dim":257,"half_size_kpc":10.0}), StatusCode::PAYLOAD_TOO_LARGE),
+            (serde_json::json!({"demo_voronoi":true,"field":"nH","dim":16,"half_size_kpc":0.0}), StatusCode::BAD_REQUEST),
+            (serde_json::json!({"demo_voronoi":true,"field":"nH","dim":16,"half_size_kpc":1e308}), StatusCode::BAD_REQUEST),
+            (serde_json::json!({"demo_voronoi":true,"field":"nH","dim":16,"center_kpc":[1.5e308,0.0,0.0],"half_size_kpc":5e307}), StatusCode::BAD_REQUEST),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/local-viz/clipmap")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), expected_status, "clipmap payload={payload}");
+        }
+
+        let demo_clipmap = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/clipmap")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"field":"nH","dim":16,"half_size_kpc":25.0}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(demo_clipmap.status(), StatusCode::OK);
+        assert_eq!(
+            demo_clipmap
+                .headers()
+                .get("x-cgs-source")
+                .and_then(|v| v.to_str().ok()),
+            Some("demo-voronoi-cgm")
+        );
+
+        // Positive control: safe object_id hits the seeded cache and reports hf-remote
+        let safe_remote = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "object_id": "cgm-488530",
+                            "scale": "CGM",
+                            "field": "nH",
+                            "resolution": 16,
+                            "encoding": "f32",
+                            "remote_hf": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(safe_remote.status(), StatusCode::OK);
+        assert_eq!(
+            safe_remote
+                .headers()
+                .get("x-cgs-source")
+                .and_then(|v| v.to_str().ok()),
+            Some("hf-remote")
+        );
+
+        // remote_hf shortcut ignores unsafe object_id values
+        for bad_oid in [
+            "cgm-488530?x=1",
+            "cgm-488530#frag",
+            "cgm-488530%2f..",
+            ".",
+            ".hidden",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "object_id": bad_oid,
+                                "scale": "CGM",
+                                "field": "nH",
+                                "resolution": 16,
+                                "encoding": "f32",
+                                "remote_hf": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(
+                resp.headers().get("x-cgs-source").and_then(|v| v.to_str().ok()),
+                Some("hf-remote"),
+                "unsafe object_id {bad_oid:?} must bypass remote_hf shortcut"
             );
         }
     }

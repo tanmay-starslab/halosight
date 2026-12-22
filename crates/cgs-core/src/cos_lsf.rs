@@ -43,6 +43,10 @@ const FFT_KERNEL_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// memory for pathological `dv_kms`.
 pub(crate) const MAX_CONVOLVE_RADIUS: usize = 1 << 14;
 
+/// Hard upper bound on `max_radius` in [`CosLsf::kernel`] / `kernel_radius` so `2 * radius + 1`
+/// cannot overflow `usize`/`isize` or request an unbounded allocation when callers pass `usize::MAX`.
+const MAX_SAFE_KERNEL_RADIUS: usize = 1 << 22;
+
 /// Instrument line spread function used in place of the Gaussian `c/R` kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -151,14 +155,22 @@ impl CosLsf {
     /// The radius is capped at `max_radius` grid pixels (the wings beyond are truncated and the
     /// kernel renormalised), so a tiny `dv_kms` cannot request an unbounded allocation.
     pub fn kernel(self, lambda_a: f64, dv_kms: f64, max_radius: usize) -> Vec<f64> {
-        if !lambda_a.is_finite() || !(dv_kms > 0.0 && dv_kms.is_finite()) {
+        if !(lambda_a > 0.0 && lambda_a.is_finite())
+            || !(dv_kms > 0.0 && dv_kms.is_finite())
+            || max_radius == 0
+        {
             return vec![1.0];
         }
         let t = self.table();
         let wl = &t.wavelengths;
         let lam = lambda_a.clamp(wl[0], wl[wl.len() - 1]);
         let hi = wl.partition_point(|&w| w < lam).clamp(1, wl.len() - 1);
-        let frac = ((lam - wl[hi - 1]) / (wl[hi] - wl[hi - 1])).clamp(0.0, 1.0);
+        let denom = wl[hi] - wl[hi - 1];
+        let frac = if denom > 0.0 {
+            ((lam - wl[hi - 1]) / denom).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let prof_len = 2 * HALF_PIX + 1;
         let col_lo = &t.columns[hi - 1];
         let col_hi = &t.columns[hi];
@@ -174,6 +186,9 @@ impl CosLsf {
         let pix_kms = t.disp_a / lam * C_KMS;
         let inv_pix_kms = 1.0 / pix_kms;
         let total = acc;
+        if !(total > 0.0 && total.is_finite() && inv_pix_kms.is_finite()) {
+            return vec![1.0];
+        }
         let area_below = |v_kms: f64| -> f64 {
             let x = v_kms * inv_pix_kms + HALF_PIX as f64 + 0.5;
             if x <= 0.0 {
@@ -186,9 +201,10 @@ impl CosLsf {
             cdf[i] + (x - i as f64) * prof[i]
         };
 
+        let capped_max = max_radius.min(MAX_SAFE_KERNEL_RADIUS);
         let radius = ((HALF_PIX as f64 + 0.5) * pix_kms / dv_kms)
             .ceil()
-            .clamp(1.0, max_radius.max(1) as f64) as isize;
+            .clamp(1.0, capped_max as f64) as isize;
         let klen = (2 * radius + 1) as usize;
         let mut kernel = Vec::with_capacity(klen);
         let half_dv = 0.5 * dv_kms;
@@ -196,7 +212,7 @@ impl CosLsf {
         let mut sum = 0.0_f64;
         for j in -radius..=radius {
             let next_area = area_below((j as f64) * dv_kms + half_dv);
-            let w = next_area - prev_area;
+            let w = (next_area - prev_area).max(0.0);
             kernel.push(w);
             sum += w;
             prev_area = next_area;
@@ -204,9 +220,9 @@ impl CosLsf {
         if !(sum > 0.0 && sum.is_finite()) {
             return vec![1.0];
         }
-        let inv_sum = 1.0 / sum;
+        // Divide directly by `sum` instead of multiplying by `1.0 / sum` so subnormal `sum` cannot overflow.
         for w in &mut kernel {
-            *w *= inv_sum;
+            *w /= sum;
         }
         kernel
     }
@@ -214,23 +230,28 @@ impl CosLsf {
     /// Kernel half-width in grid pixels for `lambda_a`, `dv_kms`, capped by `max_radius`.
     #[inline]
     pub(crate) fn kernel_radius(self, lambda_a: f64, dv_kms: f64, max_radius: usize) -> usize {
-        if !lambda_a.is_finite() || !(dv_kms > 0.0 && dv_kms.is_finite()) {
+        if !(lambda_a > 0.0 && lambda_a.is_finite())
+            || !(dv_kms > 0.0 && dv_kms.is_finite())
+            || max_radius == 0
+        {
             return 0;
         }
         let t = self.table();
         let wl = &t.wavelengths;
         let lam = lambda_a.clamp(wl[0], wl[wl.len() - 1]);
         let pix_kms = t.disp_a / lam * C_KMS;
+        let capped_max = max_radius.min(MAX_SAFE_KERNEL_RADIUS);
         ((HALF_PIX as f64 + 0.5) * pix_kms / dv_kms)
             .ceil()
-            .clamp(1.0, max_radius.max(1) as f64) as usize
+            .clamp(1.0, capped_max as f64) as usize
     }
 
     /// Whether [`Self::convolve`] uses the cached radix-2 FFT path for a grid of `n` pixels
     /// with spacing `dv_kms` at observed wavelength `lambda_a`.
     #[inline]
     pub(crate) fn uses_fft(self, n: usize, dv_kms: f64, lambda_a: f64) -> bool {
-        if n < 3 || !(dv_kms > 0.0 && dv_kms.is_finite()) || !lambda_a.is_finite() {
+        if n < 3 || !(dv_kms > 0.0 && dv_kms.is_finite()) || !(lambda_a > 0.0 && lambda_a.is_finite())
+        {
             return false;
         }
         let radius = self.kernel_radius(lambda_a, dv_kms, MAX_CONVOLVE_RADIUS);
@@ -254,7 +275,10 @@ impl CosLsf {
     pub fn convolve_into(self, flux: &[f64], dv_kms: f64, lambda_a: f64, out: &mut [f64]) {
         let n = flux.len();
         assert_eq!(out.len(), n, "CosLsf::convolve_into output length mismatch");
-        if n < 3 || !(dv_kms > 0.0 && dv_kms.is_finite()) || !lambda_a.is_finite() {
+        if n < 3
+            || !(dv_kms > 0.0 && dv_kms.is_finite())
+            || !(lambda_a > 0.0 && lambda_a.is_finite())
+        {
             out.copy_from_slice(flux);
             return;
         }
@@ -295,13 +319,20 @@ impl CosLsf {
         FFT_CACHE.with(|cell| {
             let mut cache_ref = cell.borrow_mut();
             let cache = &mut *cache_ref;
-            let entry = cache.get_or_insert(key, || {
+            // Degenerate ultra-fine `dv_kms` can collapse the CDF integral to `[1.0]` (`radius == 0`);
+            // return identity instead of panicking or caching a degenerate FFT entry.
+            let Some(entry) = cache.try_get_or_insert(key, || {
                 let kernel = self.kernel(lambda_a, dv_kms, MAX_CONVOLVE_RADIUS);
                 let actual_radius = kernel.len() / 2;
-                debug_assert_eq!(actual_radius, radius);
+                if actual_radius == 0 {
+                    return None;
+                }
                 let actual_fft_len = (n + 2 * actual_radius).next_power_of_two();
-                (kernel, actual_radius, actual_fft_len)
-            });
+                Some((kernel, actual_radius, actual_fft_len))
+            }) else {
+                out.copy_from_slice(flux);
+                return;
+            };
             convolve_fft_with_cached_kernel_into(
                 flux,
                 &entry,
@@ -317,13 +348,16 @@ impl CosLsf {
         flux: &[f64],
         dv_kms: f64,
         lambda_a: f64,
-        radius: usize,
+        _radius: usize,
         out: &mut [f64],
     ) {
         let n = flux.len();
         let kernel = self.kernel(lambda_a, dv_kms, MAX_CONVOLVE_RADIUS);
         let actual_radius = kernel.len() / 2;
-        debug_assert_eq!(actual_radius, radius);
+        if actual_radius == 0 {
+            out.copy_from_slice(flux);
+            return;
+        }
         let fft_len = (n + 2 * actual_radius).next_power_of_two();
         let plan = Radix2Plan::new(fft_len);
         let (k_re, k_im) = build_wrapped_kernel_spectrum(&kernel, &plan);
@@ -342,13 +376,16 @@ impl CosLsf {
     }
 
     /// FWHM of the tabulated core [km/s] at `lambda_a` (wings excluded).
-    /// Returns `f64::NAN` if `lambda_a` is non-finite.
+    /// Returns `f64::NAN` if `lambda_a` is non-positive, non-finite, or the kernel is degenerate.
     pub fn fwhm_kms(self, lambda_a: f64) -> f64 {
-        if !lambda_a.is_finite() {
+        if !(lambda_a > 0.0 && lambda_a.is_finite()) {
             return f64::NAN;
         }
         let dv = 0.05;
         let k = self.kernel(lambda_a, dv, 1 << 16);
+        if k.len() <= 1 {
+            return f64::NAN;
+        }
         let peak = k.iter().cloned().fold(0.0, f64::max);
         k.iter().filter(|&&w| w >= 0.5 * peak).count() as f64 * dv
     }
@@ -442,6 +479,10 @@ fn convolve_direct_with_kernel_into(
 ) {
     let n = flux.len();
     let klen = kernel.len();
+    if radius == 0 || klen <= 1 {
+        out.copy_from_slice(flux);
+        return;
+    }
     debug_assert_eq!(klen, 2 * radius + 1);
     debug_assert_eq!(out.len(), n);
 
@@ -612,6 +653,9 @@ impl CachedFftKernel {
 fn build_wrapped_kernel_spectrum(kernel: &[f64], plan: &Radix2Plan) -> (Vec<f64>, Vec<f64>) {
     let fft_len = plan.n;
     let klen = kernel.len();
+    if klen == 0 {
+        return (vec![0.0_f64; fft_len], vec![0.0_f64; fft_len]);
+    }
     // Place `k_rev[m] = kernel[klen - 1 - m]` in circular order so circular convolution on
     // the left-padded array `x[i + m] = flux[i + m - radius]` computes true convolution
     // `out[i] = sum_{k=-radius}^{+radius} flux[i - k] * kernel[k + radius]` without wrap-around:
@@ -663,17 +707,21 @@ impl FftCache {
         plan
     }
 
-    fn get_or_insert<F>(&mut self, key: FftKernelKey, build_kernel: F) -> Rc<CachedFftKernel>
+    fn try_get_or_insert<F>(
+        &mut self,
+        key: FftKernelKey,
+        build_kernel: F,
+    ) -> Option<Rc<CachedFftKernel>>
     where
-        F: FnOnce() -> (Vec<f64>, usize, usize),
+        F: FnOnce() -> Option<(Vec<f64>, usize, usize)>,
     {
         if let Some(pos) = self.kernels.iter().position(|e| e.key == key) {
             let entry = self.kernels.remove(pos);
             self.kernels.push(Rc::clone(&entry));
-            return entry;
+            return Some(entry);
         }
 
-        let (kernel, radius, fft_len) = build_kernel();
+        let (kernel, radius, fft_len) = build_kernel()?;
         let plan = self.get_or_build_plan(fft_len);
         let (k_re, k_im) = build_wrapped_kernel_spectrum(&kernel, &plan);
 
@@ -694,7 +742,7 @@ impl FftCache {
             }
             self.kernels.push(Rc::clone(&entry));
         }
-        entry
+        Some(entry)
     }
 }
 
@@ -1495,5 +1543,54 @@ mod tests {
                 "narrow-window pixel {i}: got {g}, expected {expected}"
             );
         }
+    }
+
+    #[test]
+    fn degenerate_kernels_and_non_positive_wavelength_never_panic() {
+        for lsf in [CosLsf::CosG130mLp4, CosLsf::CosG160mLp4] {
+            for bad_lam in [0.0, -1215.67, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(lsf.kernel(bad_lam, 2.0, 256), vec![1.0]);
+                assert_eq!(lsf.kernel_radius(bad_lam, 2.0, 256), 0);
+                assert!(!lsf.uses_fft(512, 2.0, bad_lam));
+                assert!(!lsf.table_covers(bad_lam));
+                assert!(!lsf.in_segment_gap(bad_lam));
+                assert!(lsf.fwhm_kms(bad_lam).is_nan());
+                let flux = vec![0.4, 0.8, 1.0, 0.6];
+                assert_eq!(lsf.convolve(&flux, 2.0, bad_lam), flux);
+            }
+            assert_eq!(lsf.kernel(1300.0, 2.0, 0), vec![1.0]);
+            assert_eq!(lsf.kernel_radius(1300.0, 2.0, 0), 0);
+            // Overflowing dv_kms + usize::MAX cap must stay bounded and return identity.
+            assert_eq!(lsf.kernel(1300.0, 1e-320, usize::MAX), vec![1.0]);
+            assert_eq!(lsf.kernel_radius(1300.0, 1e-320, usize::MAX), MAX_SAFE_KERNEL_RADIUS);
+        }
+
+        // Regression: ultra-fine dv_kms collapses the CDF integral to `[1.0]` (`actual_radius == 0`)
+        // on the FFT-eligible branch; must return identity cleanly without panicking or caching.
+        std::thread::spawn(|| {
+            let lsf = CosLsf::CosG130mLp4;
+            let flux = synthetic_asymmetric_flux(256);
+            for tiny_dv in [1e-18, f64::MIN_POSITIVE] {
+                assert!(lsf.uses_fft(flux.len(), tiny_dv, 1260.4));
+                let out = lsf.convolve(&flux, tiny_dv, 1260.4);
+                assert_eq!(out, flux);
+            }
+            FFT_CACHE.with(|cell| {
+                let cache = cell.borrow();
+                assert!(cache.kernels.is_empty(), "degenerate kernel must not be cached");
+                assert!(cache.plans.is_empty(), "degenerate plan must not be cached");
+            });
+
+            // Uncached FFT branch (n == FFT_MAX_CACHED_LEN) with degenerate dv_kms also returns identity.
+            let big_flux = vec![0.5_f64; FFT_MAX_CACHED_LEN];
+            let mut big_out = vec![0.0_f64; FFT_MAX_CACHED_LEN];
+            lsf.convolve_into(&big_flux, 1e-18, 1260.4, &mut big_out);
+            assert_eq!(big_out, big_flux);
+
+            // Empty flux returns empty output without panicking.
+            assert!(lsf.convolve(&[], 2.0, 1260.4).is_empty());
+        })
+        .join()
+        .expect("degenerate cos_lsf test thread panicked");
     }
 }
