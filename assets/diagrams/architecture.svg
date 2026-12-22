@@ -1,138 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-labelledby="arch-title arch-desc">
-  <title id="arch-title">HaloSight System Architecture</title>
-  <desc id="arch-desc">Four-tier architecture showing Tauri and Browser UI, cgs-server Tokio and Axum HTTP/WebSocket layer, pure-Rust cgs-core astrophysical compute engine with embedded CLOUDY c17.03/c23.01 LUTs and COS LSF tables, and local HDF5/FITS/NPZ plus Hugging Face SSD cache storage.</desc>
-  <defs>
-    <marker id="arr-gold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#d9a441"/>
-    </marker>
-    <marker id="arr-stone" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
-      <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#a1a1aa"/>
-    </marker>
-  </defs>
-
-  <!-- Canvas Background -->
-  <rect x="1" y="1" width="1118" height="428" rx="14" fill="#0e0e11" stroke="#2a2a30" stroke-width="1.5"/>
-
-  <!-- Header -->
-  <text x="26" y="32" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12" font-weight="600" letter-spacing="1.4">SYSTEM ARCHITECTURE | HALOSIGHT</text>
-  <text x="1094" y="32" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" text-anchor="end">Pure Rust cgs-core + Tokio/Axum + WebGL2 / Tauri 2.0</text>
-  <line x1="24" y1="44" x2="1096" y2="44" stroke="#2a2a30" stroke-width="1"/>
-
-  <!-- Column 1: Clients & Native Shell -->
-  <g transform="translate(24, 62)">
-    <rect x="0" y="0" width="224" height="342" rx="10" fill="#131318" stroke="#2a2a30" stroke-width="1.2"/>
-    <text x="14" y="24" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1">1. CLIENTS AND SHELL</text>
-
-    <rect x="14" y="38" width="196" height="64" rx="8" fill="#15151a" stroke="#d9a441" stroke-width="1.1"/>
-    <text x="26" y="59" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Tauri 2.0 + Browser UI</text>
-    <text x="26" y="77" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">ui/ (Vite 6 + TS + WebGL2)</text>
-    <text x="26" y="92" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">macOS | Windows | Linux</text>
-
-    <rect x="14" y="116" width="196" height="60" rx="8" fill="#15151a" stroke="#2a2a30" stroke-width="1.1"/>
-    <text x="26" y="137" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Unified 3D Stage</text>
-    <text x="26" y="154" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">portals/unified3d/ GLSL3</text>
-    <text x="26" y="168" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">5-level L0-L4 + Stars + Dust</text>
-
-    <rect x="14" y="190" width="196" height="60" rx="8" fill="#15151a" stroke="#2a2a30" stroke-width="1.1"/>
-    <text x="26" y="211" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Python / Jupyter / MCP</text>
-    <text x="26" y="228" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">scripts/cgs_live_client.py</text>
-    <text x="26" y="242" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">JSON-RPC 2.0 live control</text>
-
-    <rect x="14" y="264" width="196" height="62" rx="8" fill="#15151a" stroke="#2a2a30" stroke-width="1.1"/>
-    <text x="26" y="285" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Native CLI (cgs-cli)</text>
-    <text x="26" y="302" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">serve | raycast | radial-stats</text>
-    <text x="26" y="316" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">bench | --latex --csv --json</text>
-  </g>
-
-  <!-- Column 2: cgs-server -->
-  <g transform="translate(284, 62)">
-    <rect x="0" y="0" width="248" height="342" rx="10" fill="#131318" stroke="#2a2a30" stroke-width="1.2"/>
-    <text x="14" y="24" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1">2. cgs-server (AXUM + TOKIO)</text>
-
-    <rect x="14" y="38" width="220" height="92" rx="8" fill="#15151a" stroke="#d9a441" stroke-width="1.1"/>
-    <text x="26" y="59" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Physics and Viz REST API</text>
-    <text x="26" y="77" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">/api/ray/cast  /api/ray/bundle</text>
-    <text x="26" y="92" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">/api/volume/*  /api/local-viz/*</text>
-    <text x="26" y="107" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">/api/cloudy/*  /api/kinematics/*</text>
-    <text x="26" y="122" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">/api/simulation/{inspect,open}</text>
-
-    <rect x="14" y="144" width="220" height="84" rx="8" fill="#15151a" stroke="#2a2a30" stroke-width="1.1"/>
-    <text x="26" y="165" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">WebSocket Control Plane</text>
-    <text x="26" y="183" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">/ws/live (JSON-RPC 2.0)</text>
-    <text x="26" y="198" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">/ws/telemetry (1 Hz, 0.19 ms)</text>
-    <text x="26" y="213" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">Monotonic sequence guard</text>
-
-    <rect x="14" y="242" width="220" height="84" rx="8" fill="#15151a" stroke="#2a2a30" stroke-width="1.1"/>
-    <text x="26" y="263" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Local SSD HF Cache Proxy</text>
-    <text x="26" y="281" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">/api/hf-cache  /api/hosted/*</text>
-    <text x="26" y="296" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">X-CGS-Cache: HIT (&lt; 1 ms)</text>
-    <text x="26" y="311" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">TNGS v1/v2 binary decoder</text>
-  </g>
-
-  <!-- Column 3: cgs-core -->
-  <g transform="translate(568, 62)">
-    <rect x="0" y="0" width="268" height="342" rx="10" fill="#131318" stroke="#d9a441" stroke-width="1.25"/>
-    <text x="14" y="24" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1">3. cgs-core (PURE RUST)</text>
-
-    <rect x="14" y="38" width="240" height="52" rx="7" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
-    <text x="26" y="57" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">SALSA Voronoi Raycaster</text>
-    <text x="26" y="74" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8">kiddo KD-tree + rayon | los_profile</text>
-
-    <rect x="14" y="98" width="240" height="52" rx="7" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
-    <text x="26" y="117" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">FP64 Weideman Voigt + CoG</text>
-    <text x="26" y="134" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8">16 ions | W_r, dv_90, COS LSF</text>
-
-    <rect x="14" y="158" width="240" height="52" rx="7" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
-    <text x="26" y="177" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">Embedded CLOUDY + COS LSF</text>
-    <text x="26" y="194" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8">c17/c23 ions + emiss + cos_lsf</text>
-
-    <rect x="14" y="218" width="240" height="52" rx="7" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
-    <text x="26" y="237" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">TEMET Voxelizer + 3D ROI</text>
-    <text x="26" y="254" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8">5-level L0-L4 | 12 SB | n x n bundle</text>
-
-    <rect x="14" y="278" width="240" height="50" rx="7" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
-    <text x="26" y="297" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">Zero-C-Dep Multi-Format IO</text>
-    <text x="26" y="314" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8">FITS 3D | NPZ | CGS1 | .cgs-idx</text>
-  </g>
-
-  <!-- Column 4: Data & Cache -->
-  <g transform="translate(872, 62)">
-    <rect x="0" y="0" width="224" height="342" rx="10" fill="#131318" stroke="#2a2a30" stroke-width="1.2"/>
-    <text x="14" y="24" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="1">4. DATA AND CACHE</text>
-
-    <rect x="14" y="38" width="196" height="134" rx="8" fill="#15151a" stroke="#2a2a30" stroke-width="1.1"/>
-    <text x="26" y="60" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">Local Simulations</text>
-    <text x="26" y="80" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">HDF5 / Multi-file Snapdirs</text>
-    <text x="26" y="96" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">via hdf5_mmap_bridge.py</text>
-    <text x="26" y="114" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">AREPO | GIZMO | SIMBA</text>
-    <text x="26" y="129" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">EAGLE | SWIFT | Athena++</text>
-    <text x="26" y="144" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">Pure-Rust FITS 3D + NPZ</text>
-    <text x="26" y="159" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">eEOS T_cold = 10^3 K</text>
-
-    <rect x="14" y="190" width="196" height="136" rx="8" fill="#15151a" stroke="#d9a441" stroke-width="1.1"/>
-    <text x="26" y="212" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">HF 905-Object Atlases</text>
-    <text x="26" y="232" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">ISM (10) | CGM (507)</text>
-    <text x="26" y="247" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">ICM (382) | IGM (6)</text>
-    <text x="26" y="266" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">5-level 256^3 cubes +</text>
-    <text x="26" y="281" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">TNGS s/&lt;sid&gt;.bin spectra</text>
-    <text x="26" y="302" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">Local SSD Persistent Cache</text>
-    <text x="26" y="316" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9">~/.cache/cosmic-gas-studio/</text>
-  </g>
-
-  <!-- Connecting Arrows -->
-  <g fill="none" stroke-width="1.6">
-    <!-- Clients <-> cgs-server -->
-    <line x1="234" y1="132" x2="294" y2="132" stroke="#d9a441" marker-end="url(#arr-gold)" marker-start="url(#arr-gold)"/>
-    <line x1="234" y1="208" x2="294" y2="208" stroke="#a1a1aa" marker-end="url(#arr-stone)" marker-start="url(#arr-stone)"/>
-    <line x1="234" y1="282" x2="294" y2="262" stroke="#d9a441" marker-end="url(#arr-gold)" marker-start="url(#arr-gold)"/>
-    <!-- CLI -> cgs-core (bottom bypass) -->
-    <path d="M 234 356 L 266 356 L 266 414 L 552 414 L 552 365 L 578 365" stroke="#a1a1aa" stroke-dasharray="4 3" marker-end="url(#arr-stone)"/>
-    <!-- cgs-server <-> cgs-core -->
-    <line x1="518" y1="146" x2="578" y2="146" stroke="#d9a441" marker-end="url(#arr-gold)" marker-start="url(#arr-gold)"/>
-    <line x1="518" y1="246" x2="578" y2="246" stroke="#a1a1aa" marker-end="url(#arr-stone)"/>
-    <!-- cgs-core <-> Local Storage -->
-    <line x1="822" y1="166" x2="882" y2="166" stroke="#d9a441" marker-end="url(#arr-gold)" marker-start="url(#arr-gold)"/>
-    <!-- Proxy <-> HF Cache (curved below cgs-core) -->
-    <path d="M 518 352 L 544 352 L 544 416 L 854 416 L 854 328 L 882 328" stroke="#d9a441" marker-end="url(#arr-gold)" marker-start="url(#arr-gold)"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 452" width="1120" height="452" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<title id="t">HaloSight architecture</title>
+<desc id="d">Four columns. Desktop app, browser UI, command line and Python clients call cgs-server, which calls the cgs-core engine with CLOUDY c17.03 and c23.01 tables, which reads local snapshots, hosted data (HF 905-Object Atlases: ISM (10), CGM (507), ICM (382), IGM (6)) and the local cache. The command line also works without a running server. Labs run upstream tools in Python environments.</desc>
+<rect x="1" y="1" width="1118" height="450" rx="14" fill="#0e0e11" stroke="#34343c" stroke-width="1.5"/>
+<defs><marker id="m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9z" fill="#d9a441"/></marker></defs>
+<text x="26" y="42" font-size="17" font-weight="700" fill="#d9a441">You use</text>
+<rect x="22" y="60" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="37" y="91" font-size="18" font-weight="600" fill="#f4f4f5">Desktop app</text><text x="37" y="115" font-size="15" fill="#b4b4be">Tauri 2</text>
+<rect x="22" y="148" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="37" y="179" font-size="18" font-weight="600" fill="#f4f4f5">Browser UI</text><text x="37" y="203" font-size="15" fill="#b4b4be">TypeScript, WebGL2</text>
+<rect x="22" y="236" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="37" y="267" font-size="18" font-weight="600" fill="#f4f4f5">Command line</text><text x="37" y="291" font-size="15" fill="#b4b4be">cgs: raycast, maps, survey</text>
+<rect x="22" y="324" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="37" y="355" font-size="18" font-weight="600" fill="#f4f4f5">Python and MCP</text><text x="37" y="379" font-size="15" fill="#b4b4be">SDK, notebooks, agents</text>
+<path d="M268 229 H295" stroke="#d9a441" stroke-width="2" marker-end="url(#m)"/>
+<text x="304" y="42" font-size="17" font-weight="700" fill="#d9a441">cgs-server (Rust, Axum)</text>
+<rect x="300" y="60" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="315" y="91" font-size="18" font-weight="600" fill="#f4f4f5">Spectra</text><text x="315" y="115" font-size="15" fill="#b4b4be">/api/ray, /api/hosted/raycast</text>
+<rect x="300" y="148" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="315" y="179" font-size="18" font-weight="600" fill="#f4f4f5">2D maps</text><text x="315" y="203" font-size="15" fill="#b4b4be">/api/maps, jobs when large</text>
+<rect x="300" y="236" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="315" y="267" font-size="18" font-weight="600" fill="#f4f4f5">Labs</text><text x="315" y="291" font-size="15" fill="#b4b4be">/api/toolkits, /api/labs</text>
+<rect x="300" y="324" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="315" y="355" font-size="18" font-weight="600" fill="#f4f4f5">Live control</text><text x="315" y="379" font-size="15" fill="#b4b4be">/ws/live, JSON-RPC 2.0</text>
+<path d="M546 229 H573" stroke="#d9a441" stroke-width="2" marker-end="url(#m)"/>
+<text x="582" y="42" font-size="17" font-weight="700" fill="#d9a441">cgs-core (Rust)</text>
+<rect x="578" y="60" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="593" y="91" font-size="18" font-weight="600" fill="#f4f4f5">Ray casting</text><text x="593" y="115" font-size="15" fill="#b4b4be">nearest native cell, k-d tree</text>
+<rect x="578" y="148" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="593" y="179" font-size="18" font-weight="600" fill="#f4f4f5">Voigt profiles</text><text x="593" y="203" font-size="15" fill="#b4b4be">16 ions, COS line spread</text>
+<rect x="578" y="236" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="593" y="267" font-size="18" font-weight="600" fill="#f4f4f5">Ionization</text><text x="593" y="291" font-size="15" fill="#b4b4be">CLOUDY c17.03 and c23.01</text>
+<rect x="578" y="324" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="593" y="355" font-size="18" font-weight="600" fill="#f4f4f5">Deposition</text><text x="593" y="379" font-size="15" fill="#b4b4be">2D maps and 3D cubes</text>
+<path d="M824 229 H851" stroke="#d9a441" stroke-width="2" marker-end="url(#m)"/>
+<text x="860" y="42" font-size="17" font-weight="700" fill="#d9a441">Data</text>
+<rect x="856" y="60" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="871" y="91" font-size="18" font-weight="600" fill="#f4f4f5">Your snapshots</text><text x="871" y="115" font-size="15" fill="#b4b4be">HDF5 via Python, FITS, NPZ</text>
+<rect x="856" y="148" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="871" y="179" font-size="18" font-weight="600" fill="#f4f4f5">Hosted data</text><text x="871" y="203" font-size="15" fill="#b4b4be">cells, cubes, spectra</text>
+<rect x="856" y="236" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="871" y="267" font-size="18" font-weight="600" fill="#f4f4f5">Local cache</text><text x="871" y="291" font-size="15" fill="#b4b4be">hosted files kept on disk</text>
+<rect x="856" y="324" width="242" height="74" rx="10" fill="#19191e" stroke="#34343c"/><text x="871" y="355" font-size="18" font-weight="600" fill="#f4f4f5">Upstream tools</text><text x="871" y="379" font-size="15" fill="#b4b4be">Python environments for labs</text>
+<text x="560.0" y="440" font-size="14" text-anchor="middle" fill="#b4b4be">Hosted data: ISM (10), CGM (507), ICM (382), IGM (6). The command line also works without a running server.</text>
 </svg>
