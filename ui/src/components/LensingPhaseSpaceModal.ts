@@ -7,6 +7,7 @@ import { safeFixed, safeLog10Fixed, safeRoundLocale, safeScaledFixed } from '../
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
@@ -202,7 +203,69 @@ const CMAP_MU_SIGNED: readonly RgbStop[] = [
   [255, 236, 154],
 ];
 
+export const LENS_Z_MIN = 0.05;
+export const LENS_Z_MAX = 1.2;
+export const SOURCE_Z_MIN = 0.4;
+export const SOURCE_Z_MAX = 4.0;
+export const MIN_LENSING_Z_GAP = 0.15;
+
+export function clampLensingRedshifts(
+  rawLens: unknown,
+  rawSource: unknown,
+  fallback: { zLens: number; zSource: number } = { zLens: 0.3, zSource: 1.5 },
+  opts?: { autoBumpSource?: boolean },
+): { zLens: number; zSource: number } {
+  const safeFallbackLens =
+    typeof fallback.zLens === 'number' && Number.isFinite(fallback.zLens)
+      ? Math.max(LENS_Z_MIN, Math.min(LENS_Z_MAX, fallback.zLens))
+      : 0.3;
+  const safeFallbackSource =
+    typeof fallback.zSource === 'number' && Number.isFinite(fallback.zSource)
+      ? Math.max(SOURCE_Z_MIN, Math.min(SOURCE_Z_MAX, fallback.zSource))
+      : 1.5;
+  const parsedLens = typeof rawLens === 'number' ? rawLens : Number(rawLens);
+  const zLens = Number.isFinite(parsedLens)
+    ? Math.max(LENS_Z_MIN, Math.min(LENS_Z_MAX, parsedLens))
+    : safeFallbackLens;
+
+  const parsedSource = typeof rawSource === 'number' ? rawSource : Number(rawSource);
+  let zSource = Number.isFinite(parsedSource) ? parsedSource : safeFallbackSource;
+  const minSource = Math.max(SOURCE_Z_MIN, zLens + MIN_LENSING_Z_GAP);
+  if (opts?.autoBumpSource && zSource <= zLens + MIN_LENSING_Z_GAP) {
+    zSource = Math.min(SOURCE_Z_MAX, Number((zLens + 0.2).toFixed(2)));
+  }
+  zSource = Math.max(minSource, Math.min(SOURCE_Z_MAX, zSource));
+  return { zLens, zSource };
+}
+
+function clampUnitFinite(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+function sanitizeFilenamePart(raw: unknown): string {
+  const cleaned = String(raw ?? 'export')
+    .trim()
+    .replace(/[^a-zA-Z0-9_-]+/g, '_');
+  return cleaned.length > 0 ? cleaned : 'export';
+}
+
+function readHttpErrorMessage(errBody: unknown, statusText: string, status: number): string {
+  if (errBody && typeof errBody === 'object' && !Array.isArray(errBody)) {
+    const msg = (errBody as { error?: unknown }).error;
+    if (typeof msg === 'string' && msg.trim().length > 0) return msg.trim();
+  }
+  return statusText.trim().length > 0 ? statusText.trim() : `HTTP ${status}`;
+}
+
 function downloadBlobFile(filename: string, blob: Blob): void {
+  if (
+    typeof document === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return;
+  }
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -210,13 +273,15 @@ function downloadBlobFile(filename: string, blob: Blob): void {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => {
+    if (typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  }, 1000);
 }
 
-let stylesInjected = false;
 function ensureStyles(): void {
-  if (stylesInjected || typeof document === 'undefined') return;
-  stylesInjected = true;
+  if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('cgs-lensing-phase-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-lensing-phase-styles';
@@ -762,13 +827,16 @@ export class LensingPhaseSpaceModal {
     this._rovingTablistCleanups = [];
   }
   private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubBackdropGuard: (() => void) | null = null;
+  private _boundWindow: (Window & typeof globalThis) | null = null;
+  private drawRafId: number | null = null;
   readonly el: HTMLElement;
   private readonly opts: LensingPhaseSpaceModalOptions;
   private openState = false;
   private unsubStore: (() => void) | null = null;
   private readonly onWindowResize = (): void => {
-    if (this.openState) {
-      requestAnimationFrame(() => this.drawActiveCanvases());
+    if (!this.destroyed && this.openState) {
+      this.scheduleDrawActiveCanvases();
     }
   };
   private activeTab: LensingPhaseModalTab = 'lensing';
@@ -807,14 +875,51 @@ export class LensingPhaseSpaceModal {
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop lp-backdrop';
     this.el.dataset.modal = 'lensing-phase-space';
+    this.el.setAttribute('aria-hidden', 'true');
     this.renderShell();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openState && changed.has('theme')) {
-        requestAnimationFrame(() => this.drawActiveCanvases());
+      if (!this.destroyed && this.openState && changed.has('theme')) {
+        this.scheduleDrawActiveCanvases();
       }
     });
-    window.addEventListener('resize', this.onWindowResize);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      this._boundWindow = window;
+      window.addEventListener('resize', this.onWindowResize);
+    }
+  }
+
+  private scheduleDrawActiveCanvases(): void {
+    if (this.destroyed || !this.openState) return;
+    if (this.drawRafId != null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.drawRafId);
+      }
+      this.drawRafId = null;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.drawRafId = requestAnimationFrame(() => {
+        this.drawRafId = null;
+        if (this.destroyed || !this.openState) return;
+        this.drawActiveCanvases();
+      });
+    } else {
+      this.drawActiveCanvases();
+    }
+  }
+
+  private clearLensDebounceTimer(markPending: boolean): void {
+    if (this.lensDebounceTimer != null) {
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.lensDebounceTimer);
+      } else {
+        clearTimeout(this.lensDebounceTimer);
+      }
+      this.lensDebounceTimer = null;
+      if (markPending) {
+        this.pendingLensRefresh = true;
+      }
+    }
   }
 
   isOpen(): boolean {
@@ -822,17 +927,38 @@ export class LensingPhaseSpaceModal {
   }
 
   open(initialTab?: LensingPhaseModalTab): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (initialTab) {
-      this.activeTab = initialTab;
+    if (this.destroyed) return;
+    const validTab =
+      initialTab === 'lensing' || initialTab === 'phase-space' ? initialTab : undefined;
+    if (this.openState) {
+      if (validTab && validTab !== this.activeTab) {
+        this.clearLensDebounceTimer(false);
+        this.activeTab = validTab;
+        this.errorMsg = null;
+        this.syncTabButtons();
+        this.renderSubbar();
+        void this.ensureActiveTabData();
+      }
+      return;
+    }
+    if (validTab) {
+      this.activeTab = validTab;
     }
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (!this.destroyed && this.openState) {
+          this.close();
+        }
+      },
+    })).activate();
     uisfx.play('popover-open');
     this.syncTabButtons();
     this.renderSubbar();
     void this.ensureActiveTabData();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   private destroyed = false;
@@ -862,16 +988,20 @@ export class LensingPhaseSpaceModal {
   close(options: { silent?: boolean } = {}): void {
     this._unbindRovingTablists();
     this.abortPendingRequests();
-    if (this.lensDebounceTimer !== null) {
-      window.clearTimeout(this.lensDebounceTimer);
-      this.lensDebounceTimer = null;
-      this.pendingLensRefresh = true;
+    this.clearLensDebounceTimer(this.openState && !this.destroyed);
+    if (this.drawRafId != null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.drawRafId);
+      }
+      this.drawRafId = null;
     }
+    this.hoveredSat = null;
+    this.releaseSourceDragLock();
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
     this.openState = false;
-    this.releaseSourceDragLock();
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     if (!options.silent) {
       uisfx.play('popover-close');
       this.opts.onClose?.();
@@ -880,28 +1010,40 @@ export class LensingPhaseSpaceModal {
 
   destroy(): void {
     this.destroyed = true;
+    this.openState = false;
+    this.pendingLensRefresh = false;
+    this.hoveredSat = null;
+    this.lastMapRect = null;
     this.releaseSourceDragLock();
     this._unbindRovingTablists();
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = null;
     this.abortPendingRequests();
-    if (this.lensDebounceTimer !== null) {
-      window.clearTimeout(this.lensDebounceTimer);
-      this.lensDebounceTimer = null;
+    this.clearLensDebounceTimer(false);
+    if (this.drawRafId != null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.drawRafId);
+      }
+      this.drawRafId = null;
     }
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    window.removeEventListener('resize', this.onWindowResize);
+    const win = this._boundWindow ?? (typeof window !== 'undefined' ? window : null);
+    win?.removeEventListener?.('resize', this.onWindowResize);
+    this._boundWindow = null;
     this.unsubStore?.();
     this.unsubStore = null;
     this.el.remove();
   }
 
   private isLightTheme(): boolean {
+    if (typeof document === 'undefined' || !document.documentElement) return false;
     return document.documentElement.dataset.theme === 'light';
   }
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="lp-card" role="dialog" aria-modal="true" aria-label="Gravitational Lensing and Cluster Phase-Space Lab">
+      <div class="lp-card" role="dialog" aria-modal="true" aria-label="Gravitational Lensing and Cluster Phase-Space Lab" tabindex="-1">
         <div class="lp-header">
           <div class="lp-title-group">
             <span class="lp-icon-badge" aria-hidden="true">${iconSvg('morph-web', 14)}</span>
@@ -910,16 +1052,16 @@ export class LensingPhaseSpaceModal {
           </div>
           <div class="lp-header-right">
             <div class="lp-seg" role="tablist" aria-label="Lab Tabs">
-              <button class="lp-seg-btn active" role="tab" tabindex="0" data-tab="lensing" data-cursor="pointer">Gravitational Lensing</button>
-              <button class="lp-seg-btn" role="tab" tabindex="-1" data-tab="phase-space" data-cursor="pointer">Cluster Phase-Space (Rhee+17)</button>
+              <button type="button" id="lp-tab-lensing" class="lp-seg-btn active" role="tab" aria-selected="true" aria-controls="lp-tabpanel" tabindex="0" data-tab="lensing" data-cursor="pointer">Gravitational Lensing</button>
+              <button type="button" id="lp-tab-phase-space" class="lp-seg-btn" role="tab" aria-selected="false" aria-controls="lp-tabpanel" tabindex="-1" data-tab="phase-space" data-cursor="pointer">Cluster Phase-Space (Rhee+17)</button>
             </div>
-            <button class="lp-btn" data-action="close" data-cursor="pointer" data-tooltip="Close (Esc)" aria-label="Close modal">
+            <button type="button" class="lp-btn" data-action="close" data-cursor="pointer" data-tooltip="Close (Esc)" aria-label="Close modal">
               ${iconSvg('close', 13)}
             </button>
           </div>
         </div>
         <div class="lp-subbar" data-slot="subbar"></div>
-        <div class="lp-body" data-slot="body">
+        <div id="lp-tabpanel" class="lp-body" role="tabpanel" aria-labelledby="lp-tab-lensing" data-slot="body">
           ${renderSkeletonCardStack({
             label: 'Computing gravitational lensing maps',
             cards: [
@@ -936,19 +1078,22 @@ export class LensingPhaseSpaceModal {
     this.subbarEl = this.el.querySelector('[data-slot="subbar"]')!;
     this.bodyEl = this.el.querySelector('[data-slot="body"]')!;
 
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
+    this._unsubBackdropGuard = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) {
         this.close();
       }
     });
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       this.close();
     });
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const tab = btn.dataset.tab as LensingPhaseModalTab;
-        if (tab && tab !== this.activeTab) {
+        if ((tab === 'lensing' || tab === 'phase-space') && tab !== this.activeTab) {
           uisfx.play('click');
+          this.clearLensDebounceTimer(false);
           this.activeTab = tab;
           this.errorMsg = null;
           this.syncTabButtons();
@@ -960,33 +1105,46 @@ export class LensingPhaseSpaceModal {
   }
 
   private syncTabButtons(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (btn) => btn.dataset.tab === this.activeTab,
+    );
+    if (this.bodyEl) {
+      this.bodyEl.setAttribute(
+        'aria-labelledby',
+        this.activeTab === 'phase-space' ? 'lp-tab-phase-space' : 'lp-tab-lensing',
+      );
+    }
   }
 
   private renderSubbar(): void {
+    if (this.destroyed || !this.subbarEl) return;
     if (this.activeTab === 'lensing') {
+      const clamped = clampLensingRedshifts(this.zLens, this.zSource);
+      this.zLens = clamped.zLens;
+      this.zSource = clamped.zSource;
       this.subbarEl.innerHTML = `
         <div class="lp-controls-row">
           <div class="lp-seg" role="group" aria-label="Lens preset">
-            <button class="lp-seg-btn ${this.lensingPreset === 'cluster_macs_nfw' ? 'active' : ''}" data-lens-preset="cluster_macs_nfw" data-cursor="pointer">TNG-Cluster Strong Lens</button>
-            <button class="lp-seg-btn ${this.lensingPreset === 'galaxy_sie_lens' ? 'active' : ''}" data-lens-preset="galaxy_sie_lens" data-cursor="pointer">SIE Galaxy Lens</button>
-            <button class="lp-seg-btn ${this.lensingPreset === 'active' ? 'active' : ''}" data-lens-preset="active" data-cursor="pointer">Active Snapshot</button>
+            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'cluster_macs_nfw' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'cluster_macs_nfw' ? 'true' : 'false'}" data-lens-preset="cluster_macs_nfw" data-cursor="pointer">TNG-Cluster Strong Lens</button>
+            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'galaxy_sie_lens' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'galaxy_sie_lens' ? 'true' : 'false'}" data-lens-preset="galaxy_sie_lens" data-cursor="pointer">SIE Galaxy Lens</button>
+            <button type="button" class="lp-seg-btn ${this.lensingPreset === 'active' ? 'active' : ''}" aria-pressed="${this.lensingPreset === 'active' ? 'true' : 'false'}" data-lens-preset="active" data-cursor="pointer">Active Snapshot</button>
           </div>
           <label class="lp-slider-group">
             <span>${formatMathHtml('$z_l$')}</span>
-            <input type="range" min="0.05" max="1.20" step="0.05" value="${this.zLens.toFixed(2)}" data-slider="zl" />
+            <input type="range" min="0.05" max="1.20" step="0.05" value="${this.zLens.toFixed(2)}" data-slider="zl" aria-label="Lens redshift" />
             <span class="lp-mono-val" data-val="zl">${this.zLens.toFixed(2)}</span>
           </label>
           <label class="lp-slider-group">
             <span>${formatMathHtml('$z_s$')}</span>
-            <input type="range" min="0.40" max="4.00" step="0.10" value="${this.zSource.toFixed(2)}" data-slider="zs" />
+            <input type="range" min="0.40" max="4.00" step="0.10" value="${this.zSource.toFixed(2)}" data-slider="zs" aria-label="Source redshift" />
             <span class="lp-mono-val" data-val="zs">${this.zSource.toFixed(2)}</span>
           </label>
           <div class="lp-seg" role="group" aria-label="Lensing map layer">
-            <button class="lp-seg-btn ${this.mapLayer === 'lensed_arc' ? 'active' : ''}" data-layer="lensed_arc" data-cursor="pointer">Mock JWST Arcs</button>
-            <button class="lp-seg-btn ${this.mapLayer === 'kappa' ? 'active' : ''}" data-layer="kappa" data-cursor="pointer">${formatMathHtml('Convergence $\\kappa$')}</button>
-            <button class="lp-seg-btn ${this.mapLayer === 'gamma' ? 'active' : ''}" data-layer="gamma" data-cursor="pointer">${formatMathHtml('Shear $|\\gamma|$')}</button>
-            <button class="lp-seg-btn ${this.mapLayer === 'mu' ? 'active' : ''}" data-layer="mu" data-cursor="pointer">${formatMathHtml('Mag $|\\mu|$')}</button>
+            <button type="button" class="lp-seg-btn ${this.mapLayer === 'lensed_arc' ? 'active' : ''}" aria-pressed="${this.mapLayer === 'lensed_arc' ? 'true' : 'false'}" data-layer="lensed_arc" data-cursor="pointer">Mock JWST Arcs</button>
+            <button type="button" class="lp-seg-btn ${this.mapLayer === 'kappa' ? 'active' : ''}" aria-pressed="${this.mapLayer === 'kappa' ? 'true' : 'false'}" data-layer="kappa" data-cursor="pointer">${formatMathHtml('Convergence $\\kappa$')}</button>
+            <button type="button" class="lp-seg-btn ${this.mapLayer === 'gamma' ? 'active' : ''}" aria-pressed="${this.mapLayer === 'gamma' ? 'true' : 'false'}" data-layer="gamma" data-cursor="pointer">${formatMathHtml('Shear $|\\gamma|$')}</button>
+            <button type="button" class="lp-seg-btn ${this.mapLayer === 'mu' ? 'active' : ''}" aria-pressed="${this.mapLayer === 'mu' ? 'true' : 'false'}" data-layer="mu" data-cursor="pointer">${formatMathHtml('Mag $|\\mu|$')}</button>
           </div>
           <label class="lp-check-lbl" data-cursor="pointer">
             <input type="checkbox" data-toggle="crit" ${this.showCriticalCurves ? 'checked' : ''} />
@@ -994,17 +1152,22 @@ export class LensingPhaseSpaceModal {
           </label>
         </div>
         <div class="lp-controls-row">
-          <button class="lp-btn" data-export="lensing-fits" data-cursor="pointer">${iconSvg('download', 12)}<span>FITS</span></button>
-          <button class="lp-btn" data-export="lensing-csv" data-cursor="pointer">${iconSvg('download', 12)}<span>CSV</span></button>
-          <button class="lp-btn" data-export="lensing-latex" data-cursor="pointer"><span>ApJ LaTeX</span></button>
+          <button type="button" class="lp-btn" data-export="lensing-fits" data-cursor="pointer">${iconSvg('download', 12)}<span>FITS</span></button>
+          <button type="button" class="lp-btn" data-export="lensing-csv" data-cursor="pointer">${iconSvg('download', 12)}<span>CSV</span></button>
+          <button type="button" class="lp-btn" data-export="lensing-latex" data-cursor="pointer"><span>ApJ LaTeX</span></button>
         </div>
       `;
 
       this.subbarEl.querySelectorAll<HTMLButtonElement>('[data-lens-preset]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          if (this.destroyed) return;
           const p = btn.dataset.lensPreset as LensingPresetId;
-          if (p && p !== this.lensingPreset) {
+          if (
+            (p === 'cluster_macs_nfw' || p === 'galaxy_sie_lens' || p === 'active') &&
+            p !== this.lensingPreset
+          ) {
             uisfx.play('click');
+            this.clearLensDebounceTimer(false);
             this.lensingPreset = p;
             this.renderSubbar();
             void this.fetchLensingAnalysis();
@@ -1014,8 +1177,12 @@ export class LensingPhaseSpaceModal {
 
       this.subbarEl.querySelectorAll<HTMLButtonElement>('[data-layer]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          if (this.destroyed) return;
           const layer = btn.dataset.layer as LensingLayerId;
-          if (layer && layer !== this.mapLayer) {
+          if (
+            (layer === 'lensed_arc' || layer === 'kappa' || layer === 'gamma' || layer === 'mu') &&
+            layer !== this.mapLayer
+          ) {
             uisfx.play('click');
             this.mapLayer = layer;
             this.renderSubbar();
@@ -1030,30 +1197,43 @@ export class LensingPhaseSpaceModal {
       const zsVal = this.subbarEl.querySelector<HTMLElement>('[data-val="zs"]');
 
       const scheduleLensRefetch = () => {
-        if (this.lensDebounceTimer !== null) window.clearTimeout(this.lensDebounceTimer);
-        this.lensDebounceTimer = window.setTimeout(() => {
+        this.clearLensDebounceTimer(false);
+        const timerFn =
+          typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+            ? window.setTimeout.bind(window)
+            : setTimeout;
+        this.lensDebounceTimer = timerFn(() => {
           this.lensDebounceTimer = null;
+          if (this.destroyed || !this.openState || this.activeTab !== 'lensing') return;
           void this.fetchLensingAnalysis();
-        }, 120);
+        }, 120) as unknown as number;
       };
 
       zlInput?.addEventListener('input', () => {
-        this.zLens = Number(zlInput.value);
-        if (this.zSource <= this.zLens + 0.15) {
-          this.zSource = Math.min(4.0, Number((this.zLens + 0.2).toFixed(2)));
-          if (zsInput) zsInput.value = this.zSource.toFixed(2);
-          if (zsVal) zsVal.textContent = this.zSource.toFixed(2);
-        }
+        if (this.destroyed) return;
+        const next = clampLensingRedshifts(
+          zlInput.value,
+          this.zSource,
+          { zLens: this.zLens, zSource: this.zSource },
+          { autoBumpSource: true },
+        );
+        this.zLens = next.zLens;
+        this.zSource = next.zSource;
+        zlInput.value = this.zLens.toFixed(2);
+        if (zsInput) zsInput.value = this.zSource.toFixed(2);
         if (zlVal) zlVal.textContent = this.zLens.toFixed(2);
+        if (zsVal) zsVal.textContent = this.zSource.toFixed(2);
         scheduleLensRefetch();
       });
 
       zsInput?.addEventListener('input', () => {
-        const nextZs = Number(zsInput.value);
-        this.zSource = Math.max(this.zLens + 0.15, nextZs);
-        if (this.zSource !== nextZs) {
-          zsInput.value = this.zSource.toFixed(2);
-        }
+        if (this.destroyed) return;
+        const next = clampLensingRedshifts(this.zLens, zsInput.value, {
+          zLens: this.zLens,
+          zSource: this.zSource,
+        });
+        this.zSource = next.zSource;
+        zsInput.value = this.zSource.toFixed(2);
         if (zsVal) zsVal.textContent = this.zSource.toFixed(2);
         scheduleLensRefetch();
       });
@@ -1061,40 +1241,52 @@ export class LensingPhaseSpaceModal {
       this.subbarEl
         .querySelector<HTMLInputElement>('[data-toggle="crit"]')
         ?.addEventListener('change', (e) => {
-          this.showCriticalCurves = (e.target as HTMLInputElement).checked;
+          if (this.destroyed) return;
+          this.showCriticalCurves = Boolean((e.target as HTMLInputElement | null)?.checked);
           this.drawActiveCanvases();
         });
 
       this.subbarEl
         .querySelector('[data-export="lensing-fits"]')
         ?.addEventListener('click', () => {
+          if (this.destroyed) return;
           void this.downloadLensingFits();
         });
       this.subbarEl
         .querySelector('[data-export="lensing-csv"]')
         ?.addEventListener('click', () => {
-          if (!this.lensingData) return;
-          downloadTextFile(this.lensingData.csv, `halosight_lensing_${this.lensingData.preset}_deltasigma.csv`, 'text/csv;charset=utf-8');
+          if (this.destroyed || !this.lensingData || typeof this.lensingData.csv !== 'string') return;
+          downloadTextFile(
+            this.lensingData.csv,
+            `halosight_lensing_${sanitizeFilenamePart(this.lensingData.preset)}_deltasigma.csv`,
+            'text/csv;charset=utf-8',
+          );
           this.opts.onNotify?.('Exported Weak-Lensing CSV', 'DeltaSigma(R) radial profile');
         });
       this.subbarEl
         .querySelector('[data-export="lensing-latex"]')
         ?.addEventListener('click', () => {
-          if (!this.lensingData) return;
-          void copyTextToClipboard(this.lensingData.latex).then((ok) => {
-            this.opts.onNotify?.(
-              ok ? 'Copied ApJ LaTeX Table' : 'Copy unavailable',
-              ok ? 'Gravitational lensing deluxetable' : 'Clipboard access denied',
-            );
-          });
+          if (this.destroyed || !this.lensingData || typeof this.lensingData.latex !== 'string') return;
+          void copyTextToClipboard(this.lensingData.latex)
+            .then((ok) => {
+              if (this.destroyed) return;
+              this.opts.onNotify?.(
+                ok ? 'Copied ApJ LaTeX Table' : 'Copy unavailable',
+                ok ? 'Gravitational lensing deluxetable' : 'Clipboard access denied',
+              );
+            })
+            .catch(() => {
+              if (this.destroyed) return;
+              this.opts.onNotify?.('Copy unavailable', 'Clipboard access denied');
+            });
         });
     } else {
       this.subbarEl.innerHTML = `
         <div class="lp-controls-row">
           <div class="lp-seg" role="group" aria-label="Cluster dataset">
-            <button class="lp-seg-btn ${this.phasePreset === 'tng_cluster' ? 'active' : ''}" data-ps-preset="tng_cluster" data-cursor="pointer">TNG-Cluster Halo</button>
-            <button class="lp-seg-btn ${this.phasePreset === 'virgo_group' ? 'active' : ''}" data-ps-preset="virgo_group" data-cursor="pointer">Virgo-like Group</button>
-            <button class="lp-seg-btn ${this.phasePreset === 'session_catalog' ? 'active' : ''}" data-ps-preset="session_catalog" data-cursor="pointer">Session Catalog</button>
+            <button type="button" class="lp-seg-btn ${this.phasePreset === 'tng_cluster' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'tng_cluster' ? 'true' : 'false'}" data-ps-preset="tng_cluster" data-cursor="pointer">TNG-Cluster Halo</button>
+            <button type="button" class="lp-seg-btn ${this.phasePreset === 'virgo_group' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'virgo_group' ? 'true' : 'false'}" data-ps-preset="virgo_group" data-cursor="pointer">Virgo-like Group</button>
+            <button type="button" class="lp-seg-btn ${this.phasePreset === 'session_catalog' ? 'active' : ''}" aria-pressed="${this.phasePreset === 'session_catalog' ? 'true' : 'false'}" data-ps-preset="session_catalog" data-cursor="pointer">Session Catalog</button>
           </div>
           <label class="lp-check-lbl" data-cursor="pointer">
             <input type="checkbox" data-toggle="zones" ${this.showRheeZones ? 'checked' : ''} />
@@ -1106,15 +1298,19 @@ export class LensingPhaseSpaceModal {
           </label>
         </div>
         <div class="lp-controls-row">
-          <button class="lp-btn" data-export="ps-csv" data-cursor="pointer">${iconSvg('download', 12)}<span>CSV</span></button>
-          <button class="lp-btn" data-export="ps-latex" data-cursor="pointer"><span>ApJ LaTeX</span></button>
+          <button type="button" class="lp-btn" data-export="ps-csv" data-cursor="pointer">${iconSvg('download', 12)}<span>CSV</span></button>
+          <button type="button" class="lp-btn" data-export="ps-latex" data-cursor="pointer"><span>ApJ LaTeX</span></button>
         </div>
       `;
 
       this.subbarEl.querySelectorAll<HTMLButtonElement>('[data-ps-preset]').forEach((btn) => {
         btn.addEventListener('click', () => {
+          if (this.destroyed) return;
           const p = btn.dataset.psPreset as PhaseSpacePresetId;
-          if (p && p !== this.phasePreset) {
+          if (
+            (p === 'tng_cluster' || p === 'virgo_group' || p === 'session_catalog') &&
+            p !== this.phasePreset
+          ) {
             uisfx.play('click');
             this.phasePreset = p;
             this.renderSubbar();
@@ -1126,29 +1322,41 @@ export class LensingPhaseSpaceModal {
       this.subbarEl
         .querySelector<HTMLInputElement>('[data-toggle="zones"]')
         ?.addEventListener('change', (e) => {
-          this.showRheeZones = (e.target as HTMLInputElement).checked;
+          if (this.destroyed) return;
+          this.showRheeZones = Boolean((e.target as HTMLInputElement | null)?.checked);
           this.drawActiveCanvases();
         });
       this.subbarEl
         .querySelector<HTMLInputElement>('[data-toggle="caustic"]')
         ?.addEventListener('change', (e) => {
-          this.showCaustic = (e.target as HTMLInputElement).checked;
+          if (this.destroyed) return;
+          this.showCaustic = Boolean((e.target as HTMLInputElement | null)?.checked);
           this.drawActiveCanvases();
         });
 
       this.subbarEl.querySelector('[data-export="ps-csv"]')?.addEventListener('click', () => {
-        if (!this.phaseData) return;
-        downloadTextFile(this.phaseData.csv, `halosight_phase_space_${this.phaseData.preset}_rhee17.csv`, 'text/csv;charset=utf-8');
+        if (this.destroyed || !this.phaseData || typeof this.phaseData.csv !== 'string') return;
+        downloadTextFile(
+          this.phaseData.csv,
+          `halosight_phase_space_${sanitizeFilenamePart(this.phaseData.preset)}_rhee17.csv`,
+          'text/csv;charset=utf-8',
+        );
         this.opts.onNotify?.('Exported Phase-Space CSV', 'Rhee+17 satellite table');
       });
       this.subbarEl.querySelector('[data-export="ps-latex"]')?.addEventListener('click', () => {
-        if (!this.phaseData) return;
-        void copyTextToClipboard(this.phaseData.latex).then((ok) => {
-          this.opts.onNotify?.(
-            ok ? 'Copied ApJ LaTeX Table' : 'Copy unavailable',
-            ok ? 'Rhee+17 infall zone summary' : 'Clipboard access denied',
-          );
-        });
+        if (this.destroyed || !this.phaseData || typeof this.phaseData.latex !== 'string') return;
+        void copyTextToClipboard(this.phaseData.latex)
+          .then((ok) => {
+            if (this.destroyed) return;
+            this.opts.onNotify?.(
+              ok ? 'Copied ApJ LaTeX Table' : 'Copy unavailable',
+              ok ? 'Rhee+17 infall zone summary' : 'Clipboard access denied',
+            );
+          })
+          .catch(() => {
+            if (this.destroyed) return;
+            this.opts.onNotify?.('Copy unavailable', 'Clipboard access denied');
+          });
       });
     }
   }
@@ -1170,14 +1378,19 @@ export class LensingPhaseSpaceModal {
 
   private async fetchLensingAnalysis(): Promise<void> {
     if (this.destroyed) return;
+    this.clearLensDebounceTimer?.(false);
     this.pendingLensRefresh = false;
     this.analyzeAbortController?.abort();
     const controller = new AbortController();
     this.analyzeAbortController = controller;
     const seq = ++this.reqSeq;
     this.errorMsg = null;
+    const { zLens, zSource } = clampLensingRedshifts(this.zLens, this.zSource);
+    this.zLens = zLens;
+    this.zSource = zSource;
     if (!this.lensingData) {
       this.releaseSourceDragLock();
+      this.lastMapRect = null;
       this.bodyEl.innerHTML = renderSkeletonCardStack({
         label: 'Solving 2D FFT gravitational lensing potential and ray-tracing arcs',
         cards: [
@@ -1193,24 +1406,28 @@ export class LensingPhaseSpaceModal {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           preset: this.lensingPreset,
-          z_l: this.zLens,
-          z_s: this.zSource,
+          z_l: zLens,
+          z_s: zSource,
           grid_n: 128,
         }),
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: resp.statusText }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
+        const err = await resp.json().catch(() => null);
+        throw new Error(readHttpErrorMessage(err, resp.statusText, resp.status));
       }
-      const data = (await resp.json()) as LensingMapsResult;
+      const data = await resp.json();
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('Invalid lensing analysis payload');
+      }
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq || this.activeTab !== 'lensing') return;
-      this.lensingData = data;
+      this.lensingData = data as LensingMapsResult;
       this.renderLensingBody();
     } catch (e) {
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       this.releaseSourceDragLock();
+      this.lastMapRect = null;
       this.errorMsg = e instanceof Error ? e.message : String(e);
       this.bodyEl.innerHTML = `<div class="lp-status-banner" role="alert" aria-live="polite">Lensing computation failed: ${escapeHtml(this.errorMsg)}</div>`;
     } finally {
@@ -1221,10 +1438,21 @@ export class LensingPhaseSpaceModal {
   }
 
   private async downloadLensingFits(): Promise<void> {
-    if (this.destroyed || !this.lensingData) return;
+    if (this.destroyed || !this.openState || !this.lensingData) return;
     this.fitsAbortController?.abort();
     const controller = new AbortController();
     this.fitsAbortController = controller;
+    const { zLens, zSource } = clampLensingRedshifts(this.zLens, this.zSource);
+    const betaX =
+      typeof this.lensingData.mock_arcs?.beta_x_arcsec === 'number' &&
+      Number.isFinite(this.lensingData.mock_arcs.beta_x_arcsec)
+        ? this.lensingData.mock_arcs.beta_x_arcsec
+        : 0;
+    const betaY =
+      typeof this.lensingData.mock_arcs?.beta_y_arcsec === 'number' &&
+      Number.isFinite(this.lensingData.mock_arcs.beta_y_arcsec)
+        ? this.lensingData.mock_arcs.beta_y_arcsec
+        : 0;
     try {
       const resp = await fetch(`${API_BASE}/api/lensing/fits`, {
         method: 'POST',
@@ -1232,12 +1460,12 @@ export class LensingPhaseSpaceModal {
         body: JSON.stringify({
           cache_key: this.lensingData.cache_key,
           preset: this.lensingPreset,
-          z_l: this.zLens,
-          z_s: this.zSource,
+          z_l: zLens,
+          z_s: zSource,
           grid_n: this.lensingData.grid_n,
           layer: this.mapLayer,
-          beta_x_arcsec: this.lensingData.mock_arcs.beta_x_arcsec,
-          beta_y_arcsec: this.lensingData.mock_arcs.beta_y_arcsec,
+          beta_x_arcsec: betaX,
+          beta_y_arcsec: betaY,
         }),
         signal: controller.signal,
       });
@@ -1247,7 +1475,7 @@ export class LensingPhaseSpaceModal {
       }
       const blob = await resp.blob();
       if (this.destroyed || controller.signal.aborted || !this.lensingData) return;
-      const fname = `halosight_lensing_${this.lensingData.preset}_${this.mapLayer}.fits`;
+      const fname = `halosight_lensing_${sanitizeFilenamePart(this.lensingData.preset)}_${sanitizeFilenamePart(this.mapLayer)}.fits`;
       downloadBlobFile(fname, blob);
       this.opts.onNotify?.('Downloaded 2D FITS/WCS Map', fname);
     } catch (e) {
@@ -1262,6 +1490,7 @@ export class LensingPhaseSpaceModal {
 
   private async fetchPhaseSpaceAnalysis(): Promise<void> {
     if (this.destroyed) return;
+    this.clearLensDebounceTimer?.(false);
     this.analyzeAbortController?.abort();
     const controller = new AbortController();
     this.analyzeAbortController = controller;
@@ -1289,12 +1518,15 @@ export class LensingPhaseSpaceModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: resp.statusText }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
+        const err = await resp.json().catch(() => null);
+        throw new Error(readHttpErrorMessage(err, resp.statusText, resp.status));
       }
-      const data = (await resp.json()) as PhaseSpaceResult;
+      const data = await resp.json();
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        throw new Error('Invalid phase-space analysis payload');
+      }
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq || this.activeTab !== 'phase-space') return;
-      this.phaseData = data;
+      this.phaseData = data as PhaseSpaceResult;
       this.hoveredSat = null;
       this.renderPhaseSpaceBody();
     } catch (e) {
@@ -1311,9 +1543,11 @@ export class LensingPhaseSpaceModal {
 
   private renderLensingBody(): void {
     const d = this.lensingData;
-    if (!d) return;
+    if (!d || this.destroyed) return;
     this.releaseSourceDragLock();
-    this.sourcePillEl.textContent = d.source_label;
+    this.lastMapRect = null;
+    this.sourcePillEl.textContent =
+      typeof d.source_label === 'string' && d.source_label.trim().length > 0 ? d.source_label : 'Ready';
 
     const regimeClass = d.is_supercritical ? 'is-strong' : 'is-weak';
     const regimeText = d.is_supercritical ? 'Supercritical' : 'Subcritical';
@@ -1354,9 +1588,9 @@ export class LensingPhaseSpaceModal {
           <div class="lp-panel-head">
             <span class="lp-panel-title">${formatMathHtml('2D Lensing Sky Plane ($\\kappa, |\\gamma|, |\\mu|$ & Mock JWST Arcs)')}</span>
             <div class="lp-controls-row">
-              <button class="lp-btn lp-btn-xs" data-src-jump="ring" data-cursor="pointer" data-tooltip="Center source for Einstein ring">Ring (0,0)</button>
-              <button class="lp-btn lp-btn-xs" data-src-jump="arc" data-cursor="pointer" data-tooltip="Place near tangential caustic for giant arc">Giant Arc</button>
-              <button class="lp-btn lp-btn-xs" data-src-jump="quad" data-cursor="pointer" data-tooltip="Place inside diamond caustic for quad image">Quad</button>
+              <button type="button" class="lp-btn lp-btn-xs" data-src-jump="ring" data-cursor="pointer" data-tooltip="Center source for Einstein ring">Ring (0,0)</button>
+              <button type="button" class="lp-btn lp-btn-xs" data-src-jump="arc" data-cursor="pointer" data-tooltip="Place near tangential caustic for giant arc">Giant Arc</button>
+              <button type="button" class="lp-btn lp-btn-xs" data-src-jump="quad" data-cursor="pointer" data-tooltip="Place inside diamond caustic for quad image">Quad</button>
             </div>
           </div>
           <div class="lp-canvas-wrap">
@@ -1377,7 +1611,7 @@ export class LensingPhaseSpaceModal {
     `;
 
     this.bindLensingCanvasInteractions();
-    requestAnimationFrame(() => this.drawActiveCanvases());
+    this.scheduleDrawActiveCanvases();
   }
 
   private bindLensingCanvasInteractions(): void {
@@ -1386,16 +1620,23 @@ export class LensingPhaseSpaceModal {
 
     this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-src-jump]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed || !this.lensingData) return;
         const mode = btn.dataset.srcJump;
-        const scale = d.theta_e_arcsec > 0.2 ? d.theta_e_arcsec : d.half_extent_arcsec * 0.25;
+        const rawScale =
+          typeof d.theta_e_arcsec === 'number' && Number.isFinite(d.theta_e_arcsec) && d.theta_e_arcsec > 0.2
+            ? d.theta_e_arcsec
+            : typeof d.half_extent_arcsec === 'number' && Number.isFinite(d.half_extent_arcsec)
+              ? d.half_extent_arcsec * 0.25
+              : 0;
+        if (!Number.isFinite(rawScale) || rawScale <= 0) return;
         let bx = 0.0;
         let by = 0.0;
         if (mode === 'arc') {
-          bx = 0.16 * scale;
-          by = -0.09 * scale;
+          bx = 0.16 * rawScale;
+          by = -0.09 * rawScale;
         } else if (mode === 'quad') {
-          bx = 0.055 * scale;
-          by = 0.045 * scale;
+          bx = 0.055 * rawScale;
+          by = 0.045 * rawScale;
         }
         this.mapLayer = 'lensed_arc';
         this.renderSubbar();
@@ -1407,9 +1648,22 @@ export class LensingPhaseSpaceModal {
     if (!canvas) return;
 
     const pointerToArcsec = (ev: PointerEvent): [number, number] | null => {
+      if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return null;
       const rect = canvas.getBoundingClientRect();
       const mapRect = this.lastMapRect;
-      if (!mapRect || mapRect.size <= 0) return null;
+      if (
+        !mapRect ||
+        !Number.isFinite(rect.width) ||
+        !Number.isFinite(rect.height) ||
+        rect.width <= 0 ||
+        rect.height <= 0 ||
+        !Number.isFinite(mapRect.size) ||
+        mapRect.size <= 0 ||
+        !Number.isFinite(mapRect.halfArcsec) ||
+        mapRect.halfArcsec <= 0
+      ) {
+        return null;
+      }
       const px = ev.clientX - rect.left;
       const py = ev.clientY - rect.top;
       const u = (px - mapRect.x0) / mapRect.size;
@@ -1418,21 +1672,28 @@ export class LensingPhaseSpaceModal {
       const clampedV = Math.max(0.02, Math.min(0.98, v));
       const bx = (clampedU * 2 - 1) * mapRect.halfArcsec;
       const by = (1 - clampedV * 2) * mapRect.halfArcsec;
-      return [bx, by];
+      return Number.isFinite(bx) && Number.isFinite(by) ? [bx, by] : null;
     };
 
     canvas.addEventListener('pointerdown', (ev) => {
+      if (this.destroyed || (typeof ev.button === 'number' && ev.button !== 0)) return;
       const pt = pointerToArcsec(ev);
       if (!pt) return;
       this.draggingSource = true;
       setElementCursor(canvas, 'grabbing');
       lockGlobalCursor('grabbing');
-      canvas.setPointerCapture(ev.pointerId);
+      try {
+        if (typeof canvas.setPointerCapture === 'function') {
+          canvas.setPointerCapture(ev.pointerId);
+        }
+      } catch {
+        // Ignore synthetic/headless pointer capture errors
+      }
       this.triggerRaytrace(pt[0], pt[1]);
     });
 
     canvas.addEventListener('pointermove', (ev) => {
-      if (!this.draggingSource) return;
+      if (this.destroyed || !this.draggingSource) return;
       const pt = pointerToArcsec(ev);
       if (!pt) return;
       this.triggerRaytrace(pt[0], pt[1]);
@@ -1442,8 +1703,17 @@ export class LensingPhaseSpaceModal {
       if (!this.draggingSource) return;
       this.releaseSourceDragLock();
       setElementCursor(canvas, 'crosshair');
-      if (ev && canvas.hasPointerCapture(ev.pointerId)) {
-        canvas.releasePointerCapture(ev.pointerId);
+      try {
+        if (
+          ev &&
+          typeof canvas.hasPointerCapture === 'function' &&
+          typeof canvas.releasePointerCapture === 'function' &&
+          canvas.hasPointerCapture(ev.pointerId)
+        ) {
+          canvas.releasePointerCapture(ev.pointerId);
+        }
+      } catch {
+        // Ignore synthetic/headless pointer release errors
       }
     };
     canvas.addEventListener('pointerup', stopDrag);
@@ -1452,20 +1722,27 @@ export class LensingPhaseSpaceModal {
   }
 
   private triggerRaytrace(bx: number, by: number): void {
-    if (!this.lensingData) return;
+    if (this.destroyed || !this.openState || !this.lensingData) return;
+    if (!Number.isFinite(bx) || !Number.isFinite(by)) return;
+    const half = this.lensingData.half_extent_arcsec;
+    const clampedBx = Number.isFinite(half) && half > 0 ? Math.max(-half, Math.min(half, bx)) : bx;
+    const clampedBy = Number.isFinite(half) && half > 0 ? Math.max(-half, Math.min(half, by)) : by;
     if (this.raytraceInFlight) {
-      this.pendingBeta = [bx, by];
+      this.pendingBeta = [clampedBx, clampedBy];
       return;
     }
     this.raytraceInFlight = true;
     const cacheKey = this.lensingData.cache_key;
     const preset = this.lensingPreset;
-    const zl = this.zLens;
-    const zs = this.zSource;
+    const { zLens, zSource } = clampLensingRedshifts(this.zLens, this.zSource);
     const gridN = this.lensingData.grid_n;
 
     void (async () => {
-      if (this.destroyed) return;
+      if (this.destroyed) {
+        this.raytraceInFlight = false;
+        this.pendingBeta = null;
+        return;
+      }
       this.raytraceAbortController?.abort();
       const controller = new AbortController();
       this.raytraceAbortController = controller;
@@ -1476,31 +1753,54 @@ export class LensingPhaseSpaceModal {
           body: JSON.stringify({
             cache_key: cacheKey,
             preset,
-            z_l: zl,
-            z_s: zs,
+            z_l: zLens,
+            z_s: zSource,
             grid_n: gridN,
-            beta_x_arcsec: bx,
-            beta_y_arcsec: by,
+            beta_x_arcsec: clampedBx,
+            beta_y_arcsec: clampedBy,
           }),
           signal: controller.signal,
         });
-        if (!this.destroyed && !controller.signal.aborted && resp.ok && this.lensingData && this.lensingData.cache_key === cacheKey) {
-          const arc = (await resp.json()) as LensedArcResult;
-          if (this.destroyed || controller.signal.aborted || !this.lensingData || this.lensingData.cache_key !== cacheKey) return;
-          this.lensingData.mock_arcs = arc;
+        if (
+          !this.destroyed &&
+          !controller.signal.aborted &&
+          this.activeTab === 'lensing' &&
+          resp.ok &&
+          this.lensingData &&
+          this.lensingData.cache_key === cacheKey
+        ) {
+          const arc = await resp.json();
+          if (
+            this.destroyed ||
+            controller.signal.aborted ||
+            this.activeTab !== 'lensing' ||
+            !this.lensingData ||
+            this.lensingData.cache_key !== cacheKey ||
+            !arc ||
+            typeof arc !== 'object' ||
+            Array.isArray(arc)
+          ) {
+            return;
+          }
+          const parsedArc = arc as LensedArcResult;
+          this.lensingData.mock_arcs = {
+            ...parsedArc,
+            lensed_flux: Array.isArray(parsedArc.lensed_flux) ? parsedArc.lensed_flux : [],
+            lensed_core_flux: Array.isArray(parsedArc.lensed_core_flux) ? parsedArc.lensed_core_flux : [],
+          };
           const betaKpi = this.bodyEl.querySelector('[data-slot="beta-kpi"]');
           if (betaKpi) {
-            betaKpi.textContent = `(${safeFixed(arc.beta_x_arcsec, 2)}'', ${safeFixed(arc.beta_y_arcsec, 2)}'')`;
+            betaKpi.textContent = `(${safeFixed(parsedArc.beta_x_arcsec, 2)}'', ${safeFixed(parsedArc.beta_y_arcsec, 2)}'')`;
           }
           const srcMuSub = this.bodyEl.querySelector('[data-slot="src-mu-sub"]');
           if (srcMuSub) {
             srcMuSub.innerHTML = formatMathHtml(
-              `Source flux $\\mu_{\\rm tot} = ${safeFixed(arc.total_magnification, 1)}\\times$`,
+              `Source flux $\\mu_{\\rm tot} = ${safeFixed(parsedArc.total_magnification, 1)}\\times$`,
             );
           }
           const rtMsSub = this.bodyEl.querySelector('[data-slot="rt-ms-sub"]');
           if (rtMsSub) {
-            rtMsSub.textContent = `Ray-trace ${safeFixed(arc.elapsed_ms, 2)} ms, Drag on map`;
+            rtMsSub.textContent = `Ray-trace ${safeFixed(parsedArc.elapsed_ms, 2)} ms, Drag on map`;
           }
           this.drawLensingMapCanvas();
         }
@@ -1524,9 +1824,10 @@ export class LensingPhaseSpaceModal {
 
   private renderPhaseSpaceBody(): void {
     const d = this.phaseData;
-    if (!d) return;
+    if (!d || this.destroyed) return;
     this.releaseSourceDragLock();
-    this.sourcePillEl.textContent = d.source_label;
+    this.sourcePillEl.textContent =
+      typeof d.source_label === 'string' && d.source_label.trim().length > 0 ? d.source_label : 'Ready';
 
     const zoneStats = Array.isArray(d.zone_stats) ? d.zone_stats : [];
     const zA = zoneStats[0];
@@ -1540,18 +1841,20 @@ export class LensingPhaseSpaceModal {
     };
 
     const rowsHtml = zoneStats
-      .map(
-        (z) => `
+      .map((z) => {
+        const code = String(z?.code ?? '');
+        const styleBg = Object.prototype.hasOwnProperty.call(zoneColors, code) ? zoneColors[code] : '';
+        return `
           <tr>
-            <td><span class="lp-zone-tag" style="background: ${zoneColors[z.code] ?? ''}">${escapeHtml(z.code)}</span>${escapeHtml(z.short_label)}</td>
-            <td>${typeof z.count === 'number' && Number.isFinite(z.count) ? z.count : '—'}</td>
-            <td>${safeScaledFixed(z.f_quenched, 100, 0)}%</td>
-            <td>${safeScaledFixed(z.f_hi_poor, 100, 0)}%</td>
-            <td>${safeFixed(z.median_t_infall_gyr, 2)} Gyr</td>
-            <td>${safeFixed(z.median_log_mstar, 2)}</td>
+            <td><span class="lp-zone-tag" style="background: ${styleBg}">${escapeHtml(code)}</span>${escapeHtml(String(z?.short_label ?? ''))}</td>
+            <td>${typeof z?.count === 'number' && Number.isFinite(z.count) ? z.count : '—'}</td>
+            <td>${safeScaledFixed(z?.f_quenched, 100, 0)}%</td>
+            <td>${safeScaledFixed(z?.f_hi_poor, 100, 0)}%</td>
+            <td>${safeFixed(z?.median_t_infall_gyr, 2)} Gyr</td>
+            <td>${safeFixed(z?.median_log_mstar, 2)}</td>
           </tr>
-        `,
-      )
+        `;
+      })
       .join('');
 
     const nSatStr = typeof d.n_satellites === 'number' && Number.isFinite(d.n_satellites) ? String(d.n_satellites) : '—';
@@ -1619,7 +1922,7 @@ export class LensingPhaseSpaceModal {
     `;
 
     this.bindPhaseSpaceHover();
-    requestAnimationFrame(() => this.drawActiveCanvases());
+    this.scheduleDrawActiveCanvases();
   }
 
   private bindPhaseSpaceHover(): void {
@@ -1628,9 +1931,12 @@ export class LensingPhaseSpaceModal {
     if (!canvas || !badge || !this.phaseData) return;
 
     canvas.addEventListener('pointermove', (ev) => {
+      if (this.destroyed) return;
       const d = this.phaseData;
-      if (!d) return;
+      if (!d || !Array.isArray(d.satellites)) return;
+      if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return;
       const rect = canvas.getBoundingClientRect();
+      if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return;
       const px = ev.clientX - rect.left;
       const py = ev.clientY - rect.top;
       const padL = 52;
@@ -1644,6 +1950,7 @@ export class LensingPhaseSpaceModal {
       let best: PhaseSpaceSatellite | null = null;
       let bestDist2 = 16 * 16;
       for (const s of d.satellites) {
+        if (!s || !Number.isFinite(s.r_over_r200) || !Number.isFinite(s.abs_v_over_sigma)) continue;
         const sx = padL + (s.r_over_r200 / 3.0) * pw;
         const sy = padT + (1 - s.abs_v_over_sigma / 3.5) * ph;
         const d2 = (sx - px) ** 2 + (sy - py) ** 2;
@@ -1657,7 +1964,7 @@ export class LensingPhaseSpaceModal {
         setElementCursor(canvas, best ? 'pointer' : 'crosshair');
         if (best) {
           badge.style.display = 'block';
-          badge.textContent = `Subhalo #${best.id}, Zone ${best.zone_code}, r/R200=${best.r_over_r200.toFixed(2)}, |v|/sv=${best.abs_v_over_sigma.toFixed(2)}, t_infall=${best.t_infall_gyr.toFixed(1)} Gyr, ${best.is_quenched ? 'Quenched' : 'Star-Forming'}`;
+          badge.textContent = `Subhalo #${best.id}, Zone ${String(best.zone_code ?? '')}, r/R200=${safeFixed(best.r_over_r200, 2)}, |v|/sv=${safeFixed(best.abs_v_over_sigma, 2)}, t_infall=${safeFixed(best.t_infall_gyr, 1)} Gyr, ${best.is_quenched ? 'Quenched' : 'Star-Forming'}`;
         } else {
           badge.style.display = 'none';
         }
@@ -1666,6 +1973,7 @@ export class LensingPhaseSpaceModal {
     });
 
     canvas.addEventListener('pointerleave', () => {
+      if (this.destroyed) return;
       setElementCursor(canvas, 'crosshair');
       if (this.hoveredSat) {
         this.hoveredSat = null;
@@ -1676,7 +1984,7 @@ export class LensingPhaseSpaceModal {
   }
 
   private drawActiveCanvases(): void {
-    if (!this.openState) return;
+    if (this.destroyed || !this.openState) return;
     if (this.activeTab === 'lensing') {
       this.drawLensingMapCanvas();
       this.drawDeltaSigmaCanvas();
@@ -1688,9 +1996,12 @@ export class LensingPhaseSpaceModal {
 
   private setupCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(100, Math.floor(rect.width));
-    const h = Math.max(100, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rawW = Number.isFinite(rect.width) ? rect.width : 0;
+    const rawH = Number.isFinite(rect.height) ? rect.height : 0;
+    const w = Math.max(100, Math.floor(rawW));
+    const h = Math.max(100, Math.floor(rawH));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(rawDpr, 2) : 1;
     if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
       canvas.width = Math.round(w * dpr);
       canvas.height = Math.round(h * dpr);
@@ -1705,6 +2016,8 @@ export class LensingPhaseSpaceModal {
     const d = this.lensingData;
     const canvas = this.bodyEl.querySelector<HTMLCanvasElement>('[data-canvas="lensing-map"]');
     if (!d || !canvas) return;
+    if (!Number.isFinite(d.grid_n) || d.grid_n < 1 || d.grid_n > 2048) return;
+    if (!Number.isFinite(d.half_extent_arcsec) || d.half_extent_arcsec <= 0) return;
     const setup = this.setupCanvas(canvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1723,18 +2036,22 @@ export class LensingPhaseSpaceModal {
     this.lastMapRect = { x0, y0, size, halfArcsec: d.half_extent_arcsec };
 
     // Render 2D grid into offscreen ImageData
-    const n = d.grid_n;
+    const n = Math.floor(d.grid_n);
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
-    const octx = off.getContext('2d')!;
+    const octx = off.getContext('2d');
+    if (!octx || typeof octx.createImageData !== 'function') return;
     const img = octx.createImageData(n, n);
     const buf = img.data;
 
-    const kMax = Math.max(d.kappa_max, 0.25);
-    const gMax = Math.max(d.gamma_max, 0.25);
-    const arcFlux = d.mock_arcs.lensed_flux;
-    const arcCore = d.mock_arcs.lensed_core_flux;
+    const kMax = Number.isFinite(d.kappa_max) && d.kappa_max > 0 ? Math.max(d.kappa_max, 0.25) : 0.25;
+    const gMax = Number.isFinite(d.gamma_max) && d.gamma_max > 0 ? Math.max(d.gamma_max, 0.25) : 0.25;
+    const arcFlux = Array.isArray(d.mock_arcs?.lensed_flux) ? d.mock_arcs.lensed_flux : [];
+    const arcCore = Array.isArray(d.mock_arcs?.lensed_core_flux) ? d.mock_arcs.lensed_core_flux : [];
+    const kappaMap = Array.isArray(d.kappa_map) ? d.kappa_map : [];
+    const gammaMap = Array.isArray(d.gamma_map) ? d.gamma_map : [];
+    const muMap = Array.isArray(d.mu_map) ? d.mu_map : [];
 
     for (let iy = 0; iy < n; iy++) {
       // Flip Y so +y is upward in sky coordinates
@@ -1749,9 +2066,12 @@ export class LensingPhaseSpaceModal {
         let b = 0;
 
         if (this.mapLayer === 'lensed_arc') {
-          const fTot = Math.max(0, arcFlux[si] ?? 0);
-          const fCore = Math.max(0, arcCore[si] ?? 0);
-          const kVal = Math.max(0, d.kappa_map[si] ?? 0);
+          const rawArc = arcFlux[si];
+          const rawCore = arcCore[si];
+          const rawK = kappaMap[si];
+          const fTot = typeof rawArc === 'number' && Number.isFinite(rawArc) ? Math.max(0, rawArc) : 0;
+          const fCore = typeof rawCore === 'number' && Number.isFinite(rawCore) ? Math.max(0, rawCore) : 0;
+          const kVal = typeof rawK === 'number' && Number.isFinite(rawK) ? Math.max(0, rawK) : 0;
 
           // Asinh stretch for JWST NIRCam-like dynamic range
           const sArc = Math.asinh(fTot * 7.5) / Math.asinh(7.5);
@@ -1765,16 +2085,19 @@ export class LensingPhaseSpaceModal {
           g = Math.min(255, Math.round(8 + 188 * fgGlow + 182 * sArc + 175 * sCore));
           b = Math.min(255, Math.round(16 + 102 * fgGlow + 255 * sArc + 115 * sCore));
         } else if (this.mapLayer === 'kappa') {
-          const val = Math.max(0, d.kappa_map[si] ?? 0);
+          const rawVal = kappaMap[si];
+          const val = typeof rawVal === 'number' && Number.isFinite(rawVal) ? Math.max(0, rawVal) : 0;
           const t = Math.asinh((val / kMax) * 5.0) / Math.asinh(5.0);
           [r, g, b] = sampleRgb(CMAP_INFERNO, t);
         } else if (this.mapLayer === 'gamma') {
-          const val = Math.max(0, d.gamma_map[si] ?? 0);
+          const rawVal = gammaMap[si];
+          const val = typeof rawVal === 'number' && Number.isFinite(rawVal) ? Math.max(0, rawVal) : 0;
           const t = Math.asinh((val / gMax) * 4.5) / Math.asinh(4.5);
           [r, g, b] = sampleRgb(CMAP_VIRIDIS, t);
         } else {
           // Signed magnification |mu| with parity tinting
-          const mu = d.mu_map[si] ?? 1.0;
+          const rawMu = muMap[si];
+          const mu = typeof rawMu === 'number' && Number.isFinite(rawMu) ? rawMu : 1.0;
           const sgn = mu < 0 ? -1 : 1;
           const mag = Math.log10(1 + Math.abs(mu)) / Math.log10(1 + 45.0);
           const t = 0.5 + 0.5 * sgn * Math.min(1, mag);
@@ -1804,65 +2127,84 @@ export class LensingPhaseSpaceModal {
     if (this.showCriticalCurves) {
       // Tangential critical curve (glowing cyan dots)
       ctx.fillStyle = '#38bdf8';
-      for (const [tx, ty] of d.tangential_critical_arcsec) {
-        const sx = toScreenX(tx);
-        const sy = toScreenY(ty);
+      for (const pt of Array.isArray(d.tangential_critical_arcsec) ? d.tangential_critical_arcsec : []) {
+        if (!Array.isArray(pt) || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+        const sx = toScreenX(pt[0]);
+        const sy = toScreenY(pt[1]);
         ctx.fillRect(sx - 1.1, sy - 1.1, 2.2, 2.2);
       }
       // Radial critical curve (warm amber dots)
       ctx.fillStyle = '#f59e0b';
-      for (const [tx, ty] of d.radial_critical_arcsec) {
-        const sx = toScreenX(tx);
-        const sy = toScreenY(ty);
+      for (const pt of Array.isArray(d.radial_critical_arcsec) ? d.radial_critical_arcsec : []) {
+        if (!Array.isArray(pt) || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+        const sx = toScreenX(pt[0]);
+        const sy = toScreenY(pt[1]);
         ctx.fillRect(sx - 1.0, sy - 1.0, 2.0, 2.0);
       }
       // Tangential caustic in source plane (subtle dashed lavender dots)
       ctx.fillStyle = 'rgba(216, 180, 254, 0.65)';
-      for (const [bx, by] of d.tangential_caustic_arcsec) {
-        const sx = toScreenX(bx);
-        const sy = toScreenY(by);
+      for (const pt of Array.isArray(d.tangential_caustic_arcsec) ? d.tangential_caustic_arcsec : []) {
+        if (!Array.isArray(pt) || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) continue;
+        const sx = toScreenX(pt[0]);
+        const sy = toScreenY(pt[1]);
         ctx.fillRect(sx - 0.85, sy - 0.85, 1.7, 1.7);
       }
     }
 
     // Draggable background source marker (gold reticle)
-    const srcX = toScreenX(d.mock_arcs.beta_x_arcsec);
-    const srcY = toScreenY(d.mock_arcs.beta_y_arcsec);
-    ctx.strokeStyle = '#facc15';
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(srcX, srcY, 6.5, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(srcX - 11, srcY);
-    ctx.lineTo(srcX - 3.5, srcY);
-    ctx.moveTo(srcX + 3.5, srcY);
-    ctx.lineTo(srcX + 11, srcY);
-    ctx.moveTo(srcX, srcY - 11);
-    ctx.lineTo(srcX, srcY - 3.5);
-    ctx.moveTo(srcX, srcY + 3.5);
-    ctx.lineTo(srcX, srcY + 11);
-    ctx.stroke();
+    if (
+      typeof d.mock_arcs?.beta_x_arcsec === 'number' &&
+      Number.isFinite(d.mock_arcs.beta_x_arcsec) &&
+      typeof d.mock_arcs?.beta_y_arcsec === 'number' &&
+      Number.isFinite(d.mock_arcs.beta_y_arcsec)
+    ) {
+      const srcX = toScreenX(d.mock_arcs.beta_x_arcsec);
+      const srcY = toScreenY(d.mock_arcs.beta_y_arcsec);
+      ctx.strokeStyle = '#facc15';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(srcX, srcY, 6.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(srcX - 11, srcY);
+      ctx.lineTo(srcX - 3.5, srcY);
+      ctx.moveTo(srcX + 3.5, srcY);
+      ctx.lineTo(srcX + 11, srcY);
+      ctx.moveTo(srcX, srcY - 11);
+      ctx.lineTo(srcX, srcY - 3.5);
+      ctx.moveTo(srcX, srcY + 3.5);
+      ctx.lineTo(srcX, srcY + 11);
+      ctx.stroke();
+    }
 
     // Physical scalebar inside bottom-right of map
-    const barKpc = d.half_extent_kpc > 100 ? 100 : 10;
-    const barArcsec = barKpc / d.cosmology.kpc_per_arcsec;
-    const barPx = (barArcsec / (2 * d.half_extent_arcsec)) * size;
-    if (barPx > 22 && barPx < size * 0.45) {
-      const bx2 = x0 + size - 10;
-      const bx1 = bx2 - barPx;
-      const by = y0 + size - 12;
-      ctx.strokeStyle = '#f8fafc';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(bx1, by);
-      ctx.lineTo(bx2, by);
-      ctx.stroke();
-      ctx.fillStyle = '#f8fafc';
-      ctx.font = `600 10px ${UI_MONO}`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText(`${barKpc} kpc`, 0.5 * (bx1 + bx2), by - 3);
+    const kpcPerArcsec = d.cosmology?.kpc_per_arcsec;
+    if (
+      typeof d.half_extent_kpc === 'number' &&
+      Number.isFinite(d.half_extent_kpc) &&
+      typeof kpcPerArcsec === 'number' &&
+      Number.isFinite(kpcPerArcsec) &&
+      kpcPerArcsec > 0
+    ) {
+      const barKpc = d.half_extent_kpc > 100 ? 100 : 10;
+      const barArcsec = barKpc / kpcPerArcsec;
+      const barPx = (barArcsec / (2 * d.half_extent_arcsec)) * size;
+      if (Number.isFinite(barPx) && barPx > 22 && barPx < size * 0.45) {
+        const bx2 = x0 + size - 10;
+        const bx1 = bx2 - barPx;
+        const by = y0 + size - 12;
+        ctx.strokeStyle = '#f8fafc';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(bx1, by);
+        ctx.lineTo(bx2, by);
+        ctx.stroke();
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = `600 10px ${UI_MONO}`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'bottom';
+        ctx.fillText(`${barKpc} kpc`, 0.5 * (bx1 + bx2), by - 3);
+      }
     }
 
     // Top-left map legend pill for critical curves
@@ -1979,7 +2321,18 @@ export class LensingPhaseSpaceModal {
     ctx.fillStyle = light ? '#fcfbf7' : '#080c14';
     ctx.fillRect(0, 0, w, h);
 
-    const bins = d.delta_sigma_profile.filter((b) => b.delta_sigma_msun_pc2 > 0);
+    const bins = Array.isArray(d.delta_sigma_profile)
+      ? d.delta_sigma_profile.filter(
+          (b) =>
+            b &&
+            typeof b.r_mid_kpc === 'number' &&
+            Number.isFinite(b.r_mid_kpc) &&
+            b.r_mid_kpc > 0 &&
+            typeof b.delta_sigma_msun_pc2 === 'number' &&
+            Number.isFinite(b.delta_sigma_msun_pc2) &&
+            b.delta_sigma_msun_pc2 > 0,
+        )
+      : [];
     if (bins.length < 2) return;
 
     const padL = 62;
@@ -1990,16 +2343,27 @@ export class LensingPhaseSpaceModal {
     const ph = Math.max(60, h - padT - padB);
 
     const allR = bins.map((b) => b.r_mid_kpc);
-    const allY = bins.flatMap((b) => [
-      b.delta_sigma_msun_pc2,
-      b.nfw_delta_sigma_msun_pc2,
-      b.tng_cat_o_delta_sigma_msun_pc2,
-    ]).filter((v) => v > 0);
+    const allY = bins
+      .flatMap((b) => [
+        b.delta_sigma_msun_pc2,
+        b.nfw_delta_sigma_msun_pc2,
+        b.tng_cat_o_delta_sigma_msun_pc2,
+      ])
+      .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+    if (allY.length === 0) return;
 
     const minLogR = Math.floor(Math.log10(Math.min(...allR)) * 4) / 4;
     const maxLogR = Math.ceil(Math.log10(Math.max(...allR)) * 4) / 4;
     const minLogY = Math.floor(Math.log10(Math.max(1, Math.min(...allY))) * 2) / 2;
     const maxLogY = Math.ceil(Math.log10(Math.max(10, Math.max(...allY))) * 2) / 2;
+    if (
+      !Number.isFinite(minLogR) ||
+      !Number.isFinite(maxLogR) ||
+      !Number.isFinite(minLogY) ||
+      !Number.isFinite(maxLogY)
+    ) {
+      return;
+    }
 
     const mapX = (r: number) =>
       padL + ((Math.log10(Math.max(r, 1e-3)) - minLogR) / Math.max(0.25, maxLogR - minLogR)) * pw;
@@ -2071,7 +2435,13 @@ export class LensingPhaseSpaceModal {
     ctx.clip();
 
     // Vertical marker at Einstein radius R_E
-    if (d.r_e_kpc > 0 && Math.log10(d.r_e_kpc) >= minLogR && Math.log10(d.r_e_kpc) <= maxLogR) {
+    if (
+      typeof d.r_e_kpc === 'number' &&
+      Number.isFinite(d.r_e_kpc) &&
+      d.r_e_kpc > 0 &&
+      Math.log10(d.r_e_kpc) >= minLogR &&
+      Math.log10(d.r_e_kpc) <= maxLogR
+    ) {
       const rx = mapX(d.r_e_kpc);
       ctx.strokeStyle = light ? '#b45309' : '#facc15';
       ctx.setLineDash([4, 4]);
@@ -2095,11 +2465,17 @@ export class LensingPhaseSpaceModal {
     ctx.setLineDash([2, 3]);
     ctx.lineWidth = 1.6;
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    let started = false;
+    bins.forEach((b) => {
+      if (typeof b.tng_cat_o_delta_sigma_msun_pc2 !== 'number' || !Number.isFinite(b.tng_cat_o_delta_sigma_msun_pc2) || b.tng_cat_o_delta_sigma_msun_pc2 <= 0) return;
       const sx = mapX(b.r_mid_kpc);
       const sy = mapY(b.tng_cat_o_delta_sigma_msun_pc2);
-      if (i === 0) ctx.moveTo(sx, sy);
-      else ctx.lineTo(sx, sy);
+      if (!started) {
+        ctx.moveTo(sx, sy);
+        started = true;
+      } else {
+        ctx.lineTo(sx, sy);
+      }
     });
     ctx.stroke();
 
@@ -2108,11 +2484,17 @@ export class LensingPhaseSpaceModal {
     ctx.setLineDash([6, 4]);
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    started = false;
+    bins.forEach((b) => {
+      if (typeof b.nfw_delta_sigma_msun_pc2 !== 'number' || !Number.isFinite(b.nfw_delta_sigma_msun_pc2) || b.nfw_delta_sigma_msun_pc2 <= 0) return;
       const sx = mapX(b.r_mid_kpc);
       const sy = mapY(b.nfw_delta_sigma_msun_pc2);
-      if (i === 0) ctx.moveTo(sx, sy);
-      else ctx.lineTo(sx, sy);
+      if (!started) {
+        ctx.moveTo(sx, sy);
+        started = true;
+      } else {
+        ctx.lineTo(sx, sy);
+      }
     });
     ctx.stroke();
     ctx.setLineDash([]);
@@ -2245,30 +2627,45 @@ export class LensingPhaseSpaceModal {
         A: light ? 'rgba(3, 105, 161, 0.25)' : 'rgba(56, 189, 248, 0.28)',
       };
 
-      for (const poly of d.zone_polygons) {
-        if (poly.vertices.length < 3) continue;
-        ctx.fillStyle = (light ? fillsLight : fillsDark)[poly.code] ?? 'transparent';
-        ctx.strokeStyle = strokes[poly.code] ?? 'transparent';
+      const fillPalette = light ? fillsLight : fillsDark;
+      for (const poly of Array.isArray(d.zone_polygons) ? d.zone_polygons : []) {
+        if (!poly || !Array.isArray(poly.vertices) || poly.vertices.length < 3) continue;
+        const code = String(poly.code ?? '');
+        ctx.fillStyle = Object.prototype.hasOwnProperty.call(fillPalette, code) ? fillPalette[code] : 'transparent';
+        ctx.strokeStyle = Object.prototype.hasOwnProperty.call(strokes, code) ? strokes[code] : 'transparent';
         ctx.lineWidth = 1.1;
         ctx.beginPath();
-        poly.vertices.forEach(([vx, vy], i) => {
-          const sx = mapX(vx);
-          const sy = mapY(vy);
-          if (i === 0) ctx.moveTo(sx, sy);
-          else ctx.lineTo(sx, sy);
+        let started = false;
+        poly.vertices.forEach((v) => {
+          if (!Array.isArray(v) || !Number.isFinite(v[0]) || !Number.isFinite(v[1])) return;
+          const sx = mapX(v[0]);
+          const sy = mapY(v[1]);
+          if (!started) {
+            ctx.moveTo(sx, sy);
+            started = true;
+          } else {
+            ctx.lineTo(sx, sy);
+          }
         });
+        if (!started) continue;
         ctx.closePath();
         ctx.fill();
         ctx.stroke();
 
         // Zone badge letter
-        const lx = mapX(poly.label_pos[0]);
-        const ly = mapY(poly.label_pos[1]);
-        ctx.fillStyle = light ? 'rgba(17, 24, 39, 0.48)' : 'rgba(248, 250, 252, 0.45)';
-        ctx.font = `700 13px ${UI_SANS}`;
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(poly.code, lx, ly);
+        if (
+          Array.isArray(poly.label_pos) &&
+          Number.isFinite(poly.label_pos[0]) &&
+          Number.isFinite(poly.label_pos[1])
+        ) {
+          const lx = mapX(poly.label_pos[0]);
+          const ly = mapY(poly.label_pos[1]);
+          ctx.fillStyle = light ? 'rgba(17, 24, 39, 0.48)' : 'rgba(248, 250, 252, 0.45)';
+          ctx.font = `700 13px ${UI_SANS}`;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(code, lx, ly);
+        }
       }
     }
 
@@ -2291,17 +2688,24 @@ export class LensingPhaseSpaceModal {
     }
 
     // 3. Oman+13 / NFW Escape-Velocity Caustic Envelope (projected LOS primary + 3D upper bound)
-    if (this.showCaustic && d.caustic_curve.length >= 2) {
+    const caustic = Array.isArray(d.caustic_curve) ? d.caustic_curve : [];
+    if (this.showCaustic && caustic.length >= 2) {
       // Subtle dotted 3D escape-velocity ceiling
       ctx.strokeStyle = light ? 'rgba(17, 24, 39, 0.42)' : 'rgba(250, 204, 21, 0.42)';
       ctx.lineWidth = 1.25;
       ctx.setLineDash([2, 4]);
       ctx.beginPath();
-      d.caustic_curve.forEach((pt, i) => {
+      let started = false;
+      caustic.forEach((pt) => {
+        if (!pt || !Number.isFinite(pt.r_over_r200) || !Number.isFinite(pt.v_esc_over_sigma)) return;
         const sx = mapX(pt.r_over_r200);
         const sy = mapY(pt.v_esc_over_sigma);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
+        if (!started) {
+          ctx.moveTo(sx, sy);
+          started = true;
+        } else {
+          ctx.lineTo(sx, sy);
+        }
       });
       ctx.stroke();
 
@@ -2310,17 +2714,23 @@ export class LensingPhaseSpaceModal {
       ctx.lineWidth = 2.0;
       ctx.setLineDash([7, 4]);
       ctx.beginPath();
-      d.caustic_curve.forEach((pt, i) => {
+      started = false;
+      caustic.forEach((pt) => {
+        if (!pt || !Number.isFinite(pt.r_over_r200) || !Number.isFinite(pt.v_esc_los_over_sigma)) return;
         const sx = mapX(pt.r_over_r200);
         const sy = mapY(pt.v_esc_los_over_sigma);
-        if (i === 0) ctx.moveTo(sx, sy);
-        else ctx.lineTo(sx, sy);
+        if (!started) {
+          ctx.moveTo(sx, sy);
+          started = true;
+        } else {
+          ctx.lineTo(sx, sy);
+        }
       });
       ctx.stroke();
       ctx.setLineDash([]);
 
-      const labelPt = d.caustic_curve[Math.floor(d.caustic_curve.length * 0.66)];
-      if (labelPt) {
+      const labelPt = caustic[Math.floor(caustic.length * 0.66)];
+      if (labelPt && Number.isFinite(labelPt.r_over_r200) && Number.isFinite(labelPt.v_esc_los_over_sigma)) {
         drawMathText(
           ctx,
           'v_{esc,los}(r) / σ_v (NFW Caustic)',
@@ -2341,10 +2751,12 @@ export class LensingPhaseSpaceModal {
     const qFill = light ? '#dc2626' : '#f87171';
     const pointEdge = light ? '#ffffff' : '#0b0f19';
 
-    for (const s of d.satellites) {
+    for (const s of Array.isArray(d.satellites) ? d.satellites : []) {
+      if (!s || !Number.isFinite(s.r_over_r200) || !Number.isFinite(s.abs_v_over_sigma)) continue;
       const sx = mapX(s.r_over_r200);
       const sy = mapY(s.abs_v_over_sigma);
-      const rad = 3.2 + Math.max(0, s.log_mstar - 9.2) * 1.15;
+      const logM = typeof s.log_mstar === 'number' && Number.isFinite(s.log_mstar) ? s.log_mstar : 9.2;
+      const rad = 3.2 + Math.max(0, logM - 9.2) * 1.15;
       const isHov = this.hoveredSat?.id === s.id;
 
       ctx.fillStyle = s.is_quenched ? qFill : sfFill;
@@ -2478,16 +2890,22 @@ export class LensingPhaseSpaceModal {
     const hiCol = light ? '#0284c7' : '#38bdf8';
     const errCol = light ? '#111827' : '#e2e8f0';
 
-    const nZones = d.zone_stats.length;
-    const slotW = pw / Math.max(1, nZones);
+    const zoneStats = Array.isArray(d.zone_stats) ? d.zone_stats : [];
+    const nZones = zoneStats.length;
+    if (nZones === 0) return;
+    const slotW = pw / nZones;
     const barW = Math.min(24, slotW * 0.32);
 
-    d.zone_stats.forEach((z, idx) => {
+    zoneStats.forEach((z, idx) => {
+      if (!z) return;
       const cx = padL + (idx + 0.5) * slotW;
       const xQ = cx - barW - 2;
       const xHi = cx + 2;
 
-      const drawBar = (x: number, val: number, lo: number, hi: number, col: string) => {
+      const drawBar = (x: number, rawVal: number, rawLo: number, rawHi: number, col: string) => {
+        const val = clampUnitFinite(rawVal);
+        const lo = clampUnitFinite(rawLo);
+        const hi = clampUnitFinite(rawHi);
         const bh = Math.max(1, val * ph);
         const by = padT + ph - bh;
         ctx.fillStyle = col;
@@ -2516,10 +2934,10 @@ export class LensingPhaseSpaceModal {
       ctx.font = `600 10.5px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
-      ctx.fillText(`Zone ${z.code}`, cx, padT + ph + 5);
+      ctx.fillText(`Zone ${String(z.code ?? '')}`, cx, padT + ph + 5);
       ctx.font = `400 9px ${UI_SANS}`;
       ctx.fillStyle = light ? '#4b5563' : '#94a3b8';
-      ctx.fillText(z.short_label.split(' ')[0], cx, padT + ph + 18);
+      ctx.fillText(String(z.short_label ?? '').split(' ')[0], cx, padT + ph + 18);
     });
 
     // Top-left legend
