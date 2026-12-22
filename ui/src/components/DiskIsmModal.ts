@@ -931,16 +931,16 @@ export class DiskIsmModal {
       this.snapBadgeEl.classList.toggle('is-demo', Boolean(kin.is_demo_fallback));
     }
 
+    const cKin = isRecord(kin.catalog_comparison) ? kin.catalog_comparison : null;
+    const cH2 = isRecord(h2.catalog_comparison) ? h2.catalog_comparison : null;
     const catParts: string[] = [];
-    if (kin.catalog_comparison) {
-      const c = kin.catalog_comparison;
+    if (cKin) {
       catParts.push(
-        `TNG Circs #${c.subhalo_id}: f_disk=${formatNum(c.circ_above_07_frac, 2)}`,
+        `TNG Circs #${cKin.subhalo_id}: f_disk=${formatNum(cKin.circ_above_07_frac, 2)}`,
       );
     }
-    if (h2.catalog_comparison) {
-      const c = h2.catalog_comparison;
-      catParts.push(`TNG HI/H2 #${c.subhalo_id}: f_H2=${formatNum(c.f_h2, 2)}`);
+    if (cH2) {
+      catParts.push(`TNG HI/H2 #${cH2.subhalo_id}: f_H2=${formatNum(cH2.f_h2, 2)}`);
     }
     if (this.catalogBadgeEl) {
       if (catParts.length > 0) {
@@ -957,7 +957,6 @@ export class DiskIsmModal {
         catVal ? `<span class="diskism-pill-cat">(TNG ${formatMathHtml(catVal)})</span>` : ''
       }</span>`;
 
-    const cKin = kin.catalog_comparison;
     if (this.circSubEl) {
       this.circSubEl.innerHTML = formatMathHtml(
         `R_ap = ${formatNum(kin.aperture_kpc, 1)} kpc\u2003R_1/2,* = ${formatNum(kin.r_half_star_kpc, 1)} kpc`,
@@ -975,7 +974,7 @@ export class DiskIsmModal {
       ].join('');
     }
 
-    const rotBins = Array.isArray(kin.rotation_curve) ? kin.rotation_curve : [];
+    const rotBins = (Array.isArray(kin.rotation_curve) ? kin.rotation_curve : []).filter(isRecord);
     const starVsRange = finiteMinMax(rotBins.map((b) => b.star_v_over_sigma ?? Number.NaN));
     const peakVs = starVsRange ? starVsRange[1] : null;
     const gasVsRange = finiteMinMax(rotBins.map((b) => b.gas_v_over_sigma ?? Number.NaN));
@@ -998,7 +997,6 @@ export class DiskIsmModal {
       ].join('');
     }
 
-    const cH2 = h2.catalog_comparison;
     const hasRMol = typeof h2.r_mol_transition_kpc === 'number' && Number.isFinite(h2.r_mol_transition_kpc);
     if (this.radSubEl) {
       this.radSubEl.innerHTML = formatMathHtml(
@@ -1087,7 +1085,7 @@ export class DiskIsmModal {
     const kin = this.kinematics;
     if (!kin || !Array.isArray(kin.circularity_hist)) return;
     const bins = kin.circularity_hist.filter(
-      (b) => Number.isFinite(b.eps_min) && Number.isFinite(b.eps_max) && Number.isFinite(b.pdf),
+      (b) => isRecord(b) && Number.isFinite(b.eps_min) && Number.isFinite(b.eps_max) && Number.isFinite(b.pdf),
     );
     if (bins.length === 0) return;
 
@@ -1211,16 +1209,17 @@ export class DiskIsmModal {
     ctx.fillRect(0, 0, w, h);
 
     const kin = this.kinematics;
-    if (!kin || !Array.isArray(kin.rotation_curve) || kin.rotation_curve.length === 0) return;
+    const rotCurve = Array.isArray(kin?.rotation_curve) ? kin.rotation_curve.filter(isRecord) : [];
+    if (!kin || rotCurve.length === 0) return;
 
     const pad = { l: 48, r: 16, t: 16, b: 32 };
     const pw = Math.max(40, w - pad.l - pad.r);
     const ph = Math.max(40, h - pad.t - pad.b);
 
-    const lastRMax = kin.rotation_curve[kin.rotation_curve.length - 1].r_max_kpc;
+    const lastRMax = rotCurve[rotCurve.length - 1].r_max_kpc;
     const rMax = Math.max(1.0, Number.isFinite(lastRMax) ? lastRMax : 1.0);
     let vTop = 100.0;
-    for (const b of kin.rotation_curve) {
+    for (const b of rotCurve) {
       if (Number.isFinite(b.v_circ_kms)) vTop = Math.max(vTop, b.v_circ_kms);
       if (typeof b.star_v_rot_kms === 'number' && Number.isFinite(b.star_v_rot_kms)) {
         vTop = Math.max(vTop, Math.abs(b.star_v_rot_kms));
@@ -1275,16 +1274,16 @@ export class DiskIsmModal {
       ctx.restore();
     };
 
-    const vcPts: Array<[number, number]> = kin.rotation_curve
+    const vcPts: Array<[number, number]> = rotCurve
       .filter((b) => Number.isFinite(b.r_mid_kpc) && Number.isFinite(b.v_circ_kms))
       .map((b) => [b.r_mid_kpc, b.v_circ_kms]);
-    const starRotPts: Array<[number, number]> = kin.rotation_curve
+    const starRotPts: Array<[number, number]> = rotCurve
       .filter((b) => Number.isFinite(b.r_mid_kpc) && typeof b.star_v_rot_kms === 'number' && Number.isFinite(b.star_v_rot_kms))
       .map((b) => [b.r_mid_kpc, Math.abs(b.star_v_rot_kms!)]);
-    const gasRotPts: Array<[number, number]> = kin.rotation_curve
+    const gasRotPts: Array<[number, number]> = rotCurve
       .filter((b) => Number.isFinite(b.r_mid_kpc) && typeof b.gas_v_rot_kms === 'number' && Number.isFinite(b.gas_v_rot_kms))
       .map((b) => [b.r_mid_kpc, Math.abs(b.gas_v_rot_kms!)]);
-    const starSigPts: Array<[number, number]> = kin.rotation_curve
+    const starSigPts: Array<[number, number]> = rotCurve
       .filter((b) => Number.isFinite(b.r_mid_kpc) && typeof b.star_sigma_kms === 'number' && Number.isFinite(b.star_sigma_kms))
       .map((b) => [b.r_mid_kpc, b.star_sigma_kms!]);
 
@@ -1356,7 +1355,8 @@ export class DiskIsmModal {
     ctx.fillRect(0, 0, w, h);
 
     const h2 = this.hih2;
-    if (!h2 || !Array.isArray(h2.radial_profile) || h2.radial_profile.length === 0) return;
+    const radialProfile = Array.isArray(h2?.radial_profile) ? h2.radial_profile.filter(isRecord) : [];
+    if (!h2 || radialProfile.length === 0) return;
 
     const pad = { l: 50, r: 16, t: 16, b: 32 };
     const pw = Math.max(40, w - pad.l - pad.r);
@@ -1364,7 +1364,7 @@ export class DiskIsmModal {
 
     const rMax = Math.max(0.5, Number.isFinite(h2.max_radius_kpc) ? h2.max_radius_kpc : 0.5);
     const logs: number[] = [];
-    for (const b of h2.radial_profile) {
+    for (const b of radialProfile) {
       if (Number.isFinite(b.sigma_hi_msun_pc2) && b.sigma_hi_msun_pc2 > 1e-4) logs.push(Math.log10(b.sigma_hi_msun_pc2));
       if (Number.isFinite(b.sigma_h2_msun_pc2) && b.sigma_h2_msun_pc2 > 1e-4) logs.push(Math.log10(b.sigma_h2_msun_pc2));
     }
@@ -1423,7 +1423,7 @@ export class DiskIsmModal {
       ctx.lineWidth = 2.0;
       ctx.beginPath();
       let started = false;
-      for (const b of h2.radial_profile) {
+      for (const b of radialProfile) {
         const val = getter(b);
         if (!Number.isFinite(b.r_mid_kpc) || !Number.isFinite(val) || val <= 1e-4) {
           started = false;
@@ -1452,10 +1452,11 @@ export class DiskIsmModal {
     // Legend
     let lx = pad.l + 8;
     const ly = pad.t + 12;
+    const modelLabel = (typeof h2.model === 'string' && h2.model ? h2.model : this.model).toUpperCase();
     ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
     for (const [label, col] of [
       ['Σ_HI (atomic)', c.curvePrimary],
-      [`Σ_H2 (${h2.model.toUpperCase()})`, c.curveSecondary],
+      [`Σ_H2 (${modelLabel})`, c.curveSecondary],
     ] as const) {
       ctx.strokeStyle = col;
       ctx.lineWidth = 2.2;
@@ -1511,7 +1512,7 @@ export class DiskIsmModal {
     const ph = Math.max(40, h - pad.t - pad.b);
 
     const pts: Array<{ lx: number; ly: number; r: number }> = [];
-    const ksPixels = Array.isArray(h2.ks_pixels) ? h2.ks_pixels : [];
+    const ksPixels = Array.isArray(h2.ks_pixels) ? h2.ks_pixels.filter(isRecord) : [];
     for (const p of ksPixels) {
       const sx = this.ksBasis === 'h2' ? p.sigma_h2 : p.sigma_gas;
       if (
@@ -1567,7 +1568,7 @@ export class DiskIsmModal {
     ctx.rect(pad.l, pad.t, pw, ph);
     ctx.clip();
 
-    const refLines = Array.isArray(h2.ks_reference_lines) ? h2.ks_reference_lines : [];
+    const refLines = Array.isArray(h2.ks_reference_lines) ? h2.ks_reference_lines.filter(isRecord) : [];
     for (const ref of refLines) {
       if (ref.basis === 'gas' && this.ksBasis !== 'gas') continue;
       if (!Number.isFinite(ref.slope) || !Number.isFinite(ref.intercept)) continue;
@@ -1591,7 +1592,7 @@ export class DiskIsmModal {
         ctx.fillStyle = isK98 ? c.curveSecondary : c.muted;
         ctx.font = '500 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.textAlign = 'right';
-        ctx.fillText(ref.label, toX(xMax) - 4, toY(lyLabel) - 3);
+        ctx.fillText(typeof ref.label === 'string' ? ref.label : '', toX(xMax) - 4, toY(lyLabel) - 3);
       }
     }
 
@@ -1643,9 +1644,10 @@ export class DiskIsmModal {
 
     ctx.fillStyle = c.text;
     ctx.font = '500 10.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+    const modelLabel = (typeof h2.model === 'string' && h2.model ? h2.model : this.model).toUpperCase();
     const xTitle =
       this.ksBasis === 'h2'
-        ? `log_10(Σ_H2 / [M☉ pc⁻²]) [${h2.model.toUpperCase()}]`
+        ? `log_10(Σ_H2 / [M☉ pc⁻²]) [${modelLabel}]`
         : 'log_10(Σ_gas / [M☉ pc⁻²])';
     drawMathText(ctx, xTitle, pad.l + pw * 0.5, h - 5, { align: 'center' });
     ctx.save();
@@ -1671,7 +1673,7 @@ export class DiskIsmModal {
     const kinSnap = this.kinematics;
     const h2Snap = this.hih2;
     const modelSnap = this.model;
-    if (!kinSnap || !h2Snap) return;
+    if (this.disposed || !kinSnap || !h2Snap) return;
     uisfx.play('select');
     const c = this.getThemeColors();
     const scale = 2;
@@ -1727,19 +1729,18 @@ export class DiskIsmModal {
     }
 
     out.toBlob((blob) => {
-      if (!blob) return;
+      if (!blob || this.disposed) return;
       const slug = snapName
         .toLowerCase()
         .replace(/[^a-z0-9]+/g, '_')
         .replace(/^_|_$/g, '');
       downloadBlob(`${slug || 'galaxy'}_disk_ism_${modelSnap}.png`, blob);
-      if (!this.disposed) {
-        this.opts?.onNotify?.('Exported 4-Panel PNG', `${modelSnap.toUpperCase()} publication figure`);
-      }
+      this.opts?.onNotify?.('Exported 4-Panel PNG', `${modelSnap.toUpperCase()} publication figure`);
     }, 'image/png');
   }
 
   destroy(): void {
+    this.disposed = true;
     this.close({ silent: true });
     this.dispose();
     this.el?.remove?.();

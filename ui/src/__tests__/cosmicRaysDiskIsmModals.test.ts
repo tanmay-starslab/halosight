@@ -559,7 +559,7 @@ describe('CosmicRaysModal hardening', () => {
     await withDom(async ({ document }) => {
       const origFetch = globalThis.fetch;
       const notices: Array<{ msg: string; sub?: string }> = [];
-      let mode: 'empty_nan' | 'malformed' | 'export_ok' = 'empty_nan';
+      let mode: 'empty_nan' | 'malformed' = 'empty_nan';
       const exportSignals: AbortSignal[] = [];
 
       globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
@@ -976,8 +976,9 @@ describe('DiskIsmModal hardening', () => {
         await new Promise((resolve) => setTimeout(resolve, 15));
         const pngBtn = modal2.el.querySelector('[data-action="export-png"]') as HTMLButtonElement;
         pngBtn.click();
+        assert.ok(blobCb, 'toBlob callback must be captured before destroy');
         modal2.destroy();
-        if (blobCb) (blobCb as BlobCallback)(new Blob(['png'], { type: 'image/png' }));
+        (blobCb as BlobCallback)(new Blob(['png'], { type: 'image/png' }));
         assert.deepEqual(notices, [], 'destroyed modal must not emit post-dispose PNG notification');
         document.createElement = origCreateEl;
       } finally {
@@ -986,6 +987,144 @@ describe('DiskIsmModal hardening', () => {
         globalThis.fetch = origFetch;
         globalThis.requestAnimationFrame = origRaf;
         globalThis.cancelAnimationFrame = origCancelRaf;
+      }
+    });
+  });
+
+  it('survives missing h2.model, [null] array entries, and re-entrant onClose during destroy without throwing', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const origRaf = globalThis.requestAnimationFrame;
+      const origCancelRaf = globalThis.cancelAnimationFrame;
+      const rafCallbacks: FrameRequestCallback[] = [];
+
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        rafCallbacks.push(cb);
+        return rafCallbacks.length;
+      }) as typeof requestAnimationFrame;
+      globalThis.cancelAnimationFrame = (() => {}) as typeof cancelAnimationFrame;
+
+      let h2Mode: 'missing_model_empty' | 'null_elements' = 'missing_model_empty';
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.includes('/api/analysis/galaxy-kinematics')) {
+          if (h2Mode === 'null_elements') {
+            return makeJsonResponse(
+              makeMinimalKinematics({
+                circularity_hist: [null as unknown as never],
+                rotation_curve: [null as unknown as never],
+              }),
+            );
+          }
+          return makeJsonResponse(makeMinimalKinematics());
+        }
+        if (h2Mode === 'missing_model_empty') {
+          return makeJsonResponse({
+            radial_profile: [],
+            ks_pixels: [],
+            ks_reference_lines: [],
+          });
+        }
+        return makeJsonResponse({
+          radial_profile: [
+            null,
+            {
+              r_min_kpc: 0,
+              r_max_kpc: 2,
+              r_mid_kpc: 1,
+              sigma_hi_msun_pc2: 8,
+              sigma_h2_msun_pc2: 12,
+              sigma_neutral_msun_pc2: 20,
+              sigma_gas_msun_pc2: 20,
+              sigma_sfr_msun_yr_kpc2: 0.01,
+              f_h2: 0.6,
+            },
+          ],
+          ks_pixels: [null],
+          ks_reference_lines: [null],
+        });
+      }) as typeof fetch;
+
+      let reopenAttempts = 0;
+      const modal = new DiskIsmModal({
+        onClose: () => {
+          reopenAttempts += 1;
+          modal.open();
+        },
+      });
+      document.body.appendChild(modal.el);
+      try {
+        // 1. Missing model with empty arrays must not throw in drawKsPanel() rAF.
+        modal.open();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        assert.ok(rafCallbacks.length >= 1);
+        for (const cb of rafCallbacks.splice(0)) cb(Date.now());
+
+        // 2. Missing model with non-empty radial_profile + [null] entries across all arrays must not throw.
+        h2Mode = 'null_elements';
+        const k13Btn = modal.el.querySelector('[data-h2-model="k13"]') as HTMLButtonElement;
+        k13Btn.click();
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        for (const cb of rafCallbacks.splice(0)) cb(Date.now());
+
+        // Switching to a fresh kinematics payload with [null] entries also must not throw.
+        modal.applyMacroParams({ h2Model: 'gk11' });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        for (const cb of rafCallbacks.splice(0)) cb(Date.now());
+
+        // 3. Re-entrant onClose during destroy() must not reopen modal.
+        modal.destroy();
+        assert.equal(reopenAttempts, 1);
+        assert.equal(modal.isModalOpen(), false);
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
+        globalThis.requestAnimationFrame = origRaf;
+        globalThis.cancelAnimationFrame = origCancelRaf;
+      }
+    });
+  });
+
+  it('CosmicRaysModal survives [null] array entries across all tabs and keeps non-finite f_cal outside math italics', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.includes('/api/cr/benchmarks')) {
+          return makeJsonResponse({ presets: [] });
+        }
+        const base = makeMinimalCrResult({
+          shells: [null as unknown as never],
+          ion_profile: [null as unknown as never],
+          ion_summaries: [null as unknown as never],
+          spectrum: [null as unknown as never],
+        });
+        base.calorimetry = {
+          ...(base.calorimetry as Record<string, unknown>),
+          f_cal: Number.NaN,
+          fermi_galaxies: [null as unknown as never],
+          sfr_locus: [null as unknown as never],
+        };
+        return makeJsonResponse(base);
+      }) as typeof fetch;
+
+      const modal = new CosmicRaysModal();
+      document.body.appendChild(modal.el);
+      try {
+        modal.open();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        for (const tab of ['calorimetry', 'instability', 'spectrum', 'support'] as const) {
+          const btn = modal.el.querySelector(`[data-tab="${tab}"]`) as HTMLButtonElement;
+          btn.click();
+          if (tab === 'calorimetry') {
+            const captionHtml = modal.el.querySelector('[data-slot="caption"]')?.innerHTML ?? '';
+            assert.equal(captionHtml.includes('N/A'), true);
+            assert.equal(/<var[^>]*>N<\/var>/.test(captionHtml), false, 'N/A must stay outside math italics');
+          }
+        }
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
       }
     });
   });

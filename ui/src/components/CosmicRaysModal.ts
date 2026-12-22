@@ -273,7 +273,7 @@ function findNearestShell(shells: readonly CrRadialShell[], targetR: number): Cr
   let bestDist = Infinity;
   for (let i = 0; i < shells.length; i += 1) {
     const cur = shells[i];
-    if (!cur || typeof cur.r_kpc !== 'number' || !Number.isFinite(cur.r_kpc)) continue;
+    if (!isRecord(cur) || typeof cur.r_kpc !== 'number' || !Number.isFinite(cur.r_kpc)) continue;
     const dist = Math.abs(cur.r_kpc - targetR);
     if (dist < bestDist) {
       bestDist = dist;
@@ -298,6 +298,21 @@ function isValidTransportResult(data: unknown): data is CosmicRayTransportResult
     Array.isArray(data.calorimetry.fermi_galaxies) &&
     Array.isArray(data.calorimetry.sfr_locus)
   );
+}
+
+function sanitizeTransportResult(data: CosmicRayTransportResult): CosmicRayTransportResult {
+  return {
+    ...data,
+    shells: data.shells.filter(isRecord),
+    ion_profile: data.ion_profile.filter(isRecord),
+    ion_summaries: data.ion_summaries.filter(isRecord),
+    spectrum: data.spectrum.filter(isRecord),
+    calorimetry: {
+      ...data.calorimetry,
+      fermi_galaxies: data.calorimetry.fermi_galaxies.filter(isRecord),
+      sfr_locus: data.calorimetry.sfr_locus.filter(isRecord),
+    },
+  };
 }
 
 function isAbortError(err: unknown): boolean {
@@ -1324,11 +1339,12 @@ export class CosmicRaysModal {
       if (!isValidTransportResult(data)) {
         throw new Error('Invalid Cosmic Ray transport response');
       }
-      this.result = data;
+      const clean = sanitizeTransportResult(data);
+      this.result = clean;
       this.latexCache = '';
       if (this.statusPillEl) {
-        const regime = typeof data.summary.dominant_support_regime === 'string' ? data.summary.dominant_support_regime : 'Ready';
-        this.statusPillEl.textContent = `${regime}\u2003${fmtFixed(data.elapsed_ms, 1)} ms`;
+        const regime = typeof clean.summary.dominant_support_regime === 'string' ? clean.summary.dominant_support_regime : 'Ready';
+        this.statusPillEl.textContent = `${regime}\u2003${fmtFixed(clean.elapsed_ms, 1)} ms`;
       }
       this.renderSidebar();
       this.redrawCanvas();
@@ -1484,7 +1500,7 @@ export class CosmicRaysModal {
       `;
     } else if (this.activeTab === 'calorimetry') {
       const c = r.calorimetry;
-      const fermiGalaxies = Array.isArray(c.fermi_galaxies) ? c.fermi_galaxies : [];
+      const fermiGalaxies = (Array.isArray(c.fermi_galaxies) ? c.fermi_galaxies : []).filter(isRecord);
       const galRows = fermiGalaxies
         .map(
           (g) => `
@@ -1551,7 +1567,7 @@ export class CosmicRaysModal {
         </div>
       `;
     } else if (this.activeTab === 'instability') {
-      const ionSummaries = Array.isArray(r.ion_summaries) ? r.ion_summaries : [];
+      const ionSummaries = (Array.isArray(r.ion_summaries) ? r.ion_summaries : []).filter(isRecord);
       const ionCards = ionSummaries
         .map((ion) => {
           const dFcPrefix = Number.isFinite(ion.delta_fc_inner) && ion.delta_fc_inner >= 0 ? '+' : '';
@@ -1711,7 +1727,7 @@ export class CosmicRaysModal {
       if (this.captionEl) {
         this.captionEl.innerHTML = `
           <span>${formatMathHtml('Log–log $L_\\gamma$ (0.1–100 GeV) vs SFR with calorimetric limit ($f_{\\rm cal} = 1$), 10 Fermi-LAT SF galaxies, CTA 50h sensitivity, and live model star.')}</span>
-          <span>${formatMathHtml(`$f_{\\rm cal} = ${fmtPct(r.calorimetry.f_cal, 1)}$`)}</span>
+          <span>${formatMathHtml('$f_{\\rm cal} =$')} ${escapeHtml(fmtPct(r.calorimetry.f_cal, 1))}</span>
         `;
       }
     } else if (this.activeTab === 'instability') {
@@ -2174,8 +2190,9 @@ export class CosmicRaysModal {
       ctx.lineWidth = 1.2;
       ctx.stroke();
 
-      const [ox, oy] = labelOffsets[g.name] ?? [8, -6];
-      drawMathText(ctx, g.name, gx + ox, gy + oy, { color: th.text, align: 'left', baseline: 'alphabetic' });
+      const gName = typeof g.name === 'string' ? g.name : 'Unknown';
+      const [ox, oy] = labelOffsets[gName] ?? [8, -6];
+      drawMathText(ctx, gName, gx + ox, gy + oy, { color: th.text, align: 'left', baseline: 'alphabetic' });
     }
 
     // Highlighted live model star marker
