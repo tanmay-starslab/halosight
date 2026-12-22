@@ -570,7 +570,7 @@ fn default_scale() -> String {
     "CGM".to_string()
 }
 fn default_cloudy_model() -> String {
-    "c17-fg11".to_string()
+    crate::ionization::IonizationModel::default().id().to_string()
 }
 
 impl MacroStepKind {
@@ -1371,7 +1371,7 @@ fn validate_pipeline_inner(
 fn build_citation_context(pipeline: &MacroPipeline, lifted: &[MacroParam]) -> CitationContext {
     let mut suite = String::new();
     let mut scale = String::from("CGM");
-    let mut cloudy_model = String::from("c17-fg11");
+    let mut cloudy_model = crate::ionization::IonizationModel::default().id().to_string();
     let mut redshift = 0.0_f64;
     let mut render_mode = String::from("volume");
     let mut active_modules: BTreeSet<String> = BTreeSet::new();

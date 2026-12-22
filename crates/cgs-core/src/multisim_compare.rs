@@ -1489,7 +1489,7 @@ fn project_snapshot_matched(
 
     let cloudy_lut = crate::ionization::FixedRedshiftCloudyLut::new(
         redshift,
-        crate::ionization::IonizationModel::Cloudy17Fg11,
+        crate::ionization::IonizationModel::default(),
         &[IonId::HI, IonId::MgII, IonId::CIV, IonId::OVI],
     );
 

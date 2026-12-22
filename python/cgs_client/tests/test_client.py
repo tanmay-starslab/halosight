@@ -1084,6 +1084,20 @@ def test_wave72c_sdk_parity_methods_and_error_hardening() -> None:
         assert ray_body["synthesis"]["v_min_kms"] == -300.0
         assert ray_body["synthesis"]["num_pixels"] == 301
         assert ray_body["synthesis"]["noise_seed"] == 99
+        assert "lines" not in ray_body and "line_list" not in ray_body
+
+        # 3b. Named lines of the halosight-v1 list ride on the same ray request
+        c.lines()
+        assert calls[-1] == ("GET", "/api/lines", None)
+        c.cast_ray(lines=["OVI_1037", " HI_1025 "], line_list="halosight-v1", model="c23-fg20")
+        assert calls[-1][2]["lines"] == ["OVI_1037", "HI_1025"]
+        assert calls[-1][2]["line_list"] == "halosight-v1"
+        assert calls[-1][2]["model"] == "c23-fg20"
+        c.cast_ray(lines=[])
+        assert calls[-1][2]["lines"] == []
+        for bad in ("OVI_1037", ["OVI_1037", ""], [1037], ["x"] * 65):
+            with pytest.raises(ValueError):
+                c.cast_ray(lines=bad)
 
         c.load_trident_lightray(path="/tmp/ray.h5", b_turb_kms=12.0, run_voigt_fit=True, num_pixels=201)
         trident_body = calls[-1][2]

@@ -1403,7 +1403,7 @@ export class SpectraPane {
   private spectraLayoutMode: SpectraLayoutMode = 'grid';
   private analysisView: AnalysisView | null = null;
   private analysisViewPromise: Promise<AnalysisView | null> | null = null;
-  private selectedCloudyModel: CloudyModelId = 'c17-fg11';
+  private selectedCloudyModel: CloudyModelId = 'c23-fg20';
   private pendingAnalysisIonId: string | null = null;
   private pendingAnalysisLocalSurvey: {
     objectId: string;
@@ -1539,7 +1539,7 @@ export class SpectraPane {
   private localSurveyObjectId: string | null = null;
   private localSurveyEntries: HostedSightlineEntry[] = [];
   private localSurveyElapsedMs: number | null = null;
-  private localSurveyModel = 'c17-fg11';
+  private localSurveyModel = 'c23-fg20';
   private localSurveyBusy = false;
   private localSurveyMenuOpen = false;
   private localSurveySelectedCount: 36 | 64 | 100 = 64;

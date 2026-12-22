@@ -1097,7 +1097,7 @@ impl SpatialIndex {
         let owned_lut = if shared_lut.is_none() && coalesced.len() >= 512 {
             Some(crate::ionization::FixedRedshiftCloudyLut::new(
                 z_red,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
+                crate::ionization::IonizationModel::default(),
                 &crate::ionization::ALL_IONS,
             ))
         } else {
@@ -1781,7 +1781,7 @@ impl SpatialIndex {
                 common_z.map(|z_red| {
                     crate::ionization::FixedRedshiftCloudyLut::new(
                         z_red,
-                        crate::ionization::IonizationModel::Cloudy17Fg11,
+                        crate::ionization::IonizationModel::default(),
                         &crate::ionization::ALL_IONS,
                     )
                 })
@@ -2903,7 +2903,7 @@ pub fn cast_compound_periodic_ray_cancellable(
     }
 
     let z_end = z_lut.z_end();
-    // all_16_ion_densities clamps z to the CLOUDY c17.03 UVB grid; say so when the ray leaves it.
+    // all_16_ion_densities clamps z to the CLOUDY UVB grid; say so when the ray leaves it.
     let z_table_max = crate::ionization::REDSHIFT_GRID[crate::ionization::Z_RED_LEN - 1];
     if !samples.is_empty() && z_end > z_table_max {
         warnings.push(format!(
@@ -5146,7 +5146,7 @@ mod tests {
             // z_start != z_snap is allowed but reported (Trident warns the same way).
             let warned = res.warnings.iter().any(|w| w.contains("differs from the snapshot redshift"));
             assert_eq!(warned, z_start != z_snap, "{:?}", res.warnings);
-            // Past the c17.03 grid end (z = 3) the ion-table clamp is reported.
+            // Past the grid end (z = 3) the ion-table clamp is reported.
             let clamped = res.warnings.iter().any(|w| w.contains("CLOUDY table"));
             assert_eq!(clamped, exact > 3.0, "{:?}", res.warnings);
         }

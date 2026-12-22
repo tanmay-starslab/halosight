@@ -265,9 +265,13 @@ enum Commands {
         /// Run multi-component Voigt fitting.
         #[arg(long, default_value_t = false)]
         fit: bool,
-        /// CLOUDY ionization model grid (`c17-fg11` default, or `c23-fg20`).
+        /// CLOUDY ionization model grid (`c23-fg20` default, or `c17-fg11`).
         #[arg(long)]
         model: Option<String>,
+        /// Comma-separated line ids of the halosight-v1 list to synthesise beyond the 16 ions
+        /// (e.g. `OVI_1037,HI_1025,SII_1259`; at most 64; `cgs lines` is `GET /api/lines`).
+        #[arg(long)]
+        lines: Option<String>,
         /// Extract SPICE absorption components across all 16 ions (included in --json output and summary).
         #[arg(long, default_value_t = false)]
         absorbers: bool,
@@ -315,7 +319,7 @@ enum Commands {
         /// Ray path length along the line of sight in kpc.
         #[arg(long, default_value_t = 400.0, allow_negative_numbers = true)]
         length: f64,
-        /// CLOUDY ionization model grid (`c17-fg11` default, or `c23-fg20`).
+        /// CLOUDY ionization model grid (`c23-fg20` default, or `c17-fg11`).
         #[arg(long)]
         model: Option<String>,
         /// Output ready-to-paste ApJ AASTeX deluxetable LaTeX.
@@ -1230,7 +1234,7 @@ struct VoxelizeArgs {
     /// Optional cube center x,y,z in kpc (defaults to snapshot effective center).
     #[arg(long, allow_hyphen_values = true)]
     center: Option<String>,
-    /// CLOUDY ionization model grid for ion/emissivity fields (`c17-fg11` default, or `c23-fg20`).
+    /// CLOUDY ionization model grid for ion/emissivity fields (`c23-fg20` default, or `c17-fg11`).
     #[arg(long)]
     model: Option<String>,
     /// Write 3D voxelized cube to a FITS 4.0 WCS (.fits/.fit) or JSON (.json) file.
@@ -1268,7 +1272,7 @@ struct SurveyArgs {
     /// Deterministic PRNG seed for sightline sampling.
     #[arg(long)]
     seed: Option<u64>,
-    /// CLOUDY ionization model grid (`c17-fg11` default, or `c23-fg20`).
+    /// CLOUDY ionization model grid (`c23-fg20` default, or `c17-fg11`).
     #[arg(long)]
     model: Option<String>,
     /// Extract a SPICE absorber catalog (POST /api/survey/absorber-catalog) instead of raw column densities.
@@ -1570,6 +1574,10 @@ struct HostedRaycastArgs {
     /// Optional comma-separated ion filter (e.g., `HI,MgII,CIV,OVI`).
     #[arg(long)]
     ions: Option<String>,
+    /// Comma-separated line ids of the halosight-v1 list to synthesise beyond the 16 ions
+    /// (e.g. `OVI_1037,HI_1025,SII_1259`; at most 64).
+    #[arg(long)]
+    lines: Option<String>,
     /// Optional instrument preset shorthand (e.g., `COS-G130M`, `STIS-E140M`, `HIRES`, `XRISM-Resolve`).
     #[arg(long)]
     instrument: Option<String>,
@@ -2359,6 +2367,15 @@ fn parse_radial_bins(spec: &str, default_max_kpc: f64) -> Result<Vec<f64>, Strin
         .collect())
 }
 
+/// Split a `--lines` value into trimmed, non-empty line ids.
+fn parse_line_ids(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
 fn parse_ionization_model(raw: Option<&str>) -> Result<IonizationModel, CliError> {
     let Some(s) = raw else {
         return Ok(IonizationModel::default());
@@ -2379,7 +2396,7 @@ fn apply_ionization_model_to_raycast(
     model: IonizationModel,
     hi_model: cgs_core::HiModel,
 ) {
-    if model == IonizationModel::Cloudy17Fg11 {
+    if model == IonizationModel::default() {
         return;
     }
     const KPC_TO_CM: f64 = 3.085677581491367e21;
@@ -4098,6 +4115,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             hi_model,
             fit,
             model,
+            lines,
             absorbers,
             salsa_compat,
             json,
@@ -4123,6 +4141,14 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 ))
             })?;
             let ion_model = parse_ionization_model(model.as_deref())?;
+            // Refuse a line the model cannot provide before any work is done.
+            let resolved_lines = lines
+                .as_deref()
+                .map(|raw| {
+                    cgs_core::voigt::resolve_lines(&parse_line_ids(raw), None, ion_model)
+                        .map_err(CliError::Usage)
+                })
+                .transpose()?;
             let snap = load_snap(&snapshot, demo_cells)?;
             let idx = SpatialIndex::build(&snap);
             let ray = RaySpec {
@@ -4158,6 +4184,16 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 cfg.redshift = snap.meta.redshift;
             }
             let spectra = synthesize_all_16_ions(&rc.samples, &cfg);
+            let line_spectra = resolved_lines.as_ref().map(|resolved| {
+                cgs_core::voigt::synthesize_lines(
+                    resolved,
+                    ion_model,
+                    &rc.samples,
+                    Some(&snap),
+                    snap.meta.redshift,
+                    &cfg,
+                )
+            });
             let kinematics: Vec<SpectrumKinematics> = spectra
                 .iter()
                 .map(|sp| {
@@ -4235,6 +4271,9 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                 if let Some(ref abs_list) = spice_absorbers {
                     payload["absorbers"] = serde_json::to_value(abs_list)?;
                 }
+                if let Some(ref list) = line_spectra {
+                    payload["line_spectra"] = serde_json::to_value(list)?;
+                }
                 payload["engine"] = serde_json::json!({
                     "kind": "builtin",
                     "package": "halosight-cgs-core",
@@ -4281,6 +4320,23 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                         kin.dv90_kms,
                         n_fit
                     );
+                }
+                if let Some(ref list) = line_spectra {
+                    println!(
+                        "{:<14} {:>10} {:>10} {:<10} {:<12} {:<13}",
+                        "Line", "log10(N)", "EW [mA]", "Model", "Density", "Abundance"
+                    );
+                    for l in list {
+                        println!(
+                            "{:<14} {:>10.2} {:>10.1} {:<10} {:<12} {:<13}",
+                            l.line_id,
+                            l.log10_n_cm2,
+                            l.ew_angstrom * 1.0e3,
+                            l.ion_model,
+                            l.density_source,
+                            l.abundance_source
+                        );
+                    }
                 }
                 if let Some(ref abs_list) = spice_absorbers {
                     let total_comp: usize = abs_list.len();
@@ -8239,6 +8295,16 @@ fn build_hosted_raycast_request_body_with_overrides(
             ));
         }
         map.insert("ions".to_string(), serde_json::json!(ions));
+    }
+    if let Some(ref raw_lines) = args.lines {
+        let lines = parse_line_ids(raw_lines);
+        if lines.is_empty() {
+            return Err(CliError::Usage(
+                "Invalid --lines: provide at least one line id (e.g., OVI_1037,HI_1025)"
+                    .to_string(),
+            ));
+        }
+        map.insert("lines".to_string(), serde_json::json!(lines));
     }
     if let Some(ref inst) = args.instrument {
         let trimmed = inst.trim();
@@ -12503,6 +12569,8 @@ mod tests {
             "45.0",
             "--ions",
             "HI,MgII,OVI",
+            "--lines",
+            "OVI_1037, HI_1025",
             "--prefer-local",
             "--json",
         ])
@@ -12516,6 +12584,10 @@ mod tests {
                 assert_eq!(ray.object_id, "cgm-488530");
                 assert_eq!(ray.b_kpc, Some(45.0));
                 assert_eq!(ray.ions.as_deref(), Some("HI,MgII,OVI"));
+                assert_eq!(
+                    parse_line_ids(ray.lines.as_deref().unwrap()),
+                    ["OVI_1037", "HI_1025"]
+                );
                 assert!(ray.prefer_local);
                 assert!(ray.json);
             }

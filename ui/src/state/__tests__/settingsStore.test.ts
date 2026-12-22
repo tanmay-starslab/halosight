@@ -165,7 +165,7 @@ describe('settingsStore', () => {
     assert.equal(d.defaultInstrument, 'COS_G130M');
     assert.equal(d.lsfMode, 'instrument');
     assert.equal(d.velocityFrame, 'rest');
-    assert.equal(d.ionizationTable, 'fg11');
+    assert.equal(d.ionizationTable, 'fg20');
     assert.equal(d.continuumOrder, 2);
     assert.equal(d.cosmologyPreset, 'planck18');
     assert.equal(d.cacheQuotaMb, 1024);

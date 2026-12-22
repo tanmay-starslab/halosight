@@ -128,7 +128,7 @@ pub struct VolumeApiRequest {
     /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
     #[serde(default)]
     pub deposition: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -165,7 +165,7 @@ pub struct VolumeQueryRequest {
     pub stretch: Option<String>,
     #[serde(default)]
     pub deposition: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -1273,7 +1273,7 @@ pub struct MultilevelVolumeApiRequest {
     pub box_size: Option<f64>,
     #[serde(default)]
     pub stretch: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -1306,7 +1306,7 @@ pub struct MultilevelVolumeQueryRequest {
     pub encoding: String,
     #[serde(default)]
     pub stretch: Option<String>,
-    /// CLOUDY grid for ion fields (`c17-fg11` default, `c23-fg20`, or an alias).
+    /// CLOUDY grid for ion fields (`c23-fg20` default, `c17-fg11`, or an alias).
     #[serde(default)]
     pub model: Option<String>,
 }

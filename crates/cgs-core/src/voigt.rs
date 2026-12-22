@@ -4,8 +4,11 @@
 //! Uses Weideman (1994) 40-term rational expansion of the Faddeeva function $w(z)$
 //! achieving $< 10^{-12}$ accuracy across the entire upper half-plane $a \ge 0$, $u \in \mathbb{R}$.
 
-use crate::ionization::{IonId, ALL_IONS};
+use crate::ionization::{band_of_wavelength, IonId, IonSpec, IonizationModel, ALL_IONS};
+use crate::line_catalog::{GammaKind, LineSpec, LINE_LIST_ID};
 use crate::raycast::RayCellSample;
+use crate::snapshot::GasSnapshot;
+use crate::stage_table::{stage_table, StageRow};
 use crate::snapshot::SplitMix64;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -690,6 +693,41 @@ pub fn synthesize_ion_spectrum_scalar(
     synthesize_ion_spectrum_impl(ion, samples, cfg, false, None)
 }
 
+/// The four numbers of a transition that set its optical depth.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LineAtom {
+    /// Vacuum rest wavelength [Angstrom].
+    pub lambda_a: f64,
+    /// Absorption oscillator strength.
+    pub f_osc: f64,
+    /// Radiative damping constant [s^-1].
+    pub gamma_s: f64,
+    /// Atomic mass [amu].
+    pub mass_amu: f64,
+}
+
+impl From<&IonSpec> for LineAtom {
+    fn from(spec: &IonSpec) -> Self {
+        Self {
+            lambda_a: spec.lambda_a,
+            f_osc: spec.f_osc,
+            gamma_s: spec.gamma_s,
+            mass_amu: spec.mass_amu,
+        }
+    }
+}
+
+impl From<&LineSpec> for LineAtom {
+    fn from(line: &LineSpec) -> Self {
+        Self {
+            lambda_a: line.lambda_a,
+            f_osc: line.f_osc,
+            gamma_s: line.gamma_s,
+            mass_amu: line.mass_amu,
+        }
+    }
+}
+
 /// Line parameters `(v0 [km/s], b [km/s], a, tau_0)` of every cell that absorbs in `ion`,
 /// plus the total column of the ion along the ray [cm^-2].
 fn ion_lines(
@@ -697,22 +735,37 @@ fn ion_lines(
     samples: &[RayCellSample],
     cfg: &SynthesisConfig,
 ) -> (Vec<(f64, f64, f64, f64)>, f64) {
-    let spec = ion.spec();
-    let lambda_cm = spec.lambda_a * 1e-8;
-    let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
-    let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
-    let two_kb_over_m = (2.0 * K_B_ERG) / (spec.mass_amu * AMU_G);
+    let ion_idx = ion.index();
+    line_params(
+        ion.spec().into(),
+        samples,
+        |_, cell| cell.ion_densities[ion_idx],
+        cfg,
+    )
+}
+
+/// [`ion_lines`] for any transition: `density(i, cell)` is the absorber density [cm^-3] of
+/// sample `i`.
+fn line_params(
+    atom: LineAtom,
+    samples: &[RayCellSample],
+    density: impl Fn(usize, &RayCellSample) -> f64,
+    cfg: &SynthesisConfig,
+) -> (Vec<(f64, f64, f64, f64)>, f64) {
+    let lambda_cm = atom.lambda_a * 1e-8;
+    let coeff_tau = SQRT_PI_E2_OVER_MEC * atom.f_osc * lambda_cm;
+    let a_prefactor = (atom.gamma_s * lambda_cm) / (4.0 * PI);
+    let two_kb_over_m = (2.0 * K_B_ERG) / (atom.mass_amu * AMU_G);
     let b_turb_cms = if cfg.b_turb_kms.is_finite() {
         cfg.b_turb_kms.max(0.0)
     } else {
         0.0
     } * 1e5;
     let b_turb_sq = b_turb_cms * b_turb_cms;
-    let ion_idx = ion.index();
     let mut total_col = 0.0_f64;
     let mut lines: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(samples.len());
-    for cell in samples {
-        let n_ion = cell.ion_densities[ion_idx];
+    for (i, cell) in samples.iter().enumerate() {
+        let n_ion = density(i, cell);
         if !(n_ion.is_finite()
             && n_ion > 0.0
             && cell.dl_kpc.is_finite()
@@ -1033,16 +1086,91 @@ fn synthesize_ion_spectrum_impl(
     // Every caller (HTTP, chat, live RPC) reaches this point, so bound the request here.
     let cfg = &cfg.sanitized();
     let spec = ion.spec();
-    let band = spec.band();
+    // Pass 1: line parameters (v0, b [km/s], a, tau_0) of every cell that contributes.
+    let (lines, total_col) = ion_lines(ion, samples, cfg);
+    let noise_seed = cfg
+        .noise_seed
+        .wrapping_add((ion.index() as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95));
+    let s = synthesize_from_lines(
+        spec.lambda_a,
+        lines,
+        total_col,
+        noise_seed,
+        cfg,
+        use_batch_simd,
+        k_fixed,
+    );
+    let voigt_fit = if cfg.run_voigt_fit && s.ew_angstrom > 1e-4 {
+        Some(fit_voigt_components_with_lsf_at_z(
+            ion,
+            &s.velocity_kms,
+            &s.flux_observed,
+            &s.flux_err,
+            s.r_line,
+            s.cos_lsf,
+            cfg.redshift,
+            6,
+        ))
+    } else {
+        None
+    };
+    IonSpectrum {
+        ion,
+        name: spec.name.to_string(),
+        label: spec.label.to_string(),
+        band: s.band.to_string(),
+        lambda_a: spec.lambda_a,
+        velocity_kms: s.velocity_kms,
+        tau: s.tau,
+        flux_true: s.flux_true,
+        flux_lsf: s.flux_lsf,
+        flux_observed: s.flux_observed,
+        flux_err: s.flux_err,
+        log10_n_cm2: s.log10_n_cm2,
+        ew_angstrom: s.ew_angstrom,
+        v_centroid_kms: s.v_centroid_kms,
+        dv90_kms: s.dv90_kms,
+        voigt_fit,
+        lsf_warning: s.lsf_warning,
+    }
+}
+
+/// What [`synthesize_from_lines`] returns: the arrays and observables of one transition.
+struct SynthesizedLine {
+    band: &'static str,
+    r_line: Option<f64>,
+    cos_lsf: Option<crate::cos_lsf::CosLsf>,
+    velocity_kms: Vec<f64>,
+    tau: Vec<f64>,
+    flux_true: Vec<f64>,
+    flux_lsf: Vec<f64>,
+    flux_observed: Vec<f64>,
+    flux_err: Vec<f64>,
+    log10_n_cm2: f64,
+    ew_angstrom: f64,
+    v_centroid_kms: f64,
+    dv90_kms: f64,
+    lsf_warning: Option<String>,
+}
+
+/// Optical depth, flux, LSF, noise and observables of one transition at `lambda_a` from its
+/// per-cell line parameters. `cfg` is already sanitized; `noise_seed` is the final seed.
+fn synthesize_from_lines(
+    lambda_a: f64,
+    lines: Vec<(f64, f64, f64, f64)>,
+    total_col: f64,
+    noise_seed: u64,
+    cfg: &SynthesisConfig,
+    use_batch_simd: bool,
+    k_fixed: Option<usize>,
+) -> SynthesizedLine {
+    let band = band_of_wavelength(lambda_a);
     let r_ion = cfg.resolving_power_for(band);
     let n_pix = cfg.num_pixels;
     let dv = (cfg.v_max_kms - cfg.v_min_kms) / ((n_pix - 1) as f64);
     let velocity_kms: Vec<f64> = (0..n_pix)
         .map(|i| cfg.v_min_kms + (i as f64) * dv)
         .collect();
-
-    // Pass 1: line parameters (v0, b [km/s], a, tau_0) of every cell that contributes.
-    let (lines, total_col) = ion_lines(ion, samples, cfg);
 
     // tau is evaluated on a grid k times finer than the output and box-averaged onto the
     // output pixels; k is odd so each output pixel averages exactly k centred fine samples.
@@ -1208,20 +1336,20 @@ fn synthesize_ion_spectrum_impl(
         }
         (tau, flux_true, ew_sum)
     };
-    let ew_angstrom = ew_sum * (dv_f * (spec.lambda_a / C_KMS));
+    let ew_angstrom = ew_sum * (dv_f * (lambda_a / C_KMS));
 
     // The LSF runs on the output grid, as in Trident: its cost stays within the `sanitized()`
     // bounds and the UI's re-convolution of `flux_true` (ui/src/lib/lsf.ts) reproduces it exactly.
     // Gate tabulated COS LSFs on the observed-frame wavelength `(1 + z) * lambda_rest` against
     // the grating's actual tabulated coverage (`table_covers`), falling back to Gaussian LSF
     // with an explicit warning rather than silently clamping to a band-edge column.
-    let lambda_obs_a = spec.lambda_a * (1.0 + cfg.redshift);
+    let lambda_obs_a = lambda_a * (1.0 + cfg.redshift);
     let cos_lsf = cfg.lsf.filter(|lsf| lsf.table_covers(lambda_obs_a));
     let lsf_warning = match (cfg.lsf, cos_lsf) {
         (Some(req_lsf), None) => Some(format!(
             "Requested COS LSF {:?} does not cover observed wavelength {:.2} A \
              (rest {:.2} A at z={:.4}); fell back to Gaussian LSF.",
-            req_lsf, lambda_obs_a, spec.lambda_a, cfg.redshift
+            req_lsf, lambda_obs_a, lambda_a, cfg.redshift
         )),
         _ => None,
     };
@@ -1232,13 +1360,8 @@ fn synthesize_ion_spectrum_impl(
     };
 
     // Deterministic seeded photon noise
-    let (flux_observed, flux_err) = match cfg.snr_pixel_for(spec.lambda_a, dv) {
-        Some(snr_pix) => apply_photon_noise(
-            &flux_lsf,
-            snr_pix,
-            cfg.noise_seed
-                .wrapping_add((ion.index() as u64 + 1).wrapping_mul(0x517C_C1B7_2722_0A95)),
-        ),
+    let (flux_observed, flux_err) = match cfg.snr_pixel_for(lambda_a, dv) {
+        Some(snr_pix) => apply_photon_noise(&flux_lsf, snr_pix, noise_seed),
         _ => (flux_lsf.clone(), vec![0.01; n_pix]),
     };
 
@@ -1250,27 +1373,10 @@ fn synthesize_ion_spectrum_impl(
         .collect();
     let (v_centroid_kms, dv90_kms) = compute_kinematics(&velocity_kms, &tau_lsf);
 
-    let voigt_fit = if cfg.run_voigt_fit && ew_angstrom > 1e-4 {
-        Some(fit_voigt_components_with_lsf_at_z(
-            ion,
-            &velocity_kms,
-            &flux_observed,
-            &flux_err,
-            r_ion,
-            cos_lsf,
-            cfg.redshift,
-            6,
-        ))
-    } else {
-        None
-    };
-
-    IonSpectrum {
-        ion,
-        name: spec.name.to_string(),
-        label: spec.label.to_string(),
-        band: band.to_string(),
-        lambda_a: spec.lambda_a,
+    SynthesizedLine {
+        band,
+        r_line: r_ion,
+        cos_lsf,
         velocity_kms,
         tau,
         flux_true,
@@ -1287,7 +1393,6 @@ fn synthesize_ion_spectrum_impl(
         ew_angstrom,
         v_centroid_kms,
         dv90_kms,
-        voigt_fit,
         lsf_warning,
     }
 }
@@ -1311,6 +1416,389 @@ pub fn synthesize_all_16_ions_scalar(
     ALL_IONS
         .par_iter()
         .map(|&ion| synthesize_ion_spectrum_scalar(ion, samples, cfg))
+        .collect()
+}
+
+/// Most lines one request may synthesise beyond the 16 ions.
+pub const MAX_LINES_PER_REQUEST: usize = 64;
+
+/// `abundance_source` of a line: the cell's own element mass fraction (C, N, O, Ne, Mg, Si, Fe).
+pub const LINE_ABUNDANCE_TRACKED: &str = "tracked";
+/// `abundance_source` of a line: GASS10 solar ratio times the cell metallicity.
+pub const LINE_ABUNDANCE_SOLAR_SCALED: &str = "solar_scaled";
+/// `abundance_source` of a hydrogen line: the cell's hydrogen density itself.
+pub const LINE_ABUNDANCE_HYDROGEN: &str = "hydrogen";
+
+/// log10 (X/H) of the metals of the stage table that have no engine ion: Grevesse, Asplund,
+/// Sauval & Scott (2010, Ap&SS 328, 179), CLOUDY `abundances GASS10`, the values of
+/// `LOG_ABUND_GASS10` in `scripts/cloudy_c23_fg20_grid.py`. The other elements take
+/// `IonSpec::solar_abundance`, so a line and its engine ion share one number.
+/// shortcut: metals only (every entry scales with Z); the list has no helium line. A helium
+/// line needs He/H without the Z factor before it is added here.
+const LOG_ABUND_GASS10_NO_ENGINE_ION: [(&str, f64); 1] = [("S", -4.88)];
+
+/// How a line of the list gets its absorber density.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineDensitySource {
+    /// One of the 16 engine ions: the ray's own density of that ion, so a doublet partner has
+    /// the column of the engine line and the Lyman series follows the H I rule. Either model.
+    EngineIon(IonId),
+    /// `n_H (n_X / n_H) f_stage` from the all-stage CLOUDY c23.01 / FG20 table.
+    StageTable(StageRow),
+}
+
+impl LineDensitySource {
+    /// `engine_ion` or `stage_table`, as written in API responses.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::EngineIon(_) => "engine_ion",
+            Self::StageTable(_) => "stage_table",
+        }
+    }
+}
+
+/// Engine ion with exactly this name (`SIII` is S III, never `SiII`).
+fn engine_ion_named(name: &str) -> Option<IonId> {
+    ALL_IONS.into_iter().find(|ion| ion.spec().name == name)
+}
+
+/// A metal engine ion of `element`: it carries the element's solar abundance and its
+/// tracked-abundance rule. `None` for hydrogen and for elements without an engine ion.
+fn engine_ion_of_element(element: &str) -> Option<IonId> {
+    ALL_IONS.into_iter().find(|ion| {
+        let spec = ion.spec();
+        spec.scales_with_z
+            && spec
+                .name
+                .strip_prefix(element)
+                .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_lowercase()))
+    })
+}
+
+/// GASS10 number abundance `n_X / n_H` at solar metallicity, `None` when not on file.
+fn solar_abundance_of(element: &str) -> Option<f64> {
+    engine_ion_of_element(element)
+        .map(|ion| ion.spec().solar_abundance)
+        .or_else(|| {
+            LOG_ABUND_GASS10_NO_ENGINE_ION
+                .iter()
+                .find(|(el, _)| *el == element)
+                .map(|(_, log_a)| 10f64.powf(*log_a))
+        })
+}
+
+/// Where `line` takes its density under `model`, or the plain reason it cannot be synthesised.
+/// The reason is what the API returns with status 400: the model is never switched silently.
+pub fn line_density_source(
+    line: &LineSpec,
+    model: IonizationModel,
+) -> Result<LineDensitySource, String> {
+    if !line.from_ground_level() {
+        return Err(format!(
+            "{} absorbs from an excited level ({} cm^-1 above the ground level); level populations are not modeled",
+            line.id, line.e_lower_cm1
+        ));
+    }
+    if let Some(ion) = engine_ion_named(line.ion()) {
+        return Ok(LineDensitySource::EngineIon(ion));
+    }
+    let table = stage_table();
+    let Some(row) = table.row(line.element, line.stage) else {
+        return Err(format!(
+            "{} needs the ionization fraction of {} stage {}, which no shipped table holds",
+            line.id, line.element, line.stage
+        ));
+    };
+    if solar_abundance_of(line.element).is_none() {
+        return Err(format!(
+            "{}: no solar abundance on file for {}",
+            line.id, line.element
+        ));
+    }
+    if model != table.model() {
+        return Err(format!(
+            "{} needs the ionization fraction of {} stage {}, which only the {} model has; {} holds 16 ions. Request model={}",
+            line.id,
+            line.element,
+            line.stage,
+            table.model().id(),
+            model.id(),
+            table.model().id()
+        ));
+    }
+    Ok(LineDensitySource::StageTable(row))
+}
+
+/// Resolve requested line ids against the line list `line_list` (only `halosight-v1` exists).
+/// Errors are plain sentences for a 400 response: too many lines, an unknown list, an unknown
+/// or repeated id, or a line `model` cannot provide.
+pub fn resolve_lines(
+    ids: &[String],
+    line_list: Option<&str>,
+    model: IonizationModel,
+) -> Result<Vec<(&'static LineSpec, LineDensitySource)>, String> {
+    if let Some(list) = line_list.map(str::trim).filter(|l| !l.is_empty()) {
+        if list != LINE_LIST_ID {
+            let shown: String = list.chars().take(64).collect();
+            return Err(format!(
+                "Unknown line_list '{shown}'. Supported: {LINE_LIST_ID}"
+            ));
+        }
+    }
+    if ids.len() > MAX_LINES_PER_REQUEST {
+        return Err(format!(
+            "{} lines requested; at most {MAX_LINES_PER_REQUEST} per request",
+            ids.len()
+        ));
+    }
+    let mut out: Vec<(&'static LineSpec, LineDensitySource)> = Vec::with_capacity(ids.len());
+    for raw in ids {
+        let id = raw.trim();
+        let Some(line) = crate::line_catalog::find_line(id) else {
+            let shown: String = id.chars().take(64).collect();
+            let ion = id.split('_').next().unwrap_or("");
+            let near: Vec<&str> = crate::line_catalog::line_catalog()
+                .iter()
+                .filter(|l| l.ion() == ion)
+                .map(|l| l.id)
+                .take(12)
+                .collect();
+            return Err(if near.is_empty() {
+                format!("Unknown line '{shown}' in {LINE_LIST_ID}; GET /api/lines lists every id")
+            } else {
+                format!(
+                    "Unknown line '{shown}' in {LINE_LIST_ID}. Lines of {ion}: {}",
+                    near.join(", ")
+                )
+            });
+        };
+        if out.iter().any(|(l, _)| l.id == line.id) {
+            return Err(format!("Line {} is listed twice", line.id));
+        }
+        out.push((line, line_density_source(line, model)?));
+    }
+    Ok(out)
+}
+
+/// Absorber density of one line along a ray, with the labels its spectrum must carry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LineDensities {
+    /// Density [cm^-3] per ray sample.
+    pub n_cm3: Vec<f64>,
+    /// One of the `LINE_ABUNDANCE_*` labels.
+    pub abundance_source: &'static str,
+    /// Caveats that apply to this line on this ray (`no_dust_depletion`, `below_grid_T`,
+    /// `gamma_lower_limit`, `multiplet_mean`).
+    pub notes: Vec<&'static str>,
+}
+
+/// Density of `line` in every sample of a ray cast at `redshift`.
+///
+/// `source` comes from [`line_density_source`]. `snapshot` is the snapshot the ray was cast
+/// on; with it a tracked element (C, N, O, Ne, Mg, Si, Fe) uses the cell's own abundance,
+/// exactly as the 16 ions do. The samples must already carry the densities of the model the
+/// request asked for.
+pub fn line_number_densities(
+    line: &LineSpec,
+    source: LineDensitySource,
+    samples: &[RayCellSample],
+    snapshot: Option<&GasSnapshot>,
+    redshift: f64,
+) -> LineDensities {
+    let tracked_snapshot = snapshot
+        .filter(|s| s.abundance_source() == crate::snapshot::ABUNDANCE_SOURCE_TRACKED);
+    let element_ion = engine_ion_of_element(line.element);
+    let abundance_source = if line.element == "H" {
+        LINE_ABUNDANCE_HYDROGEN
+    } else if element_ion.is_some() && tracked_snapshot.is_some() {
+        LINE_ABUNDANCE_TRACKED
+    } else {
+        LINE_ABUNDANCE_SOLAR_SCALED
+    };
+    let n_cm3: Vec<f64> = match source {
+        LineDensitySource::EngineIon(ion) => {
+            let idx = ion.index();
+            samples.iter().map(|s| s.ion_densities[idx]).collect()
+        }
+        LineDensitySource::StageTable(row) => {
+            let table = stage_table();
+            let solar = solar_abundance_of(line.element).unwrap_or(0.0);
+            samples
+                .iter()
+                .map(|s| {
+                    if !(s.nh_cm3.is_finite() && s.nh_cm3 > 0.0) {
+                        return 0.0;
+                    }
+                    let z = if s.z_zsun.is_finite() {
+                        s.z_zsun.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let f = table.fraction(row, s.nh_cm3, s.temp_k, s.z_zsun, redshift);
+                    let mut n = s.nh_cm3 * solar * z * f;
+                    if let (Some(ion), Some(snap)) = (element_ion, tracked_snapshot) {
+                        if s.cell_index < snap.len() {
+                            // Same rule as `GasSnapshot::apply_tracked_abundances`.
+                            n *= snap.tracked_abundance_scale(
+                                s.cell_index,
+                                ion,
+                                snap.metallicity_zsun[s.cell_index] as f64,
+                            );
+                        }
+                    }
+                    n
+                })
+                .collect()
+        }
+    };
+    let mut notes = Vec::new();
+    if line.gamma_kind == GammaKind::SingleBranch {
+        notes.push("gamma_lower_limit");
+    }
+    if line.multiplet {
+        notes.push("multiplet_mean");
+    }
+    // Refractory elements: the tables keep every atom in the gas phase (Jenkins 2009).
+    if matches!(line.element, "Mg" | "Si" | "Fe") {
+        notes.push("no_dust_depletion");
+    }
+    // The grids stop at 1e3 K; colder gas is evaluated at the grid edge.
+    if samples
+        .iter()
+        .zip(&n_cm3)
+        .any(|(s, n)| *n > 0.0 && s.temp_k < 1.0e3)
+    {
+        notes.push("below_grid_T");
+    }
+    LineDensities {
+        n_cm3,
+        abundance_source,
+        notes,
+    }
+}
+
+/// Synthesized absorption spectrum of one line of the line list, with its provenance.
+///
+/// Same arrays as [`IonSpectrum`], one velocity panel per line: a blend with a different line
+/// is not modeled, and no Voigt fit is run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineSpectrum {
+    /// Line id in `line_list` (`OVI_1037`).
+    pub line_id: String,
+    pub line_list: String,
+    /// Ion in the engine's spelling (`OVI`).
+    pub ion: String,
+    pub element: String,
+    /// Spectroscopic stage: 1 is the neutral atom.
+    pub stage: u8,
+    pub band: String,
+    pub lambda_a: f64,
+    pub f_osc: f64,
+    pub gamma_s: f64,
+    /// Citation of the table the atomic data were copied from.
+    pub atomic_source: String,
+    /// Ionisation model id (`c23-fg20`) the densities come from.
+    pub ion_model: String,
+    /// `engine_ion` or `stage_table` ([`LineDensitySource::id`]).
+    pub density_source: String,
+    /// `tracked`, `solar_scaled` or `hydrogen`.
+    pub abundance_source: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    pub velocity_kms: Vec<f64>,
+    pub tau: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flux_true: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub flux_lsf: Vec<f64>,
+    pub flux_observed: Vec<f64>,
+    pub flux_err: Vec<f64>,
+    pub log10_n_cm2: f64,
+    pub ew_angstrom: f64,
+    pub v_centroid_kms: f64,
+    pub dv90_kms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lsf_warning: Option<String>,
+}
+
+fn fnv1a64(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Synthesize one line from its per-sample densities ([`line_number_densities`]) with the same
+/// kernel, sub-sampling, LSF and noise as [`synthesize_ion_spectrum`]. The noise seed is
+/// `cfg.noise_seed` plus a hash of the line id, so each line has its own fixed noise.
+pub fn synthesize_line_spectrum(
+    line: &LineSpec,
+    source: LineDensitySource,
+    model: IonizationModel,
+    densities: &LineDensities,
+    samples: &[RayCellSample],
+    cfg: &SynthesisConfig,
+) -> LineSpectrum {
+    let cfg = &cfg.sanitized();
+    let (lines, total_col) = line_params(
+        line.into(),
+        samples,
+        |i, _| densities.n_cm3.get(i).copied().unwrap_or(0.0),
+        cfg,
+    );
+    let s = synthesize_from_lines(
+        line.lambda_a,
+        lines,
+        total_col,
+        cfg.noise_seed.wrapping_add(fnv1a64(line.id)),
+        cfg,
+        true,
+        None,
+    );
+    LineSpectrum {
+        line_id: line.id.to_string(),
+        line_list: LINE_LIST_ID.to_string(),
+        ion: line.ion().to_string(),
+        element: line.element.to_string(),
+        stage: line.stage,
+        band: s.band.to_string(),
+        lambda_a: line.lambda_a,
+        f_osc: line.f_osc,
+        gamma_s: line.gamma_s,
+        atomic_source: line.source.citation().to_string(),
+        ion_model: model.id().to_string(),
+        density_source: source.id().to_string(),
+        abundance_source: densities.abundance_source.to_string(),
+        notes: densities.notes.iter().map(|n| n.to_string()).collect(),
+        velocity_kms: s.velocity_kms,
+        tau: s.tau,
+        flux_true: s.flux_true,
+        flux_lsf: s.flux_lsf,
+        flux_observed: s.flux_observed,
+        flux_err: s.flux_err,
+        log10_n_cm2: s.log10_n_cm2,
+        ew_angstrom: s.ew_angstrom,
+        v_centroid_kms: s.v_centroid_kms,
+        dv90_kms: s.dv90_kms,
+        lsf_warning: s.lsf_warning,
+    }
+}
+
+/// Synthesize every resolved line ([`resolve_lines`]) of a ray in parallel, in request order.
+/// `samples` must carry the 16-ion densities of `model`; `redshift` is the one the ray used.
+pub fn synthesize_lines(
+    lines: &[(&'static LineSpec, LineDensitySource)],
+    model: IonizationModel,
+    samples: &[RayCellSample],
+    snapshot: Option<&GasSnapshot>,
+    redshift: f64,
+    cfg: &SynthesisConfig,
+) -> Vec<LineSpectrum> {
+    lines
+        .par_iter()
+        .map(|&(line, source)| {
+            let densities = line_number_densities(line, source, samples, snapshot, redshift);
+            synthesize_line_spectrum(line, source, model, &densities, samples, cfg)
+        })
         .collect()
 }
 
@@ -2472,6 +2960,165 @@ pub fn fit_voigt_components_with_lsf_at_z(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `ion_lines` as it was before it was split into [`line_params`], kept verbatim: the
+    /// any-line path must hand the 16 ions the same bits on every platform.
+    fn frozen_ion_lines(
+        ion: IonId,
+        samples: &[RayCellSample],
+        cfg: &SynthesisConfig,
+    ) -> (Vec<(f64, f64, f64, f64)>, f64) {
+        let spec = ion.spec();
+        let lambda_cm = spec.lambda_a * 1e-8;
+        let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
+        let a_prefactor = (spec.gamma_s * lambda_cm) / (4.0 * PI);
+        let two_kb_over_m = (2.0 * K_B_ERG) / (spec.mass_amu * AMU_G);
+        let b_turb_cms = if cfg.b_turb_kms.is_finite() {
+            cfg.b_turb_kms.max(0.0)
+        } else {
+            0.0
+        } * 1e5;
+        let b_turb_sq = b_turb_cms * b_turb_cms;
+        let ion_idx = ion.index();
+        let mut total_col = 0.0_f64;
+        let mut lines: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(samples.len());
+        for cell in samples {
+            let n_ion = cell.ion_densities[ion_idx];
+            if !(n_ion.is_finite()
+                && n_ion > 0.0
+                && cell.dl_kpc.is_finite()
+                && cell.dl_kpc > 0.0
+                && cell.v_los_kms.is_finite()
+                && cell.temp_k.is_finite())
+            {
+                continue;
+            }
+            let n_col = n_ion * cell.dl_kpc * KPC_TO_CM;
+            if !n_col.is_finite() {
+                continue;
+            }
+            total_col += n_col;
+            if n_col < 1e7 {
+                continue;
+            }
+            let b_therm_sq = two_kb_over_m * cell.temp_k.max(10.0);
+            let b_cms = (b_therm_sq + b_turb_sq).sqrt().max(1e4);
+            if !b_cms.is_finite() {
+                continue;
+            }
+            let inv_b_cms = 1.0 / b_cms;
+            let a_damp = a_prefactor * inv_b_cms;
+            let tau_0 = coeff_tau * n_col * inv_b_cms;
+            if !a_damp.is_finite() || !tau_0.is_finite() || tau_0 < 1e-7 {
+                continue;
+            }
+            lines.push((cell.v_los_kms, b_cms * 1e-5, a_damp, tau_0));
+        }
+        (lines, total_col)
+    }
+
+    #[test]
+    fn line_params_match_the_frozen_ion_lines() {
+        let samples: Vec<RayCellSample> = (0..40)
+            .map(|i| {
+                let x = i as f64;
+                let (nh_cm3, temp_k, z_zsun) = (
+                    10f64.powf(-5.0 + 0.11 * x),
+                    10f64.powf(3.9 + 0.06 * x),
+                    0.05 + 0.02 * x,
+                );
+                let mut ion_densities = crate::ionization::all_16_ion_densities_with_model(
+                    nh_cm3,
+                    temp_k,
+                    z_zsun,
+                    0.3,
+                    IonizationModel::Cloudy23Fg20,
+                );
+                // Cells the old loop skipped must still be skipped.
+                if i == 7 {
+                    ion_densities[3] = f64::NAN;
+                }
+                RayCellSample {
+                    s_kpc: x,
+                    dl_kpc: if i == 11 { 0.0 } else { 0.3 + 0.05 * x },
+                    v_los_kms: if i == 13 { f64::INFINITY } else { -180.0 + 9.0 * x },
+                    nh_cm3,
+                    temp_k,
+                    z_zsun,
+                    cell_index: i,
+                    ion_densities,
+                }
+            })
+            .collect();
+        let mut absorbing = 0;
+        for cfg in [
+            SynthesisConfig::default(),
+            SynthesisConfig { b_turb_kms: f64::NAN, ..SynthesisConfig::default() },
+        ] {
+            for ion in ALL_IONS {
+                let (old, old_col) = frozen_ion_lines(ion, &samples, &cfg);
+                let (new, new_col) = ion_lines(ion, &samples, &cfg);
+                assert_eq!(old_col.to_bits(), new_col.to_bits(), "{ion:?} column");
+                assert_eq!(old.len(), new.len(), "{ion:?} line count");
+                for (a, b) in old.iter().zip(&new) {
+                    for (x, y) in [(a.0, b.0), (a.1, b.1), (a.2, b.2), (a.3, b.3)] {
+                        assert_eq!(x.to_bits(), y.to_bits(), "{ion:?}");
+                    }
+                }
+                absorbing += usize::from(!new.is_empty());
+            }
+        }
+        assert!(absorbing >= 20, "only {absorbing} ion and config pairs absorb");
+    }
+
+    #[test]
+    fn engine_ion_lookup_is_exact_and_never_confuses_sulfur_with_silicon() {
+        assert_eq!(engine_ion_named("SiII"), Some(IonId::SiII));
+        assert_eq!(engine_ion_named("SIII"), None, "S III is not Si II");
+        assert_eq!(engine_ion_named("siii"), None);
+        assert_eq!(engine_ion_of_element("S"), None, "sulfur has no engine ion");
+        assert_eq!(engine_ion_of_element("H"), None);
+        assert_eq!(engine_ion_of_element("N"), Some(IonId::NV));
+        assert_eq!(engine_ion_of_element("Ne"), Some(IonId::NeVIII));
+        for (el, ion) in [("C", IonId::CII), ("O", IonId::OI), ("Si", IonId::SiII)] {
+            assert_eq!(engine_ion_of_element(el), Some(ion));
+        }
+        // Every line that names an engine ion has that ion's element and stage, and no line
+        // of the same element and stage is spelled differently.
+        for ion in ALL_IONS {
+            let name = ion.spec().name;
+            let mine: Vec<_> = crate::line_catalog::line_catalog()
+                .iter()
+                .filter(|l| l.ion() == name)
+                .collect();
+            assert!(!mine.is_empty(), "{name} has no line in the list");
+            let (el, st) = (mine[0].element, mine[0].stage);
+            for l in crate::line_catalog::line_catalog() {
+                assert_eq!(
+                    l.ion() == name,
+                    l.element == el && l.stage == st,
+                    "{} against {name}",
+                    l.id
+                );
+            }
+        }
+        // GASS10, as in LOG_ABUND_GASS10 of scripts/cloudy_c23_fg20_grid.py.
+        for (el, log_a) in [
+            ("C", -3.57),
+            ("N", -4.17),
+            ("O", -3.31),
+            ("Ne", -4.07),
+            ("Mg", -4.40),
+            ("Si", -4.49),
+            ("S", -4.88),
+            ("Fe", -4.50),
+        ] {
+            let a = solar_abundance_of(el).unwrap();
+            assert!((a.log10() - log_a).abs() < 0.003, "{el}: {a:e} against 10^{log_a}");
+        }
+        assert_eq!(solar_abundance_of("Na"), None);
+        assert_eq!(solar_abundance_of("He"), None, "helium must not be scaled with Z");
+    }
 
     /// tau_0 = sqrt(pi) e^2 f lambda N / (m_e c b) (e.g. Draine 2011, eq. 9.10).
     /// N = 1e14 cm^-2, f = 1, lambda = 1000 A, b = 10 km/s gives tau_0 = 14.974.
