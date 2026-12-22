@@ -461,6 +461,14 @@ def convert(input_vtk: Path, out_dir: Path, object_id: str, coolftn: Path, ncell
                                                    weights=cols["mass_msun"].astype(np.float64)))
                                    if kind == "MHD_PI" else None),
         },
+        "caveats": [
+            "cutout of native cells from a shearing-periodic box; the cutout itself is not periodic",
+            "velocities include the background shear v_y = -q Omega x of the shearing box",
+            "z_zsun = 1.0 is assumed, not read from the file",
+            "hydrogen mass fraction is 1/muH = 0.7007: a tool that turns mass into hydrogen number with X_H = 0.76 and the "
+            "proton mass reads 0.76 * muH * mH / m_p = 1.0854 times too many hydrogen atoms; nh_cm3 itself is exact",
+            "temperature is derived from pressure/density and the astro-tigress cooling table, it is not a stored field",
+        ],
         "viz": {"manifest": "viz/manifest_v2.json", "levels": viz["gas"]["levels"], "n": ncell,
                 "fields": list(viz["gas"]["fields"])},
         "galaxy_compat": {"sim": SUITE, "snapshot": snapshot, "redshift": 0.0, "subhalo_id": object_id,
