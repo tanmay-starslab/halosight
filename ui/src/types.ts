@@ -97,6 +97,17 @@ export interface FieldMeta {
   colormap: ColormapId;
 }
 
+/** What a hosted real simulation object is, in its release's own terms (shown in the picker). */
+export interface ObjectProvenance {
+  family: string;
+  code: string;
+  physics: string;
+  /** Simulation time, snapshot or redshift, as released. */
+  time: string;
+  paper: string;
+  licence: string;
+}
+
 export interface CosmicObject {
   id: string;
   rawId?: string;
@@ -122,7 +133,8 @@ export interface CosmicObject {
   baseUrl?: string;
   /** Hosted gas-cell bundle or bricked pack base URL (when hosted separately from `baseUrl`). */
   cellsBaseUrl?: string;
-  /** Hosted 5-level 256^3 3D cube base URL (always ends in `/`). */
+  provenance?: ObjectProvenance;
+  /** Hosted 3D cube base URL (always ends in `/`). */
   vizBaseUrl?: string;
   /** Hosted `manifest_v2.json` URL for `unified3d`. */
   vizManifestUrl?: string;

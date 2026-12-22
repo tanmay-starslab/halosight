@@ -63,8 +63,11 @@ import { wireExplorerEntry } from './components/explorerHudModel';
 import type { VoInteropTabId } from './components/VoInteropModal';
 import {
   CATALOG_OBJECTS,
+  RETIRED_PRESET_EVENT,
   ensureFullCatalogLoaded,
   resolveActiveFieldWindow,
+  resolveRetiredPreset,
+  takeRetiredPresetNote,
 } from './data/catalog';
 import {
   basenameOf,
@@ -929,6 +932,14 @@ function bootstrap(): () => void {
     loadCss: () => import('./styles/cgs-toast.css'),
   });
   disposers.push(() => showToast.dispose());
+  // An old link or Recent entry named a retired ISM preset: say so once, plainly.
+  const flushRetiredPresetNote = () => {
+    const note = takeRetiredPresetNote();
+    if (note) showToast(note);
+  };
+  window.addEventListener(RETIRED_PRESET_EVENT, flushRetiredPresetNote);
+  disposers.push(() => window.removeEventListener(RETIRED_PRESET_EVENT, flushRetiredPresetNote));
+  flushRetiredPresetNote();
   const modalManager = new ModalManager();
 
   // Complete any pending OpenRouter OAuth PKCE redirect only when OAuth callback params are present.
@@ -6911,6 +6922,7 @@ function bootstrap(): () => void {
     if (deep.dataset) {
       const dlDataset = deep.dataset;
       const findDataset = () =>
+        resolveRetiredPreset(dlDataset) ??
         CATALOG_OBJECTS.find((o) => o.id === dlDataset) ??
         CATALOG_OBJECTS.find((o) => o.id.toLowerCase() === dlDataset.toLowerCase()) ??
         CATALOG_OBJECTS.find((o) => o.rawId?.toLowerCase() === dlDataset.toLowerCase());

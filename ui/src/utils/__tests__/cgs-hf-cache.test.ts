@@ -135,7 +135,7 @@ describe('portals/shared/js/cgs-hf-cache.js', () => {
   it('honors localStorage cgs.offline.preferLocalPacks=false as prefer_local=0', async () => {
     const env = loadHookInSandbox({ preferLocal: 'false' });
     const hfUrl =
-      'https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/cube.bin';
+      'https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/cube.bin';
 
     await (env.window.fetch as typeof fetch)(new URL(hfUrl));
 

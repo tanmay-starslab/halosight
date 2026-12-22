@@ -321,9 +321,9 @@ use std::io::Read;
 
         // 3. POST /api/volume with ISM object & box_size scaling
         let vol_ism = serde_json::json!({
-            "object_id": "ism-RTML_50pc",
+            "object_id": "ism-supernova_explosion_64_t29",
             "scale": "ISM",
-            "suite": "RTML-Athena++",
+            "suite": "TheWell-supernova_explosion_64",
             "box_size": 0.05,
             "field": "T",
             "resolution": 16
@@ -920,7 +920,7 @@ use std::io::Read;
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=ism-RTML_50pc&scale=ISM&suite=RTML&box_size=0.05")
+                    .uri("/api/local-viz/manifest_v2.json?n=16&object_id=ism-supernova_explosion_64_t29&scale=ISM&suite=TheWell-supernova_explosion_64&box_size=0.06")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -935,7 +935,7 @@ use std::io::Read;
             .unwrap()
             .to_string();
         assert!(
-            ism_cube_path.contains("object_id=ism-RTML_50pc") && ism_cube_path.contains("scale=ISM"),
+            ism_cube_path.contains("object_id=ism-supernova_explosion_64_t29") && ism_cube_path.contains("scale=ISM"),
             "cube URL must stay self-contained for rapid scale switching: {ism_cube_path}"
         );
 
@@ -7566,21 +7566,21 @@ with h5py.File(path, "w") as f:
         assert_eq!(confined_upstream_url("https://evil.example/x", base), None);
         assert!(resolve_portal_fallback_url("ism", "data/s/../../../../attacker/p.html").is_none());
         assert!(resolve_portal_fallback_url("ism", "data/s/%2e%2e/%2e%2e/p.html").is_none());
-        assert!(resolve_portal_fallback_url("ism", "data/s/0001.bin").is_some());
+        assert!(resolve_portal_fallback_url("ism", "data/gal/supernova_explosion_64_t29/manifest.json").is_some());
         assert!(resolve_portal_fallback_url("ism", "data/gal/../../attacker/p.html").is_none());
     }
 
     #[test]
     fn test_portal_fallback_urls_resolve_per_object_and_https_hosts() {
         use crate::routes_hosted::resolve_portal_fallback_url;
-        let ism = "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main";
+        let ism = "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main";
+        // ISM: no precomputed sightline library exists for the real bundles, so the bare library paths have no upstream.
+        for rel in ["data/catalog.json", "data/components.json", "data/s/x.bin", "data/c/x.json"] {
+            assert_eq!(resolve_portal_fallback_url("ism", rel), None, "{rel}");
+        }
         assert_eq!(
-            resolve_portal_fallback_url("ism", "data/catalog.json").as_deref(),
-            Some(format!("{ism}/RTML_50pc/catalog.json").as_str())
-        );
-        assert_eq!(
-            resolve_portal_fallback_url("ism", "data/gal/CloudCrush_200pc/s/x.bin").as_deref(),
-            Some(format!("{ism}/CloudCrush_200pc/s/x.bin").as_str())
+            resolve_portal_fallback_url("ism", "data/gal/wibking_mhd570_solar_circle/manifest.json").as_deref(),
+            Some(format!("{ism}/wibking_mhd570_solar_circle/manifest.json").as_str())
         );
         assert_eq!(
             resolve_portal_fallback_url("igm", "data/gal/tng50_cosmic_web/catalog.json").as_deref(),

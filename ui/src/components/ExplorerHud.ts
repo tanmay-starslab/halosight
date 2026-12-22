@@ -129,13 +129,13 @@ const CURATED_STOPS: readonly CuratedStop[] = [
   },
   {
     key: 'nursery',
-    objectId: 'ism-Superbubble_500pc',
+    objectId: 'ism-bundle_dhandha_m57_s1000',
     title: 'Stellar Nursery',
-    subtitle: 'TIGRESS Superbubble',
-    environmentTag: 'Galactic Disk ISM',
-    scaleSummary: '1,630 ly across',
+    subtitle: 'Molecular Cloud',
+    environmentTag: 'Molecular Cloud',
+    scaleSummary: '6.5 ly across',
     story:
-      'Zoomed deep inside a galaxy disk where newborn massive stars carve glowing hot bubbles through dense, turbulent clouds of interstellar gas.',
+      'Zoomed deep inside a cold, turbulent molecular cloud, where gas collapses under its own gravity into the dense cores that go on to form stars.',
     fallbackScale: 'ISM',
   },
 ];
@@ -269,9 +269,9 @@ function findStopForObject(obj: CosmicObject): CuratedStop | null {
 function buildFallbackStory(obj: CosmicObject): { tag: string; title: string; story: string } {
   if (obj.scale === 'ISM') {
     return {
-      tag: 'Galactic Disk ISM',
+      tag: 'Interstellar Medium',
       title: obj.name,
-      story:
+      story: obj.provenance ? `A real simulation volume: ${obj.provenance.physics}.` :
         'A high-resolution look inside a galaxy disk where dense molecular clouds, star formation, and supernova blastwaves continuously sculpt interstellar gas.',
     };
   }

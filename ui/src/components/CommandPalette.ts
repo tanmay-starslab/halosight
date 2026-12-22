@@ -1973,7 +1973,7 @@ export class CommandPalette {
       'Actions',
       'Open Catalog Scaling Explorer',
       'Interactive cross-suite scatter explorer: SHMR, R₂₀₀c, SFMS, z & sightlines',
-      'scaling explorer scatter shmr behroozi moster mstar m200c r200c sfr sfms 901 catalog suites cross-suite',
+      'scaling explorer scatter shmr behroozi moster mstar m200c r200c sfr sfms 905 catalog suites cross-suite',
       29,
       () => this.extraActions.onOpenScalingExplorer?.(),
     );
