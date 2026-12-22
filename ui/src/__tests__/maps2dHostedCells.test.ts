@@ -102,7 +102,7 @@ describe('hosted cell maps: pure helpers', () => {
     assert.equal(provenanceLine(p), 'Real gas cells, cell size 0.20 to 0.71 kpc (median 0.33). Pixel 0.020 kpc.');
     assert.equal(
       provenanceLine({ ...p, outsideBundle: true }),
-      'Real gas cells, cell size 0.20 to 0.71 kpc (median 0.33). Pixel 0.020 kpc. Beyond the 400 kpc of hosted cells, no data.',
+      'Real gas cells, cell size 0.20 to 0.71 kpc (median 0.33). Pixel 0.020 kpc. Beyond the hosted cells, no data.',
     );
     assert.equal(previewLabel(256, 0.78125), 'Preview from 256 cube, voxel 0.78 kpc');
     assert.equal(downloadLine(54e6), 'Download 54 MB of real cells, once');
@@ -426,7 +426,7 @@ describe('hosted cell maps: mounted workspace against the mock server', () => {
 
   it('a view beyond the hosted region is refused in words', async () => {
     await mount({ cached: true, renderFail: [422, 'out_of_region', { region: 'cutout_400kpc' }] }, async ({ fw }) => {
-      await until(() => text(fw, 'status-note') === 'This view is beyond the 400 kpc of hosted cells');
+      await until(() => text(fw, 'status-note') === 'This view is beyond the hosted cells');
     });
   });
 
