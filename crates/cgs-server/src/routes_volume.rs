@@ -259,7 +259,7 @@ fn finite_nonneg_f64(v: f64) -> f64 {
 fn is_safe_remote_volume_segment(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
-        && s != "."
+        && !s.starts_with('.')
         && !s.contains("..")
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -1980,6 +1980,30 @@ pub(crate) async fn local_viz_superres_handler(
         }
     }
 
+    let raw_client_scope = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req_headers
+                .get("x-cgs-client-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if let Some(cid) = raw_client_scope {
+        if cid.len() > 128 || cid.chars().any(char::is_control) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "client_id must be <= 128 bytes with no control characters"
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let trimmed_object_id = req
         .object_id
         .as_deref()
@@ -2049,29 +2073,6 @@ pub(crate) async fn local_viz_superres_handler(
 
     // Allocate sequence & per-stream cancellation token ONLY after request validation and
     // snapshot resolution succeed so 400/412/bad-object_id errors never cancel active renders.
-    let raw_client_scope = req
-        .client_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            req_headers
-                .get("x-cgs-client-id")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
-    if let Some(cid) = raw_client_scope {
-        if cid.len() > 128 || cid.chars().any(char::is_control) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": "client_id must be <= 128 bytes with no control characters"
-                })),
-            )
-                .into_response();
-        }
-    }
     let client_scope = raw_client_scope.unwrap_or("default");
     let target_scope = if req.demo_voronoi {
         "demo".to_string()
@@ -3138,6 +3139,7 @@ mod tests {
             "",
             ".",
             "..",
+            ".hidden",
             "a..b",
             "a/b",
             "a\\b",
@@ -3328,8 +3330,46 @@ mod tests {
             Some("demo-voronoi-cgm")
         );
 
+        // Positive control: safe object_id hits the seeded cache and reports hf-remote
+        let safe_remote = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "object_id": "cgm-488530",
+                            "scale": "CGM",
+                            "field": "nH",
+                            "resolution": 16,
+                            "encoding": "f32",
+                            "remote_hf": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(safe_remote.status(), StatusCode::OK);
+        assert_eq!(
+            safe_remote
+                .headers()
+                .get("x-cgs-source")
+                .and_then(|v| v.to_str().ok()),
+            Some("hf-remote")
+        );
+
         // remote_hf shortcut ignores unsafe object_id values
-        for bad_oid in ["cgm-488530?x=1", "cgm-488530#frag", "cgm-488530%2f..", "."] {
+        for bad_oid in [
+            "cgm-488530?x=1",
+            "cgm-488530#frag",
+            "cgm-488530%2f..",
+            ".",
+            ".hidden",
+        ] {
             let resp = app
                 .clone()
                 .oneshot(

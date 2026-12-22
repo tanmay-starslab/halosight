@@ -101,7 +101,9 @@ fn content_range_matches(cr: &str, a: u64, b: u64) -> bool {
     if rest == "*" {
         return true;
     }
-    rest.parse::<u64>().is_ok_and(|total| total >= b)
+    !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && rest.parse::<u64>().is_ok_and(|total| total >= b)
 }
 
 fn retry_delay_ms(attempt: u32, retry_after_secs: Option<u64>) -> u64 {
@@ -225,7 +227,7 @@ async fn get(url: &str, range: Option<(u64, u64)>) -> Result<Option<Vec<u8>>, St
                     match read_body_capped(r, max_bytes, expected_len).await {
                         Ok(b) => return Ok(Some(b)),
                         Err(e) => {
-                            if range.is_none() && e.contains("exceed") {
+                            if e.contains("exceed") || e.contains("unexpected body length") {
                                 return Err(format!("{url}: {e}"));
                             }
                             last = e;
@@ -287,6 +289,9 @@ pub async fn load_pack_entry(base: &str) -> Result<Option<PackEntry>, String> {
 }
 
 /// Bricks `ids` of `base`, through the LRU, as merged range reads. Updates `st`.
+type BrickSpan = (u64, u64, usize);
+type RangeGroup = (u64, u64, Vec<BrickSpan>);
+
 pub(crate) async fn fetch_bricks(
     base: &str,
     pack: &BrickedPack,
@@ -297,7 +302,7 @@ pub(crate) async fn fetch_bricks(
     let t0 = Instant::now();
     let mut out: cgs_core::bricked::Fetched = Vec::new();
     let mut seen = std::collections::HashSet::with_capacity(ids.len());
-    let mut missing: Vec<(u64, u64, usize)> = Vec::new();
+    let mut missing: Vec<BrickSpan> = Vec::new();
     {
         let c = brick_cache().read().unwrap_or_else(|p| p.into_inner());
         for &i in ids {
@@ -333,7 +338,7 @@ pub(crate) async fn fetch_bricks(
             "sightline needs {total} bytes of bricks, above the {MAX_REQUEST_BYTES} cap"
         ));
     }
-    let mut groups: Vec<(u64, u64, Vec<(u64, u64, usize)>)> = Vec::new();
+    let mut groups: Vec<RangeGroup> = Vec::new();
     for (a, b, i) in missing.iter().copied() {
         let can_merge = groups.last().is_some_and(|g| {
             a <= g.1.saturating_add(GAP_BYTES)
@@ -523,6 +528,7 @@ mod tests {
         assert!(!content_range_matches("bytes 10-18/100", 10, 20));
         assert!(!content_range_matches("bytes 9-19/100", 10, 20));
         assert!(!content_range_matches("bytes 10-19/abc", 10, 20));
+        assert!(!content_range_matches("bytes 10-19/+20", 10, 20));
         assert!(!content_range_matches("bytes 0-0/10", 0, 0));
     }
 
@@ -721,10 +727,21 @@ mod tests {
 
     #[tokio::test]
     async fn try_load_rejects_traversal_and_query_candidates_under_allowed_prefix() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let tmp = crate::test_temp::unique_test_dir("cgs-bricked-confinement");
-        let prefix = "http://127.0.0.1:9/datasets/tanmay-starslab/";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let srv = tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let prefix = format!("http://{addr}/datasets/tanmay-starslab/");
         let state = AppState::new(tmp.join("ui"), tmp.join("cache"))
-            .with_hosted_raycast_prefix(prefix);
+            .with_hosted_raycast_prefix(&prefix);
         let req = HostedRayCastRequest {
             object_id: "cgm-1".to_string(),
             base_url: None,
@@ -759,8 +776,10 @@ mod tests {
             format!("{prefix}repo/resolve/main/1#frag/gas.cgs1"),
             format!("{prefix}repo/resolve/main/%2e%2e/gas.cgs1"),
         ];
-        // All candidates are skipped before any network request (port 9 would fail if reached).
+        // All candidates are skipped before any network request is issued.
         let res = try_load(&state, &req, &bad_candidates, HiModel::Snapshot).await;
         assert!(res.unwrap().is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        srv.abort();
     }
 }
