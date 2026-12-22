@@ -30,6 +30,8 @@ describe('3D page: rail and drawer markup', () => {
       assert.deepEqual(ids('#v3d-left-rail button'), ['pill-controls', 'pill-recenter', 'pill-roi-mode', 'pill-two-point', 'pill-handsfree']);
       const tabs = Array.from(document.querySelectorAll('#v3d-drawer-tabs [role="tab"]'));
       assert.deepEqual(tabs.map((t) => t.textContent), ['Field', 'Render', 'Layers', 'Camera', 'Rays']);
+      assert.deepEqual(tabs.map((t) => t.id), ['field', 'render', 'overlays', 'camera', 'rays'].map((k) => `v3d-tab-${k}`));
+      assert.deepEqual(tabs.map((t) => (t as HTMLElement).dataset.drawerTabBtn), ['field', 'render', 'overlays', 'camera', 'rays']);
       assert.deepEqual(tabs.map((t) => t.getAttribute('aria-selected')), ['true', 'false', 'false', 'false', 'false']);
       assert.equal(document.getElementById('v3d-controls-drawer')?.dataset.activeTab, 'field');
       for (const id of ['v3d-quality-card', 'v3d-res-toggle', 'v3d-gpu-engine-card', 'v3d-gpu-status-pill']) {
@@ -54,6 +56,33 @@ describe('3D page: rail and drawer markup', () => {
     assert.doesNotMatch(page, /textContent = [^;\n]*(?:256|\bFPS\b| \| )/);
     assert.doesNotMatch(readFileSync(resolve(process.cwd(), '../portals/shared/js/picker.js'), 'utf8'), /"data-tip"|dataset\.tip\b/);
   });
+});
+
+describe('3D page: one control per setting', () => {
+  for (const portal of ['cgm', 'icm', 'igm', 'ism']) {
+    it(`${portal}: page and viewer cards share no id, no label and no choice`, async () => {
+      const viewer = readFileSync(resolve(process.cwd(), `../portals/${portal}/js/viewer3d.js`), 'utf8');
+      const a = viewer.indexOf('<div class="v3c-body">');
+      const b = viewer.indexOf('<div class="v3c-lod"', a);
+      assert.ok(a > 0 && b > a, 'control template not found');
+      await withDom(({ document }) => {
+        document.body.innerHTML = markup + viewer.slice(a, b);
+        const all = (sel: string) => Array.from(document.querySelectorAll(sel));
+        const twice = (xs: string[]) => xs.filter((x, i) => xs.indexOf(x) !== i);
+        assert.deepEqual(twice(all('[id]').map((e) => e.id)), []);
+        const labels = all('label[for], .lab, label:has(> input[type="checkbox"]), label:has(> input[type="radio"])')
+          .map((e) => e.textContent!.trim()).filter((t) => t && !t.includes('${'));
+        assert.ok(labels.length > 30, `found ${labels.length} labels`);
+        assert.deepEqual(twice(labels), []);
+        for (const attr of ['data-v3d-cmp-mode', 'data-v3d-render-mode', 'data-v3d-gpu-mode', 'data-v3d-proj', 'data-p']) {
+          const values = all(`[${attr}]`).map((e) => e.getAttribute(attr)!);
+          assert.ok(values.length > 0, attr);
+          assert.deepEqual(twice(values), [], attr);
+        }
+        assert.equal(document.querySelector('[data-v3d-local-res]'), null, 'the grid is chosen in Settings');
+      });
+    });
+  }
 });
 
 describe('3D page: drawer functions run from source', () => {
@@ -93,6 +122,32 @@ describe('3D page: drawer functions run from source', () => {
     assert.deepEqual([p.get('mode'), p.get('n')], ['local', '128']);
     assert.deepEqual(reload('?mode=local&mode=emission&n=256', 128)!.getAll('mode'), ['local', 'emission']);
     assert.equal(reload('?n=256', 256), null, 'same grid, no reload');
+  });
+
+  it('stays local through 256, 128 and 256 while the viewer rewrites the address in between', () => {
+    const viewer = readFileSync(resolve(process.cwd(), '../portals/cgm/js/viewer3d.js'), 'utf8');
+    const isRenderMode = viewer.match(/const isRenderMode = .*;/)?.[0];
+    const tfUrl = viewer.match(/function tfUrl\(\) \{[\s\S]*?\/\* sandboxed \*\/ \} \}/)?.[0];
+    const readMode = page.match(/^const mode = qs\.get\("mode"\).*;$/m)?.[0];
+    assert.ok(isRenderMode && tfUrl && readMode);
+    const path = '/portals/unified3d/index.html';
+    const location = {
+      search: '?mode=local&n=256', pathname: path, hash: '',
+      get href() { return `http://127.0.0.1:8800${path}${this.search}`; },
+      replace(u: string) { this.search = new URL(u).search; },
+    };
+    const history = { state: null, replaceState: (_s: unknown, _t: string, u: string) => { location.search = new URL(u, location.href).search; } };
+    // One page life: read the address, let the viewer rewrite it, then ask for the other grid.
+    const life = new Function('location', 'history', 'renderMode', 'n', `const qs = new URLSearchParams(location.search); ${readMode}
+      const activeLocalGridN = Number(qs.get("n")), drawerOpen = true, viewer = null;
+      const app = { customRay: { impactB: 0.3, azimuthDeg: 10, inclinationDeg: 60 } }, document = { documentElement: { dataset: {} } };
+      const postToParent = () => {}, disposeStage = () => {};
+      { const mode = renderMode, species = "nH", emisLine = "a", CLOUDY_DEFAULT_LINE = "a", tfOk = () => true, isVel = () => false,
+          encodeTF = () => "x", tfState = () => 0, tfCtx = () => 0; ${isRenderMode} ${tfUrl} tfUrl(); }
+      ${fn('switchLocalResolution')} switchLocalResolution(n); return [mode, activeLocalGridN];`);
+    assert.deepEqual(life(location, history, 'emission', 128), ['local', 256]);
+    assert.deepEqual(life(location, history, 'emission', 256), ['local', 128]);
+    assert.deepEqual(life(location, history, 'integral', 256), ['local', 256]);
   });
 
   it('names the star source on the Stars checkbox and never guesses the grid', async () => {
