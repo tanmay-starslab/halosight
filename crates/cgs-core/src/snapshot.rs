@@ -615,7 +615,7 @@ impl std::fmt::Display for HiModel {
 /// rays and spectra, `n_e`).
 ///
 /// Loaders store `x_HI = 0` when the snapshot has no `NeutralHydrogenAbundance`, so a
-/// non-positive value falls back to the CLOUDY c17.03 H I fraction at `(n_H, T, Z, z)`.
+/// non-positive value falls back to the default model's CLOUDY H I fraction at `(n_H, T, Z, z)`.
 /// shortcut: an exact `x_HI = 0` stored by a snapshot that does have the field (fully ionized
 /// gas) is also replaced by CLOUDY, which is ~0 for such gas; add a per-snapshot flag if needed.
 #[inline]
@@ -1222,7 +1222,7 @@ impl GasSnapshot {
 
     /// All 16 ion densities [cm^-3] of cell `i` at `redshift`: the one per-cell rule of rays,
     /// compound rays and surveys. The pre-sliced `lut` when given (its own model and redshift),
-    /// else the CLOUDY c17.03 / FG11 table at `redshift`; then snapshot H I (when `hi_model` is
+    /// else the default model's table at `redshift`; then snapshot H I (when `hi_model` is
     /// [`HiModel::Snapshot`]), then tracked metal abundances.
     #[inline]
     pub fn cell_ion_densities_with_hi_model(

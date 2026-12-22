@@ -231,8 +231,15 @@ fn build_samples(sl: &Value, c: &Cosmo, abund: Abundances) -> Vec<RayCellSample>
             snap.element_abundances.as_mut().unwrap().h_frac.clear();
         }
         assert_eq!(snap.abundance_source(), cgs_core::snapshot::ABUNDANCE_SOURCE_TRACKED);
+        // SALSA's published spectra were made with CLOUDY c17.03 / FG11, so the live rule is
+        // evaluated with that table, not with the default model.
+        let lut = cgs_core::ionization::FixedRedshiftCloudyLut::new(
+            c.z,
+            IonizationModel::Cloudy17Fg11,
+            &cgs_core::ionization::ALL_IONS,
+        );
         for (i, s) in out.iter_mut().enumerate() {
-            s.ion_densities = snap.cell_ion_densities(i, c.z, None);
+            s.ion_densities = snap.cell_ion_densities(i, c.z, Some(&lut));
         }
     }
     out

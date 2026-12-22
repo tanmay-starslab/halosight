@@ -2112,22 +2112,22 @@ fn synthesize_down_the_barrel_with_meta(
     let cloudy_lut = match ion {
         DtbIonId::MgII => Some(crate::ionization::FixedRedshiftCloudyLut::new(
             redshift,
-            crate::ionization::IonizationModel::Cloudy17Fg11,
+            crate::ionization::IonizationModel::default(),
             &[IonId::MgII],
         )),
         DtbIonId::SiII => Some(crate::ionization::FixedRedshiftCloudyLut::new(
             redshift,
-            crate::ionization::IonizationModel::Cloudy17Fg11,
+            crate::ionization::IonizationModel::default(),
             &[IonId::SiII],
         )),
         DtbIonId::CIV => Some(crate::ionization::FixedRedshiftCloudyLut::new(
             redshift,
-            crate::ionization::IonizationModel::Cloudy17Fg11,
+            crate::ionization::IonizationModel::default(),
             &[IonId::CIV],
         )),
         DtbIonId::OVI => Some(crate::ionization::FixedRedshiftCloudyLut::new(
             redshift,
-            crate::ionization::IonizationModel::Cloudy17Fg11,
+            crate::ionization::IonizationModel::default(),
             &[IonId::OVI],
         )),
         DtbIonId::NaID => None,

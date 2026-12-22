@@ -1983,7 +1983,7 @@ export async function fetchVolumeCube(params: {
   center: [number, number, number];
   halfExtent: number;
   lodLevel: number;
-  /** Selected CLOUDY ionization grid (`c17-fg11` default or `c23-fg20`) for ion fields. */
+  /** Selected CLOUDY ionization grid (`c23-fg20` default or `c17-fg11`) for ion fields. */
   model?: CloudyModelId;
   signal?: AbortSignal;
   /** Optional keyed abort slot so newer requests for the same key abort superseded ones. */

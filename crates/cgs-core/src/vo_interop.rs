@@ -2368,7 +2368,7 @@ fn default_vel_window() -> f64 {
     600.0
 }
 fn default_cloudy_model() -> String {
-    "c17-fg11".to_string()
+    crate::ionization::IonizationModel::default().id().to_string()
 }
 fn default_true() -> bool {
     true
@@ -2725,7 +2725,7 @@ pub fn validate_session_bundle(raw: &Value) -> SessionValidationReport {
                 .and_then(|s| s.get("velWindow"))
                 .and_then(Value::as_f64)
                 .unwrap_or(600.0),
-            cloudy_model: "c17-fg11".to_string(),
+            cloudy_model: crate::ionization::IonizationModel::default().id().to_string(),
             show_intrinsic: sc
                 .and_then(|s| s.get("showIntrinsic"))
                 .and_then(Value::as_bool)
