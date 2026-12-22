@@ -50,7 +50,156 @@ export interface MacroRecorderModalOptions {
 }
 
 const DEFAULT_REPLAY_STEP_TIMEOUT_MS = 15_000;
+const MAX_REPLAY_STEP_TIMEOUT_MS = 300_000;
 const DEFAULT_REPLAY_STEP_DELAY_MS = 360;
+const MAX_REPLAY_STEP_DELAY_MS = 60_000;
+const MAX_BATCH_TARGETS = 256;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidMacroTab(value: string | undefined): value is MacroPreviewTabId {
+  return value === 'ipynb' || value === 'python' || value === 'batch' || value === 'json';
+}
+
+function isValidJsonObjectString(raw: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return isPlainRecord(parsed);
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeFiniteNonNegInt(value: unknown, fallback = 0): number {
+  const n = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN;
+  return Number.isFinite(n) && n >= 0 ? Math.trunc(n) : fallback;
+}
+
+function normalizeNotebookCells(raw: unknown): NotebookCellPreview[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(isPlainRecord).map((cell, idx) => ({
+    id: typeof cell.id === 'string' ? cell.id : `cell-${idx + 1}`,
+    cell_type: typeof cell.cell_type === 'string' ? cell.cell_type : 'code',
+    title: typeof cell.title === 'string' ? cell.title : `Cell ${idx + 1}`,
+    source_text: typeof cell.source_text === 'string' ? cell.source_text : '',
+  }));
+}
+
+function normalizeMacroParams(raw: unknown): MacroParam[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(isPlainRecord)
+    .filter((p) => typeof p.name === 'string' && p.name.length > 0)
+    .map((p) => {
+      const kind: MacroParam['kind'] =
+        p.kind === 'integer' || p.kind === 'float' || p.kind === 'boolean' ? p.kind : 'string';
+      const val =
+        typeof p.value === 'string' ||
+        typeof p.value === 'boolean' ||
+        (typeof p.value === 'number' && Number.isFinite(p.value))
+          ? p.value
+          : '';
+      return {
+        name: p.name as string,
+        label: typeof p.label === 'string' ? p.label : (p.name as string),
+        kind,
+        value: val,
+        unit: typeof p.unit === 'string' ? p.unit : null,
+        description: typeof p.description === 'string' ? p.description : '',
+      };
+    });
+}
+
+function normalizeValidationReport(raw: unknown): ValidationResponse | null {
+  if (!isPlainRecord(raw)) return null;
+  if (typeof raw.computed_sha256 !== 'string') return null;
+  return {
+    valid: Boolean(raw.valid),
+    integrity_verified: Boolean(raw.integrity_verified),
+    computed_sha256: raw.computed_sha256,
+    declared_sha256: typeof raw.declared_sha256 === 'string' ? raw.declared_sha256 : null,
+    total_step_count: sanitizeFiniteNonNegInt(raw.total_step_count, 0),
+    enabled_step_count: sanitizeFiniteNonNegInt(raw.enabled_step_count, 0),
+    lifted_params: normalizeMacroParams(raw.lifted_params),
+    referenced_labs: Array.isArray(raw.referenced_labs)
+      ? raw.referenced_labs.filter((v): v is string => typeof v === 'string')
+      : [],
+    warnings: Array.isArray(raw.warnings)
+      ? raw.warnings.filter((v): v is string => typeof v === 'string')
+      : [],
+    errors: Array.isArray(raw.errors)
+      ? raw.errors.filter((v): v is string => typeof v === 'string')
+      : [],
+    normalized_pipeline: isPlainRecord(raw.normalized_pipeline)
+      ? (raw.normalized_pipeline as unknown as MacroPipeline)
+      : null,
+  };
+}
+
+function normalizeCompiledPython(raw: unknown): CompiledPythonResponse | null {
+  if (!isPlainRecord(raw) || typeof raw.python_script !== 'string') return null;
+  return {
+    filename: typeof raw.filename === 'string' && raw.filename.trim() ? raw.filename : 'macro.py',
+    python_script: raw.python_script,
+    sha256_fingerprint: typeof raw.sha256_fingerprint === 'string' ? raw.sha256_fingerprint : '',
+    lifted_params: normalizeMacroParams(raw.lifted_params),
+    referenced_labs: Array.isArray(raw.referenced_labs)
+      ? raw.referenced_labs.filter((v): v is string => typeof v === 'string')
+      : [],
+    line_count: sanitizeFiniteNonNegInt(raw.line_count, 0),
+  };
+}
+
+function normalizeCompiledNotebook(raw: unknown): CompiledNotebookResponse | null {
+  if (!isPlainRecord(raw) || typeof raw.ipynb_json !== 'string') return null;
+  const cells = normalizeNotebookCells(raw.cells);
+  return {
+    filename: typeof raw.filename === 'string' && raw.filename.trim() ? raw.filename : 'macro.ipynb',
+    nbformat: sanitizeFiniteNonNegInt(raw.nbformat, 4),
+    nbformat_minor: sanitizeFiniteNonNegInt(raw.nbformat_minor, 5),
+    ipynb_json: raw.ipynb_json,
+    sha256_fingerprint: typeof raw.sha256_fingerprint === 'string' ? raw.sha256_fingerprint : '',
+    cell_count: sanitizeFiniteNonNegInt(raw.cell_count, cells.length),
+    cells,
+    lifted_params: normalizeMacroParams(raw.lifted_params),
+    referenced_labs: Array.isArray(raw.referenced_labs)
+      ? raw.referenced_labs.filter((v): v is string => typeof v === 'string')
+      : [],
+  };
+}
+
+function normalizeBatchPlan(raw: unknown): BatchPlanResponse | null {
+  if (!isPlainRecord(raw)) return null;
+  return {
+    sweep_param: typeof raw.sweep_param === 'string' ? raw.sweep_param : 'subhalo_id',
+    target_count: sanitizeFiniteNonNegInt(raw.target_count, 0),
+    output_csv:
+      typeof raw.output_csv === 'string' && raw.output_csv.trim()
+        ? raw.output_csv
+        : 'halosight_batch_summary.csv',
+    python_filename:
+      typeof raw.python_filename === 'string' && raw.python_filename.trim()
+        ? raw.python_filename
+        : 'batch_sweep.py',
+    ipynb_filename:
+      typeof raw.ipynb_filename === 'string' && raw.ipynb_filename.trim()
+        ? raw.ipynb_filename
+        : 'batch_sweep.ipynb',
+    python_script: typeof raw.python_script === 'string' ? raw.python_script : '',
+    ipynb_json: typeof raw.ipynb_json === 'string' ? raw.ipynb_json : '',
+    cells: normalizeNotebookCells(raw.cells),
+    sha256_fingerprint: typeof raw.sha256_fingerprint === 'string' ? raw.sha256_fingerprint : '',
+  };
+}
+
+function utf8ByteLength(text: string): number {
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(text).byteLength;
+  }
+  return text.length;
+}
 
 interface NotebookCellPreview {
   id: string;
@@ -109,45 +258,30 @@ interface BatchPlanResponse {
 const STYLE_ID = 'cgs-macro-recorder-modal-styles';
 
 /** Lightweight safe HTML syntax highlighter for Python code previews (operates strictly on escaped text). */
+const PY_TOKEN_RE =
+  /(&quot;(?:\\.|(?!&quot;).)*&quot;)|(#[^\n]*)|(&(?:amp|lt|gt|quot|#39|#\d+|#x[0-9a-fA-F]+);)|\b(from|import|def|return|with|as|for|in|if|else|elif|try|except|None|True|False|and|or|not|next)\b|(?<![A-Za-z0-9_])(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\b/g;
+
 function highlightPythonHtml(code: string): string {
+  if (typeof code !== 'string') return '';
   const escaped = escapeHtml(code);
   return escaped
     .split('\n')
-    .map((line) => {
-      const commentIdx = line.indexOf('#');
-      let body = line;
-      let comment = '';
-      if (commentIdx >= 0) {
-        // Avoid splitting inside a double-quoted string
-        const prefix = line.slice(0, commentIdx);
-        const quoteCount = (prefix.match(/&quot;/g) ?? []).length;
-        if (quoteCount % 2 === 0) {
-          body = prefix;
-          comment = `<span class="mrm-tok-comment">${line.slice(commentIdx)}</span>`;
-        }
-      }
-      // Strings (double-quoted escaped entities)
-      body = body.replace(
-        /(&quot;(?:\\.|(?!&quot;).)*&quot;)/g,
-        '<span class="mrm-tok-str">$1</span>',
-      );
-      // Keywords
-      body = body.replace(
-        /\b(from|import|def|return|with|as|for|in|if|else|elif|try|except|None|True|False|and|or|not|next)\b/g,
-        '<span class="mrm-tok-kw">$1</span>',
-      );
-      // Numbers
-      body = body.replace(
-        /(?<![A-Za-z0-9_])(\d+(?:\.\d+)?(?:e[+-]?\d+)?)\b/gi,
-        '<span class="mrm-tok-num">$1</span>',
-      );
-      return `${body}${comment}`;
-    })
+    .map((line) =>
+      line.replace(PY_TOKEN_RE, (match, strTok, commentTok, entityTok, kwTok, numTok) => {
+        if (strTok) return `<span class="mrm-tok-str">${strTok}</span>`;
+        if (commentTok) return `<span class="mrm-tok-comment">${commentTok}</span>`;
+        if (entityTok) return entityTok;
+        if (kwTok) return `<span class="mrm-tok-kw">${kwTok}</span>`;
+        if (numTok) return `<span class="mrm-tok-num">${numTok}</span>`;
+        return match;
+      }),
+    )
     .join('\n');
 }
 
 /** Lightweight safe Markdown renderer for Jupyter `.ipynb` markdown preview cards. */
 function renderMarkdownPreviewHtml(md: string): string {
+  if (typeof md !== 'string') return '';
   const lines = md.split('\n');
   const out: string[] = [];
   let inCodeFence = false;
@@ -197,24 +331,33 @@ function renderMarkdownPreviewHtml(md: string): string {
 }
 
 function parseBatchTargets(raw: string, sweepParam: string): Array<string | number> {
+  if (typeof raw !== 'string') return [];
   const isNumericParam =
     sweepParam === 'subhalo_id' ||
     sweepParam === 'snapshot' ||
     sweepParam === 'impact_kpc' ||
     sweepParam === 'redshift';
-  return raw
-    .split(/[\n,;]+/)
-    .map((s) => s.trim())
-    .filter((s) => s.length > 0)
-    .map((token) => {
-      if (isNumericParam) {
-        const num = Number(token);
-        if (Number.isFinite(num)) {
-          return sweepParam === 'subhalo_id' || sweepParam === 'snapshot' ? Math.round(num) : num;
-        }
+  const isIntParam = sweepParam === 'subhalo_id' || sweepParam === 'snapshot';
+  const parsed: Array<string | number> = [];
+  for (const part of raw.split(/[\n,;]+/)) {
+    if (parsed.length >= MAX_BATCH_TARGETS) break;
+    const token = part.trim();
+    if (!token) continue;
+    if (isNumericParam) {
+      const num = Number(token);
+      if (!Number.isFinite(num)) continue;
+      if (isIntParam) {
+        const rounded = Math.round(num);
+        if (rounded < 0 || !Number.isSafeInteger(rounded)) continue;
+        parsed.push(rounded);
+      } else {
+        parsed.push(num);
       }
-      return token;
-    });
+    } else {
+      parsed.push(token);
+    }
+  }
+  return parsed;
 }
 
 function ensureMacroRecorderStyles(): void {
@@ -986,13 +1129,18 @@ export class MacroRecorderModal {
     this.unsubMacroStore = macroStore.subscribe((state) => {
       if (!this.openState || this.destroyed) return;
       this.renderLeftColumn(state);
-      const key = JSON.stringify([
-        state.title,
-        state.description,
-        state.activeObjectSummary,
-        state.steps,
-        state.paramOverrides,
-      ]);
+      let key = '';
+      try {
+        key = JSON.stringify([
+          state.title,
+          state.description,
+          state.activeObjectSummary,
+          state.steps,
+          state.paramOverrides,
+        ]);
+      } catch {
+        return;
+      }
       if (key !== lastCompileKey) {
         lastCompileKey = key;
         void this.refreshCompilation();
@@ -1001,10 +1149,16 @@ export class MacroRecorderModal {
   }
 
   private scheduleTimer(fn: () => void, ms: number): ReturnType<typeof setTimeout> {
+    const safeMs =
+      typeof ms === 'number' && Number.isFinite(ms) && ms >= 0
+        ? Math.min(ms, MAX_REPLAY_STEP_TIMEOUT_MS)
+        : 0;
     const id = setTimeout(() => {
       this.activeTimers.delete(id);
-      fn();
-    }, ms);
+      if (!this.destroyed) {
+        fn();
+      }
+    }, safeMs);
     this.activeTimers.add(id);
     return id;
   }
@@ -1034,7 +1188,7 @@ export class MacroRecorderModal {
     (this._focusTrap ??= new ModalFocusTrap(this.el, {
       onEscape: () => this.close(),
     })).activate();
-    if (tab) this.activeTab = tab;
+    if (isValidMacroTab(tab)) this.activeTab = tab;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -1084,8 +1238,12 @@ export class MacroRecorderModal {
     if (!opts?.silent) uisfx.play('popover-close');
     const opener = this.openerEl;
     this.openerEl = null;
-    if (!opts?.silent && opener && document.contains(opener)) {
-      opener.focus();
+    if (!opts?.silent && opener && document.contains(opener) && typeof opener.focus === 'function') {
+      try {
+        opener.focus();
+      } catch {
+        // Ignore focus errors during teardown
+      }
     }
     if (!opts?.silent) {
       this.opts.onClose?.();
@@ -1106,8 +1264,9 @@ export class MacroRecorderModal {
     this.stepWarnings.clear();
     if (this.stepListEl) this.stepListEl.innerHTML = '';
     if (this.paramsBoxEl) this.paramsBoxEl.innerHTML = '';
+    if (this.previewMetaEl) this.previewMetaEl.innerHTML = '';
     if (this.previewScrollEl) this.previewScrollEl.innerHTML = '';
-    this.el.remove();
+    this.el?.remove?.();
   }
 
   private renderShell(): void {
@@ -1124,10 +1283,10 @@ export class MacroRecorderModal {
           </div>
           <div class="mrm-header-right">
             <div class="mrm-tabs" role="tablist" aria-label="Macro output preview tabs">
-              <button type="button" class="mrm-tab-btn active" role="tab" tabindex="0" data-tab="ipynb" aria-selected="true">Jupyter .ipynb Preview</button>
-              <button type="button" class="mrm-tab-btn" role="tab" tabindex="-1" data-tab="python" aria-selected="false">Python .py</button>
-              <button type="button" class="mrm-tab-btn" role="tab" tabindex="-1" data-tab="batch" aria-selected="false">Batch Sweep</button>
-              <button type="button" class="mrm-tab-btn" role="tab" tabindex="-1" data-tab="json" aria-selected="false">.cgs-macro.json</button>
+              <button type="button" id="mrm-tab-ipynb" class="mrm-tab-btn active" role="tab" tabindex="0" aria-controls="mrm-preview-panel" data-tab="ipynb" aria-selected="true">Jupyter .ipynb Preview</button>
+              <button type="button" id="mrm-tab-python" class="mrm-tab-btn" role="tab" tabindex="-1" aria-controls="mrm-preview-panel" data-tab="python" aria-selected="false">Python .py</button>
+              <button type="button" id="mrm-tab-batch" class="mrm-tab-btn" role="tab" tabindex="-1" aria-controls="mrm-preview-panel" data-tab="batch" aria-selected="false">Batch Sweep</button>
+              <button type="button" id="mrm-tab-json" class="mrm-tab-btn" role="tab" tabindex="-1" aria-controls="mrm-preview-panel" data-tab="json" aria-selected="false">.cgs-macro.json</button>
             </div>
             <button type="button" class="icon-btn" data-action="close" aria-label="Close Macro Recorder" data-tip-title="Close" data-tip="Dismiss Macro Recorder (Esc).">
               ${iconSvg('close', 14)}
@@ -1149,6 +1308,7 @@ export class MacroRecorderModal {
                 <button
                   type="button"
                   class="mrm-btn mrm-btn-rec"
+                  aria-pressed="false"
                   data-action="toggle-record"
                   data-tip-title="Record Live Studio Actions"
                   data-tip="Toggle ParaView-style live recording of object switches, 3D camera presets, rendering changes, sightlines, and labs."
@@ -1188,7 +1348,7 @@ export class MacroRecorderModal {
             </div>
           </aside>
 
-          <section class="mrm-right" aria-label="Compiled Code and Notebook Preview">
+          <section id="mrm-preview-panel" class="mrm-right" role="tabpanel" aria-labelledby="mrm-tab-ipynb" aria-label="Compiled Code and Notebook Preview">
             <div class="mrm-preview-meta" data-slot="preview-meta"></div>
             <div class="mrm-preview-scroll" data-slot="preview-scroll"></div>
           </section>
@@ -1288,8 +1448,8 @@ export class MacroRecorderModal {
       btn.addEventListener(
         'click',
         () => {
-          const tab = btn.dataset.tab as MacroPreviewTabId;
-          if (tab === this.activeTab) return;
+          const tab = btn.dataset.tab;
+          if (!isValidMacroTab(tab) || tab === this.activeTab) return;
           this.activeTab = tab;
           uisfx.play('select');
           this.syncTabs();
@@ -1375,6 +1535,10 @@ export class MacroRecorderModal {
       'click',
       () => {
         const jsonText = this.getCanonicalMacroJson();
+        if (!jsonText || !isValidJsonObjectString(jsonText)) {
+          this.opts.onNotify?.('Export failed', 'Unable to serialize macro pipeline JSON');
+          return;
+        }
         const slug = this.safeSlug(macroStore.get().title);
         triggerDownload(jsonText, `${slug}.cgs-macro.json`, 'application/json');
         uisfx.play('select');
@@ -1386,6 +1550,7 @@ export class MacroRecorderModal {
     this.el.querySelector('[data-action="load-macro"]')?.addEventListener(
       'click',
       () => {
+        if (!this.fileInput) return;
         this.fileInput.value = '';
         this.fileInput.click();
       },
@@ -1398,8 +1563,16 @@ export class MacroRecorderModal {
         const file = this.fileInput.files?.[0];
         if (!file) return;
         const seq = ++this.importSeq;
-        if (file.size > MAX_MACRO_BUNDLE_BYTES) {
-          const msg = `Macro file size (${file.size} bytes) exceeds maximum allowed (${MAX_MACRO_BUNDLE_BYTES} bytes)`;
+        if (!Number.isFinite(file.size) || file.size < 0 || file.size > MAX_MACRO_BUNDLE_BYTES) {
+          const msg = `Macro file size (${String(file.size)} bytes) exceeds maximum allowed (${MAX_MACRO_BUNDLE_BYTES} bytes)`;
+          if (this.statusEl) {
+            this.statusEl.textContent = `Import failed: ${msg}`;
+          }
+          this.opts.onNotify?.('Import failed', msg);
+          return;
+        }
+        if (typeof file.text !== 'function') {
+          const msg = 'Selected file cannot be read as text';
           if (this.statusEl) {
             this.statusEl.textContent = `Import failed: ${msg}`;
           }
@@ -1410,6 +1583,18 @@ export class MacroRecorderModal {
           .text()
           .then((raw) => {
             if (this.destroyed || !this.openState || seq !== this.importSeq) return;
+            if (typeof raw !== 'string') {
+              const msg = 'Macro file payload must be text JSON';
+              if (this.statusEl) this.statusEl.textContent = `Import failed: ${msg}`;
+              this.opts.onNotify?.('Import failed', msg);
+              return;
+            }
+            if (raw.length > MAX_MACRO_BUNDLE_BYTES || utf8ByteLength(raw) > MAX_MACRO_BUNDLE_BYTES) {
+              const msg = `Macro payload exceeds maximum allowed (${MAX_MACRO_BUNDLE_BYTES} bytes)`;
+              if (this.statusEl) this.statusEl.textContent = `Import failed: ${msg}`;
+              this.opts.onNotify?.('Import failed', msg);
+              return;
+            }
             const res = macroStore.importBundle(raw);
             if (res.ok) {
               this.stepWarnings.clear();
@@ -1462,7 +1647,14 @@ export class MacroRecorderModal {
   }
 
   private syncTabs(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (btn) => btn.dataset.tab === this.activeTab,
+    );
+    const panel = this.el?.querySelector?.<HTMLElement>('#mrm-preview-panel');
+    if (panel) {
+      panel.setAttribute('aria-labelledby', `mrm-tab-${this.activeTab}`);
+    }
   }
 
   private renderLeftColumn(state: MacroStoreState): void {
@@ -1473,6 +1665,7 @@ export class MacroRecorderModal {
 
     if (this.recordBtn) {
       this.recordBtn.classList.toggle('recording', state.isRecording);
+      this.recordBtn.setAttribute('aria-pressed', String(state.isRecording));
       const recLabel = this.recordBtn.querySelector('[data-slot="rec-label"]');
       if (recLabel) {
         recLabel.textContent = state.isRecording ? 'Stop Recording' : 'Record';
@@ -1549,6 +1742,7 @@ export class MacroRecorderModal {
   }
 
   private renderLiftedParams(): void {
+    if (!this.paramsBoxEl) return;
     const lifted =
       this.validationReport?.lifted_params ??
       this.compiledNotebook?.lifted_params ??
@@ -1584,7 +1778,8 @@ export class MacroRecorderModal {
 
     this.paramsBoxEl.querySelectorAll<HTMLInputElement>('[data-param-name]').forEach((inp) => {
       inp.addEventListener('change', () => {
-        const name = inp.dataset.paramName!;
+        const name = inp.dataset.paramName;
+        if (!name) return;
         const kind = (inp.dataset.paramKind ?? 'string') as MacroParam['kind'];
         const existing = lifted.find((p) => p.name === name);
         const priorVal = macroStore.get().paramOverrides[name]?.value ?? existing?.value ?? '';
@@ -1592,7 +1787,9 @@ export class MacroRecorderModal {
         if (!parsed.ok) {
           inp.setAttribute('aria-invalid', 'true');
           inp.value = String(priorVal);
-          this.statusEl.textContent = `Invalid ${kind} for "${name}": ${parsed.error}`;
+          if (this.statusEl) {
+            this.statusEl.textContent = `Invalid ${kind} for "${name}": ${parsed.error}`;
+          }
           this.opts.onNotify?.(
             `Invalid parameter "${name}"`,
             `${parsed.error}; kept previous value (${String(priorVal)})`,
@@ -1669,27 +1866,41 @@ export class MacroRecorderModal {
         throw new Error(errBody || `HTTP ${failedRes.status}`);
       }
 
-      this.validationReport = (await valRes.json()) as ValidationResponse;
-      this.compiledPython = (await pyRes.json()) as CompiledPythonResponse;
-      this.compiledNotebook = (await nbRes.json()) as CompiledNotebookResponse;
-      this.batchPlan = batchRes.ok ? ((await batchRes.json()) as BatchPlanResponse) : null;
-      if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState) return;
+      const valParsed = normalizeValidationReport(await valRes.json());
+      const pyParsed = normalizeCompiledPython(await pyRes.json());
+      const nbParsed = normalizeCompiledNotebook(await nbRes.json());
+      const batchParsed = batchRes.ok ? normalizeBatchPlan(await batchRes.json()) : null;
+      if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState || this.destroyed) return;
+      if (!valParsed || !pyParsed || !nbParsed) {
+        throw new Error('Malformed compiler response payload');
+      }
 
-      const sha = this.validationReport.computed_sha256;
+      this.validationReport = valParsed;
+      this.compiledPython = pyParsed;
+      this.compiledNotebook = nbParsed;
+      this.batchPlan = batchParsed;
+
+      const sha = valParsed.computed_sha256;
       macroStore.setLastSha256(sha);
-      this.shaPillEl.textContent = `SHA-256 ${sha.slice(0, 12)}`;
-      this.shaPillEl.dataset.tooltip = `Canonical pipeline SHA-256: ${sha}`;
-      this.statusEl.textContent = `Compiled ${this.compiledNotebook.cell_count} cells, ${this.compiledPython.line_count} py lines`;
+      if (this.shaPillEl) {
+        this.shaPillEl.textContent = `SHA-256 ${sha.slice(0, 12)}`;
+        this.shaPillEl.dataset.tooltip = `Canonical pipeline SHA-256: ${sha}`;
+      }
+      if (this.statusEl) {
+        this.statusEl.textContent = `Compiled ${nbParsed.cell_count} cells, ${pyParsed.line_count} py lines`;
+      }
       this.renderLiftedParams();
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState) return;
+      if (ctrl.signal.aborted || seq !== this.compileSeq || !this.openState || this.destroyed) return;
       this.compileError = err instanceof Error ? err.message : String(err);
-      this.statusEl.textContent = 'Compiler offline or validation error';
+      if (this.statusEl) {
+        this.statusEl.textContent = 'Compiler offline or validation error';
+      }
     } finally {
       if (this.compileAbortCtrl === ctrl) {
         this.compileAbortCtrl = null;
       }
-      if (seq === this.compileSeq && !ctrl.signal.aborted && this.openState) {
+      if (seq === this.compileSeq && !ctrl.signal.aborted && this.openState && !this.destroyed) {
         this.compiling = false;
         this.renderRightColumn();
       }
@@ -1697,6 +1908,7 @@ export class MacroRecorderModal {
   }
 
   private renderRightColumn(): void {
+    if (!this.previewMetaEl || !this.previewScrollEl) return;
     if (this.compileError) {
       this.previewMetaEl.innerHTML = `<span>Compiler notice</span>`;
       this.previewScrollEl.innerHTML = `
@@ -1714,11 +1926,13 @@ export class MacroRecorderModal {
         this.previewScrollEl.innerHTML = `<div class="mrm-empty">${this.compiling ? 'Compiling nbformat 4.5 notebook...' : 'No notebook compiled yet.'}</div>`;
         return;
       }
+      const labs = Array.isArray(nb.referenced_labs) ? nb.referenced_labs : [];
+      const cells = Array.isArray(nb.cells) ? nb.cells : [];
       this.previewMetaEl.innerHTML = `
-        <span><strong>${escapeHtml(nb.filename)}</strong>, nbformat ${nb.nbformat}.${nb.nbformat_minor}, ${nb.cell_count} cells</span>
-        <span class="mono">${escapeHtml(nb.referenced_labs.join(', ') || 'Ready')}</span>
+        <span><strong>${escapeHtml(nb.filename)}</strong>, nbformat ${sanitizeFiniteNonNegInt(nb.nbformat, 4)}.${sanitizeFiniteNonNegInt(nb.nbformat_minor, 5)}, ${sanitizeFiniteNonNegInt(nb.cell_count, cells.length)} cells</span>
+        <span class="mono">${escapeHtml(labs.join(', ') || 'Ready')}</span>
       `;
-      this.previewScrollEl.innerHTML = nb.cells
+      this.previewScrollEl.innerHTML = cells
         .map((cell, idx) => {
           const isCode = cell.cell_type === 'code';
           const badge = isCode ? `Code [${idx + 1}]` : 'Markdown';
@@ -1749,9 +1963,10 @@ export class MacroRecorderModal {
         this.previewScrollEl.innerHTML = `<div class="mrm-empty">${this.compiling ? 'Compiling Python script...' : 'No script compiled yet.'}</div>`;
         return;
       }
+      const paramCount = Array.isArray(py.lifted_params) ? py.lifted_params.length : 0;
       this.previewMetaEl.innerHTML = `
-        <span><strong>${escapeHtml(py.filename)}</strong>, ${py.line_count} lines, PEP 8 + CgsClient</span>
-        <span class="mono">${py.lifted_params.length} lifted PARAMS</span>
+        <span><strong>${escapeHtml(py.filename)}</strong>, ${sanitizeFiniteNonNegInt(py.line_count, 0)} lines, PEP 8 + CgsClient</span>
+        <span class="mono">${paramCount} lifted PARAMS</span>
       `;
       this.previewScrollEl.innerHTML = `<pre class="mrm-code-panel">${highlightPythonHtml(py.python_script)}</pre>`;
       return;
@@ -1759,9 +1974,10 @@ export class MacroRecorderModal {
 
     if (this.activeTab === 'batch') {
       const batch = this.batchPlan;
+      const safeTargetCount = batch ? sanitizeFiniteNonNegInt(batch.target_count, 0) : 0;
       this.previewMetaEl.innerHTML = `
         <span>Multi-Object Batch Sweep Compiler, CSV Aggregation</span>
-        <span class="mono">${batch ? `${Number(batch.target_count)} targets -> ${escapeHtml(batch.output_csv)}` : 'Configure sweep targets below'}</span>
+        <span class="mono">${batch ? `${safeTargetCount} targets -> ${escapeHtml(batch.output_csv)}` : 'Configure sweep targets below'}</span>
       `;
 
       const sweepOptions = ['subhalo_id', 'object_id', 'snapshot', 'impact_kpc', 'redshift'];
@@ -1793,8 +2009,8 @@ export class MacroRecorderModal {
             <input type="text" class="mrm-input" data-batch-csv value="${escapeHtml(this.batchOutputCsv)}" />
           </label>
           <div class="mrm-btn-row">
-            <button type="button" class="mrm-btn ${this.batchFormat === 'python' ? 'mrm-btn-primary' : ''}" data-batch-fmt="python">.py</button>
-            <button type="button" class="mrm-btn ${this.batchFormat === 'ipynb' ? 'mrm-btn-primary' : ''}" data-batch-fmt="ipynb">.ipynb</button>
+            <button type="button" class="mrm-btn ${this.batchFormat === 'python' ? 'mrm-btn-primary' : ''}" aria-pressed="${this.batchFormat === 'python'}" data-batch-fmt="python">.py</button>
+            <button type="button" class="mrm-btn ${this.batchFormat === 'ipynb' ? 'mrm-btn-primary' : ''}" aria-pressed="${this.batchFormat === 'ipynb'}" data-batch-fmt="ipynb">.ipynb</button>
             <button type="button" class="mrm-btn mrm-btn-primary" data-batch-apply>Compile Sweep</button>
           </div>
         </div>
@@ -1814,11 +2030,19 @@ export class MacroRecorderModal {
 
       paramSel?.addEventListener('change', applyBatch);
       targetsInp?.addEventListener('change', applyBatch);
+      targetsInp?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') applyBatch();
+      });
       csvInp?.addEventListener('change', applyBatch);
+      csvInp?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') applyBatch();
+      });
       this.previewScrollEl.querySelector('[data-batch-apply]')?.addEventListener('click', applyBatch);
       this.previewScrollEl.querySelectorAll<HTMLButtonElement>('[data-batch-fmt]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          this.batchFormat = btn.dataset.batchFmt as 'python' | 'ipynb';
+          const fmt = btn.dataset.batchFmt;
+          if (fmt !== 'python' && fmt !== 'ipynb') return;
+          this.batchFormat = fmt;
           this.renderRightColumn();
         });
       });
@@ -1829,38 +2053,58 @@ export class MacroRecorderModal {
     const jsonText = this.getCanonicalMacroJson();
     const valid = this.validationReport?.valid ?? true;
     const verified = this.validationReport?.integrity_verified ?? true;
+    const shaPreview =
+      typeof this.validationReport?.computed_sha256 === 'string'
+        ? this.validationReport.computed_sha256.slice(0, 16)
+        : 'pending';
     this.previewMetaEl.innerHTML = `
       <span><strong>.cgs-macro.json</strong>, schema v1.0, ${valid ? 'Schema Valid' : 'Schema Errors'}, ${verified ? 'SHA-256 Verified' : 'Edited'}</span>
-      <span class="mono">${escapeHtml(this.validationReport?.computed_sha256.slice(0, 16) ?? 'pending')}</span>
+      <span class="mono">${escapeHtml(shaPreview)}</span>
     `;
     this.previewScrollEl.innerHTML = `<pre class="mrm-code-panel">${escapeHtml(jsonText)}</pre>`;
   }
 
   private getCanonicalMacroJson(): string {
-    if (this.validationReport?.normalized_pipeline) {
-      return JSON.stringify(this.validationReport.normalized_pipeline, null, 2);
+    const normalized = this.validationReport?.normalized_pipeline;
+    if (isPlainRecord(normalized)) {
+      try {
+        return JSON.stringify(normalized, null, 2);
+      } catch {
+        // Fall through to local store export
+      }
     }
     return macroStore.exportBundle();
   }
 
   private downloadIpynb(): void {
     if (this.activeTab === 'batch' && this.batchPlan) {
+      if (
+        typeof this.batchPlan.ipynb_json !== 'string' ||
+        !isValidJsonObjectString(this.batchPlan.ipynb_json)
+      ) {
+        this.opts.onNotify?.('Notebook export invalid', 'Batch .ipynb payload is not valid JSON');
+        return;
+      }
       triggerDownload(
         this.batchPlan.ipynb_json,
-        this.batchPlan.ipynb_filename,
+        this.batchPlan.ipynb_filename || 'batch_sweep.ipynb',
         'application/x-ipynb+json',
       );
       uisfx.play('select');
       this.opts.onNotify?.('Downloaded Batch .ipynb', this.batchPlan.ipynb_filename);
       return;
     }
-    if (!this.compiledNotebook) {
+    if (
+      !this.compiledNotebook ||
+      typeof this.compiledNotebook.ipynb_json !== 'string' ||
+      !isValidJsonObjectString(this.compiledNotebook.ipynb_json)
+    ) {
       this.opts.onNotify?.('Notebook not ready', 'Add or load steps first');
       return;
     }
     triggerDownload(
       this.compiledNotebook.ipynb_json,
-      this.compiledNotebook.filename,
+      this.compiledNotebook.filename || 'macro.ipynb',
       'application/x-ipynb+json',
     );
     uisfx.play('select');
@@ -1869,22 +2113,33 @@ export class MacroRecorderModal {
 
   private downloadPython(): void {
     if (this.activeTab === 'batch' && this.batchPlan) {
+      if (
+        typeof this.batchPlan.python_script !== 'string' ||
+        this.batchPlan.python_script.trim().length === 0
+      ) {
+        this.opts.onNotify?.('Python script not ready', 'Compile batch sweep first');
+        return;
+      }
       triggerDownload(
         this.batchPlan.python_script,
-        this.batchPlan.python_filename,
+        this.batchPlan.python_filename || 'batch_sweep.py',
         'text/x-python',
       );
       uisfx.play('select');
       this.opts.onNotify?.('Downloaded Batch .py', this.batchPlan.python_filename);
       return;
     }
-    if (!this.compiledPython) {
+    if (
+      !this.compiledPython ||
+      typeof this.compiledPython.python_script !== 'string' ||
+      this.compiledPython.python_script.trim().length === 0
+    ) {
       this.opts.onNotify?.('Python script not ready', 'Add or load steps first');
       return;
     }
     triggerDownload(
       this.compiledPython.python_script,
-      this.compiledPython.filename,
+      this.compiledPython.filename || 'macro.py',
       'text/x-python',
     );
     uisfx.play('select');
@@ -1913,8 +2168,13 @@ export class MacroRecorderModal {
       text = this.getCanonicalMacroJson();
       label = '.cgs-macro.json';
     }
-    if (!text) return;
-    const ok = await copyTextToClipboard(text);
+    if (typeof text !== 'string' || !text) return;
+    let ok = false;
+    try {
+      ok = await copyTextToClipboard(text);
+    } catch {
+      ok = false;
+    }
     uisfx.play(ok ? 'select' : 'click');
     this.opts.onNotify?.(ok ? 'Copied to clipboard' : 'Copy unavailable', label);
   }
@@ -1962,7 +2222,7 @@ export class MacroRecorderModal {
       typeof this.opts.stepTimeoutMs === 'number' &&
       Number.isFinite(this.opts.stepTimeoutMs) &&
       this.opts.stepTimeoutMs > 0
-        ? this.opts.stepTimeoutMs
+        ? Math.min(this.opts.stepTimeoutMs, MAX_REPLAY_STEP_TIMEOUT_MS)
         : DEFAULT_REPLAY_STEP_TIMEOUT_MS;
 
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -2030,7 +2290,7 @@ export class MacroRecorderModal {
       typeof this.opts.stepDelayMs === 'number' &&
       Number.isFinite(this.opts.stepDelayMs) &&
       this.opts.stepDelayMs >= 0
-        ? this.opts.stepDelayMs
+        ? Math.min(this.opts.stepDelayMs, MAX_REPLAY_STEP_DELAY_MS)
         : DEFAULT_REPLAY_STEP_DELAY_MS;
 
     for (let i = 0; i < enabledSteps.length; i += 1) {
