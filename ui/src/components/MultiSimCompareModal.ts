@@ -461,7 +461,7 @@ function buildCuratedPickerObjects(): SimTargetPayload[] {
     pushSpec(preset.simB);
   }
 
-  // Representative cross-suite objects from the 901-object catalog (guaranteed diverse suites)
+  // Representative cross-suite objects from the 905-object catalog (guaranteed diverse suites)
   const suiteQuota: Record<string, number> = {};
   for (const obj of CATALOG_OBJECTS) {
     const suite = obj.suite || 'Other';

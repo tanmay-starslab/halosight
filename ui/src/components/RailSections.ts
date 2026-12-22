@@ -3,8 +3,9 @@
  * leftover rail height and scroll inside; a collapsed one is a thin header. Open state persists.
  */
 import { API_BASE } from '../api/coreClient';
-import { findCatalogObjectAsync } from '../data/catalog';
+import { findCatalogObjectAsync, resolveRetiredPreset } from '../data/catalog';
 import { gpuTierText } from '../lib/gpuTierInfo';
+import { shortSuiteLabel } from '../lib/objectFilter';
 import { activityStore, type ActivitySnapshot } from '../state/activityStore';
 import {
   pushRecent, readOpen, readRecent, writeOpen, writeRecent, SECTION_IDS,
@@ -134,7 +135,7 @@ export class RailSections {
     const html = items
       .map(
         (e) => `<button type="button" class="rail-row rail-recent" data-recent="${escapeHtml(e.id)}" data-tooltip="${escapeHtml(`${e.name ?? e.id}, ${e.suite ?? ''}, ${e.scale ?? ''}`)}">
-          <span class="rail-row-main">${escapeHtml(e.name ?? e.id)}</span><span class="rail-row-sub">${escapeHtml(`${e.suite ?? ''} ${e.scale ?? ''}`.trim())}</span></button>`,
+          <span class="rail-row-main">${escapeHtml(e.name ?? e.id)}</span><span class="rail-row-sub">${escapeHtml(`${shortSuiteLabel(e.suite ?? '')} ${e.scale ?? ''}`.trim())}</span></button>`,
       )
       .join('');
     return { html, count: String(items.length) };
@@ -249,6 +250,7 @@ export class RailSections {
     const s = store.get();
     const native = Array.isArray(s?.nativeSnapshots) ? s.nativeSnapshots : [];
     const obj = native.find((o) => o && o.id === id)
+      ?? resolveRetiredPreset(id)
       ?? (await findCatalogObjectAsync((o) => o.id === id).catch(() => null));
     if (this.destroyed || seq !== this.reopenSeq) return;
     if (obj) store.selectObject(obj);

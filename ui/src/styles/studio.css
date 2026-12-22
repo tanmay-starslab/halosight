@@ -1020,6 +1020,20 @@ button {
   overflow-wrap: anywhere;
 }
 
+/* Real simulation objects: suite and time share the width (ellipsis, full text in the tooltip), the box keeps its own. */
+.rail-active-metrics.is-sim {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.3fr) auto;
+}
+
+/* They add one full-width line for the code; its text wraps at words. */
+.rail-active-metrics .rail-metric-wide {
+  grid-column: 1 / -1;
+}
+
+.rail-active-metrics .rail-metric-wide .rail-metric-val {
+  overflow-wrap: break-word;
+}
+
 /* Keep suite identifiers (e.g. SIMBA-100, TNG-Cluster) and redshift values on one unbroken line. */
 .rail-active-metrics .rail-metric:nth-child(1) .rail-metric-val,
 .rail-active-metrics .rail-metric:nth-child(2) .rail-metric-val {

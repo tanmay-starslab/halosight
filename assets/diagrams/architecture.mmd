@@ -1,13 +1,13 @@
 flowchart LR
     subgraph Clients["Clients and Native Shell"]
-        UI["Studio UI (ui/)<br/>Vite 8 + TypeScript + WebGL2"]
+        UI["Studio UI (ui/)<br/>Vite 6 + TypeScript + WebGL2"]
         Tauri["Tauri 2.0 Desktop (src-tauri/)<br/>macOS / Windows / Linux"]
-        CLI["Native CLI (cgs-cli)<br/>serve | raycast | maps | survey | labs"]
+        CLI["Native CLI (cgs-cli)<br/>serve | raycast | radial-stats | bench"]
         RPC["Python / Jupyter / MCP<br/>scripts/cgs_live_client.py"]
     end
 
     subgraph Server["cgs-server (Axum 0.8 + Tokio)"]
-        REST["REST API<br/>/api/ray/cast | /api/volume/* | /api/maps/*<br/>/api/cloudy/* | /api/kinematics/cog<br/>/api/simulation/* | /api/local-viz/*<br/>/api/toolkits/* | /api/labs/*"]
+        REST["REST API<br/>/api/ray/cast | /api/volume/*<br/>/api/cloudy/* | /api/kinematics/cog<br/>/api/simulation/* | /api/local-viz/*"]
         WS["WebSocket Plane<br/>/ws/telemetry (1 Hz)<br/>/ws/live (JSON-RPC 2.0)"]
         Proxy["Local SSD HF Proxy<br/>/api/hf-cache | /api/hosted/*<br/>X-CGS-Cache: HIT (&lt; 1 ms)"]
     end
@@ -22,7 +22,7 @@ flowchart LR
 
     subgraph Storage["Data Sources and Local SSD Cache"]
         Local["Local Snapshots<br/>HDF5 (hdf5_mmap_bridge.py)<br/>Multi-file Snapdirs | FITS | NPZ"]
-        HF["Hugging Face Atlases<br/>901 catalog objects (ISM/CGM/ICM/IGM)<br/>~/.cache/cosmic-gas-studio/hf/"]
+        HF["Hugging Face Atlases<br/>905 Real Objects (ISM/CGM/ICM/IGM)<br/>~/.cache/cosmic-gas-studio/hf/"]
     end
 
     Tauri --> UI

@@ -37,9 +37,9 @@ Live Hugging Face repository: <https://huggingface.co/datasets/tanmay-starslab/i
 | `README.md` | Live HF dataset card, attribution, and field caveats | `45490` | `51f6f81706d2db92b5dc9fed7562cef156c36b086d45fd2e3b2c6835842a0163` |
 | `.gitattributes` | Git LFS tracking rules | `3283` | `ed37c3348144ebc4225bf2e267a297a5ff405c136d4485384cf95bc4ca3e323d` |
 | `supernova_explosion_64_t29/gas.cgs1` | CGS1 v4 binary cell array (`traj=0, t=29`, $0.1000\,\mathrm{Myr}$, $64^3 = 262,144$ cells, $60\,\mathrm{pc}$ box) | `12583160` | `aa71a990e8724b12c951d30a06a3f3cfc16d5cee399ddaf42381c760eef2779a` |
-| `supernova_explosion_64_t29/manifest.json` | Provenance, unit calibration, summary stats, and field notes (`t=29`) | `5079` | `a481290261bdd494e8d51f80898d44c478b1d36e71841ed0d828942fd9e42d80` |
+| `supernova_explosion_64_t29/manifest.json` | Provenance, unit calibration, summary stats, and field notes (`t=29`) | `5061` | `05827d06a0415f4bd90bbb179553f19bf101e8202c627b6eb311830fdb9c0c13` |
 | `supernova_explosion_64_t58/gas.cgs1` | CGS1 v4 binary cell array (`traj=0, t=58`, $0.2000\,\mathrm{Myr}$, $64^3 = 262,144$ cells, $60\,\mathrm{pc}$ box) | `12583160` | `ee11ac07447ee0d8dcca89e292967224995d33c8b82b8f390ba65d8d46d95fe5` |
-| `supernova_explosion_64_t58/manifest.json` | Provenance, unit calibration, summary stats, and field notes (`t=58`) | `5080` | `1a7f1a212fe44468ea3185d27dc388f6e2d2e6bfa27699af02cfda3d2f9bce25` |
+| `supernova_explosion_64_t58/manifest.json` | Provenance, unit calibration, summary stats, and field notes (`t=58`) | `5062` | `c2255f251eaed47742fb9597cbc989b614e8d9e33910e1264cd0a465d4a54fed` |
 | `turbulence_gravity_cooling_rho4p45_Z1_T100_t49/gas.cgs1` | CGS1 v4 binary cell array (`traj=0, t=49`, $t = 1.0\,t_{\rm ff} = 21.9125\,\mathrm{Myr}$, $64^3 = 262,144$ cells, $L = 129.27\,\mathrm{pc}$ / $0.12926608\,\mathrm{kpc}$, $\rho_0 = 4.45\,\mathrm{cm}^{-3}$, $Z = 1.0\,Z_\odot$, $T_0 = 100\,\mathrm{K}$) | `12583160` | `ad40da9ae79741a950f0b59599015cf009284cebaafa9a64211d9e45c576d2a8` |
 | `turbulence_gravity_cooling_rho4p45_Z1_T100_t49/manifest.json` | Provenance, unit calibration, summary stats, and field notes (`t=49`) | `5326` | `67b3f96ecb79c020b7f524663a816ee4023d0673b3f8d34ef02d079485b48e92` |
 | `turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49/gas.cgs1` | CGS1 v4 binary cell array (`traj=0, t=49`, $t = 1.0\,t_{\rm ff} = 6.9294\,\mathrm{Myr}$, $64^3 = 262,144$ cells, $L = 60.00\,\mathrm{pc}$ / $0.060000\,\mathrm{kpc}$, $\rho_0 = 44.5\,\mathrm{cm}^{-3}$, $Z = 0.1\,Z_\odot$, $T_0 = 100\,\mathrm{K}$) | `12583160` | `a740ebbea4399250f1282e482836134390b0718d5c6c6cb307fcb7e67f9f16f6` |
@@ -56,7 +56,7 @@ Live Hugging Face repository: <https://huggingface.co/datasets/tanmay-starslab/i
 | `bundle_dhandha_m57_s1000/manifest.json` | Provenance, unit calibration, summary stats, and field caveats (`bundle_dhandha_m57_s1000`) | `12779` | `30dfcf297588fbeeac1541d5fd3c980e9943e84fc3791c7b9949b99ed109cb73` |
 | `bundle_dhandha_s57_s1000/gas.cgs1` | CGS1 v4 binary cell array (`sim_snapshot_S57_229`, $t = 4.9797\,\mathrm{Myr}$, `316,090` native AREPO Voronoi cells, `2.0 pc` sink-cluster hub cube, `SGChem` `x_HI` & `n_e`, `code_id=11`, `flags=3074`) | `16436928` | `ab42595bafc6bada77017ef76a8346fc4f0dc1eea67b2313ac30c588a27ac7b5` |
 | `bundle_dhandha_s57_s1000/manifest.json` | Provenance, unit calibration, summary stats, and field caveats (`bundle_dhandha_s57_s1000`) | `13045` | `7df32ce38be9ef47e45e9bd2e4e4e57c79154f3305c1b5d42a1e753a2789b857` |
-| `bundle_dhandha_s57_s1000/viz/manifest_v2.json` | `tng50-viz/2` `128^3` `L0` `.u8.gz` volume-cube manifest (`nH`, `T`, `vx`, `vy`, `vz`) + `luts/luts.json` | `11421` | `81a21aa4446325d645a2f7075b594e2fd3c9f21ff400a11bc0f6160ce226ccb9` |
+| `bundle_dhandha_s57_s1000/viz/manifest_v2.json` | `tng50-viz/2` `128^3` `L0` and `L1` `.u8.gz` volume-cube manifest (`nH`, `T`, `vx`, `vy`, `vz`) + `luts/luts.json` | `18540` | `c13100f17f318d258ab266a2a652a3572d243c90b6e0fb2833c2c5be4ff523f8` |
 
 ## Epoch Physical Summaries (`traj=0`, Snapshots `570` / `1000`, `CG10` `z=0`, `M57_175`, & `S57_229`)
 
@@ -76,6 +76,8 @@ Live Hugging Face repository: <https://huggingface.co/datasets/tanmay-starslab/i
 ## Data Terms & CC-BY-4.0 Attribution
 
 These are derived `CGS1` cell-bundle products converted from `polymathic-ai/supernova_explosion_64`, `polymathic-ai/turbulence_gravity_cooling`, Zenodo record [`10.5281/zenodo.4744917`](https://doi.org/10.5281/zenodo.4744917) (Wibking & Krumholz 2023), Zenodo record [`10.5281/zenodo.24602201`](https://doi.org/10.5281/zenodo.24602201) (Huscher, Saydjari & Finlator 2026), and Zenodo record [`10.5281/zenodo.8176097`](https://doi.org/10.5281/zenodo.8176097) (Dhandha, Faes & Smith 2024). HaloSight's MIT licence covers first-party source code only; all simulation data are distributed under **CC-BY-4.0** (matching the upstream Hugging Face card YAML `license: cc-by-4.0`, `arXiv:2412.00568` Q43, and Zenodo API `metadata.license.id = "cc-by-4.0"` for `zenodo:4744917`, `zenodo:24602201`, and `zenodo:8176097`). Full data-use record: <https://github.com/tanmay-starslab/halosight/blob/main/USEOFDATA.md#7-data-use-terms-by-source>.
+
+They are derived products hosted for HaloSight, and they are removed on request.
 
 - **Upstream source files:**
   - `data/test/supernova_explosion_Msun_0.1_dim64_file_00.hdf5` (`771,751,936` bytes, SHA-256 `d0bed320c9384a45f9bd74c5cd02def0f9f29281ff7f90355a2691ca9dfd9f67`) from [`polymathic-ai/supernova_explosion_64`](https://huggingface.co/datasets/polymathic-ai/supernova_explosion_64) (verified 2026-12-19/20).
@@ -137,7 +139,7 @@ These are derived `CGS1` cell-bundle products converted from `polymathic-ai/supe
 
 ## Portal & Server Discovery
 
-- **ISM Portal Metadata & Credits:** Wired into [`portals/ism/data/galaxies.json`](../../portals/ism/data/galaxies.json) (`real_cell_bundles`) and [`portals/ism/index.html`](../../portals/ism/index.html) (`DATA.galaxies.real_cell_bundles` and `#lic-real-cells` inside `#pop-licence`) without removing or modifying any of the six existing `tanmay-starslab/ism-atlas-3d` volumes.
+- **ISM picker (since 2026-12-21):** these ten bundles are the ISM picker objects of the app and of the ISM portal: [`portals/ism/data/galaxies.json`](../../portals/ism/data/galaxies.json) (`list`), [`portals/ism/index.html`](../../portals/ism/index.html) (`DATA.galaxies.list` and `#lic-real-cells` inside `#pop-licence`) and [`ui/src/data/catalog_901.json`](../../ui/src/data/catalog_901.json). The six `tanmay-starslab/ism-atlas-3d` presets were retired from the app on the same day.
 - **Hosted Raycast & Map Resolution:** [`crates/cgs-server/src/hosted_raycast.rs`](../../crates/cgs-server/src/hosted_raycast.rs) and [`crates/cgs-server/src/maps_hosted.rs`](../../crates/cgs-server/src/maps_hosted.rs) resolve `supernova_explosion_64_t29`, `supernova_explosion_64_t58`, `turbulence_gravity_cooling_rho4p45_Z1_T100_t49`, `turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49`, `turbulence_gravity_cooling_rho0p445_Z1_T1000_t49`, `wibking_mhd570_solar_circle`, `wibking_hydro1000_solar_circle`, `cosmicgrain_cg10_z0`, `bundle_dhandha_m57_s1000`, and `bundle_dhandha_s57_s1000` (both `ism-` prefixed and unprefixed) directly to `https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{raw_id}/gas.cgs1`.
 
 ## Code

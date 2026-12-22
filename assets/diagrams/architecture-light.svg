@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 452" width="1120" height="452" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
 <title id="t">HaloSight architecture</title>
-<desc id="d">Four columns. Desktop app, browser UI, command line and Python clients call cgs-server, which calls the cgs-core engine with CLOUDY c17.03 and c23.01 tables, which reads local snapshots, hosted data and the local cache. The command line also works without a running server. Labs run upstream tools in Python environments.</desc>
+<desc id="d">Four columns. Desktop app, browser UI, command line and Python clients call cgs-server, which calls the cgs-core engine with CLOUDY c17.03 and c23.01 tables, which reads local snapshots, hosted data (HF 905-Object Atlases: ISM (10), CGM (507), ICM (382), IGM (6)) and the local cache. The command line also works without a running server. Labs run upstream tools in Python environments.</desc>
 <rect x="1" y="1" width="1118" height="450" rx="14" fill="#ffffff" stroke="#d0d3d9" stroke-width="1.5"/>
 <defs><marker id="m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9z" fill="#8a5a00"/></marker></defs>
 <text x="26" y="42" font-size="17" font-weight="700" fill="#8a5a00">You use</text>
@@ -26,5 +26,5 @@
 <rect x="856" y="148" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="871" y="179" font-size="18" font-weight="600" fill="#1f2328">Hosted data</text><text x="871" y="203" font-size="15" fill="#57606a">cells, cubes, spectra</text>
 <rect x="856" y="236" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="871" y="267" font-size="18" font-weight="600" fill="#1f2328">Local cache</text><text x="871" y="291" font-size="15" fill="#57606a">hosted files kept on disk</text>
 <rect x="856" y="324" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="871" y="355" font-size="18" font-weight="600" fill="#1f2328">Upstream tools</text><text x="871" y="379" font-size="15" fill="#57606a">Python environments for labs</text>
-<text x="560.0" y="440" font-size="14" text-anchor="middle" fill="#57606a">The command line also works without a running server.</text>
+<text x="560.0" y="440" font-size="14" text-anchor="middle" fill="#57606a">Hosted data: ISM (10), CGM (507), ICM (382), IGM (6). The command line also works without a running server.</text>
 </svg>

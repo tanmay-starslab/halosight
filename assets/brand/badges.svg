@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 30" width="820" height="30" role="img" aria-labelledby="badges-title">
-  <title id="badges-title">HaloSight capabilities: Pure Rust cgs-core, WebGL2 and Tauri 2.0, 901 Real Objects, 16-Ion CLOUDY and Voigt, MIT License</title>
+  <title id="badges-title">HaloSight capabilities: Pure Rust cgs-core, WebGL2 and Tauri 2.0, 905 Real Objects, 16-Ion CLOUDY and Voigt, MIT License</title>
   <g font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11" text-anchor="middle">
     <!-- Badge 1: Pure Rust | cgs-core -->
     <g transform="translate(2, 2)">
@@ -19,13 +19,13 @@
       <text x="105" y="16.5" fill="#d9a441" font-weight="600">Tauri 2.0</text>
     </g>
 
-    <!-- Badge 3: Catalog | 901 Real Objects -->
+    <!-- Badge 3: Catalog | 905 Real Objects -->
     <g transform="translate(308, 2)">
       <rect x="0" y="0" width="186" height="26" rx="6" fill="#0e0e11" stroke="#2a2a30" stroke-width="1"/>
       <path d="M 64 0 H 180 A 6 6 0 0 1 186 6 V 20 A 6 6 0 0 1 180 26 H 64 Z" fill="#15151a"/>
       <line x1="64" y1="0" x2="64" y2="26" stroke="#2a2a30" stroke-width="1"/>
       <text x="32" y="16.5" fill="#f5efe6">Catalog</text>
-      <text x="125" y="16.5" fill="#d9a441" font-weight="600">901 Real Objects</text>
+      <text x="125" y="16.5" fill="#d9a441" font-weight="600">905 Real Objects</text>
     </g>
 
     <!-- Badge 4: Physics | 16-Ion CLOUDY/Voigt -->

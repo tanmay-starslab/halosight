@@ -124,10 +124,12 @@ export function canonicalSuiteKey(suite: string): string {
 
 export function shortSuiteLabel(suite: string): string {
   const s = typeof suite === 'string' ? suite : '';
-  if (s.startsWith('Gronke-Oh')) return 'Gronke-Oh';
-  if (s.startsWith('STARFORGE')) return 'STARFORGE';
-  if (s.startsWith('TIGRESS / PRFM')) return 'TIGRESS-SB';
-  if (s.startsWith('McCourt-Gronke')) return 'McCourt';
+  // Real ISM bundle suites: registry suite strings are long, the rail shows the family.
+  if (s.startsWith('TheWell-supernova')) return 'The Well SN';
+  if (s.startsWith('TheWell-turbulence')) return 'The Well TGC';
+  if (s.startsWith('WibkingKrumholz2023-GIZMO-')) return s.endsWith('-MHD') ? 'Wibking MHD' : 'Wibking hydro';
+  if (s.startsWith('CosmicGrainII')) return 'CosmicGrain II';
+  if (s.startsWith('Dhandha2024-AREPO-')) return `Dhandha ${s.slice(-3)}`;
   if (s.startsWith('CAMELS')) return 'CAMELS';
   return s.length > 18 ? `${s.slice(0, 17)}…` : s;
 }
