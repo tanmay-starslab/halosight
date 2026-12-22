@@ -1142,7 +1142,7 @@ fn start_embedded_server(
                     docs_ready: readiness.docs_ready,
                     toolkits_ready: readiness.toolkits_ready,
                     scripts_ready: readiness.scripts_ready,
-                    os_version: sysinfo::System::long_os_version(),
+                    os_version: sysinfo::System::long_os_version().ok(),
                 }));
 
                 // Bound graceful shutdown so hung streaming/long-running requests cannot block
