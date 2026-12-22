@@ -1,4 +1,4 @@
-# temet 0.9.3 (commit d2a32d3) temet/spectra/util.py `lines`, MIT licence,
+# temet 0.9.3 (commit d2a32d3) temet/spectra/util.py `lines`, MIT license,
 # Copyright (c) 2026 Dylan Nelson. Extracted by scripts/build_line_catalog.py.
 # Comparison data only: no HaloSight value is taken from this file.
 name	element	stage	wave0_A	f	gamma	Elow

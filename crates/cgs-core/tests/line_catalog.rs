@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/line_catalog");
 const C_KMS: f64 = 299_792.458;
-/// A listed line is the catalogue line of the same ion nearest in wavelength, within this.
+/// A listed line is the catalog line of the same ion nearest in wavelength, within this.
 const MATCH_TOL_A: f64 = 0.05;
 const ROMAN: [&str; 28] = [
     "", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X", "XI", "XII", "XIII", "XIV",
@@ -163,7 +163,7 @@ fn both_lists() -> Vec<Listed> {
     all
 }
 
-/// The catalogue row a listed line corresponds to, and the redirect reason if one applied.
+/// The catalog row a listed line corresponds to, and the redirect reason if one applied.
 fn row_for(l: &Listed) -> (&'static LineSpec, &'static str) {
     let redirect = REDIRECTS
         .iter()
@@ -390,7 +390,7 @@ fn engine_lines_are_in_the_list() {
     assert_eq!(wavelength_offsets, [("FeXVII", "FeXVII_15", 20.0)]);
 }
 
-/// Every line of both lists is in the catalogue, once.
+/// Every line of both lists is in the catalog, once.
 #[test]
 fn covers_trident_and_temet() {
     let all = both_lists();
@@ -408,7 +408,7 @@ fn covers_trident_and_temet() {
         assert_eq!(
             ids.iter().collect::<BTreeSet<_>>().len(),
             distinct,
-            "{list}: distinct catalogue lines"
+            "{list}: distinct catalog lines"
         );
     }
     // Trident repeats O III 835.289 (rows 95 and 96 of lines.txt).
@@ -469,24 +469,21 @@ fn disagreements_with_trident_and_temet_are_pinned() {
     let all = both_lists();
     let mut report = vec![
         "# Lines where Trident 1.4.2 or temet 0.9.3 differ from halosight-v1: wavelength by more than".to_string(),
-        "# 1 km/s, f by more than 5%, gamma by more than 20%. difference = listed against catalogue.".to_string(),
+        "# 1 km/s, f by more than 5%, gamma by more than 20%. difference = listed against catalog.".to_string(),
         "# Written by crates/cgs-core/tests/line_catalog.rs (HALOSIGHT_BLESS_LINE_CATALOG=1); do not edit.".to_string(),
-        "list\tlisted_line\tcatalogue_id\tquantity\tlisted\tcatalogue\tdifference\tnote".to_string(),
+        "list\tlisted_line\tcatalog_id\tquantity\tlisted\tcatalog\tdifference\tnote".to_string(),
     ];
     let mut counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for l in &all {
         let (row, redirect) = row_for(l);
-        let mut add = |quantity: &'static str,
-                       listed: &str,
-                       catalogue: f64,
-                       difference: String,
-                       note: &str| {
-            *counts.entry((l.list, quantity)).or_default() += 1;
-            report.push(format!(
-                "{}\t{}\t{}\t{quantity}\t{listed}\t{catalogue}\t{difference}\t{note}",
-                l.list, l.name, row.id
-            ));
-        };
+        let mut add =
+            |quantity: &'static str, listed: &str, catalog: f64, difference: String, note: &str| {
+                *counts.entry((l.list, quantity)).or_default() += 1;
+                report.push(format!(
+                    "{}\t{}\t{}\t{quantity}\t{listed}\t{catalog}\t{difference}\t{note}",
+                    l.list, l.name, row.id
+                ));
+            };
         let dv = (l.lambda / row.lambda_a - 1.0) * C_KMS;
         if dv.abs() > 1.0 {
             add(
@@ -514,9 +511,9 @@ fn disagreements_with_trident_and_temet_are_pinned() {
         let dg = (l.gamma.1 / row.gamma_s - 1.0) * 100.0;
         if dg.abs() > 20.0 {
             let kind = if row.gamma_kind == GammaKind::Total {
-                "catalogue gamma is the total"
+                "catalog gamma is the total"
             } else {
-                "catalogue gamma is A_ki"
+                "catalog gamma is A_ki"
             };
             add(
                 "gamma_s",
@@ -545,7 +542,7 @@ fn disagreements_with_trident_and_temet_are_pinned() {
         std::fs::write(&path, &text).unwrap();
     }
     assert!(
-        fixture("disagreements_v1.tsv") == text,
+        fixture("disagreements_v1.tsv").replace("\r\n", "\n") == text,
         "{path} is out of date (see the printed table)"
     );
 

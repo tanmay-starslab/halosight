@@ -221,7 +221,7 @@ def parse_temet(path: Path) -> list[tuple]:
 def extract_temet(util_py: Path) -> str:
     """The `lines` dictionary of temet's util.py as a table (no code is executed)."""
     out = [
-        "# temet 0.9.3 (commit d2a32d3) temet/spectra/util.py `lines`, MIT licence,",
+        "# temet 0.9.3 (commit d2a32d3) temet/spectra/util.py `lines`, MIT license,",
         "# Copyright (c) 2026 Dylan Nelson. Extracted by scripts/build_line_catalog.py.",
         "# Comparison data only: no HaloSight value is taken from this file.",
         "name\telement\tstage\twave0_A\tf\tgamma\tElow",
