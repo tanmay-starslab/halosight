@@ -21,6 +21,7 @@
 
 import { API_BASE } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard, isEditableKeyTarget } from '../lib/modalOverlayGuard';
 import { escapeHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 
@@ -112,7 +113,92 @@ export const WORKBENCH_LAUNCH_TARGETS: ReadonlyArray<{
   },
 ];
 
+const UNSAFE_PATH_CHARS_RE = /[\u0000-\u001f\u007f]/;
+const MAX_BROWSE_PATH_LEN = 4096;
+const MAX_ERROR_TEXT_LEN = 500;
+
+function hasParentTraversal(raw: string): boolean {
+  return raw.replace(/\\/g, '/').split('/').some((seg) => seg === '..');
+}
+
+export function sanitizeBrowsePath(
+  raw: string | null | undefined,
+): { ok: true; path: string | undefined } | { ok: false; error: string } {
+  if (raw === null || raw === undefined) return { ok: true, path: undefined };
+  if (typeof raw !== 'string') return { ok: false, error: 'Invalid directory path.' };
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, path: undefined };
+  if (trimmed.length > MAX_BROWSE_PATH_LEN) {
+    return { ok: false, error: 'Directory path exceeds maximum length.' };
+  }
+  if (UNSAFE_PATH_CHARS_RE.test(trimmed)) {
+    return { ok: false, error: 'Directory path contains invalid control characters.' };
+  }
+  if (hasParentTraversal(trimmed)) {
+    return { ok: false, error: 'Directory path must not contain parent traversal segments.' };
+  }
+  return { ok: true, path: trimmed };
+}
+
+function sanitizeErrorText(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.length > MAX_ERROR_TEXT_LEN ? cleaned.slice(0, MAX_ERROR_TEXT_LEN) : cleaned;
+}
+
+function sanitizeBrowseResponse(raw: unknown): UpstreamBrowseResponse | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const dirCheck = sanitizeBrowsePath(typeof rec.dir === 'string' ? rec.dir : '');
+  if (!dirCheck.ok || !dirCheck.path) return null;
+  if (!Array.isArray(rec.entries) || !Array.isArray(rec.allowed_roots)) return null;
+
+  const parentCheck = sanitizeBrowsePath(typeof rec.parent === 'string' ? rec.parent : null);
+  const parent = parentCheck.ok && parentCheck.path ? parentCheck.path : null;
+
+  const allowed_roots = rec.allowed_roots.filter((r): r is string => {
+    if (typeof r !== 'string') return false;
+    const checked = sanitizeBrowsePath(r);
+    return checked.ok && Boolean(checked.path);
+  });
+
+  const entries: UpstreamBrowseEntry[] = [];
+  for (const item of rec.entries) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const e = item as Record<string, unknown>;
+    if (typeof e.name !== 'string' || typeof e.path !== 'string') continue;
+    const pathCheck = sanitizeBrowsePath(e.path);
+    if (!pathCheck.ok || !pathCheck.path) continue;
+    const safeSize =
+      typeof e.size_bytes === 'number' && Number.isFinite(e.size_bytes) && e.size_bytes >= 0
+        ? e.size_bytes
+        : null;
+    entries.push({
+      name: e.name.replace(/[\u0000-\u001f\u007f]/g, ''),
+      path: pathCheck.path,
+      is_dir: Boolean(e.is_dir),
+      is_yt_loadable: Boolean(e.is_yt_loadable),
+      kind: typeof e.kind === 'string' ? e.kind : '',
+      size_bytes: safeSize,
+    });
+  }
+
+  const totalRaw = Number(rec.total_entries);
+  const total_entries = Number.isFinite(totalRaw) && totalRaw >= 0 ? Math.trunc(totalRaw) : entries.length;
+
+  return {
+    dir: dirCheck.path,
+    parent,
+    allowed_roots,
+    entries,
+    truncated: Boolean(rec.truncated),
+    total_entries,
+  };
+}
+
 function lowerExtension(name: string): string {
+  if (typeof name !== 'string') return '';
   const idx = name.lastIndexOf('.');
   if (idx < 0 || idx === name.length - 1) return '';
   return name.slice(idx + 1).toLowerCase();
@@ -136,11 +222,13 @@ export function filterBrowseEntries(
   query: string,
   showSubdirectories = true,
 ): UpstreamBrowseEntry[] {
-  const q = query.trim().toLowerCase();
+  if (!Array.isArray(entries)) return [];
+  const q = typeof query === 'string' ? query.trim().toLowerCase() : '';
   return entries.filter((entry) => {
+    if (!entry) return false;
     if (q) {
-      const nameHit = entry.name.toLowerCase().includes(q);
-      const pathHit = entry.path.toLowerCase().includes(q);
+      const nameHit = typeof entry.name === 'string' && entry.name.toLowerCase().includes(q);
+      const pathHit = typeof entry.path === 'string' && entry.path.toLowerCase().includes(q);
       if (!nameHit && !pathHit) return false;
     }
 
@@ -218,14 +306,40 @@ export function formatByteSize(bytes: number | null): string {
 }
 
 function normalizePosixPath(p: string): string {
-  const cleaned = p.replace(/\\/g, '/').replace(/\/+$/, '');
-  return cleaned || '/';
+  if (typeof p !== 'string' || UNSAFE_PATH_CHARS_RE.test(p)) return '';
+  const replaced = p.replace(/\\/g, '/').trim();
+  if (!replaced) return '';
+  const isAbs = replaced.startsWith('/');
+  const stack: string[] = [];
+  for (const part of replaced.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') {
+      if (stack.length > 0 && stack[stack.length - 1] !== '..') {
+        stack.pop();
+      } else if (!isAbs) {
+        stack.push('..');
+      }
+      continue;
+    }
+    stack.push(part);
+  }
+  if (isAbs) {
+    return stack.length === 0 ? '/' : `/${stack.join('/')}`;
+  }
+  return stack.join('/');
 }
 
 export function isWithinAllowedRoots(path: string, allowedRoots: readonly string[]): boolean {
+  if (typeof path !== 'string' || !Array.isArray(allowedRoots) || allowedRoots.length === 0) {
+    return false;
+  }
+  if (UNSAFE_PATH_CHARS_RE.test(path)) return false;
   const normPath = normalizePosixPath(path);
+  if (!normPath || !normPath.startsWith('/')) return false;
   return allowedRoots.some((rawRoot) => {
+    if (typeof rawRoot !== 'string' || UNSAFE_PATH_CHARS_RE.test(rawRoot)) return false;
     const root = normalizePosixPath(rawRoot);
+    if (!root || !root.startsWith('/')) return false;
     if (root === '/') return true;
     return normPath === root || normPath.startsWith(`${root}/`);
   });
@@ -233,6 +347,7 @@ export function isWithinAllowedRoots(path: string, allowedRoots: readonly string
 
 export function buildBreadcrumbs(dir: string, allowedRoots: readonly string[]): BreadcrumbSegment[] {
   const norm = normalizePosixPath(dir);
+  if (!norm || !norm.startsWith('/')) return [];
   if (norm === '/') {
     return [{ label: '/', path: '/', navigable: isWithinAllowedRoots('/', allowedRoots) }];
   }
@@ -252,6 +367,7 @@ export function buildBreadcrumbs(dir: string, allowedRoots: readonly string[]): 
 
 export function labelForAllowedRoot(rootPath: string): string {
   const norm = normalizePosixPath(rootPath);
+  if (!norm) return 'Root';
   const lower = norm.toLowerCase();
   if (lower === '/tmp' || lower.startsWith('/private/tmp')) return 'Temp (/tmp)';
   if (lower.includes('/scratch')) {
@@ -710,6 +826,7 @@ export class LocalDataBrowserModal {
 
   private readonly opts: LocalDataBrowserModalOptions;
   private isOpenFlag = false;
+  private destroyed = false;
   private domBuilt = false;
 
   private browseData: UpstreamBrowseResponse | null = null;
@@ -722,6 +839,7 @@ export class LocalDataBrowserModal {
   private activePickerCallback: ((entry: UpstreamBrowseEntry) => void) | null = null;
   private activePickerLabel = 'Select Path';
   private fetchAbort: AbortController | null = null;
+  private unbindBackdropGuard: (() => void) | null = null;
   private readonly focusTrap: ModalFocusTrap;
 
   constructor(opts: LocalDataBrowserModalOptions = {}) {
@@ -737,6 +855,7 @@ export class LocalDataBrowserModal {
   }
 
   public open(openOpts?: LocalDataOpenOptions): void {
+    if (this.destroyed) return;
     ensureLocalDataBrowserStyles();
     if (!this.domBuilt) {
       this.buildDom();
@@ -750,14 +869,16 @@ export class LocalDataBrowserModal {
     this.selectedPath = null;
     this.errorMessage = null;
 
-    if (!this.el.isConnected && typeof document !== 'undefined') {
+    if (!this.el.isConnected && typeof document !== 'undefined' && document.body) {
       document.body.appendChild(this.el);
     }
     this.isOpenFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     this.focusTrap.activate();
-    document.addEventListener('keydown', this.onKeyDown, true);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('keydown', this.onKeyDown, true);
+    }
     uisfx.play('popover-open');
 
     this.render();
@@ -765,18 +886,28 @@ export class LocalDataBrowserModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
-    if (!this.isOpenFlag) return;
-    this.isOpenFlag = false;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
+    this.isLoading = false;
+    this.activePickerCallback = null;
+    if (!this.isOpenFlag) return;
+    this.isOpenFlag = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
-    document.removeEventListener('keydown', this.onKeyDown, true);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.onKeyDown, true);
+    }
   }
 
   public destroy(): void {
-    this.close();
+    this.destroyed = true;
+    this.close({ silent: true });
+    this.unbindBackdropGuard?.();
+    this.unbindBackdropGuard = null;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.onKeyDown, true);
+    }
     this.focusTrap.destroy();
     this.el.remove();
     this.domBuilt = false;
@@ -788,7 +919,18 @@ export class LocalDataBrowserModal {
   }
 
   public async browseDirectory(dir?: string): Promise<void> {
+    if (this.destroyed) return;
     this.fetchAbort?.abort();
+    this.fetchAbort = null;
+
+    const checked = sanitizeBrowsePath(dir);
+    if (!checked.ok) {
+      this.isLoading = false;
+      this.errorMessage = checked.error;
+      this.render();
+      return;
+    }
+
     const controller = new AbortController();
     this.fetchAbort = controller;
 
@@ -796,27 +938,58 @@ export class LocalDataBrowserModal {
     this.errorMessage = null;
     this.render();
 
-    const fetcher = this.opts.fetcher ?? fetch;
-    const trimmed = dir?.trim();
-    const qs = trimmed ? `?dir=${encodeURIComponent(trimmed)}` : '';
+    const fetcher = this.opts.fetcher ?? globalThis.fetch;
+    if (typeof fetcher !== 'function') {
+      if (this.fetchAbort === controller && !this.destroyed) {
+        this.isLoading = false;
+        this.errorMessage = 'Fetch API is unavailable in this environment.';
+        this.render();
+      }
+      return;
+    }
+    const qs = checked.path ? `?dir=${encodeURIComponent(checked.path)}` : '';
 
     try {
       const resp = await fetcher(`${API_BASE}/api/upstream/browse${qs}`, {
         signal: controller.signal,
       });
-      const payload = (await resp.json()) as UpstreamBrowseResponse & { error?: string };
-      if (!resp.ok) {
-        throw new Error(payload.error || `Directory browse failed (HTTP ${resp.status})`);
+      if (this.destroyed || controller.signal.aborted || this.fetchAbort !== controller) return;
+
+      let rawPayload: unknown = null;
+      try {
+        rawPayload = await resp.json();
+      } catch {
+        rawPayload = null;
       }
-      if (this.fetchAbort !== controller) return;
-      this.browseData = payload;
+      if (this.destroyed || controller.signal.aborted || this.fetchAbort !== controller) return;
+
+      if (!resp.ok) {
+        const errField =
+          rawPayload && typeof rawPayload === 'object' && !Array.isArray(rawPayload)
+            ? (rawPayload as { error?: unknown }).error
+            : undefined;
+        throw new Error(
+          sanitizeErrorText(errField, `Directory browse failed (HTTP ${resp.status})`),
+        );
+      }
+
+      const sanitized = sanitizeBrowseResponse(rawPayload);
+      if (!sanitized) {
+        throw new Error('Invalid directory listing response from server.');
+      }
+
+      this.browseData = sanitized;
       this.selectedPath = null;
       this.errorMessage = null;
     } catch (err) {
+      if (this.destroyed || controller.signal.aborted || this.fetchAbort !== controller) return;
       if (err instanceof Error && err.name === 'AbortError') return;
-      this.errorMessage = err instanceof Error ? err.message : String(err);
+      this.errorMessage = sanitizeErrorText(
+        err instanceof Error ? err.message : String(err),
+        'Directory browse failed.',
+      );
     } finally {
-      if (this.fetchAbort === controller) {
+      if (!this.destroyed && !controller.signal.aborted && this.fetchAbort === controller) {
         this.isLoading = false;
         this.render();
       }
@@ -825,7 +998,7 @@ export class LocalDataBrowserModal {
 
   private buildDom(): void {
     this.el.innerHTML = `
-      <div class="ldb-dialog" role="dialog" aria-modal="true" aria-labelledby="ldb-title">
+      <div class="ldb-dialog" role="dialog" aria-modal="true" aria-labelledby="ldb-title" tabindex="-1">
         <div class="ldb-header">
           <div class="ldb-title-wrap">
             <h2 class="ldb-title" id="ldb-title">Universal Local Data Browser</h2>
@@ -841,7 +1014,7 @@ export class LocalDataBrowserModal {
             <button type="button" class="ldb-btn" data-action="parent" data-tooltip="Navigate to parent directory">Up</button>
             <button type="button" class="ldb-btn" data-action="refresh" data-tooltip="Reload current directory listing">Refresh</button>
             <form class="ldb-path-form" data-form="path">
-              <input type="text" class="ldb-input ldb-mono" data-input="dir-path" aria-label="Confined directory path" placeholder="/scratch/user or /home/user" />
+              <input type="text" class="ldb-input ldb-mono" data-input="dir-path" aria-label="Confined directory path" placeholder="/scratch/user or /home/user" maxlength="4096" autocomplete="off" spellcheck="false" />
               <button type="submit" class="ldb-btn" data-tooltip="Navigate to entered directory path">Go</button>
             </form>
           </div>
@@ -851,7 +1024,7 @@ export class LocalDataBrowserModal {
           <div class="ldb-filters-row">
             <div class="ldb-filter-pills" role="group" aria-label="File type filters" data-slot="filters"></div>
             <div class="ldb-search-wrap">
-              <input type="search" class="ldb-input" data-input="search" aria-label="Filter files by name" placeholder="Filter by filename..." />
+              <input type="search" class="ldb-input" data-input="search" aria-label="Filter files by name" placeholder="Filter by filename..." maxlength="256" autocomplete="off" />
               <label class="ldb-toggle-label" data-tooltip="Keep subdirectories visible while filtering by file format">
                 <input type="checkbox" data-input="show-dirs" checked />
                 <span>Folders</span>
@@ -866,11 +1039,8 @@ export class LocalDataBrowserModal {
       </div>
     `;
 
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
+    this.unbindBackdropGuard?.();
+    this.unbindBackdropGuard = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
     this.el.querySelector('[data-action="parent"]')?.addEventListener('click', () => {
@@ -915,7 +1085,8 @@ export class LocalDataBrowserModal {
     if (!this.domBuilt) return;
 
     const dirInput = this.el.querySelector<HTMLInputElement>('[data-input="dir-path"]');
-    if (dirInput && this.browseData && document.activeElement !== dirInput) {
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+    if (dirInput && this.browseData && activeEl !== dirInput) {
       dirInput.value = this.browseData.dir;
     }
 
@@ -936,8 +1107,11 @@ export class LocalDataBrowserModal {
           roots
             .map((root) => {
               const norm = normalizePosixPath(root);
-              const isActive = currentNorm === norm || currentNorm.startsWith(`${norm}/`);
-              return `<button type="button" class="ldb-root-pill${isActive ? ' active' : ''}" data-root="${escapeHtml(root)}" data-tooltip="${escapeHtml(root)}">${escapeHtml(labelForAllowedRoot(root))}</button>`;
+              const isActive =
+                Boolean(norm) &&
+                Boolean(currentNorm) &&
+                (norm === '/' || currentNorm === norm || currentNorm.startsWith(`${norm}/`));
+              return `<button type="button" class="ldb-root-pill${isActive ? ' active' : ''}" aria-pressed="${isActive}" data-root="${escapeHtml(root)}" data-tooltip="${escapeHtml(root)}">${escapeHtml(labelForAllowedRoot(root))}</button>`;
             })
             .join('');
         rootsSlot.querySelectorAll<HTMLButtonElement>('[data-root]').forEach((btn) => {
@@ -981,9 +1155,10 @@ export class LocalDataBrowserModal {
       ).join('');
       filtersSlot.querySelectorAll<HTMLButtonElement>('[data-filter]').forEach((btn) => {
         btn.addEventListener('click', () => {
-          const next = btn.dataset.filter as LocalDataFilterKind | undefined;
-          if (!next) return;
-          this.activeFilter = next;
+          const next = btn.dataset.filter;
+          const valid = LOCAL_DATA_FILTERS.find((f) => f.id === next);
+          if (!valid) return;
+          this.activeFilter = valid.id;
           this.render();
         });
       });
@@ -1007,16 +1182,17 @@ export class LocalDataBrowserModal {
       `);
     }
     if (this.browseData?.truncated) {
+      const safeTotal = Math.max(0, Math.trunc(Number(this.browseData.total_entries) || 0));
       banners.push(`
-        <div class="ldb-banner ldb-banner-warn" role="status">
-          <span>Directory listing capped at the first ${this.browseData.total_entries} entries; additional entries are omitted. Open a subdirectory or enter a direct path above to access omitted files.</span>
+        <div class="ldb-banner ldb-banner-warn" role="status" aria-live="polite">
+          <span>Directory listing capped at the first ${safeTotal} entries; additional entries are omitted. Open a subdirectory or enter a direct path above to access omitted files.</span>
         </div>
       `);
     }
 
     const visible = this.getVisibleEntries();
     if (this.isLoading) {
-      bodySlot.innerHTML = `${banners.join('')}<div class="ldb-empty" role="status">Scanning directory...</div>`;
+      bodySlot.innerHTML = `${banners.join('')}<div class="ldb-empty" role="status" aria-live="polite">Scanning directory...</div>`;
     } else if (!this.browseData) {
       bodySlot.innerHTML = `${banners.join('')}<div class="ldb-empty">No directory loaded.</div>`;
     } else if (visible.length === 0) {
@@ -1029,6 +1205,7 @@ export class LocalDataBrowserModal {
           const sizeText = entry.is_dir ? '' : formatByteSize(entry.size_bytes);
           return `
             <button type="button"
+              role="option"
               class="ldb-entry-row${isSelected ? ' selected' : ''}"
               data-entry-path="${escapeHtml(entry.path)}"
               aria-selected="${isSelected}"
@@ -1143,47 +1320,61 @@ export class LocalDataBrowserModal {
 
     footerSlot.querySelectorAll<HTMLButtonElement>('[data-launch]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const target = btn.dataset.launch as WorkbenchTargetId | undefined;
-        if (!target || !selected) return;
-        this.launchInWorkbench(target, selected);
+        const rawTarget = btn.dataset.launch;
+        const validTarget = WORKBENCH_LAUNCH_TARGETS.find((t) => t.id === rawTarget);
+        if (!validTarget || !selected) return;
+        this.launchInWorkbench(validTarget.id, selected);
       });
     });
   }
 
   private confirmPickerSelection(entry: UpstreamBrowseEntry): void {
+    const pathCheck = sanitizeBrowsePath(entry.path);
+    if (!pathCheck.ok || !pathCheck.path) {
+      this.errorMessage = pathCheck.ok ? 'Invalid dataset path.' : pathCheck.error;
+      this.renderBodyAndFooter();
+      return;
+    }
     const cb = this.activePickerCallback;
     this.close();
-    cb?.(entry);
+    cb?.({ ...entry, path: pathCheck.path });
   }
 
   private launchInWorkbench(target: WorkbenchTargetId, entry: UpstreamBrowseEntry): void {
+    const pathCheck = sanitizeBrowsePath(entry.path);
+    if (!pathCheck.ok || !pathCheck.path) {
+      this.errorMessage = pathCheck.ok ? 'Invalid dataset path.' : pathCheck.error;
+      this.renderBodyAndFooter();
+      return;
+    }
+    const safePath = pathCheck.path;
     this.close();
     switch (target) {
       case 'yt':
-        this.opts.onOpenYtWorkbench?.(entry.path);
+        this.opts.onOpenYtWorkbench?.(safePath);
         this.opts.onNotify?.('Opening in yt Workbench', entry.name);
         break;
       case 'spectroscopy':
-        this.opts.onOpenSpectroscopy?.(entry.path);
+        this.opts.onOpenSpectroscopy?.(safePath);
         this.opts.onNotify?.('Opening in Spectroscopy Pipeline', entry.name);
         break;
       case 'dynamics':
-        this.opts.onOpenDynamics?.(entry.path);
+        this.opts.onOpenDynamics?.(safePath);
         this.opts.onNotify?.('Opening in Dynamics Workbench', entry.name);
         break;
       case 'sed':
-        this.opts.onOpenSed?.(entry.path);
+        this.opts.onOpenSed?.(safePath);
         this.opts.onNotify?.('Opening in JWST / SED Workbench', entry.name);
         break;
     }
   }
 
   private readonly onKeyDown = (e: KeyboardEvent): void => {
-    if (!this.isOpenFlag) return;
-
-    const activeTag = (document.activeElement?.tagName ?? '').toUpperCase();
-    const inTextInput = activeTag === 'INPUT' || activeTag === 'TEXTAREA';
-    if (inTextInput) return;
+    if (!this.isOpenFlag || this.destroyed) return;
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (isEditableKeyTarget(e.target)) return;
+    if (typeof document !== 'undefined' && isEditableKeyTarget(document.activeElement)) return;
+    if (this.isLoading) return;
 
     if (e.key === 'Backspace' && this.browseData?.parent) {
       e.preventDefault();
@@ -1205,8 +1396,21 @@ export class LocalDataBrowserModal {
           : idx <= 0
             ? visible.length - 1
             : idx - 1;
-      this.selectedPath = visible[nextIdx].path;
+      const nextPath = visible[nextIdx].path;
+      this.selectedPath = nextPath;
       this.renderBodyAndFooter();
+      const rows = this.el.querySelectorAll<HTMLButtonElement>('[data-entry-path]');
+      for (const row of rows) {
+        if (row.dataset.entryPath === nextPath) {
+          try {
+            row.focus({ preventScroll: true });
+          } catch {
+            // Ignore in mock DOM
+          }
+          row.scrollIntoView?.({ block: 'nearest' });
+          break;
+        }
+      }
       return;
     }
 
