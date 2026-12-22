@@ -731,7 +731,8 @@ describe('Phase B6: LabsHubModal, main.ts, and UI Invariant Wiring', () => {
       'main.ts must wire onOpenBackendSettings into LabsHubModal',
     );
     assert.ok(
-      settingsSrc.includes('setCachedBackendsStatus(data)'),
+      settingsSrc.includes('setCachedBackendsStatus(sanitizedPayload)') ||
+        settingsSrc.includes('setCachedBackendsStatus(data)'),
       'SettingsModal must keep shared backend status cache synchronized',
     );
 

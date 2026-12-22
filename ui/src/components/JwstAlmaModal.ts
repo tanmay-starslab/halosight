@@ -7,6 +7,7 @@ import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { UI_SANS } from '../utils/typography';
@@ -281,6 +282,71 @@ function bptClassName(cls: number): string {
   }
 }
 
+const VALID_SOURCES = new Set<NebularSourceId>(['demo_nebular_disk', 'demo_starburst', 'active']);
+const VALID_DUST_LAWS = new Set<DustLawId>(['calzetti2000', 'cardelli1989']);
+const VALID_TABS = new Set<StudioTabMode>(['overview', 'bpt_map', 'metallicity', 'sed']);
+const VALID_BPT_MODES = new Set<BptDiagramMode>(['nii', 'sii', 'oi', 'whan']);
+const VALID_MAP_LAYERS = new Set<NebularMapLayer>(['ha', 'ebv', 'oiii_hb', 'bpt_class', 'oh_true']);
+const VALID_SED_Y_AXES = new Set<SedYAxisMode>(['nu_fnu', 'fnu_mjy']);
+const REDSHIFT_MIN = 0;
+const REDSHIFT_MAX = 10;
+
+function clampRedshift(raw: string | number, fallback: number): number {
+  const n = typeof raw === 'number' ? raw : Number(raw.trim());
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(REDSHIFT_MIN, Math.min(REDSHIFT_MAX, n));
+}
+
+function fmtFixed(val: number | null | undefined, digits: number, fallback = '--'): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return fallback;
+  return val.toFixed(digits);
+}
+
+function fmtSignedFixed(val: number | null | undefined, digits: number, fallback = '--'): string {
+  if (val === null || val === undefined || !Number.isFinite(val)) return fallback;
+  return `${val >= 0 ? '+' : ''}${val.toFixed(digits)}`;
+}
+
+function isValidFullResponse(raw: unknown): raw is NebularSedApiResponse {
+  if (!raw || typeof raw !== 'object') return false;
+  const r = raw as Partial<NebularSedApiResponse>;
+  return Boolean(
+    r.bpt &&
+      typeof r.bpt === 'object' &&
+      Array.isArray(r.bpt.spaxels) &&
+      Array.isArray(r.bpt.map_bpt_class) &&
+      r.bpt.fractions &&
+      typeof r.bpt.fractions === 'object' &&
+      r.bpt.whan_fractions &&
+      typeof r.bpt.whan_fractions === 'object' &&
+      r.bpt.metallicity &&
+      typeof r.bpt.metallicity === 'object' &&
+      Array.isArray(r.bpt.metallicity.bins) &&
+      r.bpt.curves &&
+      typeof r.bpt.curves === 'object' &&
+      isValidSedResult(r.sed),
+  );
+}
+
+function isValidSedResult(raw: unknown): raw is SedResult {
+  if (!raw || typeof raw !== 'object') return false;
+  const s = raw as Partial<SedResult>;
+  return Boolean(
+    Array.isArray(s.lambda_obs_um) &&
+      Array.isArray(s.fnu_total_mjy) &&
+      Array.isArray(s.nu_fnu_total_cgs) &&
+      Array.isArray(s.filters),
+  );
+}
+
+function extractHttpError(body: unknown, status: number, statusText: string): string {
+  if (body && typeof body === 'object' && 'error' in body) {
+    const msg = (body as { error?: unknown }).error;
+    if (typeof msg === 'string' && msg.trim()) return msg.trim();
+  }
+  return statusText || `HTTP ${status}`;
+}
+
 function formatFluxMjy(val: number): string {
   if (!Number.isFinite(val) || val <= 0) return '< 1e-6 mJy';
   if (val >= 1000) return `${(val / 1000).toFixed(2)} Jy`;
@@ -296,6 +362,7 @@ export class JwstAlmaModal {
   private readonly opts: JwstAlmaModalOptions;
 
   private openState = false;
+  private destroyed = false;
   private source: NebularSourceId = 'demo_nebular_disk';
   private dustLaw: DustLawId = 'calzetti2000';
   private bptMode: BptDiagramMode = 'nii';
@@ -319,11 +386,15 @@ export class JwstAlmaModal {
 
   private reqSeq = 0;
   private sedReqSeq = 0;
+  private fitsReqSeq = 0;
   private abortCtrl: AbortController | null = null;
   private sedAbortCtrl: AbortController | null = null;
+  private fitsAbortCtrl: AbortController | null = null;
   private zDebounceTimer: number | null = null;
+  private redrawRafId: number | null = null;
   private pendingSedRefresh = false;
   private downloadingFits = false;
+  private unbindBackdropClick: (() => void) | null = null;
 
   private statusEl!: HTMLElement;
   private bodyGridEl!: HTMLElement;
@@ -364,7 +435,7 @@ export class JwstAlmaModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState) return;
       if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.cachedMapKey = '';
         this.updateBptLegend();
@@ -516,6 +587,9 @@ export class JwstAlmaModal {
                     max="10"
                     step="0.1"
                     value="0.0"
+                    aria-valuemin="0"
+                    aria-valuemax="10"
+                    aria-valuenow="0.0"
                     aria-label="Observed redshift z from 0 to 10"
                   />
                   <span class="ja-z-val mono" data-slot="ja-z-val">0.0</span>
@@ -583,23 +657,23 @@ export class JwstAlmaModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-ja-close]')?.addEventListener('click', () => this.close());
 
     const srcSel = this.el.querySelector<HTMLSelectElement>('[data-slot="ja-source"]');
     srcSel?.addEventListener('change', () => {
+      const next = srcSel.value as NebularSourceId;
+      if (!VALID_SOURCES.has(next)) return;
       uisfx.play('select');
-      this.source = srcSel.value as NebularSourceId;
+      this.source = next;
       void this.fetchFullAnalysis();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ja-dust]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.jaDust as DustLawId;
-        if (next === this.dustLaw) return;
+        const next = btn.dataset.jaDust as DustLawId | undefined;
+        if (!next || !VALID_DUST_LAWS.has(next) || next === this.dustLaw) return;
         uisfx.play('select');
         this.dustLaw = next;
         this.syncControls();
@@ -609,19 +683,19 @@ export class JwstAlmaModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ja-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.jaTab as StudioTabMode;
-        if (next === this.tabMode) return;
+        const next = btn.dataset.jaTab as StudioTabMode | undefined;
+        if (!next || !VALID_TABS.has(next) || next === this.tabMode) return;
         uisfx.play('click');
         this.tabMode = next;
         this.applyTabLayout();
-        requestAnimationFrame(() => this.redrawAll());
+        this.scheduleRedraw();
       });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ja-bpt]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.jaBpt as BptDiagramMode;
-        if (next === this.bptMode) return;
+        const next = btn.dataset.jaBpt as BptDiagramMode | undefined;
+        if (!next || !VALID_BPT_MODES.has(next) || next === this.bptMode) return;
         uisfx.play('click');
         this.bptMode = next;
         this.syncControls();
@@ -632,8 +706,8 @@ export class JwstAlmaModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ja-layer]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.jaLayer as NebularMapLayer;
-        if (next === this.mapLayer) return;
+        const next = btn.dataset.jaLayer as NebularMapLayer | undefined;
+        if (!next || !VALID_MAP_LAYERS.has(next) || next === this.mapLayer) return;
         uisfx.play('click');
         this.mapLayer = next;
         this.cachedMapKey = '';
@@ -644,8 +718,8 @@ export class JwstAlmaModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ja-sedy]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.jaSedy as SedYAxisMode;
-        if (next === this.sedYAxis) return;
+        const next = btn.dataset.jaSedy as SedYAxisMode | undefined;
+        if (!next || !VALID_SED_Y_AXES.has(next) || next === this.sedYAxis) return;
         uisfx.play('click');
         this.sedYAxis = next;
         this.syncControls();
@@ -654,11 +728,18 @@ export class JwstAlmaModal {
     });
 
     this.zSliderEl.addEventListener('input', () => {
-      this.redshift = Number(this.zSliderEl.value);
-      this.zValEl.textContent = this.redshift.toFixed(1);
+      const clamped = clampRedshift(this.zSliderEl.value, this.redshift);
+      this.redshift = clamped;
+      const formatted = clamped.toFixed(1);
+      if (!this.zSliderEl.value.trim() || Number(this.zSliderEl.value) !== clamped) {
+        this.zSliderEl.value = formatted;
+      }
+      this.zSliderEl.setAttribute('aria-valuenow', formatted);
+      this.zValEl.textContent = formatted;
       if (this.zDebounceTimer !== null) window.clearTimeout(this.zDebounceTimer);
       this.zDebounceTimer = window.setTimeout(() => {
         this.zDebounceTimer = null;
+        if (this.destroyed || !this.openState) return;
         void this.fetchSedOnly();
       }, 90);
     });
@@ -716,9 +797,32 @@ export class JwstAlmaModal {
 
     if (typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
-        if (this.openState) this.redrawAll();
+        if (!this.destroyed && this.openState) this.redrawAll();
       });
       this.ro.observe(this.bodyGridEl);
+    }
+  }
+
+  private scheduleRedraw(): void {
+    if (this.destroyed || !this.openState) return;
+    if (this.redrawRafId !== null) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.redrawAll();
+      return;
+    }
+    this.redrawRafId = requestAnimationFrame(() => {
+      this.redrawRafId = null;
+      if (this.destroyed || !this.openState) return;
+      this.redrawAll();
+    });
+  }
+
+  private cancelScheduledRedraw(): void {
+    if (this.redrawRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.redrawRafId);
+      }
+      this.redrawRafId = null;
     }
   }
 
@@ -727,7 +831,8 @@ export class JwstAlmaModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    if (this.destroyed) return;
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     if (this.openState) return;
     this.openState = true;
     this.el.classList.add('open');
@@ -736,7 +841,7 @@ export class JwstAlmaModal {
     this.syncControls();
     this.applyTabLayout();
     const dialog = this.el.querySelector<HTMLElement>('[data-jwst-alma-dialog]');
-    dialog?.focus();
+    dialog?.focus({ preventScroll: true });
 
     if (!this.data) {
       this.pendingSedRefresh = false;
@@ -745,22 +850,30 @@ export class JwstAlmaModal {
       this.pendingSedRefresh = false;
       void this.fetchSedOnly();
     } else {
-      requestAnimationFrame(() => this.redrawAll());
+      this.scheduleRedraw();
     }
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.cancelScheduledRedraw();
     if (this.zDebounceTimer !== null) {
       window.clearTimeout(this.zDebounceTimer);
       this.zDebounceTimer = null;
       this.pendingSedRefresh = true;
     }
+    if (this.sedAbortCtrl) {
+      this.pendingSedRefresh = true;
+    }
     this.reqSeq += 1;
     this.sedReqSeq += 1;
+    this.fitsReqSeq += 1;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.sedAbortCtrl?.abort();
     this.sedAbortCtrl = null;
+    this.fitsAbortCtrl?.abort();
+    this.fitsAbortCtrl = null;
+    this.downloadingFits = false;
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -773,16 +886,25 @@ export class JwstAlmaModal {
   }
 
   destroy(): void {
-    if (this.zDebounceTimer !== null) {
-      window.clearTimeout(this.zDebounceTimer);
-      this.zDebounceTimer = null;
-    }
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.close({ silent: true });
+    this.pendingSedRefresh = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.abortCtrl?.abort();
-    this.sedAbortCtrl?.abort();
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
     this.ro?.disconnect();
+    this.ro = null;
     this.unsubStore?.();
+    this.unsubStore = null;
+    this.data = null;
+    this.linkedSpaxel = null;
+    this.hoverFilter = null;
+    this.hoverRadBin = null;
+    this.cachedMapCanvas = null;
+    this.cachedMapKey = '';
+    this.el.remove();
   }
 
   private syncControls(): void {
@@ -815,40 +937,41 @@ export class JwstAlmaModal {
 
   private applyTabLayout(): void {
     this.syncControls();
+    if (!this.bodyGridEl) return;
     this.bodyGridEl.classList.remove('mode-overview', 'mode-bpt-map', 'mode-metallicity', 'mode-sed');
-    const bptP = this.el.querySelector<HTMLElement>('[data-ja-panel="bpt"]')!;
-    const mapP = this.el.querySelector<HTMLElement>('[data-ja-panel="map"]')!;
-    const metP = this.el.querySelector<HTMLElement>('[data-ja-panel="metallicity"]')!;
-    const sedP = this.el.querySelector<HTMLElement>('[data-ja-panel="sed"]')!;
+    const bptP = this.el.querySelector<HTMLElement>('[data-ja-panel="bpt"]');
+    const mapP = this.el.querySelector<HTMLElement>('[data-ja-panel="map"]');
+    const metP = this.el.querySelector<HTMLElement>('[data-ja-panel="metallicity"]');
+    const sedP = this.el.querySelector<HTMLElement>('[data-ja-panel="sed"]');
 
     if (this.tabMode === 'overview') {
       this.bodyGridEl.classList.add('mode-overview');
-      bptP.hidden = false;
-      mapP.hidden = false;
-      metP.hidden = false;
-      sedP.hidden = false;
-      this.photTableWrapEl.hidden = true;
+      if (bptP) bptP.hidden = false;
+      if (mapP) mapP.hidden = false;
+      if (metP) metP.hidden = false;
+      if (sedP) sedP.hidden = false;
+      if (this.photTableWrapEl) this.photTableWrapEl.hidden = true;
     } else if (this.tabMode === 'bpt_map') {
       this.bodyGridEl.classList.add('mode-bpt-map');
-      bptP.hidden = false;
-      mapP.hidden = false;
-      metP.hidden = true;
-      sedP.hidden = true;
-      this.photTableWrapEl.hidden = true;
+      if (bptP) bptP.hidden = false;
+      if (mapP) mapP.hidden = false;
+      if (metP) metP.hidden = true;
+      if (sedP) sedP.hidden = true;
+      if (this.photTableWrapEl) this.photTableWrapEl.hidden = true;
     } else if (this.tabMode === 'metallicity') {
       this.bodyGridEl.classList.add('mode-metallicity');
-      bptP.hidden = true;
-      mapP.hidden = false;
-      metP.hidden = false;
-      sedP.hidden = true;
-      this.photTableWrapEl.hidden = true;
+      if (bptP) bptP.hidden = true;
+      if (mapP) mapP.hidden = false;
+      if (metP) metP.hidden = false;
+      if (sedP) sedP.hidden = true;
+      if (this.photTableWrapEl) this.photTableWrapEl.hidden = true;
     } else {
       this.bodyGridEl.classList.add('mode-sed');
-      bptP.hidden = true;
-      mapP.hidden = true;
-      metP.hidden = true;
-      sedP.hidden = false;
-      this.photTableWrapEl.hidden = false;
+      if (bptP) bptP.hidden = true;
+      if (mapP) mapP.hidden = true;
+      if (metP) metP.hidden = true;
+      if (sedP) sedP.hidden = false;
+      if (this.photTableWrapEl) this.photTableWrapEl.hidden = false;
     }
   }
 
@@ -880,6 +1003,7 @@ export class JwstAlmaModal {
   }
 
   private async fetchFullAnalysis(): Promise<void> {
+    if (this.destroyed || !this.openState) return;
     this.pendingSedRefresh = false;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
@@ -897,36 +1021,47 @@ export class JwstAlmaModal {
         body: JSON.stringify({
           source: this.source,
           dust_law: this.dustLaw,
-          redshift: this.redshift,
+          redshift: clampRedshift(this.redshift, 0),
           size: 96,
         }),
         signal: ctrl.signal,
       });
-      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
+      if (seq !== this.reqSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
-        const err = await resp.json().catch(() => ({ error: resp.statusText }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
+        const err = await resp.json().catch(() => null);
+        throw new Error(extractHttpError(err, resp.status, resp.statusText));
       }
-      const json = (await resp.json()) as NebularSedApiResponse;
-      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
+      const json: unknown = await resp.json();
+      if (seq !== this.reqSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
+      if (!isValidFullResponse(json)) {
+        throw new Error('Invalid nebular SED analysis payload');
+      }
       this.data = json;
       this.setColdLoadingSkeletons(false);
       this.cachedMapKey = '';
       this.linkedSpaxel = null;
-      this.statusEl.textContent = `${json.bpt.fractions.n_detected} spaxels, ${json.elapsed_ms.toFixed(0)} ms`;
+      const nDet = Number.isFinite(json.bpt.fractions.n_detected) ? json.bpt.fractions.n_detected : 0;
+      const elapsed = fmtFixed(json.elapsed_ms, 0, '?');
+      this.statusEl.textContent = `${nDet} spaxels, ${elapsed} ms`;
       this.renderKpis();
       this.updateBptLegend();
       this.renderPhotometryTable();
       this.redrawAll();
     } catch (e) {
-      if (ctrl.signal.aborted || (e as Error)?.name === 'AbortError') return;
-      if (seq !== this.reqSeq || !this.openState) return;
+      if (ctrl.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return;
+      if (seq !== this.reqSeq || this.destroyed || !this.openState) return;
       this.setColdLoadingSkeletons(false);
-      this.statusEl.textContent = `Error: ${(e as Error).message}`;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.statusEl.textContent = `Error: ${msg}`;
+    } finally {
+      if (this.abortCtrl === ctrl) {
+        this.abortCtrl = null;
+      }
     }
   }
 
   private async fetchSedOnly(): Promise<void> {
+    if (this.destroyed || !this.openState) return;
     this.pendingSedRefresh = false;
     if (!this.data) {
       await this.fetchFullAnalysis();
@@ -944,21 +1079,37 @@ export class JwstAlmaModal {
         body: JSON.stringify({
           source: this.source,
           dust_law: this.dustLaw,
-          redshift: this.redshift,
+          redshift: clampRedshift(this.redshift, 0),
         }),
         signal: ctrl.signal,
       });
-      if (seq !== this.sedReqSeq || !this.openState || ctrl.signal.aborted) return;
-      if (!resp.ok) return;
-      const sed = (await resp.json()) as SedResult & { source?: string };
-      if (seq !== this.sedReqSeq || !this.openState || ctrl.signal.aborted || !this.data) return;
+      if (seq !== this.sedReqSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
+      if (!resp.ok) {
+        const err = await resp.json().catch(() => null);
+        if (seq !== this.sedReqSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
+        this.statusEl.textContent = `Error: ${extractHttpError(err, resp.status, resp.statusText)}`;
+        return;
+      }
+      const sed: unknown = await resp.json();
+      if (seq !== this.sedReqSeq || this.destroyed || !this.openState || ctrl.signal.aborted || !this.data) return;
+      if (!isValidSedResult(sed)) {
+        this.statusEl.textContent = 'Error: Invalid SED payload';
+        return;
+      }
       this.data.sed = sed;
       this.renderKpis();
       this.renderPhotometryTable();
       this.drawSedPlot();
       this.updateSedReadout();
     } catch (e) {
-      if ((e as Error)?.name === 'AbortError') return;
+      if (ctrl.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return;
+      if (seq !== this.sedReqSeq || this.destroyed || !this.openState) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.statusEl.textContent = `Error: ${msg}`;
+    } finally {
+      if (this.sedAbortCtrl === ctrl) {
+        this.sedAbortCtrl = null;
+      }
     }
   }
 
@@ -967,33 +1118,41 @@ export class JwstAlmaModal {
     const { bpt, sed } = this.data;
     const frac = bpt.fractions;
     const met = bpt.metallicity;
-    const jwstF444 = sed.filters.find((f) => f.id === 'jwst_f444w');
-    const almaB6 = sed.filters.find((f) => f.id === 'alma_b6');
+    const filters = Array.isArray(sed.filters) ? sed.filters : [];
+    const jwstF444 = filters.find((f) => f?.id === 'jwst_f444w');
+    const almaB6 = filters.find((f) => f?.id === 'alma_b6');
+
+    const pct = (v: number | null | undefined) =>
+      v !== null && v !== undefined && Number.isFinite(v) ? `${(v * 100).toFixed(0)}%` : '--';
+    const lIrLog =
+      Number.isFinite(sed.l_ir_lsun) && sed.l_ir_lsun > 0
+        ? Math.log10(Math.max(1, sed.l_ir_lsun)).toFixed(2)
+        : null;
 
     const cards = [
       {
         label: formatMathHtml('$\\mathrm{SFR}_{\\mathrm{H}\\alpha}$ / $\\mathrm{SFR}_{\\mathrm{IR}}$'),
-        val: `${bpt.sfr_ha_msun_yr.toFixed(1)} / ${sed.sfr_ir_msun_yr.toFixed(1)} M☉/yr`,
+        val: `${fmtFixed(bpt.sfr_ha_msun_yr, 1)} / ${fmtFixed(sed.sfr_ir_msun_yr, 1)} M☉/yr`,
       },
       {
         label: formatMathHtml('Balmer $E(B-V)$ / $A_V$'),
-        val: `${bpt.median_ebv_mag.toFixed(2)} / ${bpt.median_av_mag.toFixed(2)} mag`,
+        val: `${fmtFixed(bpt.median_ebv_mag, 2)} / ${fmtFixed(bpt.median_av_mag, 2)} mag`,
       },
       {
         label: 'BPT SF / Comp / AGN',
-        val: `${(frac.f_sf * 100).toFixed(0)}% / ${(frac.f_composite * 100).toFixed(0)}% / ${(frac.f_agn_total * 100).toFixed(0)}%`,
+        val: `${pct(frac.f_sf)} / ${pct(frac.f_composite)} / ${pct(frac.f_agn_total)}`,
       },
       {
         label: formatMathHtml('$\\nabla_R Z$ (True / O3N2)'),
-        val: `${met.slope_true_dex_kpc >= 0 ? '+' : ''}${met.slope_true_dex_kpc.toFixed(3)} / ${met.slope_o3n2_dex_kpc >= 0 ? '+' : ''}${met.slope_o3n2_dex_kpc.toFixed(3)} dex/kpc`,
+        val: `${fmtSignedFixed(met.slope_true_dex_kpc, 3)} / ${fmtSignedFixed(met.slope_o3n2_dex_kpc, 3)} dex/kpc`,
       },
       {
         label: formatMathHtml('$L_{\\mathrm{IR}}$ & IRX / $\\beta_{\\mathrm{UV}}$'),
-        val: `${formatMathHtml(`$10^{${Math.log10(Math.max(1, sed.l_ir_lsun)).toFixed(2)}}\\,L_\\odot$`)}, ${sed.irx_log10 >= 0 ? '+' : ''}${sed.irx_log10.toFixed(2)} / ${sed.uv_beta_slope.toFixed(2)}`,
+        val: `${lIrLog ? formatMathHtml(`$10^{${lIrLog}}\\,L_\\odot$`) : '--'}, ${fmtSignedFixed(sed.irx_log10, 2)} / ${fmtFixed(sed.uv_beta_slope, 2)}`,
       },
       {
         label: 'JWST F444W / ALMA B6',
-        val: `${jwstF444 ? `${jwstF444.ab_mag.toFixed(1)} AB` : '--'}, ${almaB6 ? formatFluxMjy(almaB6.flux_mjy) : '--'}`,
+        val: `${jwstF444 && Number.isFinite(jwstF444.ab_mag) ? `${jwstF444.ab_mag.toFixed(1)} AB` : '--'}, ${almaB6 ? escapeHtml(formatFluxMjy(almaB6.flux_mjy)) : '--'}`,
       },
     ];
 
@@ -1021,13 +1180,13 @@ export class JwstAlmaModal {
       [5, 'Retired', f.f_retired],
     ];
     this.bptLegendEl.innerHTML = items
-      .filter(([, , val], idx) => idx < 4 || val > 0.005)
+      .filter(([, , val], idx) => idx < 4 || (Number.isFinite(val) && val > 0.005))
       .map(
         ([cls, label, val]) => `
           <span class="ja-legend-pill">
             <span class="ja-swatch" style="background:${bptClassColor(cls, isLight)}"></span>
             <span>${label}</span>
-            <strong class="mono">${(val * 100).toFixed(0)}%</strong>
+            <strong class="mono">${Number.isFinite(val) ? `${(val * 100).toFixed(0)}%` : '--'}</strong>
           </span>
         `,
       )
@@ -1036,24 +1195,35 @@ export class JwstAlmaModal {
 
   private renderPhotometryTable(): void {
     if (!this.data) return;
-    const rows = this.data.sed.filters;
+    const rows = Array.isArray(this.data.sed.filters) ? this.data.sed.filters : [];
     this.photTableBodyEl.innerHTML = rows
+      .filter((f): f is SedFilterPhotometry => Boolean(f && typeof f === 'object'))
       .map((f) => {
-        const snrStr =
-          f.snr_5sigma >= 1000
-            ? `${(f.snr_5sigma / 1000).toFixed(1)}k`
-            : f.snr_5sigma >= 1
-              ? f.snr_5sigma.toFixed(1)
+        const inst = typeof f.instrument === 'string' ? f.instrument : '';
+        const band = typeof f.band_name === 'string' ? f.band_name : '';
+        const snr = Number.isFinite(f.snr_5sigma) ? f.snr_5sigma : NaN;
+        const snrStr = !Number.isFinite(snr)
+          ? '--'
+          : snr >= 1000
+            ? `${(snr / 1000).toFixed(1)}k`
+            : snr >= 1
+              ? snr.toFixed(1)
               : '< 1';
-        const snrCls = f.snr_5sigma >= 5 ? 'ja-snr-hi' : f.snr_5sigma >= 1 ? 'ja-snr-mid' : 'ja-snr-lo';
+        const snrCls = Number.isFinite(snr) && snr >= 5 ? 'ja-snr-hi' : Number.isFinite(snr) && snr >= 1 ? 'ja-snr-mid' : 'ja-snr-lo';
+        const lamStr = !Number.isFinite(f.lambda_eff_um)
+          ? '--'
+          : f.lambda_eff_um < 10
+            ? f.lambda_eff_um.toFixed(2)
+            : f.lambda_eff_um.toFixed(0);
+        const abStr = !Number.isFinite(f.ab_mag) ? '--' : f.ab_mag < 90 ? f.ab_mag.toFixed(2) : '> 45';
         return `
           <tr>
-            <td>${escapeHtml(f.instrument)}</td>
-            <td class="mono">${escapeHtml(f.band_name)}</td>
-            <td class="mono">${f.lambda_eff_um < 10 ? f.lambda_eff_um.toFixed(2) : f.lambda_eff_um.toFixed(0)}</td>
+            <td>${escapeHtml(inst)}</td>
+            <td class="mono">${escapeHtml(band)}</td>
+            <td class="mono">${lamStr}</td>
             <td class="mono">${escapeHtml(formatFluxMjy(f.flux_mjy))}</td>
-            <td class="mono">${f.ab_mag < 90 ? f.ab_mag.toFixed(2) : '> 45'}</td>
-            <td class="mono ${snrCls}">${snrStr}</td>
+            <td class="mono">${abStr}</td>
+            <td class="mono ${snrCls}">${escapeHtml(snrStr)}</td>
           </tr>
         `;
       })
@@ -1068,9 +1238,10 @@ export class JwstAlmaModal {
   }
 
   private setupCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+    if (!canvas) return null;
     const rect = canvas.getBoundingClientRect();
-    if (rect.width < 12 || rect.height < 12) return null;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width < 12 || rect.height < 12) return null;
+    const dpr = Math.min(Math.max(window.devicePixelRatio || 1, 1), 2);
     const pw = Math.round(rect.width * dpr);
     const ph = Math.round(rect.height * dpr);
     if (canvas.width !== pw || canvas.height !== ph) {
@@ -1161,6 +1332,7 @@ export class JwstAlmaModal {
 
     // Spaxel points
     for (const sp of bpt.spaxels) {
+      if (!sp || typeof sp !== 'object') continue;
       const xv =
         this.bptMode === 'sii'
           ? sp.log_sii_ha
@@ -1169,8 +1341,11 @@ export class JwstAlmaModal {
             : sp.log_nii_ha;
       const yv =
         this.bptMode === 'whan'
-          ? Math.log10(Math.max(0.1, sp.ew_ha_ang))
+          ? Number.isFinite(sp.ew_ha_ang)
+            ? Math.log10(Math.max(0.1, sp.ew_ha_ang))
+            : NaN
           : sp.log_oiii_hb;
+      if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
       const px = toX(xv);
       const py = toY(yv);
       const cls = this.bptMode === 'whan' ? sp.whan_class : sp.bpt_class;
@@ -1184,18 +1359,27 @@ export class JwstAlmaModal {
 
     // Exact Demarcation Curves
     const drawCurve = (pts: BptCurvePoint[], color: string, dash: number[], width = 1.7) => {
-      if (pts.length < 2) return;
+      if (!Array.isArray(pts) || pts.length < 2) return;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
       ctx.setLineDash(dash);
       ctx.beginPath();
-      pts.forEach((p, i) => {
+      let started = false;
+      for (const p of pts) {
+        if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y)) {
+          started = false;
+          continue;
+        }
         const px = toX(p.x);
         const py = toY(p.y);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     };
@@ -1205,15 +1389,15 @@ export class JwstAlmaModal {
     const agnSplitCol = isLight ? '#6d28d9' : '#c084fc';
 
     if (this.bptMode === 'nii') {
-      drawCurve(bpt.curves.kauffmann03_nii, sfCol, [5, 3], 1.6);
-      drawCurve(bpt.curves.kewley01_nii, goldCol, [], 1.8);
-      drawCurve(bpt.curves.schawinski07_nii, agnSplitCol, [2, 3], 1.5);
+      drawCurve(bpt.curves?.kauffmann03_nii ?? [], sfCol, [5, 3], 1.6);
+      drawCurve(bpt.curves?.kewley01_nii ?? [], goldCol, [], 1.8);
+      drawCurve(bpt.curves?.schawinski07_nii ?? [], agnSplitCol, [2, 3], 1.5);
     } else if (this.bptMode === 'sii') {
-      drawCurve(bpt.curves.kewley01_sii, goldCol, [], 1.8);
-      drawCurve(bpt.curves.kewley06_sii, agnSplitCol, [3, 3], 1.6);
+      drawCurve(bpt.curves?.kewley01_sii ?? [], goldCol, [], 1.8);
+      drawCurve(bpt.curves?.kewley06_sii ?? [], agnSplitCol, [3, 3], 1.6);
     } else if (this.bptMode === 'oi') {
-      drawCurve(bpt.curves.kewley01_oi, goldCol, [], 1.8);
-      drawCurve(bpt.curves.kewley06_oi, agnSplitCol, [3, 3], 1.6);
+      drawCurve(bpt.curves?.kewley01_oi ?? [], goldCol, [], 1.8);
+      drawCurve(bpt.curves?.kewley06_oi ?? [], agnSplitCol, [3, 3], 1.6);
     } else {
       // Cid Fernandes+11 WHAN boundaries
       drawCurve(
@@ -1282,19 +1466,23 @@ export class JwstAlmaModal {
             : sp.log_nii_ha;
       const yv =
         this.bptMode === 'whan'
-          ? Math.log10(Math.max(0.1, sp.ew_ha_ang))
+          ? Number.isFinite(sp.ew_ha_ang)
+            ? Math.log10(Math.max(0.1, sp.ew_ha_ang))
+            : NaN
           : sp.log_oiii_hb;
-      const lx = toX(xv);
-      const ly = toY(yv);
-      ctx.strokeStyle = isLight ? '#111318' : '#ffffff';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.arc(lx, ly, 6.5, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fillStyle = goldCol;
-      ctx.beginPath();
-      ctx.arc(lx, ly, 3.0, 0, Math.PI * 2);
-      ctx.fill();
+      if (Number.isFinite(xv) && Number.isFinite(yv)) {
+        const lx = toX(xv);
+        const ly = toY(yv);
+        ctx.strokeStyle = isLight ? '#111318' : '#ffffff';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 6.5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = goldCol;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 3.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
     ctx.restore();
 
@@ -1340,10 +1528,12 @@ export class JwstAlmaModal {
     if (key === this.cachedMapKey && this.cachedMapCanvas) return;
 
     const sz = bpt.size;
+    if (!Number.isInteger(sz) || sz <= 0 || sz > 2048) return;
     const off = document.createElement('canvas');
     off.width = sz;
     off.height = sz;
-    const octx = off.getContext('2d')!;
+    const octx = off.getContext('2d');
+    if (!octx) return;
     const img = octx.createImageData(sz, sz);
 
     let lo = 0;
@@ -1351,14 +1541,16 @@ export class JwstAlmaModal {
     let label = 'log SB(Hα)';
 
     if (this.mapLayer === 'ha') {
-      const vals = bpt.map_ha.filter((v) => v > 0).map((v) => Math.log10(v));
+      const vals = (Array.isArray(bpt.map_ha) ? bpt.map_ha : [])
+        .filter((v) => Number.isFinite(v) && v > 0)
+        .map((v) => Math.log10(v));
       vals.sort((a, b) => a - b);
       lo = vals.length ? vals[Math.floor(vals.length * 0.05)] : -18;
       hi = vals.length ? vals[Math.floor(vals.length * 0.99)] : -14;
-      if (hi - lo < 0.5) hi = lo + 2.0;
+      if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi - lo < 0.5) hi = (Number.isFinite(lo) ? lo : -18) + 2.0;
       label = 'log SB(Hα)';
     } else if (this.mapLayer === 'ebv') {
-      const vals = bpt.map_ebv.filter((v) => v > 0);
+      const vals = (Array.isArray(bpt.map_ebv) ? bpt.map_ebv : []).filter((v) => Number.isFinite(v) && v > 0);
       vals.sort((a, b) => a - b);
       lo = 0.0;
       hi = vals.length ? Math.max(0.4, vals[Math.floor(vals.length * 0.98)]) : 1.0;
@@ -1392,7 +1584,7 @@ export class JwstAlmaModal {
       for (let x = 0; x < sz; x++) {
         const idx = srcY * sz + x;
         const p = (y * sz + x) * 4;
-        const cls = bpt.map_bpt_class[idx];
+        const cls = bpt.map_bpt_class?.[idx] ?? 0;
         let rgb: [number, number, number] = bgRgb;
 
         if (cls > 0) {
@@ -1401,13 +1593,14 @@ export class JwstAlmaModal {
           } else {
             let val: number | null = 0;
             if (this.mapLayer === 'ha') {
-              val = bpt.map_ha[idx] > 0 ? Math.log10(bpt.map_ha[idx]) : lo;
+              const ha = bpt.map_ha?.[idx];
+              val = ha !== undefined && Number.isFinite(ha) && ha > 0 ? Math.log10(ha) : lo;
             } else if (this.mapLayer === 'ebv') {
-              val = bpt.map_ebv[idx];
+              val = bpt.map_ebv?.[idx] ?? null;
             } else if (this.mapLayer === 'oiii_hb') {
-              val = bpt.map_log_oiii_hb[idx];
+              val = bpt.map_log_oiii_hb?.[idx] ?? null;
             } else {
-              val = bpt.map_oh_true[idx];
+              val = bpt.map_oh_true?.[idx] ?? null;
             }
             if (val !== null && Number.isFinite(val)) {
               const t = (val - lo) / Math.max(1e-6, hi - lo);
@@ -1457,22 +1650,24 @@ export class JwstAlmaModal {
     ctx.strokeRect(mx, my, side, side);
 
     // Physical kpc scalebar
-    const scaleKpc = bpt.half_extent_kpc >= 14 ? 5 : 2;
-    const barPx = (scaleKpc / (2 * bpt.half_extent_kpc)) * side;
-    const bx = mx + 10;
-    const by = my + side - 12;
-    ctx.fillStyle = isLight ? 'rgba(250,250,246,0.82)' : 'rgba(8,9,14,0.72)';
-    ctx.fillRect(bx - 4, by - 14, Math.max(barPx + 8, 42), 19);
-    ctx.strokeStyle = isLight ? '#111318' : '#f4f5f7';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(bx, by);
-    ctx.lineTo(bx + barPx, by);
-    ctx.stroke();
-    ctx.fillStyle = isLight ? '#111318' : '#f4f5f7';
-    ctx.font = `600 9.5px ${UI_SANS}`;
-    ctx.textAlign = 'left';
-    ctx.fillText(`${scaleKpc} kpc`, bx, by - 4);
+    if (Number.isFinite(bpt.half_extent_kpc) && bpt.half_extent_kpc > 0) {
+      const scaleKpc = bpt.half_extent_kpc >= 14 ? 5 : 2;
+      const barPx = (scaleKpc / (2 * bpt.half_extent_kpc)) * side;
+      const bx = mx + 10;
+      const by = my + side - 12;
+      ctx.fillStyle = isLight ? 'rgba(250,250,246,0.82)' : 'rgba(8,9,14,0.72)';
+      ctx.fillRect(bx - 4, by - 14, Math.max(barPx + 8, 42), 19);
+      ctx.strokeStyle = isLight ? '#111318' : '#f4f5f7';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.lineTo(bx + barPx, by);
+      ctx.stroke();
+      ctx.fillStyle = isLight ? '#111318' : '#f4f5f7';
+      ctx.font = `600 9.5px ${UI_SANS}`;
+      ctx.textAlign = 'left';
+      ctx.fillText(`${scaleKpc} kpc`, bx, by - 4);
+    }
 
     // Central SMBH crosshair
     const cx = mx + side * 0.5;
@@ -1487,21 +1682,23 @@ export class JwstAlmaModal {
     ctx.stroke();
 
     // Linked spaxel crosshair from BPT or map hover
-    if (this.linkedSpaxel) {
+    if (this.linkedSpaxel && Number.isFinite(bpt.size) && bpt.size > 0) {
       const sp = this.linkedSpaxel;
-      const sx = mx + ((sp.x_pix + 0.5) / bpt.size) * side;
-      const sy = my + ((bpt.size - 0.5 - sp.y_pix) / bpt.size) * side;
-      ctx.strokeStyle = isLight ? '#111318' : '#ffffff';
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.arc(sx, sy, 6, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(sx - 10, sy);
-      ctx.lineTo(sx + 10, sy);
-      ctx.moveTo(sx, sy - 10);
-      ctx.lineTo(sx, sy + 10);
-      ctx.stroke();
+      if (Number.isFinite(sp.x_pix) && Number.isFinite(sp.y_pix)) {
+        const sx = mx + ((sp.x_pix + 0.5) / bpt.size) * side;
+        const sy = my + ((bpt.size - 0.5 - sp.y_pix) / bpt.size) * side;
+        ctx.strokeStyle = isLight ? '#111318' : '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(sx - 10, sy);
+        ctx.lineTo(sx + 10, sy);
+        ctx.moveTo(sx, sy - 10);
+        ctx.lineTo(sx, sy + 10);
+        ctx.stroke();
+      }
     }
 
     // Colorbar on right
@@ -1546,13 +1743,13 @@ export class JwstAlmaModal {
       ctx.fillStyle = isLight ? '#2c313c' : '#c0c6d2';
       ctx.font = `9.5px ${UI_SANS}`;
       ctx.textAlign = 'left';
-      ctx.fillText(this.cachedMapRange.hi.toFixed(1), barX + barW + 4, barY + 8);
+      ctx.fillText(fmtFixed(this.cachedMapRange.hi, 1), barX + barW + 4, barY + 8);
       ctx.fillText(
-        ((this.cachedMapRange.lo + this.cachedMapRange.hi) * 0.5).toFixed(1),
+        fmtFixed((this.cachedMapRange.lo + this.cachedMapRange.hi) * 0.5, 1),
         barX + barW + 4,
         barY + barH * 0.5 + 3,
       );
-      ctx.fillText(this.cachedMapRange.lo.toFixed(1), barX + barW + 4, barY + barH);
+      ctx.fillText(fmtFixed(this.cachedMapRange.lo, 1), barX + barW + 4, barY + barH);
     }
   }
 
@@ -1576,15 +1773,27 @@ export class JwstAlmaModal {
     const pw = Math.max(40, w - padL - padR);
     const ph = Math.max(40, h - padT - padB);
 
-    const rMax = Math.max(2.0, bins[bins.length - 1].r_kpc * 1.06);
+    const lastBin = bins[bins.length - 1];
+    const lastR = lastBin ? lastBin.r_kpc : NaN;
+    const rMax = Math.max(2.0, Number.isFinite(lastR) ? lastR * 1.06 : 16.0);
     let yMin = 8.05;
     let yMax = 9.08;
     for (const b of bins) {
-      const lo = Math.min(b.oh_true - b.oh_true_std, b.oh_n2, b.oh_o3n2, b.oh_r23);
-      const hi = Math.max(b.oh_true + b.oh_true_std, b.oh_n2, b.oh_o3n2, b.oh_r23);
+      if (!b || typeof b !== 'object') continue;
+      const candidates = [
+        b.oh_true - b.oh_true_std,
+        b.oh_true + b.oh_true_std,
+        b.oh_n2,
+        b.oh_o3n2,
+        b.oh_r23,
+      ].filter((v) => Number.isFinite(v));
+      if (candidates.length === 0) continue;
+      const lo = Math.min(...candidates);
+      const hi = Math.max(...candidates);
       if (lo < yMin) yMin = Math.floor(lo * 10) / 10 - 0.05;
       if (hi > yMax) yMax = Math.ceil(hi * 10) / 10 + 0.05;
     }
+    if (yMax - yMin < 0.05) yMax = yMin + 1.0;
 
     this.metalPlotBox = { x: padL, y: padT, w: pw, h: ph, rMax };
 
@@ -1628,22 +1837,27 @@ export class JwstAlmaModal {
     }
 
     // ±1σ shaded band around True O/H
-    ctx.save();
-    ctx.beginPath();
-    bins.forEach((b, i) => {
-      const px = toX(b.r_kpc);
-      const py = toY(b.oh_true + b.oh_true_std);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    for (let i = bins.length - 1; i >= 0; i--) {
-      const b = bins[i];
-      ctx.lineTo(toX(b.r_kpc), toY(b.oh_true - b.oh_true_std));
+    const bandBins = bins.filter(
+      (b) => b && typeof b === 'object' && Number.isFinite(b.r_kpc) && Number.isFinite(b.oh_true) && Number.isFinite(b.oh_true_std),
+    );
+    if (bandBins.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      bandBins.forEach((b, i) => {
+        const px = toX(b.r_kpc);
+        const py = toY(b.oh_true + b.oh_true_std);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      for (let i = bandBins.length - 1; i >= 0; i--) {
+        const b = bandBins[i];
+        ctx.lineTo(toX(b.r_kpc), toY(b.oh_true - b.oh_true_std));
+      }
+      ctx.closePath();
+      ctx.fillStyle = isLight ? 'rgba(2,132,199,0.14)' : 'rgba(56,189,248,0.16)';
+      ctx.fill();
+      ctx.restore();
     }
-    ctx.closePath();
-    ctx.fillStyle = isLight ? 'rgba(2,132,199,0.14)' : 'rgba(56,189,248,0.16)';
-    ctx.fill();
-    ctx.restore();
 
     const drawSeries = (getter: (b: MetallicityRadialBin) => number, color: string, dash: number[], width: number) => {
       ctx.save();
@@ -1651,12 +1865,23 @@ export class JwstAlmaModal {
       ctx.lineWidth = width;
       ctx.setLineDash(dash);
       ctx.beginPath();
-      bins.forEach((b, i) => {
+      let started = false;
+      for (const b of bins) {
+        if (!b || typeof b !== 'object') continue;
+        const yVal = getter(b);
+        if (!Number.isFinite(b.r_kpc) || !Number.isFinite(yVal)) {
+          started = false;
+          continue;
+        }
         const px = toX(b.r_kpc);
-        const py = toY(getter(b));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+        const py = toY(yVal);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     };
@@ -1674,13 +1899,14 @@ export class JwstAlmaModal {
     // Points on True series
     ctx.fillStyle = colTrue;
     for (const b of bins) {
+      if (!b || typeof b !== 'object' || !Number.isFinite(b.r_kpc) || !Number.isFinite(b.oh_true)) continue;
       ctx.beginPath();
       ctx.arc(toX(b.r_kpc), toY(b.oh_true), 2.8, 0, Math.PI * 2);
       ctx.fill();
     }
 
     // Hover marker
-    if (this.hoverRadBin) {
+    if (this.hoverRadBin && Number.isFinite(this.hoverRadBin.r_kpc)) {
       const hx = toX(this.hoverRadBin.r_kpc);
       ctx.strokeStyle = isLight ? 'rgba(17,19,24,0.35)' : 'rgba(255,255,255,0.45)';
       ctx.lineWidth = 1;
@@ -1711,7 +1937,7 @@ export class JwstAlmaModal {
 
     drawMathText(
       ctx,
-      `∇_R Z = ${met.slope_true_dex_kpc.toFixed(3)} dex kpc^-1 (${met.slope_true_dex_re.toFixed(2)} dex R_e^-1)`,
+      `∇_R Z = ${fmtFixed(met.slope_true_dex_kpc, 3)} dex kpc^-1 (${fmtFixed(met.slope_true_dex_re, 2)} dex R_e^-1)`,
       padL + pw - 6,
       padT + ph - 8,
       {
@@ -1776,12 +2002,17 @@ export class JwstAlmaModal {
     const logLMax = 3.65; // ~4500 um
 
     const isFnu = this.sedYAxis === 'fnu_mjy';
-    const totArr = isFnu ? sed.fnu_total_mjy : sed.nu_fnu_total_cgs;
+    const lamObs = Array.isArray(sed.lambda_obs_um) ? sed.lambda_obs_um : [];
+    const totArr = isFnu
+      ? (Array.isArray(sed.fnu_total_mjy) ? sed.fnu_total_mjy : [])
+      : (Array.isArray(sed.nu_fnu_total_cgs) ? sed.nu_fnu_total_cgs : []);
     let peakLog = -30;
-    for (let i = 0; i < totArr.length; i++) {
-      const lam = sed.lambda_obs_um[i];
-      if (lam >= 0.1 && lam <= 4500 && totArr[i] > 0) {
-        const lv = Math.log10(totArr[i]);
+    const nTot = Math.min(lamObs.length, totArr.length);
+    for (let i = 0; i < nTot; i++) {
+      const lam = lamObs[i];
+      const val = totArr[i];
+      if (Number.isFinite(lam) && lam >= 0.1 && lam <= 4500 && Number.isFinite(val) && val > 0) {
+        const lv = Math.log10(val);
         if (lv > peakLog) peakLog = lv;
       }
     }
@@ -1837,20 +2068,23 @@ export class JwstAlmaModal {
     }
 
     // Draw SED component curves
-    const drawSedCurve = (arr: number[], color: string, dash: number[], width: number) => {
+    const drawSedCurve = (arr: number[] | undefined, color: string, dash: number[], width: number) => {
+      if (!Array.isArray(arr)) return;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
       ctx.setLineDash(dash);
       ctx.beginPath();
       let started = false;
-      for (let i = 0; i < sed.lambda_obs_um.length; i++) {
+      const nPts = Math.min(lamObs.length, arr.length);
+      for (let i = 0; i < nPts; i++) {
+        const lam = lamObs[i];
         const val = arr[i];
-        if (!Number.isFinite(val) || val <= Math.pow(10, logYMin - 0.5)) {
+        if (!Number.isFinite(lam) || lam <= 0 || !Number.isFinite(val) || val <= Math.pow(10, logYMin - 0.5)) {
           started = false;
           continue;
         }
-        const px = toX(sed.lambda_obs_um[i]);
+        const px = toX(lam);
         const py = toY(val);
         if (!started) {
           ctx.moveTo(px, py);
@@ -1876,21 +2110,23 @@ export class JwstAlmaModal {
     }
 
     // Plot synthetic filter photometry markers (JWST NIRCam, MIRI, ALMA)
-    for (const f of sed.filters) {
+    for (const f of Array.isArray(sed.filters) ? sed.filters : []) {
+      if (!f || typeof f !== 'object') continue;
       const yVal = isFnu ? f.flux_mjy : f.nu_fnu_cgs;
-      if (yVal <= Math.pow(10, logYMin)) continue;
+      if (!Number.isFinite(yVal) || !Number.isFinite(f.lambda_eff_um) || f.lambda_eff_um <= 0 || yVal <= Math.pow(10, logYMin)) continue;
       const fx = toX(f.lambda_eff_um);
       const fy = toY(yVal);
       const isHighlight = this.hoverFilter?.id === f.id;
-      const col = f.instrument.includes('NIRCam')
+      const inst = typeof f.instrument === 'string' ? f.instrument : '';
+      const col = inst.includes('NIRCam')
         ? isLight
           ? '#0284c7'
           : '#38bdf8'
-        : f.instrument.includes('MIRI')
+        : inst.includes('MIRI')
           ? isLight
             ? '#b45309'
             : '#fbbf24'
-          : f.instrument === 'ALMA'
+          : inst === 'ALMA'
             ? isLight
               ? '#be123c'
               : '#fb7185'
@@ -1974,9 +2210,14 @@ export class JwstAlmaModal {
       ctx.fillText(toPow10(dy), padL - 6, gy + 3.5);
     }
 
+    const dLStr = !Number.isFinite(sed.distance_mpc)
+      ? '--'
+      : sed.distance_mpc >= 1000
+        ? `${(sed.distance_mpc / 1000).toFixed(1)} Gpc`
+        : `${sed.distance_mpc.toFixed(0)} Mpc`;
     drawMathText(
       ctx,
-      `Observed Wavelength λ_obs [μm] (z = ${sed.redshift.toFixed(1)}, D_L = ${sed.distance_mpc >= 1000 ? `${(sed.distance_mpc / 1000).toFixed(1)} Gpc` : `${sed.distance_mpc.toFixed(0)} Mpc`})`,
+      `Observed Wavelength λ_obs [μm] (z = ${fmtFixed(sed.redshift, 1)}, D_L = ${dLStr})`,
       padL + pw / 2,
       h - 5,
       {
@@ -1997,12 +2238,12 @@ export class JwstAlmaModal {
   }
 
   private handleBptHover(e: MouseEvent): void {
-    if (!this.data) return;
+    if (!this.data?.bpt) return;
     const rect = this.bptCanvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
     const b = this.bptPlotBox;
-    if (mx < b.x || mx > b.x + b.w || my < b.y || my > b.y + b.h) return;
+    if (b.w <= 0 || b.h <= 0 || mx < b.x || mx > b.x + b.w || my < b.y || my > b.y + b.h) return;
 
     let best: BptSpaxelPoint | null = null;
     let bestD2 = 16 * 16;
@@ -2015,8 +2256,11 @@ export class JwstAlmaModal {
             : sp.log_nii_ha;
       const yv =
         this.bptMode === 'whan'
-          ? Math.log10(Math.max(0.1, sp.ew_ha_ang))
+          ? Number.isFinite(sp.ew_ha_ang)
+            ? Math.log10(Math.max(0.1, sp.ew_ha_ang))
+            : NaN
           : sp.log_oiii_hb;
+      if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
       const px = b.x + ((xv - b.xMin) / (b.xMax - b.xMin)) * b.w;
       const py = b.y + (1 - (yv - b.yMin) / (b.yMax - b.yMin)) * b.h;
       const d2 = (px - mx) * (px - mx) + (py - my) * (py - my);
@@ -2034,14 +2278,14 @@ export class JwstAlmaModal {
   }
 
   private handleMapHover(e: MouseEvent): void {
-    if (!this.data) return;
+    if (!this.data?.bpt) return;
     const rect = this.mapCanvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
     const box = this.mapPlotBox;
-    if (mx < box.x || mx > box.x + box.w || my < box.y || my > box.y + box.h) return;
-
     const sz = this.data.bpt.size;
+    if (box.w <= 0 || box.h <= 0 || !Number.isFinite(sz) || sz <= 0 || mx < box.x || mx > box.x + box.w || my < box.y || my > box.y + box.h) return;
+
     const ix = Math.max(0, Math.min(sz - 1, Math.floor(((mx - box.x) / box.w) * sz)));
     const iy = Math.max(0, Math.min(sz - 1, sz - 1 - Math.floor(((my - box.y) / box.h) * sz)));
 
@@ -2049,6 +2293,7 @@ export class JwstAlmaModal {
     let best: BptSpaxelPoint | null = null;
     let bestD2 = 9;
     for (const sp of this.data.bpt.spaxels) {
+      if (!Number.isFinite(sp.x_pix) || !Number.isFinite(sp.y_pix)) continue;
       const d2 = (sp.x_pix - ix) * (sp.x_pix - ix) + (sp.y_pix - iy) * (sp.y_pix - iy);
       if (d2 < bestD2) {
         bestD2 = d2;
@@ -2070,20 +2315,21 @@ export class JwstAlmaModal {
       return;
     }
     const sp = this.linkedSpaxel;
-    this.bptReadoutEl.textContent = `${bptClassName(sp.bpt_class)}, N2=${sp.log_nii_ha.toFixed(2)} O3=${sp.log_oiii_hb.toFixed(2)}`;
-    this.mapReadoutEl.textContent = `R=${sp.r_kpc.toFixed(1)} kpc, E(B-V)=${sp.ebv.toFixed(2)}, O/H=${sp.oh_true.toFixed(2)}`;
+    this.bptReadoutEl.textContent = `${bptClassName(sp.bpt_class)}, N2=${fmtFixed(sp.log_nii_ha, 2)} O3=${fmtFixed(sp.log_oiii_hb, 2)}`;
+    this.mapReadoutEl.textContent = `R=${fmtFixed(sp.r_kpc, 1)} kpc, E(B-V)=${fmtFixed(sp.ebv, 2)}, O/H=${fmtFixed(sp.oh_true, 2)}`;
   }
 
   private handleMetalHover(e: MouseEvent): void {
-    if (!this.data) return;
+    if (!this.data?.bpt?.metallicity) return;
     const rect = this.metalCanvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const b = this.metalPlotBox;
-    if (mx < b.x || mx > b.x + b.w) return;
+    if (b.w <= 0 || b.rMax <= 0 || mx < b.x || mx > b.x + b.w) return;
     const r = ((mx - b.x) / b.w) * b.rMax;
     let best: MetallicityRadialBin | null = null;
     let bestD = Infinity;
     for (const bin of this.data.bpt.metallicity.bins) {
+      if (!Number.isFinite(bin.r_kpc)) continue;
       const d = Math.abs(bin.r_kpc - r);
       if (d < bestD) {
         bestD = d;
@@ -2103,23 +2349,24 @@ export class JwstAlmaModal {
       return;
     }
     const b = this.hoverRadBin;
-    this.metalReadoutEl.textContent = `R=${b.r_kpc.toFixed(1)} kpc, True ${b.oh_true.toFixed(2)}, O3N2 ${b.oh_o3n2.toFixed(2)}, N2 ${b.oh_n2.toFixed(2)}`;
+    this.metalReadoutEl.textContent = `R=${fmtFixed(b.r_kpc, 1)} kpc, True ${fmtFixed(b.oh_true, 2)}, O3N2 ${fmtFixed(b.oh_o3n2, 2)}, N2 ${fmtFixed(b.oh_n2, 2)}`;
   }
 
   private handleSedHover(e: MouseEvent): void {
-    if (!this.data) return;
+    if (!this.data?.sed) return;
     const rect = this.sedCanvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
     const b = this.sedPlotBox;
-    if (mx < b.x || mx > b.x + b.w || my < b.y || my > b.y + b.h) return;
+    if (b.w <= 0 || b.h <= 0 || mx < b.x || mx > b.x + b.w || my < b.y || my > b.y + b.h) return;
 
     const isFnu = this.sedYAxis === 'fnu_mjy';
     let best: SedFilterPhotometry | null = null;
     let bestD2 = 24 * 24;
-    for (const f of this.data.sed.filters) {
+    for (const f of Array.isArray(this.data.sed.filters) ? this.data.sed.filters : []) {
+      if (!f || typeof f !== 'object') continue;
       const yVal = isFnu ? f.flux_mjy : f.nu_fnu_cgs;
-      if (yVal <= Math.pow(10, b.logYMin)) continue;
+      if (!Number.isFinite(yVal) || !Number.isFinite(f.lambda_eff_um) || f.lambda_eff_um <= 0 || yVal <= Math.pow(10, b.logYMin)) continue;
       const fx = b.x + ((Math.log10(f.lambda_eff_um) - b.logLMin) / (b.logLMax - b.logLMin)) * b.w;
       const fy = b.y + (1 - (Math.log10(yVal) - b.logYMin) / (b.logYMax - b.logYMin)) * b.h;
       const d2 = (fx - mx) * (fx - mx) + (fy - my) * (fy - my);
@@ -2141,12 +2388,17 @@ export class JwstAlmaModal {
       return;
     }
     const f = this.hoverFilter;
-    this.sedReadoutEl.textContent = `${f.instrument} ${f.band_name}: ${formatFluxMjy(f.flux_mjy)} (${f.ab_mag.toFixed(1)} AB)`;
+    const inst = typeof f.instrument === 'string' ? f.instrument : '';
+    const band = typeof f.band_name === 'string' ? f.band_name : '';
+    this.sedReadoutEl.textContent = `${inst} ${band}: ${formatFluxMjy(f.flux_mjy)} (${fmtFixed(f.ab_mag, 1)} AB)`;
   }
 
   private async downloadFits(): Promise<void> {
-    if (this.downloadingFits) return;
+    if (this.destroyed || !this.openState || this.downloadingFits) return;
     this.downloadingFits = true;
+    const ctrl = new AbortController();
+    this.fitsAbortCtrl = ctrl;
+    const seq = ++this.fitsReqSeq;
     const layerMap: Record<NebularMapLayer, string> = {
       ha: 'ha',
       ebv: 'ebv',
@@ -2155,44 +2407,62 @@ export class JwstAlmaModal {
       oh_true: 'oh_true',
     };
     const layer = layerMap[this.mapLayer];
+    const source = this.source;
     try {
       const resp = await fetch(`${API_BASE}/api/nebular/fits`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          source: this.source,
+          source,
           layer,
           dust_law: this.dustLaw,
-          redshift: this.redshift,
+          redshift: clampRedshift(this.redshift, 0),
           size: 96,
         }),
+        signal: ctrl.signal,
       });
+      if (seq !== this.fitsReqSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const blob = await resp.blob();
-      triggerBlobDownload(blob, `halosight_nebular_${this.source}_${layer}.fits`);
-      this.opts.onNotify?.('Downloaded 2D Nebular FITS', `halosight_nebular_${this.source}_${layer}.fits`);
+      if (seq !== this.fitsReqSeq || this.destroyed || !this.openState || ctrl.signal.aborted) return;
+      const filename = `halosight_nebular_${source}_${layer}.fits`;
+      triggerBlobDownload(blob, filename);
+      this.opts.onNotify?.('Downloaded 2D Nebular FITS', filename);
     } catch (e) {
-      this.opts.onNotify?.('FITS export failed', (e as Error).message);
+      if (ctrl.signal.aborted || (e instanceof Error && e.name === 'AbortError')) return;
+      if (seq !== this.fitsReqSeq || this.destroyed || !this.openState) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      this.opts.onNotify?.('FITS export failed', msg);
     } finally {
-      this.downloadingFits = false;
+      if (this.fitsAbortCtrl === ctrl) {
+        this.fitsAbortCtrl = null;
+        this.downloadingFits = false;
+      }
     }
   }
 
   private exportCsv(): void {
-    if (!this.data?.csv) return;
+    if (this.destroyed || !this.data?.csv || typeof this.data.csv !== 'string') return;
     const blob = new Blob([this.data.csv], { type: 'text/csv;charset=utf-8' });
-    const filename = `halosight_jwst_alma_${this.source}_z${this.redshift.toFixed(1)}.csv`;
+    const filename = `halosight_jwst_alma_${this.source}_z${clampRedshift(this.redshift, 0).toFixed(1)}.csv`;
     triggerBlobDownload(blob, filename);
     this.opts.onNotify?.('Exported Metallicity & Photometry CSV', filename);
   }
 
   private async copyLatex(): Promise<void> {
-    if (!this.data?.apj_latex) return;
+    if (this.destroyed || !this.data?.apj_latex || typeof this.data.apj_latex !== 'string') return;
     try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        throw new Error('Clipboard unavailable');
+      }
       await navigator.clipboard.writeText(this.data.apj_latex);
-      this.opts.onNotify?.('Copied ApJ LaTeX Table', 'Ready to paste into AASTeX manuscript');
+      if (!this.destroyed) {
+        this.opts.onNotify?.('Copied ApJ LaTeX Table', 'Ready to paste into AASTeX manuscript');
+      }
     } catch {
-      this.opts.onNotify?.('LaTeX Ready', 'Clipboard unavailable in headless context');
+      if (!this.destroyed) {
+        this.opts.onNotify?.('LaTeX Ready', 'Clipboard unavailable in headless context');
+      }
     }
   }
 }

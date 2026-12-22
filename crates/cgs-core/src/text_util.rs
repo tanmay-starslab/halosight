@@ -6,7 +6,7 @@
 /// Runs of characters that need no escaping are copied with a single `push_str` slice copy
 /// instead of one `push` per character.
 pub fn escape_latex(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
+    let mut out = String::with_capacity(input.len().saturating_add(16));
     let mut run_start = 0usize;
     for (idx, ch) in input.char_indices() {
         let replacement: Option<&str> = match ch {
@@ -170,5 +170,63 @@ mod tests {
             assert_eq!(sanitize_version_opt(Some(v.clone())), reference, "opt mismatch for {v:?}");
         }
         assert_eq!(sanitize_version_opt(None), None);
+    }
+
+    #[test]
+    fn r8_t1w11_escape_latex_utf8_boundaries_and_controls() {
+        // Multi-byte UTF-8 (2-, 3-, and 4-byte scalars) immediately adjacent to every special/control char.
+        let cases = [
+            ("", ""),
+            ("\x00\x01\x07\x0b\x0c\x1b\x7f\u{0080}\u{0085}\u{009f}", ""),
+            ("α\\β{γ}δ$ε&ζ#η_θ%ι~κ^λ", "α\\textbackslash{}β\\{γ\\}δ\\$ε\\&ζ\\#η\\_θ\\%ι\\textasciitilde{}κ\\textasciicircum{}λ"),
+            ("🚀\n☄️\r🌟\t🌌", "🚀 ☄️ 🌟 🌌"),
+            ("Å\u{0085}_λ\u{009f}%🚀", "Å\\_λ\\%🚀"),
+            ("é", "é"),
+            ("日本語_テスト", "日本語\\_テスト"),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(escape_latex(input), expected, "escape_latex failed for {input:?}");
+        }
+        // Long multi-byte run verifies no byte-index slicing panic across buffer growth.
+        let long_utf8 = format!("{}_{}", "λ".repeat(1024), "🚀".repeat(512));
+        let escaped = escape_latex(&long_utf8);
+        assert!(escaped.contains("\\_"));
+        assert_eq!(escaped.len(), long_utf8.len() + 1);
+    }
+
+    #[test]
+    fn r8_t1w11_sanitize_version_utf8_boundaries_and_caps() {
+        // Unicode whitespace trimming and embedded multi-byte characters.
+        assert_eq!(
+            sanitize_version_string("\u{00A0}\u{2003}v1é.2🚀.3\u{3000}"),
+            Some("v1.2.3".to_string())
+        );
+        assert_eq!(
+            sanitize_version_string("\x00\x1b1.2\u{0085}.3\x7f"),
+            Some("1.2.3".to_string())
+        );
+        // Multi-byte scalar straddling byte offset 32 must not split UTF-8 or panic.
+        let straddle = format!("{}é2345", "1".repeat(30));
+        assert_eq!(
+            sanitize_version_string(&straddle),
+            Some(format!("{}23", "1".repeat(30)))
+        );
+        assert_eq!(
+            sanitize_version_opt(Some(straddle)),
+            Some(format!("{}23", "1".repeat(30)))
+        );
+        // All non-ASCII / disallowed characters within <= 32 bytes take slow path and return None.
+        assert_eq!(sanitize_version_string("ééé🚀"), None);
+        assert_eq!(sanitize_version_opt(Some("ééé🚀".to_string())), None);
+        // Exact 32-char valid ASCII fast path vs 33-char truncation.
+        let exact_32 = "a".repeat(32);
+        assert_eq!(sanitize_version_opt(Some(exact_32.clone())), Some(exact_32));
+        let over_33 = format!("{}9", "a".repeat(32));
+        assert_eq!(sanitize_version_opt(Some(over_33)), Some("a".repeat(32)));
+        // Whitespace-padded short valid token bypasses fast path and still trims cleanly.
+        assert_eq!(
+            sanitize_version_opt(Some(" 3.12.1 ".to_string())),
+            Some("3.12.1".to_string())
+        );
     }
 }

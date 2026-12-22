@@ -7,11 +7,54 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
+import { sanitizeExportFilename } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
-import { fmtSci } from '../utils/safeFormat';
+import { fmtSci, safeFixed, safeRoundLocale, safeScaledFixed } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type StarforgeTabId = 'map' | 'imf' | 'npdf' | 'sfe';
 export type StarforgeColormapId = 'inferno' | 'viridis' | 'cividis';
+
+const STARFORGE_TAB_IDS = new Set<StarforgeTabId>(['map', 'imf', 'npdf', 'sfe']);
+const STARFORGE_COLORMAPS = new Set<StarforgeColormapId>(['inferno', 'viridis', 'cividis']);
+const STARFORGE_PRESET_IDS = new Set<string>([
+  'm2e4_fiducial',
+  'm2e4_no_jets',
+  'm2e5_massive',
+  'low_z_01zsun',
+  'strong_b_magnetized',
+]);
+const EPOCH_MIN = 0.3;
+const EPOCH_MAX = 2.2;
+const EPOCH_DEFAULT = 1.25;
+
+function finiteOr(raw: unknown, fallback = 0): number {
+  return typeof raw === 'number' && Number.isFinite(raw) ? raw : fallback;
+}
+
+function clampFinite(raw: unknown, min: number, max: number, fallback: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return fallback;
+  return Math.max(min, Math.min(max, raw));
+}
+
+function clampEpoch(raw: unknown, fallback = EPOCH_DEFAULT): number {
+  return clampFinite(raw, EPOCH_MIN, EPOCH_MAX, fallback);
+}
+
+function safeHttpUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return parsed.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 interface StarforgeCloudPreset {
   id: string;
@@ -259,7 +302,7 @@ function sampleColormapRgb(tRaw: number, cmap: StarforgeColormapId): [number, nu
       [255, 234, 70],
     ],
   };
-  const pal = stops[cmap];
+  const pal = stops[cmap] ?? stops.inferno;
   const scaled = t * (pal.length - 1);
   const i0 = Math.min(pal.length - 2, Math.floor(scaled));
   const f = scaled - i0;
@@ -273,7 +316,12 @@ function sampleColormapRgb(tRaw: number, cmap: StarforgeColormapId): [number, nu
 }
 
 async function copyText(text: string): Promise<boolean> {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+  if (typeof text !== 'string' || text.length === 0) return false;
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
@@ -281,6 +329,7 @@ async function copyText(text: string): Promise<boolean> {
       // fallback
     }
   }
+  if (typeof document === 'undefined' || !document.body) return false;
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -289,7 +338,7 @@ async function copyText(text: string): Promise<boolean> {
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    const ok = document.execCommand('copy');
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
     ta.remove();
     return ok;
   } catch {
@@ -317,9 +366,10 @@ export class StarforgeGmcModal {
   private readonly opts: StarforgeGmcModalOptions;
 
   private openState = false;
+  private destroyed = false;
   private activeTab: StarforgeTabId = 'map';
   private presetId = 'm2e4_fiducial';
-  private tOverTff = 1.25;
+  private tOverTff = EPOCH_DEFAULT;
   private showSinks = true;
   private showJets = true;
   private cmap: StarforgeColormapId = 'inferno';
@@ -327,7 +377,10 @@ export class StarforgeGmcModal {
   private data: StarforgeAnalyzeResponse | null = null;
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
   private sliderTimer: number | null = null;
+  private redrawRafId: number | null = null;
+  private unbindBackdropGuard: (() => void) | null = null;
 
   private statusEl!: HTMLElement;
   private presetSelectEl!: HTMLSelectElement;
@@ -370,8 +423,8 @@ export class StarforgeGmcModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
-      if (changed.has('theme') || changed.has('colorblindSafe')) {
+      if (this.destroyed || !this.openState) return;
+      if (changed?.has('theme') || changed?.has('colorblindSafe')) {
         if (store.get().colorblindSafe) {
           this.cmap = 'cividis';
           if (this.cmapSelectEl) this.cmapSelectEl.value = 'cividis';
@@ -435,23 +488,23 @@ export class StarforgeGmcModal {
         <div class="sfg-kpi-strip" data-slot="sfg-kpi-strip"></div>
 
         <div class="sfg-tabs" role="tablist" aria-label="STARFORGE GMC Diagnostic Views">
-          <button type="button" class="sfg-tab active" role="tab" tabindex="0" aria-selected="true" data-sfg-tab="map">
+          <button type="button" id="sfg-tab-map" class="sfg-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="sfg-pane-map" data-sfg-tab="map">
             ${formatMathHtml('1. GMC Column Map & Protostars (PartType5 + Jets)')}
           </button>
-          <button type="button" class="sfg-tab" role="tab" tabindex="-1" aria-selected="false" data-sfg-tab="imf">
+          <button type="button" id="sfg-tab-imf" class="sfg-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="sfg-pane-imf" data-sfg-tab="imf">
             ${formatMathHtml('2. Stellar IMF vs. Chabrier / Kroupa')}
           </button>
-          <button type="button" class="sfg-tab" role="tab" tabindex="-1" aria-selected="false" data-sfg-tab="npdf">
+          <button type="button" id="sfg-tab-npdf" class="sfg-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="sfg-pane-npdf" data-sfg-tab="npdf">
             ${formatMathHtml('3. Column-Density $N$-PDF & Virial State ($\\alpha_{\\rm vir}$)')}
           </button>
-          <button type="button" class="sfg-tab" role="tab" tabindex="-1" aria-selected="false" data-sfg-tab="sfe">
+          <button type="button" id="sfg-tab-sfe" class="sfg-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="sfg-pane-sfe" data-sfg-tab="sfe">
             ${formatMathHtml('4. $\\mathrm{SFE}(t)$, Feedback Budget & Data Access')}
           </button>
         </div>
 
         <div class="sfg-body">
           <!-- Tab 1: GMC Column Map & PartType5 Protostars + Jets -->
-          <section class="sfg-pane active" data-sfg-pane="map" role="tabpanel">
+          <section id="sfg-pane-map" class="sfg-pane active" data-sfg-pane="map" role="tabpanel" aria-labelledby="sfg-tab-map" aria-hidden="false">
             <div class="sfg-split-main">
               <div class="sfg-panel sfg-panel-canvas">
                 <div class="sfg-panel-head">
@@ -501,7 +554,7 @@ export class StarforgeGmcModal {
           </section>
 
           <!-- Tab 2: Stellar IMF vs Chabrier/Kroupa -->
-          <section class="sfg-pane" data-sfg-pane="imf" role="tabpanel">
+          <section id="sfg-pane-imf" class="sfg-pane" data-sfg-pane="imf" role="tabpanel" aria-labelledby="sfg-tab-imf" aria-hidden="true">
             <div class="sfg-split-main">
               <div class="sfg-panel sfg-panel-canvas">
                 <div class="sfg-panel-head">
@@ -525,7 +578,7 @@ export class StarforgeGmcModal {
           </section>
 
           <!-- Tab 3: Column-Density N-PDF & Virial State -->
-          <section class="sfg-pane" data-sfg-pane="npdf" role="tabpanel">
+          <section id="sfg-pane-npdf" class="sfg-pane" data-sfg-pane="npdf" role="tabpanel" aria-labelledby="sfg-tab-npdf" aria-hidden="true">
             <div class="sfg-split-main">
               <div class="sfg-panel sfg-panel-canvas">
                 <div class="sfg-panel-head">
@@ -549,7 +602,7 @@ export class StarforgeGmcModal {
           </section>
 
           <!-- Tab 4: SFE(t), Feedback Budget & Data Access -->
-          <section class="sfg-pane" data-sfg-pane="sfe" role="tabpanel">
+          <section id="sfg-pane-sfe" class="sfg-pane" data-sfg-pane="sfe" role="tabpanel" aria-labelledby="sfg-tab-sfe" aria-hidden="true">
             <div class="sfg-split-even">
               <div class="sfg-panel sfg-panel-sfe-col">
                 <div class="sfg-panel-head">
@@ -605,24 +658,40 @@ export class StarforgeGmcModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.unbindBackdropGuard = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-sfg-close]')?.addEventListener('click', () => this.close());
 
     this.presetSelectEl.addEventListener('change', () => {
-      this.presetId = this.presetSelectEl.value;
+      if (this.destroyed) return;
+      const candidate = this.presetSelectEl.value;
+      if (!STARFORGE_PRESET_IDS.has(candidate)) {
+        this.presetSelectEl.value = this.presetId;
+        return;
+      }
+      this.presetId = candidate;
       uisfx.play('click');
       void this.fetchAnalysis();
     });
 
     this.epochSliderEl.addEventListener('input', () => {
-      this.tOverTff = Number(this.epochSliderEl.value);
+      if (this.destroyed) return;
+      const rawStr = this.epochSliderEl.value.trim();
+      const raw = Number(rawStr);
+      if (!rawStr || !Number.isFinite(raw)) {
+        this.epochSliderEl.value = this.tOverTff.toFixed(2);
+        return;
+      }
+      const next = clampEpoch(raw, this.tOverTff);
+      this.tOverTff = next;
+      if (raw !== next) {
+        this.epochSliderEl.value = next.toFixed(2);
+      }
       this.epochValEl.textContent = this.tOverTff.toFixed(2);
       if (this.sliderTimer !== null) window.clearTimeout(this.sliderTimer);
       this.sliderTimer = window.setTimeout(() => {
         this.sliderTimer = null;
+        if (this.destroyed || !this.openState) return;
         void this.fetchAnalysis();
       }, 90);
     });
@@ -630,58 +699,109 @@ export class StarforgeGmcModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-sfg-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const next = btn.dataset.sfgTab as StarforgeTabId;
-        this.setActiveTab(next);
+        if (STARFORGE_TAB_IDS.has(next)) {
+          this.setActiveTab(next);
+        }
       });
     });
 
     this.el.querySelector<HTMLInputElement>('[data-sfg-toggle="sinks"]')?.addEventListener('change', (e) => {
+      if (this.destroyed) return;
       this.showSinks = (e.currentTarget as HTMLInputElement).checked;
       this.drawColumnMap();
     });
 
     this.el.querySelector<HTMLInputElement>('[data-sfg-toggle="jets"]')?.addEventListener('change', (e) => {
+      if (this.destroyed) return;
       this.showJets = (e.currentTarget as HTMLInputElement).checked;
       this.drawColumnMap();
     });
 
     this.cmapSelectEl.addEventListener('change', () => {
-      this.cmap = this.cmapSelectEl.value as StarforgeColormapId;
+      if (this.destroyed) return;
+      const next = this.cmapSelectEl.value as StarforgeColormapId;
+      if (!STARFORGE_COLORMAPS.has(next)) {
+        this.cmapSelectEl.value = this.cmap;
+        return;
+      }
+      this.cmap = next;
       this.drawColumnMap();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-sfg-export]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const fmt = btn.dataset.sfgExport as 'csv' | 'latex' | 'bibtex';
-        void this.handleExport(fmt);
+        if (fmt === 'csv' || fmt === 'latex' || fmt === 'bibtex') {
+          void this.handleExport(fmt);
+        }
+      });
+    });
+
+    this.dataGuideEl.addEventListener('click', (e) => {
+      if (this.destroyed) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || typeof target.closest !== 'function') return;
+      if (!target.closest('[data-sfg-copy-snippet]')) return;
+      const snippet = this.data?.data_guide?.python_snippet;
+      if (typeof snippet !== 'string' || snippet.length === 0) return;
+      void copyText(snippet).then((ok) => {
+        if (this.destroyed || !this.openState) return;
+        if (ok) {
+          uisfx.play('select');
+          this.opts.onNotify?.('Copied starforge-tools snippet', 'Ready to paste in terminal');
+        } else {
+          this.opts.onNotify?.('Copy failed', 'Clipboard unavailable');
+        }
       });
     });
 
     this.mapCanvasEl.addEventListener('mousemove', (e) => this.handleMapHover(e));
     this.mapCanvasEl.addEventListener('mouseleave', () => {
-      if (!this.data) return;
-      this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${this.data.column_map.mean_log10_nh2.toFixed(2)} cm^-2, ${this.data.sinks.length} PartType5 sinks shown`);
+      if (!this.data?.column_map) return;
+      const sinkCount = Array.isArray(this.data.sinks) ? this.data.sinks.length : 0;
+      this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${safeFixed(this.data.column_map.mean_log10_nh2, 2)} cm^-2, ${sinkCount} PartType5 sinks shown`);
     });
   }
 
+  private scheduleRedraw(): void {
+    if (this.redrawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.redrawRafId = requestAnimationFrame(() => {
+        this.redrawRafId = null;
+        if (this.destroyed || !this.openState) return;
+        this.redrawActiveCanvas();
+      });
+    } else if (!this.destroyed && this.openState) {
+      this.redrawActiveCanvas();
+    }
+  }
+
   setActiveTab(tab: StarforgeTabId): void {
+    if (this.destroyed || !STARFORGE_TAB_IDS.has(tab)) return;
     this.activeTab = tab;
     uisfx.play('click');
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-sfg-tab]')), (b) => b.dataset.sfgTab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-sfg-pane]').forEach((p) => {
-      p.classList.toggle('active', p.dataset.sfgPane === tab);
+      const active = p.dataset.sfgPane === tab;
+      p.classList.toggle('active', active);
+      p.setAttribute('aria-hidden', active ? 'false' : 'true');
     });
-    requestAnimationFrame(() => this.redrawActiveCanvas());
+    this.scheduleRedraw();
   }
 
   open(initialPreset?: string): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (initialPreset) {
+    if (this.destroyed) return;
+    if (initialPreset && STARFORGE_PRESET_IDS.has(initialPreset)) {
       this.presetId = initialPreset;
       this.presetSelectEl.value = initialPreset;
     }
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     if (store.get().colorblindSafe) {
       this.cmap = 'cividis';
       this.cmapSelectEl.value = 'cividis';
@@ -689,7 +809,7 @@ export class StarforgeGmcModal {
     this.attachResizeObserver();
     uisfx.play('popover-open');
     void this.fetchAnalysis();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -710,7 +830,11 @@ export class StarforgeGmcModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this._unbindRovingTablists();
+    this.unbindBackdropGuard?.();
+    this.unbindBackdropGuard = null;
     this.openState = false;
     this.cancelPendingRequests();
     this.detachResizeObserver();
@@ -730,9 +854,17 @@ export class StarforgeGmcModal {
       window.clearTimeout(this.sliderTimer);
       this.sliderTimer = null;
     }
+    if (this.redrawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
+    }
     if (this.abortCtrl) {
       this.abortCtrl.abort();
       this.abortCtrl = null;
+    }
+    if (this.exportAbortCtrl) {
+      this.exportAbortCtrl.abort();
+      this.exportAbortCtrl = null;
     }
     this.reqSeq += 1;
   }
@@ -755,11 +887,13 @@ export class StarforgeGmcModal {
   }
 
   private async fetchAnalysis(): Promise<void> {
+    if (this.destroyed) return;
     if (this.abortCtrl) this.abortCtrl.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Computing...';
+    this.statusEl.removeAttribute?.('data-state');
 
     try {
       const resp = await fetch(`${API_BASE}/api/starforge/analyze`, {
@@ -767,101 +901,134 @@ export class StarforgeGmcModal {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           preset_id: this.presetId,
-          t_over_tff: this.tOverTff,
+          t_over_tff: clampEpoch(this.tOverTff),
           grid_size: 64,
         }),
         signal: ctrl.signal,
       });
+      if (this.destroyed || !this.openState || ctrl.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const payload = (await resp.json()) as StarforgeAnalyzeResponse;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (this.destroyed || !this.openState || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (!payload || typeof payload !== 'object') {
+        throw new Error('Invalid STARFORGE response');
+      }
       this.data = payload;
-      this.statusEl.textContent = `${payload.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${safeFixed(payload.elapsed_ms, 1, '0.0')} ms`;
       this.renderDataPanels();
-      requestAnimationFrame(() => this.redrawActiveCanvas());
+      this.scheduleRedraw();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
+      if (this.destroyed || !this.openState || ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
       this.statusEl.textContent = 'Error';
-      this.opts.onNotify?.('STARFORGE GMC request failed', String(err));
+      this.statusEl.setAttribute?.('data-state', 'error');
+      const msg = err instanceof Error ? err.message : String(err);
+      this.opts.onNotify?.('STARFORGE GMC request failed', msg);
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed || !this.openState) return;
+    if (format !== 'csv' && format !== 'latex' && format !== 'bibtex') return;
+    if (this.exportAbortCtrl) this.exportAbortCtrl.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/starforge/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           preset_id: this.presetId,
-          t_over_tff: this.tOverTff,
+          t_over_tff: clampEpoch(this.tOverTff),
           format,
         }),
+        signal: ctrl.signal,
       });
+      if (this.destroyed || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as {
-        filename: string;
+        filename?: string;
         csv?: string | null;
         apj_latex?: string | null;
         bibtex?: string | null;
       };
-      if (format === 'csv' && json.csv) {
-        downloadBlob(json.filename, new Blob([json.csv], { type: 'text/csv;charset=utf-8' }));
+      if (this.destroyed || !this.openState || ctrl.signal.aborted) return;
+      if (!json || typeof json !== 'object') throw new Error('Invalid export payload');
+      const safeName = sanitizeExportFilename(json.filename, `starforge_gmc.${format === 'csv' ? 'csv' : format === 'latex' ? 'tex' : 'bib'}`);
+      if (format === 'csv' && typeof json.csv === 'string' && json.csv.length > 0) {
+        downloadBlob(safeName, new Blob([json.csv], { type: 'text/csv;charset=utf-8' }));
         uisfx.play('select');
-        this.opts.onNotify?.('Downloaded STARFORGE CSV', json.filename);
-      } else if (format === 'latex' && json.apj_latex) {
-        await copyText(json.apj_latex);
-        uisfx.play('select');
-        this.opts.onNotify?.('Copied ApJ deluxetable* LaTeX', json.filename);
-      } else if (format === 'bibtex' && json.bibtex) {
-        await copyText(json.bibtex);
-        uisfx.play('select');
-        this.opts.onNotify?.('Copied STARFORGE BibTeX (CC-BY 4.0)', 'Grudic+21/22, Guszejnov+21/22');
+        this.opts.onNotify?.('Downloaded STARFORGE CSV', safeName);
+      } else if (format === 'latex' && typeof json.apj_latex === 'string' && json.apj_latex.length > 0) {
+        const ok = await copyText(json.apj_latex);
+        if (this.destroyed || !this.openState || ctrl.signal.aborted) return;
+        if (ok) {
+          uisfx.play('select');
+          this.opts.onNotify?.('Copied ApJ deluxetable* LaTeX', safeName);
+        } else {
+          this.opts.onNotify?.('Copy failed', 'Clipboard unavailable');
+        }
+      } else if (format === 'bibtex' && typeof json.bibtex === 'string' && json.bibtex.length > 0) {
+        const ok = await copyText(json.bibtex);
+        if (this.destroyed || !this.openState || ctrl.signal.aborted) return;
+        if (ok) {
+          uisfx.play('select');
+          this.opts.onNotify?.('Copied STARFORGE BibTeX (CC-BY 4.0)', 'Grudic+21/22, Guszejnov+21/22');
+        } else {
+          this.opts.onNotify?.('Copy failed', 'Clipboard unavailable');
+        }
+      } else {
+        throw new Error('Empty export payload');
       }
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if (this.destroyed || !this.openState || ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError') return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.opts.onNotify?.('Export failed', msg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderDataPanels(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !d.preset || !d.virial || !d.imf || !d.npdf || !d.feedback || !d.column_map) return;
 
     // 1. KPI Strip
+    const mCloudScaled = Number.isFinite(d.preset.m_cloud_msun) ? (d.preset.m_cloud_msun / 1e4).toFixed(1) : null;
     const kpis: Array<{ label: string; value: string; sub: string; tone?: string }> = [
       {
         label: formatMathHtml('Cloud Mass $M_{\\rm cloud}$'),
-        value: formatMathHtml(`$${(d.preset.m_cloud_msun / 1e4).toFixed(1)}\\times 10^4\\,M_\\odot$`),
-        sub: `${d.preset.r_cloud_pc.toFixed(0)} pc radius, ${d.preset.min_spatial_res_au.toFixed(0)} AU min`,
+        value: mCloudScaled !== null ? formatMathHtml(`$${mCloudScaled}\\times 10^4\\,M_\\odot$`) : '—',
+        sub: `${safeFixed(d.preset.r_cloud_pc, 0)} pc radius, ${safeFixed(d.preset.min_spatial_res_au, 0)} AU min`,
       },
       {
         label: formatMathHtml('Virial Param. $\\alpha_{\\rm vir}$'),
-        value: d.virial.alpha_vir.toFixed(2),
-        sub: formatMathHtml(`$\\sigma_{1\\mathrm{D}} = ${d.virial.sigma_1d_kms.toFixed(2)}$ km s$^{-1}$`),
-        tone: d.virial.alpha_vir > 2.4 ? 'warn' : 'ok',
+        value: safeFixed(d.virial.alpha_vir, 2),
+        sub: formatMathHtml(`$\\sigma_{1\\mathrm{D}} = ${safeFixed(d.virial.sigma_1d_kms, 2)}$ km s$^{-1}$`),
+        tone: Number.isFinite(d.virial.alpha_vir) && d.virial.alpha_vir > 2.4 ? 'warn' : 'ok',
       },
       {
         label: formatMathHtml('Star Form. Eff. $\\mathrm{SFE}(t)$'),
-        value: `${(d.sfe_current * 100).toFixed(2)}%`,
-        sub: `${d.imf.n_stars_total.toLocaleString()} sinks (${d.t_myr.toFixed(2)} Myr)`,
+        value: `${safeScaledFixed(d.sfe_current, 100, 2)}%`,
+        sub: `${safeRoundLocale(d.imf.n_stars_total)} sinks (${safeFixed(d.t_myr, 2)} Myr)`,
       },
       {
         label: formatMathHtml('IMF Peak $M_{\\rm peak}$'),
-        value: formatMathHtml(`$${d.imf.m_peak_msun.toFixed(2)}\\,M_\\odot$`),
-        sub: formatMathHtml(`Chabrier $D_{\\rm KS} = ${d.imf.ks_d_chabrier05.toFixed(3)}$`),
+        value: formatMathHtml(`$${safeFixed(d.imf.m_peak_msun, 2)}\\,M_\\odot$`),
+        sub: formatMathHtml(`Chabrier $D_{\\rm KS} = ${safeFixed(d.imf.ks_d_chabrier05, 3)}$`),
       },
       {
         label: formatMathHtml('$N$-PDF $\\sigma_{\\ln\\Sigma}$ / $\\alpha_{\\rm tail}$'),
-        value: `${d.npdf.sigma_ln_sigma.toFixed(2)} / ${d.npdf.powerlaw_alpha.toFixed(2)}`,
-        sub: formatMathHtml(`$f(>10^{22}) = ${(d.npdf.dense_mass_fraction_1e22 * 100).toFixed(1)}\\%$`),
+        value: `${safeFixed(d.npdf.sigma_ln_sigma, 2)} / ${safeFixed(d.npdf.powerlaw_alpha, 2)}`,
+        sub: formatMathHtml(`$f(>10^{22}) = ${safeScaledFixed(d.npdf.dense_mass_fraction_1e22, 100, 1)}\\%$`),
       },
       {
         label: formatMathHtml('Jet $\\dot{P}_{\\rm jet}$ / $\\log_{10} Q_0$'),
         value: d.preset.jets_enabled ? fmtSci(d.feedback.p_dot_jet_msun_kms_myr, 1) : 'OFF',
-        sub: formatMathHtml(`$\\log_{10} Q_0 = ${d.feedback.log10_q0_ionizing_s1.toFixed(1)}$ s$^{-1}$`),
+        sub: formatMathHtml(`$\\log_{10} Q_0 = ${safeFixed(d.feedback.log10_q0_ionizing_s1, 1)}$ s$^{-1}$`),
       },
     ];
     this.kpiStripEl.innerHTML = kpis
@@ -876,7 +1043,8 @@ export class StarforgeGmcModal {
       .join('');
 
     // 2. Scale Ladder
-    this.ladderEl.innerHTML = d.scale_ladder
+    const ladder = Array.isArray(d.scale_ladder) ? d.scale_ladder : [];
+    this.ladderEl.innerHTML = ladder
       .map(
         (tier) => `
       <div class="sfg-ladder-row${tier.is_starforge ? ' is-active' : ''}">
@@ -885,7 +1053,7 @@ export class StarforgeGmcModal {
           <span class="sfg-ladder-range mono">${escapeHtml(tier.spatial_range)}</span>
         </div>
         <div class="sfg-ladder-meta">
-          <span>${escapeHtml(tier.suites.join(', '))}</span>
+          <span>${escapeHtml(Array.isArray(tier.suites) ? tier.suites.join(', ') : '')}</span>
           <span class="sfg-sep-bar" aria-hidden="true"></span>
           <span>${escapeHtml(tier.mass_resolution)}</span>
         </div>
@@ -895,26 +1063,28 @@ export class StarforgeGmcModal {
 
     // 3. Schema Inspector
     const sc = d.schema_inspection;
+    const pt0 = sc && Array.isArray(sc.part_type0_resolved) ? sc.part_type0_resolved : [];
+    const pt5 = sc && Array.isArray(sc.part_type5_resolved) ? sc.part_type5_resolved : [];
     this.schemaEl.innerHTML = `
       <div class="sfg-schema-head">
-        <span class="mono">${escapeHtml(sc.detected_code)}</span>
-        <span class="sfg-schema-pct mono">${sc.schema_completeness_pct.toFixed(0)}% complete</span>
+        <span class="mono">${escapeHtml(sc?.detected_code ?? '')}</span>
+        <span class="sfg-schema-pct mono">${safeFixed(sc?.schema_completeness_pct, 0)}% complete</span>
       </div>
       <div class="sfg-schema-units">
-        <span>Length: ${escapeHtml(sc.length_unit_label)}</span>
-        <span>Mass: ${escapeHtml(sc.mass_unit_label)}</span>
+        <span>Length: ${escapeHtml(sc?.length_unit_label ?? '')}</span>
+        <span>Mass: ${escapeHtml(sc?.mass_unit_label ?? '')}</span>
       </div>
       <div class="sfg-schema-cols">
         <div>
           <div class="sfg-schema-group-title">PartType0 (Molecular Gas)</div>
-          <div class="sfg-chip-wrap">${sc.part_type0_resolved
-            .map((f) => `<span class="sfg-field-chip mono">${escapeHtml(f.replace('PartType0/', ''))}</span>`)
+          <div class="sfg-chip-wrap">${pt0
+            .map((f) => `<span class="sfg-field-chip mono">${escapeHtml(String(f).replace('PartType0/', ''))}</span>`)
             .join('')}</div>
         </div>
         <div>
           <div class="sfg-schema-group-title">PartType5 (Sinks / Protostars)</div>
-          <div class="sfg-chip-wrap">${sc.part_type5_resolved
-            .map((f) => `<span class="sfg-field-chip sfg-chip-sink mono">${escapeHtml(f.replace('PartType5/', ''))}</span>`)
+          <div class="sfg-chip-wrap">${pt5
+            .map((f) => `<span class="sfg-field-chip sfg-chip-sink mono">${escapeHtml(String(f).replace('PartType5/', ''))}</span>`)
             .join('')}</div>
         </div>
       </div>
@@ -923,14 +1093,14 @@ export class StarforgeGmcModal {
     // 4. IMF Stats Scorecard
     const imf = d.imf;
     this.imfStatsEl.innerHTML = `
-      <div class="sfg-preset-note">${escapeHtml(d.preset.description)}</div>
+      <div class="sfg-preset-note">${escapeHtml(d.preset.description ?? '')}</div>
       <div class="sfg-kv-grid">
-        <div class="sfg-kv"><span>Total Sink Stars (${formatMathHtml('$N_\\star$')})</span><strong class="mono">${imf.n_stars_total.toLocaleString()}</strong></div>
-        <div class="sfg-kv"><span>Total Stellar Mass (${formatMathHtml('$M_\\star$')})</span><strong class="mono">${imf.m_stars_total_msun.toFixed(1)} M<sub>&odot;</sub></strong></div>
-        <div class="sfg-kv"><span>IMF Peak Mass (${formatMathHtml('$M_{\\rm peak}$')})</span><strong class="mono">${imf.m_peak_msun.toFixed(2)} M<sub>&odot;</sub></strong></div>
-        <div class="sfg-kv"><span>Median / Mean Mass</span><strong class="mono">${imf.m_median_msun.toFixed(2)} / ${imf.m_mean_msun.toFixed(2)} M<sub>&odot;</sub></strong></div>
-        <div class="sfg-kv"><span>Most Massive O-Star (${formatMathHtml('$M_{\\max}$')})</span><strong class="mono">${imf.m_max_msun.toFixed(1)} M<sub>&odot;</sub></strong></div>
-        <div class="sfg-kv"><span>High-Mass Slope (${formatMathHtml('$\\Gamma_{\\rm high}$')})</span><strong class="mono">${imf.high_mass_slope_gamma.toFixed(2)} (Salpeter = -1.35)</strong></div>
+        <div class="sfg-kv"><span>Total Sink Stars (${formatMathHtml('$N_\\star$')})</span><strong class="mono">${safeRoundLocale(imf.n_stars_total)}</strong></div>
+        <div class="sfg-kv"><span>Total Stellar Mass (${formatMathHtml('$M_\\star$')})</span><strong class="mono">${safeFixed(imf.m_stars_total_msun, 1)} M<sub>&odot;</sub></strong></div>
+        <div class="sfg-kv"><span>IMF Peak Mass (${formatMathHtml('$M_{\\rm peak}$')})</span><strong class="mono">${safeFixed(imf.m_peak_msun, 2)} M<sub>&odot;</sub></strong></div>
+        <div class="sfg-kv"><span>Median / Mean Mass</span><strong class="mono">${safeFixed(imf.m_median_msun, 2)} / ${safeFixed(imf.m_mean_msun, 2)} M<sub>&odot;</sub></strong></div>
+        <div class="sfg-kv"><span>Most Massive O-Star (${formatMathHtml('$M_{\\max}$')})</span><strong class="mono">${safeFixed(imf.m_max_msun, 1)} M<sub>&odot;</sub></strong></div>
+        <div class="sfg-kv"><span>High-Mass Slope (${formatMathHtml('$\\Gamma_{\\rm high}$')})</span><strong class="mono">${safeFixed(imf.high_mass_slope_gamma, 2)} (Salpeter = -1.35)</strong></div>
       </div>
       <table class="sfg-mini-table">
         <thead>
@@ -944,41 +1114,47 @@ export class StarforgeGmcModal {
         <tbody>
           <tr>
             <td>Chabrier (2005)</td>
-            <td class="mono">${imf.ks_d_chabrier05.toFixed(4)}</td>
-            <td class="mono">${imf.ks_p_chabrier05.toFixed(3)}</td>
-            <td class="mono">${imf.chi2_red_chabrier05.toFixed(2)}</td>
+            <td class="mono">${safeFixed(imf.ks_d_chabrier05, 4)}</td>
+            <td class="mono">${safeFixed(imf.ks_p_chabrier05, 3)}</td>
+            <td class="mono">${safeFixed(imf.chi2_red_chabrier05, 2)}</td>
           </tr>
           <tr>
             <td>Kroupa (2001)</td>
-            <td class="mono">${imf.ks_d_kroupa01.toFixed(4)}</td>
-            <td class="mono">${imf.ks_p_kroupa01.toFixed(3)}</td>
-            <td class="mono">${imf.chi2_red_kroupa01.toFixed(2)}</td>
+            <td class="mono">${safeFixed(imf.ks_d_kroupa01, 4)}</td>
+            <td class="mono">${safeFixed(imf.ks_p_kroupa01, 3)}</td>
+            <td class="mono">${safeFixed(imf.chi2_red_kroupa01, 2)}</td>
           </tr>
         </tbody>
       </table>
-      <div class="sfg-ref-foot">Calibrated preset source: ${escapeHtml(d.preset.reference)}</div>
+      <div class="sfg-ref-foot">Calibrated preset source: ${escapeHtml(d.preset.reference ?? '')}</div>
     `;
 
     // 5. Virial & Energy Balance Card
     const v = d.virial;
-    const eMax = Math.max(v.e_kin_erg, v.e_grav_abs_erg, v.e_mag_erg, v.e_th_erg, 1.0);
+    const eMax = Math.max(
+      finiteOr(v.e_kin_erg),
+      finiteOr(v.e_grav_abs_erg),
+      finiteOr(v.e_mag_erg),
+      finiteOr(v.e_th_erg),
+      1.0,
+    );
     const energyRows = [
-      { label: formatMathHtml('Kinetic $E_{\\rm kin}$'), val: v.e_kin_erg, color: '#38bdf8' },
-      { label: formatMathHtml('Gravitational $|E_{\\rm grav}|$'), val: v.e_grav_abs_erg, color: '#f59e0b' },
-      { label: formatMathHtml('Magnetic $E_{\\rm mag}$'), val: v.e_mag_erg, color: '#a855f7' },
-      { label: formatMathHtml('Thermal $E_{\\rm th}$'), val: v.e_th_erg, color: '#34d399' },
+      { label: formatMathHtml('Kinetic $E_{\\rm kin}$'), val: finiteOr(v.e_kin_erg), color: '#38bdf8' },
+      { label: formatMathHtml('Gravitational $|E_{\\rm grav}|$'), val: finiteOr(v.e_grav_abs_erg), color: '#f59e0b' },
+      { label: formatMathHtml('Magnetic $E_{\\rm mag}$'), val: finiteOr(v.e_mag_erg), color: '#a855f7' },
+      { label: formatMathHtml('Thermal $E_{\\rm th}$'), val: finiteOr(v.e_th_erg), color: '#34d399' },
     ];
     this.virialCardEl.innerHTML = `
-      <div class="sfg-regime-banner" role="status" aria-live="polite">${escapeHtml(v.virial_regime)}</div>
+      <div class="sfg-regime-banner" role="status" aria-live="polite">${escapeHtml(v.virial_regime ?? '')}</div>
       <div class="sfg-kv-grid">
-        <div class="sfg-kv"><span>${formatMathHtml('$\\alpha_{\\rm vir} = 5\\sigma_{1\\mathrm{D}}^2 R/(GM)$')}</span><strong class="mono">${v.alpha_vir.toFixed(3)}</strong></div>
-        <div class="sfg-kv"><span>${formatMathHtml('$\\sigma_{1\\mathrm{D}}$ / $\\sigma_{3\\mathrm{D}}$')}</span><strong class="mono">${v.sigma_1d_kms.toFixed(2)} / ${v.sigma_3d_kms.toFixed(2)} km/s</strong></div>
-        <div class="sfg-kv"><span>${formatMathHtml('Sonic Mach $M_s$ ($c_s$)')}</span><strong class="mono">${v.mach_sonic.toFixed(1)} (${v.c_s_kms.toFixed(2)} km/s)</strong></div>
-        <div class="sfg-kv"><span>${formatMathHtml('Alfvén Mach $M_A$ ($v_A$)')}</span><strong class="mono">${v.mach_alfven.toFixed(2)} (${v.v_alfven_kms.toFixed(2)} km/s)</strong></div>
-        <div class="sfg-kv"><span>${formatMathHtml('$t_{\\rm ff}$ / $t_{\\rm cross}$')}</span><strong class="mono">${v.t_ff_myr.toFixed(2)} / ${v.t_cross_myr.toFixed(2)} Myr</strong></div>
-        <div class="sfg-kv"><span>${formatMathHtml('Jeans Mass $M_J$ / $\\bar{n}_{\\rm H₂}$')}</span><strong class="mono">${v.jeans_mass_msun.toFixed(1)} M<sub>&odot;</sub> / ${v.mean_nh2_cm3.toFixed(0)} cm<sup>&minus;3</sup></strong></div>
-        <div class="sfg-kv"><span>${formatMathHtml('Turbulent Width $\\sigma_{\\ln\\Sigma}$')}</span><strong class="mono">${d.npdf.sigma_ln_sigma.toFixed(3)}</strong></div>
-        <div class="sfg-kv"><span>${formatMathHtml('Power-Law Tail $\\alpha_{\\rm tail}$')}</span><strong class="mono">${d.npdf.powerlaw_alpha.toFixed(2)} (at log N = ${d.npdf.transition_log10_nh2.toFixed(2)})</strong></div>
+        <div class="sfg-kv"><span>${formatMathHtml('$\\alpha_{\\rm vir} = 5\\sigma_{1\\mathrm{D}}^2 R/(GM)$')}</span><strong class="mono">${safeFixed(v.alpha_vir, 3)}</strong></div>
+        <div class="sfg-kv"><span>${formatMathHtml('$\\sigma_{1\\mathrm{D}}$ / $\\sigma_{3\\mathrm{D}}$')}</span><strong class="mono">${safeFixed(v.sigma_1d_kms, 2)} / ${safeFixed(v.sigma_3d_kms, 2)} km/s</strong></div>
+        <div class="sfg-kv"><span>${formatMathHtml('Sonic Mach $M_s$ ($c_s$)')}</span><strong class="mono">${safeFixed(v.mach_sonic, 1)} (${safeFixed(v.c_s_kms, 2)} km/s)</strong></div>
+        <div class="sfg-kv"><span>${formatMathHtml('Alfvén Mach $M_A$ ($v_A$)')}</span><strong class="mono">${safeFixed(v.mach_alfven, 2)} (${safeFixed(v.v_alfven_kms, 2)} km/s)</strong></div>
+        <div class="sfg-kv"><span>${formatMathHtml('$t_{\\rm ff}$ / $t_{\\rm cross}$')}</span><strong class="mono">${safeFixed(v.t_ff_myr, 2)} / ${safeFixed(v.t_cross_myr, 2)} Myr</strong></div>
+        <div class="sfg-kv"><span>${formatMathHtml('Jeans Mass $M_J$ / $\\bar{n}_{\\rm H₂}$')}</span><strong class="mono">${safeFixed(v.jeans_mass_msun, 1)} M<sub>&odot;</sub> / ${safeFixed(v.mean_nh2_cm3, 0)} cm<sup>&minus;3</sup></strong></div>
+        <div class="sfg-kv"><span>${formatMathHtml('Turbulent Width $\\sigma_{\\ln\\Sigma}$')}</span><strong class="mono">${safeFixed(d.npdf.sigma_ln_sigma, 3)}</strong></div>
+        <div class="sfg-kv"><span>${formatMathHtml('Power-Law Tail $\\alpha_{\\rm tail}$')}</span><strong class="mono">${safeFixed(d.npdf.powerlaw_alpha, 2)} (at log N = ${safeFixed(d.npdf.transition_log10_nh2, 2)})</strong></div>
       </div>
       <div class="sfg-energy-bars">
         <div class="sfg-subhead">Cloud Energy Partition (erg)</div>
@@ -987,7 +1163,7 @@ export class StarforgeGmcModal {
             (r) => `
           <div class="sfg-bar-row">
             <span class="sfg-bar-lbl">${r.label}</span>
-            <div class="sfg-bar-track"><div class="sfg-bar-fill" style="width:${Math.max(4, (100 * r.val) / eMax).toFixed(1)}%;background:${r.color}"></div></div>
+            <div class="sfg-bar-track"><div class="sfg-bar-fill" style="width:${Math.max(4, Math.min(100, (100 * Math.max(0, r.val)) / eMax)).toFixed(1)}%;background:${r.color}"></div></div>
             <span class="sfg-bar-val mono">${fmtSci(r.val, 2)}</span>
           </div>`,
           )
@@ -997,6 +1173,7 @@ export class StarforgeGmcModal {
 
     // 6. Feedback Budget Bars
     const fb = d.feedback;
+    const fbChannels = Array.isArray(fb.channels) ? fb.channels : [];
     const chColors: Record<string, string> = {
       jets: '#38bdf8',
       hii: '#f59e0b',
@@ -1006,40 +1183,48 @@ export class StarforgeGmcModal {
     };
     this.feedbackBarsEl.innerHTML = `
       <div class="sfg-fb-summary">
-        <span>Dispersal Ratio ${formatMathHtml('$P_{\\rm fb}/P_{\\rm bind}$')}: <strong class="mono">${fb.dispersal_ratio.toFixed(2)}</strong></span>
+        <span>Dispersal Ratio ${formatMathHtml('$P_{\\rm fb}/P_{\\rm bind}$')}: <strong class="mono">${safeFixed(fb.dispersal_ratio, 2)}</strong></span>
         <span class="sfg-sep-bar" aria-hidden="true"></span>
-        <span>${formatMathHtml('$f_{\\rm HII}$')}: <strong class="mono">${(fb.f_hii_ionized * 100).toFixed(1)}%</strong></span>
+        <span>${formatMathHtml('$f_{\\rm HII}$')}: <strong class="mono">${safeScaledFixed(fb.f_hii_ionized, 100, 1)}%</strong></span>
         <span class="sfg-sep-bar" aria-hidden="true"></span>
-        <span>SNe: <strong class="mono">${fb.n_supernovae}</strong></span>
+        <span>SNe: <strong class="mono">${safeRoundLocale(fb.n_supernovae)}</strong></span>
       </div>
-      ${fb.channels
+      ${fbChannels
         .map(
-          (ch) => `
-        <div class="sfg-bar-row${ch.active ? '' : ' is-disabled'}" data-tooltip="${escapeHtml(ch.physical_role)}">
-          <span class="sfg-bar-lbl">${escapeHtml(ch.label)}${ch.active ? '' : ' (Off)'}</span>
-          <div class="sfg-bar-track"><div class="sfg-bar-fill" style="width:${Math.max(ch.active ? 3 : 0, ch.momentum_share_pct).toFixed(1)}%;background:${chColors[ch.id] ?? '#94a3b8'}"></div></div>
-          <span class="sfg-bar-val mono">${ch.momentum_share_pct.toFixed(1)}%</span>
-        </div>`,
+          (ch) => {
+            const pct = clampFinite(ch.momentum_share_pct, 0, 100, 0);
+            return `
+        <div class="sfg-bar-row${ch.active ? '' : ' is-disabled'}" data-tooltip="${escapeHtml(ch.physical_role ?? '')}">
+          <span class="sfg-bar-lbl">${escapeHtml(ch.label ?? '')}${ch.active ? '' : ' (Off)'}</span>
+          <div class="sfg-bar-track"><div class="sfg-bar-fill" style="width:${Math.max(ch.active ? 3 : 0, pct).toFixed(1)}%;background:${chColors[ch.id] ?? '#94a3b8'}"></div></div>
+          <span class="sfg-bar-val mono">${safeFixed(ch.momentum_share_pct, 1)}%</span>
+        </div>`;
+          },
         )
         .join('')}
     `;
 
     // 7. Data Access & CC-BY 4.0 Guide
     const g = d.data_guide;
+    const docsHref = safeHttpUrl(g?.docs_url);
+    const archives = g && Array.isArray(g.archives) ? g.archives : [];
+    const citations = g && Array.isArray(g.primary_citations) ? g.primary_citations : [];
     this.dataGuideEl.innerHTML = `
       <div class="sfg-guide-card">
         <div class="sfg-guide-label">CC-BY 4.0 Attribution Requirement</div>
-        <div class="sfg-guide-attr">${escapeHtml(g.attribution_cc_by_4)}</div>
-        <div class="sfg-guide-text">${escapeHtml(g.license)}</div>
+        <div class="sfg-guide-attr">${escapeHtml(g?.attribution_cc_by_4 ?? '')}</div>
+        <div class="sfg-guide-text">${escapeHtml(g?.license ?? '')}</div>
       </div>
 
       <div class="sfg-guide-card">
         <div class="sfg-guide-label">Public Archives &amp; starforge-tools</div>
         <div class="sfg-guide-link-row">
-          <a href="${escapeHtml(g.docs_url)}" target="_blank" rel="noopener noreferrer" class="sfg-doc-link">starforge-tools Get Data Documentation ↗</a>
+          ${docsHref
+            ? `<a href="${escapeHtml(docsHref)}" target="_blank" rel="noopener noreferrer" class="sfg-doc-link">starforge-tools Get Data Documentation ↗</a>`
+            : '<span class="sfg-guide-text">starforge-tools documentation URL unavailable</span>'}
         </div>
         <ul class="sfg-guide-list">
-          ${g.archives.map((a) => `<li>${escapeHtml(a)}</li>`).join('')}
+          ${archives.map((a) => `<li>${escapeHtml(a)}</li>`).join('')}
         </ul>
       </div>
 
@@ -1048,26 +1233,20 @@ export class StarforgeGmcModal {
           <span class="sfg-guide-label">Quick Fetch &amp; Local BYO HDF5 Workflow</span>
           <button type="button" class="sfg-copy-chip" data-sfg-copy-snippet>Copy Snippet</button>
         </div>
-        <pre class="sfg-code-block mono">${escapeHtml(g.python_snippet)}</pre>
-        <div class="sfg-guide-text">${escapeHtml(g.byo_hdf5_note)}</div>
+        <pre class="sfg-code-block mono">${escapeHtml(g?.python_snippet ?? '')}</pre>
+        <div class="sfg-guide-text">${escapeHtml(g?.byo_hdf5_note ?? '')}</div>
       </div>
 
       <div class="sfg-guide-card">
         <div class="sfg-guide-label">Primary STARFORGE References</div>
         <ul class="sfg-guide-list">
-          ${g.primary_citations.map((c) => `<li>${escapeHtml(c)}</li>`).join('')}
+          ${citations.map((c) => `<li>${escapeHtml(c)}</li>`).join('')}
         </ul>
       </div>
     `;
 
-    this.dataGuideEl.querySelector('[data-sfg-copy-snippet]')?.addEventListener('click', () => {
-      void copyText(g.python_snippet).then(() => {
-        uisfx.play('select');
-        this.opts.onNotify?.('Copied starforge-tools snippet', 'Ready to paste in terminal');
-      });
-    });
-
-    this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${d.column_map.mean_log10_nh2.toFixed(2)} cm^-2, ${d.sinks.length} PartType5 sinks shown`);
+    const sinkCount = Array.isArray(d.sinks) ? d.sinks.length : 0;
+    this.mapReadoutEl.innerHTML = formatMathHtml(`Mean $\\log_{10} N_{\\rm H₂}$ = ${safeFixed(d.column_map.mean_log10_nh2, 2)} cm^-2, ${sinkCount} PartType5 sinks shown`);
   }
 
   private redrawActiveCanvas(): void {
@@ -1080,9 +1259,12 @@ export class StarforgeGmcModal {
 
   private setupCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(240, Math.floor(rect.width));
-    const h = Math.max(180, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rawW = Number.isFinite(rect.width) ? rect.width : 0;
+    const rawH = Number.isFinite(rect.height) ? rect.height : 0;
+    const w = Math.max(240, Math.floor(rawW));
+    const h = Math.max(180, Math.floor(rawH));
+    const rawDpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1;
+    const dpr = Math.max(1, Math.min(rawDpr || 1, 2));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -1113,7 +1295,7 @@ export class StarforgeGmcModal {
 
   private drawColumnMap(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d?.column_map || !d.preset) return;
     const setup = this.setupCanvas(this.mapCanvasEl);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1132,48 +1314,56 @@ export class StarforgeGmcModal {
     this.mapDrawBox = { x: ox, y: oy, size };
 
     const map = d.column_map;
-    const n = map.grid_size;
-    const vmin = Math.max(19.5, map.log10_nh2_min);
-    const vmax = Math.max(vmin + 0.5, map.log10_nh2_max);
+    const nRaw = Math.floor(finiteOr(map.grid_size, 0));
+    const n = Math.max(1, Math.min(512, nRaw));
+    const grid = Array.isArray(map.log10_nh2_grid) ? map.log10_nh2_grid : [];
+    const vmin = Math.max(19.5, finiteOr(map.log10_nh2_min, 19.5));
+    const vmax = Math.max(vmin + 0.5, finiteOr(map.log10_nh2_max, vmin + 0.5));
+    const halfPc = Math.max(1e-3, finiteOr(map.half_extent_pc, 10));
+    const sinks = Array.isArray(d.sinks) ? d.sinks : [];
 
     // Render pixel buffer via offscreen canvas for sharp smooth blitting
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
-    const octx = off.getContext('2d')!;
-    const img = octx.createImageData(n, n);
-    for (let iy = 0; iy < n; iy++) {
-      for (let ix = 0; ix < n; ix++) {
-        const val = map.log10_nh2_grid[iy * n + ix] ?? vmin;
-        const t = (val - vmin) / (vmax - vmin);
-        const [r, g, b] = sampleColormapRgb(t, this.cmap);
-        const rowFlip = n - 1 - iy;
-        const idx = (rowFlip * n + ix) * 4;
-        img.data[idx] = r;
-        img.data[idx + 1] = g;
-        img.data[idx + 2] = b;
-        img.data[idx + 3] = 255;
+    const octx = off.getContext('2d');
+    if (octx && nRaw >= 1) {
+      const img = octx.createImageData(n, n);
+      for (let iy = 0; iy < n; iy++) {
+        for (let ix = 0; ix < n; ix++) {
+          const val = finiteOr(grid[iy * n + ix], vmin);
+          const t = (val - vmin) / (vmax - vmin);
+          const [r, g, b] = sampleColormapRgb(t, this.cmap);
+          const rowFlip = n - 1 - iy;
+          const idx = (rowFlip * n + ix) * 4;
+          img.data[idx] = r;
+          img.data[idx + 1] = g;
+          img.data[idx + 2] = b;
+          img.data[idx + 3] = 255;
+        }
       }
+      octx.putImageData(img, 0, 0);
+      ctx.imageSmoothingEnabled = true;
+      ctx.drawImage(off, ox, oy, size, size);
     }
-    octx.putImageData(img, 0, 0);
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(off, ox, oy, size, size);
 
     // Coordinate mapping helper (pc -> canvas px)
-    const halfPc = map.half_extent_pc;
     const toPxX = (xPc: number) => ox + ((xPc + halfPc) / (2 * halfPc)) * size;
     const toPxY = (yPc: number) => oy + ((halfPc - yPc) / (2 * halfPc)) * size;
 
     // Cloud radius R_cloud dashed circle
-    ctx.save();
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
-    ctx.setLineDash([4, 4]);
-    ctx.lineWidth = 1;
-    const rPx = (d.preset.r_cloud_pc / (2 * halfPc)) * size;
-    ctx.beginPath();
-    ctx.arc(ox + size * 0.5, oy + size * 0.5, rPx, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
+    const rCloudPc = finiteOr(d.preset.r_cloud_pc, 0);
+    if (rCloudPc > 0) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
+      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = 1;
+      const rPx = (rCloudPc / (2 * halfPc)) * size;
+      ctx.beginPath();
+      ctx.arc(ox + size * 0.5, oy + size * 0.5, rPx, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Bipolar Protostellar Jets
     if (this.showJets && d.preset.jets_enabled) {
@@ -1181,15 +1371,17 @@ export class StarforgeGmcModal {
       ctx.beginPath();
       ctx.rect(ox, oy, size, size);
       ctx.clip();
-      const jetSinks = d.sinks.filter((s) => s.jet_active).slice(0, 120);
+      const jetSinks = sinks.filter((s) => s && s.jet_active).slice(0, 120);
       for (const s of jetSinks) {
+        if (!Number.isFinite(s.x_pc) || !Number.isFinite(s.y_pc) || !Number.isFinite(s.jet_length_pc)) continue;
+        if (!Array.isArray(s.jet_axis_2d) || !Number.isFinite(s.jet_axis_2d[0]) || !Number.isFinite(s.jet_axis_2d[1])) continue;
         const sx = toPxX(s.x_pc);
         const sy = toPxY(s.y_pc);
         const lenPx = (s.jet_length_pc / (2 * halfPc)) * size;
         const dx = s.jet_axis_2d[0] * lenPx;
         const dy = -s.jet_axis_2d[1] * lenPx;
         ctx.strokeStyle = 'rgba(56, 189, 248, 0.72)';
-        ctx.lineWidth = s.mass_msun >= 2.0 ? 1.6 : 1.0;
+        ctx.lineWidth = finiteOr(s.mass_msun, 0) >= 2.0 ? 1.6 : 1.0;
         ctx.beginPath();
         ctx.moveTo(sx - dx, sy - dy);
         ctx.lineTo(sx + dx, sy + dy);
@@ -1205,12 +1397,14 @@ export class StarforgeGmcModal {
       ctx.rect(ox, oy, size, size);
       ctx.clip();
       // Draw low-mass first, massive O-stars on top
-      const ordered = [...d.sinks].reverse().slice(0, 350);
+      const ordered = sinks.slice().reverse().slice(0, 350);
       for (const s of ordered) {
+        if (!s || !Number.isFinite(s.x_pc) || !Number.isFinite(s.y_pc)) continue;
         const sx = toPxX(s.x_pc);
         const sy = toPxY(s.y_pc);
         if (s.stage === 'massive_o_star') {
-          const rad = Math.min(7.5, 3.2 + Math.log10(s.mass_msun) * 2.4);
+          const mass = Math.max(1e-3, finiteOr(s.mass_msun, 8));
+          const rad = Math.max(2, Math.min(7.5, 3.2 + Math.log10(mass) * 2.4));
           ctx.fillStyle = '#38bdf8';
           ctx.strokeStyle = '#ffffff';
           ctx.lineWidth = 1.25;
@@ -1277,7 +1471,7 @@ export class StarforgeGmcModal {
     ctx.restore();
 
     // Scale Bar in pc + AU resolution badge inside top-left of map
-    const barPc = d.preset.r_cloud_pc >= 15 ? 5.0 : 2.0;
+    const barPc = rCloudPc >= 15 ? 5.0 : 2.0;
     const barPx = (barPc / (2 * halfPc)) * size;
     ctx.fillStyle = 'rgba(10, 14, 22, 0.72)';
     ctx.fillRect(ox + 10, oy + 10, Math.max(barPx + 18, 134), 34);
@@ -1291,7 +1485,7 @@ export class StarforgeGmcModal {
     ctx.font = `10px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText(
-      `${barPc.toFixed(0)} pc, min dx = ${d.preset.min_spatial_res_au.toFixed(0)} AU`,
+      `${barPc.toFixed(0)} pc, min dx = ${safeFixed(d.preset.min_spatial_res_au, 0)} AU`,
       ox + 18,
       oy + 38,
     );
@@ -1355,26 +1549,33 @@ export class StarforgeGmcModal {
 
   private handleMapHover(e: MouseEvent): void {
     const d = this.data;
-    if (!d) return;
+    if (!d?.column_map) return;
     const rect = this.mapCanvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
     const { x, y, size } = this.mapDrawBox;
+    if (!Number.isFinite(size) || size <= 0) return;
     if (mx < x || mx > x + size || my < y || my > y + size) return;
 
     const map = d.column_map;
+    const gridSize = Math.floor(finiteOr(map.grid_size, 0));
+    const halfPc = finiteOr(map.half_extent_pc, 0);
+    if (gridSize <= 0 || halfPc <= 0) return;
     const u = (mx - x) / size;
     const v = 1.0 - (my - y) / size;
-    const xPc = (u * 2 - 1) * map.half_extent_pc;
-    const yPc = (v * 2 - 1) * map.half_extent_pc;
-    const ix = Math.min(map.grid_size - 1, Math.max(0, Math.floor(u * map.grid_size)));
-    const iy = Math.min(map.grid_size - 1, Math.max(0, Math.floor(v * map.grid_size)));
-    const logNh2 = map.log10_nh2_grid[iy * map.grid_size + ix] ?? map.mean_log10_nh2;
+    const xPc = (u * 2 - 1) * halfPc;
+    const yPc = (v * 2 - 1) * halfPc;
+    const ix = Math.min(gridSize - 1, Math.max(0, Math.floor(u * gridSize)));
+    const iy = Math.min(gridSize - 1, Math.max(0, Math.floor(v * gridSize)));
+    const grid = Array.isArray(map.log10_nh2_grid) ? map.log10_nh2_grid : [];
+    const logNh2 = finiteOr(grid[iy * gridSize + ix], finiteOr(map.mean_log10_nh2, NaN));
 
     // Find nearest sink within 1.2 pc
     let best: StarforgeSinkParticle | null = null;
     let bestD2 = 1.44;
-    for (const s of d.sinks) {
+    const sinks = Array.isArray(d.sinks) ? d.sinks : [];
+    for (const s of sinks) {
+      if (!s || !Number.isFinite(s.x_pc) || !Number.isFinite(s.y_pc)) continue;
       const d2 = (s.x_pc - xPc) ** 2 + (s.y_pc - yPc) ** 2;
       if (d2 < bestD2) {
         bestD2 = d2;
@@ -1382,15 +1583,16 @@ export class StarforgeGmcModal {
       }
     }
     if (best) {
-      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc, $\\log N_{\\rm H₂}$ = ${logNh2.toFixed(2)}, Sink #${best.particle_id}: ${best.mass_msun.toFixed(2)} $M_\\odot$ (${best.stage.replace(/_/g, ' ')})`);
+      const stageTxt = typeof best.stage === 'string' ? best.stage.replace(/_/g, ' ') : 'sink';
+      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc, $\\log N_{\\rm H₂}$ = ${safeFixed(logNh2, 2)}, Sink #${safeRoundLocale(best.particle_id)}: ${safeFixed(best.mass_msun, 2)} $M_\\odot$ (${stageTxt})`);
     } else {
-      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc, $\\log_{10} N_{\\rm H₂}$ = ${logNh2.toFixed(2)} cm^-2`);
+      this.mapReadoutEl.innerHTML = formatMathHtml(`(${xPc.toFixed(1)}, ${yPc.toFixed(1)}) pc, $\\log_{10} N_{\\rm H₂}$ = ${safeFixed(logNh2, 2)} cm^-2`);
     }
   }
 
   private drawImfChart(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d?.imf || !d.preset) return;
     const setup = this.setupCanvas(this.imfCanvasEl);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1403,8 +1605,8 @@ export class StarforgeGmcModal {
     const padR = 24;
     const padT = 26;
     const padB = 48;
-    const pw = w - padL - padR;
-    const ph = h - padT - padB;
+    const pw = Math.max(1, w - padL - padR);
+    const ph = Math.max(1, h - padT - padB);
 
     ctx.fillStyle = c.plotBg;
     ctx.fillRect(padL, padT, pw, ph);
@@ -1437,10 +1639,10 @@ export class StarforgeGmcModal {
     }
 
     // Simulated IMF bars + Poisson error bars
-    const bins = d.imf.bins;
+    const bins = Array.isArray(d.imf.bins) ? d.imf.bins : [];
     const barW = Math.max(6, (pw / Math.max(1, bins.length)) * 0.72);
     for (const b of bins) {
-      if (b.pdf_sim <= 0) continue;
+      if (!b || !Number.isFinite(b.pdf_sim) || !Number.isFinite(b.log10_m_center) || b.pdf_sim <= 0) continue;
       const lp = Math.max(yMin, Math.log10(b.pdf_sim));
       const cx = toX(b.log10_m_center);
       const cy = toY(lp);
@@ -1451,8 +1653,9 @@ export class StarforgeGmcModal {
       ctx.strokeRect(cx - barW * 0.5, cy, barW, padT + ph - cy);
 
       // Error bar
-      const hi = Math.log10(b.pdf_sim + b.pdf_err);
-      const lo = Math.log10(Math.max(1e-5, b.pdf_sim - b.pdf_err));
+      const err = Math.max(0, finiteOr(b.pdf_err, 0));
+      const hi = Math.log10(Math.max(1e-5, b.pdf_sim + err));
+      const lo = Math.log10(Math.max(1e-5, b.pdf_sim - err));
       ctx.beginPath();
       ctx.moveTo(cx, toY(Math.min(yMax, hi)));
       ctx.lineTo(cx, toY(Math.max(yMin, lo)));
@@ -1464,12 +1667,18 @@ export class StarforgeGmcModal {
     ctx.strokeStyle = c.gold;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    let chabStarted = false;
+    for (const b of bins) {
+      if (!b || !Number.isFinite(b.log10_m_center) || !Number.isFinite(b.pdf_chabrier05)) continue;
       const px = toX(b.log10_m_center);
       const py = toY(Math.max(yMin, Math.log10(Math.max(1e-5, b.pdf_chabrier05))));
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
+      if (!chabStarted) {
+        ctx.moveTo(px, py);
+        chabStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
     ctx.stroke();
 
     // Kroupa (2001) dashed curve
@@ -1477,12 +1686,18 @@ export class StarforgeGmcModal {
     ctx.lineWidth = 2.0;
     ctx.setLineDash([6, 4]);
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    let kroupaStarted = false;
+    for (const b of bins) {
+      if (!b || !Number.isFinite(b.log10_m_center) || !Number.isFinite(b.pdf_kroupa01)) continue;
       const px = toX(b.log10_m_center);
       const py = toY(Math.max(yMin, Math.log10(Math.max(1e-5, b.pdf_kroupa01))));
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
+      if (!kroupaStarted) {
+        ctx.moveTo(px, py);
+        kroupaStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
     ctx.stroke();
     ctx.restore();
 
@@ -1562,12 +1777,12 @@ export class StarforgeGmcModal {
     ctx.restore();
     ctx.fillText('Kroupa (2001) Broken PL', lx + 30, ly + 56.5);
 
-    this.imfReadoutEl.textContent = `M_peak = ${d.imf.m_peak_msun.toFixed(2)} M\u2609, Chabrier D_KS = ${d.imf.ks_d_chabrier05.toFixed(3)} (p = ${d.imf.ks_p_chabrier05.toFixed(3)})`;
+    this.imfReadoutEl.textContent = `M_peak = ${safeFixed(d.imf.m_peak_msun, 2)} M\u2609, Chabrier D_KS = ${safeFixed(d.imf.ks_d_chabrier05, 3)} (p = ${safeFixed(d.imf.ks_p_chabrier05, 3)})`;
   }
 
   private drawNpdfChart(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d?.npdf) return;
     const setup = this.setupCanvas(this.npdfCanvasEl);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1580,16 +1795,19 @@ export class StarforgeGmcModal {
     const padR = 24;
     const padT = 26;
     const padB = 48;
-    const pw = w - padL - padR;
-    const ph = h - padT - padB;
+    const pw = Math.max(1, w - padL - padR);
+    const ph = Math.max(1, h - padT - padB);
 
     ctx.fillStyle = c.plotBg;
     ctx.fillRect(padL, padT, pw, ph);
 
-    const bins = d.npdf.bins;
+    const bins = Array.isArray(d.npdf.bins)
+      ? d.npdf.bins.filter((b) => b && Number.isFinite(b.log10_nh2_cm2))
+      : [];
     if (bins.length === 0) return;
     const xMin = Math.min(19.6, bins[0].log10_nh2_cm2 - 0.1);
-    const xMax = Math.max(23.6, bins[bins.length - 1].log10_nh2_cm2 + 0.1);
+    const xMaxRaw = Math.max(23.6, bins[bins.length - 1].log10_nh2_cm2 + 0.1);
+    const xMax = xMaxRaw > xMin ? xMaxRaw : xMin + 1;
     const yMin = -3.8;
     const yMax = 0.4;
 
@@ -1627,7 +1845,7 @@ export class StarforgeGmcModal {
     ctx.beginPath();
     let started = false;
     for (const b of bins) {
-      if (b.pdf_sim <= 1e-5) continue;
+      if (!Number.isFinite(b.pdf_sim) || b.pdf_sim <= 1e-5) continue;
       const px = toX(b.log10_nh2_cm2);
       const py = toY(Math.max(yMin, Math.log10(b.pdf_sim)));
       if (!started) {
@@ -1645,12 +1863,18 @@ export class StarforgeGmcModal {
     ctx.lineWidth = 1.9;
     ctx.setLineDash([5, 4]);
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    let lnStarted = false;
+    for (const b of bins) {
+      if (!Number.isFinite(b.pdf_lognormal)) continue;
       const px = toX(b.log10_nh2_cm2);
       const py = toY(Math.max(yMin, Math.log10(Math.max(1e-6, b.pdf_lognormal))));
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
+      if (!lnStarted) {
+        ctx.moveTo(px, py);
+        lnStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
     ctx.stroke();
     ctx.restore();
 
@@ -1660,7 +1884,7 @@ export class StarforgeGmcModal {
     ctx.beginPath();
     let plStarted = false;
     for (const b of bins) {
-      if (b.pdf_powerlaw === null || b.pdf_powerlaw <= 1e-6) continue;
+      if (b.pdf_powerlaw === null || !Number.isFinite(b.pdf_powerlaw) || b.pdf_powerlaw <= 1e-6) continue;
       const px = toX(b.log10_nh2_cm2);
       const py = toY(Math.max(yMin, Math.log10(b.pdf_powerlaw)));
       if (!plStarted) {
@@ -1673,16 +1897,18 @@ export class StarforgeGmcModal {
     ctx.stroke();
 
     // Transition marker
-    const tx = toX(d.npdf.transition_log10_nh2);
-    ctx.save();
-    ctx.strokeStyle = c.rose;
-    ctx.setLineDash([3, 3]);
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.moveTo(tx, padT);
-    ctx.lineTo(tx, padT + ph);
-    ctx.stroke();
-    ctx.restore();
+    if (Number.isFinite(d.npdf.transition_log10_nh2)) {
+      const tx = toX(d.npdf.transition_log10_nh2);
+      ctx.save();
+      ctx.strokeStyle = c.rose;
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(tx, padT);
+      ctx.lineTo(tx, padT + ph);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Axes
     ctx.strokeStyle = c.axis;
@@ -1741,7 +1967,7 @@ export class StarforgeGmcModal {
     ctx.lineTo(lx + 26, ly + 35);
     ctx.stroke();
     ctx.restore();
-    drawMathText(ctx, `Log-Normal (σ_{ln} = ${d.npdf.sigma_ln_sigma.toFixed(2)})`, lx + 32, ly + 38.5, { align: 'left', size: 10, color: c.text });
+    drawMathText(ctx, `Log-Normal (σ_{ln} = ${safeFixed(d.npdf.sigma_ln_sigma, 2)})`, lx + 32, ly + 38.5, { align: 'left', size: 10, color: c.text });
 
     ctx.strokeStyle = c.gold;
     ctx.lineWidth = 2.4;
@@ -1749,14 +1975,14 @@ export class StarforgeGmcModal {
     ctx.moveTo(lx + 10, ly + 53);
     ctx.lineTo(lx + 26, ly + 53);
     ctx.stroke();
-    drawMathText(ctx, `Power-Law Tail (α = ${d.npdf.powerlaw_alpha.toFixed(2)})`, lx + 32, ly + 56.5, { align: 'left', size: 10, color: c.text });
+    drawMathText(ctx, `Power-Law Tail (α = ${safeFixed(d.npdf.powerlaw_alpha, 2)})`, lx + 32, ly + 56.5, { align: 'left', size: 10, color: c.text });
 
-    this.npdfReadoutEl.innerHTML = formatMathHtml(`$\\sigma_{\\rm ln}$ = ${d.npdf.sigma_ln_sigma.toFixed(2)}, $\\alpha_{\\rm tail}$ = ${d.npdf.powerlaw_alpha.toFixed(2)}, $f(>10^{22})$ = ${(d.npdf.dense_mass_fraction_1e22 * 100).toFixed(1)}%`);
+    this.npdfReadoutEl.innerHTML = formatMathHtml(`$\\sigma_{\\rm ln}$ = ${safeFixed(d.npdf.sigma_ln_sigma, 2)}, $\\alpha_{\\rm tail}$ = ${safeFixed(d.npdf.powerlaw_alpha, 2)}, $f(>10^{22})$ = ${safeScaledFixed(d.npdf.dense_mass_fraction_1e22, 100, 1)}%`);
   }
 
   private drawSfeChart(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d?.virial) return;
     const setup = this.setupCanvas(this.sfeCanvasEl);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1769,17 +1995,28 @@ export class StarforgeGmcModal {
     const padR = 54;
     const padT = 22;
     const padB = 42;
-    const pw = w - padL - padR;
-    const ph = h - padT - padB;
+    const pw = Math.max(1, w - padL - padR);
+    const ph = Math.max(1, h - padT - padB);
 
     ctx.fillStyle = c.plotBg;
     ctx.fillRect(padL, padT, pw, ph);
 
-    const tl = d.sfe_timeline;
+    const tl = Array.isArray(d.sfe_timeline)
+      ? d.sfe_timeline.filter(
+          (pt) => pt && Number.isFinite(pt.t_over_tff) && Number.isFinite(pt.sfe) && Number.isFinite(pt.alpha_vir),
+        )
+      : [];
     if (tl.length < 2) return;
     const xMax = 2.4;
-    const sfeMaxPct = Math.max(10, Math.ceil(Math.max(...tl.map((p) => p.sfe * 100)) * 1.25));
-    const alphaMax = Math.max(4.0, Math.ceil(Math.max(...tl.map((p) => p.alpha_vir)) * 1.15));
+    let maxSfePct = 0;
+    let maxAlpha = 0;
+    for (const pt of tl) {
+      const pct = pt.sfe * 100;
+      if (pct > maxSfePct) maxSfePct = pct;
+      if (pt.alpha_vir > maxAlpha) maxAlpha = pt.alpha_vir;
+    }
+    const sfeMaxPct = Math.max(10, Math.ceil(maxSfePct * 1.25));
+    const alphaMax = Math.max(4.0, Math.ceil(maxAlpha * 1.15));
 
     const toX = (tf: number) => padL + (tf / xMax) * pw;
     const toYSfe = (pct: number) => padT + (1 - pct / sfeMaxPct) * ph;
@@ -1804,7 +2041,8 @@ export class StarforgeGmcModal {
     }
 
     // Current epoch vertical cursor
-    const curX = toX(d.t_over_tff);
+    const tCur = clampEpoch(d.t_over_tff);
+    const curX = toX(tCur);
     ctx.save();
     ctx.strokeStyle = c.rose;
     ctx.setLineDash([4, 3]);
@@ -1843,13 +2081,15 @@ export class StarforgeGmcModal {
     ctx.restore();
 
     // Active epoch dot on SFE
-    ctx.fillStyle = c.cyan;
-    ctx.strokeStyle = c.bg;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(curX, toYSfe(d.sfe_current * 100), 4.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+    if (Number.isFinite(d.sfe_current)) {
+      ctx.fillStyle = c.cyan;
+      ctx.strokeStyle = c.bg;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(curX, toYSfe(d.sfe_current * 100), 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     // Frame & labels
     ctx.strokeStyle = c.axis;
@@ -1899,6 +2139,6 @@ export class StarforgeGmcModal {
     });
     ctx.restore();
 
-    this.sfeReadoutEl.innerHTML = formatMathHtml(`$t = ${d.t_over_tff.toFixed(2)}\\,t_{\\rm ff}$ (${d.t_myr.toFixed(2)} Myr), SFE = ${(d.sfe_current * 100).toFixed(2)}%, $\\alpha_{\\rm vir}$ = ${d.virial.alpha_vir.toFixed(2)}`);
+    this.sfeReadoutEl.innerHTML = formatMathHtml(`$t = ${safeFixed(d.t_over_tff, 2)}\\,t_{\\rm ff}$ (${safeFixed(d.t_myr, 2)} Myr), SFE = ${safeScaledFixed(d.sfe_current, 100, 2)}%, $\\alpha_{\\rm vir}$ = ${safeFixed(d.virial.alpha_vir, 2)}`);
   }
 }

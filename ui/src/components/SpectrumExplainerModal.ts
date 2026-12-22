@@ -1,7 +1,7 @@
 import '../styles/spectrum-explainer-modal.css';
 import { toServerAssetUrl } from '../api/client';
-import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { ModalFocusTrap, resolveModalOpenerElement } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard, consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { ScaleId } from '../types';
@@ -29,17 +29,8 @@ const STORY_CASES: ReadonlySet<StoryCaseId> = new Set<StoryCaseId>([
 
 const STYLE_ELEMENT_ID = 'cgs-spectrum-explainer-modal-styles';
 
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
-
 function normalizeStoryCase(caseId?: ExplainerCaseId): StoryCaseId {
-  if (caseId && STORY_CASES.has(caseId as StoryCaseId)) {
+  if (typeof caseId === 'string' && STORY_CASES.has(caseId as StoryCaseId)) {
     return caseId as StoryCaseId;
   }
   return 'full';
@@ -52,7 +43,13 @@ function buildStoryUrl(caseId: StoryCaseId, theme: 'dark' | 'light'): string {
   }
   params.set('embed', '1');
   params.set('theme', theme);
-  if (!settingsStore.get().tooltipsEnabled) {
+  let tooltipsEnabled = true;
+  try {
+    tooltipsEnabled = Boolean(settingsStore.get()?.tooltipsEnabled ?? true);
+  } catch {
+    tooltipsEnabled = true;
+  }
+  if (!tooltipsEnabled) {
     params.set('tooltips', '0');
   }
   return toServerAssetUrl(`${STORY_BASE_PATH}/index.html?${params.toString()}`);
@@ -61,17 +58,30 @@ function buildStoryUrl(caseId: StoryCaseId, theme: 'dark' | 'light'): string {
 function resolveStoryFrameOrigin(): string {
   if (typeof window === 'undefined') return '';
   try {
-    return new URL(
-      toServerAssetUrl(`${STORY_BASE_PATH}/index.html`),
-      window.location.href || 'http://localhost/',
-    ).origin;
+    const href = window.location?.href || 'http://localhost/';
+    const origin = new URL(toServerAssetUrl(`${STORY_BASE_PATH}/index.html`), href).origin;
+    return origin === 'null' ? '' : origin;
   } catch {
-    return window.location.origin;
+    const fallback = window.location?.origin ?? '';
+    return fallback === 'null' ? '' : fallback;
+  }
+}
+
+function safeFocus(el: HTMLElement | null): void {
+  if (!el || !el.isConnected) return;
+  try {
+    el.focus({ preventScroll: true });
+  } catch {
+    try {
+      el.focus();
+    } catch {
+      // Ignore focus errors in headless or detached environments
+    }
   }
 }
 
 function ensureExplainerModalStyles(): void {
-  if (typeof document === 'undefined' || document.getElementById(STYLE_ELEMENT_ID)) return;
+  if (typeof document === 'undefined' || !document.head || document.getElementById(STYLE_ELEMENT_ID)) return;
   const style = document.createElement('style');
   style.id = STYLE_ELEMENT_ID;
   style.textContent = `
@@ -292,6 +302,52 @@ function ensureExplainerModalStyles(): void {
       background: #f8f7f3;
     }
 
+    .explainer-error-overlay {
+      position: absolute;
+      inset: 0;
+      z-index: 20;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 24px;
+      text-align: center;
+      background: rgba(4, 5, 10, 0.94);
+      color: var(--text-primary);
+    }
+
+    .explainer-error-overlay[hidden] {
+      display: none !important;
+    }
+
+    [data-theme='light'] .explainer-error-overlay {
+      background: rgba(248, 247, 243, 0.96);
+      color: #111318;
+    }
+
+    .explainer-error-message {
+      margin: 0;
+      max-width: 420px;
+      font-size: 13px;
+      color: var(--text-secondary);
+    }
+
+    .explainer-retry-btn {
+      min-width: 24px;
+      min-height: 24px;
+      height: 28px;
+      padding: 0 12px;
+      border-radius: 7px;
+      border: 1px solid var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent-text);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
     .explainer-story-frame {
       display: block;
       width: 100%;
@@ -309,7 +365,8 @@ function ensureExplainerModalStyles(): void {
       .explainer-card,
       .modal-backdrop.open .explainer-card,
       .explainer-fullscreen-btn,
-      .explainer-close-btn {
+      .explainer-close-btn,
+      .explainer-retry-btn {
         animation: none !important;
         transition: none !important;
       }
@@ -337,16 +394,25 @@ export class SpectrumExplainerModal {
   private computingPillEl!: HTMLElement;
   private computingTextEl!: HTMLElement;
   private skeletonEl!: HTMLElement;
+  private errorOverlayEl!: HTMLElement;
+  private errorMessageEl!: HTMLElement;
+  private retryBtnEl!: HTMLButtonElement;
   private statusEl!: HTMLElement;
 
   private openState = false;
+  private disposed = false;
   private fullscreenState = false;
   private frameLoadedOnce = false;
+  private isAssigningFrameSrc = false;
   private activeCase: StoryCaseId = 'full';
   private previousFocus: HTMLElement | null = null;
   private themeObserver: MutationObserver | null = null;
   private unsubscribeStore: (() => void) | null = null;
   private unsubscribeSettings: (() => void) | null = null;
+  private elEventsAbort: AbortController | null = null;
+  private unbindBackdropClick: (() => void) | null = null;
+  private openFocusRafId: number | null = null;
+  private closeFocusRafId: number | null = null;
 
   private readonly onKeyDownBound: (e: KeyboardEvent) => void;
   private readonly onFullscreenChangeBound: () => void;
@@ -445,6 +511,20 @@ export class SpectrumExplainerModal {
               </div>
             </div>
           </div>
+          <div
+            class="explainer-error-overlay"
+            data-explainer-error
+            role="alert"
+            hidden
+          >
+            <p class="explainer-error-message" data-explainer-error-message></p>
+            <button
+              type="button"
+              class="explainer-retry-btn"
+              data-explainer-retry
+              data-cursor="pointer"
+            >Retry</button>
+          </div>
           <iframe
             class="explainer-story-frame"
             data-explainer-frame
@@ -465,53 +545,87 @@ export class SpectrumExplainerModal {
     this.computingPillEl = this.el.querySelector<HTMLElement>('[data-explainer-computing-pill]')!;
     this.computingTextEl = this.el.querySelector<HTMLElement>('[data-explainer-computing-text]')!;
     this.skeletonEl = this.el.querySelector<HTMLElement>('[data-explainer-skeleton]')!;
+    this.errorOverlayEl = this.el.querySelector<HTMLElement>('[data-explainer-error]')!;
+    this.errorMessageEl = this.el.querySelector<HTMLElement>('[data-explainer-error-message]')!;
+    this.retryBtnEl = this.el.querySelector<HTMLButtonElement>('[data-explainer-retry]')!;
     this.statusEl = this.el.querySelector<HTMLElement>('[data-explainer-status]')!;
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el && !this.fullscreenState) {
+    this.elEventsAbort?.abort();
+    const ac = new AbortController();
+    this.elEventsAbort = ac;
+    const listenerOpts = { signal: ac.signal };
+
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => {
+      if (!this.disposed && !this.fullscreenState) {
         this.close();
       }
     });
 
-    this.closeBtnEl.addEventListener('click', () => {
-      this.close();
-    });
+    this.closeBtnEl?.addEventListener('click', () => {
+      if (!this.disposed) this.close();
+    }, listenerOpts);
 
-    this.fullscreenBtnEl.addEventListener('click', () => {
-      void this.toggleFullscreen();
-    });
+    this.fullscreenBtnEl?.addEventListener('click', () => {
+      if (!this.disposed) void this.toggleFullscreen();
+    }, listenerOpts);
 
-    this.frameEl.addEventListener('load', () => {
+    this.retryBtnEl?.addEventListener('click', () => {
+      if (!this.disposed && this.openState) {
+        this.loadStoryIntoFrame(this.activeCase, true);
+      }
+    }, listenerOpts);
+
+    this.frameEl?.addEventListener('load', () => {
       const currentSrc = this.frameEl.getAttribute('src') ?? '';
-      if (!this.openState || currentSrc === '' || currentSrc === 'about:blank') {
+      if (this.disposed || !this.openState || currentSrc === '' || currentSrc === 'about:blank') {
         return;
       }
       this.frameLoadedOnce = true;
+      this.setErrorState(null);
       this.setLoadingState(false);
       this.syncThemeToFrame();
       this.syncSettingsToFrame();
-    });
+    }, listenerOpts);
 
-    document.addEventListener('fullscreenchange', this.onFullscreenChangeBound);
-    window.addEventListener('message', this.onWindowMessageBound);
+    this.frameEl?.addEventListener('error', () => {
+      if (this.isAssigningFrameSrc) return;
+      const currentSrc = this.frameEl.getAttribute('src') ?? '';
+      if (this.disposed || !this.openState || currentSrc === '' || currentSrc === 'about:blank') {
+        return;
+      }
+      this.setLoadingState(false);
+      this.setErrorState('Unable to load the spectrum explainer story.');
+    }, listenerOpts);
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('fullscreenchange', this.onFullscreenChangeBound);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('message', this.onWindowMessageBound);
+    }
 
     this.unsubscribeStore = store.subscribe((_state, changed) => {
-      if (changed.has('theme') && this.openState) {
+      if (changed.has('theme') && this.openState && !this.disposed) {
         this.syncThemeToFrame();
       }
     });
 
     this.unsubscribeSettings = settingsStore.subscribe(() => {
-      if (this.openState) {
+      if (this.openState && !this.disposed) {
         this.syncSettingsToFrame();
       }
     });
 
-    if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined') {
+    if (
+      typeof MutationObserver !== 'undefined' &&
+      typeof document !== 'undefined' &&
+      document.documentElement
+    ) {
       this.themeObserver = new MutationObserver(() => {
-        if (this.openState) {
+        if (this.openState && !this.disposed) {
           this.syncThemeToFrame();
         }
       });
@@ -523,13 +637,16 @@ export class SpectrumExplainerModal {
   }
 
   private currentTheme(): 'dark' | 'light' {
+    if (typeof document === 'undefined' || !document.documentElement) return 'dark';
     return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
   }
 
   private syncSettingsToFrame(): void {
+    if (this.disposed || typeof window === 'undefined') return;
     try {
-      const targetOrigin = resolveStoryFrameOrigin() || window.location.origin;
-      this.frameEl.contentWindow?.postMessage(
+      const targetOrigin = resolveStoryFrameOrigin() || (window.location?.origin ?? '');
+      if (!targetOrigin || targetOrigin === 'null') return;
+      this.frameEl?.contentWindow?.postMessage(
         settingsStore.getIframeSyncPayload(),
         targetOrigin,
       );
@@ -539,15 +656,18 @@ export class SpectrumExplainerModal {
   }
 
   private syncThemeToFrame(): void {
+    if (this.disposed) return;
     const theme = this.currentTheme();
     try {
       localStorage.setItem('tngsight.theme', theme);
     } catch {
       // Ignore restricted storage environments
     }
+    if (typeof window === 'undefined') return;
     try {
-      const targetOrigin = resolveStoryFrameOrigin() || window.location.origin;
-      this.frameEl.contentWindow?.postMessage(
+      const targetOrigin = resolveStoryFrameOrigin() || (window.location?.origin ?? '');
+      if (!targetOrigin || targetOrigin === 'null') return;
+      this.frameEl?.contentWindow?.postMessage(
         { type: 'cgs:set-theme', theme },
         targetOrigin,
       );
@@ -558,15 +678,17 @@ export class SpectrumExplainerModal {
 
   private updateFullscreenChrome(): void {
     this.el.classList.toggle('is-fullscreen', this.fullscreenState);
-    this.cardEl.classList.toggle('is-fullscreen', this.fullscreenState);
-    this.fullscreenBtnEl.classList.toggle('active', this.fullscreenState);
-    this.fullscreenBtnEl.setAttribute('aria-pressed', this.fullscreenState ? 'true' : 'false');
-    this.fullscreenBtnEl.dataset.tooltip = this.fullscreenState
-      ? 'Exit Full Screen (F or Esc)'
-      : 'Full Screen (F)';
-    this.fullscreenBtnEl.innerHTML = this.fullscreenState
-      ? `${iconSvg('exit-fullscreen', 13)}<span>Exit Full Screen</span>`
-      : `${iconSvg('fullscreen', 13)}<span>Full Screen</span>`;
+    this.cardEl?.classList.toggle('is-fullscreen', this.fullscreenState);
+    if (this.fullscreenBtnEl) {
+      this.fullscreenBtnEl.classList.toggle('active', this.fullscreenState);
+      this.fullscreenBtnEl.setAttribute('aria-pressed', this.fullscreenState ? 'true' : 'false');
+      this.fullscreenBtnEl.dataset.tooltip = this.fullscreenState
+        ? 'Exit Full Screen (F or Esc)'
+        : 'Full Screen (F)';
+      this.fullscreenBtnEl.innerHTML = this.fullscreenState
+        ? `${iconSvg('exit-fullscreen', 13)}<span>Exit Full Screen</span>`
+        : `${iconSvg('fullscreen', 13)}<span>Full Screen</span>`;
+    }
     if (this.statusEl) {
       this.statusEl.textContent = this.fullscreenState
         ? 'Spectrum explainer entered full screen.'
@@ -575,6 +697,7 @@ export class SpectrumExplainerModal {
   }
 
   private handleNativeFullscreenChange(): void {
+    if (this.disposed || typeof document === 'undefined') return;
     const nativeActive =
       document.fullscreenElement === this.cardEl || document.fullscreenElement === this.el;
     if (!nativeActive && this.fullscreenState && this.usedNativeFullscreen) {
@@ -591,7 +714,7 @@ export class SpectrumExplainerModal {
   private usedNativeFullscreen = false;
 
   async toggleFullscreen(): Promise<void> {
-    if (!this.openState) return;
+    if (this.disposed || !this.openState) return;
     if (this.fullscreenState) {
       await this.exitFullscreen();
     } else {
@@ -600,7 +723,7 @@ export class SpectrumExplainerModal {
   }
 
   async enterFullscreen(): Promise<void> {
-    if (this.fullscreenState) return;
+    if (this.disposed || !this.openState || this.fullscreenState) return;
     this.fullscreenState = true;
     this.usedNativeFullscreen = false;
     this.updateFullscreenChrome();
@@ -609,7 +732,19 @@ export class SpectrumExplainerModal {
     try {
       if (typeof this.el.requestFullscreen === 'function') {
         await this.el.requestFullscreen();
-        this.usedNativeFullscreen = document.fullscreenElement === this.el;
+        if (this.disposed || !this.openState || !this.fullscreenState) {
+          if (
+            typeof document !== 'undefined' &&
+            (document.fullscreenElement === this.el || document.fullscreenElement === this.cardEl) &&
+            typeof document.exitFullscreen === 'function'
+          ) {
+            await document.exitFullscreen().catch(() => {});
+          }
+          this.usedNativeFullscreen = false;
+          return;
+        }
+        this.usedNativeFullscreen =
+          typeof document !== 'undefined' && document.fullscreenElement === this.el;
       }
     } catch {
       // Seamless CSS full-viewport fallback remains active
@@ -620,13 +755,18 @@ export class SpectrumExplainerModal {
   async exitFullscreen(): Promise<void> {
     if (!this.fullscreenState) return;
     const shouldExitNative =
-      document.fullscreenElement === this.cardEl || document.fullscreenElement === this.el;
+      typeof document !== 'undefined' &&
+      (document.fullscreenElement === this.cardEl || document.fullscreenElement === this.el);
     this.fullscreenState = false;
     this.usedNativeFullscreen = false;
     this.updateFullscreenChrome();
     uisfx.play('toggle-off');
 
-    if (shouldExitNative && typeof document.exitFullscreen === 'function') {
+    if (
+      shouldExitNative &&
+      typeof document !== 'undefined' &&
+      typeof document.exitFullscreen === 'function'
+    ) {
       try {
         await document.exitFullscreen();
       } catch {
@@ -636,17 +776,22 @@ export class SpectrumExplainerModal {
   }
 
   private handleWindowMessage(e: MessageEvent): void {
+    if (this.disposed || !this.openState || typeof window === 'undefined') return;
     const allowedOrigin = resolveStoryFrameOrigin();
-    if (!this.openState || (e.origin !== window.location.origin && e.origin !== allowedOrigin)) {
-      return;
-    }
-    if (this.frameEl.contentWindow && e.source !== this.frameEl.contentWindow) return;
+    const winOrigin = window.location?.origin ?? '';
+    const originOk =
+      (winOrigin !== '' && winOrigin !== 'null' && e.origin === winOrigin) ||
+      (allowedOrigin !== '' && allowedOrigin !== 'null' && e.origin === allowedOrigin);
+    if (!originOk) return;
+    if (this.frameEl?.contentWindow && e.source !== this.frameEl.contentWindow) return;
     const data = e.data;
     if (!data || typeof data !== 'object') return;
+    const msgType = (data as { type?: unknown }).type;
+    if (typeof msgType !== 'string') return;
 
-    if (data.type === 'cgs:explainer-return-studio' || data.type === 'cgs:explainer-close') {
+    if (msgType === 'cgs:explainer-return-studio' || msgType === 'cgs:explainer-close') {
       this.close();
-    } else if (data.type === 'cgs:explainer-escape') {
+    } else if (msgType === 'cgs:explainer-escape') {
       if (this.fullscreenState) {
         void this.exitFullscreen();
       } else {
@@ -668,6 +813,7 @@ export class SpectrumExplainerModal {
   }
 
   setCase(caseId: ExplainerCaseId): void {
+    if (this.disposed) return;
     const target = normalizeStoryCase(caseId);
     this.activeCase = target;
     if (this.openState) {
@@ -675,41 +821,90 @@ export class SpectrumExplainerModal {
     }
   }
 
-  private setLoadingState(loading: boolean, label = 'Loading spectrum story…'): void {
-    this.loadingHairlineEl.hidden = !loading;
-    this.computingPillEl.hidden = !loading;
-    this.computingTextEl.textContent = label;
-    const showColdSkeleton = loading && !this.frameLoadedOnce;
-    this.skeletonEl.hidden = !showColdSkeleton;
-    this.skeletonEl.setAttribute('aria-busy', showColdSkeleton ? 'true' : 'false');
-    this.frameWrapEl.classList.toggle('is-stale-loading', loading && this.frameLoadedOnce);
+  private setErrorState(message: string | null): void {
+    if (!this.errorOverlayEl || !this.errorMessageEl) return;
+    if (message) {
+      this.errorMessageEl.textContent = message;
+      this.errorOverlayEl.hidden = false;
+      if (this.statusEl) {
+        this.statusEl.textContent = message;
+      }
+    } else {
+      this.errorMessageEl.textContent = '';
+      this.errorOverlayEl.hidden = true;
+    }
   }
 
-  private loadStoryIntoFrame(storyCase: StoryCaseId): void {
+  private setLoadingState(loading: boolean, label = 'Loading spectrum story…'): void {
+    if (this.loadingHairlineEl) this.loadingHairlineEl.hidden = !loading;
+    if (this.computingPillEl) this.computingPillEl.hidden = !loading;
+    if (this.computingTextEl) this.computingTextEl.textContent = label;
+    const showColdSkeleton = loading && !this.frameLoadedOnce;
+    if (this.skeletonEl) {
+      this.skeletonEl.hidden = !showColdSkeleton;
+      this.skeletonEl.setAttribute('aria-busy', showColdSkeleton ? 'true' : 'false');
+    }
+    this.frameWrapEl?.classList.toggle('is-stale-loading', loading && this.frameLoadedOnce);
+  }
+
+  private loadStoryIntoFrame(storyCase: StoryCaseId, forceReload = false): void {
+    if (this.disposed) return;
     const theme = this.currentTheme();
     try {
       localStorage.setItem('tngsight.theme', theme);
     } catch {
       // Ignore storage errors
     }
-    const url = buildStoryUrl(storyCase, theme);
-    if (this.frameEl.getAttribute('src') !== url) {
+    let url = '';
+    try {
+      url = buildStoryUrl(storyCase, theme);
+    } catch {
+      this.setLoadingState(false);
+      this.setErrorState('Unable to resolve the spectrum explainer URL.');
+      return;
+    }
+    if (forceReload || this.frameEl.getAttribute('src') !== url) {
+      this.setErrorState(null);
       this.setLoadingState(
         true,
         this.frameLoadedOnce
           ? `Switching story (${storyCase})…`
           : `Loading spectrum story (${storyCase})…`,
       );
-      this.frameEl.src = url;
+      this.isAssigningFrameSrc = true;
+      try {
+        if (forceReload && this.frameEl.getAttribute('src') === url) {
+          this.frameEl.src = 'about:blank';
+        }
+        this.frameEl.src = url;
+      } finally {
+        this.isAssigningFrameSrc = false;
+      }
     }
     if (this.statusEl) {
       this.statusEl.textContent = `Loaded spectrum explainer story (${storyCase}).`;
     }
   }
 
+  private cancelScheduledFocus(): void {
+    if (this.openFocusRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.openFocusRafId);
+      }
+      this.openFocusRafId = null;
+    }
+    if (this.closeFocusRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.closeFocusRafId);
+      }
+      this.closeFocusRafId = null;
+    }
+  }
+
   private focusTrap: ModalFocusTrap | null = null;
 
   open(initialCase?: ExplainerCaseId): void {
+    if (this.disposed) return;
     const targetCase = normalizeStoryCase(initialCase);
     this.activeCase = targetCase;
 
@@ -722,12 +917,21 @@ export class SpectrumExplainerModal {
       return;
     }
 
+    this.cancelScheduledFocus();
+
+    const activeEl =
+      typeof document !== 'undefined' &&
+      typeof HTMLElement !== 'undefined' &&
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
     this.previousFocus =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      activeEl && !this.el.contains(activeEl) ? resolveModalOpenerElement(activeEl) : null;
 
     this.openState = true;
     this.fullscreenState = false;
     this.usedNativeFullscreen = false;
+    this.setErrorState(null);
     this.updateFullscreenChrome();
 
     this.el.classList.add('open');
@@ -736,24 +940,38 @@ export class SpectrumExplainerModal {
     this.loadStoryIntoFrame(targetCase);
 
     uisfx.play('popover-open');
-    document.addEventListener('keydown', this.onKeyDownBound, true);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('keydown', this.onKeyDownBound, true);
+    }
 
-    requestAnimationFrame(() => {
-      if (!this.openState) return;
-      (this.fullscreenBtnEl ?? this.closeBtnEl ?? this.cardEl).focus({ preventScroll: true });
-    });
+    const focusInitial = () => {
+      this.openFocusRafId = null;
+      if (this.disposed || !this.openState) return;
+      safeFocus(this.fullscreenBtnEl ?? this.closeBtnEl ?? this.cardEl);
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      this.openFocusRafId = requestAnimationFrame(focusInitial);
+    } else {
+      focusInitial();
+    }
   }
 
   close(opts: { silent?: boolean } = {}): void {
+    this.cancelScheduledFocus();
     if (!this.openState) return;
 
     if (this.fullscreenState) {
       const shouldExitNative =
-        document.fullscreenElement === this.cardEl || document.fullscreenElement === this.el;
+        typeof document !== 'undefined' &&
+        (document.fullscreenElement === this.cardEl || document.fullscreenElement === this.el);
       this.fullscreenState = false;
       this.usedNativeFullscreen = false;
       this.updateFullscreenChrome();
-      if (shouldExitNative && typeof document.exitFullscreen === 'function') {
+      if (
+        shouldExitNative &&
+        typeof document !== 'undefined' &&
+        typeof document.exitFullscreen === 'function'
+      ) {
         void document.exitFullscreen().catch(() => {});
       }
     }
@@ -762,12 +980,22 @@ export class SpectrumExplainerModal {
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    document.removeEventListener('keydown', this.onKeyDownBound, true);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.onKeyDownBound, true);
+    }
 
     // Unload embedded page cleanly so WebGL/audio stops immediately on close
     this.frameLoadedOnce = false;
+    this.setErrorState(null);
     this.setLoadingState(false);
-    this.frameEl.src = 'about:blank';
+    if (this.frameEl) {
+      this.isAssigningFrameSrc = true;
+      try {
+        this.frameEl.src = 'about:blank';
+      } finally {
+        this.isAssigningFrameSrc = false;
+      }
+    }
 
     if (!opts.silent) {
       uisfx.play('popover-close');
@@ -775,18 +1003,33 @@ export class SpectrumExplainerModal {
 
     const target = this.previousFocus;
     this.previousFocus = null;
-    if (target && target.isConnected) {
-      requestAnimationFrame(() => {
-        if (!this.openState && target.isConnected) {
-          target.focus({ preventScroll: true });
+    if (target && target.isConnected && !this.disposed) {
+      const restore = () => {
+        this.closeFocusRafId = null;
+        if (this.disposed || this.openState || !target.isConnected) return;
+        const cur = typeof document !== 'undefined' ? document.activeElement : null;
+        if (
+          cur &&
+          cur !== document.body &&
+          cur !== document.documentElement &&
+          !this.el.contains(cur)
+        ) {
+          return;
         }
-      });
+        safeFocus(target);
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        this.closeFocusRafId = requestAnimationFrame(restore);
+      } else {
+        restore();
+      }
     }
 
     this.opts.onClose?.();
   }
 
   toggle(initialCase?: ExplainerCaseId): void {
+    if (this.disposed) return;
     if (this.openState) {
       this.close();
     } else {
@@ -796,22 +1039,37 @@ export class SpectrumExplainerModal {
 
   dispose(): void {
     this.close({ silent: true });
+    this.disposed = true;
+    this.cancelScheduledFocus();
+    this.previousFocus = null;
     this.focusTrap?.destroy();
     this.focusTrap = null;
-    document.removeEventListener('keydown', this.onKeyDownBound, true);
-    document.removeEventListener('fullscreenchange', this.onFullscreenChangeBound);
-    window.removeEventListener('message', this.onWindowMessageBound);
+    this.elEventsAbort?.abort();
+    this.elEventsAbort = null;
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('keydown', this.onKeyDownBound, true);
+      document.removeEventListener('fullscreenchange', this.onFullscreenChangeBound);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('message', this.onWindowMessageBound);
+    }
     this.themeObserver?.disconnect();
     this.themeObserver = null;
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
     this.unsubscribeSettings?.();
     this.unsubscribeSettings = null;
+    if (this.statusEl) {
+      this.statusEl.textContent = '';
+    }
     this.el.remove();
   }
 
   private handleKeyDown(e: KeyboardEvent): void {
-    if (!this.openState) return;
+    if (this.disposed || !this.openState) return;
+    if (e.isComposing || e.keyCode === 229) return;
 
     if (e.key === 'Escape' && !e.defaultPrevented) {
       consumeEscapeEvent(e);
@@ -825,6 +1083,7 @@ export class SpectrumExplainerModal {
 
     if (
       (e.key === 'f' || e.key === 'F') &&
+      !e.defaultPrevented &&
       !e.ctrlKey &&
       !e.metaKey &&
       !e.altKey
@@ -835,52 +1094,8 @@ export class SpectrumExplainerModal {
         e.preventDefault();
         e.stopPropagation();
         void this.toggleFullscreen();
-        return;
       }
     }
-
-    if (e.key === 'Tab') {
-      const focusables = this.getFocusableElements();
-      if (focusables.length === 0) {
-        e.preventDefault();
-        this.cardEl.focus({ preventScroll: true });
-        return;
-      }
-
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-      if (!active || !this.cardEl.contains(active)) {
-        e.preventDefault();
-        (e.shiftKey ? last : first).focus();
-        return;
-      }
-
-      if (focusables.length === 1) {
-        e.preventDefault();
-        first.focus();
-        return;
-      }
-
-      if (e.shiftKey && active === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    }
-  }
-
-  private getFocusableElements(): HTMLElement[] {
-    return Array.from(this.cardEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-      (el) => {
-        if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
-        const style = window.getComputedStyle(el);
-        return style.display !== 'none' && style.visibility !== 'hidden' && el.tabIndex >= 0;
-      },
-    );
   }
 
   destroy(): void {

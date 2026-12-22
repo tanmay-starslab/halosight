@@ -230,6 +230,8 @@ describe('focus is kept in the shortcuts UI', () => {
     const src = readRepoFile('ui/src/components/ShortcutsModal.ts');
     assert.ok(src.includes('new ModalFocusTrap(this.el)'));
     assert.ok(!src.includes('getFocusableElements'), 'second hand-rolled Tab trap must stay removed');
-    assert.ok(src.includes('<div class="shortcuts-body" tabindex="0" aria-label="Shortcut list">'));
+    assert.ok(
+      src.includes('<div class="shortcuts-body" role="region" tabindex="0" aria-label="Shortcut list">'),
+    );
   });
 });

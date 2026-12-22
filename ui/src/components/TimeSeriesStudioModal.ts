@@ -1,6 +1,7 @@
 import { API_BASE } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import {
+  bindBackdropClickGuard,
   consumeEscapeEvent,
   isEditableKeyTarget,
   isInteractiveSpaceTarget,
@@ -8,7 +9,7 @@ import {
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 import { store } from '../state/store';
 import { getCachedRgbLut256 } from '../utils/canvasPerf';
-import { formatMathHtml } from '../utils/mathFormat';
+import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { buildZipArchive, downloadBlob, encodeAnimatedGif89a, type GifFrameInput } from '../utils/movieExport';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -210,10 +211,8 @@ function fmtCompact(val: number, digits = 2): string {
   return val.toFixed(digits);
 }
 
-let stylesInjected = false;
 function ensureStyles(): void {
-  if (stylesInjected || typeof document === 'undefined') return;
-  stylesInjected = true;
+  if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('cgs-timeseries-studio-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-timeseries-studio-styles';
@@ -776,6 +775,28 @@ export function computeScaleBarLayout(
   };
 }
 
+const VALID_TS_PRESETS: ReadonlySet<string> = new Set([
+  'evolving_cgm_outflow',
+  'cluster_merger_shock',
+  'local',
+]);
+const VALID_TS_FIELDS: ReadonlySet<string> = new Set(['nh', 'temp', 'z', 'ovi', 'bmag']);
+const VALID_TS_VIEWS: ReadonlySet<string> = new Set(['face', 'edge']);
+
+function sanitizeTsError(raw: string): string {
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').trim();
+  if (!cleaned) return 'Unknown error';
+  return cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned;
+}
+
+function fmtFiniteFixed(val: unknown, digits: number, fallback = 'N/A'): string {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : fallback;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
 export class TimeSeriesStudioModal {
   readonly el: HTMLElement;
   private openState = false;
@@ -799,12 +820,18 @@ export class TimeSeriesStudioModal {
   private frameAbort: AbortController | null = null;
   private exportAbort: AbortController | null = null;
   private unsubStore: (() => void) | null = null;
+  private listenerAbort = new AbortController();
+  private unbindBackdropClick: (() => void) | null = null;
+  private redrawRafId: number | null = null;
+  private focusRafId: number | null = null;
+  private windowKeyBound = false;
   private previouslyFocused: HTMLElement | null = null;
   private playTimer: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (!this.openState || e.defaultPrevented) return;
+    if (!this.openState || this.destroyed || e.defaultPrevented) return;
     if (e.key === 'Escape') {
+      if (e.isComposing || e.keyCode === 229) return;
       consumeEscapeEvent(e);
       this.close();
       return;
@@ -844,25 +871,25 @@ export class TimeSeriesStudioModal {
   private mainCanvasCssH = 0;
 
   // DOM refs
-  private presetSelect!: HTMLSelectElement;
-  private localDrawer!: HTMLElement;
-  private localInput!: HTMLInputElement;
-  private statusPill!: HTMLElement;
-  private lockedBadge!: HTMLElement;
-  private exportStatusEl!: HTMLElement;
-  private mainCanvas!: HTMLCanvasElement;
-  private viewportSkeleton!: HTMLElement;
-  private readoutStrip!: HTMLElement;
-  private sparkCanvases: HTMLCanvasElement[] = [];
-  private sparkValSlots: HTMLElement[] = [];
-  private playBtn!: HTMLButtonElement;
-  private modeBtn!: HTMLButtonElement;
-  private smoothBtn!: HTMLButtonElement;
-  private orbitBtn!: HTMLButtonElement;
-  private fpsSelect!: HTMLSelectElement;
-  private timeReadout!: HTMLElement;
-  private scrubber!: HTMLInputElement;
-  private ticksWrap!: HTMLElement;
+  private presetSelect: HTMLSelectElement | null = null;
+  private localDrawer: HTMLElement | null = null;
+  private localInput: HTMLInputElement | null = null;
+  private statusPill: HTMLElement | null = null;
+  private lockedBadge: HTMLElement | null = null;
+  private exportStatusEl: HTMLElement | null = null;
+  private mainCanvas: HTMLCanvasElement | null = null;
+  private viewportSkeleton: HTMLElement | null = null;
+  private readoutStrip: HTMLElement | null = null;
+  private sparkCanvases: Array<HTMLCanvasElement | null> = [];
+  private sparkValSlots: Array<HTMLElement | null> = [];
+  private playBtn: HTMLButtonElement | null = null;
+  private modeBtn: HTMLButtonElement | null = null;
+  private smoothBtn: HTMLButtonElement | null = null;
+  private orbitBtn: HTMLButtonElement | null = null;
+  private fpsSelect: HTMLSelectElement | null = null;
+  private timeReadout: HTMLElement | null = null;
+  private scrubber: HTMLInputElement | null = null;
+  private ticksWrap: HTMLElement | null = null;
 
   constructor(private options: TimeSeriesStudioModalOptions = {}) {
     ensureStyles();
@@ -870,13 +897,45 @@ export class TimeSeriesStudioModal {
     this.el.className = 'modal-backdrop ts-backdrop';
     this.el.setAttribute('aria-hidden', 'true');
     this.offscreenCanvas = document.createElement('canvas');
-    this.offscreenCtx = this.offscreenCanvas.getContext('2d')!;
+    this.offscreenCtx = this.offscreenCanvas.getContext('2d');
     this.renderShell();
     this.bindEvents();
     this.unsubStore = store.subscribe((_st, changed) => {
-      if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (
+        !this.destroyed &&
+        this.openState &&
+        (changed.has('theme') || changed.has('colorblindSafe'))
+      ) {
         this.redrawAll();
       }
+    });
+  }
+
+  private cancelPendingRafs(): void {
+    if (this.redrawRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
+    }
+    if (this.focusRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.focusRafId);
+      this.focusRafId = null;
+    }
+  }
+
+  private scheduleRedraw(): void {
+    if (this.redrawRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
+    }
+    if (this.destroyed || !this.openState) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.redrawAll();
+      return;
+    }
+    this.redrawRafId = requestAnimationFrame(() => {
+      this.redrawRafId = null;
+      if (this.destroyed || !this.openState) return;
+      this.redrawAll();
     });
   }
 
@@ -906,41 +965,65 @@ export class TimeSeriesStudioModal {
   }
 
   open(): void {
-    if (this.openState) return;
+    if (this.openState || this.destroyed) return;
     this.previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
+    (this.focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate({ focusFirst: false });
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
+    if (!this.windowKeyBound && typeof window !== 'undefined') {
+      window.addEventListener('keydown', this.onWindowKeyDown);
+      this.windowKeyBound = true;
+    }
     const dialog = this.el.querySelector<HTMLElement>('.ts-card');
     if (dialog) {
       if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
       const firstFocusable = dialog.querySelector<HTMLElement>(
         'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
       );
-      (firstFocusable ?? dialog).focus();
+      try {
+        (firstFocusable ?? dialog).focus();
+      } catch {
+        // Ignore focus errors in headless DOMs
+      }
     }
     uisfx.play('popover-open');
     if (!this.manifest) {
       void this.openSequence();
     } else {
-      requestAnimationFrame(() => this.redrawAll());
+      this.scheduleRedraw();
     }
   }
 
   close(opts?: { silent?: boolean }): void {
-    if (!this.openState) return;
-    this.focusTrap?.deactivate({ restoreFocus: false });
+    this.cancelPendingRafs();
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
+    if (this.windowKeyBound && typeof window !== 'undefined') {
+      window.removeEventListener('keydown', this.onWindowKeyDown);
+      this.windowKeyBound = false;
+    }
     this.stopPlayback();
     this.abortPendingRequests();
+    if (!this.openState) return;
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
-      this.previouslyFocused.focus();
-    }
+    const prev = this.previouslyFocused;
     this.previouslyFocused = null;
+    if (!opts?.silent && prev && prev.isConnected && typeof document !== 'undefined' && document.contains(prev)) {
+      try {
+        prev.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus errors during restore
+      }
+    }
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
@@ -948,17 +1031,28 @@ export class TimeSeriesStudioModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
+    this.cancelPendingRafs();
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
+    this.listenerAbort.abort();
     this.focusTrap?.destroy();
+    this.focusTrap = null;
     this.stopPlayback();
     this.abortPendingRequests();
     this.unsubStore?.();
     this.unsubStore = null;
-    window.removeEventListener('keydown', this.onWindowKeyDown);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('keydown', this.onWindowKeyDown);
+    }
+    this.windowKeyBound = false;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.openState = false;
     this.previouslyFocused = null;
+    this.manifest = null;
+    this.activeFrame = null;
     if (this.offscreenCanvas) {
       this.offscreenCanvas.width = 0;
       this.offscreenCanvas.height = 0;
@@ -971,9 +1065,13 @@ export class TimeSeriesStudioModal {
       this.mainCanvas.height = 0;
     }
     for (const sc of this.sparkCanvases) {
-      sc.width = 0;
-      sc.height = 0;
+      if (sc) {
+        sc.width = 0;
+        sc.height = 0;
+      }
     }
+    this.sparkCanvases = [];
+    this.sparkValSlots = [];
     this.el.remove();
   }
 
@@ -1013,16 +1111,16 @@ export class TimeSeriesStudioModal {
             </select>
 
             <div class="ts-seg" role="group" aria-label="Physical Field">
-              <button type="button" class="ts-seg-btn active" data-cursor="pointer" data-field="nh">nH</button>
-              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="temp">T</button>
-              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="z">Z</button>
-              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="ovi">O VI</button>
-              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="bmag">|B|</button>
+              <button type="button" class="ts-seg-btn active" data-cursor="pointer" data-field="nh" aria-pressed="true">nH</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="temp" aria-pressed="false">T</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="z" aria-pressed="false">Z</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="ovi" aria-pressed="false">O VI</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-field="bmag" aria-pressed="false">|B|</button>
             </div>
 
             <div class="ts-seg" role="group" aria-label="Camera Orientation">
-              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-view="face">Face-on</button>
-              <button type="button" class="ts-seg-btn active" data-cursor="pointer" data-view="edge">Edge-on</button>
+              <button type="button" class="ts-seg-btn" data-cursor="pointer" data-view="face" aria-pressed="false">Face-on</button>
+              <button type="button" class="ts-seg-btn active" data-cursor="pointer" data-view="edge" aria-pressed="true">Edge-on</button>
             </div>
           </div>
 
@@ -1033,7 +1131,7 @@ export class TimeSeriesStudioModal {
           </div>
         </div>
 
-        <div class="ts-local-drawer" data-slot="local-drawer">
+        <div class="ts-local-drawer" data-slot="local-drawer" aria-hidden="true">
           <input
             type="text"
             class="ts-local-input"
@@ -1103,7 +1201,7 @@ export class TimeSeriesStudioModal {
         <div class="ts-transport">
           <div class="ts-transport-row">
             <div class="ts-transport-left">
-              <button type="button" class="ts-btn ts-btn-primary" data-cursor="pointer" data-action="play-pause" data-tooltip="Play or Pause (Space)">
+              <button type="button" class="ts-btn ts-btn-primary" data-cursor="pointer" data-action="play-pause" aria-pressed="false" data-tooltip="Play or Pause (Space)">
                 Play
               </button>
               <button type="button" class="ts-btn" data-cursor="pointer" data-action="step-back" data-tooltip="Step Backward">Prev</button>
@@ -1150,178 +1248,303 @@ export class TimeSeriesStudioModal {
       </div>
     `;
 
-    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
-    this.localDrawer = this.el.querySelector('[data-slot="local-drawer"]')!;
-    this.localInput = this.el.querySelector('[data-slot="local-input"]')!;
-    this.statusPill = this.el.querySelector('[data-slot="status-pill"]')!;
-    this.lockedBadge = this.el.querySelector('[data-slot="locked-badge"]')!;
-    this.exportStatusEl = this.el.querySelector('[data-slot="export-status"]')!;
-    this.mainCanvas = this.el.querySelector('[data-slot="main-canvas"]')!;
-    this.viewportSkeleton = this.el.querySelector('[data-slot="viewport-skeleton"]')!;
-    this.readoutStrip = this.el.querySelector('[data-slot="readout-strip"]')!;
+    this.presetSelect = this.el.querySelector<HTMLSelectElement>('[data-slot="preset-select"]');
+    this.localDrawer = this.el.querySelector<HTMLElement>('[data-slot="local-drawer"]');
+    this.localInput = this.el.querySelector<HTMLInputElement>('[data-slot="local-input"]');
+    this.statusPill = this.el.querySelector<HTMLElement>('[data-slot="status-pill"]');
+    this.lockedBadge = this.el.querySelector<HTMLElement>('[data-slot="locked-badge"]');
+    this.exportStatusEl = this.el.querySelector<HTMLElement>('[data-slot="export-status"]');
+    this.mainCanvas = this.el.querySelector<HTMLCanvasElement>('[data-slot="main-canvas"]');
+    this.viewportSkeleton = this.el.querySelector<HTMLElement>('[data-slot="viewport-skeleton"]');
+    this.readoutStrip = this.el.querySelector<HTMLElement>('[data-slot="readout-strip"]');
     this.sparkCanvases = [0, 1, 2].map(
-      (i) => this.el.querySelector(`[data-spark-canvas="${i}"]`)!,
+      (i) => this.el.querySelector<HTMLCanvasElement>(`[data-spark-canvas="${i}"]`),
     );
     this.sparkValSlots = [0, 1, 2].map(
-      (i) => this.el.querySelector(`[data-spark-vals="${i}"]`)!,
+      (i) => this.el.querySelector<HTMLElement>(`[data-spark-vals="${i}"]`),
     );
-    this.playBtn = this.el.querySelector('[data-action="play-pause"]')!;
-    this.modeBtn = this.el.querySelector('[data-action="toggle-mode"]')!;
-    this.smoothBtn = this.el.querySelector('[data-action="toggle-smooth"]')!;
-    this.orbitBtn = this.el.querySelector('[data-action="toggle-orbit"]')!;
-    this.fpsSelect = this.el.querySelector('[data-slot="fps-select"]')!;
-    this.timeReadout = this.el.querySelector('[data-slot="time-readout"]')!;
-    this.scrubber = this.el.querySelector('[data-slot="scrubber"]')!;
-    this.ticksWrap = this.el.querySelector('[data-slot="epoch-ticks"]')!;
+    this.playBtn = this.el.querySelector<HTMLButtonElement>('[data-action="play-pause"]');
+    this.modeBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-mode"]');
+    this.smoothBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-smooth"]');
+    this.orbitBtn = this.el.querySelector<HTMLButtonElement>('[data-action="toggle-orbit"]');
+    this.fpsSelect = this.el.querySelector<HTMLSelectElement>('[data-slot="fps-select"]');
+    this.timeReadout = this.el.querySelector<HTMLElement>('[data-slot="time-readout"]');
+    this.scrubber = this.el.querySelector<HTMLInputElement>('[data-slot="scrubber"]');
+    this.ticksWrap = this.el.querySelector<HTMLElement>('[data-slot="epoch-ticks"]');
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    const signal = this.listenerAbort.signal;
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el.querySelector('[data-action="close"]')?.addEventListener(
+      'click',
+      () => this.close(),
+      { signal },
+    );
 
-    this.presetSelect.addEventListener('change', () => {
-      const val = this.presetSelect.value as TimeSeriesPresetId;
-      this.preset = val;
-      this.localDrawer.classList.toggle('open', val === 'local');
-      if (val !== 'local') {
-        this.stopPlayback();
-        // Default to Face-on for cluster merger shock so twin bow shocks shine immediately
-        if (val === 'cluster_merger_shock') {
-          this.view = 'face';
-          this.syncViewButtons();
-        } else if (val === 'evolving_cgm_outflow') {
-          this.view = 'edge';
-          this.syncViewButtons();
+    this.presetSelect?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.presetSelect) return;
+        const rawVal = this.presetSelect.value;
+        if (!VALID_TS_PRESETS.has(rawVal)) {
+          this.presetSelect.value = this.preset;
+          return;
         }
-        this.tFloat = 0;
-        void this.openSequence();
-      } else {
-        requestAnimationFrame(() => this.localInput.focus());
-      }
-    });
+        const val = rawVal as TimeSeriesPresetId;
+        this.preset = val;
+        const isLocal = val === 'local';
+        this.localDrawer?.classList.toggle('open', isLocal);
+        this.localDrawer?.setAttribute('aria-hidden', isLocal ? 'false' : 'true');
+        if (!isLocal) {
+          if (this.focusRafId !== null && typeof cancelAnimationFrame === 'function') {
+            cancelAnimationFrame(this.focusRafId);
+            this.focusRafId = null;
+          }
+          this.stopPlayback();
+          // Default to Face-on for cluster merger shock so twin bow shocks shine immediately
+          if (val === 'cluster_merger_shock') {
+            this.view = 'face';
+            this.syncViewButtons();
+          } else if (val === 'evolving_cgm_outflow') {
+            this.view = 'edge';
+            this.syncViewButtons();
+          }
+          this.tFloat = 0;
+          void this.openSequence();
+        } else if (typeof requestAnimationFrame === 'function') {
+          if (this.focusRafId !== null) cancelAnimationFrame(this.focusRafId);
+          this.focusRafId = requestAnimationFrame(() => {
+            this.focusRafId = null;
+            if (!this.destroyed && this.openState && this.preset === 'local') {
+              this.localInput?.focus();
+            }
+          });
+        } else {
+          this.localInput?.focus();
+        }
+      },
+      { signal },
+    );
 
-    this.el.querySelector('[data-action="load-local"]')?.addEventListener('click', () => {
-      const raw = this.localInput.value.trim();
-      if (!raw) {
-        this.options.onNotify?.('Enter a snapshot directory or glob pattern');
-        return;
-      }
-      this.stopPlayback();
-      this.tFloat = 0;
-      if (raw.includes(',')) {
-        const paths = raw
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean);
-        void this.openSequence({ paths });
-      } else {
-        void this.openSequence({ dir_glob: raw });
-      }
-    });
+    this.el.querySelector('[data-action="load-local"]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed || !this.localInput) return;
+        const raw = this.localInput.value.trim();
+        if (!raw) {
+          this.options.onNotify?.('Enter a snapshot directory or glob pattern');
+          return;
+        }
+        this.stopPlayback();
+        this.tFloat = 0;
+        if (raw.includes(',')) {
+          const paths = raw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (paths.length === 0) {
+            this.options.onNotify?.('Enter a snapshot directory or glob pattern');
+            return;
+          }
+          void this.openSequence({ paths });
+        } else {
+          void this.openSequence({ dir_glob: raw });
+        }
+      },
+      { signal },
+    );
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-field]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const f = btn.dataset.field as TimeSeriesFieldId;
-        if (f === this.field) return;
-        uisfx.play('click');
-        this.field = f;
-        this.syncFieldButtons();
-        void this.fetchFrame(this.tFloat);
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          const rawField = btn.dataset.field ?? '';
+          if (!VALID_TS_FIELDS.has(rawField)) return;
+          const f = rawField as TimeSeriesFieldId;
+          if (f === this.field) return;
+          uisfx.play('click');
+          this.field = f;
+          this.syncFieldButtons();
+          void this.fetchFrame(this.tFloat);
+        },
+        { signal },
+      );
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const v = btn.dataset.view as TimeSeriesViewId;
-        if (v === this.view) return;
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          const rawView = btn.dataset.view ?? '';
+          if (!VALID_TS_VIEWS.has(rawView)) return;
+          const v = rawView as TimeSeriesViewId;
+          if (v === this.view) return;
+          uisfx.play('click');
+          this.view = v;
+          this.syncViewButtons();
+          void this.fetchFrame(this.tFloat);
+        },
+        { signal },
+      );
+    });
+
+    this.playBtn?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
         uisfx.play('click');
-        this.view = v;
-        this.syncViewButtons();
-        void this.fetchFrame(this.tFloat);
-      });
-    });
+        this.togglePlayback();
+      },
+      { signal },
+    );
 
-    this.playBtn.addEventListener('click', () => {
-      uisfx.play('click');
-      this.togglePlayback();
-    });
+    this.el.querySelector('[data-action="step-back"]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        uisfx.play('click');
+        this.stopPlayback();
+        const step = this.smoothSubframes ? 0.25 : 1.0;
+        this.setTFloat(this.tFloat - step);
+      },
+      { signal },
+    );
 
-    this.el.querySelector('[data-action="step-back"]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      this.stopPlayback();
-      const step = this.smoothSubframes ? 0.25 : 1.0;
-      this.setTFloat(this.tFloat - step);
-    });
+    this.el.querySelector('[data-action="step-fwd"]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        uisfx.play('click');
+        this.stopPlayback();
+        const step = this.smoothSubframes ? 0.25 : 1.0;
+        this.setTFloat(this.tFloat + step);
+      },
+      { signal },
+    );
 
-    this.el.querySelector('[data-action="step-fwd"]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      this.stopPlayback();
-      const step = this.smoothSubframes ? 0.25 : 1.0;
-      this.setTFloat(this.tFloat + step);
-    });
+    this.modeBtn?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed || !this.modeBtn) return;
+        uisfx.play('click');
+        this.playbackMode = this.playbackMode === 'loop' ? 'boomerang' : 'loop';
+        this.modeBtn.textContent =
+          this.playbackMode === 'loop' ? 'Mode: Loop' : 'Mode: Boomerang';
+      },
+      { signal },
+    );
 
-    this.modeBtn.addEventListener('click', () => {
-      uisfx.play('click');
-      this.playbackMode = this.playbackMode === 'loop' ? 'boomerang' : 'loop';
-      this.modeBtn.textContent =
-        this.playbackMode === 'loop' ? 'Mode: Loop' : 'Mode: Boomerang';
-    });
+    this.smoothBtn?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed || !this.smoothBtn) return;
+        uisfx.play('click');
+        this.smoothSubframes = !this.smoothSubframes;
+        this.smoothBtn.setAttribute('aria-pressed', String(this.smoothSubframes));
+        this.smoothBtn.textContent = this.smoothSubframes ? '4x Subframes: On' : '4x Subframes: Off';
+        if (this.scrubber) this.scrubber.step = this.smoothSubframes ? '0.05' : '1';
+      },
+      { signal },
+    );
 
-    this.smoothBtn.addEventListener('click', () => {
-      uisfx.play('click');
-      this.smoothSubframes = !this.smoothSubframes;
-      this.smoothBtn.setAttribute('aria-pressed', String(this.smoothSubframes));
-      this.smoothBtn.textContent = this.smoothSubframes ? '4x Subframes: On' : '4x Subframes: Off';
-      this.scrubber.step = this.smoothSubframes ? '0.05' : '1';
-    });
+    this.orbitBtn?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed || !this.orbitBtn) return;
+        uisfx.play('click');
+        this.showOrbitHud = !this.showOrbitHud;
+        this.orbitBtn.setAttribute('aria-pressed', String(this.showOrbitHud));
+        this.orbitBtn.textContent = this.showOrbitHud ? 'Orbit HUD: On' : 'Orbit HUD: Off';
+        this.redrawMainViewport();
+      },
+      { signal },
+    );
 
-    this.orbitBtn.addEventListener('click', () => {
-      uisfx.play('click');
-      this.showOrbitHud = !this.showOrbitHud;
-      this.orbitBtn.setAttribute('aria-pressed', String(this.showOrbitHud));
-      this.orbitBtn.textContent = this.showOrbitHud ? 'Orbit HUD: On' : 'Orbit HUD: Off';
-      this.redrawMainViewport();
-    });
-
-    this.fpsSelect.addEventListener('change', () => {
-      const parsed = Number(this.fpsSelect.value);
-      if (Number.isFinite(parsed) && parsed > 0) {
-        this.fps = parsed;
-        if (this.playing) {
-          this.stopPlayback();
-          this.startPlayback();
+    this.fpsSelect?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.fpsSelect) return;
+        const parsed = Number(this.fpsSelect.value);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          this.fps = Math.max(1, Math.min(60, Math.round(parsed)));
+          if (this.playing) {
+            this.stopPlayback();
+            this.startPlayback();
+          }
+        } else {
+          this.fpsSelect.value = String(this.fps);
         }
-      }
-    });
+      },
+      { signal },
+    );
 
-    this.scrubber.addEventListener('input', () => {
-      this.stopPlayback();
-      const val = Number(this.scrubber.value);
-      if (Number.isFinite(val)) {
-        this.setTFloat(val);
-      }
-    });
+    this.scrubber?.addEventListener(
+      'input',
+      () => {
+        if (this.destroyed || !this.scrubber) return;
+        this.stopPlayback();
+        const val = Number(this.scrubber.value);
+        if (Number.isFinite(val)) {
+          this.setTFloat(val);
+        }
+      },
+      { signal },
+    );
 
-    this.el.querySelector('[data-action="export-webm"]')?.addEventListener('click', () => {
-      void this.exportWebM();
-    });
-    this.el.querySelector('[data-action="export-gif"]')?.addEventListener('click', () => {
-      void this.exportAnimatedGif();
-    });
-    this.el.querySelector('[data-action="export-pngs"]')?.addEventListener('click', () => {
-      void this.exportPngFrames();
-    });
+    this.el.querySelector('[data-action="export-webm"]')?.addEventListener(
+      'click',
+      () => {
+        void this.exportWebM();
+      },
+      { signal },
+    );
+    this.el.querySelector('[data-action="export-gif"]')?.addEventListener(
+      'click',
+      () => {
+        void this.exportAnimatedGif();
+      },
+      { signal },
+    );
+    this.el.querySelector('[data-action="export-pngs"]')?.addEventListener(
+      'click',
+      () => {
+        void this.exportPngFrames();
+      },
+      { signal },
+    );
+
+    // Delegated epoch-tick click handler avoids re-binding listeners on every manifest load
+    this.ticksWrap?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        const btn = target.closest<HTMLButtonElement>('[data-epoch-idx]');
+        if (!btn) return;
+        uisfx.play('click');
+        this.stopPlayback();
+        const idx = Number(btn.dataset.epochIdx);
+        if (Number.isFinite(idx)) this.setTFloat(idx);
+      },
+      { signal },
+    );
 
     // Click/drag directly on any sparkline to scrub cosmic time
     this.el.querySelectorAll<HTMLElement>('[data-spark-wrap]').forEach((wrap) => {
       let dragging = false;
+      const stopDrag = () => {
+        dragging = false;
+      };
       const scrubFromPointer = (clientX: number) => {
+        if (this.destroyed || !this.openState || !Number.isFinite(clientX)) return;
         const maxT = this.maxT();
         if (maxT <= 0) return;
         const rect = wrap.getBoundingClientRect();
+        if (!Number.isFinite(rect.width) || rect.width <= 0) return;
         const padL = 42;
         const padR = 42;
         const plotW = Math.max(10, rect.width - padL - padR);
@@ -1329,47 +1552,62 @@ export class TimeSeriesStudioModal {
         this.stopPlayback();
         this.setTFloat(frac * maxT);
       };
-      wrap.addEventListener('pointerdown', (e) => {
-        dragging = true;
-        wrap.setPointerCapture(e.pointerId);
-        scrubFromPointer(e.clientX);
-      });
-      wrap.addEventListener('pointermove', (e) => {
-        if (dragging) scrubFromPointer(e.clientX);
-      });
-      wrap.addEventListener('pointerup', () => {
-        dragging = false;
-      });
+      wrap.addEventListener(
+        'pointerdown',
+        (e) => {
+          if (this.destroyed) return;
+          dragging = true;
+          try {
+            wrap.setPointerCapture?.(e.pointerId);
+          } catch {
+            // Ignore synthetic pointers without active pointer capture
+          }
+          scrubFromPointer(e.clientX);
+        },
+        { signal },
+      );
+      wrap.addEventListener(
+        'pointermove',
+        (e) => {
+          if (dragging) scrubFromPointer(e.clientX);
+        },
+        { signal },
+      );
+      wrap.addEventListener('pointerup', stopDrag, { signal });
+      wrap.addEventListener('pointercancel', stopDrag, { signal });
+      wrap.addEventListener('lostpointercapture', stopDrag, { signal });
     });
-
-    // Spacebar play/pause when modal is open
-    window.addEventListener('keydown', this.onWindowKeyDown);
 
     const stage = this.el.querySelector('.ts-stage');
     if (stage && typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
         this.mainCanvasCssW = 0;
         this.mainCanvasCssH = 0;
-        if (this.openState) this.redrawAll();
+        if (!this.destroyed && this.openState) this.redrawAll();
       });
       this.resizeObserver.observe(stage);
     }
   }
 
   private maxT(): number {
-    const n = this.manifest?.sequence.epochs.length ?? 8;
+    const epochs = this.manifest?.sequence?.epochs;
+    const n = Array.isArray(epochs) ? epochs.length : 8;
     return Math.max(0, n - 1);
   }
 
   private syncFieldButtons(): void {
     this.el.querySelectorAll<HTMLButtonElement>('[data-field]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.field === this.field);
+      const active = b.dataset.field === this.field;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
   }
 
   private syncViewButtons(): void {
     this.el.querySelectorAll<HTMLButtonElement>('[data-view]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.view === this.view);
+      const active = b.dataset.view === this.view;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
   }
 
@@ -1382,22 +1620,32 @@ export class TimeSeriesStudioModal {
   }
 
   private startPlayback(): void {
-    if (this.playing || !this.manifest) return;
+    if (this.playing || !this.manifest || this.destroyed || !this.openState) return;
+    const maxT = this.maxT();
+    if (maxT <= 0) return;
     this.playing = true;
-    this.playBtn.textContent = 'Pause';
-    const intervalMs = Math.max(25, Math.round(1000 / this.fps));
+    if (this.playBtn) {
+      this.playBtn.textContent = 'Pause';
+      this.playBtn.setAttribute('aria-pressed', 'true');
+    }
+    const safeFps = Number.isFinite(this.fps) && this.fps > 0 ? Math.min(60, this.fps) : 12;
+    const intervalMs = Math.max(25, Math.round(1000 / safeFps));
     const step = this.smoothSubframes ? 0.25 : 1.0;
 
     const tick = () => {
-      if (!this.playing) return;
-      const maxT = this.maxT();
+      if (!this.playing || this.destroyed || !this.openState) return;
+      const curMaxT = this.maxT();
+      if (curMaxT <= 0) {
+        this.stopPlayback();
+        return;
+      }
       let next = this.tFloat + step * this.playDirection;
       if (this.playbackMode === 'loop') {
-        if (next > maxT + 1e-6) next = 0;
-        if (next < 0) next = maxT;
+        if (next > curMaxT + 1e-6) next = 0;
+        if (next < 0) next = curMaxT;
       } else {
-        if (next >= maxT) {
-          next = maxT;
+        if (next >= curMaxT) {
+          next = curMaxT;
           this.playDirection = -1;
         } else if (next <= 0) {
           next = 0;
@@ -1412,7 +1660,10 @@ export class TimeSeriesStudioModal {
 
   private stopPlayback(): void {
     this.playing = false;
-    this.playBtn.textContent = 'Play';
+    if (this.playBtn) {
+      this.playBtn.textContent = 'Play';
+      this.playBtn.setAttribute('aria-pressed', 'false');
+    }
     if (this.playTimer !== null) {
       window.clearTimeout(this.playTimer);
       this.playTimer = null;
@@ -1420,16 +1671,18 @@ export class TimeSeriesStudioModal {
   }
 
   private setTFloat(raw: number): void {
+    if (this.destroyed || !Number.isFinite(raw)) return;
     const maxT = this.maxT();
     this.tFloat = Math.max(0, Math.min(maxT, raw));
-    this.scrubber.value = String(this.tFloat);
+    if (this.scrubber) this.scrubber.value = String(this.tFloat);
     this.updateEpochTickHighlight();
     this.redrawSparklines();
     void this.fetchFrame(this.tFloat);
   }
 
   private async openSequence(localOpts?: { paths?: string[]; dir_glob?: string }): Promise<void> {
-    this.statusPill.textContent = 'Building sequence...';
+    if (this.destroyed || !this.openState) return;
+    if (this.statusPill) this.statusPill.textContent = 'Building sequence...';
     if (!this.activeFrame && this.viewportSkeleton) {
       this.viewportSkeleton.hidden = false;
     }
@@ -1460,38 +1713,55 @@ export class TimeSeriesStudioModal {
         signal: controller.signal,
         body: JSON.stringify(body),
       });
-      if (seq !== this.openRequestSeq || controller.signal.aborted) return;
-      const json = (await resp.json()) as TimeSeriesManifestResponse & { error?: string };
-      if (seq !== this.openRequestSeq || controller.signal.aborted) return;
-      if (!resp.ok || json.error) {
-        throw new Error(json.error ?? `HTTP ${resp.status}`);
+      if (this.destroyed || seq !== this.openRequestSeq || controller.signal.aborted) return;
+      const json = (await resp.json().catch(() => null)) as
+        | (TimeSeriesManifestResponse & { error?: unknown })
+        | null;
+      if (this.destroyed || seq !== this.openRequestSeq || controller.signal.aborted) return;
+      const errField =
+        isPlainObject(json) && typeof json.error === 'string' && json.error.trim()
+          ? json.error.trim()
+          : null;
+      if (!resp.ok || errField) {
+        throw new Error(errField ?? `HTTP ${resp.status}`);
+      }
+      if (!isPlainObject(json) || !isPlainObject(json.sequence) || !Array.isArray(json.sequence.epochs)) {
+        throw new Error('Malformed time-series manifest');
       }
       this.manifest = json;
       const maxT = Math.max(0, json.sequence.epochs.length - 1);
-      this.scrubber.max = String(maxT);
-      this.tFloat = Math.min(this.tFloat, maxT);
-      this.scrubber.value = String(this.tFloat);
+      if (this.scrubber) this.scrubber.max = String(maxT);
+      this.tFloat = Number.isFinite(this.tFloat) ? Math.max(0, Math.min(this.tFloat, maxT)) : 0;
+      if (this.scrubber) this.scrubber.value = String(this.tFloat);
       this.renderEpochTicks();
-      this.updateHeaderMeta(json.locked_joint_bounds, json.active_field_units, json.cached_frames, json.max_cached_frames);
+      this.updateHeaderMeta(
+        json.locked_joint_bounds,
+        json.active_field_units,
+        json.cached_frames,
+        json.max_cached_frames,
+      );
       await this.fetchFrame(this.tFloat);
     } catch (err) {
       if (
+        this.destroyed ||
         seq !== this.openRequestSeq ||
         controller.signal.aborted ||
         TimeSeriesStudioModal.isAbortError(err)
       ) {
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeTsError(err instanceof Error ? err.message : String(err));
       if (!this.activeFrame) {
         if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
-        this.readoutStrip.innerHTML =
-          '<span class="ts-readout-item">Sequence telemetry unavailable.</span>';
+        if (this.readoutStrip) {
+          this.readoutStrip.innerHTML =
+            '<span class="ts-readout-item">Sequence telemetry unavailable.</span>';
+        }
       }
-      if (!this.manifest) {
+      if (!this.manifest && this.ticksWrap) {
         this.ticksWrap.innerHTML = '';
       }
-      this.statusPill.textContent = `Error: ${msg}`;
+      if (this.statusPill) this.statusPill.textContent = `Error: ${msg}`;
       this.options.onNotify?.('Failed to open time-series sequence', msg);
     } finally {
       if (this.openAbort === controller) {
@@ -1501,6 +1771,7 @@ export class TimeSeriesStudioModal {
   }
 
   private async fetchFrame(tVal: number): Promise<TimeSeriesFrameResponse | null> {
+    if (this.destroyed || !Number.isFinite(tVal)) return null;
     this.frameAbort?.abort();
     const controller = new AbortController();
     this.frameAbort = controller;
@@ -1517,11 +1788,20 @@ export class TimeSeriesStudioModal {
           include_slice: false,
         }),
       });
-      if (seq !== this.frameRequestSeq || controller.signal.aborted) return null;
-      const json = (await resp.json()) as TimeSeriesFrameResponse & { error?: string };
-      if (seq !== this.frameRequestSeq || controller.signal.aborted) return null;
-      if (!resp.ok || json.error) {
-        throw new Error(json.error ?? `HTTP ${resp.status}`);
+      if (this.destroyed || seq !== this.frameRequestSeq || controller.signal.aborted) return null;
+      const json = (await resp.json().catch(() => null)) as
+        | (TimeSeriesFrameResponse & { error?: unknown })
+        | null;
+      if (this.destroyed || seq !== this.frameRequestSeq || controller.signal.aborted) return null;
+      const errField =
+        isPlainObject(json) && typeof json.error === 'string' && json.error.trim()
+          ? json.error.trim()
+          : null;
+      if (!resp.ok || errField) {
+        throw new Error(errField ?? `HTTP ${resp.status}`);
+      }
+      if (!isPlainObject(json)) {
+        throw new Error('Malformed epoch frame response');
       }
       this.activeFrame = json;
       if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
@@ -1536,19 +1816,22 @@ export class TimeSeriesStudioModal {
       return json;
     } catch (err) {
       if (
+        this.destroyed ||
         seq !== this.frameRequestSeq ||
         controller.signal.aborted ||
         TimeSeriesStudioModal.isAbortError(err)
       ) {
         return null;
       }
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeTsError(err instanceof Error ? err.message : String(err));
       if (!this.activeFrame) {
         if (this.viewportSkeleton) this.viewportSkeleton.hidden = true;
-        this.readoutStrip.innerHTML =
-          '<span class="ts-readout-item">Epoch telemetry unavailable.</span>';
+        if (this.readoutStrip) {
+          this.readoutStrip.innerHTML =
+            '<span class="ts-readout-item">Epoch telemetry unavailable.</span>';
+        }
       }
-      this.statusPill.textContent = `Frame error: ${msg}`;
+      if (this.statusPill) this.statusPill.textContent = `Frame error: ${msg}`;
       return null;
     } finally {
       if (this.frameAbort === controller) {
@@ -1563,22 +1846,39 @@ export class TimeSeriesStudioModal {
     cached: number,
     maxCached: number,
   ): void {
-    const nEpochs = this.manifest?.sequence.epochs.length ?? 0;
-    this.statusPill.textContent = `${nEpochs} epochs, Cache ${cached}/${maxCached}, MPB Locked`;
-    this.lockedBadge.textContent = `Locked [${bounds[0].toFixed(2)}, ${bounds[1].toFixed(2)}] ${formatTimeSeriesFieldUnits(units)}`;
+    const epochs = this.manifest?.sequence?.epochs;
+    const nEpochs = Array.isArray(epochs) ? epochs.length : 0;
+    const safeCached = Number.isFinite(cached) ? Math.max(0, Math.round(cached)) : 0;
+    const safeMaxCached = Number.isFinite(maxCached) ? Math.max(0, Math.round(maxCached)) : 0;
+    if (this.statusPill) {
+      this.statusPill.textContent = `${nEpochs} epochs, Cache ${safeCached}/${safeMaxCached}, MPB Locked`;
+    }
+    if (this.lockedBadge) {
+      const b0 = Array.isArray(bounds) ? fmtFiniteFixed(bounds[0], 2) : 'N/A';
+      const b1 = Array.isArray(bounds) ? fmtFiniteFixed(bounds[1], 2) : 'N/A';
+      this.lockedBadge.textContent = `Locked [${b0}, ${b1}] ${formatTimeSeriesFieldUnits(units)}`;
+    }
   }
 
   private updateReadouts(frame: TimeSeriesFrameResponse): void {
     const maxT = this.maxT();
-    this.timeReadout.textContent = `z = ${frame.redshift.toFixed(2)}, t_lb = ${frame.lookback_gyr.toFixed(2)} Gyr, t = ${frame.t_float.toFixed(2)} / ${maxT.toFixed(2)}`;
+    if (this.timeReadout) {
+      this.timeReadout.textContent = `z = ${fmtFiniteFixed(frame.redshift, 2)}, t_lb = ${fmtFiniteFixed(frame.lookback_gyr, 2)} Gyr, t = ${fmtFiniteFixed(frame.t_float, 2)} / ${maxT.toFixed(2)}`;
+    }
 
-    const m = frame.metrics;
+    const m = isPlainObject(frame.metrics) ? frame.metrics : null;
+    if (!this.readoutStrip) return;
+    if (!m) {
+      this.readoutStrip.innerHTML =
+        '<span class="ts-readout-item">Epoch telemetry unavailable.</span>';
+      return;
+    }
     this.readoutStrip.innerHTML = `
-      <span class="ts-readout-item"><span>log M*</span><b>${m.log_mstar.toFixed(2)}</b></span>
+      <span class="ts-readout-item"><span>log M*</span><b>${fmtFiniteFixed(m.log_mstar, 2)}</b></span>
       <span class="ts-readout-sep"></span>
       <span class="ts-readout-item"><span>SFR</span><b>${fmtCompact(m.sfr_msun_yr, 1)}</b></span>
       <span class="ts-readout-sep"></span>
-      <span class="ts-readout-item"><span>log N(OVI)</span><b>${m.log_n_ovi.toFixed(2)}</b></span>
+      <span class="ts-readout-item"><span>log N(OVI)</span><b>${fmtFiniteFixed(m.log_n_ovi, 2)}</b></span>
       <span class="ts-readout-sep"></span>
       <span class="ts-readout-item"><span><i>T</i><sub>sl</sub></span><b>${fmtCompact(m.t_sl_kev, 2)} keV</b></span>
       <span class="ts-readout-sep"></span>
@@ -1589,37 +1889,42 @@ export class TimeSeriesStudioModal {
   }
 
   private renderEpochTicks(): void {
-    const epochs = this.manifest?.sequence.epochs ?? [];
+    if (!this.ticksWrap) return;
+    const rawEpochs = this.manifest?.sequence?.epochs;
+    const epochs = (Array.isArray(rawEpochs) ? rawEpochs : []).filter(
+      (ep): ep is EpochDescriptor => isPlainObject(ep),
+    );
     this.ticksWrap.innerHTML = epochs
-      .map(
-        (ep) => `
-          <button type="button" class="ts-epoch-tick" data-cursor="pointer" data-epoch-idx="${ep.epoch_idx}" data-tooltip="Jump to Snap ${ep.snap_num}">
-            <span>z=${ep.redshift.toFixed(2)}</span>
-            <span class="ts-tick-sub">${ep.lookback_gyr.toFixed(1)} Gyr</span>
+      .map((ep) => {
+        const idx = Number.isFinite(ep.epoch_idx) ? String(ep.epoch_idx) : '0';
+        const snap = Number.isFinite(ep.snap_num) ? String(ep.snap_num) : '0';
+        return `
+          <button type="button" class="ts-epoch-tick" data-cursor="pointer" data-epoch-idx="${escapeHtml(idx)}" data-tooltip="Jump to Snap ${escapeHtml(snap)}">
+            <span>z=${fmtFiniteFixed(ep.redshift, 2)}</span>
+            <span class="ts-tick-sub">${fmtFiniteFixed(ep.lookback_gyr, 1)} Gyr</span>
           </button>
-        `,
-      )
+        `;
+      })
       .join('');
-
-    this.ticksWrap.querySelectorAll<HTMLButtonElement>('[data-epoch-idx]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        uisfx.play('click');
-        this.stopPlayback();
-        const idx = Number(btn.dataset.epochIdx);
-        if (Number.isFinite(idx)) this.setTFloat(idx);
-      });
-    });
     this.updateEpochTickHighlight();
   }
 
   private updateEpochTickHighlight(): void {
+    if (!this.ticksWrap) return;
     const nearest = Math.round(this.tFloat);
     this.ticksWrap.querySelectorAll<HTMLButtonElement>('[data-epoch-idx]').forEach((btn) => {
-      btn.classList.toggle('active', Number(btn.dataset.epochIdx) === nearest);
+      const active = Number(btn.dataset.epochIdx) === nearest;
+      btn.classList.toggle('active', active);
+      if (active) {
+        btn.setAttribute('aria-current', 'step');
+      } else {
+        btn.removeAttribute('aria-current');
+      }
     });
   }
 
   private redrawAll(): void {
+    if (this.destroyed) return;
     this.redrawMainViewport();
     this.redrawSparklines();
   }
@@ -1631,19 +1936,21 @@ export class TimeSeriesStudioModal {
     targetH?: number,
     dprOverride?: number,
   ): void {
-    const dpr = dprOverride ?? (targetW ? 1 : Math.min(2, window.devicePixelRatio || 1));
+    if (!canvas || !frame) return;
+    const rawDpr = dprOverride ?? (targetW ? 1 : (window.devicePixelRatio || 1));
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(2, rawDpr) : 1;
     let cssW: number;
     let cssH: number;
     if (targetW !== undefined && targetH !== undefined) {
-      cssW = targetW;
-      cssH = targetH;
+      cssW = Number.isFinite(targetW) && targetW > 0 ? targetW : 320;
+      cssH = Number.isFinite(targetH) && targetH > 0 ? targetH : 240;
     } else if (canvas === this.mainCanvas && this.mainCanvasCssW > 0 && this.mainCanvasCssH > 0) {
       cssW = targetW ?? this.mainCanvasCssW;
       cssH = targetH ?? this.mainCanvasCssH;
     } else {
       const rect = canvas.getBoundingClientRect();
-      const measuredW = Math.max(320, Math.round(rect.width));
-      const measuredH = Math.max(240, Math.round(rect.height));
+      const measuredW = Math.max(320, Math.round(Number.isFinite(rect.width) ? rect.width : 320));
+      const measuredH = Math.max(240, Math.round(Number.isFinite(rect.height) ? rect.height : 240));
       if (canvas === this.mainCanvas && rect.width > 0 && rect.height > 0) {
         this.mainCanvasCssW = measuredW;
         this.mainCanvasCssH = measuredH;
@@ -1669,11 +1976,22 @@ export class TimeSeriesStudioModal {
     const cbMargin = 64;
     const availW = Math.max(120, cssW - cbMargin);
     const plotSide = Math.min(availW - 14, cssH - 16);
+    if (!Number.isFinite(plotSide) || plotSide <= 0) {
+      ctx.restore();
+      return;
+    }
     const plotX = Math.round((availW - plotSide) * 0.5);
     const plotY = Math.round((cssH - plotSide) * 0.5);
 
-    if (!this.offscreenCanvas || !this.offscreenCtx) return;
+    if (!this.offscreenCanvas || !this.offscreenCtx) {
+      ctx.restore();
+      return;
+    }
     const n = frame.size;
+    if (!Number.isInteger(n) || n <= 0 || n > 2048) {
+      ctx.restore();
+      return;
+    }
     if (this.offscreenCanvas.width !== n || this.offscreenCanvas.height !== n) {
       this.offscreenCanvas.width = n;
       this.offscreenCanvas.height = n;
@@ -1695,14 +2013,17 @@ export class TimeSeriesStudioModal {
       (t) => sampleRgb(cmap, t),
       TS_PERCEPTUAL_GAMMA,
     );
-    const [lo, hi] = frame.locked_joint_bounds;
+    const rawBounds = Array.isArray(frame.locked_joint_bounds) ? frame.locked_joint_bounds : [0, 1];
+    const lo = Number.isFinite(rawBounds[0]) ? rawBounds[0] : 0;
+    const hi = Number.isFinite(rawBounds[1]) && rawBounds[1] > lo ? rawBounds[1] : lo + 1;
     const invSpan = 1 / Math.max(1e-5, hi - lo);
-    const vals = frame.values;
+    const vals = frame.values && typeof frame.values.length === 'number' ? frame.values : [];
+    const valsLen = vals.length;
     const data = imgData.data;
     const total = n * n;
 
     for (let i = 0; i < total; i++) {
-      const v = vals[i];
+      const v = i < valsLen ? vals[i] : Number.NaN;
       let lutIdx = 0;
       if (Number.isFinite(v)) {
         const norm = (v - lo) * invSpan;
@@ -1728,15 +2049,15 @@ export class TimeSeriesStudioModal {
 
     // Burned-in Top-Left HUD (Sequence title, z, t_lb, optional orbit angle)
     const maxT = this.maxT();
-    const orbitDeg = maxT > 0 ? (frame.t_float / maxT) * 180.0 : 0;
+    const orbitDeg = maxT > 0 && Number.isFinite(frame.t_float) ? (frame.t_float / maxT) * 180.0 : 0;
     const hudLines = [
-      `${frame.field_label} (${frame.view === 'edge' ? 'Edge-on' : 'Face-on'})`,
-      `z = ${frame.redshift.toFixed(2)}   t_lb = ${frame.lookback_gyr.toFixed(2)} Gyr`,
+      `${String(frame.field_label ?? '')} (${frame.view === 'edge' ? 'Edge-on' : 'Face-on'})`,
+      `z = ${fmtFiniteFixed(frame.redshift, 2)}   t_lb = ${fmtFiniteFixed(frame.lookback_gyr, 2)} Gyr`,
     ];
     if (this.showOrbitHud) {
-      hudLines.push(`Snap ${frame.snap_num_interp.toFixed(1)}   Orbit ${orbitDeg.toFixed(0)} deg`);
+      hudLines.push(`Snap ${fmtFiniteFixed(frame.snap_num_interp, 1)}   Orbit ${fmtFiniteFixed(orbitDeg, 0)} deg`);
     } else {
-      hudLines.push(`Snap ${frame.snap_num_interp.toFixed(1)}   Frame ${frame.t_float.toFixed(2)}/${maxT.toFixed(1)}`);
+      hudLines.push(`Snap ${fmtFiniteFixed(frame.snap_num_interp, 1)}   Frame ${fmtFiniteFixed(frame.t_float, 2)}/${maxT.toFixed(1)}`);
     }
 
     const hudPadX = 9;
@@ -1821,13 +2142,16 @@ export class TimeSeriesStudioModal {
   }
 
   private redrawMainViewport(): void {
-    if (!this.activeFrame) return;
+    if (!this.activeFrame || !this.mainCanvas) return;
     this.renderFrameToCanvas(this.mainCanvas, this.activeFrame);
   }
 
   private redrawSparklines(): void {
-    const epochs = this.manifest?.sequence.metric_track.epochs;
-    if (!epochs || epochs.length === 0) return;
+    const rawEpochs = this.manifest?.sequence?.metric_track?.epochs;
+    const epochs = (Array.isArray(rawEpochs) ? rawEpochs : []).filter(
+      (e): e is EpochMetrics => isPlainObject(e),
+    );
+    if (epochs.length === 0) return;
 
     const isLight = store.get().theme === 'light';
     const cvd = store.get().colorblindSafe;
@@ -1852,7 +2176,7 @@ export class TimeSeriesStudioModal {
         aVals: epochs.map((e) => e.sfr_msun_yr),
         bVals: epochs.map((e) => e.log_n_ovi),
         aFmt: (v) => `${fmtCompact(v, 1)} M\u2609 yr\u207b\u00b9`,
-        bFmt: (v) => v.toFixed(2),
+        bFmt: (v) => fmtFiniteFixed(v, 2),
       },
       {
         slot: 1,
@@ -1884,24 +2208,33 @@ export class TimeSeriesStudioModal {
     const lo = Math.min(n - 1, Math.floor(tClamped));
     const hi = Math.min(n - 1, lo + 1);
     const alpha = tClamped - lo;
+    const safeLerp = (arr: number[]): number => {
+      const v0 = arr[lo];
+      const v1 = arr[hi];
+      if (Number.isFinite(v0) && Number.isFinite(v1)) return (1 - alpha) * v0 + alpha * v1;
+      if (Number.isFinite(v0)) return v0;
+      if (Number.isFinite(v1)) return v1;
+      return Number.NaN;
+    };
 
     for (const sp of specs) {
-      const aCur = (1 - alpha) * sp.aVals[lo] + alpha * sp.aVals[hi];
-      const bCur = (1 - alpha) * sp.bVals[lo] + alpha * sp.bVals[hi];
+      const aCur = safeLerp(sp.aVals);
+      const bCur = safeLerp(sp.bVals);
       const slotEl = this.sparkValSlots[sp.slot];
       if (slotEl) {
         slotEl.innerHTML = `
-          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.aColor}"></span><span>${formatMathHtml(sp.aLabel)} ${sp.aFmt(aCur)}</span></span>
-          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.bColor}"></span><span>${formatMathHtml(sp.bLabel)} ${sp.bFmt(bCur)}</span></span>
+          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.aColor}"></span><span>${formatMathHtml(sp.aLabel)} ${escapeHtml(sp.aFmt(aCur))}</span></span>
+          <span class="ts-spark-badge"><span class="ts-swatch" style="background:${sp.bColor}"></span><span>${formatMathHtml(sp.bLabel)} ${escapeHtml(sp.bFmt(bCur))}</span></span>
         `;
       }
 
       const canvas = this.sparkCanvases[sp.slot];
       if (!canvas) continue;
       const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
-      const w = Math.max(200, Math.round(rect.width));
-      const h = Math.max(68, Math.round(rect.height));
+      const rawDpr = window.devicePixelRatio || 1;
+      const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(2, rawDpr) : 1;
+      const w = Math.max(200, Math.round(Number.isFinite(rect.width) ? rect.width : 200));
+      const h = Math.max(68, Math.round(Number.isFinite(rect.height) ? rect.height : 68));
       if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
         canvas.width = Math.round(w * dpr);
         canvas.height = Math.round(h * dpr);
@@ -1932,8 +2265,13 @@ export class TimeSeriesStudioModal {
       }
 
       const rangeOf = (arr: number[]): [number, number] => {
-        let mn = Math.min(...arr);
-        let mx = Math.max(...arr);
+        let mn = Number.POSITIVE_INFINITY;
+        let mx = Number.NEGATIVE_INFINITY;
+        for (const v of arr) {
+          if (!Number.isFinite(v)) continue;
+          if (v < mn) mn = v;
+          if (v > mx) mx = v;
+        }
         if (!Number.isFinite(mn) || !Number.isFinite(mx)) return [0, 1];
         if (Math.abs(mx - mn) < 1e-12) {
           const pad = Math.abs(mn) * 0.15 + 1e-6;
@@ -1953,20 +2291,34 @@ export class TimeSeriesStudioModal {
 
       const drawSeries = (arr: number[], mn: number, mx: number, color: string, fillAlpha: number) => {
         ctx.beginPath();
+        let started = false;
+        let firstX = padL;
+        let lastX = padL;
         for (let i = 0; i < arr.length; i++) {
+          const v = arr[i];
+          if (!Number.isFinite(v)) {
+            started = false;
+            continue;
+          }
           const x = xFor(i);
-          const y = yFor(arr[i], mn, mx);
-          if (i === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+          const y = yFor(v, mn, mx);
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+            if (fillAlpha > 0 && i === 0) firstX = x;
+          } else {
+            ctx.lineTo(x, y);
+          }
+          lastX = x;
         }
         ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.stroke();
 
-        // Subtle area fill under curve A
-        if (fillAlpha > 0) {
-          ctx.lineTo(xFor(arr.length - 1), padT + ph);
-          ctx.lineTo(xFor(0), padT + ph);
+        // Subtle area fill under curve A when all points are contiguous finite values
+        if (fillAlpha > 0 && started && arr.every((v) => Number.isFinite(v))) {
+          ctx.lineTo(lastX, padT + ph);
+          ctx.lineTo(firstX, padT + ph);
           ctx.closePath();
           ctx.fillStyle = color;
           ctx.globalAlpha = fillAlpha;
@@ -1995,10 +2347,10 @@ export class TimeSeriesStudioModal {
       ctx.textAlign = 'center';
       ctx.textBaseline = 'top';
       ctx.fillStyle = isLight ? '#4b5263' : '#94a3b8';
-      ctx.fillText(`z=${epochs[0].redshift.toFixed(1)}`, padL, padT + ph + 4);
+      ctx.fillText(`z=${fmtFiniteFixed(epochs[0].redshift, 1)}`, padL, padT + ph + 4);
       const midIdx = Math.floor(n / 2);
-      ctx.fillText(`z=${epochs[midIdx].redshift.toFixed(1)}`, xFor(midIdx), padT + ph + 4);
-      ctx.fillText(`z=${epochs[n - 1].redshift.toFixed(1)}`, padL + pw, padT + ph + 4);
+      ctx.fillText(`z=${fmtFiniteFixed(epochs[midIdx].redshift, 1)}`, xFor(midIdx), padT + ph + 4);
+      ctx.fillText(`z=${fmtFiniteFixed(epochs[n - 1].redshift, 1)}`, padL + pw, padT + ph + 4);
 
       // Bold vertical playhead cursor in lockstep with cosmic-time scrubber
       const curX = xFor(tClamped);
@@ -2010,12 +2362,13 @@ export class TimeSeriesStudioModal {
       ctx.stroke();
 
       // Highlight dots on both curves at current fractional t_float
-      const ay = yFor(aCur, aMin, aMax);
-      const by = yFor(bCur, bMin, bMax);
+      const ay = Number.isFinite(aCur) ? yFor(aCur, aMin, aMax) : Number.NaN;
+      const by = Number.isFinite(bCur) ? yFor(bCur, bMin, bMax) : Number.NaN;
       for (const [cy, col] of [
         [ay, sp.aColor],
         [by, sp.bColor],
       ] as const) {
+        if (!Number.isFinite(cy)) continue;
         ctx.beginPath();
         ctx.arc(curX, cy, 3.8, 0, Math.PI * 2);
         ctx.fillStyle = col;
@@ -2041,14 +2394,16 @@ export class TimeSeriesStudioModal {
 
   private setExportBusy(busy: boolean, statusText = ''): void {
     this.exporting = busy;
-    this.exportStatusEl.textContent = statusText;
-    this.el
-      .querySelectorAll<HTMLButtonElement>(
-        '[data-action="export-webm"], [data-action="export-gif"], [data-action="export-pngs"]',
-      )
-      .forEach((b) => {
-        b.disabled = busy;
-      });
+    if (this.exportStatusEl) this.exportStatusEl.textContent = statusText;
+    if (typeof this.el?.querySelectorAll === 'function') {
+      this.el
+        .querySelectorAll<HTMLButtonElement>(
+          '[data-action="export-webm"], [data-action="export-gif"], [data-action="export-pngs"]',
+        )
+        .forEach((b) => {
+          b.disabled = busy;
+        });
+    }
   }
 
   private async fetchAllExportFrames(
@@ -2063,10 +2418,10 @@ export class TimeSeriesStudioModal {
     const frames: TimeSeriesFrameResponse[] = [];
     try {
       for (let i = 0; i < timestamps.length; i++) {
-        if (controller.signal.aborted) {
-          throw new DOMException('Export aborted', 'AbortError');
+        throwIfModalExportAborted(this, controller.signal);
+        if (this.exportStatusEl) {
+          this.exportStatusEl.textContent = `Rendering ${i + 1}/${timestamps.length}...`;
         }
-        this.exportStatusEl.textContent = `Rendering ${i + 1}/${timestamps.length}...`;
         const resp = await fetch(`${API_BASE}/api/timeseries/frame`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -2078,8 +2433,21 @@ export class TimeSeriesStudioModal {
             include_slice: false,
           }),
         });
+        throwIfModalExportAborted(this, controller.signal);
         if (!resp.ok) throw new Error(`HTTP ${resp.status} at t=${timestamps[i]}`);
-        frames.push((await resp.json()) as TimeSeriesFrameResponse);
+        const json = (await resp.json().catch(() => null)) as
+          | (TimeSeriesFrameResponse & { error?: unknown })
+          | null;
+        throwIfModalExportAborted(this, controller.signal);
+        const errField =
+          isPlainObject(json) && typeof json.error === 'string' && json.error.trim()
+            ? json.error.trim()
+            : null;
+        if (errField) throw new Error(errField);
+        if (!isPlainObject(json)) {
+          throw new Error(`Malformed frame response at t=${timestamps[i]}`);
+        }
+        frames.push(json);
       }
       return frames;
     } finally {
@@ -2110,14 +2478,17 @@ export class TimeSeriesStudioModal {
       scratch = document.createElement('canvas');
       scratch.width = exportW;
       scratch.height = exportH;
-      const sctx = scratch.getContext('2d')!;
+      const sctx = scratch.getContext('2d');
+      if (!sctx) throw new Error('2D canvas context unavailable');
       const fps = Number.isFinite(this.fps) && this.fps > 0 ? this.fps : 12;
       const delayMs = Math.max(20, Math.round(1000 / fps));
 
       const gifFrames: GifFrameInput[] = [];
       for (let i = 0; i < frames.length; i++) {
         throwIfModalExportAborted(this, controller.signal);
-        this.exportStatusEl.textContent = `Encoding GIF ${i + 1}/${frames.length}...`;
+        if (this.exportStatusEl) {
+          this.exportStatusEl.textContent = `Encoding GIF ${i + 1}/${frames.length}...`;
+        }
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
         const rgba = sctx.getImageData(0, 0, exportW, exportH).data;
         gifFrames.push({ rgba, delayMs });
@@ -2141,7 +2512,7 @@ export class TimeSeriesStudioModal {
       return bytes;
     } catch (err) {
       if (TimeSeriesStudioModal.isAbortError(err)) return null;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeTsError(err instanceof Error ? err.message : String(err));
       this.options.onNotify?.('GIF export failed', msg);
       return null;
     } finally {
@@ -2162,7 +2533,7 @@ export class TimeSeriesStudioModal {
    */
   async exportWebM(): Promise<void> {
     if (this.exporting || !this.manifest || this.destroyed || this.openState === false) return;
-    if (typeof MediaRecorder === 'undefined' || typeof this.mainCanvas.captureStream !== 'function') {
+    if (typeof MediaRecorder === 'undefined' || typeof this.mainCanvas?.captureStream !== 'function') {
       this.options.onNotify?.(
         'WebM MediaRecorder unavailable',
         'Use Export GIF or Export PNGs in this browser',
@@ -2200,7 +2571,7 @@ export class TimeSeriesStudioModal {
       const activeRecorder = recorder;
       const chunks: BlobPart[] = [];
       activeRecorder.ondataavailable = (ev) => {
-        if (ev.data.size > 0) chunks.push(ev.data);
+        if (ev?.data && ev.data.size > 0) chunks.push(ev.data);
       };
       const done = new Promise<Blob>((resolve, reject) => {
         activeRecorder.onstop = () => resolve(new Blob(chunks, { type: mimeType || 'video/webm' }));
@@ -2216,7 +2587,9 @@ export class TimeSeriesStudioModal {
       const frameDelay = Math.max(1, Math.round(1000 / fps));
       for (let i = 0; i < frames.length; i++) {
         throwIfModalExportAborted(this, controller.signal);
-        this.exportStatusEl.textContent = `Recording WebM ${i + 1}/${frames.length}...`;
+        if (this.exportStatusEl) {
+          this.exportStatusEl.textContent = `Recording WebM ${i + 1}/${frames.length}...`;
+        }
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
         frames[i] = undefined as unknown as TimeSeriesFrameResponse;
         await sleepWithExportSignal(frameDelay, this, controller.signal);
@@ -2239,7 +2612,7 @@ export class TimeSeriesStudioModal {
       );
     } catch (err) {
       if (TimeSeriesStudioModal.isAbortError(err)) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeTsError(err instanceof Error ? err.message : String(err));
       this.options.onNotify?.('WebM export failed', msg);
     } finally {
       if (recorder && recorder.state !== 'inactive') {
@@ -2289,9 +2662,11 @@ export class TimeSeriesStudioModal {
       const zipEntries: Array<{ name: string; data: Uint8Array }> = [];
       for (let i = 0; i < frames.length; i++) {
         throwIfModalExportAborted(this, controller.signal);
-        this.exportStatusEl.textContent = `Encoding PNG ${i + 1}/${frames.length}...`;
+        if (this.exportStatusEl) {
+          this.exportStatusEl.textContent = `Encoding PNG ${i + 1}/${frames.length}...`;
+        }
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH, scale);
-        const redshift = frames[i].redshift;
+        const redshift = Number.isFinite(frames[i].redshift) ? frames[i].redshift : 0;
         frames[i] = undefined as unknown as TimeSeriesFrameResponse;
         const pngBlob = await new Promise<Blob | null>((resolve) =>
           exportScratch.toBlob((b) => resolve(b), 'image/png'),
@@ -2324,7 +2699,7 @@ export class TimeSeriesStudioModal {
       );
     } catch (err) {
       if (TimeSeriesStudioModal.isAbortError(err)) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = sanitizeTsError(err instanceof Error ? err.message : String(err));
       this.options.onNotify?.('PNG frame export failed', msg);
     } finally {
       if (scratch) {
@@ -2357,6 +2732,7 @@ function sleepWithExportSignal(ms: number, modal: unknown, signal?: AbortSignal)
   if (signal?.aborted || m.destroyed || m.openState === false) {
     return Promise.reject(new DOMException('Export aborted', 'AbortError'));
   }
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 1;
   return new Promise((resolve, reject) => {
     const clear = typeof window.clearTimeout === 'function' ? window.clearTimeout.bind(window) : clearTimeout;
     const onAbort = () => {
@@ -2366,7 +2742,7 @@ function sleepWithExportSignal(ms: number, modal: unknown, signal?: AbortSignal)
     const timer = window.setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
-    }, ms);
+    }, safeMs);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }

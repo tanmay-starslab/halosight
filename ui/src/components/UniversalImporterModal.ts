@@ -8,6 +8,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { isBrowserDirectoryEntry, type BrowserDropItemLike } from '../lib/fileDropRouter';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 export type UnitPresetId =
   | 'astro_kpc_msun_kms'
   | 'cgs'
@@ -484,10 +485,138 @@ function formatFileList(names: readonly string[], limit = 3): string {
   return names.length > limit ? `${shown} (+${names.length - limit} more)` : shown;
 }
 
+const PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_HEADER_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
+const OPENSSH_KEY_BLOB_RE = /\b(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521))\s+[A-Za-z0-9+/=]{16,}(?:\s+[^\s'"]+)?/g;
+const AUTH_HEADER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
+const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s:@?#]+):([^/\s@?#]+)@/gi;
+const SECRET_ASSIGN_RE =
+  /\b(CGS_AUTH_TOKEN|AUTH_TOKEN|ACCESS_TOKEN|API_KEY|SECRET_KEY|CLIENT_SECRET|PASSWORD|PASSPHRASE|SSH_PASS|PRIVATE_KEY|GITHUB_TOKEN|GH_TOKEN|TOKEN)(\s*[:=]\s*)(["']?)([^"'\s&;,)]+)\3/gi;
+const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
+
+function isPlaceholderSecretValue(val: string): boolean {
+  if (!val) return true;
+  if (val.startsWith('$') || val.startsWith('${')) return true;
+  if (val.startsWith('<') && val.endsWith('>')) return true;
+  if (val === '[REDACTED]' || val === '***') return true;
+  return false;
+}
+
+/** Redact embedded SSH private/public keys, bearer tokens, secret assignments, and URL credentials. */
+export function redactImporterSecrets(text: string): string {
+  if (typeof text !== 'string' || !text) return '';
+  return text
+    .replace(PEM_BLOCK_RE, '[REDACTED PRIVATE KEY]')
+    .replace(PEM_HEADER_RE, '[REDACTED PRIVATE KEY]')
+    .replace(OPENSSH_KEY_BLOB_RE, '[REDACTED SSH KEY]')
+    .replace(AUTH_HEADER_RE, '$1 [REDACTED]')
+    .replace(URL_USERINFO_RE, '$1$2:[REDACTED]@')
+    .replace(SECRET_ASSIGN_RE, (full, key: string, sep: string, quote: string, val: string) => {
+      if (isPlaceholderSecretValue(val)) return full;
+      return `${key}${sep}${quote}[REDACTED]${quote}`;
+    });
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+/** Validate a user-entered local snapshot path without echoing embedded URL credentials. */
+export function validateLocalImportPath(raw: string): { path: string; error: string | null } {
+  if (typeof raw !== 'string') {
+    return { path: '', error: 'Enter a local file path first.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { path: '', error: 'Enter a local file path first.' };
+  }
+  if (trimmed.length > 4096) {
+    return { path: '', error: 'Local file path is too long (maximum 4096 characters).' };
+  }
+  if (hasControlChar(trimmed)) {
+    return { path: '', error: 'Local file path contains invalid control characters.' };
+  }
+  if (URL_SCHEME_RE.test(trimmed) && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    return { path: '', error: 'Enter a local filesystem path, not a URL.' };
+  }
+  return { path: trimmed, error: null };
+}
+
+/** Strip path traversal, quotes, and control chars from a Content-Disposition download filename. */
+export function sanitizeDownloadFilename(
+  raw: string | null | undefined,
+  fallback = 'halosight_snapshot.arrow',
+): string {
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) continue;
+    cleaned += raw[i];
+  }
+  cleaned = cleaned.replace(/["'<>|:*?]/g, '').trim();
+  const base = basenameOf(cleaned).replace(/^\.+/, '').replace(/^-+/, '').trim();
+  if (!base || base === '.' || base === '..') return fallback;
+  const safe = base.replace(/\s+/g, '_').slice(0, 128);
+  return safe || fallback;
+}
+
+function extractDispositionFilename(header: string | null): string {
+  if (!header) return 'halosight_snapshot.arrow';
+  const extMatch = header.match(/filename\*\s*=\s*(?:UTF-8|utf-8)''([^;]+)/i);
+  if (extMatch?.[1]) {
+    const rawExt = extMatch[1].trim().replace(/^"(.*)"$/, '$1');
+    try {
+      return sanitizeDownloadFilename(decodeURIComponent(rawExt));
+    } catch {
+      return sanitizeDownloadFilename(rawExt);
+    }
+  }
+  const quotedMatch = header.match(/filename\s*=\s*"([^"]+)"/i);
+  if (quotedMatch?.[1]) {
+    return sanitizeDownloadFilename(quotedMatch[1]);
+  }
+  const bareMatch = header.match(/filename\s*=\s*([^;\s]+)/i);
+  return sanitizeDownloadFilename(bareMatch?.[1]);
+}
+
+function isValidCatalog(raw: unknown): raw is ImportFormatsCatalog {
+  if (!isPlainObject(raw)) return false;
+  if (!Array.isArray(raw.unit_presets) || !Array.isArray(raw.demo_fixtures)) return false;
+  const presetsOk = raw.unit_presets.every(
+    (item) => isPlainObject(item) && typeof item.preset === 'string' && isPlainObject(item.spec),
+  );
+  const demosOk = raw.demo_fixtures.every(
+    (item) =>
+      isPlainObject(item) &&
+      typeof item.id === 'string' &&
+      typeof item.title === 'string' &&
+      typeof item.code === 'string' &&
+      typeof item.subtitle === 'string',
+  );
+  return presetsOk && demosOk;
+}
+
+function maxFiniteCount(counts: readonly number[]): number {
+  let max = 1;
+  for (let i = 0; i < counts.length; i += 1) {
+    const v = counts[i];
+    if (Number.isFinite(v) && v > max) {
+      max = v;
+    }
+  }
+  return max;
+}
+
 async function responseError(resp: Response): Promise<string> {
   if (resp.status === 413) return UPLOAD_TOO_LARGE_MSG;
-  const errBody = (await resp.json().catch(() => null)) as { error?: string } | null;
-  return errBody?.error || `HTTP ${resp.status}`;
+  const errBody = (await resp.json().catch(() => null)) as { error?: unknown } | null;
+  const msg = typeof errBody?.error === 'string' ? errBody.error.trim() : '';
+  return redactImporterSecrets(msg || `HTTP ${resp.status}`);
 }
 
 function formatMassMsun(msun: number): string {
@@ -528,6 +657,7 @@ export interface UniversalImporterModalCallbacks {
 export class UniversalImporterModal {
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
+  private _unbindBackdropGuard: (() => void) | null = null;
   private _eventsAc = new AbortController();
   readonly el: HTMLElement;
   private openState = false;
@@ -648,10 +778,12 @@ export class UniversalImporterModal {
     if (this.loadBtnEl) {
       this.loadBtnEl.disabled = !this.hasValidReportForActiveSource();
       this.loadBtnEl.textContent = 'Load into 3D';
+      this.loadBtnEl.setAttribute?.('aria-busy', 'false');
     }
     if (this.exportArrowBtnEl) {
       this.exportArrowBtnEl.disabled = false;
       this.exportArrowBtnEl.textContent = 'Export Arrow IPC';
+      this.exportArrowBtnEl.setAttribute?.('aria-busy', 'false');
     }
   }
 
@@ -685,17 +817,17 @@ export class UniversalImporterModal {
   openWithPath(path: string): void {
     if (this.destroyed) return;
     this.openModalShell();
-    const trimmed = path.trim();
+    const check = validateLocalImportPath(path);
     if (this.pathInputEl) {
-      this.pathInputEl.value = trimmed;
+      this.pathInputEl.value = check.error ? '' : check.path;
     }
-    if (!trimmed) {
-      this.setStatus('Enter a local file path first.', true);
+    if (check.error) {
+      this.setStatus(check.error, true);
       this.pathInputEl?.focus();
       void this.ensureCatalog();
       return;
     }
-    this.activeSource = { kind: 'path', path: trimmed };
+    this.activeSource = { kind: 'path', path: check.path };
     this.syncActiveDemoPills();
     void this.ensureCatalogAndInspect();
   }
@@ -934,28 +1066,23 @@ export class UniversalImporterModal {
   private bindEvents(): void {
     const { signal } = this._eventsAc;
 
-    this.el.addEventListener(
-      'click',
-      (e) => {
-        if (e.target === this.el) this.close();
-      },
-      { signal },
-    );
+    this._unbindBackdropGuard = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el
       .querySelector('[data-action="close"]')
       ?.addEventListener('click', () => this.close(), { signal });
 
     const inspectEnteredPath = (): void => {
+      if (this.destroyed) return;
       this.uploadReadSeq = (this.uploadReadSeq ?? 0) + 1;
-      const p = this.pathInputEl.value.trim();
-      if (!p) {
-        this.setStatus('Enter a local file path first.', true);
+      const check = validateLocalImportPath(this.pathInputEl.value);
+      if (check.error) {
+        this.setStatus(check.error, true);
         this.pathInputEl.focus();
         return;
       }
       uisfx.play('click');
-      this.activeSource = { kind: 'path', path: p };
+      this.activeSource = { kind: 'path', path: check.path };
       this.syncActiveDemoPills();
       void this.runInspect(false);
     };
@@ -992,6 +1119,7 @@ export class UniversalImporterModal {
     this.mappingBodyEl.addEventListener(
       'change',
       (e) => {
+        if (this.destroyed) return;
         const sel = (e.target as Element | null)?.closest<HTMLSelectElement>('[data-map-key]');
         if (!sel || !sel.dataset.mapKey) return;
         const key = sel.dataset.mapKey as keyof SchemaMapping;
@@ -1074,6 +1202,7 @@ export class UniversalImporterModal {
     this.presetSelectEl.addEventListener(
       'change',
       () => {
+        if (this.destroyed) return;
         const presetId = this.presetSelectEl.value as UnitPresetId;
         const presetSpec = this.unitPresets.get(presetId);
         if (presetSpec) {
@@ -1087,7 +1216,9 @@ export class UniversalImporterModal {
     );
 
     const onUnitFieldChange = () => {
-      if (!this.currentUnits) return;
+      if (this.destroyed || !this.currentUnits) return;
+      const aRaw = Number(this.scaleFactorEl.value);
+      const hRaw = Number(this.hubbleEl.value);
       this.currentUnits = {
         ...this.currentUnits,
         length_unit: this.lengthUnitEl.value as UnitConversionSpec['length_unit'],
@@ -1097,8 +1228,8 @@ export class UniversalImporterModal {
         thermal_unit: this.thermalUnitEl.value as UnitConversionSpec['thermal_unit'],
         metallicity_unit: this.metUnitEl.value as UnitConversionSpec['metallicity_unit'],
         bfield_unit: this.bfieldUnitEl.value as UnitConversionSpec['bfield_unit'],
-        scale_factor_a: Math.max(0.01, Number(this.scaleFactorEl.value) || 1.0),
-        hubble_h: Math.max(0.1, Number(this.hubbleEl.value) || 0.6774),
+        scale_factor_a: Number.isFinite(aRaw) && aRaw > 0 ? Math.min(2, Math.max(0.01, aRaw)) : 1.0,
+        hubble_h: Number.isFinite(hRaw) && hRaw > 0 ? Math.min(1.5, Math.max(0.1, hRaw)) : 0.6774,
         comoving_a_scaling: this.comovingAEl.checked,
         little_h_scaling: this.littleHEl.checked,
       };
@@ -1172,7 +1303,9 @@ export class UniversalImporterModal {
   private syncActiveDemoPills(): void {
     const activeId = this.activeSource.kind === 'demo' ? this.activeSource.demo_id : null;
     this.demoRowEl.querySelectorAll<HTMLButtonElement>('[data-demo-id]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.demoId === activeId);
+      const isActive = btn.dataset.demoId === activeId;
+      btn.classList.toggle('active', isActive);
+      btn.setAttribute('aria-pressed', String(isActive));
     });
   }
 
@@ -1186,8 +1319,9 @@ export class UniversalImporterModal {
       const res = await fetch(`${API_BASE}/api/import/formats`, { signal: ctrl.signal });
       if (this.destroyed || seq !== this.catalogReqSeq || ctrl.signal.aborted) return;
       if (res.ok) {
-        const cat = (await res.json()) as ImportFormatsCatalog;
+        const cat = (await res.json().catch(() => null)) as unknown;
         if (this.destroyed || seq !== this.catalogReqSeq || ctrl.signal.aborted) return;
+        if (!isValidCatalog(cat)) return;
         this.catalog = cat;
         this.unitPresets.clear();
         for (const up of cat.unit_presets) {
@@ -1350,7 +1484,7 @@ export class UniversalImporterModal {
       }
     }
 
-    const folders: string[] = [...omittedDirectories];
+    const folders: string[] = omittedDirectories.slice();
     const nativeFiles: File[] = [];
     const unsupportedFiles: File[] = [];
     const uploadCandidates: Array<{ file: File; item: DropItemWithFile | null; knownNonDirectory: boolean }> = [];
@@ -1654,6 +1788,7 @@ export class UniversalImporterModal {
 
     this.busy = true;
     this.loadBtnEl.disabled = true;
+    this.loadBtnEl.setAttribute?.('aria-busy', 'true');
     this.setStatus('Fingerprinting format & computing pre-load diagnostics...', false);
 
     try {
@@ -1721,6 +1856,7 @@ export class UniversalImporterModal {
         if (this.inspectAbortCtrl === ctrl) this.inspectAbortCtrl = null;
         this.busy = false;
         this.loadBtnEl.disabled = !this.hasValidReportForActiveSource() || this.loadingSnapshot;
+        this.loadBtnEl.setAttribute?.('aria-busy', 'false');
       }
     }
   }
@@ -1741,7 +1877,7 @@ export class UniversalImporterModal {
   }
 
   private renderReport(rep: ImportInspectionReport): void {
-    this.formatBadgeEl.textContent = `${rep.detection.display_name} (${Math.round(rep.detection.confidence * 100)}%)`;
+    this.formatBadgeEl.textContent = `${redactImporterSecrets(rep.detection.display_name)} (${Math.round(rep.detection.confidence * 100)}%)`;
     this.syncUnitInputsFromSpec(rep.suggested_units);
     this.applyUnitsLock(Boolean(rep.units_locked));
 
@@ -1754,7 +1890,7 @@ export class UniversalImporterModal {
       const selected = this.currentMapping[field.key] ?? '';
       const colInfo = selected ? colMap.get(selected) : undefined;
       const rangeStr = colInfo
-        ? `${formatCompact(colInfo.sample_min)} to ${formatCompact(colInfo.sample_max)}${colInfo.inferred_unit ? ` [${colInfo.inferred_unit}]` : ''}`
+        ? `${formatCompact(colInfo.sample_min)} to ${formatCompact(colInfo.sample_max)}${colInfo.inferred_unit ? ` [${redactImporterSecrets(colInfo.inferred_unit)}]` : ''}`
         : field.required
           ? 'Placeholder in preview'
           : 'Default fallback';
@@ -1762,7 +1898,7 @@ export class UniversalImporterModal {
         `<option value="">${field.required ? 'Unmapped (preview only)' : 'Unmapped (default)'}</option>`,
         ...rep.discovered_columns.map(
           (c) =>
-            `<option value="${escapeHtml(c.name)}"${c.name === selected ? ' selected' : ''}>${escapeHtml(c.name)}${c.inferred_unit ? ` (${escapeHtml(c.inferred_unit)})` : ''}</option>`,
+            `<option value="${escapeHtml(c.name)}"${c.name === selected ? ' selected' : ''}>${escapeHtml(c.name)}${c.inferred_unit ? ` (${escapeHtml(redactImporterSecrets(c.inferred_unit))})` : ''}</option>`,
         ),
       ].join('');
 
@@ -1813,16 +1949,16 @@ export class UniversalImporterModal {
 
     const bmin = d.bbox_min_kpc.map((v) => v.toFixed(1)).join(', ');
     const bmax = d.bbox_max_kpc.map((v) => v.toFixed(1)).join(', ');
-    const evidenceHtml = rep.detection.evidence
+    const evidenceHtml = (Array.isArray(rep.detection.evidence) ? rep.detection.evidence : [])
       .slice(0, 2)
-      .map((ev) => `<span class="uimp-ev-chip">${escapeHtml(ev)}</span>`)
+      .map((ev) => `<span class="uimp-ev-chip">${escapeHtml(redactImporterSecrets(ev))}</span>`)
       .join('');
     const notesHtml =
-      rep.notes && rep.notes.length > 0
+      Array.isArray(rep.notes) && rep.notes.length > 0
         ? `<div class="uimp-notes-list">${rep.notes
             .map((note) => {
               const isWarn = /^warning:/i.test(note.trim());
-              return `<div class="uimp-note-item${isWarn ? ' is-warning' : ''}">${escapeHtml(note)}</div>`;
+              return `<div class="uimp-note-item${isWarn ? ' is-warning' : ''}">${escapeHtml(redactImporterSecrets(note))}</div>`;
             })
             .join('')}</div>`
         : '';
@@ -1835,13 +1971,14 @@ export class UniversalImporterModal {
       ${notesHtml}
     `;
 
-    if (d.warnings.length === 0) {
+    const warnings = Array.isArray(d.warnings) ? d.warnings : [];
+    if (warnings.length === 0) {
       this.warningsEl.innerHTML = `
         <div class="uimp-valid-ok">All required spatial, thermodynamic, and metallicity fields validated for 3D WebGL &amp; CLOUDY raycasting.</div>
       `;
     } else {
-      this.warningsEl.innerHTML = d.warnings
-        .map((w) => `<div class="uimp-warn-item">${escapeHtml(w)}</div>`)
+      this.warningsEl.innerHTML = warnings
+        .map((w) => `<div class="uimp-warn-item">${escapeHtml(redactImporterSecrets(w))}</div>`)
         .join('');
     }
 
@@ -1853,7 +1990,7 @@ export class UniversalImporterModal {
   }
 
   private drawHistograms(): void {
-    if (!this.report) return;
+    if (!this.report || !this.histCanvasEl || typeof this.histCanvasEl.getBoundingClientRect !== 'function') return;
     const canvas = this.histCanvasEl;
     const rect = canvas.getBoundingClientRect();
     const width = Math.max(320, Math.round(rect.width || 520));
@@ -1959,7 +2096,7 @@ export class UniversalImporterModal {
       ctx.stroke();
     }
 
-    const maxCount = Math.max(1, ...hist.counts);
+    const maxCount = maxFiniteCount(hist.counts);
     const nBins = hist.counts.length;
     const binW = pw / Math.max(1, nBins);
 
@@ -2033,6 +2170,7 @@ export class UniversalImporterModal {
 
     this.loadingSnapshot = true;
     this.loadBtnEl.disabled = true;
+    this.loadBtnEl.setAttribute?.('aria-busy', 'true');
     this.loadBtnEl.textContent = 'Loading into 3D Studio...';
     this.setStatus('Converting physical units & building KD-tree index in Rust...', false);
 
@@ -2091,8 +2229,8 @@ export class UniversalImporterModal {
 
       uisfx.play('select');
       this.callbacks.onNotify?.(
-        `Loaded ${obj.name} into 3D`,
-        `${obj.cells.toLocaleString()} cells, ${loaded.diagnostics.format_label}, KD-tree ${loaded.kdtree_build_ms.toFixed(1)} ms`,
+        `Loaded ${redactImporterSecrets(obj.name)} into 3D`,
+        `${obj.cells.toLocaleString()} cells, ${redactImporterSecrets(loaded.diagnostics.format_label)}, KD-tree ${loaded.kdtree_build_ms.toFixed(1)} ms`,
       );
       this.close({ silent: true });
     } catch (err) {
@@ -2104,6 +2242,7 @@ export class UniversalImporterModal {
         this.loadingSnapshot = false;
         this.loadBtnEl.disabled = !this.hasValidReportForActiveSource() || this.busy;
         this.loadBtnEl.textContent = 'Load into 3D';
+        this.loadBtnEl.setAttribute?.('aria-busy', 'false');
       }
     }
   }
@@ -2177,6 +2316,7 @@ export class UniversalImporterModal {
       !this.destroyed && this.openState !== false && seq === this.exportReqSeq && !ctrl.signal.aborted;
 
     this.exportArrowBtnEl.disabled = true;
+    this.exportArrowBtnEl.setAttribute?.('aria-busy', 'true');
     this.exportArrowBtnEl.textContent = 'Exporting Arrow...';
     this.setStatus('Exporting active loaded snapshot to Arrow IPC (.arrow)...', false);
 
@@ -2199,19 +2339,20 @@ export class UniversalImporterModal {
       const cols = resp.headers.get('x-cgs-columnar-cols') ?? '?';
       const batches = resp.headers.get('x-cgs-columnar-batches') ?? '1';
       const disp = resp.headers.get('content-disposition') ?? '';
-      const nameMatch = disp.match(/filename="([^"]+)"/i);
-      const downloadName = nameMatch?.[1] || 'halosight_snapshot.arrow';
+      const downloadName = extractDispositionFilename(disp);
 
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      try {
-        a.href = url;
-        a.download = downloadName;
-        document.body.appendChild(a);
-        a.click();
-      } finally {
-        a.remove();
-        URL.revokeObjectURL(url);
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function' && document.body) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        try {
+          a.href = url;
+          a.download = downloadName;
+          document.body.appendChild(a);
+          a.click();
+        } finally {
+          a.remove();
+          URL.revokeObjectURL(url);
+        }
       }
 
       const summary = `Exported ${downloadName} (${rows} rows × ${cols} cols, ${batches} batch(es))`;
@@ -2225,12 +2366,14 @@ export class UniversalImporterModal {
         if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
         this.exportArrowBtnEl.disabled = false;
         this.exportArrowBtnEl.textContent = 'Export Arrow IPC';
+        this.exportArrowBtnEl.setAttribute?.('aria-busy', 'false');
       }
     }
   }
 
   private setStatus(msg: string, isError: boolean): void {
-    this.statusEl.textContent = msg;
+    if (!this.statusEl) return;
+    this.statusEl.textContent = redactImporterSecrets(msg);
     this.statusEl.classList.toggle('is-error', isError);
   }
 
@@ -2239,6 +2382,8 @@ export class UniversalImporterModal {
     this.close({ silent: true });
     this.destroyed = true;
     this._eventsAc?.abort();
+    this._unbindBackdropGuard?.();
+    this._unbindBackdropGuard = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this._unsubStore?.();

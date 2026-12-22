@@ -233,6 +233,251 @@ function paletteTokens() {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteNonNeg(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function finiteNonNegOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function finiteNonNegInt(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.round(value)
+    : fallback;
+}
+
+function fmtFinite(value: unknown, digits = 1, fallback = '--'): string {
+  return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : fallback;
+}
+
+function fmtExpFinite(value: unknown, digits = 2, fallback = '--'): string {
+  return typeof value === 'number' && Number.isFinite(value)
+    ? value.toExponential(digits)
+    : fallback;
+}
+
+function fmtCount(value: unknown, fallback = '0'): string {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.round(value).toLocaleString()
+    : fallback;
+}
+
+function clampNumber(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
+}
+
+function safeString(value: unknown, fallback = ''): string {
+  return typeof value === 'string' ? value : fallback;
+}
+
+function isValidPerfTab(value: string | undefined): value is PerfTabId {
+  return value === 'telemetry' || value === 'benchmarks' || value === 'memory' || value === 'hdf5';
+}
+
+function normalizeTelemetryPayload(raw: unknown): PerfTelemetryResponse | null {
+  if (!isRecord(raw)) return null;
+  const snap = isRecord(raw.active_snapshot) ? raw.active_snapshot : {};
+  const mem = isRecord(raw.memory_breakdown) ? raw.memory_breakdown : {};
+  const rawCaches = Array.isArray(raw.caches) ? raw.caches : [];
+  const rawLatencies = Array.isArray(raw.endpoint_latencies) ? raw.endpoint_latencies : [];
+
+  const caches: CacheBucketPerf[] = rawCaches.filter(isRecord).map((c) => ({
+    name: safeString(c.name, 'Cache'),
+    entries: finiteNonNegInt(c.entries, 0),
+    used_mb: finiteNonNeg(c.used_mb, 0),
+    max_mb: finiteNonNegOrNull(c.max_mb),
+    hits: finiteNonNegInt(c.hits, 0),
+    misses: finiteNonNegInt(c.misses, 0),
+    evictions: finiteNonNegInt(c.evictions, 0),
+    hit_rate_pct: clampNumber(finiteNonNeg(c.hit_rate_pct, 0), 0, 100, 0),
+  }));
+
+  const endpoint_latencies: EndpointFamilyLatency[] = rawLatencies
+    .filter(isRecord)
+    .map((row) => ({
+      family: safeString(row.family, 'api'),
+      label: safeString(row.label, safeString(row.family, 'API')),
+      count: finiteNonNegInt(row.count, 0),
+      window_samples: finiteNonNegInt(row.window_samples, 0),
+      p50_ms: finiteNonNeg(row.p50_ms, Number.NaN),
+      p95_ms: finiteNonNeg(row.p95_ms, Number.NaN),
+      max_ms: finiteNonNeg(row.max_ms, Number.NaN),
+      mean_ms: finiteNonNeg(row.mean_ms, Number.NaN),
+      recent_ms: Array.isArray(row.recent_ms)
+        ? row.recent_ms.filter(
+            (v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0,
+          )
+        : [],
+    }));
+
+  return {
+    process_rss_mb: finiteNonNeg(raw.process_rss_mb, 0),
+    process_peak_rss_mb: finiteNonNegOrNull(raw.process_peak_rss_mb),
+    rss_source: safeString(raw.rss_source, 'unknown'),
+    rayon_threads: finiteNonNegInt(raw.rayon_threads, 1),
+    cpu_cores: finiteNonNegInt(raw.cpu_cores, 1),
+    uptime_sec: finiteNonNeg(raw.uptime_sec, 0),
+    engine_version: safeString(raw.engine_version, '0.0.0'),
+    active_snapshot: {
+      loaded: Boolean(snap.loaded),
+      name: safeString(snap.name, 'Snapshot'),
+      source: safeString(snap.source, ''),
+      num_cells: finiteNonNegInt(snap.num_cells, 0),
+      star_particles: finiteNonNegInt(snap.star_particles, 0),
+      has_bfield: Boolean(snap.has_bfield),
+      gas_buffers_mb: finiteNonNeg(snap.gas_buffers_mb, 0),
+      spatial_index_mb: finiteNonNeg(snap.spatial_index_mb, 0),
+      estimated_ram_mb: finiteNonNeg(snap.estimated_ram_mb, 0),
+      kdtree_build_ms: finiteNonNegOrNull(snap.kdtree_build_ms),
+    },
+    caches,
+    memory_breakdown: {
+      snapshot_gas_mb: finiteNonNeg(mem.snapshot_gas_mb, 0),
+      spatial_index_mb: finiteNonNeg(mem.spatial_index_mb, 0),
+      object_cache_mb: finiteNonNeg(mem.object_cache_mb, 0),
+      local_viz_cache_mb: finiteNonNeg(mem.local_viz_cache_mb, 0),
+      runtime_other_mb: finiteNonNeg(mem.runtime_other_mb, 0),
+      total_rss_mb: finiteNonNeg(mem.total_rss_mb, 0),
+      peak_rss_mb: finiteNonNegOrNull(mem.peak_rss_mb),
+    },
+    total_tracked_requests: finiteNonNegInt(raw.total_tracked_requests, 0),
+    total_raycasts: finiteNonNegInt(raw.total_raycasts, 0),
+    total_voxelizations: finiteNonNegInt(raw.total_voxelizations, 0),
+    last_raycast_ms: finiteNonNegOrNull(raw.last_raycast_ms),
+    last_voigt_ms: finiteNonNegOrNull(raw.last_voigt_ms),
+    last_voxelize_ms: finiteNonNegOrNull(raw.last_voxelize_ms),
+    endpoint_latencies,
+  };
+}
+
+function normalizeBenchmarkPayload(raw: unknown): BenchmarkReport | null {
+  if (!isRecord(raw)) return null;
+  const rawStages = Array.isArray(raw.stages) ? raw.stages : [];
+  const stages: BenchmarkStage[] = rawStages.filter(isRecord).map((st) => ({
+    id: safeString(st.id, 'stage'),
+    name: safeString(st.name, 'Stage'),
+    category: safeString(st.category, ''),
+    accelerated_ms: finiteNonNeg(st.accelerated_ms, Number.NaN),
+    baseline_ms: finiteNonNeg(st.baseline_ms, Number.NaN),
+    speedup_x: finiteNonNeg(st.speedup_x, Number.NaN),
+    throughput_value: finiteNonNeg(st.throughput_value, Number.NaN),
+    throughput_unit: safeString(st.throughput_unit, ''),
+    detail: safeString(st.detail, ''),
+  }));
+  return {
+    n_cells: finiteNonNegInt(raw.n_cells, 0),
+    rayon_threads: finiteNonNegInt(raw.rayon_threads, 1),
+    total_elapsed_ms: finiteNonNeg(raw.total_elapsed_ms, 0),
+    geometric_speedup_x: finiteNonNeg(raw.geometric_speedup_x, 0),
+    bvh_nodes: finiteNonNegInt(raw.bvh_nodes, 0),
+    bvh_depth: finiteNonNegInt(raw.bvh_depth, 0),
+    bvh_memory_kb: finiteNonNeg(raw.bvh_memory_kb, 0),
+    verification_passed: Boolean(raw.verification_passed),
+    max_projection_rel_diff: finiteNonNeg(raw.max_projection_rel_diff, Number.NaN),
+    missed_ray_cells: finiteNonNegInt(raw.missed_ray_cells, 0),
+    stages,
+  };
+}
+
+function normalizeSvoBenchmarkPayload(raw: unknown): SvoBenchmarkReport | null {
+  if (!isRecord(raw)) return null;
+  return {
+    source_label: safeString(raw.source_label, 'snapshot'),
+    snapshot_cells: finiteNonNegInt(raw.snapshot_cells, 0),
+    field: safeString(raw.field, 'density'),
+    max_depth: finiteNonNegInt(raw.max_depth, 0),
+    brick_size: finiteNonNegInt(raw.brick_size, 0),
+    padded_brick_size: finiteNonNegInt(raw.padded_brick_size, 0),
+    effective_uniform_dim: finiteNonNegInt(raw.effective_uniform_dim, 0),
+    rayon_threads: finiteNonNegInt(raw.rayon_threads, 1),
+    octree_build_ms: finiteNonNeg(raw.octree_build_ms, 0),
+    brick_build_ms: finiteNonNeg(raw.brick_build_ms, 0),
+    brick_mcells_per_sec: finiteNonNeg(raw.brick_mcells_per_sec, 0),
+    sampled_bricks: finiteNonNegInt(raw.sampled_bricks, 0),
+    voxels_per_brick: finiteNonNegInt(raw.voxels_per_brick, 0),
+    total_voxels_built: finiteNonNegInt(raw.total_voxels_built, 0),
+    total_nodes: finiteNonNegInt(raw.total_nodes, 0),
+    total_leaf_bricks: finiteNonNegInt(raw.total_leaf_bricks, 0),
+    active_leaf_bricks: finiteNonNegInt(raw.active_leaf_bricks, 0),
+    empty_leaf_bricks: finiteNonNegInt(raw.empty_leaf_bricks, 0),
+    empty_space_skip_fraction: clampNumber(
+      finiteNonNeg(raw.empty_space_skip_fraction, 0),
+      0,
+      1,
+      0,
+    ),
+    empty_space_skip_pct: clampNumber(finiteNonNeg(raw.empty_space_skip_pct, 0), 0, 100, 0),
+    dense_equivalent_mb: finiteNonNeg(raw.dense_equivalent_mb, 0),
+    svo_sparse_mb: finiteNonNeg(raw.svo_sparse_mb, 0),
+    memory_compression_ratio: finiteNonNeg(raw.memory_compression_ratio, 0),
+    ray_count: finiteNonNegInt(raw.ray_count, 0),
+    sightline_traversal_us: finiteNonNeg(raw.sightline_traversal_us, 0),
+    dense_traversal_us: finiteNonNeg(raw.dense_traversal_us, 0),
+    traversal_speedup_x: finiteNonNeg(raw.traversal_speedup_x, 0),
+    svo_voxel_samples: finiteNonNegInt(raw.svo_voxel_samples, 0),
+    dense_voxel_samples: finiteNonNegInt(raw.dense_voxel_samples, 0),
+    ray_nodes_visited: finiteNonNegInt(raw.ray_nodes_visited, 0),
+    ray_nodes_skipped: finiteNonNegInt(raw.ray_nodes_skipped, 0),
+    column_density_rel_diff: finiteNonNeg(raw.column_density_rel_diff, 0),
+    total_elapsed_ms: finiteNonNeg(raw.total_elapsed_ms, 0),
+  };
+}
+
+function normalizeHdf5PlanPayload(raw: unknown): Hdf5StreamingPlan | null {
+  if (!isRecord(raw)) return null;
+  const rawFields = Array.isArray(raw.fields) ? raw.fields : [];
+  const rawNotes = Array.isArray(raw.notes) ? raw.notes : [];
+  return {
+    dataset_name: safeString(raw.dataset_name, 'Dataset'),
+    source_kind: safeString(raw.source_kind, ''),
+    sim_code: safeString(raw.sim_code, ''),
+    format: safeString(raw.format, 'hdf5'),
+    shard_count: finiteNonNegInt(raw.shard_count, 0),
+    total_disk_gb: finiteNonNeg(raw.total_disk_gb, 0),
+    estimated_total_cells: finiteNonNegInt(raw.estimated_total_cells, 0),
+    target_loaded_cells: finiteNonNegInt(raw.target_loaded_cells, 0),
+    subbox_fraction: clampNumber(finiteNonNeg(raw.subbox_fraction, 0), 0, 1, 0),
+    ram_budget_mb: finiteNonNeg(raw.ram_budget_mb, 0),
+    optimal_chunk_cells: finiteNonNegInt(raw.optimal_chunk_cells, 0),
+    stride_step: finiteNonNegInt(raw.stride_step, 1),
+    estimated_chunks: finiteNonNegInt(raw.estimated_chunks, 0),
+    full_load_ram_mb: finiteNonNeg(raw.full_load_ram_mb, 0),
+    streaming_peak_ram_mb: finiteNonNeg(raw.streaming_peak_ram_mb, 0),
+    ram_savings_pct: clampNumber(finiteNonNeg(raw.ram_savings_pct, 0), 0, 100, 0),
+    first_frame_speedup_x: finiteNonNeg(raw.first_frame_speedup_x, 0),
+    recommended_mode: safeString(raw.recommended_mode, 'streaming'),
+    inspect_ms: finiteNonNeg(raw.inspect_ms, 0),
+    fields: rawFields.filter(isRecord).map((f) => ({
+      field: safeString(f.field, ''),
+      hdf5_dataset: safeString(f.hdf5_dataset, ''),
+      dtype: safeString(f.dtype, ''),
+      components: finiteNonNegInt(f.components, 1),
+      bytes_per_cell: finiteNonNegInt(f.bytes_per_cell, 0),
+      included: Boolean(f.included),
+      full_ram_mb: finiteNonNeg(f.full_ram_mb, 0),
+      streamed_ram_mb: finiteNonNeg(f.streamed_ram_mb, 0),
+    })),
+    notes: rawNotes.filter((n): n is string => typeof n === 'string'),
+  };
+}
+
+function sanitizePlannerPath(raw: string): string {
+  let out = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) {
+      out += raw[i];
+    }
+  }
+  return out.trim().slice(0, 1024);
+}
+
 function probeClientCapabilities(): ClientGpuCapabilities {
   const nav = typeof navigator !== 'undefined' ? navigator : null;
   const webgpu = Boolean(nav && 'gpu' in nav && (nav as Navigator & { gpu?: unknown }).gpu);
@@ -242,7 +487,8 @@ function probeClientCapabilities(): ClientGpuCapabilities {
     const canvas = document.createElement('canvas');
     const gl = canvas.getContext('webgl2') ?? canvas.getContext('webgl');
     if (gl) {
-      webgl2 = gl instanceof WebGL2RenderingContext;
+      webgl2 =
+        typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
       const dbg = gl.getExtension('WEBGL_debug_renderer_info');
       const raw = dbg
         ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)
@@ -258,26 +504,37 @@ function probeClientCapabilities(): ClientGpuCapabilities {
   } catch {
     renderer = 'Headless / No WebGL';
   }
-  const perfMem = (
-    performance as Performance & { memory?: { usedJSHeapSize?: number } }
-  ).memory;
+  const perfMem =
+    typeof performance !== 'undefined'
+      ? (performance as Performance & { memory?: { usedJSHeapSize?: number } }).memory
+      : undefined;
   const jsHeapMb =
-    perfMem && typeof perfMem.usedJSHeapSize === 'number'
+    perfMem &&
+    typeof perfMem.usedJSHeapSize === 'number' &&
+    Number.isFinite(perfMem.usedJSHeapSize) &&
+    perfMem.usedJSHeapSize >= 0
       ? Math.round((perfMem.usedJSHeapSize / (1024 * 1024)) * 10) / 10
       : null;
+
+  const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+  const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+  const rawHw = nav?.hardwareConcurrency;
+  const hwConcurrency =
+    typeof rawHw === 'number' && Number.isFinite(rawHw) && rawHw > 0 ? Math.trunc(rawHw) : 1;
 
   return {
     webgpu,
     webgl2,
     renderer,
-    dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
-    hwConcurrency: nav?.hardwareConcurrency ?? 1,
+    dpr,
+    hwConcurrency,
     jsHeapMb,
   };
 }
 
 function formatUptime(sec: number): string {
-  const s = Math.max(0, Math.floor(sec));
+  if (!Number.isFinite(sec) || sec <= 0) return '0s';
+  const s = Math.floor(sec);
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const rem = s % 60;
@@ -305,15 +562,22 @@ export class PerfProfilerModal {
   readonly el: HTMLElement;
 
   private openFlag = false;
+  private destroyed = false;
   private activeTab: PerfTabId = 'telemetry';
   private autoRefresh = true;
   private refreshTimer: number | null = null;
+  private redrawRafId: number | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private shellAbortCtrl: AbortController | null = null;
   private unsubStore: (() => void) | null = null;
   private telemetryAbortCtrl: AbortController | null = null;
   private telemetrySeq = 0;
   private hdf5PlanAbortCtrl: AbortController | null = null;
   private hdf5PlanSeq = 0;
+  private benchAbortCtrl: AbortController | null = null;
+  private benchSeq = 0;
+  private svoBenchAbortCtrl: AbortController | null = null;
+  private svoBenchSeq = 0;
 
   private telemetry: PerfTelemetryResponse | null = null;
   private benchmark: BenchmarkReport | null = null;
@@ -349,10 +613,34 @@ export class PerfProfilerModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && changed.has('theme')) {
-        requestAnimationFrame(() => this.redrawVisibleCharts());
+      if (!this.destroyed && this.openFlag && changed.has('theme')) {
+        this.scheduleRedraw();
       }
     });
+  }
+
+  private scheduleRedraw(): void {
+    if (this.destroyed || !this.openFlag) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.redrawVisibleCharts();
+      return;
+    }
+    this.cancelScheduledRedraw();
+    this.redrawRafId = requestAnimationFrame(() => {
+      this.redrawRafId = null;
+      if (!this.destroyed && this.openFlag) {
+        this.redrawVisibleCharts();
+      }
+    });
+  }
+
+  private cancelScheduledRedraw(): void {
+    if (this.redrawRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.redrawRafId);
+      }
+      this.redrawRafId = null;
+    }
   }
 
   isOpen(): boolean {
@@ -360,8 +648,11 @@ export class PerfProfilerModal {
   }
 
   open(tab?: PerfTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) {
+    if (this.destroyed) return;
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate();
+    if (isValidPerfTab(tab)) {
       this.activeTab = tab;
     }
     this.openFlag = true;
@@ -377,20 +668,21 @@ export class PerfProfilerModal {
     if (!this.hdf5Plan) {
       void this.fetchHdf5Plan();
     }
-    requestAnimationFrame(() => this.redrawVisibleCharts());
-      this._bindRovingTablists();
+    this.scheduleRedraw();
+    this._bindRovingTablists();
     this.options.onOpen?.();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.cancelScheduledRedraw();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.stopAutoRefresh();
     this.abortPendingRequests();
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
@@ -398,25 +690,49 @@ export class PerfProfilerModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this._unbindRovingTablists();
     this.openFlag = false;
+    this.cancelScheduledRedraw();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.stopAutoRefresh();
     this.abortPendingRequests();
+    this.shellAbortCtrl?.abort();
+    this.shellAbortCtrl = null;
     this.unsubStore?.();
     this.unsubStore = null;
     this.resizeObserver?.disconnect();
-    this.el.remove();
+    this.resizeObserver = null;
+    this.el?.remove?.();
   }
 
   private abortPendingRequests(): void {
     this.telemetryAbortCtrl?.abort();
     this.telemetryAbortCtrl = null;
-    this.telemetrySeq += 1;
+    this.telemetrySeq = (this.telemetrySeq ?? 0) + 1;
     this.hdf5PlanAbortCtrl?.abort();
     this.hdf5PlanAbortCtrl = null;
-    this.hdf5PlanSeq += 1;
+    this.hdf5PlanSeq = (this.hdf5PlanSeq ?? 0) + 1;
+    this.benchAbortCtrl?.abort();
+    this.benchAbortCtrl = null;
+    this.benchSeq = (this.benchSeq ?? 0) + 1;
+    this.svoBenchAbortCtrl?.abort();
+    this.svoBenchAbortCtrl = null;
+    this.svoBenchSeq = (this.svoBenchSeq ?? 0) + 1;
+    this.benchRunning = false;
+    this.svoBenchRunning = false;
+    const benchBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="run-benchmark"]');
+    if (benchBtn) {
+      benchBtn.disabled = false;
+      benchBtn.textContent = 'Run Engine Benchmark';
+    }
+    const svoBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="run-svo-benchmark"]');
+    if (svoBtn) {
+      svoBtn.disabled = false;
+      svoBtn.textContent = 'Run SVO Benchmark';
+    }
   }
 
   private renderShell(): void {
@@ -432,6 +748,7 @@ export class PerfProfilerModal {
             <button
               type="button"
               class="pp-btn is-active"
+              aria-pressed="true"
               data-action="toggle-auto"
               data-cursor="pointer"
               data-tip-title="Auto-Refresh Telemetry"
@@ -466,19 +783,19 @@ export class PerfProfilerModal {
         </div>
 
         <div class="pp-tabs" role="tablist" aria-label="Profiler Studio Views">
-          <button type="button" class="pp-tab active" role="tab" tabindex="0" aria-selected="true" data-tab="telemetry" data-cursor="pointer"
+          <button type="button" id="pp-tab-telemetry" class="pp-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="pp-panel-telemetry" data-tab="telemetry" data-cursor="pointer"
             data-tip-title="Live Telemetry &amp; Latency Waterfall"
             data-tip="Inspect server process RSS, Rayon worker pool, active snapshot memory, GPU capabilities, and per-API p50/p95 latencies."
           >Live Telemetry &amp; Latency</button>
-          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer"
+          <button type="button" id="pp-tab-benchmarks" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pp-panel-benchmarks" data-tab="benchmarks" data-cursor="pointer"
             data-tip-title="Engine Micro-Benchmarks"
             data-tip="Run a bounded pure-Rust benchmark suite testing Morton Z-order BVH, Rayon tile projection, vectorized Voigt, and Radix-2 FFT."
           >Engine Micro-Benchmarks</button>
-          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="memory" data-cursor="pointer"
+          <button type="button" id="pp-tab-memory" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pp-panel-memory" data-tab="memory" data-cursor="pointer"
             data-tip-title="Memory &amp; Cache Breakdown"
             data-tip="Visualize process RSS segments across gas buffers, spatial index, LRU caches, and persistent derived disk cache hit rates."
           >Memory &amp; Cache Breakdown</button>
-          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="hdf5" data-cursor="pointer"
+          <button type="button" id="pp-tab-hdf5" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="pp-panel-hdf5" data-tab="hdf5" data-cursor="pointer"
             data-tip-title="Streaming HDF5 Planner"
             data-tip="Estimate Full-Load vs. Streaming Partial-Chunk RAM budgets and optimal hyperslab stride for TNG50-1, FIRE-2, and SIMBA-100."
           >Streaming HDF5 Planner</button>
@@ -486,7 +803,7 @@ export class PerfProfilerModal {
 
         <div class="pp-body">
           <!-- TAB 1: Live Telemetry & Latency Waterfall -->
-          <section class="pp-panel active" data-panel="telemetry">
+          <section id="pp-panel-telemetry" class="pp-panel active" role="tabpanel" aria-labelledby="pp-tab-telemetry" aria-hidden="false" data-panel="telemetry">
             <div class="pp-kpi-grid">
               <div class="pp-kpi" data-tip-title="Server Process RSS" data-tip="Live resident set size read from /proc/self/status (VmRSS) on Linux or sysinfo fallback." role="status" aria-live="polite">
                 <span class="pp-kpi-label">Process RSS</span>
@@ -548,18 +865,18 @@ export class PerfProfilerModal {
           </section>
 
           <!-- TAB 2: Engine Micro-Benchmarks -->
-          <section class="pp-panel" data-panel="benchmarks">
+          <section id="pp-panel-benchmarks" class="pp-panel" role="tabpanel" aria-labelledby="pp-tab-benchmarks" aria-hidden="true" data-panel="benchmarks">
             <div class="pp-section">
               <div class="pp-toolbar">
                 <div class="pp-btn-group">
                   <span class="pp-section-title" style="margin-right:6px;">Workload Size:</span>
-                  <button type="button" class="pp-btn is-active" data-bench-cells="16384" data-cursor="pointer"
+                  <button type="button" class="pp-btn is-active" aria-pressed="true" data-bench-cells="16384" data-cursor="pointer"
                     data-tip-title="16,384 Gas Cells" data-tip="Fast sub-second synthetic CGM halo benchmark (16k cells)."
                   >16k cells</button>
-                  <button type="button" class="pp-btn" data-bench-cells="32768" data-cursor="pointer"
+                  <button type="button" class="pp-btn" aria-pressed="false" data-bench-cells="32768" data-cursor="pointer"
                     data-tip-title="32,768 Gas Cells" data-tip="Medium CGM halo benchmark (32k cells)."
                   >32k cells</button>
-                  <button type="button" class="pp-btn" data-bench-cells="65536" data-cursor="pointer"
+                  <button type="button" class="pp-btn" aria-pressed="false" data-bench-cells="65536" data-cursor="pointer"
                     data-tip-title="65,536 Gas Cells" data-tip="High-resolution halo benchmark (64k cells)."
                   >64k cells</button>
                 </div>
@@ -650,13 +967,13 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub" data-slot="svo-status-note" role="status" aria-live="polite">Measures octree construction, Rayon parallel brick voxelization, sparse VRAM compression, and 16-ray sightline traversal</div>
                 </div>
                 <div class="pp-btn-group">
-                  <button type="button" class="pp-btn" data-svo-depth="3" data-cursor="pointer"
+                  <button type="button" class="pp-btn" aria-pressed="false" data-svo-depth="3" data-cursor="pointer"
                     data-tip-title="Octree Max Depth 3" data-tip="Fast 128-cubed equivalent adaptive octree depth."
                   >Depth 3</button>
-                  <button type="button" class="pp-btn is-active" data-svo-depth="4" data-cursor="pointer"
+                  <button type="button" class="pp-btn is-active" aria-pressed="true" data-svo-depth="4" data-cursor="pointer"
                     data-tip-title="Octree Max Depth 4" data-tip="Standard 256-cubed equivalent adaptive octree depth."
                   >Depth 4</button>
-                  <button type="button" class="pp-btn" data-svo-depth="5" data-cursor="pointer"
+                  <button type="button" class="pp-btn" aria-pressed="false" data-svo-depth="5" data-cursor="pointer"
                     data-tip-title="Octree Max Depth 5" data-tip="High-resolution 512-cubed equivalent adaptive octree depth."
                   >Depth 5</button>
                   <button type="button" class="pp-btn is-primary" data-action="run-svo-benchmark" data-cursor="pointer"
@@ -709,7 +1026,7 @@ export class PerfProfilerModal {
           </section>
 
           <!-- TAB 3: Memory & Cache Breakdown -->
-          <section class="pp-panel" data-panel="memory">
+          <section id="pp-panel-memory" class="pp-panel" role="tabpanel" aria-labelledby="pp-tab-memory" aria-hidden="true" data-panel="memory">
             <div class="pp-two-col">
               <div class="pp-section">
                 <div class="pp-section-head">
@@ -741,16 +1058,16 @@ export class PerfProfilerModal {
           </section>
 
           <!-- TAB 4: Streaming HDF5 Planner -->
-          <section class="pp-panel" data-panel="hdf5">
+          <section id="pp-panel-hdf5" class="pp-panel" role="tabpanel" aria-labelledby="pp-tab-hdf5" aria-hidden="true" data-panel="hdf5">
             <div class="pp-section">
               <div class="pp-toolbar">
                 <div class="pp-btn-group">
                   <span class="pp-section-title" style="margin-right:6px;">Survey Preset:</span>
-                  <button type="button" class="pp-btn is-active" data-hdf5-preset="tng50-1" data-cursor="pointer">TNG50-1 (16 Shards)</button>
-                  <button type="button" class="pp-btn" data-hdf5-preset="fire2-m12i" data-cursor="pointer">FIRE-2 (snapdir_600)</button>
-                  <button type="button" class="pp-btn" data-hdf5-preset="simba-100" data-cursor="pointer">SIMBA-100 (31 GB)</button>
-                  <button type="button" class="pp-btn" data-hdf5-preset="tng50-cutout" data-cursor="pointer">TNG50 Cutout #590218</button>
-                  <button type="button" class="pp-btn" data-hdf5-preset="active" data-cursor="pointer">Active Snapshot</button>
+                  <button type="button" class="pp-btn is-active" aria-pressed="true" data-hdf5-preset="tng50-1" data-cursor="pointer">TNG50-1 (16 Shards)</button>
+                  <button type="button" class="pp-btn" aria-pressed="false" data-hdf5-preset="fire2-m12i" data-cursor="pointer">FIRE-2 (snapdir_600)</button>
+                  <button type="button" class="pp-btn" aria-pressed="false" data-hdf5-preset="simba-100" data-cursor="pointer">SIMBA-100 (31 GB)</button>
+                  <button type="button" class="pp-btn" aria-pressed="false" data-hdf5-preset="tng50-cutout" data-cursor="pointer">TNG50 Cutout #590218</button>
+                  <button type="button" class="pp-btn" aria-pressed="false" data-hdf5-preset="active" data-cursor="pointer">Active Snapshot</button>
                 </div>
                 <button type="button" class="pp-btn is-primary" data-action="recompute-plan" data-cursor="pointer">Compute Streaming Plan</button>
               </div>
@@ -856,161 +1173,265 @@ export class PerfProfilerModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
+    this.shellAbortCtrl?.abort();
+    const shellCtrl = new AbortController();
+    this.shellAbortCtrl = shellCtrl;
+    const listenerOpts = { signal: shellCtrl.signal };
+
+    this.el.addEventListener(
+      'click',
+      (e) => {
+        if (e.target === this.el) {
+          this.close();
+        }
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener(
+      'click',
+      () => {
         this.close();
-      }
-    });
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-      this.close();
-    });
+    this.el.querySelector('[data-action="toggle-hud"]')?.addEventListener(
+      'click',
+      () => {
+        this.options.onToggleCompactHud?.();
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="toggle-hud"]')?.addEventListener('click', () => {
-      this.options.onToggleCompactHud?.();
-    });
+    this.el.querySelector('[data-action="refresh-now"]')?.addEventListener(
+      'click',
+      () => {
+        uisfx.play('click');
+        void this.fetchTelemetry();
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="refresh-now"]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      void this.fetchTelemetry();
-    });
+    this.el.querySelector('[data-action="toggle-auto"]')?.addEventListener(
+      'click',
+      (e) => {
+        this.autoRefresh = !this.autoRefresh;
+        const btn = e.currentTarget as HTMLButtonElement;
+        btn.textContent = this.autoRefresh ? 'Live 2s: On' : 'Live 2s: Paused';
+        btn.classList.toggle('is-active', this.autoRefresh);
+        btn.setAttribute('aria-pressed', String(this.autoRefresh));
+        uisfx.play(this.autoRefresh ? 'toggle-on' : 'toggle-off');
+        if (this.autoRefresh && this.openFlag && !this.destroyed) {
+          this.startAutoRefresh();
+        } else {
+          this.stopAutoRefresh();
+        }
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="toggle-auto"]')?.addEventListener('click', (e) => {
-      this.autoRefresh = !this.autoRefresh;
-      const btn = e.currentTarget as HTMLButtonElement;
-      btn.textContent = this.autoRefresh ? 'Live 2s: On' : 'Live 2s: Paused';
-      btn.classList.toggle('is-active', this.autoRefresh);
-      uisfx.play(this.autoRefresh ? 'toggle-on' : 'toggle-off');
-      if (this.autoRefresh && this.openFlag) {
-        this.startAutoRefresh();
-      } else {
-        this.stopAutoRefresh();
-      }
-    });
-
-    this.el.querySelector('[data-action="goto-bench"]')?.addEventListener('click', () => {
-      this.switchTab('benchmarks');
-    });
+    this.el.querySelector('[data-action="goto-bench"]')?.addEventListener(
+      'click',
+      () => {
+        this.switchTab('benchmarks');
+      },
+      listenerOpts,
+    );
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset.tab as PerfTabId;
-        this.switchTab(next);
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          const next = btn.dataset.tab;
+          if (isValidPerfTab(next)) {
+            this.switchTab(next);
+          }
+        },
+        listenerOpts,
+      );
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-bench-cells]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const cells = Number(btn.dataset.benchCells || '16384');
-        this.selectedCells = Number.isFinite(cells) ? cells : 16384;
-        this.el.querySelectorAll<HTMLButtonElement>('[data-bench-cells]').forEach((b) => {
-          b.classList.toggle('is-active', b === btn);
-        });
-        const sub = this.el.querySelector<HTMLElement>('[data-slot="bench-ncells"]');
-        if (sub && !this.benchmark) {
-          sub.textContent = `${this.selectedCells.toLocaleString()} synthetic CGM cells`;
-        }
-        uisfx.play('click');
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          const cells = Number(btn.dataset.benchCells || '16384');
+          this.selectedCells = Math.round(clampNumber(cells, 256, 1_048_576, 16384));
+          this.el.querySelectorAll<HTMLButtonElement>('[data-bench-cells]').forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle('is-active', active);
+            b.setAttribute('aria-pressed', String(active));
+          });
+          const sub = this.el.querySelector<HTMLElement>('[data-slot="bench-ncells"]');
+          if (sub && !this.benchmark) {
+            sub.textContent = `${this.selectedCells.toLocaleString()} synthetic CGM cells`;
+          }
+          uisfx.play('click');
+        },
+        listenerOpts,
+      );
     });
 
-    this.el.querySelector('[data-action="run-benchmark"]')?.addEventListener('click', () => {
-      void this.runBenchmark();
-    });
+    this.el.querySelector('[data-action="run-benchmark"]')?.addEventListener(
+      'click',
+      () => {
+        void this.runBenchmark();
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="export-bench-json"]')?.addEventListener('click', () => {
-      this.exportBenchmarkJson();
-    });
+    this.el.querySelector('[data-action="export-bench-json"]')?.addEventListener(
+      'click',
+      () => {
+        this.exportBenchmarkJson();
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="export-bench-csv"]')?.addEventListener('click', () => {
-      this.exportBenchmarkCsv();
-    });
+    this.el.querySelector('[data-action="export-bench-csv"]')?.addEventListener(
+      'click',
+      () => {
+        this.exportBenchmarkCsv();
+      },
+      listenerOpts,
+    );
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-svo-depth]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const depth = Number(btn.dataset.svoDepth || '4');
-        this.selectedSvoDepth = Number.isFinite(depth) ? Math.max(1, Math.min(5, depth)) : 4;
-        this.el.querySelectorAll<HTMLButtonElement>('[data-svo-depth]').forEach((b) => {
-          b.classList.toggle('is-active', b === btn);
-        });
-        uisfx.play('click');
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          const depth = Number(btn.dataset.svoDepth || '4');
+          this.selectedSvoDepth = Math.round(clampNumber(depth, 1, 5, 4));
+          this.el.querySelectorAll<HTMLButtonElement>('[data-svo-depth]').forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle('is-active', active);
+            b.setAttribute('aria-pressed', String(active));
+          });
+          uisfx.play('click');
+        },
+        listenerOpts,
+      );
     });
 
-    this.el.querySelector('[data-action="run-svo-benchmark"]')?.addEventListener('click', () => {
-      void this.runSvoBenchmark();
-    });
+    this.el.querySelector('[data-action="run-svo-benchmark"]')?.addEventListener(
+      'click',
+      () => {
+        void this.runSvoBenchmark();
+      },
+      listenerOpts,
+    );
 
     // Streaming HDF5 Planner controls
     this.el.querySelectorAll<HTMLButtonElement>('[data-hdf5-preset]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        this.plannerPreset = btn.dataset.hdf5Preset || 'tng50-1';
-        this.plannerPath = '';
-        const pathInput = this.el.querySelector<HTMLInputElement>('[data-input="hdf5-path"]');
-        if (pathInput) pathInput.value = '';
-        this.el.querySelectorAll<HTMLButtonElement>('[data-hdf5-preset]').forEach((b) => {
-          b.classList.toggle('is-active', b === btn);
-        });
-        uisfx.play('click');
-        void this.fetchHdf5Plan();
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          this.plannerPreset = btn.dataset.hdf5Preset || 'tng50-1';
+          this.plannerPath = '';
+          const pathInput = this.el.querySelector<HTMLInputElement>('[data-input="hdf5-path"]');
+          if (pathInput) pathInput.value = '';
+          this.el.querySelectorAll<HTMLButtonElement>('[data-hdf5-preset]').forEach((b) => {
+            const active = b === btn;
+            b.classList.toggle('is-active', active);
+            b.setAttribute('aria-pressed', String(active));
+          });
+          uisfx.play('click');
+          void this.fetchHdf5Plan();
+        },
+        listenerOpts,
+      );
     });
 
     const budgetSlider = this.el.querySelector<HTMLInputElement>('[data-input="ram-budget"]');
     const budgetReadout = this.el.querySelector<HTMLElement>('[data-slot="budget-readout"]');
-    budgetSlider?.addEventListener('input', () => {
-      this.plannerBudgetMb = Number(budgetSlider.value) || 1024;
-      if (budgetReadout) {
-        budgetReadout.textContent = `${this.plannerBudgetMb.toLocaleString()} MB`;
-      }
-    });
-    budgetSlider?.addEventListener('change', () => {
-      void this.fetchHdf5Plan();
-    });
+    budgetSlider?.addEventListener(
+      'input',
+      () => {
+        this.plannerBudgetMb = Math.round(clampNumber(Number(budgetSlider.value), 256, 8192, 1024));
+        if (budgetReadout) {
+          budgetReadout.textContent = `${this.plannerBudgetMb.toLocaleString()} MB`;
+        }
+      },
+      listenerOpts,
+    );
+    budgetSlider?.addEventListener(
+      'change',
+      () => {
+        void this.fetchHdf5Plan();
+      },
+      listenerOpts,
+    );
 
     const subboxSlider = this.el.querySelector<HTMLInputElement>('[data-input="subbox-pct"]');
     const subboxReadout = this.el.querySelector<HTMLElement>('[data-slot="subbox-readout"]');
-    subboxSlider?.addEventListener('input', () => {
-      this.plannerSubboxPct = Number(subboxSlider.value) || 15;
-      if (subboxReadout) {
-        subboxReadout.textContent = `${this.plannerSubboxPct}%`;
-      }
-    });
-    subboxSlider?.addEventListener('change', () => {
-      void this.fetchHdf5Plan();
-    });
+    subboxSlider?.addEventListener(
+      'input',
+      () => {
+        this.plannerSubboxPct = Math.round(clampNumber(Number(subboxSlider.value), 2, 100, 15));
+        if (subboxReadout) {
+          subboxReadout.textContent = `${this.plannerSubboxPct}%`;
+        }
+      },
+      listenerOpts,
+    );
+    subboxSlider?.addEventListener(
+      'change',
+      () => {
+        void this.fetchHdf5Plan();
+      },
+      listenerOpts,
+    );
 
     const pathInput = this.el.querySelector<HTMLInputElement>('[data-input="hdf5-path"]');
-    pathInput?.addEventListener('input', () => {
-      this.plannerPath = pathInput.value.trim();
-    });
-    pathInput?.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') {
-        void this.fetchHdf5Plan();
-      }
-    });
+    pathInput?.addEventListener(
+      'input',
+      () => {
+        this.plannerPath = sanitizePlannerPath(pathInput.value);
+      },
+      listenerOpts,
+    );
+    pathInput?.addEventListener(
+      'keydown',
+      (e) => {
+        if (e.key === 'Enter') {
+          this.plannerPath = sanitizePlannerPath(pathInput.value);
+          void this.fetchHdf5Plan();
+        }
+      },
+      listenerOpts,
+    );
 
     this.el.querySelectorAll<HTMLInputElement>('[data-field-check]').forEach((cb) => {
-      cb.addEventListener('change', () => {
-        const key = cb.dataset.fieldCheck!;
-        if (cb.checked) {
-          this.plannerFields.add(key);
-        } else {
-          this.plannerFields.delete(key);
-        }
-        void this.fetchHdf5Plan();
-      });
+      cb.addEventListener(
+        'change',
+        () => {
+          const key = cb.dataset.fieldCheck;
+          if (!key) return;
+          if (cb.checked) {
+            this.plannerFields.add(key);
+          } else {
+            this.plannerFields.delete(key);
+          }
+          void this.fetchHdf5Plan();
+        },
+        listenerOpts,
+      );
     });
 
-    this.el.querySelector('[data-action="recompute-plan"]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      void this.fetchHdf5Plan();
-    });
+    this.el.querySelector('[data-action="recompute-plan"]')?.addEventListener(
+      'click',
+      () => {
+        uisfx.play('click');
+        void this.fetchHdf5Plan();
+      },
+      listenerOpts,
+    );
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openFlag) {
-          this.redrawVisibleCharts();
+        if (!this.destroyed && this.openFlag) {
+          this.scheduleRedraw();
         }
       });
       const body = this.el.querySelector<HTMLElement>('.pp-body');
@@ -1021,28 +1442,34 @@ export class PerfProfilerModal {
   }
 
   private switchTab(tab: PerfTabId): void {
-    if (this.activeTab === tab) return;
+    if (!isValidPerfTab(tab) || this.activeTab === tab) return;
     this.activeTab = tab;
     uisfx.play('click');
     this.syncActiveTabUi();
     if (tab === 'hdf5' && !this.hdf5Plan) {
       void this.fetchHdf5Plan();
     }
-    requestAnimationFrame(() => this.redrawVisibleCharts());
+    this.scheduleRedraw();
   }
 
   private syncActiveTabUi(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (btn) => btn.dataset.tab === this.activeTab,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const isActive = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', isActive);
+      panel.setAttribute('aria-hidden', String(!isActive));
     });
   }
 
   private startAutoRefresh(): void {
     this.stopAutoRefresh();
-    if (!this.autoRefresh || !this.openFlag) return;
+    if (this.destroyed || !this.autoRefresh || !this.openFlag) return;
+    if (typeof window === 'undefined' || typeof window.setInterval !== 'function') return;
     this.refreshTimer = window.setInterval(() => {
-      if (this.openFlag && this.autoRefresh) {
+      if (!this.destroyed && this.openFlag && this.autoRefresh) {
         void this.fetchTelemetry({ skipIfInFlight: true });
       }
     }, 2000);
@@ -1050,24 +1477,29 @@ export class PerfProfilerModal {
 
   private stopAutoRefresh(): void {
     if (this.refreshTimer !== null) {
-      window.clearInterval(this.refreshTimer);
+      if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') {
+        window.clearInterval(this.refreshTimer);
+      }
       this.refreshTimer = null;
     }
   }
 
   private renderCapabilitiesRow(): void {
-    const row = this.el.querySelector<HTMLElement>('[data-slot="caps-row"]');
+    const row = this.el?.querySelector?.<HTMLElement>('[data-slot="caps-row"]');
     if (!row) return;
     const c = this.clientCaps;
     const workerStats = volumeDecodeClient.getTelemetry();
+    const avgMs = finiteNonNeg(workerStats.avgDecodeMs, 0);
+    const jobsDone = finiteNonNegInt(workerStats.jobsCompleted, 0);
+    const decodedMb = finiteNonNeg(workerStats.totalBytesDecoded, 0) / (1024 * 1024);
     const workerVal = workerStats.workerEnabled
-      ? workerStats.jobsCompleted > 0
-        ? `Off-Thread (${workerStats.jobsCompleted} jobs, ${workerStats.avgDecodeMs.toFixed(1)} ms avg)`
+      ? jobsDone > 0
+        ? `Off-Thread (${jobsDone} jobs, ${avgMs.toFixed(1)} ms avg)`
         : 'Off-Thread Ready'
       : 'Sync Fallback';
     const rayonLabel = this.telemetry
-      ? `${this.telemetry.rayon_threads} Rayon Workers`
-      : `${c.hwConcurrency} Logical Threads`;
+      ? `${finiteNonNegInt(this.telemetry.rayon_threads, 1)} Rayon Workers`
+      : `${finiteNonNegInt(c.hwConcurrency, 1)} Logical Threads`;
     const pills = [
       {
         ok: c.webgpu,
@@ -1085,7 +1517,7 @@ export class PerfProfilerModal {
         ok: workerStats.workerEnabled,
         label: 'Volume Worker',
         val: workerVal,
-        tip: `Off-main-thread ESM WebWorker binary volume & SVO brick decoder (${(workerStats.totalBytesDecoded / (1024 * 1024)).toFixed(2)} MB decoded).`,
+        tip: `Off-main-thread ESM WebWorker binary volume & SVO brick decoder (${decodedMb.toFixed(2)} MB decoded).`,
       },
       {
         ok: true,
@@ -1102,11 +1534,11 @@ export class PerfProfilerModal {
       {
         ok: true,
         label: 'Display DPR',
-        val: `${c.dpr.toFixed(1)}x`,
+        val: `${fmtFinite(c.dpr, 1, '1.0')}x`,
         tip: 'Device pixel ratio used for HiDPI canvas rendering.',
       },
     ];
-    if (c.jsHeapMb !== null) {
+    if (c.jsHeapMb !== null && Number.isFinite(c.jsHeapMb) && c.jsHeapMb >= 0) {
       pills.push({
         ok: true,
         label: 'Browser JS Heap',
@@ -1127,20 +1559,23 @@ export class PerfProfilerModal {
   }
 
   private async fetchTelemetry(opts?: { skipIfInFlight?: boolean }): Promise<void> {
+    if (this.destroyed || !this.openFlag) return;
     if (opts?.skipIfInFlight && this.telemetryAbortCtrl) {
       return;
     }
     this.telemetryAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.telemetryAbortCtrl = ctrl;
-    const seq = ++this.telemetrySeq;
-    const statusBadge = this.el.querySelector<HTMLElement>('[data-slot="live-status"]');
+    const seq = (this.telemetrySeq ?? 0) + 1;
+    this.telemetrySeq = seq;
+    const statusBadge = this.el?.querySelector?.<HTMLElement>('[data-slot="live-status"]');
     try {
       const res = await fetch(`${API_BASE}/api/perf/telemetry`, { signal: ctrl.signal });
-      if (!this.openFlag || ctrl.signal.aborted || seq !== this.telemetrySeq) return;
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.telemetrySeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as PerfTelemetryResponse;
-      if (!this.openFlag || ctrl.signal.aborted || seq !== this.telemetrySeq) return;
+      const data = normalizeTelemetryPayload(await res.json());
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.telemetrySeq) return;
+      if (!data) throw new Error('Invalid telemetry payload');
       this.telemetry = data;
       if (statusBadge) {
         statusBadge.textContent = `Live (${data.rss_source})`;
@@ -1151,7 +1586,7 @@ export class PerfProfilerModal {
       this.updateMemoryDom();
       this.redrawVisibleCharts();
     } catch {
-      if (!this.openFlag || ctrl.signal.aborted || seq !== this.telemetrySeq) return;
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.telemetrySeq) return;
       if (statusBadge) {
         statusBadge.textContent = 'Offline / Hosted Mode';
         statusBadge.classList.remove('is-ok');
@@ -1177,50 +1612,51 @@ export class PerfProfilerModal {
 
   private updateTelemetryDom(): void {
     const t = this.telemetry;
-    if (!t) return;
+    if (!t || !this.el?.querySelector) return;
 
     const set = (slot: string, text: string) => {
-      const el = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      const el = this.el?.querySelector?.<HTMLElement>(`[data-slot="${slot}"]`);
       if (el) el.textContent = text;
     };
 
-    set('kpi-rss', `${t.process_rss_mb.toFixed(1)} MB`);
+    set('kpi-rss', `${fmtFinite(t.process_rss_mb, 1, '0.0')} MB`);
     set(
       'kpi-rss-sub',
-      t.process_peak_rss_mb !== null
+      t.process_peak_rss_mb !== null && Number.isFinite(t.process_peak_rss_mb)
         ? `Peak HWM: ${t.process_peak_rss_mb.toFixed(1)} MB`
-        : `Source: ${t.rss_source}`,
+        : `Source: ${safeString(t.rss_source, 'unknown')}`,
     );
-    set('kpi-threads', `${t.rayon_threads} threads`);
-    set('kpi-threads-sub', `Host CPU cores: ${t.cpu_cores}`);
+    set('kpi-threads', `${fmtCount(t.rayon_threads, '1')} threads`);
+    set('kpi-threads-sub', `Host CPU cores: ${fmtCount(t.cpu_cores, '1')}`);
     set(
       'kpi-cells',
-      t.active_snapshot.loaded ? t.active_snapshot.num_cells.toLocaleString() : 'Standby',
+      t.active_snapshot.loaded ? fmtCount(t.active_snapshot.num_cells, '0') : 'Standby',
     );
     set(
       'kpi-cells-sub',
       t.active_snapshot.loaded
-        ? `${t.active_snapshot.name}, ${t.active_snapshot.estimated_ram_mb.toFixed(1)} MB`
+        ? `${safeString(t.active_snapshot.name, 'Snapshot')}, ${fmtFinite(t.active_snapshot.estimated_ram_mb, 1, '0.0')} MB`
         : 'Hosted SSD Proxy (256^3 LOD)',
     );
-    set('kpi-reqs', t.total_tracked_requests.toLocaleString());
+    set('kpi-reqs', fmtCount(t.total_tracked_requests, '0'));
     set(
       'kpi-uptime',
-      `Uptime: ${formatUptime(t.uptime_sec)}, v${t.engine_version}`,
+      `Uptime: ${formatUptime(t.uptime_sec)}, v${safeString(t.engine_version, '0.0.0')}`,
     );
 
     const tbody = this.el.querySelector<HTMLElement>('[data-slot="latency-tbody"]');
     if (tbody) {
-      tbody.innerHTML = t.endpoint_latencies
+      const rows = Array.isArray(t.endpoint_latencies) ? t.endpoint_latencies : [];
+      tbody.innerHTML = rows
         .map(
           (row) => `
           <tr>
             <td><strong>${escapeHtml(row.label)}</strong> <span style="color:var(--text-muted);font-size:11px;">(${escapeHtml(row.family)})</span></td>
-            <td class="num">${row.count.toLocaleString()}</td>
-            <td class="num">${row.count > 0 ? row.p50_ms.toFixed(2) : '--'}</td>
-            <td class="num">${row.count > 0 ? row.p95_ms.toFixed(2) : '--'}</td>
-            <td class="num">${row.count > 0 ? row.max_ms.toFixed(2) : '--'}</td>
-            <td class="num">${row.count > 0 ? row.mean_ms.toFixed(2) : '--'}</td>
+            <td class="num">${fmtCount(row.count, '0')}</td>
+            <td class="num">${row.count > 0 ? fmtFinite(row.p50_ms, 2) : '--'}</td>
+            <td class="num">${row.count > 0 ? fmtFinite(row.p95_ms, 2) : '--'}</td>
+            <td class="num">${row.count > 0 ? fmtFinite(row.max_ms, 2) : '--'}</td>
+            <td class="num">${row.count > 0 ? fmtFinite(row.mean_ms, 2) : '--'}</td>
           </tr>`,
         )
         .join('');
@@ -1230,25 +1666,29 @@ export class PerfProfilerModal {
   private updateMemoryDom(): void {
     const t = this.telemetry;
     if (!t) return;
-    const container = this.el.querySelector<HTMLElement>('[data-slot="cache-cards"]');
+    const container = this.el?.querySelector?.<HTMLElement>('[data-slot="cache-cards"]');
     if (!container) return;
 
-    container.innerHTML = t.caches
+    const caches = Array.isArray(t.caches) ? t.caches : [];
+    container.innerHTML = caches
       .map((c) => {
-        const capStr = c.max_mb !== null ? `/ ${c.max_mb.toFixed(0)} MB` : 'unbounded';
-        const hitBar = Math.max(0, Math.min(100, c.hit_rate_pct));
+        const capStr =
+          c.max_mb !== null && Number.isFinite(c.max_mb)
+            ? `/ ${c.max_mb.toFixed(0)} MB`
+            : 'unbounded';
+        const hitPct = clampNumber(finiteNonNeg(c.hit_rate_pct, 0), 0, 100, 0);
         return `
           <div class="pp-cache-card">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
               <strong style="font-size:12.5px;color:var(--text-primary);">${escapeHtml(c.name)}</strong>
-              <span class="mono" style="font-size:12px;font-weight:650;color:var(--accent-text);">${c.hit_rate_pct.toFixed(1)}% hit</span>
+              <span class="mono" style="font-size:12px;font-weight:650;color:var(--accent-text);">${hitPct.toFixed(1)}% hit</span>
             </div>
             <div class="pp-progress-track">
-              <div class="pp-progress-fill" style="width:${hitBar}%;"></div>
+              <div class="pp-progress-fill" style="width:${hitPct}%;"></div>
             </div>
             <div class="mono" style="display:flex;justify-content:space-between;font-size:11.5px;color:var(--text-secondary);">
-              <span>${c.entries.toLocaleString()} entries, ${c.used_mb.toFixed(2)} MB ${capStr}</span>
-              <span>${c.hits} hits / ${c.misses} miss / ${c.evictions} evict</span>
+              <span>${fmtCount(c.entries, '0')} entries, ${fmtFinite(c.used_mb, 2, '0.00')} MB ${capStr}</span>
+              <span>${fmtCount(c.hits, '0')} hits / ${fmtCount(c.misses, '0')} miss / ${fmtCount(c.evictions, '0')} evict</span>
             </div>
           </div>`;
       })
@@ -1256,16 +1696,21 @@ export class PerfProfilerModal {
   }
 
   private async runBenchmark(): Promise<void> {
-    if (this.benchRunning) return;
+    if (this.destroyed || !this.openFlag || this.benchRunning) return;
     this.benchRunning = true;
-    const runBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-benchmark"]');
-    const noteEl = this.el.querySelector<HTMLElement>('[data-slot="bench-status-note"]');
+    this.benchAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.benchAbortCtrl = ctrl;
+    const seq = (this.benchSeq ?? 0) + 1;
+    this.benchSeq = seq;
+    const runBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="run-benchmark"]');
+    const noteEl = this.el?.querySelector?.<HTMLElement>('[data-slot="bench-status-note"]');
     if (runBtn) {
       runBtn.disabled = true;
       runBtn.textContent = 'Running Suite...';
     }
     if (noteEl) {
-      noteEl.textContent = `Executing 5-stage pure-Rust benchmark on ${this.selectedCells.toLocaleString()} cells...`;
+      noteEl.textContent = `Executing 5-stage pure-Rust benchmark on ${fmtCount(this.selectedCells, '16,384')} cells...`;
     }
     if (!this.benchmark) {
       const tbody = this.el?.querySelector?.<HTMLElement>('[data-slot="bench-tbody"]');
@@ -1283,19 +1728,25 @@ export class PerfProfilerModal {
       const res = await fetch(`${API_BASE}/api/perf/benchmark`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ n_cells: this.selectedCells }),
       });
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.benchSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      this.benchmark = (await res.json()) as BenchmarkReport;
+      const report = normalizeBenchmarkPayload(await res.json());
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.benchSeq) return;
+      if (!report) throw new Error('Invalid benchmark report');
+      this.benchmark = report;
       this.updateBenchmarkDom();
       this.redrawVisibleCharts();
       void this.fetchTelemetry();
       uisfx.play('select');
-      this.options.onNotify?.(
+      this.options?.onNotify?.(
         'Engine Benchmark Complete',
-        `${this.benchmark.geometric_speedup_x.toFixed(2)}x geometric speedup (${this.benchmark.total_elapsed_ms.toFixed(0)} ms)`,
+        `${fmtFinite(report.geometric_speedup_x, 2, '0.00')}x geometric speedup (${fmtFinite(report.total_elapsed_ms, 0, '0')} ms)`,
       );
     } catch (err) {
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.benchSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (noteEl) noteEl.textContent = `Benchmark failed: ${msg}`;
       if (!this.benchmark) {
@@ -1304,38 +1755,44 @@ export class PerfProfilerModal {
           tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-secondary);">Benchmark failed: ${escapeHtml(msg)}</td></tr>`;
         }
       }
-      this.options.onNotify?.('Benchmark failed', msg);
+      this.options?.onNotify?.('Benchmark failed', msg);
     } finally {
-      this.benchRunning = false;
-      if (runBtn) {
-        runBtn.disabled = false;
-        runBtn.textContent = 'Run Engine Benchmark';
+      if (this.benchAbortCtrl === ctrl || !this.benchAbortCtrl) {
+        this.benchAbortCtrl = null;
+        this.benchRunning = false;
+        if (runBtn) {
+          runBtn.disabled = false;
+          runBtn.textContent = 'Run Engine Benchmark';
+        }
       }
     }
   }
 
   private updateBenchmarkDom(): void {
     const b = this.benchmark;
-    if (!b) return;
+    if (!b || !this.el?.querySelector) return;
     const set = (slot: string, text: string) => {
-      const el = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      const el = this.el?.querySelector?.<HTMLElement>(`[data-slot="${slot}"]`);
       if (el) el.textContent = text;
     };
 
-    set('bench-speedup', `${b.geometric_speedup_x.toFixed(2)}x`);
-    set('bench-threads', `Across ${b.rayon_threads} Rayon worker threads`);
-    set('bench-total-ms', `${b.total_elapsed_ms.toFixed(1)} ms`);
-    set('bench-ncells', `${b.n_cells.toLocaleString()} synthetic CGM cells`);
-    set('bench-bvh', `${b.bvh_nodes.toLocaleString()} nodes`);
-    set('bench-bvh-sub', `Depth ${b.bvh_depth}, ${b.bvh_memory_kb.toFixed(1)} KB flat array`);
+    set('bench-speedup', `${fmtFinite(b.geometric_speedup_x, 2, '--')}x`);
+    set('bench-threads', `Across ${fmtCount(b.rayon_threads, '1')} Rayon worker threads`);
+    set('bench-total-ms', `${fmtFinite(b.total_elapsed_ms, 1, '--')} ms`);
+    set('bench-ncells', `${fmtCount(b.n_cells, '0')} synthetic CGM cells`);
+    set('bench-bvh', `${fmtCount(b.bvh_nodes, '0')} nodes`);
+    set(
+      'bench-bvh-sub',
+      `Depth ${fmtCount(b.bvh_depth, '0')}, ${fmtFinite(b.bvh_memory_kb, 1, '0.0')} KB flat array`,
+    );
     set('bench-verify', b.verification_passed ? 'PASS (< 1e-5)' : 'CHECK');
     set(
       'bench-verify-sub',
-      `Max proj diff: ${b.max_projection_rel_diff.toExponential(2)}, Missed: ${b.missed_ray_cells}`,
+      `Max proj diff: ${fmtExpFinite(b.max_projection_rel_diff, 2)}, Missed: ${fmtCount(b.missed_ray_cells, '0')}`,
     );
     set(
       'bench-status-note',
-      `Verified deterministic suite on ${b.n_cells.toLocaleString()} cells in ${b.total_elapsed_ms.toFixed(1)} ms`,
+      `Verified deterministic suite on ${fmtCount(b.n_cells, '0')} cells in ${fmtFinite(b.total_elapsed_ms, 1, '--')} ms`,
     );
 
     const jsonBtn = this.el.querySelector<HTMLButtonElement>('[data-action="export-bench-json"]');
@@ -1345,16 +1802,17 @@ export class PerfProfilerModal {
 
     const tbody = this.el.querySelector<HTMLElement>('[data-slot="bench-tbody"]');
     if (tbody) {
-      tbody.innerHTML = b.stages
+      const stages = Array.isArray(b.stages) ? b.stages : [];
+      tbody.innerHTML = stages
         .map(
           (st) => `
           <tr>
             <td><strong>${escapeHtml(st.name)}</strong></td>
             <td style="color:var(--text-secondary);">${escapeHtml(st.category)}</td>
-            <td class="num">${st.accelerated_ms.toFixed(2)}</td>
-            <td class="num">${st.baseline_ms.toFixed(2)}</td>
-            <td class="num" style="font-weight:700;color:var(--accent-text);">${st.speedup_x.toFixed(2)}x</td>
-            <td class="num">${st.throughput_value.toFixed(2)} ${escapeHtml(st.throughput_unit)}</td>
+            <td class="num">${fmtFinite(st.accelerated_ms, 2)}</td>
+            <td class="num">${fmtFinite(st.baseline_ms, 2)}</td>
+            <td class="num" style="font-weight:700;color:var(--accent-text);">${fmtFinite(st.speedup_x, 2)}x</td>
+            <td class="num">${fmtFinite(st.throughput_value, 2)} ${escapeHtml(st.throughput_unit)}</td>
             <td style="color:var(--text-secondary);font-size:11.5px;">${escapeHtml(st.detail)}</td>
           </tr>`,
         )
@@ -1363,10 +1821,15 @@ export class PerfProfilerModal {
   }
 
   private async runSvoBenchmark(): Promise<void> {
-    if (this.svoBenchRunning) return;
+    if (this.destroyed || !this.openFlag || this.svoBenchRunning) return;
     this.svoBenchRunning = true;
-    const runBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-svo-benchmark"]');
-    const noteEl = this.el.querySelector<HTMLElement>('[data-slot="svo-status-note"]');
+    this.svoBenchAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.svoBenchAbortCtrl = ctrl;
+    const seq = (this.svoBenchSeq ?? 0) + 1;
+    this.svoBenchSeq = seq;
+    const runBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="run-svo-benchmark"]');
+    const noteEl = this.el?.querySelector?.<HTMLElement>('[data-slot="svo-status-note"]');
     if (runBtn) {
       runBtn.disabled = true;
       runBtn.textContent = 'Benchmarking SVO...';
@@ -1390,6 +1853,7 @@ export class PerfProfilerModal {
       const res = await fetch(`${API_BASE}/api/svo/benchmark`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           max_depth: this.selectedSvoDepth,
           brick_size: 16,
@@ -1397,16 +1861,21 @@ export class PerfProfilerModal {
           ray_count: 16,
         }),
       });
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.svoBenchSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      this.svoBenchmark = (await res.json()) as SvoBenchmarkReport;
+      const report = normalizeSvoBenchmarkPayload(await res.json());
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.svoBenchSeq) return;
+      if (!report) throw new Error('Invalid SVO benchmark report');
+      this.svoBenchmark = report;
       this.updateSvoBenchmarkDom();
       void this.fetchTelemetry();
       uisfx.play('select');
-      this.options.onNotify?.(
+      this.options?.onNotify?.(
         'SVO Benchmark Complete',
-        `${this.svoBenchmark.memory_compression_ratio.toFixed(1)}x compression, ${this.svoBenchmark.brick_mcells_per_sec.toFixed(2)} Mcells/s`,
+        `${fmtFinite(report.memory_compression_ratio, 1, '0.0')}x compression, ${fmtFinite(report.brick_mcells_per_sec, 2, '0.00')} Mcells/s`,
       );
     } catch (err) {
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.svoBenchSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (noteEl) noteEl.textContent = `SVO benchmark failed: ${msg}`;
       if (!this.svoBenchmark) {
@@ -1415,57 +1884,61 @@ export class PerfProfilerModal {
           tbody.innerHTML = `<tr><td colspan="3" style="color:var(--text-secondary);">SVO benchmark failed: ${escapeHtml(msg)}</td></tr>`;
         }
       }
-      this.options.onNotify?.('SVO benchmark failed', msg);
+      this.options?.onNotify?.('SVO benchmark failed', msg);
     } finally {
-      this.svoBenchRunning = false;
-      if (runBtn) {
-        runBtn.disabled = false;
-        runBtn.textContent = 'Run SVO Benchmark';
+      if (this.svoBenchAbortCtrl === ctrl || !this.svoBenchAbortCtrl) {
+        this.svoBenchAbortCtrl = null;
+        this.svoBenchRunning = false;
+        if (runBtn) {
+          runBtn.disabled = false;
+          runBtn.textContent = 'Run SVO Benchmark';
+        }
       }
     }
   }
 
   private updateSvoBenchmarkDom(): void {
     const s = this.svoBenchmark;
-    if (!s) return;
+    if (!s || !this.el?.querySelector) return;
     const set = (slot: string, text: string) => {
-      const el = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      const el = this.el?.querySelector?.<HTMLElement>(`[data-slot="${slot}"]`);
       if (el) el.textContent = text;
     };
 
-    const skipPct = s.empty_space_skip_fraction * 100;
-    const sourceClean = s.source_label.replace(/_/g, ' ');
-    const fieldClean = s.field.replace(/_/g, ' ');
-    const fmtRayTime = (us: number) =>
-      us >= 1000 ? `${(us / 1000).toFixed(1)} ms/ray` : `${us.toFixed(1)} \u00b5s/ray`;
+    const skipPct = clampNumber(finiteNonNeg(s.empty_space_skip_fraction, 0) * 100, 0, 100, 0);
+    const sourceClean = safeString(s.source_label, 'snapshot').replace(/_/g, ' ');
+    const fieldClean = safeString(s.field, 'density').replace(/_/g, ' ');
+    const fmtRayTime = (us: number) => {
+      if (!Number.isFinite(us) || us < 0) return '--';
+      return us >= 1000 ? `${(us / 1000).toFixed(1)} ms/ray` : `${us.toFixed(1)} \u00b5s/ray`;
+    };
+    const compRatio = finiteNonNeg(s.memory_compression_ratio, 0);
     const compLabel =
-      s.memory_compression_ratio >= 10
-        ? `${s.memory_compression_ratio.toFixed(1)}x`
-        : `${s.memory_compression_ratio.toFixed(2)}x`;
+      compRatio >= 10 ? `${compRatio.toFixed(1)}x` : `${compRatio.toFixed(2)}x`;
 
-    set('svo-octree-ms', `${s.octree_build_ms.toFixed(2)} ms`);
+    set('svo-octree-ms', `${fmtFinite(s.octree_build_ms, 2, '0.00')} ms`);
     set(
       'svo-octree-sub',
-      `${s.active_leaf_bricks.toLocaleString()} active leaves, ${s.total_nodes.toLocaleString()} nodes`,
+      `${fmtCount(s.active_leaf_bricks, '0')} active leaves, ${fmtCount(s.total_nodes, '0')} nodes`,
     );
-    set('svo-brick-mcells', `${s.brick_mcells_per_sec.toFixed(2)} Mcells/s`);
+    set('svo-brick-mcells', `${fmtFinite(s.brick_mcells_per_sec, 2, '0.00')} Mcells/s`);
     set(
       'svo-brick-sub',
-      `${s.sampled_bricks} bricks in ${s.brick_build_ms.toFixed(2)} ms (${s.rayon_threads} threads)`,
+      `${fmtCount(s.sampled_bricks, '0')} bricks in ${fmtFinite(s.brick_build_ms, 2, '0.00')} ms (${fmtCount(s.rayon_threads, '1')} threads)`,
     );
     set('svo-compression', compLabel);
     set(
       'svo-compression-sub',
-      `${s.svo_sparse_mb.toFixed(2)} MB sparse vs. ${s.dense_equivalent_mb.toFixed(1)} MB dense`,
+      `${fmtFinite(s.svo_sparse_mb, 2, '0.00')} MB sparse vs. ${fmtFinite(s.dense_equivalent_mb, 1, '0.0')} MB dense`,
     );
     set('svo-ray-us', fmtRayTime(s.sightline_traversal_us));
     set(
       'svo-ray-sub',
-      `Dense ${fmtRayTime(s.dense_traversal_us)} (${s.traversal_speedup_x.toFixed(1)}x speedup)`,
+      `Dense ${fmtRayTime(s.dense_traversal_us)} (${fmtFinite(s.traversal_speedup_x, 1, '0.0')}x speedup)`,
     );
     set(
       'svo-status-note',
-      `${sourceClean} (${s.snapshot_cells.toLocaleString()} cells, field ${fieldClean}, Depth ${s.max_depth}, ${s.effective_uniform_dim}^3 equiv.) completed in ${s.total_elapsed_ms.toFixed(1)} ms`,
+      `${sourceClean} (${fmtCount(s.snapshot_cells, '0')} cells, field ${fieldClean}, Depth ${fmtCount(s.max_depth, '0')}, ${fmtCount(s.effective_uniform_dim, '0')}^3 equiv.) completed in ${fmtFinite(s.total_elapsed_ms, 1, '0.0')} ms`,
     );
 
     const tbody = this.el.querySelector<HTMLElement>('[data-slot="svo-tbody"]');
@@ -1473,28 +1946,28 @@ export class PerfProfilerModal {
       const rows = [
         {
           label: 'Octree Construction',
-          val: `${s.octree_build_ms.toFixed(2)} ms`,
-          detail: `Depth ${s.max_depth} (${s.effective_uniform_dim}^3 equivalent grid), ${s.total_nodes.toLocaleString()} nodes, ${s.active_leaf_bricks.toLocaleString()} active leaves`,
+          val: `${fmtFinite(s.octree_build_ms, 2, '0.00')} ms`,
+          detail: `Depth ${fmtCount(s.max_depth, '0')} (${fmtCount(s.effective_uniform_dim, '0')}^3 equivalent grid), ${fmtCount(s.total_nodes, '0')} nodes, ${fmtCount(s.active_leaf_bricks, '0')} active leaves`,
         },
         {
           label: 'Rayon Parallel Brick Voxelization',
-          val: `${s.brick_mcells_per_sec.toFixed(2)} Mcells/s`,
-          detail: `${s.sampled_bricks} ghost-apron bricks (${s.padded_brick_size}^3 = ${s.voxels_per_brick.toLocaleString()} voxels each, ${s.total_voxels_built.toLocaleString()} total) in ${s.brick_build_ms.toFixed(2)} ms`,
+          val: `${fmtFinite(s.brick_mcells_per_sec, 2, '0.00')} Mcells/s`,
+          detail: `${fmtCount(s.sampled_bricks, '0')} ghost-apron bricks (${fmtCount(s.padded_brick_size, '0')}^3 = ${fmtCount(s.voxels_per_brick, '0')} voxels each, ${fmtCount(s.total_voxels_built, '0')} total) in ${fmtFinite(s.brick_build_ms, 2, '0.00')} ms`,
         },
         {
           label: 'Sparse Memory Compression',
-          val: `${s.memory_compression_ratio.toFixed(2)}x`,
-          detail: `${s.svo_sparse_mb.toFixed(2)} MB sparse atlas vs. ${s.dense_equivalent_mb.toFixed(1)} MB uniform dense grid`,
+          val: `${fmtFinite(s.memory_compression_ratio, 2, '0.00')}x`,
+          detail: `${fmtFinite(s.svo_sparse_mb, 2, '0.00')} MB sparse atlas vs. ${fmtFinite(s.dense_equivalent_mb, 1, '0.0')} MB uniform dense grid`,
         },
         {
           label: 'Empty-Space Skipping',
           val: `${skipPct.toFixed(1)}%`,
-          detail: `${s.empty_leaf_bricks.toLocaleString()} empty leaf octants skipped in O(1) out of ${s.total_leaf_bricks.toLocaleString()} total leaves`,
+          detail: `${fmtCount(s.empty_leaf_bricks, '0')} empty leaf octants skipped in O(1) out of ${fmtCount(s.total_leaf_bricks, '0')} total leaves`,
         },
         {
-          label: `${s.ray_count}-Ray Sightline Traversal`,
+          label: `${fmtCount(s.ray_count, '0')}-Ray Sightline Traversal`,
           val: fmtRayTime(s.sightline_traversal_us),
-          detail: `SVO ${s.svo_voxel_samples.toLocaleString()} samples (${s.ray_nodes_skipped.toLocaleString()} empty nodes skipped) vs. dense ${fmtRayTime(s.dense_traversal_us)}, mean column diff ${(s.column_density_rel_diff * 100).toFixed(2)}%`,
+          detail: `SVO ${fmtCount(s.svo_voxel_samples, '0')} samples (${fmtCount(s.ray_nodes_skipped, '0')} empty nodes skipped) vs. dense ${fmtRayTime(s.dense_traversal_us)}, mean column diff ${(finiteNonNeg(s.column_density_rel_diff, 0) * 100).toFixed(2)}%`,
         },
       ];
 
@@ -1513,15 +1986,26 @@ export class PerfProfilerModal {
 
   private exportBenchmarkJson(): void {
     if (!this.benchmark) return;
-    const blob = new Blob([JSON.stringify(this.benchmark, null, 2)], {
+    let payload: string;
+    try {
+      payload = JSON.stringify(this.benchmark, null, 2);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.options?.onNotify?.('Export failed', msg);
+      return;
+    }
+    const safeCells = finiteNonNegInt(this.benchmark.n_cells, 0);
+    const blob = new Blob([payload], {
       type: 'application/json',
     });
-    this.downloadBlob(blob, `halosight_benchmark_${this.benchmark.n_cells}.json`);
-    this.options.onNotify?.('Exported Benchmark JSON', `${this.benchmark.n_cells} cells`);
+    this.downloadBlob(blob, `halosight_benchmark_${safeCells}.json`);
+    this.options?.onNotify?.('Exported Benchmark JSON', `${safeCells} cells`);
   }
 
   private exportBenchmarkCsv(): void {
     if (!this.benchmark) return;
+    const stages = Array.isArray(this.benchmark.stages) ? this.benchmark.stages : [];
+    const safeCells = finiteNonNegInt(this.benchmark.n_cells, 0);
     const header = [
       'stage_id',
       'name',
@@ -1533,7 +2017,7 @@ export class PerfProfilerModal {
       'throughput_unit',
       'detail',
     ].join(',');
-    const rows = this.benchmark.stages.map((s) =>
+    const rows = stages.map((s) =>
       [
         s.id,
         s.name,
@@ -1550,8 +2034,8 @@ export class PerfProfilerModal {
     );
     const csv = [header, ...rows].join('\n') + '\n';
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    this.downloadBlob(blob, `halosight_benchmark_${this.benchmark.n_cells}.csv`);
-    this.options.onNotify?.('Exported Benchmark CSV', `${this.benchmark.stages.length} stages`);
+    this.downloadBlob(blob, `halosight_benchmark_${safeCells}.csv`);
+    this.options?.onNotify?.('Exported Benchmark CSV', `${stages.length} stages`);
   }
 
   private downloadBlob(blob: Blob, filename: string): void {
@@ -1559,10 +2043,12 @@ export class PerfProfilerModal {
   }
 
   private async fetchHdf5Plan(): Promise<void> {
+    if (this.destroyed || !this.openFlag) return;
     this.hdf5PlanAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.hdf5PlanAbortCtrl = ctrl;
-    const seq = ++this.hdf5PlanSeq;
+    const seq = (this.hdf5PlanSeq ?? 0) + 1;
+    this.hdf5PlanSeq = seq;
     if (!this.hdf5Plan) {
       const tbody = this.el?.querySelector?.<HTMLElement>('[data-slot="plan-fields-tbody"]');
       if (tbody) {
@@ -1574,11 +2060,13 @@ export class PerfProfilerModal {
       }
     }
     try {
+      const budgetMb = Math.round(clampNumber(this.plannerBudgetMb, 256, 8192, 1024));
+      const subboxPct = clampNumber(this.plannerSubboxPct, 2, 100, 15);
       const payload = {
         path: this.plannerPath || undefined,
         preset: this.plannerPath ? undefined : this.plannerPreset,
-        ram_budget_mb: this.plannerBudgetMb,
-        subbox_fraction: this.plannerSubboxPct / 100,
+        ram_budget_mb: budgetMb,
+        subbox_fraction: subboxPct / 100,
         selected_fields: Array.from(this.plannerFields),
       };
       const res = await fetch(`${API_BASE}/api/perf/hdf5-plan`, {
@@ -1587,15 +2075,16 @@ export class PerfProfilerModal {
         signal: ctrl.signal,
         body: JSON.stringify(payload),
       });
-      if (!this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const plan = (await res.json()) as Hdf5StreamingPlan;
-      if (!this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
+      const plan = normalizeHdf5PlanPayload(await res.json());
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
+      if (!plan) throw new Error('Invalid HDF5 streaming plan payload');
       this.hdf5Plan = plan;
       this.updateHdf5PlanDom();
       this.redrawVisibleCharts();
     } catch (err) {
-      if (!this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
+      if (this.destroyed || !this.openFlag || ctrl.signal.aborted || seq !== this.hdf5PlanSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (!this.hdf5Plan) {
         const tbody = this.el?.querySelector?.<HTMLElement>('[data-slot="plan-fields-tbody"]');
@@ -1603,7 +2092,7 @@ export class PerfProfilerModal {
           tbody.innerHTML = `<tr><td colspan="7" style="color:var(--text-secondary);">Streaming plan unavailable: ${escapeHtml(msg)}</td></tr>`;
         }
       }
-      this.options.onNotify?.('Streaming plan error', msg);
+      this.options?.onNotify?.('Streaming plan error', msg);
     } finally {
       if (this.hdf5PlanAbortCtrl === ctrl) {
         this.hdf5PlanAbortCtrl = null;
@@ -1613,54 +2102,61 @@ export class PerfProfilerModal {
 
   private updateHdf5PlanDom(): void {
     const p = this.hdf5Plan;
-    if (!p) return;
+    if (!p || !this.el?.querySelector) return;
     const set = (slot: string, text: string) => {
-      const el = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      const el = this.el?.querySelector?.<HTMLElement>(`[data-slot="${slot}"]`);
       if (el) el.textContent = text;
     };
 
-    const fmtRam = (mb: number) =>
-      mb >= 1024 ? `${(mb / 1024).toFixed(2)} GB` : `${mb.toFixed(1)} MB`;
+    const fmtRam = (mb: number) => {
+      const safe = finiteNonNeg(mb, 0);
+      return safe >= 1024 ? `${(safe / 1024).toFixed(2)} GB` : `${safe.toFixed(1)} MB`;
+    };
 
     set('plan-full-ram', fmtRam(p.full_load_ram_mb));
     set(
       'plan-disk',
-      `${p.total_disk_gb.toFixed(2)} GB on disk, ${p.shard_count} shard${p.shard_count === 1 ? '' : 's'}`,
+      `${fmtFinite(p.total_disk_gb, 2, '0.00')} GB on disk, ${fmtCount(p.shard_count, '0')} shard${p.shard_count === 1 ? '' : 's'}`,
     );
     set('plan-stream-ram', fmtRam(p.streaming_peak_ram_mb));
     set(
       'plan-savings',
-      `Saves ${p.ram_savings_pct.toFixed(1)}% RAM (${p.target_loaded_cells.toLocaleString()} loaded cells)`,
+      `Saves ${fmtFinite(p.ram_savings_pct, 1, '0.0')}% RAM (${fmtCount(p.target_loaded_cells, '0')} loaded cells)`,
     );
-    set('plan-chunk', `${(p.optimal_chunk_cells / 1024).toFixed(0)}k / chunk`);
+    set('plan-chunk', `${(finiteNonNeg(p.optimal_chunk_cells, 0) / 1024).toFixed(0)}k / chunk`);
     set(
       'plan-stride',
-      `${p.stride_step}x stride, ${p.estimated_chunks.toLocaleString()} chunks total`,
+      `${fmtCount(p.stride_step, '1')}x stride, ${fmtCount(p.estimated_chunks, '0')} chunks total`,
     );
-    set('plan-speedup', `${p.first_frame_speedup_x.toFixed(1)}x faster`);
-    set('plan-mode', `${p.recommended_mode} (${p.inspect_ms.toFixed(2)} ms inspect)`);
+    set('plan-speedup', `${fmtFinite(p.first_frame_speedup_x, 1, '0.0')}x faster`);
+    set(
+      'plan-mode',
+      `${safeString(p.recommended_mode, 'streaming')} (${fmtFinite(p.inspect_ms, 2, '0.00')} ms inspect)`,
+    );
     set(
       'plan-dataset-title',
-      `${p.dataset_name}, ${p.sim_code}, ${p.estimated_total_cells.toLocaleString()} total cells`,
+      `${safeString(p.dataset_name, 'Dataset')}, ${safeString(p.sim_code, '')}, ${fmtCount(p.estimated_total_cells, '0')} total cells`,
     );
 
     const notesEl = this.el.querySelector<HTMLElement>('[data-slot="plan-notes"]');
     if (notesEl) {
-      notesEl.innerHTML = p.notes.map((n) => `<li>${escapeHtml(n)}</li>`).join('');
+      const notes = Array.isArray(p.notes) ? p.notes : [];
+      notesEl.innerHTML = notes.map((n) => `<li>${escapeHtml(n)}</li>`).join('');
     }
 
     const tbody = this.el.querySelector<HTMLElement>('[data-slot="plan-fields-tbody"]');
     if (tbody) {
-      tbody.innerHTML = p.fields
+      const fields = Array.isArray(p.fields) ? p.fields : [];
+      tbody.innerHTML = fields
         .map(
           (f) => `
           <tr style="${f.included ? '' : 'opacity:0.55;'}">
             <td><strong>${escapeHtml(f.field)}</strong></td>
             <td style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);">${escapeHtml(f.hdf5_dataset)}</td>
             <td>${escapeHtml(f.dtype)}</td>
-            <td class="num">${f.bytes_per_cell}</td>
-            <td class="num">${f.full_ram_mb.toFixed(1)}</td>
-            <td class="num" style="font-weight:650;color:${f.included ? 'var(--accent-text)' : 'var(--text-muted)'};">${f.streamed_ram_mb.toFixed(1)}</td>
+            <td class="num">${fmtCount(f.bytes_per_cell, '0')}</td>
+            <td class="num">${fmtFinite(f.full_ram_mb, 1, '0.0')}</td>
+            <td class="num" style="font-weight:650;color:${f.included ? 'var(--accent-text)' : 'var(--text-muted)'};">${fmtFinite(f.streamed_ram_mb, 1, '0.0')}</td>
             <td>${f.included ? 'Streamed' : 'Skipped'}</td>
           </tr>`,
         )
@@ -1669,7 +2165,7 @@ export class PerfProfilerModal {
   }
 
   private redrawVisibleCharts(): void {
-    if (!this.openFlag) return;
+    if (this.destroyed || !this.openFlag) return;
     if (this.activeTab === 'telemetry') {
       this.drawLatencyChart();
     } else if (this.activeTab === 'benchmarks') {
@@ -1684,7 +2180,7 @@ export class PerfProfilerModal {
   }
 
   private drawLatencyChart(): void {
-    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="latency"]');
+    const canvas = this.el?.querySelector?.<HTMLCanvasElement>('[data-canvas="latency"]');
     if (!canvas) return;
     const setup = setupHiDpiCanvas(canvas, 600, 270, 300, 270);
     if (!setup) return;
@@ -1694,7 +2190,9 @@ export class PerfProfilerModal {
     ctx.fillStyle = pal.bg;
     ctx.fillRect(0, 0, width, height);
 
-    const rows = this.telemetry?.endpoint_latencies ?? [];
+    const rows = Array.isArray(this.telemetry?.endpoint_latencies)
+      ? this.telemetry.endpoint_latencies
+      : [];
     if (rows.length === 0) {
       ctx.fillStyle = pal.muted;
       ctx.font = `13px ${UI_SANS}`;
@@ -1710,10 +2208,12 @@ export class PerfProfilerModal {
     const plotW = Math.max(80, width - padL - padR);
     const plotH = Math.max(80, height - padT - padB);
 
-    const maxMs = Math.max(
-      10,
-      ...rows.map((r) => Math.max(r.p95_ms, r.p50_ms)),
-    ) * 1.18;
+    let peakMs = 10;
+    for (const r of rows) {
+      if (Number.isFinite(r.p95_ms) && r.p95_ms > peakMs) peakMs = r.p95_ms;
+      if (Number.isFinite(r.p50_ms) && r.p50_ms > peakMs) peakMs = r.p50_ms;
+    }
+    const maxMs = peakMs * 1.18;
 
     // Legend top-right
     ctx.font = `600 11px ${UI_SANS}`;
@@ -1756,26 +2256,33 @@ export class PerfProfilerModal {
       ctx.textAlign = 'right';
       ctx.fillText(row.label, padL - 10, cy + 4);
 
-      const p50W = row.count > 0 ? Math.max(3, (row.p50_ms / maxMs) * plotW) : 0;
-      const p95W = row.count > 0 ? Math.max(3, (row.p95_ms / maxMs) * plotW) : 0;
+      const p50Valid = Number.isFinite(row.p50_ms) && row.p50_ms >= 0;
+      const p95Valid = Number.isFinite(row.p95_ms) && row.p95_ms >= 0;
+      const p50W =
+        row.count > 0 && p50Valid ? clampNumber((row.p50_ms / maxMs) * plotW, 3, plotW, 0) : 0;
+      const p95W =
+        row.count > 0 && p95Valid ? clampNumber((row.p95_ms / maxMs) * plotW, 3, plotW, 0) : 0;
 
       // Track background
       ctx.fillStyle = pal.grid;
       ctx.fillRect(padL, cy - barH - 1, plotW, barH);
       ctx.fillRect(padL, cy + 2, plotW, barH);
 
-      if (row.count > 0) {
-        ctx.fillStyle = pal.blue;
-        ctx.fillRect(padL, cy - barH - 1, p50W, barH);
-
-        ctx.fillStyle = pal.gold;
-        ctx.fillRect(padL, cy + 2, p95W, barH);
+      if (row.count > 0 && (p50Valid || p95Valid)) {
+        if (p50Valid) {
+          ctx.fillStyle = pal.blue;
+          ctx.fillRect(padL, cy - barH - 1, p50W, barH);
+        }
+        if (p95Valid) {
+          ctx.fillStyle = pal.gold;
+          ctx.fillRect(padL, cy + 2, p95W, barH);
+        }
 
         ctx.fillStyle = pal.text;
         ctx.font = `600 11px ${UI_MONO}`;
         ctx.textAlign = 'left';
         ctx.fillText(
-          `${row.p95_ms.toFixed(1)} ms`,
+          p95Valid ? `${row.p95_ms.toFixed(1)} ms` : '--',
           padL + Math.max(p50W, p95W) + 7,
           cy + 4,
         );
@@ -1783,13 +2290,13 @@ export class PerfProfilerModal {
         ctx.fillStyle = pal.muted;
         ctx.font = `11px ${UI_SANS}`;
         ctx.textAlign = 'left';
-        ctx.fillText('idle (0 reqs)', padL + 8, cy + 4);
+        ctx.fillText(row.count > 0 ? 'invalid sample' : 'idle (0 reqs)', padL + 8, cy + 4);
       }
     });
   }
 
   private drawBenchmarkSpeedupChart(): void {
-    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="bench-speedup"]');
+    const canvas = this.el?.querySelector?.<HTMLCanvasElement>('[data-canvas="bench-speedup"]');
     if (!canvas) return;
     const setup = setupHiDpiCanvas(canvas, 600, 240, 300, 240);
     if (!setup) return;
@@ -1800,7 +2307,8 @@ export class PerfProfilerModal {
     ctx.fillRect(0, 0, width, height);
 
     const b = this.benchmark;
-    if (!b) {
+    const stages = Array.isArray(b?.stages) ? b.stages : [];
+    if (!b || stages.length === 0) {
       ctx.fillStyle = pal.muted;
       ctx.font = `12.5px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -1808,14 +2316,18 @@ export class PerfProfilerModal {
       return;
     }
 
-    const stages = b.stages;
     const padL = 138;
     const padR = 54;
     const padT = 22;
     const padB = 28;
     const plotW = Math.max(80, width - padL - padR);
     const plotH = Math.max(80, height - padT - padB);
-    const maxSp = Math.max(2.0, ...stages.map((s) => s.speedup_x)) * 1.18;
+
+    let peakSp = 2.0;
+    for (const st of stages) {
+      if (Number.isFinite(st.speedup_x) && st.speedup_x > peakSp) peakSp = st.speedup_x;
+    }
+    const maxSp = peakSp * 1.18;
 
     // Grid + 1.0x reference dashed line
     ctx.strokeStyle = pal.grid;
@@ -1856,25 +2368,28 @@ export class PerfProfilerModal {
     stages.forEach((st, idx) => {
       const cy = padT + idx * rowH + rowH * 0.5;
       const barH = Math.min(20, Math.max(12, rowH * 0.56));
-      const bw = Math.max(4, (st.speedup_x / maxSp) * plotW);
+      const spValid = Number.isFinite(st.speedup_x) && st.speedup_x >= 0;
+      const bw = spValid ? clampNumber((st.speedup_x / maxSp) * plotW, 4, plotW, 0) : 0;
 
       ctx.fillStyle = pal.text;
       ctx.font = `600 11px ${UI_SANS}`;
       ctx.textAlign = 'right';
       ctx.fillText(compactNames[st.id] ?? st.name.slice(0, 18), padL - 10, cy + 4);
 
-      ctx.fillStyle = colors[idx % colors.length];
-      ctx.fillRect(padL, cy - barH / 2, bw, barH);
+      if (spValid) {
+        ctx.fillStyle = colors[idx % colors.length];
+        ctx.fillRect(padL, cy - barH / 2, bw, barH);
+      }
 
       ctx.fillStyle = pal.text;
       ctx.font = `700 11px ${UI_MONO}`;
       ctx.textAlign = 'left';
-      ctx.fillText(`${st.speedup_x.toFixed(2)}x`, padL + bw + 6, cy + 4);
+      ctx.fillText(spValid ? `${st.speedup_x.toFixed(2)}x` : '--', padL + bw + 6, cy + 4);
     });
   }
 
   private drawBenchmarkThroughputChart(): void {
-    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="bench-throughput"]');
+    const canvas = this.el?.querySelector?.<HTMLCanvasElement>('[data-canvas="bench-throughput"]');
     if (!canvas) return;
     const setup = setupHiDpiCanvas(canvas, 600, 240, 300, 240);
     if (!setup) return;
@@ -1885,7 +2400,8 @@ export class PerfProfilerModal {
     ctx.fillRect(0, 0, width, height);
 
     const b = this.benchmark;
-    if (!b) {
+    const stages = Array.isArray(b?.stages) ? b.stages : [];
+    if (!b || stages.length === 0) {
       ctx.fillStyle = pal.muted;
       ctx.font = `12.5px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -1893,7 +2409,6 @@ export class PerfProfilerModal {
       return;
     }
 
-    const stages = b.stages;
     const padL = 32;
     const padR = 16;
     const padT = 36;
@@ -1902,18 +2417,29 @@ export class PerfProfilerModal {
     const plotH = Math.max(80, height - padT - padB);
 
     // Log-friendly scaling when ray query throughput vastly exceeds projection
-    const vals = stages.map((s) => Math.max(0.01, s.throughput_value));
-    const maxVal = Math.max(...vals) * 1.45;
-    const useLog = maxVal / Math.min(...vals) > 25;
+    const vals = stages.map((s) =>
+      Number.isFinite(s.throughput_value) && s.throughput_value > 0
+        ? Math.max(0.01, s.throughput_value)
+        : 0.01,
+    );
+    let minVal = vals[0];
+    let peakVal = vals[0];
+    for (let i = 1; i < vals.length; i += 1) {
+      if (vals[i] < minVal) minVal = vals[i];
+      if (vals[i] > peakVal) peakVal = vals[i];
+    }
+    const maxVal = peakVal * 1.45;
+    const useLog = minVal > 0 && maxVal / minVal > 25;
 
     const mapY = (v: number) => {
+      const safe = Number.isFinite(v) && v > 0 ? v : 0.01;
       if (useLog) {
-        const lo = Math.log10(Math.min(0.1, ...vals));
-        const hi = Math.log10(maxVal);
-        const frac = (Math.log10(Math.max(1e-3, v)) - lo) / Math.max(0.5, hi - lo);
-        return padT + plotH * (1 - Math.max(0.08, Math.min(0.92, frac)));
+        const lo = Math.log10(Math.min(0.1, minVal));
+        const hi = Math.log10(Math.max(1, maxVal));
+        const frac = (Math.log10(Math.max(1e-3, safe)) - lo) / Math.max(0.5, hi - lo);
+        return padT + plotH * (1 - clampNumber(frac, 0.08, 0.92, 0.08));
       }
-      return padT + plotH * (1 - Math.min(0.92, v / maxVal));
+      return padT + plotH * (1 - clampNumber(safe / maxVal, 0, 0.92, 0));
     };
 
     ctx.strokeStyle = pal.grid;
@@ -1938,19 +2464,24 @@ export class PerfProfilerModal {
     stages.forEach((st, idx) => {
       const cx = padL + idx * colW + colW * 0.5;
       const bw = Math.min(46, colW * 0.58);
-      const topY = mapY(st.throughput_value);
-      const bh = Math.max(6, padT + plotH - topY);
+      const validVal = Number.isFinite(st.throughput_value) && st.throughput_value >= 0;
+      const topY = mapY(validVal ? st.throughput_value : 0.01);
+      const bh = validVal ? Math.max(6, padT + plotH - topY) : 0;
 
-      ctx.fillStyle = colors[idx % colors.length];
-      ctx.fillRect(cx - bw / 2, topY, bw, bh);
+      if (validVal) {
+        ctx.fillStyle = colors[idx % colors.length];
+        ctx.fillRect(cx - bw / 2, topY, bw, bh);
+      }
 
       ctx.fillStyle = pal.text;
       ctx.font = `700 10.5px ${UI_MONO}`;
       ctx.textAlign = 'center';
       ctx.fillText(
-        st.throughput_value >= 100
-          ? `${Math.round(st.throughput_value)}`
-          : st.throughput_value.toFixed(1),
+        validVal
+          ? st.throughput_value >= 100
+            ? `${Math.round(st.throughput_value)}`
+            : st.throughput_value.toFixed(1)
+          : '--',
         cx,
         Math.max(padT + 10, topY - 5),
       );
@@ -1966,7 +2497,7 @@ export class PerfProfilerModal {
   }
 
   private drawMemoryDonutChart(): void {
-    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="memory-donut"]');
+    const canvas = this.el?.querySelector?.<HTMLCanvasElement>('[data-canvas="memory-donut"]');
     if (!canvas) return;
     const setup = setupHiDpiCanvas(canvas, 600, 260, 300, 260);
     if (!setup) return;
@@ -1986,23 +2517,31 @@ export class PerfProfilerModal {
     }
 
     const slices = [
-      { label: 'Gas SoA Buffers', mb: mb.snapshot_gas_mb, color: pal.gold },
-      { label: 'Spatial Index', mb: mb.spatial_index_mb, color: pal.blue },
-      { label: 'Object LRU Cache', mb: mb.object_cache_mb, color: pal.emerald },
-      { label: '3D Tile / Viz Cache', mb: mb.local_viz_cache_mb, color: pal.violet },
-      { label: 'Rust Runtime & HTTP', mb: Math.max(1, mb.runtime_other_mb), color: pal.slate },
+      { label: 'Gas SoA Buffers', mb: finiteNonNeg(mb.snapshot_gas_mb, 0), color: pal.gold },
+      { label: 'Spatial Index', mb: finiteNonNeg(mb.spatial_index_mb, 0), color: pal.blue },
+      { label: 'Object LRU Cache', mb: finiteNonNeg(mb.object_cache_mb, 0), color: pal.emerald },
+      { label: '3D Tile / Viz Cache', mb: finiteNonNeg(mb.local_viz_cache_mb, 0), color: pal.violet },
+      {
+        label: 'Rust Runtime & HTTP',
+        mb: Math.max(1, finiteNonNeg(mb.runtime_other_mb, 0)),
+        color: pal.slate,
+      },
     ];
-    const total = Math.max(1, slices.reduce((acc, s) => acc + s.mb, 0));
+    let totalSum = 0;
+    for (const s of slices) {
+      totalSum += s.mb;
+    }
+    const total = Math.max(1, totalSum);
 
     const cx = Math.min(width * 0.3, 130);
     const cy = height * 0.5;
-    const rOuter = Math.min(cx - 18, height * 0.4);
-    const rInner = rOuter * 0.58;
+    const rOuter = Math.max(10, Math.min(cx - 18, height * 0.4));
+    const rInner = Math.max(4, rOuter * 0.58);
 
     let angle = -Math.PI / 2;
     for (const s of slices) {
       const sweep = (s.mb / total) * Math.PI * 2;
-      if (sweep <= 0.002) continue;
+      if (!Number.isFinite(sweep) || sweep <= 0.002) continue;
       ctx.beginPath();
       ctx.moveTo(cx, cy);
       ctx.arc(cx, cy, rOuter, angle, angle + sweep);
@@ -2021,7 +2560,7 @@ export class PerfProfilerModal {
     ctx.fillStyle = pal.text;
     ctx.font = `700 16px ${UI_MONO}`;
     ctx.textAlign = 'center';
-    ctx.fillText(`${mb.total_rss_mb.toFixed(0)} MB`, cx, cy + 2);
+    ctx.fillText(`${fmtFinite(mb.total_rss_mb, 0, '0')} MB`, cx, cy + 2);
     ctx.fillStyle = pal.muted;
     ctx.font = `600 10.5px ${UI_SANS}`;
     ctx.fillText('Live RSS', cx, cy + 18);
@@ -2047,7 +2586,7 @@ export class PerfProfilerModal {
   }
 
   private drawMemoryStackedChart(): void {
-    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="memory-stacked"]');
+    const canvas = this.el?.querySelector?.<HTMLCanvasElement>('[data-canvas="memory-stacked"]');
     if (!canvas) return;
     const setup = setupHiDpiCanvas(canvas, 600, 260, 300, 260);
     if (!setup) return;
@@ -2063,21 +2602,24 @@ export class PerfProfilerModal {
     const bars = [
       {
         label: 'Live Process RSS',
-        val: mb ? mb.total_rss_mb : 0,
+        val: mb ? finiteNonNeg(mb.total_rss_mb, 0) : 0,
         color: pal.blue,
-        sub: mb?.peak_rss_mb ? `Peak ${mb.peak_rss_mb.toFixed(0)} MB` : 'Current resident',
+        sub:
+          mb?.peak_rss_mb !== null && mb?.peak_rss_mb !== undefined && Number.isFinite(mb.peak_rss_mb)
+            ? `Peak ${mb.peak_rss_mb.toFixed(0)} MB`
+            : 'Current resident',
       },
       {
         label: 'Streaming Budget',
-        val: plan ? plan.streaming_peak_ram_mb : 256,
+        val: plan ? finiteNonNeg(plan.streaming_peak_ram_mb, 0) : 256,
         color: pal.emerald,
-        sub: plan ? `Saves ${plan.ram_savings_pct.toFixed(1)}%` : 'Hyperslab bounded',
+        sub: plan ? `Saves ${fmtFinite(plan.ram_savings_pct, 1, '0.0')}%` : 'Hyperslab bounded',
       },
       {
         label: 'Full-Box Naive Load',
-        val: plan ? plan.full_load_ram_mb : 4096,
+        val: plan ? finiteNonNeg(plan.full_load_ram_mb, 0) : 4096,
         color: pal.coral,
-        sub: plan ? plan.dataset_name.slice(0, 22) : 'Unchunked multi-GB',
+        sub: plan ? safeString(plan.dataset_name, 'Dataset').slice(0, 22) : 'Unchunked multi-GB',
       },
     ];
 
@@ -2087,7 +2629,11 @@ export class PerfProfilerModal {
     const padB = 34;
     const plotW = Math.max(80, width - padL - padR);
     const plotH = Math.max(80, height - padT - padB);
-    const maxV = Math.max(64, ...bars.map((b) => b.val)) * 1.15;
+    let peakV = 64;
+    for (const bar of bars) {
+      if (Number.isFinite(bar.val) && bar.val > peakV) peakV = bar.val;
+    }
+    const maxV = peakV * 1.15;
 
     ctx.fillStyle = pal.muted;
     ctx.font = `600 11px ${UI_SANS}`;
@@ -2098,7 +2644,7 @@ export class PerfProfilerModal {
     bars.forEach((b, idx) => {
       const cy = padT + idx * rowH + rowH * 0.5;
       const barH = 22;
-      const bw = Math.max(6, (b.val / maxV) * plotW);
+      const bw = clampNumber((b.val / maxV) * plotW, 6, plotW, 6);
 
       ctx.fillStyle = pal.text;
       ctx.font = `600 11.5px ${UI_SANS}`;
@@ -2123,7 +2669,7 @@ export class PerfProfilerModal {
   }
 
   private drawHdf5PlanChart(): void {
-    const canvas = this.el.querySelector<HTMLCanvasElement>('[data-canvas="hdf5-plan"]');
+    const canvas = this.el?.querySelector?.<HTMLCanvasElement>('[data-canvas="hdf5-plan"]');
     if (!canvas) return;
     const setup = setupHiDpiCanvas(canvas, 600, 220, 300, 220);
     if (!setup) return;
@@ -2148,12 +2694,15 @@ export class PerfProfilerModal {
     const padB = 28;
     const plotW = Math.max(80, width - padL - padR);
     const plotH = Math.max(80, height - padT - padB);
-    const maxMb = Math.max(p.full_load_ram_mb, p.ram_budget_mb, 64) * 1.12;
+    const fullMb = finiteNonNeg(p.full_load_ram_mb, 0);
+    const budgetMb = finiteNonNeg(p.ram_budget_mb, 0);
+    const streamMb = finiteNonNeg(p.streaming_peak_ram_mb, 0);
+    const maxMb = Math.max(fullMb, budgetMb, streamMb, 64) * 1.12;
 
     const rows = [
-      { label: 'Full Unchunked Load', mb: p.full_load_ram_mb, color: pal.coral },
-      { label: 'Configured RAM Budget', mb: p.ram_budget_mb, color: pal.gold },
-      { label: 'Streaming Partial-Chunk', mb: p.streaming_peak_ram_mb, color: pal.emerald },
+      { label: 'Full Unchunked Load', mb: fullMb, color: pal.coral },
+      { label: 'Configured RAM Budget', mb: budgetMb, color: pal.gold },
+      { label: 'Streaming Partial-Chunk', mb: streamMb, color: pal.emerald },
     ];
 
     // Grid
@@ -2177,7 +2726,7 @@ export class PerfProfilerModal {
     rows.forEach((r, idx) => {
       const cy = padT + idx * rowH + rowH * 0.5;
       const bh = Math.min(26, rowH * 0.56);
-      const bw = Math.max(5, (r.mb / maxMb) * plotW);
+      const bw = clampNumber((r.mb / maxMb) * plotW, 5, plotW, 5);
 
       ctx.fillStyle = pal.text;
       ctx.font = `600 11.5px ${UI_SANS}`;
