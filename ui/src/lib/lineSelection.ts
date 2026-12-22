@@ -186,7 +186,7 @@ export interface LineGroup {
 
 const BAND_ORDER: readonly SpectralBand[] = ['UV', 'EUV', 'X-ray'];
 
-/** Element groups run in atomic-number order, then ionization stage; band groups by wavelength. */
+/** Element groups run in atomic-number order, then ionization stage; band groups by rising wavelength. */
 export function groupLines(lines: readonly PickerLine[], by: LineGrouping): LineGroup[] {
   const groups = new Map<string, PickerLine[]>();
   for (const l of lines) {
@@ -204,7 +204,7 @@ export function groupLines(lines: readonly PickerLine[], by: LineGrouping): Line
       key,
       label: by === 'band' ? key : elementName(key),
       lines: ls.sort((a, b) =>
-        by === 'band' ? b.wavelengthA - a.wavelengthA : stage(a) - stage(b) || a.wavelengthA - b.wavelengthA,
+        by === 'band' ? a.wavelengthA - b.wavelengthA : stage(a) - stage(b) || a.wavelengthA - b.wavelengthA,
       ),
     }));
 }

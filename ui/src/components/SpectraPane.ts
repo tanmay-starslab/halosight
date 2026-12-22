@@ -8014,13 +8014,16 @@ export class SpectraPane {
     }
 
     const pickedSpectra = this.getPickedSpectra();
+    const linesPicked = pickedSpectra.length < this.spectra.length;
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.band === c.bandFilter);
       // Keep the active filter clickable so the user can always see what it selects.
       const band = btn.dataset.band;
       const reason =
         rules[`band:${band}`] ??
-        (band === 'ALL' || pickedSpectra.some((s) => s.band === band) ? null : `None of the picked lines is ${band}`);
+        (!linesPicked || band === 'ALL' || pickedSpectra.some((s) => s.band === band)
+          ? null
+          : `None of the picked lines is ${band}`);
       gateControl(btn, band === c.bandFilter ? null : reason);
     });
     const frameText = this.el.querySelector('[data-slot="intuition-lead"]');

@@ -185,9 +185,9 @@ describe('LinePicker popover', () => {
       picker.setLines(buildPickerLines(ENGINE, SPECTRA_LINE_CATALOG), 0);
       picker.open();
       const search = picker.el.querySelector<HTMLInputElement>('[data-lp="search"]')!;
-      assert.equal(document.activeElement, search, 'opening focuses the search box');
+      assert.ok(document.activeElement === search, 'opening focuses the search box');
       key(search, 'ArrowDown');
-      assert.equal(document.activeElement, box(picker.el, 'HI_1216'));
+      assert.equal((document.activeElement as HTMLElement).dataset.lpLine, 'HI_1216');
       key(document.activeElement!, 'ArrowDown');
       assert.equal((document.activeElement as HTMLElement).dataset.lpLine, 'CII_1335');
       key(document.activeElement!, 'Enter');
@@ -201,7 +201,7 @@ describe('LinePicker popover', () => {
       assert.equal((document.activeElement as HTMLElement).dataset.lpLine, 'FeXVII_15.01');
       key(document.activeElement!, 'Home');
       key(document.activeElement!, 'ArrowUp');
-      assert.equal(document.activeElement, search, 'Arrow Up from the first line returns to the search box');
+      assert.ok(document.activeElement === search, 'Arrow Up from the first line returns to the search box');
       const esc = key(search, 'Escape');
       assert.equal(esc.defaultPrevented, true);
       assert.equal(picker.isOpen(), false);
@@ -219,10 +219,10 @@ describe('LinePicker popover', () => {
         [{ id: 'XI_1', ion: 'XI', element: 'X', label: '<b>X I</b> 1', wavelengthA: 1, band: 'UV', availability: 'on-the-fly', tag: '<b>on the fly</b>' }],
         0,
       );
-      assert.equal(picker.el.querySelector('.line-picker-name b'), null);
+      assert.equal(picker.el.querySelectorAll('.line-picker-name b').length, 0);
       assert.equal(picker.el.querySelector('.line-picker-name')?.textContent, '<b>X I</b> 1');
       assert.equal(picker.el.querySelector('[data-lp-star]')?.getAttribute('aria-label'), 'Favorite <b>X I</b> 1');
-      assert.equal(picker.el.querySelector('.line-picker-tag b'), null);
+      assert.equal(picker.el.querySelectorAll('.line-picker-tag b').length, 0);
       assert.equal(picker.el.querySelector('.line-picker-tag')?.textContent, '<b>on the fly</b>');
       // An on-the-fly line is selectable: the tag is the only difference in the row.
       assert.equal(box(picker.el, 'XI_1').disabled, false);
@@ -308,6 +308,11 @@ describe('SpectraPane line selection', () => {
 
   it('applies the band filter after the selection and never leaves the pane blank', async () => {
     await withPane((pane, inner) => {
+      // Without a selection the band buttons are not gated by it, even for a band this data lacks.
+      inner.spectra = ENGINE.filter((s) => s.band !== 'EUV');
+      inner.syncControls(store.get());
+      assert.equal(pane.el.querySelector<HTMLButtonElement>('[data-band="EUV"]')!.disabled, false);
+      inner.spectra = ENGINE;
       store.updateSpectraControls({ selectedLineIds: ['OVI_1032', 'OVII_21.6'] });
       assert.deepEqual(shown(inner), ['OVI_1032', 'OVII_21.6']);
       store.updateSpectraControls({ bandFilter: 'X-ray' });

@@ -133,6 +133,7 @@ describe('lineSelection: picker rows, search and groups', () => {
     assert.deepEqual(byElement[3].lines.map((l) => l.id), ['OI_1302', 'OVI_1032', 'OVII_21.6', 'OVIII_18.97']);
     const byBand = groupLines(rows, 'band');
     assert.deepEqual(byBand.map((g) => g.key), ['UV', 'EUV', 'X-ray']);
+    assert.deepEqual(byBand[2].lines.map((l) => l.id), ['NeIX_13.45', 'FeXVII_15.01', 'OVIII_18.97', 'OVII_21.6']);
     assert.equal(byBand.reduce((n, g) => n + g.lines.length, 0), 18);
   });
 });
