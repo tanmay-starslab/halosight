@@ -11,7 +11,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml as escHtml } from '../utils/mathFormat';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindBackdropClickGuard, consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 export type SchedulerKind = 'auto' | 'direct' | 'slurm' | 'pbs' | 'lsf';
 export type ConnectionStateKind = 'disconnected' | 'connecting' | 'connected' | 'error';
 
@@ -175,6 +175,163 @@ const SCHEDULER_LABELS: Record<SchedulerKind, string> = {
   lsf: 'LSF',
 };
 
+const PEM_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const PEM_HEADER_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$/g;
+const OPENSSH_KEY_BLOB_RE = /\b(?:ssh-(?:rsa|ed25519|dss)|ecdsa-sha2-nistp(?:256|384|521))\s+[A-Za-z0-9+/=]{16,}(?:\s+[^\s'"]+)?/g;
+const AUTH_HEADER_RE = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/gi;
+const URL_USERINFO_RE = /([a-z][a-z0-9+.-]*:\/\/)([^/\s:@?#]+):([^/\s@?#]+)@/gi;
+const SECRET_ASSIGN_RE =
+  /\b(CGS_AUTH_TOKEN|AUTH_TOKEN|ACCESS_TOKEN|API_KEY|SECRET_KEY|CLIENT_SECRET|PASSWORD|PASSPHRASE|SSH_PASS|PRIVATE_KEY|GITHUB_TOKEN|GH_TOKEN|TOKEN)(\s*[:=]\s*)(["']?)([^"'\s&;,)]+)\3/gi;
+const ENDPOINT_SHELL_META_RE = /[;|&$`<>(){}\\'"*?\r\n\0]/;
+
+function isPlaceholderSecretValue(val: string): boolean {
+  if (!val) return true;
+  if (val.startsWith('$') || val.startsWith('${')) return true;
+  if (val.startsWith('<') && val.endsWith('>')) return true;
+  if (val === '[REDACTED]' || val === '***') return true;
+  return false;
+}
+
+/** Redact SSH private/public key blobs, auth headers, literal token assignments, and URL credentials. */
+export function redactRemoteSecrets(text: string): string {
+  if (typeof text !== 'string' || !text) return '';
+  return text
+    .replace(PEM_BLOCK_RE, '[REDACTED PRIVATE KEY]')
+    .replace(PEM_HEADER_RE, '[REDACTED PRIVATE KEY]')
+    .replace(OPENSSH_KEY_BLOB_RE, '[REDACTED SSH KEY]')
+    .replace(AUTH_HEADER_RE, '$1 [REDACTED]')
+    .replace(URL_USERINFO_RE, '$1$2:[REDACTED]@')
+    .replace(SECRET_ASSIGN_RE, (full, key: string, sep: string, quote: string, val: string) => {
+      if (isPlaceholderSecretValue(val)) return full;
+      return `${key}${sep}${quote}[REDACTED]${quote}`;
+    });
+}
+
+function hasControlOrSpace(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x20 || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  return Boolean(signal?.aborted) || (err instanceof DOMException && err.name === 'AbortError');
+}
+
+async function readJsonSafe(res: Response): Promise<unknown> {
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+function extractApiError(raw: unknown, fallback: string): string {
+  if (isPlainObject(raw) && typeof raw.error === 'string' && raw.error.trim()) {
+    return redactRemoteSecrets(raw.error.trim());
+  }
+  return redactRemoteSecrets(fallback);
+}
+
+function schedulerLabel(kind: string | null | undefined): string {
+  if (!kind) return 'Auto';
+  return SCHEDULER_LABELS[kind as SchedulerKind] ?? kind;
+}
+
+/** Validate an optional TCP port input string (empty or integer 1..65535). */
+export function parseOptionalPort(raw: string): { value: number | null; error: string | null } {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return { value: null, error: null };
+  if (!/^\d{1,5}$/.test(trimmed)) {
+    return { value: null, error: 'Port must be an integer between 1 and 65535.' };
+  }
+  const num = Number.parseInt(trimmed, 10);
+  if (!Number.isInteger(num) || num < 1 || num > 65535) {
+    return { value: null, error: 'Port must be an integer between 1 and 65535.' };
+  }
+  return { value: num, error: null };
+}
+
+/** Pre-flight SSH endpoint and path guard against option injection and shell metacharacters. */
+export function validateRemoteEndpointFields(input: {
+  ssh_host: string;
+  user?: string;
+  port?: string;
+  remote_binary?: string;
+  remote_cache_dir?: string;
+}): string | null {
+  const host = typeof input.ssh_host === 'string' ? input.ssh_host.trim() : '';
+  if (!host) {
+    return 'Enter an SSH host or alias.';
+  }
+  if (
+    host.length > 255 ||
+    host.startsWith('-') ||
+    host.includes('/') ||
+    host.includes('://') ||
+    hasControlOrSpace(host) ||
+    ENDPOINT_SHELL_META_RE.test(host) ||
+    host.includes('~')
+  ) {
+    return 'SSH host or alias contains invalid characters.';
+  }
+
+  const user = typeof input.user === 'string' ? input.user.trim() : '';
+  if (
+    user &&
+    (user.length > 128 ||
+      user.startsWith('-') ||
+      hasControlOrSpace(user) ||
+      ENDPOINT_SHELL_META_RE.test(user) ||
+      user.includes('~'))
+  ) {
+    return 'SSH username contains invalid characters.';
+  }
+
+  const portCheck = parseOptionalPort(input.port ?? '');
+  if (portCheck.error) return portCheck.error;
+
+  const binary = typeof input.remote_binary === 'string' ? input.remote_binary.trim() : '';
+  if (
+    binary &&
+    (binary.length > 512 ||
+      binary.startsWith('-') ||
+      hasControlOrSpace(binary) ||
+      ENDPOINT_SHELL_META_RE.test(binary) ||
+      (binary.includes('~') && !binary.startsWith('~/')))
+  ) {
+    return 'Remote binary path contains invalid characters.';
+  }
+
+  const cacheDir = typeof input.remote_cache_dir === 'string' ? input.remote_cache_dir.trim() : '';
+  if (
+    cacheDir &&
+    (cacheDir.length > 512 ||
+      cacheDir.startsWith('-') ||
+      cacheDir.includes('..') ||
+      hasControlChar(cacheDir) ||
+      ENDPOINT_SHELL_META_RE.test(cacheDir) ||
+      (cacheDir.includes('~') && !cacheDir.startsWith('~/')))
+  ) {
+    return 'Remote cache directory contains invalid characters.';
+  }
+
+  return null;
+}
+
 function clampInt(val: number, min: number, max: number): number {
   if (!Number.isFinite(val)) return min;
   return Math.max(min, Math.min(max, Math.round(val)));
@@ -189,6 +346,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
   } catch {
     // fallback below
   }
+  if (typeof document === 'undefined' || !document.body) return false;
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -216,16 +374,24 @@ function createDefaultDraft(overrides: Partial<DraftClusterForm> = {}): DraftClu
 
 export class RemoteComputeModal {
   private _focusTrap: ModalFocusTrap | null = null;
+  private readonly _eventsAc = new AbortController();
+  private _unbindBackdropGuard: (() => void) | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
-      consumeEscapeEvent(e);
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      this.close();
+    if (
+      this.destroyed ||
+      !this.openState ||
+      e.defaultPrevented ||
+      e.isComposing ||
+      e.keyCode === 229 ||
+      e.key !== 'Escape' ||
+      hasOpenModalOverlay(this.el)
+    ) {
+      return;
     }
+    consumeEscapeEvent(e);
+    this.close();
   };
   private opts: RemoteComputeModalOptions;
 
@@ -249,6 +415,16 @@ export class RemoteComputeModal {
   private formError: string | null = null;
   private previewTimer: number | null = null;
   private previewSeq = 0;
+  private previewAbort: AbortController | null = null;
+  private refreshSeq = 0;
+  private refreshAbort: AbortController | null = null;
+  private probeSeq = 0;
+  private probeAbort: AbortController | null = null;
+  private saveAbort: AbortController | null = null;
+  private deleteAbort: AbortController | null = null;
+  private disconnectAbort: AbortController | null = null;
+  private statusSeq = 0;
+  private statusAbort: AbortController | null = null;
   private connectPollTimer: number | null = null;
   private connectAbort: AbortController | null = null;
   private destroyed = false;
@@ -301,7 +477,7 @@ export class RemoteComputeModal {
     this.syncFormToDom();
     this.syncHeaderAndFooter();
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
-      if (this.selectedProfileId !== null) return;
+      if (this.destroyed || this.selectedProfileId !== null) return;
       let dirty = false;
       if (changed.has('slurmPartition')) {
         this.draft.partition = settings.slurmPartition;
@@ -323,8 +499,9 @@ export class RemoteComputeModal {
   }
 
   open(): void {
+    if (this.destroyed) return;
     this.el.setAttribute('aria-hidden', 'false');
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     if (this.openState) return;
     this.openState = true;
     this.el.classList.add('open');
@@ -332,7 +509,7 @@ export class RemoteComputeModal {
     void this.refreshAll();
   }
 
-  private clearTimersAndAbort(): void {
+  private clearTimersAndAbort(includeStatus = false): void {
     if (this.previewTimer !== null) {
       window.clearTimeout(this.previewTimer);
       this.previewTimer = null;
@@ -341,14 +518,39 @@ export class RemoteComputeModal {
       window.clearInterval(this.connectPollTimer);
       this.connectPollTimer = null;
     }
+    this.previewSeq += 1;
+    this.previewAbort?.abort();
+    this.previewAbort = null;
+    this.refreshSeq += 1;
+    this.refreshAbort?.abort();
+    this.refreshAbort = null;
+    this.probeSeq += 1;
+    this.probeAbort?.abort();
+    this.probeAbort = null;
+    this.saveAbort?.abort();
+    this.saveAbort = null;
+    this.deleteAbort?.abort();
+    this.deleteAbort = null;
+    this.disconnectAbort?.abort();
+    this.disconnectAbort = null;
     if (this.connectAbort) {
       this.connectAbort.abort();
       this.connectAbort = null;
     }
+    if (includeStatus) {
+      this.statusSeq += 1;
+      this.statusAbort?.abort();
+      this.statusAbort = null;
+    }
+    this.probing = false;
+    this.connecting = false;
+    this.disconnecting = false;
+    this.saving = false;
+    this.syncHeaderAndFooter();
   }
 
   close(options: { silent?: boolean } = {}): void {
-    this.clearTimersAndAbort();
+    this.clearTimersAndAbort(false);
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !options?.silent });
     if (!this.openState) return;
@@ -359,9 +561,13 @@ export class RemoteComputeModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
     this.destroyed = true;
     this.openState = false;
-    this.clearTimersAndAbort();
+    this.clearTimersAndAbort(true);
+    this._eventsAc.abort();
+    this._unbindBackdropGuard?.();
+    this._unbindBackdropGuard = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubSettings?.();
@@ -374,7 +580,7 @@ export class RemoteComputeModal {
     if (this.destroyed || !this.openState || this.connectPollTimer !== null) return;
     this.connectPollTimer = window.setInterval(() => {
       if (this.destroyed || !this.openState) {
-        this.clearTimersAndAbort();
+        this.clearTimersAndAbort(false);
         return;
       }
       void this.syncStatusSilently();
@@ -391,13 +597,22 @@ export class RemoteComputeModal {
   /** Background status sync for TopHeader pill on startup. */
   async syncStatusSilently(): Promise<RemoteStatusResponse | null> {
     if (this.destroyed) return null;
+    this.statusAbort?.abort();
+    const controller = new AbortController();
+    this.statusAbort = controller;
+    const seq = ++this.statusSeq;
     try {
-      const res = await fetch(`${API_BASE}/api/remote/status`);
-      if (this.destroyed || !res.ok) return null;
-      const st = (await res.json()) as RemoteStatusResponse;
-      if (this.destroyed) return null;
+      const res = await fetch(`${API_BASE}/api/remote/status`, { signal: controller.signal });
+      if (this.destroyed || seq !== this.statusSeq || controller.signal.aborted || !res.ok) return null;
+      const raw = await readJsonSafe(res);
+      if (this.destroyed || seq !== this.statusSeq || controller.signal.aborted || !isPlainObject(raw)) {
+        return null;
+      }
+      const st = raw as unknown as RemoteStatusResponse;
       this.status = st;
-      this.localHardware = st.local_hardware;
+      if (st.local_hardware && isPlainObject(st.local_hardware)) {
+        this.localHardware = st.local_hardware;
+      }
       this.opts.onStatusChange?.(st);
       if (this.openState) {
         if (st.state === 'connecting') {
@@ -412,6 +627,10 @@ export class RemoteComputeModal {
       return st;
     } catch {
       return null;
+    } finally {
+      if (seq === this.statusSeq && this.statusAbort === controller) {
+        this.statusAbort = null;
+      }
     }
   }
 
@@ -506,11 +725,11 @@ export class RemoteComputeModal {
               <div class="rcm-scheduler-row">
                 <span class="rcm-label">Scheduler Mode</span>
                 <div class="rcm-seg-group" role="radiogroup" aria-label="HPC Scheduler Mode">
-                  <button type="button" class="rcm-seg-btn" data-scheduler="auto">Auto</button>
-                  <button type="button" class="rcm-seg-btn" data-scheduler="direct">Direct SSH</button>
-                  <button type="button" class="rcm-seg-btn" data-scheduler="slurm">Slurm</button>
-                  <button type="button" class="rcm-seg-btn" data-scheduler="pbs">PBS</button>
-                  <button type="button" class="rcm-seg-btn" data-scheduler="lsf">LSF</button>
+                  <button type="button" role="radio" class="rcm-seg-btn" data-scheduler="auto">Auto</button>
+                  <button type="button" role="radio" class="rcm-seg-btn" data-scheduler="direct">Direct SSH</button>
+                  <button type="button" role="radio" class="rcm-seg-btn" data-scheduler="slurm">Slurm</button>
+                  <button type="button" role="radio" class="rcm-seg-btn" data-scheduler="pbs">PBS</button>
+                  <button type="button" role="radio" class="rcm-seg-btn" data-scheduler="lsf">LSF</button>
                 </div>
               </div>
 
@@ -708,52 +927,99 @@ export class RemoteComputeModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    const { signal } = this._eventsAc;
+    this._unbindBackdropGuard = bindBackdropClickGuard(this.el, () => this.close());
 
-    window.addEventListener('keydown', this.onWindowKeyDown);
+    window.addEventListener('keydown', this.onWindowKeyDown, { signal });
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-      this.close();
-    });
+    this.el.querySelector('[data-action="close"]')?.addEventListener(
+      'click',
+      () => {
+        this.close();
+      },
+      { signal },
+    );
 
-    this.el.querySelector('[data-action="new-profile"]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      this.selectedProfileId = null;
-      this.selectedSshAlias = null;
-      this.lastProbe = null;
-      this.formError = null;
-      this.draft = createDefaultDraft({
-        id: '',
-        name: 'New HPC Cluster',
-        ssh_host: '',
-      });
-      this.syncFormToDom();
-      this.renderRailLists();
-      this.renderProbeStrip();
-      this.schedulePreview();
-      this.hostInput.focus();
-    });
+    this.el.querySelector('[data-action="new-profile"]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        uisfx.play('click');
+        this.selectedProfileId = null;
+        this.selectedSshAlias = null;
+        this.lastProbe = null;
+        this.formError = null;
+        this.draft = createDefaultDraft({
+          id: '',
+          name: 'New HPC Cluster',
+          ssh_host: '',
+        });
+        this.syncFormToDom();
+        this.renderRailLists();
+        this.renderProbeStrip();
+        this.schedulePreview();
+        this.hostInput.focus();
+      },
+      { signal },
+    );
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-scheduler]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const sched = btn.dataset.scheduler as SchedulerKind;
-        uisfx.play('select');
-        this.draft.scheduler = sched;
-        this.syncSchedulerButtons();
-        this.renderEnforcementBox();
-        void this.fetchPreview();
-      });
-    });
+    const schedButtons = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-scheduler]'));
+    for (const btn of schedButtons) {
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          const sched = btn.dataset.scheduler as SchedulerKind;
+          uisfx.play('select');
+          this.draft.scheduler = sched;
+          this.syncSchedulerButtons();
+          this.renderEnforcementBox();
+          void this.fetchPreview();
+        },
+        { signal },
+      );
+      btn.addEventListener(
+        'keydown',
+        (e) => {
+          if (this.destroyed || schedButtons.length === 0) return;
+          const idx = schedButtons.indexOf(btn);
+          if (idx === -1) return;
+          let nextIdx = -1;
+          if (e.key === 'ArrowRight' || e.key === 'ArrowDown') {
+            nextIdx = (idx + 1) % schedButtons.length;
+          } else if (e.key === 'ArrowLeft' || e.key === 'ArrowUp') {
+            nextIdx = (idx - 1 + schedButtons.length) % schedButtons.length;
+          } else if (e.key === 'Home') {
+            nextIdx = 0;
+          } else if (e.key === 'End') {
+            nextIdx = schedButtons.length - 1;
+          }
+          if (nextIdx === -1) return;
+          e.preventDefault();
+          const target = schedButtons[nextIdx];
+          this.draft.scheduler = target.dataset.scheduler as SchedulerKind;
+          this.syncSchedulerButtons();
+          this.renderEnforcementBox();
+          target.focus();
+          uisfx.play('select');
+          void this.fetchPreview();
+        },
+        { signal },
+      );
+    }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-walltime]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        uisfx.play('click');
-        this.draft.walltime = btn.dataset.walltime || '02:00:00';
-        this.walltimeInput.value = this.draft.walltime;
-        this.schedulePreview();
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          uisfx.play('click');
+          this.draft.walltime = btn.dataset.walltime || '02:00:00';
+          this.walltimeInput.value = this.draft.walltime;
+          this.schedulePreview();
+        },
+        { signal },
+      );
     });
 
     const onTextField = (
@@ -773,12 +1039,17 @@ export class RemoteComputeModal {
         | 'remote_snapshot'
       >,
     ) => {
-      input.addEventListener('input', () => {
-        this.draft[key] = input.value;
-        this.formError = null;
-        this.renderErrorBanner();
-        this.schedulePreview();
-      });
+      input.addEventListener(
+        'input',
+        () => {
+          if (this.destroyed) return;
+          this.draft[key] = input.value;
+          this.formError = null;
+          this.renderErrorBanner();
+          this.schedulePreview();
+        },
+        { signal },
+      );
     };
 
     onTextField(this.nameInput, 'name');
@@ -800,25 +1071,36 @@ export class RemoteComputeModal {
       max: number,
       key: 'cpus' | 'ram_gb' | 'gpus',
     ) => {
-      range.addEventListener('input', () => {
-        const val = clampInt(Number(range.value), min, max);
-        this.draft[key] = val;
-        num.value = String(val);
-        this.renderEnforcementBox();
-        this.schedulePreview();
-      });
-      num.addEventListener('input', () => {
-        const raw = num.value.trim();
-        if (raw === '') return;
-        const parsed = Number(raw);
-        if (!Number.isFinite(parsed) || parsed < min || parsed > max) return;
-        const val = clampInt(parsed, min, max);
-        this.draft[key] = val;
-        range.value = String(val);
-        this.renderEnforcementBox();
-        this.schedulePreview();
-      });
+      range.addEventListener(
+        'input',
+        () => {
+          if (this.destroyed) return;
+          const val = clampInt(Number(range.value), min, max);
+          this.draft[key] = val;
+          num.value = String(val);
+          this.renderEnforcementBox();
+          this.schedulePreview();
+        },
+        { signal },
+      );
+      num.addEventListener(
+        'input',
+        () => {
+          if (this.destroyed) return;
+          const raw = num.value.trim();
+          if (raw === '') return;
+          const parsed = Number(raw);
+          if (!Number.isFinite(parsed) || parsed < min || parsed > max) return;
+          const val = clampInt(parsed, min, max);
+          this.draft[key] = val;
+          range.value = String(val);
+          this.renderEnforcementBox();
+          this.schedulePreview();
+        },
+        { signal },
+      );
       const commitNumeric = () => {
+        if (this.destroyed) return;
         const raw = num.value.trim();
         const parsed = raw === '' ? this.draft[key] : Number(raw);
         const val = clampInt(Number.isFinite(parsed) ? parsed : this.draft[key], min, max);
@@ -828,73 +1110,184 @@ export class RemoteComputeModal {
         this.renderEnforcementBox();
         this.schedulePreview();
       };
-      num.addEventListener('change', commitNumeric);
-      num.addEventListener('blur', commitNumeric);
+      num.addEventListener('change', commitNumeric, { signal });
+      num.addEventListener('blur', commitNumeric, { signal });
     };
 
     bindSliderPair(this.cpusRange, this.cpusNum, 1, 1024, 'cpus');
     bindSliderPair(this.ramRange, this.ramNum, 1, 8192, 'ram_gb');
     bindSliderPair(this.gpusRange, this.gpusNum, 0, 16, 'gpus');
 
-    this.probeBtn.addEventListener('click', () => void this.runProbe());
-    this.saveBtn.addEventListener('click', () => void this.saveCurrentProfile());
-    this.connectBtn.addEventListener('click', () => void this.runConnect());
-    this.disconnectBtn.addEventListener('click', () => void this.runDisconnect());
+    this.profilesListEl.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target as Element | null;
+        const delBtn = target?.closest<HTMLButtonElement>('[data-delete-profile]');
+        if (delBtn?.dataset.deleteProfile) {
+          e.stopPropagation();
+          void this.deleteProfile(delBtn.dataset.deleteProfile);
+          return;
+        }
+        const rowBtn = target?.closest<HTMLButtonElement>('[data-profile-id]');
+        const id = rowBtn?.dataset.profileId;
+        if (!id) return;
+        const found = this.profiles.find((p) => p.id === id);
+        if (found) {
+          uisfx.play('select');
+          this.applyProfileToDraft(found);
+        }
+      },
+      { signal },
+    );
 
-    this.el.querySelector('[data-action="copy-script"]')?.addEventListener('click', async () => {
-      const txt = this.lastPreview?.script || this.scriptCodeEl.textContent || '';
-      const ok = await copyToClipboard(txt);
-      uisfx.play('select');
-      this.opts.onNotify?.(
-        ok ? 'Copied launch script' : 'Copy unavailable',
-        this.lastPreview?.resolved_scheduler.toUpperCase(),
-      );
-    });
+    this.sshHostsListEl.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const btn = (e.target as Element | null)?.closest<HTMLButtonElement>('[data-ssh-alias]');
+        const alias = btn?.dataset.sshAlias;
+        if (!alias) return;
+        const found = this.discoveredHosts.find((h) => h.alias === alias);
+        if (found) {
+          uisfx.play('select');
+          this.applySshHostToDraft(found);
+        }
+      },
+      { signal },
+    );
 
-    this.el.querySelector('[data-action="copy-tunnel"]')?.addEventListener('click', async () => {
-      const txt = this.lastPreview?.tunnel_command || this.tunnelCodeEl.textContent || '';
-      const ok = await copyToClipboard(txt);
-      uisfx.play('select');
-      this.opts.onNotify?.(ok ? 'Copied SSH tunnel command' : 'Copy unavailable');
-    });
+    this.probeStripEl.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const btn = (e.target as Element | null)?.closest<HTMLButtonElement>('[data-apply-partition]');
+        if (!btn) return;
+        uisfx.play('select');
+        const partName = btn.dataset.applyPartition || '';
+        const partCpus = Number(btn.dataset.partCpus || 0);
+        const partMemGb = Number(btn.dataset.partMemGb || 0);
+        const gres = (btn.dataset.partGres || '').toLowerCase();
+        this.draft.partition = partName;
+        if (Number.isFinite(partCpus) && partCpus > 0 && this.draft.cpus > partCpus) {
+          this.draft.cpus = clampInt(partCpus, 1, 1024);
+        }
+        if (Number.isFinite(partMemGb) && partMemGb > 0 && this.draft.ram_gb > partMemGb) {
+          this.draft.ram_gb = clampInt(partMemGb, 1, 8192);
+        }
+        if (gres.includes('gpu')) {
+          if (this.draft.gpus === 0) this.draft.gpus = 1;
+          const parsedGpuType = parseSlurmGpuTypeFromGres(btn.dataset.partGres || '');
+          this.draft.gpu_type = parsedGpuType ?? '';
+        }
+        this.syncFormToDom();
+        this.renderProbeStrip();
+        this.schedulePreview();
+      },
+      { signal },
+    );
+
+    this.probeBtn.addEventListener('click', () => void this.runProbe(), { signal });
+    this.saveBtn.addEventListener('click', () => void this.saveCurrentProfile(), { signal });
+    this.connectBtn.addEventListener('click', () => void this.runConnect(), { signal });
+    this.disconnectBtn.addEventListener('click', () => void this.runDisconnect(), { signal });
+
+    this.el.querySelector('[data-action="copy-script"]')?.addEventListener(
+      'click',
+      async () => {
+        if (this.destroyed) return;
+        const txt = redactRemoteSecrets(this.lastPreview?.script || this.scriptCodeEl.textContent || '');
+        const ok = await copyToClipboard(txt);
+        if (this.destroyed) return;
+        uisfx.play('select');
+        this.opts.onNotify?.(
+          ok ? 'Copied launch script' : 'Copy unavailable',
+          this.lastPreview?.resolved_scheduler
+            ? schedulerLabel(this.lastPreview.resolved_scheduler).toUpperCase()
+            : undefined,
+        );
+      },
+      { signal },
+    );
+
+    this.el.querySelector('[data-action="copy-tunnel"]')?.addEventListener(
+      'click',
+      async () => {
+        if (this.destroyed) return;
+        const txt = redactRemoteSecrets(this.lastPreview?.tunnel_command || this.tunnelCodeEl.textContent || '');
+        const ok = await copyToClipboard(txt);
+        if (this.destroyed) return;
+        uisfx.play('select');
+        this.opts.onNotify?.(ok ? 'Copied SSH tunnel command' : 'Copy unavailable');
+      },
+      { signal },
+    );
   }
 
   private async refreshAll(): Promise<void> {
+    if (this.destroyed) return;
+    this.refreshAbort?.abort();
+    const controller = new AbortController();
+    this.refreshAbort = controller;
+    const seq = ++this.refreshSeq;
+    const statusSeqAtStart = ++this.statusSeq;
+    const isCurrent = () =>
+      !this.destroyed && seq === this.refreshSeq && !controller.signal.aborted;
+
     try {
       const [profRes, statusRes] = await Promise.all([
-        fetch(`${API_BASE}/api/remote/profiles`),
-        fetch(`${API_BASE}/api/remote/status`),
+        fetch(`${API_BASE}/api/remote/profiles`, { signal: controller.signal }),
+        fetch(`${API_BASE}/api/remote/status`, { signal: controller.signal }),
       ]);
+      if (!isCurrent()) return;
       if (profRes.ok) {
-        const data = (await profRes.json()) as ProfilesListResponse;
-        this.profiles = data.profiles ?? [];
-        this.discoveredHosts = data.discovered_hosts ?? [];
-        this.localHardware = data.local_hardware ?? this.localHardware;
-        this.sshConfigPath = data.ssh_config_path ?? null;
+        const rawData = await readJsonSafe(profRes);
+        if (!isCurrent()) return;
+        if (isPlainObject(rawData)) {
+          const data = rawData as unknown as ProfilesListResponse;
+          this.profiles = Array.isArray(data.profiles) ? data.profiles : [];
+          this.discoveredHosts = Array.isArray(data.discovered_hosts) ? data.discovered_hosts : [];
+          if (data.local_hardware && isPlainObject(data.local_hardware)) {
+            this.localHardware = data.local_hardware;
+          }
+          this.sshConfigPath = typeof data.ssh_config_path === 'string' ? data.ssh_config_path : null;
 
-        // If first open and no profile selected yet, load first saved profile or first discovered host
-        if (!this.selectedProfileId && !this.selectedSshAlias) {
-          if (this.profiles.length > 0) {
-            this.applyProfileToDraft(this.profiles[0]);
-          } else if (this.discoveredHosts.length > 0) {
-            this.applySshHostToDraft(this.discoveredHosts[0]);
+          // If first open and no profile selected yet, load first saved profile or first discovered host
+          if (!this.selectedProfileId && !this.selectedSshAlias) {
+            if (this.profiles.length > 0) {
+              this.applyProfileToDraft(this.profiles[0]);
+            } else if (this.discoveredHosts.length > 0) {
+              this.applySshHostToDraft(this.discoveredHosts[0]);
+            }
           }
         }
       }
-      if (statusRes.ok) {
-        const st = (await statusRes.json()) as RemoteStatusResponse;
-        this.status = st;
-        this.localHardware = st.local_hardware ?? this.localHardware;
-        this.opts.onStatusChange?.(st);
-        if (st.state === 'connecting' && this.openState) {
-          this.ensureConnectPolling();
-        } else if (!this.connecting) {
-          this.stopConnectPolling();
+      if (statusRes.ok && statusSeqAtStart === this.statusSeq) {
+        const rawStatus = await readJsonSafe(statusRes);
+        if (!isCurrent()) return;
+        if (isPlainObject(rawStatus) && statusSeqAtStart === this.statusSeq) {
+          const st = rawStatus as unknown as RemoteStatusResponse;
+          this.status = st;
+          if (st.local_hardware && isPlainObject(st.local_hardware)) {
+            this.localHardware = st.local_hardware;
+          }
+          this.opts.onStatusChange?.(st);
+          if (st.state === 'connecting' && this.openState) {
+            this.ensureConnectPolling();
+          } else if (!this.connecting) {
+            this.stopConnectPolling();
+          }
         }
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, controller.signal) || !isCurrent()) return;
       this.formError = 'Unable to reach local cgs-server remote connector API';
+    } finally {
+      if (seq === this.refreshSeq && this.refreshAbort === controller) {
+        this.refreshAbort = null;
+      }
     }
+    if (!isCurrent() || !this.openState) return;
     this.renderLocalHardware();
     this.renderRailLists();
     this.renderErrorBanner();
@@ -979,6 +1372,7 @@ export class RemoteComputeModal {
       const active = btn.dataset.scheduler === this.draft.scheduler;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-checked', String(active));
+      btn.setAttribute('tabindex', active ? '0' : '-1');
     });
   }
 
@@ -988,22 +1382,27 @@ export class RemoteComputeModal {
       this.localHwCardEl.innerHTML = `<div class="rcm-muted-note">Local workstation telemetry unavailable</div>`;
       return;
     }
+    const gpus = Array.isArray(hw.gpus) ? hw.gpus : [];
     const gpuSummary =
-      hw.gpus.length > 0
-        ? hw.gpus
-            .map((g) =>
-              g.memory_mb
-                ? `${escHtml(g.name)} (${Math.round(g.memory_mb / 1024)} GB)`
-                : escHtml(g.name),
-            )
+      gpus.length > 0
+        ? gpus
+            .map((g) => {
+              const name = redactRemoteSecrets(typeof g?.name === 'string' ? g.name : 'GPU');
+              const memMb = Number(g?.memory_mb);
+              return Number.isFinite(memMb) && memMb > 0
+                ? `${escHtml(name)} (${Math.round(memMb / 1024)} GB)`
+                : escHtml(name);
+            })
             .join(', ')
         : 'No NVIDIA GPU detected';
+    const cpus = Number.isFinite(Number(hw.cpus)) ? Number(hw.cpus) : 0;
+    const ramGb = Number.isFinite(Number(hw.ram_gb)) ? Number(hw.ram_gb) : 0;
     this.localHwCardEl.innerHTML = `
-      <div class="rcm-hw-host">${escHtml(hw.hostname)}</div>
-      <div class="rcm-hw-os">${escHtml(hw.os)} (${escHtml(hw.arch)})</div>
+      <div class="rcm-hw-host">${escHtml(redactRemoteSecrets(hw.hostname || 'local'))}</div>
+      <div class="rcm-hw-os">${escHtml(redactRemoteSecrets(hw.os || 'unknown'))} (${escHtml(redactRemoteSecrets(hw.arch || 'unknown'))})</div>
       <div class="rcm-hw-chips">
-        <span class="rcm-stat-chip">${hw.cpus} CPU cores</span>
-        <span class="rcm-stat-chip">${hw.ram_gb} GB RAM</span>
+        <span class="rcm-stat-chip">${cpus} CPU cores</span>
+        <span class="rcm-stat-chip">${ramGb} GB RAM</span>
       </div>
       <div class="rcm-hw-gpu">${gpuSummary}</div>
     `;
@@ -1018,55 +1417,37 @@ export class RemoteComputeModal {
       this.profilesListEl.innerHTML = this.profiles
         .map((p) => {
           const isSelected = this.selectedProfileId === p.id;
-          const gpuBadge = p.gpus > 0 ? `<span class="rcm-stat-chip">${p.gpus} GPU</span>` : '';
+          const gpus = Number.isFinite(Number(p.gpus)) ? Number(p.gpus) : 0;
+          const cpus = Number.isFinite(Number(p.cpus)) ? Number(p.cpus) : 0;
+          const ramGb = Number.isFinite(Number(p.ram_gb)) ? Number(p.ram_gb) : 0;
+          const gpuBadge = gpus > 0 ? `<span class="rcm-stat-chip">${gpus} GPU</span>` : '';
           return `
             <div class="rcm-rail-item ${isSelected ? 'active' : ''}">
               <button type="button" class="rcm-rail-select" data-profile-id="${escHtml(p.id)}">
                 <div class="rcm-rail-item-top">
-                  <span class="rcm-rail-name">${escHtml(p.name)}</span>
-                  <span class="rcm-sched-tag">${escHtml(SCHEDULER_LABELS[p.scheduler])}</span>
+                  <span class="rcm-rail-name">${escHtml(redactRemoteSecrets(p.name))}</span>
+                  <span class="rcm-sched-tag">${escHtml(schedulerLabel(p.scheduler))}</span>
                 </div>
                 <div class="rcm-rail-sub">
-                  <span class="rcm-rail-host">${escHtml(p.ssh_host)}</span>
+                  <span class="rcm-rail-host">${escHtml(redactRemoteSecrets(p.ssh_host))}</span>
                 </div>
                 <div class="rcm-hw-chips">
-                  <span class="rcm-stat-chip">${p.cpus}c</span>
-                  <span class="rcm-stat-chip">${p.ram_gb} GB</span>
+                  <span class="rcm-stat-chip">${cpus}c</span>
+                  <span class="rcm-stat-chip">${ramGb} GB</span>
                   ${gpuBadge}
                 </div>
               </button>
-              <button type="button" class="rcm-del-btn" data-delete-profile="${escHtml(p.id)}" data-tooltip="Delete profile" aria-label="Delete ${escHtml(p.name)}">
+              <button type="button" class="rcm-del-btn" data-delete-profile="${escHtml(p.id)}" data-tooltip="Delete profile" aria-label="Delete ${escHtml(redactRemoteSecrets(p.name))}">
                 ${iconSvg('close', 11)}
               </button>
             </div>
           `;
         })
         .join('');
-
-      this.profilesListEl.querySelectorAll<HTMLButtonElement>('[data-profile-id]').forEach((row) => {
-        const id = row.dataset.profileId!;
-        row.addEventListener('click', () => {
-          const found = this.profiles.find((p) => p.id === id);
-          if (found) {
-            uisfx.play('select');
-            this.applyProfileToDraft(found);
-          }
-        });
-      });
-
-      this.profilesListEl
-        .querySelectorAll<HTMLButtonElement>('[data-delete-profile]')
-        .forEach((btn) => {
-          btn.addEventListener('click', (e) => {
-            e.stopPropagation();
-            const id = btn.dataset.deleteProfile!;
-            void this.deleteProfile(id);
-          });
-        });
     }
 
     this.sshConfigHintEl.textContent = this.sshConfigPath
-      ? `Source: ${this.sshConfigPath}`
+      ? `Source: ${redactRemoteSecrets(this.sshConfigPath)}`
       : 'No ~/.ssh/config path detected';
 
     if (this.discoveredHosts.length === 0) {
@@ -1080,18 +1461,18 @@ export class RemoteComputeModal {
         .map((h) => {
           const active = this.selectedSshAlias === h.alias;
           const metaParts: string[] = [];
-          if (h.user) metaParts.push(`user: ${h.user}`);
+          if (h.user) metaParts.push(`user: ${redactRemoteSecrets(h.user)}`);
           if (h.port) metaParts.push(`port: ${h.port}`);
-          if (h.proxy_jump) metaParts.push(`jump: ${h.proxy_jump}`);
+          if (h.proxy_jump) metaParts.push(`jump: ${redactRemoteSecrets(h.proxy_jump)}`);
           return `
             <button type="button" class="rcm-ssh-item ${active ? 'active' : ''}" data-ssh-alias="${escHtml(h.alias)}">
               <div class="rcm-rail-item-top">
-                <span class="rcm-rail-name rcm-mono-text">${escHtml(h.alias)}</span>
+                <span class="rcm-rail-name rcm-mono-text">${escHtml(redactRemoteSecrets(h.alias))}</span>
                 <span class="rcm-sched-tag">SSH</span>
               </div>
               ${
                 h.hostname
-                  ? `<div class="rcm-rail-host">${escHtml(h.hostname)}</div>`
+                  ? `<div class="rcm-rail-host">${escHtml(redactRemoteSecrets(h.hostname))}</div>`
                   : ''
               }
               ${
@@ -1105,17 +1486,6 @@ export class RemoteComputeModal {
           `;
         })
         .join('');
-
-      this.sshHostsListEl.querySelectorAll<HTMLButtonElement>('[data-ssh-alias]').forEach((btn) => {
-        btn.addEventListener('click', () => {
-          const alias = btn.dataset.sshAlias!;
-          const found = this.discoveredHosts.find((h) => h.alias === alias);
-          if (found) {
-            uisfx.play('select');
-            this.applySshHostToDraft(found);
-          }
-        });
-      });
     }
   }
 
@@ -1141,7 +1511,7 @@ export class RemoteComputeModal {
   private renderProbeStrip(): void {
     if (this.probing) {
       this.probeStripEl.innerHTML = `
-        <div class="rcm-probe-loading">Probing <code>${escHtml(this.draft.ssh_host)}</code> via non-interactive SSH (<code>BatchMode=yes</code>)…</div>
+        <div class="rcm-probe-loading">Probing <code>${escHtml(redactRemoteSecrets(this.draft.ssh_host))}</code> via non-interactive SSH (<code>BatchMode=yes</code>)…</div>
       `;
       return;
     }
@@ -1154,48 +1524,63 @@ export class RemoteComputeModal {
       `;
       return;
     }
+    const probeMs = Number.isFinite(Number(p.probe_ms)) ? Number(p.probe_ms) : 0;
     if (!p.reachable) {
       this.probeStripEl.innerHTML = `
         <div class="rcm-probe-fail">
-          <strong>Host unreachable (${p.probe_ms} ms):</strong> ${escHtml(p.error || 'SSH probe failed. Verify your SSH key, ssh-agent, or ~/.ssh/config entry.')}
+          <strong>Host unreachable (${probeMs} ms):</strong> ${escHtml(redactRemoteSecrets(p.error || 'SSH probe failed. Verify your SSH key, ssh-agent, or ~/.ssh/config entry.'))}
         </div>
       `;
       return;
     }
 
+    const gpus = Array.isArray(p.gpus) ? p.gpus : [];
     const gpuChips =
-      p.gpus.length > 0
-        ? p.gpus
-            .map(
-              (g) =>
-                `<span class="rcm-stat-chip rcm-chip-gpu">${escHtml(g.name)}${g.memory_mb ? ` (${Math.round(g.memory_mb / 1024)} GB)` : ''}</span>`,
-            )
+      gpus.length > 0
+        ? gpus
+            .map((g) => {
+              const name = redactRemoteSecrets(typeof g?.name === 'string' ? g.name : 'GPU');
+              const memMb = Number(g?.memory_mb);
+              return `<span class="rcm-stat-chip rcm-chip-gpu">${escHtml(name)}${Number.isFinite(memMb) && memMb > 0 ? ` (${Math.round(memMb / 1024)} GB)` : ''}</span>`;
+            })
             .join('')
         : `<span class="rcm-stat-chip">No login-node GPUs</span>`;
 
+    const partitions = Array.isArray(p.partitions) ? p.partitions : [];
     const partitionButtons =
-      p.partitions.length > 0
+      partitions.length > 0
         ? `
           <div class="rcm-partitions-row">
             <span class="rcm-partitions-label">Detected Partitions (click to apply):</span>
             <div class="rcm-partitions-list">
-              ${p.partitions
+              ${partitions
                 .map((part) => {
-                  const memGb = Math.max(1, Math.round(part.mem_mb / 1024));
-                  const hasGpu = part.gres && part.gres !== '(null)' && part.gres.toLowerCase().includes('gpu');
+                  const rawMemMb = Number(part.mem_mb);
+                  const memGb = Number.isFinite(rawMemMb) && rawMemMb > 0 ? Math.max(1, Math.round(rawMemMb / 1024)) : 0;
+                  const rawPartCpus = Number(part.cpus);
+                  const partCpus = Number.isFinite(rawPartCpus) && rawPartCpus > 0 ? rawPartCpus : 0;
+                  const gresStr = typeof part.gres === 'string' ? part.gres : '';
+                  const hasGpu = gresStr && gresStr !== '(null)' && gresStr.toLowerCase().includes('gpu');
                   const selected = this.draft.partition === part.name;
+                  const specLabel = [
+                    partCpus > 0 ? `${partCpus}c` : '',
+                    memGb > 0 ? `${memGb} GB` : '',
+                    hasGpu ? redactRemoteSecrets(gresStr) : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' / ');
                   return `
                     <button
                       type="button"
                       class="rcm-partition-pill ${selected ? 'active' : ''}"
                       data-apply-partition="${escHtml(part.name)}"
-                      data-part-cpus="${part.cpus}"
+                      data-part-cpus="${partCpus}"
                       data-part-mem-gb="${memGb}"
-                      data-part-gres="${escHtml(part.gres)}"
-                      data-tooltip="Max time: ${escHtml(part.max_time)}, GRES: ${escHtml(part.gres)}"
+                      data-part-gres="${escHtml(gresStr)}"
+                      data-tooltip="Max time: ${escHtml(part.max_time || 'unknown')}, GRES: ${escHtml(gresStr || 'none')}"
                     >
                       <span class="rcm-part-name">${escHtml(part.name)}${part.is_default ? ' (default)' : ''}</span>
-                      <span class="rcm-part-meta">${part.cpus}c / ${memGb} GB${hasGpu ? ` / ${escHtml(part.gres)}` : ''}</span>
+                      <span class="rcm-part-meta">${escHtml(specLabel || 'default limits')}</span>
                     </button>
                   `;
                 })
@@ -1205,56 +1590,32 @@ export class RemoteComputeModal {
         `
         : '';
 
+    const loginCpus = Number.isFinite(Number(p.cpus)) ? Number(p.cpus) : 0;
+    const loginRamGb = Number.isFinite(Number(p.ram_gb)) ? Number(p.ram_gb) : 0;
     this.probeStripEl.innerHTML = `
       <div class="rcm-probe-ok">
         <div class="rcm-probe-head">
-          <span class="rcm-probe-status" role="status" aria-live="polite">Reachable (${p.probe_ms} ms)</span>
-          <span class="rcm-probe-host">${escHtml(p.hostname)} (${escHtml(p.os)})</span>
-          <span class="rcm-sched-tag">Detected: ${escHtml(SCHEDULER_LABELS[p.scheduler])}</span>
+          <span class="rcm-probe-status" role="status" aria-live="polite">Reachable (${probeMs} ms)</span>
+          <span class="rcm-probe-host">${escHtml(redactRemoteSecrets(p.hostname || ''))} (${escHtml(redactRemoteSecrets(p.os || ''))})</span>
+          <span class="rcm-sched-tag">Detected: ${escHtml(schedulerLabel(p.scheduler))}</span>
         </div>
         <div class="rcm-hw-chips">
-          <span class="rcm-stat-chip">${p.cpus} login CPUs</span>
-          <span class="rcm-stat-chip">${p.ram_gb} GB login RAM</span>
+          <span class="rcm-stat-chip">${loginCpus} login CPUs</span>
+          <span class="rcm-stat-chip">${loginRamGb} GB login RAM</span>
           <span class="rcm-stat-chip ${p.remote_cgs_found ? 'rcm-chip-ok' : 'rcm-chip-warn'}">
-            ${p.remote_cgs_found ? `cgs-server: ${escHtml(p.remote_cgs_path || 'found')}` : 'cgs-server not in PATH'}
+            ${p.remote_cgs_found ? `cgs-server: ${escHtml(redactRemoteSecrets(p.remote_cgs_path || 'found'))}` : 'cgs-server not in PATH'}
           </span>
           ${gpuChips}
         </div>
         ${partitionButtons}
       </div>
     `;
-
-    this.probeStripEl
-      .querySelectorAll<HTMLButtonElement>('[data-apply-partition]')
-      .forEach((btn) => {
-        btn.addEventListener('click', () => {
-          uisfx.play('select');
-          const partName = btn.dataset.applyPartition || '';
-          const partCpus = Number(btn.dataset.partCpus || 0);
-          const partMemGb = Number(btn.dataset.partMemGb || 0);
-          const gres = (btn.dataset.partGres || '').toLowerCase();
-          this.draft.partition = partName;
-          if (partCpus > 0 && this.draft.cpus > partCpus) {
-            this.draft.cpus = clampInt(partCpus, 1, 1024);
-          }
-          if (partMemGb > 0 && this.draft.ram_gb > partMemGb) {
-            this.draft.ram_gb = clampInt(partMemGb, 1, 8192);
-          }
-          if (gres.includes('gpu')) {
-            if (this.draft.gpus === 0) this.draft.gpus = 1;
-            const parsedGpuType = parseSlurmGpuTypeFromGres(btn.dataset.partGres || '');
-            this.draft.gpu_type = parsedGpuType ?? '';
-          }
-          this.syncFormToDom();
-          this.renderProbeStrip();
-          this.schedulePreview();
-        });
-      });
   }
 
   private renderErrorBanner(): void {
     const statusErr = this.status?.state === 'error' ? this.status.error || null : null;
-    const msg = this.formError || statusErr;
+    const rawMsg = this.formError || statusErr;
+    const msg = rawMsg ? redactRemoteSecrets(rawMsg) : '';
     if (msg) {
       this.errorBannerEl.hidden = false;
       this.errorBannerEl.textContent = msg;
@@ -1268,13 +1629,13 @@ export class RemoteComputeModal {
     const st = this.status;
     const isRemote = st?.mode === 'remote' && st.state === 'connected';
     if (isRemote && st) {
-      const host = st.remote_node || st.profile?.ssh_host || 'cluster';
+      const host = redactRemoteSecrets(st.remote_node || st.profile?.ssh_host || 'cluster');
       this.headerBadgeEl.textContent = `Connected: ${host}`;
       this.headerBadgeEl.classList.add('is-remote');
       this.hudStripEl.hidden = false;
       const parts: string[] = ['Routing: Remote Tunnel'];
-      if (st.local_endpoint) parts.push(`Tunnel: ${st.local_endpoint}`);
-      if (st.remote_node) parts.push(`Node: ${st.remote_node}`);
+      if (st.local_endpoint) parts.push(`Tunnel: ${redactRemoteSecrets(st.local_endpoint)}`);
+      if (st.remote_node) parts.push(`Node: ${redactRemoteSecrets(st.remote_node)}`);
       if (st.job_id) parts.push(`Job: ${st.job_id}`);
       if (st.allocated_cpus && st.allocated_ram_gb) {
         parts.push(
@@ -1319,18 +1680,22 @@ export class RemoteComputeModal {
     }
     // Also after a page reload, while the server still waits on a queued job.
     this.connectBtn.disabled = this.connecting || this.disconnecting || st?.state === 'connecting';
+    this.connectBtn.setAttribute('aria-busy', String(this.connecting || st?.state === 'connecting'));
     this.probeBtn.disabled = this.probing;
+    this.probeBtn.setAttribute('aria-busy', String(this.probing));
     this.saveBtn.disabled = this.saving;
+    this.saveBtn.setAttribute('aria-busy', String(this.saving));
+    this.disconnectBtn.setAttribute('aria-busy', String(this.disconnecting));
   }
 
   private buildLaunchPayload(): Record<string, unknown> {
-    const portNum = this.draft.port.trim() ? Number(this.draft.port.trim()) : null;
+    const portParsed = parseOptionalPort(this.draft.port);
     return {
       profile_id: this.draft.id.trim() || null,
       profile_name: this.draft.name.trim() || this.draft.ssh_host.trim() || 'cluster',
       ssh_host: this.draft.ssh_host.trim(),
       user: this.draft.user.trim() || null,
-      port: portNum && Number.isFinite(portNum) ? portNum : null,
+      port: portParsed.value,
       scheduler: this.draft.scheduler,
       cpus: this.draft.cpus,
       ram_gb: this.draft.ram_gb,
@@ -1359,13 +1724,21 @@ export class RemoteComputeModal {
   }
 
   private async fetchPreview(): Promise<void> {
+    if (this.destroyed || !this.openState) return;
+    this.previewAbort?.abort();
+    const controller = new AbortController();
+    this.previewAbort = controller;
     const seq = ++this.previewSeq;
+    const isCurrent = () =>
+      !this.destroyed && this.openState && seq === this.previewSeq && !controller.signal.aborted;
+
     if (!this.draft.ssh_host.trim()) {
       this.lastPreview = null;
       this.scriptCodeEl.textContent = '';
       this.tunnelCodeEl.textContent = '';
       this.submitCodeEl.textContent = '';
       this.previewMetaEl.textContent = 'Enter an SSH host or alias to preview launch script';
+      this.previewAbort = null;
       return;
     }
     try {
@@ -1373,31 +1746,63 @@ export class RemoteComputeModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.buildLaunchPayload()),
+        signal: controller.signal,
       });
-      if (seq !== this.previewSeq) return;
+      if (!isCurrent()) return;
       if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        this.previewMetaEl.textContent = err.error || 'Invalid configuration';
+        const err = await readJsonSafe(res);
+        if (!isCurrent()) return;
+        this.previewMetaEl.textContent = extractApiError(err, 'Invalid configuration');
         return;
       }
-      const preview = (await res.json()) as ScriptPreviewResponse;
+      const raw = await readJsonSafe(res);
+      if (!isCurrent()) return;
+      if (!isPlainObject(raw)) {
+        this.previewMetaEl.textContent = 'Preview returned an invalid response';
+        return;
+      }
+      const preview = raw as unknown as ScriptPreviewResponse;
       this.lastPreview = preview;
-      this.scriptCodeEl.textContent = preview.script;
-      this.tunnelCodeEl.textContent = preview.tunnel_command;
-      this.submitCodeEl.textContent = preview.submit_command;
-      this.previewMetaEl.textContent = `${SCHEDULER_LABELS[preview.resolved_scheduler]}, RAYON_NUM_THREADS=${preview.rayon_num_threads}, Cache ${preview.cache_max_mb} MB`;
-    } catch {
+      this.scriptCodeEl.textContent = redactRemoteSecrets(preview.script || '');
+      this.tunnelCodeEl.textContent = redactRemoteSecrets(preview.tunnel_command || '');
+      this.submitCodeEl.textContent = redactRemoteSecrets(preview.submit_command || '');
+      this.previewMetaEl.textContent = `${schedulerLabel(preview.resolved_scheduler)}, RAYON_NUM_THREADS=${preview.rayon_num_threads}, Cache ${preview.cache_max_mb} MB`;
+    } catch (err) {
+      if (isAbortError(err, controller.signal) || !isCurrent()) return;
       this.previewMetaEl.textContent = 'Preview offline';
+    } finally {
+      if (seq === this.previewSeq && this.previewAbort === controller) {
+        this.previewAbort = null;
+      }
     }
   }
 
   private async runProbe(): Promise<void> {
+    if (this.destroyed) return;
     const host = this.draft.ssh_host.trim();
     if (!host) {
       this.formError = 'Enter an SSH host or alias before probing.';
       this.renderErrorBanner();
       return;
     }
+    const endpointErr = validateRemoteEndpointFields({
+      ssh_host: host,
+      user: this.draft.user,
+      port: this.draft.port,
+      remote_binary: this.draft.remote_binary,
+    });
+    if (endpointErr) {
+      this.formError = endpointErr;
+      this.renderErrorBanner();
+      return;
+    }
+    this.probeAbort?.abort();
+    const controller = new AbortController();
+    this.probeAbort = controller;
+    const seq = ++this.probeSeq;
+    const isCurrent = () =>
+      !this.destroyed && seq === this.probeSeq && !controller.signal.aborted;
+
     this.formError = null;
     this.probing = true;
     this.renderErrorBanner();
@@ -1406,22 +1811,29 @@ export class RemoteComputeModal {
     uisfx.play('click');
 
     try {
-      const portNum = this.draft.port.trim() ? Number(this.draft.port.trim()) : null;
+      const portParsed = parseOptionalPort(this.draft.port);
       const res = await fetch(`${API_BASE}/api/remote/probe`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ssh_host: host,
           user: this.draft.user.trim() || null,
-          port: portNum && Number.isFinite(portNum) ? portNum : null,
+          port: portParsed.value,
           remote_binary: this.draft.remote_binary.trim() || null,
         }),
+        signal: controller.signal,
       });
-      const json = (await res.json()) as ProbeResponse & { error?: string };
+      if (!isCurrent()) return;
+      const raw = await readJsonSafe(res);
+      if (!isCurrent()) return;
       if (!res.ok) {
-        this.formError = json.error || `Probe rejected (${res.status})`;
+        this.formError = extractApiError(raw, `Probe rejected (${res.status})`);
+        this.lastProbe = null;
+      } else if (!isPlainObject(raw)) {
+        this.formError = 'Probe returned an invalid response';
         this.lastProbe = null;
       } else {
+        const json = raw as unknown as ProbeResponse;
         this.lastProbe = json;
         if (json.reachable) {
           if (this.draft.scheduler === 'auto') {
@@ -1433,26 +1845,45 @@ export class RemoteComputeModal {
           this.syncFormToDom();
           this.schedulePreview();
           this.opts.onNotify?.(
-            `Probed ${json.hostname}`,
-            `${json.cpus} CPUs, ${json.ram_gb} GB RAM, ${SCHEDULER_LABELS[json.scheduler]}`,
+            `Probed ${redactRemoteSecrets(json.hostname || host)}`,
+            `${json.cpus} CPUs, ${json.ram_gb} GB RAM, ${schedulerLabel(json.scheduler)}`,
           );
         }
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, controller.signal) || !isCurrent()) return;
       this.formError = 'Network error while probing remote host';
     } finally {
-      this.probing = false;
-      this.renderErrorBanner();
-      this.renderProbeStrip();
-      this.syncHeaderAndFooter();
+      if (seq === this.probeSeq) {
+        if (this.probeAbort === controller) this.probeAbort = null;
+        this.probing = false;
+        if (!this.destroyed) {
+          this.renderErrorBanner();
+          this.renderProbeStrip();
+          this.syncHeaderAndFooter();
+        }
+      }
     }
   }
 
   private async saveCurrentProfile(): Promise<void> {
+    if (this.destroyed) return;
     const host = this.draft.ssh_host.trim();
     const name = this.draft.name.trim() || host;
     if (!host) {
       this.formError = 'SSH host or alias is required to save a profile.';
+      this.renderErrorBanner();
+      return;
+    }
+    const endpointErr = validateRemoteEndpointFields({
+      ssh_host: host,
+      user: this.draft.user,
+      port: this.draft.port,
+      remote_binary: this.draft.remote_binary,
+      remote_cache_dir: this.draft.remote_cache_dir,
+    });
+    if (endpointErr) {
+      this.formError = endpointErr;
       this.renderErrorBanner();
       return;
     }
@@ -1469,13 +1900,16 @@ export class RemoteComputeModal {
       this.renderErrorBanner();
       return;
     }
+    this.saveAbort?.abort();
+    const controller = new AbortController();
+    this.saveAbort = controller;
     this.saving = true;
     this.formError = null;
     this.renderErrorBanner();
     this.syncHeaderAndFooter();
 
     try {
-      const portNum = this.draft.port.trim() ? Number(this.draft.port.trim()) : null;
+      const portParsed = parseOptionalPort(this.draft.port);
       const res = await fetch(`${API_BASE}/api/remote/profiles`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1484,7 +1918,7 @@ export class RemoteComputeModal {
           name,
           ssh_host: host,
           user: this.draft.user.trim() || null,
-          port: portNum && Number.isFinite(portNum) ? portNum : null,
+          port: portParsed.value,
           scheduler: this.draft.scheduler,
           cpus: this.draft.cpus,
           ram_gb: this.draft.ram_gb,
@@ -1497,49 +1931,93 @@ export class RemoteComputeModal {
           remote_cache_dir: this.draft.remote_cache_dir.trim() || null,
           remote_snapshot: this.draft.remote_snapshot.trim() || null,
         }),
+        signal: controller.signal,
       });
-      const json = (await res.json()) as RemoteClusterProfile & { error?: string };
+      if (this.destroyed || controller.signal.aborted) return;
+      const raw = await readJsonSafe(res);
+      if (this.destroyed || controller.signal.aborted) return;
       if (!res.ok) {
-        this.formError = json.error || 'Failed to save cluster profile';
+        this.formError = extractApiError(raw, 'Failed to save cluster profile');
+      } else if (!isPlainObject(raw) || typeof raw.id !== 'string') {
+        this.formError = 'Server returned an invalid cluster profile response';
       } else {
+        const json = raw as unknown as RemoteClusterProfile;
         uisfx.play('select');
         this.selectedProfileId = json.id;
         this.draft.id = json.id;
-        this.opts.onNotify?.('Saved cluster profile', `${json.name} (${json.ssh_host})`);
+        this.opts.onNotify?.(
+          'Saved cluster profile',
+          `${redactRemoteSecrets(json.name || name)} (${redactRemoteSecrets(json.ssh_host || host)})`,
+        );
         await this.refreshAll();
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, controller.signal) || this.destroyed) return;
       this.formError = 'Network error while saving profile';
     } finally {
-      this.saving = false;
-      this.renderErrorBanner();
-      this.syncHeaderAndFooter();
+      if (this.saveAbort === controller) {
+        this.saveAbort = null;
+        this.saving = false;
+        if (!this.destroyed) {
+          this.renderErrorBanner();
+          this.syncHeaderAndFooter();
+        }
+      }
     }
   }
 
   private async deleteProfile(id: string): Promise<void> {
+    if (this.destroyed || !id) return;
+    this.deleteAbort?.abort();
+    const controller = new AbortController();
+    this.deleteAbort = controller;
     try {
       const res = await fetch(`${API_BASE}/api/remote/profiles/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        signal: controller.signal,
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (res.ok) {
         uisfx.play('click');
         if (this.selectedProfileId === id) {
           this.selectedProfileId = null;
           this.draft.id = '';
         }
-        this.opts.onNotify?.('Deleted cluster profile', id);
+        this.opts.onNotify?.('Deleted cluster profile', redactRemoteSecrets(id));
         await this.refreshAll();
+      } else {
+        const raw = await readJsonSafe(res);
+        if (this.destroyed || controller.signal.aborted) return;
+        this.formError = extractApiError(raw, `Failed to delete profile (${res.status})`);
+        this.renderErrorBanner();
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, controller.signal) || this.destroyed) return;
       this.formError = 'Failed to delete profile';
       this.renderErrorBanner();
+    } finally {
+      if (this.deleteAbort === controller) {
+        this.deleteAbort = null;
+      }
     }
   }
 
   private async runConnect(): Promise<void> {
+    if (this.destroyed) return;
     if (!this.draft.ssh_host.trim()) {
       this.formError = 'Enter an SSH host or alias before connecting.';
+      this.renderErrorBanner();
+      return;
+    }
+    const endpointErr = validateRemoteEndpointFields({
+      ssh_host: this.draft.ssh_host,
+      user: this.draft.user,
+      port: this.draft.port,
+      remote_binary: this.draft.remote_binary,
+      remote_cache_dir: this.draft.remote_cache_dir,
+    });
+    if (endpointErr) {
+      this.formError = endpointErr;
       this.renderErrorBanner();
       return;
     }
@@ -1571,7 +2049,7 @@ export class RemoteComputeModal {
     this.connectAbort = controller;
     const poll = window.setInterval(() => {
       if (this.destroyed || !this.openState) {
-        this.clearTimersAndAbort();
+        this.clearTimersAndAbort(false);
         return;
       }
       void this.syncStatusSilently();
@@ -1586,21 +2064,24 @@ export class RemoteComputeModal {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted) return;
-      const json = (await res.json()) as RemoteStatusResponse & { error?: string };
+      const raw = await readJsonSafe(res);
       if (this.destroyed || controller.signal.aborted) return;
       if (!res.ok) {
-        this.formError = json.error || `Connection failed (${res.status})`;
+        this.formError = extractApiError(raw, `Connection failed (${res.status})`);
+      } else if (!isPlainObject(raw)) {
+        this.formError = 'Server returned an invalid connection response';
       } else {
+        const json = raw as unknown as RemoteStatusResponse;
         this.status = json;
         this.opts.onStatusChange?.(json);
         uisfx.play('select');
         this.opts.onNotify?.(
-          `Connected to ${json.remote_node || this.draft.ssh_host}`,
-          json.local_endpoint || 'SSH tunnel active',
+          `Connected to ${redactRemoteSecrets(json.remote_node || this.draft.ssh_host)}`,
+          redactRemoteSecrets(json.local_endpoint || 'SSH tunnel active'),
         );
       }
     } catch (err) {
-      if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      if (isAbortError(err, controller.signal) || this.destroyed) {
         return;
       }
       this.formError = 'Network error while launching remote compute tunnel';
@@ -1635,27 +2116,46 @@ export class RemoteComputeModal {
   }
 
   private async runDisconnect(): Promise<void> {
+    if (this.destroyed) return;
+    this.disconnectAbort?.abort();
+    const controller = new AbortController();
+    this.disconnectAbort = controller;
     this.disconnecting = true;
     this.formError = null;
     this.renderErrorBanner();
     this.syncHeaderAndFooter();
 
     try {
-      const res = await fetch(`${API_BASE}/api/remote/disconnect`, { method: 'POST' });
-      const json = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      const res = await fetch(`${API_BASE}/api/remote/disconnect`, {
+        method: 'POST',
+        signal: controller.signal,
+      });
+      if (this.destroyed || controller.signal.aborted) return;
+      const raw = await readJsonSafe(res);
+      if (this.destroyed || controller.signal.aborted) return;
       if (!res.ok) {
-        this.formError = json.error || 'Disconnect failed';
+        this.formError = extractApiError(raw, 'Disconnect failed');
       } else {
+        const msg =
+          isPlainObject(raw) && typeof raw.message === 'string'
+            ? redactRemoteSecrets(raw.message)
+            : undefined;
         uisfx.play('click');
-        this.opts.onNotify?.('Switched to Local Workstation', json.message);
+        this.opts.onNotify?.('Switched to Local Workstation', msg);
         await this.syncStatusSilently();
       }
-    } catch {
+    } catch (err) {
+      if (isAbortError(err, controller.signal) || this.destroyed) return;
       this.formError = 'Network error while disconnecting tunnel';
     } finally {
-      this.disconnecting = false;
-      this.renderErrorBanner();
-      this.syncHeaderAndFooter();
+      if (this.disconnectAbort === controller) {
+        this.disconnectAbort = null;
+        this.disconnecting = false;
+        if (!this.destroyed) {
+          this.renderErrorBanner();
+          this.syncHeaderAndFooter();
+        }
+      }
     }
   }
 }
