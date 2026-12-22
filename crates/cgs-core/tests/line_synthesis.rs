@@ -6,9 +6,12 @@
 //! line_synthesis`). The ion densities are inputs of that ray, so the pin does not depend on
 //! which ionisation model is the default.
 //!
-//! The Voigt kernel and the flux call libm's `exp`, so the bits are compared on Linux x86_64
-//! only, where the fixture was made. `voigt::tests::line_params_match_the_frozen_ion_lines`
-//! covers the split on every platform.
+//! The Voigt kernel, the flux and the noise call libm (`exp`, `ln`, `cos`), whose last bit
+//! differs between C libraries: the unsplit code itself gives other bits on another glibc. So
+//! each row holds a hash of the bits and three sums. The sums must match to 1e-11 everywhere;
+//! where the math library is the one the fixture was made with (its fingerprint is in the
+//! header) every hash must match too. `voigt::tests::line_params_match_the_frozen_ion_lines` compares
+//! the split loop with the old one bit for bit in the same binary on every platform.
 
 use cgs_core::ionization::{
     all_16_ion_densities_with_model, IonId, IonizationModel, ALL_IONS, ALL_IONIZATION_MODELS,
@@ -78,6 +81,38 @@ fn fnv(values: &[f64]) -> u64 {
     })
 }
 
+/// Hash of what libm returns for 262,144 arguments per function: equal on two machines whose
+/// `exp`, `exp_m1`, `ln`, `log10`, `sin`, `cos` and `powf` round the same way. Two C libraries
+/// that differ in one result in ten thousand still differ here.
+fn libm_fingerprint() -> u64 {
+    let values: Vec<f64> = (0..262_144)
+        .flat_map(|i| {
+            let x = 1.0e-3 + 1.9073e-4 * i as f64;
+            [
+                (-x).exp(),
+                (-x).exp_m1(),
+                x.ln(),
+                x.log10(),
+                x.sin(),
+                x.cos(),
+                10f64.powf(-x),
+            ]
+        })
+        .collect();
+    fnv(&values)
+}
+
+/// `(sum x, sum (i + 1) x, sum x^2)` of an array.
+fn sums(values: &[f64]) -> [f64; 3] {
+    let mut s = [0.0; 3];
+    for (i, &x) in values.iter().enumerate() {
+        s[0] += x;
+        s[1] += (i + 1) as f64 * x;
+        s[2] += x * x;
+    }
+    s
+}
+
 fn rows(case: &str, mode: &str, s: &IonSpectrum, out: &mut String) {
     for (field, values) in [
         ("tau", &s.tau[..]),
@@ -96,12 +131,16 @@ fn rows(case: &str, mode: &str, s: &IonSpectrum, out: &mut String) {
             ][..],
         ),
     ] {
+        let sum = sums(values);
         writeln!(
             out,
-            "{case}\t{}\t{mode}\t{field}\t{}\t{:016x}",
+            "{case}\t{}\t{mode}\t{field}\t{}\t{:016x}\t{:?}\t{:?}\t{:?}",
             s.name,
             values.len(),
-            fnv(values)
+            fnv(values),
+            sum[0],
+            sum[1],
+            sum[2]
         )
         .unwrap();
     }
@@ -129,7 +168,10 @@ fn current() -> String {
         .num_threads(4)
         .build()
         .unwrap();
-    let mut out = String::from("case\tion\tmode\tfield\tlen\tfnv1a64\n");
+    let mut out = format!(
+        "# libm {:016x}\ncase\tion\tmode\tfield\tlen\tfnv1a64\tsum\tsum_weighted\tsum_squares\n",
+        libm_fingerprint()
+    );
     for (case, samples, cfg) in [
         ("short_clean", &short, &clean),
         ("short_noisy", &short, &noisy),
@@ -160,7 +202,8 @@ fn sixteen_ion_spectra_are_bit_identical_to_the_pinned_fixture() {
     let pinned = std::fs::read_to_string(FIXTURE)
         .expect("golden fixture")
         .replace("\r\n", "\n");
-    assert_eq!(pinned.lines().count(), 1 + 3 * 16 * 2 * 6);
+    assert_eq!(pinned.lines().count(), 2 + 3 * 16 * 2 * 6);
+    assert_eq!(now.lines().count(), pinned.lines().count());
     // The ray must absorb: a pin of sixteen flat spectra would prove nothing.
     let absorbing = ALL_IONS
         .iter()
@@ -169,9 +212,31 @@ fn sixteen_ion_spectra_are_bit_identical_to_the_pinned_fixture() {
         })
         .count();
     assert!(absorbing >= 8, "only {absorbing} of 16 ions absorb");
-    if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        for (a, b) in pinned.lines().zip(now.lines()) {
+    let same_libm = pinned.lines().next() == now.lines().next();
+    println!(
+        "golden fixture: {}",
+        if same_libm { "same math library, comparing bits" } else { "other math library, comparing sums to 1e-11" }
+    );
+    for (a, b) in pinned.lines().zip(now.lines()).skip(2) {
+        if same_libm {
             assert_eq!(a, b, "16-ion synthesis changed");
+        }
+        let (a, b): (Vec<&str>, Vec<&str>) = (a.split('\t').collect(), b.split('\t').collect());
+        assert_eq!(a[..5], b[..5], "row order and array length");
+        // The scales come from the pinned sums themselves: every array here is non-negative
+        // apart from noise of order 0.1 on a flux of order 1.
+        for k in 6..9 {
+            let (want, got): (f64, f64) = (a[k].parse().unwrap(), b[k].parse().unwrap());
+            let len: f64 = a[4].parse().unwrap();
+            let scale = want.abs().max(if k == 7 { len * len } else { len } * 1e-9);
+            assert!(
+                (got - want).abs() <= 1e-11 * scale,
+                "16-ion synthesis changed: {} {} {} {} column {k}: {got:e} against {want:e}",
+                a[0],
+                a[1],
+                a[2],
+                a[3]
+            );
         }
     }
 }
