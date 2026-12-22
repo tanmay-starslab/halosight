@@ -2,17 +2,17 @@ import '../styles/blazar-neutrino-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
-import { safeLog10Fixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
-import { downloadTextFile } from '../lib/exportUtils';
+import { downloadTextFile, sanitizeExportFilename } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { fmtSci } from '../utils/safeFormat';
+import { fmtSci, safeFixed, safeLog10Fixed } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type BlazarTabId = 'sed' | 'neutrino' | 'sequence' | 'catalog';
 export type BlazarPresetId =
@@ -239,7 +239,235 @@ export interface BlazarNeutrinoModalOptions {
   onClose?: () => void;
 }
 
+const ANALYSIS_TIMEOUT_MS = 30_000;
+const BENCHMARKS_TIMEOUT_MS = 20_000;
+const EXPORT_TIMEOUT_MS = 60_000;
+const MAX_ERROR_CHARS = 240;
+
+const VALID_PRESET_IDS: ReadonlySet<BlazarPresetId> = new Set([
+  'txs0506_056',
+  'ngc1068_seyfert',
+  'mrk421_hbl',
+  '3c279_fsrq',
+  'pks1424_240',
+]);
+
+const VALID_TAB_IDS: ReadonlySet<BlazarTabId> = new Set([
+  'sed',
+  'neutrino',
+  'sequence',
+  'catalog',
+]);
+
+const PARAM_BOUNDS = {
+  redshift: [0.002, 2.5],
+  gammaBulk: [1.0, 40.0],
+  thetaV: [0.0, 30.0],
+  declination: [-70.0, 70.0],
+  bField: [0.05, 50.0],
+  logRBlob: [13.2, 17.5],
+  logGammaB: [1.5, 5.8],
+  logLe: [41.5, 47.0],
+  logUExt: [-8.0, 2.0],
+  logLp: [42.0, 49.0],
+  logEpMax: [13.0, 18.5],
+  electronP1: [1.0, 4.0],
+  electronP2: [1.5, 6.0],
+  logMBh: [4.0, 11.5],
+} as const;
+
+const FALLBACK_PRESET_PARAMS: Record<
+  BlazarPresetId,
+  [number, number, number, number, number, number, number, number, number, number, number, number, number, number]
+> = {
+  txs0506_056: [0.3365, 5.69, 15.0, 2.2, 0.8, 16.0, 3.6, 2.0, 3.8, 44.35, 46.85, 15.8, -4.2, 8.8],
+  ngc1068_seyfert: [0.0038, -0.01, 1.0, 0.0, 30.0, 13.7, 1.65, 2.1, 3.6, 43.2, 44.45, 14.3, 1.5, 7.2],
+  mrk421_hbl: [0.031, 38.21, 20.0, 2.0, 0.15, 16.1, 5.15, 1.9, 3.9, 43.3, 44.3, 16.0, -7.2, 8.5],
+  '3c279_fsrq': [0.536, -5.79, 18.0, 2.5, 2.0, 16.3, 2.75, 2.0, 3.8, 45.2, 46.8, 16.3, -1.7, 8.9],
+  pks1424_240: [0.604, 23.8, 20.0, 2.2, 0.45, 16.2, 4.35, 2.0, 3.9, 44.75, 47.05, 15.6, -4.5, 8.7],
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finiteOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.max(min, Math.min(max, value));
+}
+
+function safeLog10FloorFixed(value: unknown, floor: number, digits = 2, fallback = '\u2014'): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  const lg = Math.log10(Math.max(floor, value));
+  return Number.isFinite(lg) ? lg.toFixed(digits) : fallback;
+}
+
+function finiteMax<T>(items: readonly T[], selector: (item: T) => number, floor: number): number {
+  let max = floor;
+  for (const item of items) {
+    const v = selector(item);
+    if (Number.isFinite(v) && v > max) {
+      max = v;
+    }
+  }
+  return max;
+}
+
+/** Collapse ASCII control characters (`0x00–0x1f`, `0x7f`) into single spaces. */
+function stripControlCharsToSpace(raw: string): string {
+  let out = '';
+  let inRun = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      if (!inRun) {
+        out += ' ';
+        inRun = true;
+      }
+    } else {
+      out += raw[i];
+      inRun = false;
+    }
+  }
+  return out;
+}
+
+function safeErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err);
+  const cleaned = stripControlCharsToSpace(raw).trim();
+  if (!cleaned) return 'Unexpected error';
+  return cleaned.length > MAX_ERROR_CHARS ? `${cleaned.slice(0, MAX_ERROR_CHARS - 3)}...` : cleaned;
+}
+
+function normalizePresetId(value: unknown): BlazarPresetId | null {
+  if (typeof value !== 'string') return null;
+  return VALID_PRESET_IDS.has(value as BlazarPresetId) ? (value as BlazarPresetId) : null;
+}
+
+function normalizeTabId(value: unknown): BlazarTabId | null {
+  if (typeof value !== 'string') return null;
+  return VALID_TAB_IDS.has(value as BlazarTabId) ? (value as BlazarTabId) : null;
+}
+
+function normalizeSensitivities(raw: unknown): InstrumentSensitivitySeries[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(isRecord).map((s) => ({
+    ...(s as unknown as InstrumentSensitivitySeries),
+    points: Array.isArray(s.points)
+      ? (s.points.filter(isRecord) as unknown as SensitivityCurvePoint[])
+      : [],
+  }));
+}
+
+function normalizeBenchmarksBundle(raw: unknown): BlazarBenchmarksBundle | null {
+  if (!isRecord(raw)) return null;
+  return {
+    presets: Array.isArray(raw.presets) ? (raw.presets.filter(isRecord) as unknown as BlazarPresetSpec[]) : [],
+    sequence_catalog: Array.isArray(raw.sequence_catalog)
+      ? (raw.sequence_catalog.filter(isRecord) as unknown as BlazarSequencePoint[])
+      : [],
+    sequence_track: Array.isArray(raw.sequence_track)
+      ? (raw.sequence_track.filter(isRecord) as unknown as BlazarSequenceTrackPoint[])
+      : [],
+    neutrino_obs_points: Array.isArray(raw.neutrino_obs_points)
+      ? (raw.neutrino_obs_points.filter(isRecord) as unknown as NeutrinoObsPoint[])
+      : [],
+    sensitivities: normalizeSensitivities(raw.sensitivities),
+    bibtex_refs: Array.isArray(raw.bibtex_refs)
+      ? (raw.bibtex_refs.filter(isRecord) as unknown as BlazarBibtexRef[])
+      : [],
+  };
+}
+
+function normalizeBlazarResult(raw: unknown): BlazarNeutrinoResult | null {
+  if (!isRecord(raw) || !isRecord(raw.power_budget)) return null;
+  const pb = raw.power_budget;
+  return {
+    ...(raw as unknown as BlazarNeutrinoResult),
+    preset_id: normalizePresetId(raw.preset_id) ?? 'txs0506_056',
+    preset_name: typeof raw.preset_name === 'string' ? raw.preset_name : '',
+    source_class: typeof raw.source_class === 'string' ? raw.source_class : '',
+    blazar_sequence_class:
+      typeof raw.blazar_sequence_class === 'string' ? raw.blazar_sequence_class : 'Unknown',
+    redshift: finiteOr(raw.redshift, NaN),
+    declination_deg: finiteOr(raw.declination_deg, NaN),
+    d_l_mpc: finiteOr(raw.d_l_mpc, NaN),
+    gamma_bulk: finiteOr(raw.gamma_bulk, NaN),
+    beta_bulk: finiteOr(raw.beta_bulk, NaN),
+    theta_v_deg: finiteOr(raw.theta_v_deg, NaN),
+    doppler_delta_d: finiteOr(raw.doppler_delta_d, NaN),
+    b_field_g: finiteOr(raw.b_field_g, NaN),
+    r_blob_cm: finiteOr(raw.r_blob_cm, NaN),
+    gamma_b: finiteOr(raw.gamma_b, NaN),
+    electron_p1: finiteOr(raw.electron_p1, NaN),
+    electron_p2: finiteOr(raw.electron_p2, NaN),
+    l_e_erg_s: finiteOr(raw.l_e_erg_s, NaN),
+    l_p_erg_s: finiteOr(raw.l_p_erg_s, NaN),
+    baryonic_loading_xi_p: finiteOr(raw.baryonic_loading_xi_p, NaN),
+    ep_max_ev: finiteOr(raw.ep_max_ev, NaN),
+    u_ext_cgs: finiteOr(raw.u_ext_cgs, NaN),
+    m_bh_msun: finiteOr(raw.m_bh_msun, NaN),
+    nu_sync_pk_hz: finiteOr(raw.nu_sync_pk_hz, NaN),
+    log10_nu_sync_pk_hz: finiteOr(raw.log10_nu_sync_pk_hz, NaN),
+    log10_nu_l_nu_sync_pk_erg_s: finiteOr(raw.log10_nu_l_nu_sync_pk_erg_s, NaN),
+    nu_ic_pk_hz: finiteOr(raw.nu_ic_pk_hz, NaN),
+    compton_dominance: finiteOr(raw.compton_dominance, NaN),
+    is_gamma_opaque_corona: Boolean(raw.is_gamma_opaque_corona),
+    tau_gg_internal_10gev: finiteOr(raw.tau_gg_internal_10gev, NaN),
+    tau_ebl_300gev: finiteOr(raw.tau_ebl_300gev, NaN),
+    tau_ebl_1tev: finiteOr(raw.tau_ebl_1tev, NaN),
+    e_nu_peak_tev: finiteOr(raw.e_nu_peak_tev, NaN),
+    peak_e2_phi_nu_all_cgs: finiteOr(raw.peak_e2_phi_nu_all_cgs, NaN),
+    peak_e2_phi_numu_cgs: finiteOr(raw.peak_e2_phi_numu_cgs, NaN),
+    expected_numu_events_per_yr: finiteOr(raw.expected_numu_events_per_yr, NaN),
+    expected_numu_events_10yr: finiteOr(raw.expected_numu_events_10yr, NaN),
+    flux_1gev_obs_cgs: finiteOr(raw.flux_1gev_obs_cgs, NaN),
+    flux_1tev_obs_cgs: finiteOr(raw.flux_1tev_obs_cgs, NaN),
+    flux_10tev_nu_numu_cgs: finiteOr(raw.flux_10tev_nu_numu_cgs, NaN),
+    elapsed_ms: finiteOr(raw.elapsed_ms, 0),
+    power_budget: {
+      p_b_erg_s: finiteOr(pb.p_b_erg_s, NaN),
+      p_e_erg_s: finiteOr(pb.p_e_erg_s, NaN),
+      p_p_erg_s: finiteOr(pb.p_p_erg_s, NaN),
+      p_rad_erg_s: finiteOr(pb.p_rad_erg_s, NaN),
+      p_jet_total_erg_s: finiteOr(pb.p_jet_total_erg_s, NaN),
+      l_edd_erg_s: finiteOr(pb.l_edd_erg_s, NaN),
+      eddington_ratio: finiteOr(pb.eddington_ratio, NaN),
+      magnetization_sigma: finiteOr(pb.magnetization_sigma, NaN),
+      baryonic_loading_xi_p: finiteOr(pb.baryonic_loading_xi_p, NaN),
+    },
+    sed: Array.isArray(raw.sed) ? (raw.sed.filter(isRecord) as unknown as BlazarSedPoint[]) : [],
+    neutrino_spectrum: Array.isArray(raw.neutrino_spectrum)
+      ? (raw.neutrino_spectrum.filter(isRecord) as unknown as NeutrinoSpectrumPoint[])
+      : [],
+    doppler_curve: Array.isArray(raw.doppler_curve)
+      ? (raw.doppler_curve.filter(isRecord) as unknown as DopplerBeamingPoint[])
+      : [],
+    ebl_horizon: Array.isArray(raw.ebl_horizon)
+      ? (raw.ebl_horizon.filter(isRecord) as unknown as EblHorizonPoint[])
+      : [],
+    sensitivities: normalizeSensitivities(raw.sensitivities),
+    neutrino_obs_points: Array.isArray(raw.neutrino_obs_points)
+      ? (raw.neutrino_obs_points.filter(isRecord) as unknown as NeutrinoObsPoint[])
+      : [],
+    sequence_catalog: Array.isArray(raw.sequence_catalog)
+      ? (raw.sequence_catalog.filter(isRecord) as unknown as BlazarSequencePoint[])
+      : [],
+    sequence_track: Array.isArray(raw.sequence_track)
+      ? (raw.sequence_track.filter(isRecord) as unknown as BlazarSequenceTrackPoint[])
+      : [],
+    benchmark_scorecard: Array.isArray(raw.benchmark_scorecard)
+      ? (raw.benchmark_scorecard.filter(isRecord) as unknown as BlazarBenchmarkRow[])
+      : [],
+  };
+}
+
 function fmtSuperExp(exp: number): string {
+  if (!Number.isFinite(exp)) return '\u2014';
   const map: Record<string, string> = {
     '-': '\u207b',
     '0': '\u2070',
@@ -284,6 +512,7 @@ export class BlazarNeutrinoModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
+  private destroyed = false;
   private activeTab: BlazarTabId = 'sed';
 
   private preset: BlazarPresetId = 'txs0506_056';
@@ -330,6 +559,12 @@ export class BlazarNeutrinoModal {
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private analysisTimer: ReturnType<typeof setTimeout> | null = null;
+  private benchTimer: ReturnType<typeof setTimeout> | null = null;
+  private exportTimer: ReturnType<typeof setTimeout> | null = null;
+  private tabRafId: number | null = null;
+  private unbindBackdrop: (() => void) | null = null;
   private unsubStore: (() => void) | null = null;
 
   constructor(private opts: BlazarNeutrinoModalOptions = {}) {
@@ -340,7 +575,7 @@ export class BlazarNeutrinoModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && changed.has('theme')) {
+      if (!this.destroyed && this.openFlag && changed.has('theme')) {
         this.renderActiveTabVisuals();
       }
     });
@@ -351,26 +586,29 @@ export class BlazarNeutrinoModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (this.openFlag) return;
+    if (this.destroyed || this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     if (!this.benchmarks) {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.cancelScheduledTabRender();
+    this.cancelPendingRequests();
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.cancelPendingRequests();
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -379,10 +617,17 @@ export class BlazarNeutrinoModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this._unbindRovingTablists();
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = null;
     this.openFlag = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this.cancelScheduledTabRender();
     this.cancelPendingRequests();
     this.detachResizeObserver();
     this.unsubStore?.();
@@ -393,25 +638,46 @@ export class BlazarNeutrinoModal {
     this.destroy();
   }
 
+  private cancelScheduledTabRender(): void {
+    if (this.tabRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.tabRafId);
+      }
+      this.tabRafId = null;
+    }
+  }
+
+  private clearTimerHandle(timer: ReturnType<typeof setTimeout> | null): null {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+    return null;
+  }
+
   private cancelPendingRequests(): void {
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
+    this.analysisTimer = this.clearTimerHandle(this.analysisTimer);
+    this.benchTimer = this.clearTimerHandle(this.benchTimer);
+    this.exportTimer = this.clearTimerHandle(this.exportTimer);
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.benchAbortCtrl?.abort();
     this.benchAbortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
   }
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="blz-card" role="dialog" aria-modal="true" aria-label="Multi-Messenger Blazar and IceCube Neutrino Lab">
+      <div class="blz-card" role="dialog" aria-modal="true" aria-labelledby="blz-title">
         <div class="blz-header">
           <div class="blz-header-left">
             <span class="blz-header-icon">${iconSvg('shockwave', 14)}</span>
-            <h2 class="blz-title">Multi-Messenger Blazar &amp; IceCube Neutrino Lab</h2>
+            <h2 id="blz-title" class="blz-title">Multi-Messenger Blazar &amp; IceCube Neutrino Lab</h2>
             <span class="blz-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="blz-header-controls">
@@ -436,16 +702,16 @@ export class BlazarNeutrinoModal {
         </div>
 
         <div class="blz-tabs" role="tablist" aria-label="Multi-Messenger Blazar Neutrino Views">
-          <button class="blz-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="sed" data-cursor="pointer">
+          <button id="blz-tab-sed" class="blz-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="blz-panel-sed" data-tab="sed" data-cursor="pointer">
             1. Multi-Messenger Photon + Neutrino SED
           </button>
-          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="neutrino" data-cursor="pointer">
+          <button id="blz-tab-neutrino" class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="blz-panel-neutrino" data-tab="neutrino" data-cursor="pointer">
             2. IceCube Neutrino Spectrum &amp; Event Rate
           </button>
-          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sequence" data-cursor="pointer">
+          <button id="blz-tab-sequence" class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="blz-panel-sequence" data-tab="sequence" data-cursor="pointer">
             3. Blazar Sequence &amp; EBL Horizon
           </button>
-          <button class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog" data-cursor="pointer">
+          <button id="blz-tab-catalog" class="blz-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="blz-panel-catalog" data-tab="catalog" data-cursor="pointer">
             4. Multi-Messenger Catalog &amp; Power Budget
           </button>
         </div>
@@ -577,7 +843,7 @@ export class BlazarNeutrinoModal {
             <div class="blz-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: Multi-Messenger Photon + Neutrino SED -->
-            <section class="blz-panel active" data-panel="sed">
+            <section id="blz-panel-sed" class="blz-panel active" role="tabpanel" aria-labelledby="blz-tab-sed" aria-hidden="false" data-panel="sed">
               <div class="blz-grid-2">
                 <div class="blz-canvas-card">
                   <div class="blz-card-head">
@@ -601,7 +867,7 @@ export class BlazarNeutrinoModal {
             </section>
 
             <!-- Tab 2: IceCube Neutrino Spectrum & Event Rate -->
-            <section class="blz-panel" data-panel="neutrino">
+            <section id="blz-panel-neutrino" class="blz-panel" role="tabpanel" aria-labelledby="blz-tab-neutrino" aria-hidden="true" hidden data-panel="neutrino">
               <div class="blz-grid-2">
                 <div class="blz-canvas-card">
                   <div class="blz-card-head">
@@ -625,7 +891,7 @@ export class BlazarNeutrinoModal {
             </section>
 
             <!-- Tab 3: Blazar Sequence & EBL Horizon -->
-            <section class="blz-panel" data-panel="sequence">
+            <section id="blz-panel-sequence" class="blz-panel" role="tabpanel" aria-labelledby="blz-tab-sequence" aria-hidden="true" hidden data-panel="sequence">
               <div class="blz-grid-2">
                 <div class="blz-canvas-card">
                   <div class="blz-card-head">
@@ -649,7 +915,7 @@ export class BlazarNeutrinoModal {
             </section>
 
             <!-- Tab 4: Multi-Messenger Catalog & Power Budget -->
-            <section class="blz-panel" data-panel="catalog">
+            <section id="blz-panel-catalog" class="blz-panel" role="tabpanel" aria-labelledby="blz-tab-catalog" aria-hidden="true" hidden data-panel="catalog">
               <div class="blz-table-card">
                 <div class="blz-card-head">
                   <span class="blz-card-title">Landmark Multi-Messenger Blazar &amp; Seyfert Neutrino Scorecard (IceCube / Fermi-LAT / MAGIC / CTA)</span>
@@ -707,114 +973,146 @@ export class BlazarNeutrinoModal {
 
   private renderColdSkeletons(): void {
     if (!this.data) {
-      this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
-        label: 'Loading multi-messenger blazar and neutrino telemetry',
-        cards: [{ titleWidth: 42, lineWidths: [76, 54], compact: true }],
-      })}</div>`;
-      this.catalogBodyEl.innerHTML = `<tr><td colspan="14">${renderSkeletonCardStack({
-        label: 'Loading multi-messenger blazar catalog',
-        cards: [
-          { titleWidth: 46, lineWidths: [82], compact: true },
-          { titleWidth: 38, lineWidths: [74], compact: true },
-        ],
-      })}</td></tr>`;
-      this.budgetCardEl.innerHTML = renderSkeletonLines({
-        label: 'Computing blazar jet power budget',
-        widths: [56, 84, 72, 60],
-        includeTitle: true,
-      });
+      if (this.kpiStripEl) {
+        this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
+          label: 'Loading multi-messenger blazar and neutrino telemetry',
+          cards: [{ titleWidth: 42, lineWidths: [76, 54], compact: true }],
+        })}</div>`;
+      }
+      if (this.catalogBodyEl) {
+        this.catalogBodyEl.innerHTML = `<tr><td colspan="14">${renderSkeletonCardStack({
+          label: 'Loading multi-messenger blazar catalog',
+          cards: [
+            { titleWidth: 46, lineWidths: [82], compact: true },
+            { titleWidth: 38, lineWidths: [74], compact: true },
+          ],
+        })}</td></tr>`;
+      }
+      if (this.budgetCardEl) {
+        this.budgetCardEl.innerHTML = renderSkeletonLines({
+          label: 'Computing blazar jet power budget',
+          widths: [56, 84, 72, 60],
+          includeTitle: true,
+        });
+      }
     }
     if (!this.benchmarks && this.benchAbortCtrl !== null) {
-      this.refsCardEl.innerHTML = renderSkeletonLines({
-        label: 'Loading blazar and IceCube literature references',
-        widths: [60, 88, 76, 64],
-        includeTitle: true,
-      });
+      if (this.refsCardEl) {
+        this.refsCardEl.innerHTML = renderSkeletonLines({
+          label: 'Loading blazar and IceCube literature references',
+          widths: [60, 88, 76, 64],
+          includeTitle: true,
+        });
+      }
     }
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) this.close();
     });
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      if (!this.destroyed) this.close();
+    });
 
     this.el.querySelector('[data-action="reset"]')?.addEventListener('click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       this.applyPresetDefaults(this.preset);
       void this.fetchAnalysis();
     });
 
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
-      void this.runExport('csv');
+      if (!this.destroyed) void this.runExport('csv');
     });
     this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => {
-      void this.runExport('latex');
+      if (!this.destroyed) void this.runExport('latex');
     });
     this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener('click', () => {
-      void this.runExport('bibtex');
+      if (!this.destroyed) void this.runExport('bibtex');
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab as BlazarTabId;
+        if (this.destroyed) return;
+        const tab = normalizeTabId(btn.dataset.tab);
         if (!tab || tab === this.activeTab) return;
         uisfx.play('click');
         this.setActiveTab(tab);
       });
     });
 
-    this.presetSelect.addEventListener('change', () => {
-      this.preset = this.presetSelect.value as BlazarPresetId;
+    this.presetSelect?.addEventListener('change', () => {
+      if (this.destroyed || !this.presetSelect) return;
+      const next = normalizePresetId(this.presetSelect.value);
+      if (!next) {
+        this.presetSelect.value = this.preset;
+        return;
+      }
+      this.preset = next;
       uisfx.play('click');
       this.applyPresetDefaults(this.preset);
       void this.fetchAnalysis();
     });
 
-    const bindSlider = (param: string, onValue: (val: number) => void) => {
+    const bindSlider = (
+      param: keyof typeof PARAM_BOUNDS,
+      getCurrent: () => number,
+      onValue: (val: number) => void,
+    ) => {
       const input = this.el.querySelector<HTMLInputElement>(`input[data-param="${param}"]`);
       if (!input) return;
+      const [min, max] = PARAM_BOUNDS[param];
       input.addEventListener('input', () => {
-        onValue(parseFloat(input.value));
+        if (this.destroyed) return;
+        const parsed = parseFloat(input.value);
+        if (!Number.isFinite(parsed)) {
+          input.value = String(getCurrent());
+          return;
+        }
+        const clamped = Math.max(min, Math.min(max, parsed));
+        if (clamped !== parsed) {
+          input.value = String(clamped);
+        }
+        onValue(clamped);
         this.syncSliderReadouts();
         this.scheduleFetch();
       });
     };
 
-    bindSlider('redshift', (v) => {
+    bindSlider('redshift', () => this.redshift, (v) => {
       this.redshift = v;
     });
-    bindSlider('gammaBulk', (v) => {
+    bindSlider('gammaBulk', () => this.gammaBulk, (v) => {
       this.gammaBulk = v;
     });
-    bindSlider('thetaV', (v) => {
+    bindSlider('thetaV', () => this.thetaVDeg, (v) => {
       this.thetaVDeg = v;
     });
-    bindSlider('declination', (v) => {
+    bindSlider('declination', () => this.declinationDeg, (v) => {
       this.declinationDeg = v;
     });
-    bindSlider('bField', (v) => {
+    bindSlider('bField', () => this.bFieldG, (v) => {
       this.bFieldG = v;
     });
-    bindSlider('logRBlob', (v) => {
+    bindSlider('logRBlob', () => this.log10RBlob, (v) => {
       this.log10RBlob = v;
     });
-    bindSlider('logGammaB', (v) => {
+    bindSlider('logGammaB', () => this.log10GammaB, (v) => {
       this.log10GammaB = v;
     });
-    bindSlider('logLe', (v) => {
+    bindSlider('logLe', () => this.log10Le, (v) => {
       this.log10Le = v;
     });
-    bindSlider('logUExt', (v) => {
+    bindSlider('logUExt', () => this.log10UExt, (v) => {
       this.log10UExt = v;
     });
-    bindSlider('logLp', (v) => {
+    bindSlider('logLp', () => this.log10Lp, (v) => {
       this.log10Lp = v;
     });
-    bindSlider('logEpMax', (v) => {
+    bindSlider('logEpMax', () => this.log10EpMax, (v) => {
       this.log10EpMax = v;
     });
 
@@ -822,7 +1120,8 @@ export class BlazarNeutrinoModal {
       const input = this.el.querySelector<HTMLInputElement>(`input[data-toggle="${name}"]`);
       if (!input) return;
       input.addEventListener('change', () => {
-        setter(input.checked);
+        if (this.destroyed) return;
+        setter(Boolean(input.checked));
         this.renderActiveTabVisuals();
       });
     };
@@ -842,63 +1141,55 @@ export class BlazarNeutrinoModal {
   }
 
   private applyPresetDefaults(id: BlazarPresetId): void {
-    const spec = this.benchmarks?.presets.find((p) => p.id === id);
+    const validId = normalizePresetId(id);
+    if (!validId) return;
+    const f = FALLBACK_PRESET_PARAMS[validId];
+    const spec = this.benchmarks?.presets.find((p) => p.id === validId);
     if (spec) {
-      this.redshift = spec.redshift;
-      this.declinationDeg = spec.declination_deg;
-      this.gammaBulk = spec.gamma_bulk;
-      this.thetaVDeg = spec.theta_v_deg;
-      this.bFieldG = spec.b_field_g;
-      this.log10RBlob = spec.log10_r_blob_cm;
-      this.log10GammaB = spec.log10_gamma_b;
-      this.electronP1 = spec.electron_p1;
-      this.electronP2 = spec.electron_p2;
-      this.log10Le = spec.log10_l_e_erg_s;
-      this.log10Lp = spec.log10_l_p_erg_s;
-      this.log10EpMax = spec.log10_ep_max_ev;
-      this.log10UExt = spec.log10_u_ext_cgs;
-      this.log10MBh = spec.log10_m_bh_msun;
+      this.redshift = clampFinite(spec.redshift, ...PARAM_BOUNDS.redshift, f[0]);
+      this.declinationDeg = clampFinite(spec.declination_deg, ...PARAM_BOUNDS.declination, f[1]);
+      this.gammaBulk = clampFinite(spec.gamma_bulk, ...PARAM_BOUNDS.gammaBulk, f[2]);
+      this.thetaVDeg = clampFinite(spec.theta_v_deg, ...PARAM_BOUNDS.thetaV, f[3]);
+      this.bFieldG = clampFinite(spec.b_field_g, ...PARAM_BOUNDS.bField, f[4]);
+      this.log10RBlob = clampFinite(spec.log10_r_blob_cm, ...PARAM_BOUNDS.logRBlob, f[5]);
+      this.log10GammaB = clampFinite(spec.log10_gamma_b, ...PARAM_BOUNDS.logGammaB, f[6]);
+      this.electronP1 = clampFinite(spec.electron_p1, ...PARAM_BOUNDS.electronP1, f[7]);
+      this.electronP2 = clampFinite(spec.electron_p2, ...PARAM_BOUNDS.electronP2, f[8]);
+      this.log10Le = clampFinite(spec.log10_l_e_erg_s, ...PARAM_BOUNDS.logLe, f[9]);
+      this.log10Lp = clampFinite(spec.log10_l_p_erg_s, ...PARAM_BOUNDS.logLp, f[10]);
+      this.log10EpMax = clampFinite(spec.log10_ep_max_ev, ...PARAM_BOUNDS.logEpMax, f[11]);
+      this.log10UExt = clampFinite(spec.log10_u_ext_cgs, ...PARAM_BOUNDS.logUExt, f[12]);
+      this.log10MBh = clampFinite(spec.log10_m_bh_msun, ...PARAM_BOUNDS.logMBh, f[13]);
       this.syncControlsToState();
       return;
     }
 
-    const fallback: Record<
-      BlazarPresetId,
-      [number, number, number, number, number, number, number, number, number, number, number, number, number, number]
-    > = {
-      txs0506_056: [0.3365, 5.69, 15.0, 2.2, 0.8, 16.0, 3.6, 2.0, 3.8, 44.35, 46.85, 15.8, -4.2, 8.8],
-      ngc1068_seyfert: [0.0038, -0.01, 1.0, 0.0, 30.0, 13.7, 1.65, 2.1, 3.6, 43.2, 44.45, 14.3, 1.5, 7.2],
-      mrk421_hbl: [0.031, 38.21, 20.0, 2.0, 0.15, 16.1, 5.15, 1.9, 3.9, 43.3, 44.3, 16.0, -7.2, 8.5],
-      '3c279_fsrq': [0.536, -5.79, 18.0, 2.5, 2.0, 16.3, 2.75, 2.0, 3.8, 45.2, 46.8, 16.3, -1.7, 8.9],
-      pks1424_240: [0.604, 23.8, 20.0, 2.2, 0.45, 16.2, 4.35, 2.0, 3.9, 44.75, 47.05, 15.6, -4.5, 8.7],
-    };
-    const f = fallback[id];
-    if (f) {
-      [
-        this.redshift,
-        this.declinationDeg,
-        this.gammaBulk,
-        this.thetaVDeg,
-        this.bFieldG,
-        this.log10RBlob,
-        this.log10GammaB,
-        this.electronP1,
-        this.electronP2,
-        this.log10Le,
-        this.log10Lp,
-        this.log10EpMax,
-        this.log10UExt,
-        this.log10MBh,
-      ] = f;
-      this.syncControlsToState();
-    }
+    [
+      this.redshift,
+      this.declinationDeg,
+      this.gammaBulk,
+      this.thetaVDeg,
+      this.bFieldG,
+      this.log10RBlob,
+      this.log10GammaB,
+      this.electronP1,
+      this.electronP2,
+      this.log10Le,
+      this.log10Lp,
+      this.log10EpMax,
+      this.log10UExt,
+      this.log10MBh,
+    ] = f;
+    this.syncControlsToState();
   }
 
   private syncControlsToState(): void {
-    this.presetSelect.value = this.preset;
+    if (this.presetSelect) {
+      this.presetSelect.value = this.preset;
+    }
     const setSlider = (param: string, val: number) => {
       const inp = this.el.querySelector<HTMLInputElement>(`input[data-param="${param}"]`);
-      if (inp) inp.value = String(val);
+      if (inp && Number.isFinite(val)) inp.value = String(val);
     };
     setSlider('redshift', this.redshift);
     setSlider('gammaBulk', this.gammaBulk);
@@ -919,34 +1210,56 @@ export class BlazarNeutrinoModal {
       const el = this.el.querySelector(`[data-val="${key}"]`);
       if (el) el.innerHTML = html;
     };
-    setVal('redshift', this.redshift < 0.05 ? this.redshift.toFixed(4) : this.redshift.toFixed(3));
-    setVal('gammaBulk', this.gammaBulk.toFixed(1));
-    setVal('thetaV', `${this.thetaVDeg.toFixed(1)}&#176;`);
-    const decVal = Math.abs(this.declinationDeg) < 0.05 ? 0.0 : this.declinationDeg;
-    const decSign = decVal > 0 ? '+' : '';
-    setVal('declination', `${decSign}${decVal.toFixed(1)}&#176;`);
-    setVal('bField', `${this.bFieldG.toFixed(2)} G`);
-    setVal('logRBlob', `${this.log10RBlob.toFixed(2)} cm`);
-    setVal('logGammaB', this.log10GammaB.toFixed(2));
-    setVal('logLe', `${this.log10Le.toFixed(2)} erg/s`);
-    setVal('logUExt', this.log10UExt.toFixed(2));
-    setVal('logLp', `${this.log10Lp.toFixed(2)} erg/s`);
-    setVal('logEpMax', this.log10EpMax.toFixed(2));
+    const zDigits = Number.isFinite(this.redshift) && this.redshift < 0.05 ? 4 : 3;
+    setVal('redshift', safeFixed(this.redshift, zDigits));
+    setVal('gammaBulk', safeFixed(this.gammaBulk, 1));
+    setVal('thetaV', `${safeFixed(this.thetaVDeg, 1)}&#176;`);
+    if (Number.isFinite(this.declinationDeg)) {
+      const decVal = Math.abs(this.declinationDeg) < 0.05 ? 0.0 : this.declinationDeg;
+      const decSign = decVal > 0 ? '+' : '';
+      setVal('declination', `${decSign}${decVal.toFixed(1)}&#176;`);
+    } else {
+      setVal('declination', '\u2014');
+    }
+    setVal('bField', `${safeFixed(this.bFieldG, 2)} G`);
+    setVal('logRBlob', `${safeFixed(this.log10RBlob, 2)} cm`);
+    setVal('logGammaB', safeFixed(this.log10GammaB, 2));
+    setVal('logLe', `${safeFixed(this.log10Le, 2)} erg/s`);
+    setVal('logUExt', safeFixed(this.log10UExt, 2));
+    setVal('logLp', `${safeFixed(this.log10Lp, 2)} erg/s`);
+    setVal('logEpMax', safeFixed(this.log10EpMax, 2));
   }
 
   private setActiveTab(tab: BlazarTabId): void {
-    this.activeTab = tab;
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
+    const validTab = normalizeTabId(tab);
+    if (!validTab || this.destroyed) return;
+    this.activeTab = validTab;
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (btn) => btn.dataset.tab === validTab,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === tab);
+      const active = panel.dataset.panel === validTab;
+      panel.classList.toggle('active', active);
+      panel.setAttribute('aria-hidden', active ? 'false' : 'true');
+      panel.hidden = !active;
     });
-    requestAnimationFrame(() => this.renderActiveTabVisuals());
+    this.cancelScheduledTabRender();
+    if (typeof requestAnimationFrame === 'function') {
+      this.tabRafId = requestAnimationFrame(() => {
+        this.tabRafId = null;
+        if (this.destroyed || !this.openFlag) return;
+        this.renderActiveTabVisuals();
+      });
+    } else if (this.openFlag) {
+      this.renderActiveTabVisuals();
+    }
   }
 
   private attachResizeObserver(): void {
     if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag && this.data) {
+      if (!this.destroyed && this.openFlag && this.data) {
         this.renderActiveTabVisuals();
       }
     });
@@ -960,11 +1273,13 @@ export class BlazarNeutrinoModal {
   }
 
   private scheduleFetch(): void {
+    if (this.destroyed) return;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
     }
     this.fetchTimer = window.setTimeout(() => {
       this.fetchTimer = null;
+      if (this.destroyed || !this.openFlag) return;
       void this.fetchAnalysis();
     }, 90);
   }
@@ -990,35 +1305,53 @@ export class BlazarNeutrinoModal {
   }
 
   private async loadBenchmarks(): Promise<void> {
+    if (this.destroyed) return;
     this.benchAbortCtrl?.abort();
+    this.benchTimer = this.clearTimerHandle(this.benchTimer);
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), BENCHMARKS_TIMEOUT_MS);
+    this.benchTimer = timer;
     this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/blazar-neutrino/benchmarks`, { signal: ctrl.signal });
       if (!res.ok) {
-        if (!this.benchmarks) this.refsCardEl.innerHTML = '';
+        if (!this.destroyed && !this.benchmarks && this.refsCardEl) this.refsCardEl.innerHTML = '';
         return;
       }
-      const bench = (await res.json()) as BlazarBenchmarksBundle;
-      if (ctrl.signal.aborted) return;
+      const raw = await res.json();
+      if (this.destroyed || ctrl.signal.aborted) return;
+      const bench = normalizeBenchmarksBundle(raw);
+      if (!bench) {
+        if (!this.benchmarks && this.refsCardEl) this.refsCardEl.innerHTML = '';
+        return;
+      }
       this.benchmarks = bench;
       this.renderCatalogTab();
     } catch {
-      if (!ctrl.signal.aborted && !this.benchmarks) {
+      if (!this.destroyed && !ctrl.signal.aborted && !this.benchmarks && this.refsCardEl) {
         this.refsCardEl.innerHTML = '';
       }
     } finally {
+      if (this.benchTimer === timer) this.benchTimer = this.clearTimerHandle(timer);
       if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
   }
 
   private async fetchAnalysis(): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
+    this.analysisTimer = this.clearTimerHandle(this.analysisTimer);
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, ANALYSIS_TIMEOUT_MS);
+    this.analysisTimer = timer;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Computing SED...';
+    if (this.statusEl) this.statusEl.textContent = 'Computing SED...';
     this.renderColdSkeletons();
     try {
       const res = await fetch(`${API_BASE}/api/blazar-neutrino/analyze`, {
@@ -1028,64 +1361,100 @@ export class BlazarNeutrinoModal {
         body: JSON.stringify(this.buildApiPayload()),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const json = (await res.json()) as BlazarNeutrinoResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const raw = await res.json();
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const json = normalizeBlazarResult(raw);
+      if (!json) {
+        throw new Error('Malformed analysis response');
+      }
       this.data = json;
-      this.statusEl.textContent = `Ready\u2003${json.elapsed_ms.toFixed(1)} ms`;
+      if (this.statusEl) {
+        this.statusEl.textContent = `Ready\u2003${safeFixed(json.elapsed_ms, 1, '0.0')} ms`;
+      }
       this.renderKpis();
       this.renderCatalogTab();
       this.renderActiveTabVisuals();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
+      if (this.destroyed || seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted && !timedOut) return;
+      if ((err as { name?: string })?.name === 'AbortError' && !timedOut) return;
       if (!this.data) {
-        this.kpiStripEl.innerHTML = '';
-        this.catalogBodyEl.innerHTML = '';
-        this.budgetCardEl.innerHTML = '';
+        if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+        if (this.catalogBodyEl) this.catalogBodyEl.innerHTML = '';
+        if (this.budgetCardEl) this.budgetCardEl.innerHTML = '';
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      this.statusEl.textContent = `Error: ${msg}`;
+      if (this.statusEl) {
+        this.statusEl.textContent = timedOut
+          ? 'Error: Analysis request timed out'
+          : `Error: ${safeErrorMessage(err)}`;
+      }
     } finally {
+      if (this.analysisTimer === timer) this.analysisTimer = this.clearTimerHandle(timer);
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async runExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed) return;
+    this.exportAbortCtrl?.abort();
+    this.exportTimer = this.clearTimerHandle(this.exportTimer);
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+    }, EXPORT_TIMEOUT_MS);
+    this.exportTimer = timer;
     try {
       const res = await fetch(`${API_BASE}/api/blazar-neutrino/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ format, params: this.buildApiPayload() }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const payload = (await res.json()) as { filename: string; content: string };
+      const raw = await res.json();
+      if (this.destroyed || ctrl.signal.aborted) return;
+      if (!isRecord(raw) || typeof raw.filename !== 'string' || typeof raw.content !== 'string') {
+        throw new Error('Malformed export response');
+      }
+      const ext = format === 'latex' ? 'tex' : format === 'bibtex' ? 'bib' : 'csv';
+      const filename = sanitizeExportFilename(raw.filename, `blazar-neutrino.${ext}`);
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
           : format === 'latex'
             ? 'application/x-tex;charset=utf-8'
             : 'application/x-bibtex;charset=utf-8';
-      downloadTextFile(payload.content, payload.filename, mime);
+      downloadTextFile(raw.content, filename, mime);
       uisfx.play('select');
-      this.opts.onNotify?.(`Exported ${payload.filename}`, 'Blazar & IceCube Neutrino Lab');
+      this.opts.onNotify?.(`Exported ${filename}`, 'Blazar & IceCube Neutrino Lab');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed) return;
+      if (ctrl.signal.aborted && !timedOut) return;
+      if ((err as { name?: string })?.name === 'AbortError' && !timedOut) return;
+      const msg = timedOut ? 'Export request timed out' : safeErrorMessage(err);
       this.opts.onNotify?.('Blazar neutrino export failed', msg);
+    } finally {
+      if (this.exportTimer === timer) this.exportTimer = this.clearTimerHandle(timer);
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.kpiStripEl) return;
 
     const badgeSed = this.el.querySelector('[data-badge="sed-badge"]');
     if (badgeSed) {
       badgeSed.textContent = d.is_gamma_opaque_corona
         ? 'Gamma-Opaque Corona'
-        : `${d.blazar_sequence_class}\u2003CD = ${d.compton_dominance.toFixed(2)}`;
+        : `${d.blazar_sequence_class}\u2003CD = ${safeFixed(d.compton_dominance, 2)}`;
     }
     const badgeDop = this.el.querySelector('[data-badge="doppler-badge"]');
     if (badgeDop) {
-      badgeDop.textContent = `\u03b4D = ${d.doppler_delta_d.toFixed(2)}\u2003\u0393 = ${d.gamma_bulk.toFixed(1)}`;
+      badgeDop.textContent = `\u03b4D = ${safeFixed(d.doppler_delta_d, 2)}\u2003\u0393 = ${safeFixed(d.gamma_bulk, 1)}`;
     }
     const badgeNu = this.el.querySelector('[data-badge="nu-badge"]');
     if (badgeNu) {
@@ -1093,52 +1462,74 @@ export class BlazarNeutrinoModal {
     }
     const badgeAeff = this.el.querySelector('[data-badge="aeff-badge"]');
     if (badgeAeff) {
-      const decClean = Math.abs(d.declination_deg) < 0.05 ? 0.0 : d.declination_deg;
-      badgeAeff.textContent = `${d.expected_numu_events_per_yr.toFixed(2)} ev/yr\u2003\u03b4 = ${decClean > 0 ? '+' : ''}${decClean.toFixed(1)}\u00b0`;
+      const decStr = Number.isFinite(d.declination_deg)
+        ? (() => {
+            const decClean = Math.abs(d.declination_deg) < 0.05 ? 0.0 : d.declination_deg;
+            return `${decClean > 0 ? '+' : ''}${decClean.toFixed(1)}\u00b0`;
+          })()
+        : '\u2014';
+      badgeAeff.textContent = `${safeFixed(d.expected_numu_events_per_yr, 2)} ev/yr\u2003\u03b4 = ${decStr}`;
     }
     const badgeSeq = this.el.querySelector('[data-badge="seq-badge"]');
     if (badgeSeq) {
-      badgeSeq.textContent = `${d.blazar_sequence_class}\u2003log \u03bdsync = ${d.log10_nu_sync_pk_hz.toFixed(2)}`;
+      badgeSeq.textContent = `${d.blazar_sequence_class}\u2003log \u03bdsync = ${safeFixed(d.log10_nu_sync_pk_hz, 2)}`;
     }
     const badgeEbl = this.el.querySelector('[data-badge="ebl-badge"]');
     if (badgeEbl) {
-      badgeEbl.textContent = `\u03c4EBL(1 TeV) = ${d.tau_ebl_1tev.toFixed(2)}\u2003z = ${d.redshift < 0.05 ? d.redshift.toFixed(4) : d.redshift.toFixed(3)}`;
+      const zDigits = Number.isFinite(d.redshift) && d.redshift < 0.05 ? 4 : 3;
+      badgeEbl.textContent = `\u03c4EBL(1 TeV) = ${safeFixed(d.tau_ebl_1tev, 2)}\u2003z = ${safeFixed(d.redshift, zDigits)}`;
     }
 
+    const rateVal = Number.isFinite(d.expected_numu_events_per_yr) ? d.expected_numu_events_per_yr : 0;
     const rateClass =
-      d.expected_numu_events_per_yr >= 0.5 ? 'blz-kpi-good' : d.expected_numu_events_per_yr >= 0.1 ? 'blz-kpi-accent' : '';
+      rateVal >= 0.5 ? 'blz-kpi-good' : rateVal >= 0.1 ? 'blz-kpi-accent' : '';
     const opClass = d.is_gamma_opaque_corona ? 'blz-kpi-warn' : '';
+    const rateStr = Number.isFinite(d.expected_numu_events_per_yr)
+      ? d.expected_numu_events_per_yr < 10
+        ? d.expected_numu_events_per_yr.toFixed(3)
+        : d.expected_numu_events_per_yr.toFixed(1)
+      : '\u2014';
+    const tauIntStr = Number.isFinite(d.tau_gg_internal_10gev)
+      ? d.tau_gg_internal_10gev < 100
+        ? d.tau_gg_internal_10gev.toFixed(2)
+        : '>100'
+      : '\u2014';
+    const distStr = Number.isFinite(d.d_l_mpc)
+      ? d.d_l_mpc < 1000
+        ? `${d.d_l_mpc.toFixed(1)} Mpc`
+        : `${(d.d_l_mpc / 1000).toFixed(2)} Gpc`
+      : '\u2014';
 
     this.kpiStripEl.innerHTML = `
       <div class="blz-kpi blz-kpi-accent">
         <div class="blz-kpi-label">Doppler Factor &#948;<sub>D</sub></div>
-        <div class="blz-kpi-val mono">${d.doppler_delta_d.toFixed(2)}</div>
-        <div class="blz-kpi-sub">&#915; = ${d.gamma_bulk.toFixed(1)}\u2003&#952;<sub>v</sub> = ${d.theta_v_deg.toFixed(1)}&#176;</div>
+        <div class="blz-kpi-val mono">${safeFixed(d.doppler_delta_d, 2)}</div>
+        <div class="blz-kpi-sub">&#915; = ${safeFixed(d.gamma_bulk, 1)}\u2003&#952;<sub>v</sub> = ${safeFixed(d.theta_v_deg, 1)}&#176;</div>
       </div>
       <div class="blz-kpi ${rateClass}">
         <div class="blz-kpi-label">IceCube Rate N<sub>&#957;&#956;</sub> / yr</div>
-        <div class="blz-kpi-val mono">${d.expected_numu_events_per_yr < 10 ? d.expected_numu_events_per_yr.toFixed(3) : d.expected_numu_events_per_yr.toFixed(1)} yr<sup>-1</sup></div>
-        <div class="blz-kpi-sub">10 yr: ${d.expected_numu_events_10yr.toFixed(1)}\u2003Peak ${fmtEnergyTev(d.e_nu_peak_tev)}</div>
+        <div class="blz-kpi-val mono">${rateStr} yr<sup>-1</sup></div>
+        <div class="blz-kpi-sub">10 yr: ${safeFixed(d.expected_numu_events_10yr, 1)}\u2003Peak ${fmtEnergyTev(d.e_nu_peak_tev)}</div>
       </div>
       <div class="blz-kpi">
         <div class="blz-kpi-label">Synchrotron Peak &#957;<sub>sync</sub></div>
-        <div class="blz-kpi-val mono">10<sup>${d.log10_nu_sync_pk_hz.toFixed(2)}</sup> Hz</div>
+        <div class="blz-kpi-val mono">10<sup>${safeFixed(d.log10_nu_sync_pk_hz, 2)}</sup> Hz</div>
         <div class="blz-kpi-sub">Class: ${escapeHtml(d.blazar_sequence_class)}</div>
       </div>
       <div class="blz-kpi ${opClass}">
         <div class="blz-kpi-label">Compton Dom. &amp; &#964;<sub>&#947;&#947;</sub></div>
-        <div class="blz-kpi-val mono">CD = ${d.compton_dominance.toFixed(2)}</div>
-        <div class="blz-kpi-sub">&#964;<sub>int</sub>(10 GeV) = ${d.tau_gg_internal_10gev < 100 ? d.tau_gg_internal_10gev.toFixed(2) : '>100'}</div>
+        <div class="blz-kpi-val mono">CD = ${safeFixed(d.compton_dominance, 2)}</div>
+        <div class="blz-kpi-sub">&#964;<sub>int</sub>(10 GeV) = ${tauIntStr}</div>
       </div>
       <div class="blz-kpi">
         <div class="blz-kpi-label">EBL Depth &#964;<sub>EBL</sub>(1 TeV)</div>
-        <div class="blz-kpi-val mono">${d.tau_ebl_1tev.toFixed(2)}</div>
-        <div class="blz-kpi-sub">d<sub>L</sub> = ${d.d_l_mpc < 1000 ? `${d.d_l_mpc.toFixed(1)} Mpc` : `${(d.d_l_mpc / 1000).toFixed(2)} Gpc`}</div>
+        <div class="blz-kpi-val mono">${safeFixed(d.tau_ebl_1tev, 2)}</div>
+        <div class="blz-kpi-sub">d<sub>L</sub> = ${distStr}</div>
       </div>
       <div class="blz-kpi">
         <div class="blz-kpi-label">Jet Power P<sub>jet</sub> / L<sub>Edd</sub></div>
         <div class="blz-kpi-val mono">${fmtSci(d.power_budget.eddington_ratio, 2)}</div>
-        <div class="blz-kpi-sub">P<sub>jet</sub> = 10<sup>${Math.log10(Math.max(1e30, d.power_budget.p_jet_total_erg_s)).toFixed(2)}</sup> erg/s</div>
+        <div class="blz-kpi-sub">P<sub>jet</sub> = 10<sup>${safeLog10FloorFixed(d.power_budget.p_jet_total_erg_s, 1e30, 2)}</sup> erg/s</div>
       </div>
     `;
   }
@@ -1240,6 +1631,7 @@ export class BlazarNeutrinoModal {
         icecube_10yr: th.teal,
       };
       for (const s of d.sensitivities) {
+        if (!Array.isArray(s.points) || s.points.length === 0) continue;
         const col = sensColors[s.id] ?? th.slate;
         ctx.strokeStyle = col;
         ctx.lineWidth = 1.4;
@@ -1247,6 +1639,7 @@ export class BlazarNeutrinoModal {
         ctx.beginPath();
         let started = false;
         for (const p of s.points) {
+          if (!isRecord(p) || !Number.isFinite(p.freq_hz) || !Number.isFinite(p.nu_fnu_cgs)) continue;
           const x = xOf(Math.log10(Math.max(1, p.freq_hz)));
           const y = yOf(Math.log10(Math.max(1e-30, p.nu_fnu_cgs)));
           if (!started) {
@@ -1259,18 +1652,20 @@ export class BlazarNeutrinoModal {
         ctx.stroke();
         ctx.setLineDash([]);
         if (started) {
-          ctx.fillStyle = col;
-          ctx.font = `600 9.5px ${UI_SANS}`;
-          ctx.textAlign = 'center';
           const midPt = s.points[Math.floor(s.points.length / 2)];
-          const mx = xOf(Math.log10(Math.max(1, midPt.freq_hz)));
-          const my = yOf(Math.log10(Math.max(1e-30, midPt.nu_fnu_cgs)));
-          const yOff = s.id === 'fermi_lat' ? 14 : s.id === 'cta_50h' ? 14 : -8;
-          ctx.fillText(
-            s.label,
-            Math.max(padL + 36, Math.min(padL + pw - 40, mx)),
-            Math.max(padT + 14, Math.min(padT + ph - 6, my + yOff)),
-          );
+          if (isRecord(midPt) && Number.isFinite(midPt.freq_hz) && Number.isFinite(midPt.nu_fnu_cgs)) {
+            ctx.fillStyle = col;
+            ctx.font = `600 9.5px ${UI_SANS}`;
+            ctx.textAlign = 'center';
+            const mx = xOf(Math.log10(Math.max(1, midPt.freq_hz)));
+            const my = yOf(Math.log10(Math.max(1e-30, midPt.nu_fnu_cgs)));
+            const yOff = s.id === 'fermi_lat' ? 14 : s.id === 'cta_50h' ? 14 : -8;
+            ctx.fillText(
+              typeof s.label === 'string' ? s.label : '',
+              Math.max(padL + 36, Math.min(padL + pw - 40, mx)),
+              Math.max(padT + 14, Math.min(padT + ph - 6, my + yOff)),
+            );
+          }
         }
       }
     }
@@ -1288,7 +1683,7 @@ export class BlazarNeutrinoModal {
       let started = false;
       for (const pt of d.sed) {
         const v = getter(pt);
-        if (v <= 1e-20) {
+        if (!Number.isFinite(v) || v <= 1e-20 || !Number.isFinite(pt.freq_hz) || pt.freq_hz <= 0) {
           started = false;
           continue;
         }
@@ -1329,7 +1724,12 @@ export class BlazarNeutrinoModal {
     ctx.beginPath();
     let nuStarted = false;
     for (const pt of d.neutrino_spectrum) {
-      if (pt.e2_phi_all_cgs <= 1e-20) {
+      if (
+        !Number.isFinite(pt.e2_phi_all_cgs) ||
+        pt.e2_phi_all_cgs <= 1e-20 ||
+        !Number.isFinite(pt.energy_gev) ||
+        pt.energy_gev <= 0
+      ) {
         nuStarted = false;
         continue;
       }
@@ -1339,6 +1739,10 @@ export class BlazarNeutrinoModal {
         continue;
       }
       const freqHz = (pt.energy_gev * 1.602176634e-3) / 6.62607015e-27;
+      if (!Number.isFinite(freqHz) || freqHz <= 0) {
+        nuStarted = false;
+        continue;
+      }
       const x = xOf(Math.log10(freqHz));
       const y = yOf(lv);
       if (!nuStarted) {
@@ -1433,14 +1837,8 @@ export class BlazarNeutrinoModal {
     const ph1 = Math.max(50, splitY - padT - padB1);
 
     const thMax = 30.0;
-    const maxDelta = Math.max(
-      2.0,
-      ...d.doppler_curve.map((p) => p.delta_d),
-    ) * 1.12;
-    const maxBetaApp = Math.max(
-      1.0,
-      ...d.doppler_curve.map((p) => p.apparent_beta_app),
-    ) * 1.15;
+    const maxDelta = finiteMax(d.doppler_curve, (p) => p.delta_d, 2.0) * 1.12;
+    const maxBetaApp = finiteMax(d.doppler_curve, (p) => p.apparent_beta_app, 1.0) * 1.15;
 
     const xOf = (deg: number) => padL + (deg / thMax) * pw;
     const yDelta = (v: number) => padT + ((maxDelta - v) / maxDelta) * ph1;
@@ -1467,12 +1865,21 @@ export class BlazarNeutrinoModal {
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 2.3;
     ctx.beginPath();
-    d.doppler_curve.forEach((p, idx) => {
+    let dopStarted = false;
+    for (const p of d.doppler_curve) {
+      if (!Number.isFinite(p.theta_deg) || !Number.isFinite(p.delta_d)) {
+        dopStarted = false;
+        continue;
+      }
       const x = xOf(p.theta_deg);
       const y = yDelta(p.delta_d);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!dopStarted) {
+        ctx.moveTo(x, y);
+        dopStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Apparent superluminal speed beta_app(theta)
@@ -1480,40 +1887,51 @@ export class BlazarNeutrinoModal {
     ctx.lineWidth = 1.7;
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
-    d.doppler_curve.forEach((p, idx) => {
+    let betaStarted = false;
+    for (const p of d.doppler_curve) {
+      if (!Number.isFinite(p.theta_deg) || !Number.isFinite(p.apparent_beta_app)) {
+        betaStarted = false;
+        continue;
+      }
       const x = xOf(p.theta_deg);
       const y = yBeta(p.apparent_beta_app);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!betaStarted) {
+        ctx.moveTo(x, y);
+        betaStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.setLineDash([]);
 
     // Active viewing angle marker
-    const curX = xOf(Math.min(thMax, d.theta_v_deg));
-    const curY = yDelta(d.doppler_delta_d);
-    ctx.strokeStyle = th.rose;
-    ctx.lineWidth = 1.3;
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(curX, padT);
-    ctx.lineTo(curX, padT + ph1);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    if (Number.isFinite(d.theta_v_deg) && Number.isFinite(d.doppler_delta_d)) {
+      const curX = xOf(Math.max(0, Math.min(thMax, d.theta_v_deg)));
+      const curY = yDelta(d.doppler_delta_d);
+      ctx.strokeStyle = th.rose;
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(curX, padT);
+      ctx.lineTo(curX, padT + ph1);
+      ctx.stroke();
+      ctx.setLineDash([]);
 
-    ctx.fillStyle = th.rose;
-    ctx.beginPath();
-    ctx.arc(curX, curY, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.fillStyle = th.text;
-    ctx.font = `600 10px ${UI_MONO}`;
-    ctx.textAlign = curX > padL + pw * 0.65 ? 'right' : 'left';
-    const labelOffset = curX > padL + pw * 0.65 ? -8 : 8;
-    ctx.fillText(
-      `\u03b8v=${d.theta_v_deg.toFixed(1)}\u00b0, \u03b4D=${d.doppler_delta_d.toFixed(1)}`,
-      curX + labelOffset,
-      Math.max(padT + 14, curY - 4),
-    );
+      ctx.fillStyle = th.rose;
+      ctx.beginPath();
+      ctx.arc(curX, curY, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = th.text;
+      ctx.font = `600 10px ${UI_MONO}`;
+      ctx.textAlign = curX > padL + pw * 0.65 ? 'right' : 'left';
+      const labelOffset = curX > padL + pw * 0.65 ? -8 : 8;
+      ctx.fillText(
+        `\u03b8v=${d.theta_v_deg.toFixed(1)}\u00b0, \u03b4D=${d.doppler_delta_d.toFixed(1)}`,
+        curX + labelOffset,
+        Math.max(padT + 14, curY - 4),
+      );
+    }
 
     ctx.strokeStyle = th.border;
     ctx.lineWidth = 1.2;
@@ -1570,6 +1988,7 @@ export class BlazarNeutrinoModal {
     const logPMin = 41.0;
     const logPMax = 49.5;
     const xPow = (val: number) => {
+      if (!Number.isFinite(val)) return bL;
       const lv = Math.log10(Math.max(1e38, val));
       const frac = Math.max(0, Math.min(1, (lv - logPMin) / (logPMax - logPMin)));
       return bL + frac * bW;
@@ -1609,11 +2028,10 @@ export class BlazarNeutrinoModal {
       ctx.textAlign = 'right';
       ctx.fillText(lbl, bL - 7, yMid + 3.5);
 
-      const lv = Math.log10(Math.max(1e30, val));
       ctx.fillStyle = th.text;
       ctx.font = `600 9.5px ${UI_MONO}`;
       ctx.textAlign = 'left';
-      ctx.fillText(lv.toFixed(2), Math.min(bL + bW - 28, xEnd + 5), yMid + 3.5);
+      ctx.fillText(safeLog10FloorFixed(val, 1e30, 2), Math.min(bL + bW - 28, xEnd + 5), yMid + 3.5);
     });
   }
 
@@ -1680,7 +2098,7 @@ export class BlazarNeutrinoModal {
       let started = false;
       for (const pt of d.neutrino_spectrum) {
         const v = getter(pt);
-        if (v <= 1e-20) {
+        if (!Number.isFinite(v) || v <= 1e-20 || !Number.isFinite(pt.energy_gev) || pt.energy_gev <= 0) {
           started = false;
           continue;
         }
@@ -1709,17 +2127,31 @@ export class BlazarNeutrinoModal {
 
     // IceCube 10-yr point-source sensitivity
     const icSens = d.sensitivities.find((s) => s.id === 'icecube_10yr');
-    if (icSens && this.showSensitivities) {
+    if (icSens && Array.isArray(icSens.points) && this.showSensitivities) {
       ctx.strokeStyle = th.teal;
       ctx.lineWidth = 1.5;
       ctx.setLineDash([4, 3]);
       ctx.beginPath();
-      icSens.points.forEach((p, idx) => {
+      let icStarted = false;
+      for (const p of icSens.points) {
+        if (
+          !isRecord(p) ||
+          !Number.isFinite(p.energy_gev) ||
+          p.energy_gev <= 0 ||
+          !Number.isFinite(p.nu_fnu_cgs)
+        ) {
+          icStarted = false;
+          continue;
+        }
         const x = xOf(Math.log10(p.energy_gev));
         const y = yOf(Math.log10(Math.max(1e-25, p.nu_fnu_cgs / 3.0)));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!icStarted) {
+          ctx.moveTo(x, y);
+          icStarted = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.setLineDash([]);
     }
@@ -1733,6 +2165,15 @@ export class BlazarNeutrinoModal {
     // Observational IceCube points (TXS 0506+056, NGC 1068, PKS 1424+240)
     if (this.showIcecubeObs) {
       for (const obs of d.neutrino_obs_points) {
+        if (
+          !Number.isFinite(obs.energy_gev) ||
+          obs.energy_gev <= 0 ||
+          !Number.isFinite(obs.e2_phi_numu_cgs) ||
+          !Number.isFinite(obs.e2_phi_err_lo_cgs) ||
+          !Number.isFinite(obs.e2_phi_err_hi_cgs)
+        ) {
+          continue;
+        }
         const isActive = obs.source_id === d.preset_id;
         const col =
           obs.source_id === 'ngc1068_seyfert'
@@ -1880,7 +2321,15 @@ export class BlazarNeutrinoModal {
     ctx.beginPath();
     let started = false;
     for (const pt of d.neutrino_spectrum) {
-      if (pt.a_eff_m2 <= 1e-6) continue;
+      if (
+        !Number.isFinite(pt.a_eff_m2) ||
+        pt.a_eff_m2 <= 1e-6 ||
+        !Number.isFinite(pt.energy_gev) ||
+        pt.energy_gev <= 0
+      ) {
+        started = false;
+        continue;
+      }
       const x = xOf(Math.log10(pt.energy_gev));
       const y = yA(Math.log10(pt.a_eff_m2));
       if (!started) {
@@ -1906,9 +2355,14 @@ export class BlazarNeutrinoModal {
     ctx.fillStyle = th.text;
     ctx.font = `600 10.5px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    const decClean = Math.abs(d.declination_deg) < 0.05 ? 0.0 : d.declination_deg;
+    const decStr = Number.isFinite(d.declination_deg)
+      ? (() => {
+          const decClean = Math.abs(d.declination_deg) < 0.05 ? 0.0 : d.declination_deg;
+          return `${decClean > 0 ? '+' : ''}${decClean.toFixed(1)}\u00b0`;
+        })()
+      : '\u2014';
     ctx.fillText(
-      `IceCube IC86 Effective Area Aeff (m\u00b2) at \u03b4 = ${decClean > 0 ? '+' : ''}${decClean.toFixed(1)}\u00b0`,
+      `IceCube IC86 Effective Area Aeff (m\u00b2) at \u03b4 = ${decStr}`,
       padL + 6,
       tTop - 8,
     );
@@ -1917,10 +2371,7 @@ export class BlazarNeutrinoModal {
     const bTop = splitY + 14;
     const bBot = h - 44;
     const bH = Math.max(50, bBot - bTop);
-    const maxRate = Math.max(
-      1e-4,
-      ...d.neutrino_spectrum.map((p) => p.dn_dlog10e_per_yr),
-    ) * 1.18;
+    const maxRate = finiteMax(d.neutrino_spectrum, (p) => p.dn_dlog10e_per_yr, 1e-4) * 1.18;
     const yR = (v: number) => bTop + ((maxRate - v) / maxRate) * bH;
 
     ctx.strokeStyle = th.grid;
@@ -1945,27 +2396,35 @@ export class BlazarNeutrinoModal {
     ctx.rect(padL, bTop, pw, bH);
     ctx.clip();
 
-    // Shaded area under detection rate curve
-    ctx.fillStyle = th.isLight ? 'rgba(21, 128, 61, 0.18)' : 'rgba(74, 222, 128, 0.18)';
-    ctx.beginPath();
-    ctx.moveTo(xOf(logEMin), bBot);
-    for (const pt of d.neutrino_spectrum) {
-      ctx.lineTo(xOf(Math.log10(pt.energy_gev)), yR(pt.dn_dlog10e_per_yr));
-    }
-    ctx.lineTo(xOf(logEMax), bBot);
-    ctx.closePath();
-    ctx.fill();
+    const validRatePts = d.neutrino_spectrum.filter(
+      (pt) =>
+        Number.isFinite(pt.energy_gev) &&
+        pt.energy_gev > 0 &&
+        Number.isFinite(pt.dn_dlog10e_per_yr),
+    );
+    if (validRatePts.length > 0) {
+      // Shaded area under detection rate curve
+      ctx.fillStyle = th.isLight ? 'rgba(21, 128, 61, 0.18)' : 'rgba(74, 222, 128, 0.18)';
+      ctx.beginPath();
+      ctx.moveTo(xOf(Math.log10(validRatePts[0].energy_gev)), bBot);
+      for (const pt of validRatePts) {
+        ctx.lineTo(xOf(Math.log10(pt.energy_gev)), yR(pt.dn_dlog10e_per_yr));
+      }
+      ctx.lineTo(xOf(Math.log10(validRatePts[validRatePts.length - 1].energy_gev)), bBot);
+      ctx.closePath();
+      ctx.fill();
 
-    ctx.strokeStyle = th.emerald;
-    ctx.lineWidth = 2.3;
-    ctx.beginPath();
-    d.neutrino_spectrum.forEach((pt, idx) => {
-      const x = xOf(Math.log10(pt.energy_gev));
-      const y = yR(pt.dn_dlog10e_per_yr);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+      ctx.strokeStyle = th.emerald;
+      ctx.lineWidth = 2.3;
+      ctx.beginPath();
+      validRatePts.forEach((pt, idx) => {
+        const x = xOf(Math.log10(pt.energy_gev));
+        const y = yR(pt.dn_dlog10e_per_yr);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
     ctx.restore();
 
     ctx.strokeStyle = th.border;
@@ -1999,7 +2458,7 @@ export class BlazarNeutrinoModal {
     ctx.font = `600 10.5px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText(
-      `Differential Rate dN\u03bd\u03bc / dlog10(E)  [Integral = ${d.expected_numu_events_per_yr.toFixed(3)} yr\u207b\u00b9]`,
+      `Differential Rate dN\u03bd\u03bc / dlog10(E)  [Integral = ${safeFixed(d.expected_numu_events_per_yr, 3)} yr\u207b\u00b9]`,
       padL + 6,
       bTop - 4,
     );
@@ -2077,17 +2536,24 @@ export class BlazarNeutrinoModal {
     ctx.clip();
 
     // Ghisellini+17 scatter band + median locus
-    if (d.sequence_track.length > 1) {
+    const validTrack = d.sequence_track.filter(
+      (pt) =>
+        Number.isFinite(pt.log10_nu_sync_pk_hz) &&
+        Number.isFinite(pt.log10_l_pk_hi_erg_s) &&
+        Number.isFinite(pt.log10_l_pk_lo_erg_s) &&
+        Number.isFinite(pt.log10_l_pk_median_erg_s),
+    );
+    if (validTrack.length > 1) {
       ctx.fillStyle = th.isLight ? 'rgba(154, 101, 8, 0.11)' : 'rgba(234, 179, 8, 0.12)';
       ctx.beginPath();
-      d.sequence_track.forEach((pt, idx) => {
+      validTrack.forEach((pt, idx) => {
         const x = xOf(pt.log10_nu_sync_pk_hz);
         const y = yOf(pt.log10_l_pk_hi_erg_s);
         if (idx === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
-      for (let i = d.sequence_track.length - 1; i >= 0; i--) {
-        const pt = d.sequence_track[i];
+      for (let i = validTrack.length - 1; i >= 0; i--) {
+        const pt = validTrack[i];
         ctx.lineTo(xOf(pt.log10_nu_sync_pk_hz), yOf(pt.log10_l_pk_lo_erg_s));
       }
       ctx.closePath();
@@ -2097,7 +2563,7 @@ export class BlazarNeutrinoModal {
       ctx.lineWidth = 1.8;
       ctx.setLineDash([5, 4]);
       ctx.beginPath();
-      d.sequence_track.forEach((pt, idx) => {
+      validTrack.forEach((pt, idx) => {
         const x = xOf(pt.log10_nu_sync_pk_hz);
         const y = yOf(pt.log10_l_pk_median_erg_s);
         if (idx === 0) ctx.moveTo(x, y);
@@ -2115,6 +2581,9 @@ export class BlazarNeutrinoModal {
       HBL: th.cyan,
     };
     for (const pt of d.sequence_catalog) {
+      if (!Number.isFinite(pt.log10_nu_sync_pk_hz) || !Number.isFinite(pt.log10_nu_l_nu_sync_erg_s)) {
+        continue;
+      }
       const x = xOf(pt.log10_nu_sync_pk_hz);
       const y = yOf(pt.log10_nu_l_nu_sync_erg_s);
       const col = clsColor[pt.blazar_class] ?? th.slate;
@@ -2132,29 +2601,31 @@ export class BlazarNeutrinoModal {
       ctx.fillStyle = th.textSec;
       ctx.font = `500 9.5px ${UI_SANS}`;
       ctx.textAlign = 'left';
-      ctx.fillText(pt.name, x + 7, y + 3);
+      ctx.fillText(typeof pt.name === 'string' ? pt.name : '', x + 7, y + 3);
     }
 
     // Active model star marker (clamped cleanly inside plot box)
-    const mx = xOf(Math.max(logNuMin + 0.15, Math.min(logNuMax - 0.15, d.log10_nu_sync_pk_hz)));
-    const my = yOf(
-      Math.max(logLMin + 0.2, Math.min(logLMax - 0.2, d.log10_nu_l_nu_sync_pk_erg_s)),
-    );
-    ctx.fillStyle = th.rose;
-    ctx.strokeStyle = th.panelBg;
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.arc(mx, my, 6.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = th.rose;
-    ctx.font = `700 10px ${UI_SANS}`;
-    ctx.textAlign = mx > padL + pw * 0.65 ? 'right' : 'left';
-    ctx.fillText(
-      `Active Model (${d.blazar_sequence_class})`,
-      mx + (mx > padL + pw * 0.65 ? -10 : 10),
-      my - 8,
-    );
+    if (Number.isFinite(d.log10_nu_sync_pk_hz) && Number.isFinite(d.log10_nu_l_nu_sync_pk_erg_s)) {
+      const mx = xOf(Math.max(logNuMin + 0.15, Math.min(logNuMax - 0.15, d.log10_nu_sync_pk_hz)));
+      const my = yOf(
+        Math.max(logLMin + 0.2, Math.min(logLMax - 0.2, d.log10_nu_l_nu_sync_pk_erg_s)),
+      );
+      ctx.fillStyle = th.rose;
+      ctx.strokeStyle = th.panelBg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(mx, my, 6.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = th.rose;
+      ctx.font = `700 10px ${UI_SANS}`;
+      ctx.textAlign = mx > padL + pw * 0.65 ? 'right' : 'left';
+      ctx.fillText(
+        `Active Model (${d.blazar_sequence_class})`,
+        mx + (mx > padL + pw * 0.65 ? -10 : 10),
+        my - 8,
+      );
+    }
 
     ctx.restore();
 
@@ -2267,7 +2738,10 @@ export class BlazarNeutrinoModal {
       let started = false;
       for (const pt of d.ebl_horizon) {
         const tau = getter(pt);
-        if (tau <= 1e-4) continue;
+        if (!Number.isFinite(tau) || tau <= 1e-4 || !Number.isFinite(pt.energy_gev) || pt.energy_gev <= 0) {
+          started = false;
+          continue;
+        }
         const lt = Math.log10(tau);
         if (lt < logTauMin - 0.5 || lt > logTauMax + 0.5) {
           started = false;
@@ -2293,7 +2767,7 @@ export class BlazarNeutrinoModal {
     drawTauCurve((p) => p.tau_at_source_z, th.emerald, 2.7);
 
     // Mark 1 TeV on active source curve
-    if (d.tau_ebl_1tev > 1e-3) {
+    if (Number.isFinite(d.tau_ebl_1tev) && d.tau_ebl_1tev > 1e-3) {
       const mx = xOf(3.0);
       const my = yOf(Math.log10(d.tau_ebl_1tev));
       if (my >= padT && my <= padT + ph) {
@@ -2342,7 +2816,7 @@ export class BlazarNeutrinoModal {
     ctx.fillText('EBL Optical Depth \u03c4EBL(E, z)', 0, 0);
     ctx.restore();
 
-    const zStr = d.redshift < 0.05 ? d.redshift.toFixed(4) : d.redshift.toFixed(3);
+    const zStr = safeFixed(d.redshift, Number.isFinite(d.redshift) && d.redshift < 0.05 ? 4 : 3);
     const leg: Array<[string, string, number[]]> = [
       [`Active Source (z = ${zStr})`, th.emerald, []],
       ['z = 0.10 (Nearby)', th.cyan, [3, 3]],
@@ -2373,29 +2847,42 @@ export class BlazarNeutrinoModal {
   // -------------------------------------------------------------------------
   private renderCatalogTab(): void {
     const d = this.data;
-    if (d) {
+    if (d && this.catalogBodyEl) {
       this.catalogBodyEl.innerHTML = d.benchmark_scorecard
         .map((row) => {
           const active = row.preset_id === d.preset_id;
-          const sigClass =
-            row.icecube_sigma >= 3.0 ? 'blz-pill-high' : 'blz-pill-low';
-          const decSign = row.declination_deg >= 0 ? '+' : '';
+          const sigVal = Number.isFinite(row.icecube_sigma) ? row.icecube_sigma : 0;
+          const sigClass = sigVal >= 3.0 ? 'blz-pill-high' : 'blz-pill-low';
+          const decStr = Number.isFinite(row.declination_deg)
+            ? `${row.declination_deg >= 0 ? '+' : ''}${row.declination_deg.toFixed(1)}&#176;`
+            : '\u2014';
+          const zDigits = Number.isFinite(row.redshift) && row.redshift < 0.05 ? 4 : 3;
+          const distStr = Number.isFinite(row.d_l_mpc)
+            ? row.d_l_mpc < 1000
+              ? row.d_l_mpc.toFixed(1)
+              : `${(row.d_l_mpc / 1000).toFixed(2)} G`
+            : '\u2014';
+          const tauIntStr = Number.isFinite(row.tau_gg_int_10gev)
+            ? row.tau_gg_int_10gev < 100
+              ? row.tau_gg_int_10gev.toFixed(2)
+              : '>100'
+            : '\u2014';
           return `
-            <tr class="blz-row-click ${active ? 'blz-row-highlight' : ''}" data-load-preset="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${active}">
-              <td><strong>${escapeHtml(row.name)}</strong></td>
-              <td>${escapeHtml(row.source_class)}</td>
-              <td class="mono">${row.redshift < 0.05 ? row.redshift.toFixed(4) : row.redshift.toFixed(3)}</td>
-              <td class="mono">${decSign}${row.declination_deg.toFixed(1)}&#176;</td>
-              <td class="mono">${row.d_l_mpc < 1000 ? row.d_l_mpc.toFixed(1) : `${(row.d_l_mpc / 1000).toFixed(2)} G`}</td>
-              <td class="mono">${row.delta_d.toFixed(1)}</td>
-              <td class="mono">${row.log10_nu_sync_pk_hz.toFixed(2)}</td>
-              <td class="mono">${row.compton_dominance.toFixed(2)}</td>
-              <td class="mono">${row.tau_gg_int_10gev < 100 ? row.tau_gg_int_10gev.toFixed(2) : '>100'}</td>
-              <td class="mono">${row.tau_ebl_1tev.toFixed(2)}</td>
+            <tr class="blz-row-click ${active ? 'blz-row-highlight' : ''}" data-load-preset="${escapeHtml(typeof row.preset_id === 'string' ? row.preset_id : '')}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${active}">
+              <td><strong>${escapeHtml(typeof row.name === 'string' ? row.name : '')}</strong></td>
+              <td>${escapeHtml(typeof row.source_class === 'string' ? row.source_class : '')}</td>
+              <td class="mono">${safeFixed(row.redshift, zDigits)}</td>
+              <td class="mono">${decStr}</td>
+              <td class="mono">${distStr}</td>
+              <td class="mono">${safeFixed(row.delta_d, 1)}</td>
+              <td class="mono">${safeFixed(row.log10_nu_sync_pk_hz, 2)}</td>
+              <td class="mono">${safeFixed(row.compton_dominance, 2)}</td>
+              <td class="mono">${tauIntStr}</td>
+              <td class="mono">${safeFixed(row.tau_ebl_1tev, 2)}</td>
               <td class="mono">${fmtEnergyTev(row.e_nu_peak_tev)}</td>
-              <td class="mono">${row.expected_nu_events_per_yr.toFixed(3)}</td>
-              <td><span class="blz-sig-pill ${sigClass}">${row.icecube_sigma.toFixed(1)}&#963;</span></td>
-              <td class="mono">${row.log10_p_jet_erg_s.toFixed(2)}</td>
+              <td class="mono">${safeFixed(row.expected_nu_events_per_yr, 3)}</td>
+              <td><span class="blz-sig-pill ${sigClass}">${safeFixed(row.icecube_sigma, 1)}&#963;</span></td>
+              <td class="mono">${safeFixed(row.log10_p_jet_erg_s, 2)}</td>
             </tr>
           `;
         })
@@ -2403,7 +2890,8 @@ export class BlazarNeutrinoModal {
 
       this.catalogBodyEl.querySelectorAll<HTMLTableRowElement>('[data-load-preset]').forEach((tr) => {
         const activate = () => {
-          const id = tr.dataset.loadPreset as BlazarPresetId;
+          if (this.destroyed) return;
+          const id = normalizePresetId(tr.dataset.loadPreset);
           if (!id) return;
           this.preset = id;
           uisfx.play('click');
@@ -2418,7 +2906,9 @@ export class BlazarNeutrinoModal {
           }
         });
       });
+    }
 
+    if (d && this.budgetCardEl) {
       const pb = d.power_budget;
       this.budgetCardEl.innerHTML = `
         <div class="blz-diag-head">
@@ -2428,15 +2918,15 @@ export class BlazarNeutrinoModal {
         <div class="blz-diag-grid">
           <div class="blz-diag-stat">
             <span class="blz-diag-k">Magnetic Poynting Power P<sub>B</sub></span>
-            <span class="blz-diag-v mono">10<sup>${Math.log10(Math.max(1e30, pb.p_b_erg_s)).toFixed(2)}</sup> erg/s</span>
+            <span class="blz-diag-v mono">10<sup>${safeLog10FloorFixed(pb.p_b_erg_s, 1e30, 2)}</sup> erg/s</span>
           </div>
           <div class="blz-diag-stat">
             <span class="blz-diag-k">Relativistic Electron Power P<sub>e</sub></span>
-            <span class="blz-diag-v mono">10<sup>${Math.log10(Math.max(1e30, pb.p_e_erg_s)).toFixed(2)}</sup> erg/s</span>
+            <span class="blz-diag-v mono">10<sup>${safeLog10FloorFixed(pb.p_e_erg_s, 1e30, 2)}</sup> erg/s</span>
           </div>
           <div class="blz-diag-stat">
             <span class="blz-diag-k">Relativistic Proton Power P<sub>p</sub></span>
-            <span class="blz-diag-v mono">10<sup>${Math.log10(Math.max(1e30, pb.p_p_erg_s)).toFixed(2)}</sup> erg/s</span>
+            <span class="blz-diag-v mono">10<sup>${safeLog10FloorFixed(pb.p_p_erg_s, 1e30, 2)}</sup> erg/s</span>
           </div>
           <div class="blz-diag-stat">
             <span class="blz-diag-k">Baryonic Loading &#958;<sub>p</sub> = L<sub>p</sub> / L<sub>e</sub></span>
@@ -2462,6 +2952,7 @@ export class BlazarNeutrinoModal {
       `;
     }
 
+    if (!this.refsCardEl) return;
     const refs = this.benchmarks?.bibtex_refs ?? [];
     if (!this.benchmarks && this.benchAbortCtrl !== null && refs.length === 0) {
       this.refsCardEl.innerHTML = renderSkeletonLines({
@@ -2480,7 +2971,7 @@ export class BlazarNeutrinoModal {
           .map(
             (r) => `
           <div class="blz-ref-item">
-            <strong>[${escapeHtml(r.key)}]</strong>${escapeHtml(r.citation)}
+            <strong>[${escapeHtml(typeof r.key === 'string' ? r.key : '')}]</strong> ${escapeHtml(typeof r.citation === 'string' ? r.citation : '')}
           </div>
         `,
           )
