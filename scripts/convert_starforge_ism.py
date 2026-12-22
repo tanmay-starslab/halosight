@@ -13,8 +13,9 @@ freely available for use by the astrophysics community; please just remember to 
 papers if you use these for your own work." Papers: Grudić et al. (2021), MNRAS 506, 2199,
 doi:10.1093/mnras/stab1347; Guszejnov et al. (2022), MNRAS 515, 4929, doi:10.1093/mnras/stac2060.
 
-Units come from the snapshot header (UnitLength_In_CGS, UnitMass_In_CGS, UnitVelocity_In_CGS: the
-runs use 3.09e18 cm, 1.99e33 g and 1 m/s) and, for the magnetic field, from the run's params.txt
+Units come from the snapshot header (UnitLength_In_CGS, UnitMass_In_CGS, UnitVelocity_In_CGS: about
+one parsec, one solar mass and 1 m/s; the exact values differ between code versions and are
+recorded in the manifest) and, for the magnetic field, from the run's params.txt
 (UnitMagneticField_in_gauss, 1e4: the stored field is in tesla). Field meanings are quoted from the
 STARFORGE documentation page "Snapshot data fields" (starforge-tools `data.rst`).
   x, y, z    = Coordinates - cutout centre, in kpc
@@ -510,9 +511,10 @@ def convert(snapshot_path: Path, out_dir: Path, object_id: str, params_path: Pat
             "gas only: sink (star) particles, radiation fields and dust temperature are not carried",
             "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
             "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
-            "hydrogen mass fraction follows the run's abundances (about 0.72 at solar metallicity), not 0.76",
-            "length and mass units are the header values 3.09e18 cm and 1.99e33 g, 0.14 and 0.08 per cent "
-            "above the IAU parsec and solar mass",
+            f"hydrogen mass fraction follows the run's abundances (mass-weighted {float(np.average(x_h, weights=m64)):.4f} "
+            "here), not 0.76",
+            f"length and mass units are the snapshot header values ({ul:g} cm, {um:g} g), close to but not exactly "
+            "the IAU parsec and nominal solar mass",
         ],
         "viz": ({"manifest": "viz/manifest_v2.json", "levels": vizm["gas"]["levels"], "n": N_GRID,
                  "fields": list(vizm["gas"]["fields"])} if vizm else None),
