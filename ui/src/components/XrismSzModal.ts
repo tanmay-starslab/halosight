@@ -1394,7 +1394,7 @@ export class XrismSzModal {
         {
           label: formatMathHtml('Mass Bias $1 - b_{500}$'),
           value: safeFixed(h.one_minus_b_500, 3),
-          sub: formatMathHtml(`$b_{\\rm HSE} = ${safePct(h.b_hse_500, 1).replace('%', '\\%')}$ at $R_{500}$`),
+          sub: formatMathHtml(`$b_{\\rm HSE} = ${safePct(h.b_hse_500, 1).replace(/%/g, '\\%')}$ at $R_{500}$`),
         },
         {
           label: formatMathHtml('True Mass $M_{500,\\rm true}$'),
@@ -1488,7 +1488,7 @@ export class XrismSzModal {
           <td><strong>${escapeHtml(String(t.cluster ?? ''))}</strong></td>
           <td>${escapeHtml(String(t.mission ?? ''))}</td>
           <td class="mono">${safeFixed(t.sigma_turb_kms, 0)} &plusmn; ${safeFixed(t.sigma_turb_err_kms, 0)}</td>
-          <td class="mono">${formatMathHtml(`$P_{\\rm NT}/P_{\\rm tot} = ${safePct(t.p_nt_over_p_tot, 1).replace('%', '\\%')}$`)}</td>
+          <td class="mono">${formatMathHtml(`$P_{\\rm NT}/P_{\\rm tot} = ${safePct(t.p_nt_over_p_tot, 1).replace(/%/g, '\\%')}$`)}</td>
           <td>${escapeHtml(String(t.reference ?? ''))}</td>
         </tr>`);
     }
