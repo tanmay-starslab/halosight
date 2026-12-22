@@ -346,6 +346,38 @@ pub struct ProjectTemplateEntry {
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
+const MAX_PROJECT_TAGS: usize = 128;
+const MAX_PROJECT_IONS: usize = 64;
+const MAX_PROJECT_ID_CHARS: usize = 160;
+const MAX_PROJECT_SCHEMA_CHARS: usize = 32;
+const MAX_PROJECT_META_CHARS: usize = 64;
+const MAX_PROJECT_TAG_CHARS: usize = 64;
+const MAX_PROJECT_ION_CHARS: usize = 32;
+const MAX_PROJECT_FINGERPRINT_CHARS: usize = 128;
+const MAX_ERROR_VALUE_CHARS: usize = 32;
+const MAX_DEEPLINK_QUERY_BYTES: usize = 8192;
+const MAX_DEEPLINK_PARAMS: usize = 64;
+const MAX_DEEPLINK_VALUE_BYTES: usize = 512;
+
+#[inline]
+fn has_nul_or_control(value: &str) -> bool {
+    value.contains('\0') || value.trim().chars().any(char::is_control)
+}
+
+#[inline]
+fn has_path_traversal(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\')
+}
+
+#[inline]
+fn sanitize_bibtex_value(value: &str) -> String {
+    value
+        .chars()
+        .filter(|&c| !c.is_control() && !matches!(c, '{' | '}' | '\\'))
+        .collect()
+}
+
 /// Deterministic 64-bit FNV-1a hex digest (`16` lowercase hex characters).
 pub fn fnv1a_64_hex(bytes: &[u8]) -> String {
     const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
@@ -355,26 +387,28 @@ pub fn fnv1a_64_hex(bytes: &[u8]) -> String {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(FNV_PRIME);
     }
-    let mut out = [0u8; 16];
-    for (i, byte) in hash.to_be_bytes().into_iter().enumerate() {
-        out[2 * i] = HEX_LOWER[(byte >> 4) as usize];
-        out[2 * i + 1] = HEX_LOWER[(byte & 0x0F) as usize];
+    let mut out = String::with_capacity(16);
+    for byte in hash.to_be_bytes() {
+        out.push(HEX_LOWER[(byte >> 4) as usize] as char);
+        out.push(HEX_LOWER[(byte & 0x0F) as usize] as char);
     }
-    String::from_utf8(out.to_vec()).expect("16 lowercase ASCII hex bytes")
+    out
 }
 
 #[inline]
 fn push_len_prefixed(buf: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
-    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(bytes);
 }
 
 #[inline]
 fn push_len_prefixed_ascii_lower(buf: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
-    buf.reserve(4 + bytes.len());
-    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+    buf.reserve(4usize.saturating_add(bytes.len()));
+    buf.extend_from_slice(&len.to_le_bytes());
     for &b in bytes {
         buf.push(b.to_ascii_lowercase());
     }
@@ -389,7 +423,7 @@ impl std::fmt::Write for StackFloatBuf {
     #[inline]
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
         let b = s.as_bytes();
-        let end = self.len + b.len();
+        let end = self.len.checked_add(b.len()).ok_or(std::fmt::Error)?;
         if end > self.bytes.len() {
             return Err(std::fmt::Error);
         }
@@ -453,7 +487,8 @@ fn canonical_semantic_bytes(bundle: &CgsProjectBundle) -> Vec<u8> {
     buf.push(u8::from(bundle.sightline.enabled));
     push_canonical_float(&mut buf, bundle.sightline.impact_kpc);
     push_canonical_float(&mut buf, bundle.sightline.angle_deg);
-    buf.extend_from_slice(&(bundle.sightline.ions.len() as u32).to_le_bytes());
+    let ions_len = u32::try_from(bundle.sightline.ions.len()).unwrap_or(u32::MAX);
+    buf.extend_from_slice(&ions_len.to_le_bytes());
     for ion in &bundle.sightline.ions {
         push_len_prefixed(&mut buf, ion.trim());
     }
@@ -490,7 +525,8 @@ fn canonical_semantic_bytes(bundle: &CgsProjectBundle) -> Vec<u8> {
                 unique_len += 1;
             }
         }
-        buf.extend_from_slice(&(unique_len as u32).to_le_bytes());
+        let tag_count = u32::try_from(unique_len).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&tag_count.to_le_bytes());
         for &tag in &active[..unique_len] {
             push_len_prefixed(&mut buf, tag);
         }
@@ -504,7 +540,8 @@ fn canonical_semantic_bytes(bundle: &CgsProjectBundle) -> Vec<u8> {
         }
         sorted_tags.sort_unstable();
         sorted_tags.dedup();
-        buf.extend_from_slice(&(sorted_tags.len() as u32).to_le_bytes());
+        let tag_count = u32::try_from(sorted_tags.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&tag_count.to_le_bytes());
         for tag in sorted_tags {
             push_len_prefixed(&mut buf, tag);
         }
@@ -540,13 +577,9 @@ fn append_percent_encoded(out: &mut String, raw: &str) {
         if safe {
             out.push(b as char);
         } else {
-            let esc = [
-                b'%',
-                HEX_UPPER[(b >> 4) as usize],
-                HEX_UPPER[(b & 0x0F) as usize],
-            ];
-            let s = std::str::from_utf8(&esc).expect("ASCII percent escape");
-            out.push_str(s);
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
         }
     }
 }
@@ -634,16 +667,36 @@ pub fn build_deeplink_query(bundle: &CgsProjectBundle) -> String {
 
 /// Parse a compact deep-link query string back into [`DeepLinkParams`].
 pub fn parse_deeplink_query(query: &str) -> DeepLinkParams {
-    let cleaned = query
-        .trim()
+    let trimmed_query = query.trim();
+    if trimmed_query.is_empty() || trimmed_query.len() > MAX_DEEPLINK_QUERY_BYTES {
+        return DeepLinkParams::default();
+    }
+    let cleaned = trimmed_query
         .split('#')
         .next()
         .unwrap_or("")
         .split('?')
         .next_back()
         .unwrap_or("");
+    let decode_safe = |raw_val: &str, block_parent_traversal: bool| -> Option<String> {
+        if raw_val.is_empty() || raw_val.len() > MAX_DEEPLINK_VALUE_BYTES {
+            return None;
+        }
+        let val = percent_decode_component(raw_val);
+        if val.chars().any(char::is_control) {
+            return None;
+        }
+        let trimmed = val.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > MAX_PROJECT_ID_CHARS {
+            return None;
+        }
+        if block_parent_traversal && (trimmed.contains("..") || trimmed.contains('\\')) {
+            return None;
+        }
+        Some(trimmed.to_string())
+    };
     let mut out = DeepLinkParams::default();
-    for part in cleaned.split('&') {
+    for part in cleaned.split('&').take(MAX_DEEPLINK_PARAMS) {
         if part.is_empty() {
             continue;
         }
@@ -657,41 +710,34 @@ pub fn parse_deeplink_query(query: &str) -> DeepLinkParams {
             continue;
         }
         if key.eq_ignore_ascii_case("mode") || key.eq_ignore_ascii_case("uimode") {
-            let val = percent_decode_component(raw_val);
-            if !val.is_empty() {
+            if let Some(val) = decode_safe(raw_val, false) {
                 out.mode = Some(val);
             }
         } else if key.eq_ignore_ascii_case("theme") {
-            let val = percent_decode_component(raw_val);
-            if !val.is_empty() {
+            if let Some(val) = decode_safe(raw_val, false) {
                 out.theme = Some(val);
             }
         } else if key.eq_ignore_ascii_case("layer") || key.eq_ignore_ascii_case("field") {
-            let val = percent_decode_component(raw_val);
-            if !val.is_empty() {
+            if let Some(val) = decode_safe(raw_val, false) {
                 out.layer = Some(val);
             }
         } else if key.eq_ignore_ascii_case("palette") || key.eq_ignore_ascii_case("colormap") {
-            let val = percent_decode_component(raw_val);
-            if !val.is_empty() {
+            if let Some(val) = decode_safe(raw_val, false) {
                 out.palette = Some(val);
             }
         } else if key.eq_ignore_ascii_case("dataset")
             || key.eq_ignore_ascii_case("obj")
             || key.eq_ignore_ascii_case("object")
         {
-            let val = percent_decode_component(raw_val);
-            if !val.is_empty() {
+            if let Some(val) = decode_safe(raw_val, true) {
                 out.dataset = Some(val);
             }
         } else if key.eq_ignore_ascii_case("lab") || key.eq_ignore_ascii_case("modal") {
-            let val = percent_decode_component(raw_val);
-            if !val.is_empty() {
+            if let Some(val) = decode_safe(raw_val, true) {
                 out.lab = Some(val);
             }
         } else if key.eq_ignore_ascii_case("preset") {
-            let val = percent_decode_component(raw_val);
-            if !val.is_empty() {
+            if let Some(val) = decode_safe(raw_val, true) {
                 out.preset = Some(val);
             }
         }
@@ -700,6 +746,9 @@ pub fn parse_deeplink_query(query: &str) -> DeepLinkParams {
 }
 
 fn wrap_deg_360(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
     let m = v.rem_euclid(360.0);
     if (m - 360.0).abs() < 1e-9 || m.abs() < 1e-12 {
         0.0
@@ -923,18 +972,22 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
 
 /// HaloSight `@software` BibTeX entry; `note` carries the project fingerprint when there is one.
 pub fn halosight_software_bibtex(app_version: &str, note: Option<&str>) -> String {
+    let clean_version = sanitize_bibtex_value(app_version);
+    let ver_key: String = clean_version
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
     let note_line = note
-        .map(|n| format!(",\n  note    = {{{n}}}"))
+        .map(|n| format!(",\n  note    = {{{}}}", sanitize_bibtex_value(n)))
         .unwrap_or_default();
     format!(
         r#"@software{{HaloSight_v{ver_key},
   author  = {{Singh, Tanmay}},
   title   = "{{HaloSight: Interactive Multi-Scale Astrophysical Volume Visualization and Synthetic Spectroscopy Workstation}}",
-  version = {{{app_version}}},
+  version = {{{clean_version}}},
   year    = 2026,
   url     = {{https://github.com/tanmay-starslab/halosight}}{note_line}
 }}"#,
-        ver_key = app_version.replace('.', "_"),
     )
 }
 
@@ -1106,73 +1159,213 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
 
     // 1. Schema version compatibility check
     let raw_schema = bundle.schema_version.trim();
-    let schema_compatible = matches!(raw_schema, "1.0" | "1" | "1.0.0" | "");
-    let norm_schema = if raw_schema.is_empty() {
+    let schema_bad_chars = has_nul_or_control(&bundle.schema_version);
+    let schema_too_long = raw_schema.chars().count() > MAX_PROJECT_SCHEMA_CHARS;
+    if schema_bad_chars {
+        errors.push("Invalid schema_version: NUL or control characters are not permitted.".to_string());
+    }
+    if schema_too_long {
+        errors.push(format!(
+            "Invalid schema_version: exceeds maximum length ({MAX_PROJECT_SCHEMA_CHARS} chars)."
+        ));
+    }
+    let schema_compatible =
+        !schema_bad_chars && !schema_too_long && matches!(raw_schema, "1.0" | "1" | "1.0.0" | "");
+    let norm_schema = if schema_bad_chars || schema_too_long {
+        truncate_chars(raw_schema, MAX_PROJECT_SCHEMA_CHARS)
+            .replace('\0', "")
+    } else if raw_schema.is_empty() {
         warnings.push("Missing schema_version; defaulted to 1.0.".to_string());
         PROJECT_BUNDLE_SCHEMA_VERSION.to_string()
     } else if schema_compatible {
         PROJECT_BUNDLE_SCHEMA_VERSION.to_string()
     } else {
         errors.push(format!(
-            "Unsupported project bundle schema_version '{raw_schema}' (supported: '{PROJECT_BUNDLE_SCHEMA_VERSION}')."
+            "Unsupported project bundle schema_version '{}' (supported: '{PROJECT_BUNDLE_SCHEMA_VERSION}').",
+            truncate_chars(raw_schema, MAX_ERROR_VALUE_CHARS)
         ));
         raw_schema.to_string()
     };
 
-    let norm_app_version = if bundle.app_version.trim().is_empty() {
+    let norm_app_version = if has_nul_or_control(&bundle.app_version) {
+        errors.push("Invalid app_version: NUL or control characters are not permitted.".to_string());
+        ENGINE_VERSION.to_string()
+    } else if bundle.app_version.trim().chars().count() > MAX_PROJECT_META_CHARS {
+        errors.push(format!(
+            "Invalid app_version: exceeds maximum length ({MAX_PROJECT_META_CHARS} chars)."
+        ));
+        bundle
+            .app_version
+            .trim()
+            .chars()
+            .take(MAX_PROJECT_META_CHARS)
+            .collect()
+    } else if bundle.app_version.trim().is_empty() {
         ENGINE_VERSION.to_string()
     } else {
         bundle.app_version.trim().to_string()
     };
 
-    let norm_title = if bundle.title.trim().is_empty() {
+    let title_clean = if bundle.title.contains('\0') {
+        errors.push("Invalid title: contains NUL byte.".to_string());
+        bundle.title.replace('\0', "")
+    } else {
+        bundle.title
+    };
+    let norm_title = if title_clean.trim().is_empty() {
         warnings.push("Empty project title; defaulted to 'Untitled HaloSight Project'.".to_string());
         default_title()
     } else {
-        bundle.title.trim().chars().take(160).collect()
+        title_clean.trim().chars().take(160).collect()
     };
 
-    let norm_author: String = bundle.author.trim().chars().take(120).collect();
-    let norm_notes: String = bundle.notes.trim().chars().take(4000).collect();
-    let norm_created = if bundle.created_utc.trim().is_empty() {
+    let author_clean = if bundle.author.contains('\0') {
+        errors.push("Invalid author: contains NUL byte.".to_string());
+        bundle.author.replace('\0', "")
+    } else {
+        bundle.author
+    };
+    let norm_author: String = author_clean.trim().chars().take(120).collect();
+
+    let notes_clean = if bundle.notes.contains('\0') {
+        errors.push("Invalid notes: contains NUL byte.".to_string());
+        bundle.notes.replace('\0', "")
+    } else {
+        bundle.notes
+    };
+    let norm_notes: String = notes_clean.trim().chars().take(4000).collect();
+
+    let norm_created = if has_nul_or_control(&bundle.created_utc) {
+        errors.push("Invalid created_utc: NUL or control characters are not permitted.".to_string());
+        default_created_utc()
+    } else if bundle.created_utc.trim().chars().count() > MAX_PROJECT_META_CHARS {
+        errors.push(format!(
+            "Invalid created_utc: exceeds maximum length ({MAX_PROJECT_META_CHARS} chars)."
+        ));
+        bundle
+            .created_utc
+            .trim()
+            .chars()
+            .take(MAX_PROJECT_META_CHARS)
+            .collect()
+    } else if bundle.created_utc.trim().is_empty() {
         default_created_utc()
     } else {
         bundle.created_utc.trim().to_string()
     };
 
     // 2. UI Mode & Theme
-    let raw_mode = bundle.ui_mode.trim().to_ascii_lowercase();
-    let norm_ui_mode = if VALID_UI_MODES.contains(&raw_mode.as_str()) {
-        raw_mode
-    } else {
-        warnings.push(format!(
-            "Unrecognized ui_mode '{}'; normalized to 'research'.",
-            bundle.ui_mode
+    let norm_ui_mode = if has_nul_or_control(&bundle.ui_mode) {
+        errors.push("Invalid ui_mode: NUL or control characters are not permitted.".to_string());
+        "research".to_string()
+    } else if bundle.ui_mode.trim().chars().count() > MAX_PROJECT_SCHEMA_CHARS {
+        errors.push(format!(
+            "Invalid ui_mode: exceeds maximum length ({MAX_PROJECT_SCHEMA_CHARS} chars)."
         ));
         "research".to_string()
+    } else {
+        let raw_mode = bundle.ui_mode.trim().to_ascii_lowercase();
+        if VALID_UI_MODES.contains(&raw_mode.as_str()) {
+            raw_mode
+        } else {
+            warnings.push(format!(
+                "Unrecognized ui_mode '{}'; normalized to 'research'.",
+                truncate_chars(bundle.ui_mode.trim(), MAX_ERROR_VALUE_CHARS)
+            ));
+            "research".to_string()
+        }
     };
 
-    let raw_theme = bundle.theme.trim().to_ascii_lowercase();
-    let norm_theme = if VALID_THEMES.contains(&raw_theme.as_str()) {
-        raw_theme
-    } else {
-        warnings.push(format!(
-            "Unrecognized theme '{}'; normalized to 'dark'.",
-            bundle.theme
+    let norm_theme = if has_nul_or_control(&bundle.theme) {
+        errors.push("Invalid theme: NUL or control characters are not permitted.".to_string());
+        "dark".to_string()
+    } else if bundle.theme.trim().chars().count() > MAX_PROJECT_SCHEMA_CHARS {
+        errors.push(format!(
+            "Invalid theme: exceeds maximum length ({MAX_PROJECT_SCHEMA_CHARS} chars)."
         ));
         "dark".to_string()
+    } else {
+        let raw_theme = bundle.theme.trim().to_ascii_lowercase();
+        if VALID_THEMES.contains(&raw_theme.as_str()) {
+            raw_theme
+        } else {
+            warnings.push(format!(
+                "Unrecognized theme '{}'; normalized to 'dark'.",
+                truncate_chars(bundle.theme.trim(), MAX_ERROR_VALUE_CHARS)
+            ));
+            "dark".to_string()
+        }
     };
 
     // 3. Dataset validation & clamping
-    let norm_dataset_id = bundle.dataset.id.trim().to_string();
-    if norm_dataset_id.is_empty() {
-        errors.push("Missing dataset.id; a project bundle must name the dataset it was made from.".to_string());
-    }
-    let norm_sim_code = bundle.dataset.simulation_code.trim().to_string();
-    if norm_sim_code.is_empty() {
-        warnings.push("Missing dataset.simulation_code; no simulation suite is cited.".to_string());
-    }
-    let norm_halo_id = if bundle.dataset.halo_id.trim().is_empty() {
+    let norm_dataset_id = if has_nul_or_control(&bundle.dataset.id) {
+        errors.push("Invalid dataset.id: NUL or control characters are not permitted.".to_string());
+        String::new()
+    } else if has_path_traversal(&bundle.dataset.id) {
+        errors.push(
+            "Invalid dataset.id: path traversal ('..') and slashes are not permitted.".to_string(),
+        );
+        String::new()
+    } else {
+        let trimmed = bundle.dataset.id.trim();
+        if trimmed.is_empty() {
+            errors.push(
+                "Missing dataset.id; a project bundle must name the dataset it was made from."
+                    .to_string(),
+            );
+            String::new()
+        } else if trimmed.chars().count() > MAX_PROJECT_ID_CHARS {
+            errors.push(format!(
+                "Invalid dataset.id: exceeds maximum length ({MAX_PROJECT_ID_CHARS} chars)."
+            ));
+            trimmed.chars().take(MAX_PROJECT_ID_CHARS).collect()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let norm_sim_code = if has_nul_or_control(&bundle.dataset.simulation_code) {
+        errors.push(
+            "Invalid dataset.simulation_code: NUL or control characters are not permitted."
+                .to_string(),
+        );
+        String::new()
+    } else if bundle.dataset.simulation_code.trim().chars().count() > MAX_PROJECT_ID_CHARS {
+        errors.push(format!(
+            "Invalid dataset.simulation_code: exceeds maximum length ({MAX_PROJECT_ID_CHARS} chars)."
+        ));
+        bundle
+            .dataset
+            .simulation_code
+            .trim()
+            .chars()
+            .take(MAX_PROJECT_ID_CHARS)
+            .collect()
+    } else {
+        let trimmed = bundle.dataset.simulation_code.trim();
+        if trimmed.is_empty() {
+            warnings.push(
+                "Missing dataset.simulation_code; no simulation suite is cited.".to_string(),
+            );
+        }
+        trimmed.to_string()
+    };
+    let norm_halo_id = if has_nul_or_control(&bundle.dataset.halo_id) {
+        errors.push(
+            "Invalid dataset.halo_id: NUL or control characters are not permitted.".to_string(),
+        );
+        norm_dataset_id.clone()
+    } else if bundle.dataset.halo_id.trim().chars().count() > MAX_PROJECT_ID_CHARS {
+        errors.push(format!(
+            "Invalid dataset.halo_id: exceeds maximum length ({MAX_PROJECT_ID_CHARS} chars)."
+        ));
+        bundle
+            .dataset
+            .halo_id
+            .trim()
+            .chars()
+            .take(MAX_PROJECT_ID_CHARS)
+            .collect()
+    } else if bundle.dataset.halo_id.trim().is_empty() {
         norm_dataset_id.clone()
     } else {
         bundle.dataset.halo_id.trim().to_string()
@@ -1193,37 +1386,73 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
     };
 
     // 4. Viewport validation & clamping
-    let norm_layer = match normalize_layer_name(&bundle.viewport.layer) {
-        Some(l) => l.to_string(),
-        None => {
-            warnings.push(format!(
-                "Unrecognized viewport.layer '{}'; defaulted to 'OVI'.",
-                bundle.viewport.layer
-            ));
-            "OVI".to_string()
+    let norm_layer = if has_nul_or_control(&bundle.viewport.layer) {
+        errors.push(
+            "Invalid viewport.layer: NUL or control characters are not permitted.".to_string(),
+        );
+        "OVI".to_string()
+    } else if bundle.viewport.layer.trim().chars().count() > MAX_PROJECT_ION_CHARS {
+        errors.push(format!(
+            "Invalid viewport.layer: exceeds maximum length ({MAX_PROJECT_ION_CHARS} chars)."
+        ));
+        "OVI".to_string()
+    } else {
+        match normalize_layer_name(&bundle.viewport.layer) {
+            Some(l) => l.to_string(),
+            None => {
+                warnings.push(format!(
+                    "Unrecognized viewport.layer '{}'; defaulted to 'OVI'.",
+                    truncate_chars(bundle.viewport.layer.trim(), MAX_ERROR_VALUE_CHARS)
+                ));
+                "OVI".to_string()
+            }
         }
     };
 
-    let raw_palette = bundle.viewport.palette.trim().to_ascii_lowercase();
-    let norm_palette = if VALID_PALETTES.contains(&raw_palette.as_str()) {
-        raw_palette
-    } else {
-        warnings.push(format!(
-            "Unrecognized viewport.palette '{}'; defaulted to 'inferno'.",
-            bundle.viewport.palette
+    let norm_palette = if has_nul_or_control(&bundle.viewport.palette) {
+        errors.push(
+            "Invalid viewport.palette: NUL or control characters are not permitted.".to_string(),
+        );
+        "inferno".to_string()
+    } else if bundle.viewport.palette.trim().chars().count() > MAX_PROJECT_META_CHARS {
+        errors.push(format!(
+            "Invalid viewport.palette: exceeds maximum length ({MAX_PROJECT_META_CHARS} chars)."
         ));
         "inferno".to_string()
+    } else {
+        let raw_palette = bundle.viewport.palette.trim().to_ascii_lowercase();
+        if VALID_PALETTES.contains(&raw_palette.as_str()) {
+            raw_palette
+        } else {
+            warnings.push(format!(
+                "Unrecognized viewport.palette '{}'; defaulted to 'inferno'.",
+                truncate_chars(bundle.viewport.palette.trim(), MAX_ERROR_VALUE_CHARS)
+            ));
+            "inferno".to_string()
+        }
     };
 
-    let raw_stretch = bundle.viewport.stretch.trim().to_ascii_lowercase();
-    let norm_stretch = if VALID_STRETCHES.contains(&raw_stretch.as_str()) {
-        raw_stretch
-    } else {
-        warnings.push(format!(
-            "Unrecognized viewport.stretch '{}'; defaulted to 'log'.",
-            bundle.viewport.stretch
+    let norm_stretch = if has_nul_or_control(&bundle.viewport.stretch) {
+        errors.push(
+            "Invalid viewport.stretch: NUL or control characters are not permitted.".to_string(),
+        );
+        "log".to_string()
+    } else if bundle.viewport.stretch.trim().chars().count() > MAX_PROJECT_SCHEMA_CHARS {
+        errors.push(format!(
+            "Invalid viewport.stretch: exceeds maximum length ({MAX_PROJECT_SCHEMA_CHARS} chars)."
         ));
         "log".to_string()
+    } else {
+        let raw_stretch = bundle.viewport.stretch.trim().to_ascii_lowercase();
+        if VALID_STRETCHES.contains(&raw_stretch.as_str()) {
+            raw_stretch
+        } else {
+            warnings.push(format!(
+                "Unrecognized viewport.stretch '{}'; defaulted to 'log'.",
+                truncate_chars(bundle.viewport.stretch.trim(), MAX_ERROR_VALUE_CHARS)
+            ));
+            "log".to_string()
+        }
     };
 
     let norm_azimuth = if !bundle.viewport.azimuth_deg.is_finite() {
@@ -1299,41 +1528,122 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
 
     let mut seen_ions = BTreeSet::new();
     let mut norm_ions = Vec::new();
-    for ion in &bundle.sightline.ions {
+    let mut saw_invalid_ion = false;
+    if bundle.sightline.ions.len() > MAX_PROJECT_IONS {
+        saw_invalid_ion = true;
+        errors.push(format!(
+            "Invalid sightline.ions: exceeds maximum count ({MAX_PROJECT_IONS})."
+        ));
+    }
+    for ion in bundle.sightline.ions.iter().take(MAX_PROJECT_IONS) {
+        if has_nul_or_control(ion) {
+            saw_invalid_ion = true;
+            errors.push(
+                "Invalid sightline.ions entry: NUL or control characters are not permitted."
+                    .to_string(),
+            );
+            continue;
+        }
         let clean = ion.trim();
+        if clean.chars().count() > MAX_PROJECT_ION_CHARS {
+            saw_invalid_ion = true;
+            errors.push(format!(
+                "Invalid sightline.ions entry: exceeds maximum length ({MAX_PROJECT_ION_CHARS} chars)."
+            ));
+            continue;
+        }
         if !clean.is_empty() && seen_ions.insert(clean.to_string()) {
             norm_ions.push(clean.to_string());
         }
     }
-    if bundle.sightline.enabled && norm_ions.is_empty() {
+    if bundle.sightline.enabled && norm_ions.is_empty() && !saw_invalid_ion {
         norm_ions = default_ions();
     }
 
     // 6. Active lab & tags normalization
     let norm_active_lab = bundle.active_lab.and_then(|lab| {
-        let lid = lab.lab_id.trim().to_string();
-        if lid.is_empty() {
-            None
-        } else {
-            let pid = lab
-                .preset_id
-                .map(|p| p.trim().to_string())
-                .filter(|p| !p.is_empty());
-            Some(ProjectActiveLabSpec {
-                lab_id: lid,
-                preset_id: pid,
-            })
+        if has_nul_or_control(&lab.lab_id) {
+            errors.push(
+                "Invalid active_lab.lab_id: NUL or control characters are not permitted."
+                    .to_string(),
+            );
+            return None;
         }
+        if has_path_traversal(&lab.lab_id) {
+            errors.push(
+                "Invalid active_lab.lab_id: path traversal ('..') and slashes are not permitted."
+                    .to_string(),
+            );
+            return None;
+        }
+        let lid_raw = lab.lab_id.trim();
+        if lid_raw.is_empty() {
+            return None;
+        }
+        if lid_raw.chars().count() > MAX_PROJECT_ID_CHARS {
+            errors.push(format!(
+                "Invalid active_lab.lab_id: exceeds maximum length ({MAX_PROJECT_ID_CHARS} chars)."
+            ));
+            return None;
+        }
+        let pid = lab.preset_id.and_then(|p| {
+            if has_nul_or_control(&p) {
+                errors.push(
+                    "Invalid active_lab.preset_id: NUL or control characters are not permitted."
+                        .to_string(),
+                );
+                return None;
+            }
+            if has_path_traversal(&p) {
+                errors.push(
+                    "Invalid active_lab.preset_id: path traversal ('..') and slashes are not permitted."
+                        .to_string(),
+                );
+                return None;
+            }
+            let pt = p.trim();
+            if pt.is_empty() {
+                None
+            } else if pt.chars().count() > MAX_PROJECT_ID_CHARS {
+                errors.push(format!(
+                    "Invalid active_lab.preset_id: exceeds maximum length ({MAX_PROJECT_ID_CHARS} chars)."
+                ));
+                None
+            } else {
+                Some(pt.to_string())
+            }
+        });
+        Some(ProjectActiveLabSpec {
+            lab_id: lid_raw.to_string(),
+            preset_id: pid,
+        })
     });
 
-    let norm_tags: Vec<String> = bundle
-        .tags
-        .iter()
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    if bundle.tags.len() > MAX_PROJECT_TAGS {
+        errors.push(format!(
+            "Invalid tags: exceeds maximum count ({MAX_PROJECT_TAGS})."
+        ));
+    }
+    let mut tag_set = BTreeSet::new();
+    for tag in bundle.tags.iter().take(MAX_PROJECT_TAGS) {
+        if has_nul_or_control(tag) {
+            errors.push(
+                "Invalid tags entry: NUL or control characters are not permitted.".to_string(),
+            );
+            continue;
+        }
+        let clean = tag.trim();
+        if clean.chars().count() > MAX_PROJECT_TAG_CHARS {
+            errors.push(format!(
+                "Invalid tags entry: exceeds maximum length ({MAX_PROJECT_TAG_CHARS} chars)."
+            ));
+            continue;
+        }
+        if !clean.is_empty() {
+            tag_set.insert(clean.to_string());
+        }
+    }
+    let norm_tags: Vec<String> = tag_set.into_iter().collect();
 
     let mut normalized = CgsProjectBundle {
         schema_version: norm_schema,
@@ -1373,23 +1683,44 @@ pub fn validate_and_normalize_bundle(bundle: CgsProjectBundle) -> ProjectValidat
     // 7. Deterministic fingerprint verification / tamper detection (single canonical pass)
     let (computed_fingerprint, short_fnv1a) = compute_bundle_digests(&normalized);
     let supplied_fp = bundle.fingerprint.trim();
-
-    let (fingerprint_verified, fingerprint_status, tamper_detected) = if supplied_fp.is_empty() {
-        warnings.push(
-            "No fingerprint supplied; contents were not checked against a recorded digest.".to_string(),
+    let fp_bad_chars = has_nul_or_control(&bundle.fingerprint);
+    let fp_too_long = supplied_fp.chars().count() > MAX_PROJECT_FINGERPRINT_CHARS;
+    if fp_bad_chars {
+        errors.push(
+            "Invalid fingerprint: NUL or control characters are not permitted.".to_string(),
         );
-        (false, "absent".to_string(), false)
-    } else if supplied_fp.eq_ignore_ascii_case(&computed_fingerprint) {
-        (true, "verified".to_string(), false)
-    } else {
-        let supplied_lower = supplied_fp.to_ascii_lowercase();
+    }
+    if fp_too_long {
         errors.push(format!(
-            "Integrity fingerprint mismatch: bundle contents do not match recorded digest (expected {}, got {}).",
-            truncate_chars(&computed_fingerprint, 16),
-            truncate_chars(&supplied_lower, 16)
+            "Invalid fingerprint: exceeds maximum length ({MAX_PROJECT_FINGERPRINT_CHARS} chars)."
         ));
-        (false, "mismatch".to_string(), true)
-    };
+    }
+
+    let (fingerprint_verified, fingerprint_status, tamper_detected) =
+        if supplied_fp.is_empty() && !fp_bad_chars {
+            warnings.push(
+                "No fingerprint supplied; contents were not checked against a recorded digest."
+                    .to_string(),
+            );
+            (false, "absent".to_string(), false)
+        } else if !fp_bad_chars
+            && !fp_too_long
+            && supplied_fp.eq_ignore_ascii_case(&computed_fingerprint)
+        {
+            (true, "verified".to_string(), false)
+        } else {
+            let supplied_prefix: String = truncate_chars(supplied_fp, 16)
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            errors.push(format!(
+                "Integrity fingerprint mismatch: bundle contents do not match recorded digest (expected {}, got {}).",
+                truncate_chars(&computed_fingerprint, 16),
+                supplied_prefix
+            ));
+            (false, "mismatch".to_string(), true)
+        };
 
     normalized.fingerprint = computed_fingerprint.clone();
 
@@ -2044,5 +2375,140 @@ mod tests {
             "Schaye2015_EAGLE"
         );
         assert_eq!(builtin_project_templates(), build_builtin_project_templates());
+    }
+
+    #[test]
+    fn test_path_traversal_and_control_chars_rejected() {
+        for bad_id in ["../secret", "cgm/488530", "cgm\\488530", "a..b", "bad\0id", "bad\nid"] {
+            let mut b = CgsProjectBundle::default();
+            b.fingerprint.clear();
+            b.dataset.id = bad_id.to_string();
+            let rep = validate_and_normalize_bundle(b);
+            assert!(!rep.valid, "dataset.id={bad_id:?} must be rejected");
+            assert_eq!(rep.normalized.dataset.id, "");
+        }
+
+        let mut b = CgsProjectBundle::default();
+        b.fingerprint.clear();
+        b.active_lab = Some(ProjectActiveLabSpec {
+            lab_id: "../escape".to_string(),
+            preset_id: Some("ok".to_string()),
+        });
+        let rep = validate_and_normalize_bundle(b);
+        assert!(!rep.valid);
+        assert!(rep.normalized.active_lab.is_none());
+
+        let mut b_preset = CgsProjectBundle::default();
+        b_preset.fingerprint.clear();
+        b_preset.active_lab = Some(ProjectActiveLabSpec {
+            lab_id: "outflows-lab".to_string(),
+            preset_id: Some("dir\\file".to_string()),
+        });
+        let rep_preset = validate_and_normalize_bundle(b_preset);
+        assert!(!rep_preset.valid);
+        assert_eq!(
+            rep_preset
+                .normalized
+                .active_lab
+                .as_ref()
+                .and_then(|l| l.preset_id.as_deref()),
+            None
+        );
+
+        let mut b_nul = CgsProjectBundle::default();
+        b_nul.fingerprint.clear();
+        b_nul.title = "Good\0Title".to_string();
+        b_nul.author = "Auth\0or".to_string();
+        b_nul.notes = "Line1\nLine2\0End".to_string();
+        b_nul.sightline.ions = vec!["HI\0".to_string()];
+        b_nul.tags = vec!["ok".to_string(), "bad\r\ntag".to_string()];
+        let rep_nul = validate_and_normalize_bundle(b_nul);
+        assert!(!rep_nul.valid);
+        assert!(!rep_nul.normalized.title.contains('\0'));
+        assert!(!rep_nul.normalized.author.contains('\0'));
+        assert!(!rep_nul.normalized.notes.contains('\0'));
+        assert!(rep_nul.normalized.notes.contains('\n'));
+        assert!(rep_nul.normalized.sightline.ions.is_empty());
+        assert_eq!(rep_nul.normalized.tags, vec!["ok".to_string()]);
+    }
+
+    #[test]
+    fn test_oversized_bundle_fields_and_errors_bounded() {
+        let mut b = CgsProjectBundle {
+            schema_version: "x".repeat(500),
+            app_version: "1".repeat(500),
+            created_utc: "2".repeat(500),
+            ui_mode: "m".repeat(500),
+            theme: "t".repeat(500),
+            fingerprint: "F".repeat(5000),
+            tags: (0..250).map(|i| format!("tag_{i}")).collect(),
+            ..Default::default()
+        };
+        b.dataset.id = "d".repeat(500);
+        b.dataset.simulation_code = "s".repeat(500);
+        b.dataset.halo_id = "h".repeat(500);
+        b.viewport.layer = "l".repeat(500);
+        b.viewport.palette = "p".repeat(500);
+        b.viewport.stretch = "r".repeat(500);
+        b.sightline.ions = (0..100).map(|i| format!("ION{i}")).collect();
+
+        let rep = validate_and_normalize_bundle(b);
+        assert!(!rep.valid);
+        assert!(rep.tamper_detected);
+        assert_eq!(rep.fingerprint_status, "mismatch");
+        assert!(rep.normalized.dataset.id.chars().count() <= MAX_PROJECT_ID_CHARS);
+        assert!(rep.normalized.sightline.ions.len() <= MAX_PROJECT_IONS);
+        assert!(rep.normalized.tags.len() <= MAX_PROJECT_TAGS);
+        assert!(rep.errors.iter().all(|e| e.len() < 256));
+        assert!(rep.warnings.iter().all(|w| w.len() < 256));
+
+        let fp_ctrl = CgsProjectBundle {
+            fingerprint: "\x1b[31m\n\rdeadbeef\0cafe".to_string(),
+            ..Default::default()
+        };
+        let rep_fp_ctrl = validate_and_normalize_bundle(fp_ctrl);
+        assert!(!rep_fp_ctrl.valid);
+        assert!(rep_fp_ctrl.tamper_detected);
+        assert_eq!(rep_fp_ctrl.fingerprint_status, "mismatch");
+        assert!(rep_fp_ctrl
+            .errors
+            .iter()
+            .all(|e| !e.chars().any(char::is_control)));
+    }
+
+    #[test]
+    fn test_deeplink_and_bibtex_hardening() {
+        let huge = format!("?mode=research&dataset={}", "a".repeat(MAX_DEEPLINK_QUERY_BYTES));
+        assert_eq!(parse_deeplink_query(&huge), DeepLinkParams::default());
+
+        let hostile = "?mode=explorer%00bad&theme=dark&dataset=..%2Fetc%2Fpasswd&lab=good\\bad&preset=a..b";
+        let parsed = parse_deeplink_query(hostile);
+        assert_eq!(parsed.mode, None);
+        assert_eq!(parsed.theme.as_deref(), Some("dark"));
+        assert_eq!(parsed.dataset, None);
+        assert_eq!(parsed.lab, None);
+        assert_eq!(parsed.preset, None);
+
+        let ctrl_dl = parse_deeplink_query(
+            "?mode=%0A&lab=%0D%0A&dataset=%0Acgm-488530%0D&theme=dark%09&preset=%20%20&palette=%20viridis%20",
+        );
+        assert_eq!(ctrl_dl.mode, None);
+        assert_eq!(ctrl_dl.lab, None);
+        assert_eq!(ctrl_dl.dataset, None);
+        assert_eq!(ctrl_dl.theme, None);
+        assert_eq!(ctrl_dl.preset, None);
+        assert_eq!(ctrl_dl.palette.as_deref(), Some("viridis"));
+
+        let bib = halosight_software_bibtex("1.0}\n@evil{x\\", Some("fp}\n@bad{y\0\x1b\\"));
+        assert!(bib.starts_with("@software{HaloSight_v1_0_evilx,"));
+        assert!(!bib.contains("@evil{"));
+        assert!(!bib.contains("@bad{"));
+        assert!(!bib.contains('\\'));
+        assert!(!bib.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(!bib.contains('\0'));
+
+        assert_eq!(wrap_deg_360(f64::NAN), 0.0);
+        assert_eq!(wrap_deg_360(f64::INFINITY), 0.0);
+        assert_eq!(wrap_deg_360(-0.0), 0.0);
     }
 }

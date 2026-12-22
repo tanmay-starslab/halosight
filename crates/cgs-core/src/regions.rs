@@ -35,6 +35,11 @@ pub const PLANCK18_OMEGA_LAMBDA: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// Gaussian-consistent MAD-to-RMS scale factor (`1 / Phi^{-1}(0.75)`).
 pub const MAD_TO_RMS: f64 = 1.4826;
 
+const MAX_DS9_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DS9_REGIONS: usize = 10_000;
+const MAX_DS9_POLYGON_VERTICES: usize = 4_096;
+const MAX_REGION_PREALLOC_ELEMS: usize = 65_536;
+
 fn default_slit_width() -> f64 {
     3.0
 }
@@ -77,16 +82,10 @@ pub enum Region2D {
 }
 
 impl Region2D {
-    /// Exact point-in-region test for continuous 0-based image coordinate `(x, y)`.
-    pub fn contains_point(&self, x: f64, y: f64) -> bool {
+    fn is_finite_valid(&self) -> bool {
         match self {
             Region2D::Circle { cx, cy, r } => {
-                if !r.is_finite() || *r <= 0.0 {
-                    return false;
-                }
-                let dx = x - cx;
-                let dy = y - cy;
-                dx * dx + dy * dy <= r * r + 1e-12
+                cx.is_finite() && cy.is_finite() && r.is_finite() && *r > 0.0
             }
             Region2D::Annulus {
                 cx,
@@ -94,15 +93,14 @@ impl Region2D {
                 r_inner,
                 r_outer,
             } => {
-                let rin = r_inner.min(*r_outer).max(0.0);
-                let rout = r_inner.max(*r_outer);
-                if !rout.is_finite() || rout <= 0.0 {
+                if !(cx.is_finite()
+                    && cy.is_finite()
+                    && r_inner.is_finite()
+                    && r_outer.is_finite())
+                {
                     return false;
                 }
-                let dx = x - cx;
-                let dy = y - cy;
-                let d2 = dx * dx + dy * dy;
-                d2 >= rin * rin - 1e-12 && d2 <= rout * rout + 1e-12
+                r_inner.max(*r_outer) > 0.0
             }
             Region2D::Box {
                 cx,
@@ -111,14 +109,114 @@ impl Region2D {
                 height,
                 angle_deg,
             } => {
+                cx.is_finite()
+                    && cy.is_finite()
+                    && width.is_finite()
+                    && height.is_finite()
+                    && angle_deg.is_finite()
+                    && *width != 0.0
+                    && *height != 0.0
+            }
+            Region2D::Polygon { vertices } => {
+                vertices.len() >= 3
+                    && vertices
+                        .iter()
+                        .all(|v| v[0].is_finite() && v[1].is_finite())
+            }
+            Region2D::Slit {
+                x0,
+                y0,
+                x1,
+                y1,
+                width_px,
+            } => {
+                if !(x0.is_finite()
+                    && y0.is_finite()
+                    && x1.is_finite()
+                    && y1.is_finite()
+                    && width_px.is_finite()
+                    && *width_px > 0.0)
+                {
+                    return false;
+                }
+                let dx = x1 - x0;
+                let dy = y1 - y0;
+                let len = dx.hypot(dy);
+                len.is_finite() && len > 1e-9
+            }
+        }
+    }
+
+    /// Exact point-in-region test for continuous 0-based image coordinate `(x, y)`.
+    pub fn contains_point(&self, x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
+        match self {
+            Region2D::Circle { cx, cy, r } => {
+                if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || *r <= 0.0 {
+                    return false;
+                }
+                let dx = x - cx;
+                let dy = y - cy;
+                let r2_eps = r * r + 1e-12;
+                if r2_eps.is_finite() {
+                    dx * dx + dy * dy <= r2_eps
+                } else {
+                    dx.hypot(dy) <= *r
+                }
+            }
+            Region2D::Annulus {
+                cx,
+                cy,
+                r_inner,
+                r_outer,
+            } => {
+                if !(cx.is_finite()
+                    && cy.is_finite()
+                    && r_inner.is_finite()
+                    && r_outer.is_finite())
+                {
+                    return false;
+                }
+                let rin = r_inner.min(*r_outer).max(0.0);
+                let rout = r_inner.max(*r_outer);
+                if rout <= 0.0 {
+                    return false;
+                }
+                let dx = x - cx;
+                let dy = y - cy;
+                let rin2_eps = rin * rin - 1e-12;
+                let rout2_eps = rout * rout + 1e-12;
+                if rin2_eps.is_finite() && rout2_eps.is_finite() {
+                    let d2 = dx * dx + dy * dy;
+                    d2 >= rin2_eps && d2 <= rout2_eps
+                } else {
+                    let d = dx.hypot(dy);
+                    d >= rin && d <= rout
+                }
+            }
+            Region2D::Box {
+                cx,
+                cy,
+                width,
+                height,
+                angle_deg,
+            } => {
+                if !(cx.is_finite()
+                    && cy.is_finite()
+                    && width.is_finite()
+                    && height.is_finite()
+                    && angle_deg.is_finite())
+                {
+                    return false;
+                }
                 let hw = 0.5 * width.abs();
                 let hh = 0.5 * height.abs();
                 if hw <= 0.0 || hh <= 0.0 {
                     return false;
                 }
-                let rad = angle_deg.to_radians();
-                let cos_a = rad.cos();
-                let sin_a = rad.sin();
+                let (sin_a, cos_a) = angle_deg.to_radians().sin_cos();
                 let dx = x - cx;
                 let dy = y - cy;
                 // Rotate point into box local frame by -angle_deg
@@ -134,12 +232,18 @@ impl Region2D {
                 y1,
                 width_px,
             } => {
-                if !width_px.is_finite() || *width_px <= 0.0 {
+                if !(x0.is_finite()
+                    && y0.is_finite()
+                    && x1.is_finite()
+                    && y1.is_finite()
+                    && width_px.is_finite()
+                    && *width_px > 0.0)
+                {
                     return false;
                 }
                 let dx = x1 - x0;
                 let dy = y1 - y0;
-                let len = (dx * dx + dy * dy).sqrt();
+                let len = dx.hypot(dy);
                 if !len.is_finite() || len <= 1e-9 {
                     return false;
                 }
@@ -182,7 +286,7 @@ impl Region2D {
 
     /// Tight integer pixel bounding box `[x_min, x_max_excl, y_min, y_max_excl]` clamped to image.
     fn pixel_bounds(&self, width: usize, height: usize) -> (usize, usize, usize, usize) {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || !self.is_finite_valid() {
             return (0, 0, 0, 0);
         }
         let (x0, x1, y0, y1) = match self {
@@ -203,17 +307,14 @@ impl Region2D {
                 height: bh,
                 angle_deg,
             } => {
-                let rad = angle_deg.to_radians();
-                let c = rad.cos().abs();
-                let s = rad.sin().abs();
+                let (s, c) = angle_deg.to_radians().sin_cos();
+                let c = c.abs();
+                let s = s.abs();
                 let rx = 0.5 * (bw.abs() * c + bh.abs() * s);
                 let ry = 0.5 * (bw.abs() * s + bh.abs() * c);
                 (cx - rx, cx + rx, cy - ry, cy + ry)
             }
             Region2D::Polygon { vertices } => {
-                if vertices.is_empty() {
-                    return (0, 0, 0, 0);
-                }
                 let mut xmin = f64::INFINITY;
                 let mut xmax = f64::NEG_INFINITY;
                 let mut ymin = f64::INFINITY;
@@ -241,26 +342,37 @@ impl Region2D {
                 y1,
                 width_px,
             } => {
-                if !width_px.is_finite() || *width_px <= 0.0 {
-                    return (0, 0, 0, 0);
-                }
                 let pad = 0.5 * width_px.max(1.0) + 1.0;
                 (x0.min(*x1) - pad, x0.max(*x1) + pad, y0.min(*y1) - pad, y0.max(*y1) + pad)
             }
         };
 
-        let ix0 = (x0.floor() as isize - 1).clamp(0, width as isize) as usize;
-        let ix1 = (x1.ceil() as isize + 1).clamp(0, width as isize) as usize;
-        let iy0 = (y0.floor() as isize - 1).clamp(0, height as isize) as usize;
-        let iy1 = (y1.ceil() as isize + 1).clamp(0, height as isize) as usize;
-        (ix0, ix1, iy0, iy1)
+        if x0.is_nan() || x1.is_nan() || y0.is_nan() || y1.is_nan() {
+            return (0, 0, 0, 0);
+        }
+        let w_f = width as f64;
+        let h_f = height as f64;
+        let ix0 = (x0.floor() - 1.0).clamp(0.0, w_f) as usize;
+        let ix1 = (x1.ceil() + 1.0).clamp(0.0, w_f) as usize;
+        let iy0 = (y0.floor() - 1.0).clamp(0.0, h_f) as usize;
+        let iy1 = (y1.ceil() + 1.0).clamp(0.0, h_f) as usize;
+        if ix0 >= ix1 || iy0 >= iy1 {
+            return (0, 0, 0, 0);
+        }
+        (ix0.min(width), ix1.min(width), iy0.min(height), iy1.min(height))
     }
 }
 
 /// Ray-casting + segment-boundary point-in-polygon test (handles arbitrary concave polygons).
 fn point_in_polygon(x: f64, y: f64, vertices: &[[f64; 2]]) -> bool {
     let n = vertices.len();
-    if n < 3 {
+    if n < 3 || !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    if !vertices
+        .iter()
+        .all(|v| v[0].is_finite() && v[1].is_finite())
+    {
         return false;
     }
     let mut inside = false;
@@ -272,7 +384,7 @@ fn point_in_polygon(x: f64, y: f64, vertices: &[[f64; 2]]) -> bool {
         let dx = xj - xi;
         let dy = yj - yi;
         let seg_len2 = dx * dx + dy * dy;
-        if seg_len2 > 1e-18 {
+        if seg_len2.is_finite() && seg_len2 > 1e-18 {
             let t = (((x - xi) * dx + (y - yi) * dy) / seg_len2).clamp(0.0, 1.0);
             let px = xi + t * dx;
             let py = yi + t * dy;
@@ -280,9 +392,18 @@ fn point_in_polygon(x: f64, y: f64, vertices: &[[f64; 2]]) -> bool {
                 return true;
             }
         }
-        // Standard ray crossing test
-        let intersects = ((yi > y) != (yj > y))
-            && (x < (xj - xi) * (y - yi) / (yj - yi) + xi);
+        // Standard ray crossing test (overflow-safe slope form matching PreparedRegion)
+        let intersects = if (yi > y) != (yj > y) {
+            let slope = dx / dy;
+            let x_int = if slope.is_finite() {
+                slope * (y - yi) + xi
+            } else {
+                (dx * (y - yi)) / dy + xi
+            };
+            x < x_int
+        } else {
+            false
+        };
         if intersects {
             inside = !inside;
         }
@@ -338,11 +459,14 @@ enum PreparedRegion {
     Circle {
         cx: f64,
         cy: f64,
+        r: f64,
         r2_eps: f64,
     },
     Annulus {
         cx: f64,
         cy: f64,
+        rin: f64,
+        rout: f64,
         rin2_eps: f64,
         rout2_eps: f64,
     },
@@ -371,12 +495,13 @@ impl PreparedRegion {
     fn from_region(region: &Region2D) -> Self {
         match region {
             Region2D::Circle { cx, cy, r } => {
-                if !r.is_finite() || *r <= 0.0 {
+                if !cx.is_finite() || !cy.is_finite() || !r.is_finite() || *r <= 0.0 {
                     Self::Empty
                 } else {
                     Self::Circle {
                         cx: *cx,
                         cy: *cy,
+                        r: *r,
                         r2_eps: r * r + 1e-12,
                     }
                 }
@@ -387,14 +512,23 @@ impl PreparedRegion {
                 r_inner,
                 r_outer,
             } => {
+                if !(cx.is_finite()
+                    && cy.is_finite()
+                    && r_inner.is_finite()
+                    && r_outer.is_finite())
+                {
+                    return Self::Empty;
+                }
                 let rin = r_inner.min(*r_outer).max(0.0);
                 let rout = r_inner.max(*r_outer);
-                if !rout.is_finite() || rout <= 0.0 {
+                if rout <= 0.0 {
                     Self::Empty
                 } else {
                     Self::Annulus {
                         cx: *cx,
                         cy: *cy,
+                        rin,
+                        rout,
                         rin2_eps: rin * rin - 1e-12,
                         rout2_eps: rout * rout + 1e-12,
                     }
@@ -407,6 +541,14 @@ impl PreparedRegion {
                 height,
                 angle_deg,
             } => {
+                if !(cx.is_finite()
+                    && cy.is_finite()
+                    && width.is_finite()
+                    && height.is_finite()
+                    && angle_deg.is_finite())
+                {
+                    return Self::Empty;
+                }
                 let hw = 0.5 * width.abs();
                 let hh = 0.5 * height.abs();
                 if hw <= 0.0 || hh <= 0.0 {
@@ -425,7 +567,11 @@ impl PreparedRegion {
             }
             Region2D::Polygon { vertices } => {
                 let n = vertices.len();
-                if n < 3 {
+                if n < 3
+                    || !vertices
+                        .iter()
+                        .all(|v| v[0].is_finite() && v[1].is_finite())
+                {
                     Self::Empty
                 } else {
                     let mut edges = Vec::with_capacity(n);
@@ -436,7 +582,11 @@ impl PreparedRegion {
                         let dx = xj - xi;
                         let dy = yj - yi;
                         let seg_len2 = dx * dx + dy * dy;
-                        let inv_seg_len2 = if seg_len2 > 1e-18 { 1.0 / seg_len2 } else { 0.0 };
+                        let inv_seg_len2 = if seg_len2.is_finite() && seg_len2 > 1e-18 {
+                            1.0 / seg_len2
+                        } else {
+                            0.0
+                        };
                         let slope_x_over_y = if dy != 0.0 { dx / dy } else { 0.0 };
                         edges.push(PreparedPolyEdge {
                             xi,
@@ -459,10 +609,19 @@ impl PreparedRegion {
                 y1,
                 width_px,
             } => {
+                if !(x0.is_finite()
+                    && y0.is_finite()
+                    && x1.is_finite()
+                    && y1.is_finite()
+                    && width_px.is_finite()
+                    && *width_px > 0.0)
+                {
+                    return Self::Empty;
+                }
                 let dx = x1 - x0;
                 let dy = y1 - y0;
-                let len = (dx * dx + dy * dy).sqrt();
-                if !len.is_finite() || len <= 1e-9 || !width_px.is_finite() || *width_px <= 0.0 {
+                let len = dx.hypot(dy);
+                if !len.is_finite() || len <= 1e-9 {
                     Self::Empty
                 } else {
                     let inv_len = 1.0 / len;
@@ -481,23 +640,37 @@ impl PreparedRegion {
 
     #[inline]
     fn contains_point(&self, x: f64, y: f64) -> bool {
+        if !x.is_finite() || !y.is_finite() {
+            return false;
+        }
         match self {
             Self::Empty => false,
-            Self::Circle { cx, cy, r2_eps } => {
+            Self::Circle { cx, cy, r, r2_eps } => {
                 let dx = x - cx;
                 let dy = y - cy;
-                dx * dx + dy * dy <= *r2_eps
+                if r2_eps.is_finite() {
+                    dx * dx + dy * dy <= *r2_eps
+                } else {
+                    dx.hypot(dy) <= *r
+                }
             }
             Self::Annulus {
                 cx,
                 cy,
+                rin,
+                rout,
                 rin2_eps,
                 rout2_eps,
             } => {
                 let dx = x - cx;
                 let dy = y - cy;
-                let d2 = dx * dx + dy * dy;
-                d2 >= *rin2_eps && d2 <= *rout2_eps
+                if rin2_eps.is_finite() && rout2_eps.is_finite() {
+                    let d2 = dx * dx + dy * dy;
+                    d2 >= *rin2_eps && d2 <= *rout2_eps
+                } else {
+                    let d = dx.hypot(dy);
+                    d >= *rin && d <= *rout
+                }
             }
             Self::Box {
                 cx,
@@ -525,8 +698,15 @@ impl PreparedRegion {
                             return true;
                         }
                     }
-                    if ((e.yi > y) != (e.yj > y)) && (x < e.slope_x_over_y * (y - e.yi) + e.xi) {
-                        inside = !inside;
+                    if (e.yi > y) != (e.yj > y) {
+                        let x_int = if e.slope_x_over_y.is_finite() {
+                            e.slope_x_over_y * (y - e.yi) + e.xi
+                        } else {
+                            (e.dx * (y - e.yi)) / e.dy + e.xi
+                        };
+                        if x < x_int {
+                            inside = !inside;
+                        }
                     }
                 }
                 inside
@@ -556,13 +736,17 @@ fn select_median_in_place(vals: &mut [f64]) -> f64 {
         return 0.0;
     }
     let mid = n / 2;
-    let cmp = |a: &f64, b: &f64| a.partial_cmp(b).unwrap_or(Ordering::Equal);
-    let (_, &mut hi, _) = vals.select_nth_unstable_by(mid, cmp);
+    let (_, &mut hi, _) = vals.select_nth_unstable_by(mid, f64::total_cmp);
     if n % 2 == 1 {
         hi
     } else {
-        let (_, &mut lo, _) = vals[..mid].select_nth_unstable_by(mid - 1, cmp);
-        0.5 * (lo + hi)
+        let (_, &mut lo, _) = vals[..mid].select_nth_unstable_by(mid - 1, f64::total_cmp);
+        let avg = 0.5 * (lo + hi);
+        if avg.is_finite() {
+            avg
+        } else {
+            0.5 * lo + 0.5 * hi
+        }
     }
 }
 
@@ -596,14 +780,29 @@ fn compute_region_stats_with<F>(
 where
     F: Fn(usize) -> f64,
 {
-    if width == 0 || height == 0 || data_len < width.saturating_mul(height) {
+    if width == 0 || height == 0 {
+        return empty_region_stats(0);
+    }
+    let Some(total_pixels) = width.checked_mul(height) else {
+        return empty_region_stats(0);
+    };
+    if data_len < total_pixels {
         return empty_region_stats(0);
     }
 
-    let (ix0, ix1, iy0, iy1) = region.pixel_bounds(width, height);
-    let [rcx, rcy] = region.center();
     let prepared = PreparedRegion::from_region(region);
-    let bbox_est = (ix1.saturating_sub(ix0)).saturating_mul(iy1.saturating_sub(iy0));
+    if matches!(prepared, PreparedRegion::Empty) {
+        return empty_region_stats(0);
+    }
+    let (ix0, ix1, iy0, iy1) = region.pixel_bounds(width, height);
+    if ix0 >= ix1 || iy0 >= iy1 {
+        return empty_region_stats(0);
+    }
+    let [rcx, rcy] = region.center();
+    let bbox_est = (ix1.saturating_sub(ix0))
+        .saturating_mul(iy1.saturating_sub(iy0))
+        .min(data_len)
+        .min(MAX_REGION_PREALLOC_ELEMS);
 
     let mut pixel_count = 0usize;
     let mut vals: Vec<f64> = Vec::with_capacity(bbox_est);
@@ -655,7 +854,12 @@ where
     }
 
     let inv_finite = 1.0 / (finite_count as f64);
-    let mean = sum * inv_finite;
+    let raw_mean = sum * inv_finite;
+    let mean = if raw_mean.is_finite() {
+        raw_mean
+    } else {
+        vals.iter().map(|&v| v * inv_finite).sum::<f64>()
+    };
     let mut var_sum = 0.0_f64;
     for &v in &vals {
         let d = v - mean;
@@ -666,18 +870,25 @@ where
     // 64-bin intensity histogram over [min_val, max_val] (computed before in-place median selection)
     let mut histogram_64 = vec![0u32; 64];
     let span = max_val - min_val;
-    let hist_edges = if span.abs() > 1e-30 {
+    let hist_edges = if !span.is_finite() || span.abs() > 1e-30 {
         (min_val, max_val)
     } else {
         (min_val, min_val + 1.0)
     };
-    if span.abs() <= 1e-30 {
-        histogram_64[0] = finite_count as u32;
-    } else {
+    if span.is_finite() && span.abs() <= 1e-30 {
+        histogram_64[0] = u32::try_from(finite_count).unwrap_or(u32::MAX);
+    } else if span.is_finite() {
         let inv_span = 64.0 / span;
         for &v in &vals {
-            let b = (((v - min_val) * inv_span).floor() as isize).clamp(0, 63) as usize;
-            histogram_64[b] += 1;
+            let b = (((v - min_val) * inv_span).floor()).clamp(0.0, 63.0) as usize;
+            histogram_64[b] = histogram_64[b].saturating_add(1);
+        }
+    } else {
+        let half_span = 0.5 * max_val - 0.5 * min_val;
+        for &v in &vals {
+            let b = ((((0.5 * v - 0.5 * min_val) / half_span) * 64.0).floor())
+                .clamp(0.0, 63.0) as usize;
+            histogram_64[b] = histogram_64[b].saturating_add(1);
         }
     }
 
@@ -710,7 +921,7 @@ where
     // Azimuthal radial profile (up to 16 bins from region center)
     let max_r = max_r2.sqrt();
     let mut radial_profile = Vec::new();
-    if max_r > 1e-6 && !radial_samples.is_empty() {
+    if max_r.is_finite() && max_r > 1e-6 && !radial_samples.is_empty() {
         let n_bins = (max_r.ceil() as usize).clamp(4, 16);
         let dr = max_r / (n_bins as f64);
         let inv_dr = 1.0 / dr;
@@ -726,7 +937,12 @@ where
             }
             let cnt = bvals.len();
             let inv_cnt = 1.0 / (cnt as f64);
-            let bmean = bvals.iter().sum::<f64>() * inv_cnt;
+            let raw_bmean = bvals.iter().sum::<f64>() * inv_cnt;
+            let bmean = if raw_bmean.is_finite() {
+                raw_bmean
+            } else {
+                bvals.iter().map(|&v| v * inv_cnt).sum::<f64>()
+            };
             let bvar = bvals
                 .iter()
                 .map(|&v| {
@@ -838,6 +1054,9 @@ struct BilinearStencil {
 impl BilinearStencil {
     #[inline]
     fn build(nx: usize, ny: usize, px: f64, py: f64) -> Option<Self> {
+        if nx == 0 || ny == 0 || !px.is_finite() || !py.is_finite() {
+            return None;
+        }
         let fx = px - 0.5;
         let fy = py - 0.5;
         if fx < -0.5 || fy < -0.5 || fx > (nx as f64) - 0.5 || fy > (ny as f64) - 0.5 {
@@ -982,7 +1201,7 @@ pub fn extract_pv_slice_with_distance(
     }
     let dx = slit.x1 - slit.x0;
     let dy = slit.y1 - slit.y0;
-    let length_px = (dx * dx + dy * dy).sqrt();
+    let length_px = dx.hypot(dy);
     if !length_px.is_finite() || length_px < 1e-3 {
         return Err("PV slit length must be > 0 pixels".to_string());
     }
@@ -990,7 +1209,7 @@ pub fn extract_pv_slice_with_distance(
         return Err("PV slit width_px must be finite and > 0".to_string());
     }
     let width_px = slit.width_px.min(256.0);
-    let n_pos = ((length_px.round() as usize) + 1).clamp(8, 256);
+    let n_pos = (length_px.round().clamp(7.0, 255.0) as usize) + 1;
     let tx = dx / length_px;
     let ty = dy / length_px;
     // Unit normal perpendicular to slit
@@ -1027,7 +1246,10 @@ pub fn extract_pv_slice_with_distance(
     }
 
     let stride_z = nx * ny;
-    let mut values = vec![0.0_f64; nz * n_pos];
+    let values_len = nz
+        .checked_mul(n_pos)
+        .ok_or_else(|| "PV output dimensions overflow".to_string())?;
+    let mut values = vec![0.0_f64; values_len];
     values
         .par_chunks_mut(n_pos)
         .enumerate()
@@ -1088,8 +1310,13 @@ pub fn extract_pv_slice_with_distance(
                 sum_wv += f * vel;
             }
         }
-        if sum_w > 0.0 {
-            v_centroid_kms.push(Some(sum_wv / sum_w));
+        if sum_w.is_finite() && sum_w > 0.0 && sum_wv.is_finite() {
+            let centroid = sum_wv / sum_w;
+            v_centroid_kms.push(if centroid.is_finite() {
+                Some(centroid)
+            } else {
+                None
+            });
         } else {
             v_centroid_kms.push(None);
         }
@@ -1101,9 +1328,17 @@ pub fn extract_pv_slice_with_distance(
         1.0
     };
     let kpc_per_arcsec = wcs_kpc_per_arcsec_or_distance(redshift, fallback_distance_mpc);
-    let inv_kpc_per_arcsec = 1.0 / kpc_per_arcsec;
     let offset_kpc: Vec<f64> = offset_px.iter().map(|&p| p * pix_kpc).collect();
-    let offset_arcsec: Vec<f64> = offset_kpc.iter().map(|&k| k * inv_kpc_per_arcsec).collect();
+    let offset_arcsec: Vec<f64> = if kpc_per_arcsec.is_finite() && kpc_per_arcsec > 1e-12 {
+        let inv_kpc_per_arcsec = 1.0 / kpc_per_arcsec;
+        if inv_kpc_per_arcsec.is_finite() {
+            offset_kpc.iter().map(|&k| k * inv_kpc_per_arcsec).collect()
+        } else {
+            offset_kpc.iter().map(|&k| k / kpc_per_arcsec).collect()
+        }
+    } else {
+        vec![0.0; n_pos]
+    };
     let slit_pa_deg = slit_position_angle_deg(slit.x0, slit.y0, slit.x1, slit.y1);
 
     Ok(PvSliceResult {
@@ -1179,7 +1414,12 @@ pub fn planck18_angular_diameter_distance_mpc(z: f64) -> f64 {
         integral += GL16_WEIGHTS[i] / ez;
     }
     let dc_mpc = (C_KMS / PLANCK18_H0) * half * integral;
-    dc_mpc / (1.0 + z)
+    let da_mpc = dc_mpc / (1.0 + z);
+    if da_mpc.is_finite() && da_mpc > 0.0 {
+        da_mpc
+    } else {
+        0.0
+    }
 }
 
 /// Physical-to-angular transverse scale `kpc / arcsec` under Planck 2018 flat-$\Lambda$CDM.
@@ -1286,6 +1526,9 @@ pub fn format_ds9_regions_with_meta(
     let _ = writeln!(out, "{frame}");
 
     for (idx, region) in regions.iter().enumerate() {
+        if !region.is_finite_valid() {
+            continue;
+        }
         let meta = metadata.get(idx);
         let prefix = if meta.is_some_and(|m| m.exclude) { "-" } else { "" };
         let mut comment_parts: Vec<String> = Vec::new();
@@ -1294,13 +1537,28 @@ pub fn format_ds9_regions_with_meta(
         }
         if let Some(m) = meta {
             if let Some(ref c) = m.color {
-                let trimmed_c = c.trim();
-                if !trimmed_c.is_empty() && !trimmed_c.eq_ignore_ascii_case("green") {
-                    comment_parts.push(format!("color={trimmed_c}"));
+                let sanitized_c: String = c
+                    .chars()
+                    .take_while(|&ch| !matches!(ch, '\r' | '\n' | '\0' | '#'))
+                    .filter(|ch| !ch.is_whitespace() && !ch.is_control())
+                    .collect();
+                if !sanitized_c.is_empty() && !sanitized_c.eq_ignore_ascii_case("green") {
+                    comment_parts.push(format!("color={sanitized_c}"));
                 }
             }
             if let Some(ref t) = m.text {
-                let sanitized = t.replace(['\r', '\n', '{', '}'], " ").trim().to_string();
+                let sanitized: String = t
+                    .chars()
+                    .map(|ch| {
+                        if matches!(ch, '\r' | '\n' | '\0' | '{' | '}') || ch.is_control() {
+                            ' '
+                        } else {
+                            ch
+                        }
+                    })
+                    .collect::<String>()
+                    .trim()
+                    .to_string();
                 if !sanitized.is_empty() {
                     comment_parts.push(format!("text={{{sanitized}}}"));
                 }
@@ -1392,10 +1650,8 @@ pub fn format_ds9_regions_with_meta(
 
 fn parse_sexagesimal_hms(tok: &str) -> Result<f64, String> {
     let s = tok.trim();
-    let replaced = s
-        .replace(['h', 'H', 'm', 'M', 's', 'S'], ":")
-        .trim_end_matches(':')
-        .to_string();
+    let replaced_raw = s.replace(['h', 'H', 'm', 'M', 's', 'S'], ":");
+    let replaced = replaced_raw.strip_suffix(':').unwrap_or(&replaced_raw);
     let parts: Vec<&str> = replaced.split(':').map(str::trim).collect();
     if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty()) {
         return Err(format!("Invalid DS9 RA sexagesimal coordinate '{tok}'"));
@@ -1416,6 +1672,9 @@ fn parse_sexagesimal_hms(tok: &str) -> Result<f64, String> {
     if !h.is_finite()
         || !m.is_finite()
         || !sec.is_finite()
+        || parts[0].starts_with(['+', '-'])
+        || parts[1].starts_with(['+', '-'])
+        || parts.get(2).is_some_and(|p| p.starts_with(['+', '-']))
         || !(0.0..24.0).contains(&h)
         || !(0.0..60.0).contains(&m)
         || !(0.0..60.0).contains(&sec)
@@ -1427,12 +1686,15 @@ fn parse_sexagesimal_hms(tok: &str) -> Result<f64, String> {
 
 fn parse_sexagesimal_dms(tok: &str) -> Result<f64, String> {
     let s = tok.trim();
-    let sign = if s.starts_with('-') { -1.0 } else { 1.0 };
-    let unsigned = s.trim_start_matches(['+', '-']);
-    let replaced = unsigned
-        .replace(['d', 'D', 'm', 'M', 's', 'S', '\'', '"'], ":")
-        .trim_end_matches(':')
-        .to_string();
+    let (sign, unsigned) = if let Some(rest) = s.strip_prefix('-') {
+        (-1.0, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (1.0, rest)
+    } else {
+        (1.0, s)
+    };
+    let replaced_raw = unsigned.replace(['d', 'D', 'm', 'M', 's', 'S', '\'', '"'], ":");
+    let replaced = replaced_raw.strip_suffix(':').unwrap_or(&replaced_raw);
     let parts: Vec<&str> = replaced.split(':').map(str::trim).collect();
     if !(2..=3).contains(&parts.len()) || parts.iter().any(|p| p.is_empty()) {
         return Err(format!("Invalid DS9 Dec sexagesimal coordinate '{tok}'"));
@@ -1453,6 +1715,9 @@ fn parse_sexagesimal_dms(tok: &str) -> Result<f64, String> {
     if !d.is_finite()
         || !m.is_finite()
         || !sec.is_finite()
+        || parts[0].starts_with(['+', '-'])
+        || parts[1].starts_with(['+', '-'])
+        || parts.get(2).is_some_and(|p| p.starts_with(['+', '-']))
         || d < 0.0
         || !(0.0..60.0).contains(&m)
         || !(0.0..60.0).contains(&sec)
@@ -1564,6 +1829,11 @@ fn extract_comment_meta(comment: &str) -> (Option<f64>, Option<String>, Option<S
 /// Supports `image`, `physical`, `fk5`, `icrs`, `galactic` headers, sexagesimal `fk5`/`icrs`
 /// coordinates, `-` exclusion prefixes, and `circle`, `annulus`, `box`, `polygon`, `line` regions.
 pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
+    if text.len() > MAX_DS9_INPUT_BYTES {
+        return Err(format!(
+            "DS9 region file exceeds maximum supported size ({MAX_DS9_INPUT_BYTES} bytes)"
+        ));
+    }
     let mut coord_frame = "image".to_string();
     let mut regions = Vec::new();
     let mut metadata = Vec::new();
@@ -1598,8 +1868,13 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
             if trimmed_stmt.is_empty() {
                 continue;
             }
-            let exclude = trimmed_stmt.starts_with('-');
-            let s = trimmed_stmt.trim_start_matches(['+', '-']).trim_start();
+            let (exclude, s) = if let Some(rest) = trimmed_stmt.strip_prefix('-') {
+                (true, rest.trim_start())
+            } else if let Some(rest) = trimmed_stmt.strip_prefix('+') {
+                (false, rest.trim_start())
+            } else {
+                (false, trimmed_stmt)
+            };
             if s.is_empty() {
                 continue;
             }
@@ -1614,11 +1889,16 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
             let Some(open_idx) = s.find('(') else {
                 continue;
             };
-            let Some(close_idx) = s.rfind(')') else {
+            let Some(close_idx) = s.find(')') else {
                 return Err(format!("Unclosed DS9 region expression: '{s}'"));
             };
-            if close_idx <= open_idx {
+            if close_idx <= open_idx || !s[close_idx + 1..].trim().is_empty() {
                 return Err(format!("Malformed DS9 region expression: '{s}'"));
+            }
+            if regions.len() >= MAX_DS9_REGIONS {
+                return Err(format!(
+                    "DS9 region file exceeds maximum region count ({MAX_DS9_REGIONS})"
+                ));
             }
             let shift = if coord_frame == "image" { 0.5 } else { 0.0 };
             let shape = s[..open_idx].trim().to_ascii_lowercase();
@@ -1678,6 +1958,11 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
                             args.len()
                         ));
                     }
+                    if args.len() / 2 > MAX_DS9_POLYGON_VERTICES {
+                        return Err(format!(
+                            "DS9 polygon exceeds maximum vertex count ({MAX_DS9_POLYGON_VERTICES})"
+                        ));
+                    }
                     let vertices: Vec<[f64; 2]> = args
                         .as_chunks::<2>()
                         .0
@@ -1696,6 +1981,11 @@ pub fn parse_ds9_regions(text: &str) -> Result<Ds9RegionFile, String> {
                         .copied()
                         .or(comment_width)
                         .unwrap_or(3.0);
+                    if !width_px.is_finite() || width_px <= 0.0 {
+                        return Err(format!(
+                            "DS9 line width_px must be finite and > 0, got {width_px}"
+                        ));
+                    }
                     regions.push(Region2D::Slit {
                         x0: args[0] - shift,
                         y0: args[1] - shift,
@@ -1744,7 +2034,9 @@ pub struct DecimatedProfile {
 /// NaN-safe normalized separable Gaussian pre-smoothing on a 2D row-major grid.
 /// Non-finite pixels remain `NaN` and do not contaminate neighboring finite pixels.
 pub fn smooth_grid_gaussian(grid: &[f32], width: usize, height: usize, sigma_px: f64) -> Vec<f64> {
-    let n = width.saturating_mul(height);
+    let Some(n) = width.checked_mul(height) else {
+        return Vec::new();
+    };
     if n == 0 || grid.len() < n {
         return Vec::new();
     }
@@ -1776,7 +2068,7 @@ pub fn smooth_grid_gaussian(grid: &[f32], width: usize, height: usize, sigma_px:
             }
             let x_lo = ix.saturating_sub(r_usize);
             let x_hi = (ix + r_usize).min(width - 1);
-            let k_start = r_usize + x_lo - ix;
+            let k_start = r_usize - (ix - x_lo);
             let mut sum = 0.0;
             let mut wsum = 0.0;
             for (offset, nx) in (x_lo..=x_hi).enumerate() {
@@ -1799,7 +2091,7 @@ pub fn smooth_grid_gaussian(grid: &[f32], width: usize, height: usize, sigma_px:
         let row = iy * width;
         let y_lo = iy.saturating_sub(r_usize);
         let y_hi = (iy + r_usize).min(height - 1);
-        let k_start = r_usize + y_lo - iy;
+        let k_start = r_usize - (iy - y_lo);
         for ix in 0..width {
             if !grid[row + ix].is_finite() {
                 continue;
@@ -1933,7 +2225,10 @@ pub fn extract_iso_contours(
     levels: &[f64],
     smooth_sigma_px: f64,
 ) -> Vec<IsoContourLevel> {
-    if width < 2 || height < 2 || grid.len() < width.saturating_mul(height) || levels.is_empty() {
+    let Some(total) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    if width < 2 || height < 2 || grid.len() < total || levels.is_empty() {
         return Vec::new();
     }
 
@@ -2221,8 +2516,8 @@ pub fn decimate_minmax_envelope(x: &[f64], y: &[f64], max_buckets: usize) -> Dec
     let mut oy = Vec::with_capacity(max_buckets * 2);
 
     for b in 0..max_buckets {
-        let start = (b * n) / max_buckets;
-        let end = ((b + 1) * n) / max_buckets;
+        let start = ((b as u128) * (n as u128) / (max_buckets as u128)) as usize;
+        let end = (((b + 1) as u128) * (n as u128) / (max_buckets as u128)) as usize;
         if start >= end {
             continue;
         }
@@ -3069,5 +3364,206 @@ fk5
         assert!(formatted.contains("-circle("));
         let reparsed = parse_ds9_regions(&formatted).expect("re-parse must succeed");
         assert_eq!(reparsed.metadata, parsed.metadata);
+    }
+
+    #[test]
+    fn test_regions_nan_inf_huge_bounds_and_overflow_safe() {
+        let data = vec![1.0_f64; 16 * 16];
+        let bad_regions = [
+            Region2D::Annulus {
+                cx: 8.0,
+                cy: 8.0,
+                r_inner: f64::NAN,
+                r_outer: 5.0,
+            },
+            Region2D::Annulus {
+                cx: 8.0,
+                cy: 8.0,
+                r_inner: 2.0,
+                r_outer: f64::INFINITY,
+            },
+            Region2D::Circle {
+                cx: f64::NEG_INFINITY,
+                cy: 8.0,
+                r: 5.0,
+            },
+            Region2D::Box {
+                cx: 8.0,
+                cy: 8.0,
+                width: f64::INFINITY,
+                height: 4.0,
+                angle_deg: 0.0,
+            },
+            Region2D::Box {
+                cx: 8.0,
+                cy: 8.0,
+                width: 4.0,
+                height: 4.0,
+                angle_deg: f64::NAN,
+            },
+            Region2D::Polygon {
+                vertices: vec![[0.0, 0.0], [f64::NAN, 10.0], [10.0, 10.0]],
+            },
+            Region2D::Slit {
+                x0: 0.0,
+                y0: 0.0,
+                x1: f64::INFINITY,
+                y1: 5.0,
+                width_px: 2.0,
+            },
+        ];
+
+        for reg in &bad_regions {
+            assert!(!reg.contains_point(8.0, 8.0), "invalid region matched: {reg:?}");
+            assert!(!PreparedRegion::from_region(reg).contains_point(8.0, 8.0));
+            let st = compute_region_stats(&data, 16, 16, reg);
+            assert_eq!(st.pixel_count, 0, "expected 0 pixels for {reg:?}");
+            assert_eq!(st.finite_count, 0);
+        }
+
+        // Huge finite bounds must not overflow isize or r*r
+        let huge_circle = Region2D::Circle {
+            cx: 8.0,
+            cy: 8.0,
+            r: 1e200,
+        };
+        assert!(huge_circle.contains_point(8.0, 8.0));
+        assert!(!huge_circle.contains_point(1e201, 8.0));
+        assert_eq!(compute_region_stats(&data, 16, 16, &huge_circle).pixel_count, 256);
+
+        let far_circle = Region2D::Circle {
+            cx: -1e300,
+            cy: 1e300,
+            r: 5.0,
+        };
+        assert_eq!(compute_region_stats(&data, 16, 16, &far_circle).pixel_count, 0);
+
+        // Extreme finite pixel values [-1e308, 1e308] keep histogram finite
+        let extreme = vec![-1e308, 0.0, 1e308, 1e308];
+        let ext_st = compute_region_stats(
+            &extreme,
+            2,
+            2,
+            &Region2D::Box {
+                cx: 1.0,
+                cy: 1.0,
+                width: 4.0,
+                height: 4.0,
+                angle_deg: 0.0,
+            },
+        );
+        assert_eq!(ext_st.finite_count, 4);
+        assert_eq!(ext_st.histogram_64.iter().sum::<u32>(), 4);
+        assert!(ext_st.snr.is_finite());
+
+        // Dimension overflow and short buffer return empty stats honestly
+        let box_ok = Region2D::Box {
+            cx: 1.0,
+            cy: 1.0,
+            width: 2.0,
+            height: 2.0,
+            angle_deg: 0.0,
+        };
+        assert_eq!(compute_region_stats(&data, usize::MAX, 2, &box_ok).pixel_count, 0);
+        assert_eq!(compute_region_stats(&data[..4], 8, 8, &box_ok).pixel_count, 0);
+        assert!(smooth_grid_gaussian(&[1.0_f32; 4], usize::MAX, 2, 1.0).is_empty());
+        assert!(extract_iso_contours(&[1.0_f32; 4], usize::MAX, 2, &[0.5], 0.0).is_empty());
+    }
+
+    #[test]
+    fn test_pv_slice_extreme_and_cosmology_edge_cases() {
+        let cube = vec![1.0_f32; 8 * 8 * 4];
+        let v_axis = vec![-100.0, -50.0, 50.0, 100.0];
+        let huge_slit = PvSlit {
+            x0: 0.0,
+            y0: 0.0,
+            x1: 1e150,
+            y1: 0.0,
+            width_px: 2.0,
+        };
+        let pv = extract_pv_slice_with_distance(&cube, 8, 8, 4, &v_axis, &huge_slit, 0.5, 0.0, 1e-308)
+            .expect("finite huge slit should not panic");
+        assert_eq!(pv.n_pos, 256);
+        assert!(pv.offset_arcsec.iter().all(|v| v.is_finite()));
+        assert!(BilinearStencil::build(8, 8, f64::NAN, 1.0).is_none());
+        assert!(BilinearStencil::build(0, 8, 1.0, 1.0).is_none());
+        assert_eq!(planck18_angular_diameter_distance_mpc(1e200), 0.0);
+
+        // Overflowing cube dims and huge cube values stay safe
+        let huge_vals = vec![1e38_f32; 4 * 4 * 2];
+        let ok_slit = PvSlit {
+            x0: 0.0,
+            y0: 2.0,
+            x1: 3.0,
+            y1: 2.0,
+            width_px: 1.0,
+        };
+        let pv_big = extract_pv_slice(&huge_vals, 4, 4, 2, &[-10.0, 10.0], &ok_slit, 1.0, 0.1).unwrap();
+        assert!(pv_big.values.iter().all(|v| v.is_finite()));
+        assert!(pv_big
+            .v_centroid_kms
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite()));
+        assert!(extract_pv_slice(&cube, usize::MAX, 2, 2, &[-1.0, 1.0], &ok_slit, 1.0, 0.1).is_err());
+    }
+
+    #[test]
+    fn test_ds9_and_decimation_edge_cases() {
+        // Oversized DS9 input
+        let oversized = "#".repeat(MAX_DS9_INPUT_BYTES + 1);
+        assert!(parse_ds9_regions(&oversized).is_err());
+
+        // Too many regions
+        let many = "circle(1,1,1)\n".repeat(MAX_DS9_REGIONS + 1);
+        assert!(parse_ds9_regions(&many).is_err());
+
+        // Oversized polygon
+        let mut poly = String::from("polygon(");
+        for i in 0..=MAX_DS9_POLYGON_VERTICES {
+            if i > 0 {
+                poly.push(',');
+            }
+            let _ = write!(poly, "{i},{i}");
+        }
+        poly.push(')');
+        assert!(parse_ds9_regions(&poly).is_err());
+
+        // Malformed double sign, double trailing colon, double exclusion prefix, non-positive width
+        assert!(parse_ds9_regions("fk5\ncircle(12:00:00,--00:30:00,10\")").is_err());
+        assert!(parse_ds9_regions("fk5\ncircle(12:00::,+04:00:00,10\")").is_err());
+        assert!(parse_ds9_regions("line(1,2,3,4,0)").is_err());
+        assert!(parse_ds9_regions("line(1,2,3,4,-2.5)").is_err());
+        assert!(parse_ds9_regions("circle(1,2,3)extra").is_err());
+        let double_neg = parse_ds9_regions("--circle(10,10,5)").unwrap();
+        assert!(double_neg.regions.is_empty());
+
+        // format_ds9_regions_with_meta sanitizes color injection and skips non-finite regions
+        let regs = vec![
+            Region2D::Circle { cx: f64::NAN, cy: 1.0, r: 2.0 },
+            Region2D::Circle { cx: 5.0, cy: 5.0, r: 2.0 },
+        ];
+        let meta = vec![
+            Ds9RegionMeta::default(),
+            Ds9RegionMeta {
+                exclude: false,
+                color: Some("red\x1b\ncircle(1,1,9)#inj".to_string()),
+                text: Some("hi\0\x1bthere{x}".to_string()),
+            },
+        ];
+        let text = format_ds9_regions_with_meta(&regs, &meta, "image");
+        assert!(!text.contains("NaN"));
+        assert!(!text.contains("circle(1,1,9)"));
+        assert!(text.contains("color=red"));
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\0'));
+
+        // Decimation edge cases
+        let empty = decimate_minmax_envelope(&[], &[], 10);
+        assert!(empty.x.is_empty() && !empty.decimated);
+        let all_nan = decimate_minmax_envelope(&[1.0, 2.0, 3.0, 4.0], &[f64::NAN; 4], 1);
+        assert!(all_nan.x.is_empty() && all_nan.decimated);
+        let zero_buckets = decimate_minmax_envelope(&[1.0, 2.0], &[3.0, 4.0], 0);
+        assert_eq!(zero_buckets.x, vec![1.0, 2.0]);
     }
 }

@@ -17,6 +17,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
 
+const MAX_HISTOGRAM_BINS: usize = 4096;
+
 /// Axis-aligned sky ROI rectangle (`[x0_kpc, x1_kpc] × [y0_kpc, y1_kpc]`) combined with
 /// a normalized line-of-sight depth slab `[depth_start_frac, depth_end_frac]` in `[0, 1]`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -44,8 +46,12 @@ impl RoiBox {
         }
         let ds = self.depth_start_frac.clamp(0.0, 1.0);
         let de = self.depth_end_frac.clamp(0.0, 1.0);
-        (self.x1_kpc - self.x0_kpc).abs() > 0.0
-            && (self.y1_kpc - self.y0_kpc).abs() > 0.0
+        let dx = self.x1_kpc - self.x0_kpc;
+        let dy = self.y1_kpc - self.y0_kpc;
+        dx.is_finite()
+            && dy.is_finite()
+            && dx.abs() > 0.0
+            && dy.abs() > 0.0
             && (de - ds).abs() > 0.0
     }
 
@@ -82,20 +88,39 @@ impl RoiBox {
 
     #[inline]
     pub fn width_kpc(&self) -> f64 {
-        (self.x1_kpc - self.x0_kpc).abs()
+        let w = (self.x1_kpc - self.x0_kpc).abs();
+        if w.is_finite() {
+            w
+        } else {
+            0.0
+        }
     }
 
     /// Generate `n_grid × n_grid` cell-centered sky coordinates `(x_kpc, y_kpc)` spanning the ROI.
     pub fn grid_points(&self, n_grid: usize) -> Vec<[f64; 2]> {
         let n = n_grid.clamp(1, 32);
         let b = self.normalized();
-        let dx = (b.x1_kpc - b.x0_kpc) / (n as f64);
-        let dy = (b.y1_kpc - b.y0_kpc) / (n as f64);
+        let span_x = b.x1_kpc - b.x0_kpc;
+        let span_y = b.y1_kpc - b.y0_kpc;
+        let n_f = n as f64;
+        let inv_n = 1.0 / n_f;
+        let dx = span_x / n_f;
+        let dy = span_y / n_f;
         let mut pts = Vec::with_capacity(n * n);
         for iy in 0..n {
-            let y = b.y0_kpc + ((iy as f64) + 0.5) * dy;
+            let y = if span_y.is_finite() {
+                b.y0_kpc + ((iy as f64) + 0.5) * dy
+            } else {
+                let ty = ((iy as f64) + 0.5) * inv_n;
+                b.y0_kpc * (1.0 - ty) + b.y1_kpc * ty
+            };
             for ix in 0..n {
-                let x = b.x0_kpc + ((ix as f64) + 0.5) * dx;
+                let x = if span_x.is_finite() {
+                    b.x0_kpc + ((ix as f64) + 0.5) * dx
+                } else {
+                    let tx = ((ix as f64) + 0.5) * inv_n;
+                    b.x0_kpc * (1.0 - tx) + b.x1_kpc * tx
+                };
                 pts.push([x, y]);
             }
         }
@@ -174,7 +199,7 @@ pub struct RayBundleResult {
 /// Compute exact linear-interpolated quantile `q in [0, 1]` on a non-empty sorted slice.
 #[inline]
 pub fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
-    if sorted.is_empty() {
+    if sorted.is_empty() || q.is_nan() {
         return 0.0;
     }
     if sorted.len() == 1 {
@@ -188,7 +213,12 @@ pub fn sorted_quantile(sorted: &[f64], q: f64) -> f64 {
         sorted[lo]
     } else {
         let frac = pos - (lo as f64);
-        sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+        let val = sorted[lo] * (1.0 - frac) + sorted[hi] * frac;
+        if val.is_finite() {
+            val
+        } else {
+            sorted[lo]
+        }
     }
 }
 
@@ -249,70 +279,15 @@ fn sorted_mad(sorted: &[f64], med: f64) -> f64 {
     }
 }
 
-/// Compute robust iterative `sigma`-clipped `(mean, std)` on a sorted finite slice.
-///
-/// Pass 0 anchors on the median and MAD-scaled dispersion (`1.4826 * MAD`) when the MAD
-/// is strictly positive so severe extreme outliers cannot inflate the initial standard
-/// deviation and mask themselves. Subsequent passes refine iteratively around the mean
-/// until convergence (up to `max_iters`).
-pub fn sigma_clipped_mean_std(sorted: &[f64], sigma_clip: f64, max_iters: usize) -> (f64, f64) {
-    let n = sorted.len();
-    if n == 0 {
-        return (0.0, 0.0);
-    }
-    if n == 1 {
-        return (sorted[0], 0.0);
-    }
-
-    let sigma_k = sigma_clip.max(0.5);
-    let mut active: &[f64] = sorted;
-
-    // Pass 0: robust median + MAD rejection via O(N) zero-alloc MAD and O(log N) slice bounds
-    let med = sorted_quantile(active, 0.5);
-    let mad = sorted_mad(active, med);
-    let robust_sigma = 1.4826 * mad;
-    if robust_sigma > 0.0 {
-        let bound = sigma_k * robust_sigma;
-        let lo = active.partition_point(|&v| v < med && (v - med).abs() > bound);
-        let hi = active.partition_point(|&v| v <= med || (v - med).abs() <= bound);
-        let kept = hi.saturating_sub(lo);
-        if kept * 2 >= active.len() && kept > 0 {
-            active = &active[lo..hi];
-        }
-    }
-
-    // Iterative mean + standard deviation clipping on contiguous sub-slices (zero heap allocations)
-    for _ in 0..max_iters.max(1) {
-        let m = active.len();
-        if m <= 2 {
-            break;
-        }
-        let inv_m = 1.0 / (m as f64);
-        let mean = active.iter().sum::<f64>() * inv_m;
-        let var = active
-            .iter()
-            .map(|&v| {
-                let d = v - mean;
-                d * d
-            })
-            .sum::<f64>()
-            * inv_m;
-        let std = var.sqrt();
-        if std <= 0.0 {
-            return (mean, 0.0);
-        }
-        let bound = sigma_k * std;
-        let lo = active.partition_point(|&v| v < mean && (v - mean).abs() > bound);
-        let hi = active.partition_point(|&v| v <= mean || (v - mean).abs() <= bound);
-        let kept = hi.saturating_sub(lo);
-        if kept == 0 || kept == m {
-            return (mean, std);
-        }
-        active = &active[lo..hi];
-    }
-
+#[inline]
+fn mean_and_std_finite(active: &[f64]) -> (f64, f64) {
     let inv_m = 1.0 / (active.len() as f64);
-    let mean = active.iter().sum::<f64>() * inv_m;
+    let raw_mean = active.iter().sum::<f64>() * inv_m;
+    let mean = if raw_mean.is_finite() {
+        raw_mean
+    } else {
+        active.iter().map(|&v| v * inv_m).sum::<f64>()
+    };
     let var = active
         .iter()
         .map(|&v| {
@@ -324,13 +299,92 @@ pub fn sigma_clipped_mean_std(sorted: &[f64], sigma_clip: f64, max_iters: usize)
     (mean, var.sqrt())
 }
 
+fn sigma_clipped_mean_std_finite(sorted: &[f64], sigma_clip: f64, max_iters: usize) -> (f64, f64) {
+    let n = sorted.len();
+    if n == 0 {
+        return (0.0, 0.0);
+    }
+    if n == 1 {
+        return (sorted[0], 0.0);
+    }
+    if sigma_clip.is_nan() {
+        return (0.0, 0.0);
+    }
+    if !sigma_clip.is_finite() && sigma_clip.is_sign_positive() {
+        return mean_and_std_finite(sorted);
+    }
+
+    let sigma_k = sigma_clip.max(0.5);
+    let mut active: &[f64] = sorted;
+
+    // Pass 0: robust median + MAD rejection via O(N) zero-alloc MAD and O(log N) slice bounds
+    let med = sorted_quantile(active, 0.5);
+    let mad = sorted_mad(active, med);
+    let robust_sigma = 1.4826 * mad;
+    if robust_sigma.is_finite() && robust_sigma > 0.0 {
+        let bound = sigma_k * robust_sigma;
+        if bound.is_finite() {
+            let lo = active.partition_point(|&v| v < med && (v - med).abs() > bound);
+            let hi = active.partition_point(|&v| v <= med || (v - med).abs() <= bound);
+            let kept = hi.saturating_sub(lo);
+            if kept * 2 >= active.len() && kept > 0 {
+                active = &active[lo..hi];
+            }
+        }
+    }
+
+    // Iterative mean + standard deviation clipping on contiguous sub-slices (zero heap allocations)
+    for _ in 0..max_iters.max(1) {
+        let m = active.len();
+        if m <= 2 {
+            break;
+        }
+        let (mean, std) = mean_and_std_finite(active);
+        if !std.is_finite() || std <= 0.0 {
+            return (mean, std);
+        }
+        let bound = sigma_k * std;
+        if !bound.is_finite() {
+            return (mean, std);
+        }
+        let lo = active.partition_point(|&v| v < mean && (v - mean).abs() > bound);
+        let hi = active.partition_point(|&v| v <= mean || (v - mean).abs() <= bound);
+        let kept = hi.saturating_sub(lo);
+        if kept == 0 || kept == m {
+            return (mean, std);
+        }
+        active = &active[lo..hi];
+    }
+
+    mean_and_std_finite(active)
+}
+
+/// Compute robust iterative `sigma`-clipped `(mean, std)` on a sorted finite slice.
+///
+/// Pass 0 anchors on the median and MAD-scaled dispersion (`1.4826 * MAD`) when the MAD
+/// is strictly positive so severe extreme outliers cannot inflate the initial standard
+/// deviation and mask themselves. Subsequent passes refine iteratively around the mean
+/// until convergence (up to `max_iters`).
+pub fn sigma_clipped_mean_std(sorted: &[f64], sigma_clip: f64, max_iters: usize) -> (f64, f64) {
+    if sorted.is_empty() || sigma_clip.is_nan() {
+        return (0.0, 0.0);
+    }
+    if sorted.iter().all(|v| v.is_finite()) {
+        sigma_clipped_mean_std_finite(sorted, sigma_clip, max_iters)
+    } else {
+        let mut clean: Vec<f64> = sorted.iter().copied().filter(|v| v.is_finite()).collect();
+        clean.sort_unstable_by(|a, b| a.total_cmp(b));
+        sigma_clipped_mean_std_finite(&clean, sigma_clip, max_iters)
+    }
+}
+
 fn compute_histogram_from_owned_finite(
     field: &str,
     unit: &str,
     mut sorted: Vec<f64>,
     n_bins: usize,
 ) -> HistogramDist {
-    let bins = n_bins.max(1);
+    let bins = n_bins.clamp(1, MAX_HISTOGRAM_BINS);
     if sorted.is_empty() {
         let inv_bins = 1.0 / (bins as f64);
         let bin_edges: Vec<f64> = (0..=bins).map(|i| (i as f64) * inv_bins).collect();
@@ -360,39 +414,69 @@ fn compute_histogram_from_owned_finite(
     let min_val = sorted[0];
     let max_val = sorted[sample_count - 1];
 
-    let (lo, hi) = if (max_val - min_val).abs() < 1e-12 {
+    let raw_diff = max_val - min_val;
+    let (lo, hi) = if raw_diff.is_finite() && raw_diff.abs() < 1e-12 {
         (min_val - 0.5, max_val + 0.5)
     } else {
         (min_val, max_val)
     };
-    let width = (hi - lo) / (bins as f64);
+    let span = hi - lo;
+    let bins_f = bins as f64;
 
     let mut bin_edges = Vec::with_capacity(bins + 1);
-    for i in 0..=bins {
-        bin_edges.push(lo + (i as f64) * width);
-    }
     let mut bin_centers = Vec::with_capacity(bins);
-    for i in 0..bins {
-        bin_centers.push(lo + ((i as f64) + 0.5) * width);
-    }
-
     let mut counts = vec![0u64; bins];
     let last_bin = bins - 1;
-    for &v in &sorted {
-        let raw_idx = ((v - lo) / width).floor();
-        let idx = if raw_idx <= 0.0 {
-            0
-        } else {
-            (raw_idx as usize).min(last_bin)
-        };
-        counts[idx] += 1;
+
+    if span.is_finite() {
+        let width = span / bins_f;
+        for i in 0..=bins {
+            bin_edges.push(lo + (i as f64) * width);
+        }
+        for i in 0..bins {
+            bin_centers.push(lo + ((i as f64) + 0.5) * width);
+        }
+        for &v in &sorted {
+            let raw_idx = ((v - lo) / width).floor();
+            let idx = if raw_idx <= 0.0 {
+                0
+            } else {
+                (raw_idx as usize).min(last_bin)
+            };
+            counts[idx] = counts[idx].saturating_add(1);
+        }
+    } else if bins == 1 {
+        bin_edges.push(lo);
+        bin_edges.push(hi);
+        bin_centers.push(0.5 * lo + 0.5 * hi);
+        counts[0] = sample_count as u64;
+    } else {
+        let width = hi / bins_f - lo / bins_f;
+        for i in 0..=bins {
+            let t = (i as f64) / bins_f;
+            bin_edges.push(lo * (1.0 - t) + hi * t);
+        }
+        for i in 0..bins {
+            bin_centers.push(0.5 * bin_edges[i] + 0.5 * bin_edges[i + 1]);
+        }
+        let lo_over_w = lo / width;
+        for &v in &sorted {
+            let raw_idx = ((v / width) - lo_over_w).floor();
+            let idx = if !raw_idx.is_finite() || raw_idx <= 0.0 {
+                0
+            } else {
+                (raw_idx as usize).min(last_bin)
+            };
+            counts[idx] = counts[idx].saturating_add(1);
+        }
     }
 
     let median = sorted_quantile(&sorted, 0.5);
     let p16 = sorted_quantile(&sorted, 0.16);
     let p84 = sorted_quantile(&sorted, 0.84);
-    let iqr = p84 - p16;
-    let (sigma_clipped_mean, sigma_clipped_std) = sigma_clipped_mean_std(&sorted, 3.0, 5);
+    let raw_iqr = p84 - p16;
+    let iqr = if raw_iqr.is_finite() { raw_iqr } else { 0.0 };
+    let (sigma_clipped_mean, sigma_clipped_std) = sigma_clipped_mean_std_finite(&sorted, 3.0, 5);
 
     HistogramDist {
         field: field.to_string(),
@@ -437,7 +521,7 @@ pub fn compute_roi_3d_histogram(
     cells_z: &[f64],
     n_bins: usize,
 ) -> RoiHistogramResult {
-    let bins = n_bins.max(1);
+    let bins = n_bins.clamp(1, MAX_HISTOGRAM_BINS);
 
     let mut log_nh_vals = Vec::with_capacity(cells_nh.len());
     for &v in cells_nh {
@@ -601,7 +685,12 @@ pub fn compute_bundle_summary(
                 valid_log_ns.len() - first_covered
             };
             let fc = (covered as f64) * inv_len;
-            let mean = valid_log_ns.iter().sum::<f64>() * inv_len;
+            let raw_mean = valid_log_ns.iter().sum::<f64>() * inv_len;
+            let mean = if raw_mean.is_finite() {
+                raw_mean
+            } else {
+                valid_log_ns.iter().map(|&v| v * inv_len).sum::<f64>()
+            };
             (
                 fc,
                 sorted_quantile(&valid_log_ns, 0.5),
@@ -639,14 +728,40 @@ pub fn extract_roi_3d_histogram_from_snapshot(
     roi: &RoiBox,
     n_bins: usize,
 ) -> RoiHistogramResult {
+    let bins = n_bins.clamp(1, MAX_HISTOGRAM_BINS);
+    if !roi.is_valid()
+        || snapshot.x_kpc.len() != snapshot.y_kpc.len()
+        || snapshot.x_kpc.len() != snapshot.z_kpc.len()
+    {
+        return build_roi_histogram_from_logs(Vec::new(), Vec::new(), Vec::new(), bins);
+    }
     let b = roi.normalized();
     let center = snapshot.effective_center_kpc();
+    if !center[0].is_finite() || !center[1].is_finite() || !center[2].is_finite() {
+        return build_roi_histogram_from_logs(Vec::new(), Vec::new(), Vec::new(), bins);
+    }
     let half = snapshot.effective_half_span_kpc(center);
+    if !half.is_finite() || half < 0.0 {
+        return build_roi_histogram_from_logs(Vec::new(), Vec::new(), Vec::new(), bins);
+    }
 
-    let dz_lo = -half + b.depth_start_frac * (2.0 * half);
-    let dz_hi = -half + b.depth_end_frac * (2.0 * half);
+    let span = 2.0 * half;
+    let dz_lo = if span.is_finite() {
+        -half + b.depth_start_frac * span
+    } else {
+        half * (2.0 * b.depth_start_frac - 1.0)
+    };
+    let dz_hi = if span.is_finite() {
+        -half + b.depth_end_frac * span
+    } else {
+        half * (2.0 * b.depth_end_frac - 1.0)
+    };
 
-    let n = snapshot.len();
+    let n = snapshot
+        .len()
+        .min(snapshot.x_kpc.len())
+        .min(snapshot.y_kpc.len())
+        .min(snapshot.z_kpc.len());
     let (log_nh_vals, log_t_vals, log_z_vals) = (0..n)
         .into_par_iter()
         .fold(
@@ -670,17 +785,23 @@ pub fn extract_roi_3d_histogram_from_snapshot(
                     && dz >= dz_lo
                     && dz <= dz_hi
                 {
-                    let nh = snapshot.nh_cm3[i] as f64;
-                    if nh.is_finite() && nh > 0.0 {
-                        lnh.push(nh.log10());
+                    if let Some(&nh_raw) = snapshot.nh_cm3.get(i) {
+                        let nh = nh_raw as f64;
+                        if nh.is_finite() && nh > 0.0 {
+                            lnh.push(nh.log10());
+                        }
                     }
-                    let t = snapshot.temp_k[i] as f64;
-                    if t.is_finite() && t > 0.0 {
-                        lt.push(t.log10());
+                    if let Some(&t_raw) = snapshot.temp_k.get(i) {
+                        let t = t_raw as f64;
+                        if t.is_finite() && t > 0.0 {
+                            lt.push(t.log10());
+                        }
                     }
-                    let zv = snapshot.metallicity_zsun[i] as f64;
-                    if zv.is_finite() && zv >= 0.0 {
-                        lz.push(zv.max(1e-6).log10());
+                    if let Some(&z_raw) = snapshot.metallicity_zsun.get(i) {
+                        let zv = z_raw as f64;
+                        if zv.is_finite() && zv >= 0.0 {
+                            lz.push(zv.max(1e-6).log10());
+                        }
                     }
                 }
                 (lnh, lt, lz)
@@ -696,7 +817,7 @@ pub fn extract_roi_3d_histogram_from_snapshot(
             },
         );
 
-    build_roi_histogram_from_logs(log_nh_vals, log_t_vals, log_z_vals, n_bins.max(1))
+    build_roi_histogram_from_logs(log_nh_vals, log_t_vals, log_z_vals, bins)
 }
 
 /// Cast a `rayon`-parallel `grid_n × grid_n` sightline bundle through `roi` along the `+z`
@@ -712,18 +833,53 @@ pub fn cast_ion_bundle_from_snapshot(
 ) -> RayBundleResult {
     let t0 = Instant::now();
     let clamped_n = grid_n.clamp(1, 12);
+    let empty_bundle = || {
+        let summary = compute_bundle_summary(ion.spec().name, &[], &[], &[], log_n_thresh);
+        RayBundleResult {
+            summary,
+            grid_n: clamped_n,
+            ray_coords_kpc: Vec::new(),
+            ray_fluxes: Vec::new(),
+            ray_taus: Vec::new(),
+            ray_log_ns: Vec::new(),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    };
+    if !roi.is_valid()
+        || snapshot.x_kpc.len() != snapshot.y_kpc.len()
+        || snapshot.x_kpc.len() != snapshot.z_kpc.len()
+    {
+        return empty_bundle();
+    }
     let b = roi.normalized();
     let ray_coords_kpc = b.grid_points(clamped_n);
 
     let center = snapshot.effective_center_kpc();
     let [cx, cy, cz] = center;
+    if !cx.is_finite() || !cy.is_finite() || !cz.is_finite() {
+        return empty_bundle();
+    }
     let half = snapshot.effective_half_span_kpc(center);
+    if !half.is_finite() || half < 0.0 {
+        return empty_bundle();
+    }
     let span = 2.0 * half;
-
-    let z_start = cz - half + b.depth_start_frac * span;
-    let z_len = ((b.depth_end_frac - b.depth_start_frac) * span).max(1e-3);
+    let z_start = if span.is_finite() {
+        cz - half + b.depth_start_frac * span
+    } else {
+        cz + half * (2.0 * b.depth_start_frac - 1.0)
+    };
+    let z_len = if span.is_finite() {
+        ((b.depth_end_frac - b.depth_start_frac) * span).max(1e-3)
+    } else {
+        (((b.depth_end_frac - b.depth_start_frac) * 2.0) * half).max(1e-3)
+    };
+    if !z_start.is_finite() || !z_len.is_finite() {
+        return empty_bundle();
+    }
 
     struct BundleRayData {
+        coord_kpc: [f64; 2],
         v_kms: Vec<f64>,
         flux: Vec<f64>,
         tau: Vec<f64>,
@@ -733,9 +889,16 @@ pub fn cast_ion_bundle_from_snapshot(
     let per_ray: Vec<BundleRayData> = ray_coords_kpc
         .par_iter()
         .enumerate()
-        .map(|(ray_idx, &[x_rel, y_rel])| {
+        .filter_map(|(ray_idx, &[x_rel, y_rel])| {
+            let origin_kpc = [cx + x_rel, cy + y_rel, z_start];
+            if !origin_kpc[0].is_finite()
+                || !origin_kpc[1].is_finite()
+                || !origin_kpc[2].is_finite()
+            {
+                return None;
+            }
             let ray_spec = RaySpec {
-                origin_kpc: [cx + x_rel, cy + y_rel, z_start],
+                origin_kpc,
                 direction: [0.0, 0.0, 1.0],
                 length_kpc: z_len,
                 step_kpc: None,
@@ -750,12 +913,13 @@ pub fn cast_ion_bundle_from_snapshot(
                 .wrapping_add((ray_idx as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             ray_cfg.run_voigt_fit = false;
             let spec = synthesize_ion_spectrum(ion, &cast.samples, &ray_cfg);
-            BundleRayData {
+            Some(BundleRayData {
+                coord_kpc: [x_rel, y_rel],
                 v_kms: spec.velocity_kms,
                 flux: spec.flux_true,
                 tau: spec.tau,
                 log_n: spec.log10_n_cm2,
-            }
+            })
         })
         .collect();
 
@@ -763,10 +927,12 @@ pub fn cast_ion_bundle_from_snapshot(
         .first()
         .map(|r| r.v_kms.clone())
         .unwrap_or_default();
+    let mut kept_coords_kpc = Vec::with_capacity(per_ray.len());
     let mut ray_fluxes = Vec::with_capacity(per_ray.len());
     let mut ray_taus = Vec::with_capacity(per_ray.len());
     let mut ray_log_ns = Vec::with_capacity(per_ray.len());
     for r in per_ray {
+        kept_coords_kpc.push(r.coord_kpc);
         ray_fluxes.push(r.flux);
         ray_taus.push(r.tau);
         ray_log_ns.push(r.log_n);
@@ -783,7 +949,7 @@ pub fn cast_ion_bundle_from_snapshot(
     RayBundleResult {
         summary,
         grid_n: clamped_n,
-        ray_coords_kpc,
+        ray_coords_kpc: kept_coords_kpc,
         ray_fluxes,
         ray_taus,
         ray_log_ns,
@@ -1282,5 +1448,197 @@ mod tests {
         };
         let hist = extract_roi_3d_histogram_from_snapshot(&snap, &roi, 8);
         assert_eq!(hist.sample_count, 4, "cutout depth slab must use loaded extent, not 51.6 Mpc parent box");
+    }
+
+    #[test]
+    fn test_roi_overflow_nan_oversized_bins_and_ragged_snapshot() {
+        let huge_roi = RoiBox {
+            x0_kpc: -1e308,
+            y0_kpc: -1e308,
+            x1_kpc: 1e308,
+            y1_kpc: 1e308,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        };
+        assert!(!huge_roi.is_valid());
+        assert_eq!(huge_roi.width_kpc(), 0.0);
+        let pts = huge_roi.grid_points(3);
+        assert_eq!(pts.len(), 9);
+        assert!(pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+
+        assert_eq!(sorted_quantile(&[], 0.5), 0.0);
+        assert_eq!(sorted_quantile(&[1.0, 2.0, 3.0], f64::NAN), 0.0);
+        assert_eq!(sorted_quantile(&[1.0, 2.0, 3.0], f64::NEG_INFINITY), 1.0);
+        assert_eq!(sorted_quantile(&[1.0, 2.0, 3.0], f64::INFINITY), 3.0);
+
+        let (m_nan, s_nan) = sigma_clipped_mean_std(&[1.0, f64::NAN, 3.0], 3.0, 3);
+        assert!((m_nan - 2.0).abs() < 1e-12 && (s_nan - 1.0).abs() < 1e-12);
+        assert_eq!(sigma_clipped_mean_std(&[1.0, 2.0], f64::NAN, 3), (0.0, 0.0));
+        let (m_inf, s_inf) = sigma_clipped_mean_std(&[1.0, 2.0, 100.0], f64::INFINITY, 3);
+        assert!(m_inf.is_finite() && s_inf.is_finite() && m_inf > 30.0);
+        let (m_big, s_big) = sigma_clipped_mean_std(&[1e308, 1e308], 3.0, 3);
+        assert!((m_big - 1e308).abs() < 1e293 && s_big == 0.0);
+
+        // Oversized n_bins clamped safely and extreme finite span stays valid (including n_bins = 1)
+        let ext_one = compute_histogram_from_values("x", "u", &[-1e308, 1e308], 1);
+        assert_eq!(ext_one.counts, vec![2]);
+        assert!(ext_one.bin_edges.iter().all(|v| v.is_finite()));
+        assert!(ext_one.bin_centers.iter().all(|v| v.is_finite()));
+
+        let ext = compute_histogram_from_values("x", "u", &[-1e308, 0.0, 1e308, 1e308], usize::MAX);
+        assert_eq!(ext.counts.len(), MAX_HISTOGRAM_BINS);
+        assert_eq!(ext.counts.iter().sum::<u64>(), 4);
+        assert!(ext.bin_edges.iter().all(|v| v.is_finite()));
+        assert!(ext.iqr.is_finite());
+
+        // Extreme log_ns in bundle summary + mismatched ray lengths
+        let bs = compute_bundle_summary(
+            "OVI",
+            &[0.0, 10.0],
+            &[vec![0.5], vec![f64::NAN, f64::INFINITY]],
+            &[1e308, 1e308],
+            13.5,
+        );
+        assert!((bs.mean_log_n - 1e308).abs() < 1e293);
+        assert!((bs.median_flux[0] - 0.5).abs() < 1e-12);
+        assert!((bs.median_flux[1] - 1.0).abs() < 1e-12);
+
+        // Invalid ROI and ragged snapshot columns must not panic
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4)).unwrap();
+        let index = SpatialIndex::build(&snap);
+        let nan_roi = RoiBox {
+            x0_kpc: f64::NAN,
+            y0_kpc: -10.0,
+            x1_kpc: 10.0,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        };
+        assert_eq!(extract_roi_3d_histogram_from_snapshot(&snap, &nan_roi, 0).sample_count, 0);
+        let cfg = SynthesisConfig::default();
+        let empty_bundle = cast_ion_bundle_from_snapshot(&snap, &index, &nan_roi, 2, IonId::OVI, 13.5, &cfg);
+        assert_eq!(empty_bundle.summary.n_rays, 0);
+
+        snap.meta.center_kpc = [0.0; 3];
+        let saved_y = snap.y_kpc.clone();
+        snap.nh_cm3.truncate(1);
+        snap.temp_k.clear();
+        snap.metallicity_zsun.truncate(2);
+        snap.y_kpc.truncate(2);
+        let valid_roi = RoiBox {
+            x0_kpc: -1000.0,
+            y0_kpc: -1000.0,
+            x1_kpc: 1000.0,
+            y1_kpc: 1000.0,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        };
+        assert_eq!(
+            extract_roi_3d_histogram_from_snapshot(&snap, &valid_roi, 8).sample_count,
+            0
+        );
+        assert_eq!(
+            cast_ion_bundle_from_snapshot(&snap, &index, &valid_roi, 2, IonId::OVI, 13.5, &cfg)
+                .summary
+                .n_rays,
+            0
+        );
+
+        snap.y_kpc = saved_y;
+        let ragged_hist = extract_roi_3d_histogram_from_snapshot(&snap, &valid_roi, usize::MAX);
+        assert_eq!(ragged_hist.n_bins, MAX_HISTOGRAM_BINS);
+        assert!(ragged_hist.log_nh.sample_count <= 1);
+        assert_eq!(ragged_hist.log_t.sample_count, 0);
+    }
+
+    #[test]
+    fn test_cast_ion_bundle_ray_coords_lockstep_and_overflow_zlen() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4)).unwrap();
+        snap.x_kpc.clear();
+        snap.y_kpc.clear();
+        snap.z_kpc.clear();
+        snap.stars = None;
+        snap.meta.periodic = false;
+        snap.meta.center_kpc = [1.7e308, 0.0, 0.0];
+        snap.meta.box_size_kpc = 200.0;
+        let index = SpatialIndex::build(&snap);
+        let cfg = SynthesisConfig::default();
+
+        // x0=-5e307, x1=5e307 has finite span (1e308) and grid_n=2 gives x_rel in {-2.5e307, 2.5e307};
+        // cx + 2.5e307 overflows to +inf and is filtered, while cx - 2.5e307 stays finite.
+        let half_overflow_roi = RoiBox {
+            x0_kpc: -5e307,
+            y0_kpc: -10.0,
+            x1_kpc: 5e307,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.2,
+            depth_end_frac: 0.8,
+        };
+        let bundle = cast_ion_bundle_from_snapshot(
+            &snap,
+            &index,
+            &half_overflow_roi,
+            2,
+            IonId::OVI,
+            13.5,
+            &cfg,
+        );
+        assert_eq!(bundle.summary.n_rays, 2);
+        assert_eq!(bundle.ray_coords_kpc.len(), bundle.summary.n_rays);
+        assert_eq!(bundle.ray_fluxes.len(), bundle.summary.n_rays);
+        assert_eq!(bundle.ray_taus.len(), bundle.summary.n_rays);
+        assert_eq!(bundle.ray_log_ns.len(), bundle.summary.n_rays);
+        assert!(bundle.ray_coords_kpc.iter().all(|c| c[0] < 0.0));
+
+        // When 2 * half overflows (half = f64::MAX > f64::MAX / 2), full-depth z_len overflows cleanly -> empty_bundle()
+        let mut huge_snap = GasSnapshot::load_preset("demo-cgm", Some(2)).unwrap();
+        huge_snap.x_kpc.clear();
+        huge_snap.y_kpc.clear();
+        huge_snap.z_kpc.clear();
+        huge_snap.stars = None;
+        huge_snap.meta.periodic = false;
+        huge_snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        huge_snap.meta.crop_radius_kpc = Some(f64::MAX);
+        let huge_index = SpatialIndex::build(&huge_snap);
+        let unit_roi = RoiBox {
+            x0_kpc: -10.0,
+            y0_kpc: -10.0,
+            x1_kpc: 10.0,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.0,
+            depth_end_frac: 1.0,
+        };
+        let overflow_bundle = cast_ion_bundle_from_snapshot(
+            &huge_snap,
+            &huge_index,
+            &unit_roi,
+            2,
+            IonId::OVI,
+            13.5,
+            &cfg,
+        );
+        assert_eq!(overflow_bundle.summary.n_rays, 0);
+        assert!(overflow_bundle.ray_coords_kpc.is_empty());
+
+        // Narrow depth slab (0.25 * 2 * half = 0.5 * half) remains finite and runs
+        let narrow_roi = RoiBox {
+            x0_kpc: -10.0,
+            y0_kpc: -10.0,
+            x1_kpc: 10.0,
+            y1_kpc: 10.0,
+            depth_start_frac: 0.4,
+            depth_end_frac: 0.65,
+        };
+        let narrow_bundle = cast_ion_bundle_from_snapshot(
+            &huge_snap,
+            &huge_index,
+            &narrow_roi,
+            2,
+            IonId::OVI,
+            13.5,
+            &cfg,
+        );
+        assert_eq!(narrow_bundle.summary.n_rays, 4);
+        assert_eq!(narrow_bundle.ray_coords_kpc.len(), 4);
     }
 }
