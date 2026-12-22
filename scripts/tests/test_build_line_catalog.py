@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 from pathlib import Path
@@ -132,6 +133,16 @@ def test_fixtures_and_saved_nist_queries_parse():
     nist = {(r["ion"], r["lam"]): r for r in blc.parse_nist()}
     assert nist[(("Fe", 17), "15.015")]["f"] == "2.31e+00"
     assert sum(ion == ("H", 1) for ion, _ in nist) == 10
+
+
+TSV_SHA256 = "7ac144727b5bcdc10e344e373877fe13df3cb7ff5c7be7d3e32b0f76301765d5"
+
+
+def test_checked_in_list_is_the_generated_one():
+    # The source tables are not in the repository, so the test below is skipped in CI. This pin
+    # is what fails there when a value is edited by hand: regenerate the list, then update it.
+    text = blc.OUT.read_text()  # universal newlines: the same hash on a CRLF checkout
+    assert hashlib.sha256(text.encode()).hexdigest() == TSV_SHA256
 
 
 @pytest.mark.skipif("HALOSIGHT_LINE_SOURCES" not in os.environ, reason="source tables are not in the repository")
