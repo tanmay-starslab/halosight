@@ -113,6 +113,11 @@ class TestIsmFamiliesAndDreams(unittest.TestCase):
             text = (ROOT / path).read_text(encoding="utf-8")
             self.assertNotIn("DREAMS data stays private", text, path)
             self.assertNotIn("DREAMS (private, not covered)", text, path)
+        # The DREAMS snapshots are not a public release: the credits must not thank DREAMS for making them public.
+        cgm_html = (ROOT / "portals/cgm/index.html").read_text(encoding="utf-8")
+        thanks = re.search(r"<p>We thank.*?</p>", cgm_html, re.S).group(0)
+        self.assertNotIn("DREAMS", thanks.split("for making these simulations public")[0])
+        self.assertIn("not a public release", thanks)
 
 
 if __name__ == "__main__":
