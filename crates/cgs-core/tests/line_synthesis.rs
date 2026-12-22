@@ -378,8 +378,46 @@ fn one_cloud_follows_the_flat_part_of_the_curve_of_growth() {
         "thin: W {} against {w_thin}",
         thin.ew_angstrom
     );
+    // Every stage-table ion obeys both limits of the curve of growth with its own f, lambda
+    // and mass: thin W = (pi e^2 / m_e c^2) N f lambda^2, saturated W grows as sqrt(ln tau_0).
+    for id in [
+        "NII_1083", "NIII_989", "OII_834", "OIII_832", "OIV_787", "OV_629", "NeVII_465",
+        "MgX_609", "SiXII_499", "SII_1259", "SIII_1012", "SIV_748", "SV_786", "SVI_933",
+    ] {
+        let l = line(id);
+        let src = line_density_source(l, C23).unwrap();
+        assert!(matches!(src, LineDensitySource::StageTable(_)), "{id}");
+        let b = (2.0 * 1.380649e-16 * 1.0e4 / (l.mass_amu * 1.66053906660e-24)).sqrt() / 1e5;
+        let b = (b * b + 20.0 * 20.0).sqrt();
+        let at = |tau0: f64| {
+            let n_col = tau0 * (b * 1e5) / (SQRT_PI_E2_OVER_MEC * l.f_osc * l.lambda_a * 1e-8);
+            let densities = LineDensities {
+                n_cm3: vec![n_col / KPC_TO_CM],
+                abundance_source: LINE_ABUNDANCE_SOLAR_SCALED,
+                notes: vec![],
+            };
+            let ew = synthesize_line_spectrum(l, src, C23, &densities, &cells, &cfg).ew_angstrom;
+            (n_col, ew)
+        };
+        let (n, w) = at(1e-3);
+        let expected = std::f64::consts::PI.sqrt() * SQRT_PI_E2_OVER_MEC * n * l.f_osc
+            * (l.lambda_a * 1e-8)
+            / (C_KMS * 1e5)
+            * l.lambda_a;
+        assert!((w / expected - 1.0).abs() < 1e-3, "{id} thin: {w} against {expected}");
+        let (_, w_sat) = at(300.0);
+        let ln_tau = 300.0_f64.ln();
+        let flat = l.lambda_a * (2.0 * b / C_KMS) * ln_tau.sqrt() * (1.0 + 0.2886 / ln_tau);
+        assert!((w_sat / flat - 1.0).abs() < 0.02, "{id} saturated: {w_sat} against {flat}");
+    }
     // Thin doublet ratio: f lambda^2 (1.99 for O VI, 2.01 for C IV), not a round 2.
-    for (strong, weak) in [("OVI_1031", "OVI_1037"), ("CIV_1548", "CIV_1550"), ("MgX_609", "MgX_624")] {
+    for (strong, weak) in [
+        ("OVI_1031", "OVI_1037"),
+        ("CIV_1548", "CIV_1550"),
+        ("MgX_609", "MgX_624"),
+        ("SVI_933", "SVI_944"),
+        ("SiXII_499", "SiXII_520"),
+    ] {
         let (a, b) = (line(strong), line(weak));
         let ew = |l: &'static LineSpec| {
             let densities = LineDensities {
@@ -459,6 +497,8 @@ fn stage_table_lines_use_the_table_fraction_and_say_where_the_abundance_comes_fr
     assert!(notes("OIV_787").contains(&"gamma_lower_limit".to_string()));
     assert!(notes("MgX_609").contains(&"no_dust_depletion".to_string()));
     assert!(notes("HI_1025").contains(&"multiplet_mean".to_string()));
+    assert!(notes("HI_1025").contains(&"density_follows_hi_source".to_string()));
+    assert!(!notes("OIV_787").contains(&"density_follows_hi_source".to_string()));
     assert!(notes("SII_1259").is_empty());
     assert_eq!(
         one("HI_1025", C23, &samples, Some(&snap), z, &clean()).abundance_source,

@@ -621,6 +621,26 @@ fn raycast_lines_synthesises_named_lines_and_refuses_what_the_model_lacks() {
     let v: serde_json::Value = serde_json::from_slice(&plain.stdout).expect("json");
     assert!(v.get("line_spectra").is_none());
 
+    // No --model is c23-fg20; --model c17-fg11 gives the c17 numbers, not the cast's.
+    let columns = |args: &[&str]| -> (String, Vec<serde_json::Value>) {
+        let out = run(args);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+        let cols = v["spectra"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["log10_n_cm2"].clone())
+            .collect();
+        (v["model"].as_str().unwrap().to_string(), cols)
+    };
+    let (default_model, default_cols) = columns(&["--json"]);
+    let (c23_model, c23_cols) = columns(&["--model", "c23-fg20", "--json"]);
+    let (c17_model, c17_cols) = columns(&["--model", "c17-fg11", "--json"]);
+    assert_eq!((default_model.as_str(), c23_model.as_str(), c17_model.as_str()), ("c23-fg20", "c23-fg20", "c17-fg11"));
+    assert_eq!(default_cols, c23_cols);
+    assert_ne!(c17_cols, c23_cols, "c17-fg11 must not return the c23-fg20 columns");
+
     // A stage the c17 table lacks is a usage error that names the model that has it.
     let refused = run(&["--model", "c17-fg11", "--lines", "SII_1259", "--json"]);
     assert!(!refused.status.success());

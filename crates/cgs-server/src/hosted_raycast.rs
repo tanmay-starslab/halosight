@@ -1469,8 +1469,7 @@ pub(crate) async fn hosted_raycast_handler(
             &loaded.snapshot,
             z_red,
             &synthesis,
-            include_flux_true,
-            include_flux_lsf,
+            (include_flux_true, include_flux_lsf),
         );
         if let Some(ref filter) = ion_filter {
             if !filter.is_empty() {
@@ -2217,9 +2216,11 @@ mod tests {
 
     #[tokio::test]
     async fn hosted_raycast_supports_oracle_upstream_proxy_and_local_fallthrough() {
+        // An upstream older than `lines`: it echoes the model it was sent and never returns
+        // `line_spectra`.
         let oracle_ok = Router::new().route(
             "/api/hosted/raycast",
-            post(|| async {
+            post(|Json(sent): Json<serde_json::Value>| async move {
                 (
                     StatusCode::OK,
                     Json(serde_json::json!({
@@ -2227,6 +2228,7 @@ mod tests {
                         "source": "hosted_option_b",
                         "object_id": "cgm-488530",
                         "synthetic": false,
+                        "model": sent["model"],
                         "spectra": [{ "ion": "HI", "velocity_kms": [0.0], "flux_lsf": [0.9] }]
                     })),
                 )
@@ -2258,6 +2260,37 @@ mod tests {
         assert_eq!(body["source"], "hosted_option_b");
         assert_eq!(body["cache_status"], "ORACLE");
         assert_eq!(body["data_provenance"], "simulation_cells");
+        // The request named no model: the default is spelled out for the upstream, which may
+        // have another default.
+        assert_eq!(body["model"], "c23-fg20");
+
+        // Asked for lines, the old upstream's answer has none: it is not passed on. The
+        // cached bundle answers instead, with the lines.
+        let cached_file = tmp
+            .join("cache")
+            .join("hf")
+            .join("tng50-sub488530-viz")
+            .join("resolve")
+            .join("main")
+            .join("gas.cgs1");
+        std::fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+        std::fs::write(&cached_file, make_real_arepo_cgs1_bytes()).unwrap();
+        let (status, body) = post_json(
+            &app,
+            "/api/hosted/raycast",
+            serde_json::json!({
+                "object_id": "cgm-488530",
+                "p0": [20.0, -150.0, 0.0],
+                "p1": [20.0, 150.0, 0.0],
+                "scale": "CGM",
+                "suite": "TNG50-1",
+                "lines": ["OVI_1037"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "body={body}");
+        assert_eq!(body["oracle_proxied"], false, "an answer without the lines is not passed on");
+        assert_eq!(body["line_spectra"].as_array().map(Vec::len), Some(1));
 
         srv.abort();
     }

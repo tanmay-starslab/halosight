@@ -63,7 +63,7 @@ Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tau
 | `ion_model` | Ionization model the densities come from (`c17-fg11` or `c23-fg20`): always the requested one. |
 | `density_source` | `engine_ion`: the line belongs to one of the 16 ions and uses the ray's own density of that ion, so O VI 1037 has the O VI 1032 column and the Lyman series follows `hi_model`. `stage_table`: `n_H (n_X / n_H) f_stage` from the all-stage CLOUDY c23.01 / FG20 table. |
 | `abundance_source` | `tracked` (the cell's own C, N, O, Ne, Mg, Si or Fe mass fraction), `solar_scaled` (GASS10 ratio times the cell metallicity: sulfur, and every metal when the snapshot tracks no elements) or `hydrogen`. |
-| `notes` | Caveats on this line and ray: `no_dust_depletion` (Mg, Si, Fe: every atom is counted in the gas phase), `below_grid_T` (absorbing gas colder than the 10^3 K grid edge), `gamma_lower_limit` (the source gives only this line's transition probability), `multiplet_mean` (an unresolved multiplet mean). |
+| `notes` | Caveats on this line and ray: `density_follows_hi_source` (hydrogen lines: H I is the snapshot's own neutral fraction unless `hi_model` says otherwise, whatever the ion model; see the response's `hi_source`), `no_dust_depletion` (Mg, Si, Fe: every atom is counted in the gas phase), `below_grid_T` (absorbing gas colder than the 10^3 K grid edge), `gamma_lower_limit` (the source gives only this line's transition probability), `multiplet_mean` (an unresolved multiplet mean). |
 
 Rules:
 

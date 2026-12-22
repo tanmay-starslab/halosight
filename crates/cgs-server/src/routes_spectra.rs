@@ -165,8 +165,7 @@ pub(crate) fn synthesize_requested_lines(
     snapshot: &GasSnapshot,
     redshift: f64,
     synthesis: &SynthesisConfig,
-    include_flux_true: bool,
-    include_flux_lsf: bool,
+    (include_flux_true, include_flux_lsf): (bool, bool),
 ) -> Option<Vec<LineSpectrum>> {
     let mut spectra = synthesize_lines(lines?, model, samples, Some(snapshot), redshift, synthesis);
     for s in &mut spectra {
@@ -2092,8 +2091,7 @@ pub(crate) async fn ray_cast_handler(
             &loaded.snapshot,
             z_red,
             &synthesis,
-            req.include_flux_true,
-            req.include_flux_lsf,
+            (req.include_flux_true, req.include_flux_lsf),
         );
         let spectra = attach_kinematics(raw_spectra, &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();

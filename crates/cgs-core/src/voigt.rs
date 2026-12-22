@@ -1587,8 +1587,8 @@ pub struct LineDensities {
     pub n_cm3: Vec<f64>,
     /// One of the `LINE_ABUNDANCE_*` labels.
     pub abundance_source: &'static str,
-    /// Caveats that apply to this line on this ray (`no_dust_depletion`, `below_grid_T`,
-    /// `gamma_lower_limit`, `multiplet_mean`).
+    /// Caveats that apply to this line on this ray (`density_follows_hi_source`,
+    /// `no_dust_depletion`, `below_grid_T`, `gamma_lower_limit`, `multiplet_mean`).
     pub notes: Vec<&'static str>,
 }
 
@@ -1652,6 +1652,11 @@ pub fn line_number_densities(
         }
     };
     let mut notes = Vec::new();
+    // H I is the snapshot's own neutral fraction unless the request set `hi_model`; the ion
+    // model does not decide it. The response's `hi_source` says which.
+    if line.element == "H" {
+        notes.push("density_follows_hi_source");
+    }
     if line.gamma_kind == GammaKind::SingleBranch {
         notes.push("gamma_lower_limit");
     }
