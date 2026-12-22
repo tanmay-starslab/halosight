@@ -82,7 +82,7 @@ SIMFORMAT_GIZMO = 2  # GizmoFire reader tag: particle data, hsml is the kernel r
 N_GRID = 128
 L1_ZOOM = 4  # L1 covers the inner quarter of L0, like the other real ISM objects
 H_MIN_VOXELS = 2.0
-K_MAX = 8  # widest kernel radius in voxels on one grid; wider cells go to a 4x coarser grid
+K_MAX = 16  # widest kernel radius in voxels on one grid; wider cells go to a 4x coarser grid
 CHUNK_ELEMENTS = 2.0e7
 LUTS_DEFAULT = _SCRIPTS.parent / "portals" / "ism" / "data" / "viz" / "luts" / "luts.json"
 LUT_NAMES = ["tng_dusk", "tng_ice", "magma", "inferno", "viridis", "cividis", "grey"]
@@ -248,6 +248,9 @@ def build_viz(viz_dir: Path, object_id: str, snapshot: int, half_kpc: float, col
             p005, p01, p10, p50, p99, p995, p999 = _pct(fin, [0.5, 1, 10, 50, 99, 99.5, 99.9])
             if lv == "L0":
                 vmin, vmax = round(p005, 6), round(p999, 6)
+                if key == "nH":  # clouds keep most of their mass in the densest voxels: do not clip them
+                    top = max(float(np.nanmax(cubes[v][0]["nH"])) for v in levels)
+                    vmax = float(np.ceil(np.log10(top) * 1.0e6) / 1.0e6)
                 if not vmax > vmin:
                     raise RuntimeError(f"{key}: invalid stretch vmin={vmin} vmax={vmax}")
                 nh0 = np.nan_to_num(cubes[lv][0]["nH"])
@@ -263,7 +266,8 @@ def build_viz(viz_dir: Path, object_id: str, snapshot: int, half_kpc: float, col
                             "vmin": round(pv[0], 4), "vmax": round(pv[1], 4)}
                 window = [round(p10, 4), round(p995 if key == "nH" else p99, 4)]
             entry, q = _encode(key, lv, cube, vmin, vmax, viz_dir)
-            entry["stats"] = {"stretch": "p0.5..p99.9" if lv == "L0" else "shared_with_L0", **entry["stats"],
+            stretch = "p0.5..max(L0,L1)" if key == "nH" else "p0.5..p99.9"
+            entry["stats"] = {"stretch": stretch if lv == "L0" else "shared_with_L0", **entry["stats"],
                               "p005": round(p005, 6), "p01": round(p01, 6), "p50": round(p50, 6),
                               "p99": round(p99, 6), "p999": round(p999, 6)}
             entry["deposit"] = dict(dep[lv])

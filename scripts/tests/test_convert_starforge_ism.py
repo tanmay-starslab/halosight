@@ -105,6 +105,7 @@ def test_convert_cutout(tmp_path: Path) -> None:
         e = viz["gas"]["fields"]["nH"]["cubes"][lv]
         q = np.frombuffer(gzip.decompress((out / "viz" / e["gz"]["path"]).read_bytes()), dtype=np.uint8)
         assert q.size == 128**3 == e["raw_bytes"]
+        assert e["stats"]["clamp_high_count"] == 0 and abs(e["deposit"]["mass_rel_err_u8_vs_inbox"] - e["deposit"]["mass_rel_err_raw_vs_inbox"]) < 0.02
     dep = viz["gas"]["fields"]["nH"]["cubes"]["L0"]["deposit"]
     assert abs(dep["mass_rel_err_raw_vs_inbox"]) < 0.2  # kernels cross the faces of a small box both ways
 
