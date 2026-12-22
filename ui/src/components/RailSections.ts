@@ -5,6 +5,7 @@
 import { API_BASE } from '../api/coreClient';
 import { findCatalogObjectAsync, resolveRetiredPreset } from '../data/catalog';
 import { gpuTierText } from '../lib/gpuTierInfo';
+import { shortSuiteLabel } from '../lib/objectFilter';
 import { activityStore, type ActivitySnapshot } from '../state/activityStore';
 import {
   pushRecent, readOpen, readRecent, writeOpen, writeRecent, SECTION_IDS,
@@ -134,7 +135,7 @@ export class RailSections {
     const html = items
       .map(
         (e) => `<button type="button" class="rail-row rail-recent" data-recent="${escapeHtml(e.id)}" data-tooltip="${escapeHtml(`${e.name ?? e.id}, ${e.suite ?? ''}, ${e.scale ?? ''}`)}">
-          <span class="rail-row-main">${escapeHtml(e.name ?? e.id)}</span><span class="rail-row-sub">${escapeHtml(`${e.suite ?? ''} ${e.scale ?? ''}`.trim())}</span></button>`,
+          <span class="rail-row-main">${escapeHtml(e.name ?? e.id)}</span><span class="rail-row-sub">${escapeHtml(`${shortSuiteLabel(e.suite ?? '')} ${e.scale ?? ''}`.trim())}</span></button>`,
       )
       .join('');
     return { html, count: String(items.length) };
