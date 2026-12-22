@@ -70,7 +70,12 @@ test('ISM box sizes are true lengths, from a 2 pc cloud to a 40 kpc patch', asyn
 test('a retired preset id opens the default real object and queues one plain note', async () => {
   await ensureFullCatalogLoaded();
   assert.equal(takeRetiredPresetNote(), null);
-  for (const id of [...RETIRED_ISM_PRESET_IDS, 'ism-RTML_50pc', 'ISM-superbubble_500PC', ' ism-ISM_1kpc ']) {
+  // All six, by name: the loop below reads the list itself, so a dropped id would go unseen.
+  assert.deepEqual(
+    [...RETIRED_ISM_PRESET_IDS],
+    ['RTML_50pc', 'CloudCrush_200pc', 'GMC_STARFORGE_20pc', 'Superbubble_500pc', 'ShatteringMist_10pc', 'ISM_1kpc'],
+  );
+  for (const id of [...RETIRED_ISM_PRESET_IDS,'ism-RTML_50pc', 'ISM-superbubble_500PC', ' ism-ISM_1kpc ']) {
     assert.ok(isRetiredPresetId(id), id);
     assert.equal(
       CATALOG_OBJECTS.find((o) => o.id === id.trim() || o.rawId === id.trim()),
