@@ -6,6 +6,7 @@ import { safeFixed, safePrecision } from '../utils/safeFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
@@ -155,6 +156,7 @@ function formatParamHtml(name: string): string {
 }
 
 function injectStylesOnce(): void {
+  if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('sed-fitter-modal-styles')) return;
   const style = document.createElement('style');
   style.id = 'sed-fitter-modal-styles';
@@ -392,7 +394,24 @@ function injectStylesOnce(): void {
   document.head.appendChild(style);
 }
 
+const VALID_SED_TABS: ReadonlySet<string> = new Set(['sed', 'posteriors', 'photometry']);
+const VALID_DUST_LAWS: ReadonlySet<string> = new Set(['calzetti2000', 'smc', 'charlot_fall2000']);
+
+function sanitizeErrorMessage(raw: string): string {
+  const cleaned = raw.replace(/[\r\n\t]+/g, ' ').trim();
+  if (!cleaned) return 'Unknown error';
+  return cleaned.length > 240 ? `${cleaned.slice(0, 237)}...` : cleaned;
+}
+
 export class SedFitterModal {
+  private static isAbortError(err: unknown): boolean {
+    return (
+      (err instanceof DOMException && err.name === 'AbortError') ||
+      (err instanceof Error && err.name === 'AbortError') ||
+      (typeof err === 'object' && err !== null && (err as { name?: string }).name === 'AbortError')
+    );
+  }
+
   private _rovingTablistCleanups: Array<() => void> = [];
   private _bindRovingTablists(): void {
     this._unbindRovingTablists();
@@ -409,6 +428,11 @@ export class SedFitterModal {
   }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
+  private _listenerAbort = new AbortController();
+  private _unbindBackdropClick: (() => void) | null = null;
+  private _redrawRafId: number | null = null;
+  private _presetsAbortController: AbortController | null = null;
+  private destroyed = false;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: SedFitterTabId = 'sed';
@@ -426,19 +450,19 @@ export class SedFitterModal {
   private runGeneration = 0;
   private activeAbortController: AbortController | null = null;
 
-  private presetSelect!: HTMLSelectElement;
-  private redshiftInput!: HTMLInputElement;
-  private dustSelect!: HTMLSelectElement;
-  private walkersInput!: HTMLInputElement;
-  private stepsInput!: HTMLInputElement;
-  private agnCheckbox!: HTMLInputElement;
-  private igmCheckbox!: HTMLInputElement;
-  private statusEl!: HTMLElement;
-  private kpiStripEl!: HTMLElement;
-  private sedCanvas!: HTMLCanvasElement;
-  private cornerCanvas!: HTMLCanvasElement;
-  private postTableBody!: HTMLElement;
-  private photTableBody!: HTMLElement;
+  private presetSelect: HTMLSelectElement | null = null;
+  private redshiftInput: HTMLInputElement | null = null;
+  private dustSelect: HTMLSelectElement | null = null;
+  private walkersInput: HTMLInputElement | null = null;
+  private stepsInput: HTMLInputElement | null = null;
+  private agnCheckbox: HTMLInputElement | null = null;
+  private igmCheckbox: HTMLInputElement | null = null;
+  private statusEl: HTMLElement | null = null;
+  private kpiStripEl: HTMLElement | null = null;
+  private sedCanvas: HTMLCanvasElement | null = null;
+  private cornerCanvas: HTMLCanvasElement | null = null;
+  private postTableBody: HTMLElement | null = null;
+  private photTableBody: HTMLElement | null = null;
 
   constructor(private opts: SedFitterModalOptions = {}) {
     injectStylesOnce();
@@ -449,10 +473,48 @@ export class SedFitterModal {
     this.bindEvents();
 
     this._unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (
+        !this.destroyed &&
+        this.openFlag &&
+        (changed.has('theme') || changed.has('colorblindSafe'))
+      ) {
         this.redrawCanvases();
       }
     });
+  }
+
+  private cancelScheduledRedraw(): void {
+    if (this._redrawRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this._redrawRafId);
+      }
+      this._redrawRafId = null;
+    }
+  }
+
+  private scheduleRedraw(expectedGen?: number): void {
+    this.cancelScheduledRedraw();
+    if (this.destroyed || !this.openFlag) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      if (expectedGen === undefined || expectedGen === this.runGeneration) {
+        this.redrawCanvases();
+      }
+      return;
+    }
+    this._redrawRafId = requestAnimationFrame(() => {
+      this._redrawRafId = null;
+      if (this.destroyed || !this.openFlag) return;
+      if (expectedGen !== undefined && expectedGen !== this.runGeneration) return;
+      this.redrawCanvases();
+    });
+  }
+
+  private abortInFlight(): void {
+    this.runGeneration += 1;
+    this._presetsAbortController?.abort();
+    this._presetsAbortController = null;
+    this.activeAbortController?.abort();
+    this.activeAbortController = null;
   }
 
   isOpen(): boolean {
@@ -460,11 +522,26 @@ export class SedFitterModal {
   }
 
   open(tab?: SedFitterTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && VALID_SED_TABS.has(tab)) {
+      this.activeTab = tab;
+    }
+    if (this.openFlag) {
+      this.syncTabs();
+      if (this.result) {
+        this.scheduleRedraw();
+      }
+      return;
+    }
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate();
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
+    this._bindRovingTablists();
     uisfx.play('popover-open');
     this.syncTabs();
     if (this.presets.length === 0) {
@@ -472,19 +549,19 @@ export class SedFitterModal {
     } else if (!this.result) {
       void this.runFit();
     } else {
-      requestAnimationFrame(() => this.redrawCanvases());
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.cancelScheduledRedraw();
     this._unbindRovingTablists();
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = null;
+    this.abortInFlight();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.runGeneration += 1;
-    this.activeAbortController?.abort();
-    this.activeAbortController = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -547,53 +624,53 @@ export class SedFitterModal {
           <button type="button" class="sed-btn sed-btn-primary" data-action="run">Run MCMC</button>
         </section>
 
-        <nav class="sed-tabs" role="tablist">
-          <div class="sed-tab-list">
-            <button type="button" class="sed-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="sed">SED &amp; Residuals</button>
-            <button type="button" class="sed-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="posteriors">Posteriors</button>
-            <button type="button" class="sed-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="photometry">Photometry</button>
+        <div class="sed-tabs">
+          <div class="sed-tab-list" role="tablist" aria-label="SED fitter sections">
+            <button type="button" class="sed-tab-btn active" role="tab" id="sed-tab-sed" aria-controls="sed-panel-sed" tabindex="0" aria-selected="true" data-tab="sed">SED &amp; Residuals</button>
+            <button type="button" class="sed-tab-btn" role="tab" id="sed-tab-posteriors" aria-controls="sed-panel-posteriors" tabindex="-1" aria-selected="false" data-tab="posteriors">Posteriors</button>
+            <button type="button" class="sed-tab-btn" role="tab" id="sed-tab-photometry" aria-controls="sed-panel-photometry" tabindex="-1" aria-selected="false" data-tab="photometry">Photometry</button>
           </div>
           <div class="sed-status" data-el="status" role="status" aria-live="polite">Ready</div>
-        </nav>
+        </div>
 
         <div class="sed-body">
           <div class="sed-kpis" data-el="kpis"></div>
 
-          <div class="sed-panel active" role="tabpanel" aria-hidden="false" data-panel="sed">
+          <div class="sed-panel active" id="sed-panel-sed" role="tabpanel" aria-labelledby="sed-tab-sed" aria-hidden="false" data-panel="sed">
             <div class="sed-canvas-wrap">
-              <canvas role="img" class="sed-canvas" data-el="sed-canvas" aria-label="Sed Fitter diagnostic plot"></canvas>
+              <canvas role="img" class="sed-canvas" data-el="sed-canvas" aria-label="Broadband SED model fit and residuals plot"></canvas>
             </div>
           </div>
 
-          <div class="sed-panel" role="tabpanel" aria-hidden="true" data-panel="posteriors">
+          <div class="sed-panel" id="sed-panel-posteriors" role="tabpanel" aria-labelledby="sed-tab-posteriors" aria-hidden="true" data-panel="posteriors">
             <div class="sed-canvas-wrap">
-              <canvas role="img" class="sed-corner-canvas" data-el="corner-canvas" aria-label="Sed Fitter diagnostic plot"></canvas>
+              <canvas role="img" class="sed-corner-canvas" data-el="corner-canvas" aria-label="Posterior corner plot of stellar population parameters"></canvas>
             </div>
             <table class="sed-table">
               <thead>
                 <tr>
-                  <th>Parameter</th>
-                  <th>Median (16th&#8211;84th)</th>
-                  <th>MAP</th>
-                  <th>Std</th>
-                  <th>R̂</th>
+                  <th scope="col">Parameter</th>
+                  <th scope="col">Median (16th&#8211;84th)</th>
+                  <th scope="col">MAP</th>
+                  <th scope="col">Std</th>
+                  <th scope="col">R̂</th>
                 </tr>
               </thead>
               <tbody data-el="post-tbody"></tbody>
             </table>
           </div>
 
-          <div class="sed-panel" role="tabpanel" aria-hidden="true" data-panel="photometry">
+          <div class="sed-panel" id="sed-panel-photometry" role="tabpanel" aria-labelledby="sed-tab-photometry" aria-hidden="true" data-panel="photometry">
             <table class="sed-table">
               <thead>
                 <tr>
-                  <th>Band</th>
-                  <th>Survey</th>
-                  <th>&#955;<sub>eff</sub> (&#956;m)</th>
-                  <th><i>f</i><sub>obs</sub> (&#956;Jy)</th>
-                  <th>&#963;<sub>obs</sub> (&#956;Jy)</th>
-                  <th><i>f</i><sub>model</sub> (&#956;Jy)</th>
-                  <th>Residual (&#963;)</th>
+                  <th scope="col">Band</th>
+                  <th scope="col">Survey</th>
+                  <th scope="col">&#955;<sub>eff</sub> (&#956;m)</th>
+                  <th scope="col"><i>f</i><sub>obs</sub> (&#956;Jy)</th>
+                  <th scope="col">&#963;<sub>obs</sub> (&#956;Jy)</th>
+                  <th scope="col"><i>f</i><sub>model</sub> (&#956;Jy)</th>
+                  <th scope="col">Residual (&#963;)</th>
                 </tr>
               </thead>
               <tbody data-el="phot-tbody"></tbody>
@@ -603,87 +680,195 @@ export class SedFitterModal {
       </div>
     `;
 
-    this.presetSelect = this.el.querySelector('[data-el="preset"]') as HTMLSelectElement;
-    this.redshiftInput = this.el.querySelector('[data-el="redshift"]') as HTMLInputElement;
-    this.dustSelect = this.el.querySelector('[data-el="dust"]') as HTMLSelectElement;
-    this.walkersInput = this.el.querySelector('[data-el="walkers"]') as HTMLInputElement;
-    this.stepsInput = this.el.querySelector('[data-el="steps"]') as HTMLInputElement;
-    this.agnCheckbox = this.el.querySelector('[data-el="agn"]') as HTMLInputElement;
-    this.igmCheckbox = this.el.querySelector('[data-el="igm"]') as HTMLInputElement;
-    this.statusEl = this.el.querySelector('[data-el="status"]') as HTMLElement;
-    this.kpiStripEl = this.el.querySelector('[data-el="kpis"]') as HTMLElement;
-    this.sedCanvas = this.el.querySelector('[data-el="sed-canvas"]') as HTMLCanvasElement;
-    this.cornerCanvas = this.el.querySelector('[data-el="corner-canvas"]') as HTMLCanvasElement;
-    this.postTableBody = this.el.querySelector('[data-el="post-tbody"]') as HTMLElement;
-    this.photTableBody = this.el.querySelector('[data-el="phot-tbody"]') as HTMLElement;
+    this.presetSelect = this.el.querySelector<HTMLSelectElement>('[data-el="preset"]');
+    this.redshiftInput = this.el.querySelector<HTMLInputElement>('[data-el="redshift"]');
+    this.dustSelect = this.el.querySelector<HTMLSelectElement>('[data-el="dust"]');
+    this.walkersInput = this.el.querySelector<HTMLInputElement>('[data-el="walkers"]');
+    this.stepsInput = this.el.querySelector<HTMLInputElement>('[data-el="steps"]');
+    this.agnCheckbox = this.el.querySelector<HTMLInputElement>('[data-el="agn"]');
+    this.igmCheckbox = this.el.querySelector<HTMLInputElement>('[data-el="igm"]');
+    this.statusEl = this.el.querySelector<HTMLElement>('[data-el="status"]');
+    this.kpiStripEl = this.el.querySelector<HTMLElement>('[data-el="kpis"]');
+    this.sedCanvas = this.el.querySelector<HTMLCanvasElement>('[data-el="sed-canvas"]');
+    this.cornerCanvas = this.el.querySelector<HTMLCanvasElement>('[data-el="corner-canvas"]');
+    this.postTableBody = this.el.querySelector<HTMLElement>('[data-el="post-tbody"]');
+    this.photTableBody = this.el.querySelector<HTMLElement>('[data-el="phot-tbody"]');
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-        return;
-      }
-      const btn = (e.target as HTMLElement).closest<HTMLElement>('[data-action],[data-tab]');
-      if (!btn) return;
-      const action = btn.dataset.action;
-      if (action === 'close') {
-        this.close();
-      } else if (action === 'run') {
+    const signal = this._listenerAbort.signal;
+
+    this.el.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        const btn = target.closest<HTMLElement>('[data-action],[data-tab]');
+        if (!btn) return;
+        const action = btn.dataset.action;
+        if (action === 'close') {
+          this.close();
+        } else if (action === 'run') {
+          void this.runFit();
+        } else if (action === 'export-csv') {
+          if (
+            this.result &&
+            typeof this.result.csv_export === 'string' &&
+            this.result.csv_export.length > 0
+          ) {
+            const zLabel = Number.isFinite(this.result.redshift)
+              ? this.result.redshift.toFixed(2)
+              : 'unknown';
+            downloadTextFile(
+              this.result.csv_export,
+              `sed_mcmc_z${zLabel}.csv`,
+              'text/csv;charset=utf-8',
+            );
+            this.opts.onNotify?.('Exported SED posterior CSV');
+          }
+        } else if (action === 'export-latex') {
+          if (
+            this.result &&
+            typeof this.result.latex_export === 'string' &&
+            this.result.latex_export.length > 0
+          ) {
+            const zLabel = Number.isFinite(this.result.redshift)
+              ? this.result.redshift.toFixed(2)
+              : 'unknown';
+            downloadTextFile(this.result.latex_export, `sed_mcmc_z${zLabel}.tex`);
+            this.opts.onNotify?.('Exported ApJ LaTeX table');
+          }
+        } else if (btn.dataset.tab && VALID_SED_TABS.has(btn.dataset.tab)) {
+          this.activeTab = btn.dataset.tab as SedFitterTabId;
+          this.syncTabs();
+          this.scheduleRedraw();
+        }
+      },
+      { signal },
+    );
+
+    this.presetSelect?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.presetSelect) return;
+        this.selectedPresetId = this.presetSelect.value;
+        const spec = this.presets.find((p) => p.id === this.selectedPresetId);
+        if (spec) {
+          this.applyPresetSpec(spec);
+        } else {
+          this.photometry = [];
+        }
         void this.runFit();
-      } else if (action === 'export-csv') {
-        if (this.result) {
-          downloadTextFile(this.result.csv_export, `sed_mcmc_z${this.result.redshift.toFixed(2)}.csv`, 'text/csv;charset=utf-8');
-          this.opts.onNotify?.('Exported SED posterior CSV');
-        }
-      } else if (action === 'export-latex') {
-        if (this.result) {
-          downloadTextFile(this.result.latex_export, `sed_mcmc_z${this.result.redshift.toFixed(2)}.tex`);
-          this.opts.onNotify?.('Exported ApJ LaTeX table');
-        }
-      } else if (btn.dataset.tab) {
-        this.activeTab = btn.dataset.tab as SedFitterTabId;
-        this.syncTabs();
-        requestAnimationFrame(() => this.redrawCanvases());
-      }
-    });
+      },
+      { signal },
+    );
 
-    this.presetSelect.addEventListener('change', () => {
-      this.selectedPresetId = this.presetSelect.value;
-      const spec = this.presets.find((p) => p.id === this.selectedPresetId);
-      if (spec) {
-        this.applyPresetSpec(spec);
-      } else {
-        this.photometry = [];
-      }
-      void this.runFit();
-    });
+    this.redshiftInput?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.redshiftInput) return;
+        const raw = this.redshiftInput.value.trim();
+        const val = raw === '' ? Number.NaN : Number(raw);
+        if (!Number.isFinite(val)) {
+          this.redshiftInput.value = this.redshift.toFixed(2);
+          return;
+        }
+        this.redshift = Math.max(0.001, Math.min(18, val));
+        this.redshiftInput.value = this.redshift.toFixed(2);
+      },
+      { signal },
+    );
+    this.dustSelect?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.dustSelect) return;
+        const val = this.dustSelect.value;
+        if (VALID_DUST_LAWS.has(val)) {
+          this.dustLaw = val as SedDustLawId;
+        } else {
+          this.dustSelect.value = this.dustLaw;
+        }
+      },
+      { signal },
+    );
+    this.walkersInput?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.walkersInput) return;
+        const raw = this.walkersInput.value.trim();
+        const val = raw === '' ? Number.NaN : Number(raw);
+        if (!Number.isFinite(val)) {
+          this.walkersInput.value = String(this.nWalkers);
+          return;
+        }
+        this.nWalkers = Math.max(16, Math.min(64, Math.round(val / 2) * 2));
+        this.walkersInput.value = String(this.nWalkers);
+      },
+      { signal },
+    );
+    this.stepsInput?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.stepsInput) return;
+        const raw = this.stepsInput.value.trim();
+        const val = raw === '' ? Number.NaN : Number(raw);
+        if (!Number.isFinite(val)) {
+          this.stepsInput.value = String(this.nSteps);
+          return;
+        }
+        this.nSteps = Math.max(120, Math.min(1500, Math.round(val)));
+        this.stepsInput.value = String(this.nSteps);
+      },
+      { signal },
+    );
+    this.agnCheckbox?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.agnCheckbox) return;
+        this.includeAgn = this.agnCheckbox.checked;
+      },
+      { signal },
+    );
+    this.igmCheckbox?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.igmCheckbox) return;
+        this.applyIgm = this.igmCheckbox.checked;
+      },
+      { signal },
+    );
 
-    this.redshiftInput.addEventListener('change', () => {
-      const val = Number(this.redshiftInput.value);
-      if (Number.isFinite(val) && val >= 0.001 && val <= 20) this.redshift = val;
-    });
-    this.dustSelect.addEventListener('change', () => {
-      this.dustLaw = this.dustSelect.value as SedDustLawId;
-    });
-    this.walkersInput.addEventListener('change', () => {
-      const val = Number(this.walkersInput.value);
-      if (Number.isFinite(val)) this.nWalkers = Math.max(16, Math.min(64, Math.round(val / 2) * 2));
-    });
-    this.stepsInput.addEventListener('change', () => {
-      const val = Number(this.stepsInput.value);
-      if (Number.isFinite(val)) this.nSteps = Math.max(120, Math.min(1500, Math.round(val)));
-    });
-    this.agnCheckbox.addEventListener('change', () => {
-      this.includeAgn = this.agnCheckbox.checked;
-    });
-    this.igmCheckbox.addEventListener('change', () => {
-      this.applyIgm = this.igmCheckbox.checked;
-    });
+    this.photTableBody?.addEventListener(
+      'change',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target;
+        if (!(target instanceof HTMLInputElement) || target.dataset.photIdx === undefined) return;
+        const idx = Number(target.dataset.photIdx);
+        const field = target.dataset.photField;
+        if (!Number.isInteger(idx) || idx < 0 || idx >= this.photometry.length) return;
+        if (field !== 'flux' && field !== 'err') return;
+        const band = this.photometry[idx];
+        const raw = target.value.trim();
+        const val = raw === '' ? Number.NaN : Number(raw);
+        if (!Number.isFinite(val) || val <= 0) {
+          const prev = field === 'flux' ? band.flux_ujy : band.flux_err_ujy;
+          target.value = safePrecision(prev, field === 'flux' ? 4 : 3, '');
+          return;
+        }
+        if (field === 'flux') band.flux_ujy = val;
+        if (field === 'err') band.flux_err_ujy = val;
+      },
+      { signal },
+    );
   }
 
   private syncTabs(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLElement>('.sed-tab-btn')), (btn) => btn.dataset.tab === this.activeTab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLElement>('.sed-tab-btn')),
+      (btn) => btn.dataset.tab === this.activeTab,
+    );
     this.el.querySelectorAll<HTMLElement>('.sed-panel').forEach((panel) => {
       const active = panel.dataset.panel === this.activeTab;
       panel.classList.toggle('active', active);
@@ -692,60 +877,103 @@ export class SedFitterModal {
   }
 
   private applyPresetSpec(spec: SedPresetSpec): void {
-    this.redshift = spec.redshift;
-    this.dustLaw = spec.dust_law;
-    this.includeAgn = spec.include_agn;
-    this.photometry = spec.photometry.map((b) => ({ ...b }));
-    this.redshiftInput.value = spec.redshift.toFixed(2);
-    this.dustSelect.value = spec.dust_law;
-    this.agnCheckbox.checked = spec.include_agn;
+    if (Number.isFinite(spec.redshift)) {
+      this.redshift = Math.max(0.001, Math.min(18, spec.redshift));
+    }
+    if (VALID_DUST_LAWS.has(spec.dust_law)) {
+      this.dustLaw = spec.dust_law;
+    }
+    this.includeAgn = Boolean(spec.include_agn);
+    this.photometry = Array.isArray(spec.photometry)
+      ? spec.photometry
+          .filter((b): b is SedPhotometryBand => Boolean(b && typeof b.band === 'string'))
+          .map((b) => ({ ...b }))
+      : [];
+    if (this.redshiftInput) this.redshiftInput.value = this.redshift.toFixed(2);
+    if (this.dustSelect) this.dustSelect.value = this.dustLaw;
+    if (this.agnCheckbox) this.agnCheckbox.checked = this.includeAgn;
   }
 
   private async loadPresetsAndRun(): Promise<void> {
+    if (this.destroyed || !this.openFlag) return;
     const startGen = this.runGeneration;
-    this.statusEl.textContent = 'Loading presets...';
+    this._presetsAbortController?.abort();
+    const controller = new AbortController();
+    this._presetsAbortController = controller;
+    if (this.statusEl) this.statusEl.textContent = 'Loading presets...';
     try {
-      const resp = await fetch(`${API_BASE}/api/sed-fitter/presets`);
+      const resp = await fetch(`${API_BASE}/api/sed-fitter/presets`, {
+        signal: controller.signal,
+      });
+      if (this.destroyed || startGen !== this.runGeneration || controller.signal.aborted) return;
       if (resp.ok) {
-        const data = (await resp.json()) as { presets: SedPresetSpec[] };
-        this.presets = data.presets ?? [];
+        const data = (await resp.json().catch(() => null)) as { presets?: unknown } | null;
+        if (this.destroyed || startGen !== this.runGeneration || controller.signal.aborted) return;
+        const rawPresets = Array.isArray(data?.presets) ? data.presets : [];
+        const validPresets = rawPresets.filter(
+          (p): p is SedPresetSpec =>
+            Boolean(p && typeof p === 'object' && typeof (p as SedPresetSpec).id === 'string' && typeof (p as SedPresetSpec).name === 'string'),
+        );
+        this.presets = validPresets;
         if (this.presets.length > 0) {
-          this.presetSelect.innerHTML = this.presets
-            .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
-            .join('');
+          if (this.presetSelect) {
+            this.presetSelect.innerHTML = this.presets
+              .map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`)
+              .join('');
+          }
           const initial = this.presets.find((p) => p.id === this.selectedPresetId) ?? this.presets[0];
           this.selectedPresetId = initial.id;
-          this.presetSelect.value = initial.id;
-          if (this.runGeneration === startGen) {
-            this.applyPresetSpec(initial);
-          }
+          if (this.presetSelect) this.presetSelect.value = initial.id;
+          this.applyPresetSpec(initial);
         }
       }
-    } catch {
+    } catch (err) {
+      if (
+        this.destroyed ||
+        startGen !== this.runGeneration ||
+        controller.signal.aborted ||
+        SedFitterModal.isAbortError(err)
+      ) {
+        return;
+      }
       // Fallback to server-side preset resolution on runFit
+    } finally {
+      if (this._presetsAbortController === controller) {
+        this._presetsAbortController = null;
+      }
     }
-    if (this.runGeneration === startGen) {
+    if (!this.destroyed && this.openFlag && startGen === this.runGeneration) {
       await this.runFit();
     }
   }
 
   private async runFit(): Promise<void> {
+    if (this.destroyed || !this.openFlag) return;
     const gen = ++this.runGeneration;
     this.activeAbortController?.abort();
     const controller = new AbortController();
     this.activeAbortController = controller;
-    this.statusEl.textContent = 'Sampling MCMC...';
+    if (this.statusEl) this.statusEl.textContent = 'Sampling MCMC...';
 
     const useServerPreset = this.photometry.length < 3;
+    const safeRedshift = Number.isFinite(this.redshift)
+      ? Math.max(0.001, Math.min(18, this.redshift))
+      : 0.25;
+    const safeWalkers = Number.isFinite(this.nWalkers)
+      ? Math.max(16, Math.min(64, Math.round(this.nWalkers / 2) * 2))
+      : 32;
+    const safeSteps = Number.isFinite(this.nSteps)
+      ? Math.max(120, Math.min(1500, Math.round(this.nSteps)))
+      : 420;
     const payload = {
       preset_id: useServerPreset ? this.selectedPresetId : null,
-      ...(useServerPreset ? {} : { redshift: this.redshift }),
+      ...(useServerPreset ? {} : { redshift: safeRedshift }),
       dust_law: this.dustLaw,
       include_agn: this.includeAgn,
       apply_igm: this.applyIgm,
       photometry: this.photometry,
-      n_walkers: this.nWalkers,
-      n_steps: this.nSteps,
+      n_walkers: safeWalkers,
+      n_steps: safeSteps,
       burn_fraction: 0.35,
       seed: 422025,
     };
@@ -758,41 +986,64 @@ export class SedFitterModal {
         body: JSON.stringify(payload),
         signal: controller.signal,
       });
-      if (gen !== this.runGeneration) return;
+      if (this.destroyed || gen !== this.runGeneration || controller.signal.aborted) return;
       if (!resp.ok) {
-        const err = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(err.error || `HTTP ${resp.status}`);
+        const errBody = (await resp.json().catch(() => null)) as { error?: unknown } | null;
+        if (this.destroyed || gen !== this.runGeneration || controller.signal.aborted) return;
+        const serverMsg =
+          errBody && typeof errBody.error === 'string' && errBody.error.trim()
+            ? errBody.error.trim()
+            : `HTTP ${resp.status}`;
+        throw new Error(serverMsg);
       }
-      const res = (await resp.json()) as SedFitterResult;
-      if (gen !== this.runGeneration) return;
+      const rawRes = (await resp.json().catch(() => null)) as SedFitterResult | null;
+      if (this.destroyed || gen !== this.runGeneration || controller.signal.aborted) return;
+      if (!rawRes || typeof rawRes !== 'object') {
+        throw new Error('Malformed SED fitter response');
+      }
+      const residuals = Array.isArray(rawRes.band_residuals) ? rawRes.band_residuals : [];
+      const res: SedFitterResult = {
+        ...rawRes,
+        posteriors: Array.isArray(rawRes.posteriors) ? rawRes.posteriors : [],
+        band_residuals: residuals,
+        sed_curve: Array.isArray(rawRes.sed_curve) ? rawRes.sed_curve : [],
+        samples: Array.isArray(rawRes.samples) ? rawRes.samples : [],
+      };
       const elapsed = Math.round(performance.now() - t0);
       this.result = res;
-      this.redshift = res.redshift;
-      this.redshiftInput.value = res.redshift.toFixed(2);
-      this.photometry = res.band_residuals.map((b) => ({
+      if (Number.isFinite(res.redshift)) {
+        this.redshift = Math.max(0.001, Math.min(18, res.redshift));
+        if (this.redshiftInput) this.redshiftInput.value = this.redshift.toFixed(2);
+      }
+      this.photometry = residuals.map((b) => ({
         band: b.band,
         flux_ujy: b.flux_obs_ujy,
         flux_err_ujy: b.flux_err_ujy,
         lambda_eff_um: b.lambda_eff_um,
         width_um: b.width_um,
       }));
-      this.statusEl.textContent = `χ²/ν = ${res.reduced_chi2.toFixed(2)}, Acc ${(res.acceptance_fraction * 100).toFixed(0)}%, ${elapsed} ms`;
+      const chi2Label = safeFixed(res.reduced_chi2, 2);
+      const accLabel = Number.isFinite(res.acceptance_fraction)
+        ? `${(res.acceptance_fraction * 100).toFixed(0)}%`
+        : '\u2014';
+      if (this.statusEl) {
+        this.statusEl.textContent = `χ²/ν = ${chi2Label}, Acc ${accLabel}, ${elapsed} ms`;
+      }
       this.renderKpis(res);
       this.renderPosteriorTable(res);
       this.renderPhotometryTable(res);
-      requestAnimationFrame(() => {
-        if (gen === this.runGeneration) this.redrawCanvases();
-      });
+      this.scheduleRedraw(gen);
     } catch (err) {
       if (
+        this.destroyed ||
         gen !== this.runGeneration ||
-        (err instanceof DOMException && err.name === 'AbortError') ||
-        (err instanceof Error && err.name === 'AbortError')
+        controller.signal.aborted ||
+        SedFitterModal.isAbortError(err)
       ) {
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
-      this.statusEl.textContent = `Error: ${msg}`;
+      const msg = sanitizeErrorMessage(err instanceof Error ? err.message : String(err));
+      if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
       this.opts.onNotify?.('SED MCMC fit failed', msg);
     } finally {
       if (this.activeAbortController === controller) {
@@ -802,7 +1053,9 @@ export class SedFitterModal {
   }
 
   private renderKpis(res: SedFitterResult): void {
-    const pick = (name: string) => res.posteriors.find((p) => p.name === name);
+    if (!this.kpiStripEl) return;
+    const posteriors = Array.isArray(res.posteriors) ? res.posteriors : [];
+    const pick = (name: string) => posteriors.find((p) => p && p.name === name);
     const kpiItems: Array<{ label: string; val: string; sub: string }> = [];
     for (const name of ['log_mstar', 'log_sfr', 'a_v', 'age_gyr', 'log_z_zsun']) {
       const p = pick(name);
@@ -815,10 +1068,12 @@ export class SedFitterModal {
         sub: `+${hi} / -${lo}`,
       });
     }
+    const dofLabel = Number.isFinite(res.dof) ? String(res.dof) : '\u2014';
+    const drawsLabel = Number.isFinite(res.n_posterior_draws) ? String(res.n_posterior_draws) : '\u2014';
     kpiItems.push({
       label: '<i>&#967;</i><sup>2</sup><sub>&#957;</sub>',
       val: safeFixed(res.reduced_chi2, 2),
-      sub: `dof ${res.dof}, ${res.n_posterior_draws} draws`,
+      sub: `dof ${dofLabel}, ${drawsLabel} draws`,
     });
 
     this.kpiStripEl.innerHTML = kpiItems
@@ -835,7 +1090,9 @@ export class SedFitterModal {
   }
 
   private renderPosteriorTable(res: SedFitterResult): void {
-    this.postTableBody.innerHTML = res.posteriors
+    if (!this.postTableBody) return;
+    const posteriors = Array.isArray(res.posteriors) ? res.posteriors : [];
+    this.postTableBody.innerHTML = posteriors
       .map((p) => {
         const hi = Number.isFinite(p.p84) && Number.isFinite(p.p50) ? safeFixed(p.p84 - p.p50, 3) : '\u2014';
         const lo = Number.isFinite(p.p50) && Number.isFinite(p.p16) ? safeFixed(p.p50 - p.p16, 3) : '\u2014';
@@ -853,7 +1110,9 @@ export class SedFitterModal {
   }
 
   private renderPhotometryTable(res: SedFitterResult): void {
-    this.photTableBody.innerHTML = res.band_residuals
+    if (!this.photTableBody) return;
+    const residuals = Array.isArray(res.band_residuals) ? res.band_residuals : [];
+    this.photTableBody.innerHTML = residuals
       .map(
         (b, idx) => `
           <tr>
@@ -868,21 +1127,10 @@ export class SedFitterModal {
         `,
       )
       .join('');
-
-    this.photTableBody.querySelectorAll<HTMLInputElement>('input[data-phot-idx]').forEach((inp) => {
-      inp.addEventListener('change', () => {
-        const idx = Number(inp.dataset.photIdx);
-        const field = inp.dataset.photField;
-        const val = Number(inp.value);
-        if (!Number.isFinite(val) || val <= 0 || !this.photometry[idx]) return;
-        if (field === 'flux') this.photometry[idx].flux_ujy = val;
-        if (field === 'err') this.photometry[idx].flux_err_ujy = val;
-      });
-    });
   }
 
   private redrawCanvases(): void {
-    if (!this.result) return;
+    if (this.destroyed || !this.result) return;
     if (this.activeTab === 'sed') {
       this.drawSedPlot(this.result);
     } else if (this.activeTab === 'posteriors') {
@@ -891,6 +1139,7 @@ export class SedFitterModal {
   }
 
   private drawSedPlot(res: SedFitterResult): void {
+    if (!this.sedCanvas) return;
     const setup = setupHiDpiCanvas(this.sedCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -908,26 +1157,40 @@ export class SedFitterModal {
     const topH = Math.floor((h - padT - padB - gap) * 0.72);
     const botTop = padT + topH + gap;
     const botH = h - padB - botTop;
+    if (plotW <= 10 || topH <= 10 || botH <= 10) return;
+
+    const sedCurve = Array.isArray(res.sed_curve) ? res.sed_curve : [];
+    const bandResiduals = Array.isArray(res.band_residuals) ? res.band_residuals : [];
 
     const logLMin = Math.log10(0.11);
     const logLMax = Math.log10(30.0);
     const toX = (lam: number) =>
       padL + ((Math.log10(Math.max(lam, 0.05)) - logLMin) / (logLMax - logLMin)) * plotW;
 
-    const allFluxes: number[] = [];
-    for (const pt of res.sed_curve) {
-      if (pt.flux_total_ujy > 1e-6) allFluxes.push(pt.flux_total_ujy);
+    let minObsF = Number.POSITIVE_INFINITY;
+    let maxObsF = Number.NEGATIVE_INFINITY;
+    for (const pt of sedCurve) {
+      if (pt && Number.isFinite(pt.flux_total_ujy) && pt.flux_total_ujy > 1e-6) {
+        if (pt.flux_total_ujy < minObsF) minObsF = pt.flux_total_ujy;
+        if (pt.flux_total_ujy > maxObsF) maxObsF = pt.flux_total_ujy;
+      }
     }
-    for (const b of res.band_residuals) {
-      if (b.flux_obs_ujy > 1e-6) allFluxes.push(b.flux_obs_ujy);
+    for (const b of bandResiduals) {
+      if (b && Number.isFinite(b.flux_obs_ujy) && b.flux_obs_ujy > 1e-6) {
+        if (b.flux_obs_ujy < minObsF) minObsF = b.flux_obs_ujy;
+        if (b.flux_obs_ujy > maxObsF) maxObsF = b.flux_obs_ujy;
+      }
     }
-    const maxF = Math.max(...allFluxes, 1e-3);
-    const minF = Math.max(maxF * 1e-4, Math.min(...allFluxes, maxF * 1e-3) * 0.35);
+    const maxF = Number.isFinite(maxObsF) && maxObsF > 1e-3 ? maxObsF : 1e-3;
+    const minCandidate = Number.isFinite(minObsF) ? Math.min(minObsF, maxF * 1e-3) : maxF * 1e-3;
+    const minF = Math.max(maxF * 1e-4, minCandidate * 0.35);
     const logFMin = Math.log10(minF);
     const logFMax = Math.log10(maxF * 2.2);
+    const logFSpan = Number.isFinite(logFMax - logFMin) && logFMax > logFMin ? logFMax - logFMin : 1;
     const toY = (f: number) => {
-      const lf = Math.log10(Math.max(f, minF * 0.5));
-      return padT + topH - ((lf - logFMin) / (logFMax - logFMin)) * topH;
+      const safeF = Number.isFinite(f) ? Math.max(f, minF * 0.5) : minF * 0.5;
+      const lf = Math.log10(safeF);
+      return padT + topH - ((lf - logFMin) / logFSpan) * topH;
     };
 
     // Panel backgrounds
@@ -956,16 +1219,18 @@ export class SedFitterModal {
 
     // Flux Y ticks
     ctx.textAlign = 'right';
-    const dMin = Math.ceil(logFMin);
-    const dMax = Math.floor(logFMax);
-    for (let d = dMin; d <= dMax; d++) {
-      const y = toY(Math.pow(10, d));
-      if (y < padT || y > padT + topH) continue;
-      ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(padL + plotW, y);
-      ctx.stroke();
-      ctx.fillText(formatPowerOfTen(d), padL - 7, y + 4);
+    if (Number.isFinite(logFMin) && Number.isFinite(logFMax)) {
+      const dMin = Math.ceil(logFMin);
+      const dMax = Math.min(dMin + 24, Math.floor(logFMax));
+      for (let d = dMin; d <= dMax; d++) {
+        const y = toY(Math.pow(10, d));
+        if (!Number.isFinite(y) || y < padT || y > padT + topH) continue;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(padL + plotW, y);
+        ctx.stroke();
+        ctx.fillText(formatPowerOfTen(d), padL - 7, y + 4);
+      }
     }
 
     // 16-84% posterior envelope
@@ -974,21 +1239,31 @@ export class SedFitterModal {
     ctx.rect(padL, padT, plotW, topH);
     ctx.clip();
 
-    if (res.sed_curve.length > 1) {
-      ctx.beginPath();
-      res.sed_curve.forEach((pt, i) => {
-        const x = toX(pt.lambda_obs_um);
-        const y = toY(pt.flux_p84_ujy);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      for (let i = res.sed_curve.length - 1; i >= 0; i--) {
-        const pt = res.sed_curve[i];
-        ctx.lineTo(toX(pt.lambda_obs_um), toY(pt.flux_p16_ujy));
+    if (sedCurve.length > 1) {
+      const validEnv = sedCurve.filter(
+        (pt) =>
+          pt &&
+          Number.isFinite(pt.lambda_obs_um) &&
+          pt.lambda_obs_um > 0 &&
+          Number.isFinite(pt.flux_p16_ujy) &&
+          Number.isFinite(pt.flux_p84_ujy),
+      );
+      if (validEnv.length > 1) {
+        ctx.beginPath();
+        validEnv.forEach((pt, i) => {
+          const x = toX(pt.lambda_obs_um);
+          const y = toY(pt.flux_p84_ujy);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        for (let i = validEnv.length - 1; i >= 0; i--) {
+          const pt = validEnv[i];
+          ctx.lineTo(toX(pt.lambda_obs_um), toY(pt.flux_p16_ujy));
+        }
+        ctx.closePath();
+        ctx.fillStyle = theme.isLight ? 'rgba(3, 105, 161, 0.14)' : 'rgba(56, 189, 248, 0.16)';
+        ctx.fill();
       }
-      ctx.closePath();
-      ctx.fillStyle = theme.isLight ? 'rgba(3, 105, 161, 0.14)' : 'rgba(56, 189, 248, 0.16)';
-      ctx.fill();
 
       // Dust IR component (dashed)
       ctx.beginPath();
@@ -996,7 +1271,11 @@ export class SedFitterModal {
       ctx.strokeStyle = theme.amber;
       ctx.lineWidth = 1.2;
       let startedDust = false;
-      for (const pt of res.sed_curve) {
+      for (const pt of sedCurve) {
+        if (!pt || !Number.isFinite(pt.lambda_obs_um) || pt.lambda_obs_um <= 0 || !Number.isFinite(pt.flux_dust_ujy)) {
+          startedDust = false;
+          continue;
+        }
         if (pt.flux_dust_ujy <= minF * 0.6) continue;
         const x = toX(pt.lambda_obs_um);
         const y = toY(pt.flux_dust_ujy);
@@ -1014,7 +1293,11 @@ export class SedFitterModal {
         ctx.beginPath();
         ctx.strokeStyle = theme.violet;
         let startedAgn = false;
-        for (const pt of res.sed_curve) {
+        for (const pt of sedCurve) {
+          if (!pt || !Number.isFinite(pt.lambda_obs_um) || pt.lambda_obs_um <= 0 || !Number.isFinite(pt.flux_agn_ujy)) {
+            startedAgn = false;
+            continue;
+          }
           if (pt.flux_agn_ujy <= minF * 0.6) continue;
           const x = toX(pt.lambda_obs_um);
           const y = toY(pt.flux_agn_ujy);
@@ -1033,27 +1316,41 @@ export class SedFitterModal {
       ctx.beginPath();
       ctx.strokeStyle = theme.cyan;
       ctx.lineWidth = 2;
-      res.sed_curve.forEach((pt, i) => {
+      let startedTotal = false;
+      for (const pt of sedCurve) {
+        if (!pt || !Number.isFinite(pt.lambda_obs_um) || pt.lambda_obs_um <= 0 || !Number.isFinite(pt.flux_total_ujy)) {
+          startedTotal = false;
+          continue;
+        }
         const x = toX(pt.lambda_obs_um);
         const y = toY(pt.flux_total_ujy);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!startedTotal) {
+          ctx.moveTo(x, y);
+          startedTotal = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
     }
 
     // Observed photometry points + 1-sigma error bars
-    for (const b of res.band_residuals) {
+    for (const b of bandResiduals) {
+      if (!b || !Number.isFinite(b.lambda_eff_um) || b.lambda_eff_um <= 0 || !Number.isFinite(b.flux_obs_ujy)) {
+        continue;
+      }
       const x = toX(b.lambda_eff_um);
       const y = toY(b.flux_obs_ujy);
-      const yHi = toY(b.flux_obs_ujy + b.flux_err_ujy);
-      const yLo = toY(Math.max(b.flux_obs_ujy - b.flux_err_ujy, minF * 0.5));
-      ctx.strokeStyle = theme.rose;
-      ctx.lineWidth = 1.4;
-      ctx.beginPath();
-      ctx.moveTo(x, yLo);
-      ctx.lineTo(x, yHi);
-      ctx.stroke();
+      if (Number.isFinite(b.flux_err_ujy) && b.flux_err_ujy >= 0) {
+        const yHi = toY(b.flux_obs_ujy + b.flux_err_ujy);
+        const yLo = toY(Math.max(b.flux_obs_ujy - b.flux_err_ujy, minF * 0.5));
+        ctx.strokeStyle = theme.rose;
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.moveTo(x, yLo);
+        ctx.lineTo(x, yHi);
+        ctx.stroke();
+      }
 
       ctx.fillStyle = theme.rose;
       ctx.beginPath();
@@ -1071,7 +1368,10 @@ export class SedFitterModal {
     ctx.lineTo(padL + plotW, toRY(0));
     ctx.stroke();
 
-    for (const b of res.band_residuals) {
+    for (const b of bandResiduals) {
+      if (!b || !Number.isFinite(b.lambda_eff_um) || b.lambda_eff_um <= 0 || !Number.isFinite(b.residual_sigma)) {
+        continue;
+      }
       const x = toX(b.lambda_eff_um);
       const y = toRY(b.residual_sigma);
       ctx.fillStyle = Math.abs(b.residual_sigma) > 2.5 ? theme.amber : theme.emerald;
@@ -1106,6 +1406,7 @@ export class SedFitterModal {
   }
 
   private drawCornerPlot(res: SedFitterResult): void {
+    if (!this.cornerCanvas) return;
     const setup = setupHiDpiCanvas(this.cornerCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1113,6 +1414,16 @@ export class SedFitterModal {
 
     ctx.fillStyle = theme.bg;
     ctx.fillRect(0, 0, w, h);
+
+    const samples = Array.isArray(res.samples) ? res.samples : [];
+    if (samples.length === 0) {
+      ctx.fillStyle = theme.textSec;
+      ctx.font = `12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('No posterior samples available', w / 2, h / 2);
+      return;
+    }
 
     const dims: Array<{ key: keyof SedPosteriorSample; label: string }> = [
       { key: 'log_mstar', label: 'log₁₀(M★/M☉)' },
@@ -1128,13 +1439,24 @@ export class SedFitterModal {
     const gap = 8;
     const cellW = (w - padL - padR - gap * (k - 1)) / k;
     const cellH = (h - padT - padB - gap * (k - 1)) / k;
+    if (cellW <= 4 || cellH <= 4) return;
 
     const bounds = dims.map((d) => {
-      const vals = res.samples.map((s) => s[d.key]);
-      const lo = Math.min(...vals);
-      const hi = Math.max(...vals);
-      const span = Math.max(hi - lo, 0.05);
-      return { lo: lo - 0.08 * span, hi: hi + 0.08 * span };
+      let lo = Number.POSITIVE_INFINITY;
+      let hi = Number.NEGATIVE_INFINITY;
+      for (const s of samples) {
+        if (!s) continue;
+        const v = s[d.key];
+        if (!Number.isFinite(v)) continue;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+      if (!Number.isFinite(lo) || !Number.isFinite(hi)) {
+        return { lo: 0, hi: 1, valid: false };
+      }
+      const rawSpan = hi - lo;
+      const span = Number.isFinite(rawSpan) && rawSpan > 0.05 ? rawSpan : 0.05;
+      return { lo: lo - 0.08 * span, hi: hi + 0.08 * span, valid: true };
     });
 
     ctx.font = `10.5px ${UI_SANS}`;
@@ -1150,30 +1472,46 @@ export class SedFitterModal {
 
         if (row === col) {
           // 1D marginal histogram
-          const bins = 18;
-          const counts = new Array<number>(bins).fill(0);
-          const { lo, hi } = bounds[col];
-          for (const s of res.samples) {
-            const v = s[dims[col].key];
-            const bi = Math.min(bins - 1, Math.max(0, Math.floor(((v - lo) / (hi - lo)) * bins)));
-            counts[bi] += 1;
-          }
-          const maxC = Math.max(...counts, 1);
-          const bw = cellW / bins;
-          ctx.fillStyle = theme.isLight ? 'rgba(3, 105, 161, 0.55)' : 'rgba(56, 189, 248, 0.55)';
-          for (let i = 0; i < bins; i++) {
-            const bh = (counts[i] / maxC) * (cellH - 8);
-            ctx.fillRect(x0 + i * bw, y0 + cellH - bh, Math.max(1, bw - 1), bh);
+          const bx = bounds[col];
+          if (bx.valid && bx.hi > bx.lo) {
+            const bins = 18;
+            const counts = new Array<number>(bins).fill(0);
+            const span = bx.hi - bx.lo;
+            for (const s of samples) {
+              if (!s) continue;
+              const v = s[dims[col].key];
+              if (!Number.isFinite(v)) continue;
+              const bi = Math.min(bins - 1, Math.max(0, Math.floor(((v - bx.lo) / span) * bins)));
+              counts[bi] += 1;
+            }
+            let maxC = 1;
+            for (let i = 0; i < bins; i++) {
+              if (counts[i] > maxC) maxC = counts[i];
+            }
+            const bw = cellW / bins;
+            ctx.fillStyle = theme.isLight ? 'rgba(3, 105, 161, 0.55)' : 'rgba(56, 189, 248, 0.55)';
+            for (let i = 0; i < bins; i++) {
+              const bh = (counts[i] / maxC) * (cellH - 8);
+              ctx.fillRect(x0 + i * bw, y0 + cellH - bh, Math.max(1, bw - 1), bh);
+            }
           }
         } else {
           // 2D posterior scatter
           const bx = bounds[col];
           const by = bounds[row];
-          ctx.fillStyle = theme.isLight ? 'rgba(3, 105, 161, 0.42)' : 'rgba(56, 189, 248, 0.45)';
-          for (const s of res.samples) {
-            const px = x0 + ((s[dims[col].key] - bx.lo) / (bx.hi - bx.lo)) * cellW;
-            const py = y0 + cellH - ((s[dims[row].key] - by.lo) / (by.hi - by.lo)) * cellH;
-            ctx.fillRect(px - 1, py - 1, 2.2, 2.2);
+          if (bx.valid && by.valid && bx.hi > bx.lo && by.hi > by.lo) {
+            const xSpan = bx.hi - bx.lo;
+            const ySpan = by.hi - by.lo;
+            ctx.fillStyle = theme.isLight ? 'rgba(3, 105, 161, 0.42)' : 'rgba(56, 189, 248, 0.45)';
+            for (const s of samples) {
+              if (!s) continue;
+              const xv = s[dims[col].key];
+              const yv = s[dims[row].key];
+              if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+              const px = x0 + ((xv - bx.lo) / xSpan) * cellW;
+              const py = y0 + cellH - ((yv - by.lo) / ySpan) * cellH;
+              ctx.fillRect(px - 1, py - 1, 2.2, 2.2);
+            }
           }
         }
 
@@ -1196,12 +1534,26 @@ export class SedFitterModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.cancelScheduledRedraw();
     this._unbindRovingTablists();
     this.close({ silent: true });
+    this._listenerAbort.abort();
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this._unsubStore?.();
     this._unsubStore = null;
+    if (this.sedCanvas) {
+      this.sedCanvas.width = 0;
+      this.sedCanvas.height = 0;
+    }
+    if (this.cornerCanvas) {
+      this.cornerCanvas.width = 0;
+      this.cornerCanvas.height = 0;
+    }
     this.el.remove();
   }
 }
