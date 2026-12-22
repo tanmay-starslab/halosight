@@ -1,7 +1,14 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
 
-import { gpuTierText, resetGpuTierInfo, setGpuTierInfo } from '../gpuTierInfo';
+import {
+  gpuTierText,
+  resetGpuTierInfo,
+  setGovernorSource,
+  setGpuTierInfo,
+  setWebGpuInfo,
+  webGpuText,
+} from '../gpuTierInfo';
 
 afterEach(() => {
   resetGpuTierInfo();
@@ -187,5 +194,34 @@ describe('gpuTierInfo', () => {
     const elapsedMs = performance.now() - t0;
     assert.ok(elapsedMs < 200, `Expected fast execution, took ${elapsedMs.toFixed(1)}ms`);
     assert.match(gpuTierText() ?? '', /^high \(Reason a+\); GPU "b+"; pixel ratio 2$/);
+  });
+});
+
+describe('webGpuText', () => {
+  const hardware = { api: true, secureContext: true, adapter: 'apple metal-3', fallback: false, overlay: 'off' };
+
+  it('says nothing until the 3D frame has reported, and ignores a malformed report', () => {
+    assert.equal(webGpuText(), undefined);
+    for (const bad of [null, [], 'x', {}, { api: 'yes' }]) setWebGpuInfo(bad as unknown as Record<string, unknown>);
+    assert.equal(webGpuText(), undefined);
+  });
+
+  it('prints adapter, fallback flag, overlay and the live governor choice on one line', () => {
+    let backend = 'webgpu';
+    setGovernorSource(() => ({ deviceTier: 'webgpu-high', backend }));
+    setWebGpuInfo(hardware);
+    assert.equal(webGpuText(), 'api yes; adapter apple metal-3; fallback adapter no; overlay off; governor webgpu-high/webgpu');
+    backend = 'webgl2';
+    setWebGpuInfo({ ...hardware, adapter: 'google\nswiftshader', fallback: true, overlay: 'lost' });
+    assert.equal(webGpuText(), 'api yes; adapter google swiftshader; fallback adapter yes; overlay lost; governor webgpu-high/webgl2');
+  });
+
+  it('separates a missing API, an insecure page and a missing adapter', () => {
+    setWebGpuInfo({ api: false, secureContext: true, overlay: 'off' });
+    assert.equal(webGpuText(), 'api no; overlay off');
+    setWebGpuInfo({ api: false, secureContext: false, overlay: 'junk' });
+    assert.equal(webGpuText(), 'api no (not a secure context); overlay off');
+    setWebGpuInfo({ ...hardware, adapter: null });
+    assert.equal(webGpuText(), 'api yes; adapter none; fallback adapter no; overlay off');
   });
 });

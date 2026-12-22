@@ -268,7 +268,7 @@ describe('Wave 85B: 3D Render Studio defaults, sticky user settings & continuous
       );
       assert.match(
         src,
-        /<option value="none" selected>none<\/option>/,
+        /<option value="none" selected>None<\/option>/,
         `${relPath} #v3-lines select must default to "none"`,
       );
       assert.match(
@@ -282,13 +282,6 @@ describe('Wave 85B: 3D Render Studio defaults, sticky user settings & continuous
         `${relPath} must call setGuides({ring: false, scale: true}) at init`,
       );
     }
-
-    const unifiedSrc = readFileSync(resolve(REPO_ROOT, 'portals/unified3d/index.html'), 'utf8');
-    assert.match(
-      unifiedSrc,
-      /id="pill-overlays-toggle"\s+aria-pressed="false"/,
-      'unified3d #pill-overlays-toggle must start inactive (aria-pressed="false")',
-    );
   });
 
   it('PRO_LOOK_PRESETS never silently turn sightlines, virial circle, or triad back ON', () => {
@@ -477,7 +470,7 @@ describe('Wave 85B: 3D Render Studio defaults, sticky user settings & continuous
     assert.match(
       unifiedSrc,
       /postToParent\(\{\s*type:\s*"cgs-overlay-state",\s*sightline:\s*linesSelect\.value !== "none"\s*\}\)/,
-      'unified3d must forward #v3-lines / #pill-overlays-toggle changes to parent via cgs-overlay-state',
+      'unified3d must forward #v3-lines changes to parent via cgs-overlay-state',
     );
     assert.match(
       unifiedSrc,

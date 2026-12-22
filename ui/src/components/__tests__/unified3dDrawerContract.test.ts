@@ -1,0 +1,156 @@
+// The 3D page (portals/unified3d/index.html): its markup is mounted, and the drawer functions run from its source.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
+import { settingsStore } from '../../state/settings';
+import { store } from '../../state/store';
+import { Viewport3D } from '../Viewport3D';
+
+const page = readFileSync(resolve(process.cwd(), '../portals/unified3d/index.html'), 'utf8');
+const markup = page.slice(page.indexOf('<div id="unified3d-shell">'), page.indexOf('<script type="module">'));
+const fn = (name: string): string => {
+  const src = page.match(new RegExp(`\\nfunction ${name}\\([\\s\\S]*?\\n\\}\\n`))?.[0];
+  assert.ok(src, name);
+  return src;
+};
+const between = (a: string, b: string): string => {
+  const i = page.indexOf(a);
+  const j = page.indexOf(b, i);
+  assert.ok(i > 0 && j > i, a);
+  return page.slice(i, j);
+};
+
+describe('3D page: rail and drawer markup', () => {
+  it('has five rail pills and five tabs in order, Field first', async () => {
+    await withDom(({ document }) => {
+      document.body.innerHTML = markup;
+      const ids = (sel: string) => Array.from(document.querySelectorAll(sel)).map((e) => e.id);
+      assert.deepEqual(ids('#v3d-left-rail button'), ['pill-controls', 'pill-recenter', 'pill-roi-mode', 'pill-two-point', 'pill-handsfree']);
+      const tabs = Array.from(document.querySelectorAll('#v3d-drawer-tabs [role="tab"]'));
+      assert.deepEqual(tabs.map((t) => t.textContent), ['Field', 'Render', 'Layers', 'Camera', 'Rays']);
+      assert.deepEqual(tabs.map((t) => t.getAttribute('aria-selected')), ['true', 'false', 'false', 'false', 'false']);
+      assert.equal(document.getElementById('v3d-controls-drawer')?.dataset.activeTab, 'field');
+      for (const id of ['v3d-quality-card', 'v3d-res-toggle', 'v3d-gpu-engine-card', 'v3d-gpu-status-pill']) {
+        assert.equal(document.getElementById(id), null, id);
+      }
+      const adv = document.getElementById('v3d-advanced') as HTMLDetailsElement;
+      assert.equal(adv.open, false);
+      assert.ok(adv.querySelector('[data-v3d-render-mode="voronoi"]') && adv.querySelector('#v3d-webgpu-toggle'));
+    });
+  });
+
+  it('has one tooltip attribute, no inline style, and no grid size, frame rate, pipe or ASCII power in its text', async () => {
+    await withDom(({ document }) => {
+      document.body.innerHTML = markup;
+      assert.equal(document.querySelector('[data-tip],[data-tip-title],[title],[style]'), null);
+      const controls = document.querySelectorAll('#v3d-left-rail button, #v3d-controls-drawer input, #v3d-controls-drawer select, .drawer-scroll-body button');
+      for (const c of Array.from(controls)) assert.ok(c.getAttribute('data-tooltip'), c.outerHTML);
+      const words = [document.body.textContent ?? '', ...Array.from(document.querySelectorAll('[data-tooltip],[aria-label]')).flatMap((e) => [e.getAttribute('data-tooltip') ?? '', e.getAttribute('aria-label') ?? ''])].join('\n');
+      assert.doesNotMatch(words, /256|128|FPS|\||\^|\u00b7/);
+    });
+    assert.doesNotMatch(page.replace(/data-tip-placement/g, ''), /data-tip\b|dataset\.tip\b/);
+    assert.doesNotMatch(page, /textContent = [^;\n]*(?:256|\bFPS\b| \| )/);
+    assert.doesNotMatch(readFileSync(resolve(process.cwd(), '../portals/shared/js/picker.js'), 'utf8'), /"data-tip"|dataset\.tip\b/);
+  });
+});
+
+describe('3D page: drawer functions run from source', () => {
+  it('moves between the tabs by click and by arrow, Home and End keys, one tab stop at a time', async () => {
+    await withDom(({ document, window }) => {
+      document.body.innerHTML = markup;
+      document.getElementById('v3d-controls-drawer')!.removeAttribute('inert'); // as when open
+      const src = between('const DRAWER_TABS =', 'pillControlsBtn?.addEventListener');
+      new Function('drawer', 'drawerTabBtns', 'drawerScrollEl', 'drawerTabsEl', 'sfx', 'viewer', 'requestAnimationFrame', src)(
+        document.getElementById('v3d-controls-drawer'), Array.from(document.querySelectorAll('[data-drawer-tab-btn]')),
+        document.getElementById('v3d-controls-scroll'), document.getElementById('v3d-drawer-tabs'), () => {}, null, () => 0);
+      const active = () => document.getElementById('v3d-controls-drawer')?.dataset.activeTab;
+      const key = (k: string) => document.getElementById('v3d-drawer-tabs')!.dispatchEvent(new window.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true }) as unknown as Event);
+      for (const [k, tab] of [['ArrowLeft', 'rays'], ['ArrowRight', 'field'], ['End', 'rays'], ['Home', 'field'], ['ArrowRight', 'render']]) {
+        key(k);
+        assert.equal(active(), tab, k);
+        assert.equal(document.activeElement?.id, `v3d-tab-${tab}`);
+        assert.equal(document.querySelectorAll('[role="tab"][tabindex="0"]').length, 1);
+        assert.equal(document.getElementById('v3d-controls-scroll')?.getAttribute('aria-labelledby'), `v3d-tab-${tab}`);
+      }
+      document.getElementById('v3d-tab-overlays')!.click();
+      assert.equal(active(), 'overlays');
+    });
+  });
+
+  it('reloads a local snapshot as local data even when the address lost mode=, and keeps a render mode in it', () => {
+    const reload = (search: string, n: number): URLSearchParams | null => {
+      let to = '';
+      const location = { href: `http://127.0.0.1:8800/portals/unified3d/index.html${search}`, replace: (u: string) => { to = u; } };
+      new Function('location', 'n', `const mode = "local", activeLocalGridN = 256, drawerOpen = true, viewer = null,
+        app = { customRay: { impactB: 0.3, azimuthDeg: 10, inclinationDeg: 60 } }, document = { documentElement: { dataset: {} } };
+        const postToParent = () => {}, disposeStage = () => {};
+        ${fn('switchLocalResolution')} switchLocalResolution(n);`)(location, n);
+      return to ? new URL(to).searchParams : null;
+    };
+    const p = reload('?n=256&species=nH', 128)!;
+    assert.deepEqual([p.get('mode'), p.get('n')], ['local', '128']);
+    assert.deepEqual(reload('?mode=local&mode=emission&n=256', 128)!.getAll('mode'), ['local', 'emission']);
+    assert.equal(reload('?n=256', 256), null, 'same grid, no reload');
+  });
+
+  it('names the star source on the Stars checkbox and never guesses the grid', async () => {
+    await withDom(({ document }) => {
+      const run = (mode: string, galaxy: Record<string, unknown>) => {
+        document.body.innerHTML = '<input id="v3-stars" data-tooltip="template">';
+        const meta = new Function('mode', 'manifest', `let activeLocalGridN = null; ${fn('formatStarCountCompact')} ${fn('readVolumeMeta')}
+          return readVolumeMeta(manifest);`)(mode, { galaxy });
+        return [document.getElementById('v3-stars')!.dataset.tooltip, meta.gridN];
+      };
+      assert.deepEqual(run('local', { grid_n: 128, has_real_stars: true, num_stars: 6000 }), ['Starlight of 6k star particles in this cutout', 128]);
+      assert.deepEqual(run('local', {}), ['Starlight estimated from the gas: this cutout has no star particles', null]);
+      assert.deepEqual(run('hosted', {}), ['template', null]);
+    });
+  });
+
+  it('takes valid accent colors and fonts from the app and drops the rest', async () => {
+    await withDom(({ document }) => {
+      const CSS = { supports: (_p: string, v: string) => !v.includes('bad') };
+      const apply = new Function('CSS', `${fn('applyHostStyle')} return applyHostStyle;`)(CSS);
+      const css = document.documentElement.style;
+      apply({ accent: { base: '#fb7185', text: 'bad' }, font: 'Inter, sans-serif' });
+      assert.equal(css.getPropertyValue('--cgs-accent'), '#fb7185');
+      assert.equal(css.getPropertyValue('--cgs-accent-ink'), '');
+      assert.equal(css.getPropertyValue('--sans'), 'Inter, sans-serif');
+      apply({});
+      assert.equal(css.getPropertyValue('--cgs-accent'), '');
+    });
+  });
+});
+
+describe('Viewport3D to the 3D page', () => {
+  it('sends the accent with the theme and the grid of a new quality tier', async () => {
+    await withDom(({ document }) => {
+      settingsStore.reset();
+      const vp = new Viewport3D();
+      document.body.appendChild(vp.el);
+      const sent: Array<Record<string, unknown>> = [];
+      (vp as unknown as { post(p: Record<string, unknown>): void }).post = (p) => void sent.push(p);
+      (vp as unknown as { iframeReady: boolean }).iframeReady = true;
+      try {
+        settingsStore.update({ accentTheme: 'crimson' });
+        const theme = sent.find((m) => m.type === 'cgs-set-theme') as { accent?: { base?: string } } | undefined;
+        assert.equal(theme?.accent?.base, document.documentElement.style.getPropertyValue('--accent'));
+        assert.ok(theme?.accent?.base);
+        settingsStore.update({ accentTheme: 'sapphire', theme: 'dark' });
+        for (const flip of [() => store.patch({ theme: 'light' }), () => settingsStore.update({ theme: 'dark' }), () => settingsStore.update({ theme: 'light' })]) {
+          flip();
+          const last = sent.filter((m) => m.type === 'cgs-set-theme').at(-1) as { theme: string; accent: { base: string } };
+          assert.equal(last.accent.base, last.theme === 'light' ? '#1d4ed8' : '#60a5fa', `accent of the ${last.theme} theme`);
+        }
+        settingsStore.update({ gpuTier: 'low' });
+        settingsStore.update({ gpuTier: 'high' });
+        assert.deepEqual(sent.filter((m) => m.type === 'cgs:set-local-resolution').map((m) => m.n), [128, 256]);
+      } finally {
+        vp.dispose();
+        settingsStore.reset();
+      }
+    });
+  });
+});

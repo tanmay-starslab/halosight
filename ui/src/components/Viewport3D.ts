@@ -33,10 +33,10 @@ import type {
   IncomingHandsFreeMessage,
 } from '../lib/handsFreeBridge';
 import { settingsStore } from '../state/settings';
-import { setGpuTierInfo } from '../lib/gpuTierInfo';
+import { setGovernorSource, setGpuTierInfo, setWebGpuInfo } from '../lib/gpuTierInfo';
 import { store } from '../state/store';
 import { workspaceRouter } from '../state/workspaceRouter';
-import type { CosmicObject, LayerState, StudioState } from '../types';
+import type { CosmicObject, LayerState, StudioState, ThemeMode } from '../types';
 import { layerSyncPlan, takeLayerResync } from '../lib/layerSync';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import {
@@ -1069,6 +1069,7 @@ export class Viewport3D {
         cooldownSamples: 4,
       },
     );
+    setGovernorSource(() => this.fpsGovernor.getDirective());
     this.interactiveDpr = new InteractiveDprController({
       settleMs: DEFAULT_INTERACTIVE_DPR_SETTLE_MS,
       onActiveChange: (active) => this.handleInteractiveDprChange(active),
@@ -1272,7 +1273,7 @@ export class Viewport3D {
 
       if (changed.has('theme')) {
         this.iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
-        this.post({ type: 'cgs-set-theme', theme: state.theme });
+        this.postTheme(state.theme);
       }
 
       if (changed.has('colorblindSafe')) {
@@ -1388,6 +1389,9 @@ export class Viewport3D {
     });
 
     this.unsubSettings = settingsStore.subscribe((_settings, changed) => {
+      // The quality tier decides the grid of a local snapshot; the frame reloads only when the grid changes.
+      if (changed.has('gpuTier')) this.setLocalResolution(_settings.gpuTier === 'low' ? 128 : 256);
+      if (changed.has('accentTheme') || changed.has('colorblindSafe')) this.postTheme(store.get().theme);
       if (
         changed.has('rendererPreference') ||
         changed.has('fpsCap') ||
@@ -1467,7 +1471,7 @@ export class Viewport3D {
     if (isLocal) {
       return {
         mode: 'local',
-        n: this.localVizN,
+        n: this.localVizN ?? (settingsStore.get().gpuTier === 'low' ? 128 : 256),
         model: state.cloudyModel,
         viz_base: null,
         manifest_url: null,
@@ -2366,10 +2370,22 @@ export class Viewport3D {
     this.postRaw(payload);
   }
 
+  /** Theme with the app's accent colors and font stack, so the controls inside the 3D frame match the app. */
+  private postTheme(theme: ThemeMode): void {
+    const css = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : null;
+    const v = (name: string) => css?.getPropertyValue(name).trim() ?? '';
+    this.post({
+      type: 'cgs-set-theme',
+      theme,
+      accent: { base: v('--accent'), text: v('--accent-text'), soft: v('--accent-soft'), border: v('--accent-border') },
+      font: v('--font-sans'),
+    });
+  }
+
   private syncLiveStateAfterReady(): void {
     const state = store.get();
     this.lastSentLayers = state.layers;
-    this.post({ type: 'cgs-set-theme', theme: state.theme });
+    this.postTheme(state.theme);
     this.post({ type: 'cgs-set-ui-mode', mode: state.uiMode });
     this.post({ type: 'cgs:set-colorblind-safe', enabled: state.colorblindSafe });
     this.post(settingsStore.getIframeSyncPayload());
@@ -3250,6 +3266,8 @@ export class Viewport3D {
       }
     } else if (msg.type === 'cgs:gpu-tier') {
       setGpuTierInfo(msg);
+    } else if (msg.type === 'cgs:webgpu-state') {
+      setWebGpuInfo(msg);
     } else if (msg.type === 'cgs:telemetry') {
       const fps = Number(msg.fps);
       const frameMs = Number(msg.frameMs);
