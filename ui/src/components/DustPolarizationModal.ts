@@ -338,6 +338,10 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function isRecordArray(v: unknown): v is Record<string, unknown>[] {
+  return Array.isArray(v) && v.every(isRecord);
+}
+
 function isAbortError(err: unknown): boolean {
   return (
     (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') ||
@@ -349,8 +353,8 @@ function isValidSynthResult(v: unknown): v is DustPolSynthResult {
   return (
     isRecord(v) &&
     typeof v.map_size === 'number' &&
-    Number.isFinite(v.map_size) &&
-    v.map_size > 0 &&
+    Number.isInteger(v.map_size) &&
+    v.map_size >= 1 &&
     Array.isArray(v.stokes_i_mjy_sr) &&
     Array.isArray(v.stokes_q_mjy_sr) &&
     Array.isArray(v.stokes_u_mjy_sr) &&
@@ -364,19 +368,19 @@ function isValidSynthResult(v: unknown): v is DustPolSynthResult {
 function isValidHroDcfResult(v: unknown): v is HroDcfAnalysisResult {
   return (
     isRecord(v) &&
-    Array.isArray(v.hro_bins) &&
-    Array.isArray(v.angle_hist) &&
-    Array.isArray(v.dcf_shells) &&
-    Array.isArray(v.zeeman_points)
+    isRecordArray(v.hro_bins) &&
+    isRecordArray(v.angle_hist) &&
+    isRecordArray(v.dcf_shells) &&
+    isRecordArray(v.zeeman_points)
   );
 }
 
 function isValidBenchmarksBundle(v: unknown): v is DustPolBenchmarksBundle {
   return (
     isRecord(v) &&
-    Array.isArray(v.crutcher_envelope) &&
-    Array.isArray(v.zeeman_observations) &&
-    Array.isArray(v.polarimetric_benchmarks)
+    isRecordArray(v.crutcher_envelope) &&
+    isRecordArray(v.zeeman_observations) &&
+    isRecordArray(v.polarimetric_benchmarks)
   );
 }
 
@@ -916,7 +920,10 @@ export class DustPolarizationModal {
     this.presetSelect?.addEventListener('change', () => {
       if (this.destroyed) return;
       const next = this.presetSelect.value as DustPolPresetId;
-      if (!Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, next)) return;
+      if (!Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, next)) {
+        this.presetSelect.value = this.preset;
+        return;
+      }
       this.preset = next;
       const def = PRESET_DEFAULTS[next];
       this.band = def.band;
@@ -934,7 +941,10 @@ export class DustPolarizationModal {
     this.bandSelect?.addEventListener('change', () => {
       if (this.destroyed) return;
       const next = this.bandSelect.value as DustPolBandId;
-      if (!VALID_DUST_POL_BANDS.has(next)) return;
+      if (!VALID_DUST_POL_BANDS.has(next)) {
+        this.bandSelect.value = this.band;
+        return;
+      }
       this.band = next;
       uisfx.play('select');
       this.scheduleFetch();
@@ -943,7 +953,10 @@ export class DustPolarizationModal {
     this.axisSelect?.addEventListener('change', () => {
       if (this.destroyed) return;
       const next = this.axisSelect.value as DustPolAxisId;
-      if (!VALID_DUST_POL_AXES.has(next)) return;
+      if (!VALID_DUST_POL_AXES.has(next)) {
+        this.axisSelect.value = this.axis;
+        return;
+      }
       this.axis = next;
       uisfx.play('select');
       this.scheduleFetch();
@@ -952,7 +965,10 @@ export class DustPolarizationModal {
     this.layerSelect?.addEventListener('change', () => {
       if (this.destroyed) return;
       const next = this.layerSelect.value as DustPolMapLayer;
-      if (!VALID_DUST_POL_LAYERS.has(next)) return;
+      if (!VALID_DUST_POL_LAYERS.has(next)) {
+        this.layerSelect.value = this.mapLayer;
+        return;
+      }
       this.mapLayer = next;
       uisfx.play('select');
       this.redrawActiveTab();
@@ -1201,16 +1217,26 @@ export class DustPolarizationModal {
 
       this.synthData = synth;
       this.hroDcfData = hroDcf;
+      const synthMapN = Math.min(2048, Math.floor(synth.map_size));
+      if (
+        this.hoverPixel &&
+        (this.hoverPixel.ix < 0 || this.hoverPixel.ix >= synthMapN || this.hoverPixel.iy < 0 || this.hoverPixel.iy >= synthMapN)
+      ) {
+        this.hoverPixel = null;
+      }
 
-      const totalMs =
-        (Number.isFinite(synth.elapsed_ms) ? synth.elapsed_ms : 0) +
-        (Number.isFinite(hroDcf.elapsed_ms) ? hroDcf.elapsed_ms : 0);
+      const hasSynthMs = Number.isFinite(synth.elapsed_ms);
+      const hasHroMs = Number.isFinite(hroDcf.elapsed_ms);
+      const totalMsStr =
+        hasSynthMs || hasHroMs
+          ? `${((hasSynthMs ? synth.elapsed_ms : 0) + (hasHroMs ? hroDcf.elapsed_ms : 0)).toFixed(0)} ms`
+          : '— ms';
       const bandShort =
         typeof synth.band_label === 'string' && synth.band_label.length > 0
           ? synth.band_label.split('(')[0].trim()
           : this.band;
       if (this.statusEl) {
-        this.statusEl.textContent = `${bandShort}\u2003${synth.map_size}x${synth.map_size}\u2003${totalMs.toFixed(0)} ms`;
+        this.statusEl.textContent = `${bandShort}\u2003${synth.map_size}x${synth.map_size}\u2003${totalMsStr}`;
       }
 
       const noteEl = this.el.querySelector('[data-slot="source-note"]');
@@ -1395,6 +1421,14 @@ export class DustPolarizationModal {
   private updateHoverReadout(): void {
     const s = this.synthData;
     if (!s || !this.hoverReadoutEl) return;
+    const n = Math.min(2048, Math.floor(s.map_size));
+    if (!Number.isFinite(n) || n <= 0) return;
+    if (this.hoverPixel) {
+      const { ix, iy } = this.hoverPixel;
+      if (ix < 0 || ix >= n || iy < 0 || iy >= n) {
+        this.hoverPixel = null;
+      }
+    }
     if (!this.hoverPixel) {
       this.hoverReadoutEl.innerHTML = formatMathHtml(
         `${typeof s.band_label === 'string' ? s.band_label : ''}\u2003Box ${safeFixed(s.box_size_pc, 2)} pc\u2003Hover map to inspect pixel`,
@@ -1402,8 +1436,6 @@ export class DustPolarizationModal {
       return;
     }
     const { ix, iy } = this.hoverPixel;
-    const n = Math.floor(s.map_size);
-    if (!Number.isFinite(n) || n <= 0) return;
     const idx = iy * n + ix;
     const iVal = finiteAt(s.stokes_i_mjy_sr, idx);
     const pRaw = finiteAt(s.pol_frac, idx);
@@ -1448,9 +1480,10 @@ export class DustPolarizationModal {
 
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
-    if (!s || !Number.isFinite(s.map_size) || s.map_size <= 0) return;
+    if (!s || !Number.isFinite(s.map_size)) return;
 
     const n = Math.min(2048, Math.floor(s.map_size));
+    if (n <= 0) return;
     const padL = 52;
     const padR = 72;
     const padT = 18;
@@ -1733,9 +1766,10 @@ export class DustPolarizationModal {
 
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
-    if (!s || !Number.isFinite(s.map_size) || s.map_size <= 0) return;
+    if (!s || !Number.isFinite(s.map_size)) return;
 
     const n = Math.min(2048, Math.floor(s.map_size));
+    if (n <= 0) return;
     const pad = 10;
     const side = Math.min(w - 2 * pad, h - 2 * pad);
     if (!Number.isFinite(side) || side <= 0) return;

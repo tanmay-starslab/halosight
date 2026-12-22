@@ -594,6 +594,98 @@ describe('DustPolarizationModal hardening (offline DOM tests)', () => {
       }
     });
   });
+
+  it('rejects fractional map_size and non-object array elements in /analyze and /benchmarks payloads', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const origCreateElement = document.createElement.bind(document);
+      const imageDataSizes: Array<[number, number]> = [];
+      (document as unknown as { createElement: (tag: string) => HTMLElement }).createElement = (tag: string) => {
+        const el = origCreateElement(tag);
+        if (tag === 'canvas') {
+          const canvas = el as HTMLCanvasElement;
+          const origGetCtx = canvas.getContext.bind(canvas);
+          (canvas as unknown as { getContext: (type: string) => unknown }).getContext = (type: string) => {
+            const ctx = origGetCtx(type as '2d') as Record<string, unknown> | null;
+            if (ctx && typeof ctx.createImageData === 'function') {
+              const origCreateImageData = ctx.createImageData as (w: number, h: number) => ImageData;
+              ctx.createImageData = (w: number, h: number) => {
+                imageDataSizes.push([w, h]);
+                return origCreateImageData(w, h);
+              };
+            }
+            return ctx;
+          };
+        }
+        return el;
+      };
+
+      let mode: 'fractional_map' | 'null_hro' | 'null_bench' = 'fractional_map';
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/dust-pol/analyze')) {
+          if (mode === 'fractional_map') {
+            return makeJsonResponse({
+              synth: makeDustSynth({ map_size: 0.5 }),
+              hro_dcf: makeDustHro(),
+            });
+          }
+          if (mode === 'null_hro') {
+            return makeJsonResponse({
+              synth: makeDustSynth(),
+              hro_dcf: makeDustHro({ hro_bins: [null] }),
+            });
+          }
+          return makeJsonResponse({
+            synth: makeDustSynth(),
+            hro_dcf: makeDustHro(),
+          });
+        }
+        if (url.includes('/api/dust-pol/benchmarks')) {
+          if (mode === 'null_bench') {
+            return makeJsonResponse(makeDustBenchmarks({ polarimetric_benchmarks: [null] }));
+          }
+          return makeJsonResponse(makeDustBenchmarks());
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      try {
+        // 1) Fractional map_size in (0, 1) must be rejected before status or createImageData(0, 0)
+        const m1 = new DustPolarizationModal();
+        document.body.appendChild(m1.el);
+        m1.open();
+        await flush();
+        assert.match(m1.el.querySelector('[data-slot="status"]')?.textContent ?? '', /^Error:/);
+        assert.equal(m1.el.querySelectorAll('[aria-busy="true"]').length, 0);
+        assert.deepEqual(imageDataSizes, []);
+        m1.destroy();
+
+        // 2) Null element inside hro_bins must be rejected cleanly
+        mode = 'null_hro';
+        const m2 = new DustPolarizationModal();
+        document.body.appendChild(m2.el);
+        m2.open();
+        await flush();
+        assert.match(m2.el.querySelector('[data-slot="status"]')?.textContent ?? '', /^Error:/);
+        m2.destroy();
+
+        // 3) Null element inside benchmarks must fail gracefully without throwing
+        mode = 'null_bench';
+        const m3 = new DustPolarizationModal();
+        document.body.appendChild(m3.el);
+        m3.open();
+        await flush();
+        assert.match(
+          m3.el.querySelector('[data-slot="bench-table-body"]')?.textContent ?? '',
+          /benchmarks unavailable/i,
+        );
+        m3.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
 });
 
 describe('ExoplanetSpecModal hardening (offline DOM tests)', () => {
@@ -861,6 +953,128 @@ describe('ExoplanetSpecModal hardening (offline DOM tests)', () => {
         assert.equal(modal.el.querySelectorAll('[aria-busy="true"]').length, 0);
         assert.match(modal.el.querySelector('[data-slot="status"]')?.textContent ?? '', /^Error:/);
         modal.dispose();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('destroy() marks destroyed so open() stays closed, guards inverted bandpass & non-finite n_transits on canvas, and rejects null array elements', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      let analyzeCalls = 0;
+      let mode: 'edge_canvas' | 'null_species' | 'null_bench' = 'edge_canvas';
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/exoplanet/analyze')) {
+          analyzeCalls += 1;
+          if (mode === 'null_species') {
+            return makeJsonResponse(makeExoResult({ species_breakdown: [null] }));
+          }
+          return makeJsonResponse(
+            makeExoResult({
+              instrument_min_um: 6.0,
+              instrument_max_um: Number.NaN,
+              n_transits: null,
+            }),
+          );
+        }
+        if (url.includes('/api/exoplanet/benchmarks')) {
+          if (mode === 'null_bench') {
+            return makeJsonResponse(makeExoBenchmarks({ benchmarks: [null] }));
+          }
+          return makeJsonResponse(makeExoBenchmarks());
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      try {
+        // Spy on canvas text & rect drawing to ensure no inverted/NaN geometry or "null transits" leaks
+        const modal = new ExoplanetSpecModal();
+        document.body.appendChild(modal.el);
+
+        const drawnTexts: string[] = [];
+        const badRectCoords: Array<[number, number, number, number]> = [];
+        for (const canvas of modal.el.querySelectorAll<HTMLCanvasElement>('canvas')) {
+          const origGetCtx = canvas.getContext.bind(canvas);
+          const wrappedCtxCache = new WeakMap<object, Record<string, unknown>>();
+          (canvas as unknown as { getContext: (type: string) => unknown }).getContext = (type: string) => {
+            const ctx = origGetCtx(type as '2d') as Record<string, unknown> | null;
+            if (!ctx) return ctx;
+            if (!wrappedCtxCache.has(ctx)) {
+              const origFillText = ctx.fillText as (text: string, x: number, y: number) => void;
+              const origFillRect = ctx.fillRect as (x: number, y: number, w: number, h: number) => void;
+              ctx.fillText = (text: string, x: number, y: number) => {
+                drawnTexts.push(String(text));
+                return origFillText(text, x, y);
+              };
+              ctx.fillRect = (x: number, y: number, w: number, h: number) => {
+                if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(w) || !Number.isFinite(h) || w < 0 || h < 0) {
+                  badRectCoords.push([x, y, w, h]);
+                }
+                return origFillRect(x, y, w, h);
+              };
+              wrappedCtxCache.set(ctx, ctx);
+            }
+            return ctx;
+          };
+        }
+
+        modal.open();
+        await flush();
+
+        // Toggle zoomToBandpass so both unzoomed bandpass shading and zoomed bandpass bounds run
+        const zoomChk = modal.el.querySelector<HTMLInputElement>('[data-toggle="zoom-inst"]')!;
+        zoomChk.checked = true;
+        zoomChk.dispatchEvent(new Event('change', { bubbles: true }));
+        await flush(5);
+
+        // Also render T(P) tab (uses bandpass bounds for photosphere median)
+        modal.el.querySelector<HTMLButtonElement>('[data-tab="tp-eclipse"]')?.click();
+        await flush(5);
+
+        assert.deepEqual(badRectCoords, []);
+        assert.equal(
+          drawnTexts.some((t) => /null transit|NaN transit/i.test(t)),
+          false,
+          `unexpected canvas text: ${drawnTexts.join(' | ')}`,
+        );
+        assert.equal(
+          drawnTexts.some((t) => t.includes('Per-Molecule Detection Significance (— transits)')),
+          true,
+          `expected guarded transit count in canvas text: ${drawnTexts.join(' | ')}`,
+        );
+
+        // destroy() must set destroyed=true so subsequent open() does not reopen or fetch
+        const callsBeforeDestroy = analyzeCalls;
+        modal.destroy();
+        assert.equal(modal.el.isConnected, false);
+        modal.open();
+        await flush();
+        assert.equal(modal.isOpen(), false);
+        assert.equal(analyzeCalls, callsBeforeDestroy);
+
+        // Reject null element inside species_breakdown
+        mode = 'null_species';
+        const m2 = new ExoplanetSpecModal();
+        document.body.appendChild(m2.el);
+        m2.open();
+        await flush();
+        assert.match(m2.el.querySelector('[data-slot="status"]')?.textContent ?? '', /^Error:/);
+        m2.destroy();
+
+        // Reject null element inside benchmarks
+        mode = 'null_bench';
+        const m3 = new ExoplanetSpecModal();
+        document.body.appendChild(m3.el);
+        m3.open();
+        await flush();
+        assert.match(
+          m3.el.querySelector('[data-slot="bench-table-body"]')?.textContent ?? '',
+          /benchmarks unavailable/i,
+        );
+        m3.destroy();
       } finally {
         globalThis.fetch = origFetch;
       }

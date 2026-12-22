@@ -231,6 +231,26 @@ function isRecord(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
+function isRecordArray(v: unknown): v is Record<string, unknown>[] {
+  return Array.isArray(v) && v.every(isRecord);
+}
+
+function resolveInstrumentBandpass(d: ExoplanetSpecResult): [number, number] {
+  const rawMin = d.instrument_min_um;
+  const rawMax = d.instrument_max_um;
+  if (
+    typeof rawMin === 'number' &&
+    typeof rawMax === 'number' &&
+    Number.isFinite(rawMin) &&
+    Number.isFinite(rawMax) &&
+    rawMin > 0 &&
+    rawMax > rawMin
+  ) {
+    return [rawMin, rawMax];
+  }
+  return [0.6, 5.3];
+}
+
 function isAbortError(err: unknown): boolean {
   return (
     (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') ||
@@ -241,16 +261,16 @@ function isAbortError(err: unknown): boolean {
 function isValidAnalyzeResult(v: unknown): v is ExoplanetSpecResult {
   return (
     isRecord(v) &&
-    Array.isArray(v.spectrum) &&
-    Array.isArray(v.species_breakdown) &&
-    Array.isArray(v.jwst_mock_points) &&
-    Array.isArray(v.tp_profile) &&
-    Array.isArray(v.transit_sn_curves)
+    isRecordArray(v.spectrum) &&
+    isRecordArray(v.species_breakdown) &&
+    isRecordArray(v.jwst_mock_points) &&
+    isRecordArray(v.tp_profile) &&
+    isRecordArray(v.transit_sn_curves)
   );
 }
 
 function isValidBenchmarksBundle(v: unknown): v is ExoplanetBenchmarksBundle {
-  return isRecord(v) && Array.isArray(v.benchmarks);
+  return isRecord(v) && isRecordArray(v.benchmarks);
 }
 
 function finiteMax(values: readonly number[], fallback: number): number {
@@ -913,13 +933,21 @@ export class ExoplanetSpecModal {
 
     this.presetSelect?.addEventListener('change', () => {
       if (this.destroyed) return;
-      this.applyPreset(this.presetSelect.value as ExoplanetPresetId);
+      const next = this.presetSelect.value as ExoplanetPresetId;
+      if (!Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, next)) {
+        this.presetSelect.value = this.preset;
+        return;
+      }
+      this.applyPreset(next);
     });
 
     this.instSelect?.addEventListener('change', () => {
       if (this.destroyed) return;
       const next = this.instSelect.value as JwstInstrumentId;
-      if (!VALID_JWST_INSTRUMENTS.has(next)) return;
+      if (!VALID_JWST_INSTRUMENTS.has(next)) {
+        this.instSelect.value = this.instrument;
+        return;
+      }
       this.instrument = next;
       uisfx.play('select');
       this.scheduleFetch();
@@ -928,7 +956,10 @@ export class ExoplanetSpecModal {
     this.bgSelect?.addEventListener('change', () => {
       if (this.destroyed) return;
       const next = this.bgSelect.value as BackgroundGasId;
-      if (!VALID_BG_GASES.has(next)) return;
+      if (!VALID_BG_GASES.has(next)) {
+        this.bgSelect.value = this.bgGas;
+        return;
+      }
       this.bgGas = next;
       uisfx.play('select');
       this.scheduleFetch();
@@ -1456,8 +1487,7 @@ export class ExoplanetSpecModal {
     const pw = Math.max(80, w - padL - padR);
     const ph = Math.max(80, h - padT - padB);
 
-    const instMin = Number.isFinite(d.instrument_min_um) && d.instrument_min_um > 0 ? d.instrument_min_um : 0.6;
-    const instMax = Number.isFinite(d.instrument_max_um) && d.instrument_max_um > instMin ? d.instrument_max_um : 5.3;
+    const [instMin, instMax] = resolveInstrumentBandpass(d);
     const xMin = this.zoomToBandpass ? instMin * 0.96 : 0.5;
     const xMax = this.zoomToBandpass ? instMax * 1.03 : 12.0;
     const useLogX = !this.zoomToBandpass;
@@ -1518,8 +1548,8 @@ export class ExoplanetSpecModal {
 
     // Shaded active JWST bandpass when unzoomed
     if (!this.zoomToBandpass) {
-      const bx0 = toX(d.instrument_min_um);
-      const bx1 = toX(d.instrument_max_um);
+      const bx0 = toX(instMin);
+      const bx1 = toX(instMax);
       ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.07)' : 'rgba(56, 189, 248, 0.08)';
       ctx.fillRect(bx0, padT, Math.max(2, bx1 - bx0), ph);
     }
@@ -1775,8 +1805,7 @@ export class ExoplanetSpecModal {
     const topH = Math.max(70, Math.floor(h * 0.34));
     const pw = Math.max(80, w - padL - padR);
 
-    const xMin = Number.isFinite(d.instrument_min_um) ? d.instrument_min_um : 0.6;
-    const xMax = Number.isFinite(d.instrument_max_um) && d.instrument_max_um > xMin ? d.instrument_max_um : 5.3;
+    const [xMin, xMax] = resolveInstrumentBandpass(d);
     const toX = (lam: number) => padL + ((lam - xMin) / Math.max(1e-6, xMax - xMin)) * pw;
     const toYRes = (sig: number) => topT + topH * (0.5 - Math.max(-3.5, Math.min(3.5, sig)) / 7.2);
 
@@ -1839,10 +1868,15 @@ export class ExoplanetSpecModal {
       .slice(0, 7);
     const maxSig = Math.max(8.0, finiteMax(ranked.map((s) => s.detection_sigma), 8.0)) * 1.15;
 
+    const nTrDisplay = Number.isFinite(d.n_transits) ? d.n_transits : '—';
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.fillStyle = t.textSec;
     ctx.textAlign = 'left';
-    ctx.fillText(`Per-Molecule Detection Significance (${d.n_transits} transit${d.n_transits === 1 ? '' : 's'})`, padL + 4, botT - 8);
+    ctx.fillText(
+      `Per-Molecule Detection Significance (${nTrDisplay} transit${d.n_transits === 1 ? '' : 's'})`,
+      padL + 4,
+      botT - 8,
+    );
 
     const toBarX = (sig: number) => padL + (Math.min(maxSig, sig) / maxSig) * pw;
 
@@ -2304,12 +2338,13 @@ export class ExoplanetSpecModal {
     }
 
     // Photosphere marker (median P_phot in bandpass)
+    const [instMin, instMax] = resolveInstrumentBandpass(d);
     const phots = (Array.isArray(d.spectrum) ? d.spectrum : [])
       .filter(
         (p) =>
           Number.isFinite(p.wavelength_um) &&
-          p.wavelength_um >= d.instrument_min_um &&
-          p.wavelength_um <= d.instrument_max_um &&
+          p.wavelength_um >= instMin &&
+          p.wavelength_um <= instMax &&
           Number.isFinite(p.photosphere_p_bar) &&
           p.photosphere_p_bar > 0,
       )
@@ -2721,14 +2756,6 @@ export class ExoplanetSpecModal {
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
-    this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this.unsubStore?.();
-    this.unsubStore = null;
-    this.el.remove();
+    this.dispose();
   }
 }
