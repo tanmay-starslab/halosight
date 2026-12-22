@@ -398,9 +398,9 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         claim_re = re.compile(r"\b(\d+|" + "|".join(words) + r")[\s-]+orders?[\s-]+of[\s-]+magnitude", re.IGNORECASE)
         lo_re = re.compile(r"\bfrom\W+(\d+(?:\.\d+)?)\W*(km|AU)\b")
         hi_re = re.compile(r"(\d+(?:\.\d+)?)\W*Mpc\b")
-        # Ranges the docs use: 10 km (neutron stars) and 31 AU (smallest hosted object) to 303 Mpc.
-        allowed = {round(math.log10(303 * unit_m["Mpc"] / (10 * unit_m["km"]))), round(math.log10(303 * unit_m["Mpc"] / (31 * unit_m["AU"])))}
-        self.assertEqual(allowed, {21, 12})
+        # Ranges the docs use: 10 km (neutron stars) and 1760 AU (median cell of the smallest hosted volume) to 303 Mpc.
+        allowed = {round(math.log10(303 * unit_m["Mpc"] / (10 * unit_m["km"]))), round(math.log10(303 * unit_m["Mpc"] / (1760 * unit_m["AU"])))}
+        self.assertEqual(allowed, {21, 11})
         docs = (PAPER_MD_PATH, CITATION_PATH, ZENODO_PATH, ROOT / "DEMO.md", ROOT / "docs" / "GUIDE.md")
         checked = 0
         for path in docs:

@@ -199,6 +199,16 @@ def registry_problems(reg: dict, catalog: dict | None = None, licence_text: str 
                         for b in bundles:
                             if not b.get("object_id") or not b.get("gas_cgs1_path"):
                                 errs.append(f"{rid}: standalone bundle lacks object_id or gas_cgs1_path")
+    # Retired records (removed from the app, data kept on the host): no catalog objects, no id shared with a live record.
+    for r in reg.get("retired_datasets", []):
+        rid = r.get("id", "?")
+        for k in ("id", "scale", "suite", "hf_repos", "retired", "reason", "decisions"):
+            if not r.get(k):
+                errs.append(f"{rid}: retired record lacks '{k}'")
+        if rid in seen_ids:
+            errs.append(f"{rid}: retired record shares its id with a live record")
+        if (r.get("scale"), r.get("suite")) in catalog:
+            errs.append(f"{rid}: retired record still has catalog objects (remove them or un-retire the record)")
     for key, objs in catalog.items():
         if key not in seen_catalog:
             errs.append(f"catalog suite {key} ({len(objs)} objects) has no registry record")

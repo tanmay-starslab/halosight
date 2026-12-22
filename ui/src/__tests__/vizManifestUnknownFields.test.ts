@@ -64,7 +64,10 @@ describe('the 3D view opens on nH (v0.8.2), not on the store default O VI', () =
   });
 });
 
-const ISM_RTML_MANIFEST = resolve(process.cwd(), '../portals/ism/data/viz/manifest_v2.json');
+// A legacy-format manifest (WebP parts, five gas and five star levels) kept as a test fixture only: it is the bundled
+// manifest of a preset volume that was retired from the app on 2026-12-21. Nothing serves it.
+const ISM_RTML_MANIFEST = resolve(process.cwd(), 'src/__tests__/fixtures/ism_legacy_webp_manifest_v2.json');
+const ISM_BUNDLED_MANIFEST = resolve(process.cwd(), '../portals/ism/data/viz/manifest_v2.json');
 const PORTALS_ROOT = resolve(process.cwd(), '../portals');
 const require = createRequire(import.meta.url);
 
@@ -305,6 +308,22 @@ function makeGzOnlyL0Manifest(opts: {
 }
 
 describe('ISM portal vizdata & viewer3d regression (#2961)', () => {
+  it('(a0) the bundled default manifest is the real gzip-only bundle and validates offline', async () => {
+    const raw = readFileSync(ISM_BUNDLED_MANIFEST, 'utf8');
+    const loaded = await ism.loadManifestV2('http://offline.local/portals/ism/data/viz/manifest_v2.json', {
+      fetchText: async () => raw,
+    });
+    assert.equal(loaded.galaxy.subhalo_id, 'supernova_explosion_64_t29');
+    assert.equal(loaded.galaxy.sim, 'TheWell-supernova_explosion_64');
+    assert.deepEqual(loaded.gas.levels, ['L0']);
+    assert.deepEqual(loaded.stars.levels, []);
+    assert.ok(loaded.formats.gz && !loaded.formats.webp);
+    for (const k of ['nH', 'T', 'vx', 'vy', 'vz']) assert.ok(k in loaded.gas.fields, `bundled manifest lists ${k}`);
+    const nh = ism.cubeRef(loaded, 'gas', 'nH', 'L0');
+    assert.equal('webp' in nh, false);
+    assert.ok(ismViewer.cubeDownloadBytes(nh) > 0);
+  });
+
   it('(a) legacy WebP synthetic RTML_50pc manifest_v2.json validates cleanly offline with zero regressions', async () => {
     const raw = readFileSync(ISM_RTML_MANIFEST, 'utf8');
     const parsed = JSON.parse(raw);

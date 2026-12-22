@@ -7,7 +7,7 @@ WebP decode). No check opened a hosted galaxy in a browser. This one does, with 
 hosts (direct and through /api/hf-cache) are answered from tiny synthetic packs (scripts/e2e_hosted_fixtures.py), three.js
 from CGS_E2E_THREE_DIR (npm three@0.169.0) when set, and any other external request fails the run.
 
-For a non-default CGM galaxy, an ICM cluster, an ISM box and an IGM volume it asserts: no console or page errors; the LOD
+For a non-default CGM galaxy, an ICM cluster, an ISM box (a real gas-only bundle, gzip-only cubes) and an IGM volume it asserts: no console or page errors; the LOD
 HUD settles on Loaded (never stuck on Refining); a 5 s idle window with a long-task budget, a /ws/live message budget and a
 postMessage budget; the 3D view mounted with the extra gas fields skipped and nH as the default field. Once it clicks the
 four scale buttons, opens Render Studio and one Lab, and decodes a star pack that keeps RGB under alpha 0 through the
@@ -43,7 +43,7 @@ except ImportError as exc:  # pragma: no cover
 OBJECTS: Tuple[Tuple[str, str, str], ...] = (
     ("CGM", "cgm-342447", "342447"),
     ("ICM", "icm-tngc_h252455", "tngc_h252455"),
-    ("ISM", "ism-Superbubble_500pc", "Superbubble_500pc"),
+    ("ISM", "ism-supernova_explosion_64_t58", "supernova_explosion_64_t58"),
     ("IGM", "igm-tng100_cosmic_web", "tng100_cosmic_web"),
 )
 SETTLE_TIMEOUT_S = 240.0  # software GL: a settled HUD takes ~20 s on a laptop and ~100 s on a shared runner
@@ -304,7 +304,9 @@ class Run:
         v = frame.evaluate(VIEWER_JS)
         if v["field"] != "nH":
             self.fail(f"{what}: default field is {v['field']!r}, expected 'nH'")
-        if v["hi"] is not False or v["ovi"] is not False:
+        # ISM objects are real gas-only bundles (nH, T, velocity): their packs list no HI or OVI cube to select.
+        have = self.router.pack(scale, raw_id).manifest["gas"]["fields"]
+        if any(k in have and v[k.lower()] is not False for k in ("HI", "OVI")):
             self.fail(f"{what}: the hosted gas fields HI/OVI are not selectable ({v})")
         if any(v[k] is not None for k in ("rho", "oviii")):
             self.fail(f"{what}: unknown gas fields leaked into the field menu ({v})")

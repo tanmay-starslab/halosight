@@ -142,17 +142,35 @@ class TestMutations(Staged):
         with self.assertRaises(SystemExit):
             dc.require_conformance(self.d, "no-such-dataset", skip=False)
 
-    def test_standalone_upload_gate_without_viz_manifest(self):
+    def test_cells_only_upload_gate_and_promoted_records_need_viz(self):
         bundle_dir = self.tmp / "standalone_bundle"
         bundle_dir.mkdir()
         shutil.copy2(self.d / "cells" / "gas.cgs1", bundle_dir / "gas.cgs1")
-        dc.require_conformance(bundle_dir, "ism-the-well-supernova-64", skip=False)
-        dc.require_conformance(bundle_dir, "ism-the-well-turbulence-gravity-cooling", skip=False)
+        # A record that declares cells only (no viz cubes) accepts a staged bundle without a manifest ...
+        cells_only = copy.deepcopy(dc.find_record(REG, "ism-the-well-supernova-64"))
+        for cap in ("viz_cubes_gas", "maps_hosted_cells", "sightlines_hosted_raycast"):
+            cells_only["capabilities"][cap] = "no: cells-only test record"
+        errs, _ = dc.local_object(bundle_dir, cells_only)
+        self.assertEqual(errs, [])
+        # ... while the promoted picker records declare viz cubes, so the same staged bundle is refused.
+        for rid in ("ism-the-well-supernova-64", "ism-the-well-turbulence-gravity-cooling"):
+            with self.assertRaises(SystemExit):
+                dc.require_conformance(bundle_dir, rid, skip=False)
         (bundle_dir / "gas.cgs1").unlink()
-        with self.assertRaises(SystemExit):
-            dc.require_conformance(bundle_dir, "ism-the-well-supernova-64", skip=False)
-        with self.assertRaises(SystemExit):
-            dc.require_conformance(bundle_dir, "ism-the-well-turbulence-gravity-cooling", skip=False)
+        errs, _ = dc.local_object(bundle_dir, cells_only)
+        self.assertTrue(errs)
+
+    def test_retired_records_are_checked(self):
+        self.assertEqual(len(REG["retired_datasets"]), 6)
+        reg = copy.deepcopy(REG)
+        reg["retired_datasets"][0]["suite"] = reg["datasets"][0]["suite"]
+        self.assertTrue(any("retired record still has catalog objects" in e for e in dc.registry_problems(reg)))
+        reg = copy.deepcopy(REG)
+        reg["retired_datasets"][0]["id"] = reg["datasets"][0]["id"]
+        del reg["retired_datasets"][1]["reason"]
+        errs = dc.registry_problems(reg)
+        self.assertTrue(any("shares its id" in e for e in errs))
+        self.assertTrue(any("retired record lacks 'reason'" in e for e in errs))
 
     def test_require_registered_repo_accepts_standalone_and_rejects_unknown(self):
         dc.require_registered_repo("tanmay-starslab/ism-the-well-web-0", skip=False)
@@ -235,7 +253,13 @@ class TestRegistry(unittest.TestCase):
         self.assertTrue(any("'cell_bundles'" in e and "no committed fixture" in e for e in errs))
 
     def test_standalone_record_validation_and_live_object_builder(self):
-        reg = copy.deepcopy(REG)
+        # The seven ISM bundle records were promoted into 'datasets' (the picker) on 2026-12-21 and no standalone
+        # record is left, so the standalone code path is exercised on a copy with those records moved back.
+        self.assertEqual(REG["standalone_datasets"], [])
+        SREG = copy.deepcopy(REG)
+        SREG["standalone_datasets"] = [r for r in SREG["datasets"] if "bundles" in r]
+        SREG["datasets"] = [r for r in SREG["datasets"] if "bundles" not in r]
+        reg = copy.deepcopy(SREG)
         self.assertEqual(len(reg["standalone_datasets"]), 7)
         st = reg["standalone_datasets"][0]
         self.assertEqual(st["id"], "ism-the-well-supernova-64")
@@ -261,73 +285,73 @@ class TestRegistry(unittest.TestCase):
         st["object_count"] += 1
         self.assertTrue(any("does not match bundles" in e for e in self.problems(reg)))
 
-        reg = copy.deepcopy(REG)
+        reg = copy.deepcopy(SREG)
         del reg["standalone_datasets"][0]["capabilities"]["cell_bundles"]
         self.assertTrue(any("'cell_bundles' missing" in e for e in self.problems(reg)))
 
-        reg = copy.deepcopy(REG)
+        reg = copy.deepcopy(SREG)
         reg["standalone_datasets"][0]["licence_key"] = "Missing Standalone Licence"
         self.assertTrue(any("USEOFDATA" in e for e in self.problems(reg)))
 
-        reg = copy.deepcopy(REG)
+        reg = copy.deepcopy(SREG)
         reg["standalone_datasets"][0]["scale"] = reg["datasets"][0]["scale"]
         reg["standalone_datasets"][0]["suite"] = reg["datasets"][0]["suite"]
         errs = self.problems(reg)
         self.assertTrue(any("duplicate record" in e for e in errs))
 
-        obj_t29 = dc.standalone_object(REG["standalone_datasets"][0], REG["standalone_datasets"][0]["bundles"][0])
+        obj_t29 = dc.standalone_object(SREG["standalone_datasets"][0], SREG["standalone_datasets"][0]["bundles"][0])
         self.assertIsNone(obj_t29.viz)
         self.assertEqual(obj_t29.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/")
         self.assertEqual(obj_t29.bundle_bytes, 12583160)
 
-        obj_t58 = dc.standalone_object(REG["standalone_datasets"][0], REG["standalone_datasets"][0]["bundles"][1])
+        obj_t58 = dc.standalone_object(SREG["standalone_datasets"][0], SREG["standalone_datasets"][0]["bundles"][1])
         self.assertIsNone(obj_t58.viz)
         self.assertEqual(obj_t58.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t58/")
         self.assertEqual(obj_t58.bundle_bytes, 12583160)
 
-        obj_tgc = dc.standalone_object(REG["standalone_datasets"][1], REG["standalone_datasets"][1]["bundles"][0])
+        obj_tgc = dc.standalone_object(SREG["standalone_datasets"][1], SREG["standalone_datasets"][1]["bundles"][0])
         self.assertIsNone(obj_tgc.viz)
         self.assertEqual(obj_tgc.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/turbulence_gravity_cooling_rho4p45_Z1_T100_t49/")
         self.assertEqual(obj_tgc.bundle_bytes, 12583160)
         self.assertEqual(obj_tgc.bundle_sha256, "ad40da9ae79741a950f0b59599015cf009284cebaafa9a64211d9e45c576d2a8")
 
-        obj_tgc_contrast = dc.standalone_object(REG["standalone_datasets"][1], REG["standalone_datasets"][1]["bundles"][1])
+        obj_tgc_contrast = dc.standalone_object(SREG["standalone_datasets"][1], SREG["standalone_datasets"][1]["bundles"][1])
         self.assertIsNone(obj_tgc_contrast.viz)
         self.assertEqual(obj_tgc_contrast.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/turbulence_gravity_cooling_rho44p5_Z0p1_T100_t49/")
         self.assertEqual(obj_tgc_contrast.bundle_bytes, 12583160)
         self.assertEqual(obj_tgc_contrast.bundle_sha256, "a740ebbea4399250f1282e482836134390b0718d5c6c6cb307fcb7e67f9f16f6")
 
-        obj_tgc_warm = dc.standalone_object(REG["standalone_datasets"][1], REG["standalone_datasets"][1]["bundles"][2])
+        obj_tgc_warm = dc.standalone_object(SREG["standalone_datasets"][1], SREG["standalone_datasets"][1]["bundles"][2])
         self.assertIsNone(obj_tgc_warm.viz)
         self.assertEqual(obj_tgc_warm.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/turbulence_gravity_cooling_rho0p445_Z1_T1000_t49/")
         self.assertEqual(obj_tgc_warm.bundle_bytes, 12583160)
         self.assertEqual(obj_tgc_warm.bundle_sha256, "c4171260765ff0d4a0c2d5fa2ca6561ac1cc21541b7c4baa7d1227f0a50a0268")
 
-        obj_wib = dc.standalone_object(REG["standalone_datasets"][2], REG["standalone_datasets"][2]["bundles"][0])
+        obj_wib = dc.standalone_object(SREG["standalone_datasets"][2], SREG["standalone_datasets"][2]["bundles"][0])
         self.assertIsNone(obj_wib.viz)
         self.assertEqual(obj_wib.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/wibking_mhd570_solar_circle/")
         self.assertEqual(obj_wib.bundle_bytes, 13943608)
         self.assertEqual(obj_wib.bundle_sha256, "74edd0702394ce782e944b7c7ad7e22545caba1e9bdec7d9317a617f43109e4d")
 
-        obj_wib_h = dc.standalone_object(REG["standalone_datasets"][3], REG["standalone_datasets"][3]["bundles"][0])
+        obj_wib_h = dc.standalone_object(SREG["standalone_datasets"][3], SREG["standalone_datasets"][3]["bundles"][0])
         self.assertIsNone(obj_wib_h.viz)
         self.assertEqual(obj_wib_h.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/wibking_hydro1000_solar_circle/")
         self.assertEqual(obj_wib_h.bundle_bytes, 7743724)
         self.assertEqual(obj_wib_h.bundle_sha256, "b06d62124ce9b46c2d4f1e569b93a7a7d3c8f0621fcab33bb44a41bfb4b31333")
 
-        obj_cg = dc.standalone_object(REG["standalone_datasets"][4], REG["standalone_datasets"][4]["bundles"][0])
+        obj_cg = dc.standalone_object(SREG["standalone_datasets"][4], SREG["standalone_datasets"][4]["bundles"][0])
         self.assertIsNone(obj_cg.viz)
         self.assertEqual(obj_cg.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/cosmicgrain_cg10_z0/")
         self.assertEqual(obj_cg.bundle_bytes, 223712)
         self.assertEqual(obj_cg.bundle_sha256, "ca5b62fd4bcf5d28417876009c72c694916b21c51387e301f18bc449bd17fc3f")
 
-        obj_dh = dc.standalone_object(REG["standalone_datasets"][5], REG["standalone_datasets"][5]["bundles"][0])
+        obj_dh = dc.standalone_object(SREG["standalone_datasets"][5], SREG["standalone_datasets"][5]["bundles"][0])
         self.assertIsNone(obj_dh.viz)
         self.assertEqual(obj_dh.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/bundle_dhandha_m57_s1000/")
         self.assertEqual(obj_dh.bundle_bytes, 14493532)
         self.assertEqual(obj_dh.bundle_sha256, "42a7e3d0a8530de12d45d1563246dcab20a8396dea902b2f638269e7abc498fd")
 
-        obj_dh_s57 = dc.standalone_object(REG["standalone_datasets"][6], REG["standalone_datasets"][6]["bundles"][0])
+        obj_dh_s57 = dc.standalone_object(SREG["standalone_datasets"][6], SREG["standalone_datasets"][6]["bundles"][0])
         self.assertIsNone(obj_dh_s57.viz)
         self.assertEqual(obj_dh_s57.cells.base, "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/bundle_dhandha_s57_s1000/")
         self.assertEqual(obj_dh_s57.bundle_bytes, 16436928)

@@ -8,6 +8,7 @@ import type {
   EmissionLineSpec,
   FieldMeta,
   IonTransition,
+  ObjectProvenance,
   ScaleId,
   ScaleMeta,
   TransferPresetId,
@@ -133,10 +134,10 @@ export const SCALES: Record<ScaleId, ScaleMeta> = {
   ISM: {
     id: 'ISM',
     name: 'Interstellar Medium',
-    rangeLabel: '31 AU – 1 kpc',
-    statsLabel: '6 regimes, 720 rays',
-    pluralNoun: 'regimes',
-    singularNoun: 'regime',
+    rangeLabel: '0.009 pc – 40 kpc',
+    statsLabel: '10 volumes',
+    pluralNoun: 'volumes',
+    singularNoun: 'volume',
     unit: 'pc',
     defaultBoxSize: 250,
     defaultImpactMax: 120,
@@ -306,6 +307,9 @@ interface RawCatalogEntry {
   baseUrl?: string | null;
   cellsUrl?: string | null;
   vizUrl?: string | null;
+  /** Real cell count of the hosted bundle (otherwise estimated from the mass). */
+  cells?: number;
+  provenance?: ObjectProvenance;
 }
 
 function ensureTrailingSlash(u: string): string {
@@ -322,21 +326,16 @@ function resolveHostedPack(raw: RawCatalogEntry): {
   const expand = (tpl: string) => ensureTrailingSlash(tpl.replace(/\{id\}/g, rawId));
 
   if (raw.scale === 'ISM') {
-    const vizBaseUrl = raw.vizUrl
-      ? expand(raw.vizUrl)
-      : `https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/${rawId}/viz/`;
-    if (raw.id === 'ism-RTML_50pc') {
-      return {
-        baseUrl: '/portals/ism/data/',
-        vizBaseUrl,
-        vizManifestUrl: '/portals/ism/data/viz/manifest_v2.json',
-      };
-    }
+    // Real cell bundles: gas.cgs1, the upload manifest and viz/ all live in the object's own hosted directory.
     const baseUrl =
       raw.baseUrl && raw.baseUrl.startsWith('http')
         ? ensureTrailingSlash(raw.baseUrl)
-        : vizBaseUrl.replace(/viz\/$/, '');
-    return { baseUrl, vizBaseUrl, vizManifestUrl: `${vizBaseUrl}manifest_v2.json` };
+        : `/portals/ism/data/gal/${rawId}/`;
+    const vizBaseUrl = raw.vizUrl ? expand(raw.vizUrl) : `${baseUrl}viz/`;
+    // The default object's manifest is bundled (a byte-identical copy of the hosted one).
+    const vizManifestUrl =
+      raw.id === ISM_DEFAULT_ID ? '/portals/ism/data/viz/manifest_v2.json' : `${vizBaseUrl}manifest_v2.json`;
+    return { baseUrl, vizBaseUrl, vizManifestUrl };
   }
 
   if (raw.scale === 'CGM') {
@@ -464,11 +463,9 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
   const unit: CosmicObject['unit'] =
     raw.unit ?? (scale === 'ISM' ? 'pc' : scale === 'CGM' ? 'kpc' : 'Mpc');
 
-  // Fix ISM boxSize stored in kpc in JSON while unit is 'pc'
+  // ISM boxSize is the true box length in `unit` (2 pc to 40 kpc); nothing is rescaled.
   let boxSize = Number(raw.boxSize ?? SCALES[scale].defaultBoxSize);
-  if (scale === 'ISM' && unit === 'pc' && boxSize > 0 && boxSize < 5) {
-    boxSize = Math.round(boxSize * 2000); // r200c*2 in pc (e.g. 0.025 kpc -> 50 pc)
-  } else if (scale === 'IGM') {
+  if (scale === 'IGM') {
     // JSON stored r200c/1000 (1/8 of box) in boxSize; restore true whole-box length in Mpc
     const mpcMatch = raw.name.match(/\((\d+(?:\.\d+)?)\s*Mpc\s+box/i);
     if (mpcMatch) {
@@ -507,60 +504,69 @@ function normalizeEntry(raw: RawCatalogEntry): CosmicObject {
     nRays: raw.nRays,
     boxSize,
     unit,
-    cells: estimateCells(scale, raw.m200c),
+    cells: raw.cells ?? estimateCells(scale, raw.m200c),
     isNativeBenchmark: raw.id === 'cgm-488530' || raw.id === 'icm-tngc_h14258311',
     baseUrl: hosted.baseUrl,
     ...(hosted.cellsBaseUrl ? { cellsBaseUrl: hosted.cellsBaseUrl } : {}),
     vizBaseUrl: hosted.vizBaseUrl,
     vizManifestUrl: hosted.vizManifestUrl,
+    ...(raw.provenance ? { provenance: raw.provenance } : {}),
   };
 }
 
 /**
  * Compact inline seed covering the default benchmark galaxy/cluster, one default object
- * per physical scale (ISM/CGM/ICM/IGM), and Explorer tour stops. The full 901-object
+ * per physical scale (ISM/CGM/ICM/IGM), and Explorer tour stops. The full 905-object
  * catalog (`catalog_901.json`, ~422 KB) is dynamically code-split and hydrated on demand
  * via `ensureFullCatalogLoaded()` so initial boot avoids both the payload and synchronous
- * normalization of all 901 entries.
+ * normalization of all 905 entries.
  */
 const SEED_CATALOG_RAW: RawCatalogEntry[] = [
   {
-    id: 'ism-RTML_50pc',
-    rawId: 'RTML_50pc',
-    name: '50 pc RTML',
+    id: 'ism-supernova_explosion_64_t29',
+    rawId: 'supernova_explosion_64_t29',
+    name: '60 pc SN Blast t=0.10 Myr',
     scale: 'ISM',
-    suite: 'RTML-Athena++',
-    redshift: 0,
-    massLabel: 'L = 50 pc',
-    m200c: 10000000,
-    mstar: 100000,
-    r200c: 0.025,
-    sfr: 0.15,
-    central: true,
-    boxSize: 0.025,
+    suite: 'TheWell-supernova_explosion_64',
+    redshift: 0.0,
+    r200c: 0.03,
+    boxSize: 60.0,
     unit: 'pc',
-    nRays: 120,
-    baseUrl: 'data/gal/',
-    vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/{id}/viz/',
+    nRays: 0,
+    cells: 262144,
+    baseUrl: 'https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/',
+    vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{id}/viz/',
+    provenance: {
+      family: "The Well: supernova_explosion_64",
+      code: "ASURA-FDPS (SPH), released on a uniform 64^3 grid",
+      physics: "supernova blast wave in turbulent Milky Way-like ISM",
+      time: "t = 0.10 Myr",
+      paper: "Hirashima et al. (2023), MNRAS 526:4054, doi:10.1093/mnras/stad2864 (arXiv:2302.00026)",
+      licence: "CC-BY-4.0",
+    },
   },
   {
-    id: 'ism-Superbubble_500pc',
-    rawId: 'Superbubble_500pc',
-    name: '500 pc Superbubble',
+    id: 'ism-bundle_dhandha_m57_s1000',
+    rawId: 'bundle_dhandha_m57_s1000',
+    name: '2.0 pc Decaying Molecular Cloud Hub (Dhandha+24 AREPO M57) t=3.80 Myr',
     scale: 'ISM',
-    suite: 'TIGRESS / PRFM Clustered-SN Superbubble',
-    redshift: 0,
-    massLabel: 'L = 500 pc',
-    m200c: 320000000,
-    mstar: 18000000,
-    r200c: 0.25,
-    sfr: 1.25,
-    central: true,
-    boxSize: 0.25,
+    suite: 'Dhandha2024-AREPO-M57',
+    redshift: 0.0,
+    r200c: 0.001,
+    boxSize: 2.0,
     unit: 'pc',
-    nRays: 120,
-    baseUrl: 'data/gal/',
-    vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/{id}/viz/',
+    nRays: 0,
+    cells: 278717,
+    baseUrl: 'https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/bundle_dhandha_m57_s1000/',
+    vizUrl: 'https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{id}/viz/',
+    provenance: {
+      family: "Dhandha, Faes & Smith (2024)",
+      code: "AREPO moving mesh",
+      physics: "decaying molecular-cloud turbulence (mixed 2:1 turbulent modes), SGChem chemistry, sink particles",
+      time: "t = 3.80 Myr",
+      paper: "Dhandha, J., Faes, Z., & Smith, R. J. (2024), 'Decaying turbulence in molecular clouds: how does it affect filament networks and star formation?', MNRAS 529(4), 4699-4718, doi:10.1093/mnras/stae862, arXiv:2307.12428; Dataset: Zenodo 8176097, doi:10.5281/zenodo.8176097 (concept doi:10.5281/zenodo.7946648, published 2023-07-19, CC-BY-4.0).",
+      licence: "CC-BY-4.0",
+    },
   },
   {
     id: 'cgm-488530',
@@ -679,7 +685,48 @@ const SEED_CATALOG_RAW: RawCatalogEntry[] = [
   },
 ];
 
-export const CATALOG_TOTAL_COUNT = 901;
+export const CATALOG_TOTAL_COUNT = 905;
+
+/** Default ISM object: a real simulation bundle whose viz manifest is bundled with the app. */
+export const ISM_DEFAULT_ID = 'ism-supernova_explosion_64_t29';
+
+/**
+ * ISM presets retired from the app on 2026-12-21 (named after simulation projects, with no documented simulation provenance).
+ * Old links and Recent entries that name one open the default real ISM object, with a plain note.
+ */
+export const RETIRED_ISM_PRESET_IDS: readonly string[] = [
+  'RTML_50pc',
+  'CloudCrush_200pc',
+  'GMC_STARFORGE_20pc',
+  'Superbubble_500pc',
+  'ShatteringMist_10pc',
+  'ISM_1kpc',
+];
+export const RETIRED_PRESET_EVENT = 'cgs:retired-preset';
+let pendingRetiredPresetNote: string | null = null;
+
+export function isRetiredPresetId(id: string | null | undefined): boolean {
+  const raw = (id ?? '').trim().replace(/^ism-/i, '').toLowerCase();
+  return RETIRED_ISM_PRESET_IDS.some((p) => p.toLowerCase() === raw);
+}
+
+/** The object a retired preset id opens (null for any other id); queues the note for the toast. */
+export function resolveRetiredPreset(id: string | null | undefined): CosmicObject | null {
+  if (!isRetiredPresetId(id)) return null;
+  const obj = CATALOG_OBJECTS.find((o) => o.id === ISM_DEFAULT_ID) ?? null;
+  if (obj) {
+    pendingRetiredPresetNote = `This preset was retired; showing ${obj.name}`;
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event(RETIRED_PRESET_EVENT));
+  }
+  return obj;
+}
+
+/** Read and clear the queued "preset was retired" note (shown once, as a toast). */
+export function takeRetiredPresetNote(): string | null {
+  const note = pendingRetiredPresetNote;
+  pendingRetiredPresetNote = null;
+  return note;
+}
 
 /** "1 cluster", "3 galaxies": count label for a scale, with the correct singular. */
 export function scaleObjectLabel(scale: ScaleId, n: number): string {

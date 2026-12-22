@@ -7,7 +7,7 @@ export const WELCOME_KEY = 'cgs.welcome.v1';
 const WELCOME_DISMISSED = 'dismissed';
 
 /** Hosted benchmark objects, tried in this order by "Try an example". */
-export const EXAMPLE_IDS = ['cgm-488530', 'icm-tngc_h14258311', 'ism-RTML_50pc'] as const;
+export const EXAMPLE_IDS = ['cgm-488530', 'icm-tngc_h14258311', 'ism-supernova_explosion_64_t29'] as const;
 
 function getStorage(): Storage | null {
   try {

@@ -880,13 +880,13 @@ export class ScalingExplorerModal {
           <div class="se-title-group">
             <span class="se-header-icon">${iconSvg('scatter', 15)}</span>
             <h2 id="cgs-scaling-explorer-title" class="se-title">Catalog Scaling Explorer</h2>
-            <span class="se-subtitle mono" data-slot="se-subtitle" role="status" aria-live="polite">901 objects across 4 cosmic scales</span>
+            <span class="se-subtitle mono" data-slot="se-subtitle" role="status" aria-live="polite">905 objects across 4 cosmic scales</span>
             <span class="se-cvd-badge" data-slot="se-cvd-badge" hidden>Okabe-Ito CVD</span>
           </div>
           <div class="se-header-right">
             <div class="se-mode-switch" role="tablist" aria-label="Catalog data source">
               <button type="button" class="se-mode-btn active" role="tab" tabindex="0" aria-selected="true" data-se-mode="atlas" data-cursor="pointer">
-                <span>901-Object Atlas</span>
+                <span>905-Object Atlas</span>
               </button>
               <button type="button" class="se-mode-btn" role="tab" tabindex="-1" aria-selected="false" data-se-mode="supplementary" data-cursor="pointer">
                 <span>Supplementary Catalogs</span>

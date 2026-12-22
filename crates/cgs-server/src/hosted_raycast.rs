@@ -2976,8 +2976,8 @@ mod tests {
     /// `wibking_mhd570_solar_circle`, `wibking_hydro1000_solar_circle`,
     /// `cosmicgrain_cg10_z0`, `bundle_dhandha_m57_s1000`, and `bundle_dhandha_s57_s1000`) from
     /// `tanmay-starslab/ism-the-well-web-0` must resolve cleanly (prefixed `ism-`, unprefixed,
-    /// and with `scale: "ISM"`), while keeping existing `ism-atlas-3d` objects on `ism-atlas-3d`
-    /// and respecting explicit custom `base_url` overrides.
+    /// and with `scale: "ISM"`), never fall back to the retired `ism-atlas-3d` presets,
+    /// and respect explicit custom `base_url` overrides.
     #[test]
     fn every_ism_the_well_bundle_resolves_to_ism_the_well_web_0() {
         let tmp = crate::test_temp::unique_test_dir("cgs-hosted-ism-the-well-resolve");
@@ -3026,37 +3026,19 @@ mod tests {
             assert!(custom_urls.contains(&want));
         }
 
-        // Existing synthetic ism-atlas-3d objects remain on ism-atlas-3d.
-        let rtml_urls = resolve_option_b_candidate_urls(
-            &state,
-            "ism-RTML_50pc",
-            "RTML_50pc",
-            Some("ISM"),
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(rtml_urls.contains(&format!(
-            "{prefix}ism-atlas-3d/resolve/main/RTML_50pc/gas.cgs1"
-        )));
-        assert!(!rtml_urls.iter().any(|u| u.contains("ism-the-well-web-0")));
-
-        let cc_urls = resolve_option_b_candidate_urls(
-            &state,
-            "ism-CloudCrush_200pc",
-            "CloudCrush_200pc",
-            Some("ISM"),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            cc_urls.first(),
-            Some(&format!(
-                "{prefix}ism-atlas-3d/resolve/main/CloudCrush_200pc/gas.cgs1"
-            ))
-        );
-        assert!(!cc_urls.iter().any(|u| u.contains("ism-the-well-web-0")));
+        // The preset volumes of ism-atlas-3d were retired from the app: nothing resolves there any more.
+        for raw in ["RTML_50pc", "CloudCrush_200pc"] {
+            let urls = resolve_option_b_candidate_urls(
+                &state,
+                &format!("ism-{raw}"),
+                raw,
+                Some("ISM"),
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(!urls.iter().any(|u| u.contains("ism-atlas-3d")), "{raw}: {urls:?}");
+        }
     }
 
     #[tokio::test]
@@ -3288,7 +3270,7 @@ mod tests {
         for (obj_id, raw_id, scale, portal_base) in [
             ("cgm-488530", "488530", "CGM", "/portals/cgm/data/"),
             ("cgm-342447", "342447", "CGM", "/portals/cgm/data/gal/342447/"),
-            ("ism-RTML_50pc", "RTML_50pc", "ISM", "/portals/ism/data/"),
+            ("ism-supernova_explosion_64_t29", "supernova_explosion_64_t29", "ISM", "/portals/ism/data/"),
             ("icm-tngc_h14258311", "tngc_h14258311", "ICM", "/portals/icm/data/"),
             ("icm-tngc_h0", "tngc_h0", "ICM", "/portals/icm/data/gal/tngc_h0/"),
             ("igm-simba100_cosmic_web", "simba100_cosmic_web", "IGM", "/portals/igm/data/"),

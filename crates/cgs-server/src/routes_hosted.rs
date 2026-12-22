@@ -2198,11 +2198,12 @@ pub(crate) fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str)
         || rel_inside_portal == "data/catalog.json"
     {
         if portal == "ism" {
-            let base = "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main";
-            // `data/gal/<regime>/...` lives at `<regime>/...`; bare `data/...` is the RTML_50pc default.
+            // Real cell bundles only: the preset volumes of `ism-atlas-3d` were retired from the app.
+            let base = "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main";
+            // `data/gal/<object>/...` lives at `<object>/...`; bare `data/...` is the default object.
             let rel = match rel_inside_portal.strip_prefix("data/gal/") {
                 Some(r) => r.to_string(),
-                None => format!("RTML_50pc/{}", &rel_inside_portal["data/".len()..]),
+                None => format!("supernova_explosion_64_t29/{}", &rel_inside_portal["data/".len()..]),
             };
             return confined_upstream_url(&format!("{base}/{rel}"), base);
         }

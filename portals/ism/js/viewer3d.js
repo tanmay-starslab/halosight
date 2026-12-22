@@ -2525,7 +2525,7 @@ vec3 starAt(vec3 p, int l) {`)
   const idEl = q("#v3-id");
   function idBadge() { if (!idEl) return; const g = app.config?.galaxy || G, id = (typeof app.galaxy === "function" ? app.galaxy() : null) ?? g.subhalo_id;
     idEl.hidden = id == null || typeof app.openCredits !== "function"; if (id == null) return;
-    const sim = g.sim || "RTML-Athena++", z = g.redshift ?? 0;
+    const sim = g.sim || "ISM simulation", z = g.redshift ?? 0;
     idEl.querySelector(".s").textContent = sim; idEl.querySelector(".g").textContent = `Volume ${id}`; idEl.querySelector(".z").textContent = `z = ${z}`;
     idEl.setAttribute("aria-label", `${sim} Volume ${id} at redshift ${z}, data credits`); }
   idEl?.addEventListener("click", ev => { ev.stopPropagation(); app.openCredits?.(idEl); });

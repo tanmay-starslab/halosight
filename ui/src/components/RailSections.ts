@@ -3,7 +3,7 @@
  * leftover rail height and scroll inside; a collapsed one is a thin header. Open state persists.
  */
 import { API_BASE } from '../api/coreClient';
-import { findCatalogObjectAsync } from '../data/catalog';
+import { findCatalogObjectAsync, resolveRetiredPreset } from '../data/catalog';
 import { gpuTierText } from '../lib/gpuTierInfo';
 import { activityStore, type ActivitySnapshot } from '../state/activityStore';
 import {
@@ -249,6 +249,7 @@ export class RailSections {
     const s = store.get();
     const native = Array.isArray(s?.nativeSnapshots) ? s.nativeSnapshots : [];
     const obj = native.find((o) => o && o.id === id)
+      ?? resolveRetiredPreset(id)
       ?? (await findCatalogObjectAsync((o) => o.id === id).catch(() => null));
     if (this.destroyed || seq !== this.reopenSeq) return;
     if (obj) store.selectObject(obj);

@@ -44,7 +44,7 @@ def test_real_repository_catalogs_pass_with_zero_violations() -> None:
     assert by_source["portals/igm/data/catalog.json"].records_checked == 160
     assert by_source["portals/ism/data/catalog.json"].records_checked == 120
     assert by_source[auditor.COSMIC_WEB_HALOS_PATH].records_checked == 357
-    assert by_source[auditor.UI_HALO_CATALOG_PATH].records_checked == 901
+    assert by_source[auditor.UI_HALO_CATALOG_PATH].records_checked == 905
     assert by_source[auditor.LITERATURE_REGISTRY_PATH].records_checked >= 30
 
 

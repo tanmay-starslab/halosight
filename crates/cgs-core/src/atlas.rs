@@ -1,7 +1,7 @@
 //! Unified 4-Scale Hugging Face Atlas Registry (ISM, CGM, ICM, IGM) + Local Disk Cache.
 //!
 //! Indexes all 4 public portals:
-//! - **ISM**: 6 regimes (`31 AU -- 1 kpc`)
+//! - **ISM**: 10 real simulation volumes (`0.009 pc -- 40 kpc`)
 //! - **CGM**: 507 galaxies (`12 pc -- 400 kpc`)
 //! - **ICM**: 382 clusters (`15 kpc -- 4 Mpc`)
 //! - **IGM**: 6 whole-box volumes (`25 kpc -- 303 Mpc`)
@@ -125,7 +125,7 @@ pub struct AtlasEntry {
     pub simulations: Vec<String>,
 }
 
-/// Unified 4-scale catalog registry spanning 12 orders of magnitude in cosmic gas scale (31 AU – 303 Mpc).
+/// Unified 4-scale catalog registry spanning 11 orders of magnitude in cosmic gas scale (1760 AU – 303 Mpc).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AtlasRegistry {
     pub atlases: Vec<AtlasEntry>,
@@ -145,23 +145,27 @@ impl AtlasRegistry {
                     scale: AtlasScale::Ism,
                     slug: "ism".into(),
                     title: "Multiphase ISM Atlas".into(),
-                    object_count: 6,
-                    object_label: "ISM regimes".into(),
-                    spatial_range: "31 AU – 1 kpc".into(),
-                    min_scale_kpc: 1.5e-7,
-                    max_scale_kpc: 1.0,
-                    default_object_id: "RTML_50pc".into(),
-                    hf_repo_id: "tanmay-starslab/ism-atlas-3d".into(),
-                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main".into(),
-                    hf_shard_repos: vec!["tanmay-starslab/ism-atlas-3d".into()],
+                    object_count: 10,
+                    object_label: "ISM simulation volumes".into(),
+                    // Smallest median cell (Dhandha+24 AREPO, 0.0085 pc) to the largest box (CosmicGrain II, 40 kpc).
+                    spatial_range: "0.009 pc – 40 kpc".into(),
+                    min_scale_kpc: 8.5e-6,
+                    max_scale_kpc: 40.0,
+                    default_object_id: "supernova_explosion_64_t29".into(),
+                    hf_repo_id: "tanmay-starslab/ism-the-well-web-0".into(),
+                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main".into(),
+                    hf_shard_repos: vec!["tanmay-starslab/ism-the-well-web-0".into()],
                     portal_url: "https://ism.tanmaysingh.uk/".into(),
+                    // Real CC-BY-4.0 simulation outputs. The six preset volumes of
+                    // `tanmay-starslab/ism-atlas-3d` were retired from the app on 2026-12-21.
                     simulations: vec![
-                        "RTML-Athena++".into(),
-                        "Gronke-Oh / Cholla Cloud Crushing".into(),
-                        "McCourt-Gronke Thermal Instability Mist".into(),
-                        "STARFORGE / SILCC GMC & H II Bubble".into(),
-                        "TIGRESS / PRFM Clustered-SN Superbubble".into(),
-                        "TIGRESS-ISM".into(),
+                        "TheWell-supernova_explosion_64".into(),
+                        "TheWell-turbulence_gravity_cooling".into(),
+                        "WibkingKrumholz2023-GIZMO-MHD".into(),
+                        "WibkingKrumholz2023-GIZMO-HYDRO".into(),
+                        "CosmicGrainII-GADGET4-CG10".into(),
+                        "Dhandha2024-AREPO-M57".into(),
+                        "Dhandha2024-AREPO-S57".into(),
                     ],
                 },
                 AtlasEntry {
@@ -1326,10 +1330,10 @@ mod tests {
         assert_eq!(rel, "catalog.json");
         assert!(url.starts_with("https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main"));
 
-        let (_, _, ism_url) = reg.resolve_hf_url("ism/RTML_50pc/catalog.json").unwrap();
+        let (_, _, ism_url) = reg.resolve_hf_url("ism/supernova_explosion_64_t29/manifest.json").unwrap();
         assert_eq!(
             ism_url,
-            "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/RTML_50pc/catalog.json"
+            "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/manifest.json"
         );
         let (_, _, icm_url) = reg.resolve_hf_url("icm/tngc_h14258311/catalog.json").unwrap();
         assert_eq!(
@@ -2657,7 +2661,13 @@ mod tests {
             }
 
             let entries = cat["entries"].as_array().expect("catalog.json entries array");
-            assert!(!entries.is_empty(), "{cat_label}: entries must not be empty");
+            // ISM: the real cell bundles ship no precomputed sightline library (sightlines are cast
+            // live from the hosted cells), so the bundled catalogue is empty there and only there.
+            assert_eq!(
+                entries.is_empty(),
+                entry.scale == AtlasScale::Ism,
+                "{cat_label}: entries must be empty for ISM only"
+            );
             let data_n_static = portal_data["n_static"]
                 .as_u64()
                 .expect("DATA.n_static integer") as usize;
@@ -2888,22 +2898,20 @@ mod tests {
                     "{gj_label}: drifted from portals/{slug}/index.html DATA.galaxies"
                 );
                 if entry.scale == AtlasScale::Ism {
-                    // `ism-the-well-web-0` hosts separate live CC-BY-4.0 real-cell bundles
-                    // and is intentionally distinct from the 6 AtlasRegistry ISM entries.
-                    let bundle_repo: HashSet<&str> =
-                        ["tanmay-starslab/ism-the-well-web-0"].into_iter().collect();
-                    let bundles = gj_val["real_cell_bundles"]["list"]
-                        .as_array()
-                        .expect("ism real_cell_bundles.list array");
+                    // Every ISM picker object is a real cell bundle: its cells, upload manifest
+                    // and viz manifest must live in an allowed Hugging Face repo.
+                    let bundle_repo: HashSet<&str> = allowed_repos.clone();
+                    let bundles = gj_val["list"].as_array().expect("ism list array");
+                    assert_eq!(bundles.len(), entry.object_count);
                     let mut seen_bundle_ids = HashSet::new();
                     for b in bundles {
                         let bid = b["id"]
                             .as_str()
                             .filter(|s| !s.trim().is_empty())
-                            .expect("real_cell_bundles item id");
+                            .expect("ism list item id");
                         assert!(
                             seen_bundle_ids.insert(bid),
-                            "{gj_label}: duplicate real_cell_bundles id {bid:?}"
+                            "{gj_label}: duplicate list id {bid:?}"
                         );
                         for key in ["gas_cgs1_url", "manifest_url", "viz_manifest_url"] {
                             let u = b

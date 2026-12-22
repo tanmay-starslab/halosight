@@ -110,7 +110,7 @@
     <text x="26" y="159" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">eEOS T_cold = 10^3 K</text>
 
     <rect x="14" y="190" width="196" height="136" rx="8" fill="#15151a" stroke="#d9a441" stroke-width="1.1"/>
-    <text x="26" y="212" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">HF 901-Object Atlases</text>
+    <text x="26" y="212" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">HF 905-Object Atlases</text>
     <text x="26" y="232" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">ISM (6) | CGM (507)</text>
     <text x="26" y="247" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">ICM (382) | IGM (6)</text>
     <text x="26" y="266" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">5-level 256^3 cubes +</text>
