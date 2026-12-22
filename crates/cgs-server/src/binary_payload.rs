@@ -31,8 +31,12 @@ use std::io::Write;
 
 pub(crate) const MIME: &str = "application/x-cgs-bin";
 const MAGIC: &[u8; 8] = b"CGSBIN01";
+const MAGIC_PREFIX: &[u8; 6] = b"CGSBIN";
+const HEADER_PREFIX_LEN: usize = 12;
 const MIN_LEN: usize = 16;
 const KEY: &str = "$cgsbin";
+const MAX_DECODE_DEPTH: usize = 64;
+const MAX_DECODE_ELEMENTS: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub(crate) struct EncodeError(String);
@@ -51,6 +55,29 @@ impl ser::Error for EncodeError {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DecodeError(String);
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DecodeError {}
+
+fn is_valid_nonzero_qvalue(raw: &str) -> bool {
+    let s = raw.trim();
+    match s.as_bytes() {
+        [b'0', b'.', rest @ ..] if (1..=3).contains(&rest.len()) => {
+            rest.iter().all(u8::is_ascii_digit) && rest.iter().any(|&b| b != b'0')
+        }
+        [b'1'] => true,
+        [b'1', b'.', rest @ ..] if rest.len() <= 3 => rest.iter().all(|&b| b == b'0'),
+        _ => false,
+    }
+}
+
 pub(crate) fn wants_binary(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::ACCEPT)
@@ -60,11 +87,10 @@ pub(crate) fn wants_binary(headers: &HeaderMap) -> bool {
         .any(|m| {
             let mut parts = m.split(';');
             parts.next().unwrap_or("").trim().eq_ignore_ascii_case(MIME)
-                // RFC 9110 §12.4.2: `q=0` means "not acceptable".
+                // RFC 9110 §12.4.2: qvalue = ("0" [ "." 0*3DIGIT ]) / ("1" [ "." 0*3("0") ]).
                 && !parts.any(|p| {
                     p.split_once('=').is_some_and(|(k, v)| {
-                        k.trim().eq_ignore_ascii_case("q")
-                            && v.trim().parse::<f32>().is_ok_and(|q| q == 0.0)
+                        k.trim().eq_ignore_ascii_case("q") && !is_valid_nonzero_qvalue(v)
                     })
                 })
         })
@@ -98,15 +124,205 @@ pub(crate) fn encode<T: Serialize + ?Sized>(payload: &T) -> Result<Vec<u8>, Enco
         data: Vec::new(),
     };
     payload.serialize(BinarySerializer { state: &mut state })?;
-    while !(12 + state.head.len()).is_multiple_of(8) {
+    while !HEADER_PREFIX_LEN
+        .checked_add(state.head.len())
+        .ok_or_else(|| EncodeError("binary payload header length overflow".into()))?
+        .is_multiple_of(8)
+    {
         state.head.push(b' ');
     }
-    let mut out = Vec::with_capacity(12 + state.head.len() + state.data.len());
+    let head_len = u32::try_from(state.head.len())
+        .map_err(|_| EncodeError("binary payload header exceeds u32::MAX bytes".into()))?;
+    let total_len = HEADER_PREFIX_LEN
+        .checked_add(state.head.len())
+        .and_then(|n| n.checked_add(state.data.len()))
+        .ok_or_else(|| EncodeError("binary payload size overflow".into()))?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total_len)
+        .map_err(|_| EncodeError("binary payload allocation failed".into()))?;
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&(state.head.len() as u32).to_le_bytes());
+    out.extend_from_slice(&head_len.to_le_bytes());
     out.extend_from_slice(&state.head);
     out.extend_from_slice(&state.data);
     Ok(out)
+}
+
+/// Decode and strictly validate a `CGSBIN01` frame back into a `serde_json::Value`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn decode_checked(buf: &[u8]) -> Result<serde_json::Value, DecodeError> {
+    decode_checked_with_limits(buf, MAX_DECODE_DEPTH, MAX_DECODE_ELEMENTS)
+}
+
+fn decode_checked_with_limits(
+    buf: &[u8],
+    max_depth: usize,
+    max_elements: usize,
+) -> Result<serde_json::Value, DecodeError> {
+    if buf.len() < HEADER_PREFIX_LEN {
+        return Err(DecodeError(format!(
+            "truncated header: expected at least {HEADER_PREFIX_LEN} bytes, got {}",
+            buf.len()
+        )));
+    }
+    let magic = &buf[..8];
+    if magic != MAGIC {
+        if &magic[..6] == MAGIC_PREFIX {
+            let ver = String::from_utf8_lossy(&magic[6..8]);
+            return Err(DecodeError(format!(
+                "unsupported CGSBIN version: {ver:?}"
+            )));
+        }
+        return Err(DecodeError("invalid CGSBIN magic header".into()));
+    }
+    let head_len = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
+    let head_end = HEADER_PREFIX_LEN
+        .checked_add(head_len)
+        .ok_or_else(|| DecodeError("header length overflow".into()))?;
+    if head_end > buf.len() {
+        return Err(DecodeError(format!(
+            "truncated header payload: need {head_end} bytes, got {}",
+            buf.len()
+        )));
+    }
+    if !head_end.is_multiple_of(8) {
+        return Err(DecodeError(format!(
+            "header end offset {head_end} is not 8-byte aligned"
+        )));
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&buf[HEADER_PREFIX_LEN..head_end])
+        .map_err(|e| DecodeError(format!("invalid header JSON: {e}")))?;
+    let data = &buf[head_end..];
+    let mut total_elements = 0usize;
+    walk_decode(
+        &mut value,
+        data,
+        0,
+        max_depth,
+        max_elements,
+        &mut total_elements,
+    )?;
+    Ok(value)
+}
+
+fn walk_decode(
+    v: &mut serde_json::Value,
+    data: &[u8],
+    depth: usize,
+    max_depth: usize,
+    max_elements: usize,
+    total_elements: &mut usize,
+) -> Result<(), DecodeError> {
+    if depth > max_depth {
+        return Err(DecodeError(format!(
+            "payload nesting depth exceeds limit {max_depth}"
+        )));
+    }
+    if let Some(map) = v.as_object() {
+        if let Some(ref_val) = map.get(KEY) {
+            if map.len() != 1 {
+                return Err(DecodeError(
+                    "$cgsbin reference object must not contain extra keys".into(),
+                ));
+            }
+            let arr = ref_val
+                .as_array()
+                .ok_or_else(|| DecodeError("$cgsbin reference must be a 3-element array".into()))?;
+            if arr.len() != 3 {
+                return Err(DecodeError(format!(
+                    "$cgsbin reference must have 3 elements, got {}",
+                    arr.len()
+                )));
+            }
+            let dt = arr[0]
+                .as_str()
+                .ok_or_else(|| DecodeError("$cgsbin dtype must be a string".into()))?;
+            let width = match dt {
+                "f32" => 4usize,
+                "f64" => 8usize,
+                other => {
+                    return Err(DecodeError(format!(
+                        "unsupported $cgsbin dtype: {other:?}"
+                    )));
+                }
+            };
+            let off_u64 = arr[1]
+                .as_u64()
+                .ok_or_else(|| DecodeError("$cgsbin offset must be a non-negative integer".into()))?;
+            let len_u64 = arr[2]
+                .as_u64()
+                .ok_or_else(|| DecodeError("$cgsbin length must be a non-negative integer".into()))?;
+            let off = usize::try_from(off_u64)
+                .map_err(|_| DecodeError("$cgsbin offset exceeds usize".into()))?;
+            let len = usize::try_from(len_u64)
+                .map_err(|_| DecodeError("$cgsbin length exceeds usize".into()))?;
+            if !off.is_multiple_of(width) {
+                return Err(DecodeError(format!(
+                    "$cgsbin offset {off} is not aligned to {width} bytes"
+                )));
+            }
+            let byte_len = len
+                .checked_mul(width)
+                .ok_or_else(|| DecodeError("$cgsbin block byte length overflow".into()))?;
+            let end = off
+                .checked_add(byte_len)
+                .ok_or_else(|| DecodeError("$cgsbin block end offset overflow".into()))?;
+            let slice = data.get(off..end).ok_or_else(|| {
+                DecodeError(format!(
+                    "$cgsbin block out of bounds: {off}..{end} > {}",
+                    data.len()
+                ))
+            })?;
+            let next_total = total_elements
+                .checked_add(len)
+                .ok_or_else(|| DecodeError("decoded element count overflow".into()))?;
+            if next_total > max_elements {
+                return Err(DecodeError(format!(
+                    "decoded element count {next_total} exceeds limit {max_elements}"
+                )));
+            }
+            *total_elements = next_total;
+
+            let mut out = Vec::new();
+            out.try_reserve_exact(len)
+                .map_err(|_| DecodeError("allocation failed while decoding $cgsbin block".into()))?;
+            for chunk in slice.chunks_exact(width) {
+                let f = if width == 4 {
+                    f64::from(f32::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3],
+                    ]))
+                } else {
+                    f64::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6],
+                        chunk[7],
+                    ])
+                };
+                if f.is_finite() {
+                    out.push(
+                        serde_json::Number::from_f64(f)
+                            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+                    );
+                } else {
+                    out.push(serde_json::Value::Null);
+                }
+            }
+            *v = serde_json::Value::Array(out);
+            return Ok(());
+        }
+    }
+    match v {
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                walk_decode(item, data, depth + 1, max_depth, max_elements, total_elements)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for val in map.values_mut() {
+                walk_decode(val, data, depth + 1, max_depth, max_elements, total_elements)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 struct EncoderState {
@@ -498,7 +714,7 @@ impl<'a> SeqSerializer<'a> {
             let data_start = state.data.len();
             if let Some(n) = len {
                 // Speculatively reserve for f32 blocks (capped to avoid over-reserving on struct vecs).
-                state.data.reserve(n.min(1 << 20) * 4);
+                let _ = state.data.try_reserve(n.min(1 << 20) * 4);
             }
             Self {
                 state,
@@ -511,19 +727,61 @@ impl<'a> SeqSerializer<'a> {
         }
     }
 
-    fn upgrade_f32_to_f64(&mut self, data_start: usize, count: usize, any_float: bool) {
-        self.state.data.resize(data_start + count * 8, 0);
+    fn upgrade_f32_to_f64(
+        &mut self,
+        data_start: usize,
+        count: usize,
+        any_float: bool,
+    ) -> Result<(), EncodeError> {
+        let new_bytes = count
+            .checked_mul(8)
+            .ok_or_else(|| EncodeError("binary sequence byte length overflow".into()))?;
+        let new_len = data_start
+            .checked_add(new_bytes)
+            .ok_or_else(|| EncodeError("binary sequence offset overflow".into()))?;
+        self.state
+            .data
+            .try_reserve(new_len.saturating_sub(self.state.data.len()))
+            .map_err(|_| EncodeError("binary sequence allocation failed".into()))?;
+        self.state.data.resize(new_len, 0);
         for i in (0..count).rev() {
-            let src = data_start + i * 4;
-            let f = f32::from_le_bytes(self.state.data[src..src + 4].try_into().unwrap());
-            let dst = data_start + i * 8;
-            self.state.data[dst..dst + 8].copy_from_slice(&f64::from(f).to_le_bytes());
+            let src = data_start
+                .checked_add(
+                    i.checked_mul(4)
+                        .ok_or_else(|| EncodeError("binary f32 offset overflow".into()))?,
+                )
+                .ok_or_else(|| EncodeError("binary f32 offset overflow".into()))?;
+            let src_end = src
+                .checked_add(4)
+                .ok_or_else(|| EncodeError("binary f32 offset overflow".into()))?;
+            let src_bytes = self
+                .state
+                .data
+                .get(src..src_end)
+                .ok_or_else(|| EncodeError("binary f32 source slice out of bounds".into()))?;
+            let f = f32::from_le_bytes([src_bytes[0], src_bytes[1], src_bytes[2], src_bytes[3]]);
+            let dst = data_start
+                .checked_add(
+                    i.checked_mul(8)
+                        .ok_or_else(|| EncodeError("binary f64 offset overflow".into()))?,
+                )
+                .ok_or_else(|| EncodeError("binary f64 offset overflow".into()))?;
+            let dst_end = dst
+                .checked_add(8)
+                .ok_or_else(|| EncodeError("binary f64 offset overflow".into()))?;
+            let dst_bytes = self
+                .state
+                .data
+                .get_mut(dst..dst_end)
+                .ok_or_else(|| EncodeError("binary f64 destination slice out of bounds".into()))?;
+            dst_bytes.copy_from_slice(&f64::from(f).to_le_bytes());
         }
         self.mode = SeqMode::PendingF64 {
             data_start,
             count,
             any_float,
         };
+        Ok(())
     }
 
     fn rewind_to_json(&mut self) -> Result<usize, EncodeError> {
@@ -536,9 +794,22 @@ impl<'a> SeqSerializer<'a> {
                     if i > 0 {
                         self.state.head.push(b',');
                     }
-                    let off = data_start + i * 4;
-                    let f = f32::from_le_bytes(self.state.data[off..off + 4].try_into().unwrap());
-                    if f.is_nan() {
+                    let off = data_start
+                        .checked_add(
+                            i.checked_mul(4)
+                                .ok_or_else(|| EncodeError("binary rewind offset overflow".into()))?,
+                        )
+                        .ok_or_else(|| EncodeError("binary rewind offset overflow".into()))?;
+                    let end = off
+                        .checked_add(4)
+                        .ok_or_else(|| EncodeError("binary rewind offset overflow".into()))?;
+                    let slice = self
+                        .state
+                        .data
+                        .get(off..end)
+                        .ok_or_else(|| EncodeError("binary rewind slice out of bounds".into()))?;
+                    let f = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+                    if !f.is_finite() {
                         self.state.head.extend_from_slice(b"null");
                     } else {
                         write_json(&mut self.state.head, &f64::from(f))?;
@@ -555,9 +826,25 @@ impl<'a> SeqSerializer<'a> {
                     if i > 0 {
                         self.state.head.push(b',');
                     }
-                    let off = data_start + i * 8;
-                    let f = f64::from_le_bytes(self.state.data[off..off + 8].try_into().unwrap());
-                    if f.is_nan() {
+                    let off = data_start
+                        .checked_add(
+                            i.checked_mul(8)
+                                .ok_or_else(|| EncodeError("binary rewind offset overflow".into()))?,
+                        )
+                        .ok_or_else(|| EncodeError("binary rewind offset overflow".into()))?;
+                    let end = off
+                        .checked_add(8)
+                        .ok_or_else(|| EncodeError("binary rewind offset overflow".into()))?;
+                    let slice = self
+                        .state
+                        .data
+                        .get(off..end)
+                        .ok_or_else(|| EncodeError("binary rewind slice out of bounds".into()))?;
+                    let f = f64::from_le_bytes([
+                        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6],
+                        slice[7],
+                    ]);
+                    if !f.is_finite() {
                         self.state.head.extend_from_slice(b"null");
                     } else {
                         write_json(&mut self.state.head, &f)?;
@@ -577,7 +864,9 @@ impl<'a> SeqSerializer<'a> {
                 if *count > 0 {
                     self.state.head.push(b',');
                 }
-                *count += 1;
+                *count = count
+                    .checked_add(1)
+                    .ok_or_else(|| EncodeError("sequence length overflow".into()))?;
                 value.serialize(BinarySerializer { state: self.state })
             }
             SeqMode::PendingF32 {
@@ -586,49 +875,61 @@ impl<'a> SeqSerializer<'a> {
                 any_float,
             } => match value.serialize(ElemProbe) {
                 Ok(Probed::F32(v)) => {
+                    let next_count = count
+                        .checked_add(1)
+                        .ok_or_else(|| EncodeError("sequence length overflow".into()))?;
                     self.state.data.extend_from_slice(&v.to_le_bytes());
                     self.mode = SeqMode::PendingF32 {
                         data_start,
-                        count: count + 1,
+                        count: next_count,
                         any_float: true,
                     };
                     Ok(())
                 }
                 Ok(Probed::F64(v)) => {
+                    let next_count = count
+                        .checked_add(1)
+                        .ok_or_else(|| EncodeError("sequence length overflow".into()))?;
                     let v32 = v as f32;
                     if f64::from(v32) == v {
                         self.state.data.extend_from_slice(&v32.to_le_bytes());
                         self.mode = SeqMode::PendingF32 {
                             data_start,
-                            count: count + 1,
+                            count: next_count,
                             any_float: true,
                         };
                     } else {
-                        self.upgrade_f32_to_f64(data_start, count, any_float);
+                        self.upgrade_f32_to_f64(data_start, count, any_float)?;
                         self.state.data.extend_from_slice(&v.to_le_bytes());
                         self.mode = SeqMode::PendingF64 {
                             data_start,
-                            count: count + 1,
+                            count: next_count,
                             any_float: true,
                         };
                     }
                     Ok(())
                 }
                 Ok(Probed::Null) => {
+                    let next_count = count
+                        .checked_add(1)
+                        .ok_or_else(|| EncodeError("sequence length overflow".into()))?;
                     self.state.data.extend_from_slice(&f32::NAN.to_le_bytes());
                     self.mode = SeqMode::PendingF32 {
                         data_start,
-                        count: count + 1,
+                        count: next_count,
                         any_float,
                     };
                     Ok(())
                 }
                 Err(ProbeError::NotFloat) => {
                     let prev = self.rewind_to_json()?;
+                    let next_count = prev
+                        .checked_add(1)
+                        .ok_or_else(|| EncodeError("sequence length overflow".into()))?;
                     if prev > 0 {
                         self.state.head.push(b',');
                     }
-                    self.mode = SeqMode::Json { count: prev + 1 };
+                    self.mode = SeqMode::Json { count: next_count };
                     value.serialize(BinarySerializer { state: self.state })
                 }
                 Err(ProbeError::Custom(msg)) => Err(EncodeError(msg)),
@@ -639,40 +940,52 @@ impl<'a> SeqSerializer<'a> {
                 any_float,
             } => match value.serialize(ElemProbe) {
                 Ok(Probed::F32(v)) => {
+                    let next_count = count
+                        .checked_add(1)
+                        .ok_or_else(|| EncodeError("sequence length overflow".into()))?;
                     self.state
                         .data
                         .extend_from_slice(&f64::from(v).to_le_bytes());
                     self.mode = SeqMode::PendingF64 {
                         data_start,
-                        count: count + 1,
+                        count: next_count,
                         any_float: true,
                     };
                     Ok(())
                 }
                 Ok(Probed::F64(v)) => {
+                    let next_count = count
+                        .checked_add(1)
+                        .ok_or_else(|| EncodeError("sequence length overflow".into()))?;
                     self.state.data.extend_from_slice(&v.to_le_bytes());
                     self.mode = SeqMode::PendingF64 {
                         data_start,
-                        count: count + 1,
+                        count: next_count,
                         any_float: true,
                     };
                     Ok(())
                 }
                 Ok(Probed::Null) => {
+                    let next_count = count
+                        .checked_add(1)
+                        .ok_or_else(|| EncodeError("sequence length overflow".into()))?;
                     self.state.data.extend_from_slice(&f64::NAN.to_le_bytes());
                     self.mode = SeqMode::PendingF64 {
                         data_start,
-                        count: count + 1,
+                        count: next_count,
                         any_float,
                     };
                     Ok(())
                 }
                 Err(ProbeError::NotFloat) => {
                     let prev = self.rewind_to_json()?;
+                    let next_count = prev
+                        .checked_add(1)
+                        .ok_or_else(|| EncodeError("sequence length overflow".into()))?;
                     if prev > 0 {
                         self.state.head.push(b',');
                     }
-                    self.mode = SeqMode::Json { count: prev + 1 };
+                    self.mode = SeqMode::Json { count: next_count };
                     value.serialize(BinarySerializer { state: self.state })
                 }
                 Err(ProbeError::Custom(msg)) => Err(EncodeError(msg)),
@@ -1019,41 +1332,7 @@ pub(crate) mod tests {
 
     /// Reference decoder; the UI (`ui/src/api/binaryPayload.ts`) and the Python SDK mirror it.
     pub(crate) fn decode(buf: &[u8]) -> Value {
-        assert_eq!(&buf[..8], MAGIC);
-        let h = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-        let data = &buf[12 + h..];
-        let mut v: Value = serde_json::from_slice(&buf[12..12 + h]).unwrap();
-        fn walk(v: &mut Value, data: &[u8]) {
-            if let Some(r) = v.as_object().and_then(|m| m.get(KEY)).cloned() {
-                let (dt, off, n) = (
-                    r[0].as_str().unwrap(),
-                    r[1].as_u64().unwrap() as usize,
-                    r[2].as_u64().unwrap() as usize,
-                );
-                let w = if dt == "f32" { 4 } else { 8 };
-                *v = Value::Array(
-                    data[off..off + n * w]
-                        .chunks_exact(w)
-                        .map(|c| {
-                            let f = if w == 4 {
-                                f64::from(f32::from_le_bytes(c.try_into().unwrap()))
-                            } else {
-                                f64::from_le_bytes(c.try_into().unwrap())
-                            };
-                            serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number)
-                        })
-                        .collect(),
-                );
-                return;
-            }
-            match v {
-                Value::Array(a) => a.iter_mut().for_each(|x| walk(x, data)),
-                Value::Object(m) => m.values_mut().for_each(|x| walk(x, data)),
-                _ => {}
-            }
-        }
-        walk(&mut v, data);
-        v
+        decode_checked(buf).unwrap()
     }
 
     /// Same value tree, with every number bit-equal (`to_bits`).
@@ -1153,6 +1432,202 @@ pub(crate) mod tests {
             HeaderValue::from_static("application/x-cgs-bin; q=0, application/json"),
         );
         assert!(!wants_binary(&h));
+        for bad in [
+            "application/x-cgs-bin; q=0.000",
+            "application/x-cgs-bin; q=-0.5",
+            "application/x-cgs-bin; q=+0.5",
+            "application/x-cgs-bin; q=1e-1",
+            "application/x-cgs-bin; q=1.00000001",
+            "application/x-cgs-bin; q=1.5",
+            "application/x-cgs-bin; q=NaN",
+            "application/x-cgs-bin; q=inf",
+            "application/x-cgs-bin; q=abc",
+            "application/x-cgs-bin; q=1; q=0",
+        ] {
+            h.insert(header::ACCEPT, HeaderValue::from_static(bad));
+            assert!(!wants_binary(&h), "must reject Accept: {bad}");
+        }
+    }
+
+    fn make_frame(magic: &[u8; 8], header_json: &[u8], data: &[u8]) -> Vec<u8> {
+        let mut head = header_json.to_vec();
+        while !(HEADER_PREFIX_LEN + head.len()).is_multiple_of(8) {
+            head.push(b' ');
+        }
+        let mut buf = Vec::with_capacity(HEADER_PREFIX_LEN + head.len() + data.len());
+        buf.extend_from_slice(magic);
+        buf.extend_from_slice(&(head.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&head);
+        buf.extend_from_slice(data);
+        buf
+    }
+
+    #[test]
+    fn decode_checked_rejects_bad_magic_versions_truncation_and_bad_refs() {
+        assert!(decode_checked(&[]).is_err());
+        assert!(decode_checked(b"CGSBIN01").is_err());
+
+        let bad_magic = make_frame(b"NOTCGS01", br#"{}"#, &[]);
+        assert!(decode_checked(&bad_magic)
+            .unwrap_err()
+            .to_string()
+            .contains("magic"));
+
+        let bad_ver = make_frame(b"CGSBIN02", br#"{}"#, &[]);
+        assert!(decode_checked(&bad_ver)
+            .unwrap_err()
+            .to_string()
+            .contains("version"));
+
+        // Declared header length exceeds buffer length.
+        let mut truncated = Vec::new();
+        truncated.extend_from_slice(MAGIC);
+        truncated.extend_from_slice(&100u32.to_le_bytes());
+        truncated.extend_from_slice(br#"{}"#);
+        assert!(decode_checked(&truncated)
+            .unwrap_err()
+            .to_string()
+            .contains("truncated"));
+
+        // Unaligned header end offset (12 + 2 = 14).
+        let mut unaligned = Vec::new();
+        unaligned.extend_from_slice(MAGIC);
+        unaligned.extend_from_slice(&2u32.to_le_bytes());
+        unaligned.extend_from_slice(br#"{}"#);
+        assert!(decode_checked(&unaligned)
+            .unwrap_err()
+            .to_string()
+            .contains("aligned"));
+
+        // Malformed JSON header.
+        let bad_json = make_frame(MAGIC, b"{not json", &[]);
+        assert!(decode_checked(&bad_json)
+            .unwrap_err()
+            .to_string()
+            .contains("JSON"));
+
+        let sixteen_bytes = [0u8; 16];
+        for (hdr, expected) in [
+            (
+                br#"{"a":{"$cgsbin":["f32",0,4],"extra":1}}"#.as_slice(),
+                "extra keys",
+            ),
+            (br#"{"a":{"$cgsbin":["f32",0]}}"#.as_slice(), "3 elements"),
+            (
+                br#"{"a":{"$cgsbin":["f16",0,4]}}"#.as_slice(),
+                "unsupported $cgsbin dtype",
+            ),
+            (
+                br#"{"a":{"$cgsbin":["f32",-4,1]}}"#.as_slice(),
+                "non-negative",
+            ),
+            (
+                br#"{"a":{"$cgsbin":["f32",2,1]}}"#.as_slice(),
+                "not aligned",
+            ),
+            (
+                br#"{"a":{"$cgsbin":["f64",0,2305843009213693952]}}"#.as_slice(),
+                "overflow",
+            ),
+            (
+                br#"{"a":{"$cgsbin":["f32",12,4]}}"#.as_slice(),
+                "out of bounds",
+            ),
+        ] {
+            let frame = make_frame(MAGIC, hdr, &sixteen_bytes);
+            let err = decode_checked(&frame)
+                .expect_err(&format!("must reject {}", String::from_utf8_lossy(hdr)));
+            assert!(
+                err.to_string().contains(expected),
+                "expected {expected:?} in {err:?}"
+            );
+        }
+
+        // Element amplification cap.
+        let amp = make_frame(
+            MAGIC,
+            br#"{"a":{"$cgsbin":["f32",0,4]},"b":{"$cgsbin":["f32",0,4]}}"#,
+            &sixteen_bytes,
+        );
+        assert!(decode_checked_with_limits(&amp, 16, 7)
+            .unwrap_err()
+            .to_string()
+            .contains("element count"));
+
+        // Depth cap.
+        let deep = make_frame(MAGIC, b"[[[[[]]]]]", &[]);
+        assert!(decode_checked_with_limits(&deep, 3, 16)
+            .unwrap_err()
+            .to_string()
+            .contains("depth"));
+    }
+
+    #[test]
+    fn non_finite_floats_and_large_f64_values_are_handled_safely() {
+        #[derive(serde::Serialize)]
+        struct NonFiniteCase {
+            scalar_nan: f64,
+            scalar_inf: f32,
+            all_non_finite: Vec<f64>,
+            mixed_f32: Vec<f32>,
+            mixed_f64: Vec<f64>,
+        }
+
+        let mut mixed_f32: Vec<f32> = (0..18).map(|i| i as f32).collect();
+        mixed_f32[0] = f32::NAN;
+        mixed_f32[1] = f32::INFINITY;
+        mixed_f32[2] = f32::NEG_INFINITY;
+
+        let mut mixed_f64: Vec<f64> = (0..18).map(|i| i as f64 * 0.5).collect();
+        mixed_f64[0] = f64::NAN;
+        mixed_f64[1] = f64::INFINITY;
+        mixed_f64[2] = f64::NEG_INFINITY;
+        mixed_f64[3] = 1e40_f64; // exceeds f32::MAX, must upgrade to f64 losslessly
+
+        let payload = NonFiniteCase {
+            scalar_nan: f64::NAN,
+            scalar_inf: f32::INFINITY,
+            all_non_finite: (0..16)
+                .map(|i| match i % 3 {
+                    0 => f64::NAN,
+                    1 => f64::INFINITY,
+                    _ => f64::NEG_INFINITY,
+                })
+                .collect(),
+            mixed_f32,
+            mixed_f64,
+        };
+
+        let bin = encode(&payload).unwrap();
+        let decoded = decode_checked(&bin).unwrap();
+        assert!(decoded["scalar_nan"].is_null());
+        assert!(decoded["scalar_inf"].is_null());
+        assert!(decoded["all_non_finite"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(Value::is_null));
+        for i in 0..3 {
+            assert!(decoded["mixed_f32"][i].is_null());
+            assert!(decoded["mixed_f64"][i].is_null());
+        }
+        assert_eq!(
+            decoded["mixed_f64"][3].as_f64().unwrap().to_bits(),
+            1e40_f64.to_bits()
+        );
+
+        // Inf values injected directly into the binary data section also decode as null.
+        let mut raw_data = Vec::new();
+        raw_data.extend_from_slice(&f64::INFINITY.to_le_bytes());
+        raw_data.extend_from_slice(&f64::NEG_INFINITY.to_le_bytes());
+        raw_data.extend_from_slice(&f64::NAN.to_le_bytes());
+        let raw_frame = make_frame(MAGIC, br#"{"x":{"$cgsbin":["f64",0,3]}}"#, &raw_data);
+        let raw_decoded = decode_checked(&raw_frame).unwrap();
+        assert!(raw_decoded["x"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(Value::is_null));
     }
 
     /// JSON text writes an f32 as its shortest f32 decimal, which parses to a different double
