@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 452" width="1120" height="452" role="img" aria-labelledby="t d" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">
+<title id="t">HaloSight architecture</title>
+<desc id="d">Four columns. Desktop app, browser UI, command line and Python clients call cgs-server, which calls the cgs-core engine with CLOUDY c17.03 and c23.01 tables, which reads local snapshots, hosted data and the local cache. The command line also works without a running server. Labs run upstream tools in Python environments.</desc>
+<rect x="1" y="1" width="1118" height="450" rx="14" fill="#ffffff" stroke="#d0d3d9" stroke-width="1.5"/>
+<defs><marker id="m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L9 5 L0 9z" fill="#8a5a00"/></marker></defs>
+<text x="26" y="42" font-size="17" font-weight="700" fill="#8a5a00">You use</text>
+<rect x="22" y="60" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="37" y="91" font-size="18" font-weight="600" fill="#1f2328">Desktop app</text><text x="37" y="115" font-size="15" fill="#57606a">Tauri 2</text>
+<rect x="22" y="148" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="37" y="179" font-size="18" font-weight="600" fill="#1f2328">Browser UI</text><text x="37" y="203" font-size="15" fill="#57606a">TypeScript, WebGL2</text>
+<rect x="22" y="236" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="37" y="267" font-size="18" font-weight="600" fill="#1f2328">Command line</text><text x="37" y="291" font-size="15" fill="#57606a">cgs: raycast, maps, survey</text>
+<rect x="22" y="324" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="37" y="355" font-size="18" font-weight="600" fill="#1f2328">Python and MCP</text><text x="37" y="379" font-size="15" fill="#57606a">SDK, notebooks, agents</text>
+<path d="M268 229 H295" stroke="#8a5a00" stroke-width="2" marker-end="url(#m)"/>
+<text x="304" y="42" font-size="17" font-weight="700" fill="#8a5a00">cgs-server (Rust, Axum)</text>
+<rect x="300" y="60" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="315" y="91" font-size="18" font-weight="600" fill="#1f2328">Spectra</text><text x="315" y="115" font-size="15" fill="#57606a">/api/ray, /api/hosted/raycast</text>
+<rect x="300" y="148" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="315" y="179" font-size="18" font-weight="600" fill="#1f2328">2D maps</text><text x="315" y="203" font-size="15" fill="#57606a">/api/maps, jobs when large</text>
+<rect x="300" y="236" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="315" y="267" font-size="18" font-weight="600" fill="#1f2328">Labs</text><text x="315" y="291" font-size="15" fill="#57606a">/api/toolkits, /api/labs</text>
+<rect x="300" y="324" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="315" y="355" font-size="18" font-weight="600" fill="#1f2328">Live control</text><text x="315" y="379" font-size="15" fill="#57606a">/ws/live, JSON-RPC 2.0</text>
+<path d="M546 229 H573" stroke="#8a5a00" stroke-width="2" marker-end="url(#m)"/>
+<text x="582" y="42" font-size="17" font-weight="700" fill="#8a5a00">cgs-core (Rust)</text>
+<rect x="578" y="60" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="593" y="91" font-size="18" font-weight="600" fill="#1f2328">Ray casting</text><text x="593" y="115" font-size="15" fill="#57606a">nearest native cell, k-d tree</text>
+<rect x="578" y="148" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="593" y="179" font-size="18" font-weight="600" fill="#1f2328">Voigt profiles</text><text x="593" y="203" font-size="15" fill="#57606a">16 ions, COS line spread</text>
+<rect x="578" y="236" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="593" y="267" font-size="18" font-weight="600" fill="#1f2328">Ionization</text><text x="593" y="291" font-size="15" fill="#57606a">CLOUDY c17.03 and c23.01</text>
+<rect x="578" y="324" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="593" y="355" font-size="18" font-weight="600" fill="#1f2328">Deposition</text><text x="593" y="379" font-size="15" fill="#57606a">2D maps and 3D cubes</text>
+<path d="M824 229 H851" stroke="#8a5a00" stroke-width="2" marker-end="url(#m)"/>
+<text x="860" y="42" font-size="17" font-weight="700" fill="#8a5a00">Data</text>
+<rect x="856" y="60" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="871" y="91" font-size="18" font-weight="600" fill="#1f2328">Your snapshots</text><text x="871" y="115" font-size="15" fill="#57606a">HDF5 via Python, FITS, NPZ</text>
+<rect x="856" y="148" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="871" y="179" font-size="18" font-weight="600" fill="#1f2328">Hosted data</text><text x="871" y="203" font-size="15" fill="#57606a">cells, cubes, spectra</text>
+<rect x="856" y="236" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="871" y="267" font-size="18" font-weight="600" fill="#1f2328">Local cache</text><text x="871" y="291" font-size="15" fill="#57606a">hosted files kept on disk</text>
+<rect x="856" y="324" width="242" height="74" rx="10" fill="#f6f7f9" stroke="#d0d3d9"/><text x="871" y="355" font-size="18" font-weight="600" fill="#1f2328">Upstream tools</text><text x="871" y="379" font-size="15" fill="#57606a">Python environments for labs</text>
+<text x="560.0" y="440" font-size="14" text-anchor="middle" fill="#57606a">The command line also works without a running server.</text>
+</svg>
