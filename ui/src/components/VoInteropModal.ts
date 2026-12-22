@@ -8,7 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
+import { bindBackdropClickGuard, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type VoInteropTabId = 'votable' | 'samp' | 'session' | 'bibtex';
@@ -603,8 +603,16 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function finiteOr(value: unknown, fallback: number): number {
-  const n = typeof value === 'number' ? value : Number(value);
-  return Number.isFinite(n) ? n : fallback;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : fallback;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
 }
 
 function normalizeVoTabId(tab: VoInteropTabId | string): Exclude<VoInteropTabId, 'samp'> {
@@ -689,7 +697,11 @@ export class VoInteropModal {
           ? document.activeElement
           : null;
     }
-    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (!hasOpenModalOverlay(this.el)) this.close();
+      },
+    })).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -764,6 +776,7 @@ export class VoInteropModal {
   }
 
   dispose(): void {
+    this.destroyed = true;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.openState = false;
@@ -1482,6 +1495,7 @@ export class VoInteropModal {
       }
     } catch (err) {
       if (!this.isFetchCurrent('votable', ctrl, seq)) return;
+      this.lastVotable = null;
       const msg = err instanceof Error ? err.message : String(err);
       if (this.votUcdRowEl) this.votUcdRowEl.innerHTML = '';
       if (this.votMetaEl) this.votMetaEl.textContent = `VOTable generation unavailable (${msg})`;
@@ -1491,11 +1505,11 @@ export class VoInteropModal {
 
   private async downloadVotable(): Promise<void> {
     if (this.destroyed) return;
-    if (!this.lastVotable?.xml) {
+    if (!this.lastVotable?.xml || this.lastVotable.kind !== this.votableKind) {
       await this.fetchVotablePreview();
       if (this.destroyed) return;
     }
-    if (this.lastVotable?.xml) {
+    if (this.lastVotable?.xml && this.lastVotable.kind === this.votableKind) {
       const outName = this.macroOutputPath || this.lastVotable.filename;
       const blob = new Blob([this.lastVotable.xml], { type: 'application/x-votable+xml;charset=utf-8' });
       triggerDownload(blob, outName);
@@ -1506,7 +1520,7 @@ export class VoInteropModal {
   }
 
   private async copyVotableXml(): Promise<void> {
-    if (!this.lastVotable?.xml) {
+    if (!this.lastVotable?.xml || this.lastVotable.kind !== this.votableKind) {
       this.setFooterStatus('VOTable XML not loaded yet', 'warn');
       return;
     }

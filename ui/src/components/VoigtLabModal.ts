@@ -41,8 +41,16 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function finiteOr(value: unknown, fallback: number): number {
-  const n = typeof value === 'number' ? value : Number(value);
-  return Number.isFinite(n) ? n : fallback;
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : fallback;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
 }
 
 function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
@@ -376,8 +384,8 @@ function previewModelFlux(
   if (n === 0) return { total: [], perComp: [] };
   if (!Number.isFinite(lambdaRestA) || lambdaRestA <= 0 || !Number.isFinite(fOsc) || fOsc <= 0) {
     return {
-      total: new Array<number>(n).fill(1.0),
-      perComp: comps.map(() => new Array<number>(n).fill(1.0)),
+      total: Array.from({ length: n }, () => 1.0),
+      perComp: comps.map(() => Array.from({ length: n }, () => 1.0)),
     };
   }
   const lamCm = lambdaRestA * 1e-8;
@@ -955,7 +963,7 @@ export class VoigtLabModal {
       btn.addEventListener('click', () => {
         uisfx.play('click');
         const rest = Number(btn.dataset.linePreset);
-        const z = clampNumber(Number(this.lineZInputEl.value), MIN_Z, MAX_Z, 0);
+        const z = clampNumber(this.lineZInputEl.value, MIN_Z, MAX_Z, 0);
         if (Number.isFinite(rest) && rest > 0) {
           this.lineWaveInputEl.value = (rest * (1 + z)).toFixed(2);
           if (this.lineIdTimer !== null) {
@@ -1008,7 +1016,11 @@ export class VoigtLabModal {
       }
     }
     const dialog = this.el.querySelector<HTMLElement>('[data-voigt-lab-dialog]');
-    this.focusTrap = new ModalFocusTrap(dialog ?? this.el, { onEscape: () => this.close() });
+    this.focusTrap = new ModalFocusTrap(dialog ?? this.el, {
+      onEscape: () => {
+        if (!hasOpenModalOverlay(this.el)) this.close();
+      },
+    });
   }
 
   isOpen(): boolean {
@@ -1029,6 +1041,13 @@ export class VoigtLabModal {
     this.fitting = false;
     if (this.fitBtnEl) this.fitBtnEl.disabled = false;
     this.endAsyncTask?.('fit');
+  }
+
+  private abortAod(): void {
+    this.aodAbortCtrl?.abort();
+    this.aodAbortCtrl = null;
+    this.aodReqSeq = (this.aodReqSeq ?? 0) + 1;
+    this.endAsyncTask?.('aod');
   }
 
   open(initialSource: VoigtLabSourceId = 'demo_cos_ovi'): void {
@@ -1091,6 +1110,8 @@ export class VoigtLabModal {
     uisfx.play('popover-open');
 
     if (this.sourceSelEl) this.sourceSelEl.value = 'active_ion';
+    this.abortFit();
+    this.abortAod();
     this.ingestIonSpectrum(spec, state);
     this.cancelOpenRaf();
     this.openRafId = requestAnimationFrame(() => {
@@ -1111,12 +1132,10 @@ export class VoigtLabModal {
       this.canvasEl?.setAttribute?.('data-cursor', 'crosshair');
     }
     this.abortFit();
+    this.abortAod();
     this.spectrumAbortCtrl?.abort();
     this.spectrumAbortCtrl = null;
     this.spectrumReqSeq = (this.spectrumReqSeq ?? 0) + 1;
-    this.aodAbortCtrl?.abort();
-    this.aodAbortCtrl = null;
-    this.aodReqSeq = (this.aodReqSeq ?? 0) + 1;
     if (this.lineIdTimer !== null) {
       window.clearTimeout(this.lineIdTimer);
       this.lineIdTimer = null;
@@ -1187,6 +1206,7 @@ export class VoigtLabModal {
   private async loadDemoPreset(preset: 'demo_cos_ovi' | 'demo_hires_mgii'): Promise<void> {
     if (this.destroyed) return;
     this.abortFit();
+    this.abortAod();
     this.spectrumAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.spectrumAbortCtrl = ctrl;
@@ -1232,6 +1252,7 @@ export class VoigtLabModal {
   private loadActiveSightlineIon(): void {
     if (this.destroyed) return;
     this.abortFit();
+    this.abortAod();
     this.spectrumAbortCtrl?.abort();
     this.spectrumAbortCtrl = null;
     this.spectrumReqSeq = (this.spectrumReqSeq ?? 0) + 1;
@@ -1542,20 +1563,38 @@ export class VoigtLabModal {
       }
       const rawFit = await safeJsonFromResponse(resp);
       if (!isCurrent()) return;
-      if (!isPlainRecord(rawFit) || !Array.isArray(rawFit.components)) {
+      if (
+        !isPlainRecord(rawFit) ||
+        !Array.isArray(rawFit.components) ||
+        !Array.isArray(rawFit.transitions) ||
+        !rawFit.components.every((c) => isPlainRecord(c)) ||
+        !rawFit.transitions.every(
+          (tr) =>
+            isPlainRecord(tr) &&
+            Array.isArray(tr.vel_kms) &&
+            Array.isArray(tr.flux_obs) &&
+            Array.isArray(tr.flux_err) &&
+            Array.isArray(tr.model_flux) &&
+            Array.isArray(tr.residuals_sigma) &&
+            Array.isArray(tr.component_fluxes) &&
+            tr.component_fluxes.every((cf) => Array.isArray(cf)),
+        )
+      ) {
         throw new Error('Malformed Voigt fit response');
       }
       const fit = rawFit as unknown as VoigtFitApiResponse;
-      this.fitResult = fit;
-      this.components = fit.components.map((c) => ({
+      const nextComponents = fit.components.map((c) => ({
         v_center_kms: clampNumber(c.v_center_kms, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0),
-        v_err_kms: Number.isFinite(c.v_err_kms) ? c.v_err_kms : null,
+        v_err_kms: typeof c.v_err_kms === 'number' && Number.isFinite(c.v_err_kms) ? c.v_err_kms : null,
         log10_n_cm2: clampNumber(c.log10_n_cm2, MIN_LOG_N, MAX_LOG_N, 14.0),
-        log_n_err_dex: Number.isFinite(c.log_n_err_dex) ? c.log_n_err_dex : null,
+        log_n_err_dex:
+          typeof c.log_n_err_dex === 'number' && Number.isFinite(c.log_n_err_dex) ? c.log_n_err_dex : null,
         b_kms: clampNumber(c.b_kms, MIN_B_KMS, MAX_B_KMS, 18.0),
-        b_err_kms: Number.isFinite(c.b_err_kms) ? c.b_err_kms : null,
+        b_err_kms: typeof c.b_err_kms === 'number' && Number.isFinite(c.b_err_kms) ? c.b_err_kms : null,
         fixed: Boolean(c.fixed_v && c.fixed_log_n && c.fixed_b),
       }));
+      this.fitResult = fit;
+      this.components = nextComponents;
       const ms =
         typeof fit.elapsed_ms === 'number' && Number.isFinite(fit.elapsed_ms)
           ? ` (${fit.elapsed_ms.toFixed(1)} ms)`
@@ -1587,12 +1626,17 @@ export class VoigtLabModal {
 
   private async runAod(): Promise<void> {
     if (this.destroyed || !this.spectrum) return;
+    const targetSpectrum = this.spectrum;
     this.aodAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.aodAbortCtrl = ctrl;
     const seq = (this.aodReqSeq ?? 0) + 1;
     this.aodReqSeq = seq;
-    const isCurrent = () => !this.destroyed && seq === this.aodReqSeq && !ctrl.signal.aborted;
+    const isCurrent = () =>
+      !this.destroyed &&
+      seq === this.aodReqSeq &&
+      !ctrl.signal.aborted &&
+      this.spectrum === targetSpectrum;
 
     const vMin = finiteOr(this.spectrum.vel_kms[0], -200);
     const vMax = finiteOr(this.spectrum.vel_kms[this.spectrum.vel_kms.length - 1], 200);
@@ -1637,7 +1681,13 @@ export class VoigtLabModal {
       }
       const raw = await safeJsonFromResponse(resp);
       if (!isCurrent()) return;
-      if (!isPlainRecord(raw) || !isPlainRecord(raw.strong) || !Array.isArray(raw.strong.na_v)) {
+      const isValidAodLine = (line: unknown): line is AodLineProfile =>
+        isPlainRecord(line) && Array.isArray(line.na_v) && Array.isArray(line.vel_kms);
+      if (
+        !isPlainRecord(raw) ||
+        !isValidAodLine(raw.strong) ||
+        (raw.weak != null && !isValidAodLine(raw.weak))
+      ) {
         throw new Error('Malformed AOD response');
       }
       this.aodResult = raw as unknown as AodApiResponse;
@@ -1673,9 +1723,10 @@ export class VoigtLabModal {
 
   private async runLineIdQuery(): Promise<void> {
     if (this.destroyed || !this.lineWaveInputEl || !this.lineResultsBodyEl) return;
-    const obsW = Number(this.lineWaveInputEl.value);
-    const z = clampNumber(Number(this.lineZInputEl?.value), MIN_Z, MAX_Z, 0);
-    const tol = clampNumber(Number(this.lineTolInputEl?.value), MIN_LINE_TOL_A, MAX_LINE_TOL_A, 8.0);
+    const obsW = finiteOr(this.lineWaveInputEl.value, Number.NaN);
+    const z = clampNumber(this.lineZInputEl?.value, MIN_Z, MAX_Z, 0);
+    const rawTol = finiteOr(this.lineTolInputEl?.value, 8.0);
+    const tol = rawTol > 0 ? clampNumber(rawTol, MIN_LINE_TOL_A, MAX_LINE_TOL_A, 8.0) : 8.0;
     this.lineIdAbortCtrl?.abort();
     this.lineIdAbortCtrl = null;
     const seq = (this.lineIdReqSeq ?? 0) + 1;
@@ -1765,6 +1816,7 @@ export class VoigtLabModal {
       return;
     }
     this.abortFit();
+    this.abortAod();
     this.spectrumAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.spectrumAbortCtrl = ctrl;
@@ -1775,8 +1827,8 @@ export class VoigtLabModal {
     this.setStatus(`Parsing ${file.name}…`, 'warn');
     this.beginAsyncTask('spectrum', `Parsing ${file.name}…`);
     const isFits = /\.(fits|fit|fts)$/i.test(file.name);
-    const lam = Number(this.uploadLamInputEl?.value);
-    const z = Number(this.uploadZInputEl?.value);
+    const lam = finiteOr(this.uploadLamInputEl?.value, Number.NaN);
+    const z = finiteOr(this.uploadZInputEl?.value, Number.NaN);
     const payload: Record<string, unknown> = {
       filename: file.name,
       lambda_rest_a: Number.isFinite(lam) && lam > 0 && lam < 1e9 ? lam : undefined,

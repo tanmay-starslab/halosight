@@ -275,6 +275,14 @@ describe('VoInteropModal hardening & offline unit tests', () => {
         );
         assert.equal(modal.isOpen(), true);
 
+        // Higher modal overlay blocks Escape even when dispatched on document
+        const topOverlay = document.createElement('div');
+        topOverlay.className = 'modal-backdrop open';
+        document.body.appendChild(topOverlay);
+        document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as unknown as Event);
+        assert.equal(modal.isOpen(), true, 'VoInteropModal Escape must yield to higher modal overlay');
+        topOverlay.remove();
+
         // Standard Escape closes modal
         document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as unknown as Event);
         assert.equal(modal.isOpen(), false);
@@ -351,6 +359,17 @@ describe('VoInteropModal hardening & offline unit tests', () => {
         modal.destroy();
         modal.open('session');
         assert.equal(modal.isOpen(), false);
+
+        // dispose() also marks modal destroyed so open() is blocked
+        const disposedModal = new VoInteropModal({
+          getContext: () => makeVoContext(),
+          onImportSession: () => {},
+        });
+        document.body.appendChild(disposedModal.el);
+        disposedModal.dispose();
+        disposedModal.open('votable');
+        assert.equal(disposedModal.isOpen(), false);
+        disposedModal.el.remove();
       } finally {
         globalThis.fetch = origFetch;
       }
@@ -439,7 +458,6 @@ describe('VoInteropModal hardening & offline unit tests', () => {
         });
       }) as typeof fetch;
 
-      const prevState = store.get();
       const modal = new VoInteropModal({
         getContext: () =>
           makeVoContext({
@@ -542,13 +560,18 @@ describe('VoInteropModal hardening & offline unit tests', () => {
         ).validateAndRestoreJsonText('{"schema":"cgs-session-bundle"}', 'paste.json');
         assert.match(modal.el.querySelector('[data-session-val-status]')?.textContent ?? '', /Restored paste\.json/);
 
-        // Non-JSON 502 error clears stale UCD pills & session hash tooltip
+        // Non-JSON 502 error clears stale UCD pills, lastVotable, & session hash tooltip
         assert.equal(
           modal.el.querySelector<HTMLElement>('[data-session-hash]')?.dataset.tooltip,
           '0123456789abcdef0123456789abcdef',
         );
         mode = 'nonjson';
         await (modal as unknown as { fetchVotablePreview: () => Promise<void> }).fetchVotablePreview();
+        await (modal as unknown as { copyVotableXml: () => Promise<void> }).copyVotableXml();
+        assert.match(
+          modal.el.querySelector('[data-vo-footer-status]')?.textContent ?? '',
+          /VOTable XML not loaded yet/,
+        );
         await (modal as unknown as { fetchSessionBundle: () => Promise<void> }).fetchSessionBundle();
         await (modal as unknown as { broadcastSamp: (m: string) => Promise<void> }).broadcastSamp('table.load.votable');
         assert.equal(modal.el.querySelector('[data-vot-ucds]')?.innerHTML, '');
@@ -563,8 +586,6 @@ describe('VoInteropModal hardening & offline unit tests', () => {
         assert.match(modal.el.querySelector('[data-samp-peers]')?.textContent ?? '', /Malformed SAMP/);
         await (modal as unknown as { fetchCitations: () => Promise<void> }).fetchCitations();
         assert.equal(modal.el.querySelector('[data-bib-list]')?.children.length, 1);
-
-        assert.ok(prevState);
       } finally {
         modal.destroy();
         globalThis.fetch = origFetch;
@@ -599,7 +620,9 @@ describe('VoigtLabModal hardening & offline unit tests', () => {
     await withDom(async ({ document, window }) => {
       const origFetch = globalThis.fetch;
       const fitSignals: AbortSignal[] = [];
+      const aodSignals: AbortSignal[] = [];
       const fitDeferreds: Array<Deferred<Response>> = [];
+      const aodDeferreds: Array<Deferred<Response>> = [];
       globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
         const url = String(input);
         if (url.includes('/api/voigt/fit')) {
@@ -609,7 +632,10 @@ describe('VoigtLabModal hardening & offline unit tests', () => {
           return d.promise;
         }
         if (url.includes('/api/voigt/aod')) {
-          return makeJsonResponse(makeValidAodPayload());
+          if (init?.signal) aodSignals.push(init.signal);
+          const d = deferred<Response>();
+          aodDeferreds.push(d);
+          return d.promise;
         }
         if (url.includes('/api/voigt/line-catalog')) {
           return makeJsonResponse({ matches: [] });
@@ -679,18 +705,20 @@ describe('VoigtLabModal hardening & offline unit tests', () => {
         fitDeferreds[1].reject(new Error('Aborted'));
         await p2;
 
-        // Re-open and verify Escape yields to IME composition & higher modal overlay
+        // Re-open and verify Escape yields to IME composition & higher modal overlay (on document capture phase too)
         modal.openWithIonSpectrum(makeMockSpectrum());
         await flushAsync(20);
-        window.dispatchEvent(
-          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, isComposing: true }),
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, isComposing: true }) as unknown as Event,
         );
         assert.equal(modal.isOpen(), true);
 
         const topOverlay = document.createElement('div');
         topOverlay.className = 'modal-backdrop open';
         document.body.appendChild(topOverlay);
-        window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as unknown as Event,
+        );
         assert.equal(modal.isOpen(), true, 'Escape must yield when another modal overlay is open');
         topOverlay.remove();
 
@@ -701,9 +729,27 @@ describe('VoigtLabModal hardening & offline unit tests', () => {
         modal.el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, button: 0 }) as unknown as Event);
         assert.equal(modal.isOpen(), true);
 
-        // Standalone Escape closes
-        window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        // Standalone Escape on document closes
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as unknown as Event,
+        );
         assert.equal(modal.isOpen(), false);
+
+        // Spectrum switch (loadDemoPreset) aborts any in-flight AOD request
+        modal.openWithIonSpectrum(makeMockSpectrum());
+        await flushAsync(20);
+        const aodCountBefore = aodSignals.length;
+        assert.ok(aodCountBefore >= 1);
+        const pendingAod = aodSignals[aodCountBefore - 1];
+        assert.equal(pendingAod.aborted, false);
+        const demoLoad = (modal as unknown as { loadDemoPreset: (p: 'demo_cos_ovi') => Promise<void> }).loadDemoPreset('demo_cos_ovi');
+        assert.equal(pendingAod.aborted, true, 'spectrum switch must abort in-flight AOD');
+        aodDeferreds[aodCountBefore - 1].reject(new Error('Aborted'));
+        await demoLoad;
+        await flushAsync(20);
+        for (const d of aodDeferreds) {
+          d.resolve(makeJsonResponse(makeValidAodPayload()));
+        }
 
         // destroy() blocks re-open and cleans up listeners/timers
         modal.open('demo_cos_ovi');
@@ -829,7 +875,7 @@ describe('VoigtLabModal hardening & offline unit tests', () => {
         assert.equal(modal.el.querySelectorAll('script').length, 0);
         assert.equal(modal.el.querySelectorAll('img').length, 0);
 
-        // Line-ID clamps Infinity in z and tol
+        // Line-ID clamps Infinity and treats empty/zero tolerance as default 8.0 (not 0.2)
         const zInp = modal.el.querySelector<HTMLInputElement>('[data-slot="vl-line-z"]')!;
         const tolInp = modal.el.querySelector<HTMLInputElement>('[data-slot="vl-line-tol"]')!;
         const wInp = modal.el.querySelector<HTMLInputElement>('[data-slot="vl-line-wave"]')!;
@@ -838,6 +884,10 @@ describe('VoigtLabModal hardening & offline unit tests', () => {
         wInp.value = '1250';
         await (modal as unknown as { runLineIdQuery: () => Promise<void> }).runLineIdQuery();
         assert.ok(lastLineIdUrl.includes('z=0') && lastLineIdUrl.includes('tol_a=8'), `unexpected URL: ${lastLineIdUrl}`);
+
+        tolInp.value = '';
+        await (modal as unknown as { runLineIdQuery: () => Promise<void> }).runLineIdQuery();
+        assert.ok(lastLineIdUrl.includes('tol_a=8'), `blank tol must default to 8, got: ${lastLineIdUrl}`);
 
         // Preset button handles Infinity redshift cleanly
         modal.el.querySelector<HTMLButtonElement>('[data-line-preset="1215.67"]')?.click();
@@ -886,6 +936,64 @@ describe('VoigtLabModal hardening & offline unit tests', () => {
         assert.match(modal.el.querySelector('[data-slot="vl-status"]')?.textContent ?? '', /Malformed AOD/);
         await (modal as unknown as { loadDemoPreset: (p: 'demo_cos_ovi') => Promise<void> }).loadDemoPreset('demo_cos_ovi');
         assert.match(modal.el.querySelector('[data-slot="vl-status"]')?.textContent ?? '', /Malformed spectrum/);
+
+        // Partial/incomplete fit & AOD API shapes are rejected without mutating state
+        const customFetchMap = {
+          fit: makeValidFitPayload({ transitions: undefined }),
+          aod: makeValidAodPayload({
+            strong: { ...(makeValidAodPayload().strong as Record<string, unknown>), vel_kms: undefined },
+          }),
+        };
+        const prevFetch = globalThis.fetch;
+        globalThis.fetch = (async (input: unknown) => {
+          const url = String(input);
+          if (url.includes('/api/voigt/fit')) return makeJsonResponse(customFetchMap.fit);
+          if (url.includes('/api/voigt/aod')) return makeJsonResponse(customFetchMap.aod);
+          return makeJsonResponse(makeValidSpectrumPayload());
+        }) as typeof fetch;
+        try {
+          await (modal as unknown as { runLmFit: () => Promise<void> }).runLmFit();
+          assert.match(modal.el.querySelector('[data-slot="vl-status"]')?.textContent ?? '', /Malformed Voigt fit/);
+          assert.equal((modal as unknown as { fitResult: unknown }).fitResult, null);
+
+          // Null component entry must not mutate fitResult
+          customFetchMap.fit = makeValidFitPayload({ components: [null] });
+          await (modal as unknown as { runLmFit: () => Promise<void> }).runLmFit();
+          assert.match(modal.el.querySelector('[data-slot="vl-status"]')?.textContent ?? '', /Malformed Voigt fit/);
+          assert.equal((modal as unknown as { fitResult: unknown }).fitResult, null);
+
+          // Null log10_n_cm2 / b_kms fall back to 14.0 / 18.0 instead of 10.0 / 1.0
+          customFetchMap.fit = makeValidFitPayload({
+            components: [
+              {
+                index: 1,
+                v_center_kms: null,
+                v_err_kms: null,
+                log10_n_cm2: null,
+                log_n_err_dex: null,
+                b_kms: '',
+                b_err_kms: null,
+                fixed_v: false,
+                fixed_log_n: false,
+                fixed_b: false,
+              },
+            ],
+          });
+          await (modal as unknown as { runLmFit: () => Promise<void> }).runLmFit();
+          assert.equal(modal.el.querySelector<HTMLInputElement>('[data-comp-field="logn"]')?.value, '14.00');
+          assert.equal(modal.el.querySelector<HTMLInputElement>('[data-comp-field="b"]')?.value, '18.0');
+
+          // Missing strong.vel_kms or malformed weak arrays are rejected by runAod
+          await (modal as unknown as { runAod: () => Promise<void> }).runAod();
+          assert.match(modal.el.querySelector('[data-slot="vl-status"]')?.textContent ?? '', /Malformed AOD/);
+          customFetchMap.aod = makeValidAodPayload({
+            weak: { ...(makeValidAodPayload().strong as Record<string, unknown>), vel_kms: null },
+          });
+          await (modal as unknown as { runAod: () => Promise<void> }).runAod();
+          assert.match(modal.el.querySelector('[data-slot="vl-status"]')?.textContent ?? '', /Malformed AOD/);
+        } finally {
+          globalThis.fetch = prevFetch;
+        }
 
         // exportCsv executes safely with hostile line_id
         (modal as unknown as { exportCsv: () => void }).exportCsv();
