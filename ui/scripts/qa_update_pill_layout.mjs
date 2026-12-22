@@ -13,6 +13,7 @@ const { chromium } = createRequire(process.cwd() + '/')('playwright-core');
 mkdirSync(outDir, { recursive: true });
 const SIZES = [[1024, 700], [1280, 720], [1440, 900], [1920, 1080]];
 const EPS = 0.5;
+const NOTES = '### Highlights\n\n- **2D maps** now read the *real* cells of `data/dataset_registry.json`, see the [guide](https://example.org/guide).\n- Update pill\n- Left panel\n- Window sizes\n- Labs\n- Fixes\n\n43 added, 17 changed, 164 fixed.';
 let failures = 0;
 const fail = (m) => { failures++; console.log('FAIL', m); };
 
@@ -46,12 +47,14 @@ for (const theme of ['dark', 'light']) {
   for (const [w, h] of SIZES) {
     const ctx = await browser.newContext({ viewport: { width: w, height: h }, reducedMotion: 'reduce' });
     const page = await ctx.newPage();
+    // Header check only: under software GL the 3D view stalls the page for tens of seconds.
+    await page.route('**/portals/**', (r) => r.abort());
     await page.route('**/api/check-update', (r) =>
       r.fulfill({
         json: {
-          current_version: '0.9.3', latest_version: '0.9.4', update_available: true,
+          current_version: '0.9.3', latest_version: '9.9.9', update_available: true,
           release_url: 'https://github.com/tanmay-starslab/halosight/releases',
-          notes: '## 0.9.4\n- Update pill\n- Left panel\n- Window sizes\n- Labs\n- Fixes\n- More', assets: [], platform: 'linux', arch: 'x86_64', status: 'ok',
+          notes: NOTES, assets: [], platform: 'linux', arch: 'x86_64', status: 'ok',
         },
       }),
     );
@@ -77,18 +80,28 @@ for (const theme of ['dark', 'light']) {
     const pill = await page.$eval('[data-slot="update-pill"]', (el) => { const r = el.getBoundingClientRect(); return { l: r.left, r: r.right, t: r.top, b: r.bottom }; });
     if (pop.l < -EPS || pop.r > w + EPS || pop.b > h + EPS || pop.t < pill.b - EPS) fail(`${tag}: popover placement ${JSON.stringify(pop)} pill ${JSON.stringify(pill)}`);
     if (Math.abs(pop.r - pill.r) > 12 && pop.r < w - 8) fail(`${tag}: popover not aligned to the pill`);
+    const facts = await page.$eval('.cgs-update-pop', (el) => ({
+      text: el.textContent, li: el.querySelectorAll('li').length, rich: el.querySelectorAll('strong, em, code, a[href^="https://example.org"]').length,
+      actions: [...el.querySelectorAll('.cgs-update-actions > *')].map((b) => b.textContent), focus: document.activeElement?.textContent,
+      wide: el.scrollWidth > el.clientWidth + 1,
+    }));
+    if (/[*#`]/.test(facts.text) || facts.li !== 6 || facts.rich !== 4) fail(`${tag}: notes not rendered ${JSON.stringify(facts)}`);
+    if (facts.wide) fail(`${tag}: popover scrolls sideways`);
+    if (facts.actions.at(-1) !== 'Skip this version' || facts.focus === 'Skip this version') fail(`${tag}: actions or focus ${JSON.stringify(facts)}`);
     await page.screenshot({ path: `${outDir}/${tag}-popover.png` });
     await page.keyboard.press('Escape');
     await page.waitForTimeout(150);
     if (await page.$('.cgs-update-pop')) fail(`${tag}: Escape did not close the popover`);
     await page.click('[data-slot="update-pill"]');
     await page.waitForSelector('.cgs-update-pop');
+    const focused = await page.evaluate(() => document.activeElement?.textContent);
+    if (focused !== facts.actions[0]) fail(`${tag}: pill click focuses ${focused}, not ${facts.actions[0]}`);
     await page.keyboard.press('Escape');
     await page.waitForTimeout(150);
     const focusOnPill = await page.evaluate(() => document.activeElement?.getAttribute('data-slot') === 'update-pill');
     if (!focusOnPill) fail(`${tag}: focus not returned to the pill`);
 
-    for (const text of ['Update available', 'Downloading 100%', 'Restart to update']) {
+    for (const text of ['Update available', 'Downloading 100%', 'Updated to 99.99.99', 'Restart to update']) {
       await page.evaluate((t) => {
         const p = document.querySelector('[data-slot="update-pill"]');
         p.hidden = false;

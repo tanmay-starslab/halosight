@@ -4,8 +4,11 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { withDom } from '../../test/domHarness';
 import {
+  AUTO_CHECK_KEY,
   CHECK_INTERVAL_MS,
   FIRST_CHECK_DELAY_MS,
+  LAST_CHECK_KEY,
+  LAST_SEEN_KEY,
   checkRelease,
   createUpdateScheduler,
   isSkipped,
@@ -14,13 +17,12 @@ import {
   progressPercent,
   type ReleaseCheck,
   type UpdateDeps,
-  renderNotes,
   resolveOffer,
   setSkipped,
   startAutoUpdate,
   type UpdateOffer,
 } from '../autoUpdate';
-import { requestUpdateCheck } from '../updateBus';
+import { onUpdateStatus, requestUpdateCheck } from '../updateBus';
 
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 const mem = () => {
@@ -221,15 +223,38 @@ const label = (pill: HTMLElement) => pill.querySelector('[data-slot="update-labe
 const esc = (document: Document, target: EventTarget = document.body) =>
   target.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 
-describe('release notes', () => {
-  it('render as text only, truncated, and capped by line count', async () => {
-    await withDom(({ document }) => {
-      const notes = renderNotes('<img src=x onerror=alert(1)>\n' + 'x'.repeat(5000));
-      document.body.append(notes);
-      assert.equal(document.querySelector('img'), null);
-      assert.ok(notes.textContent!.length < 1300);
-      assert.equal(renderNotes('## New\n- **fast** [x](http://e)').textContent, 'Newfast x');
-      assert.equal(renderNotes('a\nb\nc\nd', 2).querySelectorAll('div').length, 3, '2 lines plus the ellipsis');
+describe('release notes in the popover', () => {
+  const open = async (document: Document, notes: string) => {
+    const pill = mkPill(document);
+    const ctl = createUpdateController(pill, fakeDeps({ res: { offer: { ...DL, notes }, verified: true } }).deps);
+    await ctl.check(false);
+    pill.click();
+    return { ctl, pop: document.querySelector<HTMLElement>('.cgs-update-pop')! };
+  };
+  it('renders markdown as elements, prints no markers and creates nothing from HTML', async () => {
+    await withDom(async ({ document }) => {
+      const { ctl, pop } = await open(document, '### New\n- **fast** `a_b`\n- [x](http://e) <img src=x onerror=alert(1)>');
+      const notes = pop.querySelector('.cgs-update-notes')!;
+      assert.equal(notes.querySelector('strong')?.textContent, 'fast');
+      assert.equal(notes.querySelector('code')?.textContent, 'a_b');
+      assert.equal(notes.querySelectorAll('img, a').length, 0);
+      assert.doesNotMatch(notes.textContent!, /[#*`]/);
+      ctl.dispose();
+    });
+  });
+  it('fits a heading, six highlights and the count line; longer notes end in an ellipsis', async () => {
+    await withDom(async ({ document }) => {
+      const six = '### Highlights\n' + Array.from({ length: 6 }, (_, i) => `- h${i}`).join('\n') + '\n\n43 added';
+      const a = await open(document, six);
+      assert.equal(a.pop.querySelectorAll('li').length, 6);
+      assert.match(a.pop.querySelector('.cgs-update-notes')!.textContent!, /43 added$/);
+      a.ctl.dispose();
+      const b = await open(document, six + '\n\nmore');
+      assert.match(b.pop.querySelector('.cgs-update-notes')!.textContent!, /43 added…$/);
+      b.ctl.dispose();
+      const c = await open(document, null as unknown as string);
+      assert.equal(c.pop.querySelector('.cgs-update-notes'), null);
+      c.ctl.dispose();
     });
   });
 });
@@ -242,6 +267,7 @@ describe('update pill states', () => {
     assert.equal(pillLabel({ s: 'downloading', offer: INST, pct: null }), 'Downloading');
     assert.equal(pillLabel({ s: 'ready', offer: INST }), 'Restart to update');
     assert.equal(pillLabel({ s: 'current', verified: false }), 'Could not check');
+    assert.equal(pillLabel({ s: 'updated', version: '9.9.9' }), 'Updated to 9.9.9');
   });
   it('percent from progress events', () => {
     assert.equal(progressPercent({ stage: 'downloading', downloaded_bytes: 50, total_bytes: 200 }), 25);
@@ -287,12 +313,21 @@ describe('update pill, mounted', () => {
       pill.click();
       const pop = document.querySelector('.cgs-update-pop')!;
       assert.match(pop.querySelector('.cgs-update-title')!.textContent!, /9\.9\.9/);
-      assert.ok(pop.querySelectorAll('.cgs-update-notes > div').length <= 6, 'at most 5 note lines plus the ellipsis');
+      assert.equal(pop.querySelectorAll('.cgs-update-notes li').length, 7);
       const a = pop.querySelector<HTMLAnchorElement>('a.primary-btn')!;
       assert.equal(a.getAttribute('href'), 'https://example.test/a');
       assert.equal(a.rel, 'noopener noreferrer');
       assert.deepEqual([...pop.querySelectorAll('button')].map((b) => b.textContent), ['Skip this version']);
-      assert.match(pop.textContent!, /Automatic install is off for this build/);
+      assert.deepEqual(
+        [...pop.querySelectorAll('.cgs-update-actions > *')].map((b) => b.textContent),
+        ['Download', 'Release notes', 'Skip this version'],
+      );
+      assert.equal(document.activeElement, a, 'Enter downloads, it never skips');
+      assert.equal(
+        pop.querySelectorAll('.cgs-update-actions a')[1].getAttribute('href'),
+        'https://github.com/tanmay-starslab/halosight/releases/tag/v9.9.9',
+      );
+      assert.match(pop.textContent!, /This build cannot install updates itself/);
       assert.doesNotMatch(pop.textContent! + pill.textContent!, /Install|Restart/);
       assert.equal(pop.querySelectorAll('[title]').length + pill.querySelectorAll('[title]').length, 0);
       assert.ok(pop.querySelectorAll('[data-tooltip]').length >= 2);
@@ -347,14 +382,15 @@ describe('update pill, mounted', () => {
 
       pill.click();
       const pop = document.querySelector('.cgs-update-pop')!;
-      assert.deepEqual([...pop.querySelectorAll('button')].map((b) => b.textContent), ['Later', 'Restart to update']);
-      pop.querySelectorAll('button')[0].click();
+      assert.deepEqual([...pop.querySelectorAll('button')].map((b) => b.textContent), ['Restart to update', 'Later']);
+      assert.equal(document.activeElement, pop.querySelector('button'));
+      pop.querySelectorAll('button')[1].click();
       assert.equal(document.querySelector('.cgs-update-pop'), null, 'Later closes the popover');
       assert.equal(label(pill), 'Restart to update', 'pill stays until restart');
       assert.equal(ctl.busy(), true, 'scheduler skips while a download waits');
 
       pill.click();
-      document.querySelectorAll<HTMLButtonElement>('.cgs-update-pop button')[1].click();
+      document.querySelectorAll<HTMLButtonElement>('.cgs-update-pop button')[0].click();
       await tick();
       assert.equal(calls.installs, 1);
       ctl.dispose();
@@ -382,7 +418,7 @@ describe('update pill, mounted', () => {
       await c2.check(false);
       await tick();
       pill2.click();
-      document.querySelectorAll<HTMLButtonElement>('.cgs-update-pop button')[1].click();
+      document.querySelectorAll<HTMLButtonElement>('.cgs-update-pop button')[0].click();
       await tick();
       assert.equal(label(pill2), 'Restart to update');
       assert.match(document.querySelector('[data-slot="update-line"]')!.textContent!, /Restart failed: locked/);
@@ -459,7 +495,7 @@ describe('update pill, mounted', () => {
       assert.equal(document.querySelector('.cgs-update-pop'), null);
       (document.activeElement as HTMLElement | null)?.blur();
       await ctl.check(true);
-      assert.ok(document.querySelector('.cgs-update-pop')!.contains(document.activeElement), 'manual result gets focus when nothing has it');
+      assert.equal(document.activeElement?.textContent, 'Download', 'a manual result focuses the main action when nothing has focus');
       ctl.dispose();
     });
   });
@@ -472,7 +508,7 @@ describe('update pill, mounted', () => {
       await ctl.check(false);
       await tick();
       pill.click();
-      document.querySelectorAll<HTMLButtonElement>('.cgs-update-pop button')[1].click();
+      document.querySelectorAll<HTMLButtonElement>('.cgs-update-pop button')[0].click();
       assert.equal(label(pill), 'Restarting');
       esc(document);
       assert.ok(document.querySelector('.cgs-update-pop'));
@@ -549,6 +585,104 @@ describe('startAutoUpdate', () => {
       const stop = startAutoUpdate(pill, fakeDeps().deps);
       stop();
       assert.equal(pill.hidden, true);
+    });
+  });
+});
+
+describe('after an update', () => {
+  const run = (seen: string | null, fn: (c: { document: Document; pill: HTMLElement; notesCalls: () => number; stop: () => void }) => Promise<void>, over: Parameters<typeof fakeDeps>[0] = {}) =>
+    desktop(async () => null, 'down', async ({ document }) => {
+      localStorage.clear();
+      if (seen !== null) localStorage.setItem(LAST_SEEN_KEY, seen);
+      const pill = mkPill(document);
+      let n = 0;
+      const { deps } = fakeDeps({ currentVersion: '0.9.10', notesFor: async () => (n++, '- **new** thing'), ...over });
+      const stop = startAutoUpdate(pill, deps, 10);
+      try {
+        await fn({ document, pill, notesCalls: () => n, stop });
+      } finally {
+        stop();
+        localStorage.clear();
+      }
+    });
+
+  it('says Updated to X once, survives the scheduled check, and loads notes only when opened', async () => {
+    await run('0.9.9', async ({ document, pill, notesCalls }) => {
+      assert.equal(label(pill), 'Updated to 0.9.10');
+      assert.equal(pill.hidden, false);
+      assert.equal(localStorage.getItem(LAST_SEEN_KEY), '0.9.10', 'the next launch stays quiet');
+      await tick(60);
+      assert.ok(localStorage.getItem(LAST_CHECK_KEY), 'the scheduled check ran');
+      assert.equal(label(pill), 'Updated to 0.9.10');
+      assert.equal(notesCalls(), 0);
+      pill.click();
+      await tick();
+      const pop = document.querySelector('.cgs-update-pop')!;
+      assert.equal(pop.querySelector('.cgs-update-title')!.textContent, 'Updated to HaloSight 0.9.10');
+      assert.equal(pop.querySelector('.cgs-update-notes strong')?.textContent, 'new');
+      assert.equal(notesCalls(), 1);
+      esc(document);
+      assert.equal(pill.hidden, true, 'reading it dismisses it');
+    });
+  });
+  it('gives way to a newer offer', async () => {
+    await run('0.9.9', async ({ pill }) => {
+      await tick(60);
+      assert.equal(label(pill), 'Update available');
+    }, { res: { offer: DL, verified: true } });
+  });
+  it('is silent on a first install, the same version, a downgrade and a damaged value', async () => {
+    for (const seen of [null, '0.9.10', '0.10.0', '<b>']) {
+      await run(seen, async ({ pill }) => {
+        assert.equal(pill.hidden, true, String(seen));
+        assert.equal(localStorage.getItem(LAST_SEEN_KEY), '0.9.10');
+      });
+    }
+  });
+});
+
+describe('check settings', () => {
+  const start = async (auto: string | null, res: ReleaseCheck, fn: (calls: { checks: number }, pill: HTMLElement) => Promise<void>) =>
+    desktop(async () => null, 'down', async ({ document }) => {
+      localStorage.clear();
+      if (auto) localStorage.setItem(AUTO_CHECK_KEY, auto);
+      const pill = mkPill(document);
+      const { deps, calls } = fakeDeps({ res });
+      const stop = startAutoUpdate(pill, deps, 10);
+      try {
+        await fn(calls, pill);
+      } finally {
+        stop();
+        localStorage.clear();
+      }
+    });
+  it('automatic checks can be turned off; a manual check still works', async () => {
+    await start('off', { offer: null, verified: true }, async (calls) => {
+      await tick(60);
+      assert.equal(calls.checks, 0);
+      requestUpdateCheck();
+      await tick();
+      assert.equal(calls.checks, 1);
+      assert.ok(Number(localStorage.getItem(LAST_CHECK_KEY)) > 0, 'manual checks count as checks');
+    });
+  });
+  it('a failed lookup is not recorded as a check', async () => {
+    await start(null, { offer: null, verified: false }, async (calls) => {
+      await tick(60);
+      assert.equal(calls.checks, 1);
+      assert.equal(localStorage.getItem(LAST_CHECK_KEY), null);
+    });
+  });
+  it('a quiet check reports through the bus and opens nothing', async () => {
+    await start('off', { offer: null, verified: true }, async (_calls, pill) => {
+      const seen: string[] = [];
+      const off = onUpdateStatus((s) => void seen.push(s.label));
+      requestUpdateCheck(true);
+      await tick();
+      off();
+      assert.deepEqual(seen, ['', 'Checking', 'Up to date']);
+      assert.equal(pill.hidden, true);
+      assert.equal(document.querySelector('.cgs-update-pop'), null);
     });
   });
 });
@@ -752,7 +886,7 @@ describe('autoUpdate hardening — timers, malformed payloads, and cleanup', () 
     });
   });
 
-  it('progressPercent, renderNotes, and skipped storage guard malformed inputs', async () => {
+  it('progressPercent and skipped storage guard malformed inputs', async () => {
     assert.equal(progressPercent(null as unknown as Parameters<typeof progressPercent>[0]), null);
     assert.equal(progressPercent({ stage: 'downloading', downloaded_bytes: Number.NaN, total_bytes: 100 }), null);
     assert.equal(progressPercent({ stage: 'downloading', downloaded_bytes: 10, total_bytes: Number.POSITIVE_INFINITY }), null);
@@ -765,16 +899,6 @@ describe('autoUpdate hardening — timers, malformed payloads, and cleanup', () 
     setSkipped('', badStore);
     assert.equal(badStore.getItem('cgs.update.skipped'), null);
     assert.equal(isSkipped('1.0.0', {} as unknown as Storage), false);
-
-    await withDom(({ document }) => {
-      const empty = renderNotes(null as unknown as string);
-      document.body.append(empty);
-      assert.equal(empty.textContent, '');
-      const nanLimit = renderNotes('a\nb\nc', Number.NaN);
-      assert.equal(nanLimit.querySelectorAll('div').length, 3);
-      const zeroLimit = renderNotes('a\nb', 0);
-      assert.equal(zeroLimit.textContent, '…');
-    });
   });
 
   it('createUpdateController cleans up pill click listener on dispose and sanitizes malformed deps output', async () => {
