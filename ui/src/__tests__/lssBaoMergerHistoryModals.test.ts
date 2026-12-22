@@ -195,7 +195,7 @@ function makeLssResult(overrides: Record<string, unknown> = {}) {
     rsd_grid_size: 4,
     rsd_k_max_hmpc: 0.4,
     rsd_k_axes_hmpc: [0.0, 0.1, 0.2, 0.3],
-    rsd_2d_pk: new Array(16).fill(100),
+    rsd_2d_pk: Array.from({ length: 16 }, () => 100),
     rsd_2d_log10_pk: Array.from({ length: 16 }, (_, i) => (i === 5 ? Number.NaN : 1.0 + i * 0.2)),
     xi_profile: [30, 70, 103, 140].map((r) => ({
       r_hmpc: r,
@@ -457,16 +457,20 @@ describe('LssBaoModal offline hardening', () => {
         assert.equal(modal.isOpen(), false);
         assert.equal(modal.el.getAttribute('aria-hidden'), 'true');
 
-        // Escape closes when reopened
+        // Escape closes when reopened and aborts in-flight fetch
         modal.open('pk');
         await flushAsync(10);
         const tabBtn = modal.el.querySelector('[data-tab="bao"]') as HTMLButtonElement;
         tabBtn.click();
         assert.ok(rafCallbacks.size > 0, 'tab switch schedules redraw rAF');
+        const baryonSel = modal.el.querySelector('[data-slot="baryon-select"]') as HTMLSelectElement;
+        baryonSel.value = 'simba_agn_jets';
+        baryonSel.dispatchEvent(new Event('change', { bubbles: true }));
         const esc = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true });
         document.dispatchEvent(esc);
         assert.equal(modal.isOpen(), false, 'Escape must close modal');
         assert.ok(cancelledRafs.length > 0, 'close must cancel pending redraw rAF');
+        assert.ok(aborts.some((s) => s.aborted), 'close must abort in-flight requests');
 
         // Destroy detaches element, ignores future open(), and survives store changes
         const prevSubs = store.get().theme;
@@ -579,6 +583,8 @@ describe('LssBaoModal offline hardening', () => {
 
         const kpiText = modal.el.querySelector('[data-slot="kpi-strip"]')!.textContent ?? '';
         assert.doesNotMatch(kpiText, NO_RAW_NONFINITE, 'KPI strip must never leak NaN/Infinity/undefined');
+        const sbaryText = modal.el.querySelector('[data-slot="sbary-badge"]')!.textContent ?? '';
+        assert.ok(sbaryText.includes('Hydro'), 'non-DMO empty baryon_model_label must fall back to Hydro');
         const hmfText = modal.el.querySelector('[data-slot="hmf-table-body"]')!.textContent ?? '';
         assert.equal(hmfText.trim(), '—', 'empty hmf_curve renders dash without throwing');
 
@@ -620,6 +626,14 @@ describe('LssBaoModal offline hardening', () => {
           (modal as unknown as { redrawActiveTab: () => void }).redrawActiveTab();
         }
         assert.ok(notifications.some(([m]) => m.includes('Exported _CON.csv')));
+
+        // Malformed growth_curve (< 2 points) resets DESI table body instead of leaving stale rows
+        assert.ok(modal.el.querySelector('[data-slot="desi-table-body"] [data-desi-z]'));
+        (modal as unknown as { data: ReturnType<typeof makeLssResult>; updateTables: () => void }).data = makeLssResult({
+          growth_curve: [],
+        });
+        (modal as unknown as { updateTables: () => void }).updateTables();
+        assert.equal((modal.el.querySelector('[data-slot="desi-table-body"]')!.textContent ?? '').trim(), '—');
       } finally {
         modal.destroy();
         globalThis.fetch = origFetch;
@@ -642,6 +656,7 @@ describe('MergerHistoryModal offline hardening', () => {
             cached_cutouts: [
               { sim: 'TNG50|1', snap: 99, subhalo_id: 488530, has_mpb: true },
               { sim: 'Bad', snap: Number.NaN, subhalo_id: 1, has_mpb: true },
+              { sim: 'TNG50-1', snap: 99.5, subhalo_id: -1, has_mpb: true },
             ],
           });
         }
@@ -800,6 +815,21 @@ describe('MergerHistoryModal offline hardening', () => {
               progenitor_subfind_id: 1,
               descendant_node_id: 12,
               gas_frac_progenitor: Number.NaN,
+              is_wet: false,
+            },
+            {
+              merger_id: 2,
+              snap_num: 49,
+              redshift: Number.NaN,
+              t_lb_gyr: Number.NaN,
+              mass_ratio: 0.3,
+              classification: 'major',
+              m1_msun: 1e10,
+              m2_msun: 3e9,
+              progenitor_node_id: 11,
+              progenitor_subfind_id: 2,
+              descendant_node_id: 12,
+              gas_frac_progenitor: 0.2,
               is_wet: false,
             },
           ],

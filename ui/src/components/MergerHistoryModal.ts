@@ -28,6 +28,12 @@ function safeIntText(value: unknown, fallback = '0'): string {
   return isFiniteNum(value) ? String(Math.trunc(value)) : fallback;
 }
 
+function compareLookbackAsc(a: { t_lb_gyr: number }, b: { t_lb_gyr: number }): number {
+  const ta = isFiniteNum(a.t_lb_gyr) ? a.t_lb_gyr : Infinity;
+  const tb = isFiniteNum(b.t_lb_gyr) ? b.t_lb_gyr : Infinity;
+  return ta === tb ? 0 : ta - tb;
+}
+
 function formatErrorText(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
   const cleaned = raw.replace(/\s+/g, ' ').trim();
@@ -1009,8 +1015,17 @@ export class MergerHistoryModal {
       const resp = await fetchTngSimulations();
       if (this.destroyed || !this.openState || seq !== this.cachedReqSeq) return;
       const cutouts = Array.isArray(resp?.cached_cutouts) ? resp.cached_cutouts : [];
-      const withMpb: CachedTngCutout[] = cutouts.filter(
-        (c) => Boolean(c && c.has_mpb && typeof c.sim === 'string' && isFiniteNum(c.snap) && isFiniteNum(c.subhalo_id)),
+      const withMpb: CachedTngCutout[] = cutouts.filter((c) =>
+        Boolean(
+          c &&
+            c.has_mpb &&
+            typeof c.sim === 'string' &&
+            c.sim.trim() &&
+            Number.isInteger(c.snap) &&
+            c.snap >= 0 &&
+            Number.isInteger(c.subhalo_id) &&
+            c.subhalo_id >= 0,
+        ),
       );
       this.cachedSelectEl.innerHTML = '';
       const def = document.createElement('option');
@@ -1156,7 +1171,7 @@ export class MergerHistoryModal {
     // Default selection: latest major merger if present, else largest merger
     const major = [...normalized.mergers]
       .filter((m) => m.classification === 'major')
-      .sort((a, b) => (isFiniteNum(a.t_lb_gyr) ? a.t_lb_gyr : Infinity) - (isFiniteNum(b.t_lb_gyr) ? b.t_lb_gyr : Infinity))[0];
+      .sort(compareLookbackAsc)[0];
     this.selectedMergerId = major?.merger_id ?? normalized.mergers[0]?.merger_id ?? null;
 
     if (this.subtitleEl) {
@@ -2173,9 +2188,7 @@ export class MergerHistoryModal {
     };
 
     // Assign alternating left/right lane offsets to mergers ordered by lookback time
-    const sortedMergers = [...h.mergers].sort(
-      (a, b) => (isFiniteNum(a.t_lb_gyr) ? a.t_lb_gyr : Infinity) - (isFiniteNum(b.t_lb_gyr) ? b.t_lb_gyr : Infinity),
-    );
+    const sortedMergers = [...h.mergers].sort(compareLookbackAsc);
     const branchLaneOffset = new Map<number, number>();
     sortedMergers.forEach((m, idx) => {
       const side = idx % 2 === 0 ? -1 : 1;

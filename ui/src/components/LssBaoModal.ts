@@ -1347,7 +1347,8 @@ export class LssBaoModal {
       const el = this.el.querySelector(`[data-slot="${slot}"]`);
       if (el) el.innerHTML = html;
     };
-    const baryonLbl = typeof d.baryon_model_label === 'string' && d.baryon_model_label ? d.baryon_model_label : 'DMO';
+    const rawBaryonLbl = typeof d.baryon_model_label === 'string' ? d.baryon_model_label.trim() : '';
+    const baryonLbl = rawBaryonLbl || (d.baryon_model_id === 'dmo' ? 'DMO' : 'Hydro');
     setBadge('pk-badge', `<i>z</i> = ${safeFixed(d.z, 2)}, <i>k</i><sub>eq</sub> = ${safeFixed(d.k_eq_hmpc, 4)} <i>h</i> Mpc<sup>−1</sup>`);
     setBadge('sbary-badge', `${escapeHtml(baryonLbl)}, <i>S</i>(1) = ${safeFixed(d.s_bary_k1, 3)}`);
     setBadge('rsd2d-badge', `<i>b</i><sub>1</sub> = ${safeFixed(d.bias_b1, 2)}, <i>σ</i><sub>v</sub> = ${safeRoundText(d.sigma_v_kms)} km/s`);
@@ -1510,7 +1511,9 @@ export class LssBaoModal {
     }
 
     // 3. DESI Y1 BAO benchmark comparison table (clickable rows jump to z_eff)
-    if (bm && this.desiTableBodyEl && Array.isArray(d.growth_curve) && d.growth_curve.length >= 2) {
+    if (bm && this.desiTableBodyEl && (!Array.isArray(d.growth_curve) || d.growth_curve.length < 2)) {
+      this.desiTableBodyEl.innerHTML = '<tr><td colspan="9">—</td></tr>';
+    } else if (bm && this.desiTableBodyEl && Array.isArray(d.growth_curve) && d.growth_curve.length >= 2) {
       const desiPoints = Array.isArray(bm.desi_bao_points) ? bm.desi_bao_points : [];
       const interp = (zv: number, key: 'dm_over_rd' | 'dh_over_rd' | 'dv_over_rd'): number => {
         if (!isFiniteNum(zv)) return Number.NaN;
