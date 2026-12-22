@@ -7747,8 +7747,11 @@ export class SpectraPane {
 
       const physSettings = settingsStore.get();
       const cosmo = getCosmologyPresetSpec(physSettings.cosmologyPreset);
+      // The hosted sightline library was precomputed with CLOUDY c17.03 / FG11; the selected
+      // model applies to spectra cast on the fly.
       const activeModel =
-        this.lastProvenanceCapsule?.cloudy_table ?? this.getSelectedCloudyModel();
+        this.lastProvenanceCapsule?.cloudy_table ??
+        (isHostedActive ? 'c17-fg11' : this.getSelectedCloudyModel());
       const frameTag = physSettings.velocityFrame === 'observed' ? 'obs' : 'rest';
       const zCosmo = getObservatoryState().zObs || state.activeObject.redshift || 0;
       const dAMpc = computeAngularDiameterDistanceMpc(zCosmo, physSettings.cosmologyPreset);
