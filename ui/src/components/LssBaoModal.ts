@@ -7,8 +7,9 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
-import { downloadTextFile } from '../lib/exportUtils';
+import { downloadTextFile, sanitizeExportFilename } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
@@ -245,12 +246,74 @@ function rsdHeatmapRgb(tRaw: number): [number, number, number] {
 
 function fmtSci(v: number, digits = 2): string {
   if (!Number.isFinite(v) || v <= 0) return '0';
+  const safeDigits = Number.isInteger(digits) && digits >= 0 ? Math.min(digits, 8) : 2;
   const exp = Math.floor(Math.log10(Math.abs(v)));
-  if (exp >= -2 && exp <= 3) return v.toFixed(digits);
+  if (!Number.isFinite(exp)) return '0';
+  if (exp >= -2 && exp <= 3) return v.toFixed(safeDigits);
   const mant = v / Math.pow(10, exp);
+  if (!Number.isFinite(mant)) return '0';
   const sign = exp < 0 ? '−' : '';
   return `${mant.toFixed(1)} × 10<sup>${sign}${Math.abs(exp)}</sup>`;
 }
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+function safeRoundText(value: unknown, fallback = '—'): string {
+  return isFiniteNum(value) ? String(Math.round(value)) : fallback;
+}
+
+function safeIntText(value: unknown, fallback = '—'): string {
+  return isFiniteNum(value) ? String(Math.trunc(value)) : fallback;
+}
+
+function formatErrorText(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Unexpected error';
+  return cleaned.length > 220 ? `${cleaned.slice(0, 217)}...` : cleaned;
+}
+
+async function readHttpError(resp: Response): Promise<string> {
+  const fallback = `HTTP ${resp.status}`;
+  if (typeof resp.text !== 'function') return fallback;
+  try {
+    const cleaned = (await resp.text()).replace(/\s+/g, ' ').trim();
+    if (!cleaned) return fallback;
+    const clipped = cleaned.length > 180 ? `${cleaned.slice(0, 177)}...` : cleaned;
+    return `${fallback}: ${clipped}`;
+  } catch {
+    return fallback;
+  }
+}
+
+const MAX_RSD_GRID_SIZE = 512;
+const LSS_TAB_IDS = new Set<LssBaoTabId>(['pk', 'rsd', 'bao', 'hmf']);
+const BARYON_MODEL_IDS = new Set<BaryonModelId>([
+  'dmo',
+  'tng300',
+  'simba_agn_jets',
+  'flamingo_fiducial',
+  'flamingo_strong_agn',
+]);
+const EXPORT_FORMATS = new Set<'csv' | 'latex' | 'bibtex'>(['csv', 'latex', 'bibtex']);
+const SLIDER_BOUNDS = {
+  h: { min: 0.55, max: 0.8, fallback: 0.6736 },
+  om: { min: 0.2, max: 0.45, fallback: 0.3153 },
+  ob: { min: 0.03, max: 0.065, fallback: 0.0493 },
+  s8: { min: 0.65, max: 0.98, fallback: 0.8111 },
+  w0: { min: -1.4, max: -0.5, fallback: -1.0 },
+  wa: { min: -1.8, max: 0.8, fallback: 0.0 },
+  z: { min: 0.0, max: 2.4, fallback: 0.51 },
+  b1: { min: 0.8, max: 3.2, fallback: 2.0 },
+  sv: { min: 100, max: 750, fallback: 350 },
+} as const;
 
 const PRESET_LOCAL_DEFAULTS: Record<
   LssPresetId,
@@ -329,6 +392,10 @@ const PRESET_LOCAL_DEFAULTS: Record<
   },
 };
 
+const PRESET_IDS = new Set<LssPresetId>(
+  Object.keys(PRESET_LOCAL_DEFAULTS) as LssPresetId[],
+);
+
 export class LssBaoModal {
   private _rovingTablistCleanups: Array<() => void> = [];
   private _bindRovingTablists(): void {
@@ -345,6 +412,9 @@ export class LssBaoModal {
     this._rovingTablistCleanups = [];
   }
   private _focusTrap: ModalFocusTrap | null = null;
+  private unbindBackdrop: (() => void) | null = null;
+  private redrawRafId: number | null = null;
+  private destroyed = false;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: LssBaoTabId = 'pk';
@@ -391,6 +461,8 @@ export class LssBaoModal {
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private benchSeq = 0;
   private needsRefresh = false;
   private unsubStore: (() => void) | null = null;
 
@@ -402,7 +474,7 @@ export class LssBaoModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (!this.destroyed && this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
     });
@@ -412,12 +484,35 @@ export class LssBaoModal {
     return this.openFlag;
   }
 
+  private cancelRedrawRaf(): void {
+    if (this.redrawRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+    }
+    this.redrawRafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    if (this.destroyed || !this.openFlag) return;
+    this.cancelRedrawRaf();
+    if (typeof requestAnimationFrame === 'function') {
+      this.redrawRafId = requestAnimationFrame(() => {
+        this.redrawRafId = null;
+        if (!this.destroyed && this.openFlag) {
+          this.redrawActiveTab();
+        }
+      });
+    } else {
+      this.redrawActiveTab();
+    }
+  }
+
   open(tab?: LssBaoTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && LSS_TAB_IDS.has(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     this.syncTabButtons();
@@ -425,33 +520,45 @@ export class LssBaoModal {
       this.needsRefresh = false;
       void this.refreshAll(!this.benchmarks);
     } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openFlag) return;
+    this.cancelRedrawRaf();
+    if (!this.openFlag) {
+      this.el?.setAttribute('aria-hidden', 'true');
+      return;
+    }
     this.openFlag = false;
     this.cancelPendingRequests(true);
     this.detachResizeObserver();
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
+    this.el?.classList.remove('open');
+    this.el?.setAttribute('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!opts?.silent) uisfx.play('popover-close');
-    this.opts.onClose?.();
+    this.opts?.onClose?.();
   }
 
   destroy(): void {
+    this.destroyed = true;
     this._unbindRovingTablists();
+    this.cancelRedrawRaf();
     this.openFlag = false;
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
     this.cancelPendingRequests(true);
     this.detachResizeObserver();
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = null;
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el?.setAttribute('aria-hidden', 'true');
+    if (typeof this.el?.remove === 'function') {
+      this.el.remove();
+    }
   }
 
   dispose(): void {
@@ -471,18 +578,21 @@ export class LssBaoModal {
     this.abortCtrl = null;
     this.benchAbortCtrl?.abort();
     this.benchAbortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
+    this.benchSeq = (this.benchSeq ?? 0) + 1;
     if (hadPending && markDirty) {
       this.needsRefresh = true;
     }
   }
 
   private attachResizeObserver(): void {
-    if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
-    const card = this.el.querySelector('.lss-card');
+    if (this.destroyed || this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    const card = this.el?.querySelector?.('.lss-card');
     if (!card) return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag && this.data) {
+      if (!this.destroyed && this.openFlag && this.data) {
         this.redrawActiveTab();
       }
     });
@@ -496,11 +606,11 @@ export class LssBaoModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="lss-card" role="dialog" aria-modal="true" aria-label="Large-Scale Structure, BAO and RSD Observatory" tabindex="-1">
+      <div class="lss-card" role="dialog" aria-modal="true" aria-labelledby="lss-bao-modal-title" tabindex="-1">
         <header class="lss-header">
           <div class="lss-header-left">
             <span class="lss-header-icon" aria-hidden="true">${iconSvg('morph-web', 14)}</span>
-            <h2 class="lss-title">Large-Scale Structure, BAO &amp; RSD Observatory</h2>
+            <h2 id="lss-bao-modal-title" class="lss-title">Large-Scale Structure, BAO &amp; RSD Observatory</h2>
             <span class="lss-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="lss-header-controls">
@@ -534,16 +644,16 @@ export class LssBaoModal {
         </header>
 
         <nav class="lss-tabs" role="tablist" aria-label="Large-Scale Structure Observatory Views">
-          <button type="button" class="lss-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="pk" data-cursor="pointer">
+          <button type="button" id="lss-tab-pk" class="lss-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="lss-panel-pk" data-tab="pk" data-cursor="pointer">
             1. Matter <i>P</i>(<i>k</i>) &amp; Baryonic Feedback
           </button>
-          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="rsd" data-cursor="pointer">
+          <button type="button" id="lss-tab-rsd" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="lss-panel-rsd" data-tab="rsd" data-cursor="pointer">
             2. 2D RSD <i>P</i>(<i>k</i><sub>⊥</sub>, <i>k</i><sub>∥</sub>) &amp; Multipoles
           </button>
-          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="bao" data-cursor="pointer">
+          <button type="button" id="lss-tab-bao" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="lss-panel-bao" data-tab="bao" data-cursor="pointer">
             3. BAO <i>ξ</i>(<i>r</i>) Peak &amp; DESI Y1 <i>f</i><i>σ</i><sub>8</sub>(<i>z</i>)
           </button>
-          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="hmf" data-cursor="pointer">
+          <button type="button" id="lss-tab-hmf" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="lss-panel-hmf" data-tab="hmf" data-cursor="pointer">
             4. Halo Mass Function &amp; Bias
           </button>
         </nav>
@@ -654,7 +764,7 @@ export class LssBaoModal {
             <div class="lss-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: Matter P(k) & Baryonic Feedback -->
-            <section class="lss-panel active" data-panel="pk">
+            <section id="lss-panel-pk" class="lss-panel active" role="tabpanel" aria-labelledby="lss-tab-pk" data-panel="pk">
               <div class="lss-dual-grid">
                 <div class="lss-canvas-card lss-canvas-tall">
                   <div class="lss-card-head">
@@ -701,7 +811,7 @@ export class LssBaoModal {
             </section>
 
             <!-- Tab 2: 2D RSD P(k_perp, k_par) & Multipoles -->
-            <section class="lss-panel" data-panel="rsd">
+            <section id="lss-panel-rsd" class="lss-panel" role="tabpanel" aria-labelledby="lss-tab-rsd" data-panel="rsd" hidden>
               <div class="lss-dual-grid">
                 <div class="lss-canvas-card lss-canvas-tall">
                   <div class="lss-card-head">
@@ -745,7 +855,7 @@ export class LssBaoModal {
             </section>
 
             <!-- Tab 3: BAO xi(r) Peak & DESI Y1 f*sigma8(z) -->
-            <section class="lss-panel" data-panel="bao">
+            <section id="lss-panel-bao" class="lss-panel" role="tabpanel" aria-labelledby="lss-tab-bao" data-panel="bao" hidden>
               <div class="lss-dual-grid">
                 <div class="lss-canvas-card lss-canvas-tall">
                   <div class="lss-card-head">
@@ -794,7 +904,7 @@ export class LssBaoModal {
             </section>
 
             <!-- Tab 4: Halo Mass Function & Bias -->
-            <section class="lss-panel" data-panel="hmf">
+            <section id="lss-panel-hmf" class="lss-panel" role="tabpanel" aria-labelledby="lss-tab-hmf" data-panel="hmf" hidden>
               <div class="lss-dual-grid">
                 <div class="lss-canvas-card lss-canvas-tall">
                   <div class="lss-card-head">
@@ -865,9 +975,8 @@ export class LssBaoModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => void this.runExport('csv'));
@@ -877,32 +986,42 @@ export class LssBaoModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.tab as LssBaoTabId;
-        if (tab && tab !== this.activeTab) {
+        if (tab && LSS_TAB_IDS.has(tab) && tab !== this.activeTab) {
           this.activeTab = tab;
           this.syncTabButtons();
           uisfx.play('select');
-          requestAnimationFrame(() => this.redrawActiveTab());
+          this.scheduleRedraw();
         }
       });
     });
 
-    this.presetSelect.addEventListener('change', () => {
+    this.presetSelect?.addEventListener('change', () => {
       const next = this.presetSelect.value as LssPresetId;
+      if (!PRESET_IDS.has(next)) return;
       this.applyPresetDefaults(next);
       this.scheduleFetch(true);
     });
 
-    this.baryonSelect.addEventListener('change', () => {
-      this.baryonModel = this.baryonSelect.value as BaryonModelId;
+    this.baryonSelect?.addEventListener('change', () => {
+      const next = this.baryonSelect.value as BaryonModelId;
+      if (!BARYON_MODEL_IDS.has(next)) return;
+      this.baryonModel = next;
       this.scheduleFetch(true);
     });
 
-    const bindSlider = (key: string, setter: (v: number) => void, fmt: (v: number) => string): void => {
+    const bindSlider = (
+      key: keyof typeof SLIDER_BOUNDS,
+      setter: (v: number) => void,
+      fmt: (v: number) => string,
+    ): void => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       const label = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
       if (!input || !label) return;
+      const bounds = SLIDER_BOUNDS[key];
       input.addEventListener('input', () => {
-        const v = Number(input.value);
+        const raw = Number(input.value);
+        if (!Number.isFinite(raw)) return;
+        const v = clampFinite(raw, bounds.min, bounds.max, bounds.fallback);
         setter(v);
         label.textContent = fmt(v);
         this.scheduleFetch(false);
@@ -934,28 +1053,29 @@ export class LssBaoModal {
   }
 
   private applyPresetDefaults(preset: LssPresetId): void {
+    if (!PRESET_IDS.has(preset)) return;
     this.preset = preset;
     const d = PRESET_LOCAL_DEFAULTS[preset];
     this.baryonModel = d.baryon;
-    this.hParam = d.h;
-    this.omegaM = d.om;
-    this.omegaB = d.ob;
-    this.sigma8 = d.s8;
-    this.w0 = d.w0;
-    this.wa = d.wa;
-    this.z = d.z;
-    this.biasB1 = d.b1;
-    this.sigmaVKms = d.sv;
+    this.hParam = clampFinite(d.h, SLIDER_BOUNDS.h.min, SLIDER_BOUNDS.h.max, SLIDER_BOUNDS.h.fallback);
+    this.omegaM = clampFinite(d.om, SLIDER_BOUNDS.om.min, SLIDER_BOUNDS.om.max, SLIDER_BOUNDS.om.fallback);
+    this.omegaB = clampFinite(d.ob, SLIDER_BOUNDS.ob.min, SLIDER_BOUNDS.ob.max, SLIDER_BOUNDS.ob.fallback);
+    this.sigma8 = clampFinite(d.s8, SLIDER_BOUNDS.s8.min, SLIDER_BOUNDS.s8.max, SLIDER_BOUNDS.s8.fallback);
+    this.w0 = clampFinite(d.w0, SLIDER_BOUNDS.w0.min, SLIDER_BOUNDS.w0.max, SLIDER_BOUNDS.w0.fallback);
+    this.wa = clampFinite(d.wa, SLIDER_BOUNDS.wa.min, SLIDER_BOUNDS.wa.max, SLIDER_BOUNDS.wa.fallback);
+    this.z = clampFinite(d.z, SLIDER_BOUNDS.z.min, SLIDER_BOUNDS.z.max, SLIDER_BOUNDS.z.fallback);
+    this.biasB1 = clampFinite(d.b1, SLIDER_BOUNDS.b1.min, SLIDER_BOUNDS.b1.max, SLIDER_BOUNDS.b1.fallback);
+    this.sigmaVKms = clampFinite(d.sv, SLIDER_BOUNDS.sv.min, SLIDER_BOUNDS.sv.max, SLIDER_BOUNDS.sv.fallback);
     this.syncControlsFromState();
   }
 
   private syncControlsFromState(): void {
-    this.presetSelect.value = this.preset;
-    this.baryonSelect.value = this.baryonModel;
+    if (this.presetSelect) this.presetSelect.value = this.preset;
+    if (this.baryonSelect) this.baryonSelect.value = this.baryonModel;
 
     const setS = (key: string, val: number, text: string): void => {
-      const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
-      const label = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
+      const input = this.el?.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
+      const label = this.el?.querySelector<HTMLElement>(`[data-val="${key}"]`);
       if (input) input.value = String(val);
       if (label) label.textContent = text;
     };
@@ -972,31 +1092,37 @@ export class LssBaoModal {
   }
 
   private syncTabButtons(): void {
+    if (typeof this.el?.querySelectorAll !== 'function') return;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const active = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', active);
+      panel.hidden = !active;
     });
   }
 
   private buildRequestPayload(): Record<string, unknown> {
+    const safePreset = PRESET_IDS.has(this.preset) ? this.preset : 'planck18_tng300';
+    const safeBaryon = BARYON_MODEL_IDS.has(this.baryonModel) ? this.baryonModel : 'tng300';
     return {
-      preset: this.preset,
-      baryon_model: this.baryonModel,
-      h: this.hParam,
-      omega_m: this.omegaM,
-      omega_b: this.omegaB,
-      sigma8: this.sigma8,
-      w0: this.w0,
-      wa: this.wa,
-      z: this.z,
-      bias_b1: this.biasB1,
-      sigma_v_kms: this.sigmaVKms,
+      preset: safePreset,
+      baryon_model: safeBaryon,
+      h: clampFinite(this.hParam, SLIDER_BOUNDS.h.min, SLIDER_BOUNDS.h.max, SLIDER_BOUNDS.h.fallback),
+      omega_m: clampFinite(this.omegaM, SLIDER_BOUNDS.om.min, SLIDER_BOUNDS.om.max, SLIDER_BOUNDS.om.fallback),
+      omega_b: clampFinite(this.omegaB, SLIDER_BOUNDS.ob.min, SLIDER_BOUNDS.ob.max, SLIDER_BOUNDS.ob.fallback),
+      sigma8: clampFinite(this.sigma8, SLIDER_BOUNDS.s8.min, SLIDER_BOUNDS.s8.max, SLIDER_BOUNDS.s8.fallback),
+      w0: clampFinite(this.w0, SLIDER_BOUNDS.w0.min, SLIDER_BOUNDS.w0.max, SLIDER_BOUNDS.w0.fallback),
+      wa: clampFinite(this.wa, SLIDER_BOUNDS.wa.min, SLIDER_BOUNDS.wa.max, SLIDER_BOUNDS.wa.fallback),
+      z: clampFinite(this.z, SLIDER_BOUNDS.z.min, SLIDER_BOUNDS.z.max, SLIDER_BOUNDS.z.fallback),
+      bias_b1: clampFinite(this.biasB1, SLIDER_BOUNDS.b1.min, SLIDER_BOUNDS.b1.max, SLIDER_BOUNDS.b1.fallback),
+      sigma_v_kms: clampFinite(this.sigmaVKms, SLIDER_BOUNDS.sv.min, SLIDER_BOUNDS.sv.max, SLIDER_BOUNDS.sv.fallback),
       n_k: 140,
       rsd_grid_size: 56,
     };
   }
 
   private scheduleFetch(immediate: boolean): void {
+    if (this.destroyed) return;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
@@ -1006,7 +1132,9 @@ export class LssBaoModal {
     } else {
       this.fetchTimer = window.setTimeout(() => {
         this.fetchTimer = null;
-        void this.fetchAnalysis();
+        if (!this.destroyed && this.openFlag) {
+          void this.fetchAnalysis();
+        }
       }, 95);
     }
   }
@@ -1049,7 +1177,8 @@ export class LssBaoModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
-    this.statusEl.textContent = 'Computing...';
+    if (this.destroyed) return;
+    if (this.statusEl) this.statusEl.textContent = 'Computing...';
     if (!this.data) {
       this.renderColdSkeletons();
     }
@@ -1058,39 +1187,61 @@ export class LssBaoModal {
       tasks.push(this.fetchBenchmarks());
     }
     await Promise.all(tasks);
+    if (this.destroyed || !this.openFlag) return;
     this.updateTables();
     this.redrawActiveTab();
   }
 
   private async fetchBenchmarks(): Promise<void> {
+    if (this.destroyed) return;
     this.benchAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
+    const seq = (this.benchSeq = (this.benchSeq ?? 0) + 1);
     try {
       const resp = await fetch(`${API_BASE}/api/lss/benchmarks`, { signal: ctrl.signal });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const bench = (await resp.json()) as LssBenchmarksBundle;
-      if (ctrl.signal.aborted) return;
-      this.benchmarks = bench;
+      if (!resp.ok) throw new Error(await readHttpError(resp));
+      const raw = (await resp.json()) as unknown;
+      if (ctrl.signal.aborted || seq !== this.benchSeq || this.destroyed || !this.openFlag) return;
+      if (!raw || typeof raw !== 'object') throw new Error('Invalid benchmarks response');
+      const bench = raw as Partial<LssBenchmarksBundle>;
+      this.benchmarks = {
+        presets: Array.isArray(bench.presets) ? bench.presets : [],
+        baryon_models: Array.isArray(bench.baryon_models) ? bench.baryon_models : [],
+        desi_bao_points: Array.isArray(bench.desi_bao_points) ? bench.desi_bao_points : [],
+        fsigma8_points: Array.isArray(bench.fsigma8_points) ? bench.fsigma8_points : [],
+        planck18_rd_mpc: isFiniteNum(bench.planck18_rd_mpc) ? bench.planck18_rd_mpc : 147.09,
+        planck18_rd_err_mpc: isFiniteNum(bench.planck18_rd_err_mpc) ? bench.planck18_rd_err_mpc : 0.26,
+      };
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError') return;
-      if (!this.benchmarks) {
-        const msg = escapeHtml(String(err));
-        this.baryonTableBodyEl.innerHTML = `<tr><td colspan="7">${msg}</td></tr>`;
-        this.desiTableBodyEl.innerHTML = `<tr><td colspan="9">${msg}</td></tr>`;
+      if (
+        ctrl.signal.aborted ||
+        seq !== this.benchSeq ||
+        this.destroyed ||
+        !this.openFlag ||
+        (err as { name?: string })?.name === 'AbortError'
+      ) {
+        return;
       }
-      this.opts.onNotify?.('LSS benchmarks unavailable', String(err));
+      const errText = formatErrorText(err);
+      if (!this.benchmarks) {
+        const msg = escapeHtml(errText);
+        if (this.baryonTableBodyEl) this.baryonTableBodyEl.innerHTML = `<tr><td colspan="7">${msg}</td></tr>`;
+        if (this.desiTableBodyEl) this.desiTableBodyEl.innerHTML = `<tr><td colspan="9">${msg}</td></tr>`;
+      }
+      this.opts?.onNotify?.('LSS benchmarks unavailable', errText);
     } finally {
       if (this.benchAbortCtrl === ctrl) this.benchAbortCtrl = null;
     }
   }
 
   private async fetchAnalysis(): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Solving...';
+    if (this.statusEl) this.statusEl.textContent = 'Solving...';
     try {
       const resp = await fetch(`${API_BASE}/api/lss/analyze`, {
         method: 'POST',
@@ -1098,108 +1249,150 @@ export class LssBaoModal {
         signal: ctrl.signal,
         body: JSON.stringify(this.buildRequestPayload()),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = (await resp.json()) as LssBaoResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      this.data = json;
-      this.statusEl.textContent = `z = ${json.z.toFixed(2)}, ${json.elapsed_ms.toFixed(1)} ms`;
+      if (!resp.ok) throw new Error(await readHttpError(resp));
+      const raw = (await resp.json()) as unknown;
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.destroyed || !this.openFlag) return;
+      if (!raw || typeof raw !== 'object') throw new Error('Invalid analysis response');
+      const json = raw as LssBaoResult;
+      const normalized: LssBaoResult = {
+        ...json,
+        pk_spectrum: Array.isArray(json.pk_spectrum) ? json.pk_spectrum : [],
+        rsd_k_axes_hmpc: Array.isArray(json.rsd_k_axes_hmpc) ? json.rsd_k_axes_hmpc : [],
+        rsd_2d_pk: Array.isArray(json.rsd_2d_pk) ? json.rsd_2d_pk : [],
+        rsd_2d_log10_pk: Array.isArray(json.rsd_2d_log10_pk) ? json.rsd_2d_log10_pk : [],
+        xi_profile: Array.isArray(json.xi_profile) ? json.xi_profile : [],
+        growth_curve: Array.isArray(json.growth_curve) ? json.growth_curve : [],
+        hmf_curve: Array.isArray(json.hmf_curve) ? json.hmf_curve : [],
+      };
+      this.data = normalized;
+      if (this.statusEl) {
+        this.statusEl.textContent = `z = ${safeFixed(normalized.z, 2)}, ${safeFixed(normalized.elapsed_ms, 1)} ms`;
+      }
       this.updateKpis();
       this.updateBadges();
       this.updateTables();
       this.redrawActiveTab();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
-      this.statusEl.textContent = 'Error';
-      if (!this.data) {
-        const msg = escapeHtml(String(err));
-        this.kpiStripEl.innerHTML = `<div class="lss-kpi" style="grid-column:1/-1"><div class="lss-kpi-label">Status</div><div class="lss-kpi-sub">${msg}</div></div>`;
-        this.baryonTableBodyEl.innerHTML = `<tr><td colspan="7">${msg}</td></tr>`;
-        this.rsdTableBodyEl.innerHTML = `<tr><td colspan="4">${msg}</td></tr>`;
-        this.desiTableBodyEl.innerHTML = `<tr><td colspan="9">${msg}</td></tr>`;
-        this.hmfTableBodyEl.innerHTML = `<tr><td colspan="8">${msg}</td></tr>`;
+      if (
+        ctrl.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError' ||
+        seq !== this.reqSeq ||
+        this.destroyed ||
+        !this.openFlag
+      ) {
+        return;
       }
-      this.opts.onNotify?.('LSS / BAO analysis failed', String(err));
+      const errText = formatErrorText(err);
+      if (this.statusEl) this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        const msg = escapeHtml(errText);
+        if (this.kpiStripEl) {
+          this.kpiStripEl.innerHTML = `<div class="lss-kpi" style="grid-column:1/-1"><div class="lss-kpi-label">Status</div><div class="lss-kpi-sub">${msg}</div></div>`;
+        }
+        if (this.baryonTableBodyEl) this.baryonTableBodyEl.innerHTML = `<tr><td colspan="7">${msg}</td></tr>`;
+        if (this.rsdTableBodyEl) this.rsdTableBodyEl.innerHTML = `<tr><td colspan="4">${msg}</td></tr>`;
+        if (this.desiTableBodyEl) this.desiTableBodyEl.innerHTML = `<tr><td colspan="9">${msg}</td></tr>`;
+        if (this.hmfTableBodyEl) this.hmfTableBodyEl.innerHTML = `<tr><td colspan="8">${msg}</td></tr>`;
+      }
+      this.opts?.onNotify?.('LSS / BAO analysis failed', errText);
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async runExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed || !EXPORT_FORMATS.has(format)) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/lss/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildRequestPayload(),
         }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const payload = (await resp.json()) as { filename: string; content: string; format: string };
+      if (!resp.ok) throw new Error(await readHttpError(resp));
+      const payload = (await resp.json()) as Partial<{ filename: string; content: string; format: string }> | null;
+      if (ctrl.signal.aborted || this.destroyed) return;
+      if (!payload || typeof payload.content !== 'string') {
+        throw new Error('Export returned empty content');
+      }
+      const ext = format === 'csv' ? 'csv' : format === 'latex' ? 'tex' : 'bib';
+      const safeFilename = sanitizeExportFilename(payload.filename, `halosight_lss_bao.${ext}`);
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
           : format === 'latex'
             ? 'application/x-tex;charset=utf-8'
             : 'application/x-bibtex;charset=utf-8';
-      downloadTextFile(payload.content, payload.filename, mime);
-      this.opts.onNotify?.(`Exported ${payload.filename}`, `${payload.format.toUpperCase()} ready`);
+      downloadTextFile(payload.content, safeFilename, mime);
+      const labelFmt = (typeof payload.format === 'string' && payload.format.trim() ? payload.format : format).toUpperCase();
+      this.opts?.onNotify?.(`Exported ${safeFilename}`, `${labelFmt} ready`);
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if (ctrl.signal.aborted || this.destroyed || (err as { name?: string })?.name === 'AbortError') return;
+      this.opts?.onNotify?.('Export failed', formatErrorText(err));
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private updateBadges(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || typeof this.el?.querySelector !== 'function') return;
     const setBadge = (slot: string, html: string): void => {
       const el = this.el.querySelector(`[data-slot="${slot}"]`);
       if (el) el.innerHTML = html;
     };
-    setBadge('pk-badge', `<i>z</i> = ${d.z.toFixed(2)}, <i>k</i><sub>eq</sub> = ${d.k_eq_hmpc.toFixed(4)} <i>h</i> Mpc<sup>−1</sup>`);
-    setBadge('sbary-badge', `${escapeHtml(d.baryon_model_label)}, <i>S</i>(1) = ${d.s_bary_k1.toFixed(3)}`);
-    setBadge('rsd2d-badge', `<i>b</i><sub>1</sub> = ${d.bias_b1.toFixed(2)}, <i>σ</i><sub>v</sub> = ${Math.round(d.sigma_v_kms)} km/s`);
-    setBadge('rsdmult-badge', `<i>f</i>(<i>z</i>) = ${d.growth_f_z.toFixed(3)}, <i>σ</i><sub>p</sub> = ${d.sigma_p_hmpc.toFixed(2)} <i>h</i><sup>−1</sup> Mpc`);
-    setBadge('xi-badge', `<i>r</i><sub>BAO</sub> = ${d.r_bao_peak_hmpc.toFixed(1)} <i>h</i><sup>−1</sup> Mpc`);
-    setBadge('fs8-badge', `<i>fσ</i><sub>8</sub>(<i>z</i>) = ${d.fsigma8_z.toFixed(3)}, χ<sup>2</sup> = ${d.chi2_fsigma8.toFixed(1)}/${d.ndof_fsigma8}`);
-    setBadge('hmf-badge', `<i>z</i> = ${d.z.toFixed(2)} vs. <i>z</i> = 0`);
-    setBadge('bias-badge', `<i>b</i><sub>1</sub> = ${d.bias_b1.toFixed(2)}, <i>S</i><sub>8</sub> = ${d.s8_param.toFixed(3)}`);
+    const rawBaryonLbl = typeof d.baryon_model_label === 'string' ? d.baryon_model_label.trim() : '';
+    const baryonLbl = rawBaryonLbl || (d.baryon_model_id === 'dmo' ? 'DMO' : 'Hydro');
+    setBadge('pk-badge', `<i>z</i> = ${safeFixed(d.z, 2)}, <i>k</i><sub>eq</sub> = ${safeFixed(d.k_eq_hmpc, 4)} <i>h</i> Mpc<sup>−1</sup>`);
+    setBadge('sbary-badge', `${escapeHtml(baryonLbl)}, <i>S</i>(1) = ${safeFixed(d.s_bary_k1, 3)}`);
+    setBadge('rsd2d-badge', `<i>b</i><sub>1</sub> = ${safeFixed(d.bias_b1, 2)}, <i>σ</i><sub>v</sub> = ${safeRoundText(d.sigma_v_kms)} km/s`);
+    setBadge('rsdmult-badge', `<i>f</i>(<i>z</i>) = ${safeFixed(d.growth_f_z, 3)}, <i>σ</i><sub>p</sub> = ${safeFixed(d.sigma_p_hmpc, 2)} <i>h</i><sup>−1</sup> Mpc`);
+    setBadge('xi-badge', `<i>r</i><sub>BAO</sub> = ${safeFixed(d.r_bao_peak_hmpc, 1)} <i>h</i><sup>−1</sup> Mpc`);
+    setBadge('fs8-badge', `<i>fσ</i><sub>8</sub>(<i>z</i>) = ${safeFixed(d.fsigma8_z, 3)}, χ<sup>2</sup> = ${safeFixed(d.chi2_fsigma8, 1)}/${safeIntText(d.ndof_fsigma8)}`);
+    setBadge('hmf-badge', `<i>z</i> = ${safeFixed(d.z, 2)} vs. <i>z</i> = 0`);
+    setBadge('bias-badge', `<i>b</i><sub>1</sub> = ${safeFixed(d.bias_b1, 2)}, <i>S</i><sub>8</sub> = ${safeFixed(d.s8_param, 3)}`);
   }
 
   private updateKpis(): void {
     const d = this.data;
-    if (!d) return;
-    const suppressPct = ((1.0 - d.s_bary_k1) * 100).toFixed(1);
+    if (!d || !this.kpiStripEl) return;
+    const suppressPct = isFiniteNum(d.s_bary_k1) ? `${((1.0 - d.s_bary_k1) * 100).toFixed(1)}%` : '—';
     const items = [
       {
         label: 'Sound Horizon <i>r</i><sub>d</sub>',
-        val: `${d.r_d_mpc.toFixed(2)} Mpc`,
-        sub: `${d.r_d_hmpc.toFixed(1)} <i>h</i><sup>−1</sup> Mpc, <i>z</i><sub>d</sub> = ${Math.round(d.z_drag)}`,
+        val: `${safeFixed(d.r_d_mpc, 2)} Mpc`,
+        sub: `${safeFixed(d.r_d_hmpc, 1)} <i>h</i><sup>−1</sup> Mpc, <i>z</i><sub>d</sub> = ${safeRoundText(d.z_drag)}`,
       },
       {
         label: 'Growth Rate <i>fσ</i><sub>8</sub>(<i>z</i>)',
-        val: `${d.fsigma8_z.toFixed(4)}`,
-        sub: `<i>f</i> = ${d.growth_f_z.toFixed(3)}, <i>D</i> = ${d.growth_d_z.toFixed(3)}`,
+        val: `${safeFixed(d.fsigma8_z, 4)}`,
+        sub: `<i>f</i> = ${safeFixed(d.growth_f_z, 3)}, <i>D</i> = ${safeFixed(d.growth_d_z, 3)}`,
       },
       {
         label: 'BAO Peak <i>r</i><sub>BAO</sub>',
-        val: `${d.r_bao_peak_hmpc.toFixed(1)} <i>h</i><sup>−1</sup> Mpc`,
-        sub: `<i>D</i><sub>V</sub>/<i>r</i><sub>d</sub> = ${d.dv_over_rd.toFixed(2)}, <i>D</i><sub>M</sub>/<i>r</i><sub>d</sub> = ${d.dm_over_rd.toFixed(2)}`,
+        val: `${safeFixed(d.r_bao_peak_hmpc, 1)} <i>h</i><sup>−1</sup> Mpc`,
+        sub: `<i>D</i><sub>V</sub>/<i>r</i><sub>d</sub> = ${safeFixed(d.dv_over_rd, 2)}, <i>D</i><sub>M</sub>/<i>r</i><sub>d</sub> = ${safeFixed(d.dm_over_rd, 2)}`,
       },
       {
         label: 'AP Dilations <i>α</i><sub>⊥</sub> / <i>α</i><sub>∥</sub>',
-        val: `${d.alpha_perp.toFixed(3)} / ${d.alpha_parallel.toFixed(3)}`,
-        sub: `<i>α</i><sub>iso</sub> = ${d.alpha_iso.toFixed(3)}, <i>S</i><sub>8</sub> = ${d.s8_param.toFixed(3)}`,
+        val: `${safeFixed(d.alpha_perp, 3)} / ${safeFixed(d.alpha_parallel, 3)}`,
+        sub: `<i>α</i><sub>iso</sub> = ${safeFixed(d.alpha_iso, 3)}, <i>S</i><sub>8</sub> = ${safeFixed(d.s8_param, 3)}`,
       },
       {
         label: 'Baryon Suppression <i>S</i><sub>bary</sub>(1)',
-        val: `${d.s_bary_k1.toFixed(3)} (${suppressPct}%)`,
-        sub: `min ${d.s_bary_min.toFixed(3)} @ ${d.k_s_bary_min_hmpc.toFixed(1)} <i>h</i> Mpc<sup>−1</sup>`,
+        val: `${safeFixed(d.s_bary_k1, 3)} (${suppressPct})`,
+        sub: `min ${safeFixed(d.s_bary_min, 3)} @ ${safeFixed(d.k_s_bary_min_hmpc, 1)} <i>h</i> Mpc<sup>−1</sup>`,
       },
       {
         label: 'DESI Y1 BAO χ<sup>2</sup>',
-        val: `${d.chi2_desi_bao.toFixed(1)} / ${d.ndof_desi_bao}`,
-        sub: `<i>fσ</i><sub>8</sub> χ<sup>2</sup> = ${d.chi2_fsigma8.toFixed(1)} / ${d.ndof_fsigma8}`,
+        val: `${safeFixed(d.chi2_desi_bao, 1)} / ${safeIntText(d.ndof_desi_bao)}`,
+        sub: `<i>fσ</i><sub>8</sub> χ<sup>2</sup> = ${safeFixed(d.chi2_fsigma8, 1)} / ${safeIntText(d.ndof_fsigma8)}`,
       },
     ];
 
@@ -1221,17 +1414,18 @@ export class LssBaoModal {
     if (!d) return;
 
     // 1. Baryon models comparison table (clickable rows)
-    if (bm) {
-      this.baryonTableBodyEl.innerHTML = bm.baryon_models
+    if (bm && this.baryonTableBodyEl) {
+      const models = Array.isArray(bm.baryon_models) ? bm.baryon_models : [];
+      this.baryonTableBodyEl.innerHTML = models
         .map((m) => {
           const active = m.id === d.baryon_model_id;
           return `
-          <tr class="lss-row-click ${active ? 'lss-row-highlight' : ''}" data-baryon-row="${escapeHtml(m.id)}" data-cursor="pointer">
+          <tr class="lss-row-click ${active ? 'lss-row-highlight' : ''}" data-baryon-row="${escapeHtml(m.id)}" data-cursor="pointer" tabindex="0">
             <td><strong>${escapeHtml(m.label)}</strong></td>
             <td>${escapeHtml(m.suite)}</td>
-            <td class="mono">${m.s_bary_k1_z0.toFixed(3)}</td>
-            <td class="mono">${m.s_bary_min_z0.toFixed(3)}</td>
-            <td class="mono">${m.k_min_hmpc.toFixed(2)} <i>h</i> Mpc<sup>−1</sup></td>
+            <td class="mono">${safeFixed(m.s_bary_k1_z0, 3)}</td>
+            <td class="mono">${safeFixed(m.s_bary_min_z0, 3)}</td>
+            <td class="mono">${safeFixed(m.k_min_hmpc, 2)} <i>h</i> Mpc<sup>−1</sup></td>
             <td>${escapeHtml(m.description)}</td>
             <td>${escapeHtml(m.citation)}</td>
           </tr>`;
@@ -1239,75 +1433,93 @@ export class LssBaoModal {
         .join('');
 
       this.baryonTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-baryon-row]').forEach((row) => {
-        row.addEventListener('click', () => {
+        const activate = (): void => {
           const id = row.dataset.baryonRow as BaryonModelId;
-          if (id && id !== this.baryonModel) {
+          if (id && BARYON_MODEL_IDS.has(id) && id !== this.baryonModel) {
             this.baryonModel = id;
-            this.baryonSelect.value = id;
+            if (this.baryonSelect) this.baryonSelect.value = id;
             uisfx.play('select');
             this.scheduleFetch(true);
+          }
+        };
+        row.addEventListener('click', activate);
+        row.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            activate();
           }
         });
       });
     }
 
     // 2. RSD & AP diagnostics table
-    const rsdRows: Array<[string, string, string, string]> = [
-      [
-        'Hubble Expansion Rate',
-        '<i>H</i>(<i>z</i>), <i>D</i><sub>H</sub>(<i>z</i>)',
-        `${d.h_z_kms_mpc.toFixed(2)} km s<sup>−1</sup> Mpc<sup>−1</sup>, ${d.d_h_mpc.toFixed(1)} Mpc`,
-        'Radial BAO ruler scale <i>D</i><sub>H</sub>/<i>r</i><sub>d</sub> = ' + d.dh_over_rd.toFixed(2),
-      ],
-      [
-        'Comoving & Angular Distances',
-        '<i>D</i><sub>M</sub>(<i>z</i>), <i>D</i><sub>A</sub>(<i>z</i>)',
-        `${d.d_m_mpc.toFixed(1)} Mpc, ${d.d_a_mpc.toFixed(1)} Mpc`,
-        'Transverse BAO ruler scale <i>D</i><sub>M</sub>/<i>r</i><sub>d</sub> = ' + d.dm_over_rd.toFixed(2),
-      ],
-      [
-        'Alcock–Paczynski Factors',
-        '<i>α</i><sub>⊥</sub>, <i>α</i><sub>∥</sub>, <i>F</i><sub>AP</sub>',
-        `${d.alpha_perp.toFixed(4)}, ${d.alpha_parallel.toFixed(4)}, ${d.f_ap.toFixed(3)}`,
-        'Geometric distortion relative to fiducial Planck18 ΛCDM',
-      ],
-      [
-        'Kaiser Linear Parameter',
-        '<i>β</i> = <i>f</i> / <i>b</i><sub>1</sub>, <i>γ</i><sub>eff</sub>',
-        `${(d.growth_f_z / Math.max(0.1, d.bias_b1)).toFixed(4)}, ${d.growth_gamma_eff.toFixed(3)}`,
-        'Linear quadrupole-to-monopole anisotropy amplitude (GR ΛCDM ≈ 0.545)',
-      ],
-      [
-        'Finger-of-God Scale',
-        '<i>σ</i><sub>p</sub>, <i>k</i><sub>FoG</sub>',
-        `${d.sigma_p_hmpc.toFixed(2)} <i>h</i><sup>−1</sup> Mpc, ${(Math.SQRT2 / Math.max(0.05, d.sigma_p_hmpc)).toFixed(2)} <i>h</i> Mpc<sup>−1</sup>`,
-        'Small-scale virial elongation scale where quadrupole <i>P</i><sub>2</sub>(<i>k</i>) flips negative',
-      ],
-      [
-        'Nonlinear & Equality Scales',
-        '<i>k</i><sub>eq</sub>, <i>k</i><sub>NL</sub>, <i>σ</i><sub>8</sub> check',
-        `${d.k_eq_hmpc.toFixed(4)}, ${d.k_nl_hmpc.toFixed(3)} <i>h</i> Mpc<sup>−1</sup>, ${d.sigma8_check.toFixed(4)}`,
-        'Matter-radiation equality turnover, Halofit <i>k</i><sub>σ</sub>, and exact <i>σ</i><sub>8</sub> normalization check',
-      ],
-    ];
-    this.rsdTableBodyEl.innerHTML = rsdRows
-      .map(
-        ([name, sym, val, desc]) => `
+    if (this.rsdTableBodyEl) {
+      const betaVal =
+        isFiniteNum(d.growth_f_z) && isFiniteNum(d.bias_b1)
+          ? d.growth_f_z / Math.max(0.1, d.bias_b1)
+          : Number.NaN;
+      const kFogVal = isFiniteNum(d.sigma_p_hmpc) ? Math.SQRT2 / Math.max(0.05, d.sigma_p_hmpc) : Number.NaN;
+      const rsdRows: Array<[string, string, string, string]> = [
+        [
+          'Hubble Expansion Rate',
+          '<i>H</i>(<i>z</i>), <i>D</i><sub>H</sub>(<i>z</i>)',
+          `${safeFixed(d.h_z_kms_mpc, 2)} km s<sup>−1</sup> Mpc<sup>−1</sup>, ${safeFixed(d.d_h_mpc, 1)} Mpc`,
+          `Radial BAO ruler scale <i>D</i><sub>H</sub>/<i>r</i><sub>d</sub> = ${safeFixed(d.dh_over_rd, 2)}`,
+        ],
+        [
+          'Comoving & Angular Distances',
+          '<i>D</i><sub>M</sub>(<i>z</i>), <i>D</i><sub>A</sub>(<i>z</i>)',
+          `${safeFixed(d.d_m_mpc, 1)} Mpc, ${safeFixed(d.d_a_mpc, 1)} Mpc`,
+          `Transverse BAO ruler scale <i>D</i><sub>M</sub>/<i>r</i><sub>d</sub> = ${safeFixed(d.dm_over_rd, 2)}`,
+        ],
+        [
+          'Alcock–Paczynski Factors',
+          '<i>α</i><sub>⊥</sub>, <i>α</i><sub>∥</sub>, <i>F</i><sub>AP</sub>',
+          `${safeFixed(d.alpha_perp, 4)}, ${safeFixed(d.alpha_parallel, 4)}, ${safeFixed(d.f_ap, 3)}`,
+          'Geometric distortion relative to fiducial Planck18 ΛCDM',
+        ],
+        [
+          'Kaiser Linear Parameter',
+          '<i>β</i> = <i>f</i> / <i>b</i><sub>1</sub>, <i>γ</i><sub>eff</sub>',
+          `${safeFixed(betaVal, 4)}, ${safeFixed(d.growth_gamma_eff, 3)}`,
+          'Linear quadrupole-to-monopole anisotropy amplitude (GR ΛCDM ≈ 0.545)',
+        ],
+        [
+          'Finger-of-God Scale',
+          '<i>σ</i><sub>p</sub>, <i>k</i><sub>FoG</sub>',
+          `${safeFixed(d.sigma_p_hmpc, 2)} <i>h</i><sup>−1</sup> Mpc, ${safeFixed(kFogVal, 2)} <i>h</i> Mpc<sup>−1</sup>`,
+          'Small-scale virial elongation scale where quadrupole <i>P</i><sub>2</sub>(<i>k</i>) flips negative',
+        ],
+        [
+          'Nonlinear & Equality Scales',
+          '<i>k</i><sub>eq</sub>, <i>k</i><sub>NL</sub>, <i>σ</i><sub>8</sub> check',
+          `${safeFixed(d.k_eq_hmpc, 4)}, ${safeFixed(d.k_nl_hmpc, 3)} <i>h</i> Mpc<sup>−1</sup>, ${safeFixed(d.sigma8_check, 4)}`,
+          'Matter-radiation equality turnover, Halofit <i>k</i><sub>σ</sub>, and exact <i>σ</i><sub>8</sub> normalization check',
+        ],
+      ];
+      this.rsdTableBodyEl.innerHTML = rsdRows
+        .map(
+          ([name, sym, val, desc]) => `
       <tr>
         <td><strong>${name}</strong></td>
         <td class="mono">${sym}</td>
         <td class="mono">${val}</td>
         <td>${desc}</td>
       </tr>`,
-      )
-      .join('');
+        )
+        .join('');
+    }
 
     // 3. DESI Y1 BAO benchmark comparison table (clickable rows jump to z_eff)
-    if (bm && d.growth_curve.length >= 2) {
+    if (bm && this.desiTableBodyEl && (!Array.isArray(d.growth_curve) || d.growth_curve.length < 2)) {
+      this.desiTableBodyEl.innerHTML = '<tr><td colspan="9">—</td></tr>';
+    } else if (bm && this.desiTableBodyEl && Array.isArray(d.growth_curve) && d.growth_curve.length >= 2) {
+      const desiPoints = Array.isArray(bm.desi_bao_points) ? bm.desi_bao_points : [];
       const interp = (zv: number, key: 'dm_over_rd' | 'dh_over_rd' | 'dv_over_rd'): number => {
-        if (typeof zv !== 'number' || !Number.isFinite(zv)) return Number.NaN;
-        const arr = d.growth_curve;
-        if (zv <= arr[0].z) return arr[0][key];
+        if (!isFiniteNum(zv)) return Number.NaN;
+        const arr = d.growth_curve.filter((pt) => isFiniteNum(pt.z) && isFiniteNum(pt[key]));
+        if (arr.length === 0) return Number.NaN;
+        if (arr.length === 1 || zv <= arr[0].z) return arr[0][key];
         if (zv >= arr[arr.length - 1].z) return arr[arr.length - 1][key];
         for (let i = 0; i < arr.length - 1; i++) {
           if (zv >= arr[i].z && zv <= arr[i + 1].z) {
@@ -1322,47 +1534,44 @@ export class LssBaoModal {
         val: number | null | undefined,
         err: number | null | undefined,
       ): string => {
-        if (typeof val !== 'number' || !Number.isFinite(val)) return '—';
-        if (typeof err === 'number' && Number.isFinite(err)) {
+        if (!isFiniteNum(val)) return '—';
+        if (isFiniteNum(err)) {
           return `${val.toFixed(2)} ± ${err.toFixed(2)}`;
         }
         return val.toFixed(2);
       };
 
-      this.desiTableBodyEl.innerHTML = bm.desi_bao_points
+      this.desiTableBodyEl.innerHTML = desiPoints
         .map((pt) => {
           const mDm = interp(pt.z_eff, 'dm_over_rd');
           const mDh = interp(pt.z_eff, 'dh_over_rd');
           const mDv = interp(pt.z_eff, 'dv_over_rd');
-          const near = Number.isFinite(pt.z_eff) && Math.abs(pt.z_eff - d.z) < 0.03;
+          const near = isFiniteNum(pt.z_eff) && isFiniteNum(d.z) && Math.abs(pt.z_eff - d.z) < 0.03;
           let residStr = '—';
           if (
-            typeof pt.dm_over_rd === 'number' &&
-            Number.isFinite(pt.dm_over_rd) &&
-            typeof pt.dm_over_rd_err === 'number' &&
-            Number.isFinite(pt.dm_over_rd_err) &&
+            isFiniteNum(pt.dm_over_rd) &&
+            isFiniteNum(pt.dm_over_rd_err) &&
             pt.dm_over_rd_err > 0 &&
-            Number.isFinite(mDm)
+            isFiniteNum(mDm)
           ) {
             const r = (mDm - pt.dm_over_rd) / pt.dm_over_rd_err;
             if (Number.isFinite(r)) {
               residStr = `${r >= 0 ? '+' : '−'}${Math.abs(r).toFixed(2)}σ`;
             }
           } else if (
-            typeof pt.dv_over_rd === 'number' &&
-            Number.isFinite(pt.dv_over_rd) &&
-            typeof pt.dv_over_rd_err === 'number' &&
-            Number.isFinite(pt.dv_over_rd_err) &&
+            isFiniteNum(pt.dv_over_rd) &&
+            isFiniteNum(pt.dv_over_rd_err) &&
             pt.dv_over_rd_err > 0 &&
-            Number.isFinite(mDv)
+            isFiniteNum(mDv)
           ) {
             const r = (mDv - pt.dv_over_rd) / pt.dv_over_rd_err;
             if (Number.isFinite(r)) {
               residStr = `${r >= 0 ? '+' : '−'}${Math.abs(r).toFixed(2)}σ`;
             }
           }
-          const zAttr =
-            typeof pt.z_eff === 'number' && Number.isFinite(pt.z_eff) ? ` data-desi-z="${pt.z_eff.toFixed(3)}" data-cursor="pointer"` : '';
+          const zAttr = isFiniteNum(pt.z_eff)
+            ? ` data-desi-z="${pt.z_eff.toFixed(3)}" data-cursor="pointer" tabindex="0"`
+            : '';
           const rowCls = `${zAttr ? 'lss-row-click ' : ''}${near ? 'lss-row-highlight' : ''}`.trim();
           return `
           <tr class="${rowCls}"${zAttr}>
@@ -1380,54 +1589,77 @@ export class LssBaoModal {
         .join('');
 
       this.desiTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-desi-z]').forEach((row) => {
-        row.addEventListener('click', () => {
+        const activate = (): void => {
           const rawZ = row.dataset.desiZ?.trim();
           if (!rawZ) return;
           const zNext = Number(rawZ);
           if (Number.isFinite(zNext)) {
-            this.z = zNext;
+            this.z = clampFinite(zNext, SLIDER_BOUNDS.z.min, SLIDER_BOUNDS.z.max, SLIDER_BOUNDS.z.fallback);
             this.syncControlsFromState();
             uisfx.play('select');
             this.scheduleFetch(true);
+          }
+        };
+        row.addEventListener('click', activate);
+        row.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            activate();
           }
         });
       });
     }
 
     // 4. Tinker+08/10 HMF & Bias benchmark table at key mass scales
-    const targets: Array<[string, number]> = [
-      ['Dwarf / ELG Halo', 11.5],
-      ['Milky Way / L* Halo', 12.0],
-      ['LRG / Massive Elliptical', 13.0],
-      ['Galaxy Group', 13.5],
-      ['Galaxy Cluster (Coma-class)', 14.0],
-      ['Rich Cluster (Euclid / eROSITA)', 14.5],
-      ['Massive Supercluster', 15.0],
-    ];
-    this.hmfTableBodyEl.innerHTML = targets
-      .map(([label, lmTarget]) => {
-        let best = d.hmf_curve[0];
-        let bestDist = Infinity;
-        for (const p of d.hmf_curve) {
-          const dist = Math.abs(p.log10_m_hmsun - lmTarget);
-          if (dist < bestDist) {
-            bestDist = dist;
-            best = p;
-          }
-        }
-        return `
+    if (this.hmfTableBodyEl) {
+      const hmfPoints = Array.isArray(d.hmf_curve)
+        ? d.hmf_curve.filter((p) => p && isFiniteNum(p.log10_m_hmsun))
+        : [];
+      if (hmfPoints.length === 0) {
+        this.hmfTableBodyEl.innerHTML = '<tr><td colspan="8">—</td></tr>';
+      } else {
+        const targets: Array<[string, number]> = [
+          ['Dwarf / ELG Halo', 11.5],
+          ['Milky Way / L* Halo', 12.0],
+          ['LRG / Massive Elliptical', 13.0],
+          ['Galaxy Group', 13.5],
+          ['Galaxy Cluster (Coma-class)', 14.0],
+          ['Rich Cluster (Euclid / eROSITA)', 14.5],
+          ['Massive Supercluster', 15.0],
+        ];
+        this.hmfTableBodyEl.innerHTML = targets
+          .map(([label, lmTarget]) => {
+            let best = hmfPoints[0];
+            let bestDist = Infinity;
+            for (const p of hmfPoints) {
+              const dist = Math.abs(p.log10_m_hmsun - lmTarget);
+              if (dist < bestDist) {
+                bestDist = dist;
+                best = p;
+              }
+            }
+            const dnStr = isFiniteNum(best.dn_dlog10m_z) ? fmtSci(best.dn_dlog10m_z) : '—';
+            const nGtStr = isFiniteNum(best.n_gt_m_z) ? fmtSci(best.n_gt_m_z) : '—';
+            const nSurveyStr = !isFiniteNum(best.n_survey_10gpc3)
+              ? '—'
+              : best.n_survey_10gpc3 >= 1
+                ? fmtSci(best.n_survey_10gpc3, 0)
+                : '&lt; 1';
+            return `
         <tr>
-          <td><strong>${label}</strong></td>
-          <td class="mono">${best.log10_m_hmsun.toFixed(2)}</td>
-          <td class="mono">${best.sigma_m_z.toFixed(3)}</td>
-          <td class="mono">${best.nu_z.toFixed(2)}</td>
-          <td class="mono">${fmtSci(best.dn_dlog10m_z)}</td>
-          <td class="mono">${fmtSci(best.n_gt_m_z)}</td>
-          <td class="mono">${best.n_survey_10gpc3 >= 1 ? fmtSci(best.n_survey_10gpc3, 0) : '&lt; 1'}</td>
-          <td class="mono">${best.bias_tinker10_z.toFixed(2)}</td>
+          <td><strong>${escapeHtml(label)}</strong></td>
+          <td class="mono">${safeFixed(best.log10_m_hmsun, 2)}</td>
+          <td class="mono">${safeFixed(best.sigma_m_z, 3)}</td>
+          <td class="mono">${safeFixed(best.nu_z, 2)}</td>
+          <td class="mono">${dnStr}</td>
+          <td class="mono">${nGtStr}</td>
+          <td class="mono">${nSurveyStr}</td>
+          <td class="mono">${safeFixed(best.bias_tinker10_z, 2)}</td>
         </tr>`;
-      })
-      .join('');
+          })
+          .join('');
+      }
+    }
   }
 
   private redrawActiveTab(): void {
@@ -1449,7 +1681,7 @@ export class LssBaoModal {
 
   private drawPkSpectrum(): void {
     const d = this.data;
-    if (!d || d.pk_spectrum.length < 4) return;
+    if (!d || !Array.isArray(d.pk_spectrum) || d.pk_spectrum.length < 4 || !this.pkCanvas) return;
     const setup = setupHiDpiCanvas(this.pkCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1461,6 +1693,7 @@ export class LssBaoModal {
     const pad = { l: 64, r: 18, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const lkMin = -3.0;
     const lkMax = 1.1;
@@ -1500,20 +1733,22 @@ export class LssBaoModal {
     }
 
     // k_eq vertical guide
-    const xEq = xOf(d.k_eq_hmpc);
-    if (xEq > pad.l + 8 && xEq < pad.l + pw - 8) {
-      ctx.save();
-      ctx.setLineDash([3, 3]);
-      ctx.strokeStyle = th.textMuted;
-      ctx.beginPath();
-      ctx.moveTo(xEq, pad.t);
-      ctx.lineTo(xEq, pad.t + ph);
-      ctx.stroke();
-      ctx.restore();
-      ctx.fillStyle = th.textMuted;
-      ctx.font = `500 9.5px ${UI_SANS}`;
-      ctx.textAlign = 'left';
-      drawMathText(ctx, 'k_eq', xEq + 5, pad.t + 14, { align: 'left', color: th.textMuted, size: 9.8 });
+    if (isFiniteNum(d.k_eq_hmpc) && d.k_eq_hmpc > 0) {
+      const xEq = xOf(d.k_eq_hmpc);
+      if (xEq > pad.l + 8 && xEq < pad.l + pw - 8) {
+        ctx.save();
+        ctx.setLineDash([3, 3]);
+        ctx.strokeStyle = th.textMuted;
+        ctx.beginPath();
+        ctx.moveTo(xEq, pad.t);
+        ctx.lineTo(xEq, pad.t + ph);
+        ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle = th.textMuted;
+        ctx.font = `500 9.5px ${UI_SANS}`;
+        ctx.textAlign = 'left';
+        drawMathText(ctx, 'k_eq', xEq + 5, pad.t + 14, { align: 'left', color: th.textMuted, size: 9.8 });
+      }
     }
 
     // Clip plot region for curves
@@ -1536,9 +1771,16 @@ export class LssBaoModal {
       let started = false;
       for (const pt of d.pk_spectrum) {
         const val = getter(pt);
-        if (val <= 0) continue;
+        if (!isFiniteNum(pt?.k_hmpc) || pt.k_hmpc <= 0 || !isFiniteNum(val) || val <= 0) {
+          started = false;
+          continue;
+        }
         const x = xOf(pt.k_hmpc);
         const y = yOf(val);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          started = false;
+          continue;
+        }
         if (!started) {
           ctx.moveTo(x, y);
           started = true;
@@ -1596,8 +1838,12 @@ export class LssBaoModal {
     ctx.restore();
 
     // Legend (bottom-left inside plot, cleanly away from high-P low-k peak)
+    const hydroTag =
+      d.baryon_model_id === 'dmo'
+        ? 'DMO'
+        : ((typeof d.baryon_model_label === 'string' && d.baryon_model_label.trim()) || 'Hydro').split(' ')[0];
     const legItems: Array<{ label: string; color: string; dash: number[] }> = [
-      { label: `P_hydro (${d.baryon_model_id === 'dmo' ? 'DMO' : d.baryon_model_label.split(' ')[0]})`, color: th.accent, dash: [] },
+      { label: `P_hydro (${hydroTag})`, color: th.accent, dash: [] },
       { label: 'P_NL (Halofit DMO)', color: th.violet, dash: [3, 2] },
       { label: 'P_lin (EH98 BAO)', color: th.cyan, dash: [] },
     ];
@@ -1630,7 +1876,7 @@ export class LssBaoModal {
 
   private drawBaryonicSuppression(): void {
     const d = this.data;
-    if (!d || d.pk_spectrum.length < 4) return;
+    if (!d || !Array.isArray(d.pk_spectrum) || d.pk_spectrum.length < 4 || !this.sbaryCanvas) return;
     const setup = setupHiDpiCanvas(this.sbaryCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1642,6 +1888,7 @@ export class LssBaoModal {
     const pad = { l: 58, r: 18, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const lkMin = -1.3; // k ~ 0.05
     const lkMax = 1.08; // k ~ 12
@@ -1720,9 +1967,17 @@ export class LssBaoModal {
       ctx.beginPath();
       let started = false;
       for (const pt of d.pk_spectrum) {
-        if (pt.k_hmpc < 0.05) continue;
+        const sVal = s.getter(pt);
+        if (!isFiniteNum(pt?.k_hmpc) || pt.k_hmpc < 0.05 || !isFiniteNum(sVal)) {
+          started = false;
+          continue;
+        }
         const x = xOf(pt.k_hmpc);
-        const y = yOf(s.getter(pt));
+        const y = yOf(sVal);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          started = false;
+          continue;
+        }
         if (!started) {
           ctx.moveTo(x, y);
           started = true;
@@ -1735,15 +1990,17 @@ export class LssBaoModal {
     }
 
     // Highlight k = 1 h/Mpc active marker
-    const xk1 = xOf(1.0);
-    const yk1 = yOf(d.s_bary_k1);
-    ctx.fillStyle = th.accent;
-    ctx.beginPath();
-    ctx.arc(xk1, yk1, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = th.panelBg;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
+    if (isFiniteNum(d.s_bary_k1)) {
+      const xk1 = xOf(1.0);
+      const yk1 = yOf(d.s_bary_k1);
+      ctx.fillStyle = th.accent;
+      ctx.beginPath();
+      ctx.arc(xk1, yk1, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = th.panelBg;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+    }
     ctx.restore();
 
     // Frame
@@ -1811,7 +2068,10 @@ export class LssBaoModal {
 
   private drawRsd2D(): void {
     const d = this.data;
-    if (!d || d.rsd_2d_log10_pk.length === 0) return;
+    if (!d || !Array.isArray(d.rsd_2d_log10_pk) || d.rsd_2d_log10_pk.length === 0 || !this.rsd2dCanvas) return;
+    const n = d.rsd_grid_size;
+    if (!Number.isInteger(n) || n < 2 || n > MAX_RSD_GRID_SIZE || d.rsd_2d_log10_pk.length < n * n) return;
+    const kMaxRsd = isFiniteNum(d.rsd_k_max_hmpc) && d.rsd_k_max_hmpc > 0 ? d.rsd_k_max_hmpc : 0.4;
     const setup = setupHiDpiCanvas(this.rsd2dCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1825,13 +2085,16 @@ export class LssBaoModal {
     const ox = pad.l + Math.floor((w - pad.l - pad.r - size) * 0.5);
     const oy = pad.t + Math.floor((h - pad.t - pad.b - size) * 0.5);
 
-    const n = d.rsd_grid_size;
     let vMin = Infinity;
     let vMax = -Infinity;
-    for (const v of d.rsd_2d_log10_pk) {
+    const total = n * n;
+    for (let i = 0; i < total; i++) {
+      const v = d.rsd_2d_log10_pk[i];
+      if (!isFiniteNum(v)) continue;
       if (v < vMin) vMin = v;
       if (v > vMax) vMax = v;
     }
+    if (!Number.isFinite(vMin) || !Number.isFinite(vMax)) return;
     const span = Math.max(0.5, vMax - vMin);
 
     // Render heatmap via offscreen ImageData
@@ -1845,6 +2108,7 @@ export class LssBaoModal {
         const py = n - 1 - iy; // k_par increases upward
         for (let ix = 0; ix < n; ix++) {
           const val = d.rsd_2d_log10_pk[iy * n + ix];
+          if (!isFiniteNum(val)) continue;
           const t = (val - vMin) / span;
           const [r, g, b] = rsdHeatmapRgb(t);
           const offIdx = (py * n + ix) * 4;
@@ -1876,10 +2140,15 @@ export class LssBaoModal {
           const v10 = d.rsd_2d_log10_pk[iy * n + ix + 1];
           const v01 = d.rsd_2d_log10_pk[(iy + 1) * n + ix];
           const v11 = d.rsd_2d_log10_pk[(iy + 1) * n + ix + 1];
+          if (!isFiniteNum(v00) || !isFiniteNum(v10) || !isFiniteNum(v01) || !isFiniteNum(v11)) {
+            continue;
+          }
           const pts: Array<[number, number]> = [];
           const interpEdge = (a: number, b: number, x0: number, y0: number, x1: number, y1: number): void => {
             if ((a < lvl && b >= lvl) || (b < lvl && a >= lvl)) {
-              const t = (lvl - a) / (b - a);
+              const denom = b - a;
+              if (Math.abs(denom) < 1e-12) return;
+              const t = (lvl - a) / denom;
               pts.push([x0 + t * (x1 - x0), y0 + t * (y1 - y0)]);
             }
           };
@@ -1904,7 +2173,7 @@ export class LssBaoModal {
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.30)';
     ctx.setLineDash([3, 3]);
     for (const kr of [0.1, 0.2, 0.3]) {
-      const rPx = (kr / d.rsd_k_max_hmpc) * size;
+      const rPx = (kr / kMaxRsd) * size;
       ctx.beginPath();
       ctx.arc(ox, oy + size, rPx, -Math.PI / 2, 0);
       ctx.stroke();
@@ -1929,8 +2198,8 @@ export class LssBaoModal {
     ctx.fillStyle = th.textSec;
     ctx.font = `500 10px ${UI_SANS}`;
     for (const kt of kTicks) {
-      if (kt > d.rsd_k_max_hmpc + 1e-4) continue;
-      const frac = kt / d.rsd_k_max_hmpc;
+      if (kt > kMaxRsd + 1e-4) continue;
+      const frac = kt / kMaxRsd;
       const tx = ox + frac * size;
       const ty = oy + size - frac * size;
       ctx.textAlign = 'center';
@@ -1978,7 +2247,7 @@ export class LssBaoModal {
 
   private drawRsdMultipoles(): void {
     const d = this.data;
-    if (!d || d.pk_spectrum.length < 4) return;
+    if (!d || !Array.isArray(d.pk_spectrum) || d.pk_spectrum.length < 4 || !this.rsdMultCanvas) return;
     const setup = setupHiDpiCanvas(this.rsdMultCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1990,18 +2259,23 @@ export class LssBaoModal {
     const pad = { l: 62, r: 18, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
-    const pts = d.pk_spectrum.filter((p) => p.k_hmpc >= 0.01 && p.k_hmpc <= 0.65);
+    const pts = d.pk_spectrum.filter(
+      (p) => isFiniteNum(p?.k_hmpc) && p.k_hmpc >= 0.01 && p.k_hmpc <= 0.65,
+    );
+    if (pts.length < 2) return;
     let yMin = 0;
     let yMax = 100;
     for (const p of pts) {
       for (const v of [p.k_hmpc * p.p0_rsd, p.k_hmpc * p.p2_rsd, p.k_hmpc * p.p4_rsd]) {
+        if (!Number.isFinite(v)) continue;
         if (v < yMin) yMin = v;
         if (v > yMax) yMax = v;
       }
     }
     yMin = Math.min(yMin * 1.18, -yMax * 0.16);
-    yMax = yMax * 1.12;
+    yMax = Math.max(yMin + 1e-6, yMax * 1.12);
 
     const kMin = 0.01;
     const kMax = 0.65;
@@ -2051,12 +2325,26 @@ export class LssBaoModal {
       ctx.lineWidth = width;
       ctx.setLineDash(dash);
       ctx.beginPath();
-      pts.forEach((p, idx) => {
+      let started = false;
+      for (const p of pts) {
+        const val = getter(p);
+        if (!isFiniteNum(val)) {
+          started = false;
+          continue;
+        }
         const x = xOf(p.k_hmpc);
-        const y = yOf(p.k_hmpc * getter(p));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        const y = yOf(p.k_hmpc * val);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          started = false;
+          continue;
+        }
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     };
@@ -2067,8 +2355,12 @@ export class LssBaoModal {
 
     // Annotate P2 zero-crossing (FoG flip) if visible
     for (let i = 1; i < pts.length; i++) {
-      if (pts[i - 1].p2_rsd > 0 && pts[i].p2_rsd <= 0) {
-        const t = pts[i - 1].p2_rsd / (pts[i - 1].p2_rsd - pts[i].p2_rsd);
+      const prev = pts[i - 1].p2_rsd;
+      const cur = pts[i].p2_rsd;
+      if (isFiniteNum(prev) && isFiniteNum(cur) && prev > 0 && cur <= 0) {
+        const denom = prev - cur;
+        if (Math.abs(denom) < 1e-12) continue;
+        const t = prev / denom;
         const kFlip = pts[i - 1].k_hmpc + t * (pts[i].k_hmpc - pts[i - 1].k_hmpc);
         const xf = xOf(kFlip);
         ctx.fillStyle = th.cyan;
@@ -2149,7 +2441,7 @@ export class LssBaoModal {
 
   private drawBaoCorrelation(): void {
     const d = this.data;
-    if (!d || d.xi_profile.length < 4) return;
+    if (!d || !Array.isArray(d.xi_profile) || d.xi_profile.length < 4 || !this.xiCanvas) return;
     const setup = setupHiDpiCanvas(this.xiCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2161,19 +2453,25 @@ export class LssBaoModal {
     const pad = { l: 58, r: 18, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const rMin = 20;
     const rMax = 180;
-    const pts = d.xi_profile.filter((p) => p.r_hmpc >= rMin && p.r_hmpc <= rMax);
+    const pts = d.xi_profile.filter(
+      (p) => isFiniteNum(p?.r_hmpc) && p.r_hmpc >= rMin && p.r_hmpc <= rMax,
+    );
+    if (pts.length < 2) return;
     let yMin = -4;
     let yMax = 20;
     for (const p of pts) {
-      if (p.r2_xi_bao < yMin) yMin = p.r2_xi_bao;
-      if (p.r2_xi_bao > yMax) yMax = p.r2_xi_bao;
-      if (p.r2_xi_nw > yMax) yMax = p.r2_xi_nw;
+      if (isFiniteNum(p.r2_xi_bao)) {
+        if (p.r2_xi_bao < yMin) yMin = p.r2_xi_bao;
+        if (p.r2_xi_bao > yMax) yMax = p.r2_xi_bao;
+      }
+      if (isFiniteNum(p.r2_xi_nw) && p.r2_xi_nw > yMax) yMax = p.r2_xi_nw;
     }
     yMin = Math.min(yMin - 3, -5);
-    yMax = yMax * 1.15;
+    yMax = Math.max(yMin + 1e-6, yMax * 1.15);
 
     const xOf = (r: number): number => pad.l + ((r - rMin) / (rMax - rMin)) * pw;
     const yOf = (v: number): number => pad.t + ph - ((v - yMin) / (yMax - yMin)) * ph;
@@ -2212,7 +2510,14 @@ export class LssBaoModal {
     ctx.clip();
 
     // Shade acoustic excess between BAO and no-wiggle near peak [82, 124]
-    const bumpPts = pts.filter((p) => p.r_hmpc >= 82 && p.r_hmpc <= 124 && p.r2_xi_bao >= p.r2_xi_nw);
+    const bumpPts = pts.filter(
+      (p) =>
+        p.r_hmpc >= 82 &&
+        p.r_hmpc <= 124 &&
+        isFiniteNum(p.r2_xi_bao) &&
+        isFiniteNum(p.r2_xi_nw) &&
+        p.r2_xi_bao >= p.r2_xi_nw,
+    );
     if (bumpPts.length >= 2) {
       ctx.fillStyle = th.shadeBao;
       ctx.beginPath();
@@ -2234,12 +2539,21 @@ export class LssBaoModal {
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = 1.6;
       ctx.beginPath();
-      pts.forEach((p, i) => {
+      let started = false;
+      for (const p of pts) {
+        if (!isFiniteNum(p.r2_xi_nw)) {
+          started = false;
+          continue;
+        }
         const x = xOf(p.r_hmpc);
         const y = yOf(p.r2_xi_nw);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     }
@@ -2248,39 +2562,50 @@ export class LssBaoModal {
     ctx.strokeStyle = th.accent;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    pts.forEach((p, i) => {
+    let baoStarted = false;
+    for (const p of pts) {
+      if (!isFiniteNum(p.r2_xi_bao)) {
+        baoStarted = false;
+        continue;
+      }
       const x = xOf(p.r_hmpc);
       const y = yOf(p.r2_xi_bao);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!baoStarted) {
+        ctx.moveTo(x, y);
+        baoStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Vertical BAO peak marker
-    const xPeak = xOf(d.r_bao_peak_hmpc);
-    const yPeak = yOf(d.xi_bao_peak_r2);
-    ctx.save();
-    ctx.strokeStyle = th.cyan;
-    ctx.setLineDash([3, 3]);
-    ctx.lineWidth = 1.3;
-    ctx.beginPath();
-    ctx.moveTo(xPeak, pad.t + 16);
-    ctx.lineTo(xPeak, pad.t + ph);
-    ctx.stroke();
-    ctx.restore();
+    if (isFiniteNum(d.r_bao_peak_hmpc) && isFiniteNum(d.xi_bao_peak_r2)) {
+      const xPeak = xOf(d.r_bao_peak_hmpc);
+      const yPeak = yOf(d.xi_bao_peak_r2);
+      ctx.save();
+      ctx.strokeStyle = th.cyan;
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(xPeak, pad.t + 16);
+      ctx.lineTo(xPeak, pad.t + ph);
+      ctx.stroke();
+      ctx.restore();
 
-    ctx.fillStyle = th.cyan;
-    ctx.beginPath();
-    ctx.arc(xPeak, yPeak, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = th.panelBg;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
+      ctx.fillStyle = th.cyan;
+      ctx.beginPath();
+      ctx.arc(xPeak, yPeak, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = th.panelBg;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
 
-    ctx.fillStyle = th.cyan;
-    ctx.font = `600 10px ${UI_SANS}`;
-    ctx.textAlign = 'center';
-    ctx.fillText(`BAO Peak ${d.r_bao_peak_hmpc.toFixed(1)} h⁻¹ Mpc`, xPeak, pad.t + 12);
+      ctx.fillStyle = th.cyan;
+      ctx.font = `600 10px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText(`BAO Peak ${d.r_bao_peak_hmpc.toFixed(1)} h⁻¹ Mpc`, xPeak, pad.t + 12);
+    }
     ctx.restore();
 
     ctx.strokeStyle = th.border;
@@ -2349,7 +2674,7 @@ export class LssBaoModal {
 
   private drawGrowthFs8(): void {
     const d = this.data;
-    if (!d || d.growth_curve.length < 4) return;
+    if (!d || !Array.isArray(d.growth_curve) || d.growth_curve.length < 4 || !this.fs8Canvas) return;
     const setup = setupHiDpiCanvas(this.fs8Canvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2361,6 +2686,7 @@ export class LssBaoModal {
     const pad = { l: 58, r: 18, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const zMin = 0.0;
     const zMax = 2.1;
@@ -2397,16 +2723,25 @@ export class LssBaoModal {
     ctx.strokeStyle = th.accent;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    d.growth_curve.forEach((p, idx) => {
+    let started = false;
+    for (const p of d.growth_curve) {
+      if (!isFiniteNum(p?.z) || !isFiniteNum(p?.fsigma8)) {
+        started = false;
+        continue;
+      }
       const x = xOf(p.z);
       const y = yOf(p.fsigma8);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Active redshift marker
-    if (d.z <= zMax) {
+    if (isFiniteNum(d.z) && isFiniteNum(d.fsigma8_z) && d.z <= zMax) {
       const xz = xOf(d.z);
       const yz = yOf(d.fsigma8_z);
       ctx.save();
@@ -2428,17 +2763,19 @@ export class LssBaoModal {
     }
 
     // Observational benchmarks with 1-sigma error bars
-    const obsPts = this.benchmarks?.fsigma8_points ?? [];
+    const obsPts = Array.isArray(this.benchmarks?.fsigma8_points) ? this.benchmarks.fsigma8_points : [];
     for (const pt of obsPts) {
+      if (!pt || !isFiniteNum(pt.z_eff) || !isFiniteNum(pt.fsigma8) || !isFiniteNum(pt.err) || pt.err < 0) continue;
       if (pt.z_eff > zMax) continue;
       const x = xOf(pt.z_eff);
       const y = yOf(pt.fsigma8);
       const yHi = yOf(pt.fsigma8 + pt.err);
       const yLo = yOf(pt.fsigma8 - pt.err);
 
-      const isDesi = pt.survey.startsWith('DESI');
-      const isBoss = pt.survey.startsWith('BOSS');
-      const isEboss = pt.survey.startsWith('eBOSS');
+      const survey = typeof pt.survey === 'string' ? pt.survey : '';
+      const isDesi = survey.startsWith('DESI');
+      const isBoss = survey.startsWith('BOSS');
+      const isEboss = survey.startsWith('eBOSS');
       const col = isDesi ? th.rose : isBoss ? th.cyan : isEboss ? th.violet : th.emerald;
 
       ctx.strokeStyle = col;
@@ -2556,7 +2893,7 @@ export class LssBaoModal {
 
   private drawHmfCurve(): void {
     const d = this.data;
-    if (!d || d.hmf_curve.length < 4) return;
+    if (!d || !Array.isArray(d.hmf_curve) || d.hmf_curve.length < 4 || !this.hmfCanvas) return;
     const setup = setupHiDpiCanvas(this.hmfCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2568,6 +2905,7 @@ export class LssBaoModal {
     const pad = { l: 64, r: 18, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const mMin = 10.0;
     const mMax = 15.8;
@@ -2628,12 +2966,21 @@ export class LssBaoModal {
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = 1.8;
       ctx.beginPath();
-      d.hmf_curve.forEach((p, idx) => {
+      let started = false;
+      for (const p of d.hmf_curve) {
+        if (!isFiniteNum(p?.log10_m_hmsun) || !isFiniteNum(p?.dn_dlog10m_z0) || p.dn_dlog10m_z0 <= 0) {
+          started = false;
+          continue;
+        }
         const x = xOf(p.log10_m_hmsun);
         const y = yOf(p.dn_dlog10m_z0);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     }
@@ -2641,12 +2988,21 @@ export class LssBaoModal {
     ctx.strokeStyle = th.accent;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    d.hmf_curve.forEach((p, idx) => {
+    let hmfStarted = false;
+    for (const p of d.hmf_curve) {
+      if (!isFiniteNum(p?.log10_m_hmsun) || !isFiniteNum(p?.dn_dlog10m_z) || p.dn_dlog10m_z <= 0) {
+        hmfStarted = false;
+        continue;
+      }
       const x = xOf(p.log10_m_hmsun);
       const y = yOf(p.dn_dlog10m_z);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!hmfStarted) {
+        ctx.moveTo(x, y);
+        hmfStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.restore();
 
@@ -2697,7 +3053,7 @@ export class LssBaoModal {
     ctx.fillStyle = th.text;
     ctx.font = `600 9.8px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText(`Tinker+08 (z = ${d.z.toFixed(2)})`, lx + 30, ly + 16);
+    ctx.fillText(`Tinker+08 (z = ${safeFixed(d.z, 2)})`, lx + 30, ly + 16);
     if (this.showZ0Ref) {
       ctx.save();
       ctx.strokeStyle = th.cyan;
@@ -2714,7 +3070,7 @@ export class LssBaoModal {
 
   private drawHaloBiasCurve(): void {
     const d = this.data;
-    if (!d || d.hmf_curve.length < 4) return;
+    if (!d || !Array.isArray(d.hmf_curve) || d.hmf_curve.length < 4 || !this.biasCanvas) return;
     const setup = setupHiDpiCanvas(this.biasCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2726,13 +3082,15 @@ export class LssBaoModal {
     const pad = { l: 58, r: 18, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const mMin = 10.0;
     const mMax = 15.5;
-    const pts = d.hmf_curve.filter((p) => p.log10_m_hmsun <= mMax);
+    const pts = d.hmf_curve.filter((p) => isFiniteNum(p?.log10_m_hmsun) && p.log10_m_hmsun <= mMax);
+    if (pts.length < 2) return;
     let bMax = 10;
     for (const p of pts) {
-      if (p.bias_tinker10_z > bMax) bMax = p.bias_tinker10_z;
+      if (isFiniteNum(p.bias_tinker10_z) && p.bias_tinker10_z > bMax) bMax = p.bias_tinker10_z;
     }
     bMax = Math.min(28, Math.max(10, bMax * 1.08));
     const bMin = 0.4;
@@ -2766,34 +3124,37 @@ export class LssBaoModal {
     ctx.clip();
 
     // Active galaxy bias b1 horizontal guide
-    const yb1 = yOf(d.bias_b1);
-    ctx.save();
-    ctx.strokeStyle = th.rose;
-    ctx.setLineDash([4, 3]);
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(pad.l, yb1);
-    ctx.lineTo(pad.l + pw, yb1);
-    ctx.stroke();
-    ctx.restore();
+    if (isFiniteNum(d.bias_b1) && d.bias_b1 > 0) {
+      const yb1 = yOf(d.bias_b1);
+      ctx.save();
+      ctx.strokeStyle = th.rose;
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, yb1);
+      ctx.lineTo(pad.l + pw, yb1);
+      ctx.stroke();
+      ctx.restore();
 
-    // Find host halo mass matching b1
-    for (let i = 1; i < pts.length; i++) {
-      if (pts[i - 1].bias_tinker10_z <= d.bias_b1 && pts[i].bias_tinker10_z >= d.bias_b1) {
-        const t =
-          (d.bias_b1 - pts[i - 1].bias_tinker10_z) /
-          Math.max(1e-6, pts[i].bias_tinker10_z - pts[i - 1].bias_tinker10_z);
-        const lmHost = pts[i - 1].log10_m_hmsun + t * (pts[i].log10_m_hmsun - pts[i - 1].log10_m_hmsun);
-        const xh = xOf(lmHost);
-        ctx.fillStyle = th.rose;
-        ctx.beginPath();
-        ctx.arc(xh, yb1, 4.5, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.fillStyle = th.rose;
-        ctx.font = `600 9.6px ${UI_SANS}`;
-        ctx.textAlign = 'left';
-        ctx.fillText(`b₁ = ${d.bias_b1.toFixed(2)} → log₁₀ M = ${lmHost.toFixed(2)}`, pad.l + 10, yb1 - 6);
-        break;
+      // Find host halo mass matching b1
+      for (let i = 1; i < pts.length; i++) {
+        const bPrev = pts[i - 1].bias_tinker10_z;
+        const bCur = pts[i].bias_tinker10_z;
+        if (isFiniteNum(bPrev) && isFiniteNum(bCur) && bPrev <= d.bias_b1 && bCur >= d.bias_b1) {
+          const t = (d.bias_b1 - bPrev) / Math.max(1e-6, bCur - bPrev);
+          const lmHost = pts[i - 1].log10_m_hmsun + t * (pts[i].log10_m_hmsun - pts[i - 1].log10_m_hmsun);
+          if (!Number.isFinite(lmHost)) break;
+          const xh = xOf(lmHost);
+          ctx.fillStyle = th.rose;
+          ctx.beginPath();
+          ctx.arc(xh, yb1, 4.5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.fillStyle = th.rose;
+          ctx.font = `600 9.6px ${UI_SANS}`;
+          ctx.textAlign = 'left';
+          ctx.fillText(`b₁ = ${d.bias_b1.toFixed(2)} → log₁₀ M = ${lmHost.toFixed(2)}`, pad.l + 10, yb1 - 6);
+          break;
+        }
       }
     }
 
@@ -2803,12 +3164,21 @@ export class LssBaoModal {
       ctx.setLineDash([5, 4]);
       ctx.lineWidth = 1.8;
       ctx.beginPath();
-      pts.forEach((p, idx) => {
+      let started = false;
+      for (const p of pts) {
+        if (!isFiniteNum(p.bias_tinker10_z0) || p.bias_tinker10_z0 <= 0) {
+          started = false;
+          continue;
+        }
         const x = xOf(p.log10_m_hmsun);
         const y = yOf(p.bias_tinker10_z0);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     }
@@ -2816,12 +3186,21 @@ export class LssBaoModal {
     ctx.strokeStyle = th.emerald;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    pts.forEach((p, idx) => {
+    let biasStarted = false;
+    for (const p of pts) {
+      if (!isFiniteNum(p.bias_tinker10_z) || p.bias_tinker10_z <= 0) {
+        biasStarted = false;
+        continue;
+      }
       const x = xOf(p.log10_m_hmsun);
       const y = yOf(p.bias_tinker10_z);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!biasStarted) {
+        ctx.moveTo(x, y);
+        biasStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.restore();
 
@@ -2875,7 +3254,7 @@ export class LssBaoModal {
     ctx.fillStyle = th.text;
     ctx.font = `600 9.8px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText(`Tinker+10 (z = ${d.z.toFixed(2)})`, lx + 30, ly + 16);
+    ctx.fillText(`Tinker+10 (z = ${safeFixed(d.z, 2)})`, lx + 30, ly + 16);
     if (this.showZ0Ref) {
       ctx.save();
       ctx.strokeStyle = th.cyan;
