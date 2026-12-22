@@ -134,7 +134,9 @@ fn parse(tsv: &'static str) -> Result<Vec<LineSpec>, String> {
         lines.push(LineSpec {
             id: c[0],
             element: c[1],
-            stage: c[2].parse().map_err(|_| format!("line list: bad stage in `{row}`"))?,
+            stage: c[2]
+                .parse()
+                .map_err(|_| format!("line list: bad stage in `{row}`"))?,
             lambda_a: num(3)?,
             f_osc: num(4)?,
             gamma_s: num(5)?,
@@ -190,13 +192,33 @@ mod tests {
     #[test]
     fn malformed_tables_are_rejected() {
         let row = "XI_1\tX\t1\t1.0\t0.5\t1e8\ttotal\t0\tline\t1.0\tMorton2003\tx:1";
-        let table = |r: &str| -> &'static str { Box::leak(format!("# c\n{HEADER}\n{r}\n").into_boxed_str()) };
+        let table = |r: &str| -> &'static str {
+            Box::leak(format!("# c\n{HEADER}\n{r}\n").into_boxed_str())
+        };
         assert_eq!(parse(table(row)).unwrap().len(), 1);
-        assert!(parse(Box::leak(format!("{row}\n").into_boxed_str())).is_err(), "missing header");
-        assert!(parse(table(&row.replace("0.5", "-0.5"))).is_err(), "negative f");
-        assert!(parse(table(&row.replace("1e8", "nan"))).is_err(), "NaN gamma");
-        assert!(parse(table(&row.replace("total", "Total"))).is_err(), "unknown gamma kind");
-        assert!(parse(table(&row.replace("Morton2003", "memory"))).is_err(), "unknown source");
-        assert!(parse(table(&row.replace("\tx:1", ""))).is_err(), "missing column");
+        assert!(
+            parse(Box::leak(format!("{row}\n").into_boxed_str())).is_err(),
+            "missing header"
+        );
+        assert!(
+            parse(table(&row.replace("0.5", "-0.5"))).is_err(),
+            "negative f"
+        );
+        assert!(
+            parse(table(&row.replace("1e8", "nan"))).is_err(),
+            "NaN gamma"
+        );
+        assert!(
+            parse(table(&row.replace("total", "Total"))).is_err(),
+            "unknown gamma kind"
+        );
+        assert!(
+            parse(table(&row.replace("Morton2003", "memory"))).is_err(),
+            "unknown source"
+        );
+        assert!(
+            parse(table(&row.replace("\tx:1", ""))).is_err(),
+            "missing column"
+        );
     }
 }
