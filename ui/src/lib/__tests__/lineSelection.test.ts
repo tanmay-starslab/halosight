@@ -9,6 +9,7 @@ import {
   MAX_STORED_LINE_IDS,
   buildPickerLines,
   canonicalLineId,
+  effectiveBandFilter,
   filterBySelection,
   gridCanvasHeight,
   gridColumns,
@@ -190,6 +191,17 @@ describe('lineSelection: which panels are drawn', () => {
     // Nothing picked exists here: every line is shown instead of an empty pane.
     assert.equal(filterBySelection(LIBRARY, ['FeXVII_15.01'], SPECTRA_LINE_CATALOG).length, 12);
     assert.deepEqual(filterBySelection([], picked, SPECTRA_LINE_CATALOG), []);
+  });
+});
+
+describe('lineSelection: band filter with a selection', () => {
+  const picked = [{ band: 'UV' }, { band: 'X-ray' }];
+  it('keeps a band that holds a picked line and falls back to all bands otherwise', () => {
+    assert.equal(effectiveBandFilter('X-ray', picked, true), 'X-ray');
+    assert.equal(effectiveBandFilter('EUV', picked, true), 'ALL');
+    assert.equal(effectiveBandFilter('ALL', picked, true), 'ALL');
+    // Without a selection the band filter is untouched, even for a band the data lacks.
+    assert.equal(effectiveBandFilter('EUV', picked, false), 'EUV');
   });
 });
 

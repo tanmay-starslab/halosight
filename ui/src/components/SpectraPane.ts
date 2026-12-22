@@ -212,6 +212,7 @@ import { LinePicker } from './LinePicker';
 import {
   GRID_FIT_MAX_PANELS,
   buildPickerLines,
+  effectiveBandFilter,
   filterBySelection,
   gridCanvasHeight,
   gridColumns,
@@ -7060,6 +7061,8 @@ export class SpectraPane {
         const { col, row, layout } = hit;
         const cellTop = layout.pad.top + row * layout.cellH;
         if (y - cellTop <= 24) return;
+        // Above 16 panels the grid scrolls: the wheel scrolls it, Ctrl or ⌘ plus wheel (or a pinch) zooms.
+        if (this.canvasWrap.classList.contains('is-grid-scroll') && !e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
         const plotX = layout.pad.left + col * layout.cellW + 11;
         const plotW = Math.max(1, layout.cellW - 22);
@@ -8015,8 +8018,9 @@ export class SpectraPane {
 
     const pickedSpectra = this.getPickedSpectra();
     const linesPicked = pickedSpectra.length < this.spectra.length;
+    const shownBand = this.getShownBand(pickedSpectra);
     this.el.querySelectorAll<HTMLButtonElement>('[data-band]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.band === c.bandFilter);
+      btn.classList.toggle('active', btn.dataset.band === shownBand);
       // Keep the active filter clickable so the user can always see what it selects.
       const band = btn.dataset.band;
       const reason =
@@ -8024,7 +8028,7 @@ export class SpectraPane {
         (!linesPicked || band === 'ALL' || pickedSpectra.some((s) => s.band === band)
           ? null
           : `None of the picked lines is ${band}`);
-      gateControl(btn, band === c.bandFilter ? null : reason);
+      gateControl(btn, band === shownBand ? null : reason);
     });
     const frameText = this.el.querySelector('[data-slot="intuition-lead"]');
     if (frameText) {
@@ -8926,10 +8930,15 @@ export class SpectraPane {
     return filterBySelection(this.spectra, store.get().spectraControls.selectedLineIds, SPECTRA_LINE_CATALOG);
   }
 
+  /** The band filter in effect: all bands when the chosen band holds none of the picked lines. */
+  private getShownBand(picked: IonSpectrum[] = this.getPickedSpectra()): 'ALL' | SpectralBand {
+    return effectiveBandFilter(store.get().spectraControls.bandFilter, picked, picked.length < this.spectra.length);
+  }
+
   private getVisibleSpectra(): IonSpectrum[] {
     if (this.viewMode === 'detectability') return this.spectra;
     const picked = this.getPickedSpectra();
-    const filter = store.get().spectraControls.bandFilter;
+    const filter = this.getShownBand(picked);
     if (filter === 'ALL') return picked;
     return picked.filter((s) => s.band === filter);
   }
@@ -8954,8 +8963,8 @@ export class SpectraPane {
     const st = store.get();
     const band = st.spectraControls.bandFilter;
     const picked = filterBySelection(this.spectra, ids, SPECTRA_LINE_CATALOG);
-    // A band with none of the picked lines would leave the pane blank, so fall back to all bands.
-    const keepBand = band === 'ALL' || picked.some((s) => s.band === band);
+    // A band with none of the picked lines would leave the pane blank, so the filter returns to all bands.
+    const keepBand = effectiveBandFilter(band, picked, picked.length < this.spectra.length) === band;
     store.updateSpectraControls({ selectedLineIds: ids, ...(keepBand ? {} : { bandFilter: 'ALL' as const }) });
     this.recordHistorySnapshot();
   }

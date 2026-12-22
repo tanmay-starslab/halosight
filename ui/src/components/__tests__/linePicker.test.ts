@@ -334,6 +334,24 @@ describe('SpectraPane line selection', () => {
     });
   });
 
+  it('falls back to all bands when new data lacks the picked line of the active band', async () => {
+    await withPane((pane, inner) => {
+      store.updateSpectraControls({ selectedLineIds: ['OVI_1032', 'FeXVII_15.01'], bandFilter: 'X-ray' });
+      assert.deepEqual(shown(inner), ['FeXVII_15.01']);
+      // The next object has no Fe XVII: O VI is still picked, and the X-ray band would be empty.
+      inner.spectra = ENGINE.filter((s) => s.ionId !== 'FeXVII_15.01');
+      inner.syncControls(store.get());
+      assert.deepEqual(shown(inner), ['OVI_1032']);
+      assert.equal(pane.el.querySelector('[data-band="ALL"]')?.classList.contains('active'), true);
+      assert.equal(pane.el.querySelector('[data-band="X-ray"]')?.classList.contains('active'), false);
+      // Back on data that has it, the stored band applies again.
+      inner.spectra = ENGINE;
+      inner.syncControls(store.get());
+      assert.deepEqual(shown(inner), ['FeXVII_15.01']);
+      assert.equal(pane.el.querySelector('[data-band="X-ray"]')?.classList.contains('active'), true);
+    });
+  });
+
   it('keeps the selection across object and scale changes and a reload', async () => {
     await withPane((_pane, inner) => {
       store.updateSpectraControls({ selectedLineIds: ['OVI_1032', 'FeXVII_15.01'] });
@@ -407,6 +425,16 @@ describe('SpectraPane line selection', () => {
       assert.equal(inner.canvasWrap.classList.contains('is-grid-scroll'), true);
       assert.equal(inner.canvas.style.height, `${gridCanvasHeight(20, 900, 518)}px`);
       assert.equal(inner.canvas.style.height, '638px');
+      // The wheel scrolls a scrolling grid; with Ctrl it zooms the velocity axis as before.
+      inner.canvas.getBoundingClientRect = () => ({ left: 0, top: 0, right: 900, bottom: 638, width: 900, height: 638, x: 0, y: 0, toJSON: () => ({}) });
+      const wheel = (ctrlKey: boolean): boolean => {
+        const ev = new Event('wheel', { bubbles: true, cancelable: true });
+        Object.assign(ev, { clientX: 300, clientY: 100, deltaY: -100, ctrlKey, metaKey: false });
+        inner.canvas.dispatchEvent(ev);
+        return ev.defaultPrevented;
+      };
+      assert.equal(wheel(false), false, 'plain wheel is left to scroll the grid');
+      assert.equal(wheel(true), true, 'Ctrl plus wheel zooms');
       pane.setSpectraLayout('stack');
       assert.equal(inner.canvasWrap.classList.contains('is-grid-scroll'), false);
       assert.equal(inner.canvas.style.height, '');
@@ -416,6 +444,7 @@ describe('SpectraPane line selection', () => {
       store.updateSpectraControls({ selectedLineIds: ['OVI_1032', 'HI_1216', 'CIV_1548'] });
       pane.resize();
       assert.equal(inner.canvasWrap.classList.contains('is-grid-scroll'), false);
+      assert.equal(wheel(false), true, 'a grid that fits zooms on a plain wheel, as before');
     });
   });
 });

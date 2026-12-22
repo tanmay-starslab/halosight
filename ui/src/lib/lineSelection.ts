@@ -282,6 +282,19 @@ export function filterBySelection<T extends { ionId: string }>(
   return picked.length > 0 ? picked : (spectra as T[]);
 }
 
+/**
+ * The band filter that applies. A band that holds none of the picked lines falls back to all
+ * bands, so a selection never blanks the pane (for example after a change to an object that
+ * lacks the picked line of that band).
+ */
+export function effectiveBandFilter<B extends string>(
+  band: B,
+  picked: readonly { band: string }[],
+  linesPicked: boolean,
+): B | 'ALL' {
+  return band !== 'ALL' && linesPicked && !picked.some((s) => s.band === band) ? 'ALL' : band;
+}
+
 type StorageLike = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 
 function defaultStorage(): StorageLike | null {
