@@ -8,6 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type VoInteropTabId = 'votable' | 'samp' | 'session' | 'bibtex';
@@ -594,12 +595,41 @@ const MODULE_TOGGLES = [
   { id: 'morph', label: 'Morphology (Lotz+04)' },
 ] as const;
 
-const MAX_VO_SESSION_BYTES = 2 * 1024 * 1024;
+export const MAX_VO_SESSION_BYTES = 2 * 1024 * 1024;
+export const MAX_VOTABLE_UPLOAD_BYTES = 16 * 1024 * 1024;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finiteOr(value: unknown, fallback: number): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : fallback;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
+}
+
+function normalizeVoTabId(tab: VoInteropTabId | string): Exclude<VoInteropTabId, 'samp'> {
+  if (tab === 'session' || tab === 'bibtex') return tab;
+  return 'votable';
+}
+
+function safeJsonFromResponse(res: Response): Promise<unknown> {
+  if (!res || typeof res.json !== 'function') return Promise.resolve(null);
+  return res.json().catch(() => null);
+}
 
 export class VoInteropModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openState = false;
+  private destroyed = false;
   private openerEl: HTMLElement | null = null;
   private activeTab: VoInteropTabId = 'votable';
   private votableKind: VoTableKind = 'components';
@@ -614,6 +644,7 @@ export class VoInteropModal {
   private includeVoInterop = true;
   private abortCtrls = new Map<string, AbortController>();
   private reqSeqs = new Map<string, number>();
+  private cleanupFns: Array<() => void> = [];
 
   private subtitleEl!: HTMLElement;
   private footerStatusEl!: HTMLElement;
@@ -656,11 +687,21 @@ export class VoInteropModal {
   }
 
   open(tab: VoInteropTabId = 'votable'): void {
+    if (this.destroyed) return;
     const wasOpen = this.openState;
     if (!wasOpen) {
-      this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      this.openerEl =
+        typeof document !== 'undefined' &&
+        typeof HTMLElement !== 'undefined' &&
+        document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
     }
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (!hasOpenModalOverlay(this.el)) this.close();
+      },
+    })).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -680,12 +721,15 @@ export class VoInteropModal {
     outputPath?: string;
     broadcastSamp?: boolean;
   }): void {
+    if (this.destroyed) return;
     if (typeof params.kind === 'string' && params.kind.trim()) {
       const k = params.kind.trim().toLowerCase();
       if (k === 'components' || k === 'absorber_summary' || k === 'radial_profiles' || k === 'catalog') {
         this.votableKind = k;
         this.el.querySelectorAll<HTMLButtonElement>('[data-vot-kind]').forEach((b) => {
-          b.classList.toggle('active', b.dataset.votKind === k);
+          const active = b.dataset.votKind === k;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
         });
       }
     }
@@ -708,28 +752,56 @@ export class VoInteropModal {
 
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openState) return;
-    this.openState = false;
     this.abortAllRequests();
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
+    if (!this.openState) {
+      this.openerEl = null;
+      return;
+    }
+    this.openState = false;
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     const opener = this.openerEl;
     this.openerEl = null;
-    if (opener && document.contains(opener)) {
+    if (
+      !opts?.silent &&
+      opener &&
+      typeof document !== 'undefined' &&
+      document.contains(opener) &&
+      typeof opener.focus === 'function'
+    ) {
       opener.focus();
     }
-    this.opts.onClose?.();
+    this.opts?.onClose?.();
   }
 
   dispose(): void {
+    this.destroyed = true;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.openState = false;
+    this.openerEl = null;
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
     this.abortAllRequests();
+    this.cleanupListeners();
+  }
+
+  private cleanupListeners(): void {
+    if (!Array.isArray(this.cleanupFns)) return;
+    while (this.cleanupFns.length > 0) {
+      const fn = this.cleanupFns.pop();
+      try {
+        fn?.();
+      } catch {
+        // Ignore teardown errors during unmount
+      }
+    }
   }
 
   private beginFetch(channel: string): { ctrl: AbortController; seq: number } {
+    if (!this.abortCtrls) this.abortCtrls = new Map<string, AbortController>();
+    if (!this.reqSeqs) this.reqSeqs = new Map<string, number>();
     this.abortCtrls.get(channel)?.abort();
     const ctrl = new AbortController();
     this.abortCtrls.set(channel, ctrl);
@@ -739,10 +811,13 @@ export class VoInteropModal {
   }
 
   private isFetchCurrent(channel: string, ctrl: AbortController, seq: number): boolean {
-    return !ctrl.signal.aborted && this.reqSeqs.get(channel) === seq;
+    if (this.destroyed) return false;
+    return !ctrl.signal.aborted && this.reqSeqs?.get(channel) === seq;
   }
 
   private abortAllRequests(): void {
+    if (!this.abortCtrls) return;
+    if (!this.reqSeqs) this.reqSeqs = new Map<string, number>();
     for (const [channel, ctrl] of this.abortCtrls) {
       ctrl.abort();
       this.reqSeqs.set(channel, (this.reqSeqs.get(channel) ?? 0) + 1);
@@ -776,9 +851,9 @@ export class VoInteropModal {
           </div>
           <div class="vo-header-right">
             <div class="vo-tabs" role="tablist" aria-label="VO Interoperability sections">
-              <button type="button" class="vo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-vo-tab="votable" data-cursor="pointer">IVOA VOTable &amp; SAMP Hub</button>
-              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="session" data-cursor="pointer">Session Bundle (.cgs.json)</button>
-              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="bibtex" data-cursor="pointer">Auto-BibTeX &amp; Methods</button>
+              <button type="button" id="cgs-vo-tab-votable" class="vo-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="cgs-vo-panel-votable" data-vo-tab="votable" data-cursor="pointer">IVOA VOTable &amp; SAMP Hub</button>
+              <button type="button" id="cgs-vo-tab-session" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="cgs-vo-panel-session" data-vo-tab="session" data-cursor="pointer">Session Bundle (.cgs.json)</button>
+              <button type="button" id="cgs-vo-tab-bibtex" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="cgs-vo-panel-bibtex" data-vo-tab="bibtex" data-cursor="pointer">Auto-BibTeX &amp; Methods</button>
             </div>
             <button type="button" class="icon-btn" data-vo-close data-cursor="pointer" aria-label="Close Virtual Observatory" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
@@ -788,7 +863,7 @@ export class VoInteropModal {
 
         <div class="vo-body">
           <!-- TAB 1: IVOA VOTable 1.4 & Live SAMP 1.3 Hub Bridge -->
-          <section class="vo-panel" role="tabpanel" data-vo-panel="votable">
+          <section id="cgs-vo-panel-votable" class="vo-panel" role="tabpanel" aria-labelledby="cgs-vo-tab-votable" data-vo-panel="votable">
             <div class="vo-section-card">
               <div class="vo-row">
                 <div>
@@ -798,8 +873,8 @@ export class VoInteropModal {
                   </div>
                 </div>
                 <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                  <span class="vo-samp-pill offline" data-samp-pill>
-                    <span class="vo-status-dot" role="status" aria-live="polite"></span>
+                  <span class="vo-samp-pill offline" data-samp-pill role="status" aria-live="polite">
+                    <span class="vo-status-dot" aria-hidden="true"></span>
                     <span>Checking ~/.samp...</span>
                   </span>
                   <button type="button" class="mini-pill-btn" data-samp-refresh data-cursor="pointer">
@@ -872,19 +947,19 @@ export class VoInteropModal {
               </div>
 
               <div class="vo-kind-grid">
-                <button type="button" class="vo-kind-btn active" data-vot-kind="components" data-cursor="pointer">
+                <button type="button" class="vo-kind-btn active" aria-pressed="true" data-vot-kind="components" data-cursor="pointer">
                   <span class="vo-kind-title">Voigt Components</span>
                   <span class="vo-kind-meta">${formatMathHtml('log N, b_D, v_0, W_r')}</span>
                 </button>
-                <button type="button" class="vo-kind-btn" data-vot-kind="absorber_summary" data-cursor="pointer">
+                <button type="button" class="vo-kind-btn" aria-pressed="false" data-vot-kind="absorber_summary" data-cursor="pointer">
                   <span class="vo-kind-title">Absorber Summary</span>
                   <span class="vo-kind-meta">${formatMathHtml('HI..OVII, Delta v_90')}</span>
                 </button>
-                <button type="button" class="vo-kind-btn" data-vot-kind="radial_profiles" data-cursor="pointer">
+                <button type="button" class="vo-kind-btn" aria-pressed="false" data-vot-kind="radial_profiles" data-cursor="pointer">
                   <span class="vo-kind-title">Radial Profiles</span>
                   <span class="vo-kind-meta">${formatMathHtml('n_e, T_mw, K, t_cool / t_ff')}</span>
                 </button>
-                <button type="button" class="vo-kind-btn" data-vot-kind="catalog" data-cursor="pointer">
+                <button type="button" class="vo-kind-btn" aria-pressed="false" data-vot-kind="catalog" data-cursor="pointer">
                   <span class="vo-kind-title">Atlas / Catalog</span>
                   <span class="vo-kind-meta">Subhalos &amp; sightlines</span>
                 </button>
@@ -904,7 +979,7 @@ export class VoInteropModal {
           </section>
 
           <!-- TAB 2: Reproducible .cgs.json Session Bundle -->
-          <section class="vo-panel" role="tabpanel" data-vo-panel="session" hidden>
+          <section id="cgs-vo-panel-session" class="vo-panel" role="tabpanel" aria-labelledby="cgs-vo-tab-session" data-vo-panel="session" hidden>
             <div class="vo-section-card">
               <div class="vo-row">
                 <div>
@@ -947,7 +1022,7 @@ export class VoInteropModal {
           </section>
 
           <!-- TAB 4: Auto-BibTeX & AAS Methods -->
-          <section class="vo-panel" role="tabpanel" data-vo-panel="bibtex" hidden>
+          <section id="cgs-vo-panel-bibtex" class="vo-panel" role="tabpanel" aria-labelledby="cgs-vo-tab-bibtex" data-vo-panel="bibtex" hidden>
             <div class="vo-section-card">
               <div class="vo-row">
                 <div>
@@ -1021,12 +1096,12 @@ export class VoInteropModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.cleanupFns.push(bindBackdropClickGuard(this.el, () => this.close()));
     this.el.querySelector('[data-vo-close]')?.addEventListener('click', () => this.close());
 
-    bindRovingTablist(this.el.querySelector<HTMLElement>('.vo-tabs[role="tablist"]'));
+    this.cleanupFns.push(
+      bindRovingTablist(this.el.querySelector<HTMLElement>('.vo-tabs[role="tablist"]')),
+    );
     this.el.querySelectorAll<HTMLButtonElement>('[data-vo-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.voTab as VoInteropTabId;
@@ -1044,7 +1119,9 @@ export class VoInteropModal {
         if (!kind) return;
         this.votableKind = kind;
         this.el.querySelectorAll<HTMLButtonElement>('[data-vot-kind]').forEach((b) => {
-          b.classList.toggle('active', b.dataset.votKind === kind);
+          const active = b.dataset.votKind === kind;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
         });
         uisfx.play('click');
         void this.fetchVotablePreview();
@@ -1058,15 +1135,17 @@ export class VoInteropModal {
       void this.copyVotableXml();
     });
 
-    const votFileInput = this.el.querySelector<HTMLInputElement>('[data-vot-upload-input]')!;
-    this.el.querySelector('[data-vot-upload-btn]')?.addEventListener('click', () => {
-      votFileInput.value = '';
-      votFileInput.click();
-    });
-    votFileInput.addEventListener('change', () => {
-      const f = votFileInput.files?.[0];
-      if (f) void this.inspectUploadedVotable(f);
-    });
+    const votFileInput = this.el.querySelector<HTMLInputElement>('[data-vot-upload-input]');
+    if (votFileInput) {
+      this.el.querySelector('[data-vot-upload-btn]')?.addEventListener('click', () => {
+        votFileInput.value = '';
+        votFileInput.click();
+      });
+      votFileInput.addEventListener('change', () => {
+        const f = votFileInput.files?.[0];
+        if (f) void this.inspectUploadedVotable(f);
+      });
+    }
 
     // SAMP actions
     this.el.querySelector('[data-samp-refresh]')?.addEventListener('click', () => {
@@ -1091,34 +1170,77 @@ export class VoInteropModal {
       void this.copyShareableStateLink();
     });
 
-    const sessFileInput = this.el.querySelector<HTMLInputElement>('[data-session-file-input]')!;
-    this.el.querySelector('[data-session-browse]')?.addEventListener('click', () => {
-      sessFileInput.value = '';
-      sessFileInput.click();
-    });
-    sessFileInput.addEventListener('change', () => {
-      const f = sessFileInput.files?.[0];
-      if (f) void this.restoreFromFile(f);
-    });
+    const sessFileInput = this.el.querySelector<HTMLInputElement>('[data-session-file-input]');
+    if (sessFileInput) {
+      this.el.querySelector('[data-session-browse]')?.addEventListener('click', () => {
+        sessFileInput.value = '';
+        sessFileInput.click();
+      });
+      sessFileInput.addEventListener('change', () => {
+        const f = sessFileInput.files?.[0];
+        if (f) void this.restoreFromFile(f);
+      });
+    }
     this.el.querySelector('[data-session-restore-paste]')?.addEventListener('click', () => {
-      void this.validateAndRestoreJsonText(this.sessionPasteEl.value, 'pasted JSON');
+      void this.validateAndRestoreJsonText(this.sessionPasteEl?.value ?? '', 'pasted JSON');
     });
 
-    const dropzone = this.el.querySelector<HTMLElement>('[data-session-dropzone]')!;
-    dropzone.addEventListener('dragover', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      dropzone.classList.add('dragover');
+    const dropzone = this.el.querySelector<HTMLElement>('[data-session-dropzone]');
+    if (dropzone) {
+      dropzone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.add('dragover');
+      });
+      dropzone.addEventListener('dragleave', () => {
+        dropzone.classList.remove('dragover');
+      });
+      dropzone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropzone.classList.remove('dragover');
+        const f = e.dataTransfer?.files?.[0];
+        if (f) void this.restoreFromFile(f);
+      });
+    }
+
+    // Delegated citation chip toggles preserve keyboard focus across updates
+    this.bibSurveyRowEl?.addEventListener('click', (e) => {
+      const target = e.target as Element | null;
+      const btn = target?.closest?.<HTMLButtonElement>('[data-bib-survey]');
+      const id = btn?.dataset.bibSurvey;
+      if (!btn || !id) return;
+      if (this.activeSurveys.has(id)) this.activeSurveys.delete(id);
+      else this.activeSurveys.add(id);
+      const active = this.activeSurveys.has(id);
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      uisfx.play('click');
+      void this.fetchCitations();
     });
-    dropzone.addEventListener('dragleave', () => {
-      dropzone.classList.remove('dragover');
-    });
-    dropzone.addEventListener('drop', (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      dropzone.classList.remove('dragover');
-      const f = e.dataTransfer?.files?.[0];
-      if (f) void this.restoreFromFile(f);
+
+    this.bibModuleRowEl?.addEventListener('click', (e) => {
+      const target = e.target as Element | null;
+      const modBtn = target?.closest?.<HTMLButtonElement>('[data-bib-module]');
+      if (modBtn?.dataset.bibModule) {
+        const id = modBtn.dataset.bibModule;
+        if (this.activeModules.has(id)) this.activeModules.delete(id);
+        else this.activeModules.add(id);
+        const active = this.activeModules.has(id);
+        modBtn.classList.toggle('active', active);
+        modBtn.setAttribute('aria-pressed', String(active));
+        uisfx.play('click');
+        void this.fetchCitations();
+        return;
+      }
+      const voBtn = target?.closest?.<HTMLButtonElement>('[data-bib-vo-toggle]');
+      if (voBtn) {
+        this.includeVoInterop = !this.includeVoInterop;
+        voBtn.classList.toggle('active', this.includeVoInterop);
+        voBtn.setAttribute('aria-pressed', String(this.includeVoInterop));
+        uisfx.play('click');
+        void this.fetchCitations();
+      }
     });
 
     // BibTeX actions
@@ -1134,21 +1256,27 @@ export class VoInteropModal {
   }
 
   private setTab(tab: VoInteropTabId): void {
-    const resolved: VoInteropTabId = tab === 'samp' ? 'votable' : tab;
+    const resolved = normalizeVoTabId(tab);
     this.activeTab = resolved;
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-vo-tab]')), (btn) => btn.dataset.voTab === resolved);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-vo-tab]')),
+      (btn) => btn.dataset.voTab === resolved,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-vo-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.voPanel !== resolved;
     });
   }
 
   private updateSubtitle(): void {
+    if (!this.subtitleEl) return;
     const st = store.get();
     const obj = st.activeObject;
-    this.subtitleEl.textContent = `${obj.name} (${obj.suite}, ${st.activeScale}, z = ${obj.redshift.toFixed(2)})`;
+    const z = finiteOr(obj?.redshift, 0);
+    this.subtitleEl.textContent = `${obj?.name ?? 'Sightline'} (${obj?.suite ?? 'Simulation'}, ${st.activeScale}, z = ${z.toFixed(2)})`;
   }
 
   private setFooterStatus(msg: string, tone: 'default' | 'ok' | 'warn' = 'default'): void {
+    if (!this.footerStatusEl) return;
     this.footerStatusEl.textContent = msg;
     this.footerStatusEl.classList.remove('ok', 'warn');
     if (tone === 'ok') this.footerStatusEl.classList.add('ok');
@@ -1156,6 +1284,7 @@ export class VoInteropModal {
   }
 
   private async refreshAll(): Promise<void> {
+    if (this.destroyed) return;
     this.renderCitationChips();
     await Promise.all([
       this.fetchVotablePreview(),
@@ -1169,38 +1298,47 @@ export class VoInteropModal {
     const ctx = this.opts.getContext();
     const st = store.get();
     const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const bKpc = Math.max(0, st.ray.impactB * obj.boxSize * 0.5 * toKpc);
-    const sid = store.getSelectedSightlineId() || `${sanitizeSlug(obj.name)}_b${bKpc.toFixed(0)}kpc`;
-    const spectra = ctx.getActiveSpectra();
+    const toKpc = Math.max(0, finiteOr(unitToKpcFactor(obj.unit), 1));
+    const impactB = Math.max(0, finiteOr(st.ray?.impactB, 0));
+    const boxSize = Math.max(0, finiteOr(obj?.boxSize, 0));
+    const bKpc = Math.max(0, impactB * boxSize * 0.5 * toKpc);
+    const sid = store.getSelectedSightlineId() || `${sanitizeSlug(obj?.name ?? 'session')}_b${bKpc.toFixed(0)}kpc`;
+    const rawSpectra = ctx.getActiveSpectra();
+    const spectra = Array.isArray(rawSpectra) ? rawSpectra : [];
     const rows: Array<Record<string, unknown>> = [];
     for (const sp of spectra) {
-      if (!sp.components || sp.components.length === 0) {
+      if (!sp) continue;
+      const waveA = Math.max(0, finiteOr(sp.wavelengthA, 0));
+      const ewMa = finiteOr(sp.ewMilliA, 0.0);
+      const logNTotal = finiteOr(sp.logNTotal, 0.0);
+      const comps = Array.isArray(sp.components) ? sp.components : [];
+      if (comps.length === 0) {
         rows.push({
           sightline_id: sid,
           ion: sp.ionId,
-          rest_wavelength_a: sp.wavelengthA,
+          rest_wavelength_a: waveA,
           component_index: 1,
           v_center_kms: 0.0,
-          log_n_cm2: Number.isFinite(sp.logNTotal) ? sp.logNTotal : 0.0,
+          log_n_cm2: logNTotal,
           b_doppler_kms: 20.0,
-          ew_ma: Number.isFinite(sp.ewMilliA) ? sp.ewMilliA : 0.0,
-          log_n_total_cm2: Number.isFinite(sp.logNTotal) ? sp.logNTotal : 0.0,
+          ew_ma: ewMa,
+          log_n_total_cm2: logNTotal,
           reduced_chi2: 1.0,
           impact_b_kpc: bKpc,
         });
       } else {
-        sp.components.forEach((c, idx) => {
+        comps.forEach((c, idx) => {
+          const bRaw = finiteOr(c?.bDoppler, 20.0);
           rows.push({
             sightline_id: sid,
             ion: sp.ionId,
-            rest_wavelength_a: sp.wavelengthA,
+            rest_wavelength_a: waveA,
             component_index: idx + 1,
-            v_center_kms: c.vCenter,
-            log_n_cm2: c.logN,
-            b_doppler_kms: c.bDoppler,
-            ew_ma: Number.isFinite(sp.ewMilliA) ? sp.ewMilliA : 0.0,
-            log_n_total_cm2: Number.isFinite(sp.logNTotal) ? sp.logNTotal : 0.0,
+            v_center_kms: finiteOr(c?.vCenter, 0.0),
+            log_n_cm2: finiteOr(c?.logN, 0.0),
+            b_doppler_kms: bRaw > 0 ? bRaw : 20.0,
+            ew_ma: ewMa,
+            log_n_total_cm2: logNTotal,
             reduced_chi2: 1.0,
             impact_b_kpc: bKpc,
           });
@@ -1214,33 +1352,42 @@ export class VoInteropModal {
     const ctx = this.opts.getContext();
     const st = store.get();
     const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const bKpc = Math.max(0, st.ray.impactB * obj.boxSize * 0.5 * toKpc);
-    const sid = store.getSelectedSightlineId() || `${sanitizeSlug(obj.name)}_b${bKpc.toFixed(0)}kpc`;
-    const spectra = ctx.getActiveSpectra();
+    const toKpc = Math.max(0, finiteOr(unitToKpcFactor(obj.unit), 1));
+    const impactB = Math.max(0, finiteOr(st.ray?.impactB, 0));
+    const boxSize = Math.max(0, finiteOr(obj?.boxSize, 0));
+    const bKpc = Math.max(0, impactB * boxSize * 0.5 * toKpc);
+    const sid = store.getSelectedSightlineId() || `${sanitizeSlug(obj?.name ?? 'session')}_b${bKpc.toFixed(0)}kpc`;
+    const rawSpectra = ctx.getActiveSpectra();
+    const spectra = Array.isArray(rawSpectra) ? rawSpectra : [];
     return spectra.map((sp) => {
-      const ew = Number.isFinite(sp.ewMilliA) ? sp.ewMilliA : 0.0;
-      const logN = Number.isFinite(sp.logNTotal) ? sp.logNTotal : 0.0;
-      const comps = sp.components || [];
+      const ew = finiteOr(sp.ewMilliA, 0.0);
+      const logN = finiteOr(sp.logNTotal, 0.0);
+      const comps = Array.isArray(sp.components) ? sp.components : [];
       let vCent = 0.0;
       let dv90 = 0.0;
       if (comps.length > 0) {
         let vMin = Infinity;
         let vMax = -Infinity;
         let sumV = 0;
+        let validCount = 0;
         for (const c of comps) {
+          if (!c || !Number.isFinite(c.vCenter) || !Number.isFinite(c.bDoppler)) continue;
+          const b = Math.max(0, c.bDoppler);
           sumV += c.vCenter;
-          vMin = Math.min(vMin, c.vCenter - 1.645 * c.bDoppler);
-          vMax = Math.max(vMax, c.vCenter + 1.645 * c.bDoppler);
+          validCount += 1;
+          vMin = Math.min(vMin, c.vCenter - 1.645 * b);
+          vMax = Math.max(vMax, c.vCenter + 1.645 * b);
         }
-        vCent = sumV / comps.length;
-        dv90 = Math.max(0, vMax - vMin);
+        if (validCount > 0 && Number.isFinite(vMin) && Number.isFinite(vMax)) {
+          vCent = sumV / validCount;
+          dv90 = Math.max(0, vMax - vMin);
+        }
       }
       const flag = ew >= 30 ? (logN >= 14.8 ? 'SATURATED' : 'DETECTED') : 'UPPER_LIMIT';
       return {
         sightline_id: sid,
         ion: sp.ionId,
-        rest_wavelength_a: sp.wavelengthA,
+        rest_wavelength_a: Math.max(0, finiteOr(sp.wavelengthA, 0)),
         log_n_total_cm2: logN,
         ew_ma: ew,
         n_components: comps.length,
@@ -1255,8 +1402,10 @@ export class VoInteropModal {
   private buildVotableRequestBody(kind: VoTableKind, responseFormat: 'json' | 'xml'): Record<string, unknown> {
     const st = store.get();
     const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const bKpc = Math.max(0, st.ray.impactB * obj.boxSize * 0.5 * toKpc);
+    const toKpc = Math.max(0, finiteOr(unitToKpcFactor(obj.unit), 1));
+    const impactB = Math.max(0, finiteOr(st.ray?.impactB, 0));
+    const boxSize = Math.max(0, finiteOr(obj?.boxSize, 0));
+    const bKpc = Math.max(0, impactB * boxSize * 0.5 * toKpc);
     const ctx = this.opts.getContext();
 
     const body: Record<string, unknown> = {
@@ -1266,10 +1415,10 @@ export class VoInteropModal {
       object_name: obj.name,
       scale: st.activeScale,
       suite: obj.suite,
-      redshift: obj.redshift,
+      redshift: finiteOr(obj.redshift, 0),
       impact_b_kpc: bKpc,
-      resolving_power: st.spectraControls.rUV,
-      snr: st.spectraControls.snr,
+      resolving_power: Math.max(0, finiteOr(st.spectraControls?.rUV, 0)),
+      snr: Math.max(0, finiteOr(st.spectraControls?.snr, 0)),
     };
 
     if (kind === 'components') {
@@ -1279,16 +1428,18 @@ export class VoInteropModal {
       const summary = this.buildActiveAbsorberSummaryPayload();
       if (summary.length > 0) body.absorber_summary = summary;
     } else if (kind === 'catalog') {
-      const rows = ctx.getCatalogRows();
+      const rawRows = ctx.getCatalogRows();
+      const rows = Array.isArray(rawRows) ? rawRows : [];
       if (rows.length > 0) body.catalog_rows = rows.slice(0, 500);
     }
     return body;
   }
 
   private async fetchVotablePreview(): Promise<void> {
+    if (this.destroyed) return;
     const { ctrl, seq } = this.beginFetch('votable');
-    this.votMetaEl.textContent = 'Building IVOA VOTable 1.4 XML...';
-    if (!this.lastVotable) {
+    if (this.votMetaEl) this.votMetaEl.textContent = 'Building IVOA VOTable 1.4 XML...';
+    if (!this.lastVotable && this.votPreviewEl) {
       this.votPreviewEl.innerHTML = renderSkeletonLines({
         label: 'Loading IVOA VOTable 1.4 XML',
         includeTitle: true,
@@ -1304,51 +1455,76 @@ export class VoInteropModal {
       });
       if (!this.isFetchCurrent('votable', ctrl, seq)) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as VotableJsonEnvelope;
+      const raw = await safeJsonFromResponse(res);
       if (!this.isFetchCurrent('votable', ctrl, seq)) return;
+      if (!isPlainRecord(raw) || typeof raw.xml !== 'string') {
+        throw new Error('Malformed VOTable response payload');
+      }
+      const fields: VotableFieldMeta[] = Array.isArray(raw.fields)
+        ? raw.fields.filter((f): f is VotableFieldMeta => isPlainRecord(f) && typeof f.name === 'string')
+        : [];
+      const data: VotableJsonEnvelope = {
+        kind: typeof raw.kind === 'string' ? raw.kind : this.votableKind,
+        filename: typeof raw.filename === 'string' ? raw.filename : `${this.votableKind}.vot`,
+        table_name: typeof raw.table_name === 'string' ? raw.table_name : 'VOTable',
+        description: typeof raw.description === 'string' ? raw.description : '',
+        row_count: Math.max(0, finiteOr(raw.row_count, 0)),
+        field_count: Math.max(0, finiteOr(raw.field_count, fields.length)),
+        fields,
+        xml: raw.xml,
+      };
       this.lastVotable = data;
-      this.votMetaEl.textContent = `${data.table_name}, ${data.row_count} rows, ${data.field_count} IVOA fields (${data.filename})`;
-      this.votUcdRowEl.innerHTML = data.fields
-        .map((f) => {
-          const ucd = f.ucd ? ` ${escapeHtml(f.ucd)}` : '';
-          const unit = f.unit ? ` [${escapeHtml(f.unit)}]` : '';
-          return `<span class="vo-ucd-pill"><strong>${escapeHtml(f.name)}</strong><span>${ucd}${unit}</span></span>`;
-        })
-        .join('');
-      const preview =
-        data.xml.length > 5200
-          ? `${data.xml.slice(0, 5200)}\n<!-- ... truncated preview (${data.xml.length} bytes total) ... -->`
-          : data.xml;
-      this.votPreviewEl.textContent = preview;
+      if (this.votMetaEl) {
+        this.votMetaEl.textContent = `${data.table_name}, ${data.row_count} rows, ${data.field_count} IVOA fields (${data.filename})`;
+      }
+      if (this.votUcdRowEl) {
+        this.votUcdRowEl.innerHTML = data.fields
+          .map((f) => {
+            const ucd = typeof f.ucd === 'string' && f.ucd ? ` ${escapeHtml(f.ucd)}` : '';
+            const unit = typeof f.unit === 'string' && f.unit ? ` [${escapeHtml(f.unit)}]` : '';
+            return `<span class="vo-ucd-pill"><strong>${escapeHtml(f.name)}</strong><span>${ucd}${unit}</span></span>`;
+          })
+          .join('');
+      }
+      if (this.votPreviewEl) {
+        const preview =
+          data.xml.length > 5200
+            ? `${data.xml.slice(0, 5200)}\n<!-- ... truncated preview (${data.xml.length} bytes total) ... -->`
+            : data.xml;
+        this.votPreviewEl.textContent = preview;
+      }
     } catch (err) {
       if (!this.isFetchCurrent('votable', ctrl, seq)) return;
+      this.lastVotable = null;
       const msg = err instanceof Error ? err.message : String(err);
-      this.votMetaEl.textContent = `VOTable generation unavailable (${msg})`;
-      this.votPreviewEl.textContent = `Could not contact /api/vo/votable: ${msg}`;
+      if (this.votUcdRowEl) this.votUcdRowEl.innerHTML = '';
+      if (this.votMetaEl) this.votMetaEl.textContent = `VOTable generation unavailable (${msg})`;
+      if (this.votPreviewEl) this.votPreviewEl.textContent = `Could not contact /api/vo/votable: ${msg}`;
     }
   }
 
   private async downloadVotable(): Promise<void> {
-    if (this.lastVotable?.xml) {
+    if (this.destroyed) return;
+    if (!this.lastVotable?.xml || this.lastVotable.kind !== this.votableKind) {
+      await this.fetchVotablePreview();
+      if (this.destroyed) return;
+    }
+    if (this.lastVotable?.xml && this.lastVotable.kind === this.votableKind) {
       const outName = this.macroOutputPath || this.lastVotable.filename;
       const blob = new Blob([this.lastVotable.xml], { type: 'application/x-votable+xml;charset=utf-8' });
       triggerDownload(blob, outName);
       uisfx.play('select');
       this.setFooterStatus(`Downloaded IVOA VOTable 1.4 (${outName})`, 'ok');
       this.opts.onNotify?.('Exported IVOA VOTable 1.4', outName);
-      return;
-    }
-    await this.fetchVotablePreview();
-    if (this.lastVotable?.xml) {
-      const outName = this.macroOutputPath || this.lastVotable.filename;
-      const blob = new Blob([this.lastVotable.xml], { type: 'application/x-votable+xml;charset=utf-8' });
-      triggerDownload(blob, outName);
     }
   }
 
   private async copyVotableXml(): Promise<void> {
-    if (!this.lastVotable?.xml) return;
-    const ok = await copyTextToClipboard(this.lastVotable.xml);
+    if (!this.lastVotable?.xml || this.lastVotable.kind !== this.votableKind) {
+      this.setFooterStatus('VOTable XML not loaded yet', 'warn');
+      return;
+    }
+    const ok = await copyTextToClipboard(this.lastVotable.xml).catch(() => false);
     this.setFooterStatus(
       ok ? 'Copied IVOA VOTable 1.4 XML to clipboard' : 'Clipboard unavailable — use Download .vot',
       ok ? 'ok' : 'warn',
@@ -1356,10 +1532,26 @@ export class VoInteropModal {
   }
 
   private async inspectUploadedVotable(file: File): Promise<void> {
+    if (this.destroyed || !file) return;
+    if (file.size > MAX_VOTABLE_UPLOAD_BYTES) {
+      if (this.votParseStatusEl) {
+        this.votParseStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VOTABLE_UPLOAD_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`;
+        this.votParseStatusEl.className = 'vo-status-msg warn';
+      }
+      return;
+    }
     const { ctrl, seq } = this.beginFetch('votable-parse');
     try {
       const xml = await file.text();
       if (!this.isFetchCurrent('votable-parse', ctrl, seq)) return;
+      const textBytes = new TextEncoder().encode(xml).byteLength;
+      if (textBytes > MAX_VOTABLE_UPLOAD_BYTES) {
+        if (this.votParseStatusEl) {
+          this.votParseStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VOTABLE_UPLOAD_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`;
+          this.votParseStatusEl.className = 'vo-status-msg warn';
+        }
+        return;
+      }
       const res = await fetch(`${API_BASE}/api/vo/votable/parse`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1367,34 +1559,40 @@ export class VoInteropModal {
         body: JSON.stringify({ xml, max_preview_rows: 15 }),
       });
       if (!this.isFetchCurrent('votable-parse', ctrl, seq)) return;
-      const json = (await res.json()) as {
-        ok?: boolean;
-        table_name?: string;
-        row_count?: number;
-        fields?: VotableFieldMeta[];
-        error?: string;
-      };
+      const rawJson = await safeJsonFromResponse(res);
       if (!this.isFetchCurrent('votable-parse', ctrl, seq)) return;
-      if (!res.ok || !json.ok) {
-        this.votParseStatusEl.textContent = `Parse error: ${json.error || `HTTP ${res.status}`}`;
-        this.votParseStatusEl.className = 'vo-status-msg warn';
+      const json = isPlainRecord(rawJson) ? rawJson : null;
+      if (!res.ok || !json || !json.ok) {
+        const errText =
+          json && typeof json.error === 'string' && json.error ? json.error : `HTTP ${res.status}`;
+        if (this.votParseStatusEl) {
+          this.votParseStatusEl.textContent = `Parse error: ${errText}`;
+          this.votParseStatusEl.className = 'vo-status-msg warn';
+        }
         return;
       }
-      const fieldCount = json.fields?.length ?? 0;
-      this.votParseStatusEl.textContent = `Validated "${file.name}": ${json.table_name || 'Table'}, ${json.row_count ?? 0} rows, ${fieldCount} fields`;
-      this.votParseStatusEl.className = 'vo-status-msg ok';
+      const fieldCount = Array.isArray(json.fields) ? json.fields.length : 0;
+      const tableName = typeof json.table_name === 'string' && json.table_name ? json.table_name : 'Table';
+      const rowCount = Math.max(0, finiteOr(json.row_count, 0));
+      if (this.votParseStatusEl) {
+        this.votParseStatusEl.textContent = `Validated "${file.name}": ${tableName}, ${rowCount} rows, ${fieldCount} fields`;
+        this.votParseStatusEl.className = 'vo-status-msg ok';
+      }
       this.setFooterStatus(`Parsed uploaded VOTable (${file.name})`, 'ok');
     } catch (err) {
       if (!this.isFetchCurrent('votable-parse', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.votParseStatusEl.textContent = `Failed to read VOTable: ${msg}`;
-      this.votParseStatusEl.className = 'vo-status-msg warn';
+      if (this.votParseStatusEl) {
+        this.votParseStatusEl.textContent = `Failed to read VOTable: ${msg}`;
+        this.votParseStatusEl.className = 'vo-status-msg warn';
+      }
     }
   }
 
   private async fetchSampStatus(): Promise<void> {
+    if (this.destroyed) return;
     const { ctrl, seq } = this.beginFetch('samp-status');
-    if (!this.lastSampStatus) {
+    if (!this.lastSampStatus && this.sampPeersEl) {
       this.sampPeersEl.innerHTML = renderSkeletonLines({
         label: 'Checking local IVOA SAMP 1.3 hub',
         widths: [56, 72],
@@ -1405,8 +1603,35 @@ export class VoInteropModal {
       const res = await fetch(`${API_BASE}/api/vo/samp/status`, { signal: ctrl.signal });
       if (!this.isFetchCurrent('samp-status', ctrl, seq)) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const status = (await res.json()) as SampStatusPayload;
+      const raw = await safeJsonFromResponse(res);
       if (!this.isFetchCurrent('samp-status', ctrl, seq)) return;
+      if (
+        !isPlainRecord(raw) ||
+        (typeof raw.hub_detected !== 'boolean' &&
+          typeof raw.connected !== 'boolean' &&
+          typeof raw.status_message !== 'string' &&
+          !Array.isArray(raw.peers))
+      ) {
+        throw new Error('Malformed SAMP status response');
+      }
+      const peers: SampPeerInfo[] = Array.isArray(raw.peers)
+        ? raw.peers
+            .filter((p): p is Record<string, unknown> => isPlainRecord(p))
+            .map((p) => ({
+              client_id: typeof p.client_id === 'string' ? p.client_id : '',
+              name: typeof p.name === 'string' ? p.name : 'Unknown peer',
+              description: typeof p.description === 'string' ? p.description : undefined,
+            }))
+        : [];
+      const status: SampStatusPayload = {
+        hub_detected: Boolean(raw.hub_detected),
+        connected: Boolean(raw.connected),
+        hub_url: typeof raw.hub_url === 'string' ? raw.hub_url : undefined,
+        profile_version: typeof raw.profile_version === 'string' ? raw.profile_version : undefined,
+        peers,
+        status_message:
+          typeof raw.status_message === 'string' ? raw.status_message : 'SAMP hub status unavailable',
+      };
       this.lastSampStatus = status;
       this.renderSampStatus(status);
     } catch (err) {
@@ -1422,19 +1647,25 @@ export class VoInteropModal {
   }
 
   private renderSampStatus(status: SampStatusPayload): void {
-    const online = status.hub_detected && status.connected;
-    this.sampPillEl.className = `vo-samp-pill ${online ? 'online' : 'offline'}`;
-    this.sampPillEl.innerHTML = `<span class="vo-status-dot" role="status" aria-live="polite"></span><span>${escapeHtml(
-      online ? 'SAMP 1.3 Hub Connected' : 'SAMP Hub Offline',
-    )}</span>`;
+    const online = Boolean(status.hub_detected && status.connected);
+    if (this.sampPillEl) {
+      this.sampPillEl.className = `vo-samp-pill ${online ? 'online' : 'offline'}`;
+      this.sampPillEl.setAttribute('role', 'status');
+      this.sampPillEl.setAttribute('aria-live', 'polite');
+      this.sampPillEl.innerHTML = `<span class="vo-status-dot" aria-hidden="true"></span><span>${escapeHtml(
+        online ? 'SAMP 1.3 Hub Connected' : 'SAMP Hub Offline',
+      )}</span>`;
+    }
+    if (!this.sampPeersEl) return;
 
     if (online) {
+      const peers = Array.isArray(status.peers) ? status.peers : [];
       const peerHtml =
-        status.peers.length > 0
-          ? status.peers
+        peers.length > 0
+          ? peers
               .map(
                 (p) =>
-                  `<span class="vo-ucd-pill"><strong>${escapeHtml(p.name)}</strong><span>${escapeHtml(p.client_id)}</span></span>`,
+                  `<span class="vo-ucd-pill"><strong>${escapeHtml(String(p?.name ?? 'Peer'))}</strong><span>${escapeHtml(String(p?.client_id ?? ''))}</span></span>`,
               )
               .join(' ')
           : '<span>No external VO desktop apps registered yet — open TOPCAT, Aladin, or SAOImageDS9.</span>';
@@ -1443,19 +1674,24 @@ export class VoInteropModal {
         <div class="vo-pill-row">${peerHtml}</div>
       </div>`;
     } else {
-      this.sampPeersEl.textContent = status.status_message;
+      this.sampPeersEl.textContent = status.status_message || 'SAMP hub offline';
     }
   }
 
   private async broadcastSamp(mtype: string): Promise<void> {
+    if (this.destroyed || !mtype.trim()) return;
     const st = store.get();
     const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const bKpc = Math.max(0, st.ray.impactB * obj.boxSize * 0.5 * toKpc);
+    const toKpc = Math.max(0, finiteOr(unitToKpcFactor(obj.unit), 1));
+    const impactB = Math.max(0, finiteOr(st.ray?.impactB, 0));
+    const boxSize = Math.max(0, finiteOr(obj?.boxSize, 0));
+    const bKpc = Math.max(0, impactB * boxSize * 0.5 * toKpc);
     const votKind = (this.sampTableKindSel?.value as VoTableKind) || 'components';
     const mapKind = this.sampMapKindSel?.value || 'xray_sb';
 
-    this.sampLogEl.textContent = `Staging payload and calling samp.hub.notifyAll (${mtype})...`;
+    if (this.sampLogEl) {
+      this.sampLogEl.textContent = `Staging payload and calling samp.hub.notifyAll (${mtype})...`;
+    }
 
     const payload: Record<string, unknown> = {
       mtype,
@@ -1465,7 +1701,7 @@ export class VoInteropModal {
       object_name: obj.name,
       scale: st.activeScale,
       suite: obj.suite,
-      redshift: obj.redshift,
+      redshift: finiteOr(obj.redshift, 0),
       impact_b_kpc: bKpc,
       name: `CGS ${obj.name} (${mtype})`,
     };
@@ -1473,7 +1709,8 @@ export class VoInteropModal {
       const comps = this.buildActiveVoigtPayload();
       if (comps.length > 0) payload.components = comps;
     } else if (mtype === 'table.load.votable' && votKind === 'catalog') {
-      const rows = this.opts.getContext().getCatalogRows();
+      const rawRows = this.opts.getContext().getCatalogRows();
+      const rows = Array.isArray(rawRows) ? rawRows : [];
       if (rows.length > 0) payload.catalog_rows = rows.slice(0, 500);
     }
 
@@ -1486,17 +1723,38 @@ export class VoInteropModal {
         body: JSON.stringify(payload),
       });
       if (!this.isFetchCurrent('samp-broadcast', ctrl, seq)) return;
-      const data = (await res.json()) as SampBroadcastPayload;
+      const raw = await safeJsonFromResponse(res);
       if (!this.isFetchCurrent('samp-broadcast', ctrl, seq)) return;
+      if (!isPlainRecord(raw)) {
+        const errMsg = res.ok ? 'Malformed SAMP broadcast response' : `HTTP ${res.status}`;
+        if (this.sampLogEl) this.sampLogEl.textContent = `SAMP broadcast failed: ${errMsg}`;
+        this.setFooterStatus(`SAMP broadcast error: ${errMsg}`, 'warn');
+        return;
+      }
+      const data: SampBroadcastPayload = {
+        ok: Boolean(raw.ok),
+        hub_detected: Boolean(raw.hub_detected),
+        mtype: typeof raw.mtype === 'string' ? raw.mtype : mtype,
+        staged_url: typeof raw.staged_url === 'string' ? raw.staged_url : undefined,
+        filename: typeof raw.filename === 'string' ? raw.filename : undefined,
+        hub_url: typeof raw.hub_url === 'string' ? raw.hub_url : undefined,
+        recipients_notified: Math.max(0, finiteOr(raw.recipients_notified, 0)),
+        status_message:
+          typeof raw.status_message === 'string'
+            ? raw.status_message
+            : res.ok
+              ? 'Broadcast completed'
+              : `HTTP ${res.status}`,
+      };
       const lines = [
         `MType: ${data.mtype}`,
         `Status: ${data.status_message}`,
       ];
       if (data.staged_url) lines.push(`Staged Loopback URL: ${data.staged_url}`);
       if (data.hub_url) lines.push(`Hub XML-RPC: ${data.hub_url}`);
-      this.sampLogEl.textContent = lines.join('\n');
+      if (this.sampLogEl) this.sampLogEl.textContent = lines.join('\n');
 
-      if (data.ok) {
+      if (res.ok && data.ok) {
         uisfx.play('select');
         this.setFooterStatus(`SAMP broadcast succeeded (${mtype})`, 'ok');
         this.opts.onNotify?.('Broadcasted to SAMP Hub', data.status_message);
@@ -1509,7 +1767,7 @@ export class VoInteropModal {
     } catch (err) {
       if (!this.isFetchCurrent('samp-broadcast', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.sampLogEl.textContent = `SAMP broadcast request failed: ${msg}`;
+      if (this.sampLogEl) this.sampLogEl.textContent = `SAMP broadcast request failed: ${msg}`;
       this.setFooterStatus(`SAMP request error: ${msg}`, 'warn');
     }
   }
@@ -1517,11 +1775,14 @@ export class VoInteropModal {
   private buildSessionStatePayload(): Record<string, unknown> {
     const st = store.get();
     const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const bKpc = Math.max(0, st.ray.impactB * obj.boxSize * 0.5 * toKpc);
-    const r200cKpc = (obj.r200c ?? obj.boxSize * 0.5) * toKpc;
+    const toKpc = Math.max(0, finiteOr(unitToKpcFactor(obj.unit), 1));
+    const impactB = Math.max(0, finiteOr(st.ray?.impactB, 0));
+    const boxSize = Math.max(0, finiteOr(obj?.boxSize, 0));
+    const bKpc = Math.max(0, impactB * boxSize * 0.5 * toKpc);
+    const r200cKpc = Math.max(0, finiteOr(obj?.r200c ?? boxSize * 0.5, 0) * toKpc);
     const ctx = this.opts.getContext();
-    const rawSess = ctx.serializeSession();
+    const maybeRaw = ctx.serializeSession();
+    const rawSess = isPlainRecord(maybeRaw) ? maybeRaw : {};
 
     return {
       scale: st.activeScale,
@@ -1529,7 +1790,7 @@ export class VoInteropModal {
       galaxy_label: obj.name,
       suite: obj.suite,
       snapshot_source: obj.hdf5Path || `atlas:${obj.id}`,
-      redshift: obj.redshift,
+      redshift: finiteOr(obj.redshift, 0),
       r200c_kpc: Number(r200cKpc.toFixed(2)),
       active_field: st.activeField,
       render_mode: st.renderMode,
@@ -1545,19 +1806,19 @@ export class VoInteropModal {
         distance: 1.85,
       },
       sightline: {
-        impact_b: st.ray.impactB,
+        impact_b: impactB,
         b_kpc: Number(bKpc.toFixed(2)),
-        azimuth_deg: st.ray.azimuthDeg,
-        inclination_deg: st.ray.inclinationDeg,
+        azimuth_deg: finiteOr(st.ray?.azimuthDeg, 0),
+        inclination_deg: finiteOr(st.ray?.inclinationDeg, 0),
         selected_sightline_id: store.getSelectedSightlineId(),
         custom_ray_active: store.isCustomRayActive(),
       },
       instrument: {
-        r_uv: st.spectraControls.rUV,
-        r_euv: st.spectraControls.rEUV,
-        r_xray: st.spectraControls.rXray,
-        snr: st.spectraControls.snr,
-        vel_window_kms: st.spectraControls.velWindow,
+        r_uv: Math.max(0, finiteOr(st.spectraControls?.rUV, 0)),
+        r_euv: Math.max(0, finiteOr(st.spectraControls?.rEUV, 0)),
+        r_xray: Math.max(0, finiteOr(st.spectraControls?.rXray, 0)),
+        snr: Math.max(0, finiteOr(st.spectraControls?.snr, 0)),
+        vel_window_kms: Math.max(0, finiteOr(st.spectraControls?.velWindow, 0)),
         cloudy_model: ctx.getCloudyModel?.() || 'c17-fg11',
         show_intrinsic: st.spectraControls.showIntrinsic,
         show_noise: st.spectraControls.showNoise,
@@ -1574,32 +1835,40 @@ export class VoInteropModal {
   }
 
   private async fetchSessionBundle(): Promise<void> {
+    if (this.destroyed) return;
     const payload = this.buildSessionStatePayload();
     const st = store.get();
     const obj = st.activeObject;
-    const toKpc = unitToKpcFactor(obj.unit);
-    const bKpc = Math.max(0, st.ray.impactB * obj.boxSize * 0.5 * toKpc);
+    const toKpc = Math.max(0, finiteOr(unitToKpcFactor(obj.unit), 1));
+    const impactB = Math.max(0, finiteOr(st.ray?.impactB, 0));
+    const boxSize = Math.max(0, finiteOr(obj?.boxSize, 0));
+    const bKpc = Math.max(0, impactB * boxSize * 0.5 * toKpc);
+    const rUv = Math.max(0, finiteOr(st.spectraControls?.rUV, 0));
+    const snr = Math.max(0, finiteOr(st.spectraControls?.snr, 0));
+    const z = finiteOr(obj?.redshift, 0);
 
-    this.sessionKvEl.innerHTML = [
-      ['Object', obj.name],
-      ['Suite / Scale', `${obj.suite} (${st.activeScale})`],
-      ['3D Field', `${st.activeField} (${st.renderMode})`],
-      ['Sightline', `b = ${bKpc.toFixed(1)} kpc`],
-      ['Spectrograph', `R = ${st.spectraControls.rUV.toLocaleString()} / SNR ${st.spectraControls.snr}`],
-      ['Transfer', `${st.transfer.preset} / ${st.transfer.colormap}`],
-      ['Redshift', `z = ${obj.redshift.toFixed(3)}`],
-      ['Theme / Layout', `${st.theme} / ${st.layoutMode}`],
-    ]
-      .map(
-        ([k, v]) => `<div class="vo-kv-cell">
-          <span class="vo-kv-label">${escapeHtml(k)}</span>
-          <span class="vo-kv-val mono">${escapeHtml(v)}</span>
-        </div>`,
-      )
-      .join('');
+    if (this.sessionKvEl) {
+      this.sessionKvEl.innerHTML = [
+        ['Object', obj.name],
+        ['Suite / Scale', `${obj.suite} (${st.activeScale})`],
+        ['3D Field', `${st.activeField} (${st.renderMode})`],
+        ['Sightline', `b = ${bKpc.toFixed(1)} kpc`],
+        ['Spectrograph', `R = ${rUv.toLocaleString()} / SNR ${snr}`],
+        ['Transfer', `${st.transfer.preset} / ${st.transfer.colormap}`],
+        ['Redshift', `z = ${z.toFixed(3)}`],
+        ['Theme / Layout', `${st.theme} / ${st.layoutMode}`],
+      ]
+        .map(
+          ([k, v]) => `<div class="vo-kv-cell">
+            <span class="vo-kv-label">${escapeHtml(k)}</span>
+            <span class="vo-kv-val mono">${escapeHtml(v)}</span>
+          </div>`,
+        )
+        .join('');
+    }
 
     const { ctrl, seq } = this.beginFetch('session-export');
-    if (!this.lastSessionBundle) {
+    if (!this.lastSessionBundle && this.sessionPreviewEl) {
       this.sessionPreviewEl.innerHTML = renderSkeletonLines({
         label: 'Building reproducible session bundle',
         includeTitle: true,
@@ -1615,32 +1884,49 @@ export class VoInteropModal {
       });
       if (!this.isFetchCurrent('session-export', ctrl, seq)) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const bundle = (await res.json()) as SessionBundleResponse;
+      const raw = await safeJsonFromResponse(res);
       if (!this.isFetchCurrent('session-export', ctrl, seq)) return;
+      if (!isPlainRecord(raw) || typeof raw.sha256_fingerprint !== 'string') {
+        throw new Error('Malformed session bundle response');
+      }
+      const bundle = raw as unknown as SessionBundleResponse;
       this.lastSessionBundle = bundle;
-      this.sessionHashEl.textContent = `SHA-256: ${bundle.sha256_fingerprint.slice(0, 16)}...`;
-      this.sessionHashEl.dataset.tooltip = bundle.sha256_fingerprint;
-      this.sessionPreviewEl.textContent = JSON.stringify(bundle, null, 2);
+      if (this.sessionHashEl) {
+        this.sessionHashEl.textContent = `SHA-256: ${bundle.sha256_fingerprint.slice(0, 16)}...`;
+        this.sessionHashEl.dataset.tooltip = bundle.sha256_fingerprint;
+      }
+      if (this.sessionPreviewEl) {
+        this.sessionPreviewEl.textContent = JSON.stringify(bundle, null, 2);
+      }
     } catch (err) {
       if (!this.isFetchCurrent('session-export', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.sessionHashEl.textContent = 'SHA-256: offline fallback';
-      this.sessionPreviewEl.textContent = JSON.stringify(
-        { schema: 'cgs-session-bundle', schemaVersion: 1, state: payload },
-        null,
-        2,
-      );
+      if (this.sessionHashEl) {
+        this.sessionHashEl.textContent = 'SHA-256: offline fallback';
+        this.sessionHashEl.removeAttribute('data-tooltip');
+      }
+      if (this.sessionPreviewEl) {
+        this.sessionPreviewEl.textContent = JSON.stringify(
+          { schema: 'cgs-session-bundle', schemaVersion: 1, state: payload },
+          null,
+          2,
+        );
+      }
       this.setFooterStatus(`Session bundle export fallback (${msg})`, 'warn');
     }
   }
 
   private async downloadSessionBundle(): Promise<void> {
-    if (!this.lastSessionBundle) await this.fetchSessionBundle();
+    if (this.destroyed) return;
+    if (!this.lastSessionBundle) {
+      await this.fetchSessionBundle();
+      if (this.destroyed) return;
+    }
     const obj = store.get().activeObject;
     const filename = `halosight-session-${sanitizeSlug(obj.name)}.cgs.json`;
     const text = this.lastSessionBundle
       ? JSON.stringify(this.lastSessionBundle, null, 2)
-      : this.sessionPreviewEl.textContent || '{}';
+      : this.sessionPreviewEl?.textContent || '{}';
     triggerDownload(new Blob([`${text}\n`], { type: 'application/json;charset=utf-8' }), filename);
     uisfx.play('select');
     this.setFooterStatus(`Saved reproducible session bundle (${filename})`, 'ok');
@@ -1650,8 +1936,12 @@ export class VoInteropModal {
   private async copySessionJson(): Promise<void> {
     const text = this.lastSessionBundle
       ? JSON.stringify(this.lastSessionBundle, null, 2)
-      : this.sessionPreviewEl.textContent || '';
-    const ok = await copyTextToClipboard(text);
+      : this.sessionPreviewEl?.textContent || '';
+    if (!text) {
+      this.setFooterStatus('Session bundle not ready yet', 'warn');
+      return;
+    }
+    const ok = await copyTextToClipboard(text).catch(() => false);
     this.setFooterStatus(
       ok ? 'Copied .cgs.json session bundle to clipboard' : 'Clipboard unavailable',
       ok ? 'ok' : 'warn',
@@ -1660,7 +1950,7 @@ export class VoInteropModal {
 
   private async copyShareableStateLink(): Promise<void> {
     const url = this.opts.getContext().getShareableUrl();
-    const ok = await copyTextToClipboard(url);
+    const ok = await copyTextToClipboard(url).catch(() => false);
     uisfx.play(ok ? 'select' : 'click');
     this.setFooterStatus(
       ok ? `Copied shareable workspace link (${url})` : 'Clipboard unavailable',
@@ -1669,47 +1959,63 @@ export class VoInteropModal {
   }
 
   private async restoreFromFile(file: File): Promise<void> {
+    if (this.destroyed || !file) return;
     if (file.size > MAX_VO_SESSION_BYTES) {
-      this.sessionValStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`;
-      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      if (this.sessionValStatusEl) {
+        this.sessionValStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`;
+        this.sessionValStatusEl.className = 'vo-status-msg warn';
+      }
       return;
     }
     try {
       const text = await file.text();
+      if (this.destroyed) return;
       const textBytes = new TextEncoder().encode(text).byteLength;
       if (textBytes > MAX_VO_SESSION_BYTES) {
-        this.sessionValStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`;
-        this.sessionValStatusEl.className = 'vo-status-msg warn';
+        if (this.sessionValStatusEl) {
+          this.sessionValStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`;
+          this.sessionValStatusEl.className = 'vo-status-msg warn';
+        }
         return;
       }
-      this.sessionPasteEl.value = text;
+      if (this.sessionPasteEl) this.sessionPasteEl.value = text;
       await this.validateAndRestoreJsonText(text, file.name);
     } catch (err) {
+      if (this.destroyed) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.sessionValStatusEl.textContent = `Could not read ${file.name}: ${msg}`;
-      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      if (this.sessionValStatusEl) {
+        this.sessionValStatusEl.textContent = `Could not read ${file.name}: ${msg}`;
+        this.sessionValStatusEl.className = 'vo-status-msg warn';
+      }
     }
   }
 
   private async validateAndRestoreJsonText(rawText: string, sourceLabel: string): Promise<void> {
+    if (this.destroyed) return;
     const trimmed = rawText.trim();
     if (!trimmed) {
-      this.sessionValStatusEl.textContent = 'Paste or drop a .cgs.json file first.';
-      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      if (this.sessionValStatusEl) {
+        this.sessionValStatusEl.textContent = 'Paste or drop a .cgs.json file first.';
+        this.sessionValStatusEl.className = 'vo-status-msg warn';
+      }
       return;
     }
     const byteLength = new TextEncoder().encode(trimmed).byteLength;
     if (byteLength > MAX_VO_SESSION_BYTES) {
-      this.sessionValStatusEl.textContent = `Rejected ${sourceLabel}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${byteLength} bytes).`;
-      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      if (this.sessionValStatusEl) {
+        this.sessionValStatusEl.textContent = `Rejected ${sourceLabel}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${byteLength} bytes).`;
+        this.sessionValStatusEl.className = 'vo-status-msg warn';
+      }
       return;
     }
     let parsed: unknown;
     try {
       parsed = JSON.parse(trimmed);
     } catch {
-      this.sessionValStatusEl.textContent = `Invalid JSON in ${sourceLabel}.`;
-      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      if (this.sessionValStatusEl) {
+        this.sessionValStatusEl.textContent = `Invalid JSON in ${sourceLabel}.`;
+        this.sessionValStatusEl.className = 'vo-status-msg warn';
+      }
       return;
     }
 
@@ -1722,32 +2028,55 @@ export class VoInteropModal {
         body: JSON.stringify(parsed),
       });
       if (!this.isFetchCurrent('session-validate', ctrl, seq)) return;
-      const report = (await res.json()) as SessionValidationResponse;
+      const rawReport = await safeJsonFromResponse(res);
       if (!this.isFetchCurrent('session-validate', ctrl, seq)) return;
-      if (!report.valid || !report.normalized_bundle) {
-        this.sessionValStatusEl.textContent = `Validation failed: ${report.errors.join('; ') || 'Invalid bundle'}`;
-        this.sessionValStatusEl.className = 'vo-status-msg warn';
+      if (!res.ok || !isPlainRecord(rawReport)) {
+        const errText =
+          isPlainRecord(rawReport) && Array.isArray(rawReport.errors) && rawReport.errors.length > 0
+            ? rawReport.errors.map(String).join('; ')
+            : `HTTP ${res.status}`;
+        if (this.sessionValStatusEl) {
+          this.sessionValStatusEl.textContent = `Validation failed: ${errText}`;
+          this.sessionValStatusEl.className = 'vo-status-msg warn';
+        }
+        return;
+      }
+      const report = rawReport as unknown as SessionValidationResponse;
+      const errors = Array.isArray(report.errors) ? report.errors.map(String) : [];
+      const warnings = Array.isArray(report.warnings) ? report.warnings.map(String) : [];
+      const normBundle = isPlainRecord(report.normalized_bundle) ? report.normalized_bundle : null;
+      const normState = normBundle && isPlainRecord(normBundle.state) ? normBundle.state : null;
+      if (!report.valid || !normState) {
+        if (this.sessionValStatusEl) {
+          this.sessionValStatusEl.textContent = `Validation failed: ${errors.join('; ') || 'Invalid bundle'}`;
+          this.sessionValStatusEl.className = 'vo-status-msg warn';
+        }
         return;
       }
 
-      const normState = report.normalized_bundle.state;
       const flatRestore = this.normalizeBundleToFlatSession(normState);
       await this.opts.onImportSession(flatRestore);
       if (!this.isFetchCurrent('session-validate', ctrl, seq)) return;
       uisfx.play('select');
-      const integrityTag = report.integrity_verified
-        ? `SHA-256 verified (${report.computed_sha256.slice(0, 12)})`
-        : report.warnings[0] || 'Restored without signature match';
-      this.sessionValStatusEl.textContent = `Restored ${sourceLabel}, ${integrityTag}`;
-      this.sessionValStatusEl.className = 'vo-status-msg ok';
+      const computedSha = typeof report.computed_sha256 === 'string' ? report.computed_sha256 : '';
+      const integrityTag =
+        report.integrity_verified && computedSha
+          ? `SHA-256 verified (${computedSha.slice(0, 12)})`
+          : warnings[0] || 'Restored without signature match';
+      if (this.sessionValStatusEl) {
+        this.sessionValStatusEl.textContent = `Restored ${sourceLabel}, ${integrityTag}`;
+        this.sessionValStatusEl.className = 'vo-status-msg ok';
+      }
       this.setFooterStatus(`Restored session from ${sourceLabel}`, 'ok');
       this.updateSubtitle();
       void this.fetchSessionBundle();
     } catch (err) {
       if (!this.isFetchCurrent('session-validate', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.sessionValStatusEl.textContent = `Validation error: ${msg}`;
-      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      if (this.sessionValStatusEl) {
+        this.sessionValStatusEl.textContent = `Validation error: ${msg}`;
+        this.sessionValStatusEl.className = 'vo-status-msg warn';
+      }
     }
   }
 
@@ -1803,71 +2132,50 @@ export class VoInteropModal {
   }
 
   private renderCitationChips(): void {
-    this.bibSurveyRowEl.innerHTML = SURVEY_TOGGLES.map(
-      (s) =>
-        `<button type="button" class="vo-toggle-chip ${this.activeSurveys.has(s.id) ? 'active' : ''}" data-bib-survey="${escapeHtml(s.id)}" data-cursor="pointer">${escapeHtml(s.label)}</button>`,
-    ).join('');
-
-    this.bibModuleRowEl.innerHTML = [
-      ...MODULE_TOGGLES.map(
-        (m) =>
-          `<button type="button" class="vo-toggle-chip ${this.activeModules.has(m.id) ? 'active' : ''}" data-bib-module="${escapeHtml(m.id)}" data-cursor="pointer">${escapeHtml(m.label)}</button>`,
-      ),
-      `<button type="button" class="vo-toggle-chip ${this.includeVoInterop ? 'active' : ''}" data-bib-vo-toggle data-cursor="pointer">IVOA VOTable &amp; SAMP Standards</button>`,
-    ].join('');
-
-    this.bibSurveyRowEl.querySelectorAll<HTMLButtonElement>('[data-bib-survey]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.bibSurvey;
-        if (!id) return;
-        if (this.activeSurveys.has(id)) this.activeSurveys.delete(id);
-        else this.activeSurveys.add(id);
-        uisfx.play('click');
-        this.renderCitationChips();
-        void this.fetchCitations();
-      });
-    });
-
-    this.bibModuleRowEl.querySelectorAll<HTMLButtonElement>('[data-bib-module]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.bibModule;
-        if (!id) return;
-        if (this.activeModules.has(id)) this.activeModules.delete(id);
-        else this.activeModules.add(id);
-        uisfx.play('click');
-        this.renderCitationChips();
-        void this.fetchCitations();
-      });
-    });
-
-    this.bibModuleRowEl.querySelector<HTMLButtonElement>('[data-bib-vo-toggle]')?.addEventListener('click', () => {
-      this.includeVoInterop = !this.includeVoInterop;
-      uisfx.play('click');
-      this.renderCitationChips();
-      void this.fetchCitations();
-    });
+    if (this.bibSurveyRowEl) {
+      this.bibSurveyRowEl.innerHTML = SURVEY_TOGGLES.map((s) => {
+        const active = this.activeSurveys.has(s.id);
+        return `<button type="button" class="vo-toggle-chip ${active ? 'active' : ''}" aria-pressed="${String(active)}" data-bib-survey="${escapeHtml(s.id)}" data-cursor="pointer">${escapeHtml(s.label)}</button>`;
+      }).join('');
+    }
+    if (this.bibModuleRowEl) {
+      this.bibModuleRowEl.innerHTML = [
+        ...MODULE_TOGGLES.map((m) => {
+          const active = this.activeModules.has(m.id);
+          return `<button type="button" class="vo-toggle-chip ${active ? 'active' : ''}" aria-pressed="${String(active)}" data-bib-module="${escapeHtml(m.id)}" data-cursor="pointer">${escapeHtml(m.label)}</button>`;
+        }),
+        `<button type="button" class="vo-toggle-chip ${this.includeVoInterop ? 'active' : ''}" aria-pressed="${String(this.includeVoInterop)}" data-bib-vo-toggle data-cursor="pointer">IVOA VOTable &amp; SAMP Standards</button>`,
+      ].join('');
+    }
   }
 
   private async fetchCitations(): Promise<void> {
+    if (this.destroyed) return;
     const { ctrl, seq } = this.beginFetch('citations');
     if (!this.lastCitations) {
-      this.bibListEl.innerHTML = `<div style="grid-column:1/-1;">${renderSkeletonCardStack({
-        label: 'Loading verified ADS references',
-        cards: [
-          { titleWidth: 54, lineWidths: [82], compact: true },
-          { titleWidth: 46, lineWidths: [74], compact: true },
-        ],
-      })}</div>`;
-      this.bibMethodsEl.innerHTML = renderSkeletonLines({
-        label: 'Generating AAS LaTeX methods paragraph',
-        widths: [88, 94, 72],
-        compact: true,
-      });
-      this.bibPreEl.innerHTML = renderSkeletonLines({
-        label: 'Generating BibTeX entries',
-        includeTitle: true,
-        widths: [44, 86, 78, 66],
-      });
+      if (this.bibListEl) {
+        this.bibListEl.innerHTML = `<div style="grid-column:1/-1;">${renderSkeletonCardStack({
+          label: 'Loading verified ADS references',
+          cards: [
+            { titleWidth: 54, lineWidths: [82], compact: true },
+            { titleWidth: 46, lineWidths: [74], compact: true },
+          ],
+        })}</div>`;
+      }
+      if (this.bibMethodsEl) {
+        this.bibMethodsEl.innerHTML = renderSkeletonLines({
+          label: 'Generating AAS LaTeX methods paragraph',
+          widths: [88, 94, 72],
+          compact: true,
+        });
+      }
+      if (this.bibPreEl) {
+        this.bibPreEl.innerHTML = renderSkeletonLines({
+          label: 'Generating BibTeX entries',
+          includeTitle: true,
+          widths: [44, 86, 78, 66],
+        });
+      }
     }
     const st = store.get();
     const obj = st.activeObject;
@@ -1881,7 +2189,7 @@ export class VoInteropModal {
           suite: obj.suite,
           scale: st.activeScale,
           galaxy_label: obj.name,
-          redshift: obj.redshift,
+          redshift: finiteOr(obj.redshift, 0),
           cloudy_model: ctx.getCloudyModel?.() || 'c17-fg11',
           render_mode: st.renderMode,
           active_overlays: Array.from(this.activeSurveys),
@@ -1891,40 +2199,70 @@ export class VoInteropModal {
       });
       if (!this.isFetchCurrent('citations', ctrl, seq)) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = (await res.json()) as CitationsPayload;
+      const raw = await safeJsonFromResponse(res);
       if (!this.isFetchCurrent('citations', ctrl, seq)) return;
+      if (!isPlainRecord(raw)) {
+        throw new Error('Malformed citations response');
+      }
+      const entries: BibtexEntryMeta[] = Array.isArray(raw.entries)
+        ? raw.entries
+            .filter((e): e is Record<string, unknown> => isPlainRecord(e))
+            .map((e) => ({
+              key: typeof e.key === 'string' ? e.key : '',
+              category: typeof e.category === 'string' ? e.category : 'reference',
+              short_label: typeof e.short_label === 'string' ? e.short_label : 'Reference',
+              bibcode: typeof e.bibcode === 'string' ? e.bibcode : '',
+              reason: typeof e.reason === 'string' ? e.reason : '',
+              bibtex: typeof e.bibtex === 'string' ? e.bibtex : '',
+            }))
+        : [];
+      const data: CitationsPayload = {
+        entries,
+        bibtex: typeof raw.bibtex === 'string' ? raw.bibtex : '',
+        methods_latex: typeof raw.methods_latex === 'string' ? raw.methods_latex : '',
+        software_latex: typeof raw.software_latex === 'string' ? raw.software_latex : '',
+      };
       this.lastCitations = data;
 
-      this.bibListEl.innerHTML = data.entries
-        .map(
-          (e) => `<div class="vo-cite-item">
-            <div class="vo-cite-head">
-              <span>${escapeHtml(e.short_label)}</span>
-              <span class="vo-cite-tag">${escapeHtml(e.category)}</span>
-            </div>
-            <div class="vo-cite-reason">${escapeHtml(e.reason)}, <span class="mono">${escapeHtml(e.bibcode)}</span></div>
-          </div>`,
-        )
-        .join('');
+      if (this.bibListEl) {
+        this.bibListEl.innerHTML =
+          data.entries.length > 0
+            ? data.entries
+                .map(
+                  (e) => `<div class="vo-cite-item">
+                    <div class="vo-cite-head">
+                      <span>${escapeHtml(e.short_label)}</span>
+                      <span class="vo-cite-tag">${escapeHtml(e.category)}</span>
+                    </div>
+                    <div class="vo-cite-reason">${escapeHtml(e.reason)}, <span class="mono">${escapeHtml(e.bibcode)}</span></div>
+                  </div>`,
+                )
+                .join('')
+            : '<div class="vo-section-desc">No citations matched the active toggles.</div>';
+      }
 
-      this.bibMethodsEl.textContent = data.methods_latex;
-      this.bibSoftwareEl.textContent = data.software_latex;
-      this.bibPreEl.textContent = data.bibtex;
+      if (this.bibMethodsEl) this.bibMethodsEl.textContent = data.methods_latex;
+      if (this.bibSoftwareEl) this.bibSoftwareEl.textContent = data.software_latex;
+      if (this.bibPreEl) this.bibPreEl.textContent = data.bibtex;
     } catch (err) {
       if (!this.isFetchCurrent('citations', ctrl, seq)) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (!this.lastCitations) {
-        this.bibListEl.innerHTML = '';
-        this.bibMethodsEl.textContent = `Citations unavailable: ${msg}`;
+        if (this.bibListEl) this.bibListEl.innerHTML = '';
+        if (this.bibMethodsEl) this.bibMethodsEl.textContent = `Citations unavailable: ${msg}`;
       }
-      this.bibPreEl.textContent = `Could not generate citations: ${msg}`;
+      if (this.bibPreEl) this.bibPreEl.textContent = `Could not generate citations: ${msg}`;
+      this.setFooterStatus(`Citations unavailable (${msg})`, 'warn');
     }
   }
 
   private async copyLatexMethods(): Promise<void> {
-    if (!this.lastCitations) return;
+    if (!this.lastCitations) {
+      this.setFooterStatus('Citations not loaded yet', 'warn');
+      return;
+    }
     const combined = `${this.lastCitations.methods_latex}\n\n${this.lastCitations.software_latex}`;
-    const ok = await copyTextToClipboard(combined);
+    const ok = await copyTextToClipboard(combined).catch(() => false);
     uisfx.play(ok ? 'select' : 'click');
     this.setFooterStatus(
       ok ? 'Copied AAS LaTeX Methods & \\software{} paragraph' : 'Clipboard unavailable',
@@ -1933,8 +2271,11 @@ export class VoInteropModal {
   }
 
   private async copyBibtex(): Promise<void> {
-    if (!this.lastCitations) return;
-    const ok = await copyTextToClipboard(this.lastCitations.bibtex);
+    if (!this.lastCitations) {
+      this.setFooterStatus('Citations not loaded yet', 'warn');
+      return;
+    }
+    const ok = await copyTextToClipboard(this.lastCitations.bibtex).catch(() => false);
     uisfx.play(ok ? 'select' : 'click');
     this.setFooterStatus(
       ok ? `Copied ${this.lastCitations.entries.length} BibTeX entries to clipboard` : 'Clipboard unavailable',
@@ -1943,7 +2284,10 @@ export class VoInteropModal {
   }
 
   private downloadBibtex(): void {
-    if (!this.lastCitations) return;
+    if (!this.lastCitations || !this.lastCitations.bibtex) {
+      this.setFooterStatus('No BibTeX entries available to download', 'warn');
+      return;
+    }
     triggerDownload(
       new Blob([`${this.lastCitations.bibtex}\n`], { type: 'application/x-bibtex;charset=utf-8' }),
       'cosmic_gas_studio.bib',
@@ -1954,9 +2298,13 @@ export class VoInteropModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.close({ silent: true });
+    this.abortAllRequests();
+    this.cleanupListeners();
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.el.remove();
+    this.openerEl = null;
+    this.el?.remove?.();
   }
 }

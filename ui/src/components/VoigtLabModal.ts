@@ -1,9 +1,10 @@
 import '../styles/voigt-lab-modal.css';
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { sanitizeExportFilename, triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { IONS_16 } from '../data/catalog';
 import { ION_ATOMIC_TABLE, snrPerPixel } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { isPtyShellTarget } from '../lib/shortcutKeys';
 import { store } from '../state/store';
 import type { IonSpectrum, StudioState } from '../types';
 import {
@@ -17,9 +18,50 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS } from '../utils/typography';
 
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import {
+  bindBackdropClickGuard,
+  consumeEscapeEvent,
+  hasOpenModalOverlay,
+} from '../lib/modalOverlayGuard';
 /** Maximum uploaded 1D spectrum size (16 MB) to prevent main-thread stalls / tab OOM. */
 export const MAX_VOIGT_UPLOAD_BYTES = 16 * 1024 * 1024;
+
+const MIN_LOG_N = 10.0;
+const MAX_LOG_N = 22.5;
+const MIN_B_KMS = 1.0;
+const MAX_B_KMS = 250.0;
+const MAX_ABS_VEL_KMS = 300_000;
+const MIN_LINE_TOL_A = 0.2;
+const MAX_LINE_TOL_A = 5000;
+const MIN_Z = -0.99;
+const MAX_Z = 100;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finiteOr(value: unknown, fallback: number): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : fallback;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return fallback;
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : fallback;
+  }
+  return fallback;
+}
+
+function clampNumber(value: unknown, min: number, max: number, fallback: number): number {
+  const n = finiteOr(value, fallback);
+  return Math.max(min, Math.min(max, n));
+}
+
+function safeJsonFromResponse(resp: Response): Promise<unknown> {
+  if (!resp || typeof resp.json !== 'function') return Promise.resolve(null);
+  return resp.json().catch(() => null);
+}
 
 const FALLBACK_OVI_ATOMIC = { fOsc: 0.1325, gamma: 4.149e8 } as const;
 
@@ -31,7 +73,7 @@ export function resolveIonAtomicConstants(
   ionId: string,
   wavelengthA: number,
 ): { fOsc: number; gamma: number } {
-  const trimmed = ionId.trim();
+  const trimmed = typeof ionId === 'string' ? ionId.trim() : '';
   if (trimmed) {
     const exact = IONS_16.find((m) => m.id === trimmed);
     if (exact) return { fOsc: exact.fOsc, gamma: exact.gamma };
@@ -40,7 +82,7 @@ export function resolveIonAtomicConstants(
     if (ci) return { fOsc: ci.fOsc, gamma: ci.gamma };
   }
   // Nearest line in the full atomic table, which also holds doublet partners such as Si IV 1403.
-  if (Number.isFinite(wavelengthA) && wavelengthA > 0) {
+  if (Number.isFinite(wavelengthA) && wavelengthA > 0 && ION_ATOMIC_TABLE.length > 0) {
     let best = ION_ATOMIC_TABLE[0];
     let bestDist = Math.abs(best.lambda0A - wavelengthA);
     for (let i = 1; i < ION_ATOMIC_TABLE.length; i += 1) {
@@ -283,6 +325,7 @@ function getCompColors(): string[] {
 }
 
 export function badgeForegroundForHex(bgHex: string): '#0b0f19' | '#ffffff' {
+  if (typeof bgHex !== 'string') return '#0b0f19';
   const clean = bgHex.replace('#', '');
   if (clean.length !== 6) return '#0b0f19';
   const toLinear = (v: number) => {
@@ -292,7 +335,7 @@ export function badgeForegroundForHex(bgHex: string): '#0b0f19' | '#ffffff' {
   const r = parseInt(clean.slice(0, 2), 16);
   const g = parseInt(clean.slice(2, 4), 16);
   const b = parseInt(clean.slice(4, 6), 16);
-  if (Number.isNaN(r) || Number.isNaN(g) || Number.isNaN(b)) return '#0b0f19';
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return '#0b0f19';
   const lumBg = 0.2126 * toLinear(r) + 0.7152 * toLinear(g) + 0.0722 * toLinear(b);
   const lumDark = 0.00483; // relative luminance of #0b0f19
   const contrastDark = (Math.max(lumBg, lumDark) + 0.05) / (Math.min(lumBg, lumDark) + 0.05);
@@ -302,10 +345,10 @@ export function badgeForegroundForHex(bgHex: string): '#0b0f19' | '#ffffff' {
 
 function gaussianConvolveSimple(flux: number[], dvKms: number, r: number): number[] {
   const n = flux.length;
-  if (n < 3 || dvKms <= 0 || r <= 10) return flux;
+  if (n < 3 || !Number.isFinite(dvKms) || dvKms <= 0 || !Number.isFinite(r) || r <= 10) return flux;
   const fwhm = 299792.458 / r;
   const sigmaPix = fwhm / 2.354820045 / dvKms;
-  if (sigmaPix < 0.2) return flux;
+  if (!Number.isFinite(sigmaPix) || sigmaPix < 0.2) return flux;
   const radius = Math.max(1, Math.min(Math.floor(n / 2), Math.ceil(3.5 * sigmaPix)));
   const kernel = new Float64Array(2 * radius + 1);
   let ksum = 0;
@@ -315,12 +358,14 @@ function gaussianConvolveSimple(flux: number[], dvKms: number, r: number): numbe
     kernel[k + radius] = w;
     ksum += w;
   }
+  if (!Number.isFinite(ksum) || ksum <= 0) return flux;
   const out = new Array<number>(n);
   for (let i = 0; i < n; i++) {
     let acc = 0;
     for (let k = -radius; k <= radius; k++) {
       const idx = Math.max(0, Math.min(n - 1, i + k));
-      acc += flux[idx] * kernel[k + radius];
+      const val = Number.isFinite(flux[idx]) ? flux[idx] : 1.0;
+      acc += val * kernel[k + radius];
     }
     out[i] = acc / ksum;
   }
@@ -336,34 +381,48 @@ function previewModelFlux(
   r: number | null,
 ): { total: number[]; perComp: number[][] } {
   const n = vel.length;
+  if (n === 0) return { total: [], perComp: [] };
+  if (!Number.isFinite(lambdaRestA) || lambdaRestA <= 0 || !Number.isFinite(fOsc) || fOsc <= 0) {
+    return {
+      total: Array.from({ length: n }, () => 1.0),
+      perComp: comps.map(() => Array.from({ length: n }, () => 1.0)),
+    };
+  }
   const lamCm = lambdaRestA * 1e-8;
   const coeff = SQRT_PI_E2_OVER_MEC * fOsc * lamCm;
   const tauTot = new Float64Array(n);
   const perComp: number[][] = [];
-  const dv = n >= 2 ? Math.abs(vel[n - 1] - vel[0]) / (n - 1) : 2.0;
+  const rawDv = n >= 2 && Number.isFinite(vel[n - 1]) && Number.isFinite(vel[0])
+    ? Math.abs(vel[n - 1] - vel[0]) / (n - 1)
+    : 2.0;
+  const dv = Number.isFinite(rawDv) && rawDv > 0 ? rawDv : 2.0;
+  const safeR = r !== null && Number.isFinite(r) && r > 10 ? r : null;
 
   for (const c of comps) {
-    const b = Math.max(1.0, Math.min(250.0, c.b_kms));
+    const b = clampNumber(c?.b_kms, MIN_B_KMS, MAX_B_KMS, 18.0);
     const bCms = b * 1e5;
-    const nCol = Math.pow(10, Math.max(10.0, Math.min(22.5, c.log10_n_cm2)));
+    const logN = clampNumber(c?.log10_n_cm2, MIN_LOG_N, MAX_LOG_N, 14.0);
+    const vCenter = clampNumber(c?.v_center_kms, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0.0);
+    const nCol = Math.pow(10, logN);
     const tau0 = (coeff * nCol) / bCms;
     const compFlux = new Array<number>(n);
     for (let i = 0; i < n; i++) {
-      const u = (vel[i] - c.v_center_kms) / b;
-      const t = tau0 * Math.exp(-u * u);
-      tauTot[i] += t;
-      compFlux[i] = Math.exp(-Math.min(500, t));
+      const vi = Number.isFinite(vel[i]) ? vel[i] : 0.0;
+      const u = (vi - vCenter) / b;
+      const t = tau0 * Math.exp(-Math.min(500, u * u));
+      tauTot[i] += Number.isFinite(t) ? t : 0;
+      compFlux[i] = Math.exp(-Math.min(500, Number.isFinite(t) ? t : 0));
     }
-    perComp.push(r && r > 10 ? gaussianConvolveSimple(compFlux, dv, r) : compFlux);
+    perComp.push(safeR ? gaussianConvolveSimple(compFlux, dv, safeR) : compFlux);
   }
   const rawTot = new Array<number>(n);
   for (let i = 0; i < n; i++) rawTot[i] = Math.exp(-Math.min(500, tauTot[i]));
-  const total = r && r > 10 ? gaussianConvolveSimple(rawTot, dv, r) : rawTot;
+  const total = safeR ? gaussianConvolveSimple(rawTot, dv, safeR) : rawTot;
   return { total, perComp };
 }
 
 async function copyTextSafe(text: string): Promise<boolean> {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
     try {
       await navigator.clipboard.writeText(text);
       return true;
@@ -371,6 +430,7 @@ async function copyTextSafe(text: string): Promise<boolean> {
       // Fallback below
     }
   }
+  if (typeof document === 'undefined' || !document.body) return false;
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -379,7 +439,7 @@ async function copyTextSafe(text: string): Promise<boolean> {
     ta.style.opacity = '0';
     document.body.appendChild(ta);
     ta.select();
-    const ok = document.execCommand('copy');
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
     ta.remove();
     return ok;
   } catch {
@@ -392,16 +452,21 @@ export class VoigtLabModal {
   private readonly opts: VoigtLabModalOptions;
 
   private openState = false;
+  private destroyed = false;
   private resolvingPower: number | null = 18000;
   private jointDoublet = true;
   private clickToPlace = false;
   private fitting = false;
+  private fitReqSeq = 0;
+  private fitAbortCtrl: AbortController | null = null;
   private spectrumReqSeq = 0;
   private spectrumAbortCtrl: AbortController | null = null;
   private aodReqSeq = 0;
   private aodAbortCtrl: AbortController | null = null;
   private lineIdReqSeq = 0;
   private lineIdAbortCtrl: AbortController | null = null;
+  private openRafId: number | null = null;
+  private cleanupFns: Array<() => void> = [];
 
   private spectrum: LoadedSpectrumData | null = null;
   private components: ComponentRowState[] = [];
@@ -466,19 +531,21 @@ export class VoigtLabModal {
     if (this.draggingCompIdx !== null) {
       this.pointerMoveScheduler.flush();
       this.draggingCompIdx = null;
-      this.canvasEl.classList.remove('is-dragging');
-      this.canvasEl.setAttribute('data-cursor', 'crosshair');
+      this.canvasEl?.classList?.remove('is-dragging');
+      this.canvasEl?.setAttribute?.('data-cursor', 'crosshair');
       this.renderComponentTable();
     }
   };
+  private readonly onWindowPointerCancel = (): void => {
+    this.onWindowPointerUp();
+  };
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
-      consumeEscapeEvent(e);
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      this.close();
-    }
+    if (this.destroyed || !this.openState || e.defaultPrevented) return;
+    if (e.key !== 'Escape') return;
+    if (e.isComposing || e.keyCode === 229 || isPtyShellTarget(e.target)) return;
+    if (hasOpenModalOverlay(this.el)) return;
+    consumeEscapeEvent(e);
+    this.close();
   };
   private unsubStore: (() => void) | null = null;
 
@@ -495,7 +562,7 @@ export class VoigtLabModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState) return;
       if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.renderComponentTable();
         this.drawCanvas();
@@ -656,7 +723,7 @@ export class VoigtLabModal {
                   </div>
                 </div>
               </div>
-              <canvas role="img" class="vl-canvas" data-slot="vl-canvas" data-cursor="crosshair" aria-label="Voigt Lab vl plot"></canvas>
+              <canvas role="img" class="vl-canvas" data-slot="vl-canvas" data-cursor="crosshair" aria-label="Interactive Voigt profile, residual, and apparent optical depth plot"></canvas>
             </div>
             <div class="vl-canvas-foot mono">
               <span data-slot="vl-hover-readout">Drag component ticks C1, C2 horizontally or enable Click to Place</span>
@@ -670,7 +737,7 @@ export class VoigtLabModal {
                 <span class="vl-panel-title" data-slot="vl-comp-count">Voigt Components (0)</span>
                 <div style="display:flex;gap:5px;">
                   <button type="button" class="vl-btn vl-btn-sm" data-vl-auto-seed data-cursor="pointer" data-tooltip="Auto-seed components from AOD peaks">Auto-Seed</button>
-                  <button type="button" class="vl-btn vl-btn-sm" data-vl-add-comp-side data-cursor="pointer">+ Comp</button>
+                  <button type="button" class="vl-btn vl-btn-sm" data-vl-add-comp-side data-cursor="pointer" aria-label="Add Voigt component">+ Comp</button>
                 </div>
               </div>
               <div class="vl-section-body">
@@ -793,9 +860,7 @@ export class VoigtLabModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.cleanupFns.push(bindBackdropClickGuard(this.el, () => this.close()));
     this.el.querySelector('[data-vl-close]')?.addEventListener('click', () => this.close());
 
     this.sourceSelEl.addEventListener('change', () => {
@@ -811,7 +876,7 @@ export class VoigtLabModal {
     this.rSelEl.addEventListener('change', () => {
       uisfx.play('select');
       const val = Number(this.rSelEl.value);
-      this.resolvingPower = Number.isFinite(val) && val > 10 ? val : null;
+      this.resolvingPower = Number.isFinite(val) && val > 10 && val <= 1e8 ? val : null;
       this.fitResult = null;
       this.drawCanvas();
     });
@@ -898,7 +963,7 @@ export class VoigtLabModal {
       btn.addEventListener('click', () => {
         uisfx.play('click');
         const rest = Number(btn.dataset.linePreset);
-        const z = Number(this.lineZInputEl.value) || 0;
+        const z = clampNumber(this.lineZInputEl.value, MIN_Z, MAX_Z, 0);
         if (Number.isFinite(rest) && rest > 0) {
           this.lineWaveInputEl.value = (rest * (1 + z)).toFixed(2);
           if (this.lineIdTimer !== null) {
@@ -917,6 +982,8 @@ export class VoigtLabModal {
       this.pointerMoveScheduler.schedule();
     });
     window.addEventListener('pointerup', this.onWindowPointerUp);
+    window.addEventListener('pointercancel', this.onWindowPointerCancel);
+    window.addEventListener('blur', this.onWindowPointerCancel);
     this.canvasEl.addEventListener('pointerleave', () => {
       this.pointerMoveScheduler.cancel();
       this.pendingPointerEv = null;
@@ -929,40 +996,74 @@ export class VoigtLabModal {
     window.addEventListener('keydown', this.onWindowKeyDown);
 
     const canvasWrap = this.canvasEl.parentElement;
-    this.ro = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        if (canvasWrap && entry.target !== canvasWrap) continue;
-        const cr = entry.contentRect;
-        if (cr.width > 0 && cr.height > 0) {
-          this.wrapCssW = Math.max(320, Math.floor(cr.width));
-          this.wrapCssH = Math.max(280, Math.floor(cr.height));
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          if (canvasWrap && entry.target !== canvasWrap) continue;
+          const cr = entry.contentRect;
+          if (cr.width > 0 && cr.height > 0) {
+            this.wrapCssW = Math.max(320, Math.floor(cr.width));
+            this.wrapCssH = Math.max(280, Math.floor(cr.height));
+          }
         }
+        if (this.openState && !this.destroyed) this.drawCanvas();
+      });
+      const dialog = this.el.querySelector<HTMLElement>('[data-voigt-lab-dialog]');
+      if (canvasWrap) {
+        this.ro.observe(canvasWrap);
+      } else if (dialog) {
+        this.ro.observe(dialog);
       }
-      if (this.openState) this.drawCanvas();
-    });
-    const dialog = this.el.querySelector<HTMLElement>('[data-voigt-lab-dialog]');
-    if (canvasWrap) {
-      this.ro.observe(canvasWrap);
-    } else if (dialog) {
-      this.ro.observe(dialog);
     }
-    this.focusTrap = new ModalFocusTrap(dialog ?? this.el);
+    const dialog = this.el.querySelector<HTMLElement>('[data-voigt-lab-dialog]');
+    this.focusTrap = new ModalFocusTrap(dialog ?? this.el, {
+      onEscape: () => {
+        if (!hasOpenModalOverlay(this.el)) this.close();
+      },
+    });
   }
 
   isOpen(): boolean {
     return this.openState;
   }
 
+  private cancelOpenRaf(): void {
+    if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.openRafId);
+    }
+    this.openRafId = null;
+  }
+
+  private abortFit(): void {
+    this.fitAbortCtrl?.abort();
+    this.fitAbortCtrl = null;
+    this.fitReqSeq = (this.fitReqSeq ?? 0) + 1;
+    this.fitting = false;
+    if (this.fitBtnEl) this.fitBtnEl.disabled = false;
+    this.endAsyncTask?.('fit');
+  }
+
+  private abortAod(): void {
+    this.aodAbortCtrl?.abort();
+    this.aodAbortCtrl = null;
+    this.aodReqSeq = (this.aodReqSeq ?? 0) + 1;
+    this.endAsyncTask?.('aod');
+  }
+
   open(initialSource: VoigtLabSourceId = 'demo_cos_ovi'): void {
+    if (this.destroyed) return;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    this.focusTrap.activate();
+    this.focusTrap?.activate();
     uisfx.play('popover-open');
 
-    this.sourceSelEl.value = initialSource;
+    if (this.sourceSelEl) this.sourceSelEl.value = initialSource;
 
-    requestAnimationFrame(() => {
+    this.cancelOpenRaf();
+    this.openRafId = requestAnimationFrame(() => {
+      this.openRafId = null;
+      if (this.destroyed || !this.openState) return;
       if (initialSource === 'active_ion') {
         this.loadActiveSightlineIon();
       } else if (initialSource === 'demo_hires_mgii') {
@@ -983,8 +1084,9 @@ export class VoigtLabModal {
     resolvingPower: number;
     tiedKinematics: boolean;
   }): void {
+    if (this.destroyed) return;
     this.pendingMacroParams = { ...params };
-    const cleanIon = params.ion.trim().toLowerCase();
+    const cleanIon = typeof params.ion === 'string' ? params.ion.trim().toLowerCase() : '';
     const activeSpecs = this.opts.getActiveSpectra?.() ?? [];
     const matchingActive = activeSpecs.find(
       (s) => s.ionId.toLowerCase() === cleanIon || s.label.toLowerCase().includes(cleanIon),
@@ -1000,46 +1102,60 @@ export class VoigtLabModal {
 
   /** Open the Voigt Lab directly from IonZoomModal with the active sightline ion spectrum. */
   openWithIonSpectrum(spec: IonSpectrum, state?: StudioState): void {
+    if (this.destroyed) return;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    this.focusTrap.activate();
+    this.focusTrap?.activate();
     uisfx.play('popover-open');
 
-    this.sourceSelEl.value = 'active_ion';
+    if (this.sourceSelEl) this.sourceSelEl.value = 'active_ion';
+    this.abortFit();
+    this.abortAod();
     this.ingestIonSpectrum(spec, state);
-    requestAnimationFrame(() => {
+    this.cancelOpenRaf();
+    this.openRafId = requestAnimationFrame(() => {
+      this.openRafId = null;
+      if (this.destroyed || !this.openState) return;
       void this.runLineIdQuery();
       this.drawCanvas();
     });
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.cancelOpenRaf();
+    this.pointerMoveScheduler?.cancel();
+    this.pendingPointerEv = null;
+    if (this.draggingCompIdx !== null) {
+      this.draggingCompIdx = null;
+      this.canvasEl?.classList?.remove('is-dragging');
+      this.canvasEl?.setAttribute?.('data-cursor', 'crosshair');
+    }
+    this.abortFit();
+    this.abortAod();
     this.spectrumAbortCtrl?.abort();
     this.spectrumAbortCtrl = null;
-    this.spectrumReqSeq++;
-    this.aodAbortCtrl?.abort();
-    this.aodAbortCtrl = null;
-    this.aodReqSeq++;
+    this.spectrumReqSeq = (this.spectrumReqSeq ?? 0) + 1;
     if (this.lineIdTimer !== null) {
       window.clearTimeout(this.lineIdTimer);
       this.lineIdTimer = null;
     }
     this.lineIdAbortCtrl?.abort();
     this.lineIdAbortCtrl = null;
-    this.lineIdReqSeq++;
+    this.lineIdReqSeq = (this.lineIdReqSeq ?? 0) + 1;
     this.activeAsyncTasks?.clear();
     this.syncLoadingUi();
     if (!this.openState) return;
     this.openState = false;
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
-    this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!opts?.silent) uisfx.play('popover-close');
-    this.opts.onClose?.();
+    this.opts?.onClose?.();
   }
 
   private setStatus(msg: string, tone: 'idle' | 'ok' | 'warn' = 'idle'): void {
+    if (!this.statusEl) return;
     this.statusEl.textContent = msg;
     this.statusEl.classList.toggle('is-ok', tone === 'ok');
     this.statusEl.classList.toggle('is-warn', tone === 'warn');
@@ -1088,11 +1204,15 @@ export class VoigtLabModal {
   }
 
   private async loadDemoPreset(preset: 'demo_cos_ovi' | 'demo_hires_mgii'): Promise<void> {
+    if (this.destroyed) return;
+    this.abortFit();
+    this.abortAod();
     this.spectrumAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.spectrumAbortCtrl = ctrl;
-    const seq = ++this.spectrumReqSeq;
-    const isCurrent = () => seq === this.spectrumReqSeq && !ctrl.signal.aborted;
+    const seq = (this.spectrumReqSeq ?? 0) + 1;
+    this.spectrumReqSeq = seq;
+    const isCurrent = () => !this.destroyed && seq === this.spectrumReqSeq && !ctrl.signal.aborted;
 
     this.setStatus('Loading benchmark doublet…', 'warn');
     this.beginAsyncTask('spectrum', 'Loading benchmark doublet…');
@@ -1105,12 +1225,16 @@ export class VoigtLabModal {
       });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        const err = (await safeJsonFromResponse(resp)) as { error?: string } | null;
         if (!isCurrent()) return;
         throw new Error(err?.error ?? `HTTP ${resp.status}`);
       }
-      const data = (await resp.json()) as LoadedSpectrumData;
+      const raw = await safeJsonFromResponse(resp);
       if (!isCurrent()) return;
+      if (!isPlainRecord(raw) || (!Array.isArray(raw.vel_kms) && typeof raw.object_name !== 'string')) {
+        throw new Error('Malformed spectrum response payload');
+      }
+      const data = raw as unknown as LoadedSpectrumData;
       this.applyLoadedSpectrum(data);
       this.setStatus(`Loaded ${data.object_name}`, 'ok');
     } catch (err) {
@@ -1126,14 +1250,17 @@ export class VoigtLabModal {
   }
 
   private loadActiveSightlineIon(): void {
+    if (this.destroyed) return;
+    this.abortFit();
+    this.abortAod();
     this.spectrumAbortCtrl?.abort();
     this.spectrumAbortCtrl = null;
-    this.spectrumReqSeq++;
+    this.spectrumReqSeq = (this.spectrumReqSeq ?? 0) + 1;
     this.endAsyncTask('spectrum');
     const list = this.opts.getActiveSpectra?.() ?? [];
     if (list.length === 0) {
       this.opts.onNotify?.('No active sightline spectrum', 'Loaded HST/COS O VI demo instead');
-      this.sourceSelEl.value = 'demo_cos_ovi';
+      if (this.sourceSelEl) this.sourceSelEl.value = 'demo_cos_ovi';
       void this.loadDemoPreset('demo_cos_ovi');
       return;
     }
@@ -1146,42 +1273,59 @@ export class VoigtLabModal {
 
   private ingestIonSpectrum(spec: IonSpectrum, state?: StudioState): void {
     const st = state ?? store.get();
-    const n = spec.velocity.length;
-    const vel = Array.from(spec.velocity);
-    const flux = Array.from(spec.noisy.length === n ? spec.noisy : spec.intrinsic);
-    const r =
+    const velRaw = spec.velocity ? Array.from(spec.velocity) : [];
+    const n = velRaw.length;
+    const vel = velRaw.map((v) => finiteOr(v, 0));
+    const fluxSrc =
+      spec.noisy && spec.noisy.length === n
+        ? Array.from(spec.noisy)
+        : spec.intrinsic
+          ? Array.from(spec.intrinsic)
+          : [];
+    const flux = fluxSrc.map((f) => finiteOr(f, 1.0));
+    const rRaw =
       spec.band === 'X-ray'
         ? st.spectraControls.rXray
         : spec.band === 'EUV'
           ? st.spectraControls.rEUV
           : st.spectraControls.rUV;
+    const r = Number.isFinite(rRaw) && rRaw > 10 ? rRaw : 18000;
     // The S/N control is per resolution element; the fit needs per-pixel errors.
     const dv = n > 1 ? Math.abs(vel[1] - vel[0]) : 0;
-    const snr = snrPerPixel(Math.max(5, st.spectraControls.snr || 25), dv, r);
-    const err = flux.map((f) => Math.sqrt((Math.max(0.02, f) + 0.0225) / 1.0225) / snr);
-    const z = st.activeObject.redshift || 0;
+    const snrInput = finiteOr(st.spectraControls.snr, 25);
+    const snr = Math.max(1e-3, finiteOr(snrPerPixel(Math.max(5, snrInput), dv, r), 25));
+    const err = flux.map((f) => Math.sqrt((Math.max(0.02, Number.isFinite(f) ? f : 1.0) + 0.0225) / 1.0225) / snr);
+    const z = clampNumber(st.activeObject?.redshift, MIN_Z, MAX_Z, 0);
+    const comps = Array.isArray(spec.components) ? spec.components : [];
     const initComps =
-      spec.components.length > 0
-        ? spec.components.slice(0, 6).map((c) => ({
-            v_center_kms: c.vCenter,
-            log10_n_cm2: c.logN,
-            b_kms: c.bDoppler,
+      comps.length > 0
+        ? comps.slice(0, 6).map((c) => ({
+            v_center_kms: clampNumber(c.vCenter, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0),
+            log10_n_cm2: clampNumber(c.logN, MIN_LOG_N, MAX_LOG_N, 14.0),
+            b_kms: clampNumber(c.bDoppler, MIN_B_KMS, MAX_B_KMS, 20.0),
           }))
-        : [{ v_center_kms: 0, log10_n_cm2: Math.max(12.5, spec.logNTotal || 14.0), b_kms: 20 }];
+        : [
+            {
+              v_center_kms: 0,
+              log10_n_cm2: clampNumber(Math.max(12.5, finiteOr(spec.logNTotal, 14.0)), MIN_LOG_N, MAX_LOG_N, 14.0),
+              b_kms: 20,
+            },
+          ];
 
     const atomic = resolveIonAtomicConstants(spec.ionId, spec.wavelengthA);
+    const waveA = Number.isFinite(spec.wavelengthA) && spec.wavelengthA > 0 ? spec.wavelengthA : 1031.93;
     const data: LoadedSpectrumData = {
       format: 'sightline',
       object_name: `${st.activeObject.name} (${spec.label})`,
       line_id: spec.ionId,
       label: spec.label,
-      lambda_rest_a: spec.wavelengthA,
+      lambda_rest_a: waveA,
       f_osc: atomic.fOsc,
       gamma_s: atomic.gamma,
       redshift: z,
       resolving_power: r,
       vel_kms: vel,
-      wave_obs_a: vel.map((v) => spec.wavelengthA * (1 + z) * (1 + v / 299792.458)),
+      wave_obs_a: vel.map((v) => waveA * (1 + z) * (1 + v / 299792.458)),
       flux_raw: flux,
       flux_norm: flux,
       flux_err: err,
@@ -1200,36 +1344,59 @@ export class VoigtLabModal {
   }
 
   private applyLoadedSpectrum(data: LoadedSpectrumData): void {
-    if (!data.flux_err_raw || data.flux_err_raw.length !== data.flux_err.length) {
-      data.flux_err_raw = data.flux_err.map((e, i) => {
+    const safeVel = Array.isArray(data.vel_kms) ? data.vel_kms : [];
+    const safeFluxRaw = Array.isArray(data.flux_raw) ? data.flux_raw : [];
+    const safeFluxNorm = Array.isArray(data.flux_norm) ? data.flux_norm : safeFluxRaw;
+    const safeFluxErr = Array.isArray(data.flux_err) ? data.flux_err : [];
+    const safeContinuum = Array.isArray(data.continuum) ? data.continuum : [];
+    const safeNodes = Array.isArray(data.default_continuum_nodes) ? data.default_continuum_nodes : [];
+    const safeInitComps = Array.isArray(data.initial_components) ? data.initial_components : [];
+    const normalized: LoadedSpectrumData = {
+      ...data,
+      lambda_rest_a: Number.isFinite(data.lambda_rest_a) && data.lambda_rest_a > 0 ? data.lambda_rest_a : 1031.93,
+      f_osc: Number.isFinite(data.f_osc) && data.f_osc > 0 ? data.f_osc : FALLBACK_OVI_ATOMIC.fOsc,
+      gamma_s: Number.isFinite(data.gamma_s) && data.gamma_s > 0 ? data.gamma_s : FALLBACK_OVI_ATOMIC.gamma,
+      redshift: clampNumber(data.redshift, MIN_Z, MAX_Z, 0),
+      vel_kms: safeVel,
+      flux_raw: safeFluxRaw,
+      flux_norm: safeFluxNorm,
+      flux_err: safeFluxErr,
+      continuum: safeContinuum,
+      default_continuum_nodes: safeNodes,
+      initial_components: safeInitComps,
+    };
+    if (!normalized.flux_err_raw || normalized.flux_err_raw.length !== normalized.flux_err.length) {
+      normalized.flux_err_raw = normalized.flux_err.map((e, i) => {
         if (!Number.isFinite(e) || e >= 5e5) return e;
-        const c = data.continuum[i];
+        const c = normalized.continuum[i];
         return Number.isFinite(c) && c > 0 ? e * c : e;
       });
     }
-    this.spectrum = data;
+    this.spectrum = normalized;
     this.fitResult = null;
     this.aodResult = null;
-    this.continuumNodes = data.default_continuum_nodes.map((nd) => ({ ...nd }));
+    this.continuumNodes = safeNodes
+      .filter((nd) => nd && Number.isFinite(nd.x) && Number.isFinite(nd.y))
+      .map((nd) => ({ x: nd.x, y: nd.y }));
 
-    if (data.resolving_power && data.resolving_power > 10) {
-      this.resolvingPower = data.resolving_power;
+    if (typeof normalized.resolving_power === 'number' && Number.isFinite(normalized.resolving_power) && normalized.resolving_power > 10) {
+      this.resolvingPower = normalized.resolving_power;
       const presetVals = [18000, 45000, 60000];
       const nearest = presetVals.reduce((best, v) =>
-        Math.abs(v - data.resolving_power!) < Math.abs(best - data.resolving_power!) ? v : best,
+        Math.abs(v - normalized.resolving_power!) < Math.abs(best - normalized.resolving_power!) ? v : best,
       );
-      this.rSelEl.value = String(nearest);
+      if (this.rSelEl) this.rSelEl.value = String(nearest);
     }
 
-    this.jointDoublet = Boolean(data.doublet_partner);
-    this.components = data.initial_components.map((c) => ({
-      v_center_kms: c.v_center_kms,
+    this.jointDoublet = Boolean(normalized.doublet_partner);
+    this.components = safeInitComps.map((c) => ({
+      v_center_kms: clampNumber(c?.v_center_kms, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0),
       v_err_kms: null,
-      log10_n_cm2: c.log10_n_cm2,
+      log10_n_cm2: clampNumber(c?.log10_n_cm2, MIN_LOG_N, MAX_LOG_N, 14.0),
       log_n_err_dex: null,
-      b_kms: c.b_kms,
+      b_kms: clampNumber(c?.b_kms, MIN_B_KMS, MAX_B_KMS, 18.0),
       b_err_kms: null,
-      fixed: Boolean(c.fixed),
+      fixed: Boolean(c?.fixed),
     }));
 
     if (this.pendingMacroParams) {
@@ -1241,7 +1408,7 @@ export class VoigtLabModal {
         const nearest = presetVals.reduce((best, v) =>
           Math.abs(v - mp.resolvingPower!) < Math.abs(best - mp.resolvingPower!) ? v : best,
         );
-        this.rSelEl.value = String(nearest);
+        if (this.rSelEl) this.rSelEl.value = String(nearest);
       }
       if (typeof mp.tiedKinematics === 'boolean') {
         this.jointDoublet = mp.tiedKinematics;
@@ -1263,7 +1430,7 @@ export class VoigtLabModal {
           const frac = targetCount === 1 ? 0.5 : this.components.length / (targetCount - 1);
           const v = Number((lo + (hi - lo) * frac * 0.5).toFixed(1));
           this.components.push({
-            v_center_kms: v,
+            v_center_kms: clampNumber(v, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0),
             v_err_kms: null,
             log10_n_cm2: 13.8,
             log_n_err_dex: null,
@@ -1275,11 +1442,11 @@ export class VoigtLabModal {
       }
     }
 
-    this.uploadLamInputEl.value = data.lambda_rest_a.toFixed(2);
-    this.uploadZInputEl.value = data.redshift.toFixed(4);
-    this.lineZInputEl.value = data.redshift.toFixed(4);
-    this.lineWaveInputEl.value = (data.lambda_rest_a * (1 + data.redshift)).toFixed(2);
-    this.contNodesInfoEl.textContent = `${this.continuumNodes.length} PCHIP spline anchor nodes (${data.format})`;
+    if (this.uploadLamInputEl) this.uploadLamInputEl.value = normalized.lambda_rest_a.toFixed(2);
+    if (this.uploadZInputEl) this.uploadZInputEl.value = normalized.redshift.toFixed(4);
+    if (this.lineZInputEl) this.lineZInputEl.value = normalized.redshift.toFixed(4);
+    if (this.lineWaveInputEl) this.lineWaveInputEl.value = (normalized.lambda_rest_a * (1 + normalized.redshift)).toFixed(2);
+    if (this.contNodesInfoEl) this.contNodesInfoEl.textContent = `${this.continuumNodes.length} PCHIP spline anchor nodes (${normalized.format})`;
 
     this.syncHeaderState();
     this.updateCanvasHeader();
@@ -1295,48 +1462,66 @@ export class VoigtLabModal {
       this.jointDoublet && this.spectrum.doublet_partner
         ? `${this.spectrum.label} + ${this.spectrum.doublet_partner.label} Å`
         : `${this.spectrum.label} Å`;
-    this.canvasTitleEl.innerHTML = formatMathHtml(titleStr);
+    if (this.canvasTitleEl) this.canvasTitleEl.innerHTML = formatMathHtml(titleStr);
 
     const chips: string[] = [];
     if (this.fitResult) {
-      chips.push(
-        `<span class="vl-chip">${formatMathHtml(`chi^2_nu = ${this.fitResult.chi2_red.toFixed(2)}`)}</span>`,
-      );
-      chips.push(`<span class="vl-chip">AIC ${this.fitResult.aic.toFixed(1)}</span>`);
-      chips.push(`<span class="vl-chip">BIC ${this.fitResult.bic.toFixed(1)}</span>`);
+      if (Number.isFinite(this.fitResult.chi2_red)) {
+        chips.push(
+          `<span class="vl-chip">${formatMathHtml(`chi^2_nu = ${this.fitResult.chi2_red.toFixed(2)}`)}</span>`,
+        );
+      }
+      if (Number.isFinite(this.fitResult.aic)) {
+        chips.push(`<span class="vl-chip">AIC ${this.fitResult.aic.toFixed(1)}</span>`);
+      }
+      if (Number.isFinite(this.fitResult.bic)) {
+        chips.push(`<span class="vl-chip">BIC ${this.fitResult.bic.toFixed(1)}</span>`);
+      }
     }
     if (this.aodResult) {
       const cls = this.aodResult.hidden_saturation ? 'vl-chip vl-chip-sat' : 'vl-chip vl-chip-thin';
       chips.push(`<span class="${cls}">${escapeHtml(this.aodResult.diagnostic_label)}</span>`);
     }
-    this.metricsStripEl.innerHTML = chips.join('');
+    if (this.metricsStripEl) this.metricsStripEl.innerHTML = chips.join('');
   }
 
   private async runLmFit(): Promise<void> {
-    if (!this.spectrum || this.fitting) return;
+    if (this.destroyed || !this.spectrum || this.fitting) return;
     if (this.components.length === 0) {
       this.addComponentAt(0);
     }
+    this.fitAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.fitAbortCtrl = ctrl;
+    const seq = (this.fitReqSeq ?? 0) + 1;
+    this.fitReqSeq = seq;
+    const targetSpectrum = this.spectrum;
+    const isCurrent = () =>
+      !this.destroyed &&
+      seq === this.fitReqSeq &&
+      !ctrl.signal.aborted &&
+      this.spectrum === targetSpectrum;
+
     this.fitting = true;
-    this.fitBtnEl.disabled = true;
+    if (this.fitBtnEl) this.fitBtnEl.disabled = true;
     this.setStatus('Running Damped LM Voigt Fit…', 'warn');
     this.beginAsyncTask('fit', 'Refitting Voigt profile…');
     uisfx.play('click');
 
     const transitions: Array<Record<string, unknown>> = [
       {
-        line_id: this.spectrum.line_id,
-        label: this.spectrum.label,
-        lambda_rest_a: this.spectrum.lambda_rest_a,
-        f_osc: this.spectrum.f_osc,
-        gamma_s: this.spectrum.gamma_s,
-        vel_kms: this.spectrum.vel_kms,
-        flux: this.spectrum.flux_norm,
-        flux_err: this.spectrum.flux_err,
+        line_id: targetSpectrum.line_id,
+        label: targetSpectrum.label,
+        lambda_rest_a: targetSpectrum.lambda_rest_a,
+        f_osc: targetSpectrum.f_osc,
+        gamma_s: targetSpectrum.gamma_s,
+        vel_kms: targetSpectrum.vel_kms,
+        flux: targetSpectrum.flux_norm,
+        flux_err: targetSpectrum.flux_err,
       },
     ];
-    if (this.jointDoublet && this.spectrum.doublet_partner) {
-      const p = this.spectrum.doublet_partner;
+    if (this.jointDoublet && targetSpectrum.doublet_partner) {
+      const p = targetSpectrum.doublet_partner;
       transitions.push({
         line_id: p.line_id,
         label: p.label,
@@ -1351,14 +1536,14 @@ export class VoigtLabModal {
 
     const payload = {
       resolving_power: this.resolvingPower,
-      redshift: this.spectrum.redshift,
-      object_name: this.spectrum.object_name,
+      redshift: targetSpectrum.redshift,
+      object_name: targetSpectrum.object_name,
       transitions,
       initial_components: this.components.map((c) => ({
-        v_center_kms: c.v_center_kms,
-        log10_n_cm2: c.log10_n_cm2,
-        b_kms: c.b_kms,
-        fixed: c.fixed,
+        v_center_kms: clampNumber(c.v_center_kms, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0),
+        log10_n_cm2: clampNumber(c.log10_n_cm2, MIN_LOG_N, MAX_LOG_N, 14.0),
+        b_kms: clampNumber(c.b_kms, MIN_B_KMS, MAX_B_KMS, 18.0),
+        fixed: Boolean(c.fixed),
       })),
       max_iterations: 80,
     };
@@ -1368,23 +1553,52 @@ export class VoigtLabModal {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: ctrl.signal,
       });
+      if (!isCurrent()) return;
       if (!resp.ok) {
-        const errJson = (await resp.json().catch(() => ({}))) as { error?: string };
-        throw new Error(errJson.error ?? `HTTP ${resp.status}`);
+        const errJson = (await safeJsonFromResponse(resp)) as { error?: string } | null;
+        if (!isCurrent()) return;
+        throw new Error(errJson?.error ?? `HTTP ${resp.status}`);
       }
-      const fit = (await resp.json()) as VoigtFitApiResponse;
-      this.fitResult = fit;
-      this.components = fit.components.map((c) => ({
-        v_center_kms: c.v_center_kms,
-        v_err_kms: c.v_err_kms,
-        log10_n_cm2: c.log10_n_cm2,
-        log_n_err_dex: c.log_n_err_dex,
-        b_kms: c.b_kms,
-        b_err_kms: c.b_err_kms,
-        fixed: c.fixed_v && c.fixed_log_n && c.fixed_b,
+      const rawFit = await safeJsonFromResponse(resp);
+      if (!isCurrent()) return;
+      if (
+        !isPlainRecord(rawFit) ||
+        !Array.isArray(rawFit.components) ||
+        !Array.isArray(rawFit.transitions) ||
+        !rawFit.components.every((c) => isPlainRecord(c)) ||
+        !rawFit.transitions.every(
+          (tr) =>
+            isPlainRecord(tr) &&
+            Array.isArray(tr.vel_kms) &&
+            Array.isArray(tr.flux_obs) &&
+            Array.isArray(tr.flux_err) &&
+            Array.isArray(tr.model_flux) &&
+            Array.isArray(tr.residuals_sigma) &&
+            Array.isArray(tr.component_fluxes) &&
+            tr.component_fluxes.every((cf) => Array.isArray(cf)),
+        )
+      ) {
+        throw new Error('Malformed Voigt fit response');
+      }
+      const fit = rawFit as unknown as VoigtFitApiResponse;
+      const nextComponents = fit.components.map((c) => ({
+        v_center_kms: clampNumber(c.v_center_kms, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0),
+        v_err_kms: typeof c.v_err_kms === 'number' && Number.isFinite(c.v_err_kms) ? c.v_err_kms : null,
+        log10_n_cm2: clampNumber(c.log10_n_cm2, MIN_LOG_N, MAX_LOG_N, 14.0),
+        log_n_err_dex:
+          typeof c.log_n_err_dex === 'number' && Number.isFinite(c.log_n_err_dex) ? c.log_n_err_dex : null,
+        b_kms: clampNumber(c.b_kms, MIN_B_KMS, MAX_B_KMS, 18.0),
+        b_err_kms: typeof c.b_err_kms === 'number' && Number.isFinite(c.b_err_kms) ? c.b_err_kms : null,
+        fixed: Boolean(c.fixed_v && c.fixed_log_n && c.fixed_b),
       }));
-      const ms = fit.elapsed_ms ? ` (${fit.elapsed_ms.toFixed(1)} ms)` : '';
+      this.fitResult = fit;
+      this.components = nextComponents;
+      const ms =
+        typeof fit.elapsed_ms === 'number' && Number.isFinite(fit.elapsed_ms)
+          ? ` (${fit.elapsed_ms.toFixed(1)} ms)`
+          : '';
       this.setStatus(
         fit.converged
           ? `Converged in ${fit.iterations} iters${ms}`
@@ -1397,25 +1611,35 @@ export class VoigtLabModal {
       this.renderSummary();
       this.drawCanvas();
     } catch (err) {
+      if (!isCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setStatus(`Fit failed: ${msg}`, 'warn');
     } finally {
-      this.fitting = false;
-      this.fitBtnEl.disabled = false;
-      this.endAsyncTask('fit');
+      if (this.fitAbortCtrl === ctrl) {
+        this.fitAbortCtrl = null;
+        this.fitting = false;
+        if (this.fitBtnEl) this.fitBtnEl.disabled = false;
+        this.endAsyncTask('fit');
+      }
     }
   }
 
   private async runAod(): Promise<void> {
-    if (!this.spectrum) return;
+    if (this.destroyed || !this.spectrum) return;
+    const targetSpectrum = this.spectrum;
     this.aodAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.aodAbortCtrl = ctrl;
-    const seq = ++this.aodReqSeq;
-    const isCurrent = () => seq === this.aodReqSeq && !ctrl.signal.aborted;
+    const seq = (this.aodReqSeq ?? 0) + 1;
+    this.aodReqSeq = seq;
+    const isCurrent = () =>
+      !this.destroyed &&
+      seq === this.aodReqSeq &&
+      !ctrl.signal.aborted &&
+      this.spectrum === targetSpectrum;
 
-    const vMin = this.spectrum.vel_kms[0] ?? -200;
-    const vMax = this.spectrum.vel_kms[this.spectrum.vel_kms.length - 1] ?? 200;
+    const vMin = finiteOr(this.spectrum.vel_kms[0], -200);
+    const vMax = finiteOr(this.spectrum.vel_kms[this.spectrum.vel_kms.length - 1], 200);
     const body: Record<string, unknown> = {
       strong: {
         line_id: this.spectrum.line_id,
@@ -1451,13 +1675,22 @@ export class VoigtLabModal {
       });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        const err = (await safeJsonFromResponse(resp)) as { error?: string } | null;
         if (!isCurrent()) return;
         throw new Error(err?.error ?? `HTTP ${resp.status}`);
       }
-      const result = (await resp.json()) as AodApiResponse;
+      const raw = await safeJsonFromResponse(resp);
       if (!isCurrent()) return;
-      this.aodResult = result;
+      const isValidAodLine = (line: unknown): line is AodLineProfile =>
+        isPlainRecord(line) && Array.isArray(line.na_v) && Array.isArray(line.vel_kms);
+      if (
+        !isPlainRecord(raw) ||
+        !isValidAodLine(raw.strong) ||
+        (raw.weak != null && !isValidAodLine(raw.weak))
+      ) {
+        throw new Error('Malformed AOD response');
+      }
+      this.aodResult = raw as unknown as AodApiResponse;
       this.updateCanvasHeader();
       this.renderSummary();
       this.drawCanvas();
@@ -1474,34 +1707,39 @@ export class VoigtLabModal {
   }
 
   private scheduleLineIdQuery(): void {
+    if (this.destroyed) return;
     if (this.lineIdTimer !== null) {
       window.clearTimeout(this.lineIdTimer);
     }
     this.lineIdAbortCtrl?.abort();
     this.lineIdAbortCtrl = null;
-    this.lineIdReqSeq++;
+    this.lineIdReqSeq = (this.lineIdReqSeq ?? 0) + 1;
     this.lineIdTimer = window.setTimeout(() => {
       this.lineIdTimer = null;
+      if (this.destroyed) return;
       void this.runLineIdQuery();
     }, 180);
   }
 
   private async runLineIdQuery(): Promise<void> {
-    const obsW = Number(this.lineWaveInputEl.value);
-    const z = Number(this.lineZInputEl.value) || 0;
-    const tol = Math.max(0.2, Number(this.lineTolInputEl.value) || 8.0);
+    if (this.destroyed || !this.lineWaveInputEl || !this.lineResultsBodyEl) return;
+    const obsW = finiteOr(this.lineWaveInputEl.value, Number.NaN);
+    const z = clampNumber(this.lineZInputEl?.value, MIN_Z, MAX_Z, 0);
+    const rawTol = finiteOr(this.lineTolInputEl?.value, 8.0);
+    const tol = rawTol > 0 ? clampNumber(rawTol, MIN_LINE_TOL_A, MAX_LINE_TOL_A, 8.0) : 8.0;
     this.lineIdAbortCtrl?.abort();
     this.lineIdAbortCtrl = null;
-    const seq = ++this.lineIdReqSeq;
+    const seq = (this.lineIdReqSeq ?? 0) + 1;
+    this.lineIdReqSeq = seq;
 
-    if (!Number.isFinite(obsW) || obsW <= 0) {
+    if (!Number.isFinite(obsW) || obsW <= 0 || obsW > 1e9) {
       this.lineResultsBodyEl.innerHTML =
         '<tr><td colspan="5" style="color:var(--text-muted)">Enter observed wavelength</td></tr>';
       return;
     }
     const ctrl = new AbortController();
     this.lineIdAbortCtrl = ctrl;
-    const isCurrent = () => seq === this.lineIdReqSeq && !ctrl.signal.aborted;
+    const isCurrent = () => !this.destroyed && seq === this.lineIdReqSeq && !ctrl.signal.aborted;
     if (this.lineResultsBodyEl?.children && this.lineResultsBodyEl.children.length === 0) {
       this.lineResultsBodyEl.innerHTML = [74, 58, 66]
         .map(
@@ -1521,30 +1759,41 @@ export class VoigtLabModal {
       const resp = await fetch(url, { signal: ctrl.signal });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        const err = (await safeJsonFromResponse(resp)) as { error?: string } | null;
         if (!isCurrent()) return;
         throw new Error(err?.error ?? `HTTP ${resp.status}`);
       }
-      const json = (await resp.json()) as { matches?: LineIdMatch[] };
+      const rawJson = await safeJsonFromResponse(resp);
       if (!isCurrent()) return;
-      const matches = (json.matches ?? []).slice(0, 6);
+      const json = isPlainRecord(rawJson) ? rawJson : {};
+      const rawMatches = Array.isArray(json.matches) ? json.matches : [];
+      const matches = (rawMatches as LineIdMatch[])
+        .filter((m) => isPlainRecord(m) && isPlainRecord(m.line))
+        .slice(0, 6);
       if (matches.length === 0) {
         this.lineResultsBodyEl.innerHTML =
           '<tr><td colspan="5" style="color:var(--text-muted)">No catalog transition within tolerance</td></tr>';
         return;
       }
       this.lineResultsBodyEl.innerHTML = matches
-        .map(
-          (m) => `
+        .map((m) => {
+          const lamRest = Number.isFinite(m.line.lambda_rest_a) ? m.line.lambda_rest_a.toFixed(2) : '--';
+          const fStr =
+            Number.isFinite(m.line.f_osc) && m.line.f_osc > 0 ? m.line.f_osc.toFixed(3) : 'em';
+          const dvStr = Number.isFinite(m.delta_v_kms)
+            ? `${m.delta_v_kms >= 0 ? '+' : ''}${m.delta_v_kms.toFixed(0)}`
+            : '--';
+          const zImpStr = Number.isFinite(m.implied_z) ? m.implied_z.toFixed(4) : '--';
+          return `
           <tr>
             <td style="font-weight:600;">${escapeHtml(m.line.label)}</td>
-            <td>${m.line.lambda_rest_a.toFixed(2)}</td>
-            <td>${m.line.f_osc > 0 ? m.line.f_osc.toFixed(3) : 'em'}</td>
-            <td>${m.delta_v_kms >= 0 ? '+' : ''}${m.delta_v_kms.toFixed(0)}</td>
-            <td>${m.implied_z.toFixed(4)}</td>
+            <td>${lamRest}</td>
+            <td>${fStr}</td>
+            <td>${dvStr}</td>
+            <td>${zImpStr}</td>
           </tr>
-        `,
-        )
+        `;
+        })
         .join('');
     } catch (err) {
       if (!isCurrent()) return;
@@ -1556,6 +1805,7 @@ export class VoigtLabModal {
   }
 
   private async handleUploadedFile(file: File): Promise<void> {
+    if (this.destroyed || !file) return;
     if (file.size > MAX_VOIGT_UPLOAD_BYTES) {
       const maxMb = (MAX_VOIGT_UPLOAD_BYTES / (1024 * 1024)).toFixed(0);
       const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
@@ -1565,21 +1815,24 @@ export class VoigtLabModal {
       );
       return;
     }
+    this.abortFit();
+    this.abortAod();
     this.spectrumAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.spectrumAbortCtrl = ctrl;
-    const seq = ++this.spectrumReqSeq;
-    const isCurrent = () => seq === this.spectrumReqSeq && !ctrl.signal.aborted;
+    const seq = (this.spectrumReqSeq ?? 0) + 1;
+    this.spectrumReqSeq = seq;
+    const isCurrent = () => !this.destroyed && seq === this.spectrumReqSeq && !ctrl.signal.aborted;
 
     this.setStatus(`Parsing ${file.name}…`, 'warn');
     this.beginAsyncTask('spectrum', `Parsing ${file.name}…`);
     const isFits = /\.(fits|fit|fts)$/i.test(file.name);
-    const lam = Number(this.uploadLamInputEl.value);
-    const z = Number(this.uploadZInputEl.value);
+    const lam = finiteOr(this.uploadLamInputEl?.value, Number.NaN);
+    const z = finiteOr(this.uploadZInputEl?.value, Number.NaN);
     const payload: Record<string, unknown> = {
       filename: file.name,
-      lambda_rest_a: Number.isFinite(lam) && lam > 0 ? lam : undefined,
-      redshift: Number.isFinite(z) ? z : undefined,
+      lambda_rest_a: Number.isFinite(lam) && lam > 0 && lam < 1e9 ? lam : undefined,
+      redshift: Number.isFinite(z) && z >= MIN_Z && z <= MAX_Z ? z : undefined,
     };
 
     try {
@@ -1602,18 +1855,22 @@ export class VoigtLabModal {
       });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        const err = (await safeJsonFromResponse(resp)) as { error?: string } | null;
         if (!isCurrent()) return;
         throw new Error(err?.error ?? `HTTP ${resp.status}`);
       }
-      const parsed = (await resp.json()) as LoadedSpectrumData;
+      const rawParsed = await safeJsonFromResponse(resp);
       if (!isCurrent()) return;
-      const opt = this.sourceSelEl.querySelector<HTMLOptionElement>('option[value="uploaded"]');
+      if (!isPlainRecord(rawParsed) || !Array.isArray(rawParsed.vel_kms)) {
+        throw new Error('Malformed parsed spectrum response');
+      }
+      const parsed = rawParsed as unknown as LoadedSpectrumData;
+      const opt = this.sourceSelEl?.querySelector<HTMLOptionElement>('option[value="uploaded"]');
       if (opt) {
         opt.disabled = false;
         opt.textContent = `Uploaded: ${file.name}`;
       }
-      this.sourceSelEl.value = 'uploaded';
+      if (this.sourceSelEl) this.sourceSelEl.value = 'uploaded';
       this.applyLoadedSpectrum(parsed);
       this.setStatus(`Uploaded ${file.name} (${parsed.vel_kms.length} px)`, 'ok');
       this.opts.onNotify?.('Loaded 1D spectrum', file.name);
@@ -1630,19 +1887,24 @@ export class VoigtLabModal {
   }
 
   private async applyContinuumSpline(resetFlat: boolean): Promise<void> {
-    if (!this.spectrum) return;
+    if (this.destroyed || !this.spectrum) return;
     const targetSpectrum = this.spectrum;
+    this.abortFit();
     this.spectrumAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.spectrumAbortCtrl = ctrl;
-    const seq = ++this.spectrumReqSeq;
+    const seq = (this.spectrumReqSeq ?? 0) + 1;
+    this.spectrumReqSeq = seq;
     const isCurrent = () =>
-      seq === this.spectrumReqSeq && !ctrl.signal.aborted && this.spectrum === targetSpectrum;
+      !this.destroyed &&
+      seq === this.spectrumReqSeq &&
+      !ctrl.signal.aborted &&
+      this.spectrum === targetSpectrum;
 
     const nodes = resetFlat
       ? [
-          { x: targetSpectrum.vel_kms[0] ?? -200, y: 1.0 },
-          { x: targetSpectrum.vel_kms[targetSpectrum.vel_kms.length - 1] ?? 200, y: 1.0 },
+          { x: finiteOr(targetSpectrum.vel_kms[0], -200), y: 1.0 },
+          { x: finiteOr(targetSpectrum.vel_kms[targetSpectrum.vel_kms.length - 1], 200), y: 1.0 },
         ]
       : this.continuumNodes;
 
@@ -1664,16 +1926,25 @@ export class VoigtLabModal {
       });
       if (!isCurrent()) return;
       if (!resp.ok) {
-        const err = (await resp.json().catch(() => null)) as { error?: string } | null;
+        const err = (await safeJsonFromResponse(resp)) as { error?: string } | null;
         if (!isCurrent()) return;
         throw new Error(err?.error ?? `HTTP ${resp.status}`);
       }
-      const norm = (await resp.json()) as {
+      const rawNorm = await safeJsonFromResponse(resp);
+      if (!isCurrent()) return;
+      if (
+        !isPlainRecord(rawNorm) ||
+        !Array.isArray(rawNorm.continuum) ||
+        !Array.isArray(rawNorm.flux_norm) ||
+        !Array.isArray(rawNorm.err_norm)
+      ) {
+        throw new Error('Malformed continuum response');
+      }
+      const norm = rawNorm as unknown as {
         continuum: number[];
         flux_norm: number[];
         err_norm: number[];
       };
-      if (!isCurrent()) return;
       targetSpectrum.continuum = norm.continuum;
       targetSpectrum.flux_norm = norm.flux_norm;
       targetSpectrum.flux_err = norm.err_norm;
@@ -1698,19 +1969,23 @@ export class VoigtLabModal {
       this.opts.onNotify?.('Maximum 8 components reached');
       return;
     }
+    const safeVel = clampNumber(velKms, -MAX_ABS_VEL_KMS, MAX_ABS_VEL_KMS, 0);
     let logN = 14.0;
     if (this.spectrum && this.spectrum.vel_kms.length > 0) {
       // Estimate local optical depth near velKms
       let bestIdx = 0;
       let bestDist = Infinity;
       for (let i = 0; i < this.spectrum.vel_kms.length; i++) {
-        const d = Math.abs(this.spectrum.vel_kms[i] - velKms);
+        const vi = this.spectrum.vel_kms[i];
+        if (!Number.isFinite(vi)) continue;
+        const d = Math.abs(vi - safeVel);
         if (d < bestDist) {
           bestDist = d;
           bestIdx = i;
         }
       }
-      const f = Math.max(0.05, Math.min(0.95, this.spectrum.flux_norm[bestIdx] ?? 0.5));
+      const rawF = this.spectrum.flux_norm[bestIdx];
+      const f = Math.max(0.05, Math.min(0.95, Number.isFinite(rawF) ? rawF : 0.5));
       const tau = -Math.log(f);
       const lamCm = this.spectrum.lambda_rest_a * 1e-8;
       const nEst = (tau * 18e5) / (SQRT_PI_E2_OVER_MEC * Math.max(1e-4, this.spectrum.f_osc) * lamCm);
@@ -1719,7 +1994,7 @@ export class VoigtLabModal {
       }
     }
     this.components.push({
-      v_center_kms: Number(velKms.toFixed(1)),
+      v_center_kms: Number(safeVel.toFixed(1)),
       v_err_kms: null,
       log10_n_cm2: Number(logN.toFixed(2)),
       log_n_err_dex: null,
@@ -1734,25 +2009,29 @@ export class VoigtLabModal {
   }
 
   private renderComponentTable(): void {
+    if (!this.compTableBodyEl) return;
     const colors = getCompColors();
-    this.compCountEl.textContent = `Voigt Components (${this.components.length})`;
+    if (this.compCountEl) this.compCountEl.textContent = `Voigt Components (${this.components.length})`;
     this.compTableBodyEl.innerHTML = this.components
       .map((c, idx) => {
         const color = colors[idx % colors.length];
+        const vCenter = finiteOr(c.v_center_kms, 0);
+        const logN = clampNumber(c.log10_n_cm2, MIN_LOG_N, MAX_LOG_N, 14.0);
+        const bKms = clampNumber(c.b_kms, MIN_B_KMS, MAX_B_KMS, 18.0);
         const vErrStr =
-          c.v_err_kms !== null
+          c.v_err_kms !== null && Number.isFinite(c.v_err_kms)
             ? c.fixed
               ? 'fixed'
               : `± ${c.v_err_kms.toFixed(2)}`
             : 'unfitted';
         const nErrStr =
-          c.log_n_err_dex !== null
+          c.log_n_err_dex !== null && Number.isFinite(c.log_n_err_dex)
             ? c.fixed
               ? 'fixed'
               : `± ${c.log_n_err_dex.toFixed(3)}`
             : 'unfitted';
         const bErrStr =
-          c.b_err_kms !== null
+          c.b_err_kms !== null && Number.isFinite(c.b_err_kms)
             ? c.fixed
               ? 'fixed'
               : `± ${c.b_err_kms.toFixed(2)}`
@@ -1763,15 +2042,15 @@ export class VoigtLabModal {
           <tr data-comp-row="${idx}">
             <td><span class="vl-comp-badge" style="background:${color};color:${badgeFg};">C${idx + 1}</span></td>
             <td>
-              <input type="number" step="0.5" class="vl-num-input" data-comp-field="v" data-idx="${idx}" value="${c.v_center_kms.toFixed(1)}" aria-label="Component ${idx + 1} velocity" />
+              <input type="number" step="0.5" min="${-MAX_ABS_VEL_KMS}" max="${MAX_ABS_VEL_KMS}" class="vl-num-input" data-comp-field="v" data-idx="${idx}" value="${vCenter.toFixed(1)}" aria-label="Component ${idx + 1} velocity" />
               <span class="${errCls}">${vErrStr}</span>
             </td>
             <td>
-              <input type="number" step="0.05" class="vl-num-input" data-comp-field="logn" data-idx="${idx}" value="${c.log10_n_cm2.toFixed(2)}" aria-label="Component ${idx + 1} log N" />
+              <input type="number" step="0.05" min="${MIN_LOG_N}" max="${MAX_LOG_N}" class="vl-num-input" data-comp-field="logn" data-idx="${idx}" value="${logN.toFixed(2)}" aria-label="Component ${idx + 1} log N" />
               <span class="${errCls}">${nErrStr}</span>
             </td>
             <td>
-              <input type="number" step="0.5" min="1" max="250" class="vl-num-input" data-comp-field="b" data-idx="${idx}" value="${c.b_kms.toFixed(1)}" aria-label="Component ${idx + 1} Doppler b" />
+              <input type="number" step="0.5" min="${MIN_B_KMS}" max="${MAX_B_KMS}" class="vl-num-input" data-comp-field="b" data-idx="${idx}" value="${bKms.toFixed(1)}" aria-label="Component ${idx + 1} Doppler b" />
               <span class="${errCls}">${bErrStr}</span>
             </td>
             <td style="text-align:center;padding-top:7px;">
@@ -1789,12 +2068,30 @@ export class VoigtLabModal {
       inp.addEventListener('change', () => {
         const idx = Number(inp.dataset.idx);
         const field = inp.dataset.compField;
-        const val = Number(inp.value);
-        if (!Number.isFinite(val) || !this.components[idx]) return;
-        if (field === 'v') this.components[idx].v_center_kms = val;
-        if (field === 'logn') this.components[idx].log10_n_cm2 = Math.max(10, Math.min(22.5, val));
-        if (field === 'b') this.components[idx].b_kms = Math.max(1, Math.min(250, val));
+        const comp = this.components[idx];
+        if (!comp) return;
+        const trimmedVal = inp.value.trim();
+        const val = trimmedVal === '' ? Number.NaN : Number(trimmedVal);
+        if (!Number.isFinite(val)) {
+          if (field === 'v') inp.value = comp.v_center_kms.toFixed(1);
+          if (field === 'logn') inp.value = comp.log10_n_cm2.toFixed(2);
+          if (field === 'b') inp.value = comp.b_kms.toFixed(1);
+          return;
+        }
+        if (field === 'v') {
+          comp.v_center_kms = Math.max(-MAX_ABS_VEL_KMS, Math.min(MAX_ABS_VEL_KMS, val));
+          inp.value = comp.v_center_kms.toFixed(1);
+        }
+        if (field === 'logn') {
+          comp.log10_n_cm2 = Math.max(MIN_LOG_N, Math.min(MAX_LOG_N, val));
+          inp.value = comp.log10_n_cm2.toFixed(2);
+        }
+        if (field === 'b') {
+          comp.b_kms = Math.max(MIN_B_KMS, Math.min(MAX_B_KMS, val));
+          inp.value = comp.b_kms.toFixed(1);
+        }
         this.fitResult = null;
+        this.renderSummary();
         this.drawCanvas();
       });
     });
@@ -1823,22 +2120,33 @@ export class VoigtLabModal {
   }
 
   private renderSummary(): void {
-    const totLogN = this.fitResult
-      ? `${this.fitResult.log10_n_total.toFixed(3)} ± ${this.fitResult.log10_n_total_err.toFixed(3)}`
-      : this.components.length > 0
-        ? Math.log10(
-            this.components.reduce((acc, c) => acc + Math.pow(10, c.log10_n_cm2), 0),
-          ).toFixed(2)
+    if (!this.summaryGridEl) return;
+    const sumN = this.components.reduce(
+      (acc, c) => acc + Math.pow(10, clampNumber(c?.log10_n_cm2, MIN_LOG_N, MAX_LOG_N, 14.0)),
+      0,
+    );
+    const totLogN =
+      this.fitResult &&
+      Number.isFinite(this.fitResult.log10_n_total) &&
+      Number.isFinite(this.fitResult.log10_n_total_err)
+        ? `${this.fitResult.log10_n_total.toFixed(3)} ± ${this.fitResult.log10_n_total_err.toFixed(3)}`
+        : this.components.length > 0 && Number.isFinite(sumN) && sumN > 0
+          ? Math.log10(sumN).toFixed(2)
+          : '--';
+    const chiStr =
+      this.fitResult && Number.isFinite(this.fitResult.chi2_red)
+        ? `${this.fitResult.chi2_red.toFixed(2)} (dof ${this.fitResult.dof})`
+        : 'Click Fit LM';
+    const aicBic =
+      this.fitResult && Number.isFinite(this.fitResult.aic) && Number.isFinite(this.fitResult.bic)
+        ? `${this.fitResult.aic.toFixed(1)} / ${this.fitResult.bic.toFixed(1)}`
         : '--';
-    const chiStr = this.fitResult
-      ? `${this.fitResult.chi2_red.toFixed(2)} (dof ${this.fitResult.dof})`
-      : 'Click Fit LM';
-    const aicBic = this.fitResult
-      ? `${this.fitResult.aic.toFixed(1)} / ${this.fitResult.bic.toFixed(1)}`
-      : '--';
-    const aodStr = this.aodResult
-      ? `${this.aodResult.strong.log10_n_a.toFixed(2)} ± ${this.aodResult.strong.log10_n_a_err.toFixed(2)}`
-      : '--';
+    const aodStr =
+      this.aodResult &&
+      Number.isFinite(this.aodResult.strong?.log10_n_a) &&
+      Number.isFinite(this.aodResult.strong?.log10_n_a_err)
+        ? `${this.aodResult.strong.log10_n_a.toFixed(2)} ± ${this.aodResult.strong.log10_n_a_err.toFixed(2)}`
+        : '--';
 
     this.summaryGridEl.innerHTML = `
       <div class="vl-kpi-box">
@@ -1861,10 +2169,15 @@ export class VoigtLabModal {
   }
 
   private async copyApjLatex(): Promise<void> {
+    if (this.destroyed) return;
     if (!this.fitResult) {
       await this.runLmFit();
+      if (this.destroyed) return;
     }
-    if (!this.fitResult) return;
+    if (!this.fitResult || typeof this.fitResult.apj_latex !== 'string' || !this.fitResult.apj_latex) {
+      this.setStatus('No ApJ LaTeX table available', 'warn');
+      return;
+    }
     const ok = await copyTextSafe(this.fitResult.apj_latex);
     uisfx.play('select');
     this.opts.onNotify?.(
@@ -1879,11 +2192,13 @@ export class VoigtLabModal {
       [
         'component,v_center_kms,log10_n_cm2,b_kms',
         ...this.components.map(
-          (c, i) => `${i + 1},${c.v_center_kms.toFixed(3)},${c.log10_n_cm2.toFixed(3)},${c.b_kms.toFixed(3)}`,
+          (c, i) =>
+            `${i + 1},${finiteOr(c.v_center_kms, 0).toFixed(3)},${finiteOr(c.log10_n_cm2, 14).toFixed(3)},${finiteOr(c.b_kms, 18).toFixed(3)}`,
         ),
       ].join('\n');
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const filename = `voigt_fit_${(this.spectrum?.line_id ?? 'spectrum').toLowerCase()}.csv`;
+    const rawId = (this.spectrum?.line_id ?? 'spectrum').toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+    const filename = sanitizeExportFilename(`voigt_fit_${rawId || 'spectrum'}.csv`, 'voigt_fit.csv');
     triggerBlobDownload(blob, filename);
     uisfx.play('select');
     this.opts.onNotify?.('Exported Voigt fit CSV', filename);
@@ -1898,10 +2213,12 @@ export class VoigtLabModal {
   }
 
   private onCanvasPointerDown(ev: PointerEvent): void {
-    if (!this.canvasGeom || !this.spectrum) return;
+    if (this.destroyed || !this.canvasGeom || !this.spectrum || !this.canvasEl) return;
+    if (typeof ev.button === 'number' && ev.button !== 0) return;
     const rect = this.canvasEl.getBoundingClientRect();
     const px = ev.clientX - rect.left;
     const py = ev.clientY - rect.top;
+    if (!Number.isFinite(px) || !Number.isFinite(py)) return;
     const g = this.canvasGeom;
     if (px < g.plotX || px > g.plotX + g.plotW) return;
 
@@ -1935,21 +2252,25 @@ export class VoigtLabModal {
   private flushPointerMove(): void {
     const ev = this.pendingPointerEv;
     this.pendingPointerEv = null;
-    if (ev) this.onCanvasPointerMove(ev);
+    if (ev && !this.destroyed) this.onCanvasPointerMove(ev);
   }
 
   private onCanvasPointerMove(ev: PointerEvent): void {
-    if (!this.canvasGeom || !this.spectrum) return;
+    if (this.destroyed || !this.canvasGeom || !this.spectrum || !this.canvasEl) return;
     const rect = this.canvasEl.getBoundingClientRect();
     const px = ev.clientX - rect.left;
+    if (!Number.isFinite(px)) return;
     const g = this.canvasGeom;
     const v = Math.max(g.vMin, Math.min(g.vMax, this.xToVel(px, g)));
+    if (!Number.isFinite(v)) return;
 
     if (this.draggingCompIdx !== null && this.components[this.draggingCompIdx]) {
       this.components[this.draggingCompIdx].v_center_kms = Number(v.toFixed(1));
       this.fitResult = null;
       this.hoverVel = v;
-      this.hoverReadoutEl.textContent = `Moving C${this.draggingCompIdx + 1}: v_c = ${v.toFixed(1)} km/s`;
+      if (this.hoverReadoutEl) {
+        this.hoverReadoutEl.textContent = `Moving C${this.draggingCompIdx + 1}: v_c = ${v.toFixed(1)} km/s`;
+      }
       this.drawCanvas(false);
       return;
     }
@@ -1957,20 +2278,26 @@ export class VoigtLabModal {
     if (px >= g.plotX && px <= g.plotX + g.plotW) {
       this.hoverVel = v;
       const idx = this.nearestVelIndex(this.spectrum.vel_kms, v);
-      const fObs = this.spectrum.flux_norm[idx] ?? 1.0;
-      const fMod = this.fitResult?.transitions[0]?.model_flux[idx];
-      const resSig = this.fitResult?.transitions[0]?.residuals_sigma[idx];
-      const naVal = this.aodResult?.strong.na_v[idx];
-      const parts = [`v = ${v.toFixed(1)} km/s`, `F = ${fObs.toFixed(3)}`];
-      if (fMod !== undefined) parts.push(`Model = ${fMod.toFixed(3)}`);
-      if (resSig !== undefined) parts.push(`Res = ${resSig >= 0 ? '+' : ''}${resSig.toFixed(2)}σ`);
-      if (naVal !== undefined && naVal > 0) parts.push(`N_a = ${naVal.toExponential(2)}`);
-      this.hoverReadoutEl.textContent = parts.join('; ');
+      const fObs = this.spectrum.flux_norm[idx];
+      const fMod = this.fitResult?.transitions?.[0]?.model_flux?.[idx];
+      const resSig = this.fitResult?.transitions?.[0]?.residuals_sigma?.[idx];
+      const naVal = this.aodResult?.strong?.na_v?.[idx];
+      const parts = [`v = ${v.toFixed(1)} km/s`];
+      if (typeof fObs === 'number' && Number.isFinite(fObs)) parts.push(`F = ${fObs.toFixed(3)}`);
+      if (typeof fMod === 'number' && Number.isFinite(fMod)) parts.push(`Model = ${fMod.toFixed(3)}`);
+      if (typeof resSig === 'number' && Number.isFinite(resSig)) {
+        parts.push(`Res = ${resSig >= 0 ? '+' : ''}${resSig.toFixed(2)}σ`);
+      }
+      if (typeof naVal === 'number' && Number.isFinite(naVal) && naVal > 0) {
+        parts.push(`N_a = ${naVal.toExponential(2)}`);
+      }
+      if (this.hoverReadoutEl) this.hoverReadoutEl.textContent = parts.join('; ');
       this.drawCanvas(true);
     }
   }
 
   private nearestVelIndex(vel: number[], vq: number): number {
+    if (vel.length === 0) return 0;
     let lo = 0;
     let hi = vel.length - 1;
     while (lo < hi) {
@@ -2112,8 +2439,10 @@ export class VoigtLabModal {
     const aodY = resY + resH + gap;
 
     const vArr = this.spectrum.vel_kms;
-    const vMin = vArr[0] ?? -240;
-    const vMax = vArr[vArr.length - 1] ?? 240;
+    const rawVMin = finiteOr(vArr[0], -240);
+    const rawVMax = finiteOr(vArr[vArr.length - 1], 240);
+    const vMin = rawVMax > rawVMin ? rawVMin : -240;
+    const vMax = rawVMax > rawVMin ? rawVMax : 240;
 
     const geom: CanvasGeometry = {
       w,
@@ -2136,10 +2465,11 @@ export class VoigtLabModal {
 
     // Compute X ticks (nice velocity steps)
     const vSpan = vMax - vMin;
-    const vStep = vSpan > 400 ? 100 : vSpan > 220 ? 50 : 25;
+    const baseStep = vSpan > 400 ? 100 : vSpan > 220 ? 50 : 25;
+    const vStep = Math.max(baseStep, Math.ceil(vSpan / 40));
     const xTicks: number[] = [];
     const firstTick = Math.ceil(vMin / vStep) * vStep;
-    for (let vt = firstTick; vt <= vMax + 1e-6; vt += vStep) {
+    for (let vt = firstTick; vt <= vMax + 1e-6 && xTicks.length < 50; vt += vStep) {
       xTicks.push(vt);
     }
 
@@ -2225,8 +2555,10 @@ export class VoigtLabModal {
       if (!tr) continue;
       drawGridAndBox(panel.y, panel.h);
 
-      const fToY = (f: number) =>
-        panel.y + panel.h - ((Math.max(fMin, Math.min(fMax, f)) - fMin) / (fMax - fMin)) * panel.h;
+      const fToY = (f: number) => {
+        const safe = finiteOr(f, 1.0);
+        return panel.y + panel.h - ((Math.max(fMin, Math.min(fMax, safe)) - fMin) / (fMax - fMin)) * panel.h;
+      };
 
       // Continuum = 1.0 and zero = 0.0 guides
       ctx.save();
@@ -2345,7 +2677,11 @@ export class VoigtLabModal {
         if (pi === 0) {
           ctx.fillStyle = col;
           ctx.beginPath();
-          ctx.roundRect(cx - 11, panel.y + 3, 22, 14, 3);
+          if (typeof ctx.roundRect === 'function') {
+            ctx.roundRect(cx - 11, panel.y + 3, 22, 14, 3);
+          } else {
+            ctx.rect(cx - 11, panel.y + 3, 22, 14);
+          }
           ctx.fill();
           drawMathText(ctx, `C${ci + 1}`, cx, panel.y + 10, {
             align: 'center',
@@ -2387,8 +2723,10 @@ export class VoigtLabModal {
     // ==================== ROW 2: Normalized Residuals (F - M) / sigma ====================
     drawGridAndBox(resY, resH);
     const rLim = 4.2;
-    const rToY = (r: number) =>
-      resY + resH * 0.5 - (Math.max(-rLim, Math.min(rLim, r)) / rLim) * (resH * 0.45);
+    const rToY = (r: number) => {
+      const safe = finiteOr(r, 0);
+      return resY + resH * 0.5 - (Math.max(-rLim, Math.min(rLim, safe)) / rLim) * (resH * 0.45);
+    };
 
     ctx.save();
     ctx.beginPath();
@@ -2495,12 +2833,14 @@ export class VoigtLabModal {
         }
       }
     }
-    naMax *= 1.18;
+    naMax = Number.isFinite(naMax) && naMax > 0 ? naMax * 1.18 : 1.18e11;
     const naMin = -0.12 * naMax;
     const naScalePow = Math.floor(Math.log10(Math.max(1e9, naMax)));
     const naDiv = Math.pow(10, naScalePow);
-    const naToY = (val: number) =>
-      aodY + aodH - ((Math.max(naMin, Math.min(naMax, val)) - naMin) / (naMax - naMin)) * aodH;
+    const naToY = (val: number) => {
+      const safe = finiteOr(val, 0);
+      return aodY + aodH - ((Math.max(naMin, Math.min(naMax, safe)) - naMin) / (naMax - naMin)) * aodH;
+    };
 
     ctx.save();
     ctx.beginPath();
@@ -2564,9 +2904,11 @@ export class VoigtLabModal {
       }
 
       // Legend inside AOD panel
+      const sLogN = Number.isFinite(s.log10_n_a) ? s.log10_n_a.toFixed(2) : '--';
+      const sLogNErr = Number.isFinite(s.log10_n_a_err) ? s.log10_n_a_err.toFixed(2) : '--';
       drawMathText(
         ctx,
-        `${s.label}: log N_a = ${s.log10_n_a.toFixed(2)} ± ${s.log10_n_a_err.toFixed(2)}`,
+        `${s.label}: log N_a = ${sLogN} ± ${sLogNErr}`,
         plotX + 8,
         aodY + 12,
         {
@@ -2579,9 +2921,11 @@ export class VoigtLabModal {
         },
       );
       if (wk) {
+        const wLogN = Number.isFinite(wk.log10_n_a) ? wk.log10_n_a.toFixed(2) : '--';
+        const wLogNErr = Number.isFinite(wk.log10_n_a_err) ? wk.log10_n_a_err.toFixed(2) : '--';
         drawMathText(
           ctx,
-          `${wk.label}: log N_a = ${wk.log10_n_a.toFixed(2)} ± ${wk.log10_n_a_err.toFixed(2)}`,
+          `${wk.label}: log N_a = ${wLogN} ± ${wLogNErr}`,
           plotX + 8,
           aodY + 25,
           {
@@ -2653,20 +2997,31 @@ export class VoigtLabModal {
   }
 
   destroy(): void {
-    this.pointerMoveScheduler.cancel();
-    this.pendingPointerEv = null;
-    if (this.lineIdTimer !== null) {
-      window.clearTimeout(this.lineIdTimer);
-      this.lineIdTimer = null;
+    this.destroyed = true;
+    this.close({ silent: true });
+    if (Array.isArray(this.cleanupFns)) {
+      while (this.cleanupFns.length > 0) {
+        const fn = this.cleanupFns.pop();
+        try {
+          fn?.();
+        } catch {
+          // Ignore cleanup errors during destroy
+        }
+      }
     }
-    this.lineIdAbortCtrl?.abort();
-    this.lineIdAbortCtrl = null;
-    this.lineIdReqSeq++;
-    window.removeEventListener('pointerup', this.onWindowPointerUp);
-    window.removeEventListener('keydown', this.onWindowKeyDown);
-    this.focusTrap.destroy();
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pointerup', this.onWindowPointerUp);
+      window.removeEventListener('pointercancel', this.onWindowPointerCancel);
+      window.removeEventListener('blur', this.onWindowPointerCancel);
+      window.removeEventListener('keydown', this.onWindowKeyDown);
+    }
+    this.focusTrap?.destroy();
     this.ro?.disconnect();
+    this.ro = null;
     this.unsubStore?.();
-    this.el.remove();
+    this.unsubStore = null;
+    this.staticLayer = null;
+    this.pendingMacroParams = null;
+    this.el?.remove?.();
   }
 }
