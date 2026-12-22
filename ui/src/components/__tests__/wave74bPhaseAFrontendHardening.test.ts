@@ -760,12 +760,14 @@ describe('Wave-74B Phase A: SettingsModal Scientific Backends & UX hardening', (
     assert.match(src, /private async writeClipboardText\(/);
     assert.match(src, /btn\.dataset\.origLabel/);
     assert.match(src, /btn\.dataset\.resetArmed !== 'true'/);
-    assert.match(src, /Array\.isArray\(data\.packages\) \? data\.packages : \[\]/);
-    assert.match(src, /const normKey = pkg\.id\.trim\(\)\.toLowerCase\(\);/);
+    assert.match(src, /Array\.isArray\(data\.packages\)\s*\?\s*data\.packages(?:\.filter\([\s\S]*?\))?\s*:\s*\[\]/);
+    assert.match(src, /const normKey = (?:pkg\.id|pkgId)\.trim\(\)\.toLowerCase\(\);/);
     assert.doesNotMatch(src, /private previousFocus:/);
     // Focus trap activates AFTER aria-hidden="false"
     const ariaFalseIdx = src.indexOf("this.el.setAttribute('aria-hidden', 'false')");
-    const activateIdx = src.indexOf('(this._focusTrap ??= new ModalFocusTrap(this.el)).activate();', ariaFalseIdx);
-    assert.ok(ariaFalseIdx > 0 && activateIdx > ariaFalseIdx, '_focusTrap.activate() must run after aria-hidden="false"');
+    const activateMatch = /\(this\._focusTrap \?\?= (?:new ModalFocusTrap\(this\.el\)|this\.createFocusTrap\(\))\)\.activate\(\);/.exec(
+      src.slice(Math.max(0, ariaFalseIdx)),
+    );
+    assert.ok(ariaFalseIdx > 0 && activateMatch !== null, '_focusTrap.activate() must run after aria-hidden="false"');
   });
 });
