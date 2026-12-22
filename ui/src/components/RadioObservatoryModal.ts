@@ -15,11 +15,87 @@ import {
 
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { safeFixed, safeLog10Fixed } from '../utils/safeFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindBackdropClickGuard, consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type RadioSourceId = 'demo_cgm_disk' | 'demo_icm_halo' | 'active';
 export type RadioBandId = 'lofar_150mhz' | 'vla_meerkat_1400mhz' | 'ska_10ghz';
 export type RadioLayerId = 'stokes_i' | 'polarized_p' | 'f_pol' | 'spectral_alpha';
+
+const VALID_RADIO_SOURCES: ReadonlySet<RadioSourceId> = new Set([
+  'demo_cgm_disk',
+  'demo_icm_halo',
+  'active',
+]);
+const VALID_RADIO_BANDS: ReadonlySet<RadioBandId> = new Set([
+  'lofar_150mhz',
+  'vla_meerkat_1400mhz',
+  'ska_10ghz',
+]);
+const VALID_RADIO_LAYERS: ReadonlySet<RadioLayerId> = new Set([
+  'stokes_i',
+  'polarized_p',
+  'f_pol',
+  'spectral_alpha',
+]);
+const MAX_RADIO_MAP_SIZE = 2048;
+
+function finiteOr(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function truncateErrorText(err: unknown, maxLen = 180): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  let clean = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    clean += code < 0x20 || code === 0x7f ? ' ' : raw[i];
+  }
+  const collapsed = clean.replace(/\s+/g, ' ').trim() || 'Unknown error';
+  return collapsed.length > maxLen ? `${collapsed.slice(0, maxLen - 3)}...` : collapsed;
+}
+
+function safeScheduleTimeout(fn: () => void, ms: number): number {
+  const sched =
+    typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+      ? window.setTimeout.bind(window)
+      : setTimeout;
+  return sched(fn, ms) as unknown as number;
+}
+
+function safeClearTimeout(id: number): void {
+  const clear =
+    typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+      ? window.clearTimeout.bind(window)
+      : clearTimeout;
+  clear(id);
+}
+
+function isValidSynchrotronResponse(val: unknown): val is SynchrotronApiResponse {
+  if (!val || typeof val !== 'object') return false;
+  const d = val as Record<string, unknown>;
+  const size = d.size;
+  if (typeof size !== 'number' || !Number.isInteger(size) || size < 1 || size > MAX_RADIO_MAP_SIZE) {
+    return false;
+  }
+  return (
+    Array.isArray(d.stokes_i_jy_beam) &&
+    Array.isArray(d.polarized_p_jy_beam) &&
+    Array.isArray(d.f_pol) &&
+    Array.isArray(d.spectral_alpha)
+  );
+}
+
+function isValidHi21cmResponse(val: unknown): val is Hi21cmApiResponse {
+  if (!val || typeof val !== 'object') return false;
+  const d = val as Record<string, unknown>;
+  return Array.isArray(d.vel_kms) && Array.isArray(d.flux_mjy);
+}
 
 interface BFieldQuiver {
   x_norm: number;
@@ -198,6 +274,7 @@ function formatFluxShort(val: number): string {
 }
 
 function fluxUnitForPeak(peak: number): { unit: string; scale: number } {
+  if (!Number.isFinite(peak)) return { unit: 'Jy/beam', scale: 1 };
   const abs = Math.abs(peak);
   if (abs >= 0.5) return { unit: 'Jy/beam', scale: 1 };
   if (abs >= 1e-3) return { unit: 'mJy/beam', scale: 1e3 };
@@ -209,6 +286,7 @@ function formatMassMsun(val: number): string {
   if (!Number.isFinite(val) || val <= 0) return '0 M☉';
   const exp = Math.floor(Math.log10(val));
   const mant = val / Math.pow(10, exp);
+  if (!Number.isFinite(exp) || !Number.isFinite(mant)) return '0 M☉';
   return `${mant.toFixed(2)}e${exp} M☉`;
 }
 
@@ -246,6 +324,9 @@ export class RadioObservatoryModal {
   private readonly opts: RadioObservatoryModalOptions;
 
   private openState = false;
+  private destroyed = false;
+  private keydownAttached = false;
+  private openRafId: number | null = null;
   private source: RadioSourceId = 'demo_cgm_disk';
   private band: RadioBandId = 'vla_meerkat_1400mhz';
   private layer: RadioLayerId = 'stokes_i';
@@ -269,8 +350,10 @@ export class RadioObservatoryModal {
   private hiReqSeq = 0;
   private syncAbort: AbortController | null = null;
   private hiAbort: AbortController | null = null;
+  private fitsAbort: AbortController | null = null;
   private hiDebounceTimer: number | null = null;
   private downloadingFits = false;
+  private unbindBackdropClick: (() => void) | null = null;
 
   private statusEl!: HTMLElement;
   private fitsBtnEl!: HTMLButtonElement;
@@ -288,14 +371,11 @@ export class RadioObservatoryModal {
 
   private ro: ResizeObserver | null = null;
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (!e.defaultPrevented && e.key === 'Escape' && this.openState) {
-      consumeEscapeEvent(e);
-      if (this.inspector.ds9OverlayEl.classList.contains('open')) return;
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      this.close();
-    }
+    if (this.destroyed || !this.openState || e.defaultPrevented || e.key !== 'Escape') return;
+    if (e.isComposing || e.keyCode === 229) return;
+    if (this.inspector?.ds9OverlayEl?.classList.contains('open')) return;
+    consumeEscapeEvent(e);
+    this.close();
   };
   private unsubStore: (() => void) | null = null;
   private inspector!: Observatory2DInspector;
@@ -313,9 +393,10 @@ export class RadioObservatoryModal {
       scopeId: 'ro',
       initialStretch: 'asinh',
       enablePvSlit: false,
-      isHostOpen: () => this.openState,
+      isHostOpen: () => !this.destroyed && this.openState,
       getActiveMap: () => this.getActiveMapDescriptor(),
       onRedraw: () => {
+        if (this.destroyed || !this.openState) return;
         this.cachedMapKey = '';
         this.drawRadioMap();
       },
@@ -327,7 +408,7 @@ export class RadioObservatoryModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState) return;
       if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.cachedMapKey = '';
         this.drawRadioMap();
@@ -336,6 +417,43 @@ export class RadioObservatoryModal {
         this.inspector.redrawInspectorCanvases();
       }
     });
+  }
+
+  private attachWindowKeyDown(): void {
+    if (this.keydownAttached || typeof window === 'undefined' || typeof window.addEventListener !== 'function') {
+      return;
+    }
+    window.addEventListener('keydown', this.onWindowKeyDown);
+    this.keydownAttached = true;
+  }
+
+  private detachWindowKeyDown(): void {
+    if (!this.keydownAttached) return;
+    this.keydownAttached = false;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('keydown', this.onWindowKeyDown);
+    }
+  }
+
+  private cancelPendingWork(): void {
+    if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.openRafId);
+    }
+    this.openRafId = null;
+    if (this.hiDebounceTimer !== null) {
+      safeClearTimeout(this.hiDebounceTimer);
+      this.hiDebounceTimer = null;
+    }
+    this.syncReqSeq += 1;
+    this.hiReqSeq += 1;
+    this.syncAbort?.abort();
+    this.syncAbort = null;
+    this.hiAbort?.abort();
+    this.hiAbort = null;
+    this.fitsAbort?.abort();
+    this.fitsAbort = null;
+    this.downloadingFits = false;
+    if (this.fitsBtnEl) this.fitsBtnEl.disabled = false;
   }
 
   private mountInspector(): void {
@@ -356,7 +474,7 @@ export class RadioObservatoryModal {
 
   private getActiveMapDescriptor(): Map2DDescriptor | null {
     const d = this.syncData;
-    if (!d) return null;
+    if (!d || !Number.isInteger(d.size) || d.size < 1 || d.size > MAX_RADIO_MAP_SIZE) return null;
     const values =
       this.layer === 'stokes_i'
         ? d.stokes_i_jy_beam
@@ -365,16 +483,18 @@ export class RadioObservatoryModal {
           : this.layer === 'f_pol'
             ? d.f_pol
             : d.spectral_alpha;
+    if (!Array.isArray(values)) return null;
+    const bandLabel = typeof d.band_label === 'string' && d.band_label.length > 0 ? d.band_label : this.band;
     return {
       width: d.size,
       height: d.size,
       values,
       yUp: false,
       unit: this.cachedMapBounds.unit,
-      label: `${d.band_label} ${this.layer}`,
-      halfExtentKpc: d.half_extent_kpc,
-      redshift: d.redshift,
-      distanceMpc: d.distance_mpc,
+      label: `${bandLabel} ${this.layer}`,
+      halfExtentKpc: finiteOr(d.half_extent_kpc, 1),
+      redshift: finiteOr(d.redshift, 0),
+      distanceMpc: finiteOr(d.distance_mpc, this.distanceMpc),
       diverging: this.layer === 'spectral_alpha',
     };
   }
@@ -487,7 +607,7 @@ export class RadioObservatoryModal {
               <div class="ro-chart-wrap">
                 <canvas role="img" class="ro-chart-canvas" data-slot="ro-hi-canvas" aria-label="Radio Observatory ro hi plot"></canvas>
               </div>
-              <div class="ro-hi-kpi mono" data-slot="ro-hi-kpi"></div>
+              <div class="ro-hi-kpi mono" data-slot="ro-hi-kpi" role="status" aria-live="polite"></div>
             </div>
 
             <div class="ro-btfr-card">
@@ -520,27 +640,32 @@ export class RadioObservatoryModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) this.close();
     });
 
     this.el.querySelector('[data-ro-close]')?.addEventListener('click', () => {
-      this.close();
+      if (!this.destroyed) this.close();
     });
 
     const sourceSel = this.el.querySelector<HTMLSelectElement>('[data-slot="ro-source"]');
     sourceSel?.addEventListener('change', () => {
+      if (this.destroyed) return;
+      const next = sourceSel.value as RadioSourceId;
+      if (!VALID_RADIO_SOURCES.has(next)) {
+        sourceSel.value = this.source;
+        return;
+      }
       uisfx.play('select');
-      this.source = sourceSel.value as RadioSourceId;
+      this.source = next;
       void this.refreshAll();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ro-band]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.roBand as RadioBandId;
-        if (next === this.band) return;
+        if (this.destroyed) return;
+        const next = btn.dataset.roBand as RadioBandId | undefined;
+        if (!next || !VALID_RADIO_BANDS.has(next) || next === this.band) return;
         uisfx.play('select');
         this.band = next;
         this.syncHeaderControls();
@@ -550,8 +675,9 @@ export class RadioObservatoryModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-ro-layer]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.roLayer as RadioLayerId;
-        if (next === this.layer) return;
+        if (this.destroyed) return;
+        const next = btn.dataset.roLayer as RadioLayerId | undefined;
+        if (!next || !VALID_RADIO_LAYERS.has(next) || next === this.layer) return;
         uisfx.play('click');
         this.layer = next;
         this.cachedMapKey = '';
@@ -562,60 +688,72 @@ export class RadioObservatoryModal {
       });
     });
 
-    this.vecToggleBtnEl.addEventListener('click', () => {
+    this.vecToggleBtnEl?.addEventListener('click', () => {
+      if (this.destroyed) return;
       this.showVectors = !this.showVectors;
       uisfx.play(this.showVectors ? 'toggle-on' : 'toggle-off');
       this.syncHeaderControls();
       this.drawRadioMap();
     });
 
-    this.fitsBtnEl.addEventListener('click', () => {
+    this.fitsBtnEl?.addEventListener('click', () => {
+      if (this.destroyed) return;
       void this.downloadFits();
     });
 
-    this.csvBtnEl.addEventListener('click', () => {
+    this.csvBtnEl?.addEventListener('click', () => {
+      if (this.destroyed) return;
       this.exportCsv();
     });
 
-    this.hiIncSliderEl.addEventListener('input', () => {
-      this.inclinationDeg = Number(this.hiIncSliderEl.value);
-      this.hiIncValEl.textContent = `${this.inclinationDeg}°`;
+    this.hiIncSliderEl?.addEventListener('input', () => {
+      if (this.destroyed) return;
+      const clamped = Math.round(clampFinite(Number(this.hiIncSliderEl.value), 15, 90, this.inclinationDeg));
+      this.inclinationDeg = clamped;
+      this.hiIncSliderEl.value = String(clamped);
+      this.hiIncSliderEl.setAttribute('aria-valuetext', `${clamped} degrees`);
+      if (this.hiIncValEl) this.hiIncValEl.textContent = `${clamped}°`;
       if (this.hiDebounceTimer !== null) {
-        window.clearTimeout(this.hiDebounceTimer);
+        safeClearTimeout(this.hiDebounceTimer);
       }
-      this.hiDebounceTimer = window.setTimeout(() => {
+      this.hiDebounceTimer = safeScheduleTimeout(() => {
         this.hiDebounceTimer = null;
+        if (this.destroyed || !this.openState) return;
         void this.fetchHi21cm();
       }, 40);
     });
 
-    this.mapCanvasEl.addEventListener('pointermove', (ev) => {
+    this.mapCanvasEl?.addEventListener('pointermove', (ev) => {
+      if (this.destroyed) return;
       const norm = this.pointerToMapNorm(ev);
       this.hoverNorm = norm;
       this.updateMapReadout();
     });
 
-    this.mapCanvasEl.addEventListener('pointerleave', () => {
+    this.mapCanvasEl?.addEventListener('pointerleave', () => {
+      if (this.destroyed) return;
       this.hoverNorm = null;
       this.updateMapReadout();
     });
 
-    this.detachCanvas = this.inspector.attachCanvas(this.mapCanvasEl, (w, h) => {
-      const m = this.getMapRect(w, h);
-      return { x: m.x, y: m.y, w: m.size, h: m.size };
-    });
+    if (this.mapCanvasEl) {
+      this.detachCanvas = this.inspector.attachCanvas(this.mapCanvasEl, (w, h) => {
+        const m = this.getMapRect(w, h);
+        return { x: m.x, y: m.y, w: m.size, h: m.size };
+      });
+    }
 
-    window.addEventListener('keydown', this.onWindowKeyDown);
-
-    this.ro = new ResizeObserver(() => {
-      if (!this.openState) return;
-      this.drawRadioMap();
-      this.drawHiSpectrum();
-      this.drawBtfrPlot();
-      this.inspector.redrawInspectorCanvases();
-    });
-    const dialog = this.el.querySelector<HTMLElement>('[data-radio-observatory-dialog]');
-    if (dialog) this.ro.observe(dialog);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver(() => {
+        if (this.destroyed || !this.openState) return;
+        this.drawRadioMap();
+        this.drawHiSpectrum();
+        this.drawBtfrPlot();
+        this.inspector.redrawInspectorCanvases();
+      });
+      const dialog = this.el.querySelector<HTMLElement>('[data-radio-observatory-dialog]');
+      if (dialog) this.ro.observe(dialog);
+    }
   }
 
   private syncHeaderControls(): void {
@@ -629,8 +767,8 @@ export class RadioObservatoryModal {
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     });
-    this.vecToggleBtnEl.classList.toggle('active', this.showVectors);
-    this.vecToggleBtnEl.setAttribute('aria-pressed', String(this.showVectors));
+    this.vecToggleBtnEl?.classList.toggle('active', this.showVectors);
+    this.vecToggleBtnEl?.setAttribute('aria-pressed', String(this.showVectors));
   }
 
   isOpen(): boolean {
@@ -638,8 +776,8 @@ export class RadioObservatoryModal {
   }
 
   open(initialSource?: RadioSourceId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (initialSource) {
+    if (this.destroyed) return;
+    if (initialSource && VALID_RADIO_SOURCES.has(initialSource)) {
       this.source = initialSource;
       const sel = this.el.querySelector<HTMLSelectElement>('[data-slot="ro-source"]');
       if (sel) sel.value = initialSource;
@@ -647,14 +785,29 @@ export class RadioObservatoryModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    this.attachWindowKeyDown();
     uisfx.play('popover-open');
     this.syncHeaderControls();
-    requestAnimationFrame(() => {
+    if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.openRafId = requestAnimationFrame(() => {
+        this.openRafId = null;
+        if (this.destroyed || !this.openState) return;
+        void this.refreshAll();
+      });
+    } else {
       void this.refreshAll();
-    });
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.cancelPendingWork();
+    this.detachWindowKeyDown();
+    this.hoverNorm = null;
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -665,17 +818,20 @@ export class RadioObservatoryModal {
   }
 
   private async refreshAll(): Promise<void> {
+    if (this.destroyed) return;
     await Promise.all([this.fetchSynchrotron(), this.fetchHi21cm()]);
   }
 
   private async fetchSynchrotron(): Promise<void> {
+    if (this.destroyed) return;
     const seq = ++this.syncReqSeq;
     this.syncAbort?.abort();
     const controller = new AbortController();
     this.syncAbort = controller;
-    this.statusEl.textContent = 'Integrating Stokes I/Q/U...';
+    if (this.statusEl) this.statusEl.textContent = 'Integrating Stokes I/Q/U...';
 
     try {
+      const distanceMpc = Number.isFinite(this.distanceMpc) && this.distanceMpc > 0 ? this.distanceMpc : 20.0;
       const res = await fetch(`${API_BASE}/api/radio/synchrotron`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -684,7 +840,7 @@ export class RadioObservatoryModal {
           source: this.source,
           band: this.band,
           size: 128,
-          distance_mpc: this.distanceMpc,
+          distance_mpc: distanceMpc,
           convolve_beam: true,
           enable_aging: true,
           quiver_grid: 16,
@@ -692,101 +848,125 @@ export class RadioObservatoryModal {
       });
       if (!res.ok) {
         const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${text}`);
+        throw new Error(`HTTP ${res.status}: ${truncateErrorText(text, 140)}`);
       }
-      const data = (await res.json()) as SynchrotronApiResponse;
-      if (seq !== this.syncReqSeq) return;
+      const raw: unknown = await res.json();
+      if (this.destroyed || controller.signal.aborted || seq !== this.syncReqSeq) return;
+      if (!isValidSynchrotronResponse(raw)) {
+        throw new Error('Invalid synchrotron response payload');
+      }
+      const data = raw;
       this.syncData = data;
       this.cachedMapKey = '';
-      this.statusEl.textContent = `${data.band_label} / ${data.size}² / ${data.elapsed_ms.toFixed(1)} ms`;
+      const label = typeof data.band_label === 'string' && data.band_label.length > 0 ? data.band_label : this.band;
+      if (this.statusEl) {
+        this.statusEl.textContent = `${label} / ${data.size}² / ${safeFixed(data.elapsed_ms, 1, '0.0')} ms`;
+      }
       this.drawRadioMap();
       this.renderRadioKpis();
       this.updateMapReadout();
       this.inspector.onMapDataUpdated();
     } catch (err) {
-      if (controller.signal.aborted || seq !== this.syncReqSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.statusEl.textContent = `Radio error: ${msg}`;
+      if (this.destroyed || controller.signal.aborted || seq !== this.syncReqSeq) return;
+      if (this.statusEl) this.statusEl.textContent = `Radio error: ${truncateErrorText(err)}`;
+    } finally {
+      if (this.syncAbort === controller) this.syncAbort = null;
     }
   }
 
   private async fetchHi21cm(): Promise<void> {
+    if (this.destroyed) return;
     const seq = ++this.hiReqSeq;
     this.hiAbort?.abort();
     const controller = new AbortController();
     this.hiAbort = controller;
 
     try {
+      const distanceMpc = Number.isFinite(this.distanceMpc) && this.distanceMpc > 0 ? this.distanceMpc : 20.0;
+      const incDeg = clampFinite(this.inclinationDeg, 15, 90, 60);
       const res = await fetch(`${API_BASE}/api/radio/hi21cm`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
         body: JSON.stringify({
           source: this.source,
-          distance_mpc: this.distanceMpc,
-          inclination_deg: this.inclinationDeg,
+          distance_mpc: distanceMpc,
+          inclination_deg: incDeg,
           channel_width_kms: 5.0,
         }),
       });
       if (!res.ok) {
         const text = await res.text();
-        throw new Error(`HTTP ${res.status}: ${text}`);
+        throw new Error(`HTTP ${res.status}: ${truncateErrorText(text, 140)}`);
       }
-      const data = (await res.json()) as Hi21cmApiResponse;
-      if (seq !== this.hiReqSeq) return;
-      this.hiData = data;
+      const raw: unknown = await res.json();
+      if (this.destroyed || controller.signal.aborted || seq !== this.hiReqSeq) return;
+      if (!isValidHi21cmResponse(raw)) {
+        throw new Error('Invalid HI 21 cm response payload');
+      }
+      this.hiData = raw;
       this.drawHiSpectrum();
       this.renderHiKpis();
       this.drawBtfrPlot();
     } catch (err) {
-      if (controller.signal.aborted || seq !== this.hiReqSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      this.hiKpiEl.textContent = `HI 21 cm error: ${msg}`;
+      if (this.destroyed || controller.signal.aborted || seq !== this.hiReqSeq) return;
+      if (this.hiKpiEl) this.hiKpiEl.textContent = `HI 21 cm error: ${truncateErrorText(err)}`;
+    } finally {
+      if (this.hiAbort === controller) this.hiAbort = null;
     }
   }
 
   private async downloadFits(): Promise<void> {
-    if (this.downloadingFits) return;
+    if (this.destroyed || this.downloadingFits) return;
     this.downloadingFits = true;
-    this.fitsBtnEl.disabled = true;
+    if (this.fitsBtnEl) this.fitsBtnEl.disabled = true;
+    const controller = new AbortController();
+    this.fitsAbort = controller;
     try {
+      const distanceMpc = Number.isFinite(this.distanceMpc) && this.distanceMpc > 0 ? this.distanceMpc : 20.0;
       const res = await fetch(`${API_BASE}/api/radio/fits`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           source: this.source,
           band: this.band,
           layer: this.layer,
           size: 128,
-          distance_mpc: this.distanceMpc,
+          distance_mpc: distanceMpc,
           convolve_beam: true,
           enable_aging: true,
         }),
       });
+      if (this.destroyed || controller.signal.aborted) return;
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
       const blob = await res.blob();
+      if (this.destroyed || controller.signal.aborted) return;
       const filename = `halosight_radio_${this.band}_${this.layer}.fits`;
       triggerBlobDownload(blob, filename);
       uisfx.play('select');
       this.opts.onNotify?.('Downloaded 2D Radio FITS', filename);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.opts.onNotify?.('Radio FITS export failed', msg);
+      if (this.destroyed || controller.signal.aborted) return;
+      this.opts.onNotify?.('Radio FITS export failed', truncateErrorText(err));
     } finally {
+      if (this.fitsAbort === controller) this.fitsAbort = null;
       this.downloadingFits = false;
-      this.fitsBtnEl.disabled = false;
+      if (this.fitsBtnEl) this.fitsBtnEl.disabled = false;
     }
   }
 
   private exportCsv(): void {
-    if (!this.hiData?.csv) {
+    if (this.destroyed) return;
+    if (typeof this.hiData?.csv !== 'string' || this.hiData.csv.length === 0) {
       this.opts.onNotify?.('HI 21 cm data not ready yet');
       return;
     }
     const blob = new Blob([this.hiData.csv], { type: 'text/csv;charset=utf-8' });
-    const filename = `halosight_hi21cm_${this.source}_i${this.inclinationDeg}.csv`;
+    const incDeg = Math.round(clampFinite(this.inclinationDeg, 15, 90, 60));
+    const filename = `halosight_hi21cm_${this.source}_i${incDeg}.csv`;
     triggerBlobDownload(blob, filename);
     uisfx.play('select');
     this.opts.onNotify?.('Exported HI 21 cm & BTFR CSV', filename);
@@ -806,22 +986,32 @@ export class RadioObservatoryModal {
   }
 
   private pointerToMapNorm(ev: PointerEvent): { nx: number; ny: number } | null {
+    if (!this.mapCanvasEl || !Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return null;
     const rect = this.mapCanvasEl.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+      return null;
+    }
     const px = ev.clientX - rect.left;
     const py = ev.clientY - rect.top;
     const m = this.getMapRect(rect.width, rect.height);
-    if (px < m.x || px > m.x + m.size || py < m.y || py > m.y + m.size) return null;
+    if (m.size <= 0 || px < m.x || px > m.x + m.size || py < m.y || py > m.y + m.size) return null;
     return {
-      nx: (px - m.x) / m.size,
-      ny: (py - m.y) / m.size,
+      nx: clampFinite((px - m.x) / m.size, 0, 1, 0),
+      ny: clampFinite((py - m.y) / m.size, 0, 1, 0),
     };
   }
 
   private buildOffscreenMap(data: SynchrotronApiResponse, cvd: boolean): void {
-    const key = `${data.band}|${data.source}|${this.layer}|${cvd}|${this.inspector.getStretchCacheKey()}|${data.elapsed_ms}`;
+    const n = data.size;
+    if (!Number.isInteger(n) || n < 1 || n > MAX_RADIO_MAP_SIZE) {
+      this.cachedMapKey = '';
+      this.cachedMapCanvas = null;
+      return;
+    }
+    const elapsedKey = Number.isFinite(data.elapsed_ms) ? data.elapsed_ms : '';
+    const key = `${data.band}|${data.source}|${this.layer}|${cvd}|${this.inspector.getStretchCacheKey()}|${elapsedKey}`;
     if (this.cachedMapKey === key && this.cachedMapCanvas) return;
 
-    const n = data.size;
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
@@ -838,31 +1028,34 @@ export class RadioObservatoryModal {
     let unit = 'mJy/beam';
     let scale = 1e3;
 
+    const peakI = Math.max(finiteOr(data.peak_i_jy_beam, 0), 0);
+    const peakP = Math.max(finiteOr(data.peak_p_jy_beam, 0), 0);
+
     if (this.layer === 'stokes_i') {
-      arr = data.stokes_i_jy_beam;
+      arr = Array.isArray(data.stokes_i_jy_beam) ? data.stokes_i_jy_beam : [];
       stops = cvd ? CMAP_CIVIDIS : CMAP_INFERNO;
-      hi = Math.max(data.peak_i_jy_beam, 1e-12);
+      hi = Math.max(peakI, 1e-12);
       lo = 0;
       const u = fluxUnitForPeak(hi);
       unit = u.unit;
       scale = u.scale;
     } else if (this.layer === 'polarized_p') {
-      arr = data.polarized_p_jy_beam;
+      arr = Array.isArray(data.polarized_p_jy_beam) ? data.polarized_p_jy_beam : [];
       stops = cvd ? CMAP_CIVIDIS : CMAP_INFERNO;
-      hi = Math.max(data.peak_p_jy_beam, 1e-12);
+      hi = Math.max(peakP, 1e-12);
       lo = 0;
       const u = fluxUnitForPeak(hi);
       unit = u.unit;
       scale = u.scale;
     } else if (this.layer === 'f_pol') {
-      arr = data.f_pol;
+      arr = Array.isArray(data.f_pol) ? data.f_pol : [];
       stops = cvd ? CMAP_CIVIDIS : CMAP_VIRIDIS;
       lo = 0;
-      hi = Math.max(data.p0_intrinsic, 0.72);
+      hi = Math.max(finiteOr(data.p0_intrinsic, 0.72), 0.72);
       unit = 'P / I';
       scale = 1;
     } else {
-      arr = data.spectral_alpha;
+      arr = Array.isArray(data.spectral_alpha) ? data.spectral_alpha : [];
       stops = CMAP_ALPHA_DIV;
       lo = -1.45;
       hi = -0.35;
@@ -870,7 +1063,8 @@ export class RadioObservatoryModal {
       scale = 1;
     }
 
-    const iMaskFloor = data.peak_i_jy_beam * 1e-4;
+    const stokesIArr = Array.isArray(data.stokes_i_jy_beam) ? data.stokes_i_jy_beam : [];
+    const iMaskFloor = peakI * 1e-4;
     const isDiv = this.layer === 'spectral_alpha';
     const isHdr = this.layer === 'stokes_i' || this.layer === 'polarized_p';
     const sctx = prepareStretchContext(
@@ -883,17 +1077,19 @@ export class RadioObservatoryModal {
       this.inspector.getContrast(),
       this.inspector.getBias(),
     );
-    for (let i = 0; i < n * n; i++) {
-      const v = arr[i] ?? 0;
+    const total = n * n;
+    for (let i = 0; i < total; i++) {
+      const v = finiteOr(arr[i], 0);
+      const stokesI = finiteOr(stokesIArr[i], 0);
       let t: number;
       if (this.layer === 'stokes_i' || this.layer === 'polarized_p') {
         t = evalStretchValue(sctx, v);
       } else if (this.layer === 'f_pol') {
-        t = data.stokes_i_jy_beam[i] > iMaskFloor ? evalStretchValue(sctx, v) : 0;
+        t = stokesI > iMaskFloor ? evalStretchValue(sctx, v) : 0;
       } else {
-        t = data.stokes_i_jy_beam[i] > iMaskFloor ? evalStretchValue(sctx, v) : 0.5;
+        t = stokesI > iMaskFloor ? evalStretchValue(sctx, v) : 0.5;
       }
-      const [r, g, b] = sampleRgb(stops, t);
+      const [r, g, b] = sampleRgb(stops, clampFinite(t, 0, 1, 0));
       const o = i * 4;
       px[o] = r;
       px[o + 1] = g;
@@ -918,7 +1114,7 @@ export class RadioObservatoryModal {
     ctx.fillRect(0, 0, W, H);
 
     const data = this.syncData;
-    if (!data) {
+    if (!data || !Number.isInteger(data.size) || data.size < 1 || data.size > MAX_RADIO_MAP_SIZE) {
       ctx.fillStyle = isLight ? '#555b66' : '#8b93a6';
       ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -941,10 +1137,12 @@ export class RadioObservatoryModal {
     ctx.strokeRect(m.x + 0.5, m.y + 0.5, m.size - 1, m.size - 1);
 
     // Sky-plane B_perp EVPA quiver vectors (headless radio-polarimetry bars scaled by P)
-    if (this.showVectors && data.quivers.length > 0 && data.peak_p_jy_beam > 0) {
+    const quivers = Array.isArray(data.quivers) ? data.quivers : [];
+    const peakP = finiteOr(data.peak_p_jy_beam, 0);
+    if (this.showVectors && quivers.length > 0 && peakP > 0) {
       const cellSpacing = m.size / 16;
       const maxHalfLen = cellSpacing * 0.44;
-      const pRef = Math.max(data.peak_p_jy_beam, 1e-20);
+      const pRef = Math.max(peakP, 1e-20);
 
       ctx.save();
       ctx.beginPath();
@@ -952,7 +1150,16 @@ export class RadioObservatoryModal {
       ctx.clip();
       ctx.lineCap = 'round';
 
-      for (const q of data.quivers) {
+      for (const q of quivers) {
+        if (
+          !q ||
+          !Number.isFinite(q.p_jy_beam) ||
+          !Number.isFinite(q.x_norm) ||
+          !Number.isFinite(q.y_norm) ||
+          !Number.isFinite(q.psi_b_rad)
+        ) {
+          continue;
+        }
         const relP = Math.sqrt(Math.max(0, Math.min(1, q.p_jy_beam / pRef)));
         if (relP < 0.08) continue;
         const halfLen = Math.max(3.2, maxHalfLen * (0.28 + 0.72 * relP));
@@ -981,15 +1188,19 @@ export class RadioObservatoryModal {
     }
 
     // Crisp synthesized-beam ellipse indicator in bottom-left corner of map
-    const beamPxRaw = (data.beam_fwhm_pix / data.size) * m.size;
-    const beamR = Math.max(5.5, Math.min(15, beamPxRaw * 0.6));
+    const beamPixRaw = (Math.max(0, finiteOr(data.beam_fwhm_pix, 0)) / data.size) * m.size;
+    const beamR = Math.max(5.5, Math.min(15, beamPixRaw * 0.6));
     const bx = m.x + 12 + beamR;
     const by = m.y + m.size - 12 - beamR;
     const badgeW = beamR * 2 + 78;
     const badgeH = beamR * 2 + 10;
     ctx.fillStyle = 'rgba(8, 10, 16, 0.76)';
     ctx.beginPath();
-    ctx.roundRect(m.x + 6, by - beamR - 5, badgeW, badgeH, 6);
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(m.x + 6, by - beamR - 5, badgeW, badgeH, 6);
+    } else {
+      ctx.rect(m.x + 6, by - beamR - 5, badgeW, badgeH);
+    }
     ctx.fill();
     ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
     ctx.lineWidth = 1;
@@ -1007,10 +1218,10 @@ export class RadioObservatoryModal {
     ctx.font = `600 9.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(`Beam ${data.beam_fwhm_arcsec.toFixed(1)}"`, bx + beamR + 6, by - 4);
+    ctx.fillText(`Beam ${safeFixed(data.beam_fwhm_arcsec, 1, '--')}"`, bx + beamR + 6, by - 4);
     ctx.fillStyle = '#b6c0d4';
     ctx.font = `9px ${UI_MONO}`;
-    ctx.fillText(`${data.beam_fwhm_kpc.toFixed(2)} kpc`, bx + beamR + 6, by + 6);
+    ctx.fillText(`${safeFixed(data.beam_fwhm_kpc, 2, '--')} kpc`, bx + beamR + 6, by + 6);
 
     const activeDesc = this.getActiveMapDescriptor();
     if (activeDesc) {
@@ -1018,7 +1229,7 @@ export class RadioObservatoryModal {
     }
 
     // Axis ticks in kpc (left & bottom)
-    const half = data.half_extent_kpc;
+    const half = finiteOr(data.half_extent_kpc, 0);
     const axisColor = isLight ? '#383e4a' : '#9aa3b8';
     ctx.fillStyle = axisColor;
     ctx.font = `10px ${UI_MONO}`;
@@ -1091,9 +1302,11 @@ export class RadioObservatoryModal {
   }
 
   private formatColorbarTick(val: number, scale: number): string {
+    if (!Number.isFinite(val) || !Number.isFinite(scale)) return '--';
     if (this.layer === 'f_pol') return `${(val * 100).toFixed(0)}%`;
     if (this.layer === 'spectral_alpha') return val.toFixed(2);
     const v = val * scale;
+    if (!Number.isFinite(v)) return '--';
     if (Math.abs(v) < 1e-9) return '0';
     if (Math.abs(v) >= 100) return v.toFixed(0);
     if (Math.abs(v) >= 10) return v.toFixed(1);
@@ -1102,21 +1315,32 @@ export class RadioObservatoryModal {
 
   private updateMapReadout(): void {
     const data = this.syncData;
-    if (!data) return;
+    if (!data || !this.mapReadoutEl) return;
     if (!this.hoverNorm) {
+      const freqText = Number.isFinite(data.freq_mhz)
+        ? data.freq_mhz >= 1000
+          ? `${(data.freq_mhz / 1000).toFixed(1)} GHz`
+          : `${data.freq_mhz.toFixed(0)} MHz`
+        : 'N/A';
+      const lamText = Number.isFinite(data.wavelength_m) ? `${(data.wavelength_m * 100).toFixed(1)} cm` : 'N/A';
       this.mapReadoutEl.innerHTML = formatMathHtml(
-        `Band ${data.freq_mhz >= 1000 ? `${(data.freq_mhz / 1000).toFixed(1)} GHz` : `${data.freq_mhz.toFixed(0)} MHz`} / λ = ${(data.wavelength_m * 100).toFixed(1)} cm / Peak ${formatFluxJy(data.peak_i_jy_beam)}`,
+        `Band ${freqText} / λ = ${lamText} / Peak ${formatFluxJy(data.peak_i_jy_beam)}`,
       );
       return;
     }
-    const ix = Math.max(0, Math.min(data.size - 1, Math.floor(this.hoverNorm.nx * data.size)));
-    const iy = Math.max(0, Math.min(data.size - 1, Math.floor(this.hoverNorm.ny * data.size)));
-    const idx = iy * data.size + ix;
-    const xKpc = (this.hoverNorm.nx * 2 - 1) * data.half_extent_kpc;
-    const yKpc = (1 - this.hoverNorm.ny * 2) * data.half_extent_kpc;
-    const iVal = data.stokes_i_jy_beam[idx] ?? 0;
-    const fVal = (data.f_pol[idx] ?? 0) * 100;
-    const aVal = data.spectral_alpha[idx] ?? data.alpha_theory;
+    const size = Number.isInteger(data.size) && data.size > 0 ? data.size : 1;
+    const nx = clampFinite(this.hoverNorm.nx, 0, 1, 0);
+    const ny = clampFinite(this.hoverNorm.ny, 0, 1, 0);
+    const ix = Math.max(0, Math.min(size - 1, Math.floor(nx * size)));
+    const iy = Math.max(0, Math.min(size - 1, Math.floor(ny * size)));
+    const idx = iy * size + ix;
+    const half = finiteOr(data.half_extent_kpc, 0);
+    const xKpc = (nx * 2 - 1) * half;
+    const yKpc = (1 - ny * 2) * half;
+    const iVal = Array.isArray(data.stokes_i_jy_beam) ? finiteOr(data.stokes_i_jy_beam[idx], 0) : 0;
+    const fVal = Array.isArray(data.f_pol) ? finiteOr(data.f_pol[idx], 0) * 100 : 0;
+    const aFallback = finiteOr(data.alpha_theory, 0);
+    const aVal = Array.isArray(data.spectral_alpha) ? finiteOr(data.spectral_alpha[idx], aFallback) : aFallback;
     this.mapReadoutEl.innerHTML = formatMathHtml(
       `(${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc / I ${formatFluxShort(iVal)} / f_pol ${fVal.toFixed(1)}% / α ${aVal.toFixed(2)}`,
     );
@@ -1124,11 +1348,15 @@ export class RadioObservatoryModal {
 
   private renderRadioKpis(): void {
     const d = this.syncData;
-    if (!d) return;
-    const fpolPct = (d.mean_fpol * 100).toFixed(1);
-    const f150Pct = (d.mean_fpol_150mhz * 100).toFixed(1);
-    const f10gPct = (d.mean_fpol_10ghz * 100).toFixed(1);
-    const depol = d.depolarization_ratio.toFixed(2);
+    if (!d || !this.radioKpiEl) return;
+    const pct = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? `${(v * 100).toFixed(1)}%` : '—');
+    const fpolPct = pct(d.mean_fpol);
+    const f150Pct = pct(d.mean_fpol_150mhz);
+    const f10gPct = pct(d.mean_fpol_10ghz);
+    const p0Pct = pct(d.p0_intrinsic);
+    const depol = safeFixed(d.depolarization_ratio, 2);
+    const meanAlpha = safeFixed(d.mean_alpha, 2);
+    const maxRm = safeFixed(d.max_abs_rm_rad_m2, 0);
     this.radioKpiEl.innerHTML = `
       <div class="ro-kpi-card">
         <div class="ro-kpi-label">${formatMathHtml('Peak I / T_B')}</div>
@@ -1137,18 +1365,18 @@ export class RadioObservatoryModal {
       </div>
       <div class="ro-kpi-card" data-slot="ro-fpol-card">
         <div class="ro-kpi-label">${formatMathHtml('<f_pol> Active Band')}</div>
-        <div class="ro-kpi-val mono" data-slot="ro-fpol-val">${fpolPct}%</div>
-        <div class="ro-kpi-sub mono">${formatMathHtml(`p_0 = ${(d.p0_intrinsic * 100).toFixed(1)}%`)}</div>
+        <div class="ro-kpi-val mono" data-slot="ro-fpol-val">${fpolPct}</div>
+        <div class="ro-kpi-sub mono">${formatMathHtml(`p_0 = ${p0Pct}`)}</div>
       </div>
       <div class="ro-kpi-card">
         <div class="ro-kpi-label">${formatMathHtml('f_pol(150) / f_pol(10G)')}</div>
         <div class="ro-kpi-val mono" data-slot="ro-depol-val">${depol}</div>
-        <div class="ro-kpi-sub mono">150M ${f150Pct}% vs 10G ${f10gPct}%</div>
+        <div class="ro-kpi-sub mono">150M ${f150Pct} vs 10G ${f10gPct}</div>
       </div>
       <div class="ro-kpi-card">
         <div class="ro-kpi-label">${formatMathHtml('Spectral α / Max |RM|')}</div>
-        <div class="ro-kpi-val mono">${d.mean_alpha.toFixed(2)}</div>
-        <div class="ro-kpi-sub mono">${formatMathHtml(`|RM| ${d.max_abs_rm_rad_m2.toFixed(0)} rad/m^2`)}</div>
+        <div class="ro-kpi-val mono">${meanAlpha}</div>
+        <div class="ro-kpi-sub mono">${formatMathHtml(`|RM| ${maxRm} rad/m^2`)}</div>
       </div>
     `;
   }
@@ -1164,7 +1392,18 @@ export class RadioObservatoryModal {
     ctx.fillRect(0, 0, W, H);
 
     const d = this.hiData;
-    if (!d || d.vel_kms.length < 2) {
+    const velArr = Array.isArray(d?.vel_kms) ? d.vel_kms : [];
+    const fluxArr = Array.isArray(d?.flux_mjy) ? d.flux_mjy : [];
+    const nRaw = Math.min(velArr.length, fluxArr.length);
+    const pts: Array<{ v: number; f: number }> = [];
+    for (let i = 0; i < nRaw; i++) {
+      const v = velArr[i];
+      const f = fluxArr[i];
+      if (Number.isFinite(v) && Number.isFinite(f)) {
+        pts.push({ v, f });
+      }
+    }
+    if (!d || pts.length < 2) {
       ctx.fillStyle = isLight ? '#555b66' : '#8b93a6';
       ctx.font = `11.5px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -1179,10 +1418,17 @@ export class RadioObservatoryModal {
     const pw = Math.max(20, W - padL - padR);
     const ph = Math.max(20, H - padT - padB);
 
-    const vMin = d.vel_kms[0];
-    const vMax = d.vel_kms[d.vel_kms.length - 1];
+    let vMin = pts[0].v;
+    let vMax = pts[0].v;
+    let maxFluxSample = 0;
+    for (const pt of pts) {
+      if (pt.v < vMin) vMin = pt.v;
+      if (pt.v > vMax) vMax = pt.v;
+      if (pt.f > maxFluxSample) maxFluxSample = pt.f;
+    }
     const vSpan = Math.max(vMax - vMin, 1);
-    const yMax = Math.max(d.peak_flux_mjy * 1.18, 1e-6);
+    const peakFlux = Number.isFinite(d.peak_flux_mjy) && d.peak_flux_mjy > 0 ? d.peak_flux_mjy : maxFluxSample;
+    const yMax = Math.max(peakFlux * 1.18, 1e-6);
 
     const xOf = (v: number) => padL + ((v - vMin) / vSpan) * pw;
     const yOf = (f: number) => padT + ph - (Math.max(0, f) / yMax) * ph;
@@ -1199,15 +1445,17 @@ export class RadioObservatoryModal {
     }
 
     // Systemic velocity vertical dashed guide
-    const xSys = xOf(d.v_sys_kms);
-    ctx.save();
-    ctx.setLineDash([3, 3]);
-    ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(255, 255, 255, 0.25)';
-    ctx.beginPath();
-    ctx.moveTo(xSys, padT);
-    ctx.lineTo(xSys, padT + ph);
-    ctx.stroke();
-    ctx.restore();
+    if (Number.isFinite(d.v_sys_kms)) {
+      const xSys = xOf(d.v_sys_kms);
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(255, 255, 255, 0.25)';
+      ctx.beginPath();
+      ctx.moveTo(xSys, padT);
+      ctx.lineTo(xSys, padT + ph);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Filled double-horned profile
     const lineColor = cvd ? '#0072b2' : isLight ? '#1868b8' : '#58b8ff';
@@ -1227,19 +1475,19 @@ export class RadioObservatoryModal {
     grad.addColorStop(1, fillBot);
 
     ctx.beginPath();
-    ctx.moveTo(xOf(d.vel_kms[0]), padT + ph);
-    for (let i = 0; i < d.vel_kms.length; i++) {
-      ctx.lineTo(xOf(d.vel_kms[i]), yOf(d.flux_mjy[i]));
+    ctx.moveTo(xOf(pts[0].v), padT + ph);
+    for (const pt of pts) {
+      ctx.lineTo(xOf(pt.v), yOf(pt.f));
     }
-    ctx.lineTo(xOf(d.vel_kms[d.vel_kms.length - 1]), padT + ph);
+    ctx.lineTo(xOf(pts[pts.length - 1].v), padT + ph);
     ctx.closePath();
     ctx.fillStyle = grad;
     ctx.fill();
 
     ctx.beginPath();
-    for (let i = 0; i < d.vel_kms.length; i++) {
-      const x = xOf(d.vel_kms[i]);
-      const y = yOf(d.flux_mjy[i]);
+    for (let i = 0; i < pts.length; i++) {
+      const x = xOf(pts[i].v);
+      const y = yOf(pts[i].f);
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
     }
@@ -1252,13 +1500,15 @@ export class RadioObservatoryModal {
       vL: number,
       vR: number,
       levelFrac: number,
-      label: string,
+      widthKms: number,
+      labelPrefix: string,
       color: string,
     ) => {
-      if (vR <= vL) return;
+      if (!Number.isFinite(vL) || !Number.isFinite(vR) || !Number.isFinite(widthKms) || vR <= vL) return;
+      const label = `${labelPrefix} ${widthKms.toFixed(0)} km s⁻¹`;
       const x1 = xOf(vL);
       const x2 = xOf(vR);
-      const y = yOf(d.peak_flux_mjy * levelFrac);
+      const y = yOf(peakFlux * levelFrac);
       ctx.strokeStyle = color;
       ctx.lineWidth = 1.5;
       ctx.beginPath();
@@ -1272,7 +1522,7 @@ export class RadioObservatoryModal {
 
       const midX = (x1 + x2) * 0.5;
       ctx.font = `600 9.5px ${UI_SANS}`;
-      const tw = measureMathText(ctx, label).width;
+      const tw = finiteOr(measureMathText(ctx, label).width, 0);
       ctx.fillStyle = isLight ? 'rgba(250, 250, 246, 0.90)' : 'rgba(10, 12, 19, 0.86)';
       ctx.fillRect(midX - tw * 0.5 - 4, y - 7, tw + 8, 14);
       ctx.fillStyle = color;
@@ -1281,8 +1531,8 @@ export class RadioObservatoryModal {
 
     const w50Color = cvd ? '#e69f00' : isLight ? '#b06a00' : '#f4c152';
     const w20Color = cvd ? '#d55e00' : isLight ? '#b83c24' : '#f28268';
-    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, `W₅₀ ${d.w50_kms.toFixed(0)} km s⁻¹`, w50Color);
-    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, `W₂₀ ${d.w20_kms.toFixed(0)} km s⁻¹`, w20Color);
+    drawCaliper(d.w50_v_left_kms, d.w50_v_right_kms, 0.5, d.w50_kms, 'W₅₀', w50Color);
+    drawCaliper(d.w20_v_left_kms, d.w20_v_right_kms, 0.2, d.w20_kms, 'W₂₀', w20Color);
 
     // Axes & labels
     const axisStroke = isLight ? 'rgba(17, 19, 24, 0.28)' : 'rgba(255, 255, 255, 0.22)';
@@ -1326,14 +1576,18 @@ export class RadioObservatoryModal {
 
   private renderHiKpis(): void {
     const d = this.hiData;
-    if (!d) return;
-    const logMhi = d.m_hi_derived_msun > 0 ? Math.log10(d.m_hi_derived_msun).toFixed(2) : '--';
+    if (!d || !this.hiKpiEl) return;
+    const logMhi = safeLog10Fixed(d.m_hi_derived_msun, 2, '--');
+    const w50 = safeFixed(d.w50_kms, 1, '--');
+    const w20 = safeFixed(d.w20_kms, 1, '--');
+    const vFlat = safeFixed(d.v_flat_kms, 1, '--');
+    const sInt = safeFixed(d.s_int_jy_kms, 1, '--');
     this.hiKpiEl.innerHTML = `
-      <span class="ro-chip">${formatMathHtml('W_50')} <strong>${formatMathHtml(`${d.w50_kms.toFixed(1)} km/s`)}</strong></span>
-      <span class="ro-chip">${formatMathHtml('W_20')} <strong>${formatMathHtml(`${d.w20_kms.toFixed(1)} km/s`)}</strong></span>
-      <span class="ro-chip">${formatMathHtml('V_flat')} <strong>${formatMathHtml(`${d.v_flat_kms.toFixed(1)} km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('W_50')} <strong>${formatMathHtml(`${w50} km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('W_20')} <strong>${formatMathHtml(`${w20} km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('V_flat')} <strong>${formatMathHtml(`${vFlat} km/s`)}</strong></span>
       <span class="ro-chip">${formatMathHtml('log M_HI')} <strong>${logMhi}</strong></span>
-      <span class="ro-chip">${formatMathHtml('S_int')} <strong>${formatMathHtml(`${d.s_int_jy_kms.toFixed(1)} Jy km/s`)}</strong></span>
+      <span class="ro-chip">${formatMathHtml('S_int')} <strong>${formatMathHtml(`${sInt} Jy km/s`)}</strong></span>
     `;
   }
 
@@ -1348,21 +1602,40 @@ export class RadioObservatoryModal {
     ctx.fillRect(0, 0, W, H);
 
     const d = this.hiData;
-    if (!d) return;
-    const btfr = d.btfr;
+    const btfr = d?.btfr;
+    if (!d || !btfr || typeof btfr !== 'object') {
+      if (this.btfrBadgeEl) {
+        this.btfrBadgeEl.innerHTML = formatMathHtml('Δ_BTFR N/A');
+        this.btfrBadgeEl.classList.remove('good', 'warn', 'alert');
+      }
+      return;
+    }
 
     // Update residual badge
-    const absDelta = Math.abs(btfr.delta_btfr_dex);
-    const sign = btfr.delta_btfr_dex >= 0 ? '+' : '';
-    const hasPoint = btfr.m_bar_msun > 0 && btfr.v_flat_kms > 5;
-    this.btfrBadgeEl.innerHTML = formatMathHtml(
-      hasPoint ? `Δ_BTFR ${sign}${btfr.delta_btfr_dex.toFixed(2)} dex` : 'Δ_BTFR N/A',
-    );
-    this.btfrBadgeEl.classList.remove('good', 'warn', 'alert');
-    if (hasPoint) {
-      if (absDelta <= btfr.btfr_scatter_dex * 1.25) this.btfrBadgeEl.classList.add('good');
-      else if (absDelta <= btfr.btfr_scatter_dex * 2.5) this.btfrBadgeEl.classList.add('warn');
-      else this.btfrBadgeEl.classList.add('alert');
+    const deltaFinite = Number.isFinite(btfr.delta_btfr_dex);
+    const absDelta = deltaFinite ? Math.abs(btfr.delta_btfr_dex) : Number.NaN;
+    const sign = deltaFinite && btfr.delta_btfr_dex >= 0 ? '+' : '';
+    const sig = finiteOr(btfr.btfr_scatter_dex, 0);
+    const slope = finiteOr(btfr.btfr_slope, 0);
+    const intercept = finiteOr(btfr.btfr_intercept, 0);
+    const hasPoint =
+      Number.isFinite(btfr.m_bar_msun) &&
+      btfr.m_bar_msun > 0 &&
+      Number.isFinite(btfr.v_flat_kms) &&
+      btfr.v_flat_kms > 5 &&
+      Number.isFinite(btfr.log_vflat) &&
+      Number.isFinite(btfr.log_mbar) &&
+      deltaFinite;
+    if (this.btfrBadgeEl) {
+      this.btfrBadgeEl.innerHTML = formatMathHtml(
+        hasPoint ? `Δ_BTFR ${sign}${btfr.delta_btfr_dex.toFixed(2)} dex` : 'Δ_BTFR N/A',
+      );
+      this.btfrBadgeEl.classList.remove('good', 'warn', 'alert');
+      if (hasPoint && sig > 0) {
+        if (absDelta <= sig * 1.25) this.btfrBadgeEl.classList.add('good');
+        else if (absDelta <= sig * 2.5) this.btfrBadgeEl.classList.add('warn');
+        else this.btfrBadgeEl.classList.add('alert');
+      }
     }
 
     const padL = 46;
@@ -1404,40 +1677,45 @@ export class RadioObservatoryModal {
     ctx.rect(padL, padT, pw, ph);
     ctx.clip();
 
-    // SPARC 1-sigma shaded band
-    const yPred = (lv: number) => btfr.btfr_slope * lv + btfr.btfr_intercept;
-    const sig = btfr.btfr_scatter_dex;
-    ctx.beginPath();
-    ctx.moveTo(xOf(xMin), yOf(yPred(xMin) + sig));
-    ctx.lineTo(xOf(xMax), yOf(yPred(xMax) + sig));
-    ctx.lineTo(xOf(xMax), yOf(yPred(xMax) - sig));
-    ctx.lineTo(xOf(xMin), yOf(yPred(xMin) - sig));
-    ctx.closePath();
-    ctx.fillStyle = cvd
-      ? 'rgba(0, 158, 115, 0.16)'
-      : isLight
-        ? 'rgba(56, 112, 196, 0.14)'
-        : 'rgba(116, 172, 255, 0.15)';
-    ctx.fill();
+    // SPARC 1-sigma shaded band & best-fit line (only when finite model params exist)
+    if (Number.isFinite(btfr.btfr_slope) && Number.isFinite(btfr.btfr_intercept)) {
+      const yPred = (lv: number) => slope * lv + intercept;
+      if (sig > 0) {
+        ctx.beginPath();
+        ctx.moveTo(xOf(xMin), yOf(yPred(xMin) + sig));
+        ctx.lineTo(xOf(xMax), yOf(yPred(xMax) + sig));
+        ctx.lineTo(xOf(xMax), yOf(yPred(xMax) - sig));
+        ctx.lineTo(xOf(xMin), yOf(yPred(xMin) - sig));
+        ctx.closePath();
+        ctx.fillStyle = cvd
+          ? 'rgba(0, 158, 115, 0.16)'
+          : isLight
+            ? 'rgba(56, 112, 196, 0.14)'
+            : 'rgba(116, 172, 255, 0.15)';
+        ctx.fill();
+      }
 
-    // SPARC best-fit line
-    ctx.strokeStyle = cvd
-      ? '#009e73'
-      : isLight
-        ? 'rgba(32, 86, 170, 0.8)'
-        : 'rgba(136, 186, 255, 0.78)';
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([5, 3]);
-    ctx.beginPath();
-    ctx.moveTo(xOf(xMin), yOf(yPred(xMin)));
-    ctx.lineTo(xOf(xMax), yOf(yPred(xMax)));
-    ctx.stroke();
-    ctx.setLineDash([]);
+      ctx.strokeStyle = cvd
+        ? '#009e73'
+        : isLight
+          ? 'rgba(32, 86, 170, 0.8)'
+          : 'rgba(136, 186, 255, 0.78)';
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      ctx.moveTo(xOf(xMin), yOf(yPred(xMin)));
+      ctx.lineTo(xOf(xMax), yOf(yPred(xMax)));
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
     // 40 SPARC reference galaxy points
+    const sparcPoints = Array.isArray(btfr.sparc_points) ? btfr.sparc_points : [];
     ctx.fillStyle = isLight ? 'rgba(60, 74, 102, 0.52)' : 'rgba(176, 196, 232, 0.56)';
-    for (const pt of btfr.sparc_points) {
-      if (pt.v_flat_kms <= 1) continue;
+    for (const pt of sparcPoints) {
+      if (!pt || !Number.isFinite(pt.v_flat_kms) || pt.v_flat_kms <= 1 || !Number.isFinite(pt.log_mbar)) {
+        continue;
+      }
       const px = xOf(Math.log10(pt.v_flat_kms));
       const py = yOf(pt.log_mbar);
       ctx.beginPath();
@@ -1450,13 +1728,15 @@ export class RadioObservatoryModal {
       const gx = xOf(btfr.log_vflat);
       const gy = yOf(btfr.log_mbar);
       // Drop line to SPARC expected value
-      const gyExp = yOf(btfr.expected_log_mbar);
-      ctx.strokeStyle = 'rgba(245, 194, 72, 0.75)';
-      ctx.lineWidth = 1.25;
-      ctx.beginPath();
-      ctx.moveTo(gx, gy);
-      ctx.lineTo(gx, gyExp);
-      ctx.stroke();
+      if (Number.isFinite(btfr.expected_log_mbar)) {
+        const gyExp = yOf(btfr.expected_log_mbar);
+        ctx.strokeStyle = 'rgba(245, 194, 72, 0.75)';
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(gx, gy);
+        ctx.lineTo(gx, gyExp);
+        ctx.stroke();
+      }
 
       drawStar(ctx, gx, gy, 5, 8.0, 3.6);
       ctx.fillStyle = '#f5c248';
@@ -1505,7 +1785,7 @@ export class RadioObservatoryModal {
     ctx.fillRect(padL + 6, padT + 5, 168, 30);
     ctx.font = `500 9.5px ${UI_SANS}`;
     ctx.fillStyle = isLight ? '#383e4a' : '#c6d0e4';
-    drawMathText(ctx, `SPARC (N=40)  σ=${btfr.btfr_scatter_dex.toFixed(2)} dex`, padL + 12, padT + 14, {
+    drawMathText(ctx, `SPARC (N=${sparcPoints.length})  σ=${safeFixed(btfr.btfr_scatter_dex, 2, '--')} dex`, padL + 12, padT + 14, {
       align: 'left',
       baseline: 'middle',
     });
@@ -1517,17 +1797,25 @@ export class RadioObservatoryModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.openState = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    this.cancelPendingWork();
+    this.detachWindowKeyDown();
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    window.removeEventListener('keydown', this.onWindowKeyDown);
     this.detachCanvas?.();
+    this.detachCanvas = null;
     this.inspector.destroy();
-    this.syncAbort?.abort();
-    this.hiAbort?.abort();
-    if (this.hiDebounceTimer !== null) {
-      window.clearTimeout(this.hiDebounceTimer);
-    }
     this.ro?.disconnect();
+    this.ro = null;
     this.unsubStore?.();
+    this.unsubStore = null;
+    this.cachedMapCanvas = null;
+    this.cachedMapKey = '';
   }
 }
