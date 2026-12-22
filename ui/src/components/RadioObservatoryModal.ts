@@ -17,7 +17,7 @@ import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { safeFixed, safeLog10Fixed } from '../utils/safeFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindBackdropClickGuard, consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { bindBackdropClickGuard, consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 export type RadioSourceId = 'demo_cgm_disk' | 'demo_icm_halo' | 'active';
 export type RadioBandId = 'lofar_150mhz' | 'vla_meerkat_1400mhz' | 'ska_10ghz';
 export type RadioLayerId = 'stokes_i' | 'polarized_p' | 'f_pol' | 'spectral_alpha';
@@ -374,6 +374,7 @@ export class RadioObservatoryModal {
     if (this.destroyed || !this.openState || e.defaultPrevented || e.key !== 'Escape') return;
     if (e.isComposing || e.keyCode === 229) return;
     if (this.inspector?.ds9OverlayEl?.classList.contains('open')) return;
+    if (hasOpenModalOverlay(this.el)) return;
     consumeEscapeEvent(e);
     this.close();
   };
@@ -599,6 +600,7 @@ export class RadioObservatoryModal {
                     max="90"
                     step="1"
                     value="60"
+                    aria-valuetext="60 degrees"
                     aria-label="Disk inclination angle in degrees"
                   />
                   <span class="ro-inc-val mono" data-slot="ro-inc-val">60°</span>
@@ -1238,7 +1240,7 @@ export class RadioObservatoryModal {
     ctx.textBaseline = 'top';
     for (const f of tickFracs) {
       const tx = m.x + f * m.size;
-      const val = (-half + f * 2 * half).toFixed(0);
+      const val = (half * (f * 2 - 1)).toFixed(0);
       ctx.fillText(`${val}`, tx, m.y + m.size + 4);
     }
     ctx.fillStyle = isLight ? '#4b5260' : '#aeb7ca';
@@ -1250,7 +1252,7 @@ export class RadioObservatoryModal {
     ctx.font = `10px ${UI_MONO}`;
     for (const f of tickFracs) {
       const ty = m.y + f * m.size;
-      const val = (half - f * 2 * half).toFixed(0);
+      const val = (half * (1 - f * 2)).toFixed(0);
       ctx.fillText(`${val}`, m.x - 5, ty);
     }
 
@@ -1303,7 +1305,10 @@ export class RadioObservatoryModal {
 
   private formatColorbarTick(val: number, scale: number): string {
     if (!Number.isFinite(val) || !Number.isFinite(scale)) return '--';
-    if (this.layer === 'f_pol') return `${(val * 100).toFixed(0)}%`;
+    if (this.layer === 'f_pol') {
+      const pct = val * 100;
+      return Number.isFinite(pct) ? `${pct.toFixed(0)}%` : '--';
+    }
     if (this.layer === 'spectral_alpha') return val.toFixed(2);
     const v = val * scale;
     if (!Number.isFinite(v)) return '--';
@@ -1322,7 +1327,8 @@ export class RadioObservatoryModal {
           ? `${(data.freq_mhz / 1000).toFixed(1)} GHz`
           : `${data.freq_mhz.toFixed(0)} MHz`
         : 'N/A';
-      const lamText = Number.isFinite(data.wavelength_m) ? `${(data.wavelength_m * 100).toFixed(1)} cm` : 'N/A';
+      const lamCm = Number.isFinite(data.wavelength_m) ? data.wavelength_m * 100 : Number.NaN;
+      const lamText = Number.isFinite(lamCm) ? `${lamCm.toFixed(1)} cm` : 'N/A';
       this.mapReadoutEl.innerHTML = formatMathHtml(
         `Band ${freqText} / λ = ${lamText} / Peak ${formatFluxJy(data.peak_i_jy_beam)}`,
       );
@@ -1338,18 +1344,23 @@ export class RadioObservatoryModal {
     const xKpc = (nx * 2 - 1) * half;
     const yKpc = (1 - ny * 2) * half;
     const iVal = Array.isArray(data.stokes_i_jy_beam) ? finiteOr(data.stokes_i_jy_beam[idx], 0) : 0;
-    const fVal = Array.isArray(data.f_pol) ? finiteOr(data.f_pol[idx], 0) * 100 : 0;
+    const fValRaw = Array.isArray(data.f_pol) ? finiteOr(data.f_pol[idx], 0) * 100 : 0;
+    const fValStr = Number.isFinite(fValRaw) ? `${fValRaw.toFixed(1)}%` : '--';
     const aFallback = finiteOr(data.alpha_theory, 0);
     const aVal = Array.isArray(data.spectral_alpha) ? finiteOr(data.spectral_alpha[idx], aFallback) : aFallback;
     this.mapReadoutEl.innerHTML = formatMathHtml(
-      `(${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc / I ${formatFluxShort(iVal)} / f_pol ${fVal.toFixed(1)}% / α ${aVal.toFixed(2)}`,
+      `(${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc / I ${formatFluxShort(iVal)} / f_pol ${fValStr} / α ${aVal.toFixed(2)}`,
     );
   }
 
   private renderRadioKpis(): void {
     const d = this.syncData;
     if (!d || !this.radioKpiEl) return;
-    const pct = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? `${(v * 100).toFixed(1)}%` : '—');
+    const pct = (v: unknown) => {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+      const p = v * 100;
+      return Number.isFinite(p) ? `${p.toFixed(1)}%` : '—';
+    };
     const fpolPct = pct(d.mean_fpol);
     const f150Pct = pct(d.mean_fpol_150mhz);
     const f10gPct = pct(d.mean_fpol_10ghz);

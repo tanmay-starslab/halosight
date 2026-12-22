@@ -9,7 +9,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
-import { downloadTextFile } from '../lib/exportUtils';
+import { downloadTextFile, sanitizeExportFilename } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
@@ -587,7 +587,7 @@ export class ReionizationModal {
                 <span>Escape Fraction <i>f</i><sub>esc</sub></span>
                 <span class="mono" data-val="fesc">0.165</span>
               </div>
-              <input type="range" data-slider="fesc" min="0.03" max="0.50" step="0.005" value="0.165" aria-label="Ionizing escape fraction f_esc" />
+              <input type="range" data-slider="fesc" min="0.03" max="0.50" step="0.005" value="0.165" aria-valuetext="0.165" aria-label="Ionizing escape fraction f_esc" />
             </div>
 
             <div class="reion-slider-row">
@@ -595,7 +595,7 @@ export class ReionizationModal {
                 <span>Ionizing Efficiency log<sub>10</sub> <i>ξ</i><sub>ion</sub></span>
                 <span class="mono" data-val="xi">25.40</span>
               </div>
-              <input type="range" data-slider="xi" min="24.80" max="26.00" step="0.02" value="25.40" aria-label="Log10 ionizing photon production efficiency xi_ion" />
+              <input type="range" data-slider="xi" min="24.80" max="26.00" step="0.02" value="25.40" aria-valuetext="25.40" aria-label="Log10 ionizing photon production efficiency xi_ion" />
             </div>
 
             <div class="reion-slider-row">
@@ -603,7 +603,7 @@ export class ReionizationModal {
                 <span>Faint Limit <i>M</i><sub>UV,lim</sub></span>
                 <span class="mono" data-val="mlim">−13.0</span>
               </div>
-              <input type="range" data-slider="mlim" min="-18.0" max="-11.0" step="0.5" value="-13.0" aria-label="Limiting faint UV magnitude" />
+              <input type="range" data-slider="mlim" min="-18.0" max="-11.0" step="0.5" value="-13.0" aria-valuetext="−13.0" aria-label="Limiting faint UV magnitude" />
             </div>
 
             <div class="reion-slider-row">
@@ -611,7 +611,7 @@ export class ReionizationModal {
                 <span>IGM Clumping <i>C</i><sub>HII</sub>(<i>z</i>=6)</span>
                 <span class="mono" data-val="chii">3.0</span>
               </div>
-              <input type="range" data-slider="chii" min="1.0" max="8.0" step="0.2" value="3.0" aria-label="IGM clumping factor C_HII at z=6" />
+              <input type="range" data-slider="chii" min="1.0" max="8.0" step="0.2" value="3.0" aria-valuetext="3.0" aria-label="IGM clumping factor C_HII at z=6" />
             </div>
 
             <div class="reion-section-head">JWST UVLF &amp; Burstiness</div>
@@ -621,7 +621,7 @@ export class ReionizationModal {
                 <span>UV Stochasticity <i>σ</i><sub>UV</sub></span>
                 <span class="mono" data-val="sigmauv">0.45 mag</span>
               </div>
-              <input type="range" data-slider="sigmauv" min="0.00" max="1.80" step="0.05" value="0.45" aria-label="Bursty star formation UV magnitude scatter sigma_UV" />
+              <input type="range" data-slider="sigmauv" min="0.00" max="1.80" step="0.05" value="0.45" aria-valuetext="0.45 mag" aria-label="Bursty star formation UV magnitude scatter sigma_UV" />
             </div>
 
             <div class="reion-slider-row">
@@ -629,7 +629,7 @@ export class ReionizationModal {
                 <span>UV Dust <i>A</i><sub>UV</sub> Scale</span>
                 <span class="mono" data-val="dust">1.00×</span>
               </div>
-              <input type="range" data-slider="dust" min="0.00" max="1.80" step="0.05" value="1.00" aria-label="Meurer IRX-beta dust attenuation scale" />
+              <input type="range" data-slider="dust" min="0.00" max="1.80" step="0.05" value="1.00" aria-valuetext="1.00×" aria-label="Meurer IRX-beta dust attenuation scale" />
             </div>
 
             <div class="reion-section-head">Cosmic Dawn 21 cm Heating</div>
@@ -639,7 +639,7 @@ export class ReionizationModal {
                 <span>X-Ray Heating <i>f</i><sub>X</sub></span>
                 <span class="mono" data-val="fx">1.00</span>
               </div>
-              <input type="range" data-slider="fx" min="-1.50" max="1.00" step="0.05" value="0.00" aria-label="Log10 X-ray heating efficiency f_X" />
+              <input type="range" data-slider="fx" min="-1.50" max="1.00" step="0.05" value="0.00" aria-valuetext="1.00" aria-label="Log10 X-ray heating efficiency f_X" />
             </div>
 
             <div class="reion-slider-row">
@@ -647,7 +647,7 @@ export class ReionizationModal {
                 <span>Lyα Coupling <i>f</i><sub>α</sub></span>
                 <span class="mono" data-val="falpha">1.00</span>
               </div>
-              <input type="range" data-slider="falpha" min="0.20" max="3.00" step="0.05" value="1.00" aria-label="Wouthuysen-Field Ly-alpha coupling efficiency f_alpha" />
+              <input type="range" data-slider="falpha" min="0.20" max="3.00" step="0.05" value="1.00" aria-valuetext="1.00" aria-label="Wouthuysen-Field Ly-alpha coupling efficiency f_alpha" />
             </div>
 
             <div class="reion-section-head">Plot Overlays</div>
@@ -1120,7 +1120,8 @@ export class ReionizationModal {
         }),
       ];
 
-      if (loadBenchmarks || !this.benchmarks) {
+      const shouldLoadBenchmarks = loadBenchmarks || !this.benchmarks;
+      if (shouldLoadBenchmarks) {
         tasks.push(
           fetch(`${API_BASE}/api/reionization/benchmarks`, { signal: ctrl.signal }).then((r) => {
             if (!r.ok) throw new Error(`Benchmarks HTTP ${r.status}`);
@@ -1135,9 +1136,12 @@ export class ReionizationModal {
         throw new Error('Invalid reionization analysis response');
       }
       this.data = analysisRes;
-      if (bmRes !== undefined) {
+      if (shouldLoadBenchmarks) {
         if (isValidBenchmarksBundle(bmRes)) {
           this.benchmarks = bmRes;
+        } else {
+          this.benchmarks = null;
+          this.opts.onNotify?.('Reionization benchmarks error', 'Invalid benchmarks response');
         }
       }
 
@@ -1184,8 +1188,13 @@ export class ReionizationModal {
       if (!payload || typeof payload.content !== 'string' || typeof payload.filename !== 'string') {
         throw new Error('Invalid export response');
       }
-      const cleanName = payload.filename.replace(/[/\\]/g, '_').trim();
-      if (!cleanName) throw new Error('Invalid export filename');
+      const fallbackName =
+        format === 'csv'
+          ? 'halosight_reionization.csv'
+          : format === 'latex'
+            ? 'halosight_reionization.tex'
+            : 'halosight_reionization.bib';
+      const cleanName = sanitizeExportFilename(payload.filename, fallbackName);
       downloadTextFile(payload.content, cleanName);
       this.opts.onNotify?.(`Exported ${cleanName}`, `Cosmic Dawn & Reionization ${format.toUpperCase()}`);
     } catch (err) {
@@ -1364,6 +1373,10 @@ export class ReionizationModal {
           })
           .join('');
       }
+    } else {
+      const msg = 'Observational benchmarks unavailable';
+      if (this.xhiTableBodyEl) this.xhiTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
+      if (this.radioTableBodyEl) this.radioTableBodyEl.innerHTML = `<tr><td colspan="5">${msg}</td></tr>`;
     }
   }
 
@@ -1786,25 +1799,32 @@ export class ReionizationModal {
     // Planck 2018 1-sigma and 2-sigma shaded bands
     const pMean = Number.isFinite(d.planck18_tau_e) ? d.planck18_tau_e : 0.054;
     const pErr = Number.isFinite(d.planck18_tau_e_err) && d.planck18_tau_e_err >= 0 ? d.planck18_tau_e_err : 0.007;
+    const clampY = (v: number) => Math.max(yMin, Math.min(yMax, v));
     ctx.fillStyle = t.isLight ? 'rgba(180, 83, 9, 0.08)' : 'rgba(234, 179, 8, 0.09)';
-    const y2Hi = yOf(Math.min(yMax, pMean + 2 * pErr));
-    const y2Lo = yOf(Math.max(yMin, pMean - 2 * pErr));
-    ctx.fillRect(padL, y2Hi, pw, y2Lo - y2Hi);
+    const y2Hi = yOf(clampY(pMean + 2 * pErr));
+    const y2Lo = yOf(clampY(pMean - 2 * pErr));
+    if (y2Lo > y2Hi) {
+      ctx.fillRect(padL, y2Hi, pw, y2Lo - y2Hi);
+    }
 
     ctx.fillStyle = t.isLight ? 'rgba(180, 83, 9, 0.16)' : 'rgba(234, 179, 8, 0.18)';
-    const y1Hi = yOf(Math.min(yMax, pMean + pErr));
-    const y1Lo = yOf(Math.max(yMin, pMean - pErr));
-    ctx.fillRect(padL, y1Hi, pw, y1Lo - y1Hi);
+    const y1Hi = yOf(clampY(pMean + pErr));
+    const y1Lo = yOf(clampY(pMean - pErr));
+    if (y1Lo > y1Hi) {
+      ctx.fillRect(padL, y1Hi, pw, y1Lo - y1Hi);
+    }
 
-    ctx.save();
-    ctx.setLineDash([4, 4]);
-    ctx.strokeStyle = t.accent;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(padL, yOf(pMean));
-    ctx.lineTo(padL + pw, yOf(pMean));
-    ctx.stroke();
-    ctx.restore();
+    if (pMean >= yMin && pMean <= yMax) {
+      ctx.save();
+      ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = t.accent;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(padL, yOf(pMean));
+      ctx.lineTo(padL + pw, yOf(pMean));
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // Grid
     ctx.strokeStyle = t.grid;
@@ -1837,7 +1857,7 @@ export class ReionizationModal {
     ctx.stroke();
 
     // Labels
-    drawMathText(ctx, 'Planck 2018 (1σ / 2σ)', padL + 8, y1Hi + 10, {
+    drawMathText(ctx, 'Planck 2018 (1σ / 2σ)', padL + 8, Math.min(padT + ph - 10, y1Hi + 10), {
       font: `600 10px ${UI_SANS}`,
       color: t.accent,
       align: 'left',
@@ -1863,7 +1883,11 @@ export class ReionizationModal {
     }
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    for (let y = 0.02; y <= yMax + 0.001; y += 0.02) {
+    const ySpan = yMax - yMin;
+    const yStep = ySpan > 0.6 ? 0.2 : ySpan > 0.3 ? 0.1 : ySpan > 0.12 ? 0.05 : 0.02;
+    const firstTick = Math.ceil((yMin - 1e-9) / yStep) * yStep;
+    for (let y = firstTick; y <= yMax + 1e-9; y += yStep) {
+      if (y < yMin - 1e-9) continue;
       ctx.fillText(y.toFixed(2), padL - 6, yOf(y));
     }
 
@@ -2343,7 +2367,7 @@ export class ReionizationModal {
         ) {
           return;
         }
-        const col = expColors[exp.id] ?? t.slate;
+        const col = Object.hasOwn(expColors, exp.id) ? expColors[exp.id] : t.slate;
         const x1 = xOf(Math.max(nuMin, exp.nu_min_mhz));
         const x2 = xOf(Math.min(nuMax, exp.nu_max_mhz));
         const yBar = yOf(Math.max(yMin, Math.min(yMax, -exp.noise_rms_mk)));

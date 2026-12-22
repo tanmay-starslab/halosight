@@ -548,6 +548,16 @@ describe('RadioObservatoryModal hardening', () => {
         assert.equal(ds9.classList.contains('open'), false, 'inspector Escape handler must close DS9 overlay');
         assert.equal(modal.isOpen(), true, 'Escape with DS9 overlay open must not close host modal');
 
+        // Stacked external modal overlay above RadioObservatoryModal must prevent closing on Escape
+        const outerOverlay = document.createElement('div');
+        outerOverlay.className = 'modal-backdrop open';
+        document.body.appendChild(outerOverlay);
+        const outerEv = new window.KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true });
+        window.dispatchEvent(outerEv);
+        assert.equal(outerEv.defaultPrevented, false, 'Escape must not be consumed when another modal overlay is open');
+        assert.equal(modal.isOpen(), true, 'Escape with another open modal overlay must not close host modal');
+        outerOverlay.remove();
+
         // Normal Escape closes and detaches keydown listener
         window.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', cancelable: true, bubbles: true }));
         assert.equal(modal.isOpen(), false);
@@ -781,6 +791,63 @@ describe('RadioObservatoryModal hardening', () => {
         store.patch({ theme: prevTheme === 'dark' ? 'light' : 'dark' });
         store.patch({ theme: prevTheme });
 
+        // Initial aria-valuetext must be populated on inclination slider
+        const freshSlider = new RadioObservatoryModal().el.querySelector('[data-slot="ro-inc-slider"]') as HTMLInputElement;
+        assert.equal(freshSlider.getAttribute('aria-valuetext'), '60 degrees');
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        globalThis.requestAnimationFrame = origRaf;
+        unpatch();
+      }
+    });
+  });
+
+  it('prevents Infinity overflow for extreme finite radio metrics and half-extent values', async () => {
+    await withDom(async ({ window, document }) => {
+      const unpatch = patchCanvasInDom(window);
+      const origFetch = globalThis.fetch;
+      const origRaf = globalThis.requestAnimationFrame;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      }) as typeof requestAnimationFrame;
+
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('synchrotron')) {
+          return makeJsonResponse(
+            makeSynchrotronPayload({
+              wavelength_m: 1e308,
+              half_extent_kpc: 1e308,
+              mean_fpol: 1e307,
+              f_pol: [1e307, 1e307, 1e307, 1e307],
+              size: 2,
+              stokes_i_jy_beam: [1, 1, 1, 1],
+              polarized_p_jy_beam: [1, 1, 1, 1],
+              spectral_alpha: [-0.7, -0.7, -0.7, -0.7],
+            }),
+          );
+        }
+        return makeJsonResponse(makeHi21cmPayload());
+      }) as typeof fetch;
+
+      try {
+        const modal = new RadioObservatoryModal();
+        document.body.appendChild(modal.el);
+        modal.open();
+        await flushAsync(20);
+
+        const readoutText = modal.el.querySelector('[data-slot="ro-map-readout"]')?.textContent ?? '';
+        const kpiText = modal.el.querySelector('[data-slot="ro-radio-kpi"]')?.textContent ?? '';
+        assert.ok(!/\bInfinity\b/.test(readoutText), `readout overflowed: ${readoutText}`);
+        assert.ok(!/\bInfinity\b/.test(kpiText), `KPI overflowed: ${kpiText}`);
+
+        const canvas = modal.el.querySelector('[data-slot="ro-map-canvas"]') as HTMLCanvasElement;
+        canvas.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 200, clientY: 160 }) as unknown as Event);
+        const hoverReadout = modal.el.querySelector('[data-slot="ro-map-readout"]')?.textContent ?? '';
+        assert.ok(!/\bInfinity\b/.test(hoverReadout), `hover readout overflowed: ${hoverReadout}`);
         modal.destroy();
       } finally {
         globalThis.fetch = origFetch;
@@ -811,6 +878,12 @@ describe('ReionizationModal hardening', () => {
         const panels = Array.from(modal.el.querySelectorAll<HTMLElement>('[role="tabpanel"]'));
         assert.equal(tabs.length, 4);
         assert.equal(panels.length, 4);
+
+        // All range sliders expose initial aria-valuetext before user interaction
+        for (const key of ['fesc', 'xi', 'mlim', 'chii', 'sigmauv', 'dust', 'fx', 'falpha']) {
+          const inp = modal.el.querySelector(`[data-slider="${key}"]`) as HTMLInputElement;
+          assert.ok(inp?.getAttribute('aria-valuetext'), `slider ${key} must have initial aria-valuetext`);
+        }
         for (const tab of tabs) {
           const panelId = tab.getAttribute('aria-controls');
           assert.ok(panelId && modal.el.querySelector(`#${panelId}[role="tabpanel"][aria-labelledby="${tab.id}"]`));
@@ -968,6 +1041,7 @@ describe('ReionizationModal hardening', () => {
               ],
               radio_experiments: [
                 { id: 'saras3', name: xss, nu_min_mhz: Number.NaN, nu_max_mhz: 85, noise_rms_mk: Number.POSITIVE_INFINITY, status: xss, reference: xss },
+                { id: 'toString', name: 'ProtoKey', nu_min_mhz: 50, nu_max_mhz: 100, noise_rms_mk: 20, status: 'Active', reference: 'Test' },
               ],
               uvlf_points: [
                 { z: 6, m_uv: Number.NaN, log10_phi: -3.2, err_lo: 0.1, err_hi: 0.1, survey: 'HST', reference: 'Test' },
@@ -1094,16 +1168,89 @@ describe('ReionizationModal hardening', () => {
         await flushAsync(20);
         assert.equal(priv.preset, 'bursty_fire_z12');
 
-        // Export sanitizes path separators in filename
+        // Export sanitizes path separators and matches sanitizeExportFilename
         (modal.el.querySelector('[data-action="export-csv"]') as HTMLButtonElement).click();
         await flushAsync(20);
         const exportNote = notifications.find((n) => n.msg.startsWith('Exported '));
         assert.ok(exportNote, 'export should notify on success');
-        assert.ok(!exportNote.msg.includes('/'), `filename must strip slashes: ${exportNote.msg}`);
+        assert.equal(exportNote.msg, 'Exported evil.csv', `filename must sanitize to basename: ${exportNote.msg}`);
 
         modal.destroy();
       } finally {
         globalThis.fetch = origFetch;
+        unpatch();
+      }
+    });
+  });
+
+  it('clears benchmark skeletons on invalid benchmarks bundle and prevents drawTauPlot tick crowding / negative-height Planck bands', async () => {
+    await withDom(async ({ window, document }) => {
+      const unpatch = patchCanvasInDom(window);
+      const origFetch = globalThis.fetch;
+      const fillRectHeights: number[] = [];
+      const tauYTickLabels: string[] = [];
+
+      const proto = (
+        window as unknown as {
+          HTMLCanvasElement: { prototype: { getContext: (id: string) => unknown } };
+        }
+      ).HTMLCanvasElement.prototype;
+      const origGetContext = proto.getContext;
+      proto.getContext = function (this: HTMLCanvasElement, kind: string) {
+        if (kind !== '2d') return origGetContext.call(this, kind);
+        const ctx = makeMockCanvas2d();
+        const isTau = this.dataset?.canvas === 'tau';
+        if (isTau) {
+          ctx.fillRect = (_x: number, _y: number, _w: number, h: number) => {
+            fillRectHeights.push(h);
+          };
+          ctx.fillText = (text: string, x: number) => {
+            if (x < 54 && /^\d+\.\d{2}$/.test(text)) {
+              tauYTickLabels.push(text);
+            }
+          };
+        }
+        return ctx;
+      };
+
+      globalThis.fetch = (async (url: RequestInfo | URL) => {
+        const u = String(url);
+        if (u.includes('benchmarks')) {
+          return makeJsonResponse({ invalid: true });
+        }
+        return makeJsonResponse(
+          makeReionResult({
+            tau_e: 1e9,
+            planck18_tau_e: 0.001,
+            planck18_tau_e_err: 0.001,
+          }),
+        );
+      }) as typeof fetch;
+
+      try {
+        const notifications: Array<{ msg: string; sub?: string }> = [];
+        const modal = new ReionizationModal({
+          onNotify: (msg, sub) => notifications.push({ msg, sub }),
+        });
+        document.body.appendChild(modal.el);
+        modal.open();
+        await flushAsync(25);
+
+        const xhiText = modal.el.querySelector('[data-slot="xhi-table"]')?.textContent ?? '';
+        const radioText = modal.el.querySelector('[data-slot="radio-table"]')?.textContent ?? '';
+        assert.ok(xhiText.includes('unavailable'), `xhi-table stuck on skeleton: ${xhiText}`);
+        assert.ok(radioText.includes('unavailable'), `radio-table stuck on skeleton: ${radioText}`);
+        assert.ok(notifications.some((n) => n.msg.includes('benchmarks')), 'invalid benchmarks should notify');
+
+        for (const h of fillRectHeights) {
+          assert.ok(h >= 0, `drawTauPlot fillRect must not have negative height: ${h}`);
+        }
+        assert.ok(tauYTickLabels.length > 0 && tauYTickLabels.length <= 10, `expected <=10 y ticks, got ${tauYTickLabels.length}`);
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        proto.getContext = origGetContext;
         unpatch();
       }
     });
