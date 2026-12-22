@@ -403,17 +403,17 @@ describe('Wave 85B: 3D Render Studio defaults, sticky user settings & continuous
       virialBtn?.click();
       assert.equal(panel.getState().camera.autoOrbit, true);
 
-      // Change FOV, projection, and camera bookmark -> orbit stays ON
-      const fovSlider = panel.el.querySelector('[data-rs-control="cam-fov"]') as FakeElement | null;
-      assert.ok(fovSlider);
-      fovSlider.value = '50';
-      fovSlider.dispatchEvent({ type: 'input' });
+      // Reverse the orbit and pick a camera bookmark -> orbit stays ON
+      const reverseBtn = panel.el.querySelector('[data-rs-toggle-ctrl="cam-reverse"]') as FakeElement | null;
+      assert.ok(reverseBtn);
+      reverseBtn.click();
       assert.equal(panel.getState().camera.autoOrbit, true);
       assert.equal(mock.cameraCalls.at(-1)?.autoOrbit, true);
       assert.equal(mock.cameraCalls.at(-1)?.explicitOrbit, false);
 
-      const faceOnBtn = panel.el.querySelector('[data-rs-bookmark="face-on"]') as FakeElement | null;
-      faceOnBtn?.click();
+      const virialView = panel.el.querySelector('[data-rs-cam-bookmark="virial-r200c"]') as FakeElement | null;
+      assert.ok(virialView);
+      virialView.click();
       assert.equal(panel.getState().camera.autoOrbit, true);
       assert.equal(mock.cameraCalls.at(-1)?.autoOrbit, true);
 

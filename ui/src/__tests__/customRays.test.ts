@@ -268,10 +268,11 @@ describe('two-point custom rays', () => {
     const hosted = { ...local, id: 'cgm-488530', hdf5Path: undefined, suite: 'TNG50-1' } as CosmicObject;
     const hostedSup = customRaySupport(hosted);
     assert.equal(hostedSup.ok, true);
-    assert.match(hostedSup.text, /Hosted Option B \(HF\)/);
+    assert.match(hostedSup.text, /simulation cells if hosted, else a procedural stand-in/);
+    assert.ok(hostedSup.text.length <= 90, 'the note stays short');
     // before any cast the status line must not claim the rays use gas cells
     assert.doesNotMatch(hostedSup.text, /Rays cast via/);
-    assert.match(hostedSup.text, /only if a bundle is published/);
+    assert.doesNotMatch(hostedSup.text, /Option B|HF/, 'no internal names');
     assert.equal(customRaySupport({ ...local, suite: 'Synthetic' }).ok, false);
     assert.equal(customRaySupport({ ...local, scale: 'ISM', unit: 'pc' }).ok, false);
     assert.equal(customRaySupport({ ...hosted, scale: 'ISM', unit: 'pc' }).ok, false);
@@ -423,7 +424,7 @@ describe('two-point custom rays', () => {
       assert.equal(out.ok, true);
       assert.equal(out.cells, 'simulation');
       assert.match(out.message, /Hosted Option B \(HF\) ArepoTng gas cells/);
-      assert.match(customRaySupport(obj, out.cells).text, /cast on Hosted Option B \(HF\) gas cells/);
+      assert.match(customRaySupport(obj, out.cells).text, /^Last ray: hosted simulation cells/);
       const meta = hostedCustomRayMeta(out.cells, 2);
       assert.equal(meta.provenanceLabel, 'Hosted Option B (HF) custom ray (2 rays this session)');
       assert.equal(meta.cacheStatus, 'HOSTED-OPTION-B');

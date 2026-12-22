@@ -258,18 +258,6 @@ describe('Wave 88B: 3D Viewer Transfer-Function Histogram Range Drag, Orbit Spee
     });
     assert.equal(stored[0]?.state.camera.orbitSpeed, 45, 'RenderStudio orbitSpeed must clamp to max 45 deg/s');
 
-    const cleanup = installFakeDom();
-    try {
-      const { host } = createMockHost();
-      const panel = new RenderStudioPanel(host, { storage: null, initialOpen: true });
-      const speedSlider = panel.el.querySelector('[data-rs-control="cam-speed"]') as unknown as FakeElement;
-      assert.ok(speedSlider, 'Expected cam-speed slider');
-      assert.equal(speedSlider.max, '45', 'cam-speed slider max must be 45');
-      assert.equal(speedSlider.value, '20', 'cam-speed slider default value must be 20');
-    } finally {
-      cleanup();
-    }
-
     for (const scale of ['cgm', 'icm', 'igm', 'ism']) {
       const src = readRepoFile(`../portals/${scale}/js/viewer3d.js`);
       assert.ok(
@@ -297,68 +285,46 @@ describe('Wave 88B: 3D Viewer Transfer-Function Histogram Range Drag, Orbit Spee
     assert.ok(!compatSrc.includes('Math.round(spd) || 20'), 'renderStudioCompat setCameraControls must keep orbitSpeed=0 synchronized instead of falling back to 20');
   });
 
-  it('2. RenderStudioPanel transfer-function histogram supports pointer-drag min/max handles and keyboard ArrowLeft/ArrowRight without resetting camera or orbit', () => {
+  it('2. Render Studio repeats no setting of the 3D drawer, and every view module has the owner', () => {
     const cleanup = installFakeDom();
     try {
       const { host, renderStudioCalls, cameraCalls } = createMockHost();
       const panel = new RenderStudioPanel(host, { storage: null, initialOpen: true });
+      const root = panel.el as unknown as FakeElement;
+      const owners: Record<string, string> = {
+        '[data-rs-tf-hist]': 'v3-tf-canvas',
+        '[data-rs-control="vol-opacity"]': 'v3-op',
+        '[data-rs-control="vol-floor"]': 'v3-lo',
+        '[data-rs-control="vol-ceil"]': 'v3-hi',
+        '[data-rs-cmap]': 'v3-cmap',
+        '[data-rs-toggle-ctrl="stars-visible"]': 'v3-stars',
+        '[data-rs-control="stars-bright"]': 'v3-mu0',
+        '[data-rs-control="stars-blend"]': 'v3-starmix',
+        '[data-rs-toggle-ctrl="dust-visible"]': 'v3-dust',
+        '[data-rs-seg="dust-law"]': 'v3-dust-law',
+        '[data-rs-control="cam-speed"]': 'v3-orbit-speed',
+        '[data-rs-control="cam-fov"]': 'v3-fov',
+        '[data-rs-seg="cam-proj"]': 'v3-proj-ortho',
+        '[data-rs-cam-bookmark="face-on"]': 'data-p="face-on"',
+        '[data-rs-cam-bookmark="edge-on"]': 'data-p="edge-on"',
+        '[data-rs-cam-reset]': 'data-p="reset"',
+      };
+      const tf = readRepoFile('../portals/shared/js/tfeditor.js');
+      const modules = ['cgm', 'icm', 'igm', 'ism'].map((x) => readRepoFile(`../portals/${x}/js/viewer3d.js`) + tf);
+      for (const [sel, owner] of Object.entries(owners)) {
+        assert.equal(root.querySelector(sel), null, `${sel} belongs to the 3D drawer`);
+        for (const src of modules) assert.ok(src.includes(owner), `${owner} must exist for ${sel}`);
+      }
+      for (const own of ['vol-gamma', 'vol-iso-thresh', 'stars-size', 'stars-crisp', 'dust-strength']) {
+        assert.ok(root.querySelector(`[data-rs-control="${own}"]`), `${own} has no other home`);
+      }
+      for (const id of ['zoom-core', 'virial-r200c', 'wide-halo']) assert.ok(root.querySelector(`[data-rs-cam-bookmark="${id}"]`), id);
 
-      const histEl = panel.el.querySelector('[data-rs-tf-hist]') as unknown as FakeElement;
-      const canvasEl = panel.el.querySelector('[data-rs-tf-canvas]') as unknown as FakeElement;
-      const minHandle = panel.el.querySelector('[data-rs-tf-handle="min"]') as unknown as FakeElement;
-      const maxHandle = panel.el.querySelector('[data-rs-tf-handle="max"]') as unknown as FakeElement;
-      assert.ok(histEl && canvasEl && minHandle && maxHandle, 'Expected TF histogram canvas and min/max handles');
-
-      assert.equal(minHandle.getAttribute('role'), 'slider');
-      assert.equal(maxHandle.getAttribute('role'), 'slider');
-      assert.equal(minHandle.tabIndex, 0);
-      assert.equal(maxHandle.tabIndex, 0);
-      assert.equal(minHandle.getAttribute('aria-valuemin'), '-6');
-      assert.equal(maxHandle.getAttribute('aria-valuemax'), '3');
-      assert.ok(canvasEl.drawOps > 0, 'Histogram canvas should render initial background distribution and TF curve');
-
-      // Pointer drag min handle from left=100, width=260 -> clientX=152 => frac=0.2 => -6 + 0.2*9 = -4.2
-      minHandle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 1, clientX: 152 });
-      minHandle.dispatchEvent({ type: 'pointermove', pointerId: 1, clientX: 178 }); // frac=0.3 => -3.3
-      minHandle.dispatchEvent({ type: 'pointerup', pointerId: 1 });
-      assert.equal(panel.getState().volume.densityFloor, -3.3);
-      assert.equal(renderStudioCalls.at(-1)?.volume.densityFloor, -3.3);
-      assert.equal(cameraCalls.length, 0, 'Dragging TF min handle must NOT reset camera or orbit');
-
-      // Pointer drag max handle -> clientX=308 => frac=0.8 => -6 + 0.8*9 = 1.2
-      maxHandle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 2, clientX: 308 });
-      maxHandle.dispatchEvent({ type: 'pointerup', pointerId: 2 });
-      assert.equal(panel.getState().volume.densityCeiling, 1.2);
-      assert.equal(renderStudioCalls.at(-1)?.volume.densityCeiling, 1.2);
-      assert.equal(cameraCalls.length, 0, 'Dragging TF max handle must NOT reset camera or orbit');
-
-      // Keyboard ArrowRight / ArrowLeft on min and max handles
-      minHandle.dispatchEvent({ type: 'keydown', key: 'ArrowRight', shiftKey: false });
-      assert.equal(panel.getState().volume.densityFloor, -3.2);
-      maxHandle.dispatchEvent({ type: 'keydown', key: 'ArrowLeft', shiftKey: true });
-      assert.equal(panel.getState().volume.densityCeiling, 0.7);
-      assert.equal(minHandle.getAttribute('aria-valuenow'), '-3.2');
-      assert.equal(maxHandle.getAttribute('aria-valuenow'), '0.7');
-      assert.equal(cameraCalls.length, 0, 'Keyboard TF range edits must NOT reset camera or orbit');
-
-      // Live histogram ingestion works cleanly
-      const beforeOps = canvasEl.drawOps;
-      panel.setHistogramBins([10, 40, 120, 80, 30, 5]);
-      assert.ok(canvasEl.drawOps > beforeOps, 'setHistogramBins should redraw background histogram');
-
-      // Editing the TF histogram must clear any active Pro Look preset
-      const presetBtn = panel.el.querySelector('[data-rs-pro-preset]') as unknown as FakeElement;
-      assert.ok(presetBtn, 'Expected at least one Pro Look preset button');
-      presetBtn.click();
-      assert.equal(presetBtn.getAttribute('aria-pressed'), 'true', 'Preset should be active after click');
-      minHandle.dispatchEvent({ type: 'keydown', key: 'ArrowRight', shiftKey: false });
-      assert.equal(presetBtn.getAttribute('aria-pressed'), 'false', 'Keyboard TF histogram edit must clear active preset');
-
-      presetBtn.click();
-      assert.equal(presetBtn.getAttribute('aria-pressed'), 'true', 'Preset should be active again after click');
-      maxHandle.dispatchEvent({ type: 'pointerdown', button: 0, pointerId: 3, clientX: 280 });
-      maxHandle.dispatchEvent({ type: 'pointerup', pointerId: 3 });
-      assert.equal(presetBtn.getAttribute('aria-pressed'), 'false', 'Pointer drag TF histogram edit must clear active preset');
+      const gamma = root.querySelector('[data-rs-control="vol-gamma"]')!;
+      gamma.value = '1.4';
+      gamma.dispatchEvent({ type: 'input' });
+      assert.equal(renderStudioCalls.at(-1)?.volume.gamma, 1.4);
+      assert.equal(cameraCalls.length, 0, 'a transfer edit must not touch the camera');
     } finally {
       cleanup();
     }
