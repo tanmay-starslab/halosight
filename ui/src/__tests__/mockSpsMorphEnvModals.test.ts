@@ -208,8 +208,8 @@ function makeSpsResult(overrides: Record<string, unknown> = {}) {
     apply_psf: true,
     apply_noise: true,
     image_size: size,
-    rgb_observed: new Array(size * size * 3).fill(120),
-    rgb_intrinsic: new Array(size * size * 3).fill(140),
+    rgb_observed: Array.from({ length: size * size * 3 }, () => 120),
+    rgb_intrinsic: Array.from({ length: size * size * 3 }, () => 140),
     total_mstar_msun: 5e10,
     log10_mstar_msun: 10.7,
     sfr_100myr_msun_yr: 2.5,
@@ -993,6 +993,7 @@ describe('MorphEnvModal hardening', () => {
         // Switch preset and close before resolution — stale response must not overwrite subtitle
         modal.el.querySelector<HTMLButtonElement>('[data-me-preset="major_merger"]')?.click();
         assert.equal(morphReqs.length, 3);
+        assert.equal(envReqs.length, 2);
         modal.close({ silent: true });
         assert.ok(instances[0].disconnected >= 1);
 
@@ -1001,6 +1002,20 @@ describe('MorphEnvModal hardening', () => {
         envReqs[1].resolve(makeJsonResponse(makeEnvPayload()));
         await flushAsync(20);
         assert.equal(modal.el.querySelector('[data-slot="me-subtitle"]')?.textContent, beforeClose);
+
+        // Reopen, trigger view switch, resolve newer morph, then reject earlier refreshData()
+        modal.open();
+        assert.equal(morphReqs.length, 4);
+        assert.equal(envReqs.length, 3);
+        modal.el.querySelector<HTMLButtonElement>('[data-me-view="face_on"]')?.click();
+        assert.equal(morphReqs.length, 5);
+        morphReqs[4].resolve(makeJsonResponse(makeMorphPayload({ source_label: 'NEWER_VIEW' })));
+        await flushAsync(15);
+        assert.match(modal.el.querySelector('[data-slot="me-subtitle"]')?.textContent ?? '', /NEWER_VIEW/);
+        envReqs[2].reject(new Error('stale env failure'));
+        morphReqs[3].resolve(makeJsonResponse(makeMorphPayload({ source_label: 'OLDER_PRESET' })));
+        await flushAsync(20);
+        assert.match(modal.el.querySelector('[data-slot="me-subtitle"]')?.textContent ?? '', /NEWER_VIEW/);
 
         modal.destroy();
         assert.equal(modal.el.isConnected, false);

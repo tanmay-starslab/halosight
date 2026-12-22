@@ -1063,7 +1063,7 @@ export class MorphEnvModal {
       this.scheduleDrawAll();
     } catch (err) {
       if (this.destroyed || !this.openState || dSeq !== this.dataReqSeq) return;
-      if (this.subtitleEl) {
+      if (this.subtitleEl && mSeq === this.morphReqSeq) {
         this.subtitleEl.textContent = `Error: ${fmtErrorMessage(err)}`;
       }
     }
@@ -1104,8 +1104,9 @@ export class MorphEnvModal {
       this.syncGiniReadout();
 
       const ph = m.photometry;
+      const uvjClass = typeof ph?.uvj_class === 'string' && ph.uvj_class ? ph.uvj_class : '\u2014';
       if (this.uvjBadgeEl) {
-        this.uvjBadgeEl.textContent = String(ph?.uvj_class ?? '\u2014');
+        this.uvjBadgeEl.textContent = uvjClass;
         this.uvjBadgeEl.className = `me-pill ${ph?.is_quiescent_uvj ? 'is-quiescent' : 'is-sf'}`;
       }
       this.syncUvjReadout();

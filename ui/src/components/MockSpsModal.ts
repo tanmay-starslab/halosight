@@ -2406,8 +2406,9 @@ export class MockSpsModal {
       ) {
         continue;
       }
-      const x0 = toX(Math.max(0, bin.lookback_gyr - 0.5 * bin.dt_gyr));
-      const x1 = toX(Math.min(tMax, bin.lookback_gyr + 0.5 * bin.dt_gyr));
+      const dt = Math.max(0, bin.dt_gyr);
+      const x0 = toX(Math.max(0, bin.lookback_gyr - 0.5 * dt));
+      const x1 = toX(Math.min(tMax, bin.lookback_gyr + 0.5 * dt));
       const y0 = toYSfr(Math.max(0, bin.sfr_msun_yr));
       const bh = Math.max(0, pad.t + ph - y0);
       ctx.fillStyle = th.isLight ? 'rgba(3, 105, 161, 0.30)' : 'rgba(56, 189, 248, 0.32)';
