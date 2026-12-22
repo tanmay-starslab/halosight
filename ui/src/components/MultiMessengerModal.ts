@@ -5,6 +5,10 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
+import { sanitizeExportFilename } from '../lib/exportUtils';
+import { getCappedDpr } from '../utils/canvasHiDpi';
+import { safeFixed } from '../utils/safeFormat';
 import {
   evalStretchValue,
   Observatory2DInspector,
@@ -193,6 +197,46 @@ const CMAP_DIVERGING: readonly RgbStop[] = [
   [146, 28, 18],
 ];
 
+const SOURCE_IDS = new Set<DemoSourceId>(['icm', 'cgm', 'active']);
+const VIEW_IDS = new Set<ProjectionViewId>(['face', 'edge', 'xy']);
+const INSTRUMENT_IDS = new Set<XrayInstrumentId>([
+  'xrism_resolve',
+  'athena_xifu',
+  'lem',
+  'erosita',
+  'chandra_acis',
+]);
+const LINE_COMPLEX_IDS = new Set<XrayLineComplexId>([
+  'FeXXV',
+  'OVII',
+  'OVIII',
+  'FeXVII',
+  'FeXXVI',
+]);
+const STRETCH_IDS = new Set<MapStretchId>(['asinh', 'log', 'linear']);
+const MAP_IDS = new Set<ProjectionMapId>(MAP_CATALOG.map((m) => m.id));
+const MAX_MAP_DIM = 4096;
+const MAX_ERROR_TEXT_LEN = 240;
+
+function finiteOr(val: unknown, fallback = 0): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function clampFinite(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function isPositiveIntDim(val: unknown): val is number {
+  return typeof val === 'number' && Number.isInteger(val) && val >= 1 && val <= MAX_MAP_DIM;
+}
+
+function truncateErrorText(raw: string, maxLen = MAX_ERROR_TEXT_LEN): string {
+  const compact = raw.replace(/\s+/g, ' ').trim();
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1)}…`;
+}
+
 function formatSci(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return 'N/A';
   const abs = Math.abs(val);
@@ -212,15 +256,17 @@ function formatSignedVel(val: number): string {
 }
 
 function extractHttpErrorMessage(status: number, text: string): string {
+  const code = Number.isFinite(status) ? Math.trunc(status) : 0;
   try {
     const parsed = JSON.parse(text) as { error?: unknown };
     if (typeof parsed?.error === 'string' && parsed.error.trim().length > 0) {
-      return `HTTP ${status}: ${parsed.error}`;
+      return `HTTP ${code}: ${truncateErrorText(parsed.error)}`;
     }
   } catch {
     // Plain text error body
   }
-  return text ? `HTTP ${status}: ${text}` : `HTTP ${status}`;
+  const clean = truncateErrorText(typeof text === 'string' ? text : '');
+  return clean ? `HTTP ${code}: ${clean}` : `HTTP ${code}`;
 }
 
 export class MultiMessengerModal {
@@ -260,7 +306,12 @@ export class MultiMessengerModal {
   private specReqSeq = 0;
   private mapAbort: AbortController | null = null;
   private specAbort: AbortController | null = null;
+  private fitsAbort: AbortController | null = null;
+  private fitsRevokeTimers = new Map<number, string>();
+  private openRafId: number | null = null;
+  private destroyed = false;
   private downloadingFits = false;
+  private fitsBtnPrevHtml: string | null = null;
   private mapEmptyMsg = 'Loading map...';
   private specEmptyMsg = 'Synthesizing X-ray microcalorimeter spectrum...';
 
@@ -277,6 +328,7 @@ export class MultiMessengerModal {
 
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
+  private _unbindBackdropGuard: (() => void) | null = null;
   private inspector!: Observatory2DInspector;
   private detachCanvases: Array<() => void> = [];
 
@@ -307,11 +359,11 @@ export class MultiMessengerModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
-      if (changed.has('cloudyModel')) {
+      if (this.destroyed || !this.openState) return;
+      if (changed?.has('cloudyModel')) {
         void this.fetchProjectionMaps();
       }
-      if (changed.has('theme') || changed.has('colorblindSafe')) {
+      if (changed?.has('theme') || changed?.has('colorblindSafe')) {
         this.redrawAllMaps();
         this.drawSpectrum();
         this.inspector.redrawInspectorCanvases();
@@ -336,13 +388,15 @@ export class MultiMessengerModal {
   }
 
   private getPanelMap(idx: number): ProjectedMapPayload | undefined {
+    if (idx < 0 || idx >= this.panelKinds.length) return undefined;
     const kind = this.panelKinds[idx];
-    if (!this.bundle || !kind) return undefined;
-    return this.bundle.maps.find((m) => m.kind === kind);
+    if (!this.bundle || !Array.isArray(this.bundle.maps) || !kind) return undefined;
+    return this.bundle.maps.find((m) => m && m.kind === kind);
   }
 
   private buildMapDescriptor(b: ProjectionMapResponse, m: ProjectedMapPayload): Map2DDescriptor {
     const spec = MAP_CATALOG.find((c) => c.id === m.kind);
+    const redshift = finiteOr(b.redshift, 0);
     return {
       width: m.width,
       height: m.height,
@@ -350,10 +404,10 @@ export class MultiMessengerModal {
       yUp: true,
       unit: spec?.shortUnit ?? m.unit,
       label: m.label,
-      halfExtentKpc: b.half_extent_kpc,
-      redshift: b.redshift,
-      distanceMpc: b.redshift > 1e-4 ? undefined : 20,
-      diverging: m.diverging,
+      halfExtentKpc: finiteOr(b.half_extent_kpc, 0),
+      redshift,
+      distanceMpc: redshift > 1e-4 ? undefined : 20,
+      diverging: Boolean(m.diverging),
     };
   }
 
@@ -538,10 +592,8 @@ export class MultiMessengerModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this._unbindBackdropGuard = bindBackdropClickGuard(this.el, () => {
+      this.close();
     });
 
     this.el.querySelector('[data-mm-close]')?.addEventListener('click', () => {
@@ -550,8 +602,11 @@ export class MultiMessengerModal {
 
     const sourceSel = this.el.querySelector<HTMLSelectElement>('[data-slot="mm-source"]');
     sourceSel?.addEventListener('change', () => {
+      if (this.destroyed) return;
+      const next = sourceSel.value as DemoSourceId;
+      if (!SOURCE_IDS.has(next)) return;
       uisfx.play('select');
-      this.source = sourceSel.value as DemoSourceId;
+      this.source = next;
       this.beamX = 0;
       this.beamY = 0;
       // Pick the most informative default line complex for CGM vs ICM
@@ -565,8 +620,9 @@ export class MultiMessengerModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mm-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const next = btn.dataset.mmView as ProjectionViewId;
-        if (next === this.view) return;
+        if (!VIEW_IDS.has(next) || next === this.view) return;
         uisfx.play('select');
         this.view = next;
         this.syncHeaderButtons();
@@ -576,7 +632,10 @@ export class MultiMessengerModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mm-size]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = Number(btn.dataset.mmSize) === 128 ? 128 : 256;
+        if (this.destroyed) return;
+        const parsedSize = Number(btn.dataset.mmSize);
+        if (parsedSize !== 128 && parsedSize !== 256) return;
+        const next: 128 | 256 = parsedSize;
         if (next === this.gridSize) return;
         uisfx.play('select');
         this.gridSize = next;
@@ -587,7 +646,9 @@ export class MultiMessengerModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mm-stretch]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const next = btn.dataset.mmStretch as MapStretchId;
+        if (!STRETCH_IDS.has(next)) return;
         if (next === this.stretch && this.inspector.getStretch() === next) return;
         uisfx.play('click');
         this.stretch = next;
@@ -604,8 +665,9 @@ export class MultiMessengerModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mm-inst]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const next = btn.dataset.mmInst as XrayInstrumentId;
-        if (next === this.instrument) return;
+        if (!INSTRUMENT_IDS.has(next) || next === this.instrument) return;
         uisfx.play('select');
         this.instrument = next;
         this.syncXrayButtons();
@@ -615,8 +677,9 @@ export class MultiMessengerModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mm-line]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const next = btn.dataset.mmLine as XrayLineComplexId;
-        if (next === this.lineComplex) return;
+        if (!LINE_COMPLEX_IDS.has(next) || next === this.lineComplex) return;
         uisfx.play('select');
         this.setLineComplex(next, true);
       });
@@ -624,8 +687,11 @@ export class MultiMessengerModal {
 
     this.panelSelects.forEach((sel, idx) => {
       sel.addEventListener('change', () => {
+        if (this.destroyed) return;
+        const next = sel.value as ProjectionMapId;
+        if (!MAP_IDS.has(next)) return;
         uisfx.play('select');
-        this.panelKinds[idx] = sel.value as ProjectionMapId;
+        this.panelKinds[idx] = next;
         const specLabel = MAP_CATALOG.find((m) => m.id === this.panelKinds[idx])?.label ?? this.panelKinds[idx];
         this.panelCanvases[idx]?.setAttribute(
           'aria-label',
@@ -638,24 +704,29 @@ export class MultiMessengerModal {
 
     this.panelCanvases.forEach((canvas, idx) => {
       canvas.addEventListener('focus', () => {
+        if (this.destroyed) return;
         this.setActivePanel(idx);
       });
 
       canvas.addEventListener('keydown', (ev: KeyboardEvent) => {
-        const half = this.bundle?.half_extent_kpc ?? 200;
+        if (this.destroyed) return;
+        const rawHalf = this.bundle?.half_extent_kpc;
+        const half = typeof rawHalf === 'number' && Number.isFinite(rawHalf) && rawHalf > 0 ? rawHalf : 200;
+        const curX = finiteOr(this.beamX, 0);
+        const curY = finiteOr(this.beamY, 0);
         const step = half * (ev.shiftKey ? 0.01 : 0.05);
         let moved = false;
         if (ev.key === 'ArrowLeft') {
-          this.beamX = Math.max(-half, this.beamX - step);
+          this.beamX = clampFinite(curX - step, -half, half, 0);
           moved = true;
         } else if (ev.key === 'ArrowRight') {
-          this.beamX = Math.min(half, this.beamX + step);
+          this.beamX = clampFinite(curX + step, -half, half, 0);
           moved = true;
         } else if (ev.key === 'ArrowUp') {
-          this.beamY = Math.min(half, this.beamY + step);
+          this.beamY = clampFinite(curY + step, -half, half, 0);
           moved = true;
         } else if (ev.key === 'ArrowDown') {
-          this.beamY = Math.max(-half, this.beamY - step);
+          this.beamY = clampFinite(curY - step, -half, half, 0);
           moved = true;
         } else if (ev.key === 'Home') {
           this.beamX = 0;
@@ -674,6 +745,7 @@ export class MultiMessengerModal {
         }
       });
       canvas.addEventListener('pointermove', (ev) => {
+        if (this.destroyed) return;
         const norm = this.canvasEventToMapNorm(canvas, ev);
         if (!norm) {
           if (this.hoverNorm !== null) {
@@ -692,6 +764,7 @@ export class MultiMessengerModal {
       });
 
       canvas.addEventListener('pointerleave', () => {
+        if (this.destroyed) return;
         if (this.hoverNorm !== null) {
           this.hoverNorm = null;
           this.redrawAllMaps();
@@ -706,31 +779,39 @@ export class MultiMessengerModal {
           return { x: r.imgX, y: r.imgY, w: r.imgSize, h: r.imgSize };
         },
         (norm) => {
+          if (this.destroyed) return;
           this.setActivePanel(idx);
           if (!this.bundle) return;
+          const rawHalf = this.bundle.half_extent_kpc;
+          const half = typeof rawHalf === 'number' && Number.isFinite(rawHalf) && rawHalf > 0 ? rawHalf : 0;
+          if (half <= 0) return;
+          const nx = clampFinite(norm?.nx, 0, 1, 0.5);
+          const ny = clampFinite(norm?.ny, 0, 1, 0.5);
           uisfx.play('ray');
-          const half = this.bundle.half_extent_kpc;
-          this.beamX = (norm.nx * 2 - 1) * half;
-          this.beamY = (1 - norm.ny * 2) * half;
+          this.beamX = clampFinite((nx * 2 - 1) * half, -half, half, 0);
+          this.beamY = clampFinite((1 - ny * 2) * half, -half, half, 0);
           this.redrawAllMaps();
           this.updatePanelReadouts();
           void this.fetchMicrocalorimeter();
         },
         () => {
+          if (this.destroyed) return;
           this.setActivePanel(idx);
         },
       );
       this.detachCanvases.push(detach);
     });
 
-    this.ro = new ResizeObserver(() => {
-      if (!this.openState) return;
-      this.redrawAllMaps();
-      this.drawSpectrum();
-      this.inspector.redrawInspectorCanvases();
-    });
-    const dialog = this.el.querySelector<HTMLElement>('[data-multimessenger-dialog]');
-    if (dialog) this.ro.observe(dialog);
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver(() => {
+        if (this.destroyed || !this.openState) return;
+        this.redrawAllMaps();
+        this.drawSpectrum();
+        this.inspector.redrawInspectorCanvases();
+      });
+      const dialog = this.el.querySelector<HTMLElement>('[data-multimessenger-dialog]');
+      if (dialog) this.ro.observe(dialog);
+    }
   }
 
   private setLineComplex(next: XrayLineComplexId, refetch: boolean): void {
@@ -742,6 +823,7 @@ export class MultiMessengerModal {
   }
 
   private setActivePanel(idx: number): void {
+    if (idx < 0 || idx >= this.panelKinds.length) return;
     const changed = this.activePanelIdx !== idx;
     this.activePanelIdx = idx;
     this.panelCards.forEach((card, i) => {
@@ -788,8 +870,44 @@ export class MultiMessengerModal {
     return this.openState;
   }
 
+  private cancelPendingWork(): void {
+    if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.openRafId);
+    }
+    this.openRafId = null;
+    this.mapReqSeq += 1;
+    this.specReqSeq += 1;
+    this.mapAbort?.abort();
+    this.mapAbort = null;
+    this.specAbort?.abort();
+    this.specAbort = null;
+    this.fitsAbort?.abort();
+    this.fitsAbort = null;
+    this.downloadingFits = false;
+    if (this.fitsBtnEl && this.fitsBtnPrevHtml !== null) {
+      this.fitsBtnEl.disabled = false;
+      this.fitsBtnEl.innerHTML = this.fitsBtnPrevHtml;
+      this.fitsBtnPrevHtml = null;
+    }
+  }
+
+  private clearFitsRevokeTimers(): void {
+    for (const [timerId, url] of this.fitsRevokeTimers) {
+      window.clearTimeout(timerId);
+      try {
+        if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(url);
+        }
+      } catch {
+        // Ignore teardown revoke errors
+      }
+    }
+    this.fitsRevokeTimers.clear();
+  }
+
   open(initialSource?: DemoSourceId): void {
-    if (initialSource) {
+    if (this.destroyed) return;
+    if (initialSource && SOURCE_IDS.has(initialSource)) {
       this.source = initialSource;
       const sel = this.el.querySelector<HTMLSelectElement>('[data-slot="mm-source"]');
       if (sel) sel.value = initialSource;
@@ -807,8 +925,14 @@ export class MultiMessengerModal {
     uisfx.play('popover-open');
     this.syncHeaderButtons();
     this.syncXrayButtons();
+    if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => {
+      this.openRafId = requestAnimationFrame(() => {
+        this.openRafId = null;
+        if (this.destroyed || !this.openState) return;
         void this.refreshMapsAndSpectrum();
       });
     } else {
@@ -817,15 +941,12 @@ export class MultiMessengerModal {
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.cancelPendingWork();
+    this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    this.mapAbort?.abort();
-    this.mapAbort = null;
-    this.specAbort?.abort();
-    this.specAbort = null;
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
@@ -838,7 +959,7 @@ export class MultiMessengerModal {
     this.bundle = null;
     this.cachedMapCanvases = [null, null, null, null];
     this.mapEmptyMsg = emptyMsg;
-    this.statusEl.textContent = statusText;
+    if (this.statusEl) this.statusEl.textContent = statusText;
     this.redrawAllMaps();
     this.updatePanelReadouts();
     this.renderMetrics();
@@ -848,19 +969,20 @@ export class MultiMessengerModal {
   private clearSpectrumState(emptyMsg: string, metaText: string): void {
     this.spectrum = null;
     this.specEmptyMsg = emptyMsg;
-    this.specMetaEl.textContent = metaText;
+    if (this.specMetaEl) this.specMetaEl.textContent = metaText;
     this.drawSpectrum();
     this.renderMetrics();
     this.redrawAllMaps();
   }
 
   private async fetchProjectionMaps(): Promise<void> {
+    if (this.destroyed) return;
     const seq = ++this.mapReqSeq;
     this.mapAbort?.abort();
     const controller = new AbortController();
     this.mapAbort = controller;
     this.mapEmptyMsg = 'Loading map...';
-    this.statusEl.textContent = 'Computing 4-panel maps...';
+    if (this.statusEl) this.statusEl.textContent = 'Computing 4-panel maps...';
     try {
       const res = await fetch(`${API_BASE}/api/projections/map`, {
         method: 'POST',
@@ -876,8 +998,8 @@ export class MultiMessengerModal {
       });
       if (!res.ok) {
         const text = await res.text();
+        if (this.destroyed || controller.signal.aborted || seq !== this.mapReqSeq) return;
         if (res.status === 409) {
-          if (seq !== this.mapReqSeq) return;
           this.clearMapsState(
             'No active snapshot loaded',
             'No active snapshot loaded — load a snapshot or choose Demo ICM/CGM',
@@ -887,22 +1009,38 @@ export class MultiMessengerModal {
         throw new Error(extractHttpErrorMessage(res.status, text));
       }
       const data = await readPayload<ProjectionMapResponse>(res);
-      if (seq !== this.mapReqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.mapReqSeq) return;
+      if (!data || typeof data !== 'object' || !Array.isArray(data.maps)) {
+        throw new Error('Malformed projection response');
+      }
       this.bundle = data;
       this.cachedMapCanvases = [null, null, null, null];
-      this.statusEl.textContent = `${data.source.toUpperCase()} / ${data.size}² / ${data.elapsed_ms.toFixed(1)} ms`;
+      const sourceLabel = truncateErrorText(
+        typeof data.source === 'string' && data.source.trim().length > 0
+          ? data.source.toUpperCase()
+          : this.source.toUpperCase(),
+        64,
+      );
+      const sizeLabel = Number.isFinite(data.size) ? String(data.size) : String(this.gridSize);
+      const elapsedLabel = safeFixed(data.elapsed_ms, 1, '0.0');
+      if (this.statusEl) {
+        this.statusEl.textContent = `${sourceLabel} / ${sizeLabel}² / ${elapsedLabel} ms`;
+      }
       this.redrawAllMaps();
       this.updatePanelReadouts();
       this.renderMetrics();
       this.inspector.onMapDataUpdated();
     } catch (err) {
-      if (controller.signal.aborted || seq !== this.mapReqSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed || controller.signal.aborted || seq !== this.mapReqSeq) return;
+      const msg = truncateErrorText(err instanceof Error ? err.message : String(err));
       this.clearMapsState('Projection unavailable', `Projection error: ${msg}`);
+    } finally {
+      if (this.mapAbort === controller) this.mapAbort = null;
     }
   }
 
   private async fetchMicrocalorimeter(): Promise<void> {
+    if (this.destroyed) return;
     const seq = ++this.specReqSeq;
     this.specAbort?.abort();
     const controller = new AbortController();
@@ -910,7 +1048,9 @@ export class MultiMessengerModal {
     const instObj = INSTRUMENTS.find((i) => i.id === this.instrument);
     const lineObj = LINE_COMPLEXES.find((l) => l.id === this.lineComplex);
     this.specEmptyMsg = 'Synthesizing X-ray microcalorimeter spectrum...';
-    this.specMetaEl.textContent = `Synthesizing ${instObj?.label ?? this.instrument} / ${lineObj?.label ?? this.lineComplex}...`;
+    if (this.specMetaEl) {
+      this.specMetaEl.textContent = `Synthesizing ${instObj?.label ?? this.instrument} / ${lineObj?.label ?? this.lineComplex}...`;
+    }
     try {
       const res = await fetch(`${API_BASE}/api/xray/microcalorimeter`, {
         method: 'POST',
@@ -919,16 +1059,16 @@ export class MultiMessengerModal {
         body: JSON.stringify({
           instrument: this.instrument,
           line_complex: this.lineComplex,
-          x_kpc: this.beamX,
-          y_kpc: this.beamY,
+          x_kpc: finiteOr(this.beamX, 0),
+          y_kpc: finiteOr(this.beamY, 0),
           view: this.view,
           demo_scale: this.source,
         }),
       });
       if (!res.ok) {
         const text = await res.text();
+        if (this.destroyed || controller.signal.aborted || seq !== this.specReqSeq) return;
         if (res.status === 409) {
-          if (seq !== this.specReqSeq) return;
           this.clearSpectrumState(
             'No active snapshot loaded',
             'No active snapshot loaded — load a snapshot or choose Demo ICM/CGM',
@@ -938,30 +1078,66 @@ export class MultiMessengerModal {
         throw new Error(extractHttpErrorMessage(res.status, text));
       }
       const data = (await res.json()) as XrayMicrocalorimeterResponse;
-      if (seq !== this.specReqSeq) return;
+      if (this.destroyed || controller.signal.aborted || seq !== this.specReqSeq) return;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        !Array.isArray(data.energy_kev) ||
+        !Array.isArray(data.flux)
+      ) {
+        throw new Error('Malformed X-ray spectrum response');
+      }
       this.spectrum = data;
-      this.specMetaEl.textContent = `${data.source.toUpperCase()} / ${data.instrument_label} (${data.fwhm_ev.toFixed(1)} eV) / ${data.line_label} / ${data.elapsed_ms.toFixed(1)} ms`;
+      const sourceLabel = truncateErrorText(
+        typeof data.source === 'string' && data.source.trim().length > 0
+          ? data.source.toUpperCase()
+          : this.source.toUpperCase(),
+        64,
+      );
+      const instLabel = truncateErrorText(
+        typeof data.instrument_label === 'string' && data.instrument_label.trim().length > 0
+          ? data.instrument_label
+          : instObj?.label ?? this.instrument,
+        80,
+      );
+      const lineLabel = truncateErrorText(
+        typeof data.line_label === 'string' && data.line_label.trim().length > 0
+          ? data.line_label
+          : lineObj?.label ?? this.lineComplex,
+        80,
+      );
+      if (this.specMetaEl) {
+        this.specMetaEl.textContent = `${sourceLabel} / ${instLabel} (${safeFixed(data.fwhm_ev, 1, 'N/A')} eV) / ${lineLabel} / ${safeFixed(data.elapsed_ms, 1, '0.0')} ms`;
+      }
       this.drawSpectrum();
       this.renderMetrics();
       this.redrawAllMaps();
     } catch (err) {
-      if (controller.signal.aborted || seq !== this.specReqSeq) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed || controller.signal.aborted || seq !== this.specReqSeq) return;
+      const msg = truncateErrorText(err instanceof Error ? err.message : String(err));
       this.clearSpectrumState('X-ray spectrum unavailable', `X-ray error: ${msg}`);
+    } finally {
+      if (this.specAbort === controller) this.specAbort = null;
     }
   }
 
   private async downloadActiveFits(): Promise<void> {
-    if (this.downloadingFits) return;
+    if (this.destroyed || this.downloadingFits || !this.fitsBtnEl) return;
     this.downloadingFits = true;
-    const mapKind = this.panelKinds[this.activePanelIdx] ?? 'xray_soft';
+    this.fitsAbort?.abort();
+    const controller = new AbortController();
+    this.fitsAbort = controller;
+    const rawKind = this.panelKinds[this.activePanelIdx] ?? 'xray_soft';
+    const mapKind: ProjectionMapId = MAP_IDS.has(rawKind) ? rawKind : 'xray_soft';
     const prevHtml = this.fitsBtnEl.innerHTML;
+    this.fitsBtnPrevHtml = prevHtml;
     this.fitsBtnEl.disabled = true;
     this.fitsBtnEl.textContent = 'Exporting...';
     try {
       const res = await fetch(`${API_BASE}/api/projections/fits`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           map: mapKind,
           size: this.gridSize,
@@ -972,6 +1148,7 @@ export class MultiMessengerModal {
       });
       if (!res.ok) {
         const text = await res.text();
+        if (this.destroyed || controller.signal.aborted) return;
         if (res.status === 409) {
           this.opts.onNotify?.(
             'FITS export failed',
@@ -982,23 +1159,45 @@ export class MultiMessengerModal {
         throw new Error(extractHttpErrorMessage(res.status, text));
       }
       const blob = await res.blob();
+      if (this.destroyed || controller.signal.aborted) return;
+      if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') {
+        throw new Error('Blob URL downloads are unavailable');
+      }
+      const filename = sanitizeExportFilename(`cgs_${mapKind}.fits`, 'cgs_map.fits');
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `cgs_${mapKind}.fits`;
+      a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      const timerId = window.setTimeout(() => {
+        this.fitsRevokeTimers.delete(timerId);
+        try {
+          if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(url);
+        } catch {
+          // Ignore revoke errors
+        }
+      }, 4000);
+      this.fitsRevokeTimers.set(timerId, url);
       uisfx.play('select');
-      this.opts.onNotify?.('Exported 2D FITS/WCS map', `cgs_${mapKind}.fits (${this.gridSize}²)`);
+      this.opts.onNotify?.('Exported 2D FITS/WCS map', `${filename} (${this.gridSize}²)`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed || controller.signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+        return;
+      }
+      const msg = truncateErrorText(err instanceof Error ? err.message : String(err));
       this.opts.onNotify?.('FITS export failed', msg);
     } finally {
-      this.downloadingFits = false;
-      this.fitsBtnEl.disabled = false;
-      this.fitsBtnEl.innerHTML = prevHtml;
+      if (this.fitsAbort === controller) {
+        this.fitsAbort = null;
+        this.downloadingFits = false;
+        if (this.fitsBtnEl) {
+          this.fitsBtnEl.disabled = false;
+          this.fitsBtnEl.innerHTML = prevHtml;
+        }
+        this.fitsBtnPrevHtml = null;
+      }
     }
   }
 
@@ -1027,10 +1226,20 @@ export class MultiMessengerModal {
     ev: MouseEvent,
   ): { nx: number; ny: number } | null {
     const rect = canvas.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
+    if (
+      !Number.isFinite(rect.width) ||
+      !Number.isFinite(rect.height) ||
+      rect.width <= 0 ||
+      rect.height <= 0 ||
+      !Number.isFinite(ev.clientX) ||
+      !Number.isFinite(ev.clientY)
+    ) {
+      return null;
+    }
     const x = ev.clientX - rect.left;
     const y = ev.clientY - rect.top;
     const { imgX, imgY, imgSize } = this.getMapDrawRect(rect.width, rect.height);
+    if (!Number.isFinite(imgSize) || imgSize <= 0) return null;
     if (x < imgX || x > imgX + imgSize || y < imgY || y > imgY + imgSize) return null;
     return {
       nx: Math.max(0, Math.min(1, (x - imgX) / imgSize)),
@@ -1039,6 +1248,7 @@ export class MultiMessengerModal {
   }
 
   private redrawAllMaps(): void {
+    if (this.destroyed) return;
     for (let i = 0; i < 4; i++) {
       this.drawSingleMap(i);
     }
@@ -1048,9 +1258,9 @@ export class MultiMessengerModal {
     const canvas = this.panelCanvases[idx];
     const wrap = canvas?.parentElement;
     if (!canvas || !wrap) return;
-    const w = Math.max(120, Math.floor(wrap.clientWidth));
-    const h = Math.max(100, Math.floor(wrap.clientHeight));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(120, Math.floor(finiteOr(wrap.clientWidth, 120)));
+    const h = Math.max(100, Math.floor(finiteOr(wrap.clientHeight, 100)));
+    const dpr = getCappedDpr();
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -1070,7 +1280,14 @@ export class MultiMessengerModal {
     const mapData = this.getPanelMap(idx);
     const { imgX, imgY, imgSize, cbX, cbW } = this.getMapDrawRect(w, h);
 
-    if (!mapData || !this.bundle) {
+    if (
+      !mapData ||
+      !this.bundle ||
+      !isPositiveIntDim(mapData.width) ||
+      !isPositiveIntDim(mapData.height) ||
+      !mapData.values ||
+      typeof mapData.values.length !== 'number'
+    ) {
       ctx.fillStyle = isLight ? '#5a6270' : '#8b95a7';
       ctx.font = `500 11px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -1094,7 +1311,11 @@ export class MultiMessengerModal {
       mapData.kind === 'xray_hard' ||
       mapData.kind === 'hi_column';
     const stretchMode = this.inspector.getStretch();
-    const cacheKey = `${mapData.kind}|${mapData.width}|${this.inspector.getStretchCacheKey()}|${isCvd ? 1 : 0}|${mapData.min}|${mapData.max}`;
+    const mapMin = finiteOr(mapData.min, 0);
+    const mapMax = finiteOr(mapData.max, 0);
+    const mapP5 = finiteOr(mapData.p5, mapMin);
+    const mapP99 = finiteOr(mapData.p99, mapMax);
+    const cacheKey = `${mapData.kind}|${mapData.width}|${mapData.height}|${this.inspector.getStretchCacheKey()}|${isCvd ? 1 : 0}|${mapMin}|${mapMax}`;
     let cached = this.cachedMapCanvases[idx];
     if (!cached || cached.key !== cacheKey) {
       const gw = mapData.width;
@@ -1103,11 +1324,11 @@ export class MultiMessengerModal {
       off.width = gw;
       off.height = gh;
       const offCtx = off.getContext('2d');
-      const vmaxDiv = Math.max(Math.abs(mapData.p5), Math.abs(mapData.p99), 1e-38);
-      const hiPos = Math.max(mapData.p99, mapData.max * 0.15, 1e-38);
+      const vmaxDiv = Math.max(Math.abs(mapP5), Math.abs(mapP99), 1e-38);
+      const hiPos = Math.max(mapP99, mapMax * 0.15, 1e-38);
       const loPos = isHdr
-        ? Math.max(mapData.min, mapData.p5, hiPos * 1e-5)
-        : Math.max(mapData.min, mapData.p5 * 0.25);
+        ? Math.max(mapMin, mapP5, hiPos * 1e-5)
+        : Math.max(mapMin, mapP5 * 0.25);
       const baseLo = mapData.diverging ? -vmaxDiv : loPos;
       const baseHi = mapData.diverging ? vmaxDiv : Math.max(hiPos, loPos * 1.001 + 1e-38);
       const sctx = prepareStretchContext(
@@ -1124,13 +1345,17 @@ export class MultiMessengerModal {
       if (offCtx) {
         const imgData = offCtx.createImageData(gw, gh);
         const px = imgData.data;
+        const valLen = mapData.values.length;
         for (let py = 0; py < gh; py++) {
           const srcRow = (gh - 1 - py) * gw;
           const dstRow = py * gw;
           for (let pxIdx = 0; pxIdx < gw; pxIdx++) {
-            const val = mapData.values[srcRow + pxIdx];
-            const t = evalStretchValue(sctx, val);
-            const [r, g, b] = sampleRgb(stops, t);
+            const rawIdx = srcRow + pxIdx;
+            if (rawIdx >= valLen) continue;
+            const rawVal = mapData.values[rawIdx];
+            if (!Number.isFinite(rawVal)) continue;
+            const t = evalStretchValue(sctx, rawVal);
+            const [r, g, b] = sampleRgb(stops, Number.isFinite(t) ? t : 0);
             const o = (dstRow + pxIdx) * 4;
             px[o] = r;
             px[o + 1] = g;
@@ -1153,9 +1378,11 @@ export class MultiMessengerModal {
     ctx.strokeRect(imgX + 0.5, imgY + 0.5, imgSize - 1, imgSize - 1);
 
     // Subtle R_500 reference circle
-    const halfExt = this.bundle.half_extent_kpc;
-    const r500Frac = this.bundle.r500_kpc / Math.max(1e-6, halfExt);
-    if (r500Frac > 0.08 && r500Frac < 0.98) {
+    const rawHalfExt = finiteOr(this.bundle.half_extent_kpc, 0);
+    const halfExt = rawHalfExt > 0 ? rawHalfExt : 1;
+    const r500Kpc = finiteOr(this.bundle.r500_kpc, 0);
+    const r500Frac = r500Kpc / Math.max(1e-6, halfExt);
+    if (rawHalfExt > 0 && r500Frac > 0.08 && r500Frac < 0.98) {
       ctx.save();
       ctx.strokeStyle = mapData.diverging
         ? 'rgba(17, 19, 24, 0.35)'
@@ -1169,11 +1396,12 @@ export class MultiMessengerModal {
     }
 
     // Extraction beam circle + crosshair (synchronized across all 4 panels)
-    const beamNx = (this.beamX / Math.max(1e-6, halfExt) + 1) * 0.5;
-    const beamNy = (1 - this.beamY / Math.max(1e-6, halfExt)) * 0.5;
+    const beamNx = (finiteOr(this.beamX, 0) / Math.max(1e-6, halfExt) + 1) * 0.5;
+    const beamNy = (1 - finiteOr(this.beamY, 0) / Math.max(1e-6, halfExt)) * 0.5;
     const bxPx = imgX + beamNx * imgSize;
     const byPx = imgY + beamNy * imgSize;
-    const apKpc = this.spectrum?.aperture_kpc ?? halfExt * 0.07;
+    const rawApKpc = this.spectrum?.aperture_kpc;
+    const apKpc = typeof rawApKpc === 'number' && Number.isFinite(rawApKpc) && rawApKpc > 0 ? rawApKpc : halfExt * 0.07;
     const apPx = Math.max(5, (apKpc / Math.max(1e-6, halfExt)) * imgSize * 0.5);
 
     ctx.save();
@@ -1181,32 +1409,34 @@ export class MultiMessengerModal {
     ctx.rect(imgX, imgY, imgSize, imgSize);
     ctx.clip();
 
-    // Locked beam aperture ring
-    ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 1.75;
-    ctx.beginPath();
-    ctx.arc(bxPx, byPx, apPx, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
-    ctx.lineWidth = 0.8;
-    ctx.beginPath();
-    ctx.arc(bxPx, byPx, apPx + 1.4, 0, Math.PI * 2);
-    ctx.stroke();
+    if (Number.isFinite(bxPx) && Number.isFinite(byPx) && Number.isFinite(apPx)) {
+      // Locked beam aperture ring
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.75;
+      ctx.beginPath();
+      ctx.arc(bxPx, byPx, apPx, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.55)';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.arc(bxPx, byPx, apPx + 1.4, 0, Math.PI * 2);
+      ctx.stroke();
 
-    // Beam center tick
-    ctx.strokeStyle = '#f8fafc';
-    ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    ctx.moveTo(bxPx - 4, byPx);
-    ctx.lineTo(bxPx + 4, byPx);
-    ctx.moveTo(bxPx, byPx - 4);
-    ctx.lineTo(bxPx, byPx + 4);
-    ctx.stroke();
+      // Beam center tick
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.moveTo(bxPx - 4, byPx);
+      ctx.lineTo(bxPx + 4, byPx);
+      ctx.moveTo(bxPx, byPx - 4);
+      ctx.lineTo(bxPx, byPx + 4);
+      ctx.stroke();
+    }
 
     // Synchronized live hover crosshair
-    if (this.hoverNorm) {
-      const hx = imgX + this.hoverNorm.nx * imgSize;
-      const hy = imgY + this.hoverNorm.ny * imgSize;
+    if (this.hoverNorm && Number.isFinite(this.hoverNorm.nx) && Number.isFinite(this.hoverNorm.ny)) {
+      const hx = imgX + clampFinite(this.hoverNorm.nx, 0, 1, 0.5) * imgSize;
+      const hy = imgY + clampFinite(this.hoverNorm.ny, 0, 1, 0.5) * imgSize;
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.55)';
       ctx.setLineDash([2, 3]);
       ctx.lineWidth = 1;
@@ -1227,7 +1457,7 @@ export class MultiMessengerModal {
     );
 
     // Scalebar in bottom-left corner of map (hidden when Planck18 WCS Grid dual scalebar is active)
-    if (!this.inspector.isWcsGridVisible()) {
+    if (!this.inspector.isWcsGridVisible() && rawHalfExt > 0) {
       const barKpc = halfExt >= 500 ? 500 : halfExt >= 100 ? 100 : halfExt >= 20 ? 20 : 5;
       const barPx = Math.max(16, Math.min(imgSize * 0.45, (barKpc / (2 * halfExt)) * imgSize));
       const sbX = imgX + 8;
@@ -1262,7 +1492,7 @@ export class MultiMessengerModal {
     const loDisp = cached.lo;
     const midDisp = mapData.diverging
       ? 0
-      : isHdr && this.stretch !== 'linear' && loDisp > 0 && hiDisp > loDisp
+      : isHdr && stretchMode !== 'linear' && loDisp > 0 && hiDisp > loDisp
         ? Math.sqrt(loDisp * hiDisp)
         : 0.5 * (loDisp + hiDisp);
 
@@ -1289,16 +1519,32 @@ export class MultiMessengerModal {
       }
       return;
     }
-    const half = this.bundle.half_extent_kpc;
-    const nx = this.hoverNorm ? this.hoverNorm.nx : (this.beamX / Math.max(1e-6, half) + 1) * 0.5;
-    const ny = this.hoverNorm ? this.hoverNorm.ny : (1 - this.beamY / Math.max(1e-6, half)) * 0.5;
+    const rawHalf = finiteOr(this.bundle.half_extent_kpc, 0);
+    const half = rawHalf > 0 ? rawHalf : 1;
+    const nx = clampFinite(
+      this.hoverNorm ? this.hoverNorm.nx : (finiteOr(this.beamX, 0) / Math.max(1e-6, half) + 1) * 0.5,
+      0,
+      1,
+      0.5,
+    );
+    const ny = clampFinite(
+      this.hoverNorm ? this.hoverNorm.ny : (1 - finiteOr(this.beamY, 0) / Math.max(1e-6, half)) * 0.5,
+      0,
+      1,
+      0.5,
+    );
     for (let i = 0; i < 4; i++) {
       const m = this.getPanelMap(i);
       const el = this.panelReadouts[i];
-      if (!m || !el) continue;
+      if (!el) continue;
+      if (!m || !isPositiveIntDim(m.width) || !isPositiveIntDim(m.height) || !m.values) {
+        el.textContent = 'N/A';
+        continue;
+      }
       const ix = Math.max(0, Math.min(m.width - 1, Math.floor(nx * m.width)));
       const iy = Math.max(0, Math.min(m.height - 1, Math.floor((1 - ny) * m.height)));
-      const val = m.values[iy * m.width + ix];
+      const valIdx = iy * m.width + ix;
+      const val = valIdx < m.values.length ? m.values[valIdx] : Number.NaN;
       const spec = MAP_CATALOG.find((c) => c.id === m.kind);
       const unit = spec?.shortUnit ?? m.unit;
       el.innerHTML = formatMathHtml(`${formatSci(val, 2)} ${unit === 'dimensionless' ? '' : unit}`.trim());
@@ -1308,10 +1554,10 @@ export class MultiMessengerModal {
   private drawSpectrum(): void {
     const canvas = this.specCanvasEl;
     const wrap = canvas?.parentElement;
-    if (!canvas || !wrap) return;
-    const w = Math.max(240, Math.floor(wrap.clientWidth));
-    const h = Math.max(180, Math.floor(wrap.clientHeight));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    if (this.destroyed || !canvas || !wrap) return;
+    const w = Math.max(240, Math.floor(finiteOr(wrap.clientWidth, 240)));
+    const h = Math.max(180, Math.floor(finiteOr(wrap.clientHeight, 180)));
+    const dpr = getCappedDpr();
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -1328,7 +1574,12 @@ export class MultiMessengerModal {
     ctx.fillRect(0, 0, w, h);
 
     const spec = this.spectrum;
-    if (!spec || spec.energy_kev.length < 2) {
+    if (
+      !spec ||
+      !Array.isArray(spec.energy_kev) ||
+      !Array.isArray(spec.flux) ||
+      spec.energy_kev.length < 2
+    ) {
       ctx.fillStyle = isLight ? '#5a6270' : '#8b95a7';
       ctx.font = `500 12px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -1346,26 +1597,38 @@ export class MultiMessengerModal {
 
     const eArr = spec.energy_kev;
     const fArr = spec.flux;
-    const intrArr = spec.intrinsic_flux;
-    const contArr = spec.continuum;
-    const eMin = eArr[0];
-    const eMax = eArr[eArr.length - 1];
-    const eSpan = Math.max(1e-9, eMax - eMin);
+    const intrArr = Array.isArray(spec.intrinsic_flux) ? spec.intrinsic_flux : [];
+    const contArr = Array.isArray(spec.continuum) ? spec.continuum : [];
+    const eMin = finiteOr(eArr[0], Number.NaN);
+    const eMax = finiteOr(eArr[eArr.length - 1], Number.NaN);
+    const eSpan = eMax - eMin;
+    if (!Number.isFinite(eMin) || !Number.isFinite(eMax) || !Number.isFinite(eSpan) || eSpan <= 0) {
+      ctx.fillStyle = isLight ? '#5a6270' : '#8b95a7';
+      ctx.font = `500 12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText('X-ray spectrum unavailable', w * 0.5, h * 0.5);
+      return;
+    }
 
     let yMaxInst = 0;
     let yMaxIntr = 0;
     for (let i = 0; i < fArr.length; i++) {
       if (Number.isFinite(fArr[i]) && fArr[i] > yMaxInst) yMaxInst = fArr[i];
+    }
+    for (let i = 0; i < intrArr.length; i++) {
       if (Number.isFinite(intrArr[i]) && intrArr[i] > yMaxIntr) yMaxIntr = intrArr[i];
     }
     const yPeak = yMaxInst > 0 ? yMaxInst : yMaxIntr > 0 ? yMaxIntr : 1;
     const yTop = yPeak * 1.15;
 
+    const instLabel = typeof spec.instrument_label === 'string' ? spec.instrument_label : String(spec.instrument);
+    const lineLabel = typeof spec.line_label === 'string' ? spec.line_label : String(spec.line_complex);
     canvas.setAttribute(
       'aria-label',
-      `${spec.instrument_label} (${spec.fwhm_ev.toFixed(1)} eV) spectrum of ${spec.line_label}, ` +
+      `${instLabel} (${safeFixed(spec.fwhm_ev, 1, 'N/A')} eV) spectrum of ${lineLabel}, ` +
         `peak ${formatSci(yPeak, 2)} erg s⁻¹ keV⁻¹, v_bulk ${formatSignedVel(spec.recovered_v_bulk_kms)}, ` +
-        `sigma_turb ${spec.recovered_sigma_turb_kms.toFixed(1)} km/s, T_sl ${spec.t_sl_kev.toFixed(2)} keV`,
+        `sigma_turb ${safeFixed(spec.recovered_sigma_turb_kms, 1, 'N/A')} km/s, T_sl ${safeFixed(spec.t_sl_kev, 2, 'N/A')} keV`,
     );
 
     const toX = (e: number) => padL + ((e - eMin) / eSpan) * plotW;
@@ -1399,31 +1662,49 @@ export class MultiMessengerModal {
     ctx.font = `600 10px ${UI_MONO}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
-    for (const m of spec.line_markers) {
+    const markers = Array.isArray(spec.line_markers) ? spec.line_markers : [];
+    for (const m of markers) {
+      if (!m || !Number.isFinite(m.obs_energy_kev)) continue;
       const mx = toX(m.obs_energy_kev);
       if (mx >= padL && mx <= padL + plotW) {
         ctx.beginPath();
         ctx.moveTo(mx, padT);
         ctx.lineTo(mx, padT + plotH);
         ctx.stroke();
-        ctx.fillText(m.label, mx, padT - 4);
+        ctx.fillText(typeof m.label === 'string' ? m.label : '', mx, padT - 4);
       }
     }
     ctx.restore();
+
+    const traceFiniteSeries = (ys: number[]) => {
+      ctx.beginPath();
+      let started = false;
+      const n = Math.min(eArr.length, ys.length);
+      for (let i = 0; i < n; i++) {
+        const eVal = eArr[i];
+        const yVal = ys[i];
+        if (!Number.isFinite(eVal) || !Number.isFinite(yVal)) {
+          started = false;
+          continue;
+        }
+        const x = toX(eVal);
+        const y = toY(yVal);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+    };
 
     // Thermal bremsstrahlung continuum baseline
     ctx.save();
     ctx.strokeStyle = isLight ? 'rgba(71, 85, 105, 0.55)' : 'rgba(148, 163, 184, 0.45)';
     ctx.setLineDash([2, 3]);
     ctx.lineWidth = 1.1;
-    ctx.beginPath();
-    for (let i = 0; i < eArr.length; i++) {
-      const x = toX(eArr[i]);
-      const y = toY(contArr[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    traceFiniteSeries(contArr);
     ctx.restore();
 
     // Intrinsic (un-convolved) line profile (clipped to plot box so narrow spikes do not squash CCD spectra)
@@ -1441,14 +1722,7 @@ export class MultiMessengerModal {
     ctx.strokeStyle = intrColor;
     ctx.setLineDash([4, 3]);
     ctx.lineWidth = 1.25;
-    ctx.beginPath();
-    for (let i = 0; i < eArr.length; i++) {
-      const x = toX(eArr[i]);
-      const y = toY(intrArr[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    traceFiniteSeries(intrArr);
     ctx.restore();
 
     // Convolved microcalorimeter instrument profile + soft gradient area fill
@@ -1463,26 +1737,33 @@ export class MultiMessengerModal {
     grad.addColorStop(0, isLight ? 'rgba(184, 110, 0, 0.24)' : 'rgba(245, 184, 65, 0.28)');
     grad.addColorStop(1, isLight ? 'rgba(184, 110, 0, 0.02)' : 'rgba(245, 184, 65, 0.01)');
 
+    const fillCount = Math.min(eArr.length, fArr.length);
+    let firstX: number | null = null;
+    let lastX: number | null = null;
     ctx.beginPath();
-    ctx.moveTo(toX(eArr[0]), padT + plotH);
-    for (let i = 0; i < eArr.length; i++) {
-      ctx.lineTo(toX(eArr[i]), toY(fArr[i]));
+    for (let i = 0; i < fillCount; i++) {
+      const eVal = eArr[i];
+      const fVal = fArr[i];
+      if (!Number.isFinite(eVal) || !Number.isFinite(fVal)) continue;
+      const x = toX(eVal);
+      const y = toY(fVal);
+      if (firstX === null) {
+        firstX = x;
+        ctx.moveTo(x, padT + plotH);
+      }
+      ctx.lineTo(x, y);
+      lastX = x;
     }
-    ctx.lineTo(toX(eArr[eArr.length - 1]), padT + plotH);
-    ctx.closePath();
-    ctx.fillStyle = grad;
-    ctx.fill();
+    if (firstX !== null && lastX !== null) {
+      ctx.lineTo(lastX, padT + plotH);
+      ctx.closePath();
+      ctx.fillStyle = grad;
+      ctx.fill();
+    }
 
     ctx.strokeStyle = primaryStroke;
     ctx.lineWidth = 2;
-    ctx.beginPath();
-    for (let i = 0; i < eArr.length; i++) {
-      const x = toX(eArr[i]);
-      const y = toY(fArr[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+    traceFiniteSeries(fArr);
 
     // Axes border
     ctx.strokeStyle = isLight ? 'rgba(17, 19, 24, 0.35)' : 'rgba(255, 255, 255, 0.24)';
@@ -1538,7 +1819,7 @@ export class MultiMessengerModal {
     ctx.fillStyle = primaryStroke;
     ctx.fillRect(legX, legY - 1.5, 12, 2.5);
     ctx.fillStyle = isLight ? '#1e293b' : '#e2e8f0';
-    ctx.fillText(`${spec.instrument_label} (${spec.fwhm_ev.toFixed(1)} eV)`, legX + 16, legY);
+    ctx.fillText(`${instLabel} (${safeFixed(spec.fwhm_ev, 1, 'N/A')} eV)`, legX + 16, legY);
 
     ctx.font = `500 9.5px ${UI_MONO}`;
     ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
@@ -1558,25 +1839,35 @@ export class MultiMessengerModal {
   }
 
   private renderMetrics(): void {
+    if (!this.metricsGridEl || !this.beamStripEl) return;
     const s = this.spectrum;
     const b = this.bundle;
 
     const vRec = s ? formatSignedVel(s.recovered_v_bulk_kms) : 'N/A';
     const vTrue = s ? `true ${formatSignedVel(s.true_v_bulk_kms)}` : '';
-    const sigRec = s ? `${s.recovered_sigma_turb_kms.toFixed(1)} km/s` : 'N/A';
-    const sigTrue = s ? `true ${s.true_sigma_turb_kms.toFixed(1)} km/s` : '';
-    const tslVal = s ? `${s.t_sl_kev.toFixed(2)} keV` : b ? `${b.t_sl_global_kev.toFixed(2)} keV` : 'N/A';
-    const tmwSub = s ? `T_mw ${s.t_mw_kev.toFixed(2)} keV` : '';
+    const sigRec = s && Number.isFinite(s.recovered_sigma_turb_kms) ? `${s.recovered_sigma_turb_kms.toFixed(1)} km/s` : 'N/A';
+    const sigTrue = s && Number.isFinite(s.true_sigma_turb_kms) ? `true ${s.true_sigma_turb_kms.toFixed(1)} km/s` : '';
+    const tslVal =
+      s && Number.isFinite(s.t_sl_kev)
+        ? `${s.t_sl_kev.toFixed(2)} keV`
+        : b && Number.isFinite(b.t_sl_global_kev)
+          ? `${b.t_sl_global_kev.toFixed(2)} keV`
+          : 'N/A';
+    const tmwSub = s && Number.isFinite(s.t_mw_kev) ? `T_mw ${s.t_mw_kev.toFixed(2)} keV` : '';
     const lxVal = b ? `${formatSci(b.lx_soft_erg_s, 2)} erg/s` : s ? `${formatSci(s.lx_soft_erg_s, 2)} erg/s` : 'N/A';
     const lxHardSub = b ? `2-10 keV: ${formatSci(b.lx_hard_erg_s, 2)}` : '';
     const y500Val = b ? `${formatSci(b.y500_kpc2, 2)} kpc²` : 'N/A';
-    const r500Sub = b ? `R₅₀₀ = ${Math.round(b.r500_kpc)} kpc` : '';
-    const beamPos = `(${Math.round(this.beamX)}, ${Math.round(this.beamY)}) kpc`;
+    const r500Sub = b && Number.isFinite(b.r500_kpc) ? `R₅₀₀ = ${Math.round(b.r500_kpc)} kpc` : '';
+    const beamPos = `(${Math.round(finiteOr(this.beamX, 0))}, ${Math.round(finiteOr(this.beamY, 0))}) kpc`;
+    const expFactor = s?.aperture_expansion_factor;
     const expTag =
-      s?.aperture_expansion_factor && s.aperture_expansion_factor > 1.01
-        ? ` (${s.aperture_expansion_factor.toFixed(2)}×)`
+      typeof expFactor === 'number' && Number.isFinite(expFactor) && expFactor > 1.01
+        ? ` (${expFactor.toFixed(2)}×)`
         : '';
-    const beamSub = s ? `r = ${Math.round(s.aperture_kpc)} kpc${expTag}, ${s.beam_cells} cells` : '';
+    const beamSub =
+      s && Number.isFinite(s.aperture_kpc) && Number.isFinite(s.beam_cells)
+        ? `r = ${Math.round(s.aperture_kpc)} kpc${expTag}, ${s.beam_cells} cells`
+        : '';
 
     this.metricsGridEl.innerHTML = `
       <div class="mm-metric-card">
@@ -1617,7 +1908,7 @@ export class MultiMessengerModal {
         <span class="mm-beam-chip"><span>RM</span><strong>${formatMathHtml(`${formatSci(s.beam_rm_rad_m2, 2)} rad m^-2`)}</strong></span>
         <span class="mm-beam-chip"><span>${formatMathHtml('y')}</span><strong>${formatMathHtml(formatSci(s.beam_compton_y, 2))}</strong></span>
         <span class="mm-beam-chip"><span>${formatMathHtml('ΔT_kSZ')}</span><strong>${formatMathHtml(`${formatSci(s.beam_ksz_dt_uk, 2)} μK`)}</strong></span>
-        <span class="mm-beam-chip"><span>${formatMathHtml('T_sl')}</span><strong>${s.t_sl_kev.toFixed(2)} keV</strong></span>
+        <span class="mm-beam-chip"><span>${formatMathHtml('T_sl')}</span><strong>${safeFixed(s.t_sl_kev, 2, 'N/A')} keV</strong></span>
       `;
     } else {
       this.beamStripEl.textContent = 'Click any sky map pixel to extract beam multi-messenger observables.';
@@ -1625,16 +1916,22 @@ export class MultiMessengerModal {
   }
 
   destroy(): void {
-    this.mapAbort?.abort();
-    this.mapAbort = null;
-    this.specAbort?.abort();
-    this.specAbort = null;
+    this.destroyed = true;
+    this.openState = false;
+    this.cancelPendingWork();
+    this.clearFitsRevokeTimers();
+    this.el.setAttribute('aria-hidden', 'true');
+    this.el.classList.remove('open');
+    this._unbindBackdropGuard?.();
+    this._unbindBackdropGuard = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.detachCanvases.forEach((fn) => fn());
     this.detachCanvases = [];
     this.inspector.destroy();
     this.ro?.disconnect();
+    this.ro = null;
     this.unsubStore?.();
+    this.unsubStore = null;
   }
 }

@@ -1,8 +1,9 @@
 import '../styles/archive-collector-modal.css';
 import { API_BASE } from '../api/client';
-import { escapeCsvCell, triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
+import { escapeCsvCell, sanitizeExportFilename, triggerBlobDownload as triggerDownload } from '../lib/exportUtils';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
@@ -175,7 +176,15 @@ interface GalaxyQsoCrossmatchResult {
  * error bodies instead of throwing a raw SyntaxError from `resp.json()`.
  */
 export async function readJsonResponse<T>(resp: Response): Promise<T> {
-  const text = await resp.text();
+  let text = '';
+  try {
+    text = await resp.text();
+  } catch (err) {
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    throw err instanceof Error ? err : new Error(`Unable to read archive API response (HTTP ${resp.status})`);
+  }
   let parsed: unknown = null;
   if (text.trim().length > 0) {
     try {
@@ -190,7 +199,7 @@ export async function readJsonResponse<T>(resp: Response): Promise<T> {
       typeof parsed === 'object' &&
       'error' in parsed &&
       typeof (parsed as { error?: unknown }).error === 'string'
-        ? (parsed as { error: string }).error.trim()
+        ? (parsed as { error: string }).error.trim().slice(0, 500)
         : '';
     throw new Error(apiErr || text.trim().slice(0, 240) || `HTTP ${resp.status}`);
   }
@@ -202,21 +211,105 @@ export async function readJsonResponse<T>(resp: Response): Promise<T> {
 
 /** Circular mean right ascension in [0, 360) deg, safe across the RA = 0/360 wraparound. */
 export function computeCircularMeanRaDeg(rasDeg: number[]): number {
-  if (rasDeg.length === 0) return 0;
+  if (!Array.isArray(rasDeg) || rasDeg.length === 0) return 0;
   let sumSin = 0;
   let sumCos = 0;
+  let count = 0;
   for (const ra of rasDeg) {
+    if (typeof ra !== 'number' || !Number.isFinite(ra)) continue;
     const rad = (ra * Math.PI) / 180;
     sumSin += Math.sin(rad);
     sumCos += Math.cos(rad);
+    count += 1;
   }
+  if (count === 0 || (Math.abs(sumSin) < 1e-12 && Math.abs(sumCos) < 1e-12)) return 0;
   const meanDeg = (Math.atan2(sumSin, sumCos) * 180) / Math.PI;
   return ((meanDeg % 360) + 360) % 360;
 }
 
 /** Signed RA offset (ra - ra0) wrapped into [-180, +180) deg. */
 export function wrapRaDeltaDeg(raDeg: number, ra0Deg: number): number {
+  if (!Number.isFinite(raDeg) || !Number.isFinite(ra0Deg)) return 0;
   return ((((raDeg - ra0Deg + 540) % 360) + 360) % 360) - 180;
+}
+
+/** Normalize an export slug to lowercase ASCII alphanumerics and single hyphens. */
+export function sanitizeArchiveSlug(raw: string | null | undefined, fallback = 'tap-archive'): string {
+  const cleaned = String(raw ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64)
+    .replace(/-+$/g, '');
+  return cleaned || fallback;
+}
+
+export const DEFAULT_OBS_ARCHIVE_HOSTS: readonly string[] = [
+  'skyserver.sdss.org',
+  'dr17.sdss.org',
+  'data.sdss.org',
+  'mast.stsci.edu',
+  'archive.stsci.edu',
+  'archive.eso.org',
+  'dataportal.eso.org',
+  'koa.ipac.caltech.edu',
+];
+
+/**
+ * Validate a custom observed-spectrum archive URL against the strict HTTPS,
+ * no-credentials, standard-port, and host-allowlist policy.
+ */
+export function validateObsArchiveUrl(
+  raw: string,
+  allowlistedHosts: readonly string[] = DEFAULT_OBS_ARCHIVE_HOSTS,
+): { ok: true; url: string } | { ok: false; error: string } {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Archive URL must not be empty.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Invalid archive URL.' };
+  }
+  if (parsed.protocol !== 'https:') {
+    return { ok: false, error: 'Only HTTPS archive URLs are allowed.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Archive URL must not contain embedded credentials.' };
+  }
+  if (parsed.port && parsed.port !== '443') {
+    return { ok: false, error: `Non-standard HTTPS port ${parsed.port} is forbidden.` };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  if (!host) {
+    return { ok: false, error: 'Archive URL is missing a host.' };
+  }
+  const normalizedAllowlist = allowlistedHosts
+    .map((h) => String(h ?? '').trim().toLowerCase().replace(/\.+$/, ''))
+    .filter(Boolean);
+  if (normalizedAllowlist.length === 0) {
+    return { ok: false, error: 'HTTPS archive host allowlist is empty.' };
+  }
+  if (!normalizedAllowlist.includes(host)) {
+    return { ok: false, error: `Host "${host}" is not on the HTTPS archive allowlist.` };
+  }
+  // Normalize hostname (strip trailing dot / uppercase) so returned URL matches backend host check.
+  parsed.hostname = host;
+  return { ok: true, url: parsed.toString() };
+}
+
+function safeFinite(val: unknown, fallback = 0): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function fmtFixed(val: unknown, digits: number, fallback = '—'): string {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : fallback;
+}
+
+function clampFinite(val: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, val));
 }
 
 interface ArchiveIngestResponse {
@@ -239,13 +332,22 @@ function fmtCell(val: unknown): string {
     }
     return Number.isInteger(val) ? String(val) : val.toFixed(4).replace(/\.?0+$/, '');
   }
-  return String(val);
+  if (typeof val === 'symbol') return '—';
+  try {
+    return String(val);
+  } catch {
+    return '—';
+  }
 }
 
 export function tableToCsv(table: TapTableResult): string {
-  const cols = table.columns.map((c) => c.name);
+  const columns = Array.isArray(table?.columns) ? table.columns : [];
+  const rows = Array.isArray(table?.rows) ? table.rows : [];
+  if (columns.length === 0) return '';
+  const cols = columns.map((c) => c.name);
   const lines = [cols.map((c) => escapeCsvCell(c)).join(',')];
-  for (const row of table.rows) {
+  for (const row of rows) {
+    if (!row || typeof row !== 'object') continue;
     lines.push(cols.map((c) => escapeCsvCell(row[c] as string | number | boolean | null | undefined)).join(','));
   }
   return `${lines.join('\n')}\n`;
@@ -315,6 +417,11 @@ export class ArchiveCollectorModal {
   private opAborts = new Map<string, AbortController>();
   private opGenerations = new Map<string, number>();
   private focusTrap!: ModalFocusTrap;
+  private destroyed = false;
+  private backdropGuardCleanup: (() => void) | null = null;
+  private shellAbort: AbortController | null = null;
+  private pendingFocusRaf: number | null = null;
+  private pendingDrawRaf: number | null = null;
 
   private bodyEl!: HTMLElement;
   private statusEl!: HTMLElement;
@@ -330,7 +437,9 @@ export class ArchiveCollectorModal {
 
     this.renderShell();
     const card = this.el.querySelector<HTMLElement>('.arch-card');
-    this.focusTrap = new ModalFocusTrap(card ?? this.el);
+    this.focusTrap = new ModalFocusTrap(card ?? this.el, {
+      onEscape: () => this.close(),
+    });
   }
 
   private renderShell(): void {
@@ -364,55 +473,65 @@ export class ArchiveCollectorModal {
         <div class="arch-tabs" role="tablist" aria-label="Archive Collector sections">
           <button
             type="button"
+            id="cgs-arch-tab-cone"
             class="arch-tab active"
             role="tab" tabindex="0"
             data-arch-tab="cone"
             aria-selected="true"
+            aria-controls="cgs-arch-tabpanel"
             data-tip-title="Cone Search & Presets"
             data-tip="Query SIMBAD, VizieR, MAST, Gaia DR3, or NED around ICRS (RA, Dec, radius) or launch 6 curated CGM/JWST presets."
           >1. Cone Search &amp; Presets</button>
           <button
             type="button"
+            id="cgs-arch-tab-adql"
             class="arch-tab"
             role="tab" tabindex="-1"
             data-arch-tab="adql"
             aria-selected="false"
+            aria-controls="cgs-arch-tabpanel"
             data-tip-title="ADQL Query"
             data-tip="Write and execute read-only IVOA ADQL SELECT queries with automatic SQL injection protection."
           >2. ADQL Query</button>
           <button
             type="button"
+            id="cgs-arch-tab-crossmatch"
             class="arch-tab"
             role="tab" tabindex="-1"
             data-arch-tab="crossmatch"
             aria-selected="false"
+            aria-controls="cgs-arch-tabpanel"
             data-tip-title="Galaxy–QSO Pair Cross-Match"
             data-tip="Compute Planck18 impact parameters ρ [kpc], ρ/R₂₀₀, and absorber velocity offsets Δv [km s⁻¹]."
           >3. Galaxy–QSO Pair Cross-Match</button>
           <button
             type="button"
+            id="cgs-arch-tab-cache"
             class="arch-tab"
             role="tab" tabindex="-1"
             data-arch-tab="cache"
             aria-selected="false"
+            aria-controls="cgs-arch-tabpanel"
             data-tip-title="Cached Datasets & Ingest"
             data-tip="Inspect SHA-256 disk-cached TAP tables, ingest into CGS Scaling Explorer, export VOTable/CSV, and copy ADS BibTeX."
           >4. Cached Datasets &amp; Ingest</button>
           <button
             type="button"
+            id="cgs-arch-tab-spectra"
             class="arch-tab"
             role="tab" tabindex="-1"
             data-arch-tab="spectra"
             aria-selected="false"
+            aria-controls="cgs-arch-tabpanel"
             data-tip-title="Fetch Observed Spectrum"
             data-tip="Fetch public quasar/galaxy absorption spectra from MAST (HST/COS), KOA (Keck HIRES), ESO (VLT UVES), and SDSS DR17 directly into the 1D Spectra workspace."
           >5. Fetch Observed Spectrum</button>
         </div>
 
-        <div class="arch-body" data-slot="body"></div>
+        <div id="cgs-arch-tabpanel" class="arch-body" role="tabpanel" aria-labelledby="cgs-arch-tab-cone" data-slot="body"></div>
 
         <div class="arch-footer">
-          <span data-slot="status">Ready to query curated IVOA TAP archives.</span>
+          <span data-slot="status" role="status" aria-live="polite">Ready to query curated IVOA TAP archives.</span>
           <span>Planck18 Flat &Lambda;CDM, Read-Only ADQL, SHA-256 Disk Cache</span>
         </div>
       </div>
@@ -421,24 +540,60 @@ export class ArchiveCollectorModal {
     this.bodyEl = this.el.querySelector<HTMLElement>('[data-slot="body"]')!;
     this.statusEl = this.el.querySelector<HTMLElement>('[data-slot="status"]')!;
 
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
-
-    this.el.querySelector<HTMLButtonElement>('[data-action="close"]')?.addEventListener('click', () => {
+    this.backdropGuardCleanup?.();
+    this.backdropGuardCleanup = bindBackdropClickGuard(this.el, () => {
       this.close();
     });
 
+    this.shellAbort?.abort();
+    this.shellAbort = new AbortController();
+    const signal = this.shellAbort.signal;
+
+    this.el.querySelector<HTMLButtonElement>('[data-action="close"]')?.addEventListener(
+      'click',
+      () => {
+        this.close();
+      },
+      { signal },
+    );
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-arch-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tab = btn.dataset.archTab as ArchiveCollectorTabId;
-        if (tab && tab !== this.activeTab) {
-          uisfx.play('select');
-          this.setTab(tab);
-        }
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          const tab = btn.dataset.archTab as ArchiveCollectorTabId;
+          if (tab && tab !== this.activeTab) {
+            uisfx.play('select');
+            this.setTab(tab);
+          }
+        },
+        { signal },
+      );
+    });
+  }
+
+  private cancelPendingRafs(): void {
+    if (typeof cancelAnimationFrame === 'function') {
+      if (this.pendingFocusRaf !== null) {
+        cancelAnimationFrame(this.pendingFocusRaf);
+      }
+      if (this.pendingDrawRaf !== null) {
+        cancelAnimationFrame(this.pendingDrawRaf);
+      }
+    }
+    this.pendingFocusRaf = null;
+    this.pendingDrawRaf = null;
+  }
+
+  private scheduleCrossmatchDraw(): void {
+    if (typeof requestAnimationFrame !== 'function') return;
+    if (this.pendingDrawRaf !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pendingDrawRaf);
+    }
+    this.pendingDrawRaf = requestAnimationFrame(() => {
+      this.pendingDrawRaf = null;
+      if (this.destroyed || !this.openState || this.activeTab !== 'crossmatch') return;
+      this.drawCrossmatchCanvases();
     });
   }
 
@@ -447,6 +602,7 @@ export class ArchiveCollectorModal {
   }
 
   open(tab?: ArchiveCollectorTabId): void {
+    if (this.destroyed) return;
     if (!this.el.isConnected && typeof document !== 'undefined' && document.body) {
       document.body.appendChild(this.el);
     }
@@ -460,15 +616,23 @@ export class ArchiveCollectorModal {
     uisfx.play('popover-open');
     this.syncTabs();
     this.renderBody();
-    requestAnimationFrame(() => {
-      this.el.querySelector<HTMLElement>('.arch-card')?.focus({ preventScroll: true });
-    });
+    if (typeof requestAnimationFrame === 'function') {
+      if (this.pendingFocusRaf !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.pendingFocusRaf);
+      }
+      this.pendingFocusRaf = requestAnimationFrame(() => {
+        this.pendingFocusRaf = null;
+        if (this.destroyed || !this.openState) return;
+        this.el.querySelector<HTMLElement>('.arch-card')?.focus({ preventScroll: true });
+      });
+    }
     void this.bootstrapData();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts: { silent?: boolean } = {}): void {
     this._unbindRovingTablists();
+    this.cancelPendingRafs();
     if (!this.openState) return;
     this.openState = false;
     this.abortAllOps();
@@ -482,8 +646,17 @@ export class ArchiveCollectorModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.cancelPendingRafs();
     this._unbindRovingTablists();
     this.abortAllOps();
+    this.openState = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    this.backdropGuardCleanup?.();
+    this.backdropGuardCleanup = null;
+    this.shellAbort?.abort();
+    this.shellAbort = null;
     this.focusTrap.destroy();
     this.el.remove();
   }
@@ -554,7 +727,7 @@ export class ArchiveCollectorModal {
     }
     this.opAborts.clear();
     this.busyOps.clear();
-    for (const key of Array.from(this.opGenerations.keys())) {
+    for (const key of this.opGenerations.keys()) {
       this.opGenerations.set(key, (this.opGenerations.get(key) ?? 0) + 1);
     }
     this.busyGeneration += 1;
@@ -569,7 +742,7 @@ export class ArchiveCollectorModal {
       if (!this.crossmatchResult) {
         void this.runCrossmatch();
       } else {
-        requestAnimationFrame(() => this.drawCrossmatchCanvases());
+        this.scheduleCrossmatchDraw();
       }
     } else if (tab === 'cache') {
       void this.refreshProviders();
@@ -582,18 +755,20 @@ export class ArchiveCollectorModal {
 
   private syncTabs(): void {
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-arch-tab]')), (btn) => btn.dataset.archTab === this.activeTab);
+    this.bodyEl?.setAttribute('aria-labelledby', `cgs-arch-tab-${this.activeTab}`);
   }
 
   private async bootstrapData(): Promise<void> {
+    if (this.destroyed || !this.openState) return;
     if (this.activeTab === 'spectra' && this.obsTargets.length === 0) {
       await this.refreshObsCatalog();
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState) return;
     }
     if (this.providers.length === 0) {
       await this.refreshProviders();
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState) return;
     }
-    if (!this.activeTable && this.activeTab !== 'spectra' && this.openState) {
+    if (!this.activeTable && this.activeTab !== 'spectra' && this.openState && !this.destroyed) {
       // Auto-load initial COS-Halos sample via offline mirror for immediate zero-wait inspection
       await this.runConeSearch({ forceOfflineOnInitial: true });
     }
@@ -612,8 +787,8 @@ export class ArchiveCollectorModal {
       if (!this.isOpCurrent('obsCatalog', gen, controller)) return;
       const data = await readJsonResponse<ObsArchiveCatalogResponse>(resp);
       if (!this.isOpCurrent('obsCatalog', gen, controller)) return;
-      this.obsTargets = data.targets ?? [];
-      this.obsAllowlistedHosts = data.allowlisted_hosts ?? [];
+      this.obsTargets = Array.isArray(data.targets) ? data.targets : [];
+      this.obsAllowlistedHosts = Array.isArray(data.allowlisted_hosts) ? data.allowlisted_hosts : [];
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('obsCatalog', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Unable to reach /api/obs-archive/catalog';
@@ -625,9 +800,22 @@ export class ArchiveCollectorModal {
   }
 
   private async fetchObsSpectrum(opts: { targetId?: string; url?: string }): Promise<void> {
+    let validatedUrl: string | null = null;
+    if (!opts.targetId && opts.url !== undefined) {
+      const allowlist =
+        this.obsAllowlistedHosts.length > 0 ? this.obsAllowlistedHosts : DEFAULT_OBS_ARCHIVE_HOSTS;
+      const check = validateObsArchiveUrl(opts.url, allowlist);
+      if (!check.ok) {
+        this.errorMsg = check.error;
+        if (this.statusEl) this.statusEl.textContent = 'Invalid archive URL';
+        this.renderBody();
+        return;
+      }
+      validatedUrl = check.url;
+    }
     const { controller, gen, busyGen } = this.beginOp('obsSpectrum', { setsBusy: true });
     this.errorMsg = null;
-    this.statusEl.textContent = 'Fetching observed 1D spectrum...';
+    if (this.statusEl) this.statusEl.textContent = 'Fetching observed 1D spectrum...';
     this.renderBody();
     try {
       const body: Record<string, unknown> = {
@@ -635,10 +823,11 @@ export class ArchiveCollectorModal {
       };
       if (opts.targetId) {
         body.target_id = opts.targetId;
-      } else if (opts.url) {
-        body.url = opts.url.trim();
-        body.z_abs = this.obsCustomZAbs;
-        body.rest_wavelength_a = this.obsCustomRestWave;
+      } else if (validatedUrl) {
+        body.url = validatedUrl;
+        body.z_abs = clampFinite(safeFinite(this.obsCustomZAbs, 0), 0, 14);
+        const rawWave = safeFinite(this.obsCustomRestWave, 1215.6701);
+        body.rest_wavelength_a = rawWave > 10 ? Math.min(100000, rawWave) : 1215.6701;
       }
       const resp = await fetch(`${API_BASE}/api/obs-archive/fetch`, {
         method: 'POST',
@@ -649,12 +838,15 @@ export class ArchiveCollectorModal {
       const data = await readJsonResponse<ObsArchiveSpectrumPayload>(resp);
       if (!this.isOpCurrent('obsSpectrum', gen, controller)) return;
       this.obsFetchedSpectrum = data;
-      this.statusEl.textContent = `Loaded ${data.name} (${data.spectrum.n_pixels} px, ${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
+      const nPx = safeFinite(data.spectrum?.n_pixels, 0);
+      if (this.statusEl) {
+        this.statusEl.textContent = `Loaded ${data.name} (${nPx} px, ${data.source_mode}, ${fmtFixed(data.elapsed_ms, 1, '0.0')} ms)`;
+      }
       this.opts.onLoadObservedSpectrum?.(data);
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('obsSpectrum', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Observed spectrum fetch failed';
-      this.statusEl.textContent = 'Spectrum fetch error';
+      if (this.statusEl) this.statusEl.textContent = 'Spectrum fetch error';
     } finally {
       if (this.finishOp('obsSpectrum', controller, gen, busyGen)) {
         this.renderBody();
@@ -675,12 +867,12 @@ export class ArchiveCollectorModal {
       if (!this.isOpCurrent('providers', gen, controller)) return;
       const data = await readJsonResponse<ArchiveProvidersResponse>(resp);
       if (!this.isOpCurrent('providers', gen, controller)) return;
-      this.providers = data.providers ?? [];
-      this.presets = data.presets ?? [];
-      this.cachedDatasets = data.cached_datasets ?? [];
-      this.cacheDir = data.cache_dir ?? '';
-      this.ingestedCount = data.ingested_survey_count ?? 0;
-      if (!this.adqlText && this.presets.length > 0) {
+      this.providers = Array.isArray(data.providers) ? data.providers : [];
+      this.presets = Array.isArray(data.presets) ? data.presets : [];
+      this.cachedDatasets = Array.isArray(data.cached_datasets) ? data.cached_datasets : [];
+      this.cacheDir = typeof data.cache_dir === 'string' ? data.cache_dir : '';
+      this.ingestedCount = safeFinite(data.ingested_survey_count, 0);
+      if (!this.adqlText && this.presets.length > 0 && typeof this.presets[0]?.adql === 'string') {
         this.adqlText = this.presets[0].adql;
       }
     } catch (err) {
@@ -734,11 +926,15 @@ export class ArchiveCollectorModal {
       const data = await readJsonResponse<TapTableResult>(resp);
       if (!this.isOpCurrent('coneSearch', gen, controller)) return;
       this.activeTable = data;
-      this.adqlText = data.adql;
-      this.ingestName = data.title;
+      if (typeof data.adql === 'string') {
+        this.adqlText = data.adql;
+      }
+      if (typeof data.title === 'string' && data.title) {
+        this.ingestName = data.title;
+      }
       this.crossmatchResult = null;
       this.lastIngest = null;
-      this.statusEl.textContent = `Loaded ${data.row_count} rows from ${data.provider_name} (${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
+      this.statusEl.textContent = `Loaded ${safeFinite(data.row_count, 0)} rows from ${data.provider_name} (${data.source_mode}, ${fmtFixed(data.elapsed_ms, 1, '0.0')} ms)`;
       await this.refreshProviders();
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('coneSearch', gen, controller)) return;
@@ -752,6 +948,12 @@ export class ArchiveCollectorModal {
   }
 
   private async runAdqlQuery(): Promise<void> {
+    if (typeof this.adqlText !== 'string' || !this.adqlText.trim()) {
+      this.errorMsg = 'Enter a read-only ADQL SELECT query first.';
+      if (this.statusEl) this.statusEl.textContent = 'ADQL query is empty';
+      this.renderBody();
+      return;
+    }
     const { controller, gen, busyGen } = this.beginOp('adql', {
       setsBusy: true,
       supersede: ['coneSearch'],
@@ -777,7 +979,7 @@ export class ArchiveCollectorModal {
       this.activeTable = data;
       this.crossmatchResult = null;
       this.lastIngest = null;
-      this.statusEl.textContent = `ADQL returned ${data.row_count} rows (${data.source_mode}, ${data.elapsed_ms.toFixed(1)} ms)`;
+      this.statusEl.textContent = `ADQL returned ${safeFinite(data.row_count, 0)} rows (${data.source_mode}, ${fmtFixed(data.elapsed_ms, 1, '0.0')} ms)`;
       await this.refreshProviders();
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('adql', gen, controller)) return;
@@ -801,7 +1003,7 @@ export class ArchiveCollectorModal {
         max_dv_kms: this.maxDvKms,
         allow_associated: this.allowAssociated,
       };
-      if (this.activeTable && this.activeTable.rows.length > 0) {
+      if (this.activeTable && Array.isArray(this.activeTable.rows) && this.activeTable.rows.length > 0) {
         body.rows = this.activeTable.rows;
       } else {
         body.preset_id = this.selectedPresetId ?? 'cos_halos_pairs';
@@ -816,18 +1018,22 @@ export class ArchiveCollectorModal {
       if (!this.isOpCurrent('crossmatch', gen, controller)) return;
       this.crossmatchResult = data;
       this.lastIngest = null;
+      const pairCount = safeFinite(data.pair_count, Array.isArray(data.pairs) ? data.pairs.length : 0);
+      const totalMatched = safeFinite(data.total_matched_pairs, pairCount);
       const truncSuffix = data.truncated
-        ? ` (showing ${data.pair_count} of ${data.total_matched_pairs ?? data.pair_count} matched)`
+        ? ` (showing ${pairCount} of ${totalMatched} matched)`
         : '';
-      this.statusEl.textContent = `Matched ${data.pair_count} Galaxy–QSO pairs (${data.inner_cgm_count} within R₂₀₀)${truncSuffix}`;
+      if (this.statusEl) {
+        this.statusEl.textContent = `Matched ${pairCount} Galaxy–QSO pairs (${safeFinite(data.inner_cgm_count, 0)} within R₂₀₀)${truncSuffix}`;
+      }
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('crossmatch', gen, controller)) return;
       this.errorMsg = err instanceof Error ? err.message : 'Cross-match failed';
-      this.statusEl.textContent = 'Cross-match requires both galaxies and background QSOs';
+      if (this.statusEl) this.statusEl.textContent = 'Cross-match requires both galaxies and background QSOs';
     } finally {
       if (this.finishOp('crossmatch', controller, gen, busyGen)) {
         this.renderBody();
-        requestAnimationFrame(() => this.drawCrossmatchCanvases());
+        this.scheduleCrossmatchDraw();
       }
     }
   }
@@ -846,7 +1052,7 @@ export class ArchiveCollectorModal {
         bibtex: this.activeTable?.bibtex,
         ion: this.ingestIon,
       };
-      if (usePairs && this.crossmatchResult && this.crossmatchResult.pairs.length > 0) {
+      if (usePairs && this.crossmatchResult && Array.isArray(this.crossmatchResult.pairs) && this.crossmatchResult.pairs.length > 0) {
         payload.pairs = this.crossmatchResult.pairs;
       } else if (this.activeTable) {
         payload.table = this.activeTable;
@@ -863,13 +1069,14 @@ export class ArchiveCollectorModal {
       const data = await readJsonResponse<ArchiveIngestResponse>(resp);
       if (!this.isOpCurrent('ingest', gen, controller)) return null;
       this.lastIngest = data;
-      this.ingestedCount = data.total_custom_surveys;
-      this.statusEl.textContent = `Ingested "${data.survey_name}" (${data.points_ingested} points) into CGS Observational Surveys`;
+      this.ingestedCount = safeFinite(data.total_custom_surveys, this.ingestedCount);
+      const pointsIngested = safeFinite(data.points_ingested, 0);
+      this.statusEl.textContent = `Ingested "${data.survey_name}" (${pointsIngested} points) into CGS Observational Surveys`;
       this.opts.onNotify?.(
         `Ingested ${data.survey_name}`,
-        `${data.points_ingested} measurements ready in Scaling Explorer & Observational Overlays`,
+        `${pointsIngested} measurements ready in Scaling Explorer & Observational Overlays`,
       );
-      this.opts.onIngested?.(data.survey_id, data.survey_name, data.points_ingested);
+      this.opts.onIngested?.(data.survey_id, data.survey_name, pointsIngested);
       return data;
     } catch (err) {
       if (this.isAbortErr(err, controller) || !this.isOpCurrent('ingest', gen, controller)) return null;
@@ -889,18 +1096,20 @@ export class ArchiveCollectorModal {
       const res = await this.ingestActiveDataset(Boolean(this.crossmatchResult));
       xml = res?.votable_xml;
     }
-    if (!xml) return;
-    const slug = (this.ingestName || 'tap-archive').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    triggerDownload(new Blob([xml], { type: 'application/x-votable+xml' }), `${slug}.votable.xml`);
-    this.opts.onNotify?.('Exported IVOA VOTable XML', `${slug}.votable.xml`);
+    if (!xml || this.destroyed) return;
+    const slug = sanitizeArchiveSlug(this.ingestName, 'tap-archive');
+    const filename = sanitizeExportFilename(`${slug}.votable.xml`, 'tap-archive.votable.xml');
+    triggerDownload(new Blob([xml], { type: 'application/x-votable+xml' }), filename);
+    this.opts.onNotify?.('Exported IVOA VOTable XML', filename);
   }
 
   private exportCsv(): void {
     const csv = this.lastIngest?.csv || (this.activeTable ? tableToCsv(this.activeTable) : '');
     if (!csv) return;
-    const slug = (this.ingestName || 'tap-archive').toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    triggerDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `${slug}.csv`);
-    this.opts.onNotify?.('Exported CSV table', `${slug}.csv`);
+    const slug = sanitizeArchiveSlug(this.ingestName, 'tap-archive');
+    const filename = sanitizeExportFilename(`${slug}.csv`, 'tap-archive.csv');
+    triggerDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), filename);
+    this.opts.onNotify?.('Exported CSV table', filename);
   }
 
   private async copyBibtex(): Promise<void> {
@@ -910,15 +1119,29 @@ export class ArchiveCollectorModal {
       this.providers.find((p) => p.id === this.selectedProviderId)?.bibtex ||
       '';
     if (!bib) return;
-    await copyTextToClipboard(bib);
-    this.opts.onNotify?.('Copied ADS BibTeX', 'Ready to paste into your ApJ / MNRAS .bib file');
+    try {
+      const ok = await copyTextToClipboard(bib);
+      if (this.destroyed) return;
+      if (ok) {
+        if (this.statusEl) this.statusEl.textContent = 'Copied ADS BibTeX to clipboard.';
+        this.opts.onNotify?.('Copied ADS BibTeX', 'Ready to paste into your ApJ / MNRAS .bib file');
+      } else {
+        if (this.statusEl) this.statusEl.textContent = 'Clipboard copy unavailable; copy BibTeX from the citation box.';
+        this.opts.onNotify?.('BibTeX copy unavailable', 'Copy directly from the citation box');
+      }
+    } catch {
+      if (this.destroyed) return;
+      if (this.statusEl) this.statusEl.textContent = 'Clipboard copy unavailable; copy BibTeX from the citation box.';
+      this.opts.onNotify?.('BibTeX copy unavailable', 'Copy directly from the citation box');
+    }
   }
 
   private renderResultTable(table: TapTableResult | null): string {
     if (!table) {
       return `<div class="arch-notice">Run a cone search or click any preset above to query observational rows.</div>`;
     }
-    const cols = table.columns.slice(0, 10);
+    const cols = (Array.isArray(table.columns) ? table.columns : []).slice(0, 10);
+    const rows = (Array.isArray(table.rows) ? table.rows : []).slice(0, 80);
     const modeLabel =
       table.source_mode === 'live_tap'
         ? 'Live TAP'
@@ -932,8 +1155,8 @@ export class ArchiveCollectorModal {
           <div class="arch-actions-group">
             <h3 class="arch-section-title">${escapeHtml(table.title)}</h3>
             <span class="arch-badge ${table.source_mode === 'live_tap' ? 'ok' : ''}">${escapeHtml(modeLabel)}</span>
-            <span class="arch-subtitle">${table.row_count} rows</span>
-            <span class="arch-badge">${table.elapsed_ms.toFixed(1)} ms</span>
+            <span class="arch-subtitle">${safeFinite(table.row_count, rows.length)} rows</span>
+            <span class="arch-badge">${fmtFixed(table.elapsed_ms, 1, '0.0')} ms</span>
           </div>
           <div class="arch-actions-group">
             <button type="button" class="arch-btn primary" data-action="go-crossmatch">Cross-Match Pairs →</button>
@@ -957,12 +1180,11 @@ export class ArchiveCollectorModal {
               </tr>
             </thead>
             <tbody>
-              ${table.rows
-                .slice(0, 80)
+              ${rows
                 .map(
                   (row) => `
                 <tr>
-                  ${cols.map((c) => `<td>${escapeHtml(fmtCell(row[c.name]))}</td>`).join('')}
+                  ${cols.map((c) => `<td>${escapeHtml(fmtCell(row?.[c.name]))}</td>`).join('')}
                 </tr>
               `,
                 )
@@ -971,7 +1193,7 @@ export class ArchiveCollectorModal {
           </table>
         </div>
         <div style="font-size:11.5px;color:var(--text-muted);">
-          Citation: ${escapeHtml(table.citation)}\u2003Cache key: <code>${escapeHtml(table.cache_key.slice(0, 12))}</code>
+          Citation: ${escapeHtml(table.citation)}\u2003Cache key: <code>${escapeHtml(String(table.cache_key ?? '').slice(0, 12))}</code>
         </div>
       </div>
     `;
@@ -1114,30 +1336,33 @@ export class ArchiveCollectorModal {
       `;
     } else if (this.activeTab === 'crossmatch') {
       const xm = this.crossmatchResult;
+      const xmPairs = xm && Array.isArray(xm.pairs) ? xm.pairs : [];
+      const xmPairCount = xm ? safeFinite(xm.pair_count, xmPairs.length) : 0;
+      const xmTotalMatched = xm ? safeFinite(xm.total_matched_pairs, xmPairCount) : 0;
       const pairsHtml =
-        xm && xm.pairs.length > 0
+        xm && xmPairs.length > 0
           ? `
           ${
             xm.truncated
-              ? `<div class="arch-notice">Cross-match output truncated: showing ${xm.pair_count.toLocaleString()} of ${(xm.total_matched_pairs ?? xm.pair_count).toLocaleString()} matched Galaxy–QSO pairs. Tighten Max &rho; or Max |&Delta;v| to inspect all pairs.</div>`
+              ? `<div class="arch-notice">Cross-match output truncated: showing ${xmPairCount.toLocaleString()} of ${xmTotalMatched.toLocaleString()} matched Galaxy–QSO pairs. Tighten Max &rho; or Max |&Delta;v| to inspect all pairs.</div>`
               : ''
           }
           <div class="arch-kpi-grid">
             <div class="arch-kpi">
               <span class="arch-kpi-label">Matched Galaxy–QSO Pairs</span>
-              <span class="arch-kpi-val">${xm.pair_count}</span>
+              <span class="arch-kpi-val">${xmPairCount}</span>
             </div>
             <div class="arch-kpi">
               <span class="arch-kpi-label">Inner CGM (<span class="cgs-math"><i>&rho;</i> &le; <i>R</i><sub>200</sub></span>)</span>
-              <span class="arch-kpi-val">${xm.inner_cgm_count}</span>
+              <span class="arch-kpi-val">${safeFinite(xm.inner_cgm_count, 0)}</span>
             </div>
             <div class="arch-kpi">
               <span class="arch-kpi-label">Median <span class="cgs-math"><i>&rho;</i></span> [kpc]</span>
-              <span class="arch-kpi-val">${xm.median_rho_kpc !== null ? xm.median_rho_kpc.toFixed(1) : '—'}</span>
+              <span class="arch-kpi-val">${fmtFixed(xm.median_rho_kpc, 1)}</span>
             </div>
             <div class="arch-kpi">
               <span class="arch-kpi-label">Median <span class="cgs-math">|&Delta;<i>v</i>|</span> [km/s]</span>
-              <span class="arch-kpi-val">${xm.median_abs_dv_kms !== null ? xm.median_abs_dv_kms.toFixed(1) : '—'}</span>
+              <span class="arch-kpi-val">${fmtFixed(xm.median_abs_dv_kms, 1)}</span>
             </div>
           </div>
 
@@ -1176,20 +1401,20 @@ export class ArchiveCollectorModal {
                 </tr>
               </thead>
               <tbody>
-                ${xm.pairs
+                ${xmPairs
                   .map(
                     (p) => `
                   <tr>
                     <td>${escapeHtml(p.galaxy_id)}</td>
                     <td>${escapeHtml(p.qso_id)}</td>
-                    <td>${p.z_gal.toFixed(4)}</td>
-                    <td>${p.z_qso.toFixed(3)}</td>
-                    <td>${p.theta_arcsec.toFixed(1)}</td>
-                    <td>${p.rho_kpc.toFixed(1)}</td>
-                    <td>${p.rho_over_r200.toFixed(2)}</td>
-                    <td>${p.dv_kms !== null && p.dv_kms !== undefined ? p.dv_kms.toFixed(1) : '—'}</td>
-                    <td>${p.log_n_hi !== null && p.log_n_hi !== undefined ? p.log_n_hi.toFixed(2) : '—'}</td>
-                    <td>${p.log_n_ovi !== null && p.log_n_ovi !== undefined ? p.log_n_ovi.toFixed(2) : '—'}</td>
+                    <td>${fmtFixed(p.z_gal, 4)}</td>
+                    <td>${fmtFixed(p.z_qso, 3)}</td>
+                    <td>${fmtFixed(p.theta_arcsec, 1)}</td>
+                    <td>${fmtFixed(p.rho_kpc, 1)}</td>
+                    <td>${fmtFixed(p.rho_over_r200, 2)}</td>
+                    <td>${fmtFixed(p.dv_kms, 1)}</td>
+                    <td>${fmtFixed(p.log_n_hi, 2)}</td>
+                    <td>${fmtFixed(p.log_n_ovi, 2)}</td>
                     <td>${escapeHtml(p.regime_label)}</td>
                   </tr>
                 `,
@@ -1210,7 +1435,7 @@ export class ArchiveCollectorModal {
               <button type="button" class="arch-btn primary" data-action="run-crossmatch" ${this.busy ? 'disabled' : ''}>
                 ${this.busy ? 'Matching...' : 'Run Planck18 Cross-Match'}
               </button>
-              <button type="button" class="arch-btn" data-action="ingest-pairs" ${!xm || xm.pair_count === 0 ? 'disabled' : ''}>
+              <button type="button" class="arch-btn" data-action="ingest-pairs" ${!xm || xmPairCount === 0 || xmPairs.length === 0 ? 'disabled' : ''}>
                 Send Pairs to Catalog
               </button>
             </div>
@@ -1238,17 +1463,25 @@ export class ArchiveCollectorModal {
         ${pairsHtml}
       `;
     } else if (this.activeTab === 'spectra') {
-      const surveys = ['ALL', ...Array.from(new Set(this.obsTargets.map((t) => t.survey)))];
+      const surveys = ['ALL'];
+      const seenSurveys = new Set<string>();
+      for (const t of this.obsTargets) {
+        if (t?.survey && !seenSurveys.has(t.survey)) {
+          seenSurveys.add(t.survey);
+          surveys.push(t.survey);
+        }
+      }
       const q = this.obsSearchQuery.trim().toLowerCase();
       const filtered = this.obsTargets.filter((t) => {
+        if (!t) return false;
         if (this.obsSurveyFilter !== 'ALL' && t.survey !== this.obsSurveyFilter) return false;
         if (!q) return true;
         return (
-          t.name.toLowerCase().includes(q) ||
-          t.survey.toLowerCase().includes(q) ||
-          t.instrument.toLowerCase().includes(q) ||
-          t.featured_line.toLowerCase().includes(q) ||
-          t.archive.toLowerCase().includes(q)
+          String(t.name ?? '').toLowerCase().includes(q) ||
+          String(t.survey ?? '').toLowerCase().includes(q) ||
+          String(t.instrument ?? '').toLowerCase().includes(q) ||
+          String(t.featured_line ?? '').toLowerCase().includes(q) ||
+          String(t.archive ?? '').toLowerCase().includes(q)
         );
       });
 
@@ -1262,9 +1495,9 @@ export class ArchiveCollectorModal {
                   <div style="font-weight:600;color:var(--text-primary);">${escapeHtml(t.name)}</div>
                   <div style="font-size:11px;color:var(--text-muted);">${escapeHtml(t.survey)}\u2003${escapeHtml(t.archive)}</div>
                 </td>
-                <td>${t.ra_deg.toFixed(3)}&deg;, ${t.dec_deg >= 0 ? '+' : ''}${t.dec_deg.toFixed(3)}&deg;</td>
-                <td>${t.z_qso.toFixed(3)} / ${t.z_abs.toFixed(4)}</td>
-                <td>${escapeHtml(t.instrument)}<div style="font-size:11px;color:var(--text-muted);"><i>R</i> = ${Math.round(t.resolution_r).toLocaleString()}</div></td>
+                <td>${fmtFixed(t.ra_deg, 3)}&deg;, ${safeFinite(t.dec_deg, 0) >= 0 ? '+' : ''}${fmtFixed(t.dec_deg, 3)}&deg;</td>
+                <td>${fmtFixed(t.z_qso, 3)} / ${fmtFixed(t.z_abs, 4)}</td>
+                <td>${escapeHtml(t.instrument)}<div style="font-size:11px;color:var(--text-muted);"><i>R</i> = ${Math.round(safeFinite(t.resolution_r, 0)).toLocaleString()}</div></td>
                 <td>${escapeHtml(t.featured_line)}</td>
                 <td>
                   <button
@@ -1303,25 +1536,24 @@ export class ArchiveCollectorModal {
           <div class="arch-section-head">
             <div class="arch-actions-group">
               <h3 class="arch-section-title">${escapeHtml(fetched.name)}</h3>
-              <span class="arch-badge ${fetched.source_mode === 'live_archive' ? 'ok' : ''}">${escapeHtml(fetched.source_mode.replace('_', ' '))}</span>
-              <span class="arch-badge">${fetched.spectrum.n_pixels} px</span>
-              <span class="arch-badge"><span class="cgs-math"><i>W</i><sub>r</sub></span> = ${fetched.spectrum.ew_milli_a.toFixed(1)} m&Aring;</span>
-              <span class="arch-badge">S/N = ${fetched.spectrum.snr_median.toFixed(1)}</span>
+              <span class="arch-badge ${fetched.source_mode === 'live_archive' ? 'ok' : ''}">${escapeHtml(String(fetched.source_mode ?? '').replace(/_/g, ' '))}</span>
+              <span class="arch-badge">${safeFinite(fetched.spectrum?.n_pixels, 0)} px</span>
+              <span class="arch-badge"><span class="cgs-math"><i>W</i><sub>r</sub></span> = ${fmtFixed(fetched.spectrum?.ew_milli_a, 1)} m&Aring;</span>
+              <span class="arch-badge">S/N = ${fmtFixed(fetched.spectrum?.snr_median, 1)}</span>
             </div>
             <button type="button" class="arch-btn primary" data-action="open-fetched-in-spectra">Open in 1D Spectra</button>
           </div>
           ${fetched.notice ? `<div class="arch-notice">${escapeHtml(fetched.notice)}</div>` : ''}
           <div style="font-size:11.5px;color:var(--text-muted);">
-            ${escapeHtml(fetched.citation)}\u2003${escapeHtml(fetched.instrument)} (<span class="cgs-math"><i>R</i></span> = ${Math.round(fetched.resolution_r).toLocaleString()})
+            ${escapeHtml(fetched.citation)}\u2003${escapeHtml(fetched.instrument)} (<span class="cgs-math"><i>R</i></span> = ${Math.round(safeFinite(fetched.resolution_r, 0)).toLocaleString()})
           </div>
         </div>
       `
         : '';
 
-      const hostList =
-        this.obsAllowlistedHosts.length > 0
-          ? this.obsAllowlistedHosts.join(', ')
-          : 'skyserver.sdss.org, dr17.sdss.org, data.sdss.org, mast.stsci.edu, archive.stsci.edu, archive.eso.org, dataportal.eso.org, koa.ipac.caltech.edu';
+      const hostList = (
+        this.obsAllowlistedHosts.length > 0 ? this.obsAllowlistedHosts : DEFAULT_OBS_ARCHIVE_HOSTS
+      ).join(', ');
 
       this.bodyEl.innerHTML = `
         ${errHtml}
@@ -1398,7 +1630,7 @@ export class ArchiveCollectorModal {
             </div>
             <div class="arch-field" style="width:120px;">
               <label for="arch-obs-wave"><span class="cgs-math">&lambda;<sub>0</sub></span> [&Aring;]</label>
-              <input id="arch-obs-wave" class="arch-input" type="number" step="0.1" min="10" max="100000" value="${this.obsCustomRestWave}" data-bind="obs-custom-wave" />
+              <input id="arch-obs-wave" class="arch-input" type="number" step="0.1" min="10.1" max="100000" value="${this.obsCustomRestWave}" data-bind="obs-custom-wave" />
             </div>
             <button
               type="button"
@@ -1428,10 +1660,10 @@ export class ArchiveCollectorModal {
                 (c) => `
               <tr>
                 <td>${escapeHtml(c.title)}</td>
-                <td>${escapeHtml(c.provider_id.toUpperCase())}</td>
+                <td>${escapeHtml(String(c.provider_id ?? '').toUpperCase())}</td>
                 <td>${escapeHtml(c.source_mode)}</td>
-                <td>${c.row_count}</td>
-                <td><code>${escapeHtml(c.cache_key.slice(0, 12))}</code></td>
+                <td>${safeFinite(c.row_count, 0)}</td>
+                <td><code>${escapeHtml(String(c.cache_key ?? '').slice(0, 12))}</code></td>
                 <td><button type="button" class="arch-btn" style="height:24px;padding:0 8px;font-size:11px;" data-reload-cache="${escapeHtml(c.cache_key)}">Load</button></td>
               </tr>
             `,
@@ -1505,7 +1737,7 @@ export class ArchiveCollectorModal {
 
     this.bindBodyEvents();
     if (this.activeTab === 'crossmatch' && this.crossmatchResult) {
-      requestAnimationFrame(() => this.drawCrossmatchCanvases());
+      this.scheduleCrossmatchDraw();
     }
   }
 
@@ -1539,19 +1771,19 @@ export class ArchiveCollectorModal {
     });
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="ra"]')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
-      if (Number.isFinite(v)) this.raDeg = v;
+      if (Number.isFinite(v)) this.raDeg = clampFinite(v, 0, 360);
     });
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="dec"]')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
-      if (Number.isFinite(v)) this.decDeg = v;
+      if (Number.isFinite(v)) this.decDeg = clampFinite(v, -90, 90);
     });
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="radius"]')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
-      if (Number.isFinite(v)) this.radiusArcmin = v;
+      if (Number.isFinite(v)) this.radiusArcmin = clampFinite(v, 0.1, 120);
     });
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="max-rows"]')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
-      if (Number.isFinite(v)) this.maxRows = Math.round(v);
+      if (Number.isFinite(v)) this.maxRows = Math.round(clampFinite(v, 1, 2000));
     });
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="prefer-offline"]')?.addEventListener('change', (e) => {
       this.preferOffline = (e.target as HTMLInputElement).checked;
@@ -1561,11 +1793,11 @@ export class ArchiveCollectorModal {
     });
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="max-rho"]')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
-      if (Number.isFinite(v)) this.maxRhoKpc = v;
+      if (Number.isFinite(v)) this.maxRhoKpc = clampFinite(v, 10, 2000);
     });
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="max-dv"]')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
-      if (Number.isFinite(v)) this.maxDvKms = v;
+      if (Number.isFinite(v)) this.maxDvKms = clampFinite(v, 25, 3000);
     });
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="allow-associated"]')?.addEventListener('change', (e) => {
       this.allowAssociated = (e.target as HTMLInputElement).checked;
@@ -1649,12 +1881,21 @@ export class ArchiveCollectorModal {
     });
 
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-search"]')?.addEventListener('input', (e) => {
-      this.obsSearchQuery = (e.target as HTMLInputElement).value;
+      const src = e.target as HTMLInputElement;
+      const selStart = src.selectionStart;
+      const selEnd = src.selectionEnd;
+      this.obsSearchQuery = src.value;
       this.renderBody();
       const input = this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-search"]');
       if (input) {
         input.focus();
-        input.setSelectionRange(input.value.length, input.value.length);
+        try {
+          const start = typeof selStart === 'number' ? Math.min(selStart, input.value.length) : input.value.length;
+          const end = typeof selEnd === 'number' ? Math.min(selEnd, input.value.length) : start;
+          input.setSelectionRange(start, end);
+        } catch {
+          // Ignore setSelectionRange errors on unsupported input types in headless DOM
+        }
       }
     });
 
@@ -1670,12 +1911,12 @@ export class ArchiveCollectorModal {
 
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-custom-z"]')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
-      if (Number.isFinite(v)) this.obsCustomZAbs = v;
+      if (Number.isFinite(v)) this.obsCustomZAbs = clampFinite(v, 0, 14);
     });
 
     this.bodyEl.querySelector<HTMLInputElement>('[data-bind="obs-custom-wave"]')?.addEventListener('change', (e) => {
       const v = Number((e.target as HTMLInputElement).value);
-      if (Number.isFinite(v) && v > 10) this.obsCustomRestWave = v;
+      if (Number.isFinite(v) && v > 10) this.obsCustomRestWave = clampFinite(v, 10.1, 100000);
     });
 
     this.bodyEl.querySelectorAll<HTMLButtonElement>('[data-fetch-obs-target]').forEach((btn) => {
@@ -1706,9 +1947,11 @@ export class ArchiveCollectorModal {
 
   private drawCrossmatchCanvases(): void {
     const xm = this.crossmatchResult;
-    if (!xm || xm.pairs.length === 0) return;
+    if (!xm || !Array.isArray(xm.pairs) || xm.pairs.length === 0 || !this.bodyEl) return;
 
-    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const isLight =
+      typeof document !== 'undefined' &&
+      document.documentElement?.getAttribute('data-theme') === 'light';
     const bg = isLight ? '#f4f4ef' : '#080a10';
     const gridColor = isLight ? 'rgba(17, 19, 24, 0.12)' : 'rgba(255, 255, 255, 0.10)';
     const textColor = isLight ? '#2c313c' : '#c0c6d2';
@@ -1717,8 +1960,9 @@ export class ArchiveCollectorModal {
 
     // 1. rho / R200 vs Delta v phase-space canvas
     const c1 = this.bodyEl.querySelector<HTMLCanvasElement>('[data-canvas="rho-dv"]');
-    if (c1) {
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const phasePairs = xm.pairs.filter((p) => p && Number.isFinite(p.rho_over_r200));
+    if (c1 && phasePairs.length > 0) {
+      const dpr = Math.min(2, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
       const rect = c1.getBoundingClientRect();
       const w = Math.max(280, Math.round(rect.width || 440));
       const h = Math.max(180, Math.round(rect.height || 210));
@@ -1741,8 +1985,16 @@ export class ArchiveCollectorModal {
         const pw = w - padL - padR;
         const ph = h - padT - padB;
 
-        const maxX = Math.max(1.3, ...xm.pairs.map((p) => p.rho_over_r200 * 1.15));
-        const maxY = Math.max(200, ...xm.pairs.map((p) => Math.abs(p.dv_kms ?? 0) * 1.25));
+        let maxX = 1.3;
+        let maxY = 200;
+        for (const p of phasePairs) {
+          const xBase = Math.max(0, p.rho_over_r200);
+          const xScaled = Number.isFinite(xBase * 1.15) ? xBase * 1.15 : xBase;
+          if (Number.isFinite(xScaled) && xScaled > maxX) maxX = xScaled;
+          const yBase = Math.abs(safeFinite(p.dv_kms, 0));
+          const yScaled = Number.isFinite(yBase * 1.25) ? yBase * 1.25 : yBase;
+          if (Number.isFinite(yScaled) && yScaled > maxY) maxY = yScaled;
+        }
 
         const toX = (x: number) => padL + (x / maxX) * pw;
         const toY = (dv: number) => padT + (0.5 - dv / (2 * maxY)) * ph;
@@ -1770,10 +2022,10 @@ export class ArchiveCollectorModal {
         }
 
         // Data points
-        for (const p of xm.pairs) {
-          const px = toX(p.rho_over_r200);
-          const py = toY(p.dv_kms ?? 0);
-          const strongOvi = (p.log_n_ovi ?? 0) >= 14.2;
+        for (const p of phasePairs) {
+          const px = toX(Math.max(0, p.rho_over_r200));
+          const py = toY(safeFinite(p.dv_kms, 0));
+          const strongOvi = safeFinite(p.log_n_ovi, 0) >= 14.2;
           ctx.beginPath();
           ctx.arc(px, py, strongOvi ? 5.5 : 4.2, 0, Math.PI * 2);
           ctx.fillStyle = strongOvi ? goldColor : cyanColor;
@@ -1796,8 +2048,16 @@ export class ArchiveCollectorModal {
 
     // 2. ICRS Sky-Cone Pair Map
     const c2 = this.bodyEl.querySelector<HTMLCanvasElement>('[data-canvas="sky-cone"]');
-    if (c2) {
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const skyPairs = xm.pairs.filter(
+      (p) =>
+        p &&
+        Number.isFinite(p.gal_ra_deg) &&
+        Number.isFinite(p.gal_dec_deg) &&
+        Number.isFinite(p.qso_ra_deg) &&
+        Number.isFinite(p.qso_dec_deg),
+    );
+    if (c2 && skyPairs.length > 0) {
+      const dpr = Math.min(2, (typeof window !== 'undefined' ? window.devicePixelRatio : 1) || 1);
       const rect = c2.getBoundingClientRect();
       const w = Math.max(280, Math.round(rect.width || 440));
       const h = Math.max(180, Math.round(rect.height || 210));
@@ -1813,13 +2073,13 @@ export class ArchiveCollectorModal {
         ctx.fillStyle = bg;
         ctx.fillRect(0, 0, w, h);
 
-        const ras = xm.pairs.flatMap((p) => [p.gal_ra_deg, p.qso_ra_deg]);
-        const decs = xm.pairs.flatMap((p) => [p.gal_dec_deg, p.qso_dec_deg]);
+        const ras = skyPairs.flatMap((p) => [p.gal_ra_deg, p.qso_ra_deg]);
+        const decs = skyPairs.flatMap((p) => [p.gal_dec_deg, p.qso_dec_deg]);
         const ra0 = computeCircularMeanRaDeg(ras);
         const dec0 = decs.reduce((a, b) => a + b, 0) / decs.length;
         const cosDec = Math.max(0.1, Math.cos((dec0 * Math.PI) / 180));
 
-        const pts = xm.pairs.map((p) => ({
+        const pts = skyPairs.map((p) => ({
           gx: wrapRaDeltaDeg(p.gal_ra_deg, ra0) * cosDec * 60,
           gy: (p.gal_dec_deg - dec0) * 60,
           qx: wrapRaDeltaDeg(p.qso_ra_deg, ra0) * cosDec * 60,

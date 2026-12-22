@@ -7,6 +7,7 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { UI_SANS } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ChemPresetId =
@@ -223,6 +224,88 @@ const PRESET_SLIDER_DEFAULTS: Record<
   active: { sfe: 0.55, etaM: 1.65, tauIa: 80 },
 };
 
+const VALID_CHEM_TABS = new Set<ChemTabId>([
+  'alpha_fe',
+  'no_co',
+  'metal_budget',
+  'yield_channels',
+]);
+
+const VALID_CHEM_PRESETS = new Set<ChemPresetId>([
+  'milky_way_disk',
+  'jwst_highz_starburst',
+  'dwarf_irregular_lmc',
+  'massive_quenched_elliptical',
+  'closed_box_analytical',
+  'active',
+]);
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+function safeFixed(val: number, digits = 2, fallback = '--'): string {
+  return Number.isFinite(val) ? val.toFixed(digits) : fallback;
+}
+
+function safeExp(val: number, digits = 1, fallback = '--'): string {
+  return Number.isFinite(val) ? val.toExponential(digits) : fallback;
+}
+
+function safeMax(values: readonly number[], floor = 0): number {
+  let max = floor;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (Number.isFinite(v) && v > max) max = v;
+  }
+  return max;
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError',
+  );
+}
+
+function formatSafeError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  let sanitized = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    sanitized += code <= 0x1f || code === 0x7f ? ' ' : raw[i];
+  }
+  const cleaned = sanitized.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Unknown error';
+  return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function isValidChemEvoResult(v: unknown): v is ChemEvoResult {
+  return (
+    isRecord(v) &&
+    isRecord(v.params) &&
+    Array.isArray(v.steps) &&
+    isRecord(v.knee) &&
+    isRecord(v.metal_budget) &&
+    isRecord(v.metal_budget.peeples14_comparison)
+  );
+}
+
+function isValidChemBenchmarks(v: unknown): v is ChemBenchmarksBundle {
+  return (
+    isRecord(v) &&
+    Array.isArray(v.apogee_high_alpha) &&
+    Array.isArray(v.apogee_low_alpha) &&
+    Array.isArray(v.jwst_highz_galaxies) &&
+    Array.isArray(v.sdss_no_sequence) &&
+    Array.isArray(v.sdss_co_sequence)
+  );
+}
+
 function fmtSigned(v: number, digits = 2): string {
   if (!Number.isFinite(v)) return '0.00';
   const sign = v < 0 ? '\u2212' : '+';
@@ -268,10 +351,12 @@ export class ChemEvoModal {
     this._rovingTablistCleanups = [];
   }
   private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubBackdropGuard: (() => void) | null = null;
   readonly el: HTMLElement;
   private readonly opts: ChemEvoModalOptions;
 
   private openState = false;
+  private disposed = false;
   private preset: ChemPresetId = 'milky_way_disk';
   private activeTab: ChemTabId = 'alpha_fe';
   private yieldView: YieldViewMode = 'cumulative';
@@ -288,6 +373,9 @@ export class ChemEvoModal {
 
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
+  private benchAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private tabRafId: number | null = null;
   private sliderDebounce: number | null = null;
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
@@ -334,7 +422,7 @@ export class ChemEvoModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
+      if (!this.openState || this.disposed) return;
       if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.updateLegends();
         this.renderBudgetStackedBar();
@@ -453,9 +541,11 @@ export class ChemEvoModal {
           <div class="ce-tabs" role="tablist" aria-label="Chemical evolution diagnostic tabs">
             <button
               type="button"
+              id="ce-tab-alpha_fe"
               class="ce-tab-btn active"
               role="tab" tabindex="0"
               aria-selected="true"
+              aria-controls="ce-pane-alpha_fe"
               data-ce-tab="alpha_fe"
               data-tip-title="[alpha/Fe] vs [Fe/H] Knee &amp; APOGEE DR17"
               data-tip="Track core-collapse alpha plateau to SN Ia iron enrichment knee overlaid on APOGEE DR17 high- and low-alpha sequences."
@@ -463,9 +553,11 @@ export class ChemEvoModal {
             >${formatMathHtml('$[\\alpha/\\mathrm{Fe}]$ & APOGEE')}</button>
             <button
               type="button"
+              id="ce-tab-no_co"
               class="ce-tab-btn"
               role="tab" tabindex="-1"
               aria-selected="false"
+              aria-controls="ce-pane-no_co"
               data-ce-tab="no_co"
               data-tip-title="[N/O] &amp; [C/O] vs JWST High-z Galaxies"
               data-tip="Compare metallicity-dependent AGB + VMS nitrogen and carbon tracks against SDSS H II regions and JWST GN-z11 / CEERS-1019 / GLASS-z12."
@@ -473,9 +565,11 @@ export class ChemEvoModal {
             >${formatMathHtml('$[\\mathrm{N}/\\mathrm{O}]$ & $[\\mathrm{C}/\\mathrm{O}]$ JWST')}</button>
             <button
               type="button"
+              id="ce-tab-metal_budget"
               class="ce-tab-btn"
               role="tab" tabindex="-1"
               aria-selected="false"
+              aria-controls="ce-pane-metal_budget"
               data-ce-tab="metal_budget"
               data-tip-title="Peeples et al. (2014) CGM Metal Budget"
               data-tip="5-reservoir mass-conserving metal census across Stars, ISM Gas, Dust, Cool/Warm/Hot CGM, and Ejected IGM."
@@ -483,9 +577,11 @@ export class ChemEvoModal {
             >Peeples+14 CGM Budget</button>
             <button
               type="button"
+              id="ce-tab-yield_channels"
               class="ce-tab-btn"
               role="tab" tabindex="-1"
               aria-selected="false"
+              aria-controls="ce-pane-yield_channels"
               data-ce-tab="yield_channels"
               data-tip-title="Nucleosynthesis Yield Channels Over Time"
               data-tip="Inspect cumulative mass produced and instantaneous enrichment rates for O, Fe, N, and C from CCSN, SN Ia, and AGB/VMS channels."
@@ -501,8 +597,8 @@ export class ChemEvoModal {
               data-tip-physics="SFR(t) = ε(SF) × M(gas)(t)"
             >
               <span class="ce-slider-lbl">${formatMathHtml('$\\epsilon_{\\rm SF}$')}</span>
-              <input type="range" class="ce-slider" data-slot="ce-sfe-slider" min="0.05" max="4.0" step="0.05" value="0.42" aria-label="Star-formation efficiency epsilon_SF" />
-              <span class="ce-slider-val mono" data-slot="ce-sfe-val">0.42 Gyr⁻¹</span>
+              <input type="range" class="ce-slider" data-slot="ce-sfe-slider" min="0.05" max="4.0" step="0.05" value="0.55" aria-label="Star-formation efficiency epsilon_SF" />
+              <span class="ce-slider-val mono" data-slot="ce-sfe-val">0.55 Gyr⁻¹</span>
             </label>
 
             <label
@@ -512,8 +608,8 @@ export class ChemEvoModal {
               data-tip-physics="Mdot_out = eta_M * SFR"
             >
               <span class="ce-slider-lbl">${formatMathHtml('$\\eta_M$')}</span>
-              <input type="range" class="ce-slider" data-slot="ce-eta-slider" min="0.0" max="5.0" step="0.05" value="0.85" aria-label="Outflow mass-loading factor eta_M" />
-              <span class="ce-slider-val mono" data-slot="ce-eta-val">0.85</span>
+              <input type="range" class="ce-slider" data-slot="ce-eta-slider" min="0.0" max="5.0" step="0.05" value="1.65" aria-label="Outflow mass-loading factor eta_M" />
+              <span class="ce-slider-val mono" data-slot="ce-eta-val">1.65</span>
             </label>
 
             <label
@@ -533,7 +629,7 @@ export class ChemEvoModal {
 
         <div class="ce-body">
           <!-- Tab 1: [alpha/Fe] vs [Fe/H] & APOGEE DR17 -->
-          <section class="ce-pane active" data-ce-pane="alpha_fe" aria-label="Alpha to Iron Ratio and APOGEE DR17">
+          <section id="ce-pane-alpha_fe" class="ce-pane active" role="tabpanel" aria-labelledby="ce-tab-alpha_fe" aria-hidden="false" data-ce-pane="alpha_fe" aria-label="Alpha to Iron Ratio and APOGEE DR17">
             <div class="ce-pane-head">
               <span class="ce-pane-title">${formatMathHtml('$[\\alpha/\\mathrm{Fe}]$ vs $[\\mathrm{Fe}/\\mathrm{H}]$ Evolutionary Track & APOGEE DR17 Contours')}</span>
               <span class="ce-pane-readout mono" data-slot="ce-alpha-readout">Hover plot to inspect cosmic epoch</span>
@@ -547,7 +643,7 @@ export class ChemEvoModal {
           </section>
 
           <!-- Tab 2: [N/O] & [C/O] vs JWST High-z -->
-          <section class="ce-pane" data-ce-pane="no_co" aria-label="Nitrogen to Oxygen and Carbon to Oxygen vs JWST High-z">
+          <section id="ce-pane-no_co" class="ce-pane" role="tabpanel" aria-labelledby="ce-tab-no_co" aria-hidden="true" data-ce-pane="no_co" aria-label="Nitrogen to Oxygen and Carbon to Oxygen vs JWST High-z">
             <div class="ce-pane-head">
               <span class="ce-pane-title">${formatMathHtml('$\\log(\\mathrm{N}/\\mathrm{O})$ & $\\log(\\mathrm{C}/\\mathrm{O})$ vs $12+\\log(\\mathrm{O}/\\mathrm{H})$ (SDSS + JWST High-$z$)')}</span>
               <span class="ce-pane-readout mono" data-slot="ce-no-readout"></span>
@@ -566,7 +662,7 @@ export class ChemEvoModal {
           </section>
 
           <!-- Tab 3: Peeples+14 CGM Metal Budget -->
-          <section class="ce-pane" data-ce-pane="metal_budget" aria-label="Peeples 2014 CGM Metal Budget">
+          <section id="ce-pane-metal_budget" class="ce-pane" role="tabpanel" aria-labelledby="ce-tab-metal_budget" aria-hidden="true" data-ce-pane="metal_budget" aria-label="Peeples 2014 CGM Metal Budget">
             <div class="ce-pane-head">
               <span class="ce-pane-title">Peeples et al. (2014) 5-Reservoir CGM Metal Census (Model vs L* Benchmark)</span>
               <span class="ce-pane-readout mono" data-slot="ce-budget-meta"></span>
@@ -578,7 +674,7 @@ export class ChemEvoModal {
           </section>
 
           <!-- Tab 4: Yield Channels (CCSN / SN Ia / AGB) -->
-          <section class="ce-pane" data-ce-pane="yield_channels" aria-label="Nucleosynthesis Yield Channels Over Cosmic Time">
+          <section id="ce-pane-yield_channels" class="ce-pane" role="tabpanel" aria-labelledby="ce-tab-yield_channels" aria-hidden="true" data-ce-pane="yield_channels" aria-label="Nucleosynthesis Yield Channels Over Cosmic Time">
             <div class="ce-pane-head">
               <div class="ce-pane-head-left">
                 <span class="ce-pane-title">Nucleosynthesis Yield Channels (CCSN / SN Ia / AGB / VMS)</span>
@@ -635,17 +731,21 @@ export class ChemEvoModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-ce-close]')?.addEventListener('click', () => {
       this.close();
     });
 
     // Preset selector
-    this.presetSelectEl.addEventListener('change', () => {
-      this.preset = this.presetSelectEl.value as ChemPresetId;
+    this.presetSelectEl?.addEventListener('change', () => {
+      const raw = this.presetSelectEl.value as ChemPresetId;
+      if (!VALID_CHEM_PRESETS.has(raw)) {
+        this.presetSelectEl.value = this.preset;
+        return;
+      }
+      this.preset = raw;
       const defs = PRESET_SLIDER_DEFAULTS[this.preset] ?? PRESET_SLIDER_DEFAULTS.milky_way_disk;
       this.sfeGyrInv = defs.sfe;
       this.etaM = defs.etaM;
@@ -659,7 +759,7 @@ export class ChemEvoModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-ce-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.ceTab as ChemTabId;
-        if (!tab || tab === this.activeTab) return;
+        if (!VALID_CHEM_TABS.has(tab) || tab === this.activeTab) return;
         this.setActiveTab(tab);
         uisfx.play('select');
       });
@@ -668,8 +768,8 @@ export class ChemEvoModal {
     // Yield view toggle (Cumulative vs Instantaneous Rate)
     this.el.querySelectorAll<HTMLButtonElement>('[data-ce-yield-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode = btn.dataset.ceYieldMode as YieldViewMode;
-        if (!mode || mode === this.yieldView) return;
+        const mode = btn.dataset.ceYieldMode;
+        if ((mode !== 'cumulative' && mode !== 'rate') || mode === this.yieldView) return;
         this.yieldView = mode;
         this.el.querySelectorAll<HTMLButtonElement>('[data-ce-yield-mode]').forEach((b) => {
           const on = b.dataset.ceYieldMode === mode;
@@ -683,27 +783,44 @@ export class ChemEvoModal {
 
     // Live sliders
     const scheduleFetch = () => {
-      if (this.sliderDebounce !== null) window.clearTimeout(this.sliderDebounce);
-      this.sliderDebounce = window.setTimeout(() => {
-        void this.fetchEvolution();
-      }, 95);
+      if (this.isInactive()) return;
+      if (this.sliderDebounce !== null && typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.sliderDebounce);
+      }
+      if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+        this.sliderDebounce = window.setTimeout(() => {
+          this.sliderDebounce = null;
+          if (this.isInactive()) return;
+          void this.fetchEvolution();
+        }, 95);
+      }
     };
 
-    this.sfeSliderEl.addEventListener('input', () => {
-      this.sfeGyrInv = Number(this.sfeSliderEl.value);
-      this.sfeValEl.textContent = `${this.sfeGyrInv.toFixed(2)} Gyr\u207b\u00b9`;
+    const readClamped = (input: HTMLInputElement, min: number, max: number, fallback: number): number => {
+      const rawStr = input.value.trim();
+      const parsed = rawStr === '' ? Number.NaN : Number(rawStr);
+      const clamped = clampFinite(parsed, min, max, clampFinite(fallback, min, max, min));
+      if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+        input.value = String(clamped);
+      }
+      return clamped;
+    };
+
+    this.sfeSliderEl?.addEventListener('input', () => {
+      this.sfeGyrInv = readClamped(this.sfeSliderEl, 0.05, 4.0, this.sfeGyrInv);
+      if (this.sfeValEl) this.sfeValEl.textContent = `${this.sfeGyrInv.toFixed(2)} Gyr\u207b\u00b9`;
       scheduleFetch();
     });
 
-    this.etaSliderEl.addEventListener('input', () => {
-      this.etaM = Number(this.etaSliderEl.value);
-      this.etaValEl.textContent = this.etaM.toFixed(2);
+    this.etaSliderEl?.addEventListener('input', () => {
+      this.etaM = readClamped(this.etaSliderEl, 0.0, 5.0, this.etaM);
+      if (this.etaValEl) this.etaValEl.textContent = this.etaM.toFixed(2);
       scheduleFetch();
     });
 
-    this.tauSliderEl.addEventListener('input', () => {
-      this.tauIaMyr = Number(this.tauSliderEl.value);
-      this.tauValEl.textContent = `${Math.round(this.tauIaMyr)} Myr`;
+    this.tauSliderEl?.addEventListener('input', () => {
+      this.tauIaMyr = readClamped(this.tauSliderEl, 30, 250, this.tauIaMyr);
+      if (this.tauValEl) this.tauValEl.textContent = `${Math.round(this.tauIaMyr)} Myr`;
       scheduleFetch();
     });
 
@@ -716,24 +833,34 @@ export class ChemEvoModal {
     this.el.querySelector('[data-ce-latex-inline]')?.addEventListener('click', doLatex);
 
     // Canvas hover crosshairs on Tab 1 ([alpha/Fe])
-    this.alphaCanvasEl.addEventListener('mousemove', (e) => {
-      if (!this.evo?.steps.length) return;
+    this.alphaCanvasEl?.addEventListener('mousemove', (e) => {
+      if (!this.openState || this.disposed || !this.evo?.steps.length) return;
       const rect = this.alphaCanvasEl.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
       const pb = this.alphaPlotBox;
-      if (mx < pb.x || mx > pb.x + pb.w || my < pb.y || my > pb.y + pb.h) {
+      if (
+        !Number.isFinite(mx) ||
+        !Number.isFinite(my) ||
+        !(pb.w > 0) ||
+        !(pb.h > 0) ||
+        mx < pb.x ||
+        mx > pb.x + pb.w ||
+        my < pb.y ||
+        my > pb.y + pb.h
+      ) {
         if (this.hoverAlphaStepIdx !== null) {
           this.hoverAlphaStepIdx = null;
           this.drawAlphaFe();
         }
         return;
       }
-      let bestIdx = 0;
+      let bestIdx = -1;
       let bestDist = Infinity;
       const steps = this.evo.steps;
       for (let i = 1; i < steps.length; i++) {
         const s = steps[i];
+        if (!Number.isFinite(s.fe_h) || !Number.isFinite(s.alpha_fe)) continue;
         const px = pb.x + ((s.fe_h - pb.xMin) / (pb.xMax - pb.xMin)) * pb.w;
         const py = pb.y + pb.h - ((s.alpha_fe - pb.yMin) / (pb.yMax - pb.yMin)) * pb.h;
         const d2 = (px - mx) * (px - mx) + (py - my) * (py - my);
@@ -742,25 +869,26 @@ export class ChemEvoModal {
           bestIdx = i;
         }
       }
-      if (bestIdx !== this.hoverAlphaStepIdx) {
-        this.hoverAlphaStepIdx = bestIdx;
+      const nextIdx = bestIdx >= 0 ? bestIdx : null;
+      if (nextIdx !== this.hoverAlphaStepIdx) {
+        this.hoverAlphaStepIdx = nextIdx;
         this.drawAlphaFe();
       }
     });
-    this.alphaCanvasEl.addEventListener('mouseleave', () => {
+    this.alphaCanvasEl?.addEventListener('mouseleave', () => {
       if (this.hoverAlphaStepIdx !== null) {
         this.hoverAlphaStepIdx = null;
-        this.drawAlphaFe();
+        if (this.openState && !this.disposed) this.drawAlphaFe();
       }
     });
 
     // Canvas hover crosshairs on Tab 4 (Yield channels)
-    this.yieldCanvasEl.addEventListener('mousemove', (e) => {
-      if (!this.evo?.steps.length) return;
+    this.yieldCanvasEl?.addEventListener('mousemove', (e) => {
+      if (!this.openState || this.disposed || !this.evo?.steps.length) return;
       const rect = this.yieldCanvasEl.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const pb = this.yieldPlotBox;
-      if (mx < pb.x || mx > pb.x + pb.w) {
+      if (!Number.isFinite(mx) || !(pb.w > 0) || mx < pb.x || mx > pb.x + pb.w) {
         if (this.hoverYieldStepIdx !== null) {
           this.hoverYieldStepIdx = null;
           this.drawYieldChannels();
@@ -769,24 +897,27 @@ export class ChemEvoModal {
       }
       const tTarget = pb.xMin + ((mx - pb.x) / pb.w) * (pb.xMax - pb.xMin);
       const steps = this.evo.steps;
-      let bestIdx = 0;
+      let bestIdx = -1;
       let bestDt = Infinity;
       for (let i = 0; i < steps.length; i++) {
-        const dt = Math.abs(steps[i].time_gyr - tTarget);
+        const tg = steps[i].time_gyr;
+        if (!Number.isFinite(tg)) continue;
+        const dt = Math.abs(tg - tTarget);
         if (dt < bestDt) {
           bestDt = dt;
           bestIdx = i;
         }
       }
-      if (bestIdx !== this.hoverYieldStepIdx) {
-        this.hoverYieldStepIdx = bestIdx;
+      const nextIdx = bestIdx >= 0 ? bestIdx : null;
+      if (nextIdx !== this.hoverYieldStepIdx) {
+        this.hoverYieldStepIdx = nextIdx;
         this.drawYieldChannels();
       }
     });
-    this.yieldCanvasEl.addEventListener('mouseleave', () => {
+    this.yieldCanvasEl?.addEventListener('mouseleave', () => {
       if (this.hoverYieldStepIdx !== null) {
         this.hoverYieldStepIdx = null;
-        this.drawYieldChannels();
+        if (this.openState && !this.disposed) this.drawYieldChannels();
       }
     });
   }
@@ -804,12 +935,28 @@ export class ChemEvoModal {
   }
 
   setActiveTab(tab: ChemTabId): void {
+    if (!VALID_CHEM_TABS.has(tab)) return;
     this.activeTab = tab;
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-ce-tab]')), (b) => b.dataset.ceTab === tab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-ce-tab]')),
+      (b) => b.dataset.ceTab === tab,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-ce-pane]').forEach((p) => {
-      p.classList.toggle('active', p.dataset.cePane === tab);
+      const active = p.dataset.cePane === tab;
+      p.classList.toggle('active', active);
+      p.setAttribute('aria-hidden', String(!active));
     });
-    requestAnimationFrame(() => this.redrawActiveCanvas());
+    if (this.tabRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.tabRafId);
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.tabRafId = requestAnimationFrame(() => {
+        this.tabRafId = null;
+        if (this.openState && !this.disposed) this.redrawActiveCanvas();
+      });
+    } else {
+      this.redrawActiveCanvas();
+    }
   }
 
   isOpen(): boolean {
@@ -817,16 +964,16 @@ export class ChemEvoModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (this.openState) return;
+    if (this.disposed || this.openState) return;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
 
     if (!this.ro && typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
-        if (this.openState) this.redrawActiveCanvas();
+        if (this.openState && !this.disposed) this.redrawActiveCanvas();
       });
       const body = this.el.querySelector('.ce-body');
       if (body) this.ro.observe(body);
@@ -834,47 +981,70 @@ export class ChemEvoModal {
 
     this.syncSlidersToDom();
     void this.ensureBenchmarksAndEvolve();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openState) return;
-    this.openState = false;
+    if (this.tabRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.tabRafId);
+    }
+    this.tabRafId = null;
     this.cancelPendingRequests();
     this.ro?.disconnect();
     this.ro = null;
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
+    const wasOpen = this.openState;
+    this.openState = false;
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    if (!wasOpen) return;
     if (!opts?.silent) uisfx.play('popover-close');
-    this.opts.onClose?.();
+    this.opts?.onClose?.();
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
+    this.disposed = true;
     this.openState = false;
+    this._unbindRovingTablists();
+    if (this.tabRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.tabRafId);
+    }
+    this.tabRafId = null;
     this.cancelPendingRequests();
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = null;
     this.ro?.disconnect();
     this.ro = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
   }
 
   dispose(): void {
     this.destroy();
   }
 
+  private isInactive(): boolean {
+    return Boolean(this.disposed) || this.openState === false;
+  }
+
   private cancelPendingRequests(): void {
-    if (this.sliderDebounce !== null) {
+    if (this.sliderDebounce !== null && typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
       window.clearTimeout(this.sliderDebounce);
-      this.sliderDebounce = null;
     }
+    this.sliderDebounce = null;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.benchAbortCtrl?.abort();
+    this.benchAbortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
+    this.kpiStripEl?.setAttribute('aria-busy', 'false');
   }
 
   private buildRequestBody(): Record<string, unknown> {
@@ -883,38 +1053,49 @@ export class ChemEvoModal {
     return {
       preset: isActiveSnap ? 'milky_way_disk' : this.preset,
       source: isActiveSnap ? 'active' : 'preset',
-      sfe_gyr_inv: this.sfeGyrInv,
-      eta_m: isClosedBox ? 0.0 : this.etaM,
-      tau_ia_myr: this.tauIaMyr,
+      sfe_gyr_inv: clampFinite(this.sfeGyrInv, 0.05, 4.0, 0.55),
+      eta_m: isClosedBox ? 0.0 : clampFinite(this.etaM, 0.0, 5.0, 1.65),
+      tau_ia_myr: clampFinite(this.tauIaMyr, 30, 250, 80),
       closed_box_analytical: isClosedBox,
     };
   }
 
   private async ensureBenchmarksAndEvolve(): Promise<void> {
+    if (this.isInactive()) return;
     const tasks: Promise<void>[] = [];
     if (!this.benchmarks) {
+      this.benchAbortCtrl?.abort();
+      const benchCtrl = new AbortController();
+      this.benchAbortCtrl = benchCtrl;
       tasks.push(
-        fetch(`${API_BASE}/api/chem/benchmarks`)
+        fetch(`${API_BASE}/api/chem/benchmarks`, { signal: benchCtrl.signal })
           .then((r) => (r.ok ? r.json() : null))
-          .then((j: ChemBenchmarksBundle | null) => {
-            if (j) this.benchmarks = j;
+          .then((j: unknown) => {
+            if (benchCtrl.signal.aborted || this.isInactive()) return;
+            if (isValidChemBenchmarks(j)) this.benchmarks = j;
           })
-          .catch(() => {}),
+          .catch(() => {})
+          .finally(() => {
+            if (this.benchAbortCtrl === benchCtrl) this.benchAbortCtrl = null;
+          }),
       );
     }
     tasks.push(this.fetchEvolution());
     await Promise.all(tasks);
+    if (this.isInactive()) return;
     this.renderKpis();
     this.renderBudgetStackedBar();
     this.redrawActiveCanvas();
   }
 
   private async fetchEvolution(): Promise<void> {
+    if (this.isInactive()) return;
     const seq = ++this.reqSeq;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
-    this.statusEl.textContent = 'Integrating RK4...';
+    if (this.statusEl) this.statusEl.textContent = 'Integrating RK4...';
+    this.kpiStripEl?.setAttribute('aria-busy', 'true');
 
     try {
       const resp = await fetch(`${API_BASE}/api/chem/evolve`, {
@@ -923,68 +1104,98 @@ export class ChemEvoModal {
         body: JSON.stringify(this.buildRequestBody()),
         signal: ctrl.signal,
       });
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = (await resp.json()) as ChemEvoResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const json = (await resp.json()) as unknown;
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
+      if (!isValidChemEvoResult(json)) {
+        throw new Error('Malformed chemical evolution payload');
+      }
       this.evo = json;
-      this.statusEl.textContent = `${json.steps.length} steps\u2003${json.elapsed_ms.toFixed(1)} ms`;
+      const ms = Number.isFinite(json.elapsed_ms) ? json.elapsed_ms.toFixed(1) : '--';
+      if (this.statusEl) this.statusEl.textContent = `${json.steps.length} steps\u2003${ms} ms`;
       this.renderKpis();
       this.renderBudgetStackedBar();
       this.redrawActiveCanvas();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
-      this.statusEl.textContent = 'Backend offline';
+      if (ctrl.signal.aborted || isAbortError(err) || seq !== this.reqSeq || this.isInactive()) {
+        return;
+      }
+      if (this.statusEl) this.statusEl.textContent = 'Backend offline';
     } finally {
-      if (this.abortCtrl === ctrl) this.abortCtrl = null;
+      if (this.abortCtrl === ctrl) {
+        this.abortCtrl = null;
+        this.kpiStripEl?.setAttribute('aria-busy', 'false');
+      }
     }
   }
 
   private async handleExport(format: 'csv' | 'latex'): Promise<void> {
+    if (this.isInactive()) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/chem/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           ...this.buildRequestBody(),
         }),
       });
+      if (ctrl.signal.aborted || this.isInactive()) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as {
-        preset_id: string;
-        preset_label: string;
-        csv?: string | null;
-        apj_latex?: string | null;
-      };
-      if (format === 'csv' && data.csv) {
-        const blob = new Blob([data.csv], { type: 'text/csv;charset=utf-8' });
-        triggerBlobDownload(blob, `halosight_chem_evo_${data.preset_id}.csv`);
-        uisfx.play('select');
-        this.opts.onNotify?.('Exported Chemical Evolution CSV', data.preset_label);
-      } else if (format === 'latex' && data.apj_latex) {
-        try {
-          await navigator.clipboard.writeText(data.apj_latex);
-          uisfx.play('select');
-          this.opts.onNotify?.('Copied ApJ LaTeX deluxetable*', data.preset_label);
-        } catch {
-          const blob = new Blob([data.apj_latex], { type: 'text/plain;charset=utf-8' });
-          triggerBlobDownload(blob, `halosight_chem_evo_${data.preset_id}.tex`);
-          this.opts.onNotify?.('Downloaded ApJ LaTeX Table', data.preset_label);
-        }
+      const raw = (await resp.json()) as unknown;
+      if (ctrl.signal.aborted || this.isInactive()) return;
+      if (!isRecord(raw)) {
+        throw new Error('Malformed export response payload');
       }
-    } catch {
-      this.opts.onNotify?.('Export failed', 'Ensure cgs-server backend is running');
+      const presetId = typeof raw.preset_id === 'string' && raw.preset_id.trim() ? raw.preset_id : this.preset;
+      const presetLabel = typeof raw.preset_label === 'string' ? raw.preset_label : presetId;
+      if (format === 'csv' && typeof raw.csv === 'string' && raw.csv.length > 0) {
+        const blob = new Blob([raw.csv], { type: 'text/csv;charset=utf-8' });
+        triggerBlobDownload(blob, `halosight_chem_evo_${presetId}.csv`);
+        uisfx.play('select');
+        this.opts?.onNotify?.('Exported Chemical Evolution CSV', presetLabel);
+      } else if (format === 'latex' && typeof raw.apj_latex === 'string' && raw.apj_latex.length > 0) {
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(raw.apj_latex);
+            if (ctrl.signal.aborted || this.isInactive()) return;
+            uisfx.play('select');
+            this.opts?.onNotify?.('Copied ApJ LaTeX deluxetable*', presetLabel);
+          } else {
+            throw new Error('Clipboard API unavailable');
+          }
+        } catch {
+          if (ctrl.signal.aborted || this.isInactive()) return;
+          const blob = new Blob([raw.apj_latex], { type: 'text/plain;charset=utf-8' });
+          triggerBlobDownload(blob, `halosight_chem_evo_${presetId}.tex`);
+          this.opts?.onNotify?.('Downloaded ApJ LaTeX Table', presetLabel);
+        }
+      } else {
+        throw new Error('Export payload missing requested format');
+      }
+    } catch (err) {
+      if (ctrl.signal.aborted || isAbortError(err) || this.isInactive()) return;
+      this.opts?.onNotify?.('Export failed', formatSafeError(err));
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderKpis(): void {
     const e = this.evo;
-    if (!e) return;
+    if (!e || !this.kpiStripEl) return;
     const b = e.metal_budget;
-    const consStr = e.max_conservation_rel_error < 1e-12
-      ? '< 1e-12'
-      : e.max_conservation_rel_error.toExponential(1);
-    const cbNote = e.closed_box_max_rel_error !== null
+    const consStr = !Number.isFinite(e.max_conservation_rel_error)
+      ? '--'
+      : e.max_conservation_rel_error < 1e-12
+        ? '< 1e-12'
+        : e.max_conservation_rel_error.toExponential(1);
+    const cbNote = e.closed_box_max_rel_error !== null && Number.isFinite(e.closed_box_max_rel_error)
       ? `Closed-box err ${e.closed_box_max_rel_error.toExponential(1)}`
       : `Peak log(N/O) = ${fmtSigned(e.peak_log_n_o, 2)}`;
 
@@ -992,7 +1203,7 @@ export class ChemEvoModal {
       {
         lbl: formatMathHtml('SN Ia Knee ($[\\mathrm{Fe}/\\mathrm{H}]$)'),
         val: `${fmtSigned(e.knee.knee_fe_h, 2)} dex`,
-        sub: `t = ${e.knee.knee_time_gyr.toFixed(2)} Gyr\u2003drop ${e.knee.alpha_drop_dex.toFixed(2)} dex`,
+        sub: `t = ${safeFixed(e.knee.knee_time_gyr, 2)} Gyr\u2003drop ${safeFixed(e.knee.alpha_drop_dex, 2)} dex`,
         tip: 'Iron abundance at which delayed Maoz & Mannucci (2012) SN Ia enrichment pulls [alpha/Fe] off the prompt CCSN plateau.',
       },
       {
@@ -1003,7 +1214,7 @@ export class ChemEvoModal {
       },
       {
         lbl: formatMathHtml('Final $12+\\log(\\mathrm{O}/\\mathrm{H})$'),
-        val: e.final_oh_12.toFixed(2),
+        val: safeFixed(e.final_oh_12, 2),
         sub: `log(N/O) ${fmtSigned(e.final_log_n_o, 2)}\u2003log(C/O) ${fmtSigned(e.final_log_c_o, 2)}`,
         tip: 'Oxygen abundance on the Asplund+09 scale (solar = 8.69) with N/O and C/O ratios.',
       },
@@ -1069,9 +1280,11 @@ export class ChemEvoModal {
     const p14 = b.peeples14_comparison;
     const pal = this.palette();
 
-    this.budgetMetaEl.innerHTML = formatMathHtml(
-      `${b.source_label}\u2003M_Z,prod = ${fmtSci(b.total_metals_produced_msun)} Msun\u2003Err ${b.conservation_rel_error.toExponential(1)}`,
-    );
+    if (this.budgetMetaEl) {
+      this.budgetMetaEl.innerHTML = formatMathHtml(
+        `${String(b.source_label ?? '')}\u2003M_Z,prod = ${fmtSci(b.total_metals_produced_msun)} Msun\u2003Err ${safeExp(b.conservation_rel_error, 1)}`,
+      );
+    }
 
     const segs = (src: {
       stars: number;
@@ -1097,7 +1310,7 @@ export class ChemEvoModal {
         <div class="ce-stack-track">
           ${items
             .map((it) => {
-              const pct = Math.max(0, it.frac * 100);
+              const pct = Number.isFinite(it.frac) ? clampFinite(it.frac * 100, 0, 100, 0) : 0;
               const showText = pct >= 8.5 ? `${it.label} ${pct.toFixed(0)}%` : '';
               return `<div class="ce-stack-seg" style="width:${pct.toFixed(2)}%;background:${it.color}" data-tooltip="${escapeHtml(it.label)}: ${pct.toFixed(1)}%">${escapeHtml(showText)}</div>`;
             })
@@ -1131,7 +1344,7 @@ export class ChemEvoModal {
         ${modelSegs
           .map(
             (it) =>
-              `<span class="ce-legend-pill"><span class="ce-swatch" style="--sw:${it.color}"></span>${escapeHtml(it.label)} (${(it.frac * 100).toFixed(1)}%)</span>`,
+              `<span class="ce-legend-pill"><span class="ce-swatch" style="--sw:${it.color}"></span>${escapeHtml(it.label)} (${(Number.isFinite(it.frac) ? clampFinite(it.frac * 100, 0, 100, 0) : 0).toFixed(1)}%)</span>`,
           )
           .join('')}
       </div>
@@ -1143,10 +1356,17 @@ export class ChemEvoModal {
     w: number;
     h: number;
   } | null {
+    if (!canvas || typeof canvas.getBoundingClientRect !== 'function') return null;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(120, Math.floor(rect.width));
-    const h = Math.max(100, Math.floor(rect.height));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rw = Number.isFinite(rect.width) ? rect.width : 0;
+    const rh = Number.isFinite(rect.height) ? rect.height : 0;
+    const w = Math.max(120, Math.floor(rw));
+    const h = Math.max(100, Math.floor(rh));
+    const rawDpr =
+      typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    const dpr = Math.min(2, rawDpr);
     const pw = Math.round(w * dpr);
     const ph = Math.round(h * dpr);
     if (canvas.width !== pw || canvas.height !== ph) {
@@ -1185,15 +1405,22 @@ export class ChemEvoModal {
     fill: string,
     stroke: string,
   ): void {
-    if (pts.length < 2) return;
+    const valid = pts.filter(
+      (pt) =>
+        Number.isFinite(pt.x) &&
+        Number.isFinite(pt.y) &&
+        Number.isFinite(pt.y_hi) &&
+        Number.isFinite(pt.y_lo),
+    );
+    if (valid.length < 2) return;
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(mapX(pts[0].x), mapY(pts[0].y_hi));
-    for (let i = 1; i < pts.length; i++) {
-      ctx.lineTo(mapX(pts[i].x), mapY(pts[i].y_hi));
+    ctx.moveTo(mapX(valid[0].x), mapY(valid[0].y_hi));
+    for (let i = 1; i < valid.length; i++) {
+      ctx.lineTo(mapX(valid[i].x), mapY(valid[i].y_hi));
     }
-    for (let i = pts.length - 1; i >= 0; i--) {
-      ctx.lineTo(mapX(pts[i].x), mapY(pts[i].y_lo));
+    for (let i = valid.length - 1; i >= 0; i--) {
+      ctx.lineTo(mapX(valid[i].x), mapY(valid[i].y_lo));
     }
     ctx.closePath();
     ctx.fillStyle = fill;
@@ -1203,9 +1430,9 @@ export class ChemEvoModal {
     ctx.setLineDash([5, 4]);
     ctx.strokeStyle = stroke;
     ctx.lineWidth = 1.4;
-    ctx.moveTo(mapX(pts[0].x), mapY(pts[0].y));
-    for (let i = 1; i < pts.length; i++) {
-      ctx.lineTo(mapX(pts[i].x), mapY(pts[i].y));
+    ctx.moveTo(mapX(valid[0].x), mapY(valid[0].y));
+    for (let i = 1; i < valid.length; i++) {
+      ctx.lineTo(mapX(valid[i].x), mapY(valid[i].y));
     }
     ctx.stroke();
     ctx.restore();
@@ -1309,12 +1536,23 @@ export class ChemEvoModal {
     // Evolutionary track colored by cosmic age
     if (this.evo && this.evo.steps.length > 2) {
       const steps = this.evo.steps;
-      const tMax = Math.max(0.1, this.evo.params.t_max_gyr);
+      const tMax = Number.isFinite(this.evo.params.t_max_gyr)
+        ? Math.max(0.1, this.evo.params.t_max_gyr)
+        : 13.8;
       ctx.lineWidth = 2.6;
       ctx.lineCap = 'round';
       for (let i = 2; i < steps.length; i++) {
         const a = steps[i - 1];
         const b = steps[i];
+        if (
+          !Number.isFinite(a.fe_h) ||
+          !Number.isFinite(a.alpha_fe) ||
+          !Number.isFinite(b.fe_h) ||
+          !Number.isFinite(b.alpha_fe) ||
+          !Number.isFinite(b.time_gyr)
+        ) {
+          continue;
+        }
         if (a.fe_h < xMin - 0.5 && b.fe_h < xMin - 0.5) continue;
         const frac = b.time_gyr / tMax;
         ctx.strokeStyle =
@@ -1326,7 +1564,8 @@ export class ChemEvoModal {
       }
 
       // Optional snapshot radial points
-      for (const sp of this.evo.metal_budget.snapshot_abundance_points) {
+      for (const sp of this.evo.metal_budget.snapshot_abundance_points ?? []) {
+        if (!Number.isFinite(sp.fe_h) || !Number.isFinite(sp.alpha_fe)) continue;
         const px = mapX(sp.fe_h);
         const py = mapY(sp.alpha_fe);
         ctx.fillStyle = pal.snapPt;
@@ -1340,62 +1579,70 @@ export class ChemEvoModal {
 
       // SN Ia Knee Marker
       const kn = this.evo.knee;
-      const kx = mapX(kn.knee_fe_h);
-      const ky = mapY(kn.knee_alpha_fe);
-      ctx.save();
-      ctx.strokeStyle = pal.knee;
-      ctx.setLineDash([4, 3]);
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(kx, padT + ph);
-      ctx.lineTo(kx, ky);
-      ctx.stroke();
-      ctx.restore();
+      if (Number.isFinite(kn.knee_fe_h) && Number.isFinite(kn.knee_alpha_fe)) {
+        const kx = mapX(kn.knee_fe_h);
+        const ky = mapY(kn.knee_alpha_fe);
+        ctx.save();
+        ctx.strokeStyle = pal.knee;
+        ctx.setLineDash([4, 3]);
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(kx, padT + ph);
+        ctx.lineTo(kx, ky);
+        ctx.stroke();
+        ctx.restore();
 
-      ctx.fillStyle = pal.knee;
-      ctx.beginPath();
-      ctx.arc(kx, ky, 5.5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = pal.panelBg;
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
+        ctx.fillStyle = pal.knee;
+        ctx.beginPath();
+        ctx.arc(kx, ky, 5.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = pal.panelBg;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
 
-      const labelLeft = kx > padL + pw * 0.62;
-      ctx.font = `600 11px ${UI_SANS}`;
-      ctx.fillStyle = pal.knee;
-      ctx.textAlign = labelLeft ? 'right' : 'left';
-      const lx = labelLeft ? kx - 10 : kx + 10;
-      ctx.fillText(
-        `SN Ia Knee ([Fe/H]=${fmtSigned(kn.knee_fe_h, 2)}, t=${kn.knee_time_gyr.toFixed(2)} Gyr)`,
-        lx,
-        Math.max(padT + 16, ky - 10),
-      );
+        const labelLeft = kx > padL + pw * 0.62;
+        ctx.font = `600 11px ${UI_SANS}`;
+        ctx.fillStyle = pal.knee;
+        ctx.textAlign = labelLeft ? 'right' : 'left';
+        const lx = labelLeft ? kx - 10 : kx + 10;
+        ctx.fillText(
+          `SN Ia Knee ([Fe/H]=${fmtSigned(kn.knee_fe_h, 2)}, t=${safeFixed(kn.knee_time_gyr, 2)} Gyr)`,
+          lx,
+          Math.max(padT + 16, ky - 10),
+        );
+      }
 
       // Final epoch endpoint
       const last = steps[steps.length - 1];
-      const fx = mapX(last.fe_h);
-      const fy = mapY(last.alpha_fe);
-      ctx.fillStyle = pal.trackEnd;
-      ctx.beginPath();
-      ctx.arc(fx, fy, 5, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = pal.text;
-      ctx.lineWidth = 1.5;
-      ctx.stroke();
+      if (Number.isFinite(last.fe_h) && Number.isFinite(last.alpha_fe)) {
+        const fx = mapX(last.fe_h);
+        const fy = mapY(last.alpha_fe);
+        ctx.fillStyle = pal.trackEnd;
+        ctx.beginPath();
+        ctx.arc(fx, fy, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = pal.text;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
 
       // Hover highlight
       if (this.hoverAlphaStepIdx !== null && steps[this.hoverAlphaStepIdx]) {
         const hs = steps[this.hoverAlphaStepIdx];
-        const hx = mapX(hs.fe_h);
-        const hy = mapY(hs.alpha_fe);
-        ctx.strokeStyle = pal.text;
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.arc(hx, hy, 7, 0, Math.PI * 2);
-        ctx.stroke();
-        this.alphaReadoutEl.textContent = `t=${hs.time_gyr.toFixed(2)} Gyr\u2003[Fe/H]=${fmtSigned(hs.fe_h, 2)}\u2003[α/Fe]=${fmtSigned(hs.alpha_fe, 2)} (O ${fmtSigned(hs.o_fe, 2)}, Mg ${fmtSigned(hs.mg_fe, 2)})`;
-      } else {
-        this.alphaReadoutEl.textContent = `Knee at [Fe/H]=${fmtSigned(kn.knee_fe_h, 2)}\u2003Final [α/Fe]=${fmtSigned(kn.final_alpha_fe, 2)} at t=${this.evo.params.t_max_gyr.toFixed(1)} Gyr`;
+        if (Number.isFinite(hs.fe_h) && Number.isFinite(hs.alpha_fe)) {
+          const hx = mapX(hs.fe_h);
+          const hy = mapY(hs.alpha_fe);
+          ctx.strokeStyle = pal.text;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.arc(hx, hy, 7, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        if (this.alphaReadoutEl) {
+          this.alphaReadoutEl.textContent = `t=${safeFixed(hs.time_gyr, 2)} Gyr\u2003[Fe/H]=${fmtSigned(hs.fe_h, 2)}\u2003[α/Fe]=${fmtSigned(hs.alpha_fe, 2)} (O ${fmtSigned(hs.o_fe, 2)}, Mg ${fmtSigned(hs.mg_fe, 2)})`;
+        }
+      } else if (this.alphaReadoutEl) {
+        this.alphaReadoutEl.textContent = `Knee at [Fe/H]=${fmtSigned(kn.knee_fe_h, 2)}\u2003Final [α/Fe]=${fmtSigned(kn.final_alpha_fe, 2)} at t=${safeFixed(this.evo.params.t_max_gyr, 1)} Gyr`;
       }
     }
     ctx.restore();
@@ -1424,8 +1671,8 @@ export class ChemEvoModal {
   private drawNoCo(): void {
     this.drawElementRatioSubpanel(this.noCanvasEl, 'no');
     this.drawElementRatioSubpanel(this.coCanvasEl, 'co');
-    if (this.evo) {
-      this.noReadoutEl.textContent = `Peak log(N/O) = ${fmtSigned(this.evo.peak_log_n_o, 2)}\u2003Final 12+log(O/H) = ${this.evo.final_oh_12.toFixed(2)}\u2003log(C/O) = ${fmtSigned(this.evo.final_log_c_o, 2)}`;
+    if (this.evo && this.noReadoutEl) {
+      this.noReadoutEl.textContent = `Peak log(N/O) = ${fmtSigned(this.evo.peak_log_n_o, 2)}\u2003Final 12+log(O/H) = ${safeFixed(this.evo.final_oh_12, 2)}\u2003log(C/O) = ${fmtSigned(this.evo.final_log_c_o, 2)}`;
     }
   }
 
@@ -1512,10 +1759,20 @@ export class ChemEvoModal {
       };
 
       for (const g of this.benchmarks.jwst_highz_galaxies) {
+        const yVal = kind === 'no' ? g.log_n_o : g.log_c_o;
+        const yErr = kind === 'no' ? g.log_n_o_err : g.log_c_o_err;
+        if (
+          !Number.isFinite(g.oh_12) ||
+          !Number.isFinite(yVal) ||
+          !Number.isFinite(g.oh_12_err) ||
+          !Number.isFinite(yErr)
+        ) {
+          continue;
+        }
         const gx = mapX(g.oh_12);
-        const gy = mapY(kind === 'no' ? g.log_n_o : g.log_c_o);
+        const gy = mapY(yVal);
         const ex = (g.oh_12_err / (xMax - xMin)) * pw;
-        const ey = ((kind === 'no' ? g.log_n_o_err : g.log_c_o_err) / (yMax - yMin)) * ph;
+        const ey = (yErr / (yMax - yMin)) * ph;
 
         ctx.strokeStyle = pal.jwst;
         ctx.lineWidth = 1.2;
@@ -1550,33 +1807,47 @@ export class ChemEvoModal {
     // Model track
     if (this.evo && this.evo.steps.length > 2) {
       const steps = this.evo.steps;
-      const tMax = Math.max(0.1, this.evo.params.t_max_gyr);
+      const tMax = Number.isFinite(this.evo.params.t_max_gyr)
+        ? Math.max(0.1, this.evo.params.t_max_gyr)
+        : 13.8;
       ctx.lineWidth = 2.6;
       ctx.lineCap = 'round';
       for (let i = 2; i < steps.length; i++) {
         const a = steps[i - 1];
         const b = steps[i];
+        const ya = kind === 'no' ? a.log_n_o : a.log_c_o;
+        const yb = kind === 'no' ? b.log_n_o : b.log_c_o;
+        if (
+          !Number.isFinite(a.oh_12_plus_log) ||
+          !Number.isFinite(b.oh_12_plus_log) ||
+          !Number.isFinite(ya) ||
+          !Number.isFinite(yb) ||
+          !Number.isFinite(b.time_gyr)
+        ) {
+          continue;
+        }
         if (a.oh_12_plus_log < xMin - 0.5 && b.oh_12_plus_log < xMin - 0.5) continue;
         const frac = b.time_gyr / tMax;
         ctx.strokeStyle =
           frac < 0.35 ? pal.trackStart : frac < 0.72 ? pal.trackMid : pal.trackEnd;
-        const ya = kind === 'no' ? a.log_n_o : a.log_c_o;
-        const yb = kind === 'no' ? b.log_n_o : b.log_c_o;
         ctx.beginPath();
         ctx.moveTo(mapX(a.oh_12_plus_log), mapY(ya));
         ctx.lineTo(mapX(b.oh_12_plus_log), mapY(yb));
         ctx.stroke();
       }
       const last = steps[steps.length - 1];
-      const lx = mapX(last.oh_12_plus_log);
-      const ly = mapY(kind === 'no' ? last.log_n_o : last.log_c_o);
-      ctx.fillStyle = pal.trackEnd;
-      ctx.beginPath();
-      ctx.arc(lx, ly, 4.8, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.strokeStyle = pal.text;
-      ctx.lineWidth = 1.4;
-      ctx.stroke();
+      const lastY = kind === 'no' ? last.log_n_o : last.log_c_o;
+      if (Number.isFinite(last.oh_12_plus_log) && Number.isFinite(lastY)) {
+        const lx = mapX(last.oh_12_plus_log);
+        const ly = mapY(lastY);
+        ctx.fillStyle = pal.trackEnd;
+        ctx.beginPath();
+        ctx.arc(lx, ly, 4.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = pal.text;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
     }
 
     ctx.restore();
@@ -1635,9 +1906,14 @@ export class ChemEvoModal {
       { label: 'Ejected IGM', mod: b.frac_ejected_igm, obs: p14.frac_ejected_igm, err: p14.frac_ejected_err, color: pal.ejected },
     ];
 
-    const yMax = Math.max(
+    const yMax = safeMax(
+      cats.map((c) => {
+        const modV = Number.isFinite(c.mod) ? c.mod : 0;
+        const obsV = Number.isFinite(c.obs) ? c.obs : 0;
+        const errV = Number.isFinite(c.err) ? c.err : 0;
+        return Math.max(modV, obsV + errV) * 1.15;
+      }),
       0.55,
-      ...cats.map((c) => Math.max(c.mod, c.obs + c.err) * 1.15),
     );
     const mapY = (v: number) => padT + ph - (v / yMax) * ph;
 
@@ -1662,11 +1938,14 @@ export class ChemEvoModal {
     const barW = Math.min(42, groupW * 0.30);
 
     cats.forEach((c, idx) => {
+      const modV = Number.isFinite(c.mod) ? Math.max(0, c.mod) : 0;
+      const obsV = Number.isFinite(c.obs) ? Math.max(0, c.obs) : 0;
+      const errV = Number.isFinite(c.err) ? Math.max(0, c.err) : 0;
       const cx = padL + (idx + 0.5) * groupW;
       const xMod = cx - barW - 3;
       const xObs = cx + 3;
-      const yMod = mapY(c.mod);
-      const yObs = mapY(c.obs);
+      const yMod = mapY(modV);
+      const yObs = mapY(obsV);
       const base = padT + ph;
 
       // Model solid bar
@@ -1681,8 +1960,8 @@ export class ChemEvoModal {
       ctx.strokeRect(xObs, yObs, barW, Math.max(1, base - yObs));
 
       // Observational error bar on Peeples+14
-      const eTop = mapY(Math.min(yMax, c.obs + c.err));
-      const eBot = mapY(Math.max(0, c.obs - c.err));
+      const eTop = mapY(Math.min(yMax, obsV + errV));
+      const eBot = mapY(Math.max(0, obsV - errV));
       const ex = xObs + barW * 0.5;
       ctx.strokeStyle = pal.peeplesOutline;
       ctx.lineWidth = 1.3;
@@ -1699,9 +1978,9 @@ export class ChemEvoModal {
       ctx.font = `600 10px ${UI_SANS}`;
       ctx.fillStyle = pal.text;
       ctx.textAlign = 'center';
-      ctx.fillText(`${(c.mod * 100).toFixed(1)}%`, xMod + barW * 0.5, Math.max(padT + 11, yMod - 5));
+      ctx.fillText(`${(modV * 100).toFixed(1)}%`, xMod + barW * 0.5, Math.max(padT + 11, yMod - 5));
       ctx.fillStyle = pal.textMuted;
-      ctx.fillText(`${(c.obs * 100).toFixed(0)}%`, xObs + barW * 0.5, Math.max(padT + 11, eTop - 5));
+      ctx.fillText(`${(obsV * 100).toFixed(0)}%`, xObs + barW * 0.5, Math.max(padT + 11, eTop - 5));
 
       // Category label
       ctx.font = `600 11px ${UI_SANS}`;
@@ -1748,7 +2027,9 @@ export class ChemEvoModal {
     const ph = Math.max(80, h - padT - padB);
 
     const xMin = 0.0;
-    const xMax = Math.max(0.5, this.evo.params.t_max_gyr);
+    const xMax = Number.isFinite(this.evo.params.t_max_gyr)
+      ? Math.max(0.5, this.evo.params.t_max_gyr)
+      : 13.8;
     this.yieldPlotBox = { x: padL, y: padT, w: pw, h: ph, xMin, xMax };
 
     const isCum = this.yieldView === 'cumulative';
@@ -1791,7 +2072,7 @@ export class ChemEvoModal {
     for (const ser of series) {
       for (const s of steps) {
         const v = ser.get(s);
-        if (v > maxVal) maxVal = v;
+        if (Number.isFinite(v) && v > maxVal) maxVal = v;
       }
     }
     const logMax = Math.ceil(Math.log10(maxVal * 1.3));
@@ -1860,7 +2141,10 @@ export class ChemEvoModal {
       let started = false;
       for (const s of steps) {
         const v = ser.get(s);
-        if (v <= Math.pow(10, logMin - 0.4)) continue;
+        if (!Number.isFinite(s.time_gyr) || !Number.isFinite(v) || v <= Math.pow(10, logMin - 0.4)) {
+          started = false;
+          continue;
+        }
         const px = mapX(s.time_gyr);
         const py = mapY(v);
         if (!started) {
@@ -1877,28 +2161,37 @@ export class ChemEvoModal {
     // Hover crosshair
     if (this.hoverYieldStepIdx !== null && steps[this.hoverYieldStepIdx]) {
       const hs = steps[this.hoverYieldStepIdx];
-      const hx = mapX(hs.time_gyr);
-      ctx.strokeStyle = pal.axis;
-      ctx.lineWidth = 1.1;
-      ctx.beginPath();
-      ctx.moveTo(hx, padT);
-      ctx.lineTo(hx, padT + ph);
-      ctx.stroke();
-      if (isCum) {
-        this.yieldReadoutEl.innerHTML = formatMathHtml(
-          `t = ${hs.time_gyr.toFixed(2)} Gyr\u2003O_CC = ${fmtSci(hs.cum_o_ccsn)}\u2003Fe_Ia = ${fmtSci(hs.cum_fe_snia)}\u2003N_AGB = ${fmtSci(hs.cum_n_agb + hs.cum_n_vms)} Msun`,
-        );
-      } else {
-        this.yieldReadoutEl.innerHTML = formatMathHtml(
-          `t = ${hs.time_gyr.toFixed(2)} Gyr\u2003O_CC = ${fmtSci(hs.rate_o_ccsn)}\u2003Fe_Ia = ${fmtSci(hs.rate_fe_snia)}\u2003N_AGB = ${fmtSci(hs.rate_n_agb + hs.rate_n_vms)} Msun/Gyr`,
-        );
+      if (Number.isFinite(hs.time_gyr)) {
+        const hx = mapX(hs.time_gyr);
+        ctx.strokeStyle = pal.axis;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(hx, padT);
+        ctx.lineTo(hx, padT + ph);
+        ctx.stroke();
       }
-    } else {
+      if (this.yieldReadoutEl) {
+        if (isCum) {
+          this.yieldReadoutEl.innerHTML = formatMathHtml(
+            `t = ${safeFixed(hs.time_gyr, 2)} Gyr\u2003O_CC = ${fmtSci(hs.cum_o_ccsn)}\u2003Fe_Ia = ${fmtSci(hs.cum_fe_snia)}\u2003N_AGB = ${fmtSci(hs.cum_n_agb + hs.cum_n_vms)} Msun`,
+          );
+        } else {
+          this.yieldReadoutEl.innerHTML = formatMathHtml(
+            `t = ${safeFixed(hs.time_gyr, 2)} Gyr\u2003O_CC = ${fmtSci(hs.rate_o_ccsn)}\u2003Fe_Ia = ${fmtSci(hs.rate_fe_snia)}\u2003N_AGB = ${fmtSci(hs.rate_n_agb + hs.rate_n_vms)} Msun/Gyr`,
+          );
+        }
+      }
+    } else if (this.yieldReadoutEl) {
       const last = steps[steps.length - 1];
+      const feTotal =
+        (Number.isFinite(last.cum_fe_ccsn) ? last.cum_fe_ccsn : 0) +
+        (Number.isFinite(last.cum_fe_snia) ? last.cum_fe_snia : 0);
       const sniaShare =
-        last.cum_fe_snia / Math.max(1, last.cum_fe_ccsn + last.cum_fe_snia);
+        feTotal > 0 && Number.isFinite(last.cum_fe_snia)
+          ? (last.cum_fe_snia / feTotal) * 100
+          : 0;
       this.yieldReadoutEl.innerHTML = formatMathHtml(
-        `SN Ia Fe Share: ${(sniaShare * 100).toFixed(1)}%\u2003Total Produced Z = ${fmtSci(last.m_z_produced_msun)} Msun`,
+        `SN Ia Fe Share: ${sniaShare.toFixed(1)}%\u2003Total Produced Z = ${fmtSci(last.m_z_produced_msun)} Msun`,
       );
     }
 

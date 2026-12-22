@@ -6,6 +6,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
@@ -250,19 +251,291 @@ const PRESET_DEFAULTS: Record<CmbPresetId, CmbCosmoParams> = {
   },
 };
 
+const VALID_CMB_TABS = new Set<CmbTabId>(['tt', 'pol', 'bb_lens', 'scorecard']);
+
+const CMB_PARAM_BOUNDS: Readonly<Record<keyof CmbCosmoParams, readonly [number, number]>> = {
+  h0: [55.0, 82.0],
+  omega_b_h2: [0.015, 0.032],
+  omega_c_h2: [0.08, 0.17],
+  n_s: [0.88, 1.05],
+  ln10_as: [2.7, 3.4],
+  tau_reio: [0.01, 0.16],
+  r_tensor: [0.0, 0.1],
+  n_eff: [2.0, 4.5],
+  sum_mnu_ev: [0.0, 0.6],
+  a_lens: [0.0, 2.0],
+};
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null && !Array.isArray(val);
+}
+
+function toFinite(val: unknown, fallback = NaN): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function clampFinite(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function isCmbTabId(val: unknown): val is CmbTabId {
+  return typeof val === 'string' && VALID_CMB_TABS.has(val as CmbTabId);
+}
+
+function isCmbPresetId(val: unknown): val is CmbPresetId {
+  return typeof val === 'string' && Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, val);
+}
+
+function fmtFixed(val: unknown, digits = 2, fallback = 'N/A'): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return val.toFixed(digits);
+}
+
 function fmtSignedPct(val: number, digits = 1): string {
-  if (val > 0) return `+${val.toFixed(digits)}%`;
-  if (val < 0) return `\u2212${Math.abs(val).toFixed(digits)}%`;
-  return `0.${'0'.repeat(digits)}%`;
+  if (!Number.isFinite(val)) return 'N/A';
+  const d = Number.isInteger(digits) && digits >= 0 ? digits : 1;
+  if (val > 0) return `+${val.toFixed(d)}%`;
+  if (val < 0) return `\u2212${Math.abs(val).toFixed(d)}%`;
+  return d === 0 ? '0%' : `0.${'0'.repeat(d)}%`;
 }
 
 function fmtSciShort(val: number): string {
-  if (!Number.isFinite(val) || val <= 0) return '0';
+  if (!Number.isFinite(val)) return 'N/A';
+  if (val <= 0) return '0';
   if (val >= 0.01 && val < 1000) return val.toFixed(3);
   const exp = Math.floor(Math.log10(Math.abs(val)));
   const mant = val / Math.pow(10, exp);
   const sign = exp < 0 ? '\u2212' : '';
   return `${mant.toFixed(2)} \u00d7 10<sup>${sign}${Math.abs(exp)}</sup>`;
+}
+
+function normalizeBandpowerList(raw: unknown): CmbBandpowerPoint[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CmbBandpowerPoint[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const ell = toFinite(item.ell);
+    const value = toFinite(item.value);
+    if (!Number.isFinite(ell) || !Number.isFinite(value)) continue;
+    out.push({
+      survey: typeof item.survey === 'string' ? item.survey : '',
+      spectrum: typeof item.spectrum === 'string' ? item.spectrum : '',
+      ell,
+      ell_min: toFinite(item.ell_min, ell),
+      ell_max: toFinite(item.ell_max, ell),
+      value,
+      err_low: Math.max(0, toFinite(item.err_low, 0)),
+      err_high: Math.max(0, toFinite(item.err_high, 0)),
+      is_upper_limit: Boolean(item.is_upper_limit),
+      citation: typeof item.citation === 'string' ? item.citation : '',
+    });
+  }
+  return out;
+}
+
+function normalizeForecastList(raw: unknown): CmbForecastPoint[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CmbForecastPoint[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const ell = toFinite(item.ell);
+    if (!Number.isFinite(ell)) continue;
+    out.push({
+      ell,
+      litebird_bb_1sigma_uk2: toFinite(item.litebird_bb_1sigma_uk2),
+      cmbs4_bb_1sigma_uk2: toFinite(item.cmbs4_bb_1sigma_uk2),
+      dl_bb_r001_uk2: toFinite(item.dl_bb_r001_uk2),
+      dl_bb_r0001_uk2: toFinite(item.dl_bb_r0001_uk2),
+    });
+  }
+  return out;
+}
+
+function normalizeScorecardList(raw: unknown): CmbPresetScorecardRow[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CmbPresetScorecardRow[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    out.push({
+      preset_id: typeof item.preset_id === 'string' ? item.preset_id : '',
+      name: typeof item.name === 'string' ? item.name : 'Unknown',
+      h0: toFinite(item.h0),
+      omega_b_h2: toFinite(item.omega_b_h2),
+      omega_c_h2: toFinite(item.omega_c_h2),
+      n_eff: toFinite(item.n_eff),
+      sum_mnu_ev: toFinite(item.sum_mnu_ev),
+      r_tensor: toFinite(item.r_tensor),
+      z_star: toFinite(item.z_star),
+      r_s_star_mpc: toFinite(item.r_s_star_mpc),
+      hundred_theta_star: toFinite(item.hundred_theta_star),
+      ell_a: toFinite(item.ell_a),
+      ell_1: toFinite(item.ell_1),
+      dl_tt_peak1_uk2: toFinite(item.dl_tt_peak1_uk2),
+      peak1_to_peak2_ratio: toFinite(item.peak1_to_peak2_ratio),
+      ell_d_silk: toFinite(item.ell_d_silk),
+      sigma8: toFinite(item.sigma8),
+      lensing_peak_1e7: toFinite(item.lensing_peak_1e7),
+      chi2_red: toFinite(item.chi2_red),
+    });
+  }
+  return out;
+}
+
+function normalizeCmbResult(
+  raw: unknown,
+  fallbackParams: CmbCosmoParams,
+  fallbackPreset: CmbPresetId,
+): CmbSpectraResult | null {
+  if (!isRecord(raw) || !isRecord(raw.geometry) || !Array.isArray(raw.spectra)) return null;
+  const rp = isRecord(raw.params) ? raw.params : {};
+  const rg = raw.geometry;
+  const params: CmbCosmoParams = {
+    h0: toFinite(rp.h0, fallbackParams.h0),
+    omega_b_h2: toFinite(rp.omega_b_h2, fallbackParams.omega_b_h2),
+    omega_c_h2: toFinite(rp.omega_c_h2, fallbackParams.omega_c_h2),
+    n_s: toFinite(rp.n_s, fallbackParams.n_s),
+    ln10_as: toFinite(rp.ln10_as, fallbackParams.ln10_as),
+    tau_reio: toFinite(rp.tau_reio, fallbackParams.tau_reio),
+    r_tensor: toFinite(rp.r_tensor, fallbackParams.r_tensor),
+    n_eff: toFinite(rp.n_eff, fallbackParams.n_eff),
+    sum_mnu_ev: toFinite(rp.sum_mnu_ev, fallbackParams.sum_mnu_ev),
+    a_lens: toFinite(rp.a_lens, fallbackParams.a_lens),
+  };
+  const geometry: CmbAcousticGeometry = {
+    h: toFinite(rg.h),
+    omega_b: toFinite(rg.omega_b),
+    omega_c: toFinite(rg.omega_c),
+    omega_nu_h2: toFinite(rg.omega_nu_h2),
+    omega_m_h2: toFinite(rg.omega_m_h2),
+    omega_m: toFinite(rg.omega_m),
+    omega_lambda: toFinite(rg.omega_lambda),
+    omega_r_h2: toFinite(rg.omega_r_h2),
+    a_s: toFinite(rg.a_s),
+    z_star: toFinite(rg.z_star),
+    z_eq: toFinite(rg.z_eq),
+    r_s_star_mpc: toFinite(rg.r_s_star_mpc),
+    d_m_star_mpc: toFinite(rg.d_m_star_mpc),
+    d_a_star_mpc: toFinite(rg.d_a_star_mpc),
+    theta_star_rad: toFinite(rg.theta_star_rad),
+    hundred_theta_star: toFinite(rg.hundred_theta_star),
+    ell_a: toFinite(rg.ell_a),
+    r_baryon_star: toFinite(rg.r_baryon_star),
+    r_rad_star: toFinite(rg.r_rad_star),
+    ell_d_silk: toFinite(rg.ell_d_silk),
+    k_d_silk_mpc_inv: toFinite(rg.k_d_silk_mpc_inv),
+    sigma8: toFinite(rg.sigma8),
+    s8_param: toFinite(rg.s8_param),
+    z_reio: toFinite(rg.z_reio),
+    n_tensor: toFinite(rg.n_tensor),
+  };
+  const peak_markers: CmbPeakMarker[] = [];
+  if (Array.isArray(raw.peak_markers)) {
+    for (const item of raw.peak_markers) {
+      if (!isRecord(item)) continue;
+      peak_markers.push({
+        order: toFinite(item.order, peak_markers.length + 1),
+        label: typeof item.label === 'string' ? item.label : `Peak ${peak_markers.length + 1}`,
+        ell: toFinite(item.ell),
+        dl_tt_uk2: toFinite(item.dl_tt_uk2),
+        kind: typeof item.kind === 'string' ? item.kind : '',
+      });
+    }
+  }
+  const spectra: CmbSpectrumPoint[] = [];
+  for (const item of raw.spectra) {
+    if (!isRecord(item)) continue;
+    const ell = toFinite(item.ell);
+    if (!Number.isFinite(ell)) continue;
+    spectra.push({
+      ell,
+      dl_tt_uk2: toFinite(item.dl_tt_uk2),
+      dl_tt_unlensed_uk2: toFinite(item.dl_tt_unlensed_uk2),
+      dl_te_uk2: toFinite(item.dl_te_uk2),
+      dl_ee_uk2: toFinite(item.dl_ee_uk2),
+      dl_bb_uk2: toFinite(item.dl_bb_uk2),
+      dl_bb_prim_uk2: toFinite(item.dl_bb_prim_uk2),
+      dl_bb_lens_uk2: toFinite(item.dl_bb_lens_uk2),
+      cl_phiphi_l4_2pi: toFinite(item.cl_phiphi_l4_2pi),
+      dl_tt_planck18_uk2: toFinite(item.dl_tt_planck18_uk2),
+      tt_frac_resid_pct: toFinite(item.tt_frac_resid_pct),
+      cl_phiphi_planck18: toFinite(item.cl_phiphi_planck18),
+    });
+  }
+  return {
+    preset_id: typeof raw.preset_id === 'string' ? raw.preset_id : fallbackPreset,
+    preset_name: typeof raw.preset_name === 'string' ? raw.preset_name : '',
+    survey_focus: typeof raw.survey_focus === 'string' ? raw.survey_focus : '',
+    params,
+    geometry,
+    ell_1: toFinite(raw.ell_1),
+    dl_tt_peak1_uk2: toFinite(raw.dl_tt_peak1_uk2),
+    ell_2: toFinite(raw.ell_2),
+    dl_tt_peak2_uk2: toFinite(raw.dl_tt_peak2_uk2),
+    ell_3: toFinite(raw.ell_3),
+    dl_tt_peak3_uk2: toFinite(raw.dl_tt_peak3_uk2),
+    peak1_to_peak2_ratio: toFinite(raw.peak1_to_peak2_ratio),
+    ee_reio_bump_uk2: toFinite(raw.ee_reio_bump_uk2),
+    bb_prim_ell80_uk2: toFinite(raw.bb_prim_ell80_uk2),
+    bb_lens_peak_uk2: toFinite(raw.bb_lens_peak_uk2),
+    lensing_peak_l: toFinite(raw.lensing_peak_l),
+    lensing_peak_val: toFinite(raw.lensing_peak_val),
+    chi2_tt: toFinite(raw.chi2_tt),
+    ndof_tt: toFinite(raw.ndof_tt),
+    chi2_pol: toFinite(raw.chi2_pol),
+    ndof_pol: toFinite(raw.ndof_pol),
+    chi2_lens: toFinite(raw.chi2_lens),
+    ndof_lens: toFinite(raw.ndof_lens),
+    chi2_total: toFinite(raw.chi2_total),
+    ndof_total: toFinite(raw.ndof_total),
+    chi2_red: toFinite(raw.chi2_red),
+    peak_markers,
+    spectra,
+    preset_scorecard: normalizeScorecardList(raw.preset_scorecard),
+    elapsed_ms: toFinite(raw.elapsed_ms),
+  };
+}
+
+function normalizeCmbBenchmarks(raw: unknown): CmbBenchmarksBundle | null {
+  if (!isRecord(raw)) return null;
+  const presets: CmbPresetSpec[] = [];
+  if (Array.isArray(raw.presets)) {
+    for (const item of raw.presets) {
+      if (!isRecord(item) || !isCmbPresetId(item.id)) continue;
+      const def = PRESET_DEFAULTS[item.id];
+      presets.push({
+        id: item.id,
+        name: typeof item.name === 'string' ? item.name : item.id,
+        survey_focus: typeof item.survey_focus === 'string' ? item.survey_focus : '',
+        summary: typeof item.summary === 'string' ? item.summary : '',
+        citation: typeof item.citation === 'string' ? item.citation : '',
+        h0: toFinite(item.h0, def.h0),
+        omega_b_h2: toFinite(item.omega_b_h2, def.omega_b_h2),
+        omega_c_h2: toFinite(item.omega_c_h2, def.omega_c_h2),
+        n_s: toFinite(item.n_s, def.n_s),
+        ln10_as: toFinite(item.ln10_as, def.ln10_as),
+        tau_reio: toFinite(item.tau_reio, def.tau_reio),
+        r_tensor: toFinite(item.r_tensor, def.r_tensor),
+        n_eff: toFinite(item.n_eff, def.n_eff),
+        sum_mnu_ev: toFinite(item.sum_mnu_ev, def.sum_mnu_ev),
+        a_lens: toFinite(item.a_lens, def.a_lens),
+      });
+    }
+  }
+  return {
+    presets,
+    planck18_tt: normalizeBandpowerList(raw.planck18_tt),
+    act_dr6_tt: normalizeBandpowerList(raw.act_dr6_tt),
+    spt3g_tt: normalizeBandpowerList(raw.spt3g_tt),
+    planck18_te: normalizeBandpowerList(raw.planck18_te),
+    planck18_ee: normalizeBandpowerList(raw.planck18_ee),
+    bicep_keck_bk18_bb: normalizeBandpowerList(raw.bicep_keck_bk18_bb),
+    planck18_lensing: normalizeBandpowerList(raw.planck18_lensing),
+    act_dr6_lensing: normalizeBandpowerList(raw.act_dr6_lensing),
+    bb_forecasts: normalizeForecastList(raw.bb_forecasts),
+    preset_scorecard: normalizeScorecardList(raw.preset_scorecard),
+    bk18_r_upper_95: toFinite(raw.bk18_r_upper_95, 0.036),
+  };
 }
 
 export class CmbSpectraModal {
@@ -281,6 +554,11 @@ export class CmbSpectraModal {
     this._rovingTablistCleanups = [];
   }
   private _focusTrap: ModalFocusTrap | null = null;
+  private _unbindBackdropClick: (() => void) | null = null;
+  private listenerAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private rafId: number | null = null;
+  private disposed = false;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: CmbTabId = 'tt';
@@ -325,7 +603,7 @@ export class CmbSpectraModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (this.openFlag && !this.disposed && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
     });
@@ -336,50 +614,81 @@ export class CmbSpectraModal {
   }
 
   open(tab?: CmbTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.disposed) return;
+    const prevTab = this.activeTab;
+    if (tab && isCmbTabId(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    uisfx.play('popover-open');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.attachResizeObserver();
+    this._bindRovingTablists();
     this.syncTabButtons();
+    uisfx.play('popover-open');
     if (this.needsRefresh || !this.data || !this.benchmarks) {
       this.needsRefresh = false;
       void this.refreshAll(!this.benchmarks);
-    } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+    } else if (this.activeTab !== prevTab || this.data) {
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
-    this._unbindRovingTablists();
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
+    this._unbindRovingTablists();
+    this.cancelRedraw();
     this.cancelPendingRequests(true);
     this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.openFlag = false;
+    this._unbindRovingTablists();
+    this.cancelRedraw();
+    this.cancelPendingRequests(true);
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.openFlag = false;
-    this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.listenerAbortCtrl?.abort();
+    this.listenerAbortCtrl = null;
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el?.classList?.remove?.('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
+    this.disposed = true;
+    this.close({ silent: true });
     this.dispose();
+    this.el?.remove?.();
+  }
+
+  private scheduleRedraw(): void {
+    this.cancelRedraw();
+    if (!this.openFlag || this.disposed || typeof requestAnimationFrame !== 'function') return;
+    this.rafId = requestAnimationFrame(() => {
+      this.rafId = null;
+      if (!this.openFlag || this.disposed) return;
+      this.redrawActiveTab();
+    });
+  }
+
+  private cancelRedraw(): void {
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.rafId);
+    }
+    this.rafId = null;
   }
 
   private attachResizeObserver(): void {
@@ -387,7 +696,7 @@ export class CmbSpectraModal {
     const card = this.el.querySelector('.cmb-card');
     if (!card) return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag) this.redrawActiveTab();
+      if (this.openFlag && !this.disposed) this.redrawActiveTab();
     });
     this.resizeObserver.observe(card);
   }
@@ -400,11 +709,17 @@ export class CmbSpectraModal {
   private cancelPendingRequests(markDirty = false): void {
     const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
     if (hadPending && markDirty) {
       this.needsRefresh = true;
@@ -441,16 +756,16 @@ export class CmbSpectraModal {
         </header>
 
         <nav class="cmb-tabs" role="tablist" aria-label="CMB Spectra Analysis Views">
-          <button type="button" class="cmb-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="tt" data-cursor="pointer">
+          <button type="button" id="cmb-tab-tt" class="cmb-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="cmb-panel-tt" data-tab="tt" data-cursor="pointer">
             1. Temperature TT &amp; Acoustic Peaks
           </button>
-          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="pol" data-cursor="pointer">
+          <button type="button" id="cmb-tab-pol" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="cmb-panel-pol" data-tab="pol" data-cursor="pointer">
             2. Polarization TE &amp; EE Reionization
           </button>
-          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="bb_lens" data-cursor="pointer">
+          <button type="button" id="cmb-tab-bb_lens" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="cmb-panel-bb_lens" data-tab="bb_lens" data-cursor="pointer">
             3. Inflationary B-Modes &amp; CMB Lensing
           </button>
-          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="scorecard" data-cursor="pointer">
+          <button type="button" id="cmb-tab-scorecard" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="cmb-panel-scorecard" data-tab="scorecard" data-cursor="pointer">
             4. Parameter Diagnostics &amp; Survey Scorecard
           </button>
         </nav>
@@ -570,7 +885,7 @@ export class CmbSpectraModal {
             <section class="cmb-kpi-strip" data-slot="kpi-strip" aria-label="CMB Acoustic Geometry and Fit Diagnostics"></section>
 
             <!-- Tab 1: Temperature TT & Acoustic Peaks -->
-            <section class="cmb-panel active" data-panel="tt">
+            <section id="cmb-panel-tt" class="cmb-panel active" role="tabpanel" aria-labelledby="cmb-tab-tt" data-panel="tt">
               <div class="cmb-grid-2">
                 <div class="cmb-canvas-card">
                   <div class="cmb-card-head">
@@ -595,7 +910,7 @@ export class CmbSpectraModal {
             </section>
 
             <!-- Tab 2: Polarization TE & EE Reionization -->
-            <section class="cmb-panel" data-panel="pol">
+            <section id="cmb-panel-pol" class="cmb-panel" role="tabpanel" aria-labelledby="cmb-tab-pol" data-panel="pol">
               <div class="cmb-grid-2">
                 <div class="cmb-canvas-card">
                   <div class="cmb-card-head">
@@ -620,7 +935,7 @@ export class CmbSpectraModal {
             </section>
 
             <!-- Tab 3: Inflationary B-Modes & CMB Lensing -->
-            <section class="cmb-panel" data-panel="bb_lens">
+            <section id="cmb-panel-bb_lens" class="cmb-panel" role="tabpanel" aria-labelledby="cmb-tab-bb_lens" data-panel="bb_lens">
               <div class="cmb-grid-2">
                 <div class="cmb-canvas-card">
                   <div class="cmb-card-head">
@@ -645,7 +960,7 @@ export class CmbSpectraModal {
             </section>
 
             <!-- Tab 4: Parameter Diagnostics & Survey Scorecard -->
-            <section class="cmb-panel" data-panel="scorecard">
+            <section id="cmb-panel-scorecard" class="cmb-panel" role="tabpanel" aria-labelledby="cmb-tab-scorecard" data-panel="scorecard">
               <div class="cmb-grid-2">
                 <div class="cmb-table-card">
                   <div class="cmb-card-head">
@@ -736,31 +1051,40 @@ export class CmbSpectraModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (ev) => {
-      if (ev.target === this.el) {
-        this.close();
-      }
-    });
+    this.listenerAbortCtrl?.abort();
+    const signal = (this.listenerAbortCtrl = new AbortController()).signal;
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
 
     const closeBtn = this.el.querySelector('[data-action="close"]');
-    closeBtn?.addEventListener('click', () => this.close());
+    closeBtn?.addEventListener('click', () => this.close(), { signal });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab as CmbTabId;
-        if (tab && tab !== this.activeTab) {
-          this.activeTab = tab;
-          uisfx.play('select');
-          this.syncTabButtons();
-          requestAnimationFrame(() => this.redrawActiveTab());
-        }
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          const tab = btn.dataset.tab;
+          if (isCmbTabId(tab) && tab !== this.activeTab) {
+            this.activeTab = tab;
+            uisfx.play('select');
+            this.syncTabButtons();
+            this.scheduleRedraw();
+          }
+        },
+        { signal },
+      );
     });
 
-    this.presetSelect.addEventListener('change', () => {
-      const id = this.presetSelect.value as CmbPresetId;
-      this.applyPreset(id);
-    });
+    this.presetSelect?.addEventListener(
+      'change',
+      () => {
+        const id = this.presetSelect.value;
+        if (isCmbPresetId(id)) {
+          this.applyPreset(id);
+        }
+      },
+      { signal },
+    );
 
     const sliderKeys: Array<keyof CmbCosmoParams> = [
       'h0',
@@ -776,22 +1100,31 @@ export class CmbSpectraModal {
     ];
     sliderKeys.forEach((key) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
-      input?.addEventListener('input', () => {
-        const val = Number(input.value);
-        if (Number.isFinite(val)) {
-          this.params[key] = val;
-          this.syncSliderReadouts();
-          this.scheduleAnalyze();
-        }
-      });
+      input?.addEventListener(
+        'input',
+        () => {
+          const val = Number(input.value);
+          const [min, max] = CMB_PARAM_BOUNDS[key];
+          if (Number.isFinite(val)) {
+            this.params[key] = clampFinite(val, min, max, PRESET_DEFAULTS.planck18_lcdm[key]);
+            this.syncSliderReadouts();
+            this.scheduleAnalyze();
+          }
+        },
+        { signal },
+      );
     });
 
     const bindToggle = (name: string, setter: (checked: boolean) => void) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-toggle="${name}"]`);
-      input?.addEventListener('change', () => {
-        setter(input.checked);
-        this.redrawActiveTab();
-      });
+      input?.addEventListener(
+        'change',
+        () => {
+          setter(input.checked);
+          this.redrawActiveTab();
+        },
+        { signal },
+      );
     };
     bindToggle('obs', (v) => {
       this.showObsData = v;
@@ -803,25 +1136,62 @@ export class CmbSpectraModal {
       this.showForecasts = v;
     });
 
-    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
-      void this.handleExport('csv');
-    });
-    this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => {
-      void this.handleExport('latex');
-    });
-    this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener('click', () => {
-      void this.handleExport('bibtex');
-    });
+    this.el.querySelector('[data-action="export-csv"]')?.addEventListener(
+      'click',
+      () => {
+        void this.handleExport('csv');
+      },
+      { signal },
+    );
+    this.el.querySelector('[data-action="export-latex"]')?.addEventListener(
+      'click',
+      () => {
+        void this.handleExport('latex');
+      },
+      { signal },
+    );
+    this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener(
+      'click',
+      () => {
+        void this.handleExport('bibtex');
+      },
+      { signal },
+    );
+
+    const activateScorecardRow = (target: EventTarget | null) => {
+      const tr = (target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset-row]');
+      if (!tr) return;
+      const pid = tr.dataset.presetRow;
+      if (isCmbPresetId(pid)) {
+        uisfx.play('click');
+        this.applyPreset(pid);
+      }
+    };
+    this.scorecardBodyEl?.addEventListener(
+      'click',
+      (e) => {
+        activateScorecardRow(e.target);
+      },
+      { signal },
+    );
+    this.scorecardBodyEl?.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset-row]');
+        if (!tr) return;
+        e.preventDefault();
+        activateScorecardRow(tr);
+      }
+    }, { signal });
 
     this.syncSliderInputsAndReadouts();
   }
 
   private applyPreset(id: CmbPresetId): void {
+    if (this.disposed || !isCmbPresetId(id)) return;
     const def = PRESET_DEFAULTS[id];
-    if (!def) return;
     this.preset = id;
     this.params = { ...def };
-    this.presetSelect.value = id;
+    if (this.presetSelect) this.presetSelect.value = id;
     this.syncSliderInputsAndReadouts();
     this.scheduleAnalyze(0);
   }
@@ -840,8 +1210,11 @@ export class CmbSpectraModal {
       ['a_lens', this.params.a_lens],
     ];
     for (const [k, v] of entries) {
+      const [min, max] = CMB_PARAM_BOUNDS[k];
+      const clamped = clampFinite(v, min, max, PRESET_DEFAULTS.planck18_lcdm[k]);
+      this.params[k] = clamped;
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${k}"]`);
-      if (input) input.value = String(v);
+      if (input) input.value = String(clamped);
     }
     this.syncSliderReadouts();
   }
@@ -851,16 +1224,16 @@ export class CmbSpectraModal {
       const node = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
       if (node) node.textContent = text;
     };
-    setVal('h0', `${this.params.h0.toFixed(2)} km/s/Mpc`);
-    setVal('omega_b_h2', this.params.omega_b_h2.toFixed(5));
-    setVal('omega_c_h2', this.params.omega_c_h2.toFixed(4));
-    setVal('n_s', this.params.n_s.toFixed(4));
-    setVal('ln10_as', this.params.ln10_as.toFixed(3));
-    setVal('tau_reio', this.params.tau_reio.toFixed(4));
-    setVal('r_tensor', this.params.r_tensor.toFixed(3));
-    setVal('n_eff', this.params.n_eff.toFixed(3));
-    setVal('sum_mnu_ev', `${this.params.sum_mnu_ev.toFixed(2)} eV`);
-    setVal('a_lens', this.params.a_lens.toFixed(2));
+    setVal('h0', `${fmtFixed(this.params.h0, 2)} km/s/Mpc`);
+    setVal('omega_b_h2', fmtFixed(this.params.omega_b_h2, 5));
+    setVal('omega_c_h2', fmtFixed(this.params.omega_c_h2, 4));
+    setVal('n_s', fmtFixed(this.params.n_s, 4));
+    setVal('ln10_as', fmtFixed(this.params.ln10_as, 3));
+    setVal('tau_reio', fmtFixed(this.params.tau_reio, 4));
+    setVal('r_tensor', fmtFixed(this.params.r_tensor, 3));
+    setVal('n_eff', fmtFixed(this.params.n_eff, 3));
+    setVal('sum_mnu_ev', `${fmtFixed(this.params.sum_mnu_ev, 2)} eV`);
+    setVal('a_lens', fmtFixed(this.params.a_lens, 2));
   }
 
   private syncTabButtons(): void {
@@ -871,29 +1244,45 @@ export class CmbSpectraModal {
   }
 
   private scheduleAnalyze(delayMs = 55): void {
+    if (this.disposed) return;
     if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
     }
-    this.fetchTimer = window.setTimeout(() => {
+    const safeDelay = Number.isFinite(delayMs) && delayMs >= 0 ? delayMs : 55;
+    const setTimer =
+      typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout.bind(window)
+        : setTimeout;
+    this.fetchTimer = setTimer(() => {
       this.fetchTimer = null;
+      if (this.disposed) return;
       void this.refreshAll(false);
-    }, delayMs);
+    }, safeDelay) as unknown as number;
   }
 
   private buildRequestPayload(): Record<string, unknown> {
+    const def = PRESET_DEFAULTS.planck18_lcdm;
+    const bounded = (key: keyof CmbCosmoParams): number => {
+      const [min, max] = CMB_PARAM_BOUNDS[key];
+      return clampFinite(this.params[key], min, max, def[key]);
+    };
     return {
       preset: this.preset,
-      h0: this.params.h0,
-      omega_b_h2: this.params.omega_b_h2,
-      omega_c_h2: this.params.omega_c_h2,
-      n_s: this.params.n_s,
-      ln10_as: this.params.ln10_as,
-      tau_reio: this.params.tau_reio,
-      r_tensor: this.params.r_tensor,
-      n_eff: this.params.n_eff,
-      sum_mnu_ev: this.params.sum_mnu_ev,
-      a_lens: this.params.a_lens,
+      h0: bounded('h0'),
+      omega_b_h2: bounded('omega_b_h2'),
+      omega_c_h2: bounded('omega_c_h2'),
+      n_s: bounded('n_s'),
+      ln10_as: bounded('ln10_as'),
+      tau_reio: bounded('tau_reio'),
+      r_tensor: bounded('r_tensor'),
+      n_eff: bounded('n_eff'),
+      sum_mnu_ev: bounded('sum_mnu_ev'),
+      a_lens: bounded('a_lens'),
     };
   }
 
@@ -933,9 +1322,11 @@ export class CmbSpectraModal {
     }
   }
 
-  private clearColdSkeletonsOnError(): void {
+  private clearColdSkeletonsOnError(errorMsg?: string): void {
     if (this.kpiStripEl && this.kpiStripEl.querySelector('.cgs-skeleton-stack')) {
-      this.kpiStripEl.innerHTML = '';
+      this.kpiStripEl.innerHTML = errorMsg
+        ? `<div class="cmb-kpi" role="alert" style="grid-column:1 / -1"><div class="cmb-kpi-label">CMB Spectra Error</div><div class="cmb-kpi-sub">${escapeHtml(errorMsg)}</div></div>`
+        : '';
     }
     if (this.geomTableBodyEl && this.geomTableBodyEl.querySelector('.cgs-skeleton-stack')) {
       this.geomTableBodyEl.innerHTML = '';
@@ -949,6 +1340,7 @@ export class CmbSpectraModal {
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    if (this.disposed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
@@ -958,7 +1350,7 @@ export class CmbSpectraModal {
     if (!this.data) {
       this.renderColdSkeletons();
     }
-    this.statusEl.textContent = 'Computing...';
+    if (this.statusEl) this.statusEl.textContent = 'Computing...';
     try {
       const tasks: Array<Promise<Response>> = [
         fetch(`${API_BASE}/api/cmb/analyze`, {
@@ -972,63 +1364,89 @@ export class CmbSpectraModal {
         tasks.push(fetch(`${API_BASE}/api/cmb/benchmarks`, { signal: ctrl.signal }));
       }
       const resps = await Promise.all(tasks);
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (this.disposed || ctrl.signal.aborted || seq !== this.reqSeq) return;
 
       if (!resps[0].ok) {
         throw new Error(`HTTP ${resps[0].status}`);
       }
-      const analysis = (await resps[0].json()) as CmbSpectraResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const analysis = normalizeCmbResult(await resps[0].json(), this.params, this.preset);
+      if (this.disposed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (!analysis) {
+        throw new Error('Invalid CMB spectra response');
+      }
       if (resps[1] && resps[1].ok) {
-        const bench = (await resps[1].json()) as CmbBenchmarksBundle;
-        if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-        this.benchmarks = bench;
+        try {
+          const bench = normalizeCmbBenchmarks(await resps[1].json());
+          if (this.disposed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+          if (bench) this.benchmarks = bench;
+        } catch {
+          if (this.disposed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+        }
       }
       this.data = analysis;
       this.lastError = null;
-      this.statusEl.textContent = `${analysis.elapsed_ms.toFixed(1)} ms\u2003ℓ ≤ 4000`;
+      if (this.statusEl) {
+        const ms = Number.isFinite(analysis.elapsed_ms) ? `${analysis.elapsed_ms.toFixed(1)} ms\u2003` : '';
+        this.statusEl.textContent = `${ms}\u2113 \u2264 4000`;
+      }
       this.renderKpiStrip();
       this.renderScorecardTab();
       this.updateDynamicBadges();
       this.redrawActiveTab();
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      this.lastError = err instanceof Error ? err.message : String(err);
+      if (this.disposed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.lastError = errMsg;
       if (!this.data) {
-        this.clearColdSkeletonsOnError();
+        this.clearColdSkeletonsOnError(errMsg);
       }
-      this.statusEl.textContent = 'Error';
-      this.opts.onNotify?.('CMB Spectra request failed', String(err));
+      if (this.statusEl) this.statusEl.textContent = 'Error';
+      this.opts.onNotify?.('CMB Spectra request failed', errMsg);
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.disposed) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/cmb/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildRequestPayload(),
         }),
       });
+      if (this.disposed || ctrl.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const payload = (await resp.json()) as {
-        format: string;
-        filename: string;
-        content: string;
-      };
+      const payload = (await resp.json()) as unknown;
+      if (this.disposed || ctrl.signal.aborted) return;
+      if (!isRecord(payload) || typeof payload.content !== 'string' || payload.content.length === 0) {
+        throw new Error('Empty or invalid export payload');
+      }
+      const ext = format === 'latex' ? 'tex' : format === 'bibtex' ? 'bib' : 'csv';
+      const filename =
+        typeof payload.filename === 'string' && payload.filename.trim()
+          ? payload.filename
+          : `cmb_spectra.${ext}`;
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
           : 'text/plain;charset=utf-8';
-      downloadTextFile(payload.content, payload.filename, mime);
+      downloadTextFile(payload.content, filename, mime);
       uisfx.play('click');
-      this.opts.onNotify?.(`Exported ${payload.filename}`, 'CMB Power Spectra Lab');
+      this.opts.onNotify?.(`Exported ${filename}`, 'CMB Power Spectra Lab');
     } catch (err) {
-      this.opts.onNotify?.('CMB Export failed', String(err));
+      if (this.disposed || ctrl.signal.aborted) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.opts.onNotify?.('CMB Export failed', errMsg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
@@ -1040,64 +1458,74 @@ export class CmbSpectraModal {
     };
     setBadge(
       'badge-tt',
-      `ℓ₁ = ${this.data.ell_1.toFixed(0)}\u2003D₁ = ${this.data.dl_tt_peak1_uk2.toFixed(0)} μK²`,
+      `\u2113\u2081 = ${fmtFixed(this.data.ell_1, 0)}\u2003D\u2081 = ${fmtFixed(this.data.dl_tt_peak1_uk2, 0)} \u03bcK\u00b2`,
     );
     setBadge(
       'badge-resid',
-      `χ²/ν = ${this.data.chi2_red.toFixed(2)}\u2003ℓD = ${this.data.geometry.ell_d_silk.toFixed(0)}`,
+      `\u03c7\u00b2/\u03bd = ${fmtFixed(this.data.chi2_red, 2)}\u2003\u2113D = ${fmtFixed(this.data.geometry.ell_d_silk, 0)}`,
     );
-    setBadge('badge-te', `R* = ${this.data.geometry.r_baryon_star.toFixed(3)}\u2003Planck18 TE`);
+    setBadge('badge-te', `R* = ${fmtFixed(this.data.geometry.r_baryon_star, 3)}\u2003Planck18 TE`);
     setBadge(
       'badge-ee',
-      `τ = ${this.data.params.tau_reio.toFixed(4)}\u2003Bump ${this.data.ee_reio_bump_uk2.toFixed(3)} μK²`,
+      `\u03c4 = ${fmtFixed(this.data.params.tau_reio, 4)}\u2003Bump ${fmtFixed(this.data.ee_reio_bump_uk2, 3)} \u03bcK\u00b2`,
     );
     setBadge(
       'badge-bb',
-      `r = ${this.data.params.r_tensor.toFixed(3)}\u2003BK18 < 0.036`,
+      `r = ${fmtFixed(this.data.params.r_tensor, 3)}\u2003BK18 < 0.036`,
     );
     setBadge(
       'badge-lens',
-      `Σmν = ${this.data.params.sum_mnu_ev.toFixed(2)} eV\u2003σ₈ = ${this.data.geometry.sigma8.toFixed(3)}`,
+      `\u03a3m\u03bd = ${fmtFixed(this.data.params.sum_mnu_ev, 2)} eV\u2003\u03c3\u2088 = ${fmtFixed(this.data.geometry.sigma8, 3)}`,
     );
   }
 
   private renderKpiStrip(): void {
-    if (!this.data) return;
+    if (!this.data || !this.kpiStripEl) return;
     const d = this.data;
     const g = d.geometry;
-    const chiClass = d.chi2_red <= 1.35 ? 'cmb-kpi-good' : '';
-    const rLimitStatus = d.params.r_tensor <= 0.036 ? 'Below BK18 95% bound' : 'Exceeds BK18 95% bound';
+    const chiClass = Number.isFinite(d.chi2_red) && d.chi2_red <= 1.35 ? 'cmb-kpi-good' : '';
+    const rLimitStatus = !Number.isFinite(d.params.r_tensor)
+      ? 'Unknown tensor ratio'
+      : d.params.r_tensor <= 0.036
+        ? 'Below BK18 95% bound'
+        : 'Exceeds BK18 95% bound';
+    const tensorVal =
+      !Number.isFinite(d.params.r_tensor)
+        ? 'N/A'
+        : d.params.r_tensor > 0
+          ? `${fmtSciShort(d.bb_prim_ell80_uk2)} \u03bcK<sup>2</sup>`
+          : '0 (Lensing Only)';
 
     this.kpiStripEl.innerHTML = `
       <div class="cmb-kpi cmb-kpi-accent">
         <div class="cmb-kpi-label">Acoustic Angle 100<i>θ</i><sub>*</sub></div>
-        <div class="cmb-kpi-val mono">${g.hundred_theta_star.toFixed(4)}</div>
-        <div class="cmb-kpi-sub">ℓ<sub>A</sub> = ${g.ell_a.toFixed(1)}\u2003<i>r</i><sub>s</sub> = ${g.r_s_star_mpc.toFixed(1)} Mpc</div>
+        <div class="cmb-kpi-val mono">${fmtFixed(g.hundred_theta_star, 4)}</div>
+        <div class="cmb-kpi-sub">ℓ<sub>A</sub> = ${fmtFixed(g.ell_a, 1)}\u2003<i>r</i><sub>s</sub> = ${fmtFixed(g.r_s_star_mpc, 1)} Mpc</div>
       </div>
       <div class="cmb-kpi">
         <div class="cmb-kpi-label">1st Doppler Peak ℓ<sub>1</sub></div>
-        <div class="cmb-kpi-val mono">${d.ell_1.toFixed(0)}\u2003${d.dl_tt_peak1_uk2.toFixed(0)} μK<sup>2</sup></div>
-        <div class="cmb-kpi-sub"><i>D</i><sub>1</sub>/<i>D</i><sub>2</sub> = ${d.peak1_to_peak2_ratio.toFixed(2)}\u2003<i>R</i><sub>*</sub> = ${g.r_baryon_star.toFixed(3)}</div>
+        <div class="cmb-kpi-val mono">${fmtFixed(d.ell_1, 0)}\u2003${fmtFixed(d.dl_tt_peak1_uk2, 0)} μK<sup>2</sup></div>
+        <div class="cmb-kpi-sub"><i>D</i><sub>1</sub>/<i>D</i><sub>2</sub> = ${fmtFixed(d.peak1_to_peak2_ratio, 2)}\u2003<i>R</i><sub>*</sub> = ${fmtFixed(g.r_baryon_star, 3)}</div>
       </div>
       <div class="cmb-kpi">
         <div class="cmb-kpi-label">Silk Damping ℓ<sub>D</sub></div>
-        <div class="cmb-kpi-val mono">${g.ell_d_silk.toFixed(0)}</div>
-        <div class="cmb-kpi-sub"><i>z</i><sub>*</sub> = ${g.z_star.toFixed(1)}\u2003<i>N</i><sub>eff</sub> = ${d.params.n_eff.toFixed(2)}</div>
+        <div class="cmb-kpi-val mono">${fmtFixed(g.ell_d_silk, 0)}</div>
+        <div class="cmb-kpi-sub"><i>z</i><sub>*</sub> = ${fmtFixed(g.z_star, 1)}\u2003<i>N</i><sub>eff</sub> = ${fmtFixed(d.params.n_eff, 2)}</div>
       </div>
       <div class="cmb-kpi">
         <div class="cmb-kpi-label">Reionization <i>EE</i> Bump</div>
-        <div class="cmb-kpi-val mono">${d.ee_reio_bump_uk2.toFixed(4)} μK<sup>2</sup></div>
-        <div class="cmb-kpi-sub"><i>τ</i><sub>e</sub> = ${d.params.tau_reio.toFixed(4)}\u2003<i>z</i><sub>re</sub> = ${g.z_reio.toFixed(1)}</div>
+        <div class="cmb-kpi-val mono">${fmtFixed(d.ee_reio_bump_uk2, 4)} μK<sup>2</sup></div>
+        <div class="cmb-kpi-sub"><i>τ</i><sub>e</sub> = ${fmtFixed(d.params.tau_reio, 4)}\u2003<i>z</i><sub>re</sub> = ${fmtFixed(g.z_reio, 1)}</div>
       </div>
       <div class="cmb-kpi">
         <div class="cmb-kpi-label">Tensor <i>BB</i> (ℓ = 80)</div>
-        <div class="cmb-kpi-val mono">${d.params.r_tensor > 0 ? fmtSciShort(d.bb_prim_ell80_uk2) + ' μK<sup>2</sup>' : '0 (Lensing Only)'}</div>
+        <div class="cmb-kpi-val mono">${tensorVal}</div>
         <div class="cmb-kpi-sub">${escapeHtml(rLimitStatus)}</div>
       </div>
       <div class="cmb-kpi ${chiClass}">
         <div class="cmb-kpi-label">Planck18 Fit &amp; Lensing</div>
-        <div class="cmb-kpi-val mono">χ<sup>2</sup><sub>red</sub> = ${d.chi2_red.toFixed(2)}</div>
-        <div class="cmb-kpi-sub"><i>σ</i><sub>8</sub> = ${g.sigma8.toFixed(3)}\u2003<i>S</i><sub>8</sub> = ${g.s8_param.toFixed(3)}</div>
+        <div class="cmb-kpi-val mono">χ<sup>2</sup><sub>red</sub> = ${fmtFixed(d.chi2_red, 2)}</div>
+        <div class="cmb-kpi-sub"><i>σ</i><sub>8</sub> = ${fmtFixed(g.sigma8, 3)}\u2003<i>S</i><sub>8</sub> = ${fmtFixed(g.s8_param, 3)}</div>
       </div>
     `;
   }
@@ -1108,89 +1536,78 @@ export class CmbSpectraModal {
     const g = d.geometry;
 
     const geomRows: Array<[string, string, string]> = [
-      ['Recombination Redshift <i>z</i><sub>*</sub>', g.z_star.toFixed(2), 'Hu &amp; Sugiyama (1996) last-scattering surface'],
-      ['Matter–Radiation Equality <i>z</i><sub>eq</sub>', g.z_eq.toFixed(0), 'Sets radiation driving &amp; early ISW peak boost'],
-      ['Sound Horizon <i>r</i><sub>s</sub>(<i>z</i><sub>*</sub>)', `${g.r_s_star_mpc.toFixed(2)} Mpc`, 'Comoving acoustic standard ruler at decoupling'],
-      ['Comoving Distance <i>D</i><sub>M</sub>(<i>z</i><sub>*</sub>)', `${g.d_m_star_mpc.toFixed(1)} Mpc`, 'Flat-geometry distance to last scattering'],
-      ['Angular Diameter <i>D</i><sub>A</sub>(<i>z</i><sub>*</sub>)', `${g.d_a_star_mpc.toFixed(3)} Mpc`, 'Physical angular diameter distance at <i>z</i><sub>*</sub>'],
-      ['Acoustic Angle 100<i>θ</i><sub>*</sub>', g.hundred_theta_star.toFixed(5), 'Sub-0.03% Planck geometric anchor'],
-      ['Acoustic Multipole ℓ<sub>A</sub>', g.ell_a.toFixed(2), 'Fundamental harmonic spacing π / <i>θ</i><sub>*</sub>'],
-      ['Baryon Loading <i>R</i><sub>*</sub>', g.r_baryon_star.toFixed(4), '3<i>ρ</i><sub>b</sub> / (4<i>ρ</i><sub>γ</sub>); boosts odd peaks 1, 3, 5'],
-      ['Silk Damping Scale ℓ<sub>D</sub>', `${g.ell_d_silk.toFixed(1)} (<i>k</i><sub>D</sub> = ${g.k_d_silk_mpc_inv.toFixed(4)} Mpc<sup>−1</sup>)`, 'Photon diffusion cutoff probed by ACT / SPT-3G'],
-      ['Clustering <i>σ</i><sub>8</sub> / <i>S</i><sub>8</sub>', `${g.sigma8.toFixed(4)} / ${g.s8_param.toFixed(4)}`, 'Suppressed by massive neutrino free-streaming'],
-      ['Reionization Midpoint <i>z</i><sub>re</sub>', `${g.z_reio.toFixed(2)} (<i>τ</i><sub>e</sub> = ${d.params.tau_reio.toFixed(4)})`, 'Controls low-ℓ <i>EE</i> bump amplitude ∝ <i>τ</i><sub>e</sub><sup>2</sup>'],
-      ['Slow-Roll Tensor Tilt <i>n</i><sub>t</sub>', `${g.n_tensor.toFixed(4)} (<i>r</i><sub>0.05</sub> = ${d.params.r_tensor.toFixed(3)})`, 'Single-field consistency relation <i>n</i><sub>t</sub> = −<i>r</i>/8'],
-      ['Goodness of Fit χ<sup>2</sup><sub>red</sub>', `${d.chi2_red.toFixed(2)} (TT ${d.chi2_tt.toFixed(1)}, Pol ${d.chi2_pol.toFixed(1)}, Lens ${d.chi2_lens.toFixed(1)})`, 'Joint Planck 2018 TT + TE + EE + Lensing'],
+      ['Recombination Redshift <i>z</i><sub>*</sub>', fmtFixed(g.z_star, 2), 'Hu &amp; Sugiyama (1996) last-scattering surface'],
+      ['Matter–Radiation Equality <i>z</i><sub>eq</sub>', fmtFixed(g.z_eq, 0), 'Sets radiation driving &amp; early ISW peak boost'],
+      ['Sound Horizon <i>r</i><sub>s</sub>(<i>z</i><sub>*</sub>)', `${fmtFixed(g.r_s_star_mpc, 2)} Mpc`, 'Comoving acoustic standard ruler at decoupling'],
+      ['Comoving Distance <i>D</i><sub>M</sub>(<i>z</i><sub>*</sub>)', `${fmtFixed(g.d_m_star_mpc, 1)} Mpc`, 'Flat-geometry distance to last scattering'],
+      ['Angular Diameter <i>D</i><sub>A</sub>(<i>z</i><sub>*</sub>)', `${fmtFixed(g.d_a_star_mpc, 3)} Mpc`, 'Physical angular diameter distance at <i>z</i><sub>*</sub>'],
+      ['Acoustic Angle 100<i>θ</i><sub>*</sub>', fmtFixed(g.hundred_theta_star, 5), 'Sub-0.03% Planck geometric anchor'],
+      ['Acoustic Multipole ℓ<sub>A</sub>', fmtFixed(g.ell_a, 2), 'Fundamental harmonic spacing π / <i>θ</i><sub>*</sub>'],
+      ['Baryon Loading <i>R</i><sub>*</sub>', fmtFixed(g.r_baryon_star, 4), '3<i>ρ</i><sub>b</sub> / (4<i>ρ</i><sub>γ</sub>); boosts odd peaks 1, 3, 5'],
+      ['Silk Damping Scale ℓ<sub>D</sub>', `${fmtFixed(g.ell_d_silk, 1)} (<i>k</i><sub>D</sub> = ${fmtFixed(g.k_d_silk_mpc_inv, 4)} Mpc<sup>−1</sup>)`, 'Photon diffusion cutoff probed by ACT / SPT-3G'],
+      ['Clustering <i>σ</i><sub>8</sub> / <i>S</i><sub>8</sub>', `${fmtFixed(g.sigma8, 4)} / ${fmtFixed(g.s8_param, 4)}`, 'Suppressed by massive neutrino free-streaming'],
+      ['Reionization Midpoint <i>z</i><sub>re</sub>', `${fmtFixed(g.z_reio, 2)} (<i>τ</i><sub>e</sub> = ${fmtFixed(d.params.tau_reio, 4)})`, 'Controls low-ℓ <i>EE</i> bump amplitude ∝ <i>τ</i><sub>e</sub><sup>2</sup>'],
+      ['Slow-Roll Tensor Tilt <i>n</i><sub>t</sub>', `${fmtFixed(g.n_tensor, 4)} (<i>r</i><sub>0.05</sub> = ${fmtFixed(d.params.r_tensor, 3)})`, 'Single-field consistency relation <i>n</i><sub>t</sub> = −<i>r</i>/8'],
+      ['Goodness of Fit χ<sup>2</sup><sub>red</sub>', `${fmtFixed(d.chi2_red, 2)} (TT ${fmtFixed(d.chi2_tt, 1)}, Pol ${fmtFixed(d.chi2_pol, 1)}, Lens ${fmtFixed(d.chi2_lens, 1)})`, 'Joint Planck 2018 TT + TE + EE + Lensing'],
     ];
 
-    this.geomTableBodyEl.innerHTML = geomRows
-      .map(
-        ([label, val, desc]) => `
+    if (this.geomTableBodyEl) {
+      this.geomTableBodyEl.innerHTML = geomRows
+        .map(
+          ([label, val, desc]) => `
         <tr>
           <td>${label}</td>
           <td class="mono"><strong>${val}</strong></td>
           <td>${desc}</td>
         </tr>
       `,
-      )
-      .join('');
+        )
+        .join('');
+    }
 
-    this.peaksTableBodyEl.innerHTML = d.peak_markers
-      .map(
-        (pk) => `
+    if (this.peaksTableBodyEl) {
+      this.peaksTableBodyEl.innerHTML = d.peak_markers
+        .map(
+          (pk) => `
         <tr>
           <td><strong>${escapeHtml(pk.label)}</strong></td>
           <td>${escapeHtml(pk.kind)}</td>
-          <td class="mono">ℓ = ${pk.ell.toFixed(0)}</td>
-          <td class="mono"><strong>${pk.dl_tt_uk2.toFixed(0)}</strong></td>
+          <td class="mono">ℓ = ${fmtFixed(pk.ell, 0)}</td>
+          <td class="mono"><strong>${fmtFixed(pk.dl_tt_uk2, 0)}</strong></td>
         </tr>
       `,
-      )
-      .join('');
+        )
+        .join('');
+    }
 
-    this.scorecardBodyEl.innerHTML = d.preset_scorecard
-      .map((row) => {
-        const isActive = row.preset_id === this.preset;
-        const chiCls = row.chi2_red <= 1.35 ? 'cmb-sig-good' : 'cmb-sig-warn';
-        return `
+    if (this.scorecardBodyEl) {
+      this.scorecardBodyEl.innerHTML = d.preset_scorecard
+        .map((row) => {
+          const isActive = row.preset_id === this.preset;
+          const chiCls = Number.isFinite(row.chi2_red) && row.chi2_red <= 1.35 ? 'cmb-sig-good' : 'cmb-sig-warn';
+          return `
           <tr class="cmb-bench-click ${isActive ? 'cmb-row-highlight' : ''}" data-preset-row="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${isActive}">
             <td><strong>${escapeHtml(row.name)}</strong></td>
-            <td class="mono">${row.h0.toFixed(2)}</td>
-            <td class="mono">${row.n_eff.toFixed(2)}</td>
-            <td class="mono">${row.sum_mnu_ev.toFixed(2)}</td>
-            <td class="mono">${row.r_tensor.toFixed(3)}</td>
-            <td class="mono">${row.hundred_theta_star.toFixed(4)}</td>
-            <td class="mono">${row.ell_a.toFixed(1)}</td>
-            <td class="mono">${row.ell_1.toFixed(0)}</td>
-            <td class="mono">${row.dl_tt_peak1_uk2.toFixed(0)}</td>
-            <td class="mono">${row.ell_d_silk.toFixed(0)}</td>
-            <td class="mono">${row.sigma8.toFixed(3)}</td>
-            <td class="mono ${chiCls}"><strong>${row.chi2_red.toFixed(2)}</strong></td>
+            <td class="mono">${fmtFixed(row.h0, 2)}</td>
+            <td class="mono">${fmtFixed(row.n_eff, 2)}</td>
+            <td class="mono">${fmtFixed(row.sum_mnu_ev, 2)}</td>
+            <td class="mono">${fmtFixed(row.r_tensor, 3)}</td>
+            <td class="mono">${fmtFixed(row.hundred_theta_star, 4)}</td>
+            <td class="mono">${fmtFixed(row.ell_a, 1)}</td>
+            <td class="mono">${fmtFixed(row.ell_1, 0)}</td>
+            <td class="mono">${fmtFixed(row.dl_tt_peak1_uk2, 0)}</td>
+            <td class="mono">${fmtFixed(row.ell_d_silk, 0)}</td>
+            <td class="mono">${fmtFixed(row.sigma8, 3)}</td>
+            <td class="mono ${chiCls}"><strong>${fmtFixed(row.chi2_red, 2)}</strong></td>
           </tr>
         `;
-      })
-      .join('');
-
-    this.scorecardBodyEl.querySelectorAll<HTMLTableRowElement>('[data-preset-row]').forEach((tr) => {
-      const activate = () => {
-        const pid = tr.dataset.presetRow as CmbPresetId;
-        if (pid) {
-          uisfx.play('click');
-          this.applyPreset(pid);
-        }
-      };
-      tr.addEventListener('click', activate);
-      tr.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          activate();
-        }
-      });
-    });
+        })
+        .join('');
+    }
   }
 
   private redrawActiveTab(): void {
-    if (!this.data) return;
+    if (!this.data || this.disposed) return;
     if (this.activeTab === 'tt') {
       this.drawTtCanvas();
       this.drawResidCanvas();
@@ -1247,14 +1664,17 @@ export class CmbSpectraModal {
     const ellMax = 3500;
     const xMap = this.makeHybridEllMapper(padL, plotW, ellSplit, ellMax, 0.22);
 
-    const maxPeak = Math.max(6300, d.dl_tt_peak1_uk2 * 1.15);
-    const yMax = Math.ceil(maxPeak / 1000) * 1000;
+    const maxTtCap = 24000;
+    const safePeak1 = Number.isFinite(d.dl_tt_peak1_uk2) ? Math.max(0, Math.min(maxTtCap, d.dl_tt_peak1_uk2)) : 0;
+    const maxPeak = Math.max(6300, safePeak1 * 1.15);
+    const yMax = Math.max(1000, Math.min(maxTtCap, Math.ceil(maxPeak / 1000) * 1000));
     const yMin = 0;
     const yMap = (val: number) =>
       padT + plotH - ((Math.max(yMin, Math.min(yMax, val)) - yMin) / (yMax - yMin)) * plotH;
 
     // Silk diffusion damping shaded band (ell >= ell_D)
-    const xSilk = xMap(d.geometry.ell_d_silk);
+    const ellSilk = Number.isFinite(d.geometry.ell_d_silk) ? d.geometry.ell_d_silk : ellMax;
+    const xSilk = xMap(ellSilk);
     ctx.fillStyle = theme.shadeSilk;
     ctx.fillRect(xSilk, padT, padL + plotW - xSilk, plotH);
 
@@ -1272,7 +1692,7 @@ export class CmbSpectraModal {
     // Grid lines
     ctx.strokeStyle = theme.grid;
     ctx.lineWidth = 1;
-    const yStep = yMax <= 7000 ? 1000 : 2000;
+    const yStep = yMax <= 7000 ? 1000 : yMax <= 14000 ? 2000 : 4000;
     for (let yv = yStep; yv < yMax; yv += yStep) {
       const py = yMap(yv);
       ctx.beginPath();
@@ -1293,7 +1713,9 @@ export class CmbSpectraModal {
     ctx.fillStyle = theme.violet;
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText(`Silk Damping (ℓ > ${d.geometry.ell_d_silk.toFixed(0)})`, Math.min(xSilk + 6, padL + plotW - 125), padT + 15);
+    if (Number.isFinite(d.geometry.ell_d_silk)) {
+      ctx.fillText(`Silk Damping (ℓ > ${d.geometry.ell_d_silk.toFixed(0)})`, Math.min(xSilk + 6, padL + plotW - 125), padT + 15);
+    }
 
     // Region tags for log vs linear
     ctx.fillStyle = theme.textMuted;
@@ -1310,6 +1732,10 @@ export class CmbSpectraModal {
       ctx.beginPath();
       let started = false;
       for (const pt of d.spectra) {
+        if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.dl_tt_planck18_uk2)) {
+          started = false;
+          continue;
+        }
         if (pt.ell > ellMax) break;
         const px = xMap(pt.ell);
         const py = yMap(pt.dl_tt_planck18_uk2);
@@ -1334,6 +1760,10 @@ export class CmbSpectraModal {
       ctx.beginPath();
       let started = false;
       for (const pt of d.spectra) {
+        if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.dl_tt_unlensed_uk2)) {
+          started = false;
+          continue;
+        }
         if (pt.ell > ellMax) break;
         const px = xMap(pt.ell);
         const py = yMap(pt.dl_tt_unlensed_uk2);
@@ -1359,7 +1789,15 @@ export class CmbSpectraModal {
         ctx.fillStyle = color;
         ctx.lineWidth = 1.1;
         for (const p of pts) {
-          if (p.ell > ellMax) continue;
+          if (
+            !Number.isFinite(p.ell) ||
+            !Number.isFinite(p.value) ||
+            !Number.isFinite(p.err_low) ||
+            !Number.isFinite(p.err_high) ||
+            p.ell > ellMax
+          ) {
+            continue;
+          }
           const px = xMap(p.ell);
           const py = yMap(p.value);
           const pyLo = yMap(p.value - p.err_low);
@@ -1396,6 +1834,10 @@ export class CmbSpectraModal {
     ctx.beginPath();
     let started = false;
     for (const pt of d.spectra) {
+      if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.dl_tt_uk2)) {
+        started = false;
+        continue;
+      }
       if (pt.ell > ellMax) break;
       const px = xMap(pt.ell);
       const py = yMap(pt.dl_tt_uk2);
@@ -1412,7 +1854,7 @@ export class CmbSpectraModal {
     ctx.font = `600 9.5px ${UI_SANS}`;
     ctx.textAlign = 'center';
     for (const pk of d.peak_markers) {
-      if (pk.ell > ellMax) continue;
+      if (!Number.isFinite(pk.ell) || !Number.isFinite(pk.dl_tt_uk2) || pk.ell > ellMax) continue;
       const px = xMap(pk.ell);
       const py = yMap(pk.dl_tt_uk2);
       ctx.fillStyle = theme.accent;
@@ -1487,11 +1929,11 @@ export class CmbSpectraModal {
     // Compute dynamic symmetric y-range (minimum +/-12%, capped at +/-80%)
     let maxAbs = 12;
     for (const pt of d.spectra) {
-      if (pt.ell <= ellMax) {
+      if (Number.isFinite(pt.ell) && pt.ell <= ellMax && Number.isFinite(pt.tt_frac_resid_pct)) {
         maxAbs = Math.max(maxAbs, Math.abs(pt.tt_frac_resid_pct));
       }
     }
-    const yBound = Math.min(80, Math.ceil((maxAbs * 1.18) / 5) * 5);
+    const yBound = Math.max(15, Math.min(80, Math.ceil((maxAbs * 1.18) / 5) * 5));
     const yMap = (val: number) =>
       padT + plotH - ((Math.max(-yBound, Math.min(yBound, val)) + yBound) / (2 * yBound)) * plotH;
 
@@ -1532,16 +1974,19 @@ export class CmbSpectraModal {
     ctx.restore();
 
     // Helper to look up Planck18 baseline at ell
-    const lookupP18 = (ell: number): number => {
-      let best = d.spectra[0];
+    const lookupP18 = (ell: number): number | null => {
+      if (d.spectra.length === 0) return null;
+      let best: CmbSpectrumPoint | null = null;
       let bestDist = Infinity;
       for (const s of d.spectra) {
+        if (!Number.isFinite(s.ell) || !Number.isFinite(s.dl_tt_planck18_uk2)) continue;
         const dist = Math.abs(s.ell - ell);
         if (dist < bestDist) {
           bestDist = dist;
           best = s;
         }
       }
+      if (!best) return null;
       return Math.max(1e-3, best.dl_tt_planck18_uk2);
     };
 
@@ -1556,11 +2001,20 @@ export class CmbSpectraModal {
         ctx.fillStyle = color;
         ctx.lineWidth = 1.05;
         for (const p of pts) {
-          if (p.ell < 30 || p.ell > ellMax) continue;
+          if (
+            !Number.isFinite(p.ell) ||
+            !Number.isFinite(p.value) ||
+            !Number.isFinite(p.err_high) ||
+            p.ell < 30 ||
+            p.ell > ellMax
+          ) {
+            continue;
+          }
           const base = lookupP18(p.ell);
+          if (base === null) continue;
           const pct = (100 * (p.value - base)) / base;
           const errPct = (100 * p.err_high) / base;
-          if (errPct > yBound * 1.4) continue;
+          if (!Number.isFinite(pct) || !Number.isFinite(errPct) || errPct > yBound * 1.4) continue;
           const px = xMap(p.ell);
           const py = yMap(pct);
           const pyLo = yMap(pct - errPct);
@@ -1592,6 +2046,10 @@ export class CmbSpectraModal {
     ctx.beginPath();
     let started = false;
     for (const pt of d.spectra) {
+      if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.tt_frac_resid_pct)) {
+        started = false;
+        continue;
+      }
       if (pt.ell > ellMax) break;
       const px = xMap(pt.ell);
       const py = yMap(pt.tt_frac_resid_pct);
@@ -1612,7 +2070,7 @@ export class CmbSpectraModal {
 
     // Callout summarizing peak fractional shift (with crisp pill backdrop)
     const maxShift = d.spectra
-      .filter((p) => p.ell >= 30 && p.ell <= 2500)
+      .filter((p) => Number.isFinite(p.ell) && p.ell >= 30 && p.ell <= 2500 && Number.isFinite(p.tt_frac_resid_pct))
       .reduce((acc, p) => (Math.abs(p.tt_frac_resid_pct) > Math.abs(acc) ? p.tt_frac_resid_pct : acc), 0);
     const pillText = `Peak Acoustic Residual: ${fmtSignedPct(maxShift, 1)}`;
     ctx.font = `600 10px ${UI_SANS}`;
@@ -1685,18 +2143,22 @@ export class CmbSpectraModal {
     const ellMax = 2100;
     const xMap = (ell: number) => padL + ((Math.max(ellMin, Math.min(ellMax, ell)) - ellMin) / (ellMax - ellMin)) * plotW;
 
+    const maxTeCap = 600;
     let maxAbs = 145;
     for (const pt of d.spectra) {
-      if (pt.ell <= ellMax) maxAbs = Math.max(maxAbs, Math.abs(pt.dl_te_uk2) * 1.15);
+      if (Number.isFinite(pt.ell) && pt.ell <= ellMax && Number.isFinite(pt.dl_te_uk2)) {
+        const absTe = Math.min(maxTeCap, Math.abs(pt.dl_te_uk2));
+        maxAbs = Math.max(maxAbs, absTe * 1.15);
+      }
     }
-    const yBound = Math.ceil(maxAbs / 30) * 30;
+    const yStep = maxAbs <= 180 ? 30 : maxAbs <= 300 ? 50 : 100;
+    const yBound = Math.max(30, Math.min(maxTeCap, Math.ceil(maxAbs / yStep) * yStep));
     const yMap = (val: number) =>
       padT + plotH - ((Math.max(-yBound, Math.min(yBound, val)) + yBound) / (2 * yBound)) * plotH;
 
     // Grid
     ctx.strokeStyle = theme.grid;
     ctx.lineWidth = 1;
-    const yStep = yBound <= 180 ? 30 : 50;
     for (let yv = -yBound; yv <= yBound; yv += yStep) {
       const py = yMap(yv);
       ctx.beginPath();
@@ -1726,7 +2188,15 @@ export class CmbSpectraModal {
       ctx.fillStyle = theme.cyan;
       ctx.lineWidth = 1.15;
       for (const p of this.benchmarks.planck18_te) {
-        if (p.ell > ellMax) continue;
+        if (
+          !Number.isFinite(p.ell) ||
+          !Number.isFinite(p.value) ||
+          !Number.isFinite(p.err_low) ||
+          !Number.isFinite(p.err_high) ||
+          p.ell > ellMax
+        ) {
+          continue;
+        }
         const px = xMap(p.ell);
         const py = yMap(p.value);
         ctx.beginPath();
@@ -1745,6 +2215,10 @@ export class CmbSpectraModal {
     ctx.beginPath();
     let started = false;
     for (const pt of d.spectra) {
+      if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.dl_te_uk2)) {
+        started = false;
+        continue;
+      }
       if (pt.ell > ellMax) break;
       const px = xMap(pt.ell);
       const py = yMap(pt.dl_te_uk2);
@@ -1758,8 +2232,8 @@ export class CmbSpectraModal {
     ctx.stroke();
 
     // Annotate key anti-correlation trough (~145) & positive peak (~310)
-    const pt145 = d.spectra.find((p) => Math.abs(p.ell - 145) < 4);
-    const pt310 = d.spectra.find((p) => Math.abs(p.ell - 310) < 4);
+    const pt145 = d.spectra.find((p) => Number.isFinite(p.ell) && Number.isFinite(p.dl_te_uk2) && Math.abs(p.ell - 145) < 4);
+    const pt310 = d.spectra.find((p) => Number.isFinite(p.ell) && Number.isFinite(p.dl_te_uk2) && Math.abs(p.ell - 310) < 4);
     ctx.font = `600 9.5px ${UI_SANS}`;
     if (pt145) {
       ctx.fillStyle = theme.rose;
@@ -1868,7 +2342,7 @@ export class CmbSpectraModal {
     ctx.fillText('Reionization Bump', xMap(2.3), padT + 15);
     ctx.fillStyle = theme.textMuted;
     ctx.font = `500 9px ${UI_SANS}`;
-    ctx.fillText(`(\u03c4 = ${d.params.tau_reio.toFixed(4)}, \u221d \u03c4\u00b2)`, xMap(2.3), padT + 27);
+    ctx.fillText(`(\u03c4 = ${fmtFixed(d.params.tau_reio, 4)}, \u221d \u03c4\u00b2)`, xMap(2.3), padT + 27);
 
     // Planck18 EE data
     if (this.showObsData && this.benchmarks) {
@@ -1876,7 +2350,15 @@ export class CmbSpectraModal {
       ctx.fillStyle = theme.cyan;
       ctx.lineWidth = 1.15;
       for (const p of this.benchmarks.planck18_ee) {
-        if (p.ell > 2500) continue;
+        if (
+          !Number.isFinite(p.ell) ||
+          !Number.isFinite(p.value) ||
+          !Number.isFinite(p.err_low) ||
+          !Number.isFinite(p.err_high) ||
+          p.ell > 2500
+        ) {
+          continue;
+        }
         const px = xMap(p.ell);
         const py = yMap(p.value);
         const pyLo = yMap(Math.max(1e-3, p.value - p.err_low));
@@ -1897,6 +2379,10 @@ export class CmbSpectraModal {
     ctx.beginPath();
     let started = false;
     for (const pt of d.spectra) {
+      if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.dl_ee_uk2)) {
+        started = false;
+        continue;
+      }
       if (pt.ell > 2500) break;
       const px = xMap(pt.ell);
       const py = yMap(Math.max(1e-3, pt.dl_ee_uk2));
@@ -2014,8 +2500,12 @@ export class CmbSpectraModal {
         ctx.beginPath();
         let started = false;
         for (const fp of this.benchmarks!.bb_forecasts) {
+          if (!Number.isFinite(fp.ell)) {
+            started = false;
+            continue;
+          }
           const val = getter(fp);
-          if (val <= 1e-5 || val >= 0.22) {
+          if (!Number.isFinite(val) || val <= 1e-5 || val >= 0.22) {
             started = false;
             continue;
           }
@@ -2043,7 +2533,14 @@ export class CmbSpectraModal {
     ctx.beginPath();
     let started = false;
     for (const pt of d.spectra) {
-      if (pt.ell > 3000 || pt.dl_bb_lens_uk2 < 1e-5) continue;
+      if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.dl_bb_lens_uk2) || pt.dl_bb_lens_uk2 < 1e-5) {
+        started = false;
+        continue;
+      }
+      if (pt.ell > 3000) {
+        started = false;
+        continue;
+      }
       const px = xMap(pt.ell);
       const py = yMap(pt.dl_bb_lens_uk2);
       if (!started) {
@@ -2057,13 +2554,20 @@ export class CmbSpectraModal {
     ctx.restore();
 
     // Primordial Tensor B-modes (only when r > 0)
-    if (d.params.r_tensor > 1e-5) {
+    if (Number.isFinite(d.params.r_tensor) && d.params.r_tensor > 1e-5) {
       ctx.strokeStyle = theme.rose;
       ctx.lineWidth = 2.0;
       ctx.beginPath();
       started = false;
       for (const pt of d.spectra) {
-        if (pt.ell > 600 || pt.dl_bb_prim_uk2 < 1e-5) continue;
+        if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.dl_bb_prim_uk2) || pt.dl_bb_prim_uk2 < 1e-5) {
+          started = false;
+          continue;
+        }
+        if (pt.ell > 600) {
+          started = false;
+          continue;
+        }
         const px = xMap(pt.ell);
         const py = yMap(pt.dl_bb_prim_uk2);
         if (!started) {
@@ -2082,7 +2586,14 @@ export class CmbSpectraModal {
     ctx.beginPath();
     started = false;
     for (const pt of d.spectra) {
-      if (pt.ell > 3000 || pt.dl_bb_uk2 < 1e-5) continue;
+      if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.dl_bb_uk2) || pt.dl_bb_uk2 < 1e-5) {
+        started = false;
+        continue;
+      }
+      if (pt.ell > 3000) {
+        started = false;
+        continue;
+      }
       const px = xMap(pt.ell);
       const py = yMap(pt.dl_bb_uk2);
       if (!started) {
@@ -2100,6 +2611,7 @@ export class CmbSpectraModal {
       ctx.fillStyle = theme.orange;
       ctx.lineWidth = 1.25;
       for (const p of this.benchmarks.bicep_keck_bk18_bb) {
+        if (!Number.isFinite(p.ell) || !Number.isFinite(p.value)) continue;
         const px = xMap(p.ell);
         const py = yMap(p.value);
         if (p.is_upper_limit) {
@@ -2114,6 +2626,7 @@ export class CmbSpectraModal {
           ctx.lineTo(px + 3, py + 7);
           ctx.stroke();
         } else {
+          if (!Number.isFinite(p.err_low) || !Number.isFinite(p.err_high)) continue;
           ctx.beginPath();
           ctx.moveTo(px, yMap(Math.max(1e-5, p.value - p.err_low)));
           ctx.lineTo(px, yMap(p.value + p.err_high));
@@ -2131,10 +2644,11 @@ export class CmbSpectraModal {
     ctx.textAlign = 'center';
     ctx.fillText('Lensing Peak (\u2113 \u2248 1000)', xMap(980), yMap(0.068));
 
-    if (d.params.r_tensor > 1e-5) {
+    if (Number.isFinite(d.params.r_tensor) && d.params.r_tensor > 1e-5) {
+      const bb80 = Number.isFinite(d.bb_prim_ell80_uk2) ? d.bb_prim_ell80_uk2 : 0;
       ctx.fillStyle = theme.rose;
       ctx.textAlign = 'left';
-      ctx.fillText(`Primordial (r = ${d.params.r_tensor.toFixed(3)})`, xMap(3.2), yMap(Math.max(3e-5, d.bb_prim_ell80_uk2 * 1.45)));
+      ctx.fillText(`Primordial (r = ${d.params.r_tensor.toFixed(3)})`, xMap(3.2), yMap(Math.max(3e-5, bb80 * 1.45)));
     } else {
       ctx.fillStyle = theme.textMuted;
       ctx.textAlign = 'left';
@@ -2251,7 +2765,14 @@ export class CmbSpectraModal {
       ctx.beginPath();
       let started = false;
       for (const pt of d.spectra) {
-        if (pt.ell < 8 || pt.ell > 2000) continue;
+        if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.cl_phiphi_planck18)) {
+          started = false;
+          continue;
+        }
+        if (pt.ell < 8 || pt.ell > 2000) {
+          started = false;
+          continue;
+        }
         const px = xMap(pt.ell);
         const py = yMap(pt.cl_phiphi_planck18 * 1e7);
         if (!started) {
@@ -2272,7 +2793,16 @@ export class CmbSpectraModal {
         ctx.fillStyle = color;
         ctx.lineWidth = 1.15;
         for (const p of pts) {
-          if (p.ell < 8 || p.ell > 2000) continue;
+          if (
+            !Number.isFinite(p.ell) ||
+            !Number.isFinite(p.value) ||
+            !Number.isFinite(p.err_low) ||
+            !Number.isFinite(p.err_high) ||
+            p.ell < 8 ||
+            p.ell > 2000
+          ) {
+            continue;
+          }
           const px = xMap(p.ell);
           const v7 = p.value * 1e7;
           const eLo7 = p.err_low * 1e7;
@@ -2300,7 +2830,14 @@ export class CmbSpectraModal {
     ctx.beginPath();
     let started = false;
     for (const pt of d.spectra) {
-      if (pt.ell < 8 || pt.ell > 2000) continue;
+      if (!Number.isFinite(pt.ell) || !Number.isFinite(pt.cl_phiphi_l4_2pi)) {
+        started = false;
+        continue;
+      }
+      if (pt.ell < 8 || pt.ell > 2000) {
+        started = false;
+        continue;
+      }
       const px = xMap(pt.ell);
       const py = yMap(pt.cl_phiphi_l4_2pi * 1e7);
       if (!started) {
@@ -2319,8 +2856,13 @@ export class CmbSpectraModal {
     ctx.fillText('Neutrino Free-Streaming Regime (L > 115)', xMap(125), padT + 15);
     ctx.fillStyle = theme.textMuted;
     ctx.font = `500 9px ${UI_SANS}`;
-    const p400 = d.spectra.find((p) => Math.abs(p.ell - 400) < 10);
-    if (p400 && p400.cl_phiphi_planck18 > 0) {
+    const p400 = d.spectra.find((p) => Number.isFinite(p.ell) && Math.abs(p.ell - 400) < 10);
+    if (
+      p400 &&
+      Number.isFinite(p400.cl_phiphi_l4_2pi) &&
+      Number.isFinite(p400.cl_phiphi_planck18) &&
+      p400.cl_phiphi_planck18 > 0
+    ) {
       const pct = 100 * (p400.cl_phiphi_l4_2pi / p400.cl_phiphi_planck18 - 1);
       ctx.fillText(`L = 400 shift vs Planck18: ${fmtSignedPct(pct, 1)}`, xMap(125), padT + 27);
     }

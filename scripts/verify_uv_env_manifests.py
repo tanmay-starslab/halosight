@@ -52,6 +52,7 @@ import re
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+from urllib.parse import urlsplit
 
 try:
     import tomllib as _stdlib_tomllib  # type: ignore[import-not-found]
@@ -128,6 +129,15 @@ SHA256_HASH_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 UV_PIN_LINE_RE = re.compile(r"^([0-9a-f]{64})  (uv-[A-Za-z0-9._\-]+)$")
+SAFE_GROUP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*['\"]?)"
+    r"([A-Za-z0-9._+/=-]{8,})"
+)
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{16,})\b"
+)
+_URL_USERINFO_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s?#]+)@")
 
 # Hygiene patterns
 INSECURE_HTTP_RE = re.compile(r"(?:git\+)?http://", re.IGNORECASE)
@@ -427,7 +437,47 @@ def parse_toml(text: str) -> Dict[str, Any]:
             return data
         except Exception as exc:
             raise TomlParseError(str(exc)) from exc
-    return _parse_toml_fallback(text)
+    try:
+        return _parse_toml_fallback(text)
+    except RecursionError as exc:
+        raise TomlParseError(f"TOML nesting too deep: {exc}") from exc
+
+
+def _is_within_root(path: Path, root: Path) -> bool:
+    """Return True if ``path`` resolves inside ``root`` (prevents symlink traversal)."""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def _redact_secrets(text: str) -> str:
+    """Redact common credential/token patterns and URL userinfo from diagnostic output."""
+    redacted = _URL_USERINFO_RE.sub(r"\1<redacted>@", text)
+    redacted = _SECRET_VALUE_RE.sub(lambda m: f"{m.group(1)}<redacted>", redacted)
+    return _KNOWN_TOKEN_RE.sub("<redacted>", redacted)
+
+
+def _validate_https_url(url: Any) -> Optional[str]:
+    """Validate that ``url`` is a well-formed ``https://`` URL without embedded credentials.
+
+    Returns an error message (never echoing raw credentials) or ``None`` if valid.
+    """
+    if not isinstance(url, str):
+        return f"URL must be a string, got {type(url).__name__}"
+    if not url or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return "URL must be non-empty without whitespace or control characters"
+    try:
+        parsed = urlsplit(url)
+    except ValueError as exc:
+        return f"malformed URL: {exc}"
+    if parsed.scheme.lower() != "https":
+        return f"URL scheme must be https://, got {_redact_secrets(url)}"
+    if not parsed.hostname:
+        return f"HTTPS URL is missing a hostname: {_redact_secrets(url)}"
+    if parsed.username is not None or parsed.password is not None:
+        return "HTTPS URL must not contain embedded credentials"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -581,7 +631,7 @@ def _scan_text_hygiene(
                 AuditViolation(
                     source=source,
                     code="INSECURE_HTTP_URL",
-                    message=f"line {lineno}: insecure http:// or git+http:// URL found: {stripped[:120]}",
+                    message=f"line {lineno}: insecure http:// or git+http:// URL found: {_redact_secrets(stripped)[:120]}",
                 )
             )
         for kind, pat in LOCAL_PATH_PATTERNS:
@@ -590,7 +640,7 @@ def _scan_text_hygiene(
                     AuditViolation(
                         source=source,
                         code="HARDCODED_LOCAL_PATH",
-                        message=f"line {lineno}: hardcoded local path ({kind}) leaked: {stripped[:120]}",
+                        message=f"line {lineno}: hardcoded local path ({kind}) leaked: {_redact_secrets(stripped)[:120]}",
                     )
                 )
 
@@ -737,7 +787,17 @@ def parse_envs_rs(
         )
         return [], [], "3.12", violations
 
-    text = envs_rs_path.read_text(encoding="utf-8")
+    try:
+        text = envs_rs_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        violations.append(
+            AuditViolation(
+                source=source,
+                code="ENVS_RS_READ_ERROR",
+                message=f"Failed to read envs.rs: {exc}",
+            )
+        )
+        return [], [], "3.12", violations
 
     py_match = RUST_PYTHON_VERSION_RE.search(text)
     python_version = py_match.group(1) if py_match else "3.12"
@@ -825,7 +885,17 @@ def audit_uv_pins(uv_pins_path: Path) -> Tuple[str, int, List[AuditViolation]]:
         )
         return "", 0, violations
 
-    text = uv_pins_path.read_text(encoding="utf-8")
+    try:
+        text = uv_pins_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        violations.append(
+            AuditViolation(
+                source=source,
+                code="UV_PINS_READ_ERROR",
+                message=f"Failed to read uv-pins.txt: {exc}",
+            )
+        )
+        return "", 0, violations
     _scan_text_hygiene(text, source, violations)
 
     non_empty = [
@@ -955,7 +1025,11 @@ def _specifier_allows_major_minor(spec: str, ver: Tuple[int, int]) -> bool:
 def _parse_min_host_python(envs_rs_path: Path) -> Tuple[int, int]:
     if not envs_rs_path.is_file():
         return (3, 10)
-    m = RUST_MIN_HOST_PYTHON_RE.search(envs_rs_path.read_text(encoding="utf-8"))
+    try:
+        text = envs_rs_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return (3, 10)
+    m = RUST_MIN_HOST_PYTHON_RE.search(text)
     if not m:
         return (3, 10)
     return (int(m.group(1)), int(m.group(2)))
@@ -989,6 +1063,12 @@ def audit_env_group(
         pyproject_path=py_rel,
         lock_path=lock_rel,
     )
+    if not SAFE_GROUP_NAME_RE.fullmatch(group):
+        summary.add(py_rel, "INVALID_ENV_GROUP_NAME", f"Invalid environment group name {group!r}")
+        return summary, set()
+    if not _is_within_root(group_dir, repo_root):
+        summary.add(py_rel, "PATH_TRAVERSAL", f"Environment group directory escapes repository root: {group!r}")
+        return summary, set()
     expected_req_py = f"=={expected_python_version}.*"
     expected_proj_name = f"halosight-env-{group}"
 
@@ -998,212 +1078,247 @@ def audit_env_group(
     group_py_ver: str = expected_python_version
 
     # --- 1. Audit pyproject.toml ---
-    if not pyproject_path.is_file():
+    if not _is_within_root(pyproject_path, repo_root):
+        summary.add(py_rel, "PATH_TRAVERSAL", f"pyproject.toml escapes repository root for group {group!r}")
+    elif not pyproject_path.is_file():
         summary.add(py_rel, "MISSING_PYPROJECT", f"Missing pyproject.toml for group {group!r}")
     else:
-        py_text = pyproject_path.read_text(encoding="utf-8")
-        _scan_text_hygiene(py_text, py_rel, summary.violations)
+        py_text: Optional[str] = None
         try:
-            py_data = parse_toml(py_text)
-        except TomlParseError as exc:
-            summary.add(py_rel, "INVALID_TOML", f"Failed to parse pyproject.toml: {exc}")
-            py_data = {}
+            py_text = pyproject_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            summary.add(py_rel, "READ_ERROR", f"Failed to read pyproject.toml: {exc}")
 
-        tool_hs = (py_data.get("tool") or {}).get("halosight") if isinstance(py_data.get("tool"), dict) else None
-        override_py_tuple: Optional[Tuple[int, int]] = None
-        if isinstance(tool_hs, dict):
-            raw_override = tool_hs.get("python-version")
-            if raw_override is None:
-                raw_override = tool_hs.get("python_version")
-            if raw_override is not None:
-                if not isinstance(raw_override, str) or not raw_override.strip():
-                    summary.add(
-                        py_rel,
-                        "INVALID_GROUP_PYTHON_VERSION",
-                        f"[tool.halosight].python-version must be a non-empty string, got {raw_override!r}",
-                    )
-                else:
-                    parsed_override = _parse_python_major_minor(raw_override)
-                    if parsed_override is None:
+        if py_text is not None:
+            _scan_text_hygiene(py_text, py_rel, summary.violations)
+            py_data: Optional[Dict[str, Any]] = None
+            try:
+                py_data = parse_toml(py_text)
+            except TomlParseError as exc:
+                summary.add(py_rel, "INVALID_TOML", f"Failed to parse pyproject.toml: {exc}")
+        else:
+            py_data = None
+
+        if py_data is not None:
+            tool_hs = (py_data.get("tool") or {}).get("halosight") if isinstance(py_data.get("tool"), dict) else None
+            override_py_tuple: Optional[Tuple[int, int]] = None
+            if isinstance(tool_hs, dict):
+                raw_override = tool_hs.get("python-version")
+                if raw_override is None:
+                    raw_override = tool_hs.get("python_version")
+                if raw_override is not None:
+                    if not isinstance(raw_override, str) or not raw_override.strip():
                         summary.add(
                             py_rel,
                             "INVALID_GROUP_PYTHON_VERSION",
-                            f"[tool.halosight].python-version {raw_override!r} is not a valid X.Y version",
-                        )
-                    elif parsed_override < min_python:
-                        summary.add(
-                            py_rel,
-                            "INVALID_GROUP_PYTHON_VERSION",
-                            f"[tool.halosight].python-version {raw_override!r} is below minimum {min_python[0]}.{min_python[1]}",
+                            f"[tool.halosight].python-version must be a non-empty string, got {raw_override!r}",
                         )
                     else:
-                        override_py_tuple = parsed_override
-                        group_py_ver = f"{parsed_override[0]}.{parsed_override[1]}"
+                        parsed_override = _parse_python_major_minor(raw_override)
+                        if parsed_override is None:
+                            summary.add(
+                                py_rel,
+                                "INVALID_GROUP_PYTHON_VERSION",
+                                f"[tool.halosight].python-version {raw_override!r} is not a valid X.Y version",
+                            )
+                        elif parsed_override < min_python:
+                            summary.add(
+                                py_rel,
+                                "INVALID_GROUP_PYTHON_VERSION",
+                                f"[tool.halosight].python-version {raw_override!r} is below minimum {min_python[0]}.{min_python[1]}",
+                            )
+                        else:
+                            override_py_tuple = parsed_override
+                            group_py_ver = f"{parsed_override[0]}.{parsed_override[1]}"
 
-        proj = py_data.get("project")
-        if not isinstance(proj, dict):
-            summary.add(py_rel, "MISSING_PROJECT_TABLE", "[project] table missing in pyproject.toml")
-        else:
-            proj_name = proj.get("name")
-            if proj_name != expected_proj_name:
-                summary.add(
-                    py_rel,
-                    "INVALID_PROJECT_NAME",
-                    f"[project].name is {proj_name!r}, expected {expected_proj_name!r}",
-                )
-            desc = proj.get("description")
-            if not isinstance(desc, str) or not desc.strip():
-                summary.add(py_rel, "MISSING_DESCRIPTION", "[project].description must be non-empty")
-
-            req_py = proj.get("requires-python")
-            if not isinstance(req_py, str) or not req_py.strip():
-                summary.add(py_rel, "MISSING_REQUIRES_PYTHON", "[project].requires-python is missing")
+            proj = py_data.get("project")
+            if not isinstance(proj, dict):
+                summary.add(py_rel, "MISSING_PROJECT_TABLE", "[project] table missing in pyproject.toml")
             else:
-                pyproject_req_py = req_py.strip()
-                exact_ver = _parse_exact_requires_python(pyproject_req_py)
-                if exact_ver is not None:
-                    if exact_ver < min_python:
+                proj_name = proj.get("name")
+                if proj_name != expected_proj_name:
+                    summary.add(
+                        py_rel,
+                        "INVALID_PROJECT_NAME",
+                        f"[project].name is {proj_name!r}, expected {expected_proj_name!r}",
+                    )
+                desc = proj.get("description")
+                if not isinstance(desc, str) or not desc.strip():
+                    summary.add(py_rel, "MISSING_DESCRIPTION", "[project].description must be non-empty")
+
+                req_py = proj.get("requires-python")
+                if not isinstance(req_py, str) or not req_py.strip():
+                    summary.add(py_rel, "MISSING_REQUIRES_PYTHON", "[project].requires-python is missing")
+                else:
+                    pyproject_req_py = req_py.strip()
+                    exact_ver = _parse_exact_requires_python(pyproject_req_py)
+                    if exact_ver is not None:
+                        if exact_ver < min_python:
+                            summary.add(
+                                py_rel,
+                                "REQUIRES_PYTHON_MISMATCH",
+                                f"[project].requires-python is {pyproject_req_py!r}, below minimum {min_python[0]}.{min_python[1]}",
+                            )
+                        else:
+                            expected_req_py = pyproject_req_py
+                            if override_py_tuple is None:
+                                group_py_ver = f"{exact_ver[0]}.{exact_ver[1]}"
+                            elif not _specifier_allows_major_minor(pyproject_req_py, override_py_tuple):
+                                summary.add(
+                                    py_rel,
+                                    "GROUP_PYTHON_VERSION_CONFLICT",
+                                    f"[tool.halosight].python-version ({group_py_ver!r}) does not satisfy [project].requires-python ({pyproject_req_py!r})",
+                                )
+                    elif override_py_tuple is not None and _specifier_allows_major_minor(
+                        pyproject_req_py, override_py_tuple
+                    ):
+                        expected_req_py = pyproject_req_py
+                    else:
                         summary.add(
                             py_rel,
                             "REQUIRES_PYTHON_MISMATCH",
-                            f"[project].requires-python is {pyproject_req_py!r}, below minimum {min_python[0]}.{min_python[1]}",
+                            f"[project].requires-python is {pyproject_req_py!r}, expected '==X.Y.*' (>= {min_python[0]}.{min_python[1]}) or compatible specifier with [tool.halosight].python-version",
                         )
-                    else:
-                        expected_req_py = pyproject_req_py
-                        if override_py_tuple is None:
-                            group_py_ver = f"{exact_ver[0]}.{exact_ver[1]}"
-                        elif not _specifier_allows_major_minor(pyproject_req_py, override_py_tuple):
-                            summary.add(
-                                py_rel,
-                                "GROUP_PYTHON_VERSION_CONFLICT",
-                                f"[tool.halosight].python-version ({group_py_ver!r}) does not satisfy [project].requires-python ({pyproject_req_py!r})",
-                            )
-                elif override_py_tuple is not None and _specifier_allows_major_minor(
-                    pyproject_req_py, override_py_tuple
-                ):
-                    expected_req_py = pyproject_req_py
-                else:
+
+                deps = proj.get("dependencies")
+                if not isinstance(deps, list) or len(deps) == 0:
                     summary.add(
                         py_rel,
-                        "REQUIRES_PYTHON_MISMATCH",
-                        f"[project].requires-python is {pyproject_req_py!r}, expected '==X.Y.*' (>= {min_python[0]}.{min_python[1]}) or compatible specifier with [tool.halosight].python-version",
+                        "EMPTY_DEPENDENCIES",
+                        "[project].dependencies must be a non-empty list",
                     )
+                else:
+                    # Track (normalized_name -> list of markers) to detect duplicate conflicting deps
+                    seen_dep_markers: Dict[str, List[Optional[str]]] = collections.defaultdict(list)
+                    for raw_dep in deps:
+                        if not isinstance(raw_dep, str):
+                            summary.add(
+                                py_rel,
+                                "INVALID_DEPENDENCY_TYPE",
+                                f"Dependency entry must be a string, got {type(raw_dep).__name__}",
+                            )
+                            continue
+                        norm_name, direct_url, marker, err = parse_pep508_requirement(raw_dep)
+                        if err is not None or norm_name is None:
+                            summary.add(py_rel, "INVALID_REQUIREMENT_SYNTAX", err or f"invalid requirement {raw_dep!r}")
+                            continue
 
-            deps = proj.get("dependencies")
-            if not isinstance(deps, list) or len(deps) == 0:
-                summary.add(
-                    py_rel,
-                    "EMPTY_DEPENDENCIES",
-                    "[project].dependencies must be a non-empty list",
-                )
+                        direct_deps.append(norm_name)
+                        prev_markers = seen_dep_markers[norm_name]
+                        if prev_markers:
+                            # Conflict if either current or any previous lacks a marker, or shares identical marker
+                            if marker is None or any(m is None or m == marker for m in prev_markers):
+                                summary.add(
+                                    py_rel,
+                                    "DUPLICATE_DEPENDENCY",
+                                    f"Duplicate conflicting dependency {norm_name!r} in pyproject.toml",
+                                )
+                        prev_markers.append(marker)
+
+                        if direct_url is not None:
+                            safe_url = _redact_secrets(direct_url)
+                            if direct_url.lower().startswith("git+"):
+                                if direct_url.lower().startswith("git+http://"):
+                                    summary.add(
+                                        py_rel,
+                                        "INSECURE_GIT_URL",
+                                        f"Dependency {norm_name!r} uses insecure git+http:// URL: {safe_url}",
+                                    )
+                                elif not direct_url.lower().startswith("git+https://"):
+                                    summary.add(
+                                        py_rel,
+                                        "NON_HTTPS_GIT_URL",
+                                        f"Dependency {norm_name!r} must use git+https:// URL: {safe_url}",
+                                    )
+                                else:
+                                    url_err = _validate_https_url(direct_url[4:])
+                                    if url_err is not None:
+                                        summary.add(
+                                            py_rel,
+                                            "NON_HTTPS_GIT_URL",
+                                            f"Dependency {norm_name!r} git URL invalid: {url_err}",
+                                        )
+                                # Require full 40-hex commit SHA after '@'
+                                url_no_frag = direct_url.split("#", 1)[0]
+                                at_idx = url_no_frag.rfind("@")
+                                rev = url_no_frag[at_idx + 1 :] if at_idx != -1 else ""
+                                if not HEX40_RE.match(rev):
+                                    summary.add(
+                                        py_rel,
+                                        "UNPINNED_GIT_DEPENDENCY",
+                                        f"Git dependency {norm_name!r} is not pinned to a 40-char commit SHA: {safe_url}",
+                                    )
+                            elif direct_url.lower().startswith("http://"):
+                                summary.add(
+                                    py_rel,
+                                    "INSECURE_DIRECT_URL",
+                                    f"Dependency {norm_name!r} uses insecure http:// URL: {safe_url}",
+                                )
+                            elif direct_url.lower().startswith("file://"):
+                                summary.add(
+                                    py_rel,
+                                    "LOCAL_FILE_DEPENDENCY",
+                                    f"Dependency {norm_name!r} uses local file:// URL: {safe_url}",
+                                )
+                            else:
+                                url_err = _validate_https_url(direct_url)
+                                if url_err is not None:
+                                    summary.add(
+                                        py_rel,
+                                        "NON_HTTPS_DIRECT_URL",
+                                        f"Dependency {norm_name!r} direct URL invalid: {url_err}",
+                                    )
+
+                    summary.direct_deps_count = len(direct_deps)
+
+            tool_hs = (py_data.get("tool") or {}).get("halosight") if isinstance(py_data.get("tool"), dict) else None
+            if not isinstance(tool_hs, dict):
+                summary.add(py_rel, "MISSING_HALOSIGHT_TOOL", "[tool.halosight] table missing in pyproject.toml")
             else:
-                # Track (normalized_name -> list of markers) to detect duplicate conflicting deps
-                seen_dep_markers: Dict[str, List[Optional[str]]] = collections.defaultdict(list)
-                for raw_dep in deps:
-                    if not isinstance(raw_dep, str):
-                        summary.add(
-                            py_rel,
-                            "INVALID_DEPENDENCY_TYPE",
-                            f"Dependency entry must be a string, got {type(raw_dep).__name__}",
-                        )
-                        continue
-                    norm_name, direct_url, marker, err = parse_pep508_requirement(raw_dep)
-                    if err is not None or norm_name is None:
-                        summary.add(py_rel, "INVALID_REQUIREMENT_SYNTAX", err or f"invalid requirement {raw_dep!r}")
-                        continue
-
-                    direct_deps.append(norm_name)
-                    prev_markers = seen_dep_markers[norm_name]
-                    if prev_markers:
-                        # Conflict if either current or any previous lacks a marker, or shares identical marker
-                        if marker is None or any(m is None or m == marker for m in prev_markers):
+                st = tool_hs.get("selftest-imports")
+                if not isinstance(st, list) or len(st) == 0:
+                    summary.add(
+                        py_rel,
+                        "EMPTY_SELFTEST_IMPORTS",
+                        "[tool.halosight].selftest-imports must be a non-empty list",
+                    )
+                else:
+                    for mod in st:
+                        if not isinstance(mod, str) or not PYTHON_MODULE_RE.match(mod.strip()):
                             summary.add(
                                 py_rel,
-                                "DUPLICATE_DEPENDENCY",
-                                f"Duplicate conflicting dependency {norm_name!r} in pyproject.toml",
+                                "INVALID_SELFTEST_IMPORT",
+                                f"Invalid Python module name in selftest-imports: {mod!r}",
                             )
-                    prev_markers.append(marker)
-
-                    if direct_url is not None:
-                        if direct_url.lower().startswith("git+"):
-                            if direct_url.lower().startswith("git+http://"):
+                            continue
+                        selftest_imports.append(mod.strip())
+                        if toolkit_group_map:
+                            root_mod = mod.strip().split(".", 1)[0].lower()
+                            mapped = toolkit_group_map.get(root_mod)
+                            if mapped != group:
                                 summary.add(
                                     py_rel,
-                                    "INSECURE_GIT_URL",
-                                    f"Dependency {norm_name!r} uses insecure git+http:// URL: {direct_url}",
+                                    "SELFTEST_TOOLKIT_GROUP_MISMATCH",
+                                    f"selftest-import {mod!r} (root {root_mod!r}) maps to {mapped!r} in TOOLKIT_GROUPS, expected {group!r}",
                                 )
-                            elif not direct_url.lower().startswith("git+https://"):
-                                summary.add(
-                                    py_rel,
-                                    "NON_HTTPS_GIT_URL",
-                                    f"Dependency {norm_name!r} must use git+https:// URL: {direct_url}",
-                                )
-                            # Require full 40-hex commit SHA after '@'
-                            url_no_frag = direct_url.split("#", 1)[0]
-                            at_idx = url_no_frag.rfind("@")
-                            rev = url_no_frag[at_idx + 1 :] if at_idx != -1 else ""
-                            if not HEX40_RE.match(rev):
-                                summary.add(
-                                    py_rel,
-                                    "UNPINNED_GIT_DEPENDENCY",
-                                    f"Git dependency {norm_name!r} is not pinned to a 40-char commit SHA: {direct_url}",
-                                )
-                        elif direct_url.lower().startswith("http://"):
-                            summary.add(
-                                py_rel,
-                                "INSECURE_DIRECT_URL",
-                                f"Dependency {norm_name!r} uses insecure http:// URL: {direct_url}",
-                            )
-                        elif direct_url.lower().startswith("file://"):
-                            summary.add(
-                                py_rel,
-                                "LOCAL_FILE_DEPENDENCY",
-                                f"Dependency {norm_name!r} uses local file:// URL: {direct_url}",
-                            )
-
-                summary.direct_deps_count = len(direct_deps)
-
-        tool_hs = (py_data.get("tool") or {}).get("halosight") if isinstance(py_data.get("tool"), dict) else None
-        if not isinstance(tool_hs, dict):
-            summary.add(py_rel, "MISSING_HALOSIGHT_TOOL", "[tool.halosight] table missing in pyproject.toml")
-        else:
-            st = tool_hs.get("selftest-imports")
-            if not isinstance(st, list) or len(st) == 0:
-                summary.add(
-                    py_rel,
-                    "EMPTY_SELFTEST_IMPORTS",
-                    "[tool.halosight].selftest-imports must be a non-empty list",
-                )
-            else:
-                for mod in st:
-                    if not isinstance(mod, str) or not PYTHON_MODULE_RE.match(mod.strip()):
-                        summary.add(
-                            py_rel,
-                            "INVALID_SELFTEST_IMPORT",
-                            f"Invalid Python module name in selftest-imports: {mod!r}",
-                        )
-                        continue
-                    selftest_imports.append(mod.strip())
-                    if toolkit_group_map:
-                        root_mod = mod.strip().split(".", 1)[0].lower()
-                        mapped = toolkit_group_map.get(root_mod)
-                        if mapped != group:
-                            summary.add(
-                                py_rel,
-                                "SELFTEST_TOOLKIT_GROUP_MISMATCH",
-                                f"selftest-import {mod!r} (root {root_mod!r}) maps to {mapped!r} in TOOLKIT_GROUPS, expected {group!r}",
-                            )
-                summary.selftest_imports_count = len(selftest_imports)
+                    summary.selftest_imports_count = len(selftest_imports)
 
     summary.python_version = group_py_ver
 
     # --- 2. Audit uv.lock ---
     locked_names: Set[str] = set()
+    if not _is_within_root(lock_path, repo_root):
+        summary.add(lock_rel, "PATH_TRAVERSAL", f"uv.lock escapes repository root for group {group!r}")
+        return summary, locked_names
     if not lock_path.is_file():
         summary.add(lock_rel, "MISSING_LOCKFILE", f"Missing uv.lock for group {group!r}")
         return summary, locked_names
 
-    lock_text = lock_path.read_text(encoding="utf-8")
+    try:
+        lock_text = lock_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        summary.add(lock_rel, "READ_ERROR", f"Failed to read uv.lock: {exc}")
+        return summary, locked_names
     _scan_text_hygiene(lock_text, lock_rel, summary.violations)
     try:
         lock_data = parse_toml(lock_text)
@@ -1287,12 +1402,12 @@ def audit_env_group(
         by_norm_name[norm_name].append(pkg)
 
         if "registry" in src:
-            reg_url = str(src["registry"])
-            if not reg_url.startswith("https://"):
+            reg_err = _validate_https_url(src["registry"])
+            if reg_err is not None:
                 summary.add(
                     lock_rel,
                     "INSECURE_REGISTRY_URL",
-                    f"Package {raw_name!r} registry URL must use https://, got {reg_url!r}",
+                    f"Package {raw_name!r} registry URL invalid: {reg_err}",
                 )
             sdist = pkg.get("sdist")
             wheels = pkg.get("wheels")
@@ -1316,13 +1431,13 @@ def audit_env_group(
                         f"Package {raw_name!r} {art_label} is not a table",
                     )
                     continue
-                art_url = str(art.get("url", ""))
+                art_err = _validate_https_url(art.get("url", ""))
                 art_hash = str(art.get("hash", ""))
-                if not art_url.startswith("https://"):
+                if art_err is not None:
                     summary.add(
                         lock_rel,
                         "INSECURE_ARTIFACT_URL",
-                        f"Package {raw_name!r} {art_label} URL must use https://, got {art_url!r}",
+                        f"Package {raw_name!r} {art_label} URL invalid: {art_err}",
                     )
                 if not SHA256_HASH_RE.match(art_hash):
                     summary.add(
@@ -1333,30 +1448,32 @@ def audit_env_group(
                 else:
                     summary.artifact_hashes_checked += 1
 
-        elif "git" in src:
+        if "git" in src:
             summary.git_packages_count += 1
             git_url = str(src["git"])
-            if not git_url.startswith("https://"):
+            git_err = _validate_https_url(src["git"])
+            if git_err is not None:
                 summary.add(
                     lock_rel,
                     "INSECURE_GIT_SOURCE",
-                    f"Git package {raw_name!r} must use https:// URL, got {git_url!r}",
+                    f"Git package {raw_name!r} URL invalid: {git_err}",
                 )
             frag = git_url.split("#", 1)[1] if "#" in git_url else ""
             if not HEX40_RE.match(frag):
                 summary.add(
                     lock_rel,
                     "UNPINNED_GIT_LOCK_SOURCE",
-                    f"Git package {raw_name!r} in uv.lock is not pinned to a 40-char commit SHA fragment: {git_url!r}",
+                    f"Git package {raw_name!r} in uv.lock is not pinned to a 40-char commit SHA fragment: "
+                    f"{_redact_secrets(git_url)!r}",
                 )
 
-        elif "url" in src:
-            direct_src_url = str(src["url"])
-            if not direct_src_url.startswith("https://"):
+        if "url" in src:
+            url_err = _validate_https_url(src["url"])
+            if url_err is not None:
                 summary.add(
                     lock_rel,
                     "INSECURE_DIRECT_SOURCE",
-                    f"Direct URL package {raw_name!r} must use https://, got {direct_src_url!r}",
+                    f"Direct URL package {raw_name!r} URL invalid: {url_err}",
                 )
 
     if summary.locked_packages_count == 0:
@@ -1416,7 +1533,10 @@ def _parse_lab_preflight_caveat_packages(labs_api_path: Path) -> Set[Tuple[str, 
     """Return ``(toolkit_id, normalized_package)`` pairs with wheel caveats in ``labs_api.rs``."""
     if not labs_api_path.is_file():
         return set()
-    text = labs_api_path.read_text(encoding="utf-8")
+    try:
+        text = labs_api_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return set()
     block_match = re.search(
         r"const\s+LAB_PREFLIGHT_CAVEATS\b[^=]*=\s*&\[(?P<body>.*?)\]\s*;",
         text,
@@ -1446,7 +1566,12 @@ def audit_lab_manifests(
     if not toolkits_dir.is_dir():
         return 0, violations
 
-    caveat_exempt = _parse_lab_preflight_caveat_packages(repo_root / LABS_API_RS_RELPATH)
+    labs_api_path = repo_root / LABS_API_RS_RELPATH
+    caveat_exempt = (
+        _parse_lab_preflight_caveat_packages(labs_api_path)
+        if _is_within_root(labs_api_path, repo_root)
+        else set()
+    )
 
     checked = 0
     for manifest_path in sorted(toolkits_dir.glob("*/toolkit.toml")):
@@ -1458,7 +1583,23 @@ def audit_lab_manifests(
         except ValueError:
             rel = str(manifest_path)
 
-        text = manifest_path.read_text(encoding="utf-8")
+        if not _is_within_root(manifest_path, repo_root):
+            violations.append(
+                AuditViolation(
+                    source=rel,
+                    code="PATH_TRAVERSAL",
+                    message=f"toolkit.toml resolves outside repository root: {rel}",
+                )
+            )
+            continue
+
+        try:
+            text = manifest_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            violations.append(
+                AuditViolation(source=rel, code="READ_ERROR", message=f"Failed to read toolkit.toml: {exc}")
+            )
+            continue
         try:
             data = parse_toml(text)
         except TomlParseError as exc:
@@ -1506,9 +1647,18 @@ def audit_lab_manifests(
 def audit_repository(repo_root: Path) -> AuditReport:
     """Run the full uv environment manifest & lockfile integrity audit on ``repo_root``."""
     repo_root = repo_root.resolve()
-    declared_groups, toolkit_groups, python_version, envs_rs_violations = parse_envs_rs(
-        repo_root / ENVS_RS_RELPATH
-    )
+    envs_rs_path = repo_root / ENVS_RS_RELPATH
+    if not _is_within_root(envs_rs_path, repo_root):
+        declared_groups, toolkit_groups, python_version = [], [], "3.12"
+        envs_rs_violations = [
+            AuditViolation(
+                source=ENVS_RS_RELPATH,
+                code="PATH_TRAVERSAL",
+                message="envs.rs resolves outside repository root",
+            )
+        ]
+    else:
+        declared_groups, toolkit_groups, python_version, envs_rs_violations = parse_envs_rs(envs_rs_path)
     report = AuditReport(
         repo_root=str(repo_root),
         python_version=python_version,
@@ -1578,12 +1728,23 @@ def audit_repository(repo_root: Path) -> AuditReport:
         )
 
     # Audit uv-pins.txt
-    uv_ver, uv_platforms, uv_pin_violations = audit_uv_pins(repo_root / UV_PINS_RELPATH)
+    uv_pins_path = repo_root / UV_PINS_RELPATH
+    if not _is_within_root(uv_pins_path, repo_root):
+        uv_ver, uv_platforms = "", 0
+        uv_pin_violations = [
+            AuditViolation(
+                source=UV_PINS_RELPATH,
+                code="PATH_TRAVERSAL",
+                message="uv-pins.txt resolves outside repository root",
+            )
+        ]
+    else:
+        uv_ver, uv_platforms, uv_pin_violations = audit_uv_pins(uv_pins_path)
     report.uv_pins_version = uv_ver
     report.uv_pins_platforms = uv_platforms
     report.global_violations.extend(uv_pin_violations)
 
-    min_python = _parse_min_host_python(repo_root / ENVS_RS_RELPATH)
+    min_python = _parse_min_host_python(envs_rs_path) if _is_within_root(envs_rs_path, repo_root) else (3, 10)
 
     # Audit every declared group (preserving declared order)
     locked_by_group: Dict[str, Set[str]] = {}
@@ -1657,7 +1818,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    report = audit_repository(args.repo_root)
+    try:
+        report = audit_repository(args.repo_root)
+    except (OSError, RuntimeError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
     elif not args.quiet or not report.ok:

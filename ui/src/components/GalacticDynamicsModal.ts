@@ -6,6 +6,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
@@ -13,6 +14,45 @@ import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type GalDynTabId = 'orbit' | 'gaia' | 'rotation' | 'catalog';
+
+const GAL_DYN_TAB_IDS = new Set<GalDynTabId>(['orbit', 'gaia', 'rotation', 'catalog']);
+
+function finiteOr(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function clampFinite(v: unknown, min: number, max: number, fallback: number): number {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return Math.max(min, Math.min(max, v));
+}
+
+function safeFixed(v: unknown, digits: number, fallback = '--'): string {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : fallback;
+}
+
+function safeExp(v: unknown, digits: number, fallback = '--'): string {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toExponential(digits) : fallback;
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === 'object' &&
+      'name' in err &&
+      (err as { name?: unknown }).name === 'AbortError',
+  );
+}
+
+function formatErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  let clean = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    clean += code <= 0x1f || code === 0x7f ? ' ' : raw[i];
+  }
+  const trimmed = clean.trim() || 'Unknown error';
+  return trimmed.length > 240 ? `${trimmed.slice(0, 237)}...` : trimmed;
+}
 export type GalDynPresetId =
   | 'gd1_stream'
   | 'palomar5_stream'
@@ -153,17 +193,37 @@ export interface GalacticDynamicsModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function filterObjectArray<T>(val: unknown): T[] {
+  return Array.isArray(val) ? val.filter((item): item is T => isPlainObject(item)) : [];
+}
+
+function safeCeilAxisBound(val: number, scale: number, step: number, minVal: number): number {
+  const maxSafe = Number.MAX_VALUE / (scale * 4);
+  const clamped = Number.isFinite(val) ? Math.min(Math.max(0, val), maxSafe) : minVal;
+  const stepped = Math.ceil((clamped * scale) / step) * step;
+  return Number.isFinite(stepped) ? Math.max(minVal, stepped) : minVal;
+}
+
 function formatSciCompact(v: number): string {
   if (!Number.isFinite(v) || v === 0) return '0';
   const exp = Math.floor(Math.log10(Math.abs(v)));
+  if (!Number.isFinite(exp)) return '0';
   const mant = v / Math.pow(10, exp);
+  if (!Number.isFinite(mant)) return '0';
   return `${mant.toFixed(1)} × 10<sup>${exp}</sup>`;
 }
 
 function formatSigned(v: number, digits = 0): string {
   if (!Number.isFinite(v)) return '0';
-  const sign = v < 0 ? '\u2212' : '+';
-  return `${sign}${Math.abs(v).toFixed(digits)}`;
+  const abs = Math.abs(v);
+  const rounded = abs.toFixed(digits);
+  const isZero = /^0(?:\.0+)?$/.test(rounded);
+  const sign = v < 0 && !isZero ? '\u2212' : '+';
+  return `${sign}${rounded}`;
 }
 
 interface PresetDefaults {
@@ -255,7 +315,9 @@ export class GalacticDynamicsModal {
   }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
+  private _unsubBackdropGuard: (() => void) | null = null;
   private _roTargetEl: Element | null = null;
+  private _pendingRafIds = new Set<number>();
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: GalDynTabId = 'orbit';
@@ -285,18 +347,18 @@ export class GalacticDynamicsModal {
   private pendingRefresh = false;
   private reqSeq = 0;
 
-  private statusEl!: HTMLElement;
-  private presetSelect!: HTMLSelectElement;
-  private kpiStripEl!: HTMLElement;
-  private benchTableBodyEl!: HTMLElement;
+  private statusEl: HTMLElement | null = null;
+  private presetSelect: HTMLSelectElement | null = null;
+  private kpiStripEl: HTMLElement | null = null;
+  private benchTableBodyEl: HTMLElement | null = null;
 
-  private xyCanvas!: HTMLCanvasElement;
-  private rzCanvas!: HTMLCanvasElement;
-  private lindbladCanvas!: HTMLCanvasElement;
-  private toomreCanvas!: HTMLCanvasElement;
-  private rotCanvas!: HTMLCanvasElement;
-  private actionsCanvas!: HTMLCanvasElement;
-  private energyCanvas!: HTMLCanvasElement;
+  private xyCanvas: HTMLCanvasElement | null = null;
+  private rzCanvas: HTMLCanvasElement | null = null;
+  private lindbladCanvas: HTMLCanvasElement | null = null;
+  private toomreCanvas: HTMLCanvasElement | null = null;
+  private rotCanvas: HTMLCanvasElement | null = null;
+  private actionsCanvas: HTMLCanvasElement | null = null;
+  private energyCanvas: HTMLCanvasElement | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
 
@@ -308,10 +370,34 @@ export class GalacticDynamicsModal {
     this.bindEvents();
 
     this._unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (!this.destroyed && this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
     });
+  }
+
+  private _scheduleRaf(fn: () => void): void {
+    if (this.destroyed) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      fn();
+      return;
+    }
+    let id = 0;
+    id = requestAnimationFrame(() => {
+      this._pendingRafIds.delete(id);
+      if (this.destroyed) return;
+      fn();
+    });
+    this._pendingRafIds.add(id);
+  }
+
+  private _cancelPendingRafs(): void {
+    if (typeof cancelAnimationFrame === 'function') {
+      for (const id of this._pendingRafIds) {
+        cancelAnimationFrame(id);
+      }
+    }
+    this._pendingRafIds.clear();
   }
 
   isOpen(): boolean {
@@ -319,21 +405,24 @@ export class GalacticDynamicsModal {
   }
 
   open(tab?: GalDynTabId): void {
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && GAL_DYN_TAB_IDS.has(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.syncTabButtons();
     if (this.pendingRefresh || !this.data) {
       this.pendingRefresh = false;
       void this.refreshAll();
     } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this._scheduleRaf(() => {
+        if (this.openFlag) this.redrawActiveTab();
+      });
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   private destroyed = false;
@@ -350,6 +439,10 @@ export class GalacticDynamicsModal {
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this._cancelPendingRafs();
+    if (this.integrateAbortController !== null) {
+      this.pendingRefresh = true;
+    }
     this.abortPendingRequests();
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
@@ -396,16 +489,16 @@ export class GalacticDynamicsModal {
         </header>
 
         <nav class="gal-dyn-tabs" role="tablist" aria-label="Galactic Dynamics Views">
-          <button type="button" class="gal-dyn-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="orbit" data-cursor="pointer">
+          <button type="button" class="gal-dyn-tab-btn active" role="tab" id="gal-dyn-tab-orbit" tabindex="0" aria-selected="true" aria-controls="gal-dyn-panel-orbit" data-tab="orbit" data-cursor="pointer">
             1. 3D Galactocentric Orbit &amp; Tidal Stream
           </button>
-          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="gaia" data-cursor="pointer">
+          <button type="button" class="gal-dyn-tab-btn" role="tab" id="gal-dyn-tab-gaia" tabindex="-1" aria-selected="false" aria-controls="gal-dyn-panel-gaia" data-tab="gaia" data-cursor="pointer">
             2. Gaia DR3 (<i>E</i>, <i>L</i><sub>z</sub>) &amp; Toomre Plane
           </button>
-          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="rotation" data-cursor="pointer">
+          <button type="button" class="gal-dyn-tab-btn" role="tab" id="gal-dyn-tab-rotation" tabindex="-1" aria-selected="false" aria-controls="gal-dyn-panel-rotation" data-tab="rotation" data-cursor="pointer">
             3. Rotation Curve <i>v</i><sub>c</sub>(<i>R</i>) &amp; Action-Angles
           </button>
-          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog" data-cursor="pointer">
+          <button type="button" class="gal-dyn-tab-btn" role="tab" id="gal-dyn-tab-catalog" tabindex="-1" aria-selected="false" aria-controls="gal-dyn-panel-catalog" data-tab="catalog" data-cursor="pointer">
             4. Halo Catalog &amp; Symplectic Diagnostics
           </button>
         </nav>
@@ -501,7 +594,7 @@ export class GalacticDynamicsModal {
             <section class="gal-dyn-kpi-strip" data-slot="kpi-strip" aria-label="Orbital Integrals and Action-Angle Metrics">${this.buildKpiSkeletonHtml()}</section>
 
             <!-- Tab 1: 3D Galactocentric Orbit & Tidal Stream -->
-            <section class="gal-dyn-panel active" data-panel="orbit">
+            <section class="gal-dyn-panel active" role="tabpanel" id="gal-dyn-panel-orbit" aria-labelledby="gal-dyn-tab-orbit" data-panel="orbit">
               <div class="gal-dyn-grid-2">
                 <div class="gal-dyn-canvas-card">
                   <div class="gal-dyn-card-head">
@@ -526,7 +619,7 @@ export class GalacticDynamicsModal {
             </section>
 
             <!-- Tab 2: Gaia DR3 (E, Lz) & Toomre Plane -->
-            <section class="gal-dyn-panel" data-panel="gaia">
+            <section class="gal-dyn-panel" role="tabpanel" id="gal-dyn-panel-gaia" aria-labelledby="gal-dyn-tab-gaia" data-panel="gaia">
               <div class="gal-dyn-grid-2">
                 <div class="gal-dyn-canvas-card">
                   <div class="gal-dyn-card-head">
@@ -551,7 +644,7 @@ export class GalacticDynamicsModal {
             </section>
 
             <!-- Tab 3: Rotation Curve v_c(R) & Action-Angles -->
-            <section class="gal-dyn-panel" data-panel="rotation">
+            <section class="gal-dyn-panel" role="tabpanel" id="gal-dyn-panel-rotation" aria-labelledby="gal-dyn-tab-rotation" data-panel="rotation">
               <div class="gal-dyn-grid-2">
                 <div class="gal-dyn-canvas-card">
                   <div class="gal-dyn-card-head">
@@ -576,7 +669,7 @@ export class GalacticDynamicsModal {
             </section>
 
             <!-- Tab 4: Halo Catalog & Symplectic Diagnostics -->
-            <section class="gal-dyn-panel" data-panel="catalog">
+            <section class="gal-dyn-panel" role="tabpanel" id="gal-dyn-panel-catalog" aria-labelledby="gal-dyn-tab-catalog" data-panel="catalog">
               <div class="gal-dyn-canvas-card">
                 <div class="gal-dyn-card-head">
                   <span class="gal-dyn-card-title">4th-Order Yoshida Symplectic Energy Conservation log<sub>10</sub>|&#916;<i>E</i> / <i>E</i><sub>0</sub>|</span>
@@ -618,82 +711,98 @@ export class GalacticDynamicsModal {
       </div>
     `;
 
-    this.statusEl = this.el.querySelector('[data-slot="status"]')!;
-    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
-    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]')!;
-    this.benchTableBodyEl = this.el.querySelector('[data-slot="bench-table-body"]')!;
+    this.statusEl = this.el.querySelector('[data-slot="status"]');
+    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]');
+    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]');
+    this.benchTableBodyEl = this.el.querySelector('[data-slot="bench-table-body"]');
 
-    this.xyCanvas = this.el.querySelector('[data-canvas="xy"]')!;
-    this.rzCanvas = this.el.querySelector('[data-canvas="rz"]')!;
-    this.lindbladCanvas = this.el.querySelector('[data-canvas="lindblad"]')!;
-    this.toomreCanvas = this.el.querySelector('[data-canvas="toomre"]')!;
-    this.rotCanvas = this.el.querySelector('[data-canvas="rot"]')!;
-    this.actionsCanvas = this.el.querySelector('[data-canvas="actions"]')!;
-    this.energyCanvas = this.el.querySelector('[data-canvas="energy"]')!;
+    this.xyCanvas = this.el.querySelector('[data-canvas="xy"]');
+    this.rzCanvas = this.el.querySelector('[data-canvas="rz"]');
+    this.lindbladCanvas = this.el.querySelector('[data-canvas="lindblad"]');
+    this.toomreCanvas = this.el.querySelector('[data-canvas="toomre"]');
+    this.rotCanvas = this.el.querySelector('[data-canvas="rot"]');
+    this.actionsCanvas = this.el.querySelector('[data-canvas="actions"]');
+    this.energyCanvas = this.el.querySelector('[data-canvas="energy"]');
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) this.close();
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
     this.el
       .querySelector('[data-action="export-csv"]')
-      ?.addEventListener('click', () => void this.handleExport('csv'));
+      ?.addEventListener('click', () => {
+        if (!this.destroyed) void this.handleExport('csv');
+      });
     this.el
       .querySelector('[data-action="export-latex"]')
-      ?.addEventListener('click', () => void this.handleExport('latex'));
+      ?.addEventListener('click', () => {
+        if (!this.destroyed) void this.handleExport('latex');
+      });
     this.el
       .querySelector('[data-action="export-bibtex"]')
-      ?.addEventListener('click', () => void this.handleExport('bibtex'));
+      ?.addEventListener('click', () => {
+        if (!this.destroyed) void this.handleExport('bibtex');
+      });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const next = btn.dataset.tab as GalDynTabId | undefined;
-        if (!next || next === this.activeTab) return;
+        if (!next || !GAL_DYN_TAB_IDS.has(next) || next === this.activeTab) return;
         this.activeTab = next;
         uisfx.play('select');
         this.syncTabButtons();
-        requestAnimationFrame(() => this.redrawActiveTab());
+        this._scheduleRaf(() => {
+          if (this.openFlag) this.redrawActiveTab();
+        });
       });
     });
 
-    this.presetSelect.addEventListener('change', () => {
+    this.presetSelect?.addEventListener('change', () => {
+      if (this.destroyed || !this.presetSelect) return;
       const id = this.presetSelect.value as GalDynPresetId;
       this.applyPreset(id);
     });
 
-    const bindSlider = (key: string, onChange: (v: number) => void) => {
+    const bindSlider = (key: string, min: number, max: number, onChange: (v: number) => void) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       if (!input) return;
       input.addEventListener('input', () => {
-        onChange(Number(input.value));
+        if (this.destroyed) return;
+        const raw = Number.parseFloat(input.value);
+        if (!Number.isFinite(raw)) return;
+        const clamped = clampFinite(raw, min, max, min);
+        if (clamped !== raw) input.value = String(clamped);
+        onChange(clamped);
         this.syncSliderReadouts();
         this.scheduleFetch();
       });
     };
 
-    bindSlider('qz', (v) => {
+    bindSlider('qz', 0.6, 1.4, (v) => {
       this.haloQz = v;
     });
-    bindSlider('mvir', (v) => {
+    bindSlider('mvir', 0.6, 1.8, (v) => {
       this.mVir1e12 = v;
     });
-    bindSlider('mdisk', (v) => {
+    bindSlider('mdisk', 4.0, 10.0, (v) => {
       this.mDisk1e10 = v;
     });
-    bindSlider('tgyr', (v) => {
+    bindSlider('tgyr', 0.5, 5.0, (v) => {
       this.tGyr = v;
     });
-    bindSlider('mprog', (v) => {
+    bindSlider('mprog', 3.5, 9.5, (v) => {
       this.log10Mprog = v;
     });
-    bindSlider('vy0', (v) => {
+    bindSlider('vy0', -320, 320, (v) => {
       this.vy0 = v;
       this.activeBenchmarkId = '';
     });
-    bindSlider('vz0', (v) => {
+    bindSlider('vz0', -250, 250, (v) => {
       this.vz0 = v;
       this.activeBenchmarkId = '';
     });
@@ -702,6 +811,7 @@ export class GalacticDynamicsModal {
       const cb = this.el.querySelector<HTMLInputElement>(`[data-toggle="${key}"]`);
       if (!cb) return;
       cb.addEventListener('change', () => {
+        if (this.destroyed) return;
         onChange(cb.checked);
         uisfx.play(cb.checked ? 'toggle-on' : 'toggle-off');
         this.redrawActiveTab();
@@ -718,11 +828,13 @@ export class GalacticDynamicsModal {
       this.showBenchmarks = c;
     });
 
-    this.benchTableBodyEl.addEventListener('click', (e) => {
-      const tr = (e.target as HTMLElement).closest<HTMLTableRowElement>('tr[data-bench-id]');
-      if (!tr || !this.data) return;
+    this.benchTableBodyEl?.addEventListener('click', (e) => {
+      if (this.destroyed || !this.data || !Array.isArray(this.data.gaia_benchmarks)) return;
+      const target = e.target instanceof Element ? e.target : null;
+      const tr = target?.closest<HTMLTableRowElement>('tr[data-bench-id]');
+      if (!tr) return;
       const bid = tr.dataset.benchId;
-      const bm = this.data.gaia_benchmarks.find((b) => b.id === bid);
+      const bm = this.data.gaia_benchmarks.find((b) => isPlainObject(b) && b.id === bid);
       if (!bm) return;
       this.applyBenchmark(bm);
     });
@@ -731,7 +843,7 @@ export class GalacticDynamicsModal {
       const card = this.el.querySelector('.gal-dyn-card');
       if (card) {
         this.resizeObserver = new ResizeObserver(() => {
-          if (this.openFlag && this.data) {
+          if (!this.destroyed && this.openFlag && this.data) {
             this.redrawActiveTab();
           }
         });
@@ -743,8 +855,8 @@ export class GalacticDynamicsModal {
   }
 
   private applyPreset(id: GalDynPresetId): void {
+    if (this.destroyed || !Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, id)) return;
     const def = PRESET_DEFAULTS[id];
-    if (!def) return;
     this.preset = id;
     this.x0 = def.x0;
     this.y0 = def.y0;
@@ -764,27 +876,30 @@ export class GalacticDynamicsModal {
             : id === 'gse_sausage'
               ? 'gse'
               : 'sun';
-    this.activeLabel = this.presetSelect.options[this.presetSelect.selectedIndex]?.text ?? id;
-    this.presetSelect.value = id;
+    const sel = this.presetSelect;
+    this.activeLabel = sel?.options?.[sel.selectedIndex]?.text ?? id;
+    if (sel) sel.value = id;
     this.syncSliderInputs();
     uisfx.play('select');
     this.scheduleFetch();
   }
 
   private applyBenchmark(bm: GaiaHaloBenchmark): void {
-    if (bm.preset_id && bm.preset_id in PRESET_DEFAULTS) {
+    if (this.destroyed || !bm) return;
+    if (bm.preset_id && Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, bm.preset_id)) {
       this.preset = bm.preset_id as GalDynPresetId;
-      this.presetSelect.value = this.preset;
+      if (this.presetSelect) this.presetSelect.value = this.preset;
     }
     this.activeBenchmarkId = bm.id;
     this.activeLabel = bm.name;
-    this.x0 = bm.x0_kpc;
-    this.y0 = bm.y0_kpc;
-    this.z0 = bm.z0_kpc;
-    this.vx0 = bm.vx0_kms;
-    this.vy0 = bm.vy0_kms;
-    this.vz0 = bm.vz0_kms;
-    this.log10Mprog = Math.max(3.5, Math.min(9.5, Math.log10(Math.max(1e3, bm.m_prog_msun))));
+    this.x0 = finiteOr(bm.x0_kpc, this.x0);
+    this.y0 = finiteOr(bm.y0_kpc, this.y0);
+    this.z0 = finiteOr(bm.z0_kpc, this.z0);
+    this.vx0 = finiteOr(bm.vx0_kms, this.vx0);
+    this.vy0 = finiteOr(bm.vy0_kms, this.vy0);
+    this.vz0 = finiteOr(bm.vz0_kms, this.vz0);
+    const mProg = finiteOr(bm.m_prog_msun, 1e4);
+    this.log10Mprog = clampFinite(Math.log10(Math.max(1e3, mProg)), 3.5, 9.5, 4.3);
     this.syncSliderInputs();
     uisfx.play('select');
     this.scheduleFetch();
@@ -827,29 +942,32 @@ export class GalacticDynamicsModal {
   }
 
   private scheduleFetch(): void {
+    if (this.destroyed) return;
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
     }
     this.fetchTimer = window.setTimeout(() => {
       this.fetchTimer = null;
+      if (this.destroyed) return;
       void this.refreshAll();
     }, 80);
   }
 
   private buildPayload(): Record<string, unknown> {
+    const logM = clampFinite(this.log10Mprog, 3.5, 9.5, 4.3);
     return {
       preset: this.preset,
-      x0_kpc: this.x0,
-      y0_kpc: this.y0,
-      z0_kpc: this.z0,
-      vx0_kms: this.vx0,
-      vy0_kms: this.vy0,
-      vz0_kms: this.vz0,
-      t_gyr: this.tGyr,
-      halo_qz: this.haloQz,
-      m_vir_1e12: this.mVir1e12,
-      m_disk_1e10: this.mDisk1e10,
-      m_prog_msun: Math.pow(10, this.log10Mprog),
+      x0_kpc: finiteOr(this.x0, 14.2),
+      y0_kpc: finiteOr(this.y0, 0.0),
+      z0_kpc: finiteOr(this.z0, 5.5),
+      vx0_kms: finiteOr(this.vx0, 45.0),
+      vy0_kms: finiteOr(this.vy0, -215.0),
+      vz0_kms: finiteOr(this.vz0, 105.0),
+      t_gyr: clampFinite(this.tGyr, 0.5, 5.0, 3.0),
+      halo_qz: clampFinite(this.haloQz, 0.6, 1.4, 1.0),
+      m_vir_1e12: clampFinite(this.mVir1e12, 0.6, 1.8, 1.0),
+      m_disk_1e10: clampFinite(this.mDisk1e10, 4.0, 10.0, 6.8),
+      m_prog_msun: Math.pow(10, logM),
       n_stream_pairs: 72,
     };
   }
@@ -879,10 +997,10 @@ export class GalacticDynamicsModal {
     const controller = new AbortController();
     this.integrateAbortController = controller;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Integrating…';
+    if (this.statusEl) this.statusEl.textContent = 'Integrating…';
     if (!this.data) {
-      this.kpiStripEl.innerHTML = this.buildKpiSkeletonHtml();
-      this.benchTableBodyEl.innerHTML = this.buildBenchmarkSkeletonRowHtml();
+      if (this.kpiStripEl) this.kpiStripEl.innerHTML = this.buildKpiSkeletonHtml();
+      if (this.benchTableBodyEl) this.benchTableBodyEl.innerHTML = this.buildBenchmarkSkeletonRowHtml();
     }
     try {
       const resp = await fetch(`${API_BASE}/api/galactic-dynamics/integrate`, {
@@ -893,25 +1011,40 @@ export class GalacticDynamicsModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
       if (!resp.ok) throw new Error(`Integrate HTTP ${resp.status}`);
-      const res = (await resp.json()) as GalacticDynamicsResult;
+      const raw = (await resp.json()) as Partial<GalacticDynamicsResult> | null;
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      if (!isPlainObject(raw) || !isPlainObject(raw.diagnostics)) {
+        throw new Error('Invalid galactic dynamics response payload');
+      }
+      const res = {
+        ...raw,
+        stream_particles: filterObjectArray<TidalStreamParticle>(raw.stream_particles),
+        orbit_points: filterObjectArray<OrbitPoint>(raw.orbit_points),
+        rotation_curve: filterObjectArray<RotationCurveSample>(raw.rotation_curve),
+        eilers19_obs: filterObjectArray<EilersObsPoint>(raw.eilers19_obs),
+        lindblad_boundary: filterObjectArray<LindbladBoundaryPoint>(raw.lindblad_boundary),
+        gaia_benchmarks: filterObjectArray<GaiaHaloBenchmark>(raw.gaia_benchmarks),
+      } as GalacticDynamicsResult;
       this.data = res;
 
       const d = this.data.diagnostics;
-      const errStr = d.max_rel_energy_err.toExponential(1);
-      this.statusEl.textContent = `|ΔE/E| ${errStr} | ${this.data.stream_particles.length} stars | ${this.data.elapsed_ms.toFixed(1)} ms`;
+      const errStr = safeExp(d.max_rel_energy_err, 1, '0.0e+0');
+      const elapsedStr = safeFixed(this.data.elapsed_ms, 1, '0.0');
+      if (this.statusEl) {
+        this.statusEl.textContent = `|ΔE/E| ${errStr} | ${this.data.stream_particles.length} stars | ${elapsedStr} ms`;
+      }
       this.renderKpis();
       this.renderBadges();
       this.renderBenchmarkTable();
       this.redrawActiveTab();
     } catch (err) {
-      if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
+      if (this.destroyed || controller.signal.aborted || isAbortError(err) || seq !== this.reqSeq) return;
       if (!this.data) {
-        this.kpiStripEl.innerHTML = '';
-        this.benchTableBodyEl.innerHTML = '';
+        if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+        if (this.benchTableBodyEl) this.benchTableBodyEl.innerHTML = '';
       }
-      this.statusEl.textContent = 'Error';
-      this.opts.onNotify?.('Galactic Dynamics API Error', String(err));
+      if (this.statusEl) this.statusEl.textContent = 'Error';
+      this.opts.onNotify?.('Galactic Dynamics API Error', formatErrorMessage(err));
     } finally {
       if (this.integrateAbortController === controller) {
         this.integrateAbortController = null;
@@ -936,18 +1069,24 @@ export class GalacticDynamicsModal {
       });
       if (this.destroyed || controller.signal.aborted) return;
       if (!resp.ok) throw new Error(`Export HTTP ${resp.status}`);
-      const json = (await resp.json()) as { filename: string; content: string; format: string };
+      const json = (await resp.json()) as { filename?: unknown; content?: unknown; format?: unknown } | null;
       if (this.destroyed || controller.signal.aborted) return;
+      if (
+        !isPlainObject(json) ||
+        typeof json.content !== 'string' ||
+        json.content.length === 0 ||
+        typeof json.filename !== 'string'
+      ) {
+        throw new Error('Invalid export response payload');
+      }
       const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
       downloadTextFile(json.content, json.filename, mime);
       uisfx.play('click');
-      this.opts.onNotify?.(
-        `Exported ${json.filename}`,
-        `Galactic Dynamics (${json.format.toUpperCase()})`,
-      );
+      const fmtLabel = typeof json.format === 'string' ? json.format.toUpperCase() : format.toUpperCase();
+      this.opts.onNotify?.(`Exported ${json.filename}`, `Galactic Dynamics (${fmtLabel})`);
     } catch (err) {
-      if (this.destroyed || controller.signal.aborted) return;
-      this.opts.onNotify?.('Export failed', String(err));
+      if (this.destroyed || controller.signal.aborted || isAbortError(err)) return;
+      this.opts.onNotify?.('Export failed', formatErrorMessage(err));
     } finally {
       if (this.exportAbortController === controller) {
         this.exportAbortController = null;
@@ -957,62 +1096,63 @@ export class GalacticDynamicsModal {
 
   private renderBadges(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d?.diagnostics) return;
     const diag = d.diagnostics;
+    const streamCount = Array.isArray(d.stream_particles) ? d.stream_particles.length : 0;
     const setBadge = (slot: string, html: string) => {
       const el = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
       if (el) el.innerHTML = html;
     };
     const sense = diag.is_retrograde ? 'Retrograde' : 'Prograde';
-    setBadge('badge-xy', `${sense}\u2003${d.stream_particles.length} stream stars`);
+    setBadge('badge-xy', `${sense}\u2003${streamCount} stream stars`);
     setBadge(
       'badge-rz',
-      `<i>q</i><sub>z</sub> = ${d.potential.q_z_halo.toFixed(2)}\u2003<i>Z</i><sub>max</sub> = ${diag.z_max_kpc.toFixed(1)} kpc`,
+      `<i>q</i><sub>z</sub> = ${safeFixed(d.potential?.q_z_halo, 2)}\u2003<i>Z</i><sub>max</sub> = ${safeFixed(diag.z_max_kpc, 1)} kpc`,
     );
     setBadge(
       'badge-lindblad',
-      `<i>E</i> = ${(diag.energy_kms2 * 1e-5).toFixed(2)} × 10<sup>5</sup>\u2003<i>L</i><sub>z</sub> = ${diag.lz_kpc_kms.toFixed(0)}`,
+      `<i>E</i> = ${Number.isFinite(diag.energy_kms2) ? (diag.energy_kms2 * 1e-5).toFixed(2) : '--'} × 10<sup>5</sup>\u2003<i>L</i><sub>z</sub> = ${safeFixed(diag.lz_kpc_kms, 0)}`,
     );
     setBadge(
       'badge-toomre',
-      `<i>V</i> = ${diag.v_phi0_kms.toFixed(0)}\u2003<i>v</i><sub>&#8869;</sub> = ${diag.v_perp0_kms.toFixed(0)} km/s`,
+      `<i>V</i> = ${safeFixed(diag.v_phi0_kms, 0)}\u2003<i>v</i><sub>&#8869;</sub> = ${safeFixed(diag.v_perp0_kms, 0)} km/s`,
     );
     setBadge(
       'badge-rot',
-      `<i>v</i><sub>c</sub>(8.2) = ${diag.vc_solar_kms.toFixed(1)} km/s\u2003<i>v</i><sub>esc</sub> = ${diag.v_esc_solar_kms.toFixed(0)}`,
+      `<i>v</i><sub>c</sub>(8.2) = ${safeFixed(diag.vc_solar_kms, 1)} km/s\u2003<i>v</i><sub>esc</sub> = ${safeFixed(diag.v_esc_solar_kms, 0)}`,
     );
     setBadge(
       'badge-actions',
-      `<i>J</i><sub>R</sub> = ${diag.j_r_kpc_kms.toFixed(0)}\u2003<i>J</i><sub>z</sub> = ${diag.j_z_kpc_kms.toFixed(0)} kpc km/s`,
+      `<i>J</i><sub>R</sub> = ${safeFixed(diag.j_r_kpc_kms, 0)}\u2003<i>J</i><sub>z</sub> = ${safeFixed(diag.j_z_kpc_kms, 0)} kpc km/s`,
     );
     setBadge(
       'badge-energy',
-      `max |&#916;<i>E</i>/<i>E</i>| = ${diag.max_rel_energy_err.toExponential(1)}\u2003|&#916;<i>L</i><sub>z</sub>| = ${diag.max_abs_lz_err.toExponential(1)}`,
+      `max |&#916;<i>E</i>/<i>E</i>| = ${safeExp(diag.max_rel_energy_err, 1)}\u2003|&#916;<i>L</i><sub>z</sub>| = ${safeExp(diag.max_abs_lz_err, 1)}`,
     );
   }
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d?.diagnostics || !this.kpiStripEl) return;
     const diag = d.diagnostics;
     const senseClass = diag.is_retrograde ? 'gal-dyn-kpi-cool' : 'gal-dyn-kpi-good';
     const senseLabel = diag.is_retrograde ? 'Retrograde' : 'Prograde';
-    const eccClass = diag.eccentricity > 0.7 ? 'gal-dyn-kpi-warm' : '';
+    const eccClass = Number.isFinite(diag.eccentricity) && diag.eccentricity > 0.7 ? 'gal-dyn-kpi-warm' : '';
 
     this.kpiStripEl.innerHTML = `
       <div class="gal-dyn-kpi gal-dyn-kpi-accent">
         <span class="gal-dyn-kpi-label">Pericenter / Apocenter</span>
-        <span class="gal-dyn-kpi-val mono">${diag.r_peri_kpc.toFixed(1)} / ${diag.r_apo_kpc.toFixed(1)} kpc</span>
-        <span class="gal-dyn-kpi-sub mono"><i>r</i><sub>t</sub> = ${diag.tidal_radius_now_kpc.toFixed(2)} kpc</span>
+        <span class="gal-dyn-kpi-val mono">${safeFixed(diag.r_peri_kpc, 1)} / ${safeFixed(diag.r_apo_kpc, 1)} kpc</span>
+        <span class="gal-dyn-kpi-sub mono"><i>r</i><sub>t</sub> = ${safeFixed(diag.tidal_radius_now_kpc, 2)} kpc</span>
       </div>
       <div class="gal-dyn-kpi ${eccClass}">
         <span class="gal-dyn-kpi-label">Eccentricity <i>e</i> &amp; <i>Z</i><sub>max</sub></span>
-        <span class="gal-dyn-kpi-val mono"><i>e</i> = ${diag.eccentricity.toFixed(3)}</span>
-        <span class="gal-dyn-kpi-sub mono"><i>Z</i><sub>max</sub> = ${diag.z_max_kpc.toFixed(2)} kpc</span>
+        <span class="gal-dyn-kpi-val mono"><i>e</i> = ${safeFixed(diag.eccentricity, 3)}</span>
+        <span class="gal-dyn-kpi-sub mono"><i>Z</i><sub>max</sub> = ${safeFixed(diag.z_max_kpc, 2)} kpc</span>
       </div>
       <div class="gal-dyn-kpi">
         <span class="gal-dyn-kpi-label">Total Energy <i>E</i></span>
-        <span class="gal-dyn-kpi-val mono">${(diag.energy_kms2 * 1e-5).toFixed(3)} × 10<sup>5</sup></span>
+        <span class="gal-dyn-kpi-val mono">${Number.isFinite(diag.energy_kms2) ? (diag.energy_kms2 * 1e-5).toFixed(3) : '--'} × 10<sup>5</sup></span>
         <span class="gal-dyn-kpi-sub mono">km<sup>2</sup>/s<sup>2</sup>\u2003${diag.is_bound ? 'Bound' : 'Unbound'}</span>
       </div>
       <div class="gal-dyn-kpi ${senseClass}">
@@ -1022,39 +1162,40 @@ export class GalacticDynamicsModal {
       </div>
       <div class="gal-dyn-kpi">
         <span class="gal-dyn-kpi-label">Actions (<i>J</i><sub>R</sub>, <i>J</i><sub>z</sub>)</span>
-        <span class="gal-dyn-kpi-val mono">${diag.j_r_kpc_kms.toFixed(0)} / ${diag.j_z_kpc_kms.toFixed(0)}</span>
-        <span class="gal-dyn-kpi-sub mono"><i>T</i><sub>R</sub> ${diag.t_radial_gyr.toFixed(2)}\u2003<i>T</i><sub>&#966;</sub> ${diag.t_azimuthal_gyr.toFixed(2)} Gyr</span>
+        <span class="gal-dyn-kpi-val mono">${safeFixed(diag.j_r_kpc_kms, 0)} / ${safeFixed(diag.j_z_kpc_kms, 0)}</span>
+        <span class="gal-dyn-kpi-sub mono"><i>T</i><sub>R</sub> ${safeFixed(diag.t_radial_gyr, 2)}\u2003<i>T</i><sub>&#966;</sub> ${safeFixed(diag.t_azimuthal_gyr, 2)} Gyr</span>
       </div>
       <div class="gal-dyn-kpi gal-dyn-kpi-good">
         <span class="gal-dyn-kpi-label">Symplectic |&#916;<i>E</i> / <i>E</i>|</span>
         <span class="gal-dyn-kpi-val mono">${formatSciCompact(diag.max_rel_energy_err)}</span>
-        <span class="gal-dyn-kpi-sub mono"><i>v</i><sub>c</sub>(8.2) = ${diag.vc_solar_kms.toFixed(1)} km/s</span>
+        <span class="gal-dyn-kpi-sub mono"><i>v</i><sub>c</sub>(8.2) = ${safeFixed(diag.vc_solar_kms, 1)} km/s</span>
       </div>
     `;
   }
 
   private renderBenchmarkTable(): void {
     const d = this.data;
-    if (!d) return;
-    this.benchTableBodyEl.innerHTML = d.gaia_benchmarks
+    if (!d || !this.benchTableBodyEl) return;
+    const benchmarks = filterObjectArray<GaiaHaloBenchmark>(d.gaia_benchmarks);
+    this.benchTableBodyEl.innerHTML = benchmarks
       .map((b) => {
         const isSelected = b.id === this.activeBenchmarkId;
         const rowClass = isSelected
           ? 'gal-dyn-bench-click gal-dyn-row-highlight'
           : 'gal-dyn-bench-click';
-        const lzClass = b.lz_kpc_kms < 0 ? 'gal-dyn-sig-cool' : 'gal-dyn-sig-good';
+        const lzClass = Number.isFinite(b.lz_kpc_kms) && b.lz_kpc_kms < 0 ? 'gal-dyn-sig-cool' : 'gal-dyn-sig-good';
         return `
           <tr class="${rowClass}" data-bench-id="${escapeHtml(b.id)}" data-cursor="pointer">
-            <td><strong>${escapeHtml(b.name)}</strong></td>
-            <td>${escapeHtml(b.category)}</td>
-            <td class="mono">${b.r_peri_kpc.toFixed(2)}</td>
-            <td class="mono">${b.r_apo_kpc.toFixed(2)}</td>
-            <td class="mono">${b.eccentricity.toFixed(3)}</td>
-            <td class="mono">${b.z_max_kpc.toFixed(2)}</td>
-            <td class="mono">${(b.energy_kms2 * 1e-5).toFixed(3)}</td>
+            <td><strong>${escapeHtml(b.name ?? '')}</strong></td>
+            <td>${escapeHtml(b.category ?? '')}</td>
+            <td class="mono">${safeFixed(b.r_peri_kpc, 2)}</td>
+            <td class="mono">${safeFixed(b.r_apo_kpc, 2)}</td>
+            <td class="mono">${safeFixed(b.eccentricity, 3)}</td>
+            <td class="mono">${safeFixed(b.z_max_kpc, 2)}</td>
+            <td class="mono">${Number.isFinite(b.energy_kms2) ? (b.energy_kms2 * 1e-5).toFixed(3) : '--'}</td>
             <td class="mono ${lzClass}"><strong>${formatSigned(b.lz_kpc_kms, 0)}</strong></td>
             <td class="mono">${formatSigned(b.v_phi_kms, 0)}</td>
-            <td class="mono">${b.v_perp_kms.toFixed(0)}</td>
+            <td class="mono">${safeFixed(b.v_perp_kms, 0)}</td>
           </tr>
         `;
       })
@@ -1062,7 +1203,7 @@ export class GalacticDynamicsModal {
   }
 
   private redrawActiveTab(): void {
-    if (!this.data) return;
+    if (this.destroyed || !this.data) return;
     if (this.activeTab === 'orbit') {
       this.drawFaceOnXY();
       this.drawMeridionalRZ();
@@ -1079,7 +1220,7 @@ export class GalacticDynamicsModal {
 
   private drawFaceOnXY(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.xyCanvas) return;
     const setup = setupHiDpiCanvas(this.xyCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1091,23 +1232,32 @@ export class GalacticDynamicsModal {
     const pad = { l: 56, r: 22, t: 24, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
+
+    const orbitPts = filterObjectArray<OrbitPoint>(d.orbit_points);
+    const streamPts = filterObjectArray<TidalStreamParticle>(d.stream_particles);
 
     // Equal-aspect square coordinate bounds centered on (0, 0)
     let maxCoord = 12.0;
-    for (const pt of d.orbit_points) {
-      maxCoord = Math.max(maxCoord, Math.abs(pt.x_kpc), Math.abs(pt.y_kpc));
-    }
-    if (this.showStream) {
-      for (const sp of d.stream_particles) {
-        maxCoord = Math.max(maxCoord, Math.abs(sp.x_kpc), Math.abs(sp.y_kpc));
+    for (const pt of orbitPts) {
+      if (Number.isFinite(pt.x_kpc) && Number.isFinite(pt.y_kpc)) {
+        maxCoord = Math.max(maxCoord, Math.abs(pt.x_kpc), Math.abs(pt.y_kpc));
       }
     }
-    const lim = Math.ceil((maxCoord * 1.14) / 5) * 5;
+    if (this.showStream) {
+      for (const sp of streamPts) {
+        if (Number.isFinite(sp.x_kpc) && Number.isFinite(sp.y_kpc)) {
+          maxCoord = Math.max(maxCoord, Math.abs(sp.x_kpc), Math.abs(sp.y_kpc));
+        }
+      }
+    }
+    const lim = safeCeilAxisBound(maxCoord, 1.14, 5, 5);
     const side = Math.min(pw, ph);
+    if (side <= 0) return;
     const ox = pad.l + (pw - side) * 0.5;
     const oy = pad.t + (ph - side) * 0.5;
-    const mapX = (x: number) => ox + ((x + lim) / (2 * lim)) * side;
-    const mapY = (y: number) => oy + ((lim - y) / (2 * lim)) * side;
+    const mapX = (x: number) => ox + (0.5 + (x / lim) * 0.5) * side;
+    const mapY = (y: number) => oy + (0.5 - (y / lim) * 0.5) * side;
 
     // Grid and axes
     ctx.strokeStyle = t.grid;
@@ -1196,25 +1346,35 @@ export class GalacticDynamicsModal {
     ctx.stroke();
 
     // Orbit trajectory with subtle fading along time
-    const pts = d.orbit_points;
-    if (pts.length > 1) {
+    if (orbitPts.length > 1) {
       ctx.lineWidth = 1.75;
-      for (let i = 1; i < pts.length; i++) {
-        const frac = i / (pts.length - 1);
+      for (let i = 1; i < orbitPts.length; i++) {
+        const prev = orbitPts[i - 1];
+        const curr = orbitPts[i];
+        if (
+          !Number.isFinite(prev.x_kpc) ||
+          !Number.isFinite(prev.y_kpc) ||
+          !Number.isFinite(curr.x_kpc) ||
+          !Number.isFinite(curr.y_kpc)
+        ) {
+          continue;
+        }
+        const frac = i / (orbitPts.length - 1);
         const alpha = 0.25 + 0.65 * (1 - frac * 0.5);
         ctx.strokeStyle = t.isLight
           ? `rgba(29, 78, 216, ${alpha.toFixed(2)})`
           : `rgba(148, 163, 184, ${alpha.toFixed(2)})`;
         ctx.beginPath();
-        ctx.moveTo(mapX(pts[i - 1].x_kpc), mapY(pts[i - 1].y_kpc));
-        ctx.lineTo(mapX(pts[i].x_kpc), mapY(pts[i].y_kpc));
+        ctx.moveTo(mapX(prev.x_kpc), mapY(prev.y_kpc));
+        ctx.lineTo(mapX(curr.x_kpc), mapY(curr.y_kpc));
         ctx.stroke();
       }
     }
 
     // Leading & Trailing tidal stream stars
     if (this.showStream) {
-      for (const sp of d.stream_particles) {
+      for (const sp of streamPts) {
+        if (!Number.isFinite(sp.x_kpc) || !Number.isFinite(sp.y_kpc)) continue;
         const px = mapX(sp.x_kpc);
         const py = mapY(sp.y_kpc);
         const isLead = sp.arm === 'leading';
@@ -1228,15 +1388,21 @@ export class GalacticDynamicsModal {
     }
 
     // Progenitor marker at t = 0
-    const p0x = mapX(d.initial_pos_kpc[0]);
-    const p0y = mapY(d.initial_pos_kpc[1]);
-    ctx.fillStyle = t.accent;
-    ctx.strokeStyle = t.isLight ? '#111318' : '#ffffff';
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.arc(p0x, p0y, 5.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+    if (
+      Array.isArray(d.initial_pos_kpc) &&
+      Number.isFinite(d.initial_pos_kpc[0]) &&
+      Number.isFinite(d.initial_pos_kpc[1])
+    ) {
+      const p0x = mapX(d.initial_pos_kpc[0]);
+      const p0y = mapY(d.initial_pos_kpc[1]);
+      ctx.fillStyle = t.accent;
+      ctx.strokeStyle = t.isLight ? '#111318' : '#ffffff';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(p0x, p0y, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     ctx.restore();
 
@@ -1270,7 +1436,7 @@ export class GalacticDynamicsModal {
 
   private drawMeridionalRZ(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.rzCanvas) return;
     const setup = setupHiDpiCanvas(this.rzCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1282,24 +1448,28 @@ export class GalacticDynamicsModal {
     const pad = { l: 58, r: 24, t: 24, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
+
+    const orbitPts = filterObjectArray<OrbitPoint>(d.orbit_points);
+    const streamPts = filterObjectArray<TidalStreamParticle>(d.stream_particles);
 
     let maxR = 12.0;
     let maxZ = 4.0;
-    for (const pt of d.orbit_points) {
-      maxR = Math.max(maxR, pt.r_cyl_kpc);
-      maxZ = Math.max(maxZ, Math.abs(pt.z_kpc));
+    for (const pt of orbitPts) {
+      if (Number.isFinite(pt.r_cyl_kpc)) maxR = Math.max(maxR, pt.r_cyl_kpc);
+      if (Number.isFinite(pt.z_kpc)) maxZ = Math.max(maxZ, Math.abs(pt.z_kpc));
     }
     if (this.showStream) {
-      for (const sp of d.stream_particles) {
-        maxR = Math.max(maxR, sp.r_cyl_kpc);
-        maxZ = Math.max(maxZ, Math.abs(sp.z_kpc));
+      for (const sp of streamPts) {
+        if (Number.isFinite(sp.r_cyl_kpc)) maxR = Math.max(maxR, sp.r_cyl_kpc);
+        if (Number.isFinite(sp.z_kpc)) maxZ = Math.max(maxZ, Math.abs(sp.z_kpc));
       }
     }
-    const rMax = Math.ceil((maxR * 1.14) / 5) * 5;
-    const zLim = Math.max(2.0, Math.ceil((maxZ * 1.25) / 2) * 2);
+    const rMax = safeCeilAxisBound(maxR, 1.14, 5, 5);
+    const zLim = safeCeilAxisBound(maxZ, 1.25, 2, 2.0);
 
     const mapR = (r: number) => pad.l + (r / rMax) * pw;
-    const mapZ = (z: number) => pad.t + ((zLim - z) / (2 * zLim)) * ph;
+    const mapZ = (z: number) => pad.t + (0.5 - (z / zLim) * 0.5) * ph;
 
     // Grid
     ctx.strokeStyle = t.grid;
@@ -1370,12 +1540,14 @@ export class GalacticDynamicsModal {
 
     // R_peri, R_apo, Z_max envelope guides
     const diag = d.diagnostics;
+    const rPeri = finiteOr(diag?.r_peri_kpc, 0);
+    const rApo = finiteOr(diag?.r_apo_kpc, rMax);
     ctx.save();
     ctx.setLineDash([4, 4]);
     ctx.strokeStyle = t.isLight ? 'rgba(109, 40, 217, 0.45)' : 'rgba(167, 139, 250, 0.45)';
     ctx.lineWidth = 1.1;
-    const xPeri = mapR(diag.r_peri_kpc);
-    const xApo = mapR(diag.r_apo_kpc);
+    const xPeri = mapR(rPeri);
+    const xApo = mapR(rApo);
     ctx.beginPath();
     ctx.moveTo(xPeri, pad.t);
     ctx.lineTo(xPeri, pad.t + ph);
@@ -1385,23 +1557,29 @@ export class GalacticDynamicsModal {
     ctx.restore();
 
     // Orbit rosette in (R, Z)
-    const pts = d.orbit_points;
-    if (pts.length > 1) {
+    if (orbitPts.length > 1) {
       ctx.strokeStyle = t.isLight ? 'rgba(29, 78, 216, 0.72)' : 'rgba(96, 165, 250, 0.72)';
       ctx.lineWidth = 1.45;
       ctx.beginPath();
-      pts.forEach((pt, idx) => {
+      let started = false;
+      for (const pt of orbitPts) {
+        if (!Number.isFinite(pt.r_cyl_kpc) || !Number.isFinite(pt.z_kpc)) continue;
         const px = mapR(pt.r_cyl_kpc);
         const py = mapZ(pt.z_kpc);
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
       ctx.stroke();
     }
 
     // Stream particles in (R, Z)
     if (this.showStream) {
-      for (const sp of d.stream_particles) {
+      for (const sp of streamPts) {
+        if (!Number.isFinite(sp.r_cyl_kpc) || !Number.isFinite(sp.z_kpc)) continue;
         ctx.fillStyle = sp.arm === 'leading' ? t.cyan : t.rose;
         ctx.globalAlpha = 0.85;
         ctx.beginPath();
@@ -1412,27 +1590,34 @@ export class GalacticDynamicsModal {
     }
 
     // Progenitor marker
-    const r0 = Math.hypot(d.initial_pos_kpc[0], d.initial_pos_kpc[1]);
-    ctx.fillStyle = t.accent;
-    ctx.strokeStyle = t.isLight ? '#111318' : '#ffffff';
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.arc(mapR(r0), mapZ(d.initial_pos_kpc[2]), 5.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+    if (
+      Array.isArray(d.initial_pos_kpc) &&
+      Number.isFinite(d.initial_pos_kpc[0]) &&
+      Number.isFinite(d.initial_pos_kpc[1]) &&
+      Number.isFinite(d.initial_pos_kpc[2])
+    ) {
+      const r0 = Math.hypot(d.initial_pos_kpc[0], d.initial_pos_kpc[1]);
+      ctx.fillStyle = t.accent;
+      ctx.strokeStyle = t.isLight ? '#111318' : '#ffffff';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(mapR(r0), mapZ(d.initial_pos_kpc[2]), 5.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     // Envelope labels
     ctx.font = `600 9.5px ${UI_SANS}`;
     ctx.fillStyle = t.violet;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
-    drawMathText(ctx, `R_{peri} = ${diag.r_peri_kpc.toFixed(1)} kpc`, Math.min(pad.l + pw - 96, xPeri + 4), pad.t + 6, {
+    drawMathText(ctx, `R_{peri} = ${rPeri.toFixed(1)} kpc`, Math.min(pad.l + pw - 96, xPeri + 4), pad.t + 6, {
       color: t.violet,
       size: 10,
       align: 'left',
       baseline: 'top',
     });
-    drawMathText(ctx, `R_{apo} = ${diag.r_apo_kpc.toFixed(1)} kpc`, Math.max(pad.l + 4, Math.min(pad.l + pw - 96, xApo - 88)), pad.t + 20, {
+    drawMathText(ctx, `R_{apo} = ${rApo.toFixed(1)} kpc`, Math.max(pad.l + 4, Math.min(pad.l + pw - 96, xApo - 88)), pad.t + 20, {
       color: t.violet,
       size: 10,
       align: 'left',
@@ -1444,7 +1629,7 @@ export class GalacticDynamicsModal {
 
   private drawLindbladELz(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.lindbladCanvas) return;
     const setup = setupHiDpiCanvas(this.lindbladCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1456,6 +1641,7 @@ export class GalacticDynamicsModal {
     const pad = { l: 64, r: 22, t: 24, b: 46 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const lzMin = -4200;
     const lzMax = 4200;
@@ -1515,7 +1701,9 @@ export class GalacticDynamicsModal {
     ctx.clip();
 
     // Forbidden region below E_circ(L_z)
-    const bnd = d.lindblad_boundary;
+    const bnd = filterObjectArray<LindbladBoundaryPoint>(d.lindblad_boundary).filter(
+      (pt) => Number.isFinite(pt.lz_kpc_kms) && Number.isFinite(pt.energy_kms2),
+    );
     if (bnd.length > 2) {
       ctx.fillStyle = t.isLight ? 'rgba(17, 19, 24, 0.06)' : 'rgba(255, 255, 255, 0.045)';
       ctx.beginPath();
@@ -1561,7 +1749,8 @@ export class GalacticDynamicsModal {
     // 12 Gaia DR3 benchmarks
     if (this.showBenchmarks) {
       const placedLabels: Array<{ x: number; y: number }> = [];
-      for (const b of d.gaia_benchmarks) {
+      for (const b of filterObjectArray<GaiaHaloBenchmark>(d.gaia_benchmarks)) {
+        if (!Number.isFinite(b.lz_kpc_kms) || !Number.isFinite(b.energy_kms2)) continue;
         const px = mapX(b.lz_kpc_kms);
         const py = mapY(b.energy_kms2 * 1e-5);
         const col = categoryColor(b.category, t);
@@ -1574,7 +1763,7 @@ export class GalacticDynamicsModal {
         ctx.stroke();
 
         // Short clean label with collision offset
-        const shortName = b.name
+        const shortName = String(b.name ?? '')
           .replace(' (Thin Disk)', '')
           .replace(' (Solar Nbh)', '')
           .replace(' (NGC 5139)', '')
@@ -1610,24 +1799,26 @@ export class GalacticDynamicsModal {
     }
 
     // Active target star
-    const tx = mapX(d.diagnostics.lz_kpc_kms);
-    const ty = mapY(d.diagnostics.energy_kms2 * 1e-5);
-    ctx.strokeStyle = t.accent;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(tx, ty, 8.5, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.fillStyle = t.accent;
-    ctx.beginPath();
-    ctx.arc(tx, ty, 4.5, 0, Math.PI * 2);
-    ctx.fill();
+    if (Number.isFinite(d.diagnostics?.lz_kpc_kms) && Number.isFinite(d.diagnostics?.energy_kms2)) {
+      const tx = mapX(d.diagnostics.lz_kpc_kms);
+      const ty = mapY(d.diagnostics.energy_kms2 * 1e-5);
+      ctx.strokeStyle = t.accent;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 8.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = t.accent;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     ctx.restore();
   }
 
   private drawToomrePlane(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.toomreCanvas) return;
     const setup = setupHiDpiCanvas(this.toomreCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1639,6 +1830,7 @@ export class GalacticDynamicsModal {
     const pad = { l: 60, r: 22, t: 24, b: 46 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const vMin = -340;
     const vMax = 340;
@@ -1697,7 +1889,7 @@ export class GalacticDynamicsModal {
     ctx.clip();
 
     // Constant total-velocity semicircles around LSR (V = vc_solar, v_perp = 0)
-    const vLsr = d.diagnostics.vc_solar_kms;
+    const vLsr = finiteOr(d.diagnostics?.vc_solar_kms, 230);
     const drawToomreArc = (radiusKms: number, stroke: string, label: string) => {
       ctx.save();
       ctx.setLineDash([5, 4]);
@@ -1748,7 +1940,8 @@ export class GalacticDynamicsModal {
     // 12 Gaia DR3 benchmarks
     if (this.showBenchmarks) {
       const placed: Array<{ x: number; y: number }> = [];
-      for (const b of d.gaia_benchmarks) {
+      for (const b of filterObjectArray<GaiaHaloBenchmark>(d.gaia_benchmarks)) {
+        if (!Number.isFinite(b.v_phi_kms) || !Number.isFinite(b.v_perp_kms)) continue;
         const px = mapX(b.v_phi_kms);
         const py = mapY(b.v_perp_kms);
         const col = categoryColor(b.category, t);
@@ -1760,7 +1953,7 @@ export class GalacticDynamicsModal {
         ctx.fill();
         ctx.stroke();
 
-        const shortName = b.name
+        const shortName = String(b.name ?? '')
           .replace(' (Thin Disk)', '')
           .replace(' (Solar Nbh)', '')
           .replace(' (NGC 5139)', '')
@@ -1791,24 +1984,26 @@ export class GalacticDynamicsModal {
     }
 
     // Active target star
-    const tx = mapX(d.diagnostics.v_phi0_kms);
-    const ty = mapY(d.diagnostics.v_perp0_kms);
-    ctx.strokeStyle = t.accent;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(tx, ty, 8.5, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.fillStyle = t.accent;
-    ctx.beginPath();
-    ctx.arc(tx, ty, 4.5, 0, Math.PI * 2);
-    ctx.fill();
+    if (Number.isFinite(d.diagnostics?.v_phi0_kms) && Number.isFinite(d.diagnostics?.v_perp0_kms)) {
+      const tx = mapX(d.diagnostics.v_phi0_kms);
+      const ty = mapY(d.diagnostics.v_perp0_kms);
+      ctx.strokeStyle = t.accent;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 8.5, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.fillStyle = t.accent;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     ctx.restore();
   }
 
   private drawRotationCurve(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.rotCanvas) return;
     const setup = setupHiDpiCanvas(this.rotCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1820,6 +2015,7 @@ export class GalacticDynamicsModal {
     const pad = { l: 58, r: 22, t: 24, b: 46 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const rMax = 35.0;
     const vMax = 300.0;
@@ -1895,6 +2091,7 @@ export class GalacticDynamicsModal {
       });
     }
 
+    const rotCurve = filterObjectArray<RotationCurveSample>(d.rotation_curve);
     const drawCurve = (
       selector: (s: RotationCurveSample) => number,
       color: string,
@@ -1906,12 +2103,19 @@ export class GalacticDynamicsModal {
       ctx.lineWidth = width;
       ctx.setLineDash(dash);
       ctx.beginPath();
-      d.rotation_curve.forEach((s, idx) => {
+      let started = false;
+      for (const s of rotCurve) {
+        const v = selector(s);
+        if (!Number.isFinite(s.r_kpc) || !Number.isFinite(v)) continue;
         const px = mapX(s.r_kpc);
-        const py = mapY(selector(s));
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+        const py = mapY(v);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     };
@@ -1926,7 +2130,14 @@ export class GalacticDynamicsModal {
       ctx.strokeStyle = t.rose;
       ctx.fillStyle = t.rose;
       ctx.lineWidth = 1.3;
-      for (const obs of d.eilers19_obs) {
+      for (const obs of filterObjectArray<EilersObsPoint>(d.eilers19_obs)) {
+        if (
+          !Number.isFinite(obs.r_kpc) ||
+          !Number.isFinite(obs.v_circ_kms) ||
+          !Number.isFinite(obs.v_err_kms)
+        ) {
+          continue;
+        }
         const px = mapX(obs.r_kpc);
         const py = mapY(obs.v_circ_kms);
         const yHi = mapY(obs.v_circ_kms + obs.v_err_kms);
@@ -1985,7 +2196,7 @@ export class GalacticDynamicsModal {
 
   private drawRadialVerticalActions(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.actionsCanvas) return;
     const setup = setupHiDpiCanvas(this.actionsCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2003,13 +2214,18 @@ export class GalacticDynamicsModal {
     const hTop = Math.floor(availH * 0.52);
     const hBot = availH - hTop;
     const pw = w - padL - padR;
+    if (pw <= 0 || hTop <= 0 || hBot <= 0) return;
 
-    const tMax = Math.max(0.5, d.t_gyr);
+    const orbitPts = filterObjectArray<OrbitPoint>(d.orbit_points);
+    const tMax = Math.max(0.5, finiteOr(d.t_gyr, 3.0));
     const mapT = (tg: number) => padL + (tg / tMax) * pw;
 
     // Upper panel: R(t)
-    const rMinVal = Math.max(0, d.diagnostics.r_peri_kpc * 0.85);
-    const rMaxVal = Math.max(rMinVal + 2.0, d.diagnostics.r_apo_kpc * 1.12);
+    const rMinVal = Math.max(0, Math.min(finiteOr(d.diagnostics?.r_peri_kpc, 0), Number.MAX_VALUE / 4) * 0.85);
+    const rMaxVal = Math.max(
+      rMinVal + 2.0,
+      Math.min(finiteOr(d.diagnostics?.r_apo_kpc, 12), Number.MAX_VALUE / 4) * 1.12,
+    );
     const mapR = (r: number) => padT + ((rMaxVal - r) / (rMaxVal - rMinVal)) * hTop;
 
     ctx.strokeStyle = t.grid;
@@ -2037,12 +2253,18 @@ export class GalacticDynamicsModal {
     ctx.strokeStyle = t.cyan;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    d.orbit_points.forEach((pt, idx) => {
+    let startedR = false;
+    for (const pt of orbitPts) {
+      if (!Number.isFinite(pt.t_gyr) || !Number.isFinite(pt.r_sph_kpc)) continue;
       const px = mapT(pt.t_gyr);
       const py = mapR(pt.r_sph_kpc);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
+      if (!startedR) {
+        ctx.moveTo(px, py);
+        startedR = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
     ctx.stroke();
     ctx.restore();
 
@@ -2054,7 +2276,7 @@ export class GalacticDynamicsModal {
 
     drawMathText(
       ctx,
-      `T_R = ${d.diagnostics.t_radial_gyr.toFixed(2)} Gyr\u2003J_R = ${d.diagnostics.j_r_kpc_kms.toFixed(0)} kpc km s^{-1}`,
+      `T_R = ${safeFixed(d.diagnostics?.t_radial_gyr, 2)} Gyr\u2003J_R = ${safeFixed(d.diagnostics?.j_r_kpc_kms, 0)} kpc km s^{-1}`,
       padL + pw - 6,
       padT + 6,
       { color: t.textSec, align: 'right', baseline: 'top', size: 10 },
@@ -2062,8 +2284,11 @@ export class GalacticDynamicsModal {
 
     // Lower panel: Z(t)
     const top2 = padT + hTop + gap;
-    const zLim = Math.max(0.5, d.diagnostics.z_max_kpc * 1.25);
-    const mapZ = (z: number) => top2 + ((zLim - z) / (2 * zLim)) * hBot;
+    const zLim = Math.max(
+      0.5,
+      Math.min(finiteOr(d.diagnostics?.z_max_kpc, 5), Number.MAX_VALUE / 4) * 1.25,
+    );
+    const mapZ = (z: number) => top2 + (0.5 - (z / zLim) * 0.5) * hBot;
 
     ctx.strokeStyle = t.grid;
     ctx.lineWidth = 1;
@@ -2102,12 +2327,18 @@ export class GalacticDynamicsModal {
     ctx.strokeStyle = t.amber;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    d.orbit_points.forEach((pt, idx) => {
+    let startedZ = false;
+    for (const pt of orbitPts) {
+      if (!Number.isFinite(pt.t_gyr) || !Number.isFinite(pt.z_kpc)) continue;
       const px = mapT(pt.t_gyr);
       const py = mapZ(pt.z_kpc);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
+      if (!startedZ) {
+        ctx.moveTo(px, py);
+        startedZ = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
     ctx.stroke();
     ctx.restore();
 
@@ -2119,7 +2350,7 @@ export class GalacticDynamicsModal {
 
     drawMathText(
       ctx,
-      `T_\u03c6 = ${d.diagnostics.t_azimuthal_gyr.toFixed(2)} Gyr\u2003J_z = ${d.diagnostics.j_z_kpc_kms.toFixed(0)} kpc km s^{-1}`,
+      `T_\u03c6 = ${safeFixed(d.diagnostics?.t_azimuthal_gyr, 2)} Gyr\u2003J_z = ${safeFixed(d.diagnostics?.j_z_kpc_kms, 0)} kpc km s^{-1}`,
       padL + pw - 6,
       top2 + 6,
       { color: t.textSec, align: 'right', baseline: 'top', size: 10 },
@@ -2134,7 +2365,7 @@ export class GalacticDynamicsModal {
 
   private drawEnergyConservation(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.energyCanvas) return;
     const setup = setupHiDpiCanvas(this.energyCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2146,8 +2377,9 @@ export class GalacticDynamicsModal {
     const pad = { l: 64, r: 22, t: 18, b: 36 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
-    const tMax = Math.max(0.5, d.t_gyr);
+    const tMax = Math.max(0.5, finiteOr(d.t_gyr, 3.0));
     const logMin = -15.0;
     const logMax = -4.0;
     const mapX = (tg: number) => pad.l + (tg / tMax) * pw;
@@ -2201,16 +2433,23 @@ export class GalacticDynamicsModal {
     ctx.fillText('Symplectic Bound (1e-6)', pad.l + pw - 6, yTol - 3);
 
     // Energy drift curve
+    const orbitPts = filterObjectArray<OrbitPoint>(d.orbit_points);
     ctx.strokeStyle = t.emerald;
     ctx.lineWidth = 1.6;
     ctx.beginPath();
-    d.orbit_points.forEach((pt, idx) => {
+    let startedE = false;
+    for (const pt of orbitPts) {
+      if (!Number.isFinite(pt.t_gyr) || !Number.isFinite(pt.rel_energy_err)) continue;
       const lg = Math.log10(Math.max(1e-15, pt.rel_energy_err));
       const px = mapX(pt.t_gyr);
       const py = mapY(lg);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
+      if (!startedE) {
+        ctx.moveTo(px, py);
+        startedE = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
     ctx.stroke();
 
     ctx.save();
@@ -2219,9 +2458,15 @@ export class GalacticDynamicsModal {
     drawMathText(ctx, '|Delta E / E_0|', 0, 0, { color: t.textSec, align: 'center', size: 10.5 });
     ctx.restore();
 
+    const nSteps = Number.isFinite(d.diagnostics?.n_integration_steps)
+      ? d.diagnostics.n_integration_steps
+      : 0;
+    const dtMyr = Number.isFinite(d.diagnostics?.dt_gyr)
+      ? (d.diagnostics.dt_gyr * 1000).toFixed(2)
+      : '--';
     drawMathText(
       ctx,
-      `${this.activeLabel}   N = ${d.diagnostics.n_integration_steps} steps (dt = ${(d.diagnostics.dt_gyr * 1000).toFixed(2)} Myr)`,
+      `${this.activeLabel}   N = ${nSteps} steps (dt = ${dtMyr} Myr)`,
       pad.l + 8,
       pad.t + 6,
       { color: t.textSec, align: 'left', baseline: 'top', size: 10 },
@@ -2230,15 +2475,20 @@ export class GalacticDynamicsModal {
 
   destroy(): void {
     this.destroyed = true;
+    this._cancelPendingRafs();
     this._unbindRovingTablists();
     this.close({ silent: true });
     this.abortPendingRequests();
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this._roTargetEl = null;
     this._unsubStore?.();
     this._unsubStore = null;
+    this.data = null;
     this.el.remove();
   }
 }

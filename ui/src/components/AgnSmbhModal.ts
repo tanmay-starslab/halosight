@@ -6,6 +6,7 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
@@ -359,6 +360,153 @@ const PRESETS: readonly PresetConfig[] = [
   },
 ];
 
+const VALID_AGN_TABS = new Set<AgnTabId>(['sed', 'reverberation', 'scaling', 'feedback']);
+const VALID_BLR_GEOMS = new Set<BlrGeometryId>([
+  'thin_shell',
+  'keplerian_disk',
+  'biconical_outflow',
+]);
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+function safeFixed(val: number, digits = 2, fallback = '--'): string {
+  return Number.isFinite(val) ? val.toFixed(digits) : fallback;
+}
+
+function safeMax(values: readonly number[], floor = 0): number {
+  let max = floor;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (Number.isFinite(v) && v > max) max = v;
+  }
+  return max;
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err && typeof err === 'object' && (err as { name?: unknown }).name === 'AbortError',
+  );
+}
+
+function formatSafeError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  let sanitized = '';
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    sanitized += code <= 0x1f || code === 0x7f ? ' ' : raw[i];
+  }
+  const cleaned = sanitized.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Unknown error';
+  return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+}
+
+function drawScalingBand(
+  ctx: CanvasRenderingContext2D,
+  track: ScalingTrackPoint[],
+  mapX: (x: number) => number,
+  mapY: (y: number) => number,
+  fill: string,
+): void {
+  const pts = track.filter(
+    (p) => Number.isFinite(p.x) && Number.isFinite(p.y_lo) && Number.isFinite(p.y_hi),
+  );
+  if (pts.length < 2) return;
+  ctx.fillStyle = fill;
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const px = mapX(p.x);
+    const py = mapY(p.y_hi);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  for (let i = pts.length - 1; i >= 0; i--) {
+    ctx.lineTo(mapX(pts[i].x), mapY(pts[i].y_lo));
+  }
+  ctx.closePath();
+  ctx.fill();
+}
+
+function strokeScalingTrack(
+  ctx: CanvasRenderingContext2D,
+  track: ScalingTrackPoint[],
+  mapX: (x: number) => number,
+  mapY: (y: number) => number,
+  color: string,
+  lineWidth = 1.9,
+  dash: number[] = [],
+): void {
+  const pts = track.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+  if (pts.length < 2) return;
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lineWidth;
+  ctx.setLineDash(dash);
+  ctx.beginPath();
+  pts.forEach((p, i) => {
+    const px = mapX(p.x);
+    const py = mapY(p.y);
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+  ctx.restore();
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function isValidSedResult(v: unknown): v is AgnSedResult {
+  return (
+    isRecord(v) &&
+    Array.isArray(v.lambda_um) &&
+    Array.isArray(v.energy_ev) &&
+    Array.isArray(v.nu_lnu_total_obs) &&
+    Array.isArray(v.nu_lnu_disk_obs) &&
+    Array.isArray(v.nu_lnu_disk_int) &&
+    Array.isArray(v.nu_lnu_torus) &&
+    Array.isArray(v.nu_lnu_corona_obs) &&
+    Array.isArray(v.nu_lnu_radio_jet) &&
+    Array.isArray(v.bands) &&
+    Array.isArray(v.spin_curve)
+  );
+}
+
+function isValidReverbResult(v: unknown): v is ReverberationResult {
+  return (
+    isRecord(v) &&
+    Array.isArray(v.time_days) &&
+    Array.isArray(v.continuum_flux) &&
+    Array.isArray(v.line_flux) &&
+    Array.isArray(v.model_time_days) &&
+    Array.isArray(v.model_continuum) &&
+    Array.isArray(v.model_line) &&
+    Array.isArray(v.transfer_fn) &&
+    Array.isArray(v.iccf) &&
+    Array.isArray(v.bentz_curve_log_l5100) &&
+    Array.isArray(v.bentz_curve_r_days) &&
+    Array.isArray(v.rm_anchors)
+  );
+}
+
+function isValidScalingResult(v: unknown): v is AgnScalingResult {
+  return (
+    isRecord(v) &&
+    Array.isArray(v.kh13_m_sigma_track) &&
+    Array.isArray(v.reines15_m_mstar_track) &&
+    Array.isArray(v.kh13_m_bulge_track) &&
+    Array.isArray(v.jwst_highz_m_mstar_track) &&
+    Array.isArray(v.feedback_track)
+  );
+}
+
+function isValidBenchmarks(v: unknown): v is AgnBenchmarksBundle {
+  return isRecord(v) && Array.isArray(v.objects) && Array.isArray(v.rm_anchors);
+}
+
 function fmtSci(val: number, digits = 2): string {
   if (!Number.isFinite(val) || val <= 0) return '0';
   const exp = Math.floor(Math.log10(val));
@@ -377,10 +525,16 @@ function fmtSigned(val: number, digits = 2): string {
 }
 
 function prepCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+  if (!canvas || typeof canvas.getBoundingClientRect !== 'function') return null;
   const rect = canvas.getBoundingClientRect();
-  const w = Math.max(120, Math.floor(rect.width));
-  const h = Math.max(100, Math.floor(rect.height));
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const rw = Number.isFinite(rect.width) ? rect.width : 0;
+  const rh = Number.isFinite(rect.height) ? rect.height : 0;
+  const w = Math.max(120, Math.floor(rw));
+  const h = Math.max(100, Math.floor(rh));
+  const rawDpr = typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+    ? window.devicePixelRatio
+    : 1;
+  const dpr = Math.min(rawDpr, 2);
   const pw = Math.round(w * dpr);
   const ph = Math.round(h * dpr);
   if (canvas.width !== pw || canvas.height !== ph) {
@@ -409,10 +563,12 @@ export class AgnSmbhModal {
     this._rovingTablistCleanups = [];
   }
   private _focusTrap: ModalFocusTrap | null = null;
+  private _unsubBackdropGuard: (() => void) | null = null;
   private _roTargetEl: Element | null = null;
   readonly el: HTMLElement;
   private readonly opts: AgnSmbhModalOptions;
   private openState = false;
+  private disposed = false;
   private activeTab: AgnTabId = 'sed';
   private activePreset: AgnPresetId = 'ngc5548';
 
@@ -445,6 +601,10 @@ export class AgnSmbhModal {
   private debounceTimer: number | null = null;
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private openRafId: number | null = null;
+  private tabRafId: number | null = null;
+  private themeRafId: number | null = null;
   private resizeObs: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
 
@@ -483,8 +643,18 @@ export class AgnSmbhModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
-        requestAnimationFrame(() => this.drawActiveTab());
+      if (this.openState && !this.disposed && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        if (this.themeRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this.themeRafId);
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          this.themeRafId = requestAnimationFrame(() => {
+            this.themeRafId = null;
+            if (this.openState && !this.disposed) this.drawActiveTab();
+          });
+        } else {
+          this.drawActiveTab();
+        }
       }
     });
   }
@@ -494,54 +664,91 @@ export class AgnSmbhModal {
   }
 
   open(): void {
-    if (this.resizeObs && this._roTargetEl) this.resizeObs.observe(this._roTargetEl);
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    if (this.disposed || this.openState) return;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObs && this._roTargetEl) this.resizeObs.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.syncControlsUi();
     void this.fetchAll();
-    requestAnimationFrame(() => {
+    if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.openRafId);
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.openRafId = requestAnimationFrame(() => {
+        this.openRafId = null;
+        if (!this.openState || this.disposed) return;
+        this.drawActiveTab();
+        const card = this.el.querySelector<HTMLElement>('.agn-card');
+        card?.focus({ preventScroll: true });
+      });
+    } else {
       this.drawActiveTab();
-      const card = this.el.querySelector<HTMLElement>('.agn-card');
-      card?.focus({ preventScroll: true });
-    });
-      this._bindRovingTablists();
+    }
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.cancelRafs();
     this.resizeObs?.disconnect();
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openState) return;
-    this.openState = false;
     this.cancelPendingRequests();
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
+    const wasOpen = this.openState;
+    this.openState = false;
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    if (!wasOpen) return;
     if (!opts?.silent) uisfx.play('popover-close');
-    this.opts.onClose?.();
+    this.opts?.onClose?.();
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.openState = false;
+    this._unbindRovingTablists();
+    this.cancelRafs();
+    this.cancelPendingRequests();
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.openState = false;
-    this.cancelPendingRequests();
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = null;
     this.resizeObs?.disconnect();
     this.resizeObs = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
+  }
+
+  private cancelRafs(): void {
+    if (typeof cancelAnimationFrame === 'function') {
+      if (this.openRafId !== null) cancelAnimationFrame(this.openRafId);
+      if (this.tabRafId !== null) cancelAnimationFrame(this.tabRafId);
+      if (this.themeRafId !== null) cancelAnimationFrame(this.themeRafId);
+    }
+    this.openRafId = null;
+    this.tabRafId = null;
+    this.themeRafId = null;
+  }
+
+  private isInactive(): boolean {
+    return Boolean(this.disposed) || this.openState === false;
   }
 
   private cancelPendingRequests(): void {
-    if (this.debounceTimer !== null) {
+    if (this.debounceTimer !== null && typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
       window.clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
     }
+    this.debounceTimer = null;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
+    this.kpiStripEl?.setAttribute('aria-busy', 'false');
   }
 
   private render(): void {
@@ -572,16 +779,16 @@ export class AgnSmbhModal {
         </div>
 
         <div class="agn-tabs" role="tablist" aria-label="AGN Observatory Tabs">
-          <button type="button" class="agn-tab active" role="tab" tabindex="0" aria-selected="true" data-tab="sed" data-cursor="pointer">
+          <button type="button" id="agn-tab-sed" class="agn-tab active" role="tab" tabindex="0" aria-selected="true" aria-controls="agn-panel-sed" data-tab="sed" data-cursor="pointer">
             ${formatMathHtml('1. Accretion Disk + Clumpy Torus SED ($\\nu L_\\nu$)')}
           </button>
-          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="reverberation" data-cursor="pointer">
+          <button type="button" id="agn-tab-reverberation" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="agn-panel-reverberation" data-tab="reverberation" data-cursor="pointer">
             ${formatMathHtml('2. BLR Reverberation & ICCF Lag')}
           </button>
-          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="scaling" data-cursor="pointer">
+          <button type="button" id="agn-tab-scaling" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="agn-panel-scaling" data-tab="scaling" data-cursor="pointer">
             ${formatMathHtml('3. $M_{\\rm BH}$–$\\sigma_*$ & $M_{\\rm BH}$–$M_\\star$ (JWST LRDs)')}
           </button>
-          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="feedback" data-cursor="pointer">
+          <button type="button" id="agn-tab-feedback" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" aria-controls="agn-panel-feedback" data-tab="feedback" data-cursor="pointer">
             ${formatMathHtml('4. Bondi Accretion, Jet Power & Quenching')}
           </button>
         </div>
@@ -591,7 +798,7 @@ export class AgnSmbhModal {
         <div class="agn-controls-bar" data-slot="controls-bar"></div>
 
         <div class="agn-body">
-          <section class="agn-tab-panel active" data-panel="sed">
+          <section id="agn-panel-sed" class="agn-tab-panel active" role="tabpanel" aria-labelledby="agn-tab-sed" aria-hidden="false" data-panel="sed">
             <div class="agn-sed-grid">
               <div class="agn-panel">
                 <div class="agn-panel-head">
@@ -623,7 +830,7 @@ export class AgnSmbhModal {
             </div>
           </section>
 
-          <section class="agn-tab-panel" data-panel="reverberation">
+          <section id="agn-panel-reverberation" class="agn-tab-panel" role="tabpanel" aria-labelledby="agn-tab-reverberation" aria-hidden="true" data-panel="reverberation">
             <div class="agn-reverb-grid">
               <div class="agn-reverb-left">
                 <div class="agn-panel">
@@ -655,7 +862,7 @@ export class AgnSmbhModal {
             </div>
           </section>
 
-          <section class="agn-tab-panel" data-panel="scaling">
+          <section id="agn-panel-scaling" class="agn-tab-panel" role="tabpanel" aria-labelledby="agn-tab-scaling" aria-hidden="true" data-panel="scaling">
             <div class="agn-dual-grid">
               <div class="agn-panel">
                 <div class="agn-panel-head">
@@ -677,7 +884,7 @@ export class AgnSmbhModal {
             </div>
           </section>
 
-          <section class="agn-tab-panel" data-panel="feedback">
+          <section id="agn-panel-feedback" class="agn-tab-panel" role="tabpanel" aria-labelledby="agn-tab-feedback" aria-hidden="true" data-panel="feedback">
             <div class="agn-dual-grid">
               <div class="agn-panel">
                 <div class="agn-panel-head">
@@ -734,7 +941,9 @@ export class AgnSmbhModal {
   }
 
   private renderColdSkeletons(): void {
+    if (!this.kpiStripEl) return;
     if (!this.sedData || !this.reverbData || !this.scalingData) {
+      this.kpiStripEl.setAttribute('aria-busy', 'true');
       this.kpiStripEl.innerHTML = `<div style="grid-column:1 / -1">${renderSkeletonCardStack({
         label: 'Loading AGN accretion, reverberation, and SMBH scaling telemetry',
         cards: [{ titleWidth: 42, lineWidths: [78, 56], compact: true }],
@@ -743,9 +952,8 @@ export class AgnSmbhModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this._unsubBackdropGuard?.();
+    this._unsubBackdropGuard = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
@@ -755,7 +963,7 @@ export class AgnSmbhModal {
       void this.handleExport('latex');
     });
 
-    this.presetSelectEl.addEventListener('change', () => {
+    this.presetSelectEl?.addEventListener('change', () => {
       const id = this.presetSelectEl.value as AgnPresetId;
       this.applyPreset(id);
     });
@@ -763,33 +971,53 @@ export class AgnSmbhModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const next = btn.dataset.tab as AgnTabId;
-        if (next === this.activeTab) return;
+        if (!VALID_AGN_TABS.has(next) || !this.tabPanels.has(next) || next === this.activeTab) {
+          return;
+        }
         uisfx.play('select');
         this.activeTab = next;
-        syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === next);
+        syncRovingTablistState(
+          Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+          (b) => b.dataset.tab === next,
+        );
         for (const [id, panel] of this.tabPanels) {
-          panel.classList.toggle('active', id === next);
+          const active = id === next;
+          panel.classList.toggle('active', active);
+          panel.setAttribute('aria-hidden', String(!active));
         }
         this.renderControlsBar();
-        requestAnimationFrame(() => this.drawActiveTab());
+        if (this.tabRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this.tabRafId);
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          this.tabRafId = requestAnimationFrame(() => {
+            this.tabRafId = null;
+            if (this.openState && !this.disposed) this.drawActiveTab();
+          });
+        } else {
+          this.drawActiveTab();
+        }
       });
     });
 
     // Interactive SED hover crosshair
-    this.sedMainCanvas.addEventListener('mousemove', (e) => {
+    this.sedMainCanvas?.addEventListener('mousemove', (e) => {
+      if (!this.openState || this.disposed || !this.sedData) return;
       const rect = this.sedMainCanvas.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const box = this.sedPlotBox;
-      if (mx >= box.x && mx <= box.x + box.w) {
+      if (Number.isFinite(mx) && box.w > 0 && mx >= box.x && mx <= box.x + box.w) {
         const frac = (mx - box.x) / box.w;
         // Left is long wavelength (radio, logLamMax), right is short wavelength (X-ray, logLamMin)
-        this.sedHoverLogLam = box.logLamMax + frac * (box.logLamMin - box.logLamMax);
+        const nextLogLam = box.logLamMax + frac * (box.logLamMin - box.logLamMax);
+        this.sedHoverLogLam = Number.isFinite(nextLogLam) ? nextLogLam : null;
       } else {
         this.sedHoverLogLam = null;
       }
       this.drawSedMain();
     });
-    this.sedMainCanvas.addEventListener('mouseleave', () => {
+    this.sedMainCanvas?.addEventListener('mouseleave', () => {
+      if (!this.openState || this.disposed) return;
       this.sedHoverLogLam = null;
       this.drawSedMain();
     });
@@ -798,7 +1026,7 @@ export class AgnSmbhModal {
       const card = this.el.querySelector('.agn-card');
       if (card) {
         this.resizeObs = new ResizeObserver(() => {
-          if (this.openState) this.drawActiveTab();
+          if (this.openState && !this.disposed) this.drawActiveTab();
         });
         this._roTargetEl = card;
       }
@@ -806,7 +1034,11 @@ export class AgnSmbhModal {
   }
 
   private applyPreset(id: AgnPresetId): void {
-    const p = PRESETS.find((x) => x.id === id) ?? PRESETS[0];
+    const p = PRESETS.find((x) => x.id === id);
+    if (!p) {
+      if (this.presetSelectEl) this.presetSelectEl.value = this.activePreset;
+      return;
+    }
     this.activePreset = p.id;
     this.logMBh = p.logMBh;
     this.logLambdaEdd = p.logLambdaEdd;
@@ -825,19 +1057,26 @@ export class AgnSmbhModal {
   }
 
   private syncControlsUi(): void {
-    this.presetSelectEl.value = this.activePreset;
+    if (this.presetSelectEl) this.presetSelectEl.value = this.activePreset;
     this.renderControlsBar();
   }
 
   private scheduleRefresh(): void {
-    if (this.debounceTimer !== null) window.clearTimeout(this.debounceTimer);
-    this.debounceTimer = window.setTimeout(() => {
-      this.debounceTimer = null;
-      void this.fetchAll();
-    }, 90);
+    if (this.isInactive()) return;
+    if (this.debounceTimer !== null && typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+      window.clearTimeout(this.debounceTimer);
+    }
+    if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+      this.debounceTimer = window.setTimeout(() => {
+        this.debounceTimer = null;
+        if (this.isInactive()) return;
+        void this.fetchAll();
+      }, 90);
+    }
   }
 
   private renderControlsBar(): void {
+    if (!this.controlsBarEl) return;
     const lambdaEdd = 10 ** this.logLambdaEdd;
     const lambdaStr =
       lambdaEdd >= 0.01 ? lambdaEdd.toFixed(2) : `10^{${this.logLambdaEdd.toFixed(1)}}`;
@@ -846,43 +1085,43 @@ export class AgnSmbhModal {
       this.controlsBarEl.innerHTML = `
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log M_{\\rm BH}/M_\\odot$')} <strong class="mono" data-val="mbh">${this.logMBh.toFixed(2)}</strong></span>
-          <input type="range" min="5.5" max="10.5" step="0.05" value="${this.logMBh}" data-ctrl="mbh" data-cursor="pointer" />
+          <input type="range" min="5.5" max="10.5" step="0.05" value="${this.logMBh}" data-ctrl="mbh" data-cursor="pointer" aria-label="Log black hole mass in solar masses" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log \\lambda_{\\rm Edd}$')} <strong class="mono" data-val="edd">${this.logLambdaEdd.toFixed(2)}</strong></span>
-          <input type="range" min="-5.0" max="0.5" step="0.05" value="${this.logLambdaEdd}" data-ctrl="edd" data-cursor="pointer" />
+          <input type="range" min="-5.0" max="0.5" step="0.05" value="${this.logLambdaEdd}" data-ctrl="edd" data-cursor="pointer" aria-label="Log Eddington ratio" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Kerr Spin $a_*$')} <strong class="mono" data-val="spin">${this.spinA.toFixed(3)}</strong></span>
-          <input type="range" min="-0.998" max="0.998" step="0.02" value="${this.spinA}" data-ctrl="spin" data-cursor="pointer" />
+          <input type="range" min="-0.998" max="0.998" step="0.02" value="${this.spinA}" data-ctrl="spin" data-cursor="pointer" aria-label="Kerr dimensionless spin parameter" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Inclination $i$')} <strong class="mono" data-val="inc">${Math.round(this.inclinationDeg)}&deg;</strong></span>
-          <input type="range" min="0" max="90" step="1" value="${this.inclinationDeg}" data-ctrl="inc" data-cursor="pointer" />
+          <input type="range" min="0" max="90" step="1" value="${this.inclinationDeg}" data-ctrl="inc" data-cursor="pointer" aria-label="Observer inclination angle in degrees" />
         </label>
         <div class="agn-seg-group" role="group" aria-label="Radio Loudness">
-          <button type="button" class="agn-seg-btn ${!this.radioLoud ? 'active' : ''}" data-radio="quiet" data-cursor="pointer">Radio-Quiet</button>
-          <button type="button" class="agn-seg-btn ${this.radioLoud ? 'active' : ''}" data-radio="loud" data-cursor="pointer">Radio-Loud Jet</button>
+          <button type="button" class="agn-seg-btn ${!this.radioLoud ? 'active' : ''}" aria-pressed="${String(!this.radioLoud)}" data-radio="quiet" data-cursor="pointer">Radio-Quiet</button>
+          <button type="button" class="agn-seg-btn ${this.radioLoud ? 'active' : ''}" aria-pressed="${String(this.radioLoud)}" data-radio="loud" data-cursor="pointer">Radio-Loud Jet</button>
         </div>
       `;
     } else if (this.activeTab === 'reverberation') {
       this.controlsBarEl.innerHTML = `
         <div class="agn-seg-group" role="group" aria-label="BLR Transfer Geometry">
-          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'thin_shell' ? 'active' : ''}" data-geom="thin_shell" data-cursor="pointer">Thin Shell</button>
-          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'keplerian_disk' ? 'active' : ''}" data-geom="keplerian_disk" data-cursor="pointer">Keplerian Disk</button>
-          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'biconical_outflow' ? 'active' : ''}" data-geom="biconical_outflow" data-cursor="pointer">Biconical Outflow</button>
+          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'thin_shell' ? 'active' : ''}" aria-pressed="${String(this.blrGeometry === 'thin_shell')}" data-geom="thin_shell" data-cursor="pointer">Thin Shell</button>
+          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'keplerian_disk' ? 'active' : ''}" aria-pressed="${String(this.blrGeometry === 'keplerian_disk')}" data-geom="keplerian_disk" data-cursor="pointer">Keplerian Disk</button>
+          <button type="button" class="agn-seg-btn ${this.blrGeometry === 'biconical_outflow' ? 'active' : ''}" aria-pressed="${String(this.blrGeometry === 'biconical_outflow')}" data-geom="biconical_outflow" data-cursor="pointer">Biconical Outflow</button>
         </div>
         <div class="agn-seg-group" role="group" aria-label="Broad Emission Line">
-          <button type="button" class="agn-seg-btn ${this.lineSpecies === 'Hbeta' ? 'active' : ''}" data-line="Hbeta" data-cursor="pointer">${formatMathHtml('H$\\beta$ 4861 Å')}</button>
-          <button type="button" class="agn-seg-btn ${this.lineSpecies === 'CIV' ? 'active' : ''}" data-line="CIV" data-cursor="pointer">${formatMathHtml('C IV 1549 Å')}</button>
+          <button type="button" class="agn-seg-btn ${this.lineSpecies === 'Hbeta' ? 'active' : ''}" aria-pressed="${String(this.lineSpecies === 'Hbeta')}" data-line="Hbeta" data-cursor="pointer">${formatMathHtml('H$\\beta$ 4861 Å')}</button>
+          <button type="button" class="agn-seg-btn ${this.lineSpecies === 'CIV' ? 'active' : ''}" aria-pressed="${String(this.lineSpecies === 'CIV')}" data-line="CIV" data-cursor="pointer">${formatMathHtml('C IV 1549 Å')}</button>
         </div>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log M_{\\rm BH}$')} <strong class="mono" data-val="mbh">${this.logMBh.toFixed(2)}</strong></span>
-          <input type="range" min="5.5" max="10.0" step="0.05" value="${this.logMBh}" data-ctrl="mbh" data-cursor="pointer" />
+          <input type="range" min="5.5" max="10.0" step="0.05" value="${this.logMBh}" data-ctrl="mbh" data-cursor="pointer" aria-label="Log black hole mass in solar masses" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Inclination $i$')} <strong class="mono" data-val="inc">${Math.round(this.inclinationDeg)}&deg;</strong></span>
-          <input type="range" min="10" max="80" step="1" value="${this.inclinationDeg}" data-ctrl="inc" data-cursor="pointer" />
+          <input type="range" min="10" max="80" step="1" value="${this.inclinationDeg}" data-ctrl="inc" data-cursor="pointer" aria-label="Inclination angle in degrees" />
         </label>
         <button type="button" class="agn-btn" data-action="reseed-drw" data-cursor="pointer">
           ${iconSvg('refresh', 12)}
@@ -893,15 +1132,15 @@ export class AgnSmbhModal {
       this.controlsBarEl.innerHTML = `
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log M_{\\rm BH}/M_\\odot$')} <strong class="mono" data-val="mbh">${this.logMBh.toFixed(2)}</strong></span>
-          <input type="range" min="5.5" max="10.6" step="0.05" value="${this.logMBh}" data-ctrl="mbh" data-cursor="pointer" />
+          <input type="range" min="5.5" max="10.6" step="0.05" value="${this.logMBh}" data-ctrl="mbh" data-cursor="pointer" aria-label="Log black hole mass in solar masses" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Host $\\sigma_*$')} <strong class="mono" data-val="sigma">${Math.round(this.sigmaKms)} km/s</strong></span>
-          <input type="range" min="50" max="380" step="5" value="${this.sigmaKms}" data-ctrl="sigma" data-cursor="pointer" />
+          <input type="range" min="50" max="380" step="5" value="${this.sigmaKms}" data-ctrl="sigma" data-cursor="pointer" aria-label="Host stellar velocity dispersion in km per second" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Host $\\log M_\\star/M_\\odot$')} <strong class="mono" data-val="mstar">${this.logMStar.toFixed(2)}</strong></span>
-          <input type="range" min="8.0" max="12.2" step="0.05" value="${this.logMStar}" data-ctrl="mstar" data-cursor="pointer" />
+          <input type="range" min="8.0" max="12.2" step="0.05" value="${this.logMStar}" data-ctrl="mstar" data-cursor="pointer" aria-label="Log host stellar mass in solar masses" />
         </label>
         <span class="agn-inline-note mono">${formatMathHtml(`Active $\\lambda_{\\rm Edd} = ${lambdaStr}$`)}</span>
       `;
@@ -909,19 +1148,19 @@ export class AgnSmbhModal {
       this.controlsBarEl.innerHTML = `
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Core $n_e$')} <strong class="mono" data-val="ne">${this.ambientNe.toFixed(3)} cm<sup>-3</sup></strong></span>
-          <input type="range" min="0.002" max="0.40" step="0.002" value="${this.ambientNe}" data-ctrl="ne" data-cursor="pointer" />
+          <input type="range" min="0.002" max="0.40" step="0.002" value="${this.ambientNe}" data-ctrl="ne" data-cursor="pointer" aria-label="Ambient core electron density per cubic centimeter" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('$\\log(T_{\\rm gas}/\\mathrm{K})$')} <strong class="mono" data-val="temp">${this.logTempK.toFixed(2)}</strong></span>
-          <input type="range" min="6.0" max="8.0" step="0.05" value="${this.logTempK}" data-ctrl="temp" data-cursor="pointer" />
+          <input type="range" min="6.0" max="8.0" step="0.05" value="${this.logTempK}" data-ctrl="temp" data-cursor="pointer" aria-label="Log ambient gas temperature in Kelvin" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Halo $\\log M_{200c}/M_\\odot$')} <strong class="mono" data-val="mhalo">${this.logMHalo.toFixed(2)}</strong></span>
-          <input type="range" min="11.2" max="15.2" step="0.05" value="${this.logMHalo}" data-ctrl="mhalo" data-cursor="pointer" />
+          <input type="range" min="11.2" max="15.2" step="0.05" value="${this.logMHalo}" data-ctrl="mhalo" data-cursor="pointer" aria-label="Log halo mass in solar masses" />
         </label>
         <label class="agn-slider-field">
           <span class="agn-slider-label">${formatMathHtml('Kerr Spin $a_*$')} <strong class="mono" data-val="spin">${this.spinA.toFixed(2)}</strong></span>
-          <input type="range" min="-0.998" max="0.998" step="0.02" value="${this.spinA}" data-ctrl="spin" data-cursor="pointer" />
+          <input type="range" min="-0.998" max="0.998" step="0.02" value="${this.spinA}" data-ctrl="spin" data-cursor="pointer" aria-label="Kerr dimensionless spin parameter" />
         </label>
       `;
     }
@@ -933,12 +1172,23 @@ export class AgnSmbhModal {
     const bindSlider = (
       ctrl: string,
       valKey: string,
+      bounds: [number, number],
+      getFallback: () => number,
       onUpdate: (v: number) => string,
     ) => {
       const input = this.controlsBarEl.querySelector<HTMLInputElement>(`[data-ctrl="${ctrl}"]`);
       const valEl = this.controlsBarEl.querySelector<HTMLElement>(`[data-val="${valKey}"]`);
       input?.addEventListener('input', () => {
-        const v = Number(input.value);
+        const minAttr = Number(input.min);
+        const maxAttr = Number(input.max);
+        const lo = Number.isFinite(minAttr) && minAttr >= bounds[0] ? minAttr : bounds[0];
+        const hi = Number.isFinite(maxAttr) && maxAttr <= bounds[1] && maxAttr > lo ? maxAttr : bounds[1];
+        const rawStr = input.value.trim();
+        const parsed = rawStr === '' ? Number.NaN : Number(rawStr);
+        const v = clampFinite(parsed, lo, hi, clampFinite(getFallback(), lo, hi, bounds[0]));
+        if (String(v) !== rawStr && (!Number.isFinite(parsed) || parsed < lo || parsed > hi)) {
+          input.value = String(v);
+        }
         const txt = onUpdate(v);
         if (valEl) valEl.innerHTML = txt;
         this.useActiveSnapshot = false;
@@ -946,47 +1196,49 @@ export class AgnSmbhModal {
       });
     };
 
-    bindSlider('mbh', 'mbh', (v) => {
+    bindSlider('mbh', 'mbh', [5.5, 10.6], () => this.logMBh, (v) => {
       this.logMBh = v;
       return v.toFixed(2);
     });
-    bindSlider('edd', 'edd', (v) => {
+    bindSlider('edd', 'edd', [-5.0, 0.5], () => this.logLambdaEdd, (v) => {
       this.logLambdaEdd = v;
       return v.toFixed(2);
     });
-    bindSlider('spin', 'spin', (v) => {
+    bindSlider('spin', 'spin', [-0.998, 0.998], () => this.spinA, (v) => {
       this.spinA = v;
       return v.toFixed(3);
     });
-    bindSlider('inc', 'inc', (v) => {
+    bindSlider('inc', 'inc', [0, 90], () => this.inclinationDeg, (v) => {
       this.inclinationDeg = v;
       return `${Math.round(v)}&deg;`;
     });
-    bindSlider('sigma', 'sigma', (v) => {
+    bindSlider('sigma', 'sigma', [50, 380], () => this.sigmaKms, (v) => {
       this.sigmaKms = v;
       return `${Math.round(v)} km/s`;
     });
-    bindSlider('mstar', 'mstar', (v) => {
+    bindSlider('mstar', 'mstar', [8.0, 12.2], () => this.logMStar, (v) => {
       this.logMStar = v;
       return v.toFixed(2);
     });
-    bindSlider('ne', 'ne', (v) => {
+    bindSlider('ne', 'ne', [0.002, 0.40], () => this.ambientNe, (v) => {
       this.ambientNe = v;
       return `${v.toFixed(3)} cm<sup>-3</sup>`;
     });
-    bindSlider('temp', 'temp', (v) => {
+    bindSlider('temp', 'temp', [6.0, 8.0], () => this.logTempK, (v) => {
       this.logTempK = v;
       return v.toFixed(2);
     });
-    bindSlider('mhalo', 'mhalo', (v) => {
+    bindSlider('mhalo', 'mhalo', [11.2, 15.2], () => this.logMHalo, (v) => {
       this.logMHalo = v;
       return v.toFixed(2);
     });
 
     this.controlsBarEl.querySelectorAll<HTMLButtonElement>('[data-radio]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        const mode = btn.dataset.radio;
+        if (mode !== 'loud' && mode !== 'quiet') return;
         uisfx.play('select');
-        this.radioLoud = btn.dataset.radio === 'loud';
+        this.radioLoud = mode === 'loud';
         this.renderControlsBar();
         void this.fetchAll();
       });
@@ -994,8 +1246,10 @@ export class AgnSmbhModal {
 
     this.controlsBarEl.querySelectorAll<HTMLButtonElement>('[data-geom]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        const geom = btn.dataset.geom as BlrGeometryId;
+        if (!VALID_BLR_GEOMS.has(geom)) return;
         uisfx.play('select');
-        this.blrGeometry = btn.dataset.geom as BlrGeometryId;
+        this.blrGeometry = geom;
         this.renderControlsBar();
         void this.fetchReverberationOnly();
       });
@@ -1003,8 +1257,10 @@ export class AgnSmbhModal {
 
     this.controlsBarEl.querySelectorAll<HTMLButtonElement>('[data-line]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        const line = btn.dataset.line;
+        if (line !== 'CIV' && line !== 'Hbeta') return;
         uisfx.play('select');
-        this.lineSpecies = btn.dataset.line === 'CIV' ? 'CIV' : 'Hbeta';
+        this.lineSpecies = line;
         this.renderControlsBar();
         void this.fetchReverberationOnly();
       });
@@ -1019,11 +1275,13 @@ export class AgnSmbhModal {
 
   private buildSedPayload() {
     const preset = PRESETS.find((p) => p.id === this.activePreset);
+    const logMBh = clampFinite(this.logMBh, 5.5, 10.6, 7.72);
+    const logLambdaEdd = clampFinite(this.logLambdaEdd, -5.0, 0.5, -1.45);
     return {
-      log_m_bh: this.logMBh,
-      eddington_ratio: 10 ** this.logLambdaEdd,
-      spin_a: this.spinA,
-      inclination_deg: this.inclinationDeg,
+      log_m_bh: logMBh,
+      eddington_ratio: 10 ** logLambdaEdd,
+      spin_a: clampFinite(this.spinA, -0.998, 0.998, 0.7),
+      inclination_deg: clampFinite(this.inclinationDeg, 0, 90, 30),
       torus_covering_factor: 0.42,
       radio_loudness: this.radioLoud ? 1800.0 : 1.4,
       preset_label: preset?.label ?? 'Custom AGN Model',
@@ -1031,35 +1289,44 @@ export class AgnSmbhModal {
   }
 
   private buildReverbPayload(l5100Override?: number) {
+    const logMBh = clampFinite(this.logMBh, 5.5, 10.6, 7.72);
+    const logLambdaEdd = clampFinite(this.logLambdaEdd, -5.0, 0.5, -1.45);
+    const sedL5100 = this.sedData?.l_5100_erg_s;
+    const rawOverride =
+      typeof l5100Override === 'number' && Number.isFinite(l5100Override)
+        ? l5100Override
+        : undefined;
     const l5100 =
-      l5100Override ??
-      (this.sedData?.l_5100_erg_s && this.sedData.l_5100_erg_s > 0
-        ? Math.log10(this.sedData.l_5100_erg_s)
-        : Math.max(41.5, Math.min(46.2, this.logMBh + this.logLambdaEdd + 37.3)));
+      rawOverride ??
+      (typeof sedL5100 === 'number' && Number.isFinite(sedL5100) && sedL5100 > 0
+        ? Math.log10(sedL5100)
+        : logMBh + logLambdaEdd + 37.3);
     return {
-      log_m_bh: this.logMBh,
-      log_l5100: Math.max(41.5, Math.min(46.2, l5100)),
-      geometry: this.blrGeometry,
-      line_species: this.lineSpecies,
+      log_m_bh: logMBh,
+      log_l5100: clampFinite(l5100, 41.5, 46.2, 43.55),
+      geometry: VALID_BLR_GEOMS.has(this.blrGeometry) ? this.blrGeometry : 'keplerian_disk',
+      line_species: this.lineSpecies === 'CIV' ? 'CIV' : 'Hbeta',
       virial_factor_f: 4.31,
-      inclination_deg: Math.max(10, Math.min(80, this.inclinationDeg)),
+      inclination_deg: clampFinite(this.inclinationDeg, 10, 80, 30),
       n_epochs: 120,
       noise_frac: 0.015,
-      seed: this.drwSeed,
+      seed: Number.isFinite(this.drwSeed) ? Math.abs(Math.trunc(this.drwSeed)) : 52001,
     };
   }
 
   private buildScalingPayload() {
     const preset = PRESETS.find((p) => p.id === this.activePreset);
+    const logLambdaEdd = clampFinite(this.logLambdaEdd, -5.0, 0.5, -1.45);
+    const logTempK = clampFinite(this.logTempK, 6.0, 8.0, 6.9);
     return {
-      log_m_bh: this.logMBh,
-      log_m_star: this.logMStar,
-      log_m_halo: this.logMHalo,
-      sigma_star_kms: this.sigmaKms,
-      spin_a: this.spinA,
-      eddington_ratio: 10 ** this.logLambdaEdd,
-      ambient_ne_cm3: this.ambientNe,
-      ambient_temp_k: 10 ** this.logTempK,
+      log_m_bh: clampFinite(this.logMBh, 5.5, 10.6, 7.72),
+      log_m_star: clampFinite(this.logMStar, 8.0, 12.2, 10.7),
+      log_m_halo: clampFinite(this.logMHalo, 11.2, 15.2, 12.4),
+      sigma_star_kms: clampFinite(this.sigmaKms, 50, 380, 195),
+      spin_a: clampFinite(this.spinA, -0.998, 0.998, 0.7),
+      eddington_ratio: 10 ** logLambdaEdd,
+      ambient_ne_cm3: clampFinite(this.ambientNe, 0.002, 0.40, 0.04),
+      ambient_temp_k: 10 ** logTempK,
       v_rel_kms: 45.0,
       use_active_snapshot: this.useActiveSnapshot,
       target_label: preset?.label ?? 'Active AGN Model',
@@ -1067,18 +1334,19 @@ export class AgnSmbhModal {
   }
 
   private async fetchAll(): Promise<void> {
+    if (this.isInactive()) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Computing...';
+    if (this.statusEl) this.statusEl.textContent = 'Computing...';
     this.renderColdSkeletons();
     try {
       const benchPromise = this.benchmarks
         ? Promise.resolve(this.benchmarks)
         : fetch(`${API_BASE}/api/agn/benchmarks`, { signal: ctrl.signal }).then((r) => {
             if (!r.ok) throw new Error(`Benchmarks HTTP ${r.status}`);
-            return r.json() as Promise<AgnBenchmarksBundle>;
+            return r.json();
           });
 
       const sedPromise = fetch(`${API_BASE}/api/agn/sed`, {
@@ -1088,7 +1356,7 @@ export class AgnSmbhModal {
         body: JSON.stringify(this.buildSedPayload()),
       }).then((r) => {
         if (!r.ok) throw new Error(`SED HTTP ${r.status}`);
-        return r.json() as Promise<AgnSedResult>;
+        return r.json();
       });
 
       const scalingPromise = fetch(`${API_BASE}/api/agn/scaling`, {
@@ -1098,48 +1366,66 @@ export class AgnSmbhModal {
         body: JSON.stringify(this.buildScalingPayload()),
       }).then((r) => {
         if (!r.ok) throw new Error(`Scaling HTTP ${r.status}`);
-        return r.json() as Promise<AgnScalingResult>;
+        return r.json();
       });
 
       const [bench, sed, scaling] = await Promise.all([benchPromise, sedPromise, scalingPromise]);
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
+      if (!isValidBenchmarks(bench) || !isValidSedResult(sed) || !isValidScalingResult(scaling)) {
+        throw new Error('Malformed AGN response payload');
+      }
       this.benchmarks = bench;
       this.sedData = sed;
       this.scalingData = scaling;
 
       // Feed disk L_5100 into reverberation mapping for physical self-consistency
-      const logL5100 = sed.l_5100_erg_s > 0 ? Math.log10(sed.l_5100_erg_s) : 43.55;
+      const logL5100 =
+        Number.isFinite(sed.l_5100_erg_s) && sed.l_5100_erg_s > 0
+          ? Math.log10(sed.l_5100_erg_s)
+          : 43.55;
       const revResp = await fetch(`${API_BASE}/api/agn/reverberation`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: ctrl.signal,
         body: JSON.stringify(this.buildReverbPayload(logL5100)),
       });
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
       if (!revResp.ok) throw new Error(`Reverberation HTTP ${revResp.status}`);
-      const rev = (await revResp.json()) as ReverberationResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const rev = await revResp.json();
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
+      if (!isValidReverbResult(rev)) {
+        throw new Error('Malformed reverberation response payload');
+      }
       this.reverbData = rev;
 
-      const totalMs = (sed.elapsed_ms + rev.elapsed_ms + scaling.elapsed_ms).toFixed(1);
-      this.statusEl.textContent = `Rust OK\u2003${totalMs} ms`;
+      const sedMs = Number.isFinite(sed.elapsed_ms) ? sed.elapsed_ms : 0;
+      const revMs = Number.isFinite(rev.elapsed_ms) ? rev.elapsed_ms : 0;
+      const scMs = Number.isFinite(scaling.elapsed_ms) ? scaling.elapsed_ms : 0;
+      const totalMs = (sedMs + revMs + scMs).toFixed(1);
+      if (this.statusEl) this.statusEl.textContent = `Rust OK\u2003${totalMs} ms`;
       this.renderKpiStrip();
       this.drawActiveTab();
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      if (!this.sedData || !this.reverbData || !this.scalingData) {
+      if (ctrl.signal.aborted || isAbortError(err) || seq !== this.reqSeq || this.isInactive()) {
+        return;
+      }
+      if (this.kpiStripEl && (!this.sedData || !this.reverbData || !this.scalingData)) {
+        this.kpiStripEl.setAttribute('aria-busy', 'false');
         this.kpiStripEl.innerHTML = '';
       }
-      this.statusEl.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      if (this.statusEl) this.statusEl.textContent = `Error: ${formatSafeError(err)}`;
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async fetchReverberationOnly(): Promise<void> {
+    if (this.isInactive()) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Running ICCF...';
+    if (this.statusEl) this.statusEl.textContent = 'Running ICCF...';
     try {
       const resp = await fetch(`${API_BASE}/api/agn/reverberation`, {
         method: 'POST',
@@ -1147,28 +1433,42 @@ export class AgnSmbhModal {
         signal: ctrl.signal,
         body: JSON.stringify(this.buildReverbPayload()),
       });
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
       if (!resp.ok) throw new Error(`Reverberation HTTP ${resp.status}`);
-      const rev = (await resp.json()) as ReverberationResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const rev = await resp.json();
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.isInactive()) return;
+      if (!isValidReverbResult(rev)) {
+        throw new Error('Malformed reverberation response payload');
+      }
       this.reverbData = rev;
-      this.statusEl.textContent = `ICCF OK\u2003${rev.elapsed_ms.toFixed(1)} ms`;
+      const revMs = Number.isFinite(rev.elapsed_ms) ? rev.elapsed_ms : 0;
+      if (this.statusEl) this.statusEl.textContent = `ICCF OK\u2003${revMs.toFixed(1)} ms`;
       this.renderKpiStrip();
       this.drawActiveTab();
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
-      if (!this.sedData || !this.reverbData || !this.scalingData) {
+      if (ctrl.signal.aborted || isAbortError(err) || seq !== this.reqSeq || this.isInactive()) {
+        return;
+      }
+      if (this.kpiStripEl && (!this.sedData || !this.reverbData || !this.scalingData)) {
+        this.kpiStripEl.setAttribute('aria-busy', 'false');
         this.kpiStripEl.innerHTML = '';
       }
-      this.statusEl.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      if (this.statusEl) this.statusEl.textContent = `Error: ${formatSafeError(err)}`;
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async handleExport(format: 'csv' | 'latex'): Promise<void> {
+    if (this.isInactive()) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/agn/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           scope: 'combined',
@@ -1177,16 +1477,34 @@ export class AgnSmbhModal {
           scaling: this.buildScalingPayload(),
         }),
       });
+      if (ctrl.signal.aborted || this.isInactive()) return;
       if (!resp.ok) throw new Error(`Export HTTP ${resp.status}`);
-      const payload = (await resp.json()) as { filename: string; content: string };
-      downloadTextFile(payload.content, payload.filename, format === 'csv' ? 'text/csv;charset=utf-8' : 'application/x-tex;charset=utf-8');
+      const payload = (await resp.json()) as unknown;
+      if (ctrl.signal.aborted || this.isInactive()) return;
+      if (
+        !isRecord(payload) ||
+        typeof payload.filename !== 'string' ||
+        payload.filename.trim().length === 0 ||
+        typeof payload.content !== 'string' ||
+        payload.content.length === 0
+      ) {
+        throw new Error('Malformed export response payload');
+      }
+      downloadTextFile(
+        payload.content,
+        payload.filename,
+        format === 'csv' ? 'text/csv;charset=utf-8' : 'application/x-tex;charset=utf-8',
+      );
       uisfx.play('select');
-      this.opts.onNotify?.(
+      this.opts?.onNotify?.(
         format === 'csv' ? 'Exported AGN / SMBH CSV' : 'Exported ApJ deluxetable* LaTeX',
         payload.filename,
       );
     } catch (err) {
-      this.opts.onNotify?.('AGN export failed', err instanceof Error ? err.message : String(err));
+      if (ctrl.signal.aborted || isAbortError(err) || this.isInactive()) return;
+      this.opts?.onNotify?.('AGN export failed', formatSafeError(err));
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
@@ -1194,40 +1512,48 @@ export class AgnSmbhModal {
     const s = this.sedData;
     const r = this.reverbData;
     const sc = this.scalingData;
-    if (!s || !r || !sc) return;
+    if (!s || !r || !sc || !this.kpiStripEl) return;
 
-    const lagPct = (r.lag_recovery_rel_err * 100).toFixed(1);
-    const typeShort = s.agn_type.startsWith('Type 1 ')
+    this.kpiStripEl.setAttribute('aria-busy', 'false');
+    const lagPct = Number.isFinite(r.lag_recovery_rel_err)
+      ? (r.lag_recovery_rel_err * 100).toFixed(1)
+      : '--';
+    const agnType = typeof s.agn_type === 'string' ? s.agn_type : 'AGN';
+    const typeShort = agnType.startsWith('Type 1 ')
       ? 'Type 1'
-      : s.agn_type.startsWith('Type 2')
+      : agnType.startsWith('Type 2')
         ? 'Type 2'
         : 'Type 1.8';
+    const eddText =
+      Number.isFinite(s.eddington_ratio) && s.eddington_ratio >= 0.01
+        ? s.eddington_ratio.toFixed(2)
+        : fmtSci(s.eddington_ratio, 1);
 
     this.kpiStripEl.innerHTML = `
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('Eddington $L_{\\rm Edd}$ / $L_{\\rm bol}$')}</span>
         <span class="agn-kpi-value mono">${fmtSci(s.l_edd_erg_s, 2)}\u2003${fmtSci(s.l_bol_erg_s, 2)}</span>
-        <span class="agn-kpi-sub">${formatMathHtml(`erg s$^{-1}$\u2003$\\lambda_{\\rm Edd} = ${s.eddington_ratio >= 0.01 ? s.eddington_ratio.toFixed(2) : fmtSci(s.eddington_ratio, 1)}$`)}</span>
+        <span class="agn-kpi-sub">${formatMathHtml(`erg s$^{-1}$\u2003$\\lambda_{\\rm Edd} = ${eddText}$`)}</span>
       </div>
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('Kerr $\\eta(a_*)$ & $r_{\\rm ISCO}$')}</span>
-        <span class="agn-kpi-value mono">${s.eta_radiative.toFixed(4)}\u2003${s.r_isco_rg.toFixed(2)} r<sub>g</sub></span>
-        <span class="agn-kpi-sub">${formatMathHtml(`$a_* = ${s.spin_a.toFixed(3)}$\u2003$T_{\\max} = ${fmtSci(s.t_disk_max_k, 1)}$ K`)}</span>
+        <span class="agn-kpi-value mono">${safeFixed(s.eta_radiative, 4)}\u2003${safeFixed(s.r_isco_rg, 2)} r<sub>g</sub></span>
+        <span class="agn-kpi-sub">${formatMathHtml(`$a_* = ${safeFixed(s.spin_a, 3)}$\u2003$T_{\\max} = ${fmtSci(s.t_disk_max_k, 1)}$ K`)}</span>
       </div>
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('Corona $\\alpha_{\\rm OX}$ & Torus')}</span>
-        <span class="agn-kpi-value mono">${s.alpha_ox.toFixed(2)}\u2003${escapeHtml(typeShort)}</span>
-        <span class="agn-kpi-sub">${formatMathHtml(`$A_V = ${s.a_v_mag.toFixed(1)}$ mag\u2003$\\log L_X = ${fmtLog10(s.l_2_10_kev_int_erg_s)}$`)}</span>
+        <span class="agn-kpi-value mono">${safeFixed(s.alpha_ox, 2)}\u2003${escapeHtml(typeShort)}</span>
+        <span class="agn-kpi-sub">${formatMathHtml(`$A_V = ${safeFixed(s.a_v_mag, 1)}$ mag\u2003$\\log L_X = ${fmtLog10(s.l_2_10_kev_int_erg_s)}$`)}</span>
       </div>
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('ICCF $\\tau_{\\rm cent}$ & Virial $M_{\\rm BH}$')}</span>
-        <span class="agn-kpi-value mono">${r.tau_cent_days.toFixed(1)} d (${lagPct}% err)</span>
-        <span class="agn-kpi-sub">${formatMathHtml(`$\\log M_{\\rm BH,vir} = ${r.log_m_bh_virial.toFixed(2)} \\pm ${r.log_m_bh_virial_err.toFixed(2)}$`)}</span>
+        <span class="agn-kpi-value mono">${safeFixed(r.tau_cent_days, 1)} d (${lagPct}% err)</span>
+        <span class="agn-kpi-sub">${formatMathHtml(`$\\log M_{\\rm BH,vir} = ${safeFixed(r.log_m_bh_virial, 2)} \\pm ${safeFixed(r.log_m_bh_virial_err, 2)}$`)}</span>
       </div>
       <div class="agn-kpi-card">
         <span class="agn-kpi-label">${formatMathHtml('$P_{\\rm jet}/L_{\\rm cool}$ & $E_{\\rm AGN}/E_{\\rm bind}$')}</span>
-        <span class="agn-kpi-value mono">${sc.p_jet_over_l_cool.toFixed(2)}\u2003${sc.e_agn_over_e_bind.toFixed(2)}</span>
-        <span class="agn-kpi-sub">${escapeHtml(sc.feedback_mode_label)}</span>
+        <span class="agn-kpi-value mono">${safeFixed(sc.p_jet_over_l_cool, 2)}\u2003${safeFixed(sc.e_agn_over_e_bind, 2)}</span>
+        <span class="agn-kpi-sub">${escapeHtml(String(sc.feedback_mode_label ?? ''))}</span>
       </div>
     `;
   }
@@ -1277,7 +1603,8 @@ export class AgnSmbhModal {
     this.sedPlotBox = { x: padL, y: padT, w: pw, h: ph, logLamMin, logLamMax };
 
     // Determine Y range dynamically around L_bol
-    const peakLog = Math.max(38, Math.ceil(Math.log10(Math.max(s.l_bol_erg_s, 1e38)) + 0.6));
+    const safeLbol = Number.isFinite(s.l_bol_erg_s) && s.l_bol_erg_s > 1e38 ? s.l_bol_erg_s : 1e38;
+    const peakLog = Math.max(38, Math.ceil(Math.log10(safeLbol) + 0.6));
     const yMax = peakLog;
     const yMin = peakLog - 7.0;
 
@@ -1356,7 +1683,8 @@ export class AgnSmbhModal {
       let started = false;
       for (let i = 0; i < s.lambda_um.length; i++) {
         const v = vals[i];
-        if (v <= 0) {
+        const lam = s.lambda_um[i];
+        if (!Number.isFinite(v) || v <= 0 || !Number.isFinite(lam) || lam <= 0) {
           started = false;
           continue;
         }
@@ -1365,7 +1693,7 @@ export class AgnSmbhModal {
           started = false;
           continue;
         }
-        const px = xOfLogLam(Math.log10(s.lambda_um[i]));
+        const px = xOfLogLam(Math.log10(lam));
         const py = yOfLogL(lv);
         if (!started) {
           ctx.moveTo(px, py);
@@ -1387,7 +1715,14 @@ export class AgnSmbhModal {
 
     // Observatory band markers
     for (const b of s.bands) {
-      if (b.nu_lnu_obs_erg_s <= 0) continue;
+      if (
+        !Number.isFinite(b.nu_lnu_obs_erg_s) ||
+        b.nu_lnu_obs_erg_s <= 0 ||
+        !Number.isFinite(b.lambda_um) ||
+        b.lambda_um <= 0
+      ) {
+        continue;
+      }
       const lv = Math.log10(b.nu_lnu_obs_erg_s);
       if (lv < yMin || lv > yMax) continue;
       const px = xOfLogLam(Math.log10(b.lambda_um));
@@ -1402,42 +1737,44 @@ export class AgnSmbhModal {
     }
 
     // Hover crosshair & readout
-    if (this.sedHoverLogLam !== null) {
-      const targetLam = 10 ** this.sedHoverLogLam;
-      let bestI = 0;
+    if (this.sedHoverLogLam !== null && s.lambda_um.length > 0) {
+      let bestI = -1;
       let bestD = Infinity;
       for (let i = 0; i < s.lambda_um.length; i++) {
-        const d = Math.abs(Math.log10(s.lambda_um[i]) - this.sedHoverLogLam);
+        const lamVal = s.lambda_um[i];
+        if (!Number.isFinite(lamVal) || lamVal <= 0) continue;
+        const d = Math.abs(Math.log10(lamVal) - this.sedHoverLogLam);
         if (d < bestD) {
           bestD = d;
           bestI = i;
         }
       }
-      const px = xOfLogLam(Math.log10(s.lambda_um[bestI]));
-      ctx.strokeStyle = th.axis;
-      ctx.lineWidth = 1;
-      ctx.setLineDash([3, 3]);
-      ctx.beginPath();
-      ctx.moveTo(px, padT);
-      ctx.lineTo(px, padT + ph);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      if (bestI >= 0) {
+        const lam = s.lambda_um[bestI];
+        const px = xOfLogLam(Math.log10(lam));
+        ctx.strokeStyle = th.axis;
+        ctx.lineWidth = 1;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(px, padT);
+        ctx.lineTo(px, padT + ph);
+        ctx.stroke();
+        ctx.setLineDash([]);
 
-      const lam = s.lambda_um[bestI];
-      const eEv = s.energy_ev[bestI];
-      const lamLbl =
-        lam >= 1000
-          ? `${(lam / 1000).toFixed(2)} mm`
-          : lam >= 0.05
-            ? `${lam.toFixed(2)} um`
-            : `${(eEv / 1000).toFixed(2)} keV`;
+        const eEv = Number.isFinite(s.energy_ev[bestI]) ? s.energy_ev[bestI] : 0;
+        const lamLbl =
+          lam >= 1000
+            ? `${(lam / 1000).toFixed(2)} mm`
+            : lam >= 0.05
+              ? `${lam.toFixed(2)} um`
+              : `${(eEv / 1000).toFixed(2)} keV`;
+        this.sedReadoutEl.innerHTML = formatMathHtml(
+          `$\\lambda$=${lamLbl}\u2003$\\log(\\nu L_\\nu)$=${fmtLog10(s.nu_lnu_total_obs[bestI])}\u2003Disk=${fmtLog10(s.nu_lnu_disk_obs[bestI])}\u2003Torus=${fmtLog10(s.nu_lnu_torus[bestI])}`,
+        );
+      }
+    } else if (this.sedReadoutEl) {
       this.sedReadoutEl.innerHTML = formatMathHtml(
-        `$\\lambda$=${lamLbl}\u2003$\\log(\\nu L_\\nu)$=${fmtLog10(s.nu_lnu_total_obs[bestI])}\u2003Disk=${fmtLog10(s.nu_lnu_disk_obs[bestI])}\u2003Torus=${fmtLog10(s.nu_lnu_torus[bestI])}`,
-      );
-      void targetLam;
-    } else {
-      this.sedReadoutEl.innerHTML = formatMathHtml(
-        `${s.agn_type}\u2003$A_V$=${s.a_v_mag.toFixed(1)} mag\u2003$\\alpha_{\\rm OX}$=${s.alpha_ox.toFixed(2)}`,
+        `${String(s.agn_type ?? 'AGN')}\u2003$A_V$=${safeFixed(s.a_v_mag, 1)} mag\u2003$\\alpha_{\\rm OX}$=${safeFixed(s.alpha_ox, 2)}`,
       );
     }
 
@@ -1555,11 +1892,20 @@ export class AgnSmbhModal {
     ctx.lineWidth = 1.6;
     ctx.setLineDash([4, 3]);
     ctx.beginPath();
-    s.spin_curve.forEach((pt, idx) => {
+    let iscoStarted = false;
+    s.spin_curve.forEach((pt) => {
+      if (!Number.isFinite(pt.spin_a) || !Number.isFinite(pt.r_isco_rg)) {
+        iscoStarted = false;
+        return;
+      }
       const px = xOfA(pt.spin_a);
       const py = yOfIsco(pt.r_isco_rg);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!iscoStarted) {
+        ctx.moveTo(px, py);
+        iscoStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
     ctx.restore();
@@ -1568,31 +1914,42 @@ export class AgnSmbhModal {
     ctx.strokeStyle = th.gold;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    s.spin_curve.forEach((pt, idx) => {
+    let etaStarted = false;
+    s.spin_curve.forEach((pt) => {
+      if (!Number.isFinite(pt.spin_a) || !Number.isFinite(pt.eta)) {
+        etaStarted = false;
+        return;
+      }
       const px = xOfA(pt.spin_a);
       const py = yOfEta(pt.eta);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!etaStarted) {
+        ctx.moveTo(px, py);
+        etaStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
     // Active spin marker
-    const ax = xOfA(s.spin_a);
-    const ay = yOfEta(s.eta_radiative);
-    ctx.fillStyle = th.gold;
-    ctx.strokeStyle = th.bg;
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.arc(ax, ay, 4.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+    if (Number.isFinite(s.spin_a) && Number.isFinite(s.eta_radiative) && Number.isFinite(s.r_isco_rg)) {
+      const ax = xOfA(s.spin_a);
+      const ay = yOfEta(s.eta_radiative);
+      ctx.fillStyle = th.gold;
+      ctx.strokeStyle = th.bg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
 
-    const ry = yOfIsco(s.r_isco_rg);
-    ctx.fillStyle = th.cyan;
-    ctx.beginPath();
-    ctx.arc(ax, ry, 3.8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+      const ry = yOfIsco(s.r_isco_rg);
+      ctx.fillStyle = th.cyan;
+      ctx.beginPath();
+      ctx.arc(ax, ry, 3.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     ctx.strokeStyle = th.axis;
     ctx.lineWidth = 1;
@@ -1703,7 +2060,8 @@ export class AgnSmbhModal {
     ctx.stroke();
 
     // Observer sightline vector at inclination i (measured from pole / jet axis)
-    const rad = (s.inclination_deg * Math.PI) / 180;
+    const incDeg = clampFinite(s.inclination_deg, 0, 90, 30);
+    const rad = (incDeg * Math.PI) / 180;
     const len = scale * 1.18;
     const ox = cx + Math.sin(rad) * len;
     const oy = cy - Math.cos(rad) * len;
@@ -1727,12 +2085,17 @@ export class AgnSmbhModal {
     ctx.font = `600 10.5px ${UI_SANS}`;
     ctx.textAlign = 'left';
     const tx = Math.max(w * 0.68, cx + scale * 1.02);
-    ctx.fillText(`i = ${Math.round(s.inclination_deg)} deg`, 10, 18);
-    ctx.fillStyle = s.inclination_deg >= 62 ? th.coral : th.emerald;
-    ctx.fillText(s.agn_type, 10, 33);
+    ctx.fillText(`i = ${Math.round(incDeg)} deg`, 10, 18);
+    ctx.fillStyle = incDeg >= 62 ? th.coral : th.emerald;
+    ctx.fillText(String(s.agn_type ?? 'AGN'), 10, 33);
+    const rSubText = Number.isFinite(s.r_sub_pc)
+      ? s.r_sub_pc < 0.1
+        ? s.r_sub_pc.toFixed(3)
+        : s.r_sub_pc.toFixed(2)
+      : '--';
     drawMathText(
       ctx,
-      `R_{sub} = ${s.r_sub_pc < 0.1 ? s.r_sub_pc.toFixed(3) : s.r_sub_pc.toFixed(2)} pc`,
+      `R_{sub} = ${rSubText} pc`,
       10,
       h - 10,
       { align: 'left', size: 10, color: th.muted, family: UI_MONO },
@@ -1767,7 +2130,8 @@ export class AgnSmbhModal {
     const pw = Math.max(80, w - padL - padR);
     const ph = Math.max(60, h - padT - padB);
 
-    const tMax = r.model_time_days[r.model_time_days.length - 1] || 200;
+    const rawTMax = r.model_time_days[r.model_time_days.length - 1];
+    const tMax = Number.isFinite(rawTMax) && rawTMax > 0 ? rawTMax : 200;
     // Vertically offset continuum (+0.45) and line (-0.45) around normalized flux = 1.0
     const offsetC = 0.42;
     const offsetL = -0.42;
@@ -1797,39 +2161,65 @@ export class AgnSmbhModal {
     ctx.strokeStyle = th.blue;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
+    let cStarted = false;
     r.model_time_days.forEach((t, i) => {
+      const f = r.model_continuum[i];
+      if (!Number.isFinite(t) || !Number.isFinite(f)) {
+        cStarted = false;
+        return;
+      }
       const px = xOfT(t);
-      const py = yOfF(r.model_continuum[i] + offsetC);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      const py = yOfF(f + offsetC);
+      if (!cStarted) {
+        ctx.moveTo(px, py);
+        cStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
     ctx.strokeStyle = th.amber;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
+    let lStarted = false;
     r.model_time_days.forEach((t, i) => {
+      const f = r.model_line[i];
+      if (!Number.isFinite(t) || !Number.isFinite(f)) {
+        lStarted = false;
+        return;
+      }
       const px = xOfT(t);
-      const py = yOfF(r.model_line[i] + offsetL);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      const py = yOfF(f + offsetL);
+      if (!lStarted) {
+        ctx.moveTo(px, py);
+        lStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
     // Observed cadence points (subsampled slightly if very dense for crispness)
     const step = Math.max(1, Math.floor(r.time_days.length / 80));
     for (let i = 0; i < r.time_days.length; i += step) {
-      const px = xOfT(r.time_days[i]);
-      const pyC = yOfF(r.continuum_flux[i] + offsetC);
-      const pyL = yOfF(r.line_flux[i] + offsetL);
-      ctx.fillStyle = th.blue;
-      ctx.beginPath();
-      ctx.arc(px, pyC, 2.1, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = th.amber;
-      ctx.beginPath();
-      ctx.arc(px, pyL, 2.1, 0, Math.PI * 2);
-      ctx.fill();
+      const t = r.time_days[i];
+      const fc = r.continuum_flux[i];
+      const fl = r.line_flux[i];
+      if (!Number.isFinite(t)) continue;
+      const px = xOfT(t);
+      if (Number.isFinite(fc)) {
+        ctx.fillStyle = th.blue;
+        ctx.beginPath();
+        ctx.arc(px, yOfF(fc + offsetC), 2.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      if (Number.isFinite(fl)) {
+        ctx.fillStyle = th.amber;
+        ctx.beginPath();
+        ctx.arc(px, yOfF(fl + offsetL), 2.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     ctx.strokeStyle = th.axis;
@@ -1854,9 +2244,11 @@ export class AgnSmbhModal {
       color: th.text,
     });
 
-    this.reverbReadoutEl.innerHTML = formatMathHtml(
-      `$\\tau_{\\rm true}$=${r.tau_true_days.toFixed(1)} d\u2003$\\tau_{\\rm cent}$=${r.tau_cent_days.toFixed(1)} $\\pm$ ${r.tau_cent_err_days.toFixed(1)} d\u2003$r_{\\max}$=${r.r_max_iccf.toFixed(3)}`,
-    );
+    if (this.reverbReadoutEl) {
+      this.reverbReadoutEl.innerHTML = formatMathHtml(
+        `$\\tau_{\\rm true}$=${safeFixed(r.tau_true_days, 1)} d\u2003$\\tau_{\\rm cent}$=${safeFixed(r.tau_cent_days, 1)} $\\pm$ ${safeFixed(r.tau_cent_err_days, 1)} d\u2003$r_{\\max}$=${safeFixed(r.r_max_iccf, 3)}`,
+      );
+    }
   }
 
   private drawReverbIccf(): void {
@@ -1876,8 +2268,13 @@ export class AgnSmbhModal {
     const pw = Math.max(80, w - padL - padR);
     const ph = Math.max(60, h - padT - padB);
 
-    const lagMin = r.iccf[0]?.lag_days ?? -10;
-    const lagMax = r.iccf[r.iccf.length - 1]?.lag_days ?? 60;
+    const rawLagMin = r.iccf[0]?.lag_days;
+    const rawLagMax = r.iccf[r.iccf.length - 1]?.lag_days;
+    const lagMin = typeof rawLagMin === 'number' && Number.isFinite(rawLagMin) ? rawLagMin : -10;
+    const lagMax =
+      typeof rawLagMax === 'number' && Number.isFinite(rawLagMax) && rawLagMax > lagMin
+        ? rawLagMax
+        : lagMin + 70;
     const yMin = -0.25;
     const yMax = 1.08;
 
@@ -1912,7 +2309,10 @@ export class AgnSmbhModal {
     }
 
     // Transfer function Psi(tau) normalized to height 0.72
-    const maxPsi = Math.max(...r.transfer_fn.map((p) => p.psi), 1e-9);
+    const maxPsi = safeMax(
+      r.transfer_fn.map((p) => p.psi),
+      1e-9,
+    );
     ctx.save();
     ctx.beginPath();
     ctx.rect(padL, padT, pw, ph);
@@ -1922,70 +2322,92 @@ export class AgnSmbhModal {
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     const y0 = yOfR(0);
-    r.transfer_fn.forEach((p, i) => {
+    let psiStarted = false;
+    let lastPsiTau: number | null = null;
+    r.transfer_fn.forEach((p) => {
+      if (!Number.isFinite(p.tau_days) || !Number.isFinite(p.psi)) return;
       const px = xOfLag(p.tau_days);
       const py = yOfR((p.psi / maxPsi) * 0.72);
-      if (i === 0) {
+      if (!psiStarted) {
         ctx.moveTo(px, y0);
         ctx.lineTo(px, py);
+        psiStarted = true;
       } else {
         ctx.lineTo(px, py);
       }
+      lastPsiTau = p.tau_days;
     });
-    if (r.transfer_fn.length > 0) {
-      ctx.lineTo(xOfLag(r.transfer_fn[r.transfer_fn.length - 1].tau_days), y0);
+    if (lastPsiTau !== null) {
+      ctx.lineTo(xOfLag(lastPsiTau), y0);
       ctx.closePath();
       ctx.fill();
       ctx.stroke();
     }
 
     // Recovered centroid +/- 1 sigma shaded band
-    const xLo = xOfLag(r.tau_cent_days - r.tau_cent_err_days);
-    const xHi = xOfLag(r.tau_cent_days + r.tau_cent_err_days);
-    ctx.fillStyle = th.isLight ? 'rgba(180, 83, 9, 0.16)' : 'rgba(251, 191, 36, 0.18)';
-    ctx.fillRect(xLo, padT, Math.max(2, xHi - xLo), ph);
+    if (Number.isFinite(r.tau_cent_days) && Number.isFinite(r.tau_cent_err_days)) {
+      const xLo = xOfLag(r.tau_cent_days - r.tau_cent_err_days);
+      const xHi = xOfLag(r.tau_cent_days + r.tau_cent_err_days);
+      ctx.fillStyle = th.isLight ? 'rgba(180, 83, 9, 0.16)' : 'rgba(251, 191, 36, 0.18)';
+      ctx.fillRect(xLo, padT, Math.max(2, xHi - xLo), ph);
+    }
 
     // 0.8 * r_max threshold horizontal dashed line
-    const yThresh = yOfR(0.8 * r.r_max_iccf);
-    ctx.strokeStyle = th.muted;
-    ctx.lineWidth = 1;
-    ctx.setLineDash([4, 3]);
-    ctx.beginPath();
-    ctx.moveTo(padL, yThresh);
-    ctx.lineTo(padL + pw, yThresh);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    if (Number.isFinite(r.r_max_iccf)) {
+      const yThresh = yOfR(0.8 * r.r_max_iccf);
+      ctx.strokeStyle = th.muted;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(padL, yThresh);
+      ctx.lineTo(padL + pw, yThresh);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
     // ICCF(tau) curve
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    r.iccf.forEach((p, i) => {
+    let iccfStarted = false;
+    r.iccf.forEach((p) => {
+      if (!Number.isFinite(p.lag_days) || !Number.isFinite(p.r_iccf)) {
+        iccfStarted = false;
+        return;
+      }
       const px = xOfLag(p.lag_days);
       const py = yOfR(p.r_iccf);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!iccfStarted) {
+        ctx.moveTo(px, py);
+        iccfStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
     // Vertical lines: injected tau_true (dashed coral) & recovered tau_cent (solid gold)
-    const xTrue = xOfLag(r.tau_true_days);
-    ctx.strokeStyle = th.coral;
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([5, 3]);
-    ctx.beginPath();
-    ctx.moveTo(xTrue, padT);
-    ctx.lineTo(xTrue, padT + ph);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    if (Number.isFinite(r.tau_true_days)) {
+      const xTrue = xOfLag(r.tau_true_days);
+      ctx.strokeStyle = th.coral;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 3]);
+      ctx.beginPath();
+      ctx.moveTo(xTrue, padT);
+      ctx.lineTo(xTrue, padT + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
-    const xCent = xOfLag(r.tau_cent_days);
-    ctx.strokeStyle = th.gold;
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    ctx.moveTo(xCent, padT);
-    ctx.lineTo(xCent, padT + ph);
-    ctx.stroke();
+    if (Number.isFinite(r.tau_cent_days)) {
+      const xCent = xOfLag(r.tau_cent_days);
+      ctx.strokeStyle = th.gold;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(xCent, padT);
+      ctx.lineTo(xCent, padT + ph);
+      ctx.stroke();
+    }
     ctx.restore();
 
     ctx.strokeStyle = th.axis;
@@ -1993,13 +2415,13 @@ export class AgnSmbhModal {
     ctx.strokeRect(padL, padT, pw, ph);
 
     // Legend top-right
-    drawMathText(ctx, `ICCF(τ)\u2003r_{max} = ${r.r_max_iccf.toFixed(2)}`, padL + pw - 8, padT + 14, {
+    drawMathText(ctx, `ICCF(τ)\u2003r_{max} = ${safeFixed(r.r_max_iccf, 2)}`, padL + pw - 8, padT + 14, {
       align: 'right',
       size: 9.5,
       weight: 600,
       color: th.cyan,
     });
-    drawMathText(ctx, `Ψ(τ): ${r.geometry_label}`, padL + pw - 8, padT + 27, {
+    drawMathText(ctx, `Ψ(τ): ${String(r.geometry_label ?? '')}`, padL + pw - 8, padT + 27, {
       align: 'right',
       size: 9.5,
       weight: 600,
@@ -2007,7 +2429,7 @@ export class AgnSmbhModal {
     });
     drawMathText(
       ctx,
-      `τ_{cent} = ${r.tau_cent_days.toFixed(1)} d (true ${r.tau_true_days.toFixed(1)} d)`,
+      `τ_{cent} = ${safeFixed(r.tau_cent_days, 1)} d (true ${safeFixed(r.tau_true_days, 1)} d)`,
       padL + pw - 8,
       padT + 40,
       { align: 'right', size: 9.5, weight: 600, color: th.gold },
@@ -2076,34 +2498,46 @@ export class AgnSmbhModal {
     ctx.beginPath();
     ctx.rect(padL, padT, pw, ph);
     ctx.clip();
-    ctx.fillStyle = th.isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(96, 165, 250, 0.15)';
-    ctx.beginPath();
-    r.bentz_curve_log_l5100.forEach((ll, i) => {
-      const px = xOfL(ll);
-      const py = yOfR(Math.log10(r.bentz_curve_r_days[i]) + 0.19);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    for (let i = r.bentz_curve_log_l5100.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOfL(r.bentz_curve_log_l5100[i]), yOfR(Math.log10(r.bentz_curve_r_days[i]) - 0.19));
+    const validBentz: Array<{ ll: number; logR: number }> = [];
+    for (let i = 0; i < r.bentz_curve_log_l5100.length; i++) {
+      const ll = r.bentz_curve_log_l5100[i];
+      const rd = r.bentz_curve_r_days[i];
+      if (!Number.isFinite(ll) || !Number.isFinite(rd) || rd <= 0) continue;
+      validBentz.push({ ll, logR: Math.log10(rd) });
     }
-    ctx.closePath();
-    ctx.fill();
+    if (validBentz.length > 0) {
+      ctx.fillStyle = th.isLight ? 'rgba(29, 78, 216, 0.12)' : 'rgba(96, 165, 250, 0.15)';
+      ctx.beginPath();
+      validBentz.forEach((pt, i) => {
+        const px = xOfL(pt.ll);
+        const py = yOfR(pt.logR + 0.19);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      for (let i = validBentz.length - 1; i >= 0; i--) {
+        ctx.lineTo(xOfL(validBentz[i].ll), yOfR(validBentz[i].logR - 0.19));
+      }
+      ctx.closePath();
+      ctx.fill();
 
-    // Bentz+13 line
-    ctx.strokeStyle = th.blue;
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    r.bentz_curve_log_l5100.forEach((ll, i) => {
-      const px = xOfL(ll);
-      const py = yOfR(Math.log10(r.bentz_curve_r_days[i]));
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.stroke();
+      // Bentz+13 line
+      ctx.strokeStyle = th.blue;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      validBentz.forEach((pt, i) => {
+        const px = xOfL(pt.ll);
+        const py = yOfR(pt.logR);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+    }
 
     // Curated RM anchors
     for (const a of r.rm_anchors) {
+      if (!Number.isFinite(a.log_l5100) || !Number.isFinite(a.r_blr_days) || a.r_blr_days <= 0) {
+        continue;
+      }
       const px = xOfL(a.log_l5100);
       const py = yOfR(Math.log10(a.r_blr_days));
       ctx.fillStyle = th.emerald;
@@ -2116,23 +2550,25 @@ export class AgnSmbhModal {
       ctx.fillStyle = th.muted;
       ctx.font = `500 9.5px ${UI_SANS}`;
       ctx.textAlign = a.log_l5100 > 45.2 ? 'right' : 'left';
-      ctx.fillText(a.name, px + (a.log_l5100 > 45.2 ? -7 : 7), py + 3);
+      ctx.fillText(String(a.name ?? ''), px + (a.log_l5100 > 45.2 ? -7 : 7), py + 3);
     }
 
     // Active simulated AGN recovered lag marker (diamond)
-    const sx = xOfL(r.log_l5100);
-    const sy = yOfR(Math.log10(Math.max(0.5, r.tau_cent_days)));
-    ctx.fillStyle = th.gold;
-    ctx.strokeStyle = th.bg;
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.moveTo(sx, sy - 7);
-    ctx.lineTo(sx + 7, sy);
-    ctx.lineTo(sx, sy + 7);
-    ctx.lineTo(sx - 7, sy);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+    if (Number.isFinite(r.log_l5100) && Number.isFinite(r.tau_cent_days)) {
+      const sx = xOfL(r.log_l5100);
+      const sy = yOfR(Math.log10(Math.max(0.5, r.tau_cent_days)));
+      ctx.fillStyle = th.gold;
+      ctx.strokeStyle = th.bg;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy - 7);
+      ctx.lineTo(sx + 7, sy);
+      ctx.lineTo(sx, sy + 7);
+      ctx.lineTo(sx - 7, sy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
 
     ctx.strokeStyle = th.axis;
@@ -2154,7 +2590,7 @@ export class AgnSmbhModal {
     ctx.fillText('Virial Mass Recovery', cx0 + 8, cy0 + 15);
     drawMathText(
       ctx,
-      `log M_{vir} = ${r.log_m_bh_virial.toFixed(2)} (true ${r.log_m_bh_true.toFixed(2)})`,
+      `log M_{vir} = ${safeFixed(r.log_m_bh_virial, 2)} (true ${safeFixed(r.log_m_bh_true, 2)})`,
       cx0 + 8,
       cy0 + 31,
       { align: 'left', size: 10, color: th.text, family: UI_MONO },
@@ -2162,7 +2598,8 @@ export class AgnSmbhModal {
     ctx.fillStyle = th.muted;
     ctx.font = `10px ${UI_MONO}`;
     ctx.textAlign = 'left';
-    ctx.fillText(`FWHM = ${Math.round(r.fwhm_kms)} km s⁻¹\u2003f = ${r.virial_factor_f.toFixed(2)}`, cx0 + 8, cy0 + 46);
+    const fwhmText = Number.isFinite(r.fwhm_kms) ? String(Math.round(r.fwhm_kms)) : '--';
+    ctx.fillText(`FWHM = ${fwhmText} km s⁻¹\u2003f = ${safeFixed(r.virial_factor_f, 2)}`, cx0 + 8, cy0 + 46);
 
     drawMathText(ctx, 'log_10(L_{5100} [erg s^-1])', padL + pw * 0.5, h - 8, {
       align: 'center',
@@ -2242,30 +2679,14 @@ export class AgnSmbhModal {
     ctx.clip();
 
     // KH13 +/- 0.29 dex band
-    ctx.fillStyle = th.isLight ? 'rgba(29, 78, 216, 0.11)' : 'rgba(96, 165, 250, 0.14)';
-    ctx.beginPath();
-    sc.kh13_m_sigma_track.forEach((p, i) => {
-      const px = xOfSig(p.x);
-      const py = yOfM(p.y_hi);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    for (let i = sc.kh13_m_sigma_track.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOfSig(sc.kh13_m_sigma_track[i].x), yOfM(sc.kh13_m_sigma_track[i].y_lo));
-    }
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.strokeStyle = th.blue;
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    sc.kh13_m_sigma_track.forEach((p, i) => {
-      const px = xOfSig(p.x);
-      const py = yOfM(p.y);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.stroke();
+    drawScalingBand(
+      ctx,
+      sc.kh13_m_sigma_track,
+      xOfSig,
+      yOfM,
+      th.isLight ? 'rgba(29, 78, 216, 0.11)' : 'rgba(96, 165, 250, 0.14)',
+    );
+    strokeScalingTrack(ctx, sc.kh13_m_sigma_track, xOfSig, yOfM, th.blue, 2.0);
 
     // Benchmark objects
     const labelWhitelist = new Set([
@@ -2278,6 +2699,7 @@ export class AgnSmbhModal {
       'kh13_holm15a',
     ]);
     for (const obj of this.benchmarks.objects) {
+      if (!Number.isFinite(obj.sigma_star_kms) || !Number.isFinite(obj.log_m_bh)) continue;
       const px = xOfSig(obj.sigma_star_kms);
       const py = yOfM(obj.log_m_bh);
       const color =
@@ -2306,26 +2728,30 @@ export class AgnSmbhModal {
     }
 
     // Active model diamond
-    const ax = xOfSig(sc.sigma_star_kms);
-    const ay = yOfM(sc.log_m_bh);
-    ctx.fillStyle = th.gold;
-    ctx.strokeStyle = th.bg;
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    ctx.moveTo(ax, ay - 7.5);
-    ctx.lineTo(ax + 7.5, ay);
-    ctx.lineTo(ax, ay + 7.5);
-    ctx.lineTo(ax - 7.5, ay);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+    if (Number.isFinite(sc.sigma_star_kms) && Number.isFinite(sc.log_m_bh)) {
+      const ax = xOfSig(sc.sigma_star_kms);
+      const ay = yOfM(sc.log_m_bh);
+      ctx.fillStyle = th.gold;
+      ctx.strokeStyle = th.bg;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay - 7.5);
+      ctx.lineTo(ax + 7.5, ay);
+      ctx.lineTo(ax, ay + 7.5);
+      ctx.lineTo(ax - 7.5, ay);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
 
     ctx.strokeStyle = th.axis;
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, pw, ph);
 
-    this.scalingReadoutEl.textContent = `dM_sigma=${fmtSigned(sc.delta_m_sigma_dex)} dex\u2003dM_M*=${fmtSigned(sc.delta_m_mstar_reines_dex)} dex`;
+    if (this.scalingReadoutEl) {
+      this.scalingReadoutEl.textContent = `dM_sigma=${fmtSigned(sc.delta_m_sigma_dex)} dex\u2003dM_M*=${fmtSigned(sc.delta_m_mstar_reines_dex)} dex`;
+    }
 
     drawMathText(ctx, 'Host Velocity Dispersion σ_* [km s^-1]', padL + pw * 0.5, h - 8, {
       align: 'center',
@@ -2400,54 +2826,27 @@ export class AgnSmbhModal {
     ctx.clip();
 
     // JWST High-z Overmassive band (coral)
-    ctx.fillStyle = th.isLight ? 'rgba(190, 18, 60, 0.10)' : 'rgba(251, 113, 133, 0.14)';
-    ctx.beginPath();
-    sc.jwst_highz_m_mstar_track.forEach((p, i) => {
-      const px = xOfMs(p.x);
-      const py = yOfMb(p.y_hi);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    for (let i = sc.jwst_highz_m_mstar_track.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOfMs(sc.jwst_highz_m_mstar_track[i].x), yOfMb(sc.jwst_highz_m_mstar_track[i].y_lo));
-    }
-    ctx.closePath();
-    ctx.fill();
+    drawScalingBand(
+      ctx,
+      sc.jwst_highz_m_mstar_track,
+      xOfMs,
+      yOfMb,
+      th.isLight ? 'rgba(190, 18, 60, 0.10)' : 'rgba(251, 113, 133, 0.14)',
+    );
 
     // Reines & Volonteri (2015) local AGN band (emerald)
-    ctx.fillStyle = th.isLight ? 'rgba(4, 120, 87, 0.10)' : 'rgba(52, 211, 153, 0.13)';
-    ctx.beginPath();
-    sc.reines15_m_mstar_track.forEach((p, i) => {
-      const px = xOfMs(p.x);
-      const py = yOfMb(p.y_hi);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    for (let i = sc.reines15_m_mstar_track.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOfMs(sc.reines15_m_mstar_track[i].x), yOfMb(sc.reines15_m_mstar_track[i].y_lo));
-    }
-    ctx.closePath();
-    ctx.fill();
+    drawScalingBand(
+      ctx,
+      sc.reines15_m_mstar_track,
+      xOfMs,
+      yOfMb,
+      th.isLight ? 'rgba(4, 120, 87, 0.10)' : 'rgba(52, 211, 153, 0.13)',
+    );
 
     // Lines: JWST Pacucci+23, KH13 Bulges, Reines+15 Local
-    const strokeTrack = (track: ScalingTrackPoint[], col: string, dash: number[] = []) => {
-      ctx.save();
-      ctx.strokeStyle = col;
-      ctx.lineWidth = 1.9;
-      ctx.setLineDash(dash);
-      ctx.beginPath();
-      track.forEach((p, i) => {
-        const px = xOfMs(p.x);
-        const py = yOfMb(p.y);
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      ctx.stroke();
-      ctx.restore();
-    };
-    strokeTrack(sc.jwst_highz_m_mstar_track, th.coral, [5, 3]);
-    strokeTrack(sc.kh13_m_bulge_track, th.blue, []);
-    strokeTrack(sc.reines15_m_mstar_track, th.emerald, [3, 3]);
+    strokeScalingTrack(ctx, sc.jwst_highz_m_mstar_track, xOfMs, yOfMb, th.coral, 1.9, [5, 3]);
+    strokeScalingTrack(ctx, sc.kh13_m_bulge_track, xOfMs, yOfMb, th.blue, 1.9, []);
+    strokeScalingTrack(ctx, sc.reines15_m_mstar_track, xOfMs, yOfMb, th.emerald, 1.9, [3, 3]);
 
     // Objects
     const labeled = new Set([
@@ -2460,6 +2859,7 @@ export class AgnSmbhModal {
       'gravity_3c273',
     ]);
     for (const obj of this.benchmarks.objects) {
+      if (!Number.isFinite(obj.log_m_star) || !Number.isFinite(obj.log_m_bh)) continue;
       const px = xOfMs(obj.log_m_star);
       const py = yOfMb(obj.log_m_bh);
       const col =
@@ -2489,19 +2889,21 @@ export class AgnSmbhModal {
     }
 
     // Active target diamond
-    const ax = xOfMs(sc.log_m_star);
-    const ay = yOfMb(sc.log_m_bh);
-    ctx.fillStyle = th.gold;
-    ctx.strokeStyle = th.bg;
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    ctx.moveTo(ax, ay - 7.5);
-    ctx.lineTo(ax + 7.5, ay);
-    ctx.lineTo(ax, ay + 7.5);
-    ctx.lineTo(ax - 7.5, ay);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+    if (Number.isFinite(sc.log_m_star) && Number.isFinite(sc.log_m_bh)) {
+      const ax = xOfMs(sc.log_m_star);
+      const ay = yOfMb(sc.log_m_bh);
+      ctx.fillStyle = th.gold;
+      ctx.strokeStyle = th.bg;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay - 7.5);
+      ctx.lineTo(ax + 7.5, ay);
+      ctx.lineTo(ax, ay + 7.5);
+      ctx.lineTo(ax - 7.5, ay);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
 
     ctx.strokeStyle = th.axis;
@@ -2624,11 +3026,21 @@ export class AgnSmbhModal {
       ctx.lineWidth = 2.0;
       ctx.setLineDash(dash);
       ctx.beginPath();
-      sc.feedback_track.forEach((pt, i) => {
+      let started = false;
+      sc.feedback_track.forEach((pt) => {
+        const yVal = getY(pt);
+        if (!Number.isFinite(pt.log_m_bh) || !Number.isFinite(yVal)) {
+          started = false;
+          return;
+        }
         const px = xOfM(pt.log_m_bh);
-        const py = yOfP(Math.log10(Math.max(1e38, getY(pt))));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        const py = yOfP(Math.log10(Math.max(1e38, yVal)));
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       });
       ctx.stroke();
       ctx.restore();
@@ -2639,30 +3051,36 @@ export class AgnSmbhModal {
     strokeSeq((p) => p.p_rad_erg_s, th.blue, [2, 3]);
 
     // Active P_jet and L_cool markers
-    const ax = xOfM(sc.log_m_bh);
-    const pyJet = yOfP(Math.log10(Math.max(1e38, sc.p_jet_erg_s)));
-    const pyCool = yOfP(Math.log10(Math.max(1e38, sc.l_cool_erg_s)));
+    if (
+      Number.isFinite(sc.log_m_bh) &&
+      Number.isFinite(sc.p_jet_erg_s) &&
+      Number.isFinite(sc.l_cool_erg_s)
+    ) {
+      const ax = xOfM(sc.log_m_bh);
+      const pyJet = yOfP(Math.log10(Math.max(1e38, sc.p_jet_erg_s)));
+      const pyCool = yOfP(Math.log10(Math.max(1e38, sc.l_cool_erg_s)));
 
-    ctx.strokeStyle = th.gold;
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.moveTo(ax, pyJet);
-    ctx.lineTo(ax, pyCool);
-    ctx.stroke();
+      ctx.strokeStyle = th.gold;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.moveTo(ax, pyJet);
+      ctx.lineTo(ax, pyCool);
+      ctx.stroke();
 
-    ctx.fillStyle = th.coral;
-    ctx.strokeStyle = th.bg;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(ax, pyJet, 5.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+      ctx.fillStyle = th.coral;
+      ctx.strokeStyle = th.bg;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(ax, pyJet, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
 
-    ctx.fillStyle = th.cyan;
-    ctx.beginPath();
-    ctx.rect(ax - 4.5, pyCool - 4.5, 9, 9);
-    ctx.fill();
-    ctx.stroke();
+      ctx.fillStyle = th.cyan;
+      ctx.beginPath();
+      ctx.rect(ax - 4.5, pyCool - 4.5, 9, 9);
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
 
     ctx.strokeStyle = th.axis;
@@ -2690,7 +3108,9 @@ export class AgnSmbhModal {
       ctx.fillText(txt, lx + 24, ly + 15 + idx * 15);
     });
 
-    this.feedbackReadoutEl.textContent = `Mdot_Bondi=${fmtSci(sc.mdot_bondi_msun_yr, 2)} Msun/yr\u2003R_Bondi=${sc.r_bondi_pc.toFixed(1)} pc\u2003${sc.cooling_balance_status}`;
+    if (this.feedbackReadoutEl) {
+      this.feedbackReadoutEl.textContent = `Mdot_Bondi=${fmtSci(sc.mdot_bondi_msun_yr, 2)} Msun/yr\u2003R_Bondi=${safeFixed(sc.r_bondi_pc, 1)} pc\u2003${String(sc.cooling_balance_status ?? '')}`;
+    }
 
     drawMathText(ctx, 'log_10(M_{BH} / M_⊙)', padL + pw * 0.5, h - 8, {
       align: 'center',
@@ -2784,28 +3204,39 @@ export class AgnSmbhModal {
     ctx.strokeStyle = th.emerald;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    sc.feedback_track.forEach((pt, i) => {
+    let qStarted = false;
+    sc.feedback_track.forEach((pt) => {
+      if (!Number.isFinite(pt.log_m_star) || !Number.isFinite(pt.e_agn_over_e_bind)) {
+        qStarted = false;
+        return;
+      }
       const px = xOfMs(pt.log_m_star);
       const py = yOfRatio(Math.log10(Math.max(1e-4, pt.e_agn_over_e_bind)));
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!qStarted) {
+        ctx.moveTo(px, py);
+        qStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
     // Active galaxy marker
-    const ax = xOfMs(sc.log_m_star);
-    const ay = yOfRatio(Math.log10(Math.max(1e-4, sc.e_agn_over_e_bind)));
-    ctx.fillStyle = th.gold;
-    ctx.strokeStyle = th.bg;
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    ctx.moveTo(ax, ay - 7.5);
-    ctx.lineTo(ax + 7.5, ay);
-    ctx.lineTo(ax, ay + 7.5);
-    ctx.lineTo(ax - 7.5, ay);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
+    if (Number.isFinite(sc.log_m_star) && Number.isFinite(sc.e_agn_over_e_bind)) {
+      const ax = xOfMs(sc.log_m_star);
+      const ay = yOfRatio(Math.log10(Math.max(1e-4, sc.e_agn_over_e_bind)));
+      ctx.fillStyle = th.gold;
+      ctx.strokeStyle = th.bg;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.moveTo(ax, ay - 7.5);
+      ctx.lineTo(ax + 7.5, ay);
+      ctx.lineTo(ax, ay + 7.5);
+      ctx.lineTo(ax - 7.5, ay);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
 
     ctx.strokeStyle = th.axis;
@@ -2834,24 +3265,24 @@ export class AgnSmbhModal {
     ctx.strokeRect(cx0, cy0, cardW, cardH);
     ctx.fillStyle = th.gold;
     ctx.font = `600 10px ${UI_SANS}`;
-    ctx.fillText(sc.quenching_status, cx0 + 8, cy0 + 15);
+    ctx.fillText(String(sc.quenching_status ?? ''), cx0 + 8, cy0 + 15);
     drawMathText(
       ctx,
-      `E_{AGN}/E_{bind}=${sc.e_agn_over_e_bind.toFixed(2)}\u2003t_{cool}=${sc.t_cool_gyr.toFixed(2)} Gyr`,
+      `E_{AGN}/E_{bind}=${safeFixed(sc.e_agn_over_e_bind, 2)}\u2003t_{cool}=${safeFixed(sc.t_cool_gyr, 2)} Gyr`,
       cx0 + 8,
       cy0 + 32,
       { align: 'left', size: 10, color: th.text, family: UI_MONO },
     );
     drawMathText(
       ctx,
-      `c_{s}=${Math.round(sc.sound_speed_kms)} km s^{-1}\u2003χ_{kin}=${fmtSci(sc.chi_kin_threshold, 1)}`,
+      `c_{s}=${Number.isFinite(sc.sound_speed_kms) ? Math.round(sc.sound_speed_kms) : '--'} km s^{-1}\u2003χ_{kin}=${fmtSci(sc.chi_kin_threshold, 1)}`,
       cx0 + 8,
       cy0 + 47,
       { align: 'left', size: 10, color: th.muted, family: UI_MONO },
     );
     drawMathText(
       ctx,
-      `η_{BZ}=${sc.eta_kinetic_bz.toFixed(3)}\u2003λ_{B}=${fmtSci(sc.lambda_bondi, 1)}`,
+      `η_{BZ}=${safeFixed(sc.eta_kinetic_bz, 3)}\u2003λ_{B}=${fmtSci(sc.lambda_bondi, 1)}`,
       cx0 + 8,
       cy0 + 61,
       { align: 'left', size: 10, color: th.muted, family: UI_MONO },
@@ -2874,14 +3305,8 @@ export class AgnSmbhModal {
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
     this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObs?.disconnect();
-    this.resizeObs = null;
-    this.unsubStore?.();
-    this.unsubStore = null;
-    this.el.remove();
+    this.dispose();
+    this.el?.remove?.();
   }
 }

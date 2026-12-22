@@ -1,5 +1,5 @@
 import '../styles/multi-sim-compare-modal.css';
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { sanitizeExportFilename, triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import { store } from '../state/store';
@@ -9,6 +9,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 export type CompareFieldId = 'nH' | 'T' | 'Z' | 'OVI' | 'HI' | 'MgII' | 'CIV' | 'K' | 'Pth';
@@ -496,23 +497,97 @@ function cosmicObjectToSpec(obj: CosmicObject): SimTargetPayload {
   };
 }
 
+function clampDigits(digits: number): number {
+  if (!Number.isFinite(digits)) return 2;
+  return Math.max(0, Math.min(6, Math.trunc(digits)));
+}
+
 function fmtSigned(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return 'N/A';
-  if (Math.abs(val) < 0.5 * Math.pow(10, -digits)) {
-    return (0).toFixed(digits);
+  const d = clampDigits(digits);
+  if (Math.abs(val) < 0.5 * Math.pow(10, -d)) {
+    return (0).toFixed(d);
   }
-  return val > 0 ? `+${val.toFixed(digits)}` : `−${Math.abs(val).toFixed(digits)}`;
+  return val > 0 ? `+${val.toFixed(d)}` : `−${Math.abs(val).toFixed(d)}`;
 }
 
 function fmtFixed(val: number, digits = 2): string {
   if (!Number.isFinite(val)) return 'N/A';
-  return val < 0 ? `−${Math.abs(val).toFixed(digits)}` : val.toFixed(digits);
+  const d = clampDigits(digits);
+  return val < 0 ? `−${Math.abs(val).toFixed(d)}` : val.toFixed(d);
+}
+
+function fmtPct(frac: number): string {
+  if (!Number.isFinite(frac)) return 'N/A';
+  const clamped = Math.max(0, Math.min(1, frac));
+  return `${(clamped * 100).toFixed(0)}%`;
 }
 
 function fmtLogMass(msun: number): string {
   if (!Number.isFinite(msun) || msun <= 0) return 'N/A';
   return Math.log10(msun).toFixed(2);
 }
+
+function finiteOr(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+}
+
+function finitePositiveOr(val: unknown, fallback: number): number {
+  return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : fallback;
+}
+
+function clampUnit(val: number): number {
+  if (!Number.isFinite(val)) return 0;
+  return Math.max(0, Math.min(1, val));
+}
+
+function safeFocusEl(el: HTMLElement | null): void {
+  if (!el || !el.isConnected) return;
+  try {
+    el.focus({ preventScroll: true });
+  } catch {
+    try {
+      el.focus();
+    } catch {
+      // Ignore focus errors in headless or detached environments
+    }
+  }
+}
+
+function sanitizeNotifyError(err: unknown): string {
+  const msg = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  return msg.replace(/\s+/g, ' ').trim().slice(0, 180) || 'Request failed';
+}
+
+function isValidCompareResponse(raw: unknown): raw is MultiSimCompareResponse {
+  if (!raw || typeof raw !== 'object') return false;
+  const r = raw as Record<string, unknown>;
+  const simA = r.sim_a as Record<string, unknown> | null | undefined;
+  const simB = r.sim_b as Record<string, unknown> | null | undefined;
+  if (!simA || typeof simA !== 'object' || typeof simA.id !== 'string') return false;
+  if (!simB || typeof simB !== 'object' || typeof simB.id !== 'string') return false;
+  if (
+    typeof r.grid_size !== 'number' ||
+    !Number.isInteger(r.grid_size) ||
+    r.grid_size < 1 ||
+    r.grid_size > 1024
+  ) {
+    return false;
+  }
+  if (!Array.isArray(r.map_a) || !Array.isArray(r.map_b) || !Array.isArray(r.residual_map)) {
+    return false;
+  }
+  if (!r.scorecard || typeof r.scorecard !== 'object') return false;
+  if (r.radial_profiles !== undefined && !Array.isArray(r.radial_profiles)) return false;
+  if (r.covering_fractions !== undefined && !Array.isArray(r.covering_fractions)) return false;
+  if (r.phase_diff !== undefined && (r.phase_diff === null || typeof r.phase_diff !== 'object')) {
+    return false;
+  }
+  return true;
+}
+
+const MAX_OFFSCREEN_GRID = 1024;
+const MAX_PHASE_BINS = 512;
 
 function renderFloatMapToOffscreen(
   data: number[],
@@ -522,16 +597,25 @@ function renderFloatMapToOffscreen(
   stops: readonly RgbStop[],
 ): HTMLCanvasElement {
   const c = document.createElement('canvas');
-  c.width = size;
-  c.height = size;
+  const safeSize =
+    Number.isFinite(size) && size >= 1
+      ? Math.min(MAX_OFFSCREEN_GRID, Math.floor(size))
+      : 1;
+  c.width = safeSize;
+  c.height = safeSize;
   const ctx = c.getContext('2d');
-  if (!ctx) return c;
-  const img = ctx.createImageData(size, size);
+  if (!ctx || stops.length === 0) return c;
+  const img = ctx.createImageData(safeSize, safeSize);
   const px = img.data;
-  const span = Math.max(1e-6, hi - lo);
-  for (let i = 0; i < size * size; i++) {
-    const v = data[i] ?? lo;
-    const t = Math.max(0, Math.min(1, (v - lo) / span));
+  const safeLo = Number.isFinite(lo) ? lo : 0;
+  const safeHi = Number.isFinite(hi) ? hi : safeLo + 1;
+  const rawSpan = safeHi - safeLo;
+  const span = Number.isFinite(rawSpan) && rawSpan > 0 ? rawSpan : 1e-6;
+  const total = safeSize * safeSize;
+  for (let i = 0; i < total; i++) {
+    const rawVal = data[i];
+    const v = typeof rawVal === 'number' && Number.isFinite(rawVal) ? rawVal : safeLo;
+    const t = clampUnit((v - safeLo) / span);
     const [r, g, b] = sampleRgb(stops, t);
     const o = i * 4;
     px[o] = r;
@@ -543,12 +627,25 @@ function renderFloatMapToOffscreen(
   return c;
 }
 
+function arrayFiniteMinMax(values: readonly number[]): { min: number; max: number } | null {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isFinite(v)) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  return min <= max ? { min, max } : null;
+}
+
 export class MultiSimCompareModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private readonly opts: MultiSimCompareModalOptions;
 
   private openState = false;
+  private disposed = false;
   private pickerObjects: SimTargetPayload[] = buildCuratedPickerObjects();
   private selectedPresetId = MASS_MATCHED_PRESETS[0].id;
   private simA: SimTargetPayload = { ...MASS_MATCHED_PRESETS[0].simA };
@@ -599,6 +696,10 @@ export class MultiSimCompareModal {
 
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
+  private elEventsAbort: AbortController | null = null;
+  private unbindBackdropClick: (() => void) | null = null;
+  private drawRafId: number | null = null;
+  private focusRafId: number | null = null;
 
   constructor(opts: MultiSimCompareModalOptions = {}) {
     this.opts = opts;
@@ -644,11 +745,11 @@ export class MultiSimCompareModal {
   private render(): void {
     const presetOptionsHtml = MASS_MATCHED_PRESETS.map(
       (p) =>
-        `<option value="${p.id}"${p.id === this.selectedPresetId ? ' selected' : ''}>${escapeMathHtml(p.label)}</option>`,
+        `<option value="${escapeMathHtml(p.id)}"${p.id === this.selectedPresetId ? ' selected' : ''}>${escapeMathHtml(p.label)}</option>`,
     ).join('');
 
     const fieldOptionsHtml = FIELD_OPTIONS.map(
-      (f) => `<option value="${f.id}"${f.id === this.field ? ' selected' : ''}>${escapeMathHtml(f.label)}</option>`,
+      (f) => `<option value="${escapeMathHtml(f.id)}"${f.id === this.field ? ' selected' : ''}>${escapeMathHtml(f.label)}</option>`,
     ).join('');
 
     this.el.innerHTML = `
@@ -662,7 +763,7 @@ export class MultiSimCompareModal {
       >
         <div class="ms-header">
           <div class="ms-header-left">
-            <span class="ms-header-icon">${iconSvg('compare', 15)}</span>
+            <span class="ms-header-icon" aria-hidden="true">${iconSvg('compare', 15)}</span>
             <h2 id="cgs-multisim-title" class="ms-title">Multi-Sim Comparison</h2>
             <span class="ms-status mono" data-slot="ms-status" role="status" aria-live="polite">Ready</span>
           </div>
@@ -677,14 +778,14 @@ export class MultiSimCompareModal {
             </select>
 
             <div class="ms-seg" role="group" aria-label="Spatial alignment scale">
-              <button type="button" class="ms-seg-btn active" data-scale-mode="virial">${formatMathHtml('r/R_200c')}</button>
-              <button type="button" class="ms-seg-btn" data-scale-mode="physical">kpc</button>
+              <button type="button" class="ms-seg-btn active" aria-pressed="true" data-scale-mode="virial">${formatMathHtml('r/R_200c')}</button>
+              <button type="button" class="ms-seg-btn" aria-pressed="false" data-scale-mode="physical">kpc</button>
             </div>
 
             <div class="ms-seg" role="group" aria-label="Synchronized projection view">
-              <button type="button" class="ms-seg-btn active" data-view-mode="face_on">Face-on</button>
-              <button type="button" class="ms-seg-btn" data-view-mode="edge_on">Edge-on</button>
-              <button type="button" class="ms-seg-btn" data-view-mode="iso">Iso</button>
+              <button type="button" class="ms-seg-btn active" aria-pressed="true" data-view-mode="face_on">Face-on</button>
+              <button type="button" class="ms-seg-btn" aria-pressed="false" data-view-mode="edge_on">Edge-on</button>
+              <button type="button" class="ms-seg-btn" aria-pressed="false" data-view-mode="iso">Iso</button>
             </div>
 
             <button type="button" class="ms-action-btn" data-action="export-csv" data-tooltip="Download Comparison CSV">CSV</button>
@@ -698,12 +799,12 @@ export class MultiSimCompareModal {
 
         <div class="ms-subbar">
           <div class="ms-picker-group">
-            <span class="ms-sim-badge ms-badge-a">A</span>
+            <span class="ms-sim-badge ms-badge-a" aria-hidden="true">A</span>
             <select class="ms-select ms-sim-select" data-slot="ms-sim-a" aria-label="Simulation A target">
               ${this.buildObjectOptionsHtml(this.simA.id)}
             </select>
             <button type="button" class="ms-swap-btn" data-action="swap-sims" data-tooltip="Swap Simulation A and B" aria-label="Swap A and B">⇄</button>
-            <span class="ms-sim-badge ms-badge-b">B</span>
+            <span class="ms-sim-badge ms-badge-b" aria-hidden="true">B</span>
             <select class="ms-select ms-sim-select" data-slot="ms-sim-b" aria-label="Simulation B target">
               ${this.buildObjectOptionsHtml(this.simB.id)}
             </select>
@@ -711,19 +812,19 @@ export class MultiSimCompareModal {
 
           <div class="ms-mode-group">
             <div class="ms-seg" role="group" aria-label="Viewport comparison mode">
-              <button type="button" class="ms-seg-btn active" data-display-mode="side_by_side">A, B, ${formatMathHtml('Δ')}</button>
-              <button type="button" class="ms-seg-btn" data-display-mode="split_curtain">Swipe</button>
-              <button type="button" class="ms-seg-btn" data-display-mode="blink">Blink</button>
-              <button type="button" class="ms-seg-btn" data-display-mode="residual">${formatMathHtml('Δ(A−B)')}</button>
+              <button type="button" class="ms-seg-btn active" aria-pressed="true" data-display-mode="side_by_side">A, B, ${formatMathHtml('Δ')}</button>
+              <button type="button" class="ms-seg-btn" aria-pressed="false" data-display-mode="split_curtain">Swipe</button>
+              <button type="button" class="ms-seg-btn" aria-pressed="false" data-display-mode="blink">Blink</button>
+              <button type="button" class="ms-seg-btn" aria-pressed="false" data-display-mode="residual">${formatMathHtml('Δ(A−B)')}</button>
             </div>
 
             <div class="ms-blink-controls" data-slot="ms-blink-controls" style="display:none;">
-              <button type="button" class="ms-chip-btn active" data-action="blink-toggle">Pause</button>
+              <button type="button" class="ms-chip-btn active" aria-pressed="true" data-action="blink-toggle">Pause</button>
               <button type="button" class="ms-chip-btn" data-action="blink-flip">Flip A/B</button>
             </div>
 
-            <button type="button" class="ms-chip-btn active" data-action="toggle-lock-cam" data-tooltip="Synchronize zoom and pan across both viewports">Lock Cam</button>
-            <button type="button" class="ms-chip-btn active" data-action="toggle-lock-bounds" data-tooltip="Lock identical colormap limits across A and B">Lock Scale</button>
+            <button type="button" class="ms-chip-btn active" aria-pressed="true" data-action="toggle-lock-cam" data-tooltip="Synchronize zoom and pan across both viewports">Lock Cam</button>
+            <button type="button" class="ms-chip-btn active" aria-pressed="true" data-action="toggle-lock-bounds" data-tooltip="Lock identical colormap limits across A and B">Lock Scale</button>
             <button type="button" class="ms-chip-btn mono" data-action="reset-zoom" data-slot="ms-zoom-readout" data-tooltip="Reset synchronized zoom and pan">1.0x</button>
           </div>
         </div>
@@ -745,10 +846,10 @@ export class MultiSimCompareModal {
               <div class="ms-diag-head">
                 <span class="ms-diag-title">Radial Profiles (${formatMathHtml('A solid vs B dashed')})</span>
                 <div class="ms-seg" role="group" aria-label="Radial profile quantity">
-                  <button type="button" class="ms-seg-btn active" data-radial-metric="ne">${formatMathHtml('n_e')}</button>
-                  <button type="button" class="ms-seg-btn" data-radial-metric="T">${formatMathHtml('T')}</button>
-                  <button type="button" class="ms-seg-btn" data-radial-metric="K">${formatMathHtml('K')}</button>
-                  <button type="button" class="ms-seg-btn" data-radial-metric="Z">${formatMathHtml('Z')}</button>
+                  <button type="button" class="ms-seg-btn active" aria-pressed="true" data-radial-metric="ne">${formatMathHtml('n_e')}</button>
+                  <button type="button" class="ms-seg-btn" aria-pressed="false" data-radial-metric="T">${formatMathHtml('T')}</button>
+                  <button type="button" class="ms-seg-btn" aria-pressed="false" data-radial-metric="K">${formatMathHtml('K')}</button>
+                  <button type="button" class="ms-seg-btn" aria-pressed="false" data-radial-metric="Z">${formatMathHtml('Z')}</button>
                 </div>
               </div>
               <div class="ms-diag-canvas-wrap">
@@ -760,8 +861,8 @@ export class MultiSimCompareModal {
               <div class="ms-diag-head">
                 <span class="ms-diag-title" data-slot="ms-bottom-title">${formatMathHtml('n_H–T Phase-Space Δ (A − B)')}</span>
                 <div class="ms-seg" role="group" aria-label="Secondary discrepancy view">
-                  <button type="button" class="ms-seg-btn active" data-bottom-tab="phase">${formatMathHtml('n_H–T Δ')}</button>
-                  <button type="button" class="ms-seg-btn" data-bottom-tab="covering">${formatMathHtml('f_c(b)')}</button>
+                  <button type="button" class="ms-seg-btn active" aria-pressed="true" data-bottom-tab="phase">${formatMathHtml('n_H–T Δ')}</button>
+                  <button type="button" class="ms-seg-btn" aria-pressed="false" data-bottom-tab="covering">${formatMathHtml('f_c(b)')}</button>
                 </div>
               </div>
               <div class="ms-diag-canvas-wrap">
@@ -789,13 +890,19 @@ export class MultiSimCompareModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
+    this.elEventsAbort?.abort();
+    const ac = new AbortController();
+    this.elEventsAbort = ac;
+    const listenerOpts = { signal: ac.signal };
+
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => {
+      if (!this.disposed) {
         this.close();
       }
     });
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close(), listenerOpts);
 
     this.presetSelectEl.addEventListener('change', () => {
       const preset = MASS_MATCHED_PRESETS.find((p) => p.id === this.presetSelectEl.value);
@@ -809,13 +916,15 @@ export class MultiSimCompareModal {
       this.view = preset.defaultView;
       this.syncControlSelections();
       void this.fetchComparison();
-    });
+    }, listenerOpts);
 
     this.fieldSelectEl.addEventListener('change', () => {
+      const candidate = this.fieldSelectEl.value;
+      if (!FIELD_OPTIONS.some((f) => f.id === candidate)) return;
       uisfx.play('select');
-      this.field = this.fieldSelectEl.value as CompareFieldId;
+      this.field = candidate as CompareFieldId;
       void this.fetchComparison();
-    });
+    }, listenerOpts);
 
     this.simASelectEl.addEventListener('change', () => {
       const found = this.pickerObjects.find((o) => o.id === this.simASelectEl.value);
@@ -823,7 +932,7 @@ export class MultiSimCompareModal {
       uisfx.play('select');
       this.simA = { ...found };
       void this.fetchComparison();
-    });
+    }, listenerOpts);
 
     this.simBSelectEl.addEventListener('change', () => {
       const found = this.pickerObjects.find((o) => o.id === this.simBSelectEl.value);
@@ -831,87 +940,95 @@ export class MultiSimCompareModal {
       uisfx.play('select');
       this.simB = { ...found };
       void this.fetchComparison();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="swap-sims"]')?.addEventListener('click', () => {
       uisfx.play('click');
       const tmp = this.simA;
       this.simA = this.simB;
       this.simB = tmp;
-      this.simASelectEl.value = this.simA.id;
-      this.simBSelectEl.value = this.simB.id;
+      this.syncControlSelections();
       void this.fetchComparison();
-    });
+    }, listenerOpts);
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-scale-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.dataset.scaleMode as CompareScaleModeId;
-        if (this.scaleMode === mode) return;
+        if ((mode !== 'virial' && mode !== 'physical') || this.scaleMode === mode) return;
         uisfx.play('select');
         this.scaleMode = mode;
         this.syncControlSelections();
         void this.fetchComparison();
-      });
+      }, listenerOpts);
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-view-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const v = btn.dataset.viewMode as CompareViewId;
-        if (this.view === v) return;
+        if ((v !== 'face_on' && v !== 'edge_on' && v !== 'iso') || this.view === v) return;
         uisfx.play('select');
         this.view = v;
         this.syncControlSelections();
         void this.fetchComparison();
-      });
+      }, listenerOpts);
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-display-mode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const m = btn.dataset.displayMode as ViewportDisplayMode;
-        if (this.displayMode === m) return;
+        if (
+          (m !== 'side_by_side' && m !== 'split_curtain' && m !== 'blink' && m !== 'residual') ||
+          this.displayMode === m
+        ) {
+          return;
+        }
         uisfx.play('select');
         this.displayMode = m;
         this.syncControlSelections();
         this.syncBlinkTimer();
         this.drawStage();
-      });
+      }, listenerOpts);
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-radial-metric]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const r = btn.dataset.radialMetric as RadialMetricId;
-        if (this.radialMetric === r) return;
+        if ((r !== 'ne' && r !== 'T' && r !== 'K' && r !== 'Z') || this.radialMetric === r) return;
         uisfx.play('select');
         this.radialMetric = r;
         this.syncControlSelections();
         this.drawRadialProfiles();
-      });
+      }, listenerOpts);
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-bottom-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const t = btn.dataset.bottomTab as BottomDiagTabId;
-        if (this.bottomTab === t) return;
+        if ((t !== 'phase' && t !== 'covering') || this.bottomTab === t) return;
         uisfx.play('select');
         this.bottomTab = t;
         this.syncControlSelections();
         this.drawBottomDiagnostic();
-      });
+      }, listenerOpts);
     });
 
     this.el.querySelector('[data-action="toggle-lock-cam"]')?.addEventListener('click', (e) => {
       uisfx.play('click');
       this.lockCamera = !this.lockCamera;
-      (e.currentTarget as HTMLElement).classList.toggle('active', this.lockCamera);
-    });
+      const btn = e.currentTarget as HTMLElement;
+      btn.classList.toggle('active', this.lockCamera);
+      btn.setAttribute('aria-pressed', String(this.lockCamera));
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="toggle-lock-bounds"]')?.addEventListener('click', (e) => {
       uisfx.play('click');
       this.lockBounds = !this.lockBounds;
-      (e.currentTarget as HTMLElement).classList.toggle('active', this.lockBounds);
+      const btn = e.currentTarget as HTMLElement;
+      btn.classList.toggle('active', this.lockBounds);
+      btn.setAttribute('aria-pressed', String(this.lockBounds));
       this.offscreenKey = '';
       this.drawStage();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="reset-zoom"]')?.addEventListener('click', () => {
       uisfx.play('click');
@@ -919,9 +1036,9 @@ export class MultiSimCompareModal {
       this.panX = 0.0;
       this.panY = 0.0;
       this.curtainFrac = 0.5;
-      this.zoomReadoutEl.textContent = '1.0x';
+      if (this.zoomReadoutEl) this.zoomReadoutEl.textContent = '1.0x';
       this.drawStage();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="blink-toggle"]')?.addEventListener('click', (e) => {
       uisfx.play('click');
@@ -929,80 +1046,99 @@ export class MultiSimCompareModal {
       const btn = e.currentTarget as HTMLButtonElement;
       btn.textContent = this.blinkPlaying ? 'Pause' : 'Play';
       btn.classList.toggle('active', this.blinkPlaying);
+      btn.setAttribute('aria-pressed', String(this.blinkPlaying));
       this.syncBlinkTimer();
-    });
+    }, listenerOpts);
 
     this.el.querySelector('[data-action="blink-flip"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.blinkShowB = !this.blinkShowB;
       this.drawStage();
-    });
+    }, listenerOpts);
 
-    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => this.exportCsv());
-    this.el.querySelector('[data-action="copy-latex"]')?.addEventListener('click', () => void this.copyLatex());
-    this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => this.exportPng());
+    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => this.exportCsv(), listenerOpts);
+    this.el.querySelector('[data-action="copy-latex"]')?.addEventListener('click', () => void this.copyLatex(), listenerOpts);
+    this.el.querySelector('[data-action="export-png"]')?.addEventListener('click', () => this.exportPng(), listenerOpts);
 
     // Synchronized interactive zoom/pan/curtain/hover on the stage canvas
     this.stageCanvasEl.addEventListener('wheel', (e) => {
-      if (!this.data) return;
+      if (!this.data || this.disposed || !Number.isFinite(e.deltaY)) return;
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
-      this.zoom = Math.max(1.0, Math.min(4.5, this.zoom * factor));
+      this.zoom = Math.max(1.0, Math.min(4.5, (Number.isFinite(this.zoom) ? this.zoom : 1.0) * factor));
       if (this.zoom <= 1.01) {
         this.zoom = 1.0;
         this.panX = 0;
         this.panY = 0;
       } else {
         const maxPan = 0.5 * (1 - 1 / this.zoom);
-        this.panX = Math.max(-maxPan, Math.min(maxPan, this.panX));
-        this.panY = Math.max(-maxPan, Math.min(maxPan, this.panY));
+        this.panX = Math.max(-maxPan, Math.min(maxPan, Number.isFinite(this.panX) ? this.panX : 0));
+        this.panY = Math.max(-maxPan, Math.min(maxPan, Number.isFinite(this.panY) ? this.panY : 0));
       }
-      this.zoomReadoutEl.textContent = `${this.zoom.toFixed(1)}x`;
+      if (this.zoomReadoutEl) this.zoomReadoutEl.textContent = `${this.zoom.toFixed(1)}x`;
       this.drawStage();
-    }, { passive: false });
+    }, { passive: false, signal: ac.signal });
 
     this.stageCanvasEl.addEventListener('pointerdown', (e) => {
-      if (!this.data) return;
+      if (!this.data || this.disposed || (typeof e.button === 'number' && e.button !== 0)) return;
       const rect = this.stageCanvasEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
       const boxes = this.computeViewportBoxes(rect.width, rect.height);
+      const capturePointer = () => {
+        try {
+          if (typeof this.stageCanvasEl.setPointerCapture === 'function') {
+            this.stageCanvasEl.setPointerCapture(e.pointerId);
+          }
+        } catch {
+          // Synthetic/headless pointer events may not support pointer capture
+        }
+      };
       if (this.displayMode === 'split_curtain' && boxes.length >= 1) {
         const mainBox = boxes[0];
         const curtainX = mainBox.x + mainBox.size * this.curtainFrac;
         if (Math.abs(mx - curtainX) <= 18 && my >= mainBox.y && my <= mainBox.y + mainBox.size) {
           this.draggingCurtain = true;
-          this.stageCanvasEl.setPointerCapture(e.pointerId);
+          capturePointer();
           return;
         }
       }
       this.draggingViewport = true;
       this.dragStart = { x: mx, y: my, panX: this.panX, panY: this.panY };
-      this.stageCanvasEl.setPointerCapture(e.pointerId);
-    });
+      capturePointer();
+    }, listenerOpts);
 
     this.stageCanvasEl.addEventListener('pointermove', (e) => {
-      if (!this.data) return;
+      if (!this.data || this.disposed) return;
       const rect = this.stageCanvasEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
       const boxes = this.computeViewportBoxes(rect.width, rect.height);
 
       if (this.draggingCurtain && boxes.length >= 1) {
         const b = boxes[0];
-        this.curtainFrac = Math.max(0.05, Math.min(0.95, (mx - b.x) / b.size));
+        if (b.size > 0) {
+          const frac = (mx - b.x) / b.size;
+          if (Number.isFinite(frac)) {
+            this.curtainFrac = Math.max(0.05, Math.min(0.95, frac));
+          }
+        }
         this.drawStage();
         return;
       }
 
       if (this.draggingViewport && boxes.length >= 1) {
         const refSize = boxes[0].size;
-        if (this.zoom > 1.01) {
+        if (this.zoom > 1.01 && refSize > 0) {
           const dxNorm = (mx - this.dragStart.x) / (refSize * this.zoom);
           const dyNorm = (my - this.dragStart.y) / (refSize * this.zoom);
-          const maxPan = 0.5 * (1 - 1 / this.zoom);
-          this.panX = Math.max(-maxPan, Math.min(maxPan, this.dragStart.panX - dxNorm));
-          this.panY = Math.max(-maxPan, Math.min(maxPan, this.dragStart.panY - dyNorm));
+          if (Number.isFinite(dxNorm) && Number.isFinite(dyNorm)) {
+            const maxPan = 0.5 * (1 - 1 / this.zoom);
+            this.panX = Math.max(-maxPan, Math.min(maxPan, this.dragStart.panX - dxNorm));
+            this.panY = Math.max(-maxPan, Math.min(maxPan, this.dragStart.panY - dyNorm));
+          }
           this.drawStage();
         }
         return;
@@ -1011,12 +1147,13 @@ export class MultiSimCompareModal {
       // Synchronized crosshair hover across any panel
       let hit: { nx: number; ny: number } | null = null;
       for (const box of boxes) {
+        if (box.size <= 0) continue;
         if (mx >= box.x && mx <= box.x + box.size && my >= box.y && my <= box.y + box.size) {
           const uBox = (mx - box.x) / box.size;
           const vBox = (my - box.y) / box.size;
           const nx = 0.5 + this.panX + (uBox - 0.5) / this.zoom;
           const ny = 0.5 + this.panY + (vBox - 0.5) / this.zoom;
-          if (nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) {
+          if (Number.isFinite(nx) && Number.isFinite(ny) && nx >= 0 && nx <= 1 && ny >= 0 && ny <= 1) {
             hit = { nx, ny };
           }
           break;
@@ -1025,60 +1162,117 @@ export class MultiSimCompareModal {
       this.hoverNorm = hit;
       this.updateHoverReadout();
       this.drawStage();
-    });
+    }, listenerOpts);
 
     const endDrag = () => {
       this.draggingViewport = false;
       this.draggingCurtain = false;
     };
-    this.stageCanvasEl.addEventListener('pointerup', endDrag);
-    this.stageCanvasEl.addEventListener('pointercancel', endDrag);
+    this.stageCanvasEl.addEventListener('pointerup', endDrag, listenerOpts);
+    this.stageCanvasEl.addEventListener('pointercancel', endDrag, listenerOpts);
     this.stageCanvasEl.addEventListener('pointerleave', () => {
       this.hoverNorm = null;
       this.updateHoverReadout();
       this.drawStage();
-    });
+    }, listenerOpts);
+  }
+
+  private refreshPickerOptions(): void {
+    const next = buildCuratedPickerObjects();
+    const have = new Set(next.map((o) => o.id));
+    if (!have.has(this.simA.id)) next.push(this.simA);
+    if (!have.has(this.simB.id)) next.push(this.simB);
+    this.pickerObjects = next;
+    if (this.simASelectEl) this.simASelectEl.innerHTML = this.buildObjectOptionsHtml(this.simA.id);
+    if (this.simBSelectEl) this.simBSelectEl.innerHTML = this.buildObjectOptionsHtml(this.simB.id);
   }
 
   private syncControlSelections(): void {
-    this.presetSelectEl.value = this.selectedPresetId;
-    this.fieldSelectEl.value = this.field;
-    this.simASelectEl.value = this.simA.id;
-    this.simBSelectEl.value = this.simB.id;
+    if (this.presetSelectEl) this.presetSelectEl.value = this.selectedPresetId;
+    if (this.fieldSelectEl) this.fieldSelectEl.value = this.field;
+    if (this.simASelectEl) {
+      if (this.pickerObjects.some((o) => o.id === this.simA.id)) {
+        this.simASelectEl.value = this.simA.id;
+      }
+    }
+    if (this.simBSelectEl) {
+      if (this.pickerObjects.some((o) => o.id === this.simB.id)) {
+        this.simBSelectEl.value = this.simB.id;
+      }
+    }
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-scale-mode]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.scaleMode === this.scaleMode);
+      const active = b.dataset.scaleMode === this.scaleMode;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
     this.el.querySelectorAll<HTMLButtonElement>('[data-view-mode]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.viewMode === this.view);
+      const active = b.dataset.viewMode === this.view;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
     this.el.querySelectorAll<HTMLButtonElement>('[data-display-mode]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.displayMode === this.displayMode);
+      const active = b.dataset.displayMode === this.displayMode;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
     this.el.querySelectorAll<HTMLButtonElement>('[data-radial-metric]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.radialMetric === this.radialMetric);
+      const active = b.dataset.radialMetric === this.radialMetric;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
     this.el.querySelectorAll<HTMLButtonElement>('[data-bottom-tab]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.bottomTab === this.bottomTab);
+      const active = b.dataset.bottomTab === this.bottomTab;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
 
-    this.blinkControlsEl.style.display = this.displayMode === 'blink' ? 'inline-flex' : 'none';
-    this.bottomTitleEl.innerHTML =
-      this.bottomTab === 'phase'
-        ? formatMathHtml('n_H–T Phase-Space Δ (A − B)')
-        : formatMathHtml('Ion Covering Fraction f_c(b/R_200c)');
+    if (this.blinkControlsEl) {
+      this.blinkControlsEl.style.display = this.displayMode === 'blink' ? 'inline-flex' : 'none';
+    }
+    if (this.bottomTitleEl) {
+      this.bottomTitleEl.innerHTML =
+        this.bottomTab === 'phase'
+          ? formatMathHtml('n_H–T Phase-Space Δ (A − B)')
+          : formatMathHtml('Ion Covering Fraction f_c(b/R_200c)');
+    }
+  }
+
+  private clearBlinkTimer(): void {
+    if (this.blinkTimer !== null) {
+      if (typeof window !== 'undefined' && typeof window.clearInterval === 'function') {
+        window.clearInterval(this.blinkTimer);
+      } else {
+        clearInterval(this.blinkTimer);
+      }
+      this.blinkTimer = null;
+    }
   }
 
   private syncBlinkTimer(): void {
-    if (this.blinkTimer !== null) {
-      window.clearInterval(this.blinkTimer);
-      this.blinkTimer = null;
+    this.clearBlinkTimer();
+    if (!this.disposed && this.openState && this.displayMode === 'blink' && this.blinkPlaying) {
+      if (typeof window !== 'undefined' && typeof window.setInterval === 'function') {
+        this.blinkTimer = window.setInterval(() => {
+          if (this.disposed || !this.openState) {
+            this.clearBlinkTimer();
+            return;
+          }
+          this.blinkShowB = !this.blinkShowB;
+          this.drawStage();
+        }, 900);
+      }
     }
-    if (this.openState && this.displayMode === 'blink' && this.blinkPlaying) {
-      this.blinkTimer = window.setInterval(() => {
-        this.blinkShowB = !this.blinkShowB;
-        this.drawStage();
-      }, 900);
+  }
+
+  private cancelScheduledFrames(): void {
+    if (this.drawRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.drawRafId);
+      this.drawRafId = null;
+    }
+    if (this.focusRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') cancelAnimationFrame(this.focusRafId);
+      this.focusRafId = null;
     }
   }
 
@@ -1087,8 +1281,8 @@ export class MultiSimCompareModal {
   }
 
   open(initialPresetId?: string): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (initialPresetId) {
+    if (this.disposed) return;
+    if (typeof initialPresetId === 'string' && initialPresetId.length > 0) {
       const p = MASS_MATCHED_PRESETS.find((x) => x.id === initialPresetId);
       if (p) {
         this.selectedPresetId = p.id;
@@ -1099,51 +1293,73 @@ export class MultiSimCompareModal {
         this.view = p.defaultView;
       }
     }
+    this.cancelScheduledFrames();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate({
+      focusFirst: false,
+    });
     uisfx.play('popover-open');
     if (!isFullCatalogLoaded()) {
-      void ensureFullCatalogLoaded().then(() => {
-        if (this.openState) {
+      void ensureFullCatalogLoaded()
+        .then(() => {
+          if (this.disposed || !this.openState) return;
+          this.refreshPickerOptions();
           this.syncControlSelections();
           this.drawAllCanvases();
-        }
-      });
+        })
+        .catch(() => {
+          // Offline / chunk load failure keeps curated seed picker intact
+        });
     }
     this.syncControlSelections();
     this.syncBlinkTimer();
 
     if (!this.ro && typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
-        if (this.openState) this.drawAllCanvases();
+        if (!this.disposed && this.openState) this.drawAllCanvases();
       });
       this.ro.observe(this.el);
     }
 
     if (!this.data) {
       void this.fetchComparison();
+    } else if (typeof requestAnimationFrame === 'function') {
+      this.drawRafId = requestAnimationFrame(() => {
+        this.drawRafId = null;
+        if (!this.disposed && this.openState) this.drawAllCanvases();
+      });
     } else {
-      requestAnimationFrame(() => this.drawAllCanvases());
+      this.drawAllCanvases();
     }
-    requestAnimationFrame(() => {
-      this.el.querySelector<HTMLElement>('[data-multisim-compare-dialog]')?.focus();
-    });
+
+    const focusDialog = () => {
+      this.focusRafId = null;
+      if (this.disposed || !this.openState) return;
+      safeFocusEl(this.el.querySelector<HTMLElement>('[data-multisim-compare-dialog]'));
+    };
+    if (typeof requestAnimationFrame === 'function') {
+      this.focusRafId = requestAnimationFrame(focusDialog);
+    } else {
+      focusDialog();
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
+    this.cancelScheduledFrames();
+    this.draggingViewport = false;
+    this.draggingCurtain = false;
+    this.hoverNorm = null;
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.reqSeq += 1;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.clearBlinkTimer();
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    if (this.blinkTimer !== null) {
-      window.clearInterval(this.blinkTimer);
-      this.blinkTimer = null;
-    }
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
@@ -1151,21 +1367,37 @@ export class MultiSimCompareModal {
   }
 
   destroy(): void {
+    this.close({ silent: true });
+    this.disposed = true;
+    this.cancelScheduledFrames();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.abortCtrl?.abort();
-    if (this.blinkTimer !== null) window.clearInterval(this.blinkTimer);
+    this.abortCtrl = null;
+    this.clearBlinkTimer();
+    this.elEventsAbort?.abort();
+    this.elEventsAbort = null;
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
     this.ro?.disconnect();
+    this.ro = null;
     this.unsubStore?.();
+    this.unsubStore = null;
+    this.offscreenA = null;
+    this.offscreenB = null;
+    this.offscreenDelta = null;
+    this.offscreenKey = '';
+    this.el.remove();
   }
 
   private async fetchComparison(): Promise<void> {
+    if (this.disposed || !this.openState) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
 
-    this.statusEl.textContent = 'Computing 128x128…';
+    if (this.statusEl) this.statusEl.textContent = 'Computing 128x128…';
     try {
       const resp = await fetch(`${API_BASE}/api/compare/multisim`, {
         method: 'POST',
@@ -1183,24 +1415,32 @@ export class MultiSimCompareModal {
           phase_bins: 48,
         }),
       });
-      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
+      if (seq !== this.reqSeq || this.disposed || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
-        const text = await resp.text();
-        throw new Error(`HTTP ${resp.status}: ${text.slice(0, 140)}`);
+        const text = await resp.text().catch(() => '');
+        const safeSnippet = text.replace(/\s+/g, ' ').trim().slice(0, 140);
+        throw new Error(safeSnippet ? `HTTP ${resp.status}: ${safeSnippet}` : `HTTP ${resp.status}`);
       }
-      const payload = (await resp.json()) as MultiSimCompareResponse;
-      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
+      const rawPayload: unknown = await resp.json();
+      if (seq !== this.reqSeq || this.disposed || !this.openState || ctrl.signal.aborted) return;
+      if (!isValidCompareResponse(rawPayload)) {
+        throw new Error('Malformed comparison response');
+      }
+      const payload = rawPayload;
       this.data = payload;
       this.offscreenKey = '';
-      this.statusEl.textContent = `${payload.grid_size}x${payload.grid_size}, ${payload.elapsed_ms.toFixed(0)} ms`;
+      const elapsedMs = finiteOr(payload.elapsed_ms, 0);
+      if (this.statusEl) {
+        this.statusEl.textContent = `${payload.grid_size}x${payload.grid_size}, ${Math.max(0, elapsedMs).toFixed(0)} ms`;
+      }
       this.renderScorecard();
       this.updateHoverReadout();
       this.drawAllCanvases();
     } catch (err) {
       if (ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
-      if (seq !== this.reqSeq || !this.openState) return;
-      this.statusEl.textContent = 'Error';
-      this.opts.onNotify?.('Multi-Sim Comparison failed', String(err));
+      if (seq !== this.reqSeq || this.disposed || !this.openState) return;
+      if (this.statusEl) this.statusEl.textContent = 'Error';
+      this.opts.onNotify?.('Multi-Sim Comparison failed', sanitizeNotifyError(err));
     }
   }
 
@@ -1216,28 +1456,32 @@ export class MultiSimCompareModal {
     }
     this.offscreenKey = key;
     const stops = colormapForField(this.field, cvd);
-    const loA = this.lockBounds ? d.shared_min : d.a_min;
-    const hiA = this.lockBounds ? d.shared_max : d.a_max;
-    const loB = this.lockBounds ? d.shared_min : d.b_min;
-    const hiB = this.lockBounds ? d.shared_max : d.b_max;
+    const sharedMin = finiteOr(d.shared_min, 0);
+    const sharedMax = finiteOr(d.shared_max, sharedMin + 1);
+    const loA = this.lockBounds ? sharedMin : finiteOr(d.a_min, sharedMin);
+    const hiA = this.lockBounds ? sharedMax : finiteOr(d.a_max, sharedMax);
+    const loB = this.lockBounds ? sharedMin : finiteOr(d.b_min, sharedMin);
+    const hiB = this.lockBounds ? sharedMax : finiteOr(d.b_max, sharedMax);
     this.offscreenA = renderFloatMapToOffscreen(d.map_a, d.grid_size, loA, hiA, stops);
     this.offscreenB = renderFloatMapToOffscreen(d.map_b, d.grid_size, loB, hiB, stops);
     const divStops = isLight ? CMAP_DIVERGING : CMAP_DIVERGING_DARK;
+    // Use symmetric positive range so Delta = 0 (null test) maps to neutral midpoint 0.5
+    const resAbs = finitePositiveOr(d.residual_abs_max, 1.0);
     this.offscreenDelta = renderFloatMapToOffscreen(
       d.residual_map,
       d.grid_size,
-      -d.residual_abs_max,
-      d.residual_abs_max,
+      -resAbs,
+      resAbs,
       divStops,
     );
   }
 
   private renderScorecard(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.scorecardEl) return;
     const sc = d.scorecard;
-    const simALabel = escapeMathHtml(d.sim_a.suite);
-    const simBLabel = escapeMathHtml(d.sim_b.suite);
+    const simALabel = escapeMathHtml(d.sim_a.suite ?? '');
+    const simBLabel = escapeMathHtml(d.sim_b.suite ?? '');
 
     const kpiHtml = [
       {
@@ -1267,7 +1511,7 @@ export class MultiSimCompareModal {
       },
       {
         label: '<em>f</em><sub>cool</sub> (A vs B)',
-        val: `${(sc.f_cool_a * 100).toFixed(0)}% vs ${(sc.f_cool_b * 100).toFixed(0)}%`,
+        val: `${fmtPct(sc.f_cool_a)} vs ${fmtPct(sc.f_cool_b)}`,
         sub: `${simALabel} vs ${simBLabel}`,
       },
     ]
@@ -1287,33 +1531,37 @@ export class MultiSimCompareModal {
 
   private updateHoverReadout(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.readoutEl) return;
     if (!this.hoverNorm) {
       const aM = fmtLogMass(d.sim_a.m200c_msun);
       const bM = fmtLogMass(d.sim_b.m200c_msun);
+      const aR = fmtFixed(d.sim_a.r200c_kpc, 0);
+      const bR = fmtFixed(d.sim_b.r200c_kpc, 0);
       this.readoutEl.innerHTML =
-        `<span class="ms-dot-a"></span> ${escapeMathHtml(d.sim_a.name)} (${formatMathHtml(`log M_200c=${aM}`)}, ${d.sim_a.r200c_kpc.toFixed(0)} kpc)` +
-        ` <span class="ms-readout-sep">|</span> ` +
-        `<span class="ms-dot-b"></span> ${escapeMathHtml(d.sim_b.name)} (${formatMathHtml(`log M_200c=${bM}`)}, ${d.sim_b.r200c_kpc.toFixed(0)} kpc)`;
+        `<span class="ms-dot-a" aria-hidden="true"></span> ${escapeMathHtml(d.sim_a.name ?? d.sim_a.id)} (${formatMathHtml(`log M_200c=${aM}`)}, ${aR} kpc)` +
+        ` <span class="ms-readout-sep" aria-hidden="true"></span> ` +
+        `<span class="ms-dot-b" aria-hidden="true"></span> ${escapeMathHtml(d.sim_b.name ?? d.sim_b.id)} (${formatMathHtml(`log M_200c=${bM}`)}, ${bR} kpc)`;
       return;
     }
 
-    const px = Math.min(d.grid_size - 1, Math.max(0, Math.floor(this.hoverNorm.nx * d.grid_size)));
-    const py = Math.min(d.grid_size - 1, Math.max(0, Math.floor(this.hoverNorm.ny * d.grid_size)));
-    const idx = py * d.grid_size + px;
-    const u = -d.half_extent + (this.hoverNorm.nx) * 2 * d.half_extent;
-    const v = d.half_extent - (this.hoverNorm.ny) * 2 * d.half_extent;
-    const valA = d.map_a[idx] ?? 0;
-    const valB = d.map_b[idx] ?? 0;
-    const res = d.residual_map[idx] ?? 0;
+    const gs = Math.max(1, Math.min(MAX_OFFSCREEN_GRID, Math.floor(finitePositiveOr(d.grid_size, 1))));
+    const halfExtent = finitePositiveOr(d.half_extent, 1.0);
+    const px = Math.min(gs - 1, Math.max(0, Math.floor(this.hoverNorm.nx * gs)));
+    const py = Math.min(gs - 1, Math.max(0, Math.floor(this.hoverNorm.ny * gs)));
+    const idx = py * gs + px;
+    const u = -halfExtent + this.hoverNorm.nx * 2 * halfExtent;
+    const v = halfExtent - this.hoverNorm.ny * 2 * halfExtent;
+    const valA = d.map_a[idx] ?? Number.NaN;
+    const valB = d.map_b[idx] ?? Number.NaN;
+    const res = d.residual_map[idx] ?? Number.NaN;
     const unit = d.scale_mode === 'virial' ? 'R_200c' : 'kpc';
     this.readoutEl.innerHTML =
       `(${fmtFixed(u, 2)}, ${fmtFixed(v, 2)}) ${formatMathHtml(unit)} ` +
-      `<span class="ms-readout-sep">|</span> ` +
+      `<span class="ms-readout-sep" aria-hidden="true"></span> ` +
       `<strong class="ms-txt-a">A:</strong> ${fmtFixed(valA, 2)} ` +
-      `<span class="ms-readout-sep">|</span> ` +
+      `<span class="ms-readout-sep" aria-hidden="true"></span> ` +
       `<strong class="ms-txt-b">B:</strong> ${fmtFixed(valB, 2)} ` +
-      `<span class="ms-readout-sep">|</span> ` +
+      `<span class="ms-readout-sep" aria-hidden="true"></span> ` +
       `<strong>${formatMathHtml('Δ(A−B)')}:</strong> ${fmtSigned(res, 2)} dex`;
   }
 
@@ -1407,9 +1655,12 @@ export class MultiSimCompareModal {
 
     this.ensureOffscreens();
     const boxes = this.computeViewportBoxes(w, h);
-    const gs = d.grid_size;
-    const srcW = gs / this.zoom;
-    const srcH = gs / this.zoom;
+    if (boxes.length === 0) return;
+    const gs = Math.max(1, Math.min(MAX_OFFSCREEN_GRID, Math.floor(finitePositiveOr(d.grid_size, 1))));
+    const halfExtent = finitePositiveOr(d.half_extent, 1.0);
+    const safeZoom = Math.max(1.0, Math.min(4.5, finitePositiveOr(this.zoom, 1.0)));
+    const srcW = gs / safeZoom;
+    const srcH = gs / safeZoom;
     const srcX = Math.max(0, Math.min(gs - srcW, (0.5 + this.panX) * gs - srcW * 0.5));
     const srcY = Math.max(0, Math.min(gs - srcH, (0.5 + this.panY) * gs - srcH * 0.5));
 
@@ -1474,15 +1725,15 @@ export class MultiSimCompareModal {
         d.scale_mode === 'virial'
           ? 1.0
           : box.kind === 'B'
-            ? d.sim_b.r200c_kpc
-            : d.sim_a.r200c_kpc;
-      const ringRadiusFrac = (r200RingUnits / (2 * d.half_extent)) * this.zoom;
-      const cxNorm = 0.5 - this.panX * this.zoom;
-      const cyNorm = 0.5 - this.panY * this.zoom;
+            ? finiteOr(d.sim_b.r200c_kpc, 0)
+            : finiteOr(d.sim_a.r200c_kpc, 0);
+      const ringRadiusFrac = r200RingUnits > 0 ? (r200RingUnits / (2 * halfExtent)) * safeZoom : 0;
+      const cxNorm = 0.5 - this.panX * safeZoom;
+      const cyNorm = 0.5 - this.panY * safeZoom;
       const cxPx = box.x + cxNorm * box.size;
       const cyPx = box.y + cyNorm * box.size;
       const rPx = ringRadiusFrac * box.size;
-      if (rPx > 12 && rPx < box.size * 1.4) {
+      if (Number.isFinite(rPx) && rPx > 12 && rPx < box.size * 1.4) {
         ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
         ctx.lineWidth = 1;
         ctx.setLineDash([4, 4]);
@@ -1494,8 +1745,8 @@ export class MultiSimCompareModal {
 
       // Synchronized crosshair
       if (this.hoverNorm) {
-        const hx = box.x + (0.5 + (this.hoverNorm.nx - 0.5 - this.panX) * this.zoom) * box.size;
-        const hy = box.y + (0.5 + (this.hoverNorm.ny - 0.5 - this.panY) * this.zoom) * box.size;
+        const hx = box.x + (0.5 + (this.hoverNorm.nx - 0.5 - this.panX) * safeZoom) * box.size;
+        const hy = box.y + (0.5 + (this.hoverNorm.ny - 0.5 - this.panY) * safeZoom) * box.size;
         if (hx >= box.x && hx <= box.x + box.size && hy >= box.y && hy <= box.y + box.size) {
           ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
           ctx.lineWidth = 1;
@@ -1538,8 +1789,8 @@ export class MultiSimCompareModal {
       ctx.fillText(pillText, box.x + 12, box.y + 15.5, box.size - 22);
 
       // Scalebar bottom-left
-      const barUnits = d.scale_mode === 'virial' ? 0.5 : Math.round((d.half_extent * 0.5) / 10) * 10 || 50;
-      const barPx = Math.max(20, (barUnits / (2 * d.half_extent)) * this.zoom * box.size);
+      const barUnits = d.scale_mode === 'virial' ? 0.5 : Math.round((halfExtent * 0.5) / 10) * 10 || 50;
+      const barPx = Math.max(20, (barUnits / (2 * halfExtent)) * safeZoom * box.size);
       if (barPx < box.size * 0.55) {
         const bx = box.x + 10;
         const by = box.y + box.size - 12;
@@ -1597,10 +1848,11 @@ export class MultiSimCompareModal {
       hiTxt: string,
       title: string,
     ) => {
-      if (width < 60) return;
+      if (width < 60 || stops.length === 0) return;
       const grad = ctx.createLinearGradient(x, 0, x + width, 0);
+      const denom = Math.max(1, stops.length - 1);
       stops.forEach((s, idx) => {
-        grad.addColorStop(idx / (stops.length - 1), `rgb(${s[0]},${s[1]},${s[2]})`);
+        grad.addColorStop(stops.length === 1 ? 0 : idx / denom, `rgb(${s[0]},${s[1]},${s[2]})`);
       });
       ctx.fillStyle = grad;
       ctx.fillRect(x, cbY, width, cbH);
@@ -1633,22 +1885,27 @@ export class MultiSimCompareModal {
     const totalBarsW = halfW * 2 + barGap;
     const startX = Math.floor((w - totalBarsW) * 0.5);
 
+    const sharedMin = finiteOr(d.shared_min, 0);
+    const sharedMax = finiteOr(d.shared_max, sharedMin + 1);
+    const resAbs = finitePositiveOr(d.residual_abs_max, 0);
+    const resAbsLabel = fmtFixed(resAbs, 1);
+
     drawColorbar(
       startX,
       halfW,
       stopsField,
-      fmtFixed(d.shared_min, 1),
-      fmtFixed(0.5 * (d.shared_min + d.shared_max), 1),
-      fmtFixed(d.shared_max, 1),
+      fmtFixed(sharedMin, 1),
+      fmtFixed(0.5 * (sharedMin + sharedMax), 1),
+      fmtFixed(sharedMax, 1),
       `${d.field_label} ${this.lockBounds ? '(Locked)' : '(Auto)'}`,
     );
     drawColorbar(
       startX + halfW + barGap,
       halfW,
       divStops,
-      `−${d.residual_abs_max.toFixed(1)} (B > A)`,
+      `−${resAbsLabel} (B > A)`,
       '0.0',
-      `+${d.residual_abs_max.toFixed(1)} (A > B)`,
+      `+${resAbsLabel} (A > B)`,
       'Signed Residual Δ = log₁₀(A) − log₁₀(B) [dex]',
     );
 
@@ -1694,16 +1951,22 @@ export class MultiSimCompareModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.radial_profiles.length === 0) return;
+    if (!d || !Array.isArray(d.radial_profiles) || d.radial_profiles.length === 0) return;
 
     const pad = { l: 46, r: 14, t: 14, b: 34 };
     const pw = Math.max(40, w - pad.l - pad.r);
     const ph = Math.max(40, h - pad.t - pad.b);
 
     const bins = d.radial_profiles;
-    const xs = bins.map((b) => Math.log10(Math.max(0.02, b.r_over_r200)));
-    const xMin = Math.min(...xs);
-    const xMax = Math.max(...xs);
+    const xs = bins.map((b) => Math.log10(Math.max(0.02, finitePositiveOr(b.r_over_r200, 0.02))));
+    const xBounds = arrayFiniteMinMax(xs);
+    if (!xBounds) return;
+    let xMin = xBounds.min;
+    let xMax = xBounds.max;
+    if (xMax <= xMin) {
+      xMin -= 0.1;
+      xMax += 0.1;
+    }
 
     const getSeries = (b: MatchedRadialBin): [number, number] => {
       switch (this.radialMetric) {
@@ -1720,8 +1983,11 @@ export class MultiSimCompareModal {
 
     const ya = bins.map((b) => getSeries(b)[0]);
     const yb = bins.map((b) => getSeries(b)[1]);
-    let yMin = Math.min(...ya, ...yb);
-    let yMax = Math.max(...ya, ...yb);
+    const yBoundsA = arrayFiniteMinMax(ya);
+    const yBoundsB = arrayFiniteMinMax(yb);
+    if (!yBoundsA && !yBoundsB) return;
+    let yMin = Math.min(yBoundsA ? yBoundsA.min : Infinity, yBoundsB ? yBoundsB.min : Infinity);
+    let yMax = Math.max(yBoundsA ? yBoundsA.max : -Infinity, yBoundsB ? yBoundsB.max : -Infinity);
     const yPad = Math.max(0.25, (yMax - yMin) * 0.14);
     yMin -= yPad;
     yMax += yPad;
@@ -1762,48 +2028,58 @@ export class MultiSimCompareModal {
       ctx.fillText(rt >= 1 ? '1.0' : rt.toString(), px, pad.t + ph + 4);
     }
 
-    // Shaded delta band between A and B
-    ctx.save();
-    ctx.beginPath();
+    // Shaded delta band between A and B (only across mutually finite bins)
+    const pairedIndices: number[] = [];
     for (let i = 0; i < bins.length; i++) {
-      const px = toX(xs[i]);
-      const py = toY(ya[i]);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (Number.isFinite(xs[i]) && Number.isFinite(ya[i]) && Number.isFinite(yb[i])) {
+        pairedIndices.push(i);
+      }
     }
-    for (let i = bins.length - 1; i >= 0; i--) {
-      ctx.lineTo(toX(xs[i]), toY(yb[i]));
+    if (pairedIndices.length >= 2) {
+      ctx.save();
+      ctx.beginPath();
+      pairedIndices.forEach((idx, k) => {
+        const px = toX(xs[idx]);
+        const py = toY(ya[idx]);
+        if (k === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      for (let k = pairedIndices.length - 1; k >= 0; k--) {
+        const idx = pairedIndices[k];
+        ctx.lineTo(toX(xs[idx]), toY(yb[idx]));
+      }
+      ctx.closePath();
+      ctx.fillStyle = isLight ? 'rgba(217, 119, 6, 0.14)' : 'rgba(245, 158, 11, 0.14)';
+      ctx.fill();
+      ctx.restore();
     }
-    ctx.closePath();
-    ctx.fillStyle = isLight ? 'rgba(217, 119, 6, 0.14)' : 'rgba(245, 158, 11, 0.14)';
-    ctx.fill();
-    ctx.restore();
 
-    // Curve A (solid amber)
-    ctx.strokeStyle = colA;
-    ctx.lineWidth = 2.2;
-    ctx.setLineDash([]);
-    ctx.beginPath();
-    for (let i = 0; i < bins.length; i++) {
-      const px = toX(xs[i]);
-      const py = toY(ya[i]);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
-    ctx.stroke();
+    const strokeSeries = (vals: readonly number[], color: string, dash: number[]) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2.2;
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      let penDown = false;
+      for (let i = 0; i < bins.length; i++) {
+        if (!Number.isFinite(xs[i]) || !Number.isFinite(vals[i])) {
+          penDown = false;
+          continue;
+        }
+        const px = toX(xs[i]);
+        const py = toY(vals[i]);
+        if (!penDown) {
+          ctx.moveTo(px, py);
+          penDown = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.stroke();
+    };
 
-    // Curve B (dashed cyan)
-    ctx.strokeStyle = colB;
-    ctx.lineWidth = 2.2;
-    ctx.setLineDash([6, 4]);
-    ctx.beginPath();
-    for (let i = 0; i < bins.length; i++) {
-      const px = toX(xs[i]);
-      const py = toY(yb[i]);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    }
-    ctx.stroke();
+    // Curve A (solid amber) and Curve B (dashed cyan)
+    strokeSeries(ya, colA, []);
+    strokeSeries(yb, colB, [6, 4]);
     ctx.setLineDash([]);
 
     // Axes frame
@@ -1884,9 +2160,20 @@ export class MultiSimCompareModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d) return;
+    if (!d || !d.phase_diff || !Array.isArray(d.phase_diff.phase_diff)) return;
     const pd = d.phase_diff;
-    const nb = pd.n_bins;
+    const nb =
+      Number.isInteger(pd.n_bins) && pd.n_bins >= 1
+        ? Math.min(MAX_PHASE_BINS, pd.n_bins)
+        : 0;
+    if (nb === 0) return;
+
+    const logNhMin = finiteOr(pd.log_nh_min, -6);
+    const logNhMax = finiteOr(pd.log_nh_max, logNhMin + 1);
+    const logTMin = finiteOr(pd.log_t_min, 3.5);
+    const logTMax = finiteOr(pd.log_t_max, logTMin + 1);
+    const nhSpan = logNhMax > logNhMin ? logNhMax - logNhMin : 1;
+    const tSpan = logTMax > logTMin ? logTMax - logTMin : 1;
 
     const pad = { l: 44, r: 14, t: 14, b: 34 };
     const pw = Math.max(40, w - pad.l - pad.r);
@@ -1901,14 +2188,16 @@ export class MultiSimCompareModal {
       const img = tctx.createImageData(nb, nb);
       const px = img.data;
       const divStops = isLight ? CMAP_DIVERGING : CMAP_DIVERGING_DARK;
-      const scale = Math.max(1e-5, pd.phase_diff_abs_max * 0.65);
+      const diffAbsMax = finitePositiveOr(pd.phase_diff_abs_max, 0);
+      const scale = Math.max(1e-5, diffAbsMax * 0.65);
       for (let by = 0; by < nb; by++) {
         const flippedY = nb - 1 - by;
         for (let bx = 0; bx < nb; bx++) {
-          const val = pd.phase_diff[by * nb + bx] ?? 0;
+          const rawVal = pd.phase_diff[by * nb + bx];
+          const val = typeof rawVal === 'number' && Number.isFinite(rawVal) ? rawVal : 0;
           // Signed sqrt compression so faint CGM phase differences remain vivid
           const norm = Math.sign(val) * Math.sqrt(Math.min(1, Math.abs(val) / scale));
-          const t = 0.5 + 0.5 * norm;
+          const t = clampUnit(0.5 + 0.5 * norm);
           const [r, g, b] = sampleRgb(divStops, t);
           const o = (flippedY * nb + bx) * 4;
           px[o] = r;
@@ -1924,9 +2213,9 @@ export class MultiSimCompareModal {
 
     // Subtle cool/warm/hot temperature reference lines at log T = 4.5, 5.5
     const toY = (lt: number) =>
-      pad.t + ph - ((lt - pd.log_t_min) / (pd.log_t_max - pd.log_t_min)) * ph;
+      pad.t + ph - ((lt - logTMin) / tSpan) * ph;
     const toX = (ln: number) =>
-      pad.l + ((ln - pd.log_nh_min) / (pd.log_nh_max - pd.log_nh_min)) * pw;
+      pad.l + ((ln - logNhMin) / nhSpan) * pw;
 
     ctx.strokeStyle = isLight ? 'rgba(18, 22, 32, 0.30)' : 'rgba(255, 255, 255, 0.28)';
     ctx.lineWidth = 1;
@@ -1986,7 +2275,7 @@ export class MultiSimCompareModal {
     ctx.fillText('Blue: B excess', pad.l + 112, pad.t + 13.5);
     ctx.fillStyle = ink;
     ctx.textAlign = 'right';
-    ctx.fillText(`W1 = ${d.scorecard.emd_phase_w1.toFixed(2)}`, pad.l + pw - 7, pad.t + 13.5);
+    ctx.fillText(`W1 = ${fmtFixed(d.scorecard.emd_phase_w1, 2)}`, pad.l + pw - 7, pad.t + 13.5);
   }
 
   private drawCoveringFractions(): void {
@@ -2018,7 +2307,7 @@ export class MultiSimCompareModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.covering_fractions.length === 0) return;
+    if (!d || !Array.isArray(d.covering_fractions) || d.covering_fractions.length === 0) return;
 
     const pad = { l: 40, r: 12, t: 18, b: 30 };
     const pw = Math.max(40, w - pad.l - pad.r);
@@ -2047,8 +2336,8 @@ export class MultiSimCompareModal {
 
     ions.forEach((ion, idx) => {
       const cx = pad.l + (idx + 0.5) * grpW;
-      const hA = Math.max(1, ion.fc_inner_a * ph);
-      const hB = Math.max(1, ion.fc_inner_b * ph);
+      const hA = Math.max(1, clampUnit(ion.fc_inner_a) * ph);
+      const hB = Math.max(1, clampUnit(ion.fc_inner_b) * ph);
 
       ctx.fillStyle = colA;
       ctx.fillRect(cx - barW - 2, pad.t + ph - hA, barW, hA);
@@ -2090,7 +2379,11 @@ export class MultiSimCompareModal {
   }
 
   private exportCsv(): void {
-    if (!this.data) return;
+    if (this.disposed || !this.data) return;
+    if (typeof this.data.csv_summary !== 'string' || this.data.csv_summary.length === 0) {
+      this.opts.onNotify?.('CSV export unavailable', 'No CSV summary returned for this comparison');
+      return;
+    }
     uisfx.play('click');
     const blob = new Blob([this.data.csv_summary], { type: 'text/csv;charset=utf-8' });
     triggerBlobDownload(blob, `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}.csv`);
@@ -2098,11 +2391,19 @@ export class MultiSimCompareModal {
   }
 
   private async copyLatex(): Promise<void> {
-    if (!this.data) return;
+    if (this.disposed || !this.data) return;
+    if (typeof this.data.apj_latex !== 'string' || this.data.apj_latex.length === 0) {
+      this.opts.onNotify?.('LaTeX export unavailable', 'No LaTeX table returned for this comparison');
+      return;
+    }
     uisfx.play('click');
     try {
-      await navigator.clipboard.writeText(this.data.apj_latex);
-      this.opts.onNotify?.('Copied ApJ LaTeX Table', 'Deluxetable discrepancy scorecard ready to paste');
+      if (typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function') {
+        await navigator.clipboard.writeText(this.data.apj_latex);
+        this.opts.onNotify?.('Copied ApJ LaTeX Table', 'Deluxetable discrepancy scorecard ready to paste');
+        return;
+      }
+      throw new Error('Clipboard unavailable');
     } catch {
       const blob = new Blob([this.data.apj_latex], { type: 'text/plain;charset=utf-8' });
       triggerBlobDownload(blob, `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}.tex`);
@@ -2111,7 +2412,7 @@ export class MultiSimCompareModal {
   }
 
   private exportPng(): void {
-    if (!this.stageCanvasEl || !this.data) return;
+    if (this.disposed || !this.stageCanvasEl || !this.data) return;
     uisfx.play('click');
     const src = this.stageCanvasEl;
     const scale = 2;
@@ -2127,16 +2428,35 @@ export class MultiSimCompareModal {
       octx.fillStyle = isLight ? '#ffffff' : '#090b10';
       octx.fillRect(0, 0, baseW, baseH);
       const ratio = Math.min(baseW / src.width, baseH / src.height);
-      const dw = src.width * ratio;
-      const dh = src.height * ratio;
-      octx.imageSmoothingEnabled = true;
-      octx.drawImage(src, (baseW - dw) * 0.5, (baseH - dh) * 0.5, dw, dh);
+      if (Number.isFinite(ratio) && ratio > 0) {
+        const dw = src.width * ratio;
+        const dh = src.height * ratio;
+        octx.imageSmoothingEnabled = true;
+        octx.drawImage(src, (baseW - dw) * 0.5, (baseH - dh) * 0.5, dw, dh);
+      }
     }
-    const url = off.toDataURL('image/png');
+    let url = '';
+    try {
+      url = off.toDataURL('image/png');
+    } catch {
+      this.opts.onNotify?.('PNG export unavailable', 'Unable to encode canvas image');
+      return;
+    }
+    if (!url || typeof document === 'undefined' || !document.body) return;
+    const safeFilename = sanitizeExportFilename(
+      `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.field}_2x.png`,
+      'halosight_compare_2x.png',
+    );
     const a = document.createElement('a');
-    a.href = url;
-    a.download = `halosight_compare_${this.data.sim_a.id}_vs_${this.data.sim_b.id}_${this.field}_2x.png`;
-    a.click();
+    try {
+      a.href = url;
+      a.download = safeFilename;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+    } finally {
+      a.remove();
+    }
     this.opts.onNotify?.('Exported 2x HiDPI Comparison PNG', `${this.data.field_label} synchronized viewports`);
   }
 }

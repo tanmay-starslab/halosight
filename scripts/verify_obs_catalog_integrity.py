@@ -158,6 +158,14 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-standard JSON numeric constant not allowed: {token}")
 
 
+def _is_within_root(path: Path, root: Path) -> bool:
+    """Return True if ``path`` resolves inside ``root`` (prevents symlink traversal)."""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def _load_strict_json(path: Path) -> Any:
     """Parse JSON while rejecting NaN, Infinity, and -Infinity constants."""
     text = path.read_text(encoding="utf-8")
@@ -169,24 +177,26 @@ def _is_finite_number(value: Any) -> bool:
 
 
 def _check_finite_tree(value: Any, path_label: str, summary: CatalogAuditSummary) -> int:
-    """Recursively verify every numeric leaf is finite; return count of numeric leaves."""
-    if isinstance(value, bool) or value is None or isinstance(value, str):
-        return 0
-    if isinstance(value, (int, float)):
-        if not math.isfinite(float(value)):
-            summary.add("non_finite_value", f"{path_label}: non-finite number {value!r}")
-        return 1
-    if isinstance(value, dict):
-        count = 0
-        for k, v in value.items():
-            count += _check_finite_tree(v, f"{path_label}.{k}", summary)
-        return count
-    if isinstance(value, list):
-        count = 0
-        for idx, item in enumerate(value):
-            count += _check_finite_tree(item, f"{path_label}[{idx}]", summary)
-        return count
-    return 0
+    """Iteratively verify every numeric leaf is finite; return count of numeric leaves."""
+    count = 0
+    stack: List[Tuple[Any, str]] = [(value, path_label)]
+    while stack:
+        current, label = stack.pop()
+        if isinstance(current, bool) or current is None or isinstance(current, str):
+            continue
+        if isinstance(current, (int, float)):
+            count += 1
+            if not math.isfinite(float(current)):
+                summary.add("non_finite_value", f"{label}: non-finite number {current!r}")
+            continue
+        if isinstance(current, dict):
+            for k, v in reversed(list(current.items())):
+                stack.append((v, f"{label}.{k}"))
+            continue
+        if isinstance(current, list):
+            for idx in range(len(current) - 1, -1, -1):
+                stack.append((current[idx], f"{label}[{idx}]"))
+    return count
 
 
 def _extract_ts_brace_block(text: str, open_brace_idx: int) -> Tuple[str, int]:
@@ -424,7 +434,11 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
         summary.add("missing_file", f"Rust observational benchmarks file not found: {path}")
         return summary
 
-    raw_text = path.read_text(encoding="utf-8")
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        summary.add("read_error", f"Failed to read Rust observational benchmarks file: {exc}")
+        return summary
     # Locate builtin_obs_surveys() registry list
     reg_match = re.search(r"pub\s+fn\s+builtin_obs_surveys\s*\(\s*\)\s*->\s*Vec<ObsSurvey>\s*\{", raw_text)
     if not reg_match:
@@ -500,8 +514,15 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
             fn_body,
         ):
             cname, c0_s, c1_s, clbl = cm.group(1), cm.group(2).strip(), cm.group(3).strip(), cm.group(4)
-            c0 = float("nan") if NON_FINITE_RUST_RE.search(c0_s) else float(c0_s)
-            c1 = float("nan") if NON_FINITE_RUST_RE.search(c1_s) else float(c1_s)
+            try:
+                c0 = float("nan") if NON_FINITE_RUST_RE.search(c0_s) else float(c0_s)
+                c1 = float("nan") if NON_FINITE_RUST_RE.search(c1_s) else float(c1_s)
+            except ValueError:
+                summary.add(
+                    "invalid_number",
+                    f"{tag}.{cname}: unparseable sightline constant ({c0_s!r}, {c1_s!r})",
+                )
+                continue
             const_map[cname] = (c0, c1, clbl)
             if not math.isfinite(c0) or c0 < MIN_IMPACT_PARAM:
                 summary.add("invalid_impact_param", f"{tag}.{cname}: invalid b/R_vir={c0}")
@@ -537,6 +558,9 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
                     elif ch == ")":
                         depth -= 1
                 j += 1
+            if depth != 0:
+                summary.add("invalid_schema", f"{tag}: unclosed pt(...) call")
+                continue
             args = _split_top_level_args(fn_body[pm.end() : j - 1])
             if len(args) != 9:
                 continue
@@ -663,8 +687,15 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
             ):
                 pt_count_for_survey += 1
                 summary.points_checked += 1
-                vals = [float("nan") if NON_FINITE_RUST_RE.search(tm.group(k)) else float(tm.group(k)) for k in range(1, 5)]
                 lbl = tm.group(5)
+                try:
+                    vals = [
+                        float("nan") if NON_FINITE_RUST_RE.search(tm.group(k)) else float(tm.group(k))
+                        for k in range(1, 5)
+                    ]
+                except ValueError:
+                    summary.add("invalid_number", f"{tag}:{lbl}: unparseable stacked numeric value")
+                    continue
                 if not all(math.isfinite(v) for v in vals):
                     summary.add("non_finite_value", f"{tag}:{lbl}: non-finite stacked value")
                 elif vals[0] <= 0.0:
@@ -681,34 +712,46 @@ def audit_rust_obs_benchmarks(path: Path, display_source: Optional[str] = None) 
         # Validate inline ObsEnvelopeBand { band_x: vec![...], band_lo: vec![...], ... }
         for bm in re.finditer(r"\bObsEnvelopeBand\s*\{", fn_body):
             band_body, _ = _extract_brace_block(fn_body, bm.end() - 1)
-            vecs: Dict[str, List[float]] = {}
+            vecs: Dict[str, List[Optional[float]]] = {}
             for vname in ("band_x", "band_lo", "band_med", "band_hi"):
                 vm = re.search(rf"\b{vname}\s*:\s*vec!\[([^\]]*)\]", band_body, re.DOTALL)
                 if vm:
-                    vecs[vname] = [
-                        float("nan") if NON_FINITE_RUST_RE.search(t.strip()) else float(t.strip())
-                        for t in vm.group(1).split(",")
-                        if t.strip()
-                    ]
+                    parsed_vec: List[Optional[float]] = []
+                    for t in vm.group(1).split(","):
+                        tok = t.strip()
+                        if not tok:
+                            continue
+                        if NON_FINITE_RUST_RE.search(tok):
+                            parsed_vec.append(float("nan"))
+                        else:
+                            try:
+                                parsed_vec.append(float(tok))
+                            except ValueError:
+                                summary.add(
+                                    "invalid_number",
+                                    f"{tag}: ObsEnvelopeBand.{vname} has unparseable value {tok!r}",
+                                )
+                                parsed_vec.append(None)
+                    vecs[vname] = parsed_vec
             if len(vecs) == 4:
                 lengths = {len(v) for v in vecs.values()}
                 if len(lengths) != 1 or 0 in lengths:
                     summary.add("band_length_mismatch", f"{tag}: ObsEnvelopeBand vector length mismatch")
                 else:
                     for idx in range(len(vecs["band_x"])):
-                        bx, blo, bmed, bhi = (
-                            vecs["band_x"][idx],
-                            vecs["band_lo"][idx],
-                            vecs["band_med"][idx],
-                            vecs["band_hi"][idx],
-                        )
-                        if not all(math.isfinite(v) for v in (bx, blo, bmed, bhi)):
+                        bx = vecs["band_x"][idx]
+                        blo = vecs["band_lo"][idx]
+                        bmed = vecs["band_med"][idx]
+                        bhi = vecs["band_hi"][idx]
+                        finite_vals = [v for v in (bx, blo, bmed, bhi) if v is not None]
+                        if any(not math.isfinite(v) for v in finite_vals):
                             summary.add("non_finite_value", f"{tag}: ObsEnvelopeBand[{idx}] non-finite")
-                        elif not (blo <= bmed <= bhi):
-                            summary.add(
-                                "unordered_envelope",
-                                f"{tag}: ObsEnvelopeBand[{idx}] lo={blo} med={bmed} hi={bhi}",
-                            )
+                        elif bx is not None and blo is not None and bmed is not None and bhi is not None:
+                            if not (blo <= bmed <= bhi):
+                                summary.add(
+                                    "unordered_envelope",
+                                    f"{tag}: ObsEnvelopeBand[{idx}] lo={blo} med={bmed} hi={bhi}",
+                                )
 
         if pt_count_for_survey == 0:
             summary.add("empty_survey_points", f"{tag}: zero observational data points extracted")
@@ -728,7 +771,7 @@ def audit_portal_catalog_json(path: Path, display_source: Optional[str] = None) 
 
     try:
         data = _load_strict_json(path)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError, RecursionError) as exc:
         summary.add("invalid_json", f"Failed strict JSON parse: {exc}")
         return summary
 
@@ -834,7 +877,7 @@ def audit_cosmic_web_halos_json(path: Path, display_source: Optional[str] = None
 
     try:
         data = _load_strict_json(path)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError, RecursionError) as exc:
         summary.add("invalid_json", f"Failed strict JSON parse: {exc}")
         return summary
 
@@ -853,8 +896,10 @@ def audit_cosmic_web_halos_json(path: Path, display_source: Optional[str] = None
             if not isinstance(halo, dict):
                 summary.add("invalid_schema", f"{suite_key}[{idx}]: expected object")
                 continue
-            hid = str(halo.get("id", "")).strip()
-            kind = str(halo.get("kind", "")).strip()
+            raw_id = halo.get("id")
+            raw_kind = halo.get("kind")
+            hid = "" if raw_id is None or isinstance(raw_id, (bool, dict, list)) else str(raw_id).strip()
+            kind = "" if raw_kind is None or isinstance(raw_kind, (bool, dict, list)) else str(raw_kind).strip()
             if not hid:
                 summary.add("missing_id", f"{suite_key}[{idx}]: empty `id`")
             elif (kind, hid) in seen_ids:
@@ -881,7 +926,7 @@ def audit_ui_halo_catalog_json(path: Path, display_source: Optional[str] = None)
 
     try:
         data = _load_strict_json(path)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError, RecursionError) as exc:
         summary.add("invalid_json", f"Failed strict JSON parse: {exc}")
         return summary
 
@@ -943,7 +988,11 @@ def audit_literature_registry_ts(path: Path, display_source: Optional[str] = Non
         summary.add("missing_file", f"Literature registry not found: {path}")
         return summary
 
-    text = path.read_text(encoding="utf-8")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        summary.add("read_error", f"Failed to read literature registry: {exc}")
+        return summary
     arr_m = re.search(r"export\s+const\s+LITERATURE_REGISTRY(?:\s*:[^=]*)?\s*=\s*\[", text)
     if not arr_m:
         summary.add("missing_registry", "Could not locate `LITERATURE_REGISTRY` array")
@@ -1023,8 +1072,18 @@ def _validate_obs_record_fields(
     require_record_citation: bool = False,
 ) -> None:
     """Validate one observational catalog record dict (shared by JSON and CSV validators)."""
-    rid = record.get("id") or record.get("sightline_id") or record.get("name") or record.get("label")
-    if rid is None or not str(rid).strip():
+    rid = next(
+        (
+            val
+            for key in ("id", "sightline_id", "name", "label")
+            if (val := record.get(key)) is not None
+            and isinstance(val, (str, int, float))
+            and not isinstance(val, bool)
+            and str(val).strip()
+        ),
+        None,
+    )
+    if rid is None:
         summary.add("missing_id", f"{rec_tag}: missing non-empty record identifier")
     else:
         rid_str = str(rid).strip()
@@ -1035,8 +1094,15 @@ def _validate_obs_record_fields(
         rec_tag = rid_str
 
     if require_record_citation:
-        cit = record.get("citation") or record.get("bibcode") or record.get("survey") or record.get("reference")
-        if cit is None or not str(cit).strip():
+        cit = next(
+            (
+                val
+                for key in ("citation", "bibcode", "survey", "reference")
+                if isinstance((val := record.get(key)), str) and val.strip()
+            ),
+            None,
+        )
+        if cit is None:
             summary.add("missing_citation", f"{rec_tag}: missing survey provenance / citation")
 
     for raw_key, val in record.items():
@@ -1107,7 +1173,7 @@ def audit_obs_json_file(path: Path, display_source: Optional[str] = None) -> Cat
 
     try:
         data = _load_strict_json(path)
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, json.JSONDecodeError, RecursionError) as exc:
         summary.add("invalid_json", f"Failed strict JSON parse: {exc}")
         return summary
 
@@ -1163,7 +1229,14 @@ def audit_obs_csv_file(path: Path, display_source: Optional[str] = None) -> Cata
         summary.add("missing_file", f"CSV/TSV catalog not found: {path}")
         return summary
 
-    raw_lines = path.read_text(encoding="utf-8").splitlines()
+    try:
+        raw_lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        summary.add("read_error", f"Failed to read CSV/TSV catalog: {exc}")
+        return summary
+    if any("\x00" in line for line in raw_lines):
+        summary.add("invalid_csv", "CSV/TSV contains unexpected NUL byte")
+        return summary
     header_citation = ""
     data_lines: List[str] = []
     for line in raw_lines:
@@ -1183,10 +1256,20 @@ def audit_obs_csv_file(path: Path, display_source: Optional[str] = None) -> Cata
 
     delimiter = "\t" if "\t" in data_lines[0] and "," not in data_lines[0] else ","
     reader = csv.reader(data_lines, delimiter=delimiter)
-    headers = [h.strip() for h in next(reader)]
+    try:
+        headers = [h.strip() for h in next(reader)]
+    except (csv.Error, StopIteration) as exc:
+        summary.add("invalid_csv", f"Failed to parse CSV/TSV header: {exc}")
+        return summary
     if not headers or any(not h for h in headers):
         summary.add("invalid_csv", "CSV/TSV contains empty column header")
         return summary
+    seen_headers: Set[str] = set()
+    for h in headers:
+        hl = h.lower()
+        if hl in seen_headers:
+            summary.add("invalid_csv", f"CSV/TSV contains duplicate column header {h!r}")
+        seen_headers.add(hl)
 
     has_citation_col = any(h.lower() in ("citation", "bibcode", "survey", "reference") for h in headers)
     if not header_citation and not has_citation_col:
@@ -1201,7 +1284,13 @@ def audit_obs_csv_file(path: Path, display_source: Optional[str] = None) -> Cata
         | set(ERROR_KEYS)
     )
 
-    for row_idx, row in enumerate(reader, start=1):
+    try:
+        rows = list(enumerate(reader, start=1))
+    except csv.Error as exc:
+        summary.add("invalid_csv", f"Malformed CSV/TSV data: {exc}")
+        return summary
+
+    for row_idx, row in rows:
         summary.records_checked += 1
         if len(row) != len(headers):
             summary.add(
@@ -1233,6 +1322,21 @@ def audit_obs_csv_file(path: Path, display_source: Optional[str] = None) -> Cata
     return summary
 
 
+def _audit_repo_target(
+    root: Path,
+    rel: str,
+    kind: str,
+    audit_fn: Any,
+) -> CatalogAuditSummary:
+    """Resolve a repository-relative target safely inside ``root`` before auditing."""
+    target = root / rel
+    if not _is_within_root(target, root):
+        summary = CatalogAuditSummary(source=rel, kind=kind)
+        summary.add("path_traversal", f"Repository path escapes repo root: {rel}")
+        return summary
+    return audit_fn(target, display_source=rel)
+
+
 def audit_repository(
     repo_root: Path,
     extra_json: Sequence[Path] = (),
@@ -1243,34 +1347,22 @@ def audit_repository(
     summaries: List[CatalogAuditSummary] = []
 
     summaries.append(
-        audit_rust_obs_benchmarks(
-            root / RUST_OBS_BENCHMARKS_PATH,
-            display_source=RUST_OBS_BENCHMARKS_PATH,
-        )
+        _audit_repo_target(root, RUST_OBS_BENCHMARKS_PATH, "rust_obs_benchmarks", audit_rust_obs_benchmarks)
     )
 
     for rel in PORTAL_CATALOG_PATHS:
-        summaries.append(audit_portal_catalog_json(root / rel, display_source=rel))
+        summaries.append(_audit_repo_target(root, rel, "portal_sightline_catalog", audit_portal_catalog_json))
 
     summaries.append(
-        audit_cosmic_web_halos_json(
-            root / COSMIC_WEB_HALOS_PATH,
-            display_source=COSMIC_WEB_HALOS_PATH,
-        )
+        _audit_repo_target(root, COSMIC_WEB_HALOS_PATH, "cosmic_web_halos", audit_cosmic_web_halos_json)
     )
 
     summaries.append(
-        audit_ui_halo_catalog_json(
-            root / UI_HALO_CATALOG_PATH,
-            display_source=UI_HALO_CATALOG_PATH,
-        )
+        _audit_repo_target(root, UI_HALO_CATALOG_PATH, "ui_halo_catalog", audit_ui_halo_catalog_json)
     )
 
     summaries.append(
-        audit_literature_registry_ts(
-            root / LITERATURE_REGISTRY_PATH,
-            display_source=LITERATURE_REGISTRY_PATH,
-        )
+        _audit_repo_target(root, LITERATURE_REGISTRY_PATH, "literature_registry", audit_literature_registry_ts)
     )
 
     for jpath in extra_json:
@@ -1335,11 +1427,18 @@ def _parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[Iterable[str]] = None) -> int:
     args = _parse_args(argv)
-    report = audit_repository(
-        args.repo_root,
-        extra_json=args.extra_json,
-        extra_csv=args.extra_csv,
-    )
+    try:
+        report = audit_repository(
+            args.repo_root,
+            extra_json=args.extra_json,
+            extra_csv=args.extra_csv,
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
     if args.json:
         print(json.dumps(report.to_dict(), indent=2))
     else:

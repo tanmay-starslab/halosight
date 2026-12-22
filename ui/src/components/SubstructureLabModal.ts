@@ -6,6 +6,10 @@ import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
+import { copyTextToClipboard, downloadTextFile } from '../lib/exportUtils';
+import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
+import { safeFixed, safeScaledFixed } from '../utils/safeFormat';
 import { UI_SANS } from '../utils/typography';
 export type SubstructurePresetId =
   | 'milky_way_tng50'
@@ -236,22 +240,121 @@ export interface SubstructureLabModalOptions {
 }
 
 
+const VALID_PRESETS = new Set<SubstructurePresetId>([
+  'milky_way_tng50',
+  'm31_elvis_pair',
+  'fire2_baryonic_vs_dmo',
+  'saga_analog',
+]);
+const VALID_PHYSICS_MODES = new Set<PhysicsModeId>(['baryonic', 'dmo']);
+const VALID_VIEW_TABS = new Set<SubstructureViewTab>([
+  'overview',
+  'shmf_lf',
+  'tbtf',
+  'plane',
+  'table',
+]);
+const VALID_SHMF_MODES = new Set<ShmfSubMode>(['shmf', 'mstar', 'mv']);
+const VALID_TBTF_MODES = new Set<TbtfSubMode>(['vc', 'vmax']);
+const VALID_PLANE_MODES = new Set<PlaneSubMode>(['disk3d', 'mc_hist', 'poles']);
+const VALID_RADIAL_MODES = new Set<RadialSubMode>(['radial', 'table']);
+const VALID_SORT_KEYS = new Set<SatSortKey>([
+  'name',
+  'm_sub',
+  'm_star',
+  'v_max',
+  'v_half',
+  'r_frac',
+  'state',
+]);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function isValidSubstructureResponse(v: unknown): v is SubstructureAnalyzeResponse {
+  return (
+    isRecord(v) &&
+    isRecord(v.shmf) &&
+    Array.isArray(v.shmf.bins) &&
+    isRecord(v.satellite_lf) &&
+    isRecord(v.tbtf) &&
+    isRecord(v.planes) &&
+    Array.isArray(v.radial_bins) &&
+    Array.isArray(v.subhalos_table)
+  );
+}
+
+function safeInt(v: unknown, fallback = '\u2014'): string {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return String(Math.round(v));
+}
+
+function safeLog10(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return null;
+  const lg = Math.log10(v);
+  return Number.isFinite(lg) ? lg : null;
+}
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+function safeRoundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, r);
+  } else {
+    ctx.rect(x, y, w, h);
+  }
+}
+
+function compareFiniteNumbers(a: unknown, b: unknown, dir: number): number {
+  const aOk = typeof a === 'number' && Number.isFinite(a);
+  const bOk = typeof b === 'number' && Number.isFinite(b);
+  if (!aOk && !bOk) return 0;
+  if (!aOk) return 1;
+  if (!bOk) return -1;
+  return dir * (a - b);
+}
+
 function formatPValue(p: number): string {
-  if (!Number.isFinite(p)) return 'N/A';
-  if (p < 0.001) return '< 0.001';
-  if (p < 0.01) return p.toFixed(4);
-  return p.toFixed(3);
+  if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1.000001) return 'N/A';
+  const clamped = Math.min(1, p);
+  if (clamped < 0.001) return '< 0.001';
+  if (clamped < 0.01) return clamped.toFixed(4);
+  return clamped.toFixed(3);
 }
 
 function formatPExpr(sym: string, p: number): string {
-  if (!Number.isFinite(p)) return `${sym} = N/A`;
-  if (p < 0.001) return `${sym} < 0.001`;
-  return `${sym} = ${formatPValue(p)}`;
+  if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1.000001) {
+    return `${sym} = N/A`;
+  }
+  const clamped = Math.min(1, p);
+  if (clamped < 0.001) return `${sym} < 0.001`;
+  return `${sym} = ${formatPValue(clamped)}`;
 }
 
 function formatLogMass(val: number): string {
-  if (!Number.isFinite(val) || val <= 0) return 'Dark';
-  return Math.log10(val).toFixed(2);
+  if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) return 'Dark';
+  const lg = Math.log10(val);
+  return Number.isFinite(lg) ? lg.toFixed(2) : 'Dark';
 }
 
 interface ThemePalette {
@@ -338,14 +441,20 @@ export class SubstructureLabModal {
   private camYaw = 0.42;
   private camPitch = 0.24;
   private isDragging3d = false;
+  private activePointerId: number | null = null;
   private dragStartX = 0;
   private dragStartY = 0;
   private dragStartYaw = 0;
   private dragStartPitch = 0;
 
   private data: SubstructureAnalyzeResponse | null = null;
+  private loading = false;
+  private destroyed = false;
+  private redrawRafId: number | null = null;
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
+  private backdropGuardCleanup: (() => void) | null = null;
+  private eventCleanups: Array<() => void> = [];
 
   private statusEl!: HTMLElement;
   private kpiStripEl!: HTMLElement;
@@ -382,11 +491,46 @@ export class SubstructureLabModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState) return;
       if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.redrawAll();
       }
     });
+  }
+
+  private on(
+    target: EventTarget | null | undefined,
+    type: string,
+    handler: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, handler, options);
+    this.eventCleanups.push(() => {
+      if (typeof target.removeEventListener === 'function') {
+        target.removeEventListener(type, handler, options);
+      }
+    });
+  }
+
+  private cancelRedraw(): void {
+    if (this.redrawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+    }
+    this.redrawRafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    this.cancelRedraw();
+    if (this.destroyed || !this.openState) return;
+    if (typeof requestAnimationFrame === 'function') {
+      this.redrawRafId = requestAnimationFrame(() => {
+        this.redrawRafId = null;
+        if (!this.destroyed && this.openState) this.redrawAll();
+      });
+    } else {
+      this.redrawAll();
+    }
   }
 
   private render(): void {
@@ -503,7 +647,7 @@ export class SubstructureLabModal {
               <span class="sub-panel-readout mono" data-slot="plane-readout">Drag to rotate 3D plane</span>
             </div>
             <div class="sub-canvas-wrap">
-              <canvas role="img" class="sub-canvas sub-canvas-grab" data-slot="plane-canvas" aria-label="Substructure Lab plane plot"></canvas>
+              <canvas role="img" tabindex="0" class="sub-canvas sub-canvas-grab" data-slot="plane-canvas" aria-label="Substructure Lab plane plot"></canvas>
             </div>
           </section>
 
@@ -526,13 +670,13 @@ export class SubstructureLabModal {
               <table class="sub-sat-table">
                 <thead>
                   <tr>
-                    <th data-sort="name">Satellite</th>
-                    <th data-sort="m_sub">${formatMathHtml('$\\log M_{\\rm sub}$')}</th>
-                    <th data-sort="m_star">${formatMathHtml('$\\log M_\\star$')}</th>
-                    <th data-sort="v_max">${formatMathHtml('$V_{\\max}$')}</th>
-                    <th data-sort="v_half">${formatMathHtml('$V_{1/2}$')}</th>
-                    <th data-sort="r_frac">${formatMathHtml('$r/R_{200c}$')}</th>
-                    <th data-sort="state">Status</th>
+                    <th scope="col" tabindex="0" aria-sort="none" data-sort="name">Satellite</th>
+                    <th scope="col" tabindex="0" aria-sort="none" data-sort="m_sub">${formatMathHtml('$\\log M_{\\rm sub}$')}</th>
+                    <th scope="col" tabindex="0" aria-sort="none" data-sort="m_star">${formatMathHtml('$\\log M_\\star$')}</th>
+                    <th scope="col" tabindex="0" aria-sort="descending" data-sort="v_max">${formatMathHtml('$V_{\\max}$')}</th>
+                    <th scope="col" tabindex="0" aria-sort="none" data-sort="v_half">${formatMathHtml('$V_{1/2}$')}</th>
+                    <th scope="col" tabindex="0" aria-sort="none" data-sort="r_frac">${formatMathHtml('$r/R_{200c}$')}</th>
+                    <th scope="col" tabindex="0" aria-sort="none" data-sort="state">Status</th>
                   </tr>
                 </thead>
                 <tbody data-slot="sat-table-tbody"></tbody>
@@ -561,22 +705,25 @@ export class SubstructureLabModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.backdropGuardCleanup = bindBackdropClickGuard(this.el, () => this.close());
 
-    this.el.querySelector('[data-sub-close]')?.addEventListener('click', () => this.close());
+    this.on(this.el.querySelector('[data-sub-close]'), 'click', () => this.close());
 
-    this.presetSelectEl.addEventListener('change', () => {
+    this.on(this.presetSelectEl, 'change', () => {
+      const next = this.presetSelectEl.value as SubstructurePresetId;
+      if (!VALID_PRESETS.has(next)) {
+        this.presetSelectEl.value = this.preset;
+        return;
+      }
       uisfx.play('select');
-      this.preset = this.presetSelectEl.value as SubstructurePresetId;
+      this.preset = next;
       void this.fetchAnalysis();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-sub-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.on(btn, 'click', () => {
         const next = btn.dataset.subMode as PhysicsModeId;
-        if (next === this.physicsMode) return;
+        if (!VALID_PHYSICS_MODES.has(next) || next === this.physicsMode) return;
         uisfx.play('select');
         this.physicsMode = next;
         this.syncControls();
@@ -585,9 +732,9 @@ export class SubstructureLabModal {
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-sub-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.on(btn, 'click', () => {
         const next = btn.dataset.subTab as SubstructureViewTab;
-        if (next === this.viewTab) return;
+        if (!VALID_VIEW_TABS.has(next) || next === this.viewTab) return;
         uisfx.play('select');
         this.viewTab = next;
         if (next === 'table') {
@@ -597,14 +744,14 @@ export class SubstructureLabModal {
         }
         this.syncControls();
         this.applyLayoutMode();
-        requestAnimationFrame(() => this.redrawAll());
+        this.scheduleRedraw();
       });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-shmf-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.on(btn, 'click', () => {
         const next = btn.dataset.shmfMode as ShmfSubMode;
-        if (next === this.shmfMode) return;
+        if (!VALID_SHMF_MODES.has(next) || next === this.shmfMode) return;
         uisfx.play('click');
         this.shmfMode = next;
         this.syncControls();
@@ -613,9 +760,9 @@ export class SubstructureLabModal {
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tbtf-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.on(btn, 'click', () => {
         const next = btn.dataset.tbtfMode as TbtfSubMode;
-        if (next === this.tbtfMode) return;
+        if (!VALID_TBTF_MODES.has(next) || next === this.tbtfMode) return;
         uisfx.play('click');
         this.tbtfMode = next;
         this.syncControls();
@@ -624,89 +771,148 @@ export class SubstructureLabModal {
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-plane-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.on(btn, 'click', () => {
         const next = btn.dataset.planeMode as PlaneSubMode;
-        if (next === this.planeMode) return;
+        if (!VALID_PLANE_MODES.has(next) || next === this.planeMode) return;
         uisfx.play('click');
         this.planeMode = next;
+        this.isDragging3d = false;
+        this.activePointerId = null;
         this.syncControls();
         this.drawPlanePanel();
       });
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-radial-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.on(btn, 'click', () => {
         const next = btn.dataset.radialMode as RadialSubMode;
-        if (next === this.radialMode) return;
+        if (!VALID_RADIAL_MODES.has(next) || next === this.radialMode) return;
         uisfx.play('click');
         this.radialMode = next;
         this.syncControls();
         this.syncRadialOrTable();
         if (next === 'radial') {
-          requestAnimationFrame(() => this.drawRadialPanel());
+          this.scheduleRedraw();
         }
       });
     });
 
-    // Sortable Satellite Table headers
+    // Sortable Satellite Table headers (pointer + keyboard)
+    const toggleSort = (key: SatSortKey) => {
+      if (!VALID_SORT_KEYS.has(key)) return;
+      if (this.sortKey === key) {
+        this.sortAsc = !this.sortAsc;
+      } else {
+        this.sortKey = key;
+        this.sortAsc = key === 'name' || key === 'r_frac';
+      }
+      uisfx.play('click');
+      this.renderSatelliteTable();
+    };
     this.el.querySelectorAll<HTMLTableCellElement>('.sub-sat-table th[data-sort]').forEach((th) => {
-      th.addEventListener('click', () => {
-        const key = th.dataset.sort as SatSortKey;
-        if (this.sortKey === key) {
-          this.sortAsc = !this.sortAsc;
-        } else {
-          this.sortKey = key;
-          this.sortAsc = key === 'name' || key === 'r_frac';
+      this.on(th, 'click', () => toggleSort(th.dataset.sort as SatSortKey));
+      this.on(th, 'keydown', (ev) => {
+        const ke = ev as KeyboardEvent;
+        if (ke.key === 'Enter' || ke.key === ' ') {
+          ke.preventDefault();
+          toggleSort(th.dataset.sort as SatSortKey);
         }
-        uisfx.play('click');
-        this.renderSatelliteTable();
       });
     });
 
-    // Interactive 3D satellite plane drag rotation
-    this.planeCanvasEl.addEventListener('pointerdown', (e) => {
+    // Interactive 3D satellite plane drag rotation & keyboard orbit
+    this.on(this.planeCanvasEl, 'pointerdown', (ev) => {
+      const e = ev as PointerEvent;
       if (this.planeMode !== 'disk3d') return;
+      if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
       this.isDragging3d = true;
+      this.activePointerId = Number.isFinite(e.pointerId) ? e.pointerId : null;
       this.dragStartX = e.clientX;
       this.dragStartY = e.clientY;
       this.dragStartYaw = this.camYaw;
       this.dragStartPitch = this.camPitch;
-      this.planeCanvasEl.setPointerCapture(e.pointerId);
+      if (this.activePointerId !== null && typeof this.planeCanvasEl.setPointerCapture === 'function') {
+        try {
+          this.planeCanvasEl.setPointerCapture(this.activePointerId);
+        } catch {
+          // Ignore synthetic/unsupported pointer capture
+        }
+      }
     });
 
-    this.planeCanvasEl.addEventListener('pointermove', (e) => {
+    this.on(this.planeCanvasEl, 'pointermove', (ev) => {
+      const e = ev as PointerEvent;
       if (!this.isDragging3d || this.planeMode !== 'disk3d') return;
+      if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
       const dx = e.clientX - this.dragStartX;
       const dy = e.clientY - this.dragStartY;
       this.camYaw = this.dragStartYaw + dx * 0.012;
-      this.camPitch = Math.max(-1.42, Math.min(1.42, this.dragStartPitch + dy * 0.012));
+      this.camPitch = clampFinite(this.dragStartPitch + dy * 0.012, -1.42, 1.42, 0.24);
       this.drawPlanePanel();
     });
 
     const endDrag = () => {
+      if (this.activePointerId !== null && typeof this.planeCanvasEl.releasePointerCapture === 'function') {
+        try {
+          this.planeCanvasEl.releasePointerCapture(this.activePointerId);
+        } catch {
+          // Ignore if capture was already released
+        }
+      }
       this.isDragging3d = false;
+      this.activePointerId = null;
     };
-    this.planeCanvasEl.addEventListener('pointerup', endDrag);
-    this.planeCanvasEl.addEventListener('pointercancel', endDrag);
-    this.planeCanvasEl.addEventListener('dblclick', () => {
+    this.on(this.planeCanvasEl, 'pointerup', endDrag);
+    this.on(this.planeCanvasEl, 'pointercancel', endDrag);
+    this.on(this.planeCanvasEl, 'dblclick', () => {
       if (this.planeMode !== 'disk3d') return;
       this.camYaw = 0.42;
       this.camPitch = 0.24;
       uisfx.play('click');
       this.drawPlanePanel();
     });
+    this.on(this.planeCanvasEl, 'keydown', (ev) => {
+      if (this.planeMode !== 'disk3d') return;
+      const ke = ev as KeyboardEvent;
+      const step = ke.shiftKey ? 0.22 : 0.1;
+      if (ke.key === 'ArrowLeft') {
+        ke.preventDefault();
+        this.camYaw -= step;
+        this.drawPlanePanel();
+      } else if (ke.key === 'ArrowRight') {
+        ke.preventDefault();
+        this.camYaw += step;
+        this.drawPlanePanel();
+      } else if (ke.key === 'ArrowUp') {
+        ke.preventDefault();
+        this.camPitch = clampFinite(this.camPitch + step, -1.42, 1.42, 0.24);
+        this.drawPlanePanel();
+      } else if (ke.key === 'ArrowDown') {
+        ke.preventDefault();
+        this.camPitch = clampFinite(this.camPitch - step, -1.42, 1.42, 0.24);
+        this.drawPlanePanel();
+      } else if (ke.key === 'r' || ke.key === 'R' || ke.key === 'Home') {
+        ke.preventDefault();
+        this.camYaw = 0.42;
+        this.camPitch = 0.24;
+        uisfx.play('click');
+        this.drawPlanePanel();
+      }
+    });
 
     // Hover inspect for SHMF and TBTF canvases
-    this.shmfCanvasEl.addEventListener('pointermove', (e) => this.handleShmfHover(e));
-    this.tbtfCanvasEl.addEventListener('pointermove', (e) => this.handleTbtfHover(e));
+    this.on(this.shmfCanvasEl, 'pointermove', (ev) => this.handleShmfHover(ev as PointerEvent));
+    this.on(this.tbtfCanvasEl, 'pointermove', (ev) => this.handleTbtfHover(ev as PointerEvent));
 
     // CSV & LaTeX export buttons
-    this.el.querySelector('[data-sub-csv]')?.addEventListener('click', () => this.exportCsv());
-    this.el.querySelector('[data-sub-latex]')?.addEventListener('click', () => this.copyLatex());
+    this.on(this.el.querySelector('[data-sub-csv]'), 'click', () => this.exportCsv());
+    this.on(this.el.querySelector('[data-sub-latex]'), 'click', () => {
+      void this.copyLatex();
+    });
 
     if (typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
-        if (this.openState) this.redrawAll();
+        if (!this.destroyed && this.openState) this.scheduleRedraw();
       });
       this.ro.observe(this.gridEl);
     }
@@ -717,11 +923,12 @@ export class SubstructureLabModal {
   }
 
   open(preset?: SubstructurePresetId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (preset) {
+    if (this.destroyed) return;
+    if (preset && VALID_PRESETS.has(preset)) {
       this.preset = preset;
       this.presetSelectEl.value = preset;
     }
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -731,15 +938,23 @@ export class SubstructureLabModal {
     if (!this.data || this.data.preset !== this.preset || this.data.physics_mode !== this.physicsMode) {
       void this.fetchAnalysis();
     } else {
-      requestAnimationFrame(() => this.redrawAll());
+      this.scheduleRedraw();
     }
   }
 
   close(opts: { silent?: boolean } = {}): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.cancelRedraw();
+    this.isDragging3d = false;
+    this.activePointerId = null;
     this.reqSeq += 1;
+    const wasLoading = this.loading;
+    this.loading = false;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    if (wasLoading && this.statusEl) {
+      this.statusEl.textContent = 'Ready';
+    }
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -749,12 +964,27 @@ export class SubstructureLabModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.openState = false;
+    this.loading = false;
+    this.isDragging3d = false;
+    this.activePointerId = null;
+    this.reqSeq += 1;
+    this.cancelRedraw();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.abortCtrl?.abort();
+    this.abortCtrl = null;
     this.ro?.disconnect();
+    this.ro = null;
     this.unsubStore?.();
-    this.el.remove();
+    this.unsubStore = null;
+    this.backdropGuardCleanup?.();
+    this.backdropGuardCleanup = null;
+    for (const cleanup of this.eventCleanups) cleanup();
+    this.eventCleanups = [];
+    if (typeof this.el.remove === 'function') this.el.remove();
   }
 
   private syncControls(): void {
@@ -789,6 +1019,9 @@ export class SubstructureLabModal {
       b.classList.toggle('active', act);
       b.setAttribute('aria-pressed', String(act));
     });
+    if (this.planeCanvasEl) {
+      this.planeCanvasEl.setAttribute('tabindex', this.planeMode === 'disk3d' ? '0' : '-1');
+    }
   }
 
   private applyLayoutMode(): void {
@@ -844,10 +1077,12 @@ export class SubstructureLabModal {
   }
 
   private async fetchAnalysis(): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
+    this.loading = true;
     this.statusEl.textContent = 'Running Rayon MC…';
 
     try {
@@ -861,27 +1096,43 @@ export class SubstructureLabModal {
           n_mc: 1000,
         }),
       });
-      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
+      if (seq !== this.reqSeq || !this.openState || this.destroyed || ctrl.signal.aborted) return;
       if (!resp.ok) {
-        const text = await resp.text();
-        throw new Error(`HTTP ${resp.status}: ${text}`);
+        let detail = '';
+        try {
+          detail = (await resp.text()).slice(0, 240);
+        } catch {
+          detail = '';
+        }
+        throw new Error(detail ? `HTTP ${resp.status}: ${detail}` : `HTTP ${resp.status}`);
       }
-      const payload = (await resp.json()) as SubstructureAnalyzeResponse;
-      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
+      const raw: unknown = await resp.json();
+      if (seq !== this.reqSeq || !this.openState || this.destroyed || ctrl.signal.aborted) return;
+      if (!isValidSubstructureResponse(raw)) {
+        throw new Error('Invalid substructure analysis payload');
+      }
+      const payload = raw;
       this.data = payload;
-      this.statusEl.textContent = `${payload.elapsed_ms.toFixed(1)} ms, N=${payload.shmf.n_total_subhalos}`;
+      this.loading = false;
+      this.statusEl.textContent = `${safeFixed(payload.elapsed_ms, 1, '0.0')} ms, N=${safeInt(payload.shmf.n_total_subhalos, '0')}`;
       this.renderKpis();
       this.renderSatelliteTable();
       this.syncRadialOrTable();
-      requestAnimationFrame(() => {
-        if (this.openState) this.redrawAll();
-      });
+      this.scheduleRedraw();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
-      if (seq !== this.reqSeq || !this.openState) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      if (ctrl.signal.aborted || isAbortError(err)) return;
+      if (seq !== this.reqSeq || !this.openState || this.destroyed) return;
+      this.loading = false;
+      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240);
       this.statusEl.textContent = 'Error';
+      if (!this.data) {
+        this.kpiStripEl.innerHTML = '';
+        this.tableBodyEl.innerHTML =
+          '<tr><td colspan="7">Substructure analysis unavailable.</td></tr>';
+      }
       this.opts.onNotify?.('Substructure Lab error', msg);
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -889,86 +1140,97 @@ export class SubstructureLabModal {
     const d = this.data;
     if (!d) return;
 
-    const mHost12 = (d.host_m200_msun / 1e12).toFixed(2);
+    const mHost12 =
+      typeof d.host_m200_msun === 'number' && Number.isFinite(d.host_m200_msun)
+        ? (d.host_m200_msun / 1e12).toFixed(2)
+        : '\u2014';
+    const nFail = d.tbtf.n_massive_failures;
     const failCls =
-      d.tbtf.n_massive_failures === 0
-        ? 'sub-kpi-ok'
-        : d.tbtf.n_massive_failures <= 2
-          ? 'sub-kpi-warn'
-          : 'sub-kpi-alert';
+      typeof nFail !== 'number' || !Number.isFinite(nFail)
+        ? ''
+        : nFail === 0
+          ? 'sub-kpi-ok'
+          : nFail <= 2
+            ? 'sub-kpi-warn'
+            : 'sub-kpi-alert';
+    const pCa = d.planes.p_value_ca;
     const pCls =
-      d.planes.p_value_ca < 0.01
-        ? 'sub-kpi-alert'
-        : d.planes.p_value_ca < 0.05
-          ? 'sub-kpi-warn'
-          : 'sub-kpi-ok';
+      typeof pCa !== 'number' || !Number.isFinite(pCa) || pCa < 0 || pCa > 1.000001
+        ? ''
+        : pCa < 0.01
+          ? 'sub-kpi-alert'
+          : pCa < 0.05
+            ? 'sub-kpi-warn'
+            : 'sub-kpi-ok';
 
     this.kpiStripEl.innerHTML = `
       <div class="sub-kpi-card">
         <span class="sub-kpi-label">${formatMathHtml('Host Halo ($M_{200c}$ / $R_{200c}$)')}</span>
-        <span class="sub-kpi-val">${formatMathHtml(`${mHost12}×10^{12} M_sun, ${d.host_r200_kpc.toFixed(0)} kpc`)}</span>
+        <span class="sub-kpi-val">${formatMathHtml(`${mHost12}×10^{12} M_sun, ${safeFixed(d.host_r200_kpc, 0)} kpc`)}</span>
       </div>
       <div class="sub-kpi-card">
         <span class="sub-kpi-label">${formatMathHtml('SHMF MLE Slope $\\alpha$ (Aq: 1.90)')}</span>
-        <span class="sub-kpi-val">${formatMathHtml(`${d.shmf.alpha_mle.toFixed(2)} ± ${d.shmf.alpha_err.toFixed(2)}`)}</span>
+        <span class="sub-kpi-val">${formatMathHtml(`${safeFixed(d.shmf.alpha_mle, 2)} ± ${safeFixed(d.shmf.alpha_err, 2)}`)}</span>
       </div>
       <div class="sub-kpi-card ${failCls}">
         <span class="sub-kpi-label">${formatMathHtml('Too-Big-to-Fail $N_{\\rm TBTF}$')}</span>
-        <span class="sub-kpi-val">${d.tbtf.n_massive_failures} (DMO ${d.tbtf.n_massive_failures_dmo_ref} / Bary ${d.tbtf.n_massive_failures_baryonic_ref})</span>
+        <span class="sub-kpi-val">${safeInt(nFail)} (DMO ${safeInt(d.tbtf.n_massive_failures_dmo_ref)} / Bary ${safeInt(d.tbtf.n_massive_failures_baryonic_ref)})</span>
       </div>
       <div class="sub-kpi-card">
         <span class="sub-kpi-label">${formatMathHtml('Satellites ($N_{\\rm lum}$ / $f_{\\rm dark}$)')}</span>
-        <span class="sub-kpi-val">${d.shmf.n_luminous} lum, ${(d.shmf.f_dark_overall * 100).toFixed(0)}% dark</span>
+        <span class="sub-kpi-val">${safeInt(d.shmf.n_luminous)} lum, ${safeScaledFixed(d.shmf.f_dark_overall, 100, 0)}% dark</span>
       </div>
       <div class="sub-kpi-card">
         <span class="sub-kpi-label">${formatMathHtml('3D Plane ($c/a$, $\\Delta_{\\rm rms}$)')}</span>
-        <span class="sub-kpi-val">${d.planes.c_over_a.toFixed(3)}, ${d.planes.delta_rms_kpc.toFixed(1)} kpc</span>
+        <span class="sub-kpi-val">${safeFixed(d.planes.c_over_a, 3)}, ${safeFixed(d.planes.delta_rms_kpc, 1)} kpc</span>
       </div>
       <div class="sub-kpi-card ${pCls}">
         <span class="sub-kpi-label">${formatMathHtml('Isotropic Null $p_{\\rm iso}$ (1000 MC)')}</span>
-        <span class="sub-kpi-val">${formatPValue(d.planes.p_value_ca)}, ${(d.planes.f_corotating * 100).toFixed(0)}% corot</span>
+        <span class="sub-kpi-val">${formatPValue(pCa)}, ${safeScaledFixed(d.planes.f_corotating, 100, 0)}% corot</span>
       </div>
     `;
 
     // Update TBTF panel badge
     const badgeState =
-      d.tbtf.n_massive_failures === 0
-        ? 'is-ok'
-        : d.tbtf.n_massive_failures <= 2
-          ? 'is-warn'
-          : 'is-fail';
-    this.tbtfBadgeEl.className = `sub-tbtf-badge mono ${badgeState}`;
+      typeof nFail !== 'number' || !Number.isFinite(nFail)
+        ? ''
+        : nFail === 0
+          ? 'is-ok'
+          : nFail <= 2
+            ? 'is-warn'
+            : 'is-fail';
+    this.tbtfBadgeEl.className = badgeState ? `sub-tbtf-badge mono ${badgeState}` : 'sub-tbtf-badge mono';
     this.tbtfBadgeEl.innerHTML = formatMathHtml(
-      `$N_{\\rm TBTF} = ${d.tbtf.n_massive_failures}$ (DMO ${d.tbtf.n_massive_failures_dmo_ref} → Bary ${d.tbtf.n_massive_failures_baryonic_ref})`,
+      `$N_{\\rm TBTF} = ${safeInt(nFail)}$ (DMO ${safeInt(d.tbtf.n_massive_failures_dmo_ref)} → Bary ${safeInt(d.tbtf.n_massive_failures_baryonic_ref)})`,
     );
 
     this.planeReadoutEl.innerHTML = formatMathHtml(
-      `$c/a = ${d.planes.c_over_a.toFixed(2)}$   $\\Delta_{\\rm rms} = ${d.planes.delta_rms_kpc.toFixed(1)}$ kpc   $${formatPExpr('p', d.planes.p_value_ca)}$`,
+      `$c/a = ${safeFixed(d.planes.c_over_a, 2)}$   $\\Delta_{\\rm rms} = ${safeFixed(d.planes.delta_rms_kpc, 1)}$ kpc   $${formatPExpr('p', pCa)}$`,
     );
     this.radialReadoutEl.innerHTML = formatMathHtml(
-      `Inner survival: ${(d.inner_depletion_ratio * 100).toFixed(0)}%   $f_q = ${(d.f_quenched_overall * 100).toFixed(0)}\\%$`,
+      `Inner survival: ${safeScaledFixed(d.inner_depletion_ratio, 100, 0)}%   $f_q = ${safeScaledFixed(d.f_quenched_overall, 100, 0)}\\%$`,
     );
   }
 
   private renderSatelliteTable(): void {
     const d = this.data;
     if (!d) return;
-    const rows = [...d.subhalos_table];
+    const rows = Array.isArray(d.subhalos_table) ? [...d.subhalos_table] : [];
     const dir = this.sortAsc ? 1 : -1;
     rows.sort((a, b) => {
       switch (this.sortKey) {
         case 'name':
-          return dir * a.name.localeCompare(b.name);
+          return dir * String(a.name ?? '').localeCompare(String(b.name ?? ''));
         case 'm_sub':
-          return dir * (a.m_sub_msun - b.m_sub_msun);
+          return compareFiniteNumbers(a.m_sub_msun, b.m_sub_msun, dir);
         case 'm_star':
-          return dir * (a.m_star_msun - b.m_star_msun);
+          return compareFiniteNumbers(a.m_star_msun, b.m_star_msun, dir);
         case 'v_max':
-          return dir * (a.v_max_kms - b.v_max_kms);
+          return compareFiniteNumbers(a.v_max_kms, b.v_max_kms, dir);
         case 'v_half':
-          return dir * (a.v_half_kms - b.v_half_kms);
+          return compareFiniteNumbers(a.v_half_kms, b.v_half_kms, dir);
         case 'r_frac':
-          return dir * (a.r_over_r200 - b.r_over_r200);
+          return compareFiniteNumbers(a.r_over_r200, b.r_over_r200, dir);
         case 'state': {
           const score = (s: SubhaloRecord) =>
             s.is_massive_failure ? 3 : !s.is_luminous ? 2 : s.is_quenched ? 1 : 0;
@@ -978,9 +1240,16 @@ export class SubstructureLabModal {
     });
 
     this.el.querySelectorAll<HTMLTableCellElement>('.sub-sat-table th[data-sort]').forEach((th) => {
-      th.classList.toggle('is-sorted', th.dataset.sort === this.sortKey);
-      th.dataset.dir = th.dataset.sort === this.sortKey ? (this.sortAsc ? 'asc' : 'desc') : '';
+      const sorted = th.dataset.sort === this.sortKey;
+      th.classList.toggle('is-sorted', sorted);
+      th.dataset.dir = sorted ? (this.sortAsc ? 'asc' : 'desc') : '';
+      th.setAttribute('aria-sort', sorted ? (this.sortAsc ? 'ascending' : 'descending') : 'none');
     });
+
+    if (rows.length === 0) {
+      this.tableBodyEl.innerHTML = '<tr><td colspan="7">No subhalos available.</td></tr>';
+      return;
+    }
 
     this.tableBodyEl.innerHTML = rows
       .map((s) => {
@@ -993,12 +1262,12 @@ export class SubstructureLabModal {
               : '<span class="sub-chip sub-chip-sf">Star-Forming</span>';
         return `
           <tr>
-            <td class="sub-sat-name">${escapeHtml(s.name)}</td>
+            <td class="sub-sat-name">${escapeHtml(String(s.name ?? ''))}</td>
             <td class="mono">${formatLogMass(s.m_sub_msun)}</td>
             <td class="mono">${formatLogMass(s.m_star_msun)}</td>
-            <td class="mono">${s.v_max_kms.toFixed(1)}</td>
-            <td class="mono">${s.v_half_kms.toFixed(1)}</td>
-            <td class="mono">${s.r_over_r200.toFixed(2)}</td>
+            <td class="mono">${safeFixed(s.v_max_kms, 1)}</td>
+            <td class="mono">${safeFixed(s.v_half_kms, 1)}</td>
+            <td class="mono">${safeFixed(s.r_over_r200, 2)}</td>
             <td>${badge}</td>
           </tr>
         `;
@@ -1016,18 +1285,15 @@ export class SubstructureLabModal {
     w: number;
     h: number;
   } | null {
-    const rect = canvas.getBoundingClientRect();
-    const w = Math.max(120, Math.floor(rect.width));
-    const h = Math.max(90, Math.floor(rect.height));
-    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
-    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
-    }
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    return { ctx, w, h };
+    const setup = prepareHiDpiCanvas(canvas, {
+      minSize: 16,
+      minW: 120,
+      minH: 90,
+      fallbackW: 480,
+      fallbackH: 260,
+    });
+    if (!setup) return null;
+    return { ctx: setup.ctx, w: setup.w, h: setup.h };
   }
 
   private redrawAll(): void {
@@ -1101,13 +1367,16 @@ export class SubstructureLabModal {
         dash: number[],
         fillBand = false,
       ) => {
+        if (!Array.isArray(pts) || pts.length === 0) return;
         if (fillBand) {
           ctx.beginPath();
           let started = false;
           for (const p of pts) {
-            if (!p.y_hi || p.y_hi <= 0) continue;
+            if (!Number.isFinite(p.x)) continue;
+            const yHi = safeLog10(p.y_hi);
+            if (yHi === null) continue;
             const px = toX(p.x);
-            const py = toY(Math.log10(p.y_hi));
+            const py = toY(yHi);
             if (!started) {
               ctx.moveTo(px, py);
               started = true;
@@ -1115,12 +1384,16 @@ export class SubstructureLabModal {
           }
           for (let i = pts.length - 1; i >= 0; i--) {
             const p = pts[i];
-            if (!p.y_lo || p.y_lo <= 0) continue;
-            ctx.lineTo(toX(p.x), toY(Math.log10(p.y_lo)));
+            if (!Number.isFinite(p.x)) continue;
+            const yLo = safeLog10(p.y_lo);
+            if (yLo === null) continue;
+            ctx.lineTo(toX(p.x), toY(yLo));
           }
-          ctx.closePath();
-          ctx.fillStyle = pal.bandFill;
-          ctx.fill();
+          if (started) {
+            ctx.closePath();
+            ctx.fillStyle = pal.bandFill;
+            ctx.fill();
+          }
         }
         ctx.beginPath();
         ctx.setLineDash(dash);
@@ -1128,9 +1401,11 @@ export class SubstructureLabModal {
         ctx.lineWidth = 1.5;
         let first = true;
         for (const p of pts) {
-          if (p.y <= 0) continue;
+          if (!Number.isFinite(p.x)) continue;
+          const ly = safeLog10(p.y);
+          if (ly === null) continue;
           const px = toX(p.x);
-          const py = toY(Math.log10(p.y));
+          const py = toY(ly);
           if (first) {
             ctx.moveTo(px, py);
             first = false;
@@ -1145,7 +1420,11 @@ export class SubstructureLabModal {
       drawBench(d.shmf.tng50_curve, pal.secondary, [6, 2, 2, 2], false);
 
       // Active host cumulative SHMF + Poisson error bars
-      const validBins = d.shmf.bins.filter((b) => b.count_cum > 0);
+      const validBins = Array.isArray(d.shmf.bins)
+        ? d.shmf.bins.filter(
+            (b) => Number.isFinite(b.log10_mu_min) && Number.isFinite(b.count_cum) && b.count_cum > 0,
+          )
+        : [];
       ctx.beginPath();
       ctx.strokeStyle = pal.primary;
       ctx.lineWidth = 2.2;
@@ -1160,8 +1439,9 @@ export class SubstructureLabModal {
       for (const b of validBins) {
         const px = toX(b.log10_mu_min);
         const py = toY(Math.log10(b.count_cum));
-        const lo = Math.max(0.5, b.count_cum - b.count_cum_err);
-        const hi = b.count_cum + b.count_cum_err;
+        const err = Number.isFinite(b.count_cum_err) ? Math.max(0, b.count_cum_err) : 0;
+        const lo = Math.max(0.5, b.count_cum - err);
+        const hi = Math.max(lo, b.count_cum + err);
         ctx.strokeStyle = pal.primary;
         ctx.lineWidth = 1.1;
         ctx.beginPath();
@@ -1178,13 +1458,13 @@ export class SubstructureLabModal {
 
       // Compact legend (top-right)
       this.drawLegendBox(ctx, pal, padL + pw - 148, padT + 6, 142, [
-        { label: `Active (α=${d.shmf.alpha_mle.toFixed(2)})`, color: pal.primary, dash: [] },
+        { label: `Active (α=${safeFixed(d.shmf.alpha_mle, 2)})`, color: pal.primary, dash: [] },
         { label: 'Aquarius DMO (08)', color: pal.gold, dash: [5, 3] },
         { label: 'ELVIS Pair (14)', color: pal.violet, dash: [2, 3] },
         { label: 'TNG50 Hydro (21)', color: pal.secondary, dash: [6, 2] },
       ]);
       this.shmfReadoutEl.innerHTML = formatMathHtml(
-        `$\\alpha = ${d.shmf.alpha_mle.toFixed(2)} \\pm ${d.shmf.alpha_err.toFixed(2)}$   $N(>10^{-3}) = ${d.shmf.norm_cum_at_1e3.toFixed(0)}$`,
+        `$\\alpha = ${safeFixed(d.shmf.alpha_mle, 2)} \\pm ${safeFixed(d.shmf.alpha_err, 2)}$   $N(>10^{-3}) = ${safeFixed(d.shmf.norm_cum_at_1e3, 0)}$`,
       );
     } else if (this.shmfMode === 'mstar') {
       const xMin = 4.7;
@@ -1219,32 +1499,48 @@ export class SubstructureLabModal {
       ctx.clip();
 
       // SAGA DR3 16-84% shaded scatter envelope
-      const saga = d.satellite_lf.saga_mstar_envelope;
-      ctx.beginPath();
-      saga.forEach((p, i) => {
-        const px = toX(p.x);
-        const py = toY(Math.log10(Math.max(0.05, p.y_hi ?? p.y)));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      for (let i = saga.length - 1; i >= 0; i--) {
-        const p = saga[i];
-        ctx.lineTo(toX(p.x), toY(Math.log10(Math.max(0.05, p.y_lo ?? p.y))));
+      const saga = Array.isArray(d.satellite_lf.saga_mstar_envelope)
+        ? d.satellite_lf.saga_mstar_envelope.filter((p) => Number.isFinite(p.x))
+        : [];
+      if (saga.length > 0) {
+        ctx.beginPath();
+        let started = false;
+        saga.forEach((p) => {
+          const hiVal = typeof p.y_hi === 'number' && Number.isFinite(p.y_hi) ? p.y_hi : p.y;
+          if (!Number.isFinite(hiVal)) return;
+          const px = toX(p.x);
+          const py = toY(Math.log10(Math.max(0.05, hiVal)));
+          if (!started) {
+            ctx.moveTo(px, py);
+            started = true;
+          } else ctx.lineTo(px, py);
+        });
+        for (let i = saga.length - 1; i >= 0; i--) {
+          const p = saga[i];
+          const loVal = typeof p.y_lo === 'number' && Number.isFinite(p.y_lo) ? p.y_lo : p.y;
+          if (!Number.isFinite(loVal)) continue;
+          ctx.lineTo(toX(p.x), toY(Math.log10(Math.max(0.05, loVal))));
+        }
+        if (started) {
+          ctx.closePath();
+          ctx.fillStyle = pal.bandFill;
+          ctx.fill();
+        }
       }
-      ctx.closePath();
-      ctx.fillStyle = pal.bandFill;
-      ctx.fill();
 
       const drawLine = (pts: BenchmarkCurvePoint[], color: string, dash: number[], width = 1.6) => {
+        if (!Array.isArray(pts) || pts.length === 0) return;
         ctx.beginPath();
         ctx.setLineDash(dash);
         ctx.strokeStyle = color;
         ctx.lineWidth = width;
         let first = true;
         for (const p of pts) {
-          if (p.y <= 0) continue;
+          if (!Number.isFinite(p.x)) continue;
+          const ly = safeLog10(p.y);
+          if (ly === null) continue;
           const px = toX(p.x);
-          const py = toY(Math.log10(p.y));
+          const py = toY(ly);
           if (first) {
             ctx.moveTo(px, py);
             first = false;
@@ -1259,7 +1555,11 @@ export class SubstructureLabModal {
       drawLine(d.satellite_lf.m31_mstar_benchmark, pal.violet, [3, 3], 1.6);
 
       // Active host cumulative N(>M_*)
-      const pts = d.satellite_lf.mstar_cum.filter((p) => p.n_cum > 0);
+      const pts = Array.isArray(d.satellite_lf.mstar_cum)
+        ? d.satellite_lf.mstar_cum.filter(
+            (p) => Number.isFinite(p.log10_mstar) && Number.isFinite(p.n_cum) && p.n_cum > 0,
+          )
+        : [];
       ctx.beginPath();
       ctx.strokeStyle = pal.primary;
       ctx.lineWidth = 2.3;
@@ -1279,13 +1579,13 @@ export class SubstructureLabModal {
       ctx.restore();
 
       this.drawLegendBox(ctx, pal, padL + pw - 152, padT + 6, 146, [
-        { label: `Active (${d.physics_mode.toUpperCase()})`, color: pal.primary, dash: [] },
+        { label: `Active (${String(d.physics_mode ?? '').toUpperCase()})`, color: pal.primary, dash: [] },
         { label: 'SAGA DR3 (16-84%)', color: pal.gold, dash: [5, 3] },
         { label: 'Milky Way (DW+20)', color: pal.secondary, dash: [] },
         { label: 'M31 PAndAS (Mc12)', color: pal.violet, dash: [3, 3] },
       ]);
       this.shmfReadoutEl.innerHTML = formatMathHtml(
-        `SAGA-bright: ${d.satellite_lf.n_bright_saga}, Classical: ${d.satellite_lf.n_classical_mw_like}`,
+        `SAGA-bright: ${safeInt(d.satellite_lf.n_bright_saga)}, Classical: ${safeInt(d.satellite_lf.n_classical_mw_like)}`,
       );
     } else {
       // Cumulative N(<M_V) — brighter left (-19), fainter right (-5)
@@ -1320,32 +1620,48 @@ export class SubstructureLabModal {
       ctx.rect(padL, padT, pw, ph);
       ctx.clip();
 
-      const saga = d.satellite_lf.saga_mv_envelope;
-      ctx.beginPath();
-      saga.forEach((p, i) => {
-        const px = toX(p.x);
-        const py = toY(Math.log10(Math.max(0.05, p.y_hi ?? p.y)));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      for (let i = saga.length - 1; i >= 0; i--) {
-        const p = saga[i];
-        ctx.lineTo(toX(p.x), toY(Math.log10(Math.max(0.05, p.y_lo ?? p.y))));
+      const saga = Array.isArray(d.satellite_lf.saga_mv_envelope)
+        ? d.satellite_lf.saga_mv_envelope.filter((p) => Number.isFinite(p.x))
+        : [];
+      if (saga.length > 0) {
+        ctx.beginPath();
+        let started = false;
+        saga.forEach((p) => {
+          const hiVal = typeof p.y_hi === 'number' && Number.isFinite(p.y_hi) ? p.y_hi : p.y;
+          if (!Number.isFinite(hiVal)) return;
+          const px = toX(p.x);
+          const py = toY(Math.log10(Math.max(0.05, hiVal)));
+          if (!started) {
+            ctx.moveTo(px, py);
+            started = true;
+          } else ctx.lineTo(px, py);
+        });
+        for (let i = saga.length - 1; i >= 0; i--) {
+          const p = saga[i];
+          const loVal = typeof p.y_lo === 'number' && Number.isFinite(p.y_lo) ? p.y_lo : p.y;
+          if (!Number.isFinite(loVal)) continue;
+          ctx.lineTo(toX(p.x), toY(Math.log10(Math.max(0.05, loVal))));
+        }
+        if (started) {
+          ctx.closePath();
+          ctx.fillStyle = pal.bandFill;
+          ctx.fill();
+        }
       }
-      ctx.closePath();
-      ctx.fillStyle = pal.bandFill;
-      ctx.fill();
 
       const drawLine = (pts: BenchmarkCurvePoint[], color: string, dash: number[]) => {
+        if (!Array.isArray(pts) || pts.length === 0) return;
         ctx.beginPath();
         ctx.setLineDash(dash);
         ctx.strokeStyle = color;
         ctx.lineWidth = 1.6;
         let first = true;
         for (const p of pts) {
-          if (p.y <= 0) continue;
+          if (!Number.isFinite(p.x)) continue;
+          const ly = safeLog10(p.y);
+          if (ly === null) continue;
           const px = toX(p.x);
-          const py = toY(Math.log10(p.y));
+          const py = toY(ly);
           if (first) {
             ctx.moveTo(px, py);
             first = false;
@@ -1359,7 +1675,11 @@ export class SubstructureLabModal {
       drawLine(d.satellite_lf.mw_mv_benchmark, pal.secondary, []);
       drawLine(d.satellite_lf.m31_mv_benchmark, pal.violet, [3, 3]);
 
-      const pts = d.satellite_lf.mv_cum.filter((p) => p.n_cum > 0);
+      const pts = Array.isArray(d.satellite_lf.mv_cum)
+        ? d.satellite_lf.mv_cum.filter(
+            (p) => Number.isFinite(p.m_v) && Number.isFinite(p.n_cum) && p.n_cum > 0,
+          )
+        : [];
       ctx.beginPath();
       ctx.strokeStyle = pal.primary;
       ctx.lineWidth = 2.3;
@@ -1373,7 +1693,7 @@ export class SubstructureLabModal {
       ctx.restore();
 
       this.drawLegendBox(ctx, pal, padL + 8, padT + 6, 146, [
-        { label: `Active (${d.physics_mode.toUpperCase()})`, color: pal.primary, dash: [] },
+        { label: `Active (${String(d.physics_mode ?? '').toUpperCase()})`, color: pal.primary, dash: [] },
         { label: 'SAGA 16-84% Band', color: pal.gold, dash: [5, 3] },
         { label: 'Milky Way', color: pal.secondary, dash: [] },
         { label: 'M31 (PAndAS)', color: pal.violet, dash: [3, 3] },
@@ -1384,14 +1704,18 @@ export class SubstructureLabModal {
   private handleShmfHover(e: PointerEvent): void {
     const d = this.data;
     if (!d || this.shmfMode !== 'shmf') return;
+    if (!Number.isFinite(e.clientX)) return;
     const rect = this.shmfCanvasEl.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || rect.width <= 0) return;
     const mx = e.clientX - rect.left;
     const b = this.shmfPlotBox;
-    if (mx < b.x || mx > b.x + b.w) return;
+    if (b.w <= 0 || mx < b.x || mx > b.x + b.w) return;
     const logMu = b.xMin + ((mx - b.x) / b.w) * (b.xMax - b.xMin);
+    if (!Number.isFinite(logMu)) return;
     let nearest: ShmfBin | null = null;
     let bestDist = Infinity;
     for (const bin of d.shmf.bins) {
+      if (!Number.isFinite(bin.log10_mu_min)) continue;
       const dist = Math.abs(bin.log10_mu_min - logMu);
       if (dist < bestDist) {
         bestDist = dist;
@@ -1400,7 +1724,7 @@ export class SubstructureLabModal {
     }
     if (nearest) {
       this.shmfReadoutEl.innerHTML = formatMathHtml(
-        `$\\log\\mu = ${nearest.log10_mu_min.toFixed(2)}$   $N = ${nearest.count_cum}$   $f_{\\rm dark} = ${(nearest.f_dark * 100).toFixed(0)}\\%$`,
+        `$\\log\\mu = ${safeFixed(nearest.log10_mu_min, 2)}$   $N = ${safeInt(nearest.count_cum)}$   $f_{\\rm dark} = ${safeScaledFixed(nearest.f_dark, 100, 0)}\\%$`,
       );
     }
   }
@@ -1460,8 +1784,9 @@ export class SubstructureLabModal {
       ctx.clip();
 
       // Plot subhalo V_c(r) profiles
-      for (const curve of d.tbtf.subhalo_curves) {
-        if (curve.v_max_kms < 22.0) continue;
+      for (const curve of Array.isArray(d.tbtf.subhalo_curves) ? d.tbtf.subhalo_curves : []) {
+        if (!Number.isFinite(curve.v_max_kms) || curve.v_max_kms < 22.0) continue;
+        if (!Array.isArray(curve.r_grid_kpc) || !Array.isArray(curve.vc_kms)) continue;
         ctx.beginPath();
         ctx.strokeStyle = curve.is_massive_failure
           ? pal.danger
@@ -1469,11 +1794,17 @@ export class SubstructureLabModal {
             ? 'rgba(3, 105, 161, 0.50)'
             : 'rgba(56, 189, 248, 0.48)';
         ctx.lineWidth = curve.is_massive_failure ? 1.85 : 1.15;
+        let started = false;
         curve.r_grid_kpc.forEach((r, idx) => {
-          const px = toX(Math.log10(r));
-          const py = toY(curve.vc_kms[idx]);
-          if (idx === 0) ctx.moveTo(px, py);
-          else ctx.lineTo(px, py);
+          const lr = safeLog10(r);
+          const vc = curve.vc_kms[idx];
+          if (lr === null || !Number.isFinite(vc)) return;
+          const px = toX(lr);
+          const py = toY(vc);
+          if (!started) {
+            ctx.moveTo(px, py);
+            started = true;
+          } else ctx.lineTo(px, py);
         });
         ctx.stroke();
       }
@@ -1491,11 +1822,14 @@ export class SubstructureLabModal {
         Sagittarius: [-52, -7],
       };
 
-      for (const dsph of d.tbtf.classical_dsphs) {
-        const px = toX(Math.log10(dsph.r_half_kpc));
+      for (const dsph of Array.isArray(d.tbtf.classical_dsphs) ? d.tbtf.classical_dsphs : []) {
+        const lr = safeLog10(dsph.r_half_kpc);
+        if (lr === null || !Number.isFinite(dsph.v_half_kms)) continue;
+        const err = Number.isFinite(dsph.v_half_err_kms) ? Math.max(0, dsph.v_half_err_kms) : 0;
+        const px = toX(lr);
         const py = toY(dsph.v_half_kms);
-        const pyLo = toY(dsph.v_half_kms - dsph.v_half_err_kms);
-        const pyHi = toY(dsph.v_half_kms + dsph.v_half_err_kms);
+        const pyLo = toY(dsph.v_half_kms - err);
+        const pyHi = toY(dsph.v_half_kms + err);
 
         ctx.strokeStyle = pal.gold;
         ctx.lineWidth = 1.4;
@@ -1519,14 +1853,14 @@ export class SubstructureLabModal {
         const [ox, oy] = labelOffsets[dsph.name] ?? [5, -4];
         ctx.font = `600 9px ${UI_SANS}`;
         ctx.fillStyle = pal.text;
-        ctx.fillText(dsph.name, px + ox, py + oy);
+        ctx.fillText(String(dsph.name ?? ''), px + ox, py + oy);
       }
 
       ctx.restore();
 
       // Legend top-left
       this.drawLegendBox(ctx, pal, padL + 6, padT + 6, 152, [
-        { label: `TBTF Failure (${d.tbtf.n_massive_failures})`, color: pal.danger, dash: [] },
+        { label: `TBTF Failure (${safeInt(d.tbtf.n_massive_failures)})`, color: pal.danger, dash: [] },
         { label: 'Consistent Subhalos', color: pal.primary, dash: [] },
         { label: '9 MW Classical dSphs', color: pal.gold, dash: [] },
       ]);
@@ -1575,22 +1909,30 @@ export class SubstructureLabModal {
       ctx.setLineDash([]);
 
       // DMO reference curve
+      const vmaxFn = Array.isArray(d.tbtf.vmax_function) ? d.tbtf.vmax_function : [];
       ctx.beginPath();
       ctx.strokeStyle = pal.gold;
       ctx.setLineDash([5, 3]);
       ctx.lineWidth = 1.6;
-      d.tbtf.vmax_function.forEach((p, i) => {
-        if (p.n_cum_dmo_ref <= 0) return;
+      let dmoStarted = false;
+      for (const p of vmaxFn) {
+        if (!Number.isFinite(p.v_max_kms)) continue;
+        const ly = safeLog10(p.n_cum_dmo_ref);
+        if (ly === null) continue;
         const px = toX(p.v_max_kms);
-        const py = toY(Math.log10(p.n_cum_dmo_ref));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+        const py = toY(ly);
+        if (!dmoStarted) {
+          ctx.moveTo(px, py);
+          dmoStarted = true;
+        } else ctx.lineTo(px, py);
+      }
       ctx.stroke();
       ctx.setLineDash([]);
 
       // Active velocity function
-      const valid = d.tbtf.vmax_function.filter((p) => p.n_cum > 0);
+      const valid = vmaxFn.filter(
+        (p) => Number.isFinite(p.v_max_kms) && Number.isFinite(p.n_cum) && p.n_cum > 0,
+      );
       ctx.beginPath();
       ctx.strokeStyle = pal.primary;
       ctx.lineWidth = 2.3;
@@ -1610,7 +1952,7 @@ export class SubstructureLabModal {
       ctx.restore();
 
       this.drawLegendBox(ctx, pal, padL + pw - 150, padT + 6, 144, [
-        { label: `Active (${d.physics_mode.toUpperCase()})`, color: pal.primary, dash: [] },
+        { label: `Active (${String(d.physics_mode ?? '').toUpperCase()})`, color: pal.primary, dash: [] },
         { label: 'Aquarius DMO Ref', color: pal.gold, dash: [5, 3] },
         { label: 'TBTF Regime (>30)', color: pal.danger, dash: [4, 3] },
       ]);
@@ -1620,20 +1962,26 @@ export class SubstructureLabModal {
   private handleTbtfHover(e: PointerEvent): void {
     const d = this.data;
     if (!d || this.tbtfMode !== 'vc') return;
+    if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
     const rect = this.tbtfCanvasEl.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height)) return;
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
     const b = this.tbtfPlotBox;
-    if (mx < b.x || mx > b.x + b.w || my < b.y || my > b.y + b.h) return;
+    if (b.w <= 0 || b.h <= 0 || b.vMax <= 0 || mx < b.x || mx > b.x + b.w || my < b.y || my > b.y + b.h) {
+      return;
+    }
 
     const toX = (logR: number) => b.x + ((logR - b.logRMin) / (b.logRMax - b.logRMin)) * b.w;
     const toY = (v: number) => b.y + b.h - (v / b.vMax) * b.h;
-    for (const dsph of d.tbtf.classical_dsphs) {
-      const dx = mx - toX(Math.log10(dsph.r_half_kpc));
+    for (const dsph of Array.isArray(d.tbtf.classical_dsphs) ? d.tbtf.classical_dsphs : []) {
+      const lr = safeLog10(dsph.r_half_kpc);
+      if (lr === null || !Number.isFinite(dsph.v_half_kms)) continue;
+      const dx = mx - toX(lr);
       const dy = my - toY(dsph.v_half_kms);
       if (dx * dx + dy * dy < 144) {
         this.tbtfBadgeEl.innerHTML = formatMathHtml(
-          `${dsph.name}: $r_{1/2}=${dsph.r_half_kpc.toFixed(2)}$ kpc   $V_{1/2}=${dsph.v_half_kms.toFixed(1)} \\pm ${dsph.v_half_err_kms.toFixed(1)}$ km/s`,
+          `${dsph.name}: $r_{1/2}=${safeFixed(dsph.r_half_kpc, 2)}$ kpc   $V_{1/2}=${safeFixed(dsph.v_half_kms, 1)} \\pm ${safeFixed(dsph.v_half_err_kms, 1)}$ km/s`,
         );
         return;
       }
@@ -1673,7 +2021,11 @@ export class SubstructureLabModal {
   ): void {
     const cx = w * 0.43;
     const cy = h * 0.53;
-    const scale = Math.min(w * 0.36, h * 0.40) / Math.max(80, d.host_r200_kpc);
+    const rVir =
+      typeof d.host_r200_kpc === 'number' && Number.isFinite(d.host_r200_kpc) && d.host_r200_kpc > 0
+        ? d.host_r200_kpc
+        : 200;
+    const scale = Math.min(w * 0.36, h * 0.40) / Math.max(80, rVir);
     const cosY = Math.cos(this.camYaw);
     const sinY = Math.sin(this.camYaw);
     const cosP = Math.cos(this.camPitch);
@@ -1688,8 +2040,6 @@ export class SubstructureLabModal {
       const y2 = z * sinP + y1 * cosP;
       return [cx + x1 * scale, cy - z2 * scale, y2];
     };
-
-    const rVir = d.host_r200_kpc;
 
     // 1. Subtle virial sphere wireframe circles
     ctx.strokeStyle = pal.grid;
@@ -1764,7 +2114,15 @@ export class SubstructureLabModal {
     ctx.stroke();
 
     // 3. Depth-sorted satellites + orthogonal drop stems onto the best-fit disk
-    const projected = d.planes.satellites.map((sat) => {
+    const sats = Array.isArray(d.planes.satellites)
+      ? d.planes.satellites.filter(
+          (sat) =>
+            Number.isFinite(sat.proj_major_kpc) &&
+            Number.isFinite(sat.proj_inter_kpc) &&
+            Number.isFinite(sat.proj_minor_kpc),
+        )
+      : [];
+    const projected = sats.map((sat) => {
       const [sx, sy, depth] = project(sat.proj_major_kpc, sat.proj_inter_kpc, sat.proj_minor_kpc);
       const [fx, fy] = project(sat.proj_major_kpc, sat.proj_inter_kpc, 0);
       return { sat, sx, sy, fx, fy, depth };
@@ -1781,7 +2139,8 @@ export class SubstructureLabModal {
       ctx.lineTo(p.sx, p.sy);
       ctx.stroke();
 
-      const radius = Math.max(2.8, Math.min(6.2, 2.2 + (p.sat.log10_mstar - 5.0) * 0.72));
+      const logMstar = Number.isFinite(p.sat.log10_mstar) ? p.sat.log10_mstar : 6.0;
+      const radius = clampFinite(2.2 + (logMstar - 5.0) * 0.72, 2.8, 6.2, 3.2);
       ctx.fillStyle = color;
       ctx.strokeStyle = pal.plotBg;
       ctx.lineWidth = 1.1;
@@ -1801,27 +2160,28 @@ export class SubstructureLabModal {
     ctx.strokeStyle = pal.grid;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(gx, gy, gw, gh, 7);
+    safeRoundRect(ctx, gx, gy, gw, gh, 7);
     ctx.fill();
     ctx.stroke();
 
     const pVal = d.planes.p_value_ca;
-    const pColor = pVal < 0.01 ? pal.danger : pVal < 0.05 ? pal.gold : pal.secondary;
+    const pValid = typeof pVal === 'number' && Number.isFinite(pVal) && pVal >= 0 && pVal <= 1.000001;
+    const pColor = !pValid ? pal.muted : pVal < 0.01 ? pal.danger : pVal < 0.05 ? pal.gold : pal.secondary;
 
     ctx.font = `700 9.5px ${UI_SANS}`;
     ctx.fillStyle = pal.muted;
     ctx.fillText('PLANE ANISOTROPY', gx + 8, gy + 15);
 
-    drawMathText(ctx, `c/a = ${d.planes.c_over_a.toFixed(3)}`, gx + 8, gy + 31, {
+    drawMathText(ctx, `c/a = ${safeFixed(d.planes.c_over_a, 3)}`, gx + 8, gy + 31, {
       color: pal.text,
       size: 11,
       weight: 600,
     });
-    drawMathText(ctx, `b/a = ${d.planes.b_over_a.toFixed(3)}`, gx + 8, gy + 46, {
+    drawMathText(ctx, `b/a = ${safeFixed(d.planes.b_over_a, 3)}`, gx + 8, gy + 46, {
       color: pal.muted,
       size: 10,
     });
-    drawMathText(ctx, `Δ_{rms} = ${d.planes.delta_rms_kpc.toFixed(1)} kpc`, gx + 8, gy + 61, {
+    drawMathText(ctx, `Δ_{rms} = ${safeFixed(d.planes.delta_rms_kpc, 1)} kpc`, gx + 8, gy + 61, {
       color: pal.text,
       size: 10.5,
       weight: 600,
@@ -1839,15 +2199,17 @@ export class SubstructureLabModal {
     const barH = 8;
     ctx.fillStyle = pal.grid;
     ctx.beginPath();
-    ctx.roundRect(barX, barY, barW, barH, 4);
+    safeRoundRect(ctx, barX, barY, barW, barH, 4);
     ctx.fill();
 
     // Fill length = rarity (-log10(p)/3 clamped to [0.05, 1])
-    const rarity = Math.max(0.05, Math.min(1.0, -Math.log10(Math.max(1e-3, pVal)) / 3.0));
-    ctx.fillStyle = pColor;
-    ctx.beginPath();
-    ctx.roundRect(barX, barY, barW * rarity, barH, 4);
-    ctx.fill();
+    const rarity = pValid ? clampFinite(-Math.log10(Math.max(1e-3, pVal)) / 3.0, 0.05, 1.0, 0.05) : 0;
+    if (rarity > 0) {
+      ctx.fillStyle = pColor;
+      ctx.beginPath();
+      safeRoundRect(ctx, barX, barY, barW * rarity, barH, 4);
+      ctx.fill();
+    }
 
     ctx.font = `600 8.5px ${UI_SANS}`;
     ctx.fillStyle = pal.muted;
@@ -1863,7 +2225,7 @@ export class SubstructureLabModal {
     ctx.fill();
     ctx.fillStyle = pal.text;
     ctx.font = `500 9px ${UI_SANS}`;
-    ctx.fillText(`Co-rot (${(d.planes.f_corotating * 100).toFixed(0)}%)`, barX + 11, gy + gh - 19);
+    ctx.fillText(`Co-rot (${safeScaledFixed(d.planes.f_corotating, 100, 0)}%)`, barX + 11, gy + gh - 19);
 
     ctx.fillStyle = pal.danger;
     ctx.beginPath();
@@ -1892,7 +2254,13 @@ export class SubstructureLabModal {
     const pw = Math.max(60, w - padL - padR);
     const ph = Math.max(50, h - padT - padB);
 
-    const maxFrac = Math.max(0.18, ...d.planes.mc_ca_histogram.map((b) => b.fraction * 1.18));
+    const hist = Array.isArray(d.planes.mc_ca_histogram) ? d.planes.mc_ca_histogram : [];
+    let maxFrac = 0.18;
+    for (const b of hist) {
+      if (typeof b.fraction === 'number' && Number.isFinite(b.fraction) && b.fraction > 0) {
+        maxFrac = Math.max(maxFrac, b.fraction * 1.18);
+      }
+    }
     const toX = (ca: number) => padL + ca * pw;
     const toY = (f: number) => padT + ph - (f / maxFrac) * ph;
 
@@ -1914,18 +2282,21 @@ export class SubstructureLabModal {
     );
 
     // 5-95% isotropic band
-    const x05 = toX(d.planes.mc_ca_p05);
-    const x95 = toX(d.planes.mc_ca_p95);
-    ctx.fillStyle = pal.bandFill;
-    ctx.fillRect(x05, padT, Math.max(1, x95 - x05), ph);
+    if (Number.isFinite(d.planes.mc_ca_p05) && Number.isFinite(d.planes.mc_ca_p95)) {
+      const x05 = toX(clampFinite(d.planes.mc_ca_p05, 0, 1, 0));
+      const x95 = toX(clampFinite(d.planes.mc_ca_p95, 0, 1, 1));
+      ctx.fillStyle = pal.bandFill;
+      ctx.fillRect(Math.min(x05, x95), padT, Math.max(1, Math.abs(x95 - x05)), ph);
+    }
 
     // Histogram bars
-    const nBins = d.planes.mc_ca_histogram.length;
+    const nBins = hist.length;
     const bw = pw / Math.max(1, nBins);
     for (let i = 0; i < nBins; i++) {
-      const b = d.planes.mc_ca_histogram[i];
+      const b = hist[i];
+      if (!Number.isFinite(b.fraction) || b.fraction < 0) continue;
       const bx = padL + i * bw + 1;
-      const by = toY(b.fraction);
+      const by = toY(Math.min(maxFrac, b.fraction));
       const bh = padT + ph - by;
       ctx.fillStyle = pal.isLight ? 'rgba(3, 105, 161, 0.42)' : 'rgba(56, 189, 248, 0.45)';
       ctx.fillRect(bx, by, Math.max(2, bw - 2), bh);
@@ -1935,29 +2306,33 @@ export class SubstructureLabModal {
     }
 
     // Observed c/a marker line
-    const xObs = toX(d.planes.c_over_a);
-    ctx.strokeStyle = pal.danger;
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    ctx.moveTo(xObs, padT);
-    ctx.lineTo(xObs, padT + ph);
-    ctx.stroke();
+    if (Number.isFinite(d.planes.c_over_a)) {
+      const xObs = toX(clampFinite(d.planes.c_over_a, 0, 1, 0));
+      ctx.strokeStyle = pal.danger;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.moveTo(xObs, padT);
+      ctx.lineTo(xObs, padT + ph);
+      ctx.stroke();
+    }
 
     // Median MC dashed line
-    const xMed = toX(d.planes.mc_ca_median);
-    ctx.strokeStyle = pal.gold;
-    ctx.setLineDash([4, 3]);
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(xMed, padT);
-    ctx.lineTo(xMed, padT + ph);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    if (Number.isFinite(d.planes.mc_ca_median)) {
+      const xMed = toX(clampFinite(d.planes.mc_ca_median, 0, 1, 0.5));
+      ctx.strokeStyle = pal.gold;
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(xMed, padT);
+      ctx.lineTo(xMed, padT + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
     this.drawLegendBox(ctx, pal, padL + pw - 166, padT + 6, 160, [
-      { label: `Obs c/a=${d.planes.c_over_a.toFixed(3)} (${formatPExpr('p', d.planes.p_value_ca)})`, color: pal.danger, dash: [] },
-      { label: `Iso Median (${d.planes.mc_ca_median.toFixed(2)})`, color: pal.gold, dash: [4, 3] },
-      { label: `${d.planes.n_mc} Isotropic MC Trials`, color: pal.primary, dash: [] },
+      { label: `Obs c/a=${safeFixed(d.planes.c_over_a, 3)} (${formatPExpr('p', d.planes.p_value_ca)})`, color: pal.danger, dash: [] },
+      { label: `Iso Median (${safeFixed(d.planes.mc_ca_median, 2)})`, color: pal.gold, dash: [4, 3] },
+      { label: `${safeInt(d.planes.n_mc)} Isotropic MC Trials`, color: pal.primary, dash: [] },
     ]);
   }
 
@@ -2016,10 +2391,16 @@ export class SubstructureLabModal {
 
     // Satellite orbital poles (omit satellites with undefined orbital angular momentum)
     let validPoleCount = 0;
-    for (const sat of d.planes.satellites) {
-      if (sat.has_valid_pole === false) continue;
+    for (const sat of Array.isArray(d.planes.satellites) ? d.planes.satellites : []) {
+      if (
+        sat.has_valid_pole === false ||
+        !Number.isFinite(sat.pole_lon_deg) ||
+        !Number.isFinite(sat.pole_lat_deg)
+      ) {
+        continue;
+      }
       validPoleCount += 1;
-      const [px, py] = aitoff(sat.pole_lon_deg, sat.pole_lat_deg);
+      const [px, py] = aitoff(sat.pole_lon_deg, clampFinite(sat.pole_lat_deg, -90, 90, 0));
       ctx.fillStyle = sat.is_corotating ? pal.secondary : pal.danger;
       ctx.strokeStyle = pal.plotBg;
       ctx.lineWidth = 1;
@@ -2030,31 +2411,39 @@ export class SubstructureLabModal {
     }
 
     // Plane normal marker
-    const nLon = (Math.atan2(d.planes.plane_normal[1], d.planes.plane_normal[0]) * 180) / Math.PI;
-    const nLat = (Math.asin(Math.max(-1, Math.min(1, d.planes.plane_normal[2]))) * 180) / Math.PI;
-    const [nx, ny] = aitoff(nLon, nLat);
-    ctx.strokeStyle = pal.gold;
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(nx, ny, 7, 0, Math.PI * 2);
-    ctx.stroke();
+    if (Array.isArray(d.planes.plane_normal) && d.planes.plane_normal.length >= 3) {
+      const [nxVec, nyVec, nzVec] = d.planes.plane_normal;
+      const normalNorm = Math.hypot(nxVec, nyVec, nzVec);
+      if (Number.isFinite(normalNorm) && normalNorm > 1e-9) {
+        const nLon = (Math.atan2(nyVec / normalNorm, nxVec / normalNorm) * 180) / Math.PI;
+        const nLat = (Math.asin(clampFinite(nzVec / normalNorm, -1, 1, 0)) * 180) / Math.PI;
+        const [nx, ny] = aitoff(nLon, nLat);
+        ctx.strokeStyle = pal.gold;
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(nx, ny, 7, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+    }
 
     // Mean orbital pole marker (omit when undefined: zero vector or < 2 valid poles)
-    const [mxVec, myVec, mzVec] = d.planes.mean_orbital_pole;
-    const meanPoleNorm = Math.hypot(mxVec, myVec, mzVec);
-    if (validPoleCount >= 2 && Number.isFinite(meanPoleNorm) && meanPoleNorm > 1e-9) {
-      const mLon = (Math.atan2(myVec / meanPoleNorm, mxVec / meanPoleNorm) * 180) / Math.PI;
-      const mLat = (Math.asin(Math.max(-1, Math.min(1, mzVec / meanPoleNorm))) * 180) / Math.PI;
-      const [mx, my] = aitoff(mLon, mLat);
-      ctx.fillStyle = pal.gold;
-      ctx.beginPath();
-      ctx.arc(mx, my, 4.2, 0, Math.PI * 2);
-      ctx.fill();
+    if (Array.isArray(d.planes.mean_orbital_pole) && d.planes.mean_orbital_pole.length >= 3) {
+      const [mxVec, myVec, mzVec] = d.planes.mean_orbital_pole;
+      const meanPoleNorm = Math.hypot(mxVec, myVec, mzVec);
+      if (validPoleCount >= 2 && Number.isFinite(meanPoleNorm) && meanPoleNorm > 1e-9) {
+        const mLon = (Math.atan2(myVec / meanPoleNorm, mxVec / meanPoleNorm) * 180) / Math.PI;
+        const mLat = (Math.asin(clampFinite(mzVec / meanPoleNorm, -1, 1, 0)) * 180) / Math.PI;
+        const [mx, my] = aitoff(mLon, mLat);
+        ctx.fillStyle = pal.gold;
+        ctx.beginPath();
+        ctx.arc(mx, my, 4.2, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     drawMathText(
       ctx,
-      `Aitoff Orbital Poles, Δ_{std} = ${d.planes.pole_dispersion_deg.toFixed(1)}°, ${formatPExpr('p_{pole}', d.planes.p_value_poles)}`,
+      `Aitoff Orbital Poles, Δ_{std} = ${safeFixed(d.planes.pole_dispersion_deg, 1)}°, ${formatPExpr('p_{pole}', d.planes.p_value_poles)}`,
       cx,
       14,
       { align: 'center', color: pal.text, size: 10.5, weight: 600 },
@@ -2119,11 +2508,12 @@ export class SubstructureLabModal {
     ctx.setLineDash([]);
 
     // Bar chart of N_hydro / N_DMO radial survival ratio
-    const bins = d.radial_bins;
+    const bins = Array.isArray(d.radial_bins) ? d.radial_bins : [];
     const bw = pw / Math.max(1, bins.length);
     for (let i = 0; i < bins.length; i++) {
       const b = bins[i];
-      const val = Math.min(1.18, b.depletion_ratio_hydro_over_dmo);
+      if (!Number.isFinite(b.depletion_ratio_hydro_over_dmo)) continue;
+      const val = clampFinite(b.depletion_ratio_hydro_over_dmo, 0, 1.18, 0);
       const bx = padL + i * bw + 3;
       const by = toY(val);
       ctx.fillStyle = pal.isLight ? 'rgba(3, 105, 161, 0.24)' : 'rgba(56, 189, 248, 0.26)';
@@ -2138,17 +2528,27 @@ export class SubstructureLabModal {
     ctx.strokeStyle = pal.secondary;
     ctx.lineWidth = 1.9;
     ctx.setLineDash([5, 3]);
-    bins.forEach((b, i) => {
-      const px = toX(b.r_over_r200_max);
-      const py = toY(b.cumulative_fraction);
-      if (i === 0) ctx.moveTo(toX(0), toY(0));
+    let cumStarted = false;
+    for (const b of bins) {
+      if (!Number.isFinite(b.r_over_r200_max) || !Number.isFinite(b.cumulative_fraction)) continue;
+      const px = toX(clampFinite(b.r_over_r200_max, 0, 1.2, 0));
+      const py = toY(clampFinite(b.cumulative_fraction, 0, 1.2, 0));
+      if (!cumStarted) {
+        ctx.moveTo(toX(0), toY(0));
+        cumStarted = true;
+      }
       ctx.lineTo(px, py);
-    });
+    }
     ctx.stroke();
     ctx.setLineDash([]);
 
     // Quenched satellite fraction f_q(r/R200) with Wilson 68% error bars
-    const qBins = bins.filter((b) => b.n_luminous > 0);
+    const qBins = bins.filter(
+      (b) =>
+        b.n_luminous > 0 &&
+        Number.isFinite(b.r_over_r200_center) &&
+        Number.isFinite(b.f_quenched),
+    );
     ctx.beginPath();
     ctx.strokeStyle = pal.danger;
     ctx.lineWidth = 2.1;
@@ -2163,12 +2563,14 @@ export class SubstructureLabModal {
     for (const b of qBins) {
       const px = toX(b.r_over_r200_center);
       const py = toY(b.f_quenched);
-      ctx.strokeStyle = pal.danger;
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.moveTo(px, toY(b.f_quenched_lo));
-      ctx.lineTo(px, toY(b.f_quenched_hi));
-      ctx.stroke();
+      if (Number.isFinite(b.f_quenched_lo) && Number.isFinite(b.f_quenched_hi)) {
+        ctx.strokeStyle = pal.danger;
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(px, toY(b.f_quenched_lo));
+        ctx.lineTo(px, toY(b.f_quenched_hi));
+        ctx.stroke();
+      }
 
       ctx.fillStyle = pal.danger;
       ctx.strokeStyle = pal.plotBg;
@@ -2211,6 +2613,7 @@ export class SubstructureLabModal {
     ctx.lineWidth = 1;
     for (const xt of xTicks) {
       const px = toX(xt);
+      if (!Number.isFinite(px)) continue;
       ctx.beginPath();
       ctx.moveTo(px, padT);
       ctx.lineTo(px, padT + ph);
@@ -2223,6 +2626,7 @@ export class SubstructureLabModal {
     }
     for (const yt of yTicks) {
       const py = toY(yt);
+      if (!Number.isFinite(py)) continue;
       ctx.beginPath();
       ctx.moveTo(padL, py);
       ctx.lineTo(padL + pw, py);
@@ -2271,7 +2675,7 @@ export class SubstructureLabModal {
     ctx.strokeStyle = pal.grid;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(x, y, w, h, 5);
+    safeRoundRect(ctx, x, y, w, h, 5);
     ctx.fill();
     ctx.stroke();
 
@@ -2294,33 +2698,29 @@ export class SubstructureLabModal {
   }
 
   private exportCsv(): void {
-    if (!this.data) return;
+    if (this.destroyed || !this.data) return;
+    if (typeof this.data.csv !== 'string' || this.data.csv.length === 0) return;
     uisfx.play('select');
-    const blob = new Blob([this.data.csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `halosight_substructure_${this.preset}_${this.physicsMode}.csv`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    this.opts.onNotify?.('Exported Substructure CSV', a.download);
+    const filename = `halosight_substructure_${this.preset}_${this.physicsMode}.csv`;
+    downloadTextFile(this.data.csv, filename, 'text/csv;charset=utf-8');
+    this.opts.onNotify?.('Exported Substructure CSV', filename);
   }
 
   private async copyLatex(): Promise<void> {
-    if (!this.data) return;
+    if (this.destroyed || !this.data) return;
+    const latex = this.data.apj_latex;
+    if (typeof latex !== 'string' || latex.length === 0) return;
+    const presetLabel = String(this.data.preset_label ?? this.preset);
+    const modeLabel = String(this.data.physics_mode ?? this.physicsMode);
+    const filename = `halosight_substructure_${this.preset}_${this.physicsMode}.tex`;
     uisfx.play('select');
-    try {
-      await navigator.clipboard.writeText(this.data.apj_latex);
-      this.opts.onNotify?.('Copied ApJ LaTeX Table', `${this.data.preset_label} (${this.data.physics_mode})`);
-    } catch {
-      const blob = new Blob([this.data.apj_latex], { type: 'text/plain;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `halosight_substructure_${this.preset}_${this.physicsMode}.tex`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
-      this.opts.onNotify?.('Downloaded ApJ LaTeX Table', a.download);
+    const copied = await copyTextToClipboard(latex);
+    if (this.destroyed) return;
+    if (copied) {
+      this.opts.onNotify?.('Copied ApJ LaTeX Table', `${presetLabel} (${modeLabel})`);
+    } else {
+      downloadTextFile(latex, filename, 'text/plain;charset=utf-8');
+      this.opts.onNotify?.('Downloaded ApJ LaTeX Table', filename);
     }
   }
 }

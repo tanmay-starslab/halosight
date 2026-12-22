@@ -37,6 +37,7 @@ import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 export {
   isValidColormapId,
   isValidFieldId,
@@ -164,27 +165,110 @@ function formatIonLabel(raw: string): string {
   return map[clean] ?? clean.replace(/[_-]+/g, ' ');
 }
 
-function buildAbsoluteDeepLink(query: string): string {
-  const cleanQuery = query.startsWith('?') ? query : `?${query}`;
-  if (typeof window === 'undefined') return cleanQuery;
-  const origin =
-    window.location.origin && window.location.origin !== 'null'
-      ? window.location.origin
-      : 'http://127.0.0.1:8795';
-  const pathname = window.location.pathname || '/';
-  return `${origin}${pathname}${cleanQuery}`;
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/g;
+const UNSAFE_URL_SCHEME_RE = /^\s*(?:javascript|data|vbscript|file):/i;
+const FORBIDDEN_JSON_KEYS: ReadonlySet<string> = new Set([
+  '__proto__',
+  'constructor',
+  'prototype',
+]);
+const VALID_TAB_IDS: ReadonlySet<string> = new Set<ProjectBundleTabId>([
+  'save-restore',
+  'templates',
+  'reproducibility',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
-function triggerFileDownload(filename: string, content: string, mime = 'application/json'): void {
-  const blob = new Blob([content], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+export function sanitizeTemplateEntry(raw: unknown): ProjectTemplateEntry | null {
+  if (!isPlainObject(raw)) return null;
+  if (
+    typeof raw.template_id !== 'string' ||
+    typeof raw.name !== 'string' ||
+    typeof raw.category !== 'string' ||
+    typeof raw.scale_badge !== 'string' ||
+    typeof raw.summary !== 'string' ||
+    typeof raw.deep_link_query !== 'string'
+  ) {
+    return null;
+  }
+  const templateId = raw.template_id.trim();
+  if (!templateId) return null;
+  const b = raw.bundle;
+  if (!isPlainObject(b) || !isPlainObject(b.dataset) || !isPlainObject(b.viewport)) {
+    return null;
+  }
+  if (
+    typeof b.dataset.simulation_code !== 'string' ||
+    typeof b.viewport.layer !== 'string' ||
+    typeof b.viewport.palette !== 'string'
+  ) {
+    return null;
+  }
+  const sanitizedBundle = sanitizeProjectBundle(b).bundle;
+  return {
+    template_id: templateId,
+    name: sanitizeTextLine(raw.name, templateId, 160),
+    category: sanitizeTextLine(raw.category, 'General', 80),
+    scale_badge: sanitizeTextLine(raw.scale_badge, 'Project', 40),
+    summary: sanitizeTextLine(raw.summary, '', 600),
+    deep_link_query: raw.deep_link_query,
+    bundle: sanitizedBundle,
+  };
+}
+
+function sanitizeTextLine(raw: unknown, fallback: string, maxLen: number): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(CONTROL_CHARS_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.length > maxLen ? cleaned.slice(0, maxLen) : cleaned;
+}
+
+export function sanitizeDownloadFilename(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback;
+  const stripped = raw.replace(CONTROL_CHARS_RE, '').trim();
+  if (!stripped) return fallback;
+  const segments = stripped.split(/[\\/]+/).filter(Boolean);
+  const tail = segments[segments.length - 1] ?? '';
+  const cleaned = tail
+    .replace(/[:*?"<>|]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/\.{2,}/g, '.')
+    .replace(/^[.\-\s]+|[.\-\s]+$/g, '')
+    .slice(0, 120)
+    .replace(/[.\-\s]+$/g, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..') return fallback;
+  return cleaned;
+}
+
+export function buildSafeDeepLinkUrl(query: string): string {
+  const cleaned = typeof query === 'string' ? query.replace(CONTROL_CHARS_RE, '').trim() : '';
+  const safeQuery = !cleaned || UNSAFE_URL_SCHEME_RE.test(cleaned)
+    ? '?'
+    : cleaned.startsWith('?')
+      ? cleaned
+      : `?${cleaned}`;
+  if (typeof window === 'undefined' || !window.location) return safeQuery;
+  let origin = 'http://127.0.0.1:8795';
+  const rawOrigin = window.location.origin;
+  if (rawOrigin && rawOrigin !== 'null') {
+    try {
+      const parsed = new URL(rawOrigin);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        origin = parsed.origin;
+      }
+    } catch {
+      // Fallback to default local origin
+    }
+  }
+  const rawPath = (window.location.pathname || '/').replace(CONTROL_CHARS_RE, '');
+  const pathname = rawPath.startsWith('/') ? `/${rawPath.replace(/^\/+/, '')}` : `/${rawPath}`;
+  return `${origin}${pathname}${safeQuery}`;
 }
 
 export function parseRecentProjectsPayload(raw: string | null): RecentProjectRecord[] {
@@ -200,17 +284,18 @@ export function parseRecentProjectsPayload(raw: string | null): RecentProjectRec
       const rawBundle = rec.bundle as Record<string, unknown>;
       if (typeof rawBundle.title !== 'string' || !rawBundle.title.trim()) continue;
       const { bundle } = sanitizeProjectBundle(rawBundle);
-      const savedAtUtc =
-        typeof rec.savedAtUtc === 'string' && rec.savedAtUtc.trim().length > 0
-          ? rec.savedAtUtc.trim()
-          : bundle.created_utc || new Date(0).toISOString();
-      const shortFnv1a =
-        typeof rec.shortFnv1a === 'string' && rec.shortFnv1a.trim().length > 0
-          ? rec.shortFnv1a.trim().slice(0, 32)
-          : 'local';
+      const savedAtUtc = sanitizeTextLine(
+        rec.savedAtUtc,
+        bundle.created_utc || new Date(0).toISOString(),
+        64,
+      );
+      const shortFnv1a = sanitizeTextLine(rec.shortFnv1a, 'local', 32);
+      const rawQuery = typeof rec.deepLinkQuery === 'string'
+        ? rec.deepLinkQuery.replace(CONTROL_CHARS_RE, '').trim()
+        : '';
       const deepLinkQuery =
-        typeof rec.deepLinkQuery === 'string' && rec.deepLinkQuery.trim().length > 0
-          ? rec.deepLinkQuery.trim()
+        rawQuery && !UNSAFE_URL_SCHEME_RE.test(rawQuery)
+          ? rawQuery
           : buildLocalFallbackQuery(bundle);
       out.push({ savedAtUtc, shortFnv1a, deepLinkQuery, bundle });
       if (out.length >= 16) break;
@@ -241,8 +326,10 @@ export function writeRecentProjects(records: RecentProjectRecord[]): boolean {
 
 export class ProjectBundleModal {
   private _focusTrap: ModalFocusTrap | null = null;
+  private unbindBackdropGuard: (() => void) | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
+  private destroyed = false;
   private activeTab: ProjectBundleTabId = 'save-restore';
   private draftBundle: CgsProjectBundle;
   private latestReport: ProjectValidationReport | null = null;
@@ -250,6 +337,9 @@ export class ProjectBundleModal {
   private templatesLoaded = false;
   private recentProjects: RecentProjectRecord[] = [];
   private draftAbortCtrl: AbortController | null = null;
+  private templatesAbortCtrl: AbortController | null = null;
+  private citationAbortCtrl: AbortController | null = null;
+  private revokeTimers = new Map<ReturnType<typeof setTimeout>, string>();
   private draftGeneration = 0;
 
   private titleInput!: HTMLInputElement;
@@ -285,12 +375,13 @@ export class ProjectBundleModal {
   }
 
   open(initialTab: ProjectBundleTabId = 'save-restore'): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    if (this.destroyed) return;
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.openFlag = true;
     if (!isFullCatalogLoaded()) {
-      void ensureFullCatalogLoaded();
+      void ensureFullCatalogLoaded().catch(() => {});
     }
-    this.activeTab = initialTab;
+    this.activeTab = VALID_TAB_IDS.has(initialTab) ? initialTab : 'save-restore';
     this.invalidateDraftRequests();
     this.latestReport = null;
     this.draftBundle = this.opts.captureCurrentBundle();
@@ -331,16 +422,18 @@ export class ProjectBundleModal {
         : '';
     const nextViewport = { ...this.draftBundle.viewport };
     const nextNotes = [
-      this.draftBundle.notes?.trim() || '',
+      typeof this.draftBundle.notes === 'string' ? this.draftBundle.notes.trim() : '',
       sc ? `Scale=${sc}` : '',
-      params.cloudyModel ? `CLOUDY=${params.cloudyModel}` : '',
-      params.activeOverlays && params.activeOverlays.length > 0
+      typeof params.cloudyModel === 'string' && params.cloudyModel.trim()
+        ? `CLOUDY=${params.cloudyModel.trim()}`
+        : '',
+      Array.isArray(params.activeOverlays) && params.activeOverlays.length > 0
         ? `Overlays=${params.activeOverlays.join(',')}`
         : '',
     ]
       .filter(Boolean)
       .join(', ');
-    const nextTags = [...this.draftBundle.tags];
+    const nextTags = Array.isArray(this.draftBundle.tags) ? [...this.draftBundle.tags] : [];
     if (sc && !nextTags.includes(sc)) {
       nextTags.push(sc);
     }
@@ -355,16 +448,17 @@ export class ProjectBundleModal {
     this.latestReport = null;
     this.syncDraftInputs();
     this.renderLiveSummary();
-    if (this.openFlag) {
+    if (this.openFlag && !this.destroyed) {
       void this.validateDraftWithServer();
     }
   }
 
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.invalidateDraftRequests();
+    this.abortAuxRequests();
     if (!this.openFlag) return;
     this.openFlag = false;
-    this.invalidateDraftRequests();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -372,10 +466,7 @@ export class ProjectBundleModal {
   }
 
   dispose(): void {
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.openFlag = false;
-    this.invalidateDraftRequests();
+    this.destroy();
   }
 
   private invalidateDraftRequests(): number {
@@ -383,6 +474,78 @@ export class ProjectBundleModal {
     this.draftAbortCtrl = null;
     this.draftGeneration += 1;
     return this.draftGeneration;
+  }
+
+  private abortAuxRequests(): void {
+    this.templatesAbortCtrl?.abort();
+    this.templatesAbortCtrl = null;
+    this.citationAbortCtrl?.abort();
+    this.citationAbortCtrl = null;
+  }
+
+  private clearRevokeTimers(): void {
+    if (!this.revokeTimers) return;
+    for (const [timer, url] of this.revokeTimers) {
+      clearTimeout(timer);
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore teardown revoke failures
+      }
+    }
+    this.revokeTimers.clear();
+  }
+
+  private triggerTrackedDownload(
+    filename: string,
+    content: string,
+    mime = 'application/json',
+    fallbackFilename = 'halosight-export.json',
+  ): string {
+    const safeName = sanitizeDownloadFilename(filename, fallbackFilename);
+    if (
+      typeof document === 'undefined' ||
+      !document.body ||
+      typeof URL === 'undefined' ||
+      typeof URL.createObjectURL !== 'function'
+    ) {
+      return safeName;
+    }
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safeName;
+    document.body.appendChild(a);
+    try {
+      a.click();
+    } finally {
+      a.remove();
+    }
+    const revoke = () => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore revoke errors during teardown
+      }
+    };
+    const timerFn =
+      typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout.bind(window)
+        : setTimeout;
+    const timer = timerFn(() => {
+      this.revokeTimers?.delete(timer);
+      revoke();
+    }, 1000);
+    this.revokeTimers?.set(timer, url);
+    return safeName;
+  }
+
+  private copyTextSafely(text: string): Promise<boolean> {
+    return Promise.resolve()
+      .then(() => this.opts.onCopyText(text))
+      .then((ok) => Boolean(ok))
+      .catch(() => false);
   }
 
   private renderShell(): void {
@@ -405,20 +568,20 @@ export class ProjectBundleModal {
         </header>
 
         <nav class="pb-tabs" role="tablist" aria-label="Project Bundler sections">
-          <button type="button" class="pb-tab-btn active" role="tab" tabindex="0" data-pb-tab="save-restore" aria-selected="true">
+          <button type="button" id="pb-tab-save-restore" class="pb-tab-btn active" role="tab" tabindex="0" data-pb-tab="save-restore" aria-controls="pb-pane-save-restore" aria-selected="true">
             1. Save, Restore &amp; Deep Link
           </button>
-          <button type="button" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="templates" aria-selected="false">
+          <button type="button" id="pb-tab-templates" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="templates" aria-controls="pb-pane-templates" aria-selected="false">
             2. Starter Templates &amp; Recent Projects
           </button>
-          <button type="button" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="reproducibility" aria-selected="false">
+          <button type="button" id="pb-tab-reproducibility" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="reproducibility" aria-controls="pb-pane-reproducibility" aria-selected="false">
             3. JOSS / ApJ Reproducibility Card
           </button>
         </nav>
 
         <div class="pb-body">
           <!-- Tab 1: Save, Restore & Deep Link -->
-          <section class="pb-pane" data-pb-pane="save-restore">
+          <section id="pb-pane-save-restore" class="pb-pane" role="tabpanel" aria-labelledby="pb-tab-save-restore" data-pb-pane="save-restore">
             <div class="pb-grid-2">
               <div class="pb-panel">
                 <div class="pb-section-head">
@@ -518,7 +681,7 @@ export class ProjectBundleModal {
           </section>
 
           <!-- Tab 2: Starter Templates & Recent Projects -->
-          <section class="pb-pane" data-pb-pane="templates" hidden>
+          <section id="pb-pane-templates" class="pb-pane" role="tabpanel" aria-labelledby="pb-tab-templates" data-pb-pane="templates" hidden>
             <div class="pb-panel">
               <div class="pb-section-head">
                 <h3 class="pb-section-title">Curated Starter Project Templates (5 Cosmic Scales)</h3>
@@ -537,7 +700,7 @@ export class ProjectBundleModal {
           </section>
 
           <!-- Tab 3: JOSS / ApJ Reproducibility Card -->
-          <section class="pb-pane" data-pb-pane="reproducibility" hidden>
+          <section id="pb-pane-reproducibility" class="pb-pane" role="tabpanel" aria-labelledby="pb-tab-reproducibility" data-pb-pane="reproducibility" hidden>
             <div class="pb-panel">
               <div class="pb-section-head">
                 <h3 class="pb-section-title">Deterministic Integrity Fingerprint</h3>
@@ -606,11 +769,8 @@ export class ProjectBundleModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
+    this.unbindBackdropGuard?.();
+    this.unbindBackdropGuard = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
       this.close();
@@ -619,7 +779,9 @@ export class ProjectBundleModal {
     bindRovingTablist(this.el.querySelector<HTMLElement>('.pb-tabs[role="tablist"]'));
     this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.pbTab as ProjectBundleTabId;
+        const rawNext = btn.dataset.pbTab ?? '';
+        if (!VALID_TAB_IDS.has(rawNext)) return;
+        const next = rawNext as ProjectBundleTabId;
         if (next === this.activeTab) return;
         uisfx.play('click');
         this.activeTab = next;
@@ -692,25 +854,28 @@ export class ProjectBundleModal {
     this.el.querySelector('[data-action="copy-fingerprint"]')?.addEventListener('click', () => {
       const fp = this.latestReport?.computed_fingerprint ?? this.draftBundle.fingerprint;
       if (!fp) return;
-      void this.opts.onCopyText(fp).then((ok) => {
+      void this.copyTextSafely(fp).then((ok) => {
+        if (this.destroyed) return;
         uisfx.play(ok ? 'select' : 'click');
         this.opts.onNotify?.(ok ? 'Copied SHA-256 digest' : 'Digest ready', fp.slice(0, 16));
       });
     });
 
     this.el.querySelector('[data-action="copy-methods"]')?.addEventListener('click', () => {
-      const text = this.latestReport?.reproducibility.methods_text ?? '';
+      const text = this.latestReport?.reproducibility?.methods_text ?? '';
       if (!text) return;
-      void this.opts.onCopyText(text).then((ok) => {
+      void this.copyTextSafely(text).then((ok) => {
+        if (this.destroyed) return;
         uisfx.play(ok ? 'select' : 'click');
         this.opts.onNotify?.(ok ? 'Copied JOSS / ApJ Methods paragraph' : 'Methods text ready');
       });
     });
 
     this.el.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
-      const bib = this.latestReport?.reproducibility.bibtex ?? '';
+      const bib = this.latestReport?.reproducibility?.bibtex ?? '';
       if (!bib) return;
-      void this.opts.onCopyText(bib).then((ok) => {
+      void this.copyTextSafely(bib).then((ok) => {
+        if (this.destroyed) return;
         uisfx.play(ok ? 'select' : 'click');
         this.opts.onNotify?.(ok ? 'Copied BibTeX citations' : 'BibTeX ready');
       });
@@ -776,16 +941,19 @@ export class ProjectBundleModal {
   }
 
   private setStatus(kind: 'ok' | 'warn' | 'error', text: string): void {
+    if (!this.statusBannerEl) return;
     this.statusBannerEl.hidden = false;
     this.statusBannerEl.className = `pb-status-banner${kind === 'warn' ? ' is-warn' : kind === 'error' ? ' is-error' : ''}`;
-    this.statusBannerEl.textContent = text;
+    this.statusBannerEl.textContent = sanitizeTextLine(text, 'Status updated.', 600);
   }
 
   private renderLiveSummary(): void {
     const b = this.draftBundle;
+    const ions = Array.isArray(b.sightline?.ions) ? b.sightline.ions : [];
+    const impactVal = Number.isFinite(b.sightline?.impact_kpc) ? b.sightline.impact_kpc : 0;
     const ionsText =
-      b.sightline.enabled && b.sightline.ions.length > 0
-        ? `${b.sightline.impact_kpc.toFixed(1)} kpc (${b.sightline.ions.map(formatIonLabel).join(', ')})`
+      b.sightline?.enabled && ions.length > 0
+        ? `${impactVal.toFixed(1)} kpc (${ions.map(formatIonLabel).join(', ')})`
         : 'Sightline Disabled';
     const labText = b.active_lab?.lab_id
       ? formatHumanLabel(b.active_lab.lab_id, LAB_LABELS)
@@ -817,13 +985,20 @@ export class ProjectBundleModal {
   private renderValidationState(): void {
     const rep = this.latestReport;
     const query = rep?.deep_link_query ?? buildLocalFallbackQuery(this.draftBundle);
-    this.deepLinkPreviewEl.textContent = buildAbsoluteDeepLink(query);
+    this.deepLinkPreviewEl.textContent = buildSafeDeepLinkUrl(query);
 
     if (rep) {
-      this.fpHashEl.textContent = rep.computed_fingerprint;
-      this.fpFnvEl.textContent = `FNV-1a 64-bit: ${rep.short_fnv1a}, Status: ${formatHumanLabel(rep.fingerprint_status)}`;
-      this.methodsBoxEl.textContent = rep.reproducibility.methods_text;
-      this.bibtexBoxEl.textContent = rep.reproducibility.bibtex;
+      const fp = typeof rep.computed_fingerprint === 'string' ? rep.computed_fingerprint : '';
+      const fnv = typeof rep.short_fnv1a === 'string' ? rep.short_fnv1a : 'local';
+      const status = typeof rep.fingerprint_status === 'string' ? rep.fingerprint_status : 'unknown';
+      this.fpHashEl.textContent = fp || 'Unavailable';
+      this.fpFnvEl.textContent = `FNV-1a 64-bit: ${fnv}, Status: ${formatHumanLabel(status)}`;
+      this.methodsBoxEl.textContent =
+        typeof rep.reproducibility?.methods_text === 'string'
+          ? rep.reproducibility.methods_text
+          : '';
+      this.bibtexBoxEl.textContent =
+        typeof rep.reproducibility?.bibtex === 'string' ? rep.reproducibility.bibtex : '';
     } else {
       this.fpHashEl.textContent = 'Connect to local Rust server for SHA-256 verification';
       this.fpFnvEl.textContent = 'FNV-1a 64-bit: pending server check';
@@ -833,6 +1008,7 @@ export class ProjectBundleModal {
   private async validateDraftWithServer(
     announce = false,
   ): Promise<{ status: 'ok'; report: ProjectValidationReport } | { status: 'aborted' } | { status: 'error' }> {
+    if (this.destroyed) return { status: 'aborted' };
     const gen = this.invalidateDraftRequests();
     const ctrl = new AbortController();
     this.draftAbortCtrl = ctrl;
@@ -844,12 +1020,26 @@ export class ProjectBundleModal {
         signal: ctrl.signal,
         body: JSON.stringify(this.draftBundle),
       });
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return { status: 'aborted' };
+      if (this.destroyed || ctrl.signal.aborted || gen !== this.draftGeneration) {
+        return { status: 'aborted' };
+      }
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const report = (await resp.json()) as ProjectValidationReport;
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return { status: 'aborted' };
+      if (this.destroyed || ctrl.signal.aborted || gen !== this.draftGeneration) {
+        return { status: 'aborted' };
+      }
+      if (
+        !report ||
+        typeof report !== 'object' ||
+        Array.isArray(report) ||
+        !report.normalized ||
+        typeof report.normalized !== 'object' ||
+        Array.isArray(report.normalized)
+      ) {
+        throw new Error('Invalid validation response');
+      }
       this.latestReport = report;
       this.draftBundle = report.normalized;
       this.renderLiveSummary();
@@ -857,19 +1047,27 @@ export class ProjectBundleModal {
 
       if (announce) {
         if (report.valid) {
+          const shortFp =
+            typeof report.computed_fingerprint === 'string'
+              ? report.computed_fingerprint.slice(0, 12)
+              : 'local';
+          const shortFnv = typeof report.short_fnv1a === 'string' ? report.short_fnv1a : 'local';
           this.setStatus(
             'ok',
-            `Verified schema v${report.normalized.schema_version} bundle (SHA-256 ${report.computed_fingerprint.slice(0, 12)}, FNV-1a ${report.short_fnv1a}).`,
+            `Verified schema v${report.normalized.schema_version} bundle (SHA-256 ${shortFp}, FNV-1a ${shortFnv}).`,
           );
         } else {
-          this.setStatus('error', `Validation issues: ${report.errors.join(', ')}`);
+          const errs = Array.isArray(report.errors) ? report.errors.join(', ') : 'Schema validation failed';
+          this.setStatus('error', `Validation issues: ${errs}`);
         }
       }
       return { status: 'ok', report };
     } catch (err) {
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return { status: 'aborted' };
+      if (this.destroyed || ctrl.signal.aborted || gen !== this.draftGeneration) {
+        return { status: 'aborted' };
+      }
       if (announce) {
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = sanitizeTextLine(err instanceof Error ? err.message : String(err), 'Network error', 240);
         this.setStatus('warn', `Server validation offline (${msg}); local deep-link preview remains active.`);
       }
       return { status: 'error' };
@@ -882,25 +1080,34 @@ export class ProjectBundleModal {
 
   private async downloadCurrentBundle(): Promise<void> {
     const res = await this.validateDraftWithServer(false);
-    if (res.status === 'aborted' || !this.openFlag) return;
+    if (res.status === 'aborted' || !this.openFlag || this.destroyed) return;
     const report = res.status === 'ok' ? res.report : this.latestReport;
     const bundle = report?.normalized ?? this.draftBundle;
     const slug = buildProjectSlug(bundle.title, 'halosight-project');
-    triggerFileDownload(`${slug}.cgsproj.json`, `${JSON.stringify(bundle, null, 2)}\n`, 'application/json');
+    const safeName = this.triggerTrackedDownload(
+      `${slug}.cgsproj.json`,
+      `${JSON.stringify(bundle, null, 2)}\n`,
+      'application/json',
+      'halosight-project.cgsproj.json',
+    );
+    const shortFp = typeof bundle.fingerprint === 'string' ? bundle.fingerprint.slice(0, 12) : '';
     this.setStatus(
       'ok',
-      `Downloaded ${slug}.cgsproj.json with fingerprint ${bundle.fingerprint.slice(0, 12) || 'local'}.`,
+      `Downloaded ${safeName} with fingerprint ${shortFp || 'local'}.`,
     );
-    this.opts.onNotify?.('Exported .cgsproj.json bundle', `${slug}.cgsproj.json`);
+    this.opts.onNotify?.('Exported .cgsproj.json bundle', safeName);
   }
 
   private async saveCurrentToLocalLibrary(): Promise<void> {
     const res = await this.validateDraftWithServer(false);
-    if (res.status === 'aborted' || !this.openFlag) return;
+    if (res.status === 'aborted' || !this.openFlag || this.destroyed) return;
     const report = res.status === 'ok' ? res.report : this.latestReport;
     const bundle = report?.normalized ?? this.draftBundle;
-    const shortFnv1a = report?.short_fnv1a ?? 'local';
-    const deepLinkQuery = report?.deep_link_query ?? buildLocalFallbackQuery(bundle);
+    const shortFnv1a = typeof report?.short_fnv1a === 'string' ? report.short_fnv1a : 'local';
+    const deepLinkQuery =
+      typeof report?.deep_link_query === 'string'
+        ? report.deep_link_query
+        : buildLocalFallbackQuery(bundle);
     const record: RecentProjectRecord = {
       savedAtUtc: new Date().toISOString(),
       shortFnv1a,
@@ -926,9 +1133,11 @@ export class ProjectBundleModal {
   }
 
   private async copyCurrentDeepLink(): Promise<void> {
+    if (this.destroyed) return;
     const query = this.latestReport?.deep_link_query ?? buildLocalFallbackQuery(this.draftBundle);
-    const fullUrl = buildAbsoluteDeepLink(query);
-    const ok = await this.opts.onCopyText(fullUrl);
+    const fullUrl = buildSafeDeepLinkUrl(query);
+    const ok = await this.copyTextSafely(fullUrl);
+    if (this.destroyed) return;
     uisfx.play(ok ? 'select' : 'click');
     this.setStatus('ok', ok ? `Copied shareable deep-link URL: ${query}` : `Shareable deep-link URL ready: ${query}`);
     this.opts.onNotify?.(ok ? 'Copied shareable deep-link URL' : 'Deep-link URL ready', query);
@@ -970,16 +1179,22 @@ export class ProjectBundleModal {
     const filename = buildWorkspaceSessionFilename(session);
     const serialized = serializeWorkspaceSession(session);
     const digest = computeWorkspaceSessionDigest(session);
-    triggerFileDownload(filename, serialized, 'application/json');
+    const safeName = this.triggerTrackedDownload(
+      filename,
+      serialized,
+      'application/json',
+      'halosight-session.halosight.json',
+    );
     this.renderWorkspaceSessionSummary();
     this.setStatus(
       'ok',
-      `Exported ${filename} (schema v1, digest ${digest.slice(0, 10)}).`,
+      `Exported ${safeName} (schema v1, digest ${digest.slice(0, 10)}).`,
     );
-    this.opts.onNotify?.('Exported workspace session bundle', filename);
+    this.opts.onNotify?.('Exported workspace session bundle', safeName);
   }
 
   private async handleImportWorkspaceSessionFile(file: File): Promise<void> {
+    if (this.destroyed) return;
     if (file.size > MAX_WORKSPACE_SESSION_BYTES) {
       const msg = `Workspace session exceeds maximum allowed size of ${Math.round(MAX_WORKSPACE_SESSION_BYTES / 1024)} KiB (${file.size} bytes).`;
       this.setStatus('error', `Rejected "${file.name}": ${msg}`);
@@ -990,11 +1205,19 @@ export class ProjectBundleModal {
     const gen = this.invalidateDraftRequests();
     try {
       const text = await file.text();
-      if (gen !== this.draftGeneration) return;
+      if (this.destroyed || gen !== this.draftGeneration) return;
+      const textBytes = new TextEncoder().encode(text).byteLength;
+      if (textBytes > MAX_WORKSPACE_SESSION_BYTES) {
+        const msg = `Workspace session exceeds maximum allowed size of ${Math.round(MAX_WORKSPACE_SESSION_BYTES / 1024)} KiB (${textBytes} bytes).`;
+        this.setStatus('error', `Rejected "${file.name}": ${msg}`);
+        uisfx.play('click');
+        this.opts.onNotify?.('Workspace session rejected', msg);
+        return;
+      }
       await this.importWorkspaceSessionText(file.name, text, gen);
     } catch (err) {
-      if (gen !== this.draftGeneration) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed || gen !== this.draftGeneration) return;
+      const msg = sanitizeTextLine(err instanceof Error ? err.message : String(err), 'Read error', 240);
       this.setStatus('error', `Could not read "${file.name}": ${msg}`);
       uisfx.play('click');
     }
@@ -1017,7 +1240,7 @@ export class ProjectBundleModal {
       return;
     }
     const summary = await this.opts.applyWorkspaceSession(parsed.session);
-    if (gen !== this.draftGeneration) return;
+    if (this.destroyed || gen !== this.draftGeneration) return;
     this.latestReport = null;
     this.draftBundle = this.opts.captureCurrentBundle();
     this.syncDraftInputs();
@@ -1041,6 +1264,7 @@ export class ProjectBundleModal {
   }
 
   private async handleImportFile(file: File): Promise<void> {
+    if (this.destroyed) return;
     if (file.name.trim().toLowerCase().endsWith('.halosight.json')) {
       await this.handleImportWorkspaceSessionFile(file);
       return;
@@ -1057,7 +1281,7 @@ export class ProjectBundleModal {
     this.draftAbortCtrl = ctrl;
     try {
       const text = await file.text();
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
+      if (this.destroyed || ctrl.signal.aborted || gen !== this.draftGeneration) return;
       const textBytes = new TextEncoder().encode(text).byteLength;
       if (textBytes > MAX_PROJECT_BUNDLE_BYTES) {
         const msg = `Project bundle exceeds maximum allowed size of ${Math.round(MAX_PROJECT_BUNDLE_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`;
@@ -1070,20 +1294,37 @@ export class ProjectBundleModal {
         await this.importWorkspaceSessionText(file.name, text, gen);
         return;
       }
-      const parsed = JSON.parse(text) as CgsProjectBundle;
+      const parsed = JSON.parse(text, (key, value) => {
+        if (FORBIDDEN_JSON_KEYS.has(key)) {
+          throw new Error(`Forbidden key "${key}"`);
+        }
+        return value;
+      }) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Project bundle root must be a JSON object');
+      }
       const resp = await fetch(`${API_BASE}/api/project/validate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: ctrl.signal,
         body: JSON.stringify(parsed),
       });
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
+      if (this.destroyed || ctrl.signal.aborted || gen !== this.draftGeneration) return;
       if (!resp.ok) {
         throw new Error(`Server returned HTTP ${resp.status}`);
       }
       const report = (await resp.json()) as ProjectValidationReport;
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
-      if (!report || report.valid === false || (Array.isArray(report.errors) && report.errors.length > 0)) {
+      if (this.destroyed || ctrl.signal.aborted || gen !== this.draftGeneration) return;
+      if (
+        !report ||
+        typeof report !== 'object' ||
+        Array.isArray(report) ||
+        report.valid === false ||
+        (Array.isArray(report.errors) && report.errors.length > 0) ||
+        !report.normalized ||
+        typeof report.normalized !== 'object' ||
+        Array.isArray(report.normalized)
+      ) {
         const errDetail =
           Array.isArray(report?.errors) && report.errors.length > 0
             ? report.errors.join('; ')
@@ -1094,6 +1335,11 @@ export class ProjectBundleModal {
         return;
       }
       const normalizedBundle = report.normalized;
+      const warnings = Array.isArray(report.warnings) ? report.warnings : [];
+      const shortFp =
+        typeof report.computed_fingerprint === 'string'
+          ? report.computed_fingerprint.slice(0, 12)
+          : 'local';
       this.latestReport = report;
       this.draftBundle = normalizedBundle;
       this.syncDraftInputs();
@@ -1103,43 +1349,71 @@ export class ProjectBundleModal {
       if (report.tamper_detected) {
         this.setStatus(
           'warn',
-          `Loaded "${normalizedBundle.title}" with integrity warning: fingerprint did not match file contents and was re-stamped (${report.computed_fingerprint.slice(0, 12)}).`,
+          `Loaded "${normalizedBundle.title}" with integrity warning: fingerprint did not match file contents and was re-stamped (${shortFp}).`,
         );
-      } else if (report.warnings.length > 0) {
+      } else if (warnings.length > 0) {
         this.setStatus(
           'warn',
-          `Restored "${normalizedBundle.title}" with ${report.warnings.length} clamped field(s): ${report.warnings[0]}`,
+          `Restored "${normalizedBundle.title}" with ${warnings.length} clamped field(s): ${warnings[0]}`,
         );
       } else {
         this.setStatus(
           'ok',
-          `Verified & restored "${normalizedBundle.title}" (SHA-256 ${report.computed_fingerprint.slice(0, 12)}).`,
+          `Verified & restored "${normalizedBundle.title}" (SHA-256 ${shortFp}).`,
         );
       }
 
       await this.opts.applyProjectBundle(normalizedBundle, { openLab: false });
+      if (this.destroyed || ctrl.signal.aborted || gen !== this.draftGeneration) return;
       uisfx.play('select');
       this.opts.onNotify?.('Restored project bundle', normalizedBundle.title);
     } catch (err) {
-      if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed || ctrl.signal.aborted || gen !== this.draftGeneration) return;
+      const msg = sanitizeTextLine(err instanceof Error ? err.message : String(err), 'Import error', 240);
       this.setStatus('error', `Could not import "${file.name}": ${msg}`);
       uisfx.play('click');
+    } finally {
+      if (this.draftAbortCtrl === ctrl) {
+        this.draftAbortCtrl = null;
+      }
     }
   }
 
   private async loadTemplatesFromServer(): Promise<void> {
+    if (this.destroyed || !this.openFlag) return;
+    this.templatesAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.templatesAbortCtrl = ctrl;
     this.templatesGridEl.innerHTML = '<div class="pb-recent-sub">Loading curated starter projects...</div>';
     try {
-      const resp = await fetch(`${API_BASE}/api/project/templates`);
+      const resp = await fetch(`${API_BASE}/api/project/templates`, {
+        signal: ctrl.signal,
+      });
+      if (this.destroyed || ctrl.signal.aborted || this.templatesAbortCtrl !== ctrl || !this.openFlag) {
+        return;
+      }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const payload = (await resp.json()) as { templates?: ProjectTemplateEntry[] };
-      this.templates = Array.isArray(payload.templates) ? payload.templates : [];
+      const payload = (await resp.json()) as { templates?: unknown };
+      if (this.destroyed || ctrl.signal.aborted || this.templatesAbortCtrl !== ctrl || !this.openFlag) {
+        return;
+      }
+      this.templates = Array.isArray(payload?.templates)
+        ? payload.templates
+            .map((t) => sanitizeTemplateEntry(t))
+            .filter((t): t is ProjectTemplateEntry => t !== null)
+        : [];
       this.templatesLoaded = true;
       this.renderTemplates();
     } catch {
+      if (this.destroyed || ctrl.signal.aborted || this.templatesAbortCtrl !== ctrl || !this.openFlag) {
+        return;
+      }
       this.templatesGridEl.innerHTML =
         '<div class="pb-recent-sub">Starter project templates require a running HaloSight server.</div>';
+    } finally {
+      if (this.templatesAbortCtrl === ctrl) {
+        this.templatesAbortCtrl = null;
+      }
     }
   }
 
@@ -1196,7 +1470,16 @@ export class ProjectBundleModal {
         this.syncDraftInputs();
         this.renderLiveSummary();
         const shouldOpenLab = Boolean(tpl.bundle.active_lab?.lab_id);
-        this.opts.applyProjectBundle(tpl.bundle, { openLab: shouldOpenLab });
+        void Promise.resolve(this.opts.applyProjectBundle(tpl.bundle, { openLab: shouldOpenLab })).catch(
+          (err) => {
+            if (!this.destroyed) {
+              this.setStatus(
+                'error',
+                `Could not load starter template "${tpl.name}": ${sanitizeTextLine(err instanceof Error ? err.message : String(err), 'Apply failed', 240)}`,
+              );
+            }
+          },
+        );
         this.opts.onNotify?.('Loaded starter project', tpl.name);
         if (shouldOpenLab) {
           this.close({ silent: true });
@@ -1204,7 +1487,9 @@ export class ProjectBundleModal {
           void this.validateDraftWithServer(false);
           this.activeTab = 'save-restore';
           this.syncTabUi();
-          this.setStatus('ok', `Loaded starter template "${tpl.name}" (SHA-256 ${tpl.bundle.fingerprint.slice(0, 12)}).`);
+          const shortFp =
+            typeof tpl.bundle.fingerprint === 'string' ? tpl.bundle.fingerprint.slice(0, 12) : 'local';
+          this.setStatus('ok', `Loaded starter template "${tpl.name}" (SHA-256 ${shortFp}).`);
         }
       });
     });
@@ -1214,8 +1499,9 @@ export class ProjectBundleModal {
         const tid = btn.dataset.copyTemplateLink!;
         const tpl = this.templates.find((t) => t.template_id === tid);
         if (!tpl) return;
-        const fullUrl = buildAbsoluteDeepLink(tpl.deep_link_query);
-        void this.opts.onCopyText(fullUrl).then((ok) => {
+        const fullUrl = buildSafeDeepLinkUrl(tpl.deep_link_query);
+        void this.copyTextSafely(fullUrl).then((ok) => {
+          if (this.destroyed) return;
           uisfx.play(ok ? 'select' : 'click');
           this.opts.onNotify?.(ok ? 'Copied template deep link' : 'Deep link ready', tpl.name);
         });
@@ -1232,8 +1518,12 @@ export class ProjectBundleModal {
 
     this.recentListEl.innerHTML = this.recentProjects
       .map((rec, idx) => {
-        const savedDate = rec.savedAtUtc.slice(0, 19).replace('T', ' ') + ' UTC';
-        const shortFp = rec.bundle.fingerprint ? rec.bundle.fingerprint.slice(0, 10) : rec.shortFnv1a;
+        const savedIso = typeof rec.savedAtUtc === 'string' ? rec.savedAtUtc : '';
+        const savedDate = savedIso ? savedIso.slice(0, 19).replace('T', ' ') + ' UTC' : 'Unknown date';
+        const shortFp =
+          typeof rec.bundle.fingerprint === 'string' && rec.bundle.fingerprint
+            ? rec.bundle.fingerprint.slice(0, 10)
+            : rec.shortFnv1a;
         return `
           <div class="pb-recent-row" data-recent-idx="${idx}">
             <div class="pb-recent-meta">
@@ -1262,7 +1552,16 @@ export class ProjectBundleModal {
         this.syncDraftInputs();
         this.renderLiveSummary();
         void this.validateDraftWithServer(false);
-        this.opts.applyProjectBundle(rec.bundle, { openLab: false });
+        void Promise.resolve(this.opts.applyProjectBundle(rec.bundle, { openLab: false })).catch(
+          (err) => {
+            if (!this.destroyed) {
+              this.setStatus(
+                'error',
+                `Could not restore local project "${rec.bundle.title}": ${sanitizeTextLine(err instanceof Error ? err.message : String(err), 'Restore failed', 240)}`,
+              );
+            }
+          },
+        );
         this.activeTab = 'save-restore';
         this.syncTabUi();
         this.setStatus('ok', `Restored local project "${rec.bundle.title}".`);
@@ -1277,8 +1576,13 @@ export class ProjectBundleModal {
         if (!rec) return;
         uisfx.play('click');
         const slug = buildProjectSlug(rec.bundle.title, 'saved-project');
-        triggerFileDownload(`${slug}.cgsproj.json`, `${JSON.stringify(rec.bundle, null, 2)}\n`);
-        this.opts.onNotify?.('Exported saved project', `${slug}.cgsproj.json`);
+        const safeName = this.triggerTrackedDownload(
+          `${slug}.cgsproj.json`,
+          `${JSON.stringify(rec.bundle, null, 2)}\n`,
+          'application/json',
+          'saved-project.cgsproj.json',
+        );
+        this.opts.onNotify?.('Exported saved project', safeName);
       });
     });
 
@@ -1288,50 +1592,85 @@ export class ProjectBundleModal {
         if (!Number.isInteger(idx) || idx < 0 || idx >= this.recentProjects.length) return;
         uisfx.play('click');
         this.recentProjects.splice(idx, 1);
-        writeRecentProjects(this.recentProjects);
+        const persisted = writeRecentProjects(this.recentProjects);
         this.renderRecentProjects();
+        if (!persisted) {
+          this.setStatus('warn', 'Could not persist deletion to browser storage.');
+        }
       });
     });
   }
 
   private async exportCitationFile(format: 'bibtex' | 'markdown'): Promise<void> {
+    if (this.destroyed || !this.openFlag) return;
+    this.citationAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.citationAbortCtrl = ctrl;
+    const fallbackFilename =
+      format === 'bibtex' ? 'halosight_reproducibility.bib' : 'halosight_reproducibility.md';
     try {
       const resp = await fetch(`${API_BASE}/api/project/export-citation`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           bundle: this.latestReport?.normalized ?? this.draftBundle,
         }),
       });
+      if (this.destroyed || ctrl.signal.aborted || this.citationAbortCtrl !== ctrl || !this.openFlag) {
+        return;
+      }
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as { filename: string; content: string };
-      triggerFileDownload(
-        data.filename,
+      const data = (await resp.json()) as { filename?: unknown; content?: unknown };
+      if (this.destroyed || ctrl.signal.aborted || this.citationAbortCtrl !== ctrl || !this.openFlag) {
+        return;
+      }
+      if (!data || typeof data !== 'object' || typeof data.content !== 'string') {
+        throw new Error('Invalid citation export response');
+      }
+      const safeName = this.triggerTrackedDownload(
+        data.filename as string,
         data.content,
         format === 'bibtex' ? 'application/x-bibtex' : 'text/markdown',
+        fallbackFilename,
       );
       this.opts.onNotify?.(
         format === 'bibtex' ? 'Downloaded BibTeX citations' : 'Downloaded Reproducibility Card',
-        data.filename,
+        safeName,
       );
     } catch {
+      if (this.destroyed || ctrl.signal.aborted || this.citationAbortCtrl !== ctrl || !this.openFlag) {
+        return;
+      }
       const fallback =
         format === 'bibtex'
-          ? this.latestReport?.reproducibility.bibtex ?? ''
-          : this.latestReport?.reproducibility.markdown ?? '';
+          ? this.latestReport?.reproducibility?.bibtex ?? ''
+          : this.latestReport?.reproducibility?.markdown ?? '';
       if (fallback) {
-        triggerFileDownload(
-          format === 'bibtex' ? 'halosight_reproducibility.bib' : 'halosight_reproducibility.md',
+        this.triggerTrackedDownload(
+          fallbackFilename,
           fallback,
           'text/plain',
+          fallbackFilename,
         );
+      } else {
+        this.setStatus('warn', `Could not export ${format === 'bibtex' ? 'BibTeX' : 'Markdown'} citation file while server is offline.`);
+      }
+    } finally {
+      if (this.citationAbortCtrl === ctrl) {
+        this.citationAbortCtrl = null;
       }
     }
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.close({ silent: true });
+    this.abortAuxRequests();
+    this.clearRevokeTimers();
+    this.unbindBackdropGuard?.();
+    this.unbindBackdropGuard = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.el.remove();
