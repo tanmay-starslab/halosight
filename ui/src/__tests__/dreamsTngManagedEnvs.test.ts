@@ -139,7 +139,7 @@ describe('DreamsProjectTab hardening', () => {
 
         // Confirm privacy copy, no title attributes, no dots/bullets
         const notice = tab.el.querySelector('[data-slot="dreams-access-notice"]')?.textContent?.trim();
-        assert.equal(notice, 'Private datasets (per-user Globus access). HaloSight hosts no public DREAMS data.');
+        assert.equal(notice, 'Snapshots need per-user Globus access. HaloSight hosts derived products of 12 galaxies in the CGM tab, not the snapshots.');
         assert.equal(tab.el.querySelectorAll('[title]').length, 0);
         assert.equal((tab.el.textContent ?? '').includes('\u00b7'), false);
         assert.equal((tab.el.textContent ?? '').includes('\u2022'), false);

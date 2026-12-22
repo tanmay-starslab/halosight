@@ -37,10 +37,11 @@ export function inferSim(e) {
   if (/^tng100_/i.test(id)) return "TNG100-1";
   if (/^tng300_/i.test(id)) return "TNG300-1";
   if (/^illustris1?_/i.test(id)) return "Illustris-1";
+  if (/^dreams_/i.test(id)) return /^dreams_wdm/i.test(id) ? "DREAMS-WDM_SB4" : "DREAMS-CDM_SB5";
   return "TNG50-1";
 }
 export function inferSimKey(e) {
-  if (e && e.simKey && ["tng50", "fire2", "simba", "agora", "camels", "auriga", "tng100", "tng300", "illustris"].includes(e.simKey)) return e.simKey;
+  if (e && e.simKey && ["tng50", "fire2", "simba", "agora", "camels", "auriga", "tng100", "tng300", "illustris", "dreams"].includes(e.simKey)) return e.simKey;
   const s = inferSim(e).toLowerCase(), id = String(e?.id ?? e ?? "").toLowerCase();
   if (s.startsWith("camels") || id.startsWith("camels_") || s.includes("eagle") || s.includes("astrid")) return "camels";
   if (s.startsWith("agora") || id.startsWith("agora_")) return "agora";
@@ -50,6 +51,7 @@ export function inferSimKey(e) {
   if (s.startsWith("tng300") || id.startsWith("tng300_")) return "tng300";
   if (s.startsWith("illustris") || id.startsWith("illustris")) return "illustris";
   if (s.startsWith("fire") || isFire(e)) return "fire2";
+  if (s.startsWith("dreams") || id.startsWith("dreams_")) return "dreams";
   return "tng50";
 }
 export const SIM_META = {
@@ -61,9 +63,10 @@ export const SIM_META = {
   tng300: {label: "TNG300", title: "TNG300 sightlines", groupTitle: "TNG300-1 galaxies", msg: "TNG300-1 z = 0 massive and group galaxies", tip: "Show only TNG300-1 galaxies", topTip: "Switch to IllustrisTNG TNG300-1 galaxies", tag: "TNG300", tagTip: "IllustrisTNG TNG300-1 cosmological simulation", credit: "Simulation: IllustrisTNG TNG300-1 (TNG Collaboration)"},
   illustris: {label: "Illustris", title: "Illustris sightlines", groupTitle: "Illustris-1 galaxies", msg: "Illustris-1 z = 0 Milky Way and L* galaxies", tip: "Show only Illustris-1 galaxies", topTip: "Switch to Illustris-1 galaxies", tag: "Illustris", tagTip: "Original Illustris-1 cosmological simulation", credit: "Simulation: Illustris-1 (Illustris Collaboration)"},
   agora:  {label: "AGORA",  title: "AGORA sightlines",  groupTitle: "AGORA CosmoRun zoom-in halo", msg: "AGORA z = 0 AREPO Milky Way zoom-in halo", tip: "Show only AGORA CosmoRun zoom-in halos", topTip: "Switch to AGORA CosmoRun zoom-in halo", tag: "AGORA", tagTip: "AGORA CosmoRun AREPO Milky Way zoom-in simulation", credit: "Simulation: AGORA CosmoRun AREPO (AGORA Collaboration)"},
-  camels: {label: "CAMELS", title: "CAMELS sightlines", groupTitle: "CAMELS 5-suite quintets and GZ28 Milky Way halos", msg: "CAMELS (IllustrisTNG, SIMBA, Astrid, Swift-EAGLE, CROCODILE, GZ28) z = 0 halos", tip: "Show only CAMELS galaxies", topTip: "Switch to CAMELS (TNG, SIMBA, Astrid, EAGLE, CROCODILE, GZ28) halos", tag: "CAMELS", tagTip: "CAMELS project (IllustrisTNG, SIMBA, Astrid, Swift-EAGLE, CROCODILE, GZ28)", credit: "Simulation: CAMELS (IllustrisTNG, SIMBA, Astrid, Swift-EAGLE, CROCODILE & GZ28)"}
+  camels: {label: "CAMELS", title: "CAMELS sightlines", groupTitle: "CAMELS 5-suite quintets and GZ28 Milky Way halos", msg: "CAMELS (IllustrisTNG, SIMBA, Astrid, Swift-EAGLE, CROCODILE, GZ28) z = 0 halos", tip: "Show only CAMELS galaxies", topTip: "Switch to CAMELS (TNG, SIMBA, Astrid, EAGLE, CROCODILE, GZ28) halos", tag: "CAMELS", tagTip: "CAMELS project (IllustrisTNG, SIMBA, Astrid, Swift-EAGLE, CROCODILE, GZ28)", credit: "Simulation: CAMELS (IllustrisTNG, SIMBA, Astrid, Swift-EAGLE, CROCODILE & GZ28)"},
+  dreams: {label: "DREAMS", title: "DREAMS sightlines", groupTitle: "DREAMS CDM SB5 and WDM SB4 Milky Way zoom-ins", msg: "DREAMS CDM SB5 and WDM SB4 z = 0 Milky Way-mass zoom-ins", tip: "Show only DREAMS zoom-ins", topTip: "Switch to DREAMS Milky Way-mass zoom-ins", tag: "DREAMS", tagTip: "DREAMS project Milky Way-mass zoom-in simulations (cold and warm dark matter)", credit: "Simulation: DREAMS CDM SB5 & WDM SB4 (DREAMS Collaboration; Rose et al. 2025)"}
 };
-export const SIM_ORDER = ["tng50", "fire2", "simba", "auriga", "tng100", "tng300", "illustris", "agora", "camels"];
+export const SIM_ORDER = ["tng50", "fire2", "simba", "auriga", "tng100", "tng300", "illustris", "agora", "camels", "dreams"];
 export function shortGalaxyId(e) {
   const id = String(e && typeof e === "object" ? e.id ?? "" : e ?? "");
   let m;

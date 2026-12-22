@@ -41,16 +41,16 @@ describe('Browse list windowing', () => {
     });
   });
 
-  it('renders a window of rows, not all 507, and keeps the full count and set size', async () => {
+  it('renders a window of rows, not all 519, and keeps the full count and set size', async () => {
     await mount(async ({ list, browse, rail }) => {
       browse.click();
       const r = rows(list);
       assert.ok(r.length > 5 && r.length < 60, `rendered ${r.length} rows`);
-      assert.equal(r[0].getAttribute('aria-setsize'), '507');
+      assert.equal(r[0].getAttribute('aria-setsize'), '519');
       assert.equal(r[0].getAttribute('aria-posinset'), '1');
       assert.equal(list.firstElementChild?.getAttribute('role'), 'presentation');
-      assert.match(rail.el.querySelector('[data-slot="object-count"]')!.textContent ?? '', /507/);
-      assert.ok(parseInt((list.firstElementChild as HTMLElement).style.height, 10) > 507 * 40, 'sizer keeps the full scroll height');
+      assert.match(rail.el.querySelector('[data-slot="object-count"]')!.textContent ?? '', /519/);
+      assert.ok(parseInt((list.firstElementChild as HTMLElement).style.height, 10) > 519 * 40, 'sizer keeps the full scroll height');
     });
   });
 
@@ -78,7 +78,7 @@ describe('Browse list windowing', () => {
       key('End');
       assert.ok(list.scrollTop > 1000, 'End scrolls the list to the bottom');
       const focused = document.activeElement as HTMLElement;
-      assert.equal(focused.getAttribute('aria-posinset'), '507');
+      assert.equal(focused.getAttribute('aria-posinset'), '519');
       assert.equal(store.get().activeObject.id, focused.dataset.objectId);
       assert.equal(rows(list).filter((o) => o.tabIndex === 0).length, 1);
       key('ArrowUp');
@@ -97,7 +97,7 @@ describe('Browse list windowing', () => {
       assert.match(list.textContent ?? '', /No matching objects/);
       store.patch({ searchQuery: '' });
       assert.ok(rows(list).length > 5);
-      assert.equal(rows(list)[0].getAttribute('aria-setsize'), '507');
+      assert.equal(rows(list)[0].getAttribute('aria-setsize'), '519');
     });
   });
 
@@ -132,7 +132,7 @@ describe('Browse list windowing', () => {
             assert.equal(el.style.height, `${h}px`);
             assert.equal(parseInt(el.style.top, 10), (Number(el.dataset.idx)) * (h + 2));
           }
-          assert.equal(parseInt(sizer.style.height, 10), 507 * (h + 2) - 2);
+          assert.equal(parseInt(sizer.style.height, 10), 519 * (h + 2) - 2);
         };
         check(60);
         document.documentElement.dataset.density = 'compact';

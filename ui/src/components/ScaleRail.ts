@@ -593,7 +593,7 @@ export class ScaleRail {
                 type="button"
                 class="rail-dreams-btn"
                 data-action="open-dreams"
-                data-tooltip="Browse DREAMS suites (private Globus access) or open local DREAMS snapshots"
+                data-tooltip="Browse DREAMS suites (Globus access per user) or open local DREAMS snapshots"
                 data-tip-placement="right"
               >${renderShellGlassIcon('status-orbit', 15)}<span>DREAMS Project</span></button>
             </div>

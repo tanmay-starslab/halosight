@@ -80,6 +80,8 @@ HALOSIGHT_KEEP=(
   "ism/data/galaxies.json"
   "ism/data/galaxy.json"
   "ism/data/viz/manifest_v2.json"
+  # DREAMS suites in the CGM picker (2026-12-22); the upstream galaxies site does not list them.
+  "cgm/js/galaxies.js"
 )
 
 DEDUP_ONLY=0

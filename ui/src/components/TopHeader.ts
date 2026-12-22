@@ -464,7 +464,7 @@ export class TopHeader {
                 class="menu-option"
                 role="menuitem"
                 data-cmd="open-dreams"
-                data-tooltip="Browse DREAMS suites (private Globus access) or open local DREAMS snapshots"
+                data-tooltip="Browse DREAMS suites (Globus access per user) or open local DREAMS snapshots"
               >
                 <span>DREAMS Project</span>
               </button>

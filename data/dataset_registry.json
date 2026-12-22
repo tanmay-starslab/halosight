@@ -663,6 +663,1449 @@
    ]
   },
   {
+   "id": "ism-tigress-r8",
+   "scale": "ISM",
+   "suite": "TIGRESS-R8",
+   "hf_repos": [
+    "tanmay-starslab/ism-tigress-web-0"
+   ],
+   "object_count": 6,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "no: gas-only CGS1 v4 cutouts without deposited star cubes",
+    "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
+    "dust_alpha": "n/a: no star cubes and no dust block exist for this dataset",
+    "cell_bundles": "yes",
+    "bricked": "n/a: 2,097,152 native Athena cells (at most 134,217,976 B) fit in one gas.cgs1 bundle",
+    "native_pack": "no: no cgs-native-pack/1 pack built; the CGS1 v4 bundle is hosted directly",
+    "maps_hosted_cells": "yes",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: the CGS1 v4 bundle omits star and dark-matter particle tables (num_stars=0)"
+   },
+   "licence_key": "TIGRESS (Kim & Ostriker 2017)",
+   "license": "CC-BY-4.0",
+   "atlas_parity": "none: gas-only gzip cubes; no atlas parity fixture renders this dataset yet",
+   "decisions": [
+    "#2961: public ISM simulation catalog and licence audit; the TIGRESS data release (doi:10.34770/ackh-7y71) states CC BY 4.0 in its own README, in DataCite and in the Princeton Data Commons record",
+    "owner 2026-12-21: \"ISM simulations I guess we can release for now. I will handle the paperwork/permission part\""
+   ],
+   "bundles": [
+    {
+     "object_id": "tigress_r8_4pc_s0240_midplane",
+     "snapshot_index": 240,
+     "time_myr": 234.67,
+     "m_gas_msun": 2283519.58,
+     "num_cells": 2097152,
+     "box_size_pc": 512.0,
+     "box_size_kpc": 0.512,
+     "rvir_kpc": 0.256,
+     "hsml_kpc": 0.004,
+     "grid_shape": [
+      128,
+      128,
+      128
+     ],
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3073,
+     "gas_cgs1_path": "tigress_r8_4pc_s0240_midplane/gas.cgs1",
+     "gas_cgs1_bytes": 125829368,
+     "gas_cgs1_sha256": "6f3c930018149a7e0eacc3fdd9632455a97a007ec3a25dd5fa64136548809c73",
+     "manifest_path": "tigress_r8_4pc_s0240_midplane/manifest.json",
+     "manifest_bytes": 6110,
+     "manifest_sha256": "35d9c5db14f57729456ad8bbd96e291c610e8f27f712d585d1c601d242309d5b",
+     "upstream_doi": "10.34770/ackh-7y71",
+     "upstream_file": "R8_4pc/0240/MHD/R8_4pc.0240.vtk",
+     "upstream_bytes": 805306993,
+     "upstream_sha256": "539a4bf5200930a4046d22cc13bbc3c58fcd0569d947eb842e5d4bc4d79708cd",
+     "citations": [
+      "Kim, C.-G., & Ostriker, E. C. (2017), ApJ 846, 133, doi:10.3847/1538-4357/aa8599",
+      "Kim, C.-G., Ostriker, E., Gong, M., & Kim, J.-G. (2022), TIGRESS simulation data, Princeton University, doi:10.34770/ackh-7y71"
+     ],
+     "caveats": [
+      "non-periodic 512 pc cube of 2,097,152 native Athena cells (dx = 4 pc, never resampled), x in [-256, 256], y in [-256, 256], z in [-256, 256] pc of the R8_4pc MHD box (256 x 256 x 256 cells); the simulation box is shearing-periodic, the cutout is not",
+      "velocities are in the shearing-box frame and include the background shear v_y = -q Omega x (q = 1, Omega = 28 km/s/kpc); vsys = 0",
+      "nh_cm3 is the code density (muH = 1.4271, mH = 1.008 u, hydrogen mass fraction 0.7007, not HaloSight's default 0.76); mass_msun = density * muH * mH * dx^3; as of 2026-12-22 cgs-server hydrogen column maps are built from mass with X_H = 0.76 and m_p and read 8.5% high for these objects (factor 1.0854, measured), sightline columns use nh_cm3 and are exact",
+      "temp_k is derived from pressure/density with the astro-tigress coolftn.txt T1 -> T table (mu varies with T); it is not a stored field",
+      "z_zsun = 1.0 everywhere is an assumption (solar-metallicity cooling); gravitational_potential and the three specific_scalar fields of the MHD files are not described in the release documentation and are not ingested",
+      "x_hi = 0.0: the file has no neutral fraction, cgs-core uses its CLOUDY table (hi_source = cloudy_table)",
+      "hsml_kpc = dx (uniform Cartesian voxels, code_id = 5); viz cubes are the native grid (L0 only, no L1)",
+      "star particles and the gravitational potential are not ingested (gas only)"
+     ]
+    },
+    {
+     "object_id": "tigress_r8_4pc_s0280_midplane",
+     "snapshot_index": 280,
+     "time_myr": 273.78,
+     "m_gas_msun": 4039686.62,
+     "num_cells": 2097152,
+     "box_size_pc": 512.0,
+     "box_size_kpc": 0.512,
+     "rvir_kpc": 0.256,
+     "hsml_kpc": 0.004,
+     "grid_shape": [
+      128,
+      128,
+      128
+     ],
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3073,
+     "gas_cgs1_path": "tigress_r8_4pc_s0280_midplane/gas.cgs1",
+     "gas_cgs1_bytes": 125829368,
+     "gas_cgs1_sha256": "3ee6bfa2df13b7219019211455a9b3064a9337001aad13b1412ee0abe8a306fe",
+     "manifest_path": "tigress_r8_4pc_s0280_midplane/manifest.json",
+     "manifest_bytes": 6118,
+     "manifest_sha256": "f38056af8681564c4eb9806adcb8b9a139e75c86cffd5c6a93693cc34392cd67",
+     "upstream_doi": "10.34770/ackh-7y71",
+     "upstream_file": "R8_4pc/0280/MHD/R8_4pc.0280.vtk",
+     "upstream_bytes": 805306993,
+     "upstream_sha256": "cc7de02386ff4b520c103fd8783b642480d293bcf2cb907de1ff454178e3025b",
+     "citations": [
+      "Kim, C.-G., & Ostriker, E. C. (2017), ApJ 846, 133, doi:10.3847/1538-4357/aa8599",
+      "Kim, C.-G., Ostriker, E., Gong, M., & Kim, J.-G. (2022), TIGRESS simulation data, Princeton University, doi:10.34770/ackh-7y71"
+     ],
+     "caveats": [
+      "non-periodic 512 pc cube of 2,097,152 native Athena cells (dx = 4 pc, never resampled), x in [-256, 256], y in [-256, 256], z in [-256, 256] pc of the R8_4pc MHD box (256 x 256 x 256 cells); the simulation box is shearing-periodic, the cutout is not",
+      "velocities are in the shearing-box frame and include the background shear v_y = -q Omega x (q = 1, Omega = 28 km/s/kpc); vsys = 0",
+      "nh_cm3 is the code density (muH = 1.4271, mH = 1.008 u, hydrogen mass fraction 0.7007, not HaloSight's default 0.76); mass_msun = density * muH * mH * dx^3; as of 2026-12-22 cgs-server hydrogen column maps are built from mass with X_H = 0.76 and m_p and read 8.5% high for these objects (factor 1.0854, measured), sightline columns use nh_cm3 and are exact",
+      "temp_k is derived from pressure/density with the astro-tigress coolftn.txt T1 -> T table (mu varies with T); it is not a stored field",
+      "z_zsun = 1.0 everywhere is an assumption (solar-metallicity cooling); gravitational_potential and the three specific_scalar fields of the MHD files are not described in the release documentation and are not ingested",
+      "x_hi = 0.0: the file has no neutral fraction, cgs-core uses its CLOUDY table (hi_source = cloudy_table)",
+      "hsml_kpc = dx (uniform Cartesian voxels, code_id = 5); viz cubes are the native grid (L0 only, no L1)",
+      "star particles and the gravitational potential are not ingested (gas only)"
+     ]
+    },
+    {
+     "object_id": "tigress_r8_4pc_s0370_midplane",
+     "snapshot_index": 370,
+     "time_myr": 361.78,
+     "m_gas_msun": 2146145.31,
+     "num_cells": 2097152,
+     "box_size_pc": 512.0,
+     "box_size_kpc": 0.512,
+     "rvir_kpc": 0.256,
+     "hsml_kpc": 0.004,
+     "grid_shape": [
+      128,
+      128,
+      128
+     ],
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3073,
+     "gas_cgs1_path": "tigress_r8_4pc_s0370_midplane/gas.cgs1",
+     "gas_cgs1_bytes": 125829368,
+     "gas_cgs1_sha256": "9b13c77edad98ed6fbf4a58c1a2b4cc387f5577288a151bc3918bd83dc4e460e",
+     "manifest_path": "tigress_r8_4pc_s0370_midplane/manifest.json",
+     "manifest_bytes": 6114,
+     "manifest_sha256": "1da879c5dda12ee00a026066b27a8d78d57d10caa4b3d0b7b58679c75755f7af",
+     "upstream_doi": "10.34770/ackh-7y71",
+     "upstream_file": "R8_4pc/0370/MHD/R8_4pc.0370.vtk",
+     "upstream_bytes": 805306993,
+     "upstream_sha256": "b8bc6a03aa01bcbb89b719f59486c4c91d2192cfba2fc88beca8c28da19dd2e5",
+     "citations": [
+      "Kim, C.-G., & Ostriker, E. C. (2017), ApJ 846, 133, doi:10.3847/1538-4357/aa8599",
+      "Kim, C.-G., Ostriker, E., Gong, M., & Kim, J.-G. (2022), TIGRESS simulation data, Princeton University, doi:10.34770/ackh-7y71"
+     ],
+     "caveats": [
+      "non-periodic 512 pc cube of 2,097,152 native Athena cells (dx = 4 pc, never resampled), x in [-256, 256], y in [-256, 256], z in [-256, 256] pc of the R8_4pc MHD box (256 x 256 x 256 cells); the simulation box is shearing-periodic, the cutout is not",
+      "velocities are in the shearing-box frame and include the background shear v_y = -q Omega x (q = 1, Omega = 28 km/s/kpc); vsys = 0",
+      "nh_cm3 is the code density (muH = 1.4271, mH = 1.008 u, hydrogen mass fraction 0.7007, not HaloSight's default 0.76); mass_msun = density * muH * mH * dx^3; as of 2026-12-22 cgs-server hydrogen column maps are built from mass with X_H = 0.76 and m_p and read 8.5% high for these objects (factor 1.0854, measured), sightline columns use nh_cm3 and are exact",
+      "temp_k is derived from pressure/density with the astro-tigress coolftn.txt T1 -> T table (mu varies with T); it is not a stored field",
+      "z_zsun = 1.0 everywhere is an assumption (solar-metallicity cooling); gravitational_potential and the three specific_scalar fields of the MHD files are not described in the release documentation and are not ingested",
+      "x_hi = 0.0: the file has no neutral fraction, cgs-core uses its CLOUDY table (hi_source = cloudy_table)",
+      "hsml_kpc = dx (uniform Cartesian voxels, code_id = 5); viz cubes are the native grid (L0 only, no L1)",
+      "star particles and the gravitational potential are not ingested (gas only)"
+     ]
+    },
+    {
+     "object_id": "tigress_r8_2pc_s0300_midplane",
+     "snapshot_index": 300,
+     "time_myr": 293.34,
+     "m_gas_msun": 269158.11,
+     "num_cells": 2097152,
+     "box_size_pc": 256.0,
+     "box_size_kpc": 0.256,
+     "rvir_kpc": 0.128,
+     "hsml_kpc": 0.002,
+     "grid_shape": [
+      128,
+      128,
+      128
+     ],
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3073,
+     "gas_cgs1_path": "tigress_r8_2pc_s0300_midplane/gas.cgs1",
+     "gas_cgs1_bytes": 125829368,
+     "gas_cgs1_sha256": "1ba9de11364f20b8d7563a56f9b169331671aa1846e315324b014635910e0ffd",
+     "manifest_path": "tigress_r8_2pc_s0300_midplane/manifest.json",
+     "manifest_bytes": 6125,
+     "manifest_sha256": "f7076635adb1f513987df454e8b6dcc54c74b989f9f9df89847c50d4ae8f07f4",
+     "upstream_doi": "10.34770/ackh-7y71",
+     "upstream_file": "R8_2pc/0300/MHD/R8_2pc.0300.vtk",
+     "upstream_bytes": 6442451570,
+     "upstream_sha256": "06125ffc7f5de8fa103358079c74087f905090130ca6258637b0ff6ddd08db71",
+     "citations": [
+      "Kim, C.-G., & Ostriker, E. C. (2017), ApJ 846, 133, doi:10.3847/1538-4357/aa8599",
+      "Kim, C.-G., Ostriker, E., Gong, M., & Kim, J.-G. (2022), TIGRESS simulation data, Princeton University, doi:10.34770/ackh-7y71"
+     ],
+     "caveats": [
+      "non-periodic 256 pc cube of 2,097,152 native Athena cells (dx = 2 pc, never resampled), x in [-128, 128], y in [-128, 128], z in [-128, 128] pc of the R8_2pc MHD box (512 x 512 x 512 cells); the simulation box is shearing-periodic, the cutout is not",
+      "velocities are in the shearing-box frame and include the background shear v_y = -q Omega x (q = 1, Omega = 28 km/s/kpc); vsys = 0",
+      "nh_cm3 is the code density (muH = 1.4271, mH = 1.008 u, hydrogen mass fraction 0.7007, not HaloSight's default 0.76); mass_msun = density * muH * mH * dx^3; as of 2026-12-22 cgs-server hydrogen column maps are built from mass with X_H = 0.76 and m_p and read 8.5% high for these objects (factor 1.0854, measured), sightline columns use nh_cm3 and are exact",
+      "temp_k is derived from pressure/density with the astro-tigress coolftn.txt T1 -> T table (mu varies with T); it is not a stored field",
+      "z_zsun = 1.0 everywhere is an assumption (solar-metallicity cooling); gravitational_potential and the three specific_scalar fields of the MHD files are not described in the release documentation and are not ingested",
+      "x_hi = 0.0: the file has no neutral fraction, cgs-core uses its CLOUDY table (hi_source = cloudy_table)",
+      "hsml_kpc = dx (uniform Cartesian voxels, code_id = 5); viz cubes are the native grid (L0 only, no L1)",
+      "star particles and the gravitational potential are not ingested (gas only)"
+     ]
+    },
+    {
+     "object_id": "tigress_r8_4pc_s0300_pi_midplane",
+     "snapshot_index": 300,
+     "time_myr": 293.34,
+     "m_gas_msun": 1615490.82,
+     "num_cells": 2097152,
+     "box_size_pc": 512.0,
+     "box_size_kpc": 0.512,
+     "rvir_kpc": 0.256,
+     "hsml_kpc": 0.004,
+     "grid_shape": [
+      128,
+      128,
+      128
+     ],
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3075,
+     "gas_cgs1_path": "tigress_r8_4pc_s0300_pi_midplane/gas.cgs1",
+     "gas_cgs1_bytes": 134217976,
+     "gas_cgs1_sha256": "c295661a77df61d7b3b360ac104961756b7952eec6b22363d4fc6a274111e25c",
+     "manifest_path": "tigress_r8_4pc_s0300_pi_midplane/manifest.json",
+     "manifest_bytes": 6268,
+     "manifest_sha256": "6a790a1dea7b94997ae1e13842fc819756d9986a3b4668d9bb2c8dcad9cbd93a",
+     "upstream_doi": "10.34770/ackh-7y71",
+     "upstream_file": "R8_4pc/0300/MHD_PI/R8_4pc.0300.vtk",
+     "upstream_bytes": 4227858884,
+     "upstream_sha256": "1b19984bff95537c0526621fb96e247318555e243a33693fa9548549f757e299",
+     "citations": [
+      "Kim, C.-G., & Ostriker, E. C. (2017), ApJ 846, 133, doi:10.3847/1538-4357/aa8599",
+      "Kado-Fong, E., Kim, J.-G., Ostriker, E. C., & Kim, C.-G. (2020), ApJ 897, 143, doi:10.3847/1538-4357/ab9abd",
+      "Kim, C.-G., Ostriker, E., Gong, M., & Kim, J.-G. (2022), TIGRESS simulation data, Princeton University, doi:10.34770/ackh-7y71"
+     ],
+     "caveats": [
+      "non-periodic 512 pc cube of 2,097,152 native Athena cells (dx = 4 pc, never resampled), x in [-256, 256], y in [-256, 256], z in [-256, 256] pc of the R8_4pc MHD_PI box (256 x 256 x 1792 cells); the simulation box is shearing-periodic, the cutout is not",
+      "velocities are in the shearing-box frame and include the background shear v_y = -q Omega x (q = 1, Omega = 28 km/s/kpc); vsys = 0",
+      "nh_cm3 is the code density (muH = 1.4271, mH = 1.008 u, hydrogen mass fraction 0.7007, not HaloSight's default 0.76); mass_msun = density * muH * mH * dx^3; as of 2026-12-22 cgs-server hydrogen column maps are built from mass with X_H = 0.76 and m_p and read 8.5% high for these objects (factor 1.0854, measured), sightline columns use nh_cm3 and are exact",
+      "temp_k is derived from pressure/density with the astro-tigress coolftn.txt T1 -> T table (mu varies with T); it is not a stored field",
+      "z_zsun = 1.0 everywhere is an assumption (solar-metallicity cooling); gravitational_potential and the three specific_scalar fields of the MHD files are not described in the release documentation and are not ingested",
+      "x_hi is specific_scalar[0], the equilibrium HI fraction of the UV post-processing (no cosmic-ray ionization; astro-tigress docs/read_data_3-MHD_PI.ipynb); ne_cm3 = nh_cm3 * (1 - x_hi), electrons from hydrogen only",
+      "hsml_kpc = dx (uniform Cartesian voxels, code_id = 5); viz cubes are the native grid (L0 only, no L1)",
+      "star particles and the gravitational potential are not ingested (gas only)"
+     ]
+    },
+    {
+     "object_id": "tigress_r8_4pc_s0300_pi_extraplanar",
+     "snapshot_index": 300,
+     "time_myr": 293.34,
+     "m_gas_msun": 50241.18,
+     "num_cells": 2097152,
+     "box_size_pc": 512.0,
+     "box_size_kpc": 0.512,
+     "rvir_kpc": 0.256,
+     "hsml_kpc": 0.004,
+     "grid_shape": [
+      128,
+      128,
+      128
+     ],
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3075,
+     "gas_cgs1_path": "tigress_r8_4pc_s0300_pi_extraplanar/gas.cgs1",
+     "gas_cgs1_bytes": 134217976,
+     "gas_cgs1_sha256": "a7851ab07b71f663b4913171ced020584b5ac99c86851a3c403d7704d4a39e2e",
+     "manifest_path": "tigress_r8_4pc_s0300_pi_extraplanar/manifest.json",
+     "manifest_bytes": 6290,
+     "manifest_sha256": "d14418f46d6b5dfd121d1c32191804b6459eedd23f00648c4256e5e46a843efe",
+     "upstream_doi": "10.34770/ackh-7y71",
+     "upstream_file": "R8_4pc/0300/MHD_PI/R8_4pc.0300.vtk",
+     "upstream_bytes": 4227858884,
+     "upstream_sha256": "1b19984bff95537c0526621fb96e247318555e243a33693fa9548549f757e299",
+     "citations": [
+      "Kim, C.-G., & Ostriker, E. C. (2017), ApJ 846, 133, doi:10.3847/1538-4357/aa8599",
+      "Kado-Fong, E., Kim, J.-G., Ostriker, E. C., & Kim, C.-G. (2020), ApJ 897, 143, doi:10.3847/1538-4357/ab9abd",
+      "Kim, C.-G., Ostriker, E., Gong, M., & Kim, J.-G. (2022), TIGRESS simulation data, Princeton University, doi:10.34770/ackh-7y71"
+     ],
+     "caveats": [
+      "non-periodic 512 pc cube of 2,097,152 native Athena cells (dx = 4 pc, never resampled), x in [-256, 256], y in [-256, 256], z in [512, 1024] pc of the R8_4pc MHD_PI box (256 x 256 x 1792 cells); the simulation box is shearing-periodic, the cutout is not",
+      "velocities are in the shearing-box frame and include the background shear v_y = -q Omega x (q = 1, Omega = 28 km/s/kpc); vsys = 0",
+      "nh_cm3 is the code density (muH = 1.4271, mH = 1.008 u, hydrogen mass fraction 0.7007, not HaloSight's default 0.76); mass_msun = density * muH * mH * dx^3; as of 2026-12-22 cgs-server hydrogen column maps are built from mass with X_H = 0.76 and m_p and read 8.5% high for these objects (factor 1.0854, measured), sightline columns use nh_cm3 and are exact",
+      "temp_k is derived from pressure/density with the astro-tigress coolftn.txt T1 -> T table (mu varies with T); it is not a stored field",
+      "z_zsun = 1.0 everywhere is an assumption (solar-metallicity cooling); gravitational_potential and the three specific_scalar fields of the MHD files are not described in the release documentation and are not ingested",
+      "x_hi is specific_scalar[0], the equilibrium HI fraction of the UV post-processing (no cosmic-ray ionization; astro-tigress docs/read_data_3-MHD_PI.ipynb); ne_cm3 = nh_cm3 * (1 - x_hi), electrons from hydrogen only",
+      "hsml_kpc = dx (uniform Cartesian voxels, code_id = 5); viz cubes are the native grid (L0 only, no L1)",
+      "star particles and the gravitational potential are not ingested (gas only)"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ism-starforge",
+   "scale": "ISM",
+   "suite": "STARFORGE",
+   "hf_repos": [
+    "tanmay-starslab/ism-starforge-web-0"
+   ],
+   "object_count": 7,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "no: gas-only CGS1 v4 bundles without deposited star cubes (the runs' sink particles are not ingested)",
+    "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
+    "dust_alpha": "n/a: no star cubes and no dust block exist for this dataset",
+    "cell_bundles": "yes",
+    "bricked": "n/a: at most 4,077,393 native GIZMO MFM cells (260,953,400 B) fit in one gas.cgs1 bundle",
+    "native_pack": "no: no cgs-native-pack/1 pack built; the CGS1 v4 bundle is hosted directly",
+    "maps_hosted_cells": "yes",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: the CGS1 v4 bundle omits star and dark-matter particle tables (num_stars=0)"
+   },
+   "licence_key": "STARFORGE (Grudić et al. 2021)",
+   "license": "LicenseRef-STARFORGE-data-terms",
+   "atlas_parity": "none: gas-only gzip cubes; no atlas parity fixture renders this dataset yet",
+   "decisions": [
+    "#2961: public ISM simulation catalog and licence audit; the STARFORGE data README states no licence, only that the data 'are freely available for use by the astrophysics community' with a request to cite the suggested papers",
+    "owner 2026-12-21: \"ISM simulations I guess we can release for now. I will handle the paperwork/permission part\""
+   ],
+   "bundles": [
+    {
+     "object_id": "starforge_m2e4_r10_s0600",
+     "snapshot_index": 600,
+     "time_myr": 1.4812,
+     "m_gas_msun": 24741.44,
+     "num_cells": 2473410,
+     "box_size_pc": 100.000014,
+     "box_size_kpc": 0.100000014,
+     "rvir_kpc": 0.050000007,
+     "hsml_kpc_median": 0.0002430396,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "starforge_m2e4_r10_s0600/gas.cgs1",
+     "gas_cgs1_bytes": 158298488,
+     "gas_cgs1_sha256": "6cdcf188a8a18af3e1a55f03296308dcee2f1611d7e48e5cf6d6ecd3767752ac",
+     "manifest_path": "starforge_m2e4_r10_s0600/manifest.json",
+     "manifest_bytes": 7701,
+     "manifest_sha256": "279e8a2ccec1bc34939ac374e3e4a3edc46e08e93e07a39017c08ecbb472d932",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/starforge_data/",
+     "upstream_file": "STARFORGE_v1.2/M2e4_R10/M2e4_R10_Z1_S0_A2_B0.1_I1_Res126_n2_sol0.5_42/output/snapshot_600.hdf5",
+     "upstream_bytes": 321540428,
+     "upstream_sha256": "b50ff7780f1da66d37bdb5f4333327e0707172a540a2fa059f8648f0935854a2",
+     "citations": [
+      "Grudić, M. Y., Guszejnov, D., Hopkins, P. F., Offner, S. S. R., & Faucher-Giguère, C.-A. (2021), MNRAS 506, 2199, doi:10.1093/mnras/stab1347",
+      "Guszejnov, D., Grudić, M. Y., Offner, S. S. R., et al. (2022), MNRAS 515, 4929, doi:10.1093/mnras/stac2060"
+     ],
+     "caveats": [
+      "STARFORGE code version 1.2, setup 'Sphere': cloud mass 20000 Msun, radius 10 pc, metallicity 1 solar, interstellar radiation field 1 x solar neighbourhood, virial parameter 2, mass-to-flux ratio 1.3, 0.01 Msun cells (run table of the release); at this snapshot the run has 0 sink particles holding 0 Msun, 0 per cent of the run's peak stellar mass of 1585 Msun (global_statistics.fits of the run); the sink particles are not in the bundle",
+      "the whole 100.00 pc simulation box, all 2,473,410 native GIZMO MFM gas cells, never resampled; coordinates are relative to the box centre; the bundle is read as a non-periodic volume",
+      "gas only: sink (star) particles, radiation fields and dust temperature are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "hydrogen mass fraction follows the run's abundances (mass-weighted 0.7155 here), not 0.76",
+      "length and mass units are the snapshot header values (3.08568e+18 cm, 1.989e+33 g), close to but not exactly the IAU parsec and nominal solar mass"
+     ]
+    },
+    {
+     "object_id": "starforge_m2e4_r10_s2570",
+     "snapshot_index": 2570,
+     "time_myr": 6.3443,
+     "m_gas_msun": 23948.91,
+     "num_cells": 2371269,
+     "box_size_pc": 100.000014,
+     "box_size_kpc": 0.100000014,
+     "rvir_kpc": 0.050000007,
+     "hsml_kpc_median": 0.0002923978,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "starforge_m2e4_r10_s2570/gas.cgs1",
+     "gas_cgs1_bytes": 151761464,
+     "gas_cgs1_sha256": "057d978b2f6e70aebf684ed71ee1e58487678823cce147222c8e8cae4ce4b20f",
+     "manifest_path": "starforge_m2e4_r10_s2570/manifest.json",
+     "manifest_bytes": 7717,
+     "manifest_sha256": "d8fddc33f6ac15c7a2e8814e8ab34c80ba54367a53756492e4a3a3ca470ecbb1",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/starforge_data/",
+     "upstream_file": "STARFORGE_v1.2/M2e4_R10/M2e4_R10_Z1_S0_A2_B0.1_I1_Res126_n2_sol0.5_42/output/snapshot_2570.hdf5",
+     "upstream_bytes": 348429919,
+     "upstream_sha256": "e9938c0411520a3d39eb9a4e6573cbacb08de67ef7ddbd212ba61ca486f7bd79",
+     "citations": [
+      "Grudić, M. Y., Guszejnov, D., Hopkins, P. F., Offner, S. S. R., & Faucher-Giguère, C.-A. (2021), MNRAS 506, 2199, doi:10.1093/mnras/stab1347",
+      "Guszejnov, D., Grudić, M. Y., Offner, S. S. R., et al. (2022), MNRAS 515, 4929, doi:10.1093/mnras/stac2060"
+     ],
+     "caveats": [
+      "STARFORGE code version 1.2, setup 'Sphere': cloud mass 20000 Msun, radius 10 pc, metallicity 1 solar, interstellar radiation field 1 x solar neighbourhood, virial parameter 2, mass-to-flux ratio 1.3, 0.01 Msun cells (run table of the release); at this snapshot the run has 515 sink particles holding 793 Msun, 50 per cent of the run's peak stellar mass of 1585 Msun (global_statistics.fits of the run); the sink particles are not in the bundle",
+      "the whole 100.00 pc simulation box, all 2,371,269 native GIZMO MFM gas cells, never resampled; coordinates are relative to the box centre; the bundle is read as a non-periodic volume",
+      "gas only: sink (star) particles, radiation fields and dust temperature are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "hydrogen mass fraction follows the run's abundances (mass-weighted 0.7155 here), not 0.76",
+      "length and mass units are the snapshot header values (3.08568e+18 cm, 1.989e+33 g), close to but not exactly the IAU parsec and nominal solar mass"
+     ]
+    },
+    {
+     "object_id": "starforge_m2e4_r10_s4570",
+     "snapshot_index": 4570,
+     "time_myr": 11.2816,
+     "m_gas_msun": 23171.66,
+     "num_cells": 2260947,
+     "box_size_pc": 100.000014,
+     "box_size_kpc": 0.100000014,
+     "rvir_kpc": 0.050000007,
+     "hsml_kpc_median": 0.0012473895,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "starforge_m2e4_r10_s4570/gas.cgs1",
+     "gas_cgs1_bytes": 144700856,
+     "gas_cgs1_sha256": "2b7c58d077b65c4a02f5c951a4607e86e8a3c7b4bc5e9bce9f7b095d5e5d73bf",
+     "manifest_path": "starforge_m2e4_r10_s4570/manifest.json",
+     "manifest_bytes": 7723,
+     "manifest_sha256": "ca0573599a019c2319f541fa6fab4714e7acb8eec83bd9da52342cabd661ed98",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/starforge_data/",
+     "upstream_file": "STARFORGE_v1.2/M2e4_R10/M2e4_R10_Z1_S0_A2_B0.1_I1_Res126_n2_sol0.5_42/output/snapshot_4570.hdf5",
+     "upstream_bytes": 345585825,
+     "upstream_sha256": "8f472e63274e034d88de166b17e894e76698000a9e37a21cf9fd8bef1484080b",
+     "citations": [
+      "Grudić, M. Y., Guszejnov, D., Hopkins, P. F., Offner, S. S. R., & Faucher-Giguère, C.-A. (2021), MNRAS 506, 2199, doi:10.1093/mnras/stab1347",
+      "Guszejnov, D., Grudić, M. Y., Offner, S. S. R., et al. (2022), MNRAS 515, 4929, doi:10.1093/mnras/stac2060"
+     ],
+     "caveats": [
+      "STARFORGE code version 1.2, setup 'Sphere': cloud mass 20000 Msun, radius 10 pc, metallicity 1 solar, interstellar radiation field 1 x solar neighbourhood, virial parameter 2, mass-to-flux ratio 1.3, 0.01 Msun cells (run table of the release); at this snapshot the run has 875 sink particles holding 1570 Msun, 99 per cent of the run's peak stellar mass of 1585 Msun (global_statistics.fits of the run); the sink particles are not in the bundle",
+      "by this time the feedback-driven shell has reached the faces of the box: the raw cells pile up in a square frame along the box boundary and the outer 10 pc are cooler (median 2.5e3 to 4e3 K against 9.6e3 K inside 40 pc), so the outer part of this object is shaped by the simulation boundary; cell volumes sum to 0.948 of the box volume",
+      "the whole 100.00 pc simulation box, all 2,260,947 native GIZMO MFM gas cells, never resampled; coordinates are relative to the box centre; the bundle is read as a non-periodic volume",
+      "gas only: sink (star) particles, radiation fields and dust temperature are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "hydrogen mass fraction follows the run's abundances (mass-weighted 0.7155 here), not 0.76",
+      "length and mass units are the snapshot header values (3.08568e+18 cm, 1.989e+33 g), close to but not exactly the IAU parsec and nominal solar mass"
+     ]
+    },
+    {
+     "object_id": "starforge_m2e4_r10_z0p01_s1580",
+     "snapshot_index": 1580,
+     "time_myr": 3.9004,
+     "m_gas_msun": 24565.25,
+     "num_cells": 2450166,
+     "box_size_pc": 100.000014,
+     "box_size_kpc": 0.100000014,
+     "rvir_kpc": 0.050000007,
+     "hsml_kpc_median": 0.0003409297,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "starforge_m2e4_r10_z0p01_s1580/gas.cgs1",
+     "gas_cgs1_bytes": 156810872,
+     "gas_cgs1_sha256": "8515f140f95896186f125306764679f15a840d8b0a008734cd2888cc23e0dab4",
+     "manifest_path": "starforge_m2e4_r10_z0p01_s1580/manifest.json",
+     "manifest_bytes": 7749,
+     "manifest_sha256": "8b8d07d7cdf7796c8610da03ccbf950b8687546c7bdfb08fa04b5b71446e2945",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/starforge_data/",
+     "upstream_file": "STARFORGE_v1.2/M2e4_R10/M2e4_R10_Z0.01_S0_A2_B0.1_I1_Res126_n2_sol0.5_1/output/snapshot_1580.hdf5",
+     "upstream_bytes": 360112941,
+     "upstream_sha256": "b5b54b592ce2fc5a451c7c91593b20910249448adcd72f3c740afb3402a56950",
+     "citations": [
+      "Grudić, M. Y., Guszejnov, D., Hopkins, P. F., Offner, S. S. R., & Faucher-Giguère, C.-A. (2021), MNRAS 506, 2199, doi:10.1093/mnras/stab1347",
+      "Guszejnov, D., Grudić, M. Y., Offner, S. S. R., et al. (2022), MNRAS 515, 4929, doi:10.1093/mnras/stac2060"
+     ],
+     "caveats": [
+      "STARFORGE code version 1.2, setup 'Sphere': cloud mass 20000 Msun, radius 10 pc, metallicity 0.01 solar, interstellar radiation field 1 x solar neighbourhood, virial parameter 2, mass-to-flux ratio 1.3, 0.01 Msun cells (run table of the release); at this snapshot the run has 44 sink particles holding 176 Msun, 50 per cent of the run's peak stellar mass of 354 Msun (global_statistics.fits of the run); the sink particles are not in the bundle",
+      "the whole 100.00 pc simulation box, all 2,450,166 native GIZMO MFM gas cells, never resampled; coordinates are relative to the box centre; the bundle is read as a non-periodic volume",
+      "gas only: sink (star) particles, radiation fields and dust temperature are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "hydrogen mass fraction follows the run's abundances (mass-weighted 0.7596 here), not 0.76",
+      "length and mass units are the snapshot header values (3.08568e+18 cm, 1.989e+33 g), close to but not exactly the IAU parsec and nominal solar mass"
+     ]
+    },
+    {
+     "object_id": "starforge_m2e4_r1_isrf1e4_s1200",
+     "snapshot_index": 1200,
+     "time_myr": 0.6743,
+     "m_gas_msun": 22360.24,
+     "num_cells": 2378379,
+     "box_size_pc": 10.000001,
+     "box_size_kpc": 0.010000001,
+     "rvir_kpc": 0.005000001,
+     "hsml_kpc_median": 2.00357e-05,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "starforge_m2e4_r1_isrf1e4_s1200/gas.cgs1",
+     "gas_cgs1_bytes": 152216504,
+     "gas_cgs1_sha256": "92fb47f7ead921314023981b237dbbd9c9f8ee7ce9d9e68d2500c2e8626d5486",
+     "manifest_path": "starforge_m2e4_r1_isrf1e4_s1200/manifest.json",
+     "manifest_bytes": 7852,
+     "manifest_sha256": "93f7b7d9a76364e8fe714e437df24e65071618e547128e1c22e72b049e4518fd",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/starforge_data/",
+     "upstream_file": "STARFORGE_v1.2/M2e4_R1/M2e4_R1_Z1_S0_A2_B0.1_I10000_Res126_n2_sol0.5_42/output/snapshot_1200.hdf5",
+     "upstream_bytes": 361273035,
+     "upstream_sha256": "b710f5239617a12c95faa2e71fae5af8d4d1bc4bab78763985bf0c6e75c50631",
+     "citations": [
+      "Grudić, M. Y., Guszejnov, D., Hopkins, P. F., Offner, S. S. R., & Faucher-Giguère, C.-A. (2021), MNRAS 506, 2199, doi:10.1093/mnras/stab1347",
+      "Guszejnov, D., Grudić, M. Y., Offner, S. S. R., et al. (2022), MNRAS 515, 4929, doi:10.1093/mnras/stac2060"
+     ],
+     "caveats": [
+      "STARFORGE code version 1.2, setup 'Sphere': cloud mass 20000 Msun, radius 1 pc, metallicity 1 solar, interstellar radiation field 10000 x solar neighbourhood, virial parameter 2, mass-to-flux ratio 1.3, 0.01 Msun cells (run table of the release); at this snapshot the run has 626 sink particles holding 2382 Msun, 61 per cent of the run's peak stellar mass of 3901 Msun (global_statistics.fits of the run); the sink particles are not in the bundle",
+      "the whole 10.00 pc simulation box, all 2,378,379 native GIZMO MFM gas cells, never resampled; coordinates are relative to the box centre; the bundle is read as a non-periodic volume",
+      "gas only: sink (star) particles, radiation fields and dust temperature are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "hydrogen mass fraction follows the run's abundances (mass-weighted 0.7155 here), not 0.76",
+      "length and mass units are the snapshot header values (3.08568e+18 cm, 1.989e+33 g), close to but not exactly the IAU parsec and nominal solar mass"
+     ]
+    },
+    {
+     "object_id": "starforge_m2e3_r3_s2060",
+     "snapshot_index": 2060,
+     "time_myr": 2.6424,
+     "m_gas_msun": 2375.92,
+     "num_cells": 2350982,
+     "box_size_pc": 30.000004,
+     "box_size_kpc": 0.030000004,
+     "rvir_kpc": 0.015000002,
+     "hsml_kpc_median": 8.47644e-05,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "starforge_m2e3_r3_s2060/gas.cgs1",
+     "gas_cgs1_bytes": 150463096,
+     "gas_cgs1_sha256": "d9b5aed41c747fb546204f9221790174abff7dfffbec04648fdd4a15a51bbeb9",
+     "manifest_path": "starforge_m2e3_r3_s2060/manifest.json",
+     "manifest_bytes": 7710,
+     "manifest_sha256": "6d56b765a169a1b0693e9c888e7fd27f90f01a3a6fed25aa47d877d31454959a",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/starforge_data/",
+     "upstream_file": "STARFORGE_v1.2/M2e3_R3/M2e3_R3_Z1_S0_A2_B0.1_I1_Res126_n2_sol0.5_1/output/snapshot_2060.hdf5",
+     "upstream_bytes": 346973490,
+     "upstream_sha256": "1678702bd075572c38c94716b11f8146f328972fc1c76a49728dcdf3f7da26db",
+     "citations": [
+      "Grudić, M. Y., Guszejnov, D., Hopkins, P. F., Offner, S. S. R., & Faucher-Giguère, C.-A. (2021), MNRAS 506, 2199, doi:10.1093/mnras/stab1347",
+      "Guszejnov, D., Grudić, M. Y., Offner, S. S. R., et al. (2022), MNRAS 515, 4929, doi:10.1093/mnras/stac2060"
+     ],
+     "caveats": [
+      "STARFORGE code version 1.2, setup 'Sphere': cloud mass 2000 Msun, radius 3 pc, metallicity 1 solar, interstellar radiation field 1 x solar neighbourhood, virial parameter 2, mass-to-flux ratio 1.3, 0.001 Msun cells (run table of the release); at this snapshot the run has 96 sink particles holding 98 Msun, 50 per cent of the run's peak stellar mass of 195 Msun (global_statistics.fits of the run); the sink particles are not in the bundle",
+      "the whole 30.00 pc simulation box, all 2,350,982 native GIZMO MFM gas cells, never resampled; coordinates are relative to the box centre; the bundle is read as a non-periodic volume",
+      "gas only: sink (star) particles, radiation fields and dust temperature are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "hydrogen mass fraction follows the run's abundances (mass-weighted 0.7155 here), not 0.76",
+      "length and mass units are the snapshot header values (3.08568e+18 cm, 1.989e+33 g), close to but not exactly the IAU parsec and nominal solar mass"
+     ]
+    },
+    {
+     "object_id": "starforge_collision_m2e4_r10_s0221",
+     "snapshot_index": 221,
+     "time_myr": 5.4556,
+     "m_gas_msun": 41489.94,
+     "num_cells": 4077393,
+     "box_size_pc": 100.000014,
+     "box_size_kpc": 0.100000014,
+     "rvir_kpc": 0.050000007,
+     "hsml_kpc_median": 0.0001523612,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "starforge_collision_m2e4_r10_s0221/gas.cgs1",
+     "gas_cgs1_bytes": 260953400,
+     "gas_cgs1_sha256": "b55352fa7f6c7ea896c1cd425f52c7c6f32e7648a30d646a07c30149d36af536",
+     "manifest_path": "starforge_collision_m2e4_r10_s0221/manifest.json",
+     "manifest_bytes": 7863,
+     "manifest_sha256": "7437a0b78b6d50c3d09bceaa8ce7c5484258194e1393247d9245e499ccf742a2",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/starforge_data/",
+     "upstream_file": "STARFORGE_v1.2/collision/M2e4_R10_S0_T1_B0.1_Res126_n2_sol0.5_42_collision_1.5_0_1_x/output_v1.2/snapshot_221.hdf5",
+     "upstream_bytes": 597836425,
+     "upstream_sha256": "40b0445ccb583de572b04d7c4896bca1927a79555f5b02f5f991b392cfb72855",
+     "citations": [
+      "Grudić, M. Y., Guszejnov, D., Hopkins, P. F., Offner, S. S. R., & Faucher-Giguère, C.-A. (2021), MNRAS 506, 2199, doi:10.1093/mnras/stab1347",
+      "Guszejnov, D., Grudić, M. Y., Offner, S. S. R., et al. (2022), MNRAS 515, 4929, doi:10.1093/mnras/stac2060"
+     ],
+     "caveats": [
+      "STARFORGE code version 1.2, setup 'Collision': cloud mass 20000 Msun, radius 10 pc, metallicity 1 solar, interstellar radiation field 1 x solar neighbourhood, virial parameter 2, mass-to-flux ratio 1.3, 0.01 Msun cells (run table of the release); at this snapshot the run has 2047 sink particles holding 3278 Msun, 51 per cent of the run's peak stellar mass of 6403 Msun (global_statistics.fits of the run); the sink particles are not in the bundle",
+      "the whole 100.00 pc simulation box, all 4,077,393 native GIZMO MFM gas cells, never resampled; coordinates are relative to the box centre; the bundle is read as a non-periodic volume",
+      "gas only: sink (star) particles, radiation fields and dust temperature are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "hydrogen mass fraction follows the run's abundances (mass-weighted 0.7155 here), not 0.76",
+      "length and mass units are the snapshot header values (3.08568e+18 cm, 1.989e+33 g), close to but not exactly the IAU parsec and nominal solar mass"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ism-silcc",
+   "scale": "ISM",
+   "suite": "SILCC",
+   "hf_repos": [
+    "tanmay-starslab/ism-silcc-web-0"
+   ],
+   "object_count": 8,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "no: gas-only CGS1 v4 bundles without deposited star cubes (the runs' sink particles are not ingested)",
+    "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
+    "dust_alpha": "n/a: no star cubes and no dust block exist for this dataset",
+    "cell_bundles": "yes",
+    "bricked": "n/a: at most 3,989,504 native FLASH cells (255,328,504 B) fit in one gas.cgs1 bundle",
+    "native_pack": "no: no cgs-native-pack/1 pack built; the CGS1 v4 bundle is hosted directly",
+    "maps_hosted_cells": "yes",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: the CGS1 v4 bundle omits star and dark-matter particle tables (num_stars=0)"
+   },
+   "licence_key": "SILCC (Walch et al. 2015)",
+   "license": "LicenseRef-SILCC-data-terms",
+   "atlas_parity": "none: gas-only gzip cubes; no atlas parity fixture renders this dataset yet",
+   "decisions": [
+    "#2961: public ISM simulation catalog and licence audit; the SILCC data website states no licence and no redistribution terms",
+    "owner 2026-12-21: \"ISM simulations I guess we can release for now. I will handle the paperwork/permission part\""
+   ],
+   "bundles": [
+    {
+     "object_id": "silcc_s10_ks_rand_s0500",
+     "snapshot_index": 500,
+     "time_myr": 50.1098,
+     "m_gas_msun": 1647303.88,
+     "num_cells": 2097152,
+     "box_size_pc": 500.0522,
+     "box_size_kpc": 0.5000522,
+     "rvir_kpc": 0.250026113,
+     "hsml_kpc_median": 0.003906657453626394,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3074,
+     "gas_cgs1_path": "silcc_s10_ks_rand_s0500/gas.cgs1",
+     "gas_cgs1_bytes": 109052152,
+     "gas_cgs1_sha256": "8d0a1104018694a94094f6fa64d7620f0e9fd3b48aca6b23323ae4e1763f00bc",
+     "manifest_path": "silcc_s10_ks_rand_s0500/manifest.json",
+     "manifest_bytes": 6223,
+     "manifest_sha256": "e4e92098640cf5bf9cf0e288907413f3d9c55bf8e69f4752f5b5c62132f9852b",
+     "upstream_repo": "http://silcc.mpa-garching.mpg.de/",
+     "upstream_file": "DR01/S10-KS-rand/SILCC_hdf5_plt_cnt_0500",
+     "upstream_bytes": 1020013108,
+     "upstream_sha256": "8528298b9c2c33cdf1d35e846fa801113808e2efbbf28397e95d11f9665af542",
+     "citations": [
+      "Walch, S., Girichidis, P., Naab, T., et al. (2015), MNRAS 454, 238, doi:10.1093/mnras/stv1975",
+      "Girichidis, P., Walch, S., Naab, T., et al. (2016), MNRAS 456, 3432, doi:10.1093/mnras/stv2742"
+     ],
+     "caveats": [
+      "run S10-KS-rand of SILCC data release 1: gas surface density 10 Msun/pc^2, fixed rate of 15 supernovae per Myr at random positions, no magnetic field",
+      "500.1 pc cube of native FLASH leaf cells centred on (x, y, z) = (0, 0, 0) pc of the 500 x 500 x 10001 pc box (2,097,152 of 12,353,536 leaf cells: 2,097,152 cells of 3.91 pc), never resampled",
+      "gas only: sink particles, radiation, cosmic-ray energy, dust temperature, CO and the potential are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "z_zsun is one number for the whole run (ch_z_atom), not a per-cell field",
+      "hydrogen mass fraction is 1/1.4 = 0.7143, not 0.76; nh_cm3 is the reference"
+     ]
+    },
+    {
+     "object_id": "silcc_s10_ks_clus_mag3_s0500",
+     "snapshot_index": 500,
+     "time_myr": 51.4068,
+     "m_gas_msun": 1752012.78,
+     "num_cells": 2097152,
+     "box_size_pc": 500.0522,
+     "box_size_kpc": 0.5000522,
+     "rvir_kpc": 0.250026113,
+     "hsml_kpc_median": 0.003906657453626394,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3075,
+     "gas_cgs1_path": "silcc_s10_ks_clus_mag3_s0500/gas.cgs1",
+     "gas_cgs1_bytes": 134217976,
+     "gas_cgs1_sha256": "81791e7467a2be87b0b32f0943d603dc883879db0a48b0d8d5c7116539d75c47",
+     "manifest_path": "silcc_s10_ks_clus_mag3_s0500/manifest.json",
+     "manifest_bytes": 6425,
+     "manifest_sha256": "98452f718559a804fcf51fbbd8715d5008b59e6968a8309109fbb4032be2f481",
+     "upstream_repo": "http://silcc.mpa-garching.mpg.de/",
+     "upstream_file": "DR01/S10-KS-clus-mag3/SILCC_hdf5_plt_cnt_0500",
+     "upstream_bytes": 1038953012,
+     "upstream_sha256": "c005b19cdab90595428654fbeba1662a18724571e723e816a383111cd9fcf6fd",
+     "citations": [
+      "Walch, S., Girichidis, P., Naab, T., et al. (2015), MNRAS 454, 238, doi:10.1093/mnras/stv1975",
+      "Girichidis, P., Walch, S., Naab, T., et al. (2016), MNRAS 456, 3432, doi:10.1093/mnras/stv2742"
+     ],
+     "caveats": [
+      "run S10-KS-clus-mag3 of SILCC data release 1: gas surface density 10 Msun/pc^2, fixed rate of 15 supernovae per Myr, clustered driving with 20 per cent Type Ia, initial field 3 microgauss",
+      "500.1 pc cube of native FLASH leaf cells centred on (x, y, z) = (0, 0, 0) pc of the 500 x 500 x 10001 pc box (2,097,152 of 12,582,912 leaf cells: 2,097,152 cells of 3.91 pc), never resampled",
+      "gas only: sink particles, radiation, cosmic-ray energy, dust temperature, CO and the potential are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "z_zsun is one number for the whole run (ch_z_atom), not a per-cell field",
+      "hydrogen mass fraction is 1/1.4 = 0.7143, not 0.76; nh_cm3 is the reference"
+     ]
+    },
+    {
+     "object_id": "silcc_fwsn_n1e3_s0700",
+     "snapshot_index": 700,
+     "time_myr": 69.8726,
+     "m_gas_msun": 1548712.49,
+     "num_cells": 2097152,
+     "box_size_pc": 500.0522,
+     "box_size_kpc": 0.5000522,
+     "rvir_kpc": 0.250026113,
+     "hsml_kpc_median": 0.003906657453626394,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3074,
+     "gas_cgs1_path": "silcc_fwsn_n1e3_s0700/gas.cgs1",
+     "gas_cgs1_bytes": 109052152,
+     "gas_cgs1_sha256": "862c4b6125a5bc073cb944270a8040901ad8195105ca8e2cfa24a3e22b0d41ad",
+     "manifest_path": "silcc_fwsn_n1e3_s0700/manifest.json",
+     "manifest_bytes": 6101,
+     "manifest_sha256": "53765d6ae872d012fc7cee5e62880dcaf7e3abd2b9f7f4d2406bcee7ee93d056",
+     "upstream_repo": "http://silcc.mpa-garching.mpg.de/",
+     "upstream_file": "DR03/FWSN-n1e3/SILCC_hdf5_plt_cnt_0700",
+     "upstream_bytes": 1020021440,
+     "upstream_sha256": "9f86698f19883dae5f5f37d7b36eb4fc3c33b4c6f80afbd69b7428d56f76ded6",
+     "citations": [
+      "Gatto, A., Walch, S., Naab, T., et al. (2017), MNRAS 466, 1903, doi:10.1093/mnras/stw3209"
+     ],
+     "caveats": [
+      "run FWSN-n1e3 of SILCC data release 3: gas surface density 10 Msun/pc^2, star-cluster sink particles above a threshold density of 1e3 cm^-3 that launch winds and supernovae, no magnetic field",
+      "500.1 pc cube of native FLASH leaf cells centred on (x, y, z) = (0, 0, 0) pc of the 500 x 500 x 10001 pc box (2,097,152 of 12,353,536 leaf cells: 2,097,152 cells of 3.91 pc), never resampled",
+      "gas only: sink particles, radiation, cosmic-ray energy, dust temperature, CO and the potential are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "z_zsun is one number for the whole run (ch_z_atom), not a per-cell field",
+      "hydrogen mass fraction is 1/1.4 = 0.7143, not 0.76; nh_cm3 is the reference"
+     ]
+    },
+    {
+     "object_id": "silcc_frwsn_n1e4_s0700",
+     "snapshot_index": 700,
+     "time_myr": 69.8746,
+     "m_gas_msun": 2484138.89,
+     "num_cells": 2097152,
+     "box_size_pc": 500.0522,
+     "box_size_kpc": 0.5000522,
+     "rvir_kpc": 0.250026113,
+     "hsml_kpc_median": 0.003906657453626394,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3074,
+     "gas_cgs1_path": "silcc_frwsn_n1e4_s0700/gas.cgs1",
+     "gas_cgs1_bytes": 109052152,
+     "gas_cgs1_sha256": "054261dba953d317576373dd74e612af547597acad30af64eb505c704923a71d",
+     "manifest_path": "silcc_frwsn_n1e4_s0700/manifest.json",
+     "manifest_bytes": 6124,
+     "manifest_sha256": "7046d4fc0ae312b081b3d1f0b542a24570a04cc37bca8293653ce8ddbf507929",
+     "upstream_repo": "http://silcc.mpa-garching.mpg.de/",
+     "upstream_file": "DR04/FRWSN-n1e4/SILCC_hdf5_plt_cnt_0700",
+     "upstream_bytes": 886261368,
+     "upstream_sha256": "017952bc4a304b695a487298aa2013fc18b9a56fc70c78382ea6e598d207d1f7",
+     "citations": [
+      "Peters, T., Naab, T., Walch, S., et al. (2017), MNRAS 466, 3293, doi:10.1093/mnras/stw3216"
+     ],
+     "caveats": [
+      "run FRWSN-n1e4 of SILCC data release 4: as the winds and supernovae runs of data release 3 but including radiation, no magnetic field",
+      "500.1 pc cube of native FLASH leaf cells centred on (x, y, z) = (0, 0, 0) pc of the 500 x 500 x 10001 pc box (2,097,152 of 10,733,568 leaf cells: 2,097,152 cells of 3.91 pc), never resampled",
+      "gas only: sink particles, radiation, cosmic-ray energy, dust temperature, CO and the potential are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "z_zsun is one number for the whole run (ch_z_atom), not a per-cell field",
+      "hydrogen mass fraction is 1/1.4 = 0.7143, not 0.76; nh_cm3 is the reference"
+     ]
+    },
+    {
+     "object_id": "silcc_b6_1pc_s6000",
+     "snapshot_index": 6000,
+     "time_myr": 59.9594,
+     "m_gas_msun": 1221124.61,
+     "num_cells": 3989504,
+     "box_size_pc": 250.0261,
+     "box_size_kpc": 0.2500261,
+     "rvir_kpc": 0.125013056,
+     "hsml_kpc_median": 0.0009766630828380585,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3075,
+     "gas_cgs1_path": "silcc_b6_1pc_s6000/gas.cgs1",
+     "gas_cgs1_bytes": 255328504,
+     "gas_cgs1_sha256": "6a66b254e910c50124f68b1b11248dc5609d4d0b8ad979615b6d62346c1e2f6c",
+     "manifest_path": "silcc_b6_1pc_s6000/manifest.json",
+     "manifest_bytes": 6375,
+     "manifest_sha256": "4a94ea544bf5d7bdcd9e290de2e5e7368d30509c79faba9bbf950d2bfe2793b7",
+     "upstream_repo": "http://silcc.mpa-garching.mpg.de/",
+     "upstream_file": "DR06/B6-1pc/SILCC_hdf5_plt_cnt_6000",
+     "upstream_bytes": 1347338356,
+     "upstream_sha256": "e9b4dc5c5f250ba868f9fcba98414941797608c25e2fa5f5aaa740cfb2ee14ae",
+     "citations": [
+      "Girichidis, P., Seifried, D., Naab, T., et al. (2018), MNRAS 480, 3511, doi:10.1093/mnras/sty2016"
+     ],
+     "caveats": [
+      "run B6-1pc of SILCC data release 6: gas surface density 10 Msun/pc^2, initial field 6 microgauss, cells down to 1 pc",
+      "250.0 pc cube of native FLASH leaf cells centred on (x, y, z) = (125, 0, 0) pc of the 500 x 500 x 500 pc box (3,989,504 of 13,992,448 leaf cells: 3,162,112 cells of 0.98 pc; 702,464 cells of 1.95 pc; 124,928 cells of 3.91 pc), never resampled",
+      "cells of three sizes meet in this object and HaloSight's sightline code assigns gas to the nearest cell centre, which shifts the boundary between cells of different size: against the exact sum over cells, 22 of 25 test rays agree in N_H within 2.1 per cent and three rays read 14, 16 and 87 per cent high (local server); maps are not affected",
+      "gas only: sink particles, radiation, cosmic-ray energy, dust temperature, CO and the potential are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "z_zsun is one number for the whole run (ch_z_atom), not a per-cell field",
+      "hydrogen mass fraction is 1/1.4 = 0.7143, not 0.76; nh_cm3 is the reference"
+     ]
+    },
+    {
+     "object_id": "silcc_s10_swrc_s1000",
+     "snapshot_index": 1000,
+     "time_myr": 99.9766,
+     "m_gas_msun": 2159046.89,
+     "num_cells": 2097152,
+     "box_size_pc": 500.0522,
+     "box_size_kpc": 0.5000522,
+     "rvir_kpc": 0.250026113,
+     "hsml_kpc_median": 0.003906657453626394,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3075,
+     "gas_cgs1_path": "silcc_s10_swrc_s1000/gas.cgs1",
+     "gas_cgs1_bytes": 134217976,
+     "gas_cgs1_sha256": "283efdaed1ea876d9fa88047b416d5c417b6e22dd4dfa08885987a29c0b4f002",
+     "manifest_path": "silcc_s10_swrc_s1000/manifest.json",
+     "manifest_bytes": 6274,
+     "manifest_sha256": "ce530fda52d53919d3b2766e565d1c401ed2f5bebde3f09a911e68c5f47b089b",
+     "upstream_repo": "http://silcc.mpa-garching.mpg.de/",
+     "upstream_file": "DR07/S10-SWRC/SILCC_hdf5_plt_cnt_1000",
+     "upstream_bytes": 1116231652,
+     "upstream_sha256": "183ddf4a7687df4c2deb8b66e293385e1ad3f55bb6de941cf4d81f2f3b562fb4",
+     "citations": [
+      "Rathjen, T.-E., Naab, T., Girichidis, P., et al. (2021), MNRAS 504, 1039, doi:10.1093/mnras/stab900"
+     ],
+     "caveats": [
+      "run S10-SWRC of SILCC data release 7: gas surface density 10 Msun/pc^2, supernovae, stellar winds, ionising radiation and cosmic rays, initial field 6 microgauss (mag_field_x in the file)",
+      "500.1 pc cube of native FLASH leaf cells centred on (x, y, z) = (0, 0, 0) pc of the 500 x 500 x 8001 pc box (2,097,152 of 11,534,336 leaf cells: 2,097,152 cells of 3.91 pc), never resampled",
+      "gas only: sink particles, radiation, cosmic-ray energy, dust temperature, CO and the potential are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "z_zsun is one number for the whole run (ch_z_atom), not a per-cell field",
+      "hydrogen mass fraction is 1/1.4 = 0.7143, not 0.76; nh_cm3 is the reference"
+     ]
+    },
+    {
+     "object_id": "silcc_s100_swrc_s2000",
+     "snapshot_index": 2000,
+     "time_myr": 200.052,
+     "m_gas_msun": 3280596.96,
+     "num_cells": 2097152,
+     "box_size_pc": 500.0522,
+     "box_size_kpc": 0.5000522,
+     "rvir_kpc": 0.250026113,
+     "hsml_kpc_median": 0.0039062348660081625,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3075,
+     "gas_cgs1_path": "silcc_s100_swrc_s2000/gas.cgs1",
+     "gas_cgs1_bytes": 134217976,
+     "gas_cgs1_sha256": "5823141ad71b3cfebeb74b4f42637f516ba3fe877341467e51c71b3a763c1bd1",
+     "manifest_path": "silcc_s100_swrc_s2000/manifest.json",
+     "manifest_bytes": 6349,
+     "manifest_sha256": "eae708d9061ad3a6e47aeac75a4cf6a9bac5b45089a2192968a52f92ad79b32e",
+     "upstream_repo": "http://silcc.mpa-garching.mpg.de/",
+     "upstream_file": "DR09/100-SWRC/SILCC_hdf5_plt_cnt_2000",
+     "upstream_bytes": 4323703324,
+     "upstream_sha256": "86a4378ba97850625bce9febfa85996fa505465cc80671400b16bc840b1cca13",
+     "citations": [
+      "Rathjen, T.-E., Naab, T., Walch, S., et al. (2023), MNRAS 522, 1843, doi:10.1093/mnras/stad1104"
+     ],
+     "caveats": [
+      "run 100-SWRC of SILCC data release 9: gas surface density 100 Msun/pc^2, supernovae, stellar winds, ionising radiation and cosmic rays, initial field 19 microgauss (mag_field_x in the file), interstellar radiation field ch_g0 = 42.7",
+      "500.1 pc cube of native FLASH leaf cells centred on (x, y, z) = (0, 0, 0) pc of the 500 x 500 x 7998 pc box (2,097,152 of 33,554,432 leaf cells: 2,097,152 cells of 3.91 pc), never resampled",
+      "gas only: sink particles, radiation, cosmic-ray energy, dust temperature, CO and the potential are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "z_zsun is one number for the whole run (ch_z_atom), not a per-cell field",
+      "hydrogen mass fraction is 1/1.4 = 0.7143, not 0.76; nh_cm3 is the reference"
+     ]
+    },
+    {
+     "object_id": "silcc_z0p02_s1800",
+     "snapshot_index": 1800,
+     "time_myr": 180.06,
+     "m_gas_msun": 2518615.13,
+     "num_cells": 2097152,
+     "box_size_pc": 500.0522,
+     "box_size_kpc": 0.5000522,
+     "rvir_kpc": 0.250026113,
+     "hsml_kpc_median": 0.003906657453626394,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 5,
+     "flags": 3075,
+     "gas_cgs1_path": "silcc_z0p02_s1800/gas.cgs1",
+     "gas_cgs1_bytes": 134217976,
+     "gas_cgs1_sha256": "d25bdaa8238a9c3b249ef6f569ba3b69f5c37683caecf51381c900025eca9736",
+     "manifest_path": "silcc_z0p02_s1800/manifest.json",
+     "manifest_bytes": 6223,
+     "manifest_sha256": "19b127e88257edef8540508843b337004d110bdd125669604030ad77920c361e",
+     "upstream_repo": "http://silcc.mpa-garching.mpg.de/",
+     "upstream_file": "DR10/Z0.02/SILCC_hdf5_plt_cnt_1800",
+     "upstream_bytes": 1485780524,
+     "upstream_sha256": "1975ecbfa998285249bd25ad5d4b88793d1ea9e961778b096baafe2e39455c9a",
+     "citations": [
+      "Brugaletta, V., Walch, S., Naab, T., et al. (2025), MNRAS 537, 482, doi:10.1093/mnras/staf039"
+     ],
+     "caveats": [
+      "run Z0.02 of SILCC data release 10: gas metallicity 0.02 solar, gas surface density 10 Msun/pc^2, initial field 6 microgauss (mag_field_x in the file); the midplane is smooth and almost free of cold and molecular gas in this snapshot",
+      "500.1 pc cube of native FLASH leaf cells centred on (x, y, z) = (0, 0, 0) pc of the 500 x 500 x 8001 pc box (2,097,152 of 11,534,336 leaf cells: 2,097,152 cells of 3.91 pc), never resampled",
+      "gas only: sink particles, radiation, cosmic-ray energy, dust temperature, CO and the potential are not carried",
+      "x_hi is atomic hydrogen; molecular hydrogen is counted as neither H I nor ionised",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "z_zsun is one number for the whole run (ch_z_atom), not a per-cell field",
+      "hydrogen mass fraction is 1/1.4 = 0.7143, not 0.76; nh_cm3 is the reference"
+     ]
+    }
+   ]
+  },
+  {
+   "id": "ism-fire2",
+   "scale": "ISM",
+   "suite": "FIRE-2",
+   "hf_repos": [
+    "tanmay-starslab/ism-fire2-web-0"
+   ],
+   "object_count": 7,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "no: gas-only CGS1 v4 cutouts without deposited star cubes (the runs' star particles are not ingested)",
+    "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
+    "dust_alpha": "n/a: no star cubes and no dust block exist for this dataset",
+    "cell_bundles": "yes",
+    "bricked": "n/a: at most 135,273 native GIZMO MFM cells (8,657,720 B) fit in one gas.cgs1 bundle",
+    "native_pack": "no: no cgs-native-pack/1 pack built; the CGS1 v4 bundle is hosted directly",
+    "maps_hosted_cells": "yes",
+    "sightlines_hosted_raycast": "yes",
+    "star_dm_particles": "no: the CGS1 v4 bundle omits star and dark-matter particle tables (num_stars=0)"
+   },
+   "licence_key": "FIRE-2 (Wetzel et al. 2023, 2025)",
+   "license": "CC-BY-4.0",
+   "atlas_parity": "none: gas-only gzip cubes; no atlas parity fixture renders this dataset yet",
+   "decisions": [
+    "#2961: public ISM simulation catalog and licence audit; the FIRE-2 release README states CC BY 4.0 while a ReadMe attribute inside the snapshot files says distribution needs approval; both are quoted in USEOFDATA.md",
+    "owner 2026-12-21: \"ISM simulations I guess we can release for now. I will handle the paperwork/permission part\""
+   ],
+   "bundles": [
+    {
+     "object_id": "fire2_m12i_solar_circle",
+     "snapshot_index": 600,
+     "redshift": 0.0,
+     "m_gas_msun": 1208416260.53,
+     "num_cells": 123082,
+     "box_size_pc": 6000.0,
+     "box_size_kpc": 6.0,
+     "rvir_kpc": 3.0,
+     "hsml_kpc_median": 0.09419954,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3074,
+     "gas_cgs1_path": "fire2_m12i_solar_circle/gas.cgs1",
+     "gas_cgs1_bytes": 6400512,
+     "gas_cgs1_sha256": "e1bddb3c7f5f592e08ad37d0f238b0dfb9da2ea8fc39ac6601091f66aed773df",
+     "manifest_path": "fire2_m12i_solar_circle/manifest.json",
+     "manifest_bytes": 9727,
+     "manifest_sha256": "146c28c8bc9a4cfb349458758b657c102b787e05886cc97822943e2596a35f51",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/",
+     "upstream_file": "m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+     "upstream_bytes": 7724710259,
+     "upstream_sha256": "c463ef3c50295035ffa352d34db88340059ea1453c6cc8962fb45b58cc9e75f9",
+     "upstream_files": [
+      {
+       "path": "m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "bytes": 1922403918,
+       "sha256": "c463ef3c50295035ffa352d34db88340059ea1453c6cc8962fb45b58cc9e75f9"
+      },
+      {
+       "path": "m12i_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12i_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "bytes": 1948731351,
+       "sha256": "de390377e01968f395e5fae6fd7b1be664b0329ea6244cba298d52a1357cad2c"
+      },
+      {
+       "path": "m12i_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12i_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "bytes": 1935001740,
+       "sha256": "2078e0a66016c1f73da93eb9b25dafdf71725fad1bda5212c3816ad747d7e4c0"
+      },
+      {
+       "path": "m12i_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12i_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "bytes": 1918573250,
+       "sha256": "13551513b81d7547c1512c170c30f299910389b66a10e40093d4dda267208467"
+      }
+     ],
+     "citations": [
+      "Wetzel, A. R., Hopkins, P. F., Kim, J.-h., et al. (2016), ApJL 827, L23, doi:10.3847/2041-8205/827/2/L23",
+      "Hopkins, P. F., Wetzel, A., Kereš, D., et al. (2018), MNRAS 480, 800, doi:10.1093/mnras/sty1690",
+      "Wetzel, A., Hayward, C. C., Sanderson, R. E., et al. (2023), ApJS 265, 44, doi:10.3847/1538-4365/acb99a",
+      "Wetzel, A., Samuel, J., Gandhi, P. J., et al. (2025), arXiv:2508.06608",
+      "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
+     ],
+     "caveats": [
+      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.35 times the true mean density in this box (measured); column maps conserve mass",
+      "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 2.58 Zsun here",
+      "FIRE-2 run m12i_res7100 (Milky Way-mass galaxy, hydrodynamics): 123,082 native GIZMO MFM cells, never resampled, from 57,060,074 gas cells of the zoom-in region",
+      "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
+      "gas only: star and dark-matter particles are not carried",
+      "x_hi counts all neutral hydrogen, atomic and molecular: the release stores no molecular fraction, so H I columns through dense gas are upper limits",
+      "temperature is computed from the stored internal energy with an atomic or ionised mean molecular weight; in molecular gas the true value would be higher by up to about a factor of two",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "the patch's mean motion (25.4, 249.4, 1.1) km/s in the disc frame is subtracted; shear and turbulence are kept"
+     ]
+    },
+    {
+     "object_id": "fire2_m12i_mhd_solar_circle",
+     "snapshot_index": 600,
+     "redshift": 0.0,
+     "m_gas_msun": 1490631781.8,
+     "num_cells": 135273,
+     "box_size_pc": 6000.0,
+     "box_size_kpc": 6.0,
+     "rvir_kpc": 3.0,
+     "hsml_kpc_median": 0.07690094,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "fire2_m12i_mhd_solar_circle/gas.cgs1",
+     "gas_cgs1_bytes": 8657720,
+     "gas_cgs1_sha256": "f80503185fa56222d55198d884e196569dc364dd33bb647bd36467c459c4cd90",
+     "manifest_path": "fire2_m12i_mhd_solar_circle/manifest.json",
+     "manifest_bytes": 10381,
+     "manifest_sha256": "ac5e80c159ec89b2e05668074c87d0a721deb078c9da3dfc522fd3ca9eba7325",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/",
+     "upstream_file": "mhd/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+     "upstream_bytes": 9947510774,
+     "upstream_sha256": "df4860161fc8f448553282abbaa14cb8ee893035f8e538277cd785737fe0d6e5",
+     "upstream_files": [
+      {
+       "path": "mhd/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/mhd/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "bytes": 2805509159,
+       "sha256": "df4860161fc8f448553282abbaa14cb8ee893035f8e538277cd785737fe0d6e5"
+      },
+      {
+       "path": "mhd/m12i_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/mhd/m12i_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "bytes": 2628271379,
+       "sha256": "05e4b9eaf4807b509b86c9c9d2cce3624191c5c53ff0a8bc3582e4bc4d707d3d"
+      },
+      {
+       "path": "mhd/m12i_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/mhd/m12i_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "bytes": 2242793929,
+       "sha256": "a13468d8040b734e43178e43c204ec92ecf862911c4fb52ec336a906202b7cd6"
+      },
+      {
+       "path": "mhd/m12i_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/mhd/m12i_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "bytes": 2270936307,
+       "sha256": "acad948daa98e5fbf90b7b3c5a16670447a320f3e5a2cdf4db3ca77aecdddb4e"
+      }
+     ],
+     "citations": [
+      "Hopkins, P. F., Chan, T. K., Garrison-Kimmel, S., et al. (2020), MNRAS 492, 3465, doi:10.1093/mnras/stz3321",
+      "Wetzel, A. R., Hopkins, P. F., Kim, J.-h., et al. (2016), ApJL 827, L23, doi:10.3847/2041-8205/827/2/L23",
+      "Hopkins, P. F., Wetzel, A., Kereš, D., et al. (2018), MNRAS 480, 800, doi:10.1093/mnras/sty1690",
+      "Wetzel, A., Hayward, C. C., Sanderson, R. E., et al. (2023), ApJS 265, 44, doi:10.3847/1538-4365/acb99a",
+      "Wetzel, A., Samuel, J., Gandhi, P. J., et al. (2025), arXiv:2508.06608",
+      "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
+     ],
+     "caveats": [
+      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.13 times the true mean density in this box (measured); column maps conserve mass",
+      "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 3.55 Zsun here",
+      "FIRE-2 run mhd/m12i_res7100 (Milky Way-mass galaxy, MHD+): 135,273 native GIZMO MFM cells, never resampled, from 55,633,181 gas cells of the zoom-in region",
+      "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
+      "gas only: star and dark-matter particles are not carried",
+      "x_hi counts all neutral hydrogen, atomic and molecular: the release stores no molecular fraction, so H I columns through dense gas are upper limits",
+      "temperature is computed from the stored internal energy with an atomic or ionised mean molecular weight; in molecular gas the true value would be higher by up to about a factor of two",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "the patch's mean motion (-68.8, 261.5, -3.8) km/s in the disc frame is subtracted; shear and turbulence are kept"
+     ]
+    },
+    {
+     "object_id": "fire2_m12i_cr_solar_circle",
+     "snapshot_index": 600,
+     "redshift": 0.0,
+     "m_gas_msun": 501940676.05,
+     "num_cells": 57706,
+     "box_size_pc": 6000.0,
+     "box_size_kpc": 6.0,
+     "rvir_kpc": 3.0,
+     "hsml_kpc_median": 0.17285618,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3075,
+     "gas_cgs1_path": "fire2_m12i_cr_solar_circle/gas.cgs1",
+     "gas_cgs1_bytes": 3693432,
+     "gas_cgs1_sha256": "46d7383f82777ca9812de322da539a67c25aa8df9ed05fa427d64c49681460b1",
+     "manifest_path": "fire2_m12i_cr_solar_circle/manifest.json",
+     "manifest_bytes": 10603,
+     "manifest_sha256": "4522180544f8f1d4bf1a4c997fbc41e0aac60762ba8e21f82f91093d510c4dd8",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/",
+     "upstream_file": "cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+     "upstream_bytes": 10856783605,
+     "upstream_sha256": "20773297e80ee0a89ee9f470d2cce4cc7f7aac1f436174518b2f939fc8f24d31",
+     "upstream_files": [
+      {
+       "path": "cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "bytes": 2854894644,
+       "sha256": "20773297e80ee0a89ee9f470d2cce4cc7f7aac1f436174518b2f939fc8f24d31"
+      },
+      {
+       "path": "cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "bytes": 2717409763,
+       "sha256": "1044c9d015a15df11920f0a34ba4fbffda4d5003e24a1a16c126239a1236a342"
+      },
+      {
+       "path": "cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "bytes": 2651309474,
+       "sha256": "b78cf8a75c779b1b7145231fe937b8e1740800263c4bc137d2b25c77be3cda64"
+      },
+      {
+       "path": "cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/cosmic_ray/m12i_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "bytes": 2633169724,
+       "sha256": "a3b24d3131ee8e7b2f327de58a542ccdef3205234410cd93e889083940114727"
+      }
+     ],
+     "citations": [
+      "Hopkins, P. F., Chan, T. K., Garrison-Kimmel, S., et al. (2020), MNRAS 492, 3465, doi:10.1093/mnras/stz3321",
+      "Wetzel, A. R., Hopkins, P. F., Kim, J.-h., et al. (2016), ApJL 827, L23, doi:10.3847/2041-8205/827/2/L23",
+      "Hopkins, P. F., Wetzel, A., Kereš, D., et al. (2018), MNRAS 480, 800, doi:10.1093/mnras/sty1690",
+      "Wetzel, A., Hayward, C. C., Sanderson, R. E., et al. (2023), ApJS 265, 44, doi:10.3847/1538-4365/acb99a",
+      "Wetzel, A., Samuel, J., Gandhi, P. J., et al. (2025), arXiv:2508.06608",
+      "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
+     ],
+     "caveats": [
+      "sightline columns read high: the nearest-cell density used by cgs-core averages 1.50 times the true mean density in this box (measured); column maps conserve mass",
+      "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 1.59 Zsun here",
+      "FIRE-2 run cosmic_ray/m12i_res7100 (Milky Way-mass galaxy, MHD+ with cosmic rays): 57,706 native GIZMO MFM cells, never resampled, from 65,046,705 gas cells of the zoom-in region",
+      "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
+      "gas only: star and dark-matter particles are not carried",
+      "x_hi counts all neutral hydrogen, atomic and molecular: the release stores no molecular fraction, so H I columns through dense gas are upper limits",
+      "temperature is computed from the stored internal energy with an atomic or ionised mean molecular weight; in molecular gas the true value would be higher by up to about a factor of two",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "the patch's mean motion (8.0, 168.6, -1.2) km/s in the disc frame is subtracted; shear and turbulence are kept",
+      "cosmic-ray energy (CosmicRayEnergy) is part of the run but not of the bundle"
+     ]
+    },
+    {
+     "object_id": "fire2_m12i_centre",
+     "snapshot_index": 600,
+     "redshift": 0.0,
+     "m_gas_msun": 1694443501.02,
+     "num_cells": 133235,
+     "box_size_pc": 6000.0,
+     "box_size_kpc": 6.0,
+     "rvir_kpc": 3.0,
+     "hsml_kpc_median": 0.06879179,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3074,
+     "gas_cgs1_path": "fire2_m12i_centre/gas.cgs1",
+     "gas_cgs1_bytes": 6928468,
+     "gas_cgs1_sha256": "ada0a91e6fdbe12f2921d9f640c6610edf2b69aee3ff202cda533863096b778b",
+     "manifest_path": "fire2_m12i_centre/manifest.json",
+     "manifest_bytes": 9619,
+     "manifest_sha256": "576f6c0775278b44adda1996d282cbdff91281c726cfaf67d54fbf068f98d1b5",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/",
+     "upstream_file": "m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+     "upstream_bytes": 7724710259,
+     "upstream_sha256": "c463ef3c50295035ffa352d34db88340059ea1453c6cc8962fb45b58cc9e75f9",
+     "upstream_files": [
+      {
+       "path": "m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12i_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "bytes": 1922403918,
+       "sha256": "c463ef3c50295035ffa352d34db88340059ea1453c6cc8962fb45b58cc9e75f9"
+      },
+      {
+       "path": "m12i_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12i_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "bytes": 1948731351,
+       "sha256": "de390377e01968f395e5fae6fd7b1be664b0329ea6244cba298d52a1357cad2c"
+      },
+      {
+       "path": "m12i_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12i_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "bytes": 1935001740,
+       "sha256": "2078e0a66016c1f73da93eb9b25dafdf71725fad1bda5212c3816ad747d7e4c0"
+      },
+      {
+       "path": "m12i_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12i_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "bytes": 1918573250,
+       "sha256": "13551513b81d7547c1512c170c30f299910389b66a10e40093d4dda267208467"
+      }
+     ],
+     "citations": [
+      "Wetzel, A. R., Hopkins, P. F., Kim, J.-h., et al. (2016), ApJL 827, L23, doi:10.3847/2041-8205/827/2/L23",
+      "Hopkins, P. F., Wetzel, A., Kereš, D., et al. (2018), MNRAS 480, 800, doi:10.1093/mnras/sty1690",
+      "Wetzel, A., Hayward, C. C., Sanderson, R. E., et al. (2023), ApJS 265, 44, doi:10.3847/1538-4365/acb99a",
+      "Wetzel, A., Samuel, J., Gandhi, P. J., et al. (2025), arXiv:2508.06608",
+      "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
+     ],
+     "caveats": [
+      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.32 times the true mean density in this box (measured); column maps conserve mass",
+      "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 4.48 Zsun here",
+      "FIRE-2 run m12i_res7100 (Milky Way-mass galaxy, hydrodynamics): 133,235 native GIZMO MFM cells, never resampled, from 57,060,074 gas cells of the zoom-in region",
+      "cubic 6 kpc cutout of native cells centred on the galaxy; gas outside the cube is not in the bundle and the volume is not periodic",
+      "gas only: star and dark-matter particles are not carried",
+      "x_hi counts all neutral hydrogen, atomic and molecular: the release stores no molecular fraction, so H I columns through dense gas are upper limits",
+      "temperature is computed from the stored internal energy with an atomic or ionised mean molecular weight; in molecular gas the true value would be higher by up to about a factor of two",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "the patch's mean motion (-13.6, -1.5, 1.4) km/s in the disc frame is subtracted; shear and turbulence are kept"
+     ]
+    },
+    {
+     "object_id": "fire2_m12f_solar_circle",
+     "snapshot_index": 600,
+     "redshift": 0.0,
+     "m_gas_msun": 752482470.9,
+     "num_cells": 72529,
+     "box_size_pc": 6000.0,
+     "box_size_kpc": 6.0,
+     "rvir_kpc": 3.0,
+     "hsml_kpc_median": 0.10411712,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3074,
+     "gas_cgs1_path": "fire2_m12f_solar_circle/gas.cgs1",
+     "gas_cgs1_bytes": 3771756,
+     "gas_cgs1_sha256": "52dfa99a1f4c3660b6a6366fc8efddce573ca61dd10b1c800c0bc4f6ab9a9043",
+     "manifest_path": "fire2_m12f_solar_circle/manifest.json",
+     "manifest_bytes": 9726,
+     "manifest_sha256": "98e7aa59b047eb84e60a12e2f3aecef1a93fd61c9a44c3e1fb19d058f43db8c9",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/",
+     "upstream_file": "m12f_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+     "upstream_bytes": 9685764728,
+     "upstream_sha256": "d3ec5e9af84dba7d3682856977e1ff135393d151cb47c010fd344fbd705476a9",
+     "upstream_files": [
+      {
+       "path": "m12f_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12f_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "bytes": 2132747007,
+       "sha256": "d3ec5e9af84dba7d3682856977e1ff135393d151cb47c010fd344fbd705476a9"
+      },
+      {
+       "path": "m12f_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12f_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "bytes": 2460753960,
+       "sha256": "094efd2e0f4daaa04a21c44930074893bbb0c038665cc280bfc2ff75b8dd8f70"
+      },
+      {
+       "path": "m12f_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12f_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "bytes": 2602953780,
+       "sha256": "2e4742edfc781d8eb87e118964309481d614bb6d2a5196fc0d6c19469c024bbb"
+      },
+      {
+       "path": "m12f_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12f_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "bytes": 2489309981,
+       "sha256": "4a29043f9bc4c0e67244edd77f3a8d79092541dbf3126273b50e573b87b71fe0"
+      }
+     ],
+     "citations": [
+      "Garrison-Kimmel, S., Wetzel, A., Bullock, J. S., et al. (2017), MNRAS 471, 1709, doi:10.1093/mnras/stx1710",
+      "Hopkins, P. F., Wetzel, A., Kereš, D., et al. (2018), MNRAS 480, 800, doi:10.1093/mnras/sty1690",
+      "Wetzel, A., Hayward, C. C., Sanderson, R. E., et al. (2023), ApJS 265, 44, doi:10.3847/1538-4365/acb99a",
+      "Wetzel, A., Samuel, J., Gandhi, P. J., et al. (2025), arXiv:2508.06608",
+      "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
+     ],
+     "caveats": [
+      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.21 times the true mean density in this box (measured); column maps conserve mass",
+      "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 2.72 Zsun here",
+      "FIRE-2 run m12f_res7100 (Milky Way-mass galaxy, hydrodynamics): 72,529 native GIZMO MFM cells, never resampled, from 80,307,825 gas cells of the zoom-in region",
+      "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
+      "gas only: star and dark-matter particles are not carried",
+      "x_hi counts all neutral hydrogen, atomic and molecular: the release stores no molecular fraction, so H I columns through dense gas are upper limits",
+      "temperature is computed from the stored internal energy with an atomic or ionised mean molecular weight; in molecular gas the true value would be higher by up to about a factor of two",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "the patch's mean motion (-23.3, 256.3, -3.0) km/s in the disc frame is subtracted; shear and turbulence are kept"
+     ]
+    },
+    {
+     "object_id": "fire2_m12m_solar_circle",
+     "snapshot_index": 600,
+     "redshift": 0.0,
+     "m_gas_msun": 1198023257.73,
+     "num_cells": 107766,
+     "box_size_pc": 6000.0,
+     "box_size_kpc": 6.0,
+     "rvir_kpc": 3.0,
+     "hsml_kpc_median": 0.09097847,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3074,
+     "gas_cgs1_path": "fire2_m12m_solar_circle/gas.cgs1",
+     "gas_cgs1_bytes": 5604080,
+     "gas_cgs1_sha256": "0e3fc17d6953ea5b492bb405a73332f133b4f22179f9c780f54cd787e68e46e3",
+     "manifest_path": "fire2_m12m_solar_circle/manifest.json",
+     "manifest_bytes": 10904,
+     "manifest_sha256": "b85ad6b91ea30ad6d3ada0afb04fdc97efb5ddc45768807c366a892f5898c160",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/",
+     "upstream_file": "m12m_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+     "upstream_bytes": 17255125854,
+     "upstream_sha256": "7aa93cba725148b887e3421650748162932fd4a1038f0154925e99bdd25300d5",
+     "upstream_files": [
+      {
+       "path": "m12m_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12m_res7100/output/snapdir_600/snapshot_600.0.hdf5",
+       "bytes": 1872140500,
+       "sha256": "7aa93cba725148b887e3421650748162932fd4a1038f0154925e99bdd25300d5"
+      },
+      {
+       "path": "m12m_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12m_res7100/output/snapdir_600/snapshot_600.1.hdf5",
+       "bytes": 2184513613,
+       "sha256": "61419278a18c85d906ffd801aa8a542dbb57fdac6e6b33e836a5272b595b62f3"
+      },
+      {
+       "path": "m12m_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12m_res7100/output/snapdir_600/snapshot_600.2.hdf5",
+       "bytes": 2091325066,
+       "sha256": "032b9387a36191c0b4a996eacc839d6f312bbadd2beb6e698cb235a5fb7d948a"
+      },
+      {
+       "path": "m12m_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12m_res7100/output/snapdir_600/snapshot_600.3.hdf5",
+       "bytes": 2102453066,
+       "sha256": "c4af20f6220b7d0681382c9ce94a4d47a7d5fccd63670f4439dcb8c8148df6d0"
+      },
+      {
+       "path": "m12m_res7100/output/snapdir_600/snapshot_600.4.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12m_res7100/output/snapdir_600/snapshot_600.4.hdf5",
+       "bytes": 2219523839,
+       "sha256": "34e314d6e0a00a9f05c555cbcc2e5eba5324f9e8dee65f2b1b66c012e12ba3b6"
+      },
+      {
+       "path": "m12m_res7100/output/snapdir_600/snapshot_600.5.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12m_res7100/output/snapdir_600/snapshot_600.5.hdf5",
+       "bytes": 2245250229,
+       "sha256": "a079c782126c738a80414627e9af29d35580e4390ee053b079e2a94c057ef473"
+      },
+      {
+       "path": "m12m_res7100/output/snapdir_600/snapshot_600.6.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12m_res7100/output/snapdir_600/snapshot_600.6.hdf5",
+       "bytes": 2322135600,
+       "sha256": "3387ff0ab64c0eff35fc2c4d76f49d153b63387a8c55d32cbb7103f0a4fcf271"
+      },
+      {
+       "path": "m12m_res7100/output/snapdir_600/snapshot_600.7.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m12m_res7100/output/snapdir_600/snapshot_600.7.hdf5",
+       "bytes": 2217783941,
+       "sha256": "6abe59f21c69c62d89cecbd95f6b8c963e10860c5b8ebf8cc2dd9a74db529b81"
+      }
+     ],
+     "citations": [
+      "Hopkins, P. F., Wetzel, A., Kereš, D., et al. (2018), MNRAS 480, 800, doi:10.1093/mnras/sty1690",
+      "Wetzel, A., Hayward, C. C., Sanderson, R. E., et al. (2023), ApJS 265, 44, doi:10.3847/1538-4365/acb99a",
+      "Wetzel, A., Samuel, J., Gandhi, P. J., et al. (2025), arXiv:2508.06608",
+      "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
+     ],
+     "caveats": [
+      "sightline columns read high: the nearest-cell density used by cgs-core averages 2.22 times the true mean density in this box (measured); column maps conserve mass",
+      "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 3.79 Zsun here",
+      "FIRE-2 run m12m_res7100 (Milky Way-mass galaxy, hydrodynamics): 107,766 native GIZMO MFM cells, never resampled, from 116,752,958 gas cells of the zoom-in region",
+      "cubic 6 kpc cutout of native cells centred 8 kpc from the galaxy centre in the disc plane, on the longest principal axis of its young stars; gas outside the cube is not in the bundle and the volume is not periodic",
+      "gas only: star and dark-matter particles are not carried",
+      "x_hi counts all neutral hydrogen, atomic and molecular: the release stores no molecular fraction, so H I columns through dense gas are upper limits",
+      "temperature is computed from the stored internal energy with an atomic or ionised mean molecular weight; in molecular gas the true value would be higher by up to about a factor of two",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "the patch's mean motion (0.7, 280.0, 0.7) km/s in the disc frame is subtracted; shear and turbulence are kept"
+     ]
+    },
+    {
+     "object_id": "fire2_m11b_centre",
+     "snapshot_index": 600,
+     "redshift": 0.0,
+     "m_gas_msun": 158338518.34,
+     "num_cells": 74238,
+     "box_size_pc": 8000.0,
+     "box_size_kpc": 8.0,
+     "rvir_kpc": 4.0,
+     "hsml_kpc_median": 0.20786755,
+     "periodic": false,
+     "cgs1_version": 4,
+     "code_id": 2,
+     "flags": 3074,
+     "gas_cgs1_path": "fire2_m11b_centre/gas.cgs1",
+     "gas_cgs1_bytes": 3860624,
+     "gas_cgs1_sha256": "8fdd128a06141a513853d5396120366b60073c25bf757dcbcce57c014872413f",
+     "manifest_path": "fire2_m11b_centre/manifest.json",
+     "manifest_bytes": 8648,
+     "manifest_sha256": "e331258dcec11f42227bbba73fe7c7c41055df6bb9ab6b2bdc6e3a13a6e0e64b",
+     "upstream_repo": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/",
+     "upstream_file": "m11b_res2100/output/snapshot_600.hdf5",
+     "upstream_bytes": 3255030207,
+     "upstream_sha256": "6010cabf01e0dbd7cb0bc78cfdd14190ced02c8d5c2d11832134b8254b36d8ff",
+     "upstream_files": [
+      {
+       "path": "m11b_res2100/output/snapshot_600.hdf5",
+       "url": "https://users.flatironinstitute.org/~mgrudic/fire2_public_release/core/m11b_res2100/output/snapshot_600.hdf5",
+       "bytes": 3255030207,
+       "sha256": "6010cabf01e0dbd7cb0bc78cfdd14190ced02c8d5c2d11832134b8254b36d8ff"
+      }
+     ],
+     "citations": [
+      "Chan, T. K., Kereš, D., Wetzel, A., et al. (2018), MNRAS 478, 906, doi:10.1093/mnras/sty1153",
+      "Hopkins, P. F., Wetzel, A., Kereš, D., et al. (2018), MNRAS 480, 800, doi:10.1093/mnras/sty1690",
+      "Wetzel, A., Hayward, C. C., Sanderson, R. E., et al. (2023), ApJS 265, 44, doi:10.3847/1538-4365/acb99a",
+      "Wetzel, A., Samuel, J., Gandhi, P. J., et al. (2025), arXiv:2508.06608",
+      "Hopkins, P. F. (2015), MNRAS 450, 53, doi:10.1093/mnras/stv195"
+     ],
+     "caveats": [
+      "sightline columns read high: the nearest-cell density used by cgs-core averages 1.13 times the true mean density in this box (measured); column maps conserve mass",
+      "metallicity is in units of 0.0127 (Z_SOLAR_WIERSMA09): median 0.10 Zsun here",
+      "FIRE-2 run m11b_res2100 (dwarf galaxy, hydrodynamics): 74,238 native GIZMO MFM cells, never resampled, from 22,336,883 gas cells of the zoom-in region",
+      "cubic 8 kpc cutout of native cells centred on the galaxy; gas outside the cube is not in the bundle and the volume is not periodic",
+      "gas only: star and dark-matter particles are not carried",
+      "x_hi counts all neutral hydrogen, atomic and molecular: the release stores no molecular fraction, so H I columns through dense gas are upper limits",
+      "temperature is computed from the stored internal energy with an atomic or ionised mean molecular weight; in molecular gas the true value would be higher by up to about a factor of two",
+      "ion fractions other than H I are computed by HaloSight from n_H, T and Z, not taken from the run",
+      "the patch's mean motion (-2.2, -1.2, 0.1) km/s in the disc frame is subtracted; shear and turbulence are kept"
+     ]
+    }
+   ]
+  },
+  {
    "id": "cgm-tng50-1",
    "scale": "CGM",
    "suite": "TNG50-1",
@@ -1063,6 +2506,58 @@
    "atlas_parity": "live:atlas_parity_live",
    "decisions": [
     "owner 2026-12-15: every scale and every simulation must pass this gate, and every future dataset repeats it"
+   ]
+  },
+  {
+   "id": "cgm-dreams-cdm-sb5",
+   "scale": "CGM",
+   "suite": "DREAMS-CDM_SB5",
+   "hf_repos": [
+    "tanmay-starslab/dreams-cdm-sb5-optb-0"
+   ],
+   "object_count": 7,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "no: the processed pack holds a one-channel stellar mass cube, not gri light with dust; the original snapshots were not kept after processing; needs a new transfer from the DREAMS Globus collection",
+    "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
+    "dust_alpha": "n/a: no star cubes exist for this dataset",
+    "cell_bundles": "no: no gas.cgs1 was built; the original snapshots were not kept after processing; needs a new transfer from the DREAMS Globus collection",
+    "bricked": "n/a: no cell bundle to brick",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; the 672 precomputed THOR sightlines per galaxy are served instead",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table"
+   },
+   "licence_key": "DREAMS",
+   "atlas_parity": "none: single-level nearest-grid-point cubes without stars; no atlas counterpart to compare with",
+   "decisions": [
+    "owner 2026-12-21: the processed DREAMS data may be public and DREAMS shows in the CGM tab; the owner handles permission with the DREAMS team"
+   ]
+  },
+  {
+   "id": "cgm-dreams-wdm-sb4",
+   "scale": "CGM",
+   "suite": "DREAMS-WDM_SB4",
+   "hf_repos": [
+    "tanmay-starslab/dreams-wdm-sb4-optb-0"
+   ],
+   "object_count": 5,
+   "capabilities": {
+    "viz_cubes_gas": "yes",
+    "viz_cubes_stars": "no: the processed pack holds a one-channel stellar mass cube, not gri light with dust; the original snapshots were not kept after processing; needs a new transfer from the DREAMS Globus collection",
+    "star_gzip_fallback": "n/a: no star cubes exist for this dataset",
+    "dust_alpha": "n/a: no star cubes exist for this dataset",
+    "cell_bundles": "no: no gas.cgs1 was built; the original snapshots were not kept after processing; needs a new transfer from the DREAMS Globus collection",
+    "bricked": "n/a: no cell bundle to brick",
+    "native_pack": "no: no native pack built for this dataset",
+    "maps_hosted_cells": "no: no hosted cells to draw a map from",
+    "sightlines_hosted_raycast": "no: no hosted cells; the 672 precomputed THOR sightlines per galaxy are served instead",
+    "star_dm_particles": "no: no hosted star or dark-matter particle table"
+   },
+   "licence_key": "DREAMS",
+   "atlas_parity": "none: single-level nearest-grid-point cubes without stars; no atlas counterpart to compare with",
+   "decisions": [
+    "owner 2026-12-21: the processed DREAMS data may be public and DREAMS shows in the CGM tab; the owner handles permission with the DREAMS team"
    ]
   },
   {
