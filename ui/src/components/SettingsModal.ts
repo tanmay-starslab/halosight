@@ -551,6 +551,7 @@ export class SettingsModal {
     this._focusTrap = this.createFocusTrap();
     this.render();
     this.bindEvents();
+    this.addRowResets();
     this.renderSubnav();
     this.syncUI(settingsStore.get());
 
@@ -813,6 +814,68 @@ export class SettingsModal {
     } catch {
       // Ignore in headless/mock DOM
     }
+  }
+
+  /** One reset button per row that edits stored settings; CSS shows it only while the row is modified. */
+  private addRowResets(): void {
+    this.el.querySelectorAll<HTMLElement>('[data-search-row]').forEach((row) => {
+      const keys = rowSettingKeys(row);
+      const title = row.querySelector<HTMLElement>('.settings-row-title, .settings-ai-label');
+      // Base URL already has its own "Reset default" button.
+      if (keys.length === 0 || !title || row.querySelector('[data-action="reset-ai-url"]')) return;
+      const name = (title.querySelector('span') ?? title).textContent?.trim() ?? '';
+      const also = keys.includes('workspaceLayoutPreset') ? ', with density and split' : '';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'settings-row-reset';
+      btn.setAttribute('aria-label', `Reset ${name} to default${also}`);
+      btn.dataset.tooltip = `Reset to default${also}`;
+      btn.innerHTML = iconSvg('refresh', 12);
+      this.listen(btn, 'click', () => {
+        uisfx.play('select');
+        this.resetSettings(keys);
+        // The button hides with the marker: keep keyboard focus nearby.
+        const next = row.hidden
+          ? null
+          : row.querySelector<HTMLElement>(':is(button, input, select):not(.settings-row-reset, [tabindex="-1"], [aria-disabled="true"])');
+        if (next) next.focus();
+        else this.focusSearch();
+      });
+      if (title.classList.contains('settings-ai-label')) row.appendChild(btn);
+      else title.appendChild(btn);
+    });
+  }
+
+  private resetSettings(keys: readonly string[]): void {
+    const defaults = getDefaultSettings();
+    for (const key of keys) {
+      const field = AI_PROFILE_KEYS[key];
+      if (field) {
+        const provider = settingsStore.get().aiProvider;
+        settingsStore.updateAiProviderProfile(provider, { [field]: defaults.aiProfiles[provider][field] });
+      } else if (key === 'aiProvider') {
+        this.selectAiProvider(defaults.aiProvider);
+      } else if (key === 'cacheQuotaMb') {
+        this.setCacheQuota(defaults.cacheQuotaMb);
+      } else {
+        settingsStore.update({ [key]: defaults[key as keyof StudioSettings] });
+      }
+    }
+  }
+
+  private setCacheQuota(cacheQuotaMb: CacheQuotaMb): void {
+    settingsStore.update({ cacheQuotaMb });
+    void syncServerCacheQuota(cacheQuotaMb).then(() => {
+      if (!this.destroyed && this.openState) void this.refreshDiagnostics();
+    });
+  }
+
+  private selectAiProvider(aiProvider: AiProviderId): void {
+    this.abortAiTestProbe();
+    this.resetAiKeyInputState();
+    this.setAiTestFeedback('', 'idle');
+    this.setAiUrlHint('');
+    settingsStore.update({ aiProvider });
   }
 
   /** Flag each row whose stored value differs from its default; @modified filters on that flag. */
@@ -2533,23 +2596,12 @@ export class SettingsModal {
           case 'cosmologyPreset':
             settingsStore.update({ cosmologyPreset: val as CosmologyPreset });
             break;
-          case 'cacheQuotaMb': {
-            const nextQuota = Number(val) as CacheQuotaMb;
-            settingsStore.update({ cacheQuotaMb: nextQuota });
-            void syncServerCacheQuota(nextQuota).then(() => {
-              if (!this.destroyed && this.openState) void this.refreshDiagnostics();
-            });
+          case 'cacheQuotaMb':
+            this.setCacheQuota(Number(val) as CacheQuotaMb);
             break;
-          }
-          case 'aiProvider': {
-            const nextProvider = val as AiProviderId;
-            this.abortAiTestProbe();
-            this.resetAiKeyInputState();
-            this.setAiTestFeedback('', 'idle');
-            this.setAiUrlHint('');
-            settingsStore.update({ aiProvider: nextProvider });
+          case 'aiProvider':
+            this.selectAiProvider(val as AiProviderId);
             break;
-          }
           case 'aiToolPolicy':
             settingsStore.update({ aiToolPolicy: val as AiToolPolicy });
             break;
@@ -2563,11 +2615,7 @@ export class SettingsModal {
         const nextProvider = card.dataset.aiProviderCard as AiProviderId;
         if (!nextProvider) return;
         uisfx.play('select');
-        this.abortAiTestProbe();
-        this.resetAiKeyInputState();
-        this.setAiTestFeedback('', 'idle');
-        this.setAiUrlHint('');
-        settingsStore.update({ aiProvider: nextProvider });
+        this.selectAiProvider(nextProvider);
       });
     });
 

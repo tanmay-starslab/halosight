@@ -697,6 +697,49 @@
   color: var(--text-primary);
 }
 
+/* Changed from the default: accent bar at the left edge and a reset button. */
+[data-search-row].is-modified {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.settings-ai-field,
+.settings-ai-tuning-item {
+  position: relative;
+}
+
+:is(.settings-ai-field, .settings-ai-tuning-item).is-modified {
+  box-shadow: -6px 0 0 -4px var(--accent);
+}
+
+/* Takes its space while hidden, so a change never moves the row. */
+.settings-row-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: -4px 0;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  visibility: hidden;
+}
+
+.is-modified .settings-row-reset {
+  visibility: visible;
+}
+
+.settings-row-reset:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+:is(.settings-ai-field, .settings-ai-tuning-item) > .settings-row-reset {
+  position: absolute;
+  top: -4px;
+  right: 0;
+  margin: 0;
+}
+
 .settings-row-sub {
   font-size: var(--fs-sm);
   color: var(--text-secondary);

@@ -170,6 +170,58 @@ describe('Settings search', () => {
   });
 });
 
+describe('Settings reset per row', () => {
+  const resetOf = (el: HTMLElement, sel: string) =>
+    el.querySelector(sel)!.closest('[data-search-row]')!.querySelector<HTMLElement>('.settings-row-reset')!;
+
+  it('every row loaded from a 0.9.4 blob can be reset on its own, back to the defaults', async () => {
+    await withModal((el) => {
+      const { schema, schemaVersion, backendModeByToolkit, aiUseServerEnv, ...saved } = JSON.parse(BLOB_094);
+      settingsStore.update(saved);
+      const buttons = Array.from(el.querySelectorAll<HTMLElement>('[data-search-row].is-modified .settings-row-reset'));
+      assert.equal(buttons.length, el.querySelectorAll('[data-search-row].is-modified').length - 1, 'all but Base URL, which has its own');
+      assert.ok(buttons.length >= 45, String(buttons.length));
+      el.querySelector<HTMLElement>('[data-action="reset-ai-url"]')!.click();
+      // the provider goes last: profile rows reset the active provider
+      const provider = resetOf(el, '[data-ai-provider-card]');
+      for (const b of [...buttons.filter((x) => x !== provider), provider]) b.click();
+      assert.deepEqual(settingsStore.get(), getDefaultSettings());
+      assert.equal(el.querySelectorAll('.is-modified').length, 0);
+    });
+  });
+
+  it('resets only its own row, tells the server about the cache quota, and keeps focus in the row', async () => {
+    await withModal(async (el) => {
+      const calls: string[] = [];
+      globalThis.fetch = (async (url: unknown, init?: RequestInit) => {
+        calls.push(`${String(url)} ${String(init?.body ?? '')}`);
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+      settingsStore.update({ cacheQuotaMb: 256, slurmCores: 16 });
+      const btn = resetOf(el, '[data-setting-seg="cacheQuotaMb"]');
+      assert.equal(btn.getAttribute('aria-label'), 'Reset Local Cache Quota to default');
+      btn.click();
+      assert.equal(settingsStore.get().cacheQuotaMb, 1024);
+      assert.equal(settingsStore.get().slurmCores, 16);
+      assert.ok(btn.closest('[data-search-row]')!.contains(document.activeElement));
+      assert.notEqual(document.activeElement, btn);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(calls.some((c) => /1024/.test(c)), calls.join());
+    });
+  });
+
+  it('the layout preset says it also resets density and split', async () => {
+    await withModal((el) => {
+      settingsStore.update({ workspaceLayoutPreset: 'compact' });
+      const btn = resetOf(el, '[data-setting-seg="workspaceLayoutPreset"]');
+      assert.match(btn.getAttribute('aria-label')!, /with density and split/);
+      btn.click();
+      const s = settingsStore.get();
+      assert.deepEqual([s.workspaceLayoutPreset, s.uiDensity, s.defaultSpectraSplitPct], ['balanced', 'standard', 58]);
+    });
+  });
+});
+
 describe('settings saved by 0.9.4', () => {
   it('load with every value intact', async () => {
     await withDom(() => {
