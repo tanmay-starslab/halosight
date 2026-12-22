@@ -7566,7 +7566,7 @@ with h5py.File(path, "w") as f:
         assert_eq!(confined_upstream_url("https://evil.example/x", base), None);
         assert!(resolve_portal_fallback_url("ism", "data/s/../../../../attacker/p.html").is_none());
         assert!(resolve_portal_fallback_url("ism", "data/s/%2e%2e/%2e%2e/p.html").is_none());
-        assert!(resolve_portal_fallback_url("ism", "data/s/0001.bin").is_some());
+        assert!(resolve_portal_fallback_url("ism", "data/gal/supernova_explosion_64_t29/manifest.json").is_some());
         assert!(resolve_portal_fallback_url("ism", "data/gal/../../attacker/p.html").is_none());
     }
 
@@ -7574,13 +7574,13 @@ with h5py.File(path, "w") as f:
     fn test_portal_fallback_urls_resolve_per_object_and_https_hosts() {
         use crate::routes_hosted::resolve_portal_fallback_url;
         let ism = "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main";
+        // ISM: no precomputed sightline library exists for the real bundles, so the bare library paths have no upstream.
+        for rel in ["data/catalog.json", "data/components.json", "data/s/x.bin", "data/c/x.json"] {
+            assert_eq!(resolve_portal_fallback_url("ism", rel), None, "{rel}");
+        }
         assert_eq!(
-            resolve_portal_fallback_url("ism", "data/catalog.json").as_deref(),
-            Some(format!("{ism}/supernova_explosion_64_t29/catalog.json").as_str())
-        );
-        assert_eq!(
-            resolve_portal_fallback_url("ism", "data/gal/wibking_mhd570_solar_circle/s/x.bin").as_deref(),
-            Some(format!("{ism}/wibking_mhd570_solar_circle/s/x.bin").as_str())
+            resolve_portal_fallback_url("ism", "data/gal/wibking_mhd570_solar_circle/manifest.json").as_deref(),
+            Some(format!("{ism}/wibking_mhd570_solar_circle/manifest.json").as_str())
         );
         assert_eq!(
             resolve_portal_fallback_url("igm", "data/gal/tng50_cosmic_web/catalog.json").as_deref(),

@@ -1858,8 +1858,8 @@ fn build_builtin_project_templates() -> Vec<ProjectTemplateEntry> {
             "starforge_gmc_jets",
             "STARFORGE Sub-pc Protostellar Jets & Dust Polarization",
             "Star Formation & MHD",
-            "GMC Core (20 pc)",
-            "Sub-parsec STARFORGE radiation-MHD giant molecular cloud tracking PartType5 protostellar sinks, bipolar jets, and thermal dust polarimetry.",
+            "Molecular Cloud (2 pc)",
+            "STARFORGE GMC lab (analytic diagnostics of protostellar sinks, bipolar jets and thermal dust polarimetry) over a real AREPO molecular-cloud volume (Dhandha, Faes & Smith 2024, CC-BY-4.0).",
             CgsProjectBundle {
                 schema_version: PROJECT_BUNDLE_SCHEMA_VERSION.to_string(),
                 app_version: ENGINE_VERSION.to_string(),

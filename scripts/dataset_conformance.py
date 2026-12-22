@@ -185,6 +185,10 @@ def registry_problems(reg: dict, catalog: dict | None = None, licence_text: str 
                 seen_catalog.add(key)
                 if key in catalog and r.get("object_count") != len(catalog[key]):
                     errs.append(f"{rid}: object_count {r.get('object_count')} but the catalog has {len(catalog[key])}")
+                if key in catalog and "bundles" in r:   # a catalog record that lists bundles lists exactly its catalog objects
+                    want, have = sorted(c.get("rawId", "") for c in catalog[key]), sorted(b.get("object_id", "") for b in r["bundles"])
+                    if want != have:
+                        errs.append(f"{rid}: bundles {have} do not match the catalog objects {want}")
                 if key not in catalog:
                     errs.append(f"{rid}: no catalog objects for {key} (stale record?)")
             else:
@@ -452,7 +456,10 @@ def catalog_object(rec: dict, o: dict) -> Obj:
     if viz is None:
         raise SystemExit(f"{o['id']}: no hosted viz URL; add object_overrides.{o['id']}.viz_base to the registry record")
     cells = ov.get("cells_base") or (o["baseUrl"] if o["baseUrl"].startswith("http") else None)
-    return Obj(o["id"], Src(viz), Src(cells) if cells else None, cells_base_url=cells)
+    # A record that lists its bundles (the ISM real-cell families) pins the size and sha256 of each object's gas.cgs1.
+    b = next((b for b in rec.get("bundles", []) if b.get("object_id") == o.get("rawId")), {})
+    return Obj(o["id"], Src(viz), Src(cells) if cells else None, cells_base_url=cells,
+               bundle_bytes=b.get("gas_cgs1_bytes"), bundle_sha256=b.get("gas_cgs1_sha256"))
 
 
 def standalone_object(rec: dict, b: dict) -> Obj:

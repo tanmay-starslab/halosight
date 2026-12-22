@@ -171,6 +171,22 @@ class TestMutations(Staged):
         errs, _ = dc.local_object(bundle_dir, cells_only)
         self.assertTrue(errs)
 
+    def test_promoted_record_pins_each_bundle_and_must_list_its_catalog_objects(self):
+        rec = dc.find_record(REG, "ism-the-well-supernova-64")
+        cat = [o for o in json.loads(dc.CATALOG.read_text()) if o["suite"] == rec["suite"]]
+        self.assertEqual(len(cat), 2)
+        for o in cat:   # the live check compares gas.cgs1 against the size and sha256 recorded for that object
+            obj = dc.catalog_object(rec, o)
+            b = next(b for b in rec["bundles"] if b["object_id"] == o["rawId"])
+            self.assertEqual((obj.bundle_bytes, obj.bundle_sha256), (b["gas_cgs1_bytes"], b["gas_cgs1_sha256"]))
+            self.assertEqual(obj.cells.base, o["baseUrl"])
+        other = next(o for o in json.loads(dc.CATALOG.read_text()) if o["scale"] == "CGM" and o["baseUrl"].startswith("http"))
+        plain = dc.catalog_object(next(r for r in REG["datasets"] if r["suite"] == other["suite"] and r["scale"] == "CGM"), other)
+        self.assertIsNone(plain.bundle_bytes)
+        reg = copy.deepcopy(REG)
+        next(r for r in reg["datasets"] if r["id"] == rec["id"])["bundles"][0]["object_id"] = "not_in_the_catalog"
+        self.assertTrue(any("do not match the catalog objects" in e for e in dc.registry_problems(reg)))
+
     def test_retired_records_are_checked(self):
         self.assertEqual(len(REG["retired_datasets"]), 6)
         reg = copy.deepcopy(REG)

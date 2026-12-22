@@ -90,20 +90,20 @@
 <link rel="icon" href="img/icon/icon.svg" type="image/svg+xml">
 <link rel="apple-touch-icon" href="img/icon/icon-180.png">
 <link rel="manifest" href="site.webmanifest">
-<title>Seeing the Interstellar Medium &amp; Multiphase Mixing Layers: 3D WebGL2 &amp; 12-ion Voigt absorption explorer</title>
-<meta name="description" content="Interactive 3D WebGL2 radiative-transfer volume explorer and 12-ion UV/EUV/X-ray Voigt absorption spectrum laboratory for the multiphase interstellar medium and radiative turbulent mixing layers from 2500 AU to 1 kpc.">
+<title>Seeing the Interstellar Medium: real simulation volumes in 3D</title>
+<meta name="description" content="Interactive 3D WebGL2 volume explorer for ten real, CC-BY-4.0 interstellar-medium simulation volumes, from a 2 pc molecular cloud to a 40 kpc Milky Way analogue.">
 <link rel="canonical" href="https://ism.tanmaysingh.uk/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Tanmay Singh">
 <meta property="og:url" content="https://ism.tanmaysingh.uk/">
-<meta property="og:title" content="Seeing the Interstellar Medium &amp; Multiphase Mixing Layers">
-<meta property="og:description" content="Sub-parsec to kiloparsec 3D WebGL2 radiative-transfer volume explorer and 12-ion UV/EUV/X-ray Voigt absorption laboratory with Bring-Your-Own-Simulation CLI.">
+<meta property="og:title" content="Seeing the Interstellar Medium: real simulation volumes in 3D">
+<meta property="og:description" content="3D WebGL2 volume explorer for real interstellar-medium simulation volumes (2 pc to 40 kpc).">
 <meta property="og:image" content="https://ism.tanmaysingh.uk/img/og/explorer.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A 3D radiative turbulent mixing layer and multiphase ISM volume crossed by absorption sightlines">
+<meta property="og:image:alt" content="A 3D interstellar-medium simulation volume">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="Seeing the Interstellar Medium &amp; Multiphase Mixing Layers">
+<meta name="twitter:title" content="Seeing the Interstellar Medium: real simulation volumes in 3D">
 <meta name="twitter:description" content="Sub-parsec to kiloparsec 3D WebGL2 radiative-transfer volume explorer and 12-ion UV/EUV/X-ray Voigt absorption laboratory.">
 <meta name="twitter:image" content="https://ism.tanmaysingh.uk/img/og/explorer.jpg">
 <link rel="preload" href="fonts/space-grotesk-latin.woff2" as="font" type="font/woff2" crossorigin>
@@ -214,11 +214,11 @@ body:has(>#chat-open.fab:not([hidden])) #bar{padding-right:104px}
 </script>
 <!-- perf R5: js/app.js and its static imports, fetched in parallel (after the import map; tests/js/ui_static.mjs keeps the list) -->
 <link rel="modulepreload" href="js/app.js?v=20261124c"><link rel="modulepreload" href="js/state.js?v=20261124c"><link rel="modulepreload" href="js/spectra.js?v=20261124c"><link rel="modulepreload" href="js/gallery.js?v=20261124c"><link rel="modulepreload" href="js/instrument.js?v=20261124c"><link rel="modulepreload" href="js/fit.js?v=20261124c"><link rel="modulepreload" href="js/unifiedTooltip.js?v=20261124c"><link rel="modulepreload" href="js/features.js?v=20261124c"><link rel="modulepreload" href="js/liquidtabs.js?v=20261124c"><link rel="modulepreload" href="js/liquidbg.js?v=20261124c"><link rel="modulepreload" href="js/uisound.js?v=20261124c"><link rel="modulepreload" href="js/galaxies.js?v=20261124c"><link rel="modulepreload" href="js/tier.js?v=20261124c">
-<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"Seeing the Interstellar Medium & Multiphase Mixing Layers","url":"https://ism.tanmaysingh.uk/","applicationCategory":"EducationalApplication","operatingSystem":"Any (web browser)","description":"Explore 12-ion UV/EUV/X-ray absorption spectra and 3D WebGL2 radiative-transfer volumes across multiphase interstellar medium patches and sub-parsec radiative turbulent mixing layers, with a universal Bring-Your-Own-Simulation CLI.","author":{"@type":"Person","name":"Tanmay Singh","url":"https://tanmaysingh.uk/"},"isAccessibleForFree":true,"codeRepository":"https://github.com/tanmay-starslab/ism-absorber-explorer"}</script>
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"WebApplication","name":"Seeing the Interstellar Medium: real simulation volumes in 3D","url":"https://ism.tanmaysingh.uk/","applicationCategory":"EducationalApplication","operatingSystem":"Any (web browser)","description":"Explore ten real, CC-BY-4.0 interstellar-medium simulation volumes in 3D, from a 2 pc molecular cloud to a 40 kpc Milky Way analogue.","author":{"@type":"Person","name":"Tanmay Singh","url":"https://tanmaysingh.uk/"},"isAccessibleForFree":true,"codeRepository":"https://github.com/tanmay-starslab/ism-absorber-explorer"}</script>
 </head>
 <body data-tab="spectra">
 <header id="top" class="glass" data-testid="topbar">
-  <h1 id="title" data-testid="title">ISM &amp; Mixing Layers</h1>
+  <h1 id="title" data-testid="title">ISM simulations</h1>
   <div role="tablist" id="tabs" aria-label="Views"><button role="tab" id="tab-spectra" data-tip="Mock absorption spectra of the selected sightline" aria-controls="panel-spectra" aria-selected="true" tabindex="0" type="button">Spectra</button><button role="tab" id="tab-3d" data-tip="The volume in 3D: gas, ions, velocities, stars and sightlines" aria-controls="panel-3d" aria-selected="false" tabindex="-1" type="button">3D</button></div>
   <span class="sep hide-m"></span>
   <!-- galaxy picker (galaxy-sample web contract; js/galaxies.js): shown only when CFG.galaxies lists two or more galaxies -->
@@ -309,12 +309,12 @@ body:has(>#chat-open.fab:not([hidden])) #bar{padding-right:104px}
   <li>Stepped line: the degraded spectrum, a Gaussian line-spread function of FWHM c/R with 5 pixels and the given S/N per resolution element. Shading: the noiseless model. Intrinsic (dashed): the noiseless spectrum before the line-spread function.</li>
   <li>Fitted components: the fitted model in ink, each component in the line colour and a tick at its centre. A hollow tick marks a component on a bound, cut by the time cap, or unconstrained (log N error above 1 dex). An arrow marks a saturated component: its log N is only a lower limit, read as “log N &gt; 14.5 sat”. The readout gives the fitted values, their errors and flags.</li>
   <li>Drag or use the arrow keys to pan; ctrl or cmd with the wheel, or + and −, zoom; Home resets.</li>
-  <li>3D: drag to orbit the 5-level octree volume (31 AU to 1 kpc), scroll to zoom across fractal KHI eddies, cloud-crushing tails, STARFORGE GMC filaments, superbubble shells, and c<sub>s</sub>t<sub>cool</sub> mist cloudlets, click a sightline to open its 12-ion spectra. Orientation presets align along <b>Normal (+z)</b> (across the mixing interface / stratified midplane), <b>In-plane (xy)</b> (along the shear layer / ISM midplane), or <b>Oblique 3D</b>.</li></ul>
+  <li>3D: drag to orbit the volume, scroll to zoom. The cubes hold hydrogen density, temperature and velocity (64³ or 128³), deposited from the real simulation cells. Orientation presets align along the box axes: <b>Normal (+z)</b>, <b>In-plane (xy)</b>, or <b>Oblique 3D</b>.</li></ul>
   <p class="story-in">New to spectra? <a data-story="" href="learn/how-a-spectrum-is-made/">How an absorption spectrum is made</a> follows one sightline through the multiphase ISM / turbulent mixing layer and builds this plot, cell by cell.</p>
   <p class="story-in">Designing an observation? <a data-req="" href="../">Detect &amp; Resolve</a> maps the resolving power R and S/N needed to detect one absorber or resolve two across all twelve transitions.</p></div>
 <div class="pop" id="pop-story" role="dialog" aria-labelledby="pop-story-h" data-testid="story-card" hidden><img class="ps-art" alt="" decoding="async" hidden>
   <div class="ps-b"><h3 id="pop-story-h">How an absorption spectrum is made</h3>
-  <p>Follow a background light beam along one sightline through the multiphase ISM or radiative turbulent mixing layer, and watch the spectrum on this page form, cell by cell.</p>
+  <p>Follow a background light beam along one sightline through the interstellar medium, and watch the spectrum on this page form, cell by cell.</p>
   <div class="ps-row"><a class="story-cta" data-story="" data-testid="story-card-go" href="learn/how-a-spectrum-is-made/"><svg class="sc-beam" viewBox="0 0 18 10" aria-hidden="true"><path d="M1 5h10.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" opacity=".6"/><circle cx="14.6" cy="5" r="2.7" fill="currentColor"/></svg><span class="sc-go">Follow the light <span aria-hidden="true">→</span></span></a><button type="button" class="pbtn" data-testid="story-card-later">Not now</button></div></div></div>
 <div class="pop" id="pop-methods" role="dialog" aria-label="Data and methods" hidden><h3>Data and methods</h3>
   <p id="about-gal">Real interstellar-medium simulation volumes, published by their authors under CC-BY-4.0 and converted for HaloSight. Pick a volume to see its paper, code, physics, box and cell count.</p>

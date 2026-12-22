@@ -1039,7 +1039,7 @@ for (const el of [$("#tab-3d"), $("#v3d-mini")]) el.addEventListener("pointerent
 let FORCE3D = false;
 function poster3d() {
   const root = $("#v3d-root"); $("#v3d-wait").hidden = true; if (root.querySelector(".v3d-poster")) return;
-  root.innerHTML = `<div class="v3d-poster" data-testid="v3d-poster"><img src="img/og/explorer.jpg" alt="Multiphase ISM & Mixing Layer Explorer: 3D radiative turbulent mixing layer and stratified ISM volume crossed by an absorption sightline" width="1200" height="630" decoding="async">
+  root.innerHTML = `<div class="v3d-poster" data-testid="v3d-poster"><img src="img/og/explorer.jpg" alt="ISM explorer: a 3D interstellar-medium simulation volume" width="1200" height="630" decoding="async">
     <p class="msg">This device looks slow for the live 3D view, so it shows a still.</p><button type="button" class="pbtn" data-testid="v3d-anyway">Render 3D anyway</button></div>`;
   root.querySelector("button").addEventListener("click", () => { FORCE3D = true; root.replaceChildren(); $("#v3d-wait").hidden = false; open3d().then(autoSheet, () => {}); });
 }
@@ -1558,7 +1558,8 @@ installUnifiedTooltip();
   if (H.tab === "3d") showTab("3d");
   const disc = discover();
   const asked = unlistedGalaxy(GIX, location.hash, location.search);
-  if (asked != null) note((CFG.galaxies?.retired_presets?.ids || []).includes(String(asked)) ? `This preset was retired; showing ${galShortLabel(GIX.byId.get(GAL) || {id: GAL})}` : `volume ${asked} is not in this sample; showing volume ${GAL}`, "bad");   /* S2: never silently */
+  if (asked != null) { const gone = (CFG.galaxies?.retired_presets?.ids || []).includes(String(asked));   /* a retired preset is a plain note, not an error */
+    note(gone ? `This preset was retired; showing ${galShortLabel(GIX.byId.get(GAL) || {id: GAL})}` : `volume ${asked} is not in this sample; showing volume ${GAL}`, gone ? undefined : "bad"); }   /* S2: never silently */
   sourceUI();
   const loadCat = async () => { const r = CFG.catalog_url ? await fetch(CFG.catalog_url) : null; if (r && !r.ok) throw new Error("HTTP " + r.status); const c = r ? await r.json() : {entries: []}; for (const e of c.entries || []) upsert(e, true); setSource(c); };
   try { await loadCat(); staticOk = true; }
