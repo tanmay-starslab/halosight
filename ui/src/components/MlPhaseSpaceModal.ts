@@ -8,6 +8,8 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
+import { triggerBlobDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 export type MlAlgorithmId = 'k_means' | 'gmm' | 'dbscan';
 export type MlEmbeddingView = 'pca' | 'manifold' | 'nh_t';
@@ -209,19 +211,55 @@ const CLUSTER_PALETTE_LIGHT: readonly string[] = [
   '#a21caf', // Deep magenta
 ];
 
+const VALID_ML_ALGORITHMS: ReadonlySet<string> = new Set<MlAlgorithmId>(['k_means', 'gmm', 'dbscan']);
+const VALID_ML_EMBEDDINGS: ReadonlySet<string> = new Set<MlEmbeddingView>(['pca', 'manifold', 'nh_t']);
+const VALID_ML_SCALINGS: ReadonlySet<string> = new Set<MlScalingMode>(['z_score', 'robust_iqr']);
+const VALID_ML_PRESETS: ReadonlySet<string> = new Set<MlDatasetPresetId>([
+  'cgm_multiphase',
+  'active_snapshot',
+  'ism_turbulent',
+  'icm_cool_core',
+]);
+const VALID_ML_DIAG_TABS: ReadonlySet<string> = new Set<MlDiagTabId>([
+  'selection',
+  'pca_biplot',
+  'anomaly_pdf',
+]);
+
 function clusterColor(clusterId: number, isLight: boolean): string {
-  if (clusterId < 0) return isLight ? '#64748b' : '#94a3b8';
+  if (!Number.isFinite(clusterId) || clusterId < 0) return isLight ? '#64748b' : '#94a3b8';
   const pal = isLight ? CLUSTER_PALETTE_LIGHT : CLUSTER_PALETTE_DARK;
-  return pal[Math.abs(clusterId) % pal.length];
+  return pal[Math.abs(Math.trunc(clusterId)) % pal.length];
 }
 
 function hexToRgba(hex: string, alpha: number): string {
-  const clean = hex.replace('#', '');
-  if (clean.length !== 6) return `rgba(56,189,248,${alpha})`;
+  const safeAlpha = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
+  const clean = typeof hex === 'string' ? hex.replace('#', '') : '';
+  if (!/^[0-9a-f]{6}$/i.test(clean)) return `rgba(56,189,248,${safeAlpha})`;
   const r = parseInt(clean.slice(0, 2), 16);
   const g = parseInt(clean.slice(2, 4), 16);
   const b = parseInt(clean.slice(4, 6), 16);
-  return `rgba(${r},${g},${b},${alpha})`;
+  return `rgba(${r},${g},${b},${safeAlpha})`;
+}
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  r: number,
+): void {
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, r);
+  } else {
+    ctx.rect(x, y, w, h);
+  }
 }
 
 function isLightTheme(): boolean {
@@ -254,18 +292,25 @@ function shortCanvasFeatureLabel(key: string): string {
 }
 
 function fmtNum(v: number, digits = 2): string {
-  if (!Number.isFinite(v)) return '0';
+  if (!Number.isFinite(v)) return 'N/A';
   return v.toFixed(digits);
 }
 
 function fmtSigned(v: number, digits = 0): string {
-  if (!Number.isFinite(v)) return '0';
+  if (!Number.isFinite(v)) return 'N/A';
   return `${v >= 0 ? '+' : '\u2212'}${Math.abs(v).toFixed(digits)}`;
+}
+
+function fmtPct(v: number, digits = 1): string {
+  if (!Number.isFinite(v)) return 'N/A';
+  return `${(v * 100).toFixed(digits)}%`;
 }
 
 export class MlPhaseSpaceModal {
   private _focusTrap: ModalFocusTrap | null = null;
-  private _roTargetEl: Element | null = null;
+  private _roTargets: Element[] = [];
+  private unbindBackdropClick: (() => void) | null = null;
+  private rafId: number | null = null;
   readonly el: HTMLElement;
   private openState = false;
   private algorithm: MlAlgorithmId = 'k_means';
@@ -287,6 +332,7 @@ export class MlPhaseSpaceModal {
   private errorMsg: string | null = null;
   private abortCtrl: AbortController | null = null;
   private anomAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
   private anomReqSeq = 0;
   private anomDebounceTimer: number | null = null;
   private needsClusterRefresh = false;
@@ -333,9 +379,28 @@ export class MlPhaseSpaceModal {
 
     this.unsubStore = store.subscribe((_state, changed) => {
       if (this.openState && (changed.has('theme') || changed.has('colorblindSafe'))) {
-        requestAnimationFrame(() => this.redrawAll());
+        this.scheduleRedraw();
       }
     });
+  }
+
+  private cancelScheduledRedraw(): void {
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.rafId);
+    }
+    this.rafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    this.cancelScheduledRedraw();
+    if (typeof requestAnimationFrame === 'function') {
+      this.rafId = requestAnimationFrame(() => {
+        this.rafId = null;
+        if (this.openState) this.redrawAll();
+      });
+    } else {
+      this.redrawAll();
+    }
   }
 
   isOpen(): boolean {
@@ -343,16 +408,21 @@ export class MlPhaseSpaceModal {
   }
 
   open(initialPreset?: MlDatasetPresetId): void {
+    this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    const presetChanged = Boolean(initialPreset && initialPreset !== this.preset);
-    if (initialPreset) {
-      this.preset = initialPreset;
-      if (this.presetSelectEl) this.presetSelectEl.value = initialPreset;
+    if (this.resizeObserver) {
+      for (const target of this._roTargets) {
+        this.resizeObserver.observe(target);
+      }
+    }
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
+    const validPreset = initialPreset && VALID_ML_PRESETS.has(initialPreset) ? initialPreset : undefined;
+    const presetChanged = Boolean(validPreset && validPreset !== this.preset);
+    if (validPreset) {
+      this.preset = validPreset;
+      if (this.presetSelectEl) this.presetSelectEl.value = validPreset;
     }
     this.openState = true;
-    this.el.classList.add('open');
     uisfx.play('popover-open');
     if (presetChanged || this.needsClusterRefresh || !this.result) {
       this.needsClusterRefresh = false;
@@ -360,20 +430,21 @@ export class MlPhaseSpaceModal {
       void this.runClusterAnalysis();
     } else if (this.needsAnomRefresh) {
       this.needsAnomRefresh = false;
-      requestAnimationFrame(() => this.redrawAll());
+      this.scheduleRedraw();
       void this.refreshAnomaliesOnly();
     } else {
-      requestAnimationFrame(() => this.redrawAll());
+      this.scheduleRedraw();
     }
   }
 
   close(opts?: { silent?: boolean }): void {
     this.el.setAttribute('aria-hidden', 'true');
+    this.el.classList.remove('open');
+    this.cancelScheduledRedraw();
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
-    this.el.classList.remove('open');
     this.cancelPendingRequests(true);
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
@@ -382,7 +453,10 @@ export class MlPhaseSpaceModal {
   dispose(): void {
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
     this.openState = false;
+    this.cancelScheduledRedraw();
     this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -394,13 +468,19 @@ export class MlPhaseSpaceModal {
     const hadClusterPending = this.abortCtrl !== null;
     const hadAnomPending = this.anomDebounceTimer !== null || this.anomAbortCtrl !== null;
     if (this.anomDebounceTimer !== null) {
-      window.clearTimeout(this.anomDebounceTimer);
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.anomDebounceTimer);
+      } else {
+        clearTimeout(this.anomDebounceTimer);
+      }
       this.anomDebounceTimer = null;
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.anomAbortCtrl?.abort();
     this.anomAbortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.anomReqSeq += 1;
     if (hadClusterPending) {
       this.loading = false;
@@ -413,12 +493,12 @@ export class MlPhaseSpaceModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="mlps-card" role="dialog" aria-modal="true" aria-label="ML Phase-Space and Bayesian Anomaly">
+      <div class="mlps-card" role="dialog" aria-modal="true" aria-labelledby="mlps-modal-title" tabindex="-1">
         <div class="mlps-header">
           <div class="mlps-title-wrap">
             <span class="mlps-title-icon">${iconSvg('scatter', 16)}</span>
             <div>
-              <h2 class="mlps-title">ML Phase-Space &amp; Bayesian Anomaly</h2>
+              <h2 id="mlps-modal-title" class="mlps-title">ML Phase-Space &amp; Bayesian Anomaly</h2>
               <p class="mlps-subtitle">${formatMathHtml('Unsupervised phase clustering ($k$-Means++, GMM EM, DBSCAN), Exact Jacobi PCA & Diffusion Manifold, Hogg+10 Bayesian Outliers')}</p>
             </div>
           </div>
@@ -454,18 +534,18 @@ export class MlPhaseSpaceModal {
           <div class="mlps-ctrl-group" role="group" aria-label="Clustering algorithm">
             <span class="mlps-ctrl-label">Algorithm</span>
             <div class="mlps-seg-group">
-              <button type="button" class="mlps-seg active" data-algo="k_means">k-Means++</button>
-              <button type="button" class="mlps-seg" data-algo="gmm">GMM (BIC)</button>
-              <button type="button" class="mlps-seg" data-algo="dbscan">DBSCAN</button>
+              <button type="button" class="mlps-seg active" data-algo="k_means" aria-pressed="true">k-Means++</button>
+              <button type="button" class="mlps-seg" data-algo="gmm" aria-pressed="false">GMM (BIC)</button>
+              <button type="button" class="mlps-seg" data-algo="dbscan" aria-pressed="false">DBSCAN</button>
             </div>
           </div>
 
           <div class="mlps-ctrl-group" role="group" aria-label="Embedding projection">
             <span class="mlps-ctrl-label">Embedding</span>
             <div class="mlps-seg-group">
-              <button type="button" class="mlps-seg active" data-embed="pca">PCA Biplot</button>
-              <button type="button" class="mlps-seg" data-embed="manifold">Manifold</button>
-              <button type="button" class="mlps-seg" data-embed="nh_t">${formatMathHtml('$n_{\\rm H}\\text{--}T$')}</button>
+              <button type="button" class="mlps-seg active" data-embed="pca" aria-pressed="true">PCA Biplot</button>
+              <button type="button" class="mlps-seg" data-embed="manifold" aria-pressed="false">Manifold</button>
+              <button type="button" class="mlps-seg" data-embed="nh_t" aria-pressed="false">${formatMathHtml('$n_{\\rm H}\\text{--}T$')}</button>
             </div>
           </div>
 
@@ -513,7 +593,7 @@ export class MlPhaseSpaceModal {
               </label>
             </div>
             <div class="mlps-canvas-wrap">
-              <canvas role="img" class="mlps-canvas" data-slot="scatter-canvas" aria-label="Ml Phase Space scatter plot"></canvas>
+              <canvas role="img" class="mlps-canvas" data-slot="scatter-canvas" aria-label="2D ML phase-space embedding PCA biplot"></canvas>
             </div>
             <div class="mlps-hover-bar mono" data-slot="hover-bar">
               Hover any gas parcel to inspect phase coordinates, cluster membership, and Bayesian outlier probability.
@@ -526,14 +606,14 @@ export class MlPhaseSpaceModal {
                 <span class="mlps-panel-badge">2</span>
                 <h3 class="mlps-panel-title">Diagnostics &amp; Feature Loadings</h3>
               </div>
-              <div class="mlps-seg-group mlps-seg-sm">
-                <button type="button" class="mlps-seg active" data-diag="selection">Model Curve</button>
-                <button type="button" class="mlps-seg" data-diag="pca_biplot">PCA Scree &amp; Biplot</button>
-                <button type="button" class="mlps-seg" data-diag="anomaly_pdf">Outlier PDF</button>
+              <div class="mlps-seg-group mlps-seg-sm" role="group" aria-label="Diagnostic plot mode">
+                <button type="button" class="mlps-seg active" data-diag="selection" aria-pressed="true">Model Curve</button>
+                <button type="button" class="mlps-seg" data-diag="pca_biplot" aria-pressed="false">PCA Scree &amp; Biplot</button>
+                <button type="button" class="mlps-seg" data-diag="anomaly_pdf" aria-pressed="false">Outlier PDF</button>
               </div>
             </div>
             <div class="mlps-canvas-wrap">
-              <canvas role="img" class="mlps-canvas" data-slot="diag-canvas" aria-label="Ml Phase Space diag plot"></canvas>
+              <canvas role="img" class="mlps-canvas" data-slot="diag-canvas" aria-label="ML model selection curve diagnostic plot"></canvas>
             </div>
           </section>
 
@@ -617,9 +697,7 @@ export class MlPhaseSpaceModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
     this.el.querySelector('[data-action="run-analysis"]')?.addEventListener('click', () => {
@@ -645,7 +723,9 @@ export class MlPhaseSpaceModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-algo]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.algo as MlAlgorithmId;
+        const raw = btn.dataset.algo ?? '';
+        if (!VALID_ML_ALGORITHMS.has(raw)) return;
+        const next = raw as MlAlgorithmId;
         if (next === this.algorithm) return;
         uisfx.play('select');
         this.algorithm = next;
@@ -657,7 +737,9 @@ export class MlPhaseSpaceModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-embed]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.embed as MlEmbeddingView;
+        const raw = btn.dataset.embed ?? '';
+        if (!VALID_ML_EMBEDDINGS.has(raw)) return;
+        const next = raw as MlEmbeddingView;
         if (next === this.embeddingView) return;
         uisfx.play('select');
         this.embeddingView = next;
@@ -668,7 +750,9 @@ export class MlPhaseSpaceModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-diag]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.diag as MlDiagTabId;
+        const raw = btn.dataset.diag ?? '';
+        if (!VALID_ML_DIAG_TABS.has(raw)) return;
+        const next = raw as MlDiagTabId;
         if (next === this.diagTab) return;
         uisfx.play('select');
         this.diagTab = next;
@@ -678,6 +762,7 @@ export class MlPhaseSpaceModal {
     });
 
     this.presetSelectEl.addEventListener('change', () => {
+      if (!VALID_ML_PRESETS.has(this.presetSelectEl.value)) return;
       uisfx.play('select');
       this.preset = this.presetSelectEl.value as MlDatasetPresetId;
       this.selectedClusterId = null;
@@ -688,11 +773,13 @@ export class MlPhaseSpaceModal {
     this.kSelectEl.addEventListener('change', () => {
       uisfx.play('select');
       const v = this.kSelectEl.value;
-      this.kChoice = v === 'auto' ? 'auto' : Math.max(2, Math.min(8, Number(v) || 3));
+      const parsed = Number(v);
+      this.kChoice = v === 'auto' ? 'auto' : Number.isFinite(parsed) ? Math.max(2, Math.min(8, Math.round(parsed))) : 3;
       void this.runClusterAnalysis();
     });
 
     this.scalingSelectEl.addEventListener('change', () => {
+      if (!VALID_ML_SCALINGS.has(this.scalingSelectEl.value)) return;
       uisfx.play('select');
       this.scaling = this.scalingSelectEl.value as MlScalingMode;
       void this.runClusterAnalysis();
@@ -704,15 +791,24 @@ export class MlPhaseSpaceModal {
     });
 
     this.priorSliderEl.addEventListener('input', () => {
-      const val = Number(this.priorSliderEl.value);
-      if (Number.isFinite(val)) {
+      const raw = Number(this.priorSliderEl.value);
+      if (Number.isFinite(raw)) {
+        const val = clampFinite(raw, 0.01, 0.25, 0.05);
         this.outlierPrior = val;
         this.priorReadoutEl.textContent = val.toFixed(2);
-        if (this.anomDebounceTimer !== null) window.clearTimeout(this.anomDebounceTimer);
-        this.anomDebounceTimer = window.setTimeout(() => {
+        const schedule =
+          typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+            ? window.setTimeout.bind(window)
+            : setTimeout;
+        const clear =
+          typeof window !== 'undefined' && typeof window.clearTimeout === 'function'
+            ? window.clearTimeout.bind(window)
+            : clearTimeout;
+        if (this.anomDebounceTimer !== null) clear(this.anomDebounceTimer);
+        this.anomDebounceTimer = schedule(() => {
           this.anomDebounceTimer = null;
           void this.refreshAnomaliesOnly();
-        }, 120);
+        }, 120) as unknown as number;
       }
     });
 
@@ -734,7 +830,7 @@ export class MlPhaseSpaceModal {
     });
     this.scatterCanvas.addEventListener('click', (e) => {
       const hit = this.hitTestScatter(e.clientX, e.clientY);
-      if (hit === null || !this.result) return;
+      if (hit === null || !this.result || !Array.isArray(this.result.points)) return;
       const pt = this.result.points[hit];
       if (!pt) return;
       uisfx.play('click');
@@ -747,24 +843,35 @@ export class MlPhaseSpaceModal {
       this.drawScatter();
     });
 
-    this.resizeObserver = new ResizeObserver(() => {
-      if (this.openState) this.redrawAll();
-    });
-    this._roTargetEl = this.scatterCanvas.parentElement!;
-    this.resizeObserver.observe(this.diagCanvas.parentElement!);
+    this._roTargets = [this.scatterCanvas.parentElement, this.diagCanvas.parentElement].filter(
+      (el): el is HTMLElement => el !== null,
+    );
+    if (typeof ResizeObserver !== 'undefined') {
+      this.resizeObserver = new ResizeObserver(() => {
+        if (this.openState) this.redrawAll();
+      });
+    }
   }
 
   private syncControlStates(): void {
     this.el.querySelectorAll<HTMLButtonElement>('[data-algo]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.algo === this.algorithm);
+      const active = b.dataset.algo === this.algorithm;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
     this.el.querySelectorAll<HTMLButtonElement>('[data-embed]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.embed === this.embeddingView);
+      const active = b.dataset.embed === this.embeddingView;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
     this.el.querySelectorAll<HTMLButtonElement>('[data-diag]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.diag === this.diagTab);
+      const active = b.dataset.diag === this.diagTab;
+      b.classList.toggle('active', active);
+      b.setAttribute('aria-pressed', String(active));
     });
-    this.kSelectEl.disabled = this.algorithm === 'dbscan';
+    if (this.kSelectEl) {
+      this.kSelectEl.disabled = this.algorithm === 'dbscan';
+    }
 
     const titleEl = this.el.querySelector<HTMLElement>('[data-slot="scatter-title"]');
     if (titleEl) {
@@ -776,7 +883,27 @@ export class MlPhaseSpaceModal {
         titleEl.innerHTML = formatMathHtml('Phase Diagram ($\\log_{10} n_{\\rm H}$ vs $\\log_{10} T$)');
       }
     }
-    if (this.biplotToggleEl.parentElement) {
+    if (this.scatterCanvas) {
+      this.scatterCanvas.setAttribute(
+        'aria-label',
+        this.embeddingView === 'pca'
+          ? '2D ML phase-space embedding PCA biplot'
+          : this.embeddingView === 'manifold'
+            ? '2D diffusion manifold embedding scatter plot'
+            : 'Gas phase diagram of log density versus log temperature',
+      );
+    }
+    if (this.diagCanvas) {
+      this.diagCanvas.setAttribute(
+        'aria-label',
+        this.diagTab === 'selection'
+          ? 'ML model selection curve diagnostic plot'
+          : this.diagTab === 'pca_biplot'
+            ? 'PCA scree and feature loadings diagnostic plot'
+            : 'Bayesian outlier and isolation forest score distribution plot',
+      );
+    }
+    if (this.biplotToggleEl?.parentElement) {
       this.biplotToggleEl.parentElement.style.visibility =
         this.embeddingView === 'pca' ? 'visible' : 'hidden';
     }
@@ -791,11 +918,12 @@ export class MlPhaseSpaceModal {
     const obj = this.opts.getActiveObject?.() ?? store.get().activeObject;
     if (!obj) return {};
     const toKpc = obj.unit === 'Mpc' ? 1000 : obj.unit === 'pc' ? 0.001 : 1;
+    const boxSizeKpc = Number.isFinite(obj.boxSize) && obj.boxSize > 0 ? obj.boxSize * toKpc : undefined;
     return {
       object_id: obj.id,
       scale: obj.scale,
       suite: obj.suite,
-      box_size_kpc: obj.boxSize * toKpc,
+      ...(boxSizeKpc !== undefined ? { box_size_kpc: boxSizeKpc } : {}),
     };
   }
 
@@ -857,22 +985,39 @@ export class MlPhaseSpaceModal {
       }
       const data = (await clusterResp.json()) as MlClusterResult;
       const anomData = anomResp.ok ? ((await anomResp.json()) as MlAnomalyResult) : null;
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.abortCtrl !== ctrl) return;
+      if (!data || typeof data !== 'object') {
+        throw new Error('Malformed cluster API response');
+      }
 
       this.result = data;
-      this.anomalyResult = anomData;
+      this.anomalyResult = anomData && typeof anomData === 'object' ? anomData : null;
       this.loading = false;
       this.syncControlStates();
       this.renderKpis();
       this.renderClusterTable();
       this.renderAnomalyTable();
       this.redrawAll();
-      this.statusTextEl.textContent = `Completed in ${data.elapsed_ms.toFixed(1)} ms, ${data.n_samples} gas cells, ${data.chosen_k} clusters, ${data.flagged_anomaly_count} anomalies`;
+      const elapsed = Number.isFinite(data.elapsed_ms) ? data.elapsed_ms.toFixed(1) : '0.0';
+      if (this.statusTextEl) {
+        this.statusTextEl.textContent = `Completed in ${elapsed} ms, ${data.n_samples ?? 0} gas cells, ${data.chosen_k ?? 0} clusters, ${data.flagged_anomaly_count ?? 0} anomalies`;
+      }
     } catch (err) {
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || this.abortCtrl !== ctrl) return;
       this.loading = false;
-      this.errorMsg = err instanceof Error ? err.message : 'ML analysis failed';
-      this.statusTextEl.textContent = `Error: ${this.errorMsg}`;
+      this.errorMsg = err instanceof Error ? err.message : String(err || 'ML analysis failed');
+      if (this.statusTextEl) {
+        this.statusTextEl.textContent = `Error: ${this.errorMsg}`;
+      }
+      if (!this.result) {
+        if (this.clusterTbodyEl) {
+          this.clusterTbodyEl.innerHTML = `<tr><td colspan="8" class="mlps-empty">Analysis unavailable: ${escapeHtml(this.errorMsg)}</td></tr>`;
+        }
+        if (this.anomalyTbodyEl) {
+          this.anomalyTbodyEl.innerHTML = `<tr><td colspan="7" class="mlps-empty">Analysis unavailable: ${escapeHtml(this.errorMsg)}</td></tr>`;
+        }
+        this.redrawAll();
+      }
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
@@ -889,6 +1034,7 @@ export class MlPhaseSpaceModal {
     this.needsAnomRefresh = false;
     const seq = ++this.anomReqSeq;
     const objCtx = this.activeObjectContext();
+    const prior = clampFinite(this.outlierPrior, 0.01, 0.25, 0.05);
     try {
       const resp = await fetch(`${API_BASE}/api/ml/anomalies`, {
         method: 'POST',
@@ -899,7 +1045,7 @@ export class MlPhaseSpaceModal {
           scaling: this.scaling,
           max_samples: this.result.n_samples,
           n_inlier_components: Math.max(2, Math.min(6, this.result.chosen_k || 3)),
-          outlier_prior: this.outlierPrior,
+          outlier_prior: prior,
           outlier_sigma: 4.0,
           n_trees: 64,
           top_k: 25,
@@ -910,29 +1056,45 @@ export class MlPhaseSpaceModal {
       if (ctrl.signal.aborted || seq !== this.anomReqSeq) return;
       if (!resp.ok) return;
       const anom = (await resp.json()) as MlAnomalyResult;
-      if (ctrl.signal.aborted || seq !== this.anomReqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.anomReqSeq || !anom || typeof anom !== 'object') return;
       this.anomalyResult = anom;
       // Sync live per-point probabilities into scatter points
-      if (this.result && anom.per_point_outlier_prob.length === this.result.points.length) {
+      if (
+        this.result &&
+        Array.isArray(this.result.points) &&
+        Array.isArray(anom.per_point_outlier_prob) &&
+        Array.isArray(anom.per_point_isolation_score) &&
+        Array.isArray(anom.per_point_sigma) &&
+        anom.per_point_outlier_prob.length === this.result.points.length &&
+        anom.per_point_isolation_score.length === this.result.points.length &&
+        anom.per_point_sigma.length === this.result.points.length
+      ) {
         let flagged = 0;
         for (let i = 0; i < this.result.points.length; i++) {
-          const p = anom.per_point_outlier_prob[i];
-          const iso = anom.per_point_isolation_score[i];
+          const pRaw = anom.per_point_outlier_prob[i];
+          const isoRaw = anom.per_point_isolation_score[i];
+          const sigRaw = anom.per_point_sigma[i];
+          const p = Number.isFinite(pRaw) ? pRaw : 0;
+          const iso = Number.isFinite(isoRaw) ? isoRaw : 0;
+          const sig = Number.isFinite(sigRaw) ? sigRaw : 0;
           this.result.points[i].bayesian_outlier_prob = p;
           this.result.points[i].isolation_score = iso;
-          this.result.points[i].sigma_deviation = anom.per_point_sigma[i];
+          this.result.points[i].sigma_deviation = sig;
           const fl = p >= 0.5 || iso >= 0.68;
           this.result.points[i].is_flagged_anomaly = fl;
           if (fl) flagged++;
         }
-        this.result.top_anomalies = anom.top_anomalies;
+        this.result.top_anomalies = Array.isArray(anom.top_anomalies) ? anom.top_anomalies : [];
         this.result.flagged_anomaly_count = flagged;
-        this.result.outlier_prior = this.outlierPrior;
+        this.result.outlier_prior = prior;
       }
       this.renderKpis();
       this.renderAnomalyTable();
       this.redrawAll();
-      this.statusTextEl.textContent = `Updated Bayesian outlier prior (eps_out = ${this.outlierPrior.toFixed(2)}) in ${anom.elapsed_ms.toFixed(1)} ms, ${anom.flagged_count} flagged`;
+      const elapsed = Number.isFinite(anom.elapsed_ms) ? anom.elapsed_ms.toFixed(1) : '0.0';
+      if (this.statusTextEl) {
+        this.statusTextEl.textContent = `Updated Bayesian outlier prior (eps_out = ${prior.toFixed(2)}) in ${elapsed} ms, ${anom.flagged_count ?? 0} flagged`;
+      }
     } catch {
       if (ctrl.signal.aborted || seq !== this.anomReqSeq) return;
       // ignore transient slider error
@@ -946,76 +1108,90 @@ export class MlPhaseSpaceModal {
       this.opts.onNotify?.('Run ML analysis first', 'No cluster result available yet');
       return;
     }
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/ml/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           result: this.result,
         }),
       });
+      if (ctrl.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const text = await resp.text();
+      if (ctrl.signal.aborted) return;
       const blob = new Blob([text], {
         type: format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8',
       });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = format === 'csv' ? 'halosight_ml_phase_space.csv' : 'halosight_ml_phase_space_apj.tex';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const filename = format === 'csv' ? 'halosight_ml_phase_space.csv' : 'halosight_ml_phase_space_apj.tex';
+      triggerBlobDownload(blob, filename);
       this.opts.onNotify?.(
         format === 'csv' ? 'Exported ML Phase-Space CSV' : 'Exported ApJ LaTeX deluxetable*',
         `${this.result.chosen_k} clusters, ${this.result.n_samples} cells`,
       );
     } catch (err) {
+      if (ctrl.signal.aborted) return;
       this.opts.onNotify?.('Export failed', err instanceof Error ? err.message : 'Unknown error');
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private highlightClusterIn3d(cluster: ClusterAstrophysicsSummary): void {
     const obj = this.opts.getActiveObject?.() ?? store.get().activeObject;
     const toKpc = obj ? (obj.unit === 'Mpc' ? 1000 : obj.unit === 'pc' ? 0.001 : 1) : 1;
-    const ctx = obj
-      ? {
-          objectId: obj.id,
-          scale: obj.scale,
-          suite: obj.suite,
-          boxSizeKpc: obj.boxSize * toKpc,
-        }
-      : undefined;
+    const boxSizeKpc = obj && Number.isFinite(obj.boxSize) && obj.boxSize > 0 ? obj.boxSize * toKpc : undefined;
+    const ctx =
+      obj && boxSizeKpc !== undefined
+        ? {
+            objectId: obj.id,
+            scale: obj.scale,
+            suite: obj.suite,
+            boxSizeKpc,
+          }
+        : undefined;
+
+    const validHull = Array.isArray(cluster.hull_nh_t)
+      ? cluster.hull_nh_t.filter((v): v is [number, number] => Array.isArray(v) && Number.isFinite(v[0]) && Number.isFinite(v[1]))
+      : [];
+    const box = Array.isArray(cluster.phase_box_nh_t) ? cluster.phase_box_nh_t : [];
+    const hasValidBox = box.length === 4 && box.every((n) => Number.isFinite(n));
+    if (validHull.length < 3 && !hasValidBox) {
+      this.opts.onNotify?.('Cannot highlight cluster in 3D', 'Cluster phase-space bounds are incomplete');
+      return;
+    }
 
     selectionStore.setCombineMode('new');
-    const usePoly = cluster.hull_nh_t && cluster.hull_nh_t.length >= 3;
-    const [xMin, xMax, yMin, yMax] = cluster.phase_box_nh_t;
     const label = cluster.is_noise
       ? 'ML Outliers'
       : `ML C${cluster.cluster_id + 1}: ${cluster.phase_label}`;
 
-    if (usePoly) {
+    if (validHull.length >= 3) {
       selectionStore.addPredicateBrush(
         {
           kind: 'polygon2d',
           x_field: 'log10_nh',
           y_field: 'log10_t',
-          vertices: cluster.hull_nh_t,
+          vertices: validHull,
         },
         { name: label, origin: 'phase', context: ctx },
       );
     } else {
+      const [xMin, xMax, yMin, yMax] = box;
       selectionStore.addPredicateBrush(
         {
           kind: 'box2d',
           x_field: 'log10_nh',
           y_field: 'log10_t',
-          x_min: xMin,
-          x_max: xMax,
-          y_min: yMin,
-          y_max: yMax,
+          x_min: Math.min(xMin, xMax),
+          x_max: Math.max(xMin, xMax),
+          y_min: Math.min(yMin, yMax),
+          y_max: Math.max(yMin, yMax),
         },
         { name: label, origin: 'phase', context: ctx },
       );
@@ -1023,12 +1199,12 @@ export class MlPhaseSpaceModal {
     selectionStore.setHighlight3dMode('dim');
     this.highlighted3dClusterId = cluster.cluster_id;
     this.selectedClusterId = cluster.cluster_id;
-    this.clear3dBtnEl.hidden = false;
+    if (this.clear3dBtnEl) this.clear3dBtnEl.hidden = false;
     this.renderClusterTable();
     this.drawScatter();
     this.opts.onNotify?.(
       `Highlighted ${label} in 3D`,
-      `f_M = ${(cluster.mass_fraction * 100).toFixed(1)}%, log T = ${cluster.median_log10_t.toFixed(2)}`,
+      `f_M = ${fmtPct(cluster.mass_fraction, 1)}, log T = ${fmtNum(cluster.median_log10_t, 2)}`,
     );
   }
 
@@ -1037,14 +1213,20 @@ export class MlPhaseSpaceModal {
     this.renderAnomalyTable();
     this.drawScatter();
 
+    if (!Number.isFinite(anom.x_kpc) || !Number.isFinite(anom.y_kpc) || !Number.isFinite(anom.z_kpc)) {
+      this.opts.onNotify?.('Cannot focus anomaly in 3D', 'Anomaly coordinates are not finite');
+      return;
+    }
+
     // Compute normalized impact parameter & orientation to aim 3D sightline through anomaly
-    const rvir = Math.max(1.0, this.result?.rvir_kpc ?? 200.0);
+    const rawRvir = this.result?.rvir_kpc;
+    const rvir = typeof rawRvir === 'number' && Number.isFinite(rawRvir) && rawRvir > 0 ? rawRvir : 200.0;
     const halfBox = rvir * 1.1;
     const bKpc = Math.hypot(anom.x_kpc, anom.y_kpc);
-    const impactB = Math.max(0.02, Math.min(0.95, bKpc / halfBox));
+    const impactB = clampFinite(bKpc / halfBox, 0.02, 0.95, 0.25);
     const azDeg = ((Math.atan2(anom.y_kpc, anom.x_kpc) * 180) / Math.PI + 360) % 360;
     const r3d = Math.max(1e-3, Math.hypot(anom.x_kpc, anom.y_kpc, anom.z_kpc));
-    const incDeg = Math.max(5, Math.min(175, (Math.acos(Math.max(-1, Math.min(1, anom.z_kpc / r3d))) * 180) / Math.PI));
+    const incDeg = clampFinite((Math.acos(clampFinite(anom.z_kpc / r3d, -1, 1, 0)) * 180) / Math.PI, 5, 175, 90);
 
     store.updateRay({
       impactB: Number(impactB.toFixed(3)),
@@ -1054,48 +1236,56 @@ export class MlPhaseSpaceModal {
     });
 
     // Also highlight a tight phase-space box around the anomaly in 3D selection
-    const obj = this.opts.getActiveObject?.() ?? store.get().activeObject;
-    const toKpc = obj ? (obj.unit === 'Mpc' ? 1000 : obj.unit === 'pc' ? 0.001 : 1) : 1;
-    selectionStore.setCombineMode('new');
-    selectionStore.addPredicateBrush(
-      {
-        kind: 'box2d',
-        x_field: 'log10_nh',
-        y_field: 'log10_t',
-        x_min: anom.log10_nh - 0.35,
-        x_max: anom.log10_nh + 0.35,
-        y_min: anom.log10_t - 0.35,
-        y_max: anom.log10_t + 0.35,
-      },
-      {
-        name: `Anomaly #${anom.rank}: ${anom.reason_tag}`,
-        origin: 'phase',
-        context: obj
-          ? { objectId: obj.id, scale: obj.scale, suite: obj.suite, boxSizeKpc: obj.boxSize * toKpc }
-          : undefined,
-      },
-    );
-    this.clear3dBtnEl.hidden = false;
+    if (Number.isFinite(anom.log10_nh) && Number.isFinite(anom.log10_t)) {
+      const obj = this.opts.getActiveObject?.() ?? store.get().activeObject;
+      const toKpc = obj ? (obj.unit === 'Mpc' ? 1000 : obj.unit === 'pc' ? 0.001 : 1) : 1;
+      const boxSizeKpc = obj && Number.isFinite(obj.boxSize) && obj.boxSize > 0 ? obj.boxSize * toKpc : undefined;
+      selectionStore.setCombineMode('new');
+      selectionStore.addPredicateBrush(
+        {
+          kind: 'box2d',
+          x_field: 'log10_nh',
+          y_field: 'log10_t',
+          x_min: anom.log10_nh - 0.35,
+          x_max: anom.log10_nh + 0.35,
+          y_min: anom.log10_t - 0.35,
+          y_max: anom.log10_t + 0.35,
+        },
+        {
+          name: `Anomaly #${anom.rank}: ${anom.reason_tag}`,
+          origin: 'phase',
+          context:
+            obj && boxSizeKpc !== undefined
+              ? { objectId: obj.id, scale: obj.scale, suite: obj.suite, boxSizeKpc }
+              : undefined,
+        },
+      );
+      if (this.clear3dBtnEl) this.clear3dBtnEl.hidden = false;
+    }
     this.opts.onNotify?.(
       `Focused Anomaly #${anom.rank} in 3D`,
-      `(${anom.x_kpc.toFixed(1)}, ${anom.y_kpc.toFixed(1)}, ${anom.z_kpc.toFixed(1)}) kpc, p_out = ${anom.bayesian_outlier_prob.toFixed(3)}`,
+      `(${fmtNum(anom.x_kpc, 1)}, ${fmtNum(anom.y_kpc, 1)}, ${fmtNum(anom.z_kpc, 1)}) kpc, p_out = ${fmtNum(anom.bayesian_outlier_prob, 3)}`,
     );
   }
 
   private renderKpis(): void {
     const r = this.result;
+    if (!this.kpiStripEl) return;
     if (!r) {
       this.kpiStripEl.innerHTML = '';
       return;
     }
-    const var2 = (r.pca.cumulative_variance_ratio[1] ?? r.pca.cumulative_variance_ratio[0] ?? 0) * 100;
-    const maxP = r.top_anomalies[0]?.bayesian_outlier_prob ?? 0;
+    const cumVar = Array.isArray(r.pca?.cumulative_variance_ratio) ? r.pca.cumulative_variance_ratio : [];
+    const var2Raw = cumVar[1] ?? cumVar[0] ?? NaN;
+    const var2Str = Number.isFinite(var2Raw) ? `${(var2Raw * 100).toFixed(1)}%` : 'N/A';
+    const topAnom = Array.isArray(r.top_anomalies) ? r.top_anomalies[0] : undefined;
+    const maxP = topAnom ? topAnom.bayesian_outlier_prob : 0;
     const algoMetricHtml =
       r.algorithm === 'dbscan'
-        ? `<span class="mlps-kpi-val mono">${formatMathHtml(`$\\epsilon = ${r.dbscan_eps.toFixed(2)}$`)}, ${r.dbscan_noise_count} noise</span>`
+        ? `<span class="mlps-kpi-val mono">${formatMathHtml(`$\\epsilon = ${fmtNum(r.dbscan_eps, 2)}$`)}, ${r.dbscan_noise_count ?? 0} noise</span>`
         : r.algorithm === 'gmm'
-          ? `<span class="mlps-kpi-val mono">BIC ${r.gmm_bic.toFixed(0)}, opt k=${r.optimal_k_bic}</span>`
-          : `<span class="mlps-kpi-val mono">CH ${r.calinski_harabasz.toFixed(0)}, opt k=${r.optimal_k_silhouette}</span>`;
+          ? `<span class="mlps-kpi-val mono">BIC ${fmtNum(r.gmm_bic, 0)}, opt k=${r.optimal_k_bic ?? 'N/A'}</span>`
+          : `<span class="mlps-kpi-val mono">CH ${fmtNum(r.calinski_harabasz, 0)}, opt k=${r.optimal_k_silhouette ?? 'N/A'}</span>`;
 
     this.kpiStripEl.innerHTML = `
       <div class="mlps-kpi">
@@ -1104,7 +1294,7 @@ export class MlPhaseSpaceModal {
       </div>
       <div class="mlps-kpi">
         <span class="mlps-kpi-lbl">Clusters &amp; Silhouette</span>
-        <span class="mlps-kpi-val mono">k = ${r.chosen_k}, S = ${r.silhouette_score.toFixed(3)}</span>
+        <span class="mlps-kpi-val mono">k = ${r.chosen_k ?? 0}, S = ${fmtNum(r.silhouette_score, 3)}</span>
       </div>
       <div class="mlps-kpi">
         <span class="mlps-kpi-lbl">Model Criterion</span>
@@ -1112,30 +1302,36 @@ export class MlPhaseSpaceModal {
       </div>
       <div class="mlps-kpi">
         <span class="mlps-kpi-lbl">PCA PC1+PC2 Variance</span>
-        <span class="mlps-kpi-val mono">${var2.toFixed(1)}%</span>
+        <span class="mlps-kpi-val mono">${var2Str}</span>
       </div>
       <div class="mlps-kpi mlps-kpi-warn">
         <span class="mlps-kpi-lbl">Bayesian Outliers</span>
-        <span class="mlps-kpi-val mono">${r.flagged_anomaly_count} flagged, max ${formatMathHtml(`$p_{\\rm out} = ${maxP.toFixed(3)}$`)}</span>
+        <span class="mlps-kpi-val mono">${r.flagged_anomaly_count ?? 0} flagged, max ${formatMathHtml(`$p_{\\rm out} = ${fmtNum(maxP, 3)}$`)}</span>
       </div>
     `;
   }
 
   private renderClusterTable(): void {
     const r = this.result;
+    if (!this.clusterTbodyEl) return;
     if (!r) {
       this.clusterTbodyEl.innerHTML = '<tr><td colspan="8" class="mlps-empty">Running clustering...</td></tr>';
       return;
     }
+    const clusters = Array.isArray(r.clusters) ? r.clusters : [];
+    if (clusters.length === 0) {
+      this.clusterTbodyEl.innerHTML = '<tr><td colspan="8" class="mlps-empty">No clusters returned.</td></tr>';
+      return;
+    }
     const light = isLightTheme();
-    this.clusterTbodyEl.innerHTML = r.clusters
+    this.clusterTbodyEl.innerHTML = clusters
       .map((c) => {
         const col = clusterColor(c.cluster_id, light);
         const idTag = c.is_noise ? 'Noise' : `C${c.cluster_id + 1}`;
         const isSel = this.selectedClusterId === c.cluster_id;
         const isHi3d = this.highlighted3dClusterId === c.cluster_id;
         return `
-          <tr class="mlps-row ${isSel ? 'selected' : ''}" data-cluster-row="${c.cluster_id}">
+          <tr class="mlps-row ${isSel ? 'selected' : ''}" data-cluster-row="${c.cluster_id}" tabindex="0" aria-selected="${isSel}">
             <td>
               <span class="mlps-cluster-cell">
                 <span class="mlps-swatch" style="background:${col}"></span>
@@ -1143,14 +1339,14 @@ export class MlPhaseSpaceModal {
                 <span class="mlps-phase-name">${escapeHtml(c.phase_label)}</span>
               </span>
             </td>
-            <td class="num mono">${c.count}</td>
-            <td class="num mono">${(c.mass_fraction * 100).toFixed(1)}%</td>
+            <td class="num mono">${c.count ?? 0}</td>
+            <td class="num mono">${fmtPct(c.mass_fraction, 1)}</td>
             <td class="num mono">${fmtNum(c.median_log10_nh, 2)}</td>
             <td class="num mono">${fmtNum(c.median_log10_t, 2)}</td>
             <td class="num mono">${fmtNum(c.median_z_zsun, 2)}</td>
             <td class="num mono">${fmtSigned(c.median_vr_kms, 0)}</td>
             <td class="act">
-              <button type="button" class="mlps-btn-3d ${isHi3d ? 'active' : ''}" data-hi3d="${c.cluster_id}">
+              <button type="button" class="mlps-btn-3d ${isHi3d ? 'active' : ''}" data-hi3d="${c.cluster_id}" aria-pressed="${isHi3d}">
                 ${isHi3d ? 'Highlighted' : 'Highlight 3D'}
               </button>
             </td>
@@ -1160,13 +1356,24 @@ export class MlPhaseSpaceModal {
       .join('');
 
     this.clusterTbodyEl.querySelectorAll<HTMLTableRowElement>('[data-cluster-row]').forEach((row) => {
-      row.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement).closest('button')) return;
+      const toggleRow = () => {
         const cid = Number(row.dataset.clusterRow);
+        if (!Number.isFinite(cid)) return;
         uisfx.play('click');
         this.selectedClusterId = this.selectedClusterId === cid ? null : cid;
         this.renderClusterTable();
         this.drawScatter();
+      };
+      row.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement | null)?.closest?.('button')) return;
+        toggleRow();
+      });
+      row.addEventListener('keydown', (e) => {
+        if ((e.target as HTMLElement | null)?.closest?.('button')) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleRow();
+        }
       });
     });
 
@@ -1174,7 +1381,8 @@ export class MlPhaseSpaceModal {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const cid = Number(btn.dataset.hi3d);
-        const cluster = r.clusters.find((c) => c.cluster_id === cid);
+        if (!Number.isFinite(cid)) return;
+        const cluster = clusters.find((c) => c.cluster_id === cid);
         if (cluster) {
           uisfx.play('select');
           this.highlightClusterIn3d(cluster);
@@ -1184,7 +1392,9 @@ export class MlPhaseSpaceModal {
   }
 
   private renderAnomalyTable(): void {
-    const anomalies = this.anomalyResult?.top_anomalies ?? this.result?.top_anomalies ?? [];
+    if (!this.anomalyTbodyEl) return;
+    const rawAnoms = this.anomalyResult?.top_anomalies ?? this.result?.top_anomalies ?? [];
+    const anomalies = Array.isArray(rawAnoms) ? rawAnoms : [];
     if (anomalies.length === 0) {
       this.anomalyTbodyEl.innerHTML = '<tr><td colspan="7" class="mlps-empty">No ranked anomalies yet.</td></tr>';
       return;
@@ -1193,22 +1403,23 @@ export class MlPhaseSpaceModal {
       .slice(0, 20)
       .map((a) => {
         const isSel = this.selectedAnomalyIdx === a.sample_idx;
+        const prob = Number.isFinite(a.bayesian_outlier_prob) ? a.bayesian_outlier_prob : 0;
         const sevClass =
-          a.bayesian_outlier_prob >= 0.8
+          prob >= 0.8
             ? 'mlps-prob-hi'
-            : a.bayesian_outlier_prob >= 0.5
+            : prob >= 0.5
               ? 'mlps-prob-med'
               : 'mlps-prob-lo';
         return `
-          <tr class="mlps-row ${isSel ? 'selected' : ''}" data-anom-row="${a.sample_idx}">
+          <tr class="mlps-row ${isSel ? 'selected' : ''}" data-anom-row="${a.sample_idx}" tabindex="0" aria-selected="${isSel}">
             <td class="mono">#${a.rank}</td>
             <td>
               <span class="mlps-reason-pill">${escapeHtml(a.reason_tag)}</span>
             </td>
-            <td class="num mono"><span class="mlps-prob-pill ${sevClass}">${a.bayesian_outlier_prob.toFixed(3)}</span></td>
-            <td class="num mono">${a.isolation_score.toFixed(3)}</td>
-            <td class="num mono">${a.sigma_deviation.toFixed(1)}</td>
-            <td class="num mono mlps-pos-cell">(${a.x_kpc.toFixed(0)}, ${a.y_kpc.toFixed(0)}, ${a.z_kpc.toFixed(0)})</td>
+            <td class="num mono"><span class="mlps-prob-pill ${sevClass}">${fmtNum(a.bayesian_outlier_prob, 3)}</span></td>
+            <td class="num mono">${fmtNum(a.isolation_score, 3)}</td>
+            <td class="num mono">${fmtNum(a.sigma_deviation, 1)}</td>
+            <td class="num mono mlps-pos-cell">(${fmtNum(a.x_kpc, 0)}, ${fmtNum(a.y_kpc, 0)}, ${fmtNum(a.z_kpc, 0)})</td>
             <td class="act">
               <button type="button" class="mlps-btn-3d" data-focus-anom="${a.sample_idx}">Focus 3D</button>
             </td>
@@ -1218,13 +1429,24 @@ export class MlPhaseSpaceModal {
       .join('');
 
     this.anomalyTbodyEl.querySelectorAll<HTMLTableRowElement>('[data-anom-row]').forEach((row) => {
-      row.addEventListener('click', (e) => {
-        if ((e.target as HTMLElement).closest('button')) return;
+      const toggleRow = () => {
         const idx = Number(row.dataset.anomRow);
+        if (!Number.isFinite(idx)) return;
         uisfx.play('click');
         this.selectedAnomalyIdx = this.selectedAnomalyIdx === idx ? null : idx;
         this.renderAnomalyTable();
         this.drawScatter();
+      };
+      row.addEventListener('click', (e) => {
+        if ((e.target as HTMLElement | null)?.closest?.('button')) return;
+        toggleRow();
+      });
+      row.addEventListener('keydown', (e) => {
+        if ((e.target as HTMLElement | null)?.closest?.('button')) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggleRow();
+        }
       });
     });
 
@@ -1232,6 +1454,7 @@ export class MlPhaseSpaceModal {
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         const idx = Number(btn.dataset.focusAnom);
+        if (!Number.isFinite(idx)) return;
         const rec = anomalies.find((a) => a.sample_idx === idx);
         if (rec) {
           uisfx.play('select');
@@ -1260,8 +1483,12 @@ export class MlPhaseSpaceModal {
   }
 
   private hitTestScatter(clientX: number, clientY: number): number | null {
-    if (!this.result) return null;
+    if (!this.result || !Array.isArray(this.result.points) || !this.scatterCanvas) return null;
+    if (!Number.isFinite(clientX) || !Number.isFinite(clientY)) return null;
     const rect = this.scatterCanvas.getBoundingClientRect();
+    if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+      return null;
+    }
     const mx = clientX - rect.left;
     const my = clientY - rect.top;
     const b = this.scatterBounds;
@@ -1274,6 +1501,7 @@ export class MlPhaseSpaceModal {
     const ySpan = Math.max(1e-6, b.yMax - b.yMin);
     for (let i = 0; i < this.result.points.length; i++) {
       const [vx, vy] = this.pointCoords(this.result.points[i]);
+      if (!Number.isFinite(vx) || !Number.isFinite(vy)) continue;
       const px = b.padL + ((vx - b.xMin) / xSpan) * b.plotW;
       const py = b.padT + (1 - (vy - b.yMin) / ySpan) * b.plotH;
       const d2 = (px - mx) * (px - mx) + (py - my) * (py - my);
@@ -1286,28 +1514,34 @@ export class MlPhaseSpaceModal {
   }
 
   private updateHoverReadout(): void {
-    if (!this.result || this.hoveredPointIdx === null) {
+    if (!this.hoverBarEl) return;
+    if (!this.result || !Array.isArray(this.result.points) || this.hoveredPointIdx === null) {
       this.hoverBarEl.textContent =
         'Hover any gas parcel to inspect phase coordinates, cluster membership, and Bayesian outlier probability.';
       return;
     }
     const pt = this.result.points[this.hoveredPointIdx];
     if (!pt) return;
-    const cl = this.result.clusters.find((c) => c.cluster_id === pt.cluster_id);
+    const clusters = Array.isArray(this.result.clusters) ? this.result.clusters : [];
+    const cl = clusters.find((c) => c.cluster_id === pt.cluster_id);
     const cidLabel = pt.cluster_id < 0 ? 'Noise' : `C${pt.cluster_id + 1}`;
     const phase = cl ? cl.phase_label : 'Phase Parcel';
     this.hoverBarEl.innerHTML = formatMathHtml(
-      `${cidLabel} (${escapeHtml(phase)}), $\\log n_{\\rm H} = ${pt.log10_nh.toFixed(2)}$, $\\log T = ${pt.log10_t.toFixed(2)}$, $Z = ${pt.z_zsun.toFixed(2)}\\,Z_\\odot$, $v_r = ${fmtSigned(pt.vr_kms, 0)}\\,\\mathrm{km\\,s^{-1}}$, $p_{\\rm out} = ${pt.bayesian_outlier_prob.toFixed(3)}$, $s_{\\rm iso} = ${pt.isolation_score.toFixed(3)}$`,
+      `${cidLabel} (${phase}), $\\log n_{\\rm H} = ${fmtNum(pt.log10_nh, 2)}$, $\\log T = ${fmtNum(pt.log10_t, 2)}$, $Z = ${fmtNum(pt.z_zsun, 2)}\\,Z_\\odot$, $v_r = ${fmtSigned(pt.vr_kms, 0)}\\,\\mathrm{km\\,s^{-1}}$, $p_{\\rm out} = ${fmtNum(pt.bayesian_outlier_prob, 3)}$, $s_{\\rm iso} = ${fmtNum(pt.isolation_score, 3)}$`,
     );
   }
 
   private sizeCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+    if (!canvas) return null;
     const parent = canvas.parentElement;
     if (!parent) return null;
     const rect = parent.getBoundingClientRect();
-    const w = Math.max(240, Math.floor(rect.width));
-    const h = Math.max(180, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rawW = Number.isFinite(rect.width) ? rect.width : 240;
+    const rawH = Number.isFinite(rect.height) ? rect.height : 180;
+    const w = Math.max(240, Math.floor(rawW));
+    const h = Math.max(180, Math.floor(rawH));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = clampFinite(rawDpr || 1, 1, 2, 1);
     const targetW = Math.round(w * dpr);
     const targetH = Math.round(h * dpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -1342,11 +1576,16 @@ export class MlPhaseSpaceModal {
     ctx.fillRect(0, 0, w, h);
 
     const r = this.result;
-    if (!r || r.points.length === 0) {
+    if (!r || !Array.isArray(r.points) || r.points.length === 0) {
       ctx.fillStyle = textMuted;
       ctx.font = `500 12px ${UI_SANS}`;
       ctx.textAlign = 'center';
-      ctx.fillText(this.loading ? 'Computing phase-space embedding...' : 'No data loaded', w * 0.5, h * 0.5);
+      const emptyLabel = this.loading
+        ? 'Computing phase-space embedding...'
+        : this.errorMsg
+          ? `Analysis unavailable: ${this.errorMsg}`
+          : 'No data loaded';
+      ctx.fillText(emptyLabel, w * 0.5, h * 0.5);
       return;
     }
 
@@ -1363,10 +1602,18 @@ export class MlPhaseSpaceModal {
     let yMax = -Infinity;
     for (const pt of r.points) {
       const [vx, vy] = this.pointCoords(pt);
+      if (!Number.isFinite(vx) || !Number.isFinite(vy)) continue;
       if (vx < xMin) xMin = vx;
       if (vx > xMax) xMax = vx;
       if (vy < yMin) yMin = vy;
       if (vy > yMax) yMax = vy;
+    }
+    if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || !Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+      ctx.fillStyle = textMuted;
+      ctx.font = `500 12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No finite phase-space coordinates', w * 0.5, h * 0.5);
+      return;
     }
     const xPad = Math.max(0.25, (xMax - xMin) * 0.08);
     const yPad = Math.max(0.25, (yMax - yMin) * 0.08);
@@ -1419,15 +1666,19 @@ export class MlPhaseSpaceModal {
     ctx.rect(padL, padT, plotW, plotH);
     ctx.clip();
 
+    const clusters = Array.isArray(r.clusters) ? r.clusters : [];
+
     // 1. Cluster convex hulls
-    for (const c of r.clusters) {
+    for (const c of clusters) {
       if (c.is_noise) continue;
       const hull = this.clusterHull(c);
-      if (hull.length < 3) continue;
+      if (!Array.isArray(hull) || hull.length < 3) continue;
+      const validPts = hull.filter((p): p is [number, number] => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+      if (validPts.length < 3) continue;
       const col = clusterColor(c.cluster_id, light);
       const dimmed = this.selectedClusterId !== null && this.selectedClusterId !== c.cluster_id;
       ctx.beginPath();
-      hull.forEach(([hx, hy], idx) => {
+      validPts.forEach(([hx, hy], idx) => {
         const px = toX(hx);
         const py = toY(hy);
         if (idx === 0) ctx.moveTo(px, py);
@@ -1444,6 +1695,7 @@ export class MlPhaseSpaceModal {
     // 2. Gas cell scatter points
     for (const pt of r.points) {
       const [vx, vy] = this.pointCoords(pt);
+      if (!Number.isFinite(vx) || !Number.isFinite(vy)) continue;
       const px = toX(vx);
       const py = toY(vy);
       const col = clusterColor(pt.cluster_id, light);
@@ -1465,20 +1717,24 @@ export class MlPhaseSpaceModal {
     }
 
     // 3. Optional PCA feature loading arrows overlay in PCA view
-    if (this.embeddingView === 'pca' && this.showBiplotArrows && r.pca.loadings.length > 0) {
+    const loadings = Array.isArray(r.pca?.loadings) ? r.pca.loadings : [];
+    if (this.embeddingView === 'pca' && this.showBiplotArrows && loadings.length > 0) {
       const ox = toX(0);
       const oy = toY(0);
       const arrowScale = Math.min(plotW, plotH) * 0.28;
-      const maxLen = Math.max(
-        0.1,
-        ...r.pca.loadings.map((l) => Math.hypot(l.pc1, l.pc2)),
-      );
+      let maxLen = 0.1;
+      for (const l of loadings) {
+        if (!Number.isFinite(l.pc1) || !Number.isFinite(l.pc2)) continue;
+        const norm = Math.hypot(l.pc1, l.pc2);
+        if (norm > maxLen) maxLen = norm;
+      }
       const arrowCol = light ? 'rgba(154,101,8,0.82)' : 'rgba(242,207,128,0.84)';
       ctx.strokeStyle = arrowCol;
       ctx.fillStyle = arrowCol;
       ctx.lineWidth = 1.3;
 
-      for (const l of r.pca.loadings) {
+      for (const l of loadings) {
+        if (!Number.isFinite(l.pc1) || !Number.isFinite(l.pc2)) continue;
         const dx = (l.pc1 / maxLen) * arrowScale;
         const dy = -(l.pc2 / maxLen) * arrowScale;
         const ex = ox + dx;
@@ -1510,9 +1766,11 @@ export class MlPhaseSpaceModal {
     }
 
     // 4. Cluster centroid badges
-    for (const c of r.clusters) {
+    for (const c of clusters) {
       if (c.is_noise) continue;
-      const [cx, cy] = this.clusterCentroid(c);
+      const cent = this.clusterCentroid(c);
+      if (!Array.isArray(cent) || !Number.isFinite(cent[0]) || !Number.isFinite(cent[1])) continue;
+      const [cx, cy] = cent;
       const px = toX(cx);
       const py = toY(cy);
       const col = clusterColor(c.cluster_id, light);
@@ -1521,7 +1779,7 @@ export class MlPhaseSpaceModal {
       ctx.strokeStyle = col;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
-      ctx.roundRect(px - 14, py - 9, 28, 18, 5);
+      drawRoundedRect(ctx, px - 14, py - 9, 28, 18, 5);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = textMain;
@@ -1536,17 +1794,19 @@ export class MlPhaseSpaceModal {
       const pt = r.points[this.selectedAnomalyIdx];
       if (pt) {
         const [vx, vy] = this.pointCoords(pt);
-        const px = toX(vx);
-        const py = toY(vy);
-        ctx.strokeStyle = anomalyColor;
-        ctx.lineWidth = 1.8;
-        ctx.beginPath();
-        ctx.arc(px, py, 10, 0, Math.PI * 2);
-        ctx.moveTo(px - 14, py);
-        ctx.lineTo(px + 14, py);
-        ctx.moveTo(px, py - 14);
-        ctx.lineTo(px, py + 14);
-        ctx.stroke();
+        if (Number.isFinite(vx) && Number.isFinite(vy)) {
+          const px = toX(vx);
+          const py = toY(vy);
+          ctx.strokeStyle = anomalyColor;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(px, py, 10, 0, Math.PI * 2);
+          ctx.moveTo(px - 14, py);
+          ctx.lineTo(px + 14, py);
+          ctx.moveTo(px, py - 14);
+          ctx.lineTo(px, py + 14);
+          ctx.stroke();
+        }
       }
     }
 
@@ -1555,21 +1815,24 @@ export class MlPhaseSpaceModal {
       const pt = r.points[this.hoveredPointIdx];
       if (pt) {
         const [vx, vy] = this.pointCoords(pt);
-        const px = toX(vx);
-        const py = toY(vy);
-        ctx.strokeStyle = textMain;
-        ctx.lineWidth = 1.8;
-        ctx.beginPath();
-        ctx.arc(px, py, 6.5, 0, Math.PI * 2);
-        ctx.stroke();
+        if (Number.isFinite(vx) && Number.isFinite(vy)) {
+          const px = toX(vx);
+          const py = toY(vy);
+          ctx.strokeStyle = textMain;
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.arc(px, py, 6.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
     }
 
     ctx.restore();
 
     // Axis titles using publication math (drawMathText native shorthand)
-    const pc1Pct = ((r.pca.explained_variance_ratio[0] ?? 0) * 100).toFixed(1);
-    const pc2Pct = ((r.pca.explained_variance_ratio[1] ?? 0) * 100).toFixed(1);
+    const evr = Array.isArray(r.pca?.explained_variance_ratio) ? r.pca.explained_variance_ratio : [];
+    const pc1Pct = Number.isFinite(evr[0]) ? (evr[0] * 100).toFixed(1) : '0.0';
+    const pc2Pct = Number.isFinite(evr[1]) ? (evr[1] * 100).toFixed(1) : '0.0';
     const xLabel =
       this.embeddingView === 'pca'
         ? `PC1 (${pc1Pct}% var)`
@@ -1612,7 +1875,7 @@ export class MlPhaseSpaceModal {
     const legX = padL + plotW - legW - 8;
     const legY = padT + 8;
     ctx.beginPath();
-    ctx.roundRect(legX, legY, legW, legH, 5);
+    drawRoundedRect(ctx, legX, legY, legW, legH, 5);
     ctx.fill();
     ctx.stroke();
 
@@ -1646,12 +1909,17 @@ export class MlPhaseSpaceModal {
       ctx.fillStyle = textMuted;
       ctx.font = `500 12px ${UI_SANS}`;
       ctx.textAlign = 'center';
-      ctx.fillText('Awaiting ML diagnostics...', w * 0.5, h * 0.5);
+      const emptyLabel = this.loading
+        ? 'Awaiting ML diagnostics...'
+        : this.errorMsg
+          ? 'Diagnostics unavailable'
+          : 'Awaiting ML diagnostics...';
+      ctx.fillText(emptyLabel, w * 0.5, h * 0.5);
       return;
     }
 
     if (this.diagTab === 'selection') {
-      if (r.algorithm === 'dbscan' && r.dbscan_k_distances.length > 1) {
+      if (r.algorithm === 'dbscan' && Array.isArray(r.dbscan_k_distances) && r.dbscan_k_distances.length > 1) {
         this.drawDbscanElbow(ctx, w, h, r, light);
       } else {
         this.drawKSweepCurve(ctx, w, h, r, light);
@@ -1671,7 +1939,14 @@ export class MlPhaseSpaceModal {
     light: boolean,
   ): void {
     const sweep = r.k_sweep;
-    if (sweep.length === 0) return;
+    const textMuted = light ? '#4b5563' : '#94a3b8';
+    if (!Array.isArray(sweep) || sweep.length === 0) {
+      ctx.fillStyle = textMuted;
+      ctx.font = `500 11px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No model-selection sweep data available', w * 0.5, h * 0.5);
+      return;
+    }
 
     const padL = 56;
     const padR = 54;
@@ -1683,7 +1958,6 @@ export class MlPhaseSpaceModal {
     const grid = light ? 'rgba(17,19,24,0.08)' : 'rgba(255,255,255,0.07)';
     const axis = light ? 'rgba(17,19,24,0.28)' : 'rgba(255,255,255,0.22)';
     const textMain = light ? '#111318' : '#f1f5f9';
-    const textMuted = light ? '#4b5563' : '#94a3b8';
     const primaryCol = light ? '#9a6508' : '#f59e0b';
     const secondaryCol = light ? '#0284c7' : '#38bdf8';
 
@@ -1691,20 +1965,47 @@ export class MlPhaseSpaceModal {
     const y1Vals = sweep.map((p) => (isGmm ? p.bic : p.silhouette));
     const y2Vals = sweep.map((p) => (isGmm ? p.aic : p.inertia));
 
-    const y1Min = Math.min(...y1Vals);
-    const y1Max = Math.max(...y1Vals);
+    let y1Min = Infinity;
+    let y1Max = -Infinity;
+    for (const v of y1Vals) {
+      if (!Number.isFinite(v)) continue;
+      if (v < y1Min) y1Min = v;
+      if (v > y1Max) y1Max = v;
+    }
+    let y2Min = Infinity;
+    let y2Max = -Infinity;
+    for (const v of y2Vals) {
+      if (!Number.isFinite(v)) continue;
+      if (v < y2Min) y2Min = v;
+      if (v > y2Max) y2Max = v;
+    }
+    let kMin = Infinity;
+    let kMax = -Infinity;
+    for (const p of sweep) {
+      if (!Number.isFinite(p.k)) continue;
+      if (p.k < kMin) kMin = p.k;
+      if (p.k > kMax) kMax = p.k;
+    }
+    if (
+      !Number.isFinite(y1Min) || !Number.isFinite(y1Max) ||
+      !Number.isFinite(y2Min) || !Number.isFinite(y2Max) ||
+      !Number.isFinite(kMin) || !Number.isFinite(kMax)
+    ) {
+      ctx.fillStyle = textMuted;
+      ctx.font = `500 11px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No finite model-selection values', w * 0.5, h * 0.5);
+      return;
+    }
+
     const y1Pad = Math.max(1e-3, (y1Max - y1Min) * 0.14);
     const y1Lo = y1Min - y1Pad;
     const y1Hi = y1Max + y1Pad;
 
-    const y2Min = Math.min(...y2Vals);
-    const y2Max = Math.max(...y2Vals);
     const y2Pad = Math.max(1e-3, (y2Max - y2Min) * 0.14);
     const y2Lo = y2Min - y2Pad;
     const y2Hi = y2Max + y2Pad;
 
-    const kMin = sweep[0].k;
-    const kMax = sweep[sweep.length - 1].k;
     const toX = (k: number) =>
       padL + ((k - kMin) / Math.max(1, kMax - kMin)) * plotW;
     const toY1 = (v: number) => padT + (1 - (v - y1Lo) / Math.max(1e-6, y1Hi - y1Lo)) * plotH;
@@ -1735,6 +2036,7 @@ export class MlPhaseSpaceModal {
     }
 
     for (const p of sweep) {
+      if (!Number.isFinite(p.k)) continue;
       const px = toX(p.k);
       ctx.strokeStyle = grid;
       ctx.beginPath();
@@ -1751,25 +2053,37 @@ export class MlPhaseSpaceModal {
     ctx.strokeRect(padL, padT, plotW, plotH);
 
     // Highlight active k vertical band
-    const activeX = toX(r.chosen_k);
-    ctx.strokeStyle = hexToRgba(primaryCol, 0.45);
-    ctx.setLineDash([4, 3]);
-    ctx.beginPath();
-    ctx.moveTo(activeX, padT);
-    ctx.lineTo(activeX, padT + plotH);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    if (Number.isFinite(r.chosen_k)) {
+      const activeX = toX(r.chosen_k);
+      ctx.strokeStyle = hexToRgba(primaryCol, 0.45);
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(activeX, padT);
+      ctx.lineTo(activeX, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
     // Secondary curve (AIC or Inertia)
     ctx.strokeStyle = secondaryCol;
     ctx.lineWidth = 1.8;
     ctx.setLineDash([5, 3]);
     ctx.beginPath();
+    let started = false;
     sweep.forEach((p, idx) => {
+      const v2 = y2Vals[idx];
+      if (!Number.isFinite(p.k) || !Number.isFinite(v2)) {
+        started = false;
+        return;
+      }
       const px = toX(p.k);
-      const py = toY2(y2Vals[idx]);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      const py = toY2(v2);
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
     ctx.setLineDash([]);
@@ -1778,19 +2092,31 @@ export class MlPhaseSpaceModal {
     ctx.strokeStyle = primaryCol;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
+    started = false;
     sweep.forEach((p, idx) => {
+      const v1 = y1Vals[idx];
+      if (!Number.isFinite(p.k) || !Number.isFinite(v1)) {
+        started = false;
+        return;
+      }
       const px = toX(p.k);
-      const py = toY1(y1Vals[idx]);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      const py = toY1(v1);
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
     // Points & optimal highlight
     const optK = isGmm ? r.optimal_k_bic : r.optimal_k_silhouette;
     sweep.forEach((p, idx) => {
+      const v1 = y1Vals[idx];
+      if (!Number.isFinite(p.k) || !Number.isFinite(v1)) return;
       const px = toX(p.k);
-      const py1 = toY1(y1Vals[idx]);
+      const py1 = toY1(v1);
       ctx.beginPath();
       ctx.arc(px, py1, p.k === optK ? 5.2 : 3.4, 0, Math.PI * 2);
       ctx.fillStyle = primaryCol;
@@ -1806,8 +2132,8 @@ export class MlPhaseSpaceModal {
     drawMathText(
       ctx,
       isGmm
-        ? `GMM BIC / AIC (opt k_BIC = ${r.optimal_k_bic})`
-        : `k-Means++ Curve (opt k* = ${r.optimal_k_silhouette})`,
+        ? `GMM BIC / AIC (opt k_BIC = ${r.optimal_k_bic ?? 'N/A'})`
+        : `k-Means++ Curve (opt k* = ${r.optimal_k_silhouette ?? 'N/A'})`,
       padL,
       13,
       { size: 10.5, weight: '600', color: textMain, align: 'left', baseline: 'middle' },
@@ -1843,6 +2169,7 @@ export class MlPhaseSpaceModal {
     light: boolean,
   ): void {
     const kd = r.dbscan_k_distances;
+    if (!Array.isArray(kd) || kd.length < 2) return;
     const padL = 52;
     const padR = 18;
     const padT = 28;
@@ -1858,7 +2185,11 @@ export class MlPhaseSpaceModal {
     const elbowCol = light ? '#b45309' : '#f59e0b';
 
     const yMin = 0;
-    const yMax = Math.max(1.0, kd[kd.length - 1] * 1.08);
+    let kdMax = 0;
+    for (const v of kd) {
+      if (Number.isFinite(v) && v > kdMax) kdMax = v;
+    }
+    const yMax = Math.max(1.0, kdMax * 1.08);
     const toX = (i: number) => padL + (i / Math.max(1, kd.length - 1)) * plotW;
     const toY = (v: number) => padT + (1 - (v - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
 
@@ -1884,39 +2215,51 @@ export class MlPhaseSpaceModal {
     ctx.strokeStyle = lineCol;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
+    let started = false;
     kd.forEach((v, idx) => {
+      if (!Number.isFinite(v)) {
+        started = false;
+        return;
+      }
       const px = toX(idx);
       const py = toY(v);
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      if (!started) {
+        ctx.moveTo(px, py);
+        started = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
     });
     ctx.stroke();
 
     // Automatic Kneedle elbow marker
-    const ex = toX(r.dbscan_elbow_index);
-    const ey = toY(r.dbscan_eps);
-    ctx.strokeStyle = elbowCol;
-    ctx.setLineDash([4, 3]);
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(padL, ey);
-    ctx.lineTo(padL + plotW, ey);
-    ctx.moveTo(ex, padT);
-    ctx.lineTo(ex, padT + plotH);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    if (Number.isFinite(r.dbscan_elbow_index) && Number.isFinite(r.dbscan_eps)) {
+      const elbowIdx = clampFinite(r.dbscan_elbow_index, 0, kd.length - 1, 0);
+      const ex = toX(elbowIdx);
+      const ey = toY(r.dbscan_eps);
+      ctx.strokeStyle = elbowCol;
+      ctx.setLineDash([4, 3]);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(padL, ey);
+      ctx.lineTo(padL + plotW, ey);
+      ctx.moveTo(ex, padT);
+      ctx.lineTo(ex, padT + plotH);
+      ctx.stroke();
+      ctx.setLineDash([]);
 
-    ctx.beginPath();
-    ctx.arc(ex, ey, 5.2, 0, Math.PI * 2);
-    ctx.fillStyle = elbowCol;
-    ctx.fill();
-    ctx.strokeStyle = textMain;
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(ex, ey, 5.2, 0, Math.PI * 2);
+      ctx.fillStyle = elbowCol;
+      ctx.fill();
+      ctx.strokeStyle = textMain;
+      ctx.lineWidth = 1.4;
+      ctx.stroke();
+    }
 
     drawMathText(
       ctx,
-      `DBSCAN Auto-Elbow (ε* = ${r.dbscan_eps.toFixed(2)}, MinPts = ${r.dbscan_min_pts}, Noise = ${r.dbscan_noise_count})`,
+      `DBSCAN Auto-Elbow (ε* = ${fmtNum(r.dbscan_eps, 2)}, MinPts = ${r.dbscan_min_pts ?? 0}, Noise = ${r.dbscan_noise_count ?? 0})`,
       padL,
       13,
       { size: 10.5, weight: '600', color: textMain, align: 'left', baseline: 'middle' },
@@ -1937,13 +2280,22 @@ export class MlPhaseSpaceModal {
     r: MlClusterResult,
     light: boolean,
   ): void {
-    const evr = r.pca.explained_variance_ratio;
-    const cum = r.pca.cumulative_variance_ratio;
+    const evr = Array.isArray(r.pca?.explained_variance_ratio) ? r.pca.explained_variance_ratio : [];
+    const cum = Array.isArray(r.pca?.cumulative_variance_ratio) ? r.pca.cumulative_variance_ratio : [];
+    const loadings = Array.isArray(r.pca?.loadings) ? r.pca.loadings : [];
     const textMain = light ? '#111318' : '#f1f5f9';
     const textMuted = light ? '#4b5563' : '#94a3b8';
     const axis = light ? 'rgba(17,19,24,0.24)' : 'rgba(255,255,255,0.20)';
     const barCol = light ? '#0284c7' : '#38bdf8';
     const cumCol = light ? '#9a6508' : '#f59e0b';
+
+    if (evr.length === 0 && loadings.length === 0) {
+      ctx.fillStyle = textMuted;
+      ctx.font = `500 11px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No PCA diagnostic data available', w * 0.5, h * 0.5);
+      return;
+    }
 
     // Split horizontally: Left = Scree Plot, Right = Unit-Circle Feature Loadings
     const midX = Math.floor(w * 0.52);
@@ -1963,7 +2315,8 @@ export class MlPhaseSpaceModal {
     ctx.font = `500 9.5px ${UI_MONO}`;
     for (let i = 0; i < nBars; i++) {
       const bx = padL + i * step + (step - barW) * 0.5;
-      const bh = evr[i] * sH;
+      const frac = clampFinite(evr[i], 0, 1, 0);
+      const bh = frac * sH;
       ctx.fillStyle = hexToRgba(barCol, 0.78);
       ctx.fillRect(bx, padT + sH - bh, barW, bh);
       ctx.fillStyle = textMuted;
@@ -1976,11 +2329,21 @@ export class MlPhaseSpaceModal {
     ctx.strokeStyle = cumCol;
     ctx.lineWidth = 2;
     ctx.beginPath();
+    let started = false;
     for (let i = 0; i < nBars; i++) {
+      const cVal = cum[i];
+      if (!Number.isFinite(cVal)) {
+        started = false;
+        continue;
+      }
       const cx = padL + (i + 0.5) * step;
-      const cy = padT + (1 - cum[i]) * sH;
-      if (i === 0) ctx.moveTo(cx, cy);
-      else ctx.lineTo(cx, cy);
+      const cy = padT + (1 - clampFinite(cVal, 0, 1, 0)) * sH;
+      if (!started) {
+        ctx.moveTo(cx, cy);
+        started = true;
+      } else {
+        ctx.lineTo(cx, cy);
+      }
     }
     ctx.stroke();
 
@@ -2016,8 +2379,14 @@ export class MlPhaseSpaceModal {
     ctx.lineTo(cx, cy + radius);
     ctx.stroke();
 
-    const maxNorm = Math.max(0.1, ...r.pca.loadings.map((l) => Math.hypot(l.pc1, l.pc2)));
-    for (const l of r.pca.loadings) {
+    let maxNorm = 0.1;
+    for (const l of loadings) {
+      if (!Number.isFinite(l.pc1) || !Number.isFinite(l.pc2)) continue;
+      const nrm = Math.hypot(l.pc1, l.pc2);
+      if (nrm > maxNorm) maxNorm = nrm;
+    }
+    for (const l of loadings) {
+      if (!Number.isFinite(l.pc1) || !Number.isFinite(l.pc2)) continue;
       const dx = (l.pc1 / maxNorm) * radius * 0.92;
       const dy = -(l.pc2 / maxNorm) * radius * 0.92;
       ctx.strokeStyle = cumCol;
@@ -2064,7 +2433,12 @@ export class MlPhaseSpaceModal {
     const bayesCol = light ? '#dc2626' : '#f43f5e';
     const isoCol = light ? '#0284c7' : '#38bdf8';
 
-    if (!anom || anom.prob_hist_counts.length === 0) {
+    if (
+      !anom ||
+      !Array.isArray(anom.prob_hist_counts) ||
+      !Array.isArray(anom.score_hist_counts) ||
+      anom.prob_hist_counts.length === 0
+    ) {
       ctx.fillStyle = textMuted;
       ctx.font = `500 11px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -2079,11 +2453,15 @@ export class MlPhaseSpaceModal {
     const plotW = Math.max(80, w - padL - padR);
     const plotH = Math.max(80, h - padT - padB);
     const nBins = anom.prob_hist_counts.length;
-    const maxLog = Math.max(
-      1,
-      ...anom.prob_hist_counts.map((c) => Math.log10(c + 1)),
-      ...anom.score_hist_counts.map((c) => Math.log10(c + 1)),
-    );
+    let maxLog = 1;
+    for (let b = 0; b < nBins; b++) {
+      const pc = Number.isFinite(anom.prob_hist_counts[b]) ? Math.max(0, anom.prob_hist_counts[b]) : 0;
+      const sc = Number.isFinite(anom.score_hist_counts[b]) ? Math.max(0, anom.score_hist_counts[b]) : 0;
+      const lp = Math.log10(pc + 1);
+      const ls = Math.log10(sc + 1);
+      if (lp > maxLog) maxLog = lp;
+      if (ls > maxLog) maxLog = ls;
+    }
 
     ctx.strokeStyle = grid;
     for (let i = 0; i <= 4; i++) {
@@ -2100,8 +2478,10 @@ export class MlPhaseSpaceModal {
     const binW = plotW / nBins;
     for (let b = 0; b < nBins; b++) {
       const x = padL + b * binW;
-      const hIso = (Math.log10(anom.score_hist_counts[b] + 1) / maxLog) * plotH;
-      const hBay = (Math.log10(anom.prob_hist_counts[b] + 1) / maxLog) * plotH;
+      const sc = Number.isFinite(anom.score_hist_counts[b]) ? Math.max(0, anom.score_hist_counts[b]) : 0;
+      const pc = Number.isFinite(anom.prob_hist_counts[b]) ? Math.max(0, anom.prob_hist_counts[b]) : 0;
+      const hIso = (Math.log10(sc + 1) / maxLog) * plotH;
+      const hBay = (Math.log10(pc + 1) / maxLog) * plotH;
 
       ctx.fillStyle = hexToRgba(isoCol, 0.42);
       ctx.fillRect(x + 1, padT + plotH - hIso, binW * 0.48, hIso);
@@ -2145,12 +2525,7 @@ export class MlPhaseSpaceModal {
 
   destroy(): void {
     this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this.unsubStore?.();
-    this.unsubStore = null;
+    this.dispose();
     this.el.remove();
   }
 }

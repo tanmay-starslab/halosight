@@ -7,6 +7,7 @@ import { drawMathText, formatMathHtml, measureMathText } from '../utils/mathForm
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { lockGlobalCursor, setElementCursor } from '../lib/cursorState';
 import { renderSkeletonCardStack } from '../lib/skeletonMarkup';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
@@ -241,6 +242,30 @@ function getThemeColors() {
       };
 }
 
+const VALID_MHD_SOURCES: ReadonlySet<string> = new Set<MhdSourceId>([
+  'demo_turbulent_dynamo',
+  'demo_icm_cluster',
+  'demo_burn_slab',
+  'active',
+]);
+const VALID_MHD_AXES: ReadonlySet<string> = new Set<MhdSliceAxis>(['z', 'y', 'x']);
+const VALID_MHD_OVERLAYS: ReadonlySet<string> = new Set<MhdOverlayId>([
+  'b_mag',
+  'plasma_beta',
+  'alfven_mach',
+  'current_density',
+]);
+const VALID_MHD_RM_BANDS: ReadonlySet<string> = new Set<MhdRmBandId>([
+  'vla_ls',
+  'meerkat_l',
+  'lofar_hba',
+  'ska_mid',
+]);
+const VALID_MHD_PANEL4_MODES: ReadonlySet<string> = new Set<MhdPanel4Mode>([
+  'radial',
+  'streamlines3d',
+]);
+
 function formatSci(val: number): string {
   if (!Number.isFinite(val)) return 'N/A';
   const a = Math.abs(val);
@@ -249,6 +274,27 @@ function formatSci(val: number): string {
   const exp = Math.floor(Math.log10(a));
   const mant = val / Math.pow(10, exp);
   return `${mant.toFixed(1)}e${exp}`;
+}
+
+function fmtFinite(val: unknown, digits: number, fallback = 'N/A'): string {
+  return typeof val === 'number' && Number.isFinite(val) ? val.toFixed(digits) : fallback;
+}
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function maxFinite(arrays: readonly (readonly number[] | undefined)[], floor: number): number {
+  let maxVal = floor;
+  for (const arr of arrays) {
+    if (!Array.isArray(arr)) continue;
+    for (let i = 0; i < arr.length; i += 1) {
+      const v = arr[i];
+      if (Number.isFinite(v) && v > maxVal) maxVal = v;
+    }
+  }
+  return maxVal;
 }
 
 export class MhdTopologyModal {
@@ -272,6 +318,7 @@ export class MhdTopologyModal {
   private orbitYaw = 0.62;
   private orbitPitch = 0.42;
   private isDragging3d = false;
+  private activePointerId: number | null = null;
   private lastDragX = 0;
   private lastDragY = 0;
 
@@ -291,6 +338,10 @@ export class MhdTopologyModal {
   private rmSeq = 0;
   private abortCtrl: AbortController | null = null;
   private rmAbortCtrl: AbortController | null = null;
+  private needsRefresh = false;
+  private needsRmRefresh = false;
+  private rafId: number | null = null;
+  private unbindBackdropClick: (() => void) | null = null;
 
   private statusEl!: HTMLElement;
   private kpiEl!: HTMLElement;
@@ -366,9 +417,9 @@ export class MhdTopologyModal {
               <option value="ska_mid">SKA-Mid (0.35-1.76 GHz)</option>
             </select>
             <div class="mhd-seg-group" role="group" aria-label="LIC slice plane">
-              <button type="button" class="mhd-seg-btn active" data-mhd-axis="z" data-cursor="pointer">XY</button>
-              <button type="button" class="mhd-seg-btn" data-mhd-axis="y" data-cursor="pointer">XZ</button>
-              <button type="button" class="mhd-seg-btn" data-mhd-axis="x" data-cursor="pointer">YZ</button>
+              <button type="button" class="mhd-seg-btn active" data-mhd-axis="z" data-cursor="pointer" aria-pressed="true">XY</button>
+              <button type="button" class="mhd-seg-btn" data-mhd-axis="y" data-cursor="pointer" aria-pressed="false">XZ</button>
+              <button type="button" class="mhd-seg-btn" data-mhd-axis="x" data-cursor="pointer" aria-pressed="false">YZ</button>
             </div>
             <button type="button" class="mhd-action-btn" data-mhd-csv data-cursor="pointer" data-tooltip="Export turbulence spectra, radial profile, and RM synthesis CSV">CSV</button>
             <button type="button" class="mhd-action-btn mhd-action-secondary" data-mhd-latex data-cursor="pointer" data-tooltip="Copy ApJ deluxetable LaTeX summary">ApJ LaTeX</button>
@@ -384,17 +435,17 @@ export class MhdTopologyModal {
               <div class="mhd-panel-title-row">
                 <span class="mhd-panel-title">${formatMathHtml('B-Field LIC Drapery Map')}</span>
                 <div class="mhd-seg-group mhd-seg-compact" role="group" aria-label="LIC scalar overlay">
-                  <button type="button" class="mhd-seg-btn active" data-mhd-overlay="b_mag" data-cursor="pointer">${formatMathHtml('|B|')}</button>
-                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="plasma_beta" data-cursor="pointer">${formatMathHtml('β')}</button>
-                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="alfven_mach" data-cursor="pointer">${formatMathHtml('$M_A$')}</button>
-                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="current_density" data-cursor="pointer">${formatMathHtml('$|J|$')}</button>
+                  <button type="button" class="mhd-seg-btn active" data-mhd-overlay="b_mag" data-cursor="pointer" aria-pressed="true">${formatMathHtml('|B|')}</button>
+                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="plasma_beta" data-cursor="pointer" aria-pressed="false">${formatMathHtml('β')}</button>
+                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="alfven_mach" data-cursor="pointer" aria-pressed="false">${formatMathHtml('$M_A$')}</button>
+                  <button type="button" class="mhd-seg-btn" data-mhd-overlay="current_density" data-cursor="pointer" aria-pressed="false">${formatMathHtml('$|J|$')}</button>
                 </div>
-                <button type="button" class="mhd-toggle-btn active" data-mhd-lines-toggle data-cursor="pointer" data-tooltip="Toggle projected 3D RK4 magnetic field lines">RK4 Lines</button>
+                <button type="button" class="mhd-toggle-btn active" data-mhd-lines-toggle data-cursor="pointer" aria-pressed="true" data-tooltip="Toggle projected 3D RK4 magnetic field lines">RK4 Lines</button>
               </div>
               <span class="mhd-panel-readout" data-mhd-lic-readout>Click map to probe sightline RM</span>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas role="img" class="mhd-canvas mhd-lic-canvas" data-mhd-lic-canvas data-cursor="crosshair" aria-label="Mhd Topology diagnostic plot"></canvas>
+              <canvas role="img" class="mhd-canvas mhd-lic-canvas" data-mhd-lic-canvas data-cursor="crosshair" aria-label="2D magnetic field LIC drapery map with clickable Faraday RM sightline"></canvas>
               <div data-mhd-skeleton="lic" style="position:absolute;inset:12px;display:flex;align-items:center;pointer-events:none;">${renderSkeletonCardStack({ label: 'Computing 2D LIC magnetic drapery map', cards: [{ titleWidth: 48, lineWidths: [82, 68], compact: true }] })}</div>
             </div>
           </section>
@@ -404,10 +455,10 @@ export class MhdTopologyModal {
               <div class="mhd-panel-title-row">
                 <span class="mhd-panel-title">${formatMathHtml('Faraday Depth Spectrum $|F(\\phi)|$, RM-CLEAN & RMTF')}</span>
               </div>
-              <span class="mhd-badge" data-mhd-rm-badge>Faraday-Thin</span>
+              <span class="mhd-badge" data-mhd-rm-badge aria-live="polite">Faraday-Thin</span>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas role="img" class="mhd-canvas" data-mhd-rm-canvas data-cursor="crosshair" aria-label="Mhd Topology diagnostic plot"></canvas>
+              <canvas role="img" class="mhd-canvas" data-mhd-rm-canvas data-cursor="crosshair" aria-label="Faraday depth spectrum, RM-CLEAN components, and RMTF plot"></canvas>
               <div data-mhd-skeleton="rm" style="position:absolute;inset:12px;display:flex;align-items:center;pointer-events:none;">${renderSkeletonCardStack({ label: 'Computing Faraday depth spectrum', cards: [{ titleWidth: 52, lineWidths: [80, 62], compact: true }] })}</div>
             </div>
           </section>
@@ -420,7 +471,7 @@ export class MhdTopologyModal {
               <span class="mhd-panel-readout" data-mhd-turb-meta>${formatMathHtml('Kolmogorov $k^{-5/3}$, Burgers $k^{-2}$')}</span>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas role="img" class="mhd-canvas" data-mhd-turb-canvas data-cursor="crosshair" aria-label="Mhd Topology diagnostic plot"></canvas>
+              <canvas role="img" class="mhd-canvas" data-mhd-turb-canvas data-cursor="crosshair" aria-label="MHD kinetic and magnetic turbulence power spectra plot"></canvas>
               <div data-mhd-skeleton="turb" style="position:absolute;inset:12px;display:flex;align-items:center;pointer-events:none;">${renderSkeletonCardStack({ label: 'Computing 3D FFT MHD power spectra', cards: [{ titleWidth: 50, lineWidths: [84, 66], compact: true }] })}</div>
             </div>
           </section>
@@ -431,12 +482,12 @@ export class MhdTopologyModal {
                 <span class="mhd-panel-title" data-mhd-radial-title>${formatMathHtml('Radial Magnetic Energy & Plasma-$\\beta$ Profile')}</span>
               </div>
               <div class="mhd-seg-group mhd-seg-compact" role="group" aria-label="Panel 4 mode">
-                <button type="button" class="mhd-seg-btn active" data-mhd-p4="radial" data-cursor="pointer">${formatMathHtml('Radial $u_B$ & $\\beta$')}</button>
-                <button type="button" class="mhd-seg-btn" data-mhd-p4="streamlines3d" data-cursor="pointer">3D RK4 Lines</button>
+                <button type="button" class="mhd-seg-btn active" data-mhd-p4="radial" data-cursor="pointer" aria-pressed="true">${formatMathHtml('Radial $u_B$ & $\\beta$')}</button>
+                <button type="button" class="mhd-seg-btn" data-mhd-p4="streamlines3d" data-cursor="pointer" aria-pressed="false">3D RK4 Lines</button>
               </div>
             </div>
             <div class="mhd-canvas-wrap">
-              <canvas role="img" class="mhd-canvas" data-mhd-radial-canvas data-cursor="crosshair" aria-label="Mhd Topology diagnostic plot"></canvas>
+              <canvas role="img" class="mhd-canvas" data-mhd-radial-canvas data-cursor="crosshair" aria-label="Radial magnetic energy density and plasma beta profile"></canvas>
               <div data-mhd-skeleton="radial" style="position:absolute;inset:12px;display:flex;align-items:center;pointer-events:none;">${renderSkeletonCardStack({ label: 'Computing radial magnetic energy profile', cards: [{ titleWidth: 46, lineWidths: [78, 64], compact: true }] })}</div>
             </div>
           </section>
@@ -459,16 +510,13 @@ export class MhdTopologyModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-mhd-close]')?.addEventListener('click', () => this.close());
 
     const srcSelect = this.el.querySelector<HTMLSelectElement>('[data-mhd-source]');
     srcSelect?.addEventListener('change', () => {
+      if (!VALID_MHD_SOURCES.has(srcSelect.value)) return;
       this.source = srcSelect.value as MhdSourceId;
       uisfx.play('click');
       void this.fetchAll();
@@ -476,6 +524,7 @@ export class MhdTopologyModal {
 
     const bandSelect = this.el.querySelector<HTMLSelectElement>('[data-mhd-band]');
     bandSelect?.addEventListener('change', () => {
+      if (!VALID_MHD_RM_BANDS.has(bandSelect.value)) return;
       this.rmBand = bandSelect.value as MhdRmBandId;
       uisfx.play('click');
       void this.fetchRmOnly();
@@ -483,12 +532,16 @@ export class MhdTopologyModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mhd-axis]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const ax = btn.dataset.mhdAxis as MhdSliceAxis;
+        const raw = btn.dataset.mhdAxis ?? '';
+        if (!VALID_MHD_AXES.has(raw)) return;
+        const ax = raw as MhdSliceAxis;
         if (ax === this.axis) return;
         this.axis = ax;
-        this.el.querySelectorAll('[data-mhd-axis]').forEach((b) =>
-          b.classList.toggle('active', b === btn),
-        );
+        this.el.querySelectorAll('[data-mhd-axis]').forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
+        });
         uisfx.play('click');
         void this.fetchAll();
       });
@@ -496,12 +549,16 @@ export class MhdTopologyModal {
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mhd-overlay]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const ov = btn.dataset.mhdOverlay as MhdOverlayId;
+        const raw = btn.dataset.mhdOverlay ?? '';
+        if (!VALID_MHD_OVERLAYS.has(raw)) return;
+        const ov = raw as MhdOverlayId;
         if (ov === this.overlay) return;
         this.overlay = ov;
-        this.el.querySelectorAll('[data-mhd-overlay]').forEach((b) =>
-          b.classList.toggle('active', b === btn),
-        );
+        this.el.querySelectorAll('[data-mhd-overlay]').forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
+        });
         this.licCacheKey = '';
         uisfx.play('click');
         this.drawLicPanel();
@@ -512,23 +569,24 @@ export class MhdTopologyModal {
     linesBtn?.addEventListener('click', () => {
       this.showLicLines = !this.showLicLines;
       linesBtn.classList.toggle('active', this.showLicLines);
+      linesBtn.setAttribute('aria-pressed', String(this.showLicLines));
       uisfx.play('click');
       this.drawLicPanel();
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mhd-p4]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const mode = btn.dataset.mhdP4 as MhdPanel4Mode;
+        const raw = btn.dataset.mhdP4 ?? '';
+        if (!VALID_MHD_PANEL4_MODES.has(raw)) return;
+        const mode = raw as MhdPanel4Mode;
         if (mode === this.panel4Mode) return;
         this.panel4Mode = mode;
-        this.el.querySelectorAll('[data-mhd-p4]').forEach((b) =>
-          b.classList.toggle('active', b === btn),
-        );
-        this.radialTitleEl.innerHTML =
-          mode === 'radial'
-            ? formatMathHtml('Radial Magnetic Energy & Plasma-$\\beta$ Profile')
-            : formatMathHtml('3D RK4 Magnetic Streamlines & Curvature $\\kappa_B$');
-        setElementCursor(this.radialCanvasEl, mode === 'streamlines3d' ? 'grab' : 'crosshair');
+        this.el.querySelectorAll('[data-mhd-p4]').forEach((b) => {
+          const active = b === btn;
+          b.classList.toggle('active', active);
+          b.setAttribute('aria-pressed', String(active));
+        });
+        this.syncPanel4Presentation();
         uisfx.play('click');
         this.drawPanel4();
       });
@@ -539,14 +597,18 @@ export class MhdTopologyModal {
 
     // Click & hover interaction on LIC drapery map to probe sightline Faraday RM Synthesis.
     const mapNormFromEvent = (ev: MouseEvent): { nx: number; ny: number } | null => {
+      if (!this.licCanvasEl || !Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return null;
       const rect = this.licCanvasEl.getBoundingClientRect();
+      if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) {
+        return null;
+      }
       const x = ev.clientX - rect.left;
       const y = ev.clientY - rect.top;
       const { x: ox, y: oy, size } = this.licRect;
-      if (size <= 0 || x < ox || y < oy || x > ox + size || y > oy + size) return null;
+      if (!Number.isFinite(size) || size <= 0 || x < ox || y < oy || x > ox + size || y > oy + size) return null;
       return {
-        nx: Math.max(0.02, Math.min(0.98, (x - ox) / size)),
-        ny: Math.max(0.02, Math.min(0.98, 1.0 - (y - oy) / size)),
+        nx: clampFinite((x - ox) / size, 0.02, 0.98, 0.5),
+        ny: clampFinite(1.0 - (y - oy) / size, 0.02, 0.98, 0.5),
       };
     };
 
@@ -577,38 +639,122 @@ export class MhdTopologyModal {
     // Interactive orbit drag for 3D RK4 Streamlines view in Panel 4.
     this.radialCanvasEl.addEventListener('pointerdown', (ev) => {
       if (this.panel4Mode !== 'streamlines3d') return;
+      if (typeof ev.button === 'number' && ev.button !== 0) return;
+      if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return;
       this.isDragging3d = true;
+      this.activePointerId = typeof ev.pointerId === 'number' ? ev.pointerId : null;
       this.lastDragX = ev.clientX;
       this.lastDragY = ev.clientY;
       setElementCursor(this.radialCanvasEl, 'grabbing');
       lockGlobalCursor('grabbing');
-      this.radialCanvasEl.setPointerCapture(ev.pointerId);
+      if (typeof ev.pointerId === 'number' && typeof this.radialCanvasEl.setPointerCapture === 'function') {
+        try {
+          this.radialCanvasEl.setPointerCapture(ev.pointerId);
+        } catch {
+          // ignore synthetic pointer events without active capture target
+        }
+      }
     });
     this.radialCanvasEl.addEventListener('pointermove', (ev) => {
       if (!this.isDragging3d || this.panel4Mode !== 'streamlines3d') return;
+      if (this.activePointerId !== null && typeof ev.pointerId === 'number' && ev.pointerId !== this.activePointerId) {
+        return;
+      }
+      if (!Number.isFinite(ev.clientX) || !Number.isFinite(ev.clientY)) return;
       const dx = ev.clientX - this.lastDragX;
       const dy = ev.clientY - this.lastDragY;
       this.lastDragX = ev.clientX;
       this.lastDragY = ev.clientY;
-      this.orbitYaw += dx * 0.01;
-      this.orbitPitch = Math.max(-1.25, Math.min(1.25, this.orbitPitch + dy * 0.01));
+      this.orbitYaw = Number.isFinite(this.orbitYaw + dx * 0.01) ? this.orbitYaw + dx * 0.01 : 0.62;
+      this.orbitPitch = clampFinite(this.orbitPitch + dy * 0.01, -1.25, 1.25, 0.42);
       this.drawPanel4();
     });
-    const endDrag = () => {
-      if (!this.isDragging3d) return;
-      this.isDragging3d = false;
-      lockGlobalCursor(null);
-      setElementCursor(this.radialCanvasEl, this.panel4Mode === 'streamlines3d' ? 'grab' : 'crosshair');
-    };
+    const endDrag = () => this.releaseOrbitDrag();
     this.radialCanvasEl.addEventListener('pointerup', endDrag);
     this.radialCanvasEl.addEventListener('pointercancel', endDrag);
+    this.radialCanvasEl.addEventListener('lostpointercapture', endDrag);
 
-    const card = this.el.querySelector('.mhd-card');
-    if (card && typeof ResizeObserver !== 'undefined') {
+    if (typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
         if (this.openState) this.redrawAll();
       });
-      this.ro.observe(card);
+    }
+  }
+
+  private syncPanel4Presentation(): void {
+    const is3d = this.panel4Mode === 'streamlines3d';
+    if (this.radialTitleEl) {
+      this.radialTitleEl.innerHTML = is3d
+        ? formatMathHtml('3D RK4 Magnetic Streamlines & Curvature $\\kappa_B$')
+        : formatMathHtml('Radial Magnetic Energy & Plasma-$\\beta$ Profile');
+    }
+    if (this.radialCanvasEl) {
+      this.radialCanvasEl.setAttribute(
+        'aria-label',
+        is3d
+          ? '3D RK4 magnetic field streamlines and curvature plot'
+          : 'Radial magnetic energy density and plasma beta profile',
+      );
+      setElementCursor(this.radialCanvasEl, is3d ? 'grab' : 'crosshair');
+    }
+  }
+
+  private releaseOrbitDrag(): void {
+    const pid = this.activePointerId;
+    this.activePointerId = null;
+    if (!this.isDragging3d) return;
+    this.isDragging3d = false;
+    if (
+      pid !== null &&
+      this.radialCanvasEl &&
+      typeof this.radialCanvasEl.hasPointerCapture === 'function' &&
+      typeof this.radialCanvasEl.releasePointerCapture === 'function'
+    ) {
+      try {
+        if (this.radialCanvasEl.hasPointerCapture(pid)) {
+          this.radialCanvasEl.releasePointerCapture(pid);
+        }
+      } catch {
+        // ignore release failures on detached elements
+      }
+    }
+    lockGlobalCursor(null);
+    if (this.radialCanvasEl) {
+      setElementCursor(this.radialCanvasEl, this.panel4Mode === 'streamlines3d' ? 'grab' : 'crosshair');
+    }
+  }
+
+  private cancelScheduledRedraw(): void {
+    if (this.rafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.rafId);
+    }
+    this.rafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    this.cancelScheduledRedraw();
+    if (typeof requestAnimationFrame === 'function') {
+      this.rafId = requestAnimationFrame(() => {
+        this.rafId = null;
+        if (this.openState) this.redrawAll();
+      });
+    } else {
+      this.redrawAll();
+    }
+  }
+
+  private cancelPendingRequests(markDirty = false): void {
+    const hadMain = this.abortCtrl !== null;
+    const hadRm = this.rmAbortCtrl !== null;
+    this.reqSeq += 1;
+    this.rmSeq += 1;
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.rmAbortCtrl?.abort();
+    this.rmAbortCtrl = null;
+    if (markDirty) {
+      if (hadMain) this.needsRefresh = true;
+      if (hadRm) this.needsRmRefresh = true;
     }
   }
 
@@ -617,19 +763,26 @@ export class MhdTopologyModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (this.openState) return;
-    this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
-    uisfx.play('popover-open');
     const card = this.el.querySelector<HTMLElement>('.mhd-card');
+    if (this.ro && card) this.ro.observe(card);
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
+    if (this.openState) return;
+    this.openState = true;
+    uisfx.play('popover-open');
     card?.focus({ preventScroll: true });
 
-    if (!this.data) {
+    if (!this.data || this.needsRefresh) {
+      this.needsRefresh = false;
+      this.needsRmRefresh = false;
       void this.fetchAll();
+    } else if (this.needsRmRefresh) {
+      this.needsRmRefresh = false;
+      this.scheduleRedraw();
+      void this.fetchRmOnly();
     } else {
-      requestAnimationFrame(() => this.redrawAll());
+      this.scheduleRedraw();
     }
   }
 
@@ -639,6 +792,7 @@ export class MhdTopologyModal {
     gridSize?: number;
     computeRm?: boolean;
   }): void {
+    if (!params || typeof params !== 'object') return;
     if (typeof params.field === 'string' && params.field.trim()) {
       const f = params.field.trim().toLowerCase();
       const mapped: MhdOverlayId =
@@ -652,7 +806,9 @@ export class MhdTopologyModal {
       this.overlay = mapped;
       this.licCacheKey = '';
       this.el.querySelectorAll<HTMLButtonElement>('[data-mhd-overlay]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.mhdOverlay === mapped);
+        const active = b.dataset.mhdOverlay === mapped;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
       });
     }
     if (typeof params.gridSize === 'number' && Number.isFinite(params.gridSize) && params.gridSize > 0) {
@@ -660,30 +816,34 @@ export class MhdTopologyModal {
     }
     if (params.computeRm) {
       this.panel4Mode = 'radial';
-      setElementCursor(this.radialCanvasEl, 'crosshair');
       this.el.querySelectorAll<HTMLButtonElement>('[data-mhd-p4]').forEach((b) => {
-        b.classList.toggle('active', b.dataset.mhdP4 === 'radial');
+        const active = b.dataset.mhdP4 === 'radial';
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', String(active));
       });
+      this.syncPanel4Presentation();
     }
     if (this.openState) {
       void this.fetchAll();
       if (params.computeRm) {
         void this.fetchRmOnly();
       }
+    } else {
+      this.needsRefresh = true;
+      if (params.computeRm) this.needsRmRefresh = true;
     }
   }
 
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (this.isDragging3d) {
-      this.isDragging3d = false;
-      lockGlobalCursor(null);
-      setElementCursor(this.radialCanvasEl, this.panel4Mode === 'streamlines3d' ? 'grab' : 'crosshair');
-    }
-    if (!this.openState) return;
-    this.openState = false;
+    this.releaseOrbitDrag();
+    this.cancelScheduledRedraw();
+    this.cancelPendingRequests(true);
+    this.ro?.disconnect();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    if (!this.openState) return;
+    this.openState = false;
     if (!opts?.silent) {
       uisfx.play('click');
       this.opts.onClose?.();
@@ -691,15 +851,20 @@ export class MhdTopologyModal {
   }
 
   dispose(): void {
-    if (this.isDragging3d) {
-      this.isDragging3d = false;
-      lockGlobalCursor(null);
-    }
-    this.abortCtrl?.abort();
-    this.rmAbortCtrl?.abort();
+    this.openState = false;
+    this.releaseOrbitDrag();
+    this.cancelScheduledRedraw();
+    this.cancelPendingRequests(true);
+    this._focusTrap?.destroy();
+    this._focusTrap = null;
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
     this.ro?.disconnect();
+    this.ro = null;
     this.themeMo?.disconnect();
+    this.themeMo = null;
     this.unsubStore?.();
+    this.unsubStore = null;
   }
 
   private setCanvasSkeletonsVisible(visible: boolean): void {
@@ -745,22 +910,43 @@ export class MhdTopologyModal {
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as MhdAnalyzeResponse;
-      if (seq !== this.reqSeq) return;
+      if (seq !== this.reqSeq || ctrl.signal.aborted) return;
+      if (!json || typeof json !== 'object') {
+        throw new Error('Malformed MHD response');
+      }
       this.data = json;
-      this.rmData = json.rm_synthesis;
+      this.rmData = json.rm_synthesis ?? null;
       this.licCacheKey = '';
       this.setCanvasSkeletonsVisible(false);
-      this.statusEl.textContent = `${json.snapshot_name}, ${json.turbulence.grid_n}³ MHD grid, ${json.elapsed_ms.toFixed(0)} ms`;
+      const gridN =
+        json.turbulence && Number.isFinite(json.turbulence.grid_n) ? json.turbulence.grid_n : this.gridSize;
+      const elapsed = fmtFinite(json.elapsed_ms, 0, '0');
+      const snapName = typeof json.snapshot_name === 'string' && json.snapshot_name ? json.snapshot_name : this.source;
+      if (this.statusEl) {
+        this.statusEl.textContent = `${snapName}, ${gridN}³ MHD grid, ${elapsed} ms`;
+      }
       this.renderKpis();
       this.updateLicReadout();
-      requestAnimationFrame(() => this.redrawAll());
+      if (typeof requestAnimationFrame === 'function') {
+        this.cancelScheduledRedraw();
+        this.rafId = requestAnimationFrame(() => {
+          this.rafId = null;
+          this.redrawAll();
+        });
+      }
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
       this.setCanvasSkeletonsVisible(false);
-      if (!this.data) {
+      if (!this.data && this.kpiEl) {
         this.kpiEl.innerHTML = '';
       }
-      this.statusEl.textContent = `Analysis failed: ${(err as Error).message}`;
+      const msg = err instanceof Error ? err.message : String(err || 'Unknown error');
+      if (this.statusEl) {
+        this.statusEl.textContent = `Analysis failed: ${msg}`;
+      }
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
@@ -769,7 +955,9 @@ export class MhdTopologyModal {
     const ctrl = new AbortController();
     this.rmAbortCtrl = ctrl;
     const seq = ++this.rmSeq;
-    this.rmBadgeEl.textContent = 'Synthesizing...';
+    if (this.rmBadgeEl) {
+      this.rmBadgeEl.textContent = 'Synthesizing...';
+    }
 
     try {
       const resp = await fetch(`${API_BASE}/api/mhd/rm-synthesis`, {
@@ -781,13 +969,16 @@ export class MhdTopologyModal {
           axis: this.axis,
           rm_band: this.rmBand,
           grid_n: this.gridSize,
-          sightline_nx: this.sightlineNx,
-          sightline_ny: this.sightlineNy,
+          sightline_nx: clampFinite(this.sightlineNx, 0.02, 0.98, 0.56),
+          sightline_ny: clampFinite(this.sightlineNy, 0.02, 0.98, 0.54),
         }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as RmSynthesisPayload & { source: string };
-      if (seq !== this.rmSeq) return;
+      if (seq !== this.rmSeq || ctrl.signal.aborted) return;
+      if (!json || typeof json !== 'object') {
+        throw new Error('Malformed RM response');
+      }
       this.rmData = json;
       if (this.data) {
         this.data.rm_synthesis = json;
@@ -795,93 +986,120 @@ export class MhdTopologyModal {
       this.renderKpis();
       this.drawRmPanel();
     } catch (err) {
-      if ((err as Error).name === 'AbortError') return;
-      this.rmBadgeEl.textContent = 'RM error';
+      if (ctrl.signal.aborted || seq !== this.rmSeq) return;
+      if (err instanceof Error && err.name === 'AbortError') return;
+      if (this.rmBadgeEl) {
+        this.rmBadgeEl.textContent = 'RM error';
+        this.rmBadgeEl.dataset.complexity = '';
+      }
+    } finally {
+      if (this.rmAbortCtrl === ctrl) this.rmAbortCtrl = null;
     }
   }
 
   private renderKpis(): void {
     const d = this.data;
     const rm = this.rmData ?? d?.rm_synthesis;
-    if (!d || !rm) {
-      this.kpiEl.innerHTML = '';
+    if (!d || !rm || !d.turbulence || !d.lic) {
+      if (this.kpiEl) this.kpiEl.innerHTML = '';
       return;
     }
     const t = d.turbulence;
-    const betaRegime =
-      t.mean_beta < 1.0 ? 'Magnetic-Dominated' : t.mean_beta < 15.0 ? 'Trans-Beta ISM/CGM' : 'High-Beta ICM';
-    const phiSign = rm.phi_peak_rad_m2 >= 0 ? '+' : '';
-    const chiSign = rm.chi0_deg >= 0 ? '+' : '';
+    const meanBeta = Number.isFinite(t.mean_beta) ? t.mean_beta : NaN;
+    const betaRegime = !Number.isFinite(meanBeta)
+      ? 'Unknown Beta'
+      : meanBeta < 1.0
+        ? 'Magnetic-Dominated'
+        : meanBeta < 15.0
+          ? 'Trans-Beta ISM/CGM'
+          : 'High-Beta ICM';
+    const phiVal = Number.isFinite(rm.phi_peak_rad_m2) ? rm.phi_peak_rad_m2 : NaN;
+    const phiSign = Number.isFinite(phiVal) && phiVal >= 0 ? '+' : '';
+    const chiVal = Number.isFinite(rm.chi0_deg) ? rm.chi0_deg : NaN;
+    const chiSign = Number.isFinite(chiVal) && chiVal >= 0 ? '+' : '';
+    const solPct = Number.isFinite(t.solenoidal_fraction) ? `${(t.solenoidal_fraction * 100).toFixed(1)}%` : 'N/A';
+    const compPct = Number.isFinite(t.compressive_fraction) ? `${(t.compressive_fraction * 100).toFixed(1)}%` : 'N/A';
 
     const cards = [
       {
         label: '$B_{\\rm rms}$',
-        value: `${t.b_rms_ug.toFixed(2)} µG`,
-        sub: `Peak ${d.lic.b_max_ug.toFixed(1)} µG`,
+        value: `${fmtFinite(t.b_rms_ug, 2)} µG`,
+        sub: `Peak ${fmtFinite(d.lic.b_max_ug, 1)} µG`,
       },
       {
         label: 'Plasma ⟨β⟩',
-        value: t.mean_beta >= 100 ? t.mean_beta.toFixed(0) : t.mean_beta.toFixed(2),
+        value: Number.isFinite(meanBeta) ? (meanBeta >= 100 ? meanBeta.toFixed(0) : meanBeta.toFixed(2)) : 'N/A',
         sub: betaRegime,
       },
       {
         label: 'Alfvén $M_A$',
-        value: t.mean_alfven_mach.toFixed(2),
-        sub: `Sonic $M_s = ${t.mean_sonic_mach.toFixed(2)}$`,
+        value: fmtFinite(t.mean_alfven_mach, 2),
+        sub: `Sonic $M_s = ${fmtFinite(t.mean_sonic_mach, 2)}$`,
       },
       {
         label: '$\\phi_{\\rm peak}$',
-        value: `${phiSign}${rm.phi_peak_rad_m2.toFixed(1)} rad m^-2`,
-        sub: `$\\chi_0 = ${chiSign}${rm.chi0_deg.toFixed(1)}°$, $\\delta\\phi = ${rm.rmsf_fwhm_rad_m2.toFixed(1)}$`,
+        value: Number.isFinite(phiVal) ? `${phiSign}${phiVal.toFixed(1)} rad m^-2` : 'N/A',
+        sub: `$\\chi_0 = ${Number.isFinite(chiVal) ? `${chiSign}${chiVal.toFixed(1)}°` : 'N/A'}$, $\\delta\\phi = ${fmtFinite(rm.rmsf_fwhm_rad_m2, 1)}$`,
       },
       {
         label: '$E_B / E_K$',
-        value: t.eb_ek_ratio.toFixed(3),
-        sub: `$\\alpha_B = ${t.slope_eb.toFixed(2)}$, $\\alpha_K = ${t.slope_ek.toFixed(2)}$`,
+        value: fmtFinite(t.eb_ek_ratio, 3),
+        sub: `$\\alpha_B = ${fmtFinite(t.slope_eb, 2)}$, $\\alpha_K = ${fmtFinite(t.slope_ek, 2)}$`,
       },
       {
         label: 'Helmholtz $f_{\\rm sol}$',
-        value: `${(t.solenoidal_fraction * 100).toFixed(1)}%`,
-        sub: `Compressive ${(t.compressive_fraction * 100).toFixed(1)}%`,
+        value: solPct,
+        sub: `Compressive ${compPct}`,
       },
     ];
 
-    this.kpiEl.innerHTML = cards
-      .map(
-        (c) => `
+    if (this.kpiEl) {
+      this.kpiEl.innerHTML = cards
+        .map(
+          (c) => `
           <div class="mhd-kpi-card">
             <span class="mhd-kpi-label">${formatMathHtml(c.label)}</span>
             <span class="mhd-kpi-val">${formatMathHtml(c.value)}</span>
             <span class="mhd-kpi-sub">${formatMathHtml(c.sub)}</span>
           </div>
         `,
-      )
-      .join('');
+        )
+        .join('');
+    }
 
-    this.rmBadgeEl.textContent = rm.complexity_label;
-    this.rmBadgeEl.dataset.complexity = rm.complexity;
-    this.turbMetaEl.innerHTML = formatMathHtml(
-      `$\\alpha_K = ${t.slope_ek.toFixed(2)}$, $\\alpha_B = ${t.slope_eb.toFixed(2)}$, $k^{-5/3}$ & $k^{-2}$`,
-    );
+    if (this.rmBadgeEl) {
+      this.rmBadgeEl.textContent = typeof rm.complexity_label === 'string' && rm.complexity_label ? rm.complexity_label : 'Faraday';
+      this.rmBadgeEl.dataset.complexity = typeof rm.complexity === 'string' ? rm.complexity : '';
+    }
+    if (this.turbMetaEl) {
+      this.turbMetaEl.innerHTML = formatMathHtml(
+        `$\\alpha_K = ${fmtFinite(t.slope_ek, 2)}$, $\\alpha_B = ${fmtFinite(t.slope_eb, 2)}$, $k^{-5/3}$ & $k^{-2}$`,
+      );
+    }
   }
 
   private updateLicReadout(): void {
     const lic = this.data?.lic;
-    if (!lic) return;
-    const pt = this.hoverNorm ?? { nx: this.sightlineNx, ny: this.sightlineNy };
+    if (!lic || !this.licReadoutEl) return;
     const n = lic.size;
-    const px = Math.min(n - 1, Math.max(0, Math.round(pt.nx * (n - 1))));
-    const py = Math.min(n - 1, Math.max(0, Math.round(pt.ny * (n - 1))));
+    if (!Number.isInteger(n) || n <= 0 || !Number.isFinite(lic.half_extent_kpc)) return;
+    const pt = this.hoverNorm ?? { nx: this.sightlineNx, ny: this.sightlineNy };
+    const nx = clampFinite(pt.nx, 0, 1, 0.5);
+    const ny = clampFinite(pt.ny, 0, 1, 0.5);
+    const px = Math.min(n - 1, Math.max(0, Math.round(nx * (n - 1))));
+    const py = Math.min(n - 1, Math.max(0, Math.round(ny * (n - 1))));
     const idx = py * n + px;
-    const xKpc = -lic.half_extent_kpc + pt.nx * 2 * lic.half_extent_kpc;
-    const yKpc = -lic.half_extent_kpc + pt.ny * 2 * lic.half_extent_kpc;
-    const b = lic.b_mag_ug[idx] ?? 0;
-    const beta = lic.plasma_beta[idx] ?? 1;
-    const ma = lic.alfven_mach[idx] ?? 1;
-    const rm = lic.rm_map_rad_m2[idx] ?? 0;
+    const xKpc = -lic.half_extent_kpc + nx * 2 * lic.half_extent_kpc;
+    const yKpc = -lic.half_extent_kpc + ny * 2 * lic.half_extent_kpc;
+    const b = Array.isArray(lic.b_mag_ug) ? lic.b_mag_ug[idx] : NaN;
+    const beta = Array.isArray(lic.plasma_beta) ? lic.plasma_beta[idx] : NaN;
+    const ma = Array.isArray(lic.alfven_mach) ? lic.alfven_mach[idx] : NaN;
+    const rm = Array.isArray(lic.rm_map_rad_m2) ? lic.rm_map_rad_m2[idx] : NaN;
     const prefix = this.hoverNorm ? 'Cursor' : 'Sightline';
+    const betaStr = Number.isFinite(beta) ? (beta >= 100 ? beta.toFixed(0) : beta.toFixed(1)) : 'N/A';
+    const rmStr = Number.isFinite(rm) ? `${rm >= 0 ? '+' : ''}${rm.toFixed(0)} rad m^-2` : 'N/A';
     this.licReadoutEl.innerHTML = formatMathHtml(
-      `${prefix} (${xKpc.toFixed(1)}, ${yKpc.toFixed(1)}) kpc, $|B|=${b.toFixed(1)}$ µG, $\\beta=${beta >= 100 ? beta.toFixed(0) : beta.toFixed(1)}$, $M_A=${ma.toFixed(2)}$, RM ${rm >= 0 ? '+' : ''}${rm.toFixed(0)} rad m^-2`,
+      `${prefix} (${fmtFinite(xKpc, 1)}, ${fmtFinite(yKpc, 1)}) kpc, $|B|=${fmtFinite(b, 1)}$ µG, $\\beta=${betaStr}$, $M_A=${fmtFinite(ma, 2)}$, RM ${rmStr}`,
     );
   }
 
@@ -893,12 +1111,16 @@ export class MhdTopologyModal {
   }
 
   private sizeCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+    if (!canvas) return null;
     const wrap = canvas.parentElement;
     if (!wrap) return null;
     const rect = wrap.getBoundingClientRect();
-    const w = Math.max(120, Math.floor(rect.width));
-    const h = Math.max(120, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const rawW = Number.isFinite(rect.width) ? rect.width : 120;
+    const rawH = Number.isFinite(rect.height) ? rect.height : 120;
+    const w = Math.max(120, Math.floor(rawW));
+    const h = Math.max(120, Math.floor(rawH));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = clampFinite(rawDpr || 1, 1, 2, 1);
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -911,11 +1133,14 @@ export class MhdTopologyModal {
     return { ctx, w, h };
   }
 
-  private buildLicOffscreen(): void {
+  private buildLicOffscreen(): boolean {
     const lic = this.data?.lic;
-    if (!lic) return;
+    if (!lic || !Number.isInteger(lic.size) || lic.size <= 0 || lic.size > 2048) {
+      this.licOffscreen = null;
+      return false;
+    }
     const key = `${this.source}|${this.axis}|${this.overlay}|${lic.size}`;
-    if (this.licCacheKey === key && this.licOffscreen) return;
+    if (this.licCacheKey === key && this.licOffscreen) return true;
 
     const n = lic.size;
     let arr: number[];
@@ -945,41 +1170,57 @@ export class MhdTopologyModal {
       unit = 'µG';
     }
 
-    const vals = arr.map((v) => (logScale ? Math.log10(Math.max(v, 1e-4)) : Math.max(0, v)));
-    const sorted = [...vals].sort((a, b) => a - b);
-    const lo = sorted[Math.floor(sorted.length * 0.03)] ?? 0;
-    const hi = sorted[Math.floor(sorted.length * 0.985)] ?? lo + 1;
+    if (!Array.isArray(arr) || arr.length === 0) {
+      this.licOffscreen = null;
+      return false;
+    }
+
+    const vals = arr.map((v) => {
+      if (!Number.isFinite(v)) return NaN;
+      return logScale ? Math.log10(Math.max(v, 1e-4)) : Math.max(0, v);
+    });
+    const sorted = vals.filter(Number.isFinite).sort((a, b) => a - b);
+    const lo = sorted.length > 0 ? sorted[Math.floor(sorted.length * 0.03)] : 0;
+    const hi = sorted.length > 0 ? sorted[Math.floor(sorted.length * 0.985)] : lo + 1;
     const span = Math.max(hi - lo, 1e-6);
     this.licBounds = { lo, hi, unit, logScale };
 
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
-    const octx = off.getContext('2d')!;
+    const octx = off.getContext('2d');
+    if (!octx) {
+      this.licOffscreen = null;
+      return false;
+    }
     const img = octx.createImageData(n, n);
     const px = img.data;
+    const tex = Array.isArray(lic.lic_texture) ? lic.lic_texture : [];
 
     for (let y = 0; y < n; y++) {
       // Flip y so +y points upward on screen.
       const srcY = n - 1 - y;
       for (let x = 0; x < n; x++) {
         const sIdx = srcY * n + x;
-        const tVal = Math.max(0, Math.min(1, (vals[sIdx] - lo) / span));
+        const vRaw = vals[sIdx];
+        const tVal = Number.isFinite(vRaw) ? clampFinite((vRaw - lo) / span, 0, 1, 0) : 0;
         const [r, g, b] = sampleRgb(cmap, tVal);
-        const licV = lic.lic_texture[sIdx] ?? 0.5;
+        const texRaw = tex[sIdx];
+        const licV = Number.isFinite(texRaw) ? clampFinite(texRaw, 0, 1, 0.5) : 0.5;
         // High-contrast LIC filament modulation preserving vivid colormap readability.
         const mod = 0.42 + 0.88 * licV;
         const spec = licV > 0.78 ? (licV - 0.78) * 110 : 0;
         const dIdx = (y * n + x) * 4;
-        px[dIdx] = Math.min(255, Math.round(r * mod + spec));
-        px[dIdx + 1] = Math.min(255, Math.round(g * mod + spec * 0.92));
-        px[dIdx + 2] = Math.min(255, Math.round(b * mod + spec * 0.75));
+        px[dIdx] = Math.min(255, Math.max(0, Math.round(r * mod + spec)));
+        px[dIdx + 1] = Math.min(255, Math.max(0, Math.round(g * mod + spec * 0.92)));
+        px[dIdx + 2] = Math.min(255, Math.max(0, Math.round(b * mod + spec * 0.75)));
         px[dIdx + 3] = 255;
       }
     }
     octx.putImageData(img, 0, 0);
     this.licOffscreen = off;
     this.licCacheKey = key;
+    return true;
   }
 
   private drawLicPanel(): void {
@@ -991,12 +1232,19 @@ export class MhdTopologyModal {
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
 
-    if (!this.data) {
+    if (!this.data?.lic) {
       return;
     }
 
-    this.buildLicOffscreen();
+    if (!this.buildLicOffscreen() || !this.licOffscreen) {
+      ctx.fillStyle = th.textMuted;
+      ctx.font = `12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No valid 2D LIC slice data available', w / 2, h / 2);
+      return;
+    }
     const lic = this.data.lic;
+    const ext = Number.isFinite(lic.half_extent_kpc) && lic.half_extent_kpc > 0 ? lic.half_extent_kpc : 1;
     const padL = 48;
     const padR = 68;
     const padT = 12;
@@ -1011,19 +1259,20 @@ export class MhdTopologyModal {
     // Draw LIC image smoothly.
     ctx.save();
     ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(this.licOffscreen!, ox, oy, mapSize, mapSize);
+    ctx.drawImage(this.licOffscreen, ox, oy, mapSize, mapSize);
 
     // Optional projected 3D RK4 magnetic field lines on top of LIC drapery.
-    if (this.showLicLines && this.data.streamlines.streamlines.length > 0) {
+    const streamlines = this.data.streamlines?.streamlines;
+    if (this.showLicLines && Array.isArray(streamlines) && streamlines.length > 0 && ext > 0) {
       ctx.beginPath();
       ctx.rect(ox, oy, mapSize, mapSize);
       ctx.clip();
-      const half = lic.half_extent_kpc;
       ctx.lineWidth = 1.05;
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.34)';
-      for (const line of this.data.streamlines.streamlines.slice(0, 18)) {
-        if (line.vertices.length < 3) continue;
+      for (const line of streamlines.slice(0, 18)) {
+        if (!Array.isArray(line.vertices) || line.vertices.length < 3) continue;
         ctx.beginPath();
+        let started = false;
         for (let i = 0; i < line.vertices.length; i++) {
           const v = line.vertices[i];
           const [u, wv] =
@@ -1032,10 +1281,18 @@ export class MhdTopologyModal {
               : this.axis === 'y'
                 ? [v.x_kpc, v.z_kpc]
                 : [v.y_kpc, v.z_kpc];
-          const sx = ox + ((u + half) / (2 * half)) * mapSize;
-          const sy = oy + (1.0 - (wv + half) / (2 * half)) * mapSize;
-          if (i === 0) ctx.moveTo(sx, sy);
-          else ctx.lineTo(sx, sy);
+          if (!Number.isFinite(u) || !Number.isFinite(wv)) {
+            started = false;
+            continue;
+          }
+          const sx = ox + ((u + ext) / (2 * ext)) * mapSize;
+          const sy = oy + (1.0 - (wv + ext) / (2 * ext)) * mapSize;
+          if (!started) {
+            ctx.moveTo(sx, sy);
+            started = true;
+          } else {
+            ctx.lineTo(sx, sy);
+          }
         }
         ctx.stroke();
       }
@@ -1047,7 +1304,6 @@ export class MhdTopologyModal {
     ctx.lineWidth = 1;
     ctx.strokeRect(ox + 0.5, oy + 0.5, mapSize - 1, mapSize - 1);
 
-    const ext = lic.half_extent_kpc;
     ctx.fillStyle = th.textMuted;
     ctx.font = `10px ${UI_MONO}`;
     const tickFracs = [0, 0.5, 1];
@@ -1087,8 +1343,8 @@ export class MhdTopologyModal {
     ctx.restore();
 
     // Active clickable sightline crosshair marker.
-    const cx = ox + this.sightlineNx * mapSize;
-    const cy = oy + (1 - this.sightlineNy) * mapSize;
+    const cx = ox + clampFinite(this.sightlineNx, 0, 1, 0.56) * mapSize;
+    const cy = oy + (1 - clampFinite(this.sightlineNy, 0, 1, 0.54)) * mapSize;
     ctx.save();
     ctx.strokeStyle = '#ffffff';
     ctx.lineWidth = 2.6;
@@ -1134,13 +1390,13 @@ export class MhdTopologyModal {
     ctx.font = `9.5px ${UI_MONO}`;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText(this.licBounds.hi.toFixed(1), cbX + cbW + 4, oy + 5);
+    ctx.fillText(fmtFinite(this.licBounds.hi, 1), cbX + cbW + 4, oy + 5);
     ctx.fillText(
-      ((this.licBounds.lo + this.licBounds.hi) * 0.5).toFixed(1),
+      fmtFinite((this.licBounds.lo + this.licBounds.hi) * 0.5, 1),
       cbX + cbW + 4,
       oy + mapSize * 0.5,
     );
-    ctx.fillText(this.licBounds.lo.toFixed(1), cbX + cbW + 4, oy + mapSize - 5);
+    ctx.fillText(fmtFinite(this.licBounds.lo, 1), cbX + cbW + 4, oy + mapSize - 5);
     drawMathText(ctx, this.licBounds.unit, cbX + cbW + 4, oy + mapSize + 12, {
       align: 'left',
       baseline: 'top',
@@ -1159,12 +1415,12 @@ export class MhdTopologyModal {
     ctx.fillRect(0, 0, w, h);
 
     const rm = this.rmData ?? this.data?.rm_synthesis;
-    if (!rm || rm.phi_rad_m2.length < 2) {
+    if (!rm || !Array.isArray(rm.phi_rad_m2) || rm.phi_rad_m2.length < 2) {
       if (!this.data) return;
       ctx.fillStyle = th.textMuted;
       ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';
-      ctx.fillText('Computing Faraday depth spectrum...', w / 2, h / 2);
+      ctx.fillText('No Faraday depth spectrum available', w / 2, h / 2);
       return;
     }
 
@@ -1180,14 +1436,17 @@ export class MhdTopologyModal {
 
     const phiMin = rm.phi_rad_m2[0];
     const phiMax = rm.phi_rad_m2[rm.phi_rad_m2.length - 1];
-    const maxY = Math.max(
-      1e-6,
-      ...rm.dirty_amp,
-      ...rm.clean_amp,
-    ) * 1.15;
+    if (!Number.isFinite(phiMin) || !Number.isFinite(phiMax) || phiMax <= phiMin) {
+      ctx.fillStyle = th.textMuted;
+      ctx.font = `12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('Invalid Faraday depth axis bounds', w / 2, h / 2);
+      return;
+    }
+    const maxY = maxFinite([rm.dirty_amp, rm.clean_amp], 1e-6) * 1.15;
 
     const xOf = (phi: number) => padL + ((phi - phiMin) / Math.max(1e-6, phiMax - phiMin)) * pw;
-    const yOf = (amp: number) => padT + ph - (Math.max(0, amp) / maxY) * ph;
+    const yOf = (amp: number) => padT + ph - (Math.max(0, Number.isFinite(amp) ? amp : 0) / maxY) * ph;
 
     // Gridlines.
     ctx.strokeStyle = th.grid;
@@ -1207,7 +1466,12 @@ export class MhdTopologyModal {
       ctx.stroke();
     }
 
-    // Subtle RMTF |R(phi)| scaled to 45% of peak height for resolution reference.
+    const rmsfAmp = Array.isArray(rm.rmsf_amp) ? rm.rmsf_amp : [];
+    const dirtyAmp = Array.isArray(rm.dirty_amp) ? rm.dirty_amp : [];
+    const cleanAmp = Array.isArray(rm.clean_amp) ? rm.clean_amp : [];
+    const cleanComponents = Array.isArray(rm.clean_components) ? rm.clean_components : [];
+
+    // Subtle RMTF |R(phi)| scaled to 42% of peak height for resolution reference.
     const rmsfScale = maxY * 0.42;
     ctx.save();
     ctx.strokeStyle = th.violet;
@@ -1215,11 +1479,22 @@ export class MhdTopologyModal {
     ctx.lineWidth = 1.15;
     ctx.setLineDash([3, 3]);
     ctx.beginPath();
+    let started = false;
     for (let i = 0; i < rm.phi_rad_m2.length; i++) {
-      const x = xOf(rm.phi_rad_m2[i]);
-      const y = yOf(rm.rmsf_amp[i] * rmsfScale);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      const phi = rm.phi_rad_m2[i];
+      const rv = rmsfAmp[i];
+      if (!Number.isFinite(phi) || !Number.isFinite(rv)) {
+        started = false;
+        continue;
+      }
+      const x = xOf(phi);
+      const y = yOf(rv * rmsfScale);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
     ctx.stroke();
     ctx.restore();
@@ -1231,11 +1506,22 @@ export class MhdTopologyModal {
     ctx.lineWidth = 1.2;
     ctx.setLineDash([5, 3]);
     ctx.beginPath();
+    started = false;
     for (let i = 0; i < rm.phi_rad_m2.length; i++) {
-      const x = xOf(rm.phi_rad_m2[i]);
-      const y = yOf(rm.dirty_amp[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      const phi = rm.phi_rad_m2[i];
+      const dv = dirtyAmp[i];
+      if (!Number.isFinite(phi) || !Number.isFinite(dv)) {
+        started = false;
+        continue;
+      }
+      const x = xOf(phi);
+      const y = yOf(dv);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
     ctx.stroke();
     ctx.restore();
@@ -1243,23 +1529,47 @@ export class MhdTopologyModal {
     // RM-CLEAN restored spectrum |F_clean(phi)| filled area + bold stroke.
     ctx.save();
     ctx.beginPath();
-    ctx.moveTo(xOf(rm.phi_rad_m2[0]), yOf(0));
+    let cleanStarted = false;
+    let firstCleanPhi = phiMin;
+    let lastCleanPhi = phiMax;
     for (let i = 0; i < rm.phi_rad_m2.length; i++) {
-      ctx.lineTo(xOf(rm.phi_rad_m2[i]), yOf(rm.clean_amp[i]));
+      const phi = rm.phi_rad_m2[i];
+      const cv = cleanAmp[i];
+      if (!Number.isFinite(phi) || !Number.isFinite(cv)) continue;
+      if (!cleanStarted) {
+        firstCleanPhi = phi;
+        ctx.moveTo(xOf(firstCleanPhi), yOf(0));
+        cleanStarted = true;
+      }
+      lastCleanPhi = phi;
+      ctx.lineTo(xOf(phi), yOf(cv));
     }
-    ctx.lineTo(xOf(rm.phi_rad_m2[rm.phi_rad_m2.length - 1]), yOf(0));
-    ctx.closePath();
-    ctx.fillStyle = th.goldFill;
-    ctx.fill();
+    if (cleanStarted) {
+      ctx.lineTo(xOf(lastCleanPhi), yOf(0));
+      ctx.closePath();
+      ctx.fillStyle = th.goldFill;
+      ctx.fill();
+    }
 
     ctx.strokeStyle = th.gold;
     ctx.lineWidth = 2.0;
     ctx.beginPath();
+    started = false;
     for (let i = 0; i < rm.phi_rad_m2.length; i++) {
-      const x = xOf(rm.phi_rad_m2[i]);
-      const y = yOf(rm.clean_amp[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      const phi = rm.phi_rad_m2[i];
+      const cv = cleanAmp[i];
+      if (!Number.isFinite(phi) || !Number.isFinite(cv)) {
+        started = false;
+        continue;
+      }
+      const x = xOf(phi);
+      const y = yOf(cv);
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
     ctx.stroke();
     ctx.restore();
@@ -1269,7 +1579,8 @@ export class MhdTopologyModal {
     ctx.strokeStyle = th.emerald;
     ctx.fillStyle = th.emerald;
     ctx.lineWidth = 1.4;
-    for (const c of rm.clean_components.slice(0, 24)) {
+    for (const c of cleanComponents.slice(0, 24)) {
+      if (!Number.isFinite(c.phi_rad_m2) || !Number.isFinite(c.amp)) continue;
       const cx = xOf(c.phi_rad_m2);
       const cy = yOf(c.amp);
       if (cx < padL || cx > padL + pw) continue;
@@ -1284,17 +1595,19 @@ export class MhdTopologyModal {
     ctx.restore();
 
     // Peak phi vertical indicator & annotation.
-    const pxPeak = xOf(rm.phi_peak_rad_m2);
-    if (pxPeak >= padL && pxPeak <= padL + pw) {
-      ctx.save();
-      ctx.strokeStyle = th.rose;
-      ctx.lineWidth = 1.1;
-      ctx.setLineDash([2, 2]);
-      ctx.beginPath();
-      ctx.moveTo(pxPeak, padT);
-      ctx.lineTo(pxPeak, padT + ph);
-      ctx.stroke();
-      ctx.restore();
+    if (Number.isFinite(rm.phi_peak_rad_m2)) {
+      const pxPeak = xOf(rm.phi_peak_rad_m2);
+      if (pxPeak >= padL && pxPeak <= padL + pw) {
+        ctx.save();
+        ctx.strokeStyle = th.rose;
+        ctx.lineWidth = 1.1;
+        ctx.setLineDash([2, 2]);
+        ctx.beginPath();
+        ctx.moveTo(pxPeak, padT);
+        ctx.lineTo(pxPeak, padT + ph);
+        ctx.stroke();
+        ctx.restore();
+      }
     }
 
     // Frame & ticks.
@@ -1363,7 +1676,10 @@ export class MhdTopologyModal {
     }
 
     // Compact summary callout in top-right corner of plot.
-    const infoText = `φ_{peak}=${rm.phi_peak_rad_m2 >= 0 ? '+' : ''}${rm.phi_peak_rad_m2.toFixed(1)}, δφ=${rm.rmsf_fwhm_rad_m2.toFixed(1)} rad m^{-2}`;
+    const peakStr = Number.isFinite(rm.phi_peak_rad_m2)
+      ? `${rm.phi_peak_rad_m2 >= 0 ? '+' : ''}${rm.phi_peak_rad_m2.toFixed(1)}`
+      : 'N/A';
+    const infoText = `φ_{peak}=${peakStr}, δφ=${fmtFinite(rm.rmsf_fwhm_rad_m2, 1)} rad m^{-2}`;
     drawMathText(ctx, infoText, padL + pw - 6, padT + 12, {
       align: 'right',
       baseline: 'middle',
@@ -1385,7 +1701,7 @@ export class MhdTopologyModal {
     if (!turb) {
       return;
     }
-    if (turb.bins.length < 2) {
+    if (!Array.isArray(turb.bins) || turb.bins.length < 2) {
       ctx.fillStyle = th.textMuted;
       ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -1404,31 +1720,49 @@ export class MhdTopologyModal {
     ctx.fillRect(padL, padT, pw, ph);
 
     const bins = turb.bins;
-    // Normalize E_K and E_B to their peak (or show normalized shell energy density) so both spectra & k^-5/3, k^-2 compare directly.
-    const ekPeak = Math.max(1e-12, ...bins.map((b) => b.e_k));
-    const ebPeak = Math.max(1e-12, ...bins.map((b) => b.e_b));
-    const ebScale = (ekPeak * Math.max(0.08, Math.min(1.2, turb.eb_ek_ratio))) / ebPeak;
+    // Normalize E_K and E_B to their peak so both spectra & k^-5/3, k^-2 compare directly.
+    const ekPeak = maxFinite([bins.map((b) => b.e_k)], 1e-12);
+    const ebPeak = maxFinite([bins.map((b) => b.e_b)], 1e-12);
+    const ratio = Number.isFinite(turb.eb_ek_ratio) ? turb.eb_ek_ratio : 0.5;
+    const ebScale = (ekPeak * clampFinite(ratio, 0.08, 1.2, 0.5)) / ebPeak;
 
-    const logKs = bins.map((b) => Math.log10(Math.max(b.k_kpc_inv, 1e-6)));
-    const lkMin = Math.min(...logKs);
-    const lkMax = Math.max(...logKs);
-
-    const allVals: number[] = [];
-    for (const b of bins) {
-      if (b.e_k > 0) allVals.push(Math.log10(b.e_k / ekPeak));
-      if (b.e_k_sol > 0) allVals.push(Math.log10(b.e_k_sol / ekPeak));
-      if (b.e_k_comp > 0) allVals.push(Math.log10(b.e_k_comp / ekPeak));
-      if (b.e_b > 0) allVals.push(Math.log10((b.e_b * ebScale) / ekPeak));
+    const logKs = bins.map((b) =>
+      Number.isFinite(b.k_kpc_inv) ? Math.log10(Math.max(b.k_kpc_inv, 1e-6)) : NaN,
+    );
+    let lkMin = Infinity;
+    let lkMax = -Infinity;
+    for (const lk of logKs) {
+      if (!Number.isFinite(lk)) continue;
+      if (lk < lkMin) lkMin = lk;
+      if (lk > lkMax) lkMax = lk;
     }
-    if (allVals.length === 0) {
+
+    let lyDataMin = Infinity;
+    let lyDataMax = -Infinity;
+    let hasPositive = false;
+    const trackLog = (raw: number) => {
+      if (!Number.isFinite(raw) || raw <= 0) return;
+      const lv = Math.log10(raw);
+      if (!Number.isFinite(lv)) return;
+      hasPositive = true;
+      if (lv < lyDataMin) lyDataMin = lv;
+      if (lv > lyDataMax) lyDataMax = lv;
+    };
+    for (const b of bins) {
+      trackLog(b.e_k / ekPeak);
+      trackLog(b.e_k_sol / ekPeak);
+      trackLog(b.e_k_comp / ekPeak);
+      trackLog((b.e_b * ebScale) / ekPeak);
+    }
+    if (!hasPositive || !Number.isFinite(lkMin) || !Number.isFinite(lkMax)) {
       ctx.fillStyle = th.textMuted;
       ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';
       ctx.fillText('No positive MHD spectral energy in current volume', w / 2, h / 2);
       return;
     }
-    const lyMax = Math.max(0.25, Math.ceil(Math.max(...allVals) * 2) / 2);
-    const lyMin = Math.max(-4.5, Math.floor(Math.min(...allVals) * 2) / 2 - 0.25);
+    const lyMax = Math.max(0.25, Math.ceil(lyDataMax * 2) / 2);
+    const lyMin = Math.min(lyMax - 0.5, Math.max(-4.5, Math.floor(lyDataMin * 2) / 2 - 0.25));
 
     const xOf = (lk: number) => padL + ((lk - lkMin) / Math.max(1e-6, lkMax - lkMin)) * pw;
     const yOf = (ly: number) => padT + ph - ((ly - lyMin) / Math.max(1e-6, lyMax - lyMin)) * ph;
@@ -1463,9 +1797,17 @@ export class MhdTopologyModal {
       let started = false;
       for (let i = 0; i < bins.length; i++) {
         const v = vals[i];
-        if (!Number.isFinite(v) || v <= 0) continue;
-        const x = xOf(logKs[i]);
+        const lk = logKs[i];
+        if (!Number.isFinite(v) || v <= 0 || !Number.isFinite(lk)) {
+          started = false;
+          continue;
+        }
+        const x = xOf(lk);
         const y = yOf(Math.log10(v));
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          started = false;
+          continue;
+        }
         if (!started) {
           ctx.moveTo(x, y);
           started = true;
@@ -1577,13 +1919,13 @@ export class MhdTopologyModal {
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
 
-    const prof = this.data?.turbulence.radial_profile;
-    if (!prof || prof.length < 2) {
+    const prof = this.data?.turbulence?.radial_profile;
+    if (!Array.isArray(prof) || prof.length < 2) {
       if (!this.data) return;
       ctx.fillStyle = th.textMuted;
       ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';
-      ctx.fillText('Computing radial magnetic energy profile...', w / 2, h / 2);
+      ctx.fillText('No radial magnetic energy profile available', w / 2, h / 2);
       return;
     }
 
@@ -1598,20 +1940,45 @@ export class MhdTopologyModal {
     ctx.fillRect(padL, padT, pw, ph);
 
     const rMin = 0;
-    const rMax = Math.max(1, prof[prof.length - 1].r_kpc * 1.05);
+    let rMax = 1;
+    let luMinData = Infinity;
+    let luMaxData = -Infinity;
+    let lbMinData = Infinity;
+    let lbMaxData = -Infinity;
+    for (const p of prof) {
+      if (Number.isFinite(p.r_kpc) && p.r_kpc * 1.05 > rMax) rMax = p.r_kpc * 1.05;
+      if (Number.isFinite(p.u_b_erg_cm3)) {
+        const lu = Math.log10(Math.max(p.u_b_erg_cm3, 1e-18));
+        if (lu < luMinData) luMinData = lu;
+        if (lu > luMaxData) luMaxData = lu;
+      }
+      if (Number.isFinite(p.u_th_erg_cm3)) {
+        const lu = Math.log10(Math.max(p.u_th_erg_cm3, 1e-18));
+        if (lu < luMinData) luMinData = lu;
+        if (lu > luMaxData) luMaxData = lu;
+      }
+      if (Number.isFinite(p.plasma_beta)) {
+        const lb = Math.log10(Math.max(p.plasma_beta, 1e-2));
+        if (lb < lbMinData) lbMinData = lb;
+        if (lb > lbMaxData) lbMaxData = lb;
+      }
+    }
+    if (!Number.isFinite(luMinData) || !Number.isFinite(luMaxData)) {
+      luMinData = -14;
+      luMaxData = -10;
+    }
+    if (!Number.isFinite(lbMinData) || !Number.isFinite(lbMaxData)) {
+      lbMinData = -0.5;
+      lbMaxData = 1.5;
+    }
 
-    const logU = prof.flatMap((p) => [
-      Math.log10(Math.max(p.u_b_erg_cm3, 1e-18)),
-      Math.log10(Math.max(p.u_th_erg_cm3, 1e-18)),
-    ]);
-    const luMax = Math.ceil(Math.max(...logU)) + 0.3;
-    const luMin = Math.floor(Math.min(...logU)) - 0.3;
+    const luMax = Math.ceil(luMaxData) + 0.3;
+    const luMin = Math.floor(luMinData) - 0.3;
 
-    const logBeta = prof.map((p) => Math.log10(Math.max(p.plasma_beta, 1e-2)));
-    const lbMax = Math.max(1.5, Math.ceil(Math.max(...logBeta) * 2) / 2 + 0.3);
-    const lbMin = Math.min(-0.5, Math.floor(Math.min(...logBeta) * 2) / 2 - 0.3);
+    const lbMax = Math.max(1.5, Math.ceil(lbMaxData * 2) / 2 + 0.3);
+    const lbMin = Math.min(-0.5, Math.floor(lbMinData * 2) / 2 - 0.3);
 
-    const xOf = (r: number) => padL + ((r - rMin) / (rMax - rMin)) * pw;
+    const xOf = (r: number) => padL + ((r - rMin) / Math.max(1e-6, rMax - rMin)) * pw;
     const yU = (lu: number) => padT + ph - ((lu - luMin) / Math.max(1e-6, luMax - luMin)) * ph;
     const yB = (lb: number) => padT + ph - ((lb - lbMin) / Math.max(1e-6, lbMax - lbMin)) * ph;
 
@@ -1655,22 +2022,40 @@ export class MhdTopologyModal {
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    prof.forEach((p, i) => {
+    let started = false;
+    for (const p of prof) {
+      if (!Number.isFinite(p.r_kpc) || !Number.isFinite(p.u_th_erg_cm3)) {
+        started = false;
+        continue;
+      }
       const x = xOf(p.r_kpc);
       const y = yU(Math.log10(Math.max(p.u_th_erg_cm3, 1e-18)));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
-    // u_B(r) magnetic energy density (gold + shaded fill).
+    // u_B(r) magnetic energy density (gold).
     ctx.beginPath();
-    prof.forEach((p, i) => {
+    started = false;
+    for (const p of prof) {
+      if (!Number.isFinite(p.r_kpc) || !Number.isFinite(p.u_b_erg_cm3)) {
+        started = false;
+        continue;
+      }
       const x = xOf(p.r_kpc);
       const y = yU(Math.log10(Math.max(p.u_b_erg_cm3, 1e-18)));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.strokeStyle = th.gold;
     ctx.lineWidth = 2.2;
     ctx.stroke();
@@ -1680,12 +2065,21 @@ export class MhdTopologyModal {
     ctx.lineWidth = 1.85;
     ctx.setLineDash([5, 3]);
     ctx.beginPath();
-    prof.forEach((p, i) => {
+    started = false;
+    for (const p of prof) {
+      if (!Number.isFinite(p.r_kpc) || !Number.isFinite(p.plasma_beta)) {
+        started = false;
+        continue;
+      }
       const x = xOf(p.r_kpc);
       const y = yB(Math.log10(Math.max(p.plasma_beta, 1e-2)));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.setLineDash([]);
     ctx.restore();
@@ -1787,16 +2181,24 @@ export class MhdTopologyModal {
     ctx.fillRect(0, 0, w, h);
 
     const st = this.data?.streamlines;
-    if (!st || st.streamlines.length === 0) return;
+    if (!st || !Array.isArray(st.streamlines) || st.streamlines.length === 0) {
+      ctx.fillStyle = th.textMuted;
+      ctx.font = `12px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.fillText('No 3D RK4 streamlines available', w / 2, h / 2);
+      return;
+    }
 
-    const half = st.half_extent_kpc;
+    const half = Number.isFinite(st.half_extent_kpc) && st.half_extent_kpc > 0 ? st.half_extent_kpc : 1;
     const scale = Math.min(w, h) * 0.36;
     const cx = w * 0.5;
     const cy = h * 0.52;
-    const cyaw = Math.cos(this.orbitYaw);
-    const syaw = Math.sin(this.orbitYaw);
-    const cp = Math.cos(this.orbitPitch);
-    const sp = Math.sin(this.orbitPitch);
+    const yaw = Number.isFinite(this.orbitYaw) ? this.orbitYaw : 0.62;
+    const pitch = clampFinite(this.orbitPitch, -1.25, 1.25, 0.42);
+    const cyaw = Math.cos(yaw);
+    const syaw = Math.sin(yaw);
+    const cp = Math.cos(pitch);
+    const sp = Math.sin(pitch);
 
     const project = (x: number, y: number, z: number): [number, number, number] => {
       const nx = x / half;
@@ -1807,7 +2209,8 @@ export class MhdTopologyModal {
       const rz = nz;
       const py = ry * cp - rz * sp;
       const pz = ry * sp + rz * cp;
-      const persp = 2.6 / (2.6 - pz * 0.55);
+      const denom = 2.6 - pz * 0.55;
+      const persp = Number.isFinite(denom) && Math.abs(denom) > 0.1 ? 2.6 / denom : 1;
       return [cx + rx * scale * persp, cy - py * scale * persp, pz];
     };
 
@@ -1838,15 +2241,26 @@ export class MhdTopologyModal {
       ctx.stroke();
     }
 
-    const bMax = Math.max(1e-3, this.data?.lic.b_max_ug ?? 10);
+    const rawBMax = this.data?.lic?.b_max_ug;
+    const bMax = typeof rawBMax === 'number' && Number.isFinite(rawBMax) && rawBMax > 0 ? rawBMax : 10;
     for (const line of st.streamlines) {
-      if (line.vertices.length < 2) continue;
+      if (!Array.isArray(line.vertices) || line.vertices.length < 2) continue;
       for (let i = 1; i < line.vertices.length; i++) {
         const v0 = line.vertices[i - 1];
         const v1 = line.vertices[i];
+        if (
+          !Number.isFinite(v0.x_kpc) || !Number.isFinite(v0.y_kpc) || !Number.isFinite(v0.z_kpc) ||
+          !Number.isFinite(v1.x_kpc) || !Number.isFinite(v1.y_kpc) || !Number.isFinite(v1.z_kpc)
+        ) {
+          continue;
+        }
         const p0 = project(v0.x_kpc, v0.y_kpc, v0.z_kpc);
         const p1 = project(v1.x_kpc, v1.y_kpc, v1.z_kpc);
-        const t = Math.min(1, Math.max(0, v1.b_mag_ug / bMax));
+        if (!Number.isFinite(p0[0]) || !Number.isFinite(p0[1]) || !Number.isFinite(p1[0]) || !Number.isFinite(p1[1])) {
+          continue;
+        }
+        const bMag = Number.isFinite(v1.b_mag_ug) ? v1.b_mag_ug : 0;
+        const t = clampFinite(bMag / bMax, 0, 1, 0);
         const [r, g, b] = sampleRgb(CMAP_INFERNO, Math.pow(t, 0.55));
         ctx.strokeStyle = `rgba(${r},${g},${b},0.86)`;
         ctx.lineWidth = 1.45;
@@ -1859,7 +2273,7 @@ export class MhdTopologyModal {
 
     drawMathText(
       ctx,
-      `Drag to orbit, ${st.streamlines.length} RK4 field lines, ⟨κ_{B}⟩=${st.mean_curvature_kpc_inv.toFixed(2)} kpc^{-1}, ⟨h_{c}⟩=${formatSci(st.mean_helicity)}`,
+      `Drag to orbit, ${st.streamlines.length} RK4 field lines, ⟨κ_{B}⟩=${fmtFinite(st.mean_curvature_kpc_inv, 2)} kpc^{-1}, ⟨h_{c}⟩=${formatSci(st.mean_helicity)}`,
       w / 2,
       14,
       { align: 'center', baseline: 'middle', color: th.textMuted, size: 10 },
@@ -1867,7 +2281,7 @@ export class MhdTopologyModal {
   }
 
   private downloadCsv(): void {
-    if (!this.data?.csv) return;
+    if (!this.data?.csv || typeof this.data.csv !== 'string') return;
     const blob = new Blob([this.data.csv], { type: 'text/csv;charset=utf-8' });
     const filename = `halosight_mhd_${this.source}_${this.rmBand}.csv`;
     triggerBlobDownload(blob, filename);
@@ -1876,8 +2290,11 @@ export class MhdTopologyModal {
   }
 
   private async copyApjLatex(): Promise<void> {
-    if (!this.data?.apj_latex) return;
+    if (!this.data?.apj_latex || typeof this.data.apj_latex !== 'string') return;
     try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('Clipboard unavailable');
+      }
       await navigator.clipboard.writeText(this.data.apj_latex);
       uisfx.play('select');
       this.opts.onNotify?.('Copied ApJ LaTeX table', 'Ready to paste into manuscript');
@@ -1891,12 +2308,7 @@ export class MhdTopologyModal {
 
   destroy(): void {
     this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.ro?.disconnect();
-    this.ro = null;
-    this.unsubStore?.();
-    this.unsubStore = null;
+    this.dispose();
     this.el.remove();
   }
 }
