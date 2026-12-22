@@ -392,6 +392,10 @@ const VALID_STEP_TABS: ReadonlySet<StepTabId> = new Set(['dataset', 'container',
 const FORBIDDEN_KEYS: ReadonlySet<string> = new Set(['__proto__', 'constructor', 'prototype']);
 const MAX_ERROR_LEN = 320;
 
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
+}
+
 function clampInt(raw: unknown, min: number, max: number, fallback: number): number {
   const n = typeof raw === 'number' ? raw : Number(raw);
   if (!Number.isFinite(n)) return fallback;
@@ -894,6 +898,8 @@ export class YtWorkbenchModal {
   private installRequestGen = 0;
 
   private focusTrap: ModalFocusTrap | null = null;
+  private busyTokens = new Set<symbol>();
+  private plotImageFailed = false;
 
   constructor(opts: YtWorkbenchModalOptions = {}) {
     this.opts = opts;
@@ -922,12 +928,38 @@ export class YtWorkbenchModal {
     }
   }
 
-  private setBusy(busy: boolean): void {
+  private syncBusyAttr(): void {
     const dialog = this.q<HTMLElement>('.ytwb-dialog');
-    dialog?.setAttribute('aria-busy', busy ? 'true' : 'false');
+    dialog?.setAttribute('aria-busy', this.busyTokens.size > 0 ? 'true' : 'false');
+  }
+
+  private beginBusy(): symbol {
+    const token = Symbol('ytwb-busy');
+    this.busyTokens.add(token);
+    this.syncBusyAttr();
+    return token;
+  }
+
+  private endBusy(token: symbol): void {
+    this.busyTokens.delete(token);
+    this.syncBusyAttr();
+  }
+
+  private clearAllBusy(): void {
+    this.busyTokens.clear();
+    this.syncBusyAttr();
+  }
+
+  private resetInstallButton(): void {
+    const btn = this.q<HTMLButtonElement>('[data-action="install-cgm-env"]');
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Install Managed cgm Env';
+    }
   }
 
   public abortPendingRequests(): void {
+    const hadExec = this.execAbort !== null;
     this.statusAbort?.abort();
     this.statusAbort = null;
     this.browseAbort?.abort();
@@ -940,10 +972,20 @@ export class YtWorkbenchModal {
     this.installAbort = null;
     this.statusRequestGen += 1;
     this.browseRequestGen += 1;
+    this.loadRequestGen += 1;
     this.execRequestGen += 1;
     this.installRequestGen += 1;
     this.detachPlotImage();
-    this.setBusy(false);
+    this.clearAllBusy();
+    this.resetInstallButton();
+    if (hadExec) {
+      const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
+      if (hud && hud.textContent === 'Executing in yt worker...') {
+        hud.textContent = this.lastResult
+          ? 'Execution cancelled'
+          : 'Load a dataset and click Execute in yt to render';
+      }
+    }
   }
 
   public open(opts?: { popout?: boolean }): void {
@@ -1485,7 +1527,9 @@ export class YtWorkbenchModal {
       '[data-input="cut-combinator"]',
       '[data-input="ortho-axis"]',
     ]) {
-      this.q(sel)?.addEventListener('change', () => this.syncContainerFromInputs());
+      this.q(sel)?.addEventListener('change', () => {
+        if (!this.destroyed) this.syncContainerFromInputs();
+      });
     }
     for (const sel of [
       '[data-input="container-radius"]',
@@ -1514,9 +1558,12 @@ export class YtWorkbenchModal {
       '[data-input="ortho-c1"]',
       '[data-input="ortho-c2"]',
     ]) {
-      this.q(sel)?.addEventListener('input', () => this.syncContainerFromInputs());
+      this.q(sel)?.addEventListener('input', () => {
+        if (!this.destroyed) this.syncContainerFromInputs();
+      });
     }
     this.q<HTMLSelectElement>('[data-input="plot-mode"]')?.addEventListener('change', (ev) => {
+      if (this.destroyed) return;
       const m = (ev.target as HTMLSelectElement).value as YtPlotMode;
       const xf = this.q<HTMLInputElement>('[data-input="plot-xfield"]');
       if (xf) {
@@ -1529,13 +1576,14 @@ export class YtWorkbenchModal {
       }
     });
     this.q<HTMLSelectElement>('[data-input="plot-center-mode"]')?.addEventListener('change', (ev) => {
+      if (this.destroyed) return;
       const wrap = this.q<HTMLElement>('[data-slot="plot-center-coords-wrap"]');
       if (wrap) {
         wrap.style.display = (ev.target as HTMLSelectElement).value === 'coords' ? 'flex' : 'none';
       }
     });
     this.q('[data-action="add-condition"]')?.addEventListener('click', () => {
-      if (this.requestState.container.kind !== 'cut_region') return;
+      if (this.destroyed || this.requestState.container.kind !== 'cut_region') return;
       const conds = this.requestState.container.conditions ?? [];
       conds.push({
         field: ['gas', 'temperature'],
@@ -1550,6 +1598,7 @@ export class YtWorkbenchModal {
 
     // Derived field preset & add
     this.q<HTMLSelectElement>('[data-input="df-preset"]')?.addEventListener('change', (ev) => {
+      if (this.destroyed) return;
       const id = (ev.target as HTMLSelectElement).value;
       const preset = YT_DERIVED_FIELD_PRESETS.find((p) => p.id === id);
       if (!preset) return;
@@ -1598,17 +1647,20 @@ export class YtWorkbenchModal {
     // Interactive hover readout on plot canvas
     const canvas = this.q<HTMLCanvasElement>('[data-slot="plot-canvas"]');
     canvas?.addEventListener('mousemove', (ev) => {
-      if (this.destroyed || !this.isOpenFlag) return;
+      if (this.destroyed || !this.isOpenFlag || this.plotImageFailed) return;
       const frb = this.lastResult?.frb;
       const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
-      if (!frb || !hud || !canvas) return;
+      if (!isPlainRecord(frb) || !hud || !canvas) return;
       const rect = canvas.getBoundingClientRect();
       if (!Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 0 || rect.height <= 0) return;
       const nx = (ev.clientX - rect.left) / rect.width;
       const ny = (ev.clientY - rect.top) / rect.height;
       const sample = sampleFrbAtNormalized(frb, nx, ny);
       if (!sample) {
-        hud.textContent = `Hover over plot data region for live (${frb.x_label}, ${frb.y_label}) -> value [${frb.z_units}] readout`;
+        const xLabel = String(frb.x_label ?? 'x');
+        const yLabel = String(frb.y_label ?? 'y');
+        const zUnits = String(frb.z_units ?? '');
+        hud.textContent = `Hover over plot data region for live (${xLabel}, ${yLabel}) -> value [${zUnits}] readout`;
         return;
       }
       const valStr = sample.value !== null && Number.isFinite(sample.value) ? sample.value.toExponential(3) : 'NaN';
@@ -1655,7 +1707,7 @@ export class YtWorkbenchModal {
       btn.disabled = true;
       btn.textContent = 'Installing cgm env...';
     }
-    this.setBusy(true);
+    const busyToken = this.beginBusy();
     try {
       const resp = await fetch(`${API_BASE}/api/envs/cgm/install`, {
         method: 'POST',
@@ -1681,12 +1733,9 @@ export class YtWorkbenchModal {
       this.setError(`Failed to install cgm env: ${sanitizeErrorMsg(err)}`);
     } finally {
       if (this.installAbort === ac) this.installAbort = null;
+      this.endBusy(busyToken);
       if (gen === this.installRequestGen) {
-        this.setBusy(false);
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = 'Install Managed cgm Env';
-        }
+        this.resetInstallButton();
       }
     }
   }
@@ -2057,7 +2106,7 @@ export class YtWorkbenchModal {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = (await resp.json().catch(() => null)) as YtStatusResponse | null;
       if (this.destroyed || ac.signal.aborted || gen !== this.statusRequestGen) return;
-      if (!data || typeof data !== 'object') {
+      if (!isPlainRecord(data)) {
         throw new Error('Malformed status response payload');
       }
       this.status = data;
@@ -2099,7 +2148,7 @@ export class YtWorkbenchModal {
     }
     if (frontendsEl) {
       const frontends = Array.isArray(this.status.supported_frontends)
-        ? this.status.supported_frontends
+        ? this.status.supported_frontends.filter((f) => isPlainRecord(f))
         : [];
       frontendsEl.innerHTML = frontends
         .map(
@@ -2133,7 +2182,7 @@ export class YtWorkbenchModal {
       }
       const data = (await resp.json().catch(() => null)) as YtBrowseResponse | null;
       if (this.destroyed || ac.signal.aborted || gen !== this.browseRequestGen || !this.isOpenFlag) return;
-      if (!data || typeof data !== 'object' || !Array.isArray(data.entries)) {
+      if (!isPlainRecord(data) || !Array.isArray(data.entries)) {
         this.browseError = 'Malformed directory listing payload';
         if (!this.browseData) {
           this.clearColdSkeletonsOnError('browse');
@@ -2169,28 +2218,36 @@ export class YtWorkbenchModal {
     }
 
     for (const entry of entries) {
+      if (!isPlainRecord(entry)) continue;
+      const rawHint = entry.yt_dataset_hint;
+      const hint =
+        isPlainRecord(rawHint) && rawHint.detected !== false
+          ? rawHint
+          : null;
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'ytwb-browser-item';
       btn.setAttribute('data-cursor', 'pointer');
-      const badgeHtml = entry.yt_dataset_hint
-        ? `<span class="ytwb-badge">${escapeHtml(String(entry.yt_dataset_hint.badge ?? 'Dataset'))}</span>`
+      const badgeHtml = hint
+        ? `<span class="ytwb-badge">${escapeHtml(String(hint.badge ?? 'Dataset'))}</span>`
         : entry.is_dir
           ? '<span style="font-size:11px;color:var(--text-muted,#94a3b8);">DIR</span>'
           : '';
       btn.innerHTML = `<span class="ytwb-mono">${escapeHtml(String(entry.name ?? ''))}</span>${badgeHtml}`;
       btn.addEventListener('click', () => {
         if (this.destroyed) return;
-        const entryPath = entry.yt_dataset_hint?.entrypoint_path || entry.path;
-        if (entry.yt_dataset_hint && entryPath) {
+        const hintPath = typeof hint?.entrypoint_path === 'string' ? hint.entrypoint_path : '';
+        const rawEntryPath = typeof entry.path === 'string' ? entry.path : '';
+        const entryPath = hintPath || rawEntryPath;
+        if (hint && entryPath) {
           const input = this.q<HTMLInputElement>('[data-input="dataset-path"]');
           if (input) input.value = entryPath;
           void this.loadDataset(entryPath);
-        } else if (entry.is_dir) {
-          void this.browseDirectory(entry.path);
-        } else {
+        } else if (entry.is_dir && rawEntryPath) {
+          void this.browseDirectory(rawEntryPath);
+        } else if (rawEntryPath) {
           const input = this.q<HTMLInputElement>('[data-input="dataset-path"]');
-          if (input) input.value = entry.path;
+          if (input) input.value = rawEntryPath;
         }
       });
       listEl.appendChild(btn);
@@ -2199,6 +2256,7 @@ export class YtWorkbenchModal {
 
   private clearExecuteResultDisplay(): void {
     this.lastResult = null;
+    this.plotImageFailed = false;
     this.detachPlotImage();
     this.execAbort?.abort();
     this.execAbort = null;
@@ -2232,7 +2290,7 @@ export class YtWorkbenchModal {
     const gen = ++this.loadRequestGen;
     this.setError(null);
     this.loadError = null;
-    this.setBusy(true);
+    const busyToken = this.beginBusy();
     if (!this.loadedDataset) {
       this.renderColdSkeletons('load');
     }
@@ -2259,7 +2317,7 @@ export class YtWorkbenchModal {
         this.setError(this.loadError);
         return;
       }
-      if (!body || typeof body !== 'object' || typeof body.dataset_id !== 'string') {
+      if (!isPlainRecord(body) || typeof body.dataset_id !== 'string') {
         this.loadError = 'Malformed dataset metadata payload';
         if (!this.loadedDataset) {
           this.clearColdSkeletonsOnError('load');
@@ -2273,7 +2331,10 @@ export class YtWorkbenchModal {
       this.requestState.dataset_id = body.dataset_id;
       this.requestState.path = path;
       this.renderDatasetMeta();
-      this.opts.onNotify?.('yt Dataset Loaded', `${body.basename} (${body.sim_code_label})`);
+      this.opts.onNotify?.(
+        'yt Dataset Loaded',
+        `${String(body.basename ?? '')} (${String(body.sim_code_label ?? '')})`,
+      );
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
         if (gen === this.loadRequestGen && !this.loadedDataset) {
@@ -2289,7 +2350,7 @@ export class YtWorkbenchModal {
       this.setError(this.loadError);
     } finally {
       if (this.loadAbort === ac) this.loadAbort = null;
-      if (gen === this.loadRequestGen) this.setBusy(false);
+      this.endBusy(busyToken);
     }
   }
 
@@ -2327,7 +2388,7 @@ export class YtWorkbenchModal {
     this.execAbort = ac;
     const gen = ++this.execRequestGen;
     this.setError(null);
-    this.setBusy(true);
+    const busyToken = this.beginBusy();
 
     const rawMode = (this.q<HTMLSelectElement>('[data-input="plot-mode"]')?.value ?? 'slice') as YtPlotMode;
     const mode: YtPlotMode = VALID_PLOT_MODES.has(rawMode) ? rawMode : 'slice';
@@ -2428,7 +2489,7 @@ export class YtWorkbenchModal {
         if (hud) hud.textContent = 'Execution failed';
         return;
       }
-      if (!body || typeof body !== 'object') {
+      if (!isPlainRecord(body)) {
         this.setError('Malformed yt execution response payload');
         if (hud) hud.textContent = 'Execution failed';
         return;
@@ -2441,11 +2502,12 @@ export class YtWorkbenchModal {
       if (hud) hud.textContent = 'Execution failed';
     } finally {
       if (this.execAbort === ac) this.execAbort = null;
-      if (gen === this.execRequestGen) this.setBusy(false);
+      this.endBusy(busyToken);
     }
   }
 
   private renderExecuteResult(res: YtExecuteResponse, gen: number = this.execRequestGen): void {
+    this.plotImageFailed = false;
     this.detachPlotImage();
     const canvas = this.q<HTMLCanvasElement>('[data-slot="plot-canvas"]');
     const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
@@ -2485,9 +2547,11 @@ export class YtWorkbenchModal {
       img.onerror = () => {
         if (this.activePlotImage === img) this.activePlotImage = null;
         if (this.destroyed || !this.isOpenFlag || gen !== this.execRequestGen) return;
+        this.plotImageFailed = true;
         const ctx = canvas.getContext('2d');
         ctx?.clearRect(0, 0, canvas.width, canvas.height);
         this.setError('Failed to decode rendered plot image.');
+        if (hud) hud.textContent = 'Failed to decode rendered plot image.';
       };
       img.src = `data:image/png;base64,${res.png_base64}`;
     } else if (canvas) {
@@ -2498,13 +2562,14 @@ export class YtWorkbenchModal {
     if (hud) {
       const f0 = Array.isArray(res.field) ? String(res.field[0] ?? '') : '';
       const f1 = Array.isArray(res.field) ? String(res.field[1] ?? '') : '';
-      hud.textContent = res.frb
-        ? `Hover over plot for live (${res.frb.x_label}, ${res.frb.y_label}) -> value [${res.frb.z_units}] readout`
-        : `Rendered ${res.mode} for (${f0}, ${f1})`;
+      const frb = isPlainRecord(res.frb) ? res.frb : null;
+      hud.textContent = frb
+        ? `Hover over plot for live (${String(frb.x_label ?? 'x')}, ${String(frb.y_label ?? 'y')}) -> value [${String(frb.z_units ?? '')}] readout`
+        : `Rendered ${String(res.mode ?? 'plot')} for (${f0}, ${f1})`;
     }
 
     if (statsGrid) {
-      if (res.volume_stats && typeof res.volume_stats === 'object') {
+      if (isPlainRecord(res.volume_stats)) {
         const st = res.volume_stats;
         const units = escapeHtml(String(st.field_units ?? ''));
         statsGrid.style.display = 'grid';

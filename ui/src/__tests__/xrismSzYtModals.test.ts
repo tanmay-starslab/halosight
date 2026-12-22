@@ -1101,4 +1101,307 @@ describe('YtWorkbenchModal hardening (helpers, lifecycle, bounds, XSS, Escape/AR
       }
     });
   });
+
+  it('preserves active_snapshot readouts outside slider bounds, aborts sibling fetches on failure, and handles null array elements & formatting edge cases', async () => {
+    await withDom(async ({ window, document }) => {
+      const restoreCanvas = patchCanvasInDom(window);
+      const origFetch = globalThis.fetch;
+      const notes: Array<[string, string | undefined]> = [];
+      let failSz = false;
+      const siblingSignals: AbortSignal[] = [];
+
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/export')) {
+          return makeJsonResponse({ filename: 'empty.csv', content: '' });
+        }
+        if (failSz) {
+          if (init?.signal) siblingSignals.push(init.signal);
+          if (url.includes('/sz-hydrostatic')) {
+            throw new Error('SZ boom');
+          }
+          return new Promise<Response>(() => {});
+        }
+        if (url.includes('/spectrum')) {
+          return makeJsonResponse(
+            makeXrismSpectrum({
+              preset_id: 'active_snapshot',
+              kt_kev: 15.0,
+              sigma_turb_kms: 750,
+              v_bulk_kms: 1200,
+              z_fe_solar: 2.0,
+              tau_w: 5.0,
+              resonance_suppression_frac: Number.NaN,
+              counts_model: [100, 1.6e308, 100],
+              lines: [
+                null,
+                {
+                  id: 'w',
+                  label: 'Fe XXV w',
+                  ion: 'Fe XXV',
+                  rest_energy_kev: 6.7004,
+                  shifted_energy_kev: 6.7004,
+                  obs_energy_kev: 6.5825,
+                  emissivity_rel: 1.0,
+                  optical_depth: 2.2,
+                  escape_fraction: 0.476,
+                  thermal_sigma_ev: 1.8,
+                  turb_sigma_ev: 3.6,
+                  lsf_sigma_ev: 2.1,
+                  total_fwhm_ev: 10.8,
+                  integrated_counts: 4500,
+                },
+              ],
+            }),
+          );
+        }
+        if (url.includes('/sz-hydrostatic')) {
+          return makeJsonResponse(
+            makeXrismSz({
+              preset_id: 'active_snapshot',
+              kt_kev: 15.0,
+              sigma_turb_kms: 750,
+              y_min_pos: 1e-3,
+              y_peak: 1e-5,
+            }),
+          );
+        }
+        return makeJsonResponse(
+          makeXrismBenchmarks({
+            scaling_points: [null],
+            xrism_turbulence_benchmarks: [null],
+            hydrostatic_bias_benchmarks: [null],
+          }),
+        );
+      }) as typeof fetch;
+
+      try {
+        const modal = new XrismSzModal({
+          onNotify: (m, s) => notes.push([m, s]),
+        });
+        document.body.appendChild(modal.el);
+        modal.open('spectrum');
+        await flushAsync(20);
+
+        const presetSel = modal.el.querySelector<HTMLSelectElement>('[data-slot="preset-select"]')!;
+        presetSel.value = 'active_snapshot';
+        presetSel.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
+        await flushAsync(20);
+
+        // Actual snapshot values beyond slider bounds are preserved in readouts
+        assert.equal(modal.el.querySelector('[data-val="kt"]')?.textContent, '15.00 keV');
+        assert.match(modal.el.querySelector('[data-val="sigma"]')?.textContent ?? '', /^750/);
+        assert.match(modal.el.querySelector('[data-val="vbulk"]')?.textContent ?? '', /^\+1200/);
+        assert.match(modal.el.querySelector('[data-val="zfe"]')?.textContent ?? '', /^2\.00/);
+        assert.equal(modal.el.querySelector('[data-val="tauw"]')?.textContent, '5.00');
+
+        // Non-finite suppression fallback renders '—' rather than '−—'
+        const kpiText = modal.el.querySelector('[data-slot="kpi-strip"]')?.textContent ?? '';
+        assert.ok(!kpiText.includes('\u2212\u2014'), `KPI leaked '−—': ${kpiText}`);
+
+        // Empty slider input does not coerce to min
+        const sigmaInput = modal.el.querySelector<HTMLInputElement>('[data-param="sigma"]')!;
+        sigmaInput.type = 'text';
+        sigmaInput.value = '';
+        sigmaInput.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+        assert.match(modal.el.querySelector('[data-val="sigma"]')?.textContent ?? '', /^750/);
+        sigmaInput.type = 'range';
+
+        // Switch to sz_maps to exercise inverted y_min_pos > y_peak guard
+        modal.el.querySelector<HTMLButtonElement>('[data-tab="sz_maps"]')!.click();
+        await flushAsync(10);
+
+        // Empty export content does not emit success notification
+        modal.el.querySelector<HTMLButtonElement>('[data-action="export-csv"]')!.click();
+        await flushAsync(20);
+        assert.equal(notes.length, 1);
+        assert.equal(notes[0][0], 'Export failed');
+
+        // Early Promise.all rejection aborts remaining sibling fetches
+        failSz = true;
+        presetSel.value = 'coma';
+        presetSel.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
+        await flushAsync(20);
+        assert.ok(siblingSignals.length >= 2 && siblingSignals.every((s) => s.aborted));
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        restoreCanvas();
+      }
+    });
+  });
+
+  it('tracks concurrent aria-busy via tokens, resets install button & HUD on cancel/onerror, and guards null/non-detected browser entries', async () => {
+    await withDom(async ({ window }) => {
+      const restoreCanvas = patchCanvasInDom(window);
+      const origFetch = globalThis.fetch;
+      const origImage = (globalThis as Record<string, unknown>).Image;
+      const createdImages: Array<{ onload: (() => void) | null; onerror: (() => void) | null; src: string }> = [];
+
+      class FakeImage {
+        width = 100;
+        height = 100;
+        onload: (() => void) | null = null;
+        onerror: (() => void) | null = null;
+        src = '';
+        constructor() {
+          createdImages.push(this);
+        }
+      }
+      (globalThis as Record<string, unknown>).Image = FakeImage;
+
+      let loadDef = deferred<Response>();
+      let execDef = deferred<Response>();
+      let installDef = deferred<Response>();
+      let statusArrayPayload = false;
+
+      globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/status')) {
+          if (statusArrayPayload) return makeJsonResponse([]);
+          return makeJsonResponse({
+            yt_available: false,
+            unyt_available: false,
+            yt_version: null,
+            unyt_version: null,
+            python_executable: null,
+            worker_script_available: true,
+            supported_frontends: [null, { code: 'FLASH', frontend: 'FLASHDataset', pattern: '*.h5' }],
+            install_command: 'pip install yt unyt',
+          });
+        }
+        if (url.includes('/browse')) {
+          return makeJsonResponse({
+            current_path: '/data',
+            parent_path: null,
+            roots: ['/data'],
+            entries: [
+              null,
+              {
+                name: 'not_detected.h5',
+                path: '/data/not_detected.h5',
+                is_dir: false,
+                size_bytes: 10,
+                yt_dataset_hint: { detected: false, code: 'FLASH', entrypoint_path: '/data/not_detected.h5', badge: 'NO' },
+              },
+            ],
+          });
+        }
+        if (url.includes('/load')) {
+          const sig = init?.signal;
+          return new Promise<Response>((res, rej) => {
+            sig?.addEventListener('abort', () => {
+              const err = new Error('Aborted');
+              err.name = 'AbortError';
+              rej(err);
+            });
+            void loadDef.promise.then(res, rej);
+          });
+        }
+        if (url.includes('/execute')) return execDef.promise;
+        if (url.includes('/envs/cgm/install')) return installDef.promise;
+        return makeJsonResponse({});
+      }) as typeof fetch;
+
+      try {
+        const modal = new YtWorkbenchModal();
+        modal.open();
+        await flushAsync(20);
+
+        const dialog = modal.el.querySelector<HTMLElement>('.ytwb-dialog')!;
+        const installBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="install-cgm-env"]')!;
+        const hud = modal.el.querySelector<HTMLElement>('[data-slot="hover-hud"]')!;
+
+        // Clicking a browser entry with detected: false sets path input instead of loading
+        const item = modal.el.querySelector<HTMLButtonElement>('.ytwb-browser-item')!;
+        assert.equal(item.querySelector('.ytwb-badge'), null);
+        item.click();
+        assert.equal(modal.el.querySelector<HTMLInputElement>('[data-input="dataset-path"]')?.value, '/data/not_detected.h5');
+
+        // Start install + load + execute, then close mid-flight
+        installBtn.click();
+        assert.equal(installBtn.disabled, true);
+        modal.el.querySelector<HTMLButtonElement>('[data-action="load-dataset"]')!.click();
+        modal.el.querySelector<HTMLButtonElement>('[data-action="execute-yt"]')!.click();
+        assert.equal(hud.textContent, 'Executing in yt worker...');
+        assert.equal(dialog.getAttribute('aria-busy'), 'true');
+
+        modal.close();
+        assert.equal(dialog.getAttribute('aria-busy'), 'false');
+        assert.equal(installBtn.disabled, false);
+        assert.equal(installBtn.textContent, 'Install Managed cgm Env');
+        assert.notEqual(hud.textContent, 'Executing in yt worker...');
+
+        // Reopen and start execute; stale aborted load settling must NOT clear aria-busy
+        const prevLoadDef = loadDef;
+        loadDef = deferred<Response>();
+        execDef = deferred<Response>();
+        installDef = deferred<Response>();
+
+        modal.open();
+        await flushAsync(15);
+        modal.el.querySelector<HTMLButtonElement>('[data-action="execute-yt"]')!.click();
+        assert.equal(dialog.getAttribute('aria-busy'), 'true');
+
+        prevLoadDef.resolve(makeJsonResponse(makeYtDataset()));
+        await flushAsync(15);
+        assert.equal(dialog.getAttribute('aria-busy'), 'true', 'Aborted load must not clear active execute aria-busy');
+
+        // Resolve execute with FRB and trigger img.onerror -> HUD must clear hover prompt
+        execDef.resolve(
+          makeJsonResponse({
+            dataset_id: 'ds-1',
+            mode: 'slice',
+            field: ['gas', 'density'],
+            registered_derived_fields: [],
+            png_base64: 'AAAA',
+            frb: {
+              width: 2,
+              height: 2,
+              values: [[1, 2], [3, 4]],
+              xmin: 0,
+              xmax: 1,
+              ymin: 0,
+              ymax: 1,
+              x_label: 'x',
+              y_label: 'y',
+              x_units: 'kpc',
+              y_units: 'kpc',
+              z_units: 'g/cm**3',
+              vmin: 1,
+              vmax: 4,
+              log_scale: false,
+            },
+            profile_1d: null,
+            volume_stats: null,
+            python_script: 'import yt',
+            notebook_json: { cells: [] },
+          }),
+        );
+        await flushAsync(15);
+        assert.equal(dialog.getAttribute('aria-busy'), 'false');
+        createdImages.at(-1)?.onerror?.();
+        assert.equal(hud.textContent, 'Failed to decode rendered plot image.');
+
+        // Mousemove over failed canvas must not restore hover prompt
+        modal.el.querySelector<HTMLCanvasElement>('[data-slot="plot-canvas"]')!.dispatchEvent(
+          new window.MouseEvent('mousemove', { bubbles: true, clientX: 50, clientY: 50 }) as unknown as Event,
+        );
+        assert.equal(hud.textContent, 'Failed to decode rendered plot image.');
+
+        // Array payload on /status is rejected cleanly
+        statusArrayPayload = true;
+        modal.el.querySelector<HTMLButtonElement>('[data-action="refresh-status"]')!.click();
+        await flushAsync(15);
+        assert.equal(modal.el.querySelector('[data-slot="status-pill"]')?.textContent, 'yt status probe failed');
+
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+        (globalThis as Record<string, unknown>).Image = origImage;
+        restoreCanvas();
+      }
+    });
+  });
 });

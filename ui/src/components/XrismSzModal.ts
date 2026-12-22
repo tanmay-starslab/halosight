@@ -319,9 +319,15 @@ const PARAM_BOUNDS: Record<'sigma' | 'kt' | 'zfe' | 'tauw' | 'vbulk' | 'exp', re
 };
 
 function clampFinite(raw: unknown, min: number, max: number): number | null {
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  if (typeof raw !== 'number' && typeof raw !== 'string') return null;
   const n = typeof raw === 'number' ? raw : Number(raw);
   if (!Number.isFinite(n)) return null;
   return Math.max(min, Math.min(max, n));
+}
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val) && typeof val === 'object' && !Array.isArray(val);
 }
 
 function isSafeMapDim(dim: unknown): dim is number {
@@ -329,8 +335,8 @@ function isSafeMapDim(dim: unknown): dim is number {
 }
 
 function isValidSpectrumResult(val: unknown): val is XrismSpectrumResult {
-  if (!val || typeof val !== 'object') return false;
-  const obj = val as Record<string, unknown>;
+  if (!isPlainRecord(val)) return false;
+  const obj = val;
   return (
     Array.isArray(obj.energy_rest_kev) &&
     Array.isArray(obj.counts_model) &&
@@ -342,8 +348,8 @@ function isValidSpectrumResult(val: unknown): val is XrismSpectrumResult {
 }
 
 function isValidSzResult(val: unknown): val is XrismSzHydrostaticResult {
-  if (!val || typeof val !== 'object') return false;
-  const obj = val as Record<string, unknown>;
+  if (!isPlainRecord(val)) return false;
+  const obj = val;
   return (
     Array.isArray(obj.radial_bins) &&
     Array.isArray(obj.compton_y_map) &&
@@ -356,8 +362,8 @@ function isValidSzResult(val: unknown): val is XrismSzHydrostaticResult {
 }
 
 function isValidBenchmarks(val: unknown): val is XrismBenchmarksBundle {
-  if (!val || typeof val !== 'object') return false;
-  const obj = val as Record<string, unknown>;
+  if (!isPlainRecord(val)) return false;
+  const obj = val;
   return (
     Array.isArray(obj.scaling_points) &&
     Array.isArray(obj.ym_planck_band) &&
@@ -1043,8 +1049,10 @@ export class XrismSzModal {
     setHtml('kt', `${safeFixed(this.ktKev, 2)} keV`);
     setHtml('zfe', `${safeFixed(this.zFeSolar, 2)} Z<sub>&#8857;</sub>`);
     setHtml('tauw', safeFixed(this.tauW, 2));
-    const vSign = Number.isFinite(this.vBulkKms) && this.vBulkKms < 0 ? '&minus;' : '+';
-    setHtml('vbulk', `${vSign}${Number.isFinite(this.vBulkKms) ? Math.abs(Math.round(this.vBulkKms)) : '\u2014'} km s<sup>&minus;1</sup>`);
+    const vBulkHtml = Number.isFinite(this.vBulkKms)
+      ? `${this.vBulkKms < 0 ? '&minus;' : '+'}${Math.abs(Math.round(this.vBulkKms))} km s<sup>&minus;1</sup>`
+      : '\u2014';
+    setHtml('vbulk', vBulkHtml);
     setHtml('exp', `${safeRoundLocale(this.exposureKs)} ks`);
   }
 
@@ -1208,25 +1216,19 @@ export class XrismSzModal {
       this.setColdLoadingSkeletons(false);
       if (this.preset === 'active_snapshot') {
         if (!this.editedParams.has('kt') && Number.isFinite(spec.kt_kev)) {
-          this.ktKev = clampFinite(spec.kt_kev, PARAM_BOUNDS.kt[0], PARAM_BOUNDS.kt[1]) ?? this.ktKev;
+          this.ktKev = spec.kt_kev;
         }
         if (!this.editedParams.has('sigma') && Number.isFinite(spec.sigma_turb_kms)) {
-          this.sigmaTurbKms =
-            clampFinite(spec.sigma_turb_kms, PARAM_BOUNDS.sigma[0], PARAM_BOUNDS.sigma[1]) ??
-            this.sigmaTurbKms;
+          this.sigmaTurbKms = spec.sigma_turb_kms;
         }
         if (!this.editedParams.has('vbulk') && Number.isFinite(spec.v_bulk_kms)) {
-          this.vBulkKms =
-            clampFinite(spec.v_bulk_kms, PARAM_BOUNDS.vbulk[0], PARAM_BOUNDS.vbulk[1]) ??
-            this.vBulkKms;
+          this.vBulkKms = spec.v_bulk_kms;
         }
         if (!this.editedParams.has('zfe') && Number.isFinite(spec.z_fe_solar)) {
-          this.zFeSolar =
-            clampFinite(spec.z_fe_solar, PARAM_BOUNDS.zfe[0], PARAM_BOUNDS.zfe[1]) ?? this.zFeSolar;
+          this.zFeSolar = spec.z_fe_solar;
         }
         if (!this.editedParams.has('tauw') && Number.isFinite(spec.tau_w)) {
-          this.tauW =
-            clampFinite(spec.tau_w, PARAM_BOUNDS.tauw[0], PARAM_BOUNDS.tauw[1]) ?? this.tauW;
+          this.tauW = spec.tau_w;
         }
         this.syncSliderInputs();
         this.syncSliderReadouts();
@@ -1248,6 +1250,7 @@ export class XrismSzModal {
       this.scheduleDraw();
     } catch (err) {
       if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
+      ctrl.abort();
       this.loading = false;
       this.setBusy(false);
       this.setColdLoadingSkeletons(false);
@@ -1284,8 +1287,11 @@ export class XrismSzModal {
         throw new Error(`HTTP ${resp.status}${detail}`);
       }
       const data = (await resp.json().catch(() => null)) as { filename?: unknown; content?: unknown } | null;
-      if (!data || typeof data.content !== 'string' || typeof data.filename !== 'string') {
+      if (!isPlainRecord(data) || typeof data.content !== 'string' || typeof data.filename !== 'string') {
         throw new Error('Malformed export response payload');
+      }
+      if (data.content.length === 0) {
+        throw new Error('Empty export response payload');
       }
       const safeName = sanitizeExportFilename(
         data.filename,
@@ -1341,7 +1347,13 @@ export class XrismSzModal {
         {
           label: formatMathHtml('Resonance $w/z$ Ratio'),
           value: safeFixed(s.w_to_z_ratio, 2),
-          sub: formatMathHtml(`Thin ${safeFixed(s.w_to_z_optically_thin, 2)}, \u2212${safePct(s.resonance_suppression_frac, 0)} at $\\tau_w=${safeFixed(s.tau_w, 1)}$`),
+          sub: formatMathHtml(
+            `Thin ${safeFixed(s.w_to_z_optically_thin, 2)}, ${
+              Number.isFinite(s.resonance_suppression_frac)
+                ? `\u2212${safePct(s.resonance_suppression_frac, 0)}`
+                : '\u2014'
+            } at $\\tau_w=${safeFixed(s.tau_w, 1)}$`,
+          ),
         },
         {
           label: formatMathHtml('Fe XXVI / Fe XXV'),
@@ -1443,7 +1455,9 @@ export class XrismSzModal {
   private renderLineTable(): void {
     const s = this.specData;
     if (!s || !this.lineTableBodyEl) return;
-    const lines = Array.isArray(s.lines) ? s.lines : [];
+    const lines = Array.isArray(s.lines)
+      ? s.lines.filter((ln): ln is XrismFeLineInfo => isPlainRecord(ln))
+      : [];
     this.lineTableBodyEl.innerHTML = lines
       .map(
         (ln) => `
@@ -1466,7 +1480,7 @@ export class XrismSzModal {
     if (!bm || !this.benchTableBodyEl) return;
     const rows: string[] = [];
     const turbBench = Array.isArray(bm.xrism_turbulence_benchmarks)
-      ? bm.xrism_turbulence_benchmarks
+      ? bm.xrism_turbulence_benchmarks.filter((t): t is XrismTurbulenceBenchmark => isPlainRecord(t))
       : [];
     for (const t of turbBench) {
       rows.push(`
@@ -1479,7 +1493,7 @@ export class XrismSzModal {
         </tr>`);
     }
     const biasBench = Array.isArray(bm.hydrostatic_bias_benchmarks)
-      ? bm.hydrostatic_bias_benchmarks
+      ? bm.hydrostatic_bias_benchmarks.filter((b): b is HydrostaticBiasBenchmark => isPlainRecord(b))
       : [];
     for (const b of biasBench) {
       rows.push(`
@@ -1566,8 +1580,12 @@ export class XrismSzModal {
         if (ct !== null) yMax = Math.max(yMax, ct);
       }
     }
-    if (!Number.isFinite(yMax) || yMax <= 0) yMax = 10;
-    yMax *= 1.18;
+    if (!Number.isFinite(yMax) || yMax <= 0) {
+      yMax = 10;
+    } else {
+      const scaled = yMax * 1.18;
+      if (Number.isFinite(scaled)) yMax = scaled;
+    }
 
     const toX = (e: number) => padL + ((e - eMin) / (eMax - eMin)) * plotW;
     const toY = (v: number) => mainTop + mainH - (Math.max(0, v) / yMax) * mainH;
@@ -1777,7 +1795,9 @@ export class XrismSzModal {
       lya2: { short: 'Lyα2', yOff: 28 },
       lya1: { short: 'Lyα1 (6.973)', yOff: 14 },
     };
-    const linesList = Array.isArray(s.lines) ? s.lines : [];
+    const linesList = Array.isArray(s.lines)
+      ? s.lines.filter((ln): ln is XrismFeLineInfo => isPlainRecord(ln))
+      : [];
     for (const ln of linesList) {
       if (!Number.isFinite(ln.shifted_energy_kev) || ln.shifted_energy_kev < eMin || ln.shifted_energy_kev > eMax) continue;
       const x = toX(ln.shifted_energy_kev);
@@ -1937,10 +1957,13 @@ export class XrismSzModal {
     const kszStops = th.isLight ? CMAP_KSZ_LIGHT : CMAP_KSZ_DARK;
 
     const yMinSafe = Number.isFinite(h.y_min_pos) ? Math.max(1e-7, h.y_min_pos) : 1e-7;
-    const yPeakSafe = Number.isFinite(h.y_peak) ? Math.max(h.y_peak, 1e-6) : 1e-4;
+    const yPeakSafe = Number.isFinite(h.y_peak)
+      ? Math.max(h.y_peak, yMinSafe, 1e-6)
+      : Math.max(yMinSafe, 1e-4);
     const logMin = Math.log10(yMinSafe);
-    const logMax = Math.log10(yPeakSafe);
-    const logSpan = Number.isFinite(logMax - logMin) ? Math.max(0.5, logMax - logMin) : 1.0;
+    const rawLogMax = Math.log10(yPeakSafe);
+    const logMax = Number.isFinite(rawLogMax) ? Math.max(logMin + 0.5, rawLogMax) : logMin + 1.0;
+    const logSpan = logMax - logMin;
     const kMax = Number.isFinite(h.ksz_abs_max_uk) ? Math.max(5.0, h.ksz_abs_max_uk) : 5.0;
 
     for (let py = 0; py < n; py++) {
@@ -2705,7 +2728,7 @@ export class XrismSzModal {
 
     const pts = Array.isArray(bm.scaling_points) ? bm.scaling_points : [];
     for (const pt of pts) {
-      if (!pt || !Number.isFinite(pt.m500_1e14_msun) || !Number.isFinite(pt.y500_1e5_mpc2)) continue;
+      if (!isPlainRecord(pt) || !Number.isFinite(pt.m500_1e14_msun) || !Number.isFinite(pt.y500_1e5_mpc2)) continue;
       const err = Number.isFinite(pt.y500_err_1e5_mpc2) ? pt.y500_err_1e5_mpc2 : 0;
       const x = toX(pt.m500_1e14_msun);
       const y = toY(pt.y500_1e5_mpc2);
@@ -2880,7 +2903,7 @@ export class XrismSzModal {
 
     const pts = Array.isArray(bm.scaling_points) ? bm.scaling_points : [];
     for (const pt of pts) {
-      if (!pt || !Number.isFinite(pt.kt_kev) || !Number.isFinite(pt.lx_1e44_erg_s)) continue;
+      if (!isPlainRecord(pt) || !Number.isFinite(pt.kt_kev) || !Number.isFinite(pt.lx_1e44_erg_s)) continue;
       const err = Number.isFinite(pt.lx_err_1e44_erg_s) ? pt.lx_err_1e44_erg_s : 0;
       const x = toX(pt.kt_kev);
       const y = toY(pt.lx_1e44_erg_s);
