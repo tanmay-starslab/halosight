@@ -210,6 +210,19 @@ function rowSettingKeys(row: HTMLElement): string[] {
   return [...keys];
 }
 
+interface UpdatesModule {
+  UpdateSettingsSection: new (host: HTMLElement, closeSettings?: () => void) => { render(): void; destroy(): void };
+}
+
+/** shortcut: a glob, because the Updates block lands in its own PR; use a plain import once it is on main. */
+function findUpdatesModule(): UpdatesModule | undefined {
+  try {
+    return import.meta.glob<UpdatesModule>('./UpdateSettingsSection.ts', { eager: true })['./UpdateSettingsSection.ts'];
+  } catch {
+    return undefined; // not built by Vite (unit tests)
+  }
+}
+
 /** Older versions stored a renderer choice here: auto and webgpu allow the overlay, webgl2 and cpu do not. */
 function webGpuOverlayAllowed(s: StudioSettings, powerSave = false): boolean {
   return effectiveRendererPreference(s.rendererPreference, powerSave) !== 'webgl2';
@@ -532,6 +545,7 @@ export class SettingsModal {
   private backendsError: string | null = null;
   /** The running or last finished in-app install, shown under its row. */
   private backendInstall: { id: string; line: string; running: boolean } | null = null;
+  private updates: InstanceType<UpdatesModule['UpdateSettingsSection']> | null = null;
   private managedEnvs: ManagedEnvsSection | null = null;
   private aiTestAbort: AbortController | null = null;
   private aiKeyVisible = false;
@@ -557,6 +571,7 @@ export class SettingsModal {
     this.render();
     this.bindEvents();
     this.addRowResets();
+    this.mountUpdates();
     this.renderSubnav();
     this.syncUI(settingsStore.get());
 
@@ -705,6 +720,7 @@ export class SettingsModal {
       (this._focusTrap ??= this.createFocusTrap()).activate();
     }
     this.syncUI(settingsStore.get());
+    this.updates?.render();
     if (!wasOpen || !tab) {
       if (this.activeTab === 'data_hpc' || this.activeTab === 'ai_providers') {
         void this.refreshDiagnostics();
@@ -809,6 +825,15 @@ export class SettingsModal {
     });
     nav.replaceChildren?.(...links);
     nav.hidden = links.length === 0 || this.searchQuery.trim().length > 0;
+  }
+
+  /** Without the module the slot stays empty and hidden, so neither the section list nor search shows it. */
+  private mountUpdates(mod = findUpdatesModule()): void {
+    const slot = this.el.querySelector<HTMLElement>('[data-slot="settings-updates"]');
+    if (!mod || !slot) return;
+    slot.innerHTML = '<div class="settings-group"><div class="settings-group-heading">Updates</div><div></div></div>';
+    slot.hidden = false;
+    this.updates = new mod.UpdateSettingsSection(slot.querySelector<HTMLElement>('.settings-group > :last-child')!, () => this.close());
   }
 
   private focusSearch(): void {
@@ -923,7 +948,10 @@ export class SettingsModal {
 
     this.el.querySelectorAll<HTMLElement>('[data-settings-pane]').forEach((pane) => {
       const paneId = pane.dataset.settingsPane as SettingsCategoryId;
-      const rows = Array.from(pane.querySelectorAll<HTMLElement>('[data-search-row]'));
+      const rows = Array.from(pane.querySelectorAll<HTMLElement>('[data-search-row]')).filter(
+        // The Updates block hides this row itself while no version is skipped.
+        (r) => r.querySelector('[data-slot="update-skipped-version"]')?.textContent !== '',
+      );
       const shortcutRows = Array.from(pane.querySelectorAll<HTMLElement>('[data-shortcut-item]'));
       const groups = Array.from(pane.querySelectorAll<HTMLElement>('.settings-group, .settings-diag-card'));
 
@@ -1247,6 +1275,8 @@ export class SettingsModal {
                   ><span class="settings-switch-thumb" aria-hidden="true"></span></button>
                 </div>
               </div>
+
+              <div data-slot="settings-updates" hidden></div>
 
               <div class="settings-group">
                 <div class="settings-group-heading">Reset and Backup</div>
@@ -4861,6 +4891,7 @@ export class SettingsModal {
     this.clearAllCopyButtonTimers();
     this.disarmResetButtons();
     this.managedEnvs?.destroy();
+    this.updates?.destroy();
     this.managedEnvs = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;

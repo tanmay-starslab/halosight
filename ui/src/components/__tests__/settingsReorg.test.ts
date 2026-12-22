@@ -281,6 +281,49 @@ describe('3D and GPU settings', () => {
   });
 });
 
+describe('Updates slot', () => {
+  it('stays empty and out of search without the module', async () => {
+    await withModal((el, modal) => {
+      const inner = modal as unknown as { updates: unknown };
+      const slot = el.querySelector<HTMLElement>('[data-slot="settings-updates"]')!;
+      assert.equal(inner.updates, null);
+      assert.equal(slot.hidden, true);
+      assert.equal(slot.childElementCount, 0);
+    });
+  });
+
+  it('mounts the section, refreshes it on open, hands it a way to close, and destroys it', async () => {
+    await withModal((el, modal) => {
+      const log: string[] = [];
+      let close = () => {};
+      class UpdateSettingsSection {
+        constructor(host: HTMLElement, closeSettings?: () => void) {
+          host.innerHTML =
+            '<div class="settings-row" data-search-row>Check now</div><div class="settings-row" data-search-row hidden>Skipped<span data-slot="update-skipped-version"></span></div>';
+          close = closeSettings!;
+        }
+        render() { log.push('render'); }
+        destroy() { log.push('destroy'); }
+      }
+      (modal as unknown as { mountUpdates(m: unknown): void }).mountUpdates({ UpdateSettingsSection });
+      modal.setTab('general');
+      assert.match(el.querySelector('[data-slot="settings-subnav"]')!.textContent!, /Updates/);
+      const skipped = el.querySelector<HTMLElement>('[data-slot="update-skipped-version"]')!.parentElement!;
+      assert.equal(skipped.hidden, true, 'nothing skipped: the row stays hidden');
+      search(el, 'check now');
+      assert.equal(shownRows(el).length, 1);
+      search(el, 'skipped');
+      assert.equal(skipped.hidden, true);
+      close();
+      assert.equal(modal.isOpen(), false);
+      modal.open();
+      assert.deepEqual(log, ['render']);
+      modal.destroy();
+      assert.deepEqual(log, ['render', 'destroy']);
+    });
+  });
+});
+
 describe('settings saved by 0.9.4', () => {
   it('load with every value intact', async () => {
     await withDom(() => {
