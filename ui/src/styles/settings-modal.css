@@ -5,8 +5,8 @@
 }
 
 .settings-card {
-  width: min(920px, calc(100vw - 32px));
-  height: min(650px, calc(var(--vh, 100vh) - 44px));
+  width: min(clamp(920px, 76vw, 1100px), calc(100vw - 32px));
+  height: min(clamp(650px, calc(var(--vh, 100vh) * 0.91), 820px), calc(var(--vh, 100vh) - 44px));
   background: var(--bg-surface-1);
   border: 1px solid var(--border-subtle);
   border-radius: 14px;
@@ -150,6 +150,49 @@
   flex-direction: column;
   gap: 3px;
   flex: 1 1 auto;
+}
+
+/* Tabs and section links share one flex column, so the links can sit under the active tab. */
+.settings-nav-tabs {
+  display: contents;
+}
+
+.settings-nav-btn {
+  flex-shrink: 0;
+}
+
+.settings-nav-modified[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.settings-subnav {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  margin: 0 0 4px 17px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border-subtle);
+}
+
+.settings-subnav-btn {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: var(--fs-md);
+  color: var(--text-secondary);
+  text-align: left;
+}
+
+.settings-subnav-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.settings-row-actions {
+  display: flex;
+  flex-shrink: 0;
+  gap: 8px;
 }
 
 .settings-sidebar-footer {
@@ -652,6 +695,49 @@
   font-size: var(--fs-body);
   font-weight: 600;
   color: var(--text-primary);
+}
+
+/* Changed from the default: accent bar at the left edge and a reset button. */
+[data-search-row].is-modified {
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+
+.settings-ai-field,
+.settings-ai-tuning-item {
+  position: relative;
+}
+
+:is(.settings-ai-field, .settings-ai-tuning-item).is-modified {
+  box-shadow: -6px 0 0 -4px var(--accent);
+}
+
+/* Takes its space while hidden, so a change never moves the row. */
+.settings-row-reset {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: -4px 0;
+  border-radius: 6px;
+  color: var(--text-secondary);
+  visibility: hidden;
+}
+
+.is-modified .settings-row-reset {
+  visibility: visible;
+}
+
+.settings-row-reset:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+:is(.settings-ai-field, .settings-ai-tuning-item) > .settings-row-reset {
+  position: absolute;
+  top: -4px;
+  right: 0;
+  margin: 0;
 }
 
 .settings-row-sub {
@@ -1376,21 +1462,6 @@
   text-overflow: ellipsis;
 }
 
-.settings-reset-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 12px 14px;
-  border-radius: 11px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface-2);
-}
-
-[data-theme='light'] .settings-reset-bar {
-  background: var(--bg-surface-1);
-}
-
 .settings-danger-btn {
   height: 30px;
   padding: 0 12px;
@@ -2075,6 +2146,9 @@
     border-bottom: 1px solid var(--border-hairline);
     overflow-x: auto;
     padding: 8px;
+  }
+  .settings-subnav {
+    display: none;
   }
   .settings-nav-list {
     flex-direction: row;

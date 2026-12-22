@@ -106,20 +106,20 @@ export function attachPicker(viewer, root, app) {
     for (const c of kids) el.appendChild(typeof c === "string" ? doc.createTextNode(c) : c); return el; };
   const inp = (id, lab) => h("label", {class: "pk-in"}, h("span", {text: lab}),
     h("input", {id, type: "number", step: "0.1", min: String(-RM), max: String(RM), inputmode: "decimal", "aria-label": id.replace("pk-", "").replace("-", " ") + " [kpc]",
-      "data-tip": `${lab} of the ${id.includes("p0") ? "start" : "end"} point, kpc from the galaxy centre`}));
-  const bMode = h("button", {type: "button", class: "btn", id: "pk-mode", "aria-pressed": "false", text: "Pick ray", "data-tip": "Click two points in 3D to set a ray (Esc stops)"});
-  const bUse = h("button", {type: "button", class: "btn", id: "pk-use", text: "Use selected sightline", "data-tip": "Copy the current sightline's endpoints into the form"});
-  const bClear = h("button", {type: "button", class: "btn", id: "pk-clear", text: "Clear", "data-tip": "Clear both endpoints"});
+      "data-tooltip": `${lab} of the ${id.includes("p0") ? "start" : "end"} point, kpc from the galaxy center`}));
+  const bMode = h("button", {type: "button", class: "btn", id: "pk-mode", "aria-pressed": "false", text: "Pick ray", "data-tooltip": "Click two points in 3D to set a ray (Esc stops)"});
+  const bUse = h("button", {type: "button", class: "btn", id: "pk-use", text: "Use selected sightline", "data-tooltip": "Copy the current sightline's endpoints into the form"});
+  const bClear = h("button", {type: "button", class: "btn", id: "pk-clear", text: "Clear", "data-tooltip": "Clear both endpoints"});
   const SUB_TIP = "Cast this ray on the sightline server and compute its spectra";
   const SUB_LABEL = "Generate this ray";
-  const bSub = h("button", {type: "submit", class: "btn primary", id: "pk-submit", text: SUB_LABEL, "data-tip": SUB_TIP});
+  const bSub = h("button", {type: "submit", class: "btn primary", id: "pk-submit", text: SUB_LABEL, "data-tooltip": SUB_TIP});
   const read = h("div", {class: "readouts pk-read", id: "pk-read"});
   const live = h("p", {class: "msg", id: "pk-live", "aria-live": "polite"});
   const msg = h("p", {class: "msg", id: "pk-msg", "aria-live": "polite"});
   const form = h("form", {class: "pk", id: "pk-form", novalidate: ""},
     h("div", {class: "row"}, bMode, bUse, bClear),
     h("p", {class: "hint", id: "pk-hint", text: viewer ? "Click two points (Esc stops) or type endpoints in kpc." :
-      "Type the ray's endpoints in kpc from the galaxy centre (simulation box axes)."}),
+      "Type the ray's endpoints in kpc from the galaxy center (simulation box axes)."}),
     h("fieldset", {}, h("legend", {class: "label", text: "start p0 [kpc]"}), h("div", {class: "pk-xyz"}, inp("pk-p0-x", "x"), inp("pk-p0-y", "y"), inp("pk-p0-z", "z"))),
     h("fieldset", {}, h("legend", {class: "label", text: "end p1 [kpc]"}), h("div", {class: "pk-xyz"}, inp("pk-p1-x", "x"), inp("pk-p1-y", "y"), inp("pk-p1-z", "z"))),
     read, h("div", {class: "row"}, bSub), live, msg);
@@ -148,7 +148,7 @@ export function attachPicker(viewer, root, app) {
     read.textContent = ""; for (const [k, val] of rows) read.appendChild(h("div", {}, h("b", {text: k}), h("span", {class: "num", text: val})));
     const st = stateOf(), online = !!api() || !!safeApp.config?.viz;
     bSub.disabled = !(v && v.ok) || !online || !!st.job;
-    bSub.dataset.tip = !online ? "Needs a sightline server; none is online" : v && !v.ok ? "Fix the endpoints first; the message below says why" : SUB_TIP;
+    bSub.dataset.tooltip = !online ? "Needs a sightline server; none is online" : v && !v.ok ? "Fix the endpoints first; the message below says why" : SUB_TIP;
     if (v && !v.ok) setMsg(v.errors.join("; "), "bad");
     else if (!online) setMsg("Generating needs a sightline server; none is online.", "");
     else if (msg.dataset.kind === "val" || msg.dataset.kind === "off" || msg.dataset.kind === "use") setMsg("", "");
@@ -274,7 +274,7 @@ export function attachPicker(viewer, root, app) {
     onGlobal?.("pointermove", onMove, {passive: false});
     onGlobal?.("pointerup", onUp, true);
     if (viewer.hooks) { viewer.hooks.togglePick = () => (mode ? exit() : enter()); viewer.hooks.exitPick = exit; }
-  } else { bMode.disabled = true; bMode.dataset.tip = "Needs the 3D view (WebGL2); type the endpoints instead"; }
+  } else { bMode.disabled = true; bMode.dataset.tooltip = "Needs the 3D view (WebGL2); type the endpoints instead"; }
   bMode.addEventListener("click", () => (mode ? exit() : enter()));
   const onKey = ev => { if (ev.key === "Escape" && mode) exit(); };
   onGlobal?.("keydown", onKey);
