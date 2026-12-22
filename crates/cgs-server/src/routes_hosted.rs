@@ -2198,12 +2198,12 @@ pub(crate) fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str)
         || rel_inside_portal == "data/catalog.json"
     {
         if portal == "ism" {
-            let base = "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main";
-            // `data/gal/<regime>/...` lives at `<regime>/...`; bare `data/...` is the RTML_50pc default.
-            let rel = match rel_inside_portal.strip_prefix("data/gal/") {
-                Some(r) => r.to_string(),
-                None => format!("RTML_50pc/{}", &rel_inside_portal["data/".len()..]),
-            };
+            // Real cell bundles only: the synthetic presets of `ism-atlas-3d` were retired from the app.
+            let base = "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main";
+            // `data/gal/<object>/...` lives at `<object>/...`. The bare library paths (`data/catalog.json`,
+            // `data/components.json`, `data/s/`, `data/c/`) have no upstream: no precomputed sightline
+            // library exists for the real bundles, so there is nothing to fetch for them.
+            let rel = rel_inside_portal.strip_prefix("data/gal/")?;
             return confined_upstream_url(&format!("{base}/{rel}"), base);
         }
         // The github.io project pages now 301 to `http://<scale>.tanmaysingh.uk`, which the hosted

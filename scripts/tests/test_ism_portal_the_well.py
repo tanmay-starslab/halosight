@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Targeted tests for ism-the-well-web-0 discovery metadata, attribution, and caveats in portals/ism."""
+"""ISM picker: the ten real CC-BY-4.0 bundles of ism-the-well-web-0 are the picker objects; the six synthetic presets are retired."""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import dataset_conformance as dc  # noqa: E402
 
-EXPECTED_SYNTHETIC_IDS = [
+RETIRED_PRESET_IDS = [
     "RTML_50pc",
     "CloudCrush_200pc",
     "GMC_STARFORGE_20pc",
@@ -53,7 +53,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         self.registry = dc.load_registry()
         self.standalone_records = {
             r["id"]: r
-            for r in self.registry["standalone_datasets"]
+            for r in self.registry["datasets"]
             if r["id"]
             in (
                 "ism-the-well-supernova-64",
@@ -69,22 +69,77 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             encoding="utf-8"
         )
 
-    def test_existing_synthetic_ism_atlas_3d_objects_preserved(self) -> None:
+    def test_picker_lists_only_real_bundles_and_presets_are_retired(self) -> None:
+        catalog = json.loads((ROOT / "ui" / "src" / "data" / "catalog_901.json").read_text(encoding="utf-8"))
+        ism = {o["rawId"]: o for o in catalog if o["scale"] == "ISM"}
+        self.assertEqual(list(ism), EXPECTED_WELL_IDS)
         for src_name, gx in (("galaxies.json", self.galaxies_json), ("index.html", self.portal_data["galaxies"])):
-            self.assertEqual(gx["default"], "RTML_50pc", src_name)
+            self.assertEqual(gx["default"], EXPECTED_WELL_IDS[0], src_name)
             self.assertEqual(
                 gx["viz_base"],
-                "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/{id}/viz/",
+                "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{id}/viz/",
                 src_name,
             )
-            self.assertEqual([e["id"] for e in gx["list"]], EXPECTED_SYNTHETIC_IDS, src_name)
+            self.assertEqual([e["id"] for e in gx["list"]], EXPECTED_WELL_IDS, src_name)
+            self.assertEqual(gx["retired_presets"]["ids"], RETIRED_PRESET_IDS, src_name)
+            self.assertIn("they were not simulation outputs", gx["retired_presets"]["note"])
             for entry in gx["list"]:
                 self.assertTrue(entry["viz"], (src_name, entry["id"]))
+                self.assertEqual(entry["n"], 0, "no precomputed sightline library is claimed")
+                # no stellar or halo masses, star formation rates or Trident tags invented for a gas box
+                for fake in ("Mstar", "M200c", "SFR", "central", "mw", "m31"):
+                    self.assertNotIn(fake, entry, (src_name, entry["id"]))
+                self.assertEqual(entry["src"], "cgs1")
+                self.assertEqual(entry["base"], f"https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{entry['id']}/")
+                # the app catalog says the same thing as the portal entry
+                c = ism[entry["id"]]
+                self.assertEqual(c["id"], "ism-" + entry["id"])
+                self.assertEqual((c["name"], c["suite"], c["baseUrl"], c["vizUrl"]), (entry["label"], entry["sim"], entry["base"], gx["viz_base"]))
+                self.assertEqual((c["boxSize"], c["unit"], c["cells"], c["nRays"]), (entry["box_size_pc"], "pc", entry["num_cells"], 0))
+                self.assertEqual(c["r200c"], entry["R200c"])
+                self.assertAlmostEqual(entry["R200c"] * 2000.0, entry["box_size_pc"], delta=1e-3 * entry["box_size_pc"])  # half box in kpc
+                self.assertEqual(
+                    c["provenance"],
+                    {"family": entry["family"], "code": entry["code"], "physics": entry["physics"], "time": entry["time_label"],
+                     "paper": entry["paper"], "licence": entry["license"]},
+                )
+                for k in ("family", "code", "physics", "time_label", "paper", "license"):
+                    self.assertTrue(str(entry[k]).strip(), (entry["id"], k))
+        # the bundled default pack is the real default object; no sightline library exists, so no catalogue is bundled
+        self.assertFalse((ROOT / "portals" / "ism" / "data" / "catalog.json").exists(), "no sightline catalogue is bundled")
+        self.assertIsNone(self.portal_data["catalog_url"])
+        self.assertIsNone(self.portal_data["components_url"])
+        self.assertEqual(self.portal_data["galaxy"]["subhalo_id"], EXPECTED_WELL_IDS[0])
+        galaxy_json = json.loads((ROOT / "portals" / "ism" / "data" / "galaxy.json").read_text(encoding="utf-8"))
+        for k, v in self.portal_data["galaxy"].items():
+            self.assertEqual(galaxy_json[k], v, k)
+        self.assertEqual(self.portal_data["spectra_source"]["source"], "hosted_cells")
+        self.assertEqual(self.portal_data["n_static"], 0)
+        self.assertEqual(self.portal_data["viz"]["dataset"], "tanmay-starslab/ism-the-well-web-0")
+        import hashlib
+        man = (ROOT / "portals" / "ism" / "data" / "viz" / "manifest_v2.json").read_bytes()
+        self.assertEqual(hashlib.sha256(man).hexdigest(), self.galaxies_json["list"][0]["viz_manifest_sha256"])
+        # nothing in the portal or the app catalog points at the retired dataset any more
+        for path in ("portals/ism/js/app.js", "portals/ism/js/galaxies.js", "ui/src/data/catalog_901.json"):
+            text = (ROOT / path).read_text(encoding="utf-8")
+            self.assertNotIn("ism-atlas-3d", text, path)
+            for rid in RETIRED_PRESET_IDS:
+                self.assertNotIn(rid, text, path)
+        # the slow-device 3D note shows no still: img/og/explorer.jpg pictures the retired RTML preset
+        self.assertNotIn("explorer.jpg", (ROOT / "portals" / "ism" / "js" / "app.js").read_text(encoding="utf-8"))
 
     def test_real_cell_bundles_metadata_and_urls_match_registry(self) -> None:
         rcb_json = self.galaxies_json["real_cell_bundles"]
         rcb_html = self.portal_data["galaxies"]["real_cell_bundles"]
         self.assertEqual(rcb_json, rcb_html)
+        self.assertNotIn("list", rcb_json, "the bundles live in galaxies.list now")
+        bundle_list = self.galaxies_json["list"]
+        # A size or checksum pinned in both the registry and the picker must be the same value.
+        by_id = {b["id"]: b for b in bundle_list}
+        for rec in self.standalone_records.values():
+            for rb in rec["bundles"]:
+                for key in (k for k in rb if k.endswith(("_sha256", "_bytes")) and k in by_id[rb["object_id"]]):
+                    self.assertEqual(rb[key], by_id[rb["object_id"]][key], f"{rb['object_id']} {key}")
 
         self.assertEqual(rcb_json["dataset_id"], "ism-the-well-web-0")
         self.assertEqual(
@@ -117,10 +172,9 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/{id}/viz/",
         )
         self.assertEqual(rcb_json["license"], "CC-BY-4.0")
-        self.assertIn("hosted_raycast only", rcb_json["provenance_note"])
-        self.assertIn("L0 gz-only 3D viz cubes now hosted on HF (pending picker promotion)", rcb_json["provenance_note"])
+        self.assertIn("No precomputed sightline library exists", rcb_json["provenance_note"])
 
-        bundles_by_id = {b["id"]: b for b in rcb_json["list"]}
+        bundles_by_id = {b["id"]: b for b in bundle_list}
         self.assertEqual(list(bundles_by_id), EXPECTED_WELL_IDS)
 
         reg_by_id = {
@@ -169,7 +223,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
                     self.assertEqual(b["code_id"], 2)
                     self.assertEqual(b["flags"], 3075 if "mhd" in oid else 3074)
             self.assertEqual(b["license"], "CC-BY-4.0")
-            self.assertFalse(b["viz"])
+            self.assertTrue(b["viz"])
             expected_viz_dir = rcb_json["viz_cubes_base"].replace("{id}", oid)
             self.assertEqual(b["viz_manifest_url"], f"{expected_viz_dir}manifest_v2.json")
             self.assertRegex(b["viz_manifest_sha256"], r"^[0-9a-f]{64}$")
@@ -336,7 +390,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "bundle_dhandha_s57_s1000",
             "ab42595bafc6bada77017ef76a8346fc4f0dc1eea67b2313ac30c588a27ac7b5",
             "7df32ce38be9ef47e45e9bd2e4e4e57c79154f3305c1b5d42a1e753a2789b857",
-            "81a21aa4446325d645a2f7075b594e2fd3c9f21ff400a11bc0f6160ce226ccb9",
+            "c13100f17f318d258ab266a2a652a3572d243c90b6e0fb2833c2c5be4ff523f8",
             "10.5281/zenodo.4744917",
             "10.1093/mnras/stac2648",
             "arXiv:2105.04136",
@@ -367,7 +421,14 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "import fs from 'node:fs';"
             "const g = JSON.parse(fs.readFileSync('./portals/ism/data/galaxies.json', 'utf8'));"
             "const ix = galaxyIndex({ galaxies: g });"
-            "if (!ix || ix.default !== 'RTML_50pc' || ix.list.length !== 6) process.exit(1);"
+            "if (!ix || ix.default !== 'supernova_explosion_64_t29' || ix.list.length !== 10) process.exit(1);"
+            # every listed id (up to 48 characters) is accepted, and every entry names its own simulation
+            "if (ix.list.some(e => !e.sim || !e.simKey || e.simKey === 'tng50')) process.exit(2);"
+            "import { packFor, resolveGalaxy, unlistedGalaxy } from './portals/ism/js/galaxies.js';"
+            "const p = packFor(ix, 'wibking_mhd570_solar_circle', {});"
+            "if (p.catalog_url !== null || !p.viz.manifest_url.endsWith('/wibking_mhd570_solar_circle/viz/manifest_v2.json')) process.exit(3);"
+            # an old preset link falls back to the default and is reported as unlisted (the page then shows the retired note)
+            "if (resolveGalaxy(ix, '#g=RTML_50pc', '') !== ix.default || unlistedGalaxy(ix, '#g=RTML_50pc', '') !== 'RTML_50pc') process.exit(4);"
         )
         res = subprocess.run(
             [node, "--input-type=module", "-e", script],

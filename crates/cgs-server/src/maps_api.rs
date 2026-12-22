@@ -645,7 +645,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
         ))
     })?;
-    // Where the view lies against the 400 kpc of hosted cells.
+    // Where the view lies against the hosted cells (the 400 kpc cutout radius; ISM boxes are far smaller).
     let half_depth_kpc = match method {
         MapMethod::Slice { thickness_kpc } => 0.5 * thickness_kpc.max(0.0),
         _ => depth_kpc.map_or(f64::INFINITY, |d| 0.5 * d),
@@ -656,7 +656,7 @@ pub(crate) async fn render_inner(state: &AppState, req: MapRenderRequest, mode: 
             crate::maps_hosted::HostedErr::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "out_of_region",
-                "The view lies beyond the 400 kpc of hosted cells",
+                "The view lies beyond the hosted cells",
                 serde_json::json!({
                     "region": "cutout_400kpc", "half_extent_kpc": half, "half_extent_y_kpc": half_y,
                     "center_shift_kpc": shift, "max_radius_kpc": CUTOUT_RADIUS_KPC,

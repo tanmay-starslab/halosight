@@ -24,7 +24,7 @@ describe('unified3d hostedCatalogRows & mapHostedCatalogRow', () => {
   })) as (row: Record<string, unknown>, idx: number, halfKpc: number) => Record<string, unknown>;
 
   const PORTAL_SCALES = [
-    { scale: 'ism', defaultId: 'ism-RTML_50pc', halfKpc: 0.025 },
+    { scale: 'ism', defaultId: 'ism-supernova_explosion_64_t29', halfKpc: 0.03 },
     { scale: 'cgm', defaultId: 'cgm-488530', halfKpc: 246.4 },
     { scale: 'icm', defaultId: 'icm-tngc_h14258311', halfKpc: 1877.1 },
     { scale: 'igm', defaultId: 'igm-simba100_cosmic_web', halfKpc: 18382.35 },
@@ -34,8 +34,13 @@ describe('unified3d hostedCatalogRows & mapHostedCatalogRow', () => {
     for (const { scale } of PORTAL_SCALES) {
       const catPath = resolve(repo, `portals/${scale}/data/catalog.json`);
       const manPath = resolve(repo, `portals/${scale}/data/viz/manifest_v2.json`);
-      assert.ok(existsSync(catPath), `missing ${catPath}`);
       assert.ok(existsSync(manPath), `missing ${manPath}`);
+      if (scale === 'ism') {
+        // ISM: the picker objects are real cell bundles with no precomputed sightline library, so none is bundled.
+        assert.equal(existsSync(catPath), false, 'portals/ism/data/catalog.json must not exist');
+        continue;
+      }
+      assert.ok(existsSync(catPath), `missing ${catPath}`);
       const catalog = JSON.parse(readFileSync(catPath, 'utf8'));
       const rows = hostedCatalogRows(catalog);
       assert.ok(rows.length > 0, `portals/${scale}/data/catalog.json must have rows`);
@@ -46,6 +51,7 @@ describe('unified3d hostedCatalogRows & mapHostedCatalogRow', () => {
   it('every shipped catalog row across all 4 scales has an id and finite 3D endpoints', () => {
     const vec3 = (v: unknown) => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite);
     for (const { scale } of PORTAL_SCALES) {
+      if (scale === 'ism') continue; // no ISM sightline catalogue is bundled
       const catalog = JSON.parse(readFileSync(resolve(repo, `portals/${scale}/data/catalog.json`), 'utf8'));
       for (const row of hostedCatalogRows(catalog) as Array<Record<string, unknown>>) {
         assert.ok(typeof row.id === 'string' && row.id.length > 0, `${scale}: row without id`);
@@ -84,9 +90,12 @@ describe('unified3d hostedCatalogRows & mapHostedCatalogRow', () => {
     }
 
     // ISM: zero-impact sightlines (b_kpc = 0.0) must keep impactB === 0, not clamped up to 0.02
-    const ismCatalog = JSON.parse(readFileSync(resolve(repo, 'portals/ism/data/catalog.json'), 'utf8'));
-    const ismRows = hostedCatalogRows(ismCatalog) as Array<Record<string, unknown>>;
-    const ismMapped = ismRows.map((r, i) => mapHostedCatalogRow(r, i, 0.025));
+    // (no ISM sightline catalogue is bundled, so the rows are written here: a 60 pc box, half 0.03 kpc)
+    const ismRows: Array<Record<string, unknown>> = [
+      { id: 'edge_i000', orientation: 'edge', b_kpc: 0.0, azimuth_deg: 0.0 },
+      { id: 'edge_i001', orientation: 'edge', b_kpc: 0.012, azimuth_deg: 90.0 },
+    ];
+    const ismMapped = ismRows.map((r, i) => mapHostedCatalogRow(r, i, 0.03));
     assert.ok(
       ismMapped.some((r) => r.impactB === 0),
       'ISM zero-impact sightlines must preserve impactB === 0 without clamping up to 0.02',
@@ -113,7 +122,16 @@ describe('unified3d hostedCatalogRows & mapHostedCatalogRow', () => {
     for (const { scale, defaultId } of PORTAL_SCALES) {
       const obj = CATALOG_OBJECTS.find((o) => o.id === defaultId);
       assert.ok(obj, `missing default object ${defaultId}`);
-      assert.equal(obj.baseUrl, `/portals/${scale}/data/`);
+      if (scale === 'ism') {
+        // real cell bundle: no bundled sightline library, the cells live in the hosted object directory
+        assert.equal(
+          obj.baseUrl,
+          'https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main/supernova_explosion_64_t29/',
+        );
+        assert.equal(obj.nRays, 0);
+      } else {
+        assert.equal(obj.baseUrl, `/portals/${scale}/data/`);
+      }
       assert.equal(obj.vizManifestUrl, `/portals/${scale}/data/viz/manifest_v2.json`);
     }
 
@@ -121,7 +139,7 @@ describe('unified3d hostedCatalogRows & mapHostedCatalogRow', () => {
       id: string;
       massLabel?: string;
     }>;
-    assert.equal(rawCatalog.length, 901);
+    assert.equal(rawCatalog.length, 905);
     for (const entry of rawCatalog) {
       assert.ok(
         !/10\^\d{3,}/.test(entry.massLabel ?? ''),

@@ -189,15 +189,15 @@ class TestInAppBibtexDois(unittest.TestCase):
 
     def test_ui_and_core_scale_claims_consistent(self) -> None:
         self.assertIn(
-            "spanning 12 orders of magnitude",
+            "spanning 11 orders of magnitude",
             (ROOT / "ui/src/components/HelpModal.ts").read_text(encoding="utf-8"),
         )
         self.assertIn(
-            "spanning 12 orders of magnitude",
+            "spanning 11 orders of magnitude",
             (ROOT / "ui/src/components/AskChatDrawer.ts").read_text(encoding="utf-8"),
         )
         self.assertIn(
-            "spanning 12 orders of magnitude",
+            "spanning 11 orders of magnitude",
             (ROOT / "crates/cgs-core/src/atlas.rs").read_text(encoding="utf-8"),
         )
         cmd_palette = (ROOT / "ui/src/components/CommandPalette.ts").read_text(encoding="utf-8")
