@@ -53,11 +53,11 @@ describe('Issue #1459: App smoke P2 leftovers regression suite', () => {
       assert.ok(topPx >= 44, `[${stageWidth}px] .v3d-msg top (${topPx}) must clear top-row scale bar`);
     }
 
-    // Desktop non-empty .v3d-msg must allow hover for full tooltip and all 4 viewers must mirror text onto data-tip
+    // Desktop non-empty .v3d-msg must allow hover for full tooltip and all 4 viewers must mirror text onto data-tooltip
     assert.match(unified3d, /#v3d-stage\s+\.v3d-msg:not\(:empty\)\s*\{[^}]*pointer-events:\s*auto/);
     for (const portal of ['cgm', 'icm', 'igm', 'ism']) {
       const src = readRepo(`portals/${portal}/js/viewer3d.js`);
-      assert.match(src, /msgEl\.dataset\.tip\s*=\s*fullTip/, `${portal}/viewer3d.js must set msgEl.dataset.tip`);
+      assert.match(src, /msgEl\.dataset\.tooltip\s*=\s*fullTip/, `${portal}/viewer3d.js must set msgEl.dataset.tooltip`);
       assert.doesNotMatch(src, /msgEl\.title\s*=/, `${portal}/viewer3d.js must not assign raw msgEl.title`);
     }
   });

@@ -61,6 +61,9 @@ HALOSIGHT_KEEP=(
   "icm/js/viewer3d.js"
   "igm/js/viewer3d.js"
   "ism/js/viewer3d.js"
+  # data-tooltip one-liners, sentence-case labels and input hardening (same reason)
+  "shared/js/tfeditor.js"
+  "cgm/js/tfeditor.js"
   # born in HaloSight, no upstream copy: a re-sync deletes portals/cgm and portals/shared wholesale
   "cgm/js/renderStudioCompat.js"
   "cgm/js/webgpu_engine.js"

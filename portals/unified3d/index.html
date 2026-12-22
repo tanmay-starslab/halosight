@@ -2707,7 +2707,7 @@ installUnifiedTooltip();
 function enrichMounted3dTooltips() {
   const setTip = (selector, title, body, shortcut, physics) => {
     const el = document.querySelector(selector);
-    if (!el) return;
+    if (!el || el.dataset.tooltip) return;   // the viewer's own one-line tip wins (it also follows the state)
     el.dataset.tipTitle = title;
     el.dataset.tip = body;
     if (shortcut) el.dataset.tipShortcut = shortcut;
