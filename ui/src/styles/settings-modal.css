@@ -5,8 +5,8 @@
 }
 
 .settings-card {
-  width: min(920px, calc(100vw - 32px));
-  height: min(650px, calc(var(--vh, 100vh) - 44px));
+  width: min(clamp(920px, 76vw, 1100px), calc(100vw - 32px));
+  height: min(clamp(650px, calc(var(--vh, 100vh) * 0.91), 820px), calc(var(--vh, 100vh) - 44px));
   background: var(--bg-surface-1);
   border: 1px solid var(--border-subtle);
   border-radius: 14px;
