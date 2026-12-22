@@ -97,6 +97,11 @@ export class LinePicker {
   open(): void {
     if (this.openState) return;
     this.openState = true;
+    // A reopened picker starts from the full list: typing would otherwise append to the last search.
+    if (this.searchEl.value) {
+      this.searchEl.value = '';
+      this.renderList();
+    }
     this.el.hidden = false;
     this.searchEl.focus({ preventScroll: true });
   }

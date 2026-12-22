@@ -127,6 +127,24 @@ describe('LinePicker popover', () => {
     });
   });
 
+  it('starts from an empty search and the full list when reopened', async () => {
+    await withDom(({ document, window }) => {
+      const picker = new LinePicker({ onChange: () => {} });
+      document.body.appendChild(picker.el);
+      picker.setLines(buildPickerLines(ENGINE, SPECTRA_LINE_CATALOG), 0);
+      const search = picker.el.querySelector<HTMLInputElement>('[data-lp="search"]')!;
+      picker.open();
+      search.value = 'ovi';
+      search.dispatchEvent(new window.Event('input', { bubbles: true }) as unknown as Event);
+      assert.equal(picker.el.querySelectorAll('[data-lp-row]').length, 3);
+      picker.close();
+      picker.open();
+      assert.equal(search.value, '', 'typing must not append to the last search');
+      assert.equal(picker.el.querySelectorAll('[data-lp-row]').length, SPECTRA_LINE_CATALOG.length);
+      picker.destroy();
+    });
+  });
+
   it('applies presets from wavelength and redshift and disables the ones with no line', async () => {
     await withDom(({ document }) => {
       const seen: Array<string[] | null> = [];
@@ -409,6 +427,37 @@ describe('SpectraPane line selection', () => {
       assert.equal(btn.parentElement!.hidden, true);
       pane.el.querySelector<HTMLButtonElement>('[data-view="spectra"]')!.click();
       assert.equal(btn.parentElement!.hidden, false);
+    });
+  });
+
+  it('returns focus to the Lines button on Escape and leaves focus alone on an outside click', async () => {
+    await withPane((pane, _inner, document) => {
+      const btn = pane.el.querySelector<HTMLButtonElement>('[data-slot="line-picker-btn"]')!;
+      const picker = pane.el.querySelector<HTMLElement>('.line-picker')!;
+      const search = picker.querySelector<HTMLInputElement>('[data-lp="search"]')!;
+      btn.click();
+      assert.ok(document.activeElement === search, 'opening puts focus in the search box');
+      key(search, 'Escape');
+      assert.equal(picker.hidden, true);
+      assert.ok(document.activeElement === btn, 'Escape returns focus to the button');
+      // Focus that already left the picker is not pulled back when a click elsewhere closes it.
+      btn.click();
+      const other = pane.el.querySelector<HTMLButtonElement>('[data-action="toggle-controls"]')!;
+      other.focus();
+      document.body.click();
+      assert.equal(picker.hidden, true);
+      assert.ok(document.activeElement === other, 'focus stays where the user put it');
+    });
+  });
+
+  it('leaves the Detectability view on every line', async () => {
+    await withPane((pane, inner) => {
+      store.updateSpectraControls({ selectedLineIds: ['OVI_1032'] });
+      assert.deepEqual(shown(inner), ['OVI_1032']);
+      pane.el.querySelector<HTMLButtonElement>('[data-view="detectability"]')!.click();
+      assert.equal(shown(inner).length, 16, 'the selection filters the Spectra view only');
+      pane.el.querySelector<HTMLButtonElement>('[data-view="spectra"]')!.click();
+      assert.deepEqual(shown(inner), ['OVI_1032']);
     });
   });
 
