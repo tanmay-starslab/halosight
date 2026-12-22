@@ -6,9 +6,11 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
-import { downloadTextFile } from '../lib/exportUtils';
+import { downloadTextFile, sanitizeExportFilename } from '../lib/exportUtils';
+import { safeFixed, safeRoundLocale, safeScaledFixed } from '../utils/safeFormat';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
@@ -297,6 +299,116 @@ const PRESET_DEFAULTS: Record<
   },
 };
 
+const VALID_XRISM_TABS: ReadonlySet<XrismSzTabId> = new Set([
+  'spectrum',
+  'sz_maps',
+  'hydrostatic',
+  'benchmarks',
+]);
+
+const MAX_MAP_DIM = 1024;
+const MAX_ERROR_LEN = 240;
+
+const PARAM_BOUNDS: Record<'sigma' | 'kt' | 'zfe' | 'tauw' | 'vbulk' | 'exp', readonly [number, number]> = {
+  sigma: [0, 600],
+  kt: [1.5, 12.0],
+  zfe: [0.1, 1.5],
+  tauw: [0.0, 4.0],
+  vbulk: [-600, 600],
+  exp: [10, 500],
+};
+
+function clampFinite(raw: unknown, min: number, max: number): number | null {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(min, Math.min(max, n));
+}
+
+function isSafeMapDim(dim: unknown): dim is number {
+  return typeof dim === 'number' && Number.isInteger(dim) && dim >= 1 && dim <= MAX_MAP_DIM;
+}
+
+function isValidSpectrumResult(val: unknown): val is XrismSpectrumResult {
+  if (!val || typeof val !== 'object') return false;
+  const obj = val as Record<string, unknown>;
+  return (
+    Array.isArray(obj.energy_rest_kev) &&
+    Array.isArray(obj.counts_model) &&
+    Array.isArray(obj.counts_observed) &&
+    Array.isArray(obj.counts_err) &&
+    Array.isArray(obj.continuum_counts) &&
+    Array.isArray(obj.lines)
+  );
+}
+
+function isValidSzResult(val: unknown): val is XrismSzHydrostaticResult {
+  if (!val || typeof val !== 'object') return false;
+  const obj = val as Record<string, unknown>;
+  return (
+    Array.isArray(obj.radial_bins) &&
+    Array.isArray(obj.compton_y_map) &&
+    Array.isArray(obj.ksz_dt_uk_map) &&
+    typeof obj.map_size === 'number' &&
+    Number.isInteger(obj.map_size) &&
+    obj.map_size >= 0 &&
+    obj.map_size <= MAX_MAP_DIM
+  );
+}
+
+function isValidBenchmarks(val: unknown): val is XrismBenchmarksBundle {
+  if (!val || typeof val !== 'object') return false;
+  const obj = val as Record<string, unknown>;
+  return (
+    Array.isArray(obj.scaling_points) &&
+    Array.isArray(obj.ym_planck_band) &&
+    Array.isArray(obj.lxt_rexcess_erosita_band) &&
+    Array.isArray(obj.xrism_turbulence_benchmarks) &&
+    Array.isArray(obj.hydrostatic_bias_benchmarks)
+  );
+}
+
+function safePct(v: unknown, digits = 1, fallback = '\u2014'): string {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+  return `${(v * 100).toFixed(digits)}%`;
+}
+
+function safeErrorText(err: unknown, fallback = 'Request failed'): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err ?? '');
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) cleaned += raw[i];
+  }
+  const trimmed = cleaned.trim();
+  if (!trimmed) return fallback;
+  return trimmed.length > MAX_ERROR_LEN ? `${trimmed.slice(0, MAX_ERROR_LEN)}...` : trimmed;
+}
+
+function safeScheduleTimeout(fn: () => void, ms: number): number {
+  if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+    return window.setTimeout(fn, ms);
+  }
+  return setTimeout(fn, ms) as unknown as number;
+}
+
+function safeClearTimeout(id: number): void {
+  if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+    window.clearTimeout(id);
+    return;
+  }
+  clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
+}
+
+function isPresetId(val: string): val is XrismPresetId {
+  return Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, val);
+}
+
+function finiteAt(arr: unknown, idx: number, fallback = 0): number | null {
+  if (!Array.isArray(arr) || idx < 0 || idx >= arr.length) return null;
+  const v = arr[idx];
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
 export class XrismSzModal {
   private _rovingTablistCleanups: Array<() => void> = [];
   private _bindRovingTablists(): void {
@@ -314,6 +426,10 @@ export class XrismSzModal {
   }
   private _focusTrap: ModalFocusTrap | null = null;
   private _roTargetEl: Element | null = null;
+  private backdropClickCleanup: (() => void) | null = null;
+  private domCleanups: Array<() => void> = [];
+  private drawRafId: number | null = null;
+  private destroyed = false;
   readonly el: HTMLElement;
   private openFlag = false;
   private activeTab: XrismSzTabId = 'spectrum';
@@ -337,7 +453,9 @@ export class XrismSzModal {
   private loading = false;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
+  private exportSeq = 0;
 
+  private mainEl: HTMLElement | null = null;
   private statusEl!: HTMLElement;
   private presetSelect!: HTMLSelectElement;
   private kpiStripEl!: HTMLElement;
@@ -355,6 +473,7 @@ export class XrismSzModal {
   private lxtCanvas!: HTMLCanvasElement;
 
   private abortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
   private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
@@ -367,10 +486,36 @@ export class XrismSzModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
-        this.redrawActiveTab();
+      if (!this.destroyed && this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+        this.scheduleDraw();
       }
     });
+  }
+
+  private cancelScheduledDraw(): void {
+    if (this.drawRafId === null) return;
+    if (typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawRafId);
+    }
+    this.drawRafId = null;
+  }
+
+  private scheduleDraw(): void {
+    if (this.destroyed || !this.openFlag) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.redrawActiveTab();
+      return;
+    }
+    this.cancelScheduledDraw();
+    this.drawRafId = requestAnimationFrame(() => {
+      this.drawRafId = null;
+      if (this.destroyed || !this.openFlag) return;
+      this.redrawActiveTab();
+    });
+  }
+
+  private setBusy(busy: boolean): void {
+    this.mainEl?.setAttribute?.('aria-busy', busy ? 'true' : 'false');
   }
 
   isOpen(): boolean {
@@ -378,12 +523,18 @@ export class XrismSzModal {
   }
 
   open(tab?: XrismSzTabId): void {
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && VALID_XRISM_TABS.has(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    if (!this.backdropClickCleanup) {
+      this.backdropClickCleanup = bindBackdropClickGuard(this.el, () => this.close());
+    }
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate();
     uisfx.play('popover-open');
     this.syncTabButtons();
     if (this.needsRefresh || !this.specData || !this.szData || !this.benchmarks) {
@@ -391,18 +542,28 @@ export class XrismSzModal {
       void this.refreshAll(!this.benchmarks);
     } else {
       this.renderKpis();
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleDraw();
     }
     this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = null;
+    this.cancelScheduledDraw();
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openFlag) return;
+    if (!this.openFlag) {
+      this.cancelPendingRequests(true);
+      this.setBusy(false);
+      if (!this.specData || !this.szData) this.setColdLoadingSkeletons(false);
+      return;
+    }
     this.openFlag = false;
     this.cancelPendingRequests(true);
+    this.setBusy(false);
+    if (!this.specData || !this.szData) this.setColdLoadingSkeletons(false);
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
@@ -411,10 +572,20 @@ export class XrismSzModal {
 
   dispose(): void {
     this._unbindRovingTablists();
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = null;
+    for (const cleanup of this.domCleanups) cleanup();
+    this.domCleanups = [];
+    this.cancelScheduledDraw();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.openFlag = false;
+    this.destroyed = true;
     this.cancelPendingRequests(true);
+    this.setBusy(false);
+    if (!this.specData || !this.szData) this.setColdLoadingSkeletons(false);
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
@@ -424,14 +595,18 @@ export class XrismSzModal {
   private cancelPendingRequests(markDirty = false): void {
     const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
+      safeClearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.reqSeq += 1;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
+    this.exportSeq += 1;
     if (hadPending) {
       this.loading = false;
+      this.setBusy(false);
       if (markDirty) this.needsRefresh = true;
     }
   }
@@ -463,7 +638,7 @@ export class XrismSzModal {
             <button type="button" class="xrism-btn" data-action="export-latex" data-cursor="pointer" data-tooltip="Export ApJ deluxetable* LaTeX">
               ${iconSvg('file', 12)}<span>ApJ LaTeX</span>
             </button>
-            <button type="button" class="xrism-close-btn" data-action="close" data-cursor="pointer" aria-label="Close XRISM SZ Lab">
+            <button type="button" class="xrism-close-btn" data-action="close" data-cursor="pointer" aria-label="Close XRISM SZ Lab" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
@@ -586,7 +761,7 @@ export class XrismSzModal {
                 </div>
               </div>
               <div class="xrism-table-wrap">
-                <table class="xrism-table">
+                <table class="xrism-table" aria-label="Fe-K microcalorimeter line parameters">
                   <thead>
                     <tr>
                       <th>Transition</th>
@@ -614,7 +789,7 @@ export class XrismSzModal {
             </section>
 
             <!-- Tab 2: Compton-y tSZ & kSZ Maps -->
-            <section id="xrism-panel-sz_maps" class="xrism-panel" role="tabpanel" aria-labelledby="xrism-tab-sz_maps" data-panel="sz_maps">
+            <section id="xrism-panel-sz_maps" class="xrism-panel" role="tabpanel" aria-labelledby="xrism-tab-sz_maps" data-panel="sz_maps" hidden>
               <div class="xrism-grid-2">
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Thermal SZ Compton-$y$ Map ($\\log_{10} y$)')}</div>
@@ -638,7 +813,7 @@ export class XrismSzModal {
             </section>
 
             <!-- Tab 3: Hydrostatic Mass Bias & P_NT/P_tot -->
-            <section id="xrism-panel-hydrostatic" class="xrism-panel" role="tabpanel" aria-labelledby="xrism-tab-hydrostatic" data-panel="hydrostatic">
+            <section id="xrism-panel-hydrostatic" class="xrism-panel" role="tabpanel" aria-labelledby="xrism-tab-hydrostatic" data-panel="hydrostatic" hidden>
               <div class="xrism-grid-2 xrism-grid-tall">
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Enclosed Mass $M_{\\rm true}(r)$ vs Hydrostatic $M_{\\rm HSE}(r)$')}</div>
@@ -656,7 +831,7 @@ export class XrismSzModal {
             </section>
 
             <!-- Tab 4: Y500-M500 & Lx-Tx Benchmarks -->
-            <section id="xrism-panel-benchmarks" class="xrism-panel" role="tabpanel" aria-labelledby="xrism-tab-benchmarks" data-panel="benchmarks">
+            <section id="xrism-panel-benchmarks" class="xrism-panel" role="tabpanel" aria-labelledby="xrism-tab-benchmarks" data-panel="benchmarks" hidden>
               <div class="xrism-grid-2">
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('$Y_{500}$–$M_{500}$ Scaling (Planck / ACT / SPT / XRISM)')}</div>
@@ -672,7 +847,7 @@ export class XrismSzModal {
                 </div>
               </div>
               <div class="xrism-table-wrap">
-                <table class="xrism-table">
+                <table class="xrism-table" aria-label="XRISM and SZ cluster benchmarks">
                   <thead>
                     <tr>
                       <th>Cluster / Survey</th>
@@ -700,6 +875,7 @@ export class XrismSzModal {
       </div>
     `;
 
+    this.mainEl = this.el.querySelector('.xrism-main');
     this.statusEl = this.el.querySelector('[data-slot="status"]')!;
     this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
     this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]')!;
@@ -717,43 +893,67 @@ export class XrismSzModal {
     this.lxtCanvas = this.el.querySelector('[data-canvas="lxt"]')!;
   }
 
-  private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
+  private on(target: EventTarget | null | undefined, type: string, handler: EventListener): void {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, handler);
+    this.domCleanups.push(() => {
+      if (typeof target.removeEventListener === 'function') {
+        target.removeEventListener(type, handler);
+      }
     });
+  }
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
-    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
-      void this.handleExport('csv');
+  private bindEvents(): void {
+    this.on(this.el.querySelector('[data-action="close"]'), 'click', () => {
+      if (!this.destroyed) this.close();
     });
-    this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => {
-      void this.handleExport('latex');
+    this.on(this.el.querySelector('[data-action="export-csv"]'), 'click', () => {
+      if (!this.destroyed) void this.handleExport('csv');
+    });
+    this.on(this.el.querySelector('[data-action="export-latex"]'), 'click', () => {
+      if (!this.destroyed) void this.handleExport('latex');
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.on(btn, 'click', () => {
+        if (this.destroyed) return;
         const tab = btn.dataset.tab as XrismSzTabId;
-        if (!tab || tab === this.activeTab) return;
+        if (!tab || !VALID_XRISM_TABS.has(tab) || tab === this.activeTab) return;
         uisfx.play('select');
         this.activeTab = tab;
         this.syncTabButtons();
         this.renderKpis();
-        requestAnimationFrame(() => this.redrawActiveTab());
+        this.scheduleDraw();
       });
     });
 
-    this.presetSelect.addEventListener('change', () => {
-      const next = this.presetSelect.value as XrismPresetId;
+    this.on(this.presetSelect, 'change', () => {
+      if (this.destroyed || !this.presetSelect) return;
+      const next = this.presetSelect.value;
+      if (!isPresetId(next)) return;
       uisfx.play('select');
       this.applyPresetDefaults(next);
       void this.refreshAll(false);
     });
 
-    const bindSlider = (param: string, setter: (v: number) => void) => {
+    const bindSlider = (
+      param: 'sigma' | 'kt' | 'zfe' | 'tauw' | 'vbulk' | 'exp',
+      setter: (v: number) => void,
+    ) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-param="${param}"]`);
       if (!input) return;
-      input.addEventListener('input', () => {
-        setter(parseFloat(input.value));
+      const [min, max] = PARAM_BOUNDS[param];
+      this.on(input, 'input', () => {
+        if (this.destroyed) return;
+        const clamped = clampFinite(input.value, min, max);
+        if (clamped === null) {
+          this.syncSliderInputs();
+          return;
+        }
+        if (String(clamped) !== input.value && Number(input.value) !== clamped) {
+          input.value = String(clamped);
+        }
+        setter(clamped);
         this.syncSliderReadouts();
         this.scheduleFetch();
       });
@@ -784,9 +984,10 @@ export class XrismSzModal {
     const bindToggle = (name: string, setter: (checked: boolean) => void) => {
       const box = this.el.querySelector<HTMLInputElement>(`[data-toggle="${name}"]`);
       if (!box) return;
-      box.addEventListener('change', () => {
+      this.on(box, 'change', () => {
+        if (this.destroyed) return;
         uisfx.play('click');
-        setter(box.checked);
+        setter(Boolean(box.checked));
         this.redrawActiveTab();
       });
     };
@@ -798,7 +999,7 @@ export class XrismSzModal {
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openFlag) this.redrawActiveTab();
+        if (!this.destroyed && this.openFlag) this.scheduleDraw();
       });
       const mainEl = this.el.querySelector('.xrism-main');
       if (mainEl) this._roTargetEl = mainEl;
@@ -806,6 +1007,7 @@ export class XrismSzModal {
   }
 
   private applyPresetDefaults(preset: XrismPresetId): void {
+    if (!isPresetId(preset)) return;
     this.preset = preset;
     this.editedParams.clear();
     const d = PRESET_DEFAULTS[preset];
@@ -821,42 +1023,48 @@ export class XrismSzModal {
 
   private syncSliderInputs(): void {
     const setInput = (param: string, val: number) => {
-      const el = this.el.querySelector<HTMLInputElement>(`[data-param="${param}"]`);
-      if (el) el.value = String(val);
+      const el = this.el?.querySelector<HTMLInputElement>(`[data-param="${param}"]`);
+      if (el && Number.isFinite(val)) el.value = String(val);
     };
     setInput('sigma', this.sigmaTurbKms);
     setInput('kt', this.ktKev);
     setInput('zfe', this.zFeSolar);
     setInput('tauw', this.tauW);
     setInput('vbulk', this.vBulkKms);
+    setInput('exp', this.exposureKs);
   }
 
   private syncSliderReadouts(): void {
     const setHtml = (key: string, html: string) => {
-      const node = this.el.querySelector(`[data-val="${key}"]`);
+      const node = this.el?.querySelector(`[data-val="${key}"]`);
       if (node) node.innerHTML = html;
     };
-    setHtml('sigma', `${Math.round(this.sigmaTurbKms)} km s<sup>&minus;1</sup>`);
-    setHtml('kt', `${this.ktKev.toFixed(2)} keV`);
-    setHtml('zfe', `${this.zFeSolar.toFixed(2)} Z<sub>&#8857;</sub>`);
-    setHtml('tauw', this.tauW.toFixed(2));
-    const vSign = this.vBulkKms >= 0 ? '+' : '&minus;';
-    setHtml('vbulk', `${vSign}${Math.abs(Math.round(this.vBulkKms))} km s<sup>&minus;1</sup>`);
-    setHtml('exp', `${Math.round(this.exposureKs)} ks`);
+    setHtml('sigma', `${safeRoundLocale(this.sigmaTurbKms)} km s<sup>&minus;1</sup>`);
+    setHtml('kt', `${safeFixed(this.ktKev, 2)} keV`);
+    setHtml('zfe', `${safeFixed(this.zFeSolar, 2)} Z<sub>&#8857;</sub>`);
+    setHtml('tauw', safeFixed(this.tauW, 2));
+    const vSign = Number.isFinite(this.vBulkKms) && this.vBulkKms < 0 ? '&minus;' : '+';
+    setHtml('vbulk', `${vSign}${Number.isFinite(this.vBulkKms) ? Math.abs(Math.round(this.vBulkKms)) : '\u2014'} km s<sup>&minus;1</sup>`);
+    setHtml('exp', `${safeRoundLocale(this.exposureKs)} ks`);
   }
 
   private syncTabButtons(): void {
+    if (typeof this.el?.querySelectorAll !== 'function') return;
     const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]'));
     syncRovingTablistState(tabs, (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const active = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', active);
+      panel.hidden = !active;
     });
   }
 
   private scheduleFetch(): void {
-    if (this.fetchTimer !== null) window.clearTimeout(this.fetchTimer);
-    this.fetchTimer = window.setTimeout(() => {
+    if (this.destroyed) return;
+    if (this.fetchTimer !== null) safeClearTimeout(this.fetchTimer);
+    this.fetchTimer = safeScheduleTimeout(() => {
       this.fetchTimer = null;
+      if (this.destroyed) return;
       void this.refreshAll(false);
     }, 90);
   }
@@ -925,13 +1133,15 @@ export class XrismSzModal {
   }
 
   private async refreshAll(includeBenchmarks: boolean): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.needsRefresh = false;
     const seq = ++this.reqSeq;
     this.loading = true;
-    this.statusEl.textContent = 'Synthesizing...';
+    this.setBusy(true);
+    if (this.statusEl) this.statusEl.textContent = 'Synthesizing...';
     if (!this.specData || !this.szData) {
       this.setColdLoadingSkeletons(true);
     }
@@ -942,9 +1152,17 @@ export class XrismSzModal {
         headers: { 'Content-Type': 'application/json' },
         signal: ctrl.signal,
         body: JSON.stringify(this.buildSpectrumPayload()),
-      }).then((r) => {
-        if (!r.ok) throw new Error(`Spectrum HTTP ${r.status}`);
-        return r.json() as Promise<XrismSpectrumResult>;
+      }).then(async (r) => {
+        if (!r.ok) {
+          const errBody = (await r.json().catch(() => null)) as { error?: unknown } | null;
+          const detail = typeof errBody?.error === 'string' && errBody.error.trim() ? `: ${errBody.error.trim()}` : '';
+          throw new Error(`Spectrum HTTP ${r.status}${detail}`);
+        }
+        const json = await r.json();
+        if (!isValidSpectrumResult(json)) {
+          throw new Error('Malformed spectrum response payload');
+        }
+        return json;
       });
 
       const szReq = fetch(`${API_BASE}/api/xrism/sz-hydrostatic`, {
@@ -952,65 +1170,106 @@ export class XrismSzModal {
         headers: { 'Content-Type': 'application/json' },
         signal: ctrl.signal,
         body: JSON.stringify(this.buildSzPayload()),
-      }).then((r) => {
-        if (!r.ok) throw new Error(`SZ/HSE HTTP ${r.status}`);
-        return r.json() as Promise<XrismSzHydrostaticResult>;
+      }).then(async (r) => {
+        if (!r.ok) {
+          const errBody = (await r.json().catch(() => null)) as { error?: unknown } | null;
+          const detail = typeof errBody?.error === 'string' && errBody.error.trim() ? `: ${errBody.error.trim()}` : '';
+          throw new Error(`SZ/HSE HTTP ${r.status}${detail}`);
+        }
+        const json = await r.json();
+        if (!isValidSzResult(json)) {
+          throw new Error('Malformed SZ/HSE response payload');
+        }
+        return json;
       });
 
       const benchReq =
         includeBenchmarks || !this.benchmarks
-          ? fetch(`${API_BASE}/api/xrism/benchmarks`, { signal: ctrl.signal }).then((r) => {
-              if (!r.ok) throw new Error(`Benchmarks HTTP ${r.status}`);
-              return r.json() as Promise<XrismBenchmarksBundle>;
+          ? fetch(`${API_BASE}/api/xrism/benchmarks`, { signal: ctrl.signal }).then(async (r) => {
+              if (!r.ok) {
+                const errBody = (await r.json().catch(() => null)) as { error?: unknown } | null;
+                const detail = typeof errBody?.error === 'string' && errBody.error.trim() ? `: ${errBody.error.trim()}` : '';
+                throw new Error(`Benchmarks HTTP ${r.status}${detail}`);
+              }
+              const json = await r.json();
+              if (!isValidBenchmarks(json)) {
+                throw new Error('Malformed benchmarks response payload');
+              }
+              return json;
             })
           : Promise.resolve(this.benchmarks);
 
       const [spec, sz, bench] = await Promise.all([specReq, szReq, benchReq]);
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
 
       this.specData = spec;
       this.szData = sz;
       this.benchmarks = bench;
       this.setColdLoadingSkeletons(false);
       if (this.preset === 'active_snapshot') {
-        if (!this.editedParams.has('kt') && Number.isFinite(spec.kt_kev)) this.ktKev = spec.kt_kev;
+        if (!this.editedParams.has('kt') && Number.isFinite(spec.kt_kev)) {
+          this.ktKev = clampFinite(spec.kt_kev, PARAM_BOUNDS.kt[0], PARAM_BOUNDS.kt[1]) ?? this.ktKev;
+        }
         if (!this.editedParams.has('sigma') && Number.isFinite(spec.sigma_turb_kms)) {
-          this.sigmaTurbKms = spec.sigma_turb_kms;
+          this.sigmaTurbKms =
+            clampFinite(spec.sigma_turb_kms, PARAM_BOUNDS.sigma[0], PARAM_BOUNDS.sigma[1]) ??
+            this.sigmaTurbKms;
         }
         if (!this.editedParams.has('vbulk') && Number.isFinite(spec.v_bulk_kms)) {
-          this.vBulkKms = spec.v_bulk_kms;
+          this.vBulkKms =
+            clampFinite(spec.v_bulk_kms, PARAM_BOUNDS.vbulk[0], PARAM_BOUNDS.vbulk[1]) ??
+            this.vBulkKms;
         }
         if (!this.editedParams.has('zfe') && Number.isFinite(spec.z_fe_solar)) {
-          this.zFeSolar = spec.z_fe_solar;
+          this.zFeSolar =
+            clampFinite(spec.z_fe_solar, PARAM_BOUNDS.zfe[0], PARAM_BOUNDS.zfe[1]) ?? this.zFeSolar;
         }
-        if (!this.editedParams.has('tauw') && Number.isFinite(spec.tau_w)) this.tauW = spec.tau_w;
+        if (!this.editedParams.has('tauw') && Number.isFinite(spec.tau_w)) {
+          this.tauW =
+            clampFinite(spec.tau_w, PARAM_BOUNDS.tauw[0], PARAM_BOUNDS.tauw[1]) ?? this.tauW;
+        }
         this.syncSliderInputs();
         this.syncSliderReadouts();
       }
       this.loading = false;
-      this.statusEl.textContent = `Resolve 5 eV, ${(spec.elapsed_ms + sz.elapsed_ms).toFixed(1)} ms`;
+      this.setBusy(false);
+      const totalElapsed =
+        Number.isFinite(spec.elapsed_ms) && Number.isFinite(sz.elapsed_ms)
+          ? spec.elapsed_ms + sz.elapsed_ms
+          : null;
+      if (this.statusEl) {
+        this.statusEl.textContent =
+          totalElapsed !== null ? `Resolve 5 eV, ${totalElapsed.toFixed(1)} ms` : 'Resolve 5 eV';
+      }
 
       this.renderKpis();
       this.renderLineTable();
       this.renderBenchmarkTable();
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleDraw();
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
       this.loading = false;
+      this.setBusy(false);
       this.setColdLoadingSkeletons(false);
-      const msg = err instanceof Error ? err.message : String(err);
-      this.statusEl.textContent = `Error: ${msg}`;
+      const msg = safeErrorText(err);
+      if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async handleExport(format: 'csv' | 'latex'): Promise<void> {
+    if (this.destroyed) return;
     uisfx.play('click');
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
+    const seq = ++this.exportSeq;
     try {
       const resp = await fetch(`${API_BASE}/api/xrism/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           scope: 'combined',
@@ -1018,20 +1277,40 @@ export class XrismSzModal {
           sz_hydrostatic: this.buildSzPayload(),
         }),
       });
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as { filename: string; content: string };
-      downloadTextFile(data.content, data.filename, format === 'csv' ? 'text/csv;charset=utf-8' : 'application/x-tex;charset=utf-8');
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.exportSeq) return;
+      if (!resp.ok) {
+        const errBody = (await resp.json().catch(() => null)) as { error?: unknown } | null;
+        const detail = typeof errBody?.error === 'string' && errBody.error.trim() ? `: ${errBody.error.trim()}` : '';
+        throw new Error(`HTTP ${resp.status}${detail}`);
+      }
+      const data = (await resp.json().catch(() => null)) as { filename?: unknown; content?: unknown } | null;
+      if (!data || typeof data.content !== 'string' || typeof data.filename !== 'string') {
+        throw new Error('Malformed export response payload');
+      }
+      const safeName = sanitizeExportFilename(
+        data.filename,
+        format === 'csv' ? 'xrism_sz_export.csv' : 'xrism_sz_export.tex',
+      );
+      downloadTextFile(
+        data.content,
+        safeName,
+        format === 'csv' ? 'text/csv;charset=utf-8' : 'application/x-tex;charset=utf-8',
+      );
       this.opts.onNotify?.(
         format === 'csv' ? 'Exported XRISM / SZ CSV' : 'Exported ApJ LaTeX Table',
-        data.filename,
+        safeName,
       );
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.exportSeq) return;
+      const msg = safeErrorText(err);
       this.opts.onNotify?.('Export failed', msg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderKpis(): void {
+    if (!this.kpiStripEl) return;
     const s = this.specData;
     const h = this.szData;
     if (!s || !h) {
@@ -1051,96 +1330,99 @@ export class XrismSzModal {
       cards = [
         {
           label: formatMathHtml('Recovered $\\sigma_{\\rm turb}$'),
-          value: formatMathHtml(`${s.recovered_sigma_turb_kms.toFixed(1)} km/s`),
-          sub: `FWHM ${s.recovered_fwhm_ev.toFixed(2)} eV (err ${s.fwhm_recovery_error_pct.toFixed(2)}%)`,
+          value: formatMathHtml(`${safeFixed(s.recovered_sigma_turb_kms, 1)} km/s`),
+          sub: `FWHM ${safeFixed(s.recovered_fwhm_ev, 2)} eV (err ${safeFixed(s.fwhm_recovery_error_pct, 2)}%)`,
         },
         {
           label: formatMathHtml('$P_{\\rm NT}/P_{\\rm tot}$'),
-          value: `${(s.p_nt_over_p_tot * 100).toFixed(1)}%`,
-          sub: formatMathHtml(`$M_{\\rm 1D} = ${s.mach_1d.toFixed(2)}$, $c_s = ${Math.round(s.sound_speed_kms)}$ km/s`),
+          value: safePct(s.p_nt_over_p_tot, 1),
+          sub: formatMathHtml(`$M_{\\rm 1D} = ${safeFixed(s.mach_1d, 2)}$, $c_s = ${safeRoundLocale(s.sound_speed_kms)}$ km/s`),
         },
         {
           label: formatMathHtml('Resonance $w/z$ Ratio'),
-          value: s.w_to_z_ratio.toFixed(2),
-          sub: formatMathHtml(`Thin ${s.w_to_z_optically_thin.toFixed(2)}, −${(s.resonance_suppression_frac * 100).toFixed(0)}% at $\\tau_w=${s.tau_w.toFixed(1)}$`),
+          value: safeFixed(s.w_to_z_ratio, 2),
+          sub: formatMathHtml(`Thin ${safeFixed(s.w_to_z_optically_thin, 2)}, \u2212${safePct(s.resonance_suppression_frac, 0)} at $\\tau_w=${safeFixed(s.tau_w, 1)}$`),
         },
         {
           label: formatMathHtml('Fe XXVI / Fe XXV'),
-          value: s.fe26_to_fe25_ratio.toFixed(3),
-          sub: formatMathHtml(`$k_B T = ${s.kt_kev.toFixed(2)}$ keV, $Z_{\\rm Fe} = ${s.z_fe_solar.toFixed(2)}\\,Z_\\odot$`),
+          value: safeFixed(s.fe26_to_fe25_ratio, 3),
+          sub: formatMathHtml(`$k_B T = ${safeFixed(s.kt_kev, 2)}$ keV, $Z_{\\rm Fe} = ${safeFixed(s.z_fe_solar, 2)}\\,Z_\\odot$`),
         },
         {
           label: 'Fe-K Photon Budget',
-          value: `${Math.round(s.fe_k_line_counts).toLocaleString()} cts`,
-          sub: `${Math.round(s.exposure_ks)} ks, z = ${s.redshift.toFixed(4)}`,
+          value: `${safeRoundLocale(s.fe_k_line_counts)} cts`,
+          sub: `${safeRoundLocale(s.exposure_ks)} ks, z = ${safeFixed(s.redshift, 4)}`,
         },
       ];
     } else if (this.activeTab === 'sz_maps') {
       cards = [
         {
           label: formatMathHtml('Peak Compton-$y_0$'),
-          value: s ? `${(h.y_peak * 1e4).toFixed(2)} &times; 10<sup>&minus;4</sup>` : '-',
-          sub: formatMathHtml(`$n_{e,0} = ${h.ne0_cm3.toFixed(3)}$ cm^-3`),
+          value: `${safeScaledFixed(h.y_peak, 1e4, 2)} &times; 10<sup>&minus;4</sup>`,
+          sub: formatMathHtml(`$n_{e,0} = ${safeFixed(h.ne0_cm3, 3)}$ cm^-3`),
         },
         {
           label: formatMathHtml('Integrated $Y_{500}$'),
-          value: `${(h.y500_mpc2 * 1e5).toFixed(2)} &times; 10<sup>&minus;5</sup> Mpc<sup>2</sup>`,
-          sub: formatMathHtml(`$R_{500} = ${Math.round(h.r500_kpc)}$ kpc`),
+          value: `${safeScaledFixed(h.y500_mpc2, 1e5, 2)} &times; 10<sup>&minus;5</sup> Mpc<sup>2</sup>`,
+          sub: formatMathHtml(`$R_{500} = ${safeRoundLocale(h.r500_kpc)}$ kpc`),
         },
         {
           label: formatMathHtml('Peak $|\\Delta T_{\\rm kSZ}|$'),
-          value: `${h.ksz_abs_max_uk.toFixed(1)} &mu;K`,
-          sub: formatMathHtml(`$\\sigma_{\\rm turb} = ${Math.round(h.sigma_turb_kms)}$ km/s`),
+          value: `${safeFixed(h.ksz_abs_max_uk, 1)} &mu;K`,
+          sub: formatMathHtml(`$\\sigma_{\\rm turb} = ${safeRoundLocale(h.sigma_turb_kms)}$ km/s`),
         },
         {
           label: formatMathHtml('X-Ray Luminosity $L_X$'),
-          value: `${(h.lx_erg_s / 1e44).toFixed(2)} &times; 10<sup>44</sup> erg s<sup>&minus;1</sup>`,
-          sub: formatMathHtml(`$\\beta = ${h.beta.toFixed(2)}$, $r_c = ${Math.round(h.rc_kpc)}$ kpc`),
+          value: `${safeScaledFixed(h.lx_erg_s, 1e-44, 2)} &times; 10<sup>44</sup> erg s<sup>&minus;1</sup>`,
+          sub: formatMathHtml(`$\\beta = ${safeFixed(h.beta, 2)}$, $r_c = ${safeRoundLocale(h.rc_kpc)}$ kpc`),
         },
       ];
     } else if (this.activeTab === 'hydrostatic') {
       cards = [
         {
           label: formatMathHtml('Mass Bias $1 - b_{500}$'),
-          value: h.one_minus_b_500.toFixed(3),
-          sub: formatMathHtml(`$b_{\\rm HSE} = ${(h.b_hse_500 * 100).toFixed(1)}\\%$ at $R_{500}$`),
+          value: safeFixed(h.one_minus_b_500, 3),
+          sub: formatMathHtml(`$b_{\\rm HSE} = ${safePct(h.b_hse_500, 1).replace('%', '\\%')}$ at $R_{500}$`),
         },
         {
           label: formatMathHtml('True Mass $M_{500,\\rm true}$'),
-          value: `${(h.m500_true_msun / 1e14).toFixed(2)} &times; 10<sup>14</sup> M<sub>&#8857;</sub>`,
-          sub: formatMathHtml(`$R_{500} = ${Math.round(h.r500_kpc)}$ kpc`),
+          value: `${safeScaledFixed(h.m500_true_msun, 1e-14, 2)} &times; 10<sup>14</sup> M<sub>&#8857;</sub>`,
+          sub: formatMathHtml(`$R_{500} = ${safeRoundLocale(h.r500_kpc)}$ kpc`),
         },
         {
           label: formatMathHtml('HSE Mass $M_{500,\\rm HSE}$'),
-          value: `${(h.m500_hse_msun / 1e14).toFixed(2)} &times; 10<sup>14</sup> M<sub>&#8857;</sub>`,
+          value: `${safeScaledFixed(h.m500_hse_msun, 1e-14, 2)} &times; 10<sup>14</sup> M<sub>&#8857;</sub>`,
           sub: 'Thermal pressure only',
         },
         {
           label: formatMathHtml('Core vs $R_{500}$ $P_{\\rm NT}/P_{\\rm tot}$'),
-          value: `${(h.p_nt_frac_core * 100).toFixed(1)}% &rarr; ${(h.p_nt_frac_r500 * 100).toFixed(1)}%`,
+          value: `${safePct(h.p_nt_frac_core, 1)} &rarr; ${safePct(h.p_nt_frac_r500, 1)}`,
           sub: 'Radial turbulent support profile',
         },
       ];
     } else {
+      const suiteCount = Array.isArray(this.benchmarks?.scaling_points)
+        ? this.benchmarks.scaling_points.length
+        : 0;
       cards = [
         {
           label: 'Active Cluster',
-          value: escapeHtml(h.preset_label),
-          sub: `z = ${h.redshift.toFixed(4)}`,
+          value: escapeHtml(String(h.preset_label ?? '\u2014')),
+          sub: `z = ${safeFixed(h.redshift, 4)}`,
         },
         {
           label: formatMathHtml('$M_{500}$ & $Y_{500}$'),
-          value: `${(h.m500_true_msun / 1e14).toFixed(2)} &times; 10<sup>14</sup> M<sub>&#8857;</sub>`,
-          sub: formatMathHtml(`$Y_{500} = ${(h.y500_mpc2 * 1e5).toFixed(2)} \\times 10^{-5}$ Mpc^2`),
+          value: `${safeScaledFixed(h.m500_true_msun, 1e-14, 2)} &times; 10<sup>14</sup> M<sub>&#8857;</sub>`,
+          sub: formatMathHtml(`$Y_{500} = ${safeScaledFixed(h.y500_mpc2, 1e5, 2)} \\times 10^{-5}$ Mpc^2`),
         },
         {
           label: formatMathHtml('$L_X$ & $k_B T$'),
-          value: `${(h.lx_erg_s / 1e44).toFixed(2)} &times; 10<sup>44</sup> erg s<sup>&minus;1</sup>`,
-          sub: formatMathHtml(`$k_B T = ${h.kt_kev.toFixed(2)}$ keV`),
+          value: `${safeScaledFixed(h.lx_erg_s, 1e-44, 2)} &times; 10<sup>44</sup> erg s<sup>&minus;1</sup>`,
+          sub: formatMathHtml(`$k_B T = ${safeFixed(h.kt_kev, 2)}$ keV`),
         },
         {
           label: 'Benchmark Suites',
-          value: `${this.benchmarks?.scaling_points.length ?? 0} Clusters`,
+          value: `${suiteCount} Clusters`,
           sub: 'Planck / ACT / SPT / eROSITA / XRISM',
         },
       ];
@@ -1160,19 +1442,20 @@ export class XrismSzModal {
 
   private renderLineTable(): void {
     const s = this.specData;
-    if (!s) return;
-    this.lineTableBodyEl.innerHTML = s.lines
+    if (!s || !this.lineTableBodyEl) return;
+    const lines = Array.isArray(s.lines) ? s.lines : [];
+    this.lineTableBodyEl.innerHTML = lines
       .map(
         (ln) => `
       <tr>
-        <td><strong>${escapeHtml(ln.label)}</strong></td>
-        <td class="mono">${ln.rest_energy_kev.toFixed(4)}</td>
-        <td class="mono">${ln.obs_energy_kev.toFixed(4)}</td>
-        <td class="mono">${ln.thermal_sigma_ev.toFixed(2)}</td>
-        <td class="mono">${ln.turb_sigma_ev.toFixed(2)}</td>
-        <td class="mono">${ln.total_fwhm_ev.toFixed(2)}</td>
-        <td class="mono">${ln.escape_fraction.toFixed(3)}</td>
-        <td class="mono">${Math.round(ln.integrated_counts).toLocaleString()}</td>
+        <td><strong>${escapeHtml(String(ln.label ?? ''))}</strong></td>
+        <td class="mono">${safeFixed(ln.rest_energy_kev, 4)}</td>
+        <td class="mono">${safeFixed(ln.obs_energy_kev, 4)}</td>
+        <td class="mono">${safeFixed(ln.thermal_sigma_ev, 2)}</td>
+        <td class="mono">${safeFixed(ln.turb_sigma_ev, 2)}</td>
+        <td class="mono">${safeFixed(ln.total_fwhm_ev, 2)}</td>
+        <td class="mono">${safeFixed(ln.escape_fraction, 3)}</td>
+        <td class="mono">${safeRoundLocale(ln.integrated_counts)}</td>
       </tr>`,
       )
       .join('');
@@ -1180,45 +1463,51 @@ export class XrismSzModal {
 
   private renderBenchmarkTable(): void {
     const bm = this.benchmarks;
-    if (!bm) return;
+    if (!bm || !this.benchTableBodyEl) return;
     const rows: string[] = [];
-    for (const t of bm.xrism_turbulence_benchmarks) {
+    const turbBench = Array.isArray(bm.xrism_turbulence_benchmarks)
+      ? bm.xrism_turbulence_benchmarks
+      : [];
+    for (const t of turbBench) {
       rows.push(`
         <tr>
-          <td><strong>${escapeHtml(t.cluster)}</strong></td>
-          <td>${escapeHtml(t.mission)}</td>
-          <td class="mono">${t.sigma_turb_kms.toFixed(0)} &plusmn; ${t.sigma_turb_err_kms.toFixed(0)}</td>
-          <td class="mono">${formatMathHtml(`$P_{\\rm NT}/P_{\\rm tot} = ${(t.p_nt_over_p_tot * 100).toFixed(1)}\\%$`)}</td>
-          <td>${escapeHtml(t.reference)}</td>
+          <td><strong>${escapeHtml(String(t.cluster ?? ''))}</strong></td>
+          <td>${escapeHtml(String(t.mission ?? ''))}</td>
+          <td class="mono">${safeFixed(t.sigma_turb_kms, 0)} &plusmn; ${safeFixed(t.sigma_turb_err_kms, 0)}</td>
+          <td class="mono">${formatMathHtml(`$P_{\\rm NT}/P_{\\rm tot} = ${safePct(t.p_nt_over_p_tot, 1).replace('%', '\\%')}$`)}</td>
+          <td>${escapeHtml(String(t.reference ?? ''))}</td>
         </tr>`);
     }
-    for (const b of bm.hydrostatic_bias_benchmarks) {
+    const biasBench = Array.isArray(bm.hydrostatic_bias_benchmarks)
+      ? bm.hydrostatic_bias_benchmarks
+      : [];
+    for (const b of biasBench) {
       rows.push(`
         <tr>
-          <td><strong>${escapeHtml(b.survey)}</strong></td>
-          <td>${escapeHtml(b.method)}</td>
+          <td><strong>${escapeHtml(String(b.survey ?? ''))}</strong></td>
+          <td>${escapeHtml(String(b.method ?? ''))}</td>
           <td class="mono">&mdash;</td>
-          <td class="mono">${formatMathHtml(`$1 - b = ${b.one_minus_b.toFixed(2)} \\pm ${b.err.toFixed(2)}$`)}</td>
-          <td>${escapeHtml(b.reference)}</td>
+          <td class="mono">${formatMathHtml(`$1 - b = ${safeFixed(b.one_minus_b, 2)} \\pm ${safeFixed(b.err, 2)}$`)}</td>
+          <td>${escapeHtml(String(b.reference ?? ''))}</td>
         </tr>`);
     }
     this.benchTableBodyEl.innerHTML = rows.join('');
   }
 
   private redrawActiveTab(): void {
-    if (!this.openFlag) return;
+    if (this.destroyed || !this.openFlag) return;
     if (this.activeTab === 'spectrum') {
-      this.drawSpectrumCanvas();
+      if (this.specCanvas) this.drawSpectrumCanvas();
     } else if (this.activeTab === 'sz_maps') {
-      this.drawSzMap(this.tszCanvas, 'tsz');
-      this.drawSzMap(this.kszCanvas, 'ksz');
-      this.drawSzRadialCanvas();
+      if (this.tszCanvas) this.drawSzMap(this.tszCanvas, 'tsz');
+      if (this.kszCanvas) this.drawSzMap(this.kszCanvas, 'ksz');
+      if (this.szRadialCanvas) this.drawSzRadialCanvas();
     } else if (this.activeTab === 'hydrostatic') {
-      this.drawMassProfileCanvas();
-      this.drawBiasProfileCanvas();
+      if (this.massCanvas) this.drawMassProfileCanvas();
+      if (this.biasCanvas) this.drawBiasProfileCanvas();
     } else if (this.activeTab === 'benchmarks') {
-      this.drawYmScalingCanvas();
-      this.drawLxtScalingCanvas();
+      if (this.ymCanvas) this.drawYmScalingCanvas();
+      if (this.lxtCanvas) this.drawLxtScalingCanvas();
     }
   }
 
@@ -1262,12 +1551,22 @@ export class XrismSzModal {
     const eMax = 7.03;
 
     let yMax = 10;
-    for (let i = 0; i < s.energy_rest_kev.length; i++) {
+    const specLen = s.energy_rest_kev.length;
+    for (let i = 0; i < specLen; i++) {
       const e = s.energy_rest_kev[i];
-      if (e < eMin || e > eMax) continue;
-      yMax = Math.max(yMax, s.counts_model[i], this.showPoisson ? s.counts_observed[i] : 0);
-      if (this.showOpticallyThin) yMax = Math.max(yMax, s.counts_optically_thin[i]);
+      if (!Number.isFinite(e) || e < eMin || e > eMax) continue;
+      const cm = finiteAt(s.counts_model, i, 0);
+      if (cm !== null) yMax = Math.max(yMax, cm);
+      if (this.showPoisson) {
+        const co = finiteAt(s.counts_observed, i, 0);
+        if (co !== null) yMax = Math.max(yMax, co);
+      }
+      if (this.showOpticallyThin) {
+        const ct = finiteAt(s.counts_optically_thin, i, 0);
+        if (ct !== null) yMax = Math.max(yMax, ct);
+      }
     }
+    if (!Number.isFinite(yMax) || yMax <= 0) yMax = 10;
     yMax *= 1.18;
 
     const toX = (e: number) => padL + ((e - eMin) / (eMax - eMin)) * plotW;
@@ -1317,25 +1616,30 @@ export class XrismSzModal {
         { arr: s.comp_lya2, color: th.accent },
       ];
       for (const cs of compSpecs) {
+        if (!Array.isArray(cs.arr)) continue;
         ctx.beginPath();
         let started = false;
-        for (let i = 0; i < s.energy_rest_kev.length; i++) {
+        for (let i = 0; i < specLen; i++) {
           const e = s.energy_rest_kev[i];
-          if (e < eMin || e > eMax) continue;
+          if (!Number.isFinite(e) || e < eMin || e > eMax) continue;
+          const cont = finiteAt(s.continuum_counts, i, 0) ?? 0;
+          const comp = finiteAt(cs.arr, i, 0) ?? 0;
           const x = toX(e);
-          const y = toY(s.continuum_counts[i] + cs.arr[i]);
+          const y = toY(cont + comp);
           if (!started) {
-            ctx.moveTo(x, toY(s.continuum_counts[i]));
+            ctx.moveTo(x, toY(cont));
             ctx.lineTo(x, y);
             started = true;
           } else {
             ctx.lineTo(x, y);
           }
         }
-        for (let i = s.energy_rest_kev.length - 1; i >= 0; i--) {
+        if (!started) continue;
+        for (let i = specLen - 1; i >= 0; i--) {
           const e = s.energy_rest_kev[i];
-          if (e < eMin || e > eMax) continue;
-          ctx.lineTo(toX(e), toY(s.continuum_counts[i]));
+          if (!Number.isFinite(e) || e < eMin || e > eMax) continue;
+          const cont = finiteAt(s.continuum_counts, i, 0) ?? 0;
+          ctx.lineTo(toX(e), toY(cont));
         }
         ctx.closePath();
         ctx.globalAlpha = th.isLight ? 0.22 : 0.24;
@@ -1350,18 +1654,19 @@ export class XrismSzModal {
     }
 
     // Optically thin (tau_w = 0) dashed overlay to illustrate resonance scattering suppression
-    if (this.showOpticallyThin && s.tau_w > 0.01) {
+    if (this.showOpticallyThin && Number.isFinite(s.tau_w) && s.tau_w > 0.01 && Array.isArray(s.counts_optically_thin)) {
       ctx.save();
       ctx.setLineDash([4, 3]);
       ctx.strokeStyle = th.rose;
       ctx.lineWidth = 1.35;
       ctx.beginPath();
       let started = false;
-      for (let i = 0; i < s.energy_rest_kev.length; i++) {
+      for (let i = 0; i < specLen; i++) {
         const e = s.energy_rest_kev[i];
-        if (e < eMin || e > eMax) continue;
+        const v = finiteAt(s.counts_optically_thin, i, NaN);
+        if (!Number.isFinite(e) || e < eMin || e > eMax || v === null || !Number.isFinite(v)) continue;
         const x = toX(e);
-        const y = toY(s.counts_optically_thin[i]);
+        const y = toY(v);
         if (!started) {
           ctx.moveTo(x, y);
           started = true;
@@ -1374,18 +1679,19 @@ export class XrismSzModal {
     }
 
     // Chandra ACIS 130 eV CCD comparison
-    if (this.showCcd) {
+    if (this.showCcd && Array.isArray(s.counts_ccd_comparison)) {
       ctx.save();
       ctx.setLineDash([2, 3]);
       ctx.strokeStyle = th.slate;
       ctx.lineWidth = 1.6;
       ctx.beginPath();
       let started = false;
-      for (let i = 0; i < s.energy_rest_kev.length; i++) {
+      for (let i = 0; i < specLen; i++) {
         const e = s.energy_rest_kev[i];
-        if (e < eMin || e > eMax) continue;
+        const v = finiteAt(s.counts_ccd_comparison, i, NaN);
+        if (!Number.isFinite(e) || e < eMin || e > eMax || v === null || !Number.isFinite(v)) continue;
         const x = toX(e);
-        const y = toY(s.counts_ccd_comparison[i]);
+        const y = toY(v);
         if (!started) {
           ctx.moveTo(x, y);
           started = true;
@@ -1404,11 +1710,12 @@ export class XrismSzModal {
     ctx.lineWidth = 1.1;
     ctx.beginPath();
     let startedCont = false;
-    for (let i = 0; i < s.energy_rest_kev.length; i++) {
+    for (let i = 0; i < specLen; i++) {
       const e = s.energy_rest_kev[i];
-      if (e < eMin || e > eMax) continue;
+      const v = finiteAt(s.continuum_counts, i, NaN);
+      if (!Number.isFinite(e) || e < eMin || e > eMax || v === null || !Number.isFinite(v)) continue;
       const x = toX(e);
-      const y = toY(s.continuum_counts[i]);
+      const y = toY(v);
       if (!startedCont) {
         ctx.moveTo(x, y);
         startedCont = true;
@@ -1424,13 +1731,15 @@ export class XrismSzModal {
       ctx.strokeStyle = th.isLight ? 'rgba(17,19,24,0.52)' : 'rgba(244,245,247,0.52)';
       ctx.lineWidth = 1.0;
       ctx.beginPath();
-      for (let i = 0; i < s.energy_rest_kev.length; i++) {
+      for (let i = 0; i < specLen; i++) {
         const e = s.energy_rest_kev[i];
-        if (e < eMin || e > eMax) continue;
+        const obs = finiteAt(s.counts_observed, i, NaN);
+        const err = finiteAt(s.counts_err, i, 0) ?? 0;
+        if (!Number.isFinite(e) || e < eMin || e > eMax || obs === null || !Number.isFinite(obs)) continue;
         const x = toX(e);
-        const y = toY(s.counts_observed[i]);
-        const yLo = toY(s.counts_observed[i] - s.counts_err[i]);
-        const yHi = toY(s.counts_observed[i] + s.counts_err[i]);
+        const y = toY(obs);
+        const yLo = toY(obs - err);
+        const yHi = toY(obs + err);
         ctx.moveTo(x, yLo);
         ctx.lineTo(x, yHi);
         ctx.moveTo(x - 1.2, y);
@@ -1444,11 +1753,12 @@ export class XrismSzModal {
     ctx.lineWidth = 2.0;
     ctx.beginPath();
     let startedTot = false;
-    for (let i = 0; i < s.energy_rest_kev.length; i++) {
+    for (let i = 0; i < specLen; i++) {
       const e = s.energy_rest_kev[i];
-      if (e < eMin || e > eMax) continue;
+      const v = finiteAt(s.counts_model, i, NaN);
+      if (!Number.isFinite(e) || e < eMin || e > eMax || v === null || !Number.isFinite(v)) continue;
       const x = toX(e);
-      const y = toY(s.counts_model[i]);
+      const y = toY(v);
       if (!startedTot) {
         ctx.moveTo(x, y);
         startedTot = true;
@@ -1467,8 +1777,9 @@ export class XrismSzModal {
       lya2: { short: 'Lyα2', yOff: 28 },
       lya1: { short: 'Lyα1 (6.973)', yOff: 14 },
     };
-    for (const ln of s.lines) {
-      if (ln.shifted_energy_kev < eMin || ln.shifted_energy_kev > eMax) continue;
+    const linesList = Array.isArray(s.lines) ? s.lines : [];
+    for (const ln of linesList) {
+      if (!Number.isFinite(ln.shifted_energy_kev) || ln.shifted_energy_kev < eMin || ln.shifted_energy_kev > eMax) continue;
       const x = toX(ln.shifted_energy_kev);
       ctx.save();
       ctx.setLineDash([2, 3]);
@@ -1480,7 +1791,9 @@ export class XrismSzModal {
       ctx.stroke();
       ctx.restore();
 
-      const meta = markerLabels[ln.id] ?? { short: ln.id, yOff: 14 };
+      const meta = Object.prototype.hasOwnProperty.call(markerLabels, ln.id)
+        ? markerLabels[ln.id]
+        : { short: String(ln.id ?? ''), yOff: 14 };
       drawMathText(ctx, meta.short, x + 3, mainTop + meta.yOff, {
         size: 10,
         weight: 600,
@@ -1505,10 +1818,23 @@ export class XrismSzModal {
     ctx.stroke();
 
     ctx.fillStyle = th.cyan;
-    for (let i = 0; i < s.energy_rest_kev.length; i++) {
+    for (let i = 0; i < specLen; i++) {
       const e = s.energy_rest_kev[i];
-      if (e < eMin || e > eMax) continue;
-      const resid = (s.counts_observed[i] - s.counts_model[i]) / Math.max(1.0, s.counts_err[i]);
+      const obs = finiteAt(s.counts_observed, i, NaN);
+      const mod = finiteAt(s.counts_model, i, NaN);
+      const err = finiteAt(s.counts_err, i, 1) ?? 1;
+      if (
+        !Number.isFinite(e) ||
+        e < eMin ||
+        e > eMax ||
+        obs === null ||
+        mod === null ||
+        !Number.isFinite(obs) ||
+        !Number.isFinite(mod)
+      ) {
+        continue;
+      }
+      const resid = (obs - mod) / Math.max(1.0, err);
       const x = toX(e);
       const y = toResY(resid);
       ctx.fillRect(x - 1, Math.min(zeroY, y), 2, Math.max(1.5, Math.abs(y - zeroY)));
@@ -1564,7 +1890,7 @@ export class XrismSzModal {
 
     drawMathText(
       ctx,
-      `${s.preset_label}   XRISM Resolve 5 eV FWHM   k_B T = ${s.kt_kev.toFixed(2)} keV   sigma_turb = ${Math.round(s.sigma_turb_kms)} km/s`,
+      `${String(s.preset_label ?? '')}   XRISM Resolve 5 eV FWHM   k_B T = ${safeFixed(s.kt_kev, 2)} keV   sigma_turb = ${safeRoundLocale(s.sigma_turb_kms)} km/s`,
       padL + 2,
       18,
       { size: 11.5, weight: 600, color: th.text, align: 'left' },
@@ -1583,7 +1909,13 @@ export class XrismSzModal {
 
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, ch);
-    if (!h || h.map_size === 0) return;
+    if (!h || !isSafeMapDim(h.map_size) || !Number.isFinite(h.half_extent_kpc) || h.half_extent_kpc <= 0) {
+      return;
+    }
+
+    const n = h.map_size;
+    const srcArr = kind === 'tsz' ? h.compton_y_map : h.ksz_dt_uk_map;
+    if (!Array.isArray(srcArr) || srcArr.length < n * n) return;
 
     const padL = 42;
     const padR = 64;
@@ -1593,7 +1925,6 @@ export class XrismSzModal {
     const mapX = Math.floor(padL + (w - padL - padR - sizePx) / 2);
     const mapY = Math.floor(padT + (ch - padT - padB - sizePx) / 2);
 
-    const n = h.map_size;
     const off = document.createElement('canvas');
     off.width = n;
     off.height = n;
@@ -1605,22 +1936,29 @@ export class XrismSzModal {
     const tszStops = cvd ? CMAP_CIVIDIS : CMAP_INFERNO;
     const kszStops = th.isLight ? CMAP_KSZ_LIGHT : CMAP_KSZ_DARK;
 
-    const logMin = Math.log10(Math.max(1e-7, h.y_min_pos));
-    const logMax = Math.log10(Math.max(h.y_peak, 1e-6));
-    const logSpan = Math.max(0.5, logMax - logMin);
-    const kMax = Math.max(5.0, h.ksz_abs_max_uk);
+    const yMinSafe = Number.isFinite(h.y_min_pos) ? Math.max(1e-7, h.y_min_pos) : 1e-7;
+    const yPeakSafe = Number.isFinite(h.y_peak) ? Math.max(h.y_peak, 1e-6) : 1e-4;
+    const logMin = Math.log10(yMinSafe);
+    const logMax = Math.log10(yPeakSafe);
+    const logSpan = Number.isFinite(logMax - logMin) ? Math.max(0.5, logMax - logMin) : 1.0;
+    const kMax = Number.isFinite(h.ksz_abs_max_uk) ? Math.max(5.0, h.ksz_abs_max_uk) : 5.0;
 
     for (let py = 0; py < n; py++) {
       for (let px = 0; px < n; px++) {
         const srcIdx = (n - 1 - py) * n + px;
         let rgb: [number, number, number];
+        const rawVal = srcArr[srcIdx];
         if (kind === 'tsz') {
-          const val = h.compton_y_map[srcIdx];
-          const t = (Math.log10(Math.max(1e-8, val)) - logMin) / logSpan;
+          const t =
+            typeof rawVal === 'number' && Number.isFinite(rawVal)
+              ? (Math.log10(Math.max(1e-8, rawVal)) - logMin) / logSpan
+              : 0;
           rgb = sampleRgb(tszStops, t);
         } else {
-          const val = h.ksz_dt_uk_map[srcIdx];
-          const t = 0.5 + 0.5 * (val / kMax);
+          const t =
+            typeof rawVal === 'number' && Number.isFinite(rawVal)
+              ? 0.5 + 0.5 * (rawVal / kMax)
+              : 0.5;
           rgb = sampleRgb(kszStops, t);
         }
         const di = (py * n + px) * 4;
@@ -1639,24 +1977,28 @@ export class XrismSzModal {
     ctx.strokeRect(mapX, mapY, sizePx, sizePx);
 
     // R_500 dashed aperture ring
-    const r500Px = (h.r500_kpc / h.half_extent_kpc) * (sizePx * 0.5);
     const cx = mapX + sizePx * 0.5;
     const cy = mapY + sizePx * 0.5;
-    ctx.save();
-    ctx.setLineDash([5, 4]);
-    ctx.strokeStyle = kind === 'tsz' ? '#ffffff' : th.accent;
-    ctx.lineWidth = 1.3;
-    ctx.beginPath();
-    ctx.arc(cx, cy, r500Px, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
+    const r500Px = Number.isFinite(h.r500_kpc) && h.r500_kpc > 0
+      ? (h.r500_kpc / h.half_extent_kpc) * (sizePx * 0.5)
+      : NaN;
+    if (Number.isFinite(r500Px) && r500Px > 0) {
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = kind === 'tsz' ? '#ffffff' : th.accent;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r500Px, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
 
-    drawMathText(ctx, 'R_500', cx + r500Px * 0.68, cy - r500Px * 0.68, {
-      size: 10.5,
-      weight: 600,
-      color: kind === 'tsz' ? '#ffffff' : th.text,
-      align: 'left',
-    });
+      drawMathText(ctx, 'R_500', cx + r500Px * 0.68, cy - r500Px * 0.68, {
+        size: 10.5,
+        weight: 600,
+        color: kind === 'tsz' ? '#ffffff' : th.text,
+        align: 'left',
+      });
+    }
 
     // Colorbar
     const cbX = mapX + sizePx + 12;
@@ -1715,17 +2057,39 @@ export class XrismSzModal {
     ctx.fillStyle = th.panelBg;
     ctx.fillRect(padL, padT, plotW, plotH);
 
-    const bins = h.radial_bins;
-    const rMin = Math.log10(Math.max(0.02, bins[0].r_over_r500));
-    const rMax = Math.log10(Math.max(1.2, bins[bins.length - 1].r_over_r500));
+    const bins = Array.isArray(h.radial_bins)
+      ? h.radial_bins.filter((b) => b && typeof b === 'object' && Number.isFinite(b.r_over_r500) && b.r_over_r500 > 0)
+      : [];
+    if (bins.length === 0) return;
 
-    let yLogMin = -7.0;
-    let yLogMax = -3.0;
-    let kMax = 10.0;
-    const yLogs = bins.map((b) => Math.log10(Math.max(1e-8, b.compton_y)));
-    yLogMin = Math.floor(Math.min(...yLogs) * 2) / 2 - 0.3;
-    yLogMax = Math.ceil(Math.max(...yLogs) * 2) / 2 + 0.3;
-    kMax = Math.max(10.0, ...bins.map((b) => Math.abs(b.ksz_dt_uk))) * 1.15;
+    let rMinVal = Infinity;
+    let rMaxVal = -Infinity;
+    let yLo = Infinity;
+    let yHi = -Infinity;
+    let kPeak = 10.0;
+    for (const b of bins) {
+      const lr = Math.log10(Math.max(1e-3, b.r_over_r500));
+      if (lr < rMinVal) rMinVal = lr;
+      if (lr > rMaxVal) rMaxVal = lr;
+      if (Number.isFinite(b.compton_y)) {
+        const ly = Math.log10(Math.max(1e-8, b.compton_y));
+        if (ly < yLo) yLo = ly;
+        if (ly > yHi) yHi = ly;
+      }
+      if (Number.isFinite(b.ksz_dt_uk)) {
+        kPeak = Math.max(kPeak, Math.abs(b.ksz_dt_uk));
+      }
+    }
+    const rMin = Math.min(Math.log10(0.02), rMinVal);
+    let rMax = Math.max(Math.log10(1.2), rMaxVal);
+    if (!(rMax > rMin)) rMax = rMin + 1;
+    let yLogMin = Number.isFinite(yLo) ? Math.floor(yLo * 2) / 2 - 0.3 : -7.0;
+    let yLogMax = Number.isFinite(yHi) ? Math.ceil(yHi * 2) / 2 + 0.3 : -3.0;
+    if (!(yLogMax > yLogMin)) {
+      yLogMin -= 0.5;
+      yLogMax += 0.5;
+    }
+    const kMax = Math.max(10.0, kPeak) * 1.15;
 
     const toX = (r5: number) => padL + ((Math.log10(Math.max(1e-3, r5)) - rMin) / (rMax - rMin)) * plotW;
     const toY = (yv: number) => padT + plotH - ((Math.log10(Math.max(1e-8, yv)) - yLogMin) / (yLogMax - yLogMin)) * plotH;
@@ -1755,12 +2119,18 @@ export class XrismSzModal {
     ctx.strokeStyle = th.textMuted;
     ctx.lineWidth = 1.4;
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    let startedBeta = false;
+    for (const b of bins) {
+      if (!Number.isFinite(b.compton_y_beta_analytic)) continue;
       const x = toX(b.r_over_r500);
       const y = toY(b.compton_y_beta_analytic);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!startedBeta) {
+        ctx.moveTo(x, y);
+        startedBeta = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.restore();
 
@@ -1768,24 +2138,36 @@ export class XrismSzModal {
     ctx.strokeStyle = th.accent;
     ctx.lineWidth = 2.0;
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    let startedY = false;
+    for (const b of bins) {
+      if (!Number.isFinite(b.compton_y)) continue;
       const x = toX(b.r_over_r500);
       const y = toY(b.compton_y);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!startedY) {
+        ctx.moveTo(x, y);
+        startedY = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // |Delta T_kSZ| curve on right axis
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    let startedKsz = false;
+    for (const b of bins) {
+      if (!Number.isFinite(b.ksz_dt_uk)) continue;
       const x = toX(b.r_over_r500);
       const y = toYKsz(b.ksz_dt_uk);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!startedKsz) {
+        ctx.moveTo(x, y);
+        startedKsz = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.restore();
 
@@ -1868,15 +2250,41 @@ export class XrismSzModal {
     ctx.fillStyle = th.panelBg;
     ctx.fillRect(padL, padT, plotW, plotH);
 
-    const bins = h.radial_bins;
-    const rMin = Math.log10(Math.max(0.02, bins[0].r_over_r500));
-    const rMax = Math.log10(Math.max(1.3, bins[bins.length - 1].r_over_r500));
-    const mLogs = bins.flatMap((b) => [
-      Math.log10(Math.max(1e11, b.m_hse_msun)),
-      Math.log10(Math.max(1e11, b.m_true_msun)),
-    ]);
-    const mMin = Math.floor(Math.min(...mLogs) * 2) / 2 - 0.2;
-    const mMax = Math.ceil(Math.max(...mLogs) * 2) / 2 + 0.2;
+    const bins = Array.isArray(h.radial_bins)
+      ? h.radial_bins.filter(
+          (b) =>
+            b &&
+            typeof b === 'object' &&
+            Number.isFinite(b.r_over_r500) &&
+            b.r_over_r500 > 0 &&
+            Number.isFinite(b.m_hse_msun) &&
+            Number.isFinite(b.m_true_msun),
+        )
+      : [];
+    if (bins.length === 0) return;
+
+    let rMinVal = Infinity;
+    let rMaxVal = -Infinity;
+    let mLo = Infinity;
+    let mHi = -Infinity;
+    for (const b of bins) {
+      const lr = Math.log10(Math.max(1e-3, b.r_over_r500));
+      if (lr < rMinVal) rMinVal = lr;
+      if (lr > rMaxVal) rMaxVal = lr;
+      const lMh = Math.log10(Math.max(1e11, b.m_hse_msun));
+      const lMt = Math.log10(Math.max(1e11, b.m_true_msun));
+      mLo = Math.min(mLo, lMh, lMt);
+      mHi = Math.max(mHi, lMh, lMt);
+    }
+    const rMin = Math.min(Math.log10(0.02), rMinVal);
+    let rMax = Math.max(Math.log10(1.3), rMaxVal);
+    if (!(rMax > rMin)) rMax = rMin + 1;
+    let mMin = Number.isFinite(mLo) ? Math.floor(mLo * 2) / 2 - 0.2 : 12;
+    let mMax = Number.isFinite(mHi) ? Math.ceil(mHi * 2) / 2 + 0.2 : 15;
+    if (!(mMax > mMin)) {
+      mMin -= 0.5;
+      mMax += 0.5;
+    }
 
     const toX = (r5: number) => padL + ((Math.log10(Math.max(1e-3, r5)) - rMin) / (rMax - rMin)) * plotW;
     const toY = (m: number) => padT + plotH - ((Math.log10(Math.max(1e11, m)) - mMin) / (mMax - mMin)) * plotH;
@@ -2009,7 +2417,7 @@ export class XrismSzModal {
       color: th.accent,
       align: 'left',
     });
-    drawMathText(ctx, `R_500 (${Math.round(h.r500_kpc)} kpc)`, x500 - 4, padT + plotH - 8, {
+    drawMathText(ctx, `R_500 (${safeRoundLocale(h.r500_kpc)} kpc)`, x500 - 4, padT + plotH - 8, {
       size: 10,
       color: th.textMuted,
       align: 'right',
@@ -2037,9 +2445,23 @@ export class XrismSzModal {
     ctx.fillStyle = th.panelBg;
     ctx.fillRect(padL, padT, plotW, plotH);
 
-    const bins = h.radial_bins;
-    const rMin = Math.log10(Math.max(0.02, bins[0].r_over_r500));
-    const rMax = Math.log10(Math.max(1.3, bins[bins.length - 1].r_over_r500));
+    const bins = Array.isArray(h.radial_bins)
+      ? h.radial_bins.filter(
+          (b) => b && typeof b === 'object' && Number.isFinite(b.r_over_r500) && b.r_over_r500 > 0,
+        )
+      : [];
+    if (bins.length === 0) return;
+
+    let rMinVal = Infinity;
+    let rMaxVal = -Infinity;
+    for (const b of bins) {
+      const lr = Math.log10(Math.max(1e-3, b.r_over_r500));
+      if (lr < rMinVal) rMinVal = lr;
+      if (lr > rMaxVal) rMaxVal = lr;
+    }
+    const rMin = Math.min(Math.log10(0.02), rMinVal);
+    let rMax = Math.max(Math.log10(1.3), rMaxVal);
+    if (!(rMax > rMin)) rMax = rMin + 1;
     const toX = (r5: number) => padL + ((Math.log10(Math.max(1e-3, r5)) - rMin) / (rMax - rMin)) * plotW;
     const toY = (v: number) => padT + plotH - Math.max(0, Math.min(1.05, v)) / 1.05 * plotH;
 
@@ -2082,24 +2504,36 @@ export class XrismSzModal {
     ctx.strokeStyle = th.emerald;
     ctx.lineWidth = 2.3;
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    let startedBias = false;
+    for (const b of bins) {
+      if (!Number.isFinite(b.one_minus_b)) continue;
       const x = toX(b.r_over_r500);
       const y = toY(b.one_minus_b);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!startedBias) {
+        ctx.moveTo(x, y);
+        startedBias = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // P_NT / P_tot (r) curve
     ctx.strokeStyle = th.orange;
     ctx.lineWidth = 2.3;
     ctx.beginPath();
-    bins.forEach((b, i) => {
+    let startedPnt = false;
+    for (const b of bins) {
+      if (!Number.isFinite(b.p_nt_over_p_tot)) continue;
       const x = toX(b.r_over_r500);
       const y = toY(b.p_nt_over_p_tot);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!startedPnt) {
+        ctx.moveTo(x, y);
+        startedPnt = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.restore();
 
@@ -2220,7 +2654,16 @@ export class XrismSzModal {
     ctx.rect(padL, padT, plotW, plotH);
     ctx.clip();
 
-    const band = bm.ym_planck_band;
+    const band = Array.isArray(bm.ym_planck_band)
+      ? bm.ym_planck_band.filter(
+          (p) =>
+            p &&
+            Number.isFinite(p.x) &&
+            Number.isFinite(p.y_hi) &&
+            Number.isFinite(p.y_lo) &&
+            Number.isFinite(p.y_median),
+        )
+      : [];
     if (band.length > 1) {
       ctx.beginPath();
       band.forEach((p, i) => {
@@ -2252,18 +2695,22 @@ export class XrismSzModal {
 
     // Survey points
     const surveyColor = (survey: string): string => {
-      if (survey.includes('XRISM') || survey.includes('Hitomi')) return th.emerald;
-      if (survey.includes('Planck')) return th.cyan;
-      if (survey.includes('ACT')) return th.violet;
-      if (survey.includes('SPT')) return th.rose;
+      const sName = String(survey ?? '');
+      if (sName.includes('XRISM') || sName.includes('Hitomi')) return th.emerald;
+      if (sName.includes('Planck')) return th.cyan;
+      if (sName.includes('ACT')) return th.violet;
+      if (sName.includes('SPT')) return th.rose;
       return th.orange;
     };
 
-    for (const pt of bm.scaling_points) {
+    const pts = Array.isArray(bm.scaling_points) ? bm.scaling_points : [];
+    for (const pt of pts) {
+      if (!pt || !Number.isFinite(pt.m500_1e14_msun) || !Number.isFinite(pt.y500_1e5_mpc2)) continue;
+      const err = Number.isFinite(pt.y500_err_1e5_mpc2) ? pt.y500_err_1e5_mpc2 : 0;
       const x = toX(pt.m500_1e14_msun);
       const y = toY(pt.y500_1e5_mpc2);
-      const yLo = toY(Math.max(0.05, pt.y500_1e5_mpc2 - pt.y500_err_1e5_mpc2));
-      const yHi = toY(pt.y500_1e5_mpc2 + pt.y500_err_1e5_mpc2);
+      const yLo = toY(Math.max(0.05, pt.y500_1e5_mpc2 - err));
+      const yHi = toY(pt.y500_1e5_mpc2 + err);
       const col = surveyColor(pt.survey);
 
       ctx.strokeStyle = col;
@@ -2280,7 +2727,7 @@ export class XrismSzModal {
     }
 
     // Active model star
-    if (h) {
+    if (h && Number.isFinite(h.m500_true_msun) && Number.isFinite(h.y500_mpc2)) {
       const mx = toX(h.m500_true_msun / 1e14);
       const my = toY(h.y500_mpc2 * 1e5);
       drawStar(ctx, mx, my, 8.5, th.accent, th.bg);
@@ -2383,7 +2830,16 @@ export class XrismSzModal {
     ctx.rect(padL, padT, plotW, plotH);
     ctx.clip();
 
-    const band = bm.lxt_rexcess_erosita_band;
+    const band = Array.isArray(bm.lxt_rexcess_erosita_band)
+      ? bm.lxt_rexcess_erosita_band.filter(
+          (p) =>
+            p &&
+            Number.isFinite(p.x) &&
+            Number.isFinite(p.y_hi) &&
+            Number.isFinite(p.y_lo) &&
+            Number.isFinite(p.y_median),
+        )
+      : [];
     if (band.length > 1) {
       ctx.beginPath();
       band.forEach((p, i) => {
@@ -2414,18 +2870,22 @@ export class XrismSzModal {
     }
 
     const surveyColor = (survey: string): string => {
-      if (survey.includes('XRISM') || survey.includes('Hitomi')) return th.emerald;
-      if (survey.includes('eROSITA')) return th.orange;
-      if (survey.includes('Planck')) return th.cyan;
-      if (survey.includes('ACT')) return th.violet;
+      const sName = String(survey ?? '');
+      if (sName.includes('XRISM') || sName.includes('Hitomi')) return th.emerald;
+      if (sName.includes('eROSITA')) return th.orange;
+      if (sName.includes('Planck')) return th.cyan;
+      if (sName.includes('ACT')) return th.violet;
       return th.rose;
     };
 
-    for (const pt of bm.scaling_points) {
+    const pts = Array.isArray(bm.scaling_points) ? bm.scaling_points : [];
+    for (const pt of pts) {
+      if (!pt || !Number.isFinite(pt.kt_kev) || !Number.isFinite(pt.lx_1e44_erg_s)) continue;
+      const err = Number.isFinite(pt.lx_err_1e44_erg_s) ? pt.lx_err_1e44_erg_s : 0;
       const x = toX(pt.kt_kev);
       const y = toY(pt.lx_1e44_erg_s);
-      const yLo = toY(Math.max(0.05, pt.lx_1e44_erg_s - pt.lx_err_1e44_erg_s));
-      const yHi = toY(pt.lx_1e44_erg_s + pt.lx_err_1e44_erg_s);
+      const yLo = toY(Math.max(0.05, pt.lx_1e44_erg_s - err));
+      const yHi = toY(pt.lx_1e44_erg_s + err);
       const col = surveyColor(pt.survey);
 
       ctx.strokeStyle = col;
@@ -2441,7 +2901,7 @@ export class XrismSzModal {
       ctx.fill();
     }
 
-    if (h) {
+    if (h && Number.isFinite(h.kt_kev) && Number.isFinite(h.lx_erg_s)) {
       const mx = toX(h.kt_kev);
       const my = toY(h.lx_erg_s / 1e44);
       drawStar(ctx, mx, my, 8.5, th.accent, th.bg);
@@ -2490,15 +2950,9 @@ export class XrismSzModal {
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
     this.close({ silent: true });
-    this._focusTrap?.destroy();
-    this._focusTrap = null;
-    this.resizeObserver?.disconnect();
-    this.resizeObserver = null;
-    this.unsubStore?.();
-    this.unsubStore = null;
-    this.el.remove();
+    this.dispose();
+    this.el?.remove();
   }
 }
 
@@ -2510,6 +2964,9 @@ function drawStar(
   fill: string,
   stroke: string,
 ): void {
+  if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(outerR) || outerR <= 0) {
+    return;
+  }
   const innerR = outerR * 0.45;
   ctx.save();
   ctx.beginPath();
