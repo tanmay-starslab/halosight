@@ -2,10 +2,12 @@ import '../styles/stellar-wind-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml } from '../utils/mathFormat';
+import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
@@ -177,23 +179,68 @@ export interface StellarWindModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
 }
+function clampFinite(raw: unknown, min: number, max: number): number | null {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(min, Math.min(max, n));
+}
+
+function isFinitePair(a: unknown, b: unknown): boolean {
+  return typeof a === 'number' && Number.isFinite(a) && typeof b === 'number' && Number.isFinite(b);
+}
+
 function formatSciHtml(v: number, digits = 1): string {
-  if (!Number.isFinite(v) || v === 0) return '0';
+  if (!Number.isFinite(v)) return '\u2014';
+  if (v === 0) return '0';
   const abs = Math.abs(v);
   if (abs >= 0.1 && abs < 1000) return v.toFixed(digits);
   const exp = Math.floor(Math.log10(abs));
+  if (!Number.isFinite(exp)) return '\u2014';
   const mant = v / Math.pow(10, exp);
+  if (!Number.isFinite(mant)) return '\u2014';
   const signExp = exp < 0 ? `\u2212${Math.abs(exp)}` : `${exp}`;
   return `${mant.toFixed(digits)} \u00d7 10<sup>${signExp}</sup>`;
 }
 
 function formatSciPlain(v: number, digits = 1): string {
-  if (!Number.isFinite(v) || v === 0) return '0';
+  if (!Number.isFinite(v)) return '\u2014';
+  if (v === 0) return '0';
   const abs = Math.abs(v);
   if (abs >= 0.1 && abs < 1000) return v.toFixed(digits);
   const exp = Math.floor(Math.log10(abs));
+  if (!Number.isFinite(exp)) return '\u2014';
   const mant = v / Math.pow(10, exp);
+  if (!Number.isFinite(mant)) return '\u2014';
   return `${mant.toFixed(digits)}e${exp}`;
+}
+
+const VALID_WIND_TABS: ReadonlySet<StellarWindTabId> = new Set([
+  'parker',
+  'magnetopause',
+  'photoevap',
+  'benchmarks',
+]);
+const VALID_EXPORT_FORMATS: ReadonlySet<string> = new Set(['csv', 'latex', 'bibtex']);
+
+function isWindPresetId(id: string): id is StellarWindPresetId {
+  return Object.prototype.hasOwnProperty.call(PRESET_SLIDER_DEFAULTS, id);
+}
+
+function isValidStellarWindResult(val: unknown): val is StellarWindResult {
+  if (!val || typeof val !== 'object') return false;
+  const obj = val as Record<string, unknown>;
+  return Boolean(
+    obj.params &&
+      typeof obj.params === 'object' &&
+      obj.summary &&
+      typeof obj.summary === 'object' &&
+      Array.isArray(obj.radial_profile) &&
+      Array.isArray(obj.spiral_arms) &&
+      Array.isArray(obj.photoevap_track) &&
+      Array.isArray(obj.fulton_population) &&
+      Array.isArray(obj.valley_curve) &&
+      Array.isArray(obj.benchmarks),
+  );
 }
 
 interface PresetSliderDefaults {
@@ -284,6 +331,7 @@ export class StellarWindModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
+  private destroyed = false;
   private activeTab: StellarWindTabId = 'parker';
 
   private preset: StellarWindPresetId = 'subneptune_valley';
@@ -301,23 +349,28 @@ export class StellarWindModal {
 
   private data: StellarWindResult | null = null;
   private fetchTimer: number | null = null;
+  private redrawRafId: number | null = null;
   private reqSeq = 0;
 
-  private statusEl!: HTMLElement;
-  private presetSelect!: HTMLSelectElement;
-  private kpiStripEl!: HTMLElement;
-  private benchTableBodyEl!: HTMLElement;
+  private statusEl: HTMLElement | null = null;
+  private mainEl: HTMLElement | null = null;
+  private presetSelect: HTMLSelectElement | null = null;
+  private kpiStripEl: HTMLElement | null = null;
+  private benchTableBodyEl: HTMLElement | null = null;
 
-  private windCanvas!: HTMLCanvasElement;
-  private spiralCanvas!: HTMLCanvasElement;
-  private pressureCanvas!: HTMLCanvasElement;
-  private magCanvas!: HTMLCanvasElement;
-  private evoCanvas!: HTMLCanvasElement;
-  private fultonCanvas!: HTMLCanvasElement;
-  private scoreCanvas!: HTMLCanvasElement;
+  private windCanvas: HTMLCanvasElement | null = null;
+  private spiralCanvas: HTMLCanvasElement | null = null;
+  private pressureCanvas: HTMLCanvasElement | null = null;
+  private magCanvas: HTMLCanvasElement | null = null;
+  private evoCanvas: HTMLCanvasElement | null = null;
+  private fultonCanvas: HTMLCanvasElement | null = null;
+  private scoreCanvas: HTMLCanvasElement | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private listenerAbort: AbortController | null = null;
+  private backdropClickCleanup: (() => void) | null = null;
   private needsRefresh = false;
   private unsubStore: (() => void) | null = null;
 
@@ -329,8 +382,9 @@ export class StellarWindModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
-        this.redrawActiveTab();
+      if (this.destroyed || !this.openFlag) return;
+      if (changed?.has('theme') || changed?.has('colorblindSafe')) {
+        this.scheduleRedraw();
       }
     });
   }
@@ -340,11 +394,12 @@ export class StellarWindModal {
   }
 
   open(tab?: StellarWindTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && VALID_WIND_TABS.has(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     this.syncTabButtons();
@@ -352,9 +407,9 @@ export class StellarWindModal {
       this.needsRefresh = false;
       void this.refreshAll();
     } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -363,22 +418,32 @@ export class StellarWindModal {
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
+    this.cancelScheduledRedraw();
     this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
-    this.opts.onClose?.();
+    this.opts?.onClose?.();
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.cancelPendingRequests(true);
+    this.cancelScheduledRedraw();
     this.detachResizeObserver();
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = null;
+    this.listenerAbort?.abort();
+    this.listenerAbort = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
   }
 
   dispose(): void {
@@ -386,25 +451,57 @@ export class StellarWindModal {
   }
 
   private cancelPendingRequests(markDirty = false): void {
-    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
-    if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
+    const hadPending =
+      (this.fetchTimer !== null && this.fetchTimer !== undefined) || Boolean(this.abortCtrl);
+    if (this.fetchTimer !== null && this.fetchTimer !== undefined) {
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
-    this.reqSeq += 1;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
+    this.reqSeq = (Number.isFinite(this.reqSeq) ? this.reqSeq : 0) + 1;
+    this.mainEl?.setAttribute('aria-busy', 'false');
     if (hadPending && markDirty) {
       this.needsRefresh = true;
     }
   }
 
+  private cancelScheduledRedraw(): void {
+    if (this.redrawRafId === null || this.redrawRafId === undefined) return;
+    if (typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+    }
+    this.redrawRafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    if (this.destroyed || !this.openFlag) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.redrawActiveTab();
+      return;
+    }
+    this.cancelScheduledRedraw();
+    this.redrawRafId = requestAnimationFrame(() => {
+      this.redrawRafId = null;
+      if (this.destroyed || !this.openFlag) return;
+      this.redrawActiveTab();
+    });
+  }
+
   private attachResizeObserver(): void {
     if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
-    const card = this.el.querySelector('.swind-card');
+    const card = this.el?.querySelector?.('.swind-card');
     if (!card) return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag) this.redrawActiveTab();
+      if (!this.destroyed && this.openFlag && this.data) {
+        this.scheduleRedraw();
+      }
     });
     this.resizeObserver.observe(card);
   }
@@ -444,16 +541,16 @@ export class StellarWindModal {
         </header>
 
         <nav class="swind-tabs" role="tablist" aria-label="Stellar Wind and Photoevaporation Views">
-          <button type="button" class="swind-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="parker">
+          <button type="button" id="swind-tab-parker" class="swind-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="swind-panel-parker" data-tab="parker">
             1. Parker Wind &amp; Alfv&#233;n Surface
           </button>
-          <button type="button" class="swind-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="magnetopause">
+          <button type="button" id="swind-tab-magnetopause" class="swind-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="swind-panel-magnetopause" data-tab="magnetopause">
             2. Magnetopause &amp; Ram Pressure
           </button>
-          <button type="button" class="swind-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="photoevap">
+          <button type="button" id="swind-tab-photoevap" class="swind-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="swind-panel-photoevap" data-tab="photoevap">
             3. XUV Photoevaporation &amp; Fulton Valley
           </button>
-          <button type="button" class="swind-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
+          <button type="button" id="swind-tab-benchmarks" class="swind-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="swind-panel-benchmarks" data-tab="benchmarks">
             4. Star-Planet Benchmarks &amp; Escape Budget
           </button>
         </nav>
@@ -549,7 +646,7 @@ export class StellarWindModal {
             <section class="swind-kpi-strip" data-slot="kpi-strip" aria-label="Stellar Wind and Atmospheric Escape Metrics"></section>
 
             <!-- Tab 1: Parker Wind & Alfven Surface -->
-            <section class="swind-panel active" data-panel="parker">
+            <section id="swind-panel-parker" class="swind-panel active" role="tabpanel" aria-labelledby="swind-tab-parker" aria-hidden="false" data-panel="parker">
               <div class="swind-grid-2">
                 <div class="swind-canvas-card">
                   <div class="swind-card-head">
@@ -574,7 +671,7 @@ export class StellarWindModal {
             </section>
 
             <!-- Tab 2: Magnetopause & Ram Pressure -->
-            <section class="swind-panel" data-panel="magnetopause">
+            <section id="swind-panel-magnetopause" class="swind-panel" role="tabpanel" aria-labelledby="swind-tab-magnetopause" aria-hidden="true" data-panel="magnetopause">
               <div class="swind-grid-2">
                 <div class="swind-canvas-card">
                   <div class="swind-card-head">
@@ -599,7 +696,7 @@ export class StellarWindModal {
             </section>
 
             <!-- Tab 3: XUV Photoevaporation & Fulton Valley -->
-            <section class="swind-panel" data-panel="photoevap">
+            <section id="swind-panel-photoevap" class="swind-panel" role="tabpanel" aria-labelledby="swind-tab-photoevap" aria-hidden="true" data-panel="photoevap">
               <div class="swind-grid-2">
                 <div class="swind-canvas-card">
                   <div class="swind-card-head">
@@ -624,7 +721,7 @@ export class StellarWindModal {
             </section>
 
             <!-- Tab 4: Star-Planet Benchmarks & Escape Budget -->
-            <section class="swind-panel" data-panel="benchmarks">
+            <section id="swind-panel-benchmarks" class="swind-panel" role="tabpanel" aria-labelledby="swind-tab-benchmarks" aria-hidden="true" data-panel="benchmarks">
               <div class="swind-table-card">
                 <div class="swind-card-head">
                   <span class="swind-card-title">Curated Star-Planet Space Weather &amp; Escape Benchmarks (Click Row to Load)</span>
@@ -668,23 +765,35 @@ export class StellarWindModal {
       </div>
     `;
 
-    this.statusEl = this.el.querySelector('[data-slot="status"]')!;
-    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
-    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]')!;
-    this.benchTableBodyEl = this.el.querySelector('[data-slot="bench-tbody"]')!;
+    this.statusEl = this.el.querySelector('[data-slot="status"]');
+    this.mainEl = this.el.querySelector('.swind-main');
+    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]');
+    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]');
+    this.benchTableBodyEl = this.el.querySelector('[data-slot="bench-tbody"]');
 
-    this.windCanvas = this.el.querySelector('[data-canvas="wind"]')!;
-    this.spiralCanvas = this.el.querySelector('[data-canvas="spiral"]')!;
-    this.pressureCanvas = this.el.querySelector('[data-canvas="pressure"]')!;
-    this.magCanvas = this.el.querySelector('[data-canvas="mag"]')!;
-    this.evoCanvas = this.el.querySelector('[data-canvas="evo"]')!;
-    this.fultonCanvas = this.el.querySelector('[data-canvas="fulton"]')!;
-    this.scoreCanvas = this.el.querySelector('[data-canvas="score"]')!;
+    this.windCanvas = this.el.querySelector('[data-canvas="wind"]');
+    this.spiralCanvas = this.el.querySelector('[data-canvas="spiral"]');
+    this.pressureCanvas = this.el.querySelector('[data-canvas="pressure"]');
+    this.magCanvas = this.el.querySelector('[data-canvas="mag"]');
+    this.evoCanvas = this.el.querySelector('[data-canvas="evo"]');
+    this.fultonCanvas = this.el.querySelector('[data-canvas="fulton"]');
+    this.scoreCanvas = this.el.querySelector('[data-canvas="score"]');
 
     this.syncSlidersFromPreset(this.preset);
   }
 
+  private renderColdError(message: string): void {
+    const safeMsg = escapeHtml(message);
+    if (this.kpiStripEl) {
+      this.kpiStripEl.innerHTML = `<div class="swind-kpi" style="grid-column:1/-1;" role="alert"><div class="swind-kpi-label">Stellar Wind Solver Error</div><div class="swind-kpi-sub">${safeMsg}</div></div>`;
+    }
+    if (this.benchTableBodyEl) {
+      this.benchTableBodyEl.innerHTML = `<tr><td colspan="12" style="text-align:center;color:var(--text-muted);padding:12px;">Unable to load star-planet benchmarks: ${safeMsg}</td></tr>`;
+    }
+  }
+
   private syncSlidersFromPreset(preset: StellarWindPresetId): void {
+    if (!isWindPresetId(preset)) return;
     const d = PRESET_SLIDER_DEFAULTS[preset];
     this.mStar = d.mStar;
     this.tCorMk = d.tCorMk;
@@ -697,112 +806,182 @@ export class StellarWindModal {
     this.epsXuv = d.epsXuv;
     this.userModified = false;
 
-    this.presetSelect.value = preset;
-    this.setSlider('tcor', this.tCorMk, this.tCorMk.toFixed(2));
-    this.setSlider('bstar', this.logBStar, Math.pow(10, this.logBStar).toFixed(1));
-    this.setSlider('prot', this.pRotDays, this.pRotDays.toFixed(1));
-    this.setSlider('mstar', this.mStar, this.mStar.toFixed(2));
-    this.setSlider('aorb', this.logAOrb, Math.pow(10, this.logAOrb).toFixed(3));
-    this.setSlider('mplanet', this.logMPlanet, Math.pow(10, this.logMPlanet).toFixed(1));
-    this.setSlider('fenv', Math.min(15.0, this.fEnvPct), `${this.fEnvPct.toFixed(1)}%`);
-    this.setSlider('bplanet', this.bPlanet, this.bPlanet.toFixed(2));
-    this.setSlider('eps', this.epsXuv, this.epsXuv.toFixed(2));
+    if (this.presetSelect) this.presetSelect.value = preset;
+    this.setSlider('tcor', this.tCorMk, safeFixed(this.tCorMk, 2));
+    this.setSlider('bstar', this.logBStar, safeFixed(Math.pow(10, this.logBStar), 1));
+    this.setSlider('prot', this.pRotDays, safeFixed(this.pRotDays, 1));
+    this.setSlider('mstar', this.mStar, safeFixed(this.mStar, 2));
+    this.setSlider('aorb', this.logAOrb, safeFixed(Math.pow(10, this.logAOrb), 3));
+    this.setSlider('mplanet', this.logMPlanet, safeFixed(Math.pow(10, this.logMPlanet), 1));
+    this.setSlider('fenv', Math.min(15.0, this.fEnvPct), `${safeFixed(this.fEnvPct, 1)}%`);
+    this.setSlider('bplanet', this.bPlanet, safeFixed(this.bPlanet, 2));
+    this.setSlider('eps', this.epsXuv, safeFixed(this.epsXuv, 2));
   }
 
   private setSlider(key: string, val: number, label: string): void {
-    const inp = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
-    if (inp) inp.value = String(val);
-    const out = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
+    const inp = this.el?.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
+    if (inp && Number.isFinite(val)) inp.value = String(val);
+    const out = this.el?.querySelector<HTMLElement>(`[data-val="${key}"]`);
     if (out) out.textContent = label;
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
+    this.listenerAbort?.abort();
+    this.listenerAbort = new AbortController();
+    const { signal } = this.listenerAbort;
+
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) this.close();
     });
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
-    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
-      void this.handleExport('csv');
-    });
-    this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => {
-      void this.handleExport('latex');
-    });
-    this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener('click', () => {
-      void this.handleExport('bibtex');
-    });
+    this.el
+      .querySelector('[data-action="close"]')
+      ?.addEventListener('click', () => this.close(), { signal });
+    this.el
+      .querySelector('[data-action="export-csv"]')
+      ?.addEventListener('click', () => void this.handleExport('csv'), { signal });
+    this.el
+      .querySelector('[data-action="export-latex"]')
+      ?.addEventListener('click', () => void this.handleExport('latex'), { signal });
+    this.el
+      .querySelector('[data-action="export-bibtex"]')
+      ?.addEventListener('click', () => void this.handleExport('bibtex'), { signal });
 
-    this.presetSelect.addEventListener('change', () => {
-      this.preset = this.presetSelect.value as StellarWindPresetId;
-      this.syncSlidersFromPreset(this.preset);
-      void this.refreshAll();
-    });
+    this.presetSelect?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.presetSelect) return;
+        const pid = this.presetSelect.value;
+        if (!isWindPresetId(pid)) return;
+        this.preset = pid;
+        this.syncSlidersFromPreset(pid);
+        void this.refreshAll();
+      },
+      { signal },
+    );
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab as StellarWindTabId;
-        if (!tab || tab === this.activeTab) return;
-        this.activeTab = tab;
-        uisfx.play('click');
-        this.syncTabButtons();
-        requestAnimationFrame(() => this.redrawActiveTab());
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          const tab = btn.dataset.tab as StellarWindTabId | undefined;
+          if (!tab || !VALID_WIND_TABS.has(tab) || tab === this.activeTab) return;
+          this.activeTab = tab;
+          uisfx.play('click');
+          this.syncTabButtons();
+          this.scheduleRedraw();
+        },
+        { signal },
+      );
     });
 
-    const bindRange = (key: string, onChange: (v: number) => string) => {
+    const bindRange = (
+      key: string,
+      min: number,
+      max: number,
+      onChange: (v: number) => string,
+    ) => {
       const inp = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       const out = this.el.querySelector<HTMLElement>(`[data-val="${key}"]`);
       if (!inp) return;
-      inp.addEventListener('input', () => {
-        const v = Number(inp.value);
-        if (out) out.textContent = onChange(v);
-        this.userModified = true;
-        this.scheduleFetch();
-      });
+      inp.addEventListener(
+        'input',
+        () => {
+          if (this.destroyed) return;
+          const clamped = clampFinite(inp.value, min, max);
+          if (clamped === null) return;
+          if (out) out.textContent = onChange(clamped);
+          this.userModified = true;
+          this.scheduleFetch();
+        },
+        { signal },
+      );
     };
 
-    bindRange('tcor', (v) => {
+    bindRange('tcor', 0.8, 4.0, (v) => {
       this.tCorMk = v;
-      return v.toFixed(2);
+      return safeFixed(v, 2);
     });
-    bindRange('bstar', (v) => {
+    bindRange('bstar', 0.0, 2.6, (v) => {
       this.logBStar = v;
-      return Math.pow(10, v).toFixed(1);
+      return safeFixed(Math.pow(10, v), 1);
     });
-    bindRange('prot', (v) => {
+    bindRange('prot', 1.0, 90.0, (v) => {
       this.pRotDays = v;
-      return v.toFixed(1);
+      return safeFixed(v, 1);
     });
-    bindRange('mstar', (v) => {
+    bindRange('mstar', 0.08, 1.5, (v) => {
       this.mStar = v;
-      return v.toFixed(2);
+      return safeFixed(v, 2);
     });
-    bindRange('aorb', (v) => {
+    bindRange('aorb', -1.7, 0.15, (v) => {
       this.logAOrb = v;
-      return Math.pow(10, v).toFixed(3);
+      return safeFixed(Math.pow(10, v), 3);
     });
-    bindRange('mplanet', (v) => {
+    bindRange('mplanet', -0.3, 2.4, (v) => {
       this.logMPlanet = v;
-      return Math.pow(10, v).toFixed(1);
+      return safeFixed(Math.pow(10, v), 1);
     });
-    bindRange('fenv', (v) => {
+    bindRange('fenv', 0.0, 15.0, (v) => {
       this.fEnvPct = v;
-      return `${v.toFixed(1)}%`;
+      return `${safeFixed(v, 1)}%`;
     });
-    bindRange('bplanet', (v) => {
+    bindRange('bplanet', 0.0, 2.0, (v) => {
       this.bPlanet = v;
-      return v.toFixed(2);
+      return safeFixed(v, 2);
     });
-    bindRange('eps', (v) => {
+    bindRange('eps', 0.05, 0.3, (v) => {
       this.epsXuv = v;
-      return v.toFixed(2);
+      return safeFixed(v, 2);
     });
+
+    const activateBenchRow = (target: EventTarget | null) => {
+      if (this.destroyed) return;
+      const tr = (target as HTMLElement | null)?.closest?.<HTMLTableRowElement>(
+        'tr[data-bench-preset]',
+      );
+      if (!tr) return;
+      const pid = tr.dataset.benchPreset;
+      if (!pid || !isWindPresetId(pid)) return;
+      this.preset = pid;
+      this.syncSlidersFromPreset(pid);
+      uisfx.play('click');
+      void this.refreshAll();
+    };
+    this.benchTableBodyEl?.addEventListener(
+      'click',
+      (e) => {
+        activateBenchRow(e.target);
+      },
+      { signal },
+    );
+    this.benchTableBodyEl?.addEventListener(
+      'keydown',
+      (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          const tr = (e.target as HTMLElement | null)?.closest?.<HTMLTableRowElement>(
+            'tr[data-bench-preset]',
+          );
+          if (!tr) return;
+          e.preventDefault();
+          activateBenchRow(tr);
+        }
+      },
+      { signal },
+    );
   }
 
   private syncTabButtons(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (btn) => btn.dataset.tab === this.activeTab,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const active = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', active);
+      panel.setAttribute('aria-hidden', String(!active));
     });
   }
 
@@ -810,34 +989,61 @@ export class StellarWindModal {
     if (!this.userModified) {
       return { preset: this.preset };
     }
+    const safePow = (exp: number, fallback: number): number => {
+      if (!Number.isFinite(exp)) return fallback;
+      const v = Math.pow(10, exp);
+      return Number.isFinite(v) ? v : fallback;
+    };
     return {
       preset: this.preset,
-      m_star_msun: this.mStar,
-      t_cor_mk: this.tCorMk,
-      b_star_gauss: Math.pow(10, this.logBStar),
-      p_rot_days: this.pRotDays,
-      a_orb_au: Math.pow(10, this.logAOrb),
-      m_planet_mearth: Math.pow(10, this.logMPlanet),
-      f_env_init: this.fEnvPct / 100.0,
-      b_planet_gauss: this.bPlanet,
-      eps_xuv: this.epsXuv,
+      m_star_msun: Number.isFinite(this.mStar) ? Math.max(0.08, Math.min(1.5, this.mStar)) : 1.0,
+      t_cor_mk: Number.isFinite(this.tCorMk) ? Math.max(0.8, Math.min(4.0, this.tCorMk)) : 1.2,
+      b_star_gauss: safePow(Math.max(0.0, Math.min(2.6, this.logBStar)), 5.0),
+      p_rot_days: Number.isFinite(this.pRotDays)
+        ? Math.max(1.0, Math.min(90.0, this.pRotDays))
+        : 18.0,
+      a_orb_au: safePow(Math.max(-1.7, Math.min(0.15, this.logAOrb)), 0.08),
+      m_planet_mearth: safePow(Math.max(-0.3, Math.min(2.4, this.logMPlanet)), 4.5),
+      f_env_init: Number.isFinite(this.fEnvPct)
+        ? Math.max(0.0, Math.min(1.0, this.fEnvPct / 100.0))
+        : 0.03,
+      b_planet_gauss: Number.isFinite(this.bPlanet)
+        ? Math.max(0.0, Math.min(2.0, this.bPlanet))
+        : 0.35,
+      eps_xuv: Number.isFinite(this.epsXuv) ? Math.max(0.05, Math.min(0.3, this.epsXuv)) : 0.15,
     };
   }
 
   private scheduleFetch(): void {
-    if (this.fetchTimer !== null) window.clearTimeout(this.fetchTimer);
-    this.fetchTimer = window.setTimeout(() => {
+    if (this.destroyed) return;
+    if (this.fetchTimer !== null && this.fetchTimer !== undefined) {
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
+    }
+    const schedule =
+      typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout.bind(window)
+        : setTimeout;
+    this.fetchTimer = schedule(() => {
+      this.fetchTimer = null;
+      if (this.destroyed) return;
       void this.refreshAll();
-    }, 90);
+    }, 90) as unknown as number;
   }
 
   private async refreshAll(): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
-    const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Solving...';
+    const seq = (Number.isFinite(this.reqSeq) ? this.reqSeq : 0) + 1;
+    this.reqSeq = seq;
+    if (this.statusEl) this.statusEl.textContent = 'Solving...';
+    this.mainEl?.setAttribute('aria-busy', 'true');
     try {
       const resp = await fetch(`${API_BASE}/api/stellar-wind/analyze`, {
         method: 'POST',
@@ -845,79 +1051,139 @@ export class StellarWindModal {
         signal: ctrl.signal,
         body: JSON.stringify(this.buildRequestPayload()),
       });
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.destroyed) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
-      const result = (await resp.json()) as StellarWindResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const result = await resp.json();
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.destroyed) return;
+      if (!isValidStellarWindResult(result)) {
+        throw new Error('Invalid stellar wind response payload');
+      }
       this.data = result;
-      this.statusEl.textContent = `${result.spectral_type}, ${result.elapsed_ms.toFixed(1)} ms`;
+      if (this.statusEl) {
+        this.statusEl.textContent = `${result.spectral_type ?? ''}, ${safeFixed(result.elapsed_ms, 1)} ms`;
+      }
       this.renderKpis();
       this.renderBenchTable();
       this.updateBadges();
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleRedraw();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
-      this.statusEl.textContent = 'Error';
-      this.opts.onNotify?.('Stellar wind solver failed', String(err));
+      if (
+        ctrl.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError' ||
+        seq !== this.reqSeq ||
+        this.destroyed
+      ) {
+        return;
+      }
+      if (this.statusEl) this.statusEl.textContent = 'Error';
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!this.data) {
+        this.renderColdError(msg);
+      }
+      this.opts?.onNotify?.('Stellar wind solver failed', msg);
     } finally {
-      if (this.abortCtrl === ctrl) this.abortCtrl = null;
+      if (this.abortCtrl === ctrl) {
+        this.abortCtrl = null;
+        this.mainEl?.setAttribute('aria-busy', 'false');
+      }
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed || !VALID_EXPORT_FORMATS.has(format)) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/stellar-wind/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ format, params: this.buildRequestPayload() }),
       });
+      if (ctrl.signal.aborted || this.destroyed) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as { filename: string; content: string };
+      const data = (await resp.json()) as { filename?: unknown; content?: unknown };
+      if (ctrl.signal.aborted || this.destroyed) return;
+      if (
+        !data ||
+        typeof data !== 'object' ||
+        typeof data.content !== 'string' ||
+        data.content.length === 0 ||
+        typeof data.filename !== 'string' ||
+        data.filename.length === 0
+      ) {
+        throw new Error('Invalid export payload');
+      }
       const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
       downloadTextFile(data.content, data.filename, mime);
-      this.opts.onNotify?.(`Exported ${data.filename}`, 'Parker Stellar Wind & Photoevaporation Lab');
+      if (this.openFlag && !this.destroyed) {
+        this.opts?.onNotify?.(`Exported ${data.filename}`, 'Parker Stellar Wind & Photoevaporation Lab');
+      }
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if (
+        ctrl.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError' ||
+        this.destroyed ||
+        !this.openFlag
+      ) {
+        return;
+      }
+      this.opts?.onNotify?.('Export failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (this.exportAbortCtrl === ctrl) {
+        this.exportAbortCtrl = null;
+      }
     }
   }
 
   private updateBadges(): void {
-    if (!this.data) return;
-    const s = this.data.summary;
+    const s = this.data?.summary;
+    if (!s) return;
     const setBadge = (slot: string, text: string) => {
-      const el = this.el.querySelector(`[data-slot="${slot}"]`);
+      const el = this.el?.querySelector(`[data-slot="${slot}"]`);
       if (el) el.textContent = text;
     };
     setBadge('badge-wind', `res ${formatSciPlain(s.max_parker_residual, 1)}`);
     setBadge(
       'badge-spiral',
       s.is_sub_alfvenic
-        ? `Sub-Alfv\u00e9nic (MA ${s.mach_alfven_orbit.toFixed(2)})`
-        : `Spiral ${s.parker_angle_deg.toFixed(0)}\u00b0`,
+        ? `Sub-Alfv\u00e9nic (MA ${safeFixed(s.mach_alfven_orbit, 2)})`
+        : `Spiral ${safeFixed(s.parker_angle_deg, 0)}\u00b0`,
     );
-    setBadge('badge-pressure', `Pram ${s.p_ram_orbit_npa.toFixed(1)} nPa`);
-    setBadge('badge-mag', `Rmp ${s.r_mp_rp.toFixed(1)} Rp`);
-    setBadge('badge-evo', `Retained ${s.envelope_retained_pct.toFixed(0)}%`);
-    setBadge('badge-fulton', s.valley_status);
+    setBadge('badge-pressure', `Pram ${safeFixed(s.p_ram_orbit_npa, 1)} nPa`);
+    setBadge('badge-mag', `Rmp ${safeFixed(s.r_mp_rp, 1)} Rp`);
+    setBadge('badge-evo', `Retained ${safeFixed(s.envelope_retained_pct, 0)}%`);
+    setBadge('badge-fulton', typeof s.valley_status === 'string' ? s.valley_status : '\u2014');
   }
 
   private renderKpis(): void {
-    if (!this.data) return;
-    const s = this.data.summary;
+    const s = this.data?.summary;
+    if (!s || !this.kpiStripEl) return;
     const alfClass = s.is_sub_alfvenic ? 'swind-kpi-warn' : 'swind-kpi-good';
-    const mpClass = s.r_mp_rp >= 6.0 ? 'swind-kpi-good' : s.r_mp_rp >= 2.5 ? 'swind-kpi-cool' : 'swind-kpi-warn';
+    const mpClass =
+      Number.isFinite(s.r_mp_rp) && s.r_mp_rp >= 6.0
+        ? 'swind-kpi-good'
+        : Number.isFinite(s.r_mp_rp) && s.r_mp_rp >= 2.5
+          ? 'swind-kpi-cool'
+          : 'swind-kpi-warn';
+    const regimeShort =
+      typeof s.magnetosphere_regime === 'string'
+        ? s.magnetosphere_regime.split(' ').slice(0, 2).join(' ')
+        : '\u2014';
 
     this.kpiStripEl.innerHTML = `
       <div class="swind-kpi swind-kpi-cool">
         <div class="swind-kpi-label">Wind Speed <i>v</i><sub>w</sub>(<i>a</i>)</div>
-        <div class="swind-kpi-val mono">${s.v_wind_orbit_kms.toFixed(0)} km/s</div>
-        <div class="swind-kpi-sub"><i>c</i><sub>s</sub> = ${s.c_s_kms.toFixed(0)} km/s, <i>r</i><sub>c</sub> = ${s.r_sonic_rstar.toFixed(1)} <i>R</i><sub>&#9733;</sub></div>
+        <div class="swind-kpi-val mono">${safeFixed(s.v_wind_orbit_kms, 0)} km/s</div>
+        <div class="swind-kpi-sub"><i>c</i><sub>s</sub> = ${safeFixed(s.c_s_kms, 0)} km/s, <i>r</i><sub>c</sub> = ${safeFixed(s.r_sonic_rstar, 1)} <i>R</i><sub>&#9733;</sub></div>
       </div>
       <div class="swind-kpi ${alfClass}">
         <div class="swind-kpi-label">Alfv&#233;n Mach <i>M</i><sub>A</sub></div>
-        <div class="swind-kpi-val mono">${s.mach_alfven_orbit.toFixed(2)}</div>
-        <div class="swind-kpi-sub">${s.is_sub_alfvenic ? 'Sub-Alfv&#233;nic' : 'Super-Alfv&#233;nic'}, <i>r</i><sub>A</sub> = ${s.r_alfven_rstar.toFixed(1)} <i>R</i><sub>&#9733;</sub></div>
+        <div class="swind-kpi-val mono">${safeFixed(s.mach_alfven_orbit, 2)}</div>
+        <div class="swind-kpi-sub">${s.is_sub_alfvenic ? 'Sub-Alfv&#233;nic' : 'Super-Alfv&#233;nic'}, <i>r</i><sub>A</sub> = ${safeFixed(s.r_alfven_rstar, 1)} <i>R</i><sub>&#9733;</sub></div>
       </div>
       <div class="swind-kpi swind-kpi-accent">
         <div class="swind-kpi-label">Ram Pressure <i>P</i><sub>ram</sub></div>
@@ -926,64 +1192,53 @@ export class StellarWindModal {
       </div>
       <div class="swind-kpi ${mpClass}">
         <div class="swind-kpi-label">Magnetopause <i>R</i><sub>MP</sub></div>
-        <div class="swind-kpi-val mono">${s.r_mp_rp.toFixed(2)} <i>R</i><sub>p</sub></div>
-        <div class="swind-kpi-sub">${escapeHtml(s.magnetosphere_regime.split(' ').slice(0, 2).join(' '))}</div>
+        <div class="swind-kpi-val mono">${safeFixed(s.r_mp_rp, 2)} <i>R</i><sub>p</sub></div>
+        <div class="swind-kpi-sub">${escapeHtml(regimeShort)}</div>
       </div>
       <div class="swind-kpi swind-kpi-warm">
         <div class="swind-kpi-label">XUV Escape Rate</div>
         <div class="swind-kpi-val mono">${formatSciHtml(s.m_dot_esc_now_g_s, 1)} g/s</div>
-        <div class="swind-kpi-sub"><i>K</i><sub>tide</sub> = ${s.k_tide.toFixed(2)}, <i>F</i><sub>XUV</sub> = ${formatSciHtml(s.f_xuv_ratio_earth, 1)}&#215;&#8853;</div>
+        <div class="swind-kpi-sub"><i>K</i><sub>tide</sub> = ${safeFixed(s.k_tide, 2)}, <i>F</i><sub>XUV</sub> = ${formatSciHtml(s.f_xuv_ratio_earth, 1)}&#215;&#8853;</div>
       </div>
       <div class="swind-kpi swind-kpi-accent">
         <div class="swind-kpi-label">5 Gyr Radius <i>R</i><sub>p</sub></div>
-        <div class="swind-kpi-val mono">${s.r_planet_init_rearth.toFixed(2)} &#8594; ${s.r_planet_final_rearth.toFixed(2)} <i>R</i><sub>&#8853;</sub></div>
-        <div class="swind-kpi-sub">Retained ${s.envelope_retained_pct.toFixed(0)}%, Score ${s.habitability_score.toFixed(0)}</div>
+        <div class="swind-kpi-val mono">${safeFixed(s.r_planet_init_rearth, 2)} &#8594; ${safeFixed(s.r_planet_final_rearth, 2)} <i>R</i><sub>&#8853;</sub></div>
+        <div class="swind-kpi-sub">Retained ${safeFixed(s.envelope_retained_pct, 0)}%, Score ${safeFixed(s.habitability_score, 0)}</div>
       </div>
     `;
   }
 
   private renderBenchTable(): void {
-    if (!this.data) return;
-    const rows = this.data.benchmarks;
+    if (!this.data || !this.benchTableBodyEl) return;
+    const rows = Array.isArray(this.data.benchmarks) ? this.data.benchmarks : [];
     this.benchTableBodyEl.innerHTML = rows
       .map((row) => {
         const isActive = row.id === this.preset && !this.userModified;
         const maBadge = row.is_sub_alfvenic
-          ? `<span class="swind-pill swind-pill-warn">${row.mach_alfven.toFixed(2)} (Sub)</span>`
-          : `<span class="swind-pill swind-pill-good">${row.mach_alfven.toFixed(2)}</span>`;
+          ? `<span class="swind-pill swind-pill-warn">${safeFixed(row.mach_alfven, 2)} (Sub)</span>`
+          : `<span class="swind-pill swind-pill-good">${safeFixed(row.mach_alfven, 2)}</span>`;
         return `
-          <tr class="swind-bench-click ${isActive ? 'swind-row-highlight' : ''}" data-bench-preset="${escapeHtml(row.id)}">
-            <td><strong>${escapeHtml(row.short_name)}</strong></td>
-            <td class="mono">${escapeHtml(row.spectral_type)}</td>
-            <td class="mono">${row.a_orb_au.toFixed(4)}</td>
-            <td class="mono">${row.v_wind_kms.toFixed(0)}</td>
+          <tr class="swind-bench-click ${isActive ? 'swind-row-highlight' : ''}" data-bench-preset="${escapeHtml(row.id ?? '')}" tabindex="0" role="button" aria-pressed="${isActive}">
+            <td><strong>${escapeHtml(row.short_name ?? '')}</strong></td>
+            <td class="mono">${escapeHtml(row.spectral_type ?? '')}</td>
+            <td class="mono">${safeFixed(row.a_orb_au, 4)}</td>
+            <td class="mono">${safeFixed(row.v_wind_kms, 0)}</td>
             <td class="mono">${maBadge}</td>
             <td class="mono">${formatSciHtml(row.p_ram_ratio_earth, 1)}&#215;</td>
-            <td class="mono">${row.r_mp_rp.toFixed(2)}</td>
+            <td class="mono">${safeFixed(row.r_mp_rp, 2)}</td>
             <td class="mono">${formatSciHtml(row.f_xuv_ratio_earth, 1)}&#215;</td>
             <td class="mono">${formatSciHtml(row.m_dot_esc_now_g_s, 1)}</td>
-            <td class="mono">${row.r_init_rearth.toFixed(2)} &#8594; ${row.r_final_rearth.toFixed(2)}</td>
-            <td>${escapeHtml(row.valley_status)}</td>
-            <td class="mono"><strong>${row.habitability_score.toFixed(0)}</strong>/100</td>
+            <td class="mono">${safeFixed(row.r_init_rearth, 2)} &#8594; ${safeFixed(row.r_final_rearth, 2)}</td>
+            <td>${escapeHtml(row.valley_status ?? '')}</td>
+            <td class="mono"><strong>${safeFixed(row.habitability_score, 0)}</strong>/100</td>
           </tr>
         `;
       })
       .join('');
-
-    this.benchTableBodyEl.querySelectorAll<HTMLTableRowElement>('[data-bench-preset]').forEach((tr) => {
-      tr.addEventListener('click', () => {
-        const pid = tr.dataset.benchPreset as StellarWindPresetId;
-        if (!pid) return;
-        this.preset = pid;
-        this.syncSlidersFromPreset(pid);
-        uisfx.play('click');
-        void this.refreshAll();
-      });
-    });
   }
 
   private redrawActiveTab(): void {
-    if (!this.data) return;
+    if (this.destroyed || !this.data) return;
     if (this.activeTab === 'parker') {
       this.drawParkerWindPlot();
       this.drawParkerSpiralPlot();
@@ -1002,13 +1257,17 @@ export class StellarWindModal {
   // Tab 1A: Exact Transonic Parker Wind v(r) & Alfven Speed v_A(r)
   // ============================================================================
   private drawParkerWindPlot(): void {
+    if (!this.windCanvas || !this.data) return;
     const setup = setupHiDpiCanvas(this.windCanvas);
-    if (!setup || !this.data) return;
+    if (!setup) return;
     const { ctx, w, h } = setup;
     const t = getPlotTheme();
-    const prof = this.data.radial_profile;
+    const prof = (Array.isArray(this.data.radial_profile) ? this.data.radial_profile : []).filter(
+      (pt) => pt && isFinitePair(pt.r_rstar, pt.v_wind_kms) && pt.r_rstar > 0,
+    );
     const s = this.data.summary;
     const p = this.data.params;
+    if (!s || !p || prof.length === 0) return;
 
     ctx.fillStyle = t.panelBg;
     ctx.fillRect(0, 0, w, h);
@@ -1016,17 +1275,20 @@ export class StellarWindModal {
     const pad = { l: 58, r: 22, t: 28, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const rMin = prof[0]?.r_rstar ?? 1.0;
     const rMax = prof[prof.length - 1]?.r_rstar ?? 200.0;
     const logRMin = Math.log10(Math.max(1.0, rMin));
-    const logRMax = Math.log10(Math.max(10.0, rMax));
+    const logRMax = Math.max(logRMin + 0.1, Math.log10(Math.max(10.0, rMax)));
 
     // Log-y velocity range [10, max(v_wind, v_alfven)] in km/s
     let vMax = 1000.0;
     for (const pt of prof) {
-      if (pt.v_wind_kms > vMax) vMax = pt.v_wind_kms;
-      if (pt.v_alfven_kms < 2e4 && pt.v_alfven_kms > vMax) vMax = pt.v_alfven_kms;
+      if (Number.isFinite(pt.v_wind_kms) && pt.v_wind_kms > vMax) vMax = pt.v_wind_kms;
+      if (Number.isFinite(pt.v_alfven_kms) && pt.v_alfven_kms < 2e4 && pt.v_alfven_kms > vMax) {
+        vMax = pt.v_alfven_kms;
+      }
     }
     const logVMin = 1.0; // 10 km/s
     const logVMax = Math.min(4.3, Math.max(3.3, Math.ceil(Math.log10(vMax * 1.35) * 2) / 2));
@@ -1037,7 +1299,8 @@ export class StellarWindModal {
       pad.t + (1 - (Math.log10(Math.max(1.0, vKms)) - logVMin) / (logVMax - logVMin)) * ph;
 
     // Shaded sub-Alfvenic region (r < r_A)
-    const xAlf = Math.min(pad.l + pw, Math.max(pad.l, xOf(s.r_alfven_rstar)));
+    const rAlfSafe = Number.isFinite(s.r_alfven_rstar) && s.r_alfven_rstar > 0 ? s.r_alfven_rstar : 1.0;
+    const xAlf = Math.min(pad.l + pw, Math.max(pad.l, xOf(rAlfSafe)));
     ctx.fillStyle = t.isLight ? 'rgba(190, 18, 60, 0.08)' : 'rgba(251, 113, 133, 0.11)';
     ctx.fillRect(pad.l, pad.t, xAlf - pad.l, ph);
 
@@ -1071,8 +1334,8 @@ export class StellarWindModal {
     }
 
     // Sound speed horizontal reference line
-    const yCs = yOf(s.c_s_kms);
-    if (yCs >= pad.t && yCs <= pad.t + ph) {
+    const yCs = Number.isFinite(s.c_s_kms) ? yOf(s.c_s_kms) : NaN;
+    if (Number.isFinite(yCs) && yCs >= pad.t && yCs <= pad.t + ph) {
       ctx.save();
       ctx.setLineDash([4, 4]);
       ctx.strokeStyle = t.amber;
@@ -1082,7 +1345,7 @@ export class StellarWindModal {
       ctx.lineTo(pad.l + pw, yCs);
       ctx.stroke();
       ctx.restore();
-      drawMathText(ctx, `c_{s} = ${s.c_s_kms.toFixed(0)} km s^{-1}`, pad.l + 8, yCs - 6, {
+      drawMathText(ctx, `c_{s} = ${safeFixed(s.c_s_kms, 0)} km s^{-1}`, pad.l + 8, yCs - 6, {
         color: t.amber,
         size: 10,
         align: 'left',
@@ -1090,8 +1353,8 @@ export class StellarWindModal {
     }
 
     // Critical sonic point r_c marker
-    const xRc = xOf(s.r_sonic_rstar);
-    if (xRc >= pad.l && xRc <= pad.l + pw) {
+    const xRc = Number.isFinite(s.r_sonic_rstar) && s.r_sonic_rstar > 0 ? xOf(s.r_sonic_rstar) : NaN;
+    if (Number.isFinite(xRc) && xRc >= pad.l && xRc <= pad.l + pw) {
       ctx.save();
       ctx.setLineDash([3, 3]);
       ctx.strokeStyle = t.amber;
@@ -1101,7 +1364,7 @@ export class StellarWindModal {
       ctx.lineTo(xRc, pad.t + ph);
       ctx.stroke();
       ctx.restore();
-      drawMathText(ctx, `r_{c} = ${s.r_sonic_rstar.toFixed(1)} R_{★}`, xRc + 5, pad.t + 16, {
+      drawMathText(ctx, `r_{c} = ${safeFixed(s.r_sonic_rstar, 1)} R_{★}`, xRc + 5, pad.t + 16, {
         color: t.amber,
         size: 10,
         align: 'left',
@@ -1109,7 +1372,7 @@ export class StellarWindModal {
     }
 
     // Alfven surface r_A vertical marker
-    if (xAlf >= pad.l && xAlf <= pad.l + pw) {
+    if (Number.isFinite(s.r_alfven_rstar) && xAlf >= pad.l && xAlf <= pad.l + pw) {
       ctx.save();
       ctx.setLineDash([5, 3]);
       ctx.strokeStyle = t.rose;
@@ -1122,7 +1385,7 @@ export class StellarWindModal {
       const placeLeft = xAlf > pad.l + pw - 115;
       drawMathText(
         ctx,
-        `r_{A} = ${s.r_alfven_rstar.toFixed(1)} R_{★}`,
+        `r_{A} = ${safeFixed(s.r_alfven_rstar, 1)} R_{★}`,
         placeLeft ? xAlf - 6 : xAlf + 6,
         pad.t + 32,
         { color: t.rose, size: 10, weight: 600, align: placeLeft ? 'right' : 'left' },
@@ -1130,9 +1393,12 @@ export class StellarWindModal {
     }
 
     // Planet orbital radius marker
-    const aRstar = (p.a_orb_au * 215.032) / p.r_star_rsun;
-    const xOrb = xOf(aRstar);
-    if (xOrb >= pad.l && xOrb <= pad.l + pw) {
+    const aRstar =
+      Number.isFinite(p.a_orb_au) && Number.isFinite(p.r_star_rsun) && p.r_star_rsun > 0
+        ? (p.a_orb_au * 215.032) / p.r_star_rsun
+        : NaN;
+    const xOrb = Number.isFinite(aRstar) && aRstar > 0 ? xOf(aRstar) : NaN;
+    if (Number.isFinite(xOrb) && xOrb >= pad.l && xOrb <= pad.l + pw) {
       ctx.save();
       ctx.setLineDash([2, 2]);
       ctx.strokeStyle = t.emerald;
@@ -1161,34 +1427,47 @@ export class StellarWindModal {
     ctx.strokeStyle = t.rose;
     ctx.lineWidth = 2.0;
     ctx.beginPath();
-    prof.forEach((pt, idx) => {
+    let alfStarted = false;
+    for (const pt of prof) {
+      if (!Number.isFinite(pt.v_alfven_kms)) continue;
       const px = xOf(pt.r_rstar);
       const py = yOf(Math.min(Math.pow(10, logVMax), Math.max(10, pt.v_alfven_kms)));
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
+      if (!alfStarted) {
+        ctx.moveTo(px, py);
+        alfStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
     ctx.stroke();
 
     // Curve 2: Exact Parker transonic wind v(r)
     ctx.strokeStyle = t.cyan;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    prof.forEach((pt, idx) => {
+    let windStarted = false;
+    for (const pt of prof) {
       const px = xOf(pt.r_rstar);
       const py = yOf(Math.max(10, pt.v_wind_kms));
-      if (idx === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
+      if (!windStarted) {
+        ctx.moveTo(px, py);
+        windStarted = true;
+      } else {
+        ctx.lineTo(px, py);
+      }
+    }
     ctx.stroke();
 
     // Highlight sonic point (r_c, c_s)
-    ctx.fillStyle = t.amber;
-    ctx.beginPath();
-    ctx.arc(xRc, yCs, 4.5, 0, Math.PI * 2);
-    ctx.fill();
+    if (Number.isFinite(xRc) && Number.isFinite(yCs)) {
+      ctx.fillStyle = t.amber;
+      ctx.beginPath();
+      ctx.arc(xRc, yCs, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
 
     // Highlight planet orbit on v(r)
-    if (xOrb >= pad.l && xOrb <= pad.l + pw) {
+    if (Number.isFinite(xOrb) && xOrb >= pad.l && xOrb <= pad.l + pw && Number.isFinite(s.v_wind_orbit_kms)) {
       const yOrb = yOf(Math.max(10, s.v_wind_orbit_kms));
       ctx.fillStyle = t.emerald;
       ctx.strokeStyle = t.panelBg;
@@ -1258,8 +1537,9 @@ export class StellarWindModal {
   // Tab 1B: Top-Down Equatorial Parker Spiral & Sub-Alfvenic Corona
   // ============================================================================
   private drawParkerSpiralPlot(): void {
+    if (!this.spiralCanvas || !this.data?.summary || !this.data?.params) return;
     const setup = setupHiDpiCanvas(this.spiralCanvas);
-    if (!setup || !this.data) return;
+    if (!setup) return;
     const { ctx, w, h } = setup;
     const t = getPlotTheme();
     const s = this.data.summary;
@@ -1271,7 +1551,10 @@ export class StellarWindModal {
     const cx = w * 0.5;
     const cy = h * 0.52;
     const rViewPx = Math.min(w, h) * 0.41;
-    const rMaxAu = Math.max(p.a_orb_au * 1.38, s.r_alfven_au * 1.28, 0.05);
+    if (rViewPx <= 0) return;
+    const aOrbSafe = Number.isFinite(p.a_orb_au) && p.a_orb_au > 0 ? p.a_orb_au : 0.05;
+    const rAlfSafe = Number.isFinite(s.r_alfven_au) && s.r_alfven_au > 0 ? s.r_alfven_au : 0.01;
+    const rMaxAu = Math.max(aOrbSafe * 1.38, rAlfSafe * 1.28, 0.05);
     const scale = rViewPx / rMaxAu;
 
     // Subtle concentric distance rings
@@ -1284,7 +1567,7 @@ export class StellarWindModal {
     }
 
     // Sub-Alfvenic zone fill
-    const rAlfPx = Math.min(rViewPx * 0.98, Math.max(10, s.r_alfven_au * scale));
+    const rAlfPx = Math.min(rViewPx * 0.98, Math.max(10, rAlfSafe * scale));
     const alfGrad = ctx.createRadialGradient(cx, cy, 4, cx, cy, rAlfPx);
     alfGrad.addColorStop(0, t.isLight ? 'rgba(190, 18, 60, 0.22)' : 'rgba(251, 113, 133, 0.26)');
     alfGrad.addColorStop(1, t.isLight ? 'rgba(190, 18, 60, 0.06)' : 'rgba(251, 113, 133, 0.08)');
@@ -1308,24 +1591,31 @@ export class StellarWindModal {
     ctx.beginPath();
     ctx.arc(cx, cy, rViewPx, 0, Math.PI * 2);
     ctx.clip();
-    for (const arm of this.data.spiral_arms) {
+    for (const arm of Array.isArray(this.data.spiral_arms) ? this.data.spiral_arms : []) {
+      if (!arm || !Array.isArray(arm.points_au)) continue;
       ctx.strokeStyle = arm.arm_index % 2 === 0 ? t.cyan : t.blue;
       ctx.globalAlpha = arm.arm_index % 2 === 0 ? 0.85 : 0.55;
       ctx.lineWidth = arm.arm_index % 2 === 0 ? 1.5 : 1.1;
       ctx.beginPath();
-      arm.points_au.forEach(([xAu, yAu], idx) => {
-        const px = cx + xAu * scale;
-        const py = cy - yAu * scale;
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+      let started = false;
+      for (const pair of arm.points_au) {
+        if (!Array.isArray(pair) || !isFinitePair(pair[0], pair[1])) continue;
+        const px = cx + pair[0] * scale;
+        const py = cy - pair[1] * scale;
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
       ctx.stroke();
     }
     ctx.restore();
     ctx.globalAlpha = 1.0;
 
     // Planet orbit circle
-    const rOrbPx = Math.min(rViewPx * 0.96, p.a_orb_au * scale);
+    const rOrbPx = Math.min(rViewPx * 0.96, aOrbSafe * scale);
     ctx.save();
     ctx.setLineDash([4, 3]);
     ctx.strokeStyle = t.emerald;
@@ -1367,7 +1657,8 @@ export class StellarWindModal {
     } else {
       // Magnetopause bow shock arc facing the star
       const angleToStar = Math.atan2(cy - pY, cx - pX);
-      const bowR = Math.min(20, Math.max(8, 5 + s.r_mp_rp * 1.1));
+      const rMpSafe = Number.isFinite(s.r_mp_rp) && s.r_mp_rp >= 0 ? s.r_mp_rp : 1.0;
+      const bowR = Math.min(20, Math.max(8, 5 + rMpSafe * 1.1));
       ctx.strokeStyle = t.emerald;
       ctx.lineWidth = 1.8;
       ctx.beginPath();
@@ -1384,18 +1675,24 @@ export class StellarWindModal {
     ctx.stroke();
 
     // Annotations
-    drawMathText(ctx, `a_{orb} = ${p.a_orb_au.toFixed(3)} AU`, 14, 20, {
+    drawMathText(ctx, `a_{orb} = ${safeFixed(p.a_orb_au, 3)} AU`, 14, 20, {
       color: t.emerald,
       size: 10.5,
       weight: 600,
     });
-    drawMathText(ctx, `r_{A} = ${s.r_alfven_au.toFixed(3)} AU (${s.r_alfven_rstar.toFixed(1)} R_{★})`, 14, 36, {
-      color: t.rose,
-      size: 10.5,
-    });
     drawMathText(
       ctx,
-      `Spiral Angle ψ = ${s.parker_angle_deg.toFixed(1)}°`,
+      `r_{A} = ${safeFixed(s.r_alfven_au, 3)} AU (${safeFixed(s.r_alfven_rstar, 1)} R_{★})`,
+      14,
+      36,
+      {
+        color: t.rose,
+        size: 10.5,
+      },
+    );
+    drawMathText(
+      ctx,
+      `Spiral Angle ψ = ${safeFixed(s.parker_angle_deg, 1)}°`,
       w - 14,
       20,
       { color: t.cyan, size: 10.5, align: 'right' },
@@ -1413,13 +1710,17 @@ export class StellarWindModal {
   // Tab 2A: Radial Wind Pressures P_ram(r), P_B(r), P_th(r)
   // ============================================================================
   private drawPressureProfilePlot(): void {
+    if (!this.pressureCanvas || !this.data?.summary || !this.data?.params) return;
     const setup = setupHiDpiCanvas(this.pressureCanvas);
-    if (!setup || !this.data) return;
+    if (!setup) return;
     const { ctx, w, h } = setup;
     const t = getPlotTheme();
-    const prof = this.data.radial_profile;
+    const prof = (Array.isArray(this.data.radial_profile) ? this.data.radial_profile : []).filter(
+      (pt) => pt && typeof pt.r_rstar === 'number' && Number.isFinite(pt.r_rstar) && pt.r_rstar > 0,
+    );
     const s = this.data.summary;
     const p = this.data.params;
+    if (prof.length === 0) return;
 
     ctx.fillStyle = t.panelBg;
     ctx.fillRect(0, 0, w, h);
@@ -1427,15 +1728,16 @@ export class StellarWindModal {
     const pad = { l: 64, r: 22, t: 28, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const logRMin = Math.log10(Math.max(1.0, prof[0]?.r_rstar ?? 1.0));
-    const logRMax = Math.log10(Math.max(10.0, prof[prof.length - 1]?.r_rstar ?? 200.0));
+    const logRMax = Math.max(logRMin + 0.1, Math.log10(Math.max(10.0, prof[prof.length - 1]?.r_rstar ?? 200.0)));
 
     let logPMin = -10.0;
     let logPMax = 1.0;
     for (const pt of prof) {
       for (const pv of [pt.p_ram_dyn_cm2, pt.p_mag_dyn_cm2, pt.p_th_dyn_cm2]) {
-        if (pv > 1e-18) {
+        if (typeof pv === 'number' && Number.isFinite(pv) && pv > 1e-18) {
           const lp = Math.log10(pv);
           if (lp < logPMin) logPMin = lp;
           if (lp > logPMax) logPMax = lp;
@@ -1443,7 +1745,7 @@ export class StellarWindModal {
       }
     }
     logPMin = Math.max(-12, Math.floor(logPMin) - 0.5);
-    logPMax = Math.min(6, Math.ceil(logPMax) + 0.5);
+    logPMax = Math.min(6, Math.max(logPMin + 1, Math.ceil(logPMax) + 0.5));
 
     const xOf = (rRstar: number) =>
       pad.l + ((Math.log10(Math.max(1e-3, rRstar)) - logRMin) / (logRMax - logRMin)) * pw;
@@ -1499,9 +1801,12 @@ export class StellarWindModal {
     }
 
     // Planet orbital radius vertical line
-    const aRstar = (p.a_orb_au * 215.032) / p.r_star_rsun;
-    const xOrb = xOf(aRstar);
-    if (xOrb >= pad.l && xOrb <= pad.l + pw) {
+    const aRstar =
+      Number.isFinite(p.a_orb_au) && Number.isFinite(p.r_star_rsun) && p.r_star_rsun > 0
+        ? (p.a_orb_au * 215.032) / p.r_star_rsun
+        : NaN;
+    const xOrb = Number.isFinite(aRstar) && aRstar > 0 ? xOf(aRstar) : NaN;
+    if (Number.isFinite(xOrb) && xOrb >= pad.l && xOrb <= pad.l + pw) {
       ctx.save();
       ctx.setLineDash([3, 3]);
       ctx.strokeStyle = t.emerald;
@@ -1514,7 +1819,7 @@ export class StellarWindModal {
       const alignRight = xOrb > pad.l + pw * 0.55;
       drawMathText(
         ctx,
-        `a_{orb} = ${p.a_orb_au.toFixed(3)} AU`,
+        `a_{orb} = ${safeFixed(p.a_orb_au, 3)} AU`,
         alignRight ? xOrb - 6 : xOrb + 6,
         pad.t + ph - 12,
         {
@@ -1536,12 +1841,19 @@ export class StellarWindModal {
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
       ctx.beginPath();
-      prof.forEach((pt, idx) => {
+      let started = false;
+      for (const pt of prof) {
+        const val = getter(pt);
+        if (!Number.isFinite(val)) continue;
         const px = xOf(pt.r_rstar);
-        const py = yOf(getter(pt));
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
+        const py = yOf(val);
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
       ctx.stroke();
     };
 
@@ -1549,7 +1861,7 @@ export class StellarWindModal {
     drawCurve((pt) => pt.p_mag_dyn_cm2, t.rose, 2.2);
     drawCurve((pt) => pt.p_ram_dyn_cm2, t.cyan, 2.5);
 
-    if (xOrb >= pad.l && xOrb <= pad.l + pw) {
+    if (Number.isFinite(xOrb) && xOrb >= pad.l && xOrb <= pad.l + pw && Number.isFinite(s.p_tot_orbit_dyn_cm2)) {
       ctx.fillStyle = t.emerald;
       ctx.beginPath();
       ctx.arc(xOrb, yOf(s.p_tot_orbit_dyn_cm2), 5, 0, Math.PI * 2);
@@ -1603,8 +1915,9 @@ export class StellarWindModal {
   // Tab 2B: Planetary Dipole Magnetopause Standoff Visual Schematic (Active vs. Earth)
   // ============================================================================
   private drawMagnetopauseSchematic(): void {
+    if (!this.magCanvas || !this.data?.summary || !this.data?.params) return;
     const setup = setupHiDpiCanvas(this.magCanvas);
-    if (!setup || !this.data) return;
+    if (!setup) return;
     const { ctx, w, h } = setup;
     const t = getPlotTheme();
     const s = this.data.summary;
@@ -1615,8 +1928,10 @@ export class StellarWindModal {
 
     const cx = w * 0.62;
     const cy = h * 0.53;
-    const maxRp = Math.max(12.5, s.r_mp_rp * 1.25);
+    const rMpSafe = Number.isFinite(s.r_mp_rp) && s.r_mp_rp > 0 ? s.r_mp_rp : 1.0;
+    const maxRp = Math.max(12.5, rMpSafe * 1.25);
     const pxPerRp = Math.min(w * 0.52, h * 0.44) / maxRp;
+    if (!Number.isFinite(pxPerRp) || pxPerRp <= 0) return;
 
     // Incoming stellar wind arrows from left -> right
     ctx.strokeStyle = t.isLight ? 'rgba(3, 105, 161, 0.25)' : 'rgba(56, 189, 248, 0.24)';
@@ -1632,7 +1947,7 @@ export class StellarWindModal {
       ctx.stroke();
     }
     drawMathText(ctx, 'Stellar Wind', 22, 26, { color: t.cyan, size: 11, weight: 600, align: 'left' });
-    drawMathText(ctx, `v_rel = ${s.v_rel_orbit_kms.toFixed(0)} km s^{-1}`, 22, 42, {
+    drawMathText(ctx, `v_rel = ${safeFixed(s.v_rel_orbit_kms, 0)} km s^{-1}`, 22, 42, {
       color: t.textSec,
       size: 10,
       align: 'left',
@@ -1692,11 +2007,11 @@ export class StellarWindModal {
       : t.isLight
         ? 'rgba(21,128,61,0.10)'
         : 'rgba(74,222,128,0.12)';
-    drawMagnetopauseCurve(s.r_mp_rp, activeColor, activeFill, false, 2.6);
+    drawMagnetopauseCurve(rMpSafe, activeColor, activeFill, false, 2.6);
 
     // Bow shock (if super-Alfvenic) or Alfven wing tubes (if sub-Alfvenic)
     if (!s.is_sub_alfvenic) {
-      drawMagnetopauseCurve(s.r_mp_rp * 1.26, t.cyan, null, true, 1.4);
+      drawMagnetopauseCurve(rMpSafe * 1.26, t.cyan, null, true, 1.4);
     } else {
       ctx.strokeStyle = t.rose;
       ctx.lineWidth = 2.0;
@@ -1709,7 +2024,7 @@ export class StellarWindModal {
     }
 
     // Planetary dipole field loops inside magnetopause
-    const lMax = Math.max(1.4, Math.min(s.r_mp_rp * 0.92, 9.0));
+    const lMax = Math.max(1.4, Math.min(rMpSafe * 0.92, 9.0));
     ctx.strokeStyle = activeColor;
     ctx.globalAlpha = 0.55;
     ctx.lineWidth = 1.2;
@@ -1745,8 +2060,8 @@ export class StellarWindModal {
     ctx.stroke();
 
     // Dimension callout bar for R_MP
-    const xStand = cx - s.r_mp_rp * pxPerRp;
-    const yDim = cy + Math.min(h * 0.28, Math.max(44, s.r_mp_rp * pxPerRp * 0.55));
+    const xStand = cx - rMpSafe * pxPerRp;
+    const yDim = cy + Math.min(h * 0.28, Math.max(44, rMpSafe * pxPerRp * 0.55));
     ctx.strokeStyle = activeColor;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
@@ -1765,7 +2080,7 @@ export class StellarWindModal {
     ctx.strokeRect(dimLabelX - 92, yDim + 7, 184, 20);
     drawMathText(
       ctx,
-      `R_{MP} = ${s.r_mp_rp.toFixed(2)} R_{p}  (B_{p} = ${p.b_planet_gauss.toFixed(2)} G)`,
+      `R_{MP} = ${safeFixed(s.r_mp_rp, 2)} R_{p}  (B_{p} = ${safeFixed(p.b_planet_gauss, 2)} G)`,
       dimLabelX,
       yDim + 21,
       { color: activeColor, size: 10.5, weight: 600, align: 'center' },
@@ -1779,25 +2094,35 @@ export class StellarWindModal {
     });
 
     // Bottom regime banner
-    drawMathText(ctx, s.magnetosphere_regime, w * 0.5, h - 14, {
-      color: activeColor,
-      size: 11.5,
-      weight: 600,
-      align: 'center',
-    });
+    drawMathText(
+      ctx,
+      typeof s.magnetosphere_regime === 'string' ? s.magnetosphere_regime : '\u2014',
+      w * 0.5,
+      h - 14,
+      {
+        color: activeColor,
+        size: 11.5,
+        weight: 600,
+        align: 'center',
+      },
+    );
   }
 
   // ============================================================================
   // Tab 3A: 5 Gyr XUV Photoevaporation Evolution R_p(t) & Mdot_esc(t)
   // ============================================================================
   private drawPhotoevapEvolutionPlot(): void {
+    if (!this.evoCanvas || !this.data?.summary || !this.data?.params) return;
     const setup = setupHiDpiCanvas(this.evoCanvas);
-    if (!setup || !this.data) return;
+    if (!setup) return;
     const { ctx, w, h } = setup;
     const t = getPlotTheme();
-    const track = this.data.photoevap_track;
+    const track = (Array.isArray(this.data.photoevap_track) ? this.data.photoevap_track : []).filter(
+      (pt) => pt && isFinitePair(pt.t_gyr, pt.r_planet_rearth) && pt.t_gyr > 0,
+    );
     const s = this.data.summary;
     const p = this.data.params;
+    if (track.length === 0) return;
 
     ctx.fillStyle = t.panelBg;
     ctx.fillRect(0, 0, w, h);
@@ -1805,9 +2130,11 @@ export class StellarWindModal {
     const pad = { l: 56, r: 62, t: 28, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const logTMin = Math.log10(0.01); // 10 Myr
-    const logTMax = Math.log10(Math.max(5.0, p.age_gyr));
+    const ageSafe = Number.isFinite(p.age_gyr) && p.age_gyr > 0 ? p.age_gyr : 5.0;
+    const logTMax = Math.max(logTMin + 0.1, Math.log10(Math.max(5.0, ageSafe)));
 
     let rMin = 0.8;
     let rMax = 3.8;
@@ -1816,11 +2143,12 @@ export class StellarWindModal {
     for (const pt of track) {
       if (pt.r_planet_rearth * 1.15 > rMax) rMax = pt.r_planet_rearth * 1.15;
       if (pt.r_planet_rearth * 0.85 < rMin) rMin = Math.max(0.5, pt.r_planet_rearth * 0.85);
-      if (pt.m_dot_esc_g_s > 1e3) {
+      if (Number.isFinite(pt.m_dot_esc_g_s) && pt.m_dot_esc_g_s > 1e3) {
         const lm = Math.log10(pt.m_dot_esc_g_s);
-        if (lm + 0.5 > logMMax) logMMax = Math.ceil(lm + 0.5);
+        if (lm + 0.5 > logMMax) logMMax = Math.min(24, Math.ceil(lm + 0.5));
       }
     }
+    if (rMax <= rMin) rMax = rMin + 1.0;
 
     const xOf = (tGyr: number) =>
       pad.l + ((Math.log10(Math.max(0.01, tGyr)) - logTMin) / (logTMax - logTMin)) * pw;
@@ -1901,7 +2229,7 @@ export class StellarWindModal {
     ctx.beginPath();
     let startedM = false;
     for (const pt of track) {
-      if (pt.m_dot_esc_g_s <= 1e3) continue;
+      if (!Number.isFinite(pt.m_dot_esc_g_s) || pt.m_dot_esc_g_s <= 1e3) continue;
       const px = xOf(pt.t_gyr);
       const py = yMOf(pt.m_dot_esc_g_s);
       if (!startedM) {
@@ -1985,7 +2313,7 @@ export class StellarWindModal {
     ctx.stroke();
     drawMathText(
       ctx,
-      `R_{p}(t): ${s.r_planet_init_rearth.toFixed(1)} → ${s.r_planet_final_rearth.toFixed(1)}`,
+      `R_{p}(t): ${safeFixed(s.r_planet_init_rearth, 1)} → ${safeFixed(s.r_planet_final_rearth, 1)}`,
       lx + 24,
       ly + 4,
       {
@@ -2014,12 +2342,22 @@ export class StellarWindModal {
   // Tab 3B: Kepler Fulton (2017) Radius-Period Valley Population Plane
   // ============================================================================
   private drawFultonValleyPlot(): void {
+    if (!this.fultonCanvas || !this.data?.summary) return;
     const setup = setupHiDpiCanvas(this.fultonCanvas);
-    if (!setup || !this.data) return;
+    if (!setup) return;
     const { ctx, w, h } = setup;
     const t = getPlotTheme();
-    const pop = this.data.fulton_population;
-    const valley = this.data.valley_curve;
+    const pop = (Array.isArray(this.data.fulton_population) ? this.data.fulton_population : []).filter(
+      (pt) => pt && isFinitePair(pt.p_orb_days, pt.r_final_rearth),
+    );
+    const valley = (Array.isArray(this.data.valley_curve) ? this.data.valley_curve : []).filter(
+      (pt) =>
+        pt &&
+        Number.isFinite(pt.p_orb_days) &&
+        Number.isFinite(pt.r_upper_rearth) &&
+        Number.isFinite(pt.r_lower_rearth) &&
+        Number.isFinite(pt.r_valley_rearth),
+    );
     const s = this.data.summary;
 
     ctx.fillStyle = t.panelBg;
@@ -2028,6 +2366,7 @@ export class StellarWindModal {
     const pad = { l: 56, r: 22, t: 28, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const logPMin = 0.0; // 1 day
     const logPMax = 2.05; // ~112 days
@@ -2119,49 +2458,55 @@ export class StellarWindModal {
     }
 
     // Active planet evolutionary arrow (if inside period/radius window, or clamped cleanly)
-    const pClamped = Math.min(105, Math.max(1.1, s.p_orb_days));
-    const r0Clamped = Math.min(4.6, Math.max(0.88, s.r_planet_init_rearth));
-    const r1Clamped = Math.min(4.6, Math.max(0.88, s.r_planet_final_rearth));
-    const ax = xOf(pClamped);
-    const ay0 = yOf(r0Clamped);
-    const ay1 = yOf(r1Clamped);
+    if (
+      Number.isFinite(s.p_orb_days) &&
+      Number.isFinite(s.r_planet_init_rearth) &&
+      Number.isFinite(s.r_planet_final_rearth)
+    ) {
+      const pClamped = Math.min(105, Math.max(1.1, s.p_orb_days));
+      const r0Clamped = Math.min(4.6, Math.max(0.88, s.r_planet_init_rearth));
+      const r1Clamped = Math.min(4.6, Math.max(0.88, s.r_planet_final_rearth));
+      const ax = xOf(pClamped);
+      const ay0 = yOf(r0Clamped);
+      const ay1 = yOf(r1Clamped);
 
-    // Arrow shaft
-    ctx.strokeStyle = t.emerald;
-    ctx.lineWidth = 2.6;
-    ctx.beginPath();
-    ctx.moveTo(ax, ay0);
-    ctx.lineTo(ax, ay1);
-    ctx.stroke();
-
-    // Arrowhead
-    if (Math.abs(ay1 - ay0) > 8) {
-      const dir = ay1 > ay0 ? 1 : -1;
-      ctx.fillStyle = t.emerald;
+      // Arrow shaft
+      ctx.strokeStyle = t.emerald;
+      ctx.lineWidth = 2.6;
       ctx.beginPath();
-      ctx.moveTo(ax, ay1);
-      ctx.lineTo(ax - 5, ay1 - dir * 9);
-      ctx.lineTo(ax + 5, ay1 - dir * 9);
-      ctx.closePath();
+      ctx.moveTo(ax, ay0);
+      ctx.lineTo(ax, ay1);
+      ctx.stroke();
+
+      // Arrowhead
+      if (Math.abs(ay1 - ay0) > 8) {
+        const dir = ay1 > ay0 ? 1 : -1;
+        ctx.fillStyle = t.emerald;
+        ctx.beginPath();
+        ctx.moveTo(ax, ay1);
+        ctx.lineTo(ax - 5, ay1 - dir * 9);
+        ctx.lineTo(ax + 5, ay1 - dir * 9);
+        ctx.closePath();
+        ctx.fill();
+      }
+
+      // Initial (10 Myr) hollow circle & Final (5 Gyr) solid diamond/circle
+      ctx.fillStyle = t.panelBg;
+      ctx.strokeStyle = t.violet;
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ctx.arc(ax, ay0, 5.5, 0, Math.PI * 2);
       ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = t.emerald;
+      ctx.strokeStyle = t.panelBg;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      ctx.arc(ax, ay1, 6.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
     }
-
-    // Initial (10 Myr) hollow circle & Final (5 Gyr) solid diamond/circle
-    ctx.fillStyle = t.panelBg;
-    ctx.strokeStyle = t.violet;
-    ctx.lineWidth = 2.2;
-    ctx.beginPath();
-    ctx.arc(ax, ay0, 5.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-
-    ctx.fillStyle = t.emerald;
-    ctx.strokeStyle = t.panelBg;
-    ctx.lineWidth = 2.0;
-    ctx.beginPath();
-    ctx.arc(ax, ay1, 6.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
 
     // Region annotations
     drawMathText(ctx, 'Sub-Neptunes (H/He Envelopes)', pad.l + pw - 10, pad.t + 18, {
@@ -2207,11 +2552,13 @@ export class StellarWindModal {
   // Tab 4: Atmospheric Retention & Magnetic Shielding Scorecard Bar Chart
   // ============================================================================
   private drawScorecardPlot(): void {
+    if (!this.scoreCanvas || !this.data) return;
     const setup = setupHiDpiCanvas(this.scoreCanvas);
-    if (!setup || !this.data) return;
+    if (!setup) return;
     const { ctx, w, h } = setup;
     const t = getPlotTheme();
-    const rows = this.data.benchmarks;
+    const rows = Array.isArray(this.data.benchmarks) ? this.data.benchmarks : [];
+    if (rows.length === 0) return;
 
     ctx.fillStyle = t.panelBg;
     ctx.fillRect(0, 0, w, h);
@@ -2219,6 +2566,7 @@ export class StellarWindModal {
     const pad = { l: 132, r: 128, t: 20, b: 26 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
     const barSlot = ph / Math.max(1, rows.length);
     const barH = Math.min(20, barSlot * 0.58);
 
@@ -2238,12 +2586,16 @@ export class StellarWindModal {
     }
 
     rows.forEach((row, idx) => {
+      if (!row) return;
       const yCenter = pad.t + (idx + 0.5) * barSlot;
-      const bw = Math.max(3, (row.habitability_score / 100) * pw);
+      const scoreSafe = Number.isFinite(row.habitability_score)
+        ? Math.max(0, Math.min(100, row.habitability_score))
+        : 0;
+      const bw = Math.max(3, (scoreSafe / 100) * pw);
       const col =
-        row.habitability_score >= 70
+        scoreSafe >= 70
           ? t.emerald
-          : row.habitability_score >= 40
+          : scoreSafe >= 40
             ? t.cyan
             : row.is_sub_alfvenic
               ? t.rose
@@ -2258,13 +2610,13 @@ export class StellarWindModal {
       ctx.fillStyle = row.id === this.preset ? t.accent : t.text;
       ctx.font = `${row.id === this.preset ? '600' : '500'} 11px ${UI_SANS}`;
       ctx.textAlign = 'right';
-      ctx.fillText(row.short_name, pad.l - 10, yCenter + 4);
+      ctx.fillText(row.short_name ?? '', pad.l - 10, yCenter + 4);
 
       ctx.fillStyle = t.textSec;
       ctx.font = `10.5px ${UI_SANS}`;
       ctx.textAlign = 'left';
       ctx.fillText(
-        `${row.habitability_score.toFixed(0)}/100 (Rmp ${row.r_mp_rp.toFixed(1)})`,
+        `${safeFixed(row.habitability_score, 0)}/100 (Rmp ${safeFixed(row.r_mp_rp, 1)})`,
         pad.l + pw + 8,
         yCenter + 4,
       );

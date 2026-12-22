@@ -7,6 +7,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
@@ -217,10 +218,23 @@ function phaseColor(phase: EvolutionaryPhaseId, t: PlotTheme): string {
     case 'supergiant':
     case 'core_collapse':
       return t.rose;
+    default:
+      return t.textMuted;
   }
 }
 
+function safeRound(val: unknown, fallback = '\u2014'): string {
+  return typeof val === 'number' && Number.isFinite(val) ? String(Math.round(val)) : fallback;
+}
+
+function clampFinite(raw: unknown, min: number, max: number): number | null {
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(n)) return null;
+  return Math.max(min, Math.min(max, n));
+}
+
 function formatAgeLabel(ageGyr: number): string {
+  if (!Number.isFinite(ageGyr) || ageGyr <= 0) return '\u2014';
   if (ageGyr < 0.5) {
     return `${Math.round(ageGyr * 1000)} Myr`;
   }
@@ -228,9 +242,27 @@ function formatAgeLabel(ageGyr: number): string {
 }
 
 function formatSigned(val: number, digits = 2): string {
+  if (!Number.isFinite(val)) return '\u2014';
   if (val > 0) return `+${val.toFixed(digits)}`;
   if (val < 0) return `\u2212${Math.abs(val).toFixed(digits)}`;
   return `0.${'0'.repeat(digits)}`;
+}
+
+const VALID_TABS: ReadonlySet<StellarEvoTabId> = new Set(['cmd', 'tracks', 'seismo', 'benchmarks']);
+const VALID_SEISMIC_TARGETS: ReadonlySet<SeismicTargetId> = new Set([
+  'solar',
+  'subgiant',
+  'rgb',
+  'red_clump',
+]);
+const VALID_EXPORT_FORMATS: ReadonlySet<string> = new Set(['csv', 'latex', 'bibtex']);
+
+function isClusterPresetId(id: string): id is GaiaClusterPresetId {
+  return Object.prototype.hasOwnProperty.call(CLUSTER_DEFAULTS, id);
+}
+
+function isFinitePoint(x: unknown, y: unknown): boolean {
+  return typeof x === 'number' && Number.isFinite(x) && typeof y === 'number' && Number.isFinite(y);
 }
 
 interface ClusterPresetDefaults {
@@ -297,6 +329,7 @@ export class StellarEvoModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
   private openFlag = false;
+  private destroyed = false;
   private activeTab: StellarEvoTabId = 'cmd';
 
   private preset: GaiaClusterPresetId = 'm67';
@@ -313,25 +346,30 @@ export class StellarEvoModal {
   private data: StellarEvoResult | null = null;
   private benchmarks: StellarEvoBenchmarksBundle | null = null;
   private fetchTimer: number | null = null;
+  private redrawRafId: number | null = null;
   private reqSeq = 0;
 
-  private statusEl!: HTMLElement;
-  private presetSelect!: HTMLSelectElement;
-  private seismicSelect!: HTMLSelectElement;
-  private kpiStripEl!: HTMLElement;
-  private clusterTableBodyEl!: HTMLElement;
-  private budgetTableBodyEl!: HTMLElement;
+  private statusEl: HTMLElement | null = null;
+  private mainEl: HTMLElement | null = null;
+  private presetSelect: HTMLSelectElement | null = null;
+  private seismicSelect: HTMLSelectElement | null = null;
+  private kpiStripEl: HTMLElement | null = null;
+  private clusterTableBodyEl: HTMLElement | null = null;
+  private budgetTableBodyEl: HTMLElement | null = null;
 
-  private cmdCanvas!: HTMLCanvasElement;
-  private hrdCanvas!: HTMLCanvasElement;
-  private tracksCanvas!: HTMLCanvasElement;
-  private evolutionCanvas!: HTMLCanvasElement;
-  private lifetimeCanvas!: HTMLCanvasElement;
-  private dpiCanvas!: HTMLCanvasElement;
-  private psdCanvas!: HTMLCanvasElement;
+  private cmdCanvas: HTMLCanvasElement | null = null;
+  private hrdCanvas: HTMLCanvasElement | null = null;
+  private tracksCanvas: HTMLCanvasElement | null = null;
+  private evolutionCanvas: HTMLCanvasElement | null = null;
+  private lifetimeCanvas: HTMLCanvasElement | null = null;
+  private dpiCanvas: HTMLCanvasElement | null = null;
+  private psdCanvas: HTMLCanvasElement | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private listenerAbort: AbortController | null = null;
+  private backdropClickCleanup: (() => void) | null = null;
   private needsRefresh = false;
   private unsubStore: (() => void) | null = null;
 
@@ -343,8 +381,9 @@ export class StellarEvoModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
-        this.redrawActiveTab();
+      if (this.destroyed || !this.openFlag) return;
+      if (changed?.has('theme') || changed?.has('colorblindSafe')) {
+        this.scheduleRedraw();
       }
     });
   }
@@ -354,11 +393,12 @@ export class StellarEvoModal {
   }
 
   open(tab?: StellarEvoTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && VALID_TABS.has(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     this.syncTabButtons();
@@ -366,9 +406,9 @@ export class StellarEvoModal {
       this.needsRefresh = false;
       void this.refreshAll(!this.benchmarks);
     } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -377,22 +417,32 @@ export class StellarEvoModal {
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
+    this.cancelScheduledRedraw();
     this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
-    this.opts.onClose?.();
+    this.opts?.onClose?.();
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this._unbindRovingTablists();
     this.openFlag = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.cancelPendingRequests(true);
+    this.cancelScheduledRedraw();
     this.detachResizeObserver();
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = null;
+    this.listenerAbort?.abort();
+    this.listenerAbort = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el?.classList?.remove('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
   }
 
   dispose(): void {
@@ -400,26 +450,56 @@ export class StellarEvoModal {
   }
 
   private cancelPendingRequests(markDirty = false): void {
-    const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
-    if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
+    const hadPending =
+      (this.fetchTimer !== null && this.fetchTimer !== undefined) || Boolean(this.abortCtrl);
+    if (this.fetchTimer !== null && this.fetchTimer !== undefined) {
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
-    this.reqSeq += 1;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
+    this.reqSeq = (Number.isFinite(this.reqSeq) ? this.reqSeq : 0) + 1;
+    this.mainEl?.setAttribute('aria-busy', 'false');
     if (hadPending && markDirty) {
       this.needsRefresh = true;
     }
   }
 
+  private cancelScheduledRedraw(): void {
+    if (this.redrawRafId === null || this.redrawRafId === undefined) return;
+    if (typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+    }
+    this.redrawRafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    if (this.destroyed || !this.openFlag) return;
+    if (typeof requestAnimationFrame !== 'function') {
+      this.redrawActiveTab();
+      return;
+    }
+    this.cancelScheduledRedraw();
+    this.redrawRafId = requestAnimationFrame(() => {
+      this.redrawRafId = null;
+      if (this.destroyed || !this.openFlag) return;
+      this.redrawActiveTab();
+    });
+  }
+
   private attachResizeObserver(): void {
     if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
-    const card = this.el.querySelector('.stevo-card');
+    const card = this.el?.querySelector?.('.stevo-card');
     if (!card) return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag && this.data) {
-        this.redrawActiveTab();
+      if (!this.destroyed && this.openFlag && this.data) {
+        this.scheduleRedraw();
       }
     });
     this.resizeObserver.observe(card);
@@ -469,16 +549,16 @@ export class StellarEvoModal {
         </header>
 
         <nav class="stevo-tabs" role="tablist" aria-label="Stellar Evolution and Asteroseismology Views">
-          <button type="button" class="stevo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="cmd" data-cursor="pointer">
+          <button type="button" id="stevo-tab-cmd" class="stevo-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="stevo-panel-cmd" data-tab="cmd" data-cursor="pointer">
             1. Gaia DR3 CMD &amp; Isochrone Fit
           </button>
-          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="tracks" data-cursor="pointer">
+          <button type="button" id="stevo-tab-tracks" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="stevo-panel-tracks" data-tab="tracks" data-cursor="pointer">
             2. Multi-Mass Evolutionary Tracks
           </button>
-          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="seismo" data-cursor="pointer">
+          <button type="button" id="stevo-tab-seismo" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="stevo-panel-seismo" data-tab="seismo" data-cursor="pointer">
             3. Kepler / TESS Asteroseismology
           </button>
-          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks" data-cursor="pointer">
+          <button type="button" id="stevo-tab-benchmarks" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="stevo-panel-benchmarks" data-tab="benchmarks" data-cursor="pointer">
             4. Cluster Benchmarks &amp; Stellar Budget
           </button>
         </nav>
@@ -550,7 +630,7 @@ export class StellarEvoModal {
             <section class="stevo-kpi-strip" data-slot="kpi-strip" aria-label="Stellar Evolution and Asteroseismology Metrics"></section>
 
             <!-- Tab 1: Gaia DR3 CMD & Theoretical HR Diagram -->
-            <section class="stevo-panel active" data-panel="cmd">
+            <section id="stevo-panel-cmd" class="stevo-panel active" role="tabpanel" aria-labelledby="stevo-tab-cmd" aria-hidden="false" data-panel="cmd">
               <div class="stevo-grid-2">
                 <div class="stevo-canvas-card">
                   <div class="stevo-card-head">
@@ -575,7 +655,7 @@ export class StellarEvoModal {
             </section>
 
             <!-- Tab 2: Multi-Mass Evolutionary Tracks -->
-            <section class="stevo-panel" data-panel="tracks">
+            <section id="stevo-panel-tracks" class="stevo-panel" role="tabpanel" aria-labelledby="stevo-tab-tracks" aria-hidden="true" data-panel="tracks">
               <div class="stevo-grid-2">
                 <div class="stevo-canvas-card">
                   <div class="stevo-card-head">
@@ -612,7 +692,7 @@ export class StellarEvoModal {
             </section>
 
             <!-- Tab 3: Kepler / TESS Asteroseismology -->
-            <section class="stevo-panel" data-panel="seismo">
+            <section id="stevo-panel-seismo" class="stevo-panel" role="tabpanel" aria-labelledby="stevo-tab-seismo" aria-hidden="true" data-panel="seismo">
               <div class="stevo-grid-2">
                 <div class="stevo-canvas-card">
                   <div class="stevo-card-head">
@@ -637,7 +717,7 @@ export class StellarEvoModal {
             </section>
 
             <!-- Tab 4: Cluster Benchmarks & Stellar Budget -->
-            <section class="stevo-panel" data-panel="benchmarks">
+            <section id="stevo-panel-benchmarks" class="stevo-panel" role="tabpanel" aria-labelledby="stevo-tab-benchmarks" aria-hidden="true" data-panel="benchmarks">
               <div class="stevo-table-card">
                 <div class="stevo-card-head">
                   <span class="stevo-card-title">Curated Gaia DR3 Open &amp; Globular Cluster Benchmarks (Click Row to Load)</span>
@@ -691,20 +771,21 @@ export class StellarEvoModal {
       </div>
     `;
 
-    this.statusEl = this.el.querySelector('[data-slot="status"]')!;
-    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
-    this.seismicSelect = this.el.querySelector('[data-slot="seismic-select"]')!;
-    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]')!;
-    this.clusterTableBodyEl = this.el.querySelector('[data-slot="cluster-table-body"]')!;
-    this.budgetTableBodyEl = this.el.querySelector('[data-slot="budget-table-body"]')!;
+    this.statusEl = this.el.querySelector('[data-slot="status"]');
+    this.mainEl = this.el.querySelector('.stevo-main');
+    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]');
+    this.seismicSelect = this.el.querySelector('[data-slot="seismic-select"]');
+    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]');
+    this.clusterTableBodyEl = this.el.querySelector('[data-slot="cluster-table-body"]');
+    this.budgetTableBodyEl = this.el.querySelector('[data-slot="budget-table-body"]');
 
-    this.cmdCanvas = this.el.querySelector('[data-canvas="cmd"]')!;
-    this.hrdCanvas = this.el.querySelector('[data-canvas="hrd"]')!;
-    this.tracksCanvas = this.el.querySelector('[data-canvas="tracks"]')!;
-    this.evolutionCanvas = this.el.querySelector('[data-canvas="evolution"]')!;
-    this.lifetimeCanvas = this.el.querySelector('[data-canvas="lifetime"]')!;
-    this.dpiCanvas = this.el.querySelector('[data-canvas="dpi"]')!;
-    this.psdCanvas = this.el.querySelector('[data-canvas="psd"]')!;
+    this.cmdCanvas = this.el.querySelector('[data-canvas="cmd"]');
+    this.hrdCanvas = this.el.querySelector('[data-canvas="hrd"]');
+    this.tracksCanvas = this.el.querySelector('[data-canvas="tracks"]');
+    this.evolutionCanvas = this.el.querySelector('[data-canvas="evolution"]');
+    this.lifetimeCanvas = this.el.querySelector('[data-canvas="lifetime"]');
+    this.dpiCanvas = this.el.querySelector('[data-canvas="dpi"]');
+    this.psdCanvas = this.el.querySelector('[data-canvas="psd"]');
     this.renderColdSkeletons();
   }
 
@@ -748,76 +829,117 @@ export class StellarEvoModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this.listenerAbort?.abort();
+    this.listenerAbort = new AbortController();
+    const { signal } = this.listenerAbort;
+
+    this.backdropClickCleanup?.();
+    this.backdropClickCleanup = bindBackdropClickGuard(this.el, () => {
+      if (!this.destroyed) this.close();
     });
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el
+      .querySelector('[data-action="close"]')
+      ?.addEventListener('click', () => this.close(), { signal });
     this.el
       .querySelector('[data-action="export-csv"]')
-      ?.addEventListener('click', () => void this.handleExport('csv'));
+      ?.addEventListener('click', () => void this.handleExport('csv'), { signal });
     this.el
       .querySelector('[data-action="export-latex"]')
-      ?.addEventListener('click', () => void this.handleExport('latex'));
+      ?.addEventListener('click', () => void this.handleExport('latex'), { signal });
     this.el
       .querySelector('[data-action="export-bibtex"]')
-      ?.addEventListener('click', () => void this.handleExport('bibtex'));
+      ?.addEventListener('click', () => void this.handleExport('bibtex'), { signal });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset.tab as StellarEvoTabId | undefined;
-        if (!next || next === this.activeTab) return;
-        this.activeTab = next;
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          const next = btn.dataset.tab as StellarEvoTabId | undefined;
+          if (!next || !VALID_TABS.has(next) || next === this.activeTab) return;
+          this.activeTab = next;
+          uisfx.play('select');
+          this.syncTabButtons();
+          this.scheduleRedraw();
+        },
+        { signal },
+      );
+    });
+
+    this.presetSelect?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.presetSelect) return;
+        const id = this.presetSelect.value;
+        if (isClusterPresetId(id)) {
+          this.applyClusterPreset(id);
+        }
+      },
+      { signal },
+    );
+
+    this.seismicSelect?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed || !this.seismicSelect) return;
+        const next = this.seismicSelect.value as SeismicTargetId;
+        if (!VALID_SEISMIC_TARGETS.has(next)) return;
+        this.seismicTarget = next;
         uisfx.play('select');
-        this.syncTabButtons();
-        requestAnimationFrame(() => this.redrawActiveTab());
-      });
-    });
+        this.scheduleFetch();
+      },
+      { signal },
+    );
 
-    this.presetSelect.addEventListener('change', () => {
-      const id = this.presetSelect.value as GaiaClusterPresetId;
-      this.applyClusterPreset(id);
-    });
-
-    this.seismicSelect.addEventListener('change', () => {
-      this.seismicTarget = this.seismicSelect.value as SeismicTargetId;
-      uisfx.play('select');
-      this.scheduleFetch();
-    });
-
-    const bindSlider = (key: string, onChange: (val: number) => void) => {
+    const bindSlider = (
+      key: string,
+      min: number,
+      max: number,
+      onChange: (val: number) => void,
+    ) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       if (!input) return;
-      input.addEventListener('input', () => {
-        onChange(Number(input.value));
-        this.syncSliderReadouts();
-        this.scheduleFetch();
-      });
+      input.addEventListener(
+        'input',
+        () => {
+          if (this.destroyed) return;
+          const clamped = clampFinite(input.value, min, max);
+          if (clamped === null) return;
+          onChange(clamped);
+          this.syncSliderReadouts();
+          this.scheduleFetch();
+        },
+        { signal },
+      );
     };
 
-    bindSlider('age', (logAge) => {
+    bindSlider('age', -2.0, 1.13, (logAge) => {
       this.ageGyr = Math.max(0.01, Math.min(13.5, Math.pow(10, logAge)));
     });
-    bindSlider('feh', (v) => {
+    bindSlider('feh', -2.5, 0.5, (v) => {
       this.feh = v;
     });
-    bindSlider('ebv', (v) => {
+    bindSlider('ebv', 0.0, 0.6, (v) => {
       this.ebv = v;
     });
-    bindSlider('mass', (v) => {
+    bindSlider('mass', 0.5, 15.0, (v) => {
       this.targetMass = v;
     });
 
     const bindToggle = (key: string, onChange: (checked: boolean) => void) => {
       const cb = this.el.querySelector<HTMLInputElement>(`[data-toggle="${key}"]`);
       if (!cb) return;
-      cb.addEventListener('change', () => {
-        onChange(cb.checked);
-        uisfx.play(cb.checked ? 'toggle-on' : 'toggle-off');
-        this.redrawActiveTab();
-      });
+      cb.addEventListener(
+        'change',
+        () => {
+          if (this.destroyed) return;
+          onChange(cb.checked);
+          uisfx.play(cb.checked ? 'toggle-on' : 'toggle-off');
+          this.scheduleRedraw();
+        },
+        { signal },
+      );
     };
 
     bindToggle('gaia', (c) => {
@@ -831,39 +953,44 @@ export class StellarEvoModal {
     });
 
     const activateClusterRow = (target: EventTarget | null) => {
-      const tr = (target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset]');
+      if (this.destroyed) return;
+      const tr = (target as HTMLElement | null)?.closest?.<HTMLTableRowElement>('tr[data-preset]');
       if (!tr) return;
-      const pid = tr.dataset.preset as GaiaClusterPresetId | undefined;
-      if (pid && CLUSTER_DEFAULTS[pid]) {
+      const pid = tr.dataset.preset;
+      if (pid && isClusterPresetId(pid)) {
         this.applyClusterPreset(pid);
       }
     };
-    this.clusterTableBodyEl.addEventListener('click', (e) => {
-      activateClusterRow(e.target);
-    });
-    this.clusterTableBodyEl.addEventListener('keydown', (e: KeyboardEvent) => {
+    this.clusterTableBodyEl?.addEventListener(
+      'click',
+      (e) => {
+        activateClusterRow(e.target);
+      },
+      { signal },
+    );
+    this.clusterTableBodyEl?.addEventListener('keydown', (e: KeyboardEvent) => {
       if (e.key === 'Enter' || e.key === ' ') {
-        const tr = (e.target as HTMLElement | null)?.closest<HTMLTableRowElement>('tr[data-preset]');
+        const tr = (e.target as HTMLElement | null)?.closest?.<HTMLTableRowElement>('tr[data-preset]');
         if (!tr) return;
         e.preventDefault();
         activateClusterRow(tr);
       }
-    });
+    }, { signal });
 
     this.syncSliderInputs();
   }
 
   private applyClusterPreset(id: GaiaClusterPresetId): void {
+    if (!isClusterPresetId(id)) return;
     const def = CLUSTER_DEFAULTS[id];
-    if (!def) return;
     this.preset = id;
     this.ageGyr = def.ageGyr;
     this.feh = def.feh;
     this.ebv = def.ebv;
     this.targetMass = def.targetMass;
     this.seismicTarget = def.seismicTarget;
-    this.presetSelect.value = id;
-    this.seismicSelect.value = def.seismicTarget;
+    if (this.presetSelect) this.presetSelect.value = id;
+    if (this.seismicSelect) this.seismicSelect.value = def.seismicTarget;
     this.syncSliderInputs();
     uisfx.play('select');
     this.scheduleFetch();
@@ -871,10 +998,12 @@ export class StellarEvoModal {
 
   private syncSliderInputs(): void {
     const setVal = (key: string, val: number) => {
+      if (!Number.isFinite(val)) return;
       const el = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       if (el) el.value = String(val);
     };
-    setVal('age', Math.log10(Math.max(0.01, this.ageGyr)));
+    const safeAge = Number.isFinite(this.ageGyr) ? Math.max(0.01, Math.min(13.5, this.ageGyr)) : 4.0;
+    setVal('age', Math.log10(safeAge));
     setVal('feh', this.feh);
     setVal('ebv', this.ebv);
     setVal('mass', this.targetMass);
@@ -888,44 +1017,67 @@ export class StellarEvoModal {
     };
     setHtml('age', formatAgeLabel(this.ageGyr));
     setHtml('feh', `${formatSigned(this.feh, 2)} dex`);
-    setHtml('ebv', `${this.ebv.toFixed(3)} mag`);
-    setHtml('mass', `${this.targetMass.toFixed(2)} M<sub>⊙</sub>`);
+    setHtml('ebv', `${safeFixed(this.ebv, 3)} mag`);
+    setHtml('mass', `${safeFixed(this.targetMass, 2)} M<sub>⊙</sub>`);
   }
 
   private syncTabButtons(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (btn) => btn.dataset.tab === this.activeTab,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const active = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', active);
+      panel.setAttribute('aria-hidden', String(!active));
     });
   }
 
   private scheduleFetch(): void {
-    if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
-    }
-    this.fetchTimer = window.setTimeout(() => {
+    if (this.destroyed) return;
+    if (this.fetchTimer !== null && this.fetchTimer !== undefined) {
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
+    }
+    const schedule =
+      typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout.bind(window)
+        : setTimeout;
+    this.fetchTimer = schedule(() => {
+      this.fetchTimer = null;
+      if (this.destroyed) return;
       void this.refreshAll(false);
-    }, 85);
+    }, 85) as unknown as number;
   }
 
   private buildPayload(): Record<string, unknown> {
     return {
       preset: this.preset,
-      age_gyr: this.ageGyr,
-      feh: this.feh,
-      ebv: this.ebv,
-      target_mass_msun: this.targetMass,
-      seismic_target: this.seismicTarget,
+      age_gyr: Number.isFinite(this.ageGyr) ? Math.max(0.01, Math.min(13.5, this.ageGyr)) : 4.0,
+      feh: Number.isFinite(this.feh) ? Math.max(-2.5, Math.min(0.5, this.feh)) : 0.0,
+      ebv: Number.isFinite(this.ebv) ? Math.max(0.0, Math.min(0.6, this.ebv)) : 0.04,
+      target_mass_msun: Number.isFinite(this.targetMass)
+        ? Math.max(0.5, Math.min(15.0, this.targetMass))
+        : 1.36,
+      seismic_target: VALID_SEISMIC_TARGETS.has(this.seismicTarget)
+        ? this.seismicTarget
+        : 'red_clump',
     };
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
-    const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Computing…';
+    const seq = (Number.isFinite(this.reqSeq) ? this.reqSeq : 0) + 1;
+    this.reqSeq = seq;
+    if (this.statusEl) this.statusEl.textContent = 'Computing…';
+    this.mainEl?.setAttribute('aria-busy', 'true');
     if (!this.data) {
       this.renderColdSkeletons();
     }
@@ -942,56 +1094,115 @@ export class StellarEvoModal {
         promises.push(fetch(`${API_BASE}/api/stellar-evo/benchmarks`, { signal: ctrl.signal }));
       }
       const resps = await Promise.all(promises);
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.destroyed) return;
       if (!resps[0].ok) {
         throw new Error(`Analyze HTTP ${resps[0].status}`);
       }
       const data = (await resps[0].json()) as StellarEvoResult;
-      const benchmarks =
-        resps[1] && resps[1].ok
-          ? ((await resps[1].json()) as StellarEvoBenchmarksBundle)
-          : undefined;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.destroyed) return;
+      if (!data || typeof data !== 'object' || !Array.isArray(data.isochrone)) {
+        throw new Error('Invalid stellar evolution response payload');
+      }
+      let benchmarks: StellarEvoBenchmarksBundle | undefined;
+      if (resps[1] && resps[1].ok) {
+        try {
+          const parsed = (await resps[1].json()) as StellarEvoBenchmarksBundle;
+          if (parsed && typeof parsed === 'object' && Array.isArray(parsed.seismic_giants)) {
+            benchmarks = parsed;
+          }
+        } catch {
+          // Non-fatal: keep existing benchmark bundle if auxiliary JSON parse fails
+        }
+      }
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.destroyed) return;
       this.data = data;
       if (benchmarks) this.benchmarks = benchmarks;
-      this.statusEl.textContent = `${this.data.isochrone.length} pts, ${this.data.elapsed_ms.toFixed(1)} ms`;
+      if (this.statusEl) {
+        this.statusEl.textContent = `${this.data.isochrone.length} pts, ${safeFixed(this.data.elapsed_ms, 1)} ms`;
+      }
       this.renderKpis();
       this.renderBadges();
       this.renderBenchmarkTables();
       this.redrawActiveTab();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
-      this.statusEl.textContent = 'Error';
-      if (!this.data) {
-        this.renderColdError(err instanceof Error ? err.message : String(err));
+      if (
+        ctrl.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError' ||
+        seq !== this.reqSeq ||
+        this.destroyed
+      ) {
+        return;
       }
-      this.opts.onNotify?.('Stellar Evolution API Error', String(err));
+      if (this.statusEl) this.statusEl.textContent = 'Error';
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!this.data) {
+        this.renderColdError(msg);
+      }
+      this.opts?.onNotify?.('Stellar Evolution API Error', msg);
     } finally {
-      if (this.abortCtrl === ctrl) this.abortCtrl = null;
+      if (this.abortCtrl === ctrl) {
+        this.abortCtrl = null;
+        this.mainEl?.setAttribute('aria-busy', 'false');
+      }
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed || !VALID_EXPORT_FORMATS.has(format)) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/stellar-evo/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildPayload(),
         }),
       });
+      if (ctrl.signal.aborted || this.destroyed) return;
       if (!resp.ok) throw new Error(`Export HTTP ${resp.status}`);
-      const json = (await resp.json()) as { filename: string; content: string; format: string };
+      const json = (await resp.json()) as { filename?: unknown; content?: unknown; format?: unknown };
+      if (ctrl.signal.aborted || this.destroyed) return;
+      if (
+        !json ||
+        typeof json !== 'object' ||
+        typeof json.content !== 'string' ||
+        json.content.length === 0 ||
+        typeof json.filename !== 'string' ||
+        json.filename.length === 0
+      ) {
+        throw new Error('Invalid export payload');
+      }
+      const fmtLabel =
+        typeof json.format === 'string' && json.format.trim().length > 0
+          ? json.format.toUpperCase()
+          : format.toUpperCase();
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
           : 'text/plain;charset=utf-8';
       downloadTextFile(json.content, json.filename, mime);
       uisfx.play('click');
-      this.opts.onNotify?.(`Exported ${json.filename}`, `Stellar Evolution (${json.format.toUpperCase()})`);
+      if (this.openFlag && !this.destroyed) {
+        this.opts?.onNotify?.(`Exported ${json.filename}`, `Stellar Evolution (${fmtLabel})`);
+      }
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if (
+        ctrl.signal.aborted ||
+        (err as { name?: string })?.name === 'AbortError' ||
+        this.destroyed ||
+        !this.openFlag
+      ) {
+        return;
+      }
+      this.opts?.onNotify?.('Export failed', err instanceof Error ? err.message : String(err));
+    } finally {
+      if (this.exportAbortCtrl === ctrl) {
+        this.exportAbortCtrl = null;
+      }
     }
   }
 
@@ -999,44 +1210,50 @@ export class StellarEvoModal {
     const d = this.data;
     if (!d) return;
     const setBadge = (slot: string, html: string) => {
-      const el = this.el.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
+      const el = this.el?.querySelector<HTMLElement>(`[data-slot="${slot}"]`);
       if (el) el.innerHTML = html;
     };
-    setBadge('badge-cmd', `${escapeHtml(d.preset_name)}, ${formatAgeLabel(d.age_gyr)}`);
-    setBadge('badge-hrd', `[Fe/H] = ${formatSigned(d.feh, 2)}, Z = ${d.z_metal.toFixed(4)}`);
+    setBadge('badge-cmd', `${escapeHtml(d.preset_name ?? '')}, ${formatAgeLabel(d.age_gyr)}`);
+    setBadge('badge-hrd', `[Fe/H] = ${formatSigned(d.feh, 2)}, Z = ${safeFixed(d.z_metal, 4)}`);
     setBadge('badge-tracks', `[Fe/H] = ${formatSigned(d.feh, 2)}, 0.5–15 M<sub>⊙</sub>`);
-    setBadge('badge-evo', `${d.target_mass_msun.toFixed(2)} M<sub>⊙</sub>, <i>τ</i><sub>MS</sub> = ${formatAgeLabel(d.target_track.tau_ms_gyr)}`);
+    setBadge(
+      'badge-evo',
+      `${safeFixed(d.target_mass_msun, 2)} M<sub>⊙</sub>, <i>τ</i><sub>MS</sub> = ${formatAgeLabel(d.target_track?.tau_ms_gyr)}`,
+    );
     setBadge('badge-life', `1 M<sub>⊙</sub>: 10.0 Gyr, 8 M<sub>⊙</sub>: 32 Myr`);
-    const st = d.asteroseismology.star;
+    const st = d.asteroseismology?.star;
+    if (!st) return;
     setBadge(
       'badge-dpi',
       st.has_mixed_modes
-        ? `Δ<i>Π</i><sub>1</sub> = ${st.delta_pi1_s.toFixed(0)} s, Δ<i>ν</i> = ${st.delta_nu_uhz.toFixed(2)} μHz`
+        ? `Δ<i>Π</i><sub>1</sub> = ${safeFixed(st.delta_pi1_s, 0)} s, Δ<i>ν</i> = ${safeFixed(st.delta_nu_uhz, 2)} μHz`
         : `Solar / MS Pure p-Mode`,
     );
     setBadge(
       'badge-psd',
-      `<i>ν</i><sub>max</sub> = ${st.nu_max_uhz.toFixed(1)} μHz, Δ<i>ν</i> = ${st.delta_nu_uhz.toFixed(2)} μHz`,
+      `<i>ν</i><sub>max</sub> = ${safeFixed(st.nu_max_uhz, 1)} μHz, Δ<i>ν</i> = ${safeFixed(st.delta_nu_uhz, 2)} μHz`,
     );
   }
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d) return;
-    const st = d.asteroseismology.star;
-    const dpiStr = st.has_mixed_modes ? `${st.delta_pi1_s.toFixed(1)} s` : 'Pure p-Mode';
-    const dpiSub = st.has_mixed_modes
-      ? st.delta_pi1_s > 200
+    if (!d || !this.kpiStripEl) return;
+    const st = d.asteroseismology?.star;
+    const hasMixed = Boolean(st?.has_mixed_modes);
+    const dpiVal = st?.delta_pi1_s;
+    const dpiStr = hasMixed ? `${safeFixed(dpiVal, 1)} s` : 'Pure p-Mode';
+    const dpiSub = hasMixed
+      ? Number.isFinite(dpiVal) && dpiVal > 200
         ? 'He-Core Red Clump'
         : 'H-Shell RGB / SGB'
       : 'No g-Mode Coupling';
-    const dpiClass = st.has_mixed_modes && st.delta_pi1_s > 200 ? 'stevo-kpi-good' : 'stevo-kpi-accent';
+    const dpiClass = hasMixed && Number.isFinite(dpiVal) && dpiVal > 200 ? 'stevo-kpi-good' : 'stevo-kpi-accent';
 
     this.kpiStripEl.innerHTML = `
       <div class="stevo-kpi stevo-kpi-accent">
         <span class="stevo-kpi-label">Turnoff Mass <i>M</i><sub>TO</sub></span>
         <span class="stevo-kpi-val mono">${safeFixed(d.turnoff_mass_msun, 2)} M<sub>⊙</sub></span>
-        <span class="stevo-kpi-sub mono">${Number.isFinite(d.turnoff_teff_k) ? Math.round(d.turnoff_teff_k) : '—'} K, <i>M</i><sub>G</sub> ${safeFixed(d.turnoff_m_g_obs, 2)}</span>
+        <span class="stevo-kpi-sub mono">${safeRound(d.turnoff_teff_k)} K, <i>M</i><sub>G</sub> ${safeFixed(d.turnoff_m_g_obs, 2)}</span>
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">Isochrone Age &amp; [Fe/H]</span>
@@ -1050,13 +1267,13 @@ export class StellarEvoModal {
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">Seismic Large Sep. Δ<i>ν</i></span>
-        <span class="stevo-kpi-val mono">${safeFixed(st.delta_nu_uhz, 2)} μHz</span>
-        <span class="stevo-kpi-sub mono"><i>δν</i><sub>02</sub> = ${safeFixed(d.asteroseismology.small_sep_d02_uhz, 2)} μHz</span>
+        <span class="stevo-kpi-val mono">${safeFixed(st?.delta_nu_uhz, 2)} μHz</span>
+        <span class="stevo-kpi-sub mono"><i>δν</i><sub>02</sub> = ${safeFixed(d.asteroseismology?.small_sep_d02_uhz, 2)} μHz</span>
       </div>
       <div class="stevo-kpi">
         <span class="stevo-kpi-label">Peak Power Freq. <i>ν</i><sub>max</sub></span>
-        <span class="stevo-kpi-val mono">${safeFixed(st.nu_max_uhz, 1)} μHz</span>
-        <span class="stevo-kpi-sub mono"><i>R</i> = ${safeFixed(st.radius_rsun, 2)} R<sub>⊙</sub>, log <i>g</i> ${safeFixed(st.log_g, 2)}</span>
+        <span class="stevo-kpi-val mono">${safeFixed(st?.nu_max_uhz, 1)} μHz</span>
+        <span class="stevo-kpi-sub mono"><i>R</i> = ${safeFixed(st?.radius_rsun, 2)} R<sub>⊙</sub>, log <i>g</i> ${safeFixed(st?.log_g, 2)}</span>
       </div>
       <div class="stevo-kpi ${dpiClass}">
         <span class="stevo-kpi-label">Period Spacing Δ<i>Π</i><sub>1</sub></span>
@@ -1069,78 +1286,86 @@ export class StellarEvoModal {
   private renderBenchmarkTables(): void {
     const d = this.data;
     if (!d) return;
-    this.clusterTableBodyEl.innerHTML = d.cluster_comparison
-      .map((row) => {
-        const active = row.preset_id === d.preset_id ? 'stevo-row-highlight' : '';
-        return `
+    if (this.clusterTableBodyEl) {
+      const comparison = Array.isArray(d.cluster_comparison) ? d.cluster_comparison : [];
+      this.clusterTableBodyEl.innerHTML = comparison
+        .map((row) => {
+          const active = row.preset_id === d.preset_id ? 'stevo-row-highlight' : '';
+          return `
           <tr class="stevo-bench-click ${active}" data-preset="${escapeHtml(row.preset_id)}" data-cursor="pointer" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
-            <td><strong>${escapeHtml(row.name)}</strong></td>
-            <td>${escapeHtml(row.cluster_type)}</td>
+            <td><strong>${escapeHtml(row.name ?? '')}</strong></td>
+            <td>${escapeHtml(row.cluster_type ?? '')}</td>
             <td class="mono">${formatAgeLabel(row.age_gyr)}</td>
             <td class="mono">${formatSigned(row.feh, 2)}</td>
-            <td class="mono">${row.ebv.toFixed(3)}</td>
-            <td class="mono"><strong>${row.turnoff_mass_msun.toFixed(2)}</strong></td>
-            <td class="mono">${row.turnoff_m_g.toFixed(2)}</td>
-            <td class="mono">${row.rgb_tip_log_lum.toFixed(2)}</td>
-            <td class="mono">${row.rc_delta_nu_uhz.toFixed(2)}</td>
-            <td class="mono stevo-sig-good"><strong>${row.rc_delta_pi1_s.toFixed(0)}</strong></td>
-            <td class="mono stevo-sig-warn"><strong>${row.rgb_delta_pi1_s.toFixed(0)}</strong></td>
-            <td class="mono">${row.cmd_rms_mag.toFixed(3)}</td>
+            <td class="mono">${safeFixed(row.ebv, 3)}</td>
+            <td class="mono"><strong>${safeFixed(row.turnoff_mass_msun, 2)}</strong></td>
+            <td class="mono">${safeFixed(row.turnoff_m_g, 2)}</td>
+            <td class="mono">${safeFixed(row.rgb_tip_log_lum, 2)}</td>
+            <td class="mono">${safeFixed(row.rc_delta_nu_uhz, 2)}</td>
+            <td class="mono stevo-sig-good"><strong>${safeFixed(row.rc_delta_pi1_s, 0)}</strong></td>
+            <td class="mono stevo-sig-warn"><strong>${safeFixed(row.rgb_delta_pi1_s, 0)}</strong></td>
+            <td class="mono">${safeFixed(row.cmd_rms_mag, 3)}</td>
           </tr>
         `;
-      })
-      .join('');
+        })
+        .join('');
+    }
 
+    if (!this.budgetTableBodyEl) return;
     const seismo = d.asteroseismology;
-    const st = seismo.star;
+    const st = seismo?.star;
+    if (!seismo || !st) {
+      this.budgetTableBodyEl.innerHTML = '';
+      return;
+    }
     const rows: Array<[string, string, string, string]> = [
       [
         'Evolutionary Phase',
-        `<strong>${escapeHtml(st.phase_label)}</strong>`,
+        `<strong>${escapeHtml(st.phase_label ?? '')}</strong>`,
         'Main Sequence (G2V)',
-        escapeHtml(seismo.evolution_class),
+        escapeHtml(seismo.evolution_class ?? ''),
       ],
       [
         'Mass <i>M</i> / Seismic <i>M</i><sub>seis</sub>',
-        `${st.current_mass_msun.toFixed(3)} M<sub>⊙</sub> (seis: ${seismo.seismic_mass_msun.toFixed(3)} M<sub>⊙</sub>)`,
+        `${safeFixed(st.current_mass_msun, 3)} M<sub>⊙</sub> (seis: ${safeFixed(seismo.seismic_mass_msun, 3)} M<sub>⊙</sub>)`,
         '1.000 M<sub>⊙</sub>',
         'Kjeldsen &amp; Bedding (1995) direct vs. inverse scaling',
       ],
       [
         'Radius <i>R</i> / Seismic <i>R</i><sub>seis</sub>',
-        `${st.radius_rsun.toFixed(3)} R<sub>⊙</sub> (seis: ${seismo.seismic_radius_rsun.toFixed(3)} R<sub>⊙</sub>)`,
-        `${d.solar_check_radius_rsun.toFixed(3)} R<sub>⊙</sub>`,
+        `${safeFixed(st.radius_rsun, 3)} R<sub>⊙</sub> (seis: ${safeFixed(seismo.seismic_radius_rsun, 3)} R<sub>⊙</sub>)`,
+        `${safeFixed(d.solar_check_radius_rsun, 3)} R<sub>⊙</sub>`,
         'Exact acoustic density radius scaling',
       ],
       [
         'Effective Temperature <i>T</i><sub>eff</sub>',
-        `${Math.round(st.teff_k)} K (log <i>g</i> = ${st.log_g.toFixed(2)})`,
-        `${Math.round(d.solar_check_teff_k)} K (log <i>g</i> = 4.44)`,
+        `${safeRound(st.teff_k)} K (log <i>g</i> = ${safeFixed(st.log_g, 2)})`,
+        `${safeRound(d.solar_check_teff_k)} K (log <i>g</i> = 4.44)`,
         'IAU 2015 solar anchor: 5772 K at 4.6 Gyr',
       ],
       [
         'Large Separation Δ<i>ν</i>',
-        `<strong>${st.delta_nu_uhz.toFixed(2)} μHz</strong> (<i>δν</i><sub>02</sub> = ${seismo.small_sep_d02_uhz.toFixed(2)} μHz)`,
-        `${d.solar_check_delta_nu_uhz.toFixed(2)} μHz`,
+        `<strong>${safeFixed(st.delta_nu_uhz, 2)} μHz</strong> (<i>δν</i><sub>02</sub> = ${safeFixed(seismo.small_sep_d02_uhz, 2)} μHz)`,
+        `${safeFixed(d.solar_check_delta_nu_uhz, 2)} μHz`,
         'Probes mean stellar density ⟨<i>ρ</i>⟩<sup>1/2</sup>',
       ],
       [
         'Max Power Frequency <i>ν</i><sub>max</sub>',
-        `<strong>${st.nu_max_uhz.toFixed(1)} μHz</strong> (<i>ν</i><sub>ac</sub> = ${seismo.acoustic_cutoff_uhz.toFixed(1)} μHz)`,
-        `${d.solar_check_nu_max_uhz.toFixed(1)} μHz`,
+        `<strong>${safeFixed(st.nu_max_uhz, 1)} μHz</strong> (<i>ν</i><sub>ac</sub> = ${safeFixed(seismo.acoustic_cutoff_uhz, 1)} μHz)`,
+        `${safeFixed(d.solar_check_nu_max_uhz, 1)} μHz`,
         'Probes surface gravity <i>g</i> <i>T</i><sub>eff</sub><sup>−1/2</sup>',
       ],
       [
         'Gravity Period Spacing Δ<i>Π</i><sub>1</sub>',
-        st.has_mixed_modes ? `<strong>${st.delta_pi1_s.toFixed(1)} s</strong>` : 'N/A (Pure p-mode)',
+        st.has_mixed_modes ? `<strong>${safeFixed(st.delta_pi1_s, 1)} s</strong>` : 'N/A (Pure p-mode)',
         'N/A (Pure p-mode)',
         'Bedding+11: RGB 50–95 s cleanly separated from RC 240–340 s',
       ],
       [
         'Gaia DR3 Photometry (<i>M</i><sub>G</sub>, BP−RP)',
-        `<i>M</i><sub>G</sub> = ${st.m_g_obs.toFixed(2)}, BP−RP = ${st.bp_rp_obs.toFixed(2)}`,
+        `<i>M</i><sub>G</sub> = ${safeFixed(st.m_g_obs, 2)}, BP−RP = ${safeFixed(st.bp_rp_obs, 2)}`,
         '<i>M</i><sub>G</sub> = 4.67, BP−RP = 0.82',
-        `Extinction <i>A</i><sub>G</sub> = ${d.a_g_mag.toFixed(3)}, <i>E</i>(BP−RP) = ${d.e_bp_rp_mag.toFixed(3)}`,
+        `Extinction <i>A</i><sub>G</sub> = ${safeFixed(d.a_g_mag, 3)}, <i>E</i>(BP−RP) = ${safeFixed(d.e_bp_rp_mag, 3)}`,
       ],
     ];
 
@@ -1159,7 +1384,7 @@ export class StellarEvoModal {
   }
 
   private redrawActiveTab(): void {
-    if (!this.data) return;
+    if (this.destroyed || !this.data) return;
     if (this.activeTab === 'cmd') {
       this.drawCmdCanvas();
       this.drawHrdCanvas();
@@ -1178,7 +1403,7 @@ export class StellarEvoModal {
   // ==========================================================================
   private drawCmdCanvas(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.cmdCanvas) return;
     const setup = setupHiDpiCanvas(this.cmdCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1190,6 +1415,7 @@ export class StellarEvoModal {
     const pad = { l: 56, r: 22, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const xMin = -0.6;
     const xMax = 3.6;
@@ -1225,8 +1451,9 @@ export class StellarEvoModal {
     ctx.clip();
 
     // 1. Digitized Gaia DR3 cluster members
-    if (this.showGaiaMembers) {
+    if (this.showGaiaMembers && Array.isArray(d.gaia_members)) {
       for (const star of d.gaia_members) {
+        if (!star || !isFinitePoint(star.bp_rp_obs, star.m_g_obs)) continue;
         const sx = toX(star.bp_rp_obs);
         const sy = toY(star.m_g_obs);
         if (sx < pad.l - 4 || sx > pad.l + pw + 4 || sy < pad.t - 4 || sy > pad.t + ph + 4) {
@@ -1254,9 +1481,13 @@ export class StellarEvoModal {
     }
 
     // 2. Equal-mass binary sequence (-0.753 mag) along Main Sequence
+    const isoPts = Array.isArray(d.isochrone) ? d.isochrone : [];
     if (this.showBinarySeq) {
-      const msPts = d.isochrone.filter(
-        (p) => p.phase === 'zams' || p.phase === 'main_sequence' || p.phase === 'turnoff',
+      const msPts = isoPts.filter(
+        (p) =>
+          p &&
+          isFinitePoint(p.bp_rp_obs, p.m_g_binary) &&
+          (p.phase === 'zams' || p.phase === 'main_sequence' || p.phase === 'turnoff'),
       );
       if (msPts.length > 2) {
         ctx.save();
@@ -1280,6 +1511,10 @@ export class StellarEvoModal {
       for (let i = 1; i < pts.length; i++) {
         const a = pts[i - 1];
         const b = pts[i];
+        if (!a || !b) continue;
+        if (!isFinitePoint(a.bp_rp_obs, a.m_g_obs) || !isFinitePoint(b.bp_rp_obs, b.m_g_obs)) {
+          continue;
+        }
         // Do not connect AGB tip directly across to WD sequence
         if (a.phase !== 'white_dwarf' && b.phase === 'white_dwarf') continue;
         // Soft jump between RGB tip and Red Clump (He flash)
@@ -1295,28 +1530,30 @@ export class StellarEvoModal {
         ctx.restore();
       }
     };
-    drawPhaseSegments(d.isochrone, 2.5);
+    drawPhaseSegments(isoPts, 2.5);
 
     // 4. Turnoff marker
-    const tx = toX(d.turnoff_bp_rp_obs);
-    const ty = toY(d.turnoff_m_g_obs);
-    ctx.fillStyle = t.accent;
-    ctx.strokeStyle = t.panelBg;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(tx, ty, 5.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    drawMathText(
-      ctx,
-      `TO (${d.turnoff_mass_msun.toFixed(2)} M_{⊙})`,
-      Math.max(pad.l + 96, tx - 10),
-      Math.max(pad.t + 16, ty + 14),
-      { align: 'right', size: 10.5, weight: 600, color: t.accent, family: UI_SANS },
-    );
+    if (isFinitePoint(d.turnoff_bp_rp_obs, d.turnoff_m_g_obs)) {
+      const tx = toX(d.turnoff_bp_rp_obs);
+      const ty = toY(d.turnoff_m_g_obs);
+      ctx.fillStyle = t.accent;
+      ctx.strokeStyle = t.panelBg;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 5.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      drawMathText(
+        ctx,
+        `TO (${safeFixed(d.turnoff_mass_msun, 2)} M_{⊙})`,
+        Math.max(pad.l + 96, tx - 10),
+        Math.max(pad.t + 16, ty + 14),
+        { align: 'right', size: 10.5, weight: 600, color: t.accent, family: UI_SANS },
+      );
+    }
 
     // 5. Reddening vector arrow in top-right (scaled to E(B-V)=0.30 reference or active E(B-V))
-    const refEbv = Math.max(0.25, d.ebv);
+    const refEbv = Math.max(0.25, Number.isFinite(d.ebv) ? d.ebv : 0.0);
     const rx0 = toX(2.45);
     const ry0 = toY(-2.3);
     const rx1 = toX(2.45 + 1.34 * refEbv);
@@ -1428,7 +1665,7 @@ export class StellarEvoModal {
   // ==========================================================================
   private drawHrdCanvas(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.hrdCanvas) return;
     const setup = setupHiDpiCanvas(this.hrdCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1440,6 +1677,7 @@ export class StellarEvoModal {
     const pad = { l: 56, r: 22, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     // Hotter to the left (log10 Teff from 4.65 down to 3.45)
     const ltHot = 4.65;
@@ -1505,14 +1743,19 @@ export class StellarEvoModal {
     }
 
     // 2. Faint background evolutionary tracks
-    for (const tr of d.tracks) {
+    for (const tr of Array.isArray(d.tracks) ? d.tracks : []) {
+      if (!tr || !Array.isArray(tr.points)) continue;
       ctx.strokeStyle = t.isLight ? 'rgba(71, 85, 105, 0.24)' : 'rgba(148, 163, 184, 0.22)';
       ctx.lineWidth = 1.2;
       ctx.beginPath();
       let started = false;
       for (let i = 0; i < tr.points.length; i++) {
         const p = tr.points[i];
-        if (p.phase === 'white_dwarf') break;
+        if (!p || p.phase === 'white_dwarf') {
+          if (p?.phase === 'white_dwarf') break;
+          continue;
+        }
+        if (!isFinitePoint(p.log10_teff, p.log10_lum)) continue;
         const x = toX(p.log10_teff);
         const y = toY(p.log10_lum);
         if (!started) {
@@ -1526,9 +1769,14 @@ export class StellarEvoModal {
     }
 
     // 3. Active single-age isochrone colored by evolutionary phase
-    for (let i = 1; i < d.isochrone.length; i++) {
-      const a = d.isochrone[i - 1];
-      const b = d.isochrone[i];
+    const isoPts = Array.isArray(d.isochrone) ? d.isochrone : [];
+    for (let i = 1; i < isoPts.length; i++) {
+      const a = isoPts[i - 1];
+      const b = isoPts[i];
+      if (!a || !b) continue;
+      if (!isFinitePoint(a.log10_teff, a.log10_lum) || !isFinitePoint(b.log10_teff, b.log10_lum)) {
+        continue;
+      }
       if (a.phase !== 'white_dwarf' && b.phase === 'white_dwarf') continue;
       const isJump = a.phase === 'rgb' && b.phase === 'red_clump';
       ctx.save();
@@ -1560,23 +1808,25 @@ export class StellarEvoModal {
     });
 
     // 5. Active seismic target star position
-    const st = d.asteroseismology.star;
-    const ax = toX(st.log10_teff);
-    const ay = toY(st.log10_lum);
-    ctx.fillStyle = t.rose;
-    ctx.strokeStyle = t.panelBg;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.arc(ax, ay, 5.5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    drawMathText(ctx, `Target (${st.phase_label})`, ax - 10, ay - 6, {
-      align: 'right',
-      size: 10,
-      weight: 600,
-      color: t.rose,
-      family: UI_SANS,
-    });
+    const st = d.asteroseismology?.star;
+    if (st && isFinitePoint(st.log10_teff, st.log10_lum)) {
+      const ax = toX(st.log10_teff);
+      const ay = toY(st.log10_lum);
+      ctx.fillStyle = t.rose;
+      ctx.strokeStyle = t.panelBg;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 5.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      drawMathText(ctx, `Target (${st.phase_label ?? ''})`, ax - 10, ay - 6, {
+        align: 'right',
+        size: 10,
+        weight: 600,
+        color: t.rose,
+        family: UI_SANS,
+      });
+    }
 
     ctx.restore();
 
@@ -1625,7 +1875,7 @@ export class StellarEvoModal {
   // ==========================================================================
   private drawTracksCanvas(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.tracksCanvas) return;
     const setup = setupHiDpiCanvas(this.tracksCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1637,6 +1887,7 @@ export class StellarEvoModal {
     const pad = { l: 56, r: 22, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const ltHot = 4.60;
     const ltCool = 3.45;
@@ -1669,6 +1920,7 @@ export class StellarEvoModal {
     ctx.rect(pad.l, pad.t, pw, ph);
     ctx.clip();
 
+    const tracks = Array.isArray(d.tracks) ? d.tracks : [];
     const palette = [t.teal, t.cyan, t.emerald, t.accent, t.orange, t.rose];
 
     // Draw ZAMS curve connecting all track starts
@@ -1677,19 +1929,25 @@ export class StellarEvoModal {
     ctx.lineWidth = 1.4;
     ctx.setLineDash([5, 4]);
     ctx.beginPath();
-    d.tracks.forEach((tr, idx) => {
-      const p0 = tr.points[0];
-      if (!p0) return;
+    let zamsStarted = false;
+    tracks.forEach((tr) => {
+      const p0 = tr?.points?.[0];
+      if (!p0 || !isFinitePoint(p0.log10_teff, p0.log10_lum)) return;
       const x = toX(p0.log10_teff);
       const y = toY(p0.log10_lum);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!zamsStarted) {
+        ctx.moveTo(x, y);
+        zamsStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     });
     ctx.stroke();
     ctx.restore();
 
     // Draw each canonical mass track with phase markers
-    d.tracks.forEach((tr, idx) => {
+    tracks.forEach((tr, idx) => {
+      if (!tr || !Array.isArray(tr.points)) return;
       const col = palette[idx % palette.length];
       ctx.strokeStyle = col;
       ctx.lineWidth = 2.0;
@@ -1697,6 +1955,10 @@ export class StellarEvoModal {
       for (let i = 1; i < tr.points.length; i++) {
         const a = tr.points[i - 1];
         const b = tr.points[i];
+        if (!a || !b) continue;
+        if (!isFinitePoint(a.log10_teff, a.log10_lum) || !isFinitePoint(b.log10_teff, b.log10_lum)) {
+          continue;
+        }
         if (a.phase !== 'white_dwarf' && b.phase === 'white_dwarf') continue;
         const isJump = a.phase === 'rgb' && b.phase === 'red_clump';
         ctx.save();
@@ -1712,14 +1974,14 @@ export class StellarEvoModal {
 
       // Label initial mass near ZAMS
       const p0 = tr.points[0];
-      if (p0) {
+      if (p0 && isFinitePoint(p0.log10_teff, p0.log10_lum)) {
         ctx.fillStyle = col;
         ctx.beginPath();
         ctx.arc(toX(p0.log10_teff), toY(p0.log10_lum), 3.4, 0, Math.PI * 2);
         ctx.fill();
         drawMathText(
           ctx,
-          `${tr.initial_mass_msun} M_{⊙}`,
+          `${safeFixed(tr.initial_mass_msun, 1)} M_{⊙}`,
           toX(p0.log10_teff) - 6,
           toY(p0.log10_lum) + 12,
           { align: 'right', size: 10, weight: 600, color: col, family: UI_SANS },
@@ -1727,15 +1989,15 @@ export class StellarEvoModal {
       }
 
       // Mark Red Clump midpoint & WD start
-      const rcPt = tr.points.find((p) => p.phase === 'red_clump');
-      if (rcPt) {
+      const rcPt = tr.points.find((p) => p && p.phase === 'red_clump');
+      if (rcPt && isFinitePoint(rcPt.log10_teff, rcPt.log10_lum)) {
         ctx.fillStyle = t.rose;
         ctx.beginPath();
         ctx.arc(toX(rcPt.log10_teff), toY(rcPt.log10_lum), 3.0, 0, Math.PI * 2);
         ctx.fill();
       }
-      const wdPt = tr.points.find((p) => p.phase === 'white_dwarf');
-      if (wdPt) {
+      const wdPt = tr.points.find((p) => p && p.phase === 'white_dwarf');
+      if (wdPt && isFinitePoint(wdPt.log10_teff, wdPt.log10_lum)) {
         ctx.fillStyle = t.teal;
         ctx.beginPath();
         ctx.arc(toX(wdPt.log10_teff), toY(wdPt.log10_lum), 2.8, 0, Math.PI * 2);
@@ -1744,13 +2006,18 @@ export class StellarEvoModal {
     });
 
     // Highlight active target track with bold white/accent glow
+    const targetPts = Array.isArray(d.target_track?.points) ? d.target_track.points : [];
     ctx.save();
     ctx.strokeStyle = t.text;
     ctx.lineWidth = 2.6;
     ctx.setLineDash([6, 3]);
-    for (let i = 1; i < d.target_track.points.length; i++) {
-      const a = d.target_track.points[i - 1];
-      const b = d.target_track.points[i];
+    for (let i = 1; i < targetPts.length; i++) {
+      const a = targetPts[i - 1];
+      const b = targetPts[i];
+      if (!a || !b) continue;
+      if (!isFinitePoint(a.log10_teff, a.log10_lum) || !isFinitePoint(b.log10_teff, b.log10_lum)) {
+        continue;
+      }
       if (a.phase !== 'white_dwarf' && b.phase === 'white_dwarf') continue;
       ctx.beginPath();
       ctx.moveTo(toX(a.log10_teff), toY(a.log10_lum));
@@ -1810,7 +2077,7 @@ export class StellarEvoModal {
   // ==========================================================================
   private drawEvolutionCanvas(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.evolutionCanvas) return;
     const setup = setupHiDpiCanvas(this.evolutionCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1822,8 +2089,16 @@ export class StellarEvoModal {
     const pad = { l: 54, r: 54, t: 18, b: 36 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
-    const pts = d.target_track.points.filter((p) => p.phase !== 'white_dwarf');
+    const rawPts = Array.isArray(d.target_track?.points) ? d.target_track.points : [];
+    const pts = rawPts.filter(
+      (p) =>
+        p &&
+        p.phase !== 'white_dwarf' &&
+        Number.isFinite(p.radius_rsun) &&
+        Number.isFinite(p.log10_teff),
+    );
     if (pts.length < 2) return;
 
     const logRMin = -0.6;
@@ -1940,7 +2215,7 @@ export class StellarEvoModal {
   // ==========================================================================
   private drawLifetimeCanvas(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.lifetimeCanvas) return;
     const setup = setupHiDpiCanvas(this.lifetimeCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1952,13 +2227,14 @@ export class StellarEvoModal {
     const pad = { l: 54, r: 22, t: 18, b: 36 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const lmMin = Math.log10(0.15);
     const lmMax = Math.log10(60.0);
     const ltMin = -2.6; // ~2.5 Myr
     const ltMax = 3.2;  // ~1600 Gyr
 
-    const toX = (m: number) => pad.l + ((Math.log10(m) - lmMin) / (lmMax - lmMin)) * pw;
+    const toX = (m: number) => pad.l + ((Math.log10(Math.max(1e-3, m)) - lmMin) / (lmMax - lmMin)) * pw;
     const toY = (tau: number) => pad.t + ((ltMax - Math.log10(Math.max(1e-3, tau))) / (ltMax - ltMin)) * ph;
 
     // Grid
@@ -2003,46 +2279,62 @@ export class StellarEvoModal {
     });
 
     // Active cluster age line
-    const yAge = toY(d.age_gyr);
-    ctx.save();
-    ctx.strokeStyle = t.accent;
-    ctx.lineWidth = 1.3;
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(pad.l, yAge);
-    ctx.lineTo(pad.l + pw, yAge);
-    ctx.stroke();
-    ctx.restore();
+    if (Number.isFinite(d.age_gyr) && d.age_gyr > 0) {
+      const yAge = toY(d.age_gyr);
+      ctx.save();
+      ctx.strokeStyle = t.accent;
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(pad.l, yAge);
+      ctx.lineTo(pad.l + pw, yAge);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // tau_MS(M) curve
     ctx.strokeStyle = t.emerald;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    d.mass_lifetime_curve.forEach((pt, idx) => {
+    let lifeStarted = false;
+    for (const pt of Array.isArray(d.mass_lifetime_curve) ? d.mass_lifetime_curve : []) {
+      if (!pt || !isFinitePoint(pt.mass_msun, pt.tau_ms_gyr) || pt.mass_msun <= 0 || pt.tau_ms_gyr <= 0) {
+        continue;
+      }
       const x = toX(pt.mass_msun);
       const y = toY(pt.tau_ms_gyr);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!lifeStarted) {
+        ctx.moveTo(x, y);
+        lifeStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Turnoff intersection dot
-    const tox = toX(d.turnoff_mass_msun);
-    const toy = toY(d.age_gyr);
-    ctx.fillStyle = t.accent;
-    ctx.strokeStyle = t.panelBg;
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.arc(tox, toy, 4.8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    drawMathText(
-      ctx,
-      `M_{TO} = ${d.turnoff_mass_msun.toFixed(2)} M_{⊙}`,
-      Math.min(pad.l + pw - 90, tox + 7),
-      toy - 7,
-      { size: 9.8, weight: 600, color: t.accent, family: UI_SANS },
-    );
+    if (
+      isFinitePoint(d.turnoff_mass_msun, d.age_gyr) &&
+      d.turnoff_mass_msun > 0 &&
+      d.age_gyr > 0
+    ) {
+      const tox = toX(d.turnoff_mass_msun);
+      const toy = toY(d.age_gyr);
+      ctx.fillStyle = t.accent;
+      ctx.strokeStyle = t.panelBg;
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(tox, toy, 4.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      drawMathText(
+        ctx,
+        `M_{TO} = ${safeFixed(d.turnoff_mass_msun, 2)} M_{⊙}`,
+        Math.min(pad.l + pw - 90, tox + 7),
+        toy - 7,
+        { size: 9.8, weight: 600, color: t.accent, family: UI_SANS },
+      );
+    }
 
     ctx.restore();
 
@@ -2086,7 +2378,7 @@ export class StellarEvoModal {
   // ==========================================================================
   private drawDeltaPiCanvas(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.dpiCanvas || !d.asteroseismology?.star) return;
     const setup = setupHiDpiCanvas(this.dpiCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2098,6 +2390,7 @@ export class StellarEvoModal {
     const pad = { l: 58, r: 22, t: 22, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     const xMin = 0.0;
     const xMax = 20.0; // Delta_nu (uHz)
@@ -2163,8 +2456,11 @@ export class StellarEvoModal {
     });
 
     // Kepler Bedding+11 / Mosser+14 benchmark giants
-    const giants = this.benchmarks?.seismic_giants ?? [];
+    const giants = Array.isArray(this.benchmarks?.seismic_giants)
+      ? this.benchmarks.seismic_giants
+      : [];
     for (const g of giants) {
+      if (!g || !isFinitePoint(g.delta_nu_uhz, g.delta_pi1_s)) continue;
       const gx = toX(g.delta_nu_uhz);
       const gy = toY(g.delta_pi1_s);
       ctx.beginPath();
@@ -2182,17 +2478,23 @@ export class StellarEvoModal {
     }
 
     // Model RGB & RC loci
-    const drawLocus = (pts: Array<[number, number]>, color: string) => {
-      if (pts.length < 2) return;
+    const drawLocus = (pts: Array<[number, number]> | undefined, color: string) => {
+      if (!Array.isArray(pts) || pts.length < 2) return;
       ctx.strokeStyle = color;
       ctx.lineWidth = 2.4;
       ctx.beginPath();
-      pts.forEach(([dnu, dpi], idx) => {
-        const x = toX(dnu);
-        const y = toY(dpi);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+      let started = false;
+      for (const pair of pts) {
+        if (!Array.isArray(pair) || !isFinitePoint(pair[0], pair[1])) continue;
+        const x = toX(pair[0]);
+        const y = toY(pair[1]);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
     };
     drawLocus(d.asteroseismology.rgb_locus, t.orange);
@@ -2200,7 +2502,12 @@ export class StellarEvoModal {
 
     // Active target star highlight (if giant / subgiant inside window)
     const st = d.asteroseismology.star;
-    if (st.has_mixed_modes && st.delta_nu_uhz <= xMax && st.delta_pi1_s >= yMin) {
+    if (
+      st.has_mixed_modes &&
+      isFinitePoint(st.delta_nu_uhz, st.delta_pi1_s) &&
+      st.delta_nu_uhz <= xMax &&
+      st.delta_pi1_s >= yMin
+    ) {
       const sx = toX(st.delta_nu_uhz);
       const sy = toY(st.delta_pi1_s);
       ctx.fillStyle = t.accent;
@@ -2212,7 +2519,7 @@ export class StellarEvoModal {
       ctx.stroke();
       drawMathText(
         ctx,
-        `Active Target (${st.delta_pi1_s.toFixed(0)} s)`,
+        `Active Target (${safeFixed(st.delta_pi1_s, 0)} s)`,
         Math.min(pad.l + pw - 115, sx + 10),
         Math.max(pad.t + 20, sy - 8),
         { size: 10.8, weight: 700, color: t.accent, family: UI_SANS },
@@ -2220,7 +2527,7 @@ export class StellarEvoModal {
     } else {
       drawMathText(
         ctx,
-        `Active target (${st.phase_label}): Δν = ${st.delta_nu_uhz.toFixed(1)} μHz (pure acoustic MS regime)`,
+        `Active target (${st.phase_label ?? ''}): Δν = ${safeFixed(st.delta_nu_uhz, 1)} μHz (pure acoustic MS regime)`,
         pad.l + 12,
         toY(182),
         { size: 10.2, weight: 600, color: t.cyan, family: UI_SANS },
@@ -2273,7 +2580,7 @@ export class StellarEvoModal {
   // ==========================================================================
   private drawPsdCanvas(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.psdCanvas || !d.asteroseismology?.star) return;
     const setup = setupHiDpiCanvas(this.psdCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2285,23 +2592,34 @@ export class StellarEvoModal {
     const pad = { l: 58, r: 22, t: 24, b: 44 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
-    const psd = d.asteroseismology.psd;
+    const rawPsd = Array.isArray(d.asteroseismology.psd) ? d.asteroseismology.psd : [];
+    const psd = rawPsd.filter(
+      (pt) =>
+        pt &&
+        Number.isFinite(pt.freq_uhz) &&
+        Number.isFinite(pt.psd_total) &&
+        Number.isFinite(pt.psd_background),
+    );
     if (psd.length < 4) return;
     const st = d.asteroseismology.star;
 
     const fMin = psd[0].freq_uhz;
     const fMax = psd[psd.length - 1].freq_uhz;
+    if (!Number.isFinite(fMin) || !Number.isFinite(fMax) || fMax <= fMin) return;
     let minLogP = Infinity;
     let maxLogP = -Infinity;
     for (const pt of psd) {
       const lp = Math.log10(Math.max(1e-6, pt.psd_total));
       const lb = Math.log10(Math.max(1e-6, pt.psd_background));
-      if (lb < minLogP) minLogP = lb;
-      if (lp > maxLogP) maxLogP = lp;
+      if (Number.isFinite(lb) && lb < minLogP) minLogP = lb;
+      if (Number.isFinite(lp) && lp > maxLogP) maxLogP = lp;
     }
-    const yMin = Math.floor((minLogP - 0.25) * 2) / 2;
-    const yMax = Math.ceil((maxLogP + 0.45) * 2) / 2;
+    if (!Number.isFinite(minLogP) || !Number.isFinite(maxLogP)) return;
+    const yMin = Math.max(-10, Math.floor((minLogP - 0.25) * 2) / 2);
+    const yMax = Math.min(20, Math.ceil((maxLogP + 0.45) * 2) / 2);
+    if (yMax <= yMin) return;
 
     const toX = (f: number) => pad.l + ((f - fMin) / Math.max(1e-6, fMax - fMin)) * pw;
     const toY = (p: number) =>
@@ -2333,22 +2651,24 @@ export class StellarEvoModal {
     ctx.clip();
 
     // nu_max vertical marker
-    const xNuMax = toX(st.nu_max_uhz);
-    ctx.save();
-    ctx.strokeStyle = t.accent;
-    ctx.lineWidth = 1.4;
-    ctx.setLineDash([4, 4]);
-    ctx.beginPath();
-    ctx.moveTo(xNuMax, pad.t);
-    ctx.lineTo(xNuMax, pad.t + ph);
-    ctx.stroke();
-    ctx.restore();
-    drawMathText(ctx, `ν_{max} = ${st.nu_max_uhz.toFixed(1)} μHz`, xNuMax + 6, pad.t + 14, {
-      size: 10.2,
-      weight: 600,
-      color: t.accent,
-      family: UI_SANS,
-    });
+    if (Number.isFinite(st.nu_max_uhz)) {
+      const xNuMax = toX(st.nu_max_uhz);
+      ctx.save();
+      ctx.strokeStyle = t.accent;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      ctx.moveTo(xNuMax, pad.t);
+      ctx.lineTo(xNuMax, pad.t + ph);
+      ctx.stroke();
+      ctx.restore();
+      drawMathText(ctx, `ν_{max} = ${safeFixed(st.nu_max_uhz, 1)} μHz`, xNuMax + 6, pad.t + 14, {
+        size: 10.2,
+        weight: 600,
+        color: t.accent,
+        family: UI_SANS,
+      });
+    }
 
     // Filled area under total PSD
     ctx.fillStyle = t.isLight ? 'rgba(3, 105, 161, 0.10)' : 'rgba(56, 189, 248, 0.12)';
@@ -2389,8 +2709,16 @@ export class StellarEvoModal {
     ctx.stroke();
 
     // Color-coded mode degree ticks at top of peaks (l = 0, 1, 2)
-    for (const pk of d.asteroseismology.mode_peaks) {
-      if (pk.amplitude < 0.04 * (d.asteroseismology.mode_peaks[0]?.amplitude || 1)) {
+    const modePeaks = Array.isArray(d.asteroseismology.mode_peaks)
+      ? d.asteroseismology.mode_peaks
+      : [];
+    const peakRefAmp =
+      Number.isFinite(modePeaks[0]?.amplitude) && modePeaks[0].amplitude > 0
+        ? modePeaks[0].amplitude
+        : 1;
+    for (const pk of modePeaks) {
+      if (!pk || !isFinitePoint(pk.freq_uhz, pk.amplitude)) continue;
+      if (pk.amplitude < 0.04 * peakRefAmp) {
         continue;
       }
       const px = toX(pk.freq_uhz);
@@ -2406,10 +2734,13 @@ export class StellarEvoModal {
     }
 
     // Delta_nu spacing bracket near central radial orders (offset right of nu_max for clean separation)
-    const l0Peaks = d.asteroseismology.mode_peaks
-      .filter((p) => p.degree_l === 0)
+    const l0Peaks = modePeaks
+      .filter((p) => p && p.degree_l === 0 && Number.isFinite(p.freq_uhz))
       .sort((a, b) => a.freq_uhz - b.freq_uhz);
-    const rightIdx = l0Peaks.findIndex((p) => p.freq_uhz > st.nu_max_uhz + 0.15 * st.delta_nu_uhz);
+    const rightIdx =
+      Number.isFinite(st.nu_max_uhz) && Number.isFinite(st.delta_nu_uhz)
+        ? l0Peaks.findIndex((p) => p.freq_uhz > st.nu_max_uhz + 0.15 * st.delta_nu_uhz)
+        : -1;
     if (rightIdx >= 0 && rightIdx + 1 < l0Peaks.length) {
       const pA = l0Peaks[rightIdx];
       const pB = l0Peaks[rightIdx + 1];
@@ -2424,7 +2755,7 @@ export class StellarEvoModal {
       ctx.lineTo(x2, by);
       ctx.lineTo(x2, by + 5);
       ctx.stroke();
-      drawMathText(ctx, `Δν = ${st.delta_nu_uhz.toFixed(2)} μHz`, 0.5 * (x1 + x2), by - 5, {
+      drawMathText(ctx, `Δν = ${safeFixed(st.delta_nu_uhz, 2)} μHz`, 0.5 * (x1 + x2), by - 5, {
         align: 'center',
         baseline: 'bottom',
         size: 9.8,
