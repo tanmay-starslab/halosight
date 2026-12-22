@@ -226,9 +226,13 @@ function makeScatterResponse(overrides: Record<string, unknown> = {}) {
 }
 
 async function flushMicrotasks(ticks = 4): Promise<void> {
-  for (let i = 0; i < ticks; i += 1) {
+  const turns = Math.max(4, ticks);
+  for (let i = 0; i < turns; i += 1) {
     await Promise.resolve();
+    await Promise.resolve();
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
   }
+  await Promise.resolve();
 }
 
 describe('ScaleLadderModal hardening', () => {
