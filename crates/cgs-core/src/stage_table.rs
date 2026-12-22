@@ -52,11 +52,17 @@ pub struct StageTable {
 }
 
 fn load(meta: &str, gz: &[u8]) -> Result<StageTable, String> {
-    let meta: serde_json::Value = serde_json::from_str(meta).map_err(|e| format!("stage table meta: {e}"))?;
+    let meta: serde_json::Value =
+        serde_json::from_str(meta).map_err(|e| format!("stage table meta: {e}"))?;
     let mut elements = Vec::new();
     let mut rows = 0usize;
-    for e in meta["elements"].as_array().ok_or("stage table meta: no elements")? {
-        let symbol = e["symbol"].as_str().ok_or("stage table meta: element without a symbol")?;
+    for e in meta["elements"]
+        .as_array()
+        .ok_or("stage table meta: no elements")?
+    {
+        let symbol = e["symbol"]
+            .as_str()
+            .ok_or("stage table meta: element without a symbol")?;
         let stages = match e["stages"].as_u64() {
             Some(n @ 1..=255) => n as u8,
             _ => return Err(format!("stage table meta: bad stage count for {symbol}")),
@@ -72,10 +78,20 @@ fn load(meta: &str, gz: &[u8]) -> Result<StageTable, String> {
         .read_to_end(&mut data)
         .map_err(|e| format!("stage table: {e}"))?;
     if rows == 0 || data.len() != rows * ROW_LEN {
-        return Err(format!("stage table: {} bytes for {rows} rows of {ROW_LEN}", data.len()));
+        return Err(format!(
+            "stage table: {} bytes for {rows} rows of {ROW_LEN}",
+            data.len()
+        ));
     }
-    let source = meta["source"].as_str().ok_or("stage table meta: no source")?.to_string();
-    Ok(StageTable { elements, data, source })
+    let source = meta["source"]
+        .as_str()
+        .ok_or("stage table meta: no source")?
+        .to_string();
+    Ok(StageTable {
+        elements,
+        data,
+        source,
+    })
 }
 
 /// The embedded table, decompressed on first use and kept for the life of the process.
@@ -108,7 +124,14 @@ impl StageTable {
     /// `log10` of the stage fraction at `(log10 nH [cm^-3], log10 Z/Zsun, log10 T [K], z)`.
     /// `f64::NEG_INFINITY` below the table floor of -12.
     #[inline]
-    pub fn log10_fraction(&self, row: StageRow, log_nh: f64, log_z_sun: f64, log_t: f64, redshift: f64) -> f64 {
+    pub fn log10_fraction(
+        &self,
+        row: StageRow,
+        log_nh: f64,
+        log_z_sun: f64,
+        log_t: f64,
+        redshift: f64,
+    ) -> f64 {
         InterpCoords4D::from_log(log_nh, log_z_sun, log_t, redshift)
             .eval_log10_fraction_in(&self.data, row.0)
             .unwrap_or(f64::NEG_INFINITY)
@@ -117,7 +140,14 @@ impl StageTable {
     /// Stage fraction in `[0, 1]` at `(n_H [cm^-3], T [K], Z [Zsun], z)`.
     /// `0.0` for a non-finite or non-positive `n_H` or `T`.
     #[inline]
-    pub fn fraction(&self, row: StageRow, n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> f64 {
+    pub fn fraction(
+        &self,
+        row: StageRow,
+        n_h_cm3: f64,
+        temp_k: f64,
+        metallicity_zsun: f64,
+        redshift: f64,
+    ) -> f64 {
         InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift)
             .map_or(0.0, |c| c.eval_fraction_in(&self.data, row.0))
     }
@@ -159,10 +189,20 @@ mod tests {
         assert_eq!(first("H2", 1), Some(3));
         assert_eq!(first("He", 1), Some(4));
         assert_eq!(first("He", 3), Some(6));
-        for (el, st) in [("H", 3), ("H", 0), ("He", 4), ("H2", 2), ("Li", 1), ("h", 1)] {
+        for (el, st) in [
+            ("H", 3),
+            ("H", 0),
+            ("He", 4),
+            ("H2", 2),
+            ("Li", 1),
+            ("h", 1),
+        ] {
             assert_eq!(t.row(el, st), None, "{el} {st}");
         }
-        assert_eq!(t.elements().collect::<Vec<_>>(), [("H", 2), ("H2", 1), ("He", 3)]);
+        assert_eq!(
+            t.elements().collect::<Vec<_>>(),
+            [("H", 2), ("H2", 1), ("He", 3)]
+        );
     }
 
     #[test]
@@ -175,8 +215,16 @@ mod tests {
         assert!(load(&meta(one), b"not gzip").is_err());
         assert!(load(&meta("[]"), &gz(&[])).is_err());
         assert!(load(&meta(r#"[{"symbol": "H", "stages": 0}]"#), &gz(&[])).is_err());
-        assert!(load(&meta(r#"[{"symbol": "H", "stages": 1}, {"symbol": "H", "stages": 1}]"#), &gz(&vec![0u8; 2 * ROW_LEN])).is_err());
-        assert!(load(r#"{"elements": [{"symbol": "H", "stages": 1}]}"#, &gz(&vec![0u8; ROW_LEN])).is_err());
+        assert!(load(
+            &meta(r#"[{"symbol": "H", "stages": 1}, {"symbol": "H", "stages": 1}]"#),
+            &gz(&vec![0u8; 2 * ROW_LEN])
+        )
+        .is_err());
+        assert!(load(
+            r#"{"elements": [{"symbol": "H", "stages": 1}]}"#,
+            &gz(&vec![0u8; ROW_LEN])
+        )
+        .is_err());
         assert!(load("{", &gz(&vec![0u8; ROW_LEN])).is_err());
     }
 }
