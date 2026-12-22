@@ -497,6 +497,14 @@ describe('BlazarNeutrinoModal hardening', () => {
                 },
               ],
               bibtex_refs: [{ key: xss, citation: xss, bibtex: '' }],
+              sensitivities: [
+                {
+                  id: 'fermi_lat',
+                  label: 'Fermi-LAT',
+                  channel: 'gamma',
+                  points: [null, { freq_hz: 1e23, energy_gev: 1e2, nu_fnu_cgs: 1e-12 }] as unknown as [],
+                },
+              ],
             }),
           );
         }
@@ -547,7 +555,23 @@ describe('BlazarNeutrinoModal hardening', () => {
               baryonic_loading_xi_p: Number.NaN,
             },
             doppler_curve: [{ theta_deg: Number.NaN, delta_d: Number.NaN, flux_boost_rel: 0, apparent_beta_app: Number.POSITIVE_INFINITY }],
-            sensitivities: [{ id: 'fermi_lat', label: 'Fermi-LAT', channel: 'gamma', points: [] }],
+            sensitivities: [
+              {
+                id: 'fermi_lat',
+                label: 'Fermi-LAT',
+                channel: 'gamma',
+                points: [null] as unknown as [],
+              },
+              {
+                id: 'icecube_10yr',
+                label: 'IceCube 10yr',
+                channel: 'neutrino',
+                points: [
+                  null,
+                  { freq_hz: 1e26, energy_gev: 1e4, nu_fnu_cgs: 1e-11 },
+                ] as unknown as [],
+              },
+            ],
             neutrino_spectrum: [{ energy_gev: -1, energy_ev: 0, e2_phi_all_cgs: Number.NaN, e2_phi_numu_cgs: Number.NaN, e2_phi_pgamma_all_cgs: 0, e2_phi_pp_all_cgs: 0, a_eff_m2: -5, dn_dlog10e_per_yr: Number.NaN, diffuse_flux_all_cgs: 0 }],
             sequence_track: [{ log10_nu_sync_pk_hz: Number.NaN, log10_l_pk_median_erg_s: Number.NaN, log10_l_pk_lo_erg_s: Number.NaN, log10_l_pk_hi_erg_s: Number.NaN }],
             sequence_catalog: [{ id: 'x', name: 'bad', blazar_class: 'IBL', redshift: 0, log10_nu_sync_pk_hz: Number.NaN, log10_nu_l_nu_sync_erg_s: Number.NaN, compton_dominance: 0, icecube_candidate: true, reference: '' }],
@@ -613,7 +637,24 @@ describe('BlazarNeutrinoModal hardening', () => {
         assert.equal(modal.el.querySelectorAll('script').length, 0);
         assert.equal((window as unknown as { __xss?: unknown }).__xss, undefined);
 
-        // Malformed analysis response reports safe error status
+        // Direct draw-loop guard check on unnormalized sensitivity points: [null]
+        const modalInternal = modal as unknown as {
+          data: { sensitivities: Array<{ id: string; label: string; channel: string; points: unknown[] }> } | null;
+          drawUnifiedSed(): void;
+          drawNeutrinoSpectrum(): void;
+        };
+        if (modalInternal.data) {
+          modalInternal.data.sensitivities = [
+            { id: 'fermi_lat', label: 'Fermi-LAT', channel: 'gamma', points: [null] },
+            { id: 'icecube_10yr', label: 'IceCube 10yr', channel: 'neutrino', points: [null] },
+          ];
+          assert.doesNotThrow(() => {
+            modalInternal.drawUnifiedSed();
+            modalInternal.drawNeutrinoSpectrum();
+          });
+        }
+
+        // Malformed analysis response reports safe error status (with control chars stripped)
         mode = 'malformed';
         const fresh = new BlazarNeutrinoModal();
         document.body.appendChild(fresh.el);
@@ -622,6 +663,14 @@ describe('BlazarNeutrinoModal hardening', () => {
           await flushAsync(25);
           const statusText = fresh.el.querySelector('[data-slot="status"]')?.textContent ?? '';
           assert.match(statusText, /Malformed analysis response/);
+
+          // Control-character error message sanitization
+          globalThis.fetch = async () => {
+            throw new Error(`bad\u0000\u001f\u007ferror`);
+          };
+          await (fresh as unknown as { fetchAnalysis(): Promise<void> }).fetchAnalysis();
+          const ctrlStatus = fresh.el.querySelector('[data-slot="status"]')?.textContent ?? '';
+          assert.equal(ctrlStatus, 'Error: bad error');
         } finally {
           fresh.destroy();
           fresh.el.remove();

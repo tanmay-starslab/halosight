@@ -1,5 +1,5 @@
 import '../styles/agent-dashboard.css';
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { sanitizeExportFilename, triggerBlobDownload } from '../lib/exportUtils';
 import { escapeHtml } from '../utils/mathFormat';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { detectLocalAiProviders, type DetectedAiProviders } from '../lib/aiAuth';
@@ -3829,10 +3829,7 @@ export class AgentDashboardModal {
       typeof art.mime_type === 'string' && art.mime_type.trim()
         ? art.mime_type.trim()
         : 'text/plain';
-    const safeName =
-      typeof art.name === 'string' && art.name.trim()
-        ? art.name.replace(/[\u0000-\u001f\u007f/\\]+/g, '_').trim() || 'artifact.txt'
-        : 'artifact.txt';
+    const safeName = sanitizeExportFilename(art.name, 'artifact.txt');
     const blob = new Blob([typeof art.content === 'string' ? art.content : ''], {
       type: safeMime,
     });

@@ -7,7 +7,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
-import { downloadTextFile } from '../lib/exportUtils';
+import { downloadTextFile, sanitizeExportFilename } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci, safeFixed, safeLog10Fixed } from '../utils/safeFormat';
@@ -317,9 +317,28 @@ function finiteMax<T>(items: readonly T[], selector: (item: T) => number, floor:
   return max;
 }
 
+/** Collapse ASCII control characters (`0x00–0x1f`, `0x7f`) into single spaces. */
+function stripControlCharsToSpace(raw: string): string {
+  let out = '';
+  let inRun = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      if (!inRun) {
+        out += ' ';
+        inRun = true;
+      }
+    } else {
+      out += raw[i];
+      inRun = false;
+    }
+  }
+  return out;
+}
+
 function safeErrorMessage(err: unknown): string {
   const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : String(err);
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
+  const cleaned = stripControlCharsToSpace(raw).trim();
   if (!cleaned) return 'Unexpected error';
   return cleaned.length > MAX_ERROR_CHARS ? `${cleaned.slice(0, MAX_ERROR_CHARS - 3)}...` : cleaned;
 }
@@ -334,9 +353,14 @@ function normalizeTabId(value: unknown): BlazarTabId | null {
   return VALID_TAB_IDS.has(value as BlazarTabId) ? (value as BlazarTabId) : null;
 }
 
-function sanitizeDownloadFilename(raw: string, fallback: string): string {
-  const base = raw.replace(/[\u0000-\u001f\u007f/\\]+/g, '_').trim();
-  return base || fallback;
+function normalizeSensitivities(raw: unknown): InstrumentSensitivitySeries[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(isRecord).map((s) => ({
+    ...(s as unknown as InstrumentSensitivitySeries),
+    points: Array.isArray(s.points)
+      ? (s.points.filter(isRecord) as unknown as SensitivityCurvePoint[])
+      : [],
+  }));
 }
 
 function normalizeBenchmarksBundle(raw: unknown): BlazarBenchmarksBundle | null {
@@ -352,9 +376,7 @@ function normalizeBenchmarksBundle(raw: unknown): BlazarBenchmarksBundle | null 
     neutrino_obs_points: Array.isArray(raw.neutrino_obs_points)
       ? (raw.neutrino_obs_points.filter(isRecord) as unknown as NeutrinoObsPoint[])
       : [],
-    sensitivities: Array.isArray(raw.sensitivities)
-      ? (raw.sensitivities.filter(isRecord) as unknown as InstrumentSensitivitySeries[])
-      : [],
+    sensitivities: normalizeSensitivities(raw.sensitivities),
     bibtex_refs: Array.isArray(raw.bibtex_refs)
       ? (raw.bibtex_refs.filter(isRecord) as unknown as BlazarBibtexRef[])
       : [],
@@ -428,9 +450,7 @@ function normalizeBlazarResult(raw: unknown): BlazarNeutrinoResult | null {
     ebl_horizon: Array.isArray(raw.ebl_horizon)
       ? (raw.ebl_horizon.filter(isRecord) as unknown as EblHorizonPoint[])
       : [],
-    sensitivities: Array.isArray(raw.sensitivities)
-      ? (raw.sensitivities.filter(isRecord) as unknown as InstrumentSensitivitySeries[])
-      : [],
+    sensitivities: normalizeSensitivities(raw.sensitivities),
     neutrino_obs_points: Array.isArray(raw.neutrino_obs_points)
       ? (raw.neutrino_obs_points.filter(isRecord) as unknown as NeutrinoObsPoint[])
       : [],
@@ -1400,7 +1420,7 @@ export class BlazarNeutrinoModal {
         throw new Error('Malformed export response');
       }
       const ext = format === 'latex' ? 'tex' : format === 'bibtex' ? 'bib' : 'csv';
-      const filename = sanitizeDownloadFilename(raw.filename, `blazar-neutrino.${ext}`);
+      const filename = sanitizeExportFilename(raw.filename, `blazar-neutrino.${ext}`);
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
@@ -1619,7 +1639,7 @@ export class BlazarNeutrinoModal {
         ctx.beginPath();
         let started = false;
         for (const p of s.points) {
-          if (!Number.isFinite(p.freq_hz) || !Number.isFinite(p.nu_fnu_cgs)) continue;
+          if (!isRecord(p) || !Number.isFinite(p.freq_hz) || !Number.isFinite(p.nu_fnu_cgs)) continue;
           const x = xOf(Math.log10(Math.max(1, p.freq_hz)));
           const y = yOf(Math.log10(Math.max(1e-30, p.nu_fnu_cgs)));
           if (!started) {
@@ -1633,7 +1653,7 @@ export class BlazarNeutrinoModal {
         ctx.setLineDash([]);
         if (started) {
           const midPt = s.points[Math.floor(s.points.length / 2)];
-          if (midPt && Number.isFinite(midPt.freq_hz) && Number.isFinite(midPt.nu_fnu_cgs)) {
+          if (isRecord(midPt) && Number.isFinite(midPt.freq_hz) && Number.isFinite(midPt.nu_fnu_cgs)) {
             ctx.fillStyle = col;
             ctx.font = `600 9.5px ${UI_SANS}`;
             ctx.textAlign = 'center';
@@ -2114,7 +2134,12 @@ export class BlazarNeutrinoModal {
       ctx.beginPath();
       let icStarted = false;
       for (const p of icSens.points) {
-        if (!Number.isFinite(p.energy_gev) || p.energy_gev <= 0 || !Number.isFinite(p.nu_fnu_cgs)) {
+        if (
+          !isRecord(p) ||
+          !Number.isFinite(p.energy_gev) ||
+          p.energy_gev <= 0 ||
+          !Number.isFinite(p.nu_fnu_cgs)
+        ) {
           icStarted = false;
           continue;
         }
