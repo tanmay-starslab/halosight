@@ -127,6 +127,20 @@ describe('LinePicker popover', () => {
     });
   });
 
+  it('says when none of the picked lines is in this data and lets that line be unchecked', async () => {
+    await withDom(({ document }) => {
+      const picker = new LinePicker({ onChange: () => {} });
+      document.body.appendChild(picker.el);
+      picker.setLines(buildPickerLines(ENGINE, SPECTRA_LINE_CATALOG), 0);
+      picker.setSelection(['MgX_610']);
+      // The wording is short on purpose: a longer one was cut off with an ellipsis in the 348 px popover.
+      assert.equal(picker.el.querySelector('[data-lp="status"]')?.textContent, 'None here, all 16 shown');
+      assert.equal(box(picker.el, 'MgX_610').checked, true);
+      assert.equal(box(picker.el, 'MgX_610').disabled, false);
+      picker.destroy();
+    });
+  });
+
   it('starts from an empty search and the full list when reopened', async () => {
     await withDom(({ document, window }) => {
       const picker = new LinePicker({ onChange: () => {} });

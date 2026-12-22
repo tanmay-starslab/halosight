@@ -275,7 +275,8 @@ export class LinePicker {
       picked.size === 0
         ? `All ${drawable.length} shown`
         : shown === 0
-          ? `None picked here, all ${drawable.length} shown`
+          ? // Kept short: the status has about 145 px beside the group toggle and "Show all".
+            `None here, all ${drawable.length} shown`
           : `${shown} of ${drawable.length} shown`;
     this.clearBtn.disabled = picked.size === 0;
 
