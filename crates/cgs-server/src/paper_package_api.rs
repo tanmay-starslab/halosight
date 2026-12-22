@@ -37,7 +37,38 @@ const MAX_LATEX_TABLE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_REPRODUCE_SCRIPT_BYTES: usize = 1024 * 1024;
 const MAX_CITATIONS_BIBTEX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SESSION_METADATA_BYTES: usize = 2 * 1024 * 1024;
+const MAX_METADATA_FIELD_BYTES: usize = 1024;
+const MAX_TABLE_TITLE_BYTES: usize = 4096;
+const MAX_TABLE_COLUMN_NAME_BYTES: usize = 256;
+const MAX_ACTIVE_TOOLKITS: usize = 256;
+const MAX_TOOLKIT_NAME_BYTES: usize = 128;
+const MAX_SESSION_METADATA_DEPTH: usize = 64;
+const MAX_PROVENANCE_JSON_BYTES: usize = MAX_SESSION_METADATA_BYTES + 1024 * 1024;
+const MIN_PNG_BYTES: usize = 33; // 8-byte signature + 4-byte length + "IHDR" + 13-byte payload + 4-byte CRC
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+#[derive(Debug)]
+enum PackageError {
+    BadRequest(String),
+    PayloadTooLarge(String),
+    Internal(String),
+}
+
+impl PackageError {
+    fn into_parts(self) -> (StatusCode, String) {
+        match self {
+            Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+            Self::PayloadTooLarge(msg) => (StatusCode::PAYLOAD_TOO_LARGE, msg),
+            Self::Internal(msg) => (StatusCode::INTERNAL_SERVER_ERROR, msg),
+        }
+    }
+
+    fn into_message(self) -> String {
+        match self {
+            Self::BadRequest(msg) | Self::PayloadTooLarge(msg) | Self::Internal(msg) => msg,
+        }
+    }
+}
 
 pub(crate) fn paper_package_export_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
@@ -222,8 +253,10 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         ));
     }
 
-    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
-    for chunk in cleaned.as_chunks::<4>().0 {
+    let chunks = cleaned.as_chunks::<4>().0;
+    let last_idx = chunks.len() - 1;
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
         for (i, &c) in chunk.iter().enumerate() {
@@ -234,7 +267,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
                 b'+' => 62,
                 b'/' => 63,
                 b'=' => {
-                    if i < 2 || (i == 2 && chunk[3] != b'=') {
+                    if chunk_idx != last_idx || i < 2 || (i == 2 && chunk[3] != b'=') {
                         return Err("Misplaced base64 padding '='".to_string());
                     }
                     pad += 1;
@@ -252,6 +285,209 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         }
     }
     Ok(out)
+}
+
+fn strip_png_data_url_prefix(raw: &str) -> &str {
+    const PREFIX: &str = "data:image/png;base64,";
+    if raw.len() >= PREFIX.len()
+        && raw.is_char_boundary(PREFIX.len())
+        && raw[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    {
+        &raw[PREFIX.len()..]
+    } else {
+        raw
+    }
+}
+
+fn is_valid_png_header(decoded: &[u8]) -> bool {
+    decoded.len() >= MIN_PNG_BYTES
+        && decoded[..PNG_MAGIC.len()] == PNG_MAGIC
+        && decoded[8..12] == [0, 0, 0, 13]
+        && &decoded[12..16] == b"IHDR"
+}
+
+fn skip_doctype(rest: &str) -> Option<&str> {
+    // Caller verified `rest` starts with `<!doctype` (ASCII case-insensitive, 9 bytes).
+    let bytes = rest.as_bytes();
+    let mut i = 9usize;
+    let mut bracket_depth = 0usize;
+    let mut in_quote: Option<u8> = None;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if bracket_depth > 0 && bytes[i..].starts_with(b"<!--") {
+            let after_comment = &rest[i + 4..];
+            let end = after_comment.find("-->")?;
+            i += 4 + end + 3;
+            continue;
+        }
+        if bracket_depth > 0 && bytes[i..].starts_with(b"<?") {
+            let after_pi = &rest[i + 2..];
+            let end = after_pi.find("?>")?;
+            i += 2 + end + 2;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => {
+                if bracket_depth == 0 {
+                    return None;
+                }
+                bracket_depth -= 1;
+            }
+            b'>' if bracket_depth == 0 => return Some(&rest[i + 1..]),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_svg_open_tag_end(after_tag: &str) -> Option<usize> {
+    let bytes = after_tag.as_bytes();
+    let mut in_quote: Option<u8> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => in_quote = Some(b),
+            b'>' => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn has_svg_root(raw: &str) -> bool {
+    if raw.contains('\0') {
+        return false;
+    }
+    let mut rest = raw.trim_start_matches('\u{feff}');
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return false;
+            };
+            rest = &after[end + 2..];
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return false;
+            };
+            rest = &after[end + 3..];
+        } else if rest.len() >= 9
+            && rest.is_char_boundary(9)
+            && rest[..9].eq_ignore_ascii_case("<!doctype")
+        {
+            let Some(after) = skip_doctype(rest) else {
+                return false;
+            };
+            rest = after;
+        } else {
+            break;
+        }
+    }
+    let Some(after_tag) = rest.strip_prefix("<svg") else {
+        return false;
+    };
+    let Some(next) = after_tag.chars().next() else {
+        return false;
+    };
+    if !(next.is_ascii_whitespace() || next == '>' || after_tag.starts_with("/>")) {
+        return false;
+    }
+    let Some(open_end) = find_svg_open_tag_end(after_tag) else {
+        return false;
+    };
+    if open_end > 0 && after_tag.as_bytes()[open_end - 1] == b'/' {
+        return true;
+    }
+    after_tag[open_end + 1..].contains("</svg>")
+}
+
+fn validate_zip_entry_path(path: &str) -> Result<(), PackageError> {
+    if path.is_empty()
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path.contains(['\\', '\0', ':'])
+        || path.chars().any(char::is_control)
+    {
+        return Err(PackageError::BadRequest(format!(
+            "Invalid ZIP entry path '{path}'"
+        )));
+    }
+    for segment in path.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(PackageError::BadRequest(format!(
+                "Unsafe ZIP entry path '{path}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn single_line_sanitized(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c == '\r' || c == '\n' || c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+fn sanitize_metadata_field(
+    raw: Option<String>,
+    field: &str,
+    max_bytes: usize,
+) -> Result<Option<String>, PackageError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > max_bytes {
+        return Err(PackageError::PayloadTooLarge(format!(
+            "{field} exceeds maximum allowed length ({} > {max_bytes} bytes)",
+            trimmed.len()
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn check_json_depth(val: &Value, max_depth: usize) -> Result<(), PackageError> {
+    let mut stack = vec![(val, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > max_depth {
+            return Err(PackageError::BadRequest(format!(
+                "session_metadata exceeds maximum nesting depth ({max_depth})"
+            )));
+        }
+        match node {
+            Value::Array(items) => {
+                for item in items {
+                    stack.push((item, depth + 1));
+                }
+            }
+            Value::Object(map) => {
+                for v in map.values() {
+                    stack.push((v, depth + 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn crc32_ieee(bytes: &[u8]) -> u32 {
@@ -275,31 +511,52 @@ fn escape_xml(raw: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            c if c < '\x20' && !matches!(c, '\t' | '\n' | '\r') => {}
             _ => out.push(ch),
         }
     }
     out
 }
 
-fn escape_latex(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 8);
+fn escape_latex_into(out: &mut String, raw: &str, max_bytes: usize) -> Result<(), PackageError> {
     for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\textbackslash{}"),
-            '{' => out.push_str("\\{"),
-            '}' => out.push_str("\\}"),
-            '$' => out.push_str("\\$"),
-            '&' => out.push_str("\\&"),
-            '#' => out.push_str("\\#"),
-            '%' => out.push_str("\\%"),
-            '_' => out.push_str("\\_"),
-            '^' => out.push_str("\\textasciicircum{}"),
-            '~' => out.push_str("\\textasciitilde{}"),
-            '\n' | '\r' => out.push(' '),
-            _ => out.push(ch),
+        let piece = match ch {
+            '\\' => "\\textbackslash{}",
+            '{' => "\\{",
+            '}' => "\\}",
+            '$' => "\\$",
+            '&' => "\\&",
+            '#' => "\\#",
+            '%' => "\\%",
+            '_' => "\\_",
+            '^' => "\\textasciicircum{}",
+            '~' => "\\textasciitilde{}",
+            '\n' | '\r' => " ",
+            c if c.is_control() => " ",
+            _ => {
+                if out.len() + ch.len_utf8() > max_bytes {
+                    return Err(PackageError::PayloadTooLarge(format!(
+                        "generated latex_table exceeds maximum allowed length ({max_bytes} bytes)"
+                    )));
+                }
+                out.push(ch);
+                continue;
+            }
+        };
+        if out.len() + piece.len() > max_bytes {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "generated latex_table exceeds maximum allowed length ({max_bytes} bytes)"
+            )));
         }
+        out.push_str(piece);
     }
-    out
+    Ok(())
+}
+
+fn escape_latex_bounded(raw: &str, max_bytes: usize) -> Result<String, PackageError> {
+    let mut out = String::with_capacity(raw.len().min(max_bytes).saturating_add(8).min(max_bytes));
+    escape_latex_into(&mut out, raw, max_bytes)?;
+    Ok(out)
 }
 
 fn escape_csv_cell(raw: &str) -> String {
@@ -350,32 +607,50 @@ fn tex_number(f: f64) -> String {
 }
 
 /// TeX cell: non-integer numbers go through [`tex_number`], everything else is escaped text.
-fn json_cell_to_tex(val: &Value) -> String {
+fn json_cell_to_tex(val: &Value, max_bytes: usize) -> Result<String, PackageError> {
     match val {
         Value::Number(n) if !(n.is_i64() || n.is_u64()) => match n.as_f64() {
-            Some(f) if f.is_finite() => tex_number(f),
-            _ => escape_latex(&n.to_string()),
+            Some(f) if f.is_finite() => {
+                let s = tex_number(f);
+                if s.len() > max_bytes {
+                    Err(PackageError::PayloadTooLarge(format!(
+                        "generated latex_table exceeds maximum allowed length ({max_bytes} bytes)"
+                    )))
+                } else {
+                    Ok(s)
+                }
+            }
+            _ => escape_latex_bounded(&n.to_string(), max_bytes),
         },
-        other => escape_latex(&json_cell_to_string(other)),
+        other => escape_latex_bounded(&json_cell_to_string(other), max_bytes),
     }
 }
 
 fn resolve_table_columns(
     explicit_cols: Option<&[String]>,
     rows: &[Map<String, Value>],
-) -> Result<Vec<String>, String> {
+) -> Result<Vec<String>, PackageError> {
     if let Some(cols) = explicit_cols {
         if cols.len() > MAX_TABLE_COLUMNS {
-            return Err(format!(
+            return Err(PackageError::PayloadTooLarge(format!(
                 "table_columns exceeds maximum allowed size ({} > {MAX_TABLE_COLUMNS})",
                 cols.len()
-            ));
+            )));
         }
-        let filtered: Vec<String> = cols
-            .iter()
-            .map(|c| c.trim().to_string())
-            .filter(|c| !c.is_empty())
-            .collect();
+        let mut filtered = Vec::with_capacity(cols.len());
+        for c in cols {
+            let trimmed = c.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() > MAX_TABLE_COLUMN_NAME_BYTES {
+                return Err(PackageError::PayloadTooLarge(format!(
+                    "table_columns entry exceeds maximum allowed length ({} > {MAX_TABLE_COLUMN_NAME_BYTES} bytes)",
+                    trimmed.len()
+                )));
+            }
+            filtered.push(trimmed.to_string());
+        }
         if !filtered.is_empty() {
             return Ok(filtered);
         }
@@ -386,9 +661,15 @@ fn resolve_table_columns(
         for key in row.keys() {
             if !seen.contains(key) {
                 if seen.len() >= MAX_TABLE_COLUMNS {
-                    return Err(format!(
+                    return Err(PackageError::PayloadTooLarge(format!(
                         "inferred table columns exceed maximum allowed size (> {MAX_TABLE_COLUMNS})"
-                    ));
+                    )));
+                }
+                if key.len() > MAX_TABLE_COLUMN_NAME_BYTES {
+                    return Err(PackageError::PayloadTooLarge(format!(
+                        "inferred table column exceeds maximum allowed length ({} > {MAX_TABLE_COLUMN_NAME_BYTES} bytes)",
+                        key.len()
+                    )));
                 }
                 seen.insert(key.clone());
             }
@@ -401,7 +682,7 @@ fn build_csv(
     columns: &[String],
     rows: &[Map<String, Value>],
     obj: &ProvenanceObject,
-) -> Result<String, String> {
+) -> Result<String, PackageError> {
     if columns.is_empty() || rows.is_empty() {
         let mut lines = vec!["parameter,value".to_string()];
         lines.push(format!("object_id,{}", escape_csv_cell(&obj.object_id)));
@@ -417,18 +698,18 @@ fn build_csv(
         }
         let out = format!("{}\r\n", lines.join("\r\n"));
         if out.len() > MAX_CSV_DATA_BYTES {
-            return Err(format!(
+            return Err(PackageError::PayloadTooLarge(format!(
                 "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
-            ));
+            )));
         }
         return Ok(out);
     }
 
     let total_cells = rows.len().saturating_mul(columns.len());
     if total_cells > MAX_TABLE_CELLS {
-        return Err(format!(
+        return Err(PackageError::PayloadTooLarge(format!(
             "table_rows x table_columns exceeds maximum allowed cells ({total_cells} > {MAX_TABLE_CELLS})"
-        ));
+        )));
     }
 
     let mut out = String::new();
@@ -438,9 +719,9 @@ fn build_csv(
         }
         out.push_str(&escape_csv_cell(col));
         if out.len() > MAX_CSV_DATA_BYTES {
-            return Err(format!(
+            return Err(PackageError::PayloadTooLarge(format!(
                 "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
-            ));
+            )));
         }
     }
     out.push_str("\r\n");
@@ -455,16 +736,16 @@ fn build_csv(
                 out.push_str(&escape_csv_cell(&raw));
             }
             if out.len() > MAX_CSV_DATA_BYTES {
-                return Err(format!(
+                return Err(PackageError::PayloadTooLarge(format!(
                     "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
-                ));
+                )));
             }
         }
         out.push_str("\r\n");
         if out.len() > MAX_CSV_DATA_BYTES {
-            return Err(format!(
+            return Err(PackageError::PayloadTooLarge(format!(
                 "generated CSV exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
-            ));
+            )));
         }
     }
     Ok(out)
@@ -475,16 +756,16 @@ fn build_apj_deluxetable(
     columns: &[String],
     rows: &[Map<String, Value>],
     obj: &ProvenanceObject,
-) -> String {
-    let caption = escape_latex(title);
+) -> Result<String, PackageError> {
+    let caption = escape_latex_bounded(title, MAX_LATEX_TABLE_BYTES)?;
     let label_slug = sanitize_slug(&obj.object_id, "halosight");
 
     if columns.is_empty() || rows.is_empty() {
         let mut body_rows = vec![
-            format!("Object ID & {} \\\\", escape_latex(&obj.object_id)),
-            format!("Galaxy / Target & {} \\\\", escape_latex(&obj.galaxy_label)),
-            format!("Astrophysical Scale & {} \\\\", escape_latex(&obj.scale)),
-            format!("Simulation / Survey Suite & {} \\\\", escape_latex(&obj.suite)),
+            format!("Object ID & {} \\\\", escape_latex_bounded(&obj.object_id, MAX_LATEX_TABLE_BYTES)?),
+            format!("Galaxy / Target & {} \\\\", escape_latex_bounded(&obj.galaxy_label, MAX_LATEX_TABLE_BYTES)?),
+            format!("Astrophysical Scale & {} \\\\", escape_latex_bounded(&obj.scale, MAX_LATEX_TABLE_BYTES)?),
+            format!("Simulation / Survey Suite & {} \\\\", escape_latex_bounded(&obj.suite, MAX_LATEX_TABLE_BYTES)?),
             format!("Redshift ($z$) & {:.4} \\\\", obj.redshift),
         ];
         if let Some(b) = obj.b_kpc {
@@ -493,7 +774,7 @@ fn build_apj_deluxetable(
         if let Some(rv) = obj.r_vir_kpc {
             body_rows.push(format!("Virial Radius ($R_{{200c}}$, kpc) & {rv:.1} \\\\"));
         }
-        return format!(
+        let tex = format!(
             "\\begin{{deluxetable*}}{{lr}}\n\
 \\tabletypesize{{\\footnotesize}}\n\
 \\tablewidth{{0pt}}\n\
@@ -506,30 +787,52 @@ fn build_apj_deluxetable(
 \\end{{deluxetable*}}\n",
             body_rows.join("\n")
         );
+        if tex.len() > MAX_LATEX_TABLE_BYTES {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "generated latex_table exceeds maximum allowed length ({MAX_LATEX_TABLE_BYTES} bytes)"
+            )));
+        }
+        return Ok(tex);
     }
 
     // Cap LaTeX display columns to 8 so the deluxetable compiles cleanly on an ApJ two-column page,
     // while keeping all columns intact in tables/data.csv.
     let display_cols: Vec<&String> = columns.iter().take(8).collect();
     let col_spec = format!("l{}", "r".repeat(display_cols.len().saturating_sub(1)));
-    let col_heads = display_cols
-        .iter()
-        .map(|c| format!("\\colhead{{{}}}", escape_latex(c)))
-        .collect::<Vec<_>>()
-        .join(" & ");
+    let mut running_bytes = caption.len();
+    let mut col_head_parts = Vec::with_capacity(display_cols.len());
+    for c in &display_cols {
+        let escaped = escape_latex_bounded(c, MAX_LATEX_TABLE_BYTES.saturating_sub(running_bytes))?;
+        running_bytes = running_bytes.saturating_add(escaped.len() + 14);
+        col_head_parts.push(format!("\\colhead{{{escaped}}}"));
+    }
+    let col_heads = col_head_parts.join(" & ");
 
     let max_tex_rows = 50usize;
     let mut data_lines = Vec::with_capacity(rows.len().min(max_tex_rows));
     for row in rows.iter().take(max_tex_rows) {
-        let cells: Vec<String> = display_cols
-            .iter()
-            .map(|c| {
-                match row.get(*c).map(json_cell_to_tex) {
-                    Some(cell) if !cell.is_empty() => cell,
-                    _ => "\\nodata".to_string(),
+        let mut cells = Vec::with_capacity(display_cols.len());
+        for c in &display_cols {
+            let remaining = MAX_LATEX_TABLE_BYTES.saturating_sub(running_bytes);
+            let cell = match row.get(*c) {
+                Some(val) => {
+                    let rendered = json_cell_to_tex(val, remaining)?;
+                    if rendered.is_empty() {
+                        "\\nodata".to_string()
+                    } else {
+                        rendered
+                    }
                 }
-            })
-            .collect();
+                None => "\\nodata".to_string(),
+            };
+            running_bytes = running_bytes.saturating_add(cell.len() + 4);
+            if running_bytes > MAX_LATEX_TABLE_BYTES {
+                return Err(PackageError::PayloadTooLarge(format!(
+                    "generated latex_table exceeds maximum allowed length ({MAX_LATEX_TABLE_BYTES} bytes)"
+                )));
+            }
+            cells.push(cell);
+        }
         data_lines.push(format!("{} \\\\", cells.join(" & ")));
     }
 
@@ -545,7 +848,7 @@ fn build_apj_deluxetable(
         " Complete machine-readable table is provided in \\texttt{tables/data.csv}.".to_string()
     };
 
-    format!(
+    let tex = format!(
         "\\begin{{deluxetable*}}{{{col_spec}}}\n\
 \\tabletypesize{{\\footnotesize}}\n\
 \\tablewidth{{0pt}}\n\
@@ -557,10 +860,16 @@ fn build_apj_deluxetable(
 \\tablecomments{{Generated by HaloSight Paper Package Exporter for {} ({}, {}).{truncation_note}}}\n\
 \\end{{deluxetable*}}\n",
         data_lines.join("\n"),
-        escape_latex(&obj.galaxy_label),
-        escape_latex(&obj.suite),
-        escape_latex(&obj.scale),
-    )
+        escape_latex_bounded(&obj.galaxy_label, MAX_LATEX_TABLE_BYTES)?,
+        escape_latex_bounded(&obj.suite, MAX_LATEX_TABLE_BYTES)?,
+        escape_latex_bounded(&obj.scale, MAX_LATEX_TABLE_BYTES)?,
+    );
+    if tex.len() > MAX_LATEX_TABLE_BYTES {
+        return Err(PackageError::PayloadTooLarge(format!(
+            "generated latex_table exceeds maximum allowed length ({MAX_LATEX_TABLE_BYTES} bytes)"
+        )));
+    }
+    Ok(tex)
 }
 
 fn build_fallback_svg(obj: &ProvenanceObject) -> String {
@@ -667,23 +976,11 @@ fn build_default_bibtex(obj: &ProvenanceObject, toolkits: &[String]) -> String {
 }\n",
     ));
     if !toolkits.is_empty() {
-        let safe_label: String = obj
-            .galaxy_label
-            .chars()
-            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-            .collect();
-        let safe_suite: String = obj
-            .suite
-            .chars()
-            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-            .collect();
+        let safe_label = single_line_sanitized(&obj.galaxy_label);
+        let safe_suite = single_line_sanitized(&obj.suite);
         let safe_toolkits: Vec<String> = toolkits
             .iter()
-            .map(|t| {
-                t.chars()
-                    .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
-                    .collect()
-            })
+            .map(|t| single_line_sanitized(t))
             .collect();
         out.push_str(&format!(
             "\n% Active toolkits/models recorded for {} ({}): {}\n",
@@ -709,8 +1006,16 @@ fn build_readme(
     let tk_section = if toolkits.is_empty() {
         "None recorded".to_string()
     } else {
-        toolkits.join(", ")
+        toolkits
+            .iter()
+            .map(|t| single_line_sanitized(t))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
+    let label = single_line_sanitized(&obj.galaxy_label);
+    let oid = single_line_sanitized(&obj.object_id).replace('`', "'");
+    let scale = single_line_sanitized(&obj.scale);
+    let suite = single_line_sanitized(&obj.suite);
     format!(
         "# HaloSight Reproducible Paper Package\n\n\
 - **Object:** {label} (`{oid}`)\n\
@@ -730,10 +1035,6 @@ fn build_readme(
 ```bash\n\
 python3 reproduce.py\n\
 ```\n",
-        label = obj.galaxy_label,
-        oid = obj.object_id,
-        scale = obj.scale,
-        suite = obj.suite,
         z = obj.redshift,
     )
 }
@@ -758,34 +1059,24 @@ fn canonicalize_json(val: Value) -> Value {
 
 /// Build a deterministic ZIP archive for a `PaperPackageRequest`.
 pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, String, usize, usize), String> {
-    let galaxy_label = req
-        .galaxy_label
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("HaloSight Target")
-        .to_string();
-    let object_id = req
-        .object_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
+    build_paper_package_zip_inner(req).map_err(PackageError::into_message)
+}
+
+fn build_paper_package_zip_inner(
+    req: PaperPackageRequest,
+) -> Result<(Vec<u8>, String, usize, usize), PackageError> {
+    let galaxy_label = sanitize_metadata_field(
+        req.galaxy_label,
+        "galaxy_label",
+        MAX_METADATA_FIELD_BYTES,
+    )?
+    .unwrap_or_else(|| "HaloSight Target".to_string());
+    let object_id = sanitize_metadata_field(req.object_id, "object_id", MAX_METADATA_FIELD_BYTES)?
         .unwrap_or_else(|| sanitize_slug(&galaxy_label, "target"));
-    let scale = req
-        .scale
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("CGM")
-        .to_string();
-    let suite = req
-        .suite
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("HaloSight")
-        .to_string();
+    let scale = sanitize_metadata_field(req.scale, "scale", MAX_METADATA_FIELD_BYTES)?
+        .unwrap_or_else(|| "CGM".to_string());
+    let suite = sanitize_metadata_field(req.suite, "suite", MAX_METADATA_FIELD_BYTES)?
+        .unwrap_or_else(|| "HaloSight".to_string());
     let req_redshift = req.redshift.filter(|z| z.is_finite());
     let redshift = req_redshift.unwrap_or(0.0);
 
@@ -797,49 +1088,152 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
         redshift,
         b_kpc: req.b_kpc.filter(|v| v.is_finite()),
         r_vir_kpc: req.r_vir_kpc.filter(|v| v.is_finite()),
-        active_field: req.active_field.filter(|s| !s.trim().is_empty()),
-        active_tab: req.active_tab.filter(|s| !s.trim().is_empty()),
-        theme: req.theme.filter(|s| !s.trim().is_empty()),
+        active_field: sanitize_metadata_field(
+            req.active_field,
+            "active_field",
+            MAX_METADATA_FIELD_BYTES,
+        )?,
+        active_tab: sanitize_metadata_field(
+            req.active_tab,
+            "active_tab",
+            MAX_METADATA_FIELD_BYTES,
+        )?,
+        theme: sanitize_metadata_field(req.theme, "theme", MAX_METADATA_FIELD_BYTES)?,
     };
+
+    let created_utc = sanitize_metadata_field(
+        req.created_utc,
+        "created_utc",
+        MAX_METADATA_FIELD_BYTES,
+    )?
+    .unwrap_or_else(|| "deterministic".to_string());
+    let raw_figure_filename = sanitize_metadata_field(
+        req.figure_filename,
+        "figure_filename",
+        MAX_METADATA_FIELD_BYTES,
+    )?;
+    let table_title = sanitize_metadata_field(
+        req.table_title,
+        "table_title",
+        MAX_TABLE_TITLE_BYTES,
+    )?
+    .unwrap_or_else(|| format!("HaloSight Measurements for {}", obj.galaxy_label));
 
     let rows = req.table_rows.unwrap_or_default();
     if rows.len() > MAX_TABLE_ROWS {
-        return Err(format!(
+        return Err(PackageError::PayloadTooLarge(format!(
             "table_rows exceeds maximum allowed size ({} > {MAX_TABLE_ROWS})",
             rows.len()
-        ));
+        )));
+    }
+
+    let columns = resolve_table_columns(req.table_columns.as_deref(), &rows)?;
+    let total_cells = rows.len().saturating_mul(columns.len());
+    if total_cells > MAX_TABLE_CELLS {
+        return Err(PackageError::PayloadTooLarge(format!(
+            "table_rows x table_columns exceeds maximum allowed cells ({total_cells} > {MAX_TABLE_CELLS})"
+        )));
+    }
+
+    let raw_toolkits = req.active_toolkits.unwrap_or_default();
+    if raw_toolkits.len() > MAX_ACTIVE_TOOLKITS {
+        return Err(PackageError::PayloadTooLarge(format!(
+            "active_toolkits exceeds maximum allowed size ({} > {MAX_ACTIVE_TOOLKITS})",
+            raw_toolkits.len()
+        )));
+    }
+    let mut toolkit_set = BTreeSet::new();
+    for tk in raw_toolkits {
+        let trimmed = tk.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_TOOLKIT_NAME_BYTES {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "active_toolkits entry exceeds maximum allowed length ({} > {MAX_TOOLKIT_NAME_BYTES} bytes)",
+                trimmed.len()
+            )));
+        }
+        toolkit_set.insert(trimmed.to_string());
+    }
+    let active_toolkits: Vec<String> = toolkit_set.into_iter().collect();
+
+    if let Some(ref csv) = req.csv_data {
+        if csv.len() > MAX_CSV_DATA_BYTES {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "csv_data exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
+            )));
+        }
+    }
+    if let Some(ref latex) = req.latex_table {
+        if latex.len() > MAX_LATEX_TABLE_BYTES {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "latex_table exceeds maximum allowed length ({MAX_LATEX_TABLE_BYTES} bytes)"
+            )));
+        }
+    }
+    if let Some(ref script) = req.reproduce_script {
+        if script.len() > MAX_REPRODUCE_SCRIPT_BYTES {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "reproduce_script exceeds maximum allowed length ({MAX_REPRODUCE_SCRIPT_BYTES} bytes)"
+            )));
+        }
+    }
+    if let Some(ref bib) = req.citations_bibtex {
+        if bib.len() > MAX_CITATIONS_BIBTEX_BYTES {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "citations_bibtex exceeds maximum allowed length ({MAX_CITATIONS_BIBTEX_BYTES} bytes)"
+            )));
+        }
+    }
+    if let Some(ref meta) = req.session_metadata {
+        check_json_depth(meta, MAX_SESSION_METADATA_DEPTH)?;
+        let meta_bytes = serde_json::to_vec(meta)
+            .map_err(|e| PackageError::BadRequest(format!("Failed to inspect session_metadata: {e}")))?;
+        if meta_bytes.len() > MAX_SESSION_METADATA_BYTES {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "session_metadata exceeds maximum allowed length ({MAX_SESSION_METADATA_BYTES} bytes)"
+            )));
+        }
+    }
+    if let Some(raw_png) = req.figure_png_b64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_png.len() > MAX_PNG_B64_BYTES {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "figure_png_b64 exceeds maximum allowed length ({MAX_PNG_B64_BYTES} bytes)"
+            )));
+        }
+    }
+    if let Some(raw_svg) = req.figure_svg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_svg.len() > MAX_SVG_BYTES {
+            return Err(PackageError::PayloadTooLarge(format!(
+                "figure_svg exceeds maximum allowed length ({MAX_SVG_BYTES} bytes)"
+            )));
+        }
     }
 
     let fig_base = sanitize_slug(
-        req.figure_filename.as_deref().unwrap_or("figure1"),
+        raw_figure_filename.as_deref().unwrap_or("figure1"),
         "figure1",
     );
 
     let mut figure_entries: Vec<(String, Vec<u8>)> = Vec::new();
     if let Some(raw_png) = req.figure_png_b64.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if raw_png.len() > MAX_PNG_B64_BYTES {
-            return Err(format!(
-                "figure_png_b64 exceeds maximum allowed length ({MAX_PNG_B64_BYTES} bytes)"
+        let stripped = strip_png_data_url_prefix(raw_png);
+        let decoded = decode_base64(stripped).map_err(PackageError::BadRequest)?;
+        if !is_valid_png_header(&decoded) {
+            return Err(PackageError::BadRequest(
+                "Decoded figure_png_b64 does not begin with a valid PNG signature and IHDR header"
+                    .to_string(),
             ));
-        }
-        let stripped = raw_png
-            .strip_prefix("data:image/png;base64,")
-            .unwrap_or(raw_png);
-        let decoded = decode_base64(stripped)?;
-        if decoded.len() < PNG_MAGIC.len() || decoded[..PNG_MAGIC.len()] != PNG_MAGIC {
-            return Err("Decoded figure_png_b64 does not begin with a valid PNG signature".to_string());
         }
         figure_entries.push((format!("figures/{fig_base}.png"), decoded));
     }
 
     if let Some(raw_svg) = req.figure_svg.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if raw_svg.len() > MAX_SVG_BYTES {
-            return Err(format!(
-                "figure_svg exceeds maximum allowed length ({MAX_SVG_BYTES} bytes)"
+        if !has_svg_root(raw_svg) {
+            return Err(PackageError::BadRequest(
+                "figure_svg must contain a valid <svg> root element".to_string(),
             ));
-        }
-        if !raw_svg.contains("<svg") {
-            return Err("figure_svg must contain a valid <svg> root element".to_string());
         }
         figure_entries.push((format!("figures/{fig_base}.svg"), raw_svg.as_bytes().to_vec()));
     }
@@ -849,83 +1243,20 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
         figure_entries.push((format!("figures/{fig_base}.svg"), fallback_svg.into_bytes()));
     }
 
-    let columns = resolve_table_columns(req.table_columns.as_deref(), &rows)?;
-    let total_cells = rows.len().saturating_mul(columns.len());
-    if total_cells > MAX_TABLE_CELLS {
-        return Err(format!(
-            "table_rows x table_columns exceeds maximum allowed cells ({total_cells} > {MAX_TABLE_CELLS})"
-        ));
-    }
-    let table_title = req
-        .table_title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("HaloSight Measurements for {}", obj.galaxy_label));
-
-    if let Some(ref csv) = req.csv_data {
-        if csv.len() > MAX_CSV_DATA_BYTES {
-            return Err(format!(
-                "csv_data exceeds maximum allowed length ({MAX_CSV_DATA_BYTES} bytes)"
-            ));
-        }
-    }
-    if let Some(ref latex) = req.latex_table {
-        if latex.len() > MAX_LATEX_TABLE_BYTES {
-            return Err(format!(
-                "latex_table exceeds maximum allowed length ({MAX_LATEX_TABLE_BYTES} bytes)"
-            ));
-        }
-    }
-    if let Some(ref script) = req.reproduce_script {
-        if script.len() > MAX_REPRODUCE_SCRIPT_BYTES {
-            return Err(format!(
-                "reproduce_script exceeds maximum allowed length ({MAX_REPRODUCE_SCRIPT_BYTES} bytes)"
-            ));
-        }
-    }
-    if let Some(ref bib) = req.citations_bibtex {
-        if bib.len() > MAX_CITATIONS_BIBTEX_BYTES {
-            return Err(format!(
-                "citations_bibtex exceeds maximum allowed length ({MAX_CITATIONS_BIBTEX_BYTES} bytes)"
-            ));
-        }
-    }
-    if let Some(ref meta) = req.session_metadata {
-        let meta_bytes = serde_json::to_vec(meta)
-            .map_err(|e| format!("Failed to inspect session_metadata: {e}"))?;
-        if meta_bytes.len() > MAX_SESSION_METADATA_BYTES {
-            return Err(format!(
-                "session_metadata exceeds maximum allowed length ({MAX_SESSION_METADATA_BYTES} bytes)"
-            ));
-        }
-    }
-
     let csv_text = match req.csv_data.filter(|s| !s.trim().is_empty()) {
         Some(csv) => csv,
         None => build_csv(&columns, &rows, &obj)?,
     };
 
-    let latex_text = req
-        .latex_table
-        .filter(|s| s.contains("\\begin{deluxetable"))
-        .unwrap_or_else(|| build_apj_deluxetable(&table_title, &columns, &rows, &obj));
+    let latex_text = match req.latex_table.filter(|s| s.contains("\\begin{deluxetable")) {
+        Some(latex) => latex,
+        None => build_apj_deluxetable(&table_title, &columns, &rows, &obj)?,
+    };
     if latex_text.len() > MAX_LATEX_TABLE_BYTES {
-        return Err(format!(
+        return Err(PackageError::PayloadTooLarge(format!(
             "generated latex_table exceeds maximum allowed length ({MAX_LATEX_TABLE_BYTES} bytes)"
-        ));
+        )));
     }
-
-    let active_toolkits: Vec<String> = req
-        .active_toolkits
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
 
     let reproduce_py = req
         .reproduce_script
@@ -963,10 +1294,7 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
         schema: "halosight-paper-package/v1",
         halosight_version: env!("CARGO_PKG_VERSION"),
         deterministic_zip: true,
-        created_utc: req
-            .created_utc
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "deterministic".to_string()),
+        created_utc,
         object: obj,
         active_toolkits,
         figure_files,
@@ -977,7 +1305,12 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
     };
 
     let provenance_json = serde_json::to_string_pretty(&provenance)
-        .map_err(|e| format!("Failed to serialize provenance.json: {e}"))?;
+        .map_err(|e| PackageError::Internal(format!("Failed to serialize provenance.json: {e}")))?;
+    if provenance_json.len() > MAX_PROVENANCE_JSON_BYTES {
+        return Err(PackageError::PayloadTooLarge(format!(
+            "provenance.json exceeds maximum allowed length ({MAX_PROVENANCE_JSON_BYTES} bytes)"
+        )));
+    }
     ordered_entries.push((
         "provenance.json".to_string(),
         format!("{provenance_json}\n").into_bytes(),
@@ -985,24 +1318,31 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
     ));
 
     let fixed_dt = DateTime::from_date_and_time(2026, 1, 1, 0, 0, 0)
-        .map_err(|e| format!("Invalid fixed ZIP timestamp: {e}"))?;
+        .map_err(|e| PackageError::Internal(format!("Invalid fixed ZIP timestamp: {e}")))?;
 
     let entry_count = ordered_entries.len();
+    let mut seen_paths = BTreeSet::new();
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut zip = ZipWriter::new(&mut cursor);
         for (path, data, mode) in ordered_entries.into_iter() {
+            validate_zip_entry_path(&path)?;
+            if !seen_paths.insert(path.clone()) {
+                return Err(PackageError::BadRequest(format!(
+                    "Duplicate ZIP entry path '{path}'"
+                )));
+            }
             let options = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
                 .last_modified_time(fixed_dt)
                 .unix_permissions(mode);
             zip.start_file(&path, options)
-                .map_err(|e| format!("Failed to start ZIP entry '{path}': {e}"))?;
+                .map_err(|e| PackageError::Internal(format!("Failed to start ZIP entry '{path}': {e}")))?;
             zip.write_all(&data)
-                .map_err(|e| format!("Failed to write ZIP entry '{path}': {e}"))?;
+                .map_err(|e| PackageError::Internal(format!("Failed to write ZIP entry '{path}': {e}")))?;
         }
         zip.finish()
-            .map_err(|e| format!("Failed to finalize ZIP archive: {e}"))?;
+            .map_err(|e| PackageError::Internal(format!("Failed to finalize ZIP archive: {e}")))?;
     }
 
     let pkg_slug = sanitize_slug(&object_id, "halosight");
@@ -1012,7 +1352,7 @@ pub fn build_paper_package_zip(req: PaperPackageRequest) -> Result<(Vec<u8>, Str
 
 /// `POST /api/export/paper-package` — Build and stream a deterministic reproducible paper `.zip`.
 pub async fn export_paper_package_handler(Json(req): Json<PaperPackageRequest>) -> Response {
-    match tokio::task::spawn_blocking(move || build_paper_package_zip(req)).await {
+    match tokio::task::spawn_blocking(move || build_paper_package_zip_inner(req)).await {
         Ok(Ok((bytes, filename, file_count, row_count))) => {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -1034,11 +1374,10 @@ pub async fn export_paper_package_handler(Json(req): Json<PaperPackageRequest>) 
             }
             (StatusCode::OK, headers, bytes).into_response()
         }
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
+        Ok(Err(err)) => {
+            let (status, msg) = err.into_parts();
+            (status, Json(serde_json::json!({ "error": msg }))).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -1063,6 +1402,12 @@ mod tests {
     // Minimal valid 1x1 transparent PNG encoded as base64.
     const TINY_PNG_B64: &str =
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+    async fn oneshot_paper_package(req: Request<Body>) -> axum::response::Response {
+        static ROUTER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let _guard = ROUTER_LOCK.lock().await;
+        test_router().oneshot(req).await.unwrap()
+    }
 
     fn test_router() -> axum::Router {
         let state = AppState::new(
@@ -1089,7 +1434,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_export_paper_package_full_zip_integrity() {
-        let app = test_router();
         let body = serde_json::json!({
             "object_id": "tng50_halo_99",
             "galaxy_label": "TNG50-1 Halo 99 (MW-like)",
@@ -1115,17 +1459,15 @@ mod tests {
             "session_metadata": { "splitRatio": 0.42, "theme": "light" }
         });
 
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(body.to_string()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await;
 
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(
@@ -1230,19 +1572,15 @@ mod tests {
             .body(Body::from(payload))
             .unwrap();
 
-        let b1 = test_router()
-            .oneshot(req1)
+        let b1 = oneshot_paper_package(req1)
             .await
-            .unwrap()
             .into_body()
             .collect()
             .await
             .unwrap()
             .to_bytes();
-        let b2 = test_router()
-            .oneshot(req2)
+        let b2 = oneshot_paper_package(req2)
             .await
-            .unwrap()
             .into_body()
             .collect()
             .await
@@ -1254,18 +1592,15 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_export_paper_package_minimal_defaults() {
-        let app = test_router();
-        let resp = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from("{}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await;
 
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
@@ -1291,48 +1626,42 @@ mod tests {
 
     #[tokio::test]
     async fn test_api_export_paper_package_rejects_invalid_png_and_svg() {
-        let bad_png = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"figure_png_b64":"bm90LWEtcG5n"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bad_png = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"figure_png_b64":"bm90LWEtcG5n"}"#))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(bad_png.status(), StatusCode::BAD_REQUEST);
 
-        let bad_svg = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(r#"{"figure_svg":"<html>not svg</html>"}"#))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let bad_svg = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"figure_svg":"<html>not svg</html>"}"#))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(bad_svg.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
     async fn test_api_export_paper_package_sanitizes_path_traversal_filename() {
-        let resp = test_router()
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/api/export/paper-package")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(Body::from(
-                        r#"{"figure_filename":"../../etc/passwd","object_id":"../evil/id"}"#,
-                    ))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let resp = oneshot_paper_package(
+            Request::builder()
+                .method("POST")
+                .uri("/api/export/paper-package")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"figure_filename":"../../etc/passwd","object_id":"../evil/id"}"#,
+                ))
+                .unwrap(),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let (names, _) = read_zip_entries(&bytes);
@@ -1530,5 +1859,266 @@ assert consts['LABEL'] == sys.argv[2], consts\n";
             err_inferred.contains("inferred table columns"),
             "expected inferred columns cap error, got: {err_inferred}"
         );
+    }
+
+    #[test]
+    fn decode_base64_rejects_mid_stream_padding_and_bad_chars() {
+        assert!(super::decode_base64("AAAA==AA").is_err());
+        assert!(super::decode_base64("iVB=AAAA").is_err());
+        assert!(super::decode_base64("AA=A").is_err());
+        assert!(super::decode_base64("AA$A").is_err());
+        assert!(super::decode_base64("").is_err());
+        assert!(super::decode_base64("ABC").is_err());
+        assert_eq!(super::decode_base64("YWJj\n").unwrap(), b"abc");
+        assert_eq!(super::decode_base64("YWI=").unwrap(), b"ab");
+        assert_eq!(super::decode_base64("YQ==").unwrap(), b"a");
+    }
+
+    #[test]
+    fn has_svg_root_accepts_valid_svgs_and_rejects_spoofed_markup() {
+        assert!(super::has_svg_root(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"
+        ));
+        assert!(super::has_svg_root(
+            "\u{feff}<?xml version=\"1.0\"?><!-- chart --><!DOCTYPE svg PUBLIC \"x\" \"y\"><svg width=\"1\" height=\"1\"/>"
+        ));
+        assert!(super::has_svg_root(
+            "<!DOCTYPE svg [<!ENTITY label \"Halo\">]><svg xmlns=\"http://www.w3.org/2000/svg\"><text>&label;</text></svg>"
+        ));
+        assert!(super::has_svg_root(
+            "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://example.org/a>b.dtd\"><svg/>"
+        ));
+        assert!(super::has_svg_root(
+            "<!DOCTYPE svg [<!ELEMENT svg ANY><!ENTITY x \"a]>b\"><!-- ]> --><svg/>]><svg><g/></svg>"
+        ));
+        assert!(super::has_svg_root("<svg><g/></svg>"));
+        assert!(super::has_svg_root("<svg data-note=\">\"/>"));
+        assert!(!super::has_svg_root("<svg data-note=\"/>\">"));
+        assert!(!super::has_svg_root("<svg / >"));
+        assert!(!super::has_svg_root("<svg/foo></svg/foo>"));
+        assert!(!super::has_svg_root("<html><svg></svg></html>"));
+        assert!(!super::has_svg_root("<!-- <svg></svg> -->"));
+        assert!(!super::has_svg_root("<svgfoo></svgfoo>"));
+        assert!(!super::has_svg_root("<svg width=\"1\">"));
+        assert!(!super::has_svg_root("<!-- unclosed <svg></svg>"));
+        assert!(!super::has_svg_root("<?xml unclosed <svg/>"));
+        assert!(!super::has_svg_root("<!DOCTYPE unclosed <svg/>"));
+        assert!(!super::has_svg_root("<!DOCTYPE svg [<!ENTITY unclosed \"x\"><svg/>"));
+        assert!(!super::has_svg_root("<svg\0></svg>"));
+    }
+
+    #[test]
+    fn png_data_url_prefix_and_min_header_validation() {
+        assert_eq!(
+            super::strip_png_data_url_prefix("DATA:IMAGE/PNG;BASE64,YWJj"),
+            "YWJj"
+        );
+        let mut min_png = vec![0u8; 33];
+        min_png[..8].copy_from_slice(&super::PNG_MAGIC);
+        min_png[8..12].copy_from_slice(&[0, 0, 0, 13]);
+        min_png[12..16].copy_from_slice(b"IHDR");
+        assert!(super::is_valid_png_header(&min_png));
+        assert!(!super::is_valid_png_header(&min_png[..32]));
+    }
+
+    #[test]
+    fn validate_zip_entry_path_blocks_traversal_and_special_paths() {
+        assert!(super::validate_zip_entry_path("README.md").is_ok());
+        assert!(super::validate_zip_entry_path("figures/figure1.svg").is_ok());
+        assert!(super::validate_zip_entry_path("tables/data.csv").is_ok());
+        for bad in [
+            "",
+            "/etc/passwd",
+            "\\windows\\system32",
+            "../secret",
+            "figures/../secret.svg",
+            "figures/./figure1.svg",
+            "figures//figure1.svg",
+            "figures/",
+            "C:/evil.svg",
+            "figures\\evil.svg",
+            "figures/a\0b.svg",
+            "figures/a\nb.svg",
+        ] {
+            assert!(
+                super::validate_zip_entry_path(bad).is_err(),
+                "expected zip-slip path rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn export_paper_package_returns_413_for_oversized_fields_and_400_for_malformed() {
+        // Call the handler router directly so parallel tests do not contend on the global 2-permit semaphore.
+        let handler_app = || {
+            axum::Router::new().route(
+                "/api/export/paper-package",
+                axum::routing::post(super::export_paper_package_handler),
+            )
+        };
+        let oversized_script = serde_json::json!({
+            "reproduce_script": "x".repeat(super::MAX_REPRODUCE_SCRIPT_BYTES + 1)
+        });
+        let resp = handler_app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/paper-package")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized_script.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let err_body: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(err_body["error"].as_str().unwrap().contains("reproduce_script"));
+
+        let oversized_meta = serde_json::json!({
+            "object_id": "a".repeat(super::MAX_METADATA_FIELD_BYTES + 1)
+        });
+        let resp2 = handler_app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/paper-package")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(oversized_meta.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // PNG signature alone (8 bytes, missing IHDR chunk) -> 400 BAD_REQUEST.
+        let truncated_png = serde_json::json!({
+            "figure_png_b64": "iVBORw0KGgo="
+        });
+        let resp3 = handler_app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/paper-package")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(truncated_png.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::BAD_REQUEST);
+
+        // Spoofed SVG comment -> 400 BAD_REQUEST.
+        let spoofed_svg = serde_json::json!({
+            "figure_svg": "<script>x</script><!-- <svg></svg> -->"
+        });
+        let resp4 = handler_app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/paper-package")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(spoofed_svg.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp4.status(), StatusCode::BAD_REQUEST);
+
+        // Empty PNG data URL payload -> 400 BAD_REQUEST.
+        let empty_data_url = serde_json::json!({
+            "figure_png_b64": "data:image/png;base64,"
+        });
+        let resp5 = handler_app()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/paper-package")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(empty_data_url.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp5.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn build_paper_package_zip_guards_metadata_depth_counts_and_latex_expansion() {
+        use super::*;
+
+        // Deeply nested session_metadata (> MAX_SESSION_METADATA_DEPTH) fails without stack overflow.
+        let mut deep = Value::from(1);
+        for _ in 0..=MAX_SESSION_METADATA_DEPTH + 10 {
+            deep = Value::Array(vec![deep]);
+        }
+        let deep_req = PaperPackageRequest {
+            session_metadata: Some(deep),
+            ..Default::default()
+        };
+        let err = build_paper_package_zip(deep_req).unwrap_err();
+        assert!(err.contains("nesting depth"), "got: {err}");
+
+        // Too many active_toolkits.
+        let tk_req = PaperPackageRequest {
+            active_toolkits: Some((0..=MAX_ACTIVE_TOOLKITS).map(|i| format!("tk{i}")).collect()),
+            ..Default::default()
+        };
+        let err_tk = build_paper_package_zip(tk_req).unwrap_err();
+        assert!(err_tk.contains("active_toolkits"), "got: {err_tk}");
+
+        // Overlong column name.
+        let col_req = PaperPackageRequest {
+            table_columns: Some(vec!["c".repeat(MAX_TABLE_COLUMN_NAME_BYTES + 1)]),
+            ..Default::default()
+        };
+        let err_col = build_paper_package_zip(col_req).unwrap_err();
+        assert!(err_col.contains("table_columns entry"), "got: {err_col}");
+
+        // Backslash-heavy cell triggers bounded LaTeX expansion limit without OOM.
+        let mut row = Map::new();
+        row.insert(
+            "text".to_string(),
+            Value::String("\\".repeat(MAX_LATEX_TABLE_BYTES / 10)),
+        );
+        let latex_req = PaperPackageRequest {
+            table_columns: Some(vec!["text".to_string()]),
+            table_rows: Some(vec![row]),
+            ..Default::default()
+        };
+        let err_tex = build_paper_package_zip(latex_req).unwrap_err();
+        assert!(err_tex.contains("latex_table"), "got: {err_tex}");
+    }
+
+    #[test]
+    fn build_paper_package_zip_sanitizes_xml_control_chars_and_readme_newlines() {
+        let req = super::PaperPackageRequest {
+            object_id: Some("id`with\nnewline\u{0007}".into()),
+            galaxy_label: Some("Halo\n# Injected\u{0001}".into()),
+            scale: Some("CGM\r\nExtra".into()),
+            suite: Some("TNG50\u{0008}".into()),
+            active_field: Some("  OVI  ".into()),
+            active_tab: Some("  spectra  ".into()),
+            theme: Some("  light  ".into()),
+            active_toolkits: Some(vec!["cloudy\n# heading".into()]),
+            created_utc: Some("  2026-01-01T00:00:00Z  ".into()),
+            ..Default::default()
+        };
+        let (zip, _, _, _) = super::build_paper_package_zip(req).expect("package builds");
+        let (_, entries) = read_zip_entries(&zip);
+
+        let svg = std::str::from_utf8(&entries["figures/figure1.svg"]).unwrap();
+        assert!(!svg.contains('\u{0001}') && !svg.contains('\u{0007}') && !svg.contains('\u{0008}'));
+
+        let readme = std::str::from_utf8(&entries["README.md"]).unwrap();
+        assert!(!readme.contains("\n# Injected"), "{readme}");
+        assert!(!readme.contains("\n# heading"), "{readme}");
+        assert!(!readme.contains("id`with"), "{readme}");
+
+        let prov: serde_json::Value = serde_json::from_slice(&entries["provenance.json"]).unwrap();
+        assert_eq!(prov["object"]["active_field"], "OVI");
+        assert_eq!(prov["object"]["active_tab"], "spectra");
+        assert_eq!(prov["object"]["theme"], "light");
+        assert_eq!(prov["created_utc"], "2026-01-01T00:00:00Z");
     }
 }
