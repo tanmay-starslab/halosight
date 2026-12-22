@@ -134,7 +134,7 @@ const SCALE_TOOLTIPS: Record<
   ISM: {
     title: 'ISM — Interstellar Medium',
     body: 'Parsec-scale turbulent molecular clouds, supernovae, and multiphase disk slabs.',
-    physics: 'L ~ 1 pc to 1 kpc, nₕ ~ 10⁻¹–10⁴ cm⁻³, TIGRESS / STARFORGE',
+    physics: 'L ~ 2 pc to 40 kpc, real simulation boxes (The Well, GIZMO, GADGET-4, AREPO)',
     shortcut: 'Shift+1',
   },
   CGM: {
@@ -1190,7 +1190,7 @@ export class ScaleRail {
   private renderActiveObjectCard(obj: CosmicObject): void {
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     const isFav = this.favorites.has(obj.id);
-    const cardKey = `${obj.id}|${isFav}|${isLocal}|${obj.name}|${obj.suite}|${obj.reader ?? ''}|${obj.redshift}|${obj.massLabel}`;
+    const cardKey = `${obj.id}|${isFav}|${isLocal}|${obj.name}|${obj.suite}|${obj.reader ?? ''}|${obj.redshift}|${obj.massLabel}|${obj.provenance?.time ?? ''}`;
     if (cardKey === this.lastActiveCardKey) return;
     this.lastActiveCardKey = cardKey;
 
@@ -1201,6 +1201,30 @@ export class ScaleRail {
     );
     const suiteMetricLabel = obj.reader ? 'Reader' : 'Suite';
     const formattedMass = formatCatalogMassHtml(obj.massLabel);
+    // Real simulation objects say what they are: family, code, physics, time, cells, paper, licence.
+    const prov = obj.provenance;
+    const suiteVal = safeSuite;
+    const suiteTip = prov ? escapeHtml(`${prov.family} (${obj.suite}): ${prov.physics}`) : fullSuite;
+    const timeMetric = prov
+      ? `<span class="rail-metric-label">Time</span>
+          <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.time)}">${escapeHtml(prov.time)}</span>`
+      : `<span class="rail-metric-label">Redshift</span>
+          <span class="rail-metric-val cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>`;
+    const provMetrics = prov
+      ? `
+        <div class="rail-metric">
+          <span class="rail-metric-label">Cells</span>
+          <span class="rail-metric-val">${obj.cells.toLocaleString('en-US')}</span>
+        </div>
+        <div class="rail-metric">
+          <span class="rail-metric-label">Licence</span>
+          <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.paper)}">${escapeHtml(prov.licence)}</span>
+        </div>
+        <div class="rail-metric rail-metric-wide">
+          <span class="rail-metric-label">Code</span>
+          <span class="rail-metric-val" data-tooltip="${escapeHtml(prov.physics)}">${escapeHtml(prov.code)}</span>
+        </div>`
+      : '';
 
     const frag = document.createDocumentFragment();
     const head = document.createElement('div');
@@ -1219,20 +1243,19 @@ export class ScaleRail {
     `;
 
     const metrics = document.createElement('div');
-    metrics.className = 'rail-active-metrics';
+    metrics.className = prov ? 'rail-active-metrics is-sim' : 'rail-active-metrics';
     metrics.innerHTML = `
         <div class="rail-metric">
           <span class="rail-metric-label">${suiteMetricLabel}</span>
-          <span class="rail-metric-val" data-tooltip="${fullSuite}">${safeSuite}</span>
+          <span class="rail-metric-val" data-tooltip="${suiteTip}">${suiteVal}</span>
         </div>
         <div class="rail-metric">
-          <span class="rail-metric-label">Redshift</span>
-          <span class="rail-metric-val cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
+          ${timeMetric}
         </div>
         <div class="rail-metric">
           <span class="rail-metric-label">${obj.massLabel.startsWith('L =') ? 'Box' : Number.isFinite(objectLogMass(obj)) ? 'Mass' : 'Type'}</span>
           <span class="rail-metric-val">${formattedMass}</span>
-        </div>
+        </div>${provMetrics}
     `;
 
     head
@@ -1713,7 +1736,7 @@ export class ScaleRail {
       vl.isSavedMode ? obj.scale : '',
       obj.name,
       shortSuiteLabel(obj.suite),
-      `z=${obj.redshift.toFixed(1)}`,
+      obj.provenance ? obj.provenance.time : `z=${obj.redshift.toFixed(1)}`,
       obj.massLabel,
       isFav ? 'bookmarked' : '',
     ].filter(Boolean);
@@ -1723,6 +1746,14 @@ export class ScaleRail {
     const safeName = escapeHtml(obj.name);
     const safeSuite = escapeHtml(obj.suite);
     const formattedMass = formatCatalogMassHtml(obj.massLabel);
+    const prov = obj.provenance;
+    const suiteTip = prov
+      ? escapeHtml(`${prov.family}: ${prov.code}, ${prov.physics}. ${prov.paper}. ${prov.licence}`)
+      : safeSuite;
+    const rowSuite = prov ? escapeHtml(shortSuiteLabel(obj.suite)) : safeSuite;
+    const timeHtml = prov
+      ? `<span class="obj-z">${escapeHtml(prov.time)}</span>`
+      : `<span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>`;
     const scaleTag = vl.isSavedMode ? `<span class="obj-scale">${obj.scale}</span>` : '';
 
     item.innerHTML = `
@@ -1739,8 +1770,8 @@ export class ScaleRail {
       </div>
       <div class="object-meta obj-meta">
         ${scaleTag}
-        <span class="obj-suite" data-tooltip="${safeSuite}">${safeSuite}</span>
-        <span class="obj-z cgs-math"><var class="cgs-var">z</var> = ${obj.redshift.toFixed(1)}</span>
+        <span class="obj-suite" data-tooltip="${suiteTip}">${rowSuite}</span>
+        ${timeHtml}
         <span class="obj-mass">${formattedMass}</span>
       </div>
     `;

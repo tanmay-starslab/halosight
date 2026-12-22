@@ -81,7 +81,7 @@
   <!-- Top-Left Technical Header -->
   <g font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="11">
     <text x="32" y="34" fill="#d9a441" letter-spacing="1.4">3D VOLUMETRIC HALO | SALSA VORONOI RAY-TRACE</text>
-    <text x="32" y="51" fill="#8e8e98">31 AU (ISM) to 303 Mpc (IGM)  |  Exact Bisector Stepping |Sum dl - L| &lt; 1e-12 kpc</text>
+    <text x="32" y="51" fill="#8e8e98">1760 AU (ISM) to 303 Mpc (IGM)  |  Exact Bisector Stepping |Sum dl - L| &lt; 1e-12 kpc</text>
   </g>
 
   <!-- LEFT HALF: 3D Multiphase Galactic Gas Halo + Voronoi Mesh + Quasar Sightline -->
@@ -232,6 +232,6 @@
 
   <!-- Bottom-Left Status Strip -->
   <g font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" fill="#a1a1aa">
-    <text x="32" y="320">901 Real Simulated Objects  |  CLOUDY c17.03 (FG11 UVB, GASS10)  |  Native HDF5 / FITS / NPZ</text>
+    <text x="32" y="320">905 Real Simulated Objects  |  CLOUDY c17.03 (FG11 UVB, GASS10)  |  Native HDF5 / FITS / NPZ</text>
   </g>
 </svg>

@@ -69,6 +69,15 @@ describe('RailSections', () => {
     assert.equal(store.get().activeObject.id, objA.id);
   });
 
+  test('a recent row shows the short suite label, so a long suite key cannot push the name out', () => {
+    localStorage.setItem(RAIL_RECENT_KEY, JSON.stringify([{ id: 'ism-x', name: '60 pc SN Blast', suite: 'TheWell-supernova_explosion_64', scale: 'ISM' }]));
+    const { host } = mount();
+    const row = host.querySelector('[data-recent="ism-x"]') as HTMLElement;
+    assert.equal(row.querySelector('.rail-row-main')?.textContent, '60 pc SN Blast');
+    assert.equal(row.querySelector('.rail-row-sub')?.textContent, 'The Well SN ISM');
+    assert.equal(row.dataset.tooltip, '60 pc SN Blast, TheWell-supernova_explosion_64, ISM');
+  });
+
   test('activity shows real progress and cancels an agent task', async () => {
     routes['/api/tng/spectra/archive/status'] = [{ job_id: 'j1', filename: 'cells.h5', status: 'downloading', bytes_downloaded: 40, total_bytes: 100 }];
     routes['/api/ai/tasks'] = [{ id: 't1', title: 'Survey run', status: 'running', progress: 55 }];

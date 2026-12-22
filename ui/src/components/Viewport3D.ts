@@ -904,7 +904,7 @@ function ensureCameraPresetStyles(): void {
  * (`viewer3d.js` + `raymarch.js` + `tf.js` + `tfeditor.js` + `colormaps.js` +
  * `headctl.js` + `temet.js` + `cloudy_emissivity.js`).
  *
- * - Hosted 901 catalog objects stream real 5-level 256^3 HF cubes via `/api/hf-cache` SSD proxy.
+ * - Hosted 905 catalog objects stream real 5-level 256^3 HF cubes via `/api/hf-cache` SSD proxy.
  * - Local HDF5 snapshots stream live 5-level Rust cubes via `/api/local-viz/`.
  * - Uses monotonic `activeLoadId` + outgoing `cgs-cancel-load` disposal + 55 ms switch coalescing
  *   for zero race conditions or WebGL context leaks during rapid scale/object switching.
@@ -1487,7 +1487,8 @@ export class Viewport3D {
       mode: 'hosted',
       viz_base: obj.vizBaseUrl!,
       manifest_url: obj.vizManifestUrl!,
-      catalog_url: obj.baseUrl ? `${obj.baseUrl}catalog.json` : null,
+      // no precomputed sightline library (nRays 0, the real ISM bundles): nothing to fetch
+      catalog_url: obj.baseUrl && obj.nRays !== 0 ? `${obj.baseUrl}catalog.json` : null,
       galaxy_name: obj.name,
       object_id: obj.id,
       raw_id: obj.rawId ?? null,

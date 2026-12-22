@@ -27,7 +27,7 @@ function readUi(relPath: string): string {
 }
 
 describe('w69a UI bundle code-splitting & startup performance', () => {
-  it('seeds catalog.ts with benchmark objects at boot and lazily hydrates all 901 objects on demand', async () => {
+  it('seeds catalog.ts with benchmark objects at boot and lazily hydrates all 905 objects on demand', async () => {
     const catalogSrc = readUi('src/data/catalog.ts');
     assert.ok(
       !/^\s*import\s+[^;]*catalog_901\.json/m.test(catalogSrc),

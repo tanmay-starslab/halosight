@@ -72,6 +72,20 @@ A capability declared `yes` that fails is an error. A `no` that turns out to be 
 | `undeclared` capability or missing record | fix `data/dataset_registry.json` |
 | nightly issue "Dataset conformance failing on the live data" | the live data changed or a host file vanished; fix the data or the record, the issue closes itself when the next run passes |
 
+## ISM objects
+
+ISM picker objects are real gas cell bundles: one hosted directory per object with `gas.cgs1`, `manifest.json` and `viz/manifest_v2.json`
+(gzip-only cubes), and no precomputed sightline library (`n` and `nRays` are 0; sightlines and 2D maps come from the hosted cells).
+A new family is one entry per object in `portals/ism/data/galaxies.json` (`list`, mirrored in `DATA.galaxies` of `portals/ism/index.html`)
+and in `ui/src/data/catalog_901.json` (with `cells` and `provenance`: family, code, physics, time, paper, licence), plus the registry record
+with its `bundles`. `scripts/tests/test_ism_portal_the_well.py` and the atlas parity tests in `crates/cgs-core/src/atlas.rs` check that they agree.
+
+## Retiring a dataset
+
+Move its record from `datasets` to `retired_datasets` (keep `id`, `scale`, `suite`, `hf_repos`; add `retired`, `reason`, `decisions`), remove its
+catalog and portal entries, and say so in `USEOFDATA.md` and on its card. The gate fails while a retired record still has catalog objects.
+The hosted files are not deleted. The six `ism-atlas-3d` presets were retired this way on 2026-12-21.
+
 ## Rollback
 
 `upload_viz_object.py` saved the manifest that was live before the upload in `originals/<repo>/<object>/manifest_v2.json`.

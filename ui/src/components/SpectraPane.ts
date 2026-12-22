@@ -45,6 +45,7 @@ import {
   LIVE_RUST_PROVENANCE,
   PROCEDURAL_OBJECT_PROVENANCE,
   resolveHostedBaseUrl,
+  resolveHostedLibraryBaseUrl,
   SCALE_PHYSICS,
   toServerAssetUrl,
   unitToKpcFactor,
@@ -3429,7 +3430,7 @@ export class SpectraPane {
 
   private prefetchAdjacentSightlines(object: CosmicObject, hosted: HostedSightlineMeta): void {
     if (hosted.entryIds.length <= 1) return;
-    const baseUrl = resolveHostedBaseUrl(object);
+    const baseUrl = resolveHostedLibraryBaseUrl(object);
     if (!baseUrl) return;
 
     if (this.prefetchTimer !== null) {
