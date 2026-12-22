@@ -7378,7 +7378,7 @@ function attachRayPicker() {
         <input id="lp-inc" type="range" min="5" max="175" step="1" value="${app.customRay.inclinationDeg}" data-tooltip="Inclination of the ray">
         <output id="lp-inc-o">${Math.round(app.customRay.inclinationDeg)}°</output>
       </div>
-      ${isSyntheticLocal ? '<div class="local-picker-note">Procedural object model, not simulation data</div>' : ""}
+      ${isSyntheticLocal ? '<div class="local-picker-note">Procedural object model (not simulation data)</div>' : ""}
     </div>
   `;
   const onInput = () => {

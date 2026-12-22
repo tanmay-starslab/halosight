@@ -2372,8 +2372,8 @@ export class Viewport3D {
 
   /** Theme with the app's accent colors and font stack, so the controls inside the 3D frame match the app. */
   private postTheme(theme: ThemeMode): void {
-    const css = getComputedStyle(document.documentElement);
-    const v = (name: string) => css.getPropertyValue(name).trim();
+    const css = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : null;
+    const v = (name: string) => css?.getPropertyValue(name).trim() ?? '';
     this.post({
       type: 'cgs-set-theme',
       theme,
