@@ -204,8 +204,27 @@ def _line_number(text: str, offset: int) -> int:
     return text.count("\n", 0, offset) + 1
 
 
+def _is_within_root(path: Path, root: Path) -> bool:
+    """Return True if ``path`` resolves inside ``root`` (prevents symlink traversal)."""
+    try:
+        return path.resolve().is_relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+_SECRET_VALUE_RE = re.compile(
+    r"(?i)\b(bearer\s+|(?:api[_-]?key|token|secret|password)\s*[:=]\s*['\"]?)"
+    r"([A-Za-z0-9._+/=-]{8,})"
+)
+_KNOWN_TOKEN_RE = re.compile(
+    r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|hf_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9]{16,})\b"
+)
+
+
 def _snippet(text: str, max_len: int = 120) -> str:
     compact = " ".join(text.split())
+    compact = _SECRET_VALUE_RE.sub(lambda m: f"{m.group(1)}<redacted>", compact)
+    compact = _KNOWN_TOKEN_RE.sub("<redacted>", compact)
     if len(compact) <= max_len:
         return compact
     return compact[: max_len - 3] + "..."
@@ -453,6 +472,8 @@ def audit_repository(repo_root: Path) -> AuditReport:
     """Audit all ``ui/src/components/*Modal.ts`` files under ``repo_root``."""
     resolved_root = repo_root.resolve()
     components_dir = resolved_root / COMPONENTS_REL
+    if not _is_within_root(components_dir, resolved_root):
+        raise ValueError(f"Components directory escapes repository root: {components_dir}")
     if not components_dir.is_dir():
         raise FileNotFoundError(f"Components directory not found: {components_dir}")
 
@@ -462,7 +483,31 @@ def audit_repository(repo_root: Path) -> AuditReport:
 
     for modal_path in modal_paths:
         rel_path = modal_path.relative_to(resolved_root).as_posix()
-        raw_source = modal_path.read_text(encoding="utf-8")
+        if not _is_within_root(modal_path, resolved_root):
+            raise ValueError(f"Modal file escapes repository root: {rel_path}")
+        if not modal_path.is_file():
+            continue
+        try:
+            raw_source = modal_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            err_violation = Violation(
+                rule="unreadable-file",
+                file=rel_path,
+                line=1,
+                message=f"Failed to read modal file: {exc}",
+            )
+            all_violations.append(err_violation)
+            modal_summaries.append(
+                ModalAuditSummary(
+                    file=rel_path,
+                    uses_skeleton_import=False,
+                    uses_skeleton_class=False,
+                    uses_data_cursor=False,
+                    skeleton_helper_calls=0,
+                    violation_count=1,
+                )
+            )
+            continue
         summary, violations = audit_modal_source(rel_path, raw_source)
         modal_summaries.append(summary)
         all_violations.extend(violations)
@@ -548,7 +593,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parse_args(argv)
     try:
         report = audit_repository(args.repo_root)
-    except FileNotFoundError as exc:
+    except (FileNotFoundError, OSError, RuntimeError, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
