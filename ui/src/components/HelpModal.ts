@@ -138,27 +138,34 @@ function normalizeHelpTab(tab: unknown): HelpTabId {
 }
 
 async function copyTextReliable(text: string): Promise<boolean> {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+  const safeText = typeof text === 'string' ? text : '';
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(safeText);
       return true;
     } catch {
       // Fall through to execCommand fallback (e.g. non-secure http://127.0.0.1 context)
     }
   }
+  if (typeof document === 'undefined' || !document.body) return false;
   const prevActive = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   let ta: HTMLTextAreaElement | null = null;
   try {
     ta = document.createElement('textarea');
-    ta.value = text;
+    ta.value = safeText;
     ta.setAttribute('readonly', 'true');
+    ta.setAttribute('aria-hidden', 'true');
+    ta.tabIndex = -1;
     ta.style.position = 'fixed';
     ta.style.opacity = '0';
     ta.style.pointerEvents = 'none';
     document.body.appendChild(ta);
     ta.select();
-    const ok = document.execCommand('copy');
-    return ok;
+    return typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
   } catch {
     return false;
   } finally {
@@ -222,7 +229,7 @@ function firstFiniteNumber(...candidates: unknown[]): number | null {
 function extractScaleBreakdown(
   scales: CacheStatsPayload['scales'],
 ): Array<{ key: string; files: number }> {
-  if (!scales || typeof scales !== 'object') return [];
+  if (!scales || typeof scales !== 'object' || Array.isArray(scales)) return [];
   const entries: Array<{ key: string; files: number }> = [];
   for (const [rawKey, val] of Object.entries(scales)) {
     const count =
@@ -261,7 +268,7 @@ export function renderHelpShortcutsHtml(): string {
       })
       .join('');
     return `
-      <section class="help-shortcut-group" data-help-shortcuts-group="${group.id}">
+      <section class="help-shortcut-group" data-help-shortcuts-group="${escapeHtml(group.id)}">
         <h4 class="help-shortcut-group-title">${escapeHtml(group.title)}${
           group.scope ? ` <span class="shortcuts-scope">${escapeHtml(group.scope)}</span>` : ''
         }</h4>
@@ -294,6 +301,7 @@ export class HelpModal {
   private cacheClearBtn!: HTMLButtonElement;
 
   private statsReqId = 0;
+  private clearReqId = 0;
   private statsAbortCtrl: AbortController | null = null;
   private clearAbortCtrl: AbortController | null = null;
   private copyTimers = new Map<HTMLButtonElement, number>();
@@ -318,6 +326,7 @@ export class HelpModal {
         this._focusTrap?.deactivate({ restoreFocus: true });
         this.cancelStatsRequest();
         this.resetClearConfirm();
+        this.setCacheFeedback('');
         this.clearCopyTimers(true);
       }
       if (changed.has('helpModalOpen') || changed.has('helpTab')) {
@@ -420,6 +429,7 @@ export class HelpModal {
       this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
       this.cancelStatsRequest();
       this.resetClearConfirm();
+      this.setCacheFeedback('');
       this.clearCopyTimers(true);
       this.el.classList.remove('open');
       this.el.setAttribute('aria-hidden', 'true');
@@ -437,9 +447,9 @@ export class HelpModal {
       <div class="help-card" role="dialog" aria-modal="true" aria-labelledby="cgs-help-title" tabindex="-1">
         <div class="help-header">
           <div class="help-brand">
-            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" srcset="${getBrandLogoSrcSet(logoOpt)}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
+            <span class="brand-logo"><img class="brand-logo-img" src="${escapeHtml(logoOpt.faviconSrc)}" srcset="${escapeHtml(getBrandLogoSrcSet(logoOpt))}" alt="HaloSight (${escapeHtml(logoOpt.label)})" width="22" height="22" decoding="async" /></span>
             <div>
-              <div id="cgs-help-title" class="help-title">HaloSight <span class="mono" style="font-weight:400;color:var(--text-muted);font-size:11.5px;">v${APP_VERSION}</span></div>
+              <div id="cgs-help-title" class="help-title">HaloSight <span class="mono" style="font-weight:400;color:var(--text-muted);font-size:11.5px;">v${escapeHtml(APP_VERSION)}</span></div>
               <div class="help-subtitle">Multi-Scale Astrophysical Gas Visualizer &amp; Synthetic Voigt Spectrograph</div>
             </div>
           </div>
@@ -502,7 +512,7 @@ export class HelpModal {
         store.patch({ helpTab: tab.id });
       });
       btn.addEventListener('keydown', (e) => {
-        if (this.destroyed) return;
+        if (this.destroyed || e.metaKey || e.ctrlKey || e.altKey || e.isComposing || e.keyCode === 229) return;
         let nextIdx: number | null = null;
         if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
           nextIdx = (idx + 1) % HELP_TABS.length;
@@ -556,6 +566,7 @@ export class HelpModal {
   }
 
   private setCacheFeedback(text: string, tone: 'neutral' | 'ok' | 'error' = 'neutral'): void {
+    if (!this.cacheFeedbackEl) return;
     this.cacheFeedbackEl.textContent = text;
     this.cacheFeedbackEl.hidden = text.length === 0;
     this.cacheFeedbackEl.classList.toggle('is-ok', tone === 'ok');
@@ -567,9 +578,10 @@ export class HelpModal {
       window.clearTimeout(this.clearConfirmTimer);
       this.clearConfirmTimer = null;
     }
-    if (this.clearState !== 'clearing') {
+    if (this.clearState !== 'clearing' && this.cacheClearBtn) {
       this.clearState = 'idle';
       this.cacheClearBtn.disabled = false;
+      this.cacheClearBtn.setAttribute('aria-busy', 'false');
       this.cacheClearBtn.classList.remove('is-confirm');
       this.cacheClearBtn.textContent = 'Clear SSD Cache';
       this.cacheClearBtn.setAttribute(
@@ -592,19 +604,38 @@ export class HelpModal {
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const raw = (await res.json()) as Partial<CacheStatsPayload>;
+      const parsed: unknown = await res.json();
       if (this.destroyed || reqId !== this.statsReqId) return null;
+      const raw =
+        parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+          ? (parsed as Partial<CacheStatsPayload>)
+          : {};
 
-      const cacheFiles = Math.max(0, Math.round(Number(raw.cache_files ?? 0)));
-      const cacheMb = Math.max(0, Number(raw.cache_mb ?? 0));
-      const coreVersion = String(raw.core_version || APP_VERSION).replace(/^v/i, '');
+      const cacheFilesRaw = firstFiniteNumber(raw.cache_files) ?? 0;
+      const cacheFiles = Math.max(0, Math.round(cacheFilesRaw));
+      const cacheMbRaw = firstFiniteNumber(raw.cache_mb) ?? 0;
+      const cacheMb = Math.max(0, cacheMbRaw);
+      const coreVersionRaw =
+        typeof raw.core_version === 'string' && raw.core_version.trim().length > 0
+          ? raw.core_version.trim()
+          : APP_VERSION;
+      const coreVersion = coreVersionRaw.replace(/^v/i, '');
       const stats: CacheStatsPayload = {
-        cache_dir: typeof raw.cache_dir === 'string' ? raw.cache_dir : undefined,
-        cache_files: Number.isFinite(cacheFiles) ? cacheFiles : 0,
-        cache_mb: Number.isFinite(cacheMb) ? cacheMb : 0,
-        scales: raw.scales && typeof raw.scales === 'object' ? raw.scales : undefined,
+        cache_dir:
+          typeof raw.cache_dir === 'string' && raw.cache_dir.trim().length > 0
+            ? raw.cache_dir
+            : undefined,
+        cache_files: cacheFiles,
+        cache_mb: cacheMb,
+        scales:
+          raw.scales && typeof raw.scales === 'object' && !Array.isArray(raw.scales)
+            ? raw.scales
+            : undefined,
         core_version: coreVersion,
-        process_rss_mb: typeof raw.process_rss_mb === 'number' ? raw.process_rss_mb : null,
+        process_rss_mb:
+          typeof raw.process_rss_mb === 'number' && Number.isFinite(raw.process_rss_mb)
+            ? raw.process_rss_mb
+            : null,
       };
       this.lastStats = stats;
 
@@ -676,9 +707,12 @@ export class HelpModal {
   }
 
   private async executeCacheClear(): Promise<void> {
-    if (this.destroyed) return;
+    if (this.destroyed || !this.cacheClearBtn) return;
+    const reqId = ++this.clearReqId;
     this.clearState = 'clearing';
     this.cacheClearBtn.disabled = true;
+    this.cacheClearBtn.setAttribute('aria-busy', 'true');
+    this.cacheClearBtn.setAttribute('aria-label', 'Clearing local SSD cache');
     this.cacheClearBtn.classList.remove('is-confirm');
     this.cacheClearBtn.textContent = 'Clearing…';
     this.setCacheFeedback('');
@@ -693,25 +727,29 @@ export class HelpModal {
         method: 'POST',
         signal: controller.signal,
       });
-      if (this.destroyed) return;
+      if (this.destroyed || reqId !== this.clearReqId) return;
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status}`);
+        const status = Number.isFinite(res.status) ? String(res.status) : 'error';
+        throw new Error(`HTTP ${status}`);
       }
 
       let payload: CacheClearPayload = {};
       try {
-        payload = (await res.json()) as CacheClearPayload;
+        const parsed: unknown = await res.json();
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payload = parsed as CacheClearPayload;
+        }
       } catch {
         // Empty or non-JSON 2xx response
       }
-      if (this.destroyed) return;
+      if (this.destroyed || reqId !== this.clearReqId) return;
 
       const isOpen = store.get().helpModalOpen;
       if (!isOpen) return;
 
       uisfx.play('select');
       const refreshed = await this.refreshCacheStats();
-      if (this.destroyed || !store.get().helpModalOpen) return;
+      if (this.destroyed || reqId !== this.clearReqId || !store.get().helpModalOpen) return;
 
       const explicitFiles = firstFiniteNumber(
         payload.cleared_files,
@@ -738,24 +776,20 @@ export class HelpModal {
         payload.bytes,
       );
 
-      const clearedFiles = Math.max(
-        0,
-        Math.round(
-          explicitFiles ??
-            Math.max(0, (prevStats?.cache_files ?? 0) - (refreshed?.cache_files ?? 0)),
-        ),
-      );
-      const clearedMb = Math.max(
-        0,
-        explicitMb ??
-          (explicitBytes !== null
-            ? explicitBytes / (1024 * 1024)
-            : Math.max(0, (prevStats?.cache_mb ?? 0) - (refreshed?.cache_mb ?? 0))),
-      );
+      const fallbackFiles = (prevStats?.cache_files ?? 0) - (refreshed?.cache_files ?? 0);
+      const rawClearedFiles = explicitFiles ?? (Number.isFinite(fallbackFiles) ? fallbackFiles : 0);
+      const clearedFiles = Number.isFinite(rawClearedFiles) ? Math.max(0, Math.round(rawClearedFiles)) : 0;
+
+      const fallbackMb =
+        explicitBytes !== null
+          ? explicitBytes / (1024 * 1024)
+          : (prevStats?.cache_mb ?? 0) - (refreshed?.cache_mb ?? 0);
+      const rawClearedMb = explicitMb ?? (Number.isFinite(fallbackMb) ? fallbackMb : 0);
+      const clearedMb = Number.isFinite(rawClearedMb) ? Math.max(0, rawClearedMb) : 0;
 
       this.setCacheFeedback(`Cleared ${clearedFiles} files (${clearedMb.toFixed(1)} MB)`, 'ok');
     } catch (err) {
-      if (this.destroyed || !store.get().helpModalOpen) return;
+      if (this.destroyed || reqId !== this.clearReqId || !store.get().helpModalOpen) return;
       const msg =
         err instanceof Error && err.message.startsWith('HTTP ')
           ? `Cache clear failed (${err.message})`
@@ -766,15 +800,18 @@ export class HelpModal {
       if (this.clearAbortCtrl === controller) {
         this.clearAbortCtrl = null;
       }
-      this.clearState = 'idle';
-      if (!this.destroyed) {
-        this.cacheClearBtn.disabled = false;
-        this.cacheClearBtn.classList.remove('is-confirm');
-        this.cacheClearBtn.textContent = 'Clear SSD Cache';
-        this.cacheClearBtn.setAttribute(
-          'aria-label',
-          'Clear cached simulation and spectrum assets from local SSD',
-        );
+      if (reqId === this.clearReqId) {
+        this.clearState = 'idle';
+        if (!this.destroyed && this.cacheClearBtn) {
+          this.cacheClearBtn.disabled = false;
+          this.cacheClearBtn.setAttribute('aria-busy', 'false');
+          this.cacheClearBtn.classList.remove('is-confirm');
+          this.cacheClearBtn.textContent = 'Clear SSD Cache';
+          this.cacheClearBtn.setAttribute(
+            'aria-label',
+            'Clear cached simulation and spectrum assets from local SSD',
+          );
+        }
       }
     }
   }
@@ -971,6 +1008,7 @@ export class HelpModal {
   destroy(): void {
     if (this.destroyed) return;
     this.destroyed = true;
+    this.clearReqId += 1;
     this.cancelStatsRequest();
     if (this.clearAbortCtrl) {
       const ctrl = this.clearAbortCtrl;
@@ -978,6 +1016,8 @@ export class HelpModal {
       ctrl.abort();
     }
     this.clearCopyTimers(false);
+    this.setCacheFeedback('');
+    this.lastStats = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     if (this.clearConfirmTimer !== null) {
