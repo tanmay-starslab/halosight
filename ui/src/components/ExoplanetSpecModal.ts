@@ -2,7 +2,7 @@ import '../styles/exoplanet-spec-modal.css';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
-import { safeFixed } from '../utils/safeFormat';
+import { safeFixed, safePrecision, safeRoundLocale } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -209,6 +209,58 @@ function formatDetectionsHtml(raw: string): string {
     .replace(/ sigma/g, 'σ');
 }
 
+const VALID_EXO_TABS = new Set<ExoplanetTabId>([
+  'transmission',
+  'opacity',
+  'tp-eclipse',
+  'benchmarks',
+]);
+const VALID_JWST_INSTRUMENTS = new Set<JwstInstrumentId>([
+  'nirspec_prism',
+  'nirspec_g395h',
+  'miri_lrs',
+]);
+const VALID_BG_GASES = new Set<BackgroundGasId>(['h2_he', 'n2', 'co2']);
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (typeof DOMException !== 'undefined' && err instanceof DOMException && err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function isValidAnalyzeResult(v: unknown): v is ExoplanetSpecResult {
+  return (
+    isRecord(v) &&
+    Array.isArray(v.spectrum) &&
+    Array.isArray(v.species_breakdown) &&
+    Array.isArray(v.jwst_mock_points) &&
+    Array.isArray(v.tp_profile) &&
+    Array.isArray(v.transit_sn_curves)
+  );
+}
+
+function isValidBenchmarksBundle(v: unknown): v is ExoplanetBenchmarksBundle {
+  return isRecord(v) && Array.isArray(v.benchmarks);
+}
+
+function finiteMax(values: readonly number[], fallback: number): number {
+  let out = -Infinity;
+  for (const v of values) {
+    if (Number.isFinite(v) && v > out) out = v;
+  }
+  return Number.isFinite(out) ? out : fallback;
+}
+
 interface LocalPresetDefaults {
   instrument: JwstInstrumentId;
   bg: BackgroundGasId;
@@ -367,6 +419,9 @@ export class ExoplanetSpecModal {
   private snCanvas!: HTMLCanvasElement;
 
   private abortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private redrawRafId: number | null = null;
+  private destroyed = false;
   private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
@@ -379,7 +434,7 @@ export class ExoplanetSpecModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (!this.destroyed && this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
     });
@@ -389,26 +444,47 @@ export class ExoplanetSpecModal {
     return this.openFlag;
   }
 
+  private scheduleRedraw(): void {
+    if (this.redrawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
+    }
+    if (this.destroyed || !this.openFlag) return;
+    if (typeof requestAnimationFrame === 'function') {
+      this.redrawRafId = requestAnimationFrame(() => {
+        this.redrawRafId = null;
+        if (!this.destroyed && this.openFlag) this.redrawActiveTab();
+      });
+    } else {
+      this.redrawActiveTab();
+    }
+  }
+
   open(tab?: ExoplanetTabId): void {
-    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    if (tab && VALID_EXO_TABS.has(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.syncTabButtons();
     if (this.needsRefresh || !this.data || !this.benchmarks) {
       this.needsRefresh = false;
       void this.refreshAll(!this.benchmarks);
     } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
+    if (this.redrawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
+    }
     this.resizeObserver?.disconnect();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
@@ -421,14 +497,17 @@ export class ExoplanetSpecModal {
   }
 
   dispose(): void {
+    this.destroyed = true;
+    this._unbindRovingTablists();
+    this.close({ silent: true });
+    this.cancelPendingRequests(true);
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.openFlag = false;
-    this.cancelPendingRequests(true);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el.remove();
   }
 
   private cancelPendingRequests(markDirty = false): void {
@@ -439,6 +518,8 @@ export class ExoplanetSpecModal {
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
     if (hadPending && markDirty) {
       this.needsRefresh = true;
@@ -483,16 +564,16 @@ export class ExoplanetSpecModal {
         </header>
 
         <nav class="exospec-tabs" role="tablist" aria-label="Exoplanet Spectroscopy Views">
-          <button type="button" class="exospec-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-cursor="pointer" data-tab="transmission">
+          <button type="button" id="exospec-tab-transmission" class="exospec-tab-btn active" role="tab" tabindex="0" aria-selected="true" aria-controls="exospec-panel-transmission" data-cursor="pointer" data-tab="transmission">
             1. JWST Transmission Spectrum
           </button>
-          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="opacity">
+          <button type="button" id="exospec-tab-opacity" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="exospec-panel-opacity" data-cursor="pointer" data-tab="opacity">
             2. Molecular Opacity Breakdown
           </button>
-          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="tp-eclipse">
+          <button type="button" id="exospec-tab-tp-eclipse" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="exospec-panel-tp-eclipse" data-cursor="pointer" data-tab="tp-eclipse">
             ${formatMathHtml('3. $T(P)$ Profile & Secondary Eclipse')}
           </button>
-          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="benchmarks">
+          <button type="button" id="exospec-tab-benchmarks" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" aria-controls="exospec-panel-benchmarks" data-cursor="pointer" data-tab="benchmarks">
             4. Multi-Transit S/N &amp; JWST Benchmarks
           </button>
         </nav>
@@ -628,7 +709,7 @@ export class ExoplanetSpecModal {
             <div class="exospec-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: JWST Transmission Spectrum -->
-            <section class="exospec-panel active" data-panel="transmission">
+            <section id="exospec-panel-transmission" class="exospec-panel active" role="tabpanel" aria-labelledby="exospec-tab-transmission" data-panel="transmission">
               <div class="exospec-split-grid">
                 <div class="exospec-canvas-card exospec-canvas-tall">
                   <div class="exospec-card-head">
@@ -656,7 +737,7 @@ export class ExoplanetSpecModal {
                   <span class="exospec-card-meta mono" data-slot="species-meta">9 Active Species</span>
                 </div>
                 <div class="exospec-table-scroll">
-                  <table class="exospec-table">
+                  <table class="exospec-table" aria-label="Per-species spectral feature amplitudes and JWST detection budget">
                     <thead>
                       <tr>
                         <th>Species</th>
@@ -676,7 +757,7 @@ export class ExoplanetSpecModal {
             </section>
 
             <!-- Tab 2: Molecular Opacity Breakdown -->
-            <section class="exospec-panel" data-panel="opacity">
+            <section id="exospec-panel-opacity" class="exospec-panel" role="tabpanel" aria-labelledby="exospec-tab-opacity" data-panel="opacity" hidden>
               <div class="exospec-chip-bar" data-slot="species-chip-bar"></div>
               <div class="exospec-dual-grid">
                 <div class="exospec-canvas-card exospec-canvas-xl">
@@ -701,7 +782,7 @@ export class ExoplanetSpecModal {
             </section>
 
             <!-- Tab 3: T(P) Profile & Secondary Eclipse -->
-            <section class="exospec-panel" data-panel="tp-eclipse">
+            <section id="exospec-panel-tp-eclipse" class="exospec-panel" role="tabpanel" aria-labelledby="exospec-tab-tp-eclipse" data-panel="tp-eclipse" hidden>
               <div class="exospec-dual-grid">
                 <div class="exospec-canvas-card exospec-canvas-xl">
                   <div class="exospec-card-head">
@@ -725,7 +806,7 @@ export class ExoplanetSpecModal {
             </section>
 
             <!-- Tab 4: Multi-Transit S/N & JWST Benchmarks -->
-            <section class="exospec-panel" data-panel="benchmarks">
+            <section id="exospec-panel-benchmarks" class="exospec-panel" role="tabpanel" aria-labelledby="exospec-tab-benchmarks" data-panel="benchmarks" hidden>
               <div class="exospec-dual-grid">
                 <div class="exospec-canvas-card exospec-canvas-xl">
                   <div class="exospec-card-head">
@@ -742,7 +823,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono">ERS\u2003ERO\u2003GO</span>
                   </div>
                   <div class="exospec-table-scroll">
-                    <table class="exospec-table">
+                    <table class="exospec-table" aria-label="Curated JWST exoplanet benchmarks">
                       <thead>
                         <tr>
                           <th>Planet</th>
@@ -811,85 +892,102 @@ export class ExoplanetSpecModal {
 
   private bindEvents(): void {
     this.el.addEventListener('click', (e) => {
+      if (this.destroyed) return;
       if (e.target === this.el) this.close();
     });
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
+      if (!this.destroyed) this.close();
+    });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const next = btn.dataset.tab as ExoplanetTabId;
-        if (!next || next === this.activeTab) return;
+        if (this.destroyed) return;
+        const next = btn.dataset.tab as ExoplanetTabId | undefined;
+        if (!next || !VALID_EXO_TABS.has(next) || next === this.activeTab) return;
         this.activeTab = next;
         uisfx.play('select');
         this.syncTabButtons();
-        requestAnimationFrame(() => this.redrawActiveTab());
+        this.scheduleRedraw();
       });
     });
 
-    this.presetSelect.addEventListener('change', () => {
+    this.presetSelect?.addEventListener('change', () => {
+      if (this.destroyed) return;
       this.applyPreset(this.presetSelect.value as ExoplanetPresetId);
     });
 
-    this.instSelect.addEventListener('change', () => {
-      this.instrument = this.instSelect.value as JwstInstrumentId;
+    this.instSelect?.addEventListener('change', () => {
+      if (this.destroyed) return;
+      const next = this.instSelect.value as JwstInstrumentId;
+      if (!VALID_JWST_INSTRUMENTS.has(next)) return;
+      this.instrument = next;
       uisfx.play('select');
       this.scheduleFetch();
     });
 
-    this.bgSelect.addEventListener('change', () => {
-      this.bgGas = this.bgSelect.value as BackgroundGasId;
+    this.bgSelect?.addEventListener('change', () => {
+      if (this.destroyed) return;
+      const next = this.bgSelect.value as BackgroundGasId;
+      if (!VALID_BG_GASES.has(next)) return;
+      this.bgGas = next;
       uisfx.play('select');
       this.scheduleFetch();
     });
 
-    const bindSlider = (name: string, onChange: (val: number) => void) => {
+    const bindSlider = (name: string, min: number, max: number, onChange: (val: number) => void) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${name}"]`);
       if (!input) return;
       input.addEventListener('input', () => {
-        onChange(Number(input.value));
+        if (this.destroyed) return;
+        const parsed = Number(input.value);
+        if (!Number.isFinite(parsed)) return;
+        onChange(clampFinite(parsed, min, max, min));
         this.syncSliderLabels();
         this.scheduleFetch();
       });
     };
 
-    bindSlider('teq', (v) => { this.tEq = v; });
-    bindSlider('gammag', (v) => { this.gammaG = v; });
-    bindSlider('pcloud', (v) => { this.logPCloud = v; });
-    bindSlider('haze', (v) => { this.hazeFactor = v; });
-    bindSlider('ntr', (v) => { this.nTransits = Math.max(1, Math.round(v)); });
-    bindSlider('h2o', (v) => { this.logH2o = v; });
-    bindSlider('co2', (v) => { this.logCo2 = v; });
-    bindSlider('ch4', (v) => { this.logCh4 = v; });
-    bindSlider('so2', (v) => { this.logSo2 = v; });
-    bindSlider('o3', (v) => { this.logO3 = v; });
-    bindSlider('co', (v) => { this.logCo = v; });
+    bindSlider('teq', 200, 2800, (v) => { this.tEq = v; });
+    bindSlider('gammag', 0.1, 4.0, (v) => { this.gammaG = v; });
+    bindSlider('pcloud', -5.0, 1.0, (v) => { this.logPCloud = v; });
+    bindSlider('haze', 0.5, 50.0, (v) => { this.hazeFactor = v; });
+    bindSlider('ntr', 1, 50, (v) => { this.nTransits = Math.max(1, Math.min(50, Math.round(v))); });
+    bindSlider('h2o', -9.0, -1.0, (v) => { this.logH2o = v; });
+    bindSlider('co2', -9.0, -1.0, (v) => { this.logCo2 = v; });
+    bindSlider('ch4', -9.0, -1.0, (v) => { this.logCh4 = v; });
+    bindSlider('so2', -10.0, -3.0, (v) => { this.logSo2 = v; });
+    bindSlider('o3', -12.0, -3.5, (v) => { this.logO3 = v; });
+    bindSlider('co', -9.0, -1.0, (v) => { this.logCo = v; });
 
     this.el.querySelector<HTMLInputElement>('[data-toggle="errbars"]')?.addEventListener('change', (e) => {
+      if (this.destroyed) return;
       this.showErrorBars = (e.target as HTMLInputElement).checked;
       this.redrawActiveTab();
     });
     this.el.querySelector<HTMLInputElement>('[data-toggle="callouts"]')?.addEventListener('change', (e) => {
+      if (this.destroyed) return;
       this.showCallouts = (e.target as HTMLInputElement).checked;
       this.redrawActiveTab();
     });
     this.el.querySelector<HTMLInputElement>('[data-toggle="zoom-inst"]')?.addEventListener('change', (e) => {
+      if (this.destroyed) return;
       this.zoomToBandpass = (e.target as HTMLInputElement).checked;
       this.redrawActiveTab();
     });
 
     this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
-      void this.triggerExport('csv');
+      if (!this.destroyed) void this.triggerExport('csv');
     });
     this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => {
-      void this.triggerExport('latex');
+      if (!this.destroyed) void this.triggerExport('latex');
     });
     this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener('click', () => {
-      void this.triggerExport('bibtex');
+      if (!this.destroyed) void this.triggerExport('bibtex');
     });
 
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => {
-        if (this.openFlag) this.redrawActiveTab();
+        if (!this.destroyed && this.openFlag) this.redrawActiveTab();
       });
       const mainEl = this.el.querySelector('.exospec-main');
       if (mainEl) this._roTargetEl = mainEl;
@@ -900,14 +998,14 @@ export class ExoplanetSpecModal {
   }
 
   private applyPreset(id: ExoplanetPresetId): void {
+    if (!Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, id)) return;
     const def = PRESET_DEFAULTS[id];
-    if (!def) return;
     this.preset = id;
-    this.presetSelect.value = id;
+    if (this.presetSelect) this.presetSelect.value = id;
     this.instrument = def.instrument;
-    this.instSelect.value = def.instrument;
+    if (this.instSelect) this.instSelect.value = def.instrument;
     this.bgGas = def.bg;
-    this.bgSelect.value = def.bg;
+    if (this.bgSelect) this.bgSelect.value = def.bg;
     this.tEq = def.tEq;
     this.gammaG = def.gammaG;
     this.logPCloud = def.logPCloud;
@@ -941,7 +1039,7 @@ export class ExoplanetSpecModal {
     set('so2', this.logSo2);
     set('o3', this.logO3);
     set('co', this.logCo);
-    this.bgSelect.value = this.bgGas;
+    if (this.bgSelect) this.bgSelect.value = this.bgGas;
   }
 
   private syncSliderLabels(): void {
@@ -949,62 +1047,70 @@ export class ExoplanetSpecModal {
       const el = this.el.querySelector(`[data-val="${key}"]`);
       if (el) el.textContent = txt;
     };
-    const pBar = Math.pow(10, this.logPCloud);
-    const pStr = pBar >= 0.1 ? `${pBar.toFixed(2)} bar` : `${(pBar * 1000).toFixed(pBar >= 0.001 ? 1 : 2)} mbar`;
-    set('teq', `${Math.round(this.tEq)} K`);
-    set('gammag', `${this.gammaG.toFixed(2)}${this.gammaG > 1.73 ? ' (Inv)' : ''}`);
+    const pBar = Number.isFinite(this.logPCloud) ? Math.pow(10, clampFinite(this.logPCloud, -5, 1, -0.82)) : NaN;
+    const pStr = !Number.isFinite(pBar)
+      ? '\u2014'
+      : pBar >= 0.1
+        ? `${pBar.toFixed(2)} bar`
+        : `${(pBar * 1000).toFixed(pBar >= 0.001 ? 1 : 2)} mbar`;
+    set('teq', Number.isFinite(this.tEq) ? `${Math.round(this.tEq)} K` : '\u2014');
+    set('gammag', `${safeFixed(this.gammaG, 2)}${Number.isFinite(this.gammaG) && this.gammaG > 1.73 ? ' (Inv)' : ''}`);
     set('pcloud', pStr);
-    set('haze', `${this.hazeFactor.toFixed(1)}×`);
-    set('ntr', `${this.nTransits}`);
-    set('h2o', `${this.logH2o.toFixed(2)}`);
-    set('co2', `${this.logCo2.toFixed(2)}`);
-    set('ch4', `${this.logCh4.toFixed(2)}`);
-    set('so2', `${this.logSo2.toFixed(2)}`);
-    set('o3', `${this.logO3.toFixed(2)}`);
-    set('co', `${this.logCo.toFixed(2)}`);
+    set('haze', `${safeFixed(this.hazeFactor, 1)}×`);
+    set('ntr', Number.isFinite(this.nTransits) ? `${this.nTransits}` : '\u2014');
+    set('h2o', safeFixed(this.logH2o, 2));
+    set('co2', safeFixed(this.logCo2, 2));
+    set('ch4', safeFixed(this.logCh4, 2));
+    set('so2', safeFixed(this.logSo2, 2));
+    set('o3', safeFixed(this.logO3, 2));
+    set('co', safeFixed(this.logCo, 2));
   }
 
   private syncTabButtons(): void {
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const active = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', active);
+      panel.hidden = !active;
     });
   }
 
   private buildRequestPayload(): Record<string, unknown> {
     return {
-      preset: this.preset,
-      instrument: this.instrument,
-      background_gas: this.bgGas,
-      t_eq_k: this.tEq,
-      gamma_guillot: this.gammaG,
-      p_cloud_bar: Math.pow(10, this.logPCloud),
-      haze_factor: this.hazeFactor,
-      n_transits: this.nTransits,
-      log10_h2o: this.logH2o,
-      log10_co2: this.logCo2,
-      log10_ch4: this.logCh4,
-      log10_co: this.logCo,
-      log10_so2: this.logSo2,
-      log10_o3: this.logO3,
+      preset: Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, this.preset) ? this.preset : 'wasp39b',
+      instrument: VALID_JWST_INSTRUMENTS.has(this.instrument) ? this.instrument : 'nirspec_prism',
+      background_gas: VALID_BG_GASES.has(this.bgGas) ? this.bgGas : 'h2_he',
+      t_eq_k: clampFinite(this.tEq, 200, 2800, 1116),
+      gamma_guillot: clampFinite(this.gammaG, 0.1, 4.0, 0.35),
+      p_cloud_bar: Math.pow(10, clampFinite(this.logPCloud, -5.0, 1.0, -0.82)),
+      haze_factor: clampFinite(this.hazeFactor, 0.5, 50.0, 2.0),
+      n_transits: Math.max(1, Math.min(50, Math.round(clampFinite(this.nTransits, 1, 50, 1)))),
+      log10_h2o: clampFinite(this.logH2o, -9.0, -1.0, -2.3),
+      log10_co2: clampFinite(this.logCo2, -9.0, -1.0, -3.85),
+      log10_ch4: clampFinite(this.logCh4, -9.0, -1.0, -7.0),
+      log10_co: clampFinite(this.logCo, -9.0, -1.0, -2.5),
+      log10_so2: clampFinite(this.logSo2, -10.0, -3.0, -4.85),
+      log10_o3: clampFinite(this.logO3, -12.0, -3.5, -12.0),
     };
   }
 
   private scheduleFetch(): void {
+    if (this.destroyed) return;
     if (this.fetchTimer !== null) window.clearTimeout(this.fetchTimer);
     this.fetchTimer = window.setTimeout(() => {
       this.fetchTimer = null;
-      void this.refreshAll(false);
+      if (!this.destroyed) void this.refreshAll(false);
     }, 60);
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     this.needsRefresh = false;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Running RT…';
+    if (this.statusEl) this.statusEl.textContent = 'Running RT…';
     if (!this.data) {
       this.renderColdSkeletons();
     }
@@ -1016,33 +1122,46 @@ export class ExoplanetSpecModal {
         signal: ctrl.signal,
         body: JSON.stringify(this.buildRequestPayload()),
       }).then(async (r) => {
-        if (ctrl.signal.aborted || seq !== this.reqSeq) return null;
+        if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return null;
         if (!r.ok) throw new Error(`HTTP ${r.status}`);
-        return (await r.json()) as ExoplanetSpecResult;
+        const parsed: unknown = await r.json();
+        if (!isValidAnalyzeResult(parsed)) {
+          throw new Error('Invalid exoplanet analysis response payload');
+        }
+        return parsed;
       });
 
       const benchPromise = needBenchmarks
         ? fetch(`${API_BASE}/api/exoplanet/benchmarks`, { signal: ctrl.signal }).then(async (r) => {
-            if (ctrl.signal.aborted || seq !== this.reqSeq) return null;
+            if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return null;
             if (!r.ok) throw new Error(`HTTP ${r.status}`);
-            return (await r.json()) as ExoplanetBenchmarksBundle;
+            const parsed: unknown = await r.json();
+            if (!isValidBenchmarksBundle(parsed)) {
+              throw new Error('Invalid JWST benchmarks response payload');
+            }
+            return parsed;
           })
         : Promise.resolve(this.benchmarks);
 
       const [analyzeRes, benchRes] = await Promise.allSettled([analyzePromise, benchPromise]);
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (this.destroyed || ctrl.signal.aborted || seq !== this.reqSeq) return;
 
       if (benchRes.status === 'fulfilled' && benchRes.value) {
         this.benchmarks = benchRes.value;
         this.renderBenchmarksTable();
-      } else if (benchRes.status === 'rejected' && !this.benchmarks) {
+      } else if (benchRes.status === 'rejected' && !this.benchmarks && this.benchTableBodyEl) {
         this.benchTableBodyEl.innerHTML = `<tr><td colspan="6">JWST benchmarks unavailable.</td></tr>`;
       }
 
       if (analyzeRes.status === 'fulfilled' && analyzeRes.value) {
         this.data = analyzeRes.value;
-        const shortName = this.data.preset_name.split('(')[0].trim();
-        this.statusEl.textContent = `${shortName}\u2003${this.data.elapsed_ms.toFixed(1)} ms`;
+        const shortName =
+          typeof this.data.preset_name === 'string' && this.data.preset_name.length > 0
+            ? this.data.preset_name.split('(')[0].trim()
+            : this.preset;
+        if (this.statusEl) {
+          this.statusEl.textContent = `${shortName}\u2003${safeFixed(this.data.elapsed_ms, 1)} ms`;
+        }
         this.renderKpis(this.data);
         this.renderSpeciesTable(this.data);
         this.renderSpeciesChipBar(this.data);
@@ -1050,12 +1169,15 @@ export class ExoplanetSpecModal {
         this.redrawActiveTab();
       } else if (analyzeRes.status === 'rejected') {
         const err = analyzeRes.reason;
+        if (isAbortError(err)) return;
         const msg = err instanceof Error ? err.message : String(err);
-        this.statusEl.textContent = `Error: ${msg}`;
+        if (this.statusEl) this.statusEl.textContent = `Error: ${msg}`;
         if (!this.data) {
-          this.kpiStripEl.innerHTML = '';
-          this.speciesTableBodyEl.innerHTML = `<tr><td colspan="8">Radiative transfer spectrum unavailable.</td></tr>`;
-          this.speciesChipBarEl.innerHTML = '';
+          if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+          if (this.speciesTableBodyEl) {
+            this.speciesTableBodyEl.innerHTML = `<tr><td colspan="8">Radiative transfer spectrum unavailable.</td></tr>`;
+          }
+          if (this.speciesChipBarEl) this.speciesChipBarEl.innerHTML = '';
         }
       }
     } finally {
@@ -1064,36 +1186,63 @@ export class ExoplanetSpecModal {
   }
 
   private async triggerExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/exoplanet/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildRequestPayload(),
         }),
       });
+      if (this.destroyed || ctrl.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const payload = (await resp.json()) as { filename: string; content: string };
+      const payload: unknown = await resp.json();
+      if (this.destroyed || ctrl.signal.aborted) return;
+      if (
+        !isRecord(payload) ||
+        typeof payload.filename !== 'string' ||
+        payload.filename.trim().length === 0 ||
+        typeof payload.content !== 'string'
+      ) {
+        throw new Error('Invalid export response payload');
+      }
       const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
       downloadTextFile(payload.content, payload.filename, mime);
       this.opts.onNotify?.(`Exported ${payload.filename}`, 'Exoplanet Spectroscopy');
     } catch (err) {
+      if (this.destroyed || ctrl.signal.aborted || isAbortError(err)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.opts.onNotify?.(`Export failed: ${msg}`, 'Exoplanet Spectroscopy');
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderKpis(d: ExoplanetSpecResult): void {
-    const topDet = [...d.species_breakdown].sort((a, b) => b.detection_sigma - a.detection_sigma)[0];
+    if (!this.kpiStripEl) return;
+    const species = Array.isArray(d.species_breakdown) ? d.species_breakdown : [];
+    const topDet = [...species].sort(
+      (a, b) =>
+        (Number.isFinite(b.detection_sigma) ? b.detection_sigma : -Infinity) -
+        (Number.isFinite(a.detection_sigma) ? a.detection_sigma : -Infinity),
+    )[0];
     const radiusStr =
-      d.r_p_rjup >= 0.45
-        ? `${d.r_p_rjup.toFixed(2)} <i>R</i><sub>Jup</sub>`
-        : `${d.r_p_rearth.toFixed(2)} <i>R</i><sub>⊕</sub>`;
+      Number.isFinite(d.r_p_rjup) && d.r_p_rjup >= 0.45
+        ? `${safeFixed(d.r_p_rjup, 2)} <i>R</i><sub>Jup</sub>`
+        : `${safeFixed(d.r_p_rearth, 2)} <i>R</i><sub>⊕</sub>`;
     const pCloudStr =
-      d.p_cloud_bar >= 0.1
-        ? `${d.p_cloud_bar.toFixed(2)} bar`
-        : `${(d.p_cloud_bar * 1000).toFixed(d.p_cloud_bar >= 0.001 ? 1 : 2)} mbar`;
+      !Number.isFinite(d.p_cloud_bar) || d.p_cloud_bar < 0
+        ? '—'
+        : d.p_cloud_bar >= 0.1
+          ? `${d.p_cloud_bar.toFixed(2)} bar`
+          : `${(d.p_cloud_bar * 1000).toFixed(d.p_cloud_bar >= 0.001 ? 1 : 2)} mbar`;
+    const nTrDisplay = Number.isFinite(d.n_transits) ? d.n_transits : '—';
 
     this.kpiStripEl.innerHTML = `
       <div class="exospec-kpi">
@@ -1103,7 +1252,7 @@ export class ExoplanetSpecModal {
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Baseline $(R_p/R_\\star)^2$')}</span>
-        <span class="exospec-kpi-val mono">${Number.isFinite(d.baseline_transit_ppm) ? Math.round(d.baseline_transit_ppm).toLocaleString() : '—'} ppm</span>
+        <span class="exospec-kpi-val mono">${safeRoundLocale(d.baseline_transit_ppm)} ppm</span>
         <span class="exospec-kpi-sub">${radiusStr}\u20031<i>H</i> = ${safeFixed(d.scale_height_signal_ppm, 1)} ppm</span>
       </div>
       <div class="exospec-kpi">
@@ -1114,7 +1263,7 @@ export class ExoplanetSpecModal {
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">Strongest Detection</span>
         <span class="exospec-kpi-val mono">${topDet ? `${speciesHtml(topDet.species_id)} ${safeFixed(topDet.detection_sigma, 1)}σ` : '—'}</span>
-        <span class="exospec-kpi-sub">${d.n_transits} transit${d.n_transits === 1 ? '' : 's'}\u2003χ<sup>2</sup><sub>ν</sub> = ${safeFixed(d.chi2_reduced, 2)}</span>
+        <span class="exospec-kpi-sub">${nTrDisplay} transit${d.n_transits === 1 ? '' : 's'}\u2003χ<sup>2</sup><sub>ν</sub> = ${safeFixed(d.chi2_reduced, 2)}</span>
       </div>
       <div class="exospec-kpi">
         <span class="exospec-kpi-label">${formatMathHtml('Secondary Eclipse $F_p/F_\\star$')}</span>
@@ -1130,27 +1279,39 @@ export class ExoplanetSpecModal {
   }
 
   private renderSpeciesTable(d: ExoplanetSpecResult): void {
+    if (!this.speciesTableBodyEl) return;
     const t = getPlotTheme();
-    const sorted = [...d.species_breakdown].sort((a, b) => b.detection_sigma - a.detection_sigma);
+    const species = Array.isArray(d.species_breakdown) ? d.species_breakdown : [];
+    const sorted = [...species].sort(
+      (a, b) =>
+        (Number.isFinite(b.detection_sigma) ? b.detection_sigma : -Infinity) -
+        (Number.isFinite(a.detection_sigma) ? a.detection_sigma : -Infinity),
+    );
     const metaEl = this.el.querySelector('[data-slot="species-meta"]');
     if (metaEl) {
-      const det5 = sorted.filter((s) => s.detection_sigma >= 5.0).length;
-      metaEl.textContent = `${det5} species >= 5σ (${d.n_transits} transit${d.n_transits === 1 ? '' : 's'})`;
+      const det5 = sorted.filter((s) => Number.isFinite(s.detection_sigma) && s.detection_sigma >= 5.0).length;
+      const nTrDisplay = Number.isFinite(d.n_transits) ? d.n_transits : '—';
+      metaEl.textContent = `${det5} species >= 5σ (${nTrDisplay} transit${d.n_transits === 1 ? '' : 's'})`;
     }
 
     this.speciesTableBodyEl.innerHTML = sorted
       .map((sp) => {
         const col = speciesColor(sp.species_id, t);
-        const tr5 = sp.transits_for_5sigma >= 999 ? '> 999' : sp.transits_for_5sigma.toFixed(1);
-        const sigClass = sp.detection_sigma >= 5.0 ? 'exospec-sig-strong' : sp.detection_sigma >= 3.0 ? 'exospec-sig-mid' : '';
+        const tr5 = !Number.isFinite(sp.transits_for_5sigma)
+          ? '—'
+          : sp.transits_for_5sigma >= 999
+            ? '> 999'
+            : sp.transits_for_5sigma.toFixed(1);
+        const sigVal = Number.isFinite(sp.detection_sigma) ? sp.detection_sigma : -Infinity;
+        const sigClass = sigVal >= 5.0 ? 'exospec-sig-strong' : sigVal >= 3.0 ? 'exospec-sig-mid' : '';
         return `
           <tr>
             <td><span class="exospec-swatch" style="background:${col}"></span><strong>${speciesHtml(sp.species_id)}</strong></td>
-            <td class="mono">${sp.log10_vmr.toFixed(2)}</td>
-            <td class="mono">${sp.flagship_band_um.toFixed(2)} μm</td>
-            <td class="mono">${sp.peak_feature_ppm.toFixed(1)}</td>
-            <td class="mono ${sigClass}"><strong>${sp.detection_sigma.toFixed(1)}σ</strong></td>
-            <td class="mono">${sp.detection_sigma_1tr.toFixed(1)}σ</td>
+            <td class="mono">${safeFixed(sp.log10_vmr, 2)}</td>
+            <td class="mono">${safeFixed(sp.flagship_band_um, 2)} μm</td>
+            <td class="mono">${safeFixed(sp.peak_feature_ppm, 1)}</td>
+            <td class="mono ${sigClass}"><strong>${safeFixed(sp.detection_sigma, 1)}σ</strong></td>
+            <td class="mono">${safeFixed(sp.detection_sigma_1tr, 1)}σ</td>
             <td class="mono">${tr5}</td>
             <td>${formatDetectionsHtml(sp.role_note)}</td>
           </tr>
@@ -1160,16 +1321,18 @@ export class ExoplanetSpecModal {
   }
 
   private renderSpeciesChipBar(d: ExoplanetSpecResult): void {
+    if (!this.speciesChipBarEl) return;
     const t = getPlotTheme();
-    this.speciesChipBarEl.innerHTML = d.species_breakdown
+    const species = Array.isArray(d.species_breakdown) ? d.species_breakdown : [];
+    this.speciesChipBarEl.innerHTML = species
       .map((sp) => {
         const active = this.isolatedSpecies.has(sp.species_id);
         const col = speciesColor(sp.species_id, t);
         return `
-          <button type="button" class="exospec-chip ${active ? 'active' : ''}" data-cursor="pointer" data-species-chip="${escapeHtml(sp.species_id)}">
+          <button type="button" class="exospec-chip ${active ? 'active' : ''}" data-cursor="pointer" aria-pressed="${active}" data-species-chip="${escapeHtml(sp.species_id)}">
             <span class="exospec-swatch" style="background:${col}"></span>
             <span>${speciesHtml(sp.species_id)}</span>
-            <span class="mono exospec-chip-ppm">${sp.peak_feature_ppm.toFixed(0)} ppm</span>
+            <span class="mono exospec-chip-ppm">${safeFixed(sp.peak_feature_ppm, 0)} ppm</span>
           </button>
         `;
       })
@@ -1177,6 +1340,7 @@ export class ExoplanetSpecModal {
 
     this.speciesChipBarEl.querySelectorAll<HTMLButtonElement>('[data-species-chip]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (this.destroyed) return;
         const sid = btn.dataset.speciesChip;
         if (!sid) return;
         if (this.isolatedSpecies.has(sid)) {
@@ -1194,16 +1358,17 @@ export class ExoplanetSpecModal {
   }
 
   private renderBenchmarksTable(): void {
-    if (!this.benchmarks) return;
+    if (!this.benchmarks || !this.benchTableBodyEl || !Array.isArray(this.benchmarks.benchmarks)) return;
     this.benchTableBodyEl.innerHTML = this.benchmarks.benchmarks
       .map((b) => {
         const active = b.preset_id === this.preset;
+        const tEqLabel = Number.isFinite(b.t_eq_k) ? `${Math.round(b.t_eq_k)} K` : '—';
         return `
           <tr class="exospec-bench-click ${active ? 'exospec-row-highlight' : ''}" data-cursor="pointer" data-load-preset="${escapeHtml(b.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
             <td><strong>${escapeHtml(b.planet_name)}</strong></td>
             <td class="mono">${formatRadiusLabelHtml(b.r_p_label)}</td>
-            <td class="mono">${Math.round(b.t_eq_k)} K</td>
-            <td class="mono">${b.scale_height_km.toFixed(1)}</td>
+            <td class="mono">${tEqLabel}</td>
+            <td class="mono">${safeFixed(b.scale_height_km, 1)}</td>
             <td>${escapeHtml(b.instrument)}\u2003${formatDetectionsHtml(b.key_detections)}</td>
             <td>${escapeHtml(b.citation)}</td>
           </tr>
@@ -1213,8 +1378,9 @@ export class ExoplanetSpecModal {
 
     this.benchTableBodyEl.querySelectorAll<HTMLElement>('[data-load-preset]').forEach((row) => {
       const activate = () => {
+        if (this.destroyed) return;
         const pid = row.dataset.loadPreset as ExoplanetPresetId | undefined;
-        if (pid && PRESET_DEFAULTS[pid]) {
+        if (pid && Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, pid)) {
           this.applyPreset(pid);
         }
       };
@@ -1229,7 +1395,7 @@ export class ExoplanetSpecModal {
   }
 
   private redrawActiveTab(): void {
-    if (!this.data) return;
+    if (this.destroyed || !this.data) return;
     const transBadge = this.el.querySelector('[data-slot="trans-badge"]');
     if (transBadge) {
       const shortInst =
@@ -1238,21 +1404,24 @@ export class ExoplanetSpecModal {
           : this.instrument === 'miri_lrs'
             ? 'MIRI LRS'
             : 'NIRSpec PRISM';
-      transBadge.textContent = `${shortInst}\u2003${this.data.n_transits} tr`;
+      transBadge.textContent = `${shortInst}\u2003${Number.isFinite(this.data.n_transits) ? this.data.n_transits : '—'} tr`;
     }
     const residBadge = this.el.querySelector('[data-slot="resid-badge"]');
     if (residBadge) {
-      residBadge.textContent = `χ²/ν = ${this.data.chi2_reduced.toFixed(2)}\u2003Δχ² LOO`;
+      residBadge.textContent = `χ²/ν = ${safeFixed(this.data.chi2_reduced, 2)}\u2003Δχ² LOO`;
     }
     const tpBadge = this.el.querySelector('[data-slot="tp-badge"]');
     if (tpBadge) {
       tpBadge.textContent = this.data.has_thermal_inversion
-        ? `Inversion (γ = ${this.data.gamma_guillot.toFixed(2)})`
-        : `Non-Inverted (γ = ${this.data.gamma_guillot.toFixed(2)})`;
+        ? `Inversion (γ = ${safeFixed(this.data.gamma_guillot, 2)})`
+        : `Non-Inverted (γ = ${safeFixed(this.data.gamma_guillot, 2)})`;
     }
     const eclBadge = this.el.querySelector('[data-slot="eclipse-badge"]');
     if (eclBadge) {
-      eclBadge.textContent = `Peak ${this.data.peak_eclipse_ppm.toFixed(0)} ppm\u2003Mean ${Math.round(this.data.mean_brightness_temp_k)} K`;
+      const tbStr = Number.isFinite(this.data.mean_brightness_temp_k)
+        ? Math.round(this.data.mean_brightness_temp_k)
+        : '—';
+      eclBadge.textContent = `Peak ${safeFixed(this.data.peak_eclipse_ppm, 0)} ppm\u2003Mean ${tbStr} K`;
     }
 
     if (this.activeTab === 'transmission') {
@@ -1287,20 +1456,33 @@ export class ExoplanetSpecModal {
     const pw = Math.max(80, w - padL - padR);
     const ph = Math.max(80, h - padT - padB);
 
-    const xMin = this.zoomToBandpass ? d.instrument_min_um * 0.96 : 0.5;
-    const xMax = this.zoomToBandpass ? d.instrument_max_um * 1.03 : 12.0;
+    const instMin = Number.isFinite(d.instrument_min_um) && d.instrument_min_um > 0 ? d.instrument_min_um : 0.6;
+    const instMax = Number.isFinite(d.instrument_max_um) && d.instrument_max_um > instMin ? d.instrument_max_um : 5.3;
+    const xMin = this.zoomToBandpass ? instMin * 0.96 : 0.5;
+    const xMax = this.zoomToBandpass ? instMax * 1.03 : 12.0;
     const useLogX = !this.zoomToBandpass;
 
     const toX = (lam: number): number => {
       if (useLogX) {
-        const f = (Math.log(Math.max(0.45, lam)) - Math.log(xMin)) / (Math.log(xMax) - Math.log(xMin));
+        const f = (Math.log(Math.max(0.45, lam)) - Math.log(xMin)) / Math.max(1e-6, Math.log(xMax) - Math.log(xMin));
         return padL + f * pw;
       }
       return padL + ((lam - xMin) / Math.max(1e-6, xMax - xMin)) * pw;
     };
 
-    const visSpec = d.spectrum.filter((p) => p.wavelength_um >= xMin && p.wavelength_um <= xMax);
-    const activeSpec = visSpec.length > 2 ? visSpec : d.spectrum;
+    const fullSpec = Array.isArray(d.spectrum)
+      ? d.spectrum.filter(
+          (p) =>
+            Number.isFinite(p.wavelength_um) &&
+            p.wavelength_um > 0 &&
+            Number.isFinite(p.continuum_depth_ppm) &&
+            Number.isFinite(p.transit_depth_ppm),
+        )
+      : [];
+    if (fullSpec.length === 0) return;
+
+    const visSpec = fullSpec.filter((p) => p.wavelength_um >= xMin && p.wavelength_um <= xMax);
+    const activeSpec = visSpec.length > 2 ? visSpec : fullSpec;
 
     let yMin = Infinity;
     let yMax = -Infinity;
@@ -1309,12 +1491,24 @@ export class ExoplanetSpecModal {
       if (p.transit_depth_ppm < yMin) yMin = p.transit_depth_ppm;
       if (p.transit_depth_ppm > yMax) yMax = p.transit_depth_ppm;
     }
+    const mockPoints = Array.isArray(d.jwst_mock_points) ? d.jwst_mock_points : [];
     if (this.showErrorBars) {
-      for (const pt of d.jwst_mock_points) {
+      for (const pt of mockPoints) {
+        if (
+          !Number.isFinite(pt.wavelength_um) ||
+          !Number.isFinite(pt.observed_depth_ppm) ||
+          !Number.isFinite(pt.error_ppm)
+        ) {
+          continue;
+        }
         if (pt.wavelength_um < xMin || pt.wavelength_um > xMax) continue;
         if (pt.observed_depth_ppm - pt.error_ppm < yMin) yMin = pt.observed_depth_ppm - pt.error_ppm;
         if (pt.observed_depth_ppm + pt.error_ppm > yMax) yMax = pt.observed_depth_ppm + pt.error_ppm;
       }
+    }
+    if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+      yMin = 0;
+      yMax = 100;
     }
     const span = Math.max(40, yMax - yMin);
     yMin -= span * 0.14;
@@ -1419,7 +1613,14 @@ export class ExoplanetSpecModal {
       ctx.strokeStyle = t.isLight ? 'rgba(17, 19, 24, 0.58)' : 'rgba(244, 245, 247, 0.65)';
       ctx.fillStyle = t.isLight ? '#111318' : '#f8fafc';
       ctx.lineWidth = 1.1;
-      for (const pt of d.jwst_mock_points) {
+      for (const pt of mockPoints) {
+        if (
+          !Number.isFinite(pt.wavelength_um) ||
+          !Number.isFinite(pt.observed_depth_ppm) ||
+          !Number.isFinite(pt.error_ppm)
+        ) {
+          continue;
+        }
         if (pt.wavelength_um < xMin || pt.wavelength_um > xMax) continue;
         const cx = toX(pt.wavelength_um);
         const cy = toY(pt.observed_depth_ppm);
@@ -1574,8 +1775,8 @@ export class ExoplanetSpecModal {
     const topH = Math.max(70, Math.floor(h * 0.34));
     const pw = Math.max(80, w - padL - padR);
 
-    const xMin = d.instrument_min_um;
-    const xMax = d.instrument_max_um;
+    const xMin = Number.isFinite(d.instrument_min_um) ? d.instrument_min_um : 0.6;
+    const xMax = Number.isFinite(d.instrument_max_um) && d.instrument_max_um > xMin ? d.instrument_max_um : 5.3;
     const toX = (lam: number) => padL + ((lam - xMin) / Math.max(1e-6, xMax - xMin)) * pw;
     const toYRes = (sig: number) => topT + topH * (0.5 - Math.max(-3.5, Math.min(3.5, sig)) / 7.2);
 
@@ -1601,7 +1802,9 @@ export class ExoplanetSpecModal {
     ctx.fillText('−2σ', padL - 5, toYRes(-2) + 3);
 
     // Residual points
-    for (const pt of d.jwst_mock_points) {
+    const mockPts = Array.isArray(d.jwst_mock_points) ? d.jwst_mock_points : [];
+    for (const pt of mockPts) {
+      if (!Number.isFinite(pt.wavelength_um) || !Number.isFinite(pt.residual_sigma)) continue;
       const x = toX(pt.wavelength_um);
       const y = toYRes(pt.residual_sigma);
       const y0 = toYRes(0);
@@ -1629,10 +1832,12 @@ export class ExoplanetSpecModal {
     const botB = 26;
     const botH = Math.max(90, h - botT - botB);
 
-    const ranked = [...d.species_breakdown]
+    const species = Array.isArray(d.species_breakdown) ? d.species_breakdown : [];
+    const ranked = [...species]
+      .filter((s) => Number.isFinite(s.detection_sigma))
       .sort((a, b) => b.detection_sigma - a.detection_sigma)
       .slice(0, 7);
-    const maxSig = Math.max(8.0, ...ranked.map((s) => s.detection_sigma)) * 1.15;
+    const maxSig = Math.max(8.0, finiteMax(ranked.map((s) => s.detection_sigma), 8.0)) * 1.15;
 
     ctx.font = `600 10px ${UI_SANS}`;
     ctx.fillStyle = t.textSec;
@@ -1718,6 +1923,17 @@ export class ExoplanetSpecModal {
     const pw = Math.max(80, w - padL - padR);
     const ph = Math.max(80, h - padT - padB);
 
+    const spec = Array.isArray(d.spectrum)
+      ? d.spectrum.filter(
+          (p) =>
+            Number.isFinite(p.wavelength_um) &&
+            p.wavelength_um > 0 &&
+            Number.isFinite(p.continuum_depth_ppm) &&
+            Number.isFinite(p.transit_depth_ppm),
+        )
+      : [];
+    if (spec.length === 0) return;
+
     const xMin = 0.5;
     const xMax = 12.0;
     const toX = (lam: number) =>
@@ -1725,9 +1941,13 @@ export class ExoplanetSpecModal {
 
     let yMin = Infinity;
     let yMax = -Infinity;
-    for (const p of d.spectrum) {
+    for (const p of spec) {
       if (p.continuum_depth_ppm < yMin) yMin = p.continuum_depth_ppm;
       if (p.transit_depth_ppm > yMax) yMax = p.transit_depth_ppm;
+    }
+    if (!Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+      yMin = 0;
+      yMax = 100;
     }
     const span = Math.max(30, yMax - yMin);
     yMin -= span * 0.1;
@@ -1769,7 +1989,7 @@ export class ExoplanetSpecModal {
     ctx.lineWidth = 1.25;
     ctx.setLineDash([4, 4]);
     ctx.beginPath();
-    d.spectrum.forEach((p, idx) => {
+    spec.forEach((p, idx) => {
       const x = toX(p.wavelength_um);
       const y = toY(p.continuum_depth_ppm);
       if (idx === 0) ctx.moveTo(x, y);
@@ -1779,17 +1999,32 @@ export class ExoplanetSpecModal {
     ctx.setLineDash([]);
 
     // Individual active species isolated curves
-    for (const sp of d.species_breakdown) {
-      if (!this.isolatedSpecies.has(sp.species_id) || sp.peak_feature_ppm < 1.0) continue;
+    const species = Array.isArray(d.species_breakdown) ? d.species_breakdown : [];
+    for (const sp of species) {
+      if (
+        !this.isolatedSpecies.has(sp.species_id) ||
+        !Number.isFinite(sp.peak_feature_ppm) ||
+        sp.peak_feature_ppm < 1.0 ||
+        !Array.isArray(sp.isolated_depth_ppm)
+      ) {
+        continue;
+      }
       const col = speciesColor(sp.species_id, t);
       ctx.strokeStyle = col;
       ctx.lineWidth = 1.8;
       ctx.beginPath();
+      let started = false;
       d.spectrum.forEach((p, idx) => {
+        const val = sp.isolated_depth_ppm[idx];
+        if (!Number.isFinite(p.wavelength_um) || p.wavelength_um <= 0 || !Number.isFinite(val)) return;
         const x = toX(p.wavelength_um);
-        const y = toY(sp.isolated_depth_ppm[idx]);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        const y = toY(val);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       });
       ctx.stroke();
     }
@@ -1798,7 +2033,7 @@ export class ExoplanetSpecModal {
     ctx.strokeStyle = t.isLight ? 'rgba(17, 19, 24, 0.72)' : 'rgba(255, 255, 255, 0.75)';
     ctx.lineWidth = 1.3;
     ctx.beginPath();
-    d.spectrum.forEach((p, idx) => {
+    spec.forEach((p, idx) => {
       const x = toX(p.wavelength_um);
       const y = toY(p.transit_depth_ppm);
       if (idx === 0) ctx.moveTo(x, y);
@@ -1846,15 +2081,22 @@ export class ExoplanetSpecModal {
     const pw = Math.max(80, w - padL - padR);
     const ph = Math.max(80, h - padT - padB);
 
+    if (!Array.isArray(d.spectrum) || d.spectrum.length === 0) return;
+
     const xMin = 0.5;
     const xMax = 12.0;
     const toX = (lam: number) =>
       padL + ((Math.log(lam) - Math.log(xMin)) / (Math.log(xMax) - Math.log(xMin))) * pw;
 
-    const activeSp = d.species_breakdown.filter(
-      (sp) => this.isolatedSpecies.has(sp.species_id) && sp.peak_feature_ppm >= 1.0,
+    const species = Array.isArray(d.species_breakdown) ? d.species_breakdown : [];
+    const activeSp = species.filter(
+      (sp) =>
+        this.isolatedSpecies.has(sp.species_id) &&
+        Number.isFinite(sp.peak_feature_ppm) &&
+        sp.peak_feature_ppm >= 1.0 &&
+        Array.isArray(sp.excess_ppm),
     );
-    const yMax = Math.max(30, ...activeSp.map((s) => s.peak_feature_ppm)) * 1.15;
+    const yMax = Math.max(30, finiteMax(activeSp.map((s) => s.peak_feature_ppm), 30)) * 1.15;
     const toY = (ppm: number) => padT + ph * (1 - ppm / yMax);
 
     ctx.strokeStyle = t.grid;
@@ -1888,14 +2130,22 @@ export class ExoplanetSpecModal {
 
     for (const sp of activeSp) {
       const col = speciesColor(sp.species_id, t);
+      const pts: Array<{ x: number; y: number }> = [];
+      d.spectrum.forEach((p, idx) => {
+        const val = sp.excess_ppm[idx];
+        if (!Number.isFinite(p.wavelength_um) || p.wavelength_um <= 0 || !Number.isFinite(val)) return;
+        pts.push({ x: toX(p.wavelength_um), y: toY(val) });
+      });
+      if (pts.length === 0) continue;
+
       ctx.fillStyle = col;
       ctx.globalAlpha = t.isLight ? 0.14 : 0.18;
       ctx.beginPath();
-      ctx.moveTo(toX(d.spectrum[0].wavelength_um), toY(0));
-      d.spectrum.forEach((p, idx) => {
-        ctx.lineTo(toX(p.wavelength_um), toY(sp.excess_ppm[idx]));
-      });
-      ctx.lineTo(toX(d.spectrum[d.spectrum.length - 1].wavelength_um), toY(0));
+      ctx.moveTo(pts[0].x, toY(0));
+      for (const pt of pts) {
+        ctx.lineTo(pt.x, pt.y);
+      }
+      ctx.lineTo(pts[pts.length - 1].x, toY(0));
       ctx.closePath();
       ctx.fill();
 
@@ -1903,11 +2153,9 @@ export class ExoplanetSpecModal {
       ctx.strokeStyle = col;
       ctx.lineWidth = 1.8;
       ctx.beginPath();
-      d.spectrum.forEach((p, idx) => {
-        const x = toX(p.wavelength_um);
-        const y = toY(sp.excess_ppm[idx]);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      pts.forEach((pt, idx) => {
+        if (idx === 0) ctx.moveTo(pt.x, pt.y);
+        else ctx.lineTo(pt.x, pt.y);
       });
       ctx.stroke();
     }
@@ -1952,11 +2200,20 @@ export class ExoplanetSpecModal {
     const pw = Math.max(80, w - padL - padR);
     const ph = Math.max(80, h - padT - padB);
 
+    const tpPoints = Array.isArray(d.tp_profile)
+      ? d.tp_profile.filter((pt) => Number.isFinite(pt.temperature_k) && Number.isFinite(pt.pressure_bar) && pt.pressure_bar > 0)
+      : [];
+    if (tpPoints.length === 0) return;
+
     let tMin = Infinity;
     let tMax = -Infinity;
-    for (const pt of d.tp_profile) {
+    for (const pt of tpPoints) {
       if (pt.temperature_k < tMin) tMin = pt.temperature_k;
       if (pt.temperature_k > tMax) tMax = pt.temperature_k;
+    }
+    if (!Number.isFinite(tMin) || !Number.isFinite(tMax)) {
+      tMin = 200;
+      tMax = 1500;
     }
     const tSpan = Math.max(150, tMax - tMin);
     tMin = Math.max(0, tMin - tSpan * 0.14);
@@ -1968,8 +2225,9 @@ export class ExoplanetSpecModal {
     const toY = (pBar: number) => padT + ((Math.log10(Math.max(1e-8, pBar)) - logPMin) / (logPMax - logPMin)) * ph;
 
     // Shaded opaque grey cloud deck region (P >= P_cloud)
-    const yCloud = toY(d.p_cloud_bar);
-    if (yCloud < padT + ph) {
+    const hasValidCloud = Number.isFinite(d.p_cloud_bar) && d.p_cloud_bar > 0;
+    const yCloud = hasValidCloud ? toY(d.p_cloud_bar) : padT + ph + 1;
+    if (hasValidCloud && yCloud < padT + ph) {
       ctx.fillStyle = t.isLight ? 'rgba(71, 85, 105, 0.14)' : 'rgba(148, 163, 184, 0.14)';
       ctx.fillRect(padL, Math.max(padT, yCloud), pw, padT + ph - Math.max(padT, yCloud));
     }
@@ -2009,26 +2267,28 @@ export class ExoplanetSpecModal {
     }
 
     // T_eq vertical reference line
-    const xTeq = toX(d.t_eq_k);
-    if (xTeq >= padL && xTeq <= padL + pw) {
-      ctx.strokeStyle = t.amber;
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([4, 4]);
-      ctx.beginPath();
-      ctx.moveTo(xTeq, padT);
-      ctx.lineTo(xTeq, padT + ph);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      drawMathText(ctx, `T_eq = ${Math.round(d.t_eq_k)} K`, Math.min(xTeq + 5, padL + pw - 82), padT + 14, {
-        align: 'left',
-        color: t.amber,
-        size: 10,
-        weight: '600',
-      });
+    if (Number.isFinite(d.t_eq_k)) {
+      const xTeq = toX(d.t_eq_k);
+      if (xTeq >= padL && xTeq <= padL + pw) {
+        ctx.strokeStyle = t.amber;
+        ctx.lineWidth = 1.2;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(xTeq, padT);
+        ctx.lineTo(xTeq, padT + ph);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        drawMathText(ctx, `T_eq = ${Math.round(d.t_eq_k)} K`, Math.min(xTeq + 5, padL + pw - 82), padT + 14, {
+          align: 'left',
+          color: t.amber,
+          size: 10,
+          weight: '600',
+        });
+      }
     }
 
     // Cloud deck top boundary
-    if (yCloud >= padT && yCloud <= padT + ph) {
+    if (hasValidCloud && yCloud >= padT && yCloud <= padT + ph) {
       ctx.strokeStyle = t.slate;
       ctx.lineWidth = 1.5;
       ctx.setLineDash([5, 3]);
@@ -2040,12 +2300,19 @@ export class ExoplanetSpecModal {
       ctx.font = `600 10px ${UI_SANS}`;
       ctx.fillStyle = t.textSec;
       ctx.textAlign = 'right';
-      ctx.fillText(`Cloud Top (${d.p_cloud_bar.toPrecision(2)} bar)`, padL + pw - 6, Math.max(padT + 14, yCloud - 5));
+      ctx.fillText(`Cloud Top (${safePrecision(d.p_cloud_bar, 2)} bar)`, padL + pw - 6, Math.max(padT + 14, yCloud - 5));
     }
 
     // Photosphere marker (median P_phot in bandpass)
-    const phots = d.spectrum
-      .filter((p) => p.wavelength_um >= d.instrument_min_um && p.wavelength_um <= d.instrument_max_um)
+    const phots = (Array.isArray(d.spectrum) ? d.spectrum : [])
+      .filter(
+        (p) =>
+          Number.isFinite(p.wavelength_um) &&
+          p.wavelength_um >= d.instrument_min_um &&
+          p.wavelength_um <= d.instrument_max_um &&
+          Number.isFinite(p.photosphere_p_bar) &&
+          p.photosphere_p_bar > 0,
+      )
       .map((p) => p.photosphere_p_bar)
       .sort((a, b) => a - b);
     if (phots.length > 0) {
@@ -2071,7 +2338,7 @@ export class ExoplanetSpecModal {
     ctx.strokeStyle = d.has_thermal_inversion ? t.rose : t.cyan;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
-    d.tp_profile.forEach((pt, idx) => {
+    tpPoints.forEach((pt, idx) => {
       const x = toX(pt.temperature_k);
       const y = toY(pt.pressure_bar);
       if (idx === 0) ctx.moveTo(x, y);
@@ -2121,11 +2388,20 @@ export class ExoplanetSpecModal {
     // Show 1.5 - 12.0 um where thermal emission is physically significant
     const xMin = 1.5;
     const xMax = 12.0;
-    const vis = d.spectrum.filter((p) => p.wavelength_um >= xMin && p.wavelength_um <= xMax);
+    const vis = (Array.isArray(d.spectrum) ? d.spectrum : []).filter(
+      (p) =>
+        Number.isFinite(p.wavelength_um) &&
+        p.wavelength_um >= xMin &&
+        p.wavelength_um <= xMax &&
+        Number.isFinite(p.eclipse_depth_ppm) &&
+        Number.isFinite(p.brightness_temp_k),
+    );
+    if (vis.length === 0) return;
+
     const toX = (lam: number) =>
       padL + ((Math.log(lam) - Math.log(xMin)) / (Math.log(xMax) - Math.log(xMin))) * pw;
 
-    const eclMax = Math.max(20, ...vis.map((p) => p.eclipse_depth_ppm)) * 1.18;
+    const eclMax = Math.max(20, finiteMax(vis.map((p) => p.eclipse_depth_ppm), 20)) * 1.18;
     const toYEcl = (ppm: number) => padT + ph * (1 - ppm / eclMax);
 
     let tbMin = Infinity;
@@ -2199,11 +2475,18 @@ export class ExoplanetSpecModal {
     ctx.stroke();
 
     // Mock JWST eclipse data points
-    if (this.showErrorBars) {
+    if (this.showErrorBars && Array.isArray(d.jwst_mock_points)) {
       ctx.strokeStyle = t.isLight ? 'rgba(194, 65, 12, 0.55)' : 'rgba(251, 146, 60, 0.65)';
       ctx.fillStyle = t.orange;
       ctx.lineWidth = 1.0;
       for (const pt of d.jwst_mock_points) {
+        if (
+          !Number.isFinite(pt.wavelength_um) ||
+          !Number.isFinite(pt.observed_eclipse_ppm) ||
+          !Number.isFinite(pt.eclipse_error_ppm)
+        ) {
+          continue;
+        }
         if (pt.wavelength_um < xMin || pt.wavelength_um > xMax) continue;
         const cx = toX(pt.wavelength_um);
         const cy = toYEcl(pt.observed_eclipse_ppm);
@@ -2298,10 +2581,16 @@ export class ExoplanetSpecModal {
       { id: 'co', label: 'CO', getVal: (p) => p.sigma_co },
     ];
 
+    const snPts = Array.isArray(d.transit_sn_curves)
+      ? d.transit_sn_curves.filter((pt) => Number.isFinite(pt.n_transits))
+      : [];
+    if (snPts.length === 0) return;
+
     let maxVal = 15.0;
-    for (const pt of d.transit_sn_curves) {
+    for (const pt of snPts) {
       for (const c of curves) {
-        maxVal = Math.max(maxVal, c.getVal(pt));
+        const v = c.getVal(pt);
+        if (Number.isFinite(v)) maxVal = Math.max(maxVal, v);
       }
     }
     const logYMin = Math.log10(0.5);
@@ -2309,7 +2598,8 @@ export class ExoplanetSpecModal {
 
     const toX = (ntr: number) => padL + ((ntr - 1) / 49) * pw;
     const toY = (sig: number) => {
-      const ly = Math.log10(Math.max(0.5, sig));
+      const safeSig = Number.isFinite(sig) ? sig : 0.5;
+      const ly = Math.log10(Math.max(0.5, safeSig));
       return padT + ph * (1 - (ly - logYMin) / (logYMax - logYMin));
     };
 
@@ -2356,7 +2646,8 @@ export class ExoplanetSpecModal {
     }
 
     // Current N_transits vertical marker
-    const curX = toX(Math.min(50, d.n_transits));
+    const curNtr = Number.isFinite(d.n_transits) ? Math.max(1, Math.min(50, d.n_transits)) : 1;
+    const curX = toX(curNtr);
     ctx.strokeStyle = t.accent;
     ctx.lineWidth = 1.4;
     ctx.setLineDash([3, 3]);
@@ -2373,17 +2664,24 @@ export class ExoplanetSpecModal {
     ctx.clip();
 
     for (const c of curves) {
-      const lastVal = c.getVal(d.transit_sn_curves[d.transit_sn_curves.length - 1]);
-      if (lastVal < 0.25) continue;
+      const lastVal = c.getVal(snPts[snPts.length - 1]);
+      if (!Number.isFinite(lastVal) || lastVal < 0.25) continue;
       const col = speciesColor(c.id, t);
       ctx.strokeStyle = col;
       ctx.lineWidth = 2.0;
       ctx.beginPath();
-      d.transit_sn_curves.forEach((pt, idx) => {
+      let started = false;
+      snPts.forEach((pt) => {
+        const val = c.getVal(pt);
+        if (!Number.isFinite(val)) return;
         const x = toX(pt.n_transits);
-        const y = toY(c.getVal(pt));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+        const y = toY(val);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
       });
       ctx.stroke();
     }
