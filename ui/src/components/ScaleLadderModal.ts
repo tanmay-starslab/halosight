@@ -76,6 +76,40 @@ interface CosmicScaleRung {
 
 const LOG_MIN = SCALE_LOG_MIN;
 const LOG_MAX = SCALE_LOG_MAX;
+const DEFAULT_LOG_PC = 5.2;
+
+function clampLogPc(value: number, fallback = DEFAULT_LOG_PC): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(LOG_MIN, Math.min(LOG_MAX, value));
+}
+
+function clampAlpha(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+const VALID_LAUNCH_ACTIONS = new Set<ScaleLadderLabAction>([
+  'exoplanetSpec',
+  'protoDisk',
+  'starforgeGmc',
+  'dustPolarization',
+  'transients',
+  'mockSps',
+  'diskIsm',
+  'agnSmbh',
+  'gwSmbh',
+  'load3dCgmHalo',
+  'bayesianLab',
+  'adaptiveLod',
+  'workflowWorkbench',
+  'xrismSz',
+  'lensingPhaseSpace',
+  'lssBao',
+  'reionization',
+  'frbTomography',
+]);
+
+const VALID_WORKBENCH_SCALES = new Set<ScaleId>(['ISM', 'CGM', 'ICM', 'IGM']);
 
 const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
   {
@@ -465,7 +499,12 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
 ];
 
 function findNearestRung(log10Pc: number): CosmicScaleRung {
-  return COSMIC_RUNGS[findNearestRungIndex(log10Pc, COSMIC_RUNGS)];
+  const safeLog = clampLogPc(log10Pc);
+  const rawIdx = findNearestRungIndex(safeLog, COSMIC_RUNGS);
+  const idx = Number.isFinite(rawIdx)
+    ? Math.max(0, Math.min(COSMIC_RUNGS.length - 1, Math.trunc(rawIdx)))
+    : 0;
+  return COSMIC_RUNGS[idx];
 }
 
 const RUNG_TO_WORKBENCH_SCALE: Readonly<Partial<Record<string, ScaleId>>> = {
@@ -484,10 +523,8 @@ function prefersReducedMotion(): boolean {
 }
 
 
-let scaleLadderStylesInjected = false;
 function ensureScaleLadderStyles(): void {
-  if (scaleLadderStylesInjected || typeof document === 'undefined') return;
-  scaleLadderStylesInjected = true;
+  if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('cgs-scale-ladder-styles')) return;
 
   const style = document.createElement('style');
@@ -1190,11 +1227,13 @@ export class ScaleLadderModal {
   }
   private _focusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
+  private _listenerAbort: AbortController | null = null;
+  private destroyed = false;
   readonly el: HTMLElement;
   private openFlag = false;
   private openerEl: HTMLElement | null = null;
-  private currentLogPc = 5.2; // Starts on Rung 6: Circumgalactic Medium (CGM) Halos
-  private targetLogPc = 5.2;
+  private currentLogPc = DEFAULT_LOG_PC; // Starts on Rung 6: Circumgalactic Medium (CGM) Halos
+  private targetLogPc = DEFAULT_LOG_PC;
   private displayMode: UiMode = 'research';
   private rafId: number | null = null;
   private animPhase = 0;
@@ -1206,6 +1245,8 @@ export class ScaleLadderModal {
   private canvas!: HTMLCanvasElement;
   private unitGridEl!: HTMLElement;
   private detailColEl!: HTMLElement;
+  private prevRungBtn: HTMLButtonElement | null = null;
+  private nextRungBtn: HTMLButtonElement | null = null;
   private rungButtons = new Map<string, HTMLButtonElement>();
   private modeButtons = new Map<UiMode, HTMLButtonElement>();
 
@@ -1218,63 +1259,96 @@ export class ScaleLadderModal {
     this.bindEvents();
 
     this._unsubStore = store.subscribe((state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (this.destroyed || !this.openFlag) return;
+      if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.renderActiveRungDetail();
         this.drawViewport();
       }
-      if (changed.has('uiMode') && this.openFlag) {
+      if (changed.has('uiMode')) {
         this.setDisplayMode(state.uiMode);
       }
     });
   }
 
   isOpen(): boolean {
-    return this.openFlag;
+    return this.openFlag && !this.destroyed;
   }
 
   open(initialRungId?: string): void {
+    if (this.destroyed) return;
     const wasOpen = this.openFlag;
     if (!wasOpen) {
-      this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      this.openerEl =
+        typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
     }
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate();
     this.openFlag = true;
-    this.displayMode = store.get().uiMode;
-    if (initialRungId) {
-      const found = COSMIC_RUNGS.find((r) => r.id === initialRungId);
+    const st = store.get();
+    this.displayMode = st.uiMode === 'explorer' ? 'explorer' : 'research';
+    if (typeof initialRungId === 'string' && initialRungId.trim().length > 0) {
+      const targetId = initialRungId.trim();
+      const found = COSMIC_RUNGS.find((r) => r.id === targetId);
       if (found) {
-        this.currentLogPc = found.log10Pc;
-        this.targetLogPc = found.log10Pc;
+        this.currentLogPc = clampLogPc(found.log10Pc);
+        this.targetLogPc = clampLogPc(found.log10Pc);
       }
+    } else {
+      this.currentLogPc = clampLogPc(this.currentLogPc);
+      this.targetLogPc = clampLogPc(this.targetLogPc);
     }
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     if (!wasOpen) {
-      this.el.querySelector<HTMLElement>('.sl-card')?.focus({ preventScroll: true });
+      try {
+        this.el.querySelector<HTMLElement>('.sl-card')?.focus({ preventScroll: true });
+      } catch {
+        // Ignore focus errors in minimal DOM environments
+      }
     }
     uisfx.play('popover-open');
     this.syncModeButtons();
     this.syncScrubberAndReadout();
     this.renderActiveRungDetail();
     this.startAnimationLoop();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openFlag) return;
+    this._focusTrap?.deactivate({ restoreFocus: false });
+    if (!this.openFlag) {
+      this.stopAnimationLoop();
+      this.openerEl = null;
+      return;
+    }
     this.openFlag = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     this.stopAnimationLoop();
-    if (!opts?.silent) uisfx.play('popover-close');
+    if (!opts?.silent && !this.destroyed) uisfx.play('popover-close');
     const opener = this.openerEl;
     this.openerEl = null;
-    if (opener && document.contains(opener)) {
-      opener.focus();
+    if (
+      !opts?.silent &&
+      !this.destroyed &&
+      opener &&
+      typeof document !== 'undefined' &&
+      document.contains(opener) &&
+      opener.isConnected
+    ) {
+      try {
+        opener.focus();
+      } catch {
+        // Ignore focus errors in minimal DOM environments
+      }
     }
-    this.opts.onClose?.();
+    if (!this.destroyed) {
+      this.opts?.onClose?.();
+    }
   }
 
   private renderShell(): void {
@@ -1282,13 +1356,15 @@ export class ScaleLadderModal {
       return `
         <button
           type="button"
+          id="sl-tab-${escapeHtml(rung.id)}"
           class="sl-rung-node"
           role="tab"
           aria-selected="false"
+          aria-controls="sl-detail-panel"
           tabindex="-1"
           data-rung-id="${escapeHtml(rung.id)}"
           data-cursor="pointer"
-          style="--rung-accent: ${rung.accentDark};"
+          style="--rung-accent: ${escapeHtml(rung.accentDark)};"
           data-tooltip="${escapeHtml(rung.title)} (${escapeHtml(rung.scaleRangeLabel)})"
         >
           <span class="sl-node-dot-row">
@@ -1301,20 +1377,24 @@ export class ScaleLadderModal {
       `;
     }).join('');
 
+    const initialUnits = logPcToUnits(this.currentLogPc);
+    const initialRung = findNearestRung(this.targetLogPc);
+    const initialValueText = `${initialUnits.dominantSpanLabel}, ${initialRung.shortLabel}, light travel ${initialUnits.lightTravelLabel}`;
+
     this.el.innerHTML = `
-      <div class="sl-card" role="dialog" aria-modal="true" aria-label="Cosmic Scale Ladder (18 Orders of Magnitude)" tabindex="-1">
+      <div class="sl-card" role="dialog" aria-modal="true" aria-labelledby="cgs-scale-ladder-title" tabindex="-1">
         <header class="sl-header">
           <div class="sl-header-left">
             <span class="sl-header-icon" aria-hidden="true">${iconSvg('morph-web', 15)}</span>
             <div class="sl-title-wrap">
-              <h2 class="sl-title">Cosmic Scale Ladder (18 Orders of Magnitude)</h2>
+              <h2 id="cgs-scale-ladder-title" class="sl-title">Cosmic Scale Ladder (18 Orders of Magnitude)</h2>
               <span class="sl-subtitle">Interactive physical ruler spanning 10<sup>4</sup> km exoplanet atmospheres to 1 Gpc cosmic web</span>
             </div>
           </div>
           <div class="sl-header-right">
             <div class="sl-mode-toggle" role="group" aria-label="Explanation detail level">
-              <button type="button" class="sl-mode-btn" data-sl-mode="explorer" data-cursor="pointer">Explorer</button>
-              <button type="button" class="sl-mode-btn active" data-sl-mode="research" data-cursor="pointer">Research</button>
+              <button type="button" class="sl-mode-btn" data-sl-mode="explorer" data-cursor="pointer" aria-pressed="false">Explorer</button>
+              <button type="button" class="sl-mode-btn active" data-sl-mode="research" data-cursor="pointer" aria-pressed="true">Research</button>
             </div>
             <button type="button" class="sl-close-btn" data-action="close" data-cursor="pointer" aria-label="Close Cosmic Scale Ladder">
               ${iconSvg('close', 14)}
@@ -1349,6 +1429,10 @@ export class ScaleLadderModal {
               max="${LOG_MAX}"
               step="0.05"
               value="${this.currentLogPc}"
+              aria-valuemin="${LOG_MIN}"
+              aria-valuemax="${LOG_MAX}"
+              aria-valuenow="${this.currentLogPc.toFixed(2)}"
+              aria-valuetext="${escapeHtml(initialValueText)}"
               aria-label="Logarithmic cosmic scale scrubber from 10⁻⁹ parsec to 10⁹ parsec"
             />
             <div class="sl-decade-ticks mono" aria-hidden="true">
@@ -1375,7 +1459,7 @@ export class ScaleLadderModal {
             </div>
           </div>
 
-          <section class="sl-detail-col" data-slot="detail-col">${renderSkeletonCardStack({ label: 'Loading cosmic scale regime details', cards: [{ titleWidth: 52, lineWidths: [88, 76] }, { titleWidth: 44, lineWidths: [72, 64], compact: true }] })}</section>
+          <section id="sl-detail-panel" class="sl-detail-col" role="tabpanel" aria-labelledby="sl-tab-cgm" data-slot="detail-col">${renderSkeletonCardStack({ label: 'Loading cosmic scale regime details', cards: [{ titleWidth: 52, lineWidths: [88, 76] }, { titleWidth: 44, lineWidths: [72, 64], compact: true }] })}</section>
         </div>
       </div>
     `;
@@ -1386,91 +1470,153 @@ export class ScaleLadderModal {
     this.canvas = this.el.querySelector('[data-slot="viewport-canvas"]')!;
     this.unitGridEl = this.el.querySelector('[data-slot="unit-grid"]')!;
     this.detailColEl = this.el.querySelector('[data-slot="detail-col"]')!;
+    this.prevRungBtn = this.el.querySelector<HTMLButtonElement>('[data-action="prev-rung"]');
+    this.nextRungBtn = this.el.querySelector<HTMLButtonElement>('[data-action="next-rung"]');
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-rung-id]').forEach((btn) => {
-      this.rungButtons.set(btn.dataset.rungId!, btn);
+      const id = btn.dataset.rungId;
+      if (id) this.rungButtons.set(id, btn);
     });
     this.el.querySelectorAll<HTMLButtonElement>('[data-sl-mode]').forEach((btn) => {
-      this.modeButtons.set(btn.dataset.slMode as UiMode, btn);
+      const mode = btn.dataset.slMode;
+      if (mode === 'explorer' || mode === 'research') {
+        this.modeButtons.set(mode, btn);
+      }
     });
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
+    this._listenerAbort?.abort();
+    const ctrl = new AbortController();
+    this._listenerAbort = ctrl;
+    const listenerOpts = { signal: ctrl.signal };
+
+    this.el.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        if (e.target === this.el) {
+          this.close();
+        }
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelector('[data-action="close"]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
         this.close();
-      }
-    });
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-      this.close();
-    });
+    this.prevRungBtn?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        const active = findNearestRung(this.targetLogPc);
+        const curIdx = Math.max(0, COSMIC_RUNGS.indexOf(active));
+        const prevIdx = Math.max(0, curIdx - 1);
+        if (prevIdx === curIdx) return;
+        uisfx.play('click');
+        this.selectRung(COSMIC_RUNGS[prevIdx]);
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-action="prev-rung"]')?.addEventListener('click', () => {
-      const active = findNearestRung(this.targetLogPc);
-      const prevIdx = Math.max(0, active.index - 2);
-      uisfx.play('click');
-      this.selectRung(COSMIC_RUNGS[prevIdx]);
-    });
-
-    this.el.querySelector('[data-action="next-rung"]')?.addEventListener('click', () => {
-      const active = findNearestRung(this.targetLogPc);
-      const nextIdx = Math.min(COSMIC_RUNGS.length - 1, active.index);
-      uisfx.play('click');
-      this.selectRung(COSMIC_RUNGS[nextIdx]);
-    });
+    this.nextRungBtn?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        const active = findNearestRung(this.targetLogPc);
+        const curIdx = Math.max(0, COSMIC_RUNGS.indexOf(active));
+        const nextIdx = Math.min(COSMIC_RUNGS.length - 1, curIdx + 1);
+        if (nextIdx === curIdx) return;
+        uisfx.play('click');
+        this.selectRung(COSMIC_RUNGS[nextIdx]);
+      },
+      listenerOpts,
+    );
 
     for (const [id, btn] of this.rungButtons) {
-      btn.addEventListener('click', () => {
-        const rung = COSMIC_RUNGS.find((r) => r.id === id);
-        if (!rung) return;
-        uisfx.play('select');
-        this.selectRung(rung);
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          const rung = COSMIC_RUNGS.find((r) => r.id === id);
+          if (!rung) return;
+          uisfx.play('select');
+          this.selectRung(rung);
+        },
+        listenerOpts,
+      );
     }
 
     for (const [mode, btn] of this.modeButtons) {
-      btn.addEventListener('click', () => {
-        uisfx.play('click');
-        this.setDisplayMode(mode);
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          uisfx.play('click');
+          this.setDisplayMode(mode);
+        },
+        listenerOpts,
+      );
     }
 
-    this.scrubberInput.addEventListener('input', () => {
-      const val = Number(this.scrubberInput.value);
-      if (!Number.isFinite(val)) return;
-      this.currentLogPc = val;
-      this.targetLogPc = val;
-      this.syncScrubberAndReadout();
-      this.renderActiveRungDetail();
-      this.drawViewport();
-    });
+    this.scrubberInput?.addEventListener(
+      'input',
+      () => {
+        if (this.destroyed || !this.scrubberInput) return;
+        const raw = this.scrubberInput.value;
+        if (typeof raw !== 'string' || raw.trim().length === 0) return;
+        const val = Number(raw);
+        if (!Number.isFinite(val)) return;
+        const clamped = clampLogPc(val);
+        this.currentLogPc = clamped;
+        this.targetLogPc = clamped;
+        this.syncScrubberAndReadout();
+        this.renderActiveRungDetail();
+        this.drawViewport();
+      },
+      listenerOpts,
+    );
 
-    this.detailColEl.addEventListener('click', (e) => {
-      const targetEl = e.target as HTMLElement | null;
-      const jumpBtn = targetEl?.closest<HTMLButtonElement>('[data-jump-scale]');
-      if (jumpBtn) {
-        const scale = jumpBtn.dataset.jumpScale as ScaleId | undefined;
-        if (!scale) return;
-        const rung = findNearestRung(this.targetLogPc);
+    this.detailColEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const targetEl = e.target instanceof Element ? e.target : null;
+        if (!targetEl) return;
+        const jumpBtn = targetEl.closest<HTMLButtonElement>('[data-jump-scale]');
+        if (jumpBtn) {
+          const scale = jumpBtn.dataset.jumpScale as ScaleId | undefined;
+          if (!scale || !VALID_WORKBENCH_SCALES.has(scale)) return;
+          const rung = findNearestRung(this.targetLogPc);
+          uisfx.play('select');
+          this.close({ silent: true });
+          this.opts?.onJumpScale?.(scale);
+          this.opts?.onNotify?.(`Switched to ${scale} scale`, rung.title);
+          return;
+        }
+        const btn = targetEl.closest<HTMLButtonElement>('[data-launch-action]');
+        if (!btn) return;
+        const action = btn.dataset.launchAction as ScaleLadderLabAction | undefined;
+        if (!action || !VALID_LAUNCH_ACTIONS.has(action)) return;
         uisfx.play('select');
         this.close({ silent: true });
-        this.opts.onJumpScale?.(scale);
-        this.opts.onNotify?.(`Switched to ${scale} scale`, rung.title);
-        return;
-      }
-      const btn = targetEl?.closest<HTMLButtonElement>('[data-launch-action]');
-      if (!btn) return;
-      const action = btn.dataset.launchAction as ScaleLadderLabAction | undefined;
-      if (!action) return;
-      uisfx.play('select');
-      this.close({ silent: true });
-      this.opts.onLaunchLab(action);
-    });
+        if (typeof this.opts?.onLaunchLab === 'function') {
+          this.opts.onLaunchLab(action);
+        }
+      },
+      listenerOpts,
+    );
   }
 
   private setDisplayMode(mode: UiMode): void {
-    this.displayMode = mode;
+    if (this.destroyed) return;
+    this.displayMode = mode === 'explorer' ? 'explorer' : 'research';
     this.syncModeButtons();
     this.renderActiveRungDetail();
   }
@@ -1484,25 +1630,56 @@ export class ScaleLadderModal {
   }
 
   private selectRung(rung: CosmicScaleRung): void {
-    this.currentLogPc = rung.log10Pc;
-    this.targetLogPc = rung.log10Pc;
-    this.scrubberInput.value = String(rung.log10Pc);
+    if (this.destroyed || !rung || !Number.isFinite(rung.log10Pc)) return;
+    const clamped = clampLogPc(rung.log10Pc);
+    this.currentLogPc = clamped;
+    this.targetLogPc = clamped;
+    if (this.scrubberInput) {
+      this.scrubberInput.value = String(clamped);
+    }
     this.syncScrubberAndReadout();
     this.renderActiveRungDetail();
     this.drawViewport();
   }
 
   private syncScrubberAndReadout(): void {
-    const logPc = this.currentLogPc;
+    if (this.destroyed) return;
+    const logPc = clampLogPc(this.currentLogPc);
+    this.currentLogPc = logPc;
+    this.targetLogPc = clampLogPc(this.targetLogPc, logPc);
     const units = logPcToUnits(logPc);
     const { pc, km, au, kpc, mpc, gpc, ly, dominantUnit } = units;
     const lightTime = units.lightTravelLabel;
     const active = findNearestRung(this.targetLogPc);
+    const activeIdx = Math.max(0, COSMIC_RUNGS.indexOf(active));
     const isLight = store.get().theme === 'light';
 
-    this.scrubberInput.value = logPc.toFixed(2);
-    this.readoutPrimaryEl.textContent = units.dominantSpanLabel;
-    this.readoutSecondaryEl.innerHTML = `10<sup>${escapeHtml(logPc.toFixed(1))}</sup> pc, Light travel: ${escapeHtml(lightTime)}`;
+    if (this.scrubberInput) {
+      this.scrubberInput.value = logPc.toFixed(2);
+      this.scrubberInput.setAttribute('aria-valuenow', logPc.toFixed(2));
+      this.scrubberInput.setAttribute(
+        'aria-valuetext',
+        `${units.dominantSpanLabel}, ${active.shortLabel}, light travel ${lightTime}`,
+      );
+    }
+    if (this.prevRungBtn) {
+      this.prevRungBtn.setAttribute('aria-disabled', String(activeIdx <= 0));
+    }
+    if (this.nextRungBtn) {
+      this.nextRungBtn.setAttribute('aria-disabled', String(activeIdx >= COSMIC_RUNGS.length - 1));
+    }
+    if (this.readoutPrimaryEl) {
+      this.readoutPrimaryEl.textContent = units.dominantSpanLabel;
+    }
+    if (this.readoutSecondaryEl) {
+      this.readoutSecondaryEl.innerHTML = `10<sup>${escapeHtml(logPc.toFixed(1))}</sup> pc, Light travel: ${escapeHtml(lightTime)}`;
+    }
+    if (this.canvas) {
+      this.canvas.setAttribute(
+        'aria-label',
+        `Animated nested cosmic scale schematic: ${active.title} (${units.dominantSpanLabel})`,
+      );
+    }
 
     const rungTabs: HTMLButtonElement[] = [];
     for (const rung of COSMIC_RUNGS) {
@@ -1524,28 +1701,32 @@ export class ScaleLadderModal {
       { key: 'ct', label: 'Light Travel', value: lightTime, highlight: true },
     ];
 
-    this.unitGridEl.innerHTML = cells
-      .map(
-        (c) => `
-          <div class="sl-unit-cell${c.highlight ? ' sl-unit-highlight' : ''}">
-            <div class="sl-unit-label">${escapeHtml(c.label)}</div>
-            <div class="sl-unit-val mono">${escapeHtml(c.value)}</div>
-          </div>
-        `,
-      )
-      .join('');
+    if (this.unitGridEl) {
+      this.unitGridEl.innerHTML = cells
+        .map(
+          (c) => `
+            <div class="sl-unit-cell${c.highlight ? ' sl-unit-highlight' : ''}">
+              <div class="sl-unit-label">${escapeHtml(c.label)}</div>
+              <div class="sl-unit-val mono">${escapeHtml(c.value)}</div>
+            </div>
+          `,
+        )
+        .join('');
+    }
   }
 
   private renderActiveRungDetail(): void {
+    if (this.destroyed || !this.detailColEl) return;
     const rung = findNearestRung(this.targetLogPc);
     const isLight = store.get().theme === 'light';
-    const detailKey = `${rung.id}|${this.displayMode}|${isLight ? 'light' : 'dark'}|${Boolean(this.opts.onJumpScale)}`;
+    const hasJumpScale = typeof this.opts?.onJumpScale === 'function';
+    const detailKey = `${rung.id}|${this.displayMode}|${isLight ? 'light' : 'dark'}|${hasJumpScale}`;
     if (detailKey === this.lastDetailKey) return;
     this.lastDetailKey = detailKey;
     const accent = isLight ? rung.accentLight : rung.accentDark;
     const isExplorer = this.displayMode === 'explorer';
 
-    const scaleDisplayHtml = rung.scaleRangeLabel
+    const scaleDisplayHtml = escapeHtml(rung.scaleRangeLabel)
       .replace(/10\^(-?\d+)/g, '10<sup>$1</sup>')
       .replace(/-/g, '−');
 
@@ -1613,6 +1794,7 @@ export class ScaleLadderModal {
       )
       .join('') + jumpScaleHtml;
 
+    this.detailColEl.setAttribute('aria-labelledby', `sl-tab-${rung.id}`);
     this.detailColEl.style.setProperty('--rung-accent', accent);
     this.detailColEl.innerHTML = `
       <div class="sl-detail-top">
@@ -1657,28 +1839,35 @@ export class ScaleLadderModal {
 
   private startAnimationLoop(): void {
     this.stopAnimationLoop();
-    if (prefersReducedMotion()) {
-      this.currentLogPc = this.targetLogPc;
+    if (this.destroyed || !this.openFlag) return;
+    if (prefersReducedMotion() || typeof requestAnimationFrame !== 'function') {
+      this.currentLogPc = clampLogPc(this.targetLogPc);
       this.syncScrubberAndReadout();
       this.drawViewport();
       return;
     }
     const tick = () => {
-      if (!this.openFlag) return;
+      if (this.destroyed || !this.openFlag) {
+        this.rafId = null;
+        return;
+      }
       if (prefersReducedMotion()) {
         this.rafId = null;
-        this.currentLogPc = this.targetLogPc;
+        this.currentLogPc = clampLogPc(this.targetLogPc);
         this.syncScrubberAndReadout();
         this.drawViewport();
         return;
       }
-      this.animPhase += 0.018;
-      const diff = this.targetLogPc - this.currentLogPc;
+      const phase = Number.isFinite(this.animPhase) ? this.animPhase : 0;
+      this.animPhase = (phase + 0.018) % (Math.PI * 200);
+      const target = clampLogPc(this.targetLogPc);
+      const current = clampLogPc(this.currentLogPc, target);
+      const diff = target - current;
       if (Math.abs(diff) > 0.004) {
-        this.currentLogPc += diff * 0.16;
+        this.currentLogPc = clampLogPc(current + diff * 0.16, target);
         this.syncScrubberAndReadout();
       } else if (diff !== 0) {
-        this.currentLogPc = this.targetLogPc;
+        this.currentLogPc = target;
         this.syncScrubberAndReadout();
       }
       this.drawViewport();
@@ -1689,16 +1878,22 @@ export class ScaleLadderModal {
 
   private stopAnimationLoop(): void {
     if (this.rafId !== null) {
-      cancelAnimationFrame(this.rafId);
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.rafId);
+      }
       this.rafId = null;
     }
   }
 
   private drawViewport(): void {
+    if (this.destroyed || !this.canvas || typeof this.canvas.getBoundingClientRect !== 'function') return;
     const rect = this.canvas.getBoundingClientRect();
-    const w = Math.max(300, Math.floor(rect.width || this.canvas.clientWidth || 480));
-    const h = Math.max(220, Math.floor(rect.height || this.canvas.clientHeight || 292));
-    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const rawW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : this.canvas.clientWidth || 480;
+    const rawH = Number.isFinite(rect?.height) && rect.height > 0 ? rect.height : this.canvas.clientHeight || 292;
+    const w = Math.max(300, Math.floor(rawW));
+    const h = Math.max(220, Math.floor(rawH));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(2, rawDpr) : 1;
     if (this.canvas.width !== Math.round(w * dpr) || this.canvas.height !== Math.round(h * dpr)) {
       this.canvas.width = Math.round(w * dpr);
       this.canvas.height = Math.round(h * dpr);
@@ -1707,8 +1902,10 @@ export class ScaleLadderModal {
     if (!ctx) return;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
+    const safeLogPc = clampLogPc(this.currentLogPc);
+    this.currentLogPc = safeLogPc;
     const isLight = store.get().theme === 'light';
-    const rung = findNearestRung(this.currentLogPc);
+    const rung = findNearestRung(safeLogPc);
     const accent = isLight ? rung.accentLight : rung.accentDark;
     const cx = w * 0.5;
     const cy = h * 0.48;
@@ -1750,7 +1947,7 @@ export class ScaleLadderModal {
       const u = (k - frac + 2.2) / 4.2;
       if (u <= 0.06 || u >= 1.15) continue;
       const r = u * maxR;
-      const alpha = Math.sin(Math.min(1, u) * Math.PI) * (isLight ? 0.34 : 0.3);
+      const alpha = clampAlpha(Math.sin(Math.min(1, u) * Math.PI) * (isLight ? 0.34 : 0.3));
       ctx.strokeStyle = isLight
         ? `rgba(15, 23, 42, ${alpha.toFixed(3)})`
         : `rgba(196, 208, 228, ${alpha.toFixed(3)})`;
@@ -1761,9 +1958,10 @@ export class ScaleLadderModal {
 
       const decadeExp = baseDecade + k;
       if (decadeExp >= -9 && decadeExp <= 9 && r > 28 && r < maxR * 0.98) {
+        const textAlpha = clampAlpha(alpha * 2.1);
         ctx.fillStyle = isLight
-          ? `rgba(51, 65, 85, ${(alpha * 2.1).toFixed(3)})`
-          : `rgba(180, 194, 218, ${(alpha * 2.1).toFixed(3)})`;
+          ? `rgba(51, 65, 85, ${textAlpha.toFixed(3)})`
+          : `rgba(180, 194, 218, ${textAlpha.toFixed(3)})`;
         ctx.fillText(`10${toUnicodeSupInt(decadeExp)} pc`, cx + r * 0.72 + 4, cy - r * 0.69);
       }
     }
@@ -1824,8 +2022,9 @@ export class ScaleLadderModal {
     accent: string,
     isLight: boolean,
   ): void {
+    if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(rad) || rad <= 0) return;
     ctx.save();
-    const t = this.animPhase;
+    const t = Number.isFinite(this.animPhase) ? this.animPhase : 0;
 
     if (rungId === 'exoplanets') {
       // Glowing stellar limb + transiting exoplanet with atmospheric terminator halo
@@ -1954,7 +2153,7 @@ export class ScaleLadderModal {
       const sy = -rad * 0.14;
       ctx.strokeStyle = isLight ? '#d97706' : '#fde047';
       ctx.lineWidth = 2;
-      ctx.globalAlpha = 1 - (pulse / (rad * 0.42));
+      ctx.globalAlpha = clampAlpha(1 - pulse / Math.max(1e-6, rad * 0.42));
       ctx.beginPath();
       ctx.arc(sx, sy, pulse, 0, Math.PI * 2);
       ctx.stroke();
@@ -2137,12 +2336,22 @@ export class ScaleLadderModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this._listenerAbort?.abort();
+    this._listenerAbort = null;
     this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this._unsubStore?.();
     this._unsubStore = null;
+    this.openerEl = null;
+    this.prevRungBtn = null;
+    this.nextRungBtn = null;
+    this.rungButtons.clear();
+    this.modeButtons.clear();
+    this.lastDetailKey = '';
     this.el.remove();
   }
 }

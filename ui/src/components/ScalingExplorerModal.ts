@@ -7,13 +7,17 @@ import {
   queryCatalogScatter,
   runObsCrossmatch,
   subscribeCatalogOverview,
+  type CatalogBinnedMedian,
   type CatalogColumnMeta,
   type CatalogColumnsOverview,
   type CatalogScatterPoint,
   type CatalogScatterQueryResponse,
+  type JoinedCatalogSummary,
   type ObsCrossmatchResult,
   type ObsSurvey,
   type SubhaloDossier,
+  type SubhaloDossierField,
+  type SubhaloDossierGroup,
 } from '../api/client';
 import { CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import {
@@ -30,7 +34,7 @@ import {
   type OffscreenStaticLayer,
   type RafScheduler,
 } from '../utils/canvasPerf';
-import { escapeCsvCell, escapeLatex } from '../lib/exportUtils';
+import { escapeCsvCell, escapeLatex, sanitizeExportFilename } from '../lib/exportUtils';
 import {
   pointInPolygon2D,
   selectionStore,
@@ -186,7 +190,8 @@ const CMAP_CIVIDIS: readonly [number, number, number][] = [
 ];
 
 function sampleContinuousColor(t: number, isLight: boolean, isCvd: boolean): string {
-  const clamped = Math.max(0, Math.min(1, t));
+  const safeT = Number.isFinite(t) ? t : 0;
+  const clamped = Math.max(0, Math.min(1, safeT));
   const stops = isCvd ? CMAP_CIVIDIS : isLight ? CMAP_VIRIDIS_LIGHT : CMAP_PLASMA;
   const scaled = clamped * (stops.length - 1);
   const idx = Math.min(stops.length - 2, Math.floor(scaled));
@@ -220,8 +225,66 @@ function formatTickCompact(v: number): string {
 }
 
 function formatSuppAxisTitle(meta: CatalogColumnMeta, isLog: boolean): string {
-  const unitSuffix = meta.unit ? ` [${meta.unit}]` : '';
-  return isLog ? `log10(${meta.label})${unitSuffix}` : `${meta.label}${unitSuffix}`;
+  const label = typeof meta.label === 'string' ? meta.label : '';
+  const unitSuffix = typeof meta.unit === 'string' && meta.unit ? ` [${meta.unit}]` : '';
+  return isLog ? `log10(${label})${unitSuffix}` : `${label}${unitSuffix}`;
+}
+
+function hasValidAxisMeta(m: unknown): m is CatalogColumnMeta {
+  if (m === null || typeof m !== 'object') return false;
+  const rec = m as Record<string, unknown>;
+  return typeof rec.key === 'string' && rec.key.length > 0 && typeof rec.label === 'string';
+}
+
+function isValidOverviewColumn(c: unknown): c is CatalogColumnMeta {
+  if (!hasValidAxisMeta(c)) return false;
+  const rec = c as unknown as Record<string, unknown>;
+  return typeof rec.family_label === 'string';
+}
+
+function isValidJoinedCatalog(c: unknown): c is JoinedCatalogSummary {
+  if (c === null || typeof c !== 'object') return false;
+  const rec = c as Record<string, unknown>;
+  return typeof rec.family_label === 'string';
+}
+
+function sanitizeSuppOverview(overview: unknown): CatalogColumnsOverview | null {
+  if (overview === null || typeof overview !== 'object') return null;
+  const rec = overview as Record<string, unknown>;
+  if (!Array.isArray(rec.columns) || !Array.isArray(rec.catalogs)) return null;
+  const raw = overview as CatalogColumnsOverview;
+  return {
+    ...raw,
+    columns: raw.columns.filter(isValidOverviewColumn),
+    catalogs: raw.catalogs.filter(isValidJoinedCatalog),
+  };
+}
+
+function isValidBinnedMedian(b: unknown): b is CatalogBinnedMedian {
+  if (b === null || typeof b !== 'object') return false;
+  const rec = b as Record<string, unknown>;
+  return (
+    typeof rec.x_center === 'number' &&
+    Number.isFinite(rec.x_center) &&
+    typeof rec.y_median === 'number' &&
+    Number.isFinite(rec.y_median) &&
+    typeof rec.y_p16 === 'number' &&
+    Number.isFinite(rec.y_p16) &&
+    typeof rec.y_p84 === 'number' &&
+    Number.isFinite(rec.y_p84)
+  );
+}
+
+function isValidDossierGroup(g: unknown): g is SubhaloDossierGroup {
+  if (g === null || typeof g !== 'object') return false;
+  const rec = g as Record<string, unknown>;
+  return typeof rec.family_label === 'string';
+}
+
+function isValidDossierField(f: unknown): f is SubhaloDossierField {
+  if (f === null || typeof f !== 'object') return false;
+  const rec = f as Record<string, unknown>;
+  return typeof rec.key === 'string' && typeof rec.label === 'string';
 }
 
 interface PlotBounds {
@@ -341,6 +404,7 @@ function toLogMass(val: number | undefined): number | null {
 }
 
 function formatKpcFromLog(logKpc: number): string {
+  if (!Number.isFinite(logKpc)) return '-';
   const kpc = Math.pow(10, logKpc);
   if (!Number.isFinite(kpc)) return '-';
   if (kpc >= 10000) return `${(kpc / 1000).toFixed(0)}k`;
@@ -369,12 +433,15 @@ function formatSfrReadable(sfr: number | undefined): string {
 
 /** Moster et al. (2013, MNRAS 428, 3121) z=0 SHMR reference curve: log10(M200c) -> log10(Mstar). */
 function moster13LogMstar(logM200c: number): number {
+  if (!Number.isFinite(logM200c)) return Number.NaN;
   const logM1 = 11.59;
   const norm = 0.0351;
   const beta = 1.376;
   const gamma = 0.608;
   const ratio = Math.pow(10, logM200c - logM1);
+  if (!Number.isFinite(ratio) || ratio <= 0) return Number.NaN;
   const f = (2 * norm) / (Math.pow(ratio, -beta) + Math.pow(ratio, gamma));
+  if (!Number.isFinite(f) || f <= 0) return Number.NaN;
   return logM200c + Math.log10(f);
 }
 
@@ -473,26 +540,28 @@ const PRESET_MAP: Record<ScalingPresetId, AxisPresetSpec> = Object.fromEntries(
 const SCALE_FILTERS: readonly ScalingScaleFilter[] = ['ALL', 'ISM', 'CGM', 'ICM', 'IGM'];
 
 function computeMedian(values: number[]): number | null {
-  if (values.length === 0) return null;
-  const sorted = [...values].sort((a, b) => a - b);
+  const finite = values.filter((v) => Number.isFinite(v));
+  if (finite.length === 0) return null;
+  const sorted = finite.slice().sort((a, b) => a - b);
   const mid = Math.floor(sorted.length / 2);
   return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
 }
 
 function computePearsonR(points: readonly PlottedPoint[]): number | null {
-  if (points.length < 3) return null;
+  const valid = points.filter((p) => Number.isFinite(p.xVal) && Number.isFinite(p.yVal));
+  if (valid.length < 3) return null;
   let sx = 0;
   let sy = 0;
-  for (const p of points) {
+  for (const p of valid) {
     sx += p.xVal;
     sy += p.yVal;
   }
-  const mx = sx / points.length;
-  const my = sy / points.length;
+  const mx = sx / valid.length;
+  const my = sy / valid.length;
   let num = 0;
   let dx2 = 0;
   let dy2 = 0;
-  for (const p of points) {
+  for (const p of valid) {
     const dx = p.xVal - mx;
     const dy = p.yVal - my;
     num += dx * dy;
@@ -500,22 +569,29 @@ function computePearsonR(points: readonly PlottedPoint[]): number | null {
     dy2 += dy * dy;
   }
   const denom = Math.sqrt(dx2 * dy2);
-  if (denom <= 1e-12) return null;
-  return num / denom;
+  if (!Number.isFinite(denom) || denom <= 1e-12) return null;
+  const r = num / denom;
+  if (!Number.isFinite(r)) return null;
+  return Math.max(-1, Math.min(1, r));
 }
 
 function niceTicks(minVal: number, maxVal: number, targetCount: number): number[] {
+  if (!Number.isFinite(minVal) || !Number.isFinite(maxVal)) return [];
   const span = maxVal - minVal;
   if (!Number.isFinite(span) || span <= 1e-9) return [minVal];
-  const rawStep = span / Math.max(2, targetCount);
+  const safeCount = Number.isFinite(targetCount) ? Math.max(2, targetCount) : 5;
+  const rawStep = span / safeCount;
+  if (!Number.isFinite(rawStep) || rawStep <= 0) return [minVal];
   const mag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  if (!Number.isFinite(mag) || mag <= 0) return [minVal];
   const norm = rawStep / mag;
   const step = norm < 1.5 ? mag : norm < 3 ? 2 * mag : norm < 7 ? 5 * mag : 10 * mag;
+  if (!Number.isFinite(step) || step <= 0) return [minVal];
   const start = Math.ceil(minVal / step - 1e-9) * step;
   const ticks: number[] = [];
   for (let v = start; v <= maxVal + step * 1e-6; v += step) {
     const clean = Math.abs(v) < 1e-10 ? 0 : Number(v.toFixed(6));
-    ticks.push(clean);
+    if (Number.isFinite(clean)) ticks.push(clean);
     if (ticks.length > 24) break;
   }
   return ticks;
@@ -551,7 +627,11 @@ function drawMarkerPath(
 }
 
 async function copyTextSafe(text: string): Promise<boolean> {
-  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
     try {
       await navigator.clipboard.writeText(text);
       return true;
@@ -559,6 +639,7 @@ async function copyTextSafe(text: string): Promise<boolean> {
       // Fallback for non-HTTPS local server contexts
     }
   }
+  if (typeof document === 'undefined' || !document.body) return false;
   try {
     const ta = document.createElement('textarea');
     ta.value = text;
@@ -568,7 +649,7 @@ async function copyTextSafe(text: string): Promise<boolean> {
     ta.style.pointerEvents = 'none';
     document.body.appendChild(ta);
     ta.select();
-    const ok = document.execCommand('copy');
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false;
     ta.remove();
     return ok;
   } catch {
@@ -645,7 +726,7 @@ export class ScalingExplorerModal {
   private pinnedRef: PinnedComparisonRef | null = getPinnedRef();
 
   // Supplementary Catalog Explorer state
-  private suppOverview: CatalogColumnsOverview | null = getCachedCatalogOverview();
+  private suppOverview: CatalogColumnsOverview | null = sanitizeSuppOverview(getCachedCatalogOverview());
   private suppOverviewLoading = false;
   private suppQuery: CatalogScatterQueryResponse | null = null;
   private suppPlottedPoints: SuppPlottedPoint[] = [];
@@ -659,10 +740,19 @@ export class ScalingExplorerModal {
   private suppLogY = false;
   private suppLogColor = false;
   private suppShowMedian = true;
+  private suppOverviewReqId = 0;
+  private suppDemoLoading = false;
+  private suppDemoReqId = 0;
   private suppQueryReqId = 0;
   private suppDossierReqId = 0;
   private suppDossierAbortCtrl: AbortController | null = null;
   private suppColorRange: [number, number] = [0, 1];
+  private openRafId: number | null = null;
+  private dossierRafId: number | null = null;
+  private listenerAbort: AbortController | null = null;
+  private revokeTimers = new Set<ReturnType<typeof setTimeout>>();
+  private pendingBlobUrls = new Map<ReturnType<typeof setTimeout>, string>();
+  private destroyed = false;
 
   private ro: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
@@ -691,7 +781,7 @@ export class ScalingExplorerModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState) return;
       if (
         changed.has('theme') ||
         changed.has('colorblindSafe') ||
@@ -701,13 +791,14 @@ export class ScalingExplorerModal {
         if (this.mode === 'atlas') {
           this.rebuildAll();
         } else {
-          this.cvdBadgeEl.hidden = !store.get().colorblindSafe;
+          if (this.cvdBadgeEl) this.cvdBadgeEl.hidden = !store.get().colorblindSafe;
           this.drawPlot();
         }
       }
     });
 
     this.unsubPinned = subscribePinnedRef((ref) => {
+      if (this.destroyed) return;
       this.pinnedRef = ref;
       if (this.openState && this.mode === 'atlas') {
         this.syncQuickActionBar();
@@ -716,19 +807,20 @@ export class ScalingExplorerModal {
     });
 
     this.unsubCatalog = subscribeCatalogOverview((overview) => {
+      if (this.destroyed) return;
       this.applySuppOverview(overview);
     });
 
     this.unsubSelection = selectionStore.subscribe((selSt) => {
-      if (this.openState) {
-        this.syncLinkedSubsetUi(selSt);
-        this.drawPlot();
-      }
+      if (this.destroyed || !this.openState) return;
+      this.syncLinkedSubsetUi(selSt);
+      this.drawPlot();
     });
   }
 
   private getAllObjects(): CosmicObject[] {
-    return [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+    const snaps = store.get().nativeSnapshots;
+    return Array.isArray(snaps) ? snaps.concat(CATALOG_OBJECTS) : CATALOG_OBJECTS.slice();
   }
 
   private getSuiteColor(suiteGroup: string): string {
@@ -860,7 +952,7 @@ export class ScalingExplorerModal {
 
         <div class="se-workspace-row">
           <div class="se-plot-wrap" data-slot="se-plot-wrap">
-            <canvas role="img" class="se-canvas" data-slot="se-canvas" data-cursor="crosshair" aria-label="Scaling Explorer se plot"></canvas>
+            <canvas role="img" class="se-canvas" data-slot="se-canvas" data-cursor="crosshair" aria-label="Catalog scaling relation scatter plot"></canvas>
             <div class="se-hover-card" data-slot="se-hover-card" hidden></div>
             <div class="se-supp-empty" data-slot="se-supp-loading" hidden></div>
             <div class="se-supp-empty" data-slot="se-supp-empty" hidden>
@@ -985,6 +1077,7 @@ export class ScalingExplorerModal {
       defaultUploadDomain: 'sz_scaling',
       showSubsamplePills: true,
       onChange: (sel) => {
+        if (this.destroyed) return;
         this.activeObsSurvey = sel.survey;
         this.activeObsSubSample = sel.subSample;
         this.obsCrossmatch = null;
@@ -997,6 +1090,7 @@ export class ScalingExplorerModal {
         }
         if (!sel.survey) {
           this.obsCrossmatchAbort?.abort();
+          this.obsCrossmatchAbort = null;
           renderScorecardIntoElement(this.obsScorecardEl, null);
         } else {
           this.refreshObsCrossmatch();
@@ -1008,267 +1102,427 @@ export class ScalingExplorerModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
+    this.listenerAbort?.abort();
+    const ctrl = new AbortController();
+    this.listenerAbort = ctrl;
+    const listenerOpts = { signal: ctrl.signal };
+
+    this.el.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        if (e.target === this.el) {
+          this.close();
+        }
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelector('[data-se-close]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
         this.close();
-      }
-    });
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-se-close]')?.addEventListener('click', () => {
-      this.close();
-    });
-
-    this.el.querySelector('[data-se-open-history]')?.addEventListener('click', () => {
-      this.opts.onOpenMergerHistory?.();
-    });
+    this.el.querySelector('[data-se-open-history]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        this.opts?.onOpenMergerHistory?.();
+      },
+      listenerOpts,
+    );
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-se-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset.seMode === 'supplementary' ? 'supplementary' : 'atlas';
-        if (next === this.mode) return;
-        uisfx.play('select');
-        this.setMode(next);
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          const next = btn.dataset.seMode === 'supplementary' ? 'supplementary' : 'atlas';
+          if (next === this.mode) return;
+          uisfx.play('select');
+          this.setMode(next);
+        },
+        listenerOpts,
+      );
     });
 
-    this.suppXSelectEl.addEventListener('change', () => {
-      this.suppXCol = this.suppXSelectEl.value;
-      const meta = this.findSuppColumnMeta(this.suppXCol);
-      this.suppLogX = Boolean(meta?.log_recommended && (meta.min ?? 0) > 0);
-      this.syncSuppLogButtons();
-      void this.runSuppQuery();
-    });
-
-    this.suppYSelectEl.addEventListener('change', () => {
-      this.suppYCol = this.suppYSelectEl.value;
-      const meta = this.findSuppColumnMeta(this.suppYCol);
-      this.suppLogY = Boolean(meta?.log_recommended && (meta.min ?? 0) > 0);
-      this.syncSuppLogButtons();
-      void this.runSuppQuery();
-    });
-
-    this.suppColorSelectEl.addEventListener('change', () => {
-      this.suppColorCol = this.suppColorSelectEl.value;
-      const meta = this.findSuppColumnMeta(this.suppColorCol);
-      this.suppLogColor = Boolean(meta?.log_recommended && (meta.min ?? 0) > 0);
-      this.syncSuppLogButtons();
-      void this.runSuppQuery();
-    });
-
-    this.el.querySelectorAll<HTMLButtonElement>('[data-se-log]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const axis = btn.dataset.seLog;
-        if (axis === 'x') this.suppLogX = !this.suppLogX;
-        else if (axis === 'y') this.suppLogY = !this.suppLogY;
-        else if (axis === 'color') this.suppLogColor = !this.suppLogColor;
-        uisfx.play('click');
+    this.suppXSelectEl?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed) return;
+        this.suppXCol = this.suppXSelectEl.value;
+        const meta = this.findSuppColumnMeta(this.suppXCol);
+        this.suppLogX = Boolean(meta?.log_recommended && (meta.min ?? 0) > 0);
         this.syncSuppLogButtons();
         void this.runSuppQuery();
-      });
+      },
+      listenerOpts,
+    );
+
+    this.suppYSelectEl?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed) return;
+        this.suppYCol = this.suppYSelectEl.value;
+        const meta = this.findSuppColumnMeta(this.suppYCol);
+        this.suppLogY = Boolean(meta?.log_recommended && (meta.min ?? 0) > 0);
+        this.syncSuppLogButtons();
+        void this.runSuppQuery();
+      },
+      listenerOpts,
+    );
+
+    this.suppColorSelectEl?.addEventListener(
+      'change',
+      () => {
+        if (this.destroyed) return;
+        this.suppColorCol = this.suppColorSelectEl.value;
+        const meta = this.findSuppColumnMeta(this.suppColorCol);
+        this.suppLogColor = Boolean(meta?.log_recommended && (meta.min ?? 0) > 0);
+        this.syncSuppLogButtons();
+        void this.runSuppQuery();
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelectorAll<HTMLButtonElement>('[data-se-log]').forEach((btn) => {
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          const axis = btn.dataset.seLog;
+          if (axis === 'x') this.suppLogX = !this.suppLogX;
+          else if (axis === 'y') this.suppLogY = !this.suppLogY;
+          else if (axis === 'color') this.suppLogColor = !this.suppLogColor;
+          else return;
+          uisfx.play('click');
+          this.syncSuppLogButtons();
+          void this.runSuppQuery();
+        },
+        listenerOpts,
+      );
     });
 
-    this.suppPresetsEl.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-se-supp-preset]');
-      if (!btn) return;
-      const preset = SUPP_QUICK_PRESETS.find((p) => p.id === btn.dataset.seSuppPreset);
-      if (!preset) return;
-      uisfx.play('select');
-      this.suppXCol = preset.xCol;
-      this.suppYCol = preset.yCol;
-      this.suppColorCol = preset.colorCol;
-      this.suppLogX = preset.xLog;
-      this.suppLogY = preset.yLog;
-      this.suppLogColor = preset.colorLog;
-      this.suppXSelectEl.value = this.suppXCol;
-      this.suppYSelectEl.value = this.suppYCol;
-      this.suppColorSelectEl.value = this.suppColorCol;
-      this.syncSuppLogButtons();
-      void this.runSuppQuery();
-    });
+    this.suppPresetsEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target instanceof Element ? e.target : null;
+        const btn = target?.closest<HTMLButtonElement>('[data-se-supp-preset]');
+        if (!btn) return;
+        const preset = SUPP_QUICK_PRESETS.find((p) => p.id === btn.dataset.seSuppPreset);
+        if (!preset) return;
+        uisfx.play('select');
+        this.suppXCol = preset.xCol;
+        this.suppYCol = preset.yCol;
+        this.suppColorCol = preset.colorCol;
+        this.suppLogX = preset.xLog;
+        this.suppLogY = preset.yLog;
+        this.suppLogColor = preset.colorLog;
+        if (this.suppXSelectEl) this.suppXSelectEl.value = this.suppXCol;
+        if (this.suppYSelectEl) this.suppYSelectEl.value = this.suppYCol;
+        if (this.suppColorSelectEl) this.suppColorSelectEl.value = this.suppColorCol;
+        this.syncSuppLogButtons();
+        void this.runSuppQuery();
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-se-median-toggle]')?.addEventListener('click', (e) => {
-      const btn = e.currentTarget as HTMLButtonElement;
-      this.suppShowMedian = !this.suppShowMedian;
-      btn.classList.toggle('active', this.suppShowMedian);
-      btn.setAttribute('aria-pressed', String(this.suppShowMedian));
-      uisfx.play('click');
-      this.drawPlot();
-    });
+    this.el.querySelector('[data-se-median-toggle]')?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const btn = e.currentTarget instanceof HTMLButtonElement ? e.currentTarget : null;
+        this.suppShowMedian = !this.suppShowMedian;
+        if (btn) {
+          btn.classList.toggle('active', this.suppShowMedian);
+          btn.setAttribute('aria-pressed', String(this.suppShowMedian));
+        }
+        uisfx.play('click');
+        this.drawPlot();
+      },
+      listenerOpts,
+    );
 
     this.el.querySelectorAll('[data-se-manage-catalogs]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          uisfx.play('click');
+          this.opts?.onOpenCatalogManager?.();
+        },
+        listenerOpts,
+      );
+    });
+
+    this.el.querySelector('[data-se-supp-load-demo]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        uisfx.play('select');
+        void this.loadDemoBundleInPlace();
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelector('[data-se-dossier-close]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
         uisfx.play('click');
-        this.opts.onOpenCatalogManager?.();
-      });
-    });
+        this.suppDossierAbortCtrl?.abort();
+        this.suppDossierAbortCtrl = null;
+        this.suppDossierReqId++;
+        this.suppSelectedId = null;
+        this.suppDossier = null;
+        if (this.dossierDrawerEl) this.dossierDrawerEl.hidden = true;
+        this.drawPlot();
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-se-supp-load-demo]')?.addEventListener('click', () => {
-      uisfx.play('select');
-      void this.loadDemoBundleInPlace();
-    });
+    this.dossierBodyEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target instanceof Element ? e.target : null;
+        const loadBtn = target?.closest<HTMLButtonElement>('[data-se-dossier-load3d]');
+        if (!loadBtn) return;
+        const objId = loadBtn.dataset.seDossierLoad3d;
+        if (!objId) return;
+        const found = this.getAllObjects().find((o) => o.id === objId);
+        if (!found) return;
+        uisfx.play('select');
+        if (typeof this.opts?.onSelectObject === 'function') {
+          this.opts.onSelectObject(found);
+        } else {
+          store.selectObject(found);
+        }
+        this.close({ silent: true });
+        this.opts?.onNotify?.(`Loaded ${found.name} in 3D`, `${found.suite}, ${found.scale}`);
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-se-dossier-close]')?.addEventListener('click', () => {
-      uisfx.play('click');
-      this.suppDossierAbortCtrl?.abort();
-      this.suppDossierAbortCtrl = null;
-      this.suppDossierReqId++;
-      this.suppSelectedId = null;
-      this.suppDossier = null;
-      this.dossierDrawerEl.hidden = true;
-      this.drawPlot();
-    });
-
-    this.dossierBodyEl.addEventListener('click', (e) => {
-      const loadBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-se-dossier-load3d]');
-      if (!loadBtn) return;
-      const objId = loadBtn.dataset.seDossierLoad3d;
-      if (!objId) return;
-      const found = this.getAllObjects().find((o) => o.id === objId);
-      if (!found) return;
-      uisfx.play('select');
-      if (this.opts.onSelectObject) {
-        this.opts.onSelectObject(found);
-      } else {
-        store.selectObject(found);
-      }
-      this.close({ silent: true });
-      this.opts.onNotify?.(`Loaded ${found.name} in 3D`, `${found.suite}, ${found.scale}`);
-    });
-
-    this.presetBarEl.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-se-preset]');
-      if (!btn) return;
-      const next = btn.dataset.sePreset as ScalingPresetId | undefined;
-      if (!next || next === this.presetId || !PRESET_MAP[next]) return;
-      this.presetId = next;
-      this.hoveredPoint = null;
-      this.hideHoverCard();
-      uisfx.play('select');
-      this.syncPresetButtons();
-      this.rebuildDataAndDraw();
-    });
-
-    this.scaleBarEl.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-se-scale]');
-      if (!btn) return;
-      const next = btn.dataset.seScale as ScalingScaleFilter | undefined;
-      if (!next || next === this.scaleFilter) return;
-      this.scaleFilter = next;
-      this.hoveredPoint = null;
-      this.hideHoverCard();
-      uisfx.play('scale');
-      this.syncScaleButtons();
-      this.rebuildAll();
-    });
-
-    this.suiteBarEl.addEventListener('click', (e) => {
-      const resetBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-se-suite-reset]');
-      if (resetBtn) {
-        this.selectedSuites.clear();
+    this.presetBarEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target instanceof Element ? e.target : null;
+        const btn = target?.closest<HTMLButtonElement>('[data-se-preset]');
+        if (!btn) return;
+        const next = btn.dataset.sePreset as ScalingPresetId | undefined;
+        if (!next || next === this.presetId || !Object.prototype.hasOwnProperty.call(PRESET_MAP, next)) return;
+        this.presetId = next;
         this.hoveredPoint = null;
         this.hideHoverCard();
-        uisfx.play('click');
+        uisfx.play('select');
+        this.syncPresetButtons();
+        this.rebuildDataAndDraw();
+      },
+      listenerOpts,
+    );
+
+    this.scaleBarEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target instanceof Element ? e.target : null;
+        const btn = target?.closest<HTMLButtonElement>('[data-se-scale]');
+        if (!btn) return;
+        const next = btn.dataset.seScale as ScalingScaleFilter | undefined;
+        if (!next || next === this.scaleFilter || !SCALE_FILTERS.includes(next)) return;
+        this.scaleFilter = next;
+        this.hoveredPoint = null;
+        this.hideHoverCard();
+        uisfx.play('scale');
+        this.syncScaleButtons();
         this.rebuildAll();
-        return;
-      }
-      const chip = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-se-suite]');
-      if (!chip) return;
-      const suite = chip.dataset.seSuite;
-      if (!suite) return;
+      },
+      listenerOpts,
+    );
 
-      if (this.selectedSuites.size === 0) {
-        this.selectedSuites.add(suite);
-      } else if (this.selectedSuites.has(suite)) {
-        this.selectedSuites.delete(suite);
-      } else {
-        this.selectedSuites.add(suite);
-      }
-      this.hoveredPoint = null;
-      this.hideHoverCard();
-      uisfx.play('select');
-      this.rebuildAll();
-    });
+    this.suiteBarEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target instanceof Element ? e.target : null;
+        const resetBtn = target?.closest<HTMLButtonElement>('[data-se-suite-reset]');
+        if (resetBtn) {
+          this.selectedSuites.clear();
+          this.hoveredPoint = null;
+          this.hideHoverCard();
+          uisfx.play('click');
+          this.rebuildAll();
+          return;
+        }
+        const chip = target?.closest<HTMLButtonElement>('[data-se-suite]');
+        if (!chip) return;
+        const suite = chip.dataset.seSuite;
+        if (!suite) return;
 
-    this.canvasEl.addEventListener('mousemove', (e) => {
-      this.pendingMoveEv = e;
-      this.moveScheduler.schedule();
-    });
-    this.canvasEl.addEventListener('mouseleave', () => {
-      this.moveScheduler.cancel();
-      this.pendingMoveEv = null;
-      if (this.mode === 'supplementary') {
-        if (this.suppHoveredPoint) {
-          this.suppHoveredPoint = null;
+        if (this.selectedSuites.size === 0) {
+          this.selectedSuites.add(suite);
+        } else if (this.selectedSuites.has(suite)) {
+          this.selectedSuites.delete(suite);
+        } else {
+          this.selectedSuites.add(suite);
+        }
+        this.hoveredPoint = null;
+        this.hideHoverCard();
+        uisfx.play('select');
+        this.rebuildAll();
+      },
+      listenerOpts,
+    );
+
+    this.canvasEl?.addEventListener(
+      'mousemove',
+      (e) => {
+        if (this.destroyed || !this.openState) return;
+        this.pendingMoveEv = e;
+        this.moveScheduler.schedule();
+      },
+      listenerOpts,
+    );
+    this.canvasEl?.addEventListener(
+      'mouseleave',
+      () => {
+        if (this.destroyed) return;
+        this.moveScheduler.cancel();
+        this.pendingMoveEv = null;
+        if (this.mode === 'supplementary') {
+          if (this.suppHoveredPoint) {
+            this.suppHoveredPoint = null;
+            this.hideHoverCard();
+            setElementCursor(this.canvasEl, 'crosshair');
+            this.drawPlot(true);
+          }
+          return;
+        }
+        if (this.hoveredPoint) {
+          this.hoveredPoint = null;
           this.hideHoverCard();
           setElementCursor(this.canvasEl, 'crosshair');
           this.drawPlot(true);
         }
-        return;
-      }
-      if (this.hoveredPoint) {
-        this.hoveredPoint = null;
-        this.hideHoverCard();
-        setElementCursor(this.canvasEl, 'crosshair');
-        this.drawPlot(true);
-      }
-    });
-    this.canvasEl.addEventListener('click', (e) => this.handleCanvasClick(e));
+      },
+      listenerOpts,
+    );
+    this.canvasEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed || !this.openState) return;
+        this.handleCanvasClick(e);
+      },
+      listenerOpts,
+    );
 
-    this.pinRefBtnEl.addEventListener('click', () => {
-      const target = this.hoveredPoint?.obj ?? store.get().activeObject;
-      this.pinObjectAsRef(target);
+    this.pinRefBtnEl?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        const target = this.hoveredPoint?.obj ?? store.get().activeObject;
+        if (target) this.pinObjectAsRef(target);
+      },
+      listenerOpts,
+    );
+
+    this.clearRefChipEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target instanceof Element ? e.target : null;
+        const clearBtn = target?.closest<HTMLButtonElement>('[data-se-clear-ref]');
+        if (!clearBtn) return;
+        clearPinnedRef();
+        uisfx.play('click');
+        this.opts?.onNotify?.('Cleared comparison reference');
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelector('[data-se-export-csv]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        this.exportCsv();
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelector('[data-se-copy-latex]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        void this.copyApjLatex();
+      },
+      listenerOpts,
+    );
+
+    this.el.querySelector('[data-se-export-png]')?.addEventListener(
+      'click',
+      () => {
+        if (this.destroyed) return;
+        this.exportPng();
+      },
+      listenerOpts,
+    );
+
+    this.brushToolsEl?.querySelectorAll<HTMLButtonElement>('[data-se-brush-tool]').forEach((btn) => {
+      btn.addEventListener(
+        'click',
+        () => {
+          if (this.destroyed) return;
+          const raw = btn.dataset.seBrushTool;
+          if (raw !== 'pointer' && raw !== 'box' && raw !== 'lasso') return;
+          const nextTool: BrushTool = raw;
+          this.localBrushTool = nextTool;
+          uisfx.play('select');
+          this.brushToolsEl.querySelectorAll<HTMLButtonElement>('[data-se-brush-tool]').forEach((b) => {
+            const act = b.dataset.seBrushTool === nextTool;
+            b.classList.toggle('active', act);
+            b.setAttribute('aria-pressed', String(act));
+          });
+          this.brushOverlay?.syncInteractivity();
+        },
+        listenerOpts,
+      );
     });
 
-    this.clearRefChipEl.addEventListener('click', (e) => {
-      const clearBtn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-se-clear-ref]');
-      if (!clearBtn) return;
-      clearPinnedRef();
-      uisfx.play('click');
-      this.opts.onNotify?.('Cleared comparison reference');
-    });
+    this.linkedSubsetEl?.addEventListener(
+      'click',
+      (e) => {
+        if (this.destroyed) return;
+        const target = e.target instanceof Element ? e.target : null;
+        const clearBtn = target?.closest('[data-se-clear-brush]');
+        if (!clearBtn) return;
+        uisfx.play('click');
+        if (selectionStore.get().catalogBrush) {
+          selectionStore.setCatalogBrush(null);
+        } else {
+          selectionStore.clearAll();
+        }
+      },
+      listenerOpts,
+    );
 
-    this.el.querySelector('[data-se-export-csv]')?.addEventListener('click', () => {
-      this.exportCsv();
-    });
-
-    this.el.querySelector('[data-se-copy-latex]')?.addEventListener('click', () => {
-      void this.copyApjLatex();
-    });
-
-    this.el.querySelector('[data-se-export-png]')?.addEventListener('click', () => {
-      this.exportPng();
-    });
-
-    this.brushToolsEl.querySelectorAll<HTMLButtonElement>('[data-se-brush-tool]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const nextTool = btn.dataset.seBrushTool as BrushTool;
-        this.localBrushTool = nextTool;
-        uisfx.play('select');
-        this.brushToolsEl.querySelectorAll<HTMLButtonElement>('[data-se-brush-tool]').forEach((b) => {
-          const act = b.dataset.seBrushTool === nextTool;
-          b.classList.toggle('active', act);
-          b.setAttribute('aria-pressed', String(act));
-        });
-        this.brushOverlay?.syncInteractivity();
-      });
-    });
-
-    this.linkedSubsetEl.addEventListener('click', (e) => {
-      const clearBtn = (e.target as HTMLElement | null)?.closest('[data-se-clear-brush]');
-      if (!clearBtn) return;
-      uisfx.play('click');
-      if (selectionStore.get().catalogBrush) {
-        selectionStore.setCatalogBrush(null);
-      } else {
-        selectionStore.clearAll();
-      }
-    });
-
-    if (typeof ResizeObserver !== 'undefined') {
+    if (typeof ResizeObserver !== 'undefined' && this.plotWrapEl) {
       this.ro = new ResizeObserver((entries) => {
+        if (this.destroyed) return;
         for (const entry of entries) {
           const cr = entry.contentRect;
-          if (cr.width > 0 && cr.height > 0) {
+          if (
+            Number.isFinite(cr.width) &&
+            Number.isFinite(cr.height) &&
+            cr.width > 0 &&
+            cr.height > 0
+          ) {
             this.plotWrapCssW = Math.max(320, Math.floor(cr.width));
             this.plotWrapCssH = Math.max(240, Math.floor(cr.height));
           }
@@ -1282,11 +1536,14 @@ export class ScalingExplorerModal {
   }
 
   isOpen(): boolean {
-    return this.openState;
+    return this.openState && !this.destroyed;
   }
 
   open(initialMode?: ScalingExplorerMode): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    if (this.destroyed) return;
+    (this._focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => this.close(),
+    })).activate();
     if (this.openState) {
       if (initialMode && initialMode !== this.mode) {
         this.setMode(initialMode);
@@ -1298,12 +1555,16 @@ export class ScalingExplorerModal {
     }
     this.openState = true;
     if (!isFullCatalogLoaded()) {
-      void ensureFullCatalogLoaded().then(() => {
-        if (this.openState) {
-          this.rebuildAll();
-          this.drawPlot();
-        }
-      });
+      void ensureFullCatalogLoaded()
+        .then(() => {
+          if (!this.destroyed && this.openState) {
+            this.rebuildAll();
+            this.drawPlot();
+          }
+        })
+        .catch(() => {
+          // Keep bundled catalog objects when lazy catalog hydration fails offline
+        });
     }
     this.pinnedRef = getPinnedRef();
     this.hoveredPoint = null;
@@ -1313,7 +1574,7 @@ export class ScalingExplorerModal {
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
 
-    if (initialMode) {
+    if (initialMode === 'atlas' || initialMode === 'supplementary') {
       this.mode = initialMode;
     }
     this.syncModeUi();
@@ -1326,49 +1587,66 @@ export class ScalingExplorerModal {
     }
     void this.syncSuppOverviewFromServer();
 
-    requestAnimationFrame(() => {
-      if (!this.openState) return;
+    if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.openRafId = requestAnimationFrame(() => {
+        this.openRafId = null;
+        if (!this.destroyed && this.openState) {
+          this.drawPlot();
+        }
+      });
+    } else {
       this.drawPlot();
-    });
-      this._bindRovingTablists();
+    }
+    this._bindRovingTablists();
   }
 
   close(opts: { silent?: boolean } = {}): void {
     this._unbindRovingTablists();
+    this.obsCrossmatchAbort?.abort();
+    this.obsCrossmatchAbort = null;
+    this.obsCrossmatchKey = null;
     this.suppDossierAbortCtrl?.abort();
     this.suppDossierAbortCtrl = null;
     this.suppDossierReqId++;
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openState) return;
+    this.suppQueryReqId++;
+    this.suppOverviewReqId++;
+    this.suppDemoReqId++;
+    this.suppOverviewLoading = false;
+    this.suppDemoLoading = false;
+    const demoBtn = this.el.querySelector<HTMLButtonElement>('[data-se-supp-load-demo]');
+    if (demoBtn) demoBtn.disabled = false;
+    if (this.openRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
+    if (this.dossierRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.dossierRafId);
+      this.dossierRafId = null;
+    }
     this.moveScheduler.cancel();
     this.pendingMoveEv = null;
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent && !this.destroyed });
+    if (!this.openState) return;
     this.openState = false;
     this.hoveredPoint = null;
     this.suppHoveredPoint = null;
     this.hideHoverCard();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    if (!opts.silent) {
+    if (!opts.silent && !this.destroyed) {
       uisfx.play('popover-close');
     }
-    this.opts.onClose?.();
+    if (!this.destroyed) {
+      this.opts?.onClose?.();
+    }
   }
 
   dispose(): void {
-    this.moveScheduler.cancel();
-    this.pendingMoveEv = null;
-    this.ro?.disconnect();
-    this.obsCrossmatchAbort?.abort();
-    this.suppDossierAbortCtrl?.abort();
-    this.suppDossierAbortCtrl = null;
-    this.suppDossierReqId++;
-    this.obsPicker.dispose();
-    this.brushOverlay?.dispose();
-    this.unsubStore?.();
-    this.unsubPinned?.();
-    this.unsubCatalog?.();
-    this.unsubSelection?.();
-    this.el.remove();
+    this.destroy();
   }
 
   private setMode(next: ScalingExplorerMode): void {
@@ -1417,6 +1695,8 @@ export class ScalingExplorerModal {
   }
 
   private async syncSuppOverviewFromServer(): Promise<void> {
+    if (this.destroyed) return;
+    const reqId = ++this.suppOverviewReqId;
     const isCold = !this.suppOverview;
     if (isCold) {
       this.suppOverviewLoading = true;
@@ -1424,21 +1704,31 @@ export class ScalingExplorerModal {
     }
     try {
       const overview = await fetchCatalogColumns();
+      if (this.destroyed || reqId !== this.suppOverviewReqId) return;
       this.suppOverviewLoading = false;
       this.applySuppOverview(overview);
-    } catch {
+    } catch (err) {
+      if (this.destroyed || reqId !== this.suppOverviewReqId) return;
       this.suppOverviewLoading = false;
       if (this.suppOverview) {
         this.applySuppOverview(this.suppOverview);
       } else {
         this.syncModeUi();
+        if (this.mode === 'supplementary' && this.actionSummaryEl) {
+          this.actionSummaryEl.textContent = `Catalog status unavailable: ${err instanceof Error ? err.message : String(err)}`;
+        }
       }
     }
   }
 
   private applySuppOverview(overview: CatalogColumnsOverview): void {
-    this.suppOverview = overview;
-    const count = overview.loaded_count;
+    const safeOverview = sanitizeSuppOverview(overview);
+    if (this.destroyed || !safeOverview) {
+      return;
+    }
+    this.suppOverview = safeOverview;
+    const count = Number.isFinite(safeOverview.loaded_count) ? Math.max(0, Math.trunc(safeOverview.loaded_count)) : 0;
+    const rowCount = Number.isFinite(safeOverview.row_count) ? Math.max(0, Math.trunc(safeOverview.row_count)) : 0;
     this.suppModeCountEl.hidden = count === 0;
     this.suppModeCountEl.textContent = `${count}`;
 
@@ -1446,13 +1736,17 @@ export class ScalingExplorerModal {
     if (this.mode === 'supplementary' && subtitleEl) {
       subtitleEl.textContent =
         count > 0
-          ? `${count} joined ${count === 1 ? 'catalog' : 'catalogs'}, ${overview.row_count.toLocaleString('en-US')} rows, ${overview.columns.length} columns`
+          ? `${count} joined ${count === 1 ? 'catalog' : 'catalogs'}, ${rowCount.toLocaleString('en-US')} rows, ${safeOverview.columns.length} columns`
           : 'No supplementary catalogs loaded';
     }
 
     if (count === 0) {
       this.suppQuery = null;
       this.suppPlottedPoints = [];
+      this.suppHoveredPoint = null;
+      this.hideHoverCard();
+      this.lastPlotBounds = null;
+      this.lastSuppGeom = null;
       this.suppDossier = null;
       this.suppSelectedId = null;
       this.suppXCol = '';
@@ -1466,8 +1760,8 @@ export class ScalingExplorerModal {
       return;
     }
 
-    this.populateSuppColumnSelects(overview);
-    this.renderSuppQuickPresets(overview);
+    this.populateSuppColumnSelects(safeOverview);
+    this.renderSuppQuickPresets(safeOverview);
     this.syncModeUi();
     if (this.mode === 'supplementary' && this.openState) {
       void this.runSuppQuery();
@@ -1475,11 +1769,14 @@ export class ScalingExplorerModal {
   }
 
   private findSuppColumnMeta(key: string): CatalogColumnMeta | undefined {
-    return this.suppOverview?.columns.find((c) => c.key === key);
+    return this.suppOverview?.columns.find((c) => isValidOverviewColumn(c) && c.key === key);
   }
 
   private populateSuppColumnSelects(overview: CatalogColumnsOverview): void {
-    const numericCols = overview.columns.filter((c) => c.dtype !== 'string' && c.finite_count > 0);
+    const validCols = Array.isArray(overview.columns) ? overview.columns.filter(isValidOverviewColumn) : [];
+    const numericCols = validCols.filter(
+      (c) => c.dtype !== 'string' && typeof c.finite_count === 'number' && Number.isFinite(c.finite_count) && c.finite_count > 0,
+    );
     const byFamily = new Map<string, CatalogColumnMeta[]>();
     for (const c of numericCols) {
       const list = byFamily.get(c.family_label) ?? [];
@@ -1541,12 +1838,14 @@ export class ScalingExplorerModal {
   }
 
   private renderSuppQuickPresets(overview: CatalogColumnsOverview): void {
-    const keySet = new Set(overview.columns.map((c) => c.key));
+    const validCols = Array.isArray(overview.columns) ? overview.columns.filter(isValidOverviewColumn) : [];
+    const validCatalogs = Array.isArray(overview.catalogs) ? overview.catalogs.filter(isValidJoinedCatalog) : [];
+    const keySet = new Set(validCols.map((c) => c.key));
     const available = SUPP_QUICK_PRESETS.filter(
       (p) => keySet.has(p.xCol) && keySet.has(p.yCol),
     );
     if (available.length === 0) {
-      this.suppPresetsEl.innerHTML = overview.catalogs
+      this.suppPresetsEl.innerHTML = validCatalogs
         .slice(0, 4)
         .map((c) => `<span class="sim-field-chip">${escapeHtml(c.family_label)}</span>`)
         .join('');
@@ -1555,7 +1854,7 @@ export class ScalingExplorerModal {
     this.suppPresetsEl.innerHTML = available
       .map((p) => {
         const active = this.suppXCol === p.xCol && this.suppYCol === p.yCol;
-        return `<button type="button" class="se-supp-preset-btn${active ? ' active' : ''}" data-se-supp-preset="${p.id}" data-cursor="pointer">${escapeHtml(p.label)}</button>`;
+        return `<button type="button" class="se-supp-preset-btn${active ? ' active' : ''}" data-se-supp-preset="${escapeHtml(p.id)}" data-cursor="pointer" aria-pressed="${active}">${escapeHtml(p.label)}</button>`;
       })
       .join('');
   }
@@ -1575,27 +1874,40 @@ export class ScalingExplorerModal {
   }
 
   private async loadDemoBundleInPlace(): Promise<void> {
+    if (this.destroyed || this.suppDemoLoading) return;
+    this.suppDemoLoading = true;
+    const demoReqId = ++this.suppDemoReqId;
+    const btn = this.el.querySelector<HTMLButtonElement>('[data-se-supp-load-demo]');
+    if (btn) btn.disabled = true;
     try {
       const ov = await loadSupplementaryCatalogs({
         demo_bundle: 'tng50-supp',
         join_mode: 'left',
         append: false,
       });
+      if (this.destroyed || !this.openState || demoReqId !== this.suppDemoReqId) return;
       this.applySuppOverview(ov);
-      this.opts.onNotify?.(
+      const count = Number.isFinite(ov.loaded_count) ? ov.loaded_count : 0;
+      const rows = Number.isFinite(ov.row_count) ? ov.row_count : 0;
+      this.opts?.onNotify?.(
         'Loaded Demo TNG50-1 Supplementary Bundle',
-        `${ov.loaded_count} tables, ${ov.row_count} subhalos`,
+        `${count} tables, ${rows} subhalos`,
       );
     } catch (err) {
-      this.opts.onNotify?.(
-        'Failed to load Demo Bundle',
-        err instanceof Error ? err.message : String(err),
-      );
+      if (this.destroyed || !this.openState || demoReqId !== this.suppDemoReqId) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (this.actionSummaryEl) this.actionSummaryEl.textContent = `Demo load failed: ${msg}`;
+      this.opts?.onNotify?.('Failed to load Demo Bundle', msg);
+    } finally {
+      if (demoReqId === this.suppDemoReqId) {
+        this.suppDemoLoading = false;
+        if (btn && !this.destroyed) btn.disabled = false;
+      }
     }
   }
 
   private async runSuppQuery(): Promise<void> {
-    if (!this.suppXCol || !this.suppYCol) return;
+    if (this.destroyed || !this.suppXCol || !this.suppYCol) return;
     const reqId = ++this.suppQueryReqId;
     try {
       const resp = await queryCatalogScatter({
@@ -1607,14 +1919,47 @@ export class ScalingExplorerModal {
         color_log: this.suppLogColor,
         max_points: 10_000,
       });
-      if (reqId !== this.suppQueryReqId) return;
-      this.suppQuery = resp;
-      this.suppPlottedPoints = resp.points.map((raw) => ({ raw, px: 0, py: 0 }));
+      if (this.destroyed || reqId !== this.suppQueryReqId) return;
+      if (
+        !resp ||
+        !Array.isArray(resp.points) ||
+        !hasValidAxisMeta(resp.x_meta) ||
+        !hasValidAxisMeta(resp.y_meta)
+      ) {
+        this.suppQuery = null;
+        this.suppPlottedPoints = [];
+        this.suppHoveredPoint = null;
+        this.hideHoverCard();
+        this.actionSummaryEl.textContent = 'Query error: malformed scatter response';
+        this.drawPlot();
+        return;
+      }
+      const finitePoints = resp.points.filter(
+        (p) =>
+          p !== null &&
+          typeof p === 'object' &&
+          Number.isFinite(p.id) &&
+          typeof p.x === 'number' &&
+          Number.isFinite(p.x) &&
+          typeof p.y === 'number' &&
+          Number.isFinite(p.y),
+      );
+      const safeColorMeta = hasValidAxisMeta(resp.color_meta) ? resp.color_meta : null;
+      const safeResp: CatalogScatterQueryResponse = {
+        ...resp,
+        points: finitePoints,
+        color_meta: safeColorMeta,
+        median_y_binned: Array.isArray(resp.median_y_binned)
+          ? resp.median_y_binned.filter(isValidBinnedMedian)
+          : [],
+      };
+      this.suppQuery = safeResp;
+      this.suppPlottedPoints = finitePoints.map((raw) => ({ raw, px: 0, py: 0 }));
       this.suppHoveredPoint = null;
       this.hideHoverCard();
 
       // Compute robust [p2, p98] color scale range
-      const cVals = resp.points
+      const cVals = finitePoints
         .map((p) => p.color)
         .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
         .sort((a, b) => a - b);
@@ -1632,7 +1977,7 @@ export class ScalingExplorerModal {
       this.syncSuppActionBar();
       this.drawPlot();
     } catch (err) {
-      if (reqId !== this.suppQueryReqId) return;
+      if (this.destroyed || reqId !== this.suppQueryReqId) return;
       this.actionSummaryEl.textContent = `Query error: ${err instanceof Error ? err.message : String(err)}`;
     }
   }
@@ -1655,14 +2000,19 @@ export class ScalingExplorerModal {
     } else if (this.suppSelectedId !== null) {
       this.actionSummaryEl.textContent = `Selected SubfindID ${this.suppSelectedId}, Inspecting Supplementary Dossier`;
     } else {
-      const families = (this.suppOverview?.catalogs ?? []).map((c) => c.family_label).slice(0, 3).join(' + ');
+      const families = (this.suppOverview?.catalogs ?? [])
+        .filter(isValidJoinedCatalog)
+        .map((c) => c.family_label)
+        .slice(0, 3)
+        .join(' + ');
       this.actionSummaryEl.textContent = `Joined: ${families}${(this.suppOverview?.loaded_count ?? 0) > 3 ? ` +${(this.suppOverview?.loaded_count ?? 0) - 3} more` : ''}`;
     }
 
+    const totalMatched = Number.isFinite(q.total_matched) ? q.total_matched : q.points.length;
     const parts = [
       q.subsampled
-        ? `${q.points.length.toLocaleString('en-US')} / ${q.total_matched.toLocaleString('en-US')} subsampled`
-        : `${q.total_matched.toLocaleString('en-US')} matched`,
+        ? `${q.points.length.toLocaleString('en-US')} / ${totalMatched.toLocaleString('en-US')} subsampled`
+        : `${totalMatched.toLocaleString('en-US')} matched`,
     ];
     if (q.pearson_r !== null && Number.isFinite(q.pearson_r)) {
       parts.push(`r = ${q.pearson_r.toFixed(2)}`);
@@ -1677,12 +2027,16 @@ export class ScalingExplorerModal {
   }
 
   private async openSubhaloDossier(subhaloId: number): Promise<void> {
+    if (this.destroyed || !Number.isFinite(subhaloId)) return;
     this.suppDossierAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.suppDossierAbortCtrl = ctrl;
     const reqId = ++this.suppDossierReqId;
     const isCurrent = () =>
-      reqId === this.suppDossierReqId && !ctrl.signal.aborted && this.suppSelectedId === subhaloId;
+      !this.destroyed &&
+      reqId === this.suppDossierReqId &&
+      !ctrl.signal.aborted &&
+      this.suppSelectedId === subhaloId;
 
     this.suppSelectedId = subhaloId;
     this.dossierDrawerEl.hidden = false;
@@ -1701,13 +2055,28 @@ export class ScalingExplorerModal {
     try {
       const dossier = await fetchSubhaloDossier(subhaloId, ctrl.signal);
       if (!isCurrent()) return;
+      if (!dossier || !Array.isArray(dossier.groups)) {
+        this.dossierHeadSubEl.textContent = 'Dossier unavailable';
+        this.dossierBodyEl.innerHTML = '<div class="hdf5-fs-empty" role="alert">Malformed subhalo dossier payload</div>';
+        return;
+      }
       this.suppDossier = dossier;
       this.renderSubhaloDossier(dossier);
-      requestAnimationFrame(() => this.drawPlot());
+      if (typeof requestAnimationFrame === 'function') {
+        if (this.dossierRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this.dossierRafId);
+        }
+        this.dossierRafId = requestAnimationFrame(() => {
+          this.dossierRafId = null;
+          if (!this.destroyed) this.drawPlot();
+        });
+      } else {
+        this.drawPlot();
+      }
     } catch (err) {
       if (!isCurrent()) return;
       this.dossierHeadSubEl.textContent = 'Dossier unavailable';
-      this.dossierBodyEl.innerHTML = `<div class="hdf5-fs-empty">${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
+      this.dossierBodyEl.innerHTML = `<div class="hdf5-fs-empty" role="alert">${escapeHtml(err instanceof Error ? err.message : String(err))}</div>`;
     } finally {
       if (this.suppDossierAbortCtrl === ctrl) this.suppDossierAbortCtrl = null;
     }
@@ -1721,8 +2090,9 @@ export class ScalingExplorerModal {
   }
 
   private renderSubhaloDossier(dossier: SubhaloDossier): void {
+    const groups = Array.isArray(dossier.groups) ? dossier.groups.filter(isValidDossierGroup) : [];
     this.dossierHeadTitleEl.textContent = `SubfindID ${dossier.subhalo_id}`;
-    this.dossierHeadSubEl.textContent = `${dossier.groups.length} joined ${dossier.groups.length === 1 ? 'catalog' : 'catalogs'}`;
+    this.dossierHeadSubEl.textContent = `${groups.length} joined ${groups.length === 1 ? 'catalog' : 'catalogs'}`;
 
     const atlasMatch = this.findAtlasObjectForSubhalo(dossier.subhalo_id);
     const load3dHtml = atlasMatch
@@ -1740,19 +2110,25 @@ export class ScalingExplorerModal {
       `
       : '';
 
-    const groupsHtml = dossier.groups
+    const groupsHtml = groups
       .map((g) => {
-        const snapStr = g.snapshot_num !== null ? `Snap ${g.snapshot_num}` : '';
-        const rowsHtml = g.fields
+        const snapStr =
+          typeof g.snapshot_num === 'number' && Number.isFinite(g.snapshot_num) ? `Snap ${g.snapshot_num}` : '';
+        const fields = Array.isArray(g.fields) ? g.fields.filter(isValidDossierField) : [];
+        const rowsHtml = fields
           .map((f) => {
             const valText =
-              f.str_value ??
-              (f.value !== null && Number.isFinite(f.value)
-                ? formatAxisNumber(f.value)
-                : 'N/A');
-            const unitHtml = f.unit ? `<span class="se-dossier-unit">${escapeHtml(f.unit)}</span>` : '';
+              typeof f.str_value === 'string'
+                ? f.str_value
+                : typeof f.value === 'number' && Number.isFinite(f.value)
+                  ? formatAxisNumber(f.value)
+                  : 'N/A';
+            const unitHtml =
+              typeof f.unit === 'string' && f.unit ? `<span class="se-dossier-unit">${escapeHtml(f.unit)}</span>` : '';
+            const tooltipText =
+              typeof f.description === 'string' && f.description ? f.description : f.key;
             return `
-              <div class="se-dossier-row" data-tooltip="${escapeHtml(f.description || f.key)}">
+              <div class="se-dossier-row" data-tooltip="${escapeHtml(tooltipText)}">
                 <span class="se-dossier-k">${escapeHtml(f.label)}</span>
                 <span class="se-dossier-v mono">${escapeHtml(valText)}${unitHtml}</span>
               </div>
@@ -1879,20 +2255,29 @@ export class ScalingExplorerModal {
 
   private refreshObsCrossmatch(): void {
     const survey = this.activeObsSurvey;
-    if (!survey || !this.openState) {
+    if (!survey || !this.openState || this.destroyed) {
       renderScorecardIntoElement(this.obsScorecardEl, null);
       return;
     }
-    const simX =
-      this.mode === 'supplementary'
-        ? this.suppPlottedPoints.map((p) => p.raw.x)
-        : this.plottedPoints.map((p) => p.xVal);
-    const simY =
-      this.mode === 'supplementary'
-        ? this.suppPlottedPoints.map((p) => p.raw.y)
-        : this.plottedPoints.map((p) => p.yVal);
+    const simX: number[] = [];
+    const simY: number[] = [];
+    if (this.mode === 'supplementary') {
+      for (const p of this.suppPlottedPoints) {
+        if (Number.isFinite(p.raw.x) && Number.isFinite(p.raw.y)) {
+          simX.push(p.raw.x);
+          simY.push(p.raw.y);
+        }
+      }
+    } else {
+      for (const p of this.plottedPoints) {
+        if (Number.isFinite(p.xVal) && Number.isFinite(p.yVal)) {
+          simX.push(p.xVal);
+          simY.push(p.yVal);
+        }
+      }
+    }
 
-    if (simX.length < 2 || survey.points.length === 0) {
+    if (simX.length < 2 || !Array.isArray(survey.points) || survey.points.length === 0) {
       renderScorecardIntoElement(this.obsScorecardEl, null);
       return;
     }
@@ -1918,20 +2303,28 @@ export class ScalingExplorerModal {
       ctrl.signal,
     )
       .then((res) => {
-        if (ctrl.signal.aborted || this.obsCrossmatchKey !== key) return;
+        if (this.destroyed || ctrl.signal.aborted || this.obsCrossmatchKey !== key) return;
         this.obsCrossmatch = res;
         renderScorecardIntoElement(this.obsScorecardEl, res, 'dex');
       })
       .catch(() => {
-        if (ctrl.signal.aborted) return;
+        if (this.destroyed || ctrl.signal.aborted) return;
         renderScorecardIntoElement(this.obsScorecardEl, null);
+      })
+      .finally(() => {
+        if (this.obsCrossmatchAbort === ctrl) this.obsCrossmatchAbort = null;
       });
   }
 
   private syncQuickActionBar(): void {
     const activeObj = store.get().activeObject;
     const focusObj = this.hoveredPoint?.obj ?? activeObj;
-    const isActive = focusObj.id === activeObj.id;
+    if (!focusObj) {
+      this.actionSummaryEl.textContent = 'No active catalog object';
+      this.statsReadoutEl.textContent = `${this.plottedPoints.length} plotted`;
+      return;
+    }
+    const isActive = Boolean(activeObj && focusObj.id === activeObj.id);
     const logMstar = toLogMass(focusObj.mstar);
     const logM200 = toLogMass(focusObj.m200c);
 
@@ -2033,7 +2426,7 @@ export class ScalingExplorerModal {
     const isLight = st.theme === 'light';
     const isCvd = st.colorblindSafe;
     const preset = PRESET_MAP[this.presetId];
-    const activeId = st.activeObject.id;
+    const activeId = st.activeObject?.id ?? '';
     const pinnedId = this.pinnedRef?.id ?? null;
 
     const bgColor = isLight ? '#f7f7f2' : '#090b10';
@@ -2162,6 +2555,7 @@ export class ScalingExplorerModal {
         for (let i = 0; i <= steps; i++) {
           const lx = lo + ((hi - lo) * i) / steps;
           const ly = moster13LogMstar(lx);
+          if (!Number.isFinite(ly)) continue;
           const px = toPx(lx);
           const py = toPy(ly);
           if (i === 0) ctx.moveTo(px, py);
@@ -2195,7 +2589,7 @@ export class ScalingExplorerModal {
     const catBrushIds = catBrush ? new Set(catBrush.matchedIds) : null;
     const enabledPhaseSubs = !isExport ? selSt.subsets.filter((s) => s.enabled) : [];
     const linkedPhaseSub = !catBrush && enabledPhaseSubs.length > 0 ? enabledPhaseSubs[enabledPhaseSubs.length - 1] : null;
-    const activeScaleForLink = st.activeObject.scale;
+    const activeScaleForLink = st.activeObject?.scale ?? 'CGM';
 
     let activePt: PlottedPoint | null = null;
     let pinnedPt: PlottedPoint | null = null;
@@ -2469,16 +2863,23 @@ export class ScalingExplorerModal {
   }
 
   private drawPlot(hoverOnly = false): void {
+    if (this.destroyed || !this.canvasEl || !this.plotWrapEl) return;
     if (this.plotWrapCssW <= 0 || this.plotWrapCssH <= 0) {
       const rect = this.plotWrapEl.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
+      if (
+        Number.isFinite(rect?.width) &&
+        Number.isFinite(rect?.height) &&
+        rect.width > 0 &&
+        rect.height > 0
+      ) {
         this.plotWrapCssW = Math.max(320, Math.floor(rect.width));
         this.plotWrapCssH = Math.max(240, Math.floor(rect.height));
       }
     }
     const cssW = this.plotWrapCssW > 0 ? this.plotWrapCssW : 320;
     const cssH = this.plotWrapCssH > 0 ? this.plotWrapCssH : 240;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio : 1;
+    const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(rawDpr, 2.5) : 1;
 
     const targetW = Math.round(cssW * dpr);
     const targetH = Math.round(cssH * dpr);
@@ -2556,15 +2957,23 @@ export class ScalingExplorerModal {
     ctx.fillStyle = bgColor;
     ctx.fillRect(0, 0, cssW, cssH);
 
-    if (!q || this.suppPlottedPoints.length === 0) {
+    const drawEmptySuppMessage = (msg: string): void => {
+      if (!isExport) {
+        this.lastPlotBounds = null;
+        this.lastSuppGeom = null;
+      }
       ctx.fillStyle = tickColor;
       ctx.font = '500 13px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(
-        q ? 'No finite rows matched the selected X / Y axes (try toggling log scale).' : 'Select supplementary catalog columns to plot.',
-        cssW * 0.5,
-        cssH * 0.5,
+      ctx.fillText(msg, cssW * 0.5, cssH * 0.5);
+    };
+
+    if (!q || this.suppPlottedPoints.length === 0) {
+      drawEmptySuppMessage(
+        q
+          ? 'No finite rows matched the selected X / Y axes (try toggling log scale).'
+          : 'Select supplementary catalog columns to plot.',
       );
       return;
     }
@@ -2583,17 +2992,39 @@ export class ScalingExplorerModal {
     let yMin = Infinity;
     let yMax = -Infinity;
     for (const pt of this.suppPlottedPoints) {
+      if (!Number.isFinite(pt.raw.x) || !Number.isFinite(pt.raw.y)) continue;
       if (pt.raw.x < xMin) xMin = pt.raw.x;
       if (pt.raw.x > xMax) xMax = pt.raw.x;
       if (pt.raw.y < yMin) yMin = pt.raw.y;
       if (pt.raw.y > yMax) yMax = pt.raw.y;
     }
-    const xPad = xMax > xMin + 1e-9 ? (xMax - xMin) * 0.065 : 0.5;
-    const yPad = yMax > yMin + 1e-9 ? (yMax - yMin) * 0.08 : 0.5;
-    xMin -= xPad;
-    xMax += xPad;
-    yMin -= yPad;
-    yMax += yPad;
+    if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || !Number.isFinite(yMin) || !Number.isFinite(yMax)) {
+      drawEmptySuppMessage('No finite rows matched the selected X / Y axes (try toggling log scale).');
+      return;
+    }
+    const rawXSpan = xMax - xMin;
+    const rawYSpan = yMax - yMin;
+    const xPad = rawXSpan > 1e-9 ? rawXSpan * 0.065 : 0.5;
+    const yPad = rawYSpan > 1e-9 ? rawYSpan * 0.08 : 0.5;
+    const paddedXMin = xMin - xPad;
+    const paddedXMax = xMax + xPad;
+    const paddedYMin = yMin - yPad;
+    const paddedYMax = yMax + yPad;
+    if (
+      !Number.isFinite(paddedXMin) ||
+      !Number.isFinite(paddedXMax) ||
+      !Number.isFinite(paddedYMin) ||
+      !Number.isFinite(paddedYMax) ||
+      !Number.isFinite(paddedXMax - paddedXMin) ||
+      !Number.isFinite(paddedYMax - paddedYMin)
+    ) {
+      drawEmptySuppMessage('No finite rows matched the selected X / Y axes (try toggling log scale).');
+      return;
+    }
+    xMin = paddedXMin;
+    xMax = paddedXMax;
+    yMin = paddedYMin;
+    yMax = paddedYMax;
     if (!isExport) {
       this.lastPlotBounds = {
         left,
@@ -2621,9 +3052,14 @@ export class ScalingExplorerModal {
       ctx.fillStyle = tickColor;
       ctx.font = '500 11.5px -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif';
       ctx.textAlign = 'right';
-      const rTxt = q.pearson_r !== null ? `   r = ${q.pearson_r.toFixed(2)}` : '';
-      const rhoTxt = q.spearman_rho !== null ? `   rho = ${q.spearman_rho.toFixed(2)}` : '';
-      ctx.fillText(`N = ${q.total_matched.toLocaleString('en-US')}${rTxt}${rhoTxt}`, right, 22);
+      const rTxt =
+        q.pearson_r !== null && Number.isFinite(q.pearson_r) ? `   r = ${q.pearson_r.toFixed(2)}` : '';
+      const rhoTxt =
+        q.spearman_rho !== null && Number.isFinite(q.spearman_rho)
+          ? `   rho = ${q.spearman_rho.toFixed(2)}`
+          : '';
+      const totalMatched = Number.isFinite(q.total_matched) ? q.total_matched : q.points.length;
+      ctx.fillText(`N = ${totalMatched.toLocaleString('en-US')}${rTxt}${rhoTxt}`, right, 22);
     }
 
     // Plot interior
@@ -2725,8 +3161,11 @@ export class ScalingExplorerModal {
     ctx.globalAlpha = 1;
 
     // Binned median + 16th-84th percentile scatter band
-    if (this.suppShowMedian && q.median_y_binned.length >= 2) {
-      const bins = q.median_y_binned;
+    const validBins = Array.isArray(q.median_y_binned)
+      ? q.median_y_binned.filter(isValidBinnedMedian)
+      : [];
+    if (this.suppShowMedian && validBins.length >= 2) {
+      const bins = validBins;
       ctx.beginPath();
       for (let i = 0; i < bins.length; i++) {
         const px = toPx(bins[i].x_center);
@@ -2776,10 +3215,14 @@ export class ScalingExplorerModal {
     if (this.activeObsSurvey) {
       const survey = this.activeObsSurvey;
       const obsPal = getObsDrawPalette(isLight, isCvd);
-      for (const band of survey.bands) {
-        drawObsEnvelopeBand(ctx, band, toPx, toPy, obsPal);
+      if (Array.isArray(survey.bands)) {
+        for (const band of survey.bands) {
+          drawObsEnvelopeBand(ctx, band, toPx, toPy, obsPal);
+        }
       }
-      drawObsPoints(ctx, survey.points, survey, toPx, toPy, obsPal, { markerRadius: 4.4 });
+      if (Array.isArray(survey.points)) {
+        drawObsPoints(ctx, survey.points, survey, toPx, toPy, obsPal, { markerRadius: 4.4 });
+      }
     }
 
     // Highlight selected subhalo (gold halo)
@@ -2797,14 +3240,21 @@ export class ScalingExplorerModal {
       ctx.stroke();
     }
 
-    this.lastSuppGeom = { left, right, top, bottom, radius };
+    if (!isExport) {
+      this.lastSuppGeom = { left, right, top, bottom, radius };
+    }
     // Hover crosshair/ring is drawn in the dynamic overlay pass (drawHoverOverlay).
 
     // Top-left correlation summary pill inside plot
-    if (q.pearson_r !== null || q.spearman_rho !== null) {
+    if (
+      (q.pearson_r !== null && Number.isFinite(q.pearson_r)) ||
+      (q.spearman_rho !== null && Number.isFinite(q.spearman_rho))
+    ) {
       const statLine = [
-        q.pearson_r !== null ? `r = ${q.pearson_r.toFixed(2)}` : null,
-        q.spearman_rho !== null ? `rho = ${q.spearman_rho.toFixed(2)}` : null,
+        q.pearson_r !== null && Number.isFinite(q.pearson_r) ? `r = ${q.pearson_r.toFixed(2)}` : null,
+        q.spearman_rho !== null && Number.isFinite(q.spearman_rho)
+          ? `rho = ${q.spearman_rho.toFixed(2)}`
+          : null,
       ]
         .filter(Boolean)
         .join('   ');
@@ -2880,10 +3330,11 @@ export class ScalingExplorerModal {
   }
 
   private findNearestPoint(mouseX: number, mouseY: number): PlottedPoint | null {
+    if (!Number.isFinite(mouseX) || !Number.isFinite(mouseY)) return null;
     const hitRadius = 11;
     let best: PlottedPoint | null = null;
     let bestD2 = hitRadius * hitRadius;
-    const activeId = store.get().activeObject.id;
+    const activeId = store.get().activeObject?.id ?? '';
 
     for (const pt of this.plottedPoints) {
       const dx = pt.px - mouseX;
@@ -2898,6 +3349,7 @@ export class ScalingExplorerModal {
   }
 
   private findNearestSuppPoint(mouseX: number, mouseY: number): SuppPlottedPoint | null {
+    if (!Number.isFinite(mouseX) || !Number.isFinite(mouseY)) return null;
     const hitRadius = 11;
     let best: SuppPlottedPoint | null = null;
     let bestD2 = hitRadius * hitRadius;
@@ -2916,10 +3368,12 @@ export class ScalingExplorerModal {
   private flushCanvasMove(): void {
     const e = this.pendingMoveEv;
     this.pendingMoveEv = null;
-    if (e) this.handleCanvasMove(e);
+    if (e && !this.destroyed && this.openState) this.handleCanvasMove(e);
   }
 
   private handleCanvasMove(e: MouseEvent): void {
+    if (this.destroyed || !this.openState || !this.canvasEl) return;
+    if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
     const rect = this.canvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
@@ -2959,6 +3413,8 @@ export class ScalingExplorerModal {
   }
 
   private handleCanvasClick(e: MouseEvent): void {
+    if (this.destroyed || !this.openState || !this.canvasEl) return;
+    if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
     const rect = this.canvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
@@ -2981,18 +3437,18 @@ export class ScalingExplorerModal {
     }
 
     uisfx.play('select');
-    if (this.opts.onSelectObject) {
+    if (typeof this.opts?.onSelectObject === 'function') {
       this.opts.onSelectObject(hit.obj);
     } else {
       store.selectObject(hit.obj);
     }
     this.close({ silent: true });
-    this.opts.onNotify?.(`Loaded ${hit.obj.name}`, `${hit.obj.suite}, ${hit.obj.scale}`);
+    this.opts?.onNotify?.(`Loaded ${hit.obj.name}`, `${hit.obj.suite}, ${hit.obj.scale}`);
   }
 
   private showSuppHoverCard(pt: SuppPlottedPoint, wrapW: number, wrapH: number): void {
     const q = this.suppQuery;
-    if (!q) return;
+    if (!q || !this.hoverCardEl) return;
     const cardKey = `supp:${pt.raw.id}:${q.x_meta.key}:${q.y_meta.key}:${q.color_meta?.key ?? ''}`;
     if (this.lastHoverCardKey === cardKey && !this.hoverCardEl.hidden) return;
     this.lastHoverCardKey = cardKey;
@@ -3001,18 +3457,18 @@ export class ScalingExplorerModal {
       ? `<span class="se-hc-badge is-active">3D Atlas (${escapeHtml(atlasMatch.suite)})</span>`
       : '';
     const metricsParts = [
-      `${escapeHtml(formatSuppAxisTitle(q.x_meta, q.x_log))}: ${formatAxisNumber(pt.raw.x)}`,
-      `${escapeHtml(formatSuppAxisTitle(q.y_meta, q.y_log))}: ${formatAxisNumber(pt.raw.y)}`,
+      `${escapeHtml(formatSuppAxisTitle(q.x_meta, q.x_log))}: ${escapeHtml(formatAxisNumber(pt.raw.x))}`,
+      `${escapeHtml(formatSuppAxisTitle(q.y_meta, q.y_log))}: ${escapeHtml(formatAxisNumber(pt.raw.y))}`,
     ];
     if (q.color_meta && typeof pt.raw.color === 'number' && Number.isFinite(pt.raw.color)) {
       metricsParts.push(
-        `${escapeHtml(formatSuppAxisTitle(q.color_meta, q.color_log))}: ${formatAxisNumber(pt.raw.color)}`,
+        `${escapeHtml(formatSuppAxisTitle(q.color_meta, q.color_log))}: ${escapeHtml(formatAxisNumber(pt.raw.color))}`,
       );
     }
 
     this.hoverCardEl.innerHTML = `
       <div class="se-hc-head">
-        <span class="se-hc-title mono">SubfindID ${pt.raw.id}</span>
+        <span class="se-hc-title mono">SubfindID ${escapeHtml(String(pt.raw.id))}</span>
         <span class="se-hc-badges">${badgeHtml}</span>
       </div>
       <div class="se-hc-metrics mono">${metricsParts.join(', ')}</div>
@@ -3020,26 +3476,28 @@ export class ScalingExplorerModal {
     `;
     this.hoverCardEl.hidden = false;
 
+    const safeWrapW = Number.isFinite(wrapW) && wrapW > 0 ? wrapW : 360;
+    const safeWrapH = Number.isFinite(wrapH) && wrapH > 0 ? wrapH : 240;
     const cardRect = this.hoverCardEl.getBoundingClientRect();
-    const cardW = Math.min(wrapW - 20, Math.max(240, cardRect.width || 320));
+    const cardW = Math.min(Math.max(120, safeWrapW - 20), Math.max(240, cardRect.width || 320));
     const cardH = Math.max(64, cardRect.height || 74);
     const pad = 14;
     let left = pt.px + 14;
-    if (left + cardW > wrapW - pad) left = pt.px - cardW - 14;
-    left = Math.max(pad, Math.min(wrapW - cardW - pad, left));
+    if (left + cardW > safeWrapW - pad) left = pt.px - cardW - 14;
+    left = Math.max(pad, Math.min(Math.max(pad, safeWrapW - cardW - pad), left));
     let top = pt.py - cardH - 12;
     if (top < pad) top = pt.py + 14;
-    top = Math.max(pad, Math.min(wrapH - cardH - pad, top));
+    top = Math.max(pad, Math.min(Math.max(pad, safeWrapH - cardH - pad), top));
     this.hoverCardEl.style.left = `${Math.round(left)}px`;
     this.hoverCardEl.style.top = `${Math.round(top)}px`;
   }
 
   private pinObjectAsRef(obj: CosmicObject): void {
     uisfx.play('toggle-on');
-    if (this.opts.onPinRef) {
+    if (typeof this.opts?.onPinRef === 'function') {
       this.opts.onPinRef(obj);
     } else {
-      this.opts.onNotify?.('Pinned comparison reference', `${obj.name} (${obj.suite})`);
+      this.opts?.onNotify?.('Pinned comparison reference', `${obj.name} (${obj.suite})`);
     }
     this.pinnedRef = getPinnedRef();
     this.syncQuickActionBar();
@@ -3047,8 +3505,10 @@ export class ScalingExplorerModal {
   }
 
   private showHoverCard(pt: PlottedPoint, wrapW: number, wrapH: number): void {
+    if (!this.hoverCardEl) return;
     const obj = pt.obj;
-    const isActive = obj.id === store.get().activeObject.id;
+    const activeId = store.get().activeObject?.id ?? '';
+    const isActive = obj.id === activeId;
     const isPinned = this.pinnedRef?.id === obj.id;
     const cardKey = `atlas:${obj.id}:${isActive ? 1 : 0}:${isPinned ? 1 : 0}`;
     if (this.lastHoverCardKey === cardKey && !this.hoverCardEl.hidden) return;
@@ -3061,19 +3521,21 @@ export class ScalingExplorerModal {
     if (isActive) badges.push(`<span class="se-hc-badge is-active">Active</span>`);
     if (isPinned) badges.push(`<span class="se-hc-badge is-ref">Pinned Ref</span>`);
 
+    const zStr = Number.isFinite(obj.redshift) ? obj.redshift.toFixed(2) : 'N/A';
+    const raysCount = typeof obj.nRays === 'number' && Number.isFinite(obj.nRays) ? obj.nRays : 0;
     const metricsParts = [
       escapeHtml(obj.suite),
-      `z = ${obj.redshift.toFixed(2)}`,
+      `z = ${zStr}`,
       `log M★ ${logMstar !== null ? logMstar.toFixed(2) : 'N/A'}`,
       `log M₂₀₀c ${logM200 !== null ? logM200.toFixed(2) : 'N/A'}`,
-      `R₂₀₀c ${formatR200Readable(obj.r200c)}`,
-      `SFR ${formatSfrReadable(obj.sfr)}`,
-      `${obj.nRays ?? 0} rays`,
+      `R₂₀₀c ${escapeHtml(formatR200Readable(obj.r200c))}`,
+      `SFR ${escapeHtml(formatSfrReadable(obj.sfr))}`,
+      `${raysCount} rays`,
     ];
 
     this.hoverCardEl.innerHTML = `
       <div class="se-hc-head">
-        <span class="se-hc-swatch" style="background:${color}" aria-hidden="true"></span>
+        <span class="se-hc-swatch" style="background:${escapeHtml(color)}" aria-hidden="true"></span>
         <span class="se-hc-title">${escapeHtml(obj.name)}</span>
         <span class="se-hc-badges">${badges.join('')}</span>
       </div>
@@ -3083,22 +3545,24 @@ export class ScalingExplorerModal {
 
     this.hoverCardEl.hidden = false;
 
+    const safeWrapW = Number.isFinite(wrapW) && wrapW > 0 ? wrapW : 360;
+    const safeWrapH = Number.isFinite(wrapH) && wrapH > 0 ? wrapH : 240;
     const cardRect = this.hoverCardEl.getBoundingClientRect();
-    const cardW = Math.min(wrapW - 20, Math.max(240, cardRect.width || 340));
+    const cardW = Math.min(Math.max(120, safeWrapW - 20), Math.max(240, cardRect.width || 340));
     const cardH = Math.max(68, cardRect.height || 78);
 
     const pad = 14;
     let left = pt.px + 14;
-    if (left + cardW > wrapW - pad) {
+    if (left + cardW > safeWrapW - pad) {
       left = pt.px - cardW - 14;
     }
-    left = Math.max(pad, Math.min(wrapW - cardW - pad, left));
+    left = Math.max(pad, Math.min(Math.max(pad, safeWrapW - cardW - pad), left));
 
     let top = pt.py - cardH - 12;
     if (top < pad) {
       top = pt.py + 14;
     }
-    top = Math.max(pad, Math.min(wrapH - cardH - pad, top));
+    top = Math.max(pad, Math.min(Math.max(pad, safeWrapH - cardH - pad), top));
 
     this.hoverCardEl.style.left = `${Math.round(left)}px`;
     this.hoverCardEl.style.top = `${Math.round(top)}px`;
@@ -3106,32 +3570,55 @@ export class ScalingExplorerModal {
 
   private hideHoverCard(): void {
     this.lastHoverCardKey = '';
-    this.hoverCardEl.hidden = true;
+    if (this.hoverCardEl) this.hoverCardEl.hidden = true;
+  }
+
+  private triggerTrackedBlobDownload(blob: Blob, filename: string): void {
+    if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function' || typeof document === 'undefined' || !document.body) {
+      return;
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = sanitizeExportFilename(filename, 'halosight_export.csv');
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    const timer = setTimeout(() => {
+      this.revokeTimers.delete(timer);
+      this.pendingBlobUrls.delete(timer);
+      URL.revokeObjectURL(url);
+    }, 1000);
+    this.revokeTimers.add(timer);
+    this.pendingBlobUrls.set(timer, url);
   }
 
   private exportCsv(): void {
+    if (this.destroyed) return;
     if (this.mode === 'supplementary' && this.suppQuery) {
       const q = this.suppQuery;
       const header = ['subhalo_id', q.x_meta.key, q.y_meta.key];
       if (q.color_meta) header.push(q.color_meta.key);
       const rows = [header.map(escapeCsvCell).join(',')];
       for (const p of q.points) {
-        const vals: Array<string | number> = [p.id, p.x, p.y];
+        const vals: Array<string | number> = [
+          Number.isFinite(p.id) ? p.id : '',
+          Number.isFinite(p.x) ? p.x : '',
+          Number.isFinite(p.y) ? p.y : '',
+        ];
         if (q.color_meta) vals.push(typeof p.color === 'number' && Number.isFinite(p.color) ? p.color : '');
         rows.push(vals.map(escapeCsvCell).join(','));
       }
       const csv = `${rows.join('\n')}\n`;
-      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `halosight_catalog_${q.x_meta.key}_vs_${q.y_meta.key}.csv`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      if (typeof Blob !== 'undefined') {
+        const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+        this.triggerTrackedBlobDownload(
+          blob,
+          `halosight_catalog_${q.x_meta.key}_vs_${q.y_meta.key}.csv`,
+        );
+      }
       uisfx.play('click');
-      this.opts.onNotify?.('Exported supplementary catalog CSV', `${q.points.length} rows`);
+      this.opts?.onNotify?.('Exported supplementary catalog CSV', `${q.points.length} rows`);
       return;
     }
 
@@ -3158,33 +3645,35 @@ export class ScalingExplorerModal {
           escapeCsvCell(o.name),
           escapeCsvCell(o.scale),
           escapeCsvCell(o.suite),
-          o.redshift.toFixed(3),
+          Number.isFinite(o.redshift) ? o.redshift.toFixed(3) : '',
           lm200 !== null ? lm200.toFixed(4) : '',
           lmstar !== null ? lmstar.toFixed(4) : '',
           typeof o.r200c === 'number' && Number.isFinite(o.r200c) ? o.r200c.toFixed(3) : '',
           typeof o.sfr === 'number' && Number.isFinite(o.sfr) ? o.sfr.toFixed(4) : '',
-          o.nRays ?? '',
+          typeof o.nRays === 'number' && Number.isFinite(o.nRays) ? o.nRays : '',
         ].join(','),
       );
     }
 
     const csv = `${rows.join('\n')}\n`;
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `halosight_scaling_${this.presetId}_${this.scaleFilter.toLowerCase()}.csv`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    if (typeof Blob !== 'undefined') {
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      this.triggerTrackedBlobDownload(
+        blob,
+        `halosight_scaling_${this.presetId}_${this.scaleFilter.toLowerCase()}.csv`,
+      );
+    }
     uisfx.play('click');
-    this.opts.onNotify?.('Exported scaling sample CSV', `${this.plottedPoints.length} objects`);
+    this.opts?.onNotify?.('Exported scaling sample CSV', `${this.plottedPoints.length} objects`);
   }
 
   private async copyApjLatex(): Promise<void> {
+    if (this.destroyed) return;
     if (this.mode === 'supplementary' && this.suppQuery) {
       const q = this.suppQuery;
+      const bins = Array.isArray(q.median_y_binned)
+        ? q.median_y_binned.filter(isValidBinnedMedian)
+        : [];
       const lines: string[] = [
         '\\begin{deluxetable*}{rrrrr}',
         `\\tablecaption{Binned Median Relation: ${escapeLatex(formatSuppAxisTitle(q.y_meta, q.y_log))} vs. ${escapeLatex(formatSuppAxisTitle(q.x_meta, q.x_log))}}`,
@@ -3193,23 +3682,32 @@ export class ScalingExplorerModal {
         '}',
         '\\startdata',
       ];
-      for (const b of q.median_y_binned) {
+      for (const b of bins) {
+        const cnt = Number.isFinite(b.count) ? Math.max(0, Math.trunc(b.count)) : 0;
         lines.push(
-          `  ${b.x_center.toFixed(3)} & ${b.y_median.toFixed(3)} & ${b.y_p16.toFixed(3)} & ${b.y_p84.toFixed(3)} & ${b.count} \\\\`,
+          `  ${b.x_center.toFixed(3)} & ${b.y_median.toFixed(3)} & ${b.y_p16.toFixed(3)} & ${b.y_p84.toFixed(3)} & ${cnt} \\\\`,
         );
       }
       lines.push('\\enddata');
-      const rTxt = q.pearson_r !== null ? `, Pearson $r = ${q.pearson_r.toFixed(3)}$` : '';
-      const rhoTxt = q.spearman_rho !== null ? `, Spearman $\\rho = ${q.spearman_rho.toFixed(3)}$` : '';
+      const rTxt =
+        q.pearson_r !== null && Number.isFinite(q.pearson_r)
+          ? `, Pearson $r = ${q.pearson_r.toFixed(3)}$`
+          : '';
+      const rhoTxt =
+        q.spearman_rho !== null && Number.isFinite(q.spearman_rho)
+          ? `, Spearman $\\rho = ${q.spearman_rho.toFixed(3)}$`
+          : '';
+      const totalMatched = Number.isFinite(q.total_matched) ? q.total_matched : q.points.length;
       lines.push(
-        `\\tablecomments{HaloSight Supplementary Catalog Auto-Joiner ($N = ${q.total_matched}$${rTxt}${rhoTxt}).}`,
+        `\\tablecomments{HaloSight Supplementary Catalog Auto-Joiner ($N = ${totalMatched}$${rTxt}${rhoTxt}).}`,
       );
       lines.push('\\end{deluxetable*}');
       const ok = await copyTextSafe(`${lines.join('\n')}\n`);
+      if (this.destroyed) return;
       uisfx.play(ok ? 'select' : 'click');
-      this.opts.onNotify?.(
+      this.opts?.onNotify?.(
         ok ? 'Copied ApJ LaTeX binned median table' : 'ApJ LaTeX table generated',
-        `${q.median_y_binned.length} bins, ${q.total_matched} rows`,
+        `${bins.length} bins, ${totalMatched} rows`,
       );
       return;
     }
@@ -3246,7 +3744,10 @@ export class ScalingExplorerModal {
       const sfrs = objs
         .map((o) => o.sfr)
         .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
-      const totalRays = objs.reduce((acc, o) => acc + (o.nRays ?? 0), 0);
+      const totalRays = objs.reduce(
+        (acc, o) => acc + (typeof o.nRays === 'number' && Number.isFinite(o.nRays) ? o.nRays : 0),
+        0,
+      );
 
       const medM200 = computeMedian(m200s);
       const medMstar = computeMedian(mstars);
@@ -3265,14 +3766,16 @@ export class ScalingExplorerModal {
     lines.push('\\end{deluxetable*}');
 
     const ok = await copyTextSafe(`${lines.join('\n')}\n`);
+    if (this.destroyed) return;
     uisfx.play(ok ? 'select' : 'click');
-    this.opts.onNotify?.(
+    this.opts?.onNotify?.(
       ok ? 'Copied ApJ LaTeX table' : 'ApJ LaTeX table generated',
       `${entries.length} suites, ${this.plottedPoints.length} objects`,
     );
   }
 
   private exportPng(): void {
+    if (this.destroyed || typeof document === 'undefined' || !document.body) return;
     const outW = 1120;
     const outH = 680;
     const scale = 2;
@@ -3289,34 +3792,49 @@ export class ScalingExplorerModal {
       this.renderScene(ctx, outW, outH, true);
     }
 
-    const dataUrl = canvas.toDataURL('image/png');
-    const a = document.createElement('a');
-    a.href = dataUrl;
-    a.download =
+    let dataUrl = '';
+    try {
+      dataUrl = canvas.toDataURL('image/png');
+    } catch (err) {
+      this.opts?.onNotify?.(
+        'Failed to export scaling plot PNG',
+        err instanceof Error ? err.message : String(err),
+      );
+      return;
+    }
+    const rawFilename =
       this.mode === 'supplementary' && this.suppQuery
         ? `halosight_catalog_${this.suppQuery.x_meta.key}_vs_${this.suppQuery.y_meta.key}.png`
         : `halosight_scaling_${this.presetId}_${this.scaleFilter.toLowerCase()}.png`;
+    const a = document.createElement('a');
+    a.href = dataUrl;
+    a.download = sanitizeExportFilename(rawFilename, 'halosight_scaling.png');
     document.body.appendChild(a);
     a.click();
     a.remove();
     uisfx.play('click');
-    this.opts.onNotify?.('Saved scaling plot PNG', `${outW * scale}x${outH * scale}px`);
+    this.opts?.onNotify?.('Saved scaling plot PNG', `${outW * scale}x${outH * scale}px`);
   }
 
   private commitCatalogBrush(
     kind: 'box' | 'lasso',
     geom: { xMin?: number; xMax?: number; yMin?: number; yMax?: number; vertices?: Array<[number, number]> },
   ): void {
+    if (this.destroyed) return;
+    const rawXMin = typeof geom.xMin === 'number' && Number.isFinite(geom.xMin) ? geom.xMin : -Infinity;
+    const rawXMax = typeof geom.xMax === 'number' && Number.isFinite(geom.xMax) ? geom.xMax : Infinity;
+    const rawYMin = typeof geom.yMin === 'number' && Number.isFinite(geom.yMin) ? geom.yMin : -Infinity;
+    const rawYMax = typeof geom.yMax === 'number' && Number.isFinite(geom.yMax) ? geom.yMax : Infinity;
+    const xLo = Math.min(rawXMin, rawXMax);
+    const xHi = Math.max(rawXMin, rawXMax);
+    const yLo = Math.min(rawYMin, rawYMax);
+    const yHi = Math.max(rawYMin, rawYMax);
     const inside = (x: number, y: number): boolean => {
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
       if (kind === 'box') {
-        return (
-          x >= (geom.xMin ?? -Infinity) &&
-          x <= (geom.xMax ?? Infinity) &&
-          y >= (geom.yMin ?? -Infinity) &&
-          y <= (geom.yMax ?? Infinity)
-        );
+        return x >= xLo && x <= xHi && y >= yLo && y <= yHi;
       }
-      return Boolean(geom.vertices && pointInPolygon2D(x, y, geom.vertices));
+      return Boolean(Array.isArray(geom.vertices) && geom.vertices.length >= 3 && pointInPolygon2D(x, y, geom.vertices));
     };
 
     if (this.mode === 'supplementary') {
@@ -3360,7 +3878,7 @@ export class ScalingExplorerModal {
     if (catBrush) {
       this.linkedSubsetEl.hidden = false;
       this.linkedSubsetEl.innerHTML = `
-        <span class="cgs-subset-chip-swatch" style="background:${catBrush.color};"></span>
+        <span class="cgs-subset-chip-swatch" style="background:${escapeHtml(catBrush.color)};"></span>
         <span class="cgs-subset-chip-name">${escapeHtml(catBrush.label)}</span>
         <button type="button" class="cgs-subset-chip-del" data-se-clear-brush aria-label="Clear catalog brush" data-tooltip="Clear brush">×</button>
       `;
@@ -3370,14 +3888,19 @@ export class ScalingExplorerModal {
     if (enabledSubs.length > 0) {
       const sub = enabledSubs[enabledSubs.length - 1];
       const comb = selSt.evaluation?.combined;
-      const kpi = comb
-        ? `| f_M ${(comb.mass_fraction * 100).toFixed(1)}% | f_V ${(comb.volume_fraction * 100).toFixed(1)}%`
-        : '';
+      const kpiParts: string[] = [];
+      if (comb && Number.isFinite(comb.mass_fraction)) {
+        kpiParts.push(`f_M ${(comb.mass_fraction * 100).toFixed(1)}%`);
+      }
+      if (comb && Number.isFinite(comb.volume_fraction)) {
+        kpiParts.push(`f_V ${(comb.volume_fraction * 100).toFixed(1)}%`);
+      }
+      const kpi = kpiParts.join(', ');
       this.linkedSubsetEl.hidden = false;
       this.linkedSubsetEl.innerHTML = `
-        <span class="cgs-subset-chip-swatch" style="background:${sub.color};"></span>
+        <span class="cgs-subset-chip-swatch" style="background:${escapeHtml(sub.color)};"></span>
         <span class="cgs-subset-chip-name">Linked: ${escapeHtml(sub.name)}</span>
-        ${kpi ? `<span class="cgs-subset-chip-kpi mono">${kpi}</span>` : ''}
+        ${kpi ? `<span class="cgs-subset-chip-kpi mono">${escapeHtml(kpi)}</span>` : ''}
         <button type="button" class="cgs-subset-chip-del" data-se-clear-brush aria-label="Clear linked phase subset" data-tooltip="Clear linked phase subset">×</button>
       `;
       return;
@@ -3388,14 +3911,53 @@ export class ScalingExplorerModal {
   }
 
   destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.listenerAbort?.abort();
+    this.listenerAbort = null;
     this._unbindRovingTablists();
     this.close({ silent: true });
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this.moveScheduler.cancel();
+    this.pendingMoveEv = null;
     this.ro?.disconnect();
     this.ro = null;
+    this.obsCrossmatchAbort?.abort();
+    this.obsCrossmatchAbort = null;
+    this.suppDossierAbortCtrl?.abort();
+    this.suppDossierAbortCtrl = null;
+    this.suppDossierReqId++;
+    this.suppQueryReqId++;
+    this.suppOverviewReqId++;
+    this.suppDemoReqId++;
+    this.suppOverviewLoading = false;
+    this.suppDemoLoading = false;
+    for (const timer of this.revokeTimers) {
+      clearTimeout(timer);
+      const url = this.pendingBlobUrls.get(timer);
+      if (url && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(url);
+      }
+    }
+    this.revokeTimers.clear();
+    this.pendingBlobUrls.clear();
+    this.obsPicker?.dispose();
+    this.brushOverlay?.dispose();
+    this.brushOverlay = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.unsubPinned?.();
+    this.unsubPinned = null;
+    this.unsubCatalog?.();
+    this.unsubCatalog = null;
+    this.unsubSelection?.();
+    this.unsubSelection = null;
+    this.staticLayer = null;
+    this.plottedPoints = [];
+    this.suppPlottedPoints = [];
+    this.hoveredPoint = null;
+    this.suppHoveredPoint = null;
     this.el.remove();
   }
 }
