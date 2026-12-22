@@ -2531,7 +2531,8 @@
    "licence_key": "DREAMS",
    "atlas_parity": "none: single-level nearest-grid-point cubes without stars; no atlas counterpart to compare with",
    "decisions": [
-    "owner 2026-12-21: the processed DREAMS data may be public and DREAMS shows in the CGM tab; the owner handles permission with the DREAMS team"
+    "owner 2026-12-21: the processed DREAMS data may be public and DREAMS shows in the CGM tab; the owner handles permission with the DREAMS team",
+    "2026-12-22: hosted products are the 672 precomputed sightlines per galaxy and one 256^3 gas cube level (half-width 2 R200c, nearest grid point); no zoom levels, cell bundles or star cubes: the original snapshots were not kept after processing"
    ]
   },
   {
@@ -2557,7 +2558,8 @@
    "licence_key": "DREAMS",
    "atlas_parity": "none: single-level nearest-grid-point cubes without stars; no atlas counterpart to compare with",
    "decisions": [
-    "owner 2026-12-21: the processed DREAMS data may be public and DREAMS shows in the CGM tab; the owner handles permission with the DREAMS team"
+    "owner 2026-12-21: the processed DREAMS data may be public and DREAMS shows in the CGM tab; the owner handles permission with the DREAMS team",
+    "2026-12-22: hosted products are the 672 precomputed sightlines per galaxy and one 256^3 gas cube level (half-width 2 R200c, nearest grid point); no zoom levels, cell bundles or star cubes: the original snapshots were not kept after processing"
    ]
   },
   {
