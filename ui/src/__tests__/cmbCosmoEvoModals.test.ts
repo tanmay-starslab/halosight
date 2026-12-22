@@ -755,6 +755,71 @@ describe('CmbSpectraModal hardening', () => {
       }
     });
   });
+
+  it('caps TT and TE canvas y-bounds when given extreme finite values like 1e308 without hanging', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: unknown) => {
+        const url = String(input);
+        if (url.includes('/api/cmb/benchmarks')) return makeJsonResponse(makeCmbBenchmarks());
+        return makeJsonResponse(
+          makeCmbResult({
+            dl_tt_peak1_uk2: 1e308,
+            spectra: [
+              {
+                ell: 2,
+                dl_tt_uk2: 1e308,
+                dl_tt_unlensed_uk2: 1e308,
+                dl_te_uk2: 1e308,
+                dl_ee_uk2: 1e308,
+                dl_bb_uk2: 1e308,
+                dl_bb_prim_uk2: 1e308,
+                dl_bb_lens_uk2: 1e308,
+                cl_phiphi_l4_2pi: 1e308,
+                dl_tt_planck18_uk2: 1000,
+                tt_frac_resid_pct: 1e308,
+                cl_phiphi_planck18: 5e-8,
+              },
+              {
+                ell: 145,
+                dl_tt_uk2: 4200,
+                dl_tt_unlensed_uk2: 4250,
+                dl_te_uk2: -1e308,
+                dl_ee_uk2: 2.1,
+                dl_bb_uk2: 0.004,
+                dl_bb_prim_uk2: 0.0018,
+                dl_bb_lens_uk2: 0.0022,
+                cl_phiphi_l4_2pi: 1.1e-7,
+                dl_tt_planck18_uk2: 4180,
+                tt_frac_resid_pct: -1e308,
+                cl_phiphi_planck18: 1.05e-7,
+              },
+            ],
+          }),
+        );
+      }) as typeof fetch;
+
+      const modal = new CmbSpectraModal();
+      document.body.appendChild(modal.el);
+      try {
+        modal.open('tt');
+        await flushMicrotasks(4);
+        const internal = modal as unknown as { redrawActiveTab: () => void };
+        internal.redrawActiveTab();
+
+        modal.open('pol');
+        await flushMicrotasks(2);
+        internal.redrawActiveTab();
+
+        modal.open('bb_lens');
+        await flushMicrotasks(2);
+        internal.redrawActiveTab();
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
 });
 
 describe('CosmoEvolutionModal hardening', () => {

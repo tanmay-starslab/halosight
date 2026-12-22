@@ -1664,9 +1664,10 @@ export class CmbSpectraModal {
     const ellMax = 3500;
     const xMap = this.makeHybridEllMapper(padL, plotW, ellSplit, ellMax, 0.22);
 
-    const safePeak1 = Number.isFinite(d.dl_tt_peak1_uk2) ? d.dl_tt_peak1_uk2 : 0;
+    const maxTtCap = 24000;
+    const safePeak1 = Number.isFinite(d.dl_tt_peak1_uk2) ? Math.max(0, Math.min(maxTtCap, d.dl_tt_peak1_uk2)) : 0;
     const maxPeak = Math.max(6300, safePeak1 * 1.15);
-    const yMax = Math.ceil(maxPeak / 1000) * 1000;
+    const yMax = Math.max(1000, Math.min(maxTtCap, Math.ceil(maxPeak / 1000) * 1000));
     const yMin = 0;
     const yMap = (val: number) =>
       padT + plotH - ((Math.max(yMin, Math.min(yMax, val)) - yMin) / (yMax - yMin)) * plotH;
@@ -1691,7 +1692,7 @@ export class CmbSpectraModal {
     // Grid lines
     ctx.strokeStyle = theme.grid;
     ctx.lineWidth = 1;
-    const yStep = yMax <= 7000 ? 1000 : 2000;
+    const yStep = yMax <= 7000 ? 1000 : yMax <= 14000 ? 2000 : 4000;
     for (let yv = yStep; yv < yMax; yv += yStep) {
       const py = yMap(yv);
       ctx.beginPath();
@@ -2142,20 +2143,22 @@ export class CmbSpectraModal {
     const ellMax = 2100;
     const xMap = (ell: number) => padL + ((Math.max(ellMin, Math.min(ellMax, ell)) - ellMin) / (ellMax - ellMin)) * plotW;
 
+    const maxTeCap = 600;
     let maxAbs = 145;
     for (const pt of d.spectra) {
       if (Number.isFinite(pt.ell) && pt.ell <= ellMax && Number.isFinite(pt.dl_te_uk2)) {
-        maxAbs = Math.max(maxAbs, Math.abs(pt.dl_te_uk2) * 1.15);
+        const absTe = Math.min(maxTeCap, Math.abs(pt.dl_te_uk2));
+        maxAbs = Math.max(maxAbs, absTe * 1.15);
       }
     }
-    const yBound = Math.max(30, Math.ceil(maxAbs / 30) * 30);
+    const yStep = maxAbs <= 180 ? 30 : maxAbs <= 300 ? 50 : 100;
+    const yBound = Math.max(30, Math.min(maxTeCap, Math.ceil(maxAbs / yStep) * yStep));
     const yMap = (val: number) =>
       padT + plotH - ((Math.max(-yBound, Math.min(yBound, val)) + yBound) / (2 * yBound)) * plotH;
 
     // Grid
     ctx.strokeStyle = theme.grid;
     ctx.lineWidth = 1;
-    const yStep = yBound <= 180 ? 30 : 50;
     for (let yv = -yBound; yv <= yBound; yv += yStep) {
       const py = yMap(yv);
       ctx.beginPath();
@@ -2534,7 +2537,10 @@ export class CmbSpectraModal {
         started = false;
         continue;
       }
-      if (pt.ell > 3000) continue;
+      if (pt.ell > 3000) {
+        started = false;
+        continue;
+      }
       const px = xMap(pt.ell);
       const py = yMap(pt.dl_bb_lens_uk2);
       if (!started) {
@@ -2558,7 +2564,10 @@ export class CmbSpectraModal {
           started = false;
           continue;
         }
-        if (pt.ell > 600) continue;
+        if (pt.ell > 600) {
+          started = false;
+          continue;
+        }
         const px = xMap(pt.ell);
         const py = yMap(pt.dl_bb_prim_uk2);
         if (!started) {
@@ -2581,7 +2590,10 @@ export class CmbSpectraModal {
         started = false;
         continue;
       }
-      if (pt.ell > 3000) continue;
+      if (pt.ell > 3000) {
+        started = false;
+        continue;
+      }
       const px = xMap(pt.ell);
       const py = yMap(pt.dl_bb_uk2);
       if (!started) {
@@ -2757,7 +2769,10 @@ export class CmbSpectraModal {
           started = false;
           continue;
         }
-        if (pt.ell < 8 || pt.ell > 2000) continue;
+        if (pt.ell < 8 || pt.ell > 2000) {
+          started = false;
+          continue;
+        }
         const px = xMap(pt.ell);
         const py = yMap(pt.cl_phiphi_planck18 * 1e7);
         if (!started) {
@@ -2819,7 +2834,10 @@ export class CmbSpectraModal {
         started = false;
         continue;
       }
-      if (pt.ell < 8 || pt.ell > 2000) continue;
+      if (pt.ell < 8 || pt.ell > 2000) {
+        started = false;
+        continue;
+      }
       const px = xMap(pt.ell);
       const py = yMap(pt.cl_phiphi_l4_2pi * 1e7);
       if (!started) {
