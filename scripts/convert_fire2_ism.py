@@ -235,7 +235,7 @@ def convert(core: Path, out_dir: Path, object_id: str, run: str, cite: list[str]
              if radius_kpc else "centred on the galaxy")
     manifest = {
         "schema": "halosight.cgs1_bundle/1", "family": "fire2",
-        "regime": "galactic_disc_patch" if radius_kpc else "dwarf_galaxy_centre", "object_id": object_id,
+        "regime": "galactic_disc_patch" if radius_kpc else "galaxy_centre", "object_id": object_id,
         "source_repository": "FIRE-2 public data release at the Flatiron Institute", "doi": "10.3847/1538-4365/acb99a",
         "license": LICENSE,
         "license_statement": {"stated_licence": LICENSE, "terms_quote": TERMS_QUOTE, "terms_url": f"{DATA_URL}/README.txt",
