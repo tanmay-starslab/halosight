@@ -150,4 +150,16 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
     assert.ok(init > 0 && set > init, 'panel init sets webgpuUsable');
     assert.ok(decls[0] < init, 'declared before initOptionalWebGpuPanel runs, so its initializer cannot reset true to false');
   });
+
+  it('unified3d feeds the adapter probe into the WebGPU rule and reports it to the app', () => {
+    // Source-level on purpose: the probe needs a real navigator.gpu in the portal's inline script; the refusal itself is driven in headless Chrome (docs/GPU_BACKENDS.md, measured row).
+    const html = readFileSync(resolve(process.cwd(), '..', 'portals/unified3d/index.html'), 'utf8');
+    const at = html.indexOf('void probeWebGpu().then(');
+    const probe = html.slice(at, at + 500);
+    assert.ok(at > 0 && probe.includes('webgpuFallback = facts.fallback;'), 'a software adapter reaches the rule');
+    assert.ok(probe.includes('if (!facts.adapter) webgpuUsable = false;'), 'no adapter means not available');
+    assert.ok(probe.includes('scheduleView3dRules();'), 'the button is re-evaluated when the probe answers');
+    assert.match(html, /webgpuSupported: webgpuUsable,\s*webgpuFallback,/, 'both facts reach view3dControlRules');
+    assert.ok(html.includes('postToParent({ type: "cgs:webgpu-state", ...webgpuFacts, overlay })'), 'Copy Diagnostics gets the adapter and overlay state');
+  });
 });
