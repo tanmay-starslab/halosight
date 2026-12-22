@@ -283,6 +283,15 @@ pub fn eigenvalues_sym3x3(
     t02: f64,
     t12: f64,
 ) -> [f64; 3] {
+    if !t00.is_finite()
+        || !t11.is_finite()
+        || !t22.is_finite()
+        || !t01.is_finite()
+        || !t02.is_finite()
+        || !t12.is_finite()
+    {
+        return [f64::NAN, f64::NAN, f64::NAN];
+    }
     let mut a = [[t00, t01, t02], [t01, t11, t12], [t02, t12, t22]];
 
     for _ in 0..24 {
@@ -307,13 +316,15 @@ pub fn eigenvalues_sym3x3(
 
         let app = a[p][p];
         let aqq = a[q][q];
-        let tau = (aqq - app) / (2.0 * apq);
+        // Overflow-safe Jacobi rotation angle (Golub & Van Loan 2013, §8.5.1) using hypot.
+        let tau = (0.5 * aqq - 0.5 * app) / apq;
+        let hypot_tau = tau.hypot(1.0);
         let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
+            1.0 / (tau + hypot_tau)
         } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            -1.0 / (-tau + hypot_tau)
         };
-        let c = 1.0 / (1.0 + t * t).sqrt();
+        let c = 1.0 / t.hypot(1.0);
         let s = t * c;
 
         a[p][p] = app - t * apq;
@@ -358,7 +369,7 @@ pub fn tidal_shear_qr(l1: f64, l2: f64, l3: f64) -> f64 {
     let d12 = l1 - l2;
     let d23 = l2 - l3;
     let d13 = l1 - l3;
-    (0.5 * (d12 * d12 + d23 * d23 + d13 * d13)).sqrt()
+    d12.hypot(d23).hypot(d13) * std::f64::consts::FRAC_1_SQRT_2
 }
 
 /// Volume and mass filling fractions for all 4 cosmic web classes.
@@ -432,29 +443,51 @@ pub fn classify_tweb_from_grid(
     if !box_size_mpc.is_finite() || box_size_mpc <= 0.0 {
         return Err("box_size_mpc must be positive and finite".to_string());
     }
+    if !smoothing_mpc.is_finite() || smoothing_mpc < 0.0 {
+        return Err("smoothing_mpc must be finite and non-negative".to_string());
+    }
+    if !lambda_th.is_finite() {
+        return Err("lambda_th must be finite".to_string());
+    }
+    let mut max_rho = 0.0_f64;
+    for (idx, &v) in density.iter().enumerate() {
+        if !v.is_finite() || v < 0.0 {
+            return Err(format!(
+                "density voxel {idx} must be finite and non-negative, got {v}"
+            ));
+        }
+        if v > max_rho {
+            max_rho = v;
+        }
+    }
 
-    let sum_rho: f64 = density.iter().map(|&v| v.max(0.0)).sum();
-    let has_pos_rho = sum_rho > 0.0;
-    let inv_mean_rho = if has_pos_rho {
-        (total as f64) / sum_rho
+    // Precompute 1D physical wavevectors k_m = (2*pi/L) * signed_m and validate no overflow
+    let half_n = grid_n / 2;
+    let dk = 2.0 * PI / box_size_mpc;
+    let k_nyq = dk * (half_n as f64);
+    if !dk.is_finite() || dk <= 0.0 || !(k_nyq * k_nyq * 3.0).is_finite() {
+        return Err("box_size_mpc is too small and causes wavevector overflow".to_string());
+    }
+
+    // Scale positive densities by max_rho so sums lie in [1, total] (prevents both subnormal
+    // underflow and finite-sum overflow in overdensity and mass-fraction calculations).
+    let has_pos_rho = max_rho > 0.0;
+    let inv_max_rho = if has_pos_rho { 1.0 / max_rho } else { 0.0 };
+    let rho_scaled: Vec<f64> = if has_pos_rho && inv_max_rho.is_finite() {
+        density.iter().map(|&v| v * inv_max_rho).collect()
+    } else if has_pos_rho {
+        density.iter().map(|&v| v / max_rho).collect()
     } else {
-        0.0
+        vec![0.0_f64; total]
     };
+    let sum_scaled: f64 = rho_scaled.iter().sum();
 
     // Overdensity delta = rho / mean_rho - 1
     let mut delta_k = Vec::with_capacity(total);
-    if has_pos_rho && inv_mean_rho.is_finite() {
-        for &rho in density {
-            delta_k.push(C64::new(rho.max(0.0) * inv_mean_rho - 1.0, 0.0));
-        }
-    } else if has_pos_rho {
-        let mean_rho = sum_rho / (total as f64);
-        if mean_rho > 0.0 {
-            for &rho in density {
-                delta_k.push(C64::new(rho.max(0.0) / mean_rho - 1.0, 0.0));
-            }
-        } else {
-            delta_k.resize(total, C64::default());
+    if has_pos_rho && sum_scaled > 0.0 {
+        let inv_mean_scaled = (total as f64) / sum_scaled;
+        for &rs in &rho_scaled {
+            delta_k.push(C64::new(rs * inv_mean_scaled - 1.0, 0.0));
         }
     } else {
         delta_k.resize(total, C64::default());
@@ -462,9 +495,6 @@ pub fn classify_tweb_from_grid(
     let mut scratch = vec![C64::default(); total];
     fft3d_radix2_with_scratch(&mut delta_k, &mut scratch, grid_n, false);
 
-    // Precompute 1D physical wavevectors k_m = (2*pi/L) * signed_m
-    let half_n = grid_n / 2;
-    let dk = 2.0 * PI / box_size_mpc;
     let mut k_diag = vec![0.0f64; grid_n];
     let mut k_off = vec![0.0f64; grid_n];
     for m in 0..grid_n {
@@ -478,11 +508,20 @@ pub fn classify_tweb_from_grid(
         k_off[m] = if m == half_n { 0.0 } else { signed * dk };
     }
 
-    let rs2_half = 0.5 * smoothing_mpc.max(0.0).powi(2);
-
     // Precompute 1D separable Gaussian smoothing kernel exp(-k^2 R_s^2 / 2) and apply once in place
     // to delta_k so both delta_smooth and all 6 tidal tensor components reuse the smoothed spectrum.
-    let gauss_1d: Vec<f64> = k_diag.iter().map(|&k| (-k * k * rs2_half).exp()).collect();
+    // Form k * R_s before squaring and handle k == 0 explicitly to avoid 0 * inf = NaN.
+    let gauss_1d: Vec<f64> = k_diag
+        .iter()
+        .map(|&k| {
+            let ks = k * smoothing_mpc;
+            if k == 0.0 || ks == 0.0 {
+                1.0
+            } else {
+                (-0.5 * ks * ks).exp()
+            }
+        })
+        .collect();
     let mut work = vec![C64::default(); total];
     for (iz, &gz) in gauss_1d.iter().enumerate() {
         for (iy, &gy) in gauss_1d.iter().enumerate() {
@@ -609,12 +648,12 @@ pub fn classify_tweb_from_grid(
 
         let ci = cls.code() as usize;
         vol_counts[ci] += 1;
-        mass_sums[ci] += density[idx].max(0.0);
+        mass_sums[ci] += rho_scaled[idx];
     }
 
     let inv_total = 1.0 / (total as f64);
-    let inv_mass = if sum_rho > 0.0 {
-        1.0 / sum_rho
+    let inv_mass = if sum_scaled > 0.0 {
+        1.0 / sum_scaled
     } else {
         inv_total
     };
@@ -623,22 +662,22 @@ pub fn classify_tweb_from_grid(
         f_vol_sheet: vol_counts[1] as f64 * inv_total,
         f_vol_filament: vol_counts[2] as f64 * inv_total,
         f_vol_node: vol_counts[3] as f64 * inv_total,
-        f_mass_void: if sum_rho > 0.0 {
+        f_mass_void: if sum_scaled > 0.0 {
             mass_sums[0] * inv_mass
         } else {
             vol_counts[0] as f64 * inv_total
         },
-        f_mass_sheet: if sum_rho > 0.0 {
+        f_mass_sheet: if sum_scaled > 0.0 {
             mass_sums[1] * inv_mass
         } else {
             vol_counts[1] as f64 * inv_total
         },
-        f_mass_filament: if sum_rho > 0.0 {
+        f_mass_filament: if sum_scaled > 0.0 {
             mass_sums[2] * inv_mass
         } else {
             vol_counts[2] as f64 * inv_total
         },
-        f_mass_node: if sum_rho > 0.0 {
+        f_mass_node: if sum_scaled > 0.0 {
             mass_sums[3] * inv_mass
         } else {
             vol_counts[3] as f64 * inv_total
@@ -662,22 +701,43 @@ pub fn classify_tweb_from_grid(
 
 /// Deposit 3D gas/mass cells onto a periodic `grid_n^3` mesh via Cloud-In-Cell (CIC) interpolation.
 pub fn deposit_snapshot_cic(snap: &GasSnapshot, grid_n: usize) -> (Vec<f64>, f64) {
+    let raw_box = snap.meta.view_extent_kpc();
+    let box_kpc = if raw_box.is_finite() && raw_box > 100.0 {
+        raw_box
+    } else {
+        100.0
+    };
+    if grid_n == 0 {
+        return (Vec::new(), box_kpc * 1e-3);
+    }
     let total = grid_n * grid_n * grid_n;
     let mut grid = vec![0.0f64; total];
-    let box_kpc = snap.meta.view_extent_kpc().max(100.0);
     let inv_box_kpc = 1.0 / box_kpc;
     let half = 0.5 * box_kpc;
     let n_f = grid_n as f64;
     let n_sq = grid_n * grid_n;
+    let n_part = snap
+        .len()
+        .min(snap.mass_msun.len())
+        .min(snap.x_kpc.len())
+        .min(snap.y_kpc.len())
+        .min(snap.z_kpc.len());
 
-    for i in 0..snap.len() {
-        let m = (snap.mass_msun[i] as f64).max(1.0);
-        if !m.is_finite() {
+    for i in 0..n_part {
+        let raw_m = snap.mass_msun[i] as f64;
+        if !raw_m.is_finite() {
             continue;
         }
-        let ux = (((snap.x_kpc[i] as f64) + half) * inv_box_kpc).rem_euclid(1.0) * n_f;
-        let uy = (((snap.y_kpc[i] as f64) + half) * inv_box_kpc).rem_euclid(1.0) * n_f;
-        let uz = (((snap.z_kpc[i] as f64) + half) * inv_box_kpc).rem_euclid(1.0) * n_f;
+        let m = raw_m.max(1.0);
+        let x = snap.x_kpc[i] as f64;
+        let y = snap.y_kpc[i] as f64;
+        let z = snap.z_kpc[i] as f64;
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+            continue;
+        }
+        let ux = ((x + half) * inv_box_kpc).rem_euclid(1.0) * n_f;
+        let uy = ((y + half) * inv_box_kpc).rem_euclid(1.0) * n_f;
+        let uz = ((z + half) * inv_box_kpc).rem_euclid(1.0) * n_f;
 
         let fx = ux.floor();
         let fy = uy.floor();
@@ -719,7 +779,11 @@ pub fn deposit_snapshot_cic(snap: &GasSnapshot, grid_n: usize) -> (Vec<f64>, f64
 
     // Add a tiny uniform cosmic background floor so completely empty cells don't dominate ratios
     let mean_v: f64 = grid.iter().sum::<f64>() / (total as f64);
-    let floor = (mean_v * 0.02).max(1e-6);
+    let floor = if mean_v.is_finite() {
+        (mean_v * 0.02).max(1e-6)
+    } else {
+        1e-6
+    };
     for v in &mut grid {
         *v += floor;
     }
@@ -743,21 +807,31 @@ pub fn compute_delta_n(
         return None;
     }
     let p0 = positions_mpc[target_idx];
+    if !p0[0].is_finite() || !p0[1].is_finite() || !p0[2].is_finite() {
+        return None;
+    }
     let mut dists_sq: Vec<f64> = Vec::with_capacity(positions_mpc.len() - 1);
     for (i, p) in positions_mpc.iter().enumerate() {
-        if i == target_idx {
+        if i == target_idx || !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
             continue;
         }
         let dx = p[0] - p0[0];
         let dy = p[1] - p0[1];
         let dz = p[2] - p0[2];
-        dists_sq.push(dx * dx + dy * dy + dz * dz);
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if d2.is_finite() {
+            dists_sq.push(d2);
+        }
+    }
+    if dists_sq.len() < n_neighbors {
+        return None;
     }
     let (_, nth_sq, _) = dists_sq.select_nth_unstable_by(n_neighbors - 1, |a, b| a.total_cmp(b));
     let r_n = nth_sq.sqrt().max(1e-4);
     let vol = (4.0 / 3.0) * PI * r_n * r_n * r_n;
     let local_n = (n_neighbors as f64) / vol;
-    Some(local_n / mean_number_density_mpc3 - 1.0)
+    let delta = local_n / mean_number_density_mpc3 - 1.0;
+    delta.is_finite().then_some(delta)
 }
 
 /// DisPerSE cosmic-web proximity scorecard and $\delta_5$ local density.
@@ -957,24 +1031,24 @@ fn lookup_disperse_from_catalog(
         .unwrap_or(0);
     let sid = store.row_ids[row_idx];
 
-    let d_skel = d_skel_col[row_idx];
-    if !d_skel.is_finite() {
+    let d_skel = d_skel_col.get(row_idx).copied()?;
+    if !d_skel.is_finite() || d_skel < 0.0 {
         return None;
     }
     let d_node = d_node_col
         .and_then(|c| c.get(row_idx).copied())
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(d_skel * 2.4);
     let d_sad1 = d_sad1_col
         .and_then(|c| c.get(row_idx).copied())
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(d_skel * 1.5);
     let d_sad2 = d_sad2_col
         .and_then(|c| c.get(row_idx).copied())
-        .filter(|v| v.is_finite());
+        .filter(|v| v.is_finite() && *v >= 0.0);
     let d_min = d_min_col
         .and_then(|c| c.get(row_idx).copied())
-        .filter(|v| v.is_finite())
+        .filter(|v| v.is_finite() && *v >= 0.0)
         .unwrap_or(4.8);
 
     // Estimate delta_5 monotonically from cosmic-web proximity (calibrated to TNG50-1 Snap 99)
@@ -1049,9 +1123,13 @@ pub fn analyze_environment(
     };
 
     let default_rs = (box_mpc / (n as f64) * 1.45).max(0.02);
-    let rs = smoothing_mpc
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .unwrap_or(default_rs);
+    let rs = match smoothing_mpc {
+        Some(v) if !v.is_finite() || v < 0.0 => {
+            return Err("smoothing_mpc must be finite and non-negative".to_string());
+        }
+        Some(v) => v,
+        None => default_rs,
+    };
 
     let tweb = classify_tweb_from_grid(&density, n, box_mpc, rs, l_th)?;
     let mid_z = n / 2;
@@ -1616,5 +1694,116 @@ mod tests {
             sub_f_vol.is_finite() && (sub_f_vol - 1.0).abs() <= 1e-12,
             "subnormal f_vol={sub_f_vol}"
         );
+    }
+
+    #[test]
+    fn test_environment_edge_cases_reject_invalid_inputs_and_avoid_panics() {
+        // Non-finite inputs to eigenvalues_sym3x3 return NaN; huge finite inputs do not overflow.
+        let bad_ev = eigenvalues_sym3x3(f64::NAN, 1.0, 2.0, 0.0, 0.0, 0.0);
+        assert!(bad_ev.iter().all(|v| v.is_nan()));
+        let inf_ev = eigenvalues_sym3x3(f64::INFINITY, 1.0, 2.0, 0.0, 0.0, 0.0);
+        assert!(inf_ev.iter().all(|v| v.is_nan()));
+        let big_ev = eigenvalues_sym3x3(1e200, 2e200, 3e200, 1e199, 0.0, 0.0);
+        assert!(big_ev.iter().all(|v| v.is_finite()));
+        assert!(tidal_shear_qr(1e200, 0.0, -1e200).is_finite());
+        let extreme_ev = eigenvalues_sym3x3(1e308, -1e308, 0.0, 1.0, 0.0, 0.0);
+        assert!(extreme_ev.iter().all(|v| v.is_finite()));
+
+        // classify_tweb_from_grid rejects NaN, Inf, negative density, bad smoothing/lambda_th, tiny box.
+        let ok_grid = vec![1.0_f64; 8 * 8 * 8];
+        let mut neg_grid = ok_grid.clone();
+        neg_grid[0] = -0.1;
+        let mut nan_grid = ok_grid.clone();
+        nan_grid[5] = f64::NAN;
+        let mut inf_grid = ok_grid.clone();
+        inf_grid[9] = f64::INFINITY;
+        assert!(classify_tweb_from_grid(&neg_grid, 8, 10.0, 1.0, 0.08).is_err());
+        assert!(classify_tweb_from_grid(&nan_grid, 8, 10.0, 1.0, 0.08).is_err());
+        assert!(classify_tweb_from_grid(&inf_grid, 8, 10.0, 1.0, 0.08).is_err());
+        assert!(classify_tweb_from_grid(&ok_grid, 8, 10.0, -1.0, 0.08).is_err());
+        assert!(classify_tweb_from_grid(&ok_grid, 8, 10.0, f64::NAN, 0.08).is_err());
+        assert!(classify_tweb_from_grid(&ok_grid, 8, 10.0, f64::INFINITY, 0.08).is_err());
+        assert!(classify_tweb_from_grid(&ok_grid, 8, 10.0, 1.0, f64::NAN).is_err());
+        assert!(classify_tweb_from_grid(&ok_grid, 8, 10.0, 1.0, f64::INFINITY).is_err());
+        assert!(classify_tweb_from_grid(&ok_grid, 8, 1e-320, 1.0, 0.08).is_err());
+
+        // Huge finite density grid (sum overflows f64::MAX without scaling) and huge smoothing stay finite.
+        let huge_grid = vec![1e306_f64; 8 * 8 * 8];
+        let huge_res = classify_tweb_from_grid(&huge_grid, 8, 10.0, 1e200, 0.08).unwrap();
+        assert!(huge_res.delta_smooth.iter().all(|v| v.is_finite()));
+        assert!((huge_res.fractions.f_mass_void - 1.0).abs() <= 1e-12);
+
+        // deposit_snapshot_cic handles grid_n == 0 and NaN/Inf particle coordinates/masses safely.
+        let mut snap = GasSnapshot::generate_synthetic_cgm(4, 17);
+        let (empty_g, _) = deposit_snapshot_cic(&snap, 0);
+        assert!(empty_g.is_empty());
+        snap.mass_msun[0] = f32::NAN;
+        snap.mass_msun[1] = f32::INFINITY;
+        snap.x_kpc[2] = f32::NAN;
+        snap.y_kpc[3] = f32::INFINITY;
+        let (cic, _) = deposit_snapshot_cic(&snap, 8);
+        assert!(cic.iter().all(|v| v.is_finite()));
+
+        // compute_delta_n handles NaN target, insufficient finite neighbors, and zero/neg density.
+        let pts = vec![
+            [f64::NAN, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [f64::INFINITY, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+        ];
+        assert!(compute_delta_n(&pts, 0, 1, 0.1).is_none());
+        assert!(compute_delta_n(&pts, 1, 2, 0.1).is_none());
+        assert!(compute_delta_n(&pts, 1, 1, 0.0).is_none());
+        assert!(compute_delta_n(&pts, 1, 1, -1.0).is_none());
+        assert!(compute_delta_n(&pts, 1, 1, 1e-320).is_none());
+
+        // analyze_environment rejects explicit negative/NaN smoothing_mpc and NaN lambda_th.
+        assert!(analyze_environment(None, None, Some("spiral_disk"), Some(16), Some(-0.5), None, None).is_err());
+        assert!(analyze_environment(None, None, Some("spiral_disk"), Some(16), Some(f64::NAN), None, None).is_err());
+        assert!(analyze_environment(None, None, Some("spiral_disk"), Some(16), None, Some(f64::NAN), None).is_err());
+
+        // lookup_disperse_from_catalog guards ragged columns, negative/non-finite d_skel, and bad optional cols.
+        let tables = crate::catalog::build_demo_tng50_bundle();
+        let mut joined =
+            JoinedCatalogStore::join_tables(tables, crate::catalog::JoinMode::Left).unwrap();
+        let target_sid = joined.row_ids[1];
+        for col in &mut joined.columns {
+            if col.meta.key.eq_ignore_ascii_case("d_skel")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_skel")
+            {
+                col.values.truncate(1); // ragged: row_idx 1 is out of bounds
+            }
+        }
+        assert!(lookup_disperse_from_catalog(Some(&joined), Some(target_sid)).is_none());
+
+        let row0_sid = joined.row_ids[0];
+        for col in &mut joined.columns {
+            if col.meta.key.eq_ignore_ascii_case("d_skel")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_skel")
+            {
+                col.values[0] = -0.25;
+            }
+        }
+        assert!(lookup_disperse_from_catalog(Some(&joined), Some(row0_sid)).is_none());
+
+        for col in &mut joined.columns {
+            if col.meta.key.eq_ignore_ascii_case("d_skel")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_skel")
+            {
+                col.values[0] = 0.4;
+            } else if col.meta.key.eq_ignore_ascii_case("d_node")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_node")
+            {
+                col.values[0] = -1.0;
+            } else if col.meta.key.eq_ignore_ascii_case("d_saddle_1")
+                || col.meta.key.eq_ignore_ascii_case("disperse.d_saddle_1")
+            {
+                col.values[0] = f64::NAN;
+            }
+        }
+        let compass = lookup_disperse_from_catalog(Some(&joined), Some(row0_sid)).unwrap();
+        assert!((compass.d_skel_mpc_h - 0.4).abs() < 1e-12);
+        assert!((compass.d_node_mpc_h - 0.4 * 2.4).abs() < 1e-12);
+        assert!((compass.d_saddle_1_mpc_h - 0.4 * 1.5).abs() < 1e-12);
     }
 }
