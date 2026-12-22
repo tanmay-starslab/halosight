@@ -3026,7 +3026,7 @@ mod tests {
             assert!(custom_urls.contains(&want));
         }
 
-        // The preset volumes of ism-atlas-3d were retired from the app: nothing resolves there any more.
+        // The synthetic presets of ism-atlas-3d were retired from the app: nothing resolves there any more.
         for raw in ["RTML_50pc", "CloudCrush_200pc"] {
             let urls = resolve_option_b_candidate_urls(
                 &state,

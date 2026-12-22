@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ISM picker: the ten real CC-BY-4.0 bundles of ism-the-well-web-0 are the picker objects; the six presets are retired."""
+"""ISM picker: the ten real CC-BY-4.0 bundles of ism-the-well-web-0 are the picker objects; the six synthetic presets are retired."""
 from __future__ import annotations
 
 import json
@@ -82,7 +82,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             )
             self.assertEqual([e["id"] for e in gx["list"]], EXPECTED_WELL_IDS, src_name)
             self.assertEqual(gx["retired_presets"]["ids"], RETIRED_PRESET_IDS, src_name)
-            self.assertIn("no documented simulation provenance", gx["retired_presets"]["note"])
+            self.assertIn("they were not simulation outputs", gx["retired_presets"]["note"])
             for entry in gx["list"]:
                 self.assertTrue(entry["viz"], (src_name, entry["id"]))
                 self.assertEqual(entry["n"], 0, "no precomputed sightline library is claimed")

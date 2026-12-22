@@ -156,7 +156,7 @@ impl AtlasRegistry {
                     hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main".into(),
                     hf_shard_repos: vec!["tanmay-starslab/ism-the-well-web-0".into()],
                     portal_url: "https://ism.tanmaysingh.uk/".into(),
-                    // Real CC-BY-4.0 simulation outputs. The six preset volumes of
+                    // Real CC-BY-4.0 simulation outputs. The six synthetic presets of
                     // `tanmay-starslab/ism-atlas-3d` were retired from the app on 2026-12-21.
                     simulations: vec![
                         "TheWell-supernova_explosion_64".into(),

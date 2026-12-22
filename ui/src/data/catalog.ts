@@ -691,7 +691,7 @@ export const CATALOG_TOTAL_COUNT = 905;
 export const ISM_DEFAULT_ID = 'ism-supernova_explosion_64_t29';
 
 /**
- * ISM presets retired from the app on 2026-12-21 (named after simulation projects, with no documented simulation provenance).
+ * Synthetic ISM presets retired from the app on 2026-12-21 (generated procedurally and named after simulation projects; never simulation outputs).
  * Old links and Recent entries that name one open the default real ISM object, with a plain note.
  */
 export const RETIRED_ISM_PRESET_IDS: readonly string[] = [

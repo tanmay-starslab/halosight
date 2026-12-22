@@ -2198,7 +2198,7 @@ pub(crate) fn resolve_portal_fallback_url(portal: &str, rel_inside_portal: &str)
         || rel_inside_portal == "data/catalog.json"
     {
         if portal == "ism" {
-            // Real cell bundles only: the preset volumes of `ism-atlas-3d` were retired from the app.
+            // Real cell bundles only: the synthetic presets of `ism-atlas-3d` were retired from the app.
             let base = "https://huggingface.co/datasets/tanmay-starslab/ism-the-well-web-0/resolve/main";
             // `data/gal/<object>/...` lives at `<object>/...`. The bare library paths (`data/catalog.json`,
             // `data/components.json`, `data/s/`, `data/c/`) have no upstream: no precomputed sightline

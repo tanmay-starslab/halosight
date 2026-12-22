@@ -2484,7 +2484,7 @@
    "object_count": 1,
    "licence_key": "Cloud Crushing / Mist / RTML-Athena++",
    "retired": "2026-12-21",
-   "reason": "preset named after a simulation project, with no documented simulation provenance; removed from the ISM picker (the Hugging Face dataset is kept)",
+   "reason": "synthetic preset, generated procedurally (multiphase-ism tngsight/ingest.py, synthesize_* functions) and named after a simulation project; not a simulation output; removed from the ISM picker (the Hugging Face dataset is kept)",
    "decisions": [
     "owner 2026-12-21: promote the 10 real CC-BY bundles into the ISM picker and drop the presets"
    ]
@@ -2499,7 +2499,7 @@
    "object_count": 1,
    "licence_key": "Cloud Crushing / Mist / RTML-Athena++",
    "retired": "2026-12-21",
-   "reason": "preset named after a simulation project, with no documented simulation provenance; removed from the ISM picker (the Hugging Face dataset is kept)",
+   "reason": "synthetic preset, generated procedurally (multiphase-ism tngsight/ingest.py, synthesize_* functions) and named after a simulation project; not a simulation output; removed from the ISM picker (the Hugging Face dataset is kept)",
    "decisions": [
     "owner 2026-12-21: promote the 10 real CC-BY bundles into the ISM picker and drop the presets"
    ]
@@ -2514,7 +2514,7 @@
    "object_count": 1,
    "licence_key": "STARFORGE",
    "retired": "2026-12-21",
-   "reason": "preset named after a simulation project, with no documented simulation provenance; removed from the ISM picker (the Hugging Face dataset is kept)",
+   "reason": "synthetic preset, generated procedurally (multiphase-ism tngsight/ingest.py, synthesize_* functions) and named after a simulation project; not a simulation output; removed from the ISM picker (the Hugging Face dataset is kept)",
    "decisions": [
     "owner 2026-12-21: promote the 10 real CC-BY bundles into the ISM picker and drop the presets"
    ]
@@ -2529,7 +2529,7 @@
    "object_count": 1,
    "licence_key": "TIGRESS-ISM",
    "retired": "2026-12-21",
-   "reason": "preset named after a simulation project, with no documented simulation provenance; removed from the ISM picker (the Hugging Face dataset is kept)",
+   "reason": "synthetic preset, generated procedurally (multiphase-ism tngsight/ingest.py, synthesize_* functions) and named after a simulation project; not a simulation output; removed from the ISM picker (the Hugging Face dataset is kept)",
    "decisions": [
     "owner 2026-12-21: promote the 10 real CC-BY bundles into the ISM picker and drop the presets"
    ]
@@ -2544,7 +2544,7 @@
    "object_count": 1,
    "licence_key": "Cloud Crushing / Mist / RTML-Athena++",
    "retired": "2026-12-21",
-   "reason": "preset named after a simulation project, with no documented simulation provenance; removed from the ISM picker (the Hugging Face dataset is kept)",
+   "reason": "synthetic preset, generated procedurally (multiphase-ism tngsight/ingest.py, synthesize_* functions) and named after a simulation project; not a simulation output; removed from the ISM picker (the Hugging Face dataset is kept)",
    "decisions": [
     "owner 2026-12-21: promote the 10 real CC-BY bundles into the ISM picker and drop the presets"
    ]
@@ -2559,7 +2559,7 @@
    "object_count": 1,
    "licence_key": "TIGRESS-ISM",
    "retired": "2026-12-21",
-   "reason": "preset named after a simulation project, with no documented simulation provenance; removed from the ISM picker (the Hugging Face dataset is kept)",
+   "reason": "synthetic preset, generated procedurally (multiphase-ism tngsight/ingest.py, synthesize_* functions) and named after a simulation project; not a simulation output; removed from the ISM picker (the Hugging Face dataset is kept)",
    "decisions": [
     "owner 2026-12-21: promote the 10 real CC-BY bundles into the ISM picker and drop the presets"
    ]

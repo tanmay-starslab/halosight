@@ -603,6 +603,6 @@
       "ISM_1kpc"
     ],
     "hf_repo": "tanmay-starslab/ism-atlas-3d",
-    "note": "Retired from the app on 2026-12-21: these six volumes were presets named after simulation projects, with no documented simulation provenance. Old links and Recent entries open the default real ISM object. The Hugging Face dataset tanmay-starslab/ism-atlas-3d is unchanged."
+    "note": "Retired from the app on 2026-12-21: these six volumes were synthetic presets, generated procedurally and named after simulation projects; they were not simulation outputs. Old links and Recent entries open the default real ISM object. The Hugging Face dataset tanmay-starslab/ism-atlas-3d is unchanged."
   }
 }
