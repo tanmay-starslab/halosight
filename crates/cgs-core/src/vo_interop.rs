@@ -475,7 +475,11 @@ fn find_tag_end(slice: &str) -> Option<usize> {
 
 /// Extract an attribute value (double or single quoted) from an XML opening tag slice
 /// using quote-aware scanning so values inside other attributes cannot spoof a match.
-fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+pub(crate) fn extract_xml_attr_with_case(
+    tag: &str,
+    attr_name: &str,
+    ignore_ascii_case: bool,
+) -> Option<String> {
     let bytes = tag.as_bytes();
     let needle = attr_name.as_bytes();
     let mut i = 0usize;
@@ -527,12 +531,21 @@ fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
         let val_start = i + 1;
         let end_rel = tag[val_start..].find(quote as char)?;
         let val_end = val_start + end_rel;
-        if name_slice == needle {
+        let matched = if ignore_ascii_case {
+            name_slice.eq_ignore_ascii_case(needle)
+        } else {
+            name_slice == needle
+        };
+        if matched {
             return Some(unescape_xml(&tag[val_start..val_end]));
         }
         i = val_end + 1;
     }
     None
+}
+
+fn extract_xml_attr(tag: &str, attr_name: &str) -> Option<String> {
+    extract_xml_attr_with_case(tag, attr_name, false)
 }
 
 fn find_tag_block<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -4043,11 +4056,20 @@ mod tests {
         let bad_bool = "<methodResponse><params><param><value><boolean>maybe</boolean></value></param></params></methodResponse>";
         assert!(parse_xmlrpc_response(bad_bool).unwrap_err().contains("<boolean>"));
 
-        // Normal <params> response containing literal <fault> text inside a string stays Ok
+        // Normal <params> response containing literal <fault> text (escaped and raw f > p) stays Ok,
+        // while a <fault> whose faultString mentions <params> (f < p) still returns Err.
         let ok_resp = build_xmlrpc_response(&XmlRpcValue::String("not a <fault>".into()));
         assert_eq!(
             parse_xmlrpc_response(&ok_resp).unwrap(),
             XmlRpcValue::String("not a <fault>".into())
         );
+        let raw_params_with_fault = "<methodResponse><params><param><value><string>ok</string></value></param><!-- <fault> --></params></methodResponse>";
+        assert_eq!(
+            parse_xmlrpc_response(raw_params_with_fault).unwrap(),
+            XmlRpcValue::String("ok".into())
+        );
+        let fault_with_params = "<methodResponse><fault><value><struct><member><name>faultCode</name><value><int>1</int></value></member><member><name>faultString</name><value><string>bad <params> payload</string></value></member></struct></value></fault></methodResponse>";
+        let fault_err = parse_xmlrpc_response(fault_with_params).unwrap_err();
+        assert!(fault_err.contains("bad <params> payload"), "unexpected err: {fault_err}");
     }
 }

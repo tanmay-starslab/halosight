@@ -440,24 +440,58 @@ fn validate_adql_ident(ident: &str, label: &str) -> Result<String, String> {
     if label == "column" && trimmed == "*" {
         return Ok("*".to_string());
     }
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        if inner.trim().is_empty() || inner.contains('"') || inner.contains("..") {
-            return Err(format!("Disallowed characters in {label} identifier '{trimmed}'"));
+
+    let mut components = Vec::new();
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    for (idx, b) in trimmed.bytes().enumerate() {
+        if b == b'"' {
+            in_quotes = !in_quotes;
+        } else if b == b'.' && !in_quotes {
+            components.push(&trimmed[start..idx]);
+            start = idx + 1;
         }
-        let ok = inner
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-' | b'+' | b'*'));
-        if !ok {
-            return Err(format!("Disallowed characters in {label} identifier '{trimmed}'"));
+    }
+    if in_quotes {
+        return Err(format!(
+            "Disallowed characters in {label} identifier '{trimmed}'"
+        ));
+    }
+    components.push(&trimmed[start..]);
+
+    for comp in components {
+        if comp.is_empty() {
+            return Err(format!(
+                "Disallowed characters in {label} identifier '{trimmed}'"
+            ));
         }
-        return Ok(trimmed.to_string());
+        if let Some(inner) = comp.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            if inner.trim().is_empty() || inner.contains('"') || inner.contains("..") {
+                return Err(format!(
+                    "Disallowed characters in {label} identifier '{trimmed}'"
+                ));
+            }
+            let ok = inner.bytes().all(|b| {
+                b.is_ascii_alphanumeric()
+                    || matches!(b, b'_' | b'.' | b'/' | b'-' | b'+' | b'*')
+            });
+            if !ok {
+                return Err(format!(
+                    "Disallowed characters in {label} identifier '{trimmed}'"
+                ));
+            }
+        } else {
+            let ok = comp
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !ok {
+                return Err(format!(
+                    "Disallowed characters in {label} identifier '{trimmed}'"
+                ));
+            }
+        }
     }
-    let ok = trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'));
-    if !ok || trimmed.contains("..") || trimmed.starts_with('.') || trimmed.ends_with('.') {
-        return Err(format!("Disallowed characters in {label} identifier '{trimmed}'"));
-    }
+
     Ok(trimmed.to_string())
 }
 
@@ -933,66 +967,6 @@ fn is_html_payload(body: &str) -> bool {
         || lower.starts_with("<body")
 }
 
-fn extract_tag_attr_ci(tag: &str, attr_name: &str) -> Option<String> {
-    let bytes = tag.as_bytes();
-    let needle = attr_name.as_bytes();
-    let mut i = 0usize;
-    if bytes.first() == Some(&b'<') {
-        i = 1;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'>'
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-    }
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] == b'>' || bytes[i] == b'/' {
-            break;
-        }
-        let name_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-            && bytes[i] != b'>'
-            && bytes[i] != b'/'
-        {
-            i += 1;
-        }
-        if i == name_start {
-            i += 1;
-            continue;
-        }
-        let name_slice = &bytes[name_start..i];
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() || (bytes[i] != b'"' && bytes[i] != b'\'') {
-            continue;
-        }
-        let quote = bytes[i];
-        let val_start = i + 1;
-        let end_rel = tag[val_start..].find(quote as char)?;
-        let val_end = val_start + end_rel;
-        if name_slice.eq_ignore_ascii_case(needle) {
-            return Some(crate::vo_interop::unescape_xml(&tag[val_start..val_end]));
-        }
-        i = val_end + 1;
-    }
-    None
-}
-
 /// Inspect VOTable XML for an IVOA `<INFO name="QUERY_STATUS" value="ERROR">` element and
 /// return its upstream error message if present.
 fn extract_votable_query_status_error(xml: &str) -> Option<String> {
@@ -1033,10 +1007,10 @@ fn extract_votable_query_status_error(xml: &str) -> Option<String> {
         }
         let tag_end = tag_end_opt?;
         let tag = &xml[tag_start..=tag_end];
-        let is_query_status = extract_tag_attr_ci(tag, "name")
+        let is_query_status = crate::vo_interop::extract_xml_attr_with_case(tag, "name", true)
             .is_some_and(|v| v.eq_ignore_ascii_case("QUERY_STATUS"));
-        let is_error =
-            extract_tag_attr_ci(tag, "value").is_some_and(|v| v.eq_ignore_ascii_case("ERROR"));
+        let is_error = crate::vo_interop::extract_xml_attr_with_case(tag, "value", true)
+            .is_some_and(|v| v.eq_ignore_ascii_case("ERROR"));
         if is_query_status && is_error {
             if tag.ends_with("/>") {
                 return Some("TAP service reported QUERY_STATUS=ERROR".to_string());
@@ -2549,13 +2523,36 @@ mod tests {
         }
         assert!(sanitize_adql_query("SELECT \"logM*\" FROM \"J/ApJ/777/59/table1\"").is_ok());
 
-        // Malicious default_columns and unquoted operators in table_override must fail
+        // Malicious default_columns and unquoted operators in table_override must fail;
+        // valid qualified quoted and mixed identifiers must succeed.
         let mut custom = find_tap_provider("simbad").unwrap();
         custom.default_columns = vec!["ra + 1".into()];
         assert!(build_cone_search_adql(&custom, None, 10.0, 10.0, 5.0, 10).is_err());
         let simbad = find_tap_provider("simbad").unwrap();
-        assert!(build_cone_search_adql(&simbad, Some("basic/other"), 10.0, 10.0, 5.0, 10).is_err());
-        assert!(build_cone_search_adql(&simbad, Some("\"\""), 10.0, 10.0, 5.0, 10).is_err());
+        for good_table in [
+            "\"gaiadr3\".\"gaia_source\"",
+            "gaiadr3.\"gaia_source\"",
+            "\"J/ApJ/777/59/table1\"",
+        ] {
+            let adql = build_cone_search_adql(&simbad, Some(good_table), 10.0, 10.0, 5.0, 10)
+                .unwrap_or_else(|e| panic!("Expected '{good_table}' to succeed: {e}"));
+            assert!(adql.contains(&format!("FROM {good_table}")));
+        }
+        for bad_table in [
+            "basic/other",
+            "\"\"",
+            "\"a\" UNION SELECT \"b\"",
+            "a..b",
+            ".a",
+            "a.",
+            "gaiadr3.\"bad\"x",
+            "\"unterminated",
+        ] {
+            assert!(
+                build_cone_search_adql(&simbad, Some(bad_table), 10.0, 10.0, 5.0, 10).is_err(),
+                "Expected table '{bad_table}' to be rejected"
+            );
+        }
     }
 
     #[test]

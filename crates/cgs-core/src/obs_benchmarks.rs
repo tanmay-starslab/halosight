@@ -1355,6 +1355,12 @@ pub fn parse_obs_table_with_meta(
 
     for &(line_no, line) in &data_lines[1..] {
         let cols = split_delimited_line(line, delim).map_err(|e| format!("Row {line_no}: {e}"))?;
+        if cols.len() > MAX_OBS_TABLE_COLS {
+            return Err(format!(
+                "Row {line_no} has {} columns, exceeding maximum allowed {MAX_OBS_TABLE_COLS}",
+                cols.len()
+            ));
+        }
         if cols.len() <= x_col || cols.len() <= y_col {
             return Err(format!(
                 "Row {line_no} has only {} column(s), fewer than required X/Y columns",
@@ -2586,6 +2592,8 @@ b_kpc,log_n,y_err_lo,y_err_hi,limit,ion,label
             .collect::<Vec<_>>()
             .join(",");
         assert!(parse_obs_table(&format!("{wide_hdr}\n1,2\n"), "Wide").is_err());
+        let wide_row = vec!["1.0"; MAX_OBS_TABLE_COLS + 1].join(",");
+        assert!(parse_obs_table(&format!("x,y\n{wide_row}\n"), "WideRow").is_err());
         let mut many_rows = String::from("x,y\n");
         for i in 0..=MAX_OBS_TABLE_ROWS {
             many_rows.push_str(&format!("{i},1.0\n"));
@@ -2621,19 +2629,32 @@ b_kpc,log_n,y_err_lo,y_err_hi,limit,ion,label
         let res = crossmatch_observations(&sim_x, &sim_y, &obs, false);
         assert!(res.chi2_total.is_finite() && res.chi2_total > 0.0);
 
-        // Log-mode subnormal y with huge error must fall back cleanly instead of producing inf/0
+        // Log-mode subnormal y with non-finite and huge finite errors must fall back cleanly instead of producing inf/0
         let sim_lin_y = vec![10.0, 10.0, 10.0];
-        let obs_log = vec![ObsPoint {
-            x: 0.5,
-            x_alt: None,
-            y: 1e-320,
-            y_err_lo: f64::INFINITY,
-            y_err_hi: f64::NAN,
-            limit_flag: ObsLimitFlag::Detection,
-            ion: None,
-            sub_sample: None,
-            label: None,
-        }];
+        let obs_log = vec![
+            ObsPoint {
+                x: 0.5,
+                x_alt: None,
+                y: 1e-320,
+                y_err_lo: f64::INFINITY,
+                y_err_hi: f64::NAN,
+                limit_flag: ObsLimitFlag::Detection,
+                ion: None,
+                sub_sample: None,
+                label: None,
+            },
+            ObsPoint {
+                x: 0.5,
+                x_alt: None,
+                y: 1e-320,
+                y_err_lo: 1e308,
+                y_err_hi: 1e308,
+                limit_flag: ObsLimitFlag::Detection,
+                ion: None,
+                sub_sample: None,
+                label: None,
+            },
+        ];
         let res_log = crossmatch_observations(&sim_x, &sim_lin_y, &obs_log, true);
         assert!(res_log.chi2_total.is_finite() && res_log.chi2_total > 0.0);
 
