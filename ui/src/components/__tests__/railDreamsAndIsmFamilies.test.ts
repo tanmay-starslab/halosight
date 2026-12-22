@@ -47,7 +47,14 @@ describe('DREAMS suites and ISM families in the rail', () => {
       assert.ok(tip, 'the tooltip says the publisher states no licence');
     });
     await mount('ISM', 'tigress_r8_4pc_s0240_midplane', (rail) => {
-      assert.match(text(rail.el.querySelector('.rail-active-metrics')), /Licence CC-BY-4\.0/);
+      const card = text(rail.el.querySelector('.rail-active-metrics'));
+      assert.match(card, /Licence CC-BY-4\.0/);
+      // 128^3 cells: shown in millions, exact in the tooltip
+      assert.match(card, /Cells 2\.10 M/);
+      assert.ok(rail.el.querySelector('.rail-active-metrics [data-tooltip="2,097,152 cells"]'));
+    });
+    await mount('ISM', 'wibking_mhd570_solar_circle', (rail) => {
+      assert.match(text(rail.el.querySelector('.rail-active-metrics')), /Cells 217,865/);
     });
   });
 });

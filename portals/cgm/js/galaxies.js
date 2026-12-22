@@ -83,7 +83,7 @@ export function shortGalaxyId(e) {
 }
 export const galNoun = e => {
   const sk = inferSimKey(e);
-  return sk === "fire2" || sk === "auriga" || sk === "agora" || sk === "camels" ? "Halo" : sk === "simba" ? "Galaxy" : "Subhalo";
+  return sk === "fire2" || sk === "auriga" || sk === "agora" || sk === "camels" || sk === "dreams" ? "Halo" : sk === "simba" ? "Galaxy" : "Subhalo";
 };
 export const galWord = (e, id) => `${galNoun(e || {id})} ${id ?? e?.id ?? ""}`.trim();
 
@@ -209,7 +209,7 @@ export function galaxyAria(e) {
   return p.join(", ");
 }
 export function galaxyTip(e) {
-  if (!e) return "Pick a galaxy across TNG50, FIRE-2, SIMBA, AGORA and CAMELS";
+  if (!e) return "Pick a galaxy across TNG50, FIRE-2, SIMBA, AGORA, CAMELS and DREAMS";
   return [galWord(e), simBadgeName(e), kindWord(e), e.n ? `${e.n} sightlines` : "", e.gas_poor ? "gas-poor" : "", e.viz ? "" : "no 3D data"].filter(Boolean).join(", ");
 }
 

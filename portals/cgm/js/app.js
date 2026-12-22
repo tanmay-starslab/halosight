@@ -1245,7 +1245,7 @@ function methodsText(sbi) {
 function aboutText() {
   const g = CFG.galaxy || {}; if (!g.R200c_kpc) return;
   const sim = g.sim || activeSim() || "TNG50-1", noun = activeNoun(), gid = g.subhalo_id ?? GAL;
-  $("#about-gal").textContent = `Sightlines through the circumgalactic medium of one ${sim} galaxy (${noun} ${gid} at z = ${g.redshift ?? 0}, R200c ${nf.format(Math.round(+g.R200c_kpc))} kpc${g.M200c_Msun ? `, M200c ${(+g.M200c_Msun / 1e12).toFixed(2)}e12 solar masses` : ""}), labelled by orientation, impact parameter b and azimuth from the projected major axis.`;
+  $("#about-gal").textContent = `Sightlines through the circumgalactic medium of one ${sim} galaxy (${noun} ${gid} at z = ${+(+(g.redshift ?? 0)).toFixed(3)}, R200c ${nf.format(Math.round(+g.R200c_kpc))} kpc${g.M200c_Msun ? `, M200c ${(+g.M200c_Msun / 1e12).toFixed(2)}e12 solar masses` : ""}), labelled by orientation, impact parameter b and azimuth from the projected major axis.`;
 }
 /* the 3D engine is per galaxy (its cubes, frame and lines): dispose it and remount on demand (the tab, or the thumbnail
    where it was live). viewer.dispose() also removes its control column with the #picker-root it adopted: put one back */
