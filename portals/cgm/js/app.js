@@ -1234,7 +1234,8 @@ function methodsText(sbi) {
   /* DREAMS spectra come from the same ray library as the TNG50 sample, but its mesh and its single-level cube are its own */
   const SBI_IONS = {dreams: "Spectra: SBI_CGM ray library through the DREAMS Arepo cells, ion fractions from CLOUDY FG11 tables (THOR; Byrohl & Nelson 2025, arXiv:2507.11603) with Rahmati et al. (2013) self-shielding for H I. 3D cube: one 256³ level out to 2 R200c on a nearest-grid-point deposit, with Trident HM2012 ion fractions, so a sightline drawn through the cube can differ from its spectrum."};
   /* Data and credits: simulation and spectra paragraphs are shown; the ones that apply to this galaxy lead with "This galaxy" */
-  for (const [el, on] of [[MEL.lic, !sbi], [MEL.lic2, sbi], [MEL.simTng, sk === "tng50" || sk === "tng100" || sk === "tng300"], [MEL.simIllustris, sk === "illustris"], [MEL.simFire, sk === "fire2"], [MEL.simSimba, sk === "simba"], [MEL.simAuriga, sk === "auriga"], [MEL.simAgora, sk === "agora"], [MEL.simCamels, sk === "camels"], [MEL.simDreams, sk === "dreams"]]) {
+  /* DREAMS spectra are credited in its own paragraph (lic-sim-dreams), not in the one about the 197 other TNG50 galaxies */
+  for (const [el, on] of [[MEL.lic, !sbi], [MEL.lic2, sbi && sk !== "dreams"], [MEL.simTng, sk === "tng50" || sk === "tng100" || sk === "tng300"], [MEL.simIllustris, sk === "illustris"], [MEL.simFire, sk === "fire2"], [MEL.simSimba, sk === "simba"], [MEL.simAuriga, sk === "auriga"], [MEL.simAgora, sk === "agora"], [MEL.simCamels, sk === "camels"], [MEL.simDreams, sk === "dreams"]]) {
     if (!el) continue; let t = el.querySelector(".cur-l");
     if (on && !t) { t = document.createElement("strong"); t.className = "cur-l"; t.textContent = "This galaxy: "; el.prepend(t); } else if (!on && t) t.remove();
   }

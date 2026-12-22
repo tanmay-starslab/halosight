@@ -118,6 +118,8 @@ class TestIsmFamiliesAndDreams(unittest.TestCase):
         thanks = re.search(r"<p>We thank.*?</p>", cgm_html, re.S).group(0)
         self.assertNotIn("DREAMS", thanks.split("for making these simulations public")[0])
         self.assertIn("not a public release", thanks)
+        # ... and the paragraph about the 197 other TNG50 galaxies is not marked "This galaxy" on a DREAMS galaxy.
+        self.assertIn('[MEL.lic2, sbi && sk !== "dreams"]', (ROOT / "portals/cgm/js/app.js").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
