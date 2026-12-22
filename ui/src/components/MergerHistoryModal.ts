@@ -14,8 +14,58 @@ import { uisfx } from '../utils/uisfx';
 import { drawMathText, formatMathHtml, escapeHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
-import { escapeCsvCell, triggerBlobDownload } from '../lib/exportUtils';
+import { escapeCsvCell, sanitizeExportFilename, triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
+import { getCappedDpr } from '../utils/canvasHiDpi';
+import { safeFixed } from '../utils/safeFormat';
+
+function isFiniteNum(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function safeIntText(value: unknown, fallback = '0'): string {
+  return isFiniteNum(value) ? String(Math.trunc(value)) : fallback;
+}
+
+function formatErrorText(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return 'Unexpected error';
+  return cleaned.length > 220 ? `${cleaned.slice(0, 217)}...` : cleaned;
+}
+
+function finiteMin(values: readonly number[], fallback: number): number {
+  let min = Infinity;
+  for (const v of values) {
+    if (Number.isFinite(v) && v < min) min = v;
+  }
+  return Number.isFinite(min) ? min : fallback;
+}
+
+function finiteMax(values: readonly number[], fallback: number): number {
+  let max = -Infinity;
+  for (const v of values) {
+    if (Number.isFinite(v) && v > max) max = v;
+  }
+  return Number.isFinite(max) ? max : fallback;
+}
+
+function maxLookbackGyr(mpb: readonly MpbPoint[], fallback = 12.6): number {
+  let max = 0;
+  for (const pt of mpb) {
+    if (isFiniteNum(pt?.lookback_gyr) && pt.lookback_gyr > max) {
+      max = pt.lookback_gyr;
+    }
+  }
+  return max > 0 ? Math.max(fallback, Math.ceil((max + 0.3) * 2) / 2) : fallback;
+}
+
+const HISTORY_DEMO_PRESETS = new Set<HistoryDemoPreset>([
+  'mw_starforming',
+  'quenched_elliptical',
+  'cluster_bcg',
+]);
 
 function csvFiniteFixed(value: unknown, digits: number): string {
   return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(digits) : '';
@@ -26,7 +76,8 @@ function csvFiniteExp(value: unknown, digits: number): string {
 }
 
 export function sanitizeMergerHistoryFilenamePart(raw: string, fallback = 'sim'): string {
-  const slug = raw
+  const source = typeof raw === 'string' ? raw : '';
+  const slug = source
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
@@ -37,12 +88,14 @@ export function buildMergerHistoryMpbCsv(h: AssemblyHistory): string {
   const lines: string[] = [
     'sim_name,subhalo_id,source_kind,snap_num,redshift,lookback_gyr,subfind_id,m200c_msun,mstar_msun,mstar_insitu_msun,mstar_exsitu_msun,mgas_msun,sfr_msun_yr,ssfr_yr_inv,z_gas_zsun,rhalf_star_kpc,mbh_msun,mdot_bh_msun_yr,eddington_ratio,chi_kin_threshold,cum_egy_therm_erg,cum_egy_kin_erg',
   ];
-  for (const p of h.mpb) {
+  const mpb = Array.isArray(h?.mpb) ? h.mpb : [];
+  const meta = h?.meta ?? { sim_name: '', subhalo_id: '', source_kind: '' };
+  for (const p of mpb) {
     lines.push(
       [
-        escapeCsvCell(h.meta.sim_name),
-        escapeCsvCell(h.meta.subhalo_id),
-        escapeCsvCell(h.meta.source_kind),
+        escapeCsvCell(meta.sim_name),
+        escapeCsvCell(meta.subhalo_id),
+        escapeCsvCell(meta.source_kind),
         escapeCsvCell(p.snap_num),
         escapeCsvCell(csvFiniteFixed(p.redshift, 5)),
         escapeCsvCell(csvFiniteFixed(p.lookback_gyr, 5)),
@@ -72,12 +125,14 @@ export function buildMergerHistoryMergersCsv(h: AssemblyHistory): string {
   const lines: string[] = [
     'sim_name,subhalo_id,source_kind,merger_id,snap_num,redshift,t_lb_gyr,classification,mass_ratio,m1_msun,m2_msun,progenitor_subfind_id,gas_frac_progenitor,is_wet',
   ];
-  for (const m of h.mergers) {
+  const mergers = Array.isArray(h?.mergers) ? h.mergers : [];
+  const meta = h?.meta ?? { sim_name: '', subhalo_id: '', source_kind: '' };
+  for (const m of mergers) {
     lines.push(
       [
-        escapeCsvCell(h.meta.sim_name),
-        escapeCsvCell(h.meta.subhalo_id),
-        escapeCsvCell(h.meta.source_kind),
+        escapeCsvCell(meta.sim_name),
+        escapeCsvCell(meta.subhalo_id),
+        escapeCsvCell(meta.source_kind),
         escapeCsvCell(m.merger_id),
         escapeCsvCell(m.snap_num),
         escapeCsvCell(csvFiniteFixed(m.redshift, 5)),
@@ -593,6 +648,12 @@ function ensureMergerHistoryStyles(): void {
 
 export class MergerHistoryModal {
   private _focusTrap: ModalFocusTrap | null = null;
+  private unbindBackdrop: (() => void) | null = null;
+  private drawRafId: number | null = null;
+  private focusInputRafId: number | null = null;
+  private destroyed = false;
+  private reqSeq = 0;
+  private cachedReqSeq = 0;
   readonly el: HTMLElement;
   private readonly opts: MergerHistoryModalOptions;
 
@@ -642,11 +703,40 @@ export class MergerHistoryModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState) return;
       if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.drawAll();
       }
     });
+  }
+
+  private cancelRafs(): void {
+    if (this.drawRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawRafId);
+    }
+    this.drawRafId = null;
+    if (this.focusInputRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.focusInputRafId);
+    }
+    this.focusInputRafId = null;
+  }
+
+  private scheduleDrawAll(): void {
+    if (this.destroyed || !this.openState) return;
+    if (this.drawRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawRafId);
+      this.drawRafId = null;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.drawRafId = requestAnimationFrame(() => {
+        this.drawRafId = null;
+        if (!this.destroyed && this.openState) {
+          this.drawAll();
+        }
+      });
+    } else {
+      this.drawAll();
+    }
   }
 
   private render(): void {
@@ -661,7 +751,7 @@ export class MergerHistoryModal {
       >
         <div class="mh-header">
           <div class="mh-title-group">
-            <span class="mh-header-icon">${iconSvg('history-tree', 15)}</span>
+            <span class="mh-header-icon" aria-hidden="true">${iconSvg('history-tree', 15)}</span>
             <h2 id="cgs-merger-history-title" class="mh-title">Cosmic Assembly History &amp; Merger Tree</h2>
             <span class="mh-subtitle mono" data-slot="mh-subtitle">Loading SubLink history...</span>
           </div>
@@ -671,7 +761,7 @@ export class MergerHistoryModal {
               <button type="button" class="mh-preset-btn" data-mh-preset="quenched_elliptical" aria-pressed="false" data-tooltip="TNG50-1 Subhalo 342447 SMBH kinetic-mode quenched elliptical">Elliptical (342447)</button>
               <button type="button" class="mh-preset-btn" data-mh-preset="cluster_bcg" aria-pressed="false" data-tooltip="TNG-Cluster BCG rich multi-merger hierarchical DAG">Cluster BCG</button>
             </div>
-            <button type="button" class="mh-action-btn" data-mh-toggle-loader aria-expanded="false" data-tooltip="Load local mpb.hdf5 / tree_extended.hdf5 or cached TNG tree">
+            <button type="button" class="mh-action-btn" data-mh-toggle-loader aria-expanded="false" aria-controls="mh-loader-drawer" data-tooltip="Load local mpb.hdf5 / tree_extended.hdf5 or cached TNG tree">
               ${iconSvg('folder', 12)}<span>Load HDF5</span>
             </button>
             <button type="button" class="mh-action-btn" data-mh-export-csv data-tooltip="Export Main Progenitor Branch (MPB) timeline as RFC-4180 CSV">
@@ -689,7 +779,7 @@ export class MergerHistoryModal {
           </div>
         </div>
 
-        <div class="mh-loader-drawer" data-slot="mh-loader-drawer" hidden>
+        <div id="mh-loader-drawer" class="mh-loader-drawer" data-slot="mh-loader-drawer" hidden>
           <input
             type="text"
             class="mh-path-input mono"
@@ -752,16 +842,15 @@ export class MergerHistoryModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-mh-close]')?.addEventListener('click', () => this.close());
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mh-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const preset = btn.dataset.mhPreset as HistoryDemoPreset;
-        if (preset) {
+        if (preset && HISTORY_DEMO_PRESETS.has(preset)) {
           uisfx.play('select');
           void this.loadPreset(preset);
         }
@@ -770,6 +859,7 @@ export class MergerHistoryModal {
 
     const toggleLoaderBtn = this.el.querySelector<HTMLButtonElement>('[data-mh-toggle-loader]');
     toggleLoaderBtn?.addEventListener('click', () => {
+      if (this.destroyed || !this.loaderDrawerEl) return;
       const nextOpen = Boolean(this.loaderDrawerEl.hidden);
       this.loaderDrawerEl.hidden = !nextOpen;
       toggleLoaderBtn.classList.toggle('active', nextOpen);
@@ -777,29 +867,44 @@ export class MergerHistoryModal {
       uisfx.play(nextOpen ? 'popover-open' : 'popover-close');
       if (nextOpen) {
         void this.refreshCachedTngTrees();
-        requestAnimationFrame(() => this.pathInputEl.focus());
+        if (this.focusInputRafId != null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this.focusInputRafId);
+          this.focusInputRafId = null;
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          this.focusInputRafId = requestAnimationFrame(() => {
+            this.focusInputRafId = null;
+            if (!this.destroyed && this.openState && !this.loaderDrawerEl.hidden) {
+              this.pathInputEl?.focus();
+            }
+          });
+        }
       }
-      requestAnimationFrame(() => this.drawAll());
+      this.scheduleDrawAll();
     });
 
     this.el.querySelector('[data-mh-load-path]')?.addEventListener('click', () => {
       void this.loadCustomPath();
     });
 
-    this.pathInputEl.addEventListener('keydown', (e) => {
+    this.pathInputEl?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
         e.preventDefault();
         void this.loadCustomPath();
       }
     });
 
-    this.cachedSelectEl.addEventListener('change', () => {
+    this.cachedSelectEl?.addEventListener('change', () => {
       const val = this.cachedSelectEl.value;
       if (!val) return;
-      const [sim, snapStr, subStr] = val.split('|');
+      const parts = val.split('|');
+      if (parts.length < 3) return;
+      const subStr = parts.pop() ?? '';
+      const snapStr = parts.pop() ?? '';
+      const sim = parts.join('|').trim();
       const snap = Number(snapStr);
       const subhalo_id = Number(subStr);
-      if (sim && Number.isFinite(snap) && Number.isFinite(subhalo_id)) {
+      if (sim && Number.isInteger(snap) && snap >= 0 && Number.isInteger(subhalo_id) && subhalo_id >= 0) {
         void this.loadCachedTng(sim, snap, subhalo_id);
       }
     });
@@ -809,9 +914,10 @@ export class MergerHistoryModal {
     this.el.querySelector('[data-mh-export-png]')?.addEventListener('click', () => this.exportPng());
 
     // Timeline hover & click
-    this.timelineCanvasEl.addEventListener('mousemove', (e) => this.handleTimelinePointer(e, false));
-    this.timelineCanvasEl.addEventListener('click', (e) => this.handleTimelinePointer(e, true));
-    this.timelineCanvasEl.addEventListener('mouseleave', () => {
+    this.timelineCanvasEl?.addEventListener('mousemove', (e) => this.handleTimelinePointer(e, false));
+    this.timelineCanvasEl?.addEventListener('click', (e) => this.handleTimelinePointer(e, true));
+    this.timelineCanvasEl?.addEventListener('mouseleave', () => {
+      if (this.destroyed) return;
       this.hoverLookbackGyr = null;
       this.hoverMpbIdx = null;
       this.hoveredMergerId = null;
@@ -820,9 +926,10 @@ export class MergerHistoryModal {
     });
 
     // DAG hover & click
-    this.dagCanvasEl.addEventListener('mousemove', (e) => this.handleDagPointer(e, false));
-    this.dagCanvasEl.addEventListener('click', (e) => this.handleDagPointer(e, true));
-    this.dagCanvasEl.addEventListener('mouseleave', () => {
+    this.dagCanvasEl?.addEventListener('mousemove', (e) => this.handleDagPointer(e, false));
+    this.dagCanvasEl?.addEventListener('click', (e) => this.handleDagPointer(e, true));
+    this.dagCanvasEl?.addEventListener('mouseleave', () => {
+      if (this.destroyed) return;
       this.hoveredDagNodeId = null;
       this.hoveredMergerId = null;
       this.hoverLookbackGyr = null;
@@ -830,12 +937,21 @@ export class MergerHistoryModal {
       this.syncTimelineReadout();
       this.drawAll();
     });
+  }
 
+  private attachResizeObserver(): void {
+    if (this.destroyed || this.ro || typeof ResizeObserver === 'undefined') return;
+    if (!this.timelineWrapEl || !this.dagWrapEl) return;
     this.ro = new ResizeObserver(() => {
-      if (this.openState) this.drawAll();
+      if (!this.destroyed && this.openState) this.drawAll();
     });
     this.ro.observe(this.timelineWrapEl);
     this.ro.observe(this.dagWrapEl);
+  }
+
+  private detachResizeObserver(): void {
+    this.ro?.disconnect();
+    this.ro = null;
   }
 
   isOpen(): boolean {
@@ -843,29 +959,39 @@ export class MergerHistoryModal {
   }
 
   open(initialPreset?: HistoryDemoPreset): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    if (this.destroyed) return;
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
+    this.attachResizeObserver();
     uisfx.play('popover-open');
 
-    if (initialPreset) {
+    if (initialPreset && HISTORY_DEMO_PRESETS.has(initialPreset)) {
       void this.loadPreset(initialPreset);
     } else if (!this.history) {
       void this.loadActive();
     } else {
-      requestAnimationFrame(() => this.drawAll());
+      this.scheduleDrawAll();
     }
   }
 
   close(opts: { silent?: boolean } = {}): void {
-    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openState) return;
+    this.cancelRafs();
+    if (!this.openState) {
+      this.el?.setAttribute('aria-hidden', 'true');
+      return;
+    }
     this.openState = false;
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
+    this.reqSeq += 1;
+    this.cachedReqSeq += 1;
+    this.loading = false;
+    this.detachResizeObserver();
+    this.el?.classList.remove('open');
+    this.el?.setAttribute('aria-hidden', 'true');
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!opts.silent) uisfx.play('popover-close');
-    this.opts.onClose?.();
+    this.opts?.onClose?.();
   }
 
   private setPresetButtons(active: HistoryDemoPreset | 'custom'): void {
@@ -877,9 +1003,15 @@ export class MergerHistoryModal {
   }
 
   private async refreshCachedTngTrees(): Promise<void> {
+    if (this.destroyed || !this.cachedSelectEl) return;
+    const seq = ++this.cachedReqSeq;
     try {
       const resp = await fetchTngSimulations();
-      const withMpb: CachedTngCutout[] = resp.cached_cutouts.filter((c) => c.has_mpb);
+      if (this.destroyed || !this.openState || seq !== this.cachedReqSeq) return;
+      const cutouts = Array.isArray(resp?.cached_cutouts) ? resp.cached_cutouts : [];
+      const withMpb: CachedTngCutout[] = cutouts.filter(
+        (c) => Boolean(c && c.has_mpb && typeof c.sim === 'string' && isFiniteNum(c.snap) && isFiniteNum(c.subhalo_id)),
+      );
       this.cachedSelectEl.innerHTML = '';
       const def = document.createElement('option');
       def.value = '';
@@ -897,74 +1029,92 @@ export class MergerHistoryModal {
   }
 
   private async loadActive(): Promise<void> {
-    if (this.loading) return;
+    if (this.destroyed || this.loading) return;
+    const seq = ++this.reqSeq;
     this.loading = true;
-    this.subtitleEl.textContent = 'Loading SubLink assembly history...';
+    if (this.subtitleEl) this.subtitleEl.textContent = 'Loading SubLink assembly history...';
     try {
       const hist = await fetchActiveAssemblyHistory();
+      if (this.destroyed || seq !== this.reqSeq) return;
       this.applyHistory(hist, this.inferPreset(hist));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.subtitleEl.textContent = `Failed to load history: ${msg}`;
+      if (this.destroyed || seq !== this.reqSeq) return;
+      if (this.subtitleEl) this.subtitleEl.textContent = `Failed to load history: ${formatErrorText(err)}`;
     } finally {
-      this.loading = false;
+      if (seq === this.reqSeq) this.loading = false;
     }
   }
 
   async loadPreset(preset: HistoryDemoPreset): Promise<void> {
+    if (this.destroyed || !HISTORY_DEMO_PRESETS.has(preset)) return;
+    const seq = ++this.reqSeq;
     this.setPresetButtons(preset);
     this.loading = true;
-    this.subtitleEl.textContent = 'Loading preset merger tree...';
+    if (this.subtitleEl) this.subtitleEl.textContent = 'Loading preset merger tree...';
     try {
       const hist = await loadAssemblyHistory({ demo_preset: preset });
+      if (this.destroyed || seq !== this.reqSeq) return;
       this.applyHistory(hist, preset);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.subtitleEl.textContent = `Error: ${msg}`;
+      if (this.destroyed || seq !== this.reqSeq) return;
+      if (this.subtitleEl) this.subtitleEl.textContent = `Error: ${formatErrorText(err)}`;
     } finally {
-      this.loading = false;
+      if (seq === this.reqSeq) this.loading = false;
     }
   }
 
   private async loadCustomPath(): Promise<void> {
+    if (this.destroyed || !this.pathInputEl || !this.loaderStatusEl) return;
     const raw = this.pathInputEl.value.trim();
     if (!raw) {
       this.loaderStatusEl.classList.add('is-error');
       this.loaderStatusEl.textContent = 'Enter a local .hdf5 or .json merger tree path';
       return;
     }
+    const seq = ++this.reqSeq;
+    this.loading = true;
     this.loaderStatusEl.classList.remove('is-error');
     this.loaderStatusEl.textContent = 'Extracting SubLink / LHaloTree...';
     try {
       const hist = await loadAssemblyHistory({ path: raw });
+      if (this.destroyed || seq !== this.reqSeq) return;
       this.applyHistory(hist, 'custom');
-      this.loaderStatusEl.textContent = `Loaded ${hist.meta.n_snaps} snaps, ${hist.meta.n_mergers_total} mergers`;
+      const m = this.history?.meta;
+      this.loaderStatusEl.textContent = `Loaded ${safeIntText(m?.n_snaps)} snaps, ${safeIntText(m?.n_mergers_total)} mergers`;
       uisfx.play('select');
-      this.opts.onNotify?.('Loaded merger tree', `${hist.meta.sim_name} Subhalo ${hist.meta.subhalo_id}`);
+      this.opts?.onNotify?.('Loaded merger tree', `${m?.sim_name ?? 'Unknown'} Subhalo ${safeIntText(m?.subhalo_id)}`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed || seq !== this.reqSeq) return;
       this.loaderStatusEl.classList.add('is-error');
-      this.loaderStatusEl.textContent = msg;
+      this.loaderStatusEl.textContent = formatErrorText(err);
+    } finally {
+      if (seq === this.reqSeq) this.loading = false;
     }
   }
 
   private async loadCachedTng(sim: string, snap: number, subhalo_id: number): Promise<void> {
+    if (this.destroyed || !this.loaderStatusEl) return;
+    const seq = ++this.reqSeq;
+    this.loading = true;
     this.loaderStatusEl.classList.remove('is-error');
     this.loaderStatusEl.textContent = `Loading cached ${sim} Sub ${subhalo_id}...`;
     try {
       const hist = await loadAssemblyHistory({ cached_tng: { sim, snap, subhalo_id } });
+      if (this.destroyed || seq !== this.reqSeq) return;
       this.applyHistory(hist, 'custom');
       this.loaderStatusEl.textContent = `Loaded cached ${sim} Sub ${subhalo_id}`;
       uisfx.play('select');
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      if (this.destroyed || seq !== this.reqSeq) return;
       this.loaderStatusEl.classList.add('is-error');
-      this.loaderStatusEl.textContent = msg;
+      this.loaderStatusEl.textContent = formatErrorText(err);
+    } finally {
+      if (seq === this.reqSeq) this.loading = false;
     }
   }
 
   private inferPreset(hist: AssemblyHistory): HistoryDemoPreset | 'custom' {
-    if (hist.meta.source_kind !== 'demo_sublink') return 'custom';
+    if (hist?.meta?.source_kind !== 'demo_sublink') return 'custom';
     if (hist.meta.subhalo_id === 488530) return 'mw_starforming';
     if (hist.meta.subhalo_id === 342447) return 'quenched_elliptical';
     if (hist.meta.sim_name === 'TNG-Cluster') return 'cluster_bcg';
@@ -972,7 +1122,31 @@ export class MergerHistoryModal {
   }
 
   private applyHistory(hist: AssemblyHistory, preset: HistoryDemoPreset | 'custom'): void {
-    this.history = hist;
+    const rawMeta = hist?.meta;
+    const normalized: AssemblyHistory = {
+      meta: {
+        source_kind: typeof rawMeta?.source_kind === 'string' ? rawMeta.source_kind : '',
+        sim_name: typeof rawMeta?.sim_name === 'string' && rawMeta.sim_name ? rawMeta.sim_name : 'Unknown',
+        subhalo_id: isFiniteNum(rawMeta?.subhalo_id) ? rawMeta.subhalo_id : 0,
+        root_snap: isFiniteNum(rawMeta?.root_snap) ? rawMeta.root_snap : 0,
+        n_snaps: isFiniteNum(rawMeta?.n_snaps) ? rawMeta.n_snaps : 0,
+        n_mergers_total: isFiniteNum(rawMeta?.n_mergers_total) ? rawMeta.n_mergers_total : 0,
+        n_major_mergers: isFiniteNum(rawMeta?.n_major_mergers) ? rawMeta.n_major_mergers : 0,
+        n_minor_mergers: isFiniteNum(rawMeta?.n_minor_mergers) ? rawMeta.n_minor_mergers : 0,
+        last_major_merger_t_lb_gyr: isFiniteNum(rawMeta?.last_major_merger_t_lb_gyr) ? rawMeta.last_major_merger_t_lb_gyr : null,
+        last_major_merger_z: isFiniteNum(rawMeta?.last_major_merger_z) ? rawMeta.last_major_merger_z : null,
+        kinetic_switch_t_lb_gyr: isFiniteNum(rawMeta?.kinetic_switch_t_lb_gyr) ? rawMeta.kinetic_switch_t_lb_gyr : null,
+        kinetic_switch_z: isFiniteNum(rawMeta?.kinetic_switch_z) ? rawMeta.kinetic_switch_z : null,
+        quenching_t_lb_gyr: isFiniteNum(rawMeta?.quenching_t_lb_gyr) ? rawMeta.quenching_t_lb_gyr : null,
+        quenching_z: isFiniteNum(rawMeta?.quenching_z) ? rawMeta.quenching_z : null,
+        final_ex_situ_frac: isFiniteNum(rawMeta?.final_ex_situ_frac) ? rawMeta.final_ex_situ_frac : Number.NaN,
+      },
+      mpb: Array.isArray(hist?.mpb) ? hist.mpb : [],
+      dag_nodes: Array.isArray(hist?.dag_nodes) ? hist.dag_nodes : [],
+      dag_edges: Array.isArray(hist?.dag_edges) ? hist.dag_edges : [],
+      mergers: Array.isArray(hist?.mergers) ? hist.mergers : [],
+    };
+    this.history = normalized;
     this.setPresetButtons(preset);
     this.hoverLookbackGyr = null;
     this.hoverMpbIdx = null;
@@ -980,24 +1154,29 @@ export class MergerHistoryModal {
     this.hoveredDagNodeId = null;
 
     // Default selection: latest major merger if present, else largest merger
-    const major = [...hist.mergers]
+    const major = [...normalized.mergers]
       .filter((m) => m.classification === 'major')
-      .sort((a, b) => a.t_lb_gyr - b.t_lb_gyr)[0];
-    this.selectedMergerId = major?.merger_id ?? hist.mergers[0]?.merger_id ?? null;
+      .sort((a, b) => (isFiniteNum(a.t_lb_gyr) ? a.t_lb_gyr : Infinity) - (isFiniteNum(b.t_lb_gyr) ? b.t_lb_gyr : Infinity))[0];
+    this.selectedMergerId = major?.merger_id ?? normalized.mergers[0]?.merger_id ?? null;
 
-    this.subtitleEl.textContent = `${hist.meta.sim_name}, SubfindID ${hist.meta.subhalo_id}, ${hist.meta.n_snaps} snaps, ${hist.dag_nodes.length} DAG nodes`;
-    this.dagReadoutEl.innerHTML = formatMathHtml(`${hist.dag_nodes.length} nodes, ${hist.meta.n_mergers_total} mergers, Color: f_gas`);
-    const mergersCsvBtn = this.el.querySelector<HTMLButtonElement>('[data-mh-export-mergers-csv]');
+    if (this.subtitleEl) {
+      this.subtitleEl.textContent = `${normalized.meta.sim_name}, SubfindID ${safeIntText(normalized.meta.subhalo_id)}, ${safeIntText(normalized.meta.n_snaps)} snaps, ${normalized.dag_nodes.length} DAG nodes`;
+    }
+    if (this.dagReadoutEl) {
+      this.dagReadoutEl.innerHTML = formatMathHtml(`${normalized.dag_nodes.length} nodes, ${safeIntText(normalized.meta.n_mergers_total)} mergers, Color: f_gas`);
+    }
+    const mergersCsvBtn = this.el?.querySelector<HTMLButtonElement>('[data-mh-export-mergers-csv]');
     if (mergersCsvBtn) {
-      mergersCsvBtn.disabled = hist.mergers.length === 0;
+      mergersCsvBtn.disabled = normalized.mergers.length === 0;
     }
     this.renderMilestones();
     this.renderEventCard();
     this.syncTimelineReadout();
-    requestAnimationFrame(() => this.drawAll());
+    this.scheduleDrawAll();
   }
 
   private renderMilestones(): void {
+    if (!this.milestonesEl) return;
     const h = this.history;
     if (!h) {
       this.milestonesEl.innerHTML = '';
@@ -1005,44 +1184,46 @@ export class MergerHistoryModal {
     }
     const m = h.meta;
     const lmmVal =
-      m.last_major_merger_t_lb_gyr !== null && m.last_major_merger_z !== null
+      isFiniteNum(m.last_major_merger_t_lb_gyr) && isFiniteNum(m.last_major_merger_z)
         ? `${m.last_major_merger_t_lb_gyr.toFixed(2)} Gyr`
         : 'None';
-    const lmmSub =
-      m.last_major_merger_z !== null ? `z = ${m.last_major_merger_z.toFixed(2)}` : 'No major merger';
+    const lmmSub = isFiniteNum(m.last_major_merger_z)
+      ? `z = ${m.last_major_merger_z.toFixed(2)}`
+      : 'No major merger';
 
-    const kinVal =
-      m.kinetic_switch_z !== null ? `z = ${m.kinetic_switch_z.toFixed(2)}` : 'Thermal Mode';
-    const kinSub =
-      m.kinetic_switch_t_lb_gyr !== null
-        ? `t_lb = ${m.kinetic_switch_t_lb_gyr.toFixed(2)} Gyr`
-        : 'λ_Edd > χ(M_BH)';
+    const kinVal = isFiniteNum(m.kinetic_switch_z)
+      ? `z = ${m.kinetic_switch_z.toFixed(2)}`
+      : 'Thermal Mode';
+    const kinSub = isFiniteNum(m.kinetic_switch_t_lb_gyr)
+      ? `t_lb = ${m.kinetic_switch_t_lb_gyr.toFixed(2)} Gyr`
+      : 'λ_Edd > χ(M_BH)';
 
-    const qVal = m.quenching_z !== null ? `z = ${m.quenching_z.toFixed(2)}` : 'Star-Forming';
-    const qSub =
-      m.quenching_t_lb_gyr !== null
-        ? `t_lb = ${m.quenching_t_lb_gyr.toFixed(2)} Gyr`
-        : 'log sSFR > -11';
+    const qVal = isFiniteNum(m.quenching_z) ? `z = ${m.quenching_z.toFixed(2)}` : 'Star-Forming';
+    const qSub = isFiniteNum(m.quenching_t_lb_gyr)
+      ? `t_lb = ${m.quenching_t_lb_gyr.toFixed(2)} Gyr`
+      : 'log sSFR > -11';
 
-    const exPct = `${(m.final_ex_situ_frac * 100).toFixed(1)}%`;
+    const exFrac = isFiniteNum(m.final_ex_situ_frac) ? Math.max(0, Math.min(1, m.final_ex_situ_frac)) : null;
+    const exPct = exFrac !== null ? `${(exFrac * 100).toFixed(1)}%` : '—';
+    const inPct = exFrac !== null ? `${(100 - exFrac * 100).toFixed(1)}%` : '—';
 
     this.milestonesEl.innerHTML = `
       <div class="mh-badge-card${m.n_major_mergers > 0 ? ' is-gold' : ''}">
         <span class="mh-badge-label">Major Mergers</span>
-        <span class="mh-badge-val mono">${m.n_major_mergers} Major</span>
-        <span class="mh-badge-sub mono">${m.n_minor_mergers} minor, ${m.n_mergers_total} total</span>
+        <span class="mh-badge-val mono">${safeIntText(m.n_major_mergers)} Major</span>
+        <span class="mh-badge-sub mono">${safeIntText(m.n_minor_mergers)} minor, ${safeIntText(m.n_mergers_total)} total</span>
       </div>
       <div class="mh-badge-card">
         <span class="mh-badge-label">Last Major Merger</span>
         <span class="mh-badge-val mono">${escapeHtml(lmmVal)}</span>
         <span class="mh-badge-sub mono">${formatMathHtml(lmmSub)}</span>
       </div>
-      <div class="mh-badge-card${m.kinetic_switch_z !== null ? ' is-kinetic' : ''}">
+      <div class="mh-badge-card${isFiniteNum(m.kinetic_switch_z) ? ' is-kinetic' : ''}">
         <span class="mh-badge-label">AGN Kinetic Switch</span>
         <span class="mh-badge-val mono">${formatMathHtml(kinVal)}</span>
         <span class="mh-badge-sub mono">${formatMathHtml(kinSub)}</span>
       </div>
-      <div class="mh-badge-card${m.quenching_z !== null ? ' is-quenched' : ''}">
+      <div class="mh-badge-card${isFiniteNum(m.quenching_z) ? ' is-quenched' : ''}">
         <span class="mh-badge-label">Quenching Epoch</span>
         <span class="mh-badge-val mono">${formatMathHtml(qVal)}</span>
         <span class="mh-badge-sub mono">${formatMathHtml(qSub)}</span>
@@ -1050,7 +1231,7 @@ export class MergerHistoryModal {
       <div class="mh-badge-card">
         <span class="mh-badge-label">Ex-Situ Stellar Frac</span>
         <span class="mh-badge-val mono">${escapeHtml(exPct)}</span>
-        <span class="mh-badge-sub mono">In-situ ${(100 - m.final_ex_situ_frac * 100).toFixed(1)}%</span>
+        <span class="mh-badge-sub mono">In-situ ${escapeHtml(inPct)}</span>
       </div>
     `;
   }
@@ -1063,6 +1244,7 @@ export class MergerHistoryModal {
   }
 
   private renderEventCard(): void {
+    if (!this.eventCardEl) return;
     const h = this.history;
     if (!h) {
       this.eventCardEl.innerHTML = '';
@@ -1073,19 +1255,20 @@ export class MergerHistoryModal {
     if (this.hoveredDagNodeId !== null && this.hoveredMergerId === null) {
       const dn = h.dag_nodes.find((n) => n.node_id === this.hoveredDagNodeId);
       if (dn) {
-        const roleLabel = dn.is_mpb ? 'Main Progenitor Branch' : `Progenitor Branch (Depth ${dn.branch_depth})`;
+        const roleLabel = dn.is_mpb ? 'Main Progenitor Branch' : `Progenitor Branch (Depth ${safeIntText(dn.branch_depth)})`;
+        const gasFrac = isFiniteNum(dn.gas_frac) ? Math.max(0, Math.min(1, dn.gas_frac)) : null;
         this.eventCardEl.innerHTML = `
           <div class="mh-event-head">
             <span>${escapeHtml(roleLabel)}</span>
-            <span class="mh-event-tag is-mini mono">Snap ${dn.snap_num}</span>
+            <span class="mh-event-tag is-mini mono">Snap ${escapeHtml(safeIntText(dn.snap_num, '—'))}</span>
           </div>
           <div class="mh-event-grid mono">
-            <span>${formatMathHtml('z')} = <strong>${dn.redshift.toFixed(2)}</strong></span>
-            <span>${formatMathHtml('t_lb')} = <strong>${dn.lookback_gyr.toFixed(2)} Gyr</strong></span>
-            <span>SubfindID <strong>${dn.subfind_id}</strong></span>
+            <span>${formatMathHtml('z')} = <strong>${safeFixed(dn.redshift, 2)}</strong></span>
+            <span>${formatMathHtml('t_lb')} = <strong>${safeFixed(dn.lookback_gyr, 2)} Gyr</strong></span>
+            <span>SubfindID <strong>${escapeHtml(String(dn.subfind_id ?? '—'))}</strong></span>
             <span>${formatMathHtml('M_*')} <strong>${formatMathHtml(formatMassLog(dn.mstar_msun))}</strong></span>
-            <span>${formatMathHtml('f_gas')} <strong>${(dn.gas_frac * 100).toFixed(0)}%</strong></span>
-            <span>Type <strong>${dn.gas_frac > 0.2 ? 'Gas-Rich' : 'Gas-Poor'}</strong></span>
+            <span>${formatMathHtml('f_gas')} <strong>${gasFrac !== null ? `${(gasFrac * 100).toFixed(0)}%` : '—'}</strong></span>
+            <span>Type <strong>${gasFrac === null ? '—' : gasFrac > 0.2 ? 'Gas-Rich' : 'Gas-Poor'}</strong></span>
           </div>
         `;
         return;
@@ -1097,11 +1280,11 @@ export class MergerHistoryModal {
       const last = h.mpb[h.mpb.length - 1];
       this.eventCardEl.innerHTML = `
         <div class="mh-event-head">
-          <span>Main Progenitor Root (${formatMathHtml(`z = ${last ? last.redshift.toFixed(2) : '0.00'}`)})</span>
+          <span>Main Progenitor Root (${formatMathHtml(`z = ${last ? safeFixed(last.redshift, 2) : '0.00'}`)})</span>
           <span class="mh-event-tag is-mini">MPB Only</span>
         </div>
         <div class="mh-event-grid mono">
-          <span>SubfindID <strong>${h.meta.subhalo_id}</strong></span>
+          <span>SubfindID <strong>${escapeHtml(safeIntText(h.meta.subhalo_id, '—'))}</strong></span>
           <span>${formatMathHtml('M_*')} <strong>${last ? formatMathHtml(formatMassLog(last.mstar_msun)) : 'N/A'}</strong></span>
           <span>${formatMathHtml('M_BH')} <strong>${last ? formatMathHtml(formatMassLog(last.mbh_msun)) : 'N/A'}</strong></span>
         </div>
@@ -1121,24 +1304,26 @@ export class MergerHistoryModal {
         : ev.classification === 'minor'
           ? 'Minor Merger'
           : 'Mini Merger';
+    const progGas = isFiniteNum(ev.gas_frac_progenitor) ? Math.max(0, Math.min(1, ev.gas_frac_progenitor)) : null;
 
     this.eventCardEl.innerHTML = `
       <div class="mh-event-head">
-        <span>Merger #${ev.merger_id} (SubfindID ${ev.progenitor_subfind_id})</span>
+        <span>Merger #${escapeHtml(String(ev.merger_id ?? '—'))} (SubfindID ${escapeHtml(String(ev.progenitor_subfind_id ?? '—'))})</span>
         <span class="mh-event-tag ${clsClass}">${clsText}, ${ev.is_wet ? 'Wet' : 'Dry'}</span>
       </div>
       <div class="mh-event-grid mono">
-        <span>${formatMathHtml('z')} = <strong>${ev.redshift.toFixed(2)}</strong></span>
-        <span>${formatMathHtml('t_lb')} = <strong>${ev.t_lb_gyr.toFixed(2)} Gyr</strong></span>
-        <span>${formatMathHtml('μ = M_2/M_1')} <strong>${ev.mass_ratio.toFixed(3)}</strong></span>
+        <span>${formatMathHtml('z')} = <strong>${safeFixed(ev.redshift, 2)}</strong></span>
+        <span>${formatMathHtml('t_lb')} = <strong>${safeFixed(ev.t_lb_gyr, 2)} Gyr</strong></span>
+        <span>${formatMathHtml('μ = M_2/M_1')} <strong>${safeFixed(ev.mass_ratio, 3)}</strong></span>
         <span>${formatMathHtml('M_1')} <strong>${formatMathHtml(formatMassLog(ev.m1_msun))}</strong></span>
         <span>${formatMathHtml('M_2')} <strong>${formatMathHtml(formatMassLog(ev.m2_msun))}</strong></span>
-        <span>${formatMathHtml('f_gas,2')} <strong>${(ev.gas_frac_progenitor * 100).toFixed(0)}%</strong></span>
+        <span>${formatMathHtml('f_gas,2')} <strong>${progGas !== null ? `${(progGas * 100).toFixed(0)}%` : '—'}</strong></span>
       </div>
     `;
   }
 
   private syncTimelineReadout(): void {
+    if (!this.timelineReadoutEl) return;
     const h = this.history;
     if (!h || h.mpb.length === 0) {
       this.timelineReadoutEl.textContent = 'No assembly history loaded';
@@ -1151,12 +1336,14 @@ export class MergerHistoryModal {
     const logMstar = safeLog10(pt.mstar_msun, 0).toFixed(2);
     const logSsfr = safeLog10(pt.ssfr_yr_inv, -14).toFixed(1);
     const logLam = safeLog10(pt.eddington_ratio, -6).toFixed(1);
-    this.timelineReadoutEl.textContent = `Snap ${pt.snap_num}, z=${pt.redshift.toFixed(2)}, t=${pt.lookback_gyr.toFixed(2)} Gyr, M★=${logMstar}, sSFR=${logSsfr}, λ=${logLam}`;
+    this.timelineReadoutEl.textContent = `Snap ${safeIntText(pt.snap_num, '—')}, z=${safeFixed(pt.redshift, 2)}, t=${safeFixed(pt.lookback_gyr, 2)} Gyr, M★=${logMstar}, sSFR=${logSsfr}, λ=${logLam}`;
   }
 
   private handleTimelinePointer(e: MouseEvent, isClick: boolean): void {
+    if (this.destroyed) return;
     const h = this.history;
-    if (!h || h.mpb.length === 0) return;
+    if (!h || h.mpb.length === 0 || !this.timelineCanvasEl) return;
+    if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
     const rect = this.timelineCanvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
@@ -1173,13 +1360,14 @@ export class MergerHistoryModal {
     }
 
     const { left, right, tMax } = this.timelinePlotX;
+    const safeTMax = isFiniteNum(tMax) && tMax > 0 ? tMax : 13.0;
     const span = Math.max(1, right - left);
     const frac = Math.max(0, Math.min(1, (mx - left) / span));
-    const tLb = tMax * (1 - frac);
+    const tLb = safeTMax * (1 - frac);
 
     if (hitPin) {
       this.hoveredMergerId = hitPin.merger.merger_id;
-      this.hoverLookbackGyr = hitPin.merger.t_lb_gyr;
+      this.hoverLookbackGyr = isFiniteNum(hitPin.merger.t_lb_gyr) ? hitPin.merger.t_lb_gyr : tLb;
       if (isClick) {
         this.selectedMergerId = hitPin.merger.merger_id;
         uisfx.play('select');
@@ -1194,14 +1382,16 @@ export class MergerHistoryModal {
     let bestDt = Infinity;
     const targetT = this.hoverLookbackGyr ?? tLb;
     for (let i = 0; i < h.mpb.length; i++) {
-      const dt = Math.abs(h.mpb[i].lookback_gyr - targetT);
+      const ptT = h.mpb[i]?.lookback_gyr;
+      if (!isFiniteNum(ptT)) continue;
+      const dt = Math.abs(ptT - targetT);
       if (dt < bestDt) {
         bestDt = dt;
         bestIdx = i;
       }
     }
     this.hoverMpbIdx = bestIdx;
-    this.hoveredDagNodeId = hitPin ? hitPin.merger.progenitor_node_id : h.mpb[bestIdx].subhalo_id;
+    this.hoveredDagNodeId = hitPin ? hitPin.merger.progenitor_node_id : (h.mpb[bestIdx]?.subhalo_id ?? null);
 
     this.syncTimelineReadout();
     this.renderEventCard();
@@ -1209,8 +1399,10 @@ export class MergerHistoryModal {
   }
 
   private handleDagPointer(e: MouseEvent, isClick: boolean): void {
+    if (this.destroyed) return;
     const h = this.history;
-    if (!h || this.dagLayoutNodes.length === 0) return;
+    if (!h || this.dagLayoutNodes.length === 0 || !this.dagCanvasEl) return;
+    if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
     const rect = this.dagCanvasEl.getBoundingClientRect();
     const mx = e.clientX - rect.left;
     const my = e.clientY - rect.top;
@@ -1237,7 +1429,8 @@ export class MergerHistoryModal {
     }
 
     this.hoveredDagNodeId = hit.node.node_id;
-    this.hoverLookbackGyr = hit.merger ? hit.merger.t_lb_gyr : hit.node.lookback_gyr;
+    const rawLookback = hit.merger ? hit.merger.t_lb_gyr : hit.node.lookback_gyr;
+    this.hoverLookbackGyr = isFiniteNum(rawLookback) ? rawLookback : null;
 
     if (hit.merger) {
       this.hoveredMergerId = hit.merger.merger_id;
@@ -1250,16 +1443,22 @@ export class MergerHistoryModal {
     }
 
     // Sync MPB hover index to same lookback time
-    let bestIdx = 0;
-    let bestDt = Infinity;
-    for (let i = 0; i < h.mpb.length; i++) {
-      const dt = Math.abs(h.mpb[i].lookback_gyr - this.hoverLookbackGyr);
-      if (dt < bestDt) {
-        bestDt = dt;
-        bestIdx = i;
+    if (this.hoverLookbackGyr !== null) {
+      let bestIdx = 0;
+      let bestDt = Infinity;
+      for (let i = 0; i < h.mpb.length; i++) {
+        const ptT = h.mpb[i]?.lookback_gyr;
+        if (!isFiniteNum(ptT)) continue;
+        const dt = Math.abs(ptT - this.hoverLookbackGyr);
+        if (dt < bestDt) {
+          bestDt = dt;
+          bestIdx = i;
+        }
       }
+      this.hoverMpbIdx = bestIdx;
+    } else {
+      this.hoverMpbIdx = null;
     }
-    this.hoverMpbIdx = bestIdx;
 
     this.syncTimelineReadout();
     this.renderEventCard();
@@ -1306,12 +1505,13 @@ export class MergerHistoryModal {
 
   private drawTimeline(exportCtx?: CanvasRenderingContext2D, forcedW?: number, forcedH?: number): void {
     const h = this.history;
+    if (!exportCtx && (!this.timelineWrapEl || !this.timelineCanvasEl)) return;
     const w = forcedW ?? Math.max(300, Math.floor(this.timelineWrapEl.clientWidth));
     const ht = forcedH ?? Math.max(300, Math.floor(this.timelineWrapEl.clientHeight));
 
     let ctx: CanvasRenderingContext2D | null = exportCtx ?? null;
     if (!ctx) {
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = getCappedDpr();
       if (this.timelineCanvasEl.width !== Math.round(w * dpr) || this.timelineCanvasEl.height !== Math.round(ht * dpr)) {
         this.timelineCanvasEl.width = Math.round(w * dpr);
         this.timelineCanvasEl.height = Math.round(ht * dpr);
@@ -1326,6 +1526,7 @@ export class MergerHistoryModal {
     ctx.fillRect(0, 0, w, ht);
 
     if (!h || h.mpb.length === 0) {
+      if (!exportCtx) this.timelinePins = [];
       ctx.fillStyle = c.muted;
       ctx.font = '12px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'center';
@@ -1342,7 +1543,7 @@ export class MergerHistoryModal {
     const totalTrackH = Math.max(180, ht - padTop - padBot - trackGap * 2);
     const trackH = totalTrackH / 3;
 
-    const tMax = Math.max(12.6, Math.ceil((h.mpb[0].lookback_gyr + 0.3) * 2) / 2);
+    const tMax = maxLookbackGyr(h.mpb, 12.6);
     if (!exportCtx) {
       this.timelinePlotX = { left: padL, right: padL + plotW, tMax };
     }
@@ -1392,10 +1593,18 @@ export class MergerHistoryModal {
       const insituVals = h.mpb.map((p) => safeLog10(p.mstar_insitu_msun, 6.5));
       const exsituVals = h.mpb.map((p) => safeLog10(p.mstar_exsitu_msun, 6.5));
 
-      let yMin = Math.min(...mstarVals, ...mgasVals, ...m200Vals);
-      let yMax = Math.max(...mstarVals, ...mgasVals, ...m200Vals);
+      let yMin = Math.min(
+        finiteMin(mstarVals, 7.0),
+        finiteMin(mgasVals, 7.0),
+        finiteMin(m200Vals, 7.0),
+      );
+      let yMax = Math.max(
+        finiteMax(mstarVals, 12.0),
+        finiteMax(mgasVals, 12.0),
+        finiteMax(m200Vals, 12.0),
+      );
       yMin = Math.floor(Math.max(7.0, yMin - 0.3));
-      yMax = Math.ceil(yMax + 0.5);
+      yMax = Math.ceil(Math.max(yMin + 1, yMax + 0.5));
       const innerTop = tr.y0 + 20;
       const innerBot = tr.y1 - 4;
       const yOf = (v: number) => innerBot - ((v - yMin) / Math.max(0.5, yMax - yMin)) * (innerBot - innerTop);
@@ -1403,7 +1612,7 @@ export class MergerHistoryModal {
       // Horizontal grid & left Y labels
       ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = 'right';
-      const step = yMax - yMin > 5 ? 2 : 1;
+      const step = Math.max(1, Math.ceil((yMax - yMin) / 6));
       for (let v = Math.ceil(yMin); v <= yMax; v += step) {
         const y = yOf(v);
         if (y < innerTop - 2 || y > innerBot + 2) continue;
@@ -1417,53 +1626,64 @@ export class MergerHistoryModal {
       }
 
       // Shaded Ex-Situ band between log(M_insitu) and log(M_star)
+      const validMpb = h.mpb
+        .map((p, idx) => ({ p, idx }))
+        .filter(({ p }) => isFiniteNum(p?.lookback_gyr));
       ctx.save();
       ctx.beginPath();
       ctx.rect(padL, innerTop - 4, plotW, tr.y1 - (innerTop - 4));
       ctx.clip();
 
-      // In-situ fill down to bottom
-      ctx.beginPath();
-      h.mpb.forEach((p, idx) => {
-        const x = xOfT(p.lookback_gyr);
-        const y = yOf(Math.max(yMin, insituVals[idx]));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      ctx.lineTo(xOfT(h.mpb[h.mpb.length - 1].lookback_gyr), tr.y1);
-      ctx.lineTo(xOfT(h.mpb[0].lookback_gyr), tr.y1);
-      ctx.closePath();
-      ctx.fillStyle = c.insituFill;
-      ctx.fill();
+      if (validMpb.length >= 2) {
+        // In-situ fill down to bottom
+        ctx.beginPath();
+        validMpb.forEach(({ p, idx }, k) => {
+          const x = xOfT(p.lookback_gyr);
+          const y = yOf(Math.max(yMin, insituVals[idx]));
+          if (k === 0) ctx!.moveTo(x, y);
+          else ctx!.lineTo(x, y);
+        });
+        ctx.lineTo(xOfT(validMpb[validMpb.length - 1].p.lookback_gyr), tr.y1);
+        ctx.lineTo(xOfT(validMpb[0].p.lookback_gyr), tr.y1);
+        ctx.closePath();
+        ctx.fillStyle = c.insituFill;
+        ctx.fill();
 
-      // Ex-situ contribution wedge between M_insitu and M_star
-      ctx.beginPath();
-      h.mpb.forEach((p, idx) => {
-        const x = xOfT(p.lookback_gyr);
-        const y = yOf(Math.max(yMin, mstarVals[idx]));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      for (let idx = h.mpb.length - 1; idx >= 0; idx--) {
-        const x = xOfT(h.mpb[idx].lookback_gyr);
-        const y = yOf(Math.max(yMin, insituVals[idx]));
-        ctx.lineTo(x, y);
+        // Ex-situ contribution wedge between M_insitu and M_star
+        ctx.beginPath();
+        validMpb.forEach(({ p, idx }, k) => {
+          const x = xOfT(p.lookback_gyr);
+          const y = yOf(Math.max(yMin, mstarVals[idx]));
+          if (k === 0) ctx!.moveTo(x, y);
+          else ctx!.lineTo(x, y);
+        });
+        for (let k = validMpb.length - 1; k >= 0; k--) {
+          const { p, idx } = validMpb[k];
+          const x = xOfT(p.lookback_gyr);
+          const y = yOf(Math.max(yMin, insituVals[idx]));
+          ctx.lineTo(x, y);
+        }
+        ctx.closePath();
+        ctx.fillStyle = c.exsituFill;
+        ctx.fill();
       }
-      ctx.closePath();
-      ctx.fillStyle = c.exsituFill;
-      ctx.fill();
 
       // Ex-situ dashed line
       ctx.strokeStyle = c.m200;
       ctx.lineWidth = 1.1;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
-      h.mpb.forEach((p, idx) => {
+      let exStarted = false;
+      for (const { p, idx } of validMpb) {
         const x = xOfT(p.lookback_gyr);
         const y = yOf(Math.max(yMin, exsituVals[idx]));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!exStarted) {
+          ctx.moveTo(x, y);
+          exStarted = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.setLineDash([]);
 
@@ -1472,12 +1692,21 @@ export class MergerHistoryModal {
         ctx!.strokeStyle = stroke;
         ctx!.lineWidth = width;
         ctx!.beginPath();
-        h.mpb.forEach((p, idx) => {
+        let started = false;
+        for (const { p, idx } of validMpb) {
           const x = xOfT(p.lookback_gyr);
           const y = yOf(vals[idx]);
-          if (idx === 0) ctx!.moveTo(x, y);
-          else ctx!.lineTo(x, y);
-        });
+          if (!Number.isFinite(x) || !Number.isFinite(y)) {
+            started = false;
+            continue;
+          }
+          if (!started) {
+            ctx!.moveTo(x, y);
+            started = true;
+          } else {
+            ctx!.lineTo(x, y);
+          }
+        }
         ctx!.stroke();
       };
       drawLine(m200Vals, c.m200, 1.9);
@@ -1488,7 +1717,7 @@ export class MergerHistoryModal {
       const pins: TimelinePin[] = [];
       const activeEvId = this.hoveredMergerId ?? this.selectedMergerId;
       for (const m of h.mergers) {
-        if (m.classification === 'mini') continue;
+        if (m.classification === 'mini' || !isFiniteNum(m.t_lb_gyr)) continue;
         const x = xOfT(m.t_lb_gyr);
         const isMajor = m.classification === 'major';
         const isSel = m.merger_id === activeEvId;
@@ -1553,8 +1782,8 @@ export class MergerHistoryModal {
       const sfrVals = h.mpb.map((p) => safeLog10(p.sfr_msun_yr, -2.5));
       const ssfrVals = h.mpb.map((p) => safeLog10(p.ssfr_yr_inv, -13.2));
 
-      const sfrMin = Math.floor(Math.min(-1.5, ...sfrVals) - 0.2);
-      const sfrMax = Math.ceil(Math.max(1.5, ...sfrVals) + 0.3);
+      const sfrMin = Math.floor(Math.min(-1.5, finiteMin(sfrVals, -1.5)) - 0.2);
+      const sfrMax = Math.ceil(Math.max(1.5, finiteMax(sfrVals, 1.5)) + 0.3);
       const ssfrMin = -13.2;
       const ssfrMax = -8.4;
 
@@ -1566,7 +1795,8 @@ export class MergerHistoryModal {
       // Left axis ticks (log SFR)
       ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
       ctx.textAlign = 'right';
-      for (let v = Math.ceil(sfrMin); v <= sfrMax; v += Math.max(1, Math.round((sfrMax - sfrMin) / 4))) {
+      const sfrStep = Math.max(1, Math.ceil((sfrMax - sfrMin) / 4));
+      for (let v = Math.ceil(sfrMin); v <= sfrMax; v += sfrStep) {
         const y = ySfr(v);
         if (y < innerTop - 2 || y > innerBot + 2) continue;
         ctx.strokeStyle = c.grid;
@@ -1610,7 +1840,7 @@ export class MergerHistoryModal {
       ctx.setLineDash([]);
 
       // Quenching epoch marker
-      if (h.meta.quenching_t_lb_gyr !== null && h.meta.quenching_z !== null) {
+      if (isFiniteNum(h.meta.quenching_t_lb_gyr) && isFiniteNum(h.meta.quenching_z)) {
         const qx = xOfT(h.meta.quenching_t_lb_gyr);
         ctx.strokeStyle = c.quenchLine;
         ctx.lineWidth = 1.6;
@@ -1634,24 +1864,44 @@ export class MergerHistoryModal {
       ctx.strokeStyle = c.sfr;
       ctx.lineWidth = 1.9;
       ctx.beginPath();
-      h.mpb.forEach((p, idx) => {
+      let sfrStarted = false;
+      for (let idx = 0; idx < h.mpb.length; idx++) {
+        const p = h.mpb[idx];
+        if (!isFiniteNum(p?.lookback_gyr)) {
+          sfrStarted = false;
+          continue;
+        }
         const x = xOfT(p.lookback_gyr);
         const y = ySfr(sfrVals[idx]);
-        if (idx === 0) ctx!.moveTo(x, y);
-        else ctx!.lineTo(x, y);
-      });
+        if (!sfrStarted) {
+          ctx.moveTo(x, y);
+          sfrStarted = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
 
       // log sSFR curve
       ctx.strokeStyle = c.ssfr;
       ctx.lineWidth = 2.0;
       ctx.beginPath();
-      h.mpb.forEach((p, idx) => {
+      let ssfrStarted = false;
+      for (let idx = 0; idx < h.mpb.length; idx++) {
+        const p = h.mpb[idx];
+        if (!isFiniteNum(p?.lookback_gyr)) {
+          ssfrStarted = false;
+          continue;
+        }
         const x = xOfT(p.lookback_gyr);
         const y = ySsfr(ssfrVals[idx]);
-        if (idx === 0) ctx!.moveTo(x, y);
-        else ctx!.lineTo(x, y);
-      });
+        if (!ssfrStarted) {
+          ctx.moveTo(x, y);
+          ssfrStarted = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.restore();
 
@@ -1680,8 +1930,8 @@ export class MergerHistoryModal {
 
       const lamMin = -5.2;
       const lamMax = 0.3;
-      const bhMin = Math.floor(Math.min(6.0, ...mbhVals) - 0.2);
-      const bhMax = Math.ceil(Math.max(8.5, ...mbhVals) + 0.3);
+      const bhMin = Math.floor(Math.min(6.0, finiteMin(mbhVals, 6.0)) - 0.2);
+      const bhMax = Math.ceil(Math.max(8.5, finiteMax(mbhVals, 8.5)) + 0.3);
 
       const innerTop = tr.y0 + 20;
       const innerBot = tr.y1 - 4;
@@ -1705,7 +1955,8 @@ export class MergerHistoryModal {
 
       // Right axis ticks (log M_BH)
       ctx.textAlign = 'left';
-      for (let bv = Math.ceil(bhMin); bv <= bhMax; bv += Math.max(1, Math.round((bhMax - bhMin) / 4))) {
+      const bhStep = Math.max(1, Math.ceil((bhMax - bhMin) / 4));
+      for (let bv = Math.ceil(bhMin); bv <= bhMax; bv += bhStep) {
         const y = yBh(bv);
         if (y < innerTop - 2 || y > innerBot + 2) continue;
         ctx.fillStyle = c.mbh;
@@ -1718,7 +1969,7 @@ export class MergerHistoryModal {
       ctx.clip();
 
       // Kinetic Feedback Mode shaded band
-      if (h.meta.kinetic_switch_t_lb_gyr !== null) {
+      if (isFiniteNum(h.meta.kinetic_switch_t_lb_gyr)) {
         const kx = xOfT(h.meta.kinetic_switch_t_lb_gyr);
         ctx.fillStyle = c.kineticBand;
         ctx.fillRect(kx, tr.y0, padL + plotW - kx, tr.y1 - tr.y0);
@@ -1734,49 +1985,41 @@ export class MergerHistoryModal {
         ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
         ctx.textAlign = 'left';
         ctx.fillText(
-          `Kinetic Mode (z<${(h.meta.kinetic_switch_z ?? 0).toFixed(2)})`,
+          `Kinetic Mode (z<${safeFixed(h.meta.kinetic_switch_z, 2, '0.00')})`,
           Math.min(kx + 5, padL + plotW - 135),
           tr.y1 - 8,
         );
       }
 
       // log M_BH curve
-      ctx.strokeStyle = c.mbh;
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      h.mpb.forEach((p, idx) => {
-        const x = xOfT(p.lookback_gyr);
-        const y = yBh(mbhVals[idx]);
-        if (idx === 0) ctx!.moveTo(x, y);
-        else ctx!.lineTo(x, y);
-      });
-      ctx.stroke();
-
-      // Weinberger+17 chi(M_BH) dashed threshold curve
-      ctx.strokeStyle = c.chi;
-      ctx.lineWidth = 1.6;
-      ctx.setLineDash([5, 3]);
-      ctx.beginPath();
-      h.mpb.forEach((p, idx) => {
-        const x = xOfT(p.lookback_gyr);
-        const y = yLam(chiVals[idx]);
-        if (idx === 0) ctx!.moveTo(x, y);
-        else ctx!.lineTo(x, y);
-      });
-      ctx.stroke();
-      ctx.setLineDash([]);
-
-      // Eddington ratio lambda_Edd curve
-      ctx.strokeStyle = c.lambda;
-      ctx.lineWidth = 2.0;
-      ctx.beginPath();
-      h.mpb.forEach((p, idx) => {
-        const x = xOfT(p.lookback_gyr);
-        const y = yLam(lamVals[idx]);
-        if (idx === 0) ctx!.moveTo(x, y);
-        else ctx!.lineTo(x, y);
-      });
-      ctx.stroke();
+      const drawTrack3Line = (vals: number[], stroke: string, width: number, dash: number[] = []) => {
+        ctx!.save();
+        ctx!.strokeStyle = stroke;
+        ctx!.lineWidth = width;
+        ctx!.setLineDash(dash);
+        ctx!.beginPath();
+        let started = false;
+        for (let idx = 0; idx < h.mpb.length; idx++) {
+          const p = h.mpb[idx];
+          if (!isFiniteNum(p?.lookback_gyr)) {
+            started = false;
+            continue;
+          }
+          const x = xOfT(p.lookback_gyr);
+          const y = stroke === c.mbh ? yBh(vals[idx]) : yLam(vals[idx]);
+          if (!started) {
+            ctx!.moveTo(x, y);
+            started = true;
+          } else {
+            ctx!.lineTo(x, y);
+          }
+        }
+        ctx!.stroke();
+        ctx!.restore();
+      };
+      drawTrack3Line(mbhVals, c.mbh, 1.8);
+      drawTrack3Line(chiVals, c.chi, 1.6, [5, 3]);
+      drawTrack3Line(lamVals, c.lambda, 2.0);
       ctx.restore();
 
       // Cumulative feedback energy badge
@@ -1787,7 +2030,7 @@ export class MergerHistoryModal {
       ctx.fillText(tr.title, padL + 8, tr.y0 + 13);
 
       ctx.font = '10px system-ui, -apple-system, sans-serif';
-      const egyText = `E_kin ${formatSciErg(last.cum_egy_kin_erg)}, E_th ${formatSciErg(last.cum_egy_therm_erg)}`;
+      const egyText = `E_kin ${formatSciErg(last ? last.cum_egy_kin_erg : 0)}, E_th ${formatSciErg(last ? last.cum_egy_therm_erg : 0)}`;
       ctx.fillStyle = c.muted;
       drawMathText(ctx, egyText, padL + plotW - 6, tr.y0 + 13, { align: 'right' });
     }
@@ -1797,7 +2040,8 @@ export class MergerHistoryModal {
     ctx.font = '10px ui-monospace, SFMono-Regular, Menlo, monospace';
     ctx.textAlign = 'center';
     ctx.fillStyle = c.muted;
-    for (let t = 0; t <= Math.floor(tMax); t += 2) {
+    const tStep = Math.max(2, Math.ceil(tMax / 8));
+    for (let t = 0; t <= Math.floor(tMax); t += tStep) {
       const x = xOfT(t);
       ctx.fillText(String(t), x, botY + 13);
     }
@@ -1822,12 +2066,13 @@ export class MergerHistoryModal {
 
   private drawDag(exportCtx?: CanvasRenderingContext2D, forcedW?: number, forcedH?: number): void {
     const h = this.history;
+    if (!exportCtx && (!this.dagWrapEl || !this.dagCanvasEl)) return;
     const w = forcedW ?? Math.max(240, Math.floor(this.dagWrapEl.clientWidth));
     const ht = forcedH ?? Math.max(260, Math.floor(this.dagWrapEl.clientHeight));
 
     let ctx: CanvasRenderingContext2D | null = exportCtx ?? null;
     if (!ctx) {
-      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      const dpr = getCappedDpr();
       if (this.dagCanvasEl.width !== Math.round(w * dpr) || this.dagCanvasEl.height !== Math.round(ht * dpr)) {
         this.dagCanvasEl.width = Math.round(w * dpr);
         this.dagCanvasEl.height = Math.round(ht * dpr);
@@ -1842,6 +2087,7 @@ export class MergerHistoryModal {
     ctx.fillRect(0, 0, w, ht);
 
     if (!h || h.dag_nodes.length === 0) {
+      if (!exportCtx) this.dagLayoutNodes = [];
       ctx.fillStyle = c.muted;
       ctx.font = '12px system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'center';
@@ -1856,7 +2102,7 @@ export class MergerHistoryModal {
     const plotW = Math.max(120, w - padL - padR);
     const plotH = Math.max(140, ht - padTop - padBot);
 
-    const tMax = Math.max(12.6, Math.ceil((h.mpb[0]?.lookback_gyr ?? 12.6) * 2) / 2);
+    const tMax = maxLookbackGyr(h.mpb, 12.6);
     // High-z (high t_lb) at top, z=0 (t_lb=0) at bottom
     const yOfT = (tLb: number) => padTop + (1 - Math.max(0, Math.min(tMax, tLb)) / tMax) * plotH;
 
@@ -1892,7 +2138,7 @@ export class MergerHistoryModal {
 
     // Place MPB nodes first
     for (const n of h.dag_nodes) {
-      if (n.is_mpb) {
+      if (n.is_mpb && isFiniteNum(n.lookback_gyr)) {
         nodePos.set(n.node_id, {
           x: spineX,
           y: yOfT(n.lookback_gyr),
@@ -1913,7 +2159,10 @@ export class MergerHistoryModal {
     const resolveBranchRoot = (id: number): number | null => {
       let cur: number | null = id;
       let guard = 0;
+      const visited = new Set<number>();
       while (cur !== null && guard < 40) {
+        if (visited.has(cur)) return null;
+        visited.add(cur);
         guard += 1;
         if (branchRootOf.has(cur)) return branchRootOf.get(cur)!;
         const nd = nodeById.get(cur);
@@ -1924,7 +2173,9 @@ export class MergerHistoryModal {
     };
 
     // Assign alternating left/right lane offsets to mergers ordered by lookback time
-    const sortedMergers = [...h.mergers].sort((a, b) => a.t_lb_gyr - b.t_lb_gyr);
+    const sortedMergers = [...h.mergers].sort(
+      (a, b) => (isFiniteNum(a.t_lb_gyr) ? a.t_lb_gyr : Infinity) - (isFiniteNum(b.t_lb_gyr) ? b.t_lb_gyr : Infinity),
+    );
     const branchLaneOffset = new Map<number, number>();
     sortedMergers.forEach((m, idx) => {
       const side = idx % 2 === 0 ? -1 : 1;
@@ -1934,12 +2185,12 @@ export class MergerHistoryModal {
     });
 
     for (const n of h.dag_nodes) {
-      if (n.is_mpb) continue;
+      if (n.is_mpb || !isFiniteNum(n.lookback_gyr)) continue;
       const bRoot = resolveBranchRoot(n.node_id);
       const baseOff = bRoot !== null ? (branchLaneOffset.get(bRoot) ?? plotW * 0.25) : plotW * 0.25;
       const depthBoost = n.branch_depth >= 2 ? Math.sign(baseOff) * plotW * 0.1 : 0;
       const mInfo = bRoot !== null ? mergerByProg.get(bRoot) : undefined;
-      const dtFromMerge = mInfo ? Math.max(0, n.lookback_gyr - mInfo.t_lb_gyr) : 0.5;
+      const dtFromMerge = mInfo && isFiniteNum(mInfo.t_lb_gyr) ? Math.max(0, n.lookback_gyr - mInfo.t_lb_gyr) : 0.5;
       const flare = 0.65 + 0.35 * Math.min(1, dtFromMerge / 2.2);
       const x = Math.max(padL + 12, Math.min(w - padR - 12, spineX + baseOff * flare + depthBoost));
       nodePos.set(n.node_id, {
@@ -2049,7 +2300,7 @@ export class MergerHistoryModal {
       const mEv = item.merger;
       if (!mEv || (mEv.classification !== 'major' && mEv.classification !== 'minor')) continue;
       const badgeColor = mEv.classification === 'major' ? c.majorPin : c.minorPin;
-      const tag = `${mEv.classification === 'major' ? 'M' : 'm'} ${mEv.mass_ratio.toFixed(2)}`;
+      const tag = `${mEv.classification === 'major' ? 'M' : 'm'} ${safeFixed(mEv.mass_ratio, 2)}`;
       ctx.font = '600 9.5px ui-monospace, SFMono-Regular, Menlo, monospace';
       const onLeft = item.x < spineX;
       const tw = ctx.measureText(tag).width;
@@ -2102,14 +2353,17 @@ export class MergerHistoryModal {
     if (!h) return;
 
     const simSlug = sanitizeMergerHistoryFilenamePart(h.meta.sim_name, 'sim');
-    const subId = Number.isFinite(h.meta.subhalo_id) ? String(Math.trunc(h.meta.subhalo_id)) : '0';
-    const filename = `halosight_history_${simSlug}_sub${subId}_mpb.csv`;
+    const subId = safeIntText(h.meta.subhalo_id, '0');
+    const filename = sanitizeExportFilename(
+      `halosight_history_${simSlug}_sub${subId}_mpb.csv`,
+      'halosight_history_mpb.csv',
+    );
 
     const mpbCsv = buildMergerHistoryMpbCsv(h);
     triggerBlobDownload(new Blob([mpbCsv], { type: 'text/csv;charset=utf-8' }), filename);
 
     uisfx.play('click');
-    this.opts.onNotify?.('Exported MPB timeline CSV', `${h.mpb.length} snaps, ${filename}`);
+    this.opts?.onNotify?.('Exported MPB timeline CSV', `${h.mpb.length} snaps, ${filename}`);
   }
 
   private exportMergersCsv(): void {
@@ -2117,19 +2371,22 @@ export class MergerHistoryModal {
     if (!h || h.mergers.length === 0) return;
 
     const simSlug = sanitizeMergerHistoryFilenamePart(h.meta.sim_name, 'sim');
-    const subId = Number.isFinite(h.meta.subhalo_id) ? String(Math.trunc(h.meta.subhalo_id)) : '0';
-    const filename = `halosight_history_${simSlug}_sub${subId}_mergers.csv`;
+    const subId = safeIntText(h.meta.subhalo_id, '0');
+    const filename = sanitizeExportFilename(
+      `halosight_history_${simSlug}_sub${subId}_mergers.csv`,
+      'halosight_history_mergers.csv',
+    );
 
     const mergersCsv = buildMergerHistoryMergersCsv(h);
     triggerBlobDownload(new Blob([mergersCsv], { type: 'text/csv;charset=utf-8' }), filename);
 
     uisfx.play('click');
-    this.opts.onNotify?.('Exported merger catalog CSV', `${h.mergers.length} mergers, ${filename}`);
+    this.opts?.onNotify?.('Exported merger catalog CSV', `${h.mergers.length} mergers, ${filename}`);
   }
 
   private exportPng(): void {
     const h = this.history;
-    if (!h) return;
+    if (!h || typeof document === 'undefined' || !document.body) return;
     const outW = 1320;
     const outH = 740;
     const scale = 2;
@@ -2144,12 +2401,19 @@ export class MergerHistoryModal {
     ctx.fillStyle = c.bg;
     ctx.fillRect(0, 0, outW, outH);
 
+    const simSlug = sanitizeMergerHistoryFilenamePart(h.meta.sim_name, 'sim');
+    const subId = safeIntText(h.meta.subhalo_id, '0');
+    const filename = sanitizeExportFilename(
+      `halosight_merger_tree_${simSlug}_sub${subId}.png`,
+      'halosight_merger_tree.png',
+    );
+
     // Header title banner
     ctx.fillStyle = c.text;
     ctx.font = '600 16px system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'left';
     ctx.fillText(
-      `Cosmic Assembly History & Merger Tree, ${h.meta.sim_name} SubfindID ${h.meta.subhalo_id}`,
+      `Cosmic Assembly History & Merger Tree, ${h.meta.sim_name} SubfindID ${subId}`,
       18,
       28,
     );
@@ -2166,29 +2430,43 @@ export class MergerHistoryModal {
     this.drawDag(ctx, 500, outH - 54);
     ctx.restore();
 
-    const a = document.createElement('a');
-    a.href = canvas.toDataURL('image/png');
-    a.download = `halosight_merger_tree_${h.meta.sim_name.toLowerCase()}_sub${h.meta.subhalo_id}.png`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    uisfx.play('click');
-    this.opts.onNotify?.('Saved Merger Tree PNG', `${outW * scale}x${outH * scale}px`);
+    try {
+      const a = document.createElement('a');
+      a.href = canvas.toDataURL('image/png');
+      a.download = filename;
+      document.body.appendChild(a);
+      try {
+        a.click();
+      } finally {
+        a.remove();
+      }
+      uisfx.play('click');
+      this.opts?.onNotify?.('Saved Merger Tree PNG', `${outW * scale}x${outH * scale}px`);
+    } catch (err) {
+      this.opts?.onNotify?.('PNG export failed', formatErrorText(err));
+    }
   }
 
   dispose(): void {
-    this.ro?.disconnect();
-    this.unsubStore?.();
+    this.destroy();
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.cancelRafs();
     this.close({ silent: true });
+    this.reqSeq += 1;
+    this.cachedReqSeq += 1;
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.ro?.disconnect();
-    this.ro = null;
+    this.detachResizeObserver();
     this.unsubStore?.();
     this.unsubStore = null;
-    this.el.remove();
+    this.el?.setAttribute('aria-hidden', 'true');
+    if (typeof this.el?.remove === 'function') {
+      this.el.remove();
+    }
   }
 }
