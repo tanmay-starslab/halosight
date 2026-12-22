@@ -1120,7 +1120,7 @@ export class SettingsModal {
             <section id="cgs-settings-panel-general" class="settings-pane" data-settings-pane="general" role="tabpanel" aria-labelledby="cgs-settings-tab-general">
               <div class="settings-pane-head">
                 <h3 class="settings-pane-title">General</h3>
-                <p class="settings-pane-desc">Experience, tooltips, sound, updates, and backup.</p>
+                <p class="settings-pane-desc">Experience, tooltips, sound, and backup.</p>
               </div>
 
               <div class="settings-group" data-slot="experience-mode-group">
@@ -1574,7 +1574,7 @@ export class SettingsModal {
                 <div class="settings-row" data-search-row data-search-keywords="gpu tier quality stars dust resolution local snapshot grid 128 256 mac apple low mid high">
                   <div class="settings-row-text">
                     <div class="settings-row-title">3D Quality Tier</div>
-                    <div class="settings-row-sub">Auto follows your device. Low loads local snapshots on a 128³ grid, the other tiers on 256³. Applies to the next load. Copy Diagnostics shows the tier in use.</div>
+                    <div class="settings-row-sub">Auto follows your device. Low loads local snapshots on a 128³ grid, the other tiers on 256³. Applies to the next load.</div>
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="3D quality tier">
                     <button type="button" class="segmented-btn active" data-setting-seg="gpuTier" data-value="auto">Auto</button>
@@ -2153,7 +2153,7 @@ export class SettingsModal {
               <div class="settings-pane-head settings-pane-head-row">
                 <div>
                   <h3 class="settings-pane-title">AI and Agents</h3>
-                  <p class="settings-pane-desc">Multi-provider BYO-LLM profiles, local detection, OpenRouter OAuth PKCE, credential governance, tool allowlist, and MCP bridge.</p>
+                  <p class="settings-pane-desc">Providers, models, keys, agent tools, and the MCP bridge.</p>
                 </div>
                 <button type="button" class="mini-pill-btn" data-action="refresh-diag">
                   ${renderShellGlassIcon('status-sync', 13)}
