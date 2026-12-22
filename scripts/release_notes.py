@@ -58,10 +58,9 @@ def one_line(bullet: str) -> str:
     cut = len(s) > MAX_DETAIL_CHARS
     if cut:
         s = s[:MAX_DETAIL_CHARS].rsplit(" ", 1)[0]
-    if s.count("`") % 2:  # the cut fell inside a code span
-        s = s[: s.rindex("`")]
-    if s.count("(") > s.count(")"):
-        s = s[: s.rindex("(")]
+    # A cut inside a code span or a bracket; one fix can open the other, as in "(`f()` and `g".
+    while (tick := s.count("`") % 2) or s.count("(") > s.count(")"):
+        s = s[: s.rindex("`" if tick else "(")]
     s = s.rstrip(".:;, ") + ("…" if cut else "")
     return f"{s} ({', '.join(prs)})" if prs else s
 
@@ -82,6 +81,9 @@ def build(changelog: str, version: str, short: bool = False) -> tuple[str, list[
     tally = ", ".join(f"{len(items)} {g.lower()}" for g, items in groups)
     if not groups:
         problems.append("no changes listed")
+    listed = len(high) + sum(len(items) for _, items in groups)
+    if (total := len(re.findall(r"^- ", sec, flags=re.M))) != listed:
+        problems.append(f"{total - listed} bullets would be left out: use each of Highlights, {', '.join(GROUPS)} once")
     ref = "main" if version == "Unreleased" else f"v{version}"
     parts = ["### Highlights\n\n" + "".join(f"- {b}\n" for b in high)] if high else []
     parts += [f"{tally}. [Full changelog]({REPO}/blob/{ref}/CHANGELOG.md)\n", INSTALLERS]

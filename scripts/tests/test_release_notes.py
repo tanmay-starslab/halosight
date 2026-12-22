@@ -107,7 +107,10 @@ def test_highlight_rules(highlight, expected):
 def test_missing_highlights_section_or_changes_fail(tmp_path, capsys):
     log = tmp_path / "CHANGELOG.md"
     log.write_text(DEMO, encoding="utf-8")
-    run = lambda v: release_notes.main(["--version", v, "--changelog", str(log)])  # noqa: E731
+
+    def run(v: str) -> int:
+        return release_notes.main(["--version", v, "--changelog", str(log)])
+
     assert run("1.0.0") == 0
     capsys.readouterr()
     assert run("0.9.4") == 1
@@ -125,6 +128,16 @@ def test_long_entries_are_cut_without_breaking_markdown():
     assert paren.count("(") == paren.count(")") and paren.endswith("…")
     assert release_notes.one_line("Entry (`a` first; `b` second). More.") == "Entry"
     assert release_notes.one_line("TNG-Cluster vs. SIMBA scope. More.") == "TNG-Cluster vs. SIMBA scope"
+    # Cutting at the bracket of f() leaves its backtick open, which leaves the outer bracket open.
+    nested = release_notes.one_line("Wired (`f()` reading `A`, " + "`B`, " * 40 + "and `~/x`) into tests (#9)")
+    assert nested == "Wired… (#9)"
+
+
+def test_bullets_outside_the_known_headings_fail():
+    text = DEMO.replace("- Third (#14).", "- Third (#14).\n\n### Performance\n\n- Faster.\n\n### Fixed\n\n- Fourth.")
+    body, problems = release_notes.build(text, "1.0.0")
+    assert "Faster" not in body and "Fourth" not in body
+    assert len(problems) == 1 and problems[0].startswith("2 bullets would be left out"), problems
 
 
 def test_oversized_body_fails():
@@ -140,7 +153,10 @@ def test_real_changelog_sections_are_ready_to_release():
     for version in versions[: versions.index("0.9.4")]:
         if version == "Unreleased" and not release_notes.bullets(release_notes.section(text, version), "Highlights"):
             continue
-        assert release_notes.build(text, version)[1] == [], version
+        body, problems = release_notes.build(text, version)
+        assert problems == [], version
+        for line in body.splitlines():
+            assert line.count("`") % 2 == 0 and line.count("(") <= line.count(")"), line
 
 
 def test_workflow_wiring():
