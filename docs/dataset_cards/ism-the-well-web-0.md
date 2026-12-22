@@ -56,7 +56,7 @@ Live Hugging Face repository: <https://huggingface.co/datasets/tanmay-starslab/i
 | `bundle_dhandha_m57_s1000/manifest.json` | Provenance, unit calibration, summary stats, and field caveats (`bundle_dhandha_m57_s1000`) | `12779` | `30dfcf297588fbeeac1541d5fd3c980e9943e84fc3791c7b9949b99ed109cb73` |
 | `bundle_dhandha_s57_s1000/gas.cgs1` | CGS1 v4 binary cell array (`sim_snapshot_S57_229`, $t = 4.9797\,\mathrm{Myr}$, `316,090` native AREPO Voronoi cells, `2.0 pc` sink-cluster hub cube, `SGChem` `x_HI` & `n_e`, `code_id=11`, `flags=3074`) | `16436928` | `ab42595bafc6bada77017ef76a8346fc4f0dc1eea67b2313ac30c588a27ac7b5` |
 | `bundle_dhandha_s57_s1000/manifest.json` | Provenance, unit calibration, summary stats, and field caveats (`bundle_dhandha_s57_s1000`) | `13045` | `7df32ce38be9ef47e45e9bd2e4e4e57c79154f3305c1b5d42a1e753a2789b857` |
-| `bundle_dhandha_s57_s1000/viz/manifest_v2.json` | `tng50-viz/2` `128^3` `L0` `.u8.gz` volume-cube manifest (`nH`, `T`, `vx`, `vy`, `vz`) + `luts/luts.json` | `11421` | `81a21aa4446325d645a2f7075b594e2fd3c9f21ff400a11bc0f6160ce226ccb9` |
+| `bundle_dhandha_s57_s1000/viz/manifest_v2.json` | `tng50-viz/2` `128^3` `L0` and `L1` `.u8.gz` volume-cube manifest (`nH`, `T`, `vx`, `vy`, `vz`) + `luts/luts.json` | `18540` | `c13100f17f318d258ab266a2a652a3572d243c90b6e0fb2833c2c5be4ff523f8` |
 
 ## Epoch Physical Summaries (`traj=0`, Snapshots `570` / `1000`, `CG10` `z=0`, `M57_175`, & `S57_229`)
 

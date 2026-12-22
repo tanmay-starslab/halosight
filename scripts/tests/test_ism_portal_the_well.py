@@ -132,6 +132,12 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
         self.assertEqual(rcb_json, rcb_html)
         self.assertNotIn("list", rcb_json, "the bundles live in galaxies.list now")
         bundle_list = self.galaxies_json["list"]
+        # A size or checksum pinned in both the registry and the picker must be the same value.
+        by_id = {b["id"]: b for b in bundle_list}
+        for rec in self.standalone_records.values():
+            for rb in rec["bundles"]:
+                for key in (k for k in rb if k.endswith(("_sha256", "_bytes")) and k in by_id[rb["object_id"]]):
+                    self.assertEqual(rb[key], by_id[rb["object_id"]][key], f"{rb['object_id']} {key}")
 
         self.assertEqual(rcb_json["dataset_id"], "ism-the-well-web-0")
         self.assertEqual(
@@ -382,7 +388,7 @@ class TestIsmPortalTheWellWiring(unittest.TestCase):
             "bundle_dhandha_s57_s1000",
             "ab42595bafc6bada77017ef76a8346fc4f0dc1eea67b2313ac30c588a27ac7b5",
             "7df32ce38be9ef47e45e9bd2e4e4e57c79154f3305c1b5d42a1e753a2789b857",
-            "81a21aa4446325d645a2f7075b594e2fd3c9f21ff400a11bc0f6160ce226ccb9",
+            "c13100f17f318d258ab266a2a652a3572d243c90b6e0fb2833c2c5be4ff523f8",
             "10.5281/zenodo.4744917",
             "10.1093/mnras/stac2648",
             "arXiv:2105.04136",
