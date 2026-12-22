@@ -231,10 +231,10 @@ function isPositiveIntDim(val: unknown): val is number {
   return typeof val === 'number' && Number.isInteger(val) && val >= 1 && val <= MAX_MAP_DIM;
 }
 
-function truncateErrorText(raw: string): string {
+function truncateErrorText(raw: string, maxLen = MAX_ERROR_TEXT_LEN): string {
   const compact = raw.replace(/\s+/g, ' ').trim();
-  if (compact.length <= MAX_ERROR_TEXT_LEN) return compact;
-  return `${compact.slice(0, MAX_ERROR_TEXT_LEN - 1)}…`;
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, maxLen - 1)}…`;
 }
 
 function formatSci(val: number, digits = 2): string {
@@ -311,6 +311,7 @@ export class MultiMessengerModal {
   private openRafId: number | null = null;
   private destroyed = false;
   private downloadingFits = false;
+  private fitsBtnPrevHtml: string | null = null;
   private mapEmptyMsg = 'Loading map...';
   private specEmptyMsg = 'Synthesizing X-ray microcalorimeter spectrum...';
 
@@ -882,6 +883,12 @@ export class MultiMessengerModal {
     this.specAbort = null;
     this.fitsAbort?.abort();
     this.fitsAbort = null;
+    this.downloadingFits = false;
+    if (this.fitsBtnEl && this.fitsBtnPrevHtml !== null) {
+      this.fitsBtnEl.disabled = false;
+      this.fitsBtnEl.innerHTML = this.fitsBtnPrevHtml;
+      this.fitsBtnPrevHtml = null;
+    }
   }
 
   private clearFitsRevokeTimers(): void {
@@ -952,7 +959,7 @@ export class MultiMessengerModal {
     this.bundle = null;
     this.cachedMapCanvases = [null, null, null, null];
     this.mapEmptyMsg = emptyMsg;
-    this.statusEl.textContent = statusText;
+    if (this.statusEl) this.statusEl.textContent = statusText;
     this.redrawAllMaps();
     this.updatePanelReadouts();
     this.renderMetrics();
@@ -962,7 +969,7 @@ export class MultiMessengerModal {
   private clearSpectrumState(emptyMsg: string, metaText: string): void {
     this.spectrum = null;
     this.specEmptyMsg = emptyMsg;
-    this.specMetaEl.textContent = metaText;
+    if (this.specMetaEl) this.specMetaEl.textContent = metaText;
     this.drawSpectrum();
     this.renderMetrics();
     this.redrawAllMaps();
@@ -1008,10 +1015,12 @@ export class MultiMessengerModal {
       }
       this.bundle = data;
       this.cachedMapCanvases = [null, null, null, null];
-      const sourceLabel =
+      const sourceLabel = truncateErrorText(
         typeof data.source === 'string' && data.source.trim().length > 0
           ? data.source.toUpperCase()
-          : this.source.toUpperCase();
+          : this.source.toUpperCase(),
+        64,
+      );
       const sizeLabel = Number.isFinite(data.size) ? String(data.size) : String(this.gridSize);
       const elapsedLabel = safeFixed(data.elapsed_ms, 1, '0.0');
       if (this.statusEl) {
@@ -1079,18 +1088,24 @@ export class MultiMessengerModal {
         throw new Error('Malformed X-ray spectrum response');
       }
       this.spectrum = data;
-      const sourceLabel =
+      const sourceLabel = truncateErrorText(
         typeof data.source === 'string' && data.source.trim().length > 0
           ? data.source.toUpperCase()
-          : this.source.toUpperCase();
-      const instLabel =
+          : this.source.toUpperCase(),
+        64,
+      );
+      const instLabel = truncateErrorText(
         typeof data.instrument_label === 'string' && data.instrument_label.trim().length > 0
           ? data.instrument_label
-          : instObj?.label ?? this.instrument;
-      const lineLabel =
+          : instObj?.label ?? this.instrument,
+        80,
+      );
+      const lineLabel = truncateErrorText(
         typeof data.line_label === 'string' && data.line_label.trim().length > 0
           ? data.line_label
-          : lineObj?.label ?? this.lineComplex;
+          : lineObj?.label ?? this.lineComplex,
+        80,
+      );
       if (this.specMetaEl) {
         this.specMetaEl.textContent = `${sourceLabel} / ${instLabel} (${safeFixed(data.fwhm_ev, 1, 'N/A')} eV) / ${lineLabel} / ${safeFixed(data.elapsed_ms, 1, '0.0')} ms`;
       }
@@ -1115,6 +1130,7 @@ export class MultiMessengerModal {
     const rawKind = this.panelKinds[this.activePanelIdx] ?? 'xray_soft';
     const mapKind: ProjectionMapId = MAP_IDS.has(rawKind) ? rawKind : 'xray_soft';
     const prevHtml = this.fitsBtnEl.innerHTML;
+    this.fitsBtnPrevHtml = prevHtml;
     this.fitsBtnEl.disabled = true;
     this.fitsBtnEl.textContent = 'Exporting...';
     try {
@@ -1173,11 +1189,14 @@ export class MultiMessengerModal {
       const msg = truncateErrorText(err instanceof Error ? err.message : String(err));
       this.opts.onNotify?.('FITS export failed', msg);
     } finally {
-      this.downloadingFits = false;
-      if (this.fitsAbort === controller) this.fitsAbort = null;
-      if (this.fitsBtnEl) {
-        this.fitsBtnEl.disabled = false;
-        this.fitsBtnEl.innerHTML = prevHtml;
+      if (this.fitsAbort === controller) {
+        this.fitsAbort = null;
+        this.downloadingFits = false;
+        if (this.fitsBtnEl) {
+          this.fitsBtnEl.disabled = false;
+          this.fitsBtnEl.innerHTML = prevHtml;
+        }
+        this.fitsBtnPrevHtml = null;
       }
     }
   }
@@ -1332,9 +1351,10 @@ export class MultiMessengerModal {
           const dstRow = py * gw;
           for (let pxIdx = 0; pxIdx < gw; pxIdx++) {
             const rawIdx = srcRow + pxIdx;
-            const rawVal = rawIdx < valLen ? mapData.values[rawIdx] : 0;
-            const val = Number.isFinite(rawVal) ? rawVal : baseLo;
-            const t = evalStretchValue(sctx, val);
+            if (rawIdx >= valLen) continue;
+            const rawVal = mapData.values[rawIdx];
+            if (!Number.isFinite(rawVal)) continue;
+            const t = evalStretchValue(sctx, rawVal);
             const [r, g, b] = sampleRgb(stops, Number.isFinite(t) ? t : 0);
             const o = (dstRow + pxIdx) * 4;
             px[o] = r;

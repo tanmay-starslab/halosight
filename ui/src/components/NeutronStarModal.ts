@@ -1302,8 +1302,14 @@ export class NeutronStarModal {
   }
 
   private renderPulsarCatalogTable(): void {
-    const pulsars = Array.isArray(this.benchmarks?.pulsars) ? this.benchmarks.pulsars : [];
-    if (pulsars.length === 0 || !this.pulsarTableBodyEl) return;
+    const pulsars = (Array.isArray(this.benchmarks?.pulsars) ? this.benchmarks.pulsars : []).filter(
+      (p): p is PulsarCatalogEntry => Boolean(p) && typeof p === 'object',
+    );
+    if (!this.pulsarTableBodyEl) return;
+    if (pulsars.length === 0) {
+      if (this.benchmarks) this.pulsarTableBodyEl.innerHTML = '';
+      return;
+    }
     this.pulsarTableBodyEl.innerHTML = pulsars
       .map((p) => {
         const active = p.id === this.pulsarId;
@@ -1313,7 +1319,7 @@ export class NeutronStarModal {
             ? `${(p.period_s * 1000).toFixed(2)} ms`
             : `${p.period_s.toFixed(3)} s`;
         return `
-          <tr class="ns-row-click ${active ? 'ns-row-highlight' : ''}" tabindex="0" data-pulsar-id="${escapeHtml(p.id)}" data-cursor="pointer">
+          <tr class="ns-row-click ${active ? 'ns-row-highlight' : ''}" tabindex="0" role="button" aria-pressed="${active}" data-pulsar-id="${escapeHtml(p.id)}" data-cursor="pointer">
             <td><strong>${escapeHtml(p.common_name)}</strong></td>
             <td>${escapeHtml(p.class_name)}</td>
             <td class="mono">${pText}</td>
@@ -1327,6 +1333,7 @@ export class NeutronStarModal {
 
     this.pulsarTableBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-pulsar-id]').forEach((row) => {
       const activate = () => {
+        if (this.destroyed) return;
         const id = row.dataset.pulsarId;
         if (id) this.selectPulsarById(id, true);
       };
@@ -1343,9 +1350,11 @@ export class NeutronStarModal {
   private renderScorecardTable(): void {
     const d = this.data;
     if (!d || !this.scorecardBodyEl) return;
-    const rows = Array.isArray(d.scorecard) ? d.scorecard.slice() : [];
+    const rows = (Array.isArray(d.scorecard) ? d.scorecard : []).filter(
+      (row): row is EosScorecardRow => Boolean(row) && typeof row === 'object',
+    );
     const scaled = Number.isFinite(d.stiffness_scale) && Math.abs(d.stiffness_scale - 1.0) > 0.005;
-    if (scaled && d.active_scorecard) {
+    if (scaled && d.active_scorecard && typeof d.active_scorecard === 'object') {
       rows.push(d.active_scorecard);
     }
 
@@ -1363,7 +1372,7 @@ export class NeutronStarModal {
           (row.pass_nicer_j0437 ? 1 : 0);
         const nicerOk = nicerPassCount === 3;
         return `
-          <tr class="ns-row-click ${isActiveRow ? 'ns-row-highlight' : ''}" tabindex="0" data-eos-id="${escapeHtml(row.preset_id)}" data-cursor="pointer">
+          <tr class="ns-row-click ${isActiveRow ? 'ns-row-highlight' : ''}" tabindex="0" role="button" aria-pressed="${isActiveRow}" data-eos-id="${escapeHtml(row.preset_id)}" data-cursor="pointer">
             <td><strong>${escapeHtml(row.preset_name)}</strong></td>
             <td class="mono">${safeFixed(row.m_tov_msun, 2, '--')} M<sub>&#9737;</sub></td>
             <td class="mono">${safeFixed(row.r_14_km, 2, '--')} km</td>
@@ -2833,9 +2842,14 @@ export class NeutronStarModal {
 
     // Overlay exact cold-plasma nu^-2 dispersion track
     const tMinMs = Number.isFinite(wf.t_min_ms) ? wf.t_min_ms : 0;
-    const tMaxMs = Number.isFinite(wf.t_max_ms) ? wf.t_max_ms : tMinMs + 1;
-    const nuMin = Number.isFinite(wf.nu_min_mhz) && wf.nu_min_mhz > 0 ? wf.nu_min_mhz : 400;
-    const nuMax = Number.isFinite(wf.nu_max_mhz) && wf.nu_max_mhz > nuMin ? wf.nu_max_mhz : 1400;
+    const tMaxMs =
+      Number.isFinite(wf.t_max_ms) && wf.t_max_ms > tMinMs ? wf.t_max_ms : tMinMs + 1;
+    let nuMin = Number.isFinite(wf.nu_min_mhz) && wf.nu_min_mhz > 0 ? wf.nu_min_mhz : 400;
+    let nuMax = Number.isFinite(wf.nu_max_mhz) && wf.nu_max_mhz > nuMin ? wf.nu_max_mhz : 1400;
+    if (nuMax <= nuMin) {
+      nuMin = 400;
+      nuMax = 1400;
+    }
     const dmVal = Number.isFinite(d.dm_pc_cm3) && d.dm_pc_cm3 >= 0 ? d.dm_pc_cm3 : 0;
     const xOfT = (tMs: number) =>
       pad.l + ((tMs - tMinMs) / Math.max(1e-6, tMaxMs - tMinMs)) * pw;

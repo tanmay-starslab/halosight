@@ -32,7 +32,9 @@ function makeMockCanvasContext(stats?: { texts: string[]; lineToCalls: number })
     fillRect() {},
     strokeRect() {},
     beginPath() {},
-    moveTo() {},
+    moveTo(x: number, y: number) {
+      assert.ok(Number.isFinite(x) && Number.isFinite(y), `non-finite moveTo(${x}, ${y})`);
+    },
     lineTo(x: number, y: number) {
       assert.ok(Number.isFinite(x) && Number.isFinite(y), `non-finite lineTo(${x}, ${y})`);
       if (stats) stats.lineToCalls += 1;
@@ -537,7 +539,7 @@ describe('R8 Track 8 Wave 12: MultiMessengerModal & NeutronStarModal hardening',
         );
         assert.equal(modal.isOpen(), false);
 
-        // Re-open and test FITS abort on close()
+        // Re-open and test FITS abort on close(), plus immediate reopen+click before aborted promise settles
         modal.open('icm');
         const fitsBtn = modal.el.querySelector<HTMLButtonElement>('[data-mm-download-fits]')!;
         fitsHold = true;
@@ -545,14 +547,16 @@ describe('R8 Track 8 Wave 12: MultiMessengerModal & NeutronStarModal hardening',
         assert.equal(fitsSignals.length, 1);
         modal.close({ silent: true });
         assert.equal(fitsSignals[0].aborted, true, 'close() must abort in-flight FITS export');
-        fitsDeferred.reject(new DOMException('Aborted', 'AbortError'));
-        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(fitsBtn.disabled, false, 'close() must immediately re-enable FITS button');
 
-        // Re-open, complete FITS download, and verify destroy() revokes pending blob URL
+        // Re-open immediately BEFORE fitsDeferred rejects and verify a new FITS export starts cleanly
         fitsHold = false;
         modal.open('icm');
         fitsBtn.click();
         await new Promise((r) => setTimeout(r, 20));
+        assert.equal(fitsSignals.length, 2, 'reopen+click must not be blocked while aborted promise settles');
+        fitsDeferred.reject(new DOMException('Aborted', 'AbortError'));
+        await new Promise((r) => setTimeout(r, 15));
         assert.equal(downloadedNames[0], 'cgs_xray_soft.fits');
         modal.destroy();
         assert.ok(
@@ -852,16 +856,23 @@ describe('R8 Track 8 Wave 12: MultiMessengerModal & NeutronStarModal hardening',
         heldExport.reject(new DOMException('Aborted', 'AbortError'));
         await new Promise((r) => setTimeout(r, 15));
 
-        // Re-open, verify keyboard Enter on pulsar catalog row & scorecard row
+        // Re-open, verify keyboard Enter/Space and full ARIA button contract on pulsar catalog & scorecard rows
         modal.open();
         await new Promise((r) => setTimeout(r, 30));
         const pulsarRow = modal.el.querySelector<HTMLTableRowElement>('tr[data-pulsar-id="crab"]')!;
         assert.equal(pulsarRow.getAttribute('tabindex'), '0');
+        assert.equal(pulsarRow.getAttribute('role'), 'button');
+        assert.equal(pulsarRow.getAttribute('aria-pressed'), 'true');
+        const otherPulsarRow = modal.el.querySelector<HTMLTableRowElement>('tr[data-pulsar-id="ap4_bad"]')!;
+        assert.equal(otherPulsarRow.getAttribute('role'), 'button');
+        assert.equal(otherPulsarRow.getAttribute('aria-pressed'), 'false');
         pulsarRow.dispatchEvent(
           new window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }) as unknown as Event,
         );
         const eosRow = modal.el.querySelector<HTMLTableRowElement>('tr[data-eos-id="sly4"]')!;
         assert.equal(eosRow.getAttribute('tabindex'), '0');
+        assert.equal(eosRow.getAttribute('role'), 'button');
+        assert.equal(eosRow.getAttribute('aria-pressed'), 'true');
         eosRow.dispatchEvent(
           new window.KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true }) as unknown as Event,
         );
@@ -1108,6 +1119,76 @@ describe('R8 Track 8 Wave 12: MultiMessengerModal & NeutronStarModal hardening',
         assert.ok(statusErr.includes('…'));
         assert.equal(modal.el.querySelectorAll('script').length, 0);
         assert.ok(seenPayloads.length >= 2);
+      } finally {
+        modal.destroy();
+        globalThis.fetch = origFetch;
+        globalThis.requestAnimationFrame = origRaf;
+        globalThis.cancelAnimationFrame = origCancelRaf;
+        window.HTMLCanvasElement.prototype.getContext = origGetContext;
+      }
+    });
+  });
+
+  it('NeutronStarModal tolerates null table rows and inverted waterfall domains without throwing or producing non-finite coords', async () => {
+    await withDom(async ({ document, window }) => {
+      const origGetContext = window.HTMLCanvasElement.prototype.getContext;
+      const origFetch = globalThis.fetch;
+      const origRaf = globalThis.requestAnimationFrame;
+      const origCancelRaf = globalThis.cancelAnimationFrame;
+
+      const ctxStats = { texts: [], lineToCalls: 0 };
+      (window.HTMLCanvasElement.prototype as unknown as { getContext: () => unknown }).getContext =
+        () => makeMockCanvasContext(ctxStats);
+      globalThis.requestAnimationFrame = (cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      };
+      globalThis.cancelAnimationFrame = () => {};
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/neutron-star/benchmarks')) {
+          return makeJsonResponse(
+            makeNsBenchmarks({
+              pulsars: [null, undefined, 'bad', makeNsBenchmarks().pulsars && (makeNsBenchmarks().pulsars as unknown[])[0]],
+            }),
+          );
+        }
+        return makeJsonResponse(
+          makeNsResult({
+            scorecard: [null, undefined, 42],
+            waterfall: {
+              n_freq: 4,
+              n_time: 6,
+              nu_min_mhz: 2000,
+              nu_max_mhz: 1400,
+              t_min_ms: 10,
+              t_max_ms: 5,
+              sweep_400_to_1400_ms: 100,
+              tau_400mhz_ms: 1,
+              tau_800mhz_ms: 0.2,
+              tau_1400mhz_ms: 0.02,
+              intensity: Array.from({ length: 24 }, () => 0.5),
+            },
+          }),
+        );
+      }) as typeof fetch;
+
+      const modal = new NeutronStarModal();
+      document.body.appendChild(modal.el);
+
+      try {
+        modal.open();
+        await new Promise((r) => setTimeout(r, 30));
+
+        // Null entries filtered safely: 1 valid pulsar row rendered, 0 invalid scorecard rows
+        assert.equal(modal.el.querySelectorAll('tr[data-pulsar-id]').length, 1);
+        assert.equal(modal.el.querySelectorAll('tr[data-eos-id]').length, 0);
+
+        // Switch to radio tab and verify waterfall draws finite dispersion curve despite inverted domain
+        const radioTab = modal.el.querySelector<HTMLButtonElement>('[data-tab="radio"]')!;
+        radioTab.click();
+        assert.ok(ctxStats.lineToCalls > 0, 'inverted waterfall domain must still plot valid fallback dispersion track');
       } finally {
         modal.destroy();
         globalThis.fetch = origFetch;
