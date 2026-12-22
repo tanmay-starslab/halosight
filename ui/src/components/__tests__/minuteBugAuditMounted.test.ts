@@ -26,7 +26,9 @@ describe('Icon-only buttons carry an accessible name', () => {
       (m.el.querySelector('[data-action="add-ion"]') as HTMLElement).click();
       const dels = m.el.querySelectorAll('.ba-del-btn');
       assert.ok(dels.length > 0, 'modal must render at least one constraint row');
-      for (const d of dels) assert.equal(d.getAttribute('aria-label'), 'Remove ion constraint');
+      for (const [idx, d] of Array.from(dels).entries()) {
+        assert.match(d.getAttribute('aria-label') ?? '', new RegExp(`^Remove \\S+ constraint row ${idx + 1}$`));
+      }
     });
   });
 });

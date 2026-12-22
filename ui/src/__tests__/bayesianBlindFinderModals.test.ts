@@ -37,8 +37,9 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const noop = () => {};
+
 function makeStubCanvasContext(): CanvasRenderingContext2D {
-  const noop = () => {};
   return {
     fillStyle: '',
     strokeStyle: '',
@@ -789,15 +790,161 @@ describe('BayesianAbsorberModal offline hardening', () => {
       }
     });
   });
+
+  it('aborts in-flight run on preset switch, resets bf/latex/canvases on empty preset, skips unknown fallback refetch, and snapshots copyLatex', async () => {
+    await withDom(async ({ document }) => {
+      const origFetch = globalThis.fetch;
+      const origClipboard = navigator.clipboard;
+      const p1Deferred = deferred<Response>();
+      const p2Deferred = deferred<Response>();
+      const clipDeferred = deferred<void>();
+      let inferCalls = 0;
+
+      const presets = [
+        {
+          id: 'p1',
+          name: 'Preset One',
+          redshift: 0.2,
+          cloudy_model: 'c23-fg20',
+          recommended_model: 'single_phase_pie',
+          observations: [{ ion: 'HI', log_n: 16.5, sigma: 0.1, flag: 'detection' }],
+        },
+        {
+          id: 'p2',
+          name: 'Preset Two',
+          redshift: 0.35,
+          cloudy_model: 'c23-fg20',
+          recommended_model: 'single_phase_pie',
+          observations: [{ ion: 'OVI', log_n: 14.5, sigma: 0.1, flag: 'detection' }],
+        },
+        {
+          id: 'p_empty',
+          name: 'Empty Preset',
+          redshift: 0.4,
+          cloudy_model: 'c23-fg20',
+          recommended_model: 'single_phase_pie',
+          observations: [],
+        },
+      ];
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.endsWith('/api/bayes/presets')) return jsonResponse({ presets });
+        if (url.endsWith('/api/bayesian/infer')) {
+          inferCalls += 1;
+          return inferCalls === 1 ? p1Deferred.promise : p2Deferred.promise;
+        }
+        return jsonResponse({ error: 'unexpected' }, 500);
+      }) as typeof fetch;
+
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: () => clipDeferred.promise },
+        configurable: true,
+      });
+
+      const notices: Array<{ msg: string; sub?: string }> = [];
+      const modal = new BayesianAbsorberModal({ onNotify: (msg, sub) => notices.push({ msg, sub }) });
+      document.body.appendChild(modal.el);
+
+      const fillRectCalls: Record<string, number> = {};
+      for (const name of ['corner', 'predictive', 'evidence', 'chains']) {
+        const canvas = modal.el.querySelector<HTMLCanvasElement>(`[data-canvas="${name}"]`)!;
+        const ctx = makeStubCanvasContext();
+        const origFillRect = ctx.fillRect;
+        ctx.fillRect = (...args: Parameters<CanvasRenderingContext2D['fillRect']>) => {
+          fillRectCalls[name] = (fillRectCalls[name] ?? 0) + 1;
+          return origFillRect.apply(ctx, args);
+        };
+        canvas.getContext = (() => ctx) as unknown as typeof canvas.getContext;
+        canvas.getBoundingClientRect = () =>
+          ({ left: 0, top: 0, right: 640, bottom: 420, width: 640, height: 420, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      }
+
+      try {
+        // Start p1 while still running
+        await modal.open('p1');
+        assert.equal(inferCalls, 1);
+
+        // Switch to p2 while p1 is still in-flight -> must abort p1 and launch p2
+        await modal.open('p2');
+        assert.equal(inferCalls, 2);
+
+        // Late p1 resolution must be ignored (must not overwrite active p2 state)
+        p1Deferred.resolve(jsonResponse(makeBayesianSample({ system_name: 'STALE_P1', apj_latex: '% stale' })));
+        await flushAsync(20);
+        assert.equal((modal as unknown as { result: unknown }).result, null);
+
+        // Resolve p2
+        p2Deferred.resolve(
+          jsonResponse(
+            makeBayesianSample({
+              system_name: 'P2_SYSTEM',
+              apj_latex: '% p2 apj table',
+              cloudy_model_label: 999,
+              evidence_summary: {
+                ...makeBayesianSample().evidence_summary,
+                delta_ln_z_two_vs_one: 2.34,
+                delta_ln_z_two_vs_one_err: 0.25,
+                verdict_summary: 'Strong P2',
+                models: [{ model_id: 'm1', model_label: 123, delta_ln_z: 0, ln_z_err: 0.1, posterior_prob: 0.9 }],
+              },
+            }),
+          ),
+        );
+        await flushAsync(20);
+        assert.equal(modal.el.querySelector('[data-slot="latex-pre"]')?.textContent, '% p2 apj table');
+
+        // Snapshot copyLatex while switching to p_empty concurrently
+        const copyP = (modal as unknown as { copyLatex: () => Promise<void> }).copyLatex();
+
+        // Calling open with unknown ID resolving to fallback p1 would switch from p2 -> p1,
+        // whereas calling open with unknown ID when already on p1 must not reset/refetch.
+        // First switch to p_empty: clears bfBadgeEl, bfVerdictEl, latexPreEl, and all 4 canvases.
+        for (const k of Object.keys(fillRectCalls)) fillRectCalls[k] = 0;
+        await modal.open('p_empty');
+        assert.equal(inferCalls, 2); // empty preset returns early without fetching
+        assert.equal(modal.el.querySelector('[data-slot="bf-badge"]')?.textContent?.includes('--'), true);
+        assert.ok(
+          (modal.el.querySelector('[data-slot="bf-verdict"]')?.textContent ?? '').includes('Run inference'),
+        );
+        assert.ok(
+          (modal.el.querySelector('[data-slot="latex-pre"]')?.textContent ?? '').includes('Run MCMC inference'),
+        );
+        for (const name of ['corner', 'predictive', 'evidence', 'chains']) {
+          assert.ok((fillRectCalls[name] ?? 0) >= 1, `expected ${name} canvas cleared on empty preset switch`);
+        }
+
+        // Resolve clipboard after p_empty cleared this.result -> must not throw on system_name
+        clipDeferred.resolve();
+        await copyP;
+        assert.ok(notices.some((n) => n.msg === 'Copied ApJ LaTeX table' && n.sub === 'P2_SYSTEM'));
+
+        // Switch to p1 (resolved) then call open('unknown_id') which falls back to presets[0] ('p1') -> no reset/refetch
+        await modal.open('p1');
+        assert.equal(inferCalls, 3);
+        await modal.open('unknown_id');
+        assert.equal(inferCalls, 3);
+      } finally {
+        modal.destroy();
+        Object.defineProperty(navigator, 'clipboard', { value: origClipboard, configurable: true });
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
 });
 
 describe('BlindFinderModal offline hardening', () => {
   it('links tabs and tabpanel via ARIA, exposes aria-pressed on toggle chips, and restores focus on Escape', async () => {
     await withDom(async ({ window, document }) => {
       const origFetch = globalThis.fetch;
+      const blindDeferred = deferred<Response>();
+      let failCold = false;
       globalThis.fetch = (async (input: RequestInfo | URL) => {
         const url = String(input);
-        if (url.endsWith('/api/spectra/blind-find')) return jsonResponse(makeBlindFindSample());
+        if (url.endsWith('/api/spectra/blind-find')) {
+          if (failCold) return jsonResponse({ error: 'cold fail' }, 500);
+          return blindDeferred.promise;
+        }
         if (url.endsWith('/api/spectra/finder-export')) {
           return jsonResponse({ csv: 'a,b', latex: '% tex', filename_csv: 'a.csv', filename_tex: 'a.tex' });
         }
@@ -813,7 +960,16 @@ describe('BlindFinderModal offline hardening', () => {
       document.body.appendChild(modal.el);
 
       try {
+        // Pre-open shell already owns #bf-tabpanel so aria-controls is never dangling
+        assert.ok(modal.el.querySelector('#bf-tabpanel'));
+
         modal.open();
+        // Cold loading state wraps skeleton inside #bf-tabpanel
+        const loadingPanel = modal.el.querySelector('#bf-tabpanel');
+        assert.equal(loadingPanel?.getAttribute('role'), 'tabpanel');
+        assert.equal(loadingPanel?.getAttribute('aria-labelledby'), 'bf-tab-continuum');
+
+        blindDeferred.resolve(jsonResponse(makeBlindFindSample()));
         await flushAsync(20);
 
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
@@ -846,6 +1002,14 @@ describe('BlindFinderModal offline hardening', () => {
         assert.equal(modal.isOpen(), false);
         await flushAsync(15);
         assert.equal(document.activeElement === opener, true);
+
+        // Cold error state also preserves #bf-tabpanel
+        (modal as unknown as { result: unknown }).result = null;
+        failCold = true;
+        await (modal as unknown as { runBlindFind: () => Promise<void> }).runBlindFind();
+        const errPanel = modal.el.querySelector('#bf-tabpanel');
+        assert.equal(errPanel?.getAttribute('role'), 'tabpanel');
+        assert.ok(errPanel?.querySelector('[role="alert"]'));
       } finally {
         modal.destroy();
         globalThis.fetch = origFetch;
@@ -969,9 +1133,16 @@ describe('BlindFinderModal offline hardening', () => {
         await flushAsync(20);
         assert.ok(notices.some((n) => n.msg === 'Export unavailable' && (n.sub ?? '').includes('empty')));
 
-        // Failing deblend clears stale deblend and renders inline role="alert" with escaped error
+        // Failing deblend clears both stale deblend and stale exportBundle, and renders inline role="alert" with escaped error
+        (modal as unknown as { exportBundle: unknown }).exportBundle = {
+          csv: 'stale,csv',
+          latex: '% stale tex',
+          filename_csv: 'stale.csv',
+          filename_tex: 'stale.tex',
+        };
         await (modal as unknown as { deblendSystem: (i: number) => Promise<void> }).deblendSystem(0);
         assert.equal((modal as unknown as { deblend: unknown }).deblend, null);
+        assert.equal((modal as unknown as { exportBundle: unknown }).exportBundle, null);
         const alert = modal.el.querySelector('[role="alert"]');
         assert.ok(alert);
         assert.ok(!alert!.innerHTML.includes(SCRIPT_PAYLOAD));
@@ -979,6 +1150,7 @@ describe('BlindFinderModal offline hardening', () => {
         // Array JSON response from auto-deblend is rejected cleanly
         deblendMode = 'array';
         await (modal as unknown as { deblendSystem: (i: number) => Promise<void> }).deblendSystem(0);
+        assert.equal((modal as unknown as { exportBundle: unknown }).exportBundle, null);
         assert.ok((modal.el.querySelector('[role="alert"]')?.textContent ?? '').includes('HTTP 200'));
       } finally {
         modal.destroy();
@@ -1023,9 +1195,10 @@ describe('BlindFinderModal offline hardening', () => {
           top_deblend: {
             ...makeBlindFindSample().top_deblend,
             ion: 123,
+            optimal_n_comp: Number.NaN,
             bic_curve: [null, makeBlindFindSample().top_deblend.bic_curve[0]],
             components: [null, { index: Number.NaN, log10_n_cm2: 14.5, b_kms: 20, v_center_kms: 0 }],
-            transitions: [null, makeBlindFindSample().top_deblend.transitions[0]],
+            transitions: [null, { ...makeBlindFindSample().top_deblend.transitions[0], label: 456 }],
           },
         });
 
@@ -1047,6 +1220,7 @@ describe('BlindFinderModal offline hardening', () => {
           const html = modal.el.querySelector('[data-slot="main"]')!.innerHTML;
           assert.ok(!html.includes(SCRIPT_PAYLOAD));
           assert.ok(!html.includes(IMG_PAYLOAD));
+          assert.ok(!html.includes('NaN comp'));
         }
 
         m.activeTab = 'continuum';

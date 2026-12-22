@@ -62,15 +62,30 @@ describe('Wave 50E Remaining Non-Toolkit Science Modals — Security, Correctnes
 
     // Preset bar attributes and label
     assert.match(src, /data-preset="\$\{escapeHtml\(p\.id\)\}"/);
-    assert.match(src, /data-tooltip="\$\{escapeHtml\(p\.description\)\}"/);
-    assert.match(src, />\$\{escapeHtml\(p\.short_label\)\}<\/button>/);
+    assert.match(
+      src,
+      /data-tooltip="\$\{escapeHtml\((?:typeof p\.description === 'string' \? p\.description : ''|p\.description)\)\}"/,
+    );
+    assert.match(
+      src,
+      />\$\{escapeHtml\((?:typeof p\.short_label === 'string' \? p\.short_label : p\.id|p\.short_label)\)\}<\/button>/,
+    );
 
     // Predictive checks table
-    assert.match(src, /<td class="is-text">\$\{escapeHtml\(c\.label\)\}<\/td>/);
+    assert.match(
+      src,
+      /<td class="is-text">\$\{escapeHtml\((?:typeof c\.label === 'string' \? c\.label : ''|c\.label)\)\}<\/td>/,
+    );
 
     // Evidence table
-    assert.match(src, /<td class="is-text">\$\{escapeHtml\(m\.model_label\)\}/);
-    assert.match(src, /<td class="is-text">\$\{escapeHtml\(m\.jeffreys_verdict\)\}<\/td>/);
+    assert.match(
+      src,
+      /<td class="is-text">\$\{escapeHtml\((?:typeof m\.model_label === 'string' \? m\.model_label : ''|m\.model_label)\)\}/,
+    );
+    assert.match(
+      src,
+      /<td class="is-text">\$\{escapeHtml\((?:typeof m\.jeffreys_verdict === 'string' \? m\.jeffreys_verdict : ''|m\.jeffreys_verdict)\)\}<\/td>/,
+    );
 
     // Behavioral XSS verification
     const payload = `"><img src=x onerror=alert(1)>`;

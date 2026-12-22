@@ -1080,7 +1080,7 @@ export class BlindFinderModal {
             </div>
           </aside>
 
-          <section class="bf-main" data-slot="main"></section>
+          <section class="bf-main" data-slot="main"><div id="bf-tabpanel" role="tabpanel" aria-labelledby="bf-tab-continuum" style="display:flex;flex-direction:column;gap:11px;flex:1 1 auto;min-height:0;"></div></section>
         </div>
       </div>
     `;
@@ -1400,6 +1400,7 @@ export class BlindFinderModal {
 
     this.selectedSystemIdx = sysIdx;
     this.deblend = null;
+    this.exportBundle = null;
 
     this.loading = true;
     this.errorMsg = null;
@@ -1443,12 +1444,13 @@ export class BlindFinderModal {
       }
       this.deblend = json;
       this.exportBundle = null;
+      const optN = Number.isFinite(this.deblend.optimal_n_comp) ? this.deblend.optimal_n_comp : null;
       const nullSuffix =
-        this.deblend.optimal_n_comp === 0 ? ' (null model — no significant absorption)' : '';
+        optN === 0 ? ' (null model — no significant absorption)' : '';
       this.setStatus(
         `<strong>BIC Deblend Complete</strong><br/>` +
-          `${escapeHtml(this.deblend.ion ?? '')} at z = ${safeFixed(this.deblend.redshift, 5)}, ` +
-          `N_comp = ${this.deblend.optimal_n_comp}${nullSuffix}, ` +
+          `${escapeHtml(typeof this.deblend.ion === 'string' ? this.deblend.ion : '')} at z = ${safeFixed(this.deblend.redshift, 5)}, ` +
+          `N_comp = ${optN !== null ? optN : '--'}${nullSuffix}, ` +
           `&chi;&sup2;/&nu; = ${safeFixed(this.deblend.chi2_red, 2)} (${safeFixed(this.deblend.elapsed_ms, 1)} ms)`,
       );
       void this.refreshExportBundle();
@@ -1524,25 +1526,35 @@ export class BlindFinderModal {
     if (!this.mainEl || this.destroyed) return;
     this.cancelRenderRaf();
 
+    const wrapTabPanel = (inner: string) =>
+      `<div id="bf-tabpanel" role="tabpanel" aria-labelledby="bf-tab-${this.activeTab}" style="display:flex;flex-direction:column;gap:11px;flex:1 1 auto;min-height:0;">${inner}</div>`;
+
     if (this.loading && !this.result) {
-      this.mainEl.innerHTML = `<div class="bf-panel">${renderSkeletonCardStack({
-        label: 'Running blind absorption-line finder pipeline',
-        cards: [
-          { titleWidth: 52, lineWidths: [88, 72] },
-          { titleWidth: 44, lineWidths: [78, 64, 54], compact: true },
-          { titleWidth: 38, lineWidths: [82, 60], compact: true },
-        ],
-      })}</div>`;
+      this.mainEl.innerHTML = wrapTabPanel(
+        `<div class="bf-panel">${renderSkeletonCardStack({
+          label: 'Running blind absorption-line finder pipeline',
+          cards: [
+            { titleWidth: 52, lineWidths: [88, 72] },
+            { titleWidth: 44, lineWidths: [78, 64, 54], compact: true },
+            { titleWidth: 38, lineWidths: [82, 60], compact: true },
+          ],
+        })}</div>`,
+      );
       return;
     }
 
     if (this.errorMsg && !this.result) {
-      this.mainEl.innerHTML = `<div class="bf-panel" role="alert"><div class="bf-panel-title">Pipeline Error</div><div class="bf-panel-note">${escapeHtml(this.errorMsg)}</div></div>`;
+      this.mainEl.innerHTML = wrapTabPanel(
+        `<div class="bf-panel" role="alert"><div class="bf-panel-title">Pipeline Error</div><div class="bf-panel-note">${escapeHtml(this.errorMsg)}</div></div>`,
+      );
       return;
     }
 
     const res = this.result;
-    if (!res) return;
+    if (!res) {
+      this.mainEl.innerHTML = wrapTabPanel('');
+      return;
+    }
 
     const systems = Array.isArray(res.systems) ? res.systems : [];
     const safeIdx =
@@ -1568,6 +1580,7 @@ export class BlindFinderModal {
       topSys && Array.isArray(topSys.doublet_checks) ? (topSys.doublet_checks[0] ?? null) : null;
     const safeSigmaLabel = safeFixed(this.sigmaThresh, 1, '4.0');
     const debComps = Array.isArray(deb?.components) ? deb.components : [];
+    const debOptN = deb && Number.isFinite(deb.optimal_n_comp) ? deb.optimal_n_comp : null;
     const debLineIds = Array.isArray(deb?.line_ids)
       ? deb.line_ids.map((id) => (typeof id === 'string' ? id : '')).filter(Boolean)
       : [];
@@ -1607,7 +1620,7 @@ export class BlindFinderModal {
           data-tip="Optimal Voigt component count minimizing BIC(k) = chi^2 + 3k ln(N_pix) with stopping rule Delta BIC > -6."
         >
           <div class="bf-kpi-label">${formatMathHtml('BIC Optimal $N_{\\rm comp}$')}</div>
-          <div class="bf-kpi-val">${deb ? (deb.optimal_n_comp === 0 ? '0 comp (null)' : `${deb.optimal_n_comp} comp`) : 'Pending'}</div>
+          <div class="bf-kpi-val">${deb ? (debOptN === 0 ? '0 comp (null)' : debOptN !== null ? `${debOptN} comp` : '--') : 'Pending'}</div>
           <div class="bf-kpi-sub">${deb ? `BIC = ${safeFixed(deb.bic, 1)}, &chi;&sup2;/&nu; = ${safeFixed(deb.chi2_red, 2)}` : 'Click Deblend System'}</div>
         </div>
         <div class="bf-kpi-card"
@@ -1618,7 +1631,7 @@ export class BlindFinderModal {
           <div class="bf-kpi-val">${
             !deb
               ? 'N/A'
-              : deb.optimal_n_comp === 0
+              : debOptN === 0
                 ? 'None'
                 : debComps.some((c) => c && typeof c === 'object' && this.isComponentSaturated(c, deb))
                   ? `&gt; ${safeFixed(deb.log10_n_total, 2)}`
@@ -1644,10 +1657,7 @@ export class BlindFinderModal {
       tabHtml = this.buildExportTabHtml(res, deb);
     }
 
-    this.mainEl.innerHTML =
-      kpiHtml +
-      alertHtml +
-      `<div id="bf-tabpanel" role="tabpanel" aria-labelledby="bf-tab-${this.activeTab}" style="display:flex;flex-direction:column;gap:11px;flex:1 1 auto;min-height:0;">${tabHtml}</div>`;
+    this.mainEl.innerHTML = kpiHtml + alertHtml + wrapTabPanel(tabHtml);
     this.wireMainEvents(res);
 
     if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
@@ -1698,7 +1708,7 @@ export class BlindFinderModal {
       <div class="bf-panel" style="flex:1 1 auto;">
         <div class="bf-panel-head">
           <h3 class="bf-panel-title">${formatMathHtml('Raw Flux, Iterative $\\sigma$-Clipped Continuum $C(\\lambda)$ & Matched-Filter $S/N(\\lambda)$')}</h3>
-          <span class="bf-panel-note">${escapeHtml(res.instrument ?? '')}, ${waveLen} px, Kept ${keptPct}% continuum px, ${clipIters} clip iters</span>
+          <span class="bf-panel-note">${escapeHtml(typeof res.instrument === 'string' ? res.instrument : '')}, ${waveLen} px, Kept ${keptPct}% continuum px, ${clipIters} clip iters</span>
         </div>
         <div class="bf-canvas-wrap">
           <canvas role="img" class="bf-canvas" data-canvas="continuum" data-cursor="crosshair" aria-label="Blind Finder continuum plot"></canvas>
@@ -1965,7 +1975,7 @@ export class BlindFinderModal {
 
       <div class="bf-panel">
         <div class="bf-panel-head">
-          <h3 class="bf-panel-title">${formatMathHtml(`BIC-Selected Voigt Components ($N_{\\rm comp} = ${deb.optimal_n_comp}$, $\\chi^2_\\nu = ${safeFixed(deb.chi2_red, 2)}$, $\\mathrm{BIC} = ${safeFixed(deb.bic, 1)}$)`)}</h3>
+          <h3 class="bf-panel-title">${formatMathHtml(`BIC-Selected Voigt Components ($N_{\\rm comp} = ${Number.isFinite(deb.optimal_n_comp) ? deb.optimal_n_comp : '--'}$, $\\chi^2_\\nu = ${safeFixed(deb.chi2_red, 2)}$, $\\mathrm{BIC} = ${safeFixed(deb.bic, 1)}$)`)}</h3>
           <button type="button" class="bf-btn bf-btn-sm bf-btn-primary" data-action="go-export" data-cursor="pointer">Open Publication Line-List Export &rarr;</button>
         </div>
         <div class="bf-table-wrap">
@@ -2010,12 +2020,13 @@ export class BlindFinderModal {
       : '';
 
     const hasSat = deb ? debComps.some((c) => c && typeof c === 'object' && this.isComponentSaturated(c, deb)) : false;
+    const debOptN = deb && Number.isFinite(deb.optimal_n_comp) ? deb.optimal_n_comp : null;
     const totalRow =
-      deb && deb.optimal_n_comp > 0
+      deb && debOptN !== null && debOptN > 0
         ? `
         <tr style="font-weight:650;background:var(--bg-surface-2);">
           <td class="bf-mono">${safeFixed(deb.redshift, 5)}</td>
-          <td>${escapeHtml(debIon)} Total (N=${deb.optimal_n_comp})</td>
+          <td>${escapeHtml(debIon)} Total (N=${debOptN})</td>
           <td class="bf-mono">--</td>
           <td class="bf-mono">${hasSat ? `&gt; ${safeFixed(deb.log10_n_total, 2)}` : `${safeFixed(deb.log10_n_total, 2)} &plusmn; ${safeFixed(deb.log10_n_total_err, 2)}`}</td>
           <td class="bf-mono">--</td>
@@ -2655,7 +2666,7 @@ export class BlindFinderModal {
       ctx.font = `600 11px ${UI_SANS}`;
       ctx.textAlign = 'left';
       ctx.textBaseline = 'top';
-      ctx.fillText(tr.label ?? '', padL + 7, y0 + 5);
+      ctx.fillText(typeof tr.label === 'string' ? tr.label : '', padL + 7, y0 + 5);
 
       // Border & y-ticks
       ctx.strokeStyle = pal.axis;

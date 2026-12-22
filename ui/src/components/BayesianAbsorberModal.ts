@@ -629,19 +629,43 @@ export class BayesianAbsorberModal {
     this.renderObsRows();
     this.syncControls();
 
-    const switchedPreset = Boolean(presetId) && presetId !== prevPresetId;
+    const switchedPreset = this.activePresetId !== prevPresetId;
     if (switchedPreset) {
-      this.result = null;
-      this.comparison = null;
-      this.renderMetricsStrip();
-      this.renderPredictiveTable();
-      this.renderEvidenceTable();
+      this.abortInferenceAndComparison();
+      this.resetResultsView();
     }
     if ((!this.result || switchedPreset) && !this.running) {
       void this.runInference();
     } else {
       this.scheduleRedraw();
     }
+  }
+
+  private resetResultsView(): void {
+    this.result = null;
+    this.comparison = null;
+    this.hoverCell = null;
+    this.cornerCellRects = [];
+    if (this.hoverReadoutEl) {
+      this.hoverReadoutEl.textContent = 'Hover corner plot to inspect joint posterior density';
+    }
+    if (this.bfBadgeEl) {
+      this.bfBadgeEl.innerHTML = formatMathHtml('Δln Z = --');
+    }
+    if (this.bfVerdictEl) {
+      this.bfVerdictEl.textContent =
+        'Run inference to compute Skilling (2004) nested-sampling evidence.';
+    }
+    if (this.latexPreEl) {
+      this.latexPreEl.textContent = '% Run MCMC inference to populate ApJ deluxetable*';
+    }
+    this.renderMetricsStrip();
+    this.renderPredictiveTable();
+    this.renderEvidenceTable();
+    this.drawCornerPlot();
+    this.drawPredictivePlot();
+    this.drawEvidencePlot();
+    this.drawChainsPlot();
   }
 
   /** Apply recorded macro parameters (ion, priors, walkers, steps, CLOUDY model) and run inference. */
@@ -1282,6 +1306,7 @@ export class BayesianAbsorberModal {
         const pid = btn.dataset.preset;
         if (!pid) return;
         uisfx.play('select');
+        const prevPresetId = this.activePresetId;
         this.abortInferenceAndComparison();
         if (pid === 'active_sightline') {
           this.importFromActiveSightline();
@@ -1290,6 +1315,9 @@ export class BayesianAbsorberModal {
         }
         this.renderObsRows();
         this.syncControls();
+        if (this.activePresetId !== prevPresetId) {
+          this.resetResultsView();
+        }
         void this.runInference();
       });
     });
@@ -1613,7 +1641,7 @@ export class BayesianAbsorberModal {
       this.renderPredictiveTable();
       this.latexPreEl.textContent = typeof data.apj_latex === 'string' ? data.apj_latex : '';
       this.setStatus(
-        `${data.model_label ?? ''}\u2003R̂max ${safeFixed(data.diagnostics?.max_r_hat, 3)}\u2003${safeFixed(data.elapsed_ms, 0)} ms`,
+        `${typeof data.model_label === 'string' ? data.model_label : ''}\u2003R̂max ${safeFixed(data.diagnostics?.max_r_hat, 3)}\u2003${safeFixed(data.elapsed_ms, 0)} ms`,
         'ok',
       );
       this.scheduleRedraw();
@@ -1825,7 +1853,7 @@ export class BayesianAbsorberModal {
       <div class="ba-metric-card">
         <div class="ba-metric-k">${fmtHtmlParam(pU?.label ?? 'log U')}</div>
         <div class="ba-metric-v">${fmtMed(pU)}</div>
-        <div class="ba-metric-sub">${escapeHtml(r.cloudy_model_label ?? '')}</div>
+        <div class="ba-metric-sub">${escapeHtml(typeof r.cloudy_model_label === 'string' ? r.cloudy_model_label : '')}</div>
       </div>
       <div class="ba-metric-card">
         <div class="ba-metric-k">${fmtHtmlParam(pL?.label ?? 'log L_cloud')}</div>
@@ -1994,6 +2022,7 @@ export class BayesianAbsorberModal {
   }
 
   private drawCornerPlot(): void {
+    this.cornerCellRects = [];
     const setup = this.setupHiDpiCanvas(this.cornerCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -2376,7 +2405,7 @@ export class BayesianAbsorberModal {
 
       drawMathText(
         ctx,
-        `z = ${safeFixed(res.redshift, 2)}  \u2003  ${res.cloudy_model_label ?? ''}`,
+        `z = ${safeFixed(res.redshift, 2)}  \u2003  ${typeof res.cloudy_model_label === 'string' ? res.cloudy_model_label : ''}`,
         bx + 12,
         ty,
         { size: 10.5, color: C.textMuted, maxWidth: boxW - 24 },
@@ -2877,7 +2906,7 @@ export class BayesianAbsorberModal {
       ctx.font = `${isBest ? 600 : 500} 11.5px ${UI_SANS}`;
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
-      ctx.fillText(m.model_label ?? '', padL - 12, cy, padL - 22);
+      ctx.fillText(typeof m.model_label === 'string' ? m.model_label : '', padL - 12, cy, padL - 22);
 
       // Value right
       const probPct =
@@ -3046,18 +3075,23 @@ export class BayesianAbsorberModal {
   }
 
   private async copyLatex(): Promise<void> {
-    if (this.destroyed || !this.result?.apj_latex) return;
+    const latex = this.result?.apj_latex;
+    if (this.destroyed || typeof latex !== 'string' || !latex) return;
+    const systemName =
+      typeof this.result?.system_name === 'string' && this.result.system_name
+        ? this.result.system_name
+        : this.systemName;
     try {
       if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
         throw new Error('Clipboard API unavailable');
       }
-      await navigator.clipboard.writeText(this.result.apj_latex);
+      await navigator.clipboard.writeText(latex);
       if (this.destroyed) return;
       uisfx.play('select');
-      this.opts.onNotify?.('Copied ApJ LaTeX table', `${this.result.system_name}`);
+      this.opts.onNotify?.('Copied ApJ LaTeX table', systemName);
     } catch {
-      if (this.destroyed || !this.result?.apj_latex) return;
-      this.downloadText(this.result.apj_latex, 'halosight_bayesian_posterior.tex', 'text/plain');
+      if (this.destroyed) return;
+      this.downloadText(latex, 'halosight_bayesian_posterior.tex', 'text/plain');
     }
   }
 
