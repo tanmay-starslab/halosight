@@ -35,7 +35,7 @@
 
 ### Look around a halo in 3D
 
-Turn the halo, switch the gas field, and add starlight and dust. The same view can show 12 emission lines, from H&alpha; to Fe XXV.
+Turn the halo, switch the gas field, and add starlight and, where the object has it, dust. The same view can show 12 emission lines, from H&alpha; to Fe XXV.
 
 <picture>
   <source srcset="docs/readme/hero-orbit.webp" type="image/webp">
@@ -175,8 +175,8 @@ The catalog has 901 hosted objects in 30 datasets. They stream from Hugging Face
 | System | File |
 | :--- | :--- |
 | macOS, Apple silicon or Intel | `.dmg` |
-| Windows, x86-64 | `.msi` or `-setup.exe` |
-| Linux, x86-64 | `.AppImage`, `.deb` or `.rpm` |
+| Windows, x86&#8209;64 | `.msi` or `.exe` |
+| Linux, x86&#8209;64 | `.AppImage`, `.deb` or `.rpm` |
 
 The installers are not signed. What that means:
 
@@ -217,6 +217,7 @@ make dev     # serve on http://127.0.0.1:8790
 - Ionization uses CLOUDY c17.03 (FG11 UVB) or CLOUDY c23.01 (FG20 UVB) equilibrium tables, with collisional ionization and photoionization, under a uniform metagalactic background with self-shielding. Non-equilibrium and local radiation fields are not modeled.
 - Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied.
 - At each step a sightline takes the nearest gas cell or particle. For particle codes this is not the smoothing kernel.
+- A new spectrum adds 5 km/s of turbulent broadening to every line by default. Set `b_turb_kms` to change it.
 - Hosted data hold gas cells only. There are no hosted star or dark matter particles. Stars in the 3D view come from 3D grids.
 - Gaussian splats are used for rendering only.
 - The four `demo-*` presets are analytic models, not simulations.
@@ -240,7 +241,7 @@ Physics verification benchmarks and timings: [paper/benchmark_summary.md](paper/
 
 ## Documentation
 
-| | |
+| Document | What it covers |
 | :--- | :--- |
 | [Guide](docs/GUIDE.md) | Workflows and shortcuts |
 | [API](docs/API.md) | HTTP, WebSocket, CLI, SDK and MCP reference |
