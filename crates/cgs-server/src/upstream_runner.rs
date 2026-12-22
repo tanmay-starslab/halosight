@@ -340,31 +340,45 @@ impl UpstreamRunnerState {
                 ),
             ));
         }
+        let mut order = self.job_order.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Upstream job order lock poisoned".to_string(),
+            )
+        })?;
         jobs.insert(job_id.clone(), record);
+        order.push_back(job_id);
         let mut evicted_ids: Vec<String> = Vec::new();
-        if let Ok(mut order) = self.job_order.lock() {
-            order.push_back(job_id);
-            while order.len() > MAX_STORED_UPSTREAM_JOBS {
-                // Evict the oldest terminal job if available; otherwise leave active jobs intact.
-                let evict_idx = order
-                    .iter()
-                    .position(|id| jobs.get(id).is_none_or(|r| r.status.is_terminal()));
-                if let Some(idx) = evict_idx {
-                    if let Some(evicted_id) = order.remove(idx) {
-                        jobs.remove(&evicted_id);
-                        evicted_ids.push(evicted_id);
-                    }
-                } else {
-                    break;
+        while order.len() > MAX_STORED_UPSTREAM_JOBS {
+            // Evict the oldest terminal job if available; otherwise leave active jobs intact.
+            let evict_idx = order
+                .iter()
+                .position(|id| jobs.get(id).is_none_or(|r| r.status.is_terminal()));
+            if let Some(idx) = evict_idx {
+                if let Some(evicted_id) = order.remove(idx) {
+                    jobs.remove(&evicted_id);
+                    evicted_ids.push(evicted_id);
                 }
+            } else {
+                break;
             }
         }
+        drop(order);
         drop(jobs);
         // Best-effort disk cleanup for auto-created artifact directories of evicted terminal jobs.
         if !evicted_ids.is_empty() {
             if let Ok(root_canon) = std::fs::canonicalize(&self.artifacts_root) {
                 for evicted_id in evicted_ids {
+                    if !is_safe_job_id_component(&evicted_id) {
+                        continue;
+                    }
                     let candidate = self.artifacts_root.join(&evicted_id);
+                    let Ok(sym_meta) = std::fs::symlink_metadata(&candidate) else {
+                        continue;
+                    };
+                    if sym_meta.file_type().is_symlink() || !sym_meta.is_dir() {
+                        continue;
+                    }
                     if let Ok(cand_canon) = std::fs::canonicalize(&candidate) {
                         if cand_canon != root_canon && cand_canon.starts_with(&root_canon) {
                             let _ = std::fs::remove_dir_all(&cand_canon);
@@ -486,14 +500,33 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn append_bounded_tail(buf: &mut String, chunk: &str, max_bytes: usize) {
-    buf.push_str(chunk);
-    if buf.len() > max_bytes {
-        let mut cut = buf.len() - max_bytes;
-        while cut < buf.len() && !buf.is_char_boundary(cut) {
+    if max_bytes == 0 {
+        buf.clear();
+        return;
+    }
+    if chunk.len() >= max_bytes {
+        let mut cut = chunk.len() - max_bytes;
+        while cut < chunk.len() && !chunk.is_char_boundary(cut) {
             cut += 1;
         }
-        buf.drain(..cut);
+        buf.clear();
+        buf.push_str(&chunk[cut..]);
+        return;
     }
+    let projected = buf.len().saturating_add(chunk.len());
+    if projected > max_bytes {
+        let excess = projected - max_bytes;
+        if excess >= buf.len() {
+            buf.clear();
+        } else {
+            let mut cut = excess;
+            while cut < buf.len() && !buf.is_char_boundary(cut) {
+                cut += 1;
+            }
+            buf.drain(..cut);
+        }
+    }
+    buf.push_str(chunk);
 }
 
 fn is_valid_ident_segment(seg: &str) -> bool {
@@ -800,10 +833,10 @@ fn validate_confined_output_kwarg(key: &str, raw: &str) -> Result<String, (Statu
             format!("Output path kwarg '{key}' cannot be empty"),
         ));
     }
-    if trimmed.contains('\0') {
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
         return Err((
             StatusCode::BAD_REQUEST,
-            format!("Output path kwarg '{key}' contains NUL byte"),
+            format!("Output path kwarg '{key}' contains disallowed control character"),
         ));
     }
     if trimmed.starts_with('/')
@@ -1178,12 +1211,23 @@ pub(crate) async fn upstream_run_handler(
         .read()
         .ok()
         .and_then(|g| g.clone());
-    let script_path = match locate_inspect_script(script_override.as_deref()) {
-        Ok(p) => p,
-        Err(msg) => {
+    let script_path = match tokio::task::spawn_blocking(move || {
+        locate_inspect_script(script_override.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(p)) => p,
+        Ok(Err(msg)) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Failed locating inspect script: {e}") })),
             )
                 .into_response();
         }
@@ -1275,9 +1319,27 @@ pub(crate) fn configure_sanitized_python_env(cmd: &mut Command) {
         "AWS_ACCESS_KEY_ID",
         "AWS_SECRET_ACCESS_KEY",
         "AWS_SESSION_TOKEN",
+        "AWS_SHARED_CREDENTIALS_FILE",
+        "AZURE_CLIENT_ID",
         "AZURE_CLIENT_SECRET",
+        "AZURE_TENANT_ID",
         "GCP_SERVICE_ACCOUNT",
+        "DOCKER_AUTH_CONFIG",
+        "KUBECONFIG",
+        "DATABASE_URL",
+        "REDIS_URL",
+        "NETRC",
         "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "GPG_AGENT_INFO",
+        "GIT_ASKPASS",
+        "SSH_ASKPASS",
+        "GIT_SSH_COMMAND",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "BASH_ENV",
+        "ENV",
         "PYTHONSTARTUP",
         "PYTHONINSPECT",
         "PYTHONBREAKPOINT",
@@ -1290,6 +1352,32 @@ pub(crate) fn configure_sanitized_python_env(cmd: &mut Command) {
         if crate::terminal_api::should_redact_env_key(&key_str) {
             cmd.env_remove(&k);
         }
+    }
+    // Also scrub sensitive vars explicitly attached to `cmd` and strip relative/empty
+    // entries from PATH (preserving an explicit `cmd` PATH override if one was set).
+    let mut cmd_path_override: Option<Option<std::ffi::OsString>> = None;
+    let mut extra_to_remove: Vec<std::ffi::OsString> = Vec::new();
+    for (k, v) in cmd.as_std().get_envs() {
+        let key_str = k.to_string_lossy();
+        if key_str.eq_ignore_ascii_case("PATH") {
+            cmd_path_override = Some(v.map(std::ffi::OsStr::to_os_string));
+            continue;
+        }
+        if v.is_some() && crate::terminal_api::should_redact_env_key(&key_str) {
+            extra_to_remove.push(k.to_os_string());
+        }
+    }
+    for k in extra_to_remove {
+        cmd.env_remove(k);
+    }
+    let effective_path = match cmd_path_override {
+        Some(opt) => opt,
+        None => std::env::var_os("PATH"),
+    };
+    if let Some(clean_path) = crate::ai_workspace::sanitize_path_env(effective_path.as_deref()) {
+        cmd.env("PATH", clean_path);
+    } else {
+        cmd.env_remove("PATH");
     }
     cmd.env("PYTHONUNBUFFERED", "1");
 }
@@ -1304,10 +1392,12 @@ pub(crate) async fn read_bounded_and_drain<R: AsyncRead + Unpin>(
     let mut chunk = [0u8; 8192];
     let mut truncated = false;
     loop {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
+        let n = match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if buf.len() < max_bytes {
             let remaining = max_bytes - buf.len();
             let take = n.min(remaining);
@@ -1343,24 +1433,30 @@ pub(crate) fn parse_last_json_object(bytes: &[u8]) -> Option<serde_json::Value> 
     None
 }
 
-/// Terminate the child's entire Unix process group (when spawned with `process_group(0)`)
-/// and reap the child process so no orphaned grandchildren or zombie processes remain.
-async fn kill_child_process_group(child: &mut tokio::process::Child) {
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn format_exit_status(status: std::process::ExitStatus) -> String {
+    if let Some(code) = status.code() {
+        return format!("status {code}");
+    }
     #[cfg(unix)]
-    if let Some(pid) = child.id() {
-        if pid > 0 && pid <= i32::MAX as u32 {
-            extern "C" {
-                fn kill(pid: i32, sig: i32) -> i32;
-            }
-            // SAFETY: Sends SIGKILL (9) to the isolated process group (-pid) created
-            // via `Command::process_group(0)` for this child process.
-            unsafe {
-                let _ = kill(-(pid as i32), 9);
-            }
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(sig) = status.signal() {
+            return format!("signal {sig}");
         }
     }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
+    "signal".to_string()
+}
+
+/// Terminate the child's entire isolated process group/tree and reap the child process with a
+/// bounded wait so no orphaned grandchildren or hung handlers remain.
+async fn kill_child_process_group(child: &mut tokio::process::Child) {
+    if let Some(pid) = child.id() {
+        security::kill_process_group(pid);
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(CHILD_WAIT_TIMEOUT, child.wait()).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1422,6 +1518,17 @@ async fn execute_upstream_job(
     }
 
     runner.mark_running(&job_id);
+    if cancel_requested.load(Ordering::SeqCst) {
+        runner.mark_finished(
+            &job_id,
+            UpstreamJobStatus::Cancelled,
+            None,
+            Some("Job cancelled before start".to_string()),
+            Vec::new(),
+            None,
+        );
+        return;
+    }
 
     let mut cmd = Command::new(&python);
     cmd.arg(&script_path)
@@ -1483,15 +1590,13 @@ async fn execute_upstream_job(
         biased;
         _ = wait_for_cancel(&cancel_requested, &cancel_notify) => {
             pg_guard.kill_now();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_child_process_group(&mut child).await;
             pg_guard.disarm();
             Err((UpstreamJobStatus::Cancelled, "Job cancelled by user".to_string()))
         }
         _ = tokio::time::sleep(timeout) => {
             pg_guard.kill_now();
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            kill_child_process_group(&mut child).await;
             pg_guard.disarm();
             Err((UpstreamJobStatus::Failed, format!("Job exceeded {}s timeout", timeout.as_secs())))
         }
@@ -1540,8 +1645,8 @@ async fn execute_upstream_job(
                 );
             } else {
                 let err_msg = format!(
-                    "Upstream process exited with status {}",
-                    code.map_or_else(|| "signal".to_string(), |c| c.to_string())
+                    "Upstream process exited with {}",
+                    format_exit_status(exit_status)
                 );
                 runner.mark_finished(
                     &job_id,
@@ -1583,6 +1688,7 @@ async fn stream_pipe_to_job<R: AsyncRead + Unpin>(
                 let text = String::from_utf8_lossy(&buf[..n]);
                 runner.append_log(&job_id, is_stderr, &text);
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
@@ -1623,22 +1729,95 @@ const MAX_RESULT_JSON_BYTES: usize = 1024 * 1024;
 /// Maximum artifact download size via `GET /api/upstream/jobs/{id}/artifacts/{filename}` (16 MiB).
 const MAX_ARTIFACT_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+fn is_safe_job_id_component(job_id: &str) -> bool {
+    !job_id.is_empty()
+        && job_id != "."
+        && job_id != ".."
+        && !job_id.contains('/')
+        && !job_id.contains('\\')
+        && !job_id.contains('\0')
+        && Path::new(job_id)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+#[derive(Debug)]
+enum BoundedReadError {
+    NotFound,
+    Forbidden(String),
+    TooLarge,
+    Io(std::io::Error),
+}
+
+fn read_bounded_regular_file(
+    canon_dir: &Path,
+    filename: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, BoundedReadError> {
+    use std::io::Read as _;
+
+    let candidate = canon_dir.join(filename);
+    let sym_meta = std::fs::symlink_metadata(&candidate).map_err(|_| BoundedReadError::NotFound)?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        return Err(BoundedReadError::Forbidden(
+            "Artifact must be a regular non-symlink file".to_string(),
+        ));
+    }
+    if sym_meta.len() > max_bytes as u64 {
+        return Err(BoundedReadError::TooLarge);
+    }
+    let canon_file = std::fs::canonicalize(&candidate).map_err(|_| BoundedReadError::NotFound)?;
+    if !canon_file.starts_with(canon_dir) {
+        return Err(BoundedReadError::Forbidden(
+            "Artifact path escapes job directory".to_string(),
+        ));
+    }
+
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = open_opts.open(&candidate).map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            return BoundedReadError::Forbidden(
+                "Artifact must be a regular non-symlink file".to_string(),
+            );
+        }
+        BoundedReadError::Io(e)
+    })?;
+
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::Forbidden(
+            "Artifact must be a regular non-symlink file".to_string(),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(BoundedReadError::TooLarge);
+    }
+
+    let cap = max_bytes.saturating_add(1) as u64;
+    let initial_cap = usize::try_from(meta.len())
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(64 * 1024);
+    let mut bytes = Vec::with_capacity(initial_cap);
+    file.take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(BoundedReadError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(bytes)
+}
+
 fn read_bounded_result_json(output_dir: &Path) -> Option<serde_json::Value> {
     let canon_dir = std::fs::canonicalize(output_dir).ok()?;
-    let candidate = canon_dir.join("result.json");
-    let meta = std::fs::symlink_metadata(&candidate).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() as usize > MAX_RESULT_JSON_BYTES
-    {
-        return None;
-    }
-    let canon_file = std::fs::canonicalize(&candidate).ok()?;
-    if !canon_file.starts_with(&canon_dir) {
-        return None;
-    }
-    let bytes = std::fs::read(&canon_file).ok()?;
-    if bytes.len() > MAX_RESULT_JSON_BYTES {
-        return None;
-    }
+    let bytes = read_bounded_regular_file(&canon_dir, "result.json", MAX_RESULT_JSON_BYTES).ok()?;
     serde_json::from_slice::<serde_json::Value>(&bytes).ok()
 }
 
@@ -1657,6 +1836,14 @@ pub(crate) async fn upstream_job_artifact_handler(
                 "error": reason,
                 "security_mode": "blocked-non-loopback"
             })),
+        )
+            .into_response();
+    }
+
+    if !is_safe_job_id_component(&job_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid job ID" })),
         )
             .into_response();
     }
@@ -1685,52 +1872,43 @@ pub(crate) async fn upstream_job_artifact_handler(
             .into_response();
     }
 
-    let output_dir = state.upstream_runner.artifacts_root.join(&job_id);
+    let artifacts_root = state.upstream_runner.artifacts_root.clone();
+    let output_dir = artifacts_root.join(&job_id);
     let fname = trimmed.to_string();
     let read_res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
+        let canon_root = std::fs::canonicalize(&artifacts_root).map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                "Job artifact directory not found".to_string(),
+            )
+        })?;
         let canon_dir = std::fs::canonicalize(&output_dir).map_err(|_| {
             (
                 StatusCode::NOT_FOUND,
                 "Job artifact directory not found".to_string(),
             )
         })?;
-        let candidate = canon_dir.join(&fname);
-        let sym_meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("Artifact '{fname}' not found"),
-            )
-        })?;
-        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+        if canon_dir == canon_root || !canon_dir.starts_with(&canon_root) {
             return Err((
                 StatusCode::FORBIDDEN,
-                "Artifact must be a regular non-symlink file".to_string(),
+                "Job artifact directory escapes artifacts root".to_string(),
             ));
         }
-        if sym_meta.len() as usize > MAX_ARTIFACT_DOWNLOAD_BYTES {
-            return Err((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "Artifact exceeds maximum download size (16 MiB)".to_string(),
-            ));
-        }
-        let canon_file = std::fs::canonicalize(&candidate).map_err(|_| {
-            (
-                StatusCode::NOT_FOUND,
-                format!("Artifact '{fname}' not found"),
-            )
-        })?;
-        if !canon_file.starts_with(&canon_dir) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                "Artifact path escapes job directory".to_string(),
-            ));
-        }
-        let bytes = std::fs::read(&canon_file).map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to read artifact: {e}"),
-            )
-        })?;
+        let bytes = read_bounded_regular_file(&canon_dir, &fname, MAX_ARTIFACT_DOWNLOAD_BYTES)
+            .map_err(|err| match err {
+                BoundedReadError::NotFound => {
+                    (StatusCode::NOT_FOUND, format!("Artifact '{fname}' not found"))
+                }
+                BoundedReadError::Forbidden(msg) => (StatusCode::FORBIDDEN, msg),
+                BoundedReadError::TooLarge => (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Artifact exceeds maximum download size (16 MiB)".to_string(),
+                ),
+                BoundedReadError::Io(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Failed to read artifact: {e}"),
+                ),
+            })?;
         let lower = fname.to_ascii_lowercase();
         let content_type = if lower.ends_with(".json") {
             "application/json; charset=utf-8"
@@ -1964,24 +2142,19 @@ pub(crate) async fn upstream_inspect_handler(
     let result = tokio::time::timeout(Duration::from_secs(INSPECT_TIMEOUT_SECS), async {
         let read_stdout = async {
             match stdout_pipe {
-                Some(r) => read_bounded_and_drain(r, MAX_INSPECT_OUTPUT_BYTES)
-                    .await
-                    .unwrap_or_else(|_| (Vec::new(), false)),
-                None => (Vec::new(), false),
+                Some(r) => read_bounded_and_drain(r, MAX_INSPECT_OUTPUT_BYTES).await,
+                None => Ok((Vec::new(), false)),
             }
         };
         let read_stderr = async {
             match stderr_pipe {
-                Some(r) => read_bounded_and_drain(r, 65536)
-                    .await
-                    .map(|(b, _)| b)
-                    .unwrap_or_default(),
-                None => Vec::new(),
+                Some(r) => read_bounded_and_drain(r, 65536).await,
+                None => Ok((Vec::new(), false)),
             }
         };
-        let (status_res, (stdout_bytes, stdout_truncated), stderr_bytes) =
+        let (status_res, stdout_res, stderr_res) =
             tokio::join!(child.wait(), read_stdout, read_stderr);
-        status_res.map(|status| (status, stdout_bytes, stdout_truncated, stderr_bytes))
+        status_res.map(|status| (status, stdout_res, stderr_res))
     })
     .await;
 
@@ -2010,8 +2183,40 @@ pub(crate) async fn upstream_inspect_handler(
             )
                 .into_response()
         }
-        Ok(Ok((status, stdout_bytes, stdout_truncated, stderr_bytes))) => {
+        Ok(Ok((status, stdout_res, stderr_res))) => {
             pg_guard.disarm();
+            let (stdout_bytes, stdout_truncated) = match stdout_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(serde_json::json!({
+                            "ok": false,
+                            "error": format!("Failed reading introspector stdout: {e}")
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            let (stderr_bytes, stderr_truncated) = match stderr_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    if !status.success() {
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "error": format!(
+                                    "Introspector exited with {} (stderr read failed: {e})",
+                                    format_exit_status(status)
+                                )
+                            })),
+                        )
+                            .into_response();
+                    }
+                    (Vec::new(), false)
+                }
+            };
             if stdout_truncated || stdout_bytes.len() > MAX_INSPECT_OUTPUT_BYTES {
                 return (
                     StatusCode::BAD_GATEWAY,
@@ -2049,11 +2254,19 @@ pub(crate) async fn upstream_inspect_handler(
                     return (code, Json(err_val)).into_response();
                 }
                 let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                let trimmed_err = stderr_text.trim();
+                let err_msg = if trimmed_err.is_empty() {
+                    format!("Introspector exited with {}", format_exit_status(status))
+                } else if stderr_truncated {
+                    format!("Introspector failed: {trimmed_err} [stderr truncated]")
+                } else {
+                    format!("Introspector failed: {trimmed_err}")
+                };
                 (
                     StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({
                         "ok": false,
-                        "error": format!("Introspector failed: {}", stderr_text.trim())
+                        "error": err_msg
                     })),
                 )
                     .into_response()
@@ -2115,7 +2328,9 @@ pub fn browse_upstream_dir(
     let parent = target_dir
         .parent()
         .and_then(|p| std::fs::canonicalize(p).ok())
-        .filter(|p| security::is_within_allowed_roots(p, &allowed_roots))
+        .filter(|p| {
+            security::is_within_allowed_roots(p, &allowed_roots) && !is_sensitive_home_path(p)
+        })
         .map(|p| p.to_string_lossy().to_string());
 
     let read_dir = std::fs::read_dir(&target_dir).map_err(|e| {
@@ -3377,6 +3592,182 @@ else:
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(dead, "grandchild pid {gc_pid} must be killed when inspect request drops");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn append_bounded_tail_handles_oversized_chunk_zero_limit_and_utf8() {
+        let mut buf = String::from("prefix-");
+        append_bounded_tail(&mut buf, "ééééé", 6);
+        // Each 'é' is 2 bytes, so max 6 bytes keeps exactly "ééé".
+        assert_eq!(buf, "ééé");
+        assert!(buf.len() <= 6);
+
+        // Zero limit clears without panicking.
+        append_bounded_tail(&mut buf, "anything", 0);
+        assert!(buf.is_empty());
+
+        // Incremental overflow trims on UTF-8 boundary without exceeding max_bytes.
+        let mut small = String::from("aé"); // 3 bytes ('a' = 1, 'é' = 2)
+        append_bounded_tail(&mut small, "bc", 4); // 5 bytes -> trims 'a' (1) = keeps "ébc" (4 bytes)
+        assert_eq!(small, "ébc");
+        assert!(small.len() <= 4);
+
+        // Overflow landing mid-codepoint advances past the multi-byte char.
+        let mut mid = String::from("éa"); // 3 bytes ('é' = 2, 'a' = 1)
+        append_bounded_tail(&mut mid, "bc", 4); // 5 bytes -> excess 1 lands mid-'é', trims 'é' = keeps "abc"
+        assert_eq!(mid, "abc");
+        assert!(mid.len() <= 4);
+    }
+
+    #[test]
+    fn safe_job_id_component_rejects_traversal_and_separators() {
+        assert!(is_safe_job_id_component("upjob-1234-1"));
+        for bad in ["", ".", "..", "../escape", "a/b", "a\\b", "upjob\0x"] {
+            assert!(!is_safe_job_id_component(bad), "expected '{bad}' to be rejected");
+        }
+    }
+
+    #[test]
+    fn validate_confined_output_kwarg_rejects_control_chars() {
+        let tmp = make_test_dir("out-ctrl");
+        let roots = vec![std::fs::canonicalize(&tmp).unwrap()];
+        for bad in ["report\n.fits", "report\r.fits", "report\0.fits"] {
+            let mut kw = serde_json::json!({ "output_file": bad });
+            let err = validate_upstream_kwargs_paths(&mut kw, &roots).unwrap_err();
+            assert_eq!(err.0, StatusCode::BAD_REQUEST, "expected {bad:?} to be rejected");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn configure_sanitized_python_env_strips_injection_hooks_and_relative_path() {
+        let mut cmd = Command::new("python3");
+        cmd.env("PATH", ".:./bin::/usr/bin:/bin")
+            .env("LD_PRELOAD", "/tmp/evil.so")
+            .env("LD_AUDIT", "/tmp/audit.so")
+            .env("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib")
+            .env("BASH_ENV", "/tmp/bash_env.sh")
+            .env("GIT_SSH_COMMAND", "sh -c id")
+            .env("DATABASE_URL", "postgres://user:pass@host/db")
+            .env("KUBECONFIG", "/tmp/kubeconfig")
+            .env("DOCKER_AUTH_CONFIG", "{}")
+            .env("CUSTOM_APP_TOKEN", "should-be-scrubbed");
+        configure_sanitized_python_env(&mut cmd);
+        cmd.arg("-c").arg(
+            "import json, os; print(json.dumps({k: os.environ.get(k) for k in ('PATH','LD_PRELOAD','LD_AUDIT','DYLD_INSERT_LIBRARIES','BASH_ENV','GIT_SSH_COMMAND','DATABASE_URL','KUBECONFIG','DOCKER_AUTH_CONFIG','CUSTOM_APP_TOKEN')}))",
+        );
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success());
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let path = val["PATH"].as_str().unwrap_or("");
+        assert!(!path.split(':').any(|seg| seg.is_empty() || !seg.starts_with('/')), "PATH must only keep absolute dirs, got {path:?}");
+        for key in [
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "GIT_SSH_COMMAND",
+            "DATABASE_URL",
+            "KUBECONFIG",
+            "DOCKER_AUTH_CONFIG",
+            "CUSTOM_APP_TOKEN",
+        ] {
+            assert!(val[key].is_null(), "expected {key} to be stripped");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_bounded_and_drain_retries_on_interrupted_and_truncates() {
+        struct FlakyReader {
+            data: Vec<u8>,
+            pos: usize,
+            interrupted_once: bool,
+        }
+        impl AsyncRead for FlakyReader {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return std::task::Poll::Ready(Err(std::io::Error::from(
+                        std::io::ErrorKind::Interrupted,
+                    )));
+                }
+                if self.pos >= self.data.len() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let take = (self.data.len() - self.pos).min(buf.remaining()).min(3);
+                buf.put_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let reader = FlakyReader {
+            data: b"0123456789abcdef".to_vec(),
+            pos: 0,
+            interrupted_once: false,
+        };
+        let (bytes, truncated) = read_bounded_and_drain(reader, 6).await.unwrap();
+        assert_eq!(bytes, b"012345");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn read_bounded_regular_file_enforces_limit_and_rejects_symlinks() {
+        let tmp = make_test_dir("bounded-read");
+        let canon_tmp = std::fs::canonicalize(&tmp).unwrap();
+        std::fs::write(canon_tmp.join("ok.json"), b"{\"ok\":true}").unwrap();
+        std::fs::write(canon_tmp.join("big.bin"), vec![b'x'; 128]).unwrap();
+
+        let ok = read_bounded_regular_file(&canon_tmp, "ok.json", 64).unwrap();
+        assert_eq!(ok, b"{\"ok\":true}");
+
+        assert!(matches!(
+            read_bounded_regular_file(&canon_tmp, "big.bin", 64),
+            Err(BoundedReadError::TooLarge)
+        ));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(canon_tmp.join("ok.json"), canon_tmp.join("link.json"))
+                .unwrap();
+            assert!(matches!(
+                read_bounded_regular_file(&canon_tmp, "link.json", 64),
+                Err(BoundedReadError::Forbidden(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn http_inspect_reports_honest_error_on_silent_nonzero_exit() {
+        let tmp = make_test_dir("silent-inspect-fail");
+        let mock_script = tmp.join("silent_fail.py");
+        std::fs::write(&mock_script, "import sys\nsys.exit(3)\n").unwrap();
+
+        let state = AppState::new(tmp.join("ui"), tmp.clone());
+        state.upstream_runner.set_script_override(Some(mock_script));
+        let app = crate::build_router(state);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/upstream/inspect?module=yt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let body = read_json_body(resp).await;
+        let msg = body["error"].as_str().unwrap_or("");
+        assert!(msg.contains("status 3"), "expected exit status in error, got {msg:?}");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

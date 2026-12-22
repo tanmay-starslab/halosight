@@ -385,13 +385,47 @@ pub struct WorkerRuntimeState {
 }
 
 const TRACKED_SLURM_JOBS_FILENAME: &str = "tracked_slurm_jobs.json";
+const MAX_TRACKED_SLURM_JOBS_BYTES: usize = 1024 * 1024;
 
 fn load_tracked_slurm_jobs(slots_root: &Path) -> HashSet<String> {
+    use std::io::Read as _;
+
     let path = slots_root.join(TRACKED_SLURM_JOBS_FILENAME);
-    let Ok(raw) = std::fs::read_to_string(&path) else {
+    let Ok(sym_meta) = std::fs::symlink_metadata(&path) else {
         return HashSet::new();
     };
-    serde_json::from_str::<Vec<String>>(&raw)
+    if sym_meta.file_type().is_symlink()
+        || !sym_meta.is_file()
+        || sym_meta.len() > MAX_TRACKED_SLURM_JOBS_BYTES as u64
+    {
+        return HashSet::new();
+    }
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let Ok(file) = open_opts.open(&path) else {
+        return HashSet::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return HashSet::new();
+    };
+    if !meta.is_file() || meta.len() > MAX_TRACKED_SLURM_JOBS_BYTES as u64 {
+        return HashSet::new();
+    }
+    let mut raw = Vec::new();
+    if file
+        .take((MAX_TRACKED_SLURM_JOBS_BYTES + 1) as u64)
+        .read_to_end(&mut raw)
+        .is_err()
+        || raw.len() > MAX_TRACKED_SLURM_JOBS_BYTES
+    {
+        return HashSet::new();
+    }
+    serde_json::from_slice::<Vec<String>>(&raw)
         .unwrap_or_default()
         .into_iter()
         .filter(|id| {
@@ -414,9 +448,12 @@ fn save_tracked_slurm_jobs(slots_root: &Path, jobs: &HashSet<String>) {
         return;
     };
     let path = slots_root.join(TRACKED_SLURM_JOBS_FILENAME);
-    let tmp = slots_root.join(format!("{TRACKED_SLURM_JOBS_FILENAME}.tmp"));
-    if std::fs::write(&tmp, json).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
+    let tmp = slots_root.join(format!(
+        "{TRACKED_SLURM_JOBS_FILENAME}.{}.tmp",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, json).is_ok() && std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -698,8 +735,13 @@ impl WorkerRuntimeState {
             if !evicted_auto_dirs.is_empty() {
                 if let Ok(slots_root_canon) = std::fs::canonicalize(&rt_for_fs.inner.slots_root) {
                     for dir in evicted_auto_dirs {
-                        if dir != slots_root_canon && dir.starts_with(&slots_root_canon) {
-                            let _ = std::fs::remove_dir_all(&dir);
+                        if dir == slots_root_canon || !dir.starts_with(&slots_root_canon) {
+                            continue;
+                        }
+                        if let Ok(sym_meta) = std::fs::symlink_metadata(&dir) {
+                            if !sym_meta.file_type().is_symlink() && sym_meta.is_dir() {
+                                let _ = std::fs::remove_dir_all(&dir);
+                            }
                         }
                     }
                 }
@@ -785,12 +827,10 @@ impl WorkerRuntimeState {
                 cmd.env("HALOSIGHT_WORKER_WORKDIR", &workdir);
                 cmd.env("GIT_CONFIG_NOSYSTEM", "1");
                 cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+                cmd.env("GIT_TERMINAL_PROMPT", "0");
 
-                #[cfg(unix)]
-                {
-                    // Place every worker in its own process group so kill/drop cleans up all descendants.
-                    cmd.process_group(0);
-                }
+                // Place every worker in its own process group/tree so kill/drop cleans up all descendants.
+                security::configure_isolated_process_group(&mut cmd);
 
                 match cmd.spawn() {
                     Ok(mut child) => {
@@ -1299,6 +1339,16 @@ impl WorkerRuntimeState {
     }
 }
 
+async fn wait_for_kill(flag: &AtomicBool, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        if flag.load(Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn supervise_child_process(
     runtime: WorkerRuntimeState,
@@ -1312,7 +1362,7 @@ async fn supervise_child_process(
     timeout: Duration,
 ) {
     // Forward supervisor messages to child stdin if piped, acknowledging write+flush via oneshot.
-    if let Some(mut stdin) = child.stdin.take() {
+    let stdin_task = child.stdin.take().map(|mut stdin| {
         tokio::spawn(async move {
             while let Some((line, ack_tx)) = stdin_rx.recv().await {
                 let ok = stdin.write_all(line.as_bytes()).await.is_ok()
@@ -1323,8 +1373,8 @@ async fn supervise_child_process(
                     break;
                 }
             }
-        });
-    }
+        })
+    });
 
     // Drain stdout and stderr in bounded chunks so arbitrarily long newline-free output
     // cannot exhaust server memory, refreshing heartbeats on every line.
@@ -1352,9 +1402,13 @@ async fn supervise_child_process(
 
     let outcome = tokio::select! {
         res = child.wait() => WaitOutcome::Exited(res),
-        _ = kill_notify.notified() => WaitOutcome::Killed,
+        _ = wait_for_kill(&kill_requested, &kill_notify) => WaitOutcome::Killed,
         _ = tokio::time::sleep(timeout) => WaitOutcome::TimedOut,
     };
+
+    if let Some(t) = stdin_task {
+        t.abort();
+    }
 
     let (final_status, exit_code, error) = match outcome {
         WaitOutcome::Exited(Ok(status)) => {
@@ -1401,10 +1455,16 @@ async fn supervise_child_process(
     };
 
     if let Some(t) = stdout_task {
-        let _ = tokio::time::timeout(Duration::from_millis(250), t).await;
+        let abort_h = t.abort_handle();
+        if tokio::time::timeout(Duration::from_millis(250), t).await.is_err() {
+            abort_h.abort();
+        }
     }
     if let Some(t) = stderr_task {
-        let _ = tokio::time::timeout(Duration::from_millis(250), t).await;
+        let abort_h = t.abort_handle();
+        if tokio::time::timeout(Duration::from_millis(250), t).await.is_err() {
+            abort_h.abort();
+        }
     }
 
     runtime
@@ -1438,8 +1498,10 @@ async fn drain_bounded_lines<R: AsyncRead + Unpin>(
 
     loop {
         let chunk = match reader.fill_buf().await {
-            Ok([]) | Err(_) => break,
+            Ok([]) => break,
             Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         };
         if let Some(nl_pos) = chunk.iter().position(|&b| b == b'\n') {
             let remaining = MAX_STDOUT_LINE_BYTES.saturating_sub(line_buf.len());
@@ -1505,16 +1567,12 @@ fn process_group_is_alive(pgid: u32) -> bool {
     if pgid <= 1 || pgid > i32::MAX as u32 {
         return false;
     }
-    const EPERM: i32 = 1;
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
     // SAFETY: Standard POSIX kill(2) probe with signal 0 on validated positive pgid negated.
-    let rc = unsafe { kill(-(pgid as i32), 0) };
+    let rc = unsafe { libc::kill(-(pgid as i32), 0) };
     if rc == 0 {
         return true;
     }
-    std::io::Error::last_os_error().raw_os_error() == Some(EPERM)
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[cfg(not(unix))]
@@ -1528,15 +1586,10 @@ fn terminate_process_group(pgid: u32, force: bool) {
     if pgid <= 1 || pgid > i32::MAX as u32 {
         return;
     }
-    const SIGTERM: i32 = 15;
-    const SIGKILL: i32 = 9;
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-    }
-    let sig = if force { SIGKILL } else { SIGTERM };
+    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
     // SAFETY: Standard POSIX kill(2) with a validated positive process group id negated.
     unsafe {
-        let _ = kill(-(pgid as i32), sig);
+        let _ = libc::kill(-(pgid as i32), sig);
     }
 }
 
@@ -1678,6 +1731,9 @@ fn validate_confined_output_path(raw: &str, allowed_roots: &[PathBuf]) -> Result
     }
     if trimmed.starts_with('-') {
         return Err("Slurm output/error path cannot start with '-'".to_string());
+    }
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') {
+        return Err("Slurm output/error path must name a file, not a directory".to_string());
     }
     let path = PathBuf::from(trimmed);
     for comp in path.components() {
@@ -1884,19 +1940,13 @@ fn validate_slurm_job_launch(
                     };
                     let is_dir = arg == "-D" || arg == "--chdir";
                     Some((arg.as_str(), val.as_str(), is_dir, 2))
-                } else if let Some(val) = arg
-                    .strip_prefix("--output=")
-                    .or_else(|| arg.strip_prefix("-o"))
-                    .filter(|v| !v.is_empty() && !arg.starts_with("--o"))
-                {
-                    let flag = if arg.starts_with("--output=") {
-                        "--output"
-                    } else {
-                        "-o"
-                    };
-                    Some((flag, val, false, 1))
                 } else if let Some(val) = arg.strip_prefix("--output=") {
                     Some(("--output", val, false, 1))
+                } else if let Some(val) = arg
+                    .strip_prefix("-o")
+                    .filter(|v| !v.is_empty() && !arg.starts_with("--"))
+                {
+                    Some(("-o", val, false, 1))
                 } else if let Some(val) = arg.strip_prefix("--error=") {
                     Some(("--error", val, false, 1))
                 } else if let Some(val) = arg.strip_prefix("-e").filter(|v| !v.is_empty() && !arg.starts_with("--")) {
@@ -1926,7 +1976,7 @@ fn validate_slurm_job_launch(
                 }
 
                 if let Some((flag, val)) = arg.split_once('=') {
-                    if !WITH_SAFE_VAL.contains(&flag) || val.is_empty() {
+                    if !WITH_SAFE_VAL.contains(&flag) || val.is_empty() || val.starts_with('-') {
                         return Err(format!("Disallowed sbatch argument '{arg}'"));
                     }
                     argv.push(arg.clone());
@@ -1935,6 +1985,9 @@ fn validate_slurm_job_launch(
                     let Some(val) = req.args.get(i + 1) else {
                         return Err(format!("Missing value for sbatch flag '{arg}'"));
                     };
+                    if val.is_empty() || val.starts_with('-') {
+                        return Err(format!("Disallowed value '{val}' for sbatch flag '{arg}'"));
+                    }
                     argv.push(arg.clone());
                     argv.push(val.clone());
                     i += 2;
@@ -2334,6 +2387,9 @@ pub fn is_allowed_python_module(module_name: &str) -> bool {
         if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return false;
         }
+        if seg.starts_with("__") || seg.ends_with("__") {
+            return false;
+        }
     }
     let root = segments[0];
     upstream_runner::ALLOWED_UPSTREAM_MODULES.contains(&root)
@@ -2382,10 +2438,13 @@ fn scan_workdir_artifacts(workdir: &Path) -> Vec<WorkerArtifact> {
         if out.len() >= MAX_WORKER_ARTIFACTS {
             break;
         }
-        let path = entry.path();
-        if !path.is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
             continue;
         }
+        let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             continue;
         };
@@ -3853,6 +3912,162 @@ mod tests {
             "tracked Slurm job ID must survive WorkerRuntimeState restart"
         );
         drop(jobs);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn wait_for_kill_does_not_lose_pre_set_signal() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let notify = Arc::new(Notify::new());
+        // Simulate notify_waiters() having already fired before supervise_child_process polled.
+        notify.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(200), wait_for_kill(&flag, &notify))
+            .await
+            .expect("wait_for_kill must return immediately when kill_requested is already true");
+    }
+
+    #[tokio::test]
+    async fn drain_bounded_lines_retries_on_interrupted() {
+        struct FlakyPipe {
+            data: Vec<u8>,
+            pos: usize,
+            interrupted_once: bool,
+        }
+        impl AsyncRead for FlakyPipe {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if !self.interrupted_once {
+                    self.interrupted_once = true;
+                    return std::task::Poll::Ready(Err(std::io::Error::from(
+                        std::io::ErrorKind::Interrupted,
+                    )));
+                }
+                if self.pos >= self.data.len() {
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                let take = (self.data.len() - self.pos).min(buf.remaining()).min(5);
+                buf.put_slice(&self.data[self.pos..self.pos + take]);
+                self.pos += take;
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let (rt, dir) = make_test_runtime();
+        let rec = rt
+            .spawn_worker(SpawnWorkerRequest {
+                name: "flaky-drain".into(),
+                role: "analyst".into(),
+                kind: WorkerKind::PythonScience,
+                workdir: Some(dir.to_string_lossy().to_string()),
+                launcher: None,
+                module: None,
+                script_path: None,
+                args: vec![],
+                start_idle: true,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            })
+            .await
+            .unwrap();
+
+        let pipe = FlakyPipe {
+            data: b"line-one\nline-two\n".to_vec(),
+            pos: 0,
+            interrupted_once: false,
+        };
+        drain_bounded_lines(pipe, rt.clone(), rec.id.clone(), "[stderr] ").await;
+        let updated = rt.get_worker(&rec.id).unwrap();
+        assert_eq!(
+            updated.stdout_tail,
+            vec!["[stderr] line-one".to_string(), "[stderr] line-two".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_workdir_artifacts_skips_symlinks() {
+        let dir = crate::test_temp::unique_test_dir("cgs-worker-scan-sym");
+        std::fs::create_dir_all(&dir).unwrap();
+        let legit = dir.join("result.csv");
+        std::fs::write(&legit, b"x,y\n1,2\n").unwrap();
+        #[cfg(unix)]
+        if Path::new("/etc/hosts").is_file() {
+            std::os::unix::fs::symlink("/etc/hosts", dir.join("escape.txt")).unwrap();
+        }
+        let arts = scan_workdir_artifacts(&dir);
+        assert_eq!(arts.len(), 1);
+        assert_eq!(arts[0].name, "result.csv");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_allowed_python_module_rejects_dunder_segments() {
+        assert!(is_allowed_python_module("numpy.linalg"));
+        assert!(!is_allowed_python_module("numpy.__init__"));
+        assert!(!is_allowed_python_module("yt.__main__"));
+        assert!(!is_allowed_python_module("platform.__builtins__"));
+    }
+
+    #[test]
+    fn sbatch_validation_blocks_option_smuggling_and_directory_output_paths() {
+        let (_rt, dir) = make_test_runtime();
+        let roots = vec![std::fs::canonicalize(&dir).unwrap()];
+        let script = dir.join("job.sbatch");
+        std::fs::write(&script, "#!/bin/bash\necho ok\n").unwrap();
+
+        for bad_args in [
+            vec!["-J", "--export=ALL"],
+            vec!["--partition=-foo"],
+            vec!["--output="],
+            vec!["-o", &format!("{}/", dir.display())],
+        ] {
+            let req = SpawnWorkerRequest {
+                name: "sbatch-smuggle".into(),
+                role: "hpc".into(),
+                kind: WorkerKind::SlurmJob,
+                workdir: None,
+                launcher: Some("sbatch".into()),
+                module: None,
+                script_path: Some(script.to_string_lossy().to_string()),
+                args: bad_args.into_iter().map(String::from).collect(),
+                start_idle: false,
+                timeout_secs: None,
+                stall_threshold_ms: None,
+            };
+            assert!(
+                validate_launch_spec(&req, &roots).is_err(),
+                "expected sbatch args {:?} to be rejected",
+                req.args
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_tracked_slurm_jobs_skips_symlinks_and_oversized_files() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-worker-slurm-load");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let target = tmp.join("real.json");
+        std::fs::write(&target, r#"["12345"]"#).unwrap();
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target, tmp.join(TRACKED_SLURM_JOBS_FILENAME)).unwrap();
+            assert!(
+                load_tracked_slurm_jobs(&tmp).is_empty(),
+                "symlinked tracked_slurm_jobs.json must be ignored"
+            );
+            std::fs::remove_file(tmp.join(TRACKED_SLURM_JOBS_FILENAME)).unwrap();
+        }
+
+        // Oversized file (> MAX_TRACKED_SLURM_JOBS_BYTES) must be ignored cleanly.
+        let huge = vec![b' '; MAX_TRACKED_SLURM_JOBS_BYTES + 16];
+        std::fs::write(tmp.join(TRACKED_SLURM_JOBS_FILENAME), huge).unwrap();
+        assert!(load_tracked_slurm_jobs(&tmp).is_empty());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
