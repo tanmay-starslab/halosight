@@ -631,7 +631,7 @@ export class RemoteComputeModal {
     } catch {
       return null;
     } finally {
-      if (seq === this.statusSeq && this.statusAbort === controller) {
+      if (this.statusAbort === controller) {
         this.statusAbort = null;
       }
     }
@@ -1233,6 +1233,8 @@ export class RemoteComputeModal {
     const controller = new AbortController();
     this.refreshAbort = controller;
     const seq = ++this.refreshSeq;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
     const statusSeqAtStart = ++this.statusSeq;
     const isCurrent = () =>
       !this.destroyed && seq === this.refreshSeq && !controller.signal.aborted;

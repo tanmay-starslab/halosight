@@ -820,4 +820,176 @@ describe('RemoteComputeModal offline DOM hardening', () => {
       }
     });
   });
+
+  it('does not wedge 3s status polling when refreshAll() overlaps an in-flight poll', async () => {
+    await withDom(async ({ window, document }) => {
+      const origFetch = globalThis.fetch;
+      const origSetInterval = window.setInterval;
+      const origClearInterval = window.clearInterval;
+
+      const intervalCallbacks = new Map<number, () => void>();
+      let nextIntervalId = 200;
+      window.setInterval = ((cb: TimerHandler) => {
+        const id = nextIntervalId++;
+        if (typeof cb === 'function') {
+          intervalCallbacks.set(id, cb as () => void);
+        }
+        return id;
+      }) as unknown as typeof window.setInterval;
+      window.clearInterval = ((id?: number) => {
+        if (typeof id === 'number') intervalCallbacks.delete(id);
+      }) as unknown as typeof window.clearInterval;
+
+      const triggerAllTicks = () => {
+        for (const fn of Array.from(intervalCallbacks.values())) fn();
+      };
+
+      const poll1 = deferred<Response>();
+      const poll2 = deferred<Response>();
+      const poll3 = deferred<Response>();
+      const statusSignals: AbortSignal[] = [];
+      let statusCallCount = 0;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/remote/profiles') && method === 'POST') {
+          return jsonResponse({
+            id: 'saved-1',
+            name: 'Sol',
+            ssh_host: 'sol',
+            scheduler: 'slurm',
+            cpus: 16,
+            ram_gb: 64,
+            gpus: 0,
+            walltime: '02:00:00',
+            remote_binary: 'cgs-server',
+          });
+        }
+        if (url.endsWith('/api/remote/profiles')) {
+          return jsonResponse({
+            profiles: [],
+            discovered_hosts: [],
+            local_hardware: LOCAL_HW,
+          });
+        }
+        if (url.endsWith('/api/remote/preview-script')) {
+          return jsonResponse({
+            resolved_scheduler: 'slurm',
+            submit_command: 'sbatch job.sh',
+            script: '#!/usr/bin/env bash\n',
+            tunnel_command: 'ssh -N -L 8790:127.0.0.1:8790 sol',
+            rayon_num_threads: 16,
+            cache_max_mb: 16384,
+            enforcement_summary: 'ok',
+          });
+        }
+        if (url.endsWith('/api/remote/status')) {
+          statusCallCount += 1;
+          if (init?.signal) statusSignals.push(init.signal);
+          if (statusCallCount === 2) return poll1.promise;
+          if (statusCallCount === 4) return poll2.promise;
+          if (statusCallCount === 6) return poll3.promise;
+          return jsonResponse({
+            mode: 'remote',
+            state: 'connecting',
+            job_id: '54321',
+            job_state: 'PENDING',
+            local_hardware: LOCAL_HW,
+          });
+        }
+        return jsonResponse({});
+      }) as typeof fetch;
+
+      const observedJobStates: Array<string | null | undefined> = [];
+      const modal = new RemoteComputeModal({
+        onStatusChange: (st) => observedJobStates.push(st.job_state),
+      });
+      document.body.appendChild(modal.el);
+      try {
+        // 1. Initial open -> refreshAll() (status #1) returns connecting and starts polling
+        modal.open();
+        await flushAsync();
+        assert.equal(statusCallCount, 1);
+        assert.equal(intervalCallbacks.size, 1);
+
+        // Start in-flight 3s poll #1 (status #2)
+        triggerAllTicks();
+        assert.equal(statusCallCount, 2);
+        assert.equal(statusSignals[1]?.aborted, false);
+
+        // 2. Close + reopen while poll #1 is in flight -> refreshAll() (status #3) aborts & clears statusAbort
+        modal.close({ silent: true });
+        modal.open();
+        await flushAsync();
+        assert.equal(statusCallCount, 3);
+        assert.equal(statusSignals[1]?.aborted, true, 'reopen refreshAll() must abort superseded status poll');
+
+        // Settle superseded poll #1 (late response must not wedge polling or overwrite state)
+        poll1.resolve(
+          jsonResponse({
+            mode: 'remote',
+            state: 'connecting',
+            job_id: '54321',
+            job_state: 'STALE_1',
+            local_hardware: LOCAL_HW,
+          }),
+        );
+        await flushAsync();
+
+        // Next 3s tick must issue poll #2 (status #4) rather than returning null indefinitely
+        triggerAllTicks();
+        assert.equal(statusCallCount, 4, '3s poll tick after reopen refreshAll() must not be wedged');
+        assert.equal(statusSignals[3]?.aborted, false);
+
+        // 3. Save profile while poll #2 is in flight -> refreshAll() (status #5) aborts & clears statusAbort
+        const hostInput = modal.el.querySelector<HTMLInputElement>('[data-field="ssh_host"]')!;
+        hostInput.value = 'sol';
+        hostInput.dispatchEvent(new Event('input', { bubbles: true }));
+        modal.el.querySelector<HTMLButtonElement>('[data-action="save-profile"]')!.click();
+        await flushAsync(6);
+        assert.equal(statusCallCount, 5);
+        assert.equal(statusSignals[3]?.aborted, true, 'profile save refreshAll() must abort superseded status poll');
+
+        // Next 3s tick starts poll #3 (status #6) before superseded poll #2 settles
+        triggerAllTicks();
+        assert.equal(statusCallCount, 6, '3s poll tick after profile save refreshAll() must not be wedged');
+        assert.equal(statusSignals[5]?.aborted, false);
+
+        // Settling superseded poll #2 must not clear poll #3's controller slot or apply stale state
+        poll2.resolve(
+          jsonResponse({
+            mode: 'remote',
+            state: 'connecting',
+            job_id: '54321',
+            job_state: 'STALE_2',
+            local_hardware: LOCAL_HW,
+          }),
+        );
+        await flushAsync();
+        triggerAllTicks();
+        assert.equal(statusCallCount, 6, 'superseded poll settlement must not clobber active poll controller');
+
+        // Resolving poll #3 delivers the fresh state
+        poll3.resolve(
+          jsonResponse({
+            mode: 'remote',
+            state: 'connecting',
+            job_id: '54321',
+            job_state: 'RUNNING',
+            local_hardware: LOCAL_HW,
+          }),
+        );
+        await flushAsync();
+        assert.equal(observedJobStates.includes('STALE_1'), false);
+        assert.equal(observedJobStates.includes('STALE_2'), false);
+        assert.equal(observedJobStates[observedJobStates.length - 1], 'RUNNING');
+      } finally {
+        modal.destroy();
+        window.setInterval = origSetInterval;
+        window.clearInterval = origClearInterval;
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
 });
