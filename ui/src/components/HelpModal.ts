@@ -611,10 +611,10 @@ export class HelpModal {
           ? (parsed as Partial<CacheStatsPayload>)
           : {};
 
-      const cacheFilesRaw = Number(raw.cache_files ?? 0);
-      const cacheFiles = Number.isFinite(cacheFilesRaw) ? Math.max(0, Math.round(cacheFilesRaw)) : 0;
-      const cacheMbRaw = Number(raw.cache_mb ?? 0);
-      const cacheMb = Number.isFinite(cacheMbRaw) ? Math.max(0, cacheMbRaw) : 0;
+      const cacheFilesRaw = firstFiniteNumber(raw.cache_files) ?? 0;
+      const cacheFiles = Math.max(0, Math.round(cacheFilesRaw));
+      const cacheMbRaw = firstFiniteNumber(raw.cache_mb) ?? 0;
+      const cacheMb = Math.max(0, cacheMbRaw);
       const coreVersionRaw =
         typeof raw.core_version === 'string' && raw.core_version.trim().length > 0
           ? raw.core_version.trim()

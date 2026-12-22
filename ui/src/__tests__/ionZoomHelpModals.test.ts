@@ -151,6 +151,15 @@ describe('HelpModal hardening (offline)', () => {
               { status: 200, headers: { 'Content-Type': 'application/json' } },
             );
           }
+          if (statsCall === 3) {
+            return new Response(
+              JSON.stringify({
+                cache_files: true,
+                cache_mb: '   ',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
           return new Response(
             JSON.stringify({
               cache_files: 4,
@@ -196,7 +205,13 @@ describe('HelpModal hardening (offline)', () => {
         assert.equal(stats2.process_rss_mb, null);
         assert.equal(modal.el.querySelector<HTMLElement>('[data-cache-scales]')?.hidden, true);
 
-        // Third stats response filters invalid scale entries
+        // Third stats response rejects boolean / whitespace-only numeric coercions
+        const stats3 = await modal.refreshCacheStats();
+        assert.ok(stats3);
+        assert.equal(stats3.cache_files, 0);
+        assert.equal(stats3.cache_mb, 0);
+
+        // Fourth stats response filters invalid scale entries
         await modal.refreshCacheStats();
         const scalesEl = modal.el.querySelector<HTMLElement>('[data-cache-scales]')!;
         assert.equal(scalesEl.hidden, false);
@@ -472,24 +487,47 @@ describe('IonZoomModal hardening (offline)', () => {
     await withDom(async ({ window, document }) => {
       const restoreCanvas = installCanvasStub(window.HTMLCanvasElement);
       const origFetch = globalThis.fetch;
+      let thermalCall = 0;
       globalThis.fetch = (async (input: RequestInfo | URL) => {
         const url = String(input);
         if (url.includes('/api/kinematics/thermal-decomp')) {
-          return new Response(
-            JSON.stringify({
+          thermalCall += 1;
+          if (thermalCall === 1) {
+            return new Response(
+              JSON.stringify({
+                results: [
+                  {
+                    regime: '<img src=x onerror=alert(1)>',
+                    log_t_k: null,
+                    b_nt_kms: null,
+                    f_thermal: 0.5,
+                    mass_light_amu: 1.00794,
+                    mass_heavy_amu: 12.011,
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          // Return raw Infinity/NaN (without JSON.stringify null conversion) to exercise runtime guards
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
               results: [
                 {
-                  regime: '<img src=x onerror=alert(1)>',
+                  regime: 'mixed',
                   log_t_k: Number.POSITIVE_INFINITY,
                   b_nt_kms: Number.NaN,
-                  f_thermal: 0.5,
+                  f_thermal: Number.NaN,
+                  b_th_light_kms: Number.POSITIVE_INFINITY,
+                  b_th_heavy_kms: Number.NEGATIVE_INFINITY,
                   mass_light_amu: 1.00794,
                   mass_heavy_amu: 12.011,
                 },
               ],
             }),
-            { status: 200, headers: { 'Content-Type': 'application/json' } },
-          );
+          } as unknown as Response;
         }
         return new Response('{}', { status: 404 });
       }) as typeof fetch;
@@ -534,6 +572,12 @@ describe('IonZoomModal hardening (offline)', () => {
         await flushAsync();
         const tbody = modal.el.querySelector('[data-slot="table-body"]')!;
         assert.equal(tbody.querySelector('img'), null);
+
+        // Raw non-finite numbers in a valid thermal regime payload are sanitized without NaN/Infinity leakage
+        (modal as unknown as { recomputeThermalDecomposition: () => void }).recomputeThermalDecomposition();
+        await flushAsync();
+        await flushAsync();
+        assert.doesNotMatch(tbody.textContent ?? '', /NaN|Infinity/);
 
         // updateHoverHud ignores NaN velocity and handles non-finite flux cleanly
         const hud = modal.el.querySelector<HTMLElement>('[data-slot="hud"]')!;
@@ -584,6 +628,149 @@ describe('IonZoomModal hardening (offline)', () => {
         assert.ok(zr === null || (zr[0] >= -10 && zr[1] <= 10 && zr[1] > zr[0]));
       } finally {
         modal.destroy();
+        restoreCanvas();
+      }
+    });
+  });
+
+  it('restores refit button HTML and busy class when close() cancels pending rAF, and handles descending HUD, update(), exportCsv(), and thermal timer cleanup', async () => {
+    await withDom(async ({ window }) => {
+      const restoreCanvas = installCanvasStub(window.HTMLCanvasElement);
+      const origRaf = globalThis.requestAnimationFrame;
+      const origCancelRaf = globalThis.cancelAnimationFrame;
+      const origWinRaf = window.requestAnimationFrame;
+      const origWinCancelRaf = window.cancelAnimationFrame;
+      const origSetTimeout = window.setTimeout;
+      const origClearTimeout = window.clearTimeout;
+      const origFetch = globalThis.fetch;
+      const origCreateObjectURL = URL.createObjectURL;
+
+      const rafQueue = new Map<number, FrameRequestCallback>();
+      const canceledRafs: number[] = [];
+      let nextRafId = 1;
+      const installControlledRaf = () => {
+        const rafStub = ((cb: FrameRequestCallback) => {
+          const id = nextRafId++;
+          rafQueue.set(id, cb);
+          return id;
+        }) as typeof requestAnimationFrame;
+        const cancelStub = ((id: number) => {
+          canceledRafs.push(id);
+          rafQueue.delete(id);
+        }) as typeof cancelAnimationFrame;
+        globalThis.requestAnimationFrame = rafStub;
+        globalThis.cancelAnimationFrame = cancelStub;
+        window.requestAnimationFrame = rafStub as unknown as typeof window.requestAnimationFrame;
+        window.cancelAnimationFrame = cancelStub as unknown as typeof window.cancelAnimationFrame;
+      };
+      installControlledRaf();
+
+      const modal = new IonZoomModal();
+      const hi = makeSpectrum();
+      const civ = makePartnerSpectrum();
+
+      try {
+        modal.open(makeZoomContext(hi, [hi, civ]));
+        // Drain open() rAF
+        for (const [id, cb] of [...rafQueue.entries()]) {
+          rafQueue.delete(id);
+          cb(0);
+        }
+
+        const refitBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="refit-voigt"]')!;
+        const initialRefitHtml = refitBtn.innerHTML;
+
+        // Start refit, then close() before the scheduled rAF fires
+        refitBtn.click();
+        assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), true);
+        assert.match(refitBtn.textContent ?? '', /Refitting/);
+        assert.equal(rafQueue.size, 1);
+
+        modal.close({ silent: true });
+        assert.equal(canceledRafs.length, 1);
+        assert.equal(rafQueue.size, 0);
+        assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
+        assert.equal(refitBtn.innerHTML, initialRefitHtml);
+
+        // Reopen and run a complete refit: must restore original HTML, never stale "Refitting…"
+        modal.open(makeZoomContext(hi, [hi, civ]));
+        for (const [id, cb] of [...rafQueue.entries()]) {
+          rafQueue.delete(id);
+          cb(0);
+        }
+        assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
+        assert.equal(refitBtn.innerHTML, initialRefitHtml);
+
+        refitBtn.click();
+        assert.equal(rafQueue.size, 1);
+        for (const [id, cb] of [...rafQueue.entries()]) {
+          rafQueue.delete(id);
+          cb(0);
+        }
+        assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
+        assert.equal(refitBtn.innerHTML, initialRefitHtml);
+
+        // Fallback when requestAnimationFrame is unavailable
+        (globalThis as Record<string, unknown>).requestAnimationFrame = undefined;
+        refitBtn.click();
+        assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
+        assert.equal(refitBtn.innerHTML, initialRefitHtml);
+        installControlledRaf();
+
+        // Descending velocity grid in updateHoverHud must not collapse negative vSpan to 1e-6
+        const descV = new Float32Array([200, 100, 0, -100, -200]);
+        const descF = new Float32Array([1.0, 0.8, 0.4, 0.7, 1.0]);
+        const descSpec = makeSpectrum({ velocity: descV, intrinsic: descF, noisy: descF, voigtFit: descF });
+        modal.update(makeZoomContext(descSpec));
+        (modal as unknown as { updateHoverHud: (v: number) => void }).updateHoverHud(0);
+        const hudText = modal.el.querySelector('[data-slot="hud"]')?.textContent ?? '';
+        assert.match(hudText, /F = 0\.400/);
+
+        // update() clears caliperKinematicsSS when switching ions
+        (modal as unknown as { caliperKinematicsSS: unknown }).caliperKinematicsSS = { dummy: true };
+        modal.update(makeZoomContext(civ, [hi, civ]));
+        assert.equal((modal as unknown as { caliperKinematicsSS: unknown }).caliperKinematicsSS, null);
+
+        // exportCsv() catches URL.createObjectURL failures cleanly
+        Object.defineProperty(URL, 'createObjectURL', {
+          configurable: true,
+          value: () => {
+            throw new Error('blob blocked');
+          },
+        });
+        assert.doesNotThrow(() => {
+          modal.el.querySelector<HTMLButtonElement>('[data-action="export-csv"]')?.click();
+        });
+
+        // syncThermalDecompWithRust() clears its 5s abort timer immediately on close() even if fetch never settles
+        const clearedTimers = new Set<unknown>();
+        let thermalTimerId: unknown = null;
+        window.setTimeout = ((fn: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+          const id = origSetTimeout.call(window, fn, ms, ...args);
+          if (ms === 5000) thermalTimerId = id;
+          return id;
+        }) as unknown as typeof window.setTimeout;
+        window.clearTimeout = ((id?: unknown) => {
+          if (id !== undefined && id !== null) clearedTimers.add(id);
+          return origClearTimeout.call(window, id as Parameters<typeof origClearTimeout>[0]);
+        }) as unknown as typeof window.clearTimeout;
+        globalThis.fetch = (() => new Promise<Response>(() => {})) as typeof fetch;
+
+        modal.open(makeZoomContext(hi, [hi, civ]));
+        modal.el.querySelector<HTMLButtonElement>('[data-zoom-view="thermal"]')?.click();
+        assert.notEqual(thermalTimerId, null);
+        modal.close({ silent: true });
+        assert.equal(clearedTimers.has(thermalTimerId), true);
+      } finally {
+        modal.destroy();
+        globalThis.requestAnimationFrame = origRaf;
+        globalThis.cancelAnimationFrame = origCancelRaf;
+        window.requestAnimationFrame = origWinRaf;
+        window.cancelAnimationFrame = origWinCancelRaf;
+        window.setTimeout = origSetTimeout;
+        window.clearTimeout = origClearTimeout;
+        globalThis.fetch = origFetch;
+        Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: origCreateObjectURL });
         restoreCanvas();
       }
     });

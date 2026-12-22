@@ -2522,6 +2522,7 @@ export class IonZoomModal {
   private revokeTimers = new Map<number, string>();
   private openRafId: number | null = null;
   private refitRafId: number | null = null;
+  private refitBtnOrigHtml: string | null = null;
   private destroyed = false;
 
   private showObs = true;
@@ -2578,6 +2579,7 @@ export class IonZoomModal {
   private lastThermalLayout: ThermalCanvasLayout | null = null;
   private thermalFetchToken = 0;
   private thermalAbortCtrl: AbortController | null = null;
+  private thermalAbortTimer: number | null = null;
   private partnerFitCache = new Map<string, ThermalComponentInput[]>();
 
   private ro: ResizeObserver | null = null;
@@ -4034,6 +4036,7 @@ export class IonZoomModal {
       this.zoomRange = null;
       this.caliperWindow = null;
       this.caliperKinematics = null;
+      this.caliperKinematicsSS = null;
       this.lineOverlayPresetId = recommendedPresetForBand(ctx.spec.band);
       this.lineOverlayAnchor = 'host';
       this.lineOverlayZList = this.getHostRedshift();
@@ -4111,8 +4114,21 @@ export class IonZoomModal {
     this.tempLabelTimers.clear();
   }
 
+  private resetRefitButton(): void {
+    if (!this.refitBtn) return;
+    this.refitBtn.classList.remove('ion-zoom-btn-busy');
+    if (this.refitBtnOrigHtml !== null) {
+      this.refitBtn.innerHTML = this.refitBtnOrigHtml;
+      this.refitBtnOrigHtml = null;
+    }
+  }
+
   private cancelThermalRequest(): void {
     this.thermalFetchToken += 1;
+    if (this.thermalAbortTimer !== null) {
+      window.clearTimeout(this.thermalAbortTimer);
+      this.thermalAbortTimer = null;
+    }
     if (this.thermalAbortCtrl) {
       const ctrl = this.thermalAbortCtrl;
       this.thermalAbortCtrl = null;
@@ -4132,8 +4148,13 @@ export class IonZoomModal {
       this.openRafId = null;
     }
     if (this.refitRafId !== null) {
-      window.cancelAnimationFrame(this.refitRafId);
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.refitRafId);
+      } else {
+        window.cancelAnimationFrame(this.refitRafId);
+      }
       this.refitRafId = null;
+      this.resetRefitButton();
     }
     this.pointerMoveScheduler?.cancel();
     this.sliderDrawScheduler?.cancel();
@@ -5097,12 +5118,13 @@ export class IonZoomModal {
     if (this.destroyed || !this.openState || !this.context || this.refitRafId !== null) return;
     uisfx.play('ray');
     this.refitBtn.classList.add('ion-zoom-btn-busy');
-    const origHtml = this.refitBtn.innerHTML;
+    if (this.refitBtnOrigHtml === null) {
+      this.refitBtnOrigHtml = this.refitBtn.innerHTML;
+    }
     this.refitBtn.innerHTML = '<span>Refitting…</span>';
     this.beginAsyncTask('refit', 'Refitting Voigt profile…');
 
-    this.refitRafId = requestAnimationFrame(() => {
-      this.refitRafId = null;
+    const runRefit = (): void => {
       try {
         if (this.destroyed || !this.openState || !this.context) return;
         const t0 = performance.now();
@@ -5176,11 +5198,19 @@ export class IonZoomModal {
         this.syncHeaderAndTable();
         this.draw();
       } finally {
-        this.refitBtn.classList.remove('ion-zoom-btn-busy');
-        this.refitBtn.innerHTML = origHtml;
+        this.resetRefitButton();
         this.endAsyncTask('refit');
       }
-    });
+    };
+
+    if (typeof requestAnimationFrame === 'function') {
+      this.refitRafId = requestAnimationFrame(() => {
+        this.refitRafId = null;
+        runRefit();
+      });
+    } else {
+      runRefit();
+    }
   }
 
   private formatImpactForContext(): string {
@@ -5452,7 +5482,7 @@ export class IonZoomModal {
 
     const vSpan = v[n - 1] - v[0];
     if (!Number.isFinite(vSpan)) return;
-    const frac = (vKms - v[0]) / Math.max(1e-6, vSpan);
+    const frac = Math.abs(vSpan) > 1e-6 ? (vKms - v[0]) / vSpan : 0;
     const idx = Math.max(0, Math.min(n - 1, Math.round(frac * (n - 1))));
     const fObsRaw = spec.noisy.length === n ? spec.noisy[idx] : spec.intrinsic[idx];
     const fObs = finiteOr(fObsRaw, 1);
@@ -5890,7 +5920,13 @@ export class IonZoomModal {
     const token = this.thermalFetchToken;
     const controller = new AbortController();
     this.thermalAbortCtrl = controller;
-    const timer = window.setTimeout(() => controller.abort(), 5000);
+    const timer = window.setTimeout(() => {
+      if (this.thermalAbortTimer === timer) {
+        this.thermalAbortTimer = null;
+      }
+      controller.abort();
+    }, 5000);
+    this.thermalAbortTimer = timer;
     const payload = {
       pairs: matches.map((m) => ({
         ion_light: this.thermalLightLabel,
@@ -5970,6 +6006,9 @@ export class IonZoomModal {
       })
       .finally(() => {
         window.clearTimeout(timer);
+        if (this.thermalAbortTimer === timer) {
+          this.thermalAbortTimer = null;
+        }
         if (this.thermalAbortCtrl === controller) {
           this.thermalAbortCtrl = null;
         }
@@ -8764,9 +8803,10 @@ export class IonZoomModal {
 
     if (typeof URL === 'undefined' || typeof URL.createObjectURL !== 'function') return;
     const blob = new Blob([rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
+    let url: string | null = null;
     let a: HTMLAnchorElement | null = null;
     try {
+      url = URL.createObjectURL(blob);
       a = document.createElement('a');
       const safeObj = state.activeObject.id.replace(/[^a-zA-Z0-9_-]/g, '_');
       const safeIon = spec.ionId.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -8779,7 +8819,7 @@ export class IonZoomModal {
       // Ignore download errors in headless environments
     } finally {
       a?.remove();
-      this.scheduleRevokeUrl(url, 1000);
+      if (url) this.scheduleRevokeUrl(url, 1000);
     }
   }
 
