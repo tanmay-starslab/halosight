@@ -1,4 +1,4 @@
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { copyTextToClipboard, triggerBlobDownload } from '../lib/exportUtils';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
@@ -6,6 +6,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
@@ -211,6 +212,97 @@ export interface CosmicRaysModalOptions {
 }
 
 const STYLE_ID = 'cgs-cosmic-rays-modal-styles';
+const KAPPA_MIN = 28.0;
+const KAPPA_MAX = 30.0;
+const EPS_MIN = 0.0;
+const EPS_MAX = 0.30;
+const SFR_MIN = 0.05;
+const SFR_MAX = 300.0;
+const LOG_SFR_MIN = -1.30;
+const LOG_SFR_MAX = 2.48;
+const VALID_TRANSPORT_MODES = new Set<CrTransportMode>(['combined', 'diffusion', 'streaming']);
+const VALID_CR_TABS = new Set<CrTabId>(['support', 'calorimetry', 'instability', 'spectrum']);
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.max(min, Math.min(max, val));
+}
+
+function isTransportMode(val: unknown): val is CrTransportMode {
+  return typeof val === 'string' && VALID_TRANSPORT_MODES.has(val as CrTransportMode);
+}
+
+function isCrTabId(val: unknown): val is CrTabId {
+  return typeof val === 'string' && VALID_CR_TABS.has(val as CrTabId);
+}
+
+function fmtFixed(val: number | null | undefined, digits = 2, fallback = 'N/A'): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return val.toFixed(digits);
+}
+
+function fmtPct(val: number | null | undefined, digits = 0, fallback = 'N/A'): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return `${(val * 100).toFixed(digits)}%`;
+}
+
+function fmtExp(val: number | null | undefined, digits = 2, fallback = 'N/A'): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return val.toExponential(digits);
+}
+
+function fmtTimescale(myr: number | null | undefined, subGyrDigits = 0): string {
+  if (typeof myr !== 'number' || !Number.isFinite(myr) || myr < 0) return 'N/A';
+  return myr >= 1000 ? `${(myr / 1000).toFixed(2)} Gyr` : `${myr.toFixed(subGyrDigits)} Myr`;
+}
+
+function finiteMinMax(values: readonly number[]): [number, number] | null {
+  let min = Infinity;
+  let max = -Infinity;
+  for (let i = 0; i < values.length; i += 1) {
+    const v = values[i];
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    if (v < min) min = v;
+    if (v > max) max = v;
+  }
+  return min <= max ? [min, max] : null;
+}
+
+function findNearestShell(shells: readonly CrRadialShell[], targetR: number): CrRadialShell | null {
+  let best: CrRadialShell | null = null;
+  let bestDist = Infinity;
+  for (let i = 0; i < shells.length; i += 1) {
+    const cur = shells[i];
+    if (!cur || typeof cur.r_kpc !== 'number' || !Number.isFinite(cur.r_kpc)) continue;
+    const dist = Math.abs(cur.r_kpc - targetR);
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = cur;
+    }
+  }
+  return best;
+}
+
+function isRecord(val: unknown): val is Record<string, unknown> {
+  return typeof val === 'object' && val !== null;
+}
+
+function isValidTransportResult(data: unknown): data is CosmicRayTransportResult {
+  if (!isRecord(data)) return false;
+  if (!isRecord(data.summary) || !isRecord(data.calorimetry)) return false;
+  return (
+    Array.isArray(data.shells) &&
+    Array.isArray(data.ion_profile) &&
+    Array.isArray(data.ion_summaries) &&
+    Array.isArray(data.spectrum) &&
+    Array.isArray(data.calorimetry.fermi_galaxies) &&
+    Array.isArray(data.calorimetry.sfr_locus)
+  );
+}
+
+function isAbortError(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'AbortError';
+}
 
 const FALLBACK_PRESETS: Array<{ id: string; name: string; sfr: number; logK: number; eps: number; mode: CrTransportMode }> = [
   { id: 'fire2_m12i', name: 'FIRE-2 MW-Mass CR Halo (m12i)', sfr: 2.5, logK: 29.48, eps: 0.1, mode: 'combined' },
@@ -626,8 +718,8 @@ function ensureCosmicRaysStyles(): void {
   document.head.appendChild(style);
 }
 
-function fmtSciHtml(val: number, digits = 2): string {
-  if (!Number.isFinite(val)) return 'N/A';
+function fmtSciHtml(val: number | null | undefined, digits = 2): string {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return 'N/A';
   if (val === 0) return '0';
   const abs = Math.abs(val);
   if (abs >= 0.01 && abs < 1e4) {
@@ -640,6 +732,7 @@ function fmtSciHtml(val: number, digits = 2): string {
 }
 
 function isLightTheme(): boolean {
+  if (typeof document === 'undefined' || !document.documentElement) return false;
   return document.documentElement.getAttribute('data-theme') === 'light';
 }
 
@@ -671,7 +764,10 @@ export class CosmicRaysModal {
   private result: CosmicRayTransportResult | null = null;
   private latexCache = '';
   private fetchSeq = 0;
+  private openSeq = 0;
   private debounceTimer: number | null = null;
+  private themeRafId: number | null = null;
+  private disposed = false;
 
   private presetSelectEl!: HTMLSelectElement;
   private kappaSliderEl!: HTMLInputElement;
@@ -687,6 +783,9 @@ export class CosmicRaysModal {
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private listenerAbortCtrl: AbortController | null = null;
+  private _unbindBackdropClick: (() => void) | null = null;
   private unsubStore: (() => void) | null = null;
 
   constructor(private opts: CosmicRaysModalOptions = {}) {
@@ -698,8 +797,18 @@ export class CosmicRaysModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openState && changed.has('theme')) {
-        requestAnimationFrame(() => this.redrawCanvas());
+      if (this.openState && !this.disposed && changed.has('theme')) {
+        if (this.themeRafId !== null && typeof cancelAnimationFrame === 'function') {
+          cancelAnimationFrame(this.themeRafId);
+        }
+        if (typeof requestAnimationFrame === 'function') {
+          this.themeRafId = requestAnimationFrame(() => {
+            this.themeRafId = null;
+            if (this.openState && !this.disposed) this.redrawCanvas();
+          });
+        } else {
+          this.redrawCanvas();
+        }
       }
     });
   }
@@ -709,19 +818,39 @@ export class CosmicRaysModal {
   }
 
   open(initialTab?: CrTabId): void {
+    if (this.disposed) return;
+    const prevTab = this.activeTab;
+    if (initialTab && isCrTabId(initialTab)) this.activeTab = initialTab;
     this.el.setAttribute('aria-hidden', 'false');
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (initialTab) this.activeTab = initialTab;
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
+    if (this.openState) {
+      this.attachResizeObserver();
+      this._bindRovingTablists();
+      if (this.activeTab !== prevTab) {
+        this.syncTabButtons();
+        this.renderSidebar();
+        this.redrawCanvas();
+      }
+      return;
+    }
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
     uisfx.play('popover-open');
     this.attachResizeObserver();
     this.syncTabButtons();
-    void this.loadBenchmarksIfNeeded().then(() => {
-      if (this.openState) return this.runCompute();
-    });
-      this._bindRovingTablists();
+    this._bindRovingTablists();
+    const seq = ++this.openSeq;
+    void this.loadBenchmarksIfNeeded()
+      .then(() => {
+        if (this.openState && !this.disposed && seq === this.openSeq) {
+          return this.runCompute();
+        }
+        return undefined;
+      })
+      .catch(() => {
+        // loadBenchmarksIfNeeded and runCompute handle their own errors
+      });
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -731,21 +860,29 @@ export class CosmicRaysModal {
     this.openState = false;
     this.cancelPendingRequests();
     this.detachResizeObserver();
-    this.el.classList.remove('open');
-    this.el.setAttribute('aria-hidden', 'true');
+    this.el?.classList?.remove?.('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
-    this.opts.onClose?.();
+    this.opts?.onClose?.();
   }
 
   destroy(): void {
+    this.disposed = true;
     this._unbindRovingTablists();
     this.openState = false;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.cancelPendingRequests();
     this.detachResizeObserver();
+    this.listenerAbortCtrl?.abort();
+    this.listenerAbortCtrl = null;
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el?.classList?.remove?.('open');
+    this.el?.setAttribute?.('aria-hidden', 'true');
+    this.el?.remove?.();
   }
 
   dispose(): void {
@@ -757,11 +894,18 @@ export class CosmicRaysModal {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    if (this.themeRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.themeRafId);
+      this.themeRafId = null;
+    }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.benchAbortCtrl?.abort();
     this.benchAbortCtrl = null;
-    this.fetchSeq += 1;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
+    this.fetchSeq = (this.fetchSeq ?? 0) + 1;
+    this.openSeq = (this.openSeq ?? 0) + 1;
   }
 
   private attachResizeObserver(): void {
@@ -827,9 +971,9 @@ export class CosmicRaysModal {
           >
             <span class="cr-ctrl-label">Transport</span>
             <div class="cr-seg" role="group" aria-label="Transport Mode">
-              <button type="button" class="cr-seg-btn active" data-mode="combined" data-cursor="pointer">Combined</button>
-              <button type="button" class="cr-seg-btn" data-mode="diffusion" data-cursor="pointer">Diffusion</button>
-              <button type="button" class="cr-seg-btn" data-mode="streaming" data-cursor="pointer">Streaming</button>
+              <button type="button" class="cr-seg-btn active" data-mode="combined" data-cursor="pointer" aria-pressed="true">Combined</button>
+              <button type="button" class="cr-seg-btn" data-mode="diffusion" data-cursor="pointer" aria-pressed="false">Diffusion</button>
+              <button type="button" class="cr-seg-btn" data-mode="streaming" data-cursor="pointer" aria-pressed="false">Streaming</button>
             </div>
           </div>
 
@@ -864,7 +1008,7 @@ export class CosmicRaysModal {
           >
             <label class="cr-ctrl-label" for="cr-sfr-slider">SFR</label>
             <div class="cr-slider-wrap">
-              <input id="cr-sfr-slider" type="range" class="cr-slider" data-slot="sfr" min="-1.30" max="2.48" step="0.02" value="0.40" aria-label="Star formation rate log10 SFR" />
+              <input id="cr-sfr-slider" type="range" class="cr-slider" data-slot="sfr" min="-1.30" max="2.48" step="0.02" value="0.40" aria-label="Star formation rate log10 SFR" aria-valuetext="2.50 Msun/yr" />
               <span class="cr-val-chip" data-slot="sfr-val">2.50</span>
             </div>
           </div>
@@ -872,40 +1016,48 @@ export class CosmicRaysModal {
 
         <div class="cr-tabs-bar" role="tablist" aria-label="Cosmic Ray Analysis Tabs">
           <button
+            id="cr-tab-support"
             type="button"
             class="cr-tab-btn active"
             role="tab" tabindex="0"
             aria-selected="true"
+            aria-controls="cr-tabpanel"
             data-tab="support"
             data-cursor="pointer"
             data-tip-title="Radial Pressure Support"
             data-tip="Compare P(CR)(r), P(th)(r), and P(CR)/P(th) across Diffusion, Alfvén Streaming, and Combined transport."
           >${formatMathHtml('$P_{\\rm CR}/P_{\\rm th}$ Radial Support & Streaming vs Diffusion')}</button>
           <button
+            id="cr-tab-calorimetry"
             type="button"
             class="cr-tab-btn"
             role="tab" tabindex="-1"
             aria-selected="false"
+            aria-controls="cr-tabpanel"
             data-tab="calorimetry"
             data-cursor="pointer"
             data-tip-title="Fermi-LAT and CTA Calorimetry"
             data-tip="Hadronic pi0 -> 2 gamma luminosity L_gamma(0.1-100 GeV) vs SFR benchmarked against 10 Fermi-LAT SF galaxies and CTA."
           >${formatMathHtml('Fermi-LAT $L_\\gamma$–SFR Calorimetry')}</button>
           <button
+            id="cr-tab-instability"
             type="button"
             class="cr-tab-btn"
             role="tab" tabindex="-1"
             aria-selected="false"
+            aria-controls="cr-tabpanel"
             data-tab="instability"
             data-cursor="pointer"
             data-tip-title="Thermal Instability and Ion Shift"
             data-tip="Evaluate CR precipitation suppression (t(cool)/t(ff))CR and predicted Mg II, C IV, and O VI covering fraction boosts."
           >${formatMathHtml('CR-Modified $t_{\\rm cool}/t_{\\rm ff}$ & Ion Phase Shift')}</button>
           <button
+            id="cr-tab-spectrum"
             type="button"
             class="cr-tab-btn"
             role="tab" tabindex="-1"
             aria-selected="false"
+            aria-controls="cr-tabpanel"
             data-tab="spectrum"
             data-cursor="pointer"
             data-tip-title="CR Spectrum and Timescales"
@@ -913,7 +1065,7 @@ export class CosmicRaysModal {
           >${formatMathHtml('CR Spectrum & Timescales ($\\tau_{\\rm had}, \\tau_{\\rm Coul}, \\tau_{\\rm diff}$)')}</button>
         </div>
 
-        <div class="cr-body">
+        <div id="cr-tabpanel" class="cr-body" role="tabpanel" aria-labelledby="cr-tab-support">
           <div class="cr-canvas-pane">
             <div class="cr-canvas-host">
               <canvas role="img" class="cr-canvas" data-slot="canvas" data-cursor="crosshair" aria-label="Cosmic Rays diagnostic plot"></canvas>
@@ -942,128 +1094,196 @@ export class CosmicRaysModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.listenerAbortCtrl?.abort();
+    const signal = (this.listenerAbortCtrl = new AbortController()).signal;
+    this._unbindBackdropClick?.();
+    this._unbindBackdropClick = bindBackdropClickGuard(this.el, () => this.close());
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
-      this.close();
-    });
+    this.el.querySelector('[data-action="close"]')?.addEventListener(
+      'click',
+      () => {
+        this.close();
+      },
+      { signal },
+    );
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset.tab as CrTabId;
-        if (next === this.activeTab) return;
-        uisfx.play('click');
-        this.activeTab = next;
-        this.syncTabButtons();
-        this.renderSidebar();
-        this.redrawCanvas();
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          const next = btn.dataset.tab;
+          if (!isCrTabId(next) || next === this.activeTab) return;
+          uisfx.play('click');
+          this.activeTab = next;
+          this.syncTabButtons();
+          this.renderSidebar();
+          this.redrawCanvas();
+        },
+        { signal },
+      );
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const next = btn.dataset.mode as CrTransportMode;
-        if (next === this.transportMode) return;
-        uisfx.play('select');
-        this.transportMode = next;
-        this.syncModeButtons();
-        this.scheduleCompute();
-      });
+      btn.addEventListener(
+        'click',
+        () => {
+          const next = btn.dataset.mode;
+          if (!isTransportMode(next) || next === this.transportMode) return;
+          uisfx.play('select');
+          this.transportMode = next;
+          this.syncModeButtons();
+          this.scheduleCompute();
+        },
+        { signal },
+      );
     });
 
-    this.presetSelectEl.addEventListener('change', () => {
-      uisfx.play('select');
-      this.presetId = this.presetSelectEl.value;
-      const matched = this.presets.find((p) => p.id === this.presetId);
-      if (matched) {
-        this.log10Kappa = matched.log10_kappa_par;
-        this.epsilonCr = matched.epsilon_cr;
-        this.sfrMsunYr = matched.sfr_msun_yr;
-        this.transportMode = matched.transport_mode;
-        this.syncSlidersFromState();
-        this.syncModeButtons();
-      } else {
-        const fb = FALLBACK_PRESETS.find((p) => p.id === this.presetId);
-        if (fb) {
-          this.log10Kappa = fb.logK;
-          this.epsilonCr = fb.eps;
-          this.sfrMsunYr = fb.sfr;
-          this.transportMode = fb.mode;
+    this.presetSelectEl?.addEventListener(
+      'change',
+      () => {
+        uisfx.play('select');
+        this.presetId = this.presetSelectEl.value || 'active';
+        const matched = this.presets.find((p) => p.id === this.presetId);
+        if (matched) {
+          this.log10Kappa = clampFinite(matched.log10_kappa_par, KAPPA_MIN, KAPPA_MAX, this.log10Kappa);
+          this.epsilonCr = clampFinite(matched.epsilon_cr, EPS_MIN, EPS_MAX, this.epsilonCr);
+          this.sfrMsunYr = clampFinite(matched.sfr_msun_yr, SFR_MIN, SFR_MAX, this.sfrMsunYr);
+          if (isTransportMode(matched.transport_mode)) {
+            this.transportMode = matched.transport_mode;
+          }
           this.syncSlidersFromState();
           this.syncModeButtons();
+        } else {
+          const fb = FALLBACK_PRESETS.find((p) => p.id === this.presetId);
+          if (fb) {
+            this.log10Kappa = fb.logK;
+            this.epsilonCr = fb.eps;
+            this.sfrMsunYr = fb.sfr;
+            this.transportMode = fb.mode;
+            this.syncSlidersFromState();
+            this.syncModeButtons();
+          }
         }
-      }
-      void this.runCompute();
-    });
+        void this.runCompute();
+      },
+      { signal },
+    );
 
-    this.kappaSliderEl.addEventListener('input', () => {
-      this.log10Kappa = Number(this.kappaSliderEl.value);
-      this.kappaValEl.textContent = this.log10Kappa.toFixed(2);
-      this.scheduleCompute();
-    });
+    this.kappaSliderEl?.addEventListener(
+      'input',
+      () => {
+        const raw = this.kappaSliderEl.value.trim();
+        const parsed = Number(raw);
+        if (!raw || !Number.isFinite(parsed)) return;
+        this.log10Kappa = clampFinite(parsed, KAPPA_MIN, KAPPA_MAX, this.log10Kappa);
+        if (this.kappaValEl) this.kappaValEl.textContent = this.log10Kappa.toFixed(2);
+        this.scheduleCompute();
+      },
+      { signal },
+    );
 
-    this.epsSliderEl.addEventListener('input', () => {
-      this.epsilonCr = Number(this.epsSliderEl.value);
-      this.epsValEl.textContent = this.epsilonCr.toFixed(2);
-      this.scheduleCompute();
-    });
+    this.epsSliderEl?.addEventListener(
+      'input',
+      () => {
+        const raw = this.epsSliderEl.value.trim();
+        const parsed = Number(raw);
+        if (!raw || !Number.isFinite(parsed)) return;
+        this.epsilonCr = clampFinite(parsed, EPS_MIN, EPS_MAX, this.epsilonCr);
+        if (this.epsValEl) this.epsValEl.textContent = this.epsilonCr.toFixed(2);
+        this.scheduleCompute();
+      },
+      { signal },
+    );
 
-    this.sfrSliderEl.addEventListener('input', () => {
-      const logSfr = Number(this.sfrSliderEl.value);
-      this.sfrMsunYr = Math.pow(10, logSfr);
-      this.sfrValEl.textContent = this.sfrMsunYr >= 10 ? this.sfrMsunYr.toFixed(1) : this.sfrMsunYr.toFixed(2);
-      this.scheduleCompute();
-    });
+    this.sfrSliderEl?.addEventListener(
+      'input',
+      () => {
+        const raw = this.sfrSliderEl.value.trim();
+        const parsed = Number(raw);
+        if (!raw || !Number.isFinite(parsed)) return;
+        const logSfr = clampFinite(parsed, LOG_SFR_MIN, LOG_SFR_MAX, Math.log10(clampFinite(this.sfrMsunYr, SFR_MIN, SFR_MAX, 2.5)));
+        this.sfrMsunYr = clampFinite(Math.pow(10, logSfr), SFR_MIN, SFR_MAX, this.sfrMsunYr);
+        const label = this.sfrMsunYr >= 10 ? this.sfrMsunYr.toFixed(1) : this.sfrMsunYr.toFixed(2);
+        if (this.sfrValEl) this.sfrValEl.textContent = label;
+        this.sfrSliderEl.setAttribute('aria-valuetext', `${label} Msun/yr`);
+        this.scheduleCompute();
+      },
+      { signal },
+    );
   }
 
   private syncTabButtons(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (btn) => btn.dataset.tab === this.activeTab,
+    );
+    const panel = this.el.querySelector<HTMLElement>('#cr-tabpanel');
+    if (panel) {
+      panel.setAttribute('aria-labelledby', `cr-tab-${this.activeTab}`);
+    }
   }
 
   private syncModeButtons(): void {
     this.el.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.mode === this.transportMode);
+      const active = btn.dataset.mode === this.transportMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
     });
   }
 
   private syncSlidersFromState(): void {
-    this.kappaSliderEl.value = this.log10Kappa.toFixed(2);
-    this.kappaValEl.textContent = this.log10Kappa.toFixed(2);
-    this.epsSliderEl.value = this.epsilonCr.toFixed(2);
-    this.epsValEl.textContent = this.epsilonCr.toFixed(2);
-    const logSfr = Math.log10(Math.max(0.05, Math.min(300, this.sfrMsunYr)));
-    this.sfrSliderEl.value = logSfr.toFixed(2);
-    this.sfrValEl.textContent = this.sfrMsunYr >= 10 ? this.sfrMsunYr.toFixed(1) : this.sfrMsunYr.toFixed(2);
+    this.log10Kappa = clampFinite(this.log10Kappa, KAPPA_MIN, KAPPA_MAX, 29.48);
+    this.epsilonCr = clampFinite(this.epsilonCr, EPS_MIN, EPS_MAX, 0.1);
+    this.sfrMsunYr = clampFinite(this.sfrMsunYr, SFR_MIN, SFR_MAX, 2.5);
+    if (this.kappaSliderEl) this.kappaSliderEl.value = this.log10Kappa.toFixed(2);
+    if (this.kappaValEl) this.kappaValEl.textContent = this.log10Kappa.toFixed(2);
+    if (this.epsSliderEl) this.epsSliderEl.value = this.epsilonCr.toFixed(2);
+    if (this.epsValEl) this.epsValEl.textContent = this.epsilonCr.toFixed(2);
+    const logSfr = clampFinite(Math.log10(this.sfrMsunYr), LOG_SFR_MIN, LOG_SFR_MAX, 0.4);
+    const sfrLabel = this.sfrMsunYr >= 10 ? this.sfrMsunYr.toFixed(1) : this.sfrMsunYr.toFixed(2);
+    if (this.sfrSliderEl) {
+      this.sfrSliderEl.value = logSfr.toFixed(2);
+      this.sfrSliderEl.setAttribute('aria-valuetext', `${sfrLabel} Msun/yr`);
+    }
+    if (this.sfrValEl) this.sfrValEl.textContent = sfrLabel;
   }
 
   private scheduleCompute(): void {
+    if (this.disposed) return;
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
     }
     this.debounceTimer = window.setTimeout(() => {
       this.debounceTimer = null;
-      void this.runCompute();
+      if (!this.disposed && this.openState) {
+        void this.runCompute();
+      }
     }, 65);
   }
 
   private async loadBenchmarksIfNeeded(): Promise<void> {
-    if (this.presets.length > 0) return;
+    if (this.disposed || this.presets.length > 0) return;
     this.benchAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
     try {
       const res = await fetch(`${API_BASE}/api/cr/benchmarks`, { signal: ctrl.signal });
       if (!res.ok) return;
-      const data = (await res.json()) as { presets?: CrHaloPresetSpec[] };
-      if (ctrl.signal.aborted) return;
-      if (Array.isArray(data.presets) && data.presets.length > 0) {
-        this.presets = data.presets;
-        this.presetSelectEl.innerHTML =
-          this.presets.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('') +
-          `<option value="active">Active Loaded Snapshot</option>`;
-        this.presetSelectEl.value = this.presetId;
+      const data = (await res.json()) as { presets?: unknown };
+      if (ctrl.signal.aborted || this.disposed) return;
+      if (Array.isArray(data?.presets)) {
+        const valid = data.presets.filter(
+          (p): p is CrHaloPresetSpec => isRecord(p) && typeof p.id === 'string' && typeof p.name === 'string',
+        );
+        if (valid.length > 0 && this.presetSelectEl) {
+          this.presets = valid;
+          this.presetSelectEl.innerHTML =
+            this.presets.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('') +
+            `<option value="active">Active Loaded Snapshot</option>`;
+          const hasCurrent = Array.from(this.presetSelectEl.options ?? []).some((o) => o.value === this.presetId);
+          this.presetSelectEl.value = hasCurrent ? this.presetId : 'active';
+          if (!hasCurrent) this.presetId = 'active';
+        }
       }
     } catch {
       // fallback options already present
@@ -1073,11 +1293,16 @@ export class CosmicRaysModal {
   }
 
   private async runCompute(): Promise<void> {
+    if (this.disposed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.fetchSeq;
-    this.statusPillEl.textContent = 'Solving BVP...';
+    const safeKappa = clampFinite(this.log10Kappa, KAPPA_MIN, KAPPA_MAX, 29.48);
+    const safeEps = clampFinite(this.epsilonCr, EPS_MIN, EPS_MAX, 0.1);
+    const safeSfr = clampFinite(this.sfrMsunYr, SFR_MIN, SFR_MAX, 2.5);
+    const safeMode: CrTransportMode = isTransportMode(this.transportMode) ? this.transportMode : 'combined';
+    if (this.statusPillEl) this.statusPillEl.textContent = 'Solving BVP...';
     try {
       const resp = await fetch(`${API_BASE}/api/cr/transport`, {
         method: 'POST',
@@ -1085,27 +1310,33 @@ export class CosmicRaysModal {
         signal: ctrl.signal,
         body: JSON.stringify({
           preset: this.presetId,
-          transport_mode: this.transportMode,
-          log10_kappa_par: this.log10Kappa,
-          epsilon_cr: this.epsilonCr,
-          sfr_msun_yr: this.sfrMsunYr,
+          transport_mode: safeMode,
+          log10_kappa_par: safeKappa,
+          epsilon_cr: safeEps,
+          sfr_msun_yr: safeSfr,
         }),
       });
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
-      const data = (await resp.json()) as CosmicRayTransportResult;
-      if (ctrl.signal.aborted || seq !== this.fetchSeq) return;
+      const data: unknown = await resp.json();
+      if (ctrl.signal.aborted || this.disposed || seq !== this.fetchSeq) return;
+      if (!isValidTransportResult(data)) {
+        throw new Error('Invalid Cosmic Ray transport response');
+      }
       this.result = data;
       this.latexCache = '';
-      this.statusPillEl.textContent = `${data.summary.dominant_support_regime}\u2003${data.elapsed_ms.toFixed(1)} ms`;
+      if (this.statusPillEl) {
+        const regime = typeof data.summary.dominant_support_regime === 'string' ? data.summary.dominant_support_regime : 'Ready';
+        this.statusPillEl.textContent = `${regime}\u2003${fmtFixed(data.elapsed_ms, 1)} ms`;
+      }
       this.renderSidebar();
       this.redrawCanvas();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.fetchSeq) return;
-      const errMsg = err instanceof Error ? err.message : String(err);
-      this.statusPillEl.textContent = 'Server Error';
-      this.captionEl.textContent = `Failed to run Cosmic Ray solver: ${errMsg}`;
+      if (ctrl.signal.aborted || this.disposed || isAbortError(err) || seq !== this.fetchSeq) return;
+      const errMsg = (err instanceof Error ? err.message : String(err)) || 'Unknown error';
+      if (this.statusPillEl) this.statusPillEl.textContent = 'Server Error';
+      if (this.captionEl) this.captionEl.textContent = `Failed to run Cosmic Ray solver: ${errMsg}`;
       if (!this.result && this.sidePaneEl) {
         this.sidePaneEl.innerHTML = `<div class="cr-section-box" role="alert">Failed to run Cosmic Ray solver: ${escapeHtml(errMsg)}</div>`;
       }
@@ -1115,37 +1346,59 @@ export class CosmicRaysModal {
   }
 
   private async triggerExport(format: 'csv' | 'latex', copyOnly = false): Promise<void> {
-    if (!this.result) return;
+    if (!this.result || this.disposed) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
+    const sourceResult = this.result;
     try {
       const resp = await fetch(`${API_BASE}/api/cr/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ format, result: this.result }),
+        signal: ctrl.signal,
+        body: JSON.stringify({ format, result: sourceResult }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const text = await resp.text();
+      if (ctrl.signal.aborted || this.disposed) return;
+      if (!text) throw new Error('Empty export payload');
       if (format === 'latex') {
         this.latexCache = text;
-        const pre = this.sidePaneEl.querySelector<HTMLElement>('[data-slot="latex-preview"]');
+        const pre = this.sidePaneEl?.querySelector<HTMLElement>('[data-slot="latex-preview"]');
         if (pre) pre.textContent = text;
       }
       if (copyOnly) {
-        await navigator.clipboard?.writeText(text).catch(() => {});
-        this.opts.onNotify?.('Copied ApJ LaTeX table', 'Cosmic Ray non-thermal profile deluxetable*');
+        const copied = await copyTextToClipboard(text);
+        if (ctrl.signal.aborted || this.disposed) return;
+        if (copied) {
+          this.opts?.onNotify?.('Copied ApJ LaTeX table', 'Cosmic Ray non-thermal profile deluxetable*');
+        } else {
+          this.opts?.onNotify?.('Copy failed', 'Clipboard unavailable');
+        }
         return;
       }
       const blob = new Blob([text], { type: format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8' });
-      triggerBlobDownload(blob, format === 'csv' ? `halosight_cosmic_rays_${this.result.source_id}.csv` : `halosight_cosmic_rays_${this.result.source_id}.tex`);
-      this.opts.onNotify?.(
+      triggerBlobDownload(
+        blob,
+        format === 'csv'
+          ? `halosight_cosmic_rays_${sourceResult.source_id}.csv`
+          : `halosight_cosmic_rays_${sourceResult.source_id}.tex`,
+      );
+      this.opts?.onNotify?.(
         format === 'csv' ? 'Exported Cosmic Ray CSV' : 'Exported ApJ LaTeX Table',
-        this.result.source_label,
+        sourceResult.source_label,
       );
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if (ctrl.signal.aborted || this.disposed || isAbortError(err)) return;
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.opts?.onNotify?.('Export failed', errMsg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderSidebar(): void {
+    if (!this.sidePaneEl) return;
     const r = this.result;
     if (!r) {
       this.sidePaneEl.innerHTML = renderSkeletonCardStack({
@@ -1159,44 +1412,47 @@ export class CosmicRaysModal {
       return;
     }
 
+    const shells = Array.isArray(r.shells) ? r.shells : [];
+    const summary = r.summary;
+
     if (this.activeTab === 'support') {
       const targetRadii = [1, 5, 10, 30, 50, 100, 200];
-      const rows = targetRadii
+      const rowList = targetRadii
         .map((tr) => {
-          const s = r.shells.reduce((best, cur) =>
-            Math.abs(cur.r_kpc - tr) < Math.abs(best.r_kpc - tr) ? cur : best,
-          );
+          const s = findNearestShell(shells, tr);
+          if (!s) return '';
           return `
             <tr>
-              <td>${s.r_kpc.toFixed(s.r_kpc < 10 ? 1 : 0)} kpc</td>
-              <td>${s.p_cr_over_p_th.toFixed(2)}</td>
-              <td>${s.cs_eff_kms.toFixed(0)}</td>
-              <td>${s.v_alfven_kms.toFixed(0)}</td>
+              <td>${fmtFixed(s.r_kpc, s.r_kpc < 10 ? 1 : 0)} kpc</td>
+              <td>${fmtFixed(s.p_cr_over_p_th, 2)}</td>
+              <td>${fmtFixed(s.cs_eff_kms, 0)}</td>
+              <td>${fmtFixed(s.v_alfven_kms, 0)}</td>
             </tr>
           `;
         })
-        .join('');
+        .filter(Boolean);
+      const rows = rowList.length > 0 ? rowList.join('') : '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);">No shell data</td></tr>';
 
       this.sidePaneEl.innerHTML = `
         <div class="cr-kpi-grid">
           <div class="cr-kpi" data-tip-title="Peak Pressure Support Ratio" data-tip="Maximum CR-to-thermal pressure ratio across 0.5 to 300 kpc.">
             <div class="cr-kpi-label">${formatMathHtml('Peak $P_{\\rm CR}/P_{\\rm th}$')}</div>
-            <div class="cr-kpi-value">${r.summary.peak_pcr_over_pth.toFixed(2)}</div>
-            <div class="cr-kpi-sub">at r = ${r.summary.r_peak_ratio_kpc.toFixed(1)} kpc</div>
+            <div class="cr-kpi-value">${fmtFixed(summary.peak_pcr_over_pth, 2)}</div>
+            <div class="cr-kpi-sub">at r = ${fmtFixed(summary.r_peak_ratio_kpc, 1)} kpc</div>
           </div>
           <div class="cr-kpi" data-tip-title="Mid-CGM CR Support" data-tip="CR-to-thermal pressure ratio at r = 50 kpc.">
             <div class="cr-kpi-label">${formatMathHtml('$P_{\\rm CR}/P_{\\rm th}$ (50 kpc)')}</div>
-            <div class="cr-kpi-value">${r.summary.pcr_over_pth_at_50kpc.toFixed(2)}</div>
-            <div class="cr-kpi-sub">${formatMathHtml('$c_{s,{\\rm eff}}/c_{s,{\\rm th}}$')} = ${r.summary.cs_boost_at_50kpc.toFixed(2)}x</div>
+            <div class="cr-kpi-value">${fmtFixed(summary.pcr_over_pth_at_50kpc, 2)}</div>
+            <div class="cr-kpi-sub">${formatMathHtml('$c_{s,{\\rm eff}}/c_{s,{\\rm th}}$')} = ${fmtFixed(summary.cs_boost_at_50kpc, 2)}x</div>
           </div>
           <div class="cr-kpi" data-tip-title="SN CR Injection Luminosity" data-tip="Total mechanical supernova energy injected into relativistic cosmic rays.">
             <div class="cr-kpi-label">${formatMathHtml('$\\dot{E}_{\\rm CR}$')}</div>
-            <div class="cr-kpi-value">${fmtSciHtml(r.summary.e_dot_cr_erg_s)}</div>
+            <div class="cr-kpi-value">${fmtSciHtml(summary.e_dot_cr_erg_s)}</div>
             <div class="cr-kpi-sub">${formatMathHtml('erg s$^{-1}$')}</div>
           </div>
           <div class="cr-kpi" data-tip-title="Alfvén Wave Heating" data-tip="Volume-integrated Alfvén wave damping heating Gamma_A = |v_A dot grad(P_CR)|.">
             <div class="cr-kpi-label">\u222b ${formatMathHtml('$\\Gamma_A\\,dV$')}</div>
-            <div class="cr-kpi-value">${fmtSciHtml(r.summary.total_alfven_heating_erg_s)}</div>
+            <div class="cr-kpi-value">${fmtSciHtml(summary.total_alfven_heating_erg_s)}</div>
             <div class="cr-kpi-sub">${formatMathHtml('erg s$^{-1}$')}</div>
           </div>
         </div>
@@ -1204,10 +1460,10 @@ export class CosmicRaysModal {
         <div class="cr-section-box">
           <div class="cr-section-head">
             <span>Halo Support Regime</span>
-            <span class="cr-verdict-pill">${escapeHtml(r.summary.dominant_support_regime)}</span>
+            <span class="cr-verdict-pill">${escapeHtml(summary.dominant_support_regime ?? 'N/A')}</span>
           </div>
           <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.45;">
-            Mode: <strong>${escapeHtml(r.transport_label)}</strong>\u2003${formatMathHtml(`$R_{200c} = ${r.r200c_kpc.toFixed(0)}$ kpc\u2003$B_0 = ${r.b0_ug.toFixed(1)}\\,\\mu\\mathrm{G}$\u2003$v_{\\rm adv,0} = ${r.v_adv0_kms.toFixed(0)}$ km/s.`)}
+            Mode: <strong>${escapeHtml(r.transport_label ?? 'N/A')}</strong>\u2003${formatMathHtml(`$R_{200c} = ${fmtFixed(r.r200c_kpc, 0)}$ kpc\u2003$B_0 = ${fmtFixed(r.b0_ug, 1)}\\,\\mu\\mathrm{G}$\u2003$v_{\\rm adv,0} = ${fmtFixed(r.v_adv0_kms, 0)}$ km/s.`)}
           </div>
         </div>
 
@@ -1228,14 +1484,15 @@ export class CosmicRaysModal {
       `;
     } else if (this.activeTab === 'calorimetry') {
       const c = r.calorimetry;
-      const galRows = c.fermi_galaxies
+      const fermiGalaxies = Array.isArray(c.fermi_galaxies) ? c.fermi_galaxies : [];
+      const galRows = fermiGalaxies
         .map(
           (g) => `
           <tr>
-            <td>${escapeHtml(g.name)}${g.has_agn_contrib ? ' *' : ''}</td>
-            <td>${g.sfr_msun_yr >= 10 ? g.sfr_msun_yr.toFixed(0) : g.sfr_msun_yr.toFixed(2)}</td>
+            <td>${escapeHtml(g.name ?? 'Unknown')}${g.has_agn_contrib ? ' *' : ''}</td>
+            <td>${fmtFixed(g.sfr_msun_yr, g.sfr_msun_yr >= 10 ? 0 : 2)}</td>
             <td>${fmtSciHtml(g.l_gamma_erg_s, 1)}</td>
-            <td>${(g.f_cal_approx * 100).toFixed(0)}%</td>
+            <td>${fmtPct(g.f_cal_approx, 0)}</td>
           </tr>
         `,
         )
@@ -1250,17 +1507,17 @@ export class CosmicRaysModal {
           </div>
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('Calorimetric $f_{\\rm cal}$')}</div>
-            <div class="cr-kpi-value">${(c.f_cal * 100).toFixed(1)}%</div>
-            <div class="cr-kpi-sub">Disk ${(c.f_cal_disk * 100).toFixed(1)}%\u2003Halo ${(c.f_cal_halo * 100).toFixed(1)}%</div>
+            <div class="cr-kpi-value">${fmtPct(c.f_cal, 1)}</div>
+            <div class="cr-kpi-sub">Disk ${fmtPct(c.f_cal_disk, 1)}\u2003Halo ${fmtPct(c.f_cal_halo, 1)}</div>
           </div>
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('$L_{\\rm synch}$ (1.4 GHz)')}</div>
             <div class="cr-kpi-value">${fmtSciHtml(c.l_synch_1p4ghz_erg_s)}</div>
-            <div class="cr-kpi-sub">${formatMathHtml('$U_B/U_{\\rm rad}$')} = ${c.synch_to_ic_ratio.toFixed(2)}</div>
+            <div class="cr-kpi-sub">${formatMathHtml('$U_B/U_{\\rm rad}$')} = ${fmtFixed(c.synch_to_ic_ratio, 2)}</div>
           </div>
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('$\\Sigma_{\\rm gas}$')}</div>
-            <div class="cr-kpi-value">${c.sigma_gas_msun_pc2 >= 100 ? c.sigma_gas_msun_pc2.toFixed(0) : c.sigma_gas_msun_pc2.toFixed(1)}</div>
+            <div class="cr-kpi-value">${fmtFixed(c.sigma_gas_msun_pc2, c.sigma_gas_msun_pc2 >= 100 ? 0 : 1)}</div>
             <div class="cr-kpi-sub">${formatMathHtml('$M_\\odot\\,{\\rm pc}^{-2}$')}</div>
           </div>
         </div>
@@ -1268,7 +1525,7 @@ export class CosmicRaysModal {
         <div class="cr-section-box">
           <div class="cr-section-head">
             <span>Calorimetry Regime</span>
-            <span class="cr-verdict-pill">${escapeHtml(c.regime_label)}</span>
+            <span class="cr-verdict-pill">${escapeHtml(c.regime_label ?? 'N/A')}</span>
           </div>
           <div style="font-size:11px;color:var(--text-secondary);line-height:1.45;">
             Calorimetric ceiling ${formatMathHtml('$L_{\\gamma,{\\rm cal}}$')} = ${fmtSciHtml(c.l_gamma_cal_erg_s)} erg s<sup>\u22121</sup>\u2003Inverse Compton ${formatMathHtml('$L_{\\rm IC}$')} = ${fmtSciHtml(c.l_ic_erg_s)} erg s<sup>\u22121</sup>.
@@ -1276,7 +1533,7 @@ export class CosmicRaysModal {
         </div>
 
         <div class="cr-section-box">
-          <div class="cr-section-head"><span>Fermi-LAT Catalog (10 Galaxies)</span></div>
+          <div class="cr-section-head"><span>Fermi-LAT Catalog (${fermiGalaxies.length} Galaxies)</span></div>
           <table class="cr-table">
             <thead>
               <tr>
@@ -1294,44 +1551,47 @@ export class CosmicRaysModal {
         </div>
       `;
     } else if (this.activeTab === 'instability') {
-      const ionCards = r.ion_summaries
-        .map(
-          (ion) => `
+      const ionSummaries = Array.isArray(r.ion_summaries) ? r.ion_summaries : [];
+      const ionCards = ionSummaries
+        .map((ion) => {
+          const dFcPrefix = Number.isFinite(ion.delta_fc_inner) && ion.delta_fc_inner >= 0 ? '+' : '';
+          const dLogNPrefix = Number.isFinite(ion.delta_log_n_dex) && ion.delta_log_n_dex >= 0 ? '+' : '';
+          return `
           <div class="cr-ion-card">
             <div class="cr-ion-row">
-              <strong>${escapeHtml(ion.label)} ${formatMathHtml(`($\\log N > ${ion.threshold_log_n.toFixed(1)}$)`)}</strong>
-              <span class="cr-ion-boost">${ion.delta_fc_inner >= 0 ? '+' : ''}${(ion.delta_fc_inner * 100).toFixed(1)}% ${formatMathHtml('$f_c$')}</span>
+              <strong>${escapeHtml(ion.label ?? 'Ion')} ${formatMathHtml(`($\\log N > ${fmtFixed(ion.threshold_log_n, 1)}$)`)}</strong>
+              <span class="cr-ion-boost">${dFcPrefix}${fmtPct(ion.delta_fc_inner, 1)} ${formatMathHtml('$f_c$')}</span>
             </div>
             <div class="cr-ion-row" style="margin-top:3px;color:var(--text-secondary);font-size:11px;">
-              <span>Thermal: ${(ion.fc_inner_th * 100).toFixed(0)}% \u2192 CR: ${(ion.fc_inner_cr * 100).toFixed(0)}%</span>
-              <span>${formatMathHtml(`$\\Delta\\log N = ${ion.delta_log_n_dex >= 0 ? '+' : ''}${ion.delta_log_n_dex.toFixed(2)}$ dex`)}</span>
+              <span>Thermal: ${fmtPct(ion.fc_inner_th, 0)} \u2192 CR: ${fmtPct(ion.fc_inner_cr, 0)}</span>
+              <span>${formatMathHtml(`$\\Delta\\log N = ${dLogNPrefix}${fmtFixed(ion.delta_log_n_dex, 2)}$ dex`)}</span>
             </div>
             <div style="margin-top:2px;font-size:10px;color:var(--text-muted);">
-              COS-Halos observed inner CGM: ${(ion.cos_halos_fc_lo * 100).toFixed(0)}% to ${(ion.cos_halos_fc_hi * 100).toFixed(0)}%
+              COS-Halos observed inner CGM: ${fmtPct(ion.cos_halos_fc_lo, 0)} to ${fmtPct(ion.cos_halos_fc_hi, 0)}
             </div>
           </div>
-        `,
-        )
+        `;
+        })
         .join('');
 
       this.sidePaneEl.innerHTML = `
         <div class="cr-kpi-grid">
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('Min $(t_{\\rm cool}/t_{\\rm ff})_{\\rm th}$')}</div>
-            <div class="cr-kpi-value">${r.summary.min_tcool_tff_th.toFixed(1)}</div>
+            <div class="cr-kpi-value">${fmtFixed(summary.min_tcool_tff_th, 1)}</div>
             <div class="cr-kpi-sub">Thermal-only baseline</div>
           </div>
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('Min $(t_{\\rm cool}/t_{\\rm ff})_{\\rm CR}$')}</div>
-            <div class="cr-kpi-value">${r.summary.min_tcool_tff_cr.toFixed(1)}</div>
-            <div class="cr-kpi-sub">${r.summary.precipitation_suppressed ? 'Precipitation suppressed' : 'Modified buoyancy'}</div>
+            <div class="cr-kpi-value">${fmtFixed(summary.min_tcool_tff_cr, 1)}</div>
+            <div class="cr-kpi-sub">${summary.precipitation_suppressed ? 'Precipitation suppressed' : 'Modified buoyancy'}</div>
           </div>
         </div>
 
         <div class="cr-section-box">
           <div class="cr-section-head">
             <span>Thermal Instability Verdict</span>
-            <span class="cr-verdict-pill">${r.summary.precipitation_suppressed ? 'CR Stabilized' : r.epsilon_cr <= 1e-6 ? 'Thermal Only' : 'Partially Cushioned'}</span>
+            <span class="cr-verdict-pill">${summary.precipitation_suppressed ? 'CR Stabilized' : Number.isFinite(r.epsilon_cr) && r.epsilon_cr <= 1e-6 ? 'Thermal Only' : 'Partially Cushioned'}</span>
           </div>
           <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.45;">
             ${formatMathHtml('Non-thermal $P_{\\rm CR}$ cushions isobaric perturbations by $(1 + (\\gamma_{\\rm CR}/\\gamma_{\\rm th})(P_{\\rm CR}/P_{\\rm th}))$ and supports cool photoionized gas against gravity (Ji+20; Butsky+20/23).')}
@@ -1340,37 +1600,35 @@ export class CosmicRaysModal {
 
         <div class="cr-section-box">
           <div class="cr-section-head"><span>CGM Ion Phase Shifts (${formatMathHtml('$b \\le 0.5\\,R_{\\rm vir}$')})</span></div>
-          ${ionCards}
+          ${ionCards || '<div style="font-size:11px;color:var(--text-muted);">No ion phase data</div>'}
         </div>
       `;
     } else {
-      const s10 = r.shells.reduce((best, cur) =>
-        Math.abs(cur.r_kpc - 10.0) < Math.abs(best.r_kpc - 10.0) ? cur : best,
-      );
+      const s10 = findNearestShell(shells, 10.0);
       const preview =
         this.latexCache ||
-        `% Click "Download ApJ LaTeX" or "Copy LaTeX" to generate deluxetable*\n% Source: ${r.source_label}\n% f_cal = ${r.summary.f_cal.toFixed(3)}\u2003L_gamma = ${r.summary.l_gamma_erg_s.toExponential(2)} erg/s`;
+        `% Click "Download ApJ LaTeX" or "Copy LaTeX" to generate deluxetable*\n% Source: ${r.source_label ?? 'N/A'}\n% f_cal = ${fmtFixed(summary.f_cal, 3)}\u2003L_gamma = ${fmtExp(summary.l_gamma_erg_s, 2)} erg/s`;
 
       this.sidePaneEl.innerHTML = `
         <div class="cr-kpi-grid">
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('$\\tau_{\\rm had}$ (10 kpc)')}</div>
-            <div class="cr-kpi-value">${s10.tau_had_myr >= 1000 ? `${(s10.tau_had_myr / 1000).toFixed(2)} Gyr` : `${s10.tau_had_myr.toFixed(0)} Myr`}</div>
+            <div class="cr-kpi-value">${fmtTimescale(s10?.tau_had_myr, 0)}</div>
             <div class="cr-kpi-sub">${formatMathHtml('$\\Lambda_{\\rm had} = 5.86\\times 10^{-16} n_{\\rm H} e_{\\rm CR}$')}</div>
           </div>
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('$\\tau_{\\rm Coul}$ (10 kpc)')}</div>
-            <div class="cr-kpi-value">${s10.tau_coul_myr >= 1000 ? `${(s10.tau_coul_myr / 1000).toFixed(2)} Gyr` : `${s10.tau_coul_myr.toFixed(0)} Myr`}</div>
+            <div class="cr-kpi-value">${fmtTimescale(s10?.tau_coul_myr, 0)}</div>
             <div class="cr-kpi-sub">${formatMathHtml('$\\Lambda_{\\rm Coul} = 1.65\\times 10^{-16} n_e e_{\\rm CR}$')}</div>
           </div>
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('$\\tau_{\\rm diff}$ (10 kpc)')}</div>
-            <div class="cr-kpi-value">${s10.tau_diff_myr >= 1000 ? `${(s10.tau_diff_myr / 1000).toFixed(2)} Gyr` : `${s10.tau_diff_myr.toFixed(1)} Myr`}</div>
+            <div class="cr-kpi-value">${fmtTimescale(s10?.tau_diff_myr, 1)}</div>
             <div class="cr-kpi-sub">${formatMathHtml('$r^2 / (2\\kappa_{\\rm eff})$')}</div>
           </div>
           <div class="cr-kpi">
             <div class="cr-kpi-label">${formatMathHtml('$\\tau_{\\rm stream}$ (10 kpc)')}</div>
-            <div class="cr-kpi-value">${s10.tau_stream_myr >= 1000 ? `${(s10.tau_stream_myr / 1000).toFixed(2)} Gyr` : `${s10.tau_stream_myr.toFixed(0)} Myr`}</div>
+            <div class="cr-kpi-value">${fmtTimescale(s10?.tau_stream_myr, 0)}</div>
             <div class="cr-kpi-sub">${formatMathHtml('$r / v_A$')}</div>
           </div>
         </div>
@@ -1379,10 +1637,10 @@ export class CosmicRaysModal {
           <div class="cr-section-head"><span>Halo Energy Loss Budget</span></div>
           <table class="cr-table">
             <tbody>
-              <tr><td>Hadronic Loss</td><td>${fmtSciHtml(r.summary.total_hadronic_loss_erg_s)} erg/s</td></tr>
-              <tr><td>Coulomb Loss</td><td>${fmtSciHtml(r.summary.total_coulomb_loss_erg_s)} erg/s</td></tr>
-              <tr><td>Alfvén Wave Heating</td><td>${fmtSciHtml(r.summary.total_alfven_heating_erg_s)} erg/s</td></tr>
-              <tr><td>Injected SN CR Power</td><td>${fmtSciHtml(r.summary.e_dot_cr_erg_s)} erg/s</td></tr>
+              <tr><td>Hadronic Loss</td><td>${fmtSciHtml(summary.total_hadronic_loss_erg_s)} erg/s</td></tr>
+              <tr><td>Coulomb Loss</td><td>${fmtSciHtml(summary.total_coulomb_loss_erg_s)} erg/s</td></tr>
+              <tr><td>Alfvén Wave Heating</td><td>${fmtSciHtml(summary.total_alfven_heating_erg_s)} erg/s</td></tr>
+              <tr><td>Injected SN CR Power</td><td>${fmtSciHtml(summary.e_dot_cr_erg_s)} erg/s</td></tr>
             </tbody>
           </table>
         </div>
@@ -1415,12 +1673,12 @@ export class CosmicRaysModal {
 
   private redrawCanvas(): void {
     const r = this.result;
-    const host = this.canvasEl.parentElement;
-    if (!host) return;
+    const host = this.canvasEl?.parentElement;
+    if (!host || !this.canvasEl) return;
     const rect = host.getBoundingClientRect();
-    const cssW = Math.max(320, Math.floor(rect.width));
-    const cssH = Math.max(260, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const cssW = Math.max(320, Math.floor(Number.isFinite(rect.width) ? rect.width : 0));
+    const cssH = Math.max(260, Math.floor(Number.isFinite(rect.height) ? rect.height : 0));
+    const dpr = Math.min(typeof window !== 'undefined' && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio || 1 : 1, 2);
 
     this.canvasEl.width = Math.floor(cssW * dpr);
     this.canvasEl.height = Math.floor(cssH * dpr);
@@ -1442,28 +1700,36 @@ export class CosmicRaysModal {
 
     if (this.activeTab === 'support') {
       this.drawSupportTab(ctx, cssW, cssH, r, th);
-      this.captionEl.innerHTML = `
-        <span>${formatMathHtml('Left: Spherical radial $P_{\\rm CR}(r)$, $P_{\\rm th}(r)$, and $P_B(r)$ profiles. Right: $P_{\\rm CR}/P_{\\rm th}$ across Combined, Diffusion, and Alfvén Streaming modes.')}</span>
-        <span>${escapeHtml(r.source_label)}</span>
-      `;
+      if (this.captionEl) {
+        this.captionEl.innerHTML = `
+          <span>${formatMathHtml('Left: Spherical radial $P_{\\rm CR}(r)$, $P_{\\rm th}(r)$, and $P_B(r)$ profiles. Right: $P_{\\rm CR}/P_{\\rm th}$ across Combined, Diffusion, and Alfvén Streaming modes.')}</span>
+          <span>${escapeHtml(r.source_label ?? 'N/A')}</span>
+        `;
+      }
     } else if (this.activeTab === 'calorimetry') {
       this.drawCalorimetryTab(ctx, cssW, cssH, r, th);
-      this.captionEl.innerHTML = `
-        <span>${formatMathHtml('Log–log $L_\\gamma$ (0.1–100 GeV) vs SFR with calorimetric limit ($f_{\\rm cal} = 1$), 10 Fermi-LAT SF galaxies, CTA 50h sensitivity, and live model star.')}</span>
-        <span>${formatMathHtml(`$f_{\\rm cal} = ${(r.calorimetry.f_cal * 100).toFixed(1)}\\%$`)}</span>
-      `;
+      if (this.captionEl) {
+        this.captionEl.innerHTML = `
+          <span>${formatMathHtml('Log–log $L_\\gamma$ (0.1–100 GeV) vs SFR with calorimetric limit ($f_{\\rm cal} = 1$), 10 Fermi-LAT SF galaxies, CTA 50h sensitivity, and live model star.')}</span>
+          <span>${formatMathHtml(`$f_{\\rm cal} = ${fmtPct(r.calorimetry.f_cal, 1)}$`)}</span>
+        `;
+      }
     } else if (this.activeTab === 'instability') {
       this.drawInstabilityTab(ctx, cssW, cssH, r, th);
-      this.captionEl.innerHTML = `
-        <span>${formatMathHtml('Left: Thermal-only vs CR-supported $t_{\\rm cool}/t_{\\rm ff}(r)$ (Voit+15 precipitation zone shaded). Right: CGM covering fraction boost for Mg II, C IV, and O VI.')}</span>
-        <span>Ji+20, Butsky+20/23</span>
-      `;
+      if (this.captionEl) {
+        this.captionEl.innerHTML = `
+          <span>${formatMathHtml('Left: Thermal-only vs CR-supported $t_{\\rm cool}/t_{\\rm ff}(r)$ (Voit+15 precipitation zone shaded). Right: CGM covering fraction boost for Mg II, C IV, and O VI.')}</span>
+          <span>Ji+20, Butsky+20/23</span>
+        `;
+      }
     } else {
       this.drawSpectrumTimescalesTab(ctx, cssW, cssH, r, th);
-      this.captionEl.innerHTML = `
-        <span>${formatMathHtml('Left: Steady-state CR proton $E^2 dN/dE$ (0.1 GeV to 100 TeV) vs local ISM reference. Right: Radial $\\tau_{\\rm had}, \\tau_{\\rm Coul}, \\tau_{\\rm diff}, \\tau_{\\rm stream}$ timescales.')}</span>
-        <span>Guo &amp; Oh 2008, Hopkins+21</span>
-      `;
+      if (this.captionEl) {
+        this.captionEl.innerHTML = `
+          <span>${formatMathHtml('Left: Steady-state CR proton $E^2 dN/dE$ (0.1 GeV to 100 TeV) vs local ISM reference. Right: Radial $\\tau_{\\rm had}, \\tau_{\\rm Coul}, \\tau_{\\rm diff}, \\tau_{\\rm stream}$ timescales.')}</span>
+          <span>Guo &amp; Oh 2008, Hopkins+21</span>
+        `;
+      }
     }
   }
 
@@ -1481,7 +1747,11 @@ export class CosmicRaysModal {
     ctx.strokeStyle = th.axis;
     ctx.lineWidth = 1;
     ctx.beginPath();
-    ctx.roundRect(x, y, w, h, 8);
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(x, y, w, h, 8);
+    } else {
+      ctx.rect(x, y, w, h);
+    }
     ctx.fill();
     ctx.stroke();
 
@@ -1504,13 +1774,19 @@ export class CosmicRaysModal {
     yLabel: string,
     th: PlotTheme,
   ): { toX: (v: number) => number; toY: (v: number) => number } {
+    const xSpan = xMaxLog - xMinLog;
+    const ySpan = yMaxLog - yMinLog;
+    const safeXSpan = Number.isFinite(xSpan) && xSpan > 0 ? xSpan : 1;
+    const safeYSpan = Number.isFinite(ySpan) && ySpan > 0 ? ySpan : 1;
     const toX = (v: number) => {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return Number.NaN;
       const lv = Math.log10(Math.max(v, 1e-40));
-      return px + ((lv - xMinLog) / (xMaxLog - xMinLog)) * pw;
+      return px + ((lv - xMinLog) / safeXSpan) * pw;
     };
     const toY = (v: number) => {
+      if (typeof v !== 'number' || !Number.isFinite(v)) return Number.NaN;
       const lv = Math.log10(Math.max(v, 1e-40));
-      return py + ph - ((lv - yMinLog) / (yMaxLog - yMinLog)) * ph;
+      return py + ph - ((lv - yMinLog) / safeYSpan) * ph;
     };
 
     ctx.save();
@@ -1522,7 +1798,7 @@ export class CosmicRaysModal {
     const xStart = Math.ceil(xMinLog);
     const xEnd = Math.floor(xMaxLog);
     for (let e = xStart; e <= xEnd; e++) {
-      const gx = px + ((e - xMinLog) / (xMaxLog - xMinLog)) * pw;
+      const gx = px + ((e - xMinLog) / safeXSpan) * pw;
       ctx.beginPath();
       ctx.moveTo(gx, py);
       ctx.lineTo(gx, py + ph);
@@ -1537,7 +1813,7 @@ export class CosmicRaysModal {
     const yEnd = Math.floor(yMaxLog);
     const yStep = yEnd - yStart > 7 ? 2 : 1;
     for (let e = yStart; e <= yEnd; e += yStep) {
-      const gy = py + ph - ((e - yMinLog) / (yMaxLog - yMinLog)) * ph;
+      const gy = py + ph - ((e - yMinLog) / safeYSpan) * ph;
       ctx.beginPath();
       ctx.moveTo(px, gy);
       ctx.lineTo(px + pw, gy);
@@ -1609,7 +1885,11 @@ export class CosmicRaysModal {
     ctx.strokeStyle = th.axis;
     ctx.lineWidth = 0.8;
     ctx.beginPath();
-    ctx.roundRect(x, y, boxW, boxH, 6);
+    if (typeof ctx.roundRect === 'function') {
+      ctx.roundRect(x, y, boxW, boxH, 6);
+    } else {
+      ctx.rect(x, y, boxW, boxH);
+    }
     ctx.fill();
     ctx.stroke();
 
@@ -1651,10 +1931,13 @@ export class CosmicRaysModal {
     const lph = panelH - 76;
 
     const pVals = r.shells.flatMap((s) =>
-      [s.p_th_cgs, s.p_cr_combined_cgs, s.p_cr_diffusion_cgs, s.p_b_cgs].filter((v) => v > 1e-22),
+      [s.p_th_cgs, s.p_cr_combined_cgs, s.p_cr_diffusion_cgs, s.p_b_cgs].filter(
+        (v) => typeof v === 'number' && Number.isFinite(v) && v > 1e-22,
+      ),
     );
-    const pMinLog = Math.max(-18, Math.floor(Math.log10(Math.min(...pVals, 1e-16))) - 0.5);
-    const pMaxLog = Math.min(-8, Math.ceil(Math.log10(Math.max(...pVals, 1e-11))) + 0.5);
+    const pRange = finiteMinMax(pVals);
+    const pMinLog = Math.max(-18, Math.floor(Math.log10(pRange ? Math.min(pRange[0], 1e-16) : 1e-16)) - 0.5);
+    const pMaxLog = Math.min(-8, Math.ceil(Math.log10(pRange ? Math.max(pRange[1], 1e-11) : 1e-11)) + 0.5);
 
     const leftAxes = this.drawLogAxes(
       ctx,
@@ -1857,12 +2140,22 @@ export class CosmicRaysModal {
 
     ctx.font = `500 10.5px ${UI_SANS}`;
     for (const g of cal.fermi_galaxies) {
+      if (
+        !Number.isFinite(g.sfr_msun_yr) ||
+        g.sfr_msun_yr <= 0 ||
+        !Number.isFinite(g.l_gamma_erg_s) ||
+        g.l_gamma_erg_s <= 0
+      ) {
+        continue;
+      }
+      const sfrErr = Number.isFinite(g.sfr_err_dex) ? Math.max(0, g.sfr_err_dex) : 0;
+      const lgErr = Number.isFinite(g.l_gamma_err_dex) ? Math.max(0, g.l_gamma_err_dex) : 0;
       const gx = axes.toX(g.sfr_msun_yr);
       const gy = axes.toY(g.l_gamma_erg_s);
-      const xLo = axes.toX(g.sfr_msun_yr * Math.pow(10, -g.sfr_err_dex));
-      const xHi = axes.toX(g.sfr_msun_yr * Math.pow(10, g.sfr_err_dex));
-      const yLo = axes.toY(g.l_gamma_erg_s * Math.pow(10, -g.l_gamma_err_dex));
-      const yHi = axes.toY(g.l_gamma_erg_s * Math.pow(10, g.l_gamma_err_dex));
+      const xLo = axes.toX(g.sfr_msun_yr * Math.pow(10, -sfrErr));
+      const xHi = axes.toX(g.sfr_msun_yr * Math.pow(10, sfrErr));
+      const yLo = axes.toY(g.l_gamma_erg_s * Math.pow(10, -lgErr));
+      const yHi = axes.toY(g.l_gamma_erg_s * Math.pow(10, lgErr));
 
       ctx.strokeStyle = g.has_agn_contrib ? th.magenta : th.diffusion;
       ctx.lineWidth = 1.2;
@@ -1886,7 +2179,12 @@ export class CosmicRaysModal {
     }
 
     // Highlighted live model star marker
-    if (cal.l_gamma_erg_s > 0) {
+    if (
+      Number.isFinite(cal.l_gamma_erg_s) &&
+      cal.l_gamma_erg_s > 0 &&
+      Number.isFinite(cal.sfr_msun_yr) &&
+      cal.sfr_msun_yr > 0
+    ) {
       const mx = axes.toX(cal.sfr_msun_yr);
       const my = axes.toY(Math.max(cal.l_gamma_erg_s, 1e36));
       this.drawStar(ctx, mx, my, 9.5, 4.2, th.combined, th.text);
@@ -2114,8 +2412,11 @@ export class CosmicRaysModal {
     const lpw = panelW - 72;
     const lph = panelH - 76;
 
-    const specVals = r.spectrum.flatMap((p) => [p.e2_dn_de_ev_cm3, p.local_ism_ref_ev_cm3]).filter((v) => v > 1e-8);
-    const yMax = Math.max(0.5, Math.ceil(Math.log10(Math.max(...specVals, 1.0))) + 0.5);
+    const specVals = r.spectrum
+      .flatMap((p) => [p.e2_dn_de_ev_cm3, p.local_ism_ref_ev_cm3])
+      .filter((v) => typeof v === 'number' && Number.isFinite(v) && v > 1e-8);
+    const specRange = finiteMinMax(specVals);
+    const yMax = Math.max(0.5, Math.ceil(Math.log10(specRange ? Math.max(specRange[1], 1.0) : 1.0)) + 0.5);
     const yMin = yMax - 6.0;
 
     const leftAxes = this.drawLogAxes(
