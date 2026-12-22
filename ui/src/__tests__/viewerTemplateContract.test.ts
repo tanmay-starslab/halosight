@@ -65,6 +65,11 @@ describe('3D viewer template (four portal copies)', () => {
     const cls = src.indexOf('classList.add("cgs-embedded-studio")');
     assert.ok(cls > 0 && cls < src.indexOf('mount(root, app, {', cls - 200));
   });
+
+  it('scripts/sync_portals.sh keeps the six template files through a re-sync', () => {
+    const keep = read('scripts/sync_portals.sh').match(/HALOSIGHT_KEEP=\(([\s\S]*?)^\)/m)?.[1] ?? '';
+    for (const file of [...VIEWERS, ...EDITORS]) assert.ok(keep.includes(`"${file.replace('portals/', '')}"`), file);
+  });
 });
 
 describe('cgm viewer: mode= in the address', () => {
