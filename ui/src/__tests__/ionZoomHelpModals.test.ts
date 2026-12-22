@@ -664,6 +664,12 @@ describe('IonZoomModal hardening (offline)', () => {
         window.cancelAnimationFrame = cancelStub as unknown as typeof window.cancelAnimationFrame;
       };
       installControlledRaf();
+      const drainRaf = () => {
+        for (const [id, cb] of Array.from(rafQueue.entries())) {
+          rafQueue.delete(id);
+          cb(0);
+        }
+      };
 
       const modal = new IonZoomModal();
       const hi = makeSpectrum();
@@ -671,11 +677,7 @@ describe('IonZoomModal hardening (offline)', () => {
 
       try {
         modal.open(makeZoomContext(hi, [hi, civ]));
-        // Drain open() rAF
-        for (const [id, cb] of [...rafQueue.entries()]) {
-          rafQueue.delete(id);
-          cb(0);
-        }
+        drainRaf();
 
         const refitBtn = modal.el.querySelector<HTMLButtonElement>('[data-action="refit-voigt"]')!;
         const initialRefitHtml = refitBtn.innerHTML;
@@ -694,19 +696,13 @@ describe('IonZoomModal hardening (offline)', () => {
 
         // Reopen and run a complete refit: must restore original HTML, never stale "Refitting…"
         modal.open(makeZoomContext(hi, [hi, civ]));
-        for (const [id, cb] of [...rafQueue.entries()]) {
-          rafQueue.delete(id);
-          cb(0);
-        }
+        drainRaf();
         assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
         assert.equal(refitBtn.innerHTML, initialRefitHtml);
 
         refitBtn.click();
         assert.equal(rafQueue.size, 1);
-        for (const [id, cb] of [...rafQueue.entries()]) {
-          rafQueue.delete(id);
-          cb(0);
-        }
+        drainRaf();
         assert.equal(refitBtn.classList.contains('ion-zoom-btn-busy'), false);
         assert.equal(refitBtn.innerHTML, initialRefitHtml);
 
