@@ -261,3 +261,11 @@ test('Render Studio defaults and viewer3d bridge preserve exact CGM Atlas FIRE-2
     );
   }
 });
+
+test('both viewers still refresh the star legend in legendTail (not lost behind a line comment)', () => {
+  for (const file of ['portals/cgm/js/viewer3d.js', 'portals/ism/js/viewer3d.js']) {
+    const tail = readRepoFile(file).split('function legendTail(L) {')[1]?.split('\n  function ')[0] ?? '';
+    const code = tail.replace(/\s\/\/.*$/gm, '');
+    assert.match(code, /lastMuTxt = ""; starLegend\(\);/, file);
+  }
+});

@@ -1757,7 +1757,8 @@ vec3 starAt(vec3 p, int l) {`)
       sp.style.left = Math.min(96, Math.max(4, 100 * (v - lo) / span)) + "%"; sp.textContent = (v < -1e-9 ? "−" : "") + Math.abs(+v.toFixed(1)); tk.appendChild(sp); }
     legendTail(L); }
   function legendTail(L) {
-    const stl = L.querySelector(".st"); stl.hidden = !layer.stars; L.querySelector(".off").hidden = layer.stars || !hasStars || isHydroOnlyIsm;   // no star cubes (real STARFORGE bundles are gas only): no "stars off" hint lastMuTxt = ""; starLegend();
+    /* no star cubes (real STARFORGE bundles are gas only): no "stars off" hint */
+    const stl = L.querySelector(".st"); stl.hidden = !layer.stars; L.querySelector(".off").hidden = layer.stars || !hasStars || isHydroOnlyIsm; lastMuTxt = ""; starLegend();
     /* final: with the gas layer at 0 the gas colour bar describes nothing on screen: hide it (and the legend, if stars are off too) */
     const gasOn = layer.gasMix > 0; for (const s2 of [".ttl", ".bar", ".ticks"]) L.querySelector(s2).hidden = !gasOn;
     if (!gasOn) { L.querySelector(".ends").hidden = true; L.querySelector(".off").hidden = true; if (!layer.stars) L.hidden = true; } }
