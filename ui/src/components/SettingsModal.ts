@@ -344,6 +344,11 @@ function formatDuration(sec: number | undefined): string {
   return `${h}h ${m % 60}m`;
 }
 
+function finiteNonNegative(value: unknown, fallback = 0): number {
+  const num = typeof value === 'number' ? value : Number(value);
+  return Number.isFinite(num) && num >= 0 ? num : fallback;
+}
+
 interface AiProxyTestPayload {
   ok?: boolean;
   status?: string;
@@ -2817,6 +2822,10 @@ export class SettingsModal {
       try {
         const text = await file.text();
         if (this.destroyed) return;
+        if (text.length > 5 * 1024 * 1024) {
+          this.opts.onNotify?.('Import failed', 'Settings file exceeds 5 MB limit');
+          return;
+        }
         const res = settingsStore.importJson(text);
         if (res.ok) {
           uisfx.play('select');
@@ -3594,20 +3603,28 @@ export class SettingsModal {
         });
       }
     }
+    const resetCtrl = new AbortController();
+    this.syncModesAbort = resetCtrl;
     void fetch(`${API_BASE}/api/backends/mode`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ reset: true }),
+      signal: resetCtrl.signal,
     })
       .then((resp) => {
-        if (this.destroyed) return;
+        if (resetCtrl.signal.aborted || this.destroyed) return;
         if (!resp.ok) {
           this.opts.onNotify?.('Reset locally', 'Server backend mode reset returned an error');
         }
       })
       .catch(() => {
-        if (this.destroyed) return;
+        if (resetCtrl.signal.aborted || this.destroyed) return;
         this.opts.onNotify?.('Reset locally', 'Server unreachable while resetting backend modes');
+      })
+      .finally(() => {
+        if (this.syncModesAbort === resetCtrl) {
+          this.syncModesAbort = null;
+        }
       });
   }
 
@@ -3781,8 +3798,9 @@ export class SettingsModal {
       const nativeUpstreamCount =
         pkgs.length > 0
           ? pkgs.filter((p) => p.installed && p.upstream_exec !== false).length
-          : payload.installed_packages;
-      const totalCount = pkgs.length > 0 ? pkgs.length : payload.total_packages;
+          : finiteNonNegative(payload.installed_packages, 0);
+      const totalCount =
+        pkgs.length > 0 ? pkgs.length : finiteNonNegative(payload.total_packages, 0);
       summaryEl.textContent = `${nativeUpstreamCount} / ${totalCount} Native Upstream`;
     }
   }
@@ -4093,13 +4111,13 @@ export class SettingsModal {
     const splitVal = this.el.querySelector<HTMLElement>('[data-slot="spectra-split-val"]');
     if (splitVal) splitVal.textContent = `${settings.defaultSpectraSplitPct}%`;
 
+    const expNum = Number.isFinite(settings.viewportExposure) ? settings.viewportExposure : 1;
     const expRange = this.el.querySelector<HTMLInputElement>(
       '[data-setting-range="viewportExposure"]',
     );
-    if (expRange) expRange.value = String(settings.viewportExposure);
+    if (expRange) expRange.value = String(expNum);
     const expVal = this.el.querySelector<HTMLElement>('[data-slot="viewport-exposure-val"]');
     if (expVal) {
-      const expNum = Number.isFinite(settings.viewportExposure) ? settings.viewportExposure : 1;
       expVal.textContent = `${expNum.toFixed(2)}x`;
     }
 
@@ -4242,12 +4260,11 @@ export class SettingsModal {
       setPill('chat-mode', modeLabel, chat.enabled ? 'on' : 'warn');
       setText(
         'chat-model',
-        `Model: ${chat.model || 'local-physics'}, Burst: ${chat.burst_remaining ?? 0}/${chat.burst_limit ?? 0}`,
+        `Model: ${chat.model || 'local-physics'}, Burst: ${finiteNonNegative(chat.burst_remaining, 0)}/${finiteNonNegative(chat.burst_limit, 0)}`,
       );
-      const usedRaw = Number(chat.client_daily_used ?? 0);
-      const used = Number.isFinite(usedRaw) && usedRaw >= 0 ? usedRaw : 0;
-      const limitRaw = Number(chat.client_daily_limit ?? 50);
-      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 50;
+      const used = finiteNonNegative(chat.client_daily_used, 0);
+      const limitRaw = finiteNonNegative(chat.client_daily_limit, 50);
+      const limit = limitRaw > 0 ? limitRaw : 50;
       const pct = Math.max(0, Math.min(100, Math.round((used / limit) * 100)));
       setText('chat-quota-text', `${used} / ${limit} today`);
       const fill = this.el.querySelector<HTMLElement>('[data-diag="chat-quota-fill"]');
@@ -4256,7 +4273,7 @@ export class SettingsModal {
       if (barWrap) barWrap.setAttribute('aria-valuenow', String(pct));
       setText(
         'chat-global-text',
-        `Global today: ${chat.global_daily_used ?? 0} / ${chat.global_daily_limit ?? 500}, Rate limit: ${chat.per_hour_limit ?? 60}/hr`,
+        `Global today: ${finiteNonNegative(chat.global_daily_used, 0)} / ${finiteNonNegative(chat.global_daily_limit, 500)}, Rate limit: ${finiteNonNegative(chat.per_hour_limit, 60)}/hr`,
       );
     } else {
       setPill('chat-mode', 'Local Physics', 'warn');
@@ -4314,7 +4331,7 @@ export class SettingsModal {
         typeof tel.cache_mb === 'number' && Number.isFinite(tel.cache_mb)
           ? tel.cache_mb.toFixed(1)
           : '0.0';
-      const files = tel.cache_files ?? 0;
+      const files = finiteNonNegative(tel.cache_files, 0);
       const rss =
         typeof tel.rss_mb === 'number' && Number.isFinite(tel.rss_mb)
           ? `${Math.round(tel.rss_mb)} MB`

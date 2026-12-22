@@ -595,6 +595,8 @@ describe('SettingsModal lifecycle, security hygiene, and offline hardening', () 
         document.body.appendChild(modal.el);
         modal.open('appearance');
 
+        const expRange = modal.el.querySelector<HTMLInputElement>('[data-setting-range="viewportExposure"]');
+        assert.equal(expRange?.value, '1');
         const expBadge = modal.el.querySelector('[data-slot="viewport-exposure-val"]')?.textContent ?? '';
         assert.equal(expBadge.includes('NaN'), false);
 
@@ -606,6 +608,20 @@ describe('SettingsModal lifecycle, security hygiene, and offline hardening', () 
         Object.defineProperty(importInput, 'files', {
           configurable: true,
           value: [fakeLargeFile],
+        });
+        importInput.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
+        await flushAsync();
+
+        assert.ok(notices.some(([m, s]) => m === 'Import failed' && /5 MB/i.test(s ?? '')));
+
+        notices.length = 0;
+        const fakeUnderReportedFile = {
+          size: 16,
+          text: async () => 'x'.repeat(5 * 1024 * 1024 + 1),
+        };
+        Object.defineProperty(importInput, 'files', {
+          configurable: true,
+          value: [fakeUnderReportedFile],
         });
         importInput.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
         await flushAsync();
