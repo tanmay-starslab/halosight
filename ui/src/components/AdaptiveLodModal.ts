@@ -22,6 +22,7 @@ import { iconSvg } from './IconSprite';
 import type { AdaptiveLodBrick3D, AdaptiveLodViewportState } from './Viewport3D';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { joinInlineParts, setInlineParts } from '../lib/inlineParts';
 export interface AdaptiveLodModalOptions {
@@ -212,7 +213,7 @@ function getCanvasPalette() {
 }
 
 function sampleThermalRgb(t: number, cvdSafe: boolean): [number, number, number] {
-  const u = Math.max(0, Math.min(1, t));
+  const u = Number.isFinite(t) ? Math.max(0, Math.min(1, t)) : 0;
   if (cvdSafe) {
     // Cividis-like perceptual ramp (colorblind-safe)
     const r = Math.round(255 * Math.min(1, Math.max(0, 0.02 + 0.96 * Math.pow(u, 1.35))));
@@ -703,6 +704,41 @@ function depthColor(colors: string[], rawDepth: unknown): string {
   return colors[Math.max(0, Math.min(d, colors.length - 1))];
 }
 
+function toFiniteNonNegInt(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? Math.floor(value)
+    : fallback;
+}
+
+function toPositiveFiniteOr(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+function toFiniteTuple3(
+  value: unknown,
+  fallback: [number, number, number],
+): [number, number, number] {
+  if (
+    Array.isArray(value) &&
+    value.length === 3 &&
+    typeof value[0] === 'number' &&
+    typeof value[1] === 'number' &&
+    typeof value[2] === 'number' &&
+    Number.isFinite(value[0]) &&
+    Number.isFinite(value[1]) &&
+    Number.isFinite(value[2])
+  ) {
+    return [value[0], value[1], value[2]];
+  }
+  return fallback;
+}
+
+function hotspotLabel(classification: unknown): string {
+  return typeof classification === 'string' && classification.trim()
+    ? classification.trim()
+    : 'Hotspot';
+}
+
 function parsePositiveFinite(value: unknown): number | null {
   if (value == null || typeof value === 'boolean') return null;
   if (typeof value === 'string' && value.trim() === '') return null;
@@ -766,17 +802,19 @@ export class AdaptiveLodModal {
   private streamingBtn!: HTMLButtonElement;
   private unsubStore: (() => void) | null = null;
   private listenerAbort = new AbortController();
+  private unbindBackdropClick: (() => void) | null = null;
 
   constructor(private opts: AdaptiveLodModalOptions = {}) {
     ensureStyles();
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop';
     this.el.dataset.modalId = 'adaptiveLod';
+    this.el.setAttribute('aria-hidden', 'true');
     this.renderShell();
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState || !changed || typeof changed.has !== 'function') return;
       if (changed.has('theme') || changed.has('colorblindSafe')) {
         this.redrawAllCanvases();
       }
@@ -788,7 +826,7 @@ export class AdaptiveLodModal {
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="svo-modal-card" role="dialog" aria-modal="true" aria-label="Adaptive Spatial LOD">
+      <div class="svo-modal-card" role="dialog" aria-modal="true" aria-label="Adaptive Spatial LOD" tabindex="-1">
         <div class="svo-header">
           <div class="svo-title-block">
             <div class="svo-title-row">
@@ -977,24 +1015,23 @@ export class AdaptiveLodModal {
   private bindEvents(): void {
     const signal = this.listenerAbort.signal;
 
-    this.el.addEventListener('click', (ev) => {
-      if (ev.target === this.el) {
-        this.close();
-      }
-    }, { signal });
+    this.unbindBackdropClick = bindBackdropClickGuard(this.el, () => {
+      this.close();
+    });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => {
       this.close();
     }, { signal });
 
     this.wireframeBtn.addEventListener('click', () => {
+      if (this.destroyed) return;
       this.wireframe3dEnabled = !this.wireframe3dEnabled;
       uisfx.play(this.wireframe3dEnabled ? 'toggle-on' : 'toggle-off');
       this.syncToggleButtons();
       this.pushViewportLodState(null);
       this.opts.onNotify?.(
         this.wireframe3dEnabled ? '3D SVO Brick Wireframe enabled' : '3D SVO Brick Wireframe hidden',
-        `${this.manifest?.non_empty_leaf_nodes ?? 0} active leaf bricks`,
+        `${toFiniteNonNegInt(this.manifest?.non_empty_leaf_nodes, 0)} active leaf bricks`,
       );
     }, { signal });
 
@@ -1043,7 +1080,7 @@ export class AdaptiveLodModal {
 
     this.el.querySelector<HTMLSelectElement>('[data-input="field"]')?.addEventListener('change', (ev) => {
       const sel = ev.target as HTMLSelectElement;
-      this.field = sel.value || 'nH';
+      this.field = sel.value.trim() || 'nH';
       const valEl = this.el.querySelector('[data-slot="field-val"]');
       if (valEl) valEl.textContent = this.field;
       uisfx.play('select');
@@ -1130,9 +1167,11 @@ export class AdaptiveLodModal {
       this.opts.onInspectHotspot?.(hotspot, lodState);
       this.renderHotspotsTable();
       this.redrawSliceCanvas();
+      const label = hotspotLabel(hotspot.classification);
+      const depth = toFiniteNonNegInt(hotspot.depth, 0);
       this.opts.onNotify?.(
-        `Focused ${hotspot.classification} in 3D`,
-        joinInlineParts([`r = ${safeFixed(hotspot.radius_kpc, 1)} kpc`, `L${hotspot.depth} (dx = ${safeFixed(hotspot.voxel_size_kpc, 2)} kpc)`]),
+        `Focused ${label} in 3D`,
+        joinInlineParts([`r = ${safeFixed(hotspot.radius_kpc, 1)} kpc`, `L${depth} (dx = ${safeFixed(hotspot.voxel_size_kpc, 2)} kpc)`]),
       );
     }, { signal });
   }
@@ -1146,26 +1185,38 @@ export class AdaptiveLodModal {
 
   private buildViewportLodState(focusHotspot: RefinementHotspot | null): AdaptiveLodViewportState {
     const m = this.manifest;
+    const validFocus =
+      focusHotspot &&
+      Array.isArray(focusHotspot.center_kpc) &&
+      focusHotspot.center_kpc.length === 3 &&
+      focusHotspot.center_kpc.every((v) => typeof v === 'number' && Number.isFinite(v))
+        ? {
+            node_id: focusHotspot.node_id,
+            center_kpc: [
+              focusHotspot.center_kpc[0],
+              focusHotspot.center_kpc[1],
+              focusHotspot.center_kpc[2],
+            ] as [number, number, number],
+            half_size_kpc: toPositiveFiniteOr(focusHotspot.half_size_kpc, 1.0),
+            label: `${hotspotLabel(focusHotspot.classification)} (r = ${safeFixed(focusHotspot.radius_kpc, 1)} kpc)`,
+          }
+        : null;
     return {
       wireframeEnabled: this.wireframe3dEnabled,
       progressiveStreaming: this.progressiveStreamingEnabled,
       refinementMode: this.refinementMode,
       field: this.field,
-      maxDepth: this.maxDepth,
-      brickSize: m?.brick_size ?? 16,
-      vramBudgetMb: this.vramBudgetMb,
-      beerLambertStepRefKpc: this.bricksPlan?.beer_lambert_step_ref_kpc ?? m?.finest_voxel_kpc ?? 1.0,
-      domainCenterKpc: m?.domain_center_kpc ?? [0, 0, 0],
-      domainHalfSizeKpc: m?.domain_half_size_kpc ?? 200,
-      bricks: m?.wireframe_bricks ?? [],
-      focusHotspot: focusHotspot
-        ? {
-            node_id: focusHotspot.node_id,
-            center_kpc: focusHotspot.center_kpc,
-            half_size_kpc: focusHotspot.half_size_kpc,
-            label: `${focusHotspot.classification} (r = ${safeFixed(focusHotspot.radius_kpc, 1)} kpc)`,
-          }
-        : null,
+      maxDepth: clampLodDepth(this.maxDepth),
+      brickSize: toPositiveFiniteOr(m?.brick_size, 16),
+      vramBudgetMb: clampVramBudgetMb(this.vramBudgetMb),
+      beerLambertStepRefKpc: toPositiveFiniteOr(
+        this.bricksPlan?.beer_lambert_step_ref_kpc ?? m?.finest_voxel_kpc,
+        1.0,
+      ),
+      domainCenterKpc: toFiniteTuple3(m?.domain_center_kpc, [0, 0, 0]),
+      domainHalfSizeKpc: toPositiveFiniteOr(m?.domain_half_size_kpc, 200),
+      bricks: Array.isArray(m?.wireframe_bricks) ? m.wireframe_bricks : [],
+      focusHotspot: validFocus,
     };
   }
 
@@ -1185,9 +1236,10 @@ export class AdaptiveLodModal {
 
   open(): void {
     if (this.destroyed) return;
-    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     void this.fetchManifestAndBricks();
   }
@@ -1210,6 +1262,7 @@ export class AdaptiveLodModal {
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
@@ -1259,12 +1312,16 @@ export class AdaptiveLodModal {
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const parsed = (await res.json()) as SvoManifestResponse;
+      const parsed = (await res.json()) as unknown;
       if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
-      this.manifest = parsed;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Invalid SVO manifest response');
+      }
+      const manifest = parsed as SvoManifestResponse;
+      this.manifest = manifest;
       if (
         this.selectedHotspotId !== null &&
-        (!Array.isArray(parsed.hotspots) || !parsed.hotspots.some((h) => h && h.node_id === this.selectedHotspotId))
+        (!Array.isArray(manifest.hotspots) || !manifest.hotspots.some((h) => h && h.node_id === this.selectedHotspotId))
       ) {
         this.selectedHotspotId = null;
       }
@@ -1279,7 +1336,11 @@ export class AdaptiveLodModal {
         const elapsedText = Number.isFinite(this.manifest.elapsed_ms)
           ? ` (${safeFixed(this.manifest.elapsed_ms, 1)} ms)`
           : '';
-        this.statusEl.textContent = `${this.manifest.source_label}${elapsedText}`;
+        const sourceLabel =
+          typeof this.manifest.source_label === 'string' && this.manifest.source_label.trim()
+            ? this.manifest.source_label
+            : 'SVO Ready';
+        this.statusEl.textContent = `${sourceLabel}${elapsedText}`;
       }
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
@@ -1302,8 +1363,10 @@ export class AdaptiveLodModal {
     const boxSize = Number.isFinite(st.activeObject.boxSize) ? st.activeObject.boxSize : 0;
     const hwRaw = this.manifest?.domain_half_size_kpc ?? Math.max(80, boxSize * 0.5);
     const hw = Number.isFinite(hwRaw) && hwRaw > 0 ? hwRaw : 80;
-    const bKpc = st.ray.impactB * hw * 0.7;
-    const azRad = (st.ray.azimuthDeg * Math.PI) / 180;
+    const impactB = Number.isFinite(st.ray.impactB) ? st.ray.impactB : 0;
+    const azimuthDeg = Number.isFinite(st.ray.azimuthDeg) ? st.ray.azimuthDeg : 0;
+    const bKpc = impactB * hw * 0.7;
+    const azRad = (azimuthDeg * Math.PI) / 180;
     const rayX = bKpc * Math.cos(azRad);
     const rayY = bKpc * Math.sin(azRad);
 
@@ -1344,9 +1407,12 @@ export class AdaptiveLodModal {
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const parsed = (await res.json()) as SvoBricksResponse;
+      const parsed = (await res.json()) as unknown;
       if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
-      this.bricksPlan = parsed;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('Invalid SVO bricks response');
+      }
+      this.bricksPlan = parsed as SvoBricksResponse;
       this.renderStreamStrip();
     } catch (err) {
       if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
@@ -1366,25 +1432,29 @@ export class AdaptiveLodModal {
     const gainText = base
       ? `${safeFixed(base.off_center_resolution_gain, 1)}x`
       : '1.0x';
-    const gainSub = base && base.off_center_hotspot_radius_kpc > 0
+    const gainSub = base && Number.isFinite(base.off_center_hotspot_radius_kpc) && base.off_center_hotspot_radius_kpc > 0
       ? `At r = ${safeFixed(base.off_center_hotspot_radius_kpc, 0)} kpc (${safeFixed(base.adaptive_hotspot_dx_kpc, 2)} vs ${safeFixed(base.origin_pinned_hotspot_dx_kpc, 2)} kpc)`
       : 'Uniform vs adaptive resolution';
+    const effDim = toPositiveFiniteOr(m.effective_uniform_dim, 16 * Math.pow(2, clampLodDepth(this.maxDepth)));
+    const effDimInt = Math.round(effDim);
+    const paddedBrickSize = toPositiveFiniteOr(m.padded_brick_size, 18);
+    const emptyLeafNodes = toFiniteNonNegInt(m.empty_leaf_nodes, 0);
 
     this.kpiGridEl.innerHTML = `
       <div class="svo-kpi-card">
         <div class="svo-kpi-label">${formatMathHtml('Finest Voxel $\\Delta x_{\\min}$')}</div>
         <div class="svo-kpi-val">${safeFixed(m.finest_voxel_kpc, 2)} kpc</div>
-        <div class="svo-kpi-sub">${formatMathHtml(`Effective $${m.effective_uniform_dim}^3$ grid (${m.padded_brick_size}^3 apron)`)}</div>
+        <div class="svo-kpi-sub">${formatMathHtml(`Effective $${effDimInt}^3$ grid (${Math.round(paddedBrickSize)}^3 apron)`)}</div>
       </div>
       <div class="svo-kpi-card">
         <div class="svo-kpi-label">Empty-Space Skip &amp; Speedup</div>
         <div class="svo-kpi-val">${safeFixed(m.empty_space_skip_pct, 1)}%</div>
-        <div class="svo-kpi-sub">${safeFixed(m.estimated_raymarch_speedup, 1)}x ray-march speedup (${m.empty_leaf_nodes} skipped)</div>
+        <div class="svo-kpi-sub">${safeFixed(m.estimated_raymarch_speedup, 1)}x ray-march speedup (${emptyLeafNodes} skipped)</div>
       </div>
       <div class="svo-kpi-card">
         <div class="svo-kpi-label">SVO Brick Atlas VRAM</div>
         <div class="svo-kpi-val">${safeFixed(m.total_bricks_vram_mb, 1)} MB</div>
-        <div class="svo-kpi-sub">${safeFixed(m.memory_savings_factor, 1)}x leaner than uniform ${m.effective_uniform_dim}³ (${safeFixed(m.uniform_equiv_vram_mb, 0)} MB)</div>
+        <div class="svo-kpi-sub">${safeFixed(m.memory_savings_factor, 1)}x leaner than uniform ${effDimInt}³ (${safeFixed(m.uniform_equiv_vram_mb, 0)} MB)</div>
       </div>
       <div class="svo-kpi-card">
         <div class="svo-kpi-label">Off-Center Resolution Gain</div>
@@ -1400,13 +1470,13 @@ export class AdaptiveLodModal {
     const bricks = Array.isArray(p.bricks) ? p.bricks : [];
     const sightlineCount = bricks.filter((b) => Boolean(b?.intersects_sightline)).length;
     this.streamMetricsEl.innerHTML = `
-      <span>Frustum Culled: <strong>${safeFixed(p.frustum_cull_pct, 1)}%</strong> (${p.frustum_culled_bricks}/${p.total_non_empty_bricks})</span>
+      <span>Frustum Culled: <strong>${safeFixed(p.frustum_cull_pct, 1)}%</strong> (${toFiniteNonNegInt(p.frustum_culled_bricks, 0)}/${toFiniteNonNegInt(p.total_non_empty_bricks, 0)})</span>
       <span class="svo-sep" aria-hidden="true"></span>
-      <span>Progressive Queue: <strong>${p.progressive_coarse_count}</strong> coarse + <strong>${p.fine_leaf_count}</strong> fine</span>
+      <span>Progressive Queue: <strong>${toFiniteNonNegInt(p.progressive_coarse_count, 0)}</strong> coarse + <strong>${toFiniteNonNegInt(p.fine_leaf_count, 0)}</strong> fine</span>
       <span class="svo-sep" aria-hidden="true"></span>
       <span>Sightline-Boosted: <strong>${sightlineCount}</strong></span>
       <span class="svo-sep" aria-hidden="true"></span>
-      <span>Resident VRAM: <strong>${safeFixed(p.resident_vram_mb, 2)} / ${safeFixed(p.vram_budget_mb, 0)} MB</strong> (Evictions: ${p.evicted_count})</span>
+      <span>Resident VRAM: <strong>${safeFixed(p.resident_vram_mb, 2)} / ${safeFixed(p.vram_budget_mb, 0)} MB</strong> (Evictions: ${toFiniteNonNegInt(p.evicted_count, 0)})</span>
       <span class="svo-sep" aria-hidden="true"></span>
       <span>${formatMathHtml(`Beer-Lambert $\\Delta s_{\\rm ref}$`)}: <strong>${safeFixed(p.beer_lambert_step_ref_kpc, 2)} kpc</strong></span>
     `;
@@ -1414,7 +1484,9 @@ export class AdaptiveLodModal {
 
   private renderHotspotsTable(): void {
     const m = this.manifest;
-    const hotspots = Array.isArray(m?.hotspots) ? m.hotspots.filter((h): h is RefinementHotspot => Boolean(h)) : [];
+    const hotspots = Array.isArray(m?.hotspots)
+      ? m.hotspots.filter((h): h is RefinementHotspot => Boolean(h && typeof h === 'object' && Number.isFinite(h.node_id)))
+      : [];
     if (!m || hotspots.length === 0) {
       this.hotspotTbodyEl.innerHTML = `<tr><td colspan="8" style="text-align:center;opacity:0.7;">No refined hotspots detected at current threshold. Lower Gradient Threshold to capture subtle filaments.</td></tr>`;
       return;
@@ -1424,12 +1496,13 @@ export class AdaptiveLodModal {
       .map((h, idx) => {
         const tagClass = h.is_off_center ? 'svo-pill-tag off-center' : 'svo-pill-tag';
         const isSel = this.selectedHotspotId === h.node_id;
+        const label = hotspotLabel(h.classification);
         return `
           <tr>
             <td class="mono">${idx + 1}</td>
-            <td><span class="${tagClass}">${escapeHtml(h.classification)}</span></td>
+            <td><span class="${tagClass}">${escapeHtml(label)}</span></td>
             <td class="mono">${safeFixed(h.radius_kpc, 1)}</td>
-            <td class="mono">L${h.depth}</td>
+            <td class="mono">L${toFiniteNonNegInt(h.depth, 0)}</td>
             <td class="mono">${safeFixed(h.voxel_size_kpc, 2)}</td>
             <td class="mono">${safeFixed(h.peak_val, 2)}</td>
             <td class="mono">${safeFixed(h.gradient_score, 2)}</td>
@@ -1469,7 +1542,7 @@ export class AdaptiveLodModal {
 
     const slice = m.midplane_slice;
     const res = slice && Number.isFinite(slice.resolution) ? Math.floor(slice.resolution) : 0;
-    if (!slice || res <= 0 || !Array.isArray(slice.values) || slice.values.length < res * res) {
+    if (!slice || res <= 0 || res > 1024 || !Array.isArray(slice.values) || slice.values.length < res * res) {
       ctx.fillStyle = pal.muted;
       ctx.font = `12px ${UI_SANS}`;
       ctx.textAlign = 'center';
@@ -1526,6 +1599,14 @@ export class AdaptiveLodModal {
 
       for (const bx of boxes) {
         if (!bx) continue;
+        if (
+          !Number.isFinite(bx.u0) ||
+          !Number.isFinite(bx.v0) ||
+          !Number.isFinite(bx.u1) ||
+          !Number.isFinite(bx.v1)
+        ) {
+          continue;
+        }
         const x = px0 + bx.u0 * plotSide;
         const y = py0 + (1 - bx.v1) * plotSide;
         const bw = (bx.u1 - bx.u0) * plotSide;
@@ -1576,7 +1657,7 @@ export class AdaptiveLodModal {
 
     // 3. Draw hotspot reticles
     const hw = Number.isFinite(m.domain_half_size_kpc) && m.domain_half_size_kpc > 0 ? m.domain_half_size_kpc : 0;
-    const c = Array.isArray(m.domain_center_kpc) && m.domain_center_kpc.length === 3 ? m.domain_center_kpc : [0, 0, 0];
+    const c = toFiniteTuple3(m.domain_center_kpc, [0, 0, 0]);
     const hotspots = Array.isArray(m.hotspots) ? m.hotspots : [];
     if (hw > 0) {
       for (let i = 0; i < Math.min(5, hotspots.length); i++) {
@@ -1657,7 +1738,10 @@ export class AdaptiveLodModal {
       lx += 34;
     }
 
-    setInlineParts(this.sliceMetaEl, [`${m.non_empty_leaf_nodes} active bricks`, `${m.empty_leaf_nodes} empty skipped`]);
+    setInlineParts(this.sliceMetaEl, [
+      `${toFiniteNonNegInt(m.non_empty_leaf_nodes, 0)} active bricks`,
+      `${toFiniteNonNegInt(m.empty_leaf_nodes, 0)} empty skipped`,
+    ]);
   }
 
   private redrawHistogramCanvas(): void {
@@ -1694,7 +1778,7 @@ export class AdaptiveLodModal {
     const safeCount = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
     const maxCount = Math.max(
       1,
-      ...levels.map((l) => safeCount(l.non_empty_leaves) + safeCount(l.empty_leaves)),
+      ...levels.map((l) => (l ? safeCount(l.non_empty_leaves) + safeCount(l.empty_leaves) : 0)),
     );
 
     // Gridlines
@@ -1787,7 +1871,9 @@ export class AdaptiveLodModal {
     ];
 
     const logMin = -1; // 0.1 MB
-    const logMax = Math.log10(Math.max(4096, u1024 * 1.4));
+    const u1024Cap = Math.min(u1024, 1e12);
+    const logMax = Math.log10(Math.max(4096, u1024Cap * 1.4));
+    const logSpan = logMax - logMin;
     const rowH = botH / bars.length;
     const labelW = 92;
     const barAreaW = Math.max(80, w - padL - labelW - 64);
@@ -1795,7 +1881,11 @@ export class AdaptiveLodModal {
     bars.forEach((b, idx) => {
       const y = botY0 + idx * rowH + 3;
       const bh = Math.max(10, rowH - 8);
-      const frac = Math.max(0.03, Math.min(1, (Math.log10(Math.max(0.1, b.mb)) - logMin) / (logMax - logMin)));
+      const rawFrac =
+        Number.isFinite(logSpan) && logSpan > 0
+          ? (Math.log10(Math.max(0.1, b.mb)) - logMin) / logSpan
+          : 0.03;
+      const frac = Number.isFinite(rawFrac) ? Math.max(0.03, Math.min(1, rawFrac)) : 0.03;
 
       ctx.fillStyle = pal.muted;
       ctx.font = `600 10.5px ${UI_MONO}`;
@@ -1815,7 +1905,10 @@ export class AdaptiveLodModal {
       ctx.fillText(mbLabel, padL + labelW + barAreaW * frac + 6, y + bh * 0.72);
     });
 
-    this.histMetaEl.textContent = `${safeFixed(m.memory_savings_factor, 1)}x savings vs uniform ${m.effective_uniform_dim}³`;
+    const effDim = Math.round(
+      toPositiveFiniteOr(m.effective_uniform_dim, 16 * Math.pow(2, clampLodDepth(this.maxDepth))),
+    );
+    this.histMetaEl.textContent = `${safeFixed(m.memory_savings_factor, 1)}x savings vs uniform ${effDim}³`;
   }
 
   dispose(): void {
@@ -1828,6 +1921,8 @@ export class AdaptiveLodModal {
     this.close({ silent: true });
     this.abortPendingRequests();
     this.listenerAbort.abort();
+    this.unbindBackdropClick?.();
+    this.unbindBackdropClick = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubStore?.();
