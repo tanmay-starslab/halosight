@@ -242,13 +242,17 @@ def test_gather_resume_and_pack_track_shielding_mode(tmp_path, monkeypatch):
 ION_MEANS_30 = (ROOT / "scripts" / "tests" / "fixtures" / "cloudy_c2301_ion_means_30el.txt").read_text()
 
 
-def test_the_30_element_set_extends_the_shipped_ten():
+def test_the_30_element_set_extends_the_shipped_ten(monkeypatch):
     assert list(g.ELEMENTS_30) == list(g.SYMBOLS) and len(g.ELEMENTS_30) == 30
     assert {el: g.ELEMENTS_30[el] for el in g.ELEMENTS} == g.ELEMENTS  # same rows for the ten
     assert (g.ELEMENTS_30["Hydrogen"], g.ELEMENTS_30["Helium"], g.ELEMENTS_30["Zinc"]) == (3, 3, 31)
     assert sum(g.ELEMENTS_30.values()) == 495 + 1  # every stage of H to Zn, and H2
     assert g.ELEMENT_SETS == {"10": g.ELEMENTS, "30": g.ELEMENTS_30}
-    assert "element" not in g.make_deck(0.0, -3.0, 0.0, 5.5).lower()  # no 'element off': CLOUDY solves all 30
+    # No 'element off' line in the deck: CLOUDY solves all 30 whichever set is kept.
+    monkeypatch.setitem(
+        g._FG20_CACHE, "tab", (np.array([0.0]), np.array([0.5, 1.0, 2.0]), np.array([[1e-21], [1e-21], [1e-22]]))
+    )
+    assert "element" not in g.make_deck(0.0, -3.0, 0.0, 5.5).lower()
 
 
 def test_parse_ion_means_reads_all_30_rows_of_a_real_file():
