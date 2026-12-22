@@ -1,5 +1,6 @@
 import '../styles/dm-halo-lab-modal.css';
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { sanitizeExportFilename, triggerBlobDownload } from '../lib/exportUtils';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { API_BASE } from '../api/client';
 import { store } from '../state/store';
 import { uisfx } from '../utils/uisfx';
@@ -160,6 +161,128 @@ export interface DmHaloLabModalOptions {
 }
 
 
+const MAX_SPARC_FILE_BYTES = 10 * 1024 * 1024;
+const VALID_DM_SOURCES: ReadonlySet<DmSourcePresetId> = new Set([
+  'tng50_mw_nfw',
+  'fire2_cored_dwarf',
+  'sparc_hsb_spiral',
+  'active',
+  'sparc_ddo154',
+  'sparc_ngc3198',
+  'sparc_ngc2403',
+  'sparc_ugc128',
+  'sparc_ngc6503',
+  'uploaded',
+]);
+const VALID_DM_VIEWS: ReadonlySet<DmLabViewMode> = new Set(['overview', 'rotcurve', 'rar', 'cuspcore']);
+const VALID_DM_DENSITY_MODES: ReadonlySet<DmDensitySubMode> = new Set(['density', 'diagnostics']);
+const VALID_DM_MODELS: ReadonlySet<DmModelSelectorId> = new Set([
+  'best',
+  'nfw',
+  'einasto',
+  'core_nfw',
+  'burkert',
+]);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function finiteOr(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function safeFixed(v: unknown, digits: number, fallback = '—'): string {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : fallback;
+}
+
+function finiteMin(vals: readonly number[], fallback: number): number {
+  let out = Infinity;
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i];
+    if (Number.isFinite(v) && v < out) out = v;
+  }
+  return Number.isFinite(out) ? out : fallback;
+}
+
+function finiteMax(vals: readonly number[], fallback: number): number {
+  let out = -Infinity;
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i];
+    if (Number.isFinite(v) && v > out) out = v;
+  }
+  return Number.isFinite(out) ? out : fallback;
+}
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function clampFinite(raw: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+export function clampUpsilonDisk(raw: unknown, fallback = 0.5): number {
+  return clampFinite(raw, 0.1, 1.2, fallback);
+}
+
+export function clampUpsilonBulge(raw: unknown, fallback = 0.7): number {
+  return clampFinite(raw, 0.1, 1.4, fallback);
+}
+
+export function clampDmMacroRMaxKpc(raw: unknown): number | null {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw <= 0) return null;
+  return Math.min(10000, raw);
+}
+
+function normalizeDmHaloResponse(raw: unknown): DmHaloApiResponse | null {
+  if (!isPlainObject(raw)) return null;
+  if (!Array.isArray(raw.decomposed) || !Array.isArray(raw.models)) return null;
+  const rarRaw = isPlainObject(raw.rar) ? raw.rar : {};
+  return {
+    source: typeof raw.source === 'string' ? raw.source : '',
+    source_id: typeof raw.source_id === 'string' ? raw.source_id : 'halo',
+    galaxy_name: typeof raw.galaxy_name === 'string' ? raw.galaxy_name : '',
+    redshift: finiteOr(raw.redshift, 0),
+    upsilon_disk: finiteOr(raw.upsilon_disk, 0.5),
+    upsilon_bulge: finiteOr(raw.upsilon_bulge, 0.7),
+    r_eff_kpc: finiteOr(raw.r_eff_kpc, 0),
+    m_star_msun: finiteOr(raw.m_star_msun, 0),
+    m_gas_msun: finiteOr(raw.m_gas_msun, 0),
+    v_flat_kms: finiteOr(raw.v_flat_kms, 0),
+    f_dm_re_best: finiteOr(raw.f_dm_re_best, 0),
+    best_model_id: typeof raw.best_model_id === 'string' ? raw.best_model_id : '',
+    best_model_label: typeof raw.best_model_label === 'string' ? raw.best_model_label : '',
+    best_alpha_in: finiteOr(raw.best_alpha_in, 0),
+    best_cusp_core_class: typeof raw.best_cusp_core_class === 'string' ? raw.best_cusp_core_class : '',
+    best_delta_bic_vs_nfw: finiteOr(raw.best_delta_bic_vs_nfw, 0),
+    decomposed: raw.decomposed.filter(isPlainObject) as unknown as DecomposedCurvePoint[],
+    models: raw.models.filter(isPlainObject) as unknown as DmModelFit[],
+    rar: {
+      g_dagger_ms2: finiteOr(rarRaw.g_dagger_ms2, 1.2e-10) > 0 ? finiteOr(rarRaw.g_dagger_ms2, 1.2e-10) : 1.2e-10,
+      points: Array.isArray(rarRaw.points) ? (rarRaw.points.filter(isPlainObject) as unknown as RarDataPoint[]) : [],
+      mean_residual_dex: finiteOr(rarRaw.mean_residual_dex, 0),
+      rms_residual_dex: finiteOr(rarRaw.rms_residual_dex, 0),
+      sparc_binned: Array.isArray(rarRaw.sparc_binned) ? (rarRaw.sparc_binned.filter(isPlainObject) as unknown as SparcRarBin[]) : [],
+      mcgaugh16_curve: Array.isArray(rarRaw.mcgaugh16_curve)
+        ? (rarRaw.mcgaugh16_curve.filter(isPlainObject) as unknown as RarCurvePoint[])
+        : [],
+    },
+    di_cintio14_curve: Array.isArray(raw.di_cintio14_curve)
+      ? (raw.di_cintio14_curve.filter(isPlainObject) as unknown as RelationPoint[])
+      : [],
+    dutton_maccio14_curve: Array.isArray(raw.dutton_maccio14_curve)
+      ? (raw.dutton_maccio14_curve.filter(isPlainObject) as unknown as RelationPoint[])
+      : [],
+    provenance: typeof raw.provenance === 'string' ? raw.provenance : '',
+    elapsed_ms: finiteOr(raw.elapsed_ms, 0),
+    csv: typeof raw.csv === 'string' ? raw.csv : '',
+    apj_latex: typeof raw.apj_latex === 'string' ? raw.apj_latex : '',
+  };
+}
+
 function modelColor(id: string, isLight: boolean): string {
   switch (id) {
     case 'nfw':
@@ -224,6 +347,9 @@ export class DmHaloLabModal {
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
   private mlDebounceTimer: number | null = null;
+  private activeReader: FileReader | null = null;
+  private destroyed = false;
+  private unbindBackdrop: (() => void) | null = null;
 
   private statusEl!: HTMLElement;
   private kpiStripEl!: HTMLElement;
@@ -478,15 +604,15 @@ export class DmHaloLabModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.unbindBackdrop = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-dmh-close]')?.addEventListener('click', () => this.close());
 
     this.sourceSelectEl.addEventListener('change', () => {
-      const val = this.sourceSelectEl.value as DmSourcePresetId;
+      const candidate = this.sourceSelectEl.value as DmSourcePresetId;
+      const val: DmSourcePresetId = VALID_DM_SOURCES.has(candidate) ? candidate : 'fire2_cored_dwarf';
       this.source = val;
+      this.sourceSelectEl.value = val;
       if (val !== 'uploaded') {
         this.uploadedTableText = null;
       }
@@ -497,7 +623,7 @@ export class DmHaloLabModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-dmh-view]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mode = btn.getAttribute('data-dmh-view') as DmLabViewMode;
-        if (!mode || mode === this.viewMode) return;
+        if (!mode || !VALID_DM_VIEWS.has(mode) || mode === this.viewMode) return;
         this.viewMode = mode;
         if (mode === 'cuspcore') {
           this.densitySubMode = 'diagnostics';
@@ -513,7 +639,7 @@ export class DmHaloLabModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-dmh-model]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const mid = btn.getAttribute('data-dmh-model') as DmModelSelectorId;
-        if (!mid) return;
+        if (!mid || !VALID_DM_MODELS.has(mid)) return;
         this.activeModelId = mid;
         uisfx.play('click');
         this.syncModelButtons();
@@ -525,7 +651,7 @@ export class DmHaloLabModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-dmh-rhomode]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const sub = btn.getAttribute('data-dmh-rhomode') as DmDensitySubMode;
-        if (!sub || sub === this.densitySubMode) return;
+        if (!sub || !VALID_DM_DENSITY_MODES.has(sub) || sub === this.densitySubMode) return;
         this.densitySubMode = sub;
         uisfx.play('click');
         this.syncDensityButtons();
@@ -534,8 +660,9 @@ export class DmHaloLabModal {
     });
 
     const onMlSlide = () => {
-      this.upsilonDisk = Number(this.uDiskSliderEl.value) || 0.5;
-      this.upsilonBulge = Number(this.uBulgeSliderEl.value) || 0.7;
+      if (this.destroyed) return;
+      this.upsilonDisk = clampUpsilonDisk(this.uDiskSliderEl.value, this.upsilonDisk);
+      this.upsilonBulge = clampUpsilonBulge(this.uBulgeSliderEl.value, this.upsilonBulge);
       this.uDiskValEl.textContent = this.upsilonDisk.toFixed(2);
       this.uBulgeValEl.textContent = this.upsilonBulge.toFixed(2);
       if (this.mlDebounceTimer !== null) {
@@ -543,6 +670,7 @@ export class DmHaloLabModal {
       }
       this.mlDebounceTimer = window.setTimeout(() => {
         this.mlDebounceTimer = null;
+        if (this.destroyed || !this.openState) return;
         void this.fetchAnalysis();
       }, 140);
     };
@@ -555,19 +683,39 @@ export class DmHaloLabModal {
 
     this.fileInputEl.addEventListener('change', () => {
       const file = this.fileInputEl.files?.[0];
-      if (!file) return;
+      this.fileInputEl.value = '';
+      if (!file || this.destroyed) return;
+      if (typeof file.size === 'number' && file.size > MAX_SPARC_FILE_BYTES) {
+        this.opts.onNotify?.('SPARC file too large', 'Maximum supported file size is 10 MB');
+        return;
+      }
+      if (typeof FileReader === 'undefined') {
+        this.opts.onNotify?.('File upload unavailable', 'FileReader API is not supported');
+        return;
+      }
+      this.activeReader?.abort();
       const reader = new FileReader();
+      this.activeReader = reader;
       reader.onload = () => {
+        if (this.destroyed || this.activeReader !== reader) return;
+        this.activeReader = null;
         const text = typeof reader.result === 'string' ? reader.result : '';
-        if (!text.trim()) return;
+        if (!text.trim()) {
+          this.opts.onNotify?.('SPARC file empty', file.name);
+          return;
+        }
         this.uploadedTableText = text;
-        this.uploadedName = file.name.replace(/\.(dat|csv|txt)$/i, '');
+        this.uploadedName = file.name.replace(/\.(dat|csv|txt)$/i, '') || 'Uploaded SPARC Galaxy';
         this.source = 'uploaded';
         this.opts.onNotify?.('Loaded SPARC rotation curve', file.name);
         void this.fetchAnalysis();
       };
+      reader.onerror = () => {
+        if (this.destroyed || this.activeReader !== reader) return;
+        this.activeReader = null;
+        this.opts.onNotify?.('Failed to read SPARC file', file.name);
+      };
       reader.readAsText(file);
-      this.fileInputEl.value = '';
     });
 
     this.el.querySelector('[data-dmh-csv]')?.addEventListener('click', () => this.exportCsv());
@@ -579,7 +727,7 @@ export class DmHaloLabModal {
       const rect = this.rotCanvasEl.getBoundingClientRect();
       const mx = e.clientX - rect.left;
       const box = this.rotPlotBox;
-      if (mx < box.x || mx > box.x + box.w) {
+      if (!Number.isFinite(box.rMax) || box.rMax <= 0 || mx < box.x || mx > box.x + box.w) {
         if (this.hoverRotIdx !== null) {
           this.hoverRotIdx = null;
           this.drawRotationCurve();
@@ -590,13 +738,14 @@ export class DmHaloLabModal {
       let bestI = 0;
       let bestDist = Infinity;
       this.data.decomposed.forEach((p, idx) => {
+        if (!Number.isFinite(p.r_kpc)) return;
         const d = Math.abs(p.r_kpc - rMouse);
         if (d < bestDist) {
           bestDist = d;
           bestI = idx;
         }
       });
-      if (bestI !== this.hoverRotIdx) {
+      if (Number.isFinite(bestDist) && bestI !== this.hoverRotIdx) {
         this.hoverRotIdx = bestI;
         this.drawRotationCurve();
       }
@@ -616,11 +765,15 @@ export class DmHaloLabModal {
       const mx = e.clientX - rect.left;
       const my = e.clientY - rect.top;
       const box = this.rarPlotBox;
+      const dx = box.xMax - box.xMin;
+      const dy = box.yMax - box.yMin;
+      if (!Number.isFinite(dx) || !Number.isFinite(dy) || dx <= 0 || dy <= 0) return;
       let bestI: number | null = null;
       let bestD2 = 22 * 22;
       this.data.rar.points.forEach((p, idx) => {
-        const px = box.x + ((p.log10_g_bar - box.xMin) / (box.xMax - box.xMin)) * box.w;
-        const py = box.y + (1 - (p.log10_g_obs - box.yMin) / (box.yMax - box.yMin)) * box.h;
+        if (!Number.isFinite(p.log10_g_bar) || !Number.isFinite(p.log10_g_obs)) return;
+        const px = box.x + ((p.log10_g_bar - box.xMin) / dx) * box.w;
+        const py = box.y + (1 - (p.log10_g_obs - box.yMin) / dy) * box.h;
         const d2 = (mx - px) * (mx - px) + (my - py) * (my - py);
         if (d2 < bestD2) {
           bestD2 = d2;
@@ -641,9 +794,9 @@ export class DmHaloLabModal {
     });
 
     const dialog = this.el.querySelector<HTMLElement>('[data-dmh-dialog]');
-    if (dialog) {
+    if (dialog && typeof ResizeObserver !== 'undefined') {
       this.ro = new ResizeObserver(() => {
-        if (this.openState) this.redrawAll();
+        if (this.openState && !this.destroyed) this.redrawAll();
       });
       this.ro.observe(dialog);
     }
@@ -654,14 +807,17 @@ export class DmHaloLabModal {
   }
 
   public open(preset?: DmSourcePresetId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (preset) {
+    if (this.destroyed) return;
+    if (preset && VALID_DM_SOURCES.has(preset)) {
       this.source = preset;
-      this.sourceSelectEl.value = preset;
+      if (preset !== 'uploaded') {
+        this.sourceSelectEl.value = preset;
+      }
     }
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.applyViewMode();
     void this.fetchAnalysis();
@@ -669,6 +825,7 @@ export class DmHaloLabModal {
 
   /** Apply recorded macro parameters (profile_model, r_max_kpc) and recompute. */
   public applyMacroParams(params: { profileModel?: string; rMaxKpc?: number }): void {
+    if (!isPlainObject(params)) return;
     if (typeof params.profileModel === 'string' && params.profileModel.trim()) {
       const norm = params.profileModel.trim().toLowerCase();
       const mapped: DmModelSelectorId =
@@ -684,10 +841,11 @@ export class DmHaloLabModal {
       this.activeModelId = mapped;
       this.syncModelButtons();
     }
-    if (typeof params.rMaxKpc === 'number' && Number.isFinite(params.rMaxKpc) && params.rMaxKpc > 0) {
-      this.macroRMaxKpc = params.rMaxKpc;
+    const clampedRMax = clampDmMacroRMaxKpc(params.rMaxKpc);
+    if (clampedRMax !== null) {
+      this.macroRMaxKpc = clampedRMax;
     }
-    if (this.openState) {
+    if (this.openState && !this.destroyed) {
       void this.fetchAnalysis();
     }
   }
@@ -697,15 +855,16 @@ export class DmHaloLabModal {
       window.clearTimeout(this.mlDebounceTimer);
       this.mlDebounceTimer = null;
     }
+    this.reqSeq += 1;
+    if (this.abortCtrl) {
+      this.abortCtrl.abort();
+      this.abortCtrl = null;
+    }
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    if (this.abortCtrl) {
-      this.abortCtrl.abort();
-      this.abortCtrl = null;
-    }
     if (!opts?.silent) {
       uisfx.play('popover-close');
       this.opts.onClose?.();
@@ -713,15 +872,27 @@ export class DmHaloLabModal {
   }
 
   public destroy(): void {
+    this.destroyed = true;
+    this.openState = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     if (this.mlDebounceTimer !== null) {
       window.clearTimeout(this.mlDebounceTimer);
       this.mlDebounceTimer = null;
     }
+    this.activeReader?.abort();
+    this.activeReader = null;
+    this.reqSeq += 1;
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubStore?.();
+    this.unsubStore = null;
     this.ro?.disconnect();
-    this.abortCtrl?.abort();
+    this.ro = null;
   }
 
   private applyViewMode(): void {
@@ -732,32 +903,15 @@ export class DmHaloLabModal {
     });
 
     this.gridEl.className = `dmh-grid mode-${this.viewMode}`;
-    const pRot = this.el.querySelector<HTMLElement>('[data-dmh-panel="rotcurve"]')!;
-    const pRho = this.el.querySelector<HTMLElement>('[data-dmh-panel="density"]')!;
-    const pRar = this.el.querySelector<HTMLElement>('[data-dmh-panel="rar"]')!;
-    const pScore = this.el.querySelector<HTMLElement>('[data-dmh-panel="scorecard"]')!;
+    const pRot = this.el.querySelector<HTMLElement>('[data-dmh-panel="rotcurve"]');
+    const pRho = this.el.querySelector<HTMLElement>('[data-dmh-panel="density"]');
+    const pRar = this.el.querySelector<HTMLElement>('[data-dmh-panel="rar"]');
+    const pScore = this.el.querySelector<HTMLElement>('[data-dmh-panel="scorecard"]');
 
-    if (this.viewMode === 'overview') {
-      pRot.hidden = false;
-      pRho.hidden = false;
-      pRar.hidden = false;
-      pScore.hidden = false;
-    } else if (this.viewMode === 'rotcurve') {
-      pRot.hidden = false;
-      pRho.hidden = true;
-      pRar.hidden = true;
-      pScore.hidden = false;
-    } else if (this.viewMode === 'rar') {
-      pRot.hidden = true;
-      pRho.hidden = true;
-      pRar.hidden = false;
-      pScore.hidden = false;
-    } else {
-      pRot.hidden = true;
-      pRho.hidden = false;
-      pRar.hidden = true;
-      pScore.hidden = false;
-    }
+    if (pRot) pRot.hidden = this.viewMode !== 'overview' && this.viewMode !== 'rotcurve';
+    if (pRho) pRho.hidden = this.viewMode !== 'overview' && this.viewMode !== 'cuspcore';
+    if (pRar) pRar.hidden = this.viewMode !== 'overview' && this.viewMode !== 'rar';
+    if (pScore) pScore.hidden = false;
     this.syncDensityButtons();
   }
 
@@ -790,6 +944,7 @@ export class DmHaloLabModal {
   }
 
   private async fetchAnalysis(): Promise<void> {
+    if (this.destroyed) return;
     const seq = ++this.reqSeq;
     if (this.abortCtrl) this.abortCtrl.abort();
     const ctrl = new AbortController();
@@ -816,27 +971,37 @@ export class DmHaloLabModal {
       });
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
-        throw new Error(err.error || `HTTP ${resp.status}`);
+        const errMsg = isPlainObject(err) && typeof err.error === 'string' && err.error ? err.error : `HTTP ${resp.status}`;
+        throw new Error(errMsg);
       }
-      const json = (await resp.json()) as DmHaloApiResponse;
-      if (seq !== this.reqSeq) return;
+      const json = normalizeDmHaloResponse(await resp.json());
+      if (!json) {
+        throw new Error('Invalid halo analysis payload');
+      }
+      if (this.destroyed || seq !== this.reqSeq) return;
       this.data = json;
-      this.statusEl.textContent = `${json.decomposed.length} pts\u2003${json.elapsed_ms.toFixed(1)} ms`;
+      this.statusEl.textContent = `${json.decomposed.length} pts\u2003${safeFixed(json.elapsed_ms, 1, '0.0')} ms`;
       this.renderKpis();
       this.renderScorecard();
       this.renderRotLegend();
       this.redrawAll();
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
-      const msg = err instanceof Error ? err.message : String(err);
+      if ((err as Error)?.name === 'AbortError' || this.destroyed || seq !== this.reqSeq) return;
+      const msg = errMessage(err);
       this.statusEl.textContent = 'Fit error';
+      if (!this.data) {
+        this.scoreReadoutEl.textContent = 'Fit error';
+        this.scoreFootEl.innerHTML = `<div class="dmh-score-meta" role="alert">${escapeHtml(msg)}</div>`;
+      }
       this.opts.onNotify?.('DM Halo fit failed', msg);
+    } finally {
+      if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || d.models.length === 0) return;
     const best = d.models.find((m) => m.is_bic_winner) ?? d.models[0];
     const cuspTone =
       d.best_cusp_core_class === 'Core'
@@ -845,38 +1010,39 @@ export class DmHaloLabModal {
           ? 'dmh-tone-shallow'
           : 'dmh-tone-cusp';
 
-    const deltaSign = d.best_delta_bic_vs_nfw <= 0 ? '' : '+';
+    const deltaVal = finiteOr(d.best_delta_bic_vs_nfw, 0);
+    const deltaSign = deltaVal <= 0 ? '' : '+';
     const deltaText =
       best.id === 'nfw'
         ? 'NFW Baseline'
-        : `${deltaSign}${d.best_delta_bic_vs_nfw.toFixed(1)} vs NFW`;
+        : `${deltaSign}${safeFixed(deltaVal, 1)} vs NFW`;
 
     this.kpiStripEl.innerHTML = `
       <div class="dmh-kpi-card">
         <span class="dmh-kpi-label">BIC Winner</span>
-        <span class="dmh-kpi-val">${escapeHtml(best.short_label)} (${escapeHtml(deltaText)})</span>
+        <span class="dmh-kpi-val">${escapeHtml(String(best.short_label ?? ''))} (${escapeHtml(deltaText)})</span>
       </div>
       <div class="dmh-kpi-card">
         <span class="dmh-kpi-label">${formatMathHtml('Inner Slope $\\alpha_{\\mathrm{in}}$')}</span>
-        <span class="dmh-kpi-val ${cuspTone}">${d.best_alpha_in.toFixed(2)} (${escapeHtml(d.best_cusp_core_class)})</span>
+        <span class="dmh-kpi-val ${cuspTone}">${safeFixed(d.best_alpha_in, 2)} (${escapeHtml(d.best_cusp_core_class)})</span>
       </div>
       <div class="dmh-kpi-card">
         <span class="dmh-kpi-label">${formatMathHtml('$\\log_{10} M_{200c}$ / $c_{200c}$')}</span>
-        <span class="dmh-kpi-val">${best.log10_m200c.toFixed(2)} / ${best.c200c.toFixed(1)}</span>
+        <span class="dmh-kpi-val">${safeFixed(best.log10_m200c, 2)} / ${safeFixed(best.c200c, 1)}</span>
       </div>
       <div class="dmh-kpi-card">
         <span class="dmh-kpi-label">${formatMathHtml('$f_{\\mathrm{DM}}(<R_e)$')}</span>
-        <span class="dmh-kpi-val">${(d.f_dm_re_best * 100).toFixed(1)}%</span>
+        <span class="dmh-kpi-val">${safeFixed(finiteOr(d.f_dm_re_best, 0) * 100, 1)}%</span>
       </div>
       <div class="dmh-kpi-card">
         <span class="dmh-kpi-label">RAR RMS Scatter</span>
-        <span class="dmh-kpi-val">${d.rar.rms_residual_dex.toFixed(3)} dex</span>
+        <span class="dmh-kpi-val">${safeFixed(d.rar.rms_residual_dex, 3)} dex</span>
       </div>
     `;
 
     this.rhoBadgeEl.className = `dmh-cusp-badge ${cuspTone}`;
     this.rhoBadgeEl.innerHTML = formatMathHtml(
-      `$\\alpha_{\\mathrm{in}} = ${d.best_alpha_in.toFixed(2)}$ (${d.best_cusp_core_class})`,
+      `$\\alpha_{\\mathrm{in}} = ${safeFixed(d.best_alpha_in, 2)}$ (${d.best_cusp_core_class})`,
     );
   }
 
@@ -902,111 +1068,122 @@ export class DmHaloLabModal {
 
   private renderScorecard(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || d.models.length === 0) return;
     const isLight = document.documentElement.getAttribute('data-theme') === 'light';
     const sel = this.selectedModel();
     const best = d.models.find((m) => m.is_bic_winner) ?? d.models[0];
 
-    this.scoreReadoutEl.textContent = `Winner: ${best.short_label} (${best.evidence_vs_nfw})`;
+    this.scoreReadoutEl.textContent = `Winner: ${String(best.short_label ?? '')} (${String(best.evidence_vs_nfw ?? '')})`;
 
     this.scoreTbodyEl.innerHTML = d.models
       .map((m) => {
         const col = modelColor(m.id, isLight);
         const isSel = sel?.id === m.id;
-        const rcStr = m.r_core_kpc != null ? m.r_core_kpc.toFixed(2) : '—';
+        const rcStr = typeof m.r_core_kpc === 'number' && Number.isFinite(m.r_core_kpc) ? m.r_core_kpc.toFixed(2) : '—';
+        const dBic = finiteOr(m.delta_bic_vs_nfw, 0);
         const dBicStr =
           m.id === 'nfw'
             ? '0.0'
-            : `${m.delta_bic_vs_nfw > 0 ? '+' : ''}${m.delta_bic_vs_nfw.toFixed(1)}`;
+            : `${dBic > 0 ? '+' : ''}${safeFixed(dBic, 1)}`;
         const dBicCls =
-          m.delta_bic_vs_nfw <= -6.0
+          dBic <= -6.0
             ? 'dmh-bic-good'
-            : m.delta_bic_vs_nfw >= 6.0
+            : dBic >= 6.0
               ? 'dmh-bic-bad'
               : 'dmh-bic-mid';
         const winBadge = m.is_bic_winner
           ? '<span class="dmh-win-pill">BIC BEST</span>'
           : '';
         return `
-          <tr class="dmh-score-row ${isSel ? 'selected' : ''} ${m.is_bic_winner ? 'winner' : ''}" data-dmh-row="${m.id}">
+          <tr class="dmh-score-row ${isSel ? 'selected' : ''} ${m.is_bic_winner ? 'winner' : ''}" data-dmh-row="${escapeHtml(String(m.id ?? ''))}" tabindex="0" aria-selected="${isSel ? 'true' : 'false'}">
             <td>
               <span class="dmh-model-cell">
                 <span class="dmh-swatch" style="background:${col}"></span>
-                <strong>${escapeHtml(m.short_label)}</strong>
+                <strong>${escapeHtml(String(m.short_label ?? ''))}</strong>
                 ${winBadge}
               </span>
             </td>
-            <td class="mono">${m.log10_m200c.toFixed(2)}</td>
-            <td class="mono">${m.c200c.toFixed(1)}</td>
+            <td class="mono">${safeFixed(m.log10_m200c, 2)}</td>
+            <td class="mono">${safeFixed(m.c200c, 1)}</td>
             <td class="mono">${rcStr}</td>
-            <td class="mono">${m.alpha_in.toFixed(2)}</td>
-            <td class="mono">${(m.f_dm_re * 100).toFixed(0)}%</td>
-            <td class="mono">${m.chi2_red.toFixed(2)}</td>
-            <td class="mono">${m.aic.toFixed(1)}</td>
-            <td class="mono">${m.bic.toFixed(1)}</td>
+            <td class="mono">${safeFixed(m.alpha_in, 2)}</td>
+            <td class="mono">${safeFixed(finiteOr(m.f_dm_re, 0) * 100, 0)}%</td>
+            <td class="mono">${safeFixed(m.chi2_red, 2)}</td>
+            <td class="mono">${safeFixed(m.aic, 1)}</td>
+            <td class="mono">${safeFixed(m.bic, 1)}</td>
             <td class="mono ${dBicCls}">${dBicStr}</td>
           </tr>
         `;
       })
       .join('');
 
+    const selectRow = (row: HTMLTableRowElement) => {
+      const mid = row.getAttribute('data-dmh-row') as DmModelSelectorId;
+      if (!mid || !VALID_DM_MODELS.has(mid)) return;
+      this.activeModelId = mid;
+      uisfx.play('click');
+      this.syncModelButtons();
+      this.renderScorecard();
+      this.renderRotLegend();
+      this.redrawAll();
+    };
     this.scoreTbodyEl.querySelectorAll<HTMLTableRowElement>('[data-dmh-row]').forEach((row) => {
-      row.addEventListener('click', () => {
-        const mid = row.getAttribute('data-dmh-row') as DmModelSelectorId;
-        if (!mid) return;
-        this.activeModelId = mid;
-        uisfx.play('click');
-        this.syncModelButtons();
-        this.renderScorecard();
-        this.renderRotLegend();
-        this.redrawAll();
+      row.addEventListener('click', () => selectRow(row));
+      row.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          selectRow(row);
+        }
       });
     });
 
     // Bottom evidence summary + Dutton & Maccio c-M comparison
     const maxAbs = Math.max(
       12,
-      ...d.models.map((m) => Math.abs(m.delta_bic_vs_nfw)),
+      finiteMax(d.models.map((m) => Math.abs(finiteOr(m.delta_bic_vs_nfw, 0))), 12),
     );
     const barsHtml = d.models
       .map((m) => {
-        const pct = Math.min(100, (Math.abs(m.delta_bic_vs_nfw) / maxAbs) * 100);
+        const dBic = finiteOr(m.delta_bic_vs_nfw, 0);
+        const pct = Math.min(100, (Math.abs(dBic) / maxAbs) * 100);
         const col = modelColor(m.id, isLight);
         const dir =
           m.id === 'nfw'
             ? 'Baseline'
-            : m.delta_bic_vs_nfw < 0
-              ? `Preferred (${m.delta_bic_vs_nfw.toFixed(1)})`
-              : `Disfavored (+${m.delta_bic_vs_nfw.toFixed(1)})`;
+            : dBic < 0
+              ? `Preferred (${safeFixed(dBic, 1)})`
+              : `Disfavored (+${safeFixed(dBic, 1)})`;
         return `
-          <div class="dmh-bar-item" data-tooltip="${escapeHtml(m.label)}: ${escapeHtml(dir)}">
-            <span class="dmh-bar-name">${escapeHtml(m.short_label)}</span>
+          <div class="dmh-bar-item" data-tooltip="${escapeHtml(String(m.label ?? ''))}: ${escapeHtml(dir)}">
+            <span class="dmh-bar-name">${escapeHtml(String(m.short_label ?? ''))}</span>
             <div class="dmh-bar-track">
               <div class="dmh-bar-fill" style="width:${Math.max(4, pct).toFixed(1)}%;background:${col}"></div>
             </div>
-            <span class="dmh-bar-val mono">${m.id === 'nfw' ? '0.0' : `${m.delta_bic_vs_nfw > 0 ? '+' : ''}${m.delta_bic_vs_nfw.toFixed(1)}`}</span>
+            <span class="dmh-bar-val mono">${m.id === 'nfw' ? '0.0' : `${dBic > 0 ? '+' : ''}${safeFixed(dBic, 1)}`}</span>
           </div>
         `;
       })
       .join('');
 
-    const dmOffset = best.c200_offset_dex;
-    const dmOffsetStr = `${dmOffset >= 0 ? '+' : ''}${dmOffset.toFixed(2)} dex vs Dutton+14`;
+    const dmOffset = finiteOr(best.c200_offset_dex, 0);
+    const dmOffsetStr = `${dmOffset >= 0 ? '+' : ''}${safeFixed(dmOffset, 2)} dex vs Dutton+14`;
     this.scoreFootEl.innerHTML = `
       <div class="dmh-bars-grid">${barsHtml}</div>
       <div class="dmh-score-meta mono">
-        <span>${formatMathHtml(`$V_{\\mathrm{flat}} = ${d.v_flat_kms.toFixed(1)}$ km/s`)}</span>
-        <span>${formatMathHtml(`$R_e = ${d.r_eff_kpc.toFixed(1)}$ kpc`)}</span>
+        <span>${formatMathHtml(`$V_{\\mathrm{flat}} = ${safeFixed(d.v_flat_kms, 1)}$ km/s`)}</span>
+        <span>${formatMathHtml(`$R_e = ${safeFixed(d.r_eff_kpc, 1)}$ kpc`)}</span>
         <span>${formatMathHtml(`$c_{200c}$ offset: ${dmOffsetStr}`)}</span>
       </div>
     `;
   }
 
-  private sizeCanvas(canvas: HTMLCanvasElement): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+  private sizeCanvas(canvas: HTMLCanvasElement | null): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+    if (!canvas || typeof canvas.getBoundingClientRect !== 'function') return null;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(120, Math.floor(rect.width));
-    const h = Math.max(90, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(120, Math.floor(Number.isFinite(rect.width) ? rect.width : 0));
+    const h = Math.max(90, Math.floor(Number.isFinite(rect.height) ? rect.height : 0));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const dpr = Math.max(1, Math.min(Number.isFinite(rawDpr) ? rawDpr : 1, 2));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -1035,7 +1212,7 @@ export class DmHaloLabModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d || d.decomposed.length === 0) return;
+    if (!d || d.decomposed.length === 0 || d.models.length === 0) return;
     const sel = this.selectedModel() ?? d.models[0];
 
     const padL = 50;
@@ -1047,11 +1224,10 @@ export class DmHaloLabModal {
     const mainH = Math.max(70, h - padT - padB - resH - resGap);
     const plotW = Math.max(80, w - padL - padR);
 
-    const rMax = Math.max(...d.decomposed.map((p) => p.r_kpc)) * 1.08;
-    const vMaxData = Math.max(
-      ...d.decomposed.map((p) => p.v_obs_kms + p.v_err_kms),
-      ...sel.v_tot_grid_kms,
-    );
+    const rMax = Math.max(1, finiteMax(d.decomposed.map((p) => p.r_kpc), 20)) * 1.08;
+    const vDataMax = finiteMax(d.decomposed.map((p) => finiteOr(p.v_obs_kms, 0) + finiteOr(p.v_err_kms, 0)), 0);
+    const vGridMax = Array.isArray(sel.v_tot_grid_kms) ? finiteMax(sel.v_tot_grid_kms, 0) : 0;
+    const vMaxData = Math.max(20, vDataMax, vGridMax);
     const vMax = Math.ceil((vMaxData * 1.14) / 20) * 20;
 
     this.rotPlotBox = { x: padL, y: padT, w: plotW, h: mainH, rMax, vMax };
@@ -1109,18 +1285,28 @@ export class DmHaloLabModal {
       });
     }
 
-    const drawCurve = (xs: number[], ys: number[], color: string, width: number, dash: number[] = []) => {
-      if (xs.length < 2) return;
+    const drawCurve = (xs: readonly number[], ys: readonly number[], color: string, width: number, dash: number[] = []) => {
+      if (!Array.isArray(xs) || !Array.isArray(ys)) return;
+      const len = Math.min(xs.length, ys.length);
+      if (len < 2) return;
       ctx.save();
       ctx.strokeStyle = color;
       ctx.lineWidth = width;
       ctx.setLineDash(dash);
       ctx.beginPath();
-      for (let i = 0; i < xs.length; i++) {
-        const px = xOf(xs[i]);
-        const py = yOf(Math.max(0, Math.min(vMax, ys[i])));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+      let started = false;
+      for (let i = 0; i < len; i++) {
+        const xv = xs[i];
+        const yv = ys[i];
+        if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+        const px = xOf(xv);
+        const py = yOf(Math.max(0, Math.min(vMax, yv)));
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       }
       ctx.stroke();
       ctx.restore();
@@ -1167,7 +1353,8 @@ export class DmHaloLabModal {
 
     // Lower residual strip
     const resTop = padT + mainH + resGap;
-    const maxRes = Math.max(8, ...sel.v_res_at_data_kms.map((v) => Math.abs(v))) * 1.2;
+    const resArr = Array.isArray(sel.v_res_at_data_kms) ? sel.v_res_at_data_kms : [];
+    const maxRes = Math.max(8, finiteMax(resArr.map((v) => Math.abs(finiteOr(v, 0))), 8)) * 1.2;
     const yResOf = (rv: number) => resTop + 0.5 * resH - (rv / maxRes) * (0.44 * resH);
 
     ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.22)' : 'rgba(148,163,184,0.28)';
@@ -1222,13 +1409,13 @@ export class DmHaloLabModal {
     // Hover readout
     if (this.hoverRotIdx !== null && d.decomposed[this.hoverRotIdx]) {
       const p = d.decomposed[this.hoverRotIdx];
-      const vMod = sel.v_tot_at_data_kms[this.hoverRotIdx] ?? 0;
+      const vMod = Array.isArray(sel.v_tot_at_data_kms) ? sel.v_tot_at_data_kms[this.hoverRotIdx] : undefined;
       this.rotReadoutEl.innerHTML = formatMathHtml(
-        `$R=${p.r_kpc.toFixed(2)}$ kpc\u2003$V_{\\mathrm{obs}}=${p.v_obs_kms.toFixed(1)}$\u2003Fit ${vMod.toFixed(1)}\u2003$f_{\\mathrm{DM}}=${(p.f_dm * 100).toFixed(0)}\\%$`,
+        `$R=${safeFixed(p.r_kpc, 2)}$ kpc\u2003$V_{\\mathrm{obs}}=${safeFixed(p.v_obs_kms, 1)}$\u2003Fit ${safeFixed(vMod, 1)}\u2003$f_{\\mathrm{DM}}=${safeFixed(finiteOr(p.f_dm, 0) * 100, 0)}\\%$`,
       );
     } else {
       this.rotReadoutEl.innerHTML = formatMathHtml(
-        `${sel.short_label}\u2003$\\chi^2_\\nu=${sel.chi2_red.toFixed(2)}$\u2003$V_{\\max}=${sel.v_max_kms.toFixed(0)}$ km/s`,
+        `${String(sel.short_label ?? '')}\u2003$\\chi^2_\\nu=${safeFixed(sel.chi2_red, 2)}$\u2003$V_{\\max}=${safeFixed(sel.v_max_kms, 0)}$ km/s`,
       );
     }
   }
@@ -1256,15 +1443,17 @@ export class DmHaloLabModal {
     const plotW = Math.max(80, w - padL - padR);
     const plotH = Math.max(70, h - padT - padB);
 
-    const rGrid = d.models[0].r_grid_kpc;
-    const logRMin = Math.log10(Math.max(0.08, rGrid[0]));
-    const logRMax = Math.log10(Math.max(1.0, rGrid[rGrid.length - 1]));
+    const rGrid = Array.isArray(d.models[0].r_grid_kpc) ? d.models[0].r_grid_kpc : [];
+    if (rGrid.length === 0) return;
+    const logRMin = Math.log10(Math.max(0.08, finiteOr(rGrid[0], 0.08)));
+    const logRMax = Math.log10(Math.max(1.0, finiteOr(rGrid[rGrid.length - 1], 1.0)));
 
     let logRhoMin = Infinity;
     let logRhoMax = -Infinity;
     for (const m of d.models) {
+      if (!Array.isArray(m.rho_dm_grid_msun_kpc3)) continue;
       for (const rho of m.rho_dm_grid_msun_kpc3) {
-        if (rho > 1e2) {
+        if (Number.isFinite(rho) && rho > 1e2) {
           const lr = Math.log10(rho);
           if (lr < logRhoMin) logRhoMin = lr;
           if (lr > logRhoMax) logRhoMax = lr;
@@ -1287,18 +1476,21 @@ export class DmHaloLabModal {
 
     // Shaded 1-2% R_200c inner-slope measurement window
     const best = this.selectedModel() ?? d.models[0];
-    const lr1 = Math.log10(Math.max(1e-3, 0.01 * best.r200c_kpc));
-    const lr2 = Math.log10(Math.max(2e-3, 0.02 * best.r200c_kpc));
-    if (lr2 > logRMin && lr1 < logRMax) {
-      const x1 = Math.max(padL, xOf(lr1));
-      const x2 = Math.min(padL + plotW, xOf(lr2));
-      ctx.fillStyle = isLight ? 'rgba(16, 185, 129, 0.14)' : 'rgba(52, 211, 153, 0.15)';
-      ctx.fillRect(x1, padT, Math.max(2, x2 - x1), plotH);
-      drawMathText(ctx, '1–2% R_{200c}', (x1 + x2) * 0.5, padT + 10, {
-        size: 9,
-        color: isLight ? '#047857' : '#6ee7b7',
-        align: 'center',
-      });
+    const r200c = finiteOr(best.r200c_kpc, 0);
+    if (r200c > 0) {
+      const lr1 = Math.log10(Math.max(1e-3, 0.01 * r200c));
+      const lr2 = Math.log10(Math.max(2e-3, 0.02 * r200c));
+      if (lr2 > logRMin && lr1 < logRMax) {
+        const x1 = Math.max(padL, xOf(lr1));
+        const x2 = Math.min(padL + plotW, xOf(lr2));
+        ctx.fillStyle = isLight ? 'rgba(16, 185, 129, 0.14)' : 'rgba(52, 211, 153, 0.15)';
+        ctx.fillRect(x1, padT, Math.max(2, x2 - x1), plotH);
+        drawMathText(ctx, '1–2% R_{200c}', (x1 + x2) * 0.5, padT + 10, {
+          size: 9,
+          color: isLight ? '#047857' : '#6ee7b7',
+          align: 'center',
+        });
+      }
     }
 
     // Gridlines
@@ -1347,6 +1539,7 @@ export class DmHaloLabModal {
     // All 4 model density curves
     const sel = this.selectedModel();
     for (const m of d.models) {
+      if (!Array.isArray(m.r_grid_kpc) || !Array.isArray(m.rho_dm_grid_msun_kpc3)) continue;
       const isFocus = sel?.id === m.id;
       ctx.save();
       ctx.strokeStyle = modelColor(m.id, isLight);
@@ -1355,10 +1548,12 @@ export class DmHaloLabModal {
       ctx.setLineDash(modelDash(m.id));
       ctx.beginPath();
       let started = false;
-      for (let i = 0; i < m.r_grid_kpc.length; i++) {
+      const len = Math.min(m.r_grid_kpc.length, m.rho_dm_grid_msun_kpc3.length);
+      for (let i = 0; i < len; i++) {
+        const rk = m.r_grid_kpc[i];
         const rho = m.rho_dm_grid_msun_kpc3[i];
-        if (rho <= 1e2) continue;
-        const px = xOf(Math.log10(m.r_grid_kpc[i]));
+        if (!Number.isFinite(rk) || rk <= 0 || !Number.isFinite(rho) || rho <= 1e2) continue;
+        const px = xOf(Math.log10(rk));
         const py = yOf(Math.max(logRhoMin, Math.min(logRhoMax, Math.log10(rho))));
         if (!started) {
           ctx.moveTo(px, py);
@@ -1411,7 +1606,7 @@ export class DmHaloLabModal {
     ctx.restore();
 
     this.rhoReadoutEl.innerHTML = formatMathHtml(
-      `$R_{200c}=${best.r200c_kpc.toFixed(0)}$ kpc\u2003$r_s=${best.rs_kpc.toFixed(1)}$ kpc`,
+      `$R_{200c}=${safeFixed(best.r200c_kpc, 0)}$ kpc\u2003$r_s=${safeFixed(best.rs_kpc, 1)}$ kpc`,
     );
   }
 
@@ -1425,7 +1620,7 @@ export class DmHaloLabModal {
     ctx.fillRect(0, 0, w, h);
 
     const d = this.data;
-    if (!d) return;
+    if (!d || d.models.length === 0) return;
     const best = this.selectedModel() ?? d.models[0];
 
     const padT = 22;
@@ -1491,7 +1686,8 @@ export class DmHaloLabModal {
       ctx.stroke();
 
       // Active galaxy point
-      const logRatio = Math.max(xMin, Math.min(xMax, Math.log10(Math.max(1e-6, d.m_star_msun / best.m200c_msun))));
+      const denomM200 = best.m200c_msun > 0 && Number.isFinite(best.m200c_msun) ? best.m200c_msun : 1;
+      const logRatio = Math.max(xMin, Math.min(xMax, Math.log10(Math.max(1e-6, finiteOr(d.m_star_msun, 0) / denomM200))));
       const px = xOf(logRatio);
       const py = yOf(Math.max(yMin, Math.min(yMax, best.alpha_in)));
       ctx.fillStyle = modelColor(best.id, isLight);
@@ -1555,31 +1751,36 @@ export class DmHaloLabModal {
       }
 
       // Dutton+14 +-0.11 dex band
-      ctx.fillStyle = isLight ? 'rgba(124, 58, 237, 0.14)' : 'rgba(192, 132, 252, 0.16)';
-      ctx.beginPath();
-      d.dutton_maccio14_curve.forEach((pt, i) => {
-        const px = xOf(pt.x);
-        const py = yOf(Math.log10(pt.y_hi));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      for (let i = d.dutton_maccio14_curve.length - 1; i >= 0; i--) {
-        const pt = d.dutton_maccio14_curve[i];
-        ctx.lineTo(xOf(pt.x), yOf(Math.log10(pt.y_lo)));
-      }
-      ctx.closePath();
-      ctx.fill();
+      const dmPts = d.dutton_maccio14_curve.filter(
+        (pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y) && pt.y > 0 && Number.isFinite(pt.y_lo) && pt.y_lo > 0 && Number.isFinite(pt.y_hi) && pt.y_hi > 0,
+      );
+      if (dmPts.length >= 2) {
+        ctx.fillStyle = isLight ? 'rgba(124, 58, 237, 0.14)' : 'rgba(192, 132, 252, 0.16)';
+        ctx.beginPath();
+        dmPts.forEach((pt, i) => {
+          const px = xOf(pt.x);
+          const py = yOf(Math.log10(pt.y_hi));
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        for (let i = dmPts.length - 1; i >= 0; i--) {
+          const pt = dmPts[i];
+          ctx.lineTo(xOf(pt.x), yOf(Math.log10(pt.y_lo)));
+        }
+        ctx.closePath();
+        ctx.fill();
 
-      ctx.strokeStyle = isLight ? '#7c3aed' : '#c084fc';
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      d.dutton_maccio14_curve.forEach((pt, i) => {
-        const px = xOf(pt.x);
-        const py = yOf(Math.log10(pt.y));
-        if (i === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
-      });
-      ctx.stroke();
+        ctx.strokeStyle = isLight ? '#7c3aed' : '#c084fc';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        dmPts.forEach((pt, i) => {
+          const px = xOf(pt.x);
+          const py = yOf(Math.log10(pt.y));
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+      }
 
       // Plot all 4 fitted models (highlight best)
       for (const m of d.models) {
@@ -1748,12 +1949,12 @@ export class DmHaloLabModal {
     });
 
     // Galaxy RAR points colored by radius R (inner amber -> outer cyan)
-    const rMin = Math.min(...rar.points.map((p) => p.r_kpc), 0.1);
-    const rMax = Math.max(...rar.points.map((p) => p.r_kpc), 1.0);
+    const rMin = finiteMin(rar.points.map((p) => p.r_kpc), 0.1);
+    const rMax = Math.max(rMin + 0.01, finiteMax(rar.points.map((p) => p.r_kpc), 1.0));
     rar.points.forEach((p, idx) => {
-      const t = (p.r_kpc - rMin) / Math.max(0.01, rMax - rMin);
-      const px = xOf(Math.max(xMin, Math.min(xMax, p.log10_g_bar)));
-      const py = yOf(Math.max(yMin, Math.min(yMax, p.log10_g_obs)));
+      const t = (finiteOr(p.r_kpc, rMin) - rMin) / Math.max(0.01, rMax - rMin);
+      const px = xOf(Math.max(xMin, Math.min(xMax, finiteOr(p.log10_g_bar, xMin))));
+      const py = yOf(Math.max(yMin, Math.min(yMax, finiteOr(p.log10_g_obs, yMin))));
       const isHover = this.hoverRarIdx === idx;
       ctx.fillStyle = lerpColorHex(t, isLight);
       ctx.strokeStyle = isLight ? '#0f172a' : '#0b0d14';
@@ -1782,7 +1983,7 @@ export class DmHaloLabModal {
 
     // Lower residual strip: Delta log10(g_obs / g_RAR) [dex]
     const resTop = padT + mainH + resGap;
-    const maxDex = Math.max(0.32, ...rar.points.map((p) => Math.abs(p.residual_dex))) * 1.18;
+    const maxDex = Math.max(0.32, finiteMax(rar.points.map((p) => Math.abs(finiteOr(p.residual_dex, 0))), 0.32)) * 1.18;
     const yResOf = (dex: number) => resTop + 0.5 * resH - (dex / maxDex) * (0.44 * resH);
 
     // +-0.13 dex band
@@ -1844,32 +2045,38 @@ export class DmHaloLabModal {
 
     if (this.hoverRarIdx !== null && rar.points[this.hoverRarIdx]) {
       const p = rar.points[this.hoverRarIdx];
-      this.rarReadoutEl.textContent = `R=${p.r_kpc.toFixed(2)} kpc\u2003log g_bar=${p.log10_g_bar.toFixed(2)}\u2003Δ=${p.residual_dex >= 0 ? '+' : ''}${p.residual_dex.toFixed(3)} dex`;
+      const res = finiteOr(p.residual_dex, 0);
+      this.rarReadoutEl.textContent = `R=${safeFixed(p.r_kpc, 2)} kpc\u2003log g_bar=${safeFixed(p.log10_g_bar, 2)}\u2003Δ=${res >= 0 ? '+' : ''}${safeFixed(res, 3)} dex`;
     } else {
-      this.rarReadoutEl.textContent = `RMS=${rar.rms_residual_dex.toFixed(3)} dex\u2003Mean=${rar.mean_residual_dex >= 0 ? '+' : ''}${rar.mean_residual_dex.toFixed(3)} dex`;
+      const meanRes = finiteOr(rar.mean_residual_dex, 0);
+      this.rarReadoutEl.textContent = `RMS=${safeFixed(rar.rms_residual_dex, 3)} dex\u2003Mean=${meanRes >= 0 ? '+' : ''}${safeFixed(meanRes, 3)} dex`;
     }
   }
 
   private exportCsv(): void {
-    if (!this.data?.csv) return;
+    if (!this.data || typeof this.data.csv !== 'string' || !this.data.csv.trim()) return;
     const blob = new Blob([this.data.csv], { type: 'text/csv;charset=utf-8' });
-    const filename = `halosight_dm_halos_${this.data.source_id}.csv`;
+    const filename = sanitizeExportFilename(`halosight_dm_halos_${this.data.source_id}.csv`, 'halosight_dm_halos.csv');
     triggerBlobDownload(blob, filename);
     uisfx.play('select');
     this.opts.onNotify?.('Exported DM Halo CSV', filename);
   }
 
   private async copyLatex(): Promise<void> {
-    if (!this.data?.apj_latex) return;
+    if (!this.data || typeof this.data.apj_latex !== 'string' || !this.data.apj_latex.trim()) return;
+    const filename = sanitizeExportFilename(`halosight_dm_halos_${this.data.source_id}.tex`, 'halosight_dm_halos.tex');
     try {
-      await navigator.clipboard.writeText(this.data.apj_latex);
-      uisfx.play('select');
-      this.opts.onNotify?.('Copied ApJ LaTeX table', '4-model halo comparison ready to paste');
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(this.data.apj_latex);
+        uisfx.play('select');
+        this.opts.onNotify?.('Copied ApJ LaTeX table', '4-model halo comparison ready to paste');
+        return;
+      }
     } catch {
-      const blob = new Blob([this.data.apj_latex], { type: 'text/plain;charset=utf-8' });
-      const filename = `halosight_dm_halos_${this.data.source_id}.tex`;
-      triggerBlobDownload(blob, filename);
-      this.opts.onNotify?.('Downloaded ApJ LaTeX table', filename);
+      // Fall through to file download
     }
+    const blob = new Blob([this.data.apj_latex], { type: 'text/plain;charset=utf-8' });
+    triggerBlobDownload(blob, filename);
+    this.opts.onNotify?.('Downloaded ApJ LaTeX table', filename);
   }
 }

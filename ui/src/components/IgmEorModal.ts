@@ -6,7 +6,8 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
-import { downloadTextFile } from '../lib/exportUtils';
+import { downloadTextFile, sanitizeExportFilename } from '../lib/exportUtils';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
@@ -298,10 +299,221 @@ const CMAP_EOR_DIVERGING: readonly RgbStop[] = [
   [255, 246, 200],
 ];
 
-let stylesInjected = false;
+const VALID_IGM_TABS: ReadonlySet<IgmEorTabId> = new Set([
+  'lya_p1d',
+  'thermal_tau',
+  'eor_power',
+  'eor_tomo',
+]);
+const VALID_IGM_SOURCES: ReadonlySet<IgmSourceId> = new Set(['synthetic_igm', 'active']);
+const VALID_P1D_UNITS: ReadonlySet<P1dAxisUnit> = new Set(['velocity', 'comoving']);
+const VALID_SPIN_REGIMES: ReadonlySet<SpinRegimeId> = new Set([
+  'saturated',
+  'cold_absorption',
+  'equilibrium',
+]);
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function finiteOr(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function safeFixed(v: unknown, digits: number, fallback = '—'): string {
+  return typeof v === 'number' && Number.isFinite(v) ? v.toFixed(digits) : fallback;
+}
+
+function finiteMax(vals: readonly number[], fallback: number): number {
+  let out = -Infinity;
+  for (let i = 0; i < vals.length; i++) {
+    const v = vals[i];
+    if (Number.isFinite(v) && v > out) out = v;
+  }
+  return Number.isFinite(out) ? out : fallback;
+}
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function clampFinite(raw: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+export function clampLyaRedshift(raw: unknown, fallback = 3.0): number {
+  return clampFinite(raw, 2.2, 6.0, fallback);
+}
+
+export function clampEorRedshift(raw: unknown, fallback = 8.0): number {
+  return clampFinite(raw, 6.0, 12.0, fallback);
+}
+
+export function clampMeanXHii(raw: unknown, fallback = 0.45): number {
+  return clampFinite(raw, 0.0, 0.95, fallback);
+}
+
+export function clampFovDeg(raw: unknown, fallback = 45.0): number {
+  return clampFinite(raw, 15.0, 90.0, fallback);
+}
+
+export function clampLyaSkewers(raw: unknown, fallback = 64): number {
+  const n = typeof raw === 'number' ? raw : typeof raw === 'string' && raw.trim() !== '' ? Number(raw) : NaN;
+  if (!Number.isFinite(n) || n <= 0) return fallback;
+  return Math.max(4, Math.min(512, Math.round(n)));
+}
+
+function normalizeLyaResult(raw: unknown): LyaForestResult | null {
+  if (!isPlainObject(raw)) return null;
+  if (!Array.isArray(raw.p1d_bins) || !isPlainObject(raw.thermal_state) || !isPlainObject(raw.dark_gaps) || !isPlainObject(raw.heii_ratio)) {
+    return null;
+  }
+  const ts = raw.thermal_state;
+  const dg = raw.dark_gaps;
+  const he = raw.heii_ratio;
+  const sk = isPlainObject(raw.sample_skewer) ? raw.sample_skewer : {};
+  return {
+    source: typeof raw.source === 'string' ? raw.source : 'synthetic_igm',
+    snapshot_name: typeof raw.snapshot_name === 'string' ? raw.snapshot_name : '',
+    redshift: finiteOr(raw.redshift, 3.0),
+    n_skewers: finiteOr(raw.n_skewers, 0),
+    n_pixels: finiteOr(raw.n_pixels, 0),
+    box_length_hmpc: finiteOr(raw.box_length_hmpc, 40.0),
+    velocity_length_kms: finiteOr(raw.velocity_length_kms, 0),
+    dv_kms: finiteOr(raw.dv_kms, 0),
+    mean_flux_raw: finiteOr(raw.mean_flux_raw, 0),
+    tau_eff_raw: finiteOr(raw.tau_eff_raw, 0),
+    rescaled: Boolean(raw.rescaled),
+    tau_rescale_factor: finiteOr(raw.tau_rescale_factor, 1.0),
+    tau_eff_target: finiteOr(raw.tau_eff_target, 0),
+    mean_flux: finiteOr(raw.mean_flux, 0),
+    tau_eff: finiteOr(raw.tau_eff, 0),
+    p1d_bins: raw.p1d_bins.filter(isPlainObject) as unknown as LyaP1dBin[],
+    flux_pdf: Array.isArray(raw.flux_pdf) ? (raw.flux_pdf.filter(isPlainObject) as unknown as FluxPdfBin[]) : [],
+    dark_gaps: {
+      flux_threshold: finiteOr(dg.flux_threshold, 0.05),
+      total_gaps: finiteOr(dg.total_gaps, 0),
+      max_gap_hmpc: finiteOr(dg.max_gap_hmpc, 0),
+      mean_gap_hmpc: finiteOr(dg.mean_gap_hmpc, 0),
+      dark_pixel_fraction: finiteOr(dg.dark_pixel_fraction, 0),
+      bins: Array.isArray(dg.bins) ? (dg.bins.filter(isPlainObject) as unknown as DarkGapBin[]) : [],
+    },
+    heii_ratio: {
+      eta_median: finiteOr(he.eta_median, 0),
+      eta_p16: finiteOr(he.eta_p16, 0),
+      eta_p84: finiteOr(he.eta_p84, 0),
+      tau_heii_eff: finiteOr(he.tau_heii_eff, 0),
+      tau_hi_eff: finiteOr(he.tau_hi_eff, 0),
+      uv_slope_alpha: finiteOr(he.uv_slope_alpha, 0),
+      regime_label: typeof he.regime_label === 'string' ? he.regime_label : '',
+    },
+    thermal_state: {
+      t0_k: finiteOr(ts.t0_k, 0),
+      t0_err_k: finiteOr(ts.t0_err_k, 0),
+      gamma: finiteOr(ts.gamma, 1),
+      gamma_err: finiteOr(ts.gamma_err, 0),
+      r_squared: finiteOr(ts.r_squared, 0),
+      n_fit_cells: finiteOr(ts.n_fit_cells, 0),
+      log_delta_min: finiteOr(ts.log_delta_min, -1.0),
+      log_delta_max: finiteOr(ts.log_delta_max, 2.0),
+      log_t_min: finiteOr(ts.log_t_min, 3.5),
+      log_t_max: finiteOr(ts.log_t_max, 5.5),
+      grid_nx: finiteOr(ts.grid_nx, 0),
+      grid_ny: finiteOr(ts.grid_ny, 0),
+      hist_2d: Array.isArray(ts.hist_2d) ? (ts.hist_2d as number[]) : [],
+    },
+    scorecards: Array.isArray(raw.scorecards) ? (raw.scorecards.filter(isPlainObject) as unknown as P1dScorecard[]) : [],
+    tau_evolution_track: Array.isArray(raw.tau_evolution_track)
+      ? (raw.tau_evolution_track.filter(isPlainObject) as unknown as TauEffEvolutionPoint[])
+      : [],
+    sample_skewer: {
+      v_kms: Array.isArray(sk.v_kms) ? (sk.v_kms as number[]) : [],
+      flux_hi: Array.isArray(sk.flux_hi) ? (sk.flux_hi as number[]) : [],
+      tau_hi: Array.isArray(sk.tau_hi) ? (sk.tau_hi as number[]) : [],
+      flux_heii: Array.isArray(sk.flux_heii) ? (sk.flux_heii as number[]) : [],
+    },
+    elapsed_ms: finiteOr(raw.elapsed_ms, 0),
+  };
+}
+
+function normalizeEorResult(raw: unknown): Eor21cmResult | null {
+  if (!isPlainObject(raw)) return null;
+  if (!isPlainObject(raw.cylindrical_power) || !isPlainObject(raw.bubble_dist) || !Array.isArray(raw.spherical_power)) {
+    return null;
+  }
+  const cyl = raw.cylindrical_power;
+  const bd = raw.bubble_dist;
+  const rawSpin = raw.spin_regime;
+  const spinRegime: SpinRegimeId =
+    typeof rawSpin === 'string' && VALID_SPIN_REGIMES.has(rawSpin as SpinRegimeId)
+      ? (rawSpin as SpinRegimeId)
+      : 'saturated';
+  return {
+    redshift: finiteOr(raw.redshift, 8.0),
+    grid_n: finiteOr(raw.grid_n, 0),
+    box_size_hmpc: finiteOr(raw.box_size_hmpc, 150.0),
+    voxel_size_hmpc: finiteOr(raw.voxel_size_hmpc, 0),
+    mean_x_hii: finiteOr(raw.mean_x_hii, 0),
+    mean_x_hi: finiteOr(raw.mean_x_hi, 0),
+    spin_regime: spinRegime,
+    spin_regime_label: typeof raw.spin_regime_label === 'string' ? raw.spin_regime_label : '',
+    t_cmb_k: finiteOr(raw.t_cmb_k, 0),
+    t_spin_k: finiteOr(raw.t_spin_k, 0),
+    include_rsd: Boolean(raw.include_rsd),
+    tb_mean_mk: finiteOr(raw.tb_mean_mk, 0),
+    tb_rms_mk: finiteOr(raw.tb_rms_mk, 0),
+    tb_min_mk: finiteOr(raw.tb_min_mk, 0),
+    tb_max_mk: finiteOr(raw.tb_max_mk, 0),
+    spherical_power: raw.spherical_power.filter(isPlainObject) as unknown as Power21cmSphericalBin[],
+    cylindrical_power: {
+      n_perp: finiteOr(cyl.n_perp, 0),
+      n_par: finiteOr(cyl.n_par, 0),
+      k_perp_centers: Array.isArray(cyl.k_perp_centers) ? (cyl.k_perp_centers as number[]) : [],
+      k_par_centers: Array.isArray(cyl.k_par_centers) ? (cyl.k_par_centers as number[]) : [],
+      p21_grid: Array.isArray(cyl.p21_grid) ? (cyl.p21_grid as number[]) : [],
+      delta2_grid: Array.isArray(cyl.delta2_grid) ? (cyl.delta2_grid as number[]) : [],
+      wedge_slope_horizon: finiteOr(cyl.wedge_slope_horizon, 0),
+      wedge_slope_fov: finiteOr(cyl.wedge_slope_fov, 0),
+      fov_deg: finiteOr(cyl.fov_deg, 45),
+      eor_window_mode_fraction: finiteOr(cyl.eor_window_mode_fraction, 0),
+    },
+    bubble_dist: {
+      n_rays: finiteOr(bd.n_rays, 0),
+      r_peak_hmpc: finiteOr(bd.r_peak_hmpc, 0),
+      r_mean_hmpc: finiteOr(bd.r_mean_hmpc, 0),
+      r_median_hmpc: finiteOr(bd.r_median_hmpc, 0),
+      bins: Array.isArray(bd.bins) ? (bd.bins.filter(isPlainObject) as unknown as BubbleSizeBin[]) : [],
+    },
+    limit_scorecards: Array.isArray(raw.limit_scorecards)
+      ? (raw.limit_scorecards.filter(isPlainObject) as unknown as EorLimitScorecard[])
+      : [],
+    slice_tb_mk: Array.isArray(raw.slice_tb_mk) ? (raw.slice_tb_mk as number[]) : [],
+    slice_x_hii: Array.isArray(raw.slice_x_hii) ? (raw.slice_x_hii as number[]) : [],
+    elapsed_ms: finiteOr(raw.elapsed_ms, 0),
+  };
+}
+
+function normalizeBenchmarksBundle(raw: unknown): IgmEorBenchmarksBundle | null {
+  if (!isPlainObject(raw)) return null;
+  return {
+    desi_edr_fft: Array.isArray(raw.desi_edr_fft) ? (raw.desi_edr_fft.filter(isPlainObject) as unknown as P1dBenchmarkDataset[]) : [],
+    desi_edr_qmle: Array.isArray(raw.desi_edr_qmle) ? (raw.desi_edr_qmle.filter(isPlainObject) as unknown as P1dBenchmarkDataset[]) : [],
+    eboss_dr14: Array.isArray(raw.eboss_dr14) ? (raw.eboss_dr14.filter(isPlainObject) as unknown as P1dBenchmarkDataset[]) : [],
+    tau_eff_becker13: Array.isArray(raw.tau_eff_becker13) ? (raw.tau_eff_becker13.filter(isPlainObject) as unknown as TauEffBenchmarkPoint[]) : [],
+    tau_eff_bosman22: Array.isArray(raw.tau_eff_bosman22) ? (raw.tau_eff_bosman22.filter(isPlainObject) as unknown as TauEffBenchmarkPoint[]) : [],
+    eor_21cm_limits: Array.isArray(raw.eor_21cm_limits) ? (raw.eor_21cm_limits.filter(isPlainObject) as unknown as Eor21cmUpperLimit[]) : [],
+    ska1_low_sensitivity: Array.isArray(raw.ska1_low_sensitivity)
+      ? (raw.ska1_low_sensitivity.filter(isPlainObject) as unknown as Ska1LowSensitivityPoint[])
+      : undefined,
+    references: Array.isArray(raw.references) ? (raw.references.filter(isPlainObject) as unknown as BibtexReference[]) : [],
+  };
+}
+
 function ensureIgmEorStyles(): void {
-  if (stylesInjected || typeof document === 'undefined') return;
-  stylesInjected = true;
+  if (typeof document === 'undefined' || !document.head) return;
   if (document.getElementById('cgs-igm-eor-styles')) return;
   const style = document.createElement('style');
   style.id = 'cgs-igm-eor-styles';
@@ -825,11 +1037,17 @@ export class IgmEorModal {
 
   private lyaAbort: AbortController | null = null;
   private eorAbort: AbortController | null = null;
+  private benchmarksAbort: AbortController | null = null;
+  private exportAbort: AbortController | null = null;
   private lyaSeq = 0;
   private eorSeq = 0;
   private debounceTimer: number | null = null;
+  private focusRafId: number | null = null;
+  private tabRafId: number | null = null;
   private dirtyLya = false;
   private dirtyEor = false;
+  private destroyed = false;
+  private unbindBackdrop: (() => void) | null = null;
 
   // DOM slots
   private statusEl!: HTMLElement;
@@ -941,10 +1159,12 @@ export class IgmEorModal {
 
         <div class="igm-tabs" role="tablist" aria-label="IGM and EoR Observatory Tabs">
           <button
+            id="igm-tab-lya_p1d"
             type="button"
             class="igm-tab-btn active"
             role="tab" tabindex="0"
             aria-selected="true"
+            aria-controls="igm-pane-lya_p1d"
             data-igm-tab="lya_p1d"
             data-cursor="pointer"
             data-tip-title="Ly-alpha 1D Flux Power Spectrum"
@@ -953,10 +1173,12 @@ export class IgmEorModal {
             ${formatMathHtml('1. Ly$\\alpha$ $P_{\\rm 1D}(k)$')}
           </button>
           <button
+            id="igm-tab-thermal_tau"
             type="button"
             class="igm-tab-btn"
             role="tab" tabindex="-1"
             aria-selected="false"
+            aria-controls="igm-pane-thermal_tau"
             data-igm-tab="thermal_tau"
             data-cursor="pointer"
             data-tip-title="Optical Depth & Thermal State"
@@ -965,10 +1187,12 @@ export class IgmEorModal {
             ${formatMathHtml('2. $\\tau_{\\rm eff}(z)$ & Thermal State')}
           </button>
           <button
+            id="igm-tab-eor_power"
             type="button"
             class="igm-tab-btn"
             role="tab" tabindex="-1"
             aria-selected="false"
+            aria-controls="igm-pane-eor_power"
             data-igm-tab="eor_power"
             data-cursor="pointer"
             data-tip-title="21 cm EoR Power Spectrum & Wedge"
@@ -977,10 +1201,12 @@ export class IgmEorModal {
             ${formatMathHtml('3. 21 cm EoR $\\Delta^2_{21}(k)$ & Wedge')}
           </button>
           <button
+            id="igm-tab-eor_tomo"
             type="button"
             class="igm-tab-btn"
             role="tab" tabindex="-1"
             aria-selected="false"
+            aria-controls="igm-pane-eor_tomo"
             data-igm-tab="eor_tomo"
             data-cursor="pointer"
             data-tip-title="EoR Ionized Bubble Tomography"
@@ -1138,6 +1364,7 @@ export class IgmEorModal {
                 max="90"
                 step="5"
                 value="45"
+                aria-label="Primary-beam field-of-view angle in degrees"
               />
               <span class="igm-val-pill" data-slot="igm-fov-val">45°</span>
             </label>
@@ -1160,7 +1387,7 @@ export class IgmEorModal {
 
         <div class="igm-body">
           <!-- TAB 1: Ly-alpha P_1D(k) -->
-          <div class="igm-tab-pane active" data-igm-pane="lya_p1d">
+          <div id="igm-pane-lya_p1d" class="igm-tab-pane active" role="tabpanel" aria-labelledby="igm-tab-lya_p1d" aria-hidden="false" data-igm-pane="lya_p1d">
             <div class="igm-split-2">
               <section class="igm-panel">
                 <div class="igm-panel-head">
@@ -1203,7 +1430,7 @@ export class IgmEorModal {
           </div>
 
           <!-- TAB 2: tau_eff(z) & Thermal State -->
-          <div class="igm-tab-pane" data-igm-pane="thermal_tau">
+          <div id="igm-pane-thermal_tau" class="igm-tab-pane" role="tabpanel" aria-labelledby="igm-tab-thermal_tau" aria-hidden="true" data-igm-pane="thermal_tau">
             <div class="igm-split-even">
               <section class="igm-panel">
                 <div class="igm-panel-head">
@@ -1264,7 +1491,7 @@ export class IgmEorModal {
           </div>
 
           <!-- TAB 3: 21 cm EoR Delta^2_21(k) & Foreground Wedge -->
-          <div class="igm-tab-pane" data-igm-pane="eor_power">
+          <div id="igm-pane-eor_power" class="igm-tab-pane" role="tabpanel" aria-labelledby="igm-tab-eor_power" aria-hidden="true" data-igm-pane="eor_power">
             <div class="igm-split-even">
               <div class="igm-col-stack">
                 <section class="igm-panel" style="flex:1.4;">
@@ -1305,7 +1532,7 @@ export class IgmEorModal {
           </div>
 
           <!-- TAB 4: EoR Bubble Tomography -->
-          <div class="igm-tab-pane" data-igm-pane="eor_tomo">
+          <div id="igm-pane-eor_tomo" class="igm-tab-pane" role="tabpanel" aria-labelledby="igm-tab-eor_tomo" aria-hidden="true" data-igm-pane="eor_tomo">
             <div class="igm-split-even">
               <section class="igm-panel">
                 <div class="igm-panel-head">
@@ -1361,11 +1588,7 @@ export class IgmEorModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
-    });
+    this.unbindBackdrop = bindBackdropClickGuard(this.el, () => this.close());
 
     this.el.querySelector('[data-igm-close]')?.addEventListener('click', () => this.close());
 
@@ -1373,7 +1596,7 @@ export class IgmEorModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-igm-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.igmTab as IgmEorTabId;
-        if (tab && tab !== this.activeTab) {
+        if (tab && VALID_IGM_TABS.has(tab) && tab !== this.activeTab) {
           uisfx.play('select');
           this.setActiveTab(tab);
         }
@@ -1383,7 +1606,9 @@ export class IgmEorModal {
     // Ly-alpha source
     const srcSel = this.el.querySelector<HTMLSelectElement>('[data-igm-lya-source]');
     srcSel?.addEventListener('change', () => {
-      this.lyaSource = (srcSel.value as IgmSourceId) || 'synthetic_igm';
+      const candidate = srcSel.value as IgmSourceId;
+      this.lyaSource = VALID_IGM_SOURCES.has(candidate) ? candidate : 'synthetic_igm';
+      srcSel.value = this.lyaSource;
       uisfx.play('select');
       void this.fetchLya();
     });
@@ -1392,7 +1617,7 @@ export class IgmEorModal {
     const lyaZInput = this.el.querySelector<HTMLInputElement>('[data-igm-lya-z]');
     const lyaZVal = this.el.querySelector<HTMLElement>('[data-slot="igm-lya-z-val"]');
     lyaZInput?.addEventListener('input', () => {
-      this.lyaRedshift = Number(lyaZInput.value);
+      this.lyaRedshift = clampLyaRedshift(lyaZInput.value, this.lyaRedshift);
       if (lyaZVal) lyaZVal.textContent = this.lyaRedshift.toFixed(1);
       this.scheduleFetch('lya');
     });
@@ -1414,7 +1639,7 @@ export class IgmEorModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-igm-p1d-unit]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const u = btn.dataset.igmP1dUnit as P1dAxisUnit;
-        if (!u || u === this.p1dUnit) return;
+        if (!u || !VALID_P1D_UNITS.has(u) || u === this.p1dUnit) return;
         this.p1dUnit = u;
         this.el.querySelectorAll<HTMLButtonElement>('[data-igm-p1d-unit]').forEach((b) => {
           const active = b.dataset.igmP1dUnit === u;
@@ -1430,7 +1655,7 @@ export class IgmEorModal {
     const eorZInput = this.el.querySelector<HTMLInputElement>('[data-igm-eor-z]');
     const eorZVal = this.el.querySelector<HTMLElement>('[data-slot="igm-eor-z-val"]');
     eorZInput?.addEventListener('input', () => {
-      this.eorRedshift = Number(eorZInput.value);
+      this.eorRedshift = clampEorRedshift(eorZInput.value, this.eorRedshift);
       if (eorZVal) eorZVal.textContent = this.eorRedshift.toFixed(1);
       this.scheduleFetch('eor');
     });
@@ -1438,7 +1663,7 @@ export class IgmEorModal {
     const xhiiInput = this.el.querySelector<HTMLInputElement>('[data-igm-xhii]');
     const xhiiVal = this.el.querySelector<HTMLElement>('[data-slot="igm-xhii-val"]');
     xhiiInput?.addEventListener('input', () => {
-      this.meanXHii = Number(xhiiInput.value);
+      this.meanXHii = clampMeanXHii(xhiiInput.value, this.meanXHii);
       if (xhiiVal) xhiiVal.textContent = this.meanXHii.toFixed(2);
       this.scheduleFetch('eor');
     });
@@ -1446,7 +1671,7 @@ export class IgmEorModal {
     const fovInput = this.el.querySelector<HTMLInputElement>('[data-igm-fov]');
     const fovVal = this.el.querySelector<HTMLElement>('[data-slot="igm-fov-val"]');
     fovInput?.addEventListener('input', () => {
-      this.fovDeg = Number(fovInput.value);
+      this.fovDeg = clampFovDeg(fovInput.value, this.fovDeg);
       if (fovVal) fovVal.textContent = `${this.fovDeg.toFixed(0)}°`;
       this.scheduleFetch('eor');
     });
@@ -1455,7 +1680,7 @@ export class IgmEorModal {
     this.el.querySelectorAll<HTMLButtonElement>('[data-igm-spin]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const regime = btn.dataset.igmSpin as SpinRegimeId;
-        if (!regime || regime === this.spinRegime) return;
+        if (!regime || !VALID_SPIN_REGIMES.has(regime) || regime === this.spinRegime) return;
         this.spinRegime = regime;
         this.el.querySelectorAll<HTMLButtonElement>('[data-igm-spin]').forEach((b) => {
           const active = b.dataset.igmSpin === regime;
@@ -1503,6 +1728,7 @@ export class IgmEorModal {
   }
 
   private scheduleFetch(which: 'lya' | 'eor'): void {
+    if (this.destroyed) return;
     if (which === 'lya') {
       this.dirtyLya = true;
     } else {
@@ -1513,12 +1739,41 @@ export class IgmEorModal {
     }
     this.debounceTimer = window.setTimeout(() => {
       this.debounceTimer = null;
-      if (which === 'lya') {
-        void this.fetchLya();
-      } else {
-        void this.fetchEor();
-      }
+      if (this.destroyed || !this.openState) return;
+      const runLya = this.dirtyLya;
+      const runEor = this.dirtyEor;
+      if (runLya) void this.fetchLya();
+      if (runEor) void this.fetchEor();
     }, 90);
+  }
+
+  private cancelPendingRafs(): void {
+    if (typeof cancelAnimationFrame === 'function') {
+      if (this.focusRafId !== null) {
+        cancelAnimationFrame(this.focusRafId);
+        this.focusRafId = null;
+      }
+      if (this.tabRafId !== null) {
+        cancelAnimationFrame(this.tabRafId);
+        this.tabRafId = null;
+      }
+    } else {
+      this.focusRafId = null;
+      this.tabRafId = null;
+    }
+  }
+
+  private abortInFlight(): void {
+    this.lyaSeq += 1;
+    this.eorSeq += 1;
+    this.lyaAbort?.abort();
+    this.lyaAbort = null;
+    this.eorAbort?.abort();
+    this.eorAbort = null;
+    this.benchmarksAbort?.abort();
+    this.benchmarksAbort = null;
+    this.exportAbort?.abort();
+    this.exportAbort = null;
   }
 
   isOpen(): boolean {
@@ -1526,21 +1781,33 @@ export class IgmEorModal {
   }
 
   open(tab?: IgmEorTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) {
+    if (this.destroyed) return;
+    if (tab && VALID_IGM_TABS.has(tab)) {
       this.activeTab = tab;
     }
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.syncTabChrome();
+    this._bindRovingTablists();
 
+    this.cancelPendingRafs();
     const dialog = this.el.querySelector<HTMLElement>('[data-igm-eor-dialog]');
-    requestAnimationFrame(() => dialog?.focus());
+    if (typeof requestAnimationFrame === 'function') {
+      this.focusRafId = requestAnimationFrame(() => {
+        this.focusRafId = null;
+        if (!this.openState || this.destroyed || !dialog?.isConnected) return;
+        try {
+          dialog.focus({ preventScroll: true });
+        } catch {
+          // Ignore focus errors in mock/headless DOM
+        }
+      });
+    }
 
     void this.ensureInitialLoad();
-      this._bindRovingTablists();
   }
 
   /** Apply recorded macro parameters (redshift, n_skewers, k_min_s_km, k_max_s_km) and recompute. */
@@ -1550,25 +1817,35 @@ export class IgmEorModal {
     kMinSKm?: number;
     kMaxSKm?: number;
   }): void {
+    if (!isPlainObject(params)) return;
     this.activeTab = 'lya_p1d';
     if (typeof params.redshift === 'number' && Number.isFinite(params.redshift) && params.redshift >= 0) {
-      this.lyaRedshift = Number(params.redshift.toFixed(2));
+      this.lyaRedshift = Number(Math.min(20, params.redshift).toFixed(2));
       const lyaZInput = this.el.querySelector<HTMLInputElement>('[data-igm-lya-z]');
       const lyaZVal = this.el.querySelector<HTMLElement>('[data-slot="igm-lya-z-val"]');
-      if (lyaZInput) lyaZInput.value = String(this.lyaRedshift);
+      if (lyaZInput) lyaZInput.value = String(clampLyaRedshift(this.lyaRedshift));
       if (lyaZVal) lyaZVal.textContent = this.lyaRedshift.toFixed(1);
     }
     if (typeof params.nSkewers === 'number' && Number.isFinite(params.nSkewers) && params.nSkewers > 0) {
-      this.lyaSkewers = Math.max(4, Math.min(512, Math.round(params.nSkewers)));
+      this.lyaSkewers = clampLyaSkewers(params.nSkewers, this.lyaSkewers);
     }
-    if (typeof params.kMinSKm === 'number' && Number.isFinite(params.kMinSKm) && params.kMinSKm > 0) {
-      this.kMinSKm = params.kMinSKm;
-    }
-    if (typeof params.kMaxSKm === 'number' && Number.isFinite(params.kMaxSKm) && params.kMaxSKm > 0) {
-      this.kMaxSKm = params.kMaxSKm;
+    const nextKMin =
+      typeof params.kMinSKm === 'number' && Number.isFinite(params.kMinSKm) && params.kMinSKm > 0
+        ? params.kMinSKm
+        : this.kMinSKm;
+    const nextKMax =
+      typeof params.kMaxSKm === 'number' && Number.isFinite(params.kMaxSKm) && params.kMaxSKm > 0
+        ? params.kMaxSKm
+        : this.kMaxSKm;
+    if (nextKMin !== null && nextKMax !== null && nextKMin >= nextKMax) {
+      this.kMinSKm = nextKMax;
+      this.kMaxSKm = nextKMin;
+    } else {
+      this.kMinSKm = nextKMin;
+      this.kMaxSKm = nextKMax;
     }
     this.syncTabChrome();
-    if (this.openState) {
+    if (this.openState && !this.destroyed) {
       void this.fetchLya();
     }
   }
@@ -1579,6 +1856,8 @@ export class IgmEorModal {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.cancelPendingRafs();
+    this.abortInFlight();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -1591,16 +1870,30 @@ export class IgmEorModal {
   }
 
   setActiveTab(tab: IgmEorTabId): void {
+    if (!VALID_IGM_TABS.has(tab)) return;
     this.activeTab = tab;
     this.syncTabChrome();
     this.updateKpiStrip();
-    requestAnimationFrame(() => this.redrawActiveTab());
+    if (typeof requestAnimationFrame === 'function') {
+      if (this.tabRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.tabRafId);
+      }
+      this.tabRafId = requestAnimationFrame(() => {
+        this.tabRafId = null;
+        if (!this.destroyed && this.openState) this.redrawActiveTab();
+      });
+    }
   }
 
   private syncTabChrome(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-igm-tab]')), (btn) => btn.dataset.igmTab === this.activeTab);
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-igm-tab]')),
+      (btn) => btn.dataset.igmTab === this.activeTab,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-igm-pane]').forEach((pane) => {
-      pane.classList.toggle('active', pane.dataset.igmPane === this.activeTab);
+      const active = pane.dataset.igmPane === this.activeTab;
+      pane.classList.toggle('active', active);
+      pane.setAttribute('aria-hidden', String(!active));
     });
     const isLyaTab = this.activeTab === 'lya_p1d' || this.activeTab === 'thermal_tau';
     this.lyaToolbarEl.style.display = isLyaTab ? 'flex' : 'none';
@@ -1627,17 +1920,28 @@ export class IgmEorModal {
   }
 
   private async fetchBenchmarks(): Promise<void> {
+    if (this.destroyed) return;
+    this.benchmarksAbort?.abort();
+    const ctrl = new AbortController();
+    this.benchmarksAbort = ctrl;
     try {
-      const resp = await fetch(`${API_BASE}/api/igm/benchmarks`);
+      const resp = await fetch(`${API_BASE}/api/igm/benchmarks`, { signal: ctrl.signal });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      this.benchmarks = (await resp.json()) as IgmEorBenchmarksBundle;
+      const parsed = normalizeBenchmarksBundle(await resp.json());
+      if (!parsed) throw new Error('Invalid benchmarks payload');
+      if (this.destroyed || this.benchmarksAbort !== ctrl) return;
+      this.benchmarks = parsed;
       if (this.openState) this.redrawActiveTab();
     } catch (err) {
-      this.statusEl.textContent = `Benchmark error: ${String(err)}`;
+      if ((err as Error)?.name === 'AbortError' || this.destroyed || this.benchmarksAbort !== ctrl) return;
+      this.statusEl.textContent = `Benchmark error: ${errMessage(err)}`;
+    } finally {
+      if (this.benchmarksAbort === ctrl) this.benchmarksAbort = null;
     }
   }
 
   private async fetchLya(): Promise<void> {
+    if (this.destroyed) return;
     this.dirtyLya = false;
     this.lyaAbort?.abort();
     const ctrl = new AbortController();
@@ -1679,27 +1983,31 @@ export class IgmEorModal {
         }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = (await resp.json()) as LyaForestResult;
-      if (seq !== this.lyaSeq) return;
+      const json = normalizeLyaResult(await resp.json());
+      if (!json) throw new Error('Invalid Ly-alpha response payload');
+      if (this.destroyed || seq !== this.lyaSeq) return;
       this.lyaData = json;
-      this.statusEl.textContent = `Ly-alpha ready (${json.elapsed_ms.toFixed(1)} ms)`;
+      this.statusEl.textContent = `Ly-alpha ready (${safeFixed(json.elapsed_ms, 1, '0.0')} ms)`;
       this.renderLyaCards();
       this.updateKpiStrip();
       this.redrawActiveTab();
     } catch (err) {
-      if ((err as Error).name === 'AbortError' || seq !== this.lyaSeq) return;
-      this.lyaError = String(err);
+      if ((err as Error)?.name === 'AbortError' || this.destroyed || seq !== this.lyaSeq) return;
+      this.lyaError = errMessage(err);
       this.statusEl.textContent = `Error: ${this.lyaError}`;
       if (!this.lyaData) {
         const msg = escapeHtml(this.lyaError);
-        this.scorecardsEl.innerHTML = `<div class="igm-score-row">${msg}</div>`;
-        this.heiiCardEl.innerHTML = `<div style="font-size:11px;color:var(--text-secondary);">${msg}</div>`;
+        this.scorecardsEl.innerHTML = `<div class="igm-score-row" role="alert">${msg}</div>`;
+        this.heiiCardEl.innerHTML = `<div role="alert" style="font-size:11px;color:var(--text-secondary);">${msg}</div>`;
         this.updateKpiStrip();
       }
+    } finally {
+      if (this.lyaAbort === ctrl) this.lyaAbort = null;
     }
   }
 
   private async fetchEor(): Promise<void> {
+    if (this.destroyed) return;
     this.dirtyEor = false;
     this.eorAbort?.abort();
     const ctrl = new AbortController();
@@ -1734,30 +2042,38 @@ export class IgmEorModal {
         }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = (await resp.json()) as Eor21cmResult;
-      if (seq !== this.eorSeq) return;
+      const json = normalizeEorResult(await resp.json());
+      if (!json) throw new Error('Invalid 21 cm EoR response payload');
+      if (this.destroyed || seq !== this.eorSeq) return;
       this.eorData = json;
-      this.statusEl.textContent = `21 cm EoR ready (${json.elapsed_ms.toFixed(1)} ms)`;
+      this.statusEl.textContent = `21 cm EoR ready (${safeFixed(json.elapsed_ms, 1, '0.0')} ms)`;
       this.renderEorCards();
       this.updateKpiStrip();
       this.redrawActiveTab();
     } catch (err) {
-      if ((err as Error).name === 'AbortError' || seq !== this.eorSeq) return;
-      this.eorError = String(err);
+      if ((err as Error)?.name === 'AbortError' || this.destroyed || seq !== this.eorSeq) return;
+      this.eorError = errMessage(err);
       this.statusEl.textContent = `Error: ${this.eorError}`;
       if (!this.eorData) {
         const msg = escapeHtml(this.eorError);
-        this.eorLimitsEl.innerHTML = `<div class="igm-score-row">${msg}</div>`;
+        this.eorLimitsEl.innerHTML = `<div class="igm-score-row" role="alert">${msg}</div>`;
         this.updateKpiStrip();
       }
+    } finally {
+      if (this.eorAbort === ctrl) this.eorAbort = null;
     }
   }
 
   private async handleExport(format: 'csv' | 'latex'): Promise<void> {
+    if (this.destroyed) return;
+    this.exportAbort?.abort();
+    const ctrl = new AbortController();
+    this.exportAbort = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/igm/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           scope: 'combined',
@@ -1776,28 +2092,56 @@ export class IgmEorModal {
         }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const data = (await resp.json()) as { filename: string; content: string };
+      const raw = await resp.json();
+      if (!isPlainObject(raw) || typeof raw.content !== 'string' || typeof raw.filename !== 'string') {
+        throw new Error('Invalid export payload');
+      }
+      if (this.destroyed || this.exportAbort !== ctrl) return;
+      const safeName = sanitizeExportFilename(
+        raw.filename,
+        format === 'csv' ? 'halosight_igm_eor.csv' : 'halosight_igm_eor.tex',
+      );
       if (format === 'csv') {
-        downloadTextFile(data.content, data.filename, 'text/csv;charset=utf-8');
-        this.opts.onNotify?.('Exported IGM/EoR CSV', data.filename);
+        downloadTextFile(raw.content, safeName, 'text/csv;charset=utf-8');
+        this.opts.onNotify?.('Exported IGM/EoR CSV', safeName);
       } else {
-        await navigator.clipboard?.writeText(data.content).catch(() => {});
-        downloadTextFile(data.content, data.filename, 'application/x-tex;charset=utf-8');
+        try {
+          if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(raw.content).catch(() => {});
+          }
+        } catch {
+          // Ignore clipboard denial in restricted contexts
+        }
+        downloadTextFile(raw.content, safeName, 'application/x-tex;charset=utf-8');
         this.opts.onNotify?.('Exported ApJ LaTeX Table', 'Copied & downloaded .tex');
       }
       uisfx.play('select');
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if ((err as Error)?.name === 'AbortError' || this.destroyed) return;
+      this.opts.onNotify?.('Export failed', errMessage(err));
+    } finally {
+      if (this.exportAbort === ctrl) this.exportAbort = null;
     }
   }
 
   private handleCopyBibtex(): void {
-    if (!this.benchmarks) return;
-    const text = this.benchmarks.references.map((r) => r.bibtex).join('\n\n');
-    void navigator.clipboard?.writeText(text).catch(() => {});
+    const refs = this.benchmarks?.references;
+    if (!Array.isArray(refs) || refs.length === 0) return;
+    const text = refs
+      .map((r) => (typeof r?.bibtex === 'string' ? r.bibtex : ''))
+      .filter((s) => s.length > 0)
+      .join('\n\n');
+    if (!text) return;
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+        void navigator.clipboard.writeText(text).catch(() => {});
+      }
+    } catch {
+      // Ignore clipboard denial
+    }
     downloadTextFile(text, 'halosight_igm_eor_references.bib', 'application/x-bibtex;charset=utf-8');
     uisfx.play('select');
-    this.opts.onNotify?.('Exported IGM/EoR BibTeX', `${this.benchmarks.references.length} papers`);
+    this.opts.onNotify?.('Exported IGM/EoR BibTeX', `${refs.length} papers`);
   }
 
   private updateKpiStrip(): void {
@@ -1820,27 +2164,27 @@ export class IgmEorModal {
       this.kpiStripEl.innerHTML = `
         <div class="igm-kpi" data-tip-title="Mean Transmitted Flux" data-tip="Volume-averaged transmitted flux F_bar = <exp(-tau)> across all sightlines.">
           <span class="igm-kpi-label">${formatMathHtml('Mean Flux $\\bar{F}(z)$')}</span>
-          <span class="igm-kpi-val">${d.mean_flux.toFixed(4)}</span>
+          <span class="igm-kpi-val">${safeFixed(d.mean_flux, 4)}</span>
         </div>
-        <div class="igm-kpi" data-tip-title="Effective Optical Depth" data-tip="tau_eff = -ln(F_bar). Bisection rescale factor A = ${d.tau_rescale_factor.toFixed(3)}.">
+        <div class="igm-kpi" data-tip-title="Effective Optical Depth" data-tip="tau_eff = -ln(F_bar). Bisection rescale factor A = ${safeFixed(d.tau_rescale_factor, 3)}.">
           <span class="igm-kpi-label">${formatMathHtml('$\\tau_{\\rm eff}(z)$ (Rescale $A$)')}</span>
-          <span class="igm-kpi-val">${d.tau_eff.toFixed(3)} (${d.tau_rescale_factor.toFixed(2)}x)</span>
+          <span class="igm-kpi-val">${safeFixed(d.tau_eff, 3)} (${safeFixed(d.tau_rescale_factor, 2)}x)</span>
         </div>
         <div class="igm-kpi" data-tip-title="Mean-Density IGM Temperature" data-tip="Hui & Gnedin (1997) fitted temperature T_0 at Delta = 1.">
           <span class="igm-kpi-label">${formatMathHtml('Thermal $T_0$ [K]')}</span>
-          <span class="igm-kpi-val">${Math.round(d.thermal_state.t0_k).toLocaleString()} ± ${Math.round(d.thermal_state.t0_err_k)}</span>
+          <span class="igm-kpi-val">${Math.round(finiteOr(d.thermal_state.t0_k, 0)).toLocaleString()} ± ${Math.round(finiteOr(d.thermal_state.t0_err_k, 0))}</span>
         </div>
         <div class="igm-kpi" data-tip-title="Temperature-Density Slope" data-tip="Power-law index gamma in T(Delta) = T_0 Delta^(gamma - 1).">
           <span class="igm-kpi-label">${formatMathHtml('Slope $\\gamma$ ($R^2$)')}</span>
-          <span class="igm-kpi-val">${d.thermal_state.gamma.toFixed(3)} ± ${d.thermal_state.gamma_err.toFixed(3)}</span>
+          <span class="igm-kpi-val">${safeFixed(d.thermal_state.gamma, 3)} ± ${safeFixed(d.thermal_state.gamma_err, 3)}</span>
         </div>
         <div class="igm-kpi" data-tip-title="Longest Dark Gap" data-tip="Maximum contiguous stretch with F < 0.05 in comoving h⁻¹ Mpc.">
           <span class="igm-kpi-label">Max Dark Gap</span>
-          <span class="igm-kpi-val">${d.dark_gaps.max_gap_hmpc.toFixed(1)} h⁻¹ Mpc</span>
+          <span class="igm-kpi-val">${safeFixed(d.dark_gaps.max_gap_hmpc, 1)} h⁻¹ Mpc</span>
         </div>
         <div class="igm-kpi" data-tip-title="He II / H I Opacity Ratio" data-tip="Median η = N(He II) / N(H I) = 4 τ(He II) / τ(H I) probing UV background hardness.">
           <span class="igm-kpi-label">${formatMathHtml('He II / H I $\\eta$')}</span>
-          <span class="igm-kpi-val">${d.heii_ratio.eta_median.toFixed(0)} [${d.heii_ratio.eta_p16.toFixed(0)}–${d.heii_ratio.eta_p84.toFixed(0)}]</span>
+          <span class="igm-kpi-val">${safeFixed(d.heii_ratio.eta_median, 0)} [${safeFixed(d.heii_ratio.eta_p16, 0)}–${safeFixed(d.heii_ratio.eta_p84, 0)}]</span>
         </div>
       `;
     } else {
@@ -1858,31 +2202,31 @@ export class IgmEorModal {
         })}</div>`;
         return;
       }
-      const peakD2 = e.spherical_power.reduce((m, b) => Math.max(m, b.delta2_21_mk2), 0);
+      const peakD2 = finiteMax(e.spherical_power.map((b) => finiteOr(b.delta2_21_mk2, 0)), 0);
       this.kpiStripEl.innerHTML = `
         <div class="igm-kpi" data-tip-title="Global 21 cm Brightness Temperature" data-tip="Volume-averaged differential brightness temperature <delta T_b> in mK.">
           <span class="igm-kpi-label">${formatMathHtml('⟨$\\delta T_b$⟩ [mK]')}</span>
-          <span class="igm-kpi-val">${e.tb_mean_mk >= 0 ? '+' : ''}${e.tb_mean_mk.toFixed(2)} mK</span>
+          <span class="igm-kpi-val">${finiteOr(e.tb_mean_mk, 0) >= 0 ? '+' : ''}${safeFixed(e.tb_mean_mk, 2)} mK</span>
         </div>
         <div class="igm-kpi" data-tip-title="21 cm RMS Fluctuation" data-tip="Spatial standard deviation sigma(delta T_b) across the 3D EoR cube.">
           <span class="igm-kpi-label">${formatMathHtml('$\\sigma(\\delta T_b)$ [mK]')}</span>
-          <span class="igm-kpi-val">${e.tb_rms_mk.toFixed(2)} mK</span>
+          <span class="igm-kpi-val">${safeFixed(e.tb_rms_mk, 2)} mK</span>
         </div>
         <div class="igm-kpi" data-tip-title="Neutral Hydrogen Fraction" data-tip="Volume-averaged neutral fraction x_HI = 1 - x_HII.">
           <span class="igm-kpi-label">${formatMathHtml('$x_{\\rm HI}$ / $x_{\\rm HII}$')}</span>
-          <span class="igm-kpi-val">${e.mean_x_hi.toFixed(2)} / ${e.mean_x_hii.toFixed(2)}</span>
+          <span class="igm-kpi-val">${safeFixed(e.mean_x_hi, 2)} / ${safeFixed(e.mean_x_hii, 2)}</span>
         </div>
         <div class="igm-kpi" data-tip-title="Peak 21 cm Power" data-tip="Maximum spherical dimensionless 21 cm power spectrum Δ²₂₁(k) in mK².">
           <span class="igm-kpi-label">${formatMathHtml('Peak $\\Delta^2_{21}(k)$')}</span>
-          <span class="igm-kpi-val">${peakD2.toFixed(2)} mK²</span>
+          <span class="igm-kpi-val">${safeFixed(peakD2, 2)} mK²</span>
         </div>
         <div class="igm-kpi" data-tip-title="Characteristic Bubble Radius" data-tip="Peak of Mesinger & Furlanetto (2007) mean-free-path ionized bubble distribution R dP/dR.">
           <span class="igm-kpi-label">${formatMathHtml('Bubble $R_{\\rm peak}$')}</span>
-          <span class="igm-kpi-val">${e.bubble_dist.r_peak_hmpc.toFixed(1)} h⁻¹ Mpc</span>
+          <span class="igm-kpi-val">${safeFixed(e.bubble_dist.r_peak_hmpc, 1)} h⁻¹ Mpc</span>
         </div>
         <div class="igm-kpi" data-tip-title="EoR Window Fraction" data-tip="Fraction of cylindrical modes above the instrument FoV foreground wedge line.">
           <span class="igm-kpi-label">EoR Window Modes</span>
-          <span class="igm-kpi-val">${(e.cylindrical_power.eor_window_mode_fraction * 100).toFixed(1)}% (m=${e.cylindrical_power.wedge_slope_fov.toFixed(2)})</span>
+          <span class="igm-kpi-val">${safeFixed(finiteOr(e.cylindrical_power.eor_window_mode_fraction, 0) * 100, 1)}% (m=${safeFixed(e.cylindrical_power.wedge_slope_fov, 2)})</span>
         </div>
       `;
     }
@@ -1895,25 +2239,25 @@ export class IgmEorModal {
     const metaEl = this.el.querySelector('[data-slot="igm-lya-meta"]');
     if (metaEl) {
       metaEl.innerHTML = formatMathHtml(
-        `${d.n_skewers} skewers, ${d.n_pixels} px, ${d.box_length_hmpc.toFixed(0)} $h^{-1}\\,\\mathrm{Mpc}$, ${escapeHtml(d.source)}`,
+        `${finiteOr(d.n_skewers, 0)} skewers, ${finiteOr(d.n_pixels, 0)} px, ${safeFixed(d.box_length_hmpc, 0)} $h^{-1}\\,\\mathrm{Mpc}$, ${d.source}`,
       );
     }
 
     const gapReadout = this.el.querySelector('[data-slot="igm-gap-readout"]');
     if (gapReadout) {
-      gapReadout.textContent = `${d.dark_gaps.total_gaps} gaps, dark ${(d.dark_gaps.dark_pixel_fraction * 100).toFixed(1)}%`;
+      gapReadout.textContent = `${finiteOr(d.dark_gaps.total_gaps, 0)} gaps, dark ${safeFixed(finiteOr(d.dark_gaps.dark_pixel_fraction, 0) * 100, 1)}%`;
     }
 
     const tdReadout = this.el.querySelector('[data-slot="igm-tdelta-readout"]');
     if (tdReadout) {
       tdReadout.innerHTML = formatMathHtml(
-        `$T_0 = ${Math.round(d.thermal_state.t0_k).toLocaleString()}\\,\\mathrm{K}$, $\\gamma = ${d.thermal_state.gamma.toFixed(2)}$ ($R^2 = ${d.thermal_state.r_squared.toFixed(2)}$)`,
+        `$T_0 = ${Math.round(finiteOr(d.thermal_state.t0_k, 0)).toLocaleString()}\\,\\mathrm{K}$, $\\gamma = ${safeFixed(d.thermal_state.gamma, 2)}$ ($R^2 = ${safeFixed(d.thermal_state.r_squared, 2)}$)`,
       );
     }
 
     // Scorecards
     if (d.scorecards.length === 0) {
-      this.scorecardsEl.innerHTML = `<div class="igm-score-row">No overlapping k bins at z = ${d.redshift.toFixed(1)}</div>`;
+      this.scorecardsEl.innerHTML = `<div class="igm-score-row">No overlapping k bins at z = ${safeFixed(d.redshift, 1)}</div>`;
     } else {
       this.scorecardsEl.innerHTML = d.scorecards
         .map((sc) => {
@@ -1926,10 +2270,10 @@ export class IgmEorModal {
           return `
             <div class="igm-score-row">
               <div class="igm-score-meta">
-                <span class="igm-score-name">${escapeHtml(sc.label)}</span>
-                <span class="igm-score-sub">${formatMathHtml(`$\\chi^2 = ${sc.chi2.toFixed(1)}$, dof = ${sc.dof}, $\\chi^2_\\nu = ${sc.chi2_reduced.toFixed(2)}$`)}</span>
+                <span class="igm-score-name">${escapeHtml(String(sc.label ?? ''))}</span>
+                <span class="igm-score-sub">${formatMathHtml(`$\\chi^2 = ${safeFixed(sc.chi2, 1)}$, dof = ${finiteOr(sc.dof, 0)}, $\\chi^2_\\nu = ${safeFixed(sc.chi2_reduced, 2)}$`)}</span>
               </div>
-              <span class="igm-badge ${cls}">${escapeHtml(sc.status)}</span>
+              <span class="igm-badge ${cls}">${escapeHtml(String(sc.status ?? ''))}</span>
             </div>
           `;
         })
@@ -1939,24 +2283,24 @@ export class IgmEorModal {
     // He II / H I opacity ratio card
     const he = d.heii_ratio;
     this.heiiCardEl.innerHTML = `
-      <div class="igm-heii-big">${formatMathHtml(`$\\eta = ${he.eta_median.toFixed(0)}$`)}</div>
+      <div class="igm-heii-big">${formatMathHtml(`$\\eta = ${safeFixed(he.eta_median, 0)}$`)}</div>
       <div style="font-size:11px;color:var(--text-secondary);">${escapeHtml(he.regime_label)}</div>
       <div class="igm-heii-grid">
         <div class="igm-heii-cell">
           <div class="igm-heii-cell-k">16th–84th Percentile</div>
-          <div class="igm-heii-cell-v">${he.eta_p16.toFixed(0)} – ${he.eta_p84.toFixed(0)}</div>
+          <div class="igm-heii-cell-v">${safeFixed(he.eta_p16, 0)} – ${safeFixed(he.eta_p84, 0)}</div>
         </div>
         <div class="igm-heii-cell">
           <div class="igm-heii-cell-k">${formatMathHtml('UV Slope $\\alpha_{\\rm UV}$')}</div>
-          <div class="igm-heii-cell-v">${he.uv_slope_alpha.toFixed(2)}</div>
+          <div class="igm-heii-cell-v">${safeFixed(he.uv_slope_alpha, 2)}</div>
         </div>
         <div class="igm-heii-cell">
           <div class="igm-heii-cell-k">${formatMathHtml('$\\tau_{\\rm eff}$ (He II 304 Å)')}</div>
-          <div class="igm-heii-cell-v">${he.tau_heii_eff.toFixed(2)}</div>
+          <div class="igm-heii-cell-v">${safeFixed(he.tau_heii_eff, 2)}</div>
         </div>
         <div class="igm-heii-cell">
           <div class="igm-heii-cell-k">${formatMathHtml('$\\tau_{\\rm eff}$ (H I 1216 Å)')}</div>
-          <div class="igm-heii-cell-v">${he.tau_hi_eff.toFixed(3)}</div>
+          <div class="igm-heii-cell-v">${safeFixed(he.tau_hi_eff, 3)}</div>
         </div>
       </div>
     `;
@@ -1968,32 +2312,32 @@ export class IgmEorModal {
 
     const wedgeEl = this.el.querySelector('[data-slot="igm-wedge-readout"]');
     if (wedgeEl) {
-      wedgeEl.textContent = `Horizon m=${e.cylindrical_power.wedge_slope_horizon.toFixed(2)}, FoV (${e.cylindrical_power.fov_deg.toFixed(0)}°) m=${e.cylindrical_power.wedge_slope_fov.toFixed(2)}`;
+      wedgeEl.textContent = `Horizon m=${safeFixed(e.cylindrical_power.wedge_slope_horizon, 2)}, FoV (${safeFixed(e.cylindrical_power.fov_deg, 0)}°) m=${safeFixed(e.cylindrical_power.wedge_slope_fov, 2)}`;
     }
 
     const sliceEl = this.el.querySelector('[data-slot="igm-slice-readout"]');
     if (sliceEl) {
       sliceEl.innerHTML = formatMathHtml(
-        `Range [${e.tb_min_mk.toFixed(1)}, ${e.tb_max_mk.toFixed(1)}] mK, ${e.box_size_hmpc.toFixed(0)} $h^{-1}\\,\\mathrm{Mpc}$`,
+        `Range [${safeFixed(e.tb_min_mk, 1)}, ${safeFixed(e.tb_max_mk, 1)}] mK, ${safeFixed(e.box_size_hmpc, 0)} $h^{-1}\\,\\mathrm{Mpc}$`,
       );
     }
 
     const bubEl = this.el.querySelector('[data-slot="igm-bubble-readout"]');
     if (bubEl) {
       bubEl.innerHTML = formatMathHtml(
-        `$R_{\\rm peak} = ${e.bubble_dist.r_peak_hmpc.toFixed(1)}$, $R_{\\rm mean} = ${e.bubble_dist.r_mean_hmpc.toFixed(1)}\\,h^{-1}\\,\\mathrm{Mpc}$`,
+        `$R_{\\rm peak} = ${safeFixed(e.bubble_dist.r_peak_hmpc, 1)}$, $R_{\\rm mean} = ${safeFixed(e.bubble_dist.r_mean_hmpc, 1)}\\,h^{-1}\\,\\mathrm{Mpc}$`,
       );
     }
 
     this.eorLimitsEl.innerHTML = e.limit_scorecards
       .map((sc) => {
         const cls = sc.compatible ? 'igm-badge-ok' : 'igm-badge-bad';
-        const label = sc.compatible ? `Compatible (${sc.margin_factor.toFixed(1)}x)` : 'Exceeds Limit';
+        const label = sc.compatible ? `Compatible (${safeFixed(sc.margin_factor, 1)}x)` : 'Exceeds Limit';
         return `
           <div class="igm-score-row">
             <div class="igm-score-meta">
-              <span class="igm-score-name">${escapeHtml(sc.observatory)} (z=${sc.limit_redshift.toFixed(1)})</span>
-              <span class="igm-score-sub">k=${sc.k_h_mpc.toFixed(2)} h/Mpc, Limit < ${sc.upper_limit_mk2.toFixed(0)} mK², Model ${sc.model_delta2_mk2.toFixed(1)} mK²</span>
+              <span class="igm-score-name">${escapeHtml(String(sc.observatory ?? ''))} (z=${safeFixed(sc.limit_redshift, 1)})</span>
+              <span class="igm-score-sub">k=${safeFixed(sc.k_h_mpc, 2)} h/Mpc, Limit < ${safeFixed(sc.upper_limit_mk2, 0)} mK², Model ${safeFixed(sc.model_delta2_mk2, 1)} mK²</span>
             </div>
             <span class="igm-badge ${cls}">${label}</span>
           </div>
@@ -2037,15 +2381,17 @@ export class IgmEorModal {
     };
   }
 
-  private prepCanvas(canvas: HTMLCanvasElement): {
+  private prepCanvas(canvas: HTMLCanvasElement | null): {
     ctx: CanvasRenderingContext2D;
     w: number;
     h: number;
   } | null {
+    if (!canvas || typeof canvas.getBoundingClientRect !== 'function') return null;
     const rect = canvas.getBoundingClientRect();
-    const w = Math.max(120, Math.floor(rect.width));
-    const h = Math.max(100, Math.floor(rect.height));
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = Math.max(120, Math.floor(Number.isFinite(rect.width) ? rect.width : 0));
+    const h = Math.max(100, Math.floor(Number.isFinite(rect.height) ? rect.height : 0));
+    const rawDpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const dpr = Math.max(1, Math.min(Number.isFinite(rawDpr) ? rawDpr : 1, 2));
     if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
       canvas.width = Math.floor(w * dpr);
       canvas.height = Math.floor(h * dpr);
@@ -2170,14 +2516,16 @@ export class IgmEorModal {
     ) => {
       if (!list || list.length === 0) return;
       const ds = list.reduce((best, cur) =>
-        Math.abs(cur.redshift - d.redshift) < Math.abs(best.redshift - d.redshift) ? cur : best,
+        Math.abs(finiteOr(cur.redshift, 0) - d.redshift) < Math.abs(finiteOr(best.redshift, 0) - d.redshift) ? cur : best,
       );
-      legendItems.push({ label: ds.label, color, shape });
+      if (!Array.isArray(ds.points)) return;
+      legendItems.push({ label: String(ds.label ?? ''), color, shape });
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
       ctx.lineWidth = 1.2;
       for (const pt of ds.points) {
         const kv = isCom ? pt.k_h_mpc : pt.k_s_km;
+        if (!Number.isFinite(kv) || kv <= 0 || !Number.isFinite(pt.delta2_1d) || !Number.isFinite(pt.delta2_1d_err)) continue;
         const px = toX(kv);
         const py = toY(pt.delta2_1d);
         const pyHi = toY(pt.delta2_1d + pt.delta2_1d_err);
@@ -2211,7 +2559,10 @@ export class IgmEorModal {
     }
 
     // Model 1-sigma jackknife band
-    const valid = d.p1d_bins.filter((b) => b.delta2_1d > 1e-5);
+    const valid = d.p1d_bins.filter((b) => {
+      const kv = isCom ? b.k_h_mpc : b.k_s_km;
+      return Number.isFinite(kv) && kv > 0 && Number.isFinite(b.delta2_1d) && Number.isFinite(b.delta2_1d_err) && b.delta2_1d > 1e-5;
+    });
     if (valid.length >= 2) {
       ctx.fillStyle = pal.primaryFill;
       ctx.beginPath();
@@ -2318,14 +2669,15 @@ export class IgmEorModal {
     ctx.fillRect(0, 0, w, h);
 
     const sk = this.lyaData?.sample_skewer;
-    if (!sk || sk.v_kms.length < 2) return;
+    if (!sk || sk.v_kms.length < 2 || sk.flux_hi.length < 2) return;
 
     const pad = { l: 42, r: 12, t: 14, b: 30 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
-    const vMax = sk.v_kms[sk.v_kms.length - 1] || 1;
-    const toX = (v: number) => pad.l + (v / vMax) * pw;
-    const toY = (f: number) => pad.t + (1 - Math.max(0, Math.min(1.05, f)) / 1.05) * ph;
+    const vLast = sk.v_kms[sk.v_kms.length - 1];
+    const vMax = Number.isFinite(vLast) && vLast > 0 ? vLast : 1;
+    const toX = (v: number) => pad.l + ((Number.isFinite(v) ? v : 0) / vMax) * pw;
+    const toY = (f: number) => pad.t + (1 - Math.max(0, Math.min(1.05, Number.isFinite(f) ? f : 0)) / 1.05) * ph;
 
     // Grid & dark-gap threshold
     ctx.strokeStyle = pal.grid;
@@ -2355,27 +2707,31 @@ export class IgmEorModal {
     ctx.restore();
 
     // He II flux
-    ctx.strokeStyle = pal.accent3;
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    sk.v_kms.forEach((v, i) => {
-      const x = toX(v);
-      const y = toY(sk.flux_heii[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    const heLen = Math.min(sk.v_kms.length, sk.flux_heii.length);
+    if (heLen >= 2) {
+      ctx.strokeStyle = pal.accent3;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      for (let i = 0; i < heLen; i++) {
+        const x = toX(sk.v_kms[i]);
+        const y = toY(sk.flux_heii[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
 
     // H I Ly-alpha flux
+    const hiLen = Math.min(sk.v_kms.length, sk.flux_hi.length);
     ctx.strokeStyle = pal.primary;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
-    sk.v_kms.forEach((v, i) => {
-      const x = toX(v);
+    for (let i = 0; i < hiLen; i++) {
+      const x = toX(sk.v_kms[i]);
       const y = toY(sk.flux_hi[i]);
       if (i === 0) ctx.moveTo(x, y);
       else ctx.lineTo(x, y);
-    });
+    }
     ctx.stroke();
 
     ctx.strokeStyle = pal.axis;
@@ -2443,21 +2799,28 @@ export class IgmEorModal {
     ctx.strokeStyle = pal.primary;
     ctx.lineWidth = 2;
     ctx.beginPath();
-    d.tau_evolution_track.forEach((pt, idx) => {
+    let trackStarted = false;
+    d.tau_evolution_track.forEach((pt) => {
+      if (!Number.isFinite(pt.redshift) || !Number.isFinite(pt.tau_eff_empirical)) return;
       const x = toX(pt.redshift);
       const y = toY(Math.min(pt.tau_eff_empirical, tMax));
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!trackStarted) {
+        ctx.moveTo(x, y);
+        trackStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     });
     ctx.stroke();
 
     // Becker+13 & Bosman+22 points
     const plotPts = (pts: TauEffBenchmarkPoint[] | undefined, color: string) => {
-      if (!pts) return;
+      if (!Array.isArray(pts)) return;
       ctx.strokeStyle = color;
       ctx.fillStyle = color;
       ctx.lineWidth = 1.2;
       for (const p of pts) {
+        if (!Number.isFinite(p.redshift) || !Number.isFinite(p.tau_eff) || !Number.isFinite(p.tau_eff_err)) continue;
         const x = toX(p.redshift);
         const y = toY(p.tau_eff);
         const yHi = toY(Math.min(p.tau_eff + p.tau_eff_err, tMax));
@@ -2533,7 +2896,18 @@ export class IgmEorModal {
     ctx.fillRect(0, 0, w, h);
 
     const ts = this.lyaData?.thermal_state;
-    if (!ts || ts.hist_2d.length === 0) return;
+    if (
+      !ts ||
+      !Number.isInteger(ts.grid_nx) ||
+      !Number.isInteger(ts.grid_ny) ||
+      ts.grid_nx <= 0 ||
+      ts.grid_ny <= 0 ||
+      ts.hist_2d.length < ts.grid_nx * ts.grid_ny ||
+      ts.log_delta_max <= ts.log_delta_min ||
+      ts.log_t_max <= ts.log_t_min
+    ) {
+      return;
+    }
 
     const pad = { l: 48, r: 16, t: 16, b: 36 };
     const pw = w - pad.l - pad.r;
@@ -2548,7 +2922,7 @@ export class IgmEorModal {
     for (let iy = 0; iy < ny; iy++) {
       for (let ix = 0; ix < nx; ix++) {
         const val = ts.hist_2d[iy * nx + ix];
-        if (val <= 0.002) continue;
+        if (!Number.isFinite(val) || val <= 0.002) continue;
         const norm = Math.pow(val, 0.45);
         const [r, g, b] = sampleRgb(cmap, norm);
         ctx.fillStyle = `rgb(${r},${g},${b})`;
@@ -2628,7 +3002,7 @@ export class IgmEorModal {
     const pad = { l: 38, r: 10, t: 12, b: 28 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
-    const yMax = Math.max(1.5, ...pdf.map((b) => b.pdf)) * 1.12;
+    const yMax = Math.max(1.5, finiteMax(pdf.map((b) => b.pdf), 1.5)) * 1.12;
     const bw = pw / pdf.length;
 
     ctx.fillStyle = pal.primaryFill;
@@ -2673,7 +3047,7 @@ export class IgmEorModal {
     const pad = { l: 38, r: 10, t: 12, b: 28 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
-    const maxFrac = Math.max(0.1, ...dg.bins.map((b) => b.fraction)) * 1.15;
+    const maxFrac = Math.max(0.1, finiteMax(dg.bins.map((b) => b.fraction), 0.1)) * 1.15;
     const bw = pw / dg.bins.length;
 
     ctx.fillStyle = pal.isLight ? 'rgba(190,18,60,0.20)' : 'rgba(251,113,133,0.24)';
@@ -2774,11 +3148,17 @@ export class IgmEorModal {
       ctx.strokeStyle = pal.accent2;
       ctx.lineWidth = 1.8;
       ctx.beginPath();
-      skaCurve.forEach((pt, idx) => {
+      let skaStarted = false;
+      skaCurve.forEach((pt) => {
+        if (!Number.isFinite(pt.k_h_mpc) || pt.k_h_mpc <= 0 || !Number.isFinite(pt.delta2_sens_mk2) || pt.delta2_sens_mk2 <= 0) return;
         const px = toX(pt.k_h_mpc);
         const py = toY(pt.delta2_sens_mk2);
-        if (idx === 0) ctx.moveTo(px, py);
-        else ctx.lineTo(px, py);
+        if (!skaStarted) {
+          ctx.moveTo(px, py);
+          skaStarted = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
       });
       ctx.stroke();
       ctx.restore();
@@ -2787,10 +3167,12 @@ export class IgmEorModal {
     // Observational upper-limit downward arrows (HERA, LOFAR, MWA)
     if (this.benchmarks) {
       for (const lim of this.benchmarks.eor_21cm_limits) {
+        if (!Number.isFinite(lim.k_h_mpc) || lim.k_h_mpc <= 0 || !Number.isFinite(lim.delta2_upper_mk2) || lim.delta2_upper_mk2 <= 0) continue;
+        const obsName = typeof lim.observatory === 'string' ? lim.observatory : '';
         const color =
-          lim.observatory.includes('HERA')
+          obsName.includes('HERA')
             ? pal.accent1
-            : lim.observatory.includes('LOFAR')
+            : obsName.includes('LOFAR')
               ? pal.accent3
               : pal.secondary;
         const px = toX(lim.k_h_mpc);
@@ -2815,7 +3197,9 @@ export class IgmEorModal {
     }
 
     // Model Delta^2_21(k)
-    const valid = e.spherical_power.filter((b) => b.delta2_21_mk2 > 1e-4);
+    const valid = e.spherical_power.filter(
+      (b) => Number.isFinite(b.k_h_mpc) && b.k_h_mpc > 0 && Number.isFinite(b.delta2_21_mk2) && Number.isFinite(b.delta2_21_err_mk2) && b.delta2_21_mk2 > 1e-4,
+    );
     if (valid.length >= 2) {
       ctx.fillStyle = pal.primaryFill;
       ctx.beginPath();
@@ -2898,15 +3282,36 @@ export class IgmEorModal {
     ctx.fillRect(0, 0, w, h);
 
     const cyl = this.eorData?.cylindrical_power;
-    if (!cyl || cyl.p21_grid.length === 0) return;
+    if (
+      !cyl ||
+      !Number.isInteger(cyl.n_perp) ||
+      !Number.isInteger(cyl.n_par) ||
+      cyl.n_perp <= 0 ||
+      cyl.n_par <= 0 ||
+      cyl.k_perp_centers.length < cyl.n_perp ||
+      cyl.p21_grid.length < cyl.n_perp * cyl.n_par
+    ) {
+      return;
+    }
 
     const pad = { l: 54, r: 18, t: 20, b: 40 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
-    const positiveVals = cyl.p21_grid.filter((v) => v > 1e-8).map((v) => Math.log10(v));
-    const vMin = positiveVals.length > 0 ? Math.min(...positiveVals) : 0;
-    const vMax = positiveVals.length > 0 ? Math.max(...positiveVals) : 4;
+    let vMin = Infinity;
+    let vMax = -Infinity;
+    for (let i = 0; i < cyl.p21_grid.length; i++) {
+      const val = cyl.p21_grid[i];
+      if (Number.isFinite(val) && val > 1e-8) {
+        const lv = Math.log10(val);
+        if (lv < vMin) vMin = lv;
+        if (lv > vMax) vMax = lv;
+      }
+    }
+    if (!Number.isFinite(vMin) || !Number.isFinite(vMax)) {
+      vMin = 0;
+      vMax = 4;
+    }
     const span = Math.max(vMax - vMin, 1.0);
 
     const cmap = pal.cvd ? CMAP_CIVIDIS : CMAP_INFERNO;
@@ -2923,8 +3328,10 @@ export class IgmEorModal {
       }
     }
 
-    const kpMin = cyl.k_perp_centers[0] * 0.88;
-    const kpMax = cyl.k_perp_centers[cyl.n_perp - 1] * 1.12;
+    const kpMinRaw = finiteOr(cyl.k_perp_centers[0], 0.05) * 0.88;
+    const kpMaxRaw = finiteOr(cyl.k_perp_centers[cyl.n_perp - 1], 0.5) * 1.12;
+    const kpMin = Math.max(1e-5, kpMinRaw);
+    const kpMax = Math.max(kpMin * 1.1, kpMaxRaw);
     const lkMin = Math.log10(kpMin);
     const lkMax = Math.log10(kpMax);
     const toX = (k: number) => pad.l + ((Math.log10(Math.max(k, 1e-6)) - lkMin) / (lkMax - lkMin)) * pw;
@@ -2954,8 +3361,12 @@ export class IgmEorModal {
     };
 
     // Horizon limit (90 deg, dashed white/gold) and FoV line (solid cyan)
-    drawWedgeLine(cyl.wedge_slope_horizon, '#fbbf24', true);
-    drawWedgeLine(cyl.wedge_slope_fov, '#38bdf8', false);
+    if (Number.isFinite(cyl.wedge_slope_horizon) && cyl.wedge_slope_horizon > 0) {
+      drawWedgeLine(cyl.wedge_slope_horizon, '#fbbf24', true);
+    }
+    if (Number.isFinite(cyl.wedge_slope_fov) && cyl.wedge_slope_fov > 0) {
+      drawWedgeLine(cyl.wedge_slope_fov, '#38bdf8', false);
+    }
 
     // Region annotations with translucent dark scrims for WCAG AA contrast on bright colormap cells
     ctx.font = `bold 11px ${UI_SANS}`;
@@ -3019,7 +3430,9 @@ export class IgmEorModal {
     ctx.fillRect(0, 0, w, h);
 
     const e = this.eorData;
-    if (!e || e.slice_tb_mk.length === 0) return;
+    if (!e || !Number.isInteger(e.grid_n) || e.grid_n <= 0 || e.slice_tb_mk.length < e.grid_n * e.grid_n || e.slice_x_hii.length < e.grid_n * e.grid_n) {
+      return;
+    }
 
     const pad = { l: 42, r: 58, t: 18, b: 36 };
     const side = Math.max(80, Math.min(w - pad.l - pad.r, h - pad.t - pad.b));
@@ -3028,12 +3441,13 @@ export class IgmEorModal {
 
     const n = e.grid_n;
     const cell = side / n;
-    const absMax = Math.max(25.0, Math.abs(e.tb_min_mk), Math.abs(e.tb_max_mk));
+    const absMax = Math.max(25.0, Math.abs(finiteOr(e.tb_min_mk, 0)), Math.abs(finiteOr(e.tb_max_mk, 0)));
     const cmap = pal.cvd ? CMAP_CIVIDIS : CMAP_EOR_DIVERGING;
 
     for (let iy = 0; iy < n; iy++) {
       for (let ix = 0; ix < n; ix++) {
-        const tb = e.slice_tb_mk[iy * n + ix];
+        const rawTb = e.slice_tb_mk[iy * n + ix];
+        const tb = Number.isFinite(rawTb) ? rawTb : 0;
         const t = 0.5 + 0.5 * (tb / absMax);
         const [r, g, b] = sampleRgb(cmap, t);
         ctx.fillStyle = `rgb(${r},${g},${b})`;
@@ -3109,11 +3523,11 @@ export class IgmEorModal {
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
 
-    const rMin = bd.bins[0].r_min_hmpc;
-    const rMax = bd.bins[bd.bins.length - 1].r_max_hmpc;
+    const rMin = finiteOr(bd.bins[0].r_min_hmpc, 0.5);
+    const rMax = Math.max(rMin + 1, finiteOr(bd.bins[bd.bins.length - 1].r_max_hmpc, 50));
     const lrMin = Math.log10(Math.max(rMin, 0.5));
     const lrMax = Math.log10(Math.max(rMax, 50));
-    const yMax = Math.max(0.25, ...bd.bins.map((b) => b.r_dp_dr)) * 1.18;
+    const yMax = Math.max(0.25, finiteMax(bd.bins.map((b) => b.r_dp_dr), 0.25)) * 1.18;
 
     const toX = (r: number) => pad.l + ((Math.log10(Math.max(r, 0.1)) - lrMin) / (lrMax - lrMin)) * pw;
     const toY = (v: number) => pad.t + (1 - v / yMax) * ph;
@@ -3212,16 +3626,24 @@ export class IgmEorModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
+    this.openState = false;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     this._unbindRovingTablists();
     if (this.debounceTimer !== null) {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.cancelPendingRafs();
+    this.abortInFlight();
+    this.unbindBackdrop?.();
+    this.unbindBackdrop = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.ro?.disconnect();
+    this.ro = null;
     this.unsubStore?.();
-    this.lyaAbort?.abort();
-    this.eorAbort?.abort();
+    this.unsubStore = null;
   }
 }
