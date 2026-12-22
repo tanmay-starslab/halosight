@@ -14,6 +14,7 @@ import {
   scrubSensitive,
   type Diagnostics,
 } from '../feedbackReport';
+import { resetGpuTierInfo, setWebGpuInfo } from '../gpuTierInfo';
 import {
   clearFeedbackToastLog,
   getLastErrorToast,
@@ -250,5 +251,61 @@ describe('feedback report', () => {
 
     // Recent error ring buffer remains empty after clearing
     assert.deepEqual(getRecentErrorToasts(), []);
+  });
+});
+
+describe('OS version and WebGPU in diagnostics', () => {
+  const MAC = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)';
+  const withNavigator = async (value: object, fn: () => Promise<void> | void) => {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value });
+    try {
+      await fn();
+    } finally {
+      if (original) Object.defineProperty(globalThis, 'navigator', original);
+      else delete (globalThis as Record<string, unknown>).navigator;
+    }
+  };
+  const osFor = async (userAgent: string) => {
+    let os = '';
+    await withNavigator({ userAgent }, () => { os = collectDiagnostics().os; });
+    return os;
+  };
+
+  it('never prints the frozen 10.15 of the user agent as the macOS version', async () => {
+    assert.equal(await osFor(MAC), 'macOS (version not reported)');
+    assert.equal(await osFor(MAC.replace('10_15_7', '10.15')), 'macOS (version not reported)');
+    assert.equal(await osFor(MAC.replace('10_15_7', '10_14_6')), 'macOS 10.14');
+    assert.equal(await osFor('Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X)'), 'iOS');
+  });
+
+  it('prints the WebGPU line reported by the 3D frame, and keeps it in the issue link', async () => {
+    try {
+      assert.ok(!diagnosticsLines(collectDiagnostics()).some((l) => l.startsWith('WebGPU:')));
+      setWebGpuInfo({ api: true, secureContext: true, adapter: 'apple metal-3', fallback: false, overlay: 'off' });
+      const line = 'WebGPU: api yes; adapter apple metal-3; fallback adapter no; overlay off';
+      assert.ok(diagnosticsLines(collectDiagnostics()).includes(line));
+      assert.ok((new URL(buildIssueUrl('bug', collectDiagnostics())).searchParams.get('diagnostics') ?? '').includes(line));
+    } finally {
+      resetGpuTierInfo();
+    }
+  });
+
+  it('uses the version from Chromium client hints', async () => {
+    const copied: string[] = [];
+    const copy = async (t: string) => { copied.push(t); return true; };
+    const hints = (platform: string, platformVersion: string) => ({
+      userAgent: MAC,
+      userAgentData: { getHighEntropyValues: async () => ({ platform, platformVersion }) },
+    });
+    for (const [platform, version, want] of [
+      ['macOS', '26.1.0', 'OS: macOS 26.1.0'],
+      ['Windows', '15.0.0', 'OS: Windows 11'],
+      ['Windows', '10.0.0', 'OS: Windows 10'],
+      ['', '', 'OS: macOS (version not reported)'],
+    ]) {
+      await withNavigator(hints(platform, version), () => runFeedbackCommand('copy-diagnostics', () => {}, copy));
+      assert.ok(copied.at(-1)?.split('\n').includes(want), `${platform} ${version}: ${copied.at(-1)}`);
+    }
   });
 });
