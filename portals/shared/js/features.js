@@ -15,7 +15,7 @@ import {sfx} from "./uisound.js?v=20261124c";   /* copy and random echo a cue wh
 /* ---------------- pure parts ---------------- */
 const hasOwn = (obj, key) => typeof key === "string" && Object.prototype.hasOwnProperty.call(obj, key);
 const same = (a, b) => {
-  if (Object.is(a, b)) return true;
+  if (a === b || Object.is(a, b)) return true;
   try { return JSON.stringify(a) === JSON.stringify(b); } catch { return false; }
 };
 const PAGE_KEYS = Object.freeze({u: "undo", U: "redo", d: "random", l: "link", "1": "tab-spectra", "2": "tab-3d"});
@@ -82,7 +82,7 @@ export function csvCell(x, d) {
 }
 const head = meta => (meta && typeof meta === "object" && !Array.isArray(meta) ? Object.entries(meta) : [])
   .filter(([, v]) => v != null && v !== "").map(([k, v]) => `# ${k}: ${String(v).replace(/[\r\n]+/g, " ")}`);
-const hasLen = x => x != null && typeof x.length === "number";
+const hasLen = x => typeof x === "object" && x !== null && typeof x.length === "number";
 
 /* long-format CSV of the degraded spectra: one row per pixel inside [v0, v1] for each panel
    panels: [{ion, label, ci, R, sn, seed, v, flux, sigma (number or array), model}] */
@@ -177,6 +177,7 @@ export function initFeatures(ctx) {
         ok = true;
       }
     } catch { ok = false; }
+    if (destroyed) return ok;
     if (!ok && document.body) {
       const ta = document.createElement("textarea"); ta.value = url; ta.setAttribute("readonly", ""); ta.style.cssText = "position:fixed;left:-9999px;top:0";
       document.body.appendChild(ta); ta.select(); try { ok = document.execCommand("copy"); } catch { ok = false; } ta.remove();
@@ -233,7 +234,7 @@ export function initFeatures(ctx) {
   const syncUndo = () => { undoB.disabled = !H.canUndo; redoB.disabled = !H.canRedo; };
   const record = () => { if (destroyed) return; clearTimeout(pushT); pushT = setTimeout(() => { pushT = 0; if (destroyed) return; H.push(getSnap()); syncUndo(); }, 500); };
   function undo() { clearTimeout(pushT); pushT = 0; H.push(getSnap()); const s = H.undo(); if (s) { if (typeof ctx.applySnap === "function") ctx.applySnap(s); note("undone"); } syncUndo(); return !!s; }
-  function redo() { clearTimeout(pushT); pushT = 0; H.push(getSnap()); const s = H.redo(); if (s) { if (typeof ctx.applySnap === "function") ctx.applySnap(s); note("redone"); } syncUndo(); return !!s; }
+  function redo() { clearTimeout(pushT); pushT = 0; const s = H.redo(); if (s) { if (typeof ctx.applySnap === "function") ctx.applySnap(s); note("redone"); } syncUndo(); return !!s; }
   on(undoB, "click", undo); on(redoB, "click", redo);
   on(win, "tng:instrument", record);
   const intr = $("#intr"); if (intr) on(intr, "change", record);
@@ -348,6 +349,7 @@ export function initFeatures(ctx) {
     clearTimeout(pushT); pushT = 0;
     clearTimeout(watchT); watchT = 0;
     clearInterval(busyT); busyT = 0;
+    if (sp) { delete sp.dataset.busy; sp.removeAttribute("aria-busy"); }
     while (offs.length) offs.pop()();
   }
 

@@ -96,7 +96,7 @@ export function gpuLite() {
   try {
     const lost = typeof window !== "undefined" && window.tngLost;
     const raw = typeof sessionStorage !== "undefined" ? sessionStorage.getItem("tng50.gpuLite") : null;
-    if (lost || raw === "1" || Date.now() - Number(raw) < 9e5) return true;
+    if (lost || raw === "1" || (raw != null && raw !== "" && Date.now() - Number(raw) < 9e5)) return true;
   } catch { /* private mode */ }
   if (mqMatches("(max-width: 720px)")) return true;
   if (mqMatches("(pointer: coarse)") && !mqMatches("(any-pointer: fine)")) return true;

@@ -272,6 +272,8 @@ describe('portals/shared/js/features.js pure helpers hardening', () => {
     assert.equal(hNull.push(circ), false);
     assert.equal(hNull.push(BigInt(42)), true);
     assert.equal(hNull.push(BigInt(42)), false);
+    assert.equal(hNull.push(+0), true);
+    assert.equal(hNull.push(-0), false);
   });
 
   it('keyAction guards missing events, non-string keys, and prototype property names', async () => {
@@ -328,6 +330,15 @@ describe('portals/shared/js/features.js pure helpers hardening', () => {
     });
     assert.equal(spOut.startsWith('ion,case,R,snr,seed,v_kms,flux,sigma,model\n'), true);
     assert.equal(spOut.trim().split('\n').length, 3);
+
+    // String array-like fields must not be indexed character-by-character
+    const spStr = spectraCSV({
+      panels: [
+        { ion: 'HI', v: '123', flux: '456', sigma: '789', model: '012' },
+        { ion: 'HI', v: [0], flux: '456', sigma: '789', model: '012' },
+      ],
+    });
+    assert.equal(spStr, 'ion,case,R,snr,seed,v_kms,flux,sigma,model\nHI,,,,,0.00,,,\n');
 
     assert.equal(fitCSV(null), 'ion,case,R,snr,v_kms,dv_kms,logN,dlogN,logN_lower,b_kms,db_kms,flags\n');
     const fitOut = fitCSV({
@@ -493,10 +504,13 @@ describe('portals/shared/js/features.js initFeatures lifecycle & DOM guards', ()
       window.dispatchEvent(new window.Event('tng:select'));
       await waitMs(15);
       assert.equal(document.getElementById('spectra')?.getAttribute('aria-busy'), 'true');
+      assert.equal(document.getElementById('spectra')?.dataset.busy, '1');
 
-      // Destroy removes injected DOM, unwraps .hd, cancels listeners and timers, and is idempotent
+      // Destroy removes injected DOM, unwraps .hd, clears aria-busy/data-busy, cancels listeners and timers, and is idempotent
       handle.destroy();
       handle.destroy();
+      assert.equal(document.getElementById('spectra')?.getAttribute('aria-busy'), null);
+      assert.equal(document.getElementById('spectra')?.dataset.busy, undefined);
       assert.equal(document.getElementById('share'), null);
       assert.equal(document.getElementById('keys-open'), null);
       assert.equal(document.getElementById('keys-pop'), null);
@@ -511,6 +525,58 @@ describe('portals/shared/js/features.js initFeatures lifecycle & DOM guards', ()
       await flushMicrotasks();
       assert.ok(saved.length >= 2);
       assert.ok(notes.length >= 1);
+    } finally {
+      delete (globalThis as Record<string, unknown>).navigator;
+      dom.teardown();
+    }
+  });
+
+  it('redo preserves redo stack when getSnap diverges after undo and copyLink aborts side effects after destroy', async () => {
+    const { initFeatures } = await loadShared<FeaturesModule>('features.js');
+    const dom = setupDom({ url: 'https://example.test/portal/' });
+    const { document, window } = dom;
+    try {
+      document.body.innerHTML = '<div id="inst-wrap"><h4 id="h-inst">Instrument</h4></div><div id="spectra"></div>';
+      let snap = { r: 10000, sn: 10 };
+      const notes: string[] = [];
+      let resolveCopy!: () => void;
+      Object.defineProperty(window, 'isSecureContext', { value: true, configurable: true });
+      Object.defineProperty(globalThis, 'navigator', {
+        value: {
+          clipboard: {
+            writeText: () =>
+              new Promise<void>((resolve) => {
+                resolveCopy = resolve;
+              }),
+          },
+        },
+        configurable: true,
+      });
+
+      const handle = initFeatures({
+        S: { id: 's1', ions: ['HI'] },
+        note: (msg: string) => notes.push(msg),
+        getSnap: () => ({ ...snap }),
+        applySnap: (s: { r: number; sn: number }) => {
+          // Simulate app.js normalizing state on applySnap (e.g., clamping)
+          snap = { r: s.r, sn: s.sn + 1 };
+        },
+      });
+      assert.ok(handle);
+
+      snap = { r: 20000, sn: 20 };
+      assert.equal(handle.undo(), true);
+      assert.deepEqual(snap, { r: 10000, sn: 11 });
+      // Even though getSnap() now diverges from list[0] (and even after a transient edit), redo() must not truncate the stack
+      snap = { r: 15000, sn: 15 };
+      assert.equal(handle.redo(), true);
+      assert.deepEqual(snap, { r: 20000, sn: 21 });
+
+      const copyPromise = handle.copyLink();
+      handle.destroy();
+      resolveCopy();
+      assert.equal(await copyPromise, true);
+      assert.equal(notes.includes('link to this view copied'), false);
     } finally {
       delete (globalThis as Record<string, unknown>).navigator;
       dom.teardown();
@@ -546,6 +612,18 @@ describe('portals/shared/js/liquidbg.js hardening', () => {
       assert.equal(gpuLite(), false);
     } finally {
       dom2.teardown();
+    }
+
+    // Empty/null sessionStorage value must not trip Date.now() - Number(raw) < 9e5 under low mocked clocks
+    const dom3 = setupDom({ url: 'http://127.0.0.1:8790/' });
+    const prevNow = Date.now;
+    try {
+      Date.now = () => 1000;
+      dom3.window.sessionStorage.setItem('tng50.gpuLite', '');
+      assert.equal(gpuLite(), false);
+    } finally {
+      Date.now = prevNow;
+      dom3.teardown();
     }
 
     // Without matchMedia or navigator, gpuLite must not throw
@@ -715,6 +793,7 @@ describe('portals/shared/js/liquidbg.js hardening', () => {
 
       // Context loss transitions to fallback, disconnects observers, and cleans up
       const lostEv = new dom.window.Event('webglcontextlost', { cancelable: true }) as unknown as Event;
+      fake.state.lost = true;
       handle.canvas.dispatchEvent(lostEv);
       assert.equal(lostEv.defaultPrevented, true);
       assert.equal(handle.state().lost, true);
@@ -723,14 +802,34 @@ describe('portals/shared/js/liquidbg.js hardening', () => {
       assert.ok(observers.length >= 2);
       assert.ok(observers.every((o) => o.disconnected));
 
-      // Destroy releases GL resources and removes registry entry
+      // Destroy when context is already lost skips deleteBuffer/deleteProgram and removes registry entry
       handle.destroy();
       handle.destroy();
-      assert.equal(fake.state.deletedBuffers, 1);
-      assert.equal(fake.state.deletedPrograms, 1);
+      assert.equal(fake.state.deletedBuffers, 0);
+      assert.equal(fake.state.deletedPrograms, 0);
       assert.equal(fake.state.lostContextCalls, 1);
       const reg = (dom.window as unknown as { __liquidBg?: Record<string, unknown> }).__liquidBg;
       assert.equal(reg?.['rm-test'], undefined);
+
+      // Live-context destroy releases GL buffers and programs
+      const fakeLive = createFakeGl();
+      const liveHost = dom.document.createElement('div');
+      dom.document.body.appendChild(liveHost);
+      dom.document.createElement = ((tag: string) => {
+        const el = origCreate(tag);
+        if (tag === 'canvas') {
+          el.getBoundingClientRect = () => ({ left: 0, top: 0, right: 400, bottom: 300, width: 400, height: 300 } as DOMRect);
+          (el as unknown as { getContext: () => unknown }).getContext = () => fakeLive.gl;
+        }
+        return el;
+      }) as typeof dom.document.createElement;
+      const liveHandle = initLiquidBg({ host: liveHost, name: 'live-destroy' });
+      assert.ok(liveHandle);
+      await waitMs(25);
+      liveHandle.destroy();
+      assert.equal(fakeLive.state.deletedBuffers, 1);
+      assert.equal(fakeLive.state.deletedPrograms, 1);
+      assert.equal(fakeLive.state.lostContextCalls, 1);
     } finally {
       if (prevRO === undefined) delete (globalThis as Record<string, unknown>).ResizeObserver;
       else (globalThis as Record<string, unknown>).ResizeObserver = prevRO;
