@@ -24,6 +24,7 @@ import type {
 import { uisfx } from '../utils/uisfx';
 import { writeShowExplanationsPreference } from '../lib/scienceExplainer';
 import { isFavoritesFilter } from '../lib/objectFilter';
+import { loadLineSelection, sameLineIds, sanitizeLineIds, saveLineSelection } from '../lib/lineSelection';
 
 type Listener = (state: StudioState, changedKeys: Set<keyof StudioState>) => void;
 
@@ -631,6 +632,7 @@ export class StudioStore {
         showNoise: true,
         showVoigtFit: true,
         bandFilter: 'ALL',
+        selectedLineIds: loadLineSelection(),
       },
       zoomCenter: [0, 0, 0],
       zoomHalfExtent: initial.object.boxSize / 2,
@@ -1295,6 +1297,10 @@ export class StudioStore {
       scaleCfg.minVelWindow,
       scaleCfg.maxVelWindow,
     );
+    // The line selection has its own storage key, so it survives reloads, objects and scales.
+    const pickedLines = sanitizeLineIds(merged.selectedLineIds);
+    const linesChanged = !sameLineIds(pickedLines, cur.selectedLineIds);
+    if (linesChanged) saveLineSelection(pickedLines);
     this.patch({
       spectraControls: {
         ...merged,
@@ -1303,6 +1309,7 @@ export class StudioStore {
         rXray,
         snr,
         velWindow,
+        selectedLineIds: linesChanged ? pickedLines : (cur.selectedLineIds ?? null),
       },
     });
   }
