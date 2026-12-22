@@ -86,6 +86,50 @@ export function gpuTierText(): string | undefined {
   return `${info.tier} (${info.why || 'no reason given'}); GPU "${info.renderer || 'unknown'}"; pixel ratio ${info.dpr}`;
 }
 
+/** What the 3D frame says about WebGPU (message `cgs:webgpu-state`). The frame, not the app window, runs the overlay. */
+interface WebGpuInfo {
+  api: boolean;
+  secureContext: boolean;
+  /** Empty when the browser gives no adapter. */
+  adapter: string;
+  fallback: boolean;
+  overlay: 'on' | 'off' | 'lost';
+}
+
+let webGpu: WebGpuInfo | null = null;
+let governor: (() => { deviceTier: string; backend: string }) | null = null;
+
+export function setWebGpuInfo(msg: Record<string, unknown>): void {
+  if (!msg || typeof msg !== 'object' || typeof msg.api !== 'boolean') return;
+  webGpu = {
+    api: msg.api,
+    secureContext: msg.secureContext === true,
+    adapter: clean(msg.adapter, 80),
+    fallback: msg.fallback === true,
+    overlay: msg.overlay === 'on' || msg.overlay === 'lost' ? msg.overlay : 'off',
+  };
+}
+
+/** The frame-rate governor of the live 3D view, read when the text is made so it is never stale. */
+export function setGovernorSource(source: () => { deviceTier: string; backend: string }): void {
+  governor = source;
+}
+
+export function webGpuText(): string | undefined {
+  if (!webGpu) return undefined;
+  const parts = webGpu.api
+    ? ['api yes', `adapter ${webGpu.adapter || 'none'}`, `fallback adapter ${webGpu.fallback ? 'yes' : 'no'}`]
+    : [webGpu.secureContext ? 'api no' : 'api no (not a secure context)'];
+  parts.push(`overlay ${webGpu.overlay}`);
+  if (governor) {
+    const g = governor();
+    parts.push(`governor ${g.deviceTier}/${g.backend}`);
+  }
+  return parts.join('; ');
+}
+
 export function resetGpuTierInfo(): void {
   info = null;
+  webGpu = null;
+  governor = null;
 }

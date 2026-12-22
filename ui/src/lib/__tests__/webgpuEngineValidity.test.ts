@@ -5,6 +5,7 @@ import * as engineModule from '../../../../portals/cgm/js/webgpu_engine.js';
 import {
   WebGpuRaymarchEngine,
   buildSvoBrickAtlas,
+  probeWebGpu,
   // @ts-expect-error -- plain JS portal module without type declarations
 } from '../../../../portals/cgm/js/webgpu_engine.js';
 
@@ -218,4 +219,43 @@ test('create() returns an engine when the error scope is clean; an uncaptured er
   assert.equal(engine.destroyed, true);
   assert.deepEqual(infos, [{ reason: 'error', message: 'Invalid ComputePipeline' }], 'reported once, as an error');
   assert.equal(engine.render({}), false);
+});
+
+test('a fallback (software) adapter is refused before any device is requested, and hardware is reported by name', async () => {
+  const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  let deviceRequests = 0;
+  const useAdapter = (adapter: object | null) =>
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        gpu: {
+          requestAdapter: async () => adapter && { requestDevice: async () => { deviceRequests++; return null; }, ...adapter },
+          getPreferredCanvasFormat: () => 'bgra8unorm',
+        },
+      },
+    });
+  try {
+    const software = { vendor: 'google', architecture: 'swiftshader' };
+    for (const adapter of [{ info: { ...software, isFallbackAdapter: true } }, { info: software, isFallbackAdapter: true }]) {
+      useAdapter(adapter);
+      let lost = 0;
+      assert.equal(await WebGpuRaymarchEngine.create(mockCanvas(), { onDeviceLost: () => { lost++; } }), null);
+      assert.equal(deviceRequests, 0, 'no device to lose');
+      assert.equal(lost, 0);
+      const facts = await probeWebGpu();
+      assert.equal(facts.adapter, 'google swiftshader');
+      assert.equal(facts.fallback, true);
+    }
+    useAdapter({ info: { vendor: 'apple', architecture: 'metal-3', isFallbackAdapter: false } });
+    assert.deepEqual(await probeWebGpu(), { api: true, secureContext: false, adapter: 'apple metal-3', fallback: false });
+    await WebGpuRaymarchEngine.create(mockCanvas());
+    assert.equal(deviceRequests, 1, 'hardware still gets a device');
+    useAdapter(null);
+    assert.equal((await probeWebGpu()).adapter, null);
+    Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {} });
+    assert.deepEqual(await probeWebGpu(), { api: false, secureContext: false, adapter: null, fallback: false });
+  } finally {
+    if (original) Object.defineProperty(globalThis, 'navigator', original);
+    else delete (globalThis as Record<string, unknown>).navigator;
+  }
 });

@@ -75,13 +75,14 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
 
   it('WebGPU needs support, an integral scalar map and SVO bricks (no synthetic seed volume)', () => {
     assert.equal(rules({ ...CGM, mode: 'integral' }).webgpu, null);
-    assert.equal(rules({ ...CGM, webgpuSupported: false }).webgpu, 'WebGPU unavailable on this GPU');
-    assert.equal(rules({ ...CGM, mode: 'emission' }).webgpu, 'WebGPU renders integral scalar maps only');
-    assert.equal(rules(CGM).webgpu, 'WebGPU renders integral scalar maps only');
-    assert.equal(rules({ ...CGM, mode: 'integral', species: 'vlos' }).webgpu, 'WebGPU renders integral scalar maps only');
-    assert.equal(rules({ ...CGM, mode: 'integral', webgpuBricks: false }).webgpu, 'Turn on adaptive LOD bricks first');
+    assert.equal(rules({ ...CGM, webgpuSupported: false }).webgpu, 'WebGPU is not available here');
+    assert.equal(rules({ ...CGM, mode: 'integral', webgpuFallback: true }).webgpu, 'WebGPU needs a hardware GPU');
+    assert.equal(rules({ ...CGM, mode: 'emission' }).webgpu, 'Switch to integral mode first');
+    assert.equal(rules(CGM).webgpu, 'Switch to integral mode first');
+    assert.equal(rules({ ...CGM, mode: 'integral', species: 'vlos' }).webgpu, 'Not available for velocity fields');
+    assert.equal(rules({ ...CGM, mode: 'integral', webgpuBricks: false }).webgpu, 'Turn on 3D Brick Wireframe in Adaptive Spatial LOD first');
     // The WGSL raymarcher casts perspective rays only (extractWebGpuCameraState reads camera.fov)
-    assert.equal(rules({ ...CGM, mode: 'integral', projection: 'ortho' }).webgpu, 'WebGPU needs the perspective camera');
+    assert.equal(rules({ ...CGM, mode: 'integral', projection: 'ortho' }).webgpu, 'Switch to the perspective camera first');
     // Disk frame is now supported by WebGPU (extractWebGpuCameraState transforms into loaded frame, #1446)
     assert.equal(rules({ ...CGM, mode: 'integral', webgpuFrameRotated: true }).webgpu, null);
   });

@@ -10,6 +10,7 @@
  * - Live 64-bin transfer-function histogram compute pass (`@compute @workgroup_size(64)`)
  *   using workgroup-shared `var<workgroup> localHist: array<atomic<u32>, 64>` two-stage
  *   reduction with reusable GPU staging buffers (zero per-upload buffer allocation).
+ * - A fallback (software) adapter is refused before a device is requested: it is slow and its device gets lost.
  * - Transparent WebGL2 fallback when `navigator.gpu` is unavailable, when shader or pipeline creation
  *   fails validation (error scope in `create()`), and after any uncaptured GPU error.
  */
@@ -28,6 +29,36 @@ export function isWebGpuAvailable() {
   } catch {
     return false;
   }
+}
+
+/** True for the browser's software adapter. Newer browsers put the flag on `adapter.info`, older ones on the adapter. */
+export function isFallbackAdapter(adapter) {
+  return Boolean(adapter?.info?.isFallbackAdapter || adapter?.isFallbackAdapter);
+}
+
+/**
+ * What WebGPU is on this page: API present, secure context, adapter name and fallback flag. Never throws.
+ * `adapter` is null when the browser gives none.
+ */
+export async function probeWebGpu() {
+  const facts = {
+    api: isWebGpuAvailable(),
+    secureContext: globalThis.isSecureContext === true,
+    adapter: null,
+    fallback: false,
+  };
+  if (!facts.api) return facts;
+  try {
+    const adapter = await navigator.gpu.requestAdapter({ powerPreference: "high-performance" });
+    if (adapter) {
+      const info = adapter.info || {};
+      facts.adapter = [info.vendor, info.architecture].filter(Boolean).join(" ") || info.description || info.device || "unnamed";
+      facts.fallback = isFallbackAdapter(adapter);
+    }
+  } catch {
+    // no adapter
+  }
+  return facts;
 }
 
 export const RAYMARCH_COMPUTE_WGSL = /* wgsl */ `
@@ -766,7 +797,7 @@ export class WebGpuRaymarchEngine {
       const adapter = await navigator.gpu.requestAdapter({
         powerPreference: opts.powerPreference || "high-performance",
       });
-      if (!adapter) return null;
+      if (!adapter || isFallbackAdapter(adapter)) return null;
       device = await adapter.requestDevice();
       if (!device) return null;
       const context = canvas.getContext("webgpu");

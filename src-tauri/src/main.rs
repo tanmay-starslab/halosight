@@ -382,6 +382,8 @@ struct EmbeddedServerConfig {
     docs_ready: bool,
     toolkits_ready: bool,
     scripts_ready: bool,
+    /// For Copy Diagnostics: the webview user agent hides the macOS version.
+    os_version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1140,6 +1142,7 @@ fn start_embedded_server(
                     docs_ready: readiness.docs_ready,
                     toolkits_ready: readiness.toolkits_ready,
                     scripts_ready: readiness.scripts_ready,
+                    os_version: sysinfo::System::long_os_version(),
                 }));
 
                 // Bound graceful shutdown so hung streaming/long-running requests cannot block
@@ -2775,6 +2778,7 @@ mod tests {
             docs_ready: true,
             toolkits_ready: false,
             scripts_ready: true,
+            os_version: Some("macOS 26.1 Tahoe".to_string()),
         };
         let ready = Arc::new(Mutex::new(EmbeddedServerStatus::Ready(cfg.clone())));
         assert_eq!(read_embedded_server_config(&ready), Ok(cfg));

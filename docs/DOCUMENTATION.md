@@ -14,6 +14,7 @@ The monolithic `docs/DOCUMENTATION.md` has been organized into focused, audience
 - **[docs/UPSTREAM_BENCHMARK_MATRIX.md](UPSTREAM_BENCHMARK_MATRIX.md)** — Live-server latency, gzip compression &amp; `#2172` hosted raycast verification matrix (`sc021`)
 - **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** — Fast vs. mass-conservative `exact_cubic` / `exact_wendland` 2D/3D SPH kernel deposition
 - **[docs/GPU_TIER.md](GPU_TIER.md)** — 3D quality tier by device, the Mac "Apple GPU" rule, override and context-loss behaviour
+- **[docs/GPU_BACKENDS.md](GPU_BACKENDS.md)** — What WebGL2 and WebGPU each draw in the 3D view, when the WebGPU overlay turns on, platform table
 - **[docs/MAPS_API.md](MAPS_API.md)** — 2D map pixel limits and errors, nearest-bin method, kernel scale, smoothing
 - **[docs/hybrid-zoom.md](hybrid-zoom.md)** — Native-resolution detail on zoom (pilot, one TNG50 subhalo)
 - **[docs/ADDING_A_DATASET.md](ADDING_A_DATASET.md)** — Registry, conformance check, upload order and rollback for any new or changed dataset
