@@ -113,7 +113,7 @@ RUNS = {
         "reader": "enzo_dump", "regime": "type_ia_supernova_driven_hot_ism", "readme_quote": None,
         "papers": ["Li, M., Li, Y., Bryan, G. L., Ostriker, E. C., & Quataert, E. (2020), ApJ 894, 44, doi:10.3847/1538-4357/ab86b4",
                    CATS_PAPER], **_HOT, "z_zsun": 0.5,
-        "z_source": "0.5, the metallicity of the run's cooling curve (Li et al. 2020, section 2); the file's Metal_Density is 0.020 of the "
+        "z_source": "0.5, the metallicity of the run's cooling curve (Li et al. 2020, section 3); the file's Metal_Density is 0.020 of the "
         "gas mass in every cell and is not used by the cooling"},
 }
 
