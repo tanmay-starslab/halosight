@@ -6,10 +6,11 @@ import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { getPlotTheme } from '../utils/plotTheme';
-import { fmtSci } from '../utils/safeFormat';
+import { fmtSci, safeFixed, safeRoundLocale, safeSignedFixed } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
 export type TransientsTabId = 'lightcurves' | 'kilonova' | 'tde' | 'snr';
@@ -251,6 +252,90 @@ export interface TransientsModalOptions {
   onClose?: () => void;
 }
 
+const VALID_TRANSIENT_TABS = new Set<TransientsTabId>(['lightcurves', 'kilonova', 'tde', 'snr']);
+const VALID_TRANSIENT_KINDS = new Set<TransientKindId>([
+  'sn_ia',
+  'sn_iip',
+  'sn_ibc',
+  'kilonova',
+  'tde',
+]);
+const VALID_EXPORT_FORMATS = new Set<'csv' | 'latex' | 'bibtex'>(['csv', 'latex', 'bibtex']);
+
+const SLIDER_BOUNDS = {
+  z: [0.001, 1.2, 0.05] as const,
+  mej: [0.005, 20.0, 1.4] as const,
+  mni: [0.0, 1.2, 0.6] as const,
+  e51: [0.001, 5.0, 1.0] as const,
+  mblue: [0.004, 0.06, 0.02] as const,
+  mred: [0.005, 0.1, 0.045] as const,
+  kred: [2.0, 20.0, 10.0] as const,
+  logmbh: [5.0, 9.0, 6.4] as const,
+  spin: [0.0, 0.99, 0.5] as const,
+  lognh: [-3.0, 3.0, 0.0] as const,
+};
+
+function clampFinite(val: number, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isRecordArray(v: unknown): v is Record<string, unknown>[] {
+  return Array.isArray(v) && v.every(isRecord);
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError')
+  );
+}
+
+function isValidLightcurveResult(v: unknown): v is TransientLightcurveResult {
+  return (
+    isRecord(v) &&
+    isRecordArray(v.lightcurve) &&
+    isRecord(v.kilonova) &&
+    isRecord(v.tde)
+  );
+}
+
+function isValidSnrResult(v: unknown): v is SnrFeedbackResult {
+  return (
+    isRecord(v) &&
+    isRecordArray(v.evolution) &&
+    isRecordArray(v.density_scaling)
+  );
+}
+
+function isValidBenchmarksBundle(v: unknown): v is TransientsBenchmarksBundle {
+  return isRecord(v);
+}
+
+function finitePos(v: unknown): number | null {
+  if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0) return null;
+  return v;
+}
+
+function getFiniteRange(values: readonly number[], positiveOnly = false): [number, number] | null {
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (const v of values) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    if (positiveOnly && v <= 0) continue;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+  }
+  if (!Number.isFinite(minV) || !Number.isFinite(maxV) || maxV <= minV) return null;
+  return [minV, maxV];
+}
+
 export const PRESET_DEFAULTS: Record<
   TransientKindId,
   {
@@ -340,9 +425,14 @@ export class TransientsModal {
   private snrMomentumCanvas!: HTMLCanvasElement;
 
   private abortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private redrawRafId: number | null = null;
+  private destroyed = false;
   private needsRefresh = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
+  private backdropGuardCleanup: (() => void) | null = null;
+  private eventCleanups: Array<() => void> = [];
 
   constructor(private opts: TransientsModalOptions = {}) {
     this.el = document.createElement('div');
@@ -352,10 +442,45 @@ export class TransientsModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
+      if (!this.destroyed && this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.redrawActiveTab();
       }
     });
+  }
+
+  private on(
+    target: EventTarget | null | undefined,
+    type: string,
+    handler: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ): void {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, handler, options);
+    this.eventCleanups.push(() => {
+      if (typeof target.removeEventListener === 'function') {
+        target.removeEventListener(type, handler, options);
+      }
+    });
+  }
+
+  private cancelRedraw(): void {
+    if (this.redrawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+    }
+    this.redrawRafId = null;
+  }
+
+  private scheduleRedraw(): void {
+    this.cancelRedraw();
+    if (this.destroyed || !this.openFlag) return;
+    if (typeof requestAnimationFrame === 'function') {
+      this.redrawRafId = requestAnimationFrame(() => {
+        this.redrawRafId = null;
+        if (!this.destroyed && this.openFlag) this.redrawActiveTab();
+      });
+    } else {
+      this.redrawActiveTab();
+    }
   }
 
   isOpen(): boolean {
@@ -363,8 +488,9 @@ export class TransientsModal {
   }
 
   open(tab?: TransientsTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (tab) this.activeTab = tab;
+    if (this.destroyed) return;
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
+    if (tab && VALID_TRANSIENT_TABS.has(tab)) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
@@ -375,14 +501,17 @@ export class TransientsModal {
       this.needsRefresh = false;
       void this.refreshAll(!this.benchmarks);
     } else {
-      requestAnimationFrame(() => this.redrawActiveTab());
+      this.scheduleRedraw();
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.cancelRedraw();
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     if (!this.openFlag) return;
     this.openFlag = false;
     this.cancelPendingRequests(true);
@@ -394,27 +523,40 @@ export class TransientsModal {
   }
 
   dispose(): void {
+    this.destroyed = true;
+    this.openFlag = false;
+    this._unbindRovingTablists();
+    this.cancelRedraw();
     this._focusTrap?.destroy();
     this._focusTrap = null;
-    this.openFlag = false;
     this.cancelPendingRequests(true);
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.unsubStore?.();
     this.unsubStore = null;
+    this.backdropGuardCleanup?.();
+    this.backdropGuardCleanup = null;
+    if (Array.isArray(this.eventCleanups)) {
+      for (const cleanup of this.eventCleanups) cleanup();
+      this.eventCleanups = [];
+    }
   }
 
   destroy(): void {
     this._unbindRovingTablists();
     this.dispose();
+    if (typeof this.el?.remove === 'function') this.el.remove();
   }
 
   private attachResizeObserver(): void {
     if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
+    if (typeof this.el?.querySelector !== 'function') return;
     const card = this.el.querySelector('.trn-card');
     if (!card) return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag) this.redrawActiveTab();
+      if (!this.destroyed && this.openFlag) this.scheduleRedraw();
     });
     this.resizeObserver.observe(card);
   }
@@ -427,7 +569,11 @@ export class TransientsModal {
   private cancelPendingRequests(markDirty = false): void {
     const hadPending = this.fetchTimer !== null || this.abortCtrl !== null;
     if (this.fetchTimer !== null) {
-      window.clearTimeout(this.fetchTimer);
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
       this.fetchTimer = null;
     }
     this.abortCtrl?.abort();
@@ -435,17 +581,18 @@ export class TransientsModal {
     this.reqSeq += 1;
     if (hadPending) {
       this.loading = false;
+      if (this.statusEl) this.statusEl.textContent = 'Ready';
       if (markDirty) this.needsRefresh = true;
     }
   }
 
   private renderShell(): void {
     this.el.innerHTML = `
-      <div class="trn-card" role="dialog" aria-modal="true" aria-label="Supernova Feedback, Kilonovae and TDE Time-Domain Multi-Messenger" tabindex="-1">
+      <div class="trn-card" role="dialog" aria-modal="true" aria-labelledby="cgs-transients-title" tabindex="-1">
         <header class="trn-header">
           <div class="trn-header-left">
             <span class="trn-header-icon" aria-hidden="true">${iconSvg('star', 14)}</span>
-            <h2 class="trn-title">${formatMathHtml('Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain')}</h2>
+            <h2 id="cgs-transients-title" class="trn-title">${formatMathHtml('Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain')}</h2>
             <span class="trn-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="trn-header-controls">
@@ -469,22 +616,22 @@ export class TransientsModal {
         </header>
 
         <nav class="trn-tabs" role="tablist" aria-label="Time-Domain Multi-Messenger Views">
-          <button type="button" class="trn-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-cursor="pointer" data-tab="lightcurves"
+          <button type="button" id="trn-tab-lightcurves" aria-controls="trn-panel-lightcurves" class="trn-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-cursor="pointer" data-tab="lightcurves"
             data-tip-title="Multiband ugrizy Light Curves"
             data-tip="Arnett (1982) and Popov (1993) SN, kilonova, and TDE ugrizy AB light curves against Rubin LSST and ZTF 5-sigma depths.">
             ${formatMathHtml('1. Multiband $ugrizy$ Light Curves (SN / Kilonova / TDE)')}
           </button>
-          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="kilonova"
+          <button type="button" id="trn-tab-kilonova" aria-controls="trn-panel-kilonova" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="kilonova"
             data-tip-title="AT2017gfo / GW170817 Kilonova Lab"
             data-tip="Metzger (2019) blue + red lanthanide two-component r-process kilonova compared against digitized AT2017gfo photometry at 40 Mpc.">
             ${formatMathHtml('2. AT2017gfo / GW170817 $r$-Process Kilonova Lab')}
           </button>
-          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="tde"
+          <button type="button" id="trn-tab-tde" aria-controls="trn-panel-tde" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="tde"
             data-tip-title="TDE Fallback & Hills Mass Plane"
             data-tip="Exact tidal radius vs. Schwarzschild/Kerr capture Hills mass and t⁻⁵/³ fallback luminosity against Eddington limit.">
             ${formatMathHtml('3. TDE Fallback & Hills Mass Plane')}
           </button>
-          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="snr"
+          <button type="button" id="trn-tab-snr" aria-controls="trn-panel-snr" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="snr"
             data-tip-title="Sedov-Taylor / Snowplow SNR ISM Feedback"
             data-tip="Free expansion, Sedov-Taylor t^(2/5), shell cooling t_sf, and Kim & Ostriker (2015) terminal radial momentum from active snapshot ISM.">
             ${formatMathHtml('4. Sedov-Taylor / Snowplow SNR ISM Feedback')}
@@ -606,7 +753,7 @@ export class TransientsModal {
             <div class="trn-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: Multiband ugrizy Light Curves -->
-            <div class="trn-panel active" data-panel="lightcurves">
+            <div class="trn-panel active" id="trn-panel-lightcurves" role="tabpanel" aria-labelledby="trn-tab-lightcurves" data-panel="lightcurves">
               <div class="trn-canvas-card trn-hero-card">
                 <div class="trn-card-head">
                   <span class="trn-card-title">${formatMathHtml('Rubin LSST $ugrizy$ AB Light Curves vs. $5\\sigma$ Single-Visit Horizons')}</span>
@@ -648,7 +795,7 @@ export class TransientsModal {
             </div>
 
             <!-- Tab 2: AT2017gfo / GW170817 Kilonova Lab -->
-            <div class="trn-panel" data-panel="kilonova">
+            <div class="trn-panel" id="trn-panel-kilonova" role="tabpanel" aria-labelledby="trn-tab-kilonova" data-panel="kilonova" hidden>
               <div class="trn-grid-2 trn-grid-tall">
                 <div class="trn-canvas-card">
                   <div class="trn-card-head">
@@ -689,7 +836,7 @@ export class TransientsModal {
             </div>
 
             <!-- Tab 3: TDE Fallback & Hills Mass Plane -->
-            <div class="trn-panel" data-panel="tde">
+            <div class="trn-panel" id="trn-panel-tde" role="tabpanel" aria-labelledby="trn-tab-tde" data-panel="tde" hidden>
               <div class="trn-grid-2 trn-grid-tall">
                 <div class="trn-canvas-card">
                   <div class="trn-card-head">
@@ -730,7 +877,7 @@ export class TransientsModal {
             </div>
 
             <!-- Tab 4: Sedov-Taylor / Snowplow SNR ISM Feedback -->
-            <div class="trn-panel" data-panel="snr">
+            <div class="trn-panel" id="trn-panel-snr" role="tabpanel" aria-labelledby="trn-tab-snr" data-panel="snr" hidden>
               <div class="trn-grid-2 trn-grid-tall">
                 <div class="trn-canvas-card">
                   <div class="trn-card-head">
@@ -825,40 +972,45 @@ export class TransientsModal {
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) this.close();
-    });
+    this.backdropGuardCleanup = bindBackdropClickGuard(this.el, () => this.close());
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
-    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => void this.handleExport('csv'));
-    this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => void this.handleExport('latex'));
-    this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener('click', () => void this.handleExport('bibtex'));
+    this.on(this.el.querySelector('[data-action="close"]'), 'click', () => this.close());
+    this.on(this.el.querySelector('[data-action="export-csv"]'), 'click', () => void this.handleExport('csv'));
+    this.on(this.el.querySelector('[data-action="export-latex"]'), 'click', () => void this.handleExport('latex'));
+    this.on(this.el.querySelector('[data-action="export-bibtex"]'), 'click', () => void this.handleExport('bibtex'));
 
     this.el.querySelectorAll<HTMLButtonElement>('.trn-tab-btn').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      this.on(btn, 'click', () => {
         const tab = btn.dataset.tab as TransientsTabId | undefined;
-        if (!tab || tab === this.activeTab) return;
+        if (!tab || !VALID_TRANSIENT_TABS.has(tab) || tab === this.activeTab) return;
         this.activeTab = tab;
         uisfx.play('select');
         this.syncTabButtons();
-        requestAnimationFrame(() => this.redrawActiveTab());
+        this.scheduleRedraw();
       });
     });
 
-    this.kindSelect.addEventListener('change', () => {
+    this.on(this.kindSelect, 'change', () => {
       const next = this.kindSelect.value as TransientKindId;
+      if (!VALID_TRANSIENT_KINDS.has(next)) {
+        this.kindSelect.value = this.kind;
+        return;
+      }
       this.applyKindDefaults(next);
       uisfx.play('select');
       this.scheduleRefresh();
     });
 
-    const bindSlider = (key: string, onVal: (v: number) => void) => {
+    const bindSlider = (key: keyof typeof SLIDER_BOUNDS, onVal: (v: number) => void) => {
       const input = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       if (!input) return;
-      input.addEventListener('input', () => {
-        const v = Number(input.value);
-        if (!Number.isFinite(v)) return;
-        onVal(v);
+      const [min, max, fallback] = SLIDER_BOUNDS[key];
+      this.on(input, 'input', () => {
+        const raw = Number(input.value);
+        if (!Number.isFinite(raw)) return;
+        const clamped = clampFinite(raw, min, max, fallback);
+        if (clamped !== raw) input.value = String(clamped);
+        onVal(clamped);
         this.syncSliderLabels();
         this.scheduleRefresh();
       });
@@ -900,7 +1052,8 @@ export class TransientsModal {
 
     const bindToggle = (key: string, onChange: (checked: boolean) => void) => {
       const cb = this.el.querySelector<HTMLInputElement>(`[data-toggle="${key}"]`);
-      cb?.addEventListener('change', () => {
+      if (!cb) return;
+      this.on(cb, 'change', () => {
         onChange(cb.checked);
         uisfx.play(cb.checked ? 'toggle-on' : 'toggle-off');
       });
@@ -923,12 +1076,13 @@ export class TransientsModal {
   }
 
   private applyKindDefaults(kind: TransientKindId): void {
+    if (!VALID_TRANSIENT_KINDS.has(kind)) return;
     this.kind = kind;
     const d = PRESET_DEFAULTS[kind];
-    this.redshift = d.z;
-    this.mEj = d.mEj;
-    this.mNi = d.mNi;
-    this.eKin51 = d.e51;
+    this.redshift = clampFinite(d.z, ...SLIDER_BOUNDS.z);
+    this.mEj = clampFinite(d.mEj, ...SLIDER_BOUNDS.mej);
+    this.mNi = clampFinite(d.mNi, ...SLIDER_BOUNDS.mni);
+    this.eKin51 = clampFinite(d.e51, ...SLIDER_BOUNDS.e51);
     const setSlider = (key: string, val: number) => {
       const el = this.el.querySelector<HTMLInputElement>(`[data-slider="${key}"]`);
       if (el) el.value = String(val);
@@ -945,69 +1099,88 @@ export class TransientsModal {
       const el = this.el.querySelector(`[data-val="${key}"]`);
       if (el) el.textContent = text;
     };
-    setVal('z', this.redshift < 0.02 ? this.redshift.toFixed(4) : this.redshift.toFixed(3));
-    setVal('mej', this.mEj < 0.1 ? this.mEj.toFixed(3) : this.mEj.toFixed(2));
-    setVal('mni', this.mNi > 0 && this.mNi < 0.1 ? this.mNi.toFixed(3) : this.mNi.toFixed(2));
-    setVal('e51', this.eKin51 < 0.05 ? this.eKin51.toFixed(3) : this.eKin51.toFixed(2));
-    setVal('mblue', this.mBlue.toFixed(3));
-    setVal('mred', this.mRed.toFixed(3));
-    setVal('kred', this.kappaRed.toFixed(1));
-    setVal('logmbh', this.log10Mbh.toFixed(2));
-    setVal('spin', this.bhSpin.toFixed(2));
-    setVal('lognh', this.log10Nh.toFixed(2));
+    setVal('z', safeFixed(this.redshift, this.redshift < 0.02 ? 4 : 3));
+    setVal('mej', safeFixed(this.mEj, this.mEj < 0.1 ? 3 : 2));
+    setVal('mni', safeFixed(this.mNi, this.mNi > 0 && this.mNi < 0.1 ? 3 : 2));
+    setVal('e51', safeFixed(this.eKin51, this.eKin51 < 0.05 ? 3 : 2));
+    setVal('mblue', safeFixed(this.mBlue, 3));
+    setVal('mred', safeFixed(this.mRed, 3));
+    setVal('kred', safeFixed(this.kappaRed, 1));
+    setVal('logmbh', safeFixed(this.log10Mbh, 2));
+    setVal('spin', safeFixed(this.bhSpin, 2));
+    setVal('lognh', safeFixed(this.log10Nh, 2));
   }
 
   private syncTabButtons(): void {
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.trn-tab-btn')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('.trn-panel').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
+      const active = panel.dataset.panel === this.activeTab;
+      panel.classList.toggle('active', active);
+      panel.hidden = !active;
     });
   }
 
   private scheduleRefresh(): void {
-    if (this.fetchTimer !== null) window.clearTimeout(this.fetchTimer);
-    this.fetchTimer = window.setTimeout(() => {
+    if (this.destroyed) return;
+    if (this.fetchTimer !== null) {
+      if (typeof window !== 'undefined' && typeof window.clearTimeout === 'function') {
+        window.clearTimeout(this.fetchTimer);
+      } else {
+        clearTimeout(this.fetchTimer);
+      }
+    }
+    const setFn =
+      typeof window !== 'undefined' && typeof window.setTimeout === 'function'
+        ? window.setTimeout.bind(window)
+        : setTimeout;
+    this.fetchTimer = setFn(() => {
       this.fetchTimer = null;
-      void this.refreshAll(false);
-    }, 90);
+      if (!this.destroyed && this.openFlag) void this.refreshAll(false);
+    }, 90) as unknown as number;
   }
 
   private buildLightcurvePayload(): Record<string, unknown> {
+    const z = clampFinite(this.redshift, ...SLIDER_BOUNDS.z);
     const payload: Record<string, unknown> = {
-      kind: this.kind,
-      redshift: this.redshift,
-      m_ej_msun: this.mEj,
-      m_ni_msun: this.mNi,
-      e_kin_51: this.eKin51,
-      m_blue_msun: this.mBlue,
-      m_red_msun: this.mRed,
-      kappa_red_cgs: this.kappaRed,
-      log10_mbh_msun: this.log10Mbh,
-      m_star_msun: this.mStar,
-      bh_spin: this.bhSpin,
+      kind: VALID_TRANSIENT_KINDS.has(this.kind) ? this.kind : 'sn_ia',
+      redshift: z,
+      m_ej_msun: clampFinite(this.mEj, ...SLIDER_BOUNDS.mej),
+      m_ni_msun: clampFinite(this.mNi, ...SLIDER_BOUNDS.mni),
+      e_kin_51: clampFinite(this.eKin51, ...SLIDER_BOUNDS.e51),
+      m_blue_msun: clampFinite(this.mBlue, ...SLIDER_BOUNDS.mblue),
+      m_red_msun: clampFinite(this.mRed, ...SLIDER_BOUNDS.mred),
+      kappa_red_cgs: clampFinite(this.kappaRed, ...SLIDER_BOUNDS.kred),
+      log10_mbh_msun: clampFinite(this.log10Mbh, ...SLIDER_BOUNDS.logmbh),
+      m_star_msun: clampFinite(this.mStar, 0.1, 20.0, 1.0),
+      bh_spin: clampFinite(this.bhSpin, ...SLIDER_BOUNDS.spin),
       n_points: 120,
     };
-    if (this.kind === 'kilonova' && Math.abs(this.redshift - 0.0098) < 0.002) {
+    if (this.kind === 'kilonova' && Math.abs(z - 0.0098) < 0.002) {
       payload.distance_mpc = 40.0;
     }
     return payload;
   }
 
   private buildSnrPayload(): Record<string, unknown> {
+    const e51 = clampFinite(this.eKin51, ...SLIDER_BOUNDS.e51);
+    const mEj = clampFinite(this.mEj, ...SLIDER_BOUNDS.mej);
+    const logNh = clampFinite(this.log10Nh, ...SLIDER_BOUNDS.lognh);
+    const zZsun = clampFinite(this.zZsun, 0.01, 10.0, 1.0);
     const payload: Record<string, unknown> = {
-      e_sn_51: Math.max(0.2, this.eKin51),
-      m_ej_msun: Math.max(1.0, this.mEj),
+      e_sn_51: Math.max(0.2, e51),
+      m_ej_msun: Math.max(1.0, mEj),
       use_snapshot_ism: this.useSnapshotIsm,
       n_points: 100,
     };
     if (!this.useSnapshotIsm) {
-      payload.n_h_cm3 = Math.pow(10, this.log10Nh);
-      payload.metallicity_zsun = this.zZsun;
+      payload.n_h_cm3 = Math.pow(10, logNh);
+      payload.metallicity_zsun = zZsun;
     }
     return payload;
   }
 
   private async refreshAll(loadBenchmarks: boolean): Promise<void> {
+    if (this.destroyed) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
@@ -1039,35 +1212,47 @@ export class TransientsModal {
       }
 
       const responses = await Promise.all(reqs);
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.destroyed || !this.openFlag) return;
       if (!responses[0].ok || !responses[1].ok) {
         throw new Error(`HTTP ${responses[0].status}/${responses[1].status}`);
       }
 
-      const lcData = (await responses[0].json()) as TransientLightcurveResult;
-      const snrData = (await responses[1].json()) as SnrFeedbackResult;
-      const benchmarks = responses[2]?.ok
-        ? ((await responses[2].json()) as TransientsBenchmarksBundle)
-        : undefined;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const rawLc: unknown = await responses[0].json();
+      const rawSnr: unknown = await responses[1].json();
+      const rawBench: unknown = responses[2]?.ok ? await responses[2].json() : undefined;
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.destroyed || !this.openFlag) return;
+      if (!isValidLightcurveResult(rawLc) || !isValidSnrResult(rawSnr)) {
+        throw new Error('Malformed transients response payload');
+      }
+      const lcData = rawLc;
+      const snrData = rawSnr;
+      const benchmarks = isValidBenchmarksBundle(rawBench) ? rawBench : undefined;
       this.lcData = lcData;
       this.snrData = snrData;
       if (benchmarks) this.benchmarks = benchmarks;
 
       if (this.snrData.from_snapshot && this.snrData.snapshot_env) {
-        this.log10Nh = Math.log10(Math.max(1e-4, this.snrData.n_h_cm3));
-        const nhSlider = this.el.querySelector<HTMLInputElement>('[data-slider="lognh"]');
-        if (nhSlider) nhSlider.value = String(this.log10Nh.toFixed(2));
-        this.syncSliderLabels();
+        const nh = finitePos(this.snrData.n_h_cm3);
+        if (nh !== null) {
+          this.log10Nh = clampFinite(Math.log10(Math.max(1e-4, nh)), ...SLIDER_BOUNDS.lognh);
+          const nhSlider = this.el.querySelector<HTMLInputElement>('[data-slider="lognh"]');
+          if (nhSlider) nhSlider.value = String(this.log10Nh.toFixed(2));
+          this.syncSliderLabels();
+        }
       }
 
       this.loading = false;
-      this.statusEl.textContent = `${(this.lcData.elapsed_ms + this.snrData.elapsed_ms).toFixed(1)} ms`;
+      const totalElapsed =
+        (Number.isFinite(this.lcData.elapsed_ms) ? this.lcData.elapsed_ms : 0) +
+        (Number.isFinite(this.snrData.elapsed_ms) ? this.snrData.elapsed_ms : 0);
+      this.statusEl.textContent = `${totalElapsed.toFixed(1)} ms`;
       this.renderKpis();
       this.renderTables();
       this.redrawActiveTab();
     } catch (err) {
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (ctrl.signal.aborted || isAbortError(err) || seq !== this.reqSeq || this.destroyed || !this.openFlag) {
+        return;
+      }
       this.loading = false;
       this.statusEl.textContent = 'Error';
       if (!this.lcData || !this.snrData) {
@@ -1077,31 +1262,52 @@ export class TransientsModal {
         this.tdeTableBodyEl.innerHTML = `<tr><td colspan="6">TDE benchmarks unavailable.</td></tr>`;
         this.snrTableBodyEl.innerHTML = `<tr><td colspan="5">SNR feedback diagnostics unavailable.</td></tr>`;
       }
-      this.opts.onNotify?.('Transients Studio computation failed', String(err));
+      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240);
+      this.opts.onNotify?.('Transients Studio computation failed', msg);
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed || !VALID_EXPORT_FORMATS.has(format)) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/transients/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           lightcurve: this.buildLightcurvePayload(),
           snr: this.buildSnrPayload(),
         }),
       });
+      if (this.destroyed || ctrl.signal.aborted || !this.openFlag) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const json = (await resp.json()) as { filename: string; content: string; format: string };
+      const json: unknown = await resp.json();
+      if (this.destroyed || ctrl.signal.aborted || !this.openFlag) return;
+      if (
+        !isRecord(json) ||
+        typeof json.content !== 'string' ||
+        json.content.length === 0 ||
+        typeof json.filename !== 'string' ||
+        json.filename.length === 0
+      ) {
+        throw new Error('Malformed export payload');
+      }
       const mime = format === 'csv' ? 'text/csv;charset=utf-8' : 'text/plain;charset=utf-8';
       downloadTextFile(json.content, json.filename, mime);
       uisfx.play('select');
       this.opts.onNotify?.(`Exported ${format.toUpperCase()}`, json.filename);
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if (this.destroyed || ctrl.signal.aborted || isAbortError(err) || !this.openFlag) return;
+      const msg = (err instanceof Error ? err.message : String(err)).slice(0, 240);
+      this.opts.onNotify?.('Export failed', msg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
@@ -1116,34 +1322,34 @@ export class TransientsModal {
       {
         label: formatMathHtml('Peak $L_{\\rm bol}$'),
         value: `${fmtSci(lc.l_peak_erg_s, 2)} erg/s`,
-        sub: formatMathHtml(`$t_{\\rm peak} = ${lc.t_peak_days.toFixed(1)}$ d`),
+        sub: formatMathHtml(`$t_{\\rm peak} = ${safeFixed(lc.t_peak_days, 1)}$ d`),
       },
       {
         label: formatMathHtml('Peak $r$-band AB'),
-        value: `${lc.peak_mag_r.toFixed(2)} mag`,
-        sub: formatMathHtml(`$M_{\\rm bol} = ${lc.m_bol_peak_abs.toFixed(2)}$`),
+        value: `${safeFixed(lc.peak_mag_r, 2)} mag`,
+        sub: formatMathHtml(`$M_{\\rm bol} = ${safeFixed(lc.m_bol_peak_abs, 2)}$`),
       },
       {
         label: formatMathHtml('LSST $5\\sigma$ Horizon'),
-        value: `z = ${lc.lsst_horizon_z_r.toFixed(3)}`,
-        sub: `${Math.round(lc.lsst_horizon_mpc_r)} Mpc (${Math.round(lc.lsst_detectable_days_r)} d)`,
+        value: `z = ${safeFixed(lc.lsst_horizon_z_r, 3)}`,
+        sub: `${safeRoundLocale(lc.lsst_horizon_mpc_r)} Mpc (${safeRoundLocale(lc.lsst_detectable_days_r)} d)`,
         tone: 'accent',
       },
       {
         label: formatMathHtml('AT2017gfo $\\Delta(g-K_s)$'),
-        value: `+${kn.delta_g_ks_1_to_5d.toFixed(2)} mag`,
-        sub: `r_pk = ${kn.peak_r_mag_40mpc.toFixed(2)} AB (40 Mpc)`,
+        value: `${safeSignedFixed(kn.delta_g_ks_1_to_5d, 2)} mag`,
+        sub: `r_pk = ${safeFixed(kn.peak_r_mag_40mpc, 2)} AB (40 Mpc)`,
       },
       {
         label: formatMathHtml('TDE Hills $M_{\\rm Hills}$'),
         value: `${fmtSci(tde.m_hills_kerr_msun, 2)} M☉`,
-        sub: tde.is_direct_capture_kerr ? 'Direct Horizon Capture' : `Rₜ / Rₛ = ${tde.r_tidal_over_r_schw.toFixed(1)}`,
+        sub: tde.is_direct_capture_kerr ? 'Direct Horizon Capture' : `Rₜ / Rₛ = ${safeFixed(tde.r_tidal_over_r_schw, 1)}`,
         tone: tde.is_direct_capture_kerr ? 'warn' : 'ok',
       },
       {
         label: formatMathHtml('SNR $p_{\\rm term}$ (KO15)'),
         value: `${fmtSci(snr.p_term_msun_kms, 2)} M☉ km/s`,
-        sub: formatMathHtml(`$t_{\\rm sf} = ${(snr.t_sf_yr / 1e3).toFixed(1)}$ kyr, $n_H = ${fmtSci(snr.n_h_cm3, 2)}$`),
+        sub: formatMathHtml(`$t_{\\rm sf} = ${safeFixed(typeof snr.t_sf_yr === 'number' && Number.isFinite(snr.t_sf_yr) ? snr.t_sf_yr / 1e3 : NaN, 1)}$ kyr, $n_H = ${fmtSci(snr.n_h_cm3, 2)}$`),
       },
     ];
 
@@ -1163,17 +1369,21 @@ export class TransientsModal {
       const el = this.el.querySelector(`[data-slot="${slot}"]`);
       if (el) el.textContent = text;
     };
-    setBadge('lc-badge', `r_peak = ${lc.peak_mag_r.toFixed(2)} AB, z_max = ${lc.lsst_horizon_z_r.toFixed(2)}`);
-    setBadge('bol-badge', `tau_m = ${lc.tau_diff_days.toFixed(1)} d`);
-    setBadge('kn-chi2-badge', `chi2_red = ${kn.at2017gfo_chi2_red.toFixed(2)}, D = 40 Mpc`);
-    setBadge('kn-color-badge', `1d->5d: +${kn.delta_g_ks_1_to_5d.toFixed(2)} mag`);
+    const tSfKyr =
+      typeof snr.t_sf_yr === 'number' && Number.isFinite(snr.t_sf_yr) ? snr.t_sf_yr / 1e3 : NaN;
+    setBadge('lc-badge', `r_peak = ${safeFixed(lc.peak_mag_r, 2)} AB, z_max = ${safeFixed(lc.lsst_horizon_z_r, 2)}`);
+    setBadge('bol-badge', `tau_m = ${safeFixed(lc.tau_diff_days, 1)} d`);
+    setBadge('kn-chi2-badge', `chi2_red = ${safeFixed(kn.at2017gfo_chi2_red, 2)}, D = 40 Mpc`);
+    setBadge('kn-color-badge', `1d->5d: ${safeSignedFixed(kn.delta_g_ks_1_to_5d, 2)} mag`);
     setBadge(
       'tde-hills-badge',
-      tde.is_direct_capture_kerr ? 'Direct Capture (Swallowed)' : `Disruptable (Rₜ = ${tde.r_tidal_over_r_schw.toFixed(1)} Rₛ)`,
+      tde.is_direct_capture_kerr ? 'Direct Capture (Swallowed)' : `Disruptable (Rₜ = ${safeFixed(tde.r_tidal_over_r_schw, 1)} Rₛ)`,
     );
     setBadge('tde-edd-badge', `Ṁ/Ṁ(Edd) = ${fmtSci(tde.eddington_ratio_peak, 2)}`);
-    setBadge('snr-phase-badge', `t(sf) = ${(snr.t_sf_yr / 1e3).toFixed(1)} kyr, R(sf) = ${snr.r_sf_pc.toFixed(1)} pc`);
-    const shortSnap = snr.snapshot_env?.snapshot_name.split('(')[0].trim().slice(0, 18) ?? '';
+    setBadge('snr-phase-badge', `t(sf) = ${safeFixed(tSfKyr, 1)} kyr, R(sf) = ${safeFixed(snr.r_sf_pc, 1)} pc`);
+    const snapName =
+      typeof snr.snapshot_env?.snapshot_name === 'string' ? snr.snapshot_env.snapshot_name : '';
+    const shortSnap = snapName.split('(')[0].trim().slice(0, 18);
     this.snrSnapBadgeEl.textContent =
       snr.from_snapshot && snr.snapshot_env
         ? `Snap: ${shortSnap} (nₕ = ${fmtSci(snr.n_h_cm3, 2)})`
@@ -1186,25 +1396,25 @@ export class TransientsModal {
     if (!lc || !snr) return;
 
     const lcRows = [
-      ['Channel / Model', lc.label, `z = ${lc.redshift.toFixed(4)} (D_L = ${lc.distance_mpc.toFixed(1)} Mpc)`],
-      ['Peak Bolometric L', `${fmtSci(lc.l_peak_erg_s, 2)} erg/s`, `t_peak = ${lc.t_peak_days.toFixed(2)} d`],
-      ['Diffusion / Trapping', `tau_m = ${lc.tau_diff_days.toFixed(1)} d`, `t_gamma = ${lc.t_gamma_days.toFixed(1)} d`],
+      ['Channel / Model', String(lc.label ?? ''), `z = ${safeFixed(lc.redshift, 4)} (D_L = ${safeFixed(lc.distance_mpc, 1)} Mpc)`],
+      ['Peak Bolometric L', `${fmtSci(lc.l_peak_erg_s, 2)} erg/s`, `t_peak = ${safeFixed(lc.t_peak_days, 2)} d`],
+      ['Diffusion / Trapping', `tau_m = ${safeFixed(lc.tau_diff_days, 1)} d`, `t_gamma = ${safeFixed(lc.t_gamma_days, 1)} d`],
       [
         'Rubin LSST (r = 24.4)',
-        `${lc.lsst_detectable_days_r.toFixed(0)} days visible`,
-        `Horizon z_max = ${lc.lsst_horizon_z_r.toFixed(3)}`,
+        `${safeFixed(lc.lsst_detectable_days_r, 0)} days visible`,
+        `Horizon z_max = ${safeFixed(lc.lsst_horizon_z_r, 3)}`,
       ],
       [
         'ZTF Single Visit (r = 20.6)',
-        `${lc.ztf_detectable_days_r.toFixed(0)} days visible`,
-        `g_peak = ${lc.peak_mag_g.toFixed(2)}, i_peak = ${lc.peak_mag_i.toFixed(2)}`,
+        `${safeFixed(lc.ztf_detectable_days_r, 0)} days visible`,
+        `g_peak = ${safeFixed(lc.peak_mag_g, 2)}, i_peak = ${safeFixed(lc.peak_mag_i, 2)}`,
       ],
     ];
-    if (lc.plateau_days !== null) {
+    if (typeof lc.plateau_days === 'number' && Number.isFinite(lc.plateau_days)) {
       lcRows.splice(2, 0, [
         'Popov H-Recombination Plateau',
-        `t_p = ${lc.plateau_days.toFixed(1)} d`,
-        `R_0 = ${lc.r0_rsun.toFixed(0)} R_sun`,
+        `t_p = ${safeFixed(lc.plateau_days, 1)} d`,
+        `R_0 = ${safeFixed(lc.r0_rsun, 0)} R_sun`,
       ]);
     }
     this.lcTableBodyEl.innerHTML = lcRows
@@ -1218,69 +1428,78 @@ export class TransientsModal {
     this.knTableBodyEl.innerHTML = `
       <tr>
         <td><strong>Blue Component (Lanthanide-Poor)</strong></td>
-        <td class="mono">${kn.m_blue_msun.toFixed(3)} M☉</td>
-        <td class="mono">${kn.v_blue_c.toFixed(2)} c</td>
-        <td class="mono">${kn.kappa_blue_cgs.toFixed(2)} cm²/g</td>
-        <td class="mono">${kn.tau_diff_blue_days.toFixed(2)} d</td>
+        <td class="mono">${safeFixed(kn.m_blue_msun, 3)} M☉</td>
+        <td class="mono">${safeFixed(kn.v_blue_c, 2)} c</td>
+        <td class="mono">${safeFixed(kn.kappa_blue_cgs, 2)} cm²/g</td>
+        <td class="mono">${safeFixed(kn.tau_diff_blue_days, 2)} d</td>
         <td>Polar shocked dynamical / neutrino-irradiated wind (Y_e &gt; 0.25)</td>
       </tr>
       <tr>
         <td><strong>Red Component (Lanthanide-Rich)</strong></td>
-        <td class="mono">${kn.m_red_msun.toFixed(3)} M☉</td>
-        <td class="mono">${kn.v_red_c.toFixed(2)} c</td>
-        <td class="mono">${kn.kappa_red_cgs.toFixed(1)} cm²/g</td>
-        <td class="mono">${kn.tau_diff_red_days.toFixed(2)} d</td>
+        <td class="mono">${safeFixed(kn.m_red_msun, 3)} M☉</td>
+        <td class="mono">${safeFixed(kn.v_red_c, 2)} c</td>
+        <td class="mono">${safeFixed(kn.kappa_red_cgs, 1)} cm²/g</td>
+        <td class="mono">${safeFixed(kn.tau_diff_red_days, 2)} d</td>
         <td>Equatorial tidal tail + viscous disk wind (Y_e &lt; 0.20, high-A r-process)</td>
       </tr>
       <tr class="trn-row-highlight">
         <td><strong>Combined AT2017gfo Diagnostics</strong></td>
-        <td class="mono">${kn.ejecta_total_msun.toFixed(3)} M☉ total</td>
-        <td class="mono">f_th(1d) = ${kn.f_th_1d.toFixed(2)}</td>
-        <td class="mono">g - Ks (1d) = ${kn.color_g_ks_1d.toFixed(2)}</td>
-        <td class="mono">g - Ks (5d) = ${kn.color_g_ks_5d.toFixed(2)}</td>
-        <td>Reduced chi2 = ${kn.at2017gfo_chi2_red.toFixed(2)} vs. 34 Villar+17 / Cowperthwaite+17 epochs</td>
+        <td class="mono">${safeFixed(kn.ejecta_total_msun, 3)} M☉ total</td>
+        <td class="mono">f_th(1d) = ${safeFixed(kn.f_th_1d, 2)}</td>
+        <td class="mono">g - Ks (1d) = ${safeFixed(kn.color_g_ks_1d, 2)}</td>
+        <td class="mono">g - Ks (5d) = ${safeFixed(kn.color_g_ks_5d, 2)}</td>
+        <td>Reduced chi2 = ${safeFixed(kn.at2017gfo_chi2_red, 2)} vs. 34 Villar+17 / Cowperthwaite+17 epochs</td>
       </tr>
     `;
 
-    const tdes = this.benchmarks?.tde_benchmarks ?? [];
-    this.tdeTableBodyEl.innerHTML = tdes
-      .map(
-        (t) => `
+    const tdes = Array.isArray(this.benchmarks?.tde_benchmarks) ? this.benchmarks.tde_benchmarks : [];
+    this.tdeTableBodyEl.innerHTML =
+      tdes.length === 0
+        ? '<tr><td colspan="6">No TDE benchmark records available.</td></tr>'
+        : tdes
+            .map(
+              (t) => `
         <tr>
-          <td><strong>${escapeHtml(t.name)}</strong></td>
-          <td class="mono">${t.redshift.toFixed(4)}</td>
-          <td class="mono">${t.log10_mbh_msun.toFixed(2)}</td>
-          <td class="mono">${t.log10_l_peak_erg_s.toFixed(1)}</td>
-          <td class="mono">${Math.round(t.t_bb_k).toLocaleString()}</td>
-          <td>${escapeHtml(t.class_tag)} (${escapeHtml(t.reference)})</td>
+          <td><strong>${escapeHtml(String(t.name ?? ''))}</strong></td>
+          <td class="mono">${safeFixed(t.redshift, 4)}</td>
+          <td class="mono">${safeFixed(t.log10_mbh_msun, 2)}</td>
+          <td class="mono">${safeFixed(t.log10_l_peak_erg_s, 1)}</td>
+          <td class="mono">${safeRoundLocale(t.t_bb_k)}</td>
+          <td>${escapeHtml(String(t.class_tag ?? ''))} (${escapeHtml(String(t.reference ?? ''))})</td>
         </tr>`,
-      )
-      .join('');
+            )
+            .join('');
 
     const envNote = snr.snapshot_env
-      ? `Active Snapshot: ${snr.snapshot_env.snapshot_name} (${snr.snapshot_env.num_cells_used} ISM cells, T = ${Math.round(snr.snapshot_env.median_temp_k)} K)`
+      ? `Active Snapshot: ${String(snr.snapshot_env.snapshot_name ?? '')} (${safeRoundLocale(snr.snapshot_env.num_cells_used)} ISM cells, T = ${safeRoundLocale(snr.snapshot_env.median_temp_k)} K)`
       : 'Manual uniform ISM ambient medium';
+    const tSfKyr =
+      typeof snr.t_sf_yr === 'number' && Number.isFinite(snr.t_sf_yr) ? snr.t_sf_yr / 1e3 : NaN;
+    const tMergeKyr =
+      typeof snr.t_merge_yr === 'number' && Number.isFinite(snr.t_merge_yr)
+        ? snr.t_merge_yr / 1e3
+        : NaN;
     this.snrTableBodyEl.innerHTML = `
       <tr>
         <td><strong>Free Expansion -> Sedov-Taylor</strong></td>
-        <td class="mono">${snr.t_st_yr.toFixed(0)} yr</td>
-        <td class="mono">${snr.r_st_pc.toFixed(2)} pc</td>
-        <td class="mono">M_sw = ${snr.m_ej_msun.toFixed(1)} M☉</td>
+        <td class="mono">${safeFixed(snr.t_st_yr, 0)} yr</td>
+        <td class="mono">${safeFixed(snr.r_st_pc, 2)} pc</td>
+        <td class="mono">M_sw = ${safeFixed(snr.m_ej_msun, 1)} M☉</td>
         <td>Ejecta-dominated -> adiabatic R ~ t^(2/5)</td>
       </tr>
       <tr class="trn-row-highlight">
         <td><strong>Shell Formation / Cooling Onset (t_sf)</strong></td>
-        <td class="mono">${(snr.t_sf_yr / 1e3).toFixed(1)} kyr</td>
-        <td class="mono">${snr.r_sf_pc.toFixed(1)} pc</td>
+        <td class="mono">${safeFixed(tSfKyr, 1)} kyr</td>
+        <td class="mono">${safeFixed(snr.r_sf_pc, 1)} pc</td>
         <td class="mono">p_sf = ${fmtSci(snr.p_sf_msun_kms, 2)} M☉ km/s</td>
-        <td>Radiative cooling shell forms (M_sf = ${Math.round(snr.m_sf_msun)} M☉)</td>
+        <td>Radiative cooling shell forms (M_sf = ${safeRoundLocale(snr.m_sf_msun)} M☉)</td>
       </tr>
       <tr>
         <td><strong>Terminal Momentum / ISM Fade</strong></td>
-        <td class="mono">${(snr.t_merge_yr / 1e3).toFixed(0)} kyr</td>
-        <td class="mono">${snr.r_merge_pc.toFixed(1)} pc</td>
+        <td class="mono">${safeFixed(tMergeKyr, 0)} kyr</td>
+        <td class="mono">${safeFixed(snr.r_merge_pc, 1)} pc</td>
         <td class="mono">p_term = ${fmtSci(snr.p_term_msun_kms, 2)} M☉ km/s</td>
-        <td>Boost = ${snr.p_boost_factor.toFixed(1)}x initial, ${escapeHtml(envNote)}</td>
+        <td>Boost = ${safeFixed(snr.p_boost_factor, 1)}x initial, ${escapeHtml(envNote)}</td>
       </tr>
     `;
   }
@@ -1331,15 +1550,24 @@ export class TransientsModal {
     const plotH = Math.max(90, h - padT - padB);
 
     const pts = lc.lightcurve;
-    const tMin = pts[0].time_days;
-    const tMax = pts[pts.length - 1].time_days;
     const useLogX = lc.kind === 'kilonova';
+    const tRange = getFiniteRange(
+      pts.map((p) => p.time_days),
+      useLogX,
+    );
+    if (!tRange) return;
+    const [tMin, tMax] = tRange;
 
     // Determine Y mag bounds (inverted: bright at top, faint at bottom)
-    let mBright = 30.0;
+    let mBright = Infinity;
     for (const p of pts) {
-      mBright = Math.min(mBright, p.mag_u, p.mag_g, p.mag_r, p.mag_i, p.mag_z, p.mag_y);
+      for (const mv of [p.mag_u, p.mag_g, p.mag_r, p.mag_i, p.mag_z, p.mag_y]) {
+        if (typeof mv === 'number' && Number.isFinite(mv) && mv < mBright) {
+          mBright = mv;
+        }
+      }
     }
+    if (!Number.isFinite(mBright)) mBright = 20.0;
     const yTop = Math.floor(mBright - 1.2);
     const yBot = Math.max(yTop + 8.5, Math.min(27.5, Math.ceil(Math.max(mBright + 7.5, 25.4))));
 
@@ -1431,6 +1659,7 @@ export class TransientsModal {
       ctx.beginPath();
       let started = false;
       for (const p of pts) {
+        if (!Number.isFinite(p.time_days) || (useLogX && p.time_days <= 0)) continue;
         const mv = Number(p[b.key]);
         if (!Number.isFinite(mv) || mv > 36) continue;
         const x = xMap(p.time_days);
@@ -1446,22 +1675,24 @@ export class TransientsModal {
     }
 
     // Peak vertical guide
-    const xPk = xMap(lc.t_peak_days);
-    ctx.save();
-    ctx.setLineDash([2, 3]);
-    ctx.strokeStyle = th.textMuted;
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(xPk, padT);
-    ctx.lineTo(xPk, padT + plotH);
-    ctx.stroke();
-    ctx.restore();
-    drawMathText(ctx, `t_peak = ${lc.t_peak_days.toFixed(1)} d`, Math.min(padL + plotW - 68, xPk + 5), padT + 14, {
-      size: 9.8,
-      weight: 600,
-      color: th.textSec,
-      align: 'left',
-    });
+    if (Number.isFinite(lc.t_peak_days) && (!useLogX || lc.t_peak_days > 0)) {
+      const xPk = xMap(lc.t_peak_days);
+      ctx.save();
+      ctx.setLineDash([2, 3]);
+      ctx.strokeStyle = th.textMuted;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(xPk, padT);
+      ctx.lineTo(xPk, padT + plotH);
+      ctx.stroke();
+      ctx.restore();
+      drawMathText(ctx, `t_peak = ${safeFixed(lc.t_peak_days, 1)} d`, Math.min(padL + plotW - 68, xPk + 5), padT + 14, {
+        size: 9.8,
+        weight: 600,
+        color: th.textSec,
+        align: 'left',
+      });
+    }
 
     ctx.restore();
 
@@ -1505,9 +1736,9 @@ export class TransientsModal {
       ly += 17;
     }
     ly += 6;
-    drawMathText(ctx, `z = ${lc.redshift.toFixed(3)}`, lx, ly, { size: 9.5, color: th.textMuted, align: 'left' });
+    drawMathText(ctx, `z = ${safeFixed(lc.redshift, 3)}`, lx, ly, { size: 9.5, color: th.textMuted, align: 'left' });
     ly += 14;
-    drawMathText(ctx, `D_L = ${lc.distance_mpc.toFixed(1)} Mpc`, lx, ly, { size: 9.5, color: th.textMuted, align: 'left' });
+    drawMathText(ctx, `D_L = ${safeFixed(lc.distance_mpc, 1)} Mpc`, lx, ly, { size: 9.5, color: th.textMuted, align: 'left' });
   }
 
   // ============================================================================
@@ -1532,12 +1763,13 @@ export class TransientsModal {
     const plotH = Math.max(80, h - padT - padB);
 
     const pts = lc.lightcurve;
-    const tMin = pts[0].time_days;
-    const tMax = pts[pts.length - 1].time_days;
+    const tRange = getFiniteRange(pts.map((p) => p.time_days));
+    if (!tRange) return;
+    const [tMin, tMax] = tRange;
     let maxLogL = 39.0;
     let minLogL = 45.0;
     for (const p of pts) {
-      if (p.l_bol_erg_s > 1e35) {
+      if (typeof p.l_bol_erg_s === 'number' && Number.isFinite(p.l_bol_erg_s) && p.l_bol_erg_s > 1e35) {
         const ll = Math.log10(p.l_bol_erg_s);
         maxLogL = Math.max(maxLogL, ll);
         minLogL = Math.min(minLogL, ll);
@@ -1582,7 +1814,7 @@ export class TransientsModal {
     ctx.beginPath();
     let started = false;
     for (const p of pts) {
-      if (p.l_input_erg_s <= 1e35) continue;
+      if (!Number.isFinite(p.time_days) || !Number.isFinite(p.l_input_erg_s) || p.l_input_erg_s <= 1e35) continue;
       const x = xMap(p.time_days);
       const y = yMapL(Math.log10(p.l_input_erg_s));
       if (!started) {
@@ -1601,7 +1833,7 @@ export class TransientsModal {
     ctx.beginPath();
     started = false;
     for (const p of pts) {
-      if (p.l_bol_erg_s <= 1e35) continue;
+      if (!Number.isFinite(p.time_days) || !Number.isFinite(p.l_bol_erg_s) || p.l_bol_erg_s <= 1e35) continue;
       const x = xMap(p.time_days);
       const y = yMapL(Math.log10(p.l_bol_erg_s));
       if (!started) {
@@ -1617,11 +1849,17 @@ export class TransientsModal {
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    for (let i = 0; i < pts.length; i++) {
-      const x = xMap(pts[i].time_days);
-      const y = yMapT(pts[i].t_eff_k);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    let tStarted = false;
+    for (const p of pts) {
+      if (!Number.isFinite(p.time_days) || !Number.isFinite(p.t_eff_k)) continue;
+      const x = xMap(p.time_days);
+      const y = yMapT(p.t_eff_k);
+      if (!tStarted) {
+        ctx.moveTo(x, y);
+        tStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     }
     ctx.stroke();
     ctx.restore();
@@ -1677,7 +1915,7 @@ export class TransientsModal {
     ctx.fillRect(0, 0, w, h);
 
     const kn = this.lcData?.kilonova;
-    if (!kn || kn.curve_40mpc.length < 2) return;
+    if (!kn || !Array.isArray(kn.curve_40mpc) || kn.curve_40mpc.length < 2) return;
 
     const padL = 56;
     const padR = 20;
@@ -1740,6 +1978,7 @@ export class TransientsModal {
       ctx.beginPath();
       let started = false;
       for (const p of kn.curve_40mpc) {
+        if (!Number.isFinite(p.time_days) || p.time_days <= 0) continue;
         const mv = Number(p[b.key]);
         if (!Number.isFinite(mv) || mv > 30) continue;
         const x = xMap(p.time_days);
@@ -1755,7 +1994,7 @@ export class TransientsModal {
     }
 
     // Digitized AT2017gfo observations with error bars
-    if (this.showAt2017gfoPts && this.benchmarks) {
+    if (this.showAt2017gfoPts && Array.isArray(this.benchmarks?.at2017gfo_photometry)) {
       const colorMap: Record<string, string> = {
         g: th.cyan,
         r: th.emerald,
@@ -1764,11 +2003,13 @@ export class TransientsModal {
         Ks: th.red,
       };
       for (const pt of this.benchmarks.at2017gfo_photometry) {
+        if (!Number.isFinite(pt.time_days) || pt.time_days <= 0 || !Number.isFinite(pt.mag_ab)) continue;
+        const err = Number.isFinite(pt.mag_err) ? Math.max(0, pt.mag_err) : 0;
         const col = colorMap[pt.band] ?? th.text;
         const x = xMap(pt.time_days);
         const y = yMap(pt.mag_ab);
-        const ye1 = yMap(pt.mag_ab - pt.mag_err);
-        const ye2 = yMap(pt.mag_ab + pt.mag_err);
+        const ye1 = yMap(pt.mag_ab - err);
+        const ye2 = yMap(pt.mag_ab + err);
         ctx.strokeStyle = col;
         ctx.lineWidth = 1.2;
         ctx.beginPath();
@@ -1846,7 +2087,7 @@ export class TransientsModal {
     ctx.fillRect(0, 0, w, h);
 
     const kn = this.lcData?.kilonova;
-    if (!kn || kn.curve_40mpc.length < 2) return;
+    if (!kn || !Array.isArray(kn.curve_40mpc) || kn.curve_40mpc.length < 2) return;
 
     const padL = 56;
     const padR = 18;
@@ -1893,12 +2134,15 @@ export class TransientsModal {
     ctx.strokeStyle = th.rose;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    for (let i = 0; i < kn.curve_40mpc.length; i++) {
-      const p = kn.curve_40mpc[i];
+    let gKsStarted = false;
+    for (const p of kn.curve_40mpc) {
+      if (!Number.isFinite(p.time_days) || p.time_days <= 0 || !Number.isFinite(p.color_g_minus_ks)) continue;
       const x = xMap(p.time_days);
       const y = yColor(p.color_g_minus_ks);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!gKsStarted) {
+        ctx.moveTo(x, y);
+        gKsStarted = true;
+      } else ctx.lineTo(x, y);
     }
     ctx.stroke();
 
@@ -1906,12 +2150,15 @@ export class TransientsModal {
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 1.7;
     ctx.beginPath();
-    for (let i = 0; i < kn.curve_40mpc.length; i++) {
-      const p = kn.curve_40mpc[i];
+    let gRStarted = false;
+    for (const p of kn.curve_40mpc) {
+      if (!Number.isFinite(p.time_days) || p.time_days <= 0 || !Number.isFinite(p.color_g_minus_r)) continue;
       const x = xMap(p.time_days);
       const y = yColor(p.color_g_minus_r);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!gRStarted) {
+        ctx.moveTo(x, y);
+        gRStarted = true;
+      } else ctx.lineTo(x, y);
     }
     ctx.stroke();
 
@@ -1973,8 +2220,9 @@ export class TransientsModal {
       ctx.beginPath();
       let started = false;
       for (const p of kn.curve_40mpc) {
+        if (!Number.isFinite(p.time_days) || p.time_days <= 0) continue;
         const lv = getter(p);
-        if (lv <= 1e38) continue;
+        if (!Number.isFinite(lv) || lv <= 1e38) continue;
         const x = xMap(p.time_days);
         const y = yLum(Math.log10(lv));
         if (!started) {
@@ -2027,7 +2275,15 @@ export class TransientsModal {
     ctx.fillRect(0, 0, w, h);
 
     const tde = this.lcData?.tde;
-    const curve = this.benchmarks?.hills_plane_curve ?? [];
+    const rawCurve = Array.isArray(this.benchmarks?.hills_plane_curve)
+      ? this.benchmarks.hills_plane_curve
+      : [];
+    const curve = rawCurve.filter(
+      (p) =>
+        finitePos(p.m_star_msun) !== null &&
+        finitePos(p.m_hills_kerr_0998_msun) !== null &&
+        finitePos(p.m_hills_schw_msun) !== null,
+    );
     if (!tde || curve.length < 2) return;
 
     const padL = 56;
@@ -2149,7 +2405,8 @@ export class TransientsModal {
     });
 
     // Observed TDE benchmarks
-    for (const obs of this.benchmarks?.tde_benchmarks ?? []) {
+    for (const obs of Array.isArray(this.benchmarks?.tde_benchmarks) ? this.benchmarks.tde_benchmarks : []) {
+      if (finitePos(obs.m_star_est_msun) === null || !Number.isFinite(obs.log10_mbh_msun)) continue;
       const x = xMap(obs.m_star_est_msun);
       const y = yMap(obs.log10_mbh_msun);
       ctx.fillStyle = th.cyan;
@@ -2159,25 +2416,27 @@ export class TransientsModal {
       ctx.strokeStyle = th.panelBg;
       ctx.lineWidth = 1;
       ctx.stroke();
-      drawMathText(ctx, obs.name, x + 7, y + 3, { size: 9.2, color: th.textSec, align: 'left' });
+      drawMathText(ctx, String(obs.name ?? ''), x + 7, y + 3, { size: 9.2, color: th.textSec, align: 'left' });
     }
 
     // Active TDE point
-    const ax = xMap(tde.m_star_msun);
-    const ay = yMap(tde.log10_mbh_msun);
-    ctx.fillStyle = th.accent;
-    ctx.beginPath();
-    ctx.arc(ax, ay, 5.8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = th.text;
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
-    drawMathText(ctx, 'Active TDE', ax - 8, ay - 9, {
-      size: 9.8,
-      weight: 700,
-      color: th.accent,
-      align: 'right',
-    });
+    if (finitePos(tde.m_star_msun) !== null && Number.isFinite(tde.log10_mbh_msun)) {
+      const ax = xMap(tde.m_star_msun);
+      const ay = yMap(tde.log10_mbh_msun);
+      ctx.fillStyle = th.accent;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 5.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = th.text;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      drawMathText(ctx, 'Active TDE', ax - 8, ay - 9, {
+        size: 9.8,
+        weight: 700,
+        color: th.accent,
+        align: 'right',
+      });
+    }
 
     ctx.restore();
     ctx.strokeStyle = th.border;
@@ -2208,7 +2467,7 @@ export class TransientsModal {
     ctx.fillRect(0, 0, w, h);
 
     const tde = this.lcData?.tde;
-    if (!tde || tde.fallback_curve.length < 2) return;
+    if (!tde || !Array.isArray(tde.fallback_curve) || tde.fallback_curve.length < 2) return;
 
     const padL = 56;
     const padR = 20;
@@ -2217,11 +2476,15 @@ export class TransientsModal {
     const plotW = Math.max(120, w - padL - padR);
     const plotH = Math.max(100, h - padT - padB);
 
-    const curve = tde.fallback_curve;
-    const lMinT = Math.log10(curve[0].time_days);
-    const lMaxT = Math.log10(curve[curve.length - 1].time_days);
-    const lEddLog = Math.log10(Math.max(1e38, tde.l_edd_erg_s));
-    const peakLog = Math.log10(Math.max(1e39, tde.l_fb_peak_erg_s, tde.l_edd_erg_s));
+    const curve = tde.fallback_curve.filter((p) => finitePos(p.time_days) !== null);
+    const tRange = getFiniteRange(curve.map((p) => p.time_days), true);
+    if (!tRange) return;
+    const lMinT = Math.log10(tRange[0]);
+    const lMaxT = Math.log10(tRange[1]);
+    const lEddSafe = Number.isFinite(tde.l_edd_erg_s) ? tde.l_edd_erg_s : 1e38;
+    const lFbSafe = Number.isFinite(tde.l_fb_peak_erg_s) ? tde.l_fb_peak_erg_s : 1e39;
+    const lEddLog = Math.log10(Math.max(1e38, lEddSafe));
+    const peakLog = Math.log10(Math.max(1e39, lFbSafe, lEddSafe));
     const yMax = Math.ceil(peakLog + 0.6);
     const yMin = Math.min(yMax - 3.5, Math.floor(lEddLog - 2.0));
 
@@ -2276,22 +2539,24 @@ export class TransientsModal {
     });
 
     // t_fb marker
-    const xFb = xMap(tde.t_fallback_days);
-    ctx.save();
-    ctx.setLineDash([3, 3]);
-    ctx.strokeStyle = th.textMuted;
-    ctx.lineWidth = 1.2;
-    ctx.beginPath();
-    ctx.moveTo(xFb, padT);
-    ctx.lineTo(xFb, padT + plotH);
-    ctx.stroke();
-    ctx.restore();
-    drawMathText(ctx, `t_fb = ${tde.t_fallback_days.toFixed(1)} d`, xFb + 5, padT + 15, {
-      size: 9.8,
-      weight: 600,
-      color: th.textSec,
-      align: 'left',
-    });
+    if (finitePos(tde.t_fallback_days) !== null) {
+      const xFb = xMap(tde.t_fallback_days);
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = th.textMuted;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(xFb, padT);
+      ctx.lineTo(xFb, padT + plotH);
+      ctx.stroke();
+      ctx.restore();
+      drawMathText(ctx, `t_fb = ${safeFixed(tde.t_fallback_days, 1)} d`, xFb + 5, padT + 15, {
+        size: 9.8,
+        weight: 600,
+        color: th.textSec,
+        align: 'left',
+      });
+    }
 
     if (tde.is_direct_capture_kerr) {
       drawMathText(ctx, 'Star Swallowed Whole (M_BH > M_Hills) — Zero Fallback Flare', padL + plotW / 2, padT + plotH / 2, {
@@ -2309,7 +2574,7 @@ export class TransientsModal {
       ctx.beginPath();
       let started = false;
       for (const p of curve) {
-        if (p.l_fallback_erg_s <= 1e35) continue;
+        if (!Number.isFinite(p.l_fallback_erg_s) || p.l_fallback_erg_s <= 1e35) continue;
         const x = xMap(p.time_days);
         const y = yMap(Math.log10(p.l_fallback_erg_s));
         if (!started) {
@@ -2328,7 +2593,7 @@ export class TransientsModal {
       ctx.beginPath();
       started = false;
       for (const p of curve) {
-        if (p.l_eddington_capped_erg_s <= 1e35) continue;
+        if (!Number.isFinite(p.l_eddington_capped_erg_s) || p.l_eddington_capped_erg_s <= 1e35) continue;
         const x = xMap(p.time_days);
         const y = yMap(Math.log10(p.l_eddington_capped_erg_s));
         if (!started) {
@@ -2382,7 +2647,7 @@ export class TransientsModal {
     ctx.fillRect(0, 0, w, h);
 
     const snr = this.snrData;
-    if (!snr || snr.evolution.length < 2) return;
+    if (!snr || !Array.isArray(snr.evolution) || snr.evolution.length < 2) return;
 
     const padL = 54;
     const padR = 52;
@@ -2391,11 +2656,17 @@ export class TransientsModal {
     const plotW = Math.max(120, w - padL - padR);
     const plotH = Math.max(100, h - padT - padB);
 
-    const ev = snr.evolution;
-    const ltMin = Math.log10(ev[0].time_yr);
-    const ltMax = Math.log10(ev[ev.length - 1].time_yr);
-    const lrMin = Math.floor(Math.log10(Math.max(0.05, ev[0].radius_pc)));
-    const lrMax = Math.ceil(Math.log10(Math.max(10.0, ev[ev.length - 1].radius_pc)) + 0.25);
+    const ev = snr.evolution.filter((p) => finitePos(p.time_yr) !== null);
+    const tRange = getFiniteRange(ev.map((p) => p.time_yr), true);
+    if (!tRange) return;
+    const ltMin = Math.log10(tRange[0]);
+    const ltMax = Math.log10(tRange[1]);
+    const rRange = getFiniteRange(ev.map((p) => p.radius_pc), true);
+    const lrMin = Math.floor(Math.log10(Math.max(0.05, rRange ? rRange[0] : 0.1)));
+    const lrMax = Math.max(
+      lrMin + 1,
+      Math.ceil(Math.log10(Math.max(10.0, rRange ? rRange[1] : 10.0)) + 0.25),
+    );
 
     const xMap = (t: number) => padL + ((Math.log10(Math.max(1.0, t)) - ltMin) / Math.max(1e-6, ltMax - ltMin)) * plotW;
     const yMapR = (r: number) => padT + ((lrMax - Math.log10(Math.max(1e-3, r))) / Math.max(0.5, lrMax - lrMin)) * plotH;
@@ -2433,13 +2704,20 @@ export class TransientsModal {
     ctx.clip();
 
     // Shaded Sedov-Taylor band
-    const xSt = xMap(snr.t_st_yr);
-    const xSf = xMap(snr.t_sf_yr);
-    const xMerge = xMap(snr.t_merge_yr);
-    ctx.fillStyle = th.isLight ? 'rgba(3, 105, 161, 0.08)' : 'rgba(56, 189, 248, 0.09)';
-    ctx.fillRect(xSt, padT, Math.max(0, xSf - xSt), plotH);
-    ctx.fillStyle = th.isLight ? 'rgba(21, 128, 61, 0.08)' : 'rgba(74, 222, 128, 0.09)';
-    ctx.fillRect(xSf, padT, Math.max(0, xMerge - xSf), plotH);
+    const hasSt = finitePos(snr.t_st_yr) !== null;
+    const hasSf = finitePos(snr.t_sf_yr) !== null;
+    const hasMerge = finitePos(snr.t_merge_yr) !== null;
+    const xSt = hasSt ? xMap(snr.t_st_yr) : null;
+    const xSf = hasSf ? xMap(snr.t_sf_yr) : null;
+    const xMerge = hasMerge ? xMap(snr.t_merge_yr) : null;
+    if (xSt !== null && xSf !== null) {
+      ctx.fillStyle = th.isLight ? 'rgba(3, 105, 161, 0.08)' : 'rgba(56, 189, 248, 0.09)';
+      ctx.fillRect(xSt, padT, Math.max(0, xSf - xSt), plotH);
+    }
+    if (xSf !== null && xMerge !== null) {
+      ctx.fillStyle = th.isLight ? 'rgba(21, 128, 61, 0.08)' : 'rgba(74, 222, 128, 0.09)';
+      ctx.fillRect(xSf, padT, Math.max(0, xMerge - xSf), plotH);
+    }
 
     // Phase markers
     const drawVLine = (x: number, label: string, color: string) => {
@@ -2454,18 +2732,22 @@ export class TransientsModal {
       ctx.restore();
       drawMathText(ctx, label, x + 4, padT + 15, { size: 9.4, weight: 700, color, align: 'left' });
     };
-    drawVLine(xSt, 't_ST', th.cyan);
-    drawVLine(xSf, 't_sf (cooling)', th.emerald);
+    if (xSt !== null) drawVLine(xSt, 't_ST', th.cyan);
+    if (xSf !== null) drawVLine(xSf, 't_sf (cooling)', th.emerald);
 
     // R_SNR(t)
     ctx.strokeStyle = th.accent;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    for (let i = 0; i < ev.length; i++) {
-      const x = xMap(ev[i].time_yr);
-      const y = yMapR(ev[i].radius_pc);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    let rStarted = false;
+    for (const p of ev) {
+      if (finitePos(p.radius_pc) === null) continue;
+      const x = xMap(p.time_yr);
+      const y = yMapR(p.radius_pc);
+      if (!rStarted) {
+        ctx.moveTo(x, y);
+        rStarted = true;
+      } else ctx.lineTo(x, y);
     }
     ctx.stroke();
 
@@ -2475,11 +2757,15 @@ export class TransientsModal {
     ctx.strokeStyle = th.rose;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    for (let i = 0; i < ev.length; i++) {
-      const x = xMap(ev[i].time_yr);
-      const y = yMapV(ev[i].v_shock_kms);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+    let vStarted = false;
+    for (const p of ev) {
+      if (finitePos(p.v_shock_kms) === null) continue;
+      const x = xMap(p.time_yr);
+      const y = yMapV(p.v_shock_kms);
+      if (!vStarted) {
+        ctx.moveTo(x, y);
+        vStarted = true;
+      } else ctx.lineTo(x, y);
     }
     ctx.stroke();
     ctx.restore();
@@ -2535,7 +2821,7 @@ export class TransientsModal {
     ctx.fillRect(0, 0, w, h);
 
     const snr = this.snrData;
-    if (!snr || snr.density_scaling.length < 2) return;
+    if (!snr || !Array.isArray(snr.density_scaling) || snr.density_scaling.length < 2) return;
 
     const padL = 58;
     const padR = 20;
@@ -2544,7 +2830,8 @@ export class TransientsModal {
     const plotW = Math.max(120, w - padL - padR);
     const plotH = Math.max(100, h - padT - padB);
 
-    const pts = snr.density_scaling;
+    const pts = snr.density_scaling.filter((p) => finitePos(p.n_h_cm3) !== null);
+    if (pts.length < 2) return;
     const xMin = -3.0;
     const xMax = 4.0;
     const yMin = 4.5;
@@ -2581,12 +2868,16 @@ export class TransientsModal {
     ctx.clip();
 
     // Active snapshot ISM density IQR band if available
-    if (snr.snapshot_env) {
+    if (
+      snr.snapshot_env &&
+      finitePos(snr.snapshot_env.p16_nh_cm3) !== null &&
+      finitePos(snr.snapshot_env.p84_nh_cm3) !== null
+    ) {
       const x16 = xMap(snr.snapshot_env.p16_nh_cm3);
       const x84 = xMap(snr.snapshot_env.p84_nh_cm3);
       ctx.fillStyle = th.isLight ? 'rgba(154, 101, 8, 0.14)' : 'rgba(234, 179, 8, 0.16)';
-      ctx.fillRect(x16, padT, Math.max(4, x84 - x16), plotH);
-      drawMathText(ctx, 'Snapshot ISM 16-84%', Math.min(padL + plotW - 10, x84 + 4), padT + 15, {
+      ctx.fillRect(Math.min(x16, x84), padT, Math.max(4, Math.abs(x84 - x16)), plotH);
+      drawMathText(ctx, 'Snapshot ISM 16-84%', Math.min(padL + plotW - 10, Math.max(x16, x84) + 4), padT + 15, {
         size: 9.3,
         weight: 600,
         color: th.accent,
@@ -2600,11 +2891,16 @@ export class TransientsModal {
       ctx.strokeStyle = col;
       ctx.lineWidth = width;
       ctx.beginPath();
-      for (let i = 0; i < pts.length; i++) {
-        const x = xMap(pts[i].n_h_cm3);
-        const y = yMap(getter(pts[i]));
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
+      let started = false;
+      for (const p of pts) {
+        const pv = getter(p);
+        if (finitePos(pv) === null) continue;
+        const x = xMap(p.n_h_cm3);
+        const y = yMap(pv);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else ctx.lineTo(x, y);
       }
       ctx.stroke();
       ctx.restore();
@@ -2615,28 +2911,30 @@ export class TransientsModal {
     drawZCurve((d) => d.p_term_z2_msun_kms, th.orange, 1.8, [3, 3]);
 
     // Active SNR point
-    const ax = xMap(snr.n_h_cm3);
-    const ay = yMap(snr.p_term_msun_kms);
-    ctx.fillStyle = th.accent;
-    ctx.beginPath();
-    ctx.arc(ax, ay, 5.8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = th.text;
-    ctx.lineWidth = 1.6;
-    ctx.stroke();
+    if (finitePos(snr.n_h_cm3) !== null && finitePos(snr.p_term_msun_kms) !== null) {
+      const ax = xMap(snr.n_h_cm3);
+      const ay = yMap(snr.p_term_msun_kms);
+      ctx.fillStyle = th.accent;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 5.8, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = th.text;
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
 
-    drawMathText(
-      ctx,
-      `p_term = ${fmtSci(snr.p_term_msun_kms, 2)}`,
-      ax > padL + plotW * 0.58 ? ax - 9 : ax + 9,
-      ay - 9,
-      {
-        size: 9.8,
-        weight: 700,
-        color: th.accent,
-        align: ax > padL + plotW * 0.58 ? 'right' : 'left',
-      },
-    );
+      drawMathText(
+        ctx,
+        `p_term = ${fmtSci(snr.p_term_msun_kms, 2)}`,
+        ax > padL + plotW * 0.58 ? ax - 9 : ax + 9,
+        ay - 9,
+        {
+          size: 9.8,
+          weight: 700,
+          color: th.accent,
+          align: ax > padL + plotW * 0.58 ? 'right' : 'left',
+        },
+      );
+    }
 
     drawMathText(ctx, 'Z = 0.1 Z_sun (cyan)   1.0 Z_sun (green)   2.0 Z_sun (orange)', padL + 8, padT + plotH - 11, {
       size: 9.4,

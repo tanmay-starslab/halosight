@@ -6,11 +6,12 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindBackdropClickGuard } from '../lib/modalOverlayGuard';
 import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { fmtSci } from '../utils/safeFormat';
+import { fmtSci, safeFixed, safeScaledFixed } from '../utils/safeFormat';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type XrayBinaryTabId = 'feka' | 'sed' | 'hid' | 'catalog';
 export type BhxrbPresetId =
@@ -185,11 +186,119 @@ export interface XrayBinaryModalOptions {
   onClose?: () => void;
 }
 
+const VALID_XRB_TABS = new Set<XrayBinaryTabId>(['feka', 'sed', 'hid', 'catalog']);
+const VALID_XRB_PRESETS = new Set<BhxrbPresetId>([
+  'cygnus_x1',
+  'gx339_4_hard',
+  'grs1915_soft',
+  'maxi_j1820',
+  'lmc_x1',
+]);
+
+interface ParamBound {
+  min: number;
+  max: number;
+  fallback: number;
+}
+
+const PARAM_BOUNDS = {
+  mBh: { min: 3.0, max: 30.0, fallback: 9.0 },
+  spinA: { min: -0.998, max: 0.998, fallback: 0.94 },
+  inc: { min: 10.0, max: 80.0, fallback: 45.0 },
+  rIn: { min: 1.0, max: 6.0, fallback: 1.0 },
+  distanceKpc: { min: 0.1, max: 1000.0, fallback: 8.4 },
+  edd: { min: 0.005, max: 1.2, fallback: 0.095 },
+  gamma: { min: 1.4, max: 2.8, fallback: 1.66 },
+  ecut: { min: 20.0, max: 300.0, fallback: 120.0 },
+  fsc: { min: 0.05, max: 0.92, fallback: 0.88 },
+  emisQ: { min: 2.5, max: 7.0, fallback: 4.8 },
+  refl: { min: 0.0, max: 2.5, fallback: 1.45 },
+  nh: { min: 0.05, max: 8.0, fallback: 0.52 },
+} as const satisfies Record<string, ParamBound>;
+
+function clampFinite(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.min(max, Math.max(min, val));
+}
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (typeof DOMException !== 'undefined' &&
+      err instanceof DOMException &&
+      err.name === 'AbortError') ||
+    (err instanceof Error && err.name === 'AbortError') ||
+    (isRecord(err) && err.name === 'AbortError')
+  );
+}
+
+function safeInt(val: unknown, fallback = '\u2014'): string {
+  if (!isFiniteNum(val)) return fallback;
+  return String(Math.round(val));
+}
+
+function fmtSpin(val: unknown, digits = 3, fallback = '\u2014'): string {
+  if (!isFiniteNum(val)) return fallback;
+  return `${val >= 0 ? '+' : ''}${val.toFixed(digits)}`;
+}
+
+function safeProductFixed(a: unknown, b: unknown, digits = 1, fallback = '\u2014'): string {
+  if (!isFiniteNum(a) || !isFiniteNum(b)) return fallback;
+  const prod = a * b;
+  return Number.isFinite(prod) ? prod.toFixed(digits) : fallback;
+}
+
+function safeErrorText(err: unknown, fallback = 'Request failed'): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : '';
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return fallback;
+  return cleaned.length > 160 ? `${cleaned.slice(0, 157)}...` : cleaned;
+}
+
+function isValidXrayBinaryResult(v: unknown): v is XrayBinaryResult {
+  if (!isRecord(v)) return false;
+  if (!Array.isArray(v.fe_line_profile)) return false;
+  if (!Array.isArray(v.kerr_spin_curve)) return false;
+  if (!Array.isArray(v.sed)) return false;
+  if (!Array.isArray(v.disk_radial_profile)) return false;
+  if (!Array.isArray(v.hid_track)) return false;
+  if (!Array.isArray(v.fundamental_plane_anchors)) return false;
+  if (!Array.isArray(v.catalog_scorecard)) return false;
+  return true;
+}
+
+function isValidBenchmarksBundle(v: unknown): v is XrayBinaryBenchmarksBundle {
+  return (
+    isRecord(v) &&
+    Array.isArray(v.presets) &&
+    Array.isArray(v.bibtex_refs)
+  );
+}
+
+function isValidTab(v: unknown): v is XrayBinaryTabId {
+  return typeof v === 'string' && VALID_XRB_TABS.has(v as XrayBinaryTabId);
+}
+
+function isValidPreset(v: unknown): v is BhxrbPresetId {
+  return typeof v === 'string' && VALID_XRB_PRESETS.has(v as BhxrbPresetId);
+}
+
 export class XrayBinaryModal {
   private _rovingTablistCleanups: Array<() => void> = [];
+  private listenerCleanups: Array<() => void> = [];
+  private listenerAbort = new AbortController();
+  private destroyed = false;
+  private redrawRafId: number | null = null;
   private _bindRovingTablists(): void {
     this._unbindRovingTablists();
-    if (typeof this.el?.querySelectorAll !== 'function') return;
+    if (this.destroyed || typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
     ).map((tl) => bindRovingTablist(tl));
@@ -228,24 +337,25 @@ export class XrayBinaryModal {
   private fetchTimer: number | null = null;
   private reqSeq = 0;
 
-  private statusEl!: HTMLElement;
-  private presetSelect!: HTMLSelectElement;
-  private kpiStripEl!: HTMLElement;
+  private statusEl: HTMLElement | null = null;
+  private presetSelect: HTMLSelectElement | null = null;
+  private kpiStripEl: HTMLElement | null = null;
 
-  private fekaCanvas!: HTMLCanvasElement;
-  private kerrCanvas!: HTMLCanvasElement;
-  private sedCanvas!: HTMLCanvasElement;
-  private radialCanvas!: HTMLCanvasElement;
-  private hidCanvas!: HTMLCanvasElement;
-  private fpCanvas!: HTMLCanvasElement;
+  private fekaCanvas: HTMLCanvasElement | null = null;
+  private kerrCanvas: HTMLCanvasElement | null = null;
+  private sedCanvas: HTMLCanvasElement | null = null;
+  private radialCanvas: HTMLCanvasElement | null = null;
+  private hidCanvas: HTMLCanvasElement | null = null;
+  private fpCanvas: HTMLCanvasElement | null = null;
 
-  private catalogBodyEl!: HTMLElement;
-  private diagCardEl!: HTMLElement;
-  private refsCardEl!: HTMLElement;
+  private catalogBodyEl: HTMLElement | null = null;
+  private diagCardEl: HTMLElement | null = null;
+  private refsCardEl: HTMLElement | null = null;
 
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
   private unsubStore: (() => void) | null = null;
 
   constructor(private opts: XrayBinaryModalOptions = {}) {
@@ -256,10 +366,30 @@ export class XrayBinaryModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && changed.has('theme')) {
+      if (!this.destroyed && this.openFlag && changed.has('theme')) {
         this.renderActiveTabVisuals();
       }
     });
+  }
+
+  private listen(
+    target: EventTarget | null,
+    type: string,
+    handler: EventListenerOrEventListenerObject,
+  ): void {
+    if (!target || typeof target.addEventListener !== 'function') return;
+    target.addEventListener(type, handler);
+    this.listenerCleanups.push(() => {
+      if (typeof target.removeEventListener === 'function') {
+        target.removeEventListener(type, handler);
+      }
+    });
+  }
+
+  private setStatus(text: string, isError = false): void {
+    if (!this.statusEl) return;
+    this.statusEl.textContent = text;
+    this.statusEl.classList.toggle('is-error', isError);
   }
 
   isOpen(): boolean {
@@ -267,42 +397,50 @@ export class XrayBinaryModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
-    if (this.openFlag) return;
+    if (this.destroyed || this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     if (!this.benchmarks) {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
-    if (!this.openFlag) return;
-    this.openFlag = false;
     this.cancelPendingRequests();
+    this.detachResizeObserver();
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
+    if (!this.openFlag) return;
+    this.openFlag = false;
     if (!opts?.silent) uisfx.play('popover-close');
-    this.detachResizeObserver();
     this.opts.onClose?.();
   }
 
   destroy(): void {
-    this._unbindRovingTablists();
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.openFlag = false;
+    this._unbindRovingTablists();
+    this.listenerAbort.abort();
+    for (const cleanup of this.listenerCleanups) cleanup();
+    this.listenerCleanups = [];
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.cancelPendingRequests();
     this.detachResizeObserver();
     this.unsubStore?.();
     this.unsubStore = null;
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
+    this.el.remove();
   }
 
   dispose(): void {
@@ -314,20 +452,28 @@ export class XrayBinaryModal {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
+    if (this.redrawRafId !== null) {
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.redrawRafId);
+      }
+      this.redrawRafId = null;
+    }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.benchAbortCtrl?.abort();
     this.benchAbortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
   }
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="xrb-card" role="dialog" aria-modal="true" aria-label="Black Hole X-Ray Binaries and Relativistic Fe K-alpha Spin Lab">
+      <div class="xrb-card" role="dialog" aria-modal="true" aria-labelledby="xrb-modal-title">
         <div class="xrb-header">
           <div class="xrb-header-left">
-            <span class="xrb-header-icon">${iconSvg('shockwave', 14)}</span>
-            <h2 class="xrb-title">Black Hole X-Ray Binaries &amp; Relativistic Fe K&#945; Spin Lab</h2>
+            <span class="xrb-header-icon" aria-hidden="true">${iconSvg('shockwave', 14)}</span>
+            <h2 id="xrb-modal-title" class="xrb-title">Black Hole X-Ray Binaries &amp; Relativistic Fe K&#945; Spin Lab</h2>
             <span class="xrb-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="xrb-header-controls">
@@ -345,23 +491,23 @@ export class XrayBinaryModal {
             <button class="xrb-btn" type="button" data-action="export-latex" data-tooltip="Download ApJ deluxetable* LaTeX spin scorecard">ApJ LaTeX</button>
             <button class="xrb-btn" type="button" data-action="export-bibtex" data-tooltip="Download ADS BibTeX references">BibTeX</button>
             <button class="xrb-btn" type="button" data-action="reset" data-tooltip="Reset sliders to active preset values">Reset</button>
-            <button class="xrb-close-btn" type="button" data-action="close" aria-label="Close Observatory">
+            <button class="xrb-close-btn" type="button" data-action="close" aria-label="Close Observatory" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
             </button>
           </div>
         </div>
 
         <div class="xrb-tabs" role="tablist" aria-label="Black Hole X-Ray Binary Lab Views">
-          <button class="xrb-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="feka">
+          <button id="xrb-tab-feka" class="xrb-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="xrb-panel-feka" data-tab="feka">
             1. Relativistic Fe K&#945; Line &amp; BH Spin
           </button>
-          <button class="xrb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sed">
+          <button id="xrb-tab-sed" class="xrb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="xrb-panel-sed" data-tab="sed">
             2. Broadband X-Ray SED (0.5-200 keV)
           </button>
-          <button class="xrb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="hid">
+          <button id="xrb-tab-hid" class="xrb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="xrb-panel-hid" data-tab="hid">
             3. Hardness-Intensity Q-Diagram &amp; Jets
           </button>
-          <button class="xrb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog">
+          <button id="xrb-tab-catalog" class="xrb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="xrb-panel-catalog" data-tab="catalog">
             4. BHXRB Catalog &amp; Spin Scorecard
           </button>
         </div>
@@ -489,7 +635,7 @@ export class XrayBinaryModal {
             <div class="xrb-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: Relativistic Fe K-alpha Line & BH Spin -->
-            <section class="xrb-panel active" data-panel="feka">
+            <section id="xrb-panel-feka" class="xrb-panel active" role="tabpanel" aria-labelledby="xrb-tab-feka" aria-hidden="false" data-panel="feka">
               <div class="xrb-grid-2">
                 <div class="xrb-canvas-card">
                   <div class="xrb-card-head">
@@ -513,7 +659,7 @@ export class XrayBinaryModal {
             </section>
 
             <!-- Tab 2: Broadband X-Ray SED (0.5-200 keV) -->
-            <section class="xrb-panel" data-panel="sed">
+            <section id="xrb-panel-sed" class="xrb-panel" role="tabpanel" aria-labelledby="xrb-tab-sed" aria-hidden="true" data-panel="sed">
               <div class="xrb-grid-2">
                 <div class="xrb-canvas-card">
                   <div class="xrb-card-head">
@@ -537,7 +683,7 @@ export class XrayBinaryModal {
             </section>
 
             <!-- Tab 3: Hardness-Intensity Q-Diagram & Jets -->
-            <section class="xrb-panel" data-panel="hid">
+            <section id="xrb-panel-hid" class="xrb-panel" role="tabpanel" aria-labelledby="xrb-tab-hid" aria-hidden="true" data-panel="hid">
               <div class="xrb-grid-2">
                 <div class="xrb-canvas-card">
                   <div class="xrb-card-head">
@@ -561,7 +707,7 @@ export class XrayBinaryModal {
             </section>
 
             <!-- Tab 4: BHXRB Catalog & Spin Scorecard -->
-            <section class="xrb-panel" data-panel="catalog">
+            <section id="xrb-panel-catalog" class="xrb-panel" role="tabpanel" aria-labelledby="xrb-tab-catalog" aria-hidden="true" data-panel="catalog">
               <div class="xrb-table-card">
                 <div class="xrb-card-head">
                   <span class="xrb-card-title">Curated Galactic &amp; Extragalactic Black Hole X-Ray Binary Spin Scorecard</span>
@@ -600,110 +746,128 @@ export class XrayBinaryModal {
       </div>
     `;
 
-    this.statusEl = this.el.querySelector('[data-slot="status"]')!;
-    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]')!;
-    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]')!;
-    this.catalogBodyEl = this.el.querySelector('[data-slot="catalog-tbody"]')!;
-    this.diagCardEl = this.el.querySelector('[data-slot="diag-card"]')!;
-    this.refsCardEl = this.el.querySelector('[data-slot="refs-card"]')!;
+    this.statusEl = this.el.querySelector('[data-slot="status"]');
+    this.presetSelect = this.el.querySelector('[data-slot="preset-select"]');
+    this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]');
+    this.catalogBodyEl = this.el.querySelector('[data-slot="catalog-tbody"]');
+    this.diagCardEl = this.el.querySelector('[data-slot="diag-card"]');
+    this.refsCardEl = this.el.querySelector('[data-slot="refs-card"]');
 
-    this.fekaCanvas = this.el.querySelector('[data-canvas="feka"]')!;
-    this.kerrCanvas = this.el.querySelector('[data-canvas="kerr"]')!;
-    this.sedCanvas = this.el.querySelector('[data-canvas="sed"]')!;
-    this.radialCanvas = this.el.querySelector('[data-canvas="radial"]')!;
-    this.hidCanvas = this.el.querySelector('[data-canvas="hid"]')!;
-    this.fpCanvas = this.el.querySelector('[data-canvas="fp"]')!;
+    this.fekaCanvas = this.el.querySelector('[data-canvas="feka"]');
+    this.kerrCanvas = this.el.querySelector('[data-canvas="kerr"]');
+    this.sedCanvas = this.el.querySelector('[data-canvas="sed"]');
+    this.radialCanvas = this.el.querySelector('[data-canvas="radial"]');
+    this.hidCanvas = this.el.querySelector('[data-canvas="hid"]');
+    this.fpCanvas = this.el.querySelector('[data-canvas="fp"]');
   }
 
   private bindEvents(): void {
-    this.el.addEventListener('click', (e) => {
-      if (e.target === this.el) {
-        this.close();
-      }
+    this.listenerCleanups.push(
+      bindBackdropClickGuard(this.el, () => {
+        if (!this.destroyed) this.close();
+      }),
+    );
+
+    this.listen(this.el.querySelector('[data-action="close"]'), 'click', () => {
+      if (!this.destroyed) this.close();
     });
 
-    this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
-
-    this.el.querySelector('[data-action="reset"]')?.addEventListener('click', () => {
+    this.listen(this.el.querySelector('[data-action="reset"]'), 'click', () => {
+      if (this.destroyed) return;
       uisfx.play('click');
       this.applyPresetDefaults(this.preset);
       void this.fetchAnalysis();
     });
 
-    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
-      void this.runExport('csv');
+    this.listen(this.el.querySelector('[data-action="export-csv"]'), 'click', () => {
+      if (!this.destroyed) void this.runExport('csv');
     });
-    this.el.querySelector('[data-action="export-latex"]')?.addEventListener('click', () => {
-      void this.runExport('latex');
+    this.listen(this.el.querySelector('[data-action="export-latex"]'), 'click', () => {
+      if (!this.destroyed) void this.runExport('latex');
     });
-    this.el.querySelector('[data-action="export-bibtex"]')?.addEventListener('click', () => {
-      void this.runExport('bibtex');
+    this.listen(this.el.querySelector('[data-action="export-bibtex"]'), 'click', () => {
+      if (!this.destroyed) void this.runExport('bibtex');
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab as XrayBinaryTabId;
-        if (!tab || tab === this.activeTab) return;
+      this.listen(btn, 'click', () => {
+        if (this.destroyed) return;
+        const tab = btn.dataset.tab;
+        if (!isValidTab(tab) || tab === this.activeTab) return;
         uisfx.play('click');
         this.setActiveTab(tab);
       });
     });
 
-    this.presetSelect.addEventListener('change', () => {
-      this.preset = this.presetSelect.value as BhxrbPresetId;
+    this.listen(this.presetSelect, 'change', () => {
+      if (this.destroyed || !this.presetSelect) return;
+      const next = this.presetSelect.value;
+      if (!isValidPreset(next)) {
+        this.presetSelect.value = this.preset;
+        return;
+      }
+      this.preset = next;
       uisfx.play('click');
       this.applyPresetDefaults(this.preset);
       void this.fetchAnalysis();
     });
 
-    const bindSlider = (param: string, onValue: (val: number) => void) => {
+    const bindSlider = (param: string, bound: ParamBound, onValue: (val: number) => void) => {
       const input = this.el.querySelector<HTMLInputElement>(`input[data-param="${param}"]`);
       if (!input) return;
-      input.addEventListener('input', () => {
-        onValue(parseFloat(input.value));
+      this.listen(input, 'input', () => {
+        if (this.destroyed) return;
+        const parsed = Number.parseFloat(input.value);
+        if (!Number.isFinite(parsed)) return;
+        const clamped = clampFinite(parsed, bound.min, bound.max, bound.fallback);
+        if (clamped !== parsed) {
+          input.value = String(clamped);
+        }
+        onValue(clamped);
         this.syncSliderReadouts();
         this.scheduleFetch();
       });
     };
 
-    bindSlider('mBh', (v) => {
+    bindSlider('mBh', PARAM_BOUNDS.mBh, (v) => {
       this.mBhMsun = v;
     });
-    bindSlider('spinA', (v) => {
+    bindSlider('spinA', PARAM_BOUNDS.spinA, (v) => {
       this.spinA = v;
     });
-    bindSlider('inc', (v) => {
+    bindSlider('inc', PARAM_BOUNDS.inc, (v) => {
       this.inclinationDeg = v;
     });
-    bindSlider('rIn', (v) => {
+    bindSlider('rIn', PARAM_BOUNDS.rIn, (v) => {
       this.rInOverIsco = v;
     });
-    bindSlider('edd', (v) => {
+    bindSlider('edd', PARAM_BOUNDS.edd, (v) => {
       this.eddFraction = v;
     });
-    bindSlider('gamma', (v) => {
+    bindSlider('gamma', PARAM_BOUNDS.gamma, (v) => {
       this.photonIndexGamma = v;
     });
-    bindSlider('ecut', (v) => {
+    bindSlider('ecut', PARAM_BOUNDS.ecut, (v) => {
       this.eCutKev = v;
     });
-    bindSlider('fsc', (v) => {
+    bindSlider('fsc', PARAM_BOUNDS.fsc, (v) => {
       this.scatteringFrac = v;
     });
-    bindSlider('emisQ', (v) => {
+    bindSlider('emisQ', PARAM_BOUNDS.emisQ, (v) => {
       this.emissivityQ = v;
     });
-    bindSlider('refl', (v) => {
+    bindSlider('refl', PARAM_BOUNDS.refl, (v) => {
       this.reflectionFrac = v;
     });
-    bindSlider('nh', (v) => {
+    bindSlider('nh', PARAM_BOUNDS.nh, (v) => {
       this.nh1e22 = v;
     });
 
     const bindToggle = (name: string, setter: (v: boolean) => void) => {
       const input = this.el.querySelector<HTMLInputElement>(`input[data-toggle="${name}"]`);
       if (!input) return;
-      input.addEventListener('change', () => {
+      this.listen(input, 'change', () => {
+        if (this.destroyed) return;
         setter(input.checked);
         this.renderActiveTabVisuals();
       });
@@ -718,23 +882,58 @@ export class XrayBinaryModal {
     bindToggle('ismAbs', (v) => {
       this.showIsmAbs = v;
     });
+
+    const catalogBody = this.catalogBodyEl;
+    if (catalogBody) {
+      const activateRow = (tr: HTMLElement) => {
+        if (this.destroyed) return;
+        const pid = tr.dataset.presetRow;
+        if (!isValidPreset(pid)) return;
+        this.preset = pid;
+        this.applyPresetDefaults(pid);
+        uisfx.play('click');
+        void this.fetchAnalysis();
+      };
+      this.listen(catalogBody, 'click', (e) => {
+        const target = e.target as HTMLElement | null;
+        const tr = target?.closest<HTMLElement>('[data-preset-row]');
+        if (!tr || !catalogBody.contains(tr)) return;
+        activateRow(tr);
+      });
+      catalogBody.addEventListener('keydown', (e: KeyboardEvent) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          const target = e.target as HTMLElement | null;
+          const tr = target?.closest<HTMLElement>('[data-preset-row]');
+          if (!tr || !catalogBody.contains(tr)) return;
+          e.preventDefault();
+          activateRow(tr);
+        }
+      }, { signal: this.listenerAbort.signal });
+    }
   }
 
   private applyPresetDefaults(id: BhxrbPresetId): void {
-    const spec = this.benchmarks?.presets.find((p) => p.id === id);
+    const safeId: BhxrbPresetId = isValidPreset(id)
+      ? id
+      : isValidPreset(this.preset)
+        ? this.preset
+        : 'gx339_4_hard';
+    this.preset = safeId;
+
+    const spec = this.benchmarks?.presets.find((p) => p?.id === safeId);
     if (spec) {
-      this.mBhMsun = spec.m_bh_msun;
-      this.spinA = spec.spin_a;
-      this.inclinationDeg = spec.inclination_deg;
-      this.distanceKpc = spec.distance_kpc;
-      this.eddFraction = spec.edd_fraction;
-      this.photonIndexGamma = spec.photon_index_gamma;
-      this.eCutKev = spec.e_cut_kev;
-      this.scatteringFrac = spec.scattering_frac;
-      this.emissivityQ = spec.emissivity_q;
-      this.reflectionFrac = spec.reflection_frac;
-      this.nh1e22 = spec.nh_1e22_cm2;
-      this.rInOverIsco = spec.r_in_over_isco;
+      this.mBhMsun = clampFinite(spec.m_bh_msun, PARAM_BOUNDS.mBh.min, PARAM_BOUNDS.mBh.max, PARAM_BOUNDS.mBh.fallback);
+      this.spinA = clampFinite(spec.spin_a, PARAM_BOUNDS.spinA.min, PARAM_BOUNDS.spinA.max, PARAM_BOUNDS.spinA.fallback);
+      this.inclinationDeg = clampFinite(spec.inclination_deg, PARAM_BOUNDS.inc.min, PARAM_BOUNDS.inc.max, PARAM_BOUNDS.inc.fallback);
+      this.distanceKpc = clampFinite(spec.distance_kpc, PARAM_BOUNDS.distanceKpc.min, PARAM_BOUNDS.distanceKpc.max, PARAM_BOUNDS.distanceKpc.fallback);
+      this.eddFraction = clampFinite(spec.edd_fraction, PARAM_BOUNDS.edd.min, PARAM_BOUNDS.edd.max, PARAM_BOUNDS.edd.fallback);
+      this.photonIndexGamma = clampFinite(spec.photon_index_gamma, PARAM_BOUNDS.gamma.min, PARAM_BOUNDS.gamma.max, PARAM_BOUNDS.gamma.fallback);
+      this.eCutKev = clampFinite(spec.e_cut_kev, PARAM_BOUNDS.ecut.min, PARAM_BOUNDS.ecut.max, PARAM_BOUNDS.ecut.fallback);
+      this.scatteringFrac = clampFinite(spec.scattering_frac, PARAM_BOUNDS.fsc.min, PARAM_BOUNDS.fsc.max, PARAM_BOUNDS.fsc.fallback);
+      this.emissivityQ = clampFinite(spec.emissivity_q, PARAM_BOUNDS.emisQ.min, PARAM_BOUNDS.emisQ.max, PARAM_BOUNDS.emisQ.fallback);
+      this.reflectionFrac = clampFinite(spec.reflection_frac, PARAM_BOUNDS.refl.min, PARAM_BOUNDS.refl.max, PARAM_BOUNDS.refl.fallback);
+      this.nh1e22 = clampFinite(spec.nh_1e22_cm2, PARAM_BOUNDS.nh.min, PARAM_BOUNDS.nh.max, PARAM_BOUNDS.nh.fallback);
+      this.rInOverIsco = clampFinite(spec.r_in_over_isco, PARAM_BOUNDS.rIn.min, PARAM_BOUNDS.rIn.max, PARAM_BOUNDS.rIn.fallback);
       this.syncControlsToState();
       return;
     }
@@ -750,7 +949,7 @@ export class XrayBinaryModal {
       maxi_j1820: [8.5, 0.20, 63.0, 2.96, 0.14, 1.62, 110, 0.84, 3.2, 0.72, 0.15, 1.45],
       lmc_x1: [10.9, 0.92, 36.4, 48.1, 0.18, 2.35, 90, 0.12, 3.5, 0.65, 0.46, 1.0],
     };
-    const f = fallback[id];
+    const f = fallback[safeId];
     if (f) {
       [
         this.mBhMsun,
@@ -771,10 +970,12 @@ export class XrayBinaryModal {
   }
 
   private syncControlsToState(): void {
-    this.presetSelect.value = this.preset;
+    if (this.presetSelect) {
+      this.presetSelect.value = this.preset;
+    }
     const setVal = (param: string, val: number) => {
       const el = this.el.querySelector<HTMLInputElement>(`input[data-param="${param}"]`);
-      if (el) el.value = String(val);
+      if (el && Number.isFinite(val)) el.value = String(val);
     };
     setVal('mBh', this.mBhMsun);
     setVal('spinA', this.spinA);
@@ -795,26 +996,42 @@ export class XrayBinaryModal {
       const el = this.el.querySelector(`[data-val="${slot}"]`);
       if (el) el.innerHTML = html;
     };
-    setHtml('mBh', `${this.mBhMsun.toFixed(1)} M<sub>&#9737;</sub>`);
-    setHtml('spinA', `${this.spinA >= 0 ? '+' : ''}${this.spinA.toFixed(3)}`);
-    setHtml('inc', `${this.inclinationDeg.toFixed(1)}&#176;`);
-    setHtml('rIn', `${this.rInOverIsco.toFixed(2)}x`);
-    setHtml('edd', this.eddFraction.toFixed(3));
-    setHtml('gamma', this.photonIndexGamma.toFixed(2));
-    setHtml('ecut', `${Math.round(this.eCutKev)} keV`);
-    setHtml('fsc', this.scatteringFrac.toFixed(2));
-    setHtml('emisQ', this.emissivityQ.toFixed(2));
-    setHtml('refl', this.reflectionFrac.toFixed(2));
-    setHtml('nh', `${this.nh1e22.toFixed(2)} &times; 10<sup>22</sup>`);
+    setHtml('mBh', `${safeFixed(this.mBhMsun, 1)} M<sub>&#9737;</sub>`);
+    setHtml('spinA', fmtSpin(this.spinA, 3));
+    setHtml('inc', `${safeFixed(this.inclinationDeg, 1)}&#176;`);
+    setHtml('rIn', `${safeFixed(this.rInOverIsco, 2)}x`);
+    setHtml('edd', safeFixed(this.eddFraction, 3));
+    setHtml('gamma', safeFixed(this.photonIndexGamma, 2));
+    setHtml('ecut', `${safeInt(this.eCutKev)} keV`);
+    setHtml('fsc', safeFixed(this.scatteringFrac, 2));
+    setHtml('emisQ', safeFixed(this.emissivityQ, 2));
+    setHtml('refl', safeFixed(this.reflectionFrac, 2));
+    setHtml('nh', `${safeFixed(this.nh1e22, 2)} &times; 10<sup>22</sup>`);
   }
 
   private setActiveTab(tab: XrayBinaryTabId): void {
+    if (!isValidTab(tab)) return;
     this.activeTab = tab;
     syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.panel === tab);
+      const isActive = panel.dataset.panel === tab;
+      panel.classList.toggle('active', isActive);
+      panel.setAttribute('aria-hidden', isActive ? 'false' : 'true');
     });
-    requestAnimationFrame(() => this.renderActiveTabVisuals());
+    if (this.redrawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.redrawRafId);
+      this.redrawRafId = null;
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      this.redrawRafId = requestAnimationFrame(() => {
+        this.redrawRafId = null;
+        if (!this.destroyed && this.openFlag) {
+          this.renderActiveTabVisuals();
+        }
+      });
+    } else if (!this.destroyed && this.openFlag) {
+      this.renderActiveTabVisuals();
+    }
   }
 
   private attachResizeObserver(): void {
@@ -822,7 +1039,7 @@ export class XrayBinaryModal {
     const main = this.el.querySelector('.xrb-main');
     if (!main) return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag && this.data) {
+      if (!this.destroyed && this.openFlag && this.data) {
         this.renderActiveTabVisuals();
       }
     });
@@ -837,40 +1054,46 @@ export class XrayBinaryModal {
   }
 
   private scheduleFetch(): void {
+    if (this.destroyed || !this.openFlag) return;
     if (this.fetchTimer !== null) window.clearTimeout(this.fetchTimer);
     this.fetchTimer = window.setTimeout(() => {
       this.fetchTimer = null;
-      void this.fetchAnalysis();
+      if (!this.destroyed && this.openFlag) {
+        void this.fetchAnalysis();
+      }
     }, 85);
   }
 
   private buildRequestPayload(): Record<string, unknown> {
+    const safePreset: BhxrbPresetId = isValidPreset(this.preset) ? this.preset : 'gx339_4_hard';
     return {
-      preset: this.preset,
-      m_bh_msun: this.mBhMsun,
-      spin_a: this.spinA,
-      inclination_deg: this.inclinationDeg,
-      distance_kpc: this.distanceKpc,
-      edd_fraction: this.eddFraction,
-      photon_index_gamma: this.photonIndexGamma,
-      e_cut_kev: this.eCutKev,
-      scattering_frac: this.scatteringFrac,
-      emissivity_q: this.emissivityQ,
-      reflection_frac: this.reflectionFrac,
-      nh_1e22_cm2: this.nh1e22,
-      r_in_over_isco: this.rInOverIsco,
+      preset: safePreset,
+      m_bh_msun: clampFinite(this.mBhMsun, PARAM_BOUNDS.mBh.min, PARAM_BOUNDS.mBh.max, PARAM_BOUNDS.mBh.fallback),
+      spin_a: clampFinite(this.spinA, PARAM_BOUNDS.spinA.min, PARAM_BOUNDS.spinA.max, PARAM_BOUNDS.spinA.fallback),
+      inclination_deg: clampFinite(this.inclinationDeg, PARAM_BOUNDS.inc.min, PARAM_BOUNDS.inc.max, PARAM_BOUNDS.inc.fallback),
+      distance_kpc: clampFinite(this.distanceKpc, PARAM_BOUNDS.distanceKpc.min, PARAM_BOUNDS.distanceKpc.max, PARAM_BOUNDS.distanceKpc.fallback),
+      edd_fraction: clampFinite(this.eddFraction, PARAM_BOUNDS.edd.min, PARAM_BOUNDS.edd.max, PARAM_BOUNDS.edd.fallback),
+      photon_index_gamma: clampFinite(this.photonIndexGamma, PARAM_BOUNDS.gamma.min, PARAM_BOUNDS.gamma.max, PARAM_BOUNDS.gamma.fallback),
+      e_cut_kev: clampFinite(this.eCutKev, PARAM_BOUNDS.ecut.min, PARAM_BOUNDS.ecut.max, PARAM_BOUNDS.ecut.fallback),
+      scattering_frac: clampFinite(this.scatteringFrac, PARAM_BOUNDS.fsc.min, PARAM_BOUNDS.fsc.max, PARAM_BOUNDS.fsc.fallback),
+      emissivity_q: clampFinite(this.emissivityQ, PARAM_BOUNDS.emisQ.min, PARAM_BOUNDS.emisQ.max, PARAM_BOUNDS.emisQ.fallback),
+      reflection_frac: clampFinite(this.reflectionFrac, PARAM_BOUNDS.refl.min, PARAM_BOUNDS.refl.max, PARAM_BOUNDS.refl.fallback),
+      nh_1e22_cm2: clampFinite(this.nh1e22, PARAM_BOUNDS.nh.min, PARAM_BOUNDS.nh.max, PARAM_BOUNDS.nh.fallback),
+      r_in_over_isco: clampFinite(this.rInOverIsco, PARAM_BOUNDS.rIn.min, PARAM_BOUNDS.rIn.max, PARAM_BOUNDS.rIn.fallback),
     };
   }
 
   private async loadBenchmarks(): Promise<void> {
+    if (this.destroyed || !this.openFlag) return;
     this.benchAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.benchAbortCtrl = ctrl;
     try {
       const res = await fetch(`${API_BASE}/api/xray-binary/benchmarks`, { signal: ctrl.signal });
       if (!res.ok) return;
-      const bench = (await res.json()) as XrayBinaryBenchmarksBundle;
-      if (ctrl.signal.aborted) return;
+      const bench: unknown = await res.json();
+      if (ctrl.signal.aborted || this.destroyed || !this.openFlag) return;
+      if (!isValidBenchmarksBundle(bench)) return;
       this.benchmarks = bench;
       this.renderRefsCard();
     } catch {
@@ -881,11 +1104,12 @@ export class XrayBinaryModal {
   }
 
   private async fetchAnalysis(): Promise<void> {
+    if (this.destroyed || !this.openFlag) return;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Ray-tracing Kerr disk...';
+    this.setStatus('Ray-tracing Kerr disk...', false);
     try {
       const res = await fetch(`${API_BASE}/api/xray-binary/analyze`, {
         method: 'POST',
@@ -896,85 +1120,117 @@ export class XrayBinaryModal {
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
-      const json = (await res.json()) as XrayBinaryResult;
-      if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      const json: unknown = await res.json();
+      if (ctrl.signal.aborted || seq !== this.reqSeq || this.destroyed || !this.openFlag) return;
+      if (!isValidXrayBinaryResult(json)) {
+        throw new Error('Malformed analysis payload');
+      }
       this.data = json;
-      this.statusEl.textContent = `Solved in ${json.elapsed_ms.toFixed(1)} ms, ${json.spectral_state}`;
+      const stateLabel = typeof json.spectral_state === 'string' && json.spectral_state ? json.spectral_state : 'Solved';
+      this.setStatus(`Solved in ${safeFixed(json.elapsed_ms, 1)} ms, ${stateLabel}`, false);
       this.renderKpis();
       this.renderCatalogAndDiagnostics();
       this.renderActiveTabVisuals();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
-      this.statusEl.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
+      if (
+        ctrl.signal.aborted ||
+        isAbortError(err) ||
+        seq !== this.reqSeq ||
+        this.destroyed ||
+        !this.openFlag
+      ) {
+        return;
+      }
+      this.setStatus(`Error: ${safeErrorText(err, 'Unable to solve Kerr disk')}`, true);
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async runExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    if (this.destroyed || !this.openFlag) return;
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const res = await fetch(`${API_BASE}/api/xray-binary/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           format,
           params: this.buildRequestPayload(),
         }),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const payload = (await res.json()) as { filename: string; content: string };
+      const payload: unknown = await res.json();
+      if (ctrl.signal.aborted || this.destroyed || !this.openFlag) return;
+      if (
+        !isRecord(payload) ||
+        typeof payload.content !== 'string' ||
+        payload.content.length === 0
+      ) {
+        throw new Error('Empty export payload');
+      }
+      const ext = format === 'csv' ? 'csv' : format === 'latex' ? 'tex' : 'bib';
+      const filename =
+        typeof payload.filename === 'string' && payload.filename.trim().length > 0
+          ? payload.filename
+          : `xray_binary.${ext}`;
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
           : format === 'latex'
             ? 'application/x-tex;charset=utf-8'
             : 'application/x-bibtex;charset=utf-8';
-      downloadTextFile(payload.content, payload.filename, mime);
+      downloadTextFile(payload.content, filename, mime);
       uisfx.play('select');
-      this.opts.onNotify?.(`Exported ${format.toUpperCase()}`, payload.filename);
+      this.opts.onNotify?.(`Exported ${format.toUpperCase()}`, filename);
     } catch (err) {
-      this.opts.onNotify?.(
-        'Export failed',
-        err instanceof Error ? err.message : String(err),
-      );
+      if (ctrl.signal.aborted || isAbortError(err) || this.destroyed || !this.openFlag) return;
+      const msg = safeErrorText(err, 'Export failed');
+      this.setStatus(`Export error: ${msg}`, true);
+      this.opts.onNotify?.('Export failed', msg);
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.kpiStripEl) return;
     const isSoft = d.spectral_state === 'High/Soft';
-    const isHighSpin = d.spin_a >= 0.85;
+    const isHighSpin = isFiniteNum(d.spin_a) && d.spin_a >= 0.85;
     this.kpiStripEl.innerHTML = `
       <div class="xrb-kpi xrb-kpi-accent">
         <span class="xrb-kpi-label">Kerr Spin &amp; ISCO</span>
-        <span class="xrb-kpi-val mono">a<sub>*</sub> = ${d.spin_a >= 0 ? '+' : ''}${d.spin_a.toFixed(3)}</span>
-        <span class="xrb-kpi-sub mono">r<sub>ISCO</sub> = ${d.r_isco_rg.toFixed(3)} r<sub>g</sub></span>
+        <span class="xrb-kpi-val mono">a<sub>*</sub> = ${fmtSpin(d.spin_a, 3)}</span>
+        <span class="xrb-kpi-sub mono">r<sub>ISCO</sub> = ${safeFixed(d.r_isco_rg, 3)} r<sub>g</sub></span>
       </div>
       <div class="xrb-kpi ${isHighSpin ? 'xrb-kpi-good' : ''}">
         <span class="xrb-kpi-label">Radiative Efficiency</span>
-        <span class="xrb-kpi-val mono">&#951; = ${(d.eta_efficiency * 100).toFixed(2)}%</span>
-        <span class="xrb-kpi-sub mono">r<sub>+</sub> = ${d.r_horizon_rg.toFixed(3)} r<sub>g</sub> (${(d.r_horizon_rg * d.rg_km).toFixed(1)} km)</span>
+        <span class="xrb-kpi-val mono">&#951; = ${safeScaledFixed(d.eta_efficiency, 100, 2)}%</span>
+        <span class="xrb-kpi-sub mono">r<sub>+</sub> = ${safeFixed(d.r_horizon_rg, 3)} r<sub>g</sub> (${safeProductFixed(d.r_horizon_rg, d.rg_km, 1)} km)</span>
       </div>
       <div class="xrb-kpi">
         <span class="xrb-kpi-label">Inner Disk Peak</span>
-        <span class="xrb-kpi-val mono">kT<sub>in</sub> = ${d.kt_in_kev.toFixed(2)} keV</span>
-        <span class="xrb-kpi-sub mono">L / L<sub>Edd</sub> = ${d.edd_fraction.toFixed(3)}</span>
+        <span class="xrb-kpi-val mono">kT<sub>in</sub> = ${safeFixed(d.kt_in_kev, 2)} keV</span>
+        <span class="xrb-kpi-sub mono">L / L<sub>Edd</sub> = ${safeFixed(d.edd_fraction, 3)}</span>
       </div>
       <div class="xrb-kpi">
         <span class="xrb-kpi-label">Fe K&#945; Reflection</span>
-        <span class="xrb-kpi-val mono">EW = ${Math.round(d.fe_ew_ev)} eV</span>
-        <span class="xrb-kpi-sub mono">Red &lt;4.5 keV: ${(d.fe_red_wing_frac_active * 100).toFixed(1)}%</span>
+        <span class="xrb-kpi-val mono">EW = ${safeInt(d.fe_ew_ev)} eV</span>
+        <span class="xrb-kpi-sub mono">Red &lt;4.5 keV: ${safeScaledFixed(d.fe_red_wing_frac_active, 100, 1)}%</span>
       </div>
       <div class="xrb-kpi ${isSoft ? 'xrb-kpi-good' : 'xrb-kpi-warn'}">
         <span class="xrb-kpi-label">Spectral State</span>
-        <span class="xrb-kpi-val">${escapeHtml(d.spectral_state)}</span>
-        <span class="xrb-kpi-sub mono">HR = ${d.hardness_ratio.toFixed(2)}, &#915; = ${d.photon_index_gamma.toFixed(2)}</span>
+        <span class="xrb-kpi-val">${escapeHtml(String(d.spectral_state ?? '—'))}</span>
+        <span class="xrb-kpi-sub mono">HR = ${safeFixed(d.hardness_ratio, 2)}, &#915; = ${safeFixed(d.photon_index_gamma, 2)}</span>
       </div>
       <div class="xrb-kpi">
         <span class="xrb-kpi-label">5 GHz Radio / FP</span>
-        <span class="xrb-kpi-val mono">log L<sub>R</sub> = ${d.log10_lr_state_5ghz.toFixed(2)}</span>
-        <span class="xrb-kpi-sub">${escapeHtml(d.jet_regime)}</span>
+        <span class="xrb-kpi-val mono">log L<sub>R</sub> = ${safeFixed(d.log10_lr_state_5ghz, 2)}</span>
+        <span class="xrb-kpi-sub">${escapeHtml(String(d.jet_regime ?? '—'))}</span>
       </div>
     `;
 
@@ -982,77 +1238,69 @@ export class XrayBinaryModal {
       const el = this.el.querySelector(`[data-badge="${key}"]`);
       if (el) el.textContent = txt;
     };
-    setBadge('feka-badge', `a* = ${d.spin_a >= 0 ? '+' : ''}${d.spin_a.toFixed(2)}, i = ${d.inclination_deg.toFixed(0)} deg`);
-    setBadge('kerr-badge', `r(ISCO) = ${d.r_isco_rg.toFixed(2)} rg, eta = ${(d.eta_efficiency * 100).toFixed(1)}%`);
+    setBadge('feka-badge', `a* = ${fmtSpin(d.spin_a, 2)}, i = ${safeFixed(d.inclination_deg, 0)} deg`);
+    setBadge('kerr-badge', `r(ISCO) = ${safeFixed(d.r_isco_rg, 2)} rg, eta = ${safeScaledFixed(d.eta_efficiency, 100, 1)}%`);
     setBadge('sed-badge', `F(2-10) = ${fmtSci(d.flux_2_10_cgs, 2)} erg/s/cm2`);
-    setBadge('radial-badge', `kT(in) = ${d.kt_in_kev.toFixed(2)} keV, q = ${d.emissivity_q.toFixed(1)}`);
-    setBadge('hid-badge', `${d.spectral_state}, HR = ${d.hardness_ratio.toFixed(2)}`);
-    setBadge('fp-badge', `log Lx = ${d.log10_lx_2_10.toFixed(2)}, log Lr = ${d.log10_lr_state_5ghz.toFixed(2)}`);
+    setBadge('radial-badge', `kT(in) = ${safeFixed(d.kt_in_kev, 2)} keV, q = ${safeFixed(d.emissivity_q, 1)}`);
+    setBadge('hid-badge', `${String(d.spectral_state ?? '—')}, HR = ${safeFixed(d.hardness_ratio, 2)}`);
+    setBadge('fp-badge', `log Lx = ${safeFixed(d.log10_lx_2_10, 2)}, log Lr = ${safeFixed(d.log10_lr_state_5ghz, 2)}`);
   }
 
   private renderCatalogAndDiagnostics(): void {
     const d = this.data;
     if (!d) return;
 
-    this.catalogBodyEl.innerHTML = d.catalog_scorecard
-      .map((row) => {
-        const active = row.preset_id === this.preset;
-        const isSoft = row.state_label === 'High/Soft';
-        const stateCls = isSoft ? 'xrb-pill-soft' : 'xrb-pill-hard';
-        return `
-          <tr class="xrb-row-click ${active ? 'xrb-row-highlight' : ''}" data-preset-row="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${active}">
-            <td><strong>${escapeHtml(row.name)}</strong></td>
-            <td>${escapeHtml(row.binary_class)}</td>
-            <td><span class="xrb-state-pill ${stateCls}">${escapeHtml(row.state_label)}</span></td>
-            <td class="mono">${row.m_bh_msun.toFixed(1)}</td>
-            <td class="mono">${row.spin_a >= 0 ? '+' : ''}${row.spin_a.toFixed(2)}</td>
-            <td class="mono">${row.r_isco_rg.toFixed(3)}</td>
-            <td class="mono">${row.eta_percent.toFixed(1)}%</td>
-            <td class="mono">${row.inclination_deg.toFixed(1)}</td>
-            <td class="mono">${row.kt_in_kev.toFixed(2)}</td>
-            <td class="mono">${Math.round(row.ew_fe_ev)}</td>
-            <td class="mono">${(row.red_wing_frac_lt45 * 100).toFixed(1)}%</td>
-            <td class="mono">${row.hardness_ratio.toFixed(2)}</td>
-            <td>${escapeHtml(row.reference)}</td>
+    if (this.catalogBodyEl) {
+      const scorecard = Array.isArray(d.catalog_scorecard) ? d.catalog_scorecard : [];
+      if (scorecard.length === 0) {
+        this.catalogBodyEl.innerHTML = '<tr><td colspan="13">No catalog entries available</td></tr>';
+      } else {
+        this.catalogBodyEl.innerHTML = scorecard
+          .filter(isRecord)
+          .map((rawRow) => {
+            const row = rawRow as unknown as BhxrbScorecardRow;
+            const active = row.preset_id === this.preset;
+            const isSoft = row.state_label === 'High/Soft';
+            const stateCls = isSoft ? 'xrb-pill-soft' : 'xrb-pill-hard';
+            return `
+          <tr class="xrb-row-click ${active ? 'xrb-row-highlight' : ''}" data-preset-row="${escapeHtml(String(row.preset_id ?? ''))}" tabindex="0" role="button" aria-pressed="${active}">
+            <td><strong>${escapeHtml(String(row.name ?? '—'))}</strong></td>
+            <td>${escapeHtml(String(row.binary_class ?? '—'))}</td>
+            <td><span class="xrb-state-pill ${stateCls}">${escapeHtml(String(row.state_label ?? '—'))}</span></td>
+            <td class="mono">${safeFixed(row.m_bh_msun, 1)}</td>
+            <td class="mono">${fmtSpin(row.spin_a, 2)}</td>
+            <td class="mono">${safeFixed(row.r_isco_rg, 3)}</td>
+            <td class="mono">${safeFixed(row.eta_percent, 1)}%</td>
+            <td class="mono">${safeFixed(row.inclination_deg, 1)}</td>
+            <td class="mono">${safeFixed(row.kt_in_kev, 2)}</td>
+            <td class="mono">${safeInt(row.ew_fe_ev)}</td>
+            <td class="mono">${safeScaledFixed(row.red_wing_frac_lt45, 100, 1)}%</td>
+            <td class="mono">${safeFixed(row.hardness_ratio, 2)}</td>
+            <td>${escapeHtml(String(row.reference ?? '—'))}</td>
           </tr>
         `;
-      })
-      .join('');
+          })
+          .join('');
+      }
+    }
 
-    this.catalogBodyEl.querySelectorAll<HTMLElement>('[data-preset-row]').forEach((tr) => {
-      const activate = () => {
-        const pid = tr.dataset.presetRow as BhxrbPresetId;
-        if (!pid) return;
-        this.preset = pid;
-        this.applyPresetDefaults(pid);
-        uisfx.play('click');
-        void this.fetchAnalysis();
-      };
-      tr.addEventListener('click', activate);
-      tr.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          activate();
-        }
-      });
-    });
-
-    this.diagCardEl.innerHTML = `
+    if (this.diagCardEl) {
+      this.diagCardEl.innerHTML = `
       <div class="xrb-diag-head">
         <div>
           <span class="xrb-diag-title">Active Kerr Spacetime &amp; Spectral Diagnostics</span>
-          <span class="xrb-diag-sub">${escapeHtml(d.preset_name)} (${escapeHtml(d.binary_class)})</span>
+          <span class="xrb-diag-sub">${escapeHtml(String(d.preset_name ?? '—'))} (${escapeHtml(String(d.binary_class ?? '—'))})</span>
         </div>
-        <span class="xrb-state-pill ${d.spectral_state === 'High/Soft' ? 'xrb-pill-soft' : 'xrb-pill-hard'}">${escapeHtml(d.spectral_state)}</span>
+        <span class="xrb-state-pill ${d.spectral_state === 'High/Soft' ? 'xrb-pill-soft' : 'xrb-pill-hard'}">${escapeHtml(String(d.spectral_state ?? '—'))}</span>
       </div>
       <div class="xrb-diag-grid">
         <div class="xrb-diag-stat">
           <span class="xrb-diag-k">Gravitational Radius r<sub>g</sub></span>
-          <span class="xrb-diag-v mono">${d.rg_km.toFixed(2)} km</span>
+          <span class="xrb-diag-v mono">${safeFixed(d.rg_km, 2)} km</span>
         </div>
         <div class="xrb-diag-stat">
           <span class="xrb-diag-k">Inner Disk Edge r<sub>in</sub></span>
-          <span class="xrb-diag-v mono">${d.r_in_rg.toFixed(3)} r<sub>g</sub> (${(d.r_in_rg * d.rg_km).toFixed(1)} km)</span>
+          <span class="xrb-diag-v mono">${safeFixed(d.r_in_rg, 3)} r<sub>g</sub> (${safeProductFixed(d.r_in_rg, d.rg_km, 1)} km)</span>
         </div>
         <div class="xrb-diag-stat">
           <span class="xrb-diag-k">Eddington Luminosity L<sub>Edd</sub></span>
@@ -1072,26 +1320,29 @@ export class XrayBinaryModal {
         </div>
         <div class="xrb-diag-stat">
           <span class="xrb-diag-k">Fe K&#945; Blue Horn / Centroid</span>
-          <span class="xrb-diag-v mono">${d.fe_blue_horn_kev.toFixed(2)} / ${d.fe_centroid_kev.toFixed(2)} keV</span>
+          <span class="xrb-diag-v mono">${safeFixed(d.fe_blue_horn_kev, 2)} / ${safeFixed(d.fe_centroid_kev, 2)} keV</span>
         </div>
         <div class="xrb-diag-stat">
           <span class="xrb-diag-k">Red Wing vs. Schwarzschild</span>
-          <span class="xrb-diag-v mono">${(d.fe_red_wing_frac_active * 100).toFixed(1)}% vs. ${(d.fe_red_wing_frac_schwarzschild * 100).toFixed(1)}%</span>
+          <span class="xrb-diag-v mono">${safeScaledFixed(d.fe_red_wing_frac_active, 100, 1)}% vs. ${safeScaledFixed(d.fe_red_wing_frac_schwarzschild, 100, 1)}%</span>
         </div>
       </div>
     `;
+    }
 
     this.renderRefsCard();
   }
 
   private renderRefsCard(): void {
-    const refs = this.benchmarks?.bibtex_refs ?? [];
+    if (!this.refsCardEl) return;
+    const refs = Array.isArray(this.benchmarks?.bibtex_refs) ? this.benchmarks.bibtex_refs : [];
     const items =
       refs.length > 0
         ? refs
+            .filter(isRecord)
             .map(
               (r) =>
-                `<div class="xrb-ref-item"><strong class="mono">${escapeHtml(r.key)}</strong> <span>${escapeHtml(r.citation)}</span></div>`,
+                `<div class="xrb-ref-item"><strong class="mono">${escapeHtml(String(r.key ?? ''))}</strong> <span>${escapeHtml(String(r.citation ?? ''))}</span></div>`,
             )
             .join('')
         : `<div class="xrb-ref-item">Shakura &amp; Sunyaev (1973); Novikov &amp; Thorne (1973); Bardeen, Press &amp; Teukolsky (1972); Fabian et al. (1989); Laor (1991); Reynolds (2021); Fender, Belloni &amp; Gallo (2004); Merloni, Heinz &amp; di Matteo (2003); Miller-Jones et al. (2021); Kara et al. (2019).</div>`;
@@ -1124,11 +1375,14 @@ export class XrayBinaryModal {
 
   private drawFeKaPlot(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.fekaCanvas) return;
     const setup = setupHiDpiCanvas(this.fekaCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
     const th = getPlotTheme();
+    const profile = Array.isArray(d.fe_line_profile)
+      ? d.fe_line_profile.filter((p) => isRecord(p) && isFiniteNum(p.energy_kev))
+      : [];
 
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
@@ -1193,58 +1447,79 @@ export class XrayBinaryModal {
     ctx.fillText('Rest 6.40 keV', xRest, padT + 14);
 
     // Reference curves: Schwarzschild (a*=0) & High-spin Kerr (a*=0.98)
-    if (this.showSpinRefs) {
+    if (this.showSpinRefs && profile.length > 0) {
       ctx.save();
       ctx.strokeStyle = th.violet;
       ctx.lineWidth = 1.8;
       ctx.setLineDash([6, 4]);
       ctx.beginPath();
-      d.fe_line_profile.forEach((p, idx) => {
+      let started = false;
+      for (const p of profile) {
+        if (!isFiniteNum(p.flux_schwarzschild_ref)) {
+          started = false;
+          continue;
+        }
         const x = xOf(p.energy_kev);
         const y = yOf(p.flux_schwarzschild_ref);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
 
       ctx.strokeStyle = th.cyan;
       ctx.lineWidth = 1.6;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
-      d.fe_line_profile.forEach((p, idx) => {
+      started = false;
+      for (const p of profile) {
+        if (!isFiniteNum(p.flux_high_spin_ref)) {
+          started = false;
+          continue;
+        }
         const x = xOf(p.energy_kev);
         const y = yOf(p.flux_high_spin_ref);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.restore();
     }
 
     // Active Fe K-alpha filled curve
-    const grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
-    grad.addColorStop(0, th.isLight ? 'rgba(154, 101, 8, 0.28)' : 'rgba(234, 179, 8, 0.34)');
-    grad.addColorStop(1, th.isLight ? 'rgba(154, 101, 8, 0.02)' : 'rgba(234, 179, 8, 0.02)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.moveTo(xOf(d.fe_line_profile[0].energy_kev), yOf(0));
-    for (const p of d.fe_line_profile) {
-      ctx.lineTo(xOf(p.energy_kev), yOf(p.flux_active));
-    }
-    ctx.lineTo(xOf(d.fe_line_profile[d.fe_line_profile.length - 1].energy_kev), yOf(0));
-    ctx.closePath();
-    ctx.fill();
+    const activeProfile = profile.filter((p) => isFiniteNum(p.flux_active));
+    if (activeProfile.length > 0) {
+      const grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
+      grad.addColorStop(0, th.isLight ? 'rgba(154, 101, 8, 0.28)' : 'rgba(234, 179, 8, 0.34)');
+      grad.addColorStop(1, th.isLight ? 'rgba(154, 101, 8, 0.02)' : 'rgba(234, 179, 8, 0.02)');
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(xOf(activeProfile[0].energy_kev), yOf(0));
+      for (const p of activeProfile) {
+        ctx.lineTo(xOf(p.energy_kev), yOf(p.flux_active));
+      }
+      ctx.lineTo(xOf(activeProfile[activeProfile.length - 1].energy_kev), yOf(0));
+      ctx.closePath();
+      ctx.fill();
 
-    ctx.strokeStyle = th.accent;
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    d.fe_line_profile.forEach((p, idx) => {
-      const x = xOf(p.energy_kev);
-      const y = yOf(p.flux_active);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+      ctx.strokeStyle = th.accent;
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      activeProfile.forEach((p, idx) => {
+        const x = xOf(p.energy_kev);
+        const y = yOf(p.flux_active);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
 
     // Red-wing callout label
     ctx.fillStyle = th.rose;
@@ -1253,21 +1528,23 @@ export class XrayBinaryModal {
     ctx.fillText('Gravitational Red Wing (<4.5 keV)', padL + 8, padT + 20);
     ctx.font = `600 10px ${UI_MONO}`;
     ctx.fillText(
-      `Active: ${(d.fe_red_wing_frac_active * 100).toFixed(1)}% vs a*=0: ${(d.fe_red_wing_frac_schwarzschild * 100).toFixed(1)}%`,
+      `Active: ${safeScaledFixed(d.fe_red_wing_frac_active, 100, 1)}% vs a*=0: ${safeScaledFixed(d.fe_red_wing_frac_schwarzschild, 100, 1)}%`,
       padL + 8,
       padT + 35,
     );
 
     // Blue horn marker
-    const xBlue = xOf(d.fe_blue_horn_kev);
-    ctx.fillStyle = th.accent;
-    ctx.beginPath();
-    ctx.arc(xBlue, yOf(1.0), 4.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.font = `600 10px ${UI_MONO}`;
-    ctx.textAlign = xBlue > padL + pw - 95 ? 'right' : 'left';
-    const blueLblX = xBlue > padL + pw - 95 ? xBlue - 8 : xBlue + 8;
-    ctx.fillText(`Blue Horn ${d.fe_blue_horn_kev.toFixed(2)} keV`, blueLblX, yOf(1.0) - 6);
+    if (isFiniteNum(d.fe_blue_horn_kev)) {
+      const xBlue = xOf(d.fe_blue_horn_kev);
+      ctx.fillStyle = th.accent;
+      ctx.beginPath();
+      ctx.arc(xBlue, yOf(1.0), 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.font = `600 10px ${UI_MONO}`;
+      ctx.textAlign = xBlue > padL + pw - 95 ? 'right' : 'left';
+      const blueLblX = xBlue > padL + pw - 95 ? xBlue - 8 : xBlue + 8;
+      ctx.fillText(`Blue Horn ${d.fe_blue_horn_kev.toFixed(2)} keV`, blueLblX, yOf(1.0) - 6);
+    }
 
     // Legend box (top-right inside plot or header bar)
     const legY = 18;
@@ -1288,7 +1565,7 @@ export class XrayBinaryModal {
       ctx.fillText(label, lx + 20, legY);
       lx += ctx.measureText(label).width + 32;
     };
-    drawLegItem(th.accent, `Active (a* = ${d.spin_a.toFixed(2)})`, false);
+    drawLegItem(th.accent, `Active (a* = ${safeFixed(d.spin_a, 2)})`, false);
     if (this.showSpinRefs) {
       drawLegItem(th.cyan, 'Kerr a* = +0.98', true);
       drawLegItem(th.violet, 'Schwarzschild a* = 0', true);
@@ -1334,11 +1611,14 @@ export class XrayBinaryModal {
 
   private drawKerrSpinPlot(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.kerrCanvas) return;
     const setup = setupHiDpiCanvas(this.kerrCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
     const th = getPlotTheme();
+    const spinCurve = Array.isArray(d.kerr_spin_curve)
+      ? d.kerr_spin_curve.filter((p) => isRecord(p) && isFiniteNum(p.spin_a))
+      : [];
 
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
@@ -1375,82 +1655,109 @@ export class XrayBinaryModal {
       ctx.stroke();
     }
 
-    // Event Horizon shaded forbidden interior
-    ctx.fillStyle = th.isLight ? 'rgba(17, 19, 24, 0.10)' : 'rgba(148, 163, 184, 0.14)';
-    ctx.beginPath();
-    ctx.moveTo(xOf(-0.998), yOfR(0));
-    for (const p of d.kerr_spin_curve) {
-      ctx.lineTo(xOf(p.spin_a), yOfR(p.r_horizon_rg));
-    }
-    ctx.lineTo(xOf(0.998), yOfR(0));
-    ctx.closePath();
-    ctx.fill();
+    const horizonPts = spinCurve.filter((p) => isFiniteNum(p.r_horizon_rg));
+    if (horizonPts.length > 0) {
+      // Event Horizon shaded forbidden interior
+      ctx.fillStyle = th.isLight ? 'rgba(17, 19, 24, 0.10)' : 'rgba(148, 163, 184, 0.14)';
+      ctx.beginPath();
+      ctx.moveTo(xOf(horizonPts[0].spin_a), yOfR(0));
+      for (const p of horizonPts) {
+        ctx.lineTo(xOf(p.spin_a), yOfR(p.r_horizon_rg));
+      }
+      ctx.lineTo(xOf(horizonPts[horizonPts.length - 1].spin_a), yOfR(0));
+      ctx.closePath();
+      ctx.fill();
 
-    // Horizon line
-    ctx.strokeStyle = th.slate;
-    ctx.lineWidth = 1.6;
-    ctx.setLineDash([4, 3]);
-    ctx.beginPath();
-    d.kerr_spin_curve.forEach((p, i) => {
-      const x = xOf(p.spin_a);
-      const y = yOfR(p.r_horizon_rg);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-    ctx.setLineDash([]);
+      // Horizon line
+      ctx.strokeStyle = th.slate;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      horizonPts.forEach((p, i) => {
+        const x = xOf(p.spin_a);
+        const y = yOfR(p.r_horizon_rg);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
 
     // r_ISCO(a*) curve
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    d.kerr_spin_curve.forEach((p, i) => {
+    let started = false;
+    for (const p of spinCurve) {
+      if (!isFiniteNum(p.r_isco_rg)) {
+        started = false;
+        continue;
+      }
       const x = xOf(p.spin_a);
       const y = yOfR(p.r_isco_rg);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Radiative efficiency eta(a*) curve
     ctx.strokeStyle = th.emerald;
     ctx.lineWidth = 2.4;
     ctx.beginPath();
-    d.kerr_spin_curve.forEach((p, i) => {
+    started = false;
+    for (const p of spinCurve) {
+      if (!isFiniteNum(p.eta_efficiency)) {
+        started = false;
+        continue;
+      }
       const x = xOf(p.spin_a);
       const y = yOfEta(p.eta_efficiency * 100.0);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Active spin vertical guide + highlight dots
-    const xAct = xOf(d.spin_a);
-    ctx.save();
-    ctx.strokeStyle = th.accent;
-    ctx.setLineDash([3, 3]);
-    ctx.lineWidth = 1.4;
-    ctx.beginPath();
-    ctx.moveTo(xAct, padT);
-    ctx.lineTo(xAct, padT + ph);
-    ctx.stroke();
-    ctx.restore();
+    if (isFiniteNum(d.spin_a)) {
+      const xAct = xOf(d.spin_a);
+      ctx.save();
+      ctx.strokeStyle = th.accent;
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(xAct, padT);
+      ctx.lineTo(xAct, padT + ph);
+      ctx.stroke();
+      ctx.restore();
 
-    const yActR = yOfR(d.r_isco_rg);
-    const yActEta = yOfEta(d.eta_efficiency * 100.0);
-    ctx.fillStyle = th.cyan;
-    ctx.beginPath();
-    ctx.arc(xAct, yActR, 5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = th.bg;
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
+      if (isFiniteNum(d.r_isco_rg)) {
+        ctx.fillStyle = th.cyan;
+        ctx.beginPath();
+        ctx.arc(xAct, yOfR(d.r_isco_rg), 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = th.bg;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
 
-    ctx.fillStyle = th.emerald;
-    ctx.beginPath();
-    ctx.arc(xAct, yActEta, 5, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
+      if (isFiniteNum(d.eta_efficiency)) {
+        ctx.fillStyle = th.emerald;
+        ctx.beginPath();
+        ctx.arc(xAct, yOfEta(d.eta_efficiency * 100.0), 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = th.bg;
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      }
+    }
 
     // Schwarzschild anchor label (a*=0, r_ISCO=6.0)
     const x0 = xOf(0.0);
@@ -1539,7 +1846,9 @@ export class XrayBinaryModal {
 
   private drawSedPlot(): void {
     const d = this.data;
-    if (!d || d.sed.length === 0) return;
+    if (!d || !this.sedCanvas || !Array.isArray(d.sed)) return;
+    const sedPts = d.sed.filter((p) => isRecord(p) && isFiniteNum(p.energy_kev) && p.energy_kev > 0);
+    if (sedPts.length === 0) return;
     const setup = setupHiDpiCanvas(this.sedCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1559,10 +1868,15 @@ export class XrayBinaryModal {
     const logEmax = Math.log10(200.0);
 
     let maxLogF = -20;
-    for (const p of d.sed) {
-      const top = Math.max(p.ef_e_total_unabs, p.ef_e_total_abs, 1e-22);
-      maxLogF = Math.max(maxLogF, Math.log10(top));
+    for (const p of sedPts) {
+      const unabs = isFiniteNum(p.ef_e_total_unabs) ? p.ef_e_total_unabs : 0;
+      const abs = isFiniteNum(p.ef_e_total_abs) ? p.ef_e_total_abs : 0;
+      const top = Math.max(unabs, abs, 1e-22);
+      if (Number.isFinite(top) && top > 0) {
+        maxLogF = Math.max(maxLogF, Math.log10(top));
+      }
     }
+    if (!Number.isFinite(maxLogF)) maxLogF = -10;
     const yTop = Math.ceil(maxLogF + 0.35);
     const yBot = yTop - 3.6;
 
@@ -1625,13 +1939,17 @@ export class XrayBinaryModal {
       if (dashed) ctx.setLineDash([5, 4]);
       ctx.beginPath();
       let started = false;
-      for (const p of d.sed) {
+      for (const p of sedPts) {
         const val = getter(p);
-        if (val <= 1e-25) {
+        if (!isFiniteNum(val) || val <= 1e-25) {
           started = false;
           continue;
         }
         const lf = Math.log10(val);
+        if (!Number.isFinite(lf)) {
+          started = false;
+          continue;
+        }
         const x = xOf(p.energy_kev);
         const y = yOf(Math.max(yBot - 0.5, lf));
         if (!started) {
@@ -1723,7 +2041,11 @@ export class XrayBinaryModal {
 
   private drawRadialPlot(): void {
     const d = this.data;
-    if (!d || d.disk_radial_profile.length === 0) return;
+    if (!d || !this.radialCanvas || !Array.isArray(d.disk_radial_profile)) return;
+    const radialPts = d.disk_radial_profile.filter(
+      (p) => isRecord(p) && isFiniteNum(p.r_rg) && p.r_rg > 0,
+    );
+    if (radialPts.length === 0) return;
     const setup = setupHiDpiCanvas(this.radialCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1739,16 +2061,20 @@ export class XrayBinaryModal {
     const pw = Math.max(80, w - padL - padR);
     const ph = Math.max(80, h - padT - padB);
 
-    const rMin = d.disk_radial_profile[0].r_rg;
-    const rMax = d.disk_radial_profile[d.disk_radial_profile.length - 1].r_rg;
-    const logRmin = Math.log10(Math.max(1.0, rMin * 0.9));
-    const logRmax = Math.log10(rMax);
-
+    let rMin = Infinity;
+    let rMax = -Infinity;
     let maxKt = 0.2;
-    for (const p of d.disk_radial_profile) maxKt = Math.max(maxKt, p.kt_col_kev);
+    for (const p of radialPts) {
+      if (p.r_rg < rMin) rMin = p.r_rg;
+      if (p.r_rg > rMax) rMax = p.r_rg;
+      if (isFiniteNum(p.kt_col_kev) && p.kt_col_kev > maxKt) maxKt = p.kt_col_kev;
+    }
+    const logRmin = Math.log10(Math.max(1.0, rMin * 0.9));
+    const logRmaxRaw = Math.log10(Math.max(rMax, rMin * 1.1));
+    const logRmax = logRmaxRaw > logRmin ? logRmaxRaw : logRmin + 1.0;
     const ktTop = Math.max(0.5, Math.ceil(maxKt * 1.2 * 5) / 5);
 
-    const xOf = (r: number) => padL + ((Math.log10(r) - logRmin) / (logRmax - logRmin)) * pw;
+    const xOf = (r: number) => padL + ((Math.log10(Math.max(1e-3, r)) - logRmin) / (logRmax - logRmin)) * pw;
     const yOfT = (kt: number) => padT + ph - (kt / ktTop) * ph;
     const yOfLogEm = (logEm: number) => padT + ph - ((logEm + 6.0) / 6.2) * ph;
 
@@ -1785,12 +2111,21 @@ export class XrayBinaryModal {
     ctx.lineWidth = 2.0;
     ctx.setLineDash([5, 3]);
     ctx.beginPath();
-    d.disk_radial_profile.forEach((p, i) => {
+    let started = false;
+    for (const p of radialPts) {
+      if (!isFiniteNum(p.emissivity_norm)) {
+        started = false;
+        continue;
+      }
       const x = xOf(p.r_rg);
       const y = yOfLogEm(Math.max(-6.0, Math.log10(Math.max(1e-8, p.emissivity_norm))));
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
     ctx.setLineDash([]);
 
@@ -1798,40 +2133,60 @@ export class XrayBinaryModal {
     ctx.strokeStyle = th.teal;
     ctx.lineWidth = 1.7;
     ctx.beginPath();
-    d.disk_radial_profile.forEach((p, i) => {
+    started = false;
+    for (const p of radialPts) {
+      if (!isFiniteNum(p.kt_eff_kev)) {
+        started = false;
+        continue;
+      }
       const x = xOf(p.r_rg);
       const y = yOfT(p.kt_eff_kev);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Color-corrected temperature kT_col
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 2.5;
     ctx.beginPath();
-    d.disk_radial_profile.forEach((p, i) => {
+    started = false;
+    for (const p of radialPts) {
+      if (!isFiniteNum(p.kt_col_kev)) {
+        started = false;
+        continue;
+      }
       const x = xOf(p.r_rg);
       const y = yOfT(p.kt_col_kev);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!started) {
+        ctx.moveTo(x, y);
+        started = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Inner edge vertical marker
-    const xIn = xOf(d.r_in_rg);
-    ctx.strokeStyle = th.accent;
-    ctx.setLineDash([3, 3]);
-    ctx.lineWidth = 1.3;
-    ctx.beginPath();
-    ctx.moveTo(xIn, padT);
-    ctx.lineTo(xIn, padT + ph);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = th.accent;
-    ctx.font = `600 9.5px ${UI_MONO}`;
-    ctx.textAlign = 'left';
-    ctx.fillText(`r(in) = ${d.r_in_rg.toFixed(2)} rg`, xIn + 5, padT + 15);
+    if (isFiniteNum(d.r_in_rg) && d.r_in_rg > 0) {
+      const xIn = xOf(d.r_in_rg);
+      ctx.strokeStyle = th.accent;
+      ctx.setLineDash([3, 3]);
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(xIn, padT);
+      ctx.lineTo(xIn, padT + ph);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = th.accent;
+      ctx.font = `600 9.5px ${UI_MONO}`;
+      ctx.textAlign = 'left';
+      ctx.fillText(`r(in) = ${d.r_in_rg.toFixed(2)} rg`, xIn + 5, padT + 15);
+    }
 
     ctx.restore();
 
@@ -1908,7 +2263,11 @@ export class XrayBinaryModal {
 
   private drawHidPlot(): void {
     const d = this.data;
-    if (!d || d.hid_track.length === 0) return;
+    if (!d || !this.hidCanvas || !Array.isArray(d.hid_track)) return;
+    const track = d.hid_track.filter(
+      (pt) => isRecord(pt) && isFiniteNum(pt.hardness_ratio) && isFiniteNum(pt.edd_2_10),
+    );
+    if (track.length === 0) return;
     const setup = setupHiDpiCanvas(this.hidCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
@@ -1938,8 +2297,12 @@ export class XrayBinaryModal {
     ctx.fillStyle = th.panelBg;
     ctx.fillRect(padL, padT, pw, ph);
 
-    // Jet Line shading (HR = 0.42)
-    const xJet = xOf(0.42);
+    // Jet Line shading (HR = 0.42 default)
+    const jetHr =
+      isFiniteNum(this.benchmarks?.hid_jet_line_hr) && this.benchmarks!.hid_jet_line_hr > 0
+        ? this.benchmarks!.hid_jet_line_hr
+        : 0.42;
+    const xJet = xOf(jetHr);
     ctx.fillStyle = th.isLight ? 'rgba(194, 65, 12, 0.06)' : 'rgba(251, 146, 60, 0.08)';
     ctx.fillRect(xJet, padT, padL + pw - xJet, ph);
     ctx.fillStyle = th.isLight ? 'rgba(3, 105, 161, 0.05)' : 'rgba(56, 189, 248, 0.06)';
@@ -1977,7 +2340,7 @@ export class XrayBinaryModal {
     ctx.fillStyle = th.rose;
     ctx.font = `700 10px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('JET LINE (HR = 0.42)', xJet, padT + 14);
+    ctx.fillText(`JET LINE (HR = ${jetHr.toFixed(2)})`, xJet, padT + 14);
 
     ctx.fillStyle = th.cyan;
     ctx.font = `600 9.5px ${UI_SANS}`;
@@ -1992,7 +2355,7 @@ export class XrayBinaryModal {
     ctx.strokeStyle = th.textSec;
     ctx.lineWidth = 2.2;
     ctx.beginPath();
-    d.hid_track.forEach((pt, idx) => {
+    track.forEach((pt, idx) => {
       const x = xOf(pt.hardness_ratio);
       const y = yOfEdd(Math.log10(Math.max(1e-5, pt.edd_2_10)));
       if (idx === 0) ctx.moveTo(x, y);
@@ -2003,13 +2366,14 @@ export class XrayBinaryModal {
     // Directional arrowheads along counter-clockwise Q-track
     const arrowIndices = [10, 26, 44, 62];
     for (const idx of arrowIndices) {
-      if (idx + 1 >= d.hid_track.length) continue;
-      const p0 = d.hid_track[idx];
-      const p1 = d.hid_track[idx + 1];
+      if (idx + 1 >= track.length) continue;
+      const p0 = track[idx];
+      const p1 = track[idx + 1];
       const x0 = xOf(p0.hardness_ratio);
       const y0 = yOfEdd(Math.log10(Math.max(1e-5, p0.edd_2_10)));
       const x1 = xOf(p1.hardness_ratio);
       const y1 = yOfEdd(Math.log10(Math.max(1e-5, p1.edd_2_10)));
+      if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) continue;
       const ang = Math.atan2(y1 - y0, x1 - x0);
       ctx.fillStyle = th.textSec;
       ctx.beginPath();
@@ -2031,28 +2395,33 @@ export class XrayBinaryModal {
     ctx.fillText('Quiescent', xOf(0.95), yOfEdd(-3.55));
 
     // Active source state marker
-    const lEddRatio = Math.max(1e-4, Math.pow(10, d.log10_lx_2_10) / d.l_edd_erg_s);
-    const xAct = xOf(Math.min(1.55, Math.max(0.045, d.hardness_ratio)));
-    const yAct = yOfEdd(Math.min(eddMax - 0.08, Math.max(eddMin + 0.08, Math.log10(lEddRatio))));
+    if (isFiniteNum(d.log10_lx_2_10) && isFiniteNum(d.l_edd_erg_s) && d.l_edd_erg_s > 0 && isFiniteNum(d.hardness_ratio)) {
+      const lEddRatio = Math.max(1e-4, Math.pow(10, d.log10_lx_2_10) / d.l_edd_erg_s);
+      if (Number.isFinite(lEddRatio) && lEddRatio > 0) {
+        const xAct = xOf(Math.min(1.55, Math.max(0.045, d.hardness_ratio)));
+        const yAct = yOfEdd(Math.min(eddMax - 0.08, Math.max(eddMin + 0.08, Math.log10(lEddRatio))));
 
-    ctx.fillStyle = th.isLight ? 'rgba(154, 101, 8, 0.22)' : 'rgba(234, 179, 8, 0.28)';
-    ctx.beginPath();
-    ctx.arc(xAct, yAct, 12, 0, Math.PI * 2);
-    ctx.fill();
+        ctx.fillStyle = th.isLight ? 'rgba(154, 101, 8, 0.22)' : 'rgba(234, 179, 8, 0.28)';
+        ctx.beginPath();
+        ctx.arc(xAct, yAct, 12, 0, Math.PI * 2);
+        ctx.fill();
 
-    ctx.fillStyle = th.accent;
-    ctx.beginPath();
-    ctx.arc(xAct, yAct, 6, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = th.bg;
-    ctx.lineWidth = 1.8;
-    ctx.stroke();
+        ctx.fillStyle = th.accent;
+        ctx.beginPath();
+        ctx.arc(xAct, yAct, 6, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = th.bg;
+        ctx.lineWidth = 1.8;
+        ctx.stroke();
 
-    ctx.fillStyle = th.text;
-    ctx.font = `700 10px ${UI_SANS}`;
-    ctx.textAlign = xAct > padL + pw * 0.65 ? 'right' : 'left';
-    const lblX = xAct > padL + pw * 0.65 ? xAct - 12 : xAct + 12;
-    ctx.fillText(`${d.preset_name.split(' (')[0]} (${d.spectral_state})`, lblX, yAct - 4);
+        ctx.fillStyle = th.text;
+        ctx.font = `700 10px ${UI_SANS}`;
+        ctx.textAlign = xAct > padL + pw * 0.65 ? 'right' : 'left';
+        const lblX = xAct > padL + pw * 0.65 ? xAct - 12 : xAct + 12;
+        const shortName = String(d.preset_name ?? '').split(' (')[0] || 'Active';
+        ctx.fillText(`${shortName} (${String(d.spectral_state ?? '—')})`, lblX, yAct - 4);
+      }
+    }
 
     // Frame & Ticks
     ctx.strokeStyle = th.border;
@@ -2093,11 +2462,16 @@ export class XrayBinaryModal {
 
   private drawFundamentalPlanePlot(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.fpCanvas) return;
     const setup = setupHiDpiCanvas(this.fpCanvas);
     if (!setup) return;
     const { ctx, w, h } = setup;
     const th = getPlotTheme();
+    const anchors = Array.isArray(d.fundamental_plane_anchors)
+      ? d.fundamental_plane_anchors.filter(
+          (a) => isRecord(a) && isFiniteNum(a.fp_x_combo) && isFiniteNum(a.log10_lr_erg_s),
+        )
+      : [];
 
     ctx.fillStyle = th.bg;
     ctx.fillRect(0, 0, w, h);
@@ -2165,10 +2539,10 @@ export class XrayBinaryModal {
       return th.violet;
     };
 
-    for (const a of d.fundamental_plane_anchors) {
+    for (const a of anchors) {
       const x = xOf(a.fp_x_combo);
       const y = yOf(a.log10_lr_erg_s);
-      ctx.fillStyle = classColor(a.class_name);
+      ctx.fillStyle = classColor(String(a.class_name ?? ''));
       ctx.beginPath();
       ctx.arc(x, y, 4.3, 0, Math.PI * 2);
       ctx.fill();
@@ -2177,49 +2551,51 @@ export class XrayBinaryModal {
       ctx.stroke();
 
       // Clean non-overlapping label subset for iconic anchors
-      if (['cyg_x1', 'v404_cyg', 'hlx1', 'sgr_a', 'm87', 'cen_a'].includes(a.id)) {
+      if (['cyg_x1', 'v404_cyg', 'hlx1', 'sgr_a', 'm87', 'cen_a'].includes(String(a.id ?? ''))) {
         ctx.fillStyle = th.textSec;
         ctx.font = `600 9.5px ${UI_SANS}`;
         const alignRight = a.id === 'm87' || a.id === 'cen_a';
         ctx.textAlign = alignRight ? 'right' : 'left';
         const dx = alignRight ? -7 : 8;
         const dy = a.id === 'sgr_a' ? -6 : a.id === 'cyg_x1' ? 11 : 3;
-        ctx.fillText(a.name, x + dx, y + dy);
+        ctx.fillText(String(a.name ?? ''), x + dx, y + dy);
       }
     }
 
     // Active BHXRB point (and quenched arrow if in soft state)
-    const xAct = xOf(d.fp_x_combo);
-    const yFp = yOf(d.log10_lr_fp_5ghz);
-    const yState = yOf(d.log10_lr_state_5ghz);
+    if (isFiniteNum(d.fp_x_combo) && isFiniteNum(d.log10_lr_state_5ghz)) {
+      const xAct = xOf(d.fp_x_combo);
+      const yState = yOf(d.log10_lr_state_5ghz);
 
-    if (Math.abs(d.log10_lr_state_5ghz - d.log10_lr_fp_5ghz) > 0.3) {
-      ctx.strokeStyle = th.accent;
-      ctx.lineWidth = 1.6;
-      ctx.setLineDash([3, 3]);
+      if (isFiniteNum(d.log10_lr_fp_5ghz) && Math.abs(d.log10_lr_state_5ghz - d.log10_lr_fp_5ghz) > 0.3) {
+        const yFp = yOf(d.log10_lr_fp_5ghz);
+        ctx.strokeStyle = th.accent;
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(xAct, yFp);
+        ctx.lineTo(xAct, yState);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      ctx.fillStyle = th.accent;
       ctx.beginPath();
-      ctx.moveTo(xAct, yFp);
-      ctx.lineTo(xAct, yState);
+      ctx.arc(xAct, yState, 6.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = th.bg;
+      ctx.lineWidth = 1.8;
       ctx.stroke();
-      ctx.setLineDash([]);
+
+      ctx.fillStyle = th.accent;
+      ctx.font = `700 10px ${UI_SANS}`;
+      ctx.textAlign = 'right';
+      ctx.fillText(
+        `Active (${safeFixed(d.m_bh_msun, 1)} M☉)`,
+        xAct - 10,
+        yState - 6,
+      );
     }
-
-    ctx.fillStyle = th.accent;
-    ctx.beginPath();
-    ctx.arc(xAct, yState, 6.2, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = th.bg;
-    ctx.lineWidth = 1.8;
-    ctx.stroke();
-
-    ctx.fillStyle = th.accent;
-    ctx.font = `700 10px ${UI_SANS}`;
-    ctx.textAlign = 'right';
-    ctx.fillText(
-      `Active (${d.m_bh_msun.toFixed(1)} M☉)`,
-      xAct - 10,
-      yState - 6,
-    );
 
     ctx.restore();
 

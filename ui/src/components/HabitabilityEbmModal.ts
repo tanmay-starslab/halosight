@@ -11,6 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { renderSkeletonCardStack, renderSkeletonLines } from '../lib/skeletonMarkup';
+import { safeFixed } from '../utils/safeFormat';
 export type HabitabilityTabId = 'hz' | 'snowball' | 'seasonal' | 'benchmarks';
 export type HabitabilityPresetId =
   | 'earth_modern'
@@ -233,11 +234,20 @@ export interface HabitabilityEbmModalOptions {
   onClose?: () => void;
 }
 function prepCanvas(
-  canvas: HTMLCanvasElement,
+  canvas: HTMLCanvasElement | null | undefined,
 ): { ctx: CanvasRenderingContext2D; w: number; h: number } | null {
+  if (!canvas) return null;
   const rect = canvas.getBoundingClientRect();
-  if (rect.width < 12 || rect.height < 12) return null;
-  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(rect.height) ||
+    rect.width < 12 ||
+    rect.height < 12
+  ) {
+    return null;
+  }
+  const rawDpr = window.devicePixelRatio;
+  const dpr = Number.isFinite(rawDpr) && rawDpr > 0 ? Math.min(rawDpr, 2) : 1;
   const pw = Math.round(rect.width * dpr);
   const ph = Math.round(rect.height * dpr);
   if (canvas.width !== pw || canvas.height !== ph) {
@@ -353,6 +363,7 @@ function drawLegendBox(
 }
 
 function fmtSuperExp(exp: number): string {
+  if (!Number.isFinite(exp)) return '--';
   const map: Record<string, string> = {
     '-': '\u207b',
     '0': '\u2070',
@@ -373,7 +384,7 @@ function fmtSuperExp(exp: number): string {
 }
 
 function fmtTauLock(tauGyr: number): string {
-  if (!Number.isFinite(tauGyr)) return 'N/A';
+  if (!Number.isFinite(tauGyr) || tauGyr < 0) return 'N/A';
   if (tauGyr < 1e-3) return `${(tauGyr * 1e6).toFixed(1)} kyr`;
   if (tauGyr < 1.0) return `${(tauGyr * 1000.0).toFixed(tauGyr < 0.01 ? 2 : 1)} Myr`;
   if (tauGyr < 100.0) return `${tauGyr.toFixed(2)} Gyr`;
@@ -381,9 +392,54 @@ function fmtTauLock(tauGyr: number): string {
 }
 
 function fmtPco2(bar: number): string {
+  if (!Number.isFinite(bar) || bar <= 0) return '--';
   if (bar < 0.005) return `${Math.round(bar * 1e6)} ppm`;
   if (bar < 0.1) return `${(bar * 1000).toFixed(1)} mbar`;
   return `${bar.toFixed(2)} bar`;
+}
+
+function clampFinite(value: number, min: number, max: number, fallback: number): number {
+  if (!Number.isFinite(value)) return fallback;
+  return Math.min(max, Math.max(min, value));
+}
+
+function formatErrorMessage(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  let cleaned = '';
+  for (let i = 0; i < raw.length; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code >= 0x20 && code !== 0x7f) cleaned += raw[i];
+  }
+  const trimmed = cleaned.trim();
+  if (!trimmed) return 'Request failed';
+  return trimmed.length > 180 ? `${trimmed.slice(0, 177)}...` : trimmed;
+}
+
+function isAbortError(err: unknown): boolean {
+  return (
+    typeof err === 'object' &&
+    err !== null &&
+    (err as { name?: unknown }).name === 'AbortError'
+  );
+}
+
+const PARAM_BOUNDS: Readonly<Record<string, readonly [number, number]>> = {
+  tEff: [2500, 7200],
+  logL: [-3.5, 1.0],
+  logA: [-1.7, 0.4],
+  obliquity: [0, 90],
+  ecc: [0, 0.4],
+  logPco2: [-4.0, 1.0],
+  diffusion: [0.1, 1.2],
+  tidalQ: [10, 500],
+};
+
+function isHabTabId(value: string | undefined): value is HabitabilityTabId {
+  return value === 'hz' || value === 'snowball' || value === 'seasonal' || value === 'benchmarks';
+}
+
+function isHabPresetId(value: string | undefined): value is HabitabilityPresetId {
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(PRESET_DEFAULTS, value);
 }
 
 function climateTempColor(tempK: number): [number, number, number] {
@@ -398,7 +454,7 @@ function climateTempColor(tempK: number): [number, number, number] {
     [332, [235, 108, 52]],
     [365, [178, 28, 56]],
   ];
-  if (tempK <= stops[0][0]) return stops[0][1];
+  if (!Number.isFinite(tempK) || tempK <= stops[0][0]) return stops[0][1];
   const last = stops[stops.length - 1];
   if (tempK >= last[0]) return last[1];
   for (let i = 0; i < stops.length - 1; i++) {
@@ -560,6 +616,9 @@ export class HabitabilityEbmModal {
   private resizeObserver: ResizeObserver | null = null;
   private abortCtrl: AbortController | null = null;
   private benchAbortCtrl: AbortController | null = null;
+  private exportAbortCtrl: AbortController | null = null;
+  private drawRafId: number | null = null;
+  private resizeRafId: number | null = null;
   private unsubStore: (() => void) | null = null;
 
   constructor(private opts: HabitabilityEbmModalOptions = {}) {
@@ -570,7 +629,7 @@ export class HabitabilityEbmModal {
     this.bindEvents();
 
     this.unsubStore = store.subscribe((_state, changed) => {
-      if (this.openFlag && changed.has('theme')) {
+      if (this.openFlag && (changed.has('theme') || changed.has('colorblindSafe'))) {
         this.renderActiveTabVisuals();
       }
     });
@@ -581,18 +640,18 @@ export class HabitabilityEbmModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     if (this.openFlag) return;
     this.openFlag = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     if (!this.benchmarks) {
       void this.loadBenchmarks();
     }
     void this.fetchAnalysis();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -623,24 +682,45 @@ export class HabitabilityEbmModal {
     this.destroy();
   }
 
+  private scheduleDraw(): void {
+    if (this.drawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawRafId);
+      this.drawRafId = null;
+    }
+    if (typeof requestAnimationFrame !== 'function') {
+      this.renderActiveTabVisuals();
+      return;
+    }
+    this.drawRafId = requestAnimationFrame(() => {
+      this.drawRafId = null;
+      this.renderActiveTabVisuals();
+    });
+  }
+
   private cancelPendingRequests(): void {
     if (this.fetchTimer !== null) {
       window.clearTimeout(this.fetchTimer);
       this.fetchTimer = null;
     }
+    if (this.drawRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.drawRafId);
+      this.drawRafId = null;
+    }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.benchAbortCtrl?.abort();
     this.benchAbortCtrl = null;
+    this.exportAbortCtrl?.abort();
+    this.exportAbortCtrl = null;
     this.reqSeq += 1;
   }
 
   private render(): void {
     this.el.innerHTML = `
-      <div class="hab-card" role="dialog" aria-modal="true" aria-label="Habitable Zones, 1D Climate EBM and Snowball Lab">
+      <div class="hab-card" role="dialog" aria-modal="true" aria-label="Habitable Zones, 1D Climate EBM and Snowball Lab" tabindex="-1">
         <div class="hab-header">
           <div class="hab-header-left">
-            <span class="hab-header-icon">${iconSvg('star', 14)}</span>
+            <span class="hab-header-icon" aria-hidden="true">${iconSvg('star', 14)}</span>
             <h2 class="hab-title">Habitable Zones, 1D Climate EBM &amp; Snowball Lab</h2>
             <span class="hab-status mono" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
@@ -666,22 +746,22 @@ export class HabitabilityEbmModal {
         </div>
 
         <div class="hab-tabs" role="tablist" aria-label="Planetary Habitability and Climate Views">
-          <button class="hab-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-cursor="pointer" data-tab="hz">
+          <button id="hab-tab-hz" class="hab-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" aria-controls="hab-panel-hz" data-cursor="pointer" data-tab="hz">
             1. Kopparapu+13 Habitable Zone &amp; Planets
           </button>
-          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="snowball">
+          <button id="hab-tab-snowball" class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="hab-panel-snowball" data-cursor="pointer" data-tab="snowball">
             2. Snowball Earth Hysteresis &amp; Bifurcation
           </button>
-          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="seasonal">
+          <button id="hab-tab-seasonal" class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="hab-panel-seasonal" data-cursor="pointer" data-tab="seasonal">
             3. Seasonal Obliquity &amp; Tidal-Locking Map
           </button>
-          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-cursor="pointer" data-tab="benchmarks">
+          <button id="hab-tab-benchmarks" class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" aria-controls="hab-panel-benchmarks" data-cursor="pointer" data-tab="benchmarks">
             4. Habitability Benchmarks &amp; ESI Scorecard
           </button>
         </div>
 
         <div class="hab-body">
-          <aside class="hab-sidebar">
+          <aside class="hab-sidebar" aria-label="Host Star, Orbital, and Climate Parameters">
             <div class="hab-section-head">Host Star &amp; Orbital Geometry</div>
 
             <div class="hab-slider-row">
@@ -783,7 +863,7 @@ export class HabitabilityEbmModal {
           <main class="hab-main">
             <div class="hab-kpi-strip" data-slot="kpi-strip"></div>
 
-            <section class="hab-panel active" data-panel="hz">
+            <section id="hab-panel-hz" class="hab-panel active" role="tabpanel" aria-labelledby="hab-tab-hz" data-panel="hz">
               <div class="hab-grid-2">
                 <div class="hab-canvas-card">
                   <div class="hab-card-head">
@@ -806,7 +886,7 @@ export class HabitabilityEbmModal {
               </div>
             </section>
 
-            <section class="hab-panel" data-panel="snowball">
+            <section id="hab-panel-snowball" class="hab-panel" role="tabpanel" aria-labelledby="hab-tab-snowball" data-panel="snowball">
               <div class="hab-grid-2">
                 <div class="hab-canvas-card">
                   <div class="hab-card-head">
@@ -829,7 +909,7 @@ export class HabitabilityEbmModal {
               </div>
             </section>
 
-            <section class="hab-panel" data-panel="seasonal">
+            <section id="hab-panel-seasonal" class="hab-panel" role="tabpanel" aria-labelledby="hab-tab-seasonal" data-panel="seasonal">
               <div class="hab-grid-2">
                 <div class="hab-canvas-card">
                   <div class="hab-card-head">
@@ -852,7 +932,7 @@ export class HabitabilityEbmModal {
               </div>
             </section>
 
-            <section class="hab-panel" data-panel="benchmarks">
+            <section id="hab-panel-benchmarks" class="hab-panel" role="tabpanel" aria-labelledby="hab-tab-benchmarks" data-panel="benchmarks">
               <div class="hab-table-card">
                 <div class="hab-card-head">
                   <span class="hab-card-title">Curated Habitable-Zone Exoplanets &amp; Earth Similarity Index (Click Row to Load)</span>
@@ -954,35 +1034,43 @@ export class HabitabilityEbmModal {
       .querySelector('[data-action="export-bibtex"]')
       ?.addEventListener('click', () => void this.handleExport('bibtex'));
 
-    this.presetSelect.addEventListener('change', () => {
-      this.applyPreset(this.presetSelect.value as HabitabilityPresetId);
+    this.presetSelect?.addEventListener('change', () => {
+      const next = this.presetSelect.value;
+      if (!isHabPresetId(next)) return;
+      this.applyPreset(next);
       this.scheduleFetch(0);
     });
 
-    this.startStateSelect.addEventListener('change', () => {
-      this.startState = this.startStateSelect.value as EbmStartStateId;
+    this.startStateSelect?.addEventListener('change', () => {
+      const next = this.startStateSelect.value;
+      if (next !== 'warm' && next !== 'cold') return;
+      this.startState = next;
       this.scheduleFetch(0);
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('.hab-tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const tab = btn.dataset.tab as HabitabilityTabId;
-        if (!tab || tab === this.activeTab) return;
+        const tab = btn.dataset.tab;
+        if (!isHabTabId(tab) || tab === this.activeTab) return;
         this.activeTab = tab;
         syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.hab-tab-btn')), (b) => b.dataset.tab === tab);
         this.el.querySelectorAll<HTMLElement>('.hab-panel').forEach((p) => {
           p.classList.toggle('active', p.dataset.panel === tab);
         });
         uisfx.play('click');
-        window.requestAnimationFrame(() => this.renderActiveTabVisuals());
+        this.scheduleDraw();
       });
     });
 
     this.el.querySelectorAll<HTMLInputElement>('input[data-param]').forEach((inp) => {
       inp.addEventListener('input', () => {
         const p = inp.dataset.param;
-        const v = Number(inp.value);
-        if (!Number.isFinite(v)) return;
+        if (!p) return;
+        const raw = Number(inp.value);
+        if (!Number.isFinite(raw)) return;
+        const bounds = PARAM_BOUNDS[p];
+        const v = bounds ? clampFinite(raw, bounds[0], bounds[1], bounds[0]) : raw;
+        if (v !== raw) inp.value = String(v);
         if (p === 'tEff') this.tEffK = v;
         else if (p === 'logL') this.logLStar = v;
         else if (p === 'logA') this.logAxisAu = v;
@@ -1008,8 +1096,9 @@ export class HabitabilityEbmModal {
   }
 
   private applyPreset(presetId: HabitabilityPresetId): void {
-    this.preset = presetId;
-    const p = PRESET_DEFAULTS[presetId] ?? PRESET_DEFAULTS.earth_modern;
+    const safeId: HabitabilityPresetId = isHabPresetId(presetId) ? presetId : 'earth_modern';
+    this.preset = safeId;
+    const p = PRESET_DEFAULTS[safeId];
     this.tEffK = p.t_eff_k;
     this.logLStar = Math.log10(Math.max(p.l_star_lsun, 1e-5));
     this.mStarMsun = p.m_star_msun;
@@ -1022,8 +1111,8 @@ export class HabitabilityEbmModal {
     this.diffusionD = p.diffusion_w_m2_k;
     this.tidalQ = p.tidal_q;
     this.startState = 'warm';
-    this.presetSelect.value = presetId;
-    this.startStateSelect.value = 'warm';
+    if (this.presetSelect) this.presetSelect.value = safeId;
+    if (this.startStateSelect) this.startStateSelect.value = 'warm';
     this.syncSlidersFromState();
   }
 
@@ -1061,20 +1150,23 @@ export class HabitabilityEbmModal {
   }
 
   private buildRequestPayload(): Record<string, unknown> {
+    const safeLogL = clampFinite(this.logLStar, -3.5, 1.0, 0.0);
+    const safeLogA = clampFinite(this.logAxisAu, -1.7, 0.4, 0.0);
+    const safeLogPco2 = clampFinite(this.logPco2Bar, -4.0, 1.0, Math.log10(0.0004));
     return {
-      preset: this.preset,
-      t_eff_k: this.tEffK,
-      l_star_lsun: Math.pow(10, this.logLStar),
-      m_star_msun: this.mStarMsun,
-      semi_major_axis_au: Math.pow(10, this.logAxisAu),
-      eccentricity: this.eccentricity,
-      obliquity_deg: this.obliquityDeg,
-      planet_mass_mearth: this.planetMass,
-      planet_radius_rearth: this.planetRadius,
-      pco2_bar: Math.pow(10, this.logPco2Bar),
-      diffusion_w_m2_k: this.diffusionD,
-      tidal_q: this.tidalQ,
-      start_state: this.startState,
+      preset: isHabPresetId(this.preset) ? this.preset : 'earth_modern',
+      t_eff_k: clampFinite(this.tEffK, 2500, 7200, 5778.0),
+      l_star_lsun: Math.pow(10, safeLogL),
+      m_star_msun: clampFinite(this.mStarMsun, 0.05, 5.0, 1.0),
+      semi_major_axis_au: Math.pow(10, safeLogA),
+      eccentricity: clampFinite(this.eccentricity, 0, 0.4, 0.0167),
+      obliquity_deg: clampFinite(this.obliquityDeg, 0, 90, 23.44),
+      planet_mass_mearth: clampFinite(this.planetMass, 0.05, 20.0, 1.0),
+      planet_radius_rearth: clampFinite(this.planetRadius, 0.2, 5.0, 1.0),
+      pco2_bar: Math.pow(10, safeLogPco2),
+      diffusion_w_m2_k: clampFinite(this.diffusionD, 0.1, 1.2, 0.44),
+      tidal_q: clampFinite(this.tidalQ, 10, 500, 100.0),
+      start_state: this.startState === 'cold' ? 'cold' : 'warm',
     };
   }
 
@@ -1097,7 +1189,7 @@ export class HabitabilityEbmModal {
       const resp = await fetch(`${API_BASE}/api/habitability/benchmarks`, { signal: ctrl.signal });
       if (!resp.ok) return;
       const bench = (await resp.json()) as HabitabilityBenchmarksBundle;
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || !bench || typeof bench !== 'object') return;
       this.benchmarks = bench;
       if (this.data) this.renderBenchmarksTab();
     } catch {
@@ -1112,7 +1204,7 @@ export class HabitabilityEbmModal {
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
-    this.statusEl.textContent = 'Solving EBM...';
+    if (this.statusEl) this.statusEl.textContent = 'Solving EBM...';
     if (!this.data) {
       this.renderColdSkeletons();
     }
@@ -1126,36 +1218,57 @@ export class HabitabilityEbmModal {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = (await resp.json()) as HabitabilityResult;
       if (ctrl.signal.aborted || seq !== this.reqSeq) return;
+      if (!json || typeof json !== 'object') {
+        throw new Error('Invalid habitability analysis payload');
+      }
       this.data = json;
-      this.statusEl.textContent = `${json.elapsed_ms.toFixed(1)} ms\u2003${json.climate_state}`;
+      if (this.statusEl) {
+        this.statusEl.textContent = `${safeFixed(json.elapsed_ms, 1, '--')} ms\u2003${typeof json.climate_state === 'string' ? json.climate_state : '--'}`;
+      }
       this.renderKpis();
       this.renderBadges();
       this.renderBenchmarksTab();
       this.renderActiveTabVisuals();
     } catch (err) {
-      if (ctrl.signal.aborted || (err as { name?: string })?.name === 'AbortError' || seq !== this.reqSeq) return;
-      this.statusEl.textContent = 'Error';
+      if (ctrl.signal.aborted || isAbortError(err) || seq !== this.reqSeq) return;
+      if (this.statusEl) this.statusEl.textContent = 'Error';
       if (!this.data) {
-        this.kpiStripEl.innerHTML = '';
-        this.benchBodyEl.innerHTML = `<tr><td colspan="12">Habitability EBM scorecard unavailable.</td></tr>`;
-        this.esiCardEl.innerHTML = '';
-        this.refsCardEl.innerHTML = '';
+        if (this.kpiStripEl) this.kpiStripEl.innerHTML = '';
+        if (this.benchBodyEl) {
+          this.benchBodyEl.innerHTML = `<tr><td colspan="12">Habitability EBM scorecard unavailable.</td></tr>`;
+        }
+        if (this.esiCardEl) this.esiCardEl.innerHTML = '';
+        if (this.refsCardEl) this.refsCardEl.innerHTML = '';
       }
-      this.opts.onNotify?.('Habitability EBM analysis failed', String(err));
+      this.opts.onNotify?.('Habitability EBM analysis failed', formatErrorMessage(err));
     } finally {
       if (this.abortCtrl === ctrl) this.abortCtrl = null;
     }
   }
 
   private async handleExport(format: 'csv' | 'latex' | 'bibtex'): Promise<void> {
+    this.exportAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.exportAbortCtrl = ctrl;
     try {
       const resp = await fetch(`${API_BASE}/api/habitability/export`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({ format, params: this.buildRequestPayload() }),
       });
+      if (ctrl.signal.aborted) return;
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      const out = (await resp.json()) as { filename: string; content: string };
+      const out = (await resp.json()) as { filename?: unknown; content?: unknown };
+      if (ctrl.signal.aborted) return;
+      if (
+        !out ||
+        typeof out.content !== 'string' ||
+        typeof out.filename !== 'string' ||
+        !out.filename.trim()
+      ) {
+        throw new Error('Invalid export payload');
+      }
       const mime =
         format === 'csv'
           ? 'text/csv;charset=utf-8'
@@ -1165,14 +1278,26 @@ export class HabitabilityEbmModal {
       triggerDownload(out.content, out.filename, mime);
       this.opts.onNotify?.('Exported habitability table', out.filename);
     } catch (err) {
-      this.opts.onNotify?.('Export failed', String(err));
+      if (ctrl.signal.aborted || isAbortError(err)) return;
+      this.opts.onNotify?.('Export failed', formatErrorMessage(err));
+    } finally {
+      if (this.exportAbortCtrl === ctrl) this.exportAbortCtrl = null;
     }
   }
 
   private attachResizeObserver(): void {
     if (this.resizeObserver || typeof ResizeObserver === 'undefined') return;
     this.resizeObserver = new ResizeObserver(() => {
-      if (this.openFlag && this.data) {
+      if (!this.openFlag || !this.data) return;
+      if (this.resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.resizeRafId);
+      }
+      if (typeof requestAnimationFrame === 'function') {
+        this.resizeRafId = requestAnimationFrame(() => {
+          this.resizeRafId = null;
+          if (this.openFlag && this.data) this.renderActiveTabVisuals();
+        });
+      } else {
         this.renderActiveTabVisuals();
       }
     });
@@ -1181,6 +1306,10 @@ export class HabitabilityEbmModal {
   }
 
   private detachResizeObserver(): void {
+    if (this.resizeRafId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.resizeRafId);
+      this.resizeRafId = null;
+    }
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
   }
@@ -1193,53 +1322,58 @@ export class HabitabilityEbmModal {
       if (el) el.textContent = txt;
     };
     setBadge('badge-hz', d.hz_in_conservative ? 'Conservative HZ' : d.hz_in_optimistic ? 'Optimistic HZ' : 'Outside HZ');
-    setBadge('badge-lat', `Tmean ${d.t_global_active_k.toFixed(1)} K\u2003Ice ${d.ice_lat_active_deg.toFixed(0)} deg`);
+    setBadge('badge-lat', `Tmean ${safeFixed(d.t_global_active_k, 1, '--')} K\u2003Ice ${safeFixed(d.ice_lat_active_deg, 0, '--')} deg`);
     setBadge(
       'badge-hyst',
       d.is_bistable
-        ? `Bistable: Sfreeze ${d.s_freeze_earth.toFixed(2)} / Smelt ${d.s_melt_earth.toFixed(2)}`
-        : `Monostable\u2003Sfreeze ${d.s_freeze_earth.toFixed(2)}`,
+        ? `Bistable: Sfreeze ${safeFixed(d.s_freeze_earth, 2, '--')} / Smelt ${safeFixed(d.s_melt_earth, 2, '--')}`
+        : `Monostable\u2003Sfreeze ${safeFixed(d.s_freeze_earth, 2, '--')}`,
     );
-    setBadge('badge-flux', `Bond alpha ${d.bond_albedo_active.toFixed(2)}\u2003CO2 +${d.co2_forcing_w_m2.toFixed(1)} W/m2`);
+    setBadge('badge-flux', `Bond alpha ${safeFixed(d.bond_albedo_active, 2, '--')}\u2003CO2 +${safeFixed(d.co2_forcing_w_m2, 1, '--')} W/m2`);
     setBadge(
       'badge-season',
-      `Obl ${d.obliquity_deg.toFixed(0)} deg\u2003Swing ${d.seasonal_heatmap.seasonal_swing_k.toFixed(1)} K`,
+      `Obl ${safeFixed(d.obliquity_deg, 0, '--')} deg\u2003Swing ${safeFixed(d.seasonal_heatmap?.seasonal_swing_k, 1, '--')} K`,
     );
     setBadge('badge-tidal', `${fmtTauLock(d.tau_lock_gyr)}\u2003${d.is_tidally_locked ? 'Locked' : 'Unlocked'}`);
   }
 
   private renderKpis(): void {
     const d = this.data;
-    if (!d) return;
+    if (!d || !this.kpiStripEl) return;
+    const tAct = d.t_global_active_k;
     const tClass =
-      d.t_global_active_k >= 273.15 && d.t_global_active_k <= 325.0
+      Number.isFinite(tAct) && tAct >= 273.15 && tAct <= 325.0
         ? 'hab-kpi-good'
-        : d.t_global_active_k < 255.0 || d.t_global_active_k > 340.0
+        : Number.isFinite(tAct) && (tAct < 255.0 || tAct > 340.0)
           ? 'hab-kpi-warn'
           : 'hab-kpi-accent';
-    const fHabPct = `${(d.f_hab_active * 100).toFixed(0)}%`;
-    const esiClass = d.esi.esi_total >= 0.80 ? 'hab-kpi-good' : 'hab-kpi-accent';
+    const fHabPct =
+      typeof d.f_hab_active === 'number' && Number.isFinite(d.f_hab_active)
+        ? `${(d.f_hab_active * 100).toFixed(0)}%`
+        : '--';
+    const esiTotal = d.esi?.esi_total;
+    const esiClass = typeof esiTotal === 'number' && Number.isFinite(esiTotal) && esiTotal >= 0.80 ? 'hab-kpi-good' : 'hab-kpi-accent';
     const tidalClass = d.is_tidally_locked ? 'hab-kpi-warn' : 'hab-kpi-good';
 
     this.kpiStripEl.innerHTML = `
       <div class="hab-kpi ${tClass}">
         <span class="hab-kpi-label">Global Mean T<sub>surf</sub></span>
-        <span class="hab-kpi-val mono">${d.t_global_active_k.toFixed(1)} K</span>
-        <span class="hab-kpi-sub">Warm ${d.t_global_warm_k.toFixed(0)} K / Snowball ${d.t_global_cold_k.toFixed(0)} K</span>
+        <span class="hab-kpi-val mono">${escapeHtml(safeFixed(d.t_global_active_k, 1, '--'))} K</span>
+        <span class="hab-kpi-sub">Warm ${escapeHtml(safeFixed(d.t_global_warm_k, 0, '--'))} K / Snowball ${escapeHtml(safeFixed(d.t_global_cold_k, 0, '--'))} K</span>
       </div>
-      <div class="hab-kpi ${d.f_hab_active >= 0.5 ? 'hab-kpi-good' : 'hab-kpi-warn'}">
+      <div class="hab-kpi ${Number.isFinite(d.f_hab_active) && d.f_hab_active >= 0.5 ? 'hab-kpi-good' : 'hab-kpi-warn'}">
         <span class="hab-kpi-label">Habitable Ocean f<sub>hab</sub></span>
-        <span class="hab-kpi-val mono">${fHabPct}</span>
-        <span class="hab-kpi-sub">Ice line |&#966;| = ${d.ice_lat_active_deg.toFixed(1)}&deg;</span>
+        <span class="hab-kpi-val mono">${escapeHtml(fHabPct)}</span>
+        <span class="hab-kpi-sub">Ice line |&#966;| = ${escapeHtml(safeFixed(d.ice_lat_active_deg, 1, '--'))}&deg;</span>
       </div>
       <div class="hab-kpi ${d.hz_in_conservative ? 'hab-kpi-good' : 'hab-kpi-accent'}">
         <span class="hab-kpi-label">Instellation S / S<sub>&#8853;</sub></span>
-        <span class="hab-kpi-val mono">${d.s_eff_earth.toFixed(3)}</span>
-        <span class="hab-kpi-sub">${escapeHtml(d.hz_status)}</span>
+        <span class="hab-kpi-val mono">${escapeHtml(safeFixed(d.s_eff_earth, 3, '--'))}</span>
+        <span class="hab-kpi-sub">${escapeHtml(typeof d.hz_status === 'string' ? d.hz_status : '--')}</span>
       </div>
       <div class="hab-kpi hab-kpi-accent">
         <span class="hab-kpi-label">Snowball Bifurcation</span>
-        <span class="hab-kpi-val mono">${d.s_freeze_earth.toFixed(2)} to ${d.s_melt_earth.toFixed(2)}</span>
+        <span class="hab-kpi-val mono">${escapeHtml(safeFixed(d.s_freeze_earth, 2, '--'))} to ${escapeHtml(safeFixed(d.s_melt_earth, 2, '--'))}</span>
         <span class="hab-kpi-sub">${d.is_bistable ? 'Bistable hysteresis active' : 'Single equilibrium branch'}</span>
       </div>
       <div class="hab-kpi ${tidalClass}">
@@ -1249,8 +1383,8 @@ export class HabitabilityEbmModal {
       </div>
       <div class="hab-kpi ${esiClass}">
         <span class="hab-kpi-label">Earth Similarity Index</span>
-        <span class="hab-kpi-val mono">${d.esi.esi_total.toFixed(3)}</span>
-        <span class="hab-kpi-sub">${escapeHtml(d.habitability_verdict)}</span>
+        <span class="hab-kpi-val mono">${escapeHtml(safeFixed(esiTotal, 3, '--'))}</span>
+        <span class="hab-kpi-sub">${escapeHtml(typeof d.habitability_verdict === 'string' ? d.habitability_verdict : '--')}</span>
       </div>
     `;
   }
@@ -1283,6 +1417,7 @@ export class HabitabilityEbmModal {
     const pad = { l: 60, r: 22, t: 24, b: 48 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     ctx.fillStyle = th.panelBg;
     ctx.fillRect(pad.l, pad.t, pw, ph);
@@ -1325,37 +1460,57 @@ export class HabitabilityEbmModal {
     ctx.rect(pad.l, pad.t, pw, ph);
     ctx.clip();
 
-    const curves = d.hz_curves;
+    const curves = Array.isArray(d.hz_curves)
+      ? d.hz_curves.filter((pt) => pt && Number.isFinite(pt.t_eff_k))
+      : [];
     if (curves.length > 1) {
       // Optimistic HZ band (Recent Venus to Early Mars)
-      ctx.beginPath();
-      curves.forEach((pt, idx) => {
-        const x = xOfS(pt.s_recent_venus);
-        const y = yOfT(pt.t_eff_k);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      for (let i = curves.length - 1; i >= 0; i--) {
-        ctx.lineTo(xOfS(curves[i].s_early_mars), yOfT(curves[i].t_eff_k));
+      const optValid = curves.filter(
+        (pt) =>
+          Number.isFinite(pt.s_recent_venus) &&
+          pt.s_recent_venus > 0 &&
+          Number.isFinite(pt.s_early_mars) &&
+          pt.s_early_mars > 0,
+      );
+      if (optValid.length > 1) {
+        ctx.beginPath();
+        optValid.forEach((pt, idx) => {
+          const x = xOfS(pt.s_recent_venus);
+          const y = yOfT(pt.t_eff_k);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        for (let i = optValid.length - 1; i >= 0; i--) {
+          ctx.lineTo(xOfS(optValid[i].s_early_mars), yOfT(optValid[i].t_eff_k));
+        }
+        ctx.closePath();
+        ctx.fillStyle = th.isLight ? 'rgba(20, 184, 166, 0.14)' : 'rgba(45, 212, 191, 0.14)';
+        ctx.fill();
       }
-      ctx.closePath();
-      ctx.fillStyle = th.isLight ? 'rgba(20, 184, 166, 0.14)' : 'rgba(45, 212, 191, 0.14)';
-      ctx.fill();
 
       // Conservative HZ band (Runaway GH to Maximum GH)
-      ctx.beginPath();
-      curves.forEach((pt, idx) => {
-        const x = xOfS(pt.s_runaway_gh);
-        const y = yOfT(pt.t_eff_k);
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
-      for (let i = curves.length - 1; i >= 0; i--) {
-        ctx.lineTo(xOfS(curves[i].s_max_gh), yOfT(curves[i].t_eff_k));
+      const consValid = curves.filter(
+        (pt) =>
+          Number.isFinite(pt.s_runaway_gh) &&
+          pt.s_runaway_gh > 0 &&
+          Number.isFinite(pt.s_max_gh) &&
+          pt.s_max_gh > 0,
+      );
+      if (consValid.length > 1) {
+        ctx.beginPath();
+        consValid.forEach((pt, idx) => {
+          const x = xOfS(pt.s_runaway_gh);
+          const y = yOfT(pt.t_eff_k);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        for (let i = consValid.length - 1; i >= 0; i--) {
+          ctx.lineTo(xOfS(consValid[i].s_max_gh), yOfT(consValid[i].t_eff_k));
+        }
+        ctx.closePath();
+        ctx.fillStyle = th.isLight ? 'rgba(4, 120, 87, 0.22)' : 'rgba(74, 222, 128, 0.22)';
+        ctx.fill();
       }
-      ctx.closePath();
-      ctx.fillStyle = th.isLight ? 'rgba(4, 120, 87, 0.22)' : 'rgba(74, 222, 128, 0.22)';
-      ctx.fill();
 
       const drawBound = (
         getter: (pt: HzBoundaryCurvePoint) => number,
@@ -1367,12 +1522,22 @@ export class HabitabilityEbmModal {
         ctx.lineWidth = width;
         ctx.setLineDash(dashed ? [5, 4] : []);
         ctx.beginPath();
-        curves.forEach((pt, idx) => {
-          const x = xOfS(getter(pt));
+        let started = false;
+        for (const pt of curves) {
+          const val = getter(pt);
+          if (!Number.isFinite(val) || val <= 0) {
+            started = false;
+            continue;
+          }
+          const x = xOfS(val);
           const y = yOfT(pt.t_eff_k);
-          if (idx === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
+          if (!started) {
+            ctx.moveTo(x, y);
+            started = true;
+          } else {
+            ctx.lineTo(x, y);
+          }
+        }
         ctx.stroke();
         ctx.setLineDash([]);
       };
@@ -1385,7 +1550,7 @@ export class HabitabilityEbmModal {
     }
 
     // Reference Solar System + Exoplanet markers
-    if (this.showRefPlanets) {
+    if (this.showRefPlanets && Array.isArray(d.reference_planets)) {
       const labelOffsets: Record<string, [number, number]> = {
         venus: [-8, -10],
         earth_modern: [9, -10],
@@ -1396,6 +1561,9 @@ export class HabitabilityEbmModal {
         toi_700d: [8, -10],
       };
       for (const rp of d.reference_planets) {
+        if (!rp || !Number.isFinite(rp.s_earth) || rp.s_earth <= 0 || !Number.isFinite(rp.t_eff_k)) {
+          continue;
+        }
         const x = xOfS(rp.s_earth);
         const y = yOfT(rp.t_eff_k);
         const isSolar = rp.category === 'Solar System';
@@ -1412,19 +1580,21 @@ export class HabitabilityEbmModal {
         ctx.font = `600 10.5px ${UI_SANS}`;
         ctx.textAlign = ox < 0 ? 'right' : 'left';
         ctx.textBaseline = 'middle';
-        ctx.fillText(rp.name, x + ox, y + oy);
+        ctx.fillText(String(rp.name ?? ''), x + ox, y + oy);
       }
     }
 
     // Active Planet star marker
-    const ax = xOfS(d.s_eff_earth);
-    const ay = yOfT(d.t_eff_k);
-    ctx.fillStyle = th.accent;
-    ctx.strokeStyle = th.text;
-    ctx.lineWidth = 1.5;
-    drawStar(ctx, ax, ay, 5, 8.5, 3.8);
-    ctx.fill();
-    ctx.stroke();
+    if (Number.isFinite(d.s_eff_earth) && d.s_eff_earth > 0 && Number.isFinite(d.t_eff_k)) {
+      const ax = xOfS(d.s_eff_earth);
+      const ay = yOfT(d.t_eff_k);
+      ctx.fillStyle = th.accent;
+      ctx.strokeStyle = th.text;
+      ctx.lineWidth = 1.5;
+      drawStar(ctx, ax, ay, 5, 8.5, 3.8);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     ctx.restore();
 
@@ -1489,15 +1659,29 @@ export class HabitabilityEbmModal {
     const pad = { l: 58, r: 22, t: 24, b: 48 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     ctx.fillStyle = th.panelBg;
     ctx.fillRect(pad.l, pad.t, pw, ph);
 
+    const bands = Array.isArray(d.latitude_bands)
+      ? d.latitude_bands.filter((b) => b && Number.isFinite(b.lat_deg))
+      : [];
     let tMin = 200;
     let tMax = 350;
-    for (const b of d.latitude_bands) {
-      tMin = Math.min(tMin, b.t_warm_k - 10, b.t_cold_k - 10, b.t_active_k - 10);
-      tMax = Math.max(tMax, b.t_warm_k + 15, b.t_cold_k + 15, b.t_active_k + 15);
+    for (const b of bands) {
+      if (Number.isFinite(b.t_warm_k)) {
+        tMin = Math.min(tMin, b.t_warm_k - 10);
+        tMax = Math.max(tMax, b.t_warm_k + 15);
+      }
+      if (Number.isFinite(b.t_cold_k)) {
+        tMin = Math.min(tMin, b.t_cold_k - 10);
+        tMax = Math.max(tMax, b.t_cold_k + 15);
+      }
+      if (Number.isFinite(b.t_active_k)) {
+        tMin = Math.min(tMin, b.t_active_k - 10);
+        tMax = Math.max(tMax, b.t_active_k + 15);
+      }
     }
     tMin = Math.floor(tMin / 20) * 20;
     tMax = Math.ceil(tMax / 20) * 20;
@@ -1570,12 +1754,22 @@ export class HabitabilityEbmModal {
       ctx.lineWidth = width;
       ctx.setLineDash(dashed ? [5, 4] : []);
       ctx.beginPath();
-      d.latitude_bands.forEach((b, idx) => {
+      let started = false;
+      for (const b of bands) {
+        const val = getter(b);
+        if (!Number.isFinite(val)) {
+          started = false;
+          continue;
+        }
         const x = xOfLat(b.lat_deg);
-        const y = yOfT(getter(b));
-        if (idx === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+        const y = yOfT(val);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
       ctx.stroke();
       ctx.setLineDash([]);
     };
@@ -1630,8 +1824,8 @@ export class HabitabilityEbmModal {
     ctx.restore();
 
     drawLegendBox(ctx, th, pad.l + 10, pad.t + 10, [
-      { label: `Warm-Start (${d.t_global_warm_k.toFixed(1)} K)`, color: th.orange, dashed: d.start_state !== 'warm' },
-      { label: `Cold-Start (${d.t_global_cold_k.toFixed(1)} K)`, color: th.cyan, dashed: d.start_state !== 'cold' },
+      { label: `Warm-Start (${safeFixed(d.t_global_warm_k, 1, '--')} K)`, color: th.orange, dashed: d.start_state !== 'warm' },
+      { label: `Cold-Start (${safeFixed(d.t_global_cold_k, 1, '--')} K)`, color: th.cyan, dashed: d.start_state !== 'cold' },
       { label: 'Habitable Water Band', color: th.emerald, marker: 'box' },
       { label: 'Polar / Ice-Cap Zone', color: th.ice, marker: 'box' },
     ]);
@@ -1657,11 +1851,20 @@ export class HabitabilityEbmModal {
 
     const sMin = 0.55;
     const sMax = 1.35;
+    const hyst = Array.isArray(d.hysteresis_curve)
+      ? d.hysteresis_curve.filter((pt) => pt && Number.isFinite(pt.s_earth))
+      : [];
     let tMin = 200;
     let tMax = 350;
-    for (const pt of d.hysteresis_curve) {
-      tMin = Math.min(tMin, pt.t_cold_k - 10, pt.t_warm_k - 10);
-      tMax = Math.max(tMax, pt.t_warm_k + 15, pt.t_cold_k + 15);
+    for (const pt of hyst) {
+      if (Number.isFinite(pt.t_cold_k)) {
+        tMin = Math.min(tMin, pt.t_cold_k - 10);
+        tMax = Math.max(tMax, pt.t_cold_k + 15);
+      }
+      if (Number.isFinite(pt.t_warm_k)) {
+        tMin = Math.min(tMin, pt.t_warm_k - 10);
+        tMax = Math.max(tMax, pt.t_warm_k + 15);
+      }
     }
     tMin = Math.floor(tMin / 20) * 20;
     tMax = Math.ceil(tMax / 20) * 20;
@@ -1694,7 +1897,11 @@ export class HabitabilityEbmModal {
     ctx.clip();
 
     // Bistable hysteresis shaded region between S_freeze and S_melt
-    if (d.s_melt_earth > d.s_freeze_earth + 0.02) {
+    if (
+      Number.isFinite(d.s_melt_earth) &&
+      Number.isFinite(d.s_freeze_earth) &&
+      d.s_melt_earth > d.s_freeze_earth + 0.02
+    ) {
       const x1 = xOfS(d.s_freeze_earth);
       const x2 = xOfS(d.s_melt_earth);
       ctx.fillStyle = th.isLight ? 'rgba(109, 40, 217, 0.10)' : 'rgba(192, 132, 252, 0.12)';
@@ -1733,36 +1940,56 @@ export class HabitabilityEbmModal {
     ctx.strokeStyle = th.orange;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    d.hysteresis_curve.forEach((pt, idx) => {
+    let warmStarted = false;
+    for (const pt of hyst) {
+      if (!Number.isFinite(pt.t_warm_k)) {
+        warmStarted = false;
+        continue;
+      }
       const x = xOfS(pt.s_earth);
       const y = yOfT(pt.t_warm_k);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!warmStarted) {
+        ctx.moveTo(x, y);
+        warmStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Cold (Snowball) branch (cyan)
     ctx.strokeStyle = th.cyan;
     ctx.lineWidth = 2.6;
     ctx.beginPath();
-    d.hysteresis_curve.forEach((pt, idx) => {
+    let coldStarted = false;
+    for (const pt of hyst) {
+      if (!Number.isFinite(pt.t_cold_k)) {
+        coldStarted = false;
+        continue;
+      }
       const x = xOfS(pt.s_earth);
       const y = yOfT(pt.t_cold_k);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
+      if (!coldStarted) {
+        ctx.moveTo(x, y);
+        coldStarted = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+    }
     ctx.stroke();
 
     // Active planet state marker (clamped horizontally inside view with callout if outside)
-    const sClamped = Math.max(sMin + 0.01, Math.min(sMax - 0.01, d.s_eff_earth));
-    const px = xOfS(sClamped);
-    const py = yOfT(d.t_global_active_k);
-    ctx.fillStyle = th.accent;
-    ctx.strokeStyle = th.text;
-    ctx.lineWidth = 1.5;
-    drawStar(ctx, px, py, 5, 8.5, 3.8);
-    ctx.fill();
-    ctx.stroke();
+    if (Number.isFinite(d.s_eff_earth) && Number.isFinite(d.t_global_active_k)) {
+      const sClamped = Math.max(sMin + 0.01, Math.min(sMax - 0.01, d.s_eff_earth));
+      const px = xOfS(sClamped);
+      const py = yOfT(d.t_global_active_k);
+      ctx.fillStyle = th.accent;
+      ctx.strokeStyle = th.text;
+      ctx.lineWidth = 1.5;
+      drawStar(ctx, px, py, 5, 8.5, 3.8);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     ctx.restore();
 
@@ -1799,10 +2026,10 @@ export class HabitabilityEbmModal {
     ctx.restore();
 
     drawLegendBox(ctx, th, pad.l + 10, pad.t + ph - 82, [
-      { label: `Warm Branch (Sfreeze = ${d.s_freeze_earth.toFixed(2)})`, color: th.orange },
-      { label: `Cold Snowball Branch (Smelt = ${d.s_melt_earth.toFixed(2)})`, color: th.cyan },
+      { label: `Warm Branch (Sfreeze = ${safeFixed(d.s_freeze_earth, 2, '--')})`, color: th.orange },
+      { label: `Cold Snowball Branch (Smelt = ${safeFixed(d.s_melt_earth, 2, '--')})`, color: th.cyan },
       { label: 'Bistable Hysteresis Loop', color: th.violet, marker: 'box' },
-      { label: `Active State (${d.t_global_active_k.toFixed(1)} K)`, color: th.accent, marker: 'star' },
+      { label: `Active State (${safeFixed(d.t_global_active_k, 1, '--')} K)`, color: th.accent, marker: 'star' },
     ]);
   }
 
@@ -1826,7 +2053,11 @@ export class HabitabilityEbmModal {
     const topY = 22;
     const botY = topY + topH + gap;
     const pw = w - padL - padR;
+    if (pw <= 0 || topH <= 0 || botH <= 0) return;
 
+    const bands = Array.isArray(d.latitude_bands)
+      ? d.latitude_bands.filter((b) => b && Number.isFinite(b.lat_deg))
+      : [];
     const xOfLat = (lat: number) => padL + ((lat + 90) / 180) * pw;
 
     // --- Top Panel: Absorbed Solar Flux vs OLR ---
@@ -1834,8 +2065,9 @@ export class HabitabilityEbmModal {
     ctx.fillRect(padL, topY, pw, topH);
 
     let fMax = 320;
-    for (const b of d.latitude_bands) {
-      fMax = Math.max(fMax, b.absorbed_w_m2 * 1.12, b.olr_w_m2 * 1.12);
+    for (const b of bands) {
+      if (Number.isFinite(b.absorbed_w_m2)) fMax = Math.max(fMax, b.absorbed_w_m2 * 1.12);
+      if (Number.isFinite(b.olr_w_m2)) fMax = Math.max(fMax, b.olr_w_m2 * 1.12);
     }
     fMax = Math.ceil(fMax / 50) * 50;
     const yOfF = (f: number) => topY + ((fMax - f) / Math.max(fMax, 1)) * topH;
@@ -1863,43 +2095,46 @@ export class HabitabilityEbmModal {
     ctx.clip();
 
     // Fill energy surplus/deficit between Absorbed and OLR
-    ctx.beginPath();
-    d.latitude_bands.forEach((b, idx) => {
-      const x = xOfLat(b.lat_deg);
-      const y = yOfF(b.absorbed_w_m2);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    for (let i = d.latitude_bands.length - 1; i >= 0; i--) {
-      ctx.lineTo(xOfLat(d.latitude_bands[i].lat_deg), yOfF(d.latitude_bands[i].olr_w_m2));
+    const fluxBands = bands.filter((b) => Number.isFinite(b.absorbed_w_m2) && Number.isFinite(b.olr_w_m2));
+    if (fluxBands.length > 0) {
+      ctx.beginPath();
+      fluxBands.forEach((b, idx) => {
+        const x = xOfLat(b.lat_deg);
+        const y = yOfF(b.absorbed_w_m2);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      for (let i = fluxBands.length - 1; i >= 0; i--) {
+        ctx.lineTo(xOfLat(fluxBands[i].lat_deg), yOfF(fluxBands[i].olr_w_m2));
+      }
+      ctx.closePath();
+      ctx.fillStyle = th.isLight ? 'rgba(217, 119, 6, 0.13)' : 'rgba(245, 158, 11, 0.13)';
+      ctx.fill();
+
+      // Absorbed flux curve
+      ctx.strokeStyle = th.amber;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      fluxBands.forEach((b, idx) => {
+        const x = xOfLat(b.lat_deg);
+        const y = yOfF(b.absorbed_w_m2);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      // OLR curve
+      ctx.strokeStyle = th.rose;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      fluxBands.forEach((b, idx) => {
+        const x = xOfLat(b.lat_deg);
+        const y = yOfF(b.olr_w_m2);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
     }
-    ctx.closePath();
-    ctx.fillStyle = th.isLight ? 'rgba(217, 119, 6, 0.13)' : 'rgba(245, 158, 11, 0.13)';
-    ctx.fill();
-
-    // Absorbed flux curve
-    ctx.strokeStyle = th.amber;
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    d.latitude_bands.forEach((b, idx) => {
-      const x = xOfLat(b.lat_deg);
-      const y = yOfF(b.absorbed_w_m2);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-
-    // OLR curve
-    ctx.strokeStyle = th.rose;
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    d.latitude_bands.forEach((b, idx) => {
-      const x = xOfLat(b.lat_deg);
-      const y = yOfF(b.olr_w_m2);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
     ctx.restore();
 
     ctx.strokeStyle = th.border;
@@ -1957,29 +2192,32 @@ export class HabitabilityEbmModal {
     ctx.clip();
 
     // Area under albedo curve
-    ctx.beginPath();
-    d.latitude_bands.forEach((b, idx) => {
-      const x = xOfLat(b.lat_deg);
-      const y = yOfAlb(b.albedo_active);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.lineTo(xOfLat(90), botY + botH);
-    ctx.lineTo(xOfLat(-90), botY + botH);
-    ctx.closePath();
-    ctx.fillStyle = th.isLight ? 'rgba(3, 105, 161, 0.14)' : 'rgba(56, 189, 248, 0.16)';
-    ctx.fill();
+    const albBands = bands.filter((b) => Number.isFinite(b.albedo_active));
+    if (albBands.length > 0) {
+      ctx.beginPath();
+      albBands.forEach((b, idx) => {
+        const x = xOfLat(b.lat_deg);
+        const y = yOfAlb(b.albedo_active);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.lineTo(xOfLat(90), botY + botH);
+      ctx.lineTo(xOfLat(-90), botY + botH);
+      ctx.closePath();
+      ctx.fillStyle = th.isLight ? 'rgba(3, 105, 161, 0.14)' : 'rgba(56, 189, 248, 0.16)';
+      ctx.fill();
 
-    ctx.strokeStyle = th.cyan;
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    d.latitude_bands.forEach((b, idx) => {
-      const x = xOfLat(b.lat_deg);
-      const y = yOfAlb(b.albedo_active);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+      ctx.strokeStyle = th.cyan;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      albBands.forEach((b, idx) => {
+        const x = xOfLat(b.lat_deg);
+        const y = yOfAlb(b.albedo_active);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
     ctx.restore();
 
     ctx.strokeStyle = th.border;
@@ -2031,8 +2269,10 @@ export class HabitabilityEbmModal {
     const ph = h - pad.t - pad.b;
 
     const hm = d.seasonal_heatmap;
-    const nLat = hm.n_lat;
-    const nSea = hm.n_season;
+    if (!hm || !Array.isArray(hm.temp_k) || pw <= 0 || ph <= 0) return;
+    const nLat = Number.isFinite(hm.n_lat) ? Math.floor(hm.n_lat) : 0;
+    const nSea = Number.isFinite(hm.n_season) ? Math.floor(hm.n_season) : 0;
+    if (nLat <= 0 || nSea <= 0) return;
     const cellW = pw / nSea;
     const cellH = ph / nLat;
 
@@ -2042,6 +2282,7 @@ export class HabitabilityEbmModal {
       for (let s = 0; s < nSea; s++) {
         const x = pad.l + (s / nSea) * pw;
         const temp = hm.temp_k[i * nSea + s];
+        if (!Number.isFinite(temp)) continue;
         const [r, g, b] = climateTempColor(temp);
         ctx.fillStyle = `rgb(${r},${g},${b})`;
         ctx.fillRect(x, y, Math.ceil(cellW + 0.6), Math.ceil(cellH + 0.6));
@@ -2056,6 +2297,7 @@ export class HabitabilityEbmModal {
         for (let s = 0; s < nSea; s++) {
           const t0 = hm.temp_k[i * nSea + s];
           const t1 = hm.temp_k[(i + 1) * nSea + s];
+          if (!Number.isFinite(t0) || !Number.isFinite(t1) || t1 === t0) continue;
           if ((t0 < 273.15 && t1 >= 273.15) || (t0 >= 273.15 && t1 < 273.15)) {
             const frac = (273.15 - t0) / (t1 - t0);
             const latIdx = i + frac;
@@ -2125,7 +2367,7 @@ export class HabitabilityEbmModal {
     ctx.font = `600 11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'bottom';
-    ctx.fillText(`Orbital Season Phase t / Porb (Porb = ${d.orbital_period_days.toFixed(1)} d)`, pad.l + pw * 0.5, h - 6);
+    ctx.fillText(`Orbital Season Phase t / Porb (Porb = ${safeFixed(d.orbital_period_days, 1, '--')} d)`, pad.l + pw * 0.5, h - 6);
 
     ctx.save();
     ctx.translate(15, pad.t + ph * 0.5);
@@ -2150,6 +2392,7 @@ export class HabitabilityEbmModal {
     const pad = { l: 64, r: 22, t: 24, b: 48 };
     const pw = w - pad.l - pad.r;
     const ph = h - pad.t - pad.b;
+    if (pw <= 0 || ph <= 0) return;
 
     ctx.fillStyle = th.panelBg;
     ctx.fillRect(pad.l, pad.t, pw, ph);
@@ -2194,7 +2437,20 @@ export class HabitabilityEbmModal {
     ctx.fillRect(pad.l, ySolarAge, pw, pad.t + ph - ySolarAge);
 
     // Conservative HZ tidal-locking band (tau_inner to tau_outer)
-    const tc = d.tidal_curves;
+    const tc = Array.isArray(d.tidal_curves)
+      ? d.tidal_curves.filter(
+          (pt) =>
+            pt &&
+            Number.isFinite(pt.m_star_msun) &&
+            pt.m_star_msun > 0 &&
+            Number.isFinite(pt.tau_outer_gyr) &&
+            pt.tau_outer_gyr > 0 &&
+            Number.isFinite(pt.tau_inner_gyr) &&
+            pt.tau_inner_gyr > 0 &&
+            Number.isFinite(pt.tau_mid_gyr) &&
+            pt.tau_mid_gyr > 0,
+        )
+      : [];
     if (tc.length > 1) {
       ctx.beginPath();
       tc.forEach((pt, idx) => {
@@ -2240,9 +2496,19 @@ export class HabitabilityEbmModal {
     ctx.fillText('Tidally Locked within 4.5 Gyr (M-Dwarf Wall)', pad.l + 8, ySolarAge + 5);
 
     // Plot curated benchmark planets
-    if (this.showRefPlanets) {
+    if (this.showRefPlanets && Array.isArray(d.reference_planets)) {
       for (const rp of d.reference_planets) {
-        if (rp.id === 'venus' || rp.id === 'mars') continue;
+        if (
+          !rp ||
+          rp.id === 'venus' ||
+          rp.id === 'mars' ||
+          !Number.isFinite(rp.m_star_msun) ||
+          rp.m_star_msun <= 0 ||
+          !Number.isFinite(rp.tau_lock_gyr) ||
+          rp.tau_lock_gyr <= 0
+        ) {
+          continue;
+        }
         const x = xOfM(rp.m_star_msun);
         const y = yOfTau(rp.tau_lock_gyr);
         ctx.fillStyle = rp.id === 'earth_modern' ? th.emerald : th.amber;
@@ -2258,19 +2524,26 @@ export class HabitabilityEbmModal {
         ctx.textAlign = rp.m_star_msun > 0.7 ? 'right' : 'left';
         ctx.textBaseline = 'middle';
         const dx = rp.m_star_msun > 0.7 ? -8 : 8;
-        ctx.fillText(rp.name, x + dx, y - 4);
+        ctx.fillText(String(rp.name ?? ''), x + dx, y - 4);
       }
     }
 
     // Active planet star marker
-    const ax = xOfM(d.m_star_msun);
-    const ay = yOfTau(d.tau_lock_gyr);
-    ctx.fillStyle = th.accent;
-    ctx.strokeStyle = th.text;
-    ctx.lineWidth = 1.5;
-    drawStar(ctx, ax, ay, 5, 8.5, 3.8);
-    ctx.fill();
-    ctx.stroke();
+    if (
+      Number.isFinite(d.m_star_msun) &&
+      d.m_star_msun > 0 &&
+      Number.isFinite(d.tau_lock_gyr) &&
+      d.tau_lock_gyr > 0
+    ) {
+      const ax = xOfM(d.m_star_msun);
+      const ay = yOfTau(d.tau_lock_gyr);
+      ctx.fillStyle = th.accent;
+      ctx.strokeStyle = th.text;
+      ctx.lineWidth = 1.5;
+      drawStar(ctx, ax, ay, 5, 8.5, 3.8);
+      ctx.fill();
+      ctx.stroke();
+    }
 
     ctx.restore();
 
@@ -2320,82 +2593,104 @@ export class HabitabilityEbmModal {
     const d = this.data;
     if (!d) return;
 
-    this.benchBodyEl.innerHTML = d.benchmark_scorecard
-      .map((row) => {
-        const active = row.preset_id === d.preset_id ? 'hab-row-highlight' : '';
-        const pillCls =
-          row.f_hab >= 0.50 ? 'hab-pill-good' : row.f_hab > 0.05 ? 'hab-pill-warn' : 'hab-pill-cold';
-        return `
-          <tr class="hab-row-click ${active}" data-cursor="pointer" data-load-preset="${escapeHtml(row.preset_id)}" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
-            <td><strong>${escapeHtml(row.name)}</strong></td>
-            <td class="mono">${escapeHtml(row.spectral_type)}</td>
-            <td class="mono">${row.semi_major_axis_au < 0.1 ? row.semi_major_axis_au.toFixed(4) : row.semi_major_axis_au.toFixed(3)}</td>
-            <td class="mono">${row.s_earth.toFixed(3)}</td>
+    if (this.benchBodyEl) {
+      const scorecard = Array.isArray(d.benchmark_scorecard) ? d.benchmark_scorecard : [];
+      this.benchBodyEl.innerHTML = scorecard
+        .map((row) => {
+          const active = row.preset_id === d.preset_id ? 'hab-row-highlight' : '';
+          const fHab = typeof row.f_hab === 'number' && Number.isFinite(row.f_hab) ? row.f_hab : 0;
+          const pillCls =
+            fHab >= 0.50 ? 'hab-pill-good' : fHab > 0.05 ? 'hab-pill-warn' : 'hab-pill-cold';
+          const axisFmt =
+            typeof row.semi_major_axis_au === 'number' && Number.isFinite(row.semi_major_axis_au)
+              ? row.semi_major_axis_au < 0.1
+                ? row.semi_major_axis_au.toFixed(4)
+                : row.semi_major_axis_au.toFixed(3)
+              : '--';
+          const fHabFmt =
+            typeof row.f_hab === 'number' && Number.isFinite(row.f_hab)
+              ? `${(row.f_hab * 100).toFixed(0)}%`
+              : '--';
+          return `
+          <tr class="hab-row-click ${active}" data-cursor="pointer" data-load-preset="${escapeHtml(typeof row.preset_id === 'string' ? row.preset_id : '')}" tabindex="0" role="button" aria-pressed="${Boolean(active)}">
+            <td><strong>${escapeHtml(typeof row.name === 'string' ? row.name : '--')}</strong></td>
+            <td class="mono">${escapeHtml(typeof row.spectral_type === 'string' ? row.spectral_type : '--')}</td>
+            <td class="mono">${escapeHtml(axisFmt)}</td>
+            <td class="mono">${escapeHtml(safeFixed(row.s_earth, 3, '--'))}</td>
             <td class="mono">${escapeHtml(fmtPco2(row.pco2_bar))}</td>
-            <td>${escapeHtml(row.hz_status)}</td>
-            <td class="mono">${row.t_global_k.toFixed(1)}</td>
-            <td class="mono">${(row.f_hab * 100).toFixed(0)}%</td>
-            <td class="mono">${row.ice_lat_deg.toFixed(1)}&deg;</td>
+            <td>${escapeHtml(typeof row.hz_status === 'string' ? row.hz_status : '--')}</td>
+            <td class="mono">${escapeHtml(safeFixed(row.t_global_k, 1, '--'))}</td>
+            <td class="mono">${escapeHtml(fHabFmt)}</td>
+            <td class="mono">${escapeHtml(safeFixed(row.ice_lat_deg, 1, '--'))}&deg;</td>
             <td class="mono">${escapeHtml(fmtTauLock(row.tau_lock_gyr))}</td>
-            <td class="mono"><strong>${row.esi.toFixed(3)}</strong></td>
-            <td><span class="hab-pill ${pillCls}">${escapeHtml(row.habitability_verdict)}</span></td>
+            <td class="mono"><strong>${escapeHtml(safeFixed(row.esi, 3, '--'))}</strong></td>
+            <td><span class="hab-pill ${pillCls}">${escapeHtml(typeof row.habitability_verdict === 'string' ? row.habitability_verdict : '--')}</span></td>
           </tr>
         `;
-      })
-      .join('');
+        })
+        .join('');
 
-    this.benchBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-load-preset]').forEach((tr) => {
-      const activate = () => {
-        const id = tr.dataset.loadPreset as HabitabilityPresetId;
-        if (!id) return;
-        this.applyPreset(id);
-        this.scheduleFetch(0);
-      };
-      tr.addEventListener('click', activate);
-      tr.addEventListener('keydown', (e: KeyboardEvent) => {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          activate();
-        }
+      this.benchBodyEl.querySelectorAll<HTMLTableRowElement>('tr[data-load-preset]').forEach((tr) => {
+        const activate = () => {
+          const id = tr.dataset.loadPreset;
+          if (!isHabPresetId(id)) return;
+          this.applyPreset(id);
+          this.scheduleFetch(0);
+        };
+        tr.addEventListener('click', activate);
+        tr.addEventListener('keydown', (e: KeyboardEvent) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            activate();
+          }
+        });
       });
-    });
+    }
 
-    const hz = d.hz_boundaries;
-    this.esiCardEl.innerHTML = `
+    if (this.esiCardEl) {
+      const hz = d.hz_boundaries;
+      const esi = d.esi;
+      const deltaTgh =
+        Number.isFinite(d.t_global_active_k) && Number.isFinite(d.t_eq_k)
+          ? d.t_global_active_k - d.t_eq_k
+          : NaN;
+      this.esiCardEl.innerHTML = `
       <div class="hab-diag-head">
         <span class="hab-diag-title">Active Planet ESI &amp; Kopparapu+13 Orbital Limits</span>
-        <span class="hab-badge mono">${escapeHtml(d.preset_name)}</span>
+        <span class="hab-badge mono">${escapeHtml(typeof d.preset_name === 'string' ? d.preset_name : '--')}</span>
       </div>
       <div class="hab-diag-grid">
         <div class="hab-diag-stat">
           <span class="hab-diag-k">Total Earth Similarity Index</span>
-          <span class="hab-diag-v mono">${d.esi.esi_total.toFixed(3)} (Int ${d.esi.esi_interior.toFixed(3)} / Surf ${d.esi.esi_surface.toFixed(3)})</span>
+          <span class="hab-diag-v mono">${escapeHtml(safeFixed(esi?.esi_total, 3, '--'))} (Int ${escapeHtml(safeFixed(esi?.esi_interior, 3, '--'))} / Surf ${escapeHtml(safeFixed(esi?.esi_surface, 3, '--'))})</span>
         </div>
         <div class="hab-diag-stat">
           <span class="hab-diag-k">Surface Gravity &amp; Density</span>
-          <span class="hab-diag-v mono">${d.esi.surface_gravity_g.toFixed(2)} g\u2003${d.esi.bulk_density_earth.toFixed(2)} &#961;<sub>&#8853;</sub></span>
+          <span class="hab-diag-v mono">${escapeHtml(safeFixed(esi?.surface_gravity_g, 2, '--'))} g\u2003${escapeHtml(safeFixed(esi?.bulk_density_earth, 2, '--'))} &#961;<sub>&#8853;</sub></span>
         </div>
         <div class="hab-diag-stat">
           <span class="hab-diag-k">Conservative HZ (Runaway to Max GH)</span>
-          <span class="hab-diag-v mono">${hz.d_runaway_gh_au.toFixed(4)} to ${hz.d_max_gh_au.toFixed(4)} AU</span>
+          <span class="hab-diag-v mono">${escapeHtml(safeFixed(hz?.d_runaway_gh_au, 4, '--'))} to ${escapeHtml(safeFixed(hz?.d_max_gh_au, 4, '--'))} AU</span>
         </div>
         <div class="hab-diag-stat">
           <span class="hab-diag-k">Optimistic HZ (Recent Venus to Early Mars)</span>
-          <span class="hab-diag-v mono">${hz.d_recent_venus_au.toFixed(4)} to ${hz.d_early_mars_au.toFixed(4)} AU</span>
+          <span class="hab-diag-v mono">${escapeHtml(safeFixed(hz?.d_recent_venus_au, 4, '--'))} to ${escapeHtml(safeFixed(hz?.d_early_mars_au, 4, '--'))} AU</span>
         </div>
         <div class="hab-diag-stat">
           <span class="hab-diag-k">Radiative Eq. T<sub>eq</sub> vs. Greenhouse</span>
-          <span class="hab-diag-v mono">${d.t_eq_k.toFixed(1)} K (&#916;T<sub>GH</sub> = ${(d.t_global_active_k - d.t_eq_k).toFixed(1)} K)</span>
+          <span class="hab-diag-v mono">${escapeHtml(safeFixed(d.t_eq_k, 1, '--'))} K (&#916;T<sub>GH</sub> = ${escapeHtml(safeFixed(deltaTgh, 1, '--'))} K)</span>
         </div>
         <div class="hab-diag-stat">
           <span class="hab-diag-k">Equator vs. Pole Temperature</span>
-          <span class="hab-diag-v mono">${d.t_equator_k.toFixed(1)} K eq / ${d.t_pole_k.toFixed(1)} K pole</span>
+          <span class="hab-diag-v mono">${escapeHtml(safeFixed(d.t_equator_k, 1, '--'))} K eq / ${escapeHtml(safeFixed(d.t_pole_k, 1, '--'))} K pole</span>
         </div>
       </div>
     `;
+    }
 
-    const refs = this.benchmarks?.bibtex_refs ?? [];
-    this.refsCardEl.innerHTML = `
+    if (this.refsCardEl) {
+      const refs = Array.isArray(this.benchmarks?.bibtex_refs) ? this.benchmarks.bibtex_refs : [];
+      this.refsCardEl.innerHTML = `
       <div class="hab-diag-head">
         <span class="hab-diag-title">Primary Astrophysical Literature (ADS BibTeX)</span>
       </div>
@@ -2405,7 +2700,7 @@ export class HabitabilityEbmModal {
             ? refs
                 .map(
                   (r) =>
-                    `<div class="hab-ref-item"><strong>${escapeHtml(r.key)}</strong>${escapeHtml(r.citation)}</div>`,
+                    `<div class="hab-ref-item"><strong>${escapeHtml(typeof r?.key === 'string' ? r.key : '')}</strong>${escapeHtml(typeof r?.citation === 'string' ? r.citation : '')}</div>`,
                 )
                 .join('')
             : renderSkeletonLines({
@@ -2416,6 +2711,7 @@ export class HabitabilityEbmModal {
         }
       </div>
     `;
+    }
   }
 
 }
