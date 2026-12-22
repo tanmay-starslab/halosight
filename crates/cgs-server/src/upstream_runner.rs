@@ -3642,8 +3642,26 @@ else:
 
     #[tokio::test]
     async fn configure_sanitized_python_env_strips_injection_hooks_and_relative_path() {
+        let mut expected_abs: Vec<PathBuf> = vec![std::env::temp_dir()];
+        if let Some(parent_path) = std::env::var_os("PATH") {
+            for d in std::env::split_paths(&parent_path) {
+                if d.is_absolute()
+                    && std::env::join_paths([&d]).is_ok()
+                    && !expected_abs.iter().any(|existing| existing == &d)
+                {
+                    expected_abs.push(d);
+                }
+            }
+        }
+        let mut raw_entries: Vec<PathBuf> = vec![
+            PathBuf::from("."),
+            PathBuf::from("./bin"),
+            PathBuf::from(""),
+        ];
+        raw_entries.extend(expected_abs.iter().cloned());
+        let raw_path = std::env::join_paths(&raw_entries).unwrap();
         let mut cmd = Command::new("python3");
-        cmd.env("PATH", ".:./bin::/usr/bin:/bin")
+        cmd.env("PATH", &raw_path)
             .env("LD_PRELOAD", "/tmp/evil.so")
             .env("LD_AUDIT", "/tmp/audit.so")
             .env("DYLD_INSERT_LIBRARIES", "/tmp/evil.dylib")
@@ -3660,8 +3678,13 @@ else:
         let out = cmd.output().await.unwrap();
         assert!(out.status.success());
         let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        let path = val["PATH"].as_str().unwrap_or("");
-        assert!(!path.split(':').any(|seg| seg.is_empty() || !seg.starts_with('/')), "PATH must only keep absolute dirs, got {path:?}");
+        let path_str = val["PATH"].as_str().unwrap_or("");
+        let kept: Vec<PathBuf> = std::env::split_paths(path_str).collect();
+        assert_eq!(
+            kept,
+            expected_abs,
+            "PATH must only keep absolute dirs, got {path_str:?}"
+        );
         for key in [
             "LD_PRELOAD",
             "LD_AUDIT",
